@@ -109,3 +109,17 @@ fn mul(a: ptr<f32>, b: ptr<f32>, c: ptr<f32>, n: u64) {
     vzeroupper
     ret
 }
+
+// Compter : vcmpps donne un masque (-1 où a[i] > b[i]) ; via = lanes le soustrait de compteurs
+// vectoriels (vpsubd, ports 0/1/5), via = popcnt passe par vmovmskps + popcnt (ports 0 et 1).
+//   cpu-lang explore examples/expr.cl -f above --set U=1,2,4
+@data(n = 1000)
+fn above(a: ptr<f32>, b: ptr<f32>, n: u64) {
+    comptime U = 4
+    var k: u64
+    @expect(bottleneck == frontend)
+    k = count(i in 0..n, unroll = U) a[i] > b[i]
+    mov rax, k
+    vzeroupper
+    ret
+}

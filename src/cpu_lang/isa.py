@@ -85,6 +85,7 @@ TABLE: dict[str, Semantics] = {
     "neg": _sem(arity=(1,), dest_read=True, writes_flags=True),
     "not": _sem(arity=(1,), dest_read=True),
     "imul": _sem(arity=(2,), dest_read=True, writes_flags=True),
+    "popcnt": _sem(arity=(2,), writes_flags=True),
     "shl": _ALU_RMW,
     "shr": _ALU_RMW,
     "sar": _ALU_RMW,
@@ -124,6 +125,10 @@ TABLE: dict[str, Semantics] = {
     "vpaddd": _AVX3,
     "vpaddq": _AVX3,
     "vpsubd": _AVX3,
+    "vpsubq": _AVX3,
+    "vpshufd": _sem(arity=(3,)),
+    "vmovd": _MOVE,
+    "vmovq": _MOVE,
     "vpmulld": _AVX3,
     "vxorps": _sem(arity=(3,), zero_idiom=True),
     "vxorpd": _sem(arity=(3,), zero_idiom=True),
@@ -132,6 +137,9 @@ TABLE: dict[str, Semantics] = {
     **{f"v{op}{t}": _AVX3 for op in ("add", "sub", "mul") for t in ("ss", "sd")},  # upper lanes from src1
     **{f"v{op}{t}": _AVX3 for op in ("max", "min") for t in ("ps", "pd", "ss", "sd")},
     "vmovhlps": _AVX3,
+    **{f"vcmp{t}": _sem(arity=(4,)) for t in ("ps", "pd", "ss", "sd")},  # predicate as immediate
+    "vmovmskps": _MOVE,  # sign bit of each lane -> bits of a general register
+    "vmovmskpd": _MOVE,
     "vunpckhps": _AVX3,
     "vunpckhpd": _AVX3,
     "vshufps": _sem(arity=(4,)),

@@ -14,7 +14,7 @@ from lark.tree import Meta
 
 from cpu_lang import syntax as s
 
-REDUCTIONS = ("sum", "max", "min")
+REDUCTIONS = ("sum", "max", "min", "count")
 
 
 @dataclass(frozen=True)
@@ -128,6 +128,10 @@ class _ToSyntax(Transformer[Token, s.Module]):
     def call(self, meta: Meta, ch: list[Any]) -> s.Call:
         return s.Call(str(ch[0]), ch[1])
 
+    def compare(self, meta: Meta, ch: list[Any]) -> s.BinOp:
+        lhs, op, rhs = ch
+        return s.BinOp(str(op), lhs, rhs)
+
     def call2(self, meta: Meta, ch: list[Any]) -> s.BinOp:
         name, lhs, rhs = ch
         if str(name) not in s.FUNCTIONS:
@@ -219,6 +223,9 @@ class _ToSyntax(Transformer[Token, s.Module]):
             )
         if not isinstance(target, s.Name):
             raise ParseError(f"{kind}: le résultat doit être une variable", meta.line, meta.column)
+        if (str(kind) == "count") != (isinstance(body, s.BinOp) and body.op in s.COMPARISONS):
+            what = "count compte une comparaison (a[i] > b[i])" if kind == "count" else f"{kind}: pas de comparaison"
+            raise ParseError(what, meta.line, meta.column)
         return s.Reduction(target.ident, str(var), lo, hi, tuple(opts), body, meta.line, kind=str(kind))
 
     def red_opt(self, meta: Meta, ch: list[Token]) -> tuple[str, int | str]:

@@ -77,6 +77,9 @@ class Call:
 
 # Binary operators of expressions, loosest first (C precedence).
 PRECEDENCE = {"|": 1, "^": 2, "&": 3, "<<": 4, ">>": 4, "+": 5, "-": 5, "*": 6}
+# Comparisons between floats, lane by lane: a mask (all ones where true). Only as a count body.
+COMPARISONS = {"==": 0, "<": 1, "<=": 2, "!=": 4, ">=": 13, ">": 14}  # vcmpps predicates (C semantics)
+PRECEDENCE |= dict.fromkeys(COMPARISONS, 0)
 COMMUTATIVE = frozenset({"+", "*", "&", "|", "^"})
 # Binary operators written as functions: max(a, b) -> vmaxps (lane by lane).
 FUNCTIONS = frozenset({"max", "min"})
@@ -243,7 +246,7 @@ class Reduction:
     body: Expr
     line: int
     expects: tuple[Expect, ...] = ()
-    kind: str = "sum"  # sum, max, min
+    kind: str = "sum"  # sum, max, min, count
 
     def __str__(self) -> str:
         opts = "".join(f", {k} = {v}" for k, v in self.options)

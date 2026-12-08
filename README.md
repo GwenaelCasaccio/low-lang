@@ -90,7 +90,7 @@ par le front-end sur Golden Cove, par les ports sur Gracemont.
 | planification | `schedule dot8 = dot(U = 8)` : la fonction avec d'autres valeurs de ses constantes comptime de tête |
 | répétition | `comptime U = 4`, `comptime for k in 0..U { var acc#k: f32x8 = 0 }` : copié à la compilation |
 | pointeur typé | `a: ptr<f32>`, `a[i + 8]` → `[a + i*4 + 32]` |
-| réduction | `s = sum(i in 0..n, unroll = U) a[i] * b[i]` (ou `max`, `min`) : boucle principale, `hsum`, reste générés |
+| réduction | `s = sum(i in 0..n, unroll = U) a[i] * b[i]` (ou `max`, `min`), `k = count(i in 0..n) a[i] > b[i]` : boucle principale, `hsum`, reste générés |
 | élément par élément | `for i in 0..n, unroll = U { c[i] = a[i] * b[i] }` : boucle vectorielle + reste générés |
 | expression | `acc += x * [b + i*4]`, `h = (h ^ k) * 31 + (k >> 7)`, `[p + 8] += 1` ; voir « Couche haut niveau » |
 | instruction | mnémonique x86 Intel, opérandes = variables, registres, immédiats, `[base + index*k + disp]` |
@@ -297,6 +297,27 @@ $ cpu-lang explore examples/expr.cl -f peak --set U=1,4,8,10
    8      4.00            64       0.062   ports (4.00)          ◀ meilleur
   10      5.00            80       0.062   ports (5.00)
 ```
+
+### Compter : `count`
+
+```
+k = count(i in 0..n, unroll = U) a[i] > b[i]      // k: u64 ; ==, !=, <, <=, >, >= (sémantique C, NaN compris)
+```
+
+`vcmpps` donne un masque : toutes les voies où la comparaison tient valent −1 en entier.
+Deux façons de les compter, au choix (`via`) :
+
+| `via` | par vecteur | ports (Golden Cove) |
+|---|---|---|
+| `lanes` (défaut) | `vpsubd` : compteurs dans les voies d'un `i32x8`, sommés une fois à la fin | `vcmpps` p0/p1, `vpsubd` p0/p1/p5 |
+| `popcnt` | `vmovmskps` (un bit par voie) puis `popcnt`, ajoutés à un entier | `vcmpps`, `vmovmskps` p0, `popcnt` p1 |
+
+`popcnt` met trois uops par vecteur sur les ports 0 et 1 : 0,19 cycle par élément quel que
+soit U. `lanes` atteint 0,09 sur Golden Cove (front-end), avec U vecteurs de compteurs (une
+chaîne de dépendance chacun) ; sur Gracemont les deux font 0,25. Le reste compare un élément à
+la fois (`vcmpss`, bit de la voie 0). Types : `i32x8` / `i64x4` (voies entières, `+` et `-`
+seulement), `hsum` d'un `i32x8` vers un `u64` (`vextracti128`, `vpaddd`, `vpshufd`, `vmovd`),
+`popcount(m)` d'un masque. Avec des `f32`, la somme finale tient sur 32 bits (n < 2³²).
 
 ### Élément par élément : `for`
 
@@ -633,7 +654,7 @@ src/cpu_lang/
 - [x] Pointeurs typés (`ptr<f32>`, `a[i]`), scalaires `f32`/`f64`, `hsum`, reste de boucle visible
 - [x] Réductions `max`, `min` (`hmax`, `hmin`, `splat`) ; coût par élément des boucles générées
 - [x] Opérations élément par élément (`for i in 0..n { c[i] = a[i] * b[i] }`)
-- [ ] Réduction `count(cond)` (comparaisons vectorielles, masques)
+- [x] Réduction `count(cond)` : masques, deux méthodes (`via = lanes | popcnt`) comparées
 - [x] `@expect` étendu : `bottleneck == ports|frontend|dependances|memoire|branchements`,
   `cycles_per_element` (boucles générées), `spills_per_iter`, `footprint_kib`
 - [ ] `noalias` sur les pointeurs (vérifié avec les données de `@data`)

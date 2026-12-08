@@ -12,6 +12,7 @@ simulation, report) sees the unrolled code, with the line of each copied stateme
 from __future__ import annotations
 
 import dataclasses
+from collections.abc import Iterator
 
 from cpu_lang import syntax as s
 
@@ -303,6 +304,8 @@ def reduction(r: s.Reduction, env: Env, decls: dict[str, str]) -> tuple[s.Stmt, 
     from cpu_lang.exprs import TYPE_NAMES, type_of  # noqa: PLC0415  (exprs imports sema-level modules)
 
     line, what = r.line, r.kind
+    if what == "count":
+        return _count(r, env, decls)
     for key, _ in r.options:
         if key not in REDUCTION_OPTIONS:
             raise ComptimeError(f"{what}: option inconnue '{key}' ({', '.join(sorted(REDUCTION_OPTIONS))})", line)
@@ -368,7 +371,96 @@ def reduction(r: s.Reduction, env: Env, decls: dict[str, str]) -> tuple[s.Stmt, 
     return tuple(out)
 
 
+def _bases(e: s.Expr) -> Iterator[str]:
+    match e:
+        case s.Index(base, _):
+            yield base
+        case s.BinOp(_, lhs, rhs):
+            yield from _bases(lhs)
+            yield from _bases(rhs)
+
+
+def _count(r: s.Reduction, env: Env, decls: dict[str, str]) -> tuple[s.Stmt, ...]:
+    """`k = count(i in 0..n, unroll = U) a[i] > b[i]`: number of elements where the comparison holds.
+
+    vcmpps gives a mask: all ones (-1 as an integer) in the lanes where the comparison holds.
+      via = lanes (default): the mask is subtracted from a vector of counters (vpsubd: ports 0, 1,
+                             5), whose lanes are summed once at the end (hsum into a register);
+      via = popcnt         : vmovmskps (one bit per lane, port 0) then popcnt (port 1), added to
+                             an integer: two more uops per vector, on the ports of vcmpps.
+    The element type (f32: 8 per vector, f64: 4) comes from the arrays the comparison reads.
+    The tail compares one element at a time (vcmpss, the bit of lane 0). With lanes, `unroll`
+    vectors of counters (one dependency chain each: vpsubd has a latency of 1, one vector per
+    cycle per chain); with popcnt, one integer (the chain is not the limit, ports 0 and 1 are).
+    With f32, a lane counts at most 2^31 elements and the total is summed on 32 bits."""
+    from cpu_lang.exprs import type_of  # noqa: PLC0415
+
+    line = r.line
+    for key, _ in r.options:
+        if key not in COUNT_OPTIONS:
+            raise ComptimeError(f"count: option inconnue '{key}' ({', '.join(sorted(COUNT_OPTIONS))})", line)
+    via = str(dict(r.options).get("via", "lanes"))
+    if via not in ("lanes", "popcnt"):
+        raise ComptimeError(f"count: via = {via} (lanes ou popcnt)", line)
+    t = type_of(decls.get(r.target, ""))
+    if t is None or t.name not in ("u64", "i64"):
+        raise ComptimeError(f"count: '{r.target}' doit être déclarée avant, en u64 ou i64", line)
+    if r.var in decls:
+        raise ComptimeError(f"count: l'indice '{r.var}' est déjà une variable", line)
+    elems = {pt.pointee for b in _bases(r.body) if (pt := type_of(decls.get(b, ""))) is not None and pt.pointee}
+    if len(elems) != 1 or not elems <= {"f32", "f64"}:
+        found = ", ".join(sorted(e for e in elems if e)) or "aucun tableau typé"
+        raise ComptimeError(f"count: la comparaison lit des tableaux f32 ou f64, d'un seul type ({found})", line)
+    (elem,) = elems
+    lanes, vtype = (8, "f32x8") if elem == "f32" else (4, "f64x4")
+    unroll = _unroll(r.options, env, "count", line)
+    tail = _tail_option(r.options, "scalar", "count", line)
+    lo, hi = _operand(r.lo, env, line), _operand(r.hi, env, line)
+    step = lanes * unroll
+    mask, one = f"{r.var}.m", f"{r.var}.e"
+    i = s.Name(r.var)
+
+    target = s.Name(r.target)
+    out: list[s.Stmt] = [s.VarDecl(r.var, "u64", line, init=lo)]
+    body: list[s.Stmt] = []
+    if via == "lanes":
+        itype = "i32x8" if elem == "f32" else "i64x4"
+        counters = [f"{r.target}.v{k}" for k in range(unroll)]
+        out += [s.VarDecl(c, itype, line, init=s.Imm(0)) for c in counters]
+        out.append(s.VarDecl(mask, itype, line))
+        for k, c in enumerate(counters):
+            body.append(s.Assign(s.Name(mask), "", _shift(r.body, r.var, k * lanes), line))
+            body.append(s.Assign(s.Name(c), "-", s.Name(mask), line))  # true lanes hold -1
+    else:
+        out += [s.Assign(target, "", s.Imm(0), line), s.VarDecl(mask, vtype, line)]
+        for k in range(unroll):
+            body.append(s.Assign(s.Name(mask), "", _shift(r.body, r.var, k * lanes), line))
+            body.append(s.Assign(target, "+", s.Call("popcount", s.Name(mask)), line))
+    body.append(s.Assign(i, "+", s.Imm(step), line))
+    main = _guarded(tuple(body), var=r.var, lo=lo, hi=hi, step=step, tail=tail, info=("count", line))
+    out.extend(_with_expects(main, r.expects))
+    if via == "lanes":
+        width = 1  # tree combination, then the lanes into the result
+        while width < unroll:
+            out.extend(
+                s.Assign(s.Name(counters[k]), "+", s.Name(counters[k + width]), line)
+                for k in range(0, unroll, 2 * width)
+                if k + width < unroll
+            )
+            width *= 2
+        out.append(s.Assign(target, "", s.Call("hsum", s.Name(counters[0])), line))
+    if tail == "scalar":
+        out.append(s.VarDecl(one, elem, line))
+        rest = (
+            s.Assign(s.Name(one), "", r.body, line),
+            s.Assign(target, "+", s.Call("popcount", s.Name(one)), line),
+        )
+        out.append(_rest(rest, r.var, hi, ("count", line)))
+    return tuple(out)
+
+
 FOR_OPTIONS = {"unroll", "tail"}
+COUNT_OPTIONS = {"unroll", "tail", "via"}
 
 
 def elementwise(f: s.ForEach, env: Env, decls: dict[str, str]) -> tuple[s.Stmt, ...]:

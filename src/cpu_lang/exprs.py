@@ -51,6 +51,9 @@ TYPES = {
         Type("f64x4", RegClass.VEC, 256, "f64"),
         Type("f32", RegClass.VEC, 128, "f32", scalar=True),
         Type("f64", RegClass.VEC, 128, "f64", scalar=True),
+        # integer lanes: comparison masks (all ones = -1) and counters, + and - only
+        Type("i32x8", RegClass.VEC, 256, "i32"),
+        Type("i64x4", RegClass.VEC, 256, "i64"),
     )
 }
 
@@ -292,7 +295,8 @@ def _no_spill(f: s.Function) -> str | None:
 INT_OPS = {"+": "add", "-": "sub", "*": "imul", "&": "and", "|": "or", "^": "xor", "<<": "shl"}
 VEC_OPS = {"+": "vadd", "-": "vsub", "*": "vmul", "max": "vmax", "min": "vmin"}
 HORIZONTAL = {"hsum": "add", "hmax": "max", "hmin": "min"}  # across the lanes of a vector
-BUILTINS = (*HORIZONTAL, "splat")
+INT_LANES = {"i32": "f32", "i64": "f64"}  # integer lanes -> the floats whose comparison they hold
+BUILTINS = (*HORIZONTAL, "splat", "popcount")
 VEC_BITWISE = {"&": "vandps", "|": "vorps", "^": "vxorps"}
 
 
@@ -403,6 +407,13 @@ class Lowerer:
             raise self.fail(f"'{self.origin}': plus de registre libre pour un résultat intermédiaire")
         return RegOp(reg)
 
+    def temp_vec(self) -> RegOp:
+        """A 128-bit vector temporary, whatever the type of the expression (int_hsum into a GPR)."""
+        reg = self.fn.temp(RegClass.VEC, 128)
+        if reg is None:
+            raise self.fail(f"'{self.origin}': plus de registre vecteur libre pour un résultat intermédiaire")
+        return RegOp(reg)
+
     def release(self, r: RegOp) -> None:
         self.fn.release(r.name)
 
@@ -430,6 +441,11 @@ class Lowerer:
             case s.BinOp(op, lhs, rhs):
                 if t.cls is RegClass.VEC and t.elem is None:
                     raise self.fail(f"type d'élément inconnu pour {t.name}: déclare par ex. `var x: f32x8 in ymm0`")
+                if op in s.COMPARISONS:
+                    self.check_compare(e)
+                    return
+                if t.elem in INT_LANES and op not in ("+", "-"):
+                    raise self.fail(f"{t.name}: seuls + et - (vpaddd, vpsubd), pas '{op}'")
                 if op in s.FUNCTIONS and t.elem not in ("f32", "f64"):
                     raise self.fail(f"{op}(a, b): flottants seulement (f32, f64, f32x8...), l'expression est {t.name}")
                 if t.cls is RegClass.VEC and op in ("<<", ">>"):
@@ -438,6 +454,21 @@ class Lowerer:
                     raise self.fail("décalage: le nombre de bits doit être une constante (une variable exigerait cl)")
                 self.check(lhs)
                 self.check(rhs)
+
+    def check_compare(self, e: s.BinOp) -> None:
+        """Floats compared lane by lane; the mask has the floats' type, or integer lanes (i32x8:
+        -1 where true, to be added up with vpsubd)."""
+        t = self.type
+        floats = INT_LANES.get(t.elem or "", t.elem)
+        if floats not in ("f32", "f64") or (t.scalar and t.elem in INT_LANES):
+            raise self.fail(f"comparaison '{e.op}': flottants seulement (masque f32x8, i32x8...), ici {t.name}")
+        if t.elem in INT_LANES:
+            self.type = TYPES["f32x8" if floats == "f32" else "f64x4"]
+        try:
+            self.check(e.lhs)
+            self.check(e.rhs)
+        finally:
+            self.type = t
 
     def check_index(self, base: str, index: s.Expr) -> None:
         t = self.type
@@ -491,6 +522,9 @@ class Lowerer:
         if name not in BUILTINS:
             raise self.fail(f"fonction intégrée inconnue '{name}' (disponible: {', '.join(BUILTINS)})")
         splat = name == "splat"
+        if name == "popcount":
+            self.check_popcount(arg)
+            return
         if not isinstance(arg, s.Name):
             raise self.fail(f"{name}: l'argument doit être une variable {'scalaire' if splat else 'vecteur'}")
         at = self.fn.var_type(arg.ident, self.line)
@@ -507,8 +541,65 @@ class Lowerer:
             return
         if at.cls is not RegClass.VEC or at.scalar or at.elem is None:
             raise self.fail(f"{name}: '{arg.ident}' est {at.name}, un vecteur f32xN / f64xN est attendu")
+        if at.elem in INT_LANES:
+            if name != "hsum" or t.cls is not RegClass.GPR:
+                raise self.fail(f"{name}({arg.ident}): un {at.name} se somme (hsum) vers un entier u64 / i64")
+            return
         if not t.scalar or t.elem != at.elem:
             raise self.fail(f"{name}({arg.ident}) est un {at.elem} scalaire, l'expression est {t.name}")
+
+    def check_popcount(self, arg: s.Expr) -> None:
+        if not isinstance(arg, s.Name):
+            raise self.fail("popcount: l'argument doit être une variable masque (f32x8, f64x4, f32, f64)")
+        at = self.fn.var_type(arg.ident, self.line)
+        if at is None:
+            raise _LoweringError
+        if at.elem not in ("f32", "f64"):
+            raise self.fail(f"popcount: '{arg.ident}' est {at.name}, un masque flottant est attendu")
+        if self.type.cls is not RegClass.GPR:
+            raise self.fail(f"popcount({arg.ident}) est un entier, l'expression est {self.type.name}")
+
+    def int_hsum(self, e: s.Call, t: RegOp) -> None:
+        """Sum of the integer lanes of a vector into a general register.
+
+        i32x8: vextracti128 + vpaddd: 4 lanes; vpshufd (swap halves) + vpaddd: 2; vpshufd + vpaddd: 1;
+        vmovd (32 bits, zero-extended). i64x4: vextracti128 + vpaddq; vpshufd + vpaddq; vmovq."""
+        if not isinstance(e.arg, s.Name):
+            raise self.fail(f"hsum: '{e.arg}' est en mémoire (spill) : hsum lit un registre")
+        acc = self.reg(e.arg)
+        at = self.fn.var_type(e.arg.ident, self.line)
+        assert at is not None
+        q = at.elem == "i64"
+        add = "vpaddq" if q else "vpaddd"
+        x = RegOp(sized(acc.info.canonical, RegClass.VEC, 128))
+        tmp = self.temp_vec()
+        self.emit("vextracti128", tmp, acc, ImmOp(1))
+        self.emit(add, tmp, tmp, x)
+        tmp2 = self.temp_vec()
+        steps = (0x4E,) if q else (0x4E, 0xB1)  # swap 64-bit halves, then 32-bit pairs
+        for imm in steps:
+            self.emit("vpshufd", tmp2, tmp, ImmOp(imm))
+            self.emit(add, tmp, tmp, tmp2)
+        self.release(tmp2)
+        if q:
+            self.emit("vmovq", t, tmp)
+        else:
+            self.emit("vmovd", RegOp(sized(t.info.canonical, RegClass.GPR, 32)), tmp)
+        self.release(tmp)
+
+    def popcount(self, e: s.Call, t: RegOp) -> None:
+        """Lanes set in a mask: vmovmskps (one bit per lane) then popcnt; a scalar: the bit of lane 0."""
+        if not isinstance(e.arg, s.Name):
+            raise self.fail(f"popcount: '{e.arg}' est en mémoire (spill) : popcount lit un registre")
+        src = self.reg(e.arg)
+        at = self.fn.var_type(e.arg.ident, self.line)
+        assert at is not None
+        low = RegOp(sized(t.info.canonical, RegClass.GPR, 32))  # writing 32 bits clears the upper half
+        self.emit("vmovmskpd" if at.elem == "f64" else "vmovmskps", low, src)
+        if at.scalar:  # the other lanes are not part of the value
+            self.emit("and", low, ImmOp(1))
+        else:
+            self.emit("popcnt", low, low)
 
     # --- integers --------------------------------------------------------------------------
     def gen_int(self, e: s.Expr, t: RegOp) -> None:
@@ -522,6 +613,10 @@ class Lowerer:
                 pass
             case s.Name() | s.Imm() | s.Mem():
                 self.emit("mov", t, self.operand(e))
+            case s.Call("popcount"):
+                self.popcount(e, t)
+            case s.Call("hsum"):
+                self.int_hsum(e, t)
             case _:
                 raise self.fail(f"'{e}': pas d'abaissement pour un entier")
 
@@ -557,14 +652,15 @@ class Lowerer:
     # --- vectors ---------------------------------------------------------------------------
     @property
     def suffix(self) -> str:
+        wide = self.type.elem in ("f64", "i64")  # integer lanes: their loads and compares use the float forms
         if self.type.scalar:
-            return "sd" if self.type.elem == "f64" else "ss"
-        return "pd" if self.type.elem == "f64" else "ps"
+            return "sd" if wide else "ss"
+        return "pd" if wide else "ps"
 
     @property
     def mov_reg(self) -> str:
         """Register copy (a scalar is copied with its whole xmm register: no merge dependency)."""
-        return "vmovapd" if self.type.elem == "f64" else "vmovaps"
+        return "vmovapd" if self.type.elem in ("f64", "i64") else "vmovaps"
 
     @property
     def mov_mem(self) -> str:
@@ -638,6 +734,14 @@ class Lowerer:
         return tmp
 
     def vec_binop(self, e: s.BinOp, t: RegOp) -> None:
+        if e.op in s.COMPARISONS and self.type.elem in INT_LANES:  # the operands are floats
+            mask = self.type
+            self.type = TYPES["f32x8" if mask.elem == "i32" else "f64x4"]
+            try:
+                self.vec_binop(e, t)
+            finally:
+                self.type = mask
+            return
         tc = t.info.canonical
         for prod, add in ((e.rhs, e.lhs), (e.lhs, e.rhs)):
             if e.op == "+" and isinstance(prod, s.BinOp) and prod.op == "*":
@@ -655,8 +759,12 @@ class Lowerer:
         else:
             a = self.vec_source(lhs, memory=False, temps=temps)
         b = self.vec_source(rhs, memory=True, temps=temps)
-        mnemonic = VEC_BITWISE.get(e.op) or VEC_OPS[e.op] + self.suffix
-        self.emit(mnemonic, t, a, b)
+        if e.op in s.COMPARISONS:
+            self.emit(f"vcmp{self.suffix}", t, a, b, ImmOp(s.COMPARISONS[e.op]))
+        elif self.type.elem in INT_LANES:
+            self.emit(("vpadd" if e.op == "+" else "vpsub") + ("q" if self.type.elem == "i64" else "d"), t, a, b)
+        else:
+            self.emit(VEC_BITWISE.get(e.op) or VEC_OPS[e.op] + self.suffix, t, a, b)
         for tmp in temps:
             self.release(tmp)
 

@@ -42,7 +42,7 @@ assign: lvalue "=" expr _NL           -> assign
 ?lvalue: NAME -> name
        | mem
        | index
-AUGOP: "+=" | "-=" | "*=" | "&=" | "|=" | "^=" | "<<=" | ">>="
+AUGOP.3: "+=" | "-=" | "*=" | "&=" | "|=" | "^=" | "<<=" | ">>="
 
 ?expr: bor
 ?bor: bxor | bor "|" bxor           -> binop_or
@@ -62,7 +62,7 @@ AUGOP: "+=" | "-=" | "*=" | "&=" | "|=" | "^=" | "<<=" | ">>="
 // a[i + 8]: element i + 8 of a typed pointer (name and "[" without space, else a memory operand)
 index: INDEX_OPEN expr "]"
 INDEX_OPEN.1: /[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z0-9_]+)*\[/
-SHIFTOP: "<<" | ">>"
+SHIFTOP.2: "<<" | ">>"  // before CMPOP: `k >> 7` is not `k > > 7`
 label: NAME ":" _NL
 
 // Compile-time repetition: the block is copied for k = lo .. hi-1, `k` becomes a constant,
@@ -79,7 +79,9 @@ loop: expect* "do" block "while" "(" cond ")" _NL
 
 // Declarative reduction: the loop is generated (see comptime.py). sum, max or min:
 //   s = sum(i in 0..n, unroll = 4) a[i] * b[i]
-red_core: lvalue "=" NAME "(" NAME "in" operand ".." operand ("," red_opt)* ")" expr _NL
+red_core: lvalue "=" NAME "(" NAME "in" operand ".." operand ("," red_opt)* ")" red_body _NL
+?red_body: expr
+         | expr CMPOP expr -> compare      // count(i in 0..n) a[i] > b[i]
 red_opt: NAME "=" (INT | NAME)
 
 // Element-wise loop: c[i] = a[i] * b[i] for every i, vectorized (see comptime.py).
