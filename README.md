@@ -112,7 +112,12 @@ fn dot(a: ptr, b: ptr, n: u64) {        // a → rdi, b → rsi, n → rdx (ABI 
   variables typées prennent, dans l'ordre de déclaration, le premier registre caller-saved
   (rax, rcx, rdx, rsi, rdi, r8-r11, puis xmm/ymm 0-15) que la fonction ne nomme nulle part.
   Pas de spill : manquer de registres est une erreur. `check` et le rapport affichent
-  l'allocation (`acc0 → ymm0`).
+  l'allocation (`acc0 → ymm0`). Les fonctions appelées sont analysées d'abord : l'allocateur
+  évite les registres qu'elles écrivent (transitivement, sauf ceux sauvegardés par push/pop).
+- **Valeur écrasée par un appel** : erreur si un registre écrit par la fonction appelée
+  contient une valeur définie avant le `call` et relue après (analyse de vivacité et
+  définitions atteignantes, boucles comprises). Lire `rax` après un appel sans l'avoir écrit
+  avant, c'est lire la valeur de retour : pas d'erreur.
 - **Entiers** : `x = a op b` donne `mov x, a ; op x, b` (forme x86 à deux opérandes) ;
   `x = 0` donne `xor` (idiome de mise à zéro) ; une sous-expression qui n'est ni variable, ni
   constante 32 bits, ni accès mémoire passe par un registre temporaire ; si `x` est lu à droite
@@ -353,6 +358,7 @@ src/cpu_lang/
   mca.py                                   # comparaison avec llvm-mca
   bench.py       harness.c                 # mesure PMU sur le CPU réel
   exprs.py                                 # types, allocation, traduction des expressions
+  calls.py                                 # registres écrits par un appel, valeurs écrasées
   report.py      cli.py                    # rendu terminal (Rich), CLI (Typer)
   tui.py                                   # vue interactive (Textual)
 ```

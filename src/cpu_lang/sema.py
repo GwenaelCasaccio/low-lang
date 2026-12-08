@@ -5,7 +5,7 @@ from __future__ import annotations
 import dataclasses
 from dataclasses import dataclass, field
 
-from cpu_lang import exprs, isa
+from cpu_lang import calls, exprs, isa
 from cpu_lang import syntax as s
 from cpu_lang.ir import (
     BranchInfo,
@@ -366,16 +366,35 @@ def _check_vzeroupper(fn: _Fn, body: list[IrNode]) -> None:
 
 def analyze(module: s.Module, *, avx512: bool = False) -> tuple[Program, list[Diagnostic]]:
     diags: list[Diagnostic] = []
-    functions: list[IrFunction] = []
+    lowered: dict[str, IrFunction] = {}
     names = frozenset(f.name for f in module.functions)
+    writes: dict[str, set[str]] = {}  # function -> registers a call to it may change
+
+    def written(name: str) -> set[str]:
+        return writes.get(name, set(exprs.POOL_GPR) | {f"zmm{k}" for k in range(32)})  # unknown: all caller-saved
+
+    # callees first, so that the allocator of a caller knows the registers they write
+    order: list[s.Function] = []
+    by_name = {f.name: f for f in module.functions}
+    state: dict[str, int] = {}
+
+    def visit(f: s.Function) -> None:
+        if state.get(f.name):
+            return  # done, or in progress (recursion)
+        state[f.name] = 1
+        for callee in exprs.callees(f):
+            if callee in by_name:
+                visit(by_name[callee])
+        state[f.name] = 2
+        order.append(f)
+
     for f in module.functions:
-        fn = _Fn(f.name, avx512, diags, functions=names, alloc=exprs.allocate(f))
+        visit(f)
+    for f in order:
+        clobbered = set().union(*(written(c) for c in exprs.callees(f) if c in by_name))
+        fn = _Fn(f.name, avx512, diags, functions=names, alloc=exprs.allocate(f, clobbered))
         for line, msg in fn.alloc.errors:
             fn.error(line, msg)
-        if fn.alloc.registers and any(isinstance(st, s.Instr) and st.mnemonic == "call" for st in exprs.walk(f.body)):
-            fn.warn(
-                f.line, "variables placées par l'allocateur dans des registres caller-saved: un call peut les écraser"
-            )
         fn.defined.add("rsp")
         for p in f.params:
             fn.declare(p.name, p.kind, p.pin, p.line)
@@ -396,8 +415,9 @@ def analyze(module: s.Module, *, avx512: bool = False) -> tuple[Program, list[Di
             elif len(dist.args) != DISTRIBUTIONS[dist.kind]:
                 fn.error(f.line, f"@data: {dist.kind} attend {DISTRIBUTIONS[dist.kind]} argument(s)")
         allocated = {v: r for v, r in fn.alloc.registers.items() if fn.names.get(v) == r}
-        functions.append(
-            IrFunction(f.name, body, f.line, dict(fn.names), params, dict(f.data), dict(f.contents), allocated)
-        )
+        ir = IrFunction(f.name, body, f.line, dict(fn.names), params, dict(f.data), dict(f.contents), allocated)
+        writes[f.name] = calls.written_by(ir, written)
+        diags.extend(calls.check_calls(ir, written))
+        lowered[f.name] = ir
     diags.sort(key=lambda d: d.line)
-    return Program(functions), diags
+    return Program([lowered[f.name] for f in module.functions]), diags

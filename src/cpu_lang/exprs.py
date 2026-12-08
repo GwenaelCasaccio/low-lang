@@ -143,7 +143,13 @@ class Allocation:
     errors: list[tuple[int, str]]
 
 
-def allocate(f: s.Function) -> Allocation:
+def callees(f: s.Function) -> list[str]:
+    return [o.ident for st in walk(f.body) if isinstance(st, s.Instr) and st.mnemonic == "call"
+            for o in st.operands if isinstance(o, s.Name)]  # fmt: skip
+
+
+def allocate(f: s.Function, clobbered: set[str] | frozenset[str] = frozenset()) -> Allocation:
+    """`clobbered`: registers that the functions f calls may write; used only when nothing else is free."""
     decls = [st for st in walk(f.body) if isinstance(st, s.VarDecl)]
     variables = {p.name for p in f.params} | {d.name for d in decls}
     reserved = named_registers(f, variables)
@@ -171,7 +177,8 @@ def allocate(f: s.Function) -> Allocation:
         t = TYPES.get(d.kind)
         if t is None or d.pin is not None:
             continue
-        free = next((c for c in _pool(t) if c not in reserved), None)
+        pool = sorted(_pool(t), key=lambda c: c in clobbered)  # stable: keeps the order otherwise
+        free = next((c for c in pool if c not in reserved), None)
         if free is None:
             kind = "entier" if t.cls is RegClass.GPR else "vecteur"
             out.errors.append((d.line, f"plus de registre {kind} libre pour '{d.name}' (pas de spill)"))
