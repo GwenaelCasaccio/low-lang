@@ -23,7 +23,8 @@ from cpu_lang.sim.pipeline import InstRecord
 
 TIMELINE_LEGEND = "D renommage · = attente opérandes/port · e exécution · - attente retrait · R retrait"
 HYPOTHESES = (
-    "Hypothèses: loads toujours en L1, branchements toujours prédits, pas d'aliasing store→load (sauf [rsp ± k]), pas de LSD. "
+    "Hypothèses: loads toujours en L1, branchements toujours prédits, "
+    "pas d'aliasing store→load (sauf pile: rsp ± k), pas de LSD. "
     "Coûts: mesures uops.info (CC BY 3.0) sinon table manuelle ; certaines latences sont des bornes sup."
 )
 
