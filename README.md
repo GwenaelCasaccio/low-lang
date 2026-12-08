@@ -69,8 +69,9 @@ les contrats de performance peuvent donc tourner en CI.
 | variable | `var acc: ymm0` : un nom = un registre physique, vérifié sans alias |
 | instruction | mnémonique x86 Intel, opérandes = variables, registres, immédiats, `[base + index*k + disp]` |
 | boucle | `do { ... } while (i < n)` → `cmp` + `jcc` (comparaison non signée) |
-| contrat | `@expect(cycles_per_iter <= 1.5)`, `uops_per_iter`, `l1_misses_per_iter` |
-| données | `@data(n = 1000000)` avant `fn` : valeurs des paramètres, active la simulation des caches |
+| contrat | `@expect(cycles_per_iter <= 1.5)`, `uops_per_iter`, `l1_misses_per_iter`, `mispredicts_per_iter` |
+| condition | `if (x >= 128) { ... } else { ... }` → `cmp` + saut inverse ; `@branch(taken = 30%)` ou `@branch(pattern = "TTN")` |
+| données | `@data(n = 1000000, a = uniform(0, 255))` avant `fn` : valeurs des paramètres et contenu des tableaux (`uniform`, `sorted`, `const`, `ramp`) |
 | commentaire | `// ...` |
 
 Vérifications : registres inconnus ou partagés, AVX-512 absent de la cible,
@@ -135,8 +136,37 @@ fn count(a: rdi, n: rsi) {
   coût), une borne « branchements » et la métrique `@expect(mispredicts_per_iter ...)`.
 
 `examples/branch.cl` reprend le classique trié contre aléatoire : la même boucle prend
-11 c/itér. sur des octets aléatoires (50 % de mauvaises prédictions), 1,0 sur un tableau trié,
+12,7 c/itér. sur des octets aléatoires (50 % de mauvaises prédictions), 1,6 sur un tableau trié
+(le `if` saute sur la première moitié : deux sauts pris par itération, voir le front-end)
 et 1,2 en version sans branchement (`setae`).
+
+Le pipeline simule des itérations **échantillonnées sur tout le run**, pas une fenêtre contiguë :
+avec des données à phases (tableau trié), le mélange des chemins reste représentatif.
+
+### Front-end
+
+Les instructions passent par le front-end avant le renommage :
+
+- **Disposition du code** : chaque fonction est assemblée par GNU `as`, qui donne la taille
+  exacte de chaque instruction (colonne « o »). Par exemple, `cmp rdx, 128` fait 7 octets,
+  parce que 128 ne tient pas dans un immédiat signé de 8 bits. Le rapport indique aussi la taille
+  de la boucle, les lignes de 64 octets qu'elle occupe et son alignement.
+- **uop cache (DSB)**, par défaut : 8 uops par cycle, et **un seul saut pris par cycle**. En
+  plus, un saut pris ne s'exécute que sur p6 (p0 ne traite que les sauts prédits non pris).
+- **Décodeurs legacy (MITE)**, avec `--frontend mite` (code trop gros pour l'uop cache, ou
+  premier passage) : une fenêtre alignée de 32 octets par cycle, 6 instructions au plus. Une
+  instruction à cheval sur deux fenêtres est décodée avec celle qui contient sa fin. Chaque saut
+  pris fait repartir sur une nouvelle fenêtre. L'alignement de la boucle compte donc.
+- Une file de 144 uops (IDQ) sépare le front-end du renommage. Après une mauvaise prédiction,
+  le front-end s'arrête jusqu'à la résolution du saut.
+
+`examples/frontend.cl` : à données égales, un `if` dont le cas fréquent ne saute pas tourne à
+1,0 c/itér. ; écrit dans l'autre sens, il saute à chaque fois et passe à 2,0. Déroulée deux
+fois, la boucle descend à 1,5 c par élément. En décodage legacy, la première version passe à
+2,0 : la boucle (26 octets, début à +16) est à cheval sur deux fenêtres de 32 octets.
+
+Non modélisés : le LSD (loop stream detector), les limites par ligne de l'uop cache, les
+pénalités de préfixes changeant la longueur, les restrictions du décodeur complexe.
 
 Hypothèses actuelles : pas d'aliasing store→load ;
 sans `@data`, loads toujours en L1. Latences et débits des caches : approximations
@@ -205,6 +235,7 @@ src/cpu_lang/
   sim/           lower.py  analysis.py  pipeline.py
                  interp.py  cache.py  memory.py   # exécution, caches, bande passante
                  predictor.py                     # prédicteurs de branchement
+                 frontend.py  layout.py           # front-end (DSB/MITE), disposition via `as`
   mca.py                                   # comparaison avec llvm-mca
   bench.py       harness.c                 # mesure PMU sur le CPU réel
   report.py      cli.py                    # rendu terminal (Rich), CLI (Typer)
@@ -219,7 +250,8 @@ src/cpu_lang/
 - [x] Simulateur de caches (L1/L2/L3, LRU, prefetchers) et tailles déclarées (`@data`)
 - [x] Prédicteur de branchement (bimodal, gshare), profils `@branch(...)` et contenus `@data(a = ...)`
 - [ ] Prédicteur de type TAGE, calibré par `bench` (BR_MISP_RETIRED)
-- [ ] Front-end : uop cache, LSD, limites de branchements pris, alignement
+- [x] Front-end : uop cache, décodeurs legacy, sauts pris, tailles d'encodage et alignement
+- [ ] Front-end, suite : LSD, limites par ligne de l'uop cache, mesures (IDQ.*, DSB2MITE)
 - [ ] Modèle Gracemont (E-cores de l'Alder Lake)
 - [ ] Comparaisons signées dans `while`, labels et sauts libres, appels
 - [ ] Vue interactive (Textual)

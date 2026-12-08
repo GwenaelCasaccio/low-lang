@@ -7,8 +7,10 @@ from dataclasses import dataclass, field
 
 from cpu_lang.ir import IrFunction, IrInstr, IrLoop, RegOp
 from cpu_lang.registers import RegClass
-from cpu_lang.sim import memory, predictor
+from cpu_lang.sim import frontend, memory, predictor
+from cpu_lang.sim.frontend import Source
 from cpu_lang.sim.interp import Execution, InterpError, execute
+from cpu_lang.sim.layout import Layout, LayoutError, loop_layout
 from cpu_lang.sim.lower import LoweredInstr, lower_body
 from cpu_lang.sim.pipeline import LoadLatency, SimResult, simulate
 from cpu_lang.syntax import Expect
@@ -24,13 +26,29 @@ class Bound:
     detail: str
 
 
-def port_bound(body: list[LoweredInstr], weights: list[float] | None = None) -> tuple[float, frozenset[int]]:
+def port_bound(
+    body: list[LoweredInstr],
+    weights: list[float] | None = None,
+    taken: list[float] | None = None,
+    taken_ports: frozenset[int] = frozenset(),
+) -> tuple[float, frozenset[int]]:
     """Exact lower bound from port pressure: max over port sets S of (uops restricted to S) / |S|.
 
     `weights`: executions per iteration of each instruction (1 without control flow).
+    `taken`: taken executions per iteration of each branch, restricted to `taken_ports`.
     """
     w = weights or [1.0] * len(body)
-    sets = [(u.ports, w[i]) for i, li in enumerate(body) for u in li.uops if u.ports and w[i] > 0]
+    sets: list[tuple[frozenset[int], float]] = []
+    for i, li in enumerate(body):
+        b = frontend.branch_uop(li)
+        for k, u in enumerate(li.uops):
+            if not u.ports or w[i] <= 0:
+                continue
+            t = taken[i] if taken and k == b and u.ports & taken_ports else 0.0
+            if t > 0:
+                sets.append((u.ports & taken_ports, t))
+            if w[i] - t > _EPS:
+                sets.append((u.ports, w[i] - t))
     used = sorted(set().union(*(s for s, _ in sets))) if sets else []
     best, best_set = 0.0, frozenset[int]()
     for mask in range(1, 1 << len(used)):
@@ -132,6 +150,15 @@ class LoopReport:
     branches: list[BranchStat] = field(default_factory=list)
     predictor: str = predictor.DEFAULT
     weights: list[float] = field(default_factory=list)  # executions per iteration of each body entry
+    layout: Layout | None = None
+    layout_error: str | None = None
+    source: Source = Source.DSB
+    delivery: float = 0.0  # front-end alone: cycles per iteration
+    taken: list[float] = field(default_factory=list)  # taken executions per iteration of each body entry
+
+    @property
+    def taken_per_iter(self) -> float:
+        return sum(self.taken)
 
     @property
     def mispredicts_per_iter(self) -> float:
@@ -209,6 +236,7 @@ def analyze_loop(
     warm: bool = True,
     prefetch: bool = True,
     predictor_kind: str = predictor.DEFAULT,
+    source: Source = Source.DSB,
 ) -> LoopReport:
     instrs = loop.instrs()
     body = lower_body(instrs, ua, set(loop.labels().values()) - {0})
@@ -236,12 +264,17 @@ def analyze_loop(
 
     # Iterations simulated in the pipeline: a window in the middle of the execution.
     paths: list[tuple[int, ...]] | None = None
+    measure_from: int | None = None
     mispredicted: set[tuple[int, int]] = set()
     stats: list[BranchStat] = []
     if run is not None and run.paths:
         n = len(run.paths)
-        start = prof.window_start if prof is not None else max(0, n // 2 - iterations // 2)
-        window = [(start + k) % n for k in range(iterations)]
+        # Iterations sampled evenly over the whole run: the mix of paths and mispredictions is
+        # representative even when the data has phases (sorted array). Measured after a short warm-up.
+        window = (
+            [k * n // iterations for k in range(iterations)] if n > iterations else [k % n for k in range(iterations)]
+        )
+        measure_from = max(1, iterations // 10)
 
         def to_path(p: tuple[int, ...]) -> tuple[int, ...]:
             out: list[int] = []
@@ -262,14 +295,33 @@ def analyze_loop(
         stats = _branch_stats(instrs, run, misses)
     weights = _weights(body, paths)
 
-    pb, pset = port_bound(body, weights)
-    fb = frontend_bound(body, ua, weights)
+    layout: Layout | None = None
+    layout_error: str | None = None
+    try:
+        layout = loop_layout(fn, loop)
+    except LayoutError as exc:
+        layout_error = str(exc)
+    spans = None
+    if layout is not None:
+        at = {id(i): k for k, i in enumerate(instrs)}
+        spans = []
+        for li in body:
+            first, last = at[id(li.instrs[0])], at[id(li.instrs[-1])]
+            spans.append((layout.offsets[first], layout.offsets[last] + layout.lengths[last]))
+    if source is Source.MITE and spans is None:
+        source = Source.DSB
+    taken = frontend.taken_per_iter(body, paths)
+    delivery = frontend.delivery_cycles(body, ua, source, spans, paths, iterations)
+
+    pb, pset = port_bound(body, weights, taken, ua.taken_branch_ports)
+    rename = frontend_bound(body, ua, weights)
+    fb = max(rename, delivery)
     db, chain = dependency_bound(body, paths=paths)
-    unfused = sum(weights[i] for i, li in enumerate(body) for u in li.uops if u.ports and u.ports <= pset)
+    unfused = pb * len(pset)  # uops that can only go to pset
     fused = sum(max(1, li.fused_uops) * weights[i] for i, li in enumerate(body))
     bounds = [
         Bound("ports", pb, f"{unfused:g} uops sur {_ports_label(ua, pset)}" if pset else "aucun uop"),
-        Bound("front-end", fb, f"{fused:g} uops fusionnés / {ua.issue_width} par cycle"),
+        Bound("front-end", fb, _frontend_label(ua, source, fused, rename, delivery, sum(taken))),
         Bound("dépendances", db, "chaîne portée par la boucle" if chain else "aucune chaîne portée"),
     ]
     if prof is not None:
@@ -282,10 +334,21 @@ def analyze_loop(
             Bound("branchements", per_iter * cost, f"{per_iter:.2f} mauvaise(s) prédiction(s)/itér. × ~{cost} cycles")
         )
     latency = _load_latency(body, loop, ua, prof) if prof is not None else None
-    sim = simulate(body, ua, iterations, latency, paths=paths, mispredicted=mispredicted)
+    sim = simulate(
+        body,
+        ua,
+        iterations,
+        latency,
+        paths=paths,
+        mispredicted=mispredicted,
+        source=source,
+        spans=spans,
+        measure_from=measure_from,
+    )
     report = LoopReport(
         fn.name, loop, ua, body, bounds, chain, sim, memory=prof, memory_error="; ".join(errors) or None,
-        branches=stats, predictor=predictor_kind, weights=weights,
+        branches=stats, predictor=predictor_kind, weights=weights, layout=layout, layout_error=layout_error,
+        source=source, delivery=delivery, taken=taken,
     )  # fmt: skip
 
     metrics = {"cycles_per_iter": report.cycles_per_iter, "uops_per_iter": float(report.fused_uops)}
@@ -307,6 +370,16 @@ def analyze_loop(
     report.hints = _hints(report, pb, pset, fb, db)
     report.hints += [f"@expect({m} ...) ignoré: il faut des tailles de données (@data ou --data)." for m in missing]
     return report
+
+
+def _frontend_label(  # noqa: PLR0917
+    ua: Uarch, source: Source, fused: float, rename: float, delivery: float, taken: float
+) -> str:
+    if delivery <= rename + _EPS:
+        return f"{fused:g} uops fusionnés / {ua.issue_width} par cycle"
+    if source is Source.MITE:
+        return f"décodage legacy: fenêtres de {ua.fetch_bytes} o, {ua.decode_width} instr./cycle"
+    return f"{taken:.2g} saut(s) pris/itér., {ua.taken_per_cycle} par cycle au plus (uop cache)"
 
 
 def _weights(body: list[LoweredInstr], paths: list[tuple[int, ...]] | None) -> list[float]:
@@ -343,6 +416,46 @@ def _branch_stats(instrs: list[IrInstr], run: Execution, misses: list[bool]) -> 
     return out
 
 
+def _frontend_hint(r: LoopReport) -> str:
+    ua = r.uarch
+    rename = r.fused_uops / ua.issue_width
+    if r.delivery <= rename + _EPS:
+        return (
+            f"Limite front-end: {r.fused_uops:g} uops fusionnés pour {ua.issue_width}/cycle. "
+            "Réduis le nombre d'instructions (fusions, adressage, déroulage)."
+        )
+    if r.source is Source.MITE and r.layout is not None:
+        lay, w = r.layout, ua.fetch_bytes
+        windows = (lay.start + lay.size - 1) // w - lay.start // w + 1
+        aligned = -(-lay.size // w)
+        text = (
+            f"Décodage legacy: la boucle ({lay.size} o) occupe {windows} fenêtre(s) de {w} o, "
+            f"soit au moins {windows} cycle(s) par passage."
+        )
+        if aligned < windows:
+            text += f" Alignée sur {w} o (début actuel à +{lay.start % w}), elle en occuperait {aligned}."
+        if r.taken_per_iter > 1 + _EPS:
+            text += (
+                f" Chaque saut pris ({r.taken_per_iter:.2g}/itér.) fait repartir le décodage sur une nouvelle fenêtre."
+            )
+        return text + " Des encodages plus courts aident aussi (immédiat sur 8 bits, pas de disp32, moins de VEX3)."
+    return _taken_hint(r)
+
+
+def _taken_hint(r: LoopReport) -> str:
+    ua = r.uarch
+    ports = (
+        f", et un saut pris ne s'exécute que sur {_ports_label(ua, ua.taken_branch_ports)}"
+        if ua.taken_branch_ports
+        else ""
+    )
+    return (
+        f"{r.taken_per_iter:.2g} saut(s) pris par itération: le front-end en suit au plus {ua.taken_per_cycle} par "
+        f"cycle{ports}. Organise le if pour que le cas fréquent ne saute pas, ou déroule la boucle "
+        "(un saut arrière pour plusieurs éléments)."
+    )
+
+
 def _hints(r: LoopReport, pb: float, pset: frozenset[int], fb: float, db: float) -> list[str]:
     ua = r.uarch
     hints: list[str] = []
@@ -354,6 +467,8 @@ def _hints(r: LoopReport, pb: float, pset: frozenset[int], fb: float, db: float)
             f"La chaîne de dépendances (ligne {lines}) impose {db:g} c/itér. alors que ports et front-end "
             f"permettraient {others:.2f}: multiplie par ≈{k} le nombre de chaînes indépendantes (accumulateurs)."
         )
+    elif pb >= fb and pb > 0 and pset and pset <= ua.taken_branch_ports and r.taken_per_iter >= pb - _EPS:
+        hints.append(_taken_hint(r))
     elif pb >= fb and pb > 0 and pset:
         kind = "de load " if pset <= ua.load_ports else ""
         hints.append(
@@ -361,10 +476,7 @@ def _hints(r: LoopReport, pb: float, pset: frozenset[int], fb: float, db: float)
             "ou déplace-les vers d'autres ports par un autre choix d'instruction."
         )
     elif fb > pb:
-        hints.append(
-            f"Limite front-end: {r.fused_uops} uops fusionnés pour {ua.issue_width}/cycle. "
-            "Réduis le nombre d'instructions (fusions, adressage, déroulage)."
-        )
+        hints.append(_frontend_hint(r))
     slower = r.sim.cycles_per_iter > r.bottleneck.cycles * 1.15 + 0.05
     if slower and not r.bandwidth_limited and r.mispredicts_per_iter < 0.01:
         hints.append(

@@ -1,7 +1,9 @@
 """Cycle-by-cycle out-of-order pipeline simulation of a loop body.
 
 Model (deliberately simple, every simplification is a stated hypothesis):
-  rename : `issue_width` fused uops/cycle, in order, while the ROB and the scheduler have room
+  front-end : fills the uop queue (IDQ), see frontend.py; stops after a mispredicted
+           branch until it resolves, then `mispredict_penalty` cycles to redirect
+  rename : `issue_width` fused uops/cycle from the IDQ, in order, while the ROB and the scheduler have room
   dispatch : oldest ready uop first, one uop per port per cycle, fully pipelined units
   retire : `retire_width` instructions/cycle, in order, once all their uops completed
   memory : every load hits L1, no store->load aliasing; branches always predicted
@@ -13,6 +15,7 @@ from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass, field
 
+from cpu_lang.sim.frontend import FrontEnd, Source, Span, branch_uop, units
 from cpu_lang.sim.lower import LoweredInstr, Uop, UopKind
 from cpu_lang.uarch.model import Uarch
 
@@ -25,6 +28,7 @@ class _UopState:
     inst: _InstState
     deps: list[_UopState]
     latency: int = 0
+    ports: frozenset[int] = frozenset()
     dispatch: int | None = None
     complete: int | None = None
     port: int | None = None
@@ -85,13 +89,23 @@ def simulate(
     *,
     paths: list[tuple[int, ...]] | None = None,
     mispredicted: set[tuple[int, int]] | None = None,
+    source: Source = Source.DSB,
+    spans: list[Span] | None = None,
+    measure_from: int | None = None,
 ) -> SimResult:
     """`paths`: body indices executed in each iteration (default: the whole body).
-    `mispredicted`: (iteration, body index) of the branches the predictor got wrong."""
+    `mispredicted`: (iteration, body index) of the branches the predictor got wrong.
+    `source`, `spans`: front-end source and byte span of each body entry (for legacy decode).
+    `measure_from`: first iteration of the measurement (default: the second half)."""
     full = tuple(range(len(body)))
-    stream = deque((it, idx) for it in range(iterations) for idx in (paths[it] if paths else full))
+    stream = [(it, idx) for it in range(iterations) for idx in (paths[it] if paths else full)]
     mispredicted = mispredicted or set()
-    redirect: _UopState | None = None  # mispredicted branch: nothing is renamed until it resolves
+    fe = FrontEnd(stream, units(body, spans), ua, source, mispredicted)
+    branch_at = [branch_uop(li) for li in body]
+    idq: deque[int] = deque()  # stream positions waiting for rename
+    idq_uops = 0
+    waiting: int | None = None  # stream position of a mispredicted branch the front-end stopped after
+    redirect: _UopState | None = None
     rat: dict[str, _UopState] = {}
     rob: deque[_InstState] = deque()
     rob_uops = 0
@@ -103,7 +117,7 @@ def simulate(
     fill_buffers: list[int] = []  # completion cycles of the L1 misses in flight
     cycle = 0
 
-    while stream or rob:
+    while fe.pending or idq or rob:
         # --- retire ---------------------------------------------------------
         n = 0
         while rob and n < ua.retire_width:
@@ -133,7 +147,7 @@ def simulate(
             ready = u.ready_at()
             if ready is None or ready > cycle:
                 continue
-            choices = u.uop.ports & free
+            choices = u.ports & free
             if not choices:
                 continue
             miss = u.uop.kind is UopKind.LOAD and u.latency > l1_latency
@@ -149,29 +163,29 @@ def simulate(
 
         # --- rename -----------------------------------------------------------
         slots = ua.issue_width
-        if redirect is not None:
-            if redirect.complete is not None and cycle >= redirect.complete + ua.mispredict_penalty:
-                redirect = None
-            else:
-                slots = 0
-        while stream and slots > 0:
-            it, idx = stream[0]
+        while idq and slots > 0:
+            pos = idq[0]
+            it, idx = stream[pos]
             li = body[idx]
             need = max(1, li.fused_uops)
             if need > slots and slots < ua.issue_width:
                 break
             if rob_uops + need > ua.rob_size or len(scheduler) + len(li.uops) > ua.scheduler_size:
                 break
-            stream.popleft()
+            idq.popleft()
+            idq_uops -= need
             slots -= need
             inst = _InstState(it, idx, li, cycle)
-            for uop in li.uops:
+            for k, uop in enumerate(li.uops):
                 deps = [rat[r] for r in uop.reg_srcs if r in rat]
                 deps += [inst.uops[j] for j in uop.uop_srcs]
                 latency = uop.latency
                 if uop.kind is UopKind.LOAD and load_latency is not None:
                     latency = load_latency(it, idx)
-                state = _UopState(uop, inst, deps, latency)
+                ports = uop.ports
+                if k == branch_at[idx] and fe.taken[pos] and ports & ua.taken_branch_ports:
+                    ports = ports & ua.taken_branch_ports
+                state = _UopState(uop, inst, deps, latency, ports=ports)
                 inst.uops.append(state)
                 if uop.ports:
                     scheduler.append(state)
@@ -183,19 +197,32 @@ def simulate(
                     rat[w] = state
             rob.append(inst)
             rob_uops += need
-            if (it, idx) in mispredicted:
-                branch_uops = [u for u in inst.uops if u.uop.ports]
-                if branch_uops:
-                    redirect = branch_uops[-1]
-                    break
-            if slots <= 0:
-                break
+            if pos == waiting:
+                b = branch_at[idx]
+                redirect = inst.uops[b] if b is not None else None
+                waiting = None
+
+        # --- front-end -----------------------------------------------------------
+        if (
+            redirect is not None
+            and redirect.complete is not None
+            and cycle + 1 >= redirect.complete + ua.mispredict_penalty
+        ):
+            redirect = None
+        if waiting is None and redirect is None:
+            for pos in fe.deliver(ua.idq_size - idq_uops):
+                idq.append(pos)
+                idq_uops += max(1, body[stream[pos][1]].fused_uops)
+                if fe.stop[pos]:
+                    waiting = pos
         cycle += 1
 
-    return _summarize(retired, body, iterations, cycle)
+    return _summarize(retired, body, iterations, cycle, measure_from)
 
 
-def _summarize(retired: list[_InstState], body: list[LoweredInstr], iterations: int, cycles: int) -> SimResult:
+def _summarize(
+    retired: list[_InstState], body: list[LoweredInstr], iterations: int, cycles: int, measure_from: int | None
+) -> SimResult:
     records: list[InstRecord] = []
     for inst in retired:
         execs = [u for u in inst.uops if u.dispatch is not None]
@@ -216,7 +243,7 @@ def _summarize(retired: list[_InstState], body: list[LoweredInstr], iterations: 
     end_retire: dict[int, int] = {}
     for r in records:
         end_retire[r.it] = max(end_retire.get(r.it, 0), r.retire)
-    start = iterations // 2
+    start = iterations // 2 if measure_from is None else min(measure_from, iterations - 2)
     span = iterations - 1 - start
     cpi = (end_retire[iterations - 1] - end_retire[start]) / span if span > 0 else float(cycles)
 

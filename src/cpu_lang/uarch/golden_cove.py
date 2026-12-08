@@ -52,6 +52,16 @@ GOLDEN_COVE = Uarch(
     ),
     dram_latency=400,
     fill_buffers=16,
+    # Front-end (Intel optimization manual, Chips and Cheese): uop cache 4K uops, 8 uops/cycle;
+    # 6 legacy decoders fed by 32 aligned bytes/cycle; 144-entry uop queue; one taken branch
+    # per cycle; taken branches execute on p6 only (p0 handles predicted not-taken ones).
+    dsb_width=8,
+    decode_width=6,
+    fetch_bytes=32,
+    idq_size=144,
+    taken_per_cycle=1,
+    taken_branch_ports=frozenset({6}),
+    mispredict_penalty=15,
     sources=("uops.info (ADL-P)", "Agner Fog, instruction tables", "Chips and Cheese, Golden Cove"),
     costs={
         # --- integer ---

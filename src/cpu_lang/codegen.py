@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
-from cpu_lang.ir import ImmOp, IrInstr, IrLabel, IrLoop, IrNode, IrOperand, LabelOp, MemOp, Program, RegOp
+from collections.abc import Callable
+
+from cpu_lang.ir import ImmOp, IrFunction, IrInstr, IrLabel, IrLoop, IrNode, IrOperand, LabelOp, MemOp, Program, RegOp
 
 
 def _mem(m: MemOp) -> str:
@@ -36,16 +38,31 @@ def instr_text(i: IrInstr) -> str:
     return f"{i.mnemonic} {ops}".rstrip()
 
 
-def _emit(nodes: list[IrNode], out: list[str]) -> None:
+type Marker = Callable[[IrInstr], str | None]
+
+
+def _emit(nodes: list[IrNode], out: list[str], mark: Marker | None = None) -> None:
     for n in nodes:
         if isinstance(n, IrLoop):
-            out.append("    .p2align 4")
+            out.append(f"    .p2align {LOOP_ALIGN_LOG2}")
             out.append(f"{n.label}:")
-            _emit(n.body, out)
+            _emit(n.body, out, mark)
         elif isinstance(n, IrLabel):
             out.append(f"{n.name}:")
         else:
+            if mark is not None and (name := mark(n)) is not None:
+                out.append(f"{name}:")
             out.append(f"    {instr_text(n):<44} # {n.line}: {n.source}")
+
+
+LOOP_ALIGN_LOG2 = 4  # loops start on a 16-byte boundary
+
+
+def function_asm(fn: IrFunction, mark: Marker | None = None) -> str:
+    """One function alone, optionally with a label before chosen instructions (to measure the layout)."""
+    out = ["    .intel_syntax noprefix", "    .text", "    .p2align 6", f"{fn.name}:"]
+    _emit(fn.body, out, mark)
+    return "\n".join([*out, ""])
 
 
 def generate(program: Program, source_name: str = "<input>") -> str:

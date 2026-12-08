@@ -17,6 +17,7 @@ from cpu_lang.ir import Level, Program
 from cpu_lang.report import print_bench, print_diagnostics, print_loop
 from cpu_lang.sim import analyze_loop
 from cpu_lang.sim import predictor as predictors
+from cpu_lang.sim.frontend import Source
 from cpu_lang.uarch import DEFAULT, UARCHS, Uarch, costs, uops_info
 
 app = typer.Typer(
@@ -119,6 +120,9 @@ def sim(  # noqa: PLR0917 - typer maps parameters to CLI options
         str, typer.Option(help=f"prédicteur de branchement ({', '.join(predictors.PREDICTORS)})")
     ] = predictors.DEFAULT,
     prefetch: Annotated[bool, typer.Option(help="simuler les prefetchers matériels")] = True,
+    frontend: Annotated[
+        Source, typer.Option(help="source des uops: dsb (uop cache) ou mite (décodeurs legacy, cache froid)")
+    ] = Source.DSB,
 ) -> None:
     """Simule les boucles sur le modèle de microarchitecture et vérifie les @expect."""
     program, ua = _load(file, uarch)
@@ -155,6 +159,7 @@ def sim(  # noqa: PLR0917 - typer maps parameters to CLI options
                     warm=not cold,
                     prefetch=prefetch,
                     predictor_kind=predictor,
+                    source=frontend,
                 )
             other = None
             if compare:

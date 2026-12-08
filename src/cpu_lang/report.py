@@ -12,11 +12,13 @@ from cpu_lang.bench import BenchResult
 from cpu_lang.ir import Diagnostic, Level
 from cpu_lang.mca import McaResult
 from cpu_lang.sim.analysis import LoopReport
+from cpu_lang.sim.frontend import Source
 from cpu_lang.sim.pipeline import InstRecord
 
 TIMELINE_LEGEND = "D renommage · = attente opérandes/port · e exécution · - attente retrait · R retrait"
 HYPOTHESES = (
-    "Hypothèses: loads toujours en L1, branchements toujours prédits, pas d'aliasing store→load. "
+    "Hypothèses: loads toujours en L1, branchements toujours prédits, pas d'aliasing store→load, "
+    "pas de LSD, fonction alignée sur 64 o. "
     "Coûts: mesures uops.info (CC BY 3.0) sinon table manuelle ; certaines latences sont des bornes sup."
 )
 
@@ -43,6 +45,7 @@ def _summary(r: LoopReport) -> Table:
     for b in r.bounds:
         mark = Text(" ◀ goulot", style="bold red") if b is worst and b.cycles > 0 else Text("")
         t.add_row(f"borne {b.kind}", Text.assemble(f"{b.cycles:.2f}  ", (b.detail, "dim"), mark))
+    t.add_row("front-end", _frontend_text(r))
     t.add_row("registres", f"{r.gpr_used}/16 gpr · {r.vec_used}/{r.uarch.vector_regs} vecteur")
     measured = sum(1 for li in r.body if li.measured)
     style = "green" if measured == len(r.body) else "yellow"
@@ -61,6 +64,33 @@ def _summary(r: LoopReport) -> Table:
     return t
 
 
+def _sizes(r: LoopReport) -> list[int]:
+    """Encoded size in bytes of each body entry (a macro-fused pair counts both instructions)."""
+    if r.layout is None:
+        return []
+    at = {id(i): k for k, i in enumerate(r.loop.instrs())}
+    return [sum(r.layout.lengths[at[id(i)]] for i in li.instrs) for li in r.body]
+
+
+def _frontend_text(r: LoopReport) -> Text:
+    ua = r.uarch
+    if r.source is Source.MITE:
+        src = f"décodeurs legacy (MITE): {ua.fetch_bytes} o alignés, {ua.decode_width} instr./cycle"
+    else:
+        src = f"uop cache (DSB): {ua.dsb_width} uops/cycle"
+    out = Text(src)
+    if r.layout is not None:
+        lay = r.layout
+        out.append(
+            f" · {lay.size} o sur {lay.lines()} ligne(s) de 64 o, début à +{lay.start % 64}",
+            style="dim",
+        )
+    elif r.layout_error:
+        out.append(f" · disposition inconnue ({r.layout_error})", style="dim")
+    out.append(f" · {r.taken_per_iter:.2g} saut(s) pris/itér.", style="dim")
+    return out
+
+
 def _ports_table(r: LoopReport) -> Table:
     used = sorted(
         {p for usage in r.sim.port_usage for p in usage} | {p for li in r.body for u in li.uops for p in u.ports}
@@ -70,6 +100,9 @@ def _ports_table(r: LoopReport) -> Table:
     )
     t.add_column("ligne", justify="right", style="dim")
     t.add_column("instruction")
+    sizes = _sizes(r)
+    if sizes:
+        t.add_column("o", justify="right", style="dim")
     for p in used:
         t.add_column(r.uarch.port_name(p), justify="right")
     t.add_column("notes", style="dim")
@@ -85,16 +118,23 @@ def _ports_table(r: LoopReport) -> Table:
         text = Text(li.text, style="bold magenta" if crit else "")
         if crit:
             text.append(" ◆", style="magenta")
+        size = [str(sizes[idx])] if sizes else []
         t.add_row(
-            str(li.line), text, *(cell(r.sim.port_usage[idx].get(p, 0.0)) for p in used), Text("; ".join(li.notes))
+            str(li.line),
+            text,
+            *size,
+            *(cell(r.sim.port_usage[idx].get(p, 0.0)) for p in used),
+            Text("; ".join(li.notes)),
         )
     cpi = r.sim.cycles_per_iter or 1.0  # port occupancy of the pipeline run
     totals = [r.sim.port_totals.get(p, 0.0) for p in used]
     t.add_section()
-    t.add_row("", Text("total", style="bold"), *(Text(f"{v:.2f}", style="bold") for v in totals), "")
+    pad = [""] if sizes else []
+    t.add_row("", Text("total", style="bold"), *pad, *(Text(f"{v:.2f}", style="bold") for v in totals), "")
     t.add_row(
         "",
         Text("occupation", style="bold"),
+        *pad,
         *(Text(f"{v / cpi:.0%}", style="bold red" if v / cpi >= 0.95 else "") for v in totals),
         "",
     )

@@ -119,7 +119,11 @@ def _compatible(ours: IrInstr, v: Variant, *, strict_mem: bool) -> bool:
                 if not kind.startswith("i"):
                     return False
                 bits = int(kind[1:])
-                if not -(1 << (bits - 1)) <= value < (1 << bits):
+                # narrower than the operation: sign-extended (add r64, imm8: -128..127)
+                dest = ours.operands[0]
+                width = dest.info.bits if isinstance(dest, RegOp) else 64
+                top = (1 << bits) if bits >= width else (1 << (bits - 1))
+                if not -(1 << (bits - 1)) <= value < top:
                     return False
             case LabelOp():
                 if kind != "rel":

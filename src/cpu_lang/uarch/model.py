@@ -62,6 +62,13 @@ class Uarch:
     caches: tuple[CacheSpec, ...] = ()
     dram_latency: int = 300
     fill_buffers: int = 16  # outstanding L1 misses
+    # front-end
+    dsb_width: int = 6  # uops/cycle delivered by the uop cache
+    decode_width: int = 4  # legacy decoders: instructions/cycle
+    fetch_bytes: int = 16  # legacy decode: bytes fetched per cycle (aligned window)
+    idq_size: int = 64  # uop queue between the front-end and rename
+    taken_per_cycle: int = 1  # taken branches the front-end follows per cycle
+    taken_branch_ports: frozenset[int] = frozenset()  # ports able to execute a taken branch (empty: any)
     mispredict_penalty: int = 15  # cycles from the resolution of a mispredicted branch to renaming the right path
     costs: dict[str, Cost] = field(default_factory=dict)
     sources: tuple[str, ...] = ()
