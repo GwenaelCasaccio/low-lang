@@ -6,7 +6,7 @@ import math
 from dataclasses import dataclass, field
 
 from cpu_lang import isa
-from cpu_lang.ir import BOTTLENECKS, IrFunction, IrInstr, IrLoop, MemOp, Program, RegOp
+from cpu_lang.ir import BOTTLENECKS, CODE_METRICS, IrFunction, IrInstr, IrLoop, MemOp, Program, RegOp
 from cpu_lang.registers import RegClass
 from cpu_lang.sim import frontend, icache, memory, predictor
 from cpu_lang.sim.code import Code, CodeError, loop_code
@@ -450,6 +450,11 @@ def analyze_loop(
         metrics["line_splits_per_iter"] = prof.splits_per_iter
     if stats:
         metrics["mispredicts_per_iter"] = report.mispredicts_per_iter
+    if foot is not None:  # what the loop executes, against the L1i, the uop cache, the BTB
+        metrics["code_lines"] = float(foot.lines)
+        metrics["code_uops"] = float(foot.uops)
+        metrics["branch_sites"] = float(foot.branch_sites)
+        metrics["l1i_misses_per_iter"] = report.l1i_misses_per_iter  # 0 when it fits: not simulated
     missing: list[str] = []
     for e in loop.expects:
         if e.uarch and e.uarch != ua.key:
@@ -459,6 +464,9 @@ def analyze_loop(
             same = kind == BOTTLENECKS.get(e.word)
             name = next((k for k, v in BOTTLENECKS.items() if v == kind), kind)
             report.expects.append(ExpectResult(e, 0.0, same == (e.op == "=="), word=name))
+        elif e.metric == "frontend":
+            got = str(report.source)
+            report.expects.append(ExpectResult(e, 0.0, (got == e.word) == (e.op == "=="), word=got))
         elif e.metric in metrics:
             actual = metrics[e.metric]
             report.expects.append(ExpectResult(e, actual, _check(actual, e.op, e.value)))
@@ -479,7 +487,15 @@ def analyze_loop(
         report.hints.append(_split_hint(prof, instrs))
     if prof is not None and prof.aliasing_per_iter >= ALIASING_HINT:
         report.hints.append(_aliasing_hint(prof, instrs))  # indices in the loop and its callees
-    report.hints += [f"@expect({m} ...) ignoré: il faut des tailles de données (@data ou --data)." for m in missing]
+    report.hints += [
+        f"@expect({m} ...) ignoré: "
+        + (
+            "il faut la disposition du code (GNU as)."
+            if m in CODE_METRICS
+            else "il faut des tailles de données (@data ou --data)."
+        )
+        for m in missing
+    ]
     return report
 
 

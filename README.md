@@ -106,7 +106,7 @@ sur son cœur ; sur un seul modèle, le rapport signale les contrats d'un autre 
 | expression | `acc += x * [b + i*4]`, `h = (h ^ k) * 31 + (k >> 7)`, `[p + 8] += 1` ; voir « Couche haut niveau » |
 | instruction | mnémonique x86 Intel, opérandes = variables, registres, immédiats, `[base + index*k + disp]` |
 | boucle | `do { ... } while (i < n)` → `cmp` + `jcc` (non signé : `jb`) ; `while (signed i < n)` → `jl` |
-| contrat | `@expect(cycles_per_iter <= 1.5)`, `cycles_per_element`, `uops_per_iter`, `l1_misses_per_iter`, `mispredicts_per_iter`, `spills_per_iter`, `footprint_kib`, `bottleneck == ports` |
+| contrat | `@expect(cycles_per_iter <= 1.5)`, `cycles_per_element`, `uops_per_iter`, `l1_misses_per_iter`, `mispredicts_per_iter`, `spills_per_iter`, `footprint_kib`, `bottleneck == ports` ; code : `code_lines`, `code_uops`, `branch_sites`, `l1i_misses_per_iter`, `frontend == lsd` |
 | saut libre | `fin:` puis `jne fin`, `jmp fin` ; `@branch(taken = 5%)` devant un saut conditionnel ; un saut vers un label hors de la boucle la termine |
 | fonction typée | `fn sq(x: f32) -> f32 { return x * x }`, `y = sq(a[i])`, `f(a, n)` : arguments et résultat System V ; `ret` (et `vzeroupper` si des ymm servent) implicites en fin de fonction |
 | appel à la main | `call f` (fonction du même fichier), `push`/`pop`, `ret` |
@@ -777,6 +777,21 @@ Une boucle de 4200 instructions AVX de 9 octets (37 Ko) déborde des deux : 63 d
 itération, décodeurs legacy. Hypothèses : le L1i ne partage pas le L2/L3 avec les données
 dans le modèle, l'uop cache est une capacité globale (sa géométrie n'est pas publiée), pas
 d'iTLB.
+
+**Contrats sur le code.** Que le code tienne dans le L1i ou l'uop cache se vérifie comme le
+reste, par `@expect` sur la boucle (son corps et les fonctions qu'elle appelle) :
+
+```
+@expect(frontend == lsd)             // d'où viennent les uops : lsd | dsb | mite
+@expect(code_lines <= 2)             // lignes de 64 o exécutées
+@expect(code_uops <= 4096)           // capacité de l'uop cache (Golden Cove)
+@expect(branch_sites <= 64)          // sauts à garder dans le BTB
+@expect(l1i_misses_per_iter == 0)    // en régime établi : le code reste dans le L1i
+```
+
+Un déroulage trop généreux, une fonction appelée qui grossit, un `comptime for` de trop :
+le contrat échoue (`sim` sort en 1) au lieu de laisser le front-end ralentir en silence.
+Le passage à froid (premier appel), lui, est un coût unique affiché à part.
 
 **LSD (loop stream detector).** Sur Golden Cove, une boucle sans branchement interne ni appel
 dont les uops tiennent dans l'IDQ (144) est rejouée depuis cette file : jusqu'à 6 uops par

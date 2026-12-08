@@ -14,7 +14,11 @@ from cpu_lang.syntax import BranchProfile, Distribution, Expect, Global
 METRICS = frozenset({
     "cycles_per_iter", "cycles_per_element", "uops_per_iter", "l1_misses_per_iter", "mispredicts_per_iter",
     "spills_per_iter", "footprint_kib", "aliasing_4k_per_iter", "line_splits_per_iter",
+    # the code itself (the loop and the functions it calls), laid out by GNU as
+    "code_lines", "code_uops", "branch_sites", "l1i_misses_per_iter",
 })  # fmt: skip
+CODE_METRICS = frozenset({"code_lines", "code_uops", "branch_sites", "l1i_misses_per_iter"})
+FRONTENDS = ("lsd", "dsb", "mite")  # @expect(frontend == lsd): where the uops come from
 BOTTLENECKS = {  # name in @expect (ASCII) -> bound of the report
     "ports": "ports",
     "frontend": "front-end",

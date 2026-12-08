@@ -10,6 +10,7 @@ from cpu_lang import calls, exprs, isa
 from cpu_lang import syntax as s
 from cpu_lang.ir import (
     BOTTLENECKS,
+    FRONTENDS,
     METRICS,
     BranchInfo,
     Diagnostic,
@@ -550,8 +551,11 @@ def _check_expect(fn: _Fn, e: s.Expect, loop: s.Loop) -> None:
             fn.error(e.line, f"@expect(bottleneck {e.op} ...): attendu == ou != suivi d'un goulot")
         elif e.word not in BOTTLENECKS:
             fn.error(e.line, f"goulot inconnu '{e.word}' (connus: {', '.join(BOTTLENECKS)})")
+    elif e.metric == "frontend":
+        if e.op not in ("==", "!=") or e.word not in FRONTENDS:
+            fn.error(e.line, f"@expect(frontend == ...): {' | '.join(FRONTENDS)} (LSD, uop cache, décodeurs)")
     elif e.metric not in METRICS:
-        known = ", ".join(sorted(METRICS | {"bottleneck"}))
+        known = ", ".join(sorted(METRICS | {"bottleneck", "frontend"}))
         fn.error(e.line, f"métrique inconnue '{e.metric}' (connues: {known})")
     elif e.word:
         fn.error(e.line, f"@expect({e}): {e.metric} se compare à un nombre")
