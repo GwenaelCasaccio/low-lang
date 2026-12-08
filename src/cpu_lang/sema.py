@@ -354,7 +354,8 @@ def _lower_jump(fn: _Fn, instr: s.Instr) -> IrInstr | None:
         fn.jumps.append((name, instr.line))
         target = fn.label(name)
     branch = BranchInfo(instr.profile, True) if m in isa.JCC else None
-    ir = IrInstr(m, (LabelOp(target),), instr.line, str(instr), branch)
+    extern = m == "call" and (sig := fn.signatures.get(name)) is not None and sig.extern
+    ir = IrInstr(m, (LabelOp(target, extern),), instr.line, str(instr), branch)
     fn.track(ir)
     return ir
 
@@ -742,9 +743,11 @@ def _with_entry_moves(
             dest: RegOp | MemOp = RegOp(alloc.registers[name])
         elif name in alloc.spills:
             size = "qword" if not vec else ("ymmword" if src.info.bits == 256 else "xmmword")
-            dest = MemOp("rsp", None, 1, alloc.spills[name], size)
-            if vec:
+            if t is not None and t.scalar:
+                size, mov = exprs.SIZE_NAME[exprs.ELEM_SIZE[t.name]], "vmovsd" if t.name == "f64" else "vmovss"
+            elif vec:
                 mov = "vmovups"
+            dest = MemOp("rsp", None, 1, alloc.spills[name], size)
         else:
             continue
         moves.append(IrInstr(mov, (dest, src), line, f"{mov} {name}, {abi}", origin=why))
@@ -774,7 +777,7 @@ def analyze(module: s.Module, *, avx512: bool = False) -> tuple[Program, list[Di
         Diagnostic(Level.ERROR, line, msg) for line, msg in exprs.register_structs(module.structs)
     ]
     lowered: dict[str, IrFunction] = {}
-    names = frozenset(f.name for f in module.functions)
+    names = frozenset(f.name for f in [*module.functions, *module.externs])
     writes: dict[str, set[str]] = {}  # function -> registers a call to it may change
 
     def written(name: str) -> set[str]:
@@ -783,6 +786,16 @@ def analyze(module: s.Module, *, avx512: bool = False) -> tuple[Program, list[Di
     # callees first, so that the allocator of a caller knows the registers they write
     order: list[s.Function] = []
     by_name = {f.name: f for f in module.functions}
+    signatures = {f.name: f for f in module.externs} | by_name
+    for f in module.externs:
+        if f.name in by_name:
+            diags.append(Diagnostic(Level.ERROR, f.line, f"extern {f.name}: une fonction du programme porte ce nom"))
+        if f.ret is not None and exprs.type_of(f.ret) is None:
+            diags.append(Diagnostic(Level.ERROR, f.line, f"extern {f.name}: type de retour inconnu '{f.ret}'"))
+        for p in f.params:
+            if exprs.type_of(p.kind) is None:
+                msg = f"extern {f.name}: '{p.name}: {p.kind}' : un type (u64, ptr<u8>, f64...), l'ABI place l'argument"
+                diags.append(Diagnostic(Level.ERROR, p.line, msg))
     state: dict[str, int] = {}
 
     def visit(f: s.Function) -> None:
@@ -802,9 +815,11 @@ def analyze(module: s.Module, *, avx512: bool = False) -> tuple[Program, list[Di
         typed = exprs.fn_calls(f)
         outgoing = 0
         for call in typed:  # arguments and result of a typed call: written at each call
-            if (callee := by_name.get(call.fn)) is None:
+            if (callee := signatures.get(call.fn)) is None:
                 clobbered |= written(call.fn)
                 continue
+            if callee.extern:  # its code is unknown: every caller-saved register
+                clobbered |= written(call.fn)
             for place in exprs.arg_locations(callee.params).values():
                 if isinstance(place, str):
                     clobbered.add(reg_info(place).canonical)  # type: ignore[union-attr]
@@ -812,7 +827,7 @@ def analyze(module: s.Module, *, avx512: bool = False) -> tuple[Program, list[Di
                     outgoing = max(outgoing, place)
             clobbered |= calls.RETURN_REGS
         alloc = exprs.allocate(f, clobbered, strict=bool(typed), outgoing=outgoing)
-        fn = _Fn(f.name, avx512, diags, functions=names, alloc=alloc, signatures=by_name)
+        fn = _Fn(f.name, avx512, diags, functions=names, alloc=alloc, signatures=signatures)
         if f.ret is not None:
             fn.ret = exprs.type_of(f.ret)
             if fn.ret is None:
@@ -874,4 +889,5 @@ def analyze(module: s.Module, *, avx512: bool = False) -> tuple[Program, list[Di
     for ir in lowered.values():
         diags.extend(calls.check_calls(ir, written))
     diags.sort(key=lambda d: d.line)
-    return Program([lowered[f.name] for f in module.functions], list(module.globals)), diags
+    externs = [f.name for f in module.externs]
+    return Program([lowered[f.name] for f in module.functions], list(module.globals), externs), diags

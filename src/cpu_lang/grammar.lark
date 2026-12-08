@@ -1,6 +1,11 @@
 // cpu-lang grammar (LALR). Newlines terminate statements.
 
-start: _NL? (target_decl | function | schedule | global_decl | struct_decl)*
+start: _NL? (target_decl | function | schedule | global_decl | struct_decl | extern_decl)*
+
+// extern fn puts(s: ptr<u8>) -> i32   /   extern fn printf(fmt: ptr<u8>, ...) -> i32
+extern_decl: "extern" "fn" NAME "(" [param ("," param)*] [variadic] ")" ret_type? _NL
+variadic: "," ELLIPSIS
+ELLIPSIS.3: "..."  // above NAME, which accepts dots
 
 // struct P { x: f32, y: f32 }  or one field per line
 struct_decl: "struct" NAME "{" sfield ("," sfield)* "}" _NL

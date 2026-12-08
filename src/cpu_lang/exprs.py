@@ -135,6 +135,7 @@ TYPE_NAMES = ", ".join([*TYPES, "ptr<T>"])
 
 ABI_GPR = ("rdi", "rsi", "rdx", "rcx", "r8", "r9")  # System V integer arguments
 ABI_VEC = 8  # xmm0-7 / ymm0-7
+ARG_REGS = frozenset({*ABI_GPR, "rax", *(f"zmm{k}" for k in range(ABI_VEC))})  # written to set up a call
 POOL_GPR = ("rax", "rcx", "rdx", "rsi", "rdi", "r8", "r9", "r10", "r11")  # caller-saved
 SAVED_GPR = ("rbx", "rbp", "r12", "r13", "r14", "r15")  # callee-saved: push at the entry, pop before ret
 POOL_VEC = 16
@@ -276,7 +277,10 @@ RED_ZONE = 128  # System V: bytes below rsp that a leaf function may use without
 
 
 def spill_slot(disp: int, t: Type) -> s.Mem:
-    size = "qword" if t.cls is RegClass.GPR else ("ymmword" if t.bits == 256 else "xmmword")
+    if t.scalar:  # f32 / f64: vmovss dword, vmovsd qword
+        size = SIZE_NAME[ELEM_SIZE[t.name]]
+    else:
+        size = "qword" if t.cls is RegClass.GPR else ("ymmword" if t.bits == 256 else "xmmword")
     terms = (s.MemTerm("rsp"),) + ((s.MemTerm(None, disp=disp),) if disp else ())
     return s.Mem(terms, size)
 
@@ -326,6 +330,20 @@ def arg_locations(params: tuple[s.Param, ...]) -> dict[str, str | int]:
     return out
 
 
+def _variadic_params(low: Lowerer, call: s.FnCall, fixed: int, line: int) -> tuple[s.Param, ...]:
+    """The arguments after the `...` of a variadic function, typed by themselves: a constant is
+    an i64, a variable its type. Like C, a float goes as an f64 (no f32: write f64(x))."""
+    out: list[s.Param] = []
+    for k, a in enumerate(call.args[fixed:]):
+        t = TYPES["i64"] if isinstance(a, s.Imm) else low.source_type(a)
+        if t.name == "f32":
+            raise low.fail(f"{call.fn}: '{a}' est f32 ; un argument variadique flottant est un double en C : f64({a})")
+        if t.cls is RegClass.VEC and not t.scalar:
+            raise low.fail(f"{call.fn}: '{a}' ({t.name}) : un vecteur ne passe pas par '...'")
+        out.append(s.Param(f"...{k}", t.name, line))
+    return tuple(out)
+
+
 def return_register(t: Type) -> str:
     """rax for an integer or a pointer, xmm0 / ymm0 for a float or a vector."""
     return "rax" if t.cls is RegClass.GPR else sized("zmm0", RegClass.VEC, t.bits)
@@ -352,7 +370,15 @@ def allocate(
         if not strict:
             return False
         lo, hi = span(name)
-        return live is None or any(lo <= c <= hi for c in live.calls)
+        return live is None or any(lo < c < hi for c in live.calls)
+
+    def read_by_call(name: str) -> bool:
+        """Last read as an argument of a call: it need not survive the call, but loading the
+        arguments must not overwrite it before it is read (not in an argument register)."""
+        if not strict or live is None:
+            return False
+        lo, hi = span(name)
+        return any(lo < c == hi for c in live.calls)
 
     has_div = bool(int_divisions(f))
 
@@ -377,7 +403,11 @@ def allocate(
             out.errors.append((p.line, f"'{p.name}': plus de registre vecteur d'argument System V (pile non gérée)"))
             continue
         canonical = reg_info(abi).canonical  # type: ignore[union-attr]
-        if (strict and canonical in clobbered and crosses_call(p.name)) or (canonical in DIV_REGS and at_div(p.name)):
+        if (
+            (strict and canonical in clobbered and crosses_call(p.name))
+            or (canonical in ARG_REGS and read_by_call(p.name))
+            or (canonical in DIV_REGS and at_div(p.name))
+        ):
             out.entry_moves[p.name] = abi  # a call or a div would overwrite it: copied elsewhere at the entry
             continue
         out.registers[p.name] = abi
@@ -409,6 +439,8 @@ def allocate(
             forbid = {r for other, r in holders if overlap(other, n)}
             if crosses_call(n):
                 forbid |= avoid
+            elif read_by_call(n):
+                forbid |= ARG_REGS
             if cls is RegClass.GPR and at_div(n):
                 forbid |= DIV_REGS
             used = {r for _, r in holders}
@@ -1829,14 +1861,18 @@ def lower_call(fn: _Fn, call: s.FnCall, line: int, origin: str, target: s.Name |
     if callee is None:
         fn.error(line, f"appel: fonction inconnue '{call.fn}'")
         return []
-    if len(call.args) != len(callee.params):
-        fn.error(line, f"{call.fn} attend {len(callee.params)} argument(s), {len(call.args)} donné(s)")
+    if len(call.args) != len(callee.params) and not (callee.variadic and len(call.args) > len(callee.params)):
+        at_least = "au moins " if callee.variadic else ""
+        fn.error(line, f"{call.fn} attend {at_least}{len(callee.params)} argument(s), {len(call.args)} donné(s)")
         return []
-    places = arg_locations(callee.params)
     loaded: list[str] = []
     try:
+        params = callee.params + _variadic_params(low, call, len(callee.params), line)
+        places = arg_locations(params)
+        if callee.variadic and any(isinstance(places[p.name], int) for p in params[len(callee.params) :]):
+            raise low.fail(f"{call.fn}: trop d'arguments variadiques (au-delà des registres : non géré)")
         typed: list[tuple[s.Expr, Type, str | int]] = []
-        for p, a in zip(callee.params, call.args, strict=True):
+        for p, a in zip(params, call.args, strict=True):
             t = type_of(p.kind)
             if t is None or p.pin is not None or p.name not in places:
                 raise low.fail(f"{call.fn}: le paramètre '{p.name}' ({p.kind}) n'a pas de type: appel typé impossible")
@@ -1868,7 +1904,13 @@ def lower_call(fn: _Fn, call: s.FnCall, line: int, origin: str, target: s.Name |
                 _load(low, a, t, dest)
                 fn.live_temps.add(dest.info.canonical)  # loaded: no temporary may take it
                 loaded.append(dest.info.canonical)
-        ir = IrInstr("call", (LabelOp(call.fn),), line, f"call {call.fn}", origin=origin)
+        if callee.variadic:  # System V: al = number of vector registers used by a variadic call
+            vectors = sum(1 for _, t, place in typed if isinstance(place, str) and t.cls is RegClass.VEC)
+            if vectors:
+                low.emit("mov", RegOp("eax"), ImmOp(vectors))
+            else:
+                low.emit("xor", RegOp("eax"), RegOp("eax"))
+        ir = IrInstr("call", (LabelOp(call.fn, callee.extern),), line, f"call {call.fn}", origin=origin)
         fn.track(ir)
         low.out.append(ir)
     except _LoweringError:

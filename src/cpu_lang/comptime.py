@@ -114,7 +114,10 @@ def used_names(node: object) -> Iterator[str]:
 
 def _with_globals(body: tuple[s.Stmt, ...], globals_: list[s.Global]) -> tuple[s.Stmt, ...]:
     """A global array used by the function: a pointer variable of the same name, set at the
-    entry by `lea name, [rip + name]` (x86 has no [rip + index] form)."""
+    entry by `lea name, [rip + name]` (x86 has no [rip + index] form). Passed to a function,
+    `puts(MSG)`, it is its address computed in the argument register: `lea rdi, [rip + MSG]`."""
+    arrays = {g.name for g in globals_ if g.count is not None}
+    body = _map_calls(body, lambda c: _addresses(c, arrays))
     used = set(used_names(body))
     first = next((st.line for st in body if hasattr(st, "line")), 0)
     ptrs = tuple(
@@ -123,6 +126,28 @@ def _with_globals(body: tuple[s.Stmt, ...], globals_: list[s.Global]) -> tuple[s
         if g.count is not None and g.name in used
     )
     return ptrs + body
+
+
+def _addresses(call: s.FnCall, arrays: set[str]) -> s.FnCall:
+    args = tuple(s.AddrOf(a.ident) if isinstance(a, s.Name) and a.ident in arrays else a for a in call.args)
+    return dataclasses.replace(call, args=args) if args != call.args else call
+
+
+def _map_calls[T](node: T, f: Callable[[s.FnCall], s.FnCall]) -> T:
+    """node with every typed call replaced by f(call), at any depth."""
+    if isinstance(node, s.FnCall):
+        return f(node)  # type: ignore[return-value]
+    if isinstance(node, tuple):
+        return tuple(_map_calls(x, f) for x in node)  # type: ignore[return-value]
+    if dataclasses.is_dataclass(node) and not isinstance(node, type):
+        changed = {}
+        for fld in dataclasses.fields(node):
+            old = getattr(node, fld.name)
+            new = _map_calls(old, f)
+            if new is not old:
+                changed[fld.name] = new
+        return dataclasses.replace(node, **changed) if changed else node
+    return node
 
 
 def _replace_expects(stmts: tuple[s.Stmt, ...], expects: tuple[s.Expect, ...]) -> tuple[s.Stmt, ...]:

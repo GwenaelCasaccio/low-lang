@@ -434,6 +434,8 @@ class Function:
     data: tuple[tuple[str, int], ...] = ()  # @data(n = 4096): parameter values for the simulation
     contents: tuple[tuple[str, Distribution], ...] = ()  # @data(a = uniform(0, 255)): buffer contents
     ret: str | None = None  # `-> f32`: type of the result (None: no result)
+    extern: bool = False  # `extern fn puts(s: ptr<u8>) -> i32`: defined elsewhere (libc), no body
+    variadic: bool = False  # `extern fn printf(f: ptr<u8>, ...) -> i32`
 
 
 @dataclass(frozen=True)
@@ -484,3 +486,4 @@ class Module:
     uarch: str | None = None
     globals: list[Global] = field(default_factory=list)
     structs: list[Struct] = field(default_factory=list)
+    externs: list[Function] = field(default_factory=list)

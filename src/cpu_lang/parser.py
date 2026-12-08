@@ -29,6 +29,15 @@ class _RetType:
     kind: str
 
 
+@dataclass(frozen=True)
+class _Extern:
+    function: s.Function
+
+
+class _Variadic:
+    pass
+
+
 class ParseError(Exception):
     def __init__(self, message: str, line: int, column: int) -> None:
         super().__init__(f"{line}:{column}: {message}")
@@ -59,6 +68,8 @@ class _ToSyntax(Transformer[Token, s.Module]):
                 module.globals.append(item)
             elif isinstance(item, s.Struct):
                 module.structs.append(item)
+            elif isinstance(item, _Extern):
+                module.externs.append(item.function)
             else:
                 module.target, module.uarch = item
         return module
@@ -84,6 +95,19 @@ class _ToSyntax(Transformer[Token, s.Module]):
             contents,
             ret.kind if ret is not None else None,
         )
+
+    def extern_decl(self, meta: Meta, ch: list[Any]) -> _Extern:
+        name, *params = ch
+        ret = params.pop() if params and isinstance(params[-1], _RetType) else None
+        variadic = bool(params) and isinstance(params[-1], _Variadic)
+        if variadic:
+            params.pop()
+        fixed = tuple(p for p in params if p is not None)
+        fn = s.Function(str(name), fixed, (), meta.line, ret=ret.kind if ret else None, extern=True, variadic=variadic)
+        return _Extern(fn)
+
+    def variadic(self, meta: Meta, ch: list[Any]) -> _Variadic:
+        return _Variadic()
 
     def ret_type(self, meta: Meta, ch: list[str]) -> _RetType:
         return _RetType(ch[0])

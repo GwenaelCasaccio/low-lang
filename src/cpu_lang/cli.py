@@ -88,24 +88,32 @@ def asm(
 @app.command()
 def build(
     file: FileArg,
-    output: Annotated[Path | None, typer.Option("--output", "-o", help="fichier objet (.o)")] = None,
+    output: Annotated[
+        Path | None, typer.Option("--output", "-o", help="exécutable, ou fichier objet avec --obj")
+    ] = None,
+    obj: Annotated[bool, typer.Option("--obj", "-c", help="fichier objet (.o) même s'il y a un main")] = False,
+    debug: Annotated[bool, typer.Option(help="lignes du source (.loc) pour gdb et perf")] = True,
     uarch: UarchOpt = None,
 ) -> None:
-    """Génère l'assembleur puis l'assemble avec GNU as."""
+    """Assemble le programme : un exécutable s'il a un `main` (lié par cc, avec la libc),
+    sinon un fichier objet (.o) à lier avec du C."""
     program, _ = _load(file, uarch)
-    assembler = shutil.which("as")
-    if assembler is None:
-        err.print("[bold red]erreur:[/] GNU as introuvable")
+    executable = not obj and program.function("main") is not None
+    tool = shutil.which("cc") if executable else shutil.which("as")
+    if tool is None:
+        err.print(f"[bold red]erreur:[/] {'cc' if executable else 'GNU as'} introuvable")
         raise typer.Exit(2)
-    out = output or file.with_suffix(".o")
+    out = output or (file.with_suffix("") if executable else file.with_suffix(".o"))
+    text = codegen.generate(program, file.name, debug=str(file.resolve()) if debug else None)
     with tempfile.NamedTemporaryFile("w", suffix=".s") as tmp:
-        tmp.write(codegen.generate(program, file.name))
+        tmp.write(text)
         tmp.flush()
-        res = subprocess.run([assembler, "--64", "-o", str(out), tmp.name], capture_output=True, text=True, check=False)
+        cmd = [tool, "-o", str(out), tmp.name] if executable else [tool, "--64", "-o", str(out), tmp.name]
+        res = subprocess.run(cmd, capture_output=True, text=True, check=False)
     if res.returncode != 0:
         err.print(res.stderr.replace(tmp.name, file.with_suffix(".s").name))
         raise typer.Exit(1)
-    console.print(f"[green]✔[/] {out}")
+    console.print(f"[green]✔[/] {out}" + (" (exécutable)" if executable else ""))
 
 
 @app.command()

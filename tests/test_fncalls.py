@@ -48,15 +48,17 @@ def test_callers_variables_avoid_what_the_callee_writes() -> None:
 
 def test_recursion_keeps_values_in_callee_saved_registers() -> None:
     fib = _program()["fib"]
-    assert {fib.allocated[v] for v in ("n", "a", "b")} <= {"rbx", "rbp", "r12", "r13", "r14", "r15"}
+    assert {fib.allocated[v] for v in ("n", "a")} <= {"rbx", "rbp", "r12", "r13", "r14", "r15"}
+    assert fib.allocated["b"] == "rax"  # set by the last call, read at once: need not survive one
     texts = _texts(fib)
-    assert texts[:4] == ["push rbx", "push rbp", "push r12", "mov rbx, rdi"]
+    assert texts[:4] == ["push rbx", "push rbp", "sub rsp, 8", "mov rbx, rdi"]
     assert texts.count("call fib") == 2
 
 
 def test_stack_arguments_at_the_bottom_of_the_frame() -> None:
     texts = _texts(_program()["call_pick"])
-    assert "mov qword ptr [rsp], rbx" in texts and "mov qword ptr [rsp + 8], 40" in texts
+    assert "mov qword ptr [rsp], r11" in texts and "mov qword ptr [rsp + 8], 40" in texts  # n: out of rdi
+    assert not any(t.startswith("push") for t in texts)  # n is read by the call: no callee-saved register
     assert texts[texts.index("call pick") - 1] == "mov r9, 6"
 
 

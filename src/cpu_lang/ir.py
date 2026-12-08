@@ -57,6 +57,7 @@ class ImmOp:
 @dataclass(frozen=True)
 class LabelOp:
     label: str
+    extern: bool = False  # a function of another object (libc): `call puts@PLT`
 
 
 type IrOperand = RegOp | MemOp | ImmOp | LabelOp
@@ -206,6 +207,7 @@ class IrFunction:
 class Program:
     functions: list[IrFunction]
     globals: list[Global] = field(default_factory=list)
+    externs: list[str] = field(default_factory=list)  # functions defined elsewhere (libc)
 
     def function(self, name: str) -> IrFunction | None:
         return next((f for f in self.functions if f.name == name), None)

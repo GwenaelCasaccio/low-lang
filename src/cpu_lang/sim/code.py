@@ -58,6 +58,10 @@ def loop_code(fn: IrFunction, loop: IrLoop, program: Program | None = None) -> C
         name = pending.pop(0)
         if name is None or name in seen:
             continue
+        if program is not None and name in program.externs:
+            raise CodeError(
+                f"appel de '{name}' (externe, libc) : son code n'est pas connu, la boucle n'est pas simulée"
+            )
         seen.add(name)
         callee = fn if name == fn.name else (program.function(name) if program is not None else None)
         if callee is None:

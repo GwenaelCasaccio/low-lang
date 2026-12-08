@@ -46,7 +46,8 @@ mise run sync     # dépendances (uv sync)
 ```sh
 uv run cpu-lang check examples/dot.cl          # vérifications (registres, ABI, lectures avant écriture)
 uv run cpu-lang asm   examples/dot.cl          # assembleur x86-64 (syntaxe Intel, GNU as)
-uv run cpu-lang build examples/dot.cl -o dot.o # assemble avec GNU as
+uv run cpu-lang build examples/dot.cl -o dot.o # fichier objet (GNU as), à lier avec du C
+uv run cpu-lang build examples/hello.cl -o hello && ./hello  # avec un main : exécutable (cc, libc)
 uv run cpu-lang sim   examples/dot.cl          # simulation + vérification des @expect
 uv run cpu-lang sim   examples/dot.cl -t 3 -f dot_4acc   # timeline sur 3 itérations, une seule fonction
 uv run cpu-lang sim   examples/dot.cl --compare  # second avis : llvm-mca (-mcpu=alderlake)
@@ -112,6 +113,7 @@ sur son cœur ; sur un seul modèle, le rapport signale les contrats d'un autre 
 | condition | `if (x >= 128) { ... } else { ... }` → `cmp` + saut inverse ; `else if`, `&&`, `\|\|`, `!` ; `@branch(taken = 30%)` ou `@branch(pattern = "TTN")` |
 | types | `u8 u16 u32 u64 i8 i16 i32 i64 bool f32 f64`, vecteurs `f32x8`..., `ptr<T>` ; conversions `u8(x)`, `f32(i)`, `i64(f)` ; `b = x < y` (setcc) ; `if (b)` |
 | données | `const N = 64`, `const T: [u8; 4] = [1, 2, 3, 4]`, `const MSG = "salut"` (.rodata), `global hits: u64 = 0` (.data/.bss), `var buf: [f32; 64]` (pile) |
+| programme | `extern fn puts(s: ptr<u8>) -> i32`, `extern fn printf(f: ptr<u8>, ...) -> i32` (libc) ; `fn main() -> i32` ; `cpu-lang build` → exécutable, lignes du `.cl` pour gdb |
 | struct | `struct P { x: f32, y: f32 }` (disposition C) ; `p: ptr<P>`, `p[i].x`, `p += 1` (avance de `sizeof(P)`) ; `var ps: [P; 8]` |
 | division | `q = a / b`, `r = a % b`, `x /= n` : `div`/`idiv` (rdx:rax), par 2^k non signé : `shr`/`and` ; flottants : `vdivss`/`vdivps` |
 | contrôle | `while (c) { ... }`, `for (i = 0; i < n; i += 1) { ... }`, `break`, `continue` ; blocs d'une ligne : `if (x > K) { x = K }` |
@@ -679,6 +681,31 @@ l'adressage se voit :
   4 fois plus de lignes à faire venir pour la même somme.
 - les champs étroits se lisent comme les éléments étroits (`movzx` pour un `u8`).
 
+### Programmes autonomes : `main`, la libc, gdb
+
+`examples/hello.cl`. `cpu-lang build` produit un exécutable si le programme a un `main`
+(lié par `cc`, donc avec la libc), sinon un fichier objet (`--obj` le force). Ce que coûte
+un appel à du code que le compilateur ne voit pas reste lisible :
+
+- **`extern fn puts(s: ptr<u8>) -> i32`** : `call puts@PLT`, un saut indirect par la PLT vers
+  la libc chargée au lancement. Son code est inconnu : tous les registres caller-saved sont
+  perdus (pour une fonction du programme, seuls ceux qu'elle écrit vraiment).
+- **ce qui survit à l'appel** : une variable lue *après* l'appel va dans un registre
+  callee-saved (`push rbx` à l'entrée) ou, pour un flottant, en mémoire : System V n'a aucun
+  registre vectoriel callee-saved. Une variable dont la dernière lecture est l'argument même
+  de l'appel n'a pas à survivre : elle reste dans un registre caller-saved, hors des
+  registres d'arguments (charger `rsi` ne doit pas écraser ce qu'on lira pour `rdx`).
+- **variadiques** (`printf(f: ptr<u8>, ...)`) : `al` = nombre de registres vectoriels passés
+  (`mov eax, 1` / `xor eax, eax`), et un flottant y est un `f64` comme en C : passer un `f32`
+  est une erreur qui demande `f64(x)`.
+- **chaînes en argument** : `puts(HELLO)` calcule l'adresse dans le registre d'argument,
+  `lea rdi, [rip + HELLO]`, sans garder de pointeur dans un registre.
+- **infos de débogage** : `build` émet `.file` / `.loc` (table de lignes DWARF) : `gdb ./hello`,
+  `break hello.cl:35`, `perf annotate` relie les instructions aux lignes du `.cl`
+  (`asm` ne les émet pas, pour rester lisible).
+- **limite** : le simulateur ne voit pas dans la libc ; une boucle qui l'appelle est
+  analysée statiquement mais pas simulée (le rapport le dit).
+
 ### Fonctions typées
 
 `fn f(a: ptr<f32>, n: u64) -> f32` déclare ses paramètres et son résultat ; `y = f(a, n)`,
@@ -934,7 +961,8 @@ src/cpu_lang/
 - [x] Données : tableaux locaux, globales et constantes (.rodata/.data/.bss), chaînes
 - [x] `struct` (disposition C, champs par pointeur, pas non puissance de 2 via lea / imul)
 - [ ] Simulation : dépendance store → load à une adresse calculée (histogramme)
-- [ ] Programmes autonomes : `extern fn` (libc), `cpu-lang build`, `main`, infos de débogage
+- [x] Programmes autonomes : `extern fn` (libc, variadiques), `cpu-lang build` → exécutable avec `main`, `.loc`
+- [ ] Modules (`import`), bibliothèque standard, blocs de test, littéraux flottants et chaînes dans les expressions
 - [ ] GEMM : n quelconque (stores masqués `vmaskmovps`), plusieurs cœurs
 - [x] Spill visible quand les registres manquent (zone rouge, transfert store→load)
 - [x] Spill avec cadre de pile (fonctions qui appellent), choix des variables à évincer selon l'usage
