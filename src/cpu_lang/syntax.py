@@ -281,6 +281,7 @@ class Param:
     kind: str
     line: int
     pin: str | None = None
+    align: int | None = None  # `a: ptr<f32> align 32`: hypothesis on the address, checked against @data
 
 
 @dataclass(frozen=True)

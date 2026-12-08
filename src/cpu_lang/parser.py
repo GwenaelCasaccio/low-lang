@@ -143,8 +143,11 @@ class _ToSyntax(Transformer[Token, s.Module]):
         return s.BinOp(str(name), lhs, rhs)
 
     def param(self, meta: Meta, ch: list[Token | None]) -> s.Param:
-        name, kind, pin = ch
-        return s.Param(str(name), str(kind), meta.line, str(pin) if pin is not None else None)
+        name, kind, pin, align = ch
+        return s.Param(
+            str(name), str(kind), meta.line, str(pin) if pin is not None else None,
+            _int(align) if align is not None else None,
+        )  # fmt: skip
 
     def block(self, meta: Meta, ch: list[s.Stmt]) -> tuple[s.Stmt, ...]:
         return tuple(ch)

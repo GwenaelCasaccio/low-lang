@@ -126,8 +126,10 @@ def _single_loop(fn: IrFunction) -> IrLoop:
     return loops[0]
 
 
-def _arg_kinds(fn: IrFunction, loop: IrLoop) -> tuple[list[int], int, int]:
-    """Classify parameters: size (loop bound), buffer (used in an address) or zero."""
+def _arg_kinds(fn: IrFunction, loop: IrLoop) -> tuple[list[int], int, int, list[int]]:
+    """Classify parameters: size (loop bound), buffer (used in an address) or zero. Buffers are
+    page-aligned plus their `@data(x.offset = ...)`, like in the simulation (same 4K aliasing,
+    same line splits)."""
     instrs = [n for n in fn.body if isinstance(n, IrInstr)] + loop.instrs()
     address = {r for i in instrs for o in i.operands if isinstance(o, MemOp) for r in o.address_regs}
     scale = max((o.scale for i in instrs for o in i.operands if isinstance(o, MemOp) and o.index), default=1)
@@ -136,6 +138,7 @@ def _arg_kinds(fn: IrFunction, loop: IrLoop) -> tuple[list[int], int, int]:
 
     kinds = [0] * 6
     nbuf = 0
+    offsets: list[int] = []
     has_count = False
     for name, reg in fn.params.items():
         info = reg_info(reg)
@@ -145,17 +148,18 @@ def _arg_kinds(fn: IrFunction, loop: IrLoop) -> tuple[list[int], int, int]:
         if info.canonical in address:
             kinds[pos] = 2 + nbuf
             nbuf += 1
+            offsets.append(fn.data.get(f"{name}.offset", 0) % 4096)
         elif info.canonical in bound:
             kinds[pos] = 1
             has_count = True
     if not has_count:
         raise BenchError(f"{fn.name}: aucun paramètre ne borne la boucle, impossible de faire varier la taille")
-    return kinds, nbuf, scale
+    return kinds, nbuf, scale, offsets
 
 
 def build_harness(program: Program, fn: IrFunction, workdir: Path) -> Path:
     loop = _single_loop(fn)
-    kinds, nbuf, scale = _arg_kinds(fn, loop)
+    kinds, nbuf, scale, offsets = _arg_kinds(fn, loop)
     cc = shutil.which("cc") or shutil.which("gcc") or shutil.which("clang")
     if cc is None:
         raise BenchError("aucun compilateur C trouvé (cc, gcc, clang)")
@@ -165,6 +169,7 @@ def build_harness(program: Program, fn: IrFunction, workdir: Path) -> Path:
         .replace("@NBUF@", str(nbuf))
         .replace("@BUF_SCALE@", str(max(scale, 8)))
         .replace("@ARG_KIND@", ", ".join(map(str, kinds)))
+        .replace("@BUF_OFFSET@", ", ".join(map(str, offsets or [0])))
     )
     (workdir / "harness.c").write_text(harness)
     (workdir / "kernel.s").write_text(codegen.generate(program))

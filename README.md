@@ -89,7 +89,7 @@ par le front-end sur Golden Cove, par les ports sur Gracemont.
 | variable typée | `var acc: f32x8 = 0` (registre choisi par l'allocateur), `var i: i64 in rcx` (type + registre) ; paramètres `fn f(p: ptr, n: i64)` |
 | planification | `schedule dot8 = dot(U = 8)` : la fonction avec d'autres valeurs de ses constantes comptime de tête |
 | répétition | `comptime U = 4`, `comptime for k in 0..U { var acc#k: f32x8 = 0 }` : copié à la compilation |
-| pointeur typé | `a: ptr<f32>`, `a[i + 8]` → `[a + i*4 + 32]` |
+| pointeur typé | `a: ptr<f32>`, `a[i + 8]` → `[a + i*4 + 32]` ; `a: ptr<f32> align 32` (hypothèse vérifiée) |
 | réduction | `s = sum(i in 0..n, unroll = U) a[i] * b[i]` (ou `max`, `min`), `k = count(i in 0..n) a[i] > b[i]` : boucle principale, `hsum`, reste générés |
 | élément par élément | `for i in 0..n, unroll = U { c[i] = a[i] * b[i] }` : boucle vectorielle + reste générés |
 | expression | `acc += x * [b + i*4]`, `h = (h ^ k) * 31 + (k >> 7)`, `[p + 8] += 1` ; voir « Couche haut niveau » |
@@ -377,7 +377,14 @@ par élément quel que soit U (ports).
      décale un. Avec `c` 64 octets en avance, chaque load de `mul` touche le store de `c` d'une
      itération plus tôt : le rapport le signale avec la paire load/store, et
      `@expect(aliasing_4k_per_iter == 0)` le vérifie. La pénalité (quelques cycles) n'est pas
-     ajoutée aux cycles simulés.
+     ajoutée aux cycles simulés ;
+   - les **lignes coupées** : un accès qui franchit une frontière de 64 octets fait deux accès
+     L1. Une instruction coupée au moins une fois sur deux reçoit un uop de load (ou d'adresse
+     de store) de plus : `dot_sum` avec `@data(a.offset = 4)` coupe 3 loads sur 12 et passe de
+     4,00 à 5,00 c/itér. (3 ports de load). Métrique `line_splits_per_iter`.
+     `a: ptr<f32> align 32` écrit l'hypothèse d'alignement : un `@data(a.offset = …)` qui la
+     contredit est une erreur. `cpu-lang bench` place ses tableaux comme la simulation (début
+     de page + `offset`), pour mesurer les mêmes effets.
 
    Avec `examples/stream.cl`, la même boucle est limitée par le calcul (32 Ko, 2,0 c/itér.),
    par le L3 (4 Mo, 6,4 c/itér.) ou par la DRAM (64 Mo, 18,3 c/itér.).
@@ -667,5 +674,6 @@ src/cpu_lang/
   `cycles_per_element` (boucles générées), `spills_per_iter`, `footprint_kib`
 - [x] Aliasing 4K détecté sur les adresses de `@data` (`x.offset`, `aliasing_4k_per_iter`)
 - [ ] Pénalité d'aliasing 4K dans le pipeline (à calibrer sur le matériel)
+- [x] Lignes coupées (uop de load en plus), `align N` sur les pointeurs, banc placé comme la simulation
 - [x] Spill visible quand les registres manquent (zone rouge, transfert store→load)
 - [x] Spill avec cadre de pile (fonctions qui appellent), choix des variables à évincer selon l'usage

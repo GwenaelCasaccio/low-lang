@@ -32,6 +32,16 @@ class MemoryProfile:
     # 4K aliasing: (load idx, store idx) -> loads whose bits 11..0 match a store still in flight
     # (within one ROB of instructions) at another address; the load waits for the full check.
     aliasing: Counter[tuple[int, int]] = field(default_factory=Counter)
+    # accesses crossing a 64-byte line: two L1 accesses (instr idx -> count), and executions per idx
+    splits: Counter[int] = field(default_factory=Counter)
+    executions: Counter[int] = field(default_factory=Counter)
+
+    @property
+    def splits_per_iter(self) -> float:
+        return sum(self.splits.values()) / max(1, self.iterations)
+
+    def split_fraction(self, idx: int) -> float:
+        return self.splits[idx] / self.executions[idx] if self.executions[idx] else 0.0
 
     @property
     def aliasing_per_iter(self) -> float:
@@ -114,6 +124,9 @@ def profile(
         last_it = it
         level = access(address, size)
         lines.add(address // LINE)
+        prof.executions[idx] += 1
+        if address % LINE + size > LINE:
+            prof.splits[idx] += 1
         if store:
             stores += 1
             for key in {(address % PAGE) // LINE, ((address + size - 1) % PAGE) // LINE}:

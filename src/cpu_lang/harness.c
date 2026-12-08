@@ -18,6 +18,7 @@
 #define NBUF @NBUF@
 #define BUF_SCALE @BUF_SCALE@
 static const int ARG_KIND[6] = {@ARG_KIND@};  // 0: zero, 1: count, 2+k: buffer k
+static const size_t BUF_OFFSET[] = {@BUF_OFFSET@};  // bytes after a page boundary (@data x.offset)
 // ---------------------------------------------------------------------------
 
 extern void FN(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
@@ -50,10 +51,11 @@ int main(int argc, char **argv) {
     size_t bytes = (size_t)(count * BUF_SCALE + 8192 + 63) & ~(size_t)63;
     uint64_t bufs[NBUF > 0 ? NBUF : 1];
     for (int k = 0; k < NBUF; k++) {
-        float *p = aligned_alloc(64, bytes);
+        size_t total = (bytes + 4096 + 4095) & ~(size_t)4095;  // aligned_alloc: a multiple of the alignment
+        float *p = aligned_alloc(4096, total);  // same page position as the simulation
         if (!p) { perror("aligned_alloc"); return 1; }
-        for (size_t i = 0; i < bytes / sizeof(float); i++) p[i] = 1.0f / (float)(1 + i % 7);
-        bufs[k] = (uint64_t)p;
+        for (size_t i = 0; i < total / sizeof(float); i++) p[i] = 1.0f / (float)(1 + i % 7);
+        bufs[k] = (uint64_t)p + BUF_OFFSET[k];
     }
     uint64_t args[6];
     for (int i = 0; i < 6; i++)

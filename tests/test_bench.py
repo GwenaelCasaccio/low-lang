@@ -21,9 +21,23 @@ def test_cpu_list_parsing() -> None:
 
 def test_parameters_are_classified(examples: Path) -> None:
     fn = compile_ok((examples / "dot.cl").read_text()).functions[0]
-    kinds, nbuf, scale = bench._arg_kinds(fn, bench._single_loop(fn))
+    kinds, nbuf, scale, offsets = bench._arg_kinds(fn, bench._single_loop(fn))
     assert kinds == [2, 3, 1, 0, 0, 0]  # a, b: buffers ; n (rdx): loop bound
-    assert (nbuf, scale) == (2, 4)
+    assert (nbuf, scale, offsets) == (2, 4, [0, 0])
+
+
+def test_buffers_placed_like_the_simulation(tmp_path: Path) -> None:
+    """@data(b.offset = 36): the harness puts b 36 bytes after a page boundary, as simulated."""
+    src = (
+        "@data(n = 1000, b.offset = 36)\nfn f(a: ptr<f32>, b: ptr<f32>, n: u64) {\n    var s: f32\n"
+        "    s = sum(i in 0..n, tail = none) a[i] * b[i]\n    vzeroupper\n    ret\n}"
+    )
+    fn = compile_ok(src).functions[0]
+    assert bench._arg_kinds(fn, bench._single_loop(fn))[3] == [0, 36]
+    if shutil.which("cc") is None:
+        pytest.skip("pas de compilateur C")
+    bench.build_harness(compile_ok(src), fn, tmp_path)  # compiles
+    assert "BUF_OFFSET[] = {0, 36}" in (tmp_path / "harness.c").read_text()
 
 
 def test_parameter_must_be_a_sysv_argument_register() -> None:

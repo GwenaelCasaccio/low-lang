@@ -367,6 +367,28 @@ def _lower_if(fn: _Fn, stmt: s.If) -> list[IrNode]:
     return out
 
 
+def _check_alignment(fn: _Fn, f: s.Function) -> None:
+    """`align N` on a pointer: a power of two up to a page, and the placement given by @data
+    (offset in a page-aligned buffer) must respect it."""
+    data = dict(f.data)
+    for p in f.params:
+        if p.align is None:
+            continue
+        t = exprs.type_of(p.kind)
+        if t is None or (t.name != "ptr" and t.pointee is None):
+            fn.error(p.line, f"align: '{p.name}' n'est pas un pointeur (ptr, ptr<T>)")
+        elif p.align < 1 or p.align > PAGE or p.align & (p.align - 1):
+            fn.error(p.line, f"align {p.align}: une puissance de 2 entre 1 et {PAGE}")
+        elif (offset := data.get(f"{p.name}.offset", 0)) % p.align:
+            fn.error(
+                f.line, f"@data: {p.name}.offset = {offset} contredit `{p.name}: ... align {p.align}` "
+                f"({offset} n'est pas un multiple de {p.align})",
+            )  # fmt: skip
+
+
+PAGE = 4096
+
+
 def _check_expect(fn: _Fn, e: s.Expect, loop: s.Loop) -> None:
     if e.metric == "bottleneck":
         if e.op not in ("==", "!=") or not e.word:
@@ -476,6 +498,7 @@ def analyze(module: s.Module, *, avx512: bool = False) -> tuple[Program, list[Di
         for name, _ in (*f.data, *f.contents):
             if name.removesuffix(".offset") not in params:
                 fn.error(f.line, f"@data: '{name}' n'est pas un paramètre de {f.name}")
+        _check_alignment(fn, f)
         for _name, dist in f.contents:
             if dist.kind not in DISTRIBUTIONS:
                 fn.error(f.line, f"@data: contenu '{dist.kind}' inconnu ({', '.join(DISTRIBUTIONS)})")

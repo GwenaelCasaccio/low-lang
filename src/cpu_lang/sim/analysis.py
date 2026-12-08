@@ -13,7 +13,7 @@ from cpu_lang.sim.code import Code, CodeError, loop_code
 from cpu_lang.sim.frontend import Source
 from cpu_lang.sim.interp import Execution, InterpError, execute
 from cpu_lang.sim.layout import Layout, LayoutError, code_layout
-from cpu_lang.sim.lower import LoweredInstr, lower_body
+from cpu_lang.sim.lower import LoweredInstr, Uop, UopKind, lower_body
 from cpu_lang.sim.pipeline import LoadLatency, SimResult, simulate
 from cpu_lang.syntax import Expect
 from cpu_lang.uarch.model import Uarch
@@ -303,6 +303,8 @@ def analyze_loop(
             prof = memory.profile(fn, loop, ua, values, warm=warm, prefetch=prefetch, run=run)
         except InterpError as exc:
             errors.append(str(exc))
+    if prof is not None:
+        _split_accesses(body, position, prof, ua)
 
     # Iterations simulated in the pipeline: a window in the middle of the execution.
     paths: list[tuple[int, ...]] | None = None
@@ -441,6 +443,7 @@ def analyze_loop(
         metrics["l1_misses_per_iter"] = prof.l1_misses_per_iter()
         metrics["footprint_kib"] = prof.footprint / 1024
         metrics["aliasing_4k_per_iter"] = prof.aliasing_per_iter
+        metrics["line_splits_per_iter"] = prof.splits_per_iter
     if stats:
         metrics["mispredicts_per_iter"] = report.mispredicts_per_iter
     missing: list[str] = []
@@ -460,6 +463,8 @@ def analyze_loop(
     report.gpr_used = sum(1 for c in regs.values() if c is RegClass.GPR)
     report.vec_used = sum(1 for c in regs.values() if c is RegClass.VEC)
     report.hints = _hints(report, pb, pset, fb, db)
+    if prof is not None and prof.splits_per_iter >= ALIASING_HINT:
+        report.hints.append(_split_hint(prof, instrs))
     if prof is not None and prof.aliasing_per_iter >= ALIASING_HINT:
         report.hints.append(_aliasing_hint(prof, instrs))  # indices in the loop and its callees
     report.hints += [f"@expect({m} ...) ignoré: il faut des tailles de données (@data ou --data)." for m in missing]
@@ -569,6 +574,33 @@ def _taken_hint(r: LoopReport) -> str:
     return (
         f"{r.taken_per_iter:.2g} saut(s) pris par itération: le front-end en suit au plus {ua.taken_per_cycle} par "
         f"cycle{ports}. Pistes: {' ; '.join(advice)}."
+    )
+
+
+def _split_accesses(body: list[LoweredInstr], position: list[int], prof: memory.MemoryProfile, ua: Uarch) -> None:
+    """An access crossing a 64-byte line takes two L1 accesses: one more load (or store address)
+    uop for the instructions split at least one time out of two (the pipeline repeats the same
+    uops every iteration: a rarer split is only reported)."""
+    for idx in sorted(prof.executions):
+        fraction = prof.split_fraction(idx)
+        if fraction < 0.5:
+            continue
+        li = body[position[idx]]
+        first = next((u for u in li.uops if u.kind in (UopKind.LOAD, UopKind.STORE_ADDR)), None)
+        if first is None:
+            continue
+        ports = ua.load_ports if first.kind is UopKind.LOAD else ua.store_addr_ports
+        li.uops.append(Uop(first.kind, ports, first.latency, list(first.reg_srcs), secondary=True))
+        li.notes.append(f"franchit une ligne de 64 o ({fraction:.0%} des exécutions) : un accès L1 de plus")
+
+
+def _split_hint(prof: memory.MemoryProfile, instrs: list[IrInstr]) -> str:
+    idx, _ = prof.splits.most_common(1)[0]
+    return (
+        f"Lignes coupées : {prof.splits_per_iter:.2f} accès/itér. franchissent une frontière de 64 o — "
+        f"« {instrs[idx].source} » (ligne {instrs[idx].line}) dans {prof.split_fraction(idx):.0%} des cas. "
+        "Chaque accès coupé occupe deux fois le port de load (ou de store). Aligner le tableau sur la taille "
+        "des accès (align 32 sur le pointeur, @data(x.offset = multiple de 32)) les supprime."
     )
 
 
