@@ -90,10 +90,12 @@ class FrontEnd:
         """`stop_after`: (iteration, body index) of mispredicted branches: the cycle ends after them.
         `fetch`: the instruction cache; a missing code line stalls the delivery."""
         if source is Source.AUTO:
-            source = Source.DSB
-        if source is Source.MITE and any(u.span is None for u in unit):
-            source = Source.DSB  # no code layout: legacy decode cannot be modeled
+            source = Source.DSB if ua.dsb_uops else Source.MITE
+        if source is Source.DSB and not ua.dsb_uops:
+            source = Source.MITE  # no uop cache on this core
         self.stream, self.unit, self.ua, self.source = stream, unit, ua, source
+        # clustered decoders, or no code layout (no byte windows): decode by blocks
+        self.clustered = ua.decode_clusters > 1 or any(u.span is None for u in unit)
         self.taken = taken_flags(stream, unit)
         stop_after = stop_after or set()
         self.stop = [s in stop_after for s in stream]
@@ -148,7 +150,58 @@ class FrontEnd:
                     break
         return out
 
+    def _clusters(self, room: int) -> list[int]:
+        """Clustered decoders (Gracemont). The code is cut into blocks at taken branches; the
+        branch predictor hands out one block per cycle, to the clusters in turn; each cluster
+        decodes `decode_width` instructions of its block per cycle. Delivery is in order."""
+        if not hasattr(self, "_ready"):
+            self._ready = [False] * len(self.stream)
+            self._starts = [0] + [k + 1 for k in range(len(self.stream)) if self.taken[k] or self.stop[k]]
+            self._cluster: list[tuple[int, int] | None] = [None] * self.ua.decode_clusters  # (next pos, end)
+            self._next_block = 0
+            self._next_stop = [len(self.stream)] * (len(self.stream) + 1)  # first stop at or after k
+            for k in range(len(self.stream) - 1, -1, -1):
+                self._next_stop[k] = k if self.stop[k] else self._next_stop[k + 1]
+        # the predictor hands out one block per cycle (never beyond a mispredicted branch)
+        barrier = self._next_stop[self.pos]
+        for c, cur in enumerate(self._cluster):
+            if cur is None and self._next_block < len(self._starts):
+                start = self._starts[self._next_block]
+                if start >= len(self.stream) or start > barrier:
+                    break
+                end = (
+                    self._starts[self._next_block + 1] if self._next_block + 1 < len(self._starts) else len(self.stream)
+                )
+                self._cluster[c] = (start, end)
+                self._next_block += 1
+                break
+        for c, cur in enumerate(self._cluster):
+            if cur is None:
+                continue
+            p, end = cur
+            decoded = 0
+            while p < end and decoded + self.unit[self.stream[p][1]].instrs <= self.ua.decode_width:
+                self._ready[p] = True
+                decoded += self.unit[self.stream[p][1]].instrs
+                p += 1
+            self._cluster[c] = (p, end) if p < end else None
+        out: list[int] = []
+        while self.pos < len(self.stream) and self._ready[self.pos]:
+            if not self._fetched():
+                break
+            need = self.unit[self.stream[self.pos][1]].uops
+            if need > room:
+                break
+            out.append(self.pos)
+            room -= need
+            self.pos += 1
+            if self.stop[self.pos - 1]:
+                break
+        return out
+
     def _mite(self, room: int) -> list[int]:
+        if self.clustered:
+            return self._clusters(room)
         out: list[int] = []
         decoded = 0
         window_end: int | None = None

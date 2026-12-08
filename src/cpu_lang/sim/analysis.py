@@ -341,10 +341,10 @@ def analyze_loop(
         if not foot.fits_l1i:  # otherwise every fetch hits in steady state: no need to simulate it
             order = [i for p in (paths or [tuple(range(len(body)))]) for i in p]
             fetch_factory = icache.make_fetch(ua, lines, order)
-    if source is Source.AUTO:
+    if not ua.dsb_uops:
+        source = Source.MITE  # no uop cache on this core
+    elif source is Source.AUTO:
         source = Source.MITE if foot is not None and not foot.fits_dsb else Source.DSB
-    if source is Source.MITE and spans is None:
-        source = Source.DSB
     taken = frontend.taken_per_iter(body, paths)
     delivery = frontend.delivery_cycles(
         body, ua, source, spans, paths, iterations, fetch_factory() if fetch_factory else None
@@ -416,6 +416,11 @@ def _frontend_label(  # noqa: PLR0917
 ) -> str:
     if delivery <= rename + _EPS:
         return f"{fused:g} uops fusionnés / {ua.issue_width} par cycle"
+    if source is Source.MITE and ua.decode_clusters > 1:
+        return (
+            f"décodeurs: {ua.decode_clusters} grappes × {ua.decode_width}, un bloc par cycle "
+            f"({taken:.2g} sauts pris/itér.)"
+        )
     if source is Source.MITE:
         return f"décodage legacy: fenêtres de {ua.fetch_bytes} o, {ua.decode_width} instr./cycle"
     return f"{taken:.2g} saut(s) pris/itér., {ua.taken_per_cycle} par cycle au plus (uop cache)"
@@ -465,6 +470,13 @@ def _frontend_hint(r: LoopReport) -> str:
         return (
             f"Limite front-end: {r.fused_uops:g} uops fusionnés pour {ua.issue_width}/cycle. "
             "Réduis le nombre d'instructions (fusions, adressage, déroulage)."
+        )
+    if r.source is Source.MITE and ua.decode_clusters > 1:
+        return (
+            f"Décodeurs en {ua.decode_clusters} grappes de {ua.decode_width}: chaque grappe décode un bloc (jusqu'au "
+            f"saut pris suivant) à {ua.decode_width} instr./cycle, et le prédicteur fournit un bloc par cycle. "
+            f"Ici {r.taken_per_iter:.2g} bloc(s) par itération: un bloc long se décode à {ua.decode_width}/cycle, "
+            "beaucoup de petits blocs sont limités à un par cycle."
         )
     if r.source is Source.MITE and r.layout is not None:
         lay, w = r.layout, ua.fetch_bytes

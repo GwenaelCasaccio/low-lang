@@ -99,7 +99,9 @@ def _code_text(r: LoopReport) -> Text:
 
 def _frontend_text(r: LoopReport) -> Text:
     ua = r.uarch
-    if r.source is Source.MITE:
+    if r.source is Source.MITE and ua.decode_clusters > 1:
+        src = f"décodeurs: {ua.decode_clusters} grappes × {ua.decode_width} instr./cycle (pas d'uop cache)"
+    elif r.source is Source.MITE:
         src = f"décodeurs legacy (MITE): {ua.fetch_bytes} o alignés, {ua.decode_width} instr./cycle"
     else:
         src = f"uop cache (DSB): {ua.dsb_width} uops/cycle"

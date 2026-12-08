@@ -104,9 +104,9 @@ def _cpu_list(text: str) -> list[int]:
     return cpus
 
 
-def performance_cores() -> tuple[int, list[int]]:
-    """PMU type to use and the CPUs it covers (hybrid Intel: cpu_core = P-cores)."""
-    core = Path("/sys/devices/cpu_core")
+def performance_cores(device: str = "cpu_core") -> tuple[int, list[int]]:
+    """PMU type to use and the CPUs it covers (hybrid Intel: cpu_core = P-cores, cpu_atom = E-cores)."""
+    core = Path("/sys/devices") / device
     if core.is_dir():
         return int((core / "type").read_text()), _cpu_list((core / "cpus").read_text())
     return 0, sorted(os.sched_getaffinity(0))
@@ -198,11 +198,11 @@ def measure(
     cpu: int | None = None,
 ) -> BenchResult:
     check_permissions()
-    pmu, cpus = performance_cores()
+    pmu, cpus = performance_cores(ua.pmu_device)
     if cpu is None:
-        cpu = cpus[min(2, len(cpus) - 1)]  # avoid CPU 0, which handles more interrupts
+        cpu = cpus[min(2, len(cpus) - 1)]  # avoid the first CPU, which handles more interrupts
     elif cpu not in cpus:
-        raise BenchError(f"le CPU {cpu} n'est pas un cœur performance (disponibles: {cpus})")
+        raise BenchError(f"le CPU {cpu} n'est pas un cœur {ua.name} (disponibles: {cpus})")
     loop = _single_loop(fn)
     report = analyze_loop(fn, loop, ua)
     with tempfile.TemporaryDirectory(prefix="cpu-lang-bench-") as tmp:

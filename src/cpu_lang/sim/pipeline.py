@@ -115,7 +115,7 @@ def simulate(
     eliminated: list[_UopState] = []
     retired: list[_InstState] = []
     usage = dict.fromkeys(range(ua.port_count), 0)
-    l1_latency = min(ua.load_latency_gpr, ua.load_latency_vec)
+    l1_latency = max(ua.load_latency_gpr, ua.load_latency_vec)  # slower than any L1 hit: a miss
     fill_buffers: list[int] = []  # completion cycles of the L1 misses in flight
     cycle = 0
 
@@ -152,7 +152,7 @@ def simulate(
             choices = u.ports & free
             if not choices:
                 continue
-            miss = u.uop.kind is UopKind.LOAD and u.latency > l1_latency
+            miss = u.uop.kind is UopKind.LOAD and u.latency > l1_latency and not u.uop.secondary
             if miss and len(fill_buffers) >= ua.fill_buffers:
                 continue  # every fill buffer is busy: the L1 miss waits
             port = min(choices, key=lambda p: (usage[p], p))

@@ -27,6 +27,7 @@ class Variant:
     slots: int | None
     slots_indexed: int | None
     latency: tuple[dict[str, Any], ...]
+    throughput: float | None = None
 
 
 @cache
@@ -48,6 +49,7 @@ def load(filename: str) -> dict[str, tuple[Variant, ...]]:
                 v.get("slots"),
                 v.get("slots_indexed"),
                 tuple(v["latency"]),
+                v.get("throughput"),
             )
             for v in variants
         )
@@ -161,9 +163,46 @@ def _exec_latency(v: Variant, instr: IrInstr) -> tuple[int, bool]:
     return best, upper
 
 
+_MOVES = ("mov", "vmov", "vbroadcast")
+
+
+def _register_twin(ua: Uarch, instr: IrInstr, v: Variant) -> Variant:
+    """The register form of a memory form (its throughput is not limited by the loads)."""
+    want = tuple(
+        ("v" if k[1:] in {"128", "256", "512"} else "r") + k[1:] if k.startswith("m") else k for k in v.operands
+    )
+    for w in load(ua.uops_data or "").get(canonical_mnemonic(instr.mnemonic), ()):
+        if w.operands == want:
+            return w
+    return v
+
+
+def _inferred_ports(ua: Uarch, instr: IrInstr, v: Variant) -> list[frozenset[int]]:
+    """Execution uops of a measurement without port information.
+
+    Unit class from the instruction; number of ports = uops / throughput of the register form."""
+    m = instr.mnemonic
+    has_mem = any(isinstance(o, MemOp) for o in instr.operands)
+    if has_mem and m.startswith(_MOVES):
+        return []  # pure load or store: the lowering adds the memory uops
+    twin = _register_twin(ua, instr, v)
+    uops = twin.uops if twin.uops is not None else v.uops or 0
+    if m in isa.STACK:
+        uops = max(0, (v.uops or 0) - 1)  # the implicit stack access is modeled apart
+    if uops == 0:
+        return []
+    cls = "branch" if m in isa.CONTROL else ("vector" if m.startswith("v") else "alu")
+    pool = ua.port_classes[cls]
+    tp = twin.throughput or 1.0
+    k = max(1, min(len(pool), round(uops / tp)))
+    return [frozenset(pool[:k])] * uops
+
+
 def from_uops_info(ua: Uarch, instr: IrInstr, v: Variant) -> Cost:
     sem = isa.semantics(instr.mnemonic)
     indexed = any(isinstance(o, MemOp) and o.index for o in instr.operands)
+    if not v.ports and ua.port_classes:
+        return _inferred_cost(ua, instr, v)
     # `ports_indexed` sometimes omits the un-laminated uop: the uops are those of `ports`.
     groups = parse_ports(v.ports)
     # The lowering adds load and store uops itself: drop them from the measured list.
@@ -186,6 +225,17 @@ def from_uops_info(ua: Uarch, instr: IrInstr, v: Variant) -> Cost:
     if upper:
         notes.append("latence: borne sup.")
     return Cost(tuple(groups), latency, "; ".join(notes), slots=slots, source="uops.info", form=v.form)
+
+
+def _inferred_cost(ua: Uarch, instr: IrInstr, v: Variant) -> Cost:
+    groups = _inferred_ports(ua, instr, v)
+    latency, upper = _exec_latency(v, instr) if groups else (0, False)
+    if groups and latency == 0:
+        latency = 1
+    notes = ["ports déduits du débit mesuré"] if groups else []
+    if upper:
+        notes.append("latence: borne sup.")
+    return Cost(tuple(groups), latency, "; ".join(notes), slots=None, source="uops.info", form=v.form)
 
 
 def lookup(ua: Uarch, instr: IrInstr, shape: str) -> Cost | None:

@@ -32,6 +32,7 @@ class Uop:
     reg_srcs: list[str] = field(default_factory=list)  # canonical registers read
     uop_srcs: list[int] = field(default_factory=list)  # earlier uops of the same instruction
     writes: list[str] = field(default_factory=list)
+    secondary: bool = False  # second piece of a split access: same line, no extra fill buffer
 
 
 @dataclass
@@ -74,7 +75,8 @@ def _lower_one(instr: IrInstr, ua: Uarch) -> LoweredInstr:
     notes: list[str] = []
     modeled = cost is not None
     if cost is None:
-        cost = _FALLBACK
+        alu = ua.port_classes.get("alu")
+        cost = Cost((frozenset(alu),), 1) if alu else _FALLBACK
         notes.append("coût inconnu du modèle: 1 uop ALU, latence 1 supposés")
     else:
         notes.append(f"uops.info: {cost.form}" if cost.source == "uops.info" else "table manuelle")
@@ -107,12 +109,19 @@ def _lower_one(instr: IrInstr, ua: Uarch) -> LoweredInstr:
     if sem.reads_flags:
         reg_srcs.append(FLAGS)
 
+    # Accesses wider than the datapath are split (Gracemont: a ymm load is two 128-bit loads).
+    width = max((r.info.bits for r in regs if r.info.cls is RegClass.VEC), default=0)
+    pieces = max(1, width // ua.datapath_bits)
     uops: list[Uop] = []
     load_idx: int | None = None
     if mem_src is not None:
         lat = ua.load_latency_vec if any(r.info.cls is RegClass.VEC for r in regs) else ua.load_latency_gpr
-        uops.append(Uop(UopKind.LOAD, ua.load_ports, lat, list(mem_src.address_regs)))
-        load_idx = 0
+        uops.extend(
+            Uop(UopKind.LOAD, ua.load_ports, lat, list(mem_src.address_regs), secondary=k > 0) for k in range(pieces)
+        )
+        load_idx = pieces - 1
+        if pieces > 1:
+            notes.append(f"accès {width} bits découpé en {pieces} × {ua.datapath_bits} bits")
 
     writes: list[str] = []
     store: MemOp | None = dest if isinstance(dest, MemOp) else None
@@ -121,7 +130,7 @@ def _lower_one(instr: IrInstr, ua: Uarch) -> LoweredInstr:
     if sem.writes_flags:
         writes.append(FLAGS)
 
-    exec_srcs = [load_idx] if load_idx is not None else []
+    exec_srcs = list(range(pieces)) if load_idx is not None else []
     if cost.ports:
         # All execution uops start from the inputs; the last one delivers the result
         # with the measured latency (the others only occupy their ports).
@@ -143,18 +152,23 @@ def _lower_one(instr: IrInstr, ua: Uarch) -> LoweredInstr:
         kind = UopKind.LOAD if load_idx is not None else UopKind.ELIMINATED
         if load_idx is not None:
             uops[load_idx].writes = writes
+            uops[load_idx].uop_srcs = list(range(load_idx))  # the value needs every piece
         else:
             uops.append(Uop(kind, frozenset(), 0, reg_srcs, [], writes))
 
     if store is not None:
         data_srcs = [len(uops) - 1] if uops else []
         data_regs = [] if uops else reg_srcs
-        uops.append(Uop(UopKind.STORE_ADDR, ua.store_addr_ports, 1, list(store.address_regs)))
-        uops.append(Uop(UopKind.STORE_DATA, ua.store_data_ports, 1, data_regs, data_srcs))
+        for _ in range(pieces):
+            uops.append(Uop(UopKind.STORE_ADDR, ua.store_addr_ports, 1, list(store.address_regs)))
+            uops.append(Uop(UopKind.STORE_DATA, ua.store_data_ports, 1, data_regs, data_srcs))
+        if pieces > 1 and mem_src is None:
+            notes.append(f"écriture {width} bits découpée en {pieces} × {ua.datapath_bits} bits")
 
     # Micro-fusion: a load rides with the first execution uop, sta+std share one slot.
     exec_count = sum(1 for u in uops if u.kind is UopKind.EXEC)
-    fused = cost.slots if cost.slots is not None else max(1, exec_count + (1 if store is not None else 0))
+    stores = pieces if store is not None else 0
+    fused = cost.slots if cost.slots is not None else max(1, exec_count + stores, pieces if mem_src else 1)
     measured = cost.source == "uops.info"
     return LoweredInstr([instr], uops, fused, notes, modeled, measured)
 
@@ -213,7 +227,8 @@ def lower_body(instrs: list[IrInstr], ua: Uarch, targets: set[int] | None = None
     while i < len(instrs):
         cur = _lower_one(instrs[i], ua)
         nxt = instrs[i + 1] if i + 1 < len(instrs) and i + 1 not in targets else None
-        if nxt is not None and nxt.mnemonic in isa.JCC and (fused := _macro_fuse(cur, nxt, ua)) is not None:
+        fusable = ua.macro_fusion and nxt is not None and nxt.mnemonic in isa.JCC
+        if fusable and nxt is not None and (fused := _macro_fuse(cur, nxt, ua)) is not None:
             out.append(fused)
             i += 2
             continue

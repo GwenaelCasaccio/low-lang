@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import functools
 from dataclasses import dataclass, field
 from enum import StrEnum
 
@@ -14,8 +15,8 @@ from cpu_lang.syntax import BranchProfile, Distribution, Expect
 class RegOp:
     name: str
 
-    @property
-    def info(self) -> RegInfo:
+    @functools.cached_property
+    def info(self) -> RegInfo:  # cached: the interpreter reads it for every executed instruction
         info = reg_info(self.name)
         assert info is not None, self.name
         return info

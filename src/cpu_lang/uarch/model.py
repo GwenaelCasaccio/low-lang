@@ -73,6 +73,14 @@ class Uarch:
     taken_per_cycle: int = 1  # taken branches the front-end follows per cycle
     taken_branch_ports: frozenset[int] = frozenset()  # ports able to execute a taken branch (empty: any)
     mispredict_penalty: int = 15  # cycles from the resolution of a mispredicted branch to renaming the right path
+    decode_clusters: int = 1  # independent decoder clusters (Gracemont: 2 x 3), switching at taken branches
+    macro_fusion: bool = True  # cmp/test + jcc fused into one uop
+    datapath_bits: int = 256  # vector width of the execution units and the load/store paths
+    pmu_device: str = "cpu_core"  # /sys/devices/<name>: PMU and CPUs of this core type (hybrid Intel)
+    port_names: tuple[str, ...] = ()  # display names (default p0, p1, ...)
+    # Ports of each unit class, for measured costs without port information (uops.info on
+    # E-cores): the number of ports is deduced from the measured throughput.
+    port_classes: dict[str, tuple[int, ...]] = field(default_factory=dict)
     costs: dict[str, Cost] = field(default_factory=dict)
     sources: tuple[str, ...] = ()
 
@@ -81,4 +89,4 @@ class Uarch:
         return self.costs.get(f"{mnemonic}:{shape}") or self.costs.get(mnemonic)
 
     def port_name(self, p: int) -> str:
-        return f"p{p}"
+        return self.port_names[p] if p < len(self.port_names) else f"p{p}"

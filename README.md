@@ -207,6 +207,34 @@ Hypothèses actuelles : pas d'aliasing store→load (y compris sur la pile) ;
 sans `@data`, loads toujours en L1. Latences et débits des caches : approximations
 (Chips and Cheese, Intel), à calibrer avec `cpu-lang bench`.
 
+### Deux microarchitectures : Golden Cove et Gracemont
+
+L'i7-1260P a deux types de cœurs : `--uarch golden_cove` (P-cores, CPU 0-7, défaut) et
+`--uarch gracemont` (E-cores, CPU 8-15). `cpu-lang uarch list` les affiche, et `bench`
+s'épingle sur le bon type de cœur.
+
+Gracemont diffère sur presque tout ce que le langage rend visible :
+
+| | Golden Cove | Gracemont |
+|---|---|---|
+| front-end | uop cache 4096 uops, 8 uops/cycle | pas d'uop cache : 2 grappes de 3 décodeurs, un bloc par cycle |
+| renommage | 6 de large | 5 de large |
+| ports | 5 ALU, 3 loads, 2 stores | 4 ALU, 2 sauts, 2 loads, 2 stores, 3 vectoriels |
+| vecteur | 256 bits | 128 bits : une opération ymm = 2 uops, un accès ymm = 2 accès |
+| macro-fusion cmp+jcc | oui | non (hypothèse) |
+| L1d / L1i / L2 | 48 Ko / 32 Ko / 1,25 Mo | 32 Ko / 64 Ko / 2 Mo partagé par 4 cœurs |
+
+uops.info ne donne **pas de ports** pour Gracemont, faute de compteurs par port sur ce cœur.
+Le simulateur affecte chaque uop à une classe d'unités (ALU, sauts, vecteur) et déduit le
+nombre de ports du débit mesuré de la forme registre : `add` 0,25 donne 4 ALU, `imul` 0,5
+donne 2 ports, `vpand ymm` (2 uops) 0,67 donne 3 ports. Le rapport l'indique (« ports déduits
+du débit mesuré »).
+
+Quelques résultats : `dot_4acc` passe de 4,0 à 8,0 c/itér. (16 loads de 128 bits sur 2 ports ;
+llvm-mca `-mcpu=gracemont` annonce 6,0, mais uops.info mesure un débit d'un `vmovups ymm`
+par cycle). `falls_through` (`examples/frontend.cl`) passe de 1,0 à 1,5 : un bloc de
+7 instructions se décode à 3 par cycle et par grappe, et les deux grappes se relaient.
+
 ### D'où viennent les coûts
 
 Les uops, ports, latences et slots de renommage viennent des **mesures
@@ -265,8 +293,9 @@ src/cpu_lang/
   isa.py                                   # sémantique des instructions (lu/écrit, flags)
   codegen.py                               # IR → assembleur GNU (Intel)
   uarch/         model.py  golden_cove.py  # modèles de microarchitecture
+                 gracemont.py                # E-cores
                  uops_info.py costs.py      # import uops.info, choix de la forme mesurée
-                 data/adl-p.json           # mesures uops.info (CC BY 3.0)
+                 data/adl-p.json adl-e.json # mesures uops.info (CC BY 3.0)
   sim/           lower.py  analysis.py  pipeline.py
                  code.py                          # la boucle et les fonctions qu'elle appelle
                  interp.py  cache.py  memory.py   # exécution, caches, bande passante
@@ -289,7 +318,8 @@ src/cpu_lang/
 - [ ] Prédicteur de type TAGE, calibré par `bench` (BR_MISP_RETIRED)
 - [x] Front-end : uop cache, décodeurs legacy, sauts pris, tailles d'encodage et alignement
 - [ ] Front-end, suite : LSD, limites par ligne de l'uop cache, mesures (IDQ.*, DSB2MITE)
-- [ ] Modèle Gracemont (E-cores de l'Alder Lake)
+- [x] Modèle Gracemont (E-cores) : grappes de décodeurs, 128 bits, ports déduits du débit
+- [ ] Gracemont : vérifier la macro-fusion et la pénalité de mauvaise prédiction (bench sur E-core)
 - [x] Comparaisons signées, labels et sauts libres, appels (pile, stack engine, RSB)
 - [ ] Fonctions appelées contenant des boucles, récursion
 - [x] Cache d'instructions : L1i, capacité de l'uop cache (choix automatique), BTB, premier passage

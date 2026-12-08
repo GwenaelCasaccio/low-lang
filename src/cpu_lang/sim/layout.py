@@ -10,6 +10,7 @@ Functions are aligned on 64 bytes and loops on 16 bytes, as the code generator d
 
 from __future__ import annotations
 
+import bisect
 import functools
 import shutil
 import subprocess
@@ -66,9 +67,9 @@ def code_layout(functions: list[IrFunction], instrs: list[IrInstr], loop: int) -
 
     source = codegen.functions_asm(functions, mark) + ".Lcl_end:\n"
     symbols = _assemble(source)
-    order = sorted(symbols[n] for n in [*names.values(), ".Lcl_end"])
+    order = sorted({symbols[n] for n in [*names.values(), ".Lcl_end"]})
     offsets = [symbols[names[id(i)]] for i in instrs]
-    lengths = [min(o for o in order if o > off) - off for off in offsets]
+    lengths = [order[bisect.bisect_right(order, off)] - off for off in offsets]  # next marker
     return Layout(tuple(offsets), tuple(lengths), loop)
 
 

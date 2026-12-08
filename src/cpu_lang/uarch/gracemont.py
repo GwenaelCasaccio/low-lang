@@ -1,0 +1,86 @@
+"""Intel Gracemont: the E-cores of Alder Lake (CPUs 8-15 on an i7-1260P).
+
+Measurements: uops.info "ADL-E" (`data/adl-e.json`): uops, throughput and
+latencies, but no port information (the E-core has no per-port counters).
+The execution uops are assigned to a unit class from the instruction (ALU,
+branch, vector), and the number of ports of that class is deduced from the
+measured throughput: `add` 0.25 -> 4 ALUs, `imul` 0.5 -> 2, `vaddps ymm`
+(2 uops) 1.0 -> 2 vector ports, `vpand ymm` 0.67 -> 3.
+
+Structure (Intel optimization manual, Chips and Cheese):
+  - no uop cache: two clusters of 3 decoders; a cluster starts a new block
+    after a taken branch, so straight-line code decodes at 3 per cycle;
+  - allocation 5 wide, retirement 8, ROB 256;
+  - 128-bit vector units and load/store paths: a ymm operation is 2 uops,
+    a ymm load or store 2 accesses;
+  - 4 ALUs, 2 jump ports, 2 loads, 2 store addresses, 2 store data, 3 vector ports.
+
+Hypotheses: no macro-fusion of cmp+jcc; scheduler size and mispredict
+penalty are estimates; load latencies are uops.info upper bounds.
+"""
+
+from __future__ import annotations
+
+from cpu_lang.uarch.model import CacheSpec, Cost, Uarch
+
+NAMES = (
+    "alu0", "alu1", "alu2", "alu3",
+    "jmp0", "jmp1",
+    "ld0", "ld1",
+    "sta0", "sta1",
+    "std0", "std1",
+    "v0", "v1", "v2",
+)  # fmt: skip
+ALU = (0, 1, 2, 3)
+JUMP = (4, 5)
+VECTOR = (12, 13, 14)
+
+GRACEMONT = Uarch(
+    key="gracemont",
+    name="Gracemont",
+    description="Intel Alder Lake E-core (Core 12e gén.)",
+    port_count=len(NAMES),
+    issue_width=5,
+    retire_width=8,
+    rob_size=256,
+    scheduler_size=150,
+    load_ports=frozenset({6, 7}),
+    store_addr_ports=frozenset({8, 9}),
+    store_data_ports=frozenset({10, 11}),
+    branch_ports=frozenset(JUMP),
+    load_latency_gpr=4,  # uops.info: mov r64, m64 address -> result <= 4
+    load_latency_vec=9,  # uops.info: vmovups ymm, m256 address -> result <= 9 (two 128-bit loads)
+    vector_regs=16,
+    avx512=False,
+    llvm_mcpu="gracemont",
+    uops_data="adl-e.json",
+    # L2 shared by a cluster of 4 E-cores; L3 shared with the P-cores (slower from the E-cores).
+    caches=(
+        CacheSpec("L1", 32 * 1024, 8, 4, 32.0),
+        CacheSpec("L2", 2 * 1024 * 1024, 16, 17, 16.0),
+        CacheSpec("L3", 18 * 1024 * 1024, 12, 75, 6.0),
+    ),
+    dram_latency=450,
+    fill_buffers=12,
+    l1i=CacheSpec("L1i", 64 * 1024, 8, 0, 32.0),
+    dsb_uops=0,  # no uop cache
+    btb_entries=5 * 1024,
+    decode_width=3,  # per cluster
+    decode_clusters=2,
+    fetch_bytes=32,
+    idq_size=64,
+    taken_per_cycle=1,
+    mispredict_penalty=12,
+    macro_fusion=False,
+    datapath_bits=128,
+    pmu_device="cpu_atom",
+    port_names=NAMES,
+    port_classes={"alu": ALU, "branch": JUMP, "vector": VECTOR},
+    sources=("uops.info (ADL-E)", "Intel, optimization manual (E-core)", "Chips and Cheese, Gracemont"),
+    costs={
+        # fallback only, for forms uops.info does not cover
+        "mov:rr": Cost((frozenset(ALU),), 1),
+        "lea": Cost((frozenset(ALU),), 1),
+        "jmp": Cost((frozenset(JUMP),), 1),
+    },
+)
