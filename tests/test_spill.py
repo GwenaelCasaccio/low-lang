@@ -14,9 +14,11 @@ FILLERS = "".join(f"    var f{k}: u64 = 0\n" for k in range(8))  # n in rdi: 8 r
 
 
 def _sum(fillers: str, extra: str = "") -> str:
+    """The fillers are used once after the loop: live together across it (they cannot share)."""
+    after = "".join(f"    {line.split()[1].rstrip(':')} += 1\n" for line in fillers.splitlines())
     return (
         f"fn f(n: u64) {{\n    var i: u64 = 0\n{fillers}    var s: u64 = 0\n{extra}"
-        "    do {\n        s += i\n        i += 1\n    } while (i < n)\n    ret\n}"
+        f"    do {{\n        s += i\n        i += 1\n    }} while (i < n)\n{after}    ret\n}}"
     )
 
 
@@ -41,7 +43,7 @@ def _hot_sum(extra: str = "") -> str:
 def test_least_used_go_to_memory_and_one_register_stays_free() -> None:
     f = compile_ok(_sum(FILLERS)).functions[0]
     assert not f.allocated["s"].endswith("(pile)")  # used in the loop: kept in a register
-    # never used: in memory (the last declared ones), slots in declaration order
+    # used once, after the loop: in memory (the last declared ones), slots in declaration order
     assert [f.allocated[v] for v in ("f5", "f6", "f7")] == [
         "[rsp - 8] (pile)",
         "[rsp - 16] (pile)",
@@ -84,7 +86,9 @@ def test_stack_frame_when_the_function_calls() -> None:
 
 
 def test_stack_frame_beyond_the_red_zone() -> None:
-    src = "fn f(p: ptr) {\n" + "".join(f"    var v{k}: f32x8 = 0\n" for k in range(21)) + "    ret\n}"
+    decls = "".join(f"    var v{k}: f32x8 = 0\n" for k in range(21))
+    uses = "".join(f"    v{k} += v{k}\n" for k in range(21))  # all live together
+    src = "fn f(p: ptr) {\n" + decls + uses + "    vzeroupper\n    ret\n}"
     f = compile_ok(src).functions[0]
     texts = [codegen.instr_text(i) for i in f.body if isinstance(i, IrInstr)]
     assert texts[0] == "sub rsp, 200"  # 6 ymm slots = 192 bytes, + 8 for the alignment

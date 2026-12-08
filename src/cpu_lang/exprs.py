@@ -133,6 +133,11 @@ def _names(e: s.Expr | s.Operand | None) -> Iterator[str]:
                 yield from _names(a)
 
 
+def names_of(e: s.Expr | s.Operand | None) -> Iterator[str]:
+    """Variable names an expression reads or writes."""
+    return _names(e)
+
+
 def named_registers(f: s.Function, variables: set[str]) -> set[str]:
     """Canonical registers the function names directly (not through a variable)."""
     found: set[str] = set()
@@ -248,7 +253,20 @@ def allocate(
     variables = {p.name for p in f.params} | {d.name for d in decls}
     reserved = named_registers(f, variables)
     out = Allocation({}, reserved, [])
+    live = live_ranges(f)
+
+    def span(name: str) -> tuple[int, int]:
+        return live.ranges.get(name, (0, 0)) if live is not None else (0, _FOREVER)
+
+    def crosses_call(name: str) -> bool:
+        """Live at a typed call: its register must survive the call."""
+        if not strict:
+            return False
+        lo, hi = span(name)
+        return live is None or any(lo <= c <= hi for c in live.calls)
+
     places = arg_locations(f.params)  # System V: the n-th integer argument is in ABI_GPR[n]
+    taken: dict[RegClass, list[tuple[str, str]]] = {RegClass.GPR: [], RegClass.VEC: []}  # (variable, register)
     for p in f.params:
         t = type_of(p.kind)
         if t is None or p.pin is not None:
@@ -260,11 +278,12 @@ def allocate(
         if abi is None:
             out.errors.append((p.line, f"'{p.name}': plus de registre vecteur d'argument System V (pile non gérée)"))
             continue
-        if strict and reg_info(abi).canonical in clobbered:  # type: ignore[union-attr]
+        canonical = reg_info(abi).canonical  # type: ignore[union-attr]
+        if strict and canonical in clobbered and crosses_call(p.name):
             out.entry_moves[p.name] = abi  # a call would overwrite it: copied elsewhere at the entry
             continue
         out.registers[p.name] = abi
-        reserved.add(reg_info(abi).canonical)  # type: ignore[union-attr]
+        taken[t.cls].append((p.name, canonical))  # its register is free again after its last use
     moved = out.stack_args.keys() | out.entry_moves.keys()
     auto: list[tuple[s.VarDecl | s.Param, Type]] = [
         (p, t) for p in f.params if p.name in moved and (t := type_of(p.kind)) is not None
@@ -272,29 +291,61 @@ def allocate(
     auto += [(d, t) for d in decls if (t := type_of(d.kind)) is not None and d.pin is None]
     in_memory: set[str] = set()
     callee: dict[str, str] = {}  # variable -> callee-saved register
+    chosen: dict[str, str] = {}  # variable -> caller-saved register
     weight = usage(f)
     order = {d.name: k for k, (d, _) in enumerate(auto)}
 
-    def usable(c: str) -> bool:
-        return c not in reserved and not (strict and c in clobbered)
+    def overlap(a: str, b: str) -> bool:
+        (lo1, hi1), (lo2, hi2) = span(a), span(b)
+        return lo1 <= hi2 and lo2 <= hi1
+
+    def color(
+        names: list[str], regs: list[str], busy: list[tuple[str, str]], avoid: set[str]
+    ) -> tuple[dict[str, str], list[str]]:
+        """Each name gets a register that no overlapping variable holds; a register never
+        used yet first (variables share one only when they must)."""
+        got: dict[str, str] = {}
+        failed: list[str] = []
+        holders = list(busy)
+        for n in names:
+            forbid = {r for other, r in holders if overlap(other, n)}
+            if crosses_call(n):
+                forbid |= avoid
+            used = {r for _, r in holders}
+            ok = [c for c in regs if c not in forbid]
+            reg = next((c for c in ok if c not in used), None) or next(iter(ok), None)
+            if reg is None:
+                failed.append(n)
+                continue
+            got[n] = reg
+            holders.append((n, reg))
+        return got, failed
 
     for cls in (RegClass.GPR, RegClass.VEC):
-        wanted = [d for d, t in auto if t.cls is cls]
-        free = sum(1 for c in _pool(Type("", cls, 64)) if usable(c))
-        keep = free if strict else max(free - 1, 0)  # strict: the clobbered registers serve the computations
-        if len(wanted) > free:
-            # the least used leave the caller-saved registers (uses inside loops weigh more; at
-            # equal use, the last declared); one register stays free for computations
-            victims = sorted(wanted, key=lambda d: (weight.get(d.name, 0.0), -order[d.name]))
-            out_of_pool = victims[: len(wanted) - keep]
-            # those used in a loop take a callee-saved register (a push and a pop per call,
-            # instead of memory accesses at each iteration), the most used first
-            saved = [] if cls is not RegClass.GPR or _no_spill(f) else [c for c in SAVED_GPR if usable(c)]
-            for d in reversed(out_of_pool):
-                if saved and (strict or weight.get(d.name, 0.0) >= LOOP_WEIGHT):
-                    callee[d.name] = saved.pop(0)
-                else:
-                    in_memory.add(d.name)
+        wanted = [d.name for d, t in auto if t.cls is cls]
+        if not wanted:
+            continue
+        caller = [c for c in sorted(_pool(Type("", cls, 64)), key=lambda c: c in clobbered) if c not in reserved]
+        params_regs = {r for _, r in taken[cls]}
+        free = sum(1 for c in caller if c not in params_regs and not (strict and c in clobbered))
+        regs = caller
+        if len(wanted) > free:  # pressure: one register stays free for computations
+            held = next((c for c in reversed(caller) if c not in params_regs), None)
+            regs = [c for c in caller if c != held]
+        got, failed = color(wanted, regs, taken[cls], set(clobbered))
+        if failed:  # the most used first (uses inside loops weigh more; at equal use, the first declared)
+            hot = sorted(wanted, key=lambda n: (-weight.get(n, 0.0), order[n]))
+            got, failed = color(hot, regs, taken[cls], set(clobbered))
+        chosen.update(got)
+        taken[cls] += [(n, r) for n, r in got.items()]
+        # the others: a callee-saved register if used in a loop (a push and a pop per call,
+        # instead of memory accesses at each iteration), else memory
+        eligible = [n for n in failed if strict or weight.get(n, 0.0) >= LOOP_WEIGHT]
+        if cls is RegClass.GPR and not _no_spill(f) and eligible:
+            saved = [c for c in SAVED_GPR if c not in reserved]
+            got_saved, _ = color(eligible, saved, [], set())
+            callee.update(got_saved)
+        in_memory |= {n for n in failed if n not in callee}
     out.saved = [c for c in SAVED_GPR if c in callee.values()]
     spilled = [(d, t) for d, t in auto if d.name in in_memory and d.name not in out.stack_args]
     why = _no_spill(f) if spilled else None
@@ -326,10 +377,8 @@ def allocate(
             reserved.add(callee[d.name])
             out.registers[d.name] = sized(callee[d.name], t.cls, t.bits)
             continue
-        pool = sorted(_pool(t), key=lambda c: c in clobbered)  # stable: keeps the order otherwise
-        free_reg = next(c for c in pool if usable(c))
-        reserved.add(free_reg)
-        out.registers[d.name] = sized(free_reg, t.cls, t.bits)
+        reserved.add(chosen[d.name])
+        out.registers[d.name] = sized(chosen[d.name], t.cls, t.bits)
     for name in out.stack_args:
         if name in in_memory:
             out.spills[name] = out.entry_offset(name)
@@ -337,6 +386,125 @@ def allocate(
 
 
 LOOP_WEIGHT = 8.0  # usage() of one occurrence inside a loop
+_FOREVER = 1 << 30
+
+
+@dataclass
+class LiveRanges:
+    ranges: dict[str, tuple[int, int]]  # variable -> first and last position where it is live
+    calls: list[int]  # positions of the typed calls
+
+
+def live_ranges(f: s.Function) -> LiveRanges | None:
+    """Where each variable is live, on the statements in order (one position each). A range
+    that touches a loop covers the whole loop (the value may come back by the back-edge),
+    unless the variable is not used before the loop and, in the loop, is first written by a
+    statement that runs at every iteration (not under an if): then each iteration starts it
+    afresh. None when the function has labels or jumps of its own: every variable is then
+    live everywhere."""
+    occurrences: dict[str, list[tuple[int, bool, tuple[int, ...]]]] = {}  # (position, pure write, path)
+    for p in f.params:
+        occurrences[p.name] = [(0, True, ())]
+    loops: dict[int, tuple[int, int]] = {}  # construct id -> (start, end); ifs have no entry
+    calls: list[int] = []
+    declared: dict[str, int] = {}
+    pos = 1
+    path: list[int] = []
+    ids = 0
+
+    def touch(names: Iterator[str], *, write: bool = False) -> None:
+        for n in names:
+            occurrences.setdefault(n, []).append((pos, write, tuple(path)))
+
+    def assign(target: s.Expr, op: str, value: s.Expr) -> None:
+        read = set(_names(value))
+        if isinstance(target, s.Name) and not op and target.ident not in read:
+            touch(iter(read))
+            touch(iter([target.ident]), write=True)
+        else:
+            touch(_names(target))
+            touch(iter(read))
+
+    def visit(stmts: tuple[s.Stmt, ...]) -> bool:
+        nonlocal pos, ids
+        for st in stmts:
+            match st:
+                case s.Label():
+                    return False
+                case s.Instr(mnemonic=m) if m == "jmp" or m.startswith("j"):
+                    return False
+                case s.Instr(operands=ops):
+                    for o in ops:
+                        touch(_names(o))
+                case s.VarDecl(name=name, init=None):
+                    declared.setdefault(name, pos)  # no value yet: not live
+                case s.VarDecl(name=name, init=init):
+                    touch(_names(init))
+                    touch(iter([name]), write=True)
+                case s.Assign(target, op, value):
+                    assign(target, op, value)
+                    if isinstance(value, s.FnCall):
+                        calls.append(pos)
+                case s.CallStmt(call):
+                    touch(_names(call))
+                    calls.append(pos)
+                case s.Return(value):
+                    touch(_names(value))
+                    if isinstance(value, s.FnCall):
+                        calls.append(pos)
+                case s.Loop(body=body, cond=c):
+                    ids += 1
+                    me, start = ids, pos
+                    path.append(me)
+                    pos += 1
+                    if not visit(body):
+                        return False
+                    touch(_names(c.lhs))
+                    touch(_names(c.rhs))
+                    path.pop()
+                    loops[me] = (start, pos)
+                case s.If(cond=c, then=then, orelse=orelse):
+                    touch(_names(c.lhs))
+                    touch(_names(c.rhs))
+                    ids += 1
+                    path.append(ids)
+                    pos += 1
+                    if not visit(then) or not visit(orelse):
+                        return False
+                    path.pop()
+            pos += 1
+        return True
+
+    if not visit(f.body):
+        return None
+
+    def fresh_each_iteration(occ: list[tuple[int, bool, tuple[int, ...]]], loop: int) -> bool:
+        start, end = loops[loop]
+        if any(p < start for p, _, _ in occ):
+            return False
+        inside = [o for o in occ if start <= o[0] <= end]
+        if not inside:
+            return True
+        p0, write, where = min(inside)
+        if not write or any(p == p0 and not w for p, w, _ in inside):
+            return False
+        below = where[where.index(loop) + 1 :] if loop in where else ()
+        return all(k in loops for k in below)  # reached through do-while bodies only (no if)
+
+    ranges: dict[str, tuple[int, int]] = {}
+    for n, at in declared.items():
+        occurrences.setdefault(n, [(at, True, ())])  # declared, never used
+    for n, occ in occurrences.items():
+        lo, hi = min(p for p, _, _ in occ), max(p for p, _, _ in occ)
+        changed = True
+        while changed:  # a range that touches a loop covers it (nested loops: until stable)
+            changed = False
+            for k, (start, end) in loops.items():
+                if lo <= end and start <= hi and (lo > start or hi < end) and not fresh_each_iteration(occ, k):
+                    lo, hi = min(lo, start), max(hi, end)
+                    changed = True
+        ranges[n] = (lo, hi)
+    return LiveRanges(ranges, calls)
 
 
 def usage(f: s.Function) -> dict[str, float]:

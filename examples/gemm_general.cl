@@ -8,8 +8,9 @@
 // - bord en n : une bande de 8 colonnes au lieu de 16. bv1 = bv0 à l'empaquetage (pas de
 //   lecture hors de B), l'épilogue n'écrit pas la seconde moitié ;
 // - k est le 7e paramètre entier : System V le passe par la pile ([rsp + 8] à l'entrée) ;
-// - 23 variables entières pour 14 registres : celles des boucles externes vont en pile (k
-//   reste où l'appelant l'a mis). Le noyau n'en touche aucune.
+// - 23 variables entières pour 14 registres : celles qui ne vivent pas en même temps
+//   partagent un registre (step, col, r), 8 des boucles externes vont en pile (k reste où
+//   l'appelant l'a mis). Le noyau n'en touche aucune.
 //
 //   cpu-lang sim examples/gemm_general.cl -t 0
 @data(m = 46, n = 72, k = 300)

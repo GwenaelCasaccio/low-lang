@@ -27,8 +27,9 @@ def test_stack_argument_loaded_after_the_prologue() -> None:
     f = compile_ok("@data(n = 100, k = 3)\n" + SEVEN.format(body=LOOP)).functions[0]
     assert f.stack_args == {"n": 8, "k": 16}
     texts = _texts(f)
-    # 2 callee-saved pushed: the arguments are 16 bytes further from rsp
-    assert texts[:4] == ["push rbx", "push rbp", "mov rax, qword ptr [rsp + 24]", "mov rbx, qword ptr [rsp + 32]"]
+    assert texts[:2] == ["mov rax, qword ptr [rsp + 8]", "mov r10, qword ptr [rsp + 16]"]
+    # i and s take the registers of parameters never used (c, d): live ranges do not overlap
+    assert (f.allocated["i"], f.allocated["s"]) == ("rcx", "rdx")
     run = interp.execute(f, f.loops()[0], {"n": 100, "k": 3}, 1000)
     assert run.iterations == 100 and not run.truncated  # the bound came from the stack
 
@@ -79,7 +80,7 @@ def test_kernel_keeps_its_floor_and_outer_variables_spill(gemm: IrFunction) -> N
     kernel = gemm.loops()[-1]
     assert spill_accesses(kernel) == 0
     assert analyze_loop(gemm, kernel, GOLDEN_COVE).cycles_per_iter == pytest.approx(6.0, abs=0.05)
-    assert sum(r.endswith("(pile)") for r in gemm.allocated.values()) == 11
+    assert sum(r.endswith("(pile)") for r in gemm.allocated.values()) == 8  # step, col, r share registers
 
 
 @pytest.mark.skipif(shutil.which("cc") is None, reason="pas de compilateur C")

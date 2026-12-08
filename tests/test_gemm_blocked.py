@@ -25,9 +25,10 @@ def gemm() -> IrFunction:
 def test_callee_saved_registers_instead_of_spills(gemm: IrFunction) -> None:
     assert not any(r.endswith("(pile)") for r in gemm.allocated.values())
     texts = [codegen.instr_text(i) for i in gemm.body if isinstance(i, IrInstr)]
-    saved = ["rbx", "rbp", "r12", "r13", "r14", "r15"]
-    assert texts[:6] == [f"push {r}" for r in saved]
-    assert texts[-8:] == ["vzeroupper", *(f"pop {r}" for r in reversed(saved)), "ret"]
+    saved = ["rbx", "rbp", "r12", "r13", "r14"]  # pb takes rsi once b is dead: r15 not needed
+    assert texts[:5] == [f"push {r}" for r in saved]
+    assert texts[-7:] == ["vzeroupper", *(f"pop {r}" for r in reversed(saved)), "ret"]
+    assert gemm.allocated["pb"] == gemm.allocated["b"] == "rsi"
     assert all(spill_accesses(lp) == 0 for lp in gemm.loops())
 
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import dataclasses
+from collections.abc import Iterator
 from dataclasses import dataclass, field
 
 from cpu_lang import calls, exprs, isa
@@ -104,10 +105,18 @@ class _Fn:
             return
         if info.canonical in self.owner:
             other = self.owner[info.canonical]
-            self.error(line, f"'{name}' et '{other}' partagent le registre {info.canonical}")
-            return
+            # the allocator shares a register between variables that are never live together
+            if not (name in self.alloc.registers and other in self.alloc.registers):
+                self.error(line, f"'{name}' et '{other}' partagent le registre {info.canonical}")
+                return
         self.names[name] = info.name
         self.owner[info.canonical] = name
+
+    def focus(self, names: Iterator[str]) -> None:
+        """A register shared by several variables is shown under the name used here."""
+        for n in names:
+            if (reg := self.names.get(n)) is not None and (info := reg_info(reg)) is not None:
+                self.owner[info.canonical] = n
 
     def declare(self, name: str, kind: str, pin: str | None, line: int) -> None:
         """`var name: kind [in pin]` or a parameter: kind is a type or a register."""
@@ -320,13 +329,32 @@ def _lower_jump(fn: _Fn, instr: s.Instr) -> IrInstr | None:
     return ir
 
 
+def _focus(fn: _Fn, stmt: s.Stmt) -> None:
+    match stmt:
+        case s.Instr(operands=ops):
+            for o in ops:
+                fn.focus(exprs.names_of(o))
+        case s.Assign(target, _, value):
+            fn.focus(exprs.names_of(target))
+            fn.focus(exprs.names_of(value))
+        case s.CallStmt(call):
+            fn.focus(exprs.names_of(call))
+        case s.Return(value):
+            fn.focus(exprs.names_of(value))
+        case s.If(cond=c) | s.Loop(cond=c):
+            fn.focus(exprs.names_of(c.lhs))
+            fn.focus(exprs.names_of(c.rhs))
+
+
 def _lower_block(fn: _Fn, stmts: tuple[s.Stmt, ...]) -> list[IrNode]:
     out: list[IrNode] = []
     for stmt in stmts:
+        if not isinstance(stmt, s.Loop):
+            _focus(fn, stmt)
         match stmt:
             case s.VarDecl(name, kind, line, pin, init):
                 fn.declare(name, kind, pin, line)
-                if init is not None and name in fn.names:
+                if init is not None and (name in fn.names or name in fn.spills):  # spilled: stored
                     out.extend(exprs.lower_assign(fn, s.Assign(s.Name(name), "", init, line)))
             case s.Assign(target, op, s.FnCall() as call, line):
                 if op or not isinstance(target, s.Name):
@@ -426,6 +454,7 @@ def _lower_loop(fn: _Fn, loop: s.Loop) -> IrLoop:
         _check_expect(fn, e, loop)
     body = _lower_block(fn, loop.body)
     c = fn.typed_cond(loop.cond)
+    _focus(fn, loop)
     cmp_src = fn.compare(c)
     if (cmp := _lower_instr(fn, cmp_src)) is not None:
         body.append(cmp)

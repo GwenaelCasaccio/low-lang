@@ -157,6 +157,16 @@ fn dot(a: ptr, b: ptr, n: u64) {        // a → rdi, b → rsi, n → rdx (ABI 
   (rax, rcx, rdx, rsi, rdi, r8-r11, puis xmm/ymm 0-15) que la fonction ne nomme nulle part.
   `check` et le rapport affichent l'allocation (`acc0 → ymm0`). Les fonctions appelées sont analysées d'abord : l'allocateur
   évite les registres qu'elles écrivent (transitivement, sauf ceux sauvegardés par push/pop).
+- **Durées de vie** : chaque variable est vivante de sa première à sa dernière occurrence
+  (une déclaration sans valeur ne compte pas). Si cet intervalle touche une boucle, il la
+  couvre en entier (la valeur repasse par le retour de boucle), sauf quand la variable n'est
+  pas utilisée avant la boucle et y est d'abord écrite par une instruction exécutée à chaque
+  itération (pas sous un `if`) : chaque itération repart de zéro. Deux variables jamais
+  vivantes ensemble peuvent partager un registre ; le partage n'a lieu que sous pression (les
+  allocations sans pression ne changent pas), et un paramètre rend son registre après sa
+  dernière lecture. `gemm_blocked` : `pb` reprend rsi quand `b` ne sert plus ;
+  `gemm_general` : 8 variables en pile au lieu de 11. Une fonction avec des labels ou des
+  sauts à la main garde l'ancienne règle (tout est vivant partout).
 - **Registres callee-saved** : quand les registres entiers caller-saved manquent, les variables
   utilisées dans une boucle prennent rbx, rbp, r12-r15 (les plus utilisées d'abord), avec un
   `push` à l'entrée et un `pop` avant chaque `ret`, visibles dans l'assembleur : deux
@@ -385,8 +395,8 @@ de B passe par le noyau. Chaque niveau du nid a son rapport (Golden Cove, m = 48
 | empaquetage de B (par bande) | 533 | débit L2 → L1 |
 
 Au total, ≈ 58 800 cycles pour 49 152 au plancher (84 %). Les 14 registres entiers
-nécessaires (6 paramètres, 8 pointeurs et compteurs) dépassent les caller-saved : 6 variables
-prennent des callee-saved (`push`/`pop` à l'entrée et à la sortie), sans spill. Le résultat
+nécessaires (6 paramètres, 8 pointeurs et compteurs) dépassent les caller-saved : `pb` reprend
+rsi quand `b` ne sert plus, 5 variables prennent des callee-saved (`push`/`pop` à l'entrée et à la sortie), sans spill. Le résultat
 est comparé à un produit en C sur la machine.
 
 ### GEMM général : profondeur, bords, 7e argument
@@ -402,14 +412,15 @@ est comparé à un produit en C sur la machine.
   maintenant : en registre, il est chargé après le prologue (`mov rbx, qword ptr [rsp + 32]`,
   le déplacement tient compte des `push` et du cadre) ; s'il part en mémoire, il reste dans
   l'emplacement de l'appelant (`k → [rsp + 56] (pile)`), sans copie.
-- **23 variables entières pour 14 registres** : les 11 des boucles externes vont en pile
+- **23 variables entières pour 14 registres** : celles qui ne vivent jamais en même temps
+  partagent un registre (`step`, `col`, `r`), 8 des boucles externes vont en pile
   (pondération 8^profondeur), le noyau n'en touche aucune (`@expect(spills_per_iter == 0)`).
   `ptr += n` passe par un registre temporaire quand l'un des deux est en mémoire
-  (`mov r11, k` puis `add qword ptr [rsp - 48], r11`).
+  (`mov r11, k` puis `add qword ptr [rsp - 32], r11`).
 
 Simulation (m = 46, n = 72, k = 300) : le noyau garde ses 6,0 c/itér., une bande de KC = 128
 coûte 802 cycles pour 768 de FMA, l'empaquetage de A 1,19 c par élément. Une tranche de
-profondeur coûte en moyenne 31 365 cycles : 94 100 au total pour un plancher de 62 100 sur
+profondeur coûte en moyenne 31 198 cycles : 93 600 au total pour un plancher de 62 100 sur
 les éléments utiles (66 %). Les bords y pèsent : le noyau calcule 48 × 80 pour 46 × 72 (+16 %).
 Testé sur la machine contre du C : m = 1, 7, 13, 46 ; n = 8, 24, 40, 72 ; k = 1, 5, 129, 300.
 
@@ -819,7 +830,7 @@ src/cpu_lang/
 - [x] GEMM : blocs en profondeur (KC < k), bords (m quelconque, n multiple de 8)
 - [x] Arguments entiers au-delà du 6e passés par la pile (System V)
 - [x] Fonctions typées : `-> type`, `return`, appels `y = f(a, n)`, ret et vzeroupper implicites
-- [ ] Allocation par durée de vie (registres réutilisés entre variables qui ne coexistent pas)
+- [x] Allocation par durée de vie (registres réutilisés entre variables qui ne coexistent pas)
 - [ ] Contrôle de flux : `while`, `for` à l'exécution, `break`, `continue`, `else if`, `&&`, `||`
 - [ ] Types : entiers 8/16/32 bits, `bool`, conversions, `/` et `%`, `struct`, tableaux locaux, globales
 - [ ] Programmes autonomes : `extern fn` (libc), `cpu-lang build`, `main`, infos de débogage

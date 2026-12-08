@@ -19,8 +19,8 @@
 //   25 533 cycles pour 16 bandes, 3,8 % ;
 // - empaquetage de B (ligne 51) : ≈ 533 cycles par bande, limité par le débit L2 → L1 (64 o
 //   lus par ligne de B, 16 Kio écrits à la suite) ;
-// - 14 registres entiers pour 15 (6 paramètres, 8 variables) : il ne reste que 2 caller-saved
-//   (+1 pour les calculs), 6 variables prennent des callee-saved (push/pop), aucun spill.
+// - 14 registres entiers pour 15 : pb reprend rsi, libre quand b ne sert plus (après
+//   l'empaquetage de B) ; 5 variables prennent des callee-saved (push/pop), aucun spill.
 @data(m = 48, n = 64)
 fn gemm(a: ptr<f32>, b: ptr<f32>, c: ptr<f32>, ws: ptr<f32>, m: u64, n: u64) {
     comptime MR = 6
