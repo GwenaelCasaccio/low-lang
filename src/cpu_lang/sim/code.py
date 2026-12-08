@@ -4,14 +4,21 @@ Indices 0..loop_size-1 are the loop body; the callees follow, each one whole.
 Labels share one namespace (local labels are prefixed with their function name,
 a function's name labels its first instruction). A jump to a label that is not
 in this code leaves the loop.
+
+Callees may contain loops (flattened: their back-edge is an ordinary jump) and may be
+recursive. When the function of the loop calls itself, a copy of the whole function
+follows, its local labels renamed so that its loop is not taken for the simulated one.
 """
 
 from __future__ import annotations
 
+import dataclasses
 from dataclasses import dataclass
 
 from cpu_lang import isa
 from cpu_lang.ir import IrFunction, IrInstr, IrLoop, LabelOp, Program
+
+RENAMED = "@rec"  # suffix of the local labels in the copy of a self-recursive function
 
 
 class CodeError(Exception):
@@ -25,6 +32,7 @@ class Code:
     loop_label: str
     loop_size: int
     owner: list[str]  # function of each instruction
+    originals: list[IrInstr] = dataclasses.field(default_factory=list)  # instruction in the source program
 
     def is_back_edge(self, instr: IrInstr) -> bool:
         return instr.mnemonic in isa.JCC and target(instr) == self.loop_label
@@ -41,6 +49,7 @@ def target(instr: IrInstr) -> str | None:
 
 def loop_code(fn: IrFunction, loop: IrLoop, program: Program | None = None) -> Code:
     instrs = loop.instrs()
+    originals = list(instrs)
     labels = loop.labels()
     owner = [fn.name] * len(instrs)
     pending = [target(i) for i in instrs if i.mnemonic == "call"]
@@ -49,19 +58,26 @@ def loop_code(fn: IrFunction, loop: IrLoop, program: Program | None = None) -> C
         name = pending.pop(0)
         if name is None or name in seen:
             continue
-        if name == fn.name:
-            raise CodeError(f"{fn.name} s'appelle elle-même: récursion non supportée")
         seen.add(name)
-        callee = program.function(name) if program is not None else None
+        callee = fn if name == fn.name else (program.function(name) if program is not None else None)
         if callee is None:
             raise CodeError(f"fonction appelée '{name}' introuvable")
-        try:
-            body, local = callee.code()
-        except ValueError as exc:
-            raise CodeError(f"{exc}: les fonctions appelées ne peuvent pas encore contenir de boucle") from exc
+        body, local = callee.code()
+        copies = body
+        if name == fn.name:  # the loop's own function: rename its local labels in the copy
+            local = {(k if k == name else k + RENAMED): v for k, v in local.items()}
+            copies = [_renamed(i, name) for i in body]
         base = len(instrs)
         labels |= {k: base + v for k, v in local.items()}
-        instrs = instrs + body
+        instrs = instrs + copies
+        originals += body
         owner += [name] * len(body)
         pending += [target(i) for i in body if i.mnemonic == "call"]
-    return Code(instrs, labels, loop.label, len(loop.instrs()), owner)
+    return Code(instrs, labels, loop.label, len(loop.instrs()), owner, originals)
+
+
+def _renamed(instr: IrInstr, function: str) -> IrInstr:
+    label = target(instr)
+    if label is None or instr.mnemonic == "call" or label == function:
+        return instr
+    return dataclasses.replace(instr, operands=(LabelOp(label + RENAMED),))

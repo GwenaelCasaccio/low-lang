@@ -87,7 +87,8 @@ class FrontEnd:
         *,
         fetch: Fetch | None = None,
     ) -> None:
-        """`stop_after`: (iteration, body index) of mispredicted branches: the cycle ends after them.
+        """`stop_after`: (iteration, position in that iteration's path) of mispredicted branches: the
+        cycle ends after them (a branch may run several times per iteration: a loop in a callee).
         `fetch`: the instruction cache; a missing code line stalls the delivery."""
         if source is Source.AUTO:
             source = Source.DSB if ua.dsb_uops else Source.MITE
@@ -98,7 +99,11 @@ class FrontEnd:
         self.clustered = ua.decode_clusters > 1 or any(u.span is None for u in unit)
         self.taken = taken_flags(stream, unit)
         stop_after = stop_after or set()
-        self.stop = [s in stop_after for s in stream]
+        occurrence: list[tuple[int, int]] = []
+        for k, (it, _) in enumerate(stream):
+            j = occurrence[-1][1] + 1 if k and stream[k - 1][0] == it else 0
+            occurrence.append((it, j))
+        self.stop = [o in stop_after for o in occurrence]
         self.pos = 0
         self.fetch = fetch
         self.checked = -1  # last position whose code line was looked up

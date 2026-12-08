@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass, field
 
+from cpu_lang import isa
 from cpu_lang.ir import IrFunction, IrInstr, IrLoop, Program, RegOp
 from cpu_lang.registers import RegClass
 from cpu_lang.sim import frontend, icache, memory, predictor
@@ -241,6 +242,10 @@ def _load_latency(
     return latency
 
 
+MAX_SAMPLED_INSTRS = 20_000  # instructions simulated in the pipeline (dynamic)
+MIN_SAMPLED = 8
+
+
 def analyze_loop(
     fn: IrFunction,
     loop: IrLoop,
@@ -292,6 +297,9 @@ def analyze_loop(
     stats: list[BranchStat] = []
     if run is not None and run.paths:
         n = len(run.paths)
+        # long iterations (a callee that loops): fewer of them, about the same number of instructions
+        mean = sum(len(p) for p in run.paths) / n
+        iterations = max(MIN_SAMPLED, min(iterations, int(MAX_SAMPLED_INSTRS // mean)))
         # Iterations sampled evenly over the whole run: the mix of paths and mispredictions is
         # representative even when the data has phases (sorted array). Measured after a short warm-up.
         window = (
@@ -299,30 +307,40 @@ def analyze_loop(
         )
         measure_from = max(1, iterations // 10)
 
-        def to_path(p: tuple[int, ...]) -> tuple[int, ...]:
+        def to_path(p: tuple[int, ...]) -> tuple[tuple[int, ...], list[int]]:
+            """Body indices of an executed path (a macro-fused pair once), and for each conditional
+            jump executed, in order, its position in that path."""
             out: list[int] = []
+            jumps: list[int] = []
             for i in p:
                 b = position[i]
                 if not out or out[-1] != b or len(body[b].instrs) == 1:
                     out.append(b)
-            return tuple(out)
+                if instrs[i].mnemonic in isa.JCC:
+                    jumps.append(len(out) - 1)
+            return tuple(out), jumps
 
-        paths = [to_path(run.paths[it]) for it in window]
+        converted = {it: to_path(run.paths[it]) for it in set(window)}
+        paths = [converted[it][0] for it in window]
         misses = predictor.mispredictions(predictor_kind, run.branches)
-        by_it: dict[int, list[int]] = {}
-        for (it, idx, _), miss in zip(run.branches, misses, strict=True):
+        by_it: dict[int, list[int]] = {}  # iteration -> occurrence numbers (among its jumps) mispredicted
+        seen: dict[int, int] = {}
+        for (it, _, _), miss in zip(run.branches, misses, strict=True):
+            n = seen.get(it, 0)
+            seen[it] = n + 1
             if miss:
-                by_it.setdefault(it, []).append(position[idx])
+                by_it.setdefault(it, []).append(n)
         for k, it in enumerate(window):
-            mispredicted.update((k, b) for b in by_it.get(it, []))
+            jumps = converted[it][1]
+            mispredicted.update((k, jumps[n]) for n in by_it.get(it, []) if n < len(jumps))
         stats = _branch_stats(code, run, misses)
     weights = _weights(body, paths)
 
     layout: Layout | None = None
     layout_error: str | None = None
     try:
-        fns = [fn, *(f for name in code.callees if program is not None and (f := program.function(name)))]
-        layout = code_layout(fns, instrs, code.loop_size)
+        fns = [fn, *(f for name in code.callees if name != fn.name and program and (f := program.function(name)))]
+        layout = code_layout(fns, code.originals or instrs, code.loop_size)
     except LayoutError as exc:
         layout_error = str(exc)
     spans = None

@@ -363,6 +363,10 @@ class _ProfileDraw:
         return rng.random() < (profile.taken or 0.0)
 
 
+MAX_STEPS_PER_ITERATION = 2_000_000
+MAX_CALL_DEPTH = 10_000
+
+
 def execute(
     fn: IrFunction,
     loop: IrLoop,
@@ -389,21 +393,29 @@ def execute(
     path: list[int] = []
     returns: list[int] = []  # call stack (instruction indices)
     it = pc = 0
-    steps, max_steps = 0, max_iterations * (len(instrs) * 4 + 4)
+    steps = 0  # in the current iteration: a callee may loop many times
+
+    def check_progress() -> None:
+        if steps > MAX_STEPS_PER_ITERATION:
+            raise InterpError(
+                f"plus de {MAX_STEPS_PER_ITERATION} instructions dans une itération: "
+                "la boucle ne progresse pas, ou une boucle appelée est trop longue à simuler"
+            )
 
     def record(k: int, address: int, size: int, store: bool) -> None:
         if accesses:
             out.accesses.append((it, k, address, size, store))
 
     def end_iteration() -> None:
+        nonlocal steps
         p = tuple(path)
         out.paths.append(interned.setdefault(p, p))
         path.clear()
+        steps = 0
 
     while True:
         steps += 1
-        if steps > max_steps:
-            raise InterpError("la boucle ne progresse pas (pas de retour au début)")
+        check_progress()
         instr = instrs[pc]
         m = instr.mnemonic
         path.append(pc)
@@ -432,6 +444,8 @@ def execute(
         elif m == "jmp":
             nxt = labels.get(_label(instr))
         elif m == "call":
+            if len(returns) >= MAX_CALL_DEPTH:
+                raise InterpError(f"récursion de plus de {MAX_CALL_DEPTH} appels: condition d'arrêt jamais vraie ?")
             rsp = machine.push(None)
             record(pc, rsp, 8, True)
             returns.append(pc + 1)

@@ -137,18 +137,24 @@ class IrFunction:
         return found
 
     def code(self) -> tuple[list[IrInstr], dict[str, int]]:
-        """Straight instruction list of a function without loops, and label -> instruction index.
+        """Straight instruction list of the function (loops flattened: a loop label marks its
+        first instruction, its back-edge jumps there), and label -> instruction index.
 
         The function's own name labels its first instruction."""
         instrs: list[IrInstr] = []
         labels = {self.name: 0}
-        for n in self.body:
-            if isinstance(n, IrInstr):
-                instrs.append(n)
-            elif isinstance(n, IrLabel):
-                labels[n.name] = len(instrs)
-            else:
-                raise ValueError(f"{self.name} contient une boucle")
+
+        def walk(nodes: list[IrNode]) -> None:
+            for n in nodes:
+                if isinstance(n, IrInstr):
+                    instrs.append(n)
+                elif isinstance(n, IrLabel):
+                    labels[n.name] = len(instrs)
+                else:
+                    labels[n.label] = len(instrs)
+                    walk(n.body)
+
+        walk(self.body)
         return instrs, labels
 
 

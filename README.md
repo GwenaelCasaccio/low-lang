@@ -283,12 +283,19 @@ pipeline (marquées `↳ f:` dans le rapport), avec une vraie pile.
 - Le *stack engine* met à jour `rsp` au décodage : pas de chaîne de dépendances par `rsp`.
   L'adresse de retour est prédite (RSB) : rien n'attend le load de `ret`.
 - `call` et `ret` sont deux sauts pris de plus par itération.
-- Les fonctions appelées ne peuvent pas encore contenir de boucle, et la récursion n'est pas
-  supportée.
+- Une fonction appelée peut contenir ses propres boucles : à chaque itération de la boucle
+  simulée, l'interpréteur les exécute en entier (leurs branchements passent par le prédicteur,
+  chaque exécution compte). Quand une itération exécute beaucoup d'instructions, le pipeline
+  en simule moins (environ 20 000 instructions au total, au moins 8 itérations).
+- Récursion : une fonction appelée peut s'appeler elle-même, et la fonction de la boucle aussi
+  (sa copie a des labels renommés, sa boucle n'est pas la boucle simulée). Au-delà de 10 000
+  appels imbriqués, l'interpréteur s'arrête : condition d'arrêt jamais vraie ?
 
 `examples/control.cl` : la même somme coûte 3,0 c/itér. avec un appel par élément, et 1,17 une
 fois le calcul recopié dans la boucle. L'exemple montre aussi une sortie anticipée (saut vers un
-label après la boucle) et un compte à rebours, qui exige `signed`.
+label après la boucle) et un compte à rebours, qui exige `signed`. `sum_rows` appelle
+`row_sum`, qui boucle sur 16 éléments : 18 sauts pris par itération (16 retours de boucle,
+`call`, `ret`), 19,4 c/itér.
 
 ### Front-end
 
@@ -455,7 +462,7 @@ src/cpu_lang/
 - [x] Modèle Gracemont (E-cores) : grappes de décodeurs, 128 bits, ports déduits du débit
 - [ ] Gracemont : vérifier la macro-fusion et la pénalité de mauvaise prédiction (bench sur E-core)
 - [x] Comparaisons signées, labels et sauts libres, appels (pile, stack engine, RSB)
-- [ ] Fonctions appelées contenant des boucles, récursion
+- [x] Fonctions appelées contenant des boucles, récursion
 - [x] Cache d'instructions : L1i, capacité de l'uop cache (choix automatique), BTB, premier passage
 - [ ] iTLB, géométrie de l'uop cache, L1i partageant le L2 avec les données
 - [x] Vue interactive (Textual) : `cpu-lang tui`

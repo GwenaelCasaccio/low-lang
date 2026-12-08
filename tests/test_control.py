@@ -10,6 +10,7 @@ from cpu_lang.parser import parse
 from cpu_lang.sema import analyze
 from cpu_lang.sim import analyze_loop
 from cpu_lang.sim.analysis import LoopReport
+from cpu_lang.sim.code import loop_code
 from cpu_lang.sim.interp import InterpError, execute
 from cpu_lang.syntax import BranchProfile, Cond, Instr, Label
 from cpu_lang.uarch import GOLDEN_COVE
@@ -96,14 +97,96 @@ def test_calls_follow_the_callee_with_a_real_stack(examples: Path) -> None:
     assert stack[0][1] and not stack[1][1] and stack[0][0] == stack[1][0]
 
 
-def test_callee_with_a_loop_is_refused() -> None:
+def test_callee_with_a_loop() -> None:
     program = compile_ok(
-        "fn inner() {\n do {\n  add rax, 1\n } while (rax < 4)\n ret\n}\n"
-        "@data(n = 4)\nfn outer(n: rsi) {\n do {\n  call inner\n  add rcx, 1\n } while (rcx < n)\n ret\n}"
+        "fn inner() {\n xor eax, eax\n do {\n  add rax, 1\n } while (rax < 4)\n ret\n}\n"
+        "@data(n = 4)\nfn outer(n: rsi) {\n xor ecx, ecx\n do {\n  call inner\n  add rcx, 1\n"
+        " } while (rcx < n)\n ret\n}"
     )
     outer = program.functions[1]
-    with pytest.raises(InterpError, match="boucle"):
-        execute(outer, outer.loops()[0], {"n": 4}, 100, program=program)
+    run = execute(outer, outer.loops()[0], {"n": 4}, 100, program=program)
+    assert run.iterations == 4
+    code = loop_code(outer, outer.loops()[0], program)
+    adds = [k for k, i in enumerate(code.instrs) if i.mnemonic == "add" and code.owner[k] == "inner"]
+    assert all(run.paths[0].count(adds[0]) == 4 for _ in adds)  # the inner loop runs 4 times per call
+    r = analyze_loop(outer, outer.loops()[0], GOLDEN_COVE, 50, program=program)
+    assert r.cycles_per_iter > 4  # 4 inner iterations, each with a taken back-edge
+
+
+RECURSIVE = """
+fn down(x: rdi) {
+    cmp x, 0
+    je done
+    sub x, 1
+    call down
+done:
+    ret
+}
+@data(n = 8, d = 3)
+fn outer(n: rsi, d: rdx) {
+    xor ecx, ecx
+    do {
+        mov rdi, d
+        call down
+        add rcx, 1
+    } while (rcx < n)
+    ret
+}
+"""
+
+
+def test_recursive_callee() -> None:
+    program = compile_ok(RECURSIVE)
+    outer = program.function("outer")
+    assert outer is not None
+    run = execute(outer, outer.loops()[0], {"n": 8, "d": 3}, 100, program=program)
+    code = loop_code(outer, outer.loops()[0], program)
+    calls = [k for k, i in enumerate(code.instrs) if i.mnemonic == "call"]
+    assert sum(run.paths[0].count(k) for k in calls) == 4  # depth 3: down(3) -> ... -> down(0)
+    r = analyze_loop(outer, outer.loops()[0], GOLDEN_COVE, 50, program=program)
+    assert r.cycles_per_iter >= 8  # 4 calls + 4 returns: 8 taken branches at most 1 per cycle
+
+
+def test_loop_function_calling_itself() -> None:
+    src = """
+@data(d = 2)
+fn f(d: rdi) {
+    cmp d, 0
+    je out
+    sub d, 1
+    xor ecx, ecx
+    do {
+        push rcx
+        push rdi
+        call f
+        pop rdi
+        pop rcx
+        add rcx, 1
+    } while (rcx < 2)
+out:
+    ret
+}
+"""
+    program = compile_ok(src)
+    f = program.functions[0]
+    code = loop_code(f, f.loops()[0], program)
+    assert code.callees == ["f"]
+    assert sum(1 for i in code.instrs if code.is_back_edge(i)) == 1  # the copy's loop is not the simulated one
+    run = execute(f, f.loops()[0], {"d": 2}, 100, program=program)
+    assert run.iterations == 2
+    call = code.instrs.index(next(i for i in code.instrs if i.mnemonic == "call"))
+    # each iteration of f(2)'s loop calls f(1), whose loop runs twice and calls f(0) twice
+    assert run.paths[0].count(call) == 1
+
+
+def test_runaway_recursion_is_reported() -> None:
+    program = compile_ok(
+        "fn g() {\n call g\n ret\n}\n@data(n = 2)\nfn f(n: rsi) {\n do {\n  call g\n } while (rsi < n)\n ret\n}"
+    )
+    f = program.function("f")
+    assert f is not None
+    with pytest.raises(InterpError, match="récursion"):
+        execute(f, f.loops()[0], {"n": 2}, 10, program=program)
 
 
 # --- simulation --------------------------------------------------------------------------

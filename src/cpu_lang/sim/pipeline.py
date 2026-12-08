@@ -96,7 +96,7 @@ def simulate(
     fetch: Fetch | None = None,
 ) -> SimResult:
     """`paths`: body indices executed in each iteration (default: the whole body).
-    `mispredicted`: (iteration, body index) of the branches the predictor got wrong.
+    `mispredicted`: (iteration, position in its path) of the branches the predictor got wrong.
     `source`, `spans`: front-end source and byte span of each body entry (for legacy decode).
     `measure_from`: first iteration of the measurement (default: the second half)."""
     full = tuple(range(len(body)))

@@ -83,3 +83,32 @@ fn countdown(n: rsi, a: rdx) {
     } while (signed i >= 0)
     ret
 }
+
+// Une fonction appelée qui contient sa propre boucle : somme d'une ligne de k éléments.
+// La boucle simulée est celle de sum_rows ; chaque itération exécute la boucle de row_sum.
+fn row_sum(p: rdi, k: rsi) {
+    xor eax, eax
+    xor ecx, ecx
+    do {
+        add rax, qword [p + rcx*8]
+        add rcx, 1
+    } while (rcx < k)
+    ret
+}
+
+@data(rows = 64, k = 16, m = uniform(0, 1000))
+fn sum_rows(m: rdx, rows: r8, k: r9) {
+    var r: r10
+    var s: r11
+    xor r10d, r10d
+    xor r11d, r11d
+    do {
+        mov rdi, m
+        mov rsi, k
+        call row_sum
+        add s, rax
+        add m, 128
+        add r, 1
+    } while (r < rows)
+    ret
+}

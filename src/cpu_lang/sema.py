@@ -447,7 +447,18 @@ def analyze(module: s.Module, *, avx512: bool = False) -> tuple[Program, list[Di
         allocated |= {v: f"[rsp - {off}] (pile)" for v, off in fn.alloc.spills.items() if v in fn.spills}
         ir = IrFunction(f.name, body, f.line, dict(fn.names), params, dict(f.data), dict(f.contents), allocated)
         writes[f.name] = calls.written_by(ir, written)
-        diags.extend(calls.check_calls(ir, written))
         lowered[f.name] = ir
+    # recursion: what a function writes includes what its recursive calls write (fixed point)
+    for name in lowered:
+        writes[name] = set()
+    changed = True
+    while changed:
+        changed = False
+        for name, ir in lowered.items():
+            new = calls.written_by(ir, lambda n: writes.get(n, set()))
+            if new != writes[name]:
+                writes[name], changed = new, True
+    for ir in lowered.values():
+        diags.extend(calls.check_calls(ir, written))
     diags.sort(key=lambda d: d.line)
     return Program([lowered[f.name] for f in module.functions]), diags
