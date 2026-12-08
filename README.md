@@ -112,6 +112,7 @@ sur son cœur ; sur un seul modèle, le rapport signale les contrats d'un autre 
 | condition | `if (x >= 128) { ... } else { ... }` → `cmp` + saut inverse ; `else if`, `&&`, `\|\|`, `!` ; `@branch(taken = 30%)` ou `@branch(pattern = "TTN")` |
 | types | `u8 u16 u32 u64 i8 i16 i32 i64 bool f32 f64`, vecteurs `f32x8`..., `ptr<T>` ; conversions `u8(x)`, `f32(i)`, `i64(f)` ; `b = x < y` (setcc) ; `if (b)` |
 | données | `const N = 64`, `const T: [u8; 4] = [1, 2, 3, 4]`, `const MSG = "salut"` (.rodata), `global hits: u64 = 0` (.data/.bss), `var buf: [f32; 64]` (pile) |
+| struct | `struct P { x: f32, y: f32 }` (disposition C) ; `p: ptr<P>`, `p[i].x`, `p += 1` (avance de `sizeof(P)`) ; `var ps: [P; 8]` |
 | division | `q = a / b`, `r = a % b`, `x /= n` : `div`/`idiv` (rdx:rax), par 2^k non signé : `shr`/`and` ; flottants : `vdivss`/`vdivps` |
 | contrôle | `while (c) { ... }`, `for (i = 0; i < n; i += 1) { ... }`, `break`, `continue` ; blocs d'une ligne : `if (x > K) { x = K }` |
 | données | `@data(n = 1000000, a = uniform(0, 255))` avant `fn` : valeurs des paramètres et contenu des tableaux (`uniform`, `sorted`, `const`, `ramp`) |
@@ -661,6 +662,23 @@ pour `u8`, `u16`, `u32`, `bool` ; signe pour `i8`, `i16`, `i32`. Chaque extensio
   pile, pas pour une adresse calculée. `h[x] += 1` (histogramme) est annoncé à 1 c/itér.,
   alors que deux octets égaux à la suite attendent le transfert store → load.
 
+### Structures
+
+`examples/structs.cl`. Une `struct` est disposée comme en C : chaque champ aligné sur sa
+taille, la taille arrondie au plus grand alignement (`struct Item { id: u32, weight: u8,
+price: f64 }` : 0, 4, 8, 16 octets au total). `p[i].y` est `[p + i*16 + 4]`, et le coût de
+l'adressage se voit :
+
+- **pas de 16 octets** : x86 n'a que les échelles 1, 2, 4 et 8. `i*16` se calcule à part,
+  `lea t, [i*2]` puis `[p + t*8 + 4]` : un `lea` par instruction source (partagé par ses
+  accès). 12 octets : `lea t, [i + i*2]` puis `*4` ; sinon `mov` + `imul`.
+- **pointeur qui avance** : `p += 1` ajoute 16, et `p[0].x` est `[p]`, `p[0].y` `[p + 4]` :
+  plus d'index. `step_pointer` : 1,49 c/itér. contre 1,67 pour `step_indexed`.
+- **AoS contre SoA** : sommer les `x` d'un tableau de `Particle` tire 16 octets de L2 par
+  élément (une ligne de 64 octets ne porte que 4 `x`), contre 4 pour un tableau de `f32` :
+  4 fois plus de lignes à faire venir pour la même somme.
+- les champs étroits se lisent comme les éléments étroits (`movzx` pour un `u8`).
+
 ### Fonctions typées
 
 `fn f(a: ptr<f32>, n: u64) -> f32` déclare ses paramètres et son résultat ; `y = f(a, n)`,
@@ -914,7 +932,7 @@ src/cpu_lang/
 - [x] Contrôle de flux : `while`, `for` à l'exécution, `break`, `continue`, `else if`, `&&`, `||`
 - [x] Types : entiers 8/16/32 bits, `bool`, conversions, `/` et `%` (diviseur non pipeliné modélisé)
 - [x] Données : tableaux locaux, globales et constantes (.rodata/.data/.bss), chaînes
-- [ ] `struct`
+- [x] `struct` (disposition C, champs par pointeur, pas non puissance de 2 via lea / imul)
 - [ ] Simulation : dépendance store → load à une adresse calculée (histogramme)
 - [ ] Programmes autonomes : `extern fn` (libc), `cpu-lang build`, `main`, infos de débogage
 - [ ] GEMM : n quelconque (stores masqués `vmaskmovps`), plusieurs cœurs

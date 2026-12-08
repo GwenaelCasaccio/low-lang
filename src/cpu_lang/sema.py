@@ -770,7 +770,9 @@ def _with_entry_moves(
 
 
 def analyze(module: s.Module, *, avx512: bool = False) -> tuple[Program, list[Diagnostic]]:
-    diags: list[Diagnostic] = []
+    diags: list[Diagnostic] = [
+        Diagnostic(Level.ERROR, line, msg) for line, msg in exprs.register_structs(module.structs)
+    ]
     lowered: dict[str, IrFunction] = {}
     names = frozenset(f.name for f in module.functions)
     writes: dict[str, set[str]] = {}  # function -> registers a call to it may change

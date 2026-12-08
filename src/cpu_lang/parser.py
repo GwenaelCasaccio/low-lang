@@ -57,6 +57,8 @@ class _ToSyntax(Transformer[Token, s.Module]):
                 module.schedules.append(item)
             elif isinstance(item, s.Global):
                 module.globals.append(item)
+            elif isinstance(item, s.Struct):
+                module.structs.append(item)
             else:
                 module.target, module.uarch = item
         return module
@@ -173,6 +175,16 @@ class _ToSyntax(Transformer[Token, s.Module]):
     def kind(self, meta: Meta, ch: list[Token]) -> str:
         return str(ch[0])
 
+    def struct_decl(self, meta: Meta, ch: list[Any]) -> s.Struct:
+        name, *fields = ch
+        names = [f[0] for f in fields]
+        if len(set(names)) != len(names):
+            raise ParseError(f"struct {name}: champ en double", meta.line, meta.column)
+        return s.Struct(str(name), tuple(fields), meta.line)
+
+    def sfield(self, meta: Meta, ch: list[Any]) -> tuple[str, str]:
+        return str(ch[0]), str(ch[1])
+
     def array_kind(self, meta: Meta, ch: list[Token]) -> str:
         elem, count = ch
         return f"[{elem}; {count}]"
@@ -222,7 +234,7 @@ class _ToSyntax(Transformer[Token, s.Module]):
         return f"ptr<{elem}>"
 
     def index(self, meta: Meta, ch: list[Any]) -> s.Index:
-        return s.Index(str(ch[0])[:-1], ch[1])
+        return s.Index(str(ch[0])[:-1], ch[1], str(ch[2]) if len(ch) > 2 and ch[2] is not None else None)
 
     def call(self, meta: Meta, ch: list[Any]) -> s.Expr:
         """A built-in (hsum(v), max(a, b)) or a call to a function of the program."""

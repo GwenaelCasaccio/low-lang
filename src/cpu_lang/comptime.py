@@ -177,7 +177,7 @@ def _operand(op: s.Operand, env: Env, line: int) -> s.Operand:
 
 def _expr(e: s.Expr, env: Env, line: int) -> s.Expr:
     if isinstance(e, s.Index):
-        return s.Index(_name(e.base, env, line), _expr(e.index, env, line))
+        return s.Index(_name(e.base, env, line), _expr(e.index, env, line), e.field)
     if isinstance(e, s.Call):
         return s.Call(e.fn, _expr(e.arg, env, line))
     if isinstance(e, s.Convert):
@@ -196,7 +196,7 @@ def _expr(e: s.Expr, env: Env, line: int) -> s.Expr:
 
 def _side(x: s.Operand | s.Index, env: Env, line: int) -> s.Operand | s.Index:
     if isinstance(x, s.Index):
-        return s.Index(_name(x.base, env, line), _expr(x.index, env, line))
+        return s.Index(_name(x.base, env, line), _expr(x.index, env, line), x.field)
     return _operand(x, env, line)
 
 
@@ -317,8 +317,8 @@ def _shift(e: s.Expr, var: str, offset: int) -> s.Expr:
             return s.Mem((*terms, *extra), size)
         case s.BinOp(op, lhs, rhs):
             return s.BinOp(op, _shift(lhs, var, offset), _shift(rhs, var, offset))
-        case s.Index(base, index):
-            return s.Index(base, _shift(index, var, offset))
+        case s.Index(_, index):
+            return dataclasses.replace(e, index=_shift(index, var, offset))
     return e
 
 

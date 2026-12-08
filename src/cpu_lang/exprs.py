@@ -70,6 +70,36 @@ ELEM_SIZE = {
     "u8": 1, "u16": 2, "u32": 4, "u64": 8, "i8": 1, "i16": 2, "i32": 4, "i64": 8, "f32": 4, "f64": 8, "bool": 1,
 }  # fmt: skip
 SIZE_NAME = {1: "byte", 2: "word", 4: "dword", 8: "qword"}
+STRUCTS: dict[str, dict[str, tuple[str, int]]] = {}  # struct -> field -> (type, offset); see register_structs
+
+
+def register_structs(structs: list[s.Struct]) -> list[tuple[int, str]]:
+    """Lay out the structs of a program like C: each field aligned on its size, the size
+    rounded to the largest alignment. Their names become element types (ptr<P>, [P; 8])."""
+    for name in STRUCTS:
+        ELEM_SIZE.pop(name, None)
+    STRUCTS.clear()
+    errors: list[tuple[int, str]] = []
+    for st in structs:
+        offset, align = 0, 1
+        fields: dict[str, tuple[str, int]] = {}
+        for fname, kind in st.fields:
+            t = type_of(kind)
+            if t is None or (t.cls is RegClass.VEC and not t.scalar):
+                errors.append(
+                    (st.line, f"struct {st.name}: champ '{fname}' de type '{kind}' (entier, f32, f64, ptr<T>)")
+                )
+                continue
+            size = ELEM_SIZE.get(kind, 8)
+            offset = -(-offset // size) * size
+            fields[fname] = (kind, offset)
+            offset += size
+            align = max(align, size)
+        STRUCTS[st.name] = fields
+        ELEM_SIZE[st.name] = -(-offset // align) * align
+    return errors
+
+
 DIV_REGS = frozenset({"rax", "rdx"})  # div / idiv: dividend in rdx:rax, quotient in rax, remainder in rdx
 
 
@@ -499,8 +529,10 @@ def int_divisions(f: s.Function) -> list[s.Assign | s.VarDecl]:
             case s.Name(ident):
                 t = type_of(kinds.get(ident, ""))
                 integer = t is not None and t.cls is RegClass.GPR
-            case s.Index(base):
+            case s.Index(base, _, field):
                 pointee = kinds.get(base, "")[4:-1]
+                if pointee in STRUCTS:
+                    pointee = STRUCTS[pointee].get(field or "", ("f32", 0))[0]
                 integer = pointee in TYPES and TYPES[pointee].cls is RegClass.GPR
             case _:
                 integer = True
@@ -752,6 +784,8 @@ class Lowerer:
         self.w32 = False  # integers of 32 bits or less: computed with the 32-bit registers (eax...)
         self.narrow: dict[s.Mem, str] = {}  # a[i] of a ptr<u8>...: element type (loaded with movzx...)
         self.cmp_signed = False  # b = x < y: setl rather than setb
+        self.index_temps: list[str] = []  # p[i].x with a 16-byte struct: i*2 computed aside
+        self.scaled: dict[tuple[str, int], s.MemTerm] = {}  # computed once per statement
 
     def fail(self, msg: str) -> _LoweringError:
         self.fn.error(self.line, msg)
@@ -847,8 +881,8 @@ class Lowerer:
                 hi = 1 if t.name == "bool" else (1 << (t.width - 1 if t.signed else t.width)) - 1
                 if not lo <= v <= hi:
                     raise self.fail(f"{v} hors de l'intervalle de {t.name} ({lo}..{hi})")
-            case s.Index(base, index):
-                self.check_index(base, index)
+            case s.Index(base, index, field):
+                self.check_index(base, index, field)
             case s.Call(name, arg):
                 self.check_call(name, arg)
             case s.FnCall():
@@ -895,21 +929,39 @@ class Lowerer:
         finally:
             self.type = t
 
-    def check_index(self, base: str, index: s.Expr) -> None:
-        t = self.type
+    def element(self, base: str, field: str | None) -> tuple[str, int, int]:
+        """What base[i] (or base[i].field) designates: element type, stride, field offset."""
         bt = self.fn.var_type(base, self.line)
         if bt is None:
             raise _LoweringError
         if bt.pointee is None:
             raise self.fail(f"'{base}[...]': '{base}' n'est pas un pointeur typé (déclare par ex. `{base}: ptr<f32>`)")
-        elem = bt.pointee
+        stride = ELEM_SIZE[bt.pointee]
+        if bt.pointee in STRUCTS:
+            fields = STRUCTS[bt.pointee]
+            if field is None:
+                raise self.fail(f"'{base}[...]' est une struct {bt.pointee} : choisis un champ ({', '.join(fields)})")
+            if field not in fields:
+                raise self.fail(f"struct {bt.pointee} : pas de champ '{field}' ({', '.join(fields)})")
+            kind, offset = fields[field]
+            return kind, stride, offset
+        if field is not None:
+            raise self.fail(f"'{base}' pointe des {bt.pointee} : pas de champ '.{field}'")
+        return bt.pointee, stride, 0
+
+    def check_index(self, base: str, index: s.Expr, field: str | None = None) -> None:
+        t = self.type
+        elem, _, _ = self.element(base, field)
+        what = str(s.Index(base, index, field))
         if t.cls is RegClass.VEC and t.elem != elem:
-            raise self.fail(f"types incompatibles: '{base}' pointe des {elem}, l'expression est {t.name}")
+            raise self.fail(f"types incompatibles: '{what}' est {elem}, l'expression est {t.name}")
         if t.cls is RegClass.GPR:
             if elem.startswith("f"):
-                raise self.fail(f"'{base}' pointe des {elem}: convertis avec {t.name}({base}[...])")
-            self.check_width(TYPES[elem], f"{base}[{index}]")
-        self.index_mem(base, index)  # reports a non-affine index
+                raise self.fail(f"'{what}' est {elem}: convertis avec {t.name}({what})")
+            et = type_of(elem)
+            assert et is not None
+            self.check_width(et, what)
+        self.index_mem(base, index, field, validate=True)  # reports a non-affine index
 
     def check_width(self, other: Type, what: str) -> None:
         """An integer expression reads narrower integers freely (they are held extended), a
@@ -932,10 +984,8 @@ class Lowerer:
                 if t is None:
                     raise _LoweringError
                 return t
-            case s.Index(base, _):
-                bt = self.fn.var_type(base, self.line)
-                if bt is not None and bt.pointee is not None:
-                    return type_of(bt.pointee) or TYPES["u64"]
+            case s.Index(base, _, field):
+                return type_of(self.element(base, field)[0]) or TYPES["u64"]
             case s.Convert(kind, _):
                 return TYPES[kind]
             case s.BinOp(_, lhs, rhs):
@@ -979,37 +1029,74 @@ class Lowerer:
             raise self.fail(f"'{e}': deux constantes")
         self.cmp_signed = signed
 
-    def index_mem(self, base: str, index: s.Expr) -> s.Mem:
-        """`a[i + 8]` with a: ptr<f32> -> `[a + i*4 + 32]`."""
-        bt = self.fn.var_type(base, self.line)
-        assert bt is not None and bt.pointee is not None
-        size = ELEM_SIZE[bt.pointee]
+    def index_mem(self, base: str, index: s.Expr, field: str | None = None, *, validate: bool = False) -> s.Mem:
+        """`a[i + 8]` with a: ptr<f32> -> `[a + i*4 + 32]`; `p[i].y` with a 16-byte struct ->
+        `lea t, [i*2]` then `[p + t*8 + 4]` (x86 scales stop at 8)."""
+        elem, stride, offset = self.element(base, field)
+        size = ELEM_SIZE.get(elem, 8)  # a ptr<T> field: 8
         form = _affine(index)
+        what = str(s.Index(base, index, field))
         if form is None:
-            raise self.fail(f"'{base}[{index}]': l'indice doit être de la forme i, i + k, k*i + c")
+            raise self.fail(f"'{what}': l'indice doit être de la forme i, i + k, k*i + c")
         names = {n: c for n, c in form[0].items() if c}
         if len(names) > 1:
-            raise self.fail(f"'{base}[{index}]': un seul indice variable (une adresse x86 a un seul index)")
+            raise self.fail(f"'{what}': un seul indice variable (une adresse x86 a un seul index)")
         terms = [s.MemTerm(base)]
         if base in self.fn.arrays:  # a local array: [rsp + i*4 + its displacement]
             terms = [s.MemTerm("rsp"), s.MemTerm(None, disp=self.fn.arrays[base])]
         for n, c in names.items():
-            if c * size not in (1, 2, 4, 8):
-                raise self.fail(f"'{base}[{index}]': échelle {c} × {size} o = {c * size} (x86: 1, 2, 4 ou 8)")
-            terms.append(s.MemTerm(n, scale=c * size))
-        if form[1]:
-            terms.append(s.MemTerm(None, disp=form[1] * size))
+            scale = c * stride
+            if scale in (1, 2, 4, 8):
+                terms.append(s.MemTerm(n, scale=scale))
+            elif not validate:
+                terms.append(self.scaled_index(n, scale))
+        disp = form[1] * stride + offset
+        if disp:
+            terms.append(s.MemTerm(None, disp=disp))
         if self.type.cls is RegClass.GPR and size < 8:
             mem = s.Mem(tuple(terms), SIZE_NAME[size])
-            self.narrow[mem] = bt.pointee
+            self.narrow[mem] = elem
             return mem
         return s.Mem(tuple(terms))
+
+    def scaled_index(self, name: str, scale: int) -> s.MemTerm:
+        """i * scale as an address term when scale is not 1, 2, 4 or 8: one lea when scale is
+        k * (1, 2, 4, 8) with k in 2, 3, 4, 5, 8, 9 (`lea t, [i + i*2]` then `[p + t*8]`),
+        else mov + imul. The temporary lives until the end of the statement."""
+        if (name, scale) in self.scaled:
+            return self.scaled[name, scale]
+        reg = self.fn.temp(RegClass.GPR, 64)
+        if reg is None:
+            raise self.fail(f"'{self.origin}': plus de registre libre pour l'indice {name} × {scale}")
+        self.index_temps.append(reg)
+        t = RegOp(reg)
+        src = self.operand(s.Name(name))
+        for k in (2, 4, 8, 3, 5, 9):
+            rest = scale // k
+            if scale % k == 0 and rest in (1, 2, 4, 8) and isinstance(src, RegOp):
+                r = src.info.canonical
+                mem = MemOp(None, r, k) if k in (2, 4, 8) else MemOp(r, r, k - 1)
+                self.raw("lea", t, mem)
+                term = s.MemTerm(reg, scale=rest)
+                break
+        else:
+            self.raw("mov", t, src)
+            self.raw("imul", t, ImmOp(scale))
+            term = s.MemTerm(reg, scale=1)
+        self.scaled[name, scale] = term
+        return term
+
+    def release_index_temps(self) -> None:
+        for reg in self.index_temps:
+            self.fn.release(reg)
+        self.index_temps.clear()
+        self.scaled.clear()
 
     def indexed(self, e: s.Expr) -> s.Expr:
         """e with every a[i] replaced by its memory operand."""
         match e:
-            case s.Index(base, index):
-                return self.index_mem(base, index)
+            case s.Index(base, index, field):
+                return self.index_mem(base, index, field)
             case s.BinOp(op, lhs, rhs):
                 return s.BinOp(op, self.indexed(lhs), self.indexed(rhs))
             case s.Call(name, arg):
@@ -1487,10 +1574,8 @@ class Lowerer:
                 t = self.fn.var_type(stmt.target.ident, self.line)
                 if t is None:
                     raise _LoweringError
-            elif (
-                isinstance(stmt.target, s.Index) and (pt := self._pointee(stmt.target.base)) in TYPES and pt[0] in "uib"
-            ):
-                t = TYPES[pt]  # a[i] = ... on a ptr<u8>: the value is a u8 (stored with mov byte)
+            elif isinstance(stmt.target, s.Index) and (et := self.elem_type(stmt.target)).cls is RegClass.GPR:
+                t = et  # a[i] = ... on a ptr<u8>: the value is a u8 (stored with mov byte)
             else:
                 typed = [t for n in _leaves(stmt.value) if (t := self._known_type(n)) is not None]
                 t = typed[0] if typed else TYPES["u64"]
@@ -1524,11 +1609,18 @@ class Lowerer:
                 self.store(stmt, value)
         except _LoweringError:
             return []
+        finally:
+            self.release_index_temps()
         return self.out
 
-    def _pointee(self, base: str) -> str | None:
-        bt = self.fn.var_type(base, self.line)
-        return bt.pointee if bt is not None else None
+    def elem_type(self, e: s.Index) -> Type:
+        """Type of a[i] / p[i].x (a struct field or an element); vectors: their own type."""
+        bt = self.fn.var_type(e.base, self.line)
+        if bt is None or bt.pointee is None:
+            return TYPES["f32x8"]  # not a typed pointer: reported by check_index
+        kind = STRUCTS[bt.pointee].get(e.field or "", ("u64", 0))[0] if bt.pointee in STRUCTS else bt.pointee
+        t = type_of(kind)
+        return t if t is not None and t.cls is RegClass.GPR else TYPES["f32x8"]
 
     def divide(self, stmt: s.Assign, op: str, a: s.Expr, b: s.Expr) -> None:
         """q = a / b, r = a % b on integers. By a power of two (unsigned): shr / and, like a
@@ -1626,6 +1718,12 @@ class Lowerer:
             raise self.fail(f"'{target} += {count}': '{count}' doit être un entier (nombre d'éléments)")
         size = ELEM_SIZE[elem]
         a_mem, n_mem = target.ident in self.fn.spills, count.ident in self.fn.spills
+        if size not in (1, 2, 4, 8) and not a_mem:  # a struct of 16 bytes: n*16 aside (lea / imul)
+            a = self.reg(target)
+            term = self.scaled_index(count.ident, size)
+            self.emit("lea", a, MemOp(a.info.canonical, term.name, term.scale))
+            self.release_index_temps()
+            return
         if not a_mem and not n_mem:
             a, n = self.reg(target), self.reg(count)
             self.emit("lea", a, MemOp(a.info.canonical, n.info.canonical, size))
@@ -1778,6 +1876,7 @@ def lower_call(fn: _Fn, call: s.FnCall, line: int, origin: str, target: s.Name |
     finally:
         for r in loaded:
             fn.live_temps.discard(r)
+        low.release_index_temps()
     if target is not None:
         result = type_of(callee.ret) if callee.ret is not None else None
         if result is None:
@@ -1836,6 +1935,8 @@ def lower_return(fn: _Fn, stmt: s.Return) -> list[IrInstr]:
                 _load(low, value, result, dest)
         except _LoweringError:
             return []
+        finally:
+            low.release_index_temps()
     ir = IrInstr("ret", (), stmt.line, "ret", origin=str(stmt))
     fn.track(ir)
     low.out.append(ir)
@@ -1856,13 +1957,13 @@ def lower_cond_index(fn: _Fn, c: s.Cond) -> tuple[list[IrInstr], s.Cond] | None:
             if not isinstance(side, s.Index):
                 sides.append(side)
                 continue
-            elem = low._pointee(side.base)
-            et = TYPES.get(elem or "")
+            elem, _, _ = low.element(side.base, side.field)
+            et = type_of(elem)
             if et is None or et.cls is not RegClass.GPR:
-                raise low.fail(f"({c}): comparaison d'entiers, '{side.base}' pointe des {elem}")
+                raise low.fail(f"({c}): comparaison d'entiers, '{side}' est {elem}")
             low.type = et
-            low.check_index(side.base, side.index)
-            mem = low.index_mem(side.base, side.index)
+            low.check_index(side.base, side.index, side.field)
+            mem = low.index_mem(side.base, side.index, side.field)
             if isinstance(other, s.Imm) or (mem not in low.narrow and not isinstance(other, (s.Index, s.Mem))):
                 sides.append(mem if mem.size else dataclasses.replace(mem, size="qword"))
                 continue
@@ -1877,8 +1978,6 @@ def lower_cond_index(fn: _Fn, c: s.Cond) -> tuple[list[IrInstr], s.Cond] | None:
     finally:
         for tmp in temps:  # read by the cmp that follows at once
             fn.release(tmp)
-    signed = c.signed or any(
-        isinstance(x, s.Index) and (t := TYPES.get(low._pointee(x.base) or "")) is not None and t.signed
-        for x in (c.lhs, c.rhs)
-    )
+        low.release_index_temps()
+    signed = c.signed or any(isinstance(x, s.Index) and low.elem_type(x).signed for x in (c.lhs, c.rhs))
     return low.out, dataclasses.replace(c, lhs=sides[0], rhs=sides[1], signed=signed)

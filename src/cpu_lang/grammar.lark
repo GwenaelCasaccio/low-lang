@@ -1,6 +1,11 @@
 // cpu-lang grammar (LALR). Newlines terminate statements.
 
-start: _NL? (target_decl | function | schedule | global_decl)*
+start: _NL? (target_decl | function | schedule | global_decl | struct_decl)*
+
+// struct P { x: f32, y: f32 }  or one field per line
+struct_decl: "struct" NAME "{" sfield ("," sfield)* "}" _NL
+           | "struct" NAME "{" _NL (sfield _NL)+ "}" _NL
+sfield: NAME ":" kind
 
 // const N = 64 ; const T: [u8; 4] = [1, 2, 3, 4] ; const MSG = "salut" ; global hits: u64 = 0
 global_decl: GKIND NAME [":" kind] ["=" ginit] _NL
@@ -104,7 +109,7 @@ MULOP: "*" | "/" | "%"
      | NAME "(" [expr ("," expr)*] ")" -> call    // hsum(v), max(a, b), f(a, n): a function of the program
      | "(" expr ")"
 // a[i + 8]: element i + 8 of a typed pointer (name and "[" without space, else a memory operand)
-index: INDEX_OPEN expr "]"
+index: INDEX_OPEN expr "]" ["." NAME]   // p[i].x: a field of a struct element
 INDEX_OPEN.1: /[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z0-9_]+)*\[/
 SHIFTOP.2: "<<" | ">>"  // before CMPOP: `k >> 7` is not `k > > 7`
 label: NAME ":" _NL

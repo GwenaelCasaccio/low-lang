@@ -60,9 +60,10 @@ class Index:
 
     base: str
     index: Expr
+    field: str | None = None  # p[i].x: a field of a struct element
 
     def __str__(self) -> str:
-        return f"{self.base}[{self.index}]"
+        return f"{self.base}[{self.index}]" + (f".{self.field}" if self.field else "")
 
 
 @dataclass(frozen=True)
@@ -466,6 +467,15 @@ class Global:
         return not (self.const and self.count is None and self.kind not in ("f32", "f64"))
 
 
+@dataclass(frozen=True)
+class Struct:
+    """`struct P { x: f32, y: f32, id: u32 }`: fields laid out like C (each aligned on its size)."""
+
+    name: str
+    fields: tuple[tuple[str, str], ...]  # (name, type)
+    line: int
+
+
 @dataclass
 class Module:
     functions: list[Function] = field(default_factory=list)
@@ -473,3 +483,4 @@ class Module:
     target: str | None = None
     uarch: str | None = None
     globals: list[Global] = field(default_factory=list)
+    structs: list[Struct] = field(default_factory=list)
