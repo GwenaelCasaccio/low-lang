@@ -70,6 +70,7 @@ class Uarch:
     decode_width: int = 4  # legacy decoders: instructions/cycle
     fetch_bytes: int = 16  # legacy decode: bytes fetched per cycle (aligned window)
     idq_size: int = 64  # uop queue between the front-end and rename
+    lsd_uops: int = 0  # loop stream detector: largest loop (uops) replayed from the IDQ; 0: none
     taken_per_cycle: int = 1  # taken branches the front-end follows per cycle
     taken_branch_ports: frozenset[int] = frozenset()  # ports able to execute a taken branch (empty: any)
     mispredict_penalty: int = 15  # cycles from the resolution of a mispredicted branch to renaming the right path

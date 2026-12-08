@@ -326,7 +326,8 @@ fois, la boucle descend à 1,5 c par élément. En décodage legacy, la premièr
 fonctions qu'elle appelle) : lignes de 64 octets, uops, sites de saut. Il la compare au L1i
 (32 Ko, 8 voies, set par set), à l'uop cache (4096 uops) et au BTB (12K entrées).
 
-- `--frontend auto` (défaut) : uop cache si le code y tient, décodeurs legacy sinon.
+- `--frontend auto` (défaut) : LSD si la boucle peut être rejouée (voir ci-dessous), sinon
+  uop cache si le code y tient, décodeurs legacy sinon. `--frontend lsd|dsb|mite` force une source.
 - Si le code déborde du L1i, les lignes sont simulées (L1i devant le L2/L3, prefetch de ligne
   suivante) : le front-end attend chaque ligne manquante la latence du niveau qui la sert.
 - Le **premier passage à froid** (lignes venues de la DRAM) est donné à part : c'est un coût
@@ -337,8 +338,17 @@ itération, décodeurs legacy. Hypothèses : le L1i ne partage pas le L2/L3 avec
 dans le modèle, l'uop cache est une capacité globale (sa géométrie n'est pas publiée), pas
 d'iTLB.
 
-Non modélisés : le LSD (loop stream detector), les limites par ligne de l'uop cache, les
-pénalités de préfixes changeant la longueur, les restrictions du décodeur complexe.
+**LSD (loop stream detector).** Sur Golden Cove, une boucle sans branchement interne ni appel
+dont les uops tiennent dans l'IDQ (144) est rejouée depuis cette file : jusqu'à 6 uops par
+cycle, à travers le saut arrière, sans uop cache, sans décodeurs, sans lecture du L1i. Le saut
+arrière s'exécute toujours sur p6 : une itération par cycle au plus. Douze `add r, imm32`
+(7 octets, 4 par fenêtre de 32 o) coûtent 4,0 c/itér. par les décodeurs et 2,6 rejoués par le
+LSD (13 uops ALU sur 5 ports). Gracemont n'a pas de LSD dans le modèle. Les règles exactes
+(nombre de lignes de l'uop cache, sauts internes) ne sont pas publiées : seule la capacité en
+uops est modélisée.
+
+Non modélisés : les limites par ligne de l'uop cache, les pénalités de préfixes changeant la
+longueur, les restrictions du décodeur complexe.
 
 Hypothèses actuelles : pas d'aliasing store→load, sauf sur les emplacements fixes de la pile
 (`[rsp ± k]` : spill), reliés comme des registres ;
@@ -461,7 +471,8 @@ src/cpu_lang/
 - [x] Prédicteur de type TAGE (défaut)
 - [ ] Calibrer le prédicteur et la pénalité par `bench` (BR_MISP_RETIRED)
 - [x] Front-end : uop cache, décodeurs legacy, sauts pris, tailles d'encodage et alignement
-- [ ] Front-end, suite : LSD, limites par ligne de l'uop cache, mesures (IDQ.*, DSB2MITE)
+- [x] LSD (capacité en uops ; boucles sans branchement interne ni appel)
+- [ ] Front-end, suite : limites par ligne de l'uop cache, mesures (LSD.UOPS, IDQ.*, DSB2MITE)
 - [x] Modèle Gracemont (E-cores) : grappes de décodeurs, 128 bits, ports déduits du débit
 - [ ] Gracemont : vérifier la macro-fusion et la pénalité de mauvaise prédiction (bench sur E-core)
 - [x] Comparaisons signées, labels et sauts libres, appels (pile, stack engine, RSB)

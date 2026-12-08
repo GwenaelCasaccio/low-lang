@@ -1,6 +1,10 @@
 """Front-end: how instructions reach the uop queue (IDQ) in front of rename.
 
-Two sources:
+Three sources:
+  lsd  : the loop stream detector. A loop without inner branch or call whose uops fit in
+         the IDQ is replayed from it: `issue_width` uops/cycle, across the back-edge (the
+         loop is unrolled in the queue), no uop cache, no decoders, no instruction fetch.
+         The back-edge still executes on a branch port (1 taken branch per cycle).
   dsb  : the uop cache. Delivers `dsb_width` uops/cycle; a taken branch ends the
          cycle (at most `taken_per_cycle` taken branches followed per cycle).
   mite : the legacy decoders, when the uop cache misses (big code, first pass).
@@ -8,7 +12,7 @@ Two sources:
          `decode_width` instructions ending in it; a taken branch ends the cycle;
          an instruction crossing the window end is decoded with the next window.
 
-Not modeled (hypotheses): the loop stream detector, uop cache line/way limits,
+Not modeled (hypotheses): uop cache line/way limits, LSD capacity rules beyond the uop count,
 length-changing-prefix stalls, complex-decoder restrictions, BTB misses.
 """
 
@@ -29,6 +33,7 @@ class Source(StrEnum):
     AUTO = "auto"  # the uop cache if the code fits in it, the legacy decoders otherwise
     DSB = "dsb"
     MITE = "mite"
+    LSD = "lsd"
 
 
 class Fetch(Protocol):
@@ -120,9 +125,26 @@ class FrontEnd:
             self.stall_left -= 1
             self.stall_cycles += 1
             return []
+        if self.source is Source.LSD:
+            return self._lsd(room)
         if self.source is Source.DSB:
             return self._dsb(room)
         return self._mite(room)
+
+    def _lsd(self, room: int) -> list[int]:
+        out: list[int] = []
+        uops = 0
+        while self.pos < len(self.stream):
+            need = self.unit[self.stream[self.pos][1]].uops
+            if (uops + need > min(self.ua.issue_width, room) and out) or need > room:
+                break
+            out.append(self.pos)
+            uops += need
+            room -= need
+            self.pos += 1
+            if self.stop[self.pos - 1]:
+                break
+        return out
 
     def _fetched(self) -> bool:
         """Look the current position's code line up once; False if the front-end must wait for it."""

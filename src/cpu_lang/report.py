@@ -24,7 +24,7 @@ from cpu_lang.sim.pipeline import InstRecord
 TIMELINE_LEGEND = "D renommage · = attente opérandes/port · e exécution · - attente retrait · R retrait"
 HYPOTHESES = (
     "Hypothèses: loads toujours en L1, branchements toujours prédits, "
-    "pas d'aliasing store→load (sauf pile: rsp ± k), pas de LSD. "
+    "pas d'aliasing store→load (sauf pile: rsp ± k). "
     "Coûts: mesures uops.info (CC BY 3.0) sinon table manuelle ; certaines latences sont des bornes sup."
 )
 
@@ -108,7 +108,9 @@ def _code_text(r: LoopReport) -> Text:
 
 def _frontend_text(r: LoopReport) -> Text:
     ua = r.uarch
-    if r.source is Source.MITE and ua.decode_clusters > 1:
+    if r.source is Source.LSD:
+        src = f"LSD: boucle rejouée depuis l'IDQ (≤ {ua.lsd_uops} uops), ni uop cache ni décodeurs"
+    elif r.source is Source.MITE and ua.decode_clusters > 1:
         src = f"décodeurs: {ua.decode_clusters} grappes × {ua.decode_width} instr./cycle (pas d'uop cache)"
     elif r.source is Source.MITE:
         src = f"décodeurs legacy (MITE): {ua.fetch_bytes} o alignés, {ua.decode_width} instr./cycle"

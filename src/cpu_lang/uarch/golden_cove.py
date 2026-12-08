@@ -62,6 +62,7 @@ GOLDEN_COVE = Uarch(
     decode_width=6,
     fetch_bytes=32,
     idq_size=144,
+    lsd_uops=144,  # the LSD replays loops that fit in the IDQ
     taken_per_cycle=1,
     taken_branch_ports=frozenset({6}),
     mispredict_penalty=15,

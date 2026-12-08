@@ -360,7 +360,13 @@ def analyze_loop(
         if not foot.fits_l1i:  # otherwise every fetch hits in steady state: no need to simulate it
             order = [i for p in (paths or [tuple(range(len(body)))]) for i in p]
             fetch_factory = icache.make_fetch(ua, lines, order)
-    if not ua.dsb_uops:
+    loop_uops = sum(max(1, li.fused_uops) for li in body)
+    lsd_ok = bool(ua.lsd_uops) and not loop.has_branches and not code.callees and loop_uops <= ua.lsd_uops
+    if source is Source.LSD and not lsd_ok:
+        source = Source.AUTO  # not a loop the LSD can replay
+    if source in {Source.AUTO, Source.LSD} and lsd_ok:
+        source = Source.LSD
+    elif not ua.dsb_uops:
         source = Source.MITE  # no uop cache on this core
     elif source is Source.AUTO:
         source = Source.MITE if foot is not None and not foot.fits_dsb else Source.DSB
@@ -436,6 +442,8 @@ def _frontend_label(  # noqa: PLR0917
 ) -> str:
     if delivery <= rename + _EPS:
         return f"{fused:g} uops fusionnés / {ua.issue_width} par cycle"
+    if source is Source.LSD:
+        return f"LSD: {fused:g} uops rejoués depuis l'IDQ, {ua.issue_width} par cycle"
     if source is Source.MITE and ua.decode_clusters > 1:
         return (
             f"décodeurs: {ua.decode_clusters} grappes × {ua.decode_width}, un bloc par cycle "
