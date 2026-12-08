@@ -20,8 +20,13 @@ kind: NAME                            // a type or a register
     | NAME "<" NAME ">"  -> ptr_kind  // ptr<f32>: pointer to f32 elements
 
 block: "{" _NL stmt* "}"
-     | "{" inline_instr "}"      // one-line block: if (c) { add x, 1 }
-inline_instr: NAME [operand ("," operand)*]
+     | "{" inline_stmt "}"       // one-line block: if (c) { add x, 1 }, if (x > K) { x = K }
+?inline_stmt: NAME [operand ("," operand)*] -> inline_instr
+            | lvalue "=" expr               -> assign
+            | lvalue AUGOP expr             -> aug_assign
+            | "break"                       -> break_stmt
+            | "continue"                    -> continue_stmt
+            | "return" [expr]               -> return_stmt
 
 ?stmt: var_decl
      | instr
@@ -36,6 +41,25 @@ inline_instr: NAME [operand ("," operand)*]
      | if_stmt
      | call_stmt
      | return_stmt
+     | while_stmt
+     | cfor_stmt
+     | "break" _NL -> break_stmt
+     | "continue" _NL -> continue_stmt
+
+// while (c) { ... }: tested first; for (init; c; step) { ... }
+while_stmt: expect* "while" "(" bcond ")" block _NL
+cfor_stmt: expect* "for" "(" simple ";" bcond ";" simple ")" block _NL
+?simple: lvalue "=" expr                     -> assign
+       | lvalue AUGOP expr                   -> aug_assign
+       | "var" NAME ":" kind ["in" NAME] "=" expr -> var_decl
+
+// conditions: comparisons joined by && and ||, ! inverts
+?bcond: c_or
+?c_or: c_and | c_or "||" c_and -> c_or
+?c_and: c_not | c_and "&&" c_not -> c_and
+?c_not: "!" c_not -> c_not
+      | "(" bcond ")"
+      | cond
 
 call_stmt: NAME "(" [expr ("," expr)*] ")" _NL        // f(a, n): result ignored
 return_stmt: "return" [expr] _NL
@@ -79,7 +103,7 @@ comptime_let: "comptime" NAME "=" INT _NL
 instr: NAME [operand ("," operand)*] _NL
 
 // do-while: the body runs at least once, the test is at the bottom (cmp + jcc).
-loop: expect* "do" block "while" "(" cond ")" _NL
+loop: expect* "do" block "while" "(" bcond ")" _NL
     | expect+ red_core                 -> expected_reduction
 
 // Declarative reduction: the loop is generated (see comptime.py). sum, max or min:
@@ -95,8 +119,9 @@ for_each: expect* "for" NAME "in" operand ".." operand ("," red_opt)* block _NL
 expect: "@expect" "(" [NAME ":"] NAME CMPOP (NUMBER | NAME) ")" _NL
 
 // if (cond) { ... } else { ... }  ->  cmp + jcc (inverse) + jmp
-if_stmt: branch_attr? "if" "(" cond ")" block else_part? _NL
+if_stmt: branch_attr? "if" "(" bcond ")" block else_part? _NL
 else_part: "else" block
+         | "else" "if" "(" bcond ")" block [else_part] -> else_if
 branch_attr: "@branch" "(" branch_item ("," branch_item)* ")" _NL
 branch_item: NAME "=" NUMBER PERCENT? -> branch_number
            | NAME "=" STRING          -> branch_string

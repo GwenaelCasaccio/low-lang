@@ -117,6 +117,33 @@ class _ToSyntax(Transformer[Token, s.Module]):
     def else_part(self, meta: Meta, ch: list[tuple[s.Stmt, ...]]) -> tuple[s.Stmt, ...]:
         return ch[0]
 
+    def else_if(self, meta: Meta, ch: list[Any]) -> tuple[s.Stmt, ...]:
+        cond, then, orelse = ch
+        return (s.If(cond, then, orelse if orelse is not None else (), None, meta.line),)
+
+    def c_or(self, meta: Meta, ch: list[Any]) -> s.BoolOp:
+        return s.BoolOp("||", ch[0], ch[1])
+
+    def c_and(self, meta: Meta, ch: list[Any]) -> s.BoolOp:
+        return s.BoolOp("&&", ch[0], ch[1])
+
+    def c_not(self, meta: Meta, ch: list[Any]) -> s.Not:
+        return s.Not(ch[0])
+
+    def while_stmt(self, meta: Meta, ch: list[Any]) -> s.While:
+        *expects, cond, body = ch
+        return s.While(cond, body, tuple(expects), meta.line)
+
+    def cfor_stmt(self, meta: Meta, ch: list[Any]) -> s.For:
+        *expects, init, cond, step, body = ch
+        return s.For(init, cond, step, body, tuple(expects), meta.line)
+
+    def break_stmt(self, meta: Meta, ch: list[Any]) -> s.Break:
+        return s.Break(meta.line)
+
+    def continue_stmt(self, meta: Meta, ch: list[Any]) -> s.Continue:
+        return s.Continue(meta.line)
+
     def branch_attr(self, meta: Meta, ch: list[tuple[str, Any]]) -> s.BranchProfile:
         fields = dict(ch)
         unknown = set(fields) - {"taken", "pattern"}

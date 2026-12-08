@@ -39,7 +39,8 @@ def test_signed_labels_and_profiled_jumps_are_parsed() -> None:
     assert isinstance(loop, Loop)
     stmts = loop.body
     assert isinstance(stmts[1], Instr) and stmts[1].profile == BranchProfile(taken=0.05)
-    assert loop.cond == Cond(m.functions[0].body[0].cond.lhs, "<", loop.cond.rhs, loop.cond.line, True)  # type: ignore[union-attr]
+    assert isinstance(loop.cond, Cond)
+    assert loop.cond == Cond(loop.cond.lhs, "<", loop.cond.rhs, loop.cond.line, True)
     assert isinstance(m.functions[0].body[1], Label)
 
 

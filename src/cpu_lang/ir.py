@@ -63,7 +63,8 @@ type IrOperand = RegOp | MemOp | ImmOp | LabelOp
 
 @dataclass(frozen=True)
 class BranchInfo:
-    """Conditional jump generated for an `if`: it jumps when the source condition is false."""
+    """Conditional jump generated from a source condition: `if` jumps when it is false (to the
+    else), loop back-edges and `if (c) { break }` when it is true."""
 
     profile: BranchProfile | None
     jumps_when_true: bool  # False for `if` (jump to else/end), True for loop back-edges

@@ -45,6 +45,14 @@ DISTRIBUTIONS = {"uniform": 2, "sorted": 2, "const": 1, "ramp": 2}
 
 
 @dataclass
+class _LoopLabels:
+    end: str  # after the loop: break, and the exit of an && decided early
+    next: str  # before the latch and the test: continue
+    end_used: bool = False
+    next_used: bool = False
+
+
+@dataclass
 class _Fn:
     name: str
     avx512: bool
@@ -65,6 +73,7 @@ class _Fn:
     live_temps: set[str] = field(default_factory=set)  # canonical registers of temporaries in use
     spills: dict[str, s.Mem] = field(default_factory=dict)  # variable kept in memory -> its slot
     signatures: dict[str, s.Function] = field(default_factory=dict)  # functions of the program
+    loop_stack: list[_LoopLabels] = field(default_factory=list)  # enclosing loops: break / continue
     ret: exprs.Type | None = None  # `-> type`: type of the result
 
     def unspill[E: (s.Expr, s.Name | s.Mem, s.Operand)](self, e: E) -> E:
@@ -342,8 +351,7 @@ def _focus(fn: _Fn, stmt: s.Stmt) -> None:
         case s.Return(value):
             fn.focus(exprs.names_of(value))
         case s.If(cond=c) | s.Loop(cond=c):
-            fn.focus(exprs.names_of(c.lhs))
-            fn.focus(exprs.names_of(c.rhs))
+            fn.focus(exprs.cond_names(c))
 
 
 def _lower_block(fn: _Fn, stmts: tuple[s.Stmt, ...]) -> list[IrNode]:
@@ -376,9 +384,70 @@ def _lower_block(fn: _Fn, stmts: tuple[s.Stmt, ...]) -> list[IrNode]:
                 fn.labels.add(name)
                 out.append(IrLabel(fn.label(name)))
             case s.Loop():
-                out.append(_lower_loop(fn, stmt))
+                out.extend(_lower_loop(fn, stmt))
+            case s.Break() | s.Continue():
+                out.extend(_lower_break(fn, stmt))
             case s.If():
                 out.extend(_lower_if(fn, stmt))
+    return out
+
+
+NEGATED = {"<": ">=", "<=": ">", ">": "<=", ">=": "<", "==": "!=", "!=": "=="}
+
+
+def normalize(c: s.CondExpr, *, negate: bool = False) -> s.CondExpr:
+    """No `!` left: an inverted comparison is the opposite comparison, De Morgan for && and ||."""
+    match c:
+        case s.Not(inner):
+            return normalize(inner, negate=not negate)
+        case s.BoolOp(op, lhs, rhs):
+            new_op = {"&&": "||", "||": "&&"}[op] if negate else op
+            return s.BoolOp(new_op, normalize(lhs, negate=negate), normalize(rhs, negate=negate))
+        case s.Cond():
+            return dataclasses.replace(c, op=NEGATED[c.op]) if negate else c
+    raise AssertionError(c)
+
+
+def _label(fn: _Fn, what: str) -> str:
+    k = fn.if_count
+    fn.if_count += 1
+    return f".L{fn.name}_{what}{k}"
+
+
+def _cond_jumps(
+    fn: _Fn,
+    c: s.CondExpr,
+    target: str,
+    *,
+    when: bool,
+    text: str,
+    profile: s.BranchProfile | None = None,
+    skip: str | None = None,
+) -> list[IrNode]:
+    """Jumps to `target` when c is `when`, falls through otherwise; && and || stop as soon as the
+    result is known (one cmp + jcc per comparison evaluated). `skip`: where the fall-through of
+    an && decided early goes, when it must be outside (the exit of a loop)."""
+    out: list[IrNode] = []
+    match c:
+        case s.Cond():
+            tc = fn.typed_cond(c)
+            if (cmp := _lower_instr(fn, fn.compare(tc))) is not None:
+                out.append(cmp)
+            jcc = _jump(tc, inverse=not when)
+            ir = IrInstr(jcc, (LabelOp(target),), tc.line, f"{jcc} <{text}>", BranchInfo(profile, when))
+            fn.track(ir)
+            out.append(ir)
+        case s.BoolOp(op, lhs, rhs) if (op == "&&") == when:  # && true / || false: both must hold
+            other = skip or _label(fn, "cond")
+            out += _cond_jumps(fn, lhs, other, when=not when, text=text)
+            out += _cond_jumps(fn, rhs, target, when=when, text=text, skip=skip)
+            if skip is None:
+                out.append(IrLabel(other))
+        case s.BoolOp(_, lhs, rhs):  # && false / || true: either one decides
+            out += _cond_jumps(fn, lhs, target, when=when, text=text)
+            out += _cond_jumps(fn, rhs, target, when=when, text=text, skip=skip)
+        case _:
+            raise AssertionError(c)
     return out
 
 
@@ -387,19 +456,27 @@ def _lower_if(fn: _Fn, stmt: s.If) -> list[IrNode]:
     k = fn.if_count
     fn.if_count += 1
     else_label, end_label = f".L{fn.name}_else{k}", f".L{fn.name}_endif{k}"
-    c = fn.typed_cond(stmt.cond)
-    out: list[IrNode] = []
-    if (cmp := _lower_instr(fn, fn.compare(c))) is not None:
-        out.append(cmp)
-    jcc = _jump(c, inverse=True)
+    c = normalize(stmt.cond)
+    if stmt.profile is not None and not isinstance(c, s.Cond):
+        fn.error(stmt.line, "@branch s'applique à une comparaison simple (pas à && / ||)")
+    if not stmt.orelse and len(stmt.then) == 1 and isinstance(stmt.then[0], (s.Break, s.Continue)) and fn.loop_stack:
+        # if (c) { break }: one conditional jump to the exit (or to the test), not a jump over a jmp
+        exits = fn.loop_stack[-1]
+        if isinstance(stmt.then[0], s.Break):
+            exits.end_used = True
+            target, word = exits.end, "break"
+        else:
+            exits.next_used = True
+            target, word = exits.next, "continue"
+        return _cond_jumps(fn, c, target, when=True, text=f"{word} si ({stmt.cond})", profile=stmt.profile)
     target = else_label if stmt.orelse else end_label
-    branch = IrInstr(jcc, (LabelOp(target),), c.line, f"{jcc} <si non ({c})>", BranchInfo(stmt.profile, False))
-    fn.track(branch)
-    out.append(branch)
-    out += _lower_block(fn, stmt.then)
+    out = _cond_jumps(fn, c, target, when=False, text=f"si non ({stmt.cond})", profile=stmt.profile)
+    then = _lower_block(fn, stmt.then)
+    out += then
     if stmt.orelse:
-        jmp = IrInstr("jmp", (LabelOp(end_label),), c.line, "jmp <fin du if>")
-        out.append(jmp)
+        last = next((n for n in reversed(then) if not isinstance(n, IrLabel)), None)
+        if not (isinstance(last, IrInstr) and last.mnemonic in {"jmp", "ret"}):  # else: never falls through
+            out.append(IrInstr("jmp", (LabelOp(end_label),), stmt.line, "jmp <fin du if>"))
         out.append(IrLabel(else_label))
         out += _lower_block(fn, stmt.orelse)
     out.append(IrLabel(end_label))
@@ -447,22 +524,54 @@ def _check_expect(fn: _Fn, e: s.Expect, loop: s.Loop) -> None:
         fn.error(e.line, "cycles_per_element: seulement pour une boucle générée (sum, max, min, for)")
 
 
-def _lower_loop(fn: _Fn, loop: s.Loop) -> IrLoop:
-    label = f".L{fn.name}_loop{fn.loop_count}"
+def _lower_loop(fn: _Fn, loop: s.Loop) -> list[IrNode]:
+    """do { body } [next:] latch ; cmp + jcc back. `break` jumps after the loop, `continue` to
+    `next` (the latch, then the test). The back-edge is the last jcc: a condition ending with
+    || would need a second one, it is refused."""
+    k = fn.loop_count
+    label = f".L{fn.name}_loop{k}"
     fn.loop_count += 1
     for e in loop.expects:
         _check_expect(fn, e, loop)
+    exits = _LoopLabels(f".L{fn.name}_end{k}", f".L{fn.name}_next{k}")
+    fn.loop_stack.append(exits)
     body = _lower_block(fn, loop.body)
-    c = fn.typed_cond(loop.cond)
+    fn.loop_stack.pop()
+    if exits.next_used:
+        body.append(IrLabel(exits.next))
+    body += _lower_block(fn, loop.latch)
+    c = normalize(loop.cond)
+    last = c
+    while isinstance(last, s.BoolOp) and last.op == "&&":
+        last = last.rhs
+    if isinstance(last, s.BoolOp):
+        fn.error(loop.line, f"condition de boucle ({loop.cond}) : un || final ferait deux retours de boucle ; "
+                 "écris la boucle avec if (...) { break }")  # fmt: skip
+        return [IrLoop(label, body, loop.expects, loop.line, loop.role, loop.elements)]
     _focus(fn, loop)
-    cmp_src = fn.compare(c)
-    if (cmp := _lower_instr(fn, cmp_src)) is not None:
-        body.append(cmp)
-    jcc = _jump(c, inverse=False)
-    branch = IrInstr(jcc, (LabelOp(label),), c.line, f"{jcc} <début de boucle>", BranchInfo(None, True))
-    fn.track(branch)
-    body.append(branch)
-    return IrLoop(label, body, loop.expects, loop.line, loop.role, loop.elements)
+    needs_exit = isinstance(c, s.BoolOp)
+    body += _cond_jumps(fn, c, label, when=True, text="début de boucle", skip=exits.end)
+    out: list[IrNode] = [IrLoop(label, body, loop.expects, loop.line, loop.role, loop.elements)]
+    if exits.end_used or needs_exit:
+        out.append(IrLabel(exits.end))
+    return out
+
+
+def _lower_break(fn: _Fn, stmt: s.Break | s.Continue) -> list[IrNode]:
+    word = "break" if isinstance(stmt, s.Break) else "continue"
+    if not fn.loop_stack:
+        fn.error(stmt.line, f"{word} hors d'une boucle")
+        return []
+    exits = fn.loop_stack[-1]
+    if isinstance(stmt, s.Break):
+        exits.end_used = True
+        target, text = exits.end, "jmp <break: après la boucle>"
+    else:
+        exits.next_used = True
+        target, text = exits.next, "jmp <continue: test de la boucle>"
+    ir = IrInstr("jmp", (LabelOp(target),), stmt.line, text, origin=word)
+    fn.track(ir)
+    return [ir]
 
 
 def _with_frame(body: list[IrNode], size: int, line: int) -> list[IrNode]:

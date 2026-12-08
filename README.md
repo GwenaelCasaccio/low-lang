@@ -109,7 +109,8 @@ sur son cœur ; sur un seul modèle, le rapport signale les contrats d'un autre 
 | saut libre | `fin:` puis `jne fin`, `jmp fin` ; `@branch(taken = 5%)` devant un saut conditionnel ; un saut vers un label hors de la boucle la termine |
 | fonction typée | `fn sq(x: f32) -> f32 { return x * x }`, `y = sq(a[i])`, `f(a, n)` : arguments et résultat System V ; `ret` (et `vzeroupper` si des ymm servent) implicites en fin de fonction |
 | appel à la main | `call f` (fonction du même fichier), `push`/`pop`, `ret` |
-| condition | `if (x >= 128) { ... } else { ... }` → `cmp` + saut inverse ; `@branch(taken = 30%)` ou `@branch(pattern = "TTN")` |
+| condition | `if (x >= 128) { ... } else { ... }` → `cmp` + saut inverse ; `else if`, `&&`, `\|\|`, `!` ; `@branch(taken = 30%)` ou `@branch(pattern = "TTN")` |
+| contrôle | `while (c) { ... }`, `for (i = 0; i < n; i += 1) { ... }`, `break`, `continue` ; blocs d'une ligne : `if (x > K) { x = K }` |
 | données | `@data(n = 1000000, a = uniform(0, 255))` avant `fn` : valeurs des paramètres et contenu des tableaux (`uniform`, `sorted`, `const`, `ramp`) |
 | commentaire | `// ...` |
 
@@ -581,6 +582,27 @@ label après la boucle) et un compte à rebours, qui exige `signed`. `sum_rows` 
 `row_sum`, qui boucle sur 16 éléments : 18 sauts pris par itération (16 retours de boucle,
 `call`, `ret`), 19,4 c/itér.
 
+### Contrôle de flux structuré
+
+`examples/flow.cl` : chaque construction se traduit en sauts visibles, sans coût caché.
+
+- **`while (c) { ... }`** est testé d'abord : `if (c) { do { ... } while (c) }`. Le test
+  d'entrée (un `cmp` + `jcc`) ne s'exécute qu'une fois, la boucle garde un seul saut arrière.
+- **`for (init; c; pas) { ... }`** : `init`, puis comme un `while` dont le corps finit par le
+  pas. `continue` saute au pas (`.L<f>_next<k>`), `break` après la boucle (`.L<f>_end<k>`).
+- **`if (c) { break }`** et **`if (c) { continue }`** donnent un seul saut conditionnel vers la
+  cible, pas un saut par-dessus un `jmp` (`find` : 1,0 c/itér., la sortie ne coûte rien tant
+  qu'elle n'est pas prise).
+- **`&&` et `||`** s'arrêtent dès que le résultat est connu : un `cmp` + `jcc` par comparaison
+  évaluée, chacun avec sa ligne dans le tableau des branchements (`clipped` : `x < lo || x > hi`,
+  deux sauts mal prédits ≈ 11 % du temps chacun, 6 c/itér. au lieu de 1).
+- **`!`** ne coûte rien : la comparaison est inversée à la compilation (De Morgan pour `&&` et
+  `||`).
+- **Limites** : une condition de boucle ne finit pas par `||` (il faudrait deux sauts
+  arrière ; écrire `if (...) { break }`), et `@branch` ne s'applique qu'à une comparaison
+  simple. Dans une boucle qui a un `break` ou un `continue`, aucune variable n'est « neuve à
+  chaque itération » pour l'allocateur : le saut pourrait éviter son écriture.
+
 ### Fonctions typées
 
 `fn f(a: ptr<f32>, n: u64) -> f32` déclare ses paramètres et son résultat ; `y = f(a, n)`,
@@ -831,7 +853,7 @@ src/cpu_lang/
 - [x] Arguments entiers au-delà du 6e passés par la pile (System V)
 - [x] Fonctions typées : `-> type`, `return`, appels `y = f(a, n)`, ret et vzeroupper implicites
 - [x] Allocation par durée de vie (registres réutilisés entre variables qui ne coexistent pas)
-- [ ] Contrôle de flux : `while`, `for` à l'exécution, `break`, `continue`, `else if`, `&&`, `||`
+- [x] Contrôle de flux : `while`, `for` à l'exécution, `break`, `continue`, `else if`, `&&`, `||`
 - [ ] Types : entiers 8/16/32 bits, `bool`, conversions, `/` et `%`, `struct`, tableaux locaux, globales
 - [ ] Programmes autonomes : `extern fn` (libc), `cpu-lang build`, `main`, infos de débogage
 - [ ] GEMM : n quelconque (stores masqués `vmaskmovps`), plusieurs cœurs

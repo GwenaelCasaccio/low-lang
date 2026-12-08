@@ -34,7 +34,7 @@ def test_parses_function_loop_and_expect() -> None:
     assert isinstance(mem, s.Mem)
     assert mem.size == "ymmword"
     assert mem.terms == (s.MemTerm("a"), s.MemTerm("i", scale=4), s.MemTerm(None, disp=-32))
-    assert loop.cond.op == "<"
+    assert isinstance(loop.cond, s.Cond) and loop.cond.op == "<"
 
 
 def test_comment_only_lines_and_hex_immediates() -> None:

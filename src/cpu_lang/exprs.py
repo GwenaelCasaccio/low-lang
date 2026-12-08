@@ -109,6 +109,7 @@ def walk(stmts: tuple[s.Stmt, ...]) -> Iterator[s.Stmt]:
         yield st
         if isinstance(st, s.Loop):
             yield from walk(st.body)
+            yield from walk(st.latch)
         elif isinstance(st, s.If):
             yield from walk(st.then)
             yield from walk(st.orelse)
@@ -131,6 +132,19 @@ def _names(e: s.Expr | s.Operand | None) -> Iterator[str]:
         case s.FnCall(_, args):
             for a in args:
                 yield from _names(a)
+
+
+def cond_names(c: s.CondExpr) -> Iterator[str]:
+    """Variable names a condition reads."""
+    match c:
+        case s.Cond(lhs, _, rhs):
+            yield from _names(lhs)
+            yield from _names(rhs)
+        case s.BoolOp(_, lhs, rhs):
+            yield from cond_names(lhs)
+            yield from cond_names(rhs)
+        case s.Not(inner):
+            yield from cond_names(inner)
 
 
 def names_of(e: s.Expr | s.Operand | None) -> Iterator[str]:
@@ -164,7 +178,13 @@ def named_registers(f: s.Function, variables: set[str]) -> set[str]:
                 for n in (*_names(st.target), *_names(st.value)):
                     add(n)
             case s.Loop(cond=c) | s.If(cond=c):
-                for n in (*_names(c.lhs), *_names(c.rhs)):
+                for n in cond_names(c):
+                    add(n)
+            case s.CallStmt(call):
+                for n in _names(call):
+                    add(n)
+            case s.Return(value):
+                for n in _names(value):
                     add(n)
     return found
 
@@ -399,17 +419,20 @@ def live_ranges(f: s.Function) -> LiveRanges | None:
     """Where each variable is live, on the statements in order (one position each). A range
     that touches a loop covers the whole loop (the value may come back by the back-edge),
     unless the variable is not used before the loop and, in the loop, is first written by a
-    statement that runs at every iteration (not under an if): then each iteration starts it
-    afresh. None when the function has labels or jumps of its own: every variable is then
-    live everywhere."""
+    statement that runs at every iteration (not under an if), and the loop has no break or
+    continue of its own (they could skip that write): then each iteration starts it afresh.
+    None when the function has labels or jumps of its own: every variable is then live
+    everywhere."""
     occurrences: dict[str, list[tuple[int, bool, tuple[int, ...]]]] = {}  # (position, pure write, path)
     for p in f.params:
         occurrences[p.name] = [(0, True, ())]
     loops: dict[int, tuple[int, int]] = {}  # construct id -> (start, end); ifs have no entry
     calls: list[int] = []
+    jumpy: set[int] = set()  # loops with their own break / continue
     declared: dict[str, int] = {}
     pos = 1
     path: list[int] = []
+    loop_ids: set[int] = set()
     ids = 0
 
     def touch(names: Iterator[str], *, write: bool = False) -> None:
@@ -452,20 +475,22 @@ def live_ranges(f: s.Function) -> LiveRanges | None:
                     touch(_names(value))
                     if isinstance(value, s.FnCall):
                         calls.append(pos)
-                case s.Loop(body=body, cond=c):
+                case s.Break() | s.Continue():
+                    if inner := [k for k in path if k in loop_ids]:
+                        jumpy.add(inner[-1])
+                case s.Loop(body=body, cond=c, latch=latch):
                     ids += 1
                     me, start = ids, pos
+                    loop_ids.add(me)
                     path.append(me)
                     pos += 1
-                    if not visit(body):
+                    if not visit(body) or not visit(latch):
                         return False
-                    touch(_names(c.lhs))
-                    touch(_names(c.rhs))
+                    touch(cond_names(c))
                     path.pop()
                     loops[me] = (start, pos)
                 case s.If(cond=c, then=then, orelse=orelse):
-                    touch(_names(c.lhs))
-                    touch(_names(c.rhs))
+                    touch(cond_names(c))
                     ids += 1
                     path.append(ids)
                     pos += 1
@@ -480,7 +505,7 @@ def live_ranges(f: s.Function) -> LiveRanges | None:
 
     def fresh_each_iteration(occ: list[tuple[int, bool, tuple[int, ...]]], loop: int) -> bool:
         start, end = loops[loop]
-        if any(p < start for p, _, _ in occ):
+        if loop in jumpy or any(p < start for p, _, _ in occ):
             return False
         inside = [o for o in occ if start <= o[0] <= end]
         if not inside:
@@ -531,13 +556,12 @@ def usage(f: s.Function) -> dict[str, float]:
                     count(_names(call), w)
                 case s.Return(value):
                     count(_names(value), w)
-                case s.Loop(body=body, cond=c):
+                case s.Loop(body=body, cond=c, latch=latch):
                     visit(body, depth + 1)
-                    count(_names(c.lhs), 8.0 ** (depth + 1))
-                    count(_names(c.rhs), 8.0 ** (depth + 1))
+                    visit(latch, depth + 1)
+                    count(cond_names(c), 8.0 ** (depth + 1))
                 case s.If(cond=c, then=then, orelse=orelse):
-                    count(_names(c.lhs), w)
-                    count(_names(c.rhs), w)
+                    count(cond_names(c), w)
                     visit(then, depth)
                     visit(orelse, depth)
 

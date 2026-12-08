@@ -185,13 +185,75 @@ class Cond:
 
 
 @dataclass(frozen=True)
+class BoolOp:
+    """`a < b && c != d`, `a < b || c != d`: evaluated left to right, stops as soon as it is decided."""
+
+    op: str  # "&&" or "||"
+    lhs: CondExpr
+    rhs: CondExpr
+
+    def __str__(self) -> str:
+        return f"({self.lhs} {self.op} {self.rhs})"
+
+
+@dataclass(frozen=True)
+class Not:
+    """`!(a < b)`: the comparison is inverted at compile time (no instruction)."""
+
+    cond: CondExpr
+
+    def __str__(self) -> str:
+        return f"!({self.cond})" if isinstance(self.cond, Cond) else f"!{self.cond}"
+
+
+type CondExpr = Cond | BoolOp | Not
+
+
+@dataclass(frozen=True)
 class Loop:
     body: tuple[Stmt, ...]
-    cond: Cond
+    cond: CondExpr
     expects: tuple[Expect, ...]
     line: int
     role: str = ""  # generated loops: "principale", "reste" (shown in the reports)
     elements: int = 0  # generated loops: elements handled per iteration (cost per element)
+    latch: tuple[Stmt, ...] = ()  # `for (...; ...; i += 1)`: run before the test; `continue` comes here
+
+
+@dataclass(frozen=True)
+class While:
+    """`while (c) { ... }`: tested first. Lowered as `if (c) { do { ... } while (c) }`."""
+
+    cond: CondExpr
+    body: tuple[Stmt, ...]
+    expects: tuple[Expect, ...]
+    line: int
+
+
+@dataclass(frozen=True)
+class For:
+    """`for (i = 0; i < n; i += 1) { ... }`: `init`, then like a while whose body ends with `step`."""
+
+    init: Stmt
+    cond: CondExpr
+    step: Stmt
+    body: tuple[Stmt, ...]
+    expects: tuple[Expect, ...]
+    line: int
+
+
+@dataclass(frozen=True)
+class Break:
+    """Leaves the innermost loop (a jump after it)."""
+
+    line: int
+
+
+@dataclass(frozen=True)
+class Continue:
+    """Next iteration of the innermost loop (a jump to its test, or to its step)."""
+
+    line: int
 
 
 @dataclass(frozen=True)
@@ -213,7 +275,7 @@ class Label:
 
 @dataclass(frozen=True)
 class If:
-    cond: Cond
+    cond: CondExpr
     then: tuple[Stmt, ...]
     orelse: tuple[Stmt, ...]
     profile: BranchProfile | None
@@ -306,7 +368,22 @@ class Return:
 
 
 type Stmt = (
-    VarDecl | Instr | Assign | Label | Loop | If | ComptimeFor | ComptimeLet | Reduction | ForEach | CallStmt | Return
+    VarDecl
+    | Instr
+    | Assign
+    | Label
+    | Loop
+    | If
+    | ComptimeFor
+    | ComptimeLet
+    | Reduction
+    | ForEach
+    | CallStmt
+    | Return
+    | While
+    | For
+    | Break
+    | Continue
 )
 
 

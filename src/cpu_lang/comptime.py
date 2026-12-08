@@ -140,8 +140,15 @@ def _expr(e: s.Expr, env: Env, line: int) -> s.Expr:
     return _operand(e, env, line)
 
 
-def _cond(c: s.Cond, env: Env) -> s.Cond:
-    return dataclasses.replace(c, lhs=_operand(c.lhs, env, c.line), rhs=_operand(c.rhs, env, c.line))
+def _cond(c: s.CondExpr, env: Env) -> s.CondExpr:
+    match c:
+        case s.Cond():
+            return dataclasses.replace(c, lhs=_operand(c.lhs, env, c.line), rhs=_operand(c.rhs, env, c.line))
+        case s.BoolOp(op, lhs, rhs):
+            return s.BoolOp(op, _cond(lhs, env), _cond(rhs, env))
+        case s.Not(inner):
+            return s.Not(_cond(inner, env))
+    raise AssertionError(c)
 
 
 def _bound(b: int | str, env: Env, line: int) -> int:
@@ -203,7 +210,19 @@ def _block(
             case s.Return(value, line):
                 out.append(s.Return(_expr(value, env, line) if value is not None else None, line))
             case s.Loop():
-                out.append(dataclasses.replace(st, body=block(st.body, env), cond=_cond(st.cond, env)))
+                out.append(
+                    dataclasses.replace(
+                        st, body=block(st.body, env), cond=_cond(st.cond, env), latch=block(st.latch, env)
+                    )
+                )
+            case s.While(cond, body, expects, line):  # tested first: if (c) { do { ... } while (c) }
+                loop = s.Loop(body, cond, expects, line)
+                out.extend(block((s.If(cond, (loop,), (), None, line),), env))
+            case s.For(init, cond, step, body, expects, line):  # init ; while (c) { body ; step }
+                loop = s.Loop(body, cond, expects, line, latch=(step,))
+                out.extend(block((init, s.If(cond, (loop,), (), None, line)), env))
+            case s.Break() | s.Continue():
+                out.append(st)
             case s.If():
                 out.append(
                     dataclasses.replace(
