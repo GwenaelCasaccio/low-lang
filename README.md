@@ -98,7 +98,7 @@ sur son cœur ; sur un seul modèle, le rapport signale les contrats d'un autre 
 | variable | `var acc: ymm0` : un nom = un registre physique, vérifié sans alias |
 | variable typée | `var acc: f32x8 = 0` (registre choisi par l'allocateur), `var i: i64 in rcx` (type + registre) ; paramètres `fn f(p: ptr, n: i64)` |
 | planification | `schedule dot8 = dot(U = 8)` : la fonction avec d'autres valeurs de ses constantes comptime de tête |
-| répétition | `comptime U = 4`, `comptime for k in 0..U { var acc#k: f32x8 = 0 }` : copié à la compilation |
+| répétition | `comptime U = 4`, `comptime for k in 0..U { var acc#k: f32x8 = 0 }` : copié à la compilation ; `acc#r#q` → `acc1_0` |
 | pointeur typé | `a: ptr<f32>`, `a[i + 8]` → `[a + i*4 + 32]` ; `a: ptr<f32> align 32` (hypothèse vérifiée) |
 | réduction | `s = sum(i in 0..n, unroll = U) a[i] * b[i]` (ou `max`, `min`), `k = count(i in 0..n) a[i] > b[i]` : boucle principale, `hsum`, reste générés |
 | élément par élément | `for i in 0..n, unroll = U { c[i] = a[i] * b[i] }` : boucle vectorielle + reste générés |
@@ -307,6 +307,44 @@ $ cpu-lang explore examples/expr.cl -f peak --set U=1,4,8,10
    8      4.00            64       0.062   ports (4.00)          ◀ meilleur
   10      5.00            80       0.062   ports (5.00)
 ```
+
+### Multiplication de matrices : micro-noyau bloqué en registres
+
+`examples/gemm.cl` écrit le cœur d'un GEMM (comme BLIS) avec le langage tel quel :
+C (MR × 8·NR) += A (MR × k) · B (k × 8·NR), sur des panneaux empaquetés. MR × NR
+accumulateurs restent en registres pendant toute la boucle sur k :
+
+```
+do {
+    comptime for q in 0..NR { bv#q = b[8*q] }            // une ligne de B
+    comptime for r in 0..MR {
+        x = splat(a[r])                                  // vbroadcastss depuis la mémoire
+        comptime for q in 0..NR { acc#r#q += x * bv#q }  // vfmadd231ps
+    }
+    a += MR                                              // pointeur typé : en éléments
+    b += 8*NR
+    p += 1
+} while (p < k)
+```
+
+Ajouts au langage pour l'écrire : noms à plusieurs constantes (`acc#r#q` → `acc1_0`),
+`splat(a[r])` depuis la mémoire, `a += 6` sur un `ptr<f32>` qui avance de 6 éléments (24
+octets, comme en C). `explore` montre le compromis entre chaînes de FMA, registres et spill :
+
+```
+$ cpu-lang explore examples/gemm.cl -f kernel --set MR=2,4,6,8 --set NR=2,3 --per "MR*NR"
+  MR   NR   c/itér.   c/FMA   goulot
+   2    2      4.00   1.000   dépendances (4 chaînes, latence 4)
+   4    2      4.00   0.500   ports (2 FMA/cycle)       ◀ meilleur
+   4    3      6.00   0.500   ports (16 registres vecteurs, tous pris)
+   6    2      6.00   0.500   ports
+   8    2     10.00   0.625   dépendances (19 registres : spill)
+```
+
+Sur Gracemont, le plancher est 1 cycle par FMA 256 bits. Les trois variantes de l'exemple
+sont exécutées sur la machine et comparées à un produit en C. Les boucles externes (parcours
+des blocs, empaquetage) s'écrivent en boucles imbriquées ; seule la boucle la plus interne est
+simulée.
 
 ### Compter : `count`
 
@@ -686,5 +724,7 @@ src/cpu_lang/
 - [ ] Pénalité d'aliasing 4K dans le pipeline (à calibrer sur le matériel)
 - [x] Lignes coupées (uop de load en plus), `align N` sur les pointeurs, banc placé comme la simulation
 - [x] Contrats par type de cœur (`@expect(gracemont: ...)`), `sim --uarch all`
+- [x] Micro-noyau GEMM bloqué en registres (`acc#r#q`, `splat(a[r])`, pointeurs typés en éléments)
+- [ ] Simulation des boucles imbriquées (blocs externes, empaquetage, réutilisation L1/L2)
 - [x] Spill visible quand les registres manquent (zone rouge, transfert store→load)
 - [x] Spill avec cadre de pile (fonctions qui appellent), choix des variables à évincer selon l'usage

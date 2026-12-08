@@ -89,12 +89,16 @@ def _replace_expects(stmts: tuple[s.Stmt, ...], expects: tuple[s.Expect, ...]) -
 
 
 def _name(name: str, env: Env, line: int) -> str:
+    """acc#k -> acc2 ; acc#r#q -> acc1_3 (several constants: separated, acc1_13 is not acc11_3)."""
     if "#" not in name:
         return name
-    base, var = name.split("#", 1)
-    if var not in env:
-        raise ComptimeError(f"'{name}': '{var}' n'est pas une constante comptime", line)
-    return f"{base}{env[var]}"
+    base, *names = name.split("#")
+    values: list[str] = []
+    for var in names:
+        if var not in env:
+            raise ComptimeError(f"'{name}': '{var}' n'est pas une constante comptime", line)
+        values.append(str(env[var]))
+    return base + "_".join(values)
 
 
 def _operand(op: s.Operand, env: Env, line: int) -> s.Operand:

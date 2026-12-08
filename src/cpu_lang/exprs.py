@@ -522,6 +522,11 @@ class Lowerer:
         if name not in BUILTINS:
             raise self.fail(f"fonction intégrée inconnue '{name}' (disponible: {', '.join(BUILTINS)})")
         splat = name == "splat"
+        if splat and isinstance(arg, s.Index):  # splat(a[k]): broadcast by the load port
+            self.check_index(arg.base, arg.index)
+            if self.type.scalar or self.type.cls is not RegClass.VEC:
+                raise self.fail(f"splat({arg}) est un vecteur, l'expression est {self.type.name}")
+            return
         if name == "popcount":
             self.check_popcount(arg)
             return
@@ -802,6 +807,8 @@ class Lowerer:
                 typed = [t for n in _leaves(stmt.value) if (t := self._known_type(n)) is not None]
                 t = typed[0] if typed else TYPES["u64"]
             self.type = t
+            if isinstance(stmt.target, s.Name) and t.pointee is not None and stmt.op in ("+", "-"):
+                stmt = self.advance(stmt, t.pointee)
             self.check(
                 s.BinOp(stmt.op, stmt.target, stmt.value) if stmt.op or isinstance(stmt.target, s.Index) else stmt.value
             )
@@ -817,6 +824,12 @@ class Lowerer:
         except _LoweringError:
             return []
         return self.out
+
+    def advance(self, stmt: s.Assign, elem: str) -> s.Assign:
+        """`a += 6` on a ptr<f32> moves by 6 elements: `add a, 24` (like C)."""
+        if not isinstance(stmt.value, s.Imm):
+            raise self.fail(f"'{stmt}': un pointeur typé avance d'une constante (en éléments de {elem})")
+        return s.Assign(stmt.target, stmt.op, s.Imm(stmt.value.value * ELEM_SIZE[elem]), stmt.line)
 
     def store(self, stmt: s.Assign, value: s.Expr) -> None:
         assert not isinstance(stmt.target, s.Index)  # replaced by its memory operand in assign()
