@@ -662,9 +662,13 @@ pour `u8`, `u16`, `u32`, `bool` ; signe pour `i8`, `i16`, `i32`. Chaque extensio
   cadre (`sub rsp`). Passé à une fonction, c'est son adresse (`lea rdi, [rsp + 16]`).
 - **`a[i]` dans une condition** : contre une constante, lu en place (`cmp byte ptr [MSG + n], 0`,
   `while (MSG[n] != 0)`), sinon chargé d'abord.
-- **limite** : le simulateur suit la dépendance store → load pour un emplacement fixe de la
-  pile, pas pour une adresse calculée. `h[x] += 1` (histogramme) est annoncé à 1 c/itér.,
-  alors que deux octets égaux à la suite attendent le transfert store → load.
+- **store → load à une adresse calculée** : le simulateur relie chaque load au store en vol
+  qui a écrit ses octets (adresses réelles de la trace). `h[x] += 1` (histogramme) : avec
+  des octets tous égaux, chaque incrément attend le précédent par la mémoire, 7 c/itér. ;
+  avec 16 cases aléatoires, les chaînes se recouvrent (≈1 c/itér.). Un store qui ne couvre
+  qu'une partie du load (écrire un octet, relire 8) ne transfère pas : le load attend
+  l'écriture (≈+12 cycles, approximatif). Métriques `store_forwards_per_iter`,
+  `forward_fails_per_iter`.
 
 ### Structures
 
@@ -1021,7 +1025,7 @@ src/cpu_lang/
 - [x] Types : entiers 8/16/32 bits, `bool`, conversions, `/` et `%` (diviseur non pipeliné modélisé)
 - [x] Données : tableaux locaux, globales et constantes (.rodata/.data/.bss), chaînes
 - [x] `struct` (disposition C, champs par pointeur, pas non puissance de 2 via lea / imul)
-- [ ] Simulation : dépendance store → load à une adresse calculée (histogramme)
+- [x] Simulation : dépendance store → load à une adresse calculée (histogramme), transfert bloqué
 - [x] Programmes autonomes : `extern fn` (libc, variadiques), `cpu-lang build` → exécutable avec `main`, `.loc`
 - [x] Littéraux flottants (constantes .rodata, vecteur entier) et chaînes dans les expressions
 - [x] Mémoire : octets utiles par ligne, `cpu-lang layout`, contrats de `struct`, `align` des globales

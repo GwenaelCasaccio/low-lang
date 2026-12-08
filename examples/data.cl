@@ -45,9 +45,9 @@ fn msg_len() -> u64 {
 }
 
 // histogramme dans un tableau local : `add qword [rsp + x*8 - 128], 1`, une lecture-écriture
-// mémoire par octet. Limite du simulateur : il ne suit la dépendance store → load que pour un
-// emplacement fixe de la pile ; ici l'adresse dépend de x, il annonce 1 c/itér., alors que deux
-// octets égaux à la suite attendent le transfert store → load (~5 cycles sur la machine).
+// mémoire par octet. Quand deux octets voisins tombent dans la même case, le second
+// incrément attend le premier à travers la mémoire (transfert store → load, ~7 cycles) :
+// avec 16 cases aléatoires les chaînes se recouvrent ; avec des octets tous égaux, 7 c/itér.
 @data(n = 4096, a = uniform(0, 15))
 fn histogram_max(a: ptr<u8>, n: u64) -> u64 {
     var h: [u64; N]
@@ -58,6 +58,8 @@ fn histogram_max(a: ptr<u8>, n: u64) -> u64 {
     } while (i < N)
     var x: u64
     i = 0
+    @expect(store_forwards_per_iter >= 0.5)   // presque chaque incrément relit un store en vol
+    @expect(cycles_per_iter <= 2)
     do {
         x = a[i]
         h[x] += 1

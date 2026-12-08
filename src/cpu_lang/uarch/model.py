@@ -77,6 +77,7 @@ class Uarch:
     caches: tuple[CacheSpec, ...] = ()
     dram_latency: int = 300
     fill_buffers: int = 16  # outstanding L1 misses
+    forward_fail_penalty: int = 12  # a load partly covered by an older store waits for it to commit (approx.)
     dtlb: TlbSpec | None = None
     # front-end
     l1i: CacheSpec | None = None  # instruction cache (backed by caches[1:])

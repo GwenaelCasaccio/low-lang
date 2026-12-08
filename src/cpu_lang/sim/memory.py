@@ -41,6 +41,28 @@ class MemoryProfile:
     dtlb_misses: int = 0  # first-level DTLB misses (STLB hits or walks)
     page_walks: int = 0  # STLB misses
     tlb_window: dict[tuple[int, int], int] = field(default_factory=dict)  # (iteration, idx) -> extra cycles
+    # store -> load through memory at computed addresses: (iteration, load idx) -> (iteration of
+    # the store, store idx, the store covers every byte of the load: forwarded, else a stall)
+    forwards: dict[tuple[int, int], tuple[int, int, bool]] = field(default_factory=dict)
+    forwarded: int = 0  # loads served by an older store in flight (whole run)
+    forward_fails: int = 0  # loads partly covered by an older store: no forwarding
+
+    @property
+    def forwarded_per_iter(self) -> float:
+        return self.forwarded / max(1, self.iterations)
+
+    @property
+    def forward_fails_per_iter(self) -> float:
+        return self.forward_fails / max(1, self.iterations)
+
+    def forward_of(self, iteration: int, idx: int) -> tuple[int, int, bool] | None:
+        """The store a load of the pipeline's `iteration` waits for, in pipeline iterations."""
+        span = max(1, min(self.iterations, len(self.window_iterations)))
+        it = self.window_start + iteration % span
+        hit = self.forwards.get((it, idx))
+        if hit is None:
+            return None
+        return iteration - (it - hit[0]), hit[1], hit[2]
 
     @property
     def dtlb_misses_per_iter(self) -> float:
@@ -156,6 +178,8 @@ def profile(
     with_memory = sum(1 for i in code if i.mnemonic != "lea" and any(isinstance(o, MemOp) for o in i.operands))
     in_flight = max(1, ua.rob_size * max(1, with_memory) // max(1, len(code)))
     recent: dict[int, deque[tuple[int, int, int, int]]] = {}  # line of the 4 KiB page -> (seq, idx, addr, size)
+    written: dict[int, deque[tuple[int, int, int, int, int]]] = {}  # line -> (seq, it, idx, addr, size) in flight
+    forwards: dict[tuple[int, int], tuple[int, int, bool]] = {}
     for seq, (it, idx, address, size, store) in enumerate(stream()):
         last_it = it
         level = access(address, size)
@@ -174,7 +198,18 @@ def profile(
             stores += 1
             for key in {(address % PAGE) // LINE, ((address + size - 1) % PAGE) // LINE}:
                 recent.setdefault(key, deque()).append((seq, idx, address, size))
+            for key in {address // LINE, (address + size - 1) // LINE}:
+                written.setdefault(key, deque()).append((seq, it, idx, address, size))
             continue
+        if written:
+            src = _forwarding(written, seq, address, size, in_flight)
+            if src is not None:
+                s_it, s_idx, full = src
+                if full:
+                    prof.forwarded += 1
+                else:
+                    prof.forward_fails += 1
+                forwards[(it, idx)] = (s_it, s_idx, full)
         per_instr.setdefault(idx, Counter())[level] += 1
         window[(it, idx)] = level
         if extra:
@@ -192,6 +227,7 @@ def profile(
     keep = prof.window_iterations
     prof.window = {k: v for k, v in window.items() if k[0] in keep}
     prof.tlb_window = {k: v for k, v in tlb_window.items() if k[0] in keep}
+    prof.forwards = {k: v for k, v in forwards.items() if k[0] in keep}
     prof.pages = len(page_set)
     if tlb is not None:
         prof.dtlb_misses, prof.page_walks = tlb.misses, tlb.walks
@@ -199,6 +235,28 @@ def profile(
     prof.traffic = [f * LINE / n for f in hierarchy.fills]
     prof.stores_per_iter = stores / n
     return prof
+
+
+def _forwarding(
+    written: dict[int, deque[tuple[int, int, int, int, int]]], seq: int, address: int, size: int, in_flight: int
+) -> tuple[int, int, bool] | None:
+    """The youngest store still in flight that wrote some byte of the load: (its iteration, its
+    idx, it covers the whole load). A store that covers it forwards its data (the load waits
+    for the store data, not for the cache); a partial overlap cannot be forwarded."""
+    best: tuple[int, int, int, bool] | None = None
+    for key in {address // LINE, (address + size - 1) // LINE}:
+        queue = written.get(key)
+        if not queue:
+            continue
+        while queue and queue[0][0] < seq - in_flight:
+            queue.popleft()
+        for s_seq, s_it, s_idx, s_addr, s_size in reversed(queue):
+            if s_addr < address + size and address < s_addr + s_size:
+                if best is None or s_seq > best[0]:
+                    full = s_addr <= address and address + size <= s_addr + s_size
+                    best = (s_seq, s_it, s_idx, full)
+                break
+    return (best[1], best[2], best[3]) if best is not None else None
 
 
 def _aliased(

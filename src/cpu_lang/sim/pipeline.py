@@ -20,6 +20,7 @@ from cpu_lang.sim.lower import LoweredInstr, Uop, UopKind
 from cpu_lang.uarch.model import Uarch
 
 type LoadLatency = Callable[[int, int], int]  # (iteration, body index) -> load-to-use latency
+type Forwards = Callable[[int, int], tuple[int, int, bool] | None]  # load -> (iteration, idx, whole) of its store
 
 
 @dataclass(eq=False)
@@ -94,11 +95,15 @@ def simulate(
     spans: list[Span] | None = None,
     measure_from: int | None = None,
     fetch: Fetch | None = None,
+    forwards: Forwards | None = None,
 ) -> SimResult:
     """`paths`: body indices executed in each iteration (default: the whole body).
     `mispredicted`: (iteration, position in its path) of the branches the predictor got wrong.
     `source`, `spans`: front-end source and byte span of each body entry (for legacy decode).
-    `measure_from`: first iteration of the measurement (default: the second half)."""
+    `measure_from`: first iteration of the measurement (default: the second half).
+    `forwards`: for a load (iteration, idx), the older store (iteration, idx, whole) whose bytes
+    it reads through memory: the load waits for that store's data (forwarding), longer if the
+    store covers it only in part."""
     full = tuple(range(len(body)))
     stream = [(it, idx) for it in range(iterations) for idx in (paths[it] if paths else full)]
     mispredicted = mispredicted or set()
@@ -109,6 +114,7 @@ def simulate(
     waiting: int | None = None  # stream position of a mispredicted branch the front-end stopped after
     redirect: _UopState | None = None
     rat: dict[str, _UopState] = {}
+    store_data: dict[tuple[int, int], _UopState] = {}  # (iteration, idx) -> last store-data uop
     rob: deque[_InstState] = deque()
     rob_uops = 0
     scheduler: list[_UopState] = []
@@ -187,6 +193,12 @@ def simulate(
                 latency = uop.latency
                 if uop.kind is UopKind.LOAD and load_latency is not None:
                     latency = load_latency(it, idx)
+                if uop.kind is UopKind.LOAD and forwards is not None and (src := forwards(it, idx)) is not None:
+                    older = store_data.get((src[0], src[1]))
+                    if older is not None:
+                        deps.append(older)  # the value comes from the store, through memory
+                        if not src[2]:
+                            latency += ua.forward_fail_penalty  # partial: waits for the store to commit
                 ports = uop.ports
                 if k == branch_at[idx] and fe.taken[pos] and ports & ua.taken_branch_ports:
                     ports = ports & ua.taken_branch_ports
@@ -200,6 +212,8 @@ def simulate(
                     state.complete = cycle
                 for w in uop.writes:
                     rat[w] = state
+                if uop.kind is UopKind.STORE_DATA:
+                    store_data[(it, idx)] = state
             rob.append(inst)
             rob_uops += need
             if pos == waiting:

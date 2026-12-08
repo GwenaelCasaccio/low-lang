@@ -294,6 +294,9 @@ def _memory_section(r: LoopReport) -> list[Table | Text]:
         f" · miss L1 par itération: {prof.l1_misses_per_iter():.2f}",
         f" · TLB (pages de {_bytes(prof.page)}, {prof.pages} touchées): {prof.dtlb_misses_per_iter:.2f} défauts DTLB, "
         f"{prof.page_walks_per_iter:.2f} parcours de table / itér.",
+        f" · store → load par la mémoire: {prof.forwarded_per_iter:.2f} transférés"
+        + (f", {prof.forward_fails_per_iter:.2f} bloqués" if prof.forward_fails else "")
+        + " / itér.",
         " · octets utiles: ",
         (f"{prof.useful_ratio:.0%}", "bold red" if prof.useful_ratio < USEFUL_HINT else ""),
         " des lignes touchées",

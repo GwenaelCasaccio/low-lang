@@ -14,7 +14,7 @@ from cpu_lang.sim.frontend import Source
 from cpu_lang.sim.interp import Execution, InterpError, execute
 from cpu_lang.sim.layout import Layout, LayoutError, code_layout
 from cpu_lang.sim.lower import LoweredInstr, Uop, UopKind, lower_body
-from cpu_lang.sim.pipeline import LoadLatency, SimResult, simulate
+from cpu_lang.sim.pipeline import Forwards, LoadLatency, SimResult, simulate
 from cpu_lang.syntax import Expect
 from cpu_lang.uarch.model import Uarch
 
@@ -246,6 +246,21 @@ def _ports_label(ua: Uarch, ports: frozenset[int]) -> str:
     return "+".join(ua.port_name(p) for p in sorted(ports))
 
 
+def _forwards(body: list[LoweredInstr], instrs: list[IrInstr], prof: memory.MemoryProfile) -> Forwards:
+    """The memory profile's store -> load pairs (instruction indices) in body indices."""
+    position = {id(instr): k for k, instr in enumerate(instrs)}
+    first_instr = [position[id(li.instrs[0])] for li in body]
+    to_body = {position[id(i)]: k for k, li in enumerate(body) for i in li.instrs}
+
+    def forwards(it: int, idx: int) -> tuple[int, int, bool] | None:
+        hit = prof.forward_of(it, first_instr[idx])
+        if hit is None or hit[0] < 0 or hit[1] not in to_body:
+            return None
+        return hit[0], to_body[hit[1]], hit[2]
+
+    return forwards
+
+
 def _load_latency(
     body: list[LoweredInstr], instrs: list[IrInstr], ua: Uarch, prof: memory.MemoryProfile
 ) -> LoadLatency:
@@ -429,6 +444,7 @@ def analyze_loop(
         spans=spans,
         measure_from=measure_from,
         fetch=(fetch := fetch_factory() if fetch_factory else None),
+        forwards=_forwards(body, instrs, prof) if prof is not None and prof.forwards else None,
     )
     report = LoopReport(
         fn.name, loop, ua, body, bounds, chain, sim, memory=prof, memory_error="; ".join(errors) or None,
@@ -453,6 +469,8 @@ def analyze_loop(
         metrics["useful_bytes_ratio"] = prof.useful_ratio
         metrics["dtlb_misses_per_iter"] = prof.dtlb_misses_per_iter
         metrics["page_walks_per_iter"] = prof.page_walks_per_iter
+        metrics["store_forwards_per_iter"] = prof.forwarded_per_iter
+        metrics["forward_fails_per_iter"] = prof.forward_fails_per_iter
     if stats:
         metrics["mispredicts_per_iter"] = report.mispredicts_per_iter
     if foot is not None:  # what the loop executes, against the L1i, the uop cache, the BTB
@@ -501,6 +519,12 @@ def analyze_loop(
             f"chacun) : {prof.pages} pages de {prof.page // 1024} Kio touchées, au-delà du STLB ({ua.dtlb.stlb} "
             "entrées). Un pas d'au moins une page par accès en est la cause typique ; des pages de 2 Mio "
             "(@data(page_kib = 2048) pour le simuler ; madvise(MADV_HUGEPAGE) en vrai) couvrent 512 fois plus."
+        )
+    if prof is not None and prof.forward_fails_per_iter >= ALIASING_HINT:
+        report.hints.append(
+            f"{prof.forward_fails_per_iter:.2f} load(s)/itér. lisent des octets qu'un store plus ancien n'a écrits "
+            f"qu'en partie : pas de transfert store → load, le load attend l'écriture (≈+{ua.forward_fail_penalty} "
+            "cycles). Lire avec la même taille et la même adresse que l'écriture."
         )
     if prof is not None and prof.splits_per_iter >= ALIASING_HINT:
         report.hints.append(_split_hint(prof, instrs))
