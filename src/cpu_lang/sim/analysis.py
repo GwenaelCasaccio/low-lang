@@ -7,7 +7,7 @@ from dataclasses import dataclass, field
 
 from cpu_lang.ir import IrFunction, IrInstr, IrLoop, Program, RegOp
 from cpu_lang.registers import RegClass
-from cpu_lang.sim import frontend, memory, predictor
+from cpu_lang.sim import frontend, icache, memory, predictor
 from cpu_lang.sim.code import Code, CodeError, loop_code
 from cpu_lang.sim.frontend import Source
 from cpu_lang.sim.interp import Execution, InterpError, execute
@@ -157,6 +157,9 @@ class LoopReport:
     delivery: float = 0.0  # front-end alone: cycles per iteration
     taken: list[float] = field(default_factory=list)  # taken executions per iteration of each body entry
     code: Code | None = None  # the loop and the functions it calls
+    footprint: icache.CodeFootprint | None = None
+    cold: icache.ColdPass | None = None  # first execution: code lines missed and front-end stall, once
+    l1i_misses_per_iter: float = 0.0
 
     def owner(self, idx: int) -> str:
         """Function of a body entry."""
@@ -247,7 +250,7 @@ def analyze_loop(
     warm: bool = True,
     prefetch: bool = True,
     predictor_kind: str = predictor.DEFAULT,
-    source: Source = Source.DSB,
+    source: Source = Source.AUTO,
     program: Program | None = None,
 ) -> LoopReport:
     """`program`: the whole program, to follow calls into other functions."""
@@ -328,10 +331,24 @@ def analyze_loop(
         for li in body:
             first, last = at[id(li.instrs[0])], at[id(li.instrs[-1])]
             spans.append((layout.offsets[first], layout.offsets[last] + layout.lengths[last]))
+    foot: icache.CodeFootprint | None = None
+    cold: icache.ColdPass | None = None
+    fetch_factory = None
+    if layout is not None:
+        lines = icache.body_lines(body, code, layout)
+        foot = icache.footprint(ua, code, body, lines, weights)
+        cold = icache.cold_pass(ua, lines, list(paths[0] if paths else range(len(body))))
+        if not foot.fits_l1i:  # otherwise every fetch hits in steady state: no need to simulate it
+            order = [i for p in (paths or [tuple(range(len(body)))]) for i in p]
+            fetch_factory = icache.make_fetch(ua, lines, order)
+    if source is Source.AUTO:
+        source = Source.MITE if foot is not None and not foot.fits_dsb else Source.DSB
     if source is Source.MITE and spans is None:
         source = Source.DSB
     taken = frontend.taken_per_iter(body, paths)
-    delivery = frontend.delivery_cycles(body, ua, source, spans, paths, iterations)
+    delivery = frontend.delivery_cycles(
+        body, ua, source, spans, paths, iterations, fetch_factory() if fetch_factory else None
+    )
 
     pb, pset = port_bound(body, weights, taken, ua.taken_branch_ports)
     rename = frontend_bound(body, ua, weights)
@@ -364,11 +381,13 @@ def analyze_loop(
         source=source,
         spans=spans,
         measure_from=measure_from,
+        fetch=(fetch := fetch_factory() if fetch_factory else None),
     )
     report = LoopReport(
         fn.name, loop, ua, body, bounds, chain, sim, memory=prof, memory_error="; ".join(errors) or None,
         branches=stats, predictor=predictor_kind, weights=weights, layout=layout, layout_error=layout_error,
-        source=source, delivery=delivery, taken=taken, code=code,
+        source=source, delivery=delivery, taken=taken, code=code, footprint=foot, cold=cold,
+        l1i_misses_per_iter=fetch.misses / iterations if fetch is not None else 0.0,
     )  # fmt: skip
 
     metrics = {"cycles_per_iter": report.cycles_per_iter, "uops_per_iter": float(report.fused_uops)}
@@ -505,6 +524,16 @@ def _hints(r: LoopReport, pb: float, pset: frozenset[int], fb: float, db: float)
         )
     elif fb > pb:
         hints.append(_frontend_hint(r))
+    f = r.footprint
+    if f is not None and not f.fits_l1i:
+        hints.append(
+            f"Le code exécuté ({f.lines} lignes de 64 o) déborde du L1i: {r.l1i_misses_per_iter:.2f} miss/itér., "
+            "le front-end attend chaque ligne. Moins de déroulage, ou du code plus compact."
+        )
+    if f is not None and ua.dsb_uops and not f.fits_dsb:
+        hints.append(
+            f"{f.uops} uops: le code ne tient pas dans l'uop cache ({ua.dsb_uops}), il passe par les décodeurs legacy."
+        )
     slower = r.sim.cycles_per_iter > r.bottleneck.cycles * 1.15 + 0.05
     if slower and not r.bandwidth_limited and r.mispredicts_per_iter < 0.01:
         hints.append(

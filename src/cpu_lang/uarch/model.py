@@ -63,6 +63,9 @@ class Uarch:
     dram_latency: int = 300
     fill_buffers: int = 16  # outstanding L1 misses
     # front-end
+    l1i: CacheSpec | None = None  # instruction cache (backed by caches[1:])
+    dsb_uops: int = 0  # uop cache capacity (0: no uop cache)
+    btb_entries: int = 0  # branch target buffer
     dsb_width: int = 6  # uops/cycle delivered by the uop cache
     decode_width: int = 4  # legacy decoders: instructions/cycle
     fetch_bytes: int = 16  # legacy decode: bytes fetched per cycle (aligned window)

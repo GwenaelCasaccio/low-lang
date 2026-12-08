@@ -45,6 +45,8 @@ def _summary(r: LoopReport) -> Table:
         mark = Text(" ◀ goulot", style="bold red") if b is worst and b.cycles > 0 else Text("")
         t.add_row(f"borne {b.kind}", Text.assemble(f"{b.cycles:.2f}  ", (b.detail, "dim"), mark))
     t.add_row("front-end", _frontend_text(r))
+    if r.footprint is not None:
+        t.add_row("code", _code_text(r))
     t.add_row("registres", f"{r.gpr_used}/16 gpr · {r.vec_used}/{r.uarch.vector_regs} vecteur")
     measured = sum(1 for li in r.body if li.measured)
     style = "green" if measured == len(r.body) else "yellow"
@@ -70,6 +72,29 @@ def _sizes(r: LoopReport) -> list[int]:
     instrs = r.code.instrs if r.code is not None else r.loop.instrs()
     at = {id(i): k for k, i in enumerate(instrs)}
     return [sum(r.layout.lengths[at[id(i)]] for i in li.instrs) for li in r.body]
+
+
+def _code_text(r: LoopReport) -> Text:
+    f, ua = r.footprint, r.uarch
+    assert f is not None
+    fns = f" ({f.functions} fonctions)" if f.functions > 1 else ""
+    out = Text(f"{f.lines} ligne(s) de 64 o{fns}")
+
+    def fit(ok: bool, what: str) -> None:
+        out.append(" · ")
+        out.append(f"{'tient' if ok else 'déborde'} {what}", style="green" if ok else "bold red")
+
+    if ua.l1i is not None:
+        fit(f.fits_l1i, f"du L1i ({_bytes(ua.l1i.size)})" if not f.fits_l1i else f"dans le L1i ({_bytes(ua.l1i.size)})")
+    if ua.dsb_uops:
+        fit(f.fits_dsb, f"{'dans' if f.fits_dsb else 'de'} l'uop cache ({f.uops}/{ua.dsb_uops} uops)")
+    if ua.btb_entries:
+        fit(f.fits_btb, f"{'dans le' if f.fits_btb else 'du'} BTB ({f.branch_sites}/{ua.btb_entries} sauts)")
+    if r.l1i_misses_per_iter:
+        out.append(f" · {r.l1i_misses_per_iter:.2f} miss L1i/itér.", style="bold red")
+    if r.cold is not None and r.cold.lines:
+        out.append(f" · 1er passage à froid: {r.cold.lines} ligne(s), ≈{r.cold.cycles} cycles une fois", style="dim")
+    return out
 
 
 def _frontend_text(r: LoopReport) -> Text:

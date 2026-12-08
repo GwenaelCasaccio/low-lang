@@ -185,6 +185,21 @@ Les instructions passent par le front-end avant le renommage :
 fois, la boucle descend à 1,5 c par élément. En décodage legacy, la première version passe à
 2,0 : la boucle (26 octets, début à +16) est à cheval sur deux fenêtres de 32 octets.
 
+**Cache d'instructions.** Le rapport mesure l'empreinte du code exécuté (la boucle et les
+fonctions qu'elle appelle) : lignes de 64 octets, uops, sites de saut. Il la compare au L1i
+(32 Ko, 8 voies, set par set), à l'uop cache (4096 uops) et au BTB (12K entrées).
+
+- `--frontend auto` (défaut) : uop cache si le code y tient, décodeurs legacy sinon.
+- Si le code déborde du L1i, les lignes sont simulées (L1i devant le L2/L3, prefetch de ligne
+  suivante) : le front-end attend chaque ligne manquante la latence du niveau qui la sert.
+- Le **premier passage à froid** (lignes venues de la DRAM) est donné à part : c'est un coût
+  unique, pas par itération.
+
+Une boucle de 4200 instructions AVX de 9 octets (37 Ko) déborde des deux : 63 défauts L1i par
+itération, décodeurs legacy. Hypothèses : le L1i ne partage pas le L2/L3 avec les données
+dans le modèle, l'uop cache est une capacité globale (sa géométrie n'est pas publiée), pas
+d'iTLB.
+
 Non modélisés : le LSD (loop stream detector), les limites par ligne de l'uop cache, les
 pénalités de préfixes changeant la longueur, les restrictions du décodeur complexe.
 
@@ -257,6 +272,7 @@ src/cpu_lang/
                  interp.py  cache.py  memory.py   # exécution, caches, bande passante
                  predictor.py                     # prédicteurs de branchement
                  frontend.py  layout.py           # front-end (DSB/MITE), disposition via `as`
+                 icache.py                        # empreinte du code, L1i, uop cache, BTB
   mca.py                                   # comparaison avec llvm-mca
   bench.py       harness.c                 # mesure PMU sur le CPU réel
   report.py      cli.py                    # rendu terminal (Rich), CLI (Typer)
@@ -276,6 +292,6 @@ src/cpu_lang/
 - [ ] Modèle Gracemont (E-cores de l'Alder Lake)
 - [x] Comparaisons signées, labels et sauts libres, appels (pile, stack engine, RSB)
 - [ ] Fonctions appelées contenant des boucles, récursion
-- [ ] Cache d'instructions avec les appels : L1i, capacité de l'uop cache (choix DSB/MITE
-      automatique), coût du premier passage, iTLB, BTB
+- [x] Cache d'instructions : L1i, capacité de l'uop cache (choix automatique), BTB, premier passage
+- [ ] iTLB, géométrie de l'uop cache, L1i partageant le L2 avec les données
 - [ ] Vue interactive (Textual)

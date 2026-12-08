@@ -121,8 +121,9 @@ def sim(  # noqa: PLR0917 - typer maps parameters to CLI options
     ] = predictors.DEFAULT,
     prefetch: Annotated[bool, typer.Option(help="simuler les prefetchers matériels")] = True,
     frontend: Annotated[
-        Source, typer.Option(help="source des uops: dsb (uop cache) ou mite (décodeurs legacy, cache froid)")
-    ] = Source.DSB,
+        Source,
+        typer.Option(help="source des uops: auto (uop cache si le code y tient), dsb (uop cache), mite (décodeurs)"),
+    ] = Source.AUTO,
 ) -> None:
     """Simule les boucles sur le modèle de microarchitecture et vérifie les @expect."""
     program, ua = _load(file, uarch)

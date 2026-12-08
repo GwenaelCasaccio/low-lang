@@ -15,7 +15,7 @@ from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass, field
 
-from cpu_lang.sim.frontend import FrontEnd, Source, Span, branch_uop, units
+from cpu_lang.sim.frontend import Fetch, FrontEnd, Source, Span, branch_uop, units
 from cpu_lang.sim.lower import LoweredInstr, Uop, UopKind
 from cpu_lang.uarch.model import Uarch
 
@@ -76,6 +76,7 @@ class SimResult:
     records: list[InstRecord]
     port_usage: list[dict[int, float]]  # per body index: port -> uops per iteration
     port_totals: dict[int, float]  # port -> uops per iteration
+    fetch_stall_cycles: int = 0  # front-end cycles spent waiting for code lines (whole run)
 
     def ipc(self, instrs_per_iter: int) -> float:
         return instrs_per_iter / self.cycles_per_iter if self.cycles_per_iter else 0.0
@@ -92,6 +93,7 @@ def simulate(
     source: Source = Source.DSB,
     spans: list[Span] | None = None,
     measure_from: int | None = None,
+    fetch: Fetch | None = None,
 ) -> SimResult:
     """`paths`: body indices executed in each iteration (default: the whole body).
     `mispredicted`: (iteration, body index) of the branches the predictor got wrong.
@@ -100,7 +102,7 @@ def simulate(
     full = tuple(range(len(body)))
     stream = [(it, idx) for it in range(iterations) for idx in (paths[it] if paths else full)]
     mispredicted = mispredicted or set()
-    fe = FrontEnd(stream, units(body, spans), ua, source, mispredicted)
+    fe = FrontEnd(stream, units(body, spans), ua, source, mispredicted, fetch=fetch)
     branch_at = [branch_uop(li) for li in body]
     idq: deque[int] = deque()  # stream positions waiting for rename
     idq_uops = 0
@@ -217,7 +219,9 @@ def simulate(
                     waiting = pos
         cycle += 1
 
-    return _summarize(retired, body, iterations, cycle, measure_from)
+    result = _summarize(retired, body, iterations, cycle, measure_from)
+    result.fetch_stall_cycles = fe.stall_cycles
+    return result
 
 
 def _summarize(

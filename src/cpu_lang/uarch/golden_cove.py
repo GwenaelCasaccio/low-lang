@@ -55,6 +55,9 @@ GOLDEN_COVE = Uarch(
     # Front-end (Intel optimization manual, Chips and Cheese): uop cache 4K uops, 8 uops/cycle;
     # 6 legacy decoders fed by 32 aligned bytes/cycle; 144-entry uop queue; one taken branch
     # per cycle; taken branches execute on p6 only (p0 handles predicted not-taken ones).
+    l1i=CacheSpec("L1i", 32 * 1024, 8, 0, 32.0),
+    dsb_uops=4096,
+    btb_entries=12 * 1024,
     dsb_width=8,
     decode_width=6,
     fetch_bytes=32,

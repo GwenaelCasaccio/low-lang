@@ -16,6 +16,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from enum import StrEnum
+from typing import Protocol
 
 from cpu_lang import isa
 from cpu_lang.sim.lower import LoweredInstr, UopKind
@@ -25,8 +26,13 @@ type Span = tuple[int, int]  # byte offsets [start, end) of a body entry
 
 
 class Source(StrEnum):
+    AUTO = "auto"  # the uop cache if the code fits in it, the legacy decoders otherwise
     DSB = "dsb"
     MITE = "mite"
+
+
+class Fetch(Protocol):
+    def stall(self, idx: int) -> int: ...
 
 
 @dataclass(frozen=True)
@@ -78,8 +84,13 @@ class FrontEnd:
         ua: Uarch,
         source: Source,
         stop_after: set[tuple[int, int]] | None = None,
+        *,
+        fetch: Fetch | None = None,
     ) -> None:
-        """`stop_after`: (iteration, body index) of mispredicted branches: the cycle ends after them."""
+        """`stop_after`: (iteration, body index) of mispredicted branches: the cycle ends after them.
+        `fetch`: the instruction cache; a missing code line stalls the delivery."""
+        if source is Source.AUTO:
+            source = Source.DSB
         if source is Source.MITE and any(u.span is None for u in unit):
             source = Source.DSB  # no code layout: legacy decode cannot be modeled
         self.stream, self.unit, self.ua, self.source = stream, unit, ua, source
@@ -87,6 +98,10 @@ class FrontEnd:
         stop_after = stop_after or set()
         self.stop = [s in stop_after for s in stream]
         self.pos = 0
+        self.fetch = fetch
+        self.checked = -1  # last position whose code line was looked up
+        self.stall_left = 0
+        self.stall_cycles = 0
 
     @property
     def pending(self) -> bool:
@@ -94,14 +109,28 @@ class FrontEnd:
 
     def deliver(self, room: int) -> list[int]:
         """Stream positions delivered to the IDQ this cycle (`room`: free IDQ slots)."""
+        if self.stall_left > 0:
+            self.stall_left -= 1
+            self.stall_cycles += 1
+            return []
         if self.source is Source.DSB:
             return self._dsb(room)
         return self._mite(room)
+
+    def _fetched(self) -> bool:
+        """Look the current position's code line up once; False if the front-end must wait for it."""
+        if self.fetch is None or self.checked == self.pos:
+            return True
+        self.checked = self.pos
+        self.stall_left = self.fetch.stall(self.stream[self.pos][1])
+        return self.stall_left == 0
 
     def _dsb(self, room: int) -> list[int]:
         out: list[int] = []
         uops = taken = 0
         while self.pos < len(self.stream):
+            if not self._fetched():
+                break
             need = self.unit[self.stream[self.pos][1]].uops
             if uops + need > min(self.ua.dsb_width, room) and out:
                 break
@@ -124,6 +153,8 @@ class FrontEnd:
         decoded = 0
         window_end: int | None = None
         while self.pos < len(self.stream):
+            if not self._fetched():
+                break
             u = self.unit[self.stream[self.pos][1]]
             assert u.span is not None
             start, end = u.span
@@ -149,12 +180,13 @@ def delivery_cycles(  # noqa: PLR0917
     spans: list[Span] | None,
     paths: list[tuple[int, ...]] | None,
     iterations: int = 64,
+    fetch: Fetch | None = None,
 ) -> float:
     """Front-end alone, never stalled by the back-end: cycles per iteration."""
     full = tuple(range(len(body)))
     n = min(iterations, len(paths)) if paths else iterations
     stream = [(it, idx) for it in range(n) for idx in (paths[it] if paths else full)]
-    fe = FrontEnd(stream, units(body, spans), ua, source)
+    fe = FrontEnd(stream, units(body, spans), ua, source, fetch=fetch)
     cycles = 0
     while fe.pending:
         fe.deliver(ua.idq_size)
