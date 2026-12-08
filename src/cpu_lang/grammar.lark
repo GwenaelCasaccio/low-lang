@@ -8,12 +8,13 @@ variadic: "," ELLIPSIS
 ELLIPSIS.3: "..."  // above NAME, which accepts dots
 
 // struct P { x: f32, y: f32 }  or one field per line
-struct_decl: "struct" NAME "{" sfield ("," sfield)* "}" _NL
-           | "struct" NAME "{" _NL (sfield _NL)+ "}" _NL
+// @expect(padding == 0), @expect(size <= 16): contracts on the layout, checked at compile time
+struct_decl: expect* "struct" NAME "{" sfield ("," sfield)* "}" _NL
+           | expect* "struct" NAME "{" _NL (sfield _NL)+ "}" _NL
 sfield: NAME ":" kind
 
 // const N = 64 ; const T: [u8; 4] = [1, 2, 3, 4] ; const MSG = "salut" ; global hits: u64 = 0
-global_decl: GKIND NAME [":" kind] ["=" ginit] _NL
+global_decl: GKIND NAME [":" kind] ["align" INT] ["=" ginit] _NL   // align 64: on a cache line
 GKIND: "const" | "global"
 ?ginit: gnum
       | "[" gnum ("," gnum)* "]" -> ginit_list

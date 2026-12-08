@@ -484,6 +484,7 @@ class Global:
     line: int
     text: str | None = None  # a string (bytes then a 0)
     size: str | None = None  # `[u8; N]`: the constant giving count, resolved by comptime
+    align: int | None = None  # `align 64`: address multiple of 64 (default: see exprs.global_alignment)
 
     @property
     def symbol(self) -> bool:
@@ -498,6 +499,7 @@ class Struct:
     name: str
     fields: tuple[tuple[str, str], ...]  # (name, type)
     line: int
+    expects: tuple[Expect, ...] = ()  # @expect(padding == 0): layout contracts
 
 
 @dataclass

@@ -11,7 +11,7 @@ from rich.table import Table
 from rich.text import Text
 
 from cpu_lang.bench import BenchResult
-from cpu_lang.ir import Diagnostic, Level
+from cpu_lang.ir import Diagnostic, Level, Program
 from cpu_lang.mca import McaResult
 
 if TYPE_CHECKING:
@@ -513,3 +513,85 @@ def calibration_table(estimates: list[Estimate], ua: Uarch) -> Table:
             Text(p.what, style="dim"),
         )
     return t
+
+
+# --- memory layout (cpu-lang layout) ----------------------------------------------------------
+
+
+def print_layout(console: Console, program: Program) -> None:
+    """Where every piece of data lives: structs (fields, holes), globals (section, alignment,
+    cache lines), and each function's stack (pushes, frame, spills, local arrays)."""
+    from cpu_lang import codegen  # noqa: PLC0415 (codegen imports exprs, like this module's callers)
+    from cpu_lang.exprs import ELEM_SIZE, STRUCT_ALIGN, STRUCTS, global_alignment, struct_holes  # noqa: PLC0415
+
+    for name, fields in STRUCTS.items():
+        size, pad = ELEM_SIZE[name], ELEM_SIZE[name] - sum(ELEM_SIZE.get(k, 8) for k, _ in fields.values())
+        t = Table(box=box.SIMPLE_HEAD, padding=(0, 1))
+        t.add_column("décalage", justify="right")
+        t.add_column("champ")
+        t.add_column("type")
+        t.add_column("octets", justify="right")
+        holes = dict(struct_holes(name))
+        for fname, (kind, offset) in fields.items():
+            if holes.get(fname):
+                t.add_row(str(offset - holes[fname]), Text("(trou)", style="bold red"), "", str(holes[fname]))
+            t.add_row(str(offset), fname, kind, str(ELEM_SIZE.get(kind, 8)))
+        if holes.get(None):
+            t.add_row(str(size - holes[None]), Text("(fin, alignement)", style="bold red"), "", str(holes[None]))
+        per_line = 64 / size
+        title = (
+            f"struct {name} · {size} o · alignement {STRUCT_ALIGN[name]} · bourrage {pad} o ({pad / size:.0%}) · "
+            f"{per_line:g} par ligne de 64 o"
+        )
+        console.print(Panel(t, title=title, title_align="left"))
+
+    if program.globals:
+        t = Table(box=box.SIMPLE_HEAD, padding=(0, 1))
+        for col, just in (("section", "left"), ("décalage", "right"), ("nom", "left"), ("type", "left"),
+                          ("octets", "right"), ("aligné sur", "right"), ("lignes", "right")):  # fmt: skip
+            t.add_column(col, justify=just)  # type: ignore[arg-type]
+        for section in (".rodata", ".data", ".bss"):
+            offset = 0
+            for g in (g for g in program.globals if g.symbol and codegen.section_of(g) == section):
+                align = global_alignment(g)
+                offset = -(-offset // align) * align
+                size = ELEM_SIZE[g.kind] * (g.count or 1)
+                lines = (offset + size - 1) // 64 - offset // 64 + 1
+                kind = f"[{g.kind}; {g.count}]" if g.count is not None else g.kind
+                t.add_row(section, str(offset), g.name, Text(kind), str(size), str(align), str(lines))
+                offset += size
+        console.print(Panel(t, title="globales (décalage dans la section, comme l'assembleur les place)",
+                            title_align="left"))  # fmt: skip
+
+    for f in program.functions:
+        st = f.stack
+        if st is None or (not st.slots and not st.saved):
+            continue
+        where = f"cadre : sub rsp, {st.frame}" if st.frame else "zone rouge (128 o sous rsp, sans sub rsp)"
+        pushes = f"push {', '.join(st.saved)} · " if st.saved else ""
+        t = Table(box=box.SIMPLE_HEAD, padding=(0, 1))
+        for col in ("adresse", "nom", "rôle", "type", "octets", "aligné sur"):
+            t.add_column(col, justify="right" if col in ("octets", "aligné sur") else "left")
+        for sl in st.slots:
+            align = st.alignment(sl.disp)
+            sign = "+" if sl.disp >= 0 else "-"
+            role = "variable évincée" if sl.kind == "spill" else "tableau local"
+            vector = sl.kind == "array" and sl.type.startswith("[f") and sl.size >= 32 and align < 32
+            t.add_row(Text(f"[rsp {sign} {abs(sl.disp)}]"), sl.name, role, Text(sl.type), str(sl.size),
+                      Text(str(align), style="yellow" if vector else ""))  # fmt: skip
+        console.print(Panel(t, title=f"{f.name} · pile : {pushes}{where}", title_align="left"))
+        weak = [
+            sl
+            for sl in st.slots
+            if sl.kind == "array" and sl.type.startswith("[f") and sl.size >= 32 and st.alignment(sl.disp) < 32
+        ]  # float arrays: read 32 bytes at a time by ymm loads
+        if weak:
+            guaranteed = min(st.alignment(sl.disp) for sl in weak)
+            console.print(
+                Text(
+                    f"  → {', '.join(sl.name for sl in weak)} : aligné sur {guaranteed} seulement (rsp vaut 8 mod 16 à "
+                    "l'entrée ; un cadre l'aligne sur 16, pas sur 32). Un load ymm de 32 o peut couper une ligne : "
+                    "line_splits_per_iter le mesure.",
+                    style="yellow",
+                )
+            )

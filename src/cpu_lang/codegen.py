@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 
-from cpu_lang.exprs import ELEM_SIZE
+from cpu_lang.exprs import ELEM_SIZE, global_alignment
 from cpu_lang.ir import ImmOp, IrFunction, IrInstr, IrLabel, IrLoop, IrNode, IrOperand, LabelOp, MemOp, Program, RegOp
 from cpu_lang.syntax import Global
 
@@ -102,6 +102,13 @@ def generate(program: Program, source_name: str = "<input>", *, debug: str | Non
 _DIRECTIVE = {1: ".byte", 2: ".short", 4: ".long", 8: ".quad"}
 
 
+def section_of(g: Global) -> str:
+    """const -> .rodata, global with values -> .data, global without -> .bss (zeros)."""
+    if g.const:
+        return ".rodata"
+    return ".data" if any(g.values) else ".bss"
+
+
 def data_sections(globals_: list[Global]) -> list[str]:
     """const -> .rodata, global with values -> .data, global without -> .bss (zeros)."""
     out: list[str] = []
@@ -117,7 +124,7 @@ def data_sections(globals_: list[Global]) -> list[str]:
         for g in chosen:
             size = ELEM_SIZE[g.kind]
             total = size * (g.count or 1)
-            align = 32 if total >= 32 else size
+            align = global_alignment(g)
             if g.name.startswith(".L"):  # a literal: local to the file
                 out.append(f"    .p2align {align.bit_length() - 1}")
             else:

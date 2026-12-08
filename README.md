@@ -48,6 +48,7 @@ uv run cpu-lang check examples/dot.cl          # vérifications (registres, ABI,
 uv run cpu-lang asm   examples/dot.cl          # assembleur x86-64 (syntaxe Intel, GNU as)
 uv run cpu-lang build examples/dot.cl -o dot.o # fichier objet (GNU as), à lier avec du C
 uv run cpu-lang build examples/hello.cl -o hello && ./hello  # avec un main : exécutable (cc, libc)
+uv run cpu-lang layout examples/structs.cl     # disposition mémoire : structs, globales, piles
 uv run cpu-lang sim   examples/dot.cl          # simulation + vérification des @expect
 uv run cpu-lang sim   examples/dot.cl -t 3 -f dot_4acc   # timeline sur 3 itérations, une seule fonction
 uv run cpu-lang sim   examples/dot.cl --compare  # second avis : llvm-mca (-mcpu=alderlake)
@@ -721,6 +722,29 @@ un appel à du code que le compilateur ne voit pas reste lisible :
 - **limite** : le simulateur ne voit pas dans la libc ; une boucle qui l'appelle est
   analysée statiquement mais pas simulée (le rapport le dit).
 
+### Disposition de la mémoire : `cpu-lang layout`
+
+Où vit chaque donnée, à l'octet près :
+
+- **structures** : décalage, taille et type de chaque champ, **trous** de bourrage
+  (`struct Item { id: u32, weight: u8, price: f64 }` : 3 octets perdus avant `price`, 19 %),
+  alignement, nombre d'éléments par ligne de 64 o. Des contrats les fixent, vérifiés à la
+  compilation (erreur qui nomme les trous) :
+
+  ```
+  @expect(padding == 0)
+  @expect(size <= 16)
+  struct Item { price: f64, id: u32, weight: u8, flags: u8, n: u16 }
+  ```
+- **globales** : section (.rodata/.data/.bss), décalage, alignement, lignes de cache
+  occupées. `global buf: [f32; 256] align 64` la pose sur une ligne ; l'assembleur
+  (`.p2align`) et le simulateur la placent de la même façon (mêmes lignes coupées, même
+  aliasing 4K).
+- **pile de chaque fonction** : registres sauvegardés, zone rouge ou cadre, adresse de chaque
+  variable évincée et de chaque tableau local, et l'**alignement réellement garanti** : rsp
+  vaut 8 mod 16 à l'entrée, un cadre l'aligne sur 16, jamais sur 32. Un tableau de flottants
+  lu en ymm peut donc couper des lignes : c'est signalé.
+
 ### Fonctions typées
 
 `fn f(a: ptr<f32>, n: u64) -> f32` déclare ses paramètres et son résultat ; `y = f(a, n)`,
@@ -993,6 +1017,7 @@ src/cpu_lang/
 - [ ] Simulation : dépendance store → load à une adresse calculée (histogramme)
 - [x] Programmes autonomes : `extern fn` (libc, variadiques), `cpu-lang build` → exécutable avec `main`, `.loc`
 - [x] Littéraux flottants (constantes .rodata, vecteur entier) et chaînes dans les expressions
+- [x] Mémoire : octets utiles par ligne, `cpu-lang layout`, contrats de `struct`, `align` des globales
 - [ ] Allocation : registres écrits par chaque appel (aujourd'hui : l'union sur la fonction)
 - [ ] Modules (`import`), bibliothèque standard, blocs de test
 - [ ] GEMM : n quelconque (stores masqués `vmaskmovps`), plusieurs cœurs

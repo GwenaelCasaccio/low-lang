@@ -19,7 +19,7 @@ from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 
 from cpu_lang import isa
-from cpu_lang.exprs import ELEM_SIZE
+from cpu_lang.exprs import ELEM_SIZE, global_alignment
 from cpu_lang.ir import ImmOp, IrFunction, IrInstr, IrLoop, LabelOp, MemOp, Program, RegOp
 from cpu_lang.registers import RegClass, reg_info
 from cpu_lang.sim.code import CodeError, loop_code
@@ -415,7 +415,8 @@ def setup(fn: IrFunction, data: dict[str, int]) -> tuple[dict[str, int], list[Bu
     offset = 0
     for g in fn.globals.values():  # .rodata / .data / .bss: one block, after the code
         size = ELEM_SIZE[g.kind]
-        offset = -(-offset // 32) * 32
+        align = global_alignment(g)  # as the assembler places it: same lines, same splits
+        offset = -(-offset // align) * align
         values = g.values or (0,) * (g.count or 1)
         buffers.append(Buffer(g.name, GLOBALS_BASE + offset, None, g.count or 1, values, size))
         offset += size * (g.count or 1)

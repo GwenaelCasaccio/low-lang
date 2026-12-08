@@ -14,6 +14,7 @@ from cpu_lang.ir import (
     METRICS,
     BranchInfo,
     Diagnostic,
+    Frame,
     ImmOp,
     IrFunction,
     IrInstr,
@@ -26,6 +27,7 @@ from cpu_lang.ir import (
     MemOp,
     Program,
     RegOp,
+    StackSlot,
 )
 from cpu_lang.registers import CALLEE_SAVED_SYSV, FLAGS, RegClass, needs_avx512, reg_info
 
@@ -707,6 +709,24 @@ def _with_vzeroupper(fn: _Fn, body: list[IrNode]) -> list[IrNode]:
     return walk(body)
 
 
+_MEM_SIZE = {"byte": 1, "word": 2, "dword": 4, "qword": 8, "xmmword": 16, "ymmword": 32, "zmmword": 64}
+
+
+def _frame(f: s.Function, fn: _Fn) -> Frame:
+    kinds = {st.name: st.kind for st in exprs.walk(f.body) if isinstance(st, s.VarDecl)}
+    slots: list[StackSlot] = []
+    for name, disp in fn.alloc.spills.items():
+        mem = fn.spills.get(name)
+        size = _MEM_SIZE.get(mem.size or "qword", 8) if mem is not None else 8
+        t = fn.types.get(name)
+        slots.append(StackSlot(name, disp, size, "spill", t.name if t is not None else "?"))
+    for name, disp in fn.alloc.arrays.items():
+        elem, count = kinds[name][1:-1].split("; ")
+        slots.append(StackSlot(name, disp, exprs.ELEM_SIZE[elem] * int(count), "array", kinds[name]))
+    slots.sort(key=lambda sl: sl.disp)
+    return Frame(list(fn.alloc.saved), fn.alloc.frame, slots)
+
+
 def _declare_globals(fn: _Fn, globals_: list[s.Global]) -> None:
     """A global scalar is read and written in place ([rip + name]), like a spilled variable;
     a global array is reached through a pointer of the same name (set by comptime)."""
@@ -879,6 +899,7 @@ def analyze(module: s.Module, *, avx512: bool = False) -> tuple[Program, list[Di
         body = _with_entry_moves(body, fn.alloc, fn, f.line, f.params)
         ir = IrFunction(f.name, body, f.line, dict(fn.names), params, dict(f.data), dict(f.contents), allocated)
         ir.stack_args = dict(fn.alloc.stack_args)
+        ir.stack = _frame(f, fn)
         ir.globals = {g.name: g for g in module.globals if g.symbol}
         writes[f.name] = calls.written_by(ir, written)
         lowered[f.name] = ir

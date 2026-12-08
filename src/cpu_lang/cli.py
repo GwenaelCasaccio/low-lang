@@ -86,6 +86,14 @@ def asm(
 
 
 @app.command()
+def layout(file: FileArg, uarch: UarchOpt = None) -> None:
+    """Disposition de la mémoire : structures (champs, trous), globales (section, alignement,
+    lignes de cache), pile de chaque fonction (registres sauvegardés, cadre, variables, tableaux)."""
+    program, _ = _load(file, uarch)
+    report.print_layout(console, program)
+
+
+@app.command()
 def build(
     file: FileArg,
     output: Annotated[

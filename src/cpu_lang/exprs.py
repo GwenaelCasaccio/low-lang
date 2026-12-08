@@ -79,6 +79,7 @@ def register_structs(structs: list[s.Struct]) -> list[tuple[int, str]]:
     for name in STRUCTS:
         ELEM_SIZE.pop(name, None)
     STRUCTS.clear()
+    STRUCT_ALIGN.clear()
     errors: list[tuple[int, str]] = []
     for st in structs:
         offset, align = 0, 1
@@ -97,7 +98,58 @@ def register_structs(structs: list[s.Struct]) -> list[tuple[int, str]]:
             align = max(align, size)
         STRUCTS[st.name] = fields
         ELEM_SIZE[st.name] = -(-offset // align) * align
+        STRUCT_ALIGN[st.name] = align
+        errors += _check_layout(st)
     return errors
+
+
+STRUCT_ALIGN: dict[str, int] = {}
+LAYOUT_METRICS = ("size", "padding", "align")
+
+
+def struct_padding(name: str) -> int:
+    """Bytes of a struct that no field uses (holes before fields, and at the end)."""
+    return ELEM_SIZE[name] - sum(ELEM_SIZE.get(kind, 8) for kind, _ in STRUCTS[name].values())
+
+
+def _check_layout(st: s.Struct) -> list[tuple[int, str]]:
+    """@expect(padding == 0), @expect(size <= 16), @expect(align == 8) before a struct."""
+    values = {"size": ELEM_SIZE[st.name], "padding": struct_padding(st.name), "align": STRUCT_ALIGN[st.name]}
+    out: list[tuple[int, str]] = []
+    for e in st.expects:
+        if e.metric not in values or e.word:
+            out.append(
+                (e.line, f"struct {st.name}: @expect({e.metric} ...) : {', '.join(LAYOUT_METRICS)} et un nombre")
+            )
+            continue
+        got = values[e.metric]
+        ok = {"<=": got <= e.value, "<": got < e.value, ">=": got >= e.value, ">": got > e.value,
+              "==": got == e.value, "!=": got != e.value}[e.op]  # fmt: skip
+        if not ok:
+            holes = ", ".join(f"{h} o avant {f}" if f else f"{h} o à la fin" for f, h in struct_holes(st.name) if h)
+            detail = f" ; trous : {holes}" if holes else ""
+            out.append((e.line, f"struct {st.name}: contrat {e} non tenu (obtenu {got}){detail}"))
+    return out
+
+
+def struct_holes(name: str) -> list[tuple[str | None, int]]:
+    """(field, bytes of padding before it), then (None, padding at the end)."""
+    out: list[tuple[str | None, int]] = []
+    end = 0
+    for fname, (kind, offset) in STRUCTS[name].items():
+        out.append((fname, offset - end))
+        end = offset + ELEM_SIZE.get(kind, 8)
+    out.append((None, ELEM_SIZE[name] - end))
+    return out
+
+
+def global_alignment(g: s.Global) -> int:
+    """Where a global starts: `align N` if given, else 32 bytes from 32 bytes on (a ymm load
+    never splits a line), else its element size."""
+    if g.align is not None:
+        return g.align
+    size = ELEM_SIZE[g.kind] * (g.count or 1)
+    return 32 if size >= 32 else ELEM_SIZE[g.kind]
 
 
 DIV_REGS = frozenset({"rax", "rdx"})  # div / idiv: dividend in rdx:rax, quotient in rax, remainder in rdx

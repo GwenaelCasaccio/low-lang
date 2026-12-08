@@ -200,11 +200,12 @@ class _ToSyntax(Transformer[Token, s.Module]):
         return str(ch[0])
 
     def struct_decl(self, meta: Meta, ch: list[Any]) -> s.Struct:
-        name, *fields = ch
+        expects = tuple(c for c in ch if isinstance(c, s.Expect))
+        name, *fields = [c for c in ch if not isinstance(c, s.Expect)]
         names = [f[0] for f in fields]
         if len(set(names)) != len(names):
             raise ParseError(f"struct {name}: champ en double", meta.line, meta.column)
-        return s.Struct(str(name), tuple(fields), meta.line)
+        return s.Struct(str(name), tuple(fields), meta.line, expects)
 
     def sfield(self, meta: Meta, ch: list[Any]) -> tuple[str, str]:
         return str(ch[0]), str(ch[1])
@@ -234,7 +235,14 @@ class _ToSyntax(Transformer[Token, s.Module]):
         return s.StrLit(self.ginit_str(meta, ch))
 
     def global_decl(self, meta: Meta, ch: list[Any]) -> s.Global:
-        gkind, name, kind, init = ch
+        gkind, name, kind, align_tok, init = ch
+        line = meta.line
+        align = _int(align_tok) if align_tok is not None else None
+        if align is not None and (align <= 0 or align & (align - 1) or align > 4096):
+            raise ParseError(f"'{name}': align {align} : une puissance de 2, au plus 4096", line, meta.column)
+        return dataclasses.replace(self._global(meta, gkind, name, kind, init), align=align)
+
+    def _global(self, meta: Meta, gkind: Token, name: Token, kind: str | None, init: Any) -> s.Global:
         const = str(gkind) == "const"
         line = meta.line
         if isinstance(init, str):  # a string: bytes, then a 0

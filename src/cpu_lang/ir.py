@@ -160,6 +160,33 @@ def _target(instr: IrInstr) -> str | None:
 type IrNode = IrInstr | IrLoop | IrLabel
 
 
+@dataclass(frozen=True)
+class StackSlot:
+    """A variable kept in memory (spill) or a local array: [rsp + disp] after the prologue."""
+
+    name: str
+    disp: int
+    size: int
+    kind: str  # "spill" or "array"
+    type: str
+
+
+@dataclass
+class Frame:
+    """The stack of a function as the allocator laid it out."""
+
+    saved: list[str]  # callee-saved registers pushed at the entry
+    frame: int  # sub rsp, frame (0: red zone below rsp)
+    slots: list[StackSlot]
+
+    def alignment(self, disp: int) -> int:
+        """Alignment guaranteed for [rsp + disp]: rsp is 8 mod 16 at the entry (the call pushed
+        the return address); each push takes 8; a frame makes rsp 16-aligned (System V)."""
+        rsp = 0 if self.frame else (8 - 8 * len(self.saved)) % 16
+        rest = (rsp + disp) % 16
+        return 16 if rest == 0 else rest & -rest
+
+
 @dataclass
 class IrFunction:
     name: str
@@ -172,6 +199,7 @@ class IrFunction:
     allocated: dict[str, str] = field(default_factory=dict)  # variable -> register chosen by the allocator
     stack_args: dict[str, int] = field(default_factory=dict)  # parameter passed on the stack -> [rsp + k] at entry
     globals: dict[str, Global] = field(default_factory=dict)  # globals of the program (for the interpreter)
+    stack: Frame | None = None  # spills and local arrays (cpu-lang layout)
 
     def loops(self) -> list[IrLoop]:
         found: list[IrLoop] = []
