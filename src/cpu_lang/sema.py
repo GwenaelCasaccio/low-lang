@@ -382,6 +382,27 @@ def _lower_loop(fn: _Fn, loop: s.Loop) -> IrLoop:
     return IrLoop(label, body, loop.expects, loop.line)
 
 
+def _with_frame(body: list[IrNode], size: int, line: int) -> list[IrNode]:
+    """Reserve `size` bytes below rsp for spilled variables: `sub rsp` at the entry, `add rsp`
+    before every ret."""
+    origin = f"cadre de pile: {size} o pour les variables en mémoire"
+
+    def frame(m: str) -> IrInstr:
+        return IrInstr(m, (RegOp("rsp"), ImmOp(size)), line, f"{m} rsp, {size}", origin=origin)
+
+    def walk(nodes: list[IrNode]) -> list[IrNode]:
+        out: list[IrNode] = []
+        for n in nodes:
+            if isinstance(n, IrLoop):
+                n.body = walk(n.body)
+            elif isinstance(n, IrInstr) and n.mnemonic == "ret":
+                out.append(frame("add"))
+            out.append(n)
+        return out
+
+    return [frame("sub"), *walk(body)]
+
+
 def _check_vzeroupper(fn: _Fn, body: list[IrNode]) -> None:
     if not fn.uses_ymm:
         return
@@ -444,7 +465,9 @@ def analyze(module: s.Module, *, avx512: bool = False) -> tuple[Program, list[Di
             elif len(dist.args) != DISTRIBUTIONS[dist.kind]:
                 fn.error(f.line, f"@data: {dist.kind} attend {DISTRIBUTIONS[dist.kind]} argument(s)")
         allocated = {v: r for v, r in fn.alloc.registers.items() if fn.names.get(v) == r}
-        allocated |= {v: f"[rsp - {off}] (pile)" for v, off in fn.alloc.spills.items() if v in fn.spills}
+        allocated |= {v: f"{fn.spills[v]} (pile)".split(" ", 1)[1] for v in fn.alloc.spills if v in fn.spills}
+        if fn.alloc.frame:
+            body = _with_frame(body, fn.alloc.frame, f.line)
         ir = IrFunction(f.name, body, f.line, dict(fn.names), params, dict(f.data), dict(f.contents), allocated)
         writes[f.name] = calls.written_by(ir, written)
         lowered[f.name] = ir

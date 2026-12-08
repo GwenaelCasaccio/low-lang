@@ -93,7 +93,6 @@ def test_signed_type_selects_signed_jumps() -> None:
         ("fn f() {\n    var v: f32x8\n    v = 1\n}", "seule la constante 0"),
         ("fn f() {\n    var x: f32x8 in rax\n}", "ne convient pas"),
         ("fn f() {\n    var x: float\n}", "ni un type"),
-        ("fn f() {\n" + "".join(f"    var v{k}: f32x8\n" for k in range(21)) + "}", "zone rouge"),
     ],
 )
 def test_errors(source: str, message: str) -> None:

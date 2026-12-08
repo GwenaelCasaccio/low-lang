@@ -141,15 +141,17 @@ class Allocation:
     registers: dict[str, str]  # variable or parameter -> register (only those with a type and no `in`)
     reserved: set[str]  # canonical registers of all variables and the registers named in the code
     errors: list[tuple[int, str]]
-    spills: dict[str, int] = dataclasses.field(default_factory=dict)  # variable -> offset below rsp (red zone)
+    spills: dict[str, int] = dataclasses.field(default_factory=dict)  # variable -> displacement from rsp
+    frame: int = 0  # bytes reserved by `sub rsp, frame` (0: spills in the red zone, below rsp)
 
 
 RED_ZONE = 128  # System V: bytes below rsp that a leaf function may use without moving rsp
 
 
-def spill_slot(offset: int, t: Type) -> s.Mem:
+def spill_slot(disp: int, t: Type) -> s.Mem:
     size = "qword" if t.cls is RegClass.GPR else ("ymmword" if t.bits == 256 else "xmmword")
-    return s.Mem((s.MemTerm("rsp"), s.MemTerm(None, disp=-offset)), size)
+    terms = (s.MemTerm("rsp"),) + ((s.MemTerm(None, disp=disp),) if disp else ())
+    return s.Mem(terms, size)
 
 
 def callees(f: s.Function) -> list[str]:
@@ -184,30 +186,37 @@ def allocate(f: s.Function, clobbered: set[str] | frozenset[str] = frozenset()) 
         reserved.add(reg_info(abi).canonical)  # type: ignore[union-attr]
     auto = [(d, t) for d in decls if (t := TYPES.get(d.kind)) is not None and d.pin is None]
     in_memory: set[str] = set()
+    weight = usage(f)
+    order = {d.name: k for k, (d, _) in enumerate(auto)}
     for cls in (RegClass.GPR, RegClass.VEC):
         wanted = [d for d, t in auto if t.cls is cls]
         free = sum(1 for c in _pool(Type("", cls, 64)) if c not in reserved)
-        if len(wanted) > free:  # the last ones go to memory; one register stays free for computations
-            in_memory |= {d.name for d in wanted[max(free - 1, 0) :]}
-    offset = 0
+        if len(wanted) > free:
+            # the least used go to memory (uses inside loops weigh more; at equal use, the last
+            # declared); one register stays free for computations
+            victims = sorted(wanted, key=lambda d: (weight.get(d.name, 0.0), -order[d.name]))
+            in_memory |= {d.name for d in victims[: len(wanted) - max(free - 1, 0)]}
+    spilled = [(d, t) for d, t in auto if d.name in in_memory]
+    why = _no_spill(f) if spilled else None
+    offsets: dict[str, int] = {}
+    end = 0
+    for d, t in spilled:
+        size = t.bits // 8
+        start = -(-end // size) * size  # aligned on its size
+        offsets[d.name] = start
+        end = start + size
+    frame = bool(spilled) and (bool(callees(f)) or end > RED_ZONE)  # otherwise: the red zone
+    if frame:
+        out.frame = end + (8 - end % 16) % 16 if end % 16 != 8 else end  # rsp 16-aligned at the calls
     for d, t in auto:
         if d.name in in_memory:
             kind = "entier" if t.cls is RegClass.GPR else "vecteur"
-            why = _no_spill(f)
             if why is not None:
                 out.errors.append((d.line, f"plus de registre {kind} libre pour '{d.name}' (spill impossible: {why})"))
                 continue
             size = t.bits // 8
-            offset = -(-(offset + size) // size) * size  # aligned on its size
-            if offset > RED_ZONE:
-                out.errors.append(
-                    (
-                        d.line,
-                        f"plus de registre {kind} libre pour '{d.name}', et la zone rouge ({RED_ZONE} o) est pleine",
-                    )
-                )
-                continue
-            out.spills[d.name] = offset
+            # red zone: [rsp - 8], [rsp - 16]...; frame: [rsp + 0], [rsp + 8]...
+            out.spills[d.name] = offsets[d.name] if frame else -(offsets[d.name] + size)
             continue
         pool = sorted(_pool(t), key=lambda c: c in clobbered)  # stable: keeps the order otherwise
         free_reg = next(c for c in pool if c not in reserved)
@@ -216,10 +225,42 @@ def allocate(f: s.Function, clobbered: set[str] | frozenset[str] = frozenset()) 
     return out
 
 
+def usage(f: s.Function) -> dict[str, float]:
+    """How much each name is used: an occurrence weighs 8 ** (loop depth)."""
+    out: dict[str, float] = {}
+
+    def count(names: Iterator[str], w: float) -> None:
+        for n in names:
+            out[n] = out.get(n, 0.0) + w
+
+    def visit(stmts: tuple[s.Stmt, ...], depth: int) -> None:
+        w = 8.0**depth
+        for st in stmts:
+            match st:
+                case s.Instr(operands=ops):
+                    for o in ops:
+                        count(_names(o), w)
+                case s.Assign(target, _, value):
+                    count(_names(target), w)
+                    count(_names(value), w)
+                case s.VarDecl(init=init):
+                    count(_names(init), w)
+                case s.Loop(body=body, cond=c):
+                    visit(body, depth + 1)
+                    count(_names(c.lhs), 8.0 ** (depth + 1))
+                    count(_names(c.rhs), 8.0 ** (depth + 1))
+                case s.If(cond=c, then=then, orelse=orelse):
+                    count(_names(c.lhs), w)
+                    count(_names(c.rhs), w)
+                    visit(then, depth)
+                    visit(orelse, depth)
+
+    visit(f.body, 0)
+    return out
+
+
 def _no_spill(f: s.Function) -> str | None:
-    """Why the red zone cannot hold spilled variables, if it cannot."""
-    if callees(f):
-        return "la fonction fait des call, qui écrivent sous rsp"
+    """Why spilled variables cannot get a fixed place relative to rsp, if they cannot."""
     if any(isinstance(st, s.Instr) and st.mnemonic in {"push", "pop"} for st in walk(f.body)):
         return "push/pop déplacent rsp"
     return None

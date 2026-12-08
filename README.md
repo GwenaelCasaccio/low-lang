@@ -116,16 +116,19 @@ fn dot(a: ptr, b: ptr, n: u64) {        // a → rdi, b → rsi, n → rdx (ABI 
   (rax, rcx, rdx, rsi, rdi, r8-r11, puis xmm/ymm 0-15) que la fonction ne nomme nulle part.
   `check` et le rapport affichent l'allocation (`acc0 → ymm0`). Les fonctions appelées sont analysées d'abord : l'allocateur
   évite les registres qu'elles écrivent (transitivement, sauf ceux sauvegardés par push/pop).
-- **Spill visible** : quand une classe de registres déborde, les **dernières variables
-  déclarées** vont en mémoire, dans la zone rouge System V (`s → [rsp - 24] (pile)`, 128 octets
-  sous `rsp`, sans ajuster `rsp`), et un registre de la classe reste libre pour les calculs.
+- **Spill visible** : quand une classe de registres déborde, les variables **les moins
+  utilisées** vont en mémoire (chaque occurrence compte 8^profondeur de boucle ; à égalité, la
+  dernière déclarée), et un registre de la classe reste libre pour les calculs. Dans une
+  fonction feuille, elles vont dans la zone rouge System V (`f7 → [rsp - 24] (pile)`, 128 octets
+  sous `rsp`, sans ajuster `rsp`) ; si la fonction fait des `call` ou si la zone rouge ne
+  suffit pas, dans un cadre de pile : `sub rsp, N` à l'entrée, `add rsp, N` avant chaque `ret`,
+  N choisi pour que `rsp` reste aligné sur 16 aux appels (`s → [rsp + 16] (pile)`).
   Les expressions les lisent et les écrivent en place (`add qword ptr [rsp - 24], i`) ou via ce
   registre. Le simulateur relie chaque relecture au store précédent du même emplacement
   (transfert store→load) : une somme dont l'accumulateur part en mémoire passe de 1 à 7 c/itér.
-  (≈ 5-6 sur le vrai cœur : approximation, latence du store + latence du load). Déclarer d'abord
-  les variables chaudes les garde en registre. Une instruction écrite à la main ne peut pas
-  utiliser une variable en mémoire (certaines formes x86 refusent la mémoire) ; pas de spill
-  dans une fonction qui fait des `call` (ils écrivent sous `rsp`) ou des `push`/`pop`.
+  (≈ 5-6 sur le vrai cœur : approximation, latence du store + latence du load). Une instruction
+  écrite à la main ne peut pas utiliser une variable en mémoire (certaines formes x86 refusent
+  la mémoire) ; pas de spill dans une fonction qui fait des `push`/`pop` (ils déplacent `rsp`).
   `explore` en tient compte : `dot` avec U = 16 garde 15 accumulateurs en registre, 2 en pile,
   et coûte plus par élément que U = 8.
 - **Valeur écrasée par un appel** : erreur si un registre écrit par la fonction appelée
@@ -471,4 +474,4 @@ src/cpu_lang/
 - [x] Couche haut niveau 3 : `schedule` (paramètres de planification) et `explore`
 - [ ] Réductions déclaratives (`sum(i) a[i] * b[i]`) dont la planification génère les boucles
 - [x] Spill visible quand les registres manquent (zone rouge, transfert store→load)
-- [ ] Spill avec cadre de pile (fonctions qui appellent), choix des variables à évincer selon l'usage
+- [x] Spill avec cadre de pile (fonctions qui appellent), choix des variables à évincer selon l'usage
