@@ -15,6 +15,7 @@ from cpu_lang.ir import Diagnostic, Level
 from cpu_lang.mca import McaResult
 
 if TYPE_CHECKING:
+    from cpu_lang.calibrate import Estimate
     from cpu_lang.explore import Point
     from cpu_lang.uarch.model import Uarch
 from cpu_lang.sim.analysis import LoopReport
@@ -471,4 +472,41 @@ def explore_table(function: str, points: list[Point], ua: Uarch) -> Table:
         row += [f"{b.kind} ({b.cycles:.2f})", f"{r.fused_uops:.3g}", f"{r.gpr_used} gpr · {r.vec_used} vec"]
         mark = Text("◀ meilleur", style="bold green") if p is best and best.report is not None else Text("")
         t.add_row(*row, mark, style="green" if p is best else "")
+    return t
+
+
+def calibration_table(estimates: list[Estimate], ua: Uarch) -> Table:
+    t = Table(box=box.SIMPLE_HEAD, padding=(0, 1), title=f"calibration · {ua.name}", title_style="bold")
+    for col, just in [
+        ("sonde", "left"),
+        ("paramètre", "left"),
+        ("modèle", "right"),
+        ("simulé", "right"),
+        ("mesuré", "right"),
+        ("estimé", "right"),
+        ("ce que mesure la sonde", "left"),
+    ]:
+        t.add_column(col, justify=just)  # type: ignore[arg-type]
+    for e in estimates:
+        p = e.probe
+        if p.parameter is None:
+            estimate = Text("vérification", style="dim")
+        elif e.value is None:
+            lo, hi = p.candidates[0], p.candidates[-1]
+            estimate = Text(f"hors [{lo}, {hi}]", style="bold red")
+        else:
+            text = f"{e.value:.1f}" if isinstance(e.value, float) else str(e.value)
+            same = e.value == e.current or (isinstance(e.value, float) and abs(e.value - float(e.current or 0)) < 0.5)
+            estimate = Text(text, style="green" if same else "bold yellow")
+        err = e.error
+        style = "green" if abs(err) <= 0.10 else ("yellow" if abs(err) <= 0.25 else "bold red")
+        t.add_row(
+            Text(p.name, style="bold"),
+            p.parameter or "—",
+            "—" if e.current is None else str(e.current),
+            Text(f"{e.simulated:.2f}", style=style),
+            Text(f"{e.measured:.2f}", style="bold cyan"),
+            estimate,
+            Text(p.what, style="dim"),
+        )
     return t

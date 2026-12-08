@@ -13,6 +13,7 @@ from rich.console import Console
 from rich.text import Text
 
 from cpu_lang import bench as bench_mod
+from cpu_lang import calibrate as calibrate_mod
 from cpu_lang import codegen, mca, parser, report, sema
 from cpu_lang.ir import Level, Program
 from cpu_lang.report import print_bench, print_diagnostics, print_loop
@@ -210,6 +211,44 @@ def bench(  # noqa: PLR0917 - typer maps parameters to CLI options
             err.print(f"[bold red]erreur:[/] {e}")
             raise typer.Exit(1) from e
     print_bench(console, results)
+
+
+@app.command()
+def calibrate(
+    uarch: UarchOpt = None,
+    reps: Annotated[int, typer.Option(min=1, help="appels par mesure")] = 200,
+    trials: Annotated[int, typer.Option(min=1, help="mesures (on garde la meilleure)")] = 30,
+    cpu: Annotated[int | None, typer.Option(help="CPU sur lequel épingler (du type de cœur choisi)")] = None,
+) -> None:
+    """Mesure des noyaux sur le CPU réel et en déduit des paramètres du modèle."""
+    key = uarch or DEFAULT
+    if key not in UARCHS:
+        err.print(f"[bold red]erreur:[/] microarchitecture inconnue '{key}' (disponibles: {', '.join(UARCHS)})")
+        raise typer.Exit(2)
+    ua = UARCHS[key]
+
+    def measure(program: Program, probe: calibrate_mod.Probe) -> bench_mod.BenchResult:
+        fn = program.function(probe.name)
+        assert fn is not None
+        return bench_mod.measure(program, fn, ua, reps=reps, trials=trials, cpu=cpu, per_count=probe.per_count)
+
+    try:
+        with console.status("calibration...") as status:
+            estimates = calibrate_mod.calibrate(
+                ua, measure, lambda p: status.update(f"mesure de la sonde {p.name} sur le CPU réel...")
+            )
+    except bench_mod.BenchError as e:
+        err.print(f"[bold red]erreur:[/] {e}")
+        raise typer.Exit(1) from e
+    console.print(report.calibration_table(estimates, ua))
+    console.print(
+        Text(
+            "Estimé : la valeur du paramètre dont la simulation reproduit la mesure (interpolée entre les "
+            "valeurs essayées). Jaune : à reporter dans le modèle après vérification (machine au calme, "
+            "plusieurs exécutions).",
+            style="dim italic",
+        )
+    )
 
 
 @uarch_app.command("list")

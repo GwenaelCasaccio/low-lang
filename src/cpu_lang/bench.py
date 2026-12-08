@@ -47,10 +47,14 @@ class BenchResult:
     runs: tuple[Counters, Counters]
     instrs_per_iter: int
     cpu: int
+    per_count: float | None = None  # known loop iterations per unit of the size parameter
 
     @property
     def iterations(self) -> float:
-        """Extra loop iterations between the two sizes, from retired instructions."""
+        """Extra loop iterations between the two sizes, from retired instructions (or from the
+        sizes, when branches skip instructions and `per_count` is known)."""
+        if self.per_count is not None:
+            return (self.sizes[1] - self.sizes[0]) * self.per_count
         lo, hi = self.runs
         return (hi.instructions - lo.instructions) / self.instrs_per_iter
 
@@ -196,6 +200,7 @@ def measure(
     reps: int = 200,
     trials: int = 30,
     cpu: int | None = None,
+    per_count: float | None = None,
 ) -> BenchResult:
     check_permissions()
     pmu, cpus = performance_cores(ua.pmu_device)
@@ -215,4 +220,4 @@ def measure(
     n_instrs = len(loop.instrs())
     if runs[1].instructions <= runs[0].instructions:
         raise BenchError("le nombre d'instructions ne croît pas avec la taille: paramètre de taille mal identifié ?")
-    return BenchResult(fn.name, report, sizes, runs, n_instrs, cpu)
+    return BenchResult(fn.name, report, sizes, runs, n_instrs, cpu, per_count)

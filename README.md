@@ -423,8 +423,8 @@ Ce que les mesures ont révélé (et que le modèle montre maintenant) :
 
 ## Valider le modèle
 
-Le simulateur est l'outil de tous les jours ; ces deux commandes servent à
-**calibrer** sa table de coûts.
+Le simulateur est l'outil de tous les jours ; ces trois commandes servent à
+**vérifier et calibrer** le modèle.
 
 **`sim --compare`** : un second modèle, sans permissions. Le même corps de boucle passe dans
 `llvm-mca` (modèle `alderlake` de LLVM). On compare les cycles par itération, puis
@@ -436,6 +436,32 @@ une entrée suspecte dans l'un des deux modèles.
 La différence entre les deux annule le coût de l'appel, et le nombre exact
 d'itérations se déduit des instructions retirées. Le banc vérifie aussi les
 hypothèses du simulateur (miss L1D, mauvaises prédictions).
+
+**`calibrate`** : des paramètres du modèle déduits de mesures. Chaque sonde est un petit noyau
+dont le coût dépend surtout d'un paramètre. Elle est mesurée par `bench`, puis simulée avec
+plusieurs valeurs du paramètre ; la valeur dont la simulation reproduit la mesure est
+l'estimation (interpolée entre entiers, jamais extrapolée hors de l'intervalle essayé).
+
+```sh
+cpu-lang calibrate --uarch golden_cove      # sur un P-core
+cpu-lang calibrate --uarch gracemont        # sur un E-core (pmu cpu_atom)
+```
+
+| sonde | paramètre | noyau |
+|-------|-----------|-------|
+| `fusion` (Gracemont) | `macro_fusion` | 6 `cmp` + `jcc` jamais pris et 6 `add` : 4,2 c/itér. sans fusion, 3,5 avec |
+| `load_chain` | `load_latency_gpr` | `mov rdx, [p + rdx]` ; `and edx, 0` : latence du load + 1 |
+| `mispredict` | `mispredict_penalty` | saut sur un bit xorshift, ≈ 50 % de mauvaises prédictions : +0,47 c/itér. par cycle de pénalité |
+| `store_forward` | — (vérification) | store puis load de `[rsp - 8]`, + 1 : simulé contre mesuré |
+
+Les sondes s'enchaînent : chaque estimation est appliquée au modèle avant les suivantes (la
+macro-fusion change les uops du noyau `mispredict`). Le LSD de Golden Cove n'est pas calibré :
+dans le modèle, l'uop cache livre déjà plus que le renommage n'accepte, donc le LSD ne change
+aucun nombre de cycles (seul le compteur LSD.UOPS, non lu par le harnais, le verrait).
+
+Testé sans matériel (la « mesure » y est une simulation avec d'autres valeurs, retrouvées
+par l'inférence) ; **pas encore exécuté sur le CPU réel**. La machine doit être au calme :
+d'autres processus chargés faussent les cycles mesurés.
 
 Ubuntu interdit par défaut les compteurs aux utilisateurs (`perf_event_paranoid = 4`).
 Réglage permanent, à faire une fois :
@@ -473,6 +499,7 @@ src/cpu_lang/
                  icache.py                        # empreinte du code, L1i, uop cache, BTB
   mca.py                                   # comparaison avec llvm-mca
   bench.py       harness.c                 # mesure PMU sur le CPU réel
+  calibrate.py                             # sondes : paramètres du modèle déduits des mesures
   exprs.py                                 # types, allocation, traduction des expressions
   calls.py                                 # registres écrits par un appel, valeurs écrasées
   comptime.py                              # constantes, répétitions, planifications (schedule), réductions sum
@@ -490,7 +517,8 @@ src/cpu_lang/
 - [x] Simulateur de caches (L1/L2/L3, LRU, prefetchers) et tailles déclarées (`@data`)
 - [x] Prédicteur de branchement (bimodal, gshare), profils `@branch(...)` et contenus `@data(a = ...)`
 - [x] Prédicteur de type TAGE (défaut)
-- [ ] Calibrer le prédicteur et la pénalité par `bench` (BR_MISP_RETIRED)
+- [x] `calibrate` : pénalité de mauvaise prédiction, latence du load, macro-fusion (Gracemont), store→load
+- [ ] Exécuter `calibrate` sur le CPU réel et reporter les valeurs (demande `perf_event_paranoid ≤ 2`)
 - [x] Front-end : uop cache, décodeurs legacy, sauts pris, tailles d'encodage et alignement
 - [x] LSD (capacité en uops ; boucles sans branchement interne ni appel)
 - [ ] Front-end, suite : limites par ligne de l'uop cache, mesures (LSD.UOPS, IDQ.*, DSB2MITE)

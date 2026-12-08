@@ -578,7 +578,7 @@ def affine_plan(fn: IrFunction, loop: IrLoop, data: dict[str, int], max_iteratio
             return None
     slot_steps = [b[1] - a[1] for a, b in zip(first, second, strict=True)]
     for k in range(1, _PROBE):
-        cur, prev = by_it[k], by_it[k - 1]
+        cur, prev = by_it.get(k, []), by_it.get(k - 1, [])  # no entry: no access in this loop
         if any(cur[j][1] - prev[j][1] != slot_steps[j] for j in range(len(shape))):
             return None
     if len({f[0] for f in flags}) != 1:
