@@ -66,7 +66,7 @@ class Index:
 
 @dataclass(frozen=True)
 class Call:
-    """`hsum(v)`: a built-in whose instruction sequence is fixed (exprs.py)."""
+    """`hsum(v)`, `hmax(v)`, `splat(x)`: a built-in whose instruction sequence is fixed (exprs.py)."""
 
     fn: str
     arg: Expr
@@ -78,6 +78,8 @@ class Call:
 # Binary operators of expressions, loosest first (C precedence).
 PRECEDENCE = {"|": 1, "^": 2, "&": 3, "<<": 4, ">>": 4, "+": 5, "-": 5, "*": 6}
 COMMUTATIVE = frozenset({"+", "*", "&", "|", "^"})
+# Binary operators written as functions: max(a, b) -> vmaxps (lane by lane).
+FUNCTIONS = frozenset({"max", "min"})
 
 
 @dataclass(frozen=True)
@@ -87,8 +89,11 @@ class BinOp:
     rhs: Expr
 
     def __str__(self) -> str:
+        if self.op in FUNCTIONS:
+            return f"{self.op}({self.lhs}, {self.rhs})"
+
         def side(e: Expr, right: bool) -> str:
-            if isinstance(e, BinOp):
+            if isinstance(e, BinOp) and e.op not in FUNCTIONS:
                 inner, outer = PRECEDENCE[e.op], PRECEDENCE[self.op]
                 if inner < outer or (right and inner == outer and self.op not in COMMUTATIVE):
                     return f"({e})"
@@ -110,6 +115,8 @@ class Assign:
     line: int
 
     def __str__(self) -> str:
+        if self.op in FUNCTIONS:
+            return f"{self.target} = {self.op}({self.target}, {self.value})"
         return f"{self.target} {self.op}= {self.value}"
 
 
@@ -167,6 +174,7 @@ class Loop:
     expects: tuple[Expect, ...]
     line: int
     role: str = ""  # generated loops: "principale", "reste" (shown in the reports)
+    elements: int = 0  # generated loops: elements handled per iteration (cost per element)
 
 
 @dataclass(frozen=True)
@@ -224,7 +232,7 @@ class ComptimeLet:
 
 @dataclass(frozen=True)
 class Reduction:
-    """`s = sum(i in 0..n, unroll = 4) expr`: the loop is generated (comptime.py)."""
+    """`s = sum(i in 0..n, unroll = 4) expr` (or max, min): the loop is generated (comptime.py)."""
 
     target: str
     var: str
@@ -234,10 +242,11 @@ class Reduction:
     body: Expr
     line: int
     expects: tuple[Expect, ...] = ()
+    kind: str = "sum"  # sum, max, min
 
     def __str__(self) -> str:
         opts = "".join(f", {k} = {v}" for k, v in self.options)
-        return f"{self.target} = sum({self.var} in {self.lo}..{self.hi}{opts}) {self.body}"
+        return f"{self.target} = {self.kind}({self.var} in {self.lo}..{self.hi}{opts}) {self.body}"
 
 
 type Stmt = VarDecl | Instr | Assign | Label | Loop | If | ComptimeFor | ComptimeLet | Reduction

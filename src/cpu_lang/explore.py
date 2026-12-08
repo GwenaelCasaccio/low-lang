@@ -3,8 +3,9 @@
     cpu-lang explore examples/expr.cl -f dot --set U=1,2,4,8 --per "8*U"
 
 Each combination is expanded as a schedule, checked and simulated like any function;
-the table compares the costs. With --per (elements per iteration, a formula of the
-constants), the cost per element makes different unrollings comparable.
+the table compares the costs. The cost per element makes different unrollings comparable:
+elements per iteration are known for a generated loop (sum, max...), otherwise given by
+--per (a formula of the constants).
 """
 
 from __future__ import annotations
@@ -116,4 +117,6 @@ def explore(
             point.error = "aucune boucle"
             continue
         point.report = analyze_loop(g, loops[0], ua, program=program)
+        if point.per is None and loops[0].elements:
+            point.per = loops[0].elements
     return points

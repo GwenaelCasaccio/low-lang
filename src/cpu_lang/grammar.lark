@@ -55,7 +55,8 @@ AUGOP: "+=" | "-=" | "*=" | "&=" | "|=" | "^=" | "<<=" | ">>="
      | "-" INT                      -> neg_imm
      | mem
      | index
-     | NAME "(" expr ")"            -> call       // hsum(v)
+     | NAME "(" expr ")"            -> call       // hsum(v), splat(x)
+     | NAME "(" expr "," expr ")"   -> call2      // max(a, b), min(a, b)
      | "(" expr ")"
 // a[i + 8]: element i + 8 of a typed pointer (name and "[" without space, else a memory operand)
 index: INDEX_OPEN expr "]"
@@ -75,9 +76,9 @@ instr: NAME [operand ("," operand)*] _NL
 loop: expect* "do" block "while" "(" cond ")" _NL
     | expect+ red_core                 -> expected_reduction
 
-// Declarative reduction: the loop is generated (see comptime.py).
-//   s = sum(i in 0..n, unroll = 4) [a + i*4] * [b + i*4]
-red_core: lvalue "=" "sum" "(" NAME "in" operand ".." operand ("," red_opt)* ")" expr _NL
+// Declarative reduction: the loop is generated (see comptime.py). sum, max or min:
+//   s = sum(i in 0..n, unroll = 4) a[i] * b[i]
+red_core: lvalue "=" NAME "(" NAME "in" operand ".." operand ("," red_opt)* ")" expr _NL
 red_opt: NAME "=" (INT | NAME)
 expect: "@expect" "(" NAME CMPOP NUMBER ")" _NL
 

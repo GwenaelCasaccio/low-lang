@@ -225,10 +225,10 @@ def _unroll(r: s.Reduction, env: Env) -> int:
     unroll = dict(r.options).get("unroll", 1)
     if isinstance(unroll, str):
         if unroll not in env:
-            raise ComptimeError(f"sum: '{unroll}' n'est pas une constante comptime", r.line)
+            raise ComptimeError(f"{r.kind}: '{unroll}' n'est pas une constante comptime", r.line)
         unroll = env[unroll]
     if not 1 <= unroll <= 32:
-        raise ComptimeError(f"sum: unroll = {unroll} (entre 1 et 32)", r.line)
+        raise ComptimeError(f"{r.kind}: unroll = {unroll} (entre 1 et 32)", r.line)
     return unroll
 
 
@@ -237,33 +237,40 @@ def reduction(r: s.Reduction, env: Env, decls: dict[str, str]) -> tuple[s.Stmt, 
 
     `i` counts elements. The result's type decides the shape:
       f32 / f64 (scalar): vector accumulators s.0 .. s.(U-1) (f32x8 / f64x4: 256 bits), combined
-                          as a tree, then summed across lanes (hsum) into s;
-      f32x8 ...  (vector): s holds one partial sum per lane (no horizontal sum, no tail);
-      u64 / i64          : accumulators s, s.1 .. s.(U-1).
+                          as a tree, then reduced across lanes (hsum, hmax, hmin) into s;
+      f32x8 ...  (vector): s holds one partial result per lane (no horizontal step, no tail);
+      u64 / i64          : accumulators s, s.1 .. s.(U-1) (sum only).
     `unroll` is the number of independent accumulators (separate dependency chains). With
     `tail = scalar` (default when the result is not a vector) the main loop is guarded and runs
-    while a whole step remains; the remaining elements go through a scalar loop, one by one."""
+    while a whole step remains; the remaining elements go through a scalar loop, one by one.
+
+    sum starts from 0. max and min have no neutral element that is a plain constant (-inf would
+    need a load): they start from the first element, copied into every lane (splat), which counts
+    it twice, harmlessly. Hypothesis: at least one element (at least one step without a tail)."""
     from cpu_lang.exprs import TYPE_NAMES, type_of  # noqa: PLC0415  (exprs imports sema-level modules)
 
-    line = r.line
+    line, what = r.line, r.kind
     for key, _ in r.options:
         if key not in REDUCTION_OPTIONS:
-            raise ComptimeError(f"sum: option inconnue '{key}' ({', '.join(sorted(REDUCTION_OPTIONS))})", line)
+            raise ComptimeError(f"{what}: option inconnue '{key}' ({', '.join(sorted(REDUCTION_OPTIONS))})", line)
     unroll = _unroll(r, env)
     kind = decls.get(r.target)
     t = type_of(kind or "")
     if t is None or t.pointee is not None or t.name == "ptr":
-        raise ComptimeError(f"sum: '{r.target}' doit être déclarée avant, avec un type ({TYPE_NAMES})", line)
+        raise ComptimeError(f"{what}: '{r.target}' doit être déclarée avant, avec un type ({TYPE_NAMES})", line)
     if r.var in decls:
-        raise ComptimeError(f"sum: l'indice '{r.var}' est déjà une variable", line)
+        raise ComptimeError(f"{what}: l'indice '{r.var}' est déjà une variable", line)
     vector = t.elem is not None and not t.scalar
+    if what != "sum" and t.elem not in ("f32", "f64"):
+        floats = "f32, f64, f32x8..."
+        raise ComptimeError(f"{what}: résultat flottant seulement ({floats}), '{r.target}' est {t.name}", line)
     tail = str(dict(r.options).get("tail", "none" if vector else "scalar"))
     if tail not in TAILS:
-        raise ComptimeError(f"sum: tail = {tail} ({' ou '.join(TAILS)})", line)
+        raise ComptimeError(f"{what}: tail = {tail} ({' ou '.join(TAILS)})", line)
     if vector and tail == "scalar":
         raise ComptimeError(
-            f"sum: pas de reste scalaire quand le résultat est un vecteur ({t.name}) : "
-            f"déclare '{r.target}' en {t.elem} (somme complète) ou garde tail = none",
+            f"{what}: pas de reste scalaire quand le résultat est un vecteur ({t.name}) : "
+            f"déclare '{r.target}' en {t.elem} (résultat complet) ou garde tail = none",
             line,
         )
     lo, hi = _operand(r.lo, env, line), _operand(r.hi, env, line)
@@ -275,40 +282,49 @@ def reduction(r: s.Reduction, env: Env, decls: dict[str, str]) -> tuple[s.Stmt, 
         acc_type = t.name
         lanes = t.bits // (64 if t.elem == "f64" else 32) if vector else 1
         accs = [r.target] + [f"{r.target}.{k}" for k in range(1, unroll)]
+    op = "+" if what == "sum" else what
     step = lanes * unroll
     i = s.Name(r.var)
+    target = s.Name(r.target)
 
     out: list[s.Stmt] = [s.VarDecl(r.var, "u64", line, init=lo)]
-    if not t.scalar:  # a scalar result is written once, by hsum
-        out.append(s.Assign(s.Name(accs[0]), "", s.Imm(0), line))
-    out.extend(s.VarDecl(a, acc_type, line, init=s.Imm(0)) for a in (accs if t.scalar else accs[1:]))
-    body: list[s.Stmt] = [s.Assign(s.Name(a), "+", _shift(r.body, r.var, k * lanes), line) for k, a in enumerate(accs)]
+    extra = accs if t.scalar else accs[1:]  # a scalar result is written by the horizontal step
+    if what == "sum":
+        if not t.scalar:
+            out.append(s.Assign(target, "", s.Imm(0), line))
+        out.extend(s.VarDecl(a, acc_type, line, init=s.Imm(0)) for a in extra)
+    else:  # first element, in every lane
+        out.append(s.Assign(target, "", r.body, line))
+        first: s.Expr = s.Call("splat", target) if t.scalar else target
+        for k, a in enumerate(extra):  # the next ones are register copies (move elimination: no uop)
+            out.append(s.VarDecl(a, acc_type, line, init=first if k == 0 else s.Name(extra[0])))
+    body: list[s.Stmt] = [s.Assign(s.Name(a), op, _shift(r.body, r.var, k * lanes), line) for k, a in enumerate(accs)]
     body.append(s.Assign(i, "+", s.Imm(step), line))
     if tail == "none":  # hypothesis: hi - lo is a non-zero multiple of the step
-        out.append(s.Loop(tuple(body), s.Cond(i, "<", hi, line), r.expects, line, "sum"))
+        out.append(s.Loop(tuple(body), s.Cond(i, "<", hi, line), r.expects, line, what, step))
     else:
         if not isinstance(lo, s.Imm) or isinstance(hi, s.Imm):
-            raise ComptimeError("sum: avec un reste, le début doit être une constante et la fin une variable", line)
+            raise ComptimeError(f"{what}: avec un reste, le début doit être une constante et la fin une variable", line)
         last = f"{r.var}.last"
         out.append(s.VarDecl(last, "u64", line, init=s.BinOp("-", hi, s.Imm(step))))  # used only if hi >= step
-        main = s.Loop(tuple(body), s.Cond(i, "<=", s.Name(last), line), r.expects, line, "sum, principale")
+        main = s.Loop(tuple(body), s.Cond(i, "<=", s.Name(last), line), r.expects, line, f"{what}, principale", step)
         out.append(s.If(s.Cond(hi, ">=", s.Imm(lo.value + step), line), (main,), (), None, line))
-    width = 1  # combine the accumulators as a tree: log2(unroll) dependent additions
+    width = 1  # combine the accumulators as a tree: log2(unroll) dependent operations
     while width < unroll:
         out.extend(
-            s.Assign(s.Name(accs[k]), "+", s.Name(accs[k + width]), line)
+            s.Assign(s.Name(accs[k]), op, s.Name(accs[k + width]), line)
             for k in range(0, unroll, 2 * width)
             if k + width < unroll
         )
         width *= 2
     if t.scalar:
-        out.append(s.Assign(s.Name(r.target), "", s.Call("hsum", s.Name(accs[0])), line))
+        out.append(s.Assign(target, "", s.Call(f"h{what}", s.Name(accs[0])), line))
     if tail == "scalar" and step > 1:
-        rest = (s.Assign(s.Name(r.target), "+", r.body, line), s.Assign(i, "+", s.Imm(1), line))
+        rest = (s.Assign(target, op, r.body, line), s.Assign(i, "+", s.Imm(1), line))
         out.append(
             s.If(
                 s.Cond(i, "<", hi, line),
-                (s.Loop(rest, s.Cond(i, "<", hi, line), (), line, "sum, reste"),),
+                (s.Loop(rest, s.Cond(i, "<", hi, line), (), line, f"{what}, reste", 1),),
                 (),
                 None,
                 line,

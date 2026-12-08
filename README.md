@@ -79,7 +79,7 @@ les contrats de performance peuvent donc tourner en CI.
 | planification | `schedule dot8 = dot(U = 8)` : la fonction avec d'autres valeurs de ses constantes comptime de tête |
 | répétition | `comptime U = 4`, `comptime for k in 0..U { var acc#k: f32x8 = 0 }` : copié à la compilation |
 | pointeur typé | `a: ptr<f32>`, `a[i + 8]` → `[a + i*4 + 32]` |
-| réduction | `s = sum(i in 0..n, unroll = U) a[i] * b[i]` : boucle principale, `hsum`, reste générés |
+| réduction | `s = sum(i in 0..n, unroll = U) a[i] * b[i]` (ou `max`, `min`) : boucle principale, `hsum`, reste générés |
 | expression | `acc += x * [b + i*4]`, `h = (h ^ k) * 31 + (k >> 7)`, `[p + 8] += 1` ; voir « Couche haut niveau » |
 | instruction | mnémonique x86 Intel, opérandes = variables, registres, immédiats, `[base + index*k + disp]` |
 | boucle | `do { ... } while (i < n)` → `cmp` + `jcc` (non signé : `jb`) ; `while (signed i < n)` → `jl` |
@@ -123,6 +123,11 @@ fn dot(a: ptr, b: ptr, n: u64) {        // a → rdi, b → rsi, n → rdx (ABI 
 - **`hsum(v)`** : somme des voies d'un vecteur, en séquence fixe sans modifier `v` :
   f32x8 → `vextractf128`, `vaddps`, `vmovhlps`, `vaddps`, `vmovshdup`, `vaddss` (3 niveaux) ;
   f64x4 → `vextractf128`, `vaddpd`, `vunpckhpd`, `vaddsd`. Le résultat est un `f32`/`f64`.
+  `hmax(v)` et `hmin(v)` suivent la même séquence avec `vmaxps` / `vminps`.
+- **`max(a, b)`, `min(a, b)`** : voie par voie, flottants seulement (`vmaxps`, `vminss`…) ;
+  sur un entier c'est une erreur (il faudrait `cmp` + `cmov`, non généré).
+- **`splat(x)`** : un scalaire `f32`/`f64` copié dans toutes les voies (`vbroadcastss ymm, xmm`,
+  ou depuis la mémoire si `x` est en pile : le port de load diffuse).
 - **Allocation** : les paramètres typés prennent les registres System V dans l'ordre ; les
   variables typées prennent, dans l'ordre de déclaration, le premier registre caller-saved
   (rax, rcx, rdx, rsi, rdi, r8-r11, puis xmm/ymm 0-15) que la fonction ne nomme nulle part.
@@ -197,8 +202,9 @@ se choisit à part.
 schedule dot8 = dot(U = 8)            // dot avec U = 8 : une fonction de plus
 ```
 
-`cpu-lang explore` simule toutes les combinaisons et compare leur coût ; `--per` donne les
-éléments traités par itération (formule des constantes) pour comparer des déroulages différents :
+`cpu-lang explore` simule toutes les combinaisons et compare leur coût par élément. Pour une
+boucle générée (`sum`, `max`…) le nombre d'éléments par itération est connu ; sinon `--per`
+le donne (formule des constantes) pour comparer des déroulages différents :
 
 ```
 $ cpu-lang explore examples/expr.cl -f dot --set U=1,2,4,6,8,12,16 --per "8*U"
@@ -214,7 +220,7 @@ Sur Golden Cove, 6 accumulateurs suffisent : au-delà, les 3 ports de load limit
 Gracemont (`--uarch gracemont`), 4 suffisent. À coût égal, la variante qui utilise le moins
 de registres est retenue.
 
-### Réductions déclaratives : `sum`
+### Réductions déclaratives : `sum`, `max`, `min`
 
 On écrit le calcul, les boucles sont générées (même boucle principale que la version écrite
 à la main) :
@@ -256,6 +262,29 @@ if (i < n) { do { s += a[i] * b[i] ; i += 1 } while (i < n) }   // reste, en sca
   constante comptime, donc un paramètre de planification : `explore -f dot_sum --set U=1,2,4,6,8`.
 - Le code généré est testé sur la machine (assemblé, exécuté, comparé à une boucle C pour
   n = 0, 1, 7, 8, 15, 16, 17, 31, 32, 33, 1003, 2000).
+
+`max` et `min` (résultat flottant) ont la même forme avec `vmaxps` / `vminps` et `hmax` /
+`hmin`. Ils n'ont pas d'élément neutre qui soit une constante simple (−∞ demanderait un
+chargement) : ils partent du premier élément, diffusé dans toutes les voies, qui compte donc
+deux fois sans effet. Hypothèse : au moins un élément.
+
+```
+s = a[0] ; s.0 = splat(s) ; s.1 = s.0 …   // vbroadcastss, puis copies (éliminées au renommage)
+… do { s.0 = max(s.0, a[i]) … } …          // vmaxps ymm, ymm, [mem]
+s = hmax(s.0) ; … s = max(s, a[i]) …       // vmaxss pour le reste
+```
+
+Sur Golden Cove `vmaxps` a une latence de 4 sur les ports 0 et 1 : il faut 8 chaînes
+pour saturer les deux ports, et `explore` le montre :
+
+```
+$ cpu-lang explore examples/expr.cl -f peak --set U=1,4,8,10
+   U   c/itér.   élém./itér.   c/élément   goulot
+   1      4.00             8       0.500   dépendances (4.00)
+   4      4.00            32       0.125   dépendances (4.00)
+   8      4.00            64       0.062   ports (4.00)          ◀ meilleur
+  10      5.00            80       0.062   ports (5.00)
+```
 
 ## Le simulateur
 
@@ -564,7 +593,8 @@ src/cpu_lang/
 - [x] Couche haut niveau 3 : `schedule` (paramètres de planification) et `explore`
 - [x] Réductions déclaratives (`s = sum(i in 0..n, unroll = U) ...`) : la boucle est générée
 - [x] Pointeurs typés (`ptr<f32>`, `a[i]`), scalaires `f32`/`f64`, `hsum`, reste de boucle visible
-- [ ] Réductions `max`, `min`, `count(cond)` ; opérations élément par élément (`c[i] = a[i] * b[i]`)
+- [x] Réductions `max`, `min` (`hmax`, `hmin`, `splat`) ; coût par élément des boucles générées
+- [ ] Opérations élément par élément (`c[i] = a[i] * b[i]`) ; réduction `count(cond)`
 - [ ] `noalias` sur les pointeurs, `@expect` étendu (goulot, pas de spill, tient dans le L1)
 - [x] Spill visible quand les registres manquent (zone rouge, transfert store→load)
 - [x] Spill avec cadre de pile (fonctions qui appellent), choix des variables à évincer selon l'usage

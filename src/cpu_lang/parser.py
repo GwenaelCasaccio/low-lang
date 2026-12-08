@@ -14,6 +14,8 @@ from lark.tree import Meta
 
 from cpu_lang import syntax as s
 
+REDUCTIONS = ("sum", "max", "min")
+
 
 @dataclass(frozen=True)
 class _DataAttr:
@@ -126,6 +128,16 @@ class _ToSyntax(Transformer[Token, s.Module]):
     def call(self, meta: Meta, ch: list[Any]) -> s.Call:
         return s.Call(str(ch[0]), ch[1])
 
+    def call2(self, meta: Meta, ch: list[Any]) -> s.BinOp:
+        name, lhs, rhs = ch
+        if str(name) not in s.FUNCTIONS:
+            raise ParseError(
+                f"'{name}(a, b)': fonction à deux arguments inconnue ({', '.join(sorted(s.FUNCTIONS))})",
+                meta.line,
+                meta.column,
+            )
+        return s.BinOp(str(name), lhs, rhs)
+
     def param(self, meta: Meta, ch: list[Token | None]) -> s.Param:
         name, kind, pin = ch
         return s.Param(str(name), str(kind), meta.line, str(pin) if pin is not None else None)
@@ -197,10 +209,14 @@ class _ToSyntax(Transformer[Token, s.Module]):
         return str(ch[0]), _int(ch[1])
 
     def red_core(self, meta: Meta, ch: list[Any]) -> s.Reduction:
-        target, var, lo, hi, *opts, body = ch
+        target, kind, var, lo, hi, *opts, body = ch
+        if str(kind) not in REDUCTIONS:
+            raise ParseError(
+                f"réduction inconnue '{kind}' ({', '.join(REDUCTIONS)})", kind.line or meta.line, kind.column or 0
+            )
         if not isinstance(target, s.Name):
-            raise ParseError("sum: le résultat doit être une variable", meta.line, meta.column)
-        return s.Reduction(target.ident, str(var), lo, hi, tuple(opts), body, meta.line)
+            raise ParseError(f"{kind}: le résultat doit être une variable", meta.line, meta.column)
+        return s.Reduction(target.ident, str(var), lo, hi, tuple(opts), body, meta.line, kind=str(kind))
 
     def red_opt(self, meta: Meta, ch: list[Token]) -> tuple[str, int | str]:
         name, value = ch

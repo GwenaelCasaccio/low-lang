@@ -52,13 +52,26 @@ fn dot(a: ptr, b: ptr, n: u64) {
 // principale avance de 8 floats (ymm) × U accumulateurs indépendants (U, paramètre de
 // planification) ; les accumulateurs sont combinés, puis sommés entre voies (hsum) ; les
 // n mod 8U derniers éléments passent par une boucle de reste scalaire.
-//   cpu-lang explore examples/expr.cl -f dot_sum --set U=1,2,4,6,8 --per "8*U"
+//   cpu-lang explore examples/expr.cl -f dot_sum --set U=1,2,4,6,8
 @data(n = 1000)
 fn dot_sum(a: ptr<f32>, b: ptr<f32>, n: u64) {
     comptime U = 4
     var s: f32
     @expect(cycles_per_iter <= 4.0)
     s = sum(i in 0..n, unroll = U) a[i] * b[i]
+    vzeroupper
+    ret
+}
+
+// Plus grand élément : vmaxps (latence 4, ports 0 et 1) demande 8 accumulateurs ; on part
+// du premier élément diffusé dans toutes les voies (splat), puis hmax et reste en vmaxss.
+//   cpu-lang explore examples/expr.cl -f peak --set U=1,4,8,10
+@data(n = 1000)
+fn peak(a: ptr<f32>, n: u64) {
+    comptime U = 8
+    var s: f32
+    @expect(cycles_per_iter <= 4.0)
+    s = max(i in 0..n, unroll = U) a[i]
     vzeroupper
     ret
 }

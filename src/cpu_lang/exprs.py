@@ -290,7 +290,9 @@ def _no_spill(f: s.Function) -> str | None:
 # --- expressions -----------------------------------------------------------------------
 
 INT_OPS = {"+": "add", "-": "sub", "*": "imul", "&": "and", "|": "or", "^": "xor", "<<": "shl"}
-VEC_OPS = {"+": "vadd", "-": "vsub", "*": "vmul"}
+VEC_OPS = {"+": "vadd", "-": "vsub", "*": "vmul", "max": "vmax", "min": "vmin"}
+HORIZONTAL = {"hsum": "add", "hmax": "max", "hmin": "min"}  # across the lanes of a vector
+BUILTINS = (*HORIZONTAL, "splat")
 VEC_BITWISE = {"&": "vandps", "|": "vorps", "^": "vxorps"}
 
 
@@ -428,6 +430,8 @@ class Lowerer:
             case s.BinOp(op, lhs, rhs):
                 if t.cls is RegClass.VEC and t.elem is None:
                     raise self.fail(f"type d'élément inconnu pour {t.name}: déclare par ex. `var x: f32x8 in ymm0`")
+                if op in s.FUNCTIONS and t.elem not in ("f32", "f64"):
+                    raise self.fail(f"{op}(a, b): flottants seulement (f32, f64, f32x8...), l'expression est {t.name}")
                 if t.cls is RegClass.VEC and op in ("<<", ">>"):
                     raise self.fail("décalage de vecteur non pris en charge")
                 if op in ("<<", ">>") and not isinstance(rhs, s.Imm):
@@ -484,17 +488,27 @@ class Lowerer:
         return e
 
     def check_call(self, name: str, arg: s.Expr) -> None:
-        if name != "hsum":
-            raise self.fail(f"fonction intégrée inconnue '{name}' (disponible: hsum)")
+        if name not in BUILTINS:
+            raise self.fail(f"fonction intégrée inconnue '{name}' (disponible: {', '.join(BUILTINS)})")
+        splat = name == "splat"
         if not isinstance(arg, s.Name):
-            raise self.fail("hsum: l'argument doit être une variable vecteur")
+            raise self.fail(f"{name}: l'argument doit être une variable {'scalaire' if splat else 'vecteur'}")
         at = self.fn.var_type(arg.ident, self.line)
         if at is None:
             raise _LoweringError
+        t = self.type
+        if splat:
+            if not at.scalar:
+                raise self.fail(f"splat: '{arg.ident}' est {at.name}, un scalaire f32 / f64 est attendu")
+            if t.cls is not RegClass.VEC or t.scalar or t.elem != at.elem:
+                raise self.fail(f"splat({arg.ident}) est un vecteur de {at.elem}, l'expression est {t.name}")
+            if at.elem == "f64" and t.bits != 256:
+                raise self.fail("splat: f64 seulement vers f64x4 (vbroadcastsd n'a pas de forme xmm)")
+            return
         if at.cls is not RegClass.VEC or at.scalar or at.elem is None:
-            raise self.fail(f"hsum: '{arg.ident}' est {at.name}, un vecteur f32xN / f64xN est attendu")
-        if not self.type.scalar or self.type.elem != at.elem:
-            raise self.fail(f"hsum({arg.ident}) est un {at.elem} scalaire, l'expression est {self.type.name}")
+            raise self.fail(f"{name}: '{arg.ident}' est {at.name}, un vecteur f32xN / f64xN est attendu")
+        if not t.scalar or t.elem != at.elem:
+            raise self.fail(f"{name}({arg.ident}) est un {at.elem} scalaire, l'expression est {t.name}")
 
     # --- integers --------------------------------------------------------------------------
     def gen_int(self, e: s.Expr, t: RegOp) -> None:
@@ -557,31 +571,43 @@ class Lowerer:
         """Load / store: vmovss / vmovsd for a scalar (only the element is read or written)."""
         return f"vmov{self.suffix}" if self.type.scalar else f"vmovu{self.suffix}"
 
-    def hsum(self, e: s.Call, t: RegOp) -> None:
-        """Sum of the lanes of a vector into lane 0 of t; the vector itself is not modified.
+    def horizontal(self, e: s.Call, t: RegOp) -> None:
+        """Sum (max, min) of the lanes of a vector into lane 0 of t; the vector is not modified.
 
-        f32x8: vextractf128 (high half) + vaddps: 4 sums; vmovhlps + vaddps: 2; vmovshdup + vaddss: 1.
-        f64x4: vextractf128 + vaddpd: 2; vunpckhpd + vaddsd: 1."""
+        f32x8: vextractf128 (high half) + vaddps: 4 lanes; vmovhlps + vaddps: 2; vmovshdup + vaddss: 1.
+        f64x4: vextractf128 + vaddpd: 2; vunpckhpd + vaddsd: 1.  (vmaxps ... for hmax.)"""
         if not isinstance(e.arg, s.Name):
-            raise self.fail(f"hsum: '{e.arg}' est en mémoire (spill) : hsum lit un registre")
+            raise self.fail(f"{e.fn}: '{e.arg}' est en mémoire (spill) : {e.fn} lit un registre")
+        op = HORIZONTAL[e.fn]
         acc = self.reg(e.arg)
         x = RegOp(sized(acc.info.canonical, RegClass.VEC, 128))
         f64 = self.type.elem == "f64"
+        packed, single = (f"v{op}pd", f"v{op}sd") if f64 else (f"v{op}ps", f"v{op}ss")
         src = x
         if acc.info.bits == 256:
             self.emit("vextractf128", t, acc, ImmOp(1))
-            self.emit("vaddpd" if f64 else "vaddps", t, t, x)
+            self.emit(packed, t, t, x)
             src = t
         tmp = self.temp()
         if f64:
             self.emit("vunpckhpd", tmp, src, src)
-            self.emit("vaddsd", t, src, tmp)
+            self.emit(single, t, src, tmp)
         else:
             self.emit("vmovhlps", tmp, src, src)
-            self.emit("vaddps", t, src, tmp)
+            self.emit(packed, t, src, tmp)
             self.emit("vmovshdup", tmp, t)
-            self.emit("vaddss", t, t, tmp)
+            self.emit(single, t, t, tmp)
         self.release(tmp)
+
+    def splat(self, e: s.Call, t: RegOp) -> None:
+        """A scalar copied into every lane: vbroadcastss / vbroadcastsd (from a register or memory)."""
+        mnemonic = "vbroadcastsd" if self.type.elem == "f64" else "vbroadcastss"
+        if isinstance(e.arg, s.Name):
+            src = self.reg(e.arg)
+            self.emit(mnemonic, t, RegOp(sized(src.info.canonical, RegClass.VEC, 128)))
+        else:  # spilled scalar: the load port broadcasts
+            assert isinstance(e.arg, s.Mem)
+            self.emit(mnemonic, t, self.operand(e.arg))
 
     def gen_vec(self, e: s.Expr, t: RegOp) -> None:
         match e:
@@ -595,8 +621,10 @@ class Lowerer:
                 self.emit(self.mov_reg, t, self.reg(e))
             case s.Mem():
                 self.emit(self.mov_mem, t, self.operand(e))
+            case s.Call("splat"):
+                self.splat(e, t)
             case s.Call():
-                self.hsum(e, t)
+                self.horizontal(e, t)
 
     def vec_source(self, e: s.Expr, *, memory: bool, temps: list[RegOp]) -> IrOperand:
         """A register (or, as the last operand, a memory location) holding e."""

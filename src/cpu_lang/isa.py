@@ -130,6 +130,7 @@ TABLE: dict[str, Semantics] = {
     "vpxor": _sem(arity=(3,), zero_idiom=True),
     "vhaddps": _AVX3,
     **{f"v{op}{t}": _AVX3 for op in ("add", "sub", "mul") for t in ("ss", "sd")},  # upper lanes from src1
+    **{f"v{op}{t}": _AVX3 for op in ("max", "min") for t in ("ps", "pd", "ss", "sd")},
     "vmovhlps": _AVX3,
     "vunpckhps": _AVX3,
     "vunpckhpd": _AVX3,

@@ -871,6 +871,46 @@
    {"form": "VHADDPS (YMM, YMM, M256)", "operands": ["v256", "v256", "m256"], "operand_idx": [1, 2, 3], "flags_idx": [], "ports": "", "uops": 9, "slots": null, "throughput": 4.62, "latency": [{"from": 2, "to": 1, "reg": 8}, {"from": 3, "to": 1, "mem": 17, "upper_bound": ["mem", "addr"], "addr": 15}]},
    {"form": "VHADDPS (YMM, YMM, YMM)", "operands": ["v256", "v256", "v256"], "operand_idx": [1, 2, 3], "flags_idx": [], "ports": "", "uops": 7, "slots": null, "throughput": 3.16, "latency": [{"from": 2, "to": 1, "reg": 8}, {"from": 3, "to": 1, "reg": 8}]}
   ],
+  "vmaxpd": [
+   {"form": "VMAXPD (XMM, XMM, M128)", "operands": ["v128", "v128", "m128"], "operand_idx": [1, 2, 3], "flags_idx": [], "ports": "", "uops": 1, "slots": null, "throughput": 0.5, "latency": [{"from": 2, "to": 1, "reg": 3}, {"from": 3, "to": 1, "mem": 12, "upper_bound": ["mem", "addr"], "addr": 12}]},
+   {"form": "VMAXPD (XMM, XMM, XMM)", "operands": ["v128", "v128", "v128"], "operand_idx": [1, 2, 3], "flags_idx": [], "ports": "", "uops": 1, "slots": null, "throughput": 0.5, "latency": [{"from": 2, "to": 1, "reg": 3}, {"from": 3, "to": 1, "reg": 3}]},
+   {"form": "VMAXPD (YMM, YMM, M256)", "operands": ["v256", "v256", "m256"], "operand_idx": [1, 2, 3], "flags_idx": [], "ports": "", "uops": 2, "slots": null, "throughput": 1.0, "latency": [{"from": 2, "to": 1, "reg": 3}, {"from": 3, "to": 1, "mem": 13, "upper_bound": ["mem", "addr"], "addr": 12}]},
+   {"form": "VMAXPD (YMM, YMM, YMM)", "operands": ["v256", "v256", "v256"], "operand_idx": [1, 2, 3], "flags_idx": [], "ports": "", "uops": 2, "slots": null, "throughput": 1.0, "latency": [{"from": 2, "to": 1, "reg": 3}, {"from": 3, "to": 1, "reg": 3}]}
+  ],
+  "vmaxps": [
+   {"form": "VMAXPS (XMM, XMM, M128)", "operands": ["v128", "v128", "m128"], "operand_idx": [1, 2, 3], "flags_idx": [], "ports": "", "uops": 1, "slots": null, "throughput": 0.5, "latency": [{"from": 2, "to": 1, "reg": 3}, {"from": 3, "to": 1, "mem": 12, "upper_bound": ["mem", "addr"], "addr": 12}]},
+   {"form": "VMAXPS (XMM, XMM, XMM)", "operands": ["v128", "v128", "v128"], "operand_idx": [1, 2, 3], "flags_idx": [], "ports": "", "uops": 1, "slots": null, "throughput": 0.5, "latency": [{"from": 2, "to": 1, "reg": 3}, {"from": 3, "to": 1, "reg": 3}]},
+   {"form": "VMAXPS (YMM, YMM, M256)", "operands": ["v256", "v256", "m256"], "operand_idx": [1, 2, 3], "flags_idx": [], "ports": "", "uops": 2, "slots": null, "throughput": 1.0, "latency": [{"from": 2, "to": 1, "reg": 3}, {"from": 3, "to": 1, "mem": 13, "upper_bound": ["mem", "addr"], "addr": 12}]},
+   {"form": "VMAXPS (YMM, YMM, YMM)", "operands": ["v256", "v256", "v256"], "operand_idx": [1, 2, 3], "flags_idx": [], "ports": "", "uops": 2, "slots": null, "throughput": 1.0, "latency": [{"from": 2, "to": 1, "reg": 3}, {"from": 3, "to": 1, "reg": 3}]}
+  ],
+  "vmaxsd": [
+   {"form": "VMAXSD (XMM, XMM, M64)", "operands": ["v128", "v128", "m64"], "operand_idx": [1, 2, 3], "flags_idx": [], "ports": "", "uops": 1, "slots": null, "throughput": 0.5, "latency": [{"from": 2, "to": 1, "reg": 3}, {"from": 3, "to": 1, "mem": 12, "upper_bound": ["mem", "addr"], "addr": 12}]},
+   {"form": "VMAXSD (XMM, XMM, XMM)", "operands": ["v128", "v128", "v64"], "operand_idx": [1, 2, 3], "flags_idx": [], "ports": "", "uops": 1, "slots": null, "throughput": 0.5, "latency": [{"from": 2, "to": 1, "reg": 3}, {"from": 3, "to": 1, "reg": 3}]}
+  ],
+  "vmaxss": [
+   {"form": "VMAXSS (XMM, XMM, M32)", "operands": ["v128", "v128", "m32"], "operand_idx": [1, 2, 3], "flags_idx": [], "ports": "", "uops": 1, "slots": null, "throughput": 0.5, "latency": [{"from": 2, "to": 1, "reg": 3}, {"from": 3, "to": 1, "mem": 12, "upper_bound": ["mem", "addr"], "addr": 12}]},
+   {"form": "VMAXSS (XMM, XMM, XMM)", "operands": ["v128", "v128", "v32"], "operand_idx": [1, 2, 3], "flags_idx": [], "ports": "", "uops": 1, "slots": null, "throughput": 0.5, "latency": [{"from": 2, "to": 1, "reg": 3}, {"from": 3, "to": 1, "reg": 3}]}
+  ],
+  "vminpd": [
+   {"form": "VMINPD (XMM, XMM, M128)", "operands": ["v128", "v128", "m128"], "operand_idx": [1, 2, 3], "flags_idx": [], "ports": "", "uops": 1, "slots": null, "throughput": 0.5, "latency": [{"from": 2, "to": 1, "reg": 3}, {"from": 3, "to": 1, "mem": 12, "upper_bound": ["mem", "addr"], "addr": 12}]},
+   {"form": "VMINPD (XMM, XMM, XMM)", "operands": ["v128", "v128", "v128"], "operand_idx": [1, 2, 3], "flags_idx": [], "ports": "", "uops": 1, "slots": null, "throughput": 0.5, "latency": [{"from": 2, "to": 1, "reg": 3}, {"from": 3, "to": 1, "reg": 3}]},
+   {"form": "VMINPD (YMM, YMM, M256)", "operands": ["v256", "v256", "m256"], "operand_idx": [1, 2, 3], "flags_idx": [], "ports": "", "uops": 2, "slots": null, "throughput": 1.0, "latency": [{"from": 2, "to": 1, "reg": 3}, {"from": 3, "to": 1, "mem": 13, "upper_bound": ["mem", "addr"], "addr": 12}]},
+   {"form": "VMINPD (YMM, YMM, YMM)", "operands": ["v256", "v256", "v256"], "operand_idx": [1, 2, 3], "flags_idx": [], "ports": "", "uops": 2, "slots": null, "throughput": 1.0, "latency": [{"from": 2, "to": 1, "reg": 3}, {"from": 3, "to": 1, "reg": 3}]}
+  ],
+  "vminps": [
+   {"form": "VMINPS (XMM, XMM, M128)", "operands": ["v128", "v128", "m128"], "operand_idx": [1, 2, 3], "flags_idx": [], "ports": "", "uops": 1, "slots": null, "throughput": 0.5, "latency": [{"from": 2, "to": 1, "reg": 3}, {"from": 3, "to": 1, "mem": 12, "upper_bound": ["mem", "addr"], "addr": 12}]},
+   {"form": "VMINPS (XMM, XMM, XMM)", "operands": ["v128", "v128", "v128"], "operand_idx": [1, 2, 3], "flags_idx": [], "ports": "", "uops": 1, "slots": null, "throughput": 0.5, "latency": [{"from": 2, "to": 1, "reg": 3}, {"from": 3, "to": 1, "reg": 3}]},
+   {"form": "VMINPS (YMM, YMM, M256)", "operands": ["v256", "v256", "m256"], "operand_idx": [1, 2, 3], "flags_idx": [], "ports": "", "uops": 2, "slots": null, "throughput": 1.0, "latency": [{"from": 2, "to": 1, "reg": 3}, {"from": 3, "to": 1, "mem": 13, "upper_bound": ["mem", "addr"], "addr": 12}]},
+   {"form": "VMINPS (YMM, YMM, YMM)", "operands": ["v256", "v256", "v256"], "operand_idx": [1, 2, 3], "flags_idx": [], "ports": "", "uops": 2, "slots": null, "throughput": 1.0, "latency": [{"from": 2, "to": 1, "reg": 3}, {"from": 3, "to": 1, "reg": 3}]}
+  ],
+  "vminsd": [
+   {"form": "VMINSD (XMM, XMM, M64)", "operands": ["v128", "v128", "m64"], "operand_idx": [1, 2, 3], "flags_idx": [], "ports": "", "uops": 1, "slots": null, "throughput": 0.5, "latency": [{"from": 2, "to": 1, "reg": 3}, {"from": 3, "to": 1, "mem": 12, "upper_bound": ["mem", "addr"], "addr": 12}]},
+   {"form": "VMINSD (XMM, XMM, XMM)", "operands": ["v128", "v128", "v64"], "operand_idx": [1, 2, 3], "flags_idx": [], "ports": "", "uops": 1, "slots": null, "throughput": 0.5, "latency": [{"from": 2, "to": 1, "reg": 3}, {"from": 3, "to": 1, "reg": 3}]}
+  ],
+  "vminss": [
+   {"form": "VMINSS (XMM, XMM, M32)", "operands": ["v128", "v128", "m32"], "operand_idx": [1, 2, 3], "flags_idx": [], "ports": "", "uops": 1, "slots": null, "throughput": 0.5, "latency": [{"from": 2, "to": 1, "reg": 3}, {"from": 3, "to": 1, "mem": 12, "upper_bound": ["mem", "addr"], "addr": 12}]},
+   {"form": "VMINSS (XMM, XMM, XMM)", "operands": ["v128", "v128", "v32"], "operand_idx": [1, 2, 3], "flags_idx": [], "ports": "", "uops": 1, "slots": null, "throughput": 0.5, "latency": [{"from": 2, "to": 1, "reg": 3}, {"from": 3, "to": 1, "reg": 3}]}
+  ],
   "vmovapd": [
    {"form": "VMOVAPD (M128, XMM)", "operands": ["m128", "v128"], "operand_idx": [1, 2], "flags_idx": [], "ports": "", "uops": 1, "slots": null, "throughput": 0.5, "latency": [{"from": 1, "to": 1, "addr": 11, "upper_bound": ["addr"]}, {"from": 2, "to": 1, "reg": 7, "upper_bound": ["cycles"]}]},
    {"form": "VMOVAPD (M256, YMM)", "operands": ["m256", "v256"], "operand_idx": [1, 2], "flags_idx": [], "ports": "", "uops": 2, "slots": null, "throughput": 1.0, "latency": [{"from": 1, "to": 1, "addr": 11, "upper_bound": ["addr"]}, {"from": 2, "to": 1, "reg": 7, "upper_bound": ["cycles"]}]},

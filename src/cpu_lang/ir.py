@@ -78,6 +78,7 @@ class IrLoop:
     expects: tuple[Expect, ...]
     line: int
     role: str = ""  # generated loops: "principale", "reste"
+    elements: int = 0  # generated loops: elements per iteration (0: unknown)
 
     @property
     def title(self) -> str:

@@ -381,7 +381,7 @@ def _lower_loop(fn: _Fn, loop: s.Loop) -> IrLoop:
     branch = IrInstr(jcc, (LabelOp(label),), c.line, f"{jcc} <début de boucle>", BranchInfo(None, True))
     fn.track(branch)
     body.append(branch)
-    return IrLoop(label, body, loop.expects, loop.line, loop.role)
+    return IrLoop(label, body, loop.expects, loop.line, loop.role, loop.elements)
 
 
 def _with_frame(body: list[IrNode], size: int, line: int) -> list[IrNode]:
