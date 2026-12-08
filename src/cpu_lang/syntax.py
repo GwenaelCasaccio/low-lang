@@ -198,7 +198,25 @@ class ComptimeLet:
     line: int
 
 
-type Stmt = VarDecl | Instr | Assign | Label | Loop | If | ComptimeFor | ComptimeLet
+@dataclass(frozen=True)
+class Reduction:
+    """`s = sum(i in 0..n, unroll = 4) expr`: the loop is generated (comptime.py)."""
+
+    target: str
+    var: str
+    lo: Operand
+    hi: Operand
+    options: tuple[tuple[str, int | str], ...]
+    body: Expr
+    line: int
+    expects: tuple[Expect, ...] = ()
+
+    def __str__(self) -> str:
+        opts = "".join(f", {k} = {v}" for k, v in self.options)
+        return f"{self.target} = sum({self.var} in {self.lo}..{self.hi}{opts}) {self.body}"
+
+
+type Stmt = VarDecl | Instr | Assign | Label | Loop | If | ComptimeFor | ComptimeLet | Reduction
 
 
 @dataclass(frozen=True)

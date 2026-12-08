@@ -22,6 +22,7 @@ inline_instr: NAME [operand ("," operand)*]
 
 ?stmt: var_decl
      | instr
+     | red_core -> reduction
      | assign
      | branch_attr instr -> profiled_instr   // @branch(taken = 10%) before a free jcc
      | label
@@ -64,6 +65,12 @@ instr: NAME [operand ("," operand)*] _NL
 
 // do-while: the body runs at least once, the test is at the bottom (cmp + jcc).
 loop: expect* "do" block "while" "(" cond ")" _NL
+    | expect+ red_core                 -> expected_reduction
+
+// Declarative reduction: the loop is generated (see comptime.py).
+//   s = sum(i in 0..n, unroll = 4) [a + i*4] * [b + i*4]
+red_core: lvalue "=" "sum" "(" NAME "in" operand ".." operand ("," red_opt)* ")" expr _NL
+red_opt: NAME "=" (INT | NAME)
 expect: "@expect" "(" NAME CMPOP NUMBER ")" _NL
 
 // if (cond) { ... } else { ... }  ->  cmp + jcc (inverse) + jmp

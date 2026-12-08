@@ -78,6 +78,7 @@ les contrats de performance peuvent donc tourner en CI.
 | variable typée | `var acc: f32x8 = 0` (registre choisi par l'allocateur), `var i: i64 in rcx` (type + registre) ; paramètres `fn f(p: ptr, n: i64)` |
 | planification | `schedule dot8 = dot(U = 8)` : la fonction avec d'autres valeurs de ses constantes comptime de tête |
 | répétition | `comptime U = 4`, `comptime for k in 0..U { var acc#k: f32x8 = 0 }` : copié à la compilation |
+| réduction | `s = sum(i in 0..n, unroll = U) [a + i*4] * [b + i*4]` : la boucle est générée |
 | expression | `acc += x * [b + i*4]`, `h = (h ^ k) * 31 + (k >> 7)`, `[p + 8] += 1` ; voir « Couche haut niveau » |
 | instruction | mnémonique x86 Intel, opérandes = variables, registres, immédiats, `[base + index*k + disp]` |
 | boucle | `do { ... } while (i < n)` → `cmp` + `jcc` (non signé : `jb`) ; `while (signed i < n)` → `jl` |
@@ -202,9 +203,29 @@ Sur Golden Cove, 6 accumulateurs suffisent : au-delà, les 3 ports de load limit
 Gracemont (`--uarch gracemont`), 4 suffisent. À coût égal, la variante qui utilise le moins
 de registres est retenue.
 
-Ce n'est pas encore une séparation complète à la Halide (où l'on écrit `sum(i) a[i] * b[i]`
-et la planification génère les boucles) : ici la fonction décrit déjà ses boucles, et la
-planification choisit ses paramètres.
+### Réductions déclaratives : `sum`
+
+On écrit le calcul, la boucle est générée (même code que la version écrite à la main) :
+
+```
+fn dot_sum(a: ptr, b: ptr, n: u64) {
+    comptime U = 4
+    var s: f32x8
+    @expect(cycles_per_iter <= 4.0)
+    s = sum(i in 0..n, unroll = U) [a + i*4] * [b + i*4]
+}
+```
+
+- `i` compte les éléments ; le type du résultat donne le nombre d'éléments par pas (`f32x8` :
+  8, `f64x4` : 4, `u64` : 1) ; `i` avance de `éléments × unroll` par itération.
+- `unroll` = nombre d'accumulateurs indépendants (`s`, `s.1`, … `s.(U-1)`) : chacun est une
+  chaîne de dépendance séparée, accumulateur k lisant l'adresse décalée de `k × éléments`.
+- Après la boucle, les accumulateurs sont combinés en arbre (log2 U additions dépendantes).
+- Un `@expect` placé avant s'attache à la boucle générée ; `unroll` peut être une constante
+  comptime, donc un paramètre de planification : `explore -f dot_sum --set U=1,2,4,6,8`.
+- Hypothèses visibles : `n` est un multiple de `éléments × unroll` et vaut au moins un pas
+  (boucle do-while, pas de reste) ; la somme d'un vecteur reste par voie (pas de réduction
+  horizontale).
 
 ## Le simulateur
 
@@ -454,7 +475,7 @@ src/cpu_lang/
   bench.py       harness.c                 # mesure PMU sur le CPU réel
   exprs.py                                 # types, allocation, traduction des expressions
   calls.py                                 # registres écrits par un appel, valeurs écrasées
-  comptime.py                              # constantes, répétitions, planifications (schedule)
+  comptime.py                              # constantes, répétitions, planifications (schedule), réductions sum
   explore.py                               # comparaison de planifications
   report.py      cli.py                    # rendu terminal (Rich), CLI (Typer)
   tui.py                                   # vue interactive (Textual)
@@ -483,6 +504,6 @@ src/cpu_lang/
 - [x] Couche haut niveau 1 : types, allocation visible, expressions
 - [x] Couche haut niveau 2 : `comptime for` (déroulage généré)
 - [x] Couche haut niveau 3 : `schedule` (paramètres de planification) et `explore`
-- [ ] Réductions déclaratives (`sum(i) a[i] * b[i]`) dont la planification génère les boucles
+- [x] Réductions déclaratives (`s = sum(i in 0..n, unroll = U) ...`) : la boucle est générée
 - [x] Spill visible quand les registres manquent (zone rouge, transfert store→load)
 - [x] Spill avec cadre de pile (fonctions qui appellent), choix des variables à évincer selon l'usage

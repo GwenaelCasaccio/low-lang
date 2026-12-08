@@ -47,6 +47,19 @@ fn dot(a: ptr, b: ptr, n: u64) {
     ret
 }
 
+// Le même produit scalaire, déclaratif : on écrit le calcul, la boucle est générée.
+// i compte les éléments, le type de s (f32x8) donne 8 éléments par pas, unroll le nombre
+// d'accumulateurs indépendants (U, paramètre de planification) ; s reçoit 8 sommes partielles.
+//   cpu-lang explore examples/expr.cl -f dot_sum --set U=1,2,4,6,8 --per "8*U"
+fn dot_sum(a: ptr, b: ptr, n: u64) {
+    comptime U = 4
+    var s: f32x8
+    @expect(cycles_per_iter <= 4.0)
+    s = sum(i in 0..n, unroll = U) [a + i*4] * [b + i*4]
+    vzeroupper
+    ret
+}
+
 // Le même calcul avec 8 accumulateurs : la latence des FMA est masquée, les 3 ports
 // de load limitent (comme dot_8acc). Une ligne suffit : U est un paramètre de dot.
 //   cpu-lang explore examples/expr.cl -f dot --set U=1,2,4,8,12 --per "8*U"

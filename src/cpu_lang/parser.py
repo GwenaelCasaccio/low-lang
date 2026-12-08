@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 from dataclasses import dataclass
 from functools import cache
 from importlib.resources import files
@@ -179,6 +180,24 @@ class _ToSyntax(Transformer[Token, s.Module]):
 
     def sched_arg(self, meta: Meta, ch: list[Token]) -> tuple[str, int]:
         return str(ch[0]), _int(ch[1])
+
+    def red_core(self, meta: Meta, ch: list[Any]) -> s.Reduction:
+        target, var, lo, hi, *opts, body = ch
+        if not isinstance(target, s.Name):
+            raise ParseError("sum: le résultat doit être une variable", meta.line, meta.column)
+        return s.Reduction(target.ident, str(var), lo, hi, tuple(opts), body, meta.line)
+
+    def red_opt(self, meta: Meta, ch: list[Token]) -> tuple[str, int | str]:
+        name, value = ch
+        return str(name), _int(value) if value.type == "INT" else str(value)
+
+    def reduction(self, meta: Meta, ch: list[s.Reduction]) -> s.Reduction:
+        return ch[0]
+
+    def expected_reduction(self, meta: Meta, ch: list[Any]) -> s.Reduction:
+        *expects, red = ch
+        assert isinstance(red, s.Reduction)
+        return dataclasses.replace(red, expects=tuple(expects))
 
     def comptime_for(self, meta: Meta, ch: list[Any]) -> s.ComptimeFor:
         var, lo, hi, body = ch
