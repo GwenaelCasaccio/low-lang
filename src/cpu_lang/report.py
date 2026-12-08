@@ -38,7 +38,7 @@ def _summary(r: LoopReport) -> Table:
         cpi.append(f"  limité par la bande passante mémoire (pipeline seul: {sim.cycles_per_iter:.2f})", style="")
     t.add_row("cycles / itération", cpi)
     t.add_row("IPC", f"{n_instrs / r.cycles_per_iter if r.cycles_per_iter else 0:.2f}  ({n_instrs} instructions)")
-    t.add_row("uops / itération", f"{r.fused_uops} fusionnés (renommage) · {r.unfused_uops} exécutés (ports)")
+    t.add_row("uops / itération", f"{r.fused_uops:.3g} fusionnés (renommage) · {r.unfused_uops:.3g} exécutés (ports)")
     worst = r.bottleneck
     for b in r.bounds:
         mark = Text(" ◀ goulot", style="bold red") if b is worst and b.cycles > 0 else Text("")
@@ -139,6 +139,39 @@ def _timeline(r: LoopReport, iterations: int, max_width: int) -> Table:
     return t
 
 
+def _branch_section(r: LoopReport) -> list[Table | Text]:
+    t = Table(
+        box=box.SIMPLE_HEAD,
+        padding=(0, 1),
+        title=f"branchements (prédicteur {r.predictor})",
+        title_style="bold",
+    )
+    t.add_column("ligne", justify="right", style="dim")
+    t.add_column("branchement")
+    t.add_column("issues", style="dim")
+    t.add_column("condition vraie", justify="right")
+    t.add_column("mal prédit", justify="right")
+    t.add_column("coût c/itér.", justify="right")
+    cost = r.uarch.mispredict_penalty + 2
+    for b in r.branches:
+        rate = b.mispredict_rate
+        style = "green" if rate < 0.02 else ("yellow" if rate < 0.10 else "bold red")
+        t.add_row(
+            str(b.line),
+            Text(b.text),
+            b.source,
+            f"{b.condition_true:.0%}",
+            Text(f"{rate:.1%}", style=style),
+            Text(f"{b.mispredicts_per_iter * cost:.2f}", style=style),
+        )
+    note = Text(
+        f"Une mauvaise prédiction bloque le renommage jusqu'à la résolution du branchement, "
+        f"puis ~{r.uarch.mispredict_penalty} cycles de redirection (approximation).",
+        style="dim italic",
+    )
+    return [t, note]
+
+
 def _memory_section(r: LoopReport) -> list[Table | Text]:
     prof = r.memory
     assert prof is not None
@@ -221,6 +254,8 @@ def print_loop(console: Console, r: LoopReport, *, timeline_iters: int = 2, mca:
     hypotheses = HYPOTHESES
     if r.memory is not None:
         hypotheses = hypotheses.replace("loads toujours en L1", "caches simulés (LRU, prefetch simplifié)")
+    if r.branches:
+        hypotheses = hypotheses.replace("branchements toujours prédits", f"prédicteur {r.predictor}")
     title = Text.assemble(
         (r.function, "bold"),
         f" · boucle ligne {r.loop.line} · ",
@@ -232,6 +267,8 @@ def print_loop(console: Console, r: LoopReport, *, timeline_iters: int = 2, mca:
         chain = " → ".join(f"{r.body[i].text} (l.{r.body[i].line})" for i in r.chain)
         parts.append(Text.assemble(("chaîne critique: ", "bold magenta"), chain))
     parts.extend(Text.assemble(("→ ", "bold yellow"), h) for h in r.hints)
+    if r.branches:
+        parts.extend(_branch_section(r))
     if r.memory is not None:
         parts.extend(_memory_section(r))
     if mca is not None:

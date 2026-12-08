@@ -1,24 +1,47 @@
-"""Concrete interpreter for address generation.
+"""Concrete interpreter: control flow, addresses and branch outcomes of a loop.
 
 Executes the integer part of a function (prologue + loop) with concrete
-parameter values to produce the exact trace of memory accesses. Vector values
-are not computed: they never feed an address in the loops cpu-lang targets.
-A load into a general-purpose register makes later addresses data-dependent
-(pointer chasing): the trace is then refused rather than guessed.
+parameter values:
+  - addresses of every memory access (for the cache simulation),
+  - the path taken in each iteration and the outcome of each conditional jump
+    (for the branch predictor and the pipeline).
+
+Values loaded from memory are known when the buffer contents are described
+(`@data(a = uniform(0, 255))`), unknown otherwise. Unknown values propagate;
+the interpreter only gives up when an address, or a branch without a declared
+profile (`@branch(...)`), depends on one. Vector values are not computed.
 """
 
 from __future__ import annotations
 
-from collections.abc import Iterator
-from dataclasses import dataclass
+import random
+from collections.abc import Callable, Iterator
+from dataclasses import dataclass, field
 
 from cpu_lang import isa
-from cpu_lang.ir import ImmOp, IrFunction, IrInstr, IrLoop, MemOp, RegOp
+from cpu_lang.ir import ImmOp, IrFunction, IrInstr, IrLoop, LabelOp, MemOp, RegOp
 from cpu_lang.registers import RegClass, reg_info
+from cpu_lang.syntax import BranchProfile, Distribution
 
 MASK = (1 << 64) - 1
 BUFFER_BASE = 0x1000_0000
 BUFFER_STRIDE = 0x1_0000_0000  # 4 GiB apart: buffers never overlap or alias in the caches by accident
+
+_CONDITIONS: dict[str, Callable[[int, int, int, int], bool]] = {
+    "b": lambda ua, ub, sa, sb: ua < ub, "nae": lambda ua, ub, sa, sb: ua < ub, "c": lambda ua, ub, sa, sb: ua < ub,
+    "ae": lambda ua, ub, sa, sb: ua >= ub, "nb": lambda ua, ub, sa, sb: ua >= ub,
+    "nc": lambda ua, ub, sa, sb: ua >= ub,
+    "a": lambda ua, ub, sa, sb: ua > ub, "nbe": lambda ua, ub, sa, sb: ua > ub,
+    "be": lambda ua, ub, sa, sb: ua <= ub, "na": lambda ua, ub, sa, sb: ua <= ub,
+    "e": lambda ua, ub, sa, sb: ua == ub, "z": lambda ua, ub, sa, sb: ua == ub,
+    "ne": lambda ua, ub, sa, sb: ua != ub, "nz": lambda ua, ub, sa, sb: ua != ub,
+    "l": lambda ua, ub, sa, sb: sa < sb, "nge": lambda ua, ub, sa, sb: sa < sb,
+    "ge": lambda ua, ub, sa, sb: sa >= sb, "nl": lambda ua, ub, sa, sb: sa >= sb,
+    "g": lambda ua, ub, sa, sb: sa > sb, "nle": lambda ua, ub, sa, sb: sa > sb,
+    "le": lambda ua, ub, sa, sb: sa <= sb, "ng": lambda ua, ub, sa, sb: sa <= sb,
+    "s": lambda ua, ub, sa, sb: _signed((ua - ub) & MASK) < 0,
+    "ns": lambda ua, ub, sa, sb: _signed((ua - ub) & MASK) >= 0,
+}  # fmt: skip
 
 
 class InterpError(Exception):
@@ -38,66 +61,117 @@ def _signed(v: int) -> int:
     return v - (1 << 64) if v & (1 << 63) else v
 
 
+def _mix(x: int) -> int:
+    """splitmix64: a cheap deterministic hash, for random-looking buffer contents."""
+    x = (x + 0x9E3779B97F4A7C15) & MASK
+    x = ((x ^ (x >> 30)) * 0xBF58476D1CE4E5B9) & MASK
+    x = ((x ^ (x >> 27)) * 0x94D049BB133111EB) & MASK
+    return x ^ (x >> 31)
+
+
+@dataclass(frozen=True)
+class Buffer:
+    name: str
+    base: int
+    contents: Distribution | None
+    length: int  # elements, for sorted()
+
+    def value(self, address: int, size: int) -> int | None:
+        if self.contents is None:
+            return None
+        k = (address - self.base) // max(size, 1)
+        kind, args = self.contents.kind, self.contents.args
+        if kind == "uniform":
+            lo, hi = args
+            v = lo + _mix(k ^ (self.base >> 32)) % (hi - lo + 1)
+        elif kind == "sorted":
+            lo, hi = args
+            v = lo + (hi - lo + 1) * min(max(k, 0), self.length - 1) // max(self.length, 1)
+        elif kind == "const":
+            v = args[0]
+        else:  # ramp
+            v = args[0] + args[1] * k
+        return v & ((1 << (8 * size)) - 1)
+
+
 class _Machine:
-    def __init__(self) -> None:
+    def __init__(self, buffers: list[Buffer]) -> None:
         self.regs: dict[str, int] = {}
         self.unknown: set[str] = set()
-        self.flags: tuple[str, int, int] = ("res", 1, 0)
+        self.flags: tuple[str, int, int] | None = ("res", 1, 0)  # None: depends on an unknown value
+        self.buffers = buffers
 
-    def read(self, op: RegOp | ImmOp | MemOp) -> int:
+    # --- values -----------------------------------------------------------
+    def known(self, op: RegOp | ImmOp | MemOp | LabelOp) -> bool:
+        return not (isinstance(op, RegOp) and op.info.canonical in self.unknown)
+
+    def read(self, op: RegOp | ImmOp | MemOp | LabelOp) -> int:
         if isinstance(op, ImmOp):
             return op.value & MASK
         if isinstance(op, RegOp):
             canonical = op.info.canonical
             if canonical in self.unknown:
-                raise InterpError(f"{canonical} dépend d'une valeur chargée en mémoire (pointer chasing)")
+                raise InterpError(f"{canonical} dépend d'une valeur mémoire inconnue")
             value = self.regs.get(canonical, 0)
             return value & ((1 << op.info.bits) - 1) if op.info.bits < 64 else value
-        raise InterpError("valeur mémoire inconnue")
+        raise InterpError("opérande non lisible")
 
     def address(self, mem: MemOp) -> int:
         addr = mem.disp
         for name, scale in ((mem.base, 1), (mem.index, mem.scale)):
             if name is not None:
-                addr += self.read(RegOp(name)) * scale
+                reg = RegOp(name)
+                if not self.known(reg):
+                    raise InterpError(
+                        f"l'adresse dépend de {reg.info.canonical}, chargé en mémoire (pointer chasing): "
+                        "décris le contenu du tableau dans @data"
+                    )
+                addr += self.read(reg) * scale
         return addr & MASK
 
-    def write(self, op: RegOp, value: int) -> None:
-        self.unknown.discard(op.info.canonical)
-        self.regs[op.info.canonical] = value & MASK
+    def load(self, address: int, size: int) -> int | None:
+        for b in self.buffers:
+            if b.base <= address < b.base + BUFFER_STRIDE:
+                return b.value(address, size)
+        return None
 
-    def cond(self, mnemonic: str) -> bool:
+    def write(self, op: RegOp, value: int | None) -> None:
+        canonical = op.info.canonical
+        if value is None:
+            self.unknown.add(canonical)
+            return
+        if op.info.merges:  # 8/16-bit write keeps the upper bits
+            if canonical in self.unknown:
+                self.unknown.add(canonical)
+                return
+            mask = (1 << op.info.bits) - 1
+            value = (self.regs.get(canonical, 0) & ~mask) | (value & mask)
+        self.unknown.discard(canonical)
+        self.regs[canonical] = value & MASK
+
+    def cond(self, mnemonic: str) -> bool | None:
+        """Condition of a jcc/setcc/cmovcc; None if the flags depend on an unknown value."""
+        if self.flags is None:
+            return None
+        cc = mnemonic.removeprefix("cmov").removeprefix("set").removeprefix("j")
+        if cc not in _CONDITIONS:
+            raise InterpError(f"condition '{cc}' non supportée par l'interpréteur")
         kind, a, b = self.flags
-        if kind == "res":  # flags of an arithmetic result
-            res = a
-            a, b = res, 0
-        ua, ub, sa, sb = a & MASK, b & MASK, _signed(a & MASK), _signed(b & MASK)
-        table = {
-            "jb": ua < ub, "jnae": ua < ub, "jc": ua < ub,
-            "jae": ua >= ub, "jnb": ua >= ub, "jnc": ua >= ub,
-            "ja": ua > ub, "jnbe": ua > ub,
-            "jbe": ua <= ub, "jna": ua <= ub,
-            "je": ua == ub, "jz": ua == ub,
-            "jne": ua != ub, "jnz": ua != ub,
-            "jl": sa < sb, "jnge": sa < sb,
-            "jge": sa >= sb, "jnl": sa >= sb,
-            "jg": sa > sb, "jnle": sa > sb,
-            "jle": sa <= sb, "jng": sa <= sb,
-            "js": sa < 0 if kind == "res" else _signed((ua - ub) & MASK) < 0,
-            "jns": sa >= 0 if kind == "res" else _signed((ua - ub) & MASK) >= 0,
-        }  # fmt: skip
-        if mnemonic not in table:
-            raise InterpError(f"saut conditionnel '{mnemonic}' non supporté par l'interpréteur")
-        return table[mnemonic]
+        if kind == "res":  # flags of an arithmetic result: compare it with 0
+            b = 0
+        ua, ub = a & MASK, b & MASK
+        return bool(_CONDITIONS[cc](ua, ub, _signed(ua), _signed(ub)))
 
+    # --- execution ----------------------------------------------------------
     def execute(self, instr: IrInstr) -> None:
         m, ops = instr.mnemonic, instr.operands
         sem = isa.semantics(m)
-        dest = ops[0] if ops else None
-        if m in isa.JCC or m in {"ret", "nop", "vzeroupper"}:
+        if m in isa.JCC or m in {"ret", "nop", "vzeroupper", "jmp"}:
             return
-        if m in {"cmp", "test"} and any(isinstance(o, MemOp) for o in ops):
-            raise InterpError(f"{m} avec un opérande mémoire: condition de boucle non simulable")
+        if m in {"cmp", "test"}:
+            self._compare(instr)
+            return
+        dest = ops[0] if ops else None
         if not isinstance(dest, RegOp) or dest.info.cls is not RegClass.GPR:
             return  # vector results and stores do not feed addresses
         regs = [o for o in ops if isinstance(o, RegOp)]
@@ -105,23 +179,68 @@ class _Machine:
             self.write(dest, 0)
             self.flags = ("res", 0, 0)
             return
-        if m == "cmp":
-            self.flags = ("cmp", self.read(dest), self.read(ops[1]))  # type: ignore[arg-type]
-            return
-        if m == "test":
-            self.flags = ("res", self.read(dest) & self.read(ops[1]), 0)  # type: ignore[arg-type]
-            return
         if m == "lea":
             mem = ops[1]
             assert isinstance(mem, MemOp)
             self.write(dest, self.address(mem))
             return
-        if any(isinstance(o, MemOp) for o in ops[1:]) and sem.dest_written:
-            self.unknown.add(dest.info.canonical)  # loaded value: unknown
+        if m.startswith("set"):
+            c = self.cond(m)
+            self.write(dest, None if c is None else int(c))
             return
-        src = self.read(ops[1]) if len(ops) > 1 else 0  # type: ignore[arg-type]
-        cur = self.read(dest) if sem.dest_read else 0
-        ops_table = {
+        if m.startswith("cmov"):
+            c = self.cond(m)
+            if c is None or not self.known(ops[1]) or not self.known(dest):
+                self.write(dest, None)
+            elif c:
+                self.write(dest, self.read(ops[1]))
+            return
+        src_op = ops[1] if len(ops) > 1 else None
+        if isinstance(src_op, MemOp):
+            loaded = self.load(self.address(src_op), _access_size(instr, src_op))
+            if m in {"mov", "movzx"}:
+                self.write(dest, loaded)
+                return
+            src: int | None = loaded
+        elif src_op is not None:
+            src = self.read(src_op) if self.known(src_op) else None
+        else:
+            src = 0
+        cur = (self.read(dest) if self.known(dest) else None) if sem.dest_read else 0
+        if src is None or cur is None:
+            self.write(dest, None)
+            if sem.writes_flags:
+                self.flags = None
+            return
+        value = self._alu(m, cur, src)
+        if value is None:
+            self.write(dest, None)
+            if sem.writes_flags:
+                self.flags = None
+            return
+        self.write(dest, value)
+        if sem.writes_flags:
+            self.flags = ("res", value & MASK, 0)
+
+    def _compare(self, instr: IrInstr) -> None:
+        a_op, b_op = instr.operands
+        values: list[int | None] = []
+        for op in (a_op, b_op):
+            if isinstance(op, MemOp):
+                values.append(self.load(self.address(op), _access_size(instr, op)))
+            else:
+                values.append(self.read(op) if self.known(op) else None)
+        a, b = values
+        if a is None or b is None:
+            self.flags = None
+        elif instr.mnemonic == "cmp":
+            self.flags = ("cmp", a, b)
+        else:
+            self.flags = ("res", a & b, 0)
+
+    @staticmethod
+    def _alu(m: str, cur: int, src: int) -> int | None:
+        table = {
             "mov": lambda: src, "movzx": lambda: src, "movsx": lambda: src, "movsxd": lambda: _signed(src),
             "add": lambda: cur + src, "sub": lambda: cur - src, "and": lambda: cur & src,
             "or": lambda: cur | src, "xor": lambda: cur ^ src, "imul": lambda: cur * src,
@@ -129,93 +248,190 @@ class _Machine:
             "sar": lambda: _signed(cur) >> (src & 63), "inc": lambda: cur + 1, "dec": lambda: cur - 1,
             "neg": lambda: -cur, "not": lambda: ~cur,
         }  # fmt: skip
-        if m not in ops_table:
-            self.unknown.add(dest.info.canonical)
-            return
-        value = ops_table[m]() & MASK
-        self.write(dest, value)
-        if sem.writes_flags:
-            self.flags = ("res", value, 0)
+        f = table.get(m)
+        return None if f is None else f() & MASK
 
 
 def _access_size(instr: IrInstr, mem: MemOp) -> int:
     sizes = {"byte": 1, "word": 2, "dword": 4, "qword": 8, "xmmword": 16, "ymmword": 32, "zmmword": 64}
     if mem.size:
         return sizes[mem.size]
-    widths = [o.info.bits for o in instr.operands if isinstance(o, RegOp)]
     if instr.mnemonic.startswith("vbroadcastss"):
         return 4
     if instr.mnemonic.startswith("vbroadcastsd"):
         return 8
+    widths = [o.info.bits for o in instr.operands if isinstance(o, RegOp)]
     return max(widths) // 8 if widths else 8
 
 
-def initial_registers(fn: IrFunction, data: dict[str, int]) -> dict[str, int]:
-    """Parameter values: buffers for parameters used as addresses, given values for the others."""
-    regs: dict[str, int] = {}
-    address_regs = {
+def _address_params(fn: IrFunction) -> set[str]:
+    return {
         r
         for n in fn.body
-        for i in (n.instrs() if isinstance(n, IrLoop) else [n])
+        for i in (n.instrs() if isinstance(n, IrLoop) else [n] if isinstance(n, IrInstr) else [])
         for o in i.operands
         if isinstance(o, MemOp) and i.mnemonic != "lea"
         for r in o.address_regs
     }
-    k = 0
+
+
+def setup(fn: IrFunction, data: dict[str, int]) -> tuple[dict[str, int], list[Buffer]]:
+    """Initial registers: buffers for parameters used as addresses, given values for the others."""
+    regs: dict[str, int] = {}
+    buffers: list[Buffer] = []
+    address_regs = _address_params(fn)
+    length = max(data.values(), default=1 << 16)
     for name, reg in fn.params.items():
         info = reg_info(reg)
         assert info is not None
         if name in data:
             regs[info.canonical] = data[name] & MASK
-        elif info.canonical in address_regs:
-            regs[info.canonical] = BUFFER_BASE + k * BUFFER_STRIDE
-            k += 1
-    return regs
+        elif info.canonical in address_regs or name in fn.contents:
+            base = BUFFER_BASE + len(buffers) * BUFFER_STRIDE
+            buffers.append(Buffer(name, base, fn.contents.get(name), length))
+            regs[info.canonical] = base
+    return regs, buffers
+
+
+def initial_registers(fn: IrFunction, data: dict[str, int]) -> dict[str, int]:
+    return setup(fn, data)[0]
 
 
 def _start(fn: IrFunction, loop: IrLoop, data: dict[str, int]) -> _Machine:
-    machine = _Machine()
-    machine.regs.update(initial_registers(fn, data))
+    regs, buffers = setup(fn, data)
+    machine = _Machine(buffers)
+    machine.regs.update(regs)
     for node in fn.body:
         if node is loop:
             break
         if isinstance(node, IrInstr):
             machine.execute(node)
-        else:
+        elif isinstance(node, IrLoop):
             raise InterpError("une autre boucle précède la boucle simulée")
     return machine
 
 
-def _iteration(machine: _Machine, instrs: list[IrInstr], it: int) -> tuple[list[Access], bool]:
-    """Run one iteration; returns its accesses and whether the loop continues."""
-    out: list[Access] = []
-    for idx, instr in enumerate(instrs):
-        for pos, op in enumerate(instr.operands):
-            if isinstance(op, MemOp) and instr.mnemonic != "lea":
-                sem = isa.semantics(instr.mnemonic)
-                addr, size = machine.address(op), _access_size(instr, op)
-                is_store = pos == 0 and sem.dest_written
-                if not is_store or sem.dest_read:  # read-modify-write: load first
-                    out.append(Access(it, idx, addr, size, False))
-                if is_store:
-                    out.append(Access(it, idx, addr, size, True))
+# --- execution of the loop -------------------------------------------------------
+
+
+@dataclass
+class Execution:
+    iterations: int
+    truncated: bool
+    paths: list[tuple[int, ...]] = field(default_factory=list)  # per iteration: executed instruction indices
+    branches: list[tuple[int, int, bool]] = field(default_factory=list)  # (iteration, idx, taken)
+    accesses: list[tuple[int, int, int, int, bool]] = field(default_factory=list)  # (it, idx, addr, size, store)
+
+
+class _ProfileDraw:
+    """Deterministic draws for branches with a declared profile."""
+
+    def __init__(self, seed: int) -> None:
+        self.seed = seed
+        self.rngs: dict[int, random.Random] = {}
+        self.counts: dict[int, int] = {}
+
+    def condition(self, idx: int, profile: BranchProfile) -> bool:
+        if profile.pattern:
+            k = self.counts.get(idx, 0)
+            self.counts[idx] = k + 1
+            return profile.pattern[k % len(profile.pattern)] == "T"
+        rng = self.rngs.setdefault(idx, random.Random(self.seed * 1_000_003 + idx))
+        return rng.random() < (profile.taken or 0.0)
+
+
+def execute(
+    fn: IrFunction,
+    loop: IrLoop,
+    data: dict[str, int],
+    max_iterations: int,
+    *,
+    free_running: bool = False,
+    accesses: bool = True,
+    seed: int = 1,
+) -> Execution:
+    """Run the loop. `free_running`: the loop bound is unknown, the back-edge is always taken."""
+    machine = _start(fn, loop, data)
+    instrs, labels = loop.instrs(), loop.labels()
+    draw = _ProfileDraw(seed)
+    out = Execution(0, False)
+    interned: dict[tuple[int, ...], tuple[int, ...]] = {}
+    path: list[int] = []
+    it = pc = 0
+    steps, max_steps = 0, max_iterations * (len(instrs) * 4 + 4)
+    while True:
+        steps += 1
+        if steps > max_steps:
+            raise InterpError("la boucle ne progresse pas (pas de retour au début)")
+        instr = instrs[pc]
+        path.append(pc)
+        if accesses:
+            for pos, op in enumerate(instr.operands):
+                if isinstance(op, MemOp) and instr.mnemonic != "lea":
+                    sem = isa.semantics(instr.mnemonic)
+                    addr, size = machine.address(op), _access_size(instr, op)
+                    is_store = pos == 0 and sem.dest_written
+                    if not is_store or sem.dest_read:  # read-modify-write: load first
+                        out.accesses.append((it, pc, addr, size, False))
+                    if is_store:
+                        out.accesses.append((it, pc, addr, size, True))
         if instr.mnemonic in isa.JCC:
-            if not machine.cond(instr.mnemonic):
-                return out, False
+            taken = _outcome(machine, instr, pc, draw, free_running)
+            out.branches.append((it, pc, taken))
+            target = labels[_label(instr)] if taken else pc + 1
+            back_edge = instr.branch is not None and instr.branch.jumps_when_true
+            if back_edge and taken:
+                p = tuple(path)
+                out.paths.append(interned.setdefault(p, p))
+                path = []
+                it += 1
+                if it >= max_iterations:
+                    out.truncated = True
+                    break
+            pc = target
+        elif instr.mnemonic == "jmp":
+            pc = labels[_label(instr)]
         else:
             machine.execute(instr)
-    return out, True
+            pc += 1
+        if pc >= len(instrs):  # fell through the back-edge: loop exit
+            p = tuple(path)
+            out.paths.append(interned.setdefault(p, p))
+            it += 1
+            break
+    out.iterations = it
+    return out
+
+
+def _label(instr: IrInstr) -> str:
+    op = instr.operands[0]
+    assert isinstance(op, LabelOp)
+    return op.label
+
+
+def _outcome(machine: _Machine, instr: IrInstr, idx: int, draw: _ProfileDraw, free_running: bool) -> bool:
+    info = instr.branch
+    if info is not None and info.profile is not None:
+        cond = draw.condition(idx, info.profile)
+        return cond if info.jumps_when_true else not cond
+    if free_running and info is not None and info.jumps_when_true:
+        return True
+    taken = machine.cond(instr.mnemonic)
+    if taken is None:
+        raise InterpError(
+            f"ligne {instr.line}: l'issue du branchement dépend d'une valeur mémoire inconnue. "
+            "Décris le contenu du tableau (@data(a = uniform(0, 255))) ou le branchement (@branch(taken = 50%))"
+        )
+    return taken
 
 
 def trace(fn: IrFunction, loop: IrLoop, data: dict[str, int], max_iterations: int) -> Iterator[Access]:
-    """Accesses of the loop, iteration by iteration, after running the code before it."""
-    machine = _start(fn, loop, data)
-    instrs = loop.instrs()
-    for it in range(max_iterations):
-        accesses, more = _iteration(machine, instrs, it)
-        yield from accesses
-        if not more:
-            return
+    """Accesses of the loop, in program order (generic path, follows the control flow)."""
+    for it, idx, addr, size, store in execute(fn, loop, data, max_iterations).accesses:
+        yield Access(it, idx, addr, size, store)
+
+
+# --- fast path: affine loops without internal control flow ----------------------
 
 
 @dataclass(frozen=True)
@@ -256,33 +472,41 @@ _PROBE = 4
 
 
 def affine_plan(fn: IrFunction, loop: IrLoop, data: dict[str, int], max_iterations: int) -> AffinePlan | None:
-    """Probe a few iterations; None if the loop is not affine (the generic `trace` must be used)."""
+    """Probe a few iterations; None if the loop is not affine (the generic `execute` must be used)."""
+    if loop.has_branches:
+        return None
+    probe = execute(fn, loop, data, _PROBE + 1)
+    if probe.iterations <= _PROBE:
+        return None  # short loop: the generic execution is cheap anyway
     machine = _start(fn, loop, data)
     instrs = loop.instrs()
     snaps: list[dict[str, int]] = []
     flags: list[tuple[str, int, int]] = []
-    accesses: list[list[Access]] = []
-    for it in range(_PROBE):
+    for _ in range(_PROBE):
         snaps.append(dict(machine.regs))
-        acc, more = _iteration(machine, instrs, it)
-        if not more:
-            return None  # short loop: the generic trace is cheap anyway
-        accesses.append(acc)
+        for instr in instrs[:-1]:
+            machine.execute(instr)
+        if machine.flags is None or machine.unknown:
+            return None
         flags.append(machine.flags)
     snaps.append(dict(machine.regs))
-    if machine.unknown:
-        return None
     regs = set().union(*snaps)
     steps = {r: snaps[1].get(r, 0) - snaps[0].get(r, 0) for r in regs}
     for k in range(1, _PROBE):
         if any(snaps[k + 1].get(r, 0) - snaps[k].get(r, 0) != steps[r] for r in regs):
             return None
-    shape = [(a.index, a.size, a.store) for a in accesses[0]]
-    if any([(a.index, a.size, a.store) for a in acc] != shape for acc in accesses):
-        return None
-    slot_steps = [accesses[1][j].address - accesses[0][j].address for j in range(len(shape))]
+    by_it: dict[int, list[tuple[int, int, int, bool]]] = {}
+    for it, idx, addr, size, store in probe.accesses:
+        by_it.setdefault(it, []).append((idx, addr, size, store))
+    first, second = by_it.get(0, []), by_it.get(1, [])
+    shape = [(i, s, st) for i, _, s, st in first]
+    for k in range(_PROBE):
+        if [(i, s, st) for i, _, s, st in by_it.get(k, [])] != shape:
+            return None
+    slot_steps = [b[1] - a[1] for a, b in zip(first, second, strict=True)]
     for k in range(1, _PROBE):
-        if any(accesses[k][j].address - accesses[k - 1][j].address != slot_steps[j] for j in range(len(shape))):
+        cur, prev = by_it[k], by_it[k - 1]
+        if any(cur[j][1] - prev[j][1] != slot_steps[j] for j in range(len(shape))):
             return None
     if len({f[0] for f in flags}) != 1:
         return None
@@ -293,12 +517,14 @@ def affine_plan(fn: IrFunction, loop: IrLoop, data: dict[str, int], max_iteratio
     if jcc is None:
         return None
     kind, a0, b0 = flags[0]
-    probe = _Machine()
+    tester = _Machine([])
     iterations = max_iterations
     for it in range(max_iterations):
-        probe.flags = (kind, (a0 + it * da) & MASK, (b0 + it * db) & MASK)
-        if not probe.cond(jcc):
+        tester.flags = (kind, (a0 + it * da) & MASK, (b0 + it * db) & MASK)
+        if not tester.cond(jcc):
             iterations = it + 1
             break
-    slots = tuple((a.index, a.address, step, a.size, a.store) for a, step in zip(accesses[0], slot_steps, strict=True))
+    slots = tuple(
+        (idx, addr, step, size, store) for (idx, addr, size, store), step in zip(first, slot_steps, strict=True)
+    )
     return AffinePlan(iterations, iterations >= max_iterations, slots)

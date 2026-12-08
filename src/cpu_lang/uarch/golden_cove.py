@@ -84,6 +84,7 @@ GOLDEN_COVE = Uarch(
         "sar": Cost(ports("06"), 1),
         "nop": Cost(NONE, 0),
         "ret": Cost(ports("6"), 1),
+        "jmp": Cost(ports("6"), 1),
         # branches (a macro-fused cmp+jcc becomes a single p0/p6 uop, see lowering)
         **{j: Cost(ports("06"), 1) for j in ("jb", "jbe", "ja", "jae", "je", "jne", "jl", "jle", "jg", "jge")},
         # --- vector moves ---

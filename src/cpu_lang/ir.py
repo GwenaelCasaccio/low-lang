@@ -6,7 +6,7 @@ from dataclasses import dataclass, field
 from enum import StrEnum
 
 from cpu_lang.registers import RegInfo, reg_info
-from cpu_lang.syntax import Expect
+from cpu_lang.syntax import BranchProfile, Distribution, Expect
 
 
 @dataclass(frozen=True)
@@ -47,11 +47,25 @@ type IrOperand = RegOp | MemOp | ImmOp | LabelOp
 
 
 @dataclass(frozen=True)
+class BranchInfo:
+    """Conditional jump generated for an `if`: it jumps when the source condition is false."""
+
+    profile: BranchProfile | None
+    jumps_when_true: bool  # False for `if` (jump to else/end), True for loop back-edges
+
+
+@dataclass(frozen=True)
 class IrInstr:
     mnemonic: str
     operands: tuple[IrOperand, ...]
     line: int
     source: str  # as written by the user, with variable names
+    branch: BranchInfo | None = None
+
+
+@dataclass(frozen=True)
+class IrLabel:
+    name: str
 
 
 @dataclass
@@ -63,13 +77,31 @@ class IrLoop:
 
     @property
     def is_innermost(self) -> bool:
-        return all(isinstance(n, IrInstr) for n in self.body)
+        return not any(isinstance(n, IrLoop) for n in self.body)
 
     def instrs(self) -> list[IrInstr]:
         return [n for n in self.body if isinstance(n, IrInstr)]
 
+    def labels(self) -> dict[str, int]:
+        """Label -> index (in `instrs()`) of the instruction that follows it; the loop label is 0."""
+        out = {self.label: 0}
+        k = 0
+        for n in self.body:
+            if isinstance(n, IrLabel):
+                out[n.name] = k
+            elif isinstance(n, IrInstr):
+                k += 1
+        return out
 
-type IrNode = IrInstr | IrLoop
+    @property
+    def has_branches(self) -> bool:
+        """Control flow inside the body (besides the back-edge)."""
+        return any(i.branch is not None and not i.branch.jumps_when_true for i in self.instrs()) or any(
+            i.mnemonic == "jmp" for i in self.instrs()
+        )
+
+
+type IrNode = IrInstr | IrLoop | IrLabel
 
 
 @dataclass
@@ -80,6 +112,7 @@ class IrFunction:
     names: dict[str, str] = field(default_factory=dict)  # variable -> register
     params: dict[str, str] = field(default_factory=dict)  # parameter -> register, in declaration order
     data: dict[str, int] = field(default_factory=dict)  # @data: parameter values for the simulation
+    contents: dict[str, Distribution] = field(default_factory=dict)  # @data: buffer contents
 
     def loops(self) -> list[IrLoop]:
         found: list[IrLoop] = []

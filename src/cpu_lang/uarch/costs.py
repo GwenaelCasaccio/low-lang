@@ -12,7 +12,7 @@ from cpu_lang import isa
 from cpu_lang.ir import ImmOp, IrInstr, LabelOp, MemOp, RegOp
 from cpu_lang.registers import RegClass
 from cpu_lang.uarch.model import PORT_DIGITS, Cost, Uarch
-from cpu_lang.uarch.uops_info import DATA_DIR, JCC_ALIASES
+from cpu_lang.uarch.uops_info import DATA_DIR, canonical_mnemonic
 
 
 @dataclass(frozen=True)
@@ -102,7 +102,8 @@ def _compatible(ours: IrInstr, v: Variant, *, strict_mem: bool) -> bool:
         match op:
             case RegOp():
                 prefix = "r" if op.info.cls is RegClass.GPR else "v"
-                if kind != f"{prefix}{op.info.bits}":
+                expected = "r8h" if op.name in {"ah", "bh", "ch", "dh"} else f"{prefix}{op.info.bits}"
+                if kind != expected:
                     return False
             case MemOp():
                 if ours.mnemonic == "lea":
@@ -129,7 +130,7 @@ def _compatible(ours: IrInstr, v: Variant, *, strict_mem: bool) -> bool:
 def match(ua: Uarch, instr: IrInstr) -> Variant | None:
     if ua.uops_data is None:
         return None
-    variants = load(ua.uops_data).get(JCC_ALIASES.get(instr.mnemonic, instr.mnemonic), ())
+    variants = load(ua.uops_data).get(canonical_mnemonic(instr.mnemonic), ())
     if instr.mnemonic == "lea":
         mem = next((o for o in instr.operands if isinstance(o, MemOp)), None)
         if mem is not None:

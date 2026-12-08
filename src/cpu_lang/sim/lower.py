@@ -173,12 +173,14 @@ def _macro_fuse(first: LoweredInstr, jcc: IrInstr, ua: Uarch) -> LoweredInstr | 
     return LoweredInstr([instr, jcc], first.uops, first.fused_uops, notes, first.modeled, first.measured)
 
 
-def lower_body(instrs: list[IrInstr], ua: Uarch) -> list[LoweredInstr]:
+def lower_body(instrs: list[IrInstr], ua: Uarch, targets: set[int] | None = None) -> list[LoweredInstr]:
+    """`targets`: instruction indices reached by a jump (never macro-fused with what precedes them)."""
     out: list[LoweredInstr] = []
+    targets = targets or set()
     i = 0
     while i < len(instrs):
         cur = _lower_one(instrs[i], ua)
-        nxt = instrs[i + 1] if i + 1 < len(instrs) else None
+        nxt = instrs[i + 1] if i + 1 < len(instrs) and i + 1 not in targets else None
         if nxt is not None and nxt.mnemonic in isa.JCC and (fused := _macro_fuse(cur, nxt, ua)) is not None:
             out.append(fused)
             i += 2

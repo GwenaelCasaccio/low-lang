@@ -78,9 +78,20 @@ class SimResult:
 
 
 def simulate(
-    body: list[LoweredInstr], ua: Uarch, iterations: int = 200, load_latency: LoadLatency | None = None
+    body: list[LoweredInstr],
+    ua: Uarch,
+    iterations: int = 200,
+    load_latency: LoadLatency | None = None,
+    *,
+    paths: list[tuple[int, ...]] | None = None,
+    mispredicted: set[tuple[int, int]] | None = None,
 ) -> SimResult:
-    stream = deque((it, idx) for it in range(iterations) for idx in range(len(body)))
+    """`paths`: body indices executed in each iteration (default: the whole body).
+    `mispredicted`: (iteration, body index) of the branches the predictor got wrong."""
+    full = tuple(range(len(body)))
+    stream = deque((it, idx) for it in range(iterations) for idx in (paths[it] if paths else full))
+    mispredicted = mispredicted or set()
+    redirect: _UopState | None = None  # mispredicted branch: nothing is renamed until it resolves
     rat: dict[str, _UopState] = {}
     rob: deque[_InstState] = deque()
     rob_uops = 0
@@ -138,7 +149,12 @@ def simulate(
 
         # --- rename -----------------------------------------------------------
         slots = ua.issue_width
-        while stream:
+        if redirect is not None:
+            if redirect.complete is not None and cycle >= redirect.complete + ua.mispredict_penalty:
+                redirect = None
+            else:
+                slots = 0
+        while stream and slots > 0:
             it, idx = stream[0]
             li = body[idx]
             need = max(1, li.fused_uops)
@@ -167,6 +183,11 @@ def simulate(
                     rat[w] = state
             rob.append(inst)
             rob_uops += need
+            if (it, idx) in mispredicted:
+                branch_uops = [u for u in inst.uops if u.uop.ports]
+                if branch_uops:
+                    redirect = branch_uops[-1]
+                    break
             if slots <= 0:
                 break
         cycle += 1
@@ -192,8 +213,9 @@ def _summarize(retired: list[_InstState], body: list[LoweredInstr], iterations: 
             )
         )
 
-    last = len(body) - 1
-    end_retire = {r.it: r.retire for r in records if r.idx == last}
+    end_retire: dict[int, int] = {}
+    for r in records:
+        end_retire[r.it] = max(end_retire.get(r.it, 0), r.retire)
     start = iterations // 2
     span = iterations - 1 - start
     cpi = (end_retire[iterations - 1] - end_retire[start]) / span if span > 0 else float(cycles)

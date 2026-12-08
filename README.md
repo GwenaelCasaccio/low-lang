@@ -106,7 +106,39 @@ arité des instructions.
    Avec `examples/stream.cl`, la même boucle est limitée par le calcul (32 Ko, 2,0 c/itér.),
    par le L3 (4 Mo, 6,4 c/itér.) ou par la DRAM (64 Mo, 18,3 c/itér.).
 
-Hypothèses actuelles : branchements toujours prédits, pas d'aliasing store→load ;
+### Branchements
+
+Un `if` peut porter un profil, ou laisser les données décider. Les deux sources coexistent :
+
+```
+@data(n = 4096, a = uniform(0, 255))    // contenu du tableau : uniform, sorted, const, ramp
+fn count(a: rdi, n: rsi) {
+    ...
+    do {
+        movzx edx, byte [a + rcx]
+        if (rdx >= 128) { add rax, 1 }               // issue calculée depuis le contenu de a
+        @branch(taken = 50%)                          // ou déclarée : probabilité que la condition soit vraie
+        if (rdx < 16) { add rbx, 1 } else { nop }     // @branch(pattern = "TTN") : motif répété
+        add rcx, 1
+    } while (rcx < n)
+}
+```
+
+- **Exécution** : l'interpréteur suit le vrai flot de contrôle. Il lit les valeurs des tableaux
+  décrits dans `@data`. Pour un branchement profilé, il tire l'issue (tirage déterministe).
+  Si une issue dépend d'une valeur inconnue sans profil, la simulation est refusée.
+- **Prédicteur** (`--predictor`) : `gshare` (défaut), `bimodal` ou `perfect`. Ce sont des modèles
+  de manuel : le vrai prédicteur (de type TAGE) n'est pas documenté.
+- **Pipeline** : chaque itération suit son chemin réel. Après une mauvaise prédiction, rien
+  n'est renommé jusqu'à la résolution du branchement, puis pendant ~15 cycles de redirection.
+- **Rapport** : une table par branchement (condition vraie, taux de mauvaise prédiction,
+  coût), une borne « branchements » et la métrique `@expect(mispredicts_per_iter ...)`.
+
+`examples/branch.cl` reprend le classique trié contre aléatoire : la même boucle prend
+11 c/itér. sur des octets aléatoires (50 % de mauvaises prédictions), 1,0 sur un tableau trié,
+et 1,2 en version sans branchement (`setae`).
+
+Hypothèses actuelles : pas d'aliasing store→load ;
 sans `@data`, loads toujours en L1. Latences et débits des caches : approximations
 (Chips and Cheese, Intel), à calibrer avec `cpu-lang bench`.
 
@@ -171,7 +203,8 @@ src/cpu_lang/
                  uops_info.py costs.py      # import uops.info, choix de la forme mesurée
                  data/adl-p.json           # mesures uops.info (CC BY 3.0)
   sim/           lower.py  analysis.py  pipeline.py
-                 interp.py  cache.py  memory.py   # trace d'adresses, caches, bande passante
+                 interp.py  cache.py  memory.py   # exécution, caches, bande passante
+                 predictor.py                     # prédicteurs de branchement
   mca.py                                   # comparaison avec llvm-mca
   bench.py       harness.c                 # mesure PMU sur le CPU réel
   report.py      cli.py                    # rendu terminal (Rich), CLI (Typer)
@@ -184,7 +217,8 @@ src/cpu_lang/
 - [x] Second avis llvm-mca
 - [ ] Compteurs par port (UOPS_DISPATCHED.*) pour valider la pression par port
 - [x] Simulateur de caches (L1/L2/L3, LRU, prefetchers) et tailles déclarées (`@data`)
-- [ ] Prédicteur de branchement (bimodal → gshare → TAGE) et profils de données (`@branch(...)`)
+- [x] Prédicteur de branchement (bimodal, gshare), profils `@branch(...)` et contenus `@data(a = ...)`
+- [ ] Prédicteur de type TAGE, calibré par `bench` (BR_MISP_RETIRED)
 - [ ] Front-end : uop cache, LSD, limites de branchements pris, alignement
 - [ ] Modèle Gracemont (E-cores de l'Alder Lake)
 - [ ] Comparaisons signées dans `while`, labels et sauts libres, appels

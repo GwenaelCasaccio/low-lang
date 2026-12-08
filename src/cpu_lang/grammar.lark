@@ -6,14 +6,20 @@ target_decl: "target" NAME ("uarch" NAME)? _NL
 
 function: data_attr? "fn" NAME "(" [param ("," param)*] ")" block _NL
 data_attr: "@data" "(" data_item ("," data_item)* ")" _NL
-data_item: NAME "=" INT
+data_item: NAME "=" INT                                -> data_value
+         | NAME "=" NAME "(" [dist_arg ("," dist_arg)*] ")" -> data_dist
+?dist_arg: INT -> pos_int
+         | "-" INT -> neg_int
 param: NAME ":" NAME
 
 block: "{" _NL stmt* "}"
+     | "{" inline_instr "}"      // one-line block: if (c) { add x, 1 }
+inline_instr: NAME [operand ("," operand)*]
 
 ?stmt: var_decl
      | instr
      | loop
+     | if_stmt
 
 var_decl: "var" NAME ":" NAME _NL
 instr: NAME [operand ("," operand)*] _NL
@@ -21,6 +27,13 @@ instr: NAME [operand ("," operand)*] _NL
 // do-while: the body runs at least once, the test is at the bottom (cmp + jcc).
 loop: expect* "do" block "while" "(" cond ")" _NL
 expect: "@expect" "(" NAME CMPOP NUMBER ")" _NL
+
+// if (cond) { ... } else { ... }  ->  cmp + jcc (inverse) + jmp
+if_stmt: branch_attr? "if" "(" cond ")" block else_part? _NL
+else_part: "else" block
+branch_attr: "@branch" "(" branch_item ("," branch_item)* ")" _NL
+branch_item: NAME "=" NUMBER PERCENT? -> branch_number
+           | NAME "=" STRING          -> branch_string
 cond: operand CMPOP operand
 
 ?operand: NAME        -> name
@@ -39,6 +52,8 @@ ADDOP: "+" | "-"
 NAME: /[A-Za-z_.][A-Za-z0-9_.]*/
 INT: /0x[0-9a-fA-F]+|[0-9]+/
 NUMBER: /[0-9]+(\.[0-9]+)?/
+PERCENT: "%"
+STRING: /"[^"\n]*"/
 
 COMMENT: /\/\/[^\n]*/
 _NL: /((\/\/[^\n]*)?\r?\n[\t ]*)+/

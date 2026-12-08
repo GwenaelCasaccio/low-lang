@@ -98,7 +98,38 @@ class Loop:
     line: int
 
 
-type Stmt = VarDecl | Instr | Loop
+@dataclass(frozen=True)
+class BranchProfile:
+    """Declared behaviour of a branch: `taken` probability (random) or a repeating `pattern` ("TTN")."""
+
+    taken: float | None = None
+    pattern: str | None = None
+
+    def __str__(self) -> str:
+        return f'pattern = "{self.pattern}"' if self.pattern else f"taken = {self.taken:.0%}"
+
+
+@dataclass(frozen=True)
+class If:
+    cond: Cond
+    then: tuple[Stmt, ...]
+    orelse: tuple[Stmt, ...]
+    profile: BranchProfile | None
+    line: int
+
+
+@dataclass(frozen=True)
+class Distribution:
+    """Contents of a buffer: uniform(lo, hi), sorted(lo, hi), const(v), ramp(start, step)."""
+
+    kind: str
+    args: tuple[int, ...]
+
+    def __str__(self) -> str:
+        return f"{self.kind}({', '.join(map(str, self.args))})"
+
+
+type Stmt = VarDecl | Instr | Loop | If
 
 
 @dataclass(frozen=True)
@@ -115,6 +146,7 @@ class Function:
     body: tuple[Stmt, ...]
     line: int
     data: tuple[tuple[str, int], ...] = ()  # @data(n = 4096): parameter values for the simulation
+    contents: tuple[tuple[str, Distribution], ...] = ()  # @data(a = uniform(0, 255)): buffer contents
 
 
 @dataclass

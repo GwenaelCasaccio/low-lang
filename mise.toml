@@ -35,4 +35,5 @@ run = [
     "uv run cpu-lang sim examples/sum.cl --no-strict",
     "uv run cpu-lang sim examples/dot.cl --no-strict -t 1",
     "uv run cpu-lang sim examples/stream.cl --no-strict -t 0 --data n=1000000",
+    "uv run cpu-lang sim examples/branch.cl --no-strict -t 0",
 ]

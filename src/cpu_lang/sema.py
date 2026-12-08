@@ -7,10 +7,12 @@ from dataclasses import dataclass, field
 from cpu_lang import isa
 from cpu_lang import syntax as s
 from cpu_lang.ir import (
+    BranchInfo,
     Diagnostic,
     ImmOp,
     IrFunction,
     IrInstr,
+    IrLabel,
     IrLoop,
     IrNode,
     IrOperand,
@@ -24,7 +26,9 @@ from cpu_lang.registers import CALLEE_SAVED_SYSV, FLAGS, RegClass, needs_avx512,
 
 # Unsigned comparisons (cmp lhs, rhs ; j<cc> loop).
 COND_JUMP = {"<": "jb", "<=": "jbe", ">": "ja", ">=": "jae", "==": "je", "!=": "jne"}
-METRICS = frozenset({"cycles_per_iter", "uops_per_iter", "l1_misses_per_iter"})
+INVERSE_JUMP = {"<": "jae", "<=": "ja", ">": "jbe", ">=": "jb", "==": "jne", "!=": "je"}
+DISTRIBUTIONS = {"uniform": 2, "sorted": 2, "const": 1, "ramp": 2}
+METRICS = frozenset({"cycles_per_iter", "uops_per_iter", "l1_misses_per_iter", "mispredicts_per_iter"})
 
 
 @dataclass
@@ -38,6 +42,7 @@ class _Fn:
     warned: set[str] = field(default_factory=set)
     uses_ymm: bool = False
     loop_count: int = 0
+    if_count: int = 0
 
     def error(self, line: int, msg: str) -> None:
         self.diags.append(Diagnostic(Level.ERROR, line, msg))
@@ -187,6 +192,34 @@ def _lower_block(fn: _Fn, stmts: tuple[s.Stmt, ...]) -> list[IrNode]:
                     out.append(ir)
             case s.Loop():
                 out.append(_lower_loop(fn, stmt))
+            case s.If():
+                out.extend(_lower_if(fn, stmt))
+    return out
+
+
+def _lower_if(fn: _Fn, stmt: s.If) -> list[IrNode]:
+    """if (a op b) { then } else { orelse }  ->  cmp a, b ; j!op else ; then ; jmp end ; else: orelse ; end:"""
+    k = fn.if_count
+    fn.if_count += 1
+    else_label, end_label = f".L{fn.name}_else{k}", f".L{fn.name}_endif{k}"
+    c = stmt.cond
+    out: list[IrNode] = []
+    if (cmp := _lower_instr(fn, s.Instr("cmp", (c.lhs, c.rhs), c.line))) is not None:
+        out.append(cmp)
+    jcc = INVERSE_JUMP[c.op]
+    target = else_label if stmt.orelse else end_label
+    branch = IrInstr(
+        jcc, (LabelOp(target),), c.line, f"{jcc} <si non ({c.lhs} {c.op} {c.rhs})>", BranchInfo(stmt.profile, False)
+    )
+    fn.track(branch)
+    out.append(branch)
+    out += _lower_block(fn, stmt.then)
+    if stmt.orelse:
+        jmp = IrInstr("jmp", (LabelOp(end_label),), c.line, "jmp <fin du if>")
+        out.append(jmp)
+        out.append(IrLabel(else_label))
+        out += _lower_block(fn, stmt.orelse)
+    out.append(IrLabel(end_label))
     return out
 
 
@@ -202,7 +235,7 @@ def _lower_loop(fn: _Fn, loop: s.Loop) -> IrLoop:
     if (cmp := _lower_instr(fn, cmp_src)) is not None:
         body.append(cmp)
     jcc = COND_JUMP[c.op]
-    branch = IrInstr(jcc, (LabelOp(label),), c.line, f"{jcc} <début de boucle>")
+    branch = IrInstr(jcc, (LabelOp(label),), c.line, f"{jcc} <début de boucle>", BranchInfo(None, True))
     fn.track(branch)
     body.append(branch)
     return IrLoop(label, body, loop.expects, loop.line)
@@ -232,9 +265,14 @@ def analyze(module: s.Module, *, avx512: bool = False) -> tuple[Program, list[Di
         body = _lower_block(fn, f.body)
         _check_vzeroupper(fn, body)
         params = {p.name: p.reg for p in f.params}
-        for name, _ in f.data:
+        for name, _ in (*f.data, *f.contents):
             if name not in params:
                 fn.error(f.line, f"@data: '{name}' n'est pas un paramètre de {f.name}")
-        functions.append(IrFunction(f.name, body, f.line, dict(fn.names), params, dict(f.data)))
+        for _name, dist in f.contents:
+            if dist.kind not in DISTRIBUTIONS:
+                fn.error(f.line, f"@data: contenu '{dist.kind}' inconnu ({', '.join(DISTRIBUTIONS)})")
+            elif len(dist.args) != DISTRIBUTIONS[dist.kind]:
+                fn.error(f.line, f"@data: {dist.kind} attend {DISTRIBUTIONS[dist.kind]} argument(s)")
+        functions.append(IrFunction(f.name, body, f.line, dict(fn.names), params, dict(f.data), dict(f.contents)))
     diags.sort(key=lambda d: d.line)
     return Program(functions), diags

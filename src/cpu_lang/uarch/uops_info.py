@@ -24,23 +24,23 @@ URL = "https://uops.info/instructions.xml"
 CACHE = Path.home() / ".cache" / "cpu-lang" / "instructions.xml"
 DATA_DIR = Path(__file__).parent / "data"
 
-# Our condition-code spellings -> the one uops.info uses.
-JCC_ALIASES = {
-    "ja": "jnbe",
-    "jae": "jnb",
-    "je": "jz",
-    "jne": "jnz",
-    "jg": "jnle",
-    "jge": "jnl",
-    "jc": "jb",
-    "jnae": "jb",
-    "jnc": "jnb",
-    "jna": "jbe",
-    "jng": "jle",
-    "jnge": "jl",
-    "jpe": "jp",
-    "jpo": "jnp",
-}
+# Our condition-code spellings -> the one uops.info uses (jae -> jnb, setae -> setnb, cmova -> cmovnbe).
+_CC_ALIASES = {
+    "a": "nbe", "ae": "nb", "e": "z", "ne": "nz", "g": "nle", "ge": "nl", "c": "b", "nae": "b",
+    "nc": "nb", "na": "be", "ng": "le", "nge": "l", "pe": "p", "po": "np",
+}  # fmt: skip
+
+
+def canonical_mnemonic(mnemonic: str) -> str:
+    for prefix in ("cmov", "set", "j"):
+        if mnemonic.startswith(prefix) and mnemonic != "jmp":
+            cc = mnemonic[len(prefix) :]
+            return prefix + _CC_ALIASES.get(cc, cc)
+    return mnemonic
+
+
+JCC_ALIASES = {j: canonical_mnemonic(j) for j in isa.JCC if canonical_mnemonic(j) != j}
+
 
 _GPR = re.compile(r"^(R\d+[DWB]?|[RE]?[ABCD]X|[ABCD][LH]|[RE]?(SI|DI|BP|SP)|SIL|DIL|BPL|SPL)$")
 _VEC = re.compile(r"^(XMM|YMM|ZMM)\d+$")
@@ -64,6 +64,8 @@ def _operand_kind(op: ET.Element) -> str | None:
         first = (op.text or "").split(",")[0].strip()
         if _VEC.match(first):
             return f"v{width}"
+        if first in {"AH", "BH", "CH", "DH"}:
+            return "r8h"  # high-byte registers: different ports and latency
         if _GPR.match(first):
             return f"r{width}"
         return f"reg:{first.lower()}"
@@ -133,11 +135,11 @@ def _useful(variant: dict[str, Any]) -> bool:
         return False
     if re.search(r"[ (]\d+\)$", variant["form"] or ""):  # ADD (R64, 0): literal-operand special case
         return False
-    return all(k in {"rel", "agen"} or (k[0] in "rvmi" and k[1:].isdigit()) for k in variant["operands"])
+    return all(k in {"rel", "agen", "r8h"} or (k[0] in "rvmi" and k[1:].isdigit()) for k in variant["operands"])
 
 
 def extract(xml_path: Path, arch: str = "ADL-P") -> dict[str, Any]:
-    wanted = set(isa.TABLE) | set(JCC_ALIASES.values())
+    wanted = {canonical_mnemonic(m) for m in isa.TABLE}
     found: dict[str, list[dict[str, Any]]] = {}
     date = None
     for event, el in ET.iterparse(xml_path, events=("start", "end")):

@@ -2,15 +2,21 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from functools import cache
 from importlib.resources import files
 from typing import Any
 
 from lark import Lark, Token, Transformer, v_args
-from lark.exceptions import UnexpectedInput
+from lark.exceptions import UnexpectedInput, VisitError
 from lark.tree import Meta
 
 from cpu_lang import syntax as s
+
+
+@dataclass(frozen=True)
+class _DataAttr:
+    items: tuple[tuple[str, int | s.Distribution], ...]
 
 
 class ParseError(Exception):
@@ -46,17 +52,61 @@ class _ToSyntax(Transformer[Token, s.Module]):
         return str(target), str(uarch) if uarch is not None else None
 
     def function(self, meta: Meta, ch: list[Any]) -> s.Function:
-        data: tuple[tuple[str, int], ...] = ()
-        if ch and isinstance(ch[0], tuple):
-            data, ch = ch[0], ch[1:]
+        items: tuple[tuple[str, int | s.Distribution], ...] = ()
+        if ch and isinstance(ch[0], _DataAttr):
+            items, ch = ch[0].items, ch[1:]
         name, *params, body = ch
-        return s.Function(str(name), tuple(p for p in params if p is not None), body, meta.line, data)
+        values = tuple((k, v) for k, v in items if isinstance(v, int))
+        contents = tuple((k, v) for k, v in items if isinstance(v, s.Distribution))
+        return s.Function(str(name), tuple(p for p in params if p is not None), body, meta.line, values, contents)
 
-    def data_attr(self, meta: Meta, ch: list[tuple[str, int]]) -> tuple[tuple[str, int], ...]:
-        return tuple(ch)
+    def data_attr(self, meta: Meta, ch: list[tuple[str, int | s.Distribution]]) -> _DataAttr:
+        return _DataAttr(tuple(ch))
 
-    def data_item(self, meta: Meta, ch: list[Token]) -> tuple[str, int]:
+    def data_value(self, meta: Meta, ch: list[Token]) -> tuple[str, int]:
         return str(ch[0]), _int(ch[1])
+
+    def data_dist(self, meta: Meta, ch: list[Any]) -> tuple[str, s.Distribution]:
+        name, kind, *args = ch
+        return str(name), s.Distribution(str(kind), tuple(a for a in args if a is not None))
+
+    def pos_int(self, meta: Meta, ch: list[Token]) -> int:
+        return _int(ch[0])
+
+    def neg_int(self, meta: Meta, ch: list[Token]) -> int:
+        return -_int(ch[0])
+
+    def if_stmt(self, meta: Meta, ch: list[Any]) -> s.If:
+        profile = ch[0] if isinstance(ch[0], s.BranchProfile) else None
+        rest = ch[1:] if profile is not None else ch
+        cond, then, *orelse = rest
+        return s.If(cond, then, orelse[0] if orelse and orelse[0] is not None else (), profile, meta.line)
+
+    def else_part(self, meta: Meta, ch: list[tuple[s.Stmt, ...]]) -> tuple[s.Stmt, ...]:
+        return ch[0]
+
+    def branch_attr(self, meta: Meta, ch: list[tuple[str, Any]]) -> s.BranchProfile:
+        fields = dict(ch)
+        unknown = set(fields) - {"taken", "pattern"}
+        if unknown:
+            raise ParseError(f"@branch: paramètre inconnu {sorted(unknown)} (taken, pattern)", meta.line, meta.column)
+        pattern = fields.get("pattern")
+        if pattern is not None and (not pattern or set(pattern) - {"T", "N"}):
+            raise ParseError('@branch: pattern = "TTN" (T: pris, N: non pris)', meta.line, meta.column)
+        taken = fields.get("taken")
+        if taken is not None and not 0 <= taken <= 1:
+            raise ParseError("@branch: taken entre 0% et 100%", meta.line, meta.column)
+        if (taken is None) == (pattern is None):
+            raise ParseError("@branch: donner soit taken, soit pattern", meta.line, meta.column)
+        return s.BranchProfile(taken, pattern)
+
+    def branch_number(self, meta: Meta, ch: list[Token]) -> tuple[str, float]:
+        name, value, *percent = ch  # the "%" token is absent when not written
+        number = float(str(value))
+        return str(name), number / 100 if percent or number > 1 else number
+
+    def branch_string(self, meta: Meta, ch: list[Token]) -> tuple[str, str]:
+        return str(ch[0]), str(ch[1])[1:-1]
 
     def param(self, meta: Meta, ch: list[Token]) -> s.Param:
         return s.Param(str(ch[0]), str(ch[1]), meta.line)
@@ -70,6 +120,9 @@ class _ToSyntax(Transformer[Token, s.Module]):
     def instr(self, meta: Meta, ch: list[Any]) -> s.Instr:
         mnemonic, *ops = ch
         return s.Instr(str(mnemonic).lower(), tuple(o for o in ops if o is not None), meta.line)
+
+    def inline_instr(self, meta: Meta, ch: list[Any]) -> s.Instr:
+        return self.instr(meta, ch)
 
     def loop(self, meta: Meta, ch: list[Any]) -> s.Loop:
         *expects, body, cond = ch
@@ -117,4 +170,9 @@ def parse(source: str) -> s.Module:
         tree = _parser().parse(source + "\n")
     except UnexpectedInput as e:
         raise ParseError(f"syntaxe invalide près de {e.get_context(source).strip()!r}", e.line, e.column) from e
-    return _ToSyntax().transform(tree)
+    try:
+        return _ToSyntax().transform(tree)
+    except VisitError as e:
+        if isinstance(e.orig_exc, ParseError):
+            raise e.orig_exc from None
+        raise

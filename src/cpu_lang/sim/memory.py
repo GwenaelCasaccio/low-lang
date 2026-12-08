@@ -8,7 +8,7 @@ from dataclasses import dataclass, field
 
 from cpu_lang.ir import IrFunction, IrLoop, MemOp
 from cpu_lang.sim.cache import LINE, Hierarchy
-from cpu_lang.sim.interp import AffinePlan, affine_plan, trace
+from cpu_lang.sim.interp import AffinePlan, Execution, affine_plan, execute
 from cpu_lang.uarch.model import Uarch
 
 MAX_ACCESSES = 600_000
@@ -46,14 +46,21 @@ class MemoryProfile:
 _WINDOW = 400
 
 
+def max_iterations_for(loop: IrLoop) -> int:
+    accesses_per_iter = max(1, sum(1 for i in loop.instrs() for o in i.operands if isinstance(o, MemOp)))
+    return max(1, MAX_ACCESSES // accesses_per_iter)
+
+
 def _accesses(
-    fn: IrFunction, loop: IrLoop, data: dict[str, int], max_iterations: int
-) -> tuple[list[tuple[int, int, int, int, bool]] | AffinePlan, int]:
-    plan = affine_plan(fn, loop, data, max_iterations)
+    fn: IrFunction, loop: IrLoop, data: dict[str, int], max_iterations: int, run: Execution | None
+) -> tuple[list[tuple[int, int, int, int, bool]] | AffinePlan, int, bool]:
+    plan = affine_plan(fn, loop, data, max_iterations) if run is None else None
     if plan is not None:
-        return plan, plan.footprint_estimate()
-    acc = [(a.iteration, a.index, a.address, a.size, a.store) for a in trace(fn, loop, data, max_iterations)]
-    return acc, len({a[2] // LINE for a in acc}) * LINE
+        return plan, plan.footprint_estimate(), plan.truncated
+    if run is None:
+        run = execute(fn, loop, data, max_iterations)
+    acc = run.accesses
+    return acc, len({a[2] // LINE for a in acc}) * LINE, run.truncated
 
 
 def profile(
@@ -64,12 +71,13 @@ def profile(
     *,
     warm: bool = True,
     prefetch: bool = True,
+    run: Execution | None = None,
 ) -> MemoryProfile:
-    accesses_per_iter = max(1, sum(1 for i in loop.instrs() for o in i.operands if isinstance(o, MemOp)))
-    max_iterations = max(1, MAX_ACCESSES // accesses_per_iter)
+    """Cache behaviour of the loop; `run`: an execution already made (loops with branches)."""
+    max_iterations = max_iterations_for(loop)
     hierarchy = Hierarchy(ua.caches, prefetch=prefetch)
     names = [s.name for s in ua.caches] + ["DRAM"]
-    source, estimate = _accesses(fn, loop, data, max_iterations)
+    source, estimate, truncated = _accesses(fn, loop, data, max_iterations, run)
 
     def stream() -> Iterator[tuple[int, int, int, int, bool]]:
         return source.accesses() if isinstance(source, AffinePlan) else iter(source)
@@ -78,7 +86,6 @@ def profile(
     # Useless (and slow) when the data is far larger than the last-level cache.
     # A truncated trace means the real data is larger than what is simulated: no warm start.
     last_level = ua.caches[-1].size if ua.caches else 0
-    truncated = isinstance(source, AffinePlan) and source.truncated
     warm = warm and not truncated and estimate <= 2 * last_level
     if warm:
         access = hierarchy.access
@@ -104,7 +111,7 @@ def profile(
         window[(it, idx)] = level
     prof.per_instr = per_instr
     prof.iterations = last_it + 1
-    prof.truncated = truncated or prof.iterations >= max_iterations
+    prof.truncated = truncated
     prof.footprint = len(lines) * LINE
     prof.window_start = max(0, prof.iterations // 2 - _WINDOW // 2)
     keep = prof.window_iterations

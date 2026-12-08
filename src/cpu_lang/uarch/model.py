@@ -62,6 +62,7 @@ class Uarch:
     caches: tuple[CacheSpec, ...] = ()
     dram_latency: int = 300
     fill_buffers: int = 16  # outstanding L1 misses
+    mispredict_penalty: int = 15  # cycles from the resolution of a mispredicted branch to renaming the right path
     costs: dict[str, Cost] = field(default_factory=dict)
     sources: tuple[str, ...] = ()
 

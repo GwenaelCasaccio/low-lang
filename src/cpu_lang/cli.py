@@ -16,6 +16,7 @@ from cpu_lang import codegen, mca, parser, sema
 from cpu_lang.ir import Level, Program
 from cpu_lang.report import print_bench, print_diagnostics, print_loop
 from cpu_lang.sim import analyze_loop
+from cpu_lang.sim import predictor as predictors
 from cpu_lang.uarch import DEFAULT, UARCHS, Uarch, costs, uops_info
 
 app = typer.Typer(
@@ -114,10 +115,16 @@ def sim(  # noqa: PLR0917 - typer maps parameters to CLI options
         list[str] | None, typer.Option("--data", "-d", help="valeur d'un paramètre, ex. n=1000000 (active les caches)")
     ] = None,
     cold: Annotated[bool, typer.Option(help="cache froid (sinon: appels répétés)")] = False,
+    predictor: Annotated[
+        str, typer.Option(help=f"prédicteur de branchement ({', '.join(predictors.PREDICTORS)})")
+    ] = predictors.DEFAULT,
     prefetch: Annotated[bool, typer.Option(help="simuler les prefetchers matériels")] = True,
 ) -> None:
     """Simule les boucles sur le modèle de microarchitecture et vérifie les @expect."""
     program, ua = _load(file, uarch)
+    if predictor not in predictors.PREDICTORS:
+        err.print(f"[bold red]erreur:[/] prédicteur inconnu '{predictor}' ({', '.join(predictors.PREDICTORS)})")
+        raise typer.Exit(2)
     values: dict[str, int] = {}
     for item in data or []:
         name, sep, raw = item.partition("=")
@@ -147,6 +154,7 @@ def sim(  # noqa: PLR0917 - typer maps parameters to CLI options
                     data={k: v for k, v in values.items() if k in fn.params},
                     warm=not cold,
                     prefetch=prefetch,
+                    predictor_kind=predictor,
                 )
             other = None
             if compare:
@@ -211,7 +219,7 @@ def uarch_info(
 
     ua = UARCHS[uarch or DEFAULT]
     name = mnemonic.lower()
-    variants = costs.load(ua.uops_data).get(uops_info.JCC_ALIASES.get(name, name), ()) if ua.uops_data else ()
+    variants = costs.load(ua.uops_data).get(uops_info.canonical_mnemonic(name), ()) if ua.uops_data else ()
     if not variants:
         manual = ua.costs.get(name)
         if manual is None:

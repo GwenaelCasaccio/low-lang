@@ -92,6 +92,7 @@ TABLE: dict[str, Semantics] = {
     "test": _sem(arity=(2,), dest_written=False, dest_read=True, writes_flags=True, fuses_with_jcc=True),
     "nop": _sem(arity=(0,), dest_written=False),
     "ret": _sem(arity=(0,), dest_written=False, branch=True),
+    "jmp": _sem(arity=(1,), dest_written=False, branch=True),
     # --- vector moves ---
     "vmovups": _MOVE,
     "vmovaps": _MOVE,
@@ -128,6 +129,10 @@ TABLE: dict[str, Semantics] = {
     **{f"vfmadd{v}{t}": _FMA for v in ("132", "213", "231") for t in ("ps", "pd", "ss", "sd")},
     **{j: _sem(arity=(1,), dest_written=False, reads_flags=True, branch=True) for j in JCC},
 }
+
+CONDITIONS = [j[1:] for j in JCC]
+TABLE |= {f"set{c}": _sem(arity=(1,), reads_flags=True) for c in CONDITIONS}
+TABLE |= {f"cmov{c}": _sem(arity=(2,), dest_read=True, reads_flags=True) for c in CONDITIONS}
 
 UNKNOWN = Semantics(arity=(), dest_read=True, known=False)
 

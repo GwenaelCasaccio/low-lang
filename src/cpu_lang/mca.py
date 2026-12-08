@@ -16,7 +16,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from cpu_lang.codegen import instr_text
-from cpu_lang.ir import IrLoop
+from cpu_lang.ir import IrInstr, IrLabel, IrLoop
 from cpu_lang.sim.lower import LoweredInstr
 from cpu_lang.uarch.model import Uarch
 
@@ -63,7 +63,11 @@ def find_llvm_mca() -> str | None:
 
 def loop_source(loop: IrLoop) -> str:
     lines = [".intel_syntax noprefix", f"{loop.label}:"]
-    lines += [instr_text(i) for i in loop.instrs()]
+    for n in loop.body:
+        if isinstance(n, IrLabel):
+            lines.append(f"{n.name}:")
+        elif isinstance(n, IrInstr):
+            lines.append(instr_text(n))
     return "\n".join(lines) + "\n"
 
 

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from cpu_lang.ir import ImmOp, IrInstr, IrLoop, IrNode, IrOperand, LabelOp, MemOp, Program, RegOp
+from cpu_lang.ir import ImmOp, IrInstr, IrLabel, IrLoop, IrNode, IrOperand, LabelOp, MemOp, Program, RegOp
 
 
 def _mem(m: MemOp) -> str:
@@ -42,6 +42,8 @@ def _emit(nodes: list[IrNode], out: list[str]) -> None:
             out.append("    .p2align 4")
             out.append(f"{n.label}:")
             _emit(n.body, out)
+        elif isinstance(n, IrLabel):
+            out.append(f"{n.name}:")
         else:
             out.append(f"    {instr_text(n):<44} # {n.line}: {n.source}")
 
