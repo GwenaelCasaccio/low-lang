@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import random
 from pathlib import Path
 
 import pytest
@@ -98,6 +99,15 @@ def test_unknown_contents_without_profile_are_refused() -> None:
     f = compile_ok(src).functions[0]
     with pytest.raises(InterpError, match="@branch"):
         execute(f, f.loops()[0], {"n": 4096}, 100)
+
+
+def test_tage_learns_long_patterns() -> None:
+    period = [(it, 0, it % 30 != 29) for it in range(6000)]  # 29 taken, then the loop exit
+    assert sum(mispredictions("tage", period)[3000:]) == 0  # history up to 130 branches
+    assert sum(mispredictions("gshare", period)[3000:]) == 100  # 14 bits of history: misses every exit
+    rng = random.Random(3)
+    noise = [(it, 0, rng.random() < 0.5) for it in range(4000)]
+    assert 0.4 < sum(mispredictions("tage", noise)) / len(noise) < 0.6
 
 
 def test_predictors() -> None:

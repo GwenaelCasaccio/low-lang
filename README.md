@@ -130,15 +130,19 @@ fn count(a: rdi, n: rsi) {
 - **Exécution** : l'interpréteur suit le vrai flot de contrôle. Il lit les valeurs des tableaux
   décrits dans `@data`. Pour un branchement profilé, il tire l'issue (tirage déterministe).
   Si une issue dépend d'une valeur inconnue sans profil, la simulation est refusée.
-- **Prédicteur** (`--predictor`) : `gshare` (défaut), `bimodal` ou `perfect`. Ce sont des modèles
-  de manuel : le vrai prédicteur (de type TAGE) n'est pas documenté.
+- **Prédicteur** (`--predictor`) : `tage` (défaut), `gshare`, `bimodal` ou `perfect`. Les vrais
+  prédicteurs ne sont pas documentés ; Golden Cove et Gracemont utilisent des designs de la
+  famille TAGE. Le modèle `tage` a une table bimodale de base et 4 tables étiquetées, indexées
+  par des historiques globaux de 5, 15, 44 et 130 sauts : la plus longue qui reconnaît le
+  contexte prédit. Il apprend un motif de période 30 ou 100 sans erreur (gshare et ses
+  14 bits d'historique ratent chaque sortie), et reste à 50 % sur des données aléatoires.
 - **Pipeline** : chaque itération suit son chemin réel. Après une mauvaise prédiction, rien
   n'est renommé jusqu'à la résolution du branchement, puis pendant ~15 cycles de redirection.
 - **Rapport** : une table par branchement (condition vraie, taux de mauvaise prédiction,
   coût), une borne « branchements » et la métrique `@expect(mispredicts_per_iter ...)`.
 
 `examples/branch.cl` reprend le classique trié contre aléatoire : la même boucle prend
-12,7 c/itér. sur des octets aléatoires (50 % de mauvaises prédictions), 1,6 sur un tableau trié
+14 c/itér. sur des octets aléatoires (50 % de mauvaises prédictions), 1,6 sur un tableau trié
 (le `if` saute sur la première moitié : deux sauts pris par itération, voir le front-end)
 et 1,2 en version sans branchement (`setae`).
 
@@ -315,7 +319,8 @@ src/cpu_lang/
 - [ ] Compteurs par port (UOPS_DISPATCHED.*) pour valider la pression par port
 - [x] Simulateur de caches (L1/L2/L3, LRU, prefetchers) et tailles déclarées (`@data`)
 - [x] Prédicteur de branchement (bimodal, gshare), profils `@branch(...)` et contenus `@data(a = ...)`
-- [ ] Prédicteur de type TAGE, calibré par `bench` (BR_MISP_RETIRED)
+- [x] Prédicteur de type TAGE (défaut)
+- [ ] Calibrer le prédicteur et la pénalité par `bench` (BR_MISP_RETIRED)
 - [x] Front-end : uop cache, décodeurs legacy, sauts pris, tailles d'encodage et alignement
 - [ ] Front-end, suite : LSD, limites par ligne de l'uop cache, mesures (IDQ.*, DSB2MITE)
 - [x] Modèle Gracemont (E-cores) : grappes de décodeurs, 128 bits, ports déduits du débit
