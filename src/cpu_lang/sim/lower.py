@@ -81,6 +81,9 @@ def _lower_one(instr: IrInstr, ua: Uarch) -> LoweredInstr:
         if cost.note:
             notes.append(cost.note)
 
+    if instr.mnemonic in isa.STACK:
+        return _lower_stack(instr, ua, cost, notes, modeled)
+
     ops = instr.operands
     dest = ops[0] if ops and sem.dest_written else None
     regs = [o for o in ops if isinstance(o, RegOp)]
@@ -154,6 +157,35 @@ def _lower_one(instr: IrInstr, ua: Uarch) -> LoweredInstr:
     fused = cost.slots if cost.slots is not None else max(1, exec_count + (1 if store is not None else 0))
     measured = cost.source == "uops.info"
     return LoweredInstr([instr], uops, fused, notes, modeled, measured)
+
+
+def _lower_stack(instr: IrInstr, ua: Uarch, cost: Cost, notes: list[str], modeled: bool) -> LoweredInstr:
+    """push/pop/call/ret: an implicit access at [rsp].
+
+    The stack engine updates rsp at decode: the address does not depend on earlier
+    pushes and pops (no chain through rsp). The return address of `ret` is predicted
+    (return stack buffer): nothing waits for the load."""
+    m = instr.mnemonic
+    reg = instr.operands[0] if instr.operands and isinstance(instr.operands[0], RegOp) else None
+    uops: list[Uop] = []
+    if m in {"pop", "ret"}:
+        writes = [reg.info.canonical] if m == "pop" and reg is not None else []
+        uops.append(Uop(UopKind.LOAD, ua.load_ports, ua.load_latency_gpr, writes=writes))
+    memory_ports = (ua.load_ports, ua.store_addr_ports, ua.store_data_ports)
+    uops.extend(
+        Uop(UopKind.EXEC, port_set, 1)
+        for port_set in cost.ports
+        if not any(port_set <= group for group in memory_ports)  # the implicit access is modeled below
+    )
+    if m in {"push", "call"}:
+        data = [reg.info.canonical] if m == "push" and reg is not None else []
+        uops.append(Uop(UopKind.STORE_ADDR, ua.store_addr_ports, 1))
+        uops.append(Uop(UopKind.STORE_DATA, ua.store_data_ports, 1, data))
+    notes.append("pile: rsp suivi par le stack engine (pas de chaîne)")
+    if m == "ret":
+        notes.append("adresse de retour prédite (RSB)")
+    fused = cost.slots if cost.slots is not None else 1
+    return LoweredInstr([instr], uops, fused, notes, modeled, cost.source == "uops.info")
 
 
 def _macro_fuse(first: LoweredInstr, jcc: IrInstr, ua: Uarch) -> LoweredInstr | None:

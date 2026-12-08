@@ -111,6 +111,11 @@
    {"form": "AND_R0 (R8l, I8)", "operands": ["r8", "i8"], "operand_idx": [1, 2], "flags_idx": [3], "ports": "1*p0156B", "uops": 1, "slots": 1, "throughput": 0.2, "latency": [{"from": 1, "to": 1, "reg": 1}, {"from": 1, "to": 3, "reg": 2}]},
    {"form": "AND_R4 (R8l, I8)", "operands": ["r8", "i8"], "operand_idx": [1, 2], "flags_idx": [3], "ports": "1*p0156B", "uops": 1, "slots": 1, "throughput": 0.25, "latency": [{"from": 1, "to": 1, "reg": 1}, {"from": 1, "to": 3, "reg": 2}]}
   ],
+  "call": [
+   {"form": "CALL_NEAR (M64)", "operands": ["m64"], "operand_idx": [1], "flags_idx": [], "ports": "1*p06+1*p23A+1*p49+1*p78", "uops": 4, "slots": 3, "throughput": 2.78, "latency": []},
+   {"form": "CALL_NEAR (R64)", "operands": ["r64"], "operand_idx": [1], "flags_idx": [], "ports": "1*p06+1*p49+1*p78", "uops": 3, "slots": 2, "throughput": 2.14, "latency": []},
+   {"form": "CALL_NEAR (Rel32)", "operands": ["rel"], "operand_idx": [1], "flags_idx": [], "ports": "1*p49+1*p78", "uops": 2, "slots": 2, "throughput": 1.0, "latency": []}
+  ],
   "cmovb": [
    {"form": "CMOVB (R16, M16)", "operands": ["r16", "m16"], "operand_idx": [1, 2], "flags_idx": [3], "ports": "1*p06+1*p23A", "uops": 2, "slots": 1, "throughput": 0.5, "latency": [{"from": 1, "to": 1, "reg": 1}, {"from": 2, "to": 1, "mem": 5, "upper_bound": ["mem"], "addr": 7}, {"from": 3, "to": 1, "reg": 1}], "slots_indexed": 2},
    {"form": "CMOVB (R16, R16)", "operands": ["r16", "r16"], "operand_idx": [1, 2], "flags_idx": [3], "ports": "1*p06", "uops": 1, "slots": 1, "throughput": 0.5, "latency": [{"from": 1, "to": 1, "reg": 1}, {"from": 2, "to": 1, "reg": 1}, {"from": 3, "to": 1, "reg": 1}]},
@@ -562,6 +567,20 @@
    {"form": "OR_09 (R64, R64)", "operands": ["r64", "r64"], "operand_idx": [1, 2], "flags_idx": [3], "ports": "1*p0156B", "uops": 1, "slots": 1, "throughput": 0.2, "latency": [{"from": 1, "to": 1, "reg": 1}, {"from": 1, "to": 3, "reg": 2}, {"from": 2, "to": 1, "reg": 1}, {"from": 2, "to": 3, "reg": 2}]},
    {"form": "OR_R0 (R8l, I8)", "operands": ["r8", "i8"], "operand_idx": [1, 2], "flags_idx": [3], "ports": "1*p0156B", "uops": 1, "slots": 1, "throughput": 0.2, "latency": [{"from": 1, "to": 1, "reg": 1}, {"from": 1, "to": 3, "reg": 2}]},
    {"form": "OR_R4 (R8l, I8)", "operands": ["r8", "i8"], "operand_idx": [1, 2], "flags_idx": [3], "ports": "1*p0156B", "uops": 1, "slots": 1, "throughput": 0.25, "latency": [{"from": 1, "to": 1, "reg": 1}, {"from": 1, "to": 3, "reg": 2}]}
+  ],
+  "pop": [
+   {"form": "POP (M16)", "operands": ["m16"], "operand_idx": [1], "flags_idx": [], "ports": "1*p23A+1*p49+1*p78", "uops": 3, "slots": 2, "throughput": 0.5, "latency": [{"from": 1, "to": 1, "addr": 12, "upper_bound": ["addr"]}], "ports_indexed": "1*p015+1*p06+1*p23A+1*p49+1*p78", "slots_indexed": 8},
+   {"form": "POP (M64)", "operands": ["m64"], "operand_idx": [1], "flags_idx": [], "ports": "1*p23A+1*p49+1*p78", "uops": 3, "slots": 2, "throughput": 0.64, "latency": [{"from": 1, "to": 1, "addr": 0, "upper_bound": ["addr"]}], "ports_indexed": "1*p015+1*p06+1*p23A+1*p49+1*p78", "slots_indexed": 8},
+   {"form": "POP (R16)", "operands": ["r16"], "operand_idx": [1], "flags_idx": [], "ports": "1*p0156B+1*p23A", "uops": 2, "slots": 1, "throughput": 0.33, "latency": [{"from": 1, "to": 1, "reg": 1}, {"from": 3, "to": 1, "mem": 5, "upper_bound": ["mem"], "addr": 6}]},
+   {"form": "POP (R64)", "operands": ["r64"], "operand_idx": [1], "flags_idx": [], "ports": "1*p23A", "uops": 1, "slots": 1, "throughput": 0.43, "latency": [{"from": 3, "to": 1, "mem": 0, "upper_bound": ["mem"], "addr": 5}]}
+  ],
+  "push": [
+   {"form": "PUSH (I32)", "operands": ["i32"], "operand_idx": [1], "flags_idx": [], "ports": "1*p49+1*p78", "uops": 2, "slots": 1, "throughput": 0.62, "latency": [{"from": 3, "to": 3, "addr": 12, "upper_bound": ["addr"]}]},
+   {"form": "PUSH (I8)", "operands": ["i8"], "operand_idx": [1], "flags_idx": [], "ports": "1*p49+1*p78", "uops": 2, "slots": 1, "throughput": 0.62, "latency": [{"from": 3, "to": 3, "addr": 12, "upper_bound": ["addr"]}]},
+   {"form": "PUSH (M16)", "operands": ["m16"], "operand_idx": [1], "flags_idx": [], "ports": "1*p23A+1*p49+1*p78", "uops": 3, "slots": 2, "throughput": 0.5, "latency": [{"from": 3, "to": 3, "addr": 12, "upper_bound": ["addr"]}]},
+   {"form": "PUSH (M64)", "operands": ["m64"], "operand_idx": [1], "flags_idx": [], "ports": "1*p23A+1*p49+1*p78", "uops": 3, "slots": 2, "throughput": 0.62, "latency": [{"from": 3, "to": 3, "addr": 0, "upper_bound": ["addr"]}]},
+   {"form": "PUSH (R16)", "operands": ["r16"], "operand_idx": [1], "flags_idx": [], "ports": "1*p49+1*p78", "uops": 2, "slots": 1, "throughput": 0.5, "latency": [{"from": 1, "to": 3, "reg": 5, "upper_bound": ["cycles"]}, {"from": 3, "to": 3, "addr": 12, "upper_bound": ["addr"]}]},
+   {"form": "PUSH (R64)", "operands": ["r64"], "operand_idx": [1], "flags_idx": [], "ports": "1*p49+1*p78", "uops": 2, "slots": 1, "throughput": 0.62, "latency": [{"from": 1, "to": 3, "reg": 0, "upper_bound": ["cycles"]}, {"from": 3, "to": 3, "addr": 0, "upper_bound": ["addr"]}]}
   ],
   "ret": [
    {"form": "RET_NEAR", "operands": [], "operand_idx": [], "flags_idx": [], "ports": "1*p06+1*p23A", "uops": 2, "slots": 1, "throughput": 2.15, "latency": []},

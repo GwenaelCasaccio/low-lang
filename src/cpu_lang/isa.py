@@ -92,6 +92,9 @@ TABLE: dict[str, Semantics] = {
     "test": _sem(arity=(2,), dest_written=False, dest_read=True, writes_flags=True, fuses_with_jcc=True),
     "nop": _sem(arity=(0,), dest_written=False),
     "ret": _sem(arity=(0,), dest_written=False, branch=True),
+    "call": _sem(arity=(1,), dest_written=False, branch=True),
+    "push": _sem(arity=(1,), dest_written=False),
+    "pop": _sem(arity=(1,)),
     "jmp": _sem(arity=(1,), dest_written=False, branch=True),
     # --- vector moves ---
     "vmovups": _MOVE,
@@ -133,6 +136,9 @@ TABLE: dict[str, Semantics] = {
 CONDITIONS = [j[1:] for j in JCC]
 TABLE |= {f"set{c}": _sem(arity=(1,), reads_flags=True) for c in CONDITIONS}
 TABLE |= {f"cmov{c}": _sem(arity=(2,), dest_read=True, reads_flags=True) for c in CONDITIONS}
+
+STACK = frozenset({"push", "pop", "call", "ret"})  # implicit rsp-relative memory access
+CONTROL = JCC | {"jmp", "call", "ret"}
 
 UNKNOWN = Semantics(arity=(), dest_read=True, known=False)
 

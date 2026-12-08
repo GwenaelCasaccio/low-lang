@@ -160,6 +160,7 @@ def sim(  # noqa: PLR0917 - typer maps parameters to CLI options
                     prefetch=prefetch,
                     predictor_kind=predictor,
                     source=frontend,
+                    program=program,
                 )
             other = None
             if compare:

@@ -5,8 +5,7 @@ with a local label before each loop instruction; `--keep-locals` keeps those
 labels in the symbol table, which gives exact offsets, including the size of
 jumps after relaxation (rel8 or rel32) and the alignment padding.
 
-Hypothesis: the function starts on a 64-byte boundary (the code generator
-aligns loops on 16 bytes only).
+Functions are aligned on 64 bytes and loops on 16 bytes, as the code generator does.
 """
 
 from __future__ import annotations
@@ -30,8 +29,11 @@ class LayoutError(Exception):
 
 @dataclass(frozen=True)
 class Layout:
-    offsets: tuple[int, ...]  # per loop instruction, from the start of the function
+    """Offsets from the start of the code section; the first `loop` instructions are the loop."""
+
+    offsets: tuple[int, ...]
     lengths: tuple[int, ...]
+    loop: int
 
     @property
     def start(self) -> int:
@@ -39,11 +41,14 @@ class Layout:
 
     @property
     def size(self) -> int:
-        return self.offsets[-1] + self.lengths[-1] - self.start if self.offsets else 0
+        """Bytes of the loop body."""
+        if not self.loop:
+            return 0
+        return self.offsets[self.loop - 1] + self.lengths[self.loop - 1] - self.start
 
     def lines(self) -> int:
-        """64-byte lines the loop touches."""
-        if not self.offsets:
+        """64-byte lines the loop body touches."""
+        if not self.loop:
             return 0
         return (self.start + self.size - 1) // CACHE_LINE - self.start // CACHE_LINE + 1
 
@@ -52,18 +57,24 @@ def available() -> bool:
     return shutil.which("as") is not None and shutil.which("nm") is not None
 
 
-def loop_layout(fn: IrFunction, loop: IrLoop) -> Layout:
+def code_layout(functions: list[IrFunction], instrs: list[IrInstr], loop: int) -> Layout:
+    """Layout of `instrs` (found in `functions`), the first `loop` of them being the loop body."""
     names: dict[int, str] = {}
 
     def mark(i: IrInstr) -> str:
         return names.setdefault(id(i), f".Lcl_{len(names)}")
 
-    source = codegen.function_asm(fn, mark) + ".Lcl_end:\n"
+    source = codegen.functions_asm(functions, mark) + ".Lcl_end:\n"
     symbols = _assemble(source)
     order = sorted(symbols[n] for n in [*names.values(), ".Lcl_end"])
-    offsets = [symbols[names[id(i)]] for i in loop.instrs()]
+    offsets = [symbols[names[id(i)]] for i in instrs]
     lengths = [min(o for o in order if o > off) - off for off in offsets]
-    return Layout(tuple(offsets), tuple(lengths))
+    return Layout(tuple(offsets), tuple(lengths), loop)
+
+
+def loop_layout(fn: IrFunction, loop: IrLoop) -> Layout:
+    instrs = loop.instrs()
+    return code_layout([fn], instrs, len(instrs))
 
 
 @functools.lru_cache(maxsize=256)

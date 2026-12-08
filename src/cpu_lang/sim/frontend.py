@@ -18,7 +18,7 @@ from dataclasses import dataclass
 from enum import StrEnum
 
 from cpu_lang import isa
-from cpu_lang.sim.lower import LoweredInstr
+from cpu_lang.sim.lower import LoweredInstr, UopKind
 from cpu_lang.uarch.model import Uarch
 
 type Span = tuple[int, int]  # byte offsets [start, end) of a body entry
@@ -44,7 +44,7 @@ def units(body: list[LoweredInstr], spans: list[Span] | None) -> list[Unit]:
         Unit(
             max(1, li.fused_uops),
             1,
-            any(i.mnemonic in isa.JCC or i.mnemonic == "jmp" for i in li.instrs),
+            any(i.mnemonic in isa.CONTROL for i in li.instrs),
             spans[k] if spans else None,
         )
         for k, li in enumerate(body)
@@ -62,11 +62,12 @@ def taken_flags(stream: list[tuple[int, int]], unit: list[Unit]) -> list[bool]:
 
 
 def branch_uop(li: LoweredInstr) -> int | None:
-    """Index of the uop that executes the jump (the last one with ports)."""
-    if not any(i.mnemonic in isa.JCC or i.mnemonic == "jmp" for i in li.instrs):
+    """Index of the uop that executes the jump (the last execution uop), None if there is none
+    (`call rel32`, `jmp rel32`: handled by the front-end alone)."""
+    if not any(i.mnemonic in isa.CONTROL for i in li.instrs):
         return None
-    with_ports = [k for k, u in enumerate(li.uops) if u.ports]
-    return with_ports[-1] if with_ports else None
+    execs = [k for k, u in enumerate(li.uops) if u.ports and u.kind is UopKind.EXEC]
+    return execs[-1] if execs else None
 
 
 class FrontEnd:

@@ -58,6 +58,7 @@ class Instr:
     mnemonic: str
     operands: tuple[Operand, ...]
     line: int
+    profile: BranchProfile | None = None  # free jcc: probability that the jump is taken
 
     def __str__(self) -> str:
         ops = ", ".join(str(o) for o in self.operands)
@@ -88,6 +89,10 @@ class Cond:
     op: str
     rhs: Operand
     line: int
+    signed: bool = False
+
+    def __str__(self) -> str:
+        return f"{'signed ' if self.signed else ''}{self.lhs} {self.op} {self.rhs}"
 
 
 @dataclass(frozen=True)
@@ -110,6 +115,12 @@ class BranchProfile:
 
 
 @dataclass(frozen=True)
+class Label:
+    name: str
+    line: int
+
+
+@dataclass(frozen=True)
 class If:
     cond: Cond
     then: tuple[Stmt, ...]
@@ -129,7 +140,7 @@ class Distribution:
         return f"{self.kind}({', '.join(map(str, self.args))})"
 
 
-type Stmt = VarDecl | Instr | Loop | If
+type Stmt = VarDecl | Instr | Label | Loop | If
 
 
 @dataclass(frozen=True)

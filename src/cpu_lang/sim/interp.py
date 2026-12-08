@@ -19,13 +19,15 @@ from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 
 from cpu_lang import isa
-from cpu_lang.ir import ImmOp, IrFunction, IrInstr, IrLoop, LabelOp, MemOp, RegOp
+from cpu_lang.ir import ImmOp, IrFunction, IrInstr, IrLoop, LabelOp, MemOp, Program, RegOp
 from cpu_lang.registers import RegClass, reg_info
+from cpu_lang.sim.code import CodeError, loop_code
 from cpu_lang.syntax import BranchProfile, Distribution
 
 MASK = (1 << 64) - 1
 BUFFER_BASE = 0x1000_0000
 BUFFER_STRIDE = 0x1_0000_0000  # 4 GiB apart: buffers never overlap or alias in the caches by accident
+STACK_TOP = 0x7FFF_0000_0000 - 8  # rsp at the function entry (return address just pushed)
 
 _CONDITIONS: dict[str, Callable[[int, int, int, int], bool]] = {
     "b": lambda ua, ub, sa, sb: ua < ub, "nae": lambda ua, ub, sa, sb: ua < ub, "c": lambda ua, ub, sa, sb: ua < ub,
@@ -100,6 +102,8 @@ class _Machine:
         self.unknown: set[str] = set()
         self.flags: tuple[str, int, int] | None = ("res", 1, 0)  # None: depends on an unknown value
         self.buffers = buffers
+        self.stack: dict[int, int | None] = {}  # values pushed (return addresses: None)
+        self.regs["rsp"] = STACK_TOP
 
     # --- values -----------------------------------------------------------
     def known(self, op: RegOp | ImmOp | MemOp | LabelOp) -> bool:
@@ -149,6 +153,17 @@ class _Machine:
         self.unknown.discard(canonical)
         self.regs[canonical] = value & MASK
 
+    def push(self, value: int | None) -> int:
+        rsp = (self.regs["rsp"] - 8) & MASK
+        self.regs["rsp"] = rsp
+        self.stack[rsp] = value
+        return rsp
+
+    def pop(self) -> int | None:
+        rsp = self.regs["rsp"]
+        self.regs["rsp"] = (rsp + 8) & MASK
+        return self.stack.get(rsp)
+
     def cond(self, mnemonic: str) -> bool | None:
         """Condition of a jcc/setcc/cmovcc; None if the flags depend on an unknown value."""
         if self.flags is None:
@@ -166,7 +181,15 @@ class _Machine:
     def execute(self, instr: IrInstr) -> None:
         m, ops = instr.mnemonic, instr.operands
         sem = isa.semantics(m)
-        if m in isa.JCC or m in {"ret", "nop", "vzeroupper", "jmp"}:
+        if m in isa.JCC or m in {"ret", "nop", "vzeroupper", "jmp", "call"}:
+            return
+        if m == "push":
+            self.push(self.read(ops[0]) if self.known(ops[0]) else None)
+            return
+        if m == "pop":
+            dest_reg = ops[0]
+            assert isinstance(dest_reg, RegOp)
+            self.write(dest_reg, self.pop())
             return
         if m in {"cmp", "test"}:
             self._compare(instr)
@@ -349,56 +372,92 @@ def execute(
     free_running: bool = False,
     accesses: bool = True,
     seed: int = 1,
+    program: Program | None = None,
 ) -> Execution:
-    """Run the loop. `free_running`: the loop bound is unknown, the back-edge is always taken."""
+    """Run the loop. `free_running`: the loop bound is unknown, the back-edge is always taken.
+
+    Paths and accesses use indices in `loop_code(fn, loop, program)` (the loop, then its callees)."""
+    try:
+        code = loop_code(fn, loop, program)
+    except CodeError as exc:
+        raise InterpError(str(exc)) from exc
     machine = _start(fn, loop, data)
-    instrs, labels = loop.instrs(), loop.labels()
+    instrs, labels = code.instrs, code.labels
     draw = _ProfileDraw(seed)
     out = Execution(0, False)
     interned: dict[tuple[int, ...], tuple[int, ...]] = {}
     path: list[int] = []
+    returns: list[int] = []  # call stack (instruction indices)
     it = pc = 0
     steps, max_steps = 0, max_iterations * (len(instrs) * 4 + 4)
+
+    def record(k: int, address: int, size: int, store: bool) -> None:
+        if accesses:
+            out.accesses.append((it, k, address, size, store))
+
+    def end_iteration() -> None:
+        p = tuple(path)
+        out.paths.append(interned.setdefault(p, p))
+        path.clear()
+
     while True:
         steps += 1
         if steps > max_steps:
             raise InterpError("la boucle ne progresse pas (pas de retour au début)")
         instr = instrs[pc]
+        m = instr.mnemonic
         path.append(pc)
         if accesses:
             for pos, op in enumerate(instr.operands):
-                if isinstance(op, MemOp) and instr.mnemonic != "lea":
-                    sem = isa.semantics(instr.mnemonic)
+                if isinstance(op, MemOp) and m != "lea":
+                    sem = isa.semantics(m)
                     addr, size = machine.address(op), _access_size(instr, op)
                     is_store = pos == 0 and sem.dest_written
                     if not is_store or sem.dest_read:  # read-modify-write: load first
-                        out.accesses.append((it, pc, addr, size, False))
+                        record(pc, addr, size, False)
                     if is_store:
-                        out.accesses.append((it, pc, addr, size, True))
-        if instr.mnemonic in isa.JCC:
-            taken = _outcome(machine, instr, pc, draw, free_running)
+                        record(pc, addr, size, True)
+        nxt: int | None = pc + 1
+        if m in isa.JCC:
+            taken = _outcome(machine, instr, pc, draw, free_running and code.is_back_edge(instr))
             out.branches.append((it, pc, taken))
-            target = labels[_label(instr)] if taken else pc + 1
-            back_edge = instr.branch is not None and instr.branch.jumps_when_true
-            if back_edge and taken:
-                p = tuple(path)
-                out.paths.append(interned.setdefault(p, p))
-                path = []
-                it += 1
-                if it >= max_iterations:
-                    out.truncated = True
-                    break
-            pc = target
-        elif instr.mnemonic == "jmp":
-            pc = labels[_label(instr)]
+            if taken:
+                nxt = labels.get(_label(instr))
+                if code.is_back_edge(instr):
+                    end_iteration()
+                    it += 1
+                    if it >= max_iterations:
+                        out.truncated = True
+                        break
+        elif m == "jmp":
+            nxt = labels.get(_label(instr))
+        elif m == "call":
+            rsp = machine.push(None)
+            record(pc, rsp, 8, True)
+            returns.append(pc + 1)
+            nxt = labels[_label(instr)]
+        elif m == "ret":
+            if not returns:
+                nxt = None  # return from the function: the loop ends
+            else:
+                record(pc, machine.regs["rsp"], 8, False)
+                machine.pop()
+                nxt = returns.pop()
+        elif m == "push":
+            machine.execute(instr)
+            record(pc, machine.regs["rsp"], 8, True)
+        elif m == "pop":
+            record(pc, machine.regs["rsp"], 8, False)
+            machine.execute(instr)
         else:
             machine.execute(instr)
-            pc += 1
-        if pc >= len(instrs):  # fell through the back-edge: loop exit
-            p = tuple(path)
-            out.paths.append(interned.setdefault(p, p))
+        if nxt is None or (nxt == code.loop_size and not returns):  # jumped or fell out of the loop
+            end_iteration()
             it += 1
             break
+        if nxt >= len(instrs):
+            raise InterpError(f"{code.owner[pc]} se termine sans ret")
+        pc = nxt
     out.iterations = it
     return out
 
@@ -409,12 +468,12 @@ def _label(instr: IrInstr) -> str:
     return op.label
 
 
-def _outcome(machine: _Machine, instr: IrInstr, idx: int, draw: _ProfileDraw, free_running: bool) -> bool:
+def _outcome(machine: _Machine, instr: IrInstr, idx: int, draw: _ProfileDraw, always_taken: bool) -> bool:
     info = instr.branch
     if info is not None and info.profile is not None:
         cond = draw.condition(idx, info.profile)
         return cond if info.jumps_when_true else not cond
-    if free_running and info is not None and info.jumps_when_true:
+    if always_taken:
         return True
     taken = machine.cond(instr.mnemonic)
     if taken is None:

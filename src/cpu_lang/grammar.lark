@@ -18,10 +18,13 @@ inline_instr: NAME [operand ("," operand)*]
 
 ?stmt: var_decl
      | instr
+     | branch_attr instr -> profiled_instr   // @branch(taken = 10%) before a free jcc
+     | label
      | loop
      | if_stmt
 
 var_decl: "var" NAME ":" NAME _NL
+label: NAME ":" _NL                // target of a free jump: jne done / jmp again
 instr: NAME [operand ("," operand)*] _NL
 
 // do-while: the body runs at least once, the test is at the bottom (cmp + jcc).
@@ -34,7 +37,8 @@ else_part: "else" block
 branch_attr: "@branch" "(" branch_item ("," branch_item)* ")" _NL
 branch_item: NAME "=" NUMBER PERCENT? -> branch_number
            | NAME "=" STRING          -> branch_string
-cond: operand CMPOP operand
+cond: SIGNED? operand CMPOP operand   // unsigned by default (jb/ja...), `signed` -> jl/jg...
+SIGNED: "signed"
 
 ?operand: NAME        -> name
         | INT         -> imm

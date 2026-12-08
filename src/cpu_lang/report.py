@@ -17,8 +17,7 @@ from cpu_lang.sim.pipeline import InstRecord
 
 TIMELINE_LEGEND = "D renommage · = attente opérandes/port · e exécution · - attente retrait · R retrait"
 HYPOTHESES = (
-    "Hypothèses: loads toujours en L1, branchements toujours prédits, pas d'aliasing store→load, "
-    "pas de LSD, fonction alignée sur 64 o. "
+    "Hypothèses: loads toujours en L1, branchements toujours prédits, pas d'aliasing store→load, pas de LSD. "
     "Coûts: mesures uops.info (CC BY 3.0) sinon table manuelle ; certaines latences sont des bornes sup."
 )
 
@@ -68,7 +67,8 @@ def _sizes(r: LoopReport) -> list[int]:
     """Encoded size in bytes of each body entry (a macro-fused pair counts both instructions)."""
     if r.layout is None:
         return []
-    at = {id(i): k for k, i in enumerate(r.loop.instrs())}
+    instrs = r.code.instrs if r.code is not None else r.loop.instrs()
+    at = {id(i): k for k, i in enumerate(instrs)}
     return [sum(r.layout.lengths[at[id(i)]] for i in li.instrs) for li in r.body]
 
 
@@ -115,7 +115,9 @@ def _ports_table(r: LoopReport) -> Table:
 
     for idx, li in enumerate(r.body):
         crit = idx in r.chain
-        text = Text(li.text, style="bold magenta" if crit else "")
+        owner = r.owner(idx)
+        text = Text(f"↳ {owner}: " if owner != r.function else "", style="cyan")
+        text.append(li.text, style="bold magenta" if crit else "")
         if crit:
             text.append(" ◆", style="magenta")
         size = [str(sizes[idx])] if sizes else []
@@ -228,14 +230,16 @@ def _memory_section(r: LoopReport) -> list[Table | Text]:
     for name in prof.level_names:
         t.add_column(name, justify="right")
     styles = ["green", "yellow", "dark_orange", "bold red"]
-    instrs = r.loop.instrs()
+    instrs = r.code.instrs if r.code is not None else r.loop.instrs()
+    owners = r.code.owner if r.code is not None else [r.function] * len(instrs)
     for idx, counts in sorted(prof.per_instr.items()):
         total = sum(counts.values()) or 1
         cells = []
         for lvl in range(len(prof.level_names)):
             share = counts.get(lvl, 0) / total
             cells.append(Text(f"{share:.0%}" if share else "", style=styles[min(lvl, 3)] if share >= 0.05 else ""))
-        t.add_row(str(instrs[idx].line), Text(instrs[idx].source), *cells)
+        where = f"↳ {owners[idx]}: " if owners[idx] != r.function else ""
+        t.add_row(str(instrs[idx].line), Text(where + instrs[idx].source), *cells)
     traffic = " · ".join(
         f"{prof.level_names[k + 1]}→{prof.level_names[k]} {v:.0f} o" for k, v in enumerate(prof.traffic) if v
     )

@@ -5,12 +5,13 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass, field
 
-from cpu_lang.ir import IrFunction, IrInstr, IrLoop, RegOp
+from cpu_lang.ir import IrFunction, IrInstr, IrLoop, Program, RegOp
 from cpu_lang.registers import RegClass
 from cpu_lang.sim import frontend, memory, predictor
+from cpu_lang.sim.code import Code, CodeError, loop_code
 from cpu_lang.sim.frontend import Source
 from cpu_lang.sim.interp import Execution, InterpError, execute
-from cpu_lang.sim.layout import Layout, LayoutError, loop_layout
+from cpu_lang.sim.layout import Layout, LayoutError, code_layout
 from cpu_lang.sim.lower import LoweredInstr, lower_body
 from cpu_lang.sim.pipeline import LoadLatency, SimResult, simulate
 from cpu_lang.syntax import Expect
@@ -155,6 +156,14 @@ class LoopReport:
     source: Source = Source.DSB
     delivery: float = 0.0  # front-end alone: cycles per iteration
     taken: list[float] = field(default_factory=list)  # taken executions per iteration of each body entry
+    code: Code | None = None  # the loop and the functions it calls
+
+    def owner(self, idx: int) -> str:
+        """Function of a body entry."""
+        if self.code is None:
+            return self.function
+        at = {id(i): k for k, i in enumerate(self.code.instrs)}
+        return self.code.owner[at[id(self.body[idx].instrs[0])]]
 
     @property
     def taken_per_iter(self) -> float:
@@ -214,9 +223,11 @@ def _ports_label(ua: Uarch, ports: frozenset[int]) -> str:
     return "+".join(ua.port_name(p) for p in sorted(ports))
 
 
-def _load_latency(body: list[LoweredInstr], loop: IrLoop, ua: Uarch, prof: memory.MemoryProfile) -> LoadLatency:
+def _load_latency(
+    body: list[LoweredInstr], instrs: list[IrInstr], ua: Uarch, prof: memory.MemoryProfile
+) -> LoadLatency:
     """Map each dynamic load of the pipeline to the latency of the level that served it."""
-    position = {id(instr): k for k, instr in enumerate(loop.instrs())}
+    position = {id(instr): k for k, instr in enumerate(instrs)}
     first_instr = [position[id(li.instrs[0])] for li in body]
     vector = [any(isinstance(o, RegOp) and o.info.cls is RegClass.VEC for o in li.instrs[0].operands) for li in body]
 
@@ -237,21 +248,29 @@ def analyze_loop(
     prefetch: bool = True,
     predictor_kind: str = predictor.DEFAULT,
     source: Source = Source.DSB,
+    program: Program | None = None,
 ) -> LoopReport:
-    instrs = loop.instrs()
-    body = lower_body(instrs, ua, set(loop.labels().values()) - {0})
+    """`program`: the whole program, to follow calls into other functions."""
+    errors: list[str] = []
+    try:
+        code = loop_code(fn, loop, program)
+    except CodeError as exc:
+        errors.append(str(exc))
+        n_loop = len(loop.instrs())
+        code = Code(loop.instrs(), loop.labels(), loop.label, n_loop, [fn.name] * n_loop)
+    instrs = code.instrs
+    body = lower_body(instrs, ua, set(code.labels.values()) - {0})
     to_body = {id(i): k for k, li in enumerate(body) for i in li.instrs}
     position = [to_body[id(i)] for i in instrs]  # instruction index -> body index
 
     values = {**fn.data, **(data or {})}
     run: Execution | None = None
-    errors: list[str] = []
-    if loop.has_branches:
+    if loop.has_branches and not errors:
         try:
             run = execute(
                 fn, loop, values,
                 memory.max_iterations_for(loop) if values else iterations * 2,
-                free_running=not values, accesses=bool(values and ua.caches),
+                free_running=not values, accesses=bool(values and ua.caches), program=program,
             )  # fmt: skip
         except InterpError as exc:
             errors.append(str(exc))
@@ -292,13 +311,14 @@ def analyze_loop(
                 by_it.setdefault(it, []).append(position[idx])
         for k, it in enumerate(window):
             mispredicted.update((k, b) for b in by_it.get(it, []))
-        stats = _branch_stats(instrs, run, misses)
+        stats = _branch_stats(code, run, misses)
     weights = _weights(body, paths)
 
     layout: Layout | None = None
     layout_error: str | None = None
     try:
-        layout = loop_layout(fn, loop)
+        fns = [fn, *(f for name in code.callees if program is not None and (f := program.function(name)))]
+        layout = code_layout(fns, instrs, code.loop_size)
     except LayoutError as exc:
         layout_error = str(exc)
     spans = None
@@ -333,7 +353,7 @@ def analyze_loop(
         bounds.append(
             Bound("branchements", per_iter * cost, f"{per_iter:.2f} mauvaise(s) prédiction(s)/itér. × ~{cost} cycles")
         )
-    latency = _load_latency(body, loop, ua, prof) if prof is not None else None
+    latency = _load_latency(body, instrs, ua, prof) if prof is not None else None
     sim = simulate(
         body,
         ua,
@@ -348,7 +368,7 @@ def analyze_loop(
     report = LoopReport(
         fn.name, loop, ua, body, bounds, chain, sim, memory=prof, memory_error="; ".join(errors) or None,
         branches=stats, predictor=predictor_kind, weights=weights, layout=layout, layout_error=layout_error,
-        source=source, delivery=delivery, taken=taken,
+        source=source, delivery=delivery, taken=taken, code=code,
     )  # fmt: skip
 
     metrics = {"cycles_per_iter": report.cycles_per_iter, "uops_per_iter": float(report.fused_uops)}
@@ -392,7 +412,7 @@ def _weights(body: list[LoweredInstr], paths: list[tuple[int, ...]] | None) -> l
     return [c / len(paths) for c in counts]
 
 
-def _branch_stats(instrs: list[IrInstr], run: Execution, misses: list[bool]) -> list[BranchStat]:
+def _branch_stats(code: Code, run: Execution, misses: list[bool]) -> list[BranchStat]:
     agg: dict[int, list[int]] = {}  # idx -> [executions, taken, mispredicted]
     for (_, idx, taken), miss in zip(run.branches, misses, strict=True):
         a = agg.setdefault(idx, [0, 0, 0])
@@ -402,17 +422,20 @@ def _branch_stats(instrs: list[IrInstr], run: Execution, misses: list[bool]) -> 
     out: list[BranchStat] = []
     n = max(1, run.iterations)
     for idx, (execs, n_taken, n_miss) in sorted(agg.items()):
-        instr = instrs[idx]
+        instr = code.instrs[idx]
         info = instr.branch
-        loop_edge = info is None or info.jumps_when_true
-        true_share = n_taken / execs if loop_edge else 1 - n_taken / execs
-        source = "boucle" if loop_edge else ("profil" if info is not None and info.profile else "données")
+        is_if = info is not None and not info.jumps_when_true
+        kind = "boucle" if code.is_back_edge(instr) else ("if" if is_if else "saut")
+        # if: share where the source condition holds (the jump skips the block when it is false)
+        true_share = 1 - n_taken / execs if is_if else n_taken / execs
+        profiled = info is not None and info.profile is not None
+        source = "boucle" if kind == "boucle" else ("profil" if profiled else "données")
         text = instr.source
+        if code.owner[idx] != code.owner[0]:
+            text = f"{code.owner[idx]}: {text}"
         if info is not None and info.profile is not None:
             text += f"  @branch({info.profile})"
-        out.append(
-            BranchStat(instr.line, text, "boucle" if loop_edge else "if", source, execs / n, true_share, n_miss / execs)
-        )
+        out.append(BranchStat(instr.line, text, kind, source, execs / n, true_share, n_miss / execs))
     return out
 
 
@@ -449,10 +472,15 @@ def _taken_hint(r: LoopReport) -> str:
         if ua.taken_branch_ports
         else ""
     )
+    advice = []
+    if r.code is not None and r.code.callees:
+        advice.append(f"recopie {', '.join(r.code.callees)} dans la boucle (call + ret = 2 sauts pris)")
+    if any(b.kind != "boucle" and b.condition_true < 0.5 for b in r.branches):
+        advice.append("organise les tests pour que le cas fréquent ne saute pas")
+    advice.append("déroule la boucle (un saut arrière pour plusieurs éléments)")
     return (
         f"{r.taken_per_iter:.2g} saut(s) pris par itération: le front-end en suit au plus {ua.taken_per_cycle} par "
-        f"cycle{ports}. Organise le if pour que le cas fréquent ne saute pas, ou déroule la boucle "
-        "(un saut arrière pour plusieurs éléments)."
+        f"cycle{ports}. Pistes: {' ; '.join(advice)}."
     )
 
 
@@ -498,7 +526,7 @@ def _hints(r: LoopReport, pb: float, pset: frozenset[int], fb: float, db: float)
         f"(≈{b.mispredicts_per_iter * cost:.1f} c/itér. perdus): une version sans branchement "
         "(setcc/cmov) ou des données triées/partitionnées éviteraient ces vidages du pipeline."
         for b in r.branches
-        if b.kind == "if" and b.mispredicts_per_iter * cost > 0.2 * max(r.cycles_per_iter, 1.0)
+        if b.kind != "boucle" and b.mispredicts_per_iter * cost > 0.2 * max(r.cycles_per_iter, 1.0)
     )
     if r.memory is not None:
         mb = r.memory_bound

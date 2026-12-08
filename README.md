@@ -68,8 +68,10 @@ les contrats de performance peuvent donc tourner en CI.
 | fonction | `fn nom(a: rdi, n: rsi) { ... }` : paramètres liés aux registres (ABI System V) |
 | variable | `var acc: ymm0` : un nom = un registre physique, vérifié sans alias |
 | instruction | mnémonique x86 Intel, opérandes = variables, registres, immédiats, `[base + index*k + disp]` |
-| boucle | `do { ... } while (i < n)` → `cmp` + `jcc` (comparaison non signée) |
+| boucle | `do { ... } while (i < n)` → `cmp` + `jcc` (non signé : `jb`) ; `while (signed i < n)` → `jl` |
 | contrat | `@expect(cycles_per_iter <= 1.5)`, `uops_per_iter`, `l1_misses_per_iter`, `mispredicts_per_iter` |
+| saut libre | `fin:` puis `jne fin`, `jmp fin` ; `@branch(taken = 5%)` devant un saut conditionnel ; un saut vers un label hors de la boucle la termine |
+| appel | `call f` (fonction du même fichier), `push`/`pop`, `ret` |
 | condition | `if (x >= 128) { ... } else { ... }` → `cmp` + saut inverse ; `@branch(taken = 30%)` ou `@branch(pattern = "TTN")` |
 | données | `@data(n = 1000000, a = uniform(0, 255))` avant `fn` : valeurs des paramètres et contenu des tableaux (`uniform`, `sorted`, `const`, `ramp`) |
 | commentaire | `// ...` |
@@ -143,6 +145,24 @@ et 1,2 en version sans branchement (`setae`).
 Le pipeline simule des itérations **échantillonnées sur tout le run**, pas une fenêtre contiguë :
 avec des données à phases (tableau trié), le mélange des chemins reste représentatif.
 
+### Appels et sauts libres
+
+L'interpréteur suit les appels : les instructions de la fonction appelée entrent dans le
+pipeline (marquées `↳ f:` dans le rapport), avec une vraie pile.
+
+- `call` écrit l'adresse de retour, `ret` la relit ; `push` écrit, `pop` relit. Mesures
+  uops.info : `call rel32` n'a pas d'uop de saut (le front-end s'en charge), `ret` = un load
+  et un saut sur p0/p6.
+- Le *stack engine* met à jour `rsp` au décodage : pas de chaîne de dépendances par `rsp`.
+  L'adresse de retour est prédite (RSB) : rien n'attend le load de `ret`.
+- `call` et `ret` sont deux sauts pris de plus par itération.
+- Les fonctions appelées ne peuvent pas encore contenir de boucle, et la récursion n'est pas
+  supportée.
+
+`examples/control.cl` : la même somme coûte 3,0 c/itér. avec un appel par élément, et 1,17 une
+fois le calcul recopié dans la boucle. L'exemple montre aussi une sortie anticipée (saut vers un
+label après la boucle) et un compte à rebours, qui exige `signed`.
+
 ### Front-end
 
 Les instructions passent par le front-end avant le renommage :
@@ -168,7 +188,7 @@ fois, la boucle descend à 1,5 c par élément. En décodage legacy, la premièr
 Non modélisés : le LSD (loop stream detector), les limites par ligne de l'uop cache, les
 pénalités de préfixes changeant la longueur, les restrictions du décodeur complexe.
 
-Hypothèses actuelles : pas d'aliasing store→load ;
+Hypothèses actuelles : pas d'aliasing store→load (y compris sur la pile) ;
 sans `@data`, loads toujours en L1. Latences et débits des caches : approximations
 (Chips and Cheese, Intel), à calibrer avec `cpu-lang bench`.
 
@@ -233,6 +253,7 @@ src/cpu_lang/
                  uops_info.py costs.py      # import uops.info, choix de la forme mesurée
                  data/adl-p.json           # mesures uops.info (CC BY 3.0)
   sim/           lower.py  analysis.py  pipeline.py
+                 code.py                          # la boucle et les fonctions qu'elle appelle
                  interp.py  cache.py  memory.py   # exécution, caches, bande passante
                  predictor.py                     # prédicteurs de branchement
                  frontend.py  layout.py           # front-end (DSB/MITE), disposition via `as`
@@ -253,7 +274,8 @@ src/cpu_lang/
 - [x] Front-end : uop cache, décodeurs legacy, sauts pris, tailles d'encodage et alignement
 - [ ] Front-end, suite : LSD, limites par ligne de l'uop cache, mesures (IDQ.*, DSB2MITE)
 - [ ] Modèle Gracemont (E-cores de l'Alder Lake)
-- [ ] Comparaisons signées dans `while`, labels et sauts libres, appels
+- [x] Comparaisons signées, labels et sauts libres, appels (pile, stack engine, RSB)
+- [ ] Fonctions appelées contenant des boucles, récursion
 - [ ] Cache d'instructions avec les appels : L1i, capacité de l'uop cache (choix DSB/MITE
       automatique), coût du premier passage, iTLB, BTB
 - [ ] Vue interactive (Textual)

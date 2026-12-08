@@ -132,7 +132,16 @@ class _ToSyntax(Transformer[Token, s.Module]):
         return s.Expect(str(ch[0]), str(ch[1]), float(ch[2]), meta.line)
 
     def cond(self, meta: Meta, ch: list[Any]) -> s.Cond:
-        return s.Cond(ch[0], str(ch[1]), ch[2], meta.line)
+        signed = bool(ch) and isinstance(ch[0], Token) and ch[0].type == "SIGNED"
+        lhs, op, rhs = ch[1:] if signed else ch
+        return s.Cond(lhs, str(op), rhs, meta.line, signed)
+
+    def label(self, meta: Meta, ch: list[Token]) -> s.Label:
+        return s.Label(str(ch[0]), meta.line)
+
+    def profiled_instr(self, meta: Meta, ch: list[Any]) -> s.Instr:
+        profile, instr = ch
+        return s.Instr(instr.mnemonic, instr.operands, instr.line, profile)
 
     def name(self, meta: Meta, ch: list[Token]) -> s.Name:
         return s.Name(str(ch[0]))

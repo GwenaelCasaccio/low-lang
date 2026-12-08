@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from enum import StrEnum
 
+from cpu_lang import isa
 from cpu_lang.registers import RegInfo, reg_info
 from cpu_lang.syntax import BranchProfile, Distribution, Expect
 
@@ -93,12 +94,18 @@ class IrLoop:
                 k += 1
         return out
 
+    def is_back_edge(self, instr: IrInstr) -> bool:
+        return instr.mnemonic in isa.JCC and _target(instr) == self.label
+
     @property
     def has_branches(self) -> bool:
-        """Control flow inside the body (besides the back-edge)."""
-        return any(i.branch is not None and not i.branch.jumps_when_true for i in self.instrs()) or any(
-            i.mnemonic == "jmp" for i in self.instrs()
-        )
+        """Control flow inside the body besides the back-edge: jumps, calls."""
+        return any(i.mnemonic in isa.CONTROL and not self.is_back_edge(i) for i in self.instrs())
+
+
+def _target(instr: IrInstr) -> str | None:
+    op = instr.operands[0] if instr.operands else None
+    return op.label if isinstance(op, LabelOp) else None
 
 
 type IrNode = IrInstr | IrLoop | IrLabel
@@ -126,10 +133,28 @@ class IrFunction:
         walk(self.body)
         return found
 
+    def code(self) -> tuple[list[IrInstr], dict[str, int]]:
+        """Straight instruction list of a function without loops, and label -> instruction index.
+
+        The function's own name labels its first instruction."""
+        instrs: list[IrInstr] = []
+        labels = {self.name: 0}
+        for n in self.body:
+            if isinstance(n, IrInstr):
+                instrs.append(n)
+            elif isinstance(n, IrLabel):
+                labels[n.name] = len(instrs)
+            else:
+                raise ValueError(f"{self.name} contient une boucle")
+        return instrs, labels
+
 
 @dataclass
 class Program:
     functions: list[IrFunction]
+
+    def function(self, name: str) -> IrFunction | None:
+        return next((f for f in self.functions if f.name == name), None)
 
 
 class Level(StrEnum):

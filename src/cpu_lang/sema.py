@@ -24,9 +24,19 @@ from cpu_lang.ir import (
 )
 from cpu_lang.registers import CALLEE_SAVED_SYSV, FLAGS, RegClass, needs_avx512, reg_info
 
-# Unsigned comparisons (cmp lhs, rhs ; j<cc> loop).
+# cmp lhs, rhs ; j<cc>. Unsigned by default, `signed` selects the signed condition codes.
 COND_JUMP = {"<": "jb", "<=": "jbe", ">": "ja", ">=": "jae", "==": "je", "!=": "jne"}
 INVERSE_JUMP = {"<": "jae", "<=": "ja", ">": "jbe", ">=": "jb", "==": "jne", "!=": "je"}
+COND_JUMP_SIGNED = {"<": "jl", "<=": "jle", ">": "jg", ">=": "jge", "==": "je", "!=": "jne"}
+INVERSE_JUMP_SIGNED = {"<": "jge", "<=": "jg", ">": "jle", ">=": "jl", "==": "jne", "!=": "je"}
+
+
+def _jump(c: s.Cond, *, inverse: bool) -> str:
+    if c.signed:
+        return (INVERSE_JUMP_SIGNED if inverse else COND_JUMP_SIGNED)[c.op]
+    return (INVERSE_JUMP if inverse else COND_JUMP)[c.op]
+
+
 DISTRIBUTIONS = {"uniform": 2, "sorted": 2, "const": 1, "ramp": 2}
 METRICS = frozenset({"cycles_per_iter", "uops_per_iter", "l1_misses_per_iter", "mispredicts_per_iter"})
 
@@ -43,6 +53,13 @@ class _Fn:
     uses_ymm: bool = False
     loop_count: int = 0
     if_count: int = 0
+    functions: frozenset[str] = frozenset()
+    labels: set[str] = field(default_factory=set)  # labels defined (source names)
+    jumps: list[tuple[str, int]] = field(default_factory=list)  # labels used, with the line
+    pushed: set[str] = field(default_factory=set)  # registers saved with push
+
+    def label(self, name: str) -> str:
+        return f".L{self.name}_{name}"
 
     def error(self, line: int, msg: str) -> None:
         self.diags.append(Diagnostic(Level.ERROR, line, msg))
@@ -145,10 +162,14 @@ class _Fn:
                 who = self.owner.get(canonical, canonical)
                 self.warn(instr.line, f"'{who}' est lu avant d'avoir reçu une valeur", key=f"undef:{canonical}")
                 self.defined.add(canonical)
+        if instr.mnemonic == "push" and regs:
+            self.pushed.add(regs[0].info.canonical)
+        if instr.mnemonic == "call":
+            self.defined.add("rax")  # return value
         if sem.dest_written and instr.operands and isinstance(instr.operands[0], RegOp):
             canonical = instr.operands[0].info.canonical
             self.defined.add(canonical)
-            if canonical in CALLEE_SAVED_SYSV:
+            if canonical in CALLEE_SAVED_SYSV and canonical not in self.pushed:
                 self.warn(
                     instr.line,
                     f"{canonical} est callee-saved (ABI System V): il doit être sauvegardé et restauré",
@@ -173,10 +194,35 @@ def _check_shape(fn: _Fn, instr: s.Instr) -> None:
 
 def _lower_instr(fn: _Fn, instr: s.Instr) -> IrInstr | None:
     _check_shape(fn, instr)
+    m = instr.mnemonic
+    if instr.profile is not None and m not in isa.JCC:
+        fn.error(instr.line, f"@branch ne s'applique qu'à un if ou à un saut conditionnel, pas à '{m}'")
+    if m in isa.JCC or m in {"jmp", "call"}:
+        return _lower_jump(fn, instr)
     ops = [fn.resolve(o, instr.line) for o in instr.operands]
     if any(o is None for o in ops):
         return None
-    ir = IrInstr(instr.mnemonic, tuple(o for o in ops if o is not None), instr.line, str(instr))
+    ir = IrInstr(m, tuple(o for o in ops if o is not None), instr.line, str(instr))
+    fn.track(ir)
+    return ir
+
+
+def _lower_jump(fn: _Fn, instr: s.Instr) -> IrInstr | None:
+    m = instr.mnemonic
+    if len(instr.operands) != 1 or not isinstance(instr.operands[0], s.Name):
+        fn.error(instr.line, f"'{m}' attend un nom de label" + (" (de fonction)" if m == "call" else ""))
+        return None
+    name = instr.operands[0].ident
+    if m == "call":
+        if name not in fn.functions:
+            fn.error(instr.line, f"call: fonction inconnue '{name}'")
+            return None
+        target = name
+    else:
+        fn.jumps.append((name, instr.line))
+        target = fn.label(name)
+    branch = BranchInfo(instr.profile, True) if m in isa.JCC else None
+    ir = IrInstr(m, (LabelOp(target),), instr.line, str(instr), branch)
     fn.track(ir)
     return ir
 
@@ -190,6 +236,11 @@ def _lower_block(fn: _Fn, stmts: tuple[s.Stmt, ...]) -> list[IrNode]:
             case s.Instr():
                 if (ir := _lower_instr(fn, stmt)) is not None:
                     out.append(ir)
+            case s.Label(name, line):
+                if name in fn.labels:
+                    fn.error(line, f"label '{name}' déjà défini")
+                fn.labels.add(name)
+                out.append(IrLabel(fn.label(name)))
             case s.Loop():
                 out.append(_lower_loop(fn, stmt))
             case s.If():
@@ -206,11 +257,9 @@ def _lower_if(fn: _Fn, stmt: s.If) -> list[IrNode]:
     out: list[IrNode] = []
     if (cmp := _lower_instr(fn, s.Instr("cmp", (c.lhs, c.rhs), c.line))) is not None:
         out.append(cmp)
-    jcc = INVERSE_JUMP[c.op]
+    jcc = _jump(c, inverse=True)
     target = else_label if stmt.orelse else end_label
-    branch = IrInstr(
-        jcc, (LabelOp(target),), c.line, f"{jcc} <si non ({c.lhs} {c.op} {c.rhs})>", BranchInfo(stmt.profile, False)
-    )
+    branch = IrInstr(jcc, (LabelOp(target),), c.line, f"{jcc} <si non ({c})>", BranchInfo(stmt.profile, False))
     fn.track(branch)
     out.append(branch)
     out += _lower_block(fn, stmt.then)
@@ -234,7 +283,7 @@ def _lower_loop(fn: _Fn, loop: s.Loop) -> IrLoop:
     cmp_src = s.Instr("cmp", (c.lhs, c.rhs), c.line)
     if (cmp := _lower_instr(fn, cmp_src)) is not None:
         body.append(cmp)
-    jcc = COND_JUMP[c.op]
+    jcc = _jump(c, inverse=False)
     branch = IrInstr(jcc, (LabelOp(label),), c.line, f"{jcc} <début de boucle>", BranchInfo(None, True))
     fn.track(branch)
     body.append(branch)
@@ -255,8 +304,9 @@ def _check_vzeroupper(fn: _Fn, body: list[IrNode]) -> None:
 def analyze(module: s.Module, *, avx512: bool = False) -> tuple[Program, list[Diagnostic]]:
     diags: list[Diagnostic] = []
     functions: list[IrFunction] = []
+    names = frozenset(f.name for f in module.functions)
     for f in module.functions:
-        fn = _Fn(f.name, avx512, diags)
+        fn = _Fn(f.name, avx512, diags, functions=names)
         fn.defined.add("rsp")
         for p in f.params:
             fn.bind(p.name, p.reg, p.line)
@@ -264,6 +314,9 @@ def analyze(module: s.Module, *, avx512: bool = False) -> tuple[Program, list[Di
                 fn.defined.add(info.canonical)
         body = _lower_block(fn, f.body)
         _check_vzeroupper(fn, body)
+        for label, line in fn.jumps:
+            if label not in fn.labels:
+                fn.error(line, f"label inconnu '{label}' dans {f.name}")
         params = {p.name: p.reg for p in f.params}
         for name, _ in (*f.data, *f.contents):
             if name not in params:
