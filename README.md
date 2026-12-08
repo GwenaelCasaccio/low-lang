@@ -254,4 +254,6 @@ src/cpu_lang/
 - [ ] Front-end, suite : LSD, limites par ligne de l'uop cache, mesures (IDQ.*, DSB2MITE)
 - [ ] Modèle Gracemont (E-cores de l'Alder Lake)
 - [ ] Comparaisons signées dans `while`, labels et sauts libres, appels
+- [ ] Cache d'instructions avec les appels : L1i, capacité de l'uop cache (choix DSB/MITE
+      automatique), coût du premier passage, iTLB, BTB
 - [ ] Vue interactive (Textual)
