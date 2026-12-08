@@ -79,6 +79,7 @@ class IrFunction:
     line: int
     names: dict[str, str] = field(default_factory=dict)  # variable -> register
     params: dict[str, str] = field(default_factory=dict)  # parameter -> register, in declaration order
+    data: dict[str, int] = field(default_factory=dict)  # @data: parameter values for the simulation
 
     def loops(self) -> list[IrLoop]:
         found: list[IrLoop] = []

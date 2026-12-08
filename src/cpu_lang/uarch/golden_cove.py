@@ -18,7 +18,7 @@ Load latencies: uops.info gives <= 5 cycles for `mov r64, m64`, and
 
 from __future__ import annotations
 
-from cpu_lang.uarch.model import Cost, Uarch, ports
+from cpu_lang.uarch.model import CacheSpec, Cost, Uarch, ports
 
 ALU = ports("0156B")
 NONE: tuple[frozenset[int], ...] = ()
@@ -42,6 +42,16 @@ GOLDEN_COVE = Uarch(
     avx512=False,  # disabled on Alder Lake client parts
     llvm_mcpu="alderlake",
     uops_data="adl-p.json",
+    # i7-1260P. Latencies and bandwidths are approximations (Chips and Cheese, Intel):
+    # the L3 is shared with the other cores, DRAM is LPDDR5/DDR4 depending on the laptop.
+    # fill bandwidth: L2->L1 64 B/cycle, L3->L2 ~20 B/cycle per core, DRAM->L3 ~7 B/cycle per core
+    caches=(
+        CacheSpec("L1", 48 * 1024, 12, 5, 64.0),
+        CacheSpec("L2", 1280 * 1024, 10, 15, 20.0),
+        CacheSpec("L3", 18 * 1024 * 1024, 12, 60, 7.0),
+    ),
+    dram_latency=400,
+    fill_buffers=16,
     sources=("uops.info (ADL-P)", "Agner Fog, instruction tables", "Chips and Cheese, Golden Cove"),
     costs={
         # --- integer ---

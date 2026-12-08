@@ -110,9 +110,24 @@ def sim(  # noqa: PLR0917 - typer maps parameters to CLI options
     compare: Annotated[
         bool, typer.Option("--compare", "-c", help="comparer avec llvm-mca (second modèle, sans permissions)")
     ] = False,
+    data: Annotated[
+        list[str] | None, typer.Option("--data", "-d", help="valeur d'un paramètre, ex. n=1000000 (active les caches)")
+    ] = None,
+    cold: Annotated[bool, typer.Option(help="cache froid (sinon: appels répétés)")] = False,
+    prefetch: Annotated[bool, typer.Option(help="simuler les prefetchers matériels")] = True,
 ) -> None:
     """Simule les boucles sur le modèle de microarchitecture et vérifie les @expect."""
     program, ua = _load(file, uarch)
+    values: dict[str, int] = {}
+    for item in data or []:
+        name, sep, raw = item.partition("=")
+        try:
+            values[name.strip()] = int(raw, 0)
+        except ValueError:
+            sep = ""
+        if not sep:
+            err.print(f"[bold red]erreur:[/] --data attend nom=valeur, reçu '{item}'")
+            raise typer.Exit(2)
     failed = False
     found = False
     for fn in program.functions:
@@ -123,7 +138,16 @@ def sim(  # noqa: PLR0917 - typer maps parameters to CLI options
             if not loop.is_innermost:
                 console.print(f"[dim]{fn.name}: boucle ligne {loop.line} non simulée (contient une boucle)[/]")
                 continue
-            report = analyze_loop(fn, loop, ua, iterations)
+            with console.status(f"simulation de {fn.name}..."):
+                report = analyze_loop(
+                    fn,
+                    loop,
+                    ua,
+                    iterations,
+                    data={k: v for k, v in values.items() if k in fn.params},
+                    warm=not cold,
+                    prefetch=prefetch,
+                )
             other = None
             if compare:
                 try:

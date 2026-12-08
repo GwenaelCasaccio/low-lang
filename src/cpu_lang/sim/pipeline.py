@@ -10,10 +10,13 @@ Model (deliberately simple, every simplification is a stated hypothesis):
 from __future__ import annotations
 
 from collections import deque
+from collections.abc import Callable
 from dataclasses import dataclass, field
 
-from cpu_lang.sim.lower import LoweredInstr, Uop
+from cpu_lang.sim.lower import LoweredInstr, Uop, UopKind
 from cpu_lang.uarch.model import Uarch
+
+type LoadLatency = Callable[[int, int], int]  # (iteration, body index) -> load-to-use latency
 
 
 @dataclass(eq=False)
@@ -21,6 +24,7 @@ class _UopState:
     uop: Uop
     inst: _InstState
     deps: list[_UopState]
+    latency: int = 0
     dispatch: int | None = None
     complete: int | None = None
     port: int | None = None
@@ -73,7 +77,9 @@ class SimResult:
         return instrs_per_iter / self.cycles_per_iter if self.cycles_per_iter else 0.0
 
 
-def simulate(body: list[LoweredInstr], ua: Uarch, iterations: int = 200) -> SimResult:
+def simulate(
+    body: list[LoweredInstr], ua: Uarch, iterations: int = 200, load_latency: LoadLatency | None = None
+) -> SimResult:
     stream = deque((it, idx) for it in range(iterations) for idx in range(len(body)))
     rat: dict[str, _UopState] = {}
     rob: deque[_InstState] = deque()
@@ -82,6 +88,8 @@ def simulate(body: list[LoweredInstr], ua: Uarch, iterations: int = 200) -> SimR
     eliminated: list[_UopState] = []
     retired: list[_InstState] = []
     usage = dict.fromkeys(range(ua.port_count), 0)
+    l1_latency = min(ua.load_latency_gpr, ua.load_latency_vec)
+    fill_buffers: list[int] = []  # completion cycles of the L1 misses in flight
     cycle = 0
 
     while stream or rob:
@@ -109,6 +117,7 @@ def simulate(body: list[LoweredInstr], ua: Uarch, iterations: int = 200) -> SimR
 
         # --- dispatch (oldest first) -----------------------------------------
         free = set(range(ua.port_count))
+        fill_buffers = [c for c in fill_buffers if c > cycle]
         for u in scheduler:
             ready = u.ready_at()
             if ready is None or ready > cycle:
@@ -116,10 +125,15 @@ def simulate(body: list[LoweredInstr], ua: Uarch, iterations: int = 200) -> SimR
             choices = u.uop.ports & free
             if not choices:
                 continue
+            miss = u.uop.kind is UopKind.LOAD and u.latency > l1_latency
+            if miss and len(fill_buffers) >= ua.fill_buffers:
+                continue  # every fill buffer is busy: the L1 miss waits
             port = min(choices, key=lambda p: (usage[p], p))
             free.discard(port)
             usage[port] += 1
-            u.port, u.dispatch, u.complete = port, cycle, cycle + u.uop.latency
+            u.port, u.dispatch, u.complete = port, cycle, cycle + u.latency
+            if miss:
+                fill_buffers.append(u.complete)
         scheduler = [u for u in scheduler if u.dispatch is None]
 
         # --- rename -----------------------------------------------------------
@@ -138,7 +152,10 @@ def simulate(body: list[LoweredInstr], ua: Uarch, iterations: int = 200) -> SimR
             for uop in li.uops:
                 deps = [rat[r] for r in uop.reg_srcs if r in rat]
                 deps += [inst.uops[j] for j in uop.uop_srcs]
-                state = _UopState(uop, inst, deps)
+                latency = uop.latency
+                if uop.kind is UopKind.LOAD and load_latency is not None:
+                    latency = load_latency(it, idx)
+                state = _UopState(uop, inst, deps, latency)
                 inst.uops.append(state)
                 if uop.ports:
                     scheduler.append(state)

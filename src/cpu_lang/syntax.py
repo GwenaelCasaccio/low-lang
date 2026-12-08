@@ -114,6 +114,7 @@ class Function:
     params: tuple[Param, ...]
     body: tuple[Stmt, ...]
     line: int
+    data: tuple[tuple[str, int], ...] = ()  # @data(n = 4096): parameter values for the simulation
 
 
 @dataclass

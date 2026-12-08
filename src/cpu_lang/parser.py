@@ -46,8 +46,17 @@ class _ToSyntax(Transformer[Token, s.Module]):
         return str(target), str(uarch) if uarch is not None else None
 
     def function(self, meta: Meta, ch: list[Any]) -> s.Function:
+        data: tuple[tuple[str, int], ...] = ()
+        if ch and isinstance(ch[0], tuple):
+            data, ch = ch[0], ch[1:]
         name, *params, body = ch
-        return s.Function(str(name), tuple(p for p in params if p is not None), body, meta.line)
+        return s.Function(str(name), tuple(p for p in params if p is not None), body, meta.line, data)
+
+    def data_attr(self, meta: Meta, ch: list[tuple[str, int]]) -> tuple[tuple[str, int], ...]:
+        return tuple(ch)
+
+    def data_item(self, meta: Meta, ch: list[Token]) -> tuple[str, int]:
+        return str(ch[0]), _int(ch[1])
 
     def param(self, meta: Meta, ch: list[Token]) -> s.Param:
         return s.Param(str(ch[0]), str(ch[1]), meta.line)

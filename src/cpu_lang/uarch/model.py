@@ -4,6 +4,16 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
+
+@dataclass(frozen=True)
+class CacheSpec:
+    name: str
+    size: int
+    ways: int
+    latency: int  # load-to-use, cycles
+    fill_bytes_per_cycle: float  # bandwidth of the link from the level below into this cache
+
+
 PORT_DIGITS = {**{str(i): i for i in range(10)}, "A": 10, "B": 11}
 
 
@@ -49,6 +59,9 @@ class Uarch:
     avx512: bool
     llvm_mcpu: str | None = None  # model name for llvm-mca -mcpu=
     uops_data: str | None = None  # measured costs, file in uarch/data/
+    caches: tuple[CacheSpec, ...] = ()
+    dram_latency: int = 300
+    fill_buffers: int = 16  # outstanding L1 misses
     costs: dict[str, Cost] = field(default_factory=dict)
     sources: tuple[str, ...] = ()
 

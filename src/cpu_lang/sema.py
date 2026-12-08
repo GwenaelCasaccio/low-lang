@@ -24,7 +24,7 @@ from cpu_lang.registers import CALLEE_SAVED_SYSV, FLAGS, RegClass, needs_avx512,
 
 # Unsigned comparisons (cmp lhs, rhs ; j<cc> loop).
 COND_JUMP = {"<": "jb", "<=": "jbe", ">": "ja", ">=": "jae", "==": "je", "!=": "jne"}
-METRICS = frozenset({"cycles_per_iter", "uops_per_iter"})
+METRICS = frozenset({"cycles_per_iter", "uops_per_iter", "l1_misses_per_iter"})
 
 
 @dataclass
@@ -232,6 +232,9 @@ def analyze(module: s.Module, *, avx512: bool = False) -> tuple[Program, list[Di
         body = _lower_block(fn, f.body)
         _check_vzeroupper(fn, body)
         params = {p.name: p.reg for p in f.params}
-        functions.append(IrFunction(f.name, body, f.line, dict(fn.names), params))
+        for name, _ in f.data:
+            if name not in params:
+                fn.error(f.line, f"@data: '{name}' n'est pas un paramètre de {f.name}")
+        functions.append(IrFunction(f.name, body, f.line, dict(fn.names), params, dict(f.data)))
     diags.sort(key=lambda d: d.line)
     return Program(functions), diags

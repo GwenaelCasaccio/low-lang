@@ -50,6 +50,8 @@ uv run cpu-lang build examples/dot.cl -o dot.o # assemble avec GNU as
 uv run cpu-lang sim   examples/dot.cl          # simulation + vérification des @expect
 uv run cpu-lang sim   examples/dot.cl -t 3 -f dot_4acc   # timeline sur 3 itérations, une seule fonction
 uv run cpu-lang sim   examples/dot.cl --compare  # second avis : llvm-mca (-mcpu=alderlake)
+uv run cpu-lang sim   examples/stream.cl --data n=1000000   # simulation des caches pour cette taille
+uv run cpu-lang sim   examples/stream.cl --no-prefetch --cold  # sans prefetcher, cache froid
 uv run cpu-lang bench examples/dot.cl          # mesure sur le CPU réel (compteurs PMU)
 uv run cpu-lang uarch info vfmadd231ps         # coûts mesurés d'une instruction, toutes formes
 uv run cpu-lang uarch import-uops              # régénère les données depuis uops.info
@@ -67,7 +69,8 @@ les contrats de performance peuvent donc tourner en CI.
 | variable | `var acc: ymm0` : un nom = un registre physique, vérifié sans alias |
 | instruction | mnémonique x86 Intel, opérandes = variables, registres, immédiats, `[base + index*k + disp]` |
 | boucle | `do { ... } while (i < n)` → `cmp` + `jcc` (comparaison non signée) |
-| contrat | `@expect(cycles_per_iter <= 1.5)`, `@expect(uops_per_iter <= 8)` |
+| contrat | `@expect(cycles_per_iter <= 1.5)`, `uops_per_iter`, `l1_misses_per_iter` |
+| données | `@data(n = 1000000)` avant `fn` : valeurs des paramètres, active la simulation des caches |
 | commentaire | `// ...` |
 
 Vérifications : registres inconnus ou partagés, AVX-512 absent de la cible,
@@ -85,8 +88,27 @@ arité des instructions.
 3. **Pipeline cycle par cycle** (`sim/pipeline.py`) : renommage in-order, ROB,
    dispatch out-of-order (le plus ancien prêt d'abord), retrait in-order.
 
-Hypothèses actuelles : loads toujours en L1, branchements toujours prédits,
-pas d'aliasing store→load.
+4. **Caches** (`sim/interp.py`, `sim/cache.py`, `sim/memory.py`), activés dès que les tailles
+   sont connues (`@data` ou `--data`) :
+   - un interpréteur exécute les calculs entiers (`add`, `lea`, `cmp`/`jcc`…) avec les valeurs
+     des paramètres et produit la trace exacte des adresses. Les tableaux sont alloués à des
+     adresses distinctes. Si l'adresse dépend d'une valeur chargée (pointer chasing), la
+     simulation est refusée plutôt que devinée ;
+   - L1D 48 Ko, L2 1,25 Mo et L3 18 Mo, associatifs et LRU, avec un prefetcher « next line » en L1
+     et un streamer en L2 (désactivables : `--no-prefetch`) ;
+   - par défaut, on simule des **appels répétés** (les données restent en cache si elles tiennent),
+     comme le banc de mesure ; `--cold` pour un cache froid ;
+   - chaque load reçoit dans le pipeline la latence du niveau qui l'a servi, avec 16 miss L1 en
+     vol au maximum (fill buffers) ;
+   - une **borne de bande passante** par niveau (octets par itération / octets par cycle). Le
+     pipeline ne modélise pas le débit, donc le résultat annoncé est le maximum des deux.
+
+   Avec `examples/stream.cl`, la même boucle est limitée par le calcul (32 Ko, 2,0 c/itér.),
+   par le L3 (4 Mo, 6,4 c/itér.) ou par la DRAM (64 Mo, 18,3 c/itér.).
+
+Hypothèses actuelles : branchements toujours prédits, pas d'aliasing store→load ;
+sans `@data`, loads toujours en L1. Latences et débits des caches : approximations
+(Chips and Cheese, Intel), à calibrer avec `cpu-lang bench`.
 
 ### D'où viennent les coûts
 
@@ -149,6 +171,7 @@ src/cpu_lang/
                  uops_info.py costs.py      # import uops.info, choix de la forme mesurée
                  data/adl-p.json           # mesures uops.info (CC BY 3.0)
   sim/           lower.py  analysis.py  pipeline.py
+                 interp.py  cache.py  memory.py   # trace d'adresses, caches, bande passante
   mca.py                                   # comparaison avec llvm-mca
   bench.py       harness.c                 # mesure PMU sur le CPU réel
   report.py      cli.py                    # rendu terminal (Rich), CLI (Typer)
@@ -160,7 +183,7 @@ src/cpu_lang/
 - [x] Validation PMU : harnais de bench épinglé sur un P-core, comparaison simulé / mesuré
 - [x] Second avis llvm-mca
 - [ ] Compteurs par port (UOPS_DISPATCHED.*) pour valider la pression par port
-- [ ] Simulateur de caches (L1/L2/L3, LRU) et profils d'accès déclarés
+- [x] Simulateur de caches (L1/L2/L3, LRU, prefetchers) et tailles déclarées (`@data`)
 - [ ] Prédicteur de branchement (bimodal → gshare → TAGE) et profils de données (`@branch(...)`)
 - [ ] Front-end : uop cache, LSD, limites de branchements pris, alignement
 - [ ] Modèle Gracemont (E-cores de l'Alder Lake)

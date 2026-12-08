@@ -4,7 +4,9 @@ start: _NL? (target_decl | function)*
 
 target_decl: "target" NAME ("uarch" NAME)? _NL
 
-function: "fn" NAME "(" [param ("," param)*] ")" block _NL
+function: data_attr? "fn" NAME "(" [param ("," param)*] ")" block _NL
+data_attr: "@data" "(" data_item ("," data_item)* ")" _NL
+data_item: NAME "=" INT
 param: NAME ":" NAME
 
 block: "{" _NL stmt* "}"

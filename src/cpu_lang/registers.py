@@ -63,7 +63,7 @@ REGISTERS = _build()
 
 
 def reg_info(name: str) -> RegInfo | None:
-    return REGISTERS.get(name.lower())
+    return REGISTERS.get(name) or REGISTERS.get(name.lower())
 
 
 def needs_avx512(info: RegInfo) -> bool:

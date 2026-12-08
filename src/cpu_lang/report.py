@@ -33,8 +33,11 @@ def _summary(r: LoopReport) -> Table:
     t.add_column()
     sim = r.sim
     n_instrs = sum(len(li.instrs) for li in r.body)
-    t.add_row("cycles / itération", Text(f"{sim.cycles_per_iter:.2f}", style="bold cyan"))
-    t.add_row("IPC", f"{sim.ipc(n_instrs):.2f}  ({n_instrs} instructions)")
+    cpi = Text(f"{r.cycles_per_iter:.2f}", style="bold cyan")
+    if r.bandwidth_limited:
+        cpi.append(f"  limité par la bande passante mémoire (pipeline seul: {sim.cycles_per_iter:.2f})", style="")
+    t.add_row("cycles / itération", cpi)
+    t.add_row("IPC", f"{n_instrs / r.cycles_per_iter if r.cycles_per_iter else 0:.2f}  ({n_instrs} instructions)")
     t.add_row("uops / itération", f"{r.fused_uops} fusionnés (renommage) · {r.unfused_uops} exécutés (ports)")
     worst = r.bottleneck
     for b in r.bounds:
@@ -85,7 +88,7 @@ def _ports_table(r: LoopReport) -> Table:
         t.add_row(
             str(li.line), text, *(cell(r.sim.port_usage[idx].get(p, 0.0)) for p in used), Text("; ".join(li.notes))
         )
-    cpi = r.sim.cycles_per_iter or 1.0
+    cpi = r.sim.cycles_per_iter or 1.0  # port occupancy of the pipeline run
     totals = [r.sim.port_totals.get(p, 0.0) for p in used]
     t.add_section()
     t.add_row("", Text("total", style="bold"), *(Text(f"{v:.2f}", style="bold") for v in totals), "")
@@ -136,6 +139,48 @@ def _timeline(r: LoopReport, iterations: int, max_width: int) -> Table:
     return t
 
 
+def _memory_section(r: LoopReport) -> list[Table | Text]:
+    prof = r.memory
+    assert prof is not None
+    data = ", ".join(f"{k}={v}" for k, v in prof.data.items())
+    mode = "appels répétés (données déjà en cache si elles tiennent)" if prof.warm else "cache froid"
+    head = Text.assemble(
+        ("mémoire: ", "bold"),
+        f"{data} · empreinte {_bytes(prof.footprint)} · {prof.iterations} itérations · {mode} · "
+        f"prefetch {'actif' if prof.prefetch else 'désactivé'}",
+    )
+    t = Table(box=box.SIMPLE_HEAD, padding=(0, 1), title="niveau qui sert chaque load", title_style="bold")
+    t.add_column("ligne", justify="right", style="dim")
+    t.add_column("instruction")
+    for name in prof.level_names:
+        t.add_column(name, justify="right")
+    styles = ["green", "yellow", "dark_orange", "bold red"]
+    instrs = r.loop.instrs()
+    for idx, counts in sorted(prof.per_instr.items()):
+        total = sum(counts.values()) or 1
+        cells = []
+        for lvl in range(len(prof.level_names)):
+            share = counts.get(lvl, 0) / total
+            cells.append(Text(f"{share:.0%}" if share else "", style=styles[min(lvl, 3)] if share >= 0.05 else ""))
+        t.add_row(str(instrs[idx].line), Text(instrs[idx].source), *cells)
+    traffic = " · ".join(
+        f"{prof.level_names[k + 1]}→{prof.level_names[k]} {v:.0f} o" for k, v in enumerate(prof.traffic) if v
+    )
+    foot = Text.assemble(
+        ("trafic par itération (avec prefetch): ", "bold"),
+        traffic or "aucun (tout reste en L1)",
+        f" · miss L1 par itération: {prof.l1_misses_per_iter():.2f}",
+    )
+    return [head, t, foot]
+
+
+def _bytes(n: int) -> str:
+    for unit, size in (("Mo", 1 << 20), ("Ko", 1 << 10)):
+        if n >= size:
+            return f"{n / size:.1f} {unit}"
+    return f"{n} o"
+
+
 def _mca_section(r: LoopReport, mca: McaResult) -> list[Table | Text]:
     ours = r.sim.cycles_per_iter
     gap = mca.error_of(ours)
@@ -173,6 +218,9 @@ def _mca_section(r: LoopReport, mca: McaResult) -> list[Table | Text]:
 
 
 def print_loop(console: Console, r: LoopReport, *, timeline_iters: int = 2, mca: McaResult | None = None) -> None:
+    hypotheses = HYPOTHESES
+    if r.memory is not None:
+        hypotheses = hypotheses.replace("loads toujours en L1", "caches simulés (LRU, prefetch simplifié)")
     title = Text.assemble(
         (r.function, "bold"),
         f" · boucle ligne {r.loop.line} · ",
@@ -184,12 +232,14 @@ def print_loop(console: Console, r: LoopReport, *, timeline_iters: int = 2, mca:
         chain = " → ".join(f"{r.body[i].text} (l.{r.body[i].line})" for i in r.chain)
         parts.append(Text.assemble(("chaîne critique: ", "bold magenta"), chain))
     parts.extend(Text.assemble(("→ ", "bold yellow"), h) for h in r.hints)
+    if r.memory is not None:
+        parts.extend(_memory_section(r))
     if mca is not None:
         parts.extend(_mca_section(r, mca))
     if timeline_iters > 0:
         parts.append(_timeline(r, timeline_iters, max(console.width - 60, 30)))
         parts.append(Text(TIMELINE_LEGEND, style="dim"))
-    parts.append(Text(HYPOTHESES, style="dim italic"))
+    parts.append(Text(hypotheses, style="dim italic"))
     style = "red" if r.failed else "blue"
     console.print(Panel(Group(*parts), title=title, title_align="left", border_style=style))
 
@@ -219,7 +269,7 @@ def print_bench(console: Console, results: list[BenchResult]) -> None:
         n_instrs = sum(len(li.instrs) for li in r.report.body)
         t.add_row(
             Text(r.function, style="bold"),
-            f"{r.report.sim.cycles_per_iter:.2f}",
+            f"{r.report.cycles_per_iter:.2f}",
             Text(f"{r.cycles_per_iter:.2f}", style="bold cyan"),
             Text(f"{err:+.0%}", style=style),
             f"{r.report.sim.ipc(n_instrs):.2f} / {r.ipc:.2f}",

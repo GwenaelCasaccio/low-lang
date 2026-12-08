@@ -1,0 +1,132 @@
+"""Set-associative cache hierarchy with simple hardware prefetchers.
+
+Model (each simplification is stated):
+  - LRU replacement, 64-byte lines, write-allocate; a line found at level k is
+    copied into every level above it (no strict inclusion/exclusion policy)
+  - L1 "next line" prefetcher: an L1 miss on line L also brings L+1
+  - L2 streamer: two consecutive line accesses in the same direction inside a
+    4 KiB page trigger the prefetch of the next `distance` lines into L2/L3
+  - prefetched lines are assumed to arrive in time; their cost shows in the
+    bandwidth bound (bytes per iteration crossing each level)
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+
+from cpu_lang.uarch.model import CacheSpec
+
+LINE = 64
+PAGE_LINES = 4096 // LINE
+
+
+class _Cache:
+    def __init__(self, spec: CacheSpec) -> None:
+        self.spec = spec
+        self.n_sets = max(1, spec.size // (LINE * spec.ways))
+        self.sets: list[dict[int, None]] = [{} for _ in range(self.n_sets)]
+
+    def lookup(self, line: int) -> bool:
+        s = self.sets[line % self.n_sets]
+        if line in s:
+            del s[line]
+            s[line] = None  # most recently used
+            return True
+        return False
+
+    def insert(self, line: int) -> None:
+        s = self.sets[line % self.n_sets]
+        if line in s:
+            del s[line]
+        elif len(s) >= self.spec.ways:
+            del s[next(iter(s))]  # least recently used
+        s[line] = None
+
+
+@dataclass
+class _Stream:
+    last: int
+    direction: int = 0
+    confidence: int = 0
+    ahead: int | None = None  # furthest line already prefetched
+
+
+@dataclass
+class Hierarchy:
+    specs: tuple[CacheSpec, ...]
+    prefetch: bool = True
+    l2_distance: int = 8
+    fills: list[int] = field(default_factory=list)  # lines filled into each level (demand + prefetch)
+    _caches: list[_Cache] = field(default_factory=list)
+    _streams: dict[int, _Stream] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        self._caches = [_Cache(s) for s in self.specs]
+        self.fills = [0] * len(self.specs)
+
+    @property
+    def memory_level(self) -> int:
+        return len(self.specs)
+
+    def _fetch(self, line: int, into: int) -> int:
+        """Bring `line` into level `into` and above; return where it was found."""
+        caches = self._caches
+        found = len(caches)
+        for k in range(into, found):
+            c = caches[k]
+            s = c.sets[line % c.n_sets]
+            if line in s:
+                del s[line]
+                s[line] = None
+                found = k
+                break
+        for k in range(found - 1, into - 1, -1):
+            c = caches[k]
+            s = c.sets[line % c.n_sets]
+            if len(s) >= c.spec.ways:
+                del s[next(iter(s))]
+            s[line] = None
+            self.fills[k] += 1
+        return found
+
+    def access(self, address: int, size: int = 1) -> int:
+        """Demand access; returns the level that served it (0 = L1, len(specs) = memory)."""
+        first, last = address // LINE, (address + max(size, 1) - 1) // LINE
+        if first == last and self._caches[0].lookup(first):  # fast path: L1 hit
+            return 0
+        level = 0
+        for line in range(first, last + 1):
+            found = self._fetch(line, 0)
+            level = max(level, found)
+            if self.prefetch and found > 0:
+                self._prefetch(line)
+        return level
+
+    def _prefetch(self, line: int) -> None:
+        self._fetch(line + 1, 0)  # L1 next-line
+        if len(self._caches) < 2:
+            return
+        page = line // PAGE_LINES
+        st = self._streams.get(page)
+        if st is None:
+            self._streams[page] = _Stream(line)
+            return
+        step = line - st.last
+        direction = (step > 0) - (step < 0)
+        if direction and direction == st.direction:
+            st.confidence += 1
+        else:
+            st.confidence = 0
+        if direction != st.direction:
+            st.ahead = None
+        st.direction, st.last = direction, line
+        if st.confidence >= 1:
+            start = line + direction
+            if st.ahead is not None and (st.ahead - line) * direction > 0:
+                start = st.ahead + direction
+            stop = line + self.l2_distance * direction
+            for target in range(start, stop + direction, direction):
+                if target // PAGE_LINES != page:
+                    break
+                self._fetch(target, 1)
+                st.ahead = target

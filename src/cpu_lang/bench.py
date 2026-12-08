@@ -67,7 +67,7 @@ class BenchResult:
     @property
     def error(self) -> float:
         """Relative error of the simulator against the measurement."""
-        return (self.report.sim.cycles_per_iter - self.cycles_per_iter) / self.cycles_per_iter
+        return (self.report.cycles_per_iter - self.cycles_per_iter) / self.cycles_per_iter
 
     def per_iter(self, field: str) -> float | None:
         lo, hi = (getattr(r, field) for r in self.runs)
