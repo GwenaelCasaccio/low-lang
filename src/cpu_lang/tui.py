@@ -130,7 +130,7 @@ class CpuLangApp(App[None]):
             self.show_error("\n".join(f"{self.path}:{d.line}: {d.message}" for d in errors))
             return
         self.program = program
-        self.targets = [Target(f, lp) for f in program.functions for lp in f.loops() if lp.is_innermost]
+        self.targets = [Target(f, lp) for f in program.functions for lp in f.loops()]
         loops = self.query_one("#loops", ListView)
         loops.clear()
         for t in self.targets:

@@ -42,6 +42,7 @@ run = [
     "uv run cpu-lang sim examples/expr.cl --no-strict -t 0 --uarch all",
     "uv run cpu-lang explore examples/expr.cl -f dot --set U=1,2,4,6,8 --per 8*U",
     "uv run cpu-lang sim examples/gemm.cl --no-strict -t 0 --uarch all",
+    "uv run cpu-lang sim examples/nest.cl --no-strict -t 0",
     "uv run cpu-lang explore examples/gemm.cl -f kernel --set MR=2,4,6,8 --set NR=2,3 --per MR*NR",
     "uv run cpu-lang sim examples/frontend.cl --no-strict -t 0 --uarch gracemont",
 ]

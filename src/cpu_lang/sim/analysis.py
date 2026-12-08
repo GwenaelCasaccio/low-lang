@@ -74,14 +74,16 @@ def dependency_bound(
     Returns cycles per iteration and the body indices of the instructions on the critical chain.
     `paths`: body indices executed in each iteration (cycled), default the whole body.
     """
-    type Key = tuple[int, int]
+    type Key = tuple[int, int]  # (iteration, position in that iteration's path): an instruction of
+    # an inner loop runs several times per iteration, each execution is its own node
     full = tuple(range(len(body)))
     ready: dict[str, tuple[int, Key]] = {}
     finish: dict[Key, int] = {}
     pred: dict[Key, Key | None] = {}
+    index: dict[Key, int] = {}
     last: dict[int, int] = {}  # iteration -> latest finish
     for it in range(iterations):
-        for idx in paths[it % len(paths)] if paths else full:
+        for seq, idx in enumerate(paths[it % len(paths)] if paths else full):
             li = body[idx]
             done: list[tuple[int, Key | None]] = []
             for u in li.uops:
@@ -94,10 +96,11 @@ def dependency_bound(
                         start, src = done[j]
                 done.append((start + u.latency, src))
                 for wr in u.writes:
-                    ready[wr] = (start + u.latency, (it, idx))
+                    ready[wr] = (start + u.latency, (it, seq))
             end, src = max(done, default=(0, None), key=lambda d: d[0])
-            finish[(it, idx)] = end
-            pred[(it, idx)] = src
+            finish[(it, seq)] = end
+            pred[(it, seq)] = src
+            index[(it, seq)] = idx
             last[it] = max(last.get(it, 0), end)
 
     hi, lo = iterations - 1, iterations // 2
@@ -109,7 +112,7 @@ def dependency_bound(
     node: Key | None = head
     while node is not None and node[0] >= hi - 3:
         if node[0] == hi - 2:
-            chain.add(node[1])
+            chain.add(index[node])
         node = pred.get(node)
     return bound, sorted(chain)
 

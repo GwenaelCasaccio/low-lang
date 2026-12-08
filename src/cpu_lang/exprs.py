@@ -808,6 +808,9 @@ class Lowerer:
                 t = typed[0] if typed else TYPES["u64"]
             self.type = t
             if isinstance(stmt.target, s.Name) and t.pointee is not None and stmt.op in ("+", "-"):
+                if isinstance(stmt.value, s.Name) and stmt.op == "+":
+                    self.advance_by(stmt.target, stmt.value, t.pointee)
+                    return self.out
                 stmt = self.advance(stmt, t.pointee)
             self.check(
                 s.BinOp(stmt.op, stmt.target, stmt.value) if stmt.op or isinstance(stmt.target, s.Index) else stmt.value
@@ -825,10 +828,22 @@ class Lowerer:
             return []
         return self.out
 
+    def advance_by(self, target: s.Name, count: s.Name, elem: str) -> None:
+        """`a += n` on a ptr<f32>, n a variable: `lea a, [a + n*4]` (one instruction, flags untouched)."""
+        ct = self.fn.var_type(count.ident, self.line)
+        if ct is None:
+            raise _LoweringError
+        if ct.cls is not RegClass.GPR or ct.pointee is not None or ct.name == "ptr":
+            raise self.fail(f"'{target} += {count}': '{count}' doit être un entier (nombre d'éléments)")
+        if target.ident in self.fn.spills or count.ident in self.fn.spills:
+            raise self.fail(f"'{target} += {count}': variable en mémoire (spill), lea lit des registres")
+        a, n = self.reg(target), self.reg(count)
+        self.emit("lea", a, MemOp(a.info.canonical, n.info.canonical, ELEM_SIZE[elem]))
+
     def advance(self, stmt: s.Assign, elem: str) -> s.Assign:
         """`a += 6` on a ptr<f32> moves by 6 elements: `add a, 24` (like C)."""
         if not isinstance(stmt.value, s.Imm):
-            raise self.fail(f"'{stmt}': un pointeur typé avance d'une constante (en éléments de {elem})")
+            raise self.fail(f"'{stmt}': un pointeur typé avance d'une constante ou d'une variable (+= n)")
         return s.Assign(stmt.target, stmt.op, s.Imm(stmt.value.value * ELEM_SIZE[elem]), stmt.line)
 
     def store(self, stmt: s.Assign, value: s.Expr) -> None:

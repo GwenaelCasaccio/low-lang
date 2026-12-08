@@ -322,18 +322,41 @@ def initial_registers(fn: IrFunction, data: dict[str, int]) -> dict[str, int]:
     return setup(fn, data)[0]
 
 
+MAX_PROLOGUE = 2_000_000  # instructions executed before reaching the simulated loop
+
+
 def _start(fn: IrFunction, loop: IrLoop, data: dict[str, int]) -> _Machine:
+    """The machine at the first entry into `loop`: the function runs from its start, jumps and
+    earlier loops included (an inner loop: its first entry, in the first outer iteration; a tail
+    loop: after the main loop, with the index it left)."""
     regs, buffers = setup(fn, data)
     machine = _Machine(buffers)
     machine.regs.update(regs)
-    for node in fn.body:
-        if node is loop:
-            break
-        if isinstance(node, IrInstr):
-            machine.execute(node)
-        elif isinstance(node, IrLoop):
-            raise InterpError("une autre boucle précède la boucle simulée")
-    return machine
+    instrs, labels = fn.code()
+    entry = labels[loop.label]
+    pc = 0
+    for _ in range(MAX_PROLOGUE):
+        if pc == entry:
+            return machine
+        if pc >= len(instrs):
+            raise InterpError("la fonction se termine sans entrer dans la boucle simulée (avec ces données)")
+        instr = instrs[pc]
+        m = instr.mnemonic
+        if m in isa.JCC or m == "jmp":
+            label = instr.operands[0]
+            assert isinstance(label, LabelOp)
+            taken = True if m == "jmp" else machine.cond(m)
+            if taken is None:
+                raise InterpError(f"avant la boucle: condition inconnue pour « {instr.source} »")
+            if taken and label.label not in labels:
+                raise InterpError("la fonction sort avant d'entrer dans la boucle simulée")
+            pc = labels[label.label] if taken else pc + 1
+            continue
+        if m in ("call", "ret"):
+            raise InterpError(f"avant la boucle: « {instr.source} » (appel ou retour) n'est pas suivi")
+        machine.execute(instr)
+        pc += 1
+    raise InterpError(f"plus de {MAX_PROLOGUE} instructions avant d'entrer dans la boucle simulée")
 
 
 # --- execution of the loop -------------------------------------------------------

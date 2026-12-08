@@ -342,9 +342,24 @@ $ cpu-lang explore examples/gemm.cl -f kernel --set MR=2,4,6,8 --set NR=2,3 --pe
 ```
 
 Sur Gracemont, le plancher est 1 cycle par FMA 256 bits. Les trois variantes de l'exemple
-sont exécutées sur la machine et comparées à un produit en C. Les boucles externes (parcours
-des blocs, empaquetage) s'écrivent en boucles imbriquées ; seule la boucle la plus interne est
-simulée.
+sont exécutées sur la machine et comparées à un produit en C.
+
+### Boucles imbriquées
+
+Une boucle qui en contient une autre est simulée en entier : la boucle interne est aplatie
+(son saut de retour devient un branchement ordinaire, prédit par TAGE), comme la boucle d'une
+fonction appelée. `examples/nest.cl` (y = A · x, 64 lignes de 1024 floats) :
+
+- boucle externe : 85,3 cycles par ligne (256 loads sur 3 ports), sortie de la boucle interne
+  presque toujours prédite (0,08 erreur par ligne), A en flux depuis le L2, x réutilisé en L1 ;
+- aliasing 4K signalé : une ligne de 4 Kio ou plus passe par toutes les positions d'une page,
+  quelques loads retrouvent la position du store `y[r]` encore en vol ;
+- boucle interne seule : l'interpréteur exécute la fonction depuis son début (sauts et boucles
+  précédentes compris) jusqu'à la première entrée dans la boucle ; une boucle de reste démarre
+  donc avec l'indice laissé par la boucle principale.
+
+`a += n` sur un pointeur typé, `n` variable, avance de `n` éléments en une instruction
+(`lea a, [a + n*4]`).
 
 ### Compter : `count`
 
@@ -725,6 +740,7 @@ src/cpu_lang/
 - [x] Lignes coupées (uop de load en plus), `align N` sur les pointeurs, banc placé comme la simulation
 - [x] Contrats par type de cœur (`@expect(gracemont: ...)`), `sim --uarch all`
 - [x] Micro-noyau GEMM bloqué en registres (`acc#r#q`, `splat(a[r])`, pointeurs typés en éléments)
-- [ ] Simulation des boucles imbriquées (blocs externes, empaquetage, réutilisation L1/L2)
+- [x] Simulation des boucles imbriquées (boucle interne aplatie, caches sur toute la traversée)
+- [ ] GEMM complet : boucles de blocs et empaquetage autour du micro-noyau
 - [x] Spill visible quand les registres manquent (zone rouge, transfert store→load)
 - [x] Spill avec cadre de pile (fonctions qui appellent), choix des variables à évincer selon l'usage

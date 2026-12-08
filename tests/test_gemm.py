@@ -56,7 +56,8 @@ def test_blocking_trade_offs(examples: Path) -> None:
 @pytest.mark.parametrize(
     ("body", "message"),
     [
-        ("    var n: u64 = 4\n    a += n", "un pointeur typé avance d'une constante"),
+        ("    a += q", "'q' doit être un entier (nombre d'éléments)"),
+        ("    var n: u64 = 4\n    a -= n", "un pointeur typé avance d'une constante ou d'une variable"),
         ("    var v: f32x8\n    v = splat(q[0])", "'q' pointe des u64"),
     ],
 )

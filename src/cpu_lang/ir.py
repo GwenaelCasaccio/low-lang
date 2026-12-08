@@ -102,17 +102,38 @@ class IrLoop:
         return not any(isinstance(n, IrLoop) for n in self.body)
 
     def instrs(self) -> list[IrInstr]:
-        return [n for n in self.body if isinstance(n, IrInstr)]
+        """The body as a straight list: an inner loop is flattened (its back-edge is an ordinary
+        jump to its label), like the loop of a called function."""
+        out: list[IrInstr] = []
+
+        def walk(nodes: list[IrNode]) -> None:
+            for n in nodes:
+                if isinstance(n, IrInstr):
+                    out.append(n)
+                elif isinstance(n, IrLoop):
+                    walk(n.body)
+
+        walk(self.body)
+        return out
 
     def labels(self) -> dict[str, int]:
-        """Label -> index (in `instrs()`) of the instruction that follows it; the loop label is 0."""
+        """Label -> index (in `instrs()`) of the instruction that follows it; the loop label is 0,
+        an inner loop's label its first instruction."""
         out = {self.label: 0}
         k = 0
-        for n in self.body:
-            if isinstance(n, IrLabel):
-                out[n.name] = k
-            elif isinstance(n, IrInstr):
-                k += 1
+
+        def walk(nodes: list[IrNode]) -> None:
+            nonlocal k
+            for n in nodes:
+                if isinstance(n, IrLabel):
+                    out[n.name] = k
+                elif isinstance(n, IrInstr):
+                    k += 1
+                else:
+                    out[n.label] = k
+                    walk(n.body)
+
+        walk(self.body)
         return out
 
     def is_back_edge(self, instr: IrInstr) -> bool:
