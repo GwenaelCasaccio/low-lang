@@ -446,6 +446,28 @@ def _with_frame(body: list[IrNode], size: int, line: int) -> list[IrNode]:
     return [frame("sub"), *walk(body)]
 
 
+def _with_saved(body: list[IrNode], saved: list[str], registers: dict[str, str], line: int) -> list[IrNode]:
+    """Callee-saved registers taken by variables: `push` at the entry, `pop` (reverse order)
+    before every ret."""
+    owner = {reg_info(r).canonical: v for v, r in registers.items() if reg_info(r) is not None}  # type: ignore[union-attr]
+
+    def save(m: str, reg: str) -> IrInstr:
+        why = f"{reg} est callee-saved (ABI System V), pris par '{owner.get(reg, '?')}': sauvegardé à l'entrée"
+        return IrInstr(m, (RegOp(reg),), line, f"{m} {reg}", origin=why)
+
+    def walk(nodes: list[IrNode]) -> list[IrNode]:
+        out: list[IrNode] = []
+        for n in nodes:
+            if isinstance(n, IrLoop):
+                n.body = walk(n.body)
+            elif isinstance(n, IrInstr) and n.mnemonic == "ret":
+                out.extend(save("pop", r) for r in reversed(saved))
+            out.append(n)
+        return out
+
+    return [*(save("push", r) for r in saved), *walk(body)]
+
+
 def _check_vzeroupper(fn: _Fn, body: list[IrNode]) -> None:
     if not fn.uses_ymm:
         return
@@ -489,6 +511,7 @@ def analyze(module: s.Module, *, avx512: bool = False) -> tuple[Program, list[Di
         for line, msg in fn.alloc.errors:
             fn.error(line, msg)
         fn.defined.add("rsp")
+        fn.pushed |= set(fn.alloc.saved)  # saved by the prologue that _with_saved adds
         for p in f.params:
             fn.declare(p.name, p.kind, p.pin, p.line)
             if (reg := fn.names.get(p.name)) is not None and (info := reg_info(reg)) is not None:
@@ -512,6 +535,8 @@ def analyze(module: s.Module, *, avx512: bool = False) -> tuple[Program, list[Di
         allocated |= {v: f"{fn.spills[v]} (pile)".split(" ", 1)[1] for v in fn.alloc.spills if v in fn.spills}
         if fn.alloc.frame:
             body = _with_frame(body, fn.alloc.frame, f.line)
+        if fn.alloc.saved:
+            body = _with_saved(body, fn.alloc.saved, fn.alloc.registers, f.line)
         ir = IrFunction(f.name, body, f.line, dict(fn.names), params, dict(f.data), dict(f.contents), allocated)
         writes[f.name] = calls.written_by(ir, written)
         lowered[f.name] = ir

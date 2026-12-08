@@ -5,14 +5,14 @@
 //
 // Une ligne de A (4 Kio ou plus) passe par toutes les positions d'une page : quelques loads
 // de la ligne suivante retrouvent les 12 bits bas du store y[r], encore en vol (aliasing 4K,
-// signalé : ~6 loads sur 256 par ligne, un coût faible ici). Le rapport de la boucle externe
+// signalé : ~3 loads sur 256 par ligne, un coût faible ici). Le rapport de la boucle externe
 // montre aussi la sortie de la boucle interne : 32 itérations, le prédicteur (TAGE) l'apprend,
 // ~0,08 erreur par ligne.
 @data(m = 64, n = 1024)
 fn matvec(a: ptr<f32>, x: ptr<f32>, y: ptr<f32>, m: u64, n: u64) {
     var r: u64 = 0
     var s: f32
-    @expect(aliasing_4k_per_iter <= 6)
+    @expect(aliasing_4k_per_iter <= 4)
     do {
         s = sum(i in 0..n, unroll = 4, tail = none) a[i] * x[i]   // n multiple de 32
         y[r] = s

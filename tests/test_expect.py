@@ -55,7 +55,7 @@ def test_spills_are_counted() -> None:
     f = program.functions[0]
     (loop,) = f.loops()
     assert f.allocated["s"].endswith("(pile)")
-    assert spill_accesses(loop) == 3  # f6, f7 and s in memory: add qword ptr [rsp - 8], rax ...
+    assert spill_accesses(loop) == 3  # f12, f13 and s in memory: add qword ptr [rsp - 8], rax ...
 
 
 @pytest.mark.parametrize(

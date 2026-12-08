@@ -155,6 +155,12 @@ fn dot(a: ptr, b: ptr, n: u64) {        // a → rdi, b → rsi, n → rdx (ABI 
   (rax, rcx, rdx, rsi, rdi, r8-r11, puis xmm/ymm 0-15) que la fonction ne nomme nulle part.
   `check` et le rapport affichent l'allocation (`acc0 → ymm0`). Les fonctions appelées sont analysées d'abord : l'allocateur
   évite les registres qu'elles écrivent (transitivement, sauf ceux sauvegardés par push/pop).
+- **Registres callee-saved** : quand les registres entiers caller-saved manquent, les variables
+  utilisées dans une boucle prennent rbx, rbp, r12-r15 (les plus utilisées d'abord), avec un
+  `push` à l'entrée et un `pop` avant chaque `ret`, visibles dans l'assembleur : deux
+  instructions par appel au lieu d'accès mémoire à chaque itération. Une variable utilisée
+  seulement hors des boucles va en mémoire. Il n'y a pas de registre vecteur callee-saved en
+  System V.
 - **Spill visible** : quand une classe de registres déborde, les variables **les moins
   utilisées** vont en mémoire (chaque occurrence compte 8^profondeur de boucle ; à égalité, la
   dernière déclarée), et un registre de la classe reste libre pour les calculs. Dans une
@@ -434,8 +440,9 @@ par élément quel que soit U (ports).
    - une **borne de bande passante** par niveau (octets par itération / octets par cycle). Le
      pipeline ne modélise pas le débit, donc le résultat annoncé est le maximum des deux ;
    - l'**aliasing 4K** : un load n'est d'abord comparé aux stores plus anciens que sur les bits
-     11..0 de l'adresse ; s'ils coïncident avec un store encore en vol (dans la fenêtre du ROB)
-     à une autre adresse, le load attend la vérification complète. Les tableaux simulés ont la
+     11..0 de l'adresse ; s'ils coïncident avec un store encore en vol (dans la fenêtre du ROB,
+     comptée en accès mémoire : 512 instructions à la proportion d'accès de la boucle, ce qui
+     vaut aussi pour les longues itérations d'une boucle externe) à une autre adresse, le load attend la vérification complète. Les tableaux simulés ont la
      même position dans leur page (comme de gros `malloc` alignés) ; `@data(c.offset = 64)` en
      décale un. Avec `c` 64 octets en avance, chaque load de `mul` touche le store de `c` d'une
      itération plus tôt : le rapport le signale avec la paire load/store, et
@@ -744,3 +751,4 @@ src/cpu_lang/
 - [ ] GEMM complet : boucles de blocs et empaquetage autour du micro-noyau
 - [x] Spill visible quand les registres manquent (zone rouge, transfert store→load)
 - [x] Spill avec cadre de pile (fonctions qui appellent), choix des variables à évincer selon l'usage
+- [x] Registres callee-saved (push/pop visibles) avant la pile pour les variables utilisées en boucle

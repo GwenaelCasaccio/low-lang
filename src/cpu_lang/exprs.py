@@ -72,6 +72,7 @@ TYPE_NAMES = ", ".join([*TYPES, "ptr<T>"])
 ABI_GPR = ("rdi", "rsi", "rdx", "rcx", "r8", "r9")  # System V integer arguments
 ABI_VEC = 8  # xmm0-7 / ymm0-7
 POOL_GPR = ("rax", "rcx", "rdx", "rsi", "rdi", "r8", "r9", "r10", "r11")  # caller-saved
+SAVED_GPR = ("rbx", "rbp", "r12", "r13", "r14", "r15")  # callee-saved: push at the entry, pop before ret
 POOL_VEC = 16
 
 
@@ -167,6 +168,7 @@ class Allocation:
     errors: list[tuple[int, str]]
     spills: dict[str, int] = dataclasses.field(default_factory=dict)  # variable -> displacement from rsp
     frame: int = 0  # bytes reserved by `sub rsp, frame` (0: spills in the red zone, below rsp)
+    saved: list[str] = dataclasses.field(default_factory=list)  # callee-saved registers taken: push/pop
 
 
 RED_ZONE = 128  # System V: bytes below rsp that a leaf function may use without moving rsp
@@ -210,16 +212,26 @@ def allocate(f: s.Function, clobbered: set[str] | frozenset[str] = frozenset()) 
         reserved.add(reg_info(abi).canonical)  # type: ignore[union-attr]
     auto = [(d, t) for d in decls if (t := type_of(d.kind)) is not None and d.pin is None]
     in_memory: set[str] = set()
+    callee: dict[str, str] = {}  # variable -> callee-saved register
     weight = usage(f)
     order = {d.name: k for k, (d, _) in enumerate(auto)}
     for cls in (RegClass.GPR, RegClass.VEC):
         wanted = [d for d, t in auto if t.cls is cls]
         free = sum(1 for c in _pool(Type("", cls, 64)) if c not in reserved)
         if len(wanted) > free:
-            # the least used go to memory (uses inside loops weigh more; at equal use, the last
-            # declared); one register stays free for computations
+            # the least used leave the caller-saved registers (uses inside loops weigh more; at
+            # equal use, the last declared); one register stays free for computations
             victims = sorted(wanted, key=lambda d: (weight.get(d.name, 0.0), -order[d.name]))
-            in_memory |= {d.name for d in victims[: len(wanted) - max(free - 1, 0)]}
+            out_of_pool = victims[: len(wanted) - max(free - 1, 0)]
+            # those used in a loop take a callee-saved register (a push and a pop per call,
+            # instead of memory accesses at each iteration), the most used first
+            saved = [] if cls is not RegClass.GPR or _no_spill(f) else [c for c in SAVED_GPR if c not in reserved]
+            for d in reversed(out_of_pool):
+                if saved and weight.get(d.name, 0.0) >= LOOP_WEIGHT:
+                    callee[d.name] = saved.pop(0)
+                else:
+                    in_memory.add(d.name)
+    out.saved = [c for c in SAVED_GPR if c in callee.values()]
     spilled = [(d, t) for d, t in auto if d.name in in_memory]
     why = _no_spill(f) if spilled else None
     offsets: dict[str, int] = {}
@@ -230,8 +242,8 @@ def allocate(f: s.Function, clobbered: set[str] | frozenset[str] = frozenset()) 
         offsets[d.name] = start
         end = start + size
     frame = bool(spilled) and (bool(callees(f)) or end > RED_ZONE)  # otherwise: the red zone
-    if frame:
-        out.frame = end + (8 - end % 16) % 16 if end % 16 != 8 else end  # rsp 16-aligned at the calls
+    if frame:  # rsp 16-aligned at the calls: return address + pushes + frame = 0 mod 16
+        out.frame = end + (8 - (end + 8 * len(out.saved)) % 16) % 16
     for d, t in auto:
         if d.name in in_memory:
             kind = "entier" if t.cls is RegClass.GPR else "vecteur"
@@ -242,11 +254,18 @@ def allocate(f: s.Function, clobbered: set[str] | frozenset[str] = frozenset()) 
             # red zone: [rsp - 8], [rsp - 16]...; frame: [rsp + 0], [rsp + 8]...
             out.spills[d.name] = offsets[d.name] if frame else -(offsets[d.name] + size)
             continue
+        if d.name in callee:
+            reserved.add(callee[d.name])
+            out.registers[d.name] = sized(callee[d.name], t.cls, t.bits)
+            continue
         pool = sorted(_pool(t), key=lambda c: c in clobbered)  # stable: keeps the order otherwise
         free_reg = next(c for c in pool if c not in reserved)
         reserved.add(free_reg)
         out.registers[d.name] = sized(free_reg, t.cls, t.bits)
     return out
+
+
+LOOP_WEIGHT = 8.0  # usage() of one occurrence inside a loop
 
 
 def usage(f: s.Function) -> dict[str, float]:

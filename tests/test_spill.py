@@ -5,6 +5,7 @@ import pytest
 from cpu_lang import codegen
 from cpu_lang.ir import IrInstr, Level
 from cpu_lang.sim import analyze_loop
+from cpu_lang.sim.analysis import spill_accesses
 from cpu_lang.uarch import GOLDEN_COVE
 
 from .conftest import compile_ok, compile_source
@@ -24,13 +25,15 @@ def _errors(source: str) -> list[str]:
     return [d.message for d in diags if d.level is Level.ERROR]
 
 
-HOT = "".join(f"        f{k} += i\n" for k in range(8))  # every variable used once per iteration
+HOT_FILLERS = "".join(f"    var f{k}: u64 = 0\n" for k in range(14))
+HOT = "".join(f"        f{k} += i\n" for k in range(14))  # every variable used once per iteration
 
 
 def _hot_sum(extra: str = "") -> str:
-    """All variables equally used in the loop: at equal use, the last declared (s) goes to memory."""
+    """All variables equally used in the loop: 7 caller-saved registers, then the 6 callee-saved
+    ones; at equal use, the last declared (f12, f13, s) go to memory."""
     return (
-        f"fn f(n: u64) {{\n    var i: u64 = 0\n{FILLERS}    var s: u64 = 0\n{extra}"
+        f"fn f(n: u64) {{\n    var i: u64 = 0\n{HOT_FILLERS}    var s: u64 = 0\n{extra}"
         f"    do {{\n{HOT}        s += i\n        i += 1\n    }} while (i < n)\n    ret\n}}"
     )
 
@@ -72,10 +75,12 @@ def test_stack_frame_when_the_function_calls() -> None:
     assert [d.message for d in diags if d.level is Level.ERROR] == []
     f = program.function("f")
     assert f is not None
-    assert f.allocated["s"] == "[rsp + 16] (pile)"  # above rsp, in the frame (f6, f7, s)
+    assert f.allocated["s"] == "[rsp + 16] (pile)"  # above rsp, in the frame (f12, f13, s)
     texts = [codegen.instr_text(i) for i in f.body if isinstance(i, IrInstr)]
-    assert texts[0] == "sub rsp, 24"  # 24 bytes of slots: rsp + 8 + 24 is 16-aligned at the calls
-    assert texts[-2:] == ["add rsp, 24", "ret"]
+    saved = ["rbx", "rbp", "r12", "r13", "r14", "r15"]
+    # 6 pushes and 24 bytes of slots: rsp + 8 + 48 + 24 is 16-aligned at the calls
+    assert texts[:7] == [*(f"push {r}" for r in saved), "sub rsp, 24"]
+    assert texts[-8:] == ["add rsp, 24", *(f"pop {r}" for r in reversed(saved)), "ret"]
 
 
 def test_stack_frame_beyond_the_red_zone() -> None:
@@ -102,12 +107,33 @@ def test_spilled_vectors_use_a_temporary() -> None:
 
 
 def test_spilled_variable_in_a_hand_written_instruction() -> None:
-    twice = "".join(f"        f{k} += i\n        f{k} += 1\n" for k in range(8))  # same use as s below
+    twice = "".join(f"        f{k} += i\n        f{k} += 1\n" for k in range(14))  # same use as s below
     src = (
-        f"fn f(n: u64) {{\n    var i: u64 = 0\n{FILLERS}    var s: u64 = 0\n"
+        f"fn f(n: u64) {{\n    var i: u64 = 0\n{HOT_FILLERS}    var s: u64 = 0\n"
         f"    do {{\n{twice}        s += i\n        add s, 1\n        i += 1\n    }} while (i < n)\n    ret\n}}"
     )
     assert any("'s' est en mémoire (spill)" in e for e in _errors(src)), _errors(src)
+
+
+def test_callee_saved_before_memory() -> None:
+    """Out of caller-saved registers: a variable used in the loop takes a callee-saved register
+    (push at the entry, pop before ret); one used only outside loops goes to memory."""
+    hot = "".join(f"        f{k} += i\n" for k in range(6))
+    src = (
+        f"fn f(n: u64) {{\n    var i: u64 = 0\n{FILLERS}    var s: u64 = 0\n"
+        f"    do {{\n{hot}        s += i\n        i += 1\n    }} while (i < n)\n    f7 += 1\n    ret\n}}"
+    )
+    f = compile_ok(src).functions[0]
+    assert {f.allocated[v] for v in ("f0", "f1", "f2", "f3", "f4", "f5", "i")} <= POOL
+    assert f.allocated["s"] == "rbx"  # at equal use, the last declared leaves the caller-saved ones
+    assert f.allocated["f6"].endswith("(pile)")  # never used
+    assert f.allocated["f7"].endswith("(pile)")  # used once, outside the loop
+    texts = [codegen.instr_text(i) for i in f.body if isinstance(i, IrInstr)]
+    assert texts[0] == "push rbx" and texts[-2:] == ["pop rbx", "ret"]
+    assert spill_accesses(f.loops()[0]) == 0
+
+
+POOL = {"rax", "rcx", "rdx", "rsi", "r8", "r9", "r10", "r11"}
 
 
 def test_no_spill_with_push() -> None:

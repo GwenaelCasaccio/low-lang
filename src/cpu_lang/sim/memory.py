@@ -118,9 +118,13 @@ def profile(
     per_instr: dict[int, Counter[int]] = {}
     window: dict[tuple[int, int], int] = {}
     access = hierarchy.access
-    in_flight = max(1, ua.rob_size // max(1, len(loop.instrs())))  # iterations a store stays in the ROB
-    recent: dict[int, deque[tuple[int, int, int, int]]] = {}  # line of the 4 KiB page -> (it, idx, addr, size)
-    for it, idx, address, size, store in stream():
+    # accesses a store stays in flight: the ROB's instructions, at the loop's share of memory
+    # instructions (counted in accesses, not iterations: an iteration of an outer loop is long)
+    code = loop.instrs()
+    with_memory = sum(1 for i in code if i.mnemonic != "lea" and any(isinstance(o, MemOp) for o in i.operands))
+    in_flight = max(1, ua.rob_size * max(1, with_memory) // max(1, len(code)))
+    recent: dict[int, deque[tuple[int, int, int, int]]] = {}  # line of the 4 KiB page -> (seq, idx, addr, size)
+    for seq, (it, idx, address, size, store) in enumerate(stream()):
         last_it = it
         level = access(address, size)
         lines.add(address // LINE)
@@ -130,12 +134,12 @@ def profile(
         if store:
             stores += 1
             for key in {(address % PAGE) // LINE, ((address + size - 1) % PAGE) // LINE}:
-                recent.setdefault(key, deque()).append((it, idx, address, size))
+                recent.setdefault(key, deque()).append((seq, idx, address, size))
             continue
         per_instr.setdefault(idx, Counter())[level] += 1
         window[(it, idx)] = level
         if recent:
-            hit = _aliased(recent, it, address, size, in_flight)
+            hit = _aliased(recent, seq, address, size, in_flight)
             if hit is not None:
                 prof.aliasing[(idx, hit)] += 1
     prof.per_instr = per_instr
@@ -152,7 +156,7 @@ def profile(
 
 
 def _aliased(
-    recent: dict[int, deque[tuple[int, int, int, int]]], it: int, address: int, size: int, in_flight: int
+    recent: dict[int, deque[tuple[int, int, int, int]]], seq: int, address: int, size: int, in_flight: int
 ) -> int | None:
     """Index of a store in flight whose bytes match the load on bits 11..0 but not on the full
     address (a real overlap is store forwarding, not aliasing); the youngest such store."""
@@ -161,9 +165,9 @@ def _aliased(
         queue = recent.get(key)
         if not queue:
             continue
-        while queue and queue[0][0] < it - in_flight:
+        while queue and queue[0][0] < seq - in_flight:
             queue.popleft()
-        for _s_it, s_idx, s_addr, s_size in reversed(queue):
+        for _s_seq, s_idx, s_addr, s_size in reversed(queue):
             s_low = s_addr % PAGE
             if s_low < high and low < s_low + s_size and not (s_addr < address + size and address < s_addr + s_size):
                 return s_idx

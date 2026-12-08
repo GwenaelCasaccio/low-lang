@@ -40,7 +40,7 @@ def test_outer_loop_is_simulated(examples: Path) -> None:
     r = _report(f, f.loops()[0])
     assert r.cycles_per_iter == pytest.approx(85.33, abs=0.5)  # 256 loads per row, 3 load ports
     assert r.memory is not None and r.memory.iterations == 64
-    assert r.memory.aliasing_per_iter > 5  # rows of exactly 4 KiB
+    assert r.memory.aliasing_per_iter > 2  # rows of exactly 4 KiB
 
 
 def test_rows_longer_than_a_page_always_meet_the_store(examples: Path) -> None:
@@ -48,7 +48,7 @@ def test_rows_longer_than_a_page_always_meet_the_store(examples: Path) -> None:
     f = _matvec(examples)
     for n in (1024, 1056):
         r = _report(f, f.loops()[0], {"n": n})
-        assert r.memory is not None and 4 < r.memory.aliasing_per_iter < 10  # of 256+ loads per row
+        assert r.memory is not None and 2 < r.memory.aliasing_per_iter < 4  # of 256+ loads per row
 
 
 def test_inner_loop_starts_where_the_function_reaches_it(examples: Path) -> None:
