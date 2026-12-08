@@ -1,26 +1,26 @@
 """Intel Golden Cove: the P-cores of Alder Lake (12th gen Core, e.g. i7-1260P).
 
-Values are approximations taken from public measurements (uops.info, Agner Fog,
-Chips and Cheese). They must be checked against real hardware: this table is a
-starting point to be replaced by data loaded from uops.info.
+Costs come first from uops.info measurements (`data/adl-p.json`, see
+`uops_info.py`); this manual table is only the fallback for forms uops.info
+does not cover.
 
-Ports:
-  p0 p1 p5 p6 p10 : integer ALU (p0/p6: branches, p1: imul)
+Ports (uops.info numbering):
+  p0 p1 p5 p6 p11 : integer ALU (p0/p6: branches, p1: imul)
   p0 p1           : vector FMA / multiply
   p1 p5           : vector FP add (2-cycle "fast adder")
   p5              : vector shuffles
-  p2 p3 p11       : loads
+  p2 p3 p10       : loads
   p7 p8           : store address      p4 p9 : store data
 
-Port numbering differs between sources: LLVM's model puts the third load port on
-p10, this table (like uops.info) on p11. Only the label changes, not the count.
+Load latencies: uops.info gives <= 5 cycles for `mov r64, m64`, and
+`vfmadd231ps ymm, ymm, m256` memory->result <= 9 = 5 + 4 for vectors.
 """
 
 from __future__ import annotations
 
 from cpu_lang.uarch.model import Cost, Uarch, ports
 
-ALU = ports("0156A")
+ALU = ports("0156B")
 NONE: tuple[frozenset[int], ...] = ()
 
 GOLDEN_COVE = Uarch(
@@ -32,15 +32,16 @@ GOLDEN_COVE = Uarch(
     retire_width=8,
     rob_size=512,
     scheduler_size=200,
-    load_ports=frozenset({2, 3, 11}),
+    load_ports=frozenset({2, 3, 10}),
     store_addr_ports=frozenset({7, 8}),
     store_data_ports=frozenset({4, 9}),
     branch_ports=frozenset({0, 6}),
     load_latency_gpr=5,
-    load_latency_vec=7,
+    load_latency_vec=5,
     vector_regs=16,
     avx512=False,  # disabled on Alder Lake client parts
     llvm_mcpu="alderlake",
+    uops_data="adl-p.json",
     sources=("uops.info (ADL-P)", "Agner Fog, instruction tables", "Chips and Cheese, Golden Cove"),
     costs={
         # --- integer ---
@@ -52,7 +53,9 @@ GOLDEN_COVE = Uarch(
         "movzx": Cost(NONE, 0),
         "movsx": Cost(ALU, 1),
         "movsxd": Cost(ALU, 1),
-        "lea": Cost(ALU, 1, "lea simple (base + index*scale): 1 cycle"),
+        "lea": Cost(ports("056"), 2, "lea base + index*scale: 2 cycles"),
+        "add:ri": Cost(NONE, 0, "add immédiat: éliminé au renommage"),
+        "sub:ri": Cost(NONE, 0, "sub immédiat: éliminé au renommage"),
         "add": Cost(ALU, 1),
         "sub": Cost(ALU, 1),
         "and": Cost(ALU, 1),

@@ -12,6 +12,7 @@ from enum import StrEnum
 from cpu_lang import isa
 from cpu_lang.ir import ImmOp, IrInstr, LabelOp, MemOp, RegOp
 from cpu_lang.registers import FLAGS, RegClass
+from cpu_lang.uarch.costs import lookup
 from cpu_lang.uarch.model import Cost, Uarch
 
 
@@ -40,6 +41,7 @@ class LoweredInstr:
     fused_uops: int  # rename slots used (fused domain)
     notes: list[str] = field(default_factory=list)
     modeled: bool = True
+    measured: bool = False  # cost from uops.info measurements
 
     @property
     def line(self) -> int:
@@ -68,14 +70,16 @@ _FALLBACK = Cost((frozenset({0, 1, 5, 6}),), 1)
 
 def _lower_one(instr: IrInstr, ua: Uarch) -> LoweredInstr:
     sem = isa.semantics(instr.mnemonic)
-    cost = ua.cost(instr.mnemonic, shape(instr))
+    cost = lookup(ua, instr, shape(instr))
     notes: list[str] = []
     modeled = cost is not None
     if cost is None:
         cost = _FALLBACK
         notes.append("coût inconnu du modèle: 1 uop ALU, latence 1 supposés")
-    elif cost.note:
-        notes.append(cost.note)
+    else:
+        notes.append(f"uops.info: {cost.form}" if cost.source == "uops.info" else "table manuelle")
+        if cost.note:
+            notes.append(cost.note)
 
     ops = instr.operands
     dest = ops[0] if ops and sem.dest_written else None
@@ -85,7 +89,7 @@ def _lower_one(instr: IrInstr, ua: Uarch) -> LoweredInstr:
     if sem.zero_idiom and len(regs) == len(ops) >= 2 and len({r.info.canonical for r in regs[-2:]}) == 1:
         zeroed = [regs[0].info.canonical] + ([FLAGS] if sem.writes_flags else [])
         notes = ["zero idiom: éliminé au renommage, aucune dépendance"]
-        return LoweredInstr([instr], [Uop(UopKind.ELIMINATED, frozenset(), 0, writes=zeroed)], 1, notes)
+        return LoweredInstr([instr], [Uop(UopKind.ELIMINATED, frozenset(), 0, writes=zeroed)], 1, notes, True, True)
 
     reg_srcs: list[str] = []
     mem_src: MemOp | None = None
@@ -116,6 +120,8 @@ def _lower_one(instr: IrInstr, ua: Uarch) -> LoweredInstr:
 
     exec_srcs = [load_idx] if load_idx is not None else []
     if cost.ports:
+        # All execution uops start from the inputs; the last one delivers the result
+        # with the measured latency (the others only occupy their ports).
         for k, port_set in enumerate(cost.ports):
             last = k == len(cost.ports) - 1
             uops.append(
@@ -123,8 +129,8 @@ def _lower_one(instr: IrInstr, ua: Uarch) -> LoweredInstr:
                     UopKind.EXEC,
                     port_set,
                     cost.latency if last else 1,
-                    reg_srcs if k == 0 else [],
-                    exec_srcs if k == 0 else [len(uops) - 1],
+                    list(reg_srcs),
+                    list(exec_srcs),
                     writes if last and store is None else [],
                 )
             )
@@ -145,8 +151,9 @@ def _lower_one(instr: IrInstr, ua: Uarch) -> LoweredInstr:
 
     # Micro-fusion: a load rides with the first execution uop, sta+std share one slot.
     exec_count = sum(1 for u in uops if u.kind is UopKind.EXEC)
-    fused = max(1, exec_count + (1 if store is not None else 0))
-    return LoweredInstr([instr], uops, fused, notes, modeled)
+    fused = cost.slots if cost.slots is not None else max(1, exec_count + (1 if store is not None else 0))
+    measured = cost.source == "uops.info"
+    return LoweredInstr([instr], uops, fused, notes, modeled, measured)
 
 
 def _macro_fuse(first: LoweredInstr, jcc: IrInstr, ua: Uarch) -> LoweredInstr | None:
@@ -163,7 +170,7 @@ def _macro_fuse(first: LoweredInstr, jcc: IrInstr, ua: Uarch) -> LoweredInstr | 
         return None
     execs[0].ports = ua.branch_ports
     notes = [*first.notes, "macro-fusion avec le saut: 1 seul uop (ports de branchement)"]
-    return LoweredInstr([instr, jcc], first.uops, first.fused_uops, notes, first.modeled)
+    return LoweredInstr([instr, jcc], first.uops, first.fused_uops, notes, first.modeled, first.measured)
 
 
 def lower_body(instrs: list[IrInstr], ua: Uarch) -> list[LoweredInstr]:

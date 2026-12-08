@@ -1,0 +1,190 @@
+"""Pick the cost of an instruction: measured (uops.info) first, manual table otherwise."""
+
+from __future__ import annotations
+
+import json
+from dataclasses import dataclass
+from functools import cache
+from pathlib import Path
+from typing import Any
+
+from cpu_lang import isa
+from cpu_lang.ir import ImmOp, IrInstr, LabelOp, MemOp, RegOp
+from cpu_lang.registers import RegClass
+from cpu_lang.uarch.model import PORT_DIGITS, Cost, Uarch
+from cpu_lang.uarch.uops_info import DATA_DIR, JCC_ALIASES
+
+
+@dataclass(frozen=True)
+class Variant:
+    form: str
+    operands: tuple[str, ...]
+    operand_idx: tuple[int, ...]
+    flags_idx: tuple[int, ...]
+    ports: str
+    ports_indexed: str | None
+    uops: int | None
+    slots: int | None
+    slots_indexed: int | None
+    latency: tuple[dict[str, Any], ...]
+
+
+@cache
+def load(filename: str) -> dict[str, tuple[Variant, ...]]:
+    path = DATA_DIR / filename
+    if not path.exists():
+        return {}
+    raw = json.loads(Path(path).read_text())
+    return {
+        name: tuple(
+            Variant(
+                v["form"],
+                tuple(v["operands"]),
+                tuple(v["operand_idx"]),
+                tuple(v["flags_idx"]),
+                v["ports"],
+                v.get("ports_indexed"),
+                v.get("uops"),
+                v.get("slots"),
+                v.get("slots_indexed"),
+                tuple(v["latency"]),
+            )
+            for v in variants
+        )
+        for name, variants in raw["instructions"].items()
+    }
+
+
+def data_info(filename: str) -> dict[str, Any]:
+    path = DATA_DIR / filename
+    if not path.exists():
+        return {}
+    raw: dict[str, Any] = json.loads(path.read_text())
+    raw.pop("instructions")
+    return raw
+
+
+def parse_ports(spec: str) -> list[frozenset[int]]:
+    """'1*p01+2*p5' -> [{0,1}, {5}, {5}]."""
+    groups: list[frozenset[int]] = []
+    for part in filter(None, spec.split("+")):
+        count, _, ports = part.partition("*p")
+        groups.extend([frozenset(PORT_DIGITS[c] for c in ports)] * int(count))
+    return groups
+
+
+# --- matching ------------------------------------------------------------------
+
+
+def _lea_form(mem: MemOp) -> str:
+    parts = []
+    if mem.base:
+        parts.append("B")
+    if mem.index:
+        parts.append("IS" if mem.scale > 1 else "I")
+    if mem.disp:
+        parts.append("D8" if -128 <= mem.disp <= 127 else "D32")
+    return f"LEA_{'_'.join(parts)} ("
+
+
+def _mem_width(instr: IrInstr) -> int | None:
+    widths = [o.info.bits for o in instr.operands if isinstance(o, RegOp)]
+    return max(widths) if widths else None
+
+
+_SIZE_BITS = {"byte": 8, "word": 16, "dword": 32, "qword": 64, "xmmword": 128, "ymmword": 256, "zmmword": 512}
+
+
+def _compatible(ours: IrInstr, v: Variant, *, strict_mem: bool) -> bool:
+    if len(v.operands) != len(ours.operands):
+        return False
+    for op, kind in zip(ours.operands, v.operands, strict=True):
+        match op:
+            case RegOp():
+                prefix = "r" if op.info.cls is RegClass.GPR else "v"
+                if kind != f"{prefix}{op.info.bits}":
+                    return False
+            case MemOp():
+                if ours.mnemonic == "lea":
+                    if kind != "agen":
+                        return False
+                    continue
+                if not kind.startswith("m"):
+                    return False
+                width = _SIZE_BITS.get(op.size or "") or (_mem_width(ours) if strict_mem else None)
+                if width is not None and kind != f"m{width}":
+                    return False
+            case ImmOp(value):
+                if not kind.startswith("i"):
+                    return False
+                bits = int(kind[1:])
+                if not -(1 << (bits - 1)) <= value < (1 << bits):
+                    return False
+            case LabelOp():
+                if kind != "rel":
+                    return False
+    return True
+
+
+def match(ua: Uarch, instr: IrInstr) -> Variant | None:
+    if ua.uops_data is None:
+        return None
+    variants = load(ua.uops_data).get(JCC_ALIASES.get(instr.mnemonic, instr.mnemonic), ())
+    if instr.mnemonic == "lea":
+        mem = next((o for o in instr.operands if isinstance(o, MemOp)), None)
+        if mem is not None:
+            variants = tuple(v for v in variants if v.form.startswith(_lea_form(mem)))
+    for strict in (True, False):
+        found = [v for v in variants if _compatible(instr, v, strict_mem=strict)]
+        if found:
+            # smallest immediate encoding first, then the order of uops.info
+            return min(found, key=lambda v: sum(int(k[1:]) for k in v.operands if k.startswith("i")))
+    return None
+
+
+# --- conversion ----------------------------------------------------------------
+
+
+def _exec_latency(v: Variant, instr: IrInstr) -> tuple[int, bool]:
+    """Latency from register inputs to the outputs (memory and address paths excluded)."""
+    reg_idx = {idx for idx, op in zip(v.operand_idx, instr.operands, strict=True) if isinstance(op, RegOp)}
+    reg_idx |= set(v.flags_idx)
+    best, upper = 0, False
+    for lat in v.latency:
+        if "reg" in lat and lat["from"] in reg_idx and lat["reg"] > best:
+            best, upper = lat["reg"], "reg" in lat.get("upper_bound", [])
+    return best, upper
+
+
+def from_uops_info(ua: Uarch, instr: IrInstr, v: Variant) -> Cost:
+    sem = isa.semantics(instr.mnemonic)
+    indexed = any(isinstance(o, MemOp) and o.index for o in instr.operands)
+    # `ports_indexed` sometimes omits the un-laminated uop: the uops are those of `ports`.
+    groups = parse_ports(v.ports)
+    # The lowering adds load and store uops itself: drop them from the measured list.
+    mems = [(i, o) for i, o in enumerate(instr.operands) if isinstance(o, MemOp)]
+    loads = sum(1 for i, _ in mems if not sem.address_only and (i > 0 or sem.dest_read or not sem.dest_written))
+    stores = sum(1 for i, _ in mems if i == 0 and sem.dest_written)
+    for port_set, n in ((ua.load_ports, loads), (ua.store_addr_ports, stores), (ua.store_data_ports, stores)):
+        for _ in range(n):
+            if port_set in groups:
+                groups.remove(port_set)
+    latency, upper = _exec_latency(v, instr) if groups else (0, False)
+    if groups and latency == 0:
+        latency = 1
+    slots = v.slots_indexed if indexed and v.slots_indexed is not None else v.slots
+    notes: list[str] = []
+    if not groups and not loads and not stores and v.uops == 0:
+        notes.append("éliminé au renommage")
+    if indexed and v.slots_indexed is not None and slots is not None and v.slots is not None and slots > v.slots:
+        notes.append(f"adressage indexé: dé-lamination, {slots} slots")
+    if upper:
+        notes.append("latence: borne sup.")
+    return Cost(tuple(groups), latency, "; ".join(notes), slots=slots, source="uops.info", form=v.form)
+
+
+def lookup(ua: Uarch, instr: IrInstr, shape: str) -> Cost | None:
+    v = match(ua, instr)
+    if v is not None:
+        return from_uops_info(ua, instr, v)
+    return ua.cost(instr.mnemonic, shape)

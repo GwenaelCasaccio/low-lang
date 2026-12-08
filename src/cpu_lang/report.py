@@ -16,8 +16,8 @@ from cpu_lang.sim.pipeline import InstRecord
 
 TIMELINE_LEGEND = "D renommage · = attente opérandes/port · e exécution · - attente retrait · R retrait"
 HYPOTHESES = (
-    "Hypothèses: loads toujours en L1, branchements toujours prédits, pas d'aliasing store→load, "
-    "coûts approximatifs (à valider avec perf)."
+    "Hypothèses: loads toujours en L1, branchements toujours prédits, pas d'aliasing store→load. "
+    "Coûts: mesures uops.info (CC BY 3.0) sinon table manuelle ; certaines latences sont des bornes sup."
 )
 
 
@@ -41,6 +41,14 @@ def _summary(r: LoopReport) -> Table:
         mark = Text(" ◀ goulot", style="bold red") if b is worst and b.cycles > 0 else Text("")
         t.add_row(f"borne {b.kind}", Text.assemble(f"{b.cycles:.2f}  ", (b.detail, "dim"), mark))
     t.add_row("registres", f"{r.gpr_used}/16 gpr · {r.vec_used}/{r.uarch.vector_regs} vecteur")
+    measured = sum(1 for li in r.body if li.measured)
+    style = "green" if measured == len(r.body) else "yellow"
+    t.add_row(
+        "coûts",
+        Text.assemble(
+            (f"{measured}/{len(r.body)}", style), " instructions mesurées (uops.info), le reste: table manuelle"
+        ),
+    )
     for e in r.expects:
         icon, style = ("✔", "green") if e.ok else ("✘", "bold red")
         t.add_row(

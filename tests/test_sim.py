@@ -45,7 +45,8 @@ def test_zero_idiom_breaks_the_chain() -> None:
     body = "vxorps ymm0, ymm0, ymm0\n vaddps ymm0, ymm0, [p + rax*4]"
     r = _report(LOOP.format(body=body))
     assert r.body[0].uops[0].kind is UopKind.ELIMINATED
-    assert _bound(r, "dépendances") == pytest.approx(1.0)  # only the induction variable remains
+    # `add rax, 8` is eliminated at rename on Golden Cove: no loop-carried chain remains
+    assert _bound(r, "dépendances") == pytest.approx(0.0)
 
 
 def test_macro_fusion_of_cmp_and_jcc() -> None:
@@ -56,11 +57,13 @@ def test_macro_fusion_of_cmp_and_jcc() -> None:
     assert fused.uops[0].ports == GOLDEN_COVE.branch_ports
 
 
-def test_micro_fused_load_op_counts_one_rename_slot() -> None:
-    _fn, loop = _loop(LOOP.format(body="vfmadd231ps ymm0, ymm1, [p + rax*4]"))
-    fma = lower_body(loop.instrs(), GOLDEN_COVE)[0]
-    assert fma.fused_uops == 1
-    assert [u.kind for u in fma.uops] == [UopKind.LOAD, UopKind.EXEC]
+def test_micro_fusion_and_unlamination() -> None:
+    body = "vfmadd231ps ymm0, ymm1, [p + 64]\n vfmadd231ps ymm2, ymm3, [p + rax*4]"
+    _fn, loop = _loop(LOOP.format(body=body))
+    plain, indexed = lower_body(loop.instrs(), GOLDEN_COVE)[:2]
+    assert [u.kind for u in plain.uops] == [UopKind.LOAD, UopKind.EXEC]
+    assert plain.fused_uops == 1  # load + FMA micro-fused: one rename slot
+    assert indexed.fused_uops == 2  # indexed addressing: un-laminated
 
 
 def test_store_uses_store_ports() -> None:

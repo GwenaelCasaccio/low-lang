@@ -51,6 +51,8 @@ uv run cpu-lang sim   examples/dot.cl          # simulation + vérification des 
 uv run cpu-lang sim   examples/dot.cl -t 3 -f dot_4acc   # timeline sur 3 itérations, une seule fonction
 uv run cpu-lang sim   examples/dot.cl --compare  # second avis : llvm-mca (-mcpu=alderlake)
 uv run cpu-lang bench examples/dot.cl          # mesure sur le CPU réel (compteurs PMU)
+uv run cpu-lang uarch info vfmadd231ps         # coûts mesurés d'une instruction, toutes formes
+uv run cpu-lang uarch import-uops              # régénère les données depuis uops.info
 ```
 
 `sim` sort avec le code 1 si un `@expect` échoue (`--no-strict` pour l'éviter) :
@@ -84,8 +86,24 @@ arité des instructions.
    dispatch out-of-order (le plus ancien prêt d'abord), retrait in-order.
 
 Hypothèses actuelles : loads toujours en L1, branchements toujours prédits,
-pas d'aliasing store→load. **Les coûts du modèle Golden Cove sont des
-approximations** (`uarch/golden_cove.py`) à valider sur la machine.
+pas d'aliasing store→load.
+
+### D'où viennent les coûts
+
+Les uops, ports, latences et slots de renommage viennent des **mesures
+d'[uops.info](https://uops.info)** (A. Abel et J. Reineke, licence
+[CC BY 3.0](https://creativecommons.org/licenses/by/3.0/)), extraites pour
+Alder Lake P dans `src/cpu_lang/uarch/data/adl-p.json` (seulement les instructions
+connues du langage). La forme exacte est choisie selon les opérandes : largeur
+des registres et de la mémoire, taille de l'immédiat, mode d'adressage du `lea`.
+La table manuelle (`uarch/golden_cove.py`) ne sert que de repli, et le rapport
+indique combien d'instructions sont mesurées.
+
+Ce que les mesures ont révélé (et que le modèle montre maintenant) :
+- `add r64, imm` est **éliminé au renommage** sur Golden Cove (0 uop, latence 0) ;
+- un load-op avec **adressage indexé** (`[b + i*4]`) est dé-laminé : 2 slots au renommage au lieu d'1 ;
+- la chaîne accumulateur d'un `vfmadd231ps ymm, ymm, m256` coûte 4 cycles (llvm-mca en compte 6) ;
+- `vaddps` : latence 2 (llvm-mca : 3).
 
 ## Valider le modèle
 
@@ -128,6 +146,8 @@ src/cpu_lang/
   isa.py                                   # sémantique des instructions (lu/écrit, flags)
   codegen.py                               # IR → assembleur GNU (Intel)
   uarch/         model.py  golden_cove.py  # modèles de microarchitecture
+                 uops_info.py costs.py      # import uops.info, choix de la forme mesurée
+                 data/adl-p.json           # mesures uops.info (CC BY 3.0)
   sim/           lower.py  analysis.py  pipeline.py
   mca.py                                   # comparaison avec llvm-mca
   bench.py       harness.c                 # mesure PMU sur le CPU réel
@@ -136,7 +156,7 @@ src/cpu_lang/
 
 ## Feuille de route
 
-- [ ] Charger les coûts depuis uops.info (`instructions.xml`) au lieu de la table manuelle
+- [x] Charger les coûts depuis uops.info au lieu de la table manuelle
 - [x] Validation PMU : harnais de bench épinglé sur un P-core, comparaison simulé / mesuré
 - [x] Second avis llvm-mca
 - [ ] Compteurs par port (UOPS_DISPATCHED.*) pour valider la pression par port

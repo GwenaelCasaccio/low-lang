@@ -189,6 +189,13 @@ def _hints(r: LoopReport, pb: float, pset: frozenset[int], fb: float, db: float)
             "Le simulateur trouve plus lent que les bornes: conflits d'ordonnancement entre ports "
             "ou chaînes qui se gênent. Regarde la timeline."
         )
+    unlaminated = [li for li in r.body if any("dé-lamination" in n for n in li.notes)]
+    if unlaminated:
+        extra = sum(li.fused_uops - 1 for li in unlaminated)
+        hints.append(
+            f"{len(unlaminated)} instruction(s) avec adressage indexé sont dé-laminées (+{extra} slots au renommage): "
+            "un pointeur incrémenté ([p + 32] au lieu de [p + i*4 + 32]) garde la micro-fusion."
+        )
     if r.vec_used >= ua.vector_regs:
         hints.append(f"Tous les registres vecteur ({ua.vector_regs}) sont utilisés: plus de marge pour dérouler.")
     unmodeled = sorted({li.instrs[0].mnemonic for li in r.body if not li.modeled})

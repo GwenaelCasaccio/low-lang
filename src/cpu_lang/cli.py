@@ -16,13 +16,15 @@ from cpu_lang import codegen, mca, parser, sema
 from cpu_lang.ir import Level, Program
 from cpu_lang.report import print_bench, print_diagnostics, print_loop
 from cpu_lang.sim import analyze_loop
-from cpu_lang.uarch import DEFAULT, UARCHS, Uarch
+from cpu_lang.uarch import DEFAULT, UARCHS, Uarch, costs, uops_info
 
 app = typer.Typer(
     help="cpu-lang: un langage bas niveau qui rend la microarchitecture visible.",
     no_args_is_help=True,
     add_completion=False,
 )
+uarch_app = typer.Typer(help="Modèles de microarchitecture: inspection et import de mesures.", no_args_is_help=True)
+app.add_typer(uarch_app, name="uarch")
 console = Console()
 err = Console(stderr=True)
 
@@ -164,3 +166,66 @@ def bench(  # noqa: PLR0917 - typer maps parameters to CLI options
             err.print(f"[bold red]erreur:[/] {e}")
             raise typer.Exit(1) from e
     print_bench(console, results)
+
+
+@uarch_app.command("list")
+def uarch_list() -> None:
+    """Liste les microarchitectures disponibles."""
+    for ua in UARCHS.values():
+        info = costs.data_info(ua.uops_data) if ua.uops_data else {}
+        data = f"uops.info {info.get('arch')} ({info.get('date')})" if info else "table manuelle seulement"
+        console.print(f"[bold]{ua.key}[/]  {ua.name} — {ua.description} · coûts: {data}")
+
+
+@uarch_app.command("info")
+def uarch_info(
+    mnemonic: Annotated[str, typer.Argument(help="mnémonique, ex. vfmadd231ps")],
+    uarch: UarchOpt = None,
+) -> None:
+    """Affiche les coûts mesurés d'une instruction (toutes ses formes)."""
+    from rich.table import Table  # noqa: PLC0415
+
+    ua = UARCHS[uarch or DEFAULT]
+    name = mnemonic.lower()
+    variants = costs.load(ua.uops_data).get(uops_info.JCC_ALIASES.get(name, name), ()) if ua.uops_data else ()
+    if not variants:
+        manual = ua.costs.get(name)
+        if manual is None:
+            err.print(f"[yellow]aucune donnée pour '{mnemonic}' sur {ua.name}[/]")
+            raise typer.Exit(1)
+        console.print(f"{name}: table manuelle · ports {manual.ports} · latence {manual.latency}")
+        return
+    t = Table(title=f"{name} sur {ua.name} (uops.info)", title_style="bold")
+    for col in ("forme", "uops", "slots", "ports", "latences (opérande → résultat)"):
+        t.add_column(col)
+    for v in variants:
+        lats = []
+        for lat in v.latency:
+            parts = [f"{k}={lat[k]}" for k in ("reg", "mem", "addr", "same_reg") if k in lat]
+            ub = "≤" if lat.get("upper_bound") else ""
+            lats.append(f"{lat['from']}→{lat['to']}: {ub}{', '.join(parts)}")
+        slots = f"{v.slots}" + (f" (indexé {v.slots_indexed})" if v.slots_indexed is not None else "")
+        t.add_row(v.form, str(v.uops), slots, v.ports or "—", "\n".join(lats))
+    console.print(t)
+
+
+@uarch_app.command("import-uops")
+def uarch_import(
+    xml: Annotated[
+        Path | None, typer.Option(help="instructions.xml déjà téléchargé (sinon téléchargement depuis uops.info)")
+    ] = None,
+    arch: Annotated[str, typer.Option(help="architecture uops.info, ex. ADL-P, ZEN4")] = "ADL-P",
+) -> None:
+    """Régénère les coûts mesurés à partir d'uops.info (CC BY 3.0)."""
+    if xml is None:
+        with console.status(f"téléchargement de {uops_info.URL} (~140 Mo)..."):
+            xml = uops_info.download()
+    with console.status(f"extraction de {arch}..."):
+        data = uops_info.extract(xml, arch)
+    if not data["instructions"]:
+        err.print(f"[bold red]erreur:[/] aucune mesure pour '{arch}' dans {xml}")
+        raise typer.Exit(1)
+    dest = uops_info.write(data)
+    costs.load.cache_clear()
+    n = sum(len(v) for v in data["instructions"].values())
+    console.print(f"[green]✔[/] {dest}: {len(data['instructions'])} mnémoniques, {n} formes (uops.info {data['date']})")

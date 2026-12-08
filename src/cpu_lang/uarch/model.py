@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
-_PORT_DIGITS = {**{str(i): i for i in range(10)}, "A": 10, "B": 11}
+PORT_DIGITS = {**{str(i): i for i in range(10)}, "A": 10, "B": 11}
 
 
 @dataclass(frozen=True)
@@ -19,11 +19,14 @@ class Cost:
     ports: tuple[frozenset[int], ...]
     latency: int
     note: str = ""
+    slots: int | None = None  # fused-domain slots when measured (None: derived by the lowering)
+    source: str = "table"  # "table" (manual) or "uops.info" (measured)
+    form: str = ""  # uops.info instruction form, e.g. "VFMADD231PS (YMM, YMM, M256)"
 
 
 def ports(*groups: str) -> tuple[frozenset[int], ...]:
-    """ports("0156", "5") -> two uops: one on p0/p1/p5/p6, one on p5. Use "A" for port 10, "B" for 11."""
-    return tuple(frozenset(_PORT_DIGITS[c] for c in g) for g in groups)
+    """ports("0156", "5") -> two uops: one on p0/p1/p5/p6, one on p5. "A" is port 10, "B" port 11 (uops.info)."""
+    return tuple(frozenset(PORT_DIGITS[c] for c in g) for g in groups)
 
 
 @dataclass(frozen=True)
@@ -45,6 +48,7 @@ class Uarch:
     vector_regs: int
     avx512: bool
     llvm_mcpu: str | None = None  # model name for llvm-mca -mcpu=
+    uops_data: str | None = None  # measured costs, file in uarch/data/
     costs: dict[str, Cost] = field(default_factory=dict)
     sources: tuple[str, ...] = ()
 
