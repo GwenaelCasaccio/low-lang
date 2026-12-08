@@ -80,3 +80,43 @@ def test_cycles_per_element_needs_a_generated_loop() -> None:
     )
     _, diags = compile_source(src)
     assert any("seulement pour une boucle générée" in d.message for d in diags if d.level is Level.ERROR)
+
+
+CORES = """
+@data(n = 1000)
+fn above(a: ptr<f32>, b: ptr<f32>, n: u64) {
+    var k: u64
+    @expect(golden_cove: bottleneck == frontend)
+    @expect(gracemont: bottleneck == ports)
+    @expect(cycles_per_element <= 0.25)
+    k = count(i in 0..n, unroll = 4) a[i] > b[i]
+    mov rax, k
+    vzeroupper
+    ret
+}
+"""
+
+
+def test_contracts_per_core() -> None:
+    """A contract with a core runs on that core only; one without runs everywhere."""
+    gc = _results(CORES)
+    gm = _results(CORES, GRACEMONT)
+    assert gc == [
+        ("golden_cove: bottleneck == frontend", True, "frontend"),
+        ("cycles_per_element <= 0.25", True, "0.09"),
+    ]
+    assert gm == [("gracemont: bottleneck == ports", True, "ports"), ("cycles_per_element <= 0.25", True, "0.25")]
+
+
+def test_contract_for_another_core_is_reported() -> None:
+    program = compile_ok(CORES)
+    f = program.functions[0]
+    main = next(lp for lp in f.loops() if lp.expects)
+    report = analyze_loop(f, main, GOLDEN_COVE, program=program)
+    assert [str(e) for e in report.other_cores] == ["gracemont: bottleneck == ports"]
+    assert any("1 contrat(s) pour gracemont non vérifié(s) sur golden_cove" in h for h in report.hints)
+
+
+def test_unknown_core() -> None:
+    _, diags = compile_source(_mul("zen4: cycles_per_iter <= 2"))
+    assert any("microarchitecture inconnue 'zen4'" in d.message for d in diags if d.level is Level.ERROR)

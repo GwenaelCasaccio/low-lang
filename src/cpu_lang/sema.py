@@ -390,6 +390,10 @@ PAGE = 4096
 
 
 def _check_expect(fn: _Fn, e: s.Expect, loop: s.Loop) -> None:
+    from cpu_lang.uarch import UARCHS  # noqa: PLC0415  (the models import ir, not sema)
+
+    if e.uarch and e.uarch not in UARCHS:
+        fn.error(e.line, f"@expect({e}): microarchitecture inconnue '{e.uarch}' ({', '.join(UARCHS)})")
     if e.metric == "bottleneck":
         if e.op not in ("==", "!=") or not e.word:
             fn.error(e.line, f"@expect(bottleneck {e.op} ...): attendu == ou != suivi d'un goulot")

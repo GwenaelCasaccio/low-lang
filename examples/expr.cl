@@ -117,7 +117,8 @@ fn mul(a: ptr<f32>, b: ptr<f32>, c: ptr<f32>, n: u64) {
 fn above(a: ptr<f32>, b: ptr<f32>, n: u64) {
     comptime U = 4
     var k: u64
-    @expect(bottleneck == frontend)
+    @expect(golden_cove: bottleneck == frontend)   // sim --uarch all : chaque contrat sur son cœur
+    @expect(gracemont: bottleneck == ports)
     k = count(i in 0..n, unroll = U) a[i] > b[i]
     mov rax, k
     vzeroupper

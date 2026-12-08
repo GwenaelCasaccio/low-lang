@@ -154,9 +154,11 @@ class Expect:
     value: float
     line: int
     word: str = ""  # symbolic value: @expect(bottleneck == ports)
+    uarch: str = ""  # @expect(gracemont: ...): checked on this microarchitecture only
 
     def __str__(self) -> str:
-        return f"{self.metric} {self.op} {self.word or f'{self.value:g}'}"
+        core = f"{self.uarch}: " if self.uarch else ""
+        return f"{core}{self.metric} {self.op} {self.word or f'{self.value:g}'}"
 
 
 @dataclass(frozen=True)

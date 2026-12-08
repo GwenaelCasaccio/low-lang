@@ -86,7 +86,8 @@ red_opt: NAME "=" (INT | NAME)
 
 // Element-wise loop: c[i] = a[i] * b[i] for every i, vectorized (see comptime.py).
 for_each: expect* "for" NAME "in" operand ".." operand ("," red_opt)* block _NL
-expect: "@expect" "(" NAME CMPOP (NUMBER | NAME) ")" _NL   // cycles_per_iter <= 2 | bottleneck == ports
+// cycles_per_iter <= 2 | bottleneck == ports | gracemont: cycles_per_iter <= 3 (one core only)
+expect: "@expect" "(" [NAME ":"] NAME CMPOP (NUMBER | NAME) ")" _NL
 
 // if (cond) { ... } else { ... }  ->  cmp + jcc (inverse) + jmp
 if_stmt: branch_attr? "if" "(" cond ")" block else_part? _NL

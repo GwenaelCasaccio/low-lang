@@ -34,6 +34,9 @@ err = Console(stderr=True)
 
 FileArg = Annotated[Path, typer.Argument(exists=True, dir_okay=False, readable=True, help="fichier source .cl")]
 UarchOpt = Annotated[str | None, typer.Option("--uarch", "-u", help=f"microarchitecture ({', '.join(UARCHS)})")]
+SimUarchOpt = Annotated[
+    str | None, typer.Option("--uarch", "-u", help=f"microarchitecture ({', '.join(UARCHS)}, ou all : toutes)")
+]
 
 
 def _load(path: Path, uarch_key: str | None) -> tuple[Program, Uarch]:
@@ -108,7 +111,7 @@ def build(
 @app.command()
 def sim(  # noqa: PLR0917 - typer maps parameters to CLI options
     file: FileArg,
-    uarch: UarchOpt = None,
+    uarch: SimUarchOpt = None,
     iterations: Annotated[int, typer.Option("--iterations", "-n", min=4, help="itérations simulées")] = 200,
     timeline: Annotated[
         int, typer.Option("--timeline", "-t", min=0, help="itérations affichées dans la timeline (0: aucune)")
@@ -131,8 +134,12 @@ def sim(  # noqa: PLR0917 - typer maps parameters to CLI options
         typer.Option(help="source des uops: auto (uop cache si le code y tient), dsb (uop cache), mite (décodeurs)"),
     ] = Source.AUTO,
 ) -> None:
-    """Simule les boucles sur le modèle de microarchitecture et vérifie les @expect."""
-    program, ua = _load(file, uarch)
+    """Simule les boucles sur le modèle de microarchitecture et vérifie les @expect.
+
+    `--uarch all` : chaque boucle sur chaque microarchitecture (contrats `@expect(gracemont: ...)`)."""
+    every = uarch == "all"
+    program, ua = _load(file, None if every else uarch)
+    cores = list(UARCHS.values()) if every else [ua]
     if predictor not in predictors.PREDICTORS:
         err.print(f"[bold red]erreur:[/] prédicteur inconnu '{predictor}' ({', '.join(predictors.PREDICTORS)})")
         raise typer.Exit(2)
@@ -156,27 +163,28 @@ def sim(  # noqa: PLR0917 - typer maps parameters to CLI options
             if not loop.is_innermost:
                 console.print(f"[dim]{fn.name}: {loop.title} non simulée (contient une boucle)[/]")
                 continue
-            with console.status(f"simulation de {fn.name}..."):
-                report = analyze_loop(
-                    fn,
-                    loop,
-                    ua,
-                    iterations,
-                    data={k: v for k, v in values.items() if k in fn.params},
-                    warm=not cold,
-                    prefetch=prefetch,
-                    predictor_kind=predictor,
-                    source=frontend,
-                    program=program,
-                )
-            other = None
-            if compare:
-                try:
-                    other = mca.compare(loop, report.body, ua)
-                except mca.McaError as e:
-                    err.print(f"[yellow]comparaison impossible:[/] {e}")
-            print_loop(console, report, timeline_iters=timeline, mca=other)
-            failed |= report.failed
+            for core in cores:
+                with console.status(f"simulation de {fn.name} ({core.key})..."):
+                    report = analyze_loop(
+                        fn,
+                        loop,
+                        core,
+                        iterations,
+                        data={k: v for k, v in values.items() if k.removesuffix(".offset") in fn.params},
+                        warm=not cold,
+                        prefetch=prefetch,
+                        predictor_kind=predictor,
+                        source=frontend,
+                        program=program,
+                    )
+                other = None
+                if compare:
+                    try:
+                        other = mca.compare(loop, report.body, core)
+                    except mca.McaError as e:
+                        err.print(f"[yellow]comparaison impossible:[/] {e}")
+                print_loop(console, report, timeline_iters=timeline, mca=other)
+                failed |= report.failed
     if not found:
         console.print("[yellow]aucune boucle à simuler[/]")
     if failed and strict:

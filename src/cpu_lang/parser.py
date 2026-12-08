@@ -200,10 +200,11 @@ class _ToSyntax(Transformer[Token, s.Module]):
         return s.Loop(body, cond, tuple(expects), meta.line)
 
     def expect(self, meta: Meta, ch: list[Token]) -> s.Expect:
-        metric, op, value = ch
+        core, metric, op, value = ch
+        uarch = str(core) if core is not None else ""
         if value.type == "NAME":
-            return s.Expect(str(metric), str(op), 0.0, meta.line, word=str(value))
-        return s.Expect(str(metric), str(op), float(value), meta.line)
+            return s.Expect(str(metric), str(op), 0.0, meta.line, word=str(value), uarch=uarch)
+        return s.Expect(str(metric), str(op), float(value), meta.line, uarch=uarch)
 
     def cond(self, meta: Meta, ch: list[Any]) -> s.Cond:
         signed = bool(ch) and isinstance(ch[0], Token) and ch[0].type == "SIGNED"

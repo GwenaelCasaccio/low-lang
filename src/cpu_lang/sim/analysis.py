@@ -167,6 +167,7 @@ class LoopReport:
     footprint: icache.CodeFootprint | None = None
     cold: icache.ColdPass | None = None  # first execution: code lines missed and front-end stall, once
     l1i_misses_per_iter: float = 0.0
+    other_cores: list[Expect] = field(default_factory=list)  # contracts of another microarchitecture
 
     def owner(self, idx: int) -> str:
         """Function of a body entry."""
@@ -448,7 +449,9 @@ def analyze_loop(
         metrics["mispredicts_per_iter"] = report.mispredicts_per_iter
     missing: list[str] = []
     for e in loop.expects:
-        if e.metric == "bottleneck":
+        if e.uarch and e.uarch != ua.key:
+            report.other_cores.append(e)
+        elif e.metric == "bottleneck":
             kind = report.bottleneck.kind
             same = kind == BOTTLENECKS.get(e.word)
             name = next((k for k, v in BOTTLENECKS.items() if v == kind), kind)
@@ -463,6 +466,12 @@ def analyze_loop(
     report.gpr_used = sum(1 for c in regs.values() if c is RegClass.GPR)
     report.vec_used = sum(1 for c in regs.values() if c is RegClass.VEC)
     report.hints = _hints(report, pb, pset, fb, db)
+    if report.other_cores:
+        cores = sorted({e.uarch for e in report.other_cores})
+        report.hints.append(
+            f"{len(report.other_cores)} contrat(s) pour {', '.join(cores)} non vérifié(s) sur {ua.key} : "
+            f"`--uarch {cores[0]}` ou `--uarch all`."
+        )
     if prof is not None and prof.splits_per_iter >= ALIASING_HINT:
         report.hints.append(_split_hint(prof, instrs))
     if prof is not None and prof.aliasing_per_iter >= ALIASING_HINT:

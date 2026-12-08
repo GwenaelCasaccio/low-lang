@@ -77,7 +77,17 @@ raison du coût, pas seulement sur sa valeur :
 ```
 
 Le même contrat peut tenir sur un cœur et non sur l'autre : `mul` déroulé 2 fois est limité
-par le front-end sur Golden Cove, par les ports sur Gracemont.
+par le front-end sur Golden Cove, par les ports sur Gracemont. Un contrat peut donc viser un
+type de cœur ; sans préfixe, il vaut pour tous :
+
+```
+@expect(golden_cove: bottleneck == frontend)
+@expect(gracemont: bottleneck == ports)
+@expect(cycles_per_element <= 0.25)        // sur les deux
+```
+
+`cpu-lang sim --uarch all` simule chaque boucle sur chaque modèle et vérifie chaque contrat
+sur son cœur ; sur un seul modèle, le rapport signale les contrats d'un autre cœur non vérifiés.
 
 ## Le langage (v0)
 
@@ -675,5 +685,6 @@ src/cpu_lang/
 - [x] Aliasing 4K détecté sur les adresses de `@data` (`x.offset`, `aliasing_4k_per_iter`)
 - [ ] Pénalité d'aliasing 4K dans le pipeline (à calibrer sur le matériel)
 - [x] Lignes coupées (uop de load en plus), `align N` sur les pointeurs, banc placé comme la simulation
+- [x] Contrats par type de cœur (`@expect(gracemont: ...)`), `sim --uarch all`
 - [x] Spill visible quand les registres manquent (zone rouge, transfert store→load)
 - [x] Spill avec cadre de pile (fonctions qui appellent), choix des variables à évincer selon l'usage

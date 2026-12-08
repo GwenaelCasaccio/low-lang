@@ -26,3 +26,15 @@ def test_parse_error_exit_code(tmp_path: Path) -> None:
     bad = tmp_path / "bad.cl"
     bad.write_text("fn f( {\n")
     assert runner.invoke(app, ["check", str(bad)]).exit_code == 2
+
+
+def test_sim_on_every_core(tmp_path: Path) -> None:
+    src = tmp_path / "k.cl"
+    src.write_text(
+        "@data(n = 1000)\nfn f(a: ptr<f32>, n: u64) {\n    var s: f32\n"
+        "    @expect(golden_cove: cycles_per_element <= 0.07)\n    @expect(gracemont: cycles_per_element <= 0.07)\n"
+        "    s = max(i in 0..n, unroll = 8) a[i]\n    vzeroupper\n    ret\n}"
+    )
+    result = runner.invoke(app, ["sim", str(src), "-u", "all", "-t", "0"])
+    assert "Golden Cove" in result.output and "Gracemont" in result.output
+    assert result.exit_code == 1  # Gracemont is slower: its contract fails
