@@ -137,3 +137,15 @@ int main(void) {
     return bad;
 }
 """
+
+
+def test_global_array_sized_by_a_constant() -> None:
+    src = "const N = 4\nconst T: [u8; N] = [1, 2, 3, 4]\nglobal G: [u64; N]\nfn f() -> u64 {\n"
+    src += "    G[N - 1] = 7\n    var x: u64 = T[3]\n    return x\n}"
+    globals_ = {g.name: g for g in compile_ok(src).globals}
+    assert globals_["T"].count == 4 and globals_["G"].count == 4
+    assert "G:\n    .zero 32" in codegen.generate(compile_ok(src))
+    with pytest.raises(parser.ParseError, match="2 valeur"):
+        parser.parse("const N = 3\nconst T: [u8; N] = [1, 2]\n")
+    with pytest.raises(parser.ParseError, match="constante entière"):
+        parser.parse("const T: [u8; M] = [1, 2]\n")

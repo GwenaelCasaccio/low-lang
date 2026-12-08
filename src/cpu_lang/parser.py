@@ -247,8 +247,8 @@ class _ToSyntax(Transformer[Token, s.Module]):
             kind = "f64" if isinstance(init, float) else "u64"
         if kind.startswith("["):
             elem, count = kind[1:-1].split("; ")
-            if not count.isdigit():
-                raise ParseError(f"'{name}': taille d'un tableau global : un entier", line, meta.column)
+            if not count.isdigit():  # a constant: comptime gives the count
+                return s.Global(str(name), elem, len(values), values, const, line, size=count)
             n = int(count)
             if values and len(values) != n:
                 raise ParseError(f"'{name}': {len(values)} valeur(s) pour {n} éléments", line, meta.column)

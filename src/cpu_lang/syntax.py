@@ -483,6 +483,7 @@ class Global:
     const: bool
     line: int
     text: str | None = None  # a string (bytes then a 0)
+    size: str | None = None  # `[u8; N]`: the constant giving count, resolved by comptime
 
     @property
     def symbol(self) -> bool:

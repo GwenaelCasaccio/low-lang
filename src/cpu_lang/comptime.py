@@ -65,10 +65,11 @@ def expand(module: s.Module) -> s.Module:
     module = _literals(module)
     consts: Env = {}
     for g in module.globals:
-        if not g.symbol:
+        if not g.symbol and g.size is None:
             value = g.values[0]
             assert isinstance(value, int)
             consts[g.name] = value
+    module = dataclasses.replace(module, globals=[_sized(g, consts) for g in module.globals])
     functions = [
         dataclasses.replace(f, body=_with_globals(_block(f.body, consts, None, _params(f)), module.globals))
         for f in module.functions
@@ -128,6 +129,20 @@ def _with_globals(body: tuple[s.Stmt, ...], globals_: list[s.Global]) -> tuple[s
         if g.count is not None and g.name in used and not g.name.startswith(".L")  # literals: AddrOf only
     )
     return ptrs + body
+
+
+def _sized(g: s.Global, consts: Env) -> s.Global:
+    """`const T: [u8; N] = [...]`: N is an integer constant of the program."""
+    if g.size is None:
+        return g
+    if g.size not in consts:
+        raise ComptimeError(f"'{g.name}': taille '{g.size}' : un entier ou une constante entière (const N = 8)", g.line)
+    n = consts[g.size]
+    if n <= 0:
+        raise ComptimeError(f"'{g.name}': taille {g.size} = {n}", g.line)
+    if g.values and len(g.values) != n:
+        raise ComptimeError(f"'{g.name}': {len(g.values)} valeur(s) pour {g.size} = {n} éléments", g.line)
+    return dataclasses.replace(g, count=n, size=None)
 
 
 def _literals(module: s.Module) -> s.Module:

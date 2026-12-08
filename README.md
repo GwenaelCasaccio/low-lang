@@ -646,7 +646,7 @@ pour `u8`, `u16`, `u32`, `bool` ; signe pour `i8`, `i16`, `i32`. Chaque extensio
 `examples/data.cl`. Où vit chaque donnée, et ce que coûte d'y accéder, se lit dans l'assembleur :
 
 - **`const N = 16`** : remplacée par sa valeur partout (aucune mémoire), y compris dans une
-  taille de tableau (`var h: [u64; N]`).
+  taille de tableau, local ou global (`var h: [u64; N]`, `const T: [u8; N] = [...]`).
 - **`const POP: [u8; 16] = [...]`, `const MSG = "..."`** : en `.rodata` (une chaîne finit
   par 0). x86 n'a pas d'adressage `[rip + index]` : une fonction qui lit `POP[i]` reçoit à
   l'entrée un pointeur du même nom, `lea POP, [rip + POP]`, qui prend un registre (visible
