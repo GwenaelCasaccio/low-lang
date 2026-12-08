@@ -52,10 +52,17 @@ uv run cpu-lang sim   examples/dot.cl -t 3 -f dot_4acc   # timeline sur 3 itéra
 uv run cpu-lang sim   examples/dot.cl --compare  # second avis : llvm-mca (-mcpu=alderlake)
 uv run cpu-lang sim   examples/stream.cl --data n=1000000   # simulation des caches pour cette taille
 uv run cpu-lang sim   examples/stream.cl --no-prefetch --cold  # sans prefetcher, cache froid
+uv run cpu-lang tui   examples/branch.cl       # vue interactive (Textual)
 uv run cpu-lang bench examples/dot.cl          # mesure sur le CPU réel (compteurs PMU)
 uv run cpu-lang uarch info vfmadd231ps         # coûts mesurés d'une instruction, toutes formes
 uv run cpu-lang uarch import-uops              # régénère les données depuis uops.info
 ```
+
+`tui` liste les boucles du fichier à gauche ; les onglets montrent le résumé, les ports,
+la timeline, les branchements, la mémoire et le code exécuté (adresses, tailles, appelés).
+Touches : `u` change de microarchitecture, `p` de prédicteur, `f` de source front-end,
+`+`/`-` allongent ou raccourcissent la timeline, `r` recharge le fichier après une modification,
+`q` quitte. La simulation tourne dans un thread : la vue reste réactive.
 
 `sim` sort avec le code 1 si un `@expect` échoue (`--no-strict` pour l'éviter) :
 les contrats de performance peuvent donc tourner en CI.
@@ -309,6 +316,7 @@ src/cpu_lang/
   mca.py                                   # comparaison avec llvm-mca
   bench.py       harness.c                 # mesure PMU sur le CPU réel
   report.py      cli.py                    # rendu terminal (Rich), CLI (Typer)
+  tui.py                                   # vue interactive (Textual)
 ```
 
 ## Feuille de route
@@ -329,4 +337,4 @@ src/cpu_lang/
 - [ ] Fonctions appelées contenant des boucles, récursion
 - [x] Cache d'instructions : L1i, capacité de l'uop cache (choix automatique), BTB, premier passage
 - [ ] iTLB, géométrie de l'uop cache, L1i partageant le L2 avec les données
-- [ ] Vue interactive (Textual)
+- [x] Vue interactive (Textual) : `cpu-lang tui`

@@ -268,3 +268,12 @@ def uarch_import(
     costs.load.cache_clear()
     n = sum(len(v) for v in data["instructions"].values())
     console.print(f"[green]✔[/] {dest}: {len(data['instructions'])} mnémoniques, {n} formes (uops.info {data['date']})")
+
+
+@app.command()
+def tui(file: FileArg, uarch: UarchOpt = None) -> None:
+    """Vue interactive: boucles, ports, timeline, branchements, mémoire (q pour quitter)."""
+    _load(file, uarch)  # report errors in the terminal before opening the view
+    from cpu_lang.tui import CpuLangApp  # noqa: PLC0415  (textual is only needed here)
+
+    CpuLangApp(file, uarch).run()
