@@ -85,6 +85,8 @@ class _Fn:
                 return s.BinOp(op, self.unspill(lhs), self.unspill(rhs))  # type: ignore[return-value]
             case s.Call(name, arg):
                 return s.Call(name, self.unspill(arg))  # type: ignore[return-value]
+            case s.Convert(kind, arg):
+                return s.Convert(kind, self.unspill(arg))  # type: ignore[return-value]
         return e
 
     def label(self, name: str) -> str:
@@ -267,6 +269,7 @@ class _Fn:
                 reads.append(op.info.canonical)
         if sem.reads_flags:
             reads.append(FLAGS)
+        reads.extend(sem.implicit_reads)
         for reg in reads:
             canonical = reg_info(reg).canonical if reg != FLAGS else FLAGS  # type: ignore[union-attr]
             if canonical not in self.defined:
@@ -288,6 +291,7 @@ class _Fn:
                 )
         if sem.writes_flags:
             self.defined.add(FLAGS)
+        self.defined.update(sem.implicit_writes)
 
 
 def _check_shape(fn: _Fn, instr: s.Instr) -> None:
@@ -668,15 +672,19 @@ def _with_vzeroupper(fn: _Fn, body: list[IrNode]) -> list[IrNode]:
     return walk(body)
 
 
-def _with_entry_moves(body: list[IrNode], alloc: exprs.Allocation, fn: _Fn, line: int) -> list[IrNode]:
-    """Parameters copied out of their ABI register at the entry (a call would overwrite it)."""
+def _with_entry_moves(
+    body: list[IrNode], alloc: exprs.Allocation, fn: _Fn, line: int, params: tuple[s.Param, ...] = ()
+) -> list[IrNode]:
+    """Parameters copied out of their ABI register at the entry (a call or a div would
+    overwrite it); narrow integer parameters extended to 64 bits (System V leaves the upper
+    bits of a u8, u16, u32 argument undefined)."""
     moves: list[IrNode] = []
     for name, abi in alloc.entry_moves.items():
         src = RegOp(abi)
         t = fn.types.get(name)
         vec = src.info.cls is not RegClass.GPR
         mov = ("vmovapd" if t is not None and t.elem == "f64" else "vmovaps") if vec else "mov"
-        why = f"'{name}' : copié hors de {abi}, que les appels écrivent"
+        why = f"'{name}' : copié hors de {abi}, écrit plus loin (appel ou div)"
         if name in alloc.registers:
             dest: RegOp | MemOp = RegOp(alloc.registers[name])
         elif name in alloc.spills:
@@ -687,6 +695,21 @@ def _with_entry_moves(body: list[IrNode], alloc: exprs.Allocation, fn: _Fn, line
         else:
             continue
         moves.append(IrInstr(mov, (dest, src), line, f"{mov} {name}, {abi}", origin=why))
+    for p in params:
+        t = fn.types.get(p.name)
+        reg = alloc.registers.get(p.name)
+        if t is None or t.cls is not RegClass.GPR or t.width == 64 or reg is None:
+            continue
+        c = reg_info(reg).canonical  # type: ignore[union-attr]
+        low, r32, r64 = (RegOp(exprs.sized(c, RegClass.GPR, b)) for b in (t.width, 32, 64))
+        why = f"'{p.name}: {t.name}' : bits hauts indéfinis à l'appel (System V), étendu à 64 bits"
+        if t.signed:
+            m, ops = ("movsxd" if t.width == 32 else "movsx"), (r64, low)
+        elif t.width == 32:
+            m, ops = "mov", (r32, r32)
+        else:
+            m, ops = "movzx", (r32, low)
+        moves.append(IrInstr(m, ops, line, f"{m} {p.name}, {p.name}", origin=why))
     if not moves:
         return body
     prologue = len(alloc.saved) + (1 if alloc.frame else 0)
@@ -776,7 +799,7 @@ def analyze(module: s.Module, *, avx512: bool = False) -> tuple[Program, list[Di
         if fn.alloc.saved:
             body = _with_saved(body, fn.alloc.saved, fn.alloc.registers, f.line)
         body = _with_stack_args(body, fn.alloc, f.line)
-        body = _with_entry_moves(body, fn.alloc, fn, f.line)
+        body = _with_entry_moves(body, fn.alloc, fn, f.line, f.params)
         ir = IrFunction(f.name, body, f.line, dict(fn.names), params, dict(f.data), dict(f.contents), allocated)
         ir.stack_args = dict(fn.alloc.stack_args)
         writes[f.name] = calls.written_by(ir, written)

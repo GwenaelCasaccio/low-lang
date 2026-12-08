@@ -50,7 +50,7 @@ def port_bound(
             if t > 0:
                 sets.append((u.ports & taken_ports, t))
             if w[i] - t > _EPS:
-                sets.append((u.ports, w[i] - t))
+                sets.append((u.ports, (w[i] - t) * u.busy))
     used = sorted(set().union(*(s for s, _ in sets))) if sets else []
     best, best_set = 0.0, frozenset[int]()
     for mask in range(1, 1 << len(used)):

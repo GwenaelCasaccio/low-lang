@@ -76,7 +76,7 @@ class Call:
 
 
 # Binary operators of expressions, loosest first (C precedence).
-PRECEDENCE = {"|": 1, "^": 2, "&": 3, "<<": 4, ">>": 4, "+": 5, "-": 5, "*": 6}
+PRECEDENCE = {"|": 1, "^": 2, "&": 3, "<<": 4, ">>": 4, "+": 5, "-": 5, "*": 6, "/": 6, "%": 6}
 # Comparisons between floats, lane by lane: a mask (all ones where true). Only as a count body.
 COMPARISONS = {"==": 0, "<": 1, "<=": 2, "!=": 4, ">=": 13, ">": 14}  # vcmpps predicates (C semantics)
 PRECEDENCE |= dict.fromkeys(COMPARISONS, 0)
@@ -116,7 +116,18 @@ class FnCall:
         return f"{self.fn}({', '.join(str(a) for a in self.args)})"
 
 
-type Expr = Operand | BinOp | Index | Call | FnCall
+@dataclass(frozen=True)
+class Convert:
+    """`f32(i)`, `u8(x)`, `i64(f)`: explicit conversion (cvtsi2ss, movzx, cvttss2si...)."""
+
+    kind: str
+    arg: Expr
+
+    def __str__(self) -> str:
+        return f"{self.kind}({self.arg})"
+
+
+type Expr = Operand | BinOp | Index | Call | FnCall | Convert
 
 
 @dataclass(frozen=True)

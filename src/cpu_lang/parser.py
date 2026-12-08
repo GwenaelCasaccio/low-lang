@@ -15,6 +15,7 @@ from lark.tree import Meta
 from cpu_lang import syntax as s
 
 REDUCTIONS = ("sum", "max", "min", "count")
+CONVERSIONS = frozenset({"u8", "u16", "u32", "u64", "i8", "i16", "i32", "i64", "bool", "f32", "f64"})
 BUILTINS = ("hsum", "hmax", "hmin", "splat", "popcount")  # one argument, fixed instructions (exprs.py)
 
 
@@ -187,11 +188,18 @@ class _ToSyntax(Transformer[Token, s.Module]):
             if len(args) != 1:
                 raise ParseError(f"'{name}' prend un argument", meta.line, meta.column)
             return s.Call(str(name), args[0])
+        if str(name) in CONVERSIONS:
+            if len(args) != 1:
+                raise ParseError(f"'{name}(x)' prend un argument (conversion)", meta.line, meta.column)
+            return s.Convert(str(name), args[0])
         if str(name) in s.FUNCTIONS:
             if len(args) != 2:
                 raise ParseError(f"'{name}(a, b)' prend deux arguments", meta.line, meta.column)
             return s.BinOp(str(name), args[0], args[1])
         return s.FnCall(str(name), tuple(args))
+
+    def truth(self, meta: Meta, ch: list[Any]) -> s.Cond:
+        return s.Cond(ch[0], "!=", s.Imm(0), meta.line)
 
     def compare(self, meta: Meta, ch: list[Any]) -> s.BinOp:
         lhs, op, rhs = ch

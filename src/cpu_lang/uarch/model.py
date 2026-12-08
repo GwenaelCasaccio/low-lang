@@ -32,6 +32,7 @@ class Cost:
     slots: int | None = None  # fused-domain slots when measured (None: derived by the lowering)
     source: str = "table"  # "table" (manual) or "uops.info" (measured)
     form: str = ""  # uops.info instruction form, e.g. "VFMADD231PS (YMM, YMM, M256)"
+    busy: int = 1  # cycles the last execution uop holds its port (a divider is not pipelined)
 
 
 def ports(*groups: str) -> tuple[frozenset[int], ...]:
@@ -85,9 +86,9 @@ class Uarch:
     costs: dict[str, Cost] = field(default_factory=dict)
     sources: tuple[str, ...] = ()
 
-    def cost(self, mnemonic: str, shape: str) -> Cost | None:
-        """Look up `mnemonic:shape` (e.g. `mov:rr`), then `mnemonic`."""
-        return self.costs.get(f"{mnemonic}:{shape}") or self.costs.get(mnemonic)
+    def cost(self, mnemonic: str, shape: str, bits: int = 64) -> Cost | None:
+        """Look up `mnemonic:shape` (e.g. `mov:rr`), then `mnemonic:<bits>` (`div:32`), then `mnemonic`."""
+        return self.costs.get(f"{mnemonic}:{shape}") or self.costs.get(f"{mnemonic}:{bits}") or self.costs.get(mnemonic)
 
     def port_name(self, p: int) -> str:
         return self.port_names[p] if p < len(self.port_names) else f"p{p}"

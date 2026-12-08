@@ -152,6 +152,8 @@ class _Machine:
                 return
             mask = (1 << op.info.bits) - 1
             value = (self.regs.get(canonical, 0) & ~mask) | (value & mask)
+        elif op.info.bits == 32:  # a 32-bit write clears the upper half
+            value &= 0xFFFFFFFF
         self.unknown.discard(canonical)
         self.regs[canonical] = value & MASK
 
@@ -196,6 +198,9 @@ class _Machine:
         if m in {"cmp", "test"}:
             self._compare(instr)
             return
+        if m in {"div", "idiv", "cqo", "cdq"}:
+            self._divide(instr)
+            return
         dest = ops[0] if ops else None
         if isinstance(dest, MemOp) and dest.base == "rsp" and _access_size(instr, dest) == 8:
             self._stack_store(instr, dest)
@@ -224,6 +229,15 @@ class _Machine:
                 self.write(dest, self.read(ops[1]))
             return
         src_op = ops[1] if len(ops) > 1 else None
+        if m in {"movsx", "movsxd"} and src_op is not None:  # sign of the source width
+            bits = 8 * _access_size(instr, src_op) if isinstance(src_op, MemOp) else src_op.info.bits  # type: ignore[union-attr]
+            raw = (
+                self.load(self.address(src_op), bits // 8)
+                if isinstance(src_op, MemOp)
+                else (self.read(src_op) if self.known(src_op) else None)
+            )
+            self.write(dest, None if raw is None else _sign_extend(raw, bits))
+            return
         if isinstance(src_op, MemOp):
             loaded = self.load(self.address(src_op), _access_size(instr, src_op))
             if m in {"mov", "movzx"}:
@@ -271,6 +285,42 @@ class _Machine:
         if isa.semantics(m).writes_flags:
             self.flags = None if value is None else ("res", value & MASK, 0)
 
+    def _divide(self, instr: IrInstr) -> None:
+        """div / idiv r: rdx:rax / r (edx:eax for 32 bits); cqo / cdq: rdx = sign of rax."""
+        m = instr.mnemonic
+        rax, rdx = RegOp("rax"), RegOp("rdx")
+        if m in {"cqo", "cdq"}:
+            bits = 64 if m == "cqo" else 32
+            a = self.read(rax) if self.known(rax) else None
+            value = None if a is None else (-1 if _sign_extend(a, bits) < 0 else 0)
+            self.write(RegOp("rdx" if bits == 64 else "edx"), value)
+            return
+        op = instr.operands[0]
+        bits = 8 * _access_size(instr, op) if isinstance(op, MemOp) else op.info.bits  # type: ignore[union-attr]
+        mask = (1 << bits) - 1
+        d = (
+            self.load(self.address(op), bits // 8)
+            if isinstance(op, MemOp)
+            else (self.read(op) if self.known(op) else None)
+        )
+        lo = self.read(rax) if self.known(rax) else None
+        hi = self.read(rdx) if self.known(rdx) else None
+        self.flags = None
+        q_reg, r_reg = (RegOp("rax"), RegOp("rdx")) if bits == 64 else (RegOp("eax"), RegOp("edx"))
+        if d is None or lo is None or hi is None or not d & mask:
+            self.write(q_reg, None)
+            self.write(r_reg, None)
+            return
+        n = ((hi & mask) << bits) | (lo & mask)
+        if m == "idiv":
+            n, d = _sign_extend(n, 2 * bits), _sign_extend(d, bits)
+            q = abs(n) // abs(d) * (1 if (n < 0) == (d < 0) else -1)
+        else:
+            d &= mask
+            q = n // d
+        self.write(q_reg, q & mask)
+        self.write(r_reg, (n - q * d) & mask)
+
     def _compare(self, instr: IrInstr) -> None:
         a_op, b_op = instr.operands
         values: list[int | None] = []
@@ -301,13 +351,19 @@ class _Machine:
         return None if f is None else f() & MASK
 
 
+def _sign_extend(value: int, bits: int) -> int:
+    value &= (1 << bits) - 1
+    return value - (1 << bits) if value >> (bits - 1) else value
+
+
 def _access_size(instr: IrInstr, mem: MemOp) -> int:
     sizes = {"byte": 1, "word": 2, "dword": 4, "qword": 8, "xmmword": 16, "ymmword": 32, "zmmword": 64}
     if mem.size:
         return sizes[mem.size]
-    if instr.mnemonic.startswith("vbroadcastss"):
-        return 4
-    if instr.mnemonic.startswith("vbroadcastsd"):
+    m = instr.mnemonic
+    if m.startswith("vbroadcastss") or (m.endswith("ss") and not m.startswith("vcvtsd2")) or m == "vcvtss2sd":
+        return 4  # scalar float: one element, not the whole xmm register
+    if m.startswith("vbroadcastsd") or m.endswith("sd") or m == "vcvtsd2ss":
         return 8
     widths = [o.info.bits for o in instr.operands if isinstance(o, RegOp)]
     return max(widths) // 8 if widths else 8

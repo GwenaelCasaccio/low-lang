@@ -34,6 +34,7 @@ NAMES = (
 ALU = (0, 1, 2, 3)
 JUMP = (4, 5)
 VECTOR = (12, 13, 14)
+_DIV = "diviseur non pipeliné: occupe son port plusieurs cycles (table manuelle, approximation)"
 
 GRACEMONT = Uarch(
     key="gracemont",
@@ -82,5 +83,24 @@ GRACEMONT = Uarch(
         "mov:rr": Cost((frozenset(ALU),), 1),
         "lea": Cost((frozenset(ALU),), 1),
         "jmp": Cost((frozenset(JUMP),), 1),
+        "vmovss:mv": Cost((), 0, "store pur"),
+        "vmovsd:mv": Cost((), 0, "store pur"),
+        # division and conversions (approximations, Agner Fog): the divider is not pipelined,
+        # its uop holds the port `busy` cycles
+        "div:32": Cost((frozenset({ALU[0]}),), 12, _DIV, slots=3, busy=8),
+        "div:64": Cost((frozenset({ALU[0]}),), 15, _DIV, slots=3, busy=12),
+        "idiv:32": Cost((frozenset({ALU[0]}),), 13, _DIV, slots=3, busy=8),
+        "idiv:64": Cost((frozenset({ALU[0]}),), 18, _DIV, slots=3, busy=12),
+        "cqo": Cost((frozenset(ALU),), 1),
+        "cdq": Cost((frozenset(ALU),), 1),
+        **{d: Cost((frozenset({VECTOR[0]}),), 12, _DIV, slots=1, busy=5) for d in ("vdivss", "vdivps:128")},
+        "vdivps:256": Cost((frozenset({VECTOR[0]}),), 12, _DIV, slots=2, busy=10),
+        **{d: Cost((frozenset({VECTOR[0]}),), 14, _DIV, slots=1, busy=6) for d in ("vdivsd", "vdivpd:128")},
+        "vdivpd:256": Cost((frozenset({VECTOR[0]}),), 14, _DIV, slots=2, busy=12),
+        **{
+            c: Cost((frozenset(VECTOR), frozenset(ALU)), 7)
+            for c in ("vcvtsi2ss", "vcvtsi2sd", "vcvttss2si", "vcvttsd2si")
+        },
+        **{c: Cost((frozenset(VECTOR),), 4) for c in ("vcvtss2sd", "vcvtsd2ss")},
     },
 )

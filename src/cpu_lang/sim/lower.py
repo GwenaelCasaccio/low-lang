@@ -33,6 +33,7 @@ class Uop:
     uop_srcs: list[int] = field(default_factory=list)  # earlier uops of the same instruction
     writes: list[str] = field(default_factory=list)
     secondary: bool = False  # second piece of a split access: same line, no extra fill buffer
+    busy: int = 1  # cycles its port stays occupied (non-pipelined divider)
 
 
 @dataclass
@@ -108,6 +109,7 @@ def _lower_one(instr: IrInstr, ua: Uarch) -> LoweredInstr:
                 mem_src = op
     if sem.reads_flags:
         reg_srcs.append(FLAGS)
+    reg_srcs.extend(sem.implicit_reads)
 
     # Accesses wider than the datapath are split (Gracemont: a ymm load is two 128-bit loads).
     width = max((r.info.bits for r in regs if r.info.cls is RegClass.VEC), default=0)
@@ -133,6 +135,7 @@ def _lower_one(instr: IrInstr, ua: Uarch) -> LoweredInstr:
         writes.append(dest.info.canonical)
     if sem.writes_flags:
         writes.append(FLAGS)
+    writes.extend(sem.implicit_writes)
 
     exec_srcs = list(range(pieces)) if load_idx is not None else []
     if cost.ports:
@@ -148,6 +151,7 @@ def _lower_one(instr: IrInstr, ua: Uarch) -> LoweredInstr:
                     list(reg_srcs),
                     list(exec_srcs),
                     writes if last and store is None else [],
+                    busy=cost.busy if last else 1,
                 )
             )
     elif store is None:

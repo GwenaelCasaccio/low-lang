@@ -115,6 +115,7 @@ def simulate(
     eliminated: list[_UopState] = []
     retired: list[_InstState] = []
     usage = dict.fromkeys(range(ua.port_count), 0)
+    busy_until: dict[int, int] = {}
     l1_latency = max(ua.load_latency_gpr, ua.load_latency_vec)  # slower than any L1 hit: a miss
     fill_buffers: list[int] = []  # completion cycles of the L1 misses in flight
     cycle = 0
@@ -143,7 +144,7 @@ def simulate(
         eliminated = still
 
         # --- dispatch (oldest first) -----------------------------------------
-        free = set(range(ua.port_count))
+        free = {p for p in range(ua.port_count) if busy_until.get(p, 0) <= cycle}
         fill_buffers = [c for c in fill_buffers if c > cycle]
         for u in scheduler:
             ready = u.ready_at()
@@ -157,7 +158,9 @@ def simulate(
                 continue  # every fill buffer is busy: the L1 miss waits
             port = min(choices, key=lambda p: (usage[p], p))
             free.discard(port)
-            usage[port] += 1
+            usage[port] += u.uop.busy
+            if u.uop.busy > 1:
+                busy_until[port] = cycle + u.uop.busy  # not pipelined: the port waits
             u.port, u.dispatch, u.complete = port, cycle, cycle + u.latency
             if miss:
                 fill_buffers.append(u.complete)
@@ -240,7 +243,7 @@ def _summarize(
                 min((u.dispatch for u in execs if u.dispatch is not None), default=None),
                 complete,
                 inst.retire,
-                tuple(u.port for u in execs if u.port is not None),
+                tuple(u.port for u in execs if u.port is not None for _ in range(u.uop.busy)),
             )
         )
 

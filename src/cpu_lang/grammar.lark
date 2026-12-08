@@ -60,19 +60,24 @@ cfor_stmt: expect* "for" "(" simple ";" bcond ";" simple ")" block _NL
 ?c_not: "!" c_not -> c_not
       | "(" bcond ")"
       | cond
+      | operand -> truth                  // if (b): b != 0
 
 call_stmt: NAME "(" [expr ("," expr)*] ")" _NL        // f(a, n): result ignored
 return_stmt: "return" [expr] _NL
 
-var_decl: "var" NAME ":" kind ["in" NAME] ["=" expr] _NL   // var i: rax | var s: f32x8 [in ymm0] [= 0]
+var_decl: "var" NAME ":" kind ["in" NAME] ["=" value] _NL   // var i: rax | var s: f32x8 [in ymm0] [= 0]
 
 // Expressions: lowered to instructions by fixed rules, shown next to the source.
-assign: lvalue "=" expr _NL           -> assign
+assign: lvalue "=" value _NL          -> assign
       | lvalue AUGOP expr _NL         -> aug_assign
 ?lvalue: NAME -> name
        | mem
        | index
-AUGOP.3: "+=" | "-=" | "*=" | "&=" | "|=" | "^=" | "<<=" | ">>="
+AUGOP.3: "+=" | "-=" | "*=" | "/=" | "%=" | "&=" | "|=" | "^=" | "<<=" | ">>="
+
+// right of `=`: an expression, or a comparison giving 0 / 1 (b = x < y: cmp + setcc)
+?value: expr
+      | expr CMPOP expr -> compare
 
 ?expr: bor
 ?bor: bxor | bor "|" bxor           -> binop_or
@@ -80,7 +85,8 @@ AUGOP.3: "+=" | "-=" | "*=" | "&=" | "|=" | "^=" | "<<=" | ">>="
 ?band: shift | band "&" shift       -> binop_and
 ?shift: sum | shift SHIFTOP sum     -> binop_shift
 ?sum: product | sum ADDOP product   -> binop_add
-?product: atom | product "*" atom   -> binop_mul
+?product: atom | product MULOP atom -> binop_add
+MULOP: "*" | "/" | "%"
 ?atom: NAME                         -> name
      | INT                          -> imm
      | "-" INT                      -> neg_imm

@@ -110,6 +110,8 @@ sur son cœur ; sur un seul modèle, le rapport signale les contrats d'un autre 
 | fonction typée | `fn sq(x: f32) -> f32 { return x * x }`, `y = sq(a[i])`, `f(a, n)` : arguments et résultat System V ; `ret` (et `vzeroupper` si des ymm servent) implicites en fin de fonction |
 | appel à la main | `call f` (fonction du même fichier), `push`/`pop`, `ret` |
 | condition | `if (x >= 128) { ... } else { ... }` → `cmp` + saut inverse ; `else if`, `&&`, `\|\|`, `!` ; `@branch(taken = 30%)` ou `@branch(pattern = "TTN")` |
+| types | `u8 u16 u32 u64 i8 i16 i32 i64 bool f32 f64`, vecteurs `f32x8`..., `ptr<T>` ; conversions `u8(x)`, `f32(i)`, `i64(f)` ; `b = x < y` (setcc) ; `if (b)` |
+| division | `q = a / b`, `r = a % b`, `x /= n` : `div`/`idiv` (rdx:rax), par 2^k non signé : `shr`/`and` ; flottants : `vdivss`/`vdivps` |
 | contrôle | `while (c) { ... }`, `for (i = 0; i < n; i += 1) { ... }`, `break`, `continue` ; blocs d'une ligne : `if (x > K) { x = K }` |
 | données | `@data(n = 1000000, a = uniform(0, 255))` avant `fn` : valeurs des paramètres et contenu des tableaux (`uniform`, `sorted`, `const`, `ramp`) |
 | commentaire | `// ...` |
@@ -603,6 +605,37 @@ label après la boucle) et un compte à rebours, qui exige `signed`. `sum_rows` 
   simple. Dans une boucle qui a un `break` ou un `continue`, aucune variable n'est « neuve à
   chaque itération » pour l'allocateur : le saut pourrait éviter son écriture.
 
+### Entiers étroits, conversions, division
+
+`examples/types.cl`. Une valeur entière est tenue étendue à 64 bits dans son registre : zéros
+pour `u8`, `u16`, `u32`, `bool` ; signe pour `i8`, `i16`, `i32`. Chaque extension se voit :
+
+- **lecture d'un tableau** : `a[i]` d'un `ptr<u8>` est un `movzx edx, byte [a + i]`, d'un
+  `ptr<i32>` un `movsxd`. Un store écrit la largeur de l'élément (`mov byte [m], cl`).
+- **calcul** : en `u32`, les registres 32 bits (`add eax, ecx`) suffisent, écrire `eax` met
+  à zéro la moitié haute. `u8`, `u16` et les signés demandent un `movzx`/`movsx` après chaque
+  calcul (un `i32` : `movsxd`). Un paramètre étroit est étendu à l'entrée : System V laisse
+  ses bits hauts indéfinis (le test sur la machine les remplit exprès).
+- **conversions** : élargir est gratuit (`u64(x)` d'un `u8` : aucune instruction), rétrécir
+  s'écrit (`u8(x)` : `movzx`), et lire un entier plus large sans conversion est une erreur.
+  `f32(i)` donne `vxorps` puis `vcvtsi2ss` : sans le `vxorps`, la conversion attendrait
+  l'ancienne valeur du registre, dont elle garde les voies hautes. `i64(f)` : `vcvttss2si`,
+  troncature comme en C. Un `u64` ≥ 2^63 converti en flottant est faux (conversion signée).
+- **booléens** : `ok = x < y` donne `xor eax, eax ; cmp ; setb al` (la mise à zéro avant le
+  `cmp` évite un `movzx`) ; `if (ok)`, `&`, `|`, `^` entre booléens.
+- **division entière** : `div` lit rdx:rax et écrit rax (quotient) et rdx (reste). L'allocateur
+  laisse ces deux registres libres là où une division a lieu (un paramètre arrivé dans rdx en
+  sort à l'entrée), et la division s'écrit seule (`q = a / b`, `r = a % b`). 32 bits ou moins :
+  `div ecx` (12 cycles) plutôt que `div rcx` (15). Par une puissance de deux non signée :
+  `shr`/`and`, comme un compilateur ; par une autre constante, un compilateur multiplierait par
+  l'inverse (pas encore fait ici).
+- **le diviseur n'est pas pipeliné** : son uop occupe p0 plusieurs cycles (6 pour `div r32`,
+  10 pour `div r64`, 4 pour `vdivss`, 5 pour `vdivps ymm`). `scale_div` divise chaque élément :
+  4 c/itér. ; `scale_mul` multiplie par l'inverse calculé une fois : 1 c/itér. `digits`
+  divise par 10 en boucle : 15 c/itér., la latence de `div r64` (chaîne portée par la boucle).
+  Ces coûts viennent de la table manuelle (approximations : les données uops.info extraites ne
+  couvrent pas encore `div` ni les conversions).
+
 ### Fonctions typées
 
 `fn f(a: ptr<f32>, n: u64) -> f32` déclare ses paramètres et son résultat ; `y = f(a, n)`,
@@ -854,7 +887,8 @@ src/cpu_lang/
 - [x] Fonctions typées : `-> type`, `return`, appels `y = f(a, n)`, ret et vzeroupper implicites
 - [x] Allocation par durée de vie (registres réutilisés entre variables qui ne coexistent pas)
 - [x] Contrôle de flux : `while`, `for` à l'exécution, `break`, `continue`, `else if`, `&&`, `||`
-- [ ] Types : entiers 8/16/32 bits, `bool`, conversions, `/` et `%`, `struct`, tableaux locaux, globales
+- [x] Types : entiers 8/16/32 bits, `bool`, conversions, `/` et `%` (diviseur non pipeliné modélisé)
+- [ ] Données : `struct`, tableaux locaux, globales et constantes, chaînes
 - [ ] Programmes autonomes : `extern fn` (libc), `cpu-lang build`, `main`, infos de débogage
 - [ ] GEMM : n quelconque (stores masqués `vmaskmovps`), plusieurs cœurs
 - [x] Spill visible quand les registres manquent (zone rouge, transfert store→load)

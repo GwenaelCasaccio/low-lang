@@ -252,4 +252,12 @@ def lookup(ua: Uarch, instr: IrInstr, shape: str) -> Cost | None:
     v = match(ua, instr)
     if v is not None:
         return from_uops_info(ua, instr, v)
-    return ua.cost(instr.mnemonic, shape)
+    return ua.cost(instr.mnemonic, shape, _width(instr))
+
+
+def _width(instr: IrInstr) -> int:
+    """Width of the widest operand: `div ecx` 32, `vdivps ymm...` 256."""
+    sizes = {"byte": 8, "word": 16, "dword": 32, "qword": 64, "xmmword": 128, "ymmword": 256}
+    bits = [o.info.bits for o in instr.operands if isinstance(o, RegOp)]
+    bits += [sizes[o.size] for o in instr.operands if isinstance(o, MemOp) and o.size in sizes]
+    return max(bits, default=64)

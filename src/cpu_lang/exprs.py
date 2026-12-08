@@ -20,6 +20,7 @@ from collections.abc import Iterator
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
+from cpu_lang import isa
 from cpu_lang import syntax as s
 from cpu_lang.ir import ImmOp, IrInstr, IrOperand, LabelOp, MemOp, RegOp
 from cpu_lang.registers import REGISTERS, RegClass, RegInfo, reg_info
@@ -37,6 +38,7 @@ class Type:
     signed: bool = False
     scalar: bool = False  # f32 / f64: one element in lane 0 of an xmm register (ss / sd forms)
     pointee: str | None = None  # ptr<f32>: element type of a typed pointer
+    width: int = 64  # integers: bits of the value; held in a 64-bit register, zero- or sign-extended
 
 
 TYPES = {
@@ -44,6 +46,13 @@ TYPES = {
     for t in (
         Type("u64", RegClass.GPR, 64),
         Type("i64", RegClass.GPR, 64, signed=True),
+        Type("u32", RegClass.GPR, 64, width=32),
+        Type("i32", RegClass.GPR, 64, signed=True, width=32),
+        Type("u16", RegClass.GPR, 64, width=16),
+        Type("i16", RegClass.GPR, 64, signed=True, width=16),
+        Type("u8", RegClass.GPR, 64, width=8),
+        Type("i8", RegClass.GPR, 64, signed=True, width=8),
+        Type("bool", RegClass.GPR, 64, width=8),  # 0 or 1
         Type("ptr", RegClass.GPR, 64),
         Type("f32x4", RegClass.VEC, 128, "f32"),
         Type("f32x8", RegClass.VEC, 256, "f32"),
@@ -57,7 +66,32 @@ TYPES = {
     )
 }
 
-ELEM_SIZE = {"u8": 1, "u16": 2, "u32": 4, "u64": 8, "i8": 1, "i16": 2, "i32": 4, "i64": 8, "f32": 4, "f64": 8}
+ELEM_SIZE = {
+    "u8": 1, "u16": 2, "u32": 4, "u64": 8, "i8": 1, "i16": 2, "i32": 4, "i64": 8, "f32": 4, "f64": 8, "bool": 1,
+}  # fmt: skip
+SIZE_NAME = {1: "byte", 2: "word", 4: "dword", 8: "qword"}
+DIV_REGS = frozenset({"rax", "rdx"})  # div / idiv: dividend in rdx:rax, quotient in rax, remainder in rdx
+
+
+def widens(src: Type, dst: Type) -> bool:
+    """A src value, held extended to 64 bits, is already a valid dst value (no instruction)."""
+    if dst.name == "bool":
+        return src.name == "bool"
+    if dst.width == 64:
+        return True
+    if src.width == 64:
+        return False
+    if src.width == dst.width:
+        return src.signed == dst.signed
+    return src.width < dst.width and (dst.signed or not src.signed)
+
+
+def ext_load(elem: str) -> tuple[str, int]:
+    """Load of a narrow element extended to 64 bits: (mnemonic, destination bits)."""
+    t = TYPES[elem]
+    if t.width == 32:
+        return ("movsxd", 64) if t.signed else ("mov", 32)  # a 32-bit write clears the upper half
+    return ("movsx", 64) if t.signed else ("movzx", 32)
 
 
 def type_of(kind: str) -> Type | None:
@@ -127,7 +161,7 @@ def _names(e: s.Expr | s.Operand | None) -> Iterator[str]:
         case s.Index(base, index):
             yield base
             yield from _names(index)
-        case s.Call(_, arg):
+        case s.Call(_, arg) | s.Convert(_, arg):
             yield from _names(arg)
         case s.FnCall(_, args):
             for a in args:
@@ -285,6 +319,15 @@ def allocate(
         lo, hi = span(name)
         return live is None or any(lo <= c <= hi for c in live.calls)
 
+    has_div = bool(int_divisions(f))
+
+    def at_div(name: str) -> bool:
+        """Live at an integer division: not in rax or rdx, which div overwrites."""
+        if not has_div:
+            return False
+        lo, hi = span(name)
+        return live is None or any(lo <= d <= hi for d in live.divs)
+
     places = arg_locations(f.params)  # System V: the n-th integer argument is in ABI_GPR[n]
     taken: dict[RegClass, list[tuple[str, str]]] = {RegClass.GPR: [], RegClass.VEC: []}  # (variable, register)
     for p in f.params:
@@ -299,8 +342,8 @@ def allocate(
             out.errors.append((p.line, f"'{p.name}': plus de registre vecteur d'argument System V (pile non gérée)"))
             continue
         canonical = reg_info(abi).canonical  # type: ignore[union-attr]
-        if strict and canonical in clobbered and crosses_call(p.name):
-            out.entry_moves[p.name] = abi  # a call would overwrite it: copied elsewhere at the entry
+        if (strict and canonical in clobbered and crosses_call(p.name)) or (canonical in DIV_REGS and at_div(p.name)):
+            out.entry_moves[p.name] = abi  # a call or a div would overwrite it: copied elsewhere at the entry
             continue
         out.registers[p.name] = abi
         taken[t.cls].append((p.name, canonical))  # its register is free again after its last use
@@ -331,6 +374,8 @@ def allocate(
             forbid = {r for other, r in holders if overlap(other, n)}
             if crosses_call(n):
                 forbid |= avoid
+            if cls is RegClass.GPR and at_div(n):
+                forbid |= DIV_REGS
             used = {r for _, r in holders}
             ok = [c for c in regs if c not in forbid]
             reg = next((c for c in ok if c not in used), None) or next(iter(ok), None)
@@ -413,6 +458,36 @@ _FOREVER = 1 << 30
 class LiveRanges:
     ranges: dict[str, tuple[int, int]]  # variable -> first and last position where it is live
     calls: list[int]  # positions of the typed calls
+    divs: list[int] = dataclasses.field(default_factory=list)  # integer divisions (div uses rax, rdx)
+
+
+def int_divisions(f: s.Function) -> list[s.Assign | s.VarDecl]:
+    """Integer divisions and remainders (`q = a / b`, `x %= n`): rax and rdx are taken there."""
+    kinds = {p.name: p.kind for p in f.params} | {d.name: d.kind for d in walk(f.body) if isinstance(d, s.VarDecl)}
+    out: list[s.Assign | s.VarDecl] = []
+    for st in walk(f.body):
+        if isinstance(st, s.VarDecl) and isinstance(st.init, s.BinOp) and st.init.op in ("/", "%"):
+            t = type_of(st.kind)
+            if t is not None and t.cls is RegClass.GPR:
+                out.append(st)
+            continue
+        if not isinstance(st, s.Assign):
+            continue
+        divides = st.op in ("/", "%") or (not st.op and isinstance(st.value, s.BinOp) and st.value.op in ("/", "%"))
+        if not divides:
+            continue
+        match st.target:
+            case s.Name(ident):
+                t = type_of(kinds.get(ident, ""))
+                integer = t is not None and t.cls is RegClass.GPR
+            case s.Index(base):
+                pointee = kinds.get(base, "")[4:-1]
+                integer = pointee in TYPES and TYPES[pointee].cls is RegClass.GPR
+            case _:
+                integer = True
+        if integer:
+            out.append(st)
+    return out
 
 
 def live_ranges(f: s.Function) -> LiveRanges | None:
@@ -428,6 +503,8 @@ def live_ranges(f: s.Function) -> LiveRanges | None:
         occurrences[p.name] = [(0, True, ())]
     loops: dict[int, tuple[int, int]] = {}  # construct id -> (start, end); ifs have no entry
     calls: list[int] = []
+    divs: list[int] = []
+    dividing = {id(st) for st in int_divisions(f)}
     jumpy: set[int] = set()  # loops with their own break / continue
     declared: dict[str, int] = {}
     pos = 1
@@ -464,10 +541,14 @@ def live_ranges(f: s.Function) -> LiveRanges | None:
                 case s.VarDecl(name=name, init=init):
                     touch(_names(init))
                     touch(iter([name]), write=True)
+                    if id(st) in dividing:
+                        divs.append(pos)
                 case s.Assign(target, op, value):
                     assign(target, op, value)
                     if isinstance(value, s.FnCall):
                         calls.append(pos)
+                    if id(st) in dividing:
+                        divs.append(pos)
                 case s.CallStmt(call):
                     touch(_names(call))
                     calls.append(pos)
@@ -529,7 +610,7 @@ def live_ranges(f: s.Function) -> LiveRanges | None:
                     lo, hi = min(lo, start), max(hi, end)
                     changed = True
         ranges[n] = (lo, hi)
-    return LiveRanges(ranges, calls)
+    return LiveRanges(ranges, calls, divs)
 
 
 def usage(f: s.Function) -> dict[str, float]:
@@ -579,7 +660,9 @@ def _no_spill(f: s.Function) -> str | None:
 # --- expressions -----------------------------------------------------------------------
 
 INT_OPS = {"+": "add", "-": "sub", "*": "imul", "&": "and", "|": "or", "^": "xor", "<<": "shl"}
-VEC_OPS = {"+": "vadd", "-": "vsub", "*": "vmul", "max": "vmax", "min": "vmin"}
+VEC_OPS = {"+": "vadd", "-": "vsub", "*": "vmul", "/": "vdiv", "max": "vmax", "min": "vmin"}
+SETCC = {"<": "setb", "<=": "setbe", ">": "seta", ">=": "setae", "==": "sete", "!=": "setne"}
+SETCC_SIGNED = {"<": "setl", "<=": "setle", ">": "setg", ">=": "setge", "==": "sete", "!=": "setne"}
 HORIZONTAL = {"hsum": "add", "hmax": "max", "hmin": "min"}  # across the lanes of a vector
 INT_LANES = {"i32": "f32", "i64": "f64"}  # integer lanes -> the floats whose comparison they hold
 BUILTINS = (*HORIZONTAL, "splat", "popcount")
@@ -598,6 +681,15 @@ def _leaves(e: s.Expr) -> Iterator[str]:
 
 class _LoweringError(Exception):
     pass
+
+
+def _view32[O: IrOperand](op: O) -> O:
+    """The 32-bit form of an operand: rax -> eax, qword [m] -> dword [m]."""
+    if isinstance(op, RegOp) and op.info.cls is RegClass.GPR and op.info.bits == 64:
+        return RegOp(sized(op.info.canonical, RegClass.GPR, 32))  # type: ignore[return-value]
+    if isinstance(op, MemOp) and op.size == "qword":
+        return dataclasses.replace(op, size="dword")
+    return op
 
 
 def _affine(e: s.Expr) -> tuple[dict[str, int], int] | None:
@@ -636,6 +728,9 @@ class Lowerer:
         self.fn, self.line, self.origin = fn, stmt.line, str(stmt)
         self.out: list[IrInstr] = []
         self.type = TYPES["u64"]
+        self.w32 = False  # integers of 32 bits or less: computed with the 32-bit registers (eax...)
+        self.narrow: dict[s.Mem, str] = {}  # a[i] of a ptr<u8>...: element type (loaded with movzx...)
+        self.cmp_signed = False  # b = x < y: setl rather than setb
 
     def fail(self, msg: str) -> _LoweringError:
         self.fn.error(self.line, msg)
@@ -682,6 +777,8 @@ class Lowerer:
         return str(op)
 
     def emit(self, mnemonic: str, *ops: IrOperand) -> None:
+        if self.w32:
+            ops = tuple(_view32(o) for o in ops)
         text = f"{mnemonic} {', '.join(self.text(o) for o in ops)}".rstrip()
         ir = IrInstr(mnemonic, ops, self.line, text, origin=self.origin)
         self.fn.track(ir)
@@ -718,6 +815,14 @@ class Lowerer:
                     or (t.elem and other.elem and other.elem != t.elem)
                 ):
                     raise self.fail(f"types incompatibles: '{ident}' est {other.name}, l'expression est {t.name}")
+                self.check_width(other, str(e))
+            case s.Convert(kind, arg):
+                self.check_convert(kind, arg)
+            case s.Imm(v) if t.cls is RegClass.GPR and t.width < 64:
+                lo = -(1 << (t.width - 1)) if t.signed else 0
+                hi = 1 if t.name == "bool" else (1 << (t.width - 1 if t.signed else t.width)) - 1
+                if not lo <= v <= hi:
+                    raise self.fail(f"{v} hors de l'intervalle de {t.name} ({lo}..{hi})")
             case s.Index(base, index):
                 self.check_index(base, index)
             case s.Call(name, arg):
@@ -730,8 +835,16 @@ class Lowerer:
                 if t.cls is RegClass.VEC and t.elem is None:
                     raise self.fail(f"type d'élément inconnu pour {t.name}: déclare par ex. `var x: f32x8 in ymm0`")
                 if op in s.COMPARISONS:
-                    self.check_compare(e)
+                    (self.check_compare_int if t.cls is RegClass.GPR else self.check_compare)(e)
                     return
+                if t.cls is RegClass.GPR and op in ("/", "%"):
+                    raise self.fail(
+                        f"'{e}': une division entière s'écrit seule, q = a / b (div lit rdx:rax et écrit rax, rdx)"
+                    )
+                if t.cls is RegClass.VEC and op == "%":
+                    raise self.fail("'%' : entiers seulement")
+                if t.name == "bool" and op not in ("&", "|", "^"):
+                    raise self.fail(f"bool: seulement &, |, ^ (pas '{op}')")
                 if t.elem in INT_LANES and op not in ("+", "-"):
                     raise self.fail(f"{t.name}: seuls + et - (vpaddd, vpsubd), pas '{op}'")
                 if op in s.FUNCTIONS and t.elem not in ("f32", "f64"):
@@ -768,12 +881,79 @@ class Lowerer:
         elem = bt.pointee
         if t.cls is RegClass.VEC and t.elem != elem:
             raise self.fail(f"types incompatibles: '{base}' pointe des {elem}, l'expression est {t.name}")
-        if t.cls is RegClass.GPR and (ELEM_SIZE[elem] != 8 or elem.startswith("f")):
-            raise self.fail(
-                f"'{base}' pointe des {elem}: un entier 64 bits ne se charge que depuis des u64/i64 "
-                "(movzx/movsxd ne sont pas générés)"
-            )
+        if t.cls is RegClass.GPR:
+            if elem.startswith("f"):
+                raise self.fail(f"'{base}' pointe des {elem}: convertis avec {t.name}({base}[...])")
+            self.check_width(TYPES[elem], f"{base}[{index}]")
         self.index_mem(base, index)  # reports a non-affine index
+
+    def check_width(self, other: Type, what: str) -> None:
+        """An integer expression reads narrower integers freely (they are held extended), a
+        wider one only through an explicit conversion."""
+        t = self.type
+        if t.cls is not RegClass.GPR or other.cls is not RegClass.GPR:
+            return
+        if t.name == "bool" and other.name != "bool":
+            raise self.fail(f"'{what}' est {other.name}, l'expression est bool : compare (b = {what} != 0)")
+        if other.width > t.width:
+            raise self.fail(
+                f"'{what}' est {other.name}, plus large que {t.name} : conversion explicite {t.name}({what})"
+            )
+
+    def source_type(self, e: s.Expr) -> Type:
+        """Type an expression is computed in when nothing imposes one (argument of a conversion)."""
+        match e:
+            case s.Name(ident):
+                t = self.fn.var_type(ident, self.line)
+                if t is None:
+                    raise _LoweringError
+                return t
+            case s.Index(base, _):
+                bt = self.fn.var_type(base, self.line)
+                if bt is not None and bt.pointee is not None:
+                    return type_of(bt.pointee) or TYPES["u64"]
+            case s.Convert(kind, _):
+                return TYPES[kind]
+            case s.BinOp(_, lhs, rhs):
+                a, b = self.source_type(lhs), self.source_type(rhs)
+                if a.cls is RegClass.VEC or b.cls is RegClass.VEC:
+                    return a if a.cls is RegClass.VEC else b
+                return a if a.width >= b.width else b
+        return TYPES["u64"]
+
+    def check_convert(self, kind: str, arg: s.Expr) -> None:
+        t, kt = self.type, TYPES[kind]
+        if t.cls is RegClass.VEC and kt != t:
+            raise self.fail(f"'{kind}(...)' dans une expression {t.name} : le résultat doit être {t.name}")
+        if t.cls is RegClass.GPR:
+            if kt.cls is not RegClass.GPR:
+                raise self.fail(f"'{kind}(...)' est un flottant, l'expression est {t.name}")
+            self.check_width(kt, f"{kind}(...)")
+        at = self.source_type(arg)
+        if at.cls is RegClass.VEC and not at.scalar:
+            raise self.fail(f"'{kind}({arg})': conversion de vecteur non prise en charge")
+        self.type = at
+        try:
+            self.check(arg)
+        finally:
+            self.type = t
+
+    def check_compare_int(self, e: s.BinOp) -> None:
+        """b = x < y: cmp + setcc. Operands: variables or constants; signed if one is."""
+        signed = False
+        for o in (e.lhs, e.rhs):
+            if isinstance(o, s.Name):
+                ot = self.fn.var_type(o.ident, self.line)
+                if ot is None:
+                    raise _LoweringError
+                if ot.cls is not RegClass.GPR:
+                    raise self.fail(f"'{e}': comparaison d'entiers, '{o}' est {ot.name}")
+                signed |= ot.signed
+            elif not isinstance(o, s.Imm):
+                raise self.fail(f"'{e}': compare des variables ou des constantes (charge d'abord '{o}')")
+        if isinstance(e.lhs, s.Imm) and isinstance(e.rhs, s.Imm):
+            raise self.fail(f"'{e}': deux constantes")
+        self.cmp_signed = signed
 
     def index_mem(self, base: str, index: s.Expr) -> s.Mem:
         """`a[i + 8]` with a: ptr<f32> -> `[a + i*4 + 32]`."""
@@ -793,6 +973,10 @@ class Lowerer:
             terms.append(s.MemTerm(n, scale=c * size))
         if form[1]:
             terms.append(s.MemTerm(None, disp=form[1] * size))
+        if self.type.cls is RegClass.GPR and size < 8:
+            mem = s.Mem(tuple(terms), SIZE_NAME[size])
+            self.narrow[mem] = bt.pointee
+            return mem
         return s.Mem(tuple(terms))
 
     def indexed(self, e: s.Expr) -> s.Expr:
@@ -804,6 +988,16 @@ class Lowerer:
                 return s.BinOp(op, self.indexed(lhs), self.indexed(rhs))
             case s.Call(name, arg):
                 return s.Call(name, self.indexed(arg))
+            case s.Convert(kind, arg):
+                t = self.type
+                at = self.source_type(arg)
+                if isinstance(arg, s.Name) and widens(at, TYPES[kind]) and at.cls is TYPES[kind].cls:
+                    return arg  # already a valid value of the wider type: no instruction
+                self.type = at
+                try:
+                    return s.Convert(kind, self.fn.unspill(self.indexed(arg)))
+                finally:
+                    self.type = t
         return e
 
     def check_call(self, name: str, arg: s.Expr) -> None:
@@ -895,10 +1089,90 @@ class Lowerer:
             self.emit("popcnt", low, low)
 
     # --- integers --------------------------------------------------------------------------
+    def raw(self, mnemonic: str, *ops: IrOperand) -> None:
+        """emit with the registers as given (not their 32-bit views)."""
+        w32, self.w32 = self.w32, False
+        try:
+            self.emit(mnemonic, *ops)
+        finally:
+            self.w32 = w32
+
+    def gen_typed(self, e: s.Expr, t: RegOp) -> None:
+        """e into t, extended to 64 bits as its type requires (movzx / movsx after a narrow
+        computation; nothing for u32: a 32-bit write clears the upper half)."""
+        ty = self.type
+        if ty.cls is not RegClass.GPR:
+            self.gen_vec(e, t)
+            return
+        if ty.width == 64:
+            self.gen_int(e, t)
+            return
+        if isinstance(e, s.Imm) and e.value:
+            self.raw("mov", RegOp(sized(t.info.canonical, RegClass.GPR, 32)) if e.value > 0 else t, ImmOp(e.value))
+            return
+        if self.canonical(e, ty):  # a copy or a load that is already in the 64-bit form
+            self.gen_int(e, t)
+            return
+        self.w32 = True
+        try:
+            self.gen_int(e, t)
+        finally:
+            self.w32 = False
+        self.normalize(ty, t)
+
+    def canonical(self, e: s.Expr, ty: Type) -> bool:
+        match e:
+            case s.Name(ident):
+                other = self.fn.var_type(ident, self.line)
+                return other is not None and widens(other, ty)
+            case s.Mem() if e in self.narrow:
+                return widens(TYPES[self.narrow[e]], ty)
+            case s.Convert(kind, _):
+                return widens(TYPES[kind], ty)
+            case s.Imm():
+                return True
+            case s.BinOp(op) if op in s.COMPARISONS:
+                return True  # 0 or 1
+            case s.BinOp("&" | "|" | "^") if ty.name == "bool":
+                return True
+        return False
+
+    def normalize(self, ty: Type, t: RegOp, *, force: bool = False) -> None:
+        """Bring t back to the canonical form of ty (after a narrow computation or a narrowing)."""
+        c = t.info.canonical
+        if ty.cls is not RegClass.GPR or ty.width == 64 or ty.name == "bool":
+            return
+        r32 = RegOp(sized(c, RegClass.GPR, 32))
+        if ty.width == 32 and not ty.signed:
+            last = self.out[-1] if self.out else None
+            wrote32 = (
+                not force
+                and last is not None
+                and last.operands
+                and isinstance(last.operands[0], RegOp)
+                and last.operands[0].name == r32.name
+                and isa.semantics(last.mnemonic).dest_written
+            )
+            if not wrote32:
+                self.raw("mov", r32, r32)  # clears the upper half
+            return
+        low = RegOp(sized(c, RegClass.GPR, ty.width))
+        if ty.signed:
+            self.raw("movsxd" if ty.width == 32 else "movsx", RegOp(sized(c, RegClass.GPR, 64)), low)
+        else:
+            self.raw("movzx", r32, low)
+
     def gen_int(self, e: s.Expr, t: RegOp) -> None:
         match e:
+            case s.BinOp(op) if op in s.COMPARISONS:
+                self.setcc(e, t)
             case s.BinOp():
                 self.int_binop(e, t)
+            case s.Mem() if e in self.narrow:
+                mnemonic, bits = ext_load(self.narrow[e])
+                self.raw(mnemonic, RegOp(sized(t.info.canonical, RegClass.GPR, bits)), self.operand(e))
+            case s.Convert(kind, arg):
+                self.convert_int(TYPES[kind], arg, t)
             case s.Imm(0):
                 low = RegOp(sized(t.info.canonical, RegClass.GPR, 32))
                 self.emit("xor", low, low)  # zero idiom: no dependency, no execution port
@@ -914,7 +1188,89 @@ class Lowerer:
                 raise self.fail(f"'{e}': pas d'abaissement pour un entier")
 
     def int_simple(self, e: s.Expr) -> bool:
-        return isinstance(e, (s.Name, s.Mem)) or (isinstance(e, s.Imm) and _fits32(e.value))
+        if isinstance(e, s.Mem):
+            return e not in self.narrow
+        return isinstance(e, s.Name) or (isinstance(e, s.Imm) and _fits32(e.value))
+
+    def setcc(self, e: s.BinOp, t: RegOp) -> None:
+        """t = (a op b): cmp + setcc into the low byte; t zeroed first when the comparison
+        does not read it (no movzx, no dependency on its old value)."""
+        lhs, rhs, op = e.lhs, e.rhs, e.op
+        if isinstance(lhs, s.Imm):
+            lhs, rhs, op = rhs, lhs, {"<": ">", "<=": ">=", ">": "<", ">=": "<="}.get(op, op)
+        if isinstance(lhs, s.Mem) and isinstance(rhs, s.Mem):
+            raise self.fail(f"'{e}': deux opérandes en mémoire, x86 n'en compare qu'un")
+        c = t.info.canonical
+        low, r32 = RegOp(sized(c, RegClass.GPR, 8)), RegOp(sized(c, RegClass.GPR, 32))
+        a = self.operand(lhs)  # type: ignore[arg-type]
+        b = self.operand(rhs)  # type: ignore[arg-type]
+        zero_first = c not in self.reads(e)
+        if zero_first:
+            self.raw("xor", r32, r32)
+        self.raw("cmp", a, b)
+        self.raw((SETCC_SIGNED if self.cmp_signed else SETCC)[op], low)
+        if not zero_first:
+            self.raw("movzx", r32, low)
+
+    def convert_int(self, kt: Type, arg: s.Expr, t: RegOp) -> None:
+        """t = kt(arg): an integer narrowed or widened (movzx / movsx / mov r32, r32), or a
+        float truncated toward zero (vcvttss2si, like C)."""
+        outer, w32 = self.type, self.w32
+        at = self.source_type(arg)
+        self.type, self.w32 = at, False
+        try:
+            if at.cls is RegClass.VEC:
+                v = self.reg(arg) if isinstance(arg, s.Name) else self.temp()
+                if not isinstance(arg, s.Name):
+                    self.gen_vec(arg, v)
+                cvt = "vcvttsd2si" if at.elem == "f64" else "vcvttss2si"
+                self.raw(
+                    cvt,
+                    RegOp(sized(t.info.canonical, RegClass.GPR, 64)),
+                    RegOp(sized(v.info.canonical, RegClass.VEC, 128)),
+                )
+                if not isinstance(arg, s.Name):
+                    self.release(v)
+                if kt.width < 64:
+                    self.normalize(kt, t, force=True)
+                return
+            self.gen_typed(arg, t)
+            if not widens(at, kt):
+                self.normalize(kt, t, force=True)
+        finally:
+            self.type, self.w32 = outer, w32
+
+    def convert_float(self, kt: Type, arg: s.Expr, t: RegOp) -> None:
+        """t = f32(arg): from an integer, vxorps (breaks the dependency on t's old value) then
+        vcvtsi2ss; from the other float precision, vcvtsd2ss / vcvtss2sd."""
+        outer = self.type
+        at = self.source_type(arg)
+        x = RegOp(sized(t.info.canonical, RegClass.VEC, 128))
+        try:
+            if at.cls is RegClass.GPR and isinstance(arg, s.Name):  # already 64-bit: converted in place
+                self.emit("vxorps", x, x, x)
+                g64 = RegOp(sized(self.reg(arg).info.canonical, RegClass.GPR, 64))
+                self.emit("vcvtsi2sd" if kt.elem == "f64" else "vcvtsi2ss", x, x, g64)
+                return
+            if at.cls is RegClass.GPR:
+                self.type = at
+                g = self.fn.temp(RegClass.GPR, 64)
+                if g is None:
+                    raise self.fail(f"'{self.origin}': plus de registre libre pour un résultat intermédiaire")
+                try:
+                    self.gen_typed(arg, RegOp(g))
+                    self.type = outer
+                    self.emit("vxorps", x, x, x)
+                    self.emit("vcvtsi2sd" if kt.elem == "f64" else "vcvtsi2ss", x, x, RegOp(g))
+                finally:
+                    self.fn.release(g)
+                return
+            self.type = at
+            self.gen_vec(arg, t)
+            if at.elem != kt.elem:
+                self.emit("vcvtss2sd" if kt.elem == "f64" else "vcvtsd2ss", x, x, x)
+        finally:
+            self.type = outer
 
     def int_binop(self, e: s.BinOp, t: RegOp) -> None:
         lhs, rhs = e.lhs, e.rhs
@@ -1014,6 +1370,8 @@ class Lowerer:
                 self.splat(e, t)
             case s.Call():
                 self.horizontal(e, t)
+            case s.Convert(kind, arg):
+                self.convert_float(TYPES[kind], arg, t)
 
     def vec_source(self, e: s.Expr, *, memory: bool, temps: list[RegOp]) -> IrOperand:
         """A register (or, as the last operand, a memory location) holding e."""
@@ -1091,10 +1449,21 @@ class Lowerer:
                 t = self.fn.var_type(stmt.target.ident, self.line)
                 if t is None:
                     raise _LoweringError
+            elif (
+                isinstance(stmt.target, s.Index) and (pt := self._pointee(stmt.target.base)) in TYPES and pt[0] in "uib"
+            ):
+                t = TYPES[pt]  # a[i] = ... on a ptr<u8>: the value is a u8 (stored with mov byte)
             else:
                 typed = [t for n in _leaves(stmt.value) if (t := self._known_type(n)) is not None]
                 t = typed[0] if typed else TYPES["u64"]
             self.type = t
+            div = stmt.op if stmt.op in ("/", "%") else None
+            if not stmt.op and isinstance(stmt.value, s.BinOp) and stmt.value.op in ("/", "%"):
+                div = stmt.value.op
+            if div is not None and t.cls is RegClass.GPR:
+                a, b = (stmt.target, stmt.value) if stmt.op else (stmt.value.lhs, stmt.value.rhs)  # type: ignore[union-attr]
+                self.divide(stmt, div, a, b)
+                return self.out
             if isinstance(stmt.target, s.Name) and t.pointee is not None and stmt.op in ("+", "-"):
                 if isinstance(stmt.value, s.Name) and stmt.op == "+":
                     self.advance_by(stmt.target, stmt.value, t.pointee)
@@ -1108,13 +1477,103 @@ class Lowerer:
             stmt = s.Assign(target, stmt.op, self.fn.unspill(self.indexed(stmt.value)), stmt.line)
             value: s.Expr = s.BinOp(stmt.op, stmt.target, stmt.value) if stmt.op else stmt.value
             if isinstance(stmt.target, s.Name):
-                dest = self.reg(stmt.target)
-                (self.gen_int if t.cls is RegClass.GPR else self.gen_vec)(value, dest)
+                self.gen_typed(value, self.reg(stmt.target))
             else:
                 self.store(stmt, value)
         except _LoweringError:
             return []
         return self.out
+
+    def _pointee(self, base: str) -> str | None:
+        bt = self.fn.var_type(base, self.line)
+        return bt.pointee if bt is not None else None
+
+    def divide(self, stmt: s.Assign, op: str, a: s.Expr, b: s.Expr) -> None:
+        """q = a / b, r = a % b on integers. By a power of two (unsigned): shr / and, like a
+        compiler. Otherwise div / idiv: the dividend in rdx:rax (xor edx, edx or cqo), the
+        quotient comes back in rax, the remainder in rdx (the allocator keeps them free here).
+        32 bits or less: the 32-bit forms (div ecx: shorter latency than div rcx)."""
+        t = self.type
+        for x in (a, b):
+            if not isinstance(x, (s.Name, s.Imm, s.Index)):
+                raise self.fail(
+                    f"'{stmt}': une division porte sur des variables ou des constantes (calcule '{x}' avant)"
+                )
+            self.check(x)
+        if isinstance(b, s.Imm):
+            if b.value == 0:
+                raise self.fail(f"'{stmt}': division par zéro")
+            if b.value > 0 and b.value & (b.value - 1) == 0 and not t.signed:
+                k = b.value.bit_length() - 1
+                value: s.Expr = s.BinOp(">>", a, s.Imm(k)) if op == "/" else s.BinOp("&", a, s.Imm(b.value - 1))
+                self.finish(stmt.target, value)
+                return
+        a = self.fn.unspill(self.indexed(a))
+        b = self.fn.unspill(self.indexed(b))
+        live = self.fn.live_temps
+        busy = [r for r in DIV_REGS if r not in live]
+        live.update(busy)
+        temps: list[RegOp] = []
+        try:
+            if isinstance(b, s.Name) and self.reg(b).info.canonical in DIV_REGS:
+                raise self.fail(f"'{stmt}': le diviseur est dans {self.reg(b).info.canonical}, que div écrit")
+            self.w32 = t.width <= 32
+            rax, rdx = RegOp("rax"), RegOp("rdx")
+            self.gen_int(a, rax)
+            if isinstance(b, s.Name):
+                d: IrOperand = self.reg(b)
+            elif isinstance(b, s.Mem) and b not in self.narrow:
+                d = dataclasses.replace(self.operand(b), size="dword" if self.w32 else "qword")  # type: ignore[arg-type]
+            else:
+                tmp = self.temp()
+                temps.append(tmp)
+                self.gen_int(b, tmp)
+                d = tmp
+            if t.signed:
+                self.emit("cdq" if self.w32 else "cqo")
+            else:
+                self.raw("xor", RegOp("edx"), RegOp("edx"))
+            self.emit("idiv" if t.signed else "div", d)
+            self.w32 = False
+            result = rax if op == "/" else rdx
+            self.finish_reg(stmt.target, result, normalize=t.signed and t.width < 64)
+        finally:
+            self.w32 = False
+            for tmp in temps:
+                self.release(tmp)
+            for r in busy:
+                live.discard(r)
+
+    def finish(self, target: s.Expr, value: s.Expr) -> None:
+        """target = value (already checked)."""
+        home = self.fn.unspill(self.indexed(target))
+        value = self.fn.unspill(self.indexed(value))
+        if isinstance(home, s.Name):
+            self.gen_typed(value, self.reg(home))
+        else:
+            assert isinstance(home, s.Mem)
+            self.store(s.Assign(home, "", value, self.line), value)
+
+    def finish_reg(self, target: s.Expr, src: RegOp, *, normalize: bool) -> None:
+        """target = src (a register holding the result)."""
+        home = self.fn.unspill(self.indexed(target))
+        if isinstance(home, s.Name):
+            dest = self.reg(home)
+            if dest.info.canonical != src.info.canonical:
+                self.raw("mov", dest, src)
+            if normalize:
+                self.normalize(self.type, dest, force=True)
+            return
+        if normalize:
+            self.normalize(self.type, src, force=True)
+        assert isinstance(home, s.Mem)
+        mem = self.operand(home)
+        assert isinstance(mem, MemOp)
+        if home in self.narrow:
+            size = ELEM_SIZE[self.narrow[home]]
+            self.raw("mov", mem, RegOp(sized(src.info.canonical, RegClass.GPR, size * 8)))
+        else:
+            self.raw("mov", dataclasses.replace(mem, size="qword"), src)
 
     def advance_by(self, target: s.Name, count: s.Name, elem: str) -> None:
         """`a += n` on a ptr<f32>, n a variable: `lea a, [a + n*4]` (one instruction, flags untouched)."""
@@ -1169,6 +1628,20 @@ class Lowerer:
             self.release(tmp)
             return
         rhs = stmt.value
+        if self.type.width < 64:  # narrow: computed in a register, extended, then stored
+            assert isinstance(stmt.target, s.Mem)
+            element = stmt.target in self.narrow
+            if element and isinstance(rhs, s.Imm) and not stmt.op:
+                self.raw("mov", mem, ImmOp(rhs.value & ((1 << self.type.width) - 1)))
+                return
+            tmp = self.temp()
+            self.gen_typed(value, tmp)
+            if element:
+                self.raw("mov", mem, RegOp(sized(tmp.info.canonical, RegClass.GPR, self.type.width)))
+            else:  # a spilled variable: its slot holds the 64-bit form
+                self.raw("mov", dataclasses.replace(mem, size="qword"), tmp)
+            self.release(tmp)
+            return
         qword = dataclasses.replace(mem, size=mem.size or "qword")
         direct = isinstance(rhs, s.Name) or (isinstance(rhs, s.Imm) and _fits32(rhs.value))
         if direct and stmt.op in ("", "+", "-", "&", "|", "^"):
@@ -1205,7 +1678,7 @@ def _load(low: Lowerer, e: s.Expr, t: Type, dest: RegOp) -> None:
     low.type = t
     low.check(e)
     value = low.fn.unspill(low.indexed(e))
-    (low.gen_int if t.cls is RegClass.GPR else low.gen_vec)(value, dest)
+    low.gen_typed(value, dest)
 
 
 def lower_call(fn: _Fn, call: s.FnCall, line: int, origin: str, target: s.Name | None = None) -> list[IrInstr]:
@@ -1305,7 +1778,9 @@ def lower_return(fn: _Fn, stmt: s.Return) -> list[IrInstr]:
                 and not isinstance(value.lhs, s.BinOp)
                 and not isinstance(value.rhs, s.BinOp)
             )
-            if not isinstance(value, s.Name) and not one_vec_op and dest.info.canonical in low.reads(value):
+            # integers: int_binop already copes with a destination it reads (computed aside if needed)
+            in_place = result.cls is RegClass.GPR or one_vec_op
+            if not isinstance(value, s.Name) and not in_place and dest.info.canonical in low.reads(value):
                 tmp = low.temp()  # the result register is read by the expression
                 _load(low, value, result, tmp)
                 low.emit("mov" if result.cls is RegClass.GPR else low.mov_reg, dest, tmp)

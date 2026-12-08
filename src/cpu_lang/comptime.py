@@ -12,13 +12,20 @@ simulation, report) sees the unrolled code, with the line of each copied stateme
 from __future__ import annotations
 
 import dataclasses
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 
 from cpu_lang import syntax as s
 
 MAX_COPIES = 256
 
-_FOLD = {
+
+def _cdiv(a: int, b: int) -> int:
+    """Integer division truncated toward zero (C, x86 idiv)."""
+    q = abs(a) // abs(b)
+    return q if (a < 0) == (b < 0) else -q
+
+
+_FOLD: dict[str, Callable[[int, int], int]] = {
     "+": lambda a, b: a + b,
     "-": lambda a, b: a - b,
     "*": lambda a, b: a * b,
@@ -27,6 +34,8 @@ _FOLD = {
     "^": lambda a, b: a ^ b,
     "<<": lambda a, b: a << b,
     ">>": lambda a, b: a >> b,
+    "/": _cdiv,
+    "%": lambda a, b: a - b * _cdiv(a, b),
 }
 
 
@@ -130,11 +139,13 @@ def _expr(e: s.Expr, env: Env, line: int) -> s.Expr:
         return s.Index(_name(e.base, env, line), _expr(e.index, env, line))
     if isinstance(e, s.Call):
         return s.Call(e.fn, _expr(e.arg, env, line))
+    if isinstance(e, s.Convert):
+        return s.Convert(e.kind, _expr(e.arg, env, line))
     if isinstance(e, s.FnCall):
         return s.FnCall(e.fn, tuple(_expr(a, env, line) for a in e.args))
     if isinstance(e, s.BinOp):
         lhs, rhs = _expr(e.lhs, env, line), _expr(e.rhs, env, line)
-        if isinstance(lhs, s.Imm) and isinstance(rhs, s.Imm):
+        if isinstance(lhs, s.Imm) and isinstance(rhs, s.Imm) and e.op in _FOLD and not (e.op in "/%" and not rhs.value):
             return s.Imm(_FOLD[e.op](lhs.value, rhs.value))
         return s.BinOp(e.op, lhs, rhs)
     return _operand(e, env, line)

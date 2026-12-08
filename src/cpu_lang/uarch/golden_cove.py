@@ -22,6 +22,7 @@ from cpu_lang.uarch.model import CacheSpec, Cost, Uarch, ports
 
 ALU = ports("0156B")
 NONE: tuple[frozenset[int], ...] = ()
+_DIV = "diviseur non pipeliné: occupe p0 plusieurs cycles (table manuelle, approximation)"
 
 GOLDEN_COVE = Uarch(
     key="golden_cove",
@@ -106,6 +107,8 @@ GOLDEN_COVE = Uarch(
         "vmovaps:vv": Cost(NONE, 0, "move elimination"),
         "vmovdqu:vv": Cost(NONE, 0, "move elimination"),
         "vmovdqa:vv": Cost(NONE, 0, "move elimination"),
+        "vmovss:mv": Cost(NONE, 0, "store pur"),
+        "vmovsd:mv": Cost(NONE, 0, "store pur"),
         "vmovups": Cost(NONE, 0),
         "vmovaps": Cost(NONE, 0),
         "vmovupd": Cost(NONE, 0),
@@ -140,5 +143,26 @@ GOLDEN_COVE = Uarch(
         "vextractf128": Cost(ports("5"), 3),
         "vextracti128": Cost(ports("5"), 3),
         **{f"vfmadd{v}{t}": Cost(ports("01"), 4) for v in ("132", "213", "231") for t in ("ps", "pd", "ss", "sd")},
+        # --- division and conversions (not in the extracted uops.info data; Agner Fog, uops.info ADL-P).
+        # The divider is not pipelined: its uop holds p0 for `busy` cycles (reciprocal
+        # throughput), so that a second division waits for the first one.
+        "div:32": Cost(ports("0"), 12, _DIV, slots=4, busy=6),
+        "div:64": Cost(ports("0"), 15, _DIV, slots=4, busy=10),
+        "idiv:32": Cost(ports("0"), 13, _DIV, slots=4, busy=6),
+        "idiv:64": Cost(ports("0"), 18, _DIV, slots=4, busy=10),
+        "cqo": Cost(ports("06"), 1),
+        "cdq": Cost(ports("06"), 1),
+        "vdivss": Cost(ports("0"), 11, _DIV, slots=1, busy=4),
+        "vdivps:128": Cost(ports("0"), 11, _DIV, slots=1, busy=4),
+        "vdivps:256": Cost(ports("0"), 11, _DIV, slots=1, busy=5),
+        "vdivsd": Cost(ports("0"), 13, _DIV, slots=1, busy=4),
+        "vdivpd:128": Cost(ports("0"), 13, _DIV, slots=1, busy=4),
+        "vdivpd:256": Cost(ports("0"), 13, _DIV, slots=1, busy=8),
+        "vcvtsi2ss": Cost(ports("01", "5"), 7, "entier -> flottant: fusionne dans src1"),
+        "vcvtsi2sd": Cost(ports("01", "5"), 7, "entier -> flottant: fusionne dans src1"),
+        "vcvttss2si": Cost(ports("01", "0"), 7),
+        "vcvttsd2si": Cost(ports("01", "0"), 7),
+        "vcvtss2sd": Cost(ports("01", "5"), 5),
+        "vcvtsd2ss": Cost(ports("01", "5"), 5),
     },
 )

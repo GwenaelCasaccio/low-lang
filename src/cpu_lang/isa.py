@@ -21,6 +21,8 @@ class Semantics:
     address_only: bool = False  # memory operand is an address, not an access (lea)
     branch: bool = False
     known: bool = True
+    implicit_reads: tuple[str, ...] = ()  # canonical registers read without being named (div: rdx:rax)
+    implicit_writes: tuple[str, ...] = ()
 
 
 def _sem(**kw: object) -> Semantics:
@@ -86,6 +88,20 @@ TABLE: dict[str, Semantics] = {
     "not": _sem(arity=(1,), dest_read=True),
     "imul": _sem(arity=(2,), dest_read=True, writes_flags=True),
     "popcnt": _sem(arity=(2,), writes_flags=True),
+    # div r: rdx:rax / r -> quotient in rax, remainder in rdx (the operand is only read)
+    **{
+        d: _sem(
+            arity=(1,),
+            dest_written=False,
+            dest_read=True,
+            writes_flags=True,
+            implicit_reads=("rax", "rdx"),
+            implicit_writes=("rax", "rdx"),
+        )
+        for d in ("div", "idiv")
+    },
+    "cqo": _sem(arity=(0,), dest_written=False, implicit_reads=("rax",), implicit_writes=("rdx",)),
+    "cdq": _sem(arity=(0,), dest_written=False, implicit_reads=("rax",), implicit_writes=("rdx",)),
     "shl": _ALU_RMW,
     "shr": _ALU_RMW,
     "sar": _ALU_RMW,
@@ -134,7 +150,16 @@ TABLE: dict[str, Semantics] = {
     "vxorpd": _sem(arity=(3,), zero_idiom=True),
     "vpxor": _sem(arity=(3,), zero_idiom=True),
     "vhaddps": _AVX3,
-    **{f"v{op}{t}": _AVX3 for op in ("add", "sub", "mul") for t in ("ss", "sd")},  # upper lanes from src1
+    **{f"v{op}{t}": _AVX3 for op in ("add", "sub", "mul", "div") for t in ("ss", "sd")},  # upper lanes from src1
+    "vdivps": _AVX3,
+    "vdivpd": _AVX3,
+    # conversions: int -> float merges into src1 (vxorps it first), float -> int truncates
+    "vcvtsi2ss": _AVX3,
+    "vcvtsi2sd": _AVX3,
+    "vcvtss2sd": _AVX3,
+    "vcvtsd2ss": _AVX3,
+    "vcvttss2si": _MOVE,
+    "vcvttsd2si": _MOVE,
     **{f"v{op}{t}": _AVX3 for op in ("max", "min") for t in ("ps", "pd", "ss", "sd")},
     "vmovhlps": _AVX3,
     **{f"vcmp{t}": _sem(arity=(4,)) for t in ("ps", "pd", "ss", "sd")},  # predicate as immediate
