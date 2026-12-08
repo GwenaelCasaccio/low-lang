@@ -103,6 +103,10 @@ TABLE: dict[str, Semantics] = {
     "vmovapd": _MOVE,
     "vmovdqu": _MOVE,
     "vmovdqa": _MOVE,
+    "vmovss": _MOVE,  # load form only: m32 -> xmm (the 3-register form merges)
+    "vmovsd": _MOVE,
+    "vmovshdup": _MOVE,
+    "vmovsldup": _MOVE,
     "vbroadcastss": _MOVE,
     "vbroadcastsd": _MOVE,
     "vzeroupper": _sem(arity=(0,), dest_written=False),
@@ -125,6 +129,10 @@ TABLE: dict[str, Semantics] = {
     "vxorpd": _sem(arity=(3,), zero_idiom=True),
     "vpxor": _sem(arity=(3,), zero_idiom=True),
     "vhaddps": _AVX3,
+    **{f"v{op}{t}": _AVX3 for op in ("add", "sub", "mul") for t in ("ss", "sd")},  # upper lanes from src1
+    "vmovhlps": _AVX3,
+    "vunpckhps": _AVX3,
+    "vunpckhpd": _AVX3,
     "vshufps": _sem(arity=(4,)),
     "vpermilps": _sem(arity=(3,)),
     "vextractf128": _sem(arity=(3,)),

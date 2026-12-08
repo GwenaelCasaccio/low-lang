@@ -46,7 +46,7 @@ class Target:
 
     @property
     def label(self) -> str:
-        return f"{self.fn.name} · l.{self.loop.line}"
+        return f"{self.fn.name} · l.{self.loop.line}" + (f" ({self.loop.role})" if self.loop.role else "")
 
 
 def _cycle[T](values: tuple[T, ...] | list[T], current: T) -> T:

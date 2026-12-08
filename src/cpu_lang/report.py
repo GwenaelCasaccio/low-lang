@@ -347,7 +347,7 @@ def print_loop(console: Console, r: LoopReport, *, timeline_iters: int = 2, mca:
         hypotheses = hypotheses.replace("branchements toujours prédits", f"prédicteur {r.predictor}")
     title = Text.assemble(
         (r.function, "bold"),
-        f" · boucle ligne {r.loop.line} · ",
+        f" · {r.loop.title} · ",
         (r.uarch.name, "bold cyan"),
         f" ({r.uarch.description})",
     )

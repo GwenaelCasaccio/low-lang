@@ -52,6 +52,29 @@ class Mem:
 
 type Operand = Name | Imm | Mem
 
+
+@dataclass(frozen=True)
+class Index:
+    """`a[i + 8]`: element of a typed pointer (`a: ptr<f32>`), lowered to `[a + i*4 + 32]`."""
+
+    base: str
+    index: Expr
+
+    def __str__(self) -> str:
+        return f"{self.base}[{self.index}]"
+
+
+@dataclass(frozen=True)
+class Call:
+    """`hsum(v)`: a built-in whose instruction sequence is fixed (exprs.py)."""
+
+    fn: str
+    arg: Expr
+
+    def __str__(self) -> str:
+        return f"{self.fn}({self.arg})"
+
+
 # Binary operators of expressions, loosest first (C precedence).
 PRECEDENCE = {"|": 1, "^": 2, "&": 3, "<<": 4, ">>": 4, "+": 5, "-": 5, "*": 6}
 COMMUTATIVE = frozenset({"+", "*", "&", "|", "^"})
@@ -74,14 +97,14 @@ class BinOp:
         return f"{side(self.lhs, False)} {self.op} {side(self.rhs, True)}"
 
 
-type Expr = Operand | BinOp
+type Expr = Operand | BinOp | Index | Call
 
 
 @dataclass(frozen=True)
 class Assign:
     """`target = value` or `target op= value` (op is "" for a plain assignment)."""
 
-    target: Name | Mem
+    target: Name | Mem | Index
     op: str
     value: Expr
     line: int
@@ -143,6 +166,7 @@ class Loop:
     cond: Cond
     expects: tuple[Expect, ...]
     line: int
+    role: str = ""  # generated loops: "principale", "reste" (shown in the reports)
 
 
 @dataclass(frozen=True)

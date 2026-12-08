@@ -14,7 +14,9 @@ data_item: NAME "=" INT                                -> data_value
          | NAME "=" NAME "(" [dist_arg ("," dist_arg)*] ")" -> data_dist
 ?dist_arg: INT -> pos_int
          | "-" INT -> neg_int
-param: NAME ":" NAME ["in" NAME]      // a: rdi  |  n: i64 (ABI register)  |  n: i64 in rsi
+param: NAME ":" kind ["in" NAME]      // a: rdi  |  n: i64 (ABI register)  |  n: i64 in rsi
+kind: NAME                            // a type or a register
+    | NAME "<" NAME ">"  -> ptr_kind  // ptr<f32>: pointer to f32 elements
 
 block: "{" _NL stmt* "}"
      | "{" inline_instr "}"      // one-line block: if (c) { add x, 1 }
@@ -31,13 +33,14 @@ inline_instr: NAME [operand ("," operand)*]
      | loop
      | if_stmt
 
-var_decl: "var" NAME ":" NAME ["in" NAME] ["=" expr] _NL   // var i: rax | var s: f32x8 [in ymm0] [= 0]
+var_decl: "var" NAME ":" kind ["in" NAME] ["=" expr] _NL   // var i: rax | var s: f32x8 [in ymm0] [= 0]
 
 // Expressions: lowered to instructions by fixed rules, shown next to the source.
 assign: lvalue "=" expr _NL           -> assign
       | lvalue AUGOP expr _NL         -> aug_assign
 ?lvalue: NAME -> name
        | mem
+       | index
 AUGOP: "+=" | "-=" | "*=" | "&=" | "|=" | "^=" | "<<=" | ">>="
 
 ?expr: bor
@@ -51,7 +54,12 @@ AUGOP: "+=" | "-=" | "*=" | "&=" | "|=" | "^=" | "<<=" | ">>="
      | INT                          -> imm
      | "-" INT                      -> neg_imm
      | mem
+     | index
+     | NAME "(" expr ")"            -> call       // hsum(v)
      | "(" expr ")"
+// a[i + 8]: element i + 8 of a typed pointer (name and "[" without space, else a memory operand)
+index: INDEX_OPEN expr "]"
+INDEX_OPEN.1: /[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z0-9_]+)*\[/
 SHIFTOP: "<<" | ">>"
 label: NAME ":" _NL
 

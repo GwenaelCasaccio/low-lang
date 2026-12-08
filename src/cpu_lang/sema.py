@@ -70,6 +70,8 @@ class _Fn:
                 return self.spills[ident]
             case s.BinOp(op, lhs, rhs):
                 return s.BinOp(op, self.unspill(lhs), self.unspill(rhs))  # type: ignore[return-value]
+            case s.Call(name, arg):
+                return s.Call(name, self.unspill(arg))  # type: ignore[return-value]
         return e
 
     def label(self, name: str) -> str:
@@ -106,11 +108,11 @@ class _Fn:
 
     def declare(self, name: str, kind: str, pin: str | None, line: int) -> None:
         """`var name: kind [in pin]` or a parameter: kind is a type or a register."""
-        t = exprs.TYPES.get(kind)
+        t = exprs.type_of(kind)
         if t is None:
             info = reg_info(kind)
             if info is None:
-                self.error(line, f"'{kind}' n'est ni un type ({', '.join(exprs.TYPES)}) ni un registre x86-64")
+                self.error(line, f"'{kind}' n'est ni un type ({exprs.TYPE_NAMES}) ni un registre x86-64")
                 return
             if pin is not None:
                 self.error(line, f"'{name}': `in {pin}` suit un type, pas un registre ({kind})")
@@ -379,7 +381,7 @@ def _lower_loop(fn: _Fn, loop: s.Loop) -> IrLoop:
     branch = IrInstr(jcc, (LabelOp(label),), c.line, f"{jcc} <début de boucle>", BranchInfo(None, True))
     fn.track(branch)
     body.append(branch)
-    return IrLoop(label, body, loop.expects, loop.line)
+    return IrLoop(label, body, loop.expects, loop.line, loop.role)
 
 
 def _with_frame(body: list[IrNode], size: int, line: int) -> list[IrNode]:

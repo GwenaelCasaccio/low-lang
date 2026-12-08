@@ -111,6 +111,21 @@ class _ToSyntax(Transformer[Token, s.Module]):
     def branch_string(self, meta: Meta, ch: list[Token]) -> tuple[str, str]:
         return str(ch[0]), str(ch[1])[1:-1]
 
+    def kind(self, meta: Meta, ch: list[Token]) -> str:
+        return str(ch[0])
+
+    def ptr_kind(self, meta: Meta, ch: list[Token]) -> str:
+        base, elem = ch
+        if str(base) != "ptr":
+            raise ParseError(f"'{base}<{elem}>': seul ptr<T> prend un type d'élément", meta.line, meta.column)
+        return f"ptr<{elem}>"
+
+    def index(self, meta: Meta, ch: list[Any]) -> s.Index:
+        return s.Index(str(ch[0])[:-1], ch[1])
+
+    def call(self, meta: Meta, ch: list[Any]) -> s.Call:
+        return s.Call(str(ch[0]), ch[1])
+
     def param(self, meta: Meta, ch: list[Token | None]) -> s.Param:
         name, kind, pin = ch
         return s.Param(str(name), str(kind), meta.line, str(pin) if pin is not None else None)

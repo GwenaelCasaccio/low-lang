@@ -77,6 +77,11 @@ class IrLoop:
     body: list[IrNode]
     expects: tuple[Expect, ...]
     line: int
+    role: str = ""  # generated loops: "principale", "reste"
+
+    @property
+    def title(self) -> str:
+        return f"boucle ligne {self.line}" + (f" ({self.role})" if self.role else "")
 
     @property
     def is_innermost(self) -> bool:

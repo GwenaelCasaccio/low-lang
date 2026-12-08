@@ -154,7 +154,7 @@ def sim(  # noqa: PLR0917 - typer maps parameters to CLI options
         for loop in fn.loops():
             found = True
             if not loop.is_innermost:
-                console.print(f"[dim]{fn.name}: boucle ligne {loop.line} non simulée (contient une boucle)[/]")
+                console.print(f"[dim]{fn.name}: {loop.title} non simulée (contient une boucle)[/]")
                 continue
             with console.status(f"simulation de {fn.name}..."):
                 report = analyze_loop(

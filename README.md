@@ -78,7 +78,8 @@ les contrats de performance peuvent donc tourner en CI.
 | variable typée | `var acc: f32x8 = 0` (registre choisi par l'allocateur), `var i: i64 in rcx` (type + registre) ; paramètres `fn f(p: ptr, n: i64)` |
 | planification | `schedule dot8 = dot(U = 8)` : la fonction avec d'autres valeurs de ses constantes comptime de tête |
 | répétition | `comptime U = 4`, `comptime for k in 0..U { var acc#k: f32x8 = 0 }` : copié à la compilation |
-| réduction | `s = sum(i in 0..n, unroll = U) [a + i*4] * [b + i*4]` : la boucle est générée |
+| pointeur typé | `a: ptr<f32>`, `a[i + 8]` → `[a + i*4 + 32]` |
+| réduction | `s = sum(i in 0..n, unroll = U) a[i] * b[i]` : boucle principale, `hsum`, reste générés |
 | expression | `acc += x * [b + i*4]`, `h = (h ^ k) * 31 + (k >> 7)`, `[p + 8] += 1` ; voir « Couche haut niveau » |
 | instruction | mnémonique x86 Intel, opérandes = variables, registres, immédiats, `[base + index*k + disp]` |
 | boucle | `do { ... } while (i < n)` → `cmp` + `jcc` (non signé : `jb`) ; `while (signed i < n)` → `jl` |
@@ -110,8 +111,18 @@ fn dot(a: ptr, b: ptr, n: u64) {        // a → rdi, b → rsi, n → rdx (ABI 
         ...
 ```
 
-- **Types** : `u64`, `i64`, `ptr` (entiers 64 bits) ; `f32x4`, `f32x8`, `f64x2`, `f64x4`.
-  Une comparaison avec un `i64` est signée (`jl`) ; `>>` sur un `i64` est `sar`.
+- **Types** : `u64`, `i64`, `ptr` (entiers 64 bits) ; `f32x4`, `f32x8`, `f64x2`, `f64x4`
+  (vecteurs) ; `f32`, `f64` (scalaires : voie 0 d'un xmm, formes `vaddss`, `vfmadd231sd`,
+  `vmovss`). Une comparaison avec un `i64` est signée (`jl`) ; `>>` sur un `i64` est `sar`.
+- **Pointeurs typés** : `a: ptr<f32>` (éléments `u8` … `u64`, `i8` … `i64`, `f32`, `f64`) ;
+  `a[i + 8]` est l'élément i + 8 et se traduit en `[a + i*4 + 32]`. L'indice est affine (`i`,
+  `i + k`, `2*i + c`, constantes comptime comprises) avec une seule variable ; l'échelle doit
+  être 1, 2, 4 ou 8 octets. Vérifié : charger `a[i]` (f32) dans un `f64x4` est une erreur, un
+  entier 64 bits ne se lit que depuis des `u64`/`i64` (pas de `movzx` caché). `a[i]` sans
+  espace ; `[a]` reste un accès mémoire brut.
+- **`hsum(v)`** : somme des voies d'un vecteur, en séquence fixe sans modifier `v` :
+  f32x8 → `vextractf128`, `vaddps`, `vmovhlps`, `vaddps`, `vmovshdup`, `vaddss` (3 niveaux) ;
+  f64x4 → `vextractf128`, `vaddpd`, `vunpckhpd`, `vaddsd`. Le résultat est un `f32`/`f64`.
 - **Allocation** : les paramètres typés prennent les registres System V dans l'ordre ; les
   variables typées prennent, dans l'ordre de déclaration, le premier registre caller-saved
   (rax, rcx, rdx, rsi, rdi, r8-r11, puis xmm/ymm 0-15) que la fonction ne nomme nulle part.
@@ -205,27 +216,46 @@ de registres est retenue.
 
 ### Réductions déclaratives : `sum`
 
-On écrit le calcul, la boucle est générée (même code que la version écrite à la main) :
+On écrit le calcul, les boucles sont générées (même boucle principale que la version écrite
+à la main) :
 
 ```
-fn dot_sum(a: ptr, b: ptr, n: u64) {
+fn dot_sum(a: ptr<f32>, b: ptr<f32>, n: u64) {
     comptime U = 4
-    var s: f32x8
+    var s: f32
     @expect(cycles_per_iter <= 4.0)
-    s = sum(i in 0..n, unroll = U) [a + i*4] * [b + i*4]
+    s = sum(i in 0..n, unroll = U) a[i] * b[i]
 }
 ```
 
-- `i` compte les éléments ; le type du résultat donne le nombre d'éléments par pas (`f32x8` :
-  8, `f64x4` : 4, `u64` : 1) ; `i` avance de `éléments × unroll` par itération.
-- `unroll` = nombre d'accumulateurs indépendants (`s`, `s.1`, … `s.(U-1)`) : chacun est une
-  chaîne de dépendance séparée, accumulateur k lisant l'adresse décalée de `k × éléments`.
-- Après la boucle, les accumulateurs sont combinés en arbre (log2 U additions dépendantes).
-- Un `@expect` placé avant s'attache à la boucle générée ; `unroll` peut être une constante
-  comptime, donc un paramètre de planification : `explore -f dot_sum --set U=1,2,4,6,8`.
-- Hypothèses visibles : `n` est un multiple de `éléments × unroll` et vaut au moins un pas
-  (boucle do-while, pas de reste) ; la somme d'un vecteur reste par voie (pas de réduction
-  horizontale).
+Code généré, visible dans `asm` et dans le rapport (deux boucles : `sum, principale` et
+`sum, reste`) :
+
+```
+i = 0 ; s.0 … s.3 = 0                   // 4 accumulateurs f32x8 indépendants
+i.last = n - 32
+if (n >= 32) {                          // garde : au moins un pas entier
+    do { s.0 += a[i] * b[i] ; … s.3 += a[i + 24] * b[i + 24] ; i += 32 } while (i <= i.last)
+}
+s.0 += s.1 ; s.2 += s.3 ; s.0 += s.2    // combinaison en arbre (log2 U niveaux)
+s = hsum(s.0)                           // somme des 8 voies
+if (i < n) { do { s += a[i] * b[i] ; i += 1 } while (i < n) }   // reste, en scalaire
+```
+
+- `i` compte les éléments. Le type du résultat décide de la forme :
+  - `f32` / `f64` : accumulateurs vecteurs `s.0 … s.(U-1)` de 256 bits (8 floats, 4 doubles),
+    puis `hsum`, puis le reste scalaire (`vfmadd231ss`) ;
+  - `u64` / `i64` : accumulateurs `s`, `s.1` … ; reste élément par élément ;
+  - `f32x8` … : `s` garde une somme partielle par voie, sans `hsum` ni reste
+    (`tail = none` : `n` doit être un multiple non nul du pas).
+- `unroll` = nombre d'accumulateurs indépendants : chacun est une chaîne de dépendance
+  séparée, l'accumulateur k lisant les éléments décalés de `k × voies`.
+- `tail = scalar` (défaut sauf résultat vecteur) ou `tail = none` (hypothèse écrite : pas de
+  reste). Avec un reste, le début doit être une constante et la fin une variable.
+- Un `@expect` placé avant s'attache à la boucle principale ; `unroll` peut être une
+  constante comptime, donc un paramètre de planification : `explore -f dot_sum --set U=1,2,4,6,8`.
+- Le code généré est testé sur la machine (assemblé, exécuté, comparé à une boucle C pour
+  n = 0, 1, 7, 8, 15, 16, 17, 31, 32, 33, 1003, 2000).
 
 ## Le simulateur
 
@@ -533,5 +563,8 @@ src/cpu_lang/
 - [x] Couche haut niveau 2 : `comptime for` (déroulage généré)
 - [x] Couche haut niveau 3 : `schedule` (paramètres de planification) et `explore`
 - [x] Réductions déclaratives (`s = sum(i in 0..n, unroll = U) ...`) : la boucle est générée
+- [x] Pointeurs typés (`ptr<f32>`, `a[i]`), scalaires `f32`/`f64`, `hsum`, reste de boucle visible
+- [ ] Réductions `max`, `min`, `count(cond)` ; opérations élément par élément (`c[i] = a[i] * b[i]`)
+- [ ] `noalias` sur les pointeurs, `@expect` étendu (goulot, pas de spill, tient dans le L1)
 - [x] Spill visible quand les registres manquent (zone rouge, transfert store→load)
 - [x] Spill avec cadre de pile (fonctions qui appellent), choix des variables à évincer selon l'usage

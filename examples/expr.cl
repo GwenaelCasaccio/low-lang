@@ -47,15 +47,18 @@ fn dot(a: ptr, b: ptr, n: u64) {
     ret
 }
 
-// Le même produit scalaire, déclaratif : on écrit le calcul, la boucle est générée.
-// i compte les éléments, le type de s (f32x8) donne 8 éléments par pas, unroll le nombre
-// d'accumulateurs indépendants (U, paramètre de planification) ; s reçoit 8 sommes partielles.
+// Le même produit scalaire, déclaratif : on écrit le calcul, les boucles sont générées.
+// a[i] : élément i d'un pointeur typé (ptr<f32> : [a + i*4]). s est un f32 : la boucle
+// principale avance de 8 floats (ymm) × U accumulateurs indépendants (U, paramètre de
+// planification) ; les accumulateurs sont combinés, puis sommés entre voies (hsum) ; les
+// n mod 8U derniers éléments passent par une boucle de reste scalaire.
 //   cpu-lang explore examples/expr.cl -f dot_sum --set U=1,2,4,6,8 --per "8*U"
-fn dot_sum(a: ptr, b: ptr, n: u64) {
+@data(n = 1000)
+fn dot_sum(a: ptr<f32>, b: ptr<f32>, n: u64) {
     comptime U = 4
-    var s: f32x8
+    var s: f32
     @expect(cycles_per_iter <= 4.0)
-    s = sum(i in 0..n, unroll = U) [a + i*4] * [b + i*4]
+    s = sum(i in 0..n, unroll = U) a[i] * b[i]
     vzeroupper
     ret
 }

@@ -35,6 +35,8 @@ class Type:
     bits: int
     elem: str | None = None  # "f32" / "f64" for vectors; None: a vector register without element type
     signed: bool = False
+    scalar: bool = False  # f32 / f64: one element in lane 0 of an xmm register (ss / sd forms)
+    pointee: str | None = None  # ptr<f32>: element type of a typed pointer
 
 
 TYPES = {
@@ -47,8 +49,22 @@ TYPES = {
         Type("f32x8", RegClass.VEC, 256, "f32"),
         Type("f64x2", RegClass.VEC, 128, "f64"),
         Type("f64x4", RegClass.VEC, 256, "f64"),
+        Type("f32", RegClass.VEC, 128, "f32", scalar=True),
+        Type("f64", RegClass.VEC, 128, "f64", scalar=True),
     )
 }
+
+ELEM_SIZE = {"u8": 1, "u16": 2, "u32": 4, "u64": 8, "i8": 1, "i16": 2, "i32": 4, "i64": 8, "f32": 4, "f64": 8}
+
+
+def type_of(kind: str) -> Type | None:
+    """A type name (`f32x8`, `ptr<f32>`), None if it is not one (a register, a mistake)."""
+    if kind.startswith("ptr<") and kind.endswith(">") and kind[4:-1] in ELEM_SIZE:
+        return Type(kind, RegClass.GPR, 64, pointee=kind[4:-1])
+    return TYPES.get(kind)
+
+
+TYPE_NAMES = ", ".join([*TYPES, "ptr<T>"])
 
 ABI_GPR = ("rdi", "rsi", "rdx", "rcx", "r8", "r9")  # System V integer arguments
 ABI_VEC = 8  # xmm0-7 / ymm0-7
@@ -103,6 +119,11 @@ def _names(e: s.Expr | s.Operand | None) -> Iterator[str]:
         case s.BinOp(_, lhs, rhs):
             yield from _names(lhs)
             yield from _names(rhs)
+        case s.Index(base, index):
+            yield base
+            yield from _names(index)
+        case s.Call(_, arg):
+            yield from _names(arg)
 
 
 def named_registers(f: s.Function, variables: set[str]) -> set[str]:
@@ -167,7 +188,7 @@ def allocate(f: s.Function, clobbered: set[str] | frozenset[str] = frozenset()) 
     out = Allocation({}, reserved, [])
     gpr_args, vec_args = 0, 0
     for p in f.params:  # System V: the n-th integer argument is in ABI_GPR[n] whatever the declaration style
-        t = TYPES.get(p.kind)
+        t = type_of(p.kind)
         cls = t.cls if t is not None else (info.cls if (info := reg_info(p.kind)) is not None else RegClass.GPR)
         if cls is RegClass.GPR:
             abi = ABI_GPR[gpr_args] if gpr_args < len(ABI_GPR) else None
@@ -184,7 +205,7 @@ def allocate(f: s.Function, clobbered: set[str] | frozenset[str] = frozenset()) 
             continue
         out.registers[p.name] = abi
         reserved.add(reg_info(abi).canonical)  # type: ignore[union-attr]
-    auto = [(d, t) for d in decls if (t := TYPES.get(d.kind)) is not None and d.pin is None]
+    auto = [(d, t) for d in decls if (t := type_of(d.kind)) is not None and d.pin is None]
     in_memory: set[str] = set()
     weight = usage(f)
     order = {d.name: k for k, (d, _) in enumerate(auto)}
@@ -287,6 +308,31 @@ class _LoweringError(Exception):
     pass
 
 
+def _affine(e: s.Expr) -> tuple[dict[str, int], int] | None:
+    """e as sum(coef * name) + constant, None if it is not affine."""
+    match e:
+        case s.Name(ident):
+            return {ident: 1}, 0
+        case s.Imm(v):
+            return {}, v
+        case s.BinOp("+" | "-" as op, lhs, rhs):
+            a, b = _affine(lhs), _affine(rhs)
+            if a is None or b is None:
+                return None
+            sign = 1 if op == "+" else -1
+            names = dict(a[0])
+            for n, c in b[0].items():
+                names[n] = names.get(n, 0) + sign * c
+            return names, a[1] + sign * b[1]
+        case s.BinOp("*", lhs, rhs):
+            a, b = _affine(lhs), _affine(rhs)
+            if a is None or b is None or (a[0] and b[0]):
+                return None
+            (k, (names, c)) = (a[1], b) if not a[0] else (b[1], a)
+            return {n: k * v for n, v in names.items()}, k * c
+    return None
+
+
 def _fits32(v: int) -> bool:
     return -(1 << 31) <= v < (1 << 31)
 
@@ -366,8 +412,17 @@ class Lowerer:
                 other = self.fn.var_type(ident, self.line)
                 if other is None:
                     raise _LoweringError
-                if other.cls is not t.cls or other.bits != t.bits or (t.elem and other.elem and other.elem != t.elem):
+                if (
+                    other.cls is not t.cls
+                    or other.bits != t.bits
+                    or other.scalar != t.scalar
+                    or (t.elem and other.elem and other.elem != t.elem)
+                ):
                     raise self.fail(f"types incompatibles: '{ident}' est {other.name}, l'expression est {t.name}")
+            case s.Index(base, index):
+                self.check_index(base, index)
+            case s.Call(name, arg):
+                self.check_call(name, arg)
             case s.Imm(v) if t.cls is RegClass.VEC and v != 0:
                 raise self.fail("vecteur: seule la constante 0 est possible (pas de diffusion implicite)")
             case s.BinOp(op, lhs, rhs):
@@ -380,6 +435,67 @@ class Lowerer:
                 self.check(lhs)
                 self.check(rhs)
 
+    def check_index(self, base: str, index: s.Expr) -> None:
+        t = self.type
+        bt = self.fn.var_type(base, self.line)
+        if bt is None:
+            raise _LoweringError
+        if bt.pointee is None:
+            raise self.fail(f"'{base}[...]': '{base}' n'est pas un pointeur typé (déclare par ex. `{base}: ptr<f32>`)")
+        elem = bt.pointee
+        if t.cls is RegClass.VEC and t.elem != elem:
+            raise self.fail(f"types incompatibles: '{base}' pointe des {elem}, l'expression est {t.name}")
+        if t.cls is RegClass.GPR and (ELEM_SIZE[elem] != 8 or elem.startswith("f")):
+            raise self.fail(
+                f"'{base}' pointe des {elem}: un entier 64 bits ne se charge que depuis des u64/i64 "
+                "(movzx/movsxd ne sont pas générés)"
+            )
+        self.index_mem(base, index)  # reports a non-affine index
+
+    def index_mem(self, base: str, index: s.Expr) -> s.Mem:
+        """`a[i + 8]` with a: ptr<f32> -> `[a + i*4 + 32]`."""
+        bt = self.fn.var_type(base, self.line)
+        assert bt is not None and bt.pointee is not None
+        size = ELEM_SIZE[bt.pointee]
+        form = _affine(index)
+        if form is None:
+            raise self.fail(f"'{base}[{index}]': l'indice doit être de la forme i, i + k, k*i + c")
+        names = {n: c for n, c in form[0].items() if c}
+        if len(names) > 1:
+            raise self.fail(f"'{base}[{index}]': un seul indice variable (une adresse x86 a un seul index)")
+        terms = [s.MemTerm(base)]
+        for n, c in names.items():
+            if c * size not in (1, 2, 4, 8):
+                raise self.fail(f"'{base}[{index}]': échelle {c} × {size} o = {c * size} (x86: 1, 2, 4 ou 8)")
+            terms.append(s.MemTerm(n, scale=c * size))
+        if form[1]:
+            terms.append(s.MemTerm(None, disp=form[1] * size))
+        return s.Mem(tuple(terms))
+
+    def indexed(self, e: s.Expr) -> s.Expr:
+        """e with every a[i] replaced by its memory operand."""
+        match e:
+            case s.Index(base, index):
+                return self.index_mem(base, index)
+            case s.BinOp(op, lhs, rhs):
+                return s.BinOp(op, self.indexed(lhs), self.indexed(rhs))
+            case s.Call(name, arg):
+                return s.Call(name, self.indexed(arg))
+        return e
+
+    def check_call(self, name: str, arg: s.Expr) -> None:
+        if name != "hsum":
+            raise self.fail(f"fonction intégrée inconnue '{name}' (disponible: hsum)")
+        if not isinstance(arg, s.Name):
+            raise self.fail("hsum: l'argument doit être une variable vecteur")
+        at = self.fn.var_type(arg.ident, self.line)
+        if at is None:
+            raise _LoweringError
+        if at.cls is not RegClass.VEC or at.scalar or at.elem is None:
+            raise self.fail(f"hsum: '{arg.ident}' est {at.name}, un vecteur f32xN / f64xN est attendu")
+        if not self.type.scalar or self.type.elem != at.elem:
+            raise self.fail(f"hsum({arg.ident}) est un {at.elem} scalaire, l'expression est {self.type.name}")
+
     # --- integers --------------------------------------------------------------------------
     def gen_int(self, e: s.Expr, t: RegOp) -> None:
         match e:
@@ -390,8 +506,10 @@ class Lowerer:
                 self.emit("xor", low, low)  # zero idiom: no dependency, no execution port
             case s.Name() if self.reg(e).info.canonical == t.info.canonical:
                 pass
-            case _:
+            case s.Name() | s.Imm() | s.Mem():
                 self.emit("mov", t, self.operand(e))
+            case _:
+                raise self.fail(f"'{e}': pas d'abaissement pour un entier")
 
     def int_simple(self, e: s.Expr) -> bool:
         return isinstance(e, (s.Name, s.Mem)) or (isinstance(e, s.Imm) and _fits32(e.value))
@@ -425,7 +543,45 @@ class Lowerer:
     # --- vectors ---------------------------------------------------------------------------
     @property
     def suffix(self) -> str:
+        if self.type.scalar:
+            return "sd" if self.type.elem == "f64" else "ss"
         return "pd" if self.type.elem == "f64" else "ps"
+
+    @property
+    def mov_reg(self) -> str:
+        """Register copy (a scalar is copied with its whole xmm register: no merge dependency)."""
+        return "vmovapd" if self.type.elem == "f64" else "vmovaps"
+
+    @property
+    def mov_mem(self) -> str:
+        """Load / store: vmovss / vmovsd for a scalar (only the element is read or written)."""
+        return f"vmov{self.suffix}" if self.type.scalar else f"vmovu{self.suffix}"
+
+    def hsum(self, e: s.Call, t: RegOp) -> None:
+        """Sum of the lanes of a vector into lane 0 of t; the vector itself is not modified.
+
+        f32x8: vextractf128 (high half) + vaddps: 4 sums; vmovhlps + vaddps: 2; vmovshdup + vaddss: 1.
+        f64x4: vextractf128 + vaddpd: 2; vunpckhpd + vaddsd: 1."""
+        if not isinstance(e.arg, s.Name):
+            raise self.fail(f"hsum: '{e.arg}' est en mémoire (spill) : hsum lit un registre")
+        acc = self.reg(e.arg)
+        x = RegOp(sized(acc.info.canonical, RegClass.VEC, 128))
+        f64 = self.type.elem == "f64"
+        src = x
+        if acc.info.bits == 256:
+            self.emit("vextractf128", t, acc, ImmOp(1))
+            self.emit("vaddpd" if f64 else "vaddps", t, t, x)
+            src = t
+        tmp = self.temp()
+        if f64:
+            self.emit("vunpckhpd", tmp, src, src)
+            self.emit("vaddsd", t, src, tmp)
+        else:
+            self.emit("vmovhlps", tmp, src, src)
+            self.emit("vaddps", t, src, tmp)
+            self.emit("vmovshdup", tmp, t)
+            self.emit("vaddss", t, t, tmp)
+        self.release(tmp)
 
     def gen_vec(self, e: s.Expr, t: RegOp) -> None:
         match e:
@@ -436,9 +592,11 @@ class Lowerer:
             case s.Name() if self.reg(e).info.canonical == t.info.canonical:
                 pass
             case s.Name():
-                self.emit(f"vmova{self.suffix}", t, self.reg(e))
+                self.emit(self.mov_reg, t, self.reg(e))
             case s.Mem():
-                self.emit(f"vmovu{self.suffix}", t, self.operand(e))
+                self.emit(self.mov_mem, t, self.operand(e))
+            case s.Call():
+                self.hsum(e, t)
 
     def vec_source(self, e: s.Expr, *, memory: bool, temps: list[RegOp]) -> IrOperand:
         """A register (or, as the last operand, a memory location) holding e."""
@@ -483,7 +641,7 @@ class Lowerer:
         if not add_is_dest and tc in self.reads(a_e) | self.reads(b_e):
             tmp = self.temp()  # the destination is a factor: compute aside, then copy
             self.fma(prod, add, tmp)
-            self.emit(f"vmova{self.suffix}", t, tmp)
+            self.emit(self.mov_reg, t, tmp)
             self.release(tmp)
             return
         temps: list[RegOp] = []
@@ -508,8 +666,12 @@ class Lowerer:
                 typed = [t for n in _leaves(stmt.value) if (t := self._known_type(n)) is not None]
                 t = typed[0] if typed else TYPES["u64"]
             self.type = t
-            self.check(s.BinOp(stmt.op, stmt.target, stmt.value) if stmt.op else stmt.value)
-            stmt = s.Assign(self.fn.unspill(stmt.target), stmt.op, self.fn.unspill(stmt.value), stmt.line)
+            self.check(
+                s.BinOp(stmt.op, stmt.target, stmt.value) if stmt.op or isinstance(stmt.target, s.Index) else stmt.value
+            )
+            target = self.fn.unspill(self.indexed(stmt.target))
+            assert isinstance(target, (s.Name, s.Mem))
+            stmt = s.Assign(target, stmt.op, self.fn.unspill(self.indexed(stmt.value)), stmt.line)
             value: s.Expr = s.BinOp(stmt.op, stmt.target, stmt.value) if stmt.op else stmt.value
             if isinstance(stmt.target, s.Name):
                 dest = self.reg(stmt.target)
@@ -521,15 +683,16 @@ class Lowerer:
         return self.out
 
     def store(self, stmt: s.Assign, value: s.Expr) -> None:
+        assert not isinstance(stmt.target, s.Index)  # replaced by its memory operand in assign()
         mem = self.operand(stmt.target)
         assert isinstance(mem, MemOp)
         if self.type.cls is RegClass.VEC:
             if isinstance(value, s.Name):
-                self.emit(f"vmovu{self.suffix}", mem, self.reg(value))
+                self.emit(self.mov_mem, mem, self.reg(value))
                 return
             tmp = self.temp()
             self.gen_vec(value, tmp)
-            self.emit(f"vmovu{self.suffix}", mem, tmp)
+            self.emit(self.mov_mem, mem, tmp)
             self.release(tmp)
             return
         rhs = stmt.value
