@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+import dataclasses
 from dataclasses import dataclass, field
 
-from cpu_lang import isa
+from cpu_lang import exprs, isa
 from cpu_lang import syntax as s
 from cpu_lang.ir import (
     BranchInfo,
@@ -57,6 +58,9 @@ class _Fn:
     labels: set[str] = field(default_factory=set)  # labels defined (source names)
     jumps: list[tuple[str, int]] = field(default_factory=list)  # labels used, with the line
     pushed: set[str] = field(default_factory=set)  # registers saved with push
+    types: dict[str, exprs.Type] = field(default_factory=dict)  # variable -> type
+    alloc: exprs.Allocation = field(default_factory=lambda: exprs.Allocation({}, set(), []))
+    live_temps: set[str] = field(default_factory=set)  # canonical registers of temporaries in use
 
     def label(self, name: str) -> str:
         return f".L{self.name}_{name}"
@@ -89,6 +93,61 @@ class _Fn:
             return
         self.names[name] = info.name
         self.owner[info.canonical] = name
+
+    def declare(self, name: str, kind: str, pin: str | None, line: int) -> None:
+        """`var name: kind [in pin]` or a parameter: kind is a type or a register."""
+        t = exprs.TYPES.get(kind)
+        if t is None:
+            info = reg_info(kind)
+            if info is None:
+                self.error(line, f"'{kind}' n'est ni un type ({', '.join(exprs.TYPES)}) ni un registre x86-64")
+                return
+            if pin is not None:
+                self.error(line, f"'{name}': `in {pin}` suit un type, pas un registre ({kind})")
+                return
+            self.bind(name, kind, line)
+            if name in self.names:
+                self.types[name] = exprs.register_type(info)
+            return
+        reg = pin if pin is not None else self.alloc.registers.get(name)
+        if reg is None:
+            return  # allocation failed, already reported
+        info = reg_info(reg)
+        if info is not None and (info.cls is not t.cls or info.bits != t.bits):
+            self.error(line, f"'{name}': {reg} ne convient pas au type {t.name} ({t.bits} bits)")
+            return
+        self.bind(name, reg, line)
+        if name in self.names:
+            self.types[name] = t
+
+    def var_type(self, name: str, line: int) -> exprs.Type | None:
+        if name in self.types:
+            return self.types[name]
+        reg = self.resolve_reg(name, line)
+        info = reg_info(reg) if reg is not None else None
+        return exprs.register_type(info) if info is not None else None
+
+    def temp(self, cls: RegClass, bits: int) -> str | None:
+        """A register for an intermediate result: free in the whole function."""
+        pool = exprs.POOL_GPR if cls is RegClass.GPR else [f"zmm{k}" for k in range(exprs.POOL_VEC)]
+        busy = self.alloc.reserved | set(self.owner) | self.live_temps
+        free = next((c for c in pool if c not in busy), None)
+        if free is None:
+            return None
+        self.live_temps.add(free)
+        return exprs.sized(free, cls, bits)
+
+    def release(self, reg: str) -> None:
+        info = reg_info(reg)
+        if info is not None:
+            self.live_temps.discard(info.canonical)
+
+    def typed_cond(self, c: s.Cond) -> s.Cond:
+        """A comparison involving an i64 variable is signed."""
+        signs = {t.signed for o in (c.lhs, c.rhs) if isinstance(o, s.Name) and (t := self.types.get(o.ident))}
+        if True in signs and False in signs:
+            self.warn(c.line, f"comparaison entre entiers signé et non signé ({c}): signée")
+        return dataclasses.replace(c, signed=True) if True in signs else c
 
     def resolve_reg(self, name: str, line: int) -> str | None:
         reg = self.names.get(name, name)
@@ -231,8 +290,12 @@ def _lower_block(fn: _Fn, stmts: tuple[s.Stmt, ...]) -> list[IrNode]:
     out: list[IrNode] = []
     for stmt in stmts:
         match stmt:
-            case s.VarDecl(name, reg, line):
-                fn.bind(name, reg, line)
+            case s.VarDecl(name, kind, line, pin, init):
+                fn.declare(name, kind, pin, line)
+                if init is not None and name in fn.names:
+                    out.extend(exprs.lower_assign(fn, s.Assign(s.Name(name), "", init, line)))
+            case s.Assign():
+                out.extend(exprs.lower_assign(fn, stmt))
             case s.Instr():
                 if (ir := _lower_instr(fn, stmt)) is not None:
                     out.append(ir)
@@ -253,7 +316,7 @@ def _lower_if(fn: _Fn, stmt: s.If) -> list[IrNode]:
     k = fn.if_count
     fn.if_count += 1
     else_label, end_label = f".L{fn.name}_else{k}", f".L{fn.name}_endif{k}"
-    c = stmt.cond
+    c = fn.typed_cond(stmt.cond)
     out: list[IrNode] = []
     if (cmp := _lower_instr(fn, s.Instr("cmp", (c.lhs, c.rhs), c.line))) is not None:
         out.append(cmp)
@@ -279,7 +342,7 @@ def _lower_loop(fn: _Fn, loop: s.Loop) -> IrLoop:
         if e.metric not in METRICS:
             fn.error(e.line, f"métrique inconnue '{e.metric}' (connues: {', '.join(sorted(METRICS))})")
     body = _lower_block(fn, loop.body)
-    c = loop.cond
+    c = fn.typed_cond(loop.cond)
     cmp_src = s.Instr("cmp", (c.lhs, c.rhs), c.line)
     if (cmp := _lower_instr(fn, cmp_src)) is not None:
         body.append(cmp)
@@ -306,18 +369,24 @@ def analyze(module: s.Module, *, avx512: bool = False) -> tuple[Program, list[Di
     functions: list[IrFunction] = []
     names = frozenset(f.name for f in module.functions)
     for f in module.functions:
-        fn = _Fn(f.name, avx512, diags, functions=names)
+        fn = _Fn(f.name, avx512, diags, functions=names, alloc=exprs.allocate(f))
+        for line, msg in fn.alloc.errors:
+            fn.error(line, msg)
+        if fn.alloc.registers and any(isinstance(st, s.Instr) and st.mnemonic == "call" for st in exprs.walk(f.body)):
+            fn.warn(
+                f.line, "variables placées par l'allocateur dans des registres caller-saved: un call peut les écraser"
+            )
         fn.defined.add("rsp")
         for p in f.params:
-            fn.bind(p.name, p.reg, p.line)
-            if (info := reg_info(p.reg)) is not None:
+            fn.declare(p.name, p.kind, p.pin, p.line)
+            if (reg := fn.names.get(p.name)) is not None and (info := reg_info(reg)) is not None:
                 fn.defined.add(info.canonical)
         body = _lower_block(fn, f.body)
         _check_vzeroupper(fn, body)
         for label, line in fn.jumps:
             if label not in fn.labels:
                 fn.error(line, f"label inconnu '{label}' dans {f.name}")
-        params = {p.name: p.reg for p in f.params}
+        params = {p.name: fn.names[p.name] for p in f.params if p.name in fn.names}
         for name, _ in (*f.data, *f.contents):
             if name not in params:
                 fn.error(f.line, f"@data: '{name}' n'est pas un paramètre de {f.name}")
@@ -326,6 +395,9 @@ def analyze(module: s.Module, *, avx512: bool = False) -> tuple[Program, list[Di
                 fn.error(f.line, f"@data: contenu '{dist.kind}' inconnu ({', '.join(DISTRIBUTIONS)})")
             elif len(dist.args) != DISTRIBUTIONS[dist.kind]:
                 fn.error(f.line, f"@data: {dist.kind} attend {DISTRIBUTIONS[dist.kind]} argument(s)")
-        functions.append(IrFunction(f.name, body, f.line, dict(fn.names), params, dict(f.data), dict(f.contents)))
+        allocated = {v: r for v, r in fn.alloc.registers.items() if fn.names.get(v) == r}
+        functions.append(
+            IrFunction(f.name, body, f.line, dict(fn.names), params, dict(f.data), dict(f.contents), allocated)
+        )
     diags.sort(key=lambda d: d.line)
     return Program(functions), diags

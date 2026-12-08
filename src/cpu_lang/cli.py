@@ -58,6 +58,9 @@ def check(file: FileArg, uarch: UarchOpt = None) -> None:
     program, _ = _load(file, uarch)
     loops = sum(len(f.loops()) for f in program.functions)
     console.print(f"[green]✔[/] {file}: {len(program.functions)} fonction(s), {loops} boucle(s)")
+    for f in program.functions:
+        if f.allocated:
+            console.print(f"  {f.name}: " + ", ".join(f"{v} → {r}" for v, r in f.allocated.items()), style="dim")
 
 
 @app.command()

@@ -1,0 +1,466 @@
+"""High-level layer: types, register allocation and expression lowering.
+
+Everything here follows fixed rules, so that the generated instructions are predictable
+and can be shown next to the source line that produced them:
+
+- allocation: parameters with a type take the System V registers in order; variables
+  with a type take, in order of declaration, the first free caller-saved register
+  (rax, rcx, rdx, rsi, rdi, r8-r11, or xmm/ymm 0-15) that the function does not name
+  anywhere. No spill: running out of registers is an error.
+- `x = a op b`: `mov x, a ; op x, b` (two-operand x86 form); `x = 0` gives `xor`.
+  A subexpression that is not a variable, a constant or a memory operand goes to a
+  temporary register. Vectors use the three-operand AVX forms.
+- `c + a * b` on vectors is one fused multiply-add (vfmadd231): one rounding instead of two.
+"""
+
+from __future__ import annotations
+
+import dataclasses
+from collections.abc import Iterator
+from dataclasses import dataclass
+from typing import TYPE_CHECKING
+
+from cpu_lang import syntax as s
+from cpu_lang.ir import ImmOp, IrInstr, IrOperand, MemOp, RegOp
+from cpu_lang.registers import REGISTERS, RegClass, RegInfo, reg_info
+
+if TYPE_CHECKING:
+    from cpu_lang.sema import _Fn
+
+
+@dataclass(frozen=True)
+class Type:
+    name: str
+    cls: RegClass
+    bits: int
+    elem: str | None = None  # "f32" / "f64" for vectors; None: a vector register without element type
+    signed: bool = False
+
+
+TYPES = {
+    t.name: t
+    for t in (
+        Type("u64", RegClass.GPR, 64),
+        Type("i64", RegClass.GPR, 64, signed=True),
+        Type("ptr", RegClass.GPR, 64),
+        Type("f32x4", RegClass.VEC, 128, "f32"),
+        Type("f32x8", RegClass.VEC, 256, "f32"),
+        Type("f64x2", RegClass.VEC, 128, "f64"),
+        Type("f64x4", RegClass.VEC, 256, "f64"),
+    )
+}
+
+ABI_GPR = ("rdi", "rsi", "rdx", "rcx", "r8", "r9")  # System V integer arguments
+ABI_VEC = 8  # xmm0-7 / ymm0-7
+POOL_GPR = ("rax", "rcx", "rdx", "rsi", "rdi", "r8", "r9", "r10", "r11")  # caller-saved
+POOL_VEC = 16
+
+
+def register_type(info: RegInfo) -> Type:
+    """Type of a variable declared with a register (`var i: rax`)."""
+    if info.cls is RegClass.GPR:
+        return TYPES["u64"] if info.bits == 64 else Type(f"r{info.bits}", RegClass.GPR, info.bits)
+    return Type(f"v{info.bits}", RegClass.VEC, info.bits)
+
+
+def sized(canonical: str, cls: RegClass, bits: int) -> str:
+    """Name of the `bits`-wide view of a register (rax, 32 -> eax; zmm3, 256 -> ymm3)."""
+    return next(
+        name
+        for name, info in REGISTERS.items()
+        if info.canonical == canonical and info.cls is cls and info.bits == bits and name not in _HIGH_BYTES
+    )
+
+
+_HIGH_BYTES = frozenset({"ah", "bh", "ch", "dh"})
+
+
+def _pool(t: Type) -> list[str]:
+    if t.cls is RegClass.GPR:
+        return list(POOL_GPR)
+    return [f"zmm{k}" for k in range(POOL_VEC)]
+
+
+# --- allocation ------------------------------------------------------------------------
+
+
+def walk(stmts: tuple[s.Stmt, ...]) -> Iterator[s.Stmt]:
+    for st in stmts:
+        yield st
+        if isinstance(st, s.Loop):
+            yield from walk(st.body)
+        elif isinstance(st, s.If):
+            yield from walk(st.then)
+            yield from walk(st.orelse)
+
+
+def _names(e: s.Expr | s.Operand | None) -> Iterator[str]:
+    match e:
+        case s.Name(ident):
+            yield ident
+        case s.Mem(terms):
+            yield from (t.name for t in terms if t.name is not None)
+        case s.BinOp(_, lhs, rhs):
+            yield from _names(lhs)
+            yield from _names(rhs)
+
+
+def named_registers(f: s.Function, variables: set[str]) -> set[str]:
+    """Canonical registers the function names directly (not through a variable)."""
+    found: set[str] = set()
+
+    def add(name: str | None) -> None:
+        if name is not None and name not in variables and (info := reg_info(name)) is not None:
+            found.add(info.canonical)
+
+    for p in f.params:
+        add(p.kind)
+        add(p.pin)
+    for st in walk(f.body):
+        match st:
+            case s.VarDecl():
+                add(st.kind)
+                add(st.pin)
+                for n in _names(st.init):
+                    add(n)
+            case s.Instr():
+                for o in st.operands:
+                    for n in _names(o):
+                        add(n)
+            case s.Assign():
+                for n in (*_names(st.target), *_names(st.value)):
+                    add(n)
+            case s.Loop(cond=c) | s.If(cond=c):
+                for n in (*_names(c.lhs), *_names(c.rhs)):
+                    add(n)
+    return found
+
+
+@dataclass
+class Allocation:
+    registers: dict[str, str]  # variable or parameter -> register (only those with a type and no `in`)
+    reserved: set[str]  # canonical registers of all variables and the registers named in the code
+    errors: list[tuple[int, str]]
+
+
+def allocate(f: s.Function) -> Allocation:
+    decls = [st for st in walk(f.body) if isinstance(st, s.VarDecl)]
+    variables = {p.name for p in f.params} | {d.name for d in decls}
+    reserved = named_registers(f, variables)
+    out = Allocation({}, reserved, [])
+    gpr_args, vec_args = 0, 0
+    for p in f.params:  # System V: the n-th integer argument is in ABI_GPR[n] whatever the declaration style
+        t = TYPES.get(p.kind)
+        cls = t.cls if t is not None else (info.cls if (info := reg_info(p.kind)) is not None else RegClass.GPR)
+        if cls is RegClass.GPR:
+            abi = ABI_GPR[gpr_args] if gpr_args < len(ABI_GPR) else None
+            gpr_args += 1
+        else:
+            abi = (
+                sized(f"zmm{vec_args}", RegClass.VEC, t.bits if t is not None else 256) if vec_args < ABI_VEC else None
+            )
+            vec_args += 1
+        if t is None or p.pin is not None:
+            continue
+        if abi is None:
+            out.errors.append((p.line, f"'{p.name}': plus de registre d'argument System V (passage par la pile)"))
+            continue
+        out.registers[p.name] = abi
+        reserved.add(reg_info(abi).canonical)  # type: ignore[union-attr]
+    for d in decls:
+        t = TYPES.get(d.kind)
+        if t is None or d.pin is not None:
+            continue
+        free = next((c for c in _pool(t) if c not in reserved), None)
+        if free is None:
+            kind = "entier" if t.cls is RegClass.GPR else "vecteur"
+            out.errors.append((d.line, f"plus de registre {kind} libre pour '{d.name}' (pas de spill)"))
+            continue
+        reserved.add(free)
+        out.registers[d.name] = sized(free, t.cls, t.bits)
+    return out
+
+
+# --- expressions -----------------------------------------------------------------------
+
+INT_OPS = {"+": "add", "-": "sub", "*": "imul", "&": "and", "|": "or", "^": "xor", "<<": "shl"}
+VEC_OPS = {"+": "vadd", "-": "vsub", "*": "vmul"}
+VEC_BITWISE = {"&": "vandps", "|": "vorps", "^": "vxorps"}
+
+
+def _leaves(e: s.Expr) -> Iterator[str]:
+    """Variables used as values (not as addresses)."""
+    match e:
+        case s.Name(ident):
+            yield ident
+        case s.BinOp(_, lhs, rhs):
+            yield from _leaves(lhs)
+            yield from _leaves(rhs)
+
+
+class _LoweringError(Exception):
+    pass
+
+
+def _fits32(v: int) -> bool:
+    return -(1 << 31) <= v < (1 << 31)
+
+
+class Lowerer:
+    """Lowers one assignment to instructions, all tagged with the source statement."""
+
+    def __init__(self, fn: _Fn, stmt: s.Assign) -> None:
+        self.fn, self.line, self.origin = fn, stmt.line, str(stmt)
+        self.out: list[IrInstr] = []
+        self.type = TYPES["u64"]
+
+    def fail(self, msg: str) -> _LoweringError:
+        self.fn.error(self.line, msg)
+        return _LoweringError()
+
+    # --- helpers -----------------------------------------------------------------------
+    def operand(self, e: s.Operand) -> IrOperand:
+        op = self.fn.resolve(e, self.line)
+        if op is None:
+            raise _LoweringError
+        return op
+
+    def reg(self, e: s.Name) -> RegOp:
+        op = self.operand(e)
+        assert isinstance(op, RegOp)
+        return op
+
+    def reads(self, e: s.Expr) -> set[str]:
+        out: set[str] = set()
+        for n in _names(e):
+            if (info := reg_info(self.fn.names.get(n, n))) is not None:
+                out.add(info.canonical)
+        return out
+
+    def text(self, op: IrOperand) -> str:
+        def name(reg: str) -> str:
+            info = reg_info(reg)
+            var = self.fn.owner.get(info.canonical) if info is not None else None
+            return var if var is not None else reg  # also for a narrower view (xor i, i on eax)
+
+        match op:
+            case RegOp(r):
+                return name(r)
+            case ImmOp(v):
+                return str(v)
+            case MemOp():
+                parts = [name(op.base)] if op.base else []
+                if op.index:
+                    parts.append(name(op.index) if op.scale == 1 else f"{name(op.index)}*{op.scale}")
+                body = " + ".join(parts)
+                if op.disp or not parts:
+                    body = f"{body} {'-' if op.disp < 0 else '+'} {abs(op.disp)}" if parts else str(op.disp)
+                return f"{op.size + ' ' if op.size else ''}[{body}]"
+        return str(op)
+
+    def emit(self, mnemonic: str, *ops: IrOperand) -> None:
+        text = f"{mnemonic} {', '.join(self.text(o) for o in ops)}".rstrip()
+        ir = IrInstr(mnemonic, ops, self.line, text, origin=self.origin)
+        self.fn.track(ir)
+        self.out.append(ir)
+
+    def temp(self) -> RegOp:
+        reg = self.fn.temp(self.type.cls, self.type.bits)
+        if reg is None:
+            raise self.fail(f"'{self.origin}': plus de registre libre pour un résultat intermédiaire")
+        return RegOp(reg)
+
+    def release(self, r: RegOp) -> None:
+        self.fn.release(r.name)
+
+    # --- types ---------------------------------------------------------------------------
+    def check(self, e: s.Expr) -> None:
+        t = self.type
+        match e:
+            case s.Name(ident):
+                other = self.fn.var_type(ident, self.line)
+                if other is None:
+                    raise _LoweringError
+                if other.cls is not t.cls or other.bits != t.bits or (t.elem and other.elem and other.elem != t.elem):
+                    raise self.fail(f"types incompatibles: '{ident}' est {other.name}, l'expression est {t.name}")
+            case s.Imm(v) if t.cls is RegClass.VEC and v != 0:
+                raise self.fail("vecteur: seule la constante 0 est possible (pas de diffusion implicite)")
+            case s.BinOp(op, lhs, rhs):
+                if t.cls is RegClass.VEC and t.elem is None:
+                    raise self.fail(f"type d'élément inconnu pour {t.name}: déclare par ex. `var x: f32x8 in ymm0`")
+                if t.cls is RegClass.VEC and op in ("<<", ">>"):
+                    raise self.fail("décalage de vecteur non pris en charge")
+                if op in ("<<", ">>") and not isinstance(rhs, s.Imm):
+                    raise self.fail("décalage: le nombre de bits doit être une constante (une variable exigerait cl)")
+                self.check(lhs)
+                self.check(rhs)
+
+    # --- integers --------------------------------------------------------------------------
+    def gen_int(self, e: s.Expr, t: RegOp) -> None:
+        match e:
+            case s.BinOp():
+                self.int_binop(e, t)
+            case s.Imm(0):
+                low = RegOp(sized(t.info.canonical, RegClass.GPR, 32))
+                self.emit("xor", low, low)  # zero idiom: no dependency, no execution port
+            case s.Name() if self.reg(e).info.canonical == t.info.canonical:
+                pass
+            case _:
+                self.emit("mov", t, self.operand(e))
+
+    def int_simple(self, e: s.Expr) -> bool:
+        return isinstance(e, (s.Name, s.Mem)) or (isinstance(e, s.Imm) and _fits32(e.value))
+
+    def int_binop(self, e: s.BinOp, t: RegOp) -> None:
+        lhs, rhs = e.lhs, e.rhs
+        tc = t.info.canonical
+        if tc in self.reads(rhs):
+            if e.op in s.COMMUTATIVE and tc not in self.reads(lhs):
+                lhs, rhs = rhs, lhs
+            else:  # the destination is read on the right: compute aside, then copy
+                tmp = self.temp()
+                self.int_binop(e, tmp)
+                self.emit("mov", t, tmp)
+                self.release(tmp)
+                return
+        self.gen_int(lhs, t)
+        if e.op in ("<<", ">>"):
+            assert isinstance(rhs, s.Imm)
+            mnemonic = "shl" if e.op == "<<" else ("sar" if self.type.signed else "shr")
+            self.emit(mnemonic, t, ImmOp(rhs.value & 63))
+            return
+        if self.int_simple(rhs):
+            self.emit(INT_OPS[e.op], t, self.operand(rhs))  # type: ignore[arg-type]
+            return
+        tmp = self.temp()
+        self.gen_int(rhs, tmp)
+        self.emit(INT_OPS[e.op], t, tmp)
+        self.release(tmp)
+
+    # --- vectors ---------------------------------------------------------------------------
+    @property
+    def suffix(self) -> str:
+        return "pd" if self.type.elem == "f64" else "ps"
+
+    def gen_vec(self, e: s.Expr, t: RegOp) -> None:
+        match e:
+            case s.BinOp():
+                self.vec_binop(e, t)
+            case s.Imm():
+                self.emit("vxorps", t, t, t)  # zero idiom
+            case s.Name() if self.reg(e).info.canonical == t.info.canonical:
+                pass
+            case s.Name():
+                self.emit(f"vmova{self.suffix}", t, self.reg(e))
+            case s.Mem():
+                self.emit(f"vmovu{self.suffix}", t, self.operand(e))
+
+    def vec_source(self, e: s.Expr, *, memory: bool, temps: list[RegOp]) -> IrOperand:
+        """A register (or, as the last operand, a memory location) holding e."""
+        if isinstance(e, s.Name):
+            return self.reg(e)
+        if memory and isinstance(e, s.Mem):
+            return self.operand(e)
+        tmp = self.temp()
+        temps.append(tmp)
+        self.gen_vec(e, tmp)
+        return tmp
+
+    def vec_binop(self, e: s.BinOp, t: RegOp) -> None:
+        tc = t.info.canonical
+        for prod, add in ((e.rhs, e.lhs), (e.lhs, e.rhs)):
+            if e.op == "+" and isinstance(prod, s.BinOp) and prod.op == "*":
+                self.fma(prod, add, t)
+                return
+        lhs, rhs = e.lhs, e.rhs
+        if e.op in s.COMMUTATIVE and not isinstance(lhs, s.Name) and isinstance(rhs, s.Name):
+            lhs, rhs = rhs, lhs  # keep the memory operand last: it folds into the instruction
+        temps: list[RegOp] = []
+        if isinstance(lhs, s.Name):
+            a: IrOperand = self.reg(lhs)
+        elif tc not in self.reads(rhs):
+            self.gen_vec(lhs, t)
+            a = t
+        else:
+            a = self.vec_source(lhs, memory=False, temps=temps)
+        b = self.vec_source(rhs, memory=True, temps=temps)
+        mnemonic = VEC_BITWISE.get(e.op) or VEC_OPS[e.op] + self.suffix
+        self.emit(mnemonic, t, a, b)
+        for tmp in temps:
+            self.release(tmp)
+
+    def fma(self, prod: s.BinOp, add: s.Expr, t: RegOp) -> None:
+        tc = t.info.canonical
+        a_e, b_e = prod.lhs, prod.rhs
+        if isinstance(a_e, s.Mem) and not isinstance(b_e, s.Mem):
+            a_e, b_e = b_e, a_e
+        add_is_dest = isinstance(add, s.Name) and self.reg(add).info.canonical == tc
+        if not add_is_dest and tc in self.reads(a_e) | self.reads(b_e):
+            tmp = self.temp()  # the destination is a factor: compute aside, then copy
+            self.fma(prod, add, tmp)
+            self.emit(f"vmova{self.suffix}", t, tmp)
+            self.release(tmp)
+            return
+        temps: list[RegOp] = []
+        a = self.vec_source(a_e, memory=False, temps=temps)
+        b = self.vec_source(b_e, memory=True, temps=temps)
+        if not add_is_dest:
+            self.gen_vec(add, t)
+        self.emit(f"vfmadd231{self.suffix}", t, a, b)
+        for tmp in temps:
+            self.release(tmp)
+
+    # --- statements ------------------------------------------------------------------------
+    def assign(self, stmt: s.Assign) -> list[IrInstr]:
+        value: s.Expr = s.BinOp(stmt.op, stmt.target, stmt.value) if stmt.op else stmt.value
+        try:
+            if isinstance(stmt.target, s.Name):
+                t = self.fn.var_type(stmt.target.ident, self.line)
+                if t is None:
+                    raise _LoweringError
+                self.type = t
+                self.check(value)
+                dest = self.reg(stmt.target)
+                (self.gen_int if t.cls is RegClass.GPR else self.gen_vec)(value, dest)
+            else:
+                self.store(stmt, value)
+        except _LoweringError:
+            return []
+        return self.out
+
+    def store(self, stmt: s.Assign, value: s.Expr) -> None:
+        mem = self.operand(stmt.target)
+        assert isinstance(mem, MemOp)
+        typed = [t for n in _leaves(stmt.value) if (t := self._known_type(n)) is not None]
+        self.type = typed[0] if typed else TYPES["u64"]
+        self.check(value)
+        if self.type.cls is RegClass.VEC:
+            if isinstance(value, s.Name):
+                self.emit(f"vmovu{self.suffix}", mem, self.reg(value))
+                return
+            tmp = self.temp()
+            self.gen_vec(value, tmp)
+            self.emit(f"vmovu{self.suffix}", mem, tmp)
+            self.release(tmp)
+            return
+        rhs = stmt.value
+        qword = dataclasses.replace(mem, size=mem.size or "qword")
+        direct = isinstance(rhs, s.Name) or (isinstance(rhs, s.Imm) and _fits32(rhs.value))
+        if direct and stmt.op in ("", "+", "-", "&", "|", "^"):
+            target = qword if isinstance(rhs, s.Imm) else mem
+            self.emit(INT_OPS[stmt.op] if stmt.op else "mov", target, self.operand(rhs))  # type: ignore[arg-type]
+            return
+        tmp = self.temp()
+        self.gen_int(value, tmp)
+        self.emit("mov", mem, tmp)
+        self.release(tmp)
+
+    def _known_type(self, name: str) -> Type | None:
+        if name in self.fn.types:
+            return self.fn.types[name]
+        info = reg_info(name)
+        return register_type(info) if info is not None and info.cls is RegClass.VEC else None
+
+
+def lower_assign(fn: _Fn, stmt: s.Assign) -> list[IrInstr]:
+    return Lowerer(fn, stmt).assign(stmt)

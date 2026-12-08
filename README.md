@@ -74,6 +74,8 @@ les contrats de performance peuvent donc tourner en CI.
 | cible | `target x86_64 uarch golden_cove` |
 | fonction | `fn nom(a: rdi, n: rsi) { ... }` : paramètres liés aux registres (ABI System V) |
 | variable | `var acc: ymm0` : un nom = un registre physique, vérifié sans alias |
+| variable typée | `var acc: f32x8 = 0` (registre choisi par l'allocateur), `var i: i64 in rcx` (type + registre) ; paramètres `fn f(p: ptr, n: i64)` |
+| expression | `acc += x * [b + i*4]`, `h = (h ^ k) * 31 + (k >> 7)`, `[p + 8] += 1` ; voir « Couche haut niveau » |
 | instruction | mnémonique x86 Intel, opérandes = variables, registres, immédiats, `[base + index*k + disp]` |
 | boucle | `do { ... } while (i < n)` → `cmp` + `jcc` (non signé : `jb`) ; `while (signed i < n)` → `jl` |
 | contrat | `@expect(cycles_per_iter <= 1.5)`, `uops_per_iter`, `l1_misses_per_iter`, `mispredicts_per_iter` |
@@ -86,6 +88,41 @@ les contrats de performance peuvent donc tourner en CI.
 Vérifications : registres inconnus ou partagés, AVX-512 absent de la cible,
 lecture avant écriture, registres callee-saved modifiés, `vzeroupper` manquant,
 arité des instructions.
+
+### Couche haut niveau : types, allocation, expressions
+
+Le langage bas niveau reste le socle : chaque expression se traduit en instructions par
+des **règles fixes** (pas d'optimiseur), et le résultat est montré à côté de la source.
+`examples/expr.cl` réécrit `sum` et `dot_4acc` ainsi, et obtient les mêmes cycles.
+
+```
+fn dot(a: ptr, b: ptr, n: u64) {        // a → rdi, b → rsi, n → rdx (ABI System V)
+    var i: u64 = 0                      // i → rax : xor eax, eax
+    var acc0: f32x8 = 0                 // acc0 → ymm0 : vxorps
+    var x: f32x8
+    do {
+        x = [a + i*4]                   // vmovups x, [a + i*4]
+        acc0 += x * [b + i*4]           // vfmadd231ps acc0, x, [b + i*4]
+        ...
+```
+
+- **Types** : `u64`, `i64`, `ptr` (entiers 64 bits) ; `f32x4`, `f32x8`, `f64x2`, `f64x4`.
+  Une comparaison avec un `i64` est signée (`jl`) ; `>>` sur un `i64` est `sar`.
+- **Allocation** : les paramètres typés prennent les registres System V dans l'ordre ; les
+  variables typées prennent, dans l'ordre de déclaration, le premier registre caller-saved
+  (rax, rcx, rdx, rsi, rdi, r8-r11, puis xmm/ymm 0-15) que la fonction ne nomme nulle part.
+  Pas de spill : manquer de registres est une erreur. `check` et le rapport affichent
+  l'allocation (`acc0 → ymm0`).
+- **Entiers** : `x = a op b` donne `mov x, a ; op x, b` (forme x86 à deux opérandes) ;
+  `x = 0` donne `xor` (idiome de mise à zéro) ; une sous-expression qui n'est ni variable, ni
+  constante 32 bits, ni accès mémoire passe par un registre temporaire ; si `x` est lu à droite
+  d'une opération non commutative, le calcul se fait à part puis est copié.
+  `[m] += 1` reste une instruction lecture-modification-écriture. Les décalages prennent une constante.
+- **Vecteurs** : formes AVX à trois opérandes, l'accès mémoire en dernier opérande ;
+  `c + a * b` devient **un FMA** (`vfmadd231`, un seul arrondi au lieu de deux) ; seule la
+  constante `0` existe (pas de diffusion implicite).
+- **Visibilité** : `cpu-lang asm` écrit l'expression en commentaire au-dessus de ses
+  instructions ; la table des ports du rapport l'affiche en vert au-dessus d'elles.
 
 ## Le simulateur
 
@@ -315,6 +352,7 @@ src/cpu_lang/
                  icache.py                        # empreinte du code, L1i, uop cache, BTB
   mca.py                                   # comparaison avec llvm-mca
   bench.py       harness.c                 # mesure PMU sur le CPU réel
+  exprs.py                                 # types, allocation, traduction des expressions
   report.py      cli.py                    # rendu terminal (Rich), CLI (Typer)
   tui.py                                   # vue interactive (Textual)
 ```
@@ -338,3 +376,6 @@ src/cpu_lang/
 - [x] Cache d'instructions : L1i, capacité de l'uop cache (choix automatique), BTB, premier passage
 - [ ] iTLB, géométrie de l'uop cache, L1i partageant le L2 avec les données
 - [x] Vue interactive (Textual) : `cpu-lang tui`
+- [x] Couche haut niveau 1 : types, allocation visible, expressions
+- [ ] Couche haut niveau 2 : `comptime for` (déroulage généré), puis `schedule` (calcul séparé de sa planification)
+- [ ] Spill visible quand les registres manquent

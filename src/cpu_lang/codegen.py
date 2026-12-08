@@ -42,17 +42,26 @@ type Marker = Callable[[IrInstr], str | None]
 
 
 def _emit(nodes: list[IrNode], out: list[str], mark: Marker | None = None) -> None:
-    for n in nodes:
-        if isinstance(n, IrLoop):
-            out.append(f"    .p2align {LOOP_ALIGN_LOG2}")
-            out.append(f"{n.label}:")
-            _emit(n.body, out, mark)
-        elif isinstance(n, IrLabel):
-            out.append(f"{n.name}:")
-        else:
-            if mark is not None and (name := mark(n)) is not None:
-                out.append(f"{name}:")
-            out.append(f"    {instr_text(n):<44} # {n.line}: {n.source}")
+    previous: list[IrInstr | None] = [None]
+
+    def walk(nodes: list[IrNode]) -> None:
+        for n in nodes:
+            if isinstance(n, IrLoop):
+                out.append(f"    .p2align {LOOP_ALIGN_LOG2}")
+                out.append(f"{n.label}:")
+                walk(n.body)
+            elif isinstance(n, IrLabel):
+                out.append(f"{n.name}:")
+            else:
+                prev = previous[0]
+                if n.origin is not None and (prev is None or (prev.origin, prev.line) != (n.origin, n.line)):
+                    out.append(f"    # {n.line}: {n.origin}")  # the expression, above its instructions
+                previous[0] = n
+                if mark is not None and (name := mark(n)) is not None:
+                    out.append(f"{name}:")
+                out.append(f"    {instr_text(n):<44} # {n.line}: {n.source}")
+
+    walk(nodes)
 
 
 LOOP_ALIGN_LOG2 = 4  # loops start on a 16-byte boundary

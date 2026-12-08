@@ -10,7 +10,7 @@ data_item: NAME "=" INT                                -> data_value
          | NAME "=" NAME "(" [dist_arg ("," dist_arg)*] ")" -> data_dist
 ?dist_arg: INT -> pos_int
          | "-" INT -> neg_int
-param: NAME ":" NAME
+param: NAME ":" NAME ["in" NAME]      // a: rdi  |  n: i64 (ABI register)  |  n: i64 in rsi
 
 block: "{" _NL stmt* "}"
      | "{" inline_instr "}"      // one-line block: if (c) { add x, 1 }
@@ -18,12 +18,34 @@ inline_instr: NAME [operand ("," operand)*]
 
 ?stmt: var_decl
      | instr
+     | assign
      | branch_attr instr -> profiled_instr   // @branch(taken = 10%) before a free jcc
      | label
      | loop
      | if_stmt
 
-var_decl: "var" NAME ":" NAME _NL
+var_decl: "var" NAME ":" NAME ["in" NAME] ["=" expr] _NL   // var i: rax | var s: f32x8 [in ymm0] [= 0]
+
+// Expressions: lowered to instructions by fixed rules, shown next to the source.
+assign: lvalue "=" expr _NL           -> assign
+      | lvalue AUGOP expr _NL         -> aug_assign
+?lvalue: NAME -> name
+       | mem
+AUGOP: "+=" | "-=" | "*=" | "&=" | "|=" | "^=" | "<<=" | ">>="
+
+?expr: bor
+?bor: bxor | bor "|" bxor           -> binop_or
+?bxor: band | bxor "^" band         -> binop_xor
+?band: shift | band "&" shift       -> binop_and
+?shift: sum | shift SHIFTOP sum     -> binop_shift
+?sum: product | sum ADDOP product   -> binop_add
+?product: atom | product "*" atom   -> binop_mul
+?atom: NAME                         -> name
+     | INT                          -> imm
+     | "-" INT                      -> neg_imm
+     | mem
+     | "(" expr ")"
+SHIFTOP: "<<" | ">>"
 label: NAME ":" _NL                // target of a free jump: jne done / jmp again
 instr: NAME [operand ("," operand)*] _NL
 

@@ -48,6 +48,8 @@ def _summary(r: LoopReport) -> Table:
     if r.footprint is not None:
         t.add_row("code", _code_text(r))
     t.add_row("registres", f"{r.gpr_used}/16 gpr · {r.vec_used}/{r.uarch.vector_regs} vecteur")
+    if r.allocation:
+        t.add_row("allocation", ", ".join(f"{v} → {reg}" for v, reg in r.allocation.items()))
     measured = sum(1 for li in r.body if li.measured)
     style = "green" if measured == len(r.body) else "yellow"
     t.add_row(
@@ -140,7 +142,13 @@ def _ports_table(r: LoopReport) -> Table:
         style = "bold red" if v >= 0.95 else ("yellow" if v >= 0.5 else "")
         return Text(f"{v:.2f}", style=style)
 
+    origin: tuple[str | None, int] = (None, 0)
     for idx, li in enumerate(r.body):
+        first = li.instrs[0]
+        if first.origin is not None and (first.origin, first.line) != origin:
+            filler = [""] * ((1 if sizes else 0) + len(used) + 1)
+            t.add_row(str(li.line), Text(first.origin, style="italic green"), *filler)
+        origin = (first.origin, first.line)
         crit = idx in r.chain
         owner = r.owner(idx)
         text = Text(f"↳ {owner}: " if owner != r.function else "", style="cyan")

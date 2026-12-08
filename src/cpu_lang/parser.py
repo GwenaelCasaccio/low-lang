@@ -108,14 +108,48 @@ class _ToSyntax(Transformer[Token, s.Module]):
     def branch_string(self, meta: Meta, ch: list[Token]) -> tuple[str, str]:
         return str(ch[0]), str(ch[1])[1:-1]
 
-    def param(self, meta: Meta, ch: list[Token]) -> s.Param:
-        return s.Param(str(ch[0]), str(ch[1]), meta.line)
+    def param(self, meta: Meta, ch: list[Token | None]) -> s.Param:
+        name, kind, pin = ch
+        return s.Param(str(name), str(kind), meta.line, str(pin) if pin is not None else None)
 
     def block(self, meta: Meta, ch: list[s.Stmt]) -> tuple[s.Stmt, ...]:
         return tuple(ch)
 
-    def var_decl(self, meta: Meta, ch: list[Token]) -> s.VarDecl:
-        return s.VarDecl(str(ch[0]), str(ch[1]), meta.line)
+    def var_decl(self, meta: Meta, ch: list[Any]) -> s.VarDecl:
+        name, kind, pin, init = ch
+        return s.VarDecl(str(name), str(kind), meta.line, str(pin) if pin is not None else None, init)
+
+    def assign(self, meta: Meta, ch: list[Any]) -> s.Assign:
+        return s.Assign(ch[0], "", ch[1], meta.line)
+
+    def aug_assign(self, meta: Meta, ch: list[Any]) -> s.Assign:
+        target, op, value = ch
+        return s.Assign(target, str(op)[:-1], value, meta.line)
+
+    def _binop(self, ch: list[Any], op: str | None = None) -> s.BinOp:
+        if op is None:
+            lhs, tok, rhs = ch
+            return s.BinOp(str(tok), lhs, rhs)
+        lhs, rhs = ch
+        return s.BinOp(op, lhs, rhs)
+
+    def binop_or(self, meta: Meta, ch: list[Any]) -> s.BinOp:
+        return self._binop(ch, "|")
+
+    def binop_xor(self, meta: Meta, ch: list[Any]) -> s.BinOp:
+        return self._binop(ch, "^")
+
+    def binop_and(self, meta: Meta, ch: list[Any]) -> s.BinOp:
+        return self._binop(ch, "&")
+
+    def binop_shift(self, meta: Meta, ch: list[Any]) -> s.BinOp:
+        return self._binop(ch)
+
+    def binop_add(self, meta: Meta, ch: list[Any]) -> s.BinOp:
+        return self._binop(ch)
+
+    def binop_mul(self, meta: Meta, ch: list[Any]) -> s.BinOp:
+        return self._binop(ch, "*")
 
     def instr(self, meta: Meta, ch: list[Any]) -> s.Instr:
         mnemonic, *ops = ch

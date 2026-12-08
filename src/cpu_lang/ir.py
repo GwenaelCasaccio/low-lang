@@ -63,6 +63,7 @@ class IrInstr:
     line: int
     source: str  # as written by the user, with variable names
     branch: BranchInfo | None = None
+    origin: str | None = None  # the expression statement this instruction was generated from
 
 
 @dataclass(frozen=True)
@@ -121,6 +122,7 @@ class IrFunction:
     params: dict[str, str] = field(default_factory=dict)  # parameter -> register, in declaration order
     data: dict[str, int] = field(default_factory=dict)  # @data: parameter values for the simulation
     contents: dict[str, Distribution] = field(default_factory=dict)  # @data: buffer contents
+    allocated: dict[str, str] = field(default_factory=dict)  # variable -> register chosen by the allocator
 
     def loops(self) -> list[IrLoop]:
         found: list[IrLoop] = []

@@ -24,7 +24,7 @@ def test_parses_function_loop_and_expect() -> None:
     )
     assert m.uarch == "golden_cove"
     (f,) = m.functions
-    assert [p.reg for p in f.params] == ["rdi", "rsi"]
+    assert [p.kind for p in f.params] == ["rdi", "rsi"]
     loop = f.body[2]
     assert isinstance(loop, s.Loop)
     assert loop.expects[0].value == 1.5

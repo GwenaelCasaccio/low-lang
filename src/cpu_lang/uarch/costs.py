@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import json
 from dataclasses import dataclass
 from functools import cache
@@ -153,12 +154,18 @@ def match(ua: Uarch, instr: IrInstr) -> Variant | None:
 
 
 def _exec_latency(v: Variant, instr: IrInstr) -> tuple[int, bool]:
-    """Latency from register inputs to the outputs (memory and address paths excluded)."""
+    """Latency from register inputs to the outputs (memory and address paths excluded).
+
+    The register result counts first: uops.info often measures a longer path to the flags
+    (xor r64, r64: 1 cycle to the register, 2 to the flags), which would slow down every
+    chain through the register. The flags latency is used only without a register result (cmp)."""
     reg_idx = {idx for idx, op in zip(v.operand_idx, instr.operands, strict=True) if isinstance(op, RegOp)}
-    reg_idx |= set(v.flags_idx)
+    sources = reg_idx | set(v.flags_idx)
+    paths = [lat for lat in v.latency if "reg" in lat and lat["from"] in sources]
+    to_reg = [lat for lat in paths if lat["to"] in reg_idx]
     best, upper = 0, False
-    for lat in v.latency:
-        if "reg" in lat and lat["from"] in reg_idx and lat["reg"] > best:
+    for lat in to_reg or paths:
+        if lat["reg"] > best:
             best, upper = lat["reg"], "reg" in lat.get("upper_bound", [])
     return best, upper
 
@@ -239,6 +246,9 @@ def _inferred_cost(ua: Uarch, instr: IrInstr, v: Variant) -> Cost:
 
 
 def lookup(ua: Uarch, instr: IrInstr, shape: str) -> Cost | None:
+    ops = instr.operands
+    if instr.mnemonic == "imul" and len(ops) == 2 and isinstance(ops[1], ImmOp):
+        instr = dataclasses.replace(instr, operands=(ops[0], *ops))  # `imul r, imm` encodes `imul r, r, imm`
     v = match(ua, instr)
     if v is not None:
         return from_uops_info(ua, instr, v)

@@ -157,6 +157,7 @@ class LoopReport:
     delivery: float = 0.0  # front-end alone: cycles per iteration
     taken: list[float] = field(default_factory=list)  # taken executions per iteration of each body entry
     code: Code | None = None  # the loop and the functions it calls
+    allocation: dict[str, str] = field(default_factory=dict)  # variable -> register chosen by the allocator
     footprint: icache.CodeFootprint | None = None
     cold: icache.ColdPass | None = None  # first execution: code lines missed and front-end stall, once
     l1i_misses_per_iter: float = 0.0
@@ -387,6 +388,7 @@ def analyze_loop(
         fn.name, loop, ua, body, bounds, chain, sim, memory=prof, memory_error="; ".join(errors) or None,
         branches=stats, predictor=predictor_kind, weights=weights, layout=layout, layout_error=layout_error,
         source=source, delivery=delivery, taken=taken, code=code, footprint=foot, cold=cold,
+        allocation=dict(fn.allocated),
         l1i_misses_per_iter=fetch.misses / iterations if fetch is not None else 0.0,
     )  # fmt: skip
 

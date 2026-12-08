@@ -52,6 +52,43 @@ class Mem:
 
 type Operand = Name | Imm | Mem
 
+# Binary operators of expressions, loosest first (C precedence).
+PRECEDENCE = {"|": 1, "^": 2, "&": 3, "<<": 4, ">>": 4, "+": 5, "-": 5, "*": 6}
+COMMUTATIVE = frozenset({"+", "*", "&", "|", "^"})
+
+
+@dataclass(frozen=True)
+class BinOp:
+    op: str
+    lhs: Expr
+    rhs: Expr
+
+    def __str__(self) -> str:
+        def side(e: Expr, right: bool) -> str:
+            if isinstance(e, BinOp):
+                inner, outer = PRECEDENCE[e.op], PRECEDENCE[self.op]
+                if inner < outer or (right and inner == outer and self.op not in COMMUTATIVE):
+                    return f"({e})"
+            return str(e)
+
+        return f"{side(self.lhs, False)} {self.op} {side(self.rhs, True)}"
+
+
+type Expr = Operand | BinOp
+
+
+@dataclass(frozen=True)
+class Assign:
+    """`target = value` or `target op= value` (op is "" for a plain assignment)."""
+
+    target: Name | Mem
+    op: str
+    value: Expr
+    line: int
+
+    def __str__(self) -> str:
+        return f"{self.target} {self.op}= {self.value}"
+
 
 @dataclass(frozen=True)
 class Instr:
@@ -67,9 +104,14 @@ class Instr:
 
 @dataclass(frozen=True)
 class VarDecl:
+    """`var i: rax` (a register), `var s: f32x8` (a type: the register is chosen by the allocator),
+    `var s: f32x8 in ymm3` (a type and a register), optionally `= expr`."""
+
     name: str
-    reg: str
+    kind: str  # register or type name
     line: int
+    pin: str | None = None
+    init: Expr | None = None
 
 
 @dataclass(frozen=True)
@@ -140,14 +182,17 @@ class Distribution:
         return f"{self.kind}({', '.join(map(str, self.args))})"
 
 
-type Stmt = VarDecl | Instr | Label | Loop | If
+type Stmt = VarDecl | Instr | Assign | Label | Loop | If
 
 
 @dataclass(frozen=True)
 class Param:
+    """`p: rdi` (a register) or `p: ptr` / `n: i64` (a type: the System V ABI picks the register)."""
+
     name: str
-    reg: str
+    kind: str
     line: int
+    pin: str | None = None
 
 
 @dataclass(frozen=True)
