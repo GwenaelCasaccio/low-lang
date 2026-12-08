@@ -157,6 +157,8 @@ def _block(
         match st:
             case s.Reduction():
                 out.extend(block(reduction(st, env, decls), env))
+            case s.ForEach():
+                out.extend(block(elementwise(st, env, decls), env))
             case s.ComptimeLet(name, value, line):
                 if name in env:
                     raise ComptimeError(f"constante comptime '{name}' déjà définie", line)
@@ -221,15 +223,66 @@ def _shift(e: s.Expr, var: str, offset: int) -> s.Expr:
     return e
 
 
-def _unroll(r: s.Reduction, env: Env) -> int:
-    unroll = dict(r.options).get("unroll", 1)
+def _unroll(options: tuple[tuple[str, int | str], ...], env: Env, what: str, line: int) -> int:
+    unroll = dict(options).get("unroll", 1)
     if isinstance(unroll, str):
         if unroll not in env:
-            raise ComptimeError(f"{r.kind}: '{unroll}' n'est pas une constante comptime", r.line)
+            raise ComptimeError(f"{what}: '{unroll}' n'est pas une constante comptime", line)
         unroll = env[unroll]
     if not 1 <= unroll <= 32:
-        raise ComptimeError(f"{r.kind}: unroll = {unroll} (entre 1 et 32)", r.line)
+        raise ComptimeError(f"{what}: unroll = {unroll} (entre 1 et 32)", line)
     return unroll
+
+
+def _tail_option(options: tuple[tuple[str, int | str], ...], default: str, what: str, line: int) -> str:
+    tail = str(dict(options).get("tail", default))
+    if tail not in TAILS:
+        raise ComptimeError(f"{what}: tail = {tail} ({' ou '.join(TAILS)})", line)
+    return tail
+
+
+def _guarded(
+    body: tuple[s.Stmt, ...], *, var: str, lo: s.Operand, hi: s.Operand, step: int, tail: str, info: tuple[str, int]
+) -> list[s.Stmt]:
+    """The main loop over whole steps. Without a tail: `do { } while (i < hi)` (hypothesis: hi - lo
+    is a non-zero multiple of the step). With one: guarded, runs while a whole step remains."""
+    what, line = info
+    i = s.Name(var)
+    expects = ()
+    if tail == "none":
+        return [s.Loop(body, s.Cond(i, "<", hi, line), expects, line, what, step)]
+    if not isinstance(lo, s.Imm) or isinstance(hi, s.Imm):
+        raise ComptimeError(f"{what}: avec un reste, le début doit être une constante et la fin une variable", line)
+    last = f"{var}.last"
+    main = s.Loop(body, s.Cond(i, "<=", s.Name(last), line), expects, line, f"{what}, principale", step)
+    return [
+        s.VarDecl(last, "u64", line, init=s.BinOp("-", hi, s.Imm(step))),  # used only if hi >= step
+        s.If(s.Cond(hi, ">=", s.Imm(lo.value + step), line), (main,), (), None, line),
+    ]
+
+
+def _rest(body: tuple[s.Stmt, ...], var: str, hi: s.Operand, info: tuple[str, int]) -> s.If:
+    """The remaining elements, one by one: `if (i < hi) { do { ... i += 1 } while (i < hi) }`."""
+    what, line = info
+    i = s.Name(var)
+    loop = s.Loop((*body, s.Assign(i, "+", s.Imm(1), line)), s.Cond(i, "<", hi, line), (), line, f"{what}, reste", 1)
+    return s.If(s.Cond(i, "<", hi, line), (loop,), (), None, line)
+
+
+def _with_expects(stmts: list[s.Stmt], expects: tuple[s.Expect, ...]) -> list[s.Stmt]:
+    """Attach the contracts to the main loop (the first generated loop)."""
+    if not expects:
+        return stmts
+    out: list[s.Stmt] = []
+    done = False
+    for st in stmts:
+        new = st
+        if not done and isinstance(st, s.Loop):
+            new, done = dataclasses.replace(st, expects=expects), True
+        elif not done and isinstance(st, s.If) and st.then and isinstance(st.then[0], s.Loop):
+            new, done = dataclasses.replace(st, then=(dataclasses.replace(st.then[0], expects=expects),)), True
+        out.append(new)
+    return out
 
 
 def reduction(r: s.Reduction, env: Env, decls: dict[str, str]) -> tuple[s.Stmt, ...]:
@@ -253,7 +306,7 @@ def reduction(r: s.Reduction, env: Env, decls: dict[str, str]) -> tuple[s.Stmt, 
     for key, _ in r.options:
         if key not in REDUCTION_OPTIONS:
             raise ComptimeError(f"{what}: option inconnue '{key}' ({', '.join(sorted(REDUCTION_OPTIONS))})", line)
-    unroll = _unroll(r, env)
+    unroll = _unroll(r.options, env, what, line)
     kind = decls.get(r.target)
     t = type_of(kind or "")
     if t is None or t.pointee is not None or t.name == "ptr":
@@ -264,9 +317,7 @@ def reduction(r: s.Reduction, env: Env, decls: dict[str, str]) -> tuple[s.Stmt, 
     if what != "sum" and t.elem not in ("f32", "f64"):
         floats = "f32, f64, f32x8..."
         raise ComptimeError(f"{what}: résultat flottant seulement ({floats}), '{r.target}' est {t.name}", line)
-    tail = str(dict(r.options).get("tail", "none" if vector else "scalar"))
-    if tail not in TAILS:
-        raise ComptimeError(f"{what}: tail = {tail} ({' ou '.join(TAILS)})", line)
+    tail = _tail_option(r.options, "none" if vector else "scalar", what, line)
     if vector and tail == "scalar":
         raise ComptimeError(
             f"{what}: pas de reste scalaire quand le résultat est un vecteur ({t.name}) : "
@@ -300,15 +351,8 @@ def reduction(r: s.Reduction, env: Env, decls: dict[str, str]) -> tuple[s.Stmt, 
             out.append(s.VarDecl(a, acc_type, line, init=first if k == 0 else s.Name(extra[0])))
     body: list[s.Stmt] = [s.Assign(s.Name(a), op, _shift(r.body, r.var, k * lanes), line) for k, a in enumerate(accs)]
     body.append(s.Assign(i, "+", s.Imm(step), line))
-    if tail == "none":  # hypothesis: hi - lo is a non-zero multiple of the step
-        out.append(s.Loop(tuple(body), s.Cond(i, "<", hi, line), r.expects, line, what, step))
-    else:
-        if not isinstance(lo, s.Imm) or isinstance(hi, s.Imm):
-            raise ComptimeError(f"{what}: avec un reste, le début doit être une constante et la fin une variable", line)
-        last = f"{r.var}.last"
-        out.append(s.VarDecl(last, "u64", line, init=s.BinOp("-", hi, s.Imm(step))))  # used only if hi >= step
-        main = s.Loop(tuple(body), s.Cond(i, "<=", s.Name(last), line), r.expects, line, f"{what}, principale", step)
-        out.append(s.If(s.Cond(hi, ">=", s.Imm(lo.value + step), line), (main,), (), None, line))
+    main = _guarded(tuple(body), var=r.var, lo=lo, hi=hi, step=step, tail=tail, info=(what, line))
+    out.extend(_with_expects(main, r.expects))
     width = 1  # combine the accumulators as a tree: log2(unroll) dependent operations
     while width < unroll:
         out.extend(
@@ -320,14 +364,69 @@ def reduction(r: s.Reduction, env: Env, decls: dict[str, str]) -> tuple[s.Stmt, 
     if t.scalar:
         out.append(s.Assign(target, "", s.Call(f"h{what}", s.Name(accs[0])), line))
     if tail == "scalar" and step > 1:
-        rest = (s.Assign(target, op, r.body, line), s.Assign(i, "+", s.Imm(1), line))
-        out.append(
-            s.If(
-                s.Cond(i, "<", hi, line),
-                (s.Loop(rest, s.Cond(i, "<", hi, line), (), line, f"{what}, reste", 1),),
-                (),
-                None,
-                line,
-            )
+        out.append(_rest((s.Assign(target, op, r.body, line),), r.var, hi, (what, line)))
+    return tuple(out)
+
+
+FOR_OPTIONS = {"unroll", "tail"}
+
+
+def elementwise(f: s.ForEach, env: Env, decls: dict[str, str]) -> tuple[s.Stmt, ...]:
+    """`for i in 0..n, unroll = U { c[i] = a[i] * b[i] }`: each element computed independently.
+
+    The body holds assignments to elements of typed pointers, all of the same element type:
+    f32 -> f32x8 (8 per vector), f64 -> f64x4, u64 / i64 -> one per iteration. Each statement goes
+    through a visible register, `i.v = a[i] * b[i] ; c[i] = i.v` (vmulps then vmovups), repeated
+    U times per iteration with offsets of 8 elements. The remaining elements (tail = scalar, the
+    default for floats) go through the same statements on scalars (vmulss, vmovss).
+    Hypothesis, not checked: the arrays written do not overlap the arrays read (no alias)."""
+    from cpu_lang.exprs import ELEM_SIZE, type_of  # noqa: PLC0415
+
+    line, what = f.line, "for"
+    for key, _ in f.options:
+        if key not in FOR_OPTIONS:
+            raise ComptimeError(f"for: option inconnue '{key}' ({', '.join(sorted(FOR_OPTIONS))})", line)
+    if f.var in decls:
+        raise ComptimeError(f"for: l'indice '{f.var}' est déjà une variable", line)
+    elems: set[str] = set()
+    for st in f.body:
+        if not isinstance(st, s.Assign) or not isinstance(st.target, s.Index):
+            raise ComptimeError(f"for: le corps n'affecte que des éléments, `c[{f.var}] = ...` (ici: {st})", line)
+        pt = type_of(decls.get(st.target.base, ""))
+        if pt is None or pt.pointee is None:
+            raise ComptimeError(f"for: '{st.target.base}' n'est pas un pointeur typé (ptr<f32>...)", st.line)
+        elems.add(pt.pointee)
+    if len(elems) != 1:
+        raise ComptimeError(f"for: un seul type d'élément écrit ({', '.join(sorted(elems)) or 'aucun'})", line)
+    (elem,) = elems
+    if elem in ("f32", "f64"):
+        lanes, vtype = (8, "f32x8") if elem == "f32" else (4, "f64x4")
+    elif ELEM_SIZE[elem] == 8 and elem in ("u64", "i64"):
+        lanes, vtype = 1, elem
+    else:
+        raise ComptimeError(f"for: éléments {elem} non pris en charge (f32, f64, u64, i64)", line)
+    unroll = _unroll(f.options, env, what, line)
+    tail = _tail_option(f.options, "scalar" if lanes > 1 else "none", what, line)
+    lo, hi = _operand(f.lo, env, line), _operand(f.hi, env, line)
+    step = lanes * unroll
+    vec, one = f"{f.var}.v", f"{f.var}.e"
+
+    def through(st: s.Stmt, reg: str, offset: int) -> tuple[s.Stmt, ...]:
+        assert isinstance(st, s.Assign)
+        value = s.BinOp(st.op, st.target, st.value) if st.op else st.value
+        target = _shift(st.target, f.var, offset)
+        assert isinstance(target, s.Index)  # checked above: every target is an element
+        return (
+            s.Assign(s.Name(reg), "", _shift(value, f.var, offset), st.line),
+            s.Assign(target, "", s.Name(reg), st.line),
         )
+
+    out: list[s.Stmt] = [s.VarDecl(f.var, "u64", line, init=lo), s.VarDecl(vec, vtype, line)]
+    body = [x for k in range(unroll) for st in f.body for x in through(st, vec, k * lanes)]
+    body.append(s.Assign(s.Name(f.var), "+", s.Imm(step), line))
+    main = _guarded(tuple(body), var=f.var, lo=lo, hi=hi, step=step, tail=tail, info=(what, line))
+    out.extend(_with_expects(main, f.expects))
+    if tail == "scalar" and step > 1:
+        out.append(s.VarDecl(one, elem, line))
+        out.append(_rest(tuple(x for st in f.body for x in through(st, one, 0)), f.var, hi, (what, line)))
     return tuple(out)

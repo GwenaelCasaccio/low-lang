@@ -96,3 +96,16 @@ fn hash(p: ptr, n: i64) {
 
     ret
 }
+
+// Élément par élément : chaque élément de c est calculé indépendamment ; le corps passe par
+// un registre visible (i.v), le reste en scalaire. Hypothèse : c ne recouvre ni a ni b.
+//   cpu-lang explore examples/expr.cl -f mul --set U=1,2,4,8
+@data(n = 1000)
+fn mul(a: ptr<f32>, b: ptr<f32>, c: ptr<f32>, n: u64) {
+    comptime U = 2
+    for i in 0..n, unroll = U {
+        c[i] = a[i] * b[i]
+    }
+    vzeroupper
+    ret
+}

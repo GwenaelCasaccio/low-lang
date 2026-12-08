@@ -80,6 +80,7 @@ les contrats de performance peuvent donc tourner en CI.
 | répétition | `comptime U = 4`, `comptime for k in 0..U { var acc#k: f32x8 = 0 }` : copié à la compilation |
 | pointeur typé | `a: ptr<f32>`, `a[i + 8]` → `[a + i*4 + 32]` |
 | réduction | `s = sum(i in 0..n, unroll = U) a[i] * b[i]` (ou `max`, `min`) : boucle principale, `hsum`, reste générés |
+| élément par élément | `for i in 0..n, unroll = U { c[i] = a[i] * b[i] }` : boucle vectorielle + reste générés |
 | expression | `acc += x * [b + i*4]`, `h = (h ^ k) * 31 + (k >> 7)`, `[p + 8] += 1` ; voir « Couche haut niveau » |
 | instruction | mnémonique x86 Intel, opérandes = variables, registres, immédiats, `[base + index*k + disp]` |
 | boucle | `do { ... } while (i < n)` → `cmp` + `jcc` (non signé : `jb`) ; `while (signed i < n)` → `jl` |
@@ -285,6 +286,32 @@ $ cpu-lang explore examples/expr.cl -f peak --set U=1,4,8,10
    8      4.00            64       0.062   ports (4.00)          ◀ meilleur
   10      5.00            80       0.062   ports (5.00)
 ```
+
+### Élément par élément : `for`
+
+```
+fn mul(a: ptr<f32>, b: ptr<f32>, c: ptr<f32>, n: u64) {
+    comptime U = 2
+    for i in 0..n, unroll = U {
+        c[i] = a[i] * b[i]
+    }
+}
+```
+
+Chaque instruction du corps passe par un registre visible, `i.v = a[i] * b[i] ; c[i] = i.v`
+(`vmovups`, `vmulps`, `vmovups` en mémoire), répétée U fois par itération avec 8 éléments de
+décalage ; le reste reprend le même corps en scalaire (`vmovss`, `vmulss`). Même garde et même
+reste que pour `sum` (`tail = scalar` par défaut pour les flottants, `tail = none` sinon).
+
+- Le corps n'affecte que des éléments de pointeurs typés, tous du même type : `f32` (8 par
+  vecteur), `f64` (4), `u64`/`i64` (1 par itération, sans reste). `c[i] += a[i] * b[i]` devient
+  un `vfmadd231ps` ; `max(a[i], b[i])` un `vmaxps`.
+- Hypothèse non vérifiée : les tableaux écrits ne recouvrent pas ceux qui sont lus (pas d'alias).
+- Testé sur la machine pour n de 0 à 1024, en vérifiant aussi que rien n'est écrit après n.
+
+`explore` donne le coût par élément : sur Golden Cove, U = 1 bute sur le saut pris (1 cycle
+pour 8 éléments), puis le front-end limite (6 uops par cycle) ; Gracemont reste à 0,25 cycle
+par élément quel que soit U (ports).
 
 ## Le simulateur
 
@@ -594,7 +621,8 @@ src/cpu_lang/
 - [x] Réductions déclaratives (`s = sum(i in 0..n, unroll = U) ...`) : la boucle est générée
 - [x] Pointeurs typés (`ptr<f32>`, `a[i]`), scalaires `f32`/`f64`, `hsum`, reste de boucle visible
 - [x] Réductions `max`, `min` (`hmax`, `hmin`, `splat`) ; coût par élément des boucles générées
-- [ ] Opérations élément par élément (`c[i] = a[i] * b[i]`) ; réduction `count(cond)`
+- [x] Opérations élément par élément (`for i in 0..n { c[i] = a[i] * b[i] }`)
+- [ ] Réduction `count(cond)` (comparaisons vectorielles, masques)
 - [ ] `noalias` sur les pointeurs, `@expect` étendu (goulot, pas de spill, tient dans le L1)
 - [x] Spill visible quand les registres manquent (zone rouge, transfert store→load)
 - [x] Spill avec cadre de pile (fonctions qui appellent), choix des variables à évincer selon l'usage

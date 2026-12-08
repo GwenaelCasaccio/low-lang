@@ -230,6 +230,13 @@ class _ToSyntax(Transformer[Token, s.Module]):
         assert isinstance(red, s.Reduction)
         return dataclasses.replace(red, expects=tuple(expects))
 
+    def for_each(self, meta: Meta, ch: list[Any]) -> s.ForEach:
+        k = 0
+        while isinstance(ch[k], s.Expect):
+            k += 1
+        var, lo, hi, *opts, body = ch[k:]
+        return s.ForEach(str(var), lo, hi, tuple(opts), body, var.line or meta.line, tuple(ch[:k]))
+
     def comptime_for(self, meta: Meta, ch: list[Any]) -> s.ComptimeFor:
         var, lo, hi, body = ch
         return s.ComptimeFor(str(var), lo, hi, body, meta.line)

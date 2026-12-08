@@ -249,7 +249,24 @@ class Reduction:
         return f"{self.target} = {self.kind}({self.var} in {self.lo}..{self.hi}{opts}) {self.body}"
 
 
-type Stmt = VarDecl | Instr | Assign | Label | Loop | If | ComptimeFor | ComptimeLet | Reduction
+@dataclass(frozen=True)
+class ForEach:
+    """`for i in 0..n, unroll = 2 { c[i] = a[i] * b[i] }`: element-wise, the loop is generated."""
+
+    var: str
+    lo: Operand
+    hi: Operand
+    options: tuple[tuple[str, int | str], ...]
+    body: tuple[Stmt, ...]
+    line: int
+    expects: tuple[Expect, ...] = ()
+
+    def __str__(self) -> str:
+        opts = "".join(f", {k} = {v}" for k, v in self.options)
+        return f"for {self.var} in {self.lo}..{self.hi}{opts}"
+
+
+type Stmt = VarDecl | Instr | Assign | Label | Loop | If | ComptimeFor | ComptimeLet | Reduction | ForEach
 
 
 @dataclass(frozen=True)
