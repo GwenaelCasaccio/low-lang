@@ -69,6 +69,41 @@ class Tlb:
         return self.spec.stlb_latency + self.spec.walk_latency
 
 
+class Coherence:
+    """Lines shared between cores (MESI, simplified): a line written by one core is Modified
+    there and Invalid elsewhere. Another core touching it must fetch it from the writer
+    (a transfer between cores); a write needs every other copy invalidated (RFO).
+    `access` says whether the access waited for another core, and whether the bytes it
+    touches were ever touched by that other core (true sharing) or not (false sharing:
+    different data that happens to share a 64-byte line)."""
+
+    def __init__(self) -> None:
+        self.modified: dict[int, int] = {}  # line -> core holding it Modified
+        self.sharers: dict[int, set[int]] = {}  # line -> cores holding a copy
+        self.touched: dict[tuple[int, int], int] = {}  # (line, core) -> bytes it accessed (mask)
+
+    def access(self, core: int, address: int, size: int, store: bool) -> tuple[bool, bool]:
+        line, off = divmod(address, LINE)
+        mask = ((1 << min(size, LINE - off)) - 1) << off
+        self.touched[(line, core)] = self.touched.get((line, core), 0) | mask
+        owner = self.modified.get(line)
+        others = self.sharers.get(line, set()) - {core}
+        if store:
+            waited = bool(others) or (owner is not None and owner != core)
+            self.modified[line] = core
+            self.sharers[line] = {core}
+        else:
+            waited = owner is not None and owner != core
+            if waited:
+                del self.modified[line]
+            self.sharers.setdefault(line, set()).add(core)
+        if not waited:
+            return False, False
+        rivals = (owner,) if owner is not None and owner != core else tuple(others)
+        overlap = any(self.touched.get((line, r), 0) & mask for r in rivals)
+        return True, not overlap
+
+
 @dataclass
 class _Stream:
     last: int

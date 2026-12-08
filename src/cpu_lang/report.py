@@ -296,7 +296,13 @@ def _memory_section(r: LoopReport) -> list[Table | Text]:
         f"{prof.page_walks_per_iter:.2f} parcours de table / itér.",
         f" · store → load par la mémoire: {prof.forwarded_per_iter:.2f} transférés"
         + (f", {prof.forward_fails_per_iter:.2f} bloqués" if prof.forward_fails else "")
-        + " / itér.",
+        + " / itér."
+        + (
+            f" · {prof.threads} cœurs: {prof.sharing_per_iter:.2f} lignes reprises à un autre cœur / itér."
+            f" (faux partage {prof.false_sharing_per_iter:.2f})"
+            if prof.threads > 1
+            else ""
+        ),
         " · octets utiles: ",
         (f"{prof.useful_ratio:.0%}", "bold red" if prof.useful_ratio < USEFUL_HINT else ""),
         " des lignes touchées",

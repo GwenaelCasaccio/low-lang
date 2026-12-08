@@ -7,8 +7,8 @@ from collections.abc import Iterator
 from dataclasses import dataclass, field
 
 from cpu_lang.ir import IrFunction, IrLoop, MemOp
-from cpu_lang.sim.cache import LINE, Hierarchy, Tlb
-from cpu_lang.sim.interp import AffinePlan, Execution, affine_plan, execute
+from cpu_lang.sim.cache import LINE, Coherence, Hierarchy, Tlb
+from cpu_lang.sim.interp import BUFFER_STRIDE, AffinePlan, Execution, affine_plan, execute, setup
 from cpu_lang.uarch.model import Uarch
 
 MAX_ACCESSES = 600_000
@@ -40,7 +40,20 @@ class MemoryProfile:
     pages: int = 0  # distinct pages touched by one call
     dtlb_misses: int = 0  # first-level DTLB misses (STLB hits or walks)
     page_walks: int = 0  # STLB misses
-    tlb_window: dict[tuple[int, int], int] = field(default_factory=dict)  # (iteration, idx) -> extra cycles
+    extra_window: dict[tuple[int, int], int] = field(default_factory=dict)  # (iteration, idx) -> extra cycles
+    threads: int = 1  # cores running the same loop in lockstep (@data(threads = 4))
+    shared: int = 0  # accesses of core 0 that waited for a line another core modified
+    false_shared: int = 0  # ... whose bytes no other core touched (false sharing)
+    shared_stores: int = 0  # stores that had to take their line back from another core (RFO)
+
+    @property
+    def sharing_per_iter(self) -> float:
+        return self.shared / max(1, self.iterations)
+
+    @property
+    def false_sharing_per_iter(self) -> float:
+        return self.false_shared / max(1, self.iterations)
+
     # store -> load through memory at computed addresses: (iteration, load idx) -> (iteration of
     # the store, store idx, the store covers every byte of the load: forwarded, else a stall)
     forwards: dict[tuple[int, int], tuple[int, int, bool]] = field(default_factory=dict)
@@ -72,9 +85,9 @@ class MemoryProfile:
     def page_walks_per_iter(self) -> float:
         return self.page_walks / max(1, self.iterations)
 
-    def tlb_extra(self, iteration: int, idx: int) -> int:
+    def extra(self, iteration: int, idx: int) -> int:
         span = max(1, min(self.iterations, len(self.window_iterations)))
-        return self.tlb_window.get((self.window_start + iteration % span, idx), 0)
+        return self.extra_window.get((self.window_start + iteration % span, idx), 0)
 
     @property
     def useful_ratio(self) -> float:
@@ -137,6 +150,8 @@ def profile(
     prefetch: bool = True,
     run: Execution | None = None,
     page: int = 4096,
+    threads: int = 1,
+    strides: dict[str, int] | None = None,
 ) -> MemoryProfile:
     """Cache behaviour of the loop; `run`: an execution already made (loops with branches)."""
     max_iterations = max_iterations_for(loop)
@@ -163,8 +178,12 @@ def profile(
         if tlb is not None:
             tlb.misses = tlb.walks = 0
 
-    prof = MemoryProfile(dict(data), warm, prefetch, names, 0, False, 0, page=page)
-    tlb_window: dict[tuple[int, int], int] = {}
+    prof = MemoryProfile(dict(data), warm, prefetch, names, 0, False, 0, page=page, threads=threads)
+    coherence = Coherence() if threads > 1 else None
+    # core t runs the same accesses; in a buffer with a stride, t * stride bytes further
+    shifted = [(b.base, b.base + BUFFER_STRIDE, (strides or {})[b.name]) for b in setup(fn, data)[1]
+               if b.name in (strides or {})] if coherence is not None else []  # fmt: skip
+    extra_window: dict[tuple[int, int], int] = {}
     page_set: set[int] = set()
     used: dict[int, int] = {}  # line -> bitmask of the bytes accessed
     last_it = -1
@@ -183,8 +202,20 @@ def profile(
     for seq, (it, idx, address, size, store) in enumerate(stream()):
         last_it = it
         level = access(address, size)
+        coherence_wait = False
         page_set.add(address // page)
         extra = tlb.translate(address) if tlb is not None else 0
+        if coherence is not None:
+            shift = next((k for lo, hi, k in shifted if lo <= address < hi), 0)
+            for core in range(1, threads):  # the other cores, in lockstep, just before
+                coherence.access(core, address + core * shift, size, store)
+            waited, false = coherence.access(0, address, size, store)
+            if waited:
+                prof.shared += 1
+                prof.false_shared += false
+                prof.shared_stores += store
+                if not store:
+                    coherence_wait = True
         start, end = address, address + size
         while start < end:  # an access may cross a line
             line, off = divmod(start, LINE)
@@ -210,10 +241,13 @@ def profile(
                 else:
                     prof.forward_fails += 1
                 forwards[(it, idx)] = (s_it, s_idx, full)
+                coherence_wait = coherence_wait and not full  # served by its own store buffer
+        if coherence_wait:
+            extra += ua.coherence_latency  # the line comes back from the core that modified it
         per_instr.setdefault(idx, Counter())[level] += 1
         window[(it, idx)] = level
         if extra:
-            tlb_window[(it, idx)] = extra
+            extra_window[(it, idx)] = extra
         if recent:
             hit = _aliased(recent, seq, address, size, in_flight)
             if hit is not None:
@@ -226,7 +260,7 @@ def profile(
     prof.window_start = max(0, prof.iterations // 2 - _WINDOW // 2)
     keep = prof.window_iterations
     prof.window = {k: v for k, v in window.items() if k[0] in keep}
-    prof.tlb_window = {k: v for k, v in tlb_window.items() if k[0] in keep}
+    prof.extra_window = {k: v for k, v in extra_window.items() if k[0] in keep}
     prof.forwards = {k: v for k, v in forwards.items() if k[0] in keep}
     prof.pages = len(page_set)
     if tlb is not None:
@@ -295,4 +329,7 @@ def bandwidth_bound(ua: Uarch, prof: MemoryProfile) -> tuple[float, str]:
             source = prof.level_names[k + 1]
             best = cycles
             label = f"{prof.traffic[k]:.0f} o/itér. {source}→{spec.name} à {spec.fill_bytes_per_cycle:g} o/cycle"
+    # No cost for stores to a line another core holds: they wait in the store buffer, and
+    # Golden Cove writes consecutive stores to one line together once it is back. Measured on
+    # an i7-1260P (4 P-cores, counters 8 bytes apart): x1.0 to x1.4 for stores, x1.27 for +=.
     return best, label

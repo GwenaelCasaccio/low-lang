@@ -271,7 +271,7 @@ def _load_latency(
 
     def latency(it: int, idx: int) -> int:
         k = first_instr[idx]
-        return memory.load_latency(ua, prof.level_of(it, k), vector[idx]) + prof.tlb_extra(it, k)
+        return memory.load_latency(ua, prof.level_of(it, k), vector[idx]) + prof.extra(it, k)
 
     return latency
 
@@ -308,6 +308,8 @@ def analyze_loop(
 
     values = {**fn.data, **(data or {})}
     page = 1024 * values.pop("page_kib", 4)  # not a parameter: the page size of the data
+    threads = values.pop("threads", 1)  # cores running this loop (lockstep), sharing lines
+    strides = {k.removesuffix(".stride"): values.pop(k) for k in list(values) if k.endswith(".stride")}
     run: Execution | None = None
     if loop.has_branches and not errors:
         try:
@@ -321,7 +323,9 @@ def analyze_loop(
     prof: memory.MemoryProfile | None = None
     if values and ua.caches and (run is not None or not loop.has_branches):
         try:
-            prof = memory.profile(fn, loop, ua, values, warm=warm, prefetch=prefetch, run=run, page=page)
+            prof = memory.profile(
+                fn, loop, ua, values, warm=warm, prefetch=prefetch, run=run, page=page, threads=threads, strides=strides
+            )
         except InterpError as exc:
             errors.append(str(exc))
     if prof is not None:
@@ -470,6 +474,8 @@ def analyze_loop(
         metrics["dtlb_misses_per_iter"] = prof.dtlb_misses_per_iter
         metrics["page_walks_per_iter"] = prof.page_walks_per_iter
         metrics["store_forwards_per_iter"] = prof.forwarded_per_iter
+        metrics["sharing_per_iter"] = prof.sharing_per_iter
+        metrics["false_sharing_per_iter"] = prof.false_sharing_per_iter
         metrics["forward_fails_per_iter"] = prof.forward_fails_per_iter
     if stats:
         metrics["mispredicts_per_iter"] = report.mispredicts_per_iter
@@ -519,6 +525,19 @@ def analyze_loop(
             f"chacun) : {prof.pages} pages de {prof.page // 1024} Kio touchées, au-delà du STLB ({ua.dtlb.stlb} "
             "entrées). Un pas d'au moins une page par accès en est la cause typique ; des pages de 2 Mio "
             "(@data(page_kib = 2048) pour le simuler ; madvise(MADV_HUGEPAGE) en vrai) couvrent 512 fois plus."
+        )
+    if prof is not None and prof.false_sharing_per_iter >= ALIASING_HINT:
+        report.hints.append(
+            f"Faux partage : {prof.false_sharing_per_iter:.2f} accès/itér. trouvent leur ligne modifiée par un autre "
+            "cœur, sans en toucher les mêmes octets : les données de chaque cœur partagent une ligne de 64 o. "
+            f"Un load qui n'est pas servi par son propre store buffer attend la ligne (≈{ua.coherence_latency} "
+            "cycles) ; les stores, eux, attendent dans le store buffer (coût faible mesuré sur Golden Cove, "
+            "non simulé). Remède : espacer d'au moins 64 o (stride ≥ 64, `align 64`) ou accumuler en registre."
+        )
+    elif prof is not None and prof.sharing_per_iter >= ALIASING_HINT:
+        report.hints.append(
+            f"Partage entre cœurs : {prof.sharing_per_iter:.2f} accès/itér. attendent une ligne modifiée par un "
+            f"autre cœur (≈{ua.coherence_latency} cycles par load) : les cœurs écrivent les mêmes données."
         )
     if prof is not None and prof.forward_fails_per_iter >= ALIASING_HINT:
         report.hints.append(

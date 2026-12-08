@@ -883,8 +883,11 @@ def analyze(module: s.Module, *, avx512: bool = False) -> tuple[Program, list[Di
         for name, value in f.data:
             if name == "page_kib" and value not in (4, 2048):
                 fn.error(f.line, f"@data(page_kib = {value}) : 4 (pages normales) ou 2048 (pages de 2 Mio)")
+            if name == "threads" and not 1 <= value <= 16:
+                fn.error(f.line, f"@data(threads = {value}) : de 1 à 16 cœurs")
         for name, _ in (*f.data, *f.contents):
-            if name != "page_kib" and name.removesuffix(".offset") not in params:
+            base = name.removesuffix(".offset").removesuffix(".stride")
+            if name not in ("page_kib", "threads") and base not in params:
                 fn.error(f.line, f"@data: '{name}' n'est pas un paramètre de {f.name}")
         _check_alignment(fn, f)
         for _name, dist in f.contents:

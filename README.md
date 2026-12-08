@@ -107,7 +107,7 @@ sur son cœur ; sur un seul modèle, le rapport signale les contrats d'un autre 
 | expression | `acc += x * [b + i*4]`, `h = (h ^ k) * 31 + (k >> 7)`, `[p + 8] += 1` ; voir « Couche haut niveau » |
 | instruction | mnémonique x86 Intel, opérandes = variables, registres, immédiats, `[base + index*k + disp]` |
 | boucle | `do { ... } while (i < n)` → `cmp` + `jcc` (non signé : `jb`) ; `while (signed i < n)` → `jl` |
-| contrat | `@expect(cycles_per_iter <= 1.5)`, `cycles_per_element`, `uops_per_iter`, `l1_misses_per_iter`, `mispredicts_per_iter`, `spills_per_iter`, `footprint_kib`, `useful_bytes_ratio`, `dtlb_misses_per_iter`, `page_walks_per_iter`, `bottleneck == ports` ; code : `code_lines`, `code_uops`, `branch_sites`, `l1i_misses_per_iter`, `frontend == lsd` |
+| contrat | `@expect(cycles_per_iter <= 1.5)`, `cycles_per_element`, `uops_per_iter`, `l1_misses_per_iter`, `mispredicts_per_iter`, `spills_per_iter`, `footprint_kib`, `useful_bytes_ratio`, `dtlb_misses_per_iter`, `page_walks_per_iter`, `store_forwards_per_iter`, `false_sharing_per_iter`, `bottleneck == ports` ; code : `code_lines`, `code_uops`, `branch_sites`, `l1i_misses_per_iter`, `frontend == lsd` |
 | saut libre | `fin:` puis `jne fin`, `jmp fin` ; `@branch(taken = 5%)` devant un saut conditionnel ; un saut vers un label hors de la boucle la termine |
 | fonction typée | `fn sq(x: f32) -> f32 { return x * x }`, `y = sq(a[i])`, `f(a, n)` : arguments et résultat System V ; `ret` (et `vzeroupper` si des ymm servent) implicites en fin de fonction |
 | appel à la main | `call f` (fonction du même fichier), `push`/`pop`, `ret` |
@@ -751,6 +751,16 @@ Où vit chaque donnée, à l'octet près :
   64 pages. Métriques `dtlb_misses_per_iter`, `page_walks_per_iter`. Les pénalités sont des
   approximations publiées, à calibrer (les compteurs `DTLB_LOAD_MISSES.*` demandent
   `perf_event_paranoid ≤ 2`).
+- **plusieurs cœurs, une ligne** (`examples/cores.cl`) : `@data(threads = 4, counts.stride = 8)`
+  fait exécuter la boucle par 4 cœurs au même rythme, le cœur t sur `counts + t*8` (un
+  tableau sans `stride` est commun). Le simulateur suit la cohérence des lignes (MESI
+  simplifié) et sépare le **vrai partage** (mêmes octets) du **faux partage** (octets
+  différents, même ligne de 64 o) : métriques `sharing_per_iter`, `false_sharing_per_iter`,
+  contrat `@expect(false_sharing_per_iter == 0)`. Un load qui n'est pas servi par son propre
+  store buffer attend la ligne (≈100 cycles, approximatif). Le coût sur les stores n'est pas
+  simulé, et c'est mesuré : sur cette machine, des compteurs voisins coûtent ×1,27 (`+=`) et
+  ×1,0 à ×1,4 (stores seuls) ; le store buffer et la fusion des stores l'absorbent. Une
+  première version qui facturait chaque store prédisait ×14 : retirée.
 - **pile de chaque fonction** : registres sauvegardés, zone rouge ou cadre, adresse de chaque
   variable évincée et de chaque tableau local, et l'**alignement réellement garanti** : rsp
   vaut 8 mod 16 à l'entrée, un cadre l'aligne sur 16, jamais sur 32. Un tableau de flottants
@@ -1030,6 +1040,8 @@ src/cpu_lang/
 - [x] Littéraux flottants (constantes .rodata, vecteur entier) et chaînes dans les expressions
 - [x] Mémoire : octets utiles par ligne, `cpu-lang layout`, contrats de `struct`, `align` des globales
 - [x] TLB de données (DTLB, STLB, parcours de table), pages de 2 Mio (`@data(page_kib = 2048)`)
+- [x] Plusieurs cœurs sur une même boucle (`@data(threads = N, x.stride = k)`) : cohérence, faux partage
+- [ ] Coût du faux partage sur les stores (store buffer, fusion) : à modéliser et calibrer
 - [ ] Allocation : registres écrits par chaque appel (aujourd'hui : l'union sur la fonction)
 - [ ] Modules (`import`), bibliothèque standard, blocs de test
 - [ ] GEMM : n quelconque (stores masqués `vmaskmovps`), plusieurs cœurs
