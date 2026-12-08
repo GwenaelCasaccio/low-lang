@@ -367,6 +367,26 @@ fonction appelée. `examples/nest.cl` (y = A · x, 64 lignes de 1024 floats) :
 `a += n` sur un pointeur typé, `n` variable, avance de `n` éléments en une instruction
 (`lea a, [a + n*4]`).
 
+### GEMM complet : empaquetage et boucles de blocs
+
+`examples/gemm_blocked.cl` met le micro-noyau 6 × 2 dans un GEMM complet
+(C += A · B, matrices en lignes, profondeur KC = 256) : B est empaqueté par bandes de
+16 colonnes, puis pour chaque bloc de 6 lignes, A est empaqueté (transposé), et chaque bande
+de B passe par le noyau. Chaque niveau du nid a son rapport (Golden Cove, m = 48, n = 64) :
+
+| boucle | cycles/itér. | ce qui limite |
+|---|---|---|
+| noyau (p) | 6,0 | les 2 ports FMA : le plancher |
+| bande de B | 1538,5 (1536 de FMA) | rien d'autre : la bande (16 Kio) arrive du L2 en avance, A empaqueté reste en L1 |
+| empaquetage de A (par colonne) | 3,75 | front-end : 6 loads et 6 stores scalaires |
+| bloc de 6 lignes | 7078,5 | 4 bandes + 960 cycles d'empaquetage de A (13 % ; 3,8 % avec n = 256) |
+| empaquetage de B (par bande) | 533 | débit L2 → L1 |
+
+Au total, ≈ 58 800 cycles pour 49 152 au plancher (84 %). Les 14 registres entiers
+nécessaires (6 paramètres, 8 pointeurs et compteurs) dépassent les caller-saved : 6 variables
+prennent des callee-saved (`push`/`pop` à l'entrée et à la sortie), sans spill. Le résultat
+est comparé à un produit en C sur la machine.
+
 ### Compter : `count`
 
 ```
@@ -748,7 +768,8 @@ src/cpu_lang/
 - [x] Contrats par type de cœur (`@expect(gracemont: ...)`), `sim --uarch all`
 - [x] Micro-noyau GEMM bloqué en registres (`acc#r#q`, `splat(a[r])`, pointeurs typés en éléments)
 - [x] Simulation des boucles imbriquées (boucle interne aplatie, caches sur toute la traversée)
-- [ ] GEMM complet : boucles de blocs et empaquetage autour du micro-noyau
+- [x] GEMM complet : boucles de blocs et empaquetage autour du micro-noyau
+- [ ] GEMM : blocs en profondeur (KC < k), bords (m, n quelconques), plusieurs cœurs
 - [x] Spill visible quand les registres manquent (zone rouge, transfert store→load)
 - [x] Spill avec cadre de pile (fonctions qui appellent), choix des variables à évincer selon l'usage
 - [x] Registres callee-saved (push/pop visibles) avant la pile pour les variables utilisées en boucle
