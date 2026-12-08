@@ -440,6 +440,7 @@ def analyze_loop(
     if prof is not None:
         metrics["l1_misses_per_iter"] = prof.l1_misses_per_iter()
         metrics["footprint_kib"] = prof.footprint / 1024
+        metrics["aliasing_4k_per_iter"] = prof.aliasing_per_iter
     if stats:
         metrics["mispredicts_per_iter"] = report.mispredicts_per_iter
     missing: list[str] = []
@@ -459,6 +460,8 @@ def analyze_loop(
     report.gpr_used = sum(1 for c in regs.values() if c is RegClass.GPR)
     report.vec_used = sum(1 for c in regs.values() if c is RegClass.VEC)
     report.hints = _hints(report, pb, pset, fb, db)
+    if prof is not None and prof.aliasing_per_iter >= ALIASING_HINT:
+        report.hints.append(_aliasing_hint(prof, instrs))  # indices in the loop and its callees
     report.hints += [f"@expect({m} ...) ignoré: il faut des tailles de données (@data ou --data)." for m in missing]
     return report
 
@@ -566,6 +569,21 @@ def _taken_hint(r: LoopReport) -> str:
     return (
         f"{r.taken_per_iter:.2g} saut(s) pris par itération: le front-end en suit au plus {ua.taken_per_cycle} par "
         f"cycle{ports}. Pistes: {' ; '.join(advice)}."
+    )
+
+
+ALIASING_HINT = 0.05  # aliased loads per iteration below which the report stays silent (the metric is exact)
+
+
+def _aliasing_hint(prof: memory.MemoryProfile, instrs: list[IrInstr]) -> str:
+    (load, store), _ = prof.aliasing.most_common(1)[0]
+    text = [instrs[k].source for k in (load, store)]
+    return (
+        f"Aliasing 4K : {prof.aliasing_per_iter:.2f} load(s)/itér. — « {text[0]} » (ligne {instrs[load].line}) a "
+        f"les mêmes 12 bits d'adresse bas que « {text[1]} » (ligne {instrs[store].line}), store encore en vol : "
+        "le load attend la vérification de l'adresse complète (quelques cycles, non comptés dans la simulation). "
+        "Les deux adresses ont la même position dans une page de 4 Kio : changer le décalage relatif des tableaux "
+        "(@data(x.offset = ...)) supprime la fausse dépendance."
     )
 
 

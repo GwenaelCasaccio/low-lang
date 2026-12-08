@@ -474,7 +474,7 @@ def analyze(module: s.Module, *, avx512: bool = False) -> tuple[Program, list[Di
                 fn.error(line, f"label inconnu '{label}' dans {f.name}")
         params = {p.name: fn.names[p.name] for p in f.params if p.name in fn.names}
         for name, _ in (*f.data, *f.contents):
-            if name not in params:
+            if name.removesuffix(".offset") not in params:
                 fn.error(f.line, f"@data: '{name}' n'est pas un paramètre de {f.name}")
         for _name, dist in f.contents:
             if dist.kind not in DISTRIBUTIONS:

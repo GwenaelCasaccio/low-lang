@@ -310,7 +310,9 @@ def setup(fn: IrFunction, data: dict[str, int]) -> tuple[dict[str, int], list[Bu
         if name in data:
             regs[info.canonical] = data[name] & MASK
         elif info.canonical in address_regs or name in fn.contents:
-            base = BUFFER_BASE + len(buffers) * BUFFER_STRIDE
+            # 4 GiB apart: same bits 11..0, like large page-aligned allocations; `@data(a.offset = 64)`
+            # moves one (4K aliasing between arrays depends on these offsets)
+            base = BUFFER_BASE + len(buffers) * BUFFER_STRIDE + data.get(f"{name}.offset", 0)
             buffers.append(Buffer(name, base, fn.contents.get(name), length))
             regs[info.canonical] = base
     return regs, buffers

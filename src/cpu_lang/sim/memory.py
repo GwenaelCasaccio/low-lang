@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections import Counter
+from collections import Counter, deque
 from collections.abc import Iterator
 from dataclasses import dataclass, field
 
@@ -12,6 +12,7 @@ from cpu_lang.sim.interp import AffinePlan, Execution, affine_plan, execute
 from cpu_lang.uarch.model import Uarch
 
 MAX_ACCESSES = 600_000
+PAGE = 4096  # 4K aliasing: a load is checked against older stores on address bits 11..0 only
 
 
 @dataclass
@@ -28,6 +29,13 @@ class MemoryProfile:
     window_start: int = 0
     traffic: list[float] = field(default_factory=list)  # bytes / iteration filled into each cache level
     stores_per_iter: float = 0.0
+    # 4K aliasing: (load idx, store idx) -> loads whose bits 11..0 match a store still in flight
+    # (within one ROB of instructions) at another address; the load waits for the full check.
+    aliasing: Counter[tuple[int, int]] = field(default_factory=Counter)
+
+    @property
+    def aliasing_per_iter(self) -> float:
+        return sum(self.aliasing.values()) / max(1, self.iterations)
 
     def level_of(self, iteration: int, idx: int) -> int:
         span = max(1, min(self.iterations, len(self.window_iterations)))
@@ -100,15 +108,23 @@ def profile(
     per_instr: dict[int, Counter[int]] = {}
     window: dict[tuple[int, int], int] = {}
     access = hierarchy.access
+    in_flight = max(1, ua.rob_size // max(1, len(loop.instrs())))  # iterations a store stays in the ROB
+    recent: dict[int, deque[tuple[int, int, int, int]]] = {}  # line of the 4 KiB page -> (it, idx, addr, size)
     for it, idx, address, size, store in stream():
         last_it = it
         level = access(address, size)
         lines.add(address // LINE)
         if store:
             stores += 1
+            for key in {(address % PAGE) // LINE, ((address + size - 1) % PAGE) // LINE}:
+                recent.setdefault(key, deque()).append((it, idx, address, size))
             continue
         per_instr.setdefault(idx, Counter())[level] += 1
         window[(it, idx)] = level
+        if recent:
+            hit = _aliased(recent, it, address, size, in_flight)
+            if hit is not None:
+                prof.aliasing[(idx, hit)] += 1
     prof.per_instr = per_instr
     prof.iterations = last_it + 1
     prof.truncated = truncated
@@ -120,6 +136,25 @@ def profile(
     prof.traffic = [f * LINE / n for f in hierarchy.fills]
     prof.stores_per_iter = stores / n
     return prof
+
+
+def _aliased(
+    recent: dict[int, deque[tuple[int, int, int, int]]], it: int, address: int, size: int, in_flight: int
+) -> int | None:
+    """Index of a store in flight whose bytes match the load on bits 11..0 but not on the full
+    address (a real overlap is store forwarding, not aliasing); the youngest such store."""
+    low, high = address % PAGE, address % PAGE + size
+    for key in {low // LINE, (high - 1) % PAGE // LINE}:
+        queue = recent.get(key)
+        if not queue:
+            continue
+        while queue and queue[0][0] < it - in_flight:
+            queue.popleft()
+        for _s_it, s_idx, s_addr, s_size in reversed(queue):
+            s_low = s_addr % PAGE
+            if s_low < high and low < s_low + s_size and not (s_addr < address + size and address < s_addr + s_size):
+                return s_idx
+    return None
 
 
 def load_latency(ua: Uarch, level: int, vector: bool) -> int:

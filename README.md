@@ -369,7 +369,15 @@ par élément quel que soit U (ports).
    - chaque load reçoit dans le pipeline la latence du niveau qui l'a servi, avec 16 miss L1 en
      vol au maximum (fill buffers) ;
    - une **borne de bande passante** par niveau (octets par itération / octets par cycle). Le
-     pipeline ne modélise pas le débit, donc le résultat annoncé est le maximum des deux.
+     pipeline ne modélise pas le débit, donc le résultat annoncé est le maximum des deux ;
+   - l'**aliasing 4K** : un load n'est d'abord comparé aux stores plus anciens que sur les bits
+     11..0 de l'adresse ; s'ils coïncident avec un store encore en vol (dans la fenêtre du ROB)
+     à une autre adresse, le load attend la vérification complète. Les tableaux simulés ont la
+     même position dans leur page (comme de gros `malloc` alignés) ; `@data(c.offset = 64)` en
+     décale un. Avec `c` 64 octets en avance, chaque load de `mul` touche le store de `c` d'une
+     itération plus tôt : le rapport le signale avec la paire load/store, et
+     `@expect(aliasing_4k_per_iter == 0)` le vérifie. La pénalité (quelques cycles) n'est pas
+     ajoutée aux cycles simulés.
 
    Avec `examples/stream.cl`, la même boucle est limitée par le calcul (32 Ko, 2,0 c/itér.),
    par le L3 (4 Mo, 6,4 c/itér.) ou par la DRAM (64 Mo, 18,3 c/itér.).
@@ -657,6 +665,7 @@ src/cpu_lang/
 - [x] Réduction `count(cond)` : masques, deux méthodes (`via = lanes | popcnt`) comparées
 - [x] `@expect` étendu : `bottleneck == ports|frontend|dependances|memoire|branchements`,
   `cycles_per_element` (boucles générées), `spills_per_iter`, `footprint_kib`
-- [ ] `noalias` sur les pointeurs (vérifié avec les données de `@data`)
+- [x] Aliasing 4K détecté sur les adresses de `@data` (`x.offset`, `aliasing_4k_per_iter`)
+- [ ] Pénalité d'aliasing 4K dans le pipeline (à calibrer sur le matériel)
 - [x] Spill visible quand les registres manquent (zone rouge, transfert store→load)
 - [x] Spill avec cadre de pile (fonctions qui appellent), choix des variables à évincer selon l'usage
