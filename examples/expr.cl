@@ -21,29 +21,53 @@ fn sum(p: ptr, n: u64) {
     ret
 }
 
-// Même calcul que dot_4acc (examples/dot.cl) : 4 accumulateurs, FMA.
+// Même calcul que dot_4acc (examples/dot.cl) : U accumulateurs, FMA.
+// `comptime for` recopie le corps U fois ; acc#k devient acc0, acc1...
 fn dot(a: ptr, b: ptr, n: u64) {
+    comptime U = 4
     var i: u64 = 0
-    var acc0: f32x8 = 0
-    var acc1: f32x8 = 0
-    var acc2: f32x8 = 0
-    var acc3: f32x8 = 0
     var x: f32x8
+    comptime for k in 0..U {
+        var acc#k: f32x8 = 0
+    }
 
     @expect(cycles_per_iter <= 4.0)
     do {
-        x = [a + i*4]
-        acc0 += x * [b + i*4]
-        x = [a + i*4 + 32]
-        acc1 += x * [b + i*4 + 32]
-        x = [a + i*4 + 64]
-        acc2 += x * [b + i*4 + 64]
-        x = [a + i*4 + 96]
-        acc3 += x * [b + i*4 + 96]
-        i += 32
+        comptime for k in 0..U {
+            x = [a + i*4 + k*32]
+            acc#k += x * [b + i*4 + k*32]
+        }
+        i += 8 * U
     } while (i < n)
 
-    acc0 = (acc0 + acc1) + (acc2 + acc3)
+    comptime for k in 1..U {
+        acc0 += acc#k
+    }
+    vzeroupper
+    ret
+}
+
+// La même fonction avec U = 8 : la latence des FMA est masquée, les loads limitent (dot_8acc).
+fn dot8(a: ptr, b: ptr, n: u64) {
+    comptime U = 8
+    var i: u64 = 0
+    var x: f32x8
+    comptime for k in 0..U {
+        var acc#k: f32x8 = 0
+    }
+
+    @expect(cycles_per_iter <= 5.5)
+    do {
+        comptime for k in 0..U {
+            x = [a + i*4 + k*32]
+            acc#k += x * [b + i*4 + k*32]
+        }
+        i += 8 * U
+    } while (i < n)
+
+    comptime for k in 1..U {
+        acc0 += acc#k
+    }
     vzeroupper
     ret
 }

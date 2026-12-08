@@ -21,6 +21,8 @@ inline_instr: NAME [operand ("," operand)*]
      | assign
      | branch_attr instr -> profiled_instr   // @branch(taken = 10%) before a free jcc
      | label
+     | comptime_for
+     | comptime_let
      | loop
      | if_stmt
 
@@ -46,7 +48,14 @@ AUGOP: "+=" | "-=" | "*=" | "&=" | "|=" | "^=" | "<<=" | ">>="
      | mem
      | "(" expr ")"
 SHIFTOP: "<<" | ">>"
-label: NAME ":" _NL                // target of a free jump: jne done / jmp again
+label: NAME ":" _NL
+
+// Compile-time repetition: the block is copied for k = lo .. hi-1, `k` becomes a constant,
+// `acc#k` the name acc0, acc1...
+comptime_for: "comptime" "for" NAME "in" bound ".." bound block _NL
+comptime_let: "comptime" NAME "=" INT _NL
+?bound: INT  -> pos_int
+      | NAME -> bound_name                // target of a free jump: jne done / jmp again
 instr: NAME [operand ("," operand)*] _NL
 
 // do-while: the body runs at least once, the test is at the bottom (cmp + jcc).
@@ -75,7 +84,7 @@ mem: [SIZE ["ptr"]] "[" mem_term (ADDOP mem_term)* "]"
 SIZE.2: "byte" | "word" | "dword" | "qword" | "xmmword" | "ymmword" | "zmmword"
 CMPOP: "<=" | ">=" | "==" | "!=" | "<" | ">"
 ADDOP: "+" | "-"
-NAME: /[A-Za-z_.][A-Za-z0-9_.]*/
+NAME: /[A-Za-z_.][A-Za-z0-9_]*(\.[A-Za-z0-9_]+)*(#[A-Za-z_][A-Za-z0-9_]*)?/  // acc#k: comptime name
 INT: /0x[0-9a-fA-F]+|[0-9]+/
 NUMBER: /[0-9]+(\.[0-9]+)?/
 PERCENT: "%"

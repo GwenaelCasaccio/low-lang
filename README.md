@@ -75,6 +75,7 @@ les contrats de performance peuvent donc tourner en CI.
 | fonction | `fn nom(a: rdi, n: rsi) { ... }` : paramètres liés aux registres (ABI System V) |
 | variable | `var acc: ymm0` : un nom = un registre physique, vérifié sans alias |
 | variable typée | `var acc: f32x8 = 0` (registre choisi par l'allocateur), `var i: i64 in rcx` (type + registre) ; paramètres `fn f(p: ptr, n: i64)` |
+| répétition | `comptime U = 4`, `comptime for k in 0..U { var acc#k: f32x8 = 0 }` : copié à la compilation |
 | expression | `acc += x * [b + i*4]`, `h = (h ^ k) * 31 + (k >> 7)`, `[p + 8] += 1` ; voir « Couche haut niveau » |
 | instruction | mnémonique x86 Intel, opérandes = variables, registres, immédiats, `[base + index*k + disp]` |
 | boucle | `do { ... } while (i < n)` → `cmp` + `jcc` (non signé : `jb`) ; `while (signed i < n)` → `jl` |
@@ -93,7 +94,7 @@ arité des instructions.
 
 Le langage bas niveau reste le socle : chaque expression se traduit en instructions par
 des **règles fixes** (pas d'optimiseur), et le résultat est montré à côté de la source.
-`examples/expr.cl` réécrit `sum` et `dot_4acc` ainsi, et obtient les mêmes cycles.
+`examples/expr.cl` réécrit `sum`, `dot_4acc` et `dot_8acc` ainsi, et obtient les mêmes cycles.
 
 ```
 fn dot(a: ptr, b: ptr, n: u64) {        // a → rdi, b → rsi, n → rdx (ABI System V)
@@ -128,6 +129,34 @@ fn dot(a: ptr, b: ptr, n: u64) {        // a → rdi, b → rsi, n → rdx (ABI 
   constante `0` existe (pas de diffusion implicite).
 - **Visibilité** : `cpu-lang asm` écrit l'expression en commentaire au-dessus de ses
   instructions ; la table des ports du rapport l'affiche en vert au-dessus d'elles.
+
+### Répétition à la compilation : `comptime`
+
+Dérouler une boucle, c'est recopier son corps avec d'autres registres et d'autres
+déplacements. `comptime` le génère, au lieu de l'écrire à la main ; le code produit est du
+langage ordinaire, et le rapport le montre déroulé.
+
+```
+fn dot(a: ptr, b: ptr, n: u64) {
+    comptime U = 4                      // une constante
+    var i: u64 = 0
+    var x: f32x8
+    comptime for k in 0..U {            // recopié pour k = 0, 1, 2, 3
+        var acc#k: f32x8 = 0            // acc0, acc1, acc2, acc3
+    }
+    do {
+        comptime for k in 0..U {
+            x = [a + i*4 + k*32]        // k*32 dans une adresse : un déplacement
+            acc#k += x * [b + i*4 + k*32]
+        }
+        i += 8 * U                      // replié : i += 32
+    } while (i < n)
+```
+
+`dot` (U = 4) et `dot8` (U = 8) dans `examples/expr.cl` ne diffèrent que par la constante
+et retrouvent les cycles de `dot_4acc` et `dot_8acc` écrits à la main (4,00 et 5,33).
+Une constante `comptime` est remplacée partout où un nom est attendu ; `acc#k` fabrique un nom ;
+les opérations entre constantes sont calculées ; au plus 256 copies par `comptime for`.
 
 ## Le simulateur
 
@@ -359,6 +388,7 @@ src/cpu_lang/
   bench.py       harness.c                 # mesure PMU sur le CPU réel
   exprs.py                                 # types, allocation, traduction des expressions
   calls.py                                 # registres écrits par un appel, valeurs écrasées
+  comptime.py                              # constantes et répétitions à la compilation
   report.py      cli.py                    # rendu terminal (Rich), CLI (Typer)
   tui.py                                   # vue interactive (Textual)
 ```
@@ -383,5 +413,6 @@ src/cpu_lang/
 - [ ] iTLB, géométrie de l'uop cache, L1i partageant le L2 avec les données
 - [x] Vue interactive (Textual) : `cpu-lang tui`
 - [x] Couche haut niveau 1 : types, allocation visible, expressions
-- [ ] Couche haut niveau 2 : `comptime for` (déroulage généré), puis `schedule` (calcul séparé de sa planification)
+- [x] Couche haut niveau 2 : `comptime for` (déroulage généré)
+- [ ] Couche haut niveau 3 : `schedule` (calcul séparé de sa planification)
 - [ ] Spill visible quand les registres manquent

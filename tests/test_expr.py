@@ -109,7 +109,8 @@ def test_same_cycles_as_hand_written(examples: Path) -> None:
     a = analyze_loop(by_hand, by_hand.loops()[0], GOLDEN_COVE, 100)
     b = analyze_loop(generated, generated.loops()[0], GOLDEN_COVE, 100)
     assert b.cycles_per_iter == pytest.approx(a.cycles_per_iter, abs=0.05)
-    assert b.allocation["acc0"] == "ymm0"
+    assert b.allocation["x"] == "ymm0"  # declared first
+    assert b.allocation["acc0"] == "ymm1"
 
 
 def test_register_latency_not_flags_latency(examples: Path) -> None:

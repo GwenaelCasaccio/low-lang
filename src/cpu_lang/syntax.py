@@ -182,7 +182,23 @@ class Distribution:
         return f"{self.kind}({', '.join(map(str, self.args))})"
 
 
-type Stmt = VarDecl | Instr | Assign | Label | Loop | If
+@dataclass(frozen=True)
+class ComptimeFor:
+    var: str
+    lo: int | str  # a constant or the name of a `comptime` constant
+    hi: int | str
+    body: tuple[Stmt, ...]
+    line: int
+
+
+@dataclass(frozen=True)
+class ComptimeLet:
+    name: str
+    value: int
+    line: int
+
+
+type Stmt = VarDecl | Instr | Assign | Label | Loop | If | ComptimeFor | ComptimeLet
 
 
 @dataclass(frozen=True)

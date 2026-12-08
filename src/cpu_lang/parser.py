@@ -170,6 +170,16 @@ class _ToSyntax(Transformer[Token, s.Module]):
         lhs, op, rhs = ch[1:] if signed else ch
         return s.Cond(lhs, str(op), rhs, meta.line, signed)
 
+    def comptime_for(self, meta: Meta, ch: list[Any]) -> s.ComptimeFor:
+        var, lo, hi, body = ch
+        return s.ComptimeFor(str(var), lo, hi, body, meta.line)
+
+    def comptime_let(self, meta: Meta, ch: list[Token]) -> s.ComptimeLet:
+        return s.ComptimeLet(str(ch[0]), _int(ch[1]), meta.line)
+
+    def bound_name(self, meta: Meta, ch: list[Token]) -> str:
+        return str(ch[0])
+
     def label(self, meta: Meta, ch: list[Token]) -> s.Label:
         return s.Label(str(ch[0]), meta.line)
 
@@ -214,8 +224,14 @@ def parse(source: str) -> s.Module:
     except UnexpectedInput as e:
         raise ParseError(f"syntaxe invalide près de {e.get_context(source).strip()!r}", e.line, e.column) from e
     try:
-        return _ToSyntax().transform(tree)
+        module = _ToSyntax().transform(tree)
     except VisitError as e:
         if isinstance(e.orig_exc, ParseError):
             raise e.orig_exc from None
         raise
+    from cpu_lang.comptime import ComptimeError, expand  # noqa: PLC0415  (comptime imports this module)
+
+    try:
+        return expand(module)
+    except ComptimeError as e:
+        raise ParseError(str(e), e.line, 1) from None
