@@ -19,6 +19,7 @@ from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 
 from cpu_lang import isa
+from cpu_lang.exprs import ELEM_SIZE
 from cpu_lang.ir import ImmOp, IrFunction, IrInstr, IrLoop, LabelOp, MemOp, Program, RegOp
 from cpu_lang.registers import RegClass, reg_info
 from cpu_lang.sim.code import CodeError, loop_code
@@ -26,6 +27,7 @@ from cpu_lang.syntax import BranchProfile, Distribution
 
 MASK = (1 << 64) - 1
 BUFFER_BASE = 0x1000_0000
+GLOBALS_BASE = 0x40_0000  # globals: near the code, like a non-PIE executable's data
 BUFFER_STRIDE = 0x1_0000_0000  # 4 GiB apart: buffers never overlap or alias in the caches by accident
 STACK_TOP = 0x7FFF_0000_0000 - 8  # rsp at the function entry (return address just pushed)
 
@@ -77,8 +79,15 @@ class Buffer:
     base: int
     contents: Distribution | None
     length: int  # elements, for sorted()
+    table: tuple[int | float, ...] | None = None  # a global: its initial values (elements of `elem` bytes)
+    elem: int = 8
 
     def value(self, address: int, size: int) -> int | None:
+        if self.table is not None:
+            k = (address - self.base) // self.elem
+            if size != self.elem or not 0 <= k < len(self.table) or isinstance(self.table[k], float):
+                return None
+            return int(self.table[k]) & ((1 << (8 * size)) - 1)
         if self.contents is None:
             return None
         k = (address - self.base) // max(size, 1)
@@ -104,6 +113,7 @@ class _Machine:
         self.buffers = buffers
         self.stack: dict[int, int | None] = {}  # values pushed (return addresses: None)
         self.regs["rsp"] = STACK_TOP
+        self.symbols = {b.name: b.base for b in buffers if b.table is not None}  # globals
 
     # --- values -----------------------------------------------------------
     def known(self, op: RegOp | ImmOp | MemOp | LabelOp) -> bool:
@@ -122,6 +132,8 @@ class _Machine:
 
     def address(self, mem: MemOp) -> int:
         addr = mem.disp
+        if mem.symbol is not None:
+            return (self.symbols.get(mem.symbol, GLOBALS_BASE) + addr) & MASK
         for name, scale in ((mem.base, 1), (mem.index, mem.scale)):
             if name is not None:
                 reg = RegOp(name)
@@ -137,7 +149,8 @@ class _Machine:
         if size == 8 and address in self.stack:  # pushed, spilled, or a stack argument
             return self.stack[address]
         for b in self.buffers:
-            if b.base <= address < b.base + BUFFER_STRIDE:
+            end = b.base + (b.elem * len(b.table) if b.table is not None else BUFFER_STRIDE)
+            if b.base <= address < end:
                 return b.value(address, size)
         return None
 
@@ -399,6 +412,13 @@ def setup(fn: IrFunction, data: dict[str, int]) -> tuple[dict[str, int], list[Bu
             base = BUFFER_BASE + len(buffers) * BUFFER_STRIDE + data.get(f"{name}.offset", 0)
             buffers.append(Buffer(name, base, fn.contents.get(name), length))
             regs[info.canonical] = base
+    offset = 0
+    for g in fn.globals.values():  # .rodata / .data / .bss: one block, after the code
+        size = ELEM_SIZE[g.kind]
+        offset = -(-offset // 32) * 32
+        values = g.values or (0,) * (g.count or 1)
+        buffers.append(Buffer(g.name, GLOBALS_BASE + offset, None, g.count or 1, values, size))
+        offset += size * (g.count or 1)
     return regs, buffers
 
 

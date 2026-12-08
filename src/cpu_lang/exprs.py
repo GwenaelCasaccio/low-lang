@@ -229,6 +229,7 @@ class Allocation:
     reserved: set[str]  # canonical registers of all variables and the registers named in the code
     errors: list[tuple[int, str]]
     spills: dict[str, int] = dataclasses.field(default_factory=dict)  # variable -> displacement from rsp
+    arrays: dict[str, int] = dataclasses.field(default_factory=dict)  # local array -> displacement from rsp
     frame: int = 0  # bytes reserved by `sub rsp, frame` (0: spills in the red zone, below rsp)
     saved: list[str] = dataclasses.field(default_factory=list)  # callee-saved registers taken: push/pop
     # integer parameters beyond the 6th: System V passes them on the stack, at [rsp + 8], [rsp + 16]...
@@ -264,7 +265,11 @@ def fn_calls(f: s.Function) -> list[s.FnCall]:
         match st:
             case s.CallStmt(call):
                 out.append(call)
-            case s.Assign(value=s.FnCall() as call) | s.Return(value=s.FnCall() as call):
+            case (
+                s.Assign(value=s.FnCall() as call)
+                | s.Return(value=s.FnCall() as call)
+                | s.VarDecl(init=s.FnCall() as call)
+            ):
                 out.append(call)
     return out
 
@@ -415,14 +420,26 @@ def allocate(
     spilled = [(d, t) for d, t in auto if d.name in in_memory and d.name not in out.stack_args]
     why = _no_spill(f) if spilled else None
     offsets: dict[str, int] = {}
+    sizes: dict[str, int] = {}
     end = 0
     for d, t in spilled:
         size = t.bits // 8
         start = -(-end // size) * size  # aligned on its size
         offsets[d.name] = start
         end = start + size
+    for d in decls:  # local arrays: after the spills
+        if not d.kind.startswith("["):
+            continue
+        elem, count = d.kind[1:-1].split("; ")
+        if elem not in ELEM_SIZE or not count.isdigit():
+            continue
+        size = ELEM_SIZE[elem] * int(count)
+        align = 32 if size >= 32 else ELEM_SIZE[elem]
+        start = -(-end // align) * align
+        offsets[d.name], sizes[d.name] = start, size
+        end = start + size
     # a frame when spills cannot use the red zone, or for typed calls (rsp aligned, stack arguments)
-    frame = (bool(spilled) and (bool(callees(f)) or end > RED_ZONE)) or strict
+    frame = (bool(spilled or sizes) and (bool(callees(f)) or end > RED_ZONE)) or strict
     if frame:  # rsp 16-aligned at the calls: return address + pushes + frame = 0 mod 16
         total = outgoing + end
         out.frame = total + (8 - (total + 8 * len(out.saved)) % 16) % 16
@@ -447,6 +464,8 @@ def allocate(
     for name in out.stack_args:
         if name in in_memory:
             out.spills[name] = out.entry_offset(name)
+    for name, size in sizes.items():
+        out.arrays[name] = outgoing + offsets[name] if frame else -(offsets[name] + size)
     return out
 
 
@@ -541,6 +560,8 @@ def live_ranges(f: s.Function) -> LiveRanges | None:
                 case s.VarDecl(name=name, init=init):
                     touch(_names(init))
                     touch(iter([name]), write=True)
+                    if isinstance(init, s.FnCall):
+                        calls.append(pos)
                     if id(st) in dividing:
                         divs.append(pos)
                 case s.Assign(target, op, value):
@@ -766,6 +787,9 @@ class Lowerer:
                 return name(r)
             case ImmOp(v):
                 return str(v)
+            case MemOp() if op.symbol is not None:
+                disp = f" {'-' if op.disp < 0 else '+'} {abs(op.disp)}" if op.disp else ""
+                return f"{op.size + ' ' if op.size else ''}[{op.symbol}{disp}]"
             case MemOp():
                 parts = [name(op.base)] if op.base else []
                 if op.index:
@@ -967,6 +991,8 @@ class Lowerer:
         if len(names) > 1:
             raise self.fail(f"'{base}[{index}]': un seul indice variable (une adresse x86 a un seul index)")
         terms = [s.MemTerm(base)]
+        if base in self.fn.arrays:  # a local array: [rsp + i*4 + its displacement]
+            terms = [s.MemTerm("rsp"), s.MemTerm(None, disp=self.fn.arrays[base])]
         for n, c in names.items():
             if c * size not in (1, 2, 4, 8):
                 raise self.fail(f"'{base}[{index}]': échelle {c} × {size} o = {c * size} (x86: 1, 2, 4 ou 8)")
@@ -1171,6 +1197,16 @@ class Lowerer:
             case s.Mem() if e in self.narrow:
                 mnemonic, bits = ext_load(self.narrow[e])
                 self.raw(mnemonic, RegOp(sized(t.info.canonical, RegClass.GPR, bits)), self.operand(e))
+            case s.Name(ident) if ident in self.fn.arrays:  # a local array as a value: its address
+                self.raw(
+                    "lea",
+                    RegOp(sized(t.info.canonical, RegClass.GPR, 64)),
+                    MemOp("rsp", None, 1, self.fn.arrays[ident]),
+                )
+            case s.AddrOf(symbol):
+                self.raw(
+                    "lea", RegOp(sized(t.info.canonical, RegClass.GPR, 64)), MemOp("rip", None, 1, 0, None, symbol)
+                )
             case s.Convert(kind, arg):
                 self.convert_int(TYPES[kind], arg, t)
             case s.Imm(0):
@@ -1190,6 +1226,8 @@ class Lowerer:
     def int_simple(self, e: s.Expr) -> bool:
         if isinstance(e, s.Mem):
             return e not in self.narrow
+        if isinstance(e, s.Name) and e.ident in self.fn.arrays:
+            return False
         return isinstance(e, s.Name) or (isinstance(e, s.Imm) and _fits32(e.value))
 
     def setcc(self, e: s.BinOp, t: RegOp) -> None:
@@ -1457,6 +1495,10 @@ class Lowerer:
                 typed = [t for n in _leaves(stmt.value) if (t := self._known_type(n)) is not None]
                 t = typed[0] if typed else TYPES["u64"]
             self.type = t
+            element = isinstance(stmt.target, s.Index)
+            written = stmt.target.base if isinstance(stmt.target, s.Index) else str(stmt.target)
+            if written in self.fn.readonly and (element or written in self.fn.spills):  # not the pointer set at entry
+                raise self.fail(f"'{written}' est une constante (.rodata) : on ne l'écrit pas")
             div = stmt.op if stmt.op in ("/", "%") else None
             if not stmt.op and isinstance(stmt.value, s.BinOp) and stmt.value.op in ("/", "%"):
                 div = stmt.value.op
@@ -1707,7 +1749,12 @@ def lower_call(fn: _Fn, call: s.FnCall, line: int, origin: str, target: s.Name |
                 if isinstance(a, s.Imm) and _fits32(a.value):
                     low.emit("mov", slot, ImmOp(a.value))
                     continue
-                if isinstance(a, s.Name) and a.ident not in fn.spills and t.cls is RegClass.GPR:
+                if (
+                    isinstance(a, s.Name)
+                    and a.ident not in fn.spills
+                    and a.ident not in fn.arrays
+                    and t.cls is RegClass.GPR
+                ):
                     low.type = t
                     low.check(a)
                     low.emit("mov", slot, low.reg(a))
@@ -1793,3 +1840,45 @@ def lower_return(fn: _Fn, stmt: s.Return) -> list[IrInstr]:
     fn.track(ir)
     low.out.append(ir)
     return low.out
+
+
+def lower_cond_index(fn: _Fn, c: s.Cond) -> tuple[list[IrInstr], s.Cond] | None:
+    """`a[i] op x` in a condition: against a constant, the element is compared in place
+    (`cmp byte ptr [a + i], 0`); otherwise it is loaded (movzx...) into a temporary first.
+    None after an error (reported)."""
+    if not isinstance(c.lhs, s.Index) and not isinstance(c.rhs, s.Index):
+        return [], c
+    low = _lowerer(fn, c.line, str(c))
+    sides: list[s.Operand] = []
+    temps: list[str] = []
+    try:
+        for side, other in ((c.lhs, c.rhs), (c.rhs, c.lhs)):
+            if not isinstance(side, s.Index):
+                sides.append(side)
+                continue
+            elem = low._pointee(side.base)
+            et = TYPES.get(elem or "")
+            if et is None or et.cls is not RegClass.GPR:
+                raise low.fail(f"({c}): comparaison d'entiers, '{side.base}' pointe des {elem}")
+            low.type = et
+            low.check_index(side.base, side.index)
+            mem = low.index_mem(side.base, side.index)
+            if isinstance(other, s.Imm) or (mem not in low.narrow and not isinstance(other, (s.Index, s.Mem))):
+                sides.append(mem if mem.size else dataclasses.replace(mem, size="qword"))
+                continue
+            tmp = fn.temp(RegClass.GPR, 64)
+            if tmp is None:
+                raise low.fail(f"({c}): plus de registre libre pour charger '{side}'")
+            temps.append(tmp)
+            low.gen_int(mem, RegOp(tmp))
+            sides.append(s.Name(tmp))
+    except _LoweringError:
+        return None
+    finally:
+        for tmp in temps:  # read by the cmp that follows at once
+            fn.release(tmp)
+    signed = c.signed or any(
+        isinstance(x, s.Index) and (t := TYPES.get(low._pointee(x.base) or "")) is not None and t.signed
+        for x in (c.lhs, c.rhs)
+    )
+    return low.out, dataclasses.replace(c, lhs=sides[0], rhs=sides[1], signed=signed)

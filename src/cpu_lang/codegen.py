@@ -4,11 +4,17 @@ from __future__ import annotations
 
 from collections.abc import Callable
 
+from cpu_lang.exprs import ELEM_SIZE
 from cpu_lang.ir import ImmOp, IrFunction, IrInstr, IrLabel, IrLoop, IrNode, IrOperand, LabelOp, MemOp, Program, RegOp
+from cpu_lang.syntax import Global
 
 
 def _mem(m: MemOp) -> str:
     parts: list[str] = []
+    if m.symbol is not None:
+        disp = f" {'-' if m.disp < 0 else '+'} {abs(m.disp)}" if m.disp else ""
+        prefix = f"{m.size} ptr " if m.size else ""
+        return f"{prefix}[rip + {m.symbol}{disp}]"
     if m.base:
         parts.append(m.base)
     if m.index:
@@ -83,5 +89,48 @@ def generate(program: Program, source_name: str = "<input>") -> str:
         out += ["", f"    .globl {f.name}", f"    .type {f.name}, @function", "    .p2align 6", f"{f.name}:"]
         _emit(f.body, out)
         out.append(f"    .size {f.name}, .-{f.name}")
+    out += data_sections(program.globals)
     out += ["", '    .section .note.GNU-stack,"",@progbits', ""]
     return "\n".join(out)
+
+
+_DIRECTIVE = {1: ".byte", 2: ".short", 4: ".long", 8: ".quad"}
+
+
+def data_sections(globals_: list[Global]) -> list[str]:
+    """const -> .rodata, global with values -> .data, global without -> .bss (zeros)."""
+    out: list[str] = []
+    for section, pick in (
+        (".section .rodata", lambda g: g.const),
+        (".data", lambda g: not g.const and any(g.values)),
+        (".bss", lambda g: not g.const and not any(g.values)),
+    ):
+        chosen = [g for g in globals_ if g.symbol and pick(g)]
+        if not chosen:
+            continue
+        out += ["", f"    {section}"]
+        for g in chosen:
+            size = ELEM_SIZE[g.kind]
+            total = size * (g.count or 1)
+            align = 32 if total >= 32 else size
+            out += [f"    .globl {g.name}", f"    .p2align {align.bit_length() - 1}", f"    .type {g.name}, @object"]
+            out.append(f"{g.name}:")
+            if g.text is not None:
+                out.append(f"    .asciz {_quoted(g.text)}")
+            elif section == ".bss":
+                out.append(f"    .zero {total}")
+            else:
+                values = g.values or (0,) * (g.count or 1)
+                if g.kind == "f32":
+                    out.append(f"    .float {', '.join(repr(float(v)) for v in values)}")
+                elif g.kind == "f64":
+                    out.append(f"    .double {', '.join(repr(float(v)) for v in values)}")
+                else:
+                    out.append(f"    {_DIRECTIVE[size]} {', '.join(str(int(v)) for v in values)}")
+            out.append(f"    .size {g.name}, {total}")
+    return out
+
+
+def _quoted(text: str) -> str:
+    escaped = text.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n").replace("\t", "\\t")
+    return f'"{escaped}"'

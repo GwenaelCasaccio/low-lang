@@ -55,6 +55,8 @@ class _ToSyntax(Transformer[Token, s.Module]):
                 module.functions.append(item)
             elif isinstance(item, s.Schedule):
                 module.schedules.append(item)
+            elif isinstance(item, s.Global):
+                module.globals.append(item)
             else:
                 module.target, module.uarch = item
         return module
@@ -170,6 +172,48 @@ class _ToSyntax(Transformer[Token, s.Module]):
 
     def kind(self, meta: Meta, ch: list[Token]) -> str:
         return str(ch[0])
+
+    def array_kind(self, meta: Meta, ch: list[Token]) -> str:
+        elem, count = ch
+        return f"[{elem}; {count}]"
+
+    def gnum(self, meta: Meta, ch: list[Token]) -> int | float:
+        tok = ch[0]
+        return float(tok) if tok.type == "FLOAT" else _int(tok)
+
+    def gneg(self, meta: Meta, ch: list[Token]) -> int:
+        return -_int(ch[0])
+
+    def ginit_list(self, meta: Meta, ch: list[int | float]) -> tuple[int | float, ...]:
+        return tuple(ch)
+
+    def ginit_str(self, meta: Meta, ch: list[Token]) -> str:
+        raw = str(ch[0])[1:-1]
+        return raw.encode("latin-1", "backslashreplace").decode("unicode_escape") if "\\" in raw else raw
+
+    def global_decl(self, meta: Meta, ch: list[Any]) -> s.Global:
+        gkind, name, kind, init = ch
+        const = str(gkind) == "const"
+        line = meta.line
+        if isinstance(init, str):  # a string: bytes, then a 0
+            data = init.encode()
+            return s.Global(str(name), "u8", len(data) + 1, (*data, 0), const, line, text=init)
+        values: tuple[int | float, ...] = init if isinstance(init, tuple) else (() if init is None else (init,))
+        if kind is None:
+            if init is None or isinstance(init, tuple):
+                raise ParseError(f"'{name}': précise le type (`{gkind} {name}: [u32; 4] = [...]`)", line, meta.column)
+            kind = "f64" if isinstance(init, float) else "u64"
+        if kind.startswith("["):
+            elem, count = kind[1:-1].split("; ")
+            if not count.isdigit():
+                raise ParseError(f"'{name}': taille d'un tableau global : un entier", line, meta.column)
+            n = int(count)
+            if values and len(values) != n:
+                raise ParseError(f"'{name}': {len(values)} valeur(s) pour {n} éléments", line, meta.column)
+            return s.Global(str(name), elem, n, values, const, line)
+        if const and init is None:
+            raise ParseError(f"const {name}: une valeur est nécessaire", line, meta.column)
+        return s.Global(str(name), str(kind), None, values, const, line)
 
     def ptr_kind(self, meta: Meta, ch: list[Token]) -> str:
         base, elem = ch

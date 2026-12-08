@@ -59,8 +59,18 @@ def parameters(f: s.Function) -> dict[str, int]:
 
 
 def expand(module: s.Module) -> s.Module:
-    """Expand every function, then add one function per schedule."""
-    functions = [dataclasses.replace(f, body=_block(f.body, {}, None, _params(f))) for f in module.functions]
+    """Expand every function, then add one function per schedule. Integer `const` are
+    constants in every function; a function that uses a global array gets a pointer to it."""
+    consts: Env = {}
+    for g in module.globals:
+        if not g.symbol:
+            value = g.values[0]
+            assert isinstance(value, int)
+            consts[g.name] = value
+    functions = [
+        dataclasses.replace(f, body=_with_globals(_block(f.body, consts, None, _params(f)), module.globals))
+        for f in module.functions
+    ]
     by_name = {f.name: f for f in module.functions}
     for sc in module.schedules:
         f = by_name.get(sc.function)
@@ -77,11 +87,42 @@ def expand(module: s.Module) -> s.Module:
                 f"(paramètres: {known})",
                 sc.line,
             )
-        body = _block(f.body, {}, dict(sc.args), _params(f))
+        body = _with_globals(_block(f.body, consts, dict(sc.args), _params(f)), module.globals)
         if sc.expects:
             body = _replace_expects(body, sc.expects)
         functions.append(dataclasses.replace(f, name=sc.name, body=body))
     return dataclasses.replace(module, functions=functions, schedules=[])
+
+
+def used_names(node: object) -> Iterator[str]:
+    """Every name a piece of syntax mentions (variables, bases of a[i], address terms)."""
+    match node:
+        case s.Name(ident):
+            yield ident
+        case s.Index(base, index):
+            yield base
+            yield from used_names(index)
+        case s.MemTerm(name=name) if name is not None:
+            yield name
+        case tuple() | list():
+            for x in node:
+                yield from used_names(x)
+        case _ if dataclasses.is_dataclass(node) and not isinstance(node, type):
+            for f in dataclasses.fields(node):
+                yield from used_names(getattr(node, f.name))
+
+
+def _with_globals(body: tuple[s.Stmt, ...], globals_: list[s.Global]) -> tuple[s.Stmt, ...]:
+    """A global array used by the function: a pointer variable of the same name, set at the
+    entry by `lea name, [rip + name]` (x86 has no [rip + index] form)."""
+    used = set(used_names(body))
+    first = next((st.line for st in body if hasattr(st, "line")), 0)
+    ptrs = tuple(
+        s.VarDecl(g.name, f"ptr<{g.kind}>", first, init=s.AddrOf(g.name))
+        for g in globals_
+        if g.count is not None and g.name in used
+    )
+    return ptrs + body
 
 
 def _replace_expects(stmts: tuple[s.Stmt, ...], expects: tuple[s.Expect, ...]) -> tuple[s.Stmt, ...]:
@@ -148,13 +189,21 @@ def _expr(e: s.Expr, env: Env, line: int) -> s.Expr:
         if isinstance(lhs, s.Imm) and isinstance(rhs, s.Imm) and e.op in _FOLD and not (e.op in "/%" and not rhs.value):
             return s.Imm(_FOLD[e.op](lhs.value, rhs.value))
         return s.BinOp(e.op, lhs, rhs)
+    if isinstance(e, s.AddrOf):
+        return e
     return _operand(e, env, line)
+
+
+def _side(x: s.Operand | s.Index, env: Env, line: int) -> s.Operand | s.Index:
+    if isinstance(x, s.Index):
+        return s.Index(_name(x.base, env, line), _expr(x.index, env, line))
+    return _operand(x, env, line)
 
 
 def _cond(c: s.CondExpr, env: Env) -> s.CondExpr:
     match c:
         case s.Cond():
-            return dataclasses.replace(c, lhs=_operand(c.lhs, env, c.line), rhs=_operand(c.rhs, env, c.line))
+            return dataclasses.replace(c, lhs=_side(c.lhs, env, c.line), rhs=_side(c.rhs, env, c.line))
         case s.BoolOp(op, lhs, rhs):
             return s.BoolOp(op, _cond(lhs, env), _cond(rhs, env))
         case s.Not(inner):
@@ -202,7 +251,10 @@ def _block(
                     out.extend(block(body, env | {var: value}))
             case s.VarDecl(name=name, line=line, init=init):
                 new_init = _expr(init, env, line) if init is not None else None
-                out.append(dataclasses.replace(st, name=_name(name, env, line), init=new_init))
+                kind = st.kind
+                if kind.startswith("[") and (count := kind[1:-1].split("; ")[-1]) in env:  # [f32; N]
+                    kind = kind.replace(f"; {count}]", f"; {env[count]}]")
+                out.append(dataclasses.replace(st, name=_name(name, env, line), init=new_init, kind=kind))
                 decls[_name(name, env, line)] = st.kind
             case s.Instr(operands=ops, line=line):
                 out.append(dataclasses.replace(st, operands=tuple(_operand(o, env, line) for o in ops)))

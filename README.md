@@ -111,6 +111,7 @@ sur son cœur ; sur un seul modèle, le rapport signale les contrats d'un autre 
 | appel à la main | `call f` (fonction du même fichier), `push`/`pop`, `ret` |
 | condition | `if (x >= 128) { ... } else { ... }` → `cmp` + saut inverse ; `else if`, `&&`, `\|\|`, `!` ; `@branch(taken = 30%)` ou `@branch(pattern = "TTN")` |
 | types | `u8 u16 u32 u64 i8 i16 i32 i64 bool f32 f64`, vecteurs `f32x8`..., `ptr<T>` ; conversions `u8(x)`, `f32(i)`, `i64(f)` ; `b = x < y` (setcc) ; `if (b)` |
+| données | `const N = 64`, `const T: [u8; 4] = [1, 2, 3, 4]`, `const MSG = "salut"` (.rodata), `global hits: u64 = 0` (.data/.bss), `var buf: [f32; 64]` (pile) |
 | division | `q = a / b`, `r = a % b`, `x /= n` : `div`/`idiv` (rdx:rax), par 2^k non signé : `shr`/`and` ; flottants : `vdivss`/`vdivps` |
 | contrôle | `while (c) { ... }`, `for (i = 0; i < n; i += 1) { ... }`, `break`, `continue` ; blocs d'une ligne : `if (x > K) { x = K }` |
 | données | `@data(n = 1000000, a = uniform(0, 255))` avant `fn` : valeurs des paramètres et contenu des tableaux (`uniform`, `sorted`, `const`, `ramp`) |
@@ -636,6 +637,30 @@ pour `u8`, `u16`, `u32`, `bool` ; signe pour `i8`, `i16`, `i32`. Chaque extensio
   Ces coûts viennent de la table manuelle (approximations : les données uops.info extraites ne
   couvrent pas encore `div` ni les conversions).
 
+### Constantes, globales, chaînes, tableaux locaux
+
+`examples/data.cl`. Où vit chaque donnée, et ce que coûte d'y accéder, se lit dans l'assembleur :
+
+- **`const N = 16`** : remplacée par sa valeur partout (aucune mémoire), y compris dans une
+  taille de tableau (`var h: [u64; N]`).
+- **`const POP: [u8; 16] = [...]`, `const MSG = "..."`** : en `.rodata` (une chaîne finit
+  par 0). x86 n'a pas d'adressage `[rip + index]` : une fonction qui lit `POP[i]` reçoit à
+  l'entrée un pointeur du même nom, `lea POP, [rip + POP]`, qui prend un registre (visible
+  dans l'allocation). Écrire dans une constante est une erreur.
+- **`global calls: u64 = 0`** : en `.data` (ou `.bss` s'il vaut 0), lu et écrit en place
+  (`add qword ptr [rip + calls], 1`) : une lecture-écriture mémoire par accès, comme une
+  variable évincée. Un scalaire global est `u64`/`i64`/`f32`/`f64` ; `const SCALE: f32 = 0.5`
+  va en `.rodata` (`vmulss x, x, dword ptr [rip + SCALE]`). Les globales sont exportées
+  (`.globl`) : le C les voit.
+- **`var h: [u64; 16]`** : sur la pile, adressé depuis rsp (`[rsp + x*8 - 128]`) : dans la
+  zone rouge si la fonction n'appelle rien et que tout tient en 128 octets, sinon dans le
+  cadre (`sub rsp`). Passé à une fonction, c'est son adresse (`lea rdi, [rsp + 16]`).
+- **`a[i]` dans une condition** : contre une constante, lu en place (`cmp byte ptr [MSG + n], 0`,
+  `while (MSG[n] != 0)`), sinon chargé d'abord.
+- **limite** : le simulateur suit la dépendance store → load pour un emplacement fixe de la
+  pile, pas pour une adresse calculée. `h[x] += 1` (histogramme) est annoncé à 1 c/itér.,
+  alors que deux octets égaux à la suite attendent le transfert store → load.
+
 ### Fonctions typées
 
 `fn f(a: ptr<f32>, n: u64) -> f32` déclare ses paramètres et son résultat ; `y = f(a, n)`,
@@ -888,7 +913,9 @@ src/cpu_lang/
 - [x] Allocation par durée de vie (registres réutilisés entre variables qui ne coexistent pas)
 - [x] Contrôle de flux : `while`, `for` à l'exécution, `break`, `continue`, `else if`, `&&`, `||`
 - [x] Types : entiers 8/16/32 bits, `bool`, conversions, `/` et `%` (diviseur non pipeliné modélisé)
-- [ ] Données : `struct`, tableaux locaux, globales et constantes, chaînes
+- [x] Données : tableaux locaux, globales et constantes (.rodata/.data/.bss), chaînes
+- [ ] `struct`
+- [ ] Simulation : dépendance store → load à une adresse calculée (histogramme)
 - [ ] Programmes autonomes : `extern fn` (libc), `cpu-lang build`, `main`, infos de débogage
 - [ ] GEMM : n quelconque (stores masqués `vmaskmovps`), plusieurs cœurs
 - [x] Spill visible quand les registres manquent (zone rouge, transfert store→load)

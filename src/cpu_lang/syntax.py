@@ -34,6 +34,7 @@ class MemTerm:
 class Mem:
     terms: tuple[MemTerm, ...]
     size: str | None = None
+    symbol: str | None = None  # a global: [rip + symbol + disp]
 
     def __str__(self) -> str:
         parts: list[str] = []
@@ -127,7 +128,17 @@ class Convert:
         return f"{self.kind}({self.arg})"
 
 
-type Expr = Operand | BinOp | Index | Call | FnCall | Convert
+@dataclass(frozen=True)
+class AddrOf:
+    """Address of a global (`lea r, [rip + table]`): how a function reaches a global array."""
+
+    symbol: str
+
+    def __str__(self) -> str:
+        return f"&{self.symbol}"
+
+
+type Expr = Operand | BinOp | Index | Call | FnCall | Convert | AddrOf
 
 
 @dataclass(frozen=True)
@@ -168,6 +179,10 @@ class VarDecl:
     pin: str | None = None
     init: Expr | None = None
 
+    def __str__(self) -> str:
+        pin = f" in {self.pin}" if self.pin else ""
+        return f"var {self.name}: {self.kind}{pin}" + (f" = {self.init}" if self.init is not None else "")
+
 
 @dataclass(frozen=True)
 class Expect:
@@ -185,9 +200,9 @@ class Expect:
 
 @dataclass(frozen=True)
 class Cond:
-    lhs: Operand
+    lhs: Operand | Index  # a[i] is loaded (or read in place against a constant) before the cmp
     op: str
-    rhs: Operand
+    rhs: Operand | Index
     line: int
     signed: bool = False
 
@@ -432,8 +447,29 @@ class Schedule:
 
 
 @dataclass
+@dataclass(frozen=True)
+class Global:
+    """`const N = 64` (a compile-time constant), `const T: [u8; 4] = [1, 2, 3, 4]` and
+    `const MSG = "salut"` (.rodata), `global hits: u64 = 0`, `global buf: [f32; 256]` (.data, .bss)."""
+
+    name: str
+    kind: str  # element type
+    count: int | None  # None: a scalar
+    values: tuple[int | float, ...]  # empty: zeros
+    const: bool
+    line: int
+    text: str | None = None  # a string (bytes then a 0)
+
+    @property
+    def symbol(self) -> bool:
+        """Lives in memory (everything but an integer `const` scalar, which is substituted)."""
+        return not (self.const and self.count is None and self.kind not in ("f32", "f64"))
+
+
+@dataclass
 class Module:
     functions: list[Function] = field(default_factory=list)
     schedules: list[Schedule] = field(default_factory=list)
     target: str | None = None
     uarch: str | None = None
+    globals: list[Global] = field(default_factory=list)

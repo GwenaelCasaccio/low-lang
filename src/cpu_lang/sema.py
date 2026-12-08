@@ -72,6 +72,8 @@ class _Fn:
     alloc: exprs.Allocation = field(default_factory=lambda: exprs.Allocation({}, set(), []))
     live_temps: set[str] = field(default_factory=set)  # canonical registers of temporaries in use
     spills: dict[str, s.Mem] = field(default_factory=dict)  # variable kept in memory -> its slot
+    arrays: dict[str, int] = field(default_factory=dict)  # local array -> displacement from rsp
+    readonly: set[str] = field(default_factory=set)  # const globals (in .rodata)
     signatures: dict[str, s.Function] = field(default_factory=dict)  # functions of the program
     loop_stack: list[_LoopLabels] = field(default_factory=list)  # enclosing loops: break / continue
     ret: exprs.Type | None = None  # `-> type`: type of the result
@@ -131,6 +133,15 @@ class _Fn:
 
     def declare(self, name: str, kind: str, pin: str | None, line: int) -> None:
         """`var name: kind [in pin]` or a parameter: kind is a type or a register."""
+        if kind.startswith("["):  # a local array: on the stack, reached from rsp
+            elem, count = kind[1:-1].split("; ")
+            t = exprs.type_of(f"ptr<{elem}>")
+            if t is None or not count.isdigit() or name not in self.alloc.arrays:
+                self.error(line, f"'{name}': tableau [T; N] avec T parmi {', '.join(exprs.ELEM_SIZE)} et N entier")
+                return
+            self.arrays[name] = self.alloc.arrays[name]
+            self.types[name] = t
+            return
         t = exprs.type_of(kind)
         if t is None:
             info = reg_info(kind)
@@ -163,7 +174,7 @@ class _Fn:
             self.types[name] = t
 
     def var_type(self, name: str, line: int) -> exprs.Type | None:
-        if name in self.types and (name in self.names or name in self.spills):
+        if name in self.types and (name in self.names or name in self.spills or name in self.arrays):
             return self.types[name]
         reg = self.resolve_reg(name, line)
         info = reg_info(reg) if reg is not None else None
@@ -193,6 +204,7 @@ class _Fn:
 
     def compare(self, c: s.Cond) -> s.Instr:
         """cmp of a condition; a variable kept in memory is read in place (one side at most)."""
+        assert not isinstance(c.lhs, s.Index) and not isinstance(c.rhs, s.Index)  # see exprs.lower_cond_index
         lhs, rhs = self.unspill(c.lhs), self.unspill(c.rhs)
         if isinstance(lhs, s.Mem) and isinstance(rhs, s.Mem) and lhs != c.lhs:
             self.error(c.line, f"({c}): deux opérandes en mémoire, x86 n'en compare qu'un")
@@ -216,6 +228,11 @@ class _Fn:
         return info.name
 
     def resolve_mem(self, mem: s.Mem, line: int) -> MemOp | None:
+        if mem.symbol is not None:  # [rip + symbol + disp]: no index register in this form
+            if any(term.name is not None for term in mem.terms):
+                self.error(line, f"'{mem.symbol}': une adresse [rip + ...] ne prend pas de registre")
+                return None
+            return MemOp("rip", None, 1, sum(term.disp for term in mem.terms), mem.size, mem.symbol)
         base: str | None = None
         index: str | None = None
         scale = 1
@@ -353,7 +370,13 @@ def _focus(fn: _Fn, stmt: s.Stmt) -> None:
         case s.CallStmt(call):
             fn.focus(exprs.names_of(call))
         case s.Return(value):
-            fn.focus(exprs.names_of(value))
+            names = set(exprs.names_of(value))
+            fn.focus(iter(names))
+            if fn.ret is not None:  # the result register shows as itself, not as a dead variable
+                result = exprs.return_register(fn.ret)
+                c = reg_info(result).canonical  # type: ignore[union-attr]
+                if fn.owner.get(c) not in names:
+                    fn.owner[c] = result
         case s.If(cond=c) | s.Loop(cond=c):
             fn.focus(exprs.cond_names(c))
 
@@ -366,7 +389,9 @@ def _lower_block(fn: _Fn, stmts: tuple[s.Stmt, ...]) -> list[IrNode]:
         match stmt:
             case s.VarDecl(name, kind, line, pin, init):
                 fn.declare(name, kind, pin, line)
-                if init is not None and (name in fn.names or name in fn.spills):  # spilled: stored
+                if isinstance(init, s.FnCall) and (name in fn.names or name in fn.spills):
+                    out.extend(exprs.lower_call(fn, init, line, str(stmt), s.Name(name)))
+                elif init is not None and (name in fn.names or name in fn.spills):  # spilled: stored
                     out.extend(exprs.lower_assign(fn, s.Assign(s.Name(name), "", init, line)))
             case s.Assign(target, op, s.FnCall() as call, line):
                 if op or not isinstance(target, s.Name):
@@ -434,7 +459,11 @@ def _cond_jumps(
     out: list[IrNode] = []
     match c:
         case s.Cond():
-            tc = fn.typed_cond(c)
+            lowered = exprs.lower_cond_index(fn, fn.typed_cond(c))
+            if lowered is None:
+                return out
+            out += lowered[0]
+            tc = lowered[1]
             if (cmp := _lower_instr(fn, fn.compare(tc))) is not None:
                 out.append(cmp)
             jcc = _jump(tc, inverse=not when)
@@ -672,6 +701,30 @@ def _with_vzeroupper(fn: _Fn, body: list[IrNode]) -> list[IrNode]:
     return walk(body)
 
 
+def _declare_globals(fn: _Fn, globals_: list[s.Global]) -> None:
+    """A global scalar is read and written in place ([rip + name]), like a spilled variable;
+    a global array is reached through a pointer of the same name (set by comptime)."""
+    for g in globals_:
+        if g.name in fn.functions:
+            fn.error(g.line, f"'{g.name}': une fonction porte déjà ce nom")
+        if g.const and g.count is not None:
+            fn.readonly.add(g.name)
+        if not g.symbol or g.count is not None:
+            continue
+        t = exprs.type_of(g.kind)
+        if t is None or t.pointee is not None or (t.cls is RegClass.VEC and not t.scalar):
+            fn.error(g.line, f"'{g.name}': type de global inconnu '{g.kind}'")
+            continue
+        if t.cls is RegClass.GPR and t.width < 64:
+            fn.error(g.line, f"'{g.name}': global {g.kind} : u64 / i64 (ou un tableau [{g.kind}; 1])")
+            continue
+        size = "qword" if t.cls is RegClass.GPR or t.elem == "f64" else "dword"
+        fn.spills[g.name] = s.Mem((), size, g.name)
+        fn.types[g.name] = t
+        if g.const:
+            fn.readonly.add(g.name)
+
+
 def _with_entry_moves(
     body: list[IrNode], alloc: exprs.Allocation, fn: _Fn, line: int, params: tuple[s.Param, ...] = ()
 ) -> list[IrNode]:
@@ -766,6 +819,7 @@ def analyze(module: s.Module, *, avx512: bool = False) -> tuple[Program, list[Di
             fn.error(line, msg)
         fn.defined.add("rsp")
         fn.pushed |= set(fn.alloc.saved)  # saved by the prologue that _with_saved adds
+        _declare_globals(fn, module.globals)
         for p in f.params:
             fn.declare(p.name, p.kind, p.pin, p.line)
             if (reg := fn.names.get(p.name)) is not None and (info := reg_info(reg)) is not None:
@@ -802,6 +856,7 @@ def analyze(module: s.Module, *, avx512: bool = False) -> tuple[Program, list[Di
         body = _with_entry_moves(body, fn.alloc, fn, f.line, f.params)
         ir = IrFunction(f.name, body, f.line, dict(fn.names), params, dict(f.data), dict(f.contents), allocated)
         ir.stack_args = dict(fn.alloc.stack_args)
+        ir.globals = {g.name: g for g in module.globals if g.symbol}
         writes[f.name] = calls.written_by(ir, written)
         lowered[f.name] = ir
     # recursion: what a function writes includes what its recursive calls write (fixed point)
@@ -817,4 +872,4 @@ def analyze(module: s.Module, *, avx512: bool = False) -> tuple[Program, list[Di
     for ir in lowered.values():
         diags.extend(calls.check_calls(ir, written))
     diags.sort(key=lambda d: d.line)
-    return Program([lowered[f.name] for f in module.functions]), diags
+    return Program([lowered[f.name] for f in module.functions], list(module.globals)), diags

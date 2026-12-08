@@ -8,7 +8,7 @@ from enum import StrEnum
 
 from cpu_lang import isa
 from cpu_lang.registers import RegInfo, reg_info
-from cpu_lang.syntax import BranchProfile, Distribution, Expect
+from cpu_lang.syntax import BranchProfile, Distribution, Expect, Global
 
 # @expect metrics. Numeric ones are compared to a number; `bottleneck` to the name of a bound.
 METRICS = frozenset({
@@ -42,10 +42,11 @@ class MemOp:
     scale: int = 1
     disp: int = 0
     size: str | None = None
+    symbol: str | None = None  # [rip + symbol + disp]: a global
 
     @property
     def address_regs(self) -> tuple[str, ...]:
-        return tuple(r for r in (self.base, self.index) if r is not None)
+        return tuple(r for r in (self.base, self.index) if r is not None and r != "rip")
 
 
 @dataclass(frozen=True)
@@ -165,6 +166,7 @@ class IrFunction:
     contents: dict[str, Distribution] = field(default_factory=dict)  # @data: buffer contents
     allocated: dict[str, str] = field(default_factory=dict)  # variable -> register chosen by the allocator
     stack_args: dict[str, int] = field(default_factory=dict)  # parameter passed on the stack -> [rsp + k] at entry
+    globals: dict[str, Global] = field(default_factory=dict)  # globals of the program (for the interpreter)
 
     def loops(self) -> list[IrLoop]:
         found: list[IrLoop] = []
@@ -203,6 +205,7 @@ class IrFunction:
 @dataclass
 class Program:
     functions: list[IrFunction]
+    globals: list[Global] = field(default_factory=list)
 
     def function(self, name: str) -> IrFunction | None:
         return next((f for f in self.functions if f.name == name), None)
