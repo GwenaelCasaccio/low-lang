@@ -107,7 +107,7 @@ sur son cœur ; sur un seul modèle, le rapport signale les contrats d'un autre 
 | expression | `acc += x * [b + i*4]`, `h = (h ^ k) * 31 + (k >> 7)`, `[p + 8] += 1` ; voir « Couche haut niveau » |
 | instruction | mnémonique x86 Intel, opérandes = variables, registres, immédiats, `[base + index*k + disp]` |
 | boucle | `do { ... } while (i < n)` → `cmp` + `jcc` (non signé : `jb`) ; `while (signed i < n)` → `jl` |
-| contrat | `@expect(cycles_per_iter <= 1.5)`, `cycles_per_element`, `uops_per_iter`, `l1_misses_per_iter`, `mispredicts_per_iter`, `spills_per_iter`, `footprint_kib`, `useful_bytes_ratio`, `bottleneck == ports` ; code : `code_lines`, `code_uops`, `branch_sites`, `l1i_misses_per_iter`, `frontend == lsd` |
+| contrat | `@expect(cycles_per_iter <= 1.5)`, `cycles_per_element`, `uops_per_iter`, `l1_misses_per_iter`, `mispredicts_per_iter`, `spills_per_iter`, `footprint_kib`, `useful_bytes_ratio`, `dtlb_misses_per_iter`, `page_walks_per_iter`, `bottleneck == ports` ; code : `code_lines`, `code_uops`, `branch_sites`, `l1i_misses_per_iter`, `frontend == lsd` |
 | saut libre | `fin:` puis `jne fin`, `jmp fin` ; `@branch(taken = 5%)` devant un saut conditionnel ; un saut vers un label hors de la boucle la termine |
 | fonction typée | `fn sq(x: f32) -> f32 { return x * x }`, `y = sq(a[i])`, `f(a, n)` : arguments et résultat System V ; `ret` (et `vzeroupper` si des ymm servent) implicites en fin de fonction |
 | appel à la main | `call f` (fonction du même fichier), `push`/`pop`, `ret` |
@@ -740,6 +740,13 @@ Où vit chaque donnée, à l'octet près :
   occupées. `global buf: [f32; 256] align 64` la pose sur une ligne ; l'assembleur
   (`.p2align`) et le simulateur la placent de la même façon (mêmes lignes coupées, même
   aliasing 4K).
+- **TLB de données** : chaque accès traduit sa page (DTLB de premier niveau, STLB, puis
+  parcours de la table des pages, ≈30 cycles ajoutés au load). Une colonne de matrice
+  (un saut de 32 Kio par accès, 4096 pages pour 2048 entrées de STLB) parcourt la table à
+  chaque accès ; `@data(page_kib = 2048)` simule des pages de 2 Mio, qui couvrent tout avec
+  64 pages. Métriques `dtlb_misses_per_iter`, `page_walks_per_iter`. Les pénalités sont des
+  approximations publiées, à calibrer (les compteurs `DTLB_LOAD_MISSES.*` demandent
+  `perf_event_paranoid ≤ 2`).
 - **pile de chaque fonction** : registres sauvegardés, zone rouge ou cadre, adresse de chaque
   variable évincée et de chaque tableau local, et l'**alignement réellement garanti** : rsp
   vaut 8 mod 16 à l'entrée, un cadre l'aligne sur 16, jamais sur 32. Un tableau de flottants
@@ -1018,6 +1025,7 @@ src/cpu_lang/
 - [x] Programmes autonomes : `extern fn` (libc, variadiques), `cpu-lang build` → exécutable avec `main`, `.loc`
 - [x] Littéraux flottants (constantes .rodata, vecteur entier) et chaînes dans les expressions
 - [x] Mémoire : octets utiles par ligne, `cpu-lang layout`, contrats de `struct`, `align` des globales
+- [x] TLB de données (DTLB, STLB, parcours de table), pages de 2 Mio (`@data(page_kib = 2048)`)
 - [ ] Allocation : registres écrits par chaque appel (aujourd'hui : l'union sur la fonction)
 - [ ] Modules (`import`), bibliothèque standard, blocs de test
 - [ ] GEMM : n quelconque (stores masqués `vmaskmovps`), plusieurs cœurs

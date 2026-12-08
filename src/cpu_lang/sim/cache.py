@@ -14,7 +14,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
-from cpu_lang.uarch.model import CacheSpec
+from cpu_lang.uarch.model import CacheSpec, TlbSpec
 
 LINE = 64
 PAGE_LINES = 4096 // LINE
@@ -41,6 +41,32 @@ class _Cache:
         elif len(s) >= self.spec.ways:
             del s[next(iter(s))]  # least recently used
         s[line] = None
+
+
+class Tlb:
+    """Data TLBs in front of the caches: a first level (per page size) and the STLB, LRU per
+    set like a cache whose 'lines' are pages. `translate` returns the cycles a miss adds."""
+
+    def __init__(self, spec: TlbSpec, page: int) -> None:
+        self.spec = spec
+        self.shift = page.bit_length() - 1
+        l1 = spec.l1_2m if page > 4096 else spec.l1_4k
+        self.l1 = _Cache(CacheSpec("DTLB", l1 * LINE, min(spec.l1_ways, l1), 0, 0.0))
+        self.l2 = _Cache(CacheSpec("STLB", spec.stlb * LINE, spec.stlb_ways, 0, 0.0))
+        self.misses = 0  # first level
+        self.walks = 0  # second level too: page walk
+
+    def translate(self, address: int) -> int:
+        page = address >> self.shift
+        if self.l1.lookup(page):
+            return 0
+        self.misses += 1
+        self.l1.insert(page)
+        if self.l2.lookup(page):
+            return self.spec.stlb_latency
+        self.walks += 1
+        self.l2.insert(page)
+        return self.spec.stlb_latency + self.spec.walk_latency
 
 
 @dataclass

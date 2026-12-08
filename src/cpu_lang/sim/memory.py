@@ -7,7 +7,7 @@ from collections.abc import Iterator
 from dataclasses import dataclass, field
 
 from cpu_lang.ir import IrFunction, IrLoop, MemOp
-from cpu_lang.sim.cache import LINE, Hierarchy
+from cpu_lang.sim.cache import LINE, Hierarchy, Tlb
 from cpu_lang.sim.interp import AffinePlan, Execution, affine_plan, execute
 from cpu_lang.uarch.model import Uarch
 
@@ -36,6 +36,23 @@ class MemoryProfile:
     splits: Counter[int] = field(default_factory=Counter)
     executions: Counter[int] = field(default_factory=Counter)
     useful_bytes: int = 0  # distinct bytes read or written, within the lines touched (footprint)
+    page: int = 4096  # page size of the data (@data(page_kib = 2048): huge pages)
+    pages: int = 0  # distinct pages touched by one call
+    dtlb_misses: int = 0  # first-level DTLB misses (STLB hits or walks)
+    page_walks: int = 0  # STLB misses
+    tlb_window: dict[tuple[int, int], int] = field(default_factory=dict)  # (iteration, idx) -> extra cycles
+
+    @property
+    def dtlb_misses_per_iter(self) -> float:
+        return self.dtlb_misses / max(1, self.iterations)
+
+    @property
+    def page_walks_per_iter(self) -> float:
+        return self.page_walks / max(1, self.iterations)
+
+    def tlb_extra(self, iteration: int, idx: int) -> int:
+        span = max(1, min(self.iterations, len(self.window_iterations)))
+        return self.tlb_window.get((self.window_start + iteration % span, idx), 0)
 
     @property
     def useful_ratio(self) -> float:
@@ -97,10 +114,12 @@ def profile(
     warm: bool = True,
     prefetch: bool = True,
     run: Execution | None = None,
+    page: int = 4096,
 ) -> MemoryProfile:
     """Cache behaviour of the loop; `run`: an execution already made (loops with branches)."""
     max_iterations = max_iterations_for(loop)
     hierarchy = Hierarchy(ua.caches, prefetch=prefetch)
+    tlb = Tlb(ua.dtlb, page) if ua.dtlb is not None else None
     names = [s.name for s in ua.caches] + ["DRAM"]
     source, estimate, truncated = _accesses(fn, loop, data, max_iterations, run)
 
@@ -116,9 +135,15 @@ def profile(
         access = hierarchy.access
         for _, _, address, size, _ in stream():
             access(address, size)
+            if tlb is not None:
+                tlb.translate(address)
         hierarchy.fills = [0] * len(ua.caches)
+        if tlb is not None:
+            tlb.misses = tlb.walks = 0
 
-    prof = MemoryProfile(dict(data), warm, prefetch, names, 0, False, 0)
+    prof = MemoryProfile(dict(data), warm, prefetch, names, 0, False, 0, page=page)
+    tlb_window: dict[tuple[int, int], int] = {}
+    page_set: set[int] = set()
     used: dict[int, int] = {}  # line -> bitmask of the bytes accessed
     last_it = -1
     stores = 0
@@ -134,6 +159,8 @@ def profile(
     for seq, (it, idx, address, size, store) in enumerate(stream()):
         last_it = it
         level = access(address, size)
+        page_set.add(address // page)
+        extra = tlb.translate(address) if tlb is not None else 0
         start, end = address, address + size
         while start < end:  # an access may cross a line
             line, off = divmod(start, LINE)
@@ -150,6 +177,8 @@ def profile(
             continue
         per_instr.setdefault(idx, Counter())[level] += 1
         window[(it, idx)] = level
+        if extra:
+            tlb_window[(it, idx)] = extra
         if recent:
             hit = _aliased(recent, seq, address, size, in_flight)
             if hit is not None:
@@ -162,6 +191,10 @@ def profile(
     prof.window_start = max(0, prof.iterations // 2 - _WINDOW // 2)
     keep = prof.window_iterations
     prof.window = {k: v for k, v in window.items() if k[0] in keep}
+    prof.tlb_window = {k: v for k, v in tlb_window.items() if k[0] in keep}
+    prof.pages = len(page_set)
+    if tlb is not None:
+        prof.dtlb_misses, prof.page_walks = tlb.misses, tlb.walks
     n = max(1, prof.iterations)
     prof.traffic = [f * LINE / n for f in hierarchy.fills]
     prof.stores_per_iter = stores / n

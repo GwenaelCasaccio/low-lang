@@ -18,7 +18,7 @@ Load latencies: uops.info gives <= 5 cycles for `mov r64, m64`, and
 
 from __future__ import annotations
 
-from cpu_lang.uarch.model import CacheSpec, Cost, Uarch, ports
+from cpu_lang.uarch.model import CacheSpec, Cost, TlbSpec, Uarch, ports
 
 ALU = ports("0156B")
 NONE: tuple[frozenset[int], ...] = ()
@@ -53,6 +53,9 @@ GOLDEN_COVE = Uarch(
     ),
     dram_latency=400,
     fill_buffers=16,
+    # data TLBs (Intel optimization manual, Chips and Cheese): 96-entry load DTLB for 4 KiB pages,
+    # 32 for 2 MiB, 2048-entry STLB. Penalties are approximations, to calibrate (no PMU access).
+    dtlb=TlbSpec(l1_4k=96, l1_2m=32, l1_ways=6, stlb=2048, stlb_ways=16, stlb_latency=7, walk_latency=30),
     # Front-end (Intel optimization manual, Chips and Cheese): uop cache 4K uops, 8 uops/cycle;
     # 6 legacy decoders fed by 32 aligned bytes/cycle; 144-entry uop queue; one taken branch
     # per cycle; taken branches execute on p6 only (p0 handles predicted not-taken ones).

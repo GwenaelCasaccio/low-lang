@@ -21,7 +21,7 @@ penalty are estimates; load latencies are uops.info upper bounds.
 
 from __future__ import annotations
 
-from cpu_lang.uarch.model import CacheSpec, Cost, Uarch
+from cpu_lang.uarch.model import CacheSpec, Cost, TlbSpec, Uarch
 
 NAMES = (
     "alu0", "alu1", "alu2", "alu3",
@@ -62,6 +62,8 @@ GRACEMONT = Uarch(
         CacheSpec("L3", 18 * 1024 * 1024, 12, 75, 6.0),
     ),
     dram_latency=450,
+    # data TLBs (Intel, Chips and Cheese): 64-entry DTLB, 2048-entry 4-way STLB; approximations
+    dtlb=TlbSpec(l1_4k=64, l1_2m=32, l1_ways=4, stlb=2048, stlb_ways=4, stlb_latency=8, walk_latency=35),
     fill_buffers=12,
     l1i=CacheSpec("L1i", 64 * 1024, 8, 0, 32.0),
     dsb_uops=0,  # no uop cache

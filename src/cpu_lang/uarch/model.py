@@ -14,6 +14,20 @@ class CacheSpec:
     fill_bytes_per_cycle: float  # bandwidth of the link from the level below into this cache
 
 
+@dataclass(frozen=True)
+class TlbSpec:
+    """Data TLBs: a first level per page size, a shared second level (STLB), the page walk.
+    Latencies are cycles added to a load whose translation misses."""
+
+    l1_4k: int  # entries for 4 KiB pages
+    l1_2m: int  # entries for 2 MiB pages
+    l1_ways: int
+    stlb: int  # second level, 4 KiB and 2 MiB pages
+    stlb_ways: int
+    stlb_latency: int  # first level miss, STLB hit
+    walk_latency: int  # STLB miss: page walk (page table entries in the data caches)
+
+
 PORT_DIGITS = {**{str(i): i for i in range(10)}, "A": 10, "B": 11}
 
 
@@ -63,6 +77,7 @@ class Uarch:
     caches: tuple[CacheSpec, ...] = ()
     dram_latency: int = 300
     fill_buffers: int = 16  # outstanding L1 misses
+    dtlb: TlbSpec | None = None
     # front-end
     l1i: CacheSpec | None = None  # instruction cache (backed by caches[1:])
     dsb_uops: int = 0  # uop cache capacity (0: no uop cache)

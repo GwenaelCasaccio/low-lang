@@ -292,6 +292,8 @@ def _memory_section(r: LoopReport) -> list[Table | Text]:
         ("trafic par itération (avec prefetch): ", "bold"),
         traffic or "aucun (tout reste en L1)",
         f" · miss L1 par itération: {prof.l1_misses_per_iter():.2f}",
+        f" · TLB (pages de {_bytes(prof.page)}, {prof.pages} touchées): {prof.dtlb_misses_per_iter:.2f} défauts DTLB, "
+        f"{prof.page_walks_per_iter:.2f} parcours de table / itér.",
         " · octets utiles: ",
         (f"{prof.useful_ratio:.0%}", "bold red" if prof.useful_ratio < USEFUL_HINT else ""),
         " des lignes touchées",

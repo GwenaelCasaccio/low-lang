@@ -398,6 +398,7 @@ def setup(fn: IrFunction, data: dict[str, int]) -> tuple[dict[str, int], list[Bu
     regs: dict[str, int] = {}
     buffers: list[Buffer] = []
     address_regs = _address_params(fn)
+    data = {k: v for k, v in data.items() if k != "page_kib"}  # the page size, not a parameter
     length = max(data.values(), default=1 << 16)
     for name, reg in fn.params.items():
         if name in fn.stack_args:

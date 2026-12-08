@@ -255,7 +255,8 @@ def _load_latency(
     vector = [any(isinstance(o, RegOp) and o.info.cls is RegClass.VEC for o in li.instrs[0].operands) for li in body]
 
     def latency(it: int, idx: int) -> int:
-        return memory.load_latency(ua, prof.level_of(it, first_instr[idx]), vector[idx])
+        k = first_instr[idx]
+        return memory.load_latency(ua, prof.level_of(it, k), vector[idx]) + prof.tlb_extra(it, k)
 
     return latency
 
@@ -291,6 +292,7 @@ def analyze_loop(
     position = [to_body[id(i)] for i in instrs]  # instruction index -> body index
 
     values = {**fn.data, **(data or {})}
+    page = 1024 * values.pop("page_kib", 4)  # not a parameter: the page size of the data
     run: Execution | None = None
     if loop.has_branches and not errors:
         try:
@@ -304,7 +306,7 @@ def analyze_loop(
     prof: memory.MemoryProfile | None = None
     if values and ua.caches and (run is not None or not loop.has_branches):
         try:
-            prof = memory.profile(fn, loop, ua, values, warm=warm, prefetch=prefetch, run=run)
+            prof = memory.profile(fn, loop, ua, values, warm=warm, prefetch=prefetch, run=run, page=page)
         except InterpError as exc:
             errors.append(str(exc))
     if prof is not None:
@@ -449,6 +451,8 @@ def analyze_loop(
         metrics["aliasing_4k_per_iter"] = prof.aliasing_per_iter
         metrics["line_splits_per_iter"] = prof.splits_per_iter
         metrics["useful_bytes_ratio"] = prof.useful_ratio
+        metrics["dtlb_misses_per_iter"] = prof.dtlb_misses_per_iter
+        metrics["page_walks_per_iter"] = prof.page_walks_per_iter
     if stats:
         metrics["mispredicts_per_iter"] = report.mispredicts_per_iter
     if foot is not None:  # what the loop executes, against the L1i, the uop cache, the BTB
@@ -490,6 +494,13 @@ def analyze_loop(
             f"Seuls {prof.useful_ratio:.0%} des octets des lignes chargées servent : une ligne arrive entière "
             f"(64 o), {wasted:.0%} du trafic est perdu. Lire un champ d'un tableau de structures → une "
             "structure de tableaux ; un pas plus grand que l'élément → regrouper les données lues ensemble."
+        )
+    if prof is not None and prof.page_walks_per_iter >= ALIASING_HINT and ua.dtlb is not None:
+        report.hints.append(
+            f"{prof.page_walks_per_iter:.2f} parcours de table des pages par itération (≈{ua.dtlb.walk_latency} cycles "
+            f"chacun) : {prof.pages} pages de {prof.page // 1024} Kio touchées, au-delà du STLB ({ua.dtlb.stlb} "
+            "entrées). Un pas d'au moins une page par accès en est la cause typique ; des pages de 2 Mio "
+            "(@data(page_kib = 2048) pour le simuler ; madvise(MADV_HUGEPAGE) en vrai) couvrent 512 fois plus."
         )
     if prof is not None and prof.splits_per_iter >= ALIASING_HINT:
         report.hints.append(_split_hint(prof, instrs))
