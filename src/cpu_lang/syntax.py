@@ -150,9 +150,10 @@ class Expect:
     op: str
     value: float
     line: int
+    word: str = ""  # symbolic value: @expect(bottleneck == ports)
 
     def __str__(self) -> str:
-        return f"{self.metric} {self.op} {self.value:g}"
+        return f"{self.metric} {self.op} {self.word or f'{self.value:g}'}"
 
 
 @dataclass(frozen=True)

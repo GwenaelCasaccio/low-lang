@@ -6,7 +6,7 @@ import math
 from dataclasses import dataclass, field
 
 from cpu_lang import isa
-from cpu_lang.ir import IrFunction, IrInstr, IrLoop, Program, RegOp
+from cpu_lang.ir import BOTTLENECKS, IrFunction, IrInstr, IrLoop, MemOp, Program, RegOp
 from cpu_lang.registers import RegClass
 from cpu_lang.sim import frontend, icache, memory, predictor
 from cpu_lang.sim.code import Code, CodeError, loop_code
@@ -134,6 +134,11 @@ class ExpectResult:
     expect: Expect
     actual: float
     ok: bool
+    word: str = ""  # symbolic result (bottleneck)
+
+    @property
+    def text(self) -> str:
+        return self.word or f"{self.actual:.2f}"
 
 
 @dataclass
@@ -211,6 +216,15 @@ class LoopReport:
     @property
     def failed(self) -> bool:
         return any(not e.ok for e in self.expects)
+
+
+def spill_accesses(loop: IrLoop) -> int:
+    """Instructions of the loop body that read or write a stack slot ([rsp + k]): spilled variables."""
+    return sum(
+        1
+        for i in loop.instrs()
+        if i.mnemonic not in isa.STACK and any(isinstance(o, MemOp) and o.base == "rsp" for o in i.operands)
+    )
 
 
 def _check(value: float, op: str, target: float) -> bool:
@@ -416,14 +430,26 @@ def analyze_loop(
         l1i_misses_per_iter=fetch.misses / iterations if fetch is not None else 0.0,
     )  # fmt: skip
 
-    metrics = {"cycles_per_iter": report.cycles_per_iter, "uops_per_iter": float(report.fused_uops)}
+    metrics = {
+        "cycles_per_iter": report.cycles_per_iter,
+        "uops_per_iter": float(report.fused_uops),
+        "spills_per_iter": float(spill_accesses(loop)),
+    }
+    if loop.elements:
+        metrics["cycles_per_element"] = report.cycles_per_iter / loop.elements
     if prof is not None:
         metrics["l1_misses_per_iter"] = prof.l1_misses_per_iter()
+        metrics["footprint_kib"] = prof.footprint / 1024
     if stats:
         metrics["mispredicts_per_iter"] = report.mispredicts_per_iter
     missing: list[str] = []
     for e in loop.expects:
-        if e.metric in metrics:
+        if e.metric == "bottleneck":
+            kind = report.bottleneck.kind
+            same = kind == BOTTLENECKS.get(e.word)
+            name = next((k for k, v in BOTTLENECKS.items() if v == kind), kind)
+            report.expects.append(ExpectResult(e, 0.0, same == (e.op == "=="), word=name))
+        elif e.metric in metrics:
             actual = metrics[e.metric]
             report.expects.append(ExpectResult(e, actual, _check(actual, e.op, e.value)))
         else:

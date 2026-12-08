@@ -70,7 +70,7 @@ def _summary(r: LoopReport) -> Table:
         icon, style = ("✔", "green") if e.ok else ("✘", "bold red")
         t.add_row(
             Text(f"@expect {icon}", style=style),
-            Text(f"{e.expect}   (obtenu {e.actual:.2f})", style=style),
+            Text(f"{e.expect}   (obtenu {e.text})", style=style),
         )
     return t
 

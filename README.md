@@ -66,7 +66,18 @@ Touches : `u` change de microarchitecture, `p` de prédicteur, `f` de source fro
 `q` quitte. La simulation tourne dans un thread : la vue reste réactive.
 
 `sim` sort avec le code 1 si un `@expect` échoue (`--no-strict` pour l'éviter) :
-les contrats de performance peuvent donc tourner en CI.
+les contrats de performance peuvent donc tourner en CI. Un contrat peut aussi porter sur la
+raison du coût, pas seulement sur sa valeur :
+
+```
+@expect(bottleneck == frontend)       // ports, frontend, dependances, memoire, branchements
+@expect(cycles_per_element <= 0.11)   // boucles générées (sum, max, min, for) : élém./itér. connu
+@expect(spills_per_iter == 0)         // aucun accès à une variable évincée en pile
+@expect(footprint_kib <= 48)          // données touchées par un appel (avec @data) : tient en L1d
+```
+
+Le même contrat peut tenir sur un cœur et non sur l'autre : `mul` déroulé 2 fois est limité
+par le front-end sur Golden Cove, par les ports sur Gracemont.
 
 ## Le langage (v0)
 
@@ -84,7 +95,7 @@ les contrats de performance peuvent donc tourner en CI.
 | expression | `acc += x * [b + i*4]`, `h = (h ^ k) * 31 + (k >> 7)`, `[p + 8] += 1` ; voir « Couche haut niveau » |
 | instruction | mnémonique x86 Intel, opérandes = variables, registres, immédiats, `[base + index*k + disp]` |
 | boucle | `do { ... } while (i < n)` → `cmp` + `jcc` (non signé : `jb`) ; `while (signed i < n)` → `jl` |
-| contrat | `@expect(cycles_per_iter <= 1.5)`, `uops_per_iter`, `l1_misses_per_iter`, `mispredicts_per_iter` |
+| contrat | `@expect(cycles_per_iter <= 1.5)`, `cycles_per_element`, `uops_per_iter`, `l1_misses_per_iter`, `mispredicts_per_iter`, `spills_per_iter`, `footprint_kib`, `bottleneck == ports` |
 | saut libre | `fin:` puis `jne fin`, `jmp fin` ; `@branch(taken = 5%)` devant un saut conditionnel ; un saut vers un label hors de la boucle la termine |
 | appel | `call f` (fonction du même fichier), `push`/`pop`, `ret` |
 | condition | `if (x >= 128) { ... } else { ... }` → `cmp` + saut inverse ; `@branch(taken = 30%)` ou `@branch(pattern = "TTN")` |
@@ -623,6 +634,8 @@ src/cpu_lang/
 - [x] Réductions `max`, `min` (`hmax`, `hmin`, `splat`) ; coût par élément des boucles générées
 - [x] Opérations élément par élément (`for i in 0..n { c[i] = a[i] * b[i] }`)
 - [ ] Réduction `count(cond)` (comparaisons vectorielles, masques)
-- [ ] `noalias` sur les pointeurs, `@expect` étendu (goulot, pas de spill, tient dans le L1)
+- [x] `@expect` étendu : `bottleneck == ports|frontend|dependances|memoire|branchements`,
+  `cycles_per_element` (boucles générées), `spills_per_iter`, `footprint_kib`
+- [ ] `noalias` sur les pointeurs (vérifié avec les données de `@data`)
 - [x] Spill visible quand les registres manquent (zone rouge, transfert store→load)
 - [x] Spill avec cadre de pile (fonctions qui appellent), choix des variables à évincer selon l'usage

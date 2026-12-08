@@ -193,7 +193,10 @@ class _ToSyntax(Transformer[Token, s.Module]):
         return s.Loop(body, cond, tuple(expects), meta.line)
 
     def expect(self, meta: Meta, ch: list[Token]) -> s.Expect:
-        return s.Expect(str(ch[0]), str(ch[1]), float(ch[2]), meta.line)
+        metric, op, value = ch
+        if value.type == "NAME":
+            return s.Expect(str(metric), str(op), 0.0, meta.line, word=str(value))
+        return s.Expect(str(metric), str(op), float(value), meta.line)
 
     def cond(self, meta: Meta, ch: list[Any]) -> s.Cond:
         signed = bool(ch) and isinstance(ch[0], Token) and ch[0].type == "SIGNED"

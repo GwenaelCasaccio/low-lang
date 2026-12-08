@@ -8,6 +8,8 @@ from dataclasses import dataclass, field
 from cpu_lang import calls, exprs, isa
 from cpu_lang import syntax as s
 from cpu_lang.ir import (
+    BOTTLENECKS,
+    METRICS,
     BranchInfo,
     Diagnostic,
     ImmOp,
@@ -39,7 +41,6 @@ def _jump(c: s.Cond, *, inverse: bool) -> str:
 
 
 DISTRIBUTIONS = {"uniform": 2, "sorted": 2, "const": 1, "ramp": 2}
-METRICS = frozenset({"cycles_per_iter", "uops_per_iter", "l1_misses_per_iter", "mispredicts_per_iter"})
 
 
 @dataclass
@@ -366,12 +367,26 @@ def _lower_if(fn: _Fn, stmt: s.If) -> list[IrNode]:
     return out
 
 
+def _check_expect(fn: _Fn, e: s.Expect, loop: s.Loop) -> None:
+    if e.metric == "bottleneck":
+        if e.op not in ("==", "!=") or not e.word:
+            fn.error(e.line, f"@expect(bottleneck {e.op} ...): attendu == ou != suivi d'un goulot")
+        elif e.word not in BOTTLENECKS:
+            fn.error(e.line, f"goulot inconnu '{e.word}' (connus: {', '.join(BOTTLENECKS)})")
+    elif e.metric not in METRICS:
+        known = ", ".join(sorted(METRICS | {"bottleneck"}))
+        fn.error(e.line, f"métrique inconnue '{e.metric}' (connues: {known})")
+    elif e.word:
+        fn.error(e.line, f"@expect({e}): {e.metric} se compare à un nombre")
+    elif e.metric == "cycles_per_element" and not loop.elements:
+        fn.error(e.line, "cycles_per_element: seulement pour une boucle générée (sum, max, min, for)")
+
+
 def _lower_loop(fn: _Fn, loop: s.Loop) -> IrLoop:
     label = f".L{fn.name}_loop{fn.loop_count}"
     fn.loop_count += 1
     for e in loop.expects:
-        if e.metric not in METRICS:
-            fn.error(e.line, f"métrique inconnue '{e.metric}' (connues: {', '.join(sorted(METRICS))})")
+        _check_expect(fn, e, loop)
     body = _lower_block(fn, loop.body)
     c = fn.typed_cond(loop.cond)
     cmp_src = fn.compare(c)
