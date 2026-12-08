@@ -15,11 +15,17 @@ from lark.tree import Meta
 from cpu_lang import syntax as s
 
 REDUCTIONS = ("sum", "max", "min", "count")
+BUILTINS = ("hsum", "hmax", "hmin", "splat", "popcount")  # one argument, fixed instructions (exprs.py)
 
 
 @dataclass(frozen=True)
 class _DataAttr:
     items: tuple[tuple[str, int | s.Distribution], ...]
+
+
+@dataclass(frozen=True)
+class _RetType:
+    kind: str
 
 
 class ParseError(Exception):
@@ -61,9 +67,30 @@ class _ToSyntax(Transformer[Token, s.Module]):
         if ch and isinstance(ch[0], _DataAttr):
             items, ch = ch[0].items, ch[1:]
         name, *params, body = ch
+        ret = params.pop() if params and isinstance(params[-1], _RetType) else None
         values = tuple((k, v) for k, v in items if isinstance(v, int))
         contents = tuple((k, v) for k, v in items if isinstance(v, s.Distribution))
-        return s.Function(str(name), tuple(p for p in params if p is not None), body, meta.line, values, contents)
+        return s.Function(
+            str(name),
+            tuple(p for p in params if p is not None),
+            body,
+            meta.line,
+            values,
+            contents,
+            ret.kind if ret is not None else None,
+        )
+
+    def ret_type(self, meta: Meta, ch: list[str]) -> _RetType:
+        return _RetType(ch[0])
+
+    def call_stmt(self, meta: Meta, ch: list[Any]) -> s.CallStmt:
+        call = self.call(meta, ch)
+        if not isinstance(call, s.FnCall):
+            raise ParseError(f"'{call}' seul sur sa ligne: son résultat serait perdu", meta.line, meta.column)
+        return s.CallStmt(call, meta.line)
+
+    def return_stmt(self, meta: Meta, ch: list[Any]) -> s.Return:
+        return s.Return(ch[0] if ch else None, meta.line)
 
     def data_attr(self, meta: Meta, ch: list[tuple[str, int | s.Distribution]]) -> _DataAttr:
         return _DataAttr(tuple(ch))
@@ -125,22 +152,23 @@ class _ToSyntax(Transformer[Token, s.Module]):
     def index(self, meta: Meta, ch: list[Any]) -> s.Index:
         return s.Index(str(ch[0])[:-1], ch[1])
 
-    def call(self, meta: Meta, ch: list[Any]) -> s.Call:
-        return s.Call(str(ch[0]), ch[1])
+    def call(self, meta: Meta, ch: list[Any]) -> s.Expr:
+        """A built-in (hsum(v), max(a, b)) or a call to a function of the program."""
+        name, *args = ch
+        args = [a for a in args if a is not None]
+        if str(name) in BUILTINS:
+            if len(args) != 1:
+                raise ParseError(f"'{name}' prend un argument", meta.line, meta.column)
+            return s.Call(str(name), args[0])
+        if str(name) in s.FUNCTIONS:
+            if len(args) != 2:
+                raise ParseError(f"'{name}(a, b)' prend deux arguments", meta.line, meta.column)
+            return s.BinOp(str(name), args[0], args[1])
+        return s.FnCall(str(name), tuple(args))
 
     def compare(self, meta: Meta, ch: list[Any]) -> s.BinOp:
         lhs, op, rhs = ch
         return s.BinOp(str(op), lhs, rhs)
-
-    def call2(self, meta: Meta, ch: list[Any]) -> s.BinOp:
-        name, lhs, rhs = ch
-        if str(name) not in s.FUNCTIONS:
-            raise ParseError(
-                f"'{name}(a, b)': fonction à deux arguments inconnue ({', '.join(sorted(s.FUNCTIONS))})",
-                meta.line,
-                meta.column,
-            )
-        return s.BinOp(str(name), lhs, rhs)
 
     def param(self, meta: Meta, ch: list[Token | None]) -> s.Param:
         name, kind, pin, align = ch

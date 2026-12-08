@@ -5,7 +5,7 @@ from pathlib import Path
 import pytest
 
 from cpu_lang import codegen
-from cpu_lang.ir import IrInstr, Level
+from cpu_lang.ir import IrInstr, IrNode, Level
 from cpu_lang.sim import analyze_loop
 from cpu_lang.uarch import GOLDEN_COVE
 
@@ -25,7 +25,12 @@ DECLS = """
 def _lower(body: str) -> list[str]:
     """Generated instructions (assembler text) of statements written after DECLS."""
     program = compile_ok(f"fn f(p: ptr) {{\n{DECLS}\n{body}\n}}")
-    return [codegen.instr_text(n) for n in program.functions[0].body if isinstance(n, IrInstr)]
+    return [codegen.instr_text(n) for n in _written(program.functions[0].body)]
+
+
+def _written(body: list[IrNode]) -> list[IrInstr]:
+    """Instructions of the statements, without the implicit vzeroupper and ret of the end."""
+    return [n for n in body if isinstance(n, IrInstr) and n.mnemonic not in ("vzeroupper", "ret")]
 
 
 def _errors(source: str) -> list[str]:
@@ -73,7 +78,7 @@ def test_vector_rules() -> None:
 
 def test_source_text_keeps_variable_names() -> None:
     program = compile_ok(f"fn f(p: ptr) {{\n{DECLS}\n    u += [p + x*4] * v\n}}")
-    (instr,) = (n for n in program.functions[0].body if isinstance(n, IrInstr))
+    (instr,) = _written(program.functions[0].body)
     assert instr.source == "vfmadd231ps u, v, [p + x*4]"
     assert instr.origin == "u += [p + x*4] * v"
     assert "    # 11: u += [p + x*4] * v" in codegen.generate(program)

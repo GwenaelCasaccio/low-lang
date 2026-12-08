@@ -199,7 +199,6 @@ int main(void) {
         ("    var t: u64 = 0\n    var i: u64 = 0\n    t += q[2*i]", "échelle 2 × 8 o = 16"),
         ("    var t: u64 = 0\n    var i: u64 = 0\n    var j: u64 = 0\n    t += q[i + j]", "un seul indice variable"),
         ("    var s: f32\n    var v: f64x4 = 0\n    s = hsum(v)", "hsum(v) est un f64 scalaire"),
-        ("    var s: f32\n    var v: f32x8 = 0\n    s = max(v)", "fonction intégrée inconnue 'max'"),
         ("    var s: f32\n    var v: f32x8 = 0\n    s = v", "'v' est f32x8, l'expression est f32"),
     ],
 )

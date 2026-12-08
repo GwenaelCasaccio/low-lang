@@ -107,14 +107,16 @@ sur son cœur ; sur un seul modèle, le rapport signale les contrats d'un autre 
 | boucle | `do { ... } while (i < n)` → `cmp` + `jcc` (non signé : `jb`) ; `while (signed i < n)` → `jl` |
 | contrat | `@expect(cycles_per_iter <= 1.5)`, `cycles_per_element`, `uops_per_iter`, `l1_misses_per_iter`, `mispredicts_per_iter`, `spills_per_iter`, `footprint_kib`, `bottleneck == ports` |
 | saut libre | `fin:` puis `jne fin`, `jmp fin` ; `@branch(taken = 5%)` devant un saut conditionnel ; un saut vers un label hors de la boucle la termine |
-| appel | `call f` (fonction du même fichier), `push`/`pop`, `ret` |
+| fonction typée | `fn sq(x: f32) -> f32 { return x * x }`, `y = sq(a[i])`, `f(a, n)` : arguments et résultat System V ; `ret` (et `vzeroupper` si des ymm servent) implicites en fin de fonction |
+| appel à la main | `call f` (fonction du même fichier), `push`/`pop`, `ret` |
 | condition | `if (x >= 128) { ... } else { ... }` → `cmp` + saut inverse ; `@branch(taken = 30%)` ou `@branch(pattern = "TTN")` |
 | données | `@data(n = 1000000, a = uniform(0, 255))` avant `fn` : valeurs des paramètres et contenu des tableaux (`uniform`, `sorted`, `const`, `ramp`) |
 | commentaire | `// ...` |
 
 Vérifications : registres inconnus ou partagés, AVX-512 absent de la cible,
-lecture avant écriture, registres callee-saved modifiés, `vzeroupper` manquant,
-arité des instructions.
+lecture avant écriture, registres callee-saved modifiés, arité des instructions.
+`vzeroupper` est ajouté avant chaque `ret` quand la fonction utilise des ymm (sauf si elle
+renvoie un vecteur 256 bits : avertissement).
 
 ### Couche haut niveau : types, allocation, expressions
 
@@ -568,6 +570,27 @@ label après la boucle) et un compte à rebours, qui exige `signed`. `sum_rows` 
 `row_sum`, qui boucle sur 16 éléments : 18 sauts pris par itération (16 retours de boucle,
 `call`, `ret`), 19,4 c/itér.
 
+### Fonctions typées
+
+`fn f(a: ptr<f32>, n: u64) -> f32` déclare ses paramètres et son résultat ; `y = f(a, n)`,
+`f(a, n)` seul sur sa ligne et `return expr` font le reste. Tout ce qu'un appel coûte reste
+visible dans l'assembleur et le rapport (`examples/functions.cl`) :
+
+- **arguments** chargés dans les registres System V (rdi, rsi... ; xmm0, ymm1...) ; au-delà
+  du 6e entier, posés en bas du cadre (`mov qword ptr [rsp + 8], 40`) ; un appel est seul à
+  droite de `=` (pas de `f(x) + 1` : le temporaire ne survivrait pas à l'appel) ;
+- **registres** : une fonction qui appelle place ses variables hors des registres que l'appel
+  touche : arguments, résultat, et ce que l'appelée écrit vraiment (analysé, transitivement ;
+  inconnu ou récursion : tous les caller-saved). `norm2` garde `s` en xmm2 parce que `sq`
+  n'écrit que xmm0 : rien à sauvegarder. Sinon, callee-saved (`fib` : n, a, b en rbx, rbp,
+  r12, avec `push`/`pop`), ou la pile. Un paramètre dont le registre est écrit par un appel
+  est recopié à l'entrée (`mov rbx, rdi`) ;
+- **pile** : `rsp` aligné sur 16 à chaque appel (`sub rsp, 8` si les `push` ne suffisent pas) ;
+- **résultat** dans rax / xmm0 / ymm0 ; `return x * x` se calcule directement dans xmm0
+  (`vmulss xmm0, xmm0, xmm0`) ; une fonction sans `-> type` reçoit un `ret` implicite ;
+- **coût** : `norm2` (un appel à `sq` par élément) coûte 3 c/itér. sur Golden Cove : `call`,
+  `ret` et le retour de boucle sont 3 sauts pris, le front-end en suit un par cycle.
+
 ### Front-end
 
 Les instructions passent par le front-end avant le renommage :
@@ -795,6 +818,11 @@ src/cpu_lang/
 - [x] GEMM complet : boucles de blocs et empaquetage autour du micro-noyau
 - [x] GEMM : blocs en profondeur (KC < k), bords (m quelconque, n multiple de 8)
 - [x] Arguments entiers au-delà du 6e passés par la pile (System V)
+- [x] Fonctions typées : `-> type`, `return`, appels `y = f(a, n)`, ret et vzeroupper implicites
+- [ ] Allocation par durée de vie (registres réutilisés entre variables qui ne coexistent pas)
+- [ ] Contrôle de flux : `while`, `for` à l'exécution, `break`, `continue`, `else if`, `&&`, `||`
+- [ ] Types : entiers 8/16/32 bits, `bool`, conversions, `/` et `%`, `struct`, tableaux locaux, globales
+- [ ] Programmes autonomes : `extern fn` (libc), `cpu-lang build`, `main`, infos de débogage
 - [ ] GEMM : n quelconque (stores masqués `vmaskmovps`), plusieurs cœurs
 - [x] Spill visible quand les registres manquent (zone rouge, transfert store→load)
 - [x] Spill avec cadre de pile (fonctions qui appellent), choix des variables à évincer selon l'usage

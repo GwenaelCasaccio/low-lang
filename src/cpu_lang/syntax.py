@@ -105,7 +105,18 @@ class BinOp:
         return f"{side(self.lhs, False)} {self.op} {side(self.rhs, True)}"
 
 
-type Expr = Operand | BinOp | Index | Call
+@dataclass(frozen=True)
+class FnCall:
+    """`f(a, n)`: a call to a function of the program (System V arguments, result in rax / xmm0)."""
+
+    fn: str
+    args: tuple[Expr, ...]
+
+    def __str__(self) -> str:
+        return f"{self.fn}({', '.join(str(a) for a in self.args)})"
+
+
+type Expr = Operand | BinOp | Index | Call | FnCall
 
 
 @dataclass(frozen=True)
@@ -272,7 +283,31 @@ class ForEach:
         return f"for {self.var} in {self.lo}..{self.hi}{opts}"
 
 
-type Stmt = VarDecl | Instr | Assign | Label | Loop | If | ComptimeFor | ComptimeLet | Reduction | ForEach
+@dataclass(frozen=True)
+class CallStmt:
+    """`f(a, n)` alone on its line: the result, if any, is ignored."""
+
+    call: FnCall
+    line: int
+
+    def __str__(self) -> str:
+        return str(self.call)
+
+
+@dataclass(frozen=True)
+class Return:
+    """`return expr` (or `return` in a function without result): value in rax / xmm0, then ret."""
+
+    value: Expr | None
+    line: int
+
+    def __str__(self) -> str:
+        return "return" if self.value is None else f"return {self.value}"
+
+
+type Stmt = (
+    VarDecl | Instr | Assign | Label | Loop | If | ComptimeFor | ComptimeLet | Reduction | ForEach | CallStmt | Return
+)
 
 
 @dataclass(frozen=True)
@@ -294,6 +329,7 @@ class Function:
     line: int
     data: tuple[tuple[str, int], ...] = ()  # @data(n = 4096): parameter values for the simulation
     contents: tuple[tuple[str, Distribution], ...] = ()  # @data(a = uniform(0, 255)): buffer contents
+    ret: str | None = None  # `-> f32`: type of the result (None: no result)
 
 
 @dataclass(frozen=True)

@@ -150,8 +150,10 @@ def check_calls(fn: IrFunction, writes: Callable[[str], set[str]]) -> list[Diagn
     owner = {reg_info(r).canonical: v for v, r in fn.names.items() if reg_info(r) is not None}  # type: ignore[union-attr]
     diags: list[Diagnostic] = []
     for k, instr, callee in calls:
-        lost = sorted(rw[k][1] & reach_in[k] & live_out[k])
-        for reg in lost:
+        destroyed = rw[k][1] & reach_in[k] & live_out[k]
+        if instr.origin is not None:  # a typed call `x = f(...)`: rax / xmm0 read after it is the result
+            destroyed -= RETURN_REGS
+        for reg in sorted(destroyed):
             who = f"'{owner[reg]}' ({reg})" if reg in owner else reg
             diags.append(
                 Diagnostic(

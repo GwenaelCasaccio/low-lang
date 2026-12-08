@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from cpu_lang.ir import IrLoop, Level
+from cpu_lang.ir import IrInstr, IrLoop, Level
 
 from .conftest import compile_ok, compile_source
 
@@ -41,9 +41,13 @@ def test_callee_saved_warning() -> None:
     assert any("rbx est callee-saved" in w for w in warnings)
 
 
-def test_vzeroupper_warning() -> None:
-    warnings = _messages("fn f() {\n vxorps ymm0, ymm0, ymm0\n ret\n}", Level.WARNING)
-    assert any("vzeroupper" in w for w in warnings)
+def test_vzeroupper_is_implicit() -> None:
+    """ymm used: vzeroupper before every ret that lacks one, written ret or implicit."""
+    for src in ("fn f() {\n vxorps ymm0, ymm0, ymm0\n ret\n}", "fn f() {\n vxorps ymm0, ymm0, ymm0\n}"):
+        body = compile_ok(src).functions[0].body
+        assert [n.mnemonic for n in body if isinstance(n, IrInstr)] == ["vxorps", "vzeroupper", "ret"]
+    body = compile_ok("fn f() {\n vxorps ymm0, ymm0, ymm0\n vzeroupper\n ret\n}").functions[0].body
+    assert [n.mnemonic for n in body if isinstance(n, IrInstr)] == ["vxorps", "vzeroupper", "ret"]
 
 
 def test_arity_and_metric_errors() -> None:

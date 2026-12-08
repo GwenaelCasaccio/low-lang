@@ -73,9 +73,11 @@ def test_parse_ports() -> None:
 
 def _instr(line: str) -> IrInstr:
     program = compile_ok(f"fn f(p: rdi) {{\n xor eax, eax\n vxorps ymm0, ymm0, ymm0\n {line}\n}}")
-    node = program.functions[0].body[-1]
-    assert isinstance(node, IrInstr)
-    return node
+    # the last instruction written (the function ends with an implicit vzeroupper + ret)
+    return [n for n in program.functions[0].body if isinstance(n, IrInstr) and n.mnemonic not in IMPLICIT][-1]
+
+
+IMPLICIT = ("vzeroupper", "ret")
 
 
 @pytest.mark.parametrize(

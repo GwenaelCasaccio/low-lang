@@ -113,7 +113,7 @@ def test_explore_compares_per_element() -> None:
     [
         ("    var t: u64\n    t = max(i in 0..n) q[i]", "max: résultat flottant seulement"),
         ("    var s: f32\n    s = prod(i in 0..n) a[i]", "réduction inconnue 'prod'"),
-        ("    var s: f32\n    var i: u64 = 0\n    s = clamp(s, a[i])", "fonction à deux arguments inconnue"),
+        ("    var s: f32\n    var v: f32x8 = 0\n    s = max(v)", "max\\(a, b\\)' prend deux arguments"),
     ],
 )
 def test_parse_errors(body: str, message: str) -> None:
@@ -125,6 +125,7 @@ def test_parse_errors(body: str, message: str) -> None:
     ("body", "message"),
     [
         ("    var t: u64 = 0\n    var u: u64 = 1\n    t = max(t, u)", "flottants seulement"),
+        ("    var s: f32\n    var i: u64 = 0\n    s = clamp(s, a[i])", "fonction inconnue 'clamp'"),
         ("    var s: f32\n    var v: f32x8 = 0\n    v = splat(v)", "'v' est f32x8, un scalaire"),
         ("    var s: f32\n    var v: f64x4 = 0\n    s = 0\n    v = splat(s)", "vecteur de f32, l'expression est f64x4"),
         ("    var s: f32\n    var v: f32x8 = 0\n    s = hmin(s)", "hmin: 's' est f32, un vecteur"),

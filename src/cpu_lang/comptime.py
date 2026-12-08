@@ -130,6 +130,8 @@ def _expr(e: s.Expr, env: Env, line: int) -> s.Expr:
         return s.Index(_name(e.base, env, line), _expr(e.index, env, line))
     if isinstance(e, s.Call):
         return s.Call(e.fn, _expr(e.arg, env, line))
+    if isinstance(e, s.FnCall):
+        return s.FnCall(e.fn, tuple(_expr(a, env, line) for a in e.args))
     if isinstance(e, s.BinOp):
         lhs, rhs = _expr(e.lhs, env, line), _expr(e.rhs, env, line)
         if isinstance(lhs, s.Imm) and isinstance(rhs, s.Imm):
@@ -194,6 +196,12 @@ def _block(
                 out.append(s.Assign(new_target, op, _expr(value, env, line), line))
             case s.Label(name, line):
                 out.append(s.Label(_name(name, env, line), line))
+            case s.CallStmt(call, line):
+                new_call = _expr(call, env, line)
+                assert isinstance(new_call, s.FnCall)
+                out.append(s.CallStmt(new_call, line))
+            case s.Return(value, line):
+                out.append(s.Return(_expr(value, env, line) if value is not None else None, line))
             case s.Loop():
                 out.append(dataclasses.replace(st, body=block(st.body, env), cond=_cond(st.cond, env)))
             case s.If():

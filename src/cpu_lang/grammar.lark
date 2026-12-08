@@ -8,7 +8,8 @@ sched_arg: NAME "=" INT
 
 target_decl: "target" NAME ("uarch" NAME)? _NL
 
-function: data_attr? "fn" NAME "(" [param ("," param)*] ")" block _NL
+function: data_attr? "fn" NAME "(" [param ("," param)*] ")" ret_type? block _NL
+ret_type: "->" kind                                   // fn f(x: f32) -> f32
 data_attr: "@data" "(" data_item ("," data_item)* ")" _NL
 data_item: NAME "=" INT                                -> data_value
          | NAME "=" NAME "(" [dist_arg ("," dist_arg)*] ")" -> data_dist
@@ -33,6 +34,11 @@ inline_instr: NAME [operand ("," operand)*]
      | comptime_let
      | loop
      | if_stmt
+     | call_stmt
+     | return_stmt
+
+call_stmt: NAME "(" [expr ("," expr)*] ")" _NL        // f(a, n): result ignored
+return_stmt: "return" [expr] _NL
 
 var_decl: "var" NAME ":" kind ["in" NAME] ["=" expr] _NL   // var i: rax | var s: f32x8 [in ymm0] [= 0]
 
@@ -56,8 +62,7 @@ AUGOP.3: "+=" | "-=" | "*=" | "&=" | "|=" | "^=" | "<<=" | ">>="
      | "-" INT                      -> neg_imm
      | mem
      | index
-     | NAME "(" expr ")"            -> call       // hsum(v), splat(x)
-     | NAME "(" expr "," expr ")"   -> call2      // max(a, b), min(a, b)
+     | NAME "(" [expr ("," expr)*] ")" -> call    // hsum(v), max(a, b), f(a, n): a function of the program
      | "(" expr ")"
 // a[i + 8]: element i + 8 of a typed pointer (name and "[" without space, else a memory operand)
 index: INDEX_OPEN expr "]"

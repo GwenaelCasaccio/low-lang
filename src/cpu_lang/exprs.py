@@ -21,7 +21,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 from cpu_lang import syntax as s
-from cpu_lang.ir import ImmOp, IrInstr, IrOperand, MemOp, RegOp
+from cpu_lang.ir import ImmOp, IrInstr, IrOperand, LabelOp, MemOp, RegOp
 from cpu_lang.registers import REGISTERS, RegClass, RegInfo, reg_info
 
 if TYPE_CHECKING:
@@ -128,6 +128,9 @@ def _names(e: s.Expr | s.Operand | None) -> Iterator[str]:
             yield from _names(index)
         case s.Call(_, arg):
             yield from _names(arg)
+        case s.FnCall(_, args):
+            for a in args:
+                yield from _names(a)
 
 
 def named_registers(f: s.Function, variables: set[str]) -> set[str]:
@@ -172,6 +175,7 @@ class Allocation:
     # integer parameters beyond the 6th: System V passes them on the stack, at [rsp + 8], [rsp + 16]...
     # at the entry; one in a register is loaded after the prologue, one in memory stays there
     stack_args: dict[str, int] = dataclasses.field(default_factory=dict)
+    entry_moves: dict[str, str] = dataclasses.field(default_factory=dict)  # parameter -> its ABI register
 
     def entry_offset(self, name: str) -> int:
         """Displacement of a stack argument from rsp once the prologue (push, sub rsp) has run."""
@@ -188,59 +192,106 @@ def spill_slot(disp: int, t: Type) -> s.Mem:
 
 
 def callees(f: s.Function) -> list[str]:
-    return [o.ident for st in walk(f.body) if isinstance(st, s.Instr) and st.mnemonic == "call"
-            for o in st.operands if isinstance(o, s.Name)]  # fmt: skip
+    """Functions f calls: `call g` written by hand, and typed calls `g(a, n)`."""
+    raw = [o.ident for st in walk(f.body) if isinstance(st, s.Instr) and st.mnemonic == "call"
+           for o in st.operands if isinstance(o, s.Name)]  # fmt: skip
+    return raw + [c.fn for c in fn_calls(f)]
 
 
-def allocate(f: s.Function, clobbered: set[str] | frozenset[str] = frozenset()) -> Allocation:
-    """`clobbered`: registers that the functions f calls may write; used only when nothing else is free."""
+def fn_calls(f: s.Function) -> list[s.FnCall]:
+    """Typed calls `g(a, n)`: alone, as the right-hand side of `=`, or returned."""
+    out: list[s.FnCall] = []
+    for st in walk(f.body):
+        match st:
+            case s.CallStmt(call):
+                out.append(call)
+            case s.Assign(value=s.FnCall() as call) | s.Return(value=s.FnCall() as call):
+                out.append(call)
+    return out
+
+
+def arg_locations(params: tuple[s.Param, ...]) -> dict[str, str | int]:
+    """System V: where each typed parameter arrives: a register (sized to its type), or for the
+    7th integer and beyond, its displacement from rsp at the entry ([rsp + 8], [rsp + 16]...)."""
+    out: dict[str, str | int] = {}
+    gpr, vec, stack = 0, 0, 0
+    for p in params:
+        t = type_of(p.kind)
+        cls = t.cls if t is not None else (info.cls if (info := reg_info(p.kind)) is not None else RegClass.GPR)
+        if cls is RegClass.GPR:
+            if gpr < len(ABI_GPR):
+                out[p.name] = ABI_GPR[gpr]
+            else:
+                stack += 1
+                out[p.name] = 8 * stack
+            gpr += 1
+        else:
+            if vec < ABI_VEC:
+                out[p.name] = sized(f"zmm{vec}", RegClass.VEC, t.bits if t is not None else 256)
+            vec += 1
+    return out
+
+
+def return_register(t: Type) -> str:
+    """rax for an integer or a pointer, xmm0 / ymm0 for a float or a vector."""
+    return "rax" if t.cls is RegClass.GPR else sized("zmm0", RegClass.VEC, t.bits)
+
+
+def allocate(
+    f: s.Function, clobbered: set[str] | frozenset[str] = frozenset(), *, strict: bool = False, outgoing: int = 0
+) -> Allocation:
+    """`clobbered`: registers that the functions f calls may write; used only when nothing else is free.
+    `strict` (f makes typed calls): no variable in a clobbered register, those are the arguments,
+    the result and what the callees write; a parameter that arrives in one is copied at the entry.
+    `outgoing`: bytes at the bottom of the frame for the stack arguments of the calls."""
     decls = [st for st in walk(f.body) if isinstance(st, s.VarDecl)]
     variables = {p.name for p in f.params} | {d.name for d in decls}
     reserved = named_registers(f, variables)
     out = Allocation({}, reserved, [])
-    gpr_args, vec_args = 0, 0
-    for p in f.params:  # System V: the n-th integer argument is in ABI_GPR[n] whatever the declaration style
+    places = arg_locations(f.params)  # System V: the n-th integer argument is in ABI_GPR[n]
+    for p in f.params:
         t = type_of(p.kind)
-        cls = t.cls if t is not None else (info.cls if (info := reg_info(p.kind)) is not None else RegClass.GPR)
-        if cls is RegClass.GPR:
-            abi = ABI_GPR[gpr_args] if gpr_args < len(ABI_GPR) else None
-            gpr_args += 1
-        else:
-            abi = (
-                sized(f"zmm{vec_args}", RegClass.VEC, t.bits if t is not None else 256) if vec_args < ABI_VEC else None
-            )
-            vec_args += 1
         if t is None or p.pin is not None:
             continue
-        if abi is None and cls is RegClass.GPR:
-            out.stack_args[p.name] = 8 * (len(out.stack_args) + 1)
+        abi = places.get(p.name)
+        if isinstance(abi, int):
+            out.stack_args[p.name] = abi
             continue
         if abi is None:
             out.errors.append((p.line, f"'{p.name}': plus de registre vecteur d'argument System V (pile non gérée)"))
             continue
+        if strict and reg_info(abi).canonical in clobbered:  # type: ignore[union-attr]
+            out.entry_moves[p.name] = abi  # a call would overwrite it: copied elsewhere at the entry
+            continue
         out.registers[p.name] = abi
         reserved.add(reg_info(abi).canonical)  # type: ignore[union-attr]
+    moved = out.stack_args.keys() | out.entry_moves.keys()
     auto: list[tuple[s.VarDecl | s.Param, Type]] = [
-        (p, t) for p in f.params if p.name in out.stack_args and (t := type_of(p.kind)) is not None
+        (p, t) for p in f.params if p.name in moved and (t := type_of(p.kind)) is not None
     ]
     auto += [(d, t) for d in decls if (t := type_of(d.kind)) is not None and d.pin is None]
     in_memory: set[str] = set()
     callee: dict[str, str] = {}  # variable -> callee-saved register
     weight = usage(f)
     order = {d.name: k for k, (d, _) in enumerate(auto)}
+
+    def usable(c: str) -> bool:
+        return c not in reserved and not (strict and c in clobbered)
+
     for cls in (RegClass.GPR, RegClass.VEC):
         wanted = [d for d, t in auto if t.cls is cls]
-        free = sum(1 for c in _pool(Type("", cls, 64)) if c not in reserved)
+        free = sum(1 for c in _pool(Type("", cls, 64)) if usable(c))
+        keep = free if strict else max(free - 1, 0)  # strict: the clobbered registers serve the computations
         if len(wanted) > free:
             # the least used leave the caller-saved registers (uses inside loops weigh more; at
             # equal use, the last declared); one register stays free for computations
             victims = sorted(wanted, key=lambda d: (weight.get(d.name, 0.0), -order[d.name]))
-            out_of_pool = victims[: len(wanted) - max(free - 1, 0)]
+            out_of_pool = victims[: len(wanted) - keep]
             # those used in a loop take a callee-saved register (a push and a pop per call,
             # instead of memory accesses at each iteration), the most used first
-            saved = [] if cls is not RegClass.GPR or _no_spill(f) else [c for c in SAVED_GPR if c not in reserved]
+            saved = [] if cls is not RegClass.GPR or _no_spill(f) else [c for c in SAVED_GPR if usable(c)]
             for d in reversed(out_of_pool):
-                if saved and weight.get(d.name, 0.0) >= LOOP_WEIGHT:
+                if saved and (strict or weight.get(d.name, 0.0) >= LOOP_WEIGHT):
                     callee[d.name] = saved.pop(0)
                 else:
                     in_memory.add(d.name)
@@ -254,9 +305,11 @@ def allocate(f: s.Function, clobbered: set[str] | frozenset[str] = frozenset()) 
         start = -(-end // size) * size  # aligned on its size
         offsets[d.name] = start
         end = start + size
-    frame = bool(spilled) and (bool(callees(f)) or end > RED_ZONE)  # otherwise: the red zone
+    # a frame when spills cannot use the red zone, or for typed calls (rsp aligned, stack arguments)
+    frame = (bool(spilled) and (bool(callees(f)) or end > RED_ZONE)) or strict
     if frame:  # rsp 16-aligned at the calls: return address + pushes + frame = 0 mod 16
-        out.frame = end + (8 - (end + 8 * len(out.saved)) % 16) % 16
+        total = outgoing + end
+        out.frame = total + (8 - (total + 8 * len(out.saved)) % 16) % 16
     for d, t in auto:
         if d.name in in_memory and d.name in out.stack_args:
             continue  # stays where the caller put it (see below)
@@ -267,14 +320,14 @@ def allocate(f: s.Function, clobbered: set[str] | frozenset[str] = frozenset()) 
                 continue
             size = t.bits // 8
             # red zone: [rsp - 8], [rsp - 16]...; frame: [rsp + 0], [rsp + 8]...
-            out.spills[d.name] = offsets[d.name] if frame else -(offsets[d.name] + size)
+            out.spills[d.name] = outgoing + offsets[d.name] if frame else -(offsets[d.name] + size)
             continue
         if d.name in callee:
             reserved.add(callee[d.name])
             out.registers[d.name] = sized(callee[d.name], t.cls, t.bits)
             continue
         pool = sorted(_pool(t), key=lambda c: c in clobbered)  # stable: keeps the order otherwise
-        free_reg = next(c for c in pool if c not in reserved)
+        free_reg = next(c for c in pool if usable(c))
         reserved.add(free_reg)
         out.registers[d.name] = sized(free_reg, t.cls, t.bits)
     for name in out.stack_args:
@@ -306,6 +359,10 @@ def usage(f: s.Function) -> dict[str, float]:
                     count(_names(value), w)
                 case s.VarDecl(init=init):
                     count(_names(init), w)
+                case s.CallStmt(call):
+                    count(_names(call), w)
+                case s.Return(value):
+                    count(_names(value), w)
                 case s.Loop(body=body, cond=c):
                     visit(body, depth + 1)
                     count(_names(c.lhs), 8.0 ** (depth + 1))
@@ -473,6 +530,8 @@ class Lowerer:
                 self.check_index(base, index)
             case s.Call(name, arg):
                 self.check_call(name, arg)
+            case s.FnCall():
+                raise self.fail(f"'{e}': un appel doit être seul à droite de '=' ou après return")
             case s.Imm(v) if t.cls is RegClass.VEC and v != 0:
                 raise self.fail("vecteur: seule la constante 0 est possible (pas de diffusion implicite)")
             case s.BinOp(op, lhs, rhs):
@@ -938,3 +997,132 @@ class Lowerer:
 
 def lower_assign(fn: _Fn, stmt: s.Assign) -> list[IrInstr]:
     return Lowerer(fn, stmt).assign(stmt)
+
+
+# --- calls and returns -------------------------------------------------------------------
+
+
+def _lowerer(fn: _Fn, line: int, origin: str) -> Lowerer:
+    low = Lowerer(fn, s.Assign(s.Name("_"), "", s.Imm(0), line))
+    low.origin = origin
+    return low
+
+
+def _load(low: Lowerer, e: s.Expr, t: Type, dest: RegOp) -> None:
+    """e (checked against t) computed into dest."""
+    low.type = t
+    low.check(e)
+    value = low.fn.unspill(low.indexed(e))
+    (low.gen_int if t.cls is RegClass.GPR else low.gen_vec)(value, dest)
+
+
+def lower_call(fn: _Fn, call: s.FnCall, line: int, origin: str, target: s.Name | None = None) -> list[IrInstr]:
+    """`target = f(args)` or `f(args)`: arguments in the System V places (integers beyond the 6th
+    at the bottom of the frame, [rsp], [rsp + 8]...), call, result from rax / xmm0."""
+    low = _lowerer(fn, line, origin)
+    callee = fn.signatures.get(call.fn)
+    if callee is None:
+        fn.error(line, f"appel: fonction inconnue '{call.fn}'")
+        return []
+    if len(call.args) != len(callee.params):
+        fn.error(line, f"{call.fn} attend {len(callee.params)} argument(s), {len(call.args)} donné(s)")
+        return []
+    places = arg_locations(callee.params)
+    loaded: list[str] = []
+    try:
+        typed: list[tuple[s.Expr, Type, str | int]] = []
+        for p, a in zip(callee.params, call.args, strict=True):
+            t = type_of(p.kind)
+            if t is None or p.pin is not None or p.name not in places:
+                raise low.fail(f"{call.fn}: le paramètre '{p.name}' ({p.kind}) n'a pas de type: appel typé impossible")
+            typed.append((a, t, places[p.name]))
+        for a, t, place in typed:  # stack arguments first: their temporary may be any free register
+            if isinstance(place, int):
+                slot = MemOp("rsp", None, 1, place - 8, "qword")  # [rsp + 8] at the entry is [rsp] at the call
+                if isinstance(a, s.Imm) and _fits32(a.value):
+                    low.emit("mov", slot, ImmOp(a.value))
+                    continue
+                if isinstance(a, s.Name) and a.ident not in fn.spills and t.cls is RegClass.GPR:
+                    low.type = t
+                    low.check(a)
+                    low.emit("mov", slot, low.reg(a))
+                    continue
+                low.type = t
+                tmp = low.temp()
+                _load(low, a, t, tmp)
+                low.emit("mov", slot, tmp)
+                low.release(tmp)
+        for a, t, place in typed:
+            if isinstance(place, str):
+                dest = RegOp(sized(reg_info(place).canonical, t.cls, t.bits))  # type: ignore[union-attr]
+                _load(low, a, t, dest)
+                fn.live_temps.add(dest.info.canonical)  # loaded: no temporary may take it
+                loaded.append(dest.info.canonical)
+        ir = IrInstr("call", (LabelOp(call.fn),), line, f"call {call.fn}", origin=origin)
+        fn.track(ir)
+        low.out.append(ir)
+    except _LoweringError:
+        return []
+    finally:
+        for r in loaded:
+            fn.live_temps.discard(r)
+    if target is not None:
+        result = type_of(callee.ret) if callee.ret is not None else None
+        if result is None:
+            fn.error(line, f"{call.fn} ne renvoie rien (déclare `-> type`)")
+            return low.out
+        try:
+            low.type = result
+            low.check(target)
+            src = RegOp(return_register(result))
+            home = fn.unspill(target)
+            if isinstance(home, s.Mem):
+                low.emit("mov" if result.cls is RegClass.GPR else low.mov_mem, low.operand(home), src)
+            elif low.reg(home).info.canonical != src.info.canonical:
+                low.emit("mov" if result.cls is RegClass.GPR else low.mov_reg, low.reg(home), src)
+        except _LoweringError:
+            pass
+    return low.out
+
+
+def lower_return(fn: _Fn, stmt: s.Return) -> list[IrInstr]:
+    """`return e`: e in rax / xmm0, then ret (the epilogue is added before every ret)."""
+    low = _lowerer(fn, stmt.line, str(stmt))
+    result = fn.ret
+    if stmt.value is None:
+        if result is not None:
+            fn.error(stmt.line, f"return sans valeur dans une fonction qui renvoie {result.name}")
+    elif result is None:
+        fn.error(stmt.line, "return avec une valeur: la fonction ne déclare pas de type de retour (`-> type`)")
+    elif isinstance(stmt.value, s.FnCall):
+        out = lower_call(fn, stmt.value, stmt.line, str(stmt))
+        callee = fn.signatures.get(stmt.value.fn)
+        if callee is not None and (callee.ret is None or type_of(callee.ret) != result):
+            fn.error(stmt.line, f"{stmt.value.fn} renvoie {callee.ret or 'rien'}, la fonction renvoie {result.name}")
+        low.out = out
+    else:
+        try:
+            dest = RegOp(return_register(result))
+            low.type = result
+            low.check(stmt.value)
+            value = fn.unspill(low.indexed(stmt.value))
+            # AVX forms have 3 operands: `vmulss xmm0, xmm0, x` is fine in one instruction
+            one_vec_op = (
+                result.cls is RegClass.VEC
+                and isinstance(value, s.BinOp)
+                and not isinstance(value.lhs, s.BinOp)
+                and not isinstance(value.rhs, s.BinOp)
+            )
+            if not isinstance(value, s.Name) and not one_vec_op and dest.info.canonical in low.reads(value):
+                tmp = low.temp()  # the result register is read by the expression
+                _load(low, value, result, tmp)
+                low.emit("mov" if result.cls is RegClass.GPR else low.mov_reg, dest, tmp)
+                low.release(tmp)
+            else:
+                _load(low, value, result, dest)
+        except _LoweringError:
+            return []
+    ir = IrInstr("ret", (), stmt.line, "ret", origin=str(stmt))
+    fn.track(ir)
+    low.out.append(ir)
+    return low.out

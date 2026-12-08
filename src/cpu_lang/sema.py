@@ -63,6 +63,8 @@ class _Fn:
     alloc: exprs.Allocation = field(default_factory=lambda: exprs.Allocation({}, set(), []))
     live_temps: set[str] = field(default_factory=set)  # canonical registers of temporaries in use
     spills: dict[str, s.Mem] = field(default_factory=dict)  # variable kept in memory -> its slot
+    signatures: dict[str, s.Function] = field(default_factory=dict)  # functions of the program
+    ret: exprs.Type | None = None  # `-> type`: type of the result
 
     def unspill[E: (s.Expr, s.Name | s.Mem, s.Operand)](self, e: E) -> E:
         """Variables kept in memory become their memory slot."""
@@ -326,8 +328,17 @@ def _lower_block(fn: _Fn, stmts: tuple[s.Stmt, ...]) -> list[IrNode]:
                 fn.declare(name, kind, pin, line)
                 if init is not None and name in fn.names:
                     out.extend(exprs.lower_assign(fn, s.Assign(s.Name(name), "", init, line)))
+            case s.Assign(target, op, s.FnCall() as call, line):
+                if op or not isinstance(target, s.Name):
+                    fn.error(line, f"'{stmt}': un appel s'affecte à une variable (`x = f(...)`), sans opérateur")
+                else:
+                    out.extend(exprs.lower_call(fn, call, line, str(stmt), target))
             case s.Assign():
                 out.extend(exprs.lower_assign(fn, stmt))
+            case s.CallStmt(call, line):
+                out.extend(exprs.lower_call(fn, call, line, str(stmt)))
+            case s.Return():
+                out.extend(exprs.lower_return(fn, stmt))
             case s.Instr():
                 if (ir := _lower_instr(fn, stmt)) is not None:
                     out.append(ir)
@@ -483,15 +494,65 @@ def _with_stack_args(body: list[IrNode], alloc: exprs.Allocation, line: int) -> 
     return [*body[:prologue], *loads, *body[prologue:]]
 
 
-def _check_vzeroupper(fn: _Fn, body: list[IrNode]) -> None:
+def _ends(stmts: tuple[s.Stmt, ...]) -> bool:
+    """The last statement leaves the function (return, ret, jmp)."""
+    if not stmts:
+        return False
+    last = stmts[-1]
+    return isinstance(last, s.Return) or (isinstance(last, s.Instr) and last.mnemonic in {"ret", "jmp"})
+
+
+def _with_vzeroupper(fn: _Fn, body: list[IrNode]) -> list[IrNode]:
+    """ymm registers used: vzeroupper before every ret that lacks one (no AVX/SSE transition
+    penalty in the caller); not when the result is a 256-bit vector (ymm0 would lose it)."""
     if not fn.uses_ymm:
-        return
-    instrs = [n for n in body if isinstance(n, IrInstr)]
-    for prev, cur in zip([None, *instrs], instrs, strict=False):
-        if cur.mnemonic == "ret" and (prev is None or prev.mnemonic != "vzeroupper"):
-            fn.warn(
-                cur.line, "registres ymm utilisés sans vzeroupper avant ret: pénalité de transition AVX/SSE possible"
-            )
+        return body
+    keep = fn.ret is not None and fn.ret.cls is RegClass.VEC and fn.ret.bits > 128
+
+    def walk(nodes: list[IrNode]) -> list[IrNode]:
+        out: list[IrNode] = []
+        for n in nodes:
+            if isinstance(n, IrLoop):
+                n.body = walk(n.body)
+            elif isinstance(n, IrInstr) and n.mnemonic == "ret":
+                prev = next((p for p in reversed(out) if isinstance(p, IrInstr)), None)
+                if prev is None or prev.mnemonic != "vzeroupper":
+                    if keep:
+                        fn.warn(
+                            n.line, "résultat en ymm0: pas de vzeroupper (pénalité AVX/SSE possible chez l'appelant)"
+                        )
+                    else:
+                        why = "ymm utilisés: vzeroupper implicite"
+                        out.append(IrInstr("vzeroupper", (), n.line, "vzeroupper", origin=why))
+            out.append(n)
+        return out
+
+    return walk(body)
+
+
+def _with_entry_moves(body: list[IrNode], alloc: exprs.Allocation, fn: _Fn, line: int) -> list[IrNode]:
+    """Parameters copied out of their ABI register at the entry (a call would overwrite it)."""
+    moves: list[IrNode] = []
+    for name, abi in alloc.entry_moves.items():
+        src = RegOp(abi)
+        t = fn.types.get(name)
+        vec = src.info.cls is not RegClass.GPR
+        mov = ("vmovapd" if t is not None and t.elem == "f64" else "vmovaps") if vec else "mov"
+        why = f"'{name}' : copié hors de {abi}, que les appels écrivent"
+        if name in alloc.registers:
+            dest: RegOp | MemOp = RegOp(alloc.registers[name])
+        elif name in alloc.spills:
+            size = "qword" if not vec else ("ymmword" if src.info.bits == 256 else "xmmword")
+            dest = MemOp("rsp", None, 1, alloc.spills[name], size)
+            if vec:
+                mov = "vmovups"
+        else:
+            continue
+        moves.append(IrInstr(mov, (dest, src), line, f"{mov} {name}, {abi}", origin=why))
+    if not moves:
+        return body
+    prologue = len(alloc.saved) + (1 if alloc.frame else 0)
+    return [*body[:prologue], *moves, *body[prologue:]]
 
 
 def analyze(module: s.Module, *, avx512: bool = False) -> tuple[Program, list[Diagnostic]]:
@@ -522,7 +583,24 @@ def analyze(module: s.Module, *, avx512: bool = False) -> tuple[Program, list[Di
         visit(f)
     for f in order:
         clobbered = set().union(*(written(c) for c in exprs.callees(f) if c in by_name))
-        fn = _Fn(f.name, avx512, diags, functions=names, alloc=exprs.allocate(f, clobbered))
+        typed = exprs.fn_calls(f)
+        outgoing = 0
+        for call in typed:  # arguments and result of a typed call: written at each call
+            if (callee := by_name.get(call.fn)) is None:
+                clobbered |= written(call.fn)
+                continue
+            for place in exprs.arg_locations(callee.params).values():
+                if isinstance(place, str):
+                    clobbered.add(reg_info(place).canonical)  # type: ignore[union-attr]
+                else:
+                    outgoing = max(outgoing, place)
+            clobbered |= calls.RETURN_REGS
+        alloc = exprs.allocate(f, clobbered, strict=bool(typed), outgoing=outgoing)
+        fn = _Fn(f.name, avx512, diags, functions=names, alloc=alloc, signatures=by_name)
+        if f.ret is not None:
+            fn.ret = exprs.type_of(f.ret)
+            if fn.ret is None:
+                fn.error(f.line, f"type de retour inconnu '{f.ret}' ({exprs.TYPE_NAMES})")
         for line, msg in fn.alloc.errors:
             fn.error(line, msg)
         fn.defined.add("rsp")
@@ -532,7 +610,13 @@ def analyze(module: s.Module, *, avx512: bool = False) -> tuple[Program, list[Di
             if (reg := fn.names.get(p.name)) is not None and (info := reg_info(reg)) is not None:
                 fn.defined.add(info.canonical)
         body = _lower_block(fn, f.body)
-        _check_vzeroupper(fn, body)
+        if not _ends(f.body):
+            if fn.ret is not None:
+                fn.error(f.line, f"{f.name} renvoie {fn.ret.name}: elle doit se terminer par return")
+            else:  # implicit ret at the end of a function without result
+                end = max((st.line for st in f.body if hasattr(st, "line")), default=f.line)
+                body.append(IrInstr("ret", (), end, "ret", origin="fin de la fonction: ret implicite"))
+        body = _with_vzeroupper(fn, body)
         for label, line in fn.jumps:
             if label not in fn.labels:
                 fn.error(line, f"label inconnu '{label}' dans {f.name}")
@@ -554,6 +638,7 @@ def analyze(module: s.Module, *, avx512: bool = False) -> tuple[Program, list[Di
         if fn.alloc.saved:
             body = _with_saved(body, fn.alloc.saved, fn.alloc.registers, f.line)
         body = _with_stack_args(body, fn.alloc, f.line)
+        body = _with_entry_moves(body, fn.alloc, fn, f.line)
         ir = IrFunction(f.name, body, f.line, dict(fn.names), params, dict(f.data), dict(f.contents), allocated)
         ir.stack_args = dict(fn.alloc.stack_args)
         writes[f.name] = calls.written_by(ir, written)
