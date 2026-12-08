@@ -35,6 +35,13 @@ class MemoryProfile:
     # accesses crossing a 64-byte line: two L1 accesses (instr idx -> count), and executions per idx
     splits: Counter[int] = field(default_factory=Counter)
     executions: Counter[int] = field(default_factory=Counter)
+    useful_bytes: int = 0  # distinct bytes read or written, within the lines touched (footprint)
+
+    @property
+    def useful_ratio(self) -> float:
+        """Share of the bytes of the lines touched that the loop uses: a line comes whole
+        (64 bytes); reading 4 bytes of a 16-byte struct uses a quarter of it."""
+        return self.useful_bytes / self.footprint if self.footprint else 1.0
 
     @property
     def splits_per_iter(self) -> float:
@@ -112,7 +119,7 @@ def profile(
         hierarchy.fills = [0] * len(ua.caches)
 
     prof = MemoryProfile(dict(data), warm, prefetch, names, 0, False, 0)
-    lines: set[int] = set()
+    used: dict[int, int] = {}  # line -> bitmask of the bytes accessed
     last_it = -1
     stores = 0
     per_instr: dict[int, Counter[int]] = {}
@@ -127,7 +134,12 @@ def profile(
     for seq, (it, idx, address, size, store) in enumerate(stream()):
         last_it = it
         level = access(address, size)
-        lines.add(address // LINE)
+        start, end = address, address + size
+        while start < end:  # an access may cross a line
+            line, off = divmod(start, LINE)
+            n = min(end - start, LINE - off)
+            used[line] = used.get(line, 0) | (((1 << n) - 1) << off)
+            start += n
         prof.executions[idx] += 1
         if address % LINE + size > LINE:
             prof.splits[idx] += 1
@@ -145,7 +157,8 @@ def profile(
     prof.per_instr = per_instr
     prof.iterations = last_it + 1
     prof.truncated = truncated
-    prof.footprint = len(lines) * LINE
+    prof.footprint = len(used) * LINE
+    prof.useful_bytes = sum(mask.bit_count() for mask in used.values())
     prof.window_start = max(0, prof.iterations // 2 - _WINDOW // 2)
     keep = prof.window_iterations
     prof.window = {k: v for k, v in window.items() if k[0] in keep}

@@ -106,7 +106,7 @@ sur son cœur ; sur un seul modèle, le rapport signale les contrats d'un autre 
 | expression | `acc += x * [b + i*4]`, `h = (h ^ k) * 31 + (k >> 7)`, `[p + 8] += 1` ; voir « Couche haut niveau » |
 | instruction | mnémonique x86 Intel, opérandes = variables, registres, immédiats, `[base + index*k + disp]` |
 | boucle | `do { ... } while (i < n)` → `cmp` + `jcc` (non signé : `jb`) ; `while (signed i < n)` → `jl` |
-| contrat | `@expect(cycles_per_iter <= 1.5)`, `cycles_per_element`, `uops_per_iter`, `l1_misses_per_iter`, `mispredicts_per_iter`, `spills_per_iter`, `footprint_kib`, `bottleneck == ports` ; code : `code_lines`, `code_uops`, `branch_sites`, `l1i_misses_per_iter`, `frontend == lsd` |
+| contrat | `@expect(cycles_per_iter <= 1.5)`, `cycles_per_element`, `uops_per_iter`, `l1_misses_per_iter`, `mispredicts_per_iter`, `spills_per_iter`, `footprint_kib`, `useful_bytes_ratio`, `bottleneck == ports` ; code : `code_lines`, `code_uops`, `branch_sites`, `l1i_misses_per_iter`, `frontend == lsd` |
 | saut libre | `fin:` puis `jne fin`, `jmp fin` ; `@branch(taken = 5%)` devant un saut conditionnel ; un saut vers un label hors de la boucle la termine |
 | fonction typée | `fn sq(x: f32) -> f32 { return x * x }`, `y = sq(a[i])`, `f(a, n)` : arguments et résultat System V ; `ret` (et `vzeroupper` si des ymm servent) implicites en fin de fonction |
 | appel à la main | `call f` (fonction du même fichier), `push`/`pop`, `ret` |
@@ -679,7 +679,9 @@ l'adressage se voit :
   plus d'index. `step_pointer` : 1,49 c/itér. contre 1,67 pour `step_indexed`.
 - **AoS contre SoA** : sommer les `x` d'un tableau de `Particle` tire 16 octets de L2 par
   élément (une ligne de 64 octets ne porte que 4 `x`), contre 4 pour un tableau de `f32` :
-  4 fois plus de lignes à faire venir pour la même somme.
+  4 fois plus de lignes à faire venir pour la même somme. Le rapport le chiffre en
+  **octets utiles** (octets lus ou écrits / octets des lignes touchées : 25 % contre 100 %),
+  et un contrat le fixe : `@expect(useful_bytes_ratio >= 0.9)`.
 - les champs étroits se lisent comme les éléments étroits (`movzx` pour un `u8`).
 
 ### Littéraux : constantes en mémoire

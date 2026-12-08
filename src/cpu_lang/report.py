@@ -18,7 +18,7 @@ if TYPE_CHECKING:
     from cpu_lang.calibrate import Estimate
     from cpu_lang.explore import Point
     from cpu_lang.uarch.model import Uarch
-from cpu_lang.sim.analysis import LoopReport
+from cpu_lang.sim.analysis import USEFUL_HINT, LoopReport
 from cpu_lang.sim.frontend import Source
 from cpu_lang.sim.pipeline import InstRecord
 
@@ -292,6 +292,9 @@ def _memory_section(r: LoopReport) -> list[Table | Text]:
         ("trafic par itération (avec prefetch): ", "bold"),
         traffic or "aucun (tout reste en L1)",
         f" · miss L1 par itération: {prof.l1_misses_per_iter():.2f}",
+        " · octets utiles: ",
+        (f"{prof.useful_ratio:.0%}", "bold red" if prof.useful_ratio < USEFUL_HINT else ""),
+        " des lignes touchées",
     )
     return [head, t, foot]
 

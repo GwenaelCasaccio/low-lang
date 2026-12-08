@@ -47,6 +47,7 @@ fn step_pointer(p: ptr<Particle>, n: u64, dt: f32) {
 fn sum_x_aos(p: ptr<Particle>, n: u64) -> f32 {
     var s: f32 = 0
     var i: u64 = 0
+    @expect(useful_bytes_ratio <= 0.3)    // x : 4 octets utiles sur 16
     do {
         s += p[i].x
         i += 1
@@ -59,6 +60,7 @@ fn sum_x_aos(p: ptr<Particle>, n: u64) -> f32 {
 fn sum_x_soa(x: ptr<f32>, n: u64) -> f32 {
     var s: f32 = 0
     var i: u64 = 0
+    @expect(useful_bytes_ratio >= 0.99)   // chaque octet chargé sert
     do {
         s += x[i]
         i += 1

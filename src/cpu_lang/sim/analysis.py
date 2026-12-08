@@ -448,6 +448,7 @@ def analyze_loop(
         metrics["footprint_kib"] = prof.footprint / 1024
         metrics["aliasing_4k_per_iter"] = prof.aliasing_per_iter
         metrics["line_splits_per_iter"] = prof.splits_per_iter
+        metrics["useful_bytes_ratio"] = prof.useful_ratio
     if stats:
         metrics["mispredicts_per_iter"] = report.mispredicts_per_iter
     if foot is not None:  # what the loop executes, against the L1i, the uop cache, the BTB
@@ -482,6 +483,13 @@ def analyze_loop(
         report.hints.append(
             f"{len(report.other_cores)} contrat(s) pour {', '.join(cores)} non vérifié(s) sur {ua.key} : "
             f"`--uarch {cores[0]}` ou `--uarch all`."
+        )
+    if prof is not None and prof.useful_ratio < USEFUL_HINT and any(prof.traffic):
+        wasted = 1 - prof.useful_ratio
+        report.hints.append(
+            f"Seuls {prof.useful_ratio:.0%} des octets des lignes chargées servent : une ligne arrive entière "
+            f"(64 o), {wasted:.0%} du trafic est perdu. Lire un champ d'un tableau de structures → une "
+            "structure de tableaux ; un pas plus grand que l'élément → regrouper les données lues ensemble."
         )
     if prof is not None and prof.splits_per_iter >= ALIASING_HINT:
         report.hints.append(_split_hint(prof, instrs))
@@ -632,6 +640,7 @@ def _split_hint(prof: memory.MemoryProfile, instrs: list[IrInstr]) -> str:
     )
 
 
+USEFUL_HINT = 0.5  # below: the report says how much of each line is wasted
 ALIASING_HINT = 0.05  # aliased loads per iteration below which the report stays silent (the metric is exact)
 
 

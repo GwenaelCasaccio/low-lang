@@ -85,6 +85,9 @@ def test_aos_moves_four_times_the_bytes() -> None:
     soa = analyze_loop(fns["sum_x_soa"], fns["sum_x_soa"].loops()[0], GOLDEN_COVE)
     assert aos.memory is not None and soa.memory is not None
     assert aos.memory.l1_misses_per_iter() == pytest.approx(4 * soa.memory.l1_misses_per_iter(), rel=0.1)
+    assert aos.memory.useful_ratio == pytest.approx(0.25) and soa.memory.useful_ratio == 1.0
+    assert all(e.ok for e in aos.expects + soa.expects)
+    assert any("Seuls 25%" in h for h in aos.hints) and not any("Seuls" in h for h in soa.hints)
 
 
 @pytest.mark.skipif(shutil.which("cc") is None, reason="pas de compilateur C")
