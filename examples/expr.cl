@@ -47,30 +47,11 @@ fn dot(a: ptr, b: ptr, n: u64) {
     ret
 }
 
-// La même fonction avec U = 8 : la latence des FMA est masquée, les loads limitent (dot_8acc).
-fn dot8(a: ptr, b: ptr, n: u64) {
-    comptime U = 8
-    var i: u64 = 0
-    var x: f32x8
-    comptime for k in 0..U {
-        var acc#k: f32x8 = 0
-    }
-
-    @expect(cycles_per_iter <= 5.5)
-    do {
-        comptime for k in 0..U {
-            x = [a + i*4 + k*32]
-            acc#k += x * [b + i*4 + k*32]
-        }
-        i += 8 * U
-    } while (i < n)
-
-    comptime for k in 1..U {
-        acc0 += acc#k
-    }
-    vzeroupper
-    ret
-}
+// Le même calcul avec 8 accumulateurs : la latence des FMA est masquée, les 3 ports
+// de load limitent (comme dot_8acc). Une ligne suffit : U est un paramètre de dot.
+//   cpu-lang explore examples/expr.cl -f dot --set U=1,2,4,8,12 --per "8*U"
+@expect(cycles_per_iter <= 5.5)
+schedule dot8 = dot(U = 8)
 
 // Entiers : hachage multiplicatif d'un tableau de u64 (i64 : comparaisons signées).
 fn hash(p: ptr, n: i64) {

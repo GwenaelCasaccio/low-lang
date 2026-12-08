@@ -221,8 +221,20 @@ class Function:
     contents: tuple[tuple[str, Distribution], ...] = ()  # @data(a = uniform(0, 255)): buffer contents
 
 
+@dataclass(frozen=True)
+class Schedule:
+    """`schedule dot8 = dot(U = 8)`: dot with other values for its leading comptime constants."""
+
+    name: str
+    function: str
+    args: tuple[tuple[str, int], ...]
+    expects: tuple[Expect, ...]
+    line: int
+
+
 @dataclass
 class Module:
     functions: list[Function] = field(default_factory=list)
+    schedules: list[Schedule] = field(default_factory=list)
     target: str | None = None
     uarch: str | None = None

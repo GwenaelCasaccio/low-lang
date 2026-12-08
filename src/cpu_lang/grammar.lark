@@ -1,6 +1,10 @@
 // cpu-lang grammar (LALR). Newlines terminate statements.
 
-start: _NL? (target_decl | function)*
+start: _NL? (target_decl | function | schedule)*
+
+// A variant of a function with other values for its leading `comptime` constants.
+schedule: expect* "schedule" NAME "=" NAME "(" [sched_arg ("," sched_arg)*] ")" _NL
+sched_arg: NAME "=" INT
 
 target_decl: "target" NAME ("uarch" NAME)? _NL
 

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
+
 from rich import box
 from rich.console import Console, Group
 from rich.panel import Panel
@@ -11,6 +13,10 @@ from rich.text import Text
 from cpu_lang.bench import BenchResult
 from cpu_lang.ir import Diagnostic, Level
 from cpu_lang.mca import McaResult
+
+if TYPE_CHECKING:
+    from cpu_lang.explore import Point
+    from cpu_lang.uarch.model import Uarch
 from cpu_lang.sim.analysis import LoopReport
 from cpu_lang.sim.frontend import Source
 from cpu_lang.sim.pipeline import InstRecord
@@ -424,3 +430,42 @@ def bench_findings(r: BenchResult) -> list[str]:
     if br is not None and br > 3:
         out.append(f"{br:.1f} mauvaises prédictions par appel: l'hypothèse « branchements prédits » ne tient pas.")
     return out
+
+
+def explore_table(function: str, points: list[Point], ua: Uarch) -> Table:
+    """One row per schedule: cost, bottleneck, registers; the cheapest is marked."""
+    per = any(p.per for p in points)
+    t = Table(box=box.SIMPLE_HEAD, title=f"planifications de {function} · {ua.name}", title_style="bold")
+    names = list(points[0].values) if points else []
+    for n in names:
+        t.add_column(n, justify="right", style="bold")
+    t.add_column("c/itér.", justify="right")
+    if per:
+        t.add_column("élém./itér.", justify="right", style="dim")
+        t.add_column("c/élément", justify="right")
+    t.add_column("goulot")
+    t.add_column("uops/itér.", justify="right", style="dim")
+    t.add_column("registres", justify="right", style="dim")
+    t.add_column("")
+
+    def cost(p: Point) -> float:
+        if p.report is None:
+            return float("inf")
+        return p.cycles_per_element if per and p.cycles_per_element is not None else p.report.cycles_per_iter
+
+    best = min(points, key=cost, default=None)  # first of the cheapest: at equal cost, fewer registers
+    for p in points:
+        values = [str(v) for v in p.values.values()]
+        r = p.report
+        if r is None:
+            filler = ["—"] * (1 + (2 if per else 0) + 3)
+            t.add_row(*values, *filler, Text(p.error or "", style="red"))
+            continue
+        b = r.bottleneck
+        row = [*values, f"{r.cycles_per_iter:.2f}"]
+        if per:
+            row += [f"{p.per:g}" if p.per else "", f"{p.cycles_per_element:.3f}" if p.cycles_per_element else ""]
+        row += [f"{b.kind} ({b.cycles:.2f})", f"{r.fused_uops:.3g}", f"{r.gpr_used} gpr · {r.vec_used} vec"]
+        mark = Text("◀ meilleur", style="bold green") if p is best and best.report is not None else Text("")
+        t.add_row(*row, mark, style="green" if p is best else "")
+    return t

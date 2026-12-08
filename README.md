@@ -53,6 +53,7 @@ uv run cpu-lang sim   examples/dot.cl --compare  # second avis : llvm-mca (-mcpu
 uv run cpu-lang sim   examples/stream.cl --data n=1000000   # simulation des caches pour cette taille
 uv run cpu-lang sim   examples/stream.cl --no-prefetch --cold  # sans prefetcher, cache froid
 uv run cpu-lang tui   examples/branch.cl       # vue interactive (Textual)
+uv run cpu-lang explore examples/expr.cl -f dot --set U=1,2,4,8 --per "8*U"  # compare des planifications
 uv run cpu-lang bench examples/dot.cl          # mesure sur le CPU réel (compteurs PMU)
 uv run cpu-lang uarch info vfmadd231ps         # coûts mesurés d'une instruction, toutes formes
 uv run cpu-lang uarch import-uops              # régénère les données depuis uops.info
@@ -75,6 +76,7 @@ les contrats de performance peuvent donc tourner en CI.
 | fonction | `fn nom(a: rdi, n: rsi) { ... }` : paramètres liés aux registres (ABI System V) |
 | variable | `var acc: ymm0` : un nom = un registre physique, vérifié sans alias |
 | variable typée | `var acc: f32x8 = 0` (registre choisi par l'allocateur), `var i: i64 in rcx` (type + registre) ; paramètres `fn f(p: ptr, n: i64)` |
+| planification | `schedule dot8 = dot(U = 8)` : la fonction avec d'autres valeurs de ses constantes comptime de tête |
 | répétition | `comptime U = 4`, `comptime for k in 0..U { var acc#k: f32x8 = 0 }` : copié à la compilation |
 | expression | `acc += x * [b + i*4]`, `h = (h ^ k) * 31 + (k >> 7)`, `[p + 8] += 1` ; voir « Couche haut niveau » |
 | instruction | mnémonique x86 Intel, opérandes = variables, registres, immédiats, `[base + index*k + disp]` |
@@ -157,6 +159,38 @@ fn dot(a: ptr, b: ptr, n: u64) {
 et retrouvent les cycles de `dot_4acc` et `dot_8acc` écrits à la main (4,00 et 5,33).
 Une constante `comptime` est remplacée partout où un nom est attendu ; `acc#k` fabrique un nom ;
 les opérations entre constantes sont calculées ; au plus 256 copies par `comptime for`.
+
+### Planifications : `schedule` et `explore`
+
+Les constantes `comptime` en tête d'une fonction sont ses **paramètres de planification** :
+le calcul est écrit une fois, la façon de l'exécuter (nombre d'accumulateurs, déroulage)
+se choisit à part.
+
+```
+@expect(cycles_per_iter <= 5.5)       // contrat propre à cette variante
+schedule dot8 = dot(U = 8)            // dot avec U = 8 : une fonction de plus
+```
+
+`cpu-lang explore` simule toutes les combinaisons et compare leur coût ; `--per` donne les
+éléments traités par itération (formule des constantes) pour comparer des déroulages différents :
+
+```
+$ cpu-lang explore examples/expr.cl -f dot --set U=1,2,4,6,8,12,16 --per "8*U"
+   U   c/itér.   élém./itér.   c/élément   goulot               registres
+   1      4.00             8       0.500   dépendances (4.00)   2 gpr · 2 vec
+   4      4.00            32       0.125   dépendances (4.00)   2 gpr · 5 vec
+   6      4.00            48       0.083   ports (4.00)         2 gpr · 7 vec    ◀ meilleur
+   8      5.33            64       0.083   ports (5.33)         2 gpr · 9 vec
+  16         —             —           —   plus de registre vecteur libre pour 'acc15' (pas de spill)
+```
+
+Sur Golden Cove, 6 accumulateurs suffisent : au-delà, les 3 ports de load limitent. Sur
+Gracemont (`--uarch gracemont`), 4 suffisent. À coût égal, la variante qui utilise le moins
+de registres est retenue.
+
+Ce n'est pas encore une séparation complète à la Halide (où l'on écrit `sum(i) a[i] * b[i]`
+et la planification génère les boucles) : ici la fonction décrit déjà ses boucles, et la
+planification choisit ses paramètres.
 
 ## Le simulateur
 
@@ -388,7 +422,8 @@ src/cpu_lang/
   bench.py       harness.c                 # mesure PMU sur le CPU réel
   exprs.py                                 # types, allocation, traduction des expressions
   calls.py                                 # registres écrits par un appel, valeurs écrasées
-  comptime.py                              # constantes et répétitions à la compilation
+  comptime.py                              # constantes, répétitions, planifications (schedule)
+  explore.py                               # comparaison de planifications
   report.py      cli.py                    # rendu terminal (Rich), CLI (Typer)
   tui.py                                   # vue interactive (Textual)
 ```
@@ -414,5 +449,6 @@ src/cpu_lang/
 - [x] Vue interactive (Textual) : `cpu-lang tui`
 - [x] Couche haut niveau 1 : types, allocation visible, expressions
 - [x] Couche haut niveau 2 : `comptime for` (déroulage généré)
-- [ ] Couche haut niveau 3 : `schedule` (calcul séparé de sa planification)
+- [x] Couche haut niveau 3 : `schedule` (paramètres de planification) et `explore`
+- [ ] Réductions déclaratives (`sum(i) a[i] * b[i]`) dont la planification génère les boucles
 - [ ] Spill visible quand les registres manquent

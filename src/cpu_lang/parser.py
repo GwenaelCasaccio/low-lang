@@ -43,6 +43,8 @@ class _ToSyntax(Transformer[Token, s.Module]):
         for item in items:
             if isinstance(item, s.Function):
                 module.functions.append(item)
+            elif isinstance(item, s.Schedule):
+                module.schedules.append(item)
             else:
                 module.target, module.uarch = item
         return module
@@ -170,6 +172,14 @@ class _ToSyntax(Transformer[Token, s.Module]):
         lhs, op, rhs = ch[1:] if signed else ch
         return s.Cond(lhs, str(op), rhs, meta.line, signed)
 
+    def schedule(self, meta: Meta, ch: list[Any]) -> s.Schedule:
+        expects = tuple(c for c in ch if isinstance(c, s.Expect))
+        name, function, *args = ch[len(expects) :]
+        return s.Schedule(str(name), str(function), tuple(a for a in args if a is not None), expects, meta.line)
+
+    def sched_arg(self, meta: Meta, ch: list[Token]) -> tuple[str, int]:
+        return str(ch[0]), _int(ch[1])
+
     def comptime_for(self, meta: Meta, ch: list[Any]) -> s.ComptimeFor:
         var, lo, hi, body = ch
         return s.ComptimeFor(str(var), lo, hi, body, meta.line)
@@ -218,7 +228,8 @@ class _ToSyntax(Transformer[Token, s.Module]):
         return s.Mem(tuple(terms), str(size) if size is not None else None)
 
 
-def parse(source: str) -> s.Module:
+def parse(source: str, *, expand: bool = True) -> s.Module:
+    """Source -> syntax tree; with `expand`, comptime and schedules are expanded (see comptime.py)."""
     try:
         tree = _parser().parse(source + "\n")
     except UnexpectedInput as e:
@@ -229,6 +240,12 @@ def parse(source: str) -> s.Module:
         if isinstance(e.orig_exc, ParseError):
             raise e.orig_exc from None
         raise
+    if not expand:
+        return module
+    return expand_module(module)
+
+
+def expand_module(module: s.Module) -> s.Module:
     from cpu_lang.comptime import ComptimeError, expand  # noqa: PLC0415  (comptime imports this module)
 
     try:

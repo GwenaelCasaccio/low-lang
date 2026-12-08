@@ -12,7 +12,7 @@ import typer
 from rich.console import Console
 
 from cpu_lang import bench as bench_mod
-from cpu_lang import codegen, mca, parser, sema
+from cpu_lang import codegen, mca, parser, report, sema
 from cpu_lang.ir import Level, Program
 from cpu_lang.report import print_bench, print_diagnostics, print_loop
 from cpu_lang.sim import analyze_loop
@@ -280,3 +280,26 @@ def tui(file: FileArg, uarch: UarchOpt = None) -> None:
     from cpu_lang.tui import CpuLangApp  # noqa: PLC0415  (textual is only needed here)
 
     CpuLangApp(file, uarch).run()
+
+
+@app.command()
+def explore(
+    file: FileArg,
+    function: Annotated[str, typer.Option("--function", "-f", help="fonction à planifier")],
+    sets: Annotated[list[str], typer.Option("--set", help="constante comptime et valeurs: U=1,2,4,8")],
+    per: Annotated[
+        str | None, typer.Option(help='éléments traités par itération, formule des constantes: "8*U"')
+    ] = None,
+    uarch: UarchOpt = None,
+) -> None:
+    """Compare des planifications: une fonction, plusieurs valeurs de ses constantes comptime."""
+    from cpu_lang import explore as ex  # noqa: PLC0415
+
+    _, ua = _load(file, uarch)  # checks the file as written
+    module = parser.parse(file.read_text(), expand=False)
+    try:
+        points = ex.explore(module, function, ex.parse_grid(sets), ua, per=per)
+    except ex.ExploreError as e:
+        err.print(f"[bold red]erreur:[/] {e}")
+        raise typer.Exit(2) from e
+    console.print(report.explore_table(function, points, ua))
