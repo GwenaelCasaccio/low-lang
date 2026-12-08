@@ -1,0 +1,193 @@
+"""Cycle-by-cycle out-of-order pipeline simulation of a loop body.
+
+Model (deliberately simple, every simplification is a stated hypothesis):
+  rename : `issue_width` fused uops/cycle, in order, while the ROB and the scheduler have room
+  dispatch : oldest ready uop first, one uop per port per cycle, fully pipelined units
+  retire : `retire_width` instructions/cycle, in order, once all their uops completed
+  memory : every load hits L1, no store->load aliasing; branches always predicted
+"""
+
+from __future__ import annotations
+
+from collections import deque
+from dataclasses import dataclass, field
+
+from cpu_lang.sim.lower import LoweredInstr, Uop
+from cpu_lang.uarch.model import Uarch
+
+
+@dataclass(eq=False)
+class _UopState:
+    uop: Uop
+    inst: _InstState
+    deps: list[_UopState]
+    dispatch: int | None = None
+    complete: int | None = None
+    port: int | None = None
+
+    def ready_at(self) -> int | None:
+        """Cycle at which all inputs are available, None if still unknown."""
+        times = [d.complete for d in self.deps]
+        if any(t is None for t in times):
+            return None
+        return max([self.inst.rename + 1, *(t for t in times if t is not None)])
+
+
+@dataclass(eq=False)
+class _InstState:
+    it: int
+    idx: int
+    li: LoweredInstr
+    rename: int
+    uops: list[_UopState] = field(default_factory=list)
+    retire: int | None = None
+
+    def complete(self) -> int | None:
+        times = [u.complete for u in self.uops]
+        if any(t is None for t in times):
+            return None
+        return max([self.rename, *(t for t in times if t is not None)])
+
+
+@dataclass(frozen=True)
+class InstRecord:
+    it: int
+    idx: int
+    rename: int
+    dispatch: int | None  # first execution uop dispatched
+    complete: int
+    retire: int
+    ports: tuple[int, ...]
+
+
+@dataclass
+class SimResult:
+    iterations: int
+    total_cycles: int
+    cycles_per_iter: float
+    records: list[InstRecord]
+    port_usage: list[dict[int, float]]  # per body index: port -> uops per iteration
+    port_totals: dict[int, float]  # port -> uops per iteration
+
+    def ipc(self, instrs_per_iter: int) -> float:
+        return instrs_per_iter / self.cycles_per_iter if self.cycles_per_iter else 0.0
+
+
+def simulate(body: list[LoweredInstr], ua: Uarch, iterations: int = 200) -> SimResult:
+    stream = deque((it, idx) for it in range(iterations) for idx in range(len(body)))
+    rat: dict[str, _UopState] = {}
+    rob: deque[_InstState] = deque()
+    rob_uops = 0
+    scheduler: list[_UopState] = []
+    eliminated: list[_UopState] = []
+    retired: list[_InstState] = []
+    usage = dict.fromkeys(range(ua.port_count), 0)
+    cycle = 0
+
+    while stream or rob:
+        # --- retire ---------------------------------------------------------
+        n = 0
+        while rob and n < ua.retire_width:
+            head = rob[0]
+            done = head.complete()
+            if done is None or done > cycle or head.rename >= cycle:
+                break
+            head.retire = cycle
+            rob_uops -= max(1, head.li.fused_uops)
+            retired.append(rob.popleft())
+            n += 1
+
+        # --- eliminated uops: available as soon as their inputs are ---------
+        still: list[_UopState] = []
+        for u in eliminated:
+            times = [d.complete for d in u.deps]
+            if any(t is None for t in times):
+                still.append(u)
+            else:
+                u.complete = max([u.inst.rename, *(t for t in times if t is not None)])
+        eliminated = still
+
+        # --- dispatch (oldest first) -----------------------------------------
+        free = set(range(ua.port_count))
+        for u in scheduler:
+            ready = u.ready_at()
+            if ready is None or ready > cycle:
+                continue
+            choices = u.uop.ports & free
+            if not choices:
+                continue
+            port = min(choices, key=lambda p: (usage[p], p))
+            free.discard(port)
+            usage[port] += 1
+            u.port, u.dispatch, u.complete = port, cycle, cycle + u.uop.latency
+        scheduler = [u for u in scheduler if u.dispatch is None]
+
+        # --- rename -----------------------------------------------------------
+        slots = ua.issue_width
+        while stream:
+            it, idx = stream[0]
+            li = body[idx]
+            need = max(1, li.fused_uops)
+            if need > slots and slots < ua.issue_width:
+                break
+            if rob_uops + need > ua.rob_size or len(scheduler) + len(li.uops) > ua.scheduler_size:
+                break
+            stream.popleft()
+            slots -= need
+            inst = _InstState(it, idx, li, cycle)
+            for uop in li.uops:
+                deps = [rat[r] for r in uop.reg_srcs if r in rat]
+                deps += [inst.uops[j] for j in uop.uop_srcs]
+                state = _UopState(uop, inst, deps)
+                inst.uops.append(state)
+                if uop.ports:
+                    scheduler.append(state)
+                elif deps:
+                    eliminated.append(state)
+                else:
+                    state.complete = cycle
+                for w in uop.writes:
+                    rat[w] = state
+            rob.append(inst)
+            rob_uops += need
+            if slots <= 0:
+                break
+        cycle += 1
+
+    return _summarize(retired, body, iterations, cycle)
+
+
+def _summarize(retired: list[_InstState], body: list[LoweredInstr], iterations: int, cycles: int) -> SimResult:
+    records: list[InstRecord] = []
+    for inst in retired:
+        execs = [u for u in inst.uops if u.dispatch is not None]
+        complete = inst.complete()
+        assert complete is not None and inst.retire is not None
+        records.append(
+            InstRecord(
+                inst.it,
+                inst.idx,
+                inst.rename,
+                min((u.dispatch for u in execs if u.dispatch is not None), default=None),
+                complete,
+                inst.retire,
+                tuple(u.port for u in execs if u.port is not None),
+            )
+        )
+
+    last = len(body) - 1
+    end_retire = {r.it: r.retire for r in records if r.idx == last}
+    start = iterations // 2
+    span = iterations - 1 - start
+    cpi = (end_retire[iterations - 1] - end_retire[start]) / span if span > 0 else float(cycles)
+
+    # Port usage measured over the steady-state half of the run.
+    steady = [r for r in records if r.it >= start]
+    n_iter = iterations - start
+    port_usage: list[dict[int, float]] = [{} for _ in body]
+    totals: dict[int, float] = {}
+    for r in steady:
+        for p in r.ports:
+            port_usage[r.idx][p] = port_usage[r.idx].get(p, 0.0) + 1.0 / n_iter
+            totals[p] = totals.get(p, 0.0) + 1.0 / n_iter
+    return SimResult(iterations, cycles, cpi, records, port_usage, totals)

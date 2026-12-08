@@ -1,0 +1,112 @@
+"""Intel Golden Cove: the P-cores of Alder Lake (12th gen Core, e.g. i7-1260P).
+
+Values are approximations taken from public measurements (uops.info, Agner Fog,
+Chips and Cheese). They must be checked against real hardware: this table is a
+starting point to be replaced by data loaded from uops.info.
+
+Ports:
+  p0 p1 p5 p6 p10 : integer ALU (p0/p6: branches, p1: imul)
+  p0 p1           : vector FMA / multiply
+  p1 p5           : vector FP add (2-cycle "fast adder")
+  p5              : vector shuffles
+  p2 p3 p11       : loads
+  p7 p8           : store address      p4 p9 : store data
+"""
+
+from __future__ import annotations
+
+from cpu_lang.uarch.model import Cost, Uarch, ports
+
+ALU = ports("0156A")
+NONE: tuple[frozenset[int], ...] = ()
+
+GOLDEN_COVE = Uarch(
+    key="golden_cove",
+    name="Golden Cove",
+    description="Intel Alder Lake P-core (Core 12e gén.)",
+    port_count=12,
+    issue_width=6,
+    retire_width=8,
+    rob_size=512,
+    scheduler_size=200,
+    load_ports=frozenset({2, 3, 11}),
+    store_addr_ports=frozenset({7, 8}),
+    store_data_ports=frozenset({4, 9}),
+    branch_ports=frozenset({0, 6}),
+    load_latency_gpr=5,
+    load_latency_vec=7,
+    vector_regs=16,
+    avx512=False,  # disabled on Alder Lake client parts
+    sources=("uops.info (ADL-P)", "Agner Fog, instruction tables", "Chips and Cheese, Golden Cove"),
+    costs={
+        # --- integer ---
+        "mov:rr": Cost(NONE, 0, "move elimination (pas toujours réussie)"),
+        "mov:ri": Cost(ALU, 1),
+        "mov:rm": Cost(NONE, 0, "load pur"),
+        "mov:mr": Cost(NONE, 0, "store pur"),
+        "mov:mi": Cost(NONE, 0, "store pur"),
+        "movzx": Cost(NONE, 0),
+        "movsx": Cost(ALU, 1),
+        "movsxd": Cost(ALU, 1),
+        "lea": Cost(ALU, 1, "lea simple (base + index*scale): 1 cycle"),
+        "add": Cost(ALU, 1),
+        "sub": Cost(ALU, 1),
+        "and": Cost(ALU, 1),
+        "or": Cost(ALU, 1),
+        "xor": Cost(ALU, 1),
+        "adc": Cost(ports("06"), 1),
+        "inc": Cost(ALU, 1),
+        "dec": Cost(ALU, 1),
+        "neg": Cost(ALU, 1),
+        "not": Cost(ALU, 1),
+        "cmp": Cost(ALU, 1),
+        "test": Cost(ALU, 1),
+        "imul": Cost(ports("1"), 3),
+        "shl": Cost(ports("06"), 1),
+        "shr": Cost(ports("06"), 1),
+        "sar": Cost(ports("06"), 1),
+        "nop": Cost(NONE, 0),
+        "ret": Cost(ports("6"), 1),
+        # branches (a macro-fused cmp+jcc becomes a single p0/p6 uop, see lowering)
+        **{j: Cost(ports("06"), 1) for j in ("jb", "jbe", "ja", "jae", "je", "jne", "jl", "jle", "jg", "jge")},
+        # --- vector moves ---
+        "vmovups:vv": Cost(NONE, 0, "move elimination"),
+        "vmovaps:vv": Cost(NONE, 0, "move elimination"),
+        "vmovdqu:vv": Cost(NONE, 0, "move elimination"),
+        "vmovdqa:vv": Cost(NONE, 0, "move elimination"),
+        "vmovups": Cost(NONE, 0),
+        "vmovaps": Cost(NONE, 0),
+        "vmovupd": Cost(NONE, 0),
+        "vmovapd": Cost(NONE, 0),
+        "vmovdqu": Cost(NONE, 0),
+        "vmovdqa": Cost(NONE, 0),
+        "vbroadcastss:vm": Cost(NONE, 0, "broadcast fait par le port de load"),
+        "vbroadcastsd:vm": Cost(NONE, 0, "broadcast fait par le port de load"),
+        "vbroadcastss:vv": Cost(ports("5"), 3),
+        "vzeroupper": Cost(NONE, 0),
+        # --- vector arithmetic ---
+        "vaddps": Cost(ports("15"), 2, "fast adder Golden Cove"),
+        "vaddpd": Cost(ports("15"), 2, "fast adder Golden Cove"),
+        "vsubps": Cost(ports("15"), 2, "fast adder Golden Cove"),
+        "vsubpd": Cost(ports("15"), 2, "fast adder Golden Cove"),
+        "vmulps": Cost(ports("01"), 4),
+        "vmulpd": Cost(ports("01"), 4),
+        "vandps": Cost(ports("015"), 1),
+        "vorps": Cost(ports("015"), 1),
+        "vxorps": Cost(ports("015"), 1),
+        "vxorpd": Cost(ports("015"), 1),
+        "vpand": Cost(ports("015"), 1),
+        "vpor": Cost(ports("015"), 1),
+        "vpxor": Cost(ports("015"), 1),
+        "vpaddd": Cost(ports("015"), 1),
+        "vpaddq": Cost(ports("015"), 1),
+        "vpsubd": Cost(ports("015"), 1),
+        "vpmulld": Cost(ports("01", "01"), 10),
+        "vhaddps": Cost(ports("01", "5", "5"), 6),
+        "vshufps": Cost(ports("15"), 1),
+        "vpermilps": Cost(ports("15"), 1),
+        "vextractf128": Cost(ports("5"), 3),
+        "vextracti128": Cost(ports("5"), 3),
+        **{f"vfmadd{v}{t}": Cost(ports("01"), 4) for v in ("132", "213", "231") for t in ("ps", "pd", "ss", "sd")},
+    },
+)

@@ -1,0 +1,126 @@
+"""Command line interface: `cpu-lang check|asm|build|sim FILE`."""
+
+from __future__ import annotations
+
+import shutil
+import subprocess
+import tempfile
+from pathlib import Path
+from typing import Annotated
+
+import typer
+from rich.console import Console
+
+from cpu_lang import codegen, parser, sema
+from cpu_lang.ir import Level, Program
+from cpu_lang.report import print_diagnostics, print_loop
+from cpu_lang.sim import analyze_loop
+from cpu_lang.uarch import DEFAULT, UARCHS, Uarch
+
+app = typer.Typer(
+    help="cpu-lang: un langage bas niveau qui rend la microarchitecture visible.",
+    no_args_is_help=True,
+    add_completion=False,
+)
+console = Console()
+err = Console(stderr=True)
+
+FileArg = Annotated[Path, typer.Argument(exists=True, dir_okay=False, readable=True, help="fichier source .cl")]
+UarchOpt = Annotated[str | None, typer.Option("--uarch", "-u", help=f"microarchitecture ({', '.join(UARCHS)})")]
+
+
+def _load(path: Path, uarch_key: str | None) -> tuple[Program, Uarch]:
+    try:
+        module = parser.parse(path.read_text())
+    except parser.ParseError as e:
+        err.print(f"[bold]{path}:{e.line}:{e.column}:[/] [bold red]erreur:[/] {e.args[0].split(': ', 1)[-1]}")
+        raise typer.Exit(2) from e
+    key = uarch_key or module.uarch or DEFAULT
+    if key not in UARCHS:
+        err.print(f"[bold red]erreur:[/] microarchitecture inconnue '{key}' (disponibles: {', '.join(UARCHS)})")
+        raise typer.Exit(2)
+    ua = UARCHS[key]
+    program, diags = sema.analyze(module, avx512=ua.avx512)
+    print_diagnostics(err, diags, str(path))
+    if any(d.level is Level.ERROR for d in diags):
+        raise typer.Exit(1)
+    return program, ua
+
+
+@app.command()
+def check(file: FileArg, uarch: UarchOpt = None) -> None:
+    """Vérifie le programme: noms, registres, ABI, lectures avant écriture."""
+    program, _ = _load(file, uarch)
+    loops = sum(len(f.loops()) for f in program.functions)
+    console.print(f"[green]✔[/] {file}: {len(program.functions)} fonction(s), {loops} boucle(s)")
+
+
+@app.command()
+def asm(
+    file: FileArg,
+    output: Annotated[Path | None, typer.Option("--output", "-o", help="fichier .s (stdout par défaut)")] = None,
+    uarch: UarchOpt = None,
+) -> None:
+    """Génère l'assembleur x86-64 (syntaxe Intel, GNU as)."""
+    program, _ = _load(file, uarch)
+    text = codegen.generate(program, file.name)
+    if output is None:
+        print(text, end="")
+    else:
+        output.write_text(text)
+        console.print(f"[green]✔[/] {output}")
+
+
+@app.command()
+def build(
+    file: FileArg,
+    output: Annotated[Path | None, typer.Option("--output", "-o", help="fichier objet (.o)")] = None,
+    uarch: UarchOpt = None,
+) -> None:
+    """Génère l'assembleur puis l'assemble avec GNU as."""
+    program, _ = _load(file, uarch)
+    assembler = shutil.which("as")
+    if assembler is None:
+        err.print("[bold red]erreur:[/] GNU as introuvable")
+        raise typer.Exit(2)
+    out = output or file.with_suffix(".o")
+    with tempfile.NamedTemporaryFile("w", suffix=".s") as tmp:
+        tmp.write(codegen.generate(program, file.name))
+        tmp.flush()
+        res = subprocess.run([assembler, "--64", "-o", str(out), tmp.name], capture_output=True, text=True, check=False)
+    if res.returncode != 0:
+        err.print(res.stderr.replace(tmp.name, file.with_suffix(".s").name))
+        raise typer.Exit(1)
+    console.print(f"[green]✔[/] {out}")
+
+
+@app.command()
+def sim(  # noqa: PLR0917 - typer maps parameters to CLI options
+    file: FileArg,
+    uarch: UarchOpt = None,
+    iterations: Annotated[int, typer.Option("--iterations", "-n", min=4, help="itérations simulées")] = 200,
+    timeline: Annotated[
+        int, typer.Option("--timeline", "-t", min=0, help="itérations affichées dans la timeline (0: aucune)")
+    ] = 2,
+    function: Annotated[str | None, typer.Option("--function", "-f", help="ne simuler que cette fonction")] = None,
+    strict: Annotated[bool, typer.Option(help="code de sortie 1 si un @expect échoue")] = True,
+) -> None:
+    """Simule les boucles sur le modèle de microarchitecture et vérifie les @expect."""
+    program, ua = _load(file, uarch)
+    failed = False
+    found = False
+    for fn in program.functions:
+        if function is not None and fn.name != function:
+            continue
+        for loop in fn.loops():
+            found = True
+            if not loop.is_innermost:
+                console.print(f"[dim]{fn.name}: boucle ligne {loop.line} non simulée (contient une boucle)[/]")
+                continue
+            report = analyze_loop(fn, loop, ua, iterations)
+            print_loop(console, report, timeline_iters=timeline)
+            failed |= report.failed
+    if not found:
+        console.print("[yellow]aucune boucle à simuler[/]")
+    if failed and strict:
+        raise typer.Exit(1)

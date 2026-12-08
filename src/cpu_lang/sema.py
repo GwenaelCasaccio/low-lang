@@ -1,0 +1,236 @@
+"""Semantic analysis: name resolution, register checks, loop lowering."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+
+from cpu_lang import isa
+from cpu_lang import syntax as s
+from cpu_lang.ir import (
+    Diagnostic,
+    ImmOp,
+    IrFunction,
+    IrInstr,
+    IrLoop,
+    IrNode,
+    IrOperand,
+    LabelOp,
+    Level,
+    MemOp,
+    Program,
+    RegOp,
+)
+from cpu_lang.registers import CALLEE_SAVED_SYSV, FLAGS, RegClass, needs_avx512, reg_info
+
+# Unsigned comparisons (cmp lhs, rhs ; j<cc> loop).
+COND_JUMP = {"<": "jb", "<=": "jbe", ">": "ja", ">=": "jae", "==": "je", "!=": "jne"}
+METRICS = frozenset({"cycles_per_iter", "uops_per_iter"})
+
+
+@dataclass
+class _Fn:
+    name: str
+    avx512: bool
+    diags: list[Diagnostic]
+    names: dict[str, str] = field(default_factory=dict)  # variable -> physical register
+    owner: dict[str, str] = field(default_factory=dict)  # canonical register -> variable
+    defined: set[str] = field(default_factory=set)  # canonical registers holding a value
+    warned: set[str] = field(default_factory=set)
+    uses_ymm: bool = False
+    loop_count: int = 0
+
+    def error(self, line: int, msg: str) -> None:
+        self.diags.append(Diagnostic(Level.ERROR, line, msg))
+
+    def warn(self, line: int, msg: str, key: str | None = None) -> None:
+        if key is not None:
+            if key in self.warned:
+                return
+            self.warned.add(key)
+        self.diags.append(Diagnostic(Level.WARNING, line, msg))
+
+    # --- names -------------------------------------------------------------
+    def bind(self, name: str, reg: str, line: int) -> None:
+        info = reg_info(reg)
+        if info is None:
+            self.error(line, f"'{reg}' n'est pas un registre x86-64")
+            return
+        if reg_info(name) is not None:
+            self.error(line, f"'{name}' est un nom de registre, choisis un autre nom de variable")
+            return
+        if name in self.names:
+            self.error(line, f"variable '{name}' déjà déclarée")
+            return
+        if info.canonical in self.owner:
+            other = self.owner[info.canonical]
+            self.error(line, f"'{name}' et '{other}' partagent le registre {info.canonical}")
+            return
+        self.names[name] = info.name
+        self.owner[info.canonical] = name
+
+    def resolve_reg(self, name: str, line: int) -> str | None:
+        reg = self.names.get(name, name)
+        info = reg_info(reg)
+        if info is None:
+            self.error(line, f"nom inconnu '{name}' (ni variable ni registre)")
+            return None
+        if needs_avx512(info) and not self.avx512:
+            self.error(line, f"{info.name} nécessite AVX-512, absent de cette microarchitecture")
+        if info.bits == 256:
+            self.uses_ymm = True
+        return info.name
+
+    def resolve_mem(self, mem: s.Mem, line: int) -> MemOp | None:
+        base: str | None = None
+        index: str | None = None
+        scale = 1
+        disp = 0
+        for term in mem.terms:
+            if term.name is None:
+                disp += term.disp
+                continue
+            reg = self.resolve_reg(term.name, line)
+            if reg is None:
+                return None
+            info = reg_info(reg)
+            assert info is not None
+            if info.cls is not RegClass.GPR or info.bits != 64:
+                self.error(line, f"adresse: {term.name} ({reg}) doit être un registre 64 bits")
+                return None
+            if term.scale != 1 or base is not None:
+                if index is not None:
+                    self.error(line, "adresse: au plus une base et un index")
+                    return None
+                if term.scale not in (1, 2, 4, 8):
+                    self.error(line, f"adresse: échelle {term.scale} invalide (1, 2, 4 ou 8)")
+                    return None
+                index, scale = reg, term.scale
+            else:
+                base = reg
+        return MemOp(base, index, scale, disp, mem.size)
+
+    def resolve(self, op: s.Operand, line: int) -> IrOperand | None:
+        match op:
+            case s.Name(ident):
+                reg = self.resolve_reg(ident, line)
+                return RegOp(reg) if reg is not None else None
+            case s.Imm(value):
+                return ImmOp(value)
+            case s.Mem():
+                return self.resolve_mem(op, line)
+
+    # --- dataflow checks -------------------------------------------------------
+    def track(self, instr: IrInstr) -> None:
+        sem = isa.semantics(instr.mnemonic)
+        regs = [o for o in instr.operands if isinstance(o, RegOp)]
+        zero = (
+            sem.zero_idiom and len(regs) == len(instr.operands) >= 2 and len({r.info.canonical for r in regs[-2:]}) == 1
+        )
+        reads: list[str] = []
+        for i, op in enumerate(instr.operands):
+            if isinstance(op, MemOp):
+                reads.extend(op.address_regs)
+            elif isinstance(op, RegOp) and not zero and (i > 0 or sem.dest_read or op.info.merges):
+                reads.append(op.info.canonical)
+        if sem.reads_flags:
+            reads.append(FLAGS)
+        for reg in reads:
+            canonical = reg_info(reg).canonical if reg != FLAGS else FLAGS  # type: ignore[union-attr]
+            if canonical not in self.defined:
+                who = self.owner.get(canonical, canonical)
+                self.warn(instr.line, f"'{who}' est lu avant d'avoir reçu une valeur", key=f"undef:{canonical}")
+                self.defined.add(canonical)
+        if sem.dest_written and instr.operands and isinstance(instr.operands[0], RegOp):
+            canonical = instr.operands[0].info.canonical
+            self.defined.add(canonical)
+            if canonical in CALLEE_SAVED_SYSV:
+                self.warn(
+                    instr.line,
+                    f"{canonical} est callee-saved (ABI System V): il doit être sauvegardé et restauré",
+                    key=f"callee:{canonical}",
+                )
+        if sem.writes_flags:
+            self.defined.add(FLAGS)
+
+
+def _check_shape(fn: _Fn, instr: s.Instr) -> None:
+    sem = isa.semantics(instr.mnemonic)
+    if not sem.known:
+        fn.warn(
+            instr.line,
+            f"'{instr.mnemonic}' inconnue du modèle ISA: on suppose que le 1er opérande est lu et écrit",
+            key=f"unknown:{instr.mnemonic}",
+        )
+    elif len(instr.operands) not in sem.arity:
+        expected = " ou ".join(str(a) for a in sem.arity)
+        fn.error(instr.line, f"'{instr.mnemonic}' attend {expected} opérande(s), {len(instr.operands)} donné(s)")
+
+
+def _lower_instr(fn: _Fn, instr: s.Instr) -> IrInstr | None:
+    _check_shape(fn, instr)
+    ops = [fn.resolve(o, instr.line) for o in instr.operands]
+    if any(o is None for o in ops):
+        return None
+    ir = IrInstr(instr.mnemonic, tuple(o for o in ops if o is not None), instr.line, str(instr))
+    fn.track(ir)
+    return ir
+
+
+def _lower_block(fn: _Fn, stmts: tuple[s.Stmt, ...]) -> list[IrNode]:
+    out: list[IrNode] = []
+    for stmt in stmts:
+        match stmt:
+            case s.VarDecl(name, reg, line):
+                fn.bind(name, reg, line)
+            case s.Instr():
+                if (ir := _lower_instr(fn, stmt)) is not None:
+                    out.append(ir)
+            case s.Loop():
+                out.append(_lower_loop(fn, stmt))
+    return out
+
+
+def _lower_loop(fn: _Fn, loop: s.Loop) -> IrLoop:
+    label = f".L{fn.name}_loop{fn.loop_count}"
+    fn.loop_count += 1
+    for e in loop.expects:
+        if e.metric not in METRICS:
+            fn.error(e.line, f"métrique inconnue '{e.metric}' (connues: {', '.join(sorted(METRICS))})")
+    body = _lower_block(fn, loop.body)
+    c = loop.cond
+    cmp_src = s.Instr("cmp", (c.lhs, c.rhs), c.line)
+    if (cmp := _lower_instr(fn, cmp_src)) is not None:
+        body.append(cmp)
+    jcc = COND_JUMP[c.op]
+    branch = IrInstr(jcc, (LabelOp(label),), c.line, f"{jcc} <début de boucle>")
+    fn.track(branch)
+    body.append(branch)
+    return IrLoop(label, body, loop.expects, loop.line)
+
+
+def _check_vzeroupper(fn: _Fn, body: list[IrNode]) -> None:
+    if not fn.uses_ymm:
+        return
+    instrs = [n for n in body if isinstance(n, IrInstr)]
+    for prev, cur in zip([None, *instrs], instrs, strict=False):
+        if cur.mnemonic == "ret" and (prev is None or prev.mnemonic != "vzeroupper"):
+            fn.warn(
+                cur.line, "registres ymm utilisés sans vzeroupper avant ret: pénalité de transition AVX/SSE possible"
+            )
+
+
+def analyze(module: s.Module, *, avx512: bool = False) -> tuple[Program, list[Diagnostic]]:
+    diags: list[Diagnostic] = []
+    functions: list[IrFunction] = []
+    for f in module.functions:
+        fn = _Fn(f.name, avx512, diags)
+        fn.defined.add("rsp")
+        for p in f.params:
+            fn.bind(p.name, p.reg, p.line)
+            if (info := reg_info(p.reg)) is not None:
+                fn.defined.add(info.canonical)
+        body = _lower_block(fn, f.body)
+        _check_vzeroupper(fn, body)
+        functions.append(IrFunction(f.name, body, f.line, dict(fn.names)))
+    diags.sort(key=lambda d: d.line)
+    return Program(functions), diags

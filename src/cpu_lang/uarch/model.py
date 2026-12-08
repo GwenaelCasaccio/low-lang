@@ -1,0 +1,55 @@
+"""Microarchitecture model: ports, widths, and per-instruction costs."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+
+_PORT_DIGITS = {**{str(i): i for i in range(10)}, "A": 10, "B": 11}
+
+
+@dataclass(frozen=True)
+class Cost:
+    """Execution cost of the computation part of an instruction.
+
+    Load and store uops for memory operands are added by the lowering from the
+    `Uarch` load/store ports. `ports=()` means no execution uop: the result is
+    produced at rename (zero idiom, move elimination) or by the load itself.
+    """
+
+    ports: tuple[frozenset[int], ...]
+    latency: int
+    note: str = ""
+
+
+def ports(*groups: str) -> tuple[frozenset[int], ...]:
+    """ports("0156", "5") -> two uops: one on p0/p1/p5/p6, one on p5. Use "A" for port 10, "B" for 11."""
+    return tuple(frozenset(_PORT_DIGITS[c] for c in g) for g in groups)
+
+
+@dataclass(frozen=True)
+class Uarch:
+    key: str
+    name: str
+    description: str
+    port_count: int
+    issue_width: int  # fused-domain uops renamed per cycle
+    retire_width: int
+    rob_size: int
+    scheduler_size: int
+    load_ports: frozenset[int]
+    store_addr_ports: frozenset[int]
+    store_data_ports: frozenset[int]
+    branch_ports: frozenset[int]
+    load_latency_gpr: int
+    load_latency_vec: int
+    vector_regs: int
+    avx512: bool
+    costs: dict[str, Cost] = field(default_factory=dict)
+    sources: tuple[str, ...] = ()
+
+    def cost(self, mnemonic: str, shape: str) -> Cost | None:
+        """Look up `mnemonic:shape` (e.g. `mov:rr`), then `mnemonic`."""
+        return self.costs.get(f"{mnemonic}:{shape}") or self.costs.get(mnemonic)
+
+    def port_name(self, p: int) -> str:
+        return f"p{p}"

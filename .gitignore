@@ -1,0 +1,25 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+dist/
+build/
+*.egg-info/
+
+# outils
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# sorties de cpu-lang
+*.o
+*.s
+!examples/**/*.s
+
+# divers
+.env
+.DS_Store
+.idea/
+.vscode/

@@ -1,0 +1,45 @@
+// cpu-lang grammar (LALR). Newlines terminate statements.
+
+start: _NL? (target_decl | function)*
+
+target_decl: "target" NAME ("uarch" NAME)? _NL
+
+function: "fn" NAME "(" [param ("," param)*] ")" block _NL
+param: NAME ":" NAME
+
+block: "{" _NL stmt* "}"
+
+?stmt: var_decl
+     | instr
+     | loop
+
+var_decl: "var" NAME ":" NAME _NL
+instr: NAME [operand ("," operand)*] _NL
+
+// do-while: the body runs at least once, the test is at the bottom (cmp + jcc).
+loop: expect* "do" block "while" "(" cond ")" _NL
+expect: "@expect" "(" NAME CMPOP NUMBER ")" _NL
+cond: operand CMPOP operand
+
+?operand: NAME        -> name
+        | INT         -> imm
+        | "-" INT     -> neg_imm
+        | mem
+
+mem: [SIZE ["ptr"]] "[" mem_term (ADDOP mem_term)* "]"
+?mem_term: NAME "*" INT -> scaled
+         | NAME         -> mname
+         | INT          -> mint
+
+SIZE.2: "byte" | "word" | "dword" | "qword" | "xmmword" | "ymmword" | "zmmword"
+CMPOP: "<=" | ">=" | "==" | "!=" | "<" | ">"
+ADDOP: "+" | "-"
+NAME: /[A-Za-z_.][A-Za-z0-9_.]*/
+INT: /0x[0-9a-fA-F]+|[0-9]+/
+NUMBER: /[0-9]+(\.[0-9]+)?/
+
+COMMENT: /\/\/[^\n]*/
+_NL: /((\/\/[^\n]*)?\r?\n[\t ]*)+/
+
+%ignore /[\t \f]+/
+%ignore COMMENT

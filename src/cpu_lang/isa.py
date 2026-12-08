@@ -1,0 +1,136 @@
+"""Architectural semantics of instructions: which operands are read and written.
+
+Costs (uops, ports, latencies) are not here: they depend on the microarchitecture
+and live in `cpu_lang.uarch`.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+
+@dataclass(frozen=True)
+class Semantics:
+    arity: tuple[int, ...]
+    dest_written: bool = True  # operand 0 is written
+    dest_read: bool = False  # operand 0 is also an input
+    writes_flags: bool = False
+    reads_flags: bool = False
+    zero_idiom: bool = False  # `xor r, r` style: result independent of the inputs
+    fuses_with_jcc: bool = False  # macro-fusion candidate (cmp/test/add/sub/and/inc/dec)
+    address_only: bool = False  # memory operand is an address, not an access (lea)
+    branch: bool = False
+    known: bool = True
+
+
+def _sem(**kw: object) -> Semantics:
+    return Semantics(**kw)  # type: ignore[arg-type]
+
+
+_MOVE = _sem(arity=(2,))
+_ALU_RMW = _sem(arity=(2,), dest_read=True, writes_flags=True)
+_AVX3 = _sem(arity=(3,))  # non-destructive VEX 3-operand form
+_FMA = _sem(arity=(3,), dest_read=True)
+
+JCC = frozenset(
+    {
+        "jo",
+        "jno",
+        "jb",
+        "jnae",
+        "jc",
+        "jae",
+        "jnb",
+        "jnc",
+        "je",
+        "jz",
+        "jne",
+        "jnz",
+        "jbe",
+        "jna",
+        "ja",
+        "jnbe",
+        "js",
+        "jns",
+        "jp",
+        "jpe",
+        "jnp",
+        "jpo",
+        "jl",
+        "jnge",
+        "jge",
+        "jnl",
+        "jle",
+        "jng",
+        "jg",
+        "jnle",
+    }
+)
+
+TABLE: dict[str, Semantics] = {
+    # --- integer ---
+    "mov": _MOVE,
+    "movzx": _MOVE,
+    "movsx": _MOVE,
+    "movsxd": _MOVE,
+    "lea": _sem(arity=(2,), address_only=True),
+    "add": _sem(arity=(2,), dest_read=True, writes_flags=True, fuses_with_jcc=True),
+    "sub": _sem(arity=(2,), dest_read=True, writes_flags=True, fuses_with_jcc=True, zero_idiom=True),
+    "and": _sem(arity=(2,), dest_read=True, writes_flags=True, fuses_with_jcc=True),
+    "or": _ALU_RMW,
+    "xor": _sem(arity=(2,), dest_read=True, writes_flags=True, zero_idiom=True),
+    "adc": _sem(arity=(2,), dest_read=True, writes_flags=True, reads_flags=True),
+    "inc": _sem(arity=(1,), dest_read=True, writes_flags=True, fuses_with_jcc=True),
+    "dec": _sem(arity=(1,), dest_read=True, writes_flags=True, fuses_with_jcc=True),
+    "neg": _sem(arity=(1,), dest_read=True, writes_flags=True),
+    "not": _sem(arity=(1,), dest_read=True),
+    "imul": _sem(arity=(2,), dest_read=True, writes_flags=True),
+    "shl": _ALU_RMW,
+    "shr": _ALU_RMW,
+    "sar": _ALU_RMW,
+    "cmp": _sem(arity=(2,), dest_written=False, dest_read=True, writes_flags=True, fuses_with_jcc=True),
+    "test": _sem(arity=(2,), dest_written=False, dest_read=True, writes_flags=True, fuses_with_jcc=True),
+    "nop": _sem(arity=(0,), dest_written=False),
+    "ret": _sem(arity=(0,), dest_written=False, branch=True),
+    # --- vector moves ---
+    "vmovups": _MOVE,
+    "vmovaps": _MOVE,
+    "vmovupd": _MOVE,
+    "vmovapd": _MOVE,
+    "vmovdqu": _MOVE,
+    "vmovdqa": _MOVE,
+    "vbroadcastss": _MOVE,
+    "vbroadcastsd": _MOVE,
+    "vzeroupper": _sem(arity=(0,), dest_written=False),
+    # --- vector arithmetic ---
+    "vaddps": _AVX3,
+    "vaddpd": _AVX3,
+    "vsubps": _AVX3,
+    "vsubpd": _AVX3,
+    "vmulps": _AVX3,
+    "vmulpd": _AVX3,
+    "vandps": _AVX3,
+    "vorps": _AVX3,
+    "vpand": _AVX3,
+    "vpor": _AVX3,
+    "vpaddd": _AVX3,
+    "vpaddq": _AVX3,
+    "vpsubd": _AVX3,
+    "vpmulld": _AVX3,
+    "vxorps": _sem(arity=(3,), zero_idiom=True),
+    "vxorpd": _sem(arity=(3,), zero_idiom=True),
+    "vpxor": _sem(arity=(3,), zero_idiom=True),
+    "vhaddps": _AVX3,
+    "vshufps": _sem(arity=(4,)),
+    "vpermilps": _sem(arity=(3,)),
+    "vextractf128": _sem(arity=(3,)),
+    "vextracti128": _sem(arity=(3,)),
+    **{f"vfmadd{v}{t}": _FMA for v in ("132", "213", "231") for t in ("ps", "pd", "ss", "sd")},
+    **{j: _sem(arity=(1,), dest_written=False, reads_flags=True, branch=True) for j in JCC},
+}
+
+UNKNOWN = Semantics(arity=(), dest_read=True, known=False)
+
+
+def semantics(mnemonic: str) -> Semantics:
+    return TABLE.get(mnemonic, UNKNOWN)

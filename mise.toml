@@ -1,0 +1,34 @@
+[tools]
+python = "3.14"
+uv = "latest"
+
+[env]
+_.python.venv = { path = ".venv", create = false }
+
+[tasks.sync]
+description = "Installe les dépendances (uv)"
+run = "uv sync"
+
+[tasks.test]
+description = "Lance les tests"
+run = "uv run pytest"
+
+[tasks.lint]
+description = "Lint + vérification du formatage"
+run = ["uv run ruff check", "uv run ruff format --check"]
+
+[tasks.fmt]
+description = "Formate et corrige automatiquement"
+run = ["uv run ruff format", "uv run ruff check --fix"]
+
+[tasks.typecheck]
+description = "Typage statique (mypy strict)"
+run = "uv run mypy"
+
+[tasks.check]
+description = "Tout vérifier (lint, types, tests)"
+depends = ["lint", "typecheck", "test"]
+
+[tasks.demo]
+description = "Simule les exemples"
+run = ["uv run cpu-lang sim examples/sum.cl --no-strict", "uv run cpu-lang sim examples/dot.cl --no-strict -t 1"]
