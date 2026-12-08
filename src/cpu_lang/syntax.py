@@ -139,7 +139,28 @@ class AddrOf:
         return f"&{self.symbol}"
 
 
-type Expr = Operand | BinOp | Index | Call | FnCall | Convert | AddrOf
+@dataclass(frozen=True)
+class FloatLit:
+    """`0.5` in an expression: a constant in .rodata, of the type of the expression (f32, f64,
+    or a whole vector: vmulps ymm, ymm, [rip + .LC0])."""
+
+    value: float
+
+    def __str__(self) -> str:
+        return repr(self.value)
+
+
+@dataclass(frozen=True)
+class StrLit:
+    """`"bonjour"` in an expression: an anonymous array in .rodata (bytes then 0), its address."""
+
+    text: str
+
+    def __str__(self) -> str:
+        return '"' + self.text.encode("unicode_escape").decode("ascii").replace('"', '\\"') + '"'
+
+
+type Expr = Operand | BinOp | Index | Call | FnCall | Convert | AddrOf | FloatLit | StrLit
 
 
 @dataclass(frozen=True)

@@ -227,6 +227,12 @@ class _ToSyntax(Transformer[Token, s.Module]):
         raw = str(ch[0])[1:-1]
         return raw.encode("latin-1", "backslashreplace").decode("unicode_escape") if "\\" in raw else raw
 
+    def float_lit(self, meta: Meta, ch: list[Token]) -> s.FloatLit:
+        return s.FloatLit(float(ch[0]))
+
+    def str_lit(self, meta: Meta, ch: list[Token]) -> s.StrLit:
+        return s.StrLit(self.ginit_str(meta, ch))
+
     def global_decl(self, meta: Meta, ch: list[Any]) -> s.Global:
         gkind, name, kind, init = ch
         const = str(gkind) == "const"

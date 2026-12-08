@@ -75,6 +75,7 @@ class _Fn:
     arrays: dict[str, int] = field(default_factory=dict)  # local array -> displacement from rsp
     readonly: set[str] = field(default_factory=set)  # const globals (in .rodata)
     signatures: dict[str, s.Function] = field(default_factory=dict)  # functions of the program
+    pool: dict[tuple[str, int, float], s.Global] = field(default_factory=dict)  # float literals (.rodata)
     loop_stack: list[_LoopLabels] = field(default_factory=list)  # enclosing loops: break / continue
     ret: exprs.Type | None = None  # `-> type`: type of the result
 
@@ -787,6 +788,7 @@ def analyze(module: s.Module, *, avx512: bool = False) -> tuple[Program, list[Di
     order: list[s.Function] = []
     by_name = {f.name: f for f in module.functions}
     signatures = {f.name: f for f in module.externs} | by_name
+    pool: dict[tuple[str, int, float], s.Global] = {}  # shared: one constant per value and shape
     for f in module.externs:
         if f.name in by_name:
             diags.append(Diagnostic(Level.ERROR, f.line, f"extern {f.name}: une fonction du programme porte ce nom"))
@@ -827,7 +829,7 @@ def analyze(module: s.Module, *, avx512: bool = False) -> tuple[Program, list[Di
                     outgoing = max(outgoing, place)
             clobbered |= calls.RETURN_REGS
         alloc = exprs.allocate(f, clobbered, strict=bool(typed), outgoing=outgoing)
-        fn = _Fn(f.name, avx512, diags, functions=names, alloc=alloc, signatures=signatures)
+        fn = _Fn(f.name, avx512, diags, functions=names, alloc=alloc, signatures=signatures, pool=pool)
         if f.ret is not None:
             fn.ret = exprs.type_of(f.ret)
             if fn.ret is None:
@@ -890,4 +892,5 @@ def analyze(module: s.Module, *, avx512: bool = False) -> tuple[Program, list[Di
         diags.extend(calls.check_calls(ir, written))
     diags.sort(key=lambda d: d.line)
     externs = [f.name for f in module.externs]
-    return Program([lowered[f.name] for f in module.functions], list(module.globals), externs), diags
+    globals_ = [*module.globals, *pool.values()]
+    return Program([lowered[f.name] for f in module.functions], globals_, externs), diags

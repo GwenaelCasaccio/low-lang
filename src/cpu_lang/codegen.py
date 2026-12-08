@@ -118,7 +118,14 @@ def data_sections(globals_: list[Global]) -> list[str]:
             size = ELEM_SIZE[g.kind]
             total = size * (g.count or 1)
             align = 32 if total >= 32 else size
-            out += [f"    .globl {g.name}", f"    .p2align {align.bit_length() - 1}", f"    .type {g.name}, @object"]
+            if g.name.startswith(".L"):  # a literal: local to the file
+                out.append(f"    .p2align {align.bit_length() - 1}")
+            else:
+                out += [
+                    f"    .globl {g.name}",
+                    f"    .p2align {align.bit_length() - 1}",
+                    f"    .type {g.name}, @object",
+                ]
             out.append(f"{g.name}:")
             if g.text is not None:
                 out.append(f"    .asciz {_quoted(g.text)}")

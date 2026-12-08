@@ -113,6 +113,7 @@ sur son cœur ; sur un seul modèle, le rapport signale les contrats d'un autre 
 | condition | `if (x >= 128) { ... } else { ... }` → `cmp` + saut inverse ; `else if`, `&&`, `\|\|`, `!` ; `@branch(taken = 30%)` ou `@branch(pattern = "TTN")` |
 | types | `u8 u16 u32 u64 i8 i16 i32 i64 bool f32 f64`, vecteurs `f32x8`..., `ptr<T>` ; conversions `u8(x)`, `f32(i)`, `i64(f)` ; `b = x < y` (setcc) ; `if (b)` |
 | données | `const N = 64`, `const T: [u8; 4] = [1, 2, 3, 4]`, `const MSG = "salut"` (.rodata), `global hits: u64 = 0` (.data/.bss), `var buf: [f32; 64]` (pile) |
+| littéraux | `x * 0.5` (constante en .rodata : `dword`/`qword`, ou le vecteur entier, plié dans l'instruction), `x = 0.0` (vxorps), `puts("texte")` (tableau anonyme, son adresse) |
 | programme | `extern fn puts(s: ptr<u8>) -> i32`, `extern fn printf(f: ptr<u8>, ...) -> i32` (libc) ; `fn main() -> i32` ; `cpu-lang build` → exécutable, lignes du `.cl` pour gdb |
 | struct | `struct P { x: f32, y: f32 }` (disposition C) ; `p: ptr<P>`, `p[i].x`, `p += 1` (avance de `sizeof(P)`) ; `var ps: [P; 8]` |
 | division | `q = a / b`, `r = a % b`, `x /= n` : `div`/`idiv` (rdx:rax), par 2^k non signé : `shr`/`and` ; flottants : `vdivss`/`vdivps` |
@@ -681,6 +682,18 @@ l'adressage se voit :
   4 fois plus de lignes à faire venir pour la même somme.
 - les champs étroits se lisent comme les éléments étroits (`movzx` pour un `u8`).
 
+### Littéraux : constantes en mémoire
+
+`examples/literals.cl`. x86 n'a pas d'immédiat flottant : `x * 0.5` lit une constante en
+`.rodata` (`.LC0`), du type de l'expression. Un scalaire : 4 ou 8 octets
+(`vsubsd xmm1, xmm0, qword ptr [rip + .LC2]`) ; un vecteur : la valeur dans chaque voie,
+32 octets pour `f32x8`, pliés dans l'instruction (`vfmadd231ps ymm1, ymm0, [rip + .LC0]`).
+C'est un load de plus par utilisation (dans une boucle, depuis L1), et une ligne de cache
+à garder chaude. Une même valeur sous une même forme : une seule constante. `x = 0.0` ne lit
+rien (`vxorps`). Une chaîne `"texte"` est un tableau anonyme (`.Lstr0`, octets puis 0) dont
+on passe l'adresse ; deux chaînes égales partagent le tableau. Dans un appel variadique, un
+littéral flottant est un `f64`, comme en C.
+
 ### Programmes autonomes : `main`, la libc, gdb
 
 `examples/hello.cl`. `cpu-lang build` produit un exécutable si le programme a un `main`
@@ -962,7 +975,9 @@ src/cpu_lang/
 - [x] `struct` (disposition C, champs par pointeur, pas non puissance de 2 via lea / imul)
 - [ ] Simulation : dépendance store → load à une adresse calculée (histogramme)
 - [x] Programmes autonomes : `extern fn` (libc, variadiques), `cpu-lang build` → exécutable avec `main`, `.loc`
-- [ ] Modules (`import`), bibliothèque standard, blocs de test, littéraux flottants et chaînes dans les expressions
+- [x] Littéraux flottants (constantes .rodata, vecteur entier) et chaînes dans les expressions
+- [ ] Allocation : registres écrits par chaque appel (aujourd'hui : l'union sur la fonction)
+- [ ] Modules (`import`), bibliothèque standard, blocs de test
 - [ ] GEMM : n quelconque (stores masqués `vmaskmovps`), plusieurs cœurs
 - [x] Spill visible quand les registres manquent (zone rouge, transfert store→load)
 - [x] Spill avec cadre de pile (fonctions qui appellent), choix des variables à évincer selon l'usage

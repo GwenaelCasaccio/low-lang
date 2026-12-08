@@ -104,7 +104,10 @@ DIV_REGS = frozenset({"rax", "rdx"})  # div / idiv: dividend in rdx:rax, quotien
 
 
 def widens(src: Type, dst: Type) -> bool:
-    """A src value, held extended to 64 bits, is already a valid dst value (no instruction)."""
+    """A src value, held extended to 64 bits, is already a valid dst value (no instruction).
+    Integers only: f32 -> f64 is a vcvtss2sd."""
+    if src.cls is RegClass.VEC or dst.cls is RegClass.VEC:
+        return src == dst
     if dst.name == "bool":
         return src.name == "bool"
     if dst.width == 64:
@@ -818,6 +821,7 @@ class Lowerer:
         self.cmp_signed = False  # b = x < y: setl rather than setb
         self.index_temps: list[str] = []  # p[i].x with a 16-byte struct: i*2 computed aside
         self.scaled: dict[tuple[str, int], s.MemTerm] = {}  # computed once per statement
+        self.mem_types: dict[s.Mem, Type] = {}  # type of a converted operand that is in memory
 
     def fail(self, msg: str) -> _LoweringError:
         self.fn.error(self.line, msg)
@@ -919,6 +923,10 @@ class Lowerer:
                 self.check_call(name, arg)
             case s.FnCall():
                 raise self.fail(f"'{e}': un appel doit être seul à droite de '=' ou après return")
+            case s.FloatLit(v) if t.cls is RegClass.GPR:
+                raise self.fail(f"{v!r} : littéral flottant dans une expression {t.name} (entière)")
+            case s.FloatLit() if t.elem not in ("f32", "f64"):
+                raise self.fail(f"'{e}' : type d'élément inconnu pour {t.name}")
             case s.Imm(v) if t.cls is RegClass.VEC and v != 0:
                 raise self.fail("vecteur: seule la constante 0 est possible (pas de diffusion implicite)")
             case s.BinOp(op, lhs, rhs):
@@ -1020,6 +1028,10 @@ class Lowerer:
                 return type_of(self.element(base, field)[0]) or TYPES["u64"]
             case s.Convert(kind, _):
                 return TYPES[kind]
+            case s.FloatLit():
+                return TYPES["f64"]  # like C: 0.5 is a double
+            case s.Mem() if e in self.mem_types:
+                return self.mem_types[e]
             case s.BinOp(_, lhs, rhs):
                 a, b = self.source_type(lhs), self.source_type(rhs)
                 if a.cls is RegClass.VEC or b.cls is RegClass.VEC:
@@ -1091,6 +1103,20 @@ class Lowerer:
             return mem
         return s.Mem(tuple(terms))
 
+    def constant(self, value: float) -> s.Mem:
+        """A float literal: a constant in .rodata, read from memory like a global (x86 has no
+        float immediate). A scalar: 4 / 8 bytes; a vector: the value in every lane (32 bytes
+        for f32x8), so that it folds into the instruction: vmulps ymm0, ymm0, [rip + .LC0]."""
+        t = self.type
+        assert t.elem is not None
+        lanes = 1 if t.scalar else t.bits // (8 * ELEM_SIZE[t.elem])
+        key = (t.elem, lanes, value)
+        if key not in self.fn.pool:
+            name = f".LC{len(self.fn.pool)}"
+            self.fn.pool[key] = s.Global(name, t.elem, lanes, (value,) * lanes, True, self.line)
+        size = SIZE_NAME[ELEM_SIZE[t.elem]] if t.scalar else None
+        return s.Mem((), size, self.fn.pool[key].name)
+
     def scaled_index(self, name: str, scale: int) -> s.MemTerm:
         """i * scale as an address term when scale is not 1, 2, 4 or 8: one lea when scale is
         k * (1, 2, 4, 8) with k in 2, 3, 4, 5, 8, 9 (`lea t, [i + i*2]` then `[p + t*8]`),
@@ -1129,6 +1155,8 @@ class Lowerer:
         match e:
             case s.Index(base, index, field):
                 return self.index_mem(base, index, field)
+            case s.FloatLit(v):
+                return self.constant(v)
             case s.BinOp(op, lhs, rhs):
                 return s.BinOp(op, self.indexed(lhs), self.indexed(rhs))
             case s.Call(name, arg):
@@ -1136,11 +1164,14 @@ class Lowerer:
             case s.Convert(kind, arg):
                 t = self.type
                 at = self.source_type(arg)
-                if isinstance(arg, s.Name) and widens(at, TYPES[kind]) and at.cls is TYPES[kind].cls:
+                if isinstance(arg, s.Name) and at.cls is RegClass.GPR is TYPES[kind].cls and widens(at, TYPES[kind]):
                     return arg  # already a valid value of the wider type: no instruction
                 self.type = at
                 try:
-                    return s.Convert(kind, self.fn.unspill(self.indexed(arg)))
+                    inner = self.fn.unspill(self.indexed(arg))
+                    if isinstance(inner, s.Mem):
+                        self.mem_types[inner] = at  # a spilled f32: still converted as an f32
+                    return s.Convert(kind, inner)
                 finally:
                     self.type = t
         return e

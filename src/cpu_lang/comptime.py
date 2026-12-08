@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import dataclasses
 from collections.abc import Callable, Iterator
+from typing import Any
 
 from cpu_lang import syntax as s
 
@@ -61,6 +62,7 @@ def parameters(f: s.Function) -> dict[str, int]:
 def expand(module: s.Module) -> s.Module:
     """Expand every function, then add one function per schedule. Integer `const` are
     constants in every function; a function that uses a global array gets a pointer to it."""
+    module = _literals(module)
     consts: Env = {}
     for g in module.globals:
         if not g.symbol:
@@ -117,15 +119,41 @@ def _with_globals(body: tuple[s.Stmt, ...], globals_: list[s.Global]) -> tuple[s
     entry by `lea name, [rip + name]` (x86 has no [rip + index] form). Passed to a function,
     `puts(MSG)`, it is its address computed in the argument register: `lea rdi, [rip + MSG]`."""
     arrays = {g.name for g in globals_ if g.count is not None}
-    body = _map_calls(body, lambda c: _addresses(c, arrays))
+    body = _map_nodes(body, s.FnCall, lambda c: _addresses(c, arrays))
     used = set(used_names(body))
     first = next((st.line for st in body if hasattr(st, "line")), 0)
     ptrs = tuple(
         s.VarDecl(g.name, f"ptr<{g.kind}>", first, init=s.AddrOf(g.name))
         for g in globals_
-        if g.count is not None and g.name in used
+        if g.count is not None and g.name in used and not g.name.startswith(".L")  # literals: AddrOf only
     )
     return ptrs + body
+
+
+def _literals(module: s.Module) -> s.Module:
+    """`"texte"` in an expression: an anonymous const array (.Lstr0, bytes then 0), the same
+    for equal strings, replaced by its address. `x = 0.0`: x = 0 (a zero idiom, no load)."""
+    strings: dict[str, s.Global] = {}
+
+    def string(lit: s.StrLit) -> s.AddrOf:
+        if lit.text not in strings:
+            data = lit.text.encode()
+            name = f".Lstr{len(strings)}"
+            strings[lit.text] = s.Global(name, "u8", len(data) + 1, (*data, 0), True, 0, text=lit.text)
+        return s.AddrOf(strings[lit.text].name)
+
+    def zero(st: s.Assign | s.VarDecl) -> s.Assign | s.VarDecl:
+        if isinstance(st, s.Assign) and not st.op and st.value == s.FloatLit(0.0):
+            return dataclasses.replace(st, value=s.Imm(0))
+        if isinstance(st, s.VarDecl) and st.init == s.FloatLit(0.0):
+            return dataclasses.replace(st, init=s.Imm(0))
+        return st
+
+    functions = []
+    for f in module.functions:
+        body = _map_nodes(_map_nodes(f.body, s.StrLit, string), (s.Assign, s.VarDecl), zero)
+        functions.append(dataclasses.replace(f, body=body))
+    return dataclasses.replace(module, functions=functions, globals=[*module.globals, *strings.values()])
 
 
 def _addresses(call: s.FnCall, arrays: set[str]) -> s.FnCall:
@@ -133,21 +161,22 @@ def _addresses(call: s.FnCall, arrays: set[str]) -> s.FnCall:
     return dataclasses.replace(call, args=args) if args != call.args else call
 
 
-def _map_calls[T](node: T, f: Callable[[s.FnCall], s.FnCall]) -> T:
-    """node with every typed call replaced by f(call), at any depth."""
-    if isinstance(node, s.FnCall):
-        return f(node)  # type: ignore[return-value]
+def _map_nodes[T](node: T, cls: type | tuple[type, ...], f: Callable[[Any], Any]) -> T:
+    """node with every piece of syntax of class cls replaced by f(piece), at any depth
+    (inside first: f sees its parts already replaced)."""
     if isinstance(node, tuple):
-        return tuple(_map_calls(x, f) for x in node)  # type: ignore[return-value]
+        items = tuple(_map_nodes(x, cls, f) for x in node)
+        return node if all(a is b for a, b in zip(items, node, strict=True)) else items  # type: ignore[return-value]
     if dataclasses.is_dataclass(node) and not isinstance(node, type):
         changed = {}
         for fld in dataclasses.fields(node):
             old = getattr(node, fld.name)
-            new = _map_calls(old, f)
+            new = _map_nodes(old, cls, f)
             if new is not old:
                 changed[fld.name] = new
-        return dataclasses.replace(node, **changed) if changed else node
-    return node
+        if changed:
+            node = dataclasses.replace(node, **changed)
+    return f(node) if isinstance(node, cls) else node
 
 
 def _replace_expects(stmts: tuple[s.Stmt, ...], expects: tuple[s.Expect, ...]) -> tuple[s.Stmt, ...]:
@@ -214,8 +243,9 @@ def _expr(e: s.Expr, env: Env, line: int) -> s.Expr:
         if isinstance(lhs, s.Imm) and isinstance(rhs, s.Imm) and e.op in _FOLD and not (e.op in "/%" and not rhs.value):
             return s.Imm(_FOLD[e.op](lhs.value, rhs.value))
         return s.BinOp(e.op, lhs, rhs)
-    if isinstance(e, s.AddrOf):
+    if isinstance(e, (s.AddrOf, s.FloatLit)):
         return e
+    assert not isinstance(e, s.StrLit)  # replaced by _literals
     return _operand(e, env, line)
 
 

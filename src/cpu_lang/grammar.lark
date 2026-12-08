@@ -109,6 +109,8 @@ MULOP: "*" | "/" | "%"
 ?atom: NAME                         -> name
      | INT                          -> imm
      | "-" INT                      -> neg_imm
+     | FLOAT                        -> float_lit    // 0.5: a constant in .rodata
+     | STRING                       -> str_lit      // "texte": an array in .rodata, its address
      | mem
      | index
      | NAME "(" [expr ("," expr)*] ")" -> call    // hsum(v), max(a, b), f(a, n): a function of the program
