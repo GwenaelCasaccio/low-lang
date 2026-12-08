@@ -116,9 +116,13 @@ def _lower_one(instr: IrInstr, ua: Uarch) -> LoweredInstr:
     load_idx: int | None = None
     if mem_src is not None:
         lat = ua.load_latency_vec if any(r.info.cls is RegClass.VEC for r in regs) else ua.load_latency_gpr
+        slot = _slot(mem_src)
         uops.extend(
-            Uop(UopKind.LOAD, ua.load_ports, lat, list(mem_src.address_regs), secondary=k > 0) for k in range(pieces)
+            Uop(UopKind.LOAD, ua.load_ports, lat, [*mem_src.address_regs, *([slot] if slot else [])], secondary=k > 0)
+            for k in range(pieces)
         )
+        if slot:
+            notes.append("relit la pile: attend le store précédent au même endroit (transfert store→load)")
         load_idx = pieces - 1
         if pieces > 1:
             notes.append(f"accès {width} bits découpé en {pieces} × {ua.datapath_bits} bits")
@@ -159,9 +163,11 @@ def _lower_one(instr: IrInstr, ua: Uarch) -> LoweredInstr:
     if store is not None:
         data_srcs = [len(uops) - 1] if uops else []
         data_regs = [] if uops else reg_srcs
-        for _ in range(pieces):
+        slot = _slot(store)
+        for k in range(pieces):
             uops.append(Uop(UopKind.STORE_ADDR, ua.store_addr_ports, 1, list(store.address_regs)))
-            uops.append(Uop(UopKind.STORE_DATA, ua.store_data_ports, 1, data_regs, data_srcs))
+            written = [slot] if slot and k == pieces - 1 else []
+            uops.append(Uop(UopKind.STORE_DATA, ua.store_data_ports, 1, data_regs, data_srcs, written))
         if pieces > 1 and mem_src is None:
             notes.append(f"écriture {width} bits découpée en {pieces} × {ua.datapath_bits} bits")
 
@@ -171,6 +177,14 @@ def _lower_one(instr: IrInstr, ua: Uarch) -> LoweredInstr:
     fused = cost.slots if cost.slots is not None else max(1, exec_count + stores, pieces if mem_src else 1)
     measured = cost.source == "uops.info"
     return LoweredInstr([instr], uops, fused, notes, modeled, measured)
+
+
+def _slot(mem: MemOp | None) -> str | None:
+    """A fixed stack location ([rsp - 32]: a spilled variable): stores and loads to it form a
+    dependency, like a register (store-to-load forwarding)."""
+    if mem is None or mem.base != "rsp" or mem.index is not None:
+        return None
+    return f"mem:rsp{mem.disp:+d}"
 
 
 def _lower_stack(instr: IrInstr, ua: Uarch, cost: Cost, notes: list[str], modeled: bool) -> LoweredInstr:

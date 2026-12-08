@@ -10,6 +10,7 @@ from typing import Annotated
 
 import typer
 from rich.console import Console
+from rich.text import Text
 
 from cpu_lang import bench as bench_mod
 from cpu_lang import codegen, mca, parser, report, sema
@@ -60,7 +61,8 @@ def check(file: FileArg, uarch: UarchOpt = None) -> None:
     console.print(f"[green]✔[/] {file}: {len(program.functions)} fonction(s), {loops} boucle(s)")
     for f in program.functions:
         if f.allocated:
-            console.print(f"  {f.name}: " + ", ".join(f"{v} → {r}" for v, r in f.allocated.items()), style="dim")
+            text = f"  {f.name}: " + ", ".join(f"{v} → {r}" for v, r in f.allocated.items())
+            console.print(Text(text, style="dim"))
 
 
 @app.command()

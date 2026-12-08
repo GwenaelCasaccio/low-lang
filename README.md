@@ -114,9 +114,20 @@ fn dot(a: ptr, b: ptr, n: u64) {        // a → rdi, b → rsi, n → rdx (ABI 
 - **Allocation** : les paramètres typés prennent les registres System V dans l'ordre ; les
   variables typées prennent, dans l'ordre de déclaration, le premier registre caller-saved
   (rax, rcx, rdx, rsi, rdi, r8-r11, puis xmm/ymm 0-15) que la fonction ne nomme nulle part.
-  Pas de spill : manquer de registres est une erreur. `check` et le rapport affichent
-  l'allocation (`acc0 → ymm0`). Les fonctions appelées sont analysées d'abord : l'allocateur
+  `check` et le rapport affichent l'allocation (`acc0 → ymm0`). Les fonctions appelées sont analysées d'abord : l'allocateur
   évite les registres qu'elles écrivent (transitivement, sauf ceux sauvegardés par push/pop).
+- **Spill visible** : quand une classe de registres déborde, les **dernières variables
+  déclarées** vont en mémoire, dans la zone rouge System V (`s → [rsp - 24] (pile)`, 128 octets
+  sous `rsp`, sans ajuster `rsp`), et un registre de la classe reste libre pour les calculs.
+  Les expressions les lisent et les écrivent en place (`add qword ptr [rsp - 24], i`) ou via ce
+  registre. Le simulateur relie chaque relecture au store précédent du même emplacement
+  (transfert store→load) : une somme dont l'accumulateur part en mémoire passe de 1 à 7 c/itér.
+  (≈ 5-6 sur le vrai cœur : approximation, latence du store + latence du load). Déclarer d'abord
+  les variables chaudes les garde en registre. Une instruction écrite à la main ne peut pas
+  utiliser une variable en mémoire (certaines formes x86 refusent la mémoire) ; pas de spill
+  dans une fonction qui fait des `call` (ils écrivent sous `rsp`) ou des `push`/`pop`.
+  `explore` en tient compte : `dot` avec U = 16 garde 15 accumulateurs en registre, 2 en pile,
+  et coûte plus par élément que U = 8.
 - **Valeur écrasée par un appel** : erreur si un registre écrit par la fonction appelée
   contient une valeur définie avant le `call` et relue après (analyse de vivacité et
   définitions atteignantes, boucles comprises). Lire `rax` après un appel sans l'avoir écrit
@@ -319,7 +330,8 @@ d'iTLB.
 Non modélisés : le LSD (loop stream detector), les limites par ligne de l'uop cache, les
 pénalités de préfixes changeant la longueur, les restrictions du décodeur complexe.
 
-Hypothèses actuelles : pas d'aliasing store→load (y compris sur la pile) ;
+Hypothèses actuelles : pas d'aliasing store→load, sauf sur les emplacements fixes de la pile
+(`[rsp ± k]` : spill), reliés comme des registres ;
 sans `@data`, loads toujours en L1. Latences et débits des caches : approximations
 (Chips and Cheese, Intel), à calibrer avec `cpu-lang bench`.
 
@@ -451,4 +463,5 @@ src/cpu_lang/
 - [x] Couche haut niveau 2 : `comptime for` (déroulage généré)
 - [x] Couche haut niveau 3 : `schedule` (paramètres de planification) et `explore`
 - [ ] Réductions déclaratives (`sum(i) a[i] * b[i]`) dont la planification génère les boucles
-- [ ] Spill visible quand les registres manquent
+- [x] Spill visible quand les registres manquent (zone rouge, transfert store→load)
+- [ ] Spill avec cadre de pile (fonctions qui appellent), choix des variables à évincer selon l'usage

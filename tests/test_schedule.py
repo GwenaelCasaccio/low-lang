@@ -58,7 +58,9 @@ def test_explore_compares_unrollings(examples: Path) -> None:
     assert by_u[1].cycles_per_element == pytest.approx(0.5, abs=0.01)  # FMA latency: 4 c for 8 floats
     assert by_u[4].cycles_per_element == pytest.approx(0.125, abs=0.01)
     assert by_u[8].report is not None and by_u[8].report.bottleneck.kind == "ports"  # the loads
-    assert by_u[16].report is None and "plus de registre vecteur" in (by_u[16].error or "")
+    assert by_u[16].report is not None and "(pile)" in by_u[16].report.allocation["acc15"]  # spilled
+    slow, fast = by_u[16].cycles_per_element, by_u[8].cycles_per_element
+    assert slow is not None and fast is not None and slow > fast  # and it costs
 
 
 def test_grid_and_formula() -> None:

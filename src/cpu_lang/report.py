@@ -23,7 +23,7 @@ from cpu_lang.sim.pipeline import InstRecord
 
 TIMELINE_LEGEND = "D renommage · = attente opérandes/port · e exécution · - attente retrait · R retrait"
 HYPOTHESES = (
-    "Hypothèses: loads toujours en L1, branchements toujours prédits, pas d'aliasing store→load, pas de LSD. "
+    "Hypothèses: loads toujours en L1, branchements toujours prédits, pas d'aliasing store→load (sauf [rsp ± k]), pas de LSD. "
     "Coûts: mesures uops.info (CC BY 3.0) sinon table manuelle ; certaines latences sont des bornes sup."
 )
 
@@ -55,7 +55,7 @@ def _summary(r: LoopReport) -> Table:
         t.add_row("code", _code_text(r))
     t.add_row("registres", f"{r.gpr_used}/16 gpr · {r.vec_used}/{r.uarch.vector_regs} vecteur")
     if r.allocation:
-        t.add_row("allocation", ", ".join(f"{v} → {reg}" for v, reg in r.allocation.items()))
+        t.add_row("allocation", Text(", ".join(f"{v} → {reg}" for v, reg in r.allocation.items())))
     measured = sum(1 for li in r.body if li.measured)
     style = "green" if measured == len(r.body) else "yellow"
     t.add_row(

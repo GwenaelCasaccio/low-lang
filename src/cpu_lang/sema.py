@@ -61,6 +61,16 @@ class _Fn:
     types: dict[str, exprs.Type] = field(default_factory=dict)  # variable -> type
     alloc: exprs.Allocation = field(default_factory=lambda: exprs.Allocation({}, set(), []))
     live_temps: set[str] = field(default_factory=set)  # canonical registers of temporaries in use
+    spills: dict[str, s.Mem] = field(default_factory=dict)  # variable kept in memory -> its slot
+
+    def unspill[E: (s.Expr, s.Name | s.Mem, s.Operand)](self, e: E) -> E:
+        """Variables kept in memory become their memory slot."""
+        match e:
+            case s.Name(ident) if ident in self.spills:
+                return self.spills[ident]
+            case s.BinOp(op, lhs, rhs):
+                return s.BinOp(op, self.unspill(lhs), self.unspill(rhs))  # type: ignore[return-value]
+        return e
 
     def label(self, name: str) -> str:
         return f".L{self.name}_{name}"
@@ -109,6 +119,13 @@ class _Fn:
             if name in self.names:
                 self.types[name] = exprs.register_type(info)
             return
+        if name in self.alloc.spills:
+            if name in self.names or name in self.spills:
+                self.error(line, f"variable '{name}' déjà déclarée")
+                return
+            self.spills[name] = exprs.spill_slot(self.alloc.spills[name], t)
+            self.types[name] = t
+            return
         reg = pin if pin is not None else self.alloc.registers.get(name)
         if reg is None:
             return  # allocation failed, already reported
@@ -121,7 +138,7 @@ class _Fn:
             self.types[name] = t
 
     def var_type(self, name: str, line: int) -> exprs.Type | None:
-        if name in self.types:
+        if name in self.types and (name in self.names or name in self.spills):
             return self.types[name]
         reg = self.resolve_reg(name, line)
         info = reg_info(reg) if reg is not None else None
@@ -149,7 +166,19 @@ class _Fn:
             self.warn(c.line, f"comparaison entre entiers signé et non signé ({c}): signée")
         return dataclasses.replace(c, signed=True) if True in signs else c
 
+    def compare(self, c: s.Cond) -> s.Instr:
+        """cmp of a condition; a variable kept in memory is read in place (one side at most)."""
+        lhs, rhs = self.unspill(c.lhs), self.unspill(c.rhs)
+        if isinstance(lhs, s.Mem) and isinstance(rhs, s.Mem) and lhs != c.lhs:
+            self.error(c.line, f"({c}): deux opérandes en mémoire, x86 n'en compare qu'un")
+        return s.Instr("cmp", (lhs, rhs), c.line)
+
     def resolve_reg(self, name: str, line: int) -> str | None:
+        if name in self.spills:
+            self.error(
+                line, f"'{name}' est en mémoire (spill): utilisable dans une expression ou une condition, pas ici"
+            )
+            return None
         reg = self.names.get(name, name)
         info = reg_info(reg)
         if info is None:
@@ -318,7 +347,7 @@ def _lower_if(fn: _Fn, stmt: s.If) -> list[IrNode]:
     else_label, end_label = f".L{fn.name}_else{k}", f".L{fn.name}_endif{k}"
     c = fn.typed_cond(stmt.cond)
     out: list[IrNode] = []
-    if (cmp := _lower_instr(fn, s.Instr("cmp", (c.lhs, c.rhs), c.line))) is not None:
+    if (cmp := _lower_instr(fn, fn.compare(c))) is not None:
         out.append(cmp)
     jcc = _jump(c, inverse=True)
     target = else_label if stmt.orelse else end_label
@@ -343,7 +372,7 @@ def _lower_loop(fn: _Fn, loop: s.Loop) -> IrLoop:
             fn.error(e.line, f"métrique inconnue '{e.metric}' (connues: {', '.join(sorted(METRICS))})")
     body = _lower_block(fn, loop.body)
     c = fn.typed_cond(loop.cond)
-    cmp_src = s.Instr("cmp", (c.lhs, c.rhs), c.line)
+    cmp_src = fn.compare(c)
     if (cmp := _lower_instr(fn, cmp_src)) is not None:
         body.append(cmp)
     jcc = _jump(c, inverse=False)
@@ -415,6 +444,7 @@ def analyze(module: s.Module, *, avx512: bool = False) -> tuple[Program, list[Di
             elif len(dist.args) != DISTRIBUTIONS[dist.kind]:
                 fn.error(f.line, f"@data: {dist.kind} attend {DISTRIBUTIONS[dist.kind]} argument(s)")
         allocated = {v: r for v, r in fn.alloc.registers.items() if fn.names.get(v) == r}
+        allocated |= {v: f"[rsp - {off}] (pile)" for v, off in fn.alloc.spills.items() if v in fn.spills}
         ir = IrFunction(f.name, body, f.line, dict(fn.names), params, dict(f.data), dict(f.contents), allocated)
         writes[f.name] = calls.written_by(ir, written)
         diags.extend(calls.check_calls(ir, written))

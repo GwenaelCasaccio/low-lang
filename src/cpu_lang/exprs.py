@@ -141,6 +141,15 @@ class Allocation:
     registers: dict[str, str]  # variable or parameter -> register (only those with a type and no `in`)
     reserved: set[str]  # canonical registers of all variables and the registers named in the code
     errors: list[tuple[int, str]]
+    spills: dict[str, int] = dataclasses.field(default_factory=dict)  # variable -> offset below rsp (red zone)
+
+
+RED_ZONE = 128  # System V: bytes below rsp that a leaf function may use without moving rsp
+
+
+def spill_slot(offset: int, t: Type) -> s.Mem:
+    size = "qword" if t.cls is RegClass.GPR else ("ymmword" if t.bits == 256 else "xmmword")
+    return s.Mem((s.MemTerm("rsp"), s.MemTerm(None, disp=-offset)), size)
 
 
 def callees(f: s.Function) -> list[str]:
@@ -173,19 +182,47 @@ def allocate(f: s.Function, clobbered: set[str] | frozenset[str] = frozenset()) 
             continue
         out.registers[p.name] = abi
         reserved.add(reg_info(abi).canonical)  # type: ignore[union-attr]
-    for d in decls:
-        t = TYPES.get(d.kind)
-        if t is None or d.pin is not None:
+    auto = [(d, t) for d in decls if (t := TYPES.get(d.kind)) is not None and d.pin is None]
+    in_memory: set[str] = set()
+    for cls in (RegClass.GPR, RegClass.VEC):
+        wanted = [d for d, t in auto if t.cls is cls]
+        free = sum(1 for c in _pool(Type("", cls, 64)) if c not in reserved)
+        if len(wanted) > free:  # the last ones go to memory; one register stays free for computations
+            in_memory |= {d.name for d in wanted[max(free - 1, 0) :]}
+    offset = 0
+    for d, t in auto:
+        if d.name in in_memory:
+            kind = "entier" if t.cls is RegClass.GPR else "vecteur"
+            why = _no_spill(f)
+            if why is not None:
+                out.errors.append((d.line, f"plus de registre {kind} libre pour '{d.name}' (spill impossible: {why})"))
+                continue
+            size = t.bits // 8
+            offset = -(-(offset + size) // size) * size  # aligned on its size
+            if offset > RED_ZONE:
+                out.errors.append(
+                    (
+                        d.line,
+                        f"plus de registre {kind} libre pour '{d.name}', et la zone rouge ({RED_ZONE} o) est pleine",
+                    )
+                )
+                continue
+            out.spills[d.name] = offset
             continue
         pool = sorted(_pool(t), key=lambda c: c in clobbered)  # stable: keeps the order otherwise
-        free = next((c for c in pool if c not in reserved), None)
-        if free is None:
-            kind = "entier" if t.cls is RegClass.GPR else "vecteur"
-            out.errors.append((d.line, f"plus de registre {kind} libre pour '{d.name}' (pas de spill)"))
-            continue
-        reserved.add(free)
-        out.registers[d.name] = sized(free, t.cls, t.bits)
+        free_reg = next(c for c in pool if c not in reserved)
+        reserved.add(free_reg)
+        out.registers[d.name] = sized(free_reg, t.cls, t.bits)
     return out
+
+
+def _no_spill(f: s.Function) -> str | None:
+    """Why the red zone cannot hold spilled variables, if it cannot."""
+    if callees(f):
+        return "la fonction fait des call, qui écrivent sous rsp"
+    if any(isinstance(st, s.Instr) and st.mnemonic in {"push", "pop"} for st in walk(f.body)):
+        return "push/pop déplacent rsp"
+    return None
 
 
 # --- expressions -----------------------------------------------------------------------
@@ -419,14 +456,21 @@ class Lowerer:
 
     # --- statements ------------------------------------------------------------------------
     def assign(self, stmt: s.Assign) -> list[IrInstr]:
-        value: s.Expr = s.BinOp(stmt.op, stmt.target, stmt.value) if stmt.op else stmt.value
+        """Types are checked on the statement as written; then variables kept in memory
+        (spilled) become memory operands, and an assignment to one of them a store."""
         try:
             if isinstance(stmt.target, s.Name):
                 t = self.fn.var_type(stmt.target.ident, self.line)
                 if t is None:
                     raise _LoweringError
-                self.type = t
-                self.check(value)
+            else:
+                typed = [t for n in _leaves(stmt.value) if (t := self._known_type(n)) is not None]
+                t = typed[0] if typed else TYPES["u64"]
+            self.type = t
+            self.check(s.BinOp(stmt.op, stmt.target, stmt.value) if stmt.op else stmt.value)
+            stmt = s.Assign(self.fn.unspill(stmt.target), stmt.op, self.fn.unspill(stmt.value), stmt.line)
+            value: s.Expr = s.BinOp(stmt.op, stmt.target, stmt.value) if stmt.op else stmt.value
+            if isinstance(stmt.target, s.Name):
                 dest = self.reg(stmt.target)
                 (self.gen_int if t.cls is RegClass.GPR else self.gen_vec)(value, dest)
             else:
@@ -438,9 +482,6 @@ class Lowerer:
     def store(self, stmt: s.Assign, value: s.Expr) -> None:
         mem = self.operand(stmt.target)
         assert isinstance(mem, MemOp)
-        typed = [t for n in _leaves(stmt.value) if (t := self._known_type(n)) is not None]
-        self.type = typed[0] if typed else TYPES["u64"]
-        self.check(value)
         if self.type.cls is RegClass.VEC:
             if isinstance(value, s.Name):
                 self.emit(f"vmovu{self.suffix}", mem, self.reg(value))
