@@ -169,6 +169,13 @@ class Allocation:
     spills: dict[str, int] = dataclasses.field(default_factory=dict)  # variable -> displacement from rsp
     frame: int = 0  # bytes reserved by `sub rsp, frame` (0: spills in the red zone, below rsp)
     saved: list[str] = dataclasses.field(default_factory=list)  # callee-saved registers taken: push/pop
+    # integer parameters beyond the 6th: System V passes them on the stack, at [rsp + 8], [rsp + 16]...
+    # at the entry; one in a register is loaded after the prologue, one in memory stays there
+    stack_args: dict[str, int] = dataclasses.field(default_factory=dict)
+
+    def entry_offset(self, name: str) -> int:
+        """Displacement of a stack argument from rsp once the prologue (push, sub rsp) has run."""
+        return self.stack_args[name] + 8 * len(self.saved) + self.frame
 
 
 RED_ZONE = 128  # System V: bytes below rsp that a leaf function may use without moving rsp
@@ -205,12 +212,18 @@ def allocate(f: s.Function, clobbered: set[str] | frozenset[str] = frozenset()) 
             vec_args += 1
         if t is None or p.pin is not None:
             continue
+        if abi is None and cls is RegClass.GPR:
+            out.stack_args[p.name] = 8 * (len(out.stack_args) + 1)
+            continue
         if abi is None:
-            out.errors.append((p.line, f"'{p.name}': plus de registre d'argument System V (passage par la pile)"))
+            out.errors.append((p.line, f"'{p.name}': plus de registre vecteur d'argument System V (pile non gérée)"))
             continue
         out.registers[p.name] = abi
         reserved.add(reg_info(abi).canonical)  # type: ignore[union-attr]
-    auto = [(d, t) for d in decls if (t := type_of(d.kind)) is not None and d.pin is None]
+    auto: list[tuple[s.VarDecl | s.Param, Type]] = [
+        (p, t) for p in f.params if p.name in out.stack_args and (t := type_of(p.kind)) is not None
+    ]
+    auto += [(d, t) for d in decls if (t := type_of(d.kind)) is not None and d.pin is None]
     in_memory: set[str] = set()
     callee: dict[str, str] = {}  # variable -> callee-saved register
     weight = usage(f)
@@ -232,7 +245,7 @@ def allocate(f: s.Function, clobbered: set[str] | frozenset[str] = frozenset()) 
                 else:
                     in_memory.add(d.name)
     out.saved = [c for c in SAVED_GPR if c in callee.values()]
-    spilled = [(d, t) for d, t in auto if d.name in in_memory]
+    spilled = [(d, t) for d, t in auto if d.name in in_memory and d.name not in out.stack_args]
     why = _no_spill(f) if spilled else None
     offsets: dict[str, int] = {}
     end = 0
@@ -245,6 +258,8 @@ def allocate(f: s.Function, clobbered: set[str] | frozenset[str] = frozenset()) 
     if frame:  # rsp 16-aligned at the calls: return address + pushes + frame = 0 mod 16
         out.frame = end + (8 - (end + 8 * len(out.saved)) % 16) % 16
     for d, t in auto:
+        if d.name in in_memory and d.name in out.stack_args:
+            continue  # stays where the caller put it (see below)
         if d.name in in_memory:
             kind = "entier" if t.cls is RegClass.GPR else "vecteur"
             if why is not None:
@@ -262,6 +277,9 @@ def allocate(f: s.Function, clobbered: set[str] | frozenset[str] = frozenset()) 
         free_reg = next(c for c in pool if c not in reserved)
         reserved.add(free_reg)
         out.registers[d.name] = sized(free_reg, t.cls, t.bits)
+    for name in out.stack_args:
+        if name in in_memory:
+            out.spills[name] = out.entry_offset(name)
     return out
 
 
@@ -854,10 +872,31 @@ class Lowerer:
             raise _LoweringError
         if ct.cls is not RegClass.GPR or ct.pointee is not None or ct.name == "ptr":
             raise self.fail(f"'{target} += {count}': '{count}' doit être un entier (nombre d'éléments)")
-        if target.ident in self.fn.spills or count.ident in self.fn.spills:
-            raise self.fail(f"'{target} += {count}': variable en mémoire (spill), lea lit des registres")
-        a, n = self.reg(target), self.reg(count)
-        self.emit("lea", a, MemOp(a.info.canonical, n.info.canonical, ELEM_SIZE[elem]))
+        size = ELEM_SIZE[elem]
+        a_mem, n_mem = target.ident in self.fn.spills, count.ident in self.fn.spills
+        if not a_mem and not n_mem:
+            a, n = self.reg(target), self.reg(count)
+            self.emit("lea", a, MemOp(a.info.canonical, n.info.canonical, size))
+            return
+        # a variable in memory (spill): lea reads registers, so through a temporary
+        tmp = self.fn.temp(RegClass.GPR, 64)
+        if tmp is None:
+            raise self.fail(f"'{target} += {count}': plus de registre libre pour un résultat intermédiaire")
+        t = RegOp(tmp)
+        try:
+            if not a_mem:  # mov t, n ; lea a, [a + t*4]
+                a = self.reg(target)
+                self.emit("mov", t, self.operand(self.fn.unspill(count)))
+                self.emit("lea", a, MemOp(a.info.canonical, tmp, size))
+            else:  # t = n*4 ; add a, t (in memory)
+                if n_mem:
+                    self.emit("mov", t, self.operand(self.fn.unspill(count)))
+                    self.emit("shl", t, ImmOp(size.bit_length() - 1))
+                else:
+                    self.emit("lea", t, MemOp(None, self.reg(count).info.canonical, size))
+                self.emit("add", self.operand(self.fn.unspill(target)), t)
+        finally:
+            self.fn.release(tmp)
 
     def advance(self, stmt: s.Assign, elem: str) -> s.Assign:
         """`a += 6` on a ptr<f32> moves by 6 elements: `add a, 24` (like C)."""

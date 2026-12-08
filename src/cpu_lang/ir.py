@@ -163,6 +163,7 @@ class IrFunction:
     data: dict[str, int] = field(default_factory=dict)  # @data: parameter values for the simulation
     contents: dict[str, Distribution] = field(default_factory=dict)  # @data: buffer contents
     allocated: dict[str, str] = field(default_factory=dict)  # variable -> register chosen by the allocator
+    stack_args: dict[str, int] = field(default_factory=dict)  # parameter passed on the stack -> [rsp + k] at entry
 
     def loops(self) -> list[IrLoop]:
         found: list[IrLoop] = []

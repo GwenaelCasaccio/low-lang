@@ -98,7 +98,7 @@ sur son cœur ; sur un seul modèle, le rapport signale les contrats d'un autre 
 | variable | `var acc: ymm0` : un nom = un registre physique, vérifié sans alias |
 | variable typée | `var acc: f32x8 = 0` (registre choisi par l'allocateur), `var i: i64 in rcx` (type + registre) ; paramètres `fn f(p: ptr, n: i64)` |
 | planification | `schedule dot8 = dot(U = 8)` : la fonction avec d'autres valeurs de ses constantes comptime de tête |
-| répétition | `comptime U = 4`, `comptime for k in 0..U { var acc#k: f32x8 = 0 }` : copié à la compilation ; `acc#r#q` → `acc1_0` |
+| répétition | `comptime U = 4`, `comptime for k in 0..U { var acc#k: f32x8 = 0 }` : copié à la compilation ; `acc#r#q` → `acc1_0`, `acc#r#0` → `acc1_0` (un nombre vaut pour lui-même) |
 | pointeur typé | `a: ptr<f32>`, `a[i + 8]` → `[a + i*4 + 32]` ; `a: ptr<f32> align 32` (hypothèse vérifiée) |
 | réduction | `s = sum(i in 0..n, unroll = U) a[i] * b[i]` (ou `max`, `min`), `k = count(i in 0..n) a[i] > b[i]` : boucle principale, `hsum`, reste générés |
 | élément par élément | `for i in 0..n, unroll = U { c[i] = a[i] * b[i] }` : boucle vectorielle + reste générés |
@@ -386,6 +386,30 @@ Au total, ≈ 58 800 cycles pour 49 152 au plancher (84 %). Les 14 registres ent
 nécessaires (6 paramètres, 8 pointeurs et compteurs) dépassent les caller-saved : 6 variables
 prennent des callee-saved (`push`/`pop` à l'entrée et à la sortie), sans spill. Le résultat
 est comparé à un produit en C sur la machine.
+
+### GEMM général : profondeur, bords, 7e argument
+
+`examples/gemm_general.cl` lève les restrictions : m et k quelconques, n multiple de 8.
+
+- **Profondeur** par tranches de KC = 128 (la dernière plus courte) ; C accumule les tranches.
+- **Bords** sans lecture hors des matrices : le dernier bloc de lignes recopie la dernière
+  ligne valide à l'empaquetage et l'épilogue n'écrit que `mr` lignes (`if (mr > r)` dans un
+  `comptime for`) ; une bande de 8 colonnes duplique son vecteur (`bv1 = bv0`) et n'écrit
+  que sa moitié.
+- **k est le 7e argument entier** : System V le passe par la pile. Le langage l'accepte
+  maintenant : en registre, il est chargé après le prologue (`mov rbx, qword ptr [rsp + 32]`,
+  le déplacement tient compte des `push` et du cadre) ; s'il part en mémoire, il reste dans
+  l'emplacement de l'appelant (`k → [rsp + 56] (pile)`), sans copie.
+- **23 variables entières pour 14 registres** : les 11 des boucles externes vont en pile
+  (pondération 8^profondeur), le noyau n'en touche aucune (`@expect(spills_per_iter == 0)`).
+  `ptr += n` passe par un registre temporaire quand l'un des deux est en mémoire
+  (`mov r11, k` puis `add qword ptr [rsp - 48], r11`).
+
+Simulation (m = 46, n = 72, k = 300) : le noyau garde ses 6,0 c/itér., une bande de KC = 128
+coûte 802 cycles pour 768 de FMA, l'empaquetage de A 1,19 c par élément. Une tranche de
+profondeur coûte en moyenne 31 365 cycles : 94 100 au total pour un plancher de 62 100 sur
+les éléments utiles (66 %). Les bords y pèsent : le noyau calcule 48 × 80 pour 46 × 72 (+16 %).
+Testé sur la machine contre du C : m = 1, 7, 13, 46 ; n = 8, 24, 40, 72 ; k = 1, 5, 129, 300.
 
 ### Compter : `count`
 
@@ -769,7 +793,9 @@ src/cpu_lang/
 - [x] Micro-noyau GEMM bloqué en registres (`acc#r#q`, `splat(a[r])`, pointeurs typés en éléments)
 - [x] Simulation des boucles imbriquées (boucle interne aplatie, caches sur toute la traversée)
 - [x] GEMM complet : boucles de blocs et empaquetage autour du micro-noyau
-- [ ] GEMM : blocs en profondeur (KC < k), bords (m, n quelconques), plusieurs cœurs
+- [x] GEMM : blocs en profondeur (KC < k), bords (m quelconque, n multiple de 8)
+- [x] Arguments entiers au-delà du 6e passés par la pile (System V)
+- [ ] GEMM : n quelconque (stores masqués `vmaskmovps`), plusieurs cœurs
 - [x] Spill visible quand les registres manquent (zone rouge, transfert store→load)
 - [x] Spill avec cadre de pile (fonctions qui appellent), choix des variables à évincer selon l'usage
 - [x] Registres callee-saved (push/pop visibles) avant la pile pour les variables utilisées en boucle

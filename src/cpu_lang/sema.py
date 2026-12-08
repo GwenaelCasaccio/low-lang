@@ -468,6 +468,21 @@ def _with_saved(body: list[IrNode], saved: list[str], registers: dict[str, str],
     return [*(save("push", r) for r in saved), *walk(body)]
 
 
+def _with_stack_args(body: list[IrNode], alloc: exprs.Allocation, line: int) -> list[IrNode]:
+    """Parameters passed on the stack that live in a register: loaded after the prologue."""
+    loads: list[IrNode] = []
+    for name, reg in alloc.registers.items():
+        if name not in alloc.stack_args:
+            continue
+        mem = MemOp("rsp", None, 1, alloc.entry_offset(name), "qword")
+        why = f"'{name}' : argument passé par la pile (System V, au-delà du 6e entier)"
+        loads.append(IrInstr("mov", (RegOp(reg), mem), line, f"mov {name}, qword [rsp + {mem.disp}]", origin=why))
+    if not loads:
+        return body
+    prologue = len(alloc.saved) + (1 if alloc.frame else 0)
+    return [*body[:prologue], *loads, *body[prologue:]]
+
+
 def _check_vzeroupper(fn: _Fn, body: list[IrNode]) -> None:
     if not fn.uses_ymm:
         return
@@ -522,6 +537,7 @@ def analyze(module: s.Module, *, avx512: bool = False) -> tuple[Program, list[Di
             if label not in fn.labels:
                 fn.error(line, f"label inconnu '{label}' dans {f.name}")
         params = {p.name: fn.names[p.name] for p in f.params if p.name in fn.names}
+        params |= {p.name: str(fn.spills[p.name]) for p in f.params if p.name in fn.spills}  # stack arguments
         for name, _ in (*f.data, *f.contents):
             if name.removesuffix(".offset") not in params:
                 fn.error(f.line, f"@data: '{name}' n'est pas un paramètre de {f.name}")
@@ -537,7 +553,9 @@ def analyze(module: s.Module, *, avx512: bool = False) -> tuple[Program, list[Di
             body = _with_frame(body, fn.alloc.frame, f.line)
         if fn.alloc.saved:
             body = _with_saved(body, fn.alloc.saved, fn.alloc.registers, f.line)
+        body = _with_stack_args(body, fn.alloc, f.line)
         ir = IrFunction(f.name, body, f.line, dict(fn.names), params, dict(f.data), dict(f.contents), allocated)
+        ir.stack_args = dict(fn.alloc.stack_args)
         writes[f.name] = calls.written_by(ir, written)
         lowered[f.name] = ir
     # recursion: what a function writes includes what its recursive calls write (fixed point)

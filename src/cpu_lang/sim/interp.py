@@ -134,6 +134,8 @@ class _Machine:
         return addr & MASK
 
     def load(self, address: int, size: int) -> int | None:
+        if size == 8 and address in self.stack:  # pushed, spilled, or a stack argument
+            return self.stack[address]
         for b in self.buffers:
             if b.base <= address < b.base + BUFFER_STRIDE:
                 return b.value(address, size)
@@ -195,6 +197,9 @@ class _Machine:
             self._compare(instr)
             return
         dest = ops[0] if ops else None
+        if isinstance(dest, MemOp) and dest.base == "rsp" and _access_size(instr, dest) == 8:
+            self._stack_store(instr, dest)
+            return
         if not isinstance(dest, RegOp) or dest.info.cls is not RegClass.GPR:
             return  # vector results and stores do not feed addresses
         regs = [o for o in ops if isinstance(o, RegOp)]
@@ -244,6 +249,27 @@ class _Machine:
         self.write(dest, value)
         if sem.writes_flags:
             self.flags = ("res", value & MASK, 0)
+
+    def _stack_store(self, instr: IrInstr, dest: MemOp) -> None:
+        """An integer written to the stack (a spilled variable): kept, so that a counter or a
+        bound in memory still decides the branches."""
+        m, ops = instr.mnemonic, instr.operands
+        address = self.address(dest)
+        src_op = ops[1] if len(ops) > 1 else None
+        src = None if src_op is None or isinstance(src_op, MemOp) or not self.known(src_op) else self.read(src_op)
+        if isinstance(src_op, RegOp) and src_op.info.cls is not RegClass.GPR:
+            src = None
+        cur = self.stack.get(address)
+        value = None
+        if m == "mov":
+            value = src
+        elif src is not None and cur is not None:
+            value = self._alu(m, cur, src)
+        elif m in {"inc", "dec", "neg", "not"} and cur is not None:
+            value = self._alu(m, cur, 0)
+        self.stack[address] = value
+        if isa.semantics(m).writes_flags:
+            self.flags = None if value is None else ("res", value & MASK, 0)
 
     def _compare(self, instr: IrInstr) -> None:
         a_op, b_op = instr.operands
@@ -305,6 +331,8 @@ def setup(fn: IrFunction, data: dict[str, int]) -> tuple[dict[str, int], list[Bu
     address_regs = _address_params(fn)
     length = max(data.values(), default=1 << 16)
     for name, reg in fn.params.items():
+        if name in fn.stack_args:
+            continue
         info = reg_info(reg)
         assert info is not None
         if name in data:
@@ -332,6 +360,8 @@ def _start(fn: IrFunction, loop: IrLoop, data: dict[str, int]) -> _Machine:
     regs, buffers = setup(fn, data)
     machine = _Machine(buffers)
     machine.regs.update(regs)
+    for name, offset in fn.stack_args.items():  # System V: 7th integer argument and beyond
+        machine.stack[STACK_TOP + offset] = data[name] & MASK if name in data else None
     instrs, labels = fn.code()
     entry = labels[loop.label]
     pc = 0

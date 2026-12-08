@@ -111,7 +111,7 @@ mem: [SIZE ["ptr"]] "[" mem_term (ADDOP mem_term)* "]"
 SIZE.2: "byte" | "word" | "dword" | "qword" | "xmmword" | "ymmword" | "zmmword"
 CMPOP: "<=" | ">=" | "==" | "!=" | "<" | ">"
 ADDOP: "+" | "-"
-NAME: /[A-Za-z_.][A-Za-z0-9_]*(\.[A-Za-z0-9_]+)*(#[A-Za-z_][A-Za-z0-9_]*)*/  // acc#k, acc#r#q: comptime names
+NAME: /[A-Za-z_.][A-Za-z0-9_]*(\.[A-Za-z0-9_]+)*(#[A-Za-z0-9_]+)*/  // acc#k, acc#r#q, acc#r#0: comptime names
 INT: /0x[0-9a-fA-F]+|[0-9]+/
 NUMBER: /[0-9]+(\.[0-9]+)?/
 PERCENT: "%"
