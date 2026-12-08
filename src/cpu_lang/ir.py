@@ -78,6 +78,7 @@ class IrFunction:
     body: list[IrNode]
     line: int
     names: dict[str, str] = field(default_factory=dict)  # variable -> register
+    params: dict[str, str] = field(default_factory=dict)  # parameter -> register, in declaration order
 
     def loops(self) -> list[IrLoop]:
         found: list[IrLoop] = []

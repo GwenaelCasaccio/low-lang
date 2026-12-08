@@ -11,9 +11,10 @@ from typing import Annotated
 import typer
 from rich.console import Console
 
-from cpu_lang import codegen, parser, sema
+from cpu_lang import bench as bench_mod
+from cpu_lang import codegen, mca, parser, sema
 from cpu_lang.ir import Level, Program
-from cpu_lang.report import print_diagnostics, print_loop
+from cpu_lang.report import print_bench, print_diagnostics, print_loop
 from cpu_lang.sim import analyze_loop
 from cpu_lang.uarch import DEFAULT, UARCHS, Uarch
 
@@ -104,6 +105,9 @@ def sim(  # noqa: PLR0917 - typer maps parameters to CLI options
     ] = 2,
     function: Annotated[str | None, typer.Option("--function", "-f", help="ne simuler que cette fonction")] = None,
     strict: Annotated[bool, typer.Option(help="code de sortie 1 si un @expect échoue")] = True,
+    compare: Annotated[
+        bool, typer.Option("--compare", "-c", help="comparer avec llvm-mca (second modèle, sans permissions)")
+    ] = False,
 ) -> None:
     """Simule les boucles sur le modèle de microarchitecture et vérifie les @expect."""
     program, ua = _load(file, uarch)
@@ -118,9 +122,45 @@ def sim(  # noqa: PLR0917 - typer maps parameters to CLI options
                 console.print(f"[dim]{fn.name}: boucle ligne {loop.line} non simulée (contient une boucle)[/]")
                 continue
             report = analyze_loop(fn, loop, ua, iterations)
-            print_loop(console, report, timeline_iters=timeline)
+            other = None
+            if compare:
+                try:
+                    other = mca.compare(loop, report.body, ua)
+                except mca.McaError as e:
+                    err.print(f"[yellow]comparaison impossible:[/] {e}")
+            print_loop(console, report, timeline_iters=timeline, mca=other)
             failed |= report.failed
     if not found:
         console.print("[yellow]aucune boucle à simuler[/]")
     if failed and strict:
         raise typer.Exit(1)
+
+
+@app.command()
+def bench(  # noqa: PLR0917 - typer maps parameters to CLI options
+    file: FileArg,
+    uarch: UarchOpt = None,
+    function: Annotated[str | None, typer.Option("--function", "-f", help="ne mesurer que cette fonction")] = None,
+    sizes: Annotated[str, typer.Option(help="deux valeurs du paramètre de taille, ex. 1024,4096")] = "1024,4096",
+    reps: Annotated[int, typer.Option(min=1, help="appels par mesure")] = 200,
+    trials: Annotated[int, typer.Option(min=1, help="mesures (on garde la meilleure)")] = 30,
+    cpu: Annotated[int | None, typer.Option(help="CPU (P-core) sur lequel épingler")] = None,
+) -> None:
+    """Mesure les boucles sur le CPU réel (PMU) et compare avec le simulateur."""
+    program, ua = _load(file, uarch)
+    try:
+        lo, hi = (int(x) for x in sizes.split(","))
+    except ValueError:
+        err.print("[bold red]erreur:[/] --sizes attend deux entiers, ex. 1024,4096")
+        raise typer.Exit(2) from None
+    results = []
+    for fn in program.functions:
+        if function is not None and fn.name != function:
+            continue
+        try:
+            with console.status(f"mesure de {fn.name} sur le CPU réel..."):
+                results.append(bench_mod.measure(program, fn, ua, sizes=(lo, hi), reps=reps, trials=trials, cpu=cpu))
+        except bench_mod.BenchError as e:
+            err.print(f"[bold red]erreur:[/] {e}")
+            raise typer.Exit(1) from e
+    print_bench(console, results)

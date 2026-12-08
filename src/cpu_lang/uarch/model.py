@@ -44,6 +44,7 @@ class Uarch:
     load_latency_vec: int
     vector_regs: int
     avx512: bool
+    llvm_mcpu: str | None = None  # model name for llvm-mca -mcpu=
     costs: dict[str, Cost] = field(default_factory=dict)
     sources: tuple[str, ...] = ()
 

@@ -11,6 +11,9 @@ Ports:
   p5              : vector shuffles
   p2 p3 p11       : loads
   p7 p8           : store address      p4 p9 : store data
+
+Port numbering differs between sources: LLVM's model puts the third load port on
+p10, this table (like uops.info) on p11. Only the label changes, not the count.
 """
 
 from __future__ import annotations
@@ -37,6 +40,7 @@ GOLDEN_COVE = Uarch(
     load_latency_vec=7,
     vector_regs=16,
     avx512=False,  # disabled on Alder Lake client parts
+    llvm_mcpu="alderlake",
     sources=("uops.info (ADL-P)", "Agner Fog, instruction tables", "Chips and Cheese, Golden Cove"),
     costs={
         # --- integer ---

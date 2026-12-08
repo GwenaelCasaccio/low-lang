@@ -49,6 +49,8 @@ uv run cpu-lang asm   examples/dot.cl          # assembleur x86-64 (syntaxe Inte
 uv run cpu-lang build examples/dot.cl -o dot.o # assemble avec GNU as
 uv run cpu-lang sim   examples/dot.cl          # simulation + vérification des @expect
 uv run cpu-lang sim   examples/dot.cl -t 3 -f dot_4acc   # timeline sur 3 itérations, une seule fonction
+uv run cpu-lang sim   examples/dot.cl --compare  # second avis : llvm-mca (-mcpu=alderlake)
+uv run cpu-lang bench examples/dot.cl          # mesure sur le CPU réel (compteurs PMU)
 ```
 
 `sim` sort avec le code 1 si un `@expect` échoue (`--no-strict` pour l'éviter) :
@@ -85,6 +87,30 @@ Hypothèses actuelles : loads toujours en L1, branchements toujours prédits,
 pas d'aliasing store→load. **Les coûts du modèle Golden Cove sont des
 approximations** (`uarch/golden_cove.py`) à valider sur la machine.
 
+## Valider le modèle
+
+Le simulateur est l'outil de tous les jours ; ces deux commandes servent à
+**calibrer** sa table de coûts.
+
+**`sim --compare`** : un second modèle, sans permissions. Le même corps de boucle passe dans
+`llvm-mca` (modèle `alderlake` de LLVM). On compare les cycles par itération, puis
+la latence et le nombre d'uops instruction par instruction. Un désaccord désigne
+une entrée suspecte dans l'un des deux modèles.
+
+**`bench`** : la mesure réelle. Un harnais C appelle la fonction en lisant les compteurs PMU
+(`perf_event_open`, espace utilisateur), épinglé sur un P-core, pour deux tailles.
+La différence entre les deux annule le coût de l'appel, et le nombre exact
+d'itérations se déduit des instructions retirées. Le banc vérifie aussi les
+hypothèses du simulateur (miss L1D, mauvaises prédictions).
+
+Ubuntu interdit par défaut les compteurs aux utilisateurs (`perf_event_paranoid = 4`).
+Réglage permanent, à faire une fois :
+
+```sh
+echo 'kernel.perf_event_paranoid = 2' | sudo tee /etc/sysctl.d/60-perf.conf
+sudo sysctl --system
+```
+
 ## Développement
 
 ```sh
@@ -103,14 +129,17 @@ src/cpu_lang/
   codegen.py                               # IR → assembleur GNU (Intel)
   uarch/         model.py  golden_cove.py  # modèles de microarchitecture
   sim/           lower.py  analysis.py  pipeline.py
+  mca.py                                   # comparaison avec llvm-mca
+  bench.py       harness.c                 # mesure PMU sur le CPU réel
   report.py      cli.py                    # rendu terminal (Rich), CLI (Typer)
 ```
 
 ## Feuille de route
 
 - [ ] Charger les coûts depuis uops.info (`instructions.xml`) au lieu de la table manuelle
-- [ ] Validation PMU : harnais de bench + `perf stat` (épinglé sur un P-core avec `taskset`),
-      comparaison simulé / mesuré
+- [x] Validation PMU : harnais de bench épinglé sur un P-core, comparaison simulé / mesuré
+- [x] Second avis llvm-mca
+- [ ] Compteurs par port (UOPS_DISPATCHED.*) pour valider la pression par port
 - [ ] Simulateur de caches (L1/L2/L3, LRU) et profils d'accès déclarés
 - [ ] Prédicteur de branchement (bimodal → gshare → TAGE) et profils de données (`@branch(...)`)
 - [ ] Front-end : uop cache, LSD, limites de branchements pris, alignement

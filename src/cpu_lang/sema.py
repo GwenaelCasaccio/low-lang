@@ -231,6 +231,7 @@ def analyze(module: s.Module, *, avx512: bool = False) -> tuple[Program, list[Di
                 fn.defined.add(info.canonical)
         body = _lower_block(fn, f.body)
         _check_vzeroupper(fn, body)
-        functions.append(IrFunction(f.name, body, f.line, dict(fn.names)))
+        params = {p.name: p.reg for p in f.params}
+        functions.append(IrFunction(f.name, body, f.line, dict(fn.names), params))
     diags.sort(key=lambda d: d.line)
     return Program(functions), diags

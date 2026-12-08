@@ -8,7 +8,9 @@ from rich.panel import Panel
 from rich.table import Table
 from rich.text import Text
 
+from cpu_lang.bench import BenchResult
 from cpu_lang.ir import Diagnostic, Level
+from cpu_lang.mca import McaResult
 from cpu_lang.sim.analysis import LoopReport
 from cpu_lang.sim.pipeline import InstRecord
 
@@ -126,7 +128,43 @@ def _timeline(r: LoopReport, iterations: int, max_width: int) -> Table:
     return t
 
 
-def print_loop(console: Console, r: LoopReport, *, timeline_iters: int = 2) -> None:
+def _mca_section(r: LoopReport, mca: McaResult) -> list[Table | Text]:
+    ours = r.sim.cycles_per_iter
+    gap = mca.error_of(ours)
+    style = "green" if abs(gap) <= 0.10 else ("yellow" if abs(gap) <= 0.25 else "bold red")
+    head = Text.assemble(
+        (f"comparaison avec {mca.tool} (-mcpu={mca.cpu}): ", "bold"),
+        f"cpu-lang {ours:.2f} c/itér. · {mca.tool} {mca.cycles_per_iter:.2f} c/itér. · écart ",
+        (f"{gap:+.0%}", style),
+    )
+    out: list[Table | Text] = [head]
+    diffs = mca.disagreements
+    if not diffs:
+        out.append(Text("  latences et nombres d'uops identiques pour toutes les instructions", style="green"))
+        return out
+    t = Table(box=box.SIMPLE_HEAD, padding=(0, 1), title="désaccords entre les deux modèles", title_style="bold")
+    t.add_column("ligne", justify="right", style="dim")
+    t.add_column("instruction")
+    t.add_column("latence cpu-lang / llvm", justify="right")
+    t.add_column("uops cpu-lang / llvm", justify="right")
+
+    def pair(a: int | None, b: int) -> Text:
+        return Text(f"{a} / {b}", style="bold yellow" if a != b else "dim")
+
+    for d in diffs:
+        t.add_row(str(d.line), Text(d.text), pair(d.ours_latency, d.mca_latency), pair(d.ours_uops, d.mca_uops))
+    out.append(t)
+    out.append(
+        Text(
+            "Un désaccord signale une entrée suspecte dans l'un des deux modèles. Seule la mesure "
+            "(cpu-lang bench) tranche.",
+            style="dim italic",
+        )
+    )
+    return out
+
+
+def print_loop(console: Console, r: LoopReport, *, timeline_iters: int = 2, mca: McaResult | None = None) -> None:
     title = Text.assemble(
         (r.function, "bold"),
         f" · boucle ligne {r.loop.line} · ",
@@ -138,9 +176,77 @@ def print_loop(console: Console, r: LoopReport, *, timeline_iters: int = 2) -> N
         chain = " → ".join(f"{r.body[i].text} (l.{r.body[i].line})" for i in r.chain)
         parts.append(Text.assemble(("chaîne critique: ", "bold magenta"), chain))
     parts.extend(Text.assemble(("→ ", "bold yellow"), h) for h in r.hints)
+    if mca is not None:
+        parts.extend(_mca_section(r, mca))
     if timeline_iters > 0:
         parts.append(_timeline(r, timeline_iters, max(console.width - 60, 30)))
         parts.append(Text(TIMELINE_LEGEND, style="dim"))
     parts.append(Text(HYPOTHESES, style="dim italic"))
     style = "red" if r.failed else "blue"
     console.print(Panel(Group(*parts), title=title, title_align="left", border_style=style))
+
+
+def _fmt(value: float | None, digits: int = 2) -> str:
+    return "n/d" if value is None else f"{value:.{digits}f}"
+
+
+def print_bench(console: Console, results: list[BenchResult]) -> None:
+    if not results:
+        return
+    t = Table(box=box.SIMPLE_HEAD, padding=(0, 1), title="simulé vs mesuré (cycles / itération)", title_style="bold")
+    for col, just in [
+        ("fonction", "left"),
+        ("simulé", "right"),
+        ("mesuré", "right"),
+        ("écart", "right"),
+        ("IPC sim / mes.", "right"),
+        ("itérations", "right"),
+        ("miss branch. / appel", "right"),
+        ("miss L1D / itér.", "right"),
+    ]:
+        t.add_column(col, justify=just)  # type: ignore[arg-type]
+    for r in results:
+        err = r.error
+        style = "green" if abs(err) <= 0.10 else ("yellow" if abs(err) <= 0.25 else "bold red")
+        n_instrs = sum(len(li.instrs) for li in r.report.body)
+        t.add_row(
+            Text(r.function, style="bold"),
+            f"{r.report.sim.cycles_per_iter:.2f}",
+            Text(f"{r.cycles_per_iter:.2f}", style="bold cyan"),
+            Text(f"{err:+.0%}", style=style),
+            f"{r.report.sim.ipc(n_instrs):.2f} / {r.ipc:.2f}",
+            f"{r.iterations:.0f}",
+            _fmt(r.per_call("branch_misses")),
+            _fmt(r.per_iter("l1d_misses"), 3),
+        )
+    lo, hi = results[0].sizes
+    console.print(t)
+    console.print(
+        Text(
+            f"Mesure: compteurs PMU utilisateur (perf_event_open) sur le CPU {results[0].cpu} (P-core), "
+            f"différence entre taille {lo} et {hi}, meilleur de plusieurs essais. "
+            "Les cycles sont des cycles cœur, indépendants de la fréquence (turbo).",
+            style="dim italic",
+        )
+    )
+    for r in results:
+        for msg in bench_findings(r):
+            console.print(Text.assemble(("→ ", "bold yellow"), (f"{r.function}: ", "bold"), msg))
+
+
+def bench_findings(r: BenchResult) -> list[str]:
+    """Check the simulator's hypotheses against the counters."""
+    out: list[str] = []
+    if abs(r.error) > 0.10:
+        sens = "optimiste" if r.error < 0 else "pessimiste"
+        out.append(
+            f"le modèle est {sens} de {abs(r.error):.0%}: une latence, un port ou un effet front-end "
+            "du modèle ne correspond pas à la machine."
+        )
+    l1d = r.per_iter("l1d_misses")
+    if l1d is not None and l1d > 0.05:
+        out.append(f"{l1d:.2f} miss L1D par itération: l'hypothèse « loads toujours en L1 » ne tient pas.")
+    br = r.per_call("branch_misses")
+    if br is not None and br > 3:
+        out.append(f"{br:.1f} mauvaises prédictions par appel: l'hypothèse « branchements prédits » ne tient pas.")
+    return out
