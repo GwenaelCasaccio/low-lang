@@ -708,6 +708,16 @@ l'adressage se voit :
   la copie se fait par morceaux, le plus large d'abord (ymm 32 o, xmm 16 o, puis 8 / 4 / 2 / 1 o
   par un registre général, bourrage compris), et le rapport l'annonce :
   `# 19: @copy p[i] = q[i + 1]  [struct Big : 56 o en 3 morceau(x), 32 o + 16 o + 8 o]`.
+- **Struct par valeur dans une fonction** : `var best: Item` réserve la struct dans le cadre
+  de pile (un tableau d'un élément, `best[0]` dans l'assembleur) ; `best.price` se lit et
+  s'écrit en place (`vmovsd xmm0, [rsp - 16]`), la struct n'est jamais chargée entière dans
+  des registres. La remplir ou la recopier est une copie comme une autre, donc annotée :
+  `@copy` puis `best = p[i]`, `@copy` puis `out[0] = best`. `var best: Item = p[0]` est
+  refusé (la copie y serait implicite).
+- **Pas de struct passée ou renvoyée par valeur** : `fn f(it: Item)`, `-> Item`, `g(best)`
+  sont des erreurs qui en donnent le coût (`16 o copiés à chaque appel (dans des registres
+  en System V)`, ou par la pile au-delà de 16 o) et la forme sans copie : passer l'adresse,
+  `ptr<Item>(u64(best))`.
 
 ### Littéraux : constantes en mémoire
 
@@ -1262,6 +1272,8 @@ src/cpu_lang/
 - [ ] Coût du faux partage sur les stores (store buffer, fusion) : à modéliser et calibrer
 - [x] Allocation appel par appel ; arguments en copie parallèle ; résultat dans rax / xmm0
 - [x] Plusieurs résultats (`-> (u64, u64)` dans rax:rdx, xmm0:xmm1), reçus en copie parallèle
+- [x] Structs : copie annotée (`@copy`), variable locale `var it: Item` dans le cadre ; pas de
+  passage par valeur (erreur avec son coût)
 - [x] Modules (`import`)
 - [x] Bibliothèque standard : std.reduce, std.vec (avec contrats P/E), std.mem, std.io (libc)
 - [x] Blocs de test (`test "nom" { assert(...) }`), exécutés sur la machine par `cpu-lang test`

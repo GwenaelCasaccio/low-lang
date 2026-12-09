@@ -216,3 +216,83 @@ def test_struct_copies_run(tmp_path: Path) -> None:
     outcomes, diags, _ = testing.run(path)
     assert not [d for d in diags if d.level is Level.ERROR], diags
     assert [o.ok for o in outcomes] == [True], outcomes
+
+
+BY_VALUE = """struct Item {
+    price: f64
+    id: u32
+    weight: u8
+}
+
+fn heaviest(p: ptr<Item>, n: u64, out: ptr<Item>) {
+    var best: Item
+    @copy
+    best = p[0]
+    var i: u64 = 1
+    while (i < n) {
+        if (p[i].weight > best.weight) {
+            @copy
+            best = p[i]
+        }
+        i += 1
+    }
+    best.price = best.price * 2.0
+    @copy
+    out[0] = best
+}
+
+test "struct par valeur" {
+    var items: [Item; 3]
+    items[0].weight = 3
+    items[0].id = 10
+    items[1].weight = 9
+    items[1].id = 11
+    items[1].price = 1.25
+    items[2].weight = 5
+    items[2].id = 12
+    var res: [Item; 1]
+    heaviest(ptr<Item>(u64(items)), 3, ptr<Item>(u64(res)))
+    assert(res[0].id == 11)
+    assert(res[0].weight == 9)
+    assert(res[0].price == 2.5)
+}
+"""
+
+
+@needs_cc
+def test_struct_variable_runs(tmp_path: Path) -> None:
+    path = tmp_path / "v.cl"
+    path.write_text(BY_VALUE)
+    outcomes, diags, _ = testing.run(path)
+    assert not [d for d in diags if d.level is Level.ERROR], diags
+    assert [o.ok for o in outcomes] == [True], outcomes
+
+
+ITEM = "struct Item {\n    price: f64\n    id: u32\n    weight: u8\n}\n\n"
+
+
+@pytest.mark.parametrize(
+    ("body", "message"),
+    [
+        ("fn f(p: ptr<Item>) {\n    var it: Item\n    it = p[0]\n}\n", "Écris @copy"),
+        ("fn f(p: ptr<Item>) {\n    var it: Item = p[0]\n}\n", "déclare `var it: Item`, puis `@copy`"),
+        ("fn f(it: Item) {\n}\n", "passée par valeur, 16 o copiés à chaque appel (dans des registres"),
+        ("fn f(p: ptr<Item>) -> Item {\n    return p\n}\n", "renvoyée par valeur"),
+        ("fn g(p: ptr<Item>) {\n}\nfn f() {\n    var it: Item\n    g(it)\n}\n", "ptr<Item>(u64(it))"),
+        ("fn f() {\n    var it: Item\n    it += 1\n}\n", "seulement ses champs"),
+    ],
+)  # fmt: skip
+def test_struct_by_value_errors(body: str, message: str) -> None:
+    _, diags = compile_source(ITEM + body)
+    errors = [d.message for d in diags if d.level is Level.ERROR]
+    assert any(message in e for e in errors), errors
+
+
+def test_struct_variable_copy_between_locals() -> None:
+    src = ITEM + (
+        "fn f(p: ptr<Item>) -> u32 {\n    var a: Item\n    var b: Item\n    @copy\n    a = p[1]\n"
+        "    @copy\n    b = a\n    return b.id\n}\n"
+    )
+    code = compile_ok(src).function("f").code()[0]  # type: ignore[union-attr]
+    copies = [i for i in code if i.mnemonic == "vmovups"]
+    assert len(copies) == 4  # two copies of 16 bytes: one load and one store each

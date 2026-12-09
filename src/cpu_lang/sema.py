@@ -6,7 +6,7 @@ import dataclasses
 from collections.abc import Iterator
 from dataclasses import dataclass, field
 
-from cpu_lang import alignment, calls, conditions, exprs, isa
+from cpu_lang import alignment, calls, conditions, exprs, isa, structvars
 from cpu_lang import syntax as s
 from cpu_lang.comptime import local_names
 from cpu_lang.ir import (
@@ -917,6 +917,9 @@ def analyze(module: s.Module, *, avx512: bool = False) -> tuple[Program, list[Di
     diags: list[Diagnostic] = [
         Diagnostic(Level.ERROR, line, msg) for line, msg in exprs.register_structs(module.structs)
     ]
+    module, by_value = structvars.by_value(module)  # var it: Item -> a one-element array in the frame
+    for line, msg, f in by_value:
+        diags.append(Diagnostic(Level.ERROR, line, msg, file=f.source))
     module, hoisting = conditions.hoist(module)  # calls and divisions out of the conditions
     for line, msg, f in hoisting:
         diags.append(Diagnostic(Level.ERROR, line, msg, file=f.source))
