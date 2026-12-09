@@ -26,7 +26,7 @@ import os
 import struct
 from dataclasses import dataclass, field
 
-from cpu_lang import codegen, exprs
+from cpu_lang import codegen, exprs, isa
 from cpu_lang import syntax as s
 from cpu_lang.exprs import ELEM_SIZE, STRUCTS, TYPES, Type
 from cpu_lang.ir import (
@@ -35,6 +35,7 @@ from cpu_lang.ir import (
     IrFunction,
     IrInstr,
     IrLabel,
+    IrLoop,
     IrNode,
     JumpTable,
     LabelOp,
@@ -128,6 +129,8 @@ class _Fn:
     slots: int = 0
     tables: list[JumpTable] = field(default_factory=list)
     addressed: set[str] = field(default_factory=set)  # &x: lives in its slot in the frame
+    # @threaded: the loop's final match -> (its test, latch, statements before the match, exit)
+    threads: dict[int, tuple[s.CondExpr, tuple[s.Stmt, ...], tuple[s.Stmt, ...], str]] = field(default_factory=dict)
 
     # --- output ---------------------------------------------------------------------------
     def emit(self, mnemonic: str, *ops: RegOp | ImmOp | MemOp | LabelOp) -> None:
@@ -746,6 +749,16 @@ class _Fn:
                     self.store(name, init)
             case s.Assign(s.Name(n), "", value):
                 self.store(n, value)
+            case s.Assign(s.Name(n), "+" | "-" as op, value) if (pt := self.types.get(n)) and pt.pointee:
+                size = ELEM_SIZE[pt.pointee]  # p += 2 on a ptr<P>: 2 elements further (like C)
+                if isinstance(value, s.Imm):
+                    self.store(n, s.BinOp(op, s.Name(n), s.Imm(value.value * size)))
+                elif isinstance(value, s.Name) and op == "+":
+                    self.store(n, s.BinOp("+", s.Name(n), s.BinOp("*", value, s.Imm(size))))
+                else:
+                    raise UnsupportedError(
+                        self.line, f"'{st}': un pointeur typé avance d'une constante ou d'une variable (+= n)"
+                    )
             case s.Assign(s.Name(n), op, value) if op in {*_INT_OPS, *_FP_OPS, ">>", "%"}:
                 self.store(n, s.BinOp(op, s.Name(n), value))
             case s.Assign(s.Index() as idx, "", value):
@@ -778,7 +791,7 @@ class _Fn:
             case s.Goto(value, labels):  # goto *table[v]: an index outside the table goes on
                 after = self.label("goto")
                 jumps = {k: f".L{self.f.name}_{name}" for k, name in enumerate(labels)}
-                self.dispatch(value, jumps, after, f"goto ({value})")
+                self.dispatch(value, jumps, after, f"goto ({value})", handler=bool(self.loops))
                 self.place(after)
             case s.Match(value, arms):
                 for line, msg in st.misuse:
@@ -795,10 +808,14 @@ class _Fn:
                         cases[v.value] = label
                 default = next((lb for arm, lb in zip(arms, targets, strict=True) if not arm.values), end)
                 self.dispatch(value, cases, default, f"match ({value})")
-                for arm, label in zip(arms, targets, strict=True):
+                shared = self.tables[-1] if self.out[-1].table is not None else None  # type: ignore[union-attr]
+                for k, (arm, label) in enumerate(zip(arms, targets, strict=True)):
                     self.place(label)
                     self.block(arm.body)
-                    self.emit("b", LabelOp(end))
+                    if id(st) in self.threads:
+                        self.thread(st, cases, default, shared, k)
+                    else:
+                        self.emit("b", LabelOp(end))
                 self.place(end)
             case s.Assign(s.Index() as idx, op, value) if op in {*_INT_OPS, *_FP_OPS, ">>", "%"}:
                 self.store_index(idx, s.BinOp(op, idx, value))
@@ -829,13 +846,13 @@ class _Fn:
                     self.place(other)
                     self.block(orelse)
                 self.place(end)
-            case s.While(cond, body):  # if (c) do { ... } while (c): one branch per iteration
-                self.loop(body, cond, (), first=cond)
-            case s.Loop(body, cond, _, _, _, _, latch):
-                self.loop(body, cond, latch)
-            case s.For(init, cond, step, body):
+            case s.While(cond, body, expects, line):  # if (c) do { ... } while (c): one branch per iteration
+                self.loop(body, cond, (), first=cond, expects=expects, line=line, threaded=st.threaded)
+            case s.Loop(body, cond, expects, line, _, _, latch):
+                self.loop(body, cond, latch, expects=expects, line=line, threaded=st.threaded)
+            case s.For(init, cond, step, body, expects, line):
                 self.statement(init)
-                self.loop(body, cond, (step,), first=cond)
+                self.loop(body, cond, (step,), first=cond, expects=expects, line=line)
             case s.Break():
                 self.emit("b", LabelOp(self.loops[-1][0]))
             case s.Continue():
@@ -843,10 +860,40 @@ class _Fn:
             case _:
                 raise _not_yet(self.line, f"l'instruction {type(st).__name__} ('{st}')")
 
-    def dispatch(self, value: s.Expr, cases: dict[int, str], default: str, origin: str) -> None:
+    def thread(self, match: s.Match, cases: dict[int, str], default: str, shared: JumpTable | None, arm: int) -> None:
+        """@threaded: after an arm, the rest of the iteration and the start of the next one: the
+        latch, the loop test (exit when false; falling through starts the next iteration), the
+        statements before the match, and its dispatch (the same table, another indirect jump)."""
+        cond, latch, before, exit_ = self.threads[id(match)]
+
+        def again(stmts: tuple[s.Stmt, ...]) -> tuple[s.Stmt, ...]:
+            """Lowered a second time: a declaration becomes the assignment of its value."""
+            out: list[s.Stmt] = []
+            for st in stmts:
+                if not isinstance(st, s.VarDecl):
+                    out.append(st)
+                elif st.init is not None:
+                    out.append(s.Assign(s.Name(st.name), "", st.init, st.line))
+            return tuple(out)
+
+        self.block(again(latch))
+        start = len(self.out)
+        self.jump(cond, exit_, when=False)
+        tests = [k for k in range(start, len(self.out)) if isinstance(self.out[k], IrInstr)
+                 and self.out[k].mnemonic in isa.JCC_A64]  # type: ignore[union-attr]  # fmt: skip
+        if tests:
+            last = self.out[tests[-1]]
+            assert isinstance(last, IrInstr)
+            self.out[tests[-1]] = dataclasses.replace(last, loop_test=True)
+        self.block(again(before))
+        self.dispatch(match.value, cases, default, f"match ({match.value}) ; copie après le bras {arm}", table=shared)
+
+    def dispatch(self, value: s.Expr, cases: dict[int, str], default: str, origin: str, *,
+                 handler: bool = False, table: JumpTable | None = None) -> None:  # fmt: skip
         """To cases[v], else to default. Dense values (at least MIN_TABLE, the span at most
         twice their number): a table of 32-bit offsets and one indirect jump (br), as gcc
-        builds it; otherwise cmp / b.eq for each value."""
+        builds it; otherwise cmp / b.eq for each value. `handler`: a goto in a loop, each
+        handler one iteration for the simulator; `table`: one already built (@threaded)."""
         self.origin = origin
         t = self.type_of(value) or U64
         v = self.value(value, t)
@@ -879,41 +926,73 @@ class _Fn:
             self.constant(span - 1, SCRATCH)
             self.emit("cmp", RegOp(idx.reg), RegOp(SCRATCH))
         self.emit("b.hi", LabelOp(default))  # unsigned: below lo is above the table too
-        table = self.label("table")
-        targets = tuple(cases.get(lo + k, default) for k in range(span))
-        self.tables.append(JumpTable(table, targets, idx.reg))
-        self.emit("adrp", RegOp(SCRATCH), LabelOp(table))
-        self.emit("add", RegOp(SCRATCH), RegOp(SCRATCH), LabelOp(f":lo12:{table}"))
+        if table is None:
+            targets = tuple(cases.get(lo + k, default) for k in range(span))
+            table = JumpTable(self.label("table"), targets, idx.reg)
+            self.tables.append(table)
+        else:
+            table = dataclasses.replace(table, index=idx.reg)
+        self.emit("adrp", RegOp(SCRATCH), LabelOp(table.label))
+        self.emit("add", RegOp(SCRATCH), RegOp(SCRATCH), LabelOp(f":lo12:{table.label}"))
         self.emit("ldrsw", RegOp(ADDRESS), MemOp(SCRATCH, idx.reg, scale=4))
         self.emit("add", RegOp(SCRATCH), RegOp(SCRATCH), RegOp(ADDRESS))
         self.out.append(IrInstr("br", (RegOp(SCRATCH),), self.line, f"br {SCRATCH}", origin=origin,
-                                table=self.tables[-1]))  # fmt: skip
+                                table=table, dispatch=handler))  # fmt: skip
         self.release(idx)
 
-    def loop(self, body: tuple[s.Stmt, ...], cond: s.CondExpr, latch: tuple[s.Stmt, ...],
-             first: s.CondExpr | None = None) -> None:  # fmt: skip
+    def loop(self, body: tuple[s.Stmt, ...], cond: s.CondExpr, latch: tuple[s.Stmt, ...], *,
+             first: s.CondExpr | None = None, expects: tuple[s.Expect, ...] = (), line: int = 0,
+             threaded: bool = False) -> None:  # fmt: skip
+        """An IrLoop (what the simulator measures, per iteration): its body, then the test that
+        goes back to its start."""
         top, step, end = self.label("loop"), self.label("next"), self.label("done")
         if first is not None:
             self.jump(first, end, when=False)
-        self.place(top)
+        outer, self.out = self.out, []
+        if threaded and body and isinstance(body[-1], s.Match):
+            self.threads[id(body[-1])] = (cond, latch, body[:-1], end)
         self.loops.append((end, step))
         self.block(body)
         self.loops.pop()
         self.place(step)
         self.block(latch)
         self.jump(cond, top, when=True)
+        inner, self.out = self.out, outer
+        self.out.append(IrLoop(top, inner, expects, line or self.line))
         self.place(end)
+
+
+def _text(nodes: list[IrNode], number: int | None) -> list[str]:
+    """The instructions, labels, and loops (their label, then their body) of a function."""
+    out: list[str] = []
+    last = None
+    for n in nodes:
+        if isinstance(n, IrLabel):
+            out.append(f"{n.name}:")
+            continue
+        if isinstance(n, IrLoop):
+            out.append(f"{n.label}:")
+            out += _text(n.body, number)
+            last = None
+            continue
+        if number is not None and n.line != last:
+            out.append(f"    .loc {number} {n.line}")
+            last = n.line
+        comment = f"  // {n.line}: {n.origin}" if n.origin else ""
+        out.append(f"    {n.source:<44}{comment}".rstrip())
+    return out
 
 
 def _operand(op: RegOp | ImmOp | MemOp | LabelOp) -> str:
     match op:
         case RegOp(name):
-            return name
+            return "sp" if name == "xsp" else name
         case ImmOp(v):
             return f"#{v}"
         case MemOp(base, _, _, _, _, symbol) if symbol is not None:
             return f"[{base}, :lo12:{symbol}]"
         case MemOp(base, None, _, disp, size):
+            base = "sp" if base == "xsp" else base
             inner = f"[{base}, #{disp}]" if disp else f"[{base}]"
             return inner + ("!" if size == "!" else "")
         case MemOp(base, index, scale):
@@ -1015,14 +1094,14 @@ def lower(f: s.Function, signatures: dict[str, s.Function], globals_: dict[str, 
     # the prologue: the frame record (x29, x30), then the callee-saved registers it uses
     fn.line, fn.origin = f.line, ""
     if frame <= 504:
-        fn.emit("stp", RegOp("x29"), RegOp("x30"), MemOp("sp", None, disp=-frame, size="!"))
+        fn.emit("stp", RegOp("x29"), RegOp("x30"), MemOp("xsp", None, disp=-frame, size="!"))
     else:
-        fn.emit("sub", RegOp("sp"), RegOp("sp"), ImmOp(frame))
-        fn.emit("stp", RegOp("x29"), RegOp("x30"), MemOp("sp", None))
-    fn.emit("mov", RegOp("x29"), RegOp("sp"))
+        fn.emit("sub", RegOp("xsp"), RegOp("xsp"), ImmOp(frame))
+        fn.emit("stp", RegOp("x29"), RegOp("x30"), MemOp("xsp", None))
+    fn.emit("mov", RegOp("x29"), RegOp("xsp"))
     saves = _pairs(fn.saved, "x", 16) + _pairs(fn.saved_fp, "d", 16 + 8 * len(fn.saved))
     for regs, at in saves:
-        fn.emit("stp" if len(regs) == 2 else "str", *(RegOp(r) for r in regs), MemOp("sp", None, disp=at))
+        fn.emit("stp" if len(regs) == 2 else "str", *(RegOp(r) for r in regs), MemOp("xsp", None, disp=at))
     ints = floats = 0
     params: dict[str, str] = {}
     for p in f.params:  # each parameter to its home
@@ -1051,12 +1130,12 @@ def lower(f: s.Function, signatures: dict[str, s.Function], globals_: dict[str, 
     fn.place(f".L{f.name}_ret")
     fn.line, fn.origin = f.line, ""
     for regs, at in saves:
-        fn.emit("ldp" if len(regs) == 2 else "ldr", *(RegOp(r) for r in regs), MemOp("sp", None, disp=at))
+        fn.emit("ldp" if len(regs) == 2 else "ldr", *(RegOp(r) for r in regs), MemOp("xsp", None, disp=at))
     if frame <= 504:
-        fn.emit("ldp", RegOp("x29"), RegOp("x30"), MemOp("sp", None), ImmOp(frame))
+        fn.emit("ldp", RegOp("x29"), RegOp("x30"), MemOp("xsp", None), ImmOp(frame))
     else:
-        fn.emit("ldp", RegOp("x29"), RegOp("x30"), MemOp("sp", None))
-        fn.emit("add", RegOp("sp"), RegOp("sp"), ImmOp(frame))
+        fn.emit("ldp", RegOp("x29"), RegOp("x30"), MemOp("xsp", None))
+        fn.emit("add", RegOp("xsp"), RegOp("xsp"), ImmOp(frame))
     fn.emit("ret")
     ir = IrFunction(f.name, body, f.line, source=f.source, module=f.module, ret=f.ret)
     ir.allocated = {v: _view(h, fn.types[v]) if isinstance(h, str) else f"[x29, #{fn.slot(h)}]"
@@ -1064,6 +1143,13 @@ def lower(f: s.Function, signatures: dict[str, s.Function], globals_: dict[str, 
     ir.allocated |= {a: f"[x29, #{at}]" for a, at in fn.array_at.items()}
     ir.params = params
     ir.tables = fn.tables
+    ir.target = AARCH64.name
+    ir.data, ir.contents = dict(f.data), dict(f.contents)
+    ir.globals = {g.name: g for g in globals_.values() if g.symbol}
+    for p in f.params:
+        if (pt := exprs.type_of(p.kind)) is not None and pt.pointee is not None:
+            ir.elems[p.name] = ELEM_SIZE.get(pt.pointee, 8)
+            ir.pointees[p.name] = pt.pointee
     ir.aligns = {p.name: (params[p.name], p.align, p.line) for p in f.params if p.align}
     return ir
 
@@ -1115,17 +1201,7 @@ def generate(
                     f"    b.ne {label}"]  # fmt: skip
             stubs += [f"{label}:", f"    mov x2, {where}", f"    mov x1, #{align}", f"    mov x0, #{line}",
                       "    b cl_misaligned"]  # fmt: skip
-        last = None
-        for n in f.body:
-            if isinstance(n, IrLabel):
-                out.append(f"{n.name}:")
-                continue
-            assert isinstance(n, IrInstr)
-            if number is not None and n.line != last:
-                out.append(f"    .loc {number} {n.line}")
-                last = n.line
-            comment = f"  // {n.line}: {n.origin}" if n.origin else ""
-            out.append(f"    {n.source:<44}{comment}".rstrip())
+        out += _text(f.body, number)
         out += stubs
         out.append(f"    .size {f.name}, .-{f.name}")
     for f in program.functions:  # jump tables: offsets from the table, 32 bits each

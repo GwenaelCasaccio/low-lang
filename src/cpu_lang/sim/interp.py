@@ -22,7 +22,7 @@ from dataclasses import dataclass, field
 from cpu_lang import isa
 from cpu_lang.exprs import ELEM_SIZE, global_alignment
 from cpu_lang.ir import ImmOp, IrFunction, IrInstr, IrLoop, LabelOp, MemOp, Program, RegOp
-from cpu_lang.registers import RegClass, reg_info
+from cpu_lang.registers import RegClass, any_reg_info
 from cpu_lang.sim.code import CodeError, is_indirect_call, loop_code
 from cpu_lang.sim.vector import VectorUnit, f32, fcmp_condition
 from cpu_lang.syntax import BranchProfile, Distribution
@@ -274,6 +274,35 @@ class _Machine:
             b = 0
         ua, ub = a & MASK, b & MASK
         return bool(_CONDITIONS[cc](ua, ub, _signed(ua), _signed(ub)))
+
+    def set_float(self, reg: str, value: float) -> None:
+        """A float parameter given by @data: in the first lane of its register."""
+        self.vec.regs[reg] = (value,)
+
+    # --- what the execution loop asks ------------------------------------------
+    def accesses_of(self, instr: IrInstr) -> list[tuple[int, int, bool]]:
+        """(address, size, is a store) of the memory operands of instr, before it runs."""
+        out: list[tuple[int, int, bool]] = []
+        m = instr.mnemonic
+        for pos, op in enumerate(instr.operands):
+            if isinstance(op, MemOp) and m != "lea":
+                sem = isa.semantics(m)
+                addr, size = self.address(op), _access_size(instr, op)
+                is_store = pos == 0 and sem.dest_written
+                if not is_store or sem.dest_read:  # read-modify-write: load first
+                    out.append((addr, size, False))
+                if is_store:
+                    out.append((addr, size, True))
+        return out
+
+    def call(self) -> list[tuple[int, int, bool]]:
+        """A call: the return address pushed (the accesses it makes)."""
+        return [(self.push(None), 8, True)]
+
+    def ret(self) -> list[tuple[int, int, bool]]:
+        rsp = self.regs["rsp"]
+        self.pop()
+        return [(rsp, 8, False)]
 
     # --- execution ----------------------------------------------------------
     def execute(self, instr: IrInstr) -> None:
@@ -595,7 +624,7 @@ def setup(fn: IrFunction, data: dict[str, int]) -> tuple[dict[str, int], list[Bu
     for name, reg in fn.params.items():
         if name in fn.stack_args:
             continue
-        info = reg_info(reg)
+        info = any_reg_info(reg)
         assert info is not None
         if name in data:
             regs[info.canonical] = data[name] & MASK
@@ -608,7 +637,7 @@ def setup(fn: IrFunction, data: dict[str, int]) -> tuple[dict[str, int], list[Bu
             buffers.append(Buffer(name, base, fn.contents.get(name), length, elem=fn.elems.get(name, 8)))
             regs[info.canonical] = base
     for name, abi in fn.entry_regs.items():  # copied out of its ABI register at the entry (mov r13, rdi)
-        info, abi_info = reg_info(fn.params.get(name, "")), reg_info(abi)
+        info, abi_info = any_reg_info(fn.params.get(name, "")), any_reg_info(abi)
         if info is not None and abi_info is not None and info.canonical in regs:
             regs[abi_info.canonical] = regs[info.canonical]
     for g in fn.globals.values():  # .rodata / .data / .bss: one block, after the code
@@ -641,11 +670,16 @@ def _start(fn: IrFunction, loop: IrLoop, data: dict[str, int], program: Program 
     earlier loops included (an inner loop: its first entry, in the first outer iteration; a tail
     loop: after the main loop, with the index it left)."""
     regs, buffers = setup(fn, data)
-    machine = _Machine(buffers)
+    if fn.target == "aarch64":
+        from cpu_lang.sim.interp_a64 import A64Machine  # noqa: PLC0415 - it builds on _Machine
+
+        machine: _Machine = A64Machine(buffers)
+    else:
+        machine = _Machine(buffers)
     machine.place_functions([f.name for f in program.functions] if program is not None else [fn.name])
     for reg, value in regs.items():
-        if reg.startswith("zmm"):  # a float parameter, @data(x = 100): 100.0 in its first lane
-            machine.vec.regs[reg] = (float(value),)
+        if reg.startswith(("zmm", "v")):  # a float parameter, @data(x = 100): 100.0 (zmm0, v0)
+            machine.set_float(reg, float(value))
         else:
             machine.regs[reg] = value
     for name, offset in fn.stack_args.items():  # System V: 7th integer argument and beyond
@@ -663,10 +697,10 @@ def _start(fn: IrFunction, loop: IrLoop, data: dict[str, int], program: Program 
         if instr.table is not None:  # a match: the entry its index register selects
             pc = labels[machine.table_target(instr)]
             continue
-        if m in isa.JCC or m == "jmp":
+        if m in isa.BRANCHES or m in isa.JUMPS:
             label = instr.operands[0]
             assert isinstance(label, LabelOp)
-            taken = True if m == "jmp" else machine.cond(m)
+            taken = True if m in isa.JUMPS else machine.cond(m)
             if taken is None:
                 raise InterpError(f"avant la boucle: condition inconnue pour « {instr.source} »")
             if taken and label.label not in labels:
@@ -675,7 +709,7 @@ def _start(fn: IrFunction, loop: IrLoop, data: dict[str, int], program: Program 
             continue
         if m == "ret":
             raise InterpError("avec ces données (@data), la fonction se termine sans entrer dans cette boucle")
-        if m == "call":
+        if m in isa.CALLS:
             raise InterpError(f"avant la boucle: « {instr.source} » (appel) n'est pas suivi")
         machine.execute(instr)
         pc += 1
@@ -770,17 +804,10 @@ def execute(
         m = instr.mnemonic
         path.append(pc)
         if accesses:
-            for pos, op in enumerate(instr.operands):
-                if isinstance(op, MemOp) and m != "lea":
-                    sem = isa.semantics(m)
-                    addr, size = machine.address(op), _access_size(instr, op)
-                    is_store = pos == 0 and sem.dest_written
-                    if not is_store or sem.dest_read:  # read-modify-write: load first
-                        record(pc, addr, size, False)
-                    if is_store:
-                        record(pc, addr, size, True)
+            for addr, size, store in machine.accesses_of(instr):
+                record(pc, addr, size, store)
         nxt: int | None = pc + 1
-        if m in isa.JCC:
+        if m in isa.BRANCHES:
             if free_running and instr.loop_test:
                 taken = False  # @threaded: a copy of the loop test, which stays in the loop
             else:
@@ -811,9 +838,9 @@ def execute(
                 if it >= max_iterations:
                     out.truncated = True
                     break
-        elif m == "jmp":
+        elif m in isa.JUMPS:
             nxt = labels.get(_label(instr))
-        elif m == "call":
+        elif m in isa.CALLS:
             if len(returns) >= MAX_CALL_DEPTH:
                 raise InterpError(f"récursion de plus de {MAX_CALL_DEPTH} appels: condition d'arrêt jamais vraie ?")
             if is_indirect_call(instr):  # call rax: the target, an event for the indirect predictor
@@ -826,16 +853,16 @@ def execute(
                 out.targets[len(out.branches) - 1] = code.indirect.index(callee)
             else:
                 callee = _label(instr)
-            rsp = machine.push(None)
-            record(pc, rsp, 8, True)
+            for addr, size, store in machine.call():
+                record(pc, addr, size, store)
             returns.append(pc + 1)
             nxt = labels[callee]
         elif m == "ret":
             if not returns:
                 nxt = None  # return from the function: the loop ends
             else:
-                record(pc, machine.regs["rsp"], 8, False)
-                machine.pop()
+                for addr, size, store in machine.ret():
+                    record(pc, addr, size, store)
                 nxt = returns.pop()
         elif m == "push":
             machine.execute(instr)
@@ -926,7 +953,7 @@ _PROBE = 4
 
 def affine_plan(fn: IrFunction, loop: IrLoop, data: dict[str, int], max_iterations: int) -> AffinePlan | None:
     """Probe a few iterations; None if the loop is not affine (the generic `execute` must be used)."""
-    if loop.has_branches:
+    if loop.has_branches or fn.target != "x86_64":
         return None
     probe = execute(fn, loop, data, _PROBE + 1)
     if probe.iterations <= _PROBE:

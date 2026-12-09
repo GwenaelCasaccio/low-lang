@@ -7,7 +7,7 @@ from dataclasses import dataclass, field
 from enum import StrEnum
 
 from cpu_lang import isa
-from cpu_lang.registers import RegInfo, reg_info
+from cpu_lang.registers import RegInfo, any_reg_info
 from cpu_lang.syntax import BranchProfile, Distribution, Expect, Global
 
 # @expect metrics. Numeric ones are compared to a number; `bottleneck` to the name of a bound.
@@ -37,7 +37,7 @@ class RegOp:
 
     @functools.cached_property
     def info(self) -> RegInfo:  # cached: the interpreter reads it for every executed instruction
-        info = reg_info(self.name)
+        info = any_reg_info(self.name)
         assert info is not None, self.name
         return info
 
@@ -168,7 +168,7 @@ class IrLoop:
         return out
 
     def is_back_edge(self, instr: IrInstr) -> bool:
-        return instr.mnemonic in isa.JCC and _target(instr) == self.label
+        return instr.mnemonic in isa.BRANCHES and _target(instr) == self.label
 
     @property
     def has_branches(self) -> bool:
@@ -236,6 +236,7 @@ class IrFunction:
     tables: list[JumpTable] = field(default_factory=list)  # jump tables of the match statements (.rodata)
     elems: dict[str, int] = field(default_factory=dict)  # pointer parameter -> element size (sim: byte loads)
     pointees: dict[str, str] = field(default_factory=dict)  # pointer parameter -> pointed type (bench: f32 buffers)
+    target: str = "x86_64"  # the instruction set of its code
 
     def loops(self) -> list[IrLoop]:
         found: list[IrLoop] = []

@@ -9,7 +9,7 @@ from pathlib import Path
 import pytest
 
 from cpu_lang import codegen, fuzz, parser, sema, testing
-from cpu_lang.target import AARCH64, TargetError, select
+from cpu_lang.target import AARCH64, X86_64, TargetError, select
 
 needs_qemu = pytest.mark.skipif(
     shutil.which(AARCH64.cc) is None or shutil.which(AARCH64.runner[0]) is None,
@@ -155,6 +155,17 @@ fn first(a: ptr<f32> align 16, n: u64) -> f32 {
     return a[n]
 }
 
+fn ids(p: ptr<P>, n: u64) -> u64 {
+    var s: u64 = 0
+    var i: u64 = 0
+    while (i < n) {
+        s += u64(p[0].id)
+        p += 1                               // 12 octets plus loin
+        i += 1
+    }
+    return s
+}
+
 test "portable" {
     assert(wrap8(200, 100) == 44)
     assert(neg32(-5) == -15)
@@ -165,8 +176,10 @@ test "portable" {
     ps[0].y = 4.0
     ps[1].x = 1.0
     ps[1].y = 2.0
+    ps[0].id = 4
     ps[1].id = 9
     assert(norm(ps, 2) == 30.0)
+    assert(ids(ps, 2) == 13)
     var v: [i32; 4]
     v[0] = -4
     v[1] = 10
@@ -230,3 +243,36 @@ def test_a_uarch_line_leaves_the_instruction_set_open() -> None:
 def test_a_register_variable_is_x86() -> None:
     _, diags = sema.analyze(parser.parse("fn f(p: rdi) -> u64 {\n    return p\n}\n"), target=AARCH64)
     assert any("nomme un registre x86" in d.message for d in diags)
+
+
+def _loops(nodes: list) -> list:  # type: ignore[type-arg]
+    from cpu_lang.ir import IrLoop
+
+    out = []
+    for n in nodes:
+        if isinstance(n, IrLoop):
+            out += [n, *_loops(n.body)]
+    return out
+
+
+@pytest.mark.parametrize("example", ["cores.cl", "data.cl", "structs.cl", "types.cl", "vm.cl"])
+def test_the_interpreter_follows_both_targets_alike(example: str) -> None:
+    """The simulator's interpreter on the aarch64 code: per loop, the same iterations, the same
+    memory accesses (count) and the same branch outcomes as on the x86 code."""
+    from cpu_lang.sim.interp import execute
+
+    path = Path(__file__).parent.parent / "examples" / example
+    module = parser.parse(path.read_text(), base=path.parent)
+    runs = []
+    for target in (X86_64, AARCH64):
+        program, _ = sema.analyze(parser.parse(path.read_text(), base=path.parent), target=target)
+        runs.append({
+            (fn.name, k): (r.iterations, len(r.accesses), [b[2] for b in r.branches])
+            for fn in program.functions
+            for k, loop in enumerate(_loops(fn.body))
+            if fn.data or fn.contents
+            for r in [execute(fn, loop, dict(fn.data), 64)]
+        })  # fmt: skip
+    assert module.functions
+    assert runs[0] == runs[1]
+    assert runs[0]

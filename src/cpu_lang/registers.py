@@ -65,7 +65,34 @@ REGISTERS = _build()
 
 
 def reg_info(name: str) -> RegInfo | None:
+    """An x86-64 register (what a program may name: `var i: rax`)."""
     return REGISTERS.get(name) or REGISTERS.get(name.lower())
+
+
+def _build_a64() -> dict[str, RegInfo]:
+    """aarch64: x0-x30 (w0-w30 their low half: a write clears the upper one), the zero
+    register, the stack pointer (`xsp` here: `sp` is an x86 name), v0-v31 (q, d, s views: a
+    scalar write clears the rest of the register)."""
+    regs: dict[str, RegInfo] = {}
+    for k in range(31):
+        regs[f"x{k}"] = RegInfo(f"x{k}", f"x{k}", RegClass.GPR, 64, False)
+        regs[f"w{k}"] = RegInfo(f"w{k}", f"x{k}", RegClass.GPR, 32, False)
+    regs["xzr"] = RegInfo("xzr", "xzr", RegClass.GPR, 64, False)
+    regs["wzr"] = RegInfo("wzr", "xzr", RegClass.GPR, 32, False)
+    regs["xsp"] = RegInfo("xsp", "xsp", RegClass.GPR, 64, False)
+    for k in range(32):
+        for view, bits in (("v", 128), ("q", 128), ("d", 64), ("s", 32)):
+            regs[f"{view}{k}"] = RegInfo(f"{view}{k}", f"v{k}", RegClass.VEC, bits, False)
+    return regs
+
+
+A64_REGISTERS = _build_a64()
+ZERO_REGISTER = "xzr"  # reads 0, writes are dropped: no dependency through it
+
+
+def any_reg_info(name: str) -> RegInfo | None:
+    """A register of the generated code, whatever the target (the IR, the simulator)."""
+    return reg_info(name) or A64_REGISTERS.get(name)
 
 
 def needs_avx512(info: RegInfo) -> bool:

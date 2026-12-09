@@ -397,7 +397,7 @@ def analyze_loop(
                 b = position[i]
                 if not out or out[-1] != b or len(body[b].instrs) == 1:
                     out.append(b)
-                if instrs[i].mnemonic in isa.JCC or instrs[i].table is not None:  # a match: indirect
+                if instrs[i].mnemonic in isa.BRANCHES or instrs[i].table is not None:  # a match: indirect
                     jumps.append(len(out) - 1)
             return tuple(out), jumps
 
