@@ -141,6 +141,23 @@ class _ToSyntax(Transformer[Token, s.Module]):
     def ret_type(self, meta: Meta, ch: list[str]) -> _RetType:
         return _RetType(ch[0])
 
+    def ret_tuple(self, meta: Meta, ch: list[str]) -> _RetType:
+        return _RetType(f"({', '.join(str(k) for k in ch)})")
+
+    def return_tuple(self, meta: Meta, ch: list[Any]) -> s.Return:
+        return s.Return(s.Values(tuple(ch)), meta.line)
+
+    def multi_assign(self, meta: Meta, ch: list[Any]) -> s.Assign:
+        *names, value = ch
+        return s.Assign(s.Values(tuple(s.Name(str(n)) for n in names)), "", value, meta.line)
+
+    def var_tuple(self, meta: Meta, ch: list[Any]) -> list[s.Stmt]:
+        """var (q: u64, r: u64) = f(x): the declarations, then q, r = f(x)."""
+        *pairs, value = ch
+        names = [str(n) for n in pairs[0::2]]
+        decls: list[s.Stmt] = [s.VarDecl(n, str(k), meta.line) for n, k in zip(names, pairs[1::2], strict=True)]
+        return [*decls, s.Assign(s.Values(tuple(s.Name(n) for n in names)), "", value, meta.line)]
+
     def call_stmt(self, meta: Meta, ch: list[Any]) -> s.CallStmt:
         call = self.call(meta, ch)
         if not isinstance(call, s.FnCall):
@@ -339,8 +356,8 @@ class _ToSyntax(Transformer[Token, s.Module]):
             _int(align) if align is not None else None,
         )  # fmt: skip
 
-    def block(self, meta: Meta, ch: list[s.Stmt]) -> tuple[s.Stmt, ...]:
-        return tuple(ch)
+    def block(self, meta: Meta, ch: list[s.Stmt | list[s.Stmt]]) -> tuple[s.Stmt, ...]:
+        return tuple(x for c in ch for x in (c if isinstance(c, list) else [c]))
 
     def var_decl(self, meta: Meta, ch: list[Any]) -> s.VarDecl:
         name, kind, pin, init = ch

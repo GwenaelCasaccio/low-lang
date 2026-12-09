@@ -252,7 +252,7 @@ def _names(e: s.Expr | s.Operand | None) -> Iterator[str]:
             yield from _names(value)
         case s.Call(_, arg) | s.Convert(_, arg):
             yield from _names(arg)
-        case s.FnCall(_, args):
+        case s.FnCall(_, args) | s.Values(args):
             for a in args:
                 yield from _names(a)
 
@@ -400,6 +400,80 @@ def _variadic_params(low: Lowerer, call: s.FnCall, fixed: int, line: int) -> tup
             raise low.fail(f"{call.fn}: '{a}' ({t.name}) : un vecteur ne passe pas par '...'")
         out.append(s.Param(f"...{k}", t.name, line))
     return tuple(out)
+
+
+def ret_kinds(ret: str | None) -> list[str] | None:
+    """`-> (u64, f64)`: ["u64", "f64"]; None for one result or none."""
+    if ret is None or not ret.startswith("("):
+        return None
+    return [k.strip() for k in ret[1:-1].split(",")]
+
+
+def result_registers(types: list[Type]) -> list[str] | str:
+    """Where several results travel, as System V returns a small struct: the integers in rax
+    then rdx, the floats in xmm0 then xmm1. A message when they do not fit there."""
+    gpr, vec = ["rax", "rdx"], ["xmm0", "xmm1"]
+    out: list[str] = []
+    for t in types:
+        if t.cls is RegClass.VEC and not t.scalar:
+            return f"{t.name} : un vecteur est un résultat seul (-> {t.name}), pas dans une liste"
+        free = gpr if t.cls is RegClass.GPR else vec
+        if not free:
+            n = sum(1 for x in types if x.cls is t.cls)
+            what, regs = ("entiers", "rax et rdx") if t.cls is RegClass.GPR else ("flottants", "xmm0 et xmm1")
+            return (
+                f"{n} résultats {what} : {regs} n'en portent que 2. Au-delà, le System V les renvoie en "
+                "mémoire (pointeur caché, copie) : passe un ptr<Struct> où la fonction écrit"
+            )
+        out.append(free.pop(0))
+    return out
+
+
+def _parallel_moves(low: Lowerer, moves: list[tuple[s.Name | s.Mem, str, Type]]) -> None:
+    """dest <- register, all at once: a destination that is the source of another move waits
+    for it; a swap (q in rdx, r in rax) is an xchg, or goes through a temporary for floats."""
+
+    def mov(dest: s.Name | s.Mem, src: str, t: Type) -> None:
+        low.type = t
+        if isinstance(dest, s.Mem):
+            low.emit("mov" if t.cls is RegClass.GPR else low.mov_mem, low.operand(dest), RegOp(src))
+        else:
+            low.emit("mov" if t.cls is RegClass.GPR else low.mov_reg, low.reg(dest), RegOp(src))
+
+    def canon(r: str) -> str:
+        return reg_info(r).canonical  # type: ignore[union-attr]
+
+    def home(dest: s.Name, t: Type) -> RegOp:
+        low.type = t
+        return low.reg(dest)
+
+    pending: list[tuple[s.Name, str, Type]] = []
+    for dest, src, t in moves:
+        if isinstance(dest, s.Mem):
+            mov(dest, src, t)  # memory: no register to wait for
+            continue
+        if home(dest, t).info.canonical != canon(src):
+            pending.append((dest, src, t))
+    while pending:
+        sources = [canon(src) for _, src, _ in pending]
+        ready = next((k for k, (d, _, u) in enumerate(pending) if home(d, u).info.canonical not in sources), None)
+        if ready is not None:
+            mov(*pending.pop(ready))
+            continue
+        dest, src, t = pending.pop(0)  # a swap
+        held = home(dest, t)
+        if t.cls is RegClass.GPR:
+            low.emit(
+                "xchg", RegOp(sized(held.info.canonical, RegClass.GPR, 64)), RegOp(sized(canon(src), RegClass.GPR, 64))
+            )
+            moved = src  # what was in dest is now in src
+        else:
+            tmp = low.temp()
+            low.emit(low.mov_reg, tmp, held)
+            mov(dest, src, t)
+            moved = tmp.info.name
+        pending = [(d, moved if canon(x) == held.info.canonical else x, u) for d, x, u in pending]
+        pending = [(d, x, u) for d, x, u in pending if home(d, u).info.canonical != canon(x)]  # now in place
 
 
 def return_register(t: Type) -> str:
@@ -689,13 +763,18 @@ def _return_hints(f: s.Function) -> dict[str, dict[RegClass, str]]:
     """Variables that receive the result of a call, or are returned: in the return register
     (rax / xmm0) they need no copy."""
     names: set[str] = set()
+    pairs: dict[str, dict[RegClass, str]] = {}
     for st in walk(f.body):
         match st:
             case s.VarDecl(name=n, init=s.FnCall()) | s.Assign(target=s.Name(n), op="", value=s.FnCall()):
                 names.add(n)
             case s.Return(value=s.Name(n)):
                 names.add(n)
-    return {n: {RegClass.GPR: "rax", RegClass.VEC: "zmm0"} for n in names}
+            case s.Assign(target=s.Values(items), value=s.FnCall()) | s.Return(value=s.Values(items)):
+                for k, item in enumerate(items[:2]):  # rax, rdx / xmm0, xmm1 (by position: a guess)
+                    if isinstance(item, s.Name):
+                        pairs[item.ident] = {RegClass.GPR: ("rax", "rdx")[k], RegClass.VEC: f"zmm{k}"}
+    return {n: {RegClass.GPR: "rax", RegClass.VEC: "zmm0"} for n in names} | pairs
 
 
 def _copies(f: s.Function) -> dict[str, str]:
@@ -2221,7 +2300,7 @@ class Lowerer:
         return s.Assign(stmt.target, stmt.op, s.Imm(stmt.value.value * ELEM_SIZE[elem]), stmt.line)
 
     def store(self, stmt: s.Assign, value: s.Expr) -> None:
-        assert not isinstance(stmt.target, (s.Index, s.Masked))  # replaced by its memory operand in assign()
+        assert not isinstance(stmt.target, (s.Index, s.Masked, s.Values))  # replaced in assign(); Values: sema
         mem = self.operand(stmt.target)
         assert isinstance(mem, MemOp)
         if self.type.cls is RegClass.VEC:
@@ -2349,7 +2428,9 @@ def _load_register_args(low: Lowerer, args: list[tuple[s.Expr, Type, str]], load
     assert not deferred
 
 
-def lower_call(fn: _Fn, call: s.FnCall, line: int, origin: str, target: s.Name | None = None) -> list[IrInstr]:
+def lower_call(
+    fn: _Fn, call: s.FnCall, line: int, origin: str, target: s.Name | s.Values | None = None
+) -> list[IrInstr]:
     """`target = f(args)` or `f(args)`: arguments in the System V places (integers beyond the 6th
     at the bottom of the frame, [rsp], [rsp + 8]...), call, result from rax / xmm0."""
     low = _lowerer(fn, line, origin)
@@ -2401,7 +2482,10 @@ def lower_call(fn: _Fn, call: s.FnCall, line: int, origin: str, target: s.Name |
                 low.emit("mov", RegOp("eax"), ImmOp(vectors))
             else:
                 low.emit("xor", RegOp("eax"), RegOp("eax"))
-        label = LabelOp(call.fn, callee.extern, noreturn=callee.ret == NORETURN)
+        results = results_of(callee.ret)
+        label = LabelOp(
+            call.fn, callee.extern, noreturn=callee.ret == NORETURN, results=tuple(results) if results else ()
+        )
         ir = IrInstr("call", (label,), line, f"call {call.fn}", origin=origin)
         fn.track(ir)
         low.out.append(ir)
@@ -2411,6 +2495,12 @@ def lower_call(fn: _Fn, call: s.FnCall, line: int, origin: str, target: s.Name |
         for r in loaded:
             fn.live_temps.discard(r)
         low.release_index_temps()
+    if isinstance(target, s.Values):
+        _receive(low, call, callee, target)
+        return low.out
+    if target is not None and ret_kinds(callee.ret) is not None:
+        fn.error(line, f"{call.fn} renvoie {callee.ret} : reçois-les tous, `a, b = {call}`")
+        return low.out
     if target is not None:
         result = type_of(callee.ret) if callee.ret is not None else None
         if callee.ret == NORETURN:
@@ -2433,10 +2523,113 @@ def lower_call(fn: _Fn, call: s.FnCall, line: int, origin: str, target: s.Name |
     return low.out
 
 
+def results_of(ret: str | None) -> list[str] | None:
+    """The registers of the results of `-> (u64, f64)`; None for one result, or a bad list."""
+    kinds = ret_kinds(ret)
+    if kinds is None:
+        return None
+    types = [type_of(k) for k in kinds]
+    if any(x is None for x in types):
+        return None
+    regs = result_registers(types)  # type: ignore[arg-type]
+    return regs if isinstance(regs, list) else None
+
+
+def _receive(low: Lowerer, call: s.FnCall, callee: s.Function, target: s.Values) -> None:
+    """`q, r = f(x)`: the results, from rax / rdx / xmm0 / xmm1 into the variables."""
+    fn = low.fn
+    kinds = ret_kinds(callee.ret)
+    if kinds is None:
+        what = callee.ret or "rien"
+        fn.error(low.line, f"{call.fn} renvoie {what} : un seul résultat, `x = {call}`")
+        return
+    if len(kinds) != len(target.items):
+        fn.error(low.line, f"{call.fn} renvoie {len(kinds)} valeurs ({callee.ret}), {len(target.items)} reçue(s)")
+        return
+    regs = results_of(callee.ret)
+    if regs is None:
+        return  # reported with the callee
+    moves: list[tuple[s.Name | s.Mem, str, Type]] = []
+    try:
+        for item, kind, reg in zip(target.items, kinds, regs, strict=True):
+            t = type_of(kind)
+            assert t is not None and isinstance(item, s.Name)
+            if fn.types.get(item.ident) != t:
+                have = fn.types.get(item.ident)
+                raise low.fail(f"'{item}' est {have.name if have else 'inconnu'}, {call.fn} renvoie là un {kind}")
+            low.type = t
+            low.check(item)
+            moves.append((fn.unspill(item), reg, t))  # rax / rdx, xmm0 / xmm1: full width
+        low.origin = (
+            f"{low.origin}  [résultats : "
+            + ", ".join(f"{item} <- {reg}" for item, reg in zip(target.items, regs, strict=True))
+            + "]"
+        )
+        _parallel_moves(low, moves)
+    except _LoweringError:
+        pass
+
+
+def _return_values(low: Lowerer, values: s.Values) -> None:
+    """`return (q, r)`: each value into its result register, all at once (a value that is not
+    a variable is computed aside first: the result registers may still hold the others)."""
+    fn = low.fn
+    types = fn.rets or []
+    if len(values.items) != len(types):
+        raise low.fail(f"{low.origin} : {len(values.items)} valeur(s), la fonction en renvoie {len(types)}")
+    regs = result_registers(types)
+    assert isinstance(regs, list)  # checked with the signature
+    sized_regs = regs  # rax / rdx, xmm0 / xmm1
+    busy = {reg_info(r).canonical for r in sized_regs} - fn.live_temps  # type: ignore[union-attr]
+    fn.live_temps |= busy  # the temporaries keep away from the result registers
+    temps: list[RegOp] = []
+    moves: list[tuple[s.Name | s.Mem, str, Type]] = []
+    try:
+        for item, t, reg in zip(values.items, types, sized_regs, strict=True):
+            if isinstance(item, s.FnCall):
+                raise low.fail(f"'{item}' dans return (...) : mets d'abord le résultat dans une variable")
+            low.type = t
+            low.check(item)
+            value = fn.unspill(low.indexed(item))
+            if isinstance(value, s.Name) and value.ident in fn.types:
+                src = low.reg(value)
+            else:
+                src = low.temp()
+                temps.append(src)
+                _load(low, value, t, src)
+            low.release_index_temps()
+            moves.append((s.Name(reg), src.info.name, t))
+        low.origin = f"{low.origin}  [résultats dans {', '.join(regs)}]"
+        fn.live_temps -= busy
+        _parallel_moves(low, moves)  # the destinations: registers named directly
+    finally:
+        fn.live_temps -= busy
+        for tmp in temps:
+            low.release(tmp)
+
+
 def lower_return(fn: _Fn, stmt: s.Return) -> list[IrInstr]:
     """`return e`: e in rax / xmm0, then ret (the epilogue is added before every ret)."""
     low = _lowerer(fn, stmt.line, str(stmt))
     result = fn.ret
+    if isinstance(stmt.value, s.Values) or fn.rets is not None:
+        if not isinstance(stmt.value, s.Values):
+            what = "rien" if stmt.value is None else f"une seule valeur ({stmt.value})"
+            fn.error(stmt.line, f"return {what} : la fonction renvoie {len(fn.rets or [])} valeurs, return (a, b)")
+            return []
+        if fn.rets is None:
+            fn.error(stmt.line, "return (a, b) : la fonction doit le déclarer, `-> (u64, u64)`")
+            return []
+        try:
+            _return_values(low, stmt.value)
+        except _LoweringError:
+            return []
+        finally:
+            low.release_index_temps()
+        ir = IrInstr("ret", (), stmt.line, "ret", origin=str(stmt))
+        fn.track(ir)
+        low.out.append(ir)
+        return low.out
     if stmt.value is None:
         if result is not None:
             fn.error(stmt.line, f"return sans valeur dans une fonction qui renvoie {result.name}")

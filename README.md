@@ -995,6 +995,15 @@ visible dans l'assembleur et le rapport (`examples/functions.cl`) :
   (`vmulss xmm0, xmm0, xmm0`) ; une fonction sans `-> type` reçoit un `ret` implicite ;
 - **coût** : `norm2` (un appel à `sq` par élément) coûte 3 c/itér. sur Golden Cove : `call`,
   `ret` et le retour de boucle sont 3 sauts pris, le front-end en suit un par cycle.
+- **plusieurs résultats** : `fn divmod(a: u64, b: u64) -> (u64, u64)` renvoie `return (q, r)`
+  comme le System V renvoie une petite struct : les entiers dans rax puis rdx, les flottants dans
+  xmm0 puis xmm1 (`-> (f64, f64, u64)` : xmm0, xmm1, rax). L'appelant les reçoit avec
+  `var (q: u64, r: u64) = divmod(a, b)` ou `q, r = divmod(a, b)`. Aucun passage par la mémoire :
+  au-delà de deux résultats par classe, c'est une erreur qui le dit (le System V les renverrait
+  par un pointeur caché, donc une copie). Les copies se font toutes ensemble, et un croisement
+  (`q` dans rdx, `r` dans rax) coûte un seul `xchg`. L'assembleur annonce où vont les résultats :
+  `# 4: return (q, r)  [résultats dans rax, rdx]` et
+  `# 18: q, r = divmod(a, b)  [résultats : q <- rax, r <- rdx]`.
 
 ### Front-end
 
@@ -1252,6 +1261,7 @@ src/cpu_lang/
 - [x] Plusieurs cœurs sur une même boucle (`@data(threads = N, x.stride = k)`) : cohérence, faux partage
 - [ ] Coût du faux partage sur les stores (store buffer, fusion) : à modéliser et calibrer
 - [x] Allocation appel par appel ; arguments en copie parallèle ; résultat dans rax / xmm0
+- [x] Plusieurs résultats (`-> (u64, u64)` dans rax:rdx, xmm0:xmm1), reçus en copie parallèle
 - [x] Modules (`import`)
 - [x] Bibliothèque standard : std.reduce, std.vec (avec contrats P/E), std.mem, std.io (libc)
 - [x] Blocs de test (`test "nom" { assert(...) }`), exécutés sur la machine par `cpu-lang test`

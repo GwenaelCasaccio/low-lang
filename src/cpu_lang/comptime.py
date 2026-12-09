@@ -284,6 +284,8 @@ def _expr(e: s.Expr, env: Env, line: int) -> s.Expr:
         return s.Convert(e.kind, _expr(e.arg, env, line))
     if isinstance(e, s.FnCall):
         return s.FnCall(e.fn, tuple(_expr(a, env, line) for a in e.args))
+    if isinstance(e, s.Values):
+        return s.Values(tuple(_expr(a, env, line) for a in e.items))
     if isinstance(e, s.BinOp):
         lhs, rhs = _expr(e.lhs, env, line), _expr(e.rhs, env, line)
         # >>, / and % of a negative constant depend on the type (shr or sar, div or idiv), not
@@ -368,7 +370,7 @@ def _block(
                 new_target = _expr(target, env, line)
                 if isinstance(new_target, s.Imm):
                     raise ComptimeError(f"on ne peut pas affecter la constante comptime '{target}'", line)
-                assert isinstance(new_target, (s.Name, s.Mem, s.Index, s.Masked))
+                assert isinstance(new_target, (s.Name, s.Mem, s.Index, s.Masked, s.Values))
                 out.append(s.Assign(new_target, op, _expr(value, env, line), line))
             case s.Label(name, line):
                 out.append(s.Label(_name(name, env, line), line))

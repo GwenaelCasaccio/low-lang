@@ -174,14 +174,25 @@ class Masked:
         return f"{self.value}[masque {self.mask}]"
 
 
-type Expr = Operand | BinOp | Index | Call | FnCall | Convert | AddrOf | FloatLit | StrLit | Masked
+@dataclass(frozen=True)
+class Values:
+    """`(q, r)`: several results, returned together (`return (q, r)`: rax, rdx / xmm0, xmm1) or
+    received together (`q, r = divmod(a, b)`)."""
+
+    items: tuple[Expr, ...]
+
+    def __str__(self) -> str:
+        return f"({', '.join(str(x) for x in self.items)})"
+
+
+type Expr = Operand | BinOp | Index | Call | FnCall | Convert | AddrOf | FloatLit | StrLit | Masked | Values
 
 
 @dataclass(frozen=True)
 class Assign:
     """`target = value` or `target op= value` (op is "" for a plain assignment)."""
 
-    target: Name | Mem | Index | Masked
+    target: Name | Mem | Index | Masked | Values
     op: str
     value: Expr
     line: int
@@ -189,6 +200,8 @@ class Assign:
     def __str__(self) -> str:
         if self.op in FUNCTIONS:
             return f"{self.target} = {self.op}({self.target}, {self.value})"
+        if isinstance(self.target, Values):  # q, r = divmod(a, b)
+            return f"{', '.join(str(x) for x in self.target.items)} = {self.value}"
         if self.op == "copy":  # @copy: a whole struct
             return f"@copy {self.target} = {self.value}"
         return f"{self.target} {self.op}= {self.value}"

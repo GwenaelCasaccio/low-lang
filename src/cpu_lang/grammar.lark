@@ -35,6 +35,7 @@ target_decl: "target" NAME ("uarch" NAME)? _NL
 
 function: data_attr? "fn" NAME "(" [param ("," param)*] ")" ret_type? block _NL
 ret_type: "->" kind                                   // fn f(x: f32) -> f32
+        | "->" "(" kind ("," kind)+ ")" -> ret_tuple  // fn divmod(a: u64, b: u64) -> (u64, u64): rax, rdx
 data_attr: "@data" "(" data_item ("," data_item)* ")" _NL
 data_item: NAME "=" INT                                -> data_value
          | NAME "=" NAME "(" [dist_arg ("," dist_arg)*] ")" -> data_dist
@@ -92,11 +93,14 @@ cfor_stmt: expect* "for" "(" simple ";" bcond ";" simple ")" block _NL
 
 call_stmt: NAME "(" [expr ("," expr)*] ")" _NL        // f(a, n): result ignored
 return_stmt: "return" [expr] _NL
+           | "return" "(" expr ("," expr)+ ")" _NL -> return_tuple   // return (q, r)
 
 var_decl: "var" NAME ":" kind ["in" NAME] ["=" value] _NL   // var i: rax | var s: f32x8 [in ymm0] [= 0]
 
 // Expressions: lowered to instructions by fixed rules, shown next to the source.
 assign: lvalue "=" value _NL          -> assign
+      | NAME ("," NAME)+ "=" value _NL -> multi_assign   // q, r = divmod(a, b)
+      | "var" "(" NAME ":" kind ("," NAME ":" kind)+ ")" "=" value _NL -> var_tuple  // var (q: u64, r: u64) = f(x)
       | lvalue AUGOP expr _NL         -> aug_assign
 ?lvalue: NAME -> name
        | mem

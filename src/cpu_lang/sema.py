@@ -82,6 +82,7 @@ class _Fn:
     pool: dict[tuple[str, int, float], s.Global] = field(default_factory=dict)  # float literals (.rodata)
     loop_stack: list[_LoopLabels] = field(default_factory=list)  # enclosing loops: break / continue
     ret: exprs.Type | None = None  # `-> type`: type of the result
+    rets: list[exprs.Type] | None = None  # `-> (u64, f64)`: types of the results
     aligned: alignment.Facts = field(default_factory=lambda: alignment.Facts({}, {}))  # vmovaps proofs
 
     def unspill[E: (s.Expr, s.Name | s.Mem, s.Operand)](self, e: E) -> E:
@@ -342,6 +343,8 @@ class _Fn:
             self.pushed.add(regs[0].info.canonical)
         if instr.mnemonic == "call":
             self.defined.update(("rax", "zmm0"))  # return value: integer or floating point
+            if isinstance(label := instr.operands[0], LabelOp):  # -> (u64, u64): rdx, xmm1 too
+                self.defined.update(reg_info(r).canonical for r in label.results)  # type: ignore[union-attr]
         if sem.dest_written and instr.operands and isinstance(instr.operands[0], RegOp):
             canonical = instr.operands[0].info.canonical
             self.defined.add(canonical)
@@ -427,8 +430,10 @@ def _focus(fn: _Fn, stmt: s.Stmt) -> None:
         case s.Return(value):
             names = set(exprs.names_of(value))
             fn.focus(iter(names))
-            if fn.ret is not None:  # the result register shows as itself, not as a dead variable
-                result = exprs.return_register(fn.ret)
+            results = [exprs.return_register(fn.ret)] if fn.ret is not None else []
+            if fn.rets is not None and isinstance(r := exprs.result_registers(fn.rets), list):
+                results = r
+            for result in results:  # the result register shows as itself, not as a dead variable
                 c = reg_info(result).canonical  # type: ignore[union-attr]
                 if fn.owner.get(c) not in names:
                     fn.owner[c] = result
@@ -448,8 +453,10 @@ def _lower_block(fn: _Fn, stmts: tuple[s.Stmt, ...]) -> list[IrNode]:
                     out.extend(exprs.lower_call(fn, init, line, str(stmt), s.Name(name)))
                 elif init is not None and (name in fn.names or name in fn.spills):  # spilled: stored
                     out.extend(exprs.lower_assign(fn, s.Assign(s.Name(name), "", init, line)))
+            case s.Assign(s.Values() as target, op, value, line) if op or not isinstance(value, s.FnCall):
+                fn.error(line, f"'{stmt}': plusieurs variables reçoivent les résultats d'un appel, `a, b = f(...)`")
             case s.Assign(target, op, s.FnCall() as call, line):
-                if op or not isinstance(target, s.Name):
+                if op or not isinstance(target, (s.Name, s.Values)):
                     fn.error(line, f"'{stmt}': un appel s'affecte à une variable (`x = f(...)`), sans opérateur")
                 else:
                     out.extend(exprs.lower_call(fn, call, line, str(stmt), target))
@@ -960,6 +967,7 @@ def analyze(module: s.Module, *, avx512: bool = False) -> tuple[Program, list[Di
                 clobbered |= written(call.fn)
                 continue
             regs = set(written(call.fn)) | calls.RETURN_REGS  # extern: every caller-saved register
+            regs |= {reg_info(r).canonical for r in exprs.results_of(callee.ret) or []}  # type: ignore[union-attr]
             for place in exprs.arg_locations(callee.params).values():
                 if isinstance(place, str):
                     regs.add(reg_info(place).canonical)  # type: ignore[union-attr]
@@ -979,6 +987,14 @@ def analyze(module: s.Module, *, avx512: bool = False) -> tuple[Program, list[Di
         fn = _Fn(f.name, avx512, diags, functions=names, alloc=alloc, signatures=signatures, pool=pool)
         if f.ret == exprs.NORETURN:
             fn.error(f.line, "-> noreturn : seulement pour un extern (abort, exit) ; ici, le ret serait atteint")
+        elif (kinds := exprs.ret_kinds(f.ret)) is not None:
+            types = [exprs.type_of(k) for k in kinds]
+            if any(t is None for t in types):
+                fn.error(f.line, f"type de retour inconnu dans '{f.ret}' ({exprs.TYPE_NAMES})")
+            elif isinstance(bad := exprs.result_registers(types), str):  # type: ignore[arg-type]
+                fn.error(f.line, f"-> {f.ret} : {bad}")
+            else:
+                fn.rets = types  # type: ignore[assignment]
         elif f.ret is not None:
             fn.ret = exprs.type_of(f.ret)
             if fn.ret is None:
@@ -996,8 +1012,8 @@ def analyze(module: s.Module, *, avx512: bool = False) -> tuple[Program, list[Di
                 fn.defined.add(info.canonical)
         body = _lower_block(fn, f.body)
         if not _ends(f.body):
-            if fn.ret is not None:
-                fn.error(f.line, f"{f.name} renvoie {fn.ret.name}: elle doit se terminer par return")
+            if fn.ret is not None or fn.rets is not None:
+                fn.error(f.line, f"{f.name} renvoie {f.ret}: elle doit se terminer par return")
             else:  # implicit ret at the end of a function without result
                 end = max((st.line for st in f.body if hasattr(st, "line")), default=f.line)
                 body.append(IrInstr("ret", (), end, "ret", origin="fin de la fonction: ret implicite"))

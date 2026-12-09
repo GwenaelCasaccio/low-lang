@@ -156,6 +156,9 @@ def check_calls(fn: IrFunction, writes: Callable[[str], set[str]]) -> list[Diagn
         destroyed = rw[k][1] & reach_in[k] & live_out[k]
         if instr.origin is not None:  # a typed call `x = f(...)`: rax / xmm0 read after it is the result
             destroyed -= RETURN_REGS
+            label = instr.operands[0]
+            if isinstance(label, LabelOp):  # -> (u64, u64): rdx / xmm1 too
+                destroyed -= {reg_info(r).canonical for r in label.results}  # type: ignore[union-attr]
         for reg in sorted(destroyed):
             who = f"'{owner[reg]}' ({reg})" if reg in owner else reg
             diags.append(
