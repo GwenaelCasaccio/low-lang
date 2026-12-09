@@ -224,8 +224,16 @@ class _Fn:
         kinds = {t.name for o in (c.lhs, c.rhs) if isinstance(o, s.Name) and (t := self.types.get(o.ident))}
         floats = kinds & {"f32", "f64"}
         if not floats:
-            if isinstance(lhs, s.Mem) and isinstance(rhs, s.Mem) and lhs != c.lhs:
-                self.error(c.line, f"({c}): deux opérandes en mémoire, x86 n'en compare qu'un")
+            if isinstance(lhs, s.Mem) and isinstance(rhs, s.Mem):  # x86 compares one memory operand
+                tmp = self.temp(RegClass.GPR, 64)
+                if tmp is None:
+                    self.error(c.line, f"({c}): deux opérandes en mémoire et plus de registre pour en charger un")
+                    return []
+                self.release(tmp)  # read by the cmp just below, free after
+                bits = {"byte": 8, "word": 16, "dword": 32}.get(lhs.size or "qword", 64)
+                reg = exprs.sized(reg_info(tmp).canonical, RegClass.GPR, bits)  # type: ignore[union-attr]
+                load = s.Instr("mov", (s.Name(reg), lhs), c.line)
+                return [load, s.Instr("cmp", (s.Name(reg), rhs), c.line)]
             return [s.Instr("cmp", (lhs, rhs), c.line)]
         # floats: vucomiss sets the flags as an unsigned cmp would, so jb/ja/je follow
         if len(kinds) > 1:
@@ -575,7 +583,8 @@ def _lower_if(fn: _Fn, stmt: s.If) -> list[IrNode]:
     then = _lower_block(fn, stmt.then)
     out += then
     if stmt.orelse:
-        last = next((n for n in reversed(then) if not isinstance(n, IrLabel)), None)
+        # a label at the end is reached by a jump (an inner if): the block falls through there
+        last = then[-1] if then else None
         if not (isinstance(last, IrInstr) and last.mnemonic in {"jmp", "ret"}):  # else: never falls through
             out.append(IrInstr("jmp", (LabelOp(end_label),), stmt.line, "jmp <fin du if>"))
         out.append(IrLabel(else_label))
@@ -839,6 +848,7 @@ def _with_entry_moves(
         else:
             continue
         moves.append(IrInstr(mov, (dest, src), line, f"{mov} {name}, {abi}", origin=why))
+    moves = list(_parallel([m for m in moves if isinstance(m, IrInstr)], line))
     for p in params:
         t = fn.types.get(p.name)
         reg = alloc.registers.get(p.name)
@@ -858,6 +868,42 @@ def _with_entry_moves(
         return body
     prologue = len(alloc.saved) + (1 if alloc.frame else 0)
     return [*body[:prologue], *moves, *body[prologue:]]
+
+
+def _canon(op: IrOperand) -> str | None:
+    return info.canonical if isinstance(op, RegOp) and (info := reg_info(op.name)) is not None else None
+
+
+def _parallel(moves: list[IrInstr], line: int) -> list[IrInstr]:
+    """The entry copies happen at once: `p3: rcx -> r9` must wait until `p5: r9 -> r15` has
+    read r9. A copy goes first when no copy still to do reads its destination; a cycle
+    (rdi <-> rsi) is broken by an xchg (general registers; vectors take no part in one: their
+    destinations are never argument registers of another vector parameter here)."""
+    pending = list(moves)
+    out: list[IrInstr] = []
+    while pending:
+        ready = next(
+            (m for m in pending if (d := _canon(m.operands[0])) is None
+             or all(_canon(o.operands[1]) != d for o in pending if o is not m)),
+            None,
+        )  # fmt: skip
+        if ready is not None:
+            out.append(ready)
+            pending.remove(ready)
+            continue
+        m = pending.pop(0)  # a cycle: swap, then whoever read m's destination reads m's source
+        dest, src = m.operands
+        assert isinstance(dest, RegOp) and isinstance(src, RegOp) and m.mnemonic == "mov"
+        out.append(IrInstr("xchg", (dest, src), line, f"xchg {dest.name}, {src.name}", origin=m.origin))
+        pending = [
+            dataclasses.replace(o, operands=(o.operands[0], src)) if _canon(o.operands[1]) == _canon(dest) else o
+            for o in pending
+        ]
+        pending = [o for o in pending if _canon(o.operands[0]) != _canon(o.operands[1])]  # now in place
+    return out
+
+
+SHORTAGE = "plus de registre libre pour"  # a temporary missing (exprs, sema)
 
 
 def analyze(module: s.Module, *, avx512: bool = False) -> tuple[Program, list[Diagnostic]]:
@@ -903,8 +949,8 @@ def analyze(module: s.Module, *, avx512: bool = False) -> tuple[Program, list[Di
 
     for f in module.functions:
         visit(f)
-    for f in order:
-        first_diag = len(diags)
+
+    def lower_function(f: s.Function, held: int) -> IrFunction:
         clobbered = set().union(*(written(c) for c in exprs.callees(f) if c in by_name))
         typed = exprs.fn_calls(f)
         outgoing = 0
@@ -922,7 +968,13 @@ def analyze(module: s.Module, *, avx512: bool = False) -> tuple[Program, list[Di
             call_writes[call.fn] = frozenset(regs)
             clobbered |= regs
         alloc = exprs.allocate(
-            f, clobbered, strict=bool(typed), outgoing=outgoing, call_writes=call_writes, noreturn=noreturn
+            f,
+            clobbered,
+            strict=bool(typed),
+            outgoing=outgoing,
+            call_writes=call_writes,
+            noreturn=noreturn,
+            held=held,
         )
         fn = _Fn(f.name, avx512, diags, functions=names, alloc=alloc, signatures=signatures, pool=pool)
         if f.ret == exprs.NORETURN:
@@ -989,6 +1041,16 @@ def analyze(module: s.Module, *, avx512: bool = False) -> tuple[Program, list[Di
         ir.stack_args = dict(fn.alloc.stack_args)
         ir.stack = _frame(f, fn)
         ir.globals = {g.name: g for g in module.globals if g.symbol}
+        return ir
+
+    for f in order:
+        first_diag = len(diags)
+        ir = lower_function(f, 1)
+        if any(SHORTAGE in d.message for d in diags[first_diag:]):
+            # computations ran out of temporaries: again, with as many registers kept free
+            # as the expressions need (more spills, but it compiles; rare, by design)
+            del diags[first_diag:]
+            ir = lower_function(f, max(2, exprs.temp_need(f)))
         writes[f.name] = calls.written_by(ir, written)
         lowered[f.name] = ir
         if f.source is not None:  # imported: its lines are those of its own file

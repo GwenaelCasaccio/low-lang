@@ -158,6 +158,46 @@ def test_cmd(file: FileArg, uarch: UarchOpt = None) -> None:
 
 
 @app.command()
+def fuzz(
+    seed: Annotated[int, typer.Option("--seed", help="première graine")] = 1,
+    count: Annotated[int, typer.Option("--count", "-n", min=1, help="programmes générés")] = 20,
+    keep: Annotated[Path | None, typer.Option("--keep", help="dossier où garder les programmes en défaut")] = None,
+) -> None:
+    """Test différentiel : programmes aléatoires évalués en Python puis exécutés sur la machine.
+
+    Un résultat différent est un défaut du compilateur ; un programme refusé aussi (sauf
+    manque de registres, signalé à part)."""
+    from cpu_lang import fuzz as fz  # noqa: PLC0415
+
+    wrong = refused = 0
+    for k in range(seed, seed + count):
+        with console.status(f"programme {k}..."):
+            case = fz.run_case(k)
+        if not case.failures and not case.errors:
+            continue
+        pressure = all("plus de registre" in e for e in case.errors) and not case.failures
+        if case.failures:
+            wrong += 1
+        else:
+            refused += 1
+        style = "yellow" if pressure else "bold red"
+        console.print(Text(f"graine {k} : ", style=style) + Text("; ".join([*case.failures, *case.errors][:3])))
+        if keep is not None:
+            keep.mkdir(parents=True, exist_ok=True)
+            (keep / f"fuzz{k}.cl").write_text(case.source)
+    ok = count - wrong - refused
+    style = "bold red" if wrong else "bold green"
+    console.print(
+        Text(
+            f"{ok}/{count} identiques à l'évaluation Python · {wrong} résultat(s) faux · {refused} refusé(s)",
+            style=style,
+        )
+    )
+    if wrong:
+        raise typer.Exit(1)
+
+
+@app.command()
 def sim(  # noqa: PLR0917 - typer maps parameters to CLI options
     file: FileArg,
     uarch: SimUarchOpt = None,

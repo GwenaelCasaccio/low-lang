@@ -752,6 +752,32 @@ circulaire est signalé. Chaque module est d'abord vérifié seul, et une erreur
 dans son propre fichier (`import bad : bad.cl:2: nom inconnu 'y'`). Les fonctions importées
 sont compilées et liées ; `sim` n'analyse que les boucles du fichier donné, sauf `-f nom`.
 
+### Test différentiel : `cpu-lang fuzz`
+
+```
+cpu-lang fuzz --seed 1 --count 50 --keep fuzz/
+```
+
+génère des programmes aléatoires de fonctions entières (arithmétique u64, décalages,
+divisions, `if` / `while` avec `&&` `||` `!`, appels entre fonctions, beaucoup de variables
+vivantes, plus de 6 arguments), calcule avec un petit évaluateur Python ce que chaque appel
+doit rendre, puis les exécute sur la machine par des blocs `test`. Un résultat différent est
+un défaut du compilateur ; `--keep` garde le programme, rejouable par sa graine.
+
+Défauts trouvés et corrigés par les premières campagnes : un `if` dont la branche « alors »
+se termine par un `if` interne sans `else` effectif tombait dans le `else` (saut manquant) ;
+`cmp` avec une constante de 64 bits ou une constante à gauche (`5 < x`) ; deux arguments sur
+la pile comparés (deux opérandes mémoire) ; un repliement `comptime` qui dépassait 64 bits,
+ou décalait `-3 >> 29` comme un entier signé (désormais laissé à la machine, qui connaît le
+type) ; les copies des paramètres à l'entrée faites l'une après l'autre (`p3 : rcx → r9`
+écrasait r9 avant que `p5 : r9 → r15` ne le lise ; désormais une copie parallèle) ;
+trop peu de registres gardés pour les calculs intermédiaires (si une fonction en manque,
+elle est allouée une seconde fois en gardant libres autant de registres que ses expressions
+en demandent, nombre de Sethi-Ullman ; les noyaux qui tiennent du premier coup ne changent pas). Limite restante : une
+fonction à 8 arguments avec des chaînes de constantes de 64 bits peut manquer de
+temporaires (erreur claire, pas de code faux) ; il faudrait des temporaires choisis selon la
+vivacité au point courant.
+
 ### Vectorisation : le vérifier, ne pas l'espérer
 
 Le langage ne vectorise pas en cachette : `sum`, `for i in 0..n` et les types `f32x8` donnent

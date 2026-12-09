@@ -412,6 +412,7 @@ def allocate(
     outgoing: int = 0,
     call_writes: Mapping[str, frozenset[str]] | None = None,
     noreturn: frozenset[str] = frozenset(),
+    held: int = 1,
 ) -> Allocation:
     """`clobbered`: registers that the functions f calls may write; used only when nothing else is free.
     `strict` (f makes typed calls): a variable live across a call is not in a register that
@@ -532,9 +533,14 @@ def allocate(
         params_regs = {r for _, r in taken[cls]}
         free = sum(1 for c in caller if c not in params_regs and not (strict and c in clobbered))
         regs = caller
-        if len(wanted) > free:  # pressure: one register stays free for computations
-            held = next((c for c in reversed(caller) if c not in params_regs), None)
-            regs = [c for c in caller if c != held]
+        # integers: as many as the expressions need; vectors: one (their temporaries are rare,
+        # and a ymm register held free is an accumulator less for a GEMM kernel)
+        need = max(1, min(MAX_HELD, held)) if cls is RegClass.GPR else 1
+        # pressure: one register stays free for computations; more when a first attempt ran
+        # out of temporaries (sema retries with held > 1)
+        if len(wanted) > free or (cls is RegClass.GPR and held > 1 and len(wanted) + need > free):
+            kept = [c for c in reversed(caller) if c not in params_regs][:need]
+            regs = [c for c in caller if c not in kept]
         got, failed = color(wanted, regs, taken[cls])
         if failed:  # the most used first (uses inside loops weigh more; at equal use, the first declared)
             hot = sorted(wanted, key=lambda n: (-weight.get(n, 0.0), order[n]))
@@ -600,6 +606,60 @@ def allocate(
     for name, size in sizes.items():
         out.arrays[name] = outgoing + offsets[name] if frame else -(offsets[name] + size)
     return out
+
+
+MAX_HELD = 4  # registers kept free for intermediate results, at most
+
+
+def _su(e: s.Expr | None) -> int:
+    """Registers needed to compute e (Sethi-Ullman): a leaf 1, a + b the larger of the two
+    sides, one more when they are equal (the first is held while the second is computed)."""
+    match e:
+        case s.BinOp(_, lhs, rhs):
+            direct = isinstance(rhs, (s.Name, s.Mem, s.FloatLit)) or (isinstance(rhs, s.Imm) and _fits32(rhs.value))
+            a, b = _su(lhs), 0 if direct else _su(rhs)  # an imm64 goes through a register (movabs)
+            return max(a, b) if a != b else a + 1
+        case s.Convert(_, arg) | s.Call(_, arg):
+            return _su(arg)
+        case s.Index(_, index, _):
+            return max(1, _su(index))
+        case None:
+            return 0
+    return 1
+
+
+def _cond_need(c: s.CondExpr) -> int:
+    match c:
+        case s.Cond(lhs, _, rhs):
+            computed = [e for e in (lhs, rhs) if not isinstance(e, (s.Name, s.Imm, s.Mem))]
+            if len(computed) == 2:
+                return max(_su(lhs), 1 + _su(rhs))  # the first result is held during the second
+            return _su(computed[0]) if computed else 0
+        case s.BoolOp(_, lhs, rhs):
+            return max(_cond_need(lhs), _cond_need(rhs))
+        case s.Not(inner):
+            return _cond_need(inner)
+    return 0
+
+
+def temp_need(f: s.Function) -> int:
+    """Temporaries the statements of f may need at once (an estimate, by expression shape)."""
+    need = 0
+    for st in walk(f.body):
+        match st:
+            # the Lowerer computes the sides of an operation aside before combining them: one
+            # more than Sethi-Ullman for a statement (and for x op= e, e itself aside)
+            case s.Assign(_, op, value) if isinstance(value, s.BinOp):
+                need = max(need, _su(value) + (2 if op else 1))
+            case s.Assign(_, op, value) if op:
+                need = max(need, 1)
+            case s.VarDecl(init=init) if isinstance(init, s.BinOp):
+                need = max(need, _su(init) + 1)
+            case s.If(cond=c) | s.Loop(cond=c):
+                need = max(need, _cond_need(c))
+            case s.Return(value) if isinstance(value, s.BinOp):
+                need = max(need, _su(value))
+    return need
 
 
 def _return_hints(f: s.Function) -> dict[str, dict[RegClass, str]]:
@@ -2289,6 +2349,11 @@ def lower_cond_sides(fn: _Fn, c: s.Cond) -> tuple[list[IrInstr], s.Cond, list[st
     clobber registers, which the allocator must know). Returns the instructions, the
     comparison on operands, and the temporaries (busy until the cmp is emitted, then to
     release). None after an error (reported)."""
+    if isinstance(c.lhs, s.Imm) and not isinstance(c.rhs, s.Imm):  # 5 < x: cmp wants the constant second
+        c = dataclasses.replace(c, lhs=c.rhs, rhs=c.lhs, op=MIRRORED[c.op])
+    wide = [x for x in (c.lhs, c.rhs) if isinstance(x, s.Imm) and not _fits32(x.value)]
+    if wide or isinstance(c.lhs, s.Imm):  # cmp takes a sign-extended imm32: a wider one goes to a register
+        return _cond_with_registers(fn, c)
     if _trivial(c.lhs) and _trivial(c.rhs) and not (_float_operand(fn, c.lhs) or _float_operand(fn, c.rhs)):
         return [], c, []
     low = _lowerer(fn, c.line, str(c))
@@ -2356,6 +2421,40 @@ def lower_cond_sides(fn: _Fn, c: s.Cond) -> tuple[list[IrInstr], s.Cond, list[st
     typed = [x for e in (c.lhs, c.rhs) if (x := own_type(e)) is not None]
     signed = c.signed or any(x.signed and x.cls is RegClass.GPR for x in typed)
     return low.out, dataclasses.replace(c, lhs=sides[0], rhs=sides[1], signed=signed), temps
+
+
+MIRRORED = {"<": ">", "<=": ">=", ">": "<", ">=": "<=", "==": "==", "!=": "!="}
+
+
+def _cond_with_registers(fn: _Fn, c: s.Cond) -> tuple[list[IrInstr], s.Cond, list[str]] | None:
+    """A constant that cmp cannot take (wider than imm32, or both sides constant): loaded
+    into a temporary with mov (movabs for 64 bits), the rest as usual."""
+    low = _lowerer(fn, c.line, str(c))
+    instrs: list[IrInstr] = []
+    temps: list[str] = []
+    sides: list[s.Expr] = []
+    for k, side in enumerate((c.lhs, c.rhs)):
+        if isinstance(side, s.Imm) and (not _fits32(side.value) or k == 0):
+            tmp = fn.temp(RegClass.GPR, 64)
+            if tmp is None:
+                fn.error(c.line, f"({c}): plus de registre libre pour la constante {side.value}")
+                for t in temps:
+                    fn.release(t)
+                return None
+            temps.append(tmp)
+            low.emit("mov", RegOp(tmp), ImmOp(side.value))
+            fn.types[tmp] = TYPES["u64"]
+            sides.append(s.Name(tmp))
+        else:
+            sides.append(side)
+    instrs += low.out
+    rest = lower_cond_sides(fn, dataclasses.replace(c, lhs=sides[0], rhs=sides[1]))
+    if rest is None:
+        for t in temps:
+            fn.release(t)
+            fn.types.pop(t, None)
+        return None
+    return instrs + rest[0], rest[1], temps + rest[2]
 
 
 def _float_operand(fn: _Fn, e: s.Expr) -> bool:

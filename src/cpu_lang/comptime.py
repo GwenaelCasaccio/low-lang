@@ -26,6 +26,12 @@ def _cdiv(a: int, b: int) -> int:
     return q if (a < 0) == (b < 0) else -q
 
 
+def _wrap64(v: int) -> int:
+    """A folded constant stays a 64-bit value: 1 << 70 wraps like the machine would. A small
+    negative value (a displacement, k - 1) stays as it is: the same bits."""
+    return v & ((1 << 64) - 1) if not -(1 << 63) <= v < (1 << 64) else v
+
+
 _FOLD: dict[str, Callable[[int, int], int]] = {
     "+": lambda a, b: a + b,
     "-": lambda a, b: a - b,
@@ -276,8 +282,19 @@ def _expr(e: s.Expr, env: Env, line: int) -> s.Expr:
         return s.FnCall(e.fn, tuple(_expr(a, env, line) for a in e.args))
     if isinstance(e, s.BinOp):
         lhs, rhs = _expr(e.lhs, env, line), _expr(e.rhs, env, line)
-        if isinstance(lhs, s.Imm) and isinstance(rhs, s.Imm) and e.op in _FOLD and not (e.op in "/%" and not rhs.value):
-            return s.Imm(_FOLD[e.op](lhs.value, rhs.value))
+        # >>, / and % of a negative constant depend on the type (shr or sar, div or idiv), not
+        # known here: left to the machine
+        signed_dependent = (
+            e.op in (">>", "/", "%")
+            and isinstance(lhs, s.Imm)
+            and isinstance(rhs, s.Imm)
+            and (lhs.value < 0 or rhs.value < 0)
+        )
+        if (
+            isinstance(lhs, s.Imm) and isinstance(rhs, s.Imm) and e.op in _FOLD
+            and not (e.op in "/%" and not rhs.value) and not signed_dependent
+        ):  # fmt: skip
+            return s.Imm(_wrap64(_FOLD[e.op](lhs.value, rhs.value)))
         return s.BinOp(e.op, lhs, rhs)
     if isinstance(e, (s.AddrOf, s.FloatLit)):
         return e

@@ -81,13 +81,37 @@ class _Hoister:
         return f"__c{line}_{k}"
 
     def side(self, e: s.Expr, other: s.Expr, line: int, out: list[tuple[str, str, s.Expr]]) -> s.Expr:
-        """e with its calls / divisions replaced by variables (out: name, kind, expression)."""
+        """e with its calls / divisions replaced by variables (out: name, kind, expression).
+        A division is computed alone, on variables: `a / (b | 1)` gives `t0 = b | 1`, `t1 = a / t0`."""
         if not _needs_statement(e, self.kinds):
             return e
         literal = (s.Imm, s.FloatLit)
         kind = self.kinds.of(e) or (None if isinstance(other, literal) else self.kinds.of(other)) or "u64"
+        return self.split(e, kind, line, out)
+
+    def split(self, e: s.Expr, kind: str, line: int, out: list[tuple[str, str, s.Expr]]) -> s.Expr:
+        match e:
+            case s.FnCall():
+                return self.named(e, kind, line, out)
+            case s.BinOp(op, lhs, rhs) if op in ("/", "%") and _needs_statement(e, self.kinds):
+                a, b = self.operand(lhs, kind, line, out), self.operand(rhs, kind, line, out)
+                return self.named(s.BinOp(op, a, b), kind, line, out)
+            case s.BinOp(op, lhs, rhs):
+                return s.BinOp(op, self.split(lhs, kind, line, out), self.split(rhs, kind, line, out))
+            case s.Convert(k, arg):
+                return s.Convert(k, self.split(arg, self.kinds.of(arg) or kind, line, out))
+        return e
+
+    def operand(self, e: s.Expr, kind: str, line: int, out: list[tuple[str, str, s.Expr]]) -> s.Expr:
+        """A variable or a constant: what a division reads."""
+        if isinstance(e, (s.Name, s.Imm)):
+            return e
+        x = self.split(e, kind, line, out)
+        return x if isinstance(x, s.Name) else self.named(x, kind, line, out)
+
+    def named(self, e: s.Expr, kind: str, line: int, out: list[tuple[str, str, s.Expr]]) -> s.Name:
         name = self.name(line)
-        out.append((name, kind, e))
+        out.append((name, self.kinds.of(e) or kind, e))
         return s.Name(name)
 
     def cond(self, c: s.CondExpr, out: list[tuple[str, str, s.Expr]], first: list[bool]) -> s.CondExpr:
@@ -95,7 +119,7 @@ class _Hoister:
             case s.Cond(lhs, op, rhs, line):
                 before = len(out)
                 new = dataclasses.replace(c, lhs=self.side(lhs, rhs, line, out), rhs=self.side(rhs, lhs, line, out))
-                if len(out) > before and not first[0]:
+                if len(out) > before and not first[0] and not any(line == x[0] for x in self.errors):
                     self.errors.append(
                         (line, f"({c}) : un appel ou une division après && / || n'est calculé que si le "
                                "premier terme ne décide pas ; le calculer dans une variable avant (var t = ...)")
