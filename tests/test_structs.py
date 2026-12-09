@@ -6,12 +6,14 @@ from pathlib import Path
 
 import pytest
 
-from cpu_lang import codegen, exprs, parser
+from cpu_lang import codegen, exprs, parser, testing
 from cpu_lang.ir import IrFunction, IrInstr, IrLabel, IrLoop, IrNode, Level
 from cpu_lang.sim import analyze_loop
 from cpu_lang.uarch import GOLDEN_COVE
 
 from .conftest import EXAMPLES, compile_ok, compile_source
+
+needs_cc = pytest.mark.skipif(shutil.which("cc") is None, reason="cc absent")
 
 
 def _flat(nodes: list[IrNode]) -> list[IrNode]:
@@ -132,3 +134,85 @@ int main(void) {
     return bad;
 }
 """
+
+
+COPIES = """
+struct Big {
+    a: f64
+    b: f64
+    c: f64
+    d: f64
+    e: f64
+    f: f64
+    g: u64
+}
+
+struct Odd {
+    x: u32
+    y: u16
+    z: u8
+}
+
+fn dup(p: ptr<Big>, q: ptr<Big>, i: u64) {
+    @copy
+    p[i] = q[i + 1]
+}
+
+fn dup_odd(p: ptr<Odd>, q: ptr<Odd>) {
+    @copy
+    p[0] = q[2]
+}
+
+test "copies de structs" {
+    var big: [Big; 3]
+    var p: ptr<Big> = ptr<Big>(u64(big))
+    big[2].a = 1.5
+    big[2].d = 4.5
+    big[2].g = 77
+    big[1].g = 3
+    dup(p, p, 1)
+    assert(big[1].a == 1.5)
+    assert(big[1].d == 4.5)
+    assert(big[1].g == 77)
+    var odd: [Odd; 3]
+    var o: ptr<Odd> = ptr<Odd>(u64(odd))
+    odd[2].x = 123456
+    odd[2].y = 999
+    odd[2].z = 7
+    dup_odd(o, o)
+    assert(odd[0].x == 123456)
+    assert(odd[0].y == 999)
+    assert(odd[0].z == 7)
+}
+"""
+
+
+def test_a_struct_is_never_copied_silently() -> None:
+    src = COPIES.split("fn dup(", maxsplit=1)[0] + "fn f(p: ptr<Big>, q: ptr<Big>) {\n    p[0] = q[1]\n}\n"
+    _, diags = compile_source(src)
+    (e,) = [d for d in diags if d.level is Level.ERROR]
+    assert "56 octets, 3 load(s) et 3 store(s) (32 o + 16 o + 8 o)" in e.message and "@copy" in e.message
+
+
+def test_copy_pieces() -> None:
+    from cpu_lang.exprs import copy_plan
+
+    assert copy_plan(56) == [(0, 32), (32, 16), (48, 8)]
+    assert copy_plan(7) == [(0, 4), (4, 2), (6, 1)]
+
+
+def test_struct_copy_shape() -> None:
+    f = compile_ok(COPIES.split("test ", maxsplit=1)[0]).function("dup")
+    assert f is not None
+    code = [i for i in f.code()[0] if i.mnemonic in ("vmovups", "mov", "vzeroupper")]
+    assert [i.mnemonic for i in code][-7:] == ["vmovups"] * 4 + ["mov", "mov", "vzeroupper"]
+    assert "[struct Big : 56 o en 3 morceau(x)" in (code[-2].origin or "")
+
+
+@needs_cc
+def test_struct_copies_run(tmp_path: Path) -> None:
+    path = tmp_path / "c.cl"
+    path.write_text(COPIES)
+    outcomes, diags, _ = testing.run(path)
+    assert not [d for d in diags if d.level is Level.ERROR], diags
+    assert [o.ok for o in outcomes] == [True], outcomes

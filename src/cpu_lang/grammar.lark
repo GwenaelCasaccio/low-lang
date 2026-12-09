@@ -59,6 +59,7 @@ block: "{" _NL stmt* "}"
      | red_core -> reduction
      | assign
      | branch_attr instr -> profiled_instr   // @branch(taken = 10%) before a free jcc
+     | "@copy" _NL assign -> copy_stmt       // @copy then p[i] = q[j]: a whole struct, copied on purpose
      | label
      | comptime_for
      | for_each

@@ -611,6 +611,26 @@ def allocate(
     return out
 
 
+def copy_plan(size: int) -> list[tuple[int, int]]:
+    """Pieces of a copy of `size` bytes: (offset, bytes), the widest first (32, 16, 8, 4, 2, 1)."""
+    plan: list[tuple[int, int]] = []
+    offset = 0
+    for n in (32, 16, 8, 4, 2, 1):
+        while size - offset >= n:
+            plan.append((offset, n))
+            offset += n
+    return plan
+
+
+def _shifted(mem: s.Mem, offset: int, size: str) -> s.Mem:
+    """mem + offset, accessed with `size`."""
+    terms = [t for t in mem.terms if t.name is not None]
+    disp = sum(t.disp for t in mem.terms if t.name is None) + offset
+    if disp:
+        terms.append(s.MemTerm(None, disp=disp))
+    return s.Mem(tuple(terms), size, mem.symbol)
+
+
 MAX_HELD = 4  # registers kept free for intermediate results, at most
 
 
@@ -1835,6 +1855,64 @@ class Lowerer:
             case s.Convert(kind, arg):
                 self.convert_float(TYPES[kind], arg, t)
 
+    def struct_of(self, e: s.Expr) -> str | None:
+        """p[i] (no field) of a ptr<Struct> or an array of structs: the struct's name."""
+        if not isinstance(e, s.Index) or e.field is not None:
+            return None
+        bt = self.fn.types.get(e.base)
+        return bt.pointee if bt is not None and bt.pointee in STRUCTS else None
+
+    def struct_copy(self, stmt: s.Assign) -> list[IrInstr]:
+        """`@copy p[i] = q[j]`: the struct copied by pieces, the widest first (ymm 32 bytes,
+        xmm 16, then 8 / 4 / 2 / 1 through a general register). Without @copy, an error that
+        says what the copy costs: a struct is never copied silently."""
+        try:
+            name = self.struct_of(stmt.target)
+            src = self.struct_of(stmt.value)
+            if name is None or src != name:
+                what = f"struct {name}" if name else "un élément de struct"
+                raise self.fail(f"'{stmt}' : copie d'une struct vers {what} du même type (p[i] = q[j])")
+            assert isinstance(stmt.target, s.Index) and isinstance(stmt.value, s.Index)
+            size = ELEM_SIZE[name]
+            plan = copy_plan(size)
+            pieces = " + ".join(f"{n} o" for _, n in plan)
+            if stmt.op != "copy":
+                raise self.fail(
+                    f"'{stmt}' copie une struct {name} entière : {size} octets, {len(plan)} load(s) et "
+                    f"{len(plan)} store(s) ({pieces}). Écris @copy sur la ligne d'avant pour l'accepter"
+                )
+            self.origin = f"{stmt}  [struct {name} : {size} o en {len(plan)} morceau(x), {pieces}]"
+            self.type = TYPES["f32x8"]  # element addresses without a size (no narrow read)
+            first = next(iter(STRUCTS[name]))
+            dst = self.index_mem(stmt.target.base, stmt.target.index, first)
+            srcm = self.index_mem(stmt.value.base, stmt.value.index, first)
+            vec = gpr = None
+            for offset, n in plan:
+                size_name = {32: "ymmword", 16: "xmmword"}.get(n) or SIZE_NAME[n]
+                if n >= 16:
+                    vec = vec or self.fn.temp(RegClass.VEC, 256)
+                    if vec is None:
+                        raise self.fail(f"'{stmt}': plus de registre libre pour un résultat intermédiaire")
+                    reg = RegOp(sized(reg_info(vec).canonical, RegClass.VEC, n * 8))  # type: ignore[union-attr]
+                    mov = "vmovups"
+                    self.fn.uses_ymm |= n == 32  # vzeroupper before ret
+                else:
+                    gpr = gpr or self.fn.temp(RegClass.GPR, 64)
+                    if gpr is None:
+                        raise self.fail(f"'{stmt}': plus de registre libre pour un résultat intermédiaire")
+                    reg = RegOp(sized(reg_info(gpr).canonical, RegClass.GPR, n * 8))  # type: ignore[union-attr]
+                    mov = "mov"
+                self.emit(mov, reg, self.operand(_shifted(srcm, offset, size_name)))
+                self.emit(mov, self.operand(_shifted(dst, offset, size_name)), reg)
+            for r in (vec, gpr):
+                if r is not None:
+                    self.fn.release(r)
+        except _LoweringError:
+            pass
+        finally:
+            self.release_index_temps()
+        return self.out
+
     def masked_store(self, target: s.Masked, value: s.Expr) -> list[IrInstr]:
         """`c[i] = v` on the lanes of the mask only: vmaskmovps [c + i*4], mask, v."""
         try:
@@ -1949,6 +2027,8 @@ class Lowerer:
         (spilled) become memory operands, and an assignment to one of them a store."""
         if isinstance(stmt.target, s.Masked):
             return self.masked_store(stmt.target, stmt.value)
+        if stmt.op == "copy" or (not stmt.op and self.struct_of(stmt.target) is not None):
+            return self.struct_copy(stmt)
         try:
             if isinstance(stmt.target, s.Name):
                 t = self.fn.var_type(stmt.target.ident, self.line)

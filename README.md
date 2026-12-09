@@ -702,6 +702,13 @@ l'adressage se voit :
   et un contrat le fixe : `@expect(useful_bytes_ratio >= 0.9)`.
 - les champs étroits se lisent comme les éléments étroits (`movzx` pour un `u8`).
 
+- **Copie d'une struct entière** : jamais silencieuse. `p[i] = q[j]` est une erreur qui en dit
+  le coût (`copie une struct Big entière : 56 octets, 3 load(s) et 3 store(s) (32 o + 16 o +
+  8 o). Écris @copy sur la ligne d'avant pour l'accepter`). Avec `@copy` sur la ligne d'avant,
+  la copie se fait par morceaux, le plus large d'abord (ymm 32 o, xmm 16 o, puis 8 / 4 / 2 / 1 o
+  par un registre général, bourrage compris), et le rapport l'annonce :
+  `# 19: @copy p[i] = q[i + 1]  [struct Big : 56 o en 3 morceau(x), 32 o + 16 o + 8 o]`.
+
 ### Littéraux : constantes en mémoire
 
 `examples/literals.cl`. x86 n'a pas d'immédiat flottant : `x * 0.5` lit une constante en

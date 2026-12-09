@@ -189,6 +189,8 @@ class Assign:
     def __str__(self) -> str:
         if self.op in FUNCTIONS:
             return f"{self.target} = {self.op}({self.target}, {self.value})"
+        if self.op == "copy":  # @copy: a whole struct
+            return f"@copy {self.target} = {self.value}"
         return f"{self.target} {self.op}= {self.value}"
 
 

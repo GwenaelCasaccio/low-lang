@@ -450,6 +450,13 @@ class _ToSyntax(Transformer[Token, s.Module]):
     def label(self, meta: Meta, ch: list[Token]) -> s.Label:
         return s.Label(str(ch[0]), meta.line)
 
+    def copy_stmt(self, meta: Meta, ch: list[Any]) -> s.Assign:
+        assign = ch[0]
+        assert isinstance(assign, s.Assign)
+        if assign.op:
+            raise ParseError(f"@copy : une affectation simple `p[i] = q[j]` (ici '{assign}')", meta.line, meta.column)
+        return dataclasses.replace(assign, op="copy")
+
     def profiled_instr(self, meta: Meta, ch: list[Any]) -> s.Instr:
         profile, instr = ch
         return s.Instr(instr.mnemonic, instr.operands, instr.line, profile)
