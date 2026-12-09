@@ -64,6 +64,7 @@ class ImmOp:
 class LabelOp:
     label: str
     extern: bool = False  # a function of another object (libc): `call puts@PLT`
+    noreturn: bool = False  # `extern fn abort() -> noreturn`: the call does not come back
 
 
 type IrOperand = RegOp | MemOp | ImmOp | LabelOp

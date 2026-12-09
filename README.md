@@ -773,8 +773,11 @@ coût par élément, pour le P-core et pour l'E-core**, vérifiés par
   (`perror` : la raison donnée par la libc) ou si `n × taille` déborderait 64 bits (au-delà
   de 2^56 éléments : sans ce contrôle, un bloc trop petit serait alloué). `n = 0` donne un
   bloc valide de 64 o. `malloc` peut rendre NULL, comme en C : `if (p == 0) { ... }`.
-  Testé sur la machine (0, débordement, 128 Pio refusés). Les branches d'erreur coûtent trois
-  `push` / `pop` : l'allocateur ne sait pas encore qu'`abort` ne revient pas.
+  Testé sur la machine (0, débordement, 128 Pio refusés).
+- **`-> noreturn`** (`extern fn abort() -> noreturn`) : rien ne suit l'appel. Aucune valeur n'a
+  à lui survivre, ni aux appels qui le précèdent dans le même bloc sans lire de variable
+  (`write(2, "...", n) ; abort()`). Les branches d'erreur d'`alloc_*` coûtaient trois
+  `push` / `pop` sur le chemin normal : plus aucun, `n` reste dans rdi.
 - Les fonctions de la libc restent opaques pour le simulateur.
 
 ### Tests : `test "nom" { ... assert(...) ... }`
@@ -1143,7 +1146,7 @@ src/cpu_lang/
 - [x] Conversion entre types de pointeurs (`ptr<f32>(p)`), allocations typées alignées (`alloc_f32`)
 - [x] Écrire une expression dans un élément flottant (`a[i] = f32(i) * x`, `d[i] = 0.5`)
 - [x] `alloc_*` ne rend jamais NULL (abort avec message), taille contrôlée
-- [ ] Fonctions qui ne reviennent pas (`abort`, `exit`) : rien de vivant après, pas de callee-saved pour elles
+- [x] Fonctions qui ne reviennent pas (`extern fn abort() -> noreturn`) : rien à garder à travers elles
 - [ ] GEMM : n quelconque (stores masqués `vmaskmovps`), plusieurs cœurs
 - [x] Spill visible quand les registres manquent (zone rouge, transfert store→load)
 - [x] Spill avec cadre de pile (fonctions qui appellent), choix des variables à évincer selon l'usage

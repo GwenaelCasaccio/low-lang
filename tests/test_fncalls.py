@@ -239,3 +239,50 @@ fn fswap(x: f64, y: f64) -> f64 {
     outcomes, diags, _ = testing.run(path)
     assert not [d for d in diags if d.level is Level.ERROR], diags
     assert len(outcomes) == 6 and all(o.ok for o in outcomes), outcomes
+
+
+NORETURN = """extern fn abort() -> noreturn
+extern fn write(fd: i32, buf: ptr<u8>, n: u64) -> i64
+extern fn puts(s: ptr<u8>) -> i32
+fn check(n: u64, k: u64) -> u64 {
+    if (n > 100) {
+        write(2, "trop grand\\n", 11)
+        abort()
+    }
+    var r: u64 = n * k
+    return r
+}
+fn keep(n: u64, k: u64) -> u64 {
+    if (n > 100) {
+        puts("grand")
+    }
+    var r: u64 = n * k
+    return r
+}
+"""
+
+
+def test_nothing_needs_to_survive_a_call_that_does_not_return() -> None:
+    p = compile_ok(NORETURN)
+    check, keep = p.function("check"), p.function("keep")
+    assert check is not None and keep is not None
+    # write() then abort(): n and k need not survive write, they stay in rdi / rsi
+    assert (check.allocated["n"], check.allocated["k"]) == ("rdi", "rsi")
+    assert not any(isinstance(i, IrInstr) and i.mnemonic == "push" for i in check.body)
+    # puts() returns: n and k must survive it, in callee-saved registers
+    assert {keep.allocated["n"], keep.allocated["k"]} <= {"rbx", "rbp", "r12", "r13", "r14", "r15"}
+
+
+@pytest.mark.parametrize(
+    ("src", "message"),
+    [
+        ("fn f() -> noreturn {\n    return\n}\n", "seulement pour un extern"),
+        (
+            "extern fn abort() -> noreturn\nfn f() -> u64 {\n    var x: u64 = abort()\n    return x\n}\n",
+            "ne revient pas",
+        ),
+    ],
+)
+def test_noreturn_errors(src: str, message: str) -> None:
+    _, diags = compile_source(src)
+    assert any(message in d.message for d in diags if d.level is Level.ERROR), diags

@@ -87,8 +87,10 @@ def _successors(items: list[Item]) -> list[list[int]]:
             succ.append(nxt)
             continue
         target = i.operands[0].label if i.operands and isinstance(i.operands[0], LabelOp) else None
-        if i.mnemonic == "ret":
-            succ.append([])
+        if i.mnemonic == "ret" or (
+            i.mnemonic == "call" and isinstance(i.operands[0], LabelOp) and i.operands[0].noreturn
+        ):
+            succ.append([])  # abort(), exit(): nothing runs after
         elif i.mnemonic == "jmp":
             succ.append([labels[target]] if target in labels else [])
         elif i.mnemonic in isa.JCC:

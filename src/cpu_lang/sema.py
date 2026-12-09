@@ -840,12 +840,13 @@ def analyze(module: s.Module, *, avx512: bool = False) -> tuple[Program, list[Di
     for f in module.externs:
         if f.name in by_name:
             diags.append(Diagnostic(Level.ERROR, f.line, f"extern {f.name}: une fonction du programme porte ce nom"))
-        if f.ret is not None and exprs.type_of(f.ret) is None:
+        if f.ret is not None and f.ret != exprs.NORETURN and exprs.type_of(f.ret) is None:
             diags.append(Diagnostic(Level.ERROR, f.line, f"extern {f.name}: type de retour inconnu '{f.ret}'"))
         for p in f.params:
             if exprs.type_of(p.kind) is None:
                 msg = f"extern {f.name}: '{p.name}: {p.kind}' : un type (u64, ptr<u8>, f64...), l'ABI place l'argument"
                 diags.append(Diagnostic(Level.ERROR, p.line, msg))
+    noreturn = frozenset(f.name for f in module.externs if f.ret == exprs.NORETURN)
     state: dict[str, int] = {}
 
     def visit(f: s.Function) -> None:
@@ -878,9 +879,13 @@ def analyze(module: s.Module, *, avx512: bool = False) -> tuple[Program, list[Di
                     outgoing = max(outgoing, place)
             call_writes[call.fn] = frozenset(regs)
             clobbered |= regs
-        alloc = exprs.allocate(f, clobbered, strict=bool(typed), outgoing=outgoing, call_writes=call_writes)
+        alloc = exprs.allocate(
+            f, clobbered, strict=bool(typed), outgoing=outgoing, call_writes=call_writes, noreturn=noreturn
+        )
         fn = _Fn(f.name, avx512, diags, functions=names, alloc=alloc, signatures=signatures, pool=pool)
-        if f.ret is not None:
+        if f.ret == exprs.NORETURN:
+            fn.error(f.line, "-> noreturn : seulement pour un extern (abort, exit) ; ici, le ret serait atteint")
+        elif f.ret is not None:
             fn.ret = exprs.type_of(f.ret)
             if fn.ret is None:
                 fn.error(f.line, f"type de retour inconnu '{f.ret}' ({exprs.TYPE_NAMES})")

@@ -26,7 +26,7 @@ extern fn memcpy(dst: ptr<u8>, src: ptr<u8>, n: u64) -> ptr<u8>
 extern fn memmove(dst: ptr<u8>, src: ptr<u8>, n: u64) -> ptr<u8>
 extern fn memset(dst: ptr<u8>, value: i32, n: u64) -> ptr<u8>
 extern fn memcmp(a: ptr<u8>, b: ptr<u8>, n: u64) -> i32
-extern fn abort()
+extern fn abort() -> noreturn
 extern fn perror(s: ptr<u8>)
 extern fn write(fd: i32, buf: ptr<u8>, n: u64) -> i64
 

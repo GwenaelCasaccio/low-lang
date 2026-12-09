@@ -411,6 +411,7 @@ def allocate(
     strict: bool = False,
     outgoing: int = 0,
     call_writes: Mapping[str, frozenset[str]] | None = None,
+    noreturn: frozenset[str] = frozenset(),
 ) -> Allocation:
     """`clobbered`: registers that the functions f calls may write; used only when nothing else is free.
     `strict` (f makes typed calls): a variable live across a call is not in a register that
@@ -421,7 +422,7 @@ def allocate(
     variables = {p.name for p in f.params} | {d.name for d in decls}
     reserved = named_registers(f, variables)
     out = Allocation({}, reserved, [])
-    live = live_ranges(f)
+    live = live_ranges(f, noreturn)
 
     def span(name: str) -> tuple[int, int]:
         return live.ranges.get(name, (0, 0)) if live is not None else (0, _FOREVER)
@@ -671,7 +672,48 @@ def int_divisions(f: s.Function) -> list[s.Assign | s.VarDecl]:
     return out
 
 
-def live_ranges(f: s.Function) -> LiveRanges | None:
+NORETURN = "noreturn"  # `extern fn abort() -> noreturn`
+
+
+def _call_of(st: s.Stmt) -> s.FnCall | None:
+    match st:
+        case s.CallStmt(call) | s.VarDecl(init=s.FnCall() as call) | s.Assign(value=s.FnCall() as call):
+            return call
+        case s.Return(value=s.FnCall() as call):
+            return call
+    return None
+
+
+def dead_end_calls(f: s.Function, noreturn: frozenset[str]) -> set[int]:
+    """Calls after which nothing of the function is read: a call to abort(), and the calls
+    before it in the same block when no statement in between reads a variable
+    (`write(2, "...", 30) ; abort()`). No value needs to survive them."""
+    out: set[int] = set()
+
+    def block(stmts: tuple[s.Stmt, ...]) -> None:
+        for st in stmts:
+            for v in vars(st).values() if dataclasses.is_dataclass(st) else ():
+                if isinstance(v, tuple) and v and all(dataclasses.is_dataclass(x) for x in v):
+                    block(v)  # nested blocks (if, loops)
+        end = next((k for k, st in enumerate(stmts) if (c := _call_of(st)) and c.fn in noreturn), None)
+        if end is None:
+            return
+        out.add(id(stmts[end]))
+        if any(True for _ in _names(_call_of(stmts[end]))):
+            return  # abort(x): x must survive what comes before
+        for st in reversed(stmts[:end]):
+            call = _call_of(st)
+            if call is None or not isinstance(st, s.CallStmt):
+                return  # anything else (a variable written, a loop...): stop there
+            out.add(id(st))
+            if any(True for _ in _names(call)):
+                return  # its arguments are read: what is before must survive
+
+    block(f.body)
+    return out
+
+
+def live_ranges(f: s.Function, noreturn: frozenset[str] = frozenset()) -> LiveRanges | None:
     """Where each variable is live, on the statements in order (one position each). A range
     that touches a loop covers the whole loop (the value may come back by the back-edge),
     unless the variable is not used before the loop and, in the loop, is first written by a
@@ -685,6 +727,7 @@ def live_ranges(f: s.Function) -> LiveRanges | None:
     loops: dict[int, tuple[int, int]] = {}  # construct id -> (start, end); ifs have no entry
     calls: list[int] = []
     callees: list[str] = []
+    dead = dead_end_calls(f, noreturn)
     divs: list[int] = []
     dividing = {id(st) for st in int_divisions(f)}
     jumpy: set[int] = set()  # loops with their own break / continue
@@ -723,25 +766,26 @@ def live_ranges(f: s.Function) -> LiveRanges | None:
                 case s.VarDecl(name=name, init=init):
                     touch(_names(init))
                     touch(iter([name]), write=True)
-                    if isinstance(init, s.FnCall):
+                    if isinstance(init, s.FnCall) and id(st) not in dead:
                         calls.append(pos)
                         callees.append(init.fn)
                     if id(st) in dividing:
                         divs.append(pos)
                 case s.Assign(target, op, value):
                     assign(target, op, value)
-                    if isinstance(value, s.FnCall):
+                    if isinstance(value, s.FnCall) and id(st) not in dead:
                         calls.append(pos)
                         callees.append(value.fn)
                     if id(st) in dividing:
                         divs.append(pos)
                 case s.CallStmt(call):
                     touch(_names(call))
-                    calls.append(pos)
-                    callees.append(call.fn)
+                    if id(st) not in dead:  # abort() and what leads to it: nothing to keep across
+                        calls.append(pos)
+                        callees.append(call.fn)
                 case s.Return(value):
                     touch(_names(value))
-                    if isinstance(value, s.FnCall):
+                    if isinstance(value, s.FnCall) and id(st) not in dead:
                         calls.append(pos)
                         callees.append(value.fn)
                 case s.Break() | s.Continue():
@@ -2128,7 +2172,8 @@ def lower_call(fn: _Fn, call: s.FnCall, line: int, origin: str, target: s.Name |
                 low.emit("mov", RegOp("eax"), ImmOp(vectors))
             else:
                 low.emit("xor", RegOp("eax"), RegOp("eax"))
-        ir = IrInstr("call", (LabelOp(call.fn, callee.extern),), line, f"call {call.fn}", origin=origin)
+        label = LabelOp(call.fn, callee.extern, noreturn=callee.ret == NORETURN)
+        ir = IrInstr("call", (label,), line, f"call {call.fn}", origin=origin)
         fn.track(ir)
         low.out.append(ir)
     except _LoweringError:
@@ -2139,6 +2184,9 @@ def lower_call(fn: _Fn, call: s.FnCall, line: int, origin: str, target: s.Name |
         low.release_index_temps()
     if target is not None:
         result = type_of(callee.ret) if callee.ret is not None else None
+        if callee.ret == NORETURN:
+            fn.error(line, f"{call.fn} ne revient pas (-> noreturn) : pas de résultat")
+            return low.out
         if result is None:
             fn.error(line, f"{call.fn} ne renvoie rien (déclare `-> type`)")
             return low.out
