@@ -140,7 +140,7 @@ def test_swap_is_one_xchg() -> None:
         ("fn f(a: u64) {\n    var x: f64 = 0.0\n    var y: u64 = 0\n    x, y = divmod(a, 3)\n}\n", "'x' est f64"),
         ("fn f(a: u64) -> (u64, u64) {\n    return a\n}\n", "la fonction renvoie 2 valeurs"),
         ("fn f(a: u64) -> u64 {\n    return (a, a)\n}\n", "doit le déclarer"),
-        ("fn f(a: u64) -> (u64, u64) {\n    return (divmod(a, 2), a)\n}\n", "mets d'abord le résultat"),
+        ("fn f(a: u64) -> (u64, u64) {\n    return (divmod(a, 2), a)\n}\n", "reçois les résultats"),
         ("fn f(a: u64) {\n    var x: u64 = 0\n    var y: u64 = 0\n    x, y = a + 1\n}\n", "a, b = f(...)"),
     ],
 )  # fmt: skip

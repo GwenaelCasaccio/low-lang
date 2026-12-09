@@ -99,8 +99,8 @@ def test_signed_division_and_32_bit_forms() -> None:
     assert any(t.startswith("movsxd") for t in texts[texts.index("idiv esi") :])  # back to 64 bits
 
 
-def test_division_in_an_expression_is_refused() -> None:
-    assert any("s'écrit seule" in e for e in _errors("fn f(a: u64, b: u64) -> u64 {\n    return a / b + 1\n}"))
+def test_division_in_an_expression_is_computed_first() -> None:
+    assert not _errors("fn f(a: u64, b: u64) -> u64 {\n    return a / b + 1\n}")
 
 
 def test_bool_from_a_comparison() -> None:

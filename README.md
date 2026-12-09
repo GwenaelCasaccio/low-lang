@@ -1051,6 +1051,16 @@ Où vit chaque donnée, à l'octet près :
 `f(a, n)` seul sur sa ligne et `return expr` font le reste. Tout ce qu'un appel coûte reste
 visible dans l'assembleur et le rapport (`examples/functions.cl`) :
 
+- **appels dans les expressions** : `x = h(g(a), b) - g(0)`, `return sq(x) + sq(y)`,
+  `T[g(1)]`, `match (g(x))`. Chaque appel est d'abord calculé dans sa propre variable, les plus
+  internes d'abord, de gauche à droite, et l'assembleur le montre comme une instruction à part
+  (`# 18: var __c18_0: u64 = g(a)` puis `var __c18_1: u64 = h(__c18_0, b)`) : un appel écrit
+  les registres caller-saved, l'allocateur doit le voir là où il a lieu. Une division entière
+  dans une expression est sortie de la même façon (`x = a / b + 1`, `return (a / b, a % b)`).
+  Une fonction à plusieurs résultats n'est pas une valeur : `d(a) + 1` est une erreur qui
+  propose `a, b = d(a)`. Dans une condition, un appel après `&&` / `||` reste une erreur (il
+  ne serait pas toujours évalué) ;
+
 - **arguments** chargés dans les registres System V (rdi, rsi... ; xmm0, ymm1...) ; au-delà
   du 6e entier, posés en bas du cadre (`mov qword ptr [rsp + 8], 40`) ; un appel est seul à
   droite de `=` (pas de `f(x) + 1` : le temporaire ne survivrait pas à l'appel) ;
@@ -1342,6 +1352,7 @@ src/cpu_lang/
 - [ ] Coût du faux partage sur les stores (store buffer, fusion) : à modéliser et calibrer
 - [x] Allocation appel par appel ; arguments en copie parallèle ; résultat dans rax / xmm0
 - [x] Plusieurs résultats (`-> (u64, u64)` dans rax:rdx, xmm0:xmm1), reçus en copie parallèle
+- [x] Appels imbriqués et divisions entières dans les expressions (calculés d'abord, dans l'ordre)
 - [x] `match` : table de sauts (relative, comme gcc) ou comparaisons ; saut indirect prédit (ITTAGE simplifié)
 - [x] Recherche vectorisée (`@vectorize while`) : vcmpps / vpcmpeqd + vmovmskps + tzcnt
 - [x] Structs : copie annotée (`@copy`), variable locale `var it: Item` dans le cadre ; pas de

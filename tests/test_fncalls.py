@@ -89,8 +89,6 @@ def test_a_call_in_a_loop_is_simulated() -> None:
         ("fn f() -> u64 {\n    var x: u64 = 1\n}", "doit se terminer par return"),
         ("fn f() {\n    var x: u64 = 1\n    return x\n}", "ne déclare pas de type de retour"),
         ("fn f() -> u64 {\n    return\n}", "return sans valeur"),
-        ("fn g() -> u64 {\n    return 1\n}\nfn f() {\n    var y: u64\n    y = g() + 1\n}", "un appel doit être seul"),
-        ("fn g() -> u64 {\n    return 1\n}\nfn f() {\n    var y: u64 = 0\n    y += g()\n}", "sans opérateur"),
         ("fn g(x: f32) {\n    ret\n}\nfn f() {\n    var y: u64 = 0\n    g(y)\n}", "types incompatibles"),
         ("fn f() -> u64 {\n    var x: f32\n    return x\n}", "types incompatibles"),
     ],

@@ -1,4 +1,5 @@
-"""Calls and integer divisions in a condition: computed into a variable before the test.
+"""Calls and integer divisions in a condition: computed into a variable before the test. Calls
+inside any expression too: `x = g(f(a)) + 1` computes f(a), then g of it, before the statement.
 
 `if (f(x) == 3)` becomes `var __c7_0: u64 = f(x)` then `if (__c7_0 == 3)`. A call writes the
 caller-saved registers, a division rax and rdx: the allocator must see them where they happen,
@@ -91,8 +92,8 @@ class _Hoister:
 
     def split(self, e: s.Expr, kind: str, line: int, out: list[tuple[str, str, s.Expr]]) -> s.Expr:
         match e:
-            case s.FnCall():
-                return self.named(e, kind, line, out)
+            case s.FnCall(fn, args):  # its own arguments first (g(f(x)))
+                return self.named(s.FnCall(fn, tuple(self.calls(a, line, out) for a in args)), kind, line, out)
             case s.BinOp(op, lhs, rhs) if op in ("/", "%") and _needs_statement(e, self.kinds):
                 a, b = self.operand(lhs, kind, line, out), self.operand(rhs, kind, line, out)
                 return self.named(s.BinOp(op, a, b), kind, line, out)
@@ -132,9 +133,64 @@ class _Hoister:
                 return s.Not(self.cond(inner, out, first))
         raise AssertionError(c)
 
+    # --- calls inside expressions -------------------------------------------------
+    def calls(self, e: s.Expr, line: int, out: list[tuple[str, str, s.Expr]], *, top: bool = False) -> s.Expr:
+        """e with every call that is not the whole of it (`top`) computed first into a variable,
+        inner calls first, left to right: `x = g(f(a)) + 1` gives `t0 = f(a)`, `t1 = g(t0)`."""
+        match e:
+            case s.FnCall(fn, args):
+                call = s.FnCall(fn, tuple(self.calls(a, line, out) for a in args))
+                if top:
+                    return call
+                ret = self.kinds.rets.get(fn)
+                if ret is not None and ret.startswith("("):  # several results: no single value
+                    if not any(line == x[0] for x in self.errors):
+                        msg = f"{fn} renvoie {ret} : reçois les résultats, `a, b = {call}`, puis utilise-les"
+                        self.errors.append((line, msg))
+                    return s.Imm(0)  # reported: nothing more to say about it
+                return self.named(call, "u64", line, out)
+            case s.BinOp(op, lhs, rhs):
+                new = s.BinOp(op, self.calls(lhs, line, out), self.calls(rhs, line, out))
+                if op in ("/", "%") and not top and self.kinds.of(e) not in ("f32", "f64"):
+                    # an integer division inside an expression: alone first (div: rdx:rax)
+                    kind = self.kinds.of(e) or "u64"
+                    a, b = self.operand(new.lhs, kind, line, out), self.operand(new.rhs, kind, line, out)
+                    return self.named(s.BinOp(op, a, b), kind, line, out)
+                return new
+            case s.Convert(kind, arg):
+                return s.Convert(kind, self.calls(arg, line, out))
+            case s.Call(fn, arg):
+                return s.Call(fn, self.calls(arg, line, out))
+            case s.Index(base, index, field):
+                return s.Index(base, self.calls(index, line, out), field)
+            case s.Values(items):
+                return s.Values(tuple(self.calls(x, line, out) for x in items))
+        return e
+
+    def statement(self, st: s.Stmt, out: list[tuple[str, str, s.Expr]]) -> s.Stmt:
+        match st:
+            case s.Assign(target, op, value, line):
+                new_target = self.calls(target, line, out)
+                assert isinstance(new_target, (s.Name, s.Mem, s.Index, s.Masked, s.Values))
+                return s.Assign(new_target, op, self.calls(value, line, out, top=not op), line)
+            case s.VarDecl(init=init, line=line) if init is not None:
+                return dataclasses.replace(st, init=self.calls(init, line, out, top=True))
+            case s.Return(value, line) if value is not None:
+                return s.Return(self.calls(value, line, out, top=True), line)
+            case s.CallStmt(call, line):
+                new = self.calls(call, line, out, top=True)
+                assert isinstance(new, s.FnCall)
+                return s.CallStmt(new, line)
+            case s.Match(value, arms, line):
+                return s.Match(self.calls(value, line, out), arms, line)
+        return st
+
     def block(self, stmts: tuple[s.Stmt, ...]) -> tuple[s.Stmt, ...]:
         result: list[s.Stmt] = []
         for st in stmts:
+            before: list[tuple[str, str, s.Expr]] = []
+            st = self.statement(st, before)  # noqa: PLW2901
+            result += [s.VarDecl(n, k, st.line, init=e) for n, k, e in before]
             match st:
                 case s.If():
                     pre: list[tuple[str, str, s.Expr]] = []
