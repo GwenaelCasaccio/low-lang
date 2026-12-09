@@ -140,6 +140,12 @@ def _merge(into: s.Module, sub: s.Module, name: str, line: int, path: Path) -> N
             into.structs.append(t)
         elif t not in into.structs:
             raise clash("la struct", t.name)
+    enums = {e.name for e in into.enums}
+    for e in sub.enums:
+        if e.name not in enums:
+            into.enums.append(e)
+        elif e not in into.enums:
+            raise clash("l'enum", e.name)
     # the data of the module's tests stays in the module
     used = set(used_names(sub.functions)) | {g.size for g in sub.globals if g.size}
     test_only = set(used_names(sub.tests)) - used

@@ -406,7 +406,7 @@ def _block(
                 folded = tuple(
                     s.Arm(tuple(_expr(v, env, a.line) for v in a.values), block(a.body, env), a.line) for a in arms
                 )
-                out.append(s.Match(_expr(value, env, line), folded, line))
+                out.append(dataclasses.replace(st, value=_expr(value, env, line), arms=folded))
     return tuple(out)
 
 

@@ -377,6 +377,11 @@ class Match:
     value: Expr
     arms: tuple[Arm, ...]
     line: int
+    # on an enum (or a union's tag), filled by enums.py before the constants are folded:
+    enum: str | None = None  # its name, for the annotation and the messages
+    total: int = 0  # number of variants
+    missing: tuple[str, ...] = ()  # variants no arm names
+    misuse: tuple[tuple[int, str], ...] = ()  # an arm reading another variant of a union: (line, message)
 
 
 @dataclass(frozen=True)
@@ -572,6 +577,28 @@ class Struct:
     fields: tuple[tuple[str, str], ...]  # (name, type)
     line: int
     expects: tuple[Expect, ...] = ()  # @expect(padding == 0): layout contracts
+    union: bool = False  # `union V { A: i64, B: f64 }`: fields[0] is the tag, the others share one place
+
+
+@dataclass(frozen=True)
+class Enum:
+    """`enum Op { Add, Sub, Mul = 7 }` (`enum Op: u8 { ... }`): the constants Op.Add... and the
+    type Op, an integer of `base`. A union's tag is one too (type `V#tag`, constants V.A...)."""
+
+    name: str  # the type name
+    base: str  # u64 by default
+    variants: tuple[tuple[str, int], ...]
+    line: int
+    prefix: str = ""  # of the constants (the name by default; the union's name for a tag)
+    shown: str = ""  # in messages (the name by default; `union V` for a tag)
+
+    @property
+    def constants(self) -> str:
+        return self.prefix or self.name
+
+    @property
+    def display(self) -> str:
+        return self.shown or self.name
 
 
 @dataclass
@@ -582,6 +609,7 @@ class Module:
     uarch: str | None = None
     globals: list[Global] = field(default_factory=list)
     structs: list[Struct] = field(default_factory=list)
+    enums: list[Enum] = field(default_factory=list)
     externs: list[Function] = field(default_factory=list)
     imports: list[tuple[str, int, str | None]] = field(default_factory=list)  # (module, line, alias)
     tests: list[Test] = field(default_factory=list)  # `test "nom" { ... }`: run by `cpu-lang test`

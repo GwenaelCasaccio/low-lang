@@ -181,8 +181,8 @@ class _Hoister:
                 new = self.calls(call, line, out, top=True)
                 assert isinstance(new, s.FnCall)
                 return s.CallStmt(new, line)
-            case s.Match(value, arms, line):
-                return s.Match(self.calls(value, line, out), arms, line)
+            case s.Match(value, _, line):
+                return dataclasses.replace(st, value=self.calls(value, line, out))
         return st
 
     def block(self, stmts: tuple[s.Stmt, ...]) -> tuple[s.Stmt, ...]:

@@ -765,6 +765,37 @@ l'adressage se voit :
   en System V)`, ou par la pile au-delà de 16 o) et la forme sans copie : passer l'adresse,
   `ptr<Item>(u64(best))`.
 
+### Énumérations et unions étiquetées
+
+```
+enum Op: u8 { Push, Add, Mul, Jump = 7, Halt }    // u64 sans `: u8`
+
+union Value {          // l'étiquette (u8), puis la place commune des variantes
+    Int: i64
+    Real: f64
+    Text: ptr<u8>
+}
+
+struct Instr { op: Op, arg: u32 }                  // 8 o : op est un u8
+```
+
+- `Op.Push`… sont des constantes (0, 1, 2, 7, 8), `Op` un type entier (son type de base) :
+  paramètre, variable, champ, `ptr<Op>`. Aucune instruction ne s'y ajoute.
+- **`match` exhaustif** : sur une valeur de type `Op`, les bras disent quelles variantes ils
+  traitent. Sans `else`, une variante oubliée est une erreur (`match (code[pc].op) sur Op :
+  Halt sans bras`). L'annotation de l'assembleur le dit :
+  `[table de sauts : 9 entrées, 1 saut indirect ; Op : 5/5 variantes]`. Une valeur hors de
+  l'enum passe toujours par le test de bornes et ne prend aucun bras.
+- **union** : une struct dont le champ `tag` (constantes `Value.Int`, `Value.Real`…) est
+  suivi des variantes, toutes au même décalage, aligné pour la plus exigeante.
+  `cpu-lang layout` la montre (`union Value · 16 o · bourrage 7 o` : 1 octet d'étiquette,
+  7 de trou, 8 de charge) et `@expect(size <= 16)` s'y applique. Lecture et écriture :
+  `v[i].tag = Value.Real`, `v[i].Real = 2.5`, comme un champ.
+- **la variante lue est celle du bras** : dans `match (v[i].tag)`, le bras `Value.Int` qui
+  lit `v[i].Real` lirait les octets d'un entier comme un flottant. C'est une erreur (`union
+  Value : ce bras traite Value.Int, et lit la variante Real`). Écrire une autre variante
+  reste permis, c'est ainsi qu'une valeur en change. Hors d'un `match`, rien n'est vérifié.
+
 ### Littéraux : constantes en mémoire
 
 `examples/literals.cl`. x86 n'a pas d'immédiat flottant : `x * 0.5` lit une constante en
@@ -1365,6 +1396,7 @@ src/cpu_lang/
 - [ ] Coût du faux partage sur les stores (store buffer, fusion) : à modéliser et calibrer
 - [x] Allocation appel par appel ; arguments en copie parallèle ; résultat dans rax / xmm0
 - [x] Plusieurs résultats (`-> (u64, u64)` dans rax:rdx, xmm0:xmm1), reçus en copie parallèle
+- [x] `enum` (match exhaustif) et unions étiquetées (disposition, variante lue vérifiée par bras)
 - [x] Temporaires choisis selon la vivacité (registre d'une variable morte, paramètres sortis de leur registre ABI)
 - [x] Appels imbriqués et divisions entières dans les expressions (calculés d'abord, dans l'ordre)
 - [x] `match` : table de sauts (relative, comme gcc) ou comparaisons ; saut indirect prédit (ITTAGE simplifié)

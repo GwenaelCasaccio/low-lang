@@ -538,10 +538,18 @@ def print_layout(console: Console, program: Program) -> None:
     """Where every piece of data lives: structs (fields, holes), globals (section, alignment,
     cache lines), and each function's stack (pushes, frame, spills, local arrays)."""
     from cpu_lang import codegen  # noqa: PLC0415 (codegen imports exprs, like this module's callers)
-    from cpu_lang.exprs import ELEM_SIZE, STRUCT_ALIGN, STRUCTS, global_alignment, struct_holes  # noqa: PLC0415
+    from cpu_lang.exprs import (  # noqa: PLC0415
+        ELEM_SIZE,
+        STRUCT_ALIGN,
+        STRUCTS,
+        UNIONS,
+        global_alignment,
+        struct_holes,
+        struct_padding,
+    )
 
     for name, fields in STRUCTS.items():
-        size, pad = ELEM_SIZE[name], ELEM_SIZE[name] - sum(ELEM_SIZE.get(k, 8) for k, _ in fields.values())
+        size, pad = ELEM_SIZE[name], struct_padding(name)
         t = Table(box=box.SIMPLE_HEAD, padding=(0, 1))
         t.add_column("décalage", justify="right")
         t.add_column("champ")
@@ -556,7 +564,8 @@ def print_layout(console: Console, program: Program) -> None:
             t.add_row(str(size - holes[None]), Text("(fin, alignement)", style="bold red"), "", str(holes[None]))
         per_line = 64 / size
         title = (
-            f"struct {name} · {size} o · alignement {STRUCT_ALIGN[name]} · bourrage {pad} o ({pad / size:.0%}) · "
+            f"{'union' if name in UNIONS else 'struct'} {name} · {size} o · alignement {STRUCT_ALIGN[name]} · "
+            f"bourrage {pad} o ({pad / size:.0%}) · "
             f"{per_line:g} par ligne de 64 o"
         )
         console.print(Panel(t, title=title, title_align="left"))

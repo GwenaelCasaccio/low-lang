@@ -1,6 +1,7 @@
 // cpu-lang grammar (LALR). Newlines terminate statements.
 
-start: _NL? (target_decl | import_decl | function | schedule | global_decl | struct_decl | extern_decl | test_decl)*
+start: _NL? (target_decl | import_decl | function | schedule | global_decl | struct_decl | union_decl | enum_decl
+            | extern_decl | test_decl)*
 
 // test "somme" { ... assert(s == 10) ... } : run on the machine by `cpu-lang test`
 test_decl: "test" STRING block _NL
@@ -18,6 +19,15 @@ ELLIPSIS.3: "..."  // above NAME, which accepts dots
 struct_decl: expect* "struct" NAME "{" sfield ("," sfield)* "}" _NL
            | expect* "struct" NAME "{" _NL (sfield _NL)+ "}" _NL
 sfield: NAME ":" kind
+
+// enum Op { Add, Sub, Mul = 7 }  /  enum Op: u8 { ... } (one per line too): Op.Add is a constant, Op a type
+enum_decl: "enum" NAME [":" NAME] "{" variant ("," variant)* "}" _NL
+         | "enum" NAME [":" NAME] "{" _NL (variant _NL)+ "}" _NL
+variant: NAME ["=" INT]
+
+// union Value { Int: i64, Real: f64 }: a tag (Value.Int, Value.Real), then the payload, shared
+union_decl: expect* "union" NAME "{" sfield ("," sfield)* "}" _NL
+          | expect* "union" NAME "{" _NL (sfield _NL)+ "}" _NL
 
 // const N = 64 ; const T: [u8; 4] = [1, 2, 3, 4] ; const MSG = "salut" ; global hits: u64 = 0
 global_decl: GKIND NAME [":" kind] ["align" INT] ["=" ginit] _NL   // align 64: on a cache line

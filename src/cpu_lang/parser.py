@@ -65,6 +65,9 @@ def _int(tok: Token) -> int:
     return int(str(tok), 0)
 
 
+ENUM_BASES = ("u8", "u16", "u32", "u64", "i8", "i16", "i32", "i64")
+
+
 @v_args(meta=True)
 class _ToSyntax(Transformer[Token, s.Module]):
     def start(self, meta: Meta, items: list[Any]) -> s.Module:
@@ -78,6 +81,14 @@ class _ToSyntax(Transformer[Token, s.Module]):
                 module.globals.append(item)
             elif isinstance(item, s.Struct):
                 module.structs.append(item)
+            elif isinstance(item, tuple) and isinstance(item[0], s.Enum):  # enum, or union (+ its tag)
+                module.enums.append(item[0])
+                module.globals += [
+                    s.Global(f"{item[0].constants}.{n}", item[0].base, None, (v,), True, item[0].line)
+                    for n, v in item[0].variants
+                ]
+                if item[1] is not None:
+                    module.structs.append(item[1])
             elif isinstance(item, _Extern):
                 module.externs.append(item.function)
             elif isinstance(item, _Import):
@@ -271,6 +282,40 @@ class _ToSyntax(Transformer[Token, s.Module]):
         if len(set(names)) != len(names):
             raise ParseError(f"struct {name}: champ en double", meta.line, meta.column)
         return s.Struct(str(name), tuple(fields), meta.line, expects)
+
+    def enum_decl(self, meta: Meta, ch: list[Any]) -> tuple[s.Enum, None]:
+        name, base, *variants = ch
+        base = str(base) if base is not None else "u64"
+        if base not in ENUM_BASES:
+            raise ParseError(f"enum {name}: type de base '{base}' (un entier : u8, u16, u32, u64...)", meta.line, 1)
+        out: list[tuple[str, int]] = []
+        nxt = 0
+        for vname, value in variants:
+            nxt = value if value is not None else nxt
+            if vname in dict(out):
+                raise ParseError(f"enum {name}: variante '{vname}' en double", meta.line, 1)
+            if nxt in dict(out).values():
+                raise ParseError(f"enum {name}: {vname} = {nxt}, valeur déjà prise", meta.line, 1)
+            out.append((vname, nxt))
+            nxt += 1
+        return s.Enum(str(name), base, tuple(out), meta.line), None
+
+    def variant(self, meta: Meta, ch: list[Token]) -> tuple[str, int | None]:
+        name, value = ch
+        return str(name), (_int(value) if value is not None else None)
+
+    def union_decl(self, meta: Meta, ch: list[Any]) -> tuple[s.Enum, s.Struct]:
+        expects = tuple(c for c in ch if isinstance(c, s.Expect))
+        name, *fields = [c for c in ch if not isinstance(c, s.Expect)]
+        names = [f[0] for f in fields]
+        if len(set(names)) != len(names) or "tag" in names:
+            raise ParseError(f"union {name}: variante en double, ou nommée tag (le champ de l'étiquette)", meta.line, 1)
+        if len(fields) > 256:
+            raise ParseError(f"union {name}: plus de 256 variantes", meta.line, 1)
+        tag = s.Enum(
+            f"{name}#tag", "u8", tuple((n, k) for k, n in enumerate(names)), meta.line, str(name), f"union {name}"
+        )
+        return tag, s.Struct(str(name), (("tag", tag.name), *fields), meta.line, expects, union=True)
 
     def sfield(self, meta: Meta, ch: list[Any]) -> tuple[str, str]:
         return str(ch[0]), str(ch[1])
@@ -570,9 +615,10 @@ def parse(source: str, *, expand: bool = True, base: Path | None = None, _seen: 
 
 
 def expand_module(module: s.Module) -> s.Module:
+    from cpu_lang import enums  # noqa: PLC0415
     from cpu_lang.comptime import ComptimeError, expand  # noqa: PLC0415  (comptime imports this module)
 
     try:
-        return expand(module)
+        return expand(enums.resolve(module))  # before the folding: match arms still name their variants
     except ComptimeError as e:
         raise ParseError(str(e), e.line, 1) from None

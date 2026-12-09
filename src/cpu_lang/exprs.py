@@ -81,7 +81,11 @@ def register_structs(structs: list[s.Struct]) -> list[tuple[int, str]]:
     STRUCTS.clear()
     STRUCT_ALIGN.clear()
     errors: list[tuple[int, str]] = []
+    UNIONS.clear()
     for st in structs:
+        if st.union:
+            errors += _register_union(st)
+            continue
         offset, align = 0, 1
         fields: dict[str, tuple[str, int]] = {}
         for fname, kind in st.fields:
@@ -104,11 +108,40 @@ def register_structs(structs: list[s.Struct]) -> list[tuple[int, str]]:
 
 
 STRUCT_ALIGN: dict[str, int] = {}
+UNIONS: set[str] = set()  # tagged unions among STRUCTS: their variants share one offset
 LAYOUT_METRICS = ("size", "padding", "align")
 
 
+def _register_union(st: s.Struct) -> list[tuple[int, str]]:
+    """The tag at offset 0, then every variant at the first offset aligned for all of them;
+    the size rounded to the largest alignment (like a C struct { tag; union { ... } })."""
+    (_, tag_kind), *variants = st.fields
+    errors: list[tuple[int, str]] = []
+    align = 1
+    for fname, kind in variants:
+        t = type_of(kind)
+        if t is None or (t.cls is RegClass.VEC and not t.scalar):
+            errors.append((st.line, f"union {st.name}: variante '{fname}' de type '{kind}' (entier, f32, f64, ptr<T>)"))
+            continue
+        align = max(align, ELEM_SIZE.get(kind, 8))
+    tag_size = ELEM_SIZE[tag_kind]
+    at = -(-tag_size // align) * align
+    fields = {"tag": (tag_kind, 0)} | {f: (k, at) for f, k in variants if type_of(k) is not None}
+    largest = max((ELEM_SIZE.get(k, 8) for f, k in variants if f in fields), default=0)
+    STRUCTS[st.name] = fields
+    STRUCT_ALIGN[st.name] = max(align, tag_size)
+    ELEM_SIZE[st.name] = -(-(at + largest) // STRUCT_ALIGN[st.name]) * STRUCT_ALIGN[st.name]
+    UNIONS.add(st.name)
+    return errors + _check_layout(st)
+
+
 def struct_padding(name: str) -> int:
-    """Bytes of a struct that no field uses (holes before fields, and at the end)."""
+    """Bytes of a struct that no field uses (holes before fields, and at the end). A union:
+    besides its tag, its largest variant (a smaller one leaves more unused, by its nature)."""
+    if name in UNIONS:
+        (tag_kind, _), *variants = STRUCTS[name].values()
+        largest = max((ELEM_SIZE.get(k, 8) for k, _ in variants), default=0)
+        return ELEM_SIZE[name] - ELEM_SIZE[tag_kind] - largest
     return ELEM_SIZE[name] - sum(ELEM_SIZE.get(kind, 8) for kind, _ in STRUCTS[name].values())
 
 
@@ -135,6 +168,13 @@ def _check_layout(st: s.Struct) -> list[tuple[int, str]]:
 def struct_holes(name: str) -> list[tuple[str | None, int]]:
     """(field, bytes of padding before it), then (None, padding at the end)."""
     out: list[tuple[str | None, int]] = []
+    if name in UNIONS:
+        (_, (tag_kind, _)), *variants = STRUCTS[name].items()
+        if not variants:
+            return [("tag", 0), (None, ELEM_SIZE[name] - ELEM_SIZE[tag_kind])]
+        first, (_, at) = variants[0]
+        largest = max(ELEM_SIZE.get(k, 8) for _, (k, _) in variants)
+        return [("tag", 0), (first, at - ELEM_SIZE[tag_kind]), (None, ELEM_SIZE[name] - at - largest)]
     end = 0
     for fname, (kind, offset) in STRUCTS[name].items():
         out.append((fname, offset - end))
@@ -2756,6 +2796,17 @@ def lower_match_dispatch(fn: _Fn, stmt: s.Match, labels: list[str], end: str, ta
                 return []
             cases[case.value] = j
     default = next((labels[j] for j, arm in enumerate(stmt.arms) if not arm.values), end)
+    for line, msg in stmt.misuse:
+        fn.error(line, msg)
+    note = ""
+    if stmt.enum is not None:
+        note = f" ; {stmt.enum} : {stmt.total - len(stmt.missing)}/{stmt.total} variantes"
+        if stmt.missing and default == end:
+            fn.error(
+                stmt.line,
+                f"match ({stmt.value}) sur {stmt.enum} : {', '.join(stmt.missing)} sans bras ; "
+                "ajoute-les, ou un `else =>` si les ignorer est voulu",
+            )
     temps: list[str] = []
 
     def temp() -> RegOp:
@@ -2789,7 +2840,7 @@ def lower_match_dispatch(fn: _Fn, stmt: s.Match, labels: list[str], end: str, ta
         lo, hi = (values[0], values[-1]) if values else (0, -1)
         span = hi - lo + 1
         if len(values) >= MIN_TABLE and span <= 2 * len(values) and span <= MAX_TABLE:
-            low.origin = f"match ({stmt.value})  [table de sauts : {span} entrées, 1 saut indirect]"
+            low.origin = f"match ({stmt.value})  [table de sauts : {span} entrées, 1 saut indirect{note}]"
             idx = v
             if lo:
                 idx = temp()
@@ -2808,7 +2859,7 @@ def lower_match_dispatch(fn: _Fn, stmt: s.Match, labels: list[str], end: str, ta
             low.out.append(ir)
             fn.tables.append(table)
         else:
-            low.origin = f"match ({stmt.value})  [{len(values)} comparaison(s) : valeurs dispersées]"
+            low.origin = f"match ({stmt.value})  [{len(values)} comparaison(s) : valeurs dispersées{note}]"
             for k in values:
                 if _fits32(k):
                     low.emit("cmp", v, ImmOp(k))
