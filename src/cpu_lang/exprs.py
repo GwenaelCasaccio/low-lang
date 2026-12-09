@@ -1500,7 +1500,10 @@ class Lowerer:
             if field in SUBSTRUCTS.get(bt.pointee, {}):
                 kind = SUBSTRUCTS[bt.pointee][field][0]
                 inner = ", ".join(f"{field}.{k}" for k in STRUCTS[kind])
-                raise self.fail(f"'{base}[...].{field}' est une struct {kind} : choisis un champ ({inner})")
+                raise self.fail(
+                    f"'{base}[...].{field}' est une struct {kind} : choisis un champ ({inner}), "
+                    f"ou copie-la entière (@copy puis v = {base}[...].{field}, v: {kind})"
+                )
             if field is None:
                 raise self.fail(f"'{base}[...]' est une struct {bt.pointee} : choisis un champ ({', '.join(fields)})")
             if field not in fields:
@@ -2214,11 +2217,17 @@ class Lowerer:
                 self.convert_float(TYPES[kind], arg, t)
 
     def struct_of(self, e: s.Expr) -> str | None:
-        """p[i] (no field) of a ptr<Struct> or an array of structs: the struct's name."""
-        if not isinstance(e, s.Index) or e.field is not None:
+        """p[i] of a ptr<Struct> or an array of structs, or p[i].pos, a struct held inside
+        one: the struct's name."""
+        if not isinstance(e, s.Index):
             return None
         bt = self.fn.types.get(e.base)
-        return bt.pointee if bt is not None and bt.pointee in STRUCTS else None
+        if bt is None or bt.pointee not in STRUCTS:
+            return None
+        if e.field is None:
+            return bt.pointee
+        inner = SUBSTRUCTS.get(bt.pointee, {}).get(e.field)
+        return inner[0] if inner is not None else None
 
     def struct_copy(self, stmt: s.Assign) -> list[IrInstr]:
         """`@copy p[i] = q[j]`: the struct copied by pieces, the widest first (ymm 32 bytes,
@@ -2229,7 +2238,9 @@ class Lowerer:
             src = self.struct_of(stmt.value)
             if name is None or src != name:
                 what = f"struct {name}" if name else "un élément de struct"
-                raise self.fail(f"'{stmt}' : copie d'une struct vers {what} du même type (p[i] = q[j])")
+                raise self.fail(
+                    f"'{stmt}' : copie d'une struct vers {what} du même type (p[i] = q[j], p[i].pos = v[0])"
+                )
             assert isinstance(stmt.target, s.Index) and isinstance(stmt.value, s.Index)
             size = ELEM_SIZE[name]
             plan = copy_plan(size)
@@ -2241,9 +2252,8 @@ class Lowerer:
                 )
             self.origin = f"{stmt}  [struct {name} : {size} o en {len(plan)} morceau(x), {pieces}]"
             self.type = TYPES["f32x8"]  # element addresses without a size (no narrow read)
-            first = next(iter(STRUCTS[name]))
-            dst = self.index_mem(stmt.target.base, stmt.target.index, first)
-            srcm = self.index_mem(stmt.value.base, stmt.value.index, first)
+            dst = self.index_mem(stmt.target.base, stmt.target.index, stmt.target.field, whole=True)
+            srcm = self.index_mem(stmt.value.base, stmt.value.index, stmt.value.field, whole=True)
             vec = gpr = None
             for offset, n in plan:
                 size_name = {32: "ymmword", 16: "xmmword"}.get(n) or SIZE_NAME[n]

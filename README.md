@@ -781,8 +781,10 @@ de plus qu'un champ simple, le décalage est additionné à la compilation. `cpu
 montre les champs aplatis et les trous (3 o après `tag`, que l'alignement de `Vec2` impose, puis
 4 avant `mass`). L'ordre des déclarations est libre ; une struct qui se contient elle-même par
 valeur, directement ou non, est une erreur (`A -> B -> A`), un `ptr<A>` brise le cycle. Une
-struct intérieure entière n'est pas une valeur (`z = p[0].pos` : choisis un champ), mais son
-adresse en est une.
+struct intérieure entière se copie avec `@copy`, vers une autre ou vers une variable struct
+(`@copy` puis `t = b[i].pos`, `b[i].pos = b[j].vel`) : `[struct Vec2 : 8 o en 1 morceau(x)]`,
+un seul `mov` de 8 octets aller et retour ; sans `@copy`, une erreur dit ce que la copie coûte.
+Ailleurs elle n'est pas une valeur (`z = p[0].pos` : choisis un champ) ; son adresse en est une.
 
 ### Pointeurs : accès chaînés et adresses
 

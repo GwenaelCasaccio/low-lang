@@ -72,6 +72,61 @@ test "structs imbriquées" {
 
 FUNCS = SRC.split("test ", maxsplit=1)[0]
 
+COPY = """
+struct Vec2 {
+    x: f32
+    y: f32
+}
+
+struct Body {
+    tag: u8
+    pos: Vec2
+    vel: Vec2
+    mass: f64
+}
+
+global B: [Body; 4]
+
+fn swap_pos(b: ptr<Body>, i: u64, j: u64) {
+    var t: Vec2
+    @copy
+    t = b[i].pos
+    @copy
+    b[i].pos = b[j].pos
+    @copy
+    b[j].pos = t
+}
+
+fn vel_to_pos(b: ptr<Body>, i: u64) {
+    @copy
+    b[i].pos = b[i].vel
+}
+
+fn sum_x(v: ptr<Vec2>) -> f32 {
+    return v[0].x + v[1].x
+}
+
+test "copie de structs intérieures" {
+    B[0].pos.x = 1.0
+    B[0].pos.y = 2.0
+    B[1].pos.x = 3.0
+    B[1].pos.y = 4.0
+    B[1].vel.x = 7.0
+    B[1].vel.y = 8.0
+    B[0].mass = 5.0
+    swap_pos(B, 0, 1)
+    assert(B[0].pos.x == 3.0)
+    assert(B[0].pos.y == 4.0)
+    assert(B[1].pos.x == 1.0)
+    assert(B[1].pos.y == 2.0)
+    assert(B[0].mass == 5.0)
+    vel_to_pos(B, 1)
+    assert(B[1].pos.x == 7.0)
+    assert(B[1].pos.y == 8.0)
+    assert(B[1].vel.y == 8.0)
+}
+"""
+
 
 def _errors(src: str) -> list[str]:
     _, diags = compile_source(src)
@@ -117,4 +172,26 @@ def test_a_cycle_by_value_is_an_error() -> None:
 
 def test_a_whole_inner_struct_is_not_a_value() -> None:
     src = FUNCS + "fn g(p: ptr<Body>) -> f32 {\n    var z: f32 = p[0].pos\n    return z\n}\n"
-    assert any("est une struct Vec2 : choisis un champ (pos.x, pos.y)" in e for e in _errors(src))
+    assert any("est une struct Vec2 : choisis un champ (pos.x, pos.y), ou copie-la entière" in e for e in _errors(src))
+
+
+@needs_cc
+def test_inner_struct_copies_run(tmp_path: Path) -> None:
+    path = tmp_path / "c.cl"
+    path.write_text(COPY)
+    outcomes, diags, _ = testing.run(path)
+    assert not [d for d in diags if d.level is Level.ERROR], diags
+    assert [o.ok for o in outcomes] == [True], outcomes
+
+
+def test_inner_struct_copy_is_one_move() -> None:
+    f = compile_ok(COPY.split("test ", maxsplit=1)[0]).function("vel_to_pos")
+    assert f is not None
+    moves = [i for i in f.code()[0] if i.mnemonic == "mov"]
+    assert len(moves) == 2  # 8 bytes: one load, one store
+    assert moves[0].origin is not None and "[struct Vec2 : 8 o en 1 morceau(x), 8 o]" in moves[0].origin
+
+
+def test_inner_struct_copy_needs_copy() -> None:
+    src = COPY.split("test ", maxsplit=1)[0].replace("    @copy\n    b[i].pos = b[i].vel", "    b[i].pos = b[i].vel")
+    assert any("copie une struct Vec2 entière : 8 octets" in e for e in _errors(src))
