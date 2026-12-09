@@ -461,7 +461,7 @@ def setup(fn: IrFunction, data: dict[str, int]) -> tuple[dict[str, int], list[Bu
             # 4 GiB apart: same bits 11..0, like large page-aligned allocations; `@data(a.offset = 64)`
             # moves one (4K aliasing between arrays depends on these offsets)
             base = BUFFER_BASE + len(buffers) * BUFFER_STRIDE + data.get(f"{name}.offset", 0)
-            buffers.append(Buffer(name, base, fn.contents.get(name), length))
+            buffers.append(Buffer(name, base, fn.contents.get(name), length, elem=fn.elems.get(name, 8)))
             regs[info.canonical] = base
     for g in fn.globals.values():  # .rodata / .data / .bss: one block, after the code
         values = g.values or (0,) * (g.count or 1)

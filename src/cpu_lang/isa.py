@@ -143,6 +143,8 @@ TABLE: dict[str, Semantics] = {
     "vpcmpgtd": _AVX3,
     "vpcmpeqd": _AVX3,  # lane > lane (signed): all ones / zeros (masks of tail = mask)
     "vpcmpgtq": _AVX3,
+    "vpcmpeqb": _AVX3,  # byte == byte: 0xff / 0x00 (32 lanes in a ymm)
+    "vpbroadcastb": _MOVE,
     "vpbroadcastd": _MOVE,
     "vpbroadcastq": _MOVE,
     "vmaskmovps": _AVX3,  # load: dest, mask, [m]; store: [m], mask, src (lanes off: untouched)
@@ -175,6 +177,7 @@ TABLE: dict[str, Semantics] = {
     **{f"vcmp{t}": _sem(arity=(4,)) for t in ("ps", "pd", "ss", "sd")},  # predicate as immediate
     "vmovmskps": _MOVE,  # sign bit of each lane -> bits of a general register
     "vmovmskpd": _MOVE,
+    "vpmovmskb": _MOVE,  # top bit of each byte -> 32 bits of a general register
     "vunpckhps": _AVX3,
     "vunpckhpd": _AVX3,
     "vshufps": _sem(arity=(4,)),

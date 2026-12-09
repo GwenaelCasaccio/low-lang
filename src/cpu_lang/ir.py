@@ -225,6 +225,7 @@ class IrFunction:
     # `a: ptr<f32> align 32`: parameter -> (where it is at the entry: register or [rsp + k], N, line)
     aligns: dict[str, tuple[str, int, int]] = field(default_factory=dict)
     tables: list[JumpTable] = field(default_factory=list)  # jump tables of the match statements (.rodata)
+    elems: dict[str, int] = field(default_factory=dict)  # pointer parameter -> element size (sim: byte loads)
 
     def loops(self) -> list[IrLoop]:
         found: list[IrLoop] = []

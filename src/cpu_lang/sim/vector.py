@@ -7,9 +7,10 @@ hardware does. The lane width comes from the instruction (ps: 4 bytes, pd: 8 byt
 the register: a copy (vmovaps) carries the tuple as it is.
 
 What is followed: loads (buffers described by @data, globals, floats spilled to the stack),
-broadcasts, + - * / min max sqrt fma, conversions, comparisons (vcmpps, vpcmpeqd, vpcmpgtd),
-vmovmskps, and vucomiss / vcomiss, whose flags then decide the branches. Anything else makes
-its result unknown; a branch on an unknown value still needs @branch(...).
+broadcasts, + - * / min max sqrt fma, conversions, comparisons (vcmpps, vpcmpeqd, vpcmpgtd,
+vpcmpeqb on 32 byte lanes, loaded from a buffer of bytes), vmovmskps, vpmovmskb, and
+vucomiss / vcomiss, whose flags then decide the branches. Anything else makes its result unknown;
+a branch on an unknown value still needs @branch(...).
 """
 
 from __future__ import annotations
@@ -23,7 +24,7 @@ from cpu_lang.ir import ImmOp, IrInstr, MemOp, RegOp
 from cpu_lang.registers import RegClass
 
 if TYPE_CHECKING:
-    from cpu_lang.sim.interp import _Machine
+    from cpu_lang.sim.interp import Buffer, _Machine
 
 type Lane = float | int | None
 TRUE = -math.nan  # all ones: a negative NaN
@@ -40,6 +41,8 @@ def f32(x: float) -> float:
 
 def _elem(m: str) -> tuple[int, bool]:
     """Element size and scalar form of a float instruction: vaddss (4, True), vmulpd (8, False)."""
+    if m in ("vpbroadcastb", "vpcmpeqb", "vpmovmskb"):
+        return 1, False
     if m.endswith(("ss", "ss2sd")) or m in ("vbroadcastss", "vmovd", "vpbroadcastd"):
         return 4, m.endswith("ss")
     if m.endswith(("sd", "sd2ss")) or m in ("vbroadcastsd", "vmovq", "vpbroadcastq"):
@@ -121,6 +124,27 @@ class VectorUnit:
                 return b.float_value(address, size)
         return None
 
+    def _buffer(self, address: int) -> Buffer | None:
+        return next((b for b in self.m.buffers if b.contains(address)), None)
+
+    def _byte(self, op: MemOp) -> int | None:
+        address = self.m.address(op)
+        b = self._buffer(address)
+        return b.value(address, 1) if b is not None else None
+
+    def _bytes(self, op: RegOp | MemOp, bits: int) -> tuple[Lane, ...]:
+        """A register as 32 byte lanes (vpcmpeqb, vpmovmskb): what a byte load or a byte
+        broadcast left there; other lanes (floats, dwords) are not split: unknown."""
+        n = bits // 8
+        if isinstance(op, MemOp):
+            base = self.m.address(op)
+            b = self._buffer(base)
+            return tuple(b.value(base + k, 1) if b is not None else None for k in range(n))
+        held = self.regs.get(op.info.canonical, ())
+        if len(held) == n and all(v is None or isinstance(v, int) for v in held):
+            return held
+        return (None,) * n
+
     def set(self, dest: RegOp, lanes: tuple[Lane, ...]) -> None:
         self.regs[dest.info.canonical] = lanes
 
@@ -156,6 +180,11 @@ class VectorUnit:
 
     def _to_gpr(self, m: str, ops: tuple, size: int, count: int) -> int | None:  # type: ignore[type-arg]
         src = ops[1]
+        if m == "vpmovmskb":  # the top bit of each byte
+            signs = [None if v is None else int(_int_lane(int(v), 1) < 0) for v in self._bytes(src, src.info.bits)]
+            if any(s is None for s in signs):
+                return None
+            return sum(int(s or 0) << k for k, s in enumerate(signs))
         if m in ("vmovmskps", "vmovmskpd"):
             n = src.info.bits // (32 if m.endswith("ps") else 64)
             signs = [_sign(v) for v in self.lanes(src, 4 if m.endswith("ps") else 8, n)]
@@ -191,11 +220,17 @@ class VectorUnit:
         if m.startswith(("vmovup", "vmovap", "vmovdq")) and len(srcs) == 1:
             if isinstance(srcs[0], RegOp):
                 return self.regs.get(srcs[0].info.canonical, ())
+            if (b := self._buffer(self.m.address(srcs[0]))) is not None and b.elem == 1:  # bytes: 32 lanes
+                base = self.m.address(srcs[0])
+                return tuple(b.value(base + k, 1) for k in range(dest.info.bits // 8))
             return self.lanes(
                 srcs[0],
                 4 if m.startswith("vmovdq") else size,
                 dest.info.bits // (8 * (4 if m.startswith("vmovdq") else size)),
             )
+        if m == "vpbroadcastb":  # the low byte of an integer lane (vmovd), or a byte in memory
+            v = self.lanes(srcs[0], 4, 1)[0] if isinstance(srcs[0], RegOp) else self._byte(srcs[0])
+            return (None if not isinstance(v, int) else v & 0xFF,) * (dest.info.bits // 8)
         if m in ("vbroadcastss", "vbroadcastsd", "vpbroadcastd", "vpbroadcastq"):
             v = self.lanes(srcs[0], size, 1)[0]
             return (v,) * (dest.info.bits // (8 * size))
@@ -236,9 +271,12 @@ class VectorUnit:
         return ()  # not followed: every lane unknown
 
     def _int_compare(self, m: str, srcs: tuple, dest: RegOp) -> tuple[Lane, ...]:  # type: ignore[type-arg]
-        n = 8 if m.endswith("q") else 4
-        a = self.lanes(srcs[0], n, dest.info.bits // (8 * n))
-        b = self.lanes(srcs[1], n, dest.info.bits // (8 * n))
+        n = 8 if m.endswith("q") else 1 if m.endswith("b") else 4
+        if n == 1:
+            a, b = self._bytes(srcs[0], dest.info.bits), self._bytes(srcs[1], dest.info.bits)
+        else:
+            a = self.lanes(srcs[0], n, dest.info.bits // (8 * n))
+            b = self.lanes(srcs[1], n, dest.info.bits // (8 * n))
         equal = "eq" in m
         out: list[Lane] = []
         for x, y in zip(a, b, strict=True):

@@ -813,14 +813,21 @@ def vectorized_while(w: s.While, env: Env, decls: dict[str, str]) -> tuple[s.Stm
     elif elem in ("i32", "u32") and op in ("==", "!="):
         lanes, vtype, movmsk = 8, "i32x8", "vmovmskps"
         cmp = [s.Instr("vpcmpeqd", (s.Name(f"{i}.m"), s.Name(f"{i}.m"), s.Name(f"{i}.k")), line)]
+    elif elem in ("u8", "i8") and op in ("==", "!="):  # bytes: 32 per test, one bit each (vpmovmskb)
+        lanes, vtype, movmsk = 32, "u8x32", "vpmovmskb"
+        cmp = [s.Instr("vpcmpeqb", (s.Name(f"{i}.m"), s.Name(f"{i}.m"), s.Name(f"{i}.k")), line)]
     else:
         what = f"{elem} avec {op}" if elem else f"'{base}' (pas un pointeur typé)"
-        raise ComptimeError(f"@vectorize : éléments f32 / f64, ou i32 / u32 avec == / != (ici {what})", line)
+        raise ComptimeError(f"@vectorize : éléments f32 / f64, ou i32 / u32 / u8 / i8 avec == / != (ici {what})", line)
+    key_decl: tuple[s.Stmt, ...] = ()
+    if isinstance(key, s.Imm) and elem not in ("f32", "f64"):  # s[i] == 32: the constant in a variable
+        key_decl = (s.VarDecl(f"{i}.c", "u8" if lanes == 32 else "u32", line, init=key),)
+        key = s.Name(f"{i}.c")
     if isinstance(key, s.Imm) and elem in ("f32", "f64"):
         key = s.FloatLit(float(key.value))  # a[i] != 0 on floats: 0.0
     idx, m, bits = s.Name(i), s.Name(f"{i}.m"), s.Name(f"{i}.b")
     body: list[s.Stmt] = [s.Assign(m, "", s.Index(base, idx, None), line), *cmp, s.Instr(movmsk, (bits, m), line)]
-    if elem in ("i32", "u32") and op == "==":  # vpcmpeqd marks the equal lanes: exit on the others
+    if elem in ("i32", "u32", "u8", "i8") and op == "==":  # vpcmpeq marks the equal lanes: exit on the others
         body.append(s.Assign(bits, "^", s.Imm((1 << lanes) - 1), line))
     body.append(s.Assign(idx, "+", s.Imm(lanes), line))
     fits = s.Cond(s.BinOp("+", idx, s.Imm(lanes)), "<=", bound, line)
@@ -834,9 +841,10 @@ def vectorized_while(w: s.While, env: Env, decls: dict[str, str]) -> tuple[s.Stm
     )
     rest = s.Loop(w.body, w.cond, (), line, "@vectorize, reste", 1)
     return (
+        *key_decl,
         s.VarDecl(f"{i}.k", vtype, line, init=s.Call("splat", key)),
         s.VarDecl(f"{i}.m", vtype, line),
-        s.VarDecl(f"{i}.b", "u64", line, init=s.Imm(0)),
+        s.VarDecl(f"{i}.b", "u32" if lanes == 32 else "u64", line, init=s.Imm(0)),  # 32 bits: xor edx, -1
         s.If(fits, (main,), (), None, line),
         s.If(s.Cond(bits, "!=", s.Imm(0), line), found, (), None, line),
         s.If(w.cond, (rest,), (), None, line),

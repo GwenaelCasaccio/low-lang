@@ -32,6 +32,9 @@ fn check_all() -> u64 {
     if (str_hash("a", 1) != 12638187200555641996) { bad += 16 }
     if (str_find("le chat", 7, 32) != 2) { bad += 32 }
     if (str_find("abc", 3, 32) != 3) { bad += 64 }
+    if (str_find("0123456789012345678901234567890123456789 la fin", 47, 32) != 40) { bad += 4096 }
+    var digits: ptr<u8> = "0123456789012345678901234567890123456789012345678901234567890123456789"
+    if (str_find(digits, 70, 120) != 70) { bad += 8192 }
     var (v: u64, used: u64) = str_parse_u64("4096 + x", 8)
     if (v != 4096 || used != 4) { bad += 128 }
     var c: ptr<u8> = str_concat(&ar, "bon", 3, "jour", 4)

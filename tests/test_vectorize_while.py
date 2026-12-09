@@ -8,7 +8,7 @@ from pathlib import Path
 import pytest
 
 from cpu_lang import testing
-from cpu_lang.ir import IrLoop, Level
+from cpu_lang.ir import ImmOp, IrLoop, Level
 from cpu_lang.parser import ParseError
 from cpu_lang.sim import analyze_loop
 from cpu_lang.uarch import GOLDEN_COVE
@@ -127,7 +127,7 @@ def test_shape_errors(body: str, message: str) -> None:
 
 @pytest.mark.parametrize(
     ("elem", "op", "message"),
-    [("u8", "!=", "ici u8 avec !="), ("i32", "<", "ici i32 avec <")],
+    [("u8", "<", "ici u8 avec <"), ("i32", "<", "ici i32 avec <"), ("u16", "!=", "ici u16 avec !=")],
 )
 def test_element_errors(elem: str, op: str, message: str) -> None:
     src = (
@@ -136,3 +136,74 @@ def test_element_errors(elem: str, op: str, message: str) -> None:
     )
     with pytest.raises(ParseError, match=message):
         compile_source(src)
+
+
+BYTES = """
+fn find(s: ptr<u8>, n: u64, c: u8) -> u64 {
+    var i: u64 = 0
+    @vectorize
+    while (i < n && s[i] != c) {
+        i += 1
+    }
+    return i
+}
+
+fn skip_spaces(s: ptr<u8>, n: u64) -> u64 {
+    var i: u64 = 0
+    @vectorize
+    while (i < n && s[i] == 32) {
+        i += 1
+    }
+    return i
+}
+
+global TEXT: [u8; 100]
+
+test "recherche d'octets vectorisée" {
+    var k: u64 = 0
+    while (k < 100) {
+        TEXT[k] = 32
+        k += 1
+    }
+    TEXT[77] = 120
+    TEXT[90] = 121
+    assert(find(TEXT, 100, 120) == 77)
+    assert(find(TEXT, 100, 121) == 90)
+    assert(find(TEXT, 100, 122) == 100)
+    assert(find(TEXT, 70, 120) == 70)
+    assert(find(TEXT, 5, 32) == 0)
+    assert(skip_spaces(TEXT, 100) == 77)
+    assert(skip_spaces(TEXT, 40) == 40)
+    TEXT[3] = 0
+    assert(skip_spaces(TEXT, 100) == 3)
+    assert(find(TEXT, 100, 0) == 3)
+}
+"""
+
+
+@needs_cc
+def test_byte_searches_run(tmp_path: Path) -> None:
+    path = tmp_path / "b.cl"
+    path.write_text(BYTES)
+    outcomes, diags, _ = testing.run(path)
+    assert not [d for d in diags if d.level is Level.ERROR], diags
+    assert [o.ok for o in outcomes] == [True], outcomes
+
+
+def test_byte_loop_shape() -> None:
+    main, _ = _loops(BYTES.split("test ", maxsplit=1)[0], "skip_spaces")
+    assert main.role == "@vectorize, 32 u8 par test"
+    code = list(main.instrs())
+    assert [i.mnemonic for i in code if i.mnemonic.startswith("v")] == ["vmovups", "vpcmpeqb", "vpmovmskb"]
+    (xor,) = [i for i in code if i.mnemonic == "xor"]  # == : one 32-bit xor, no constant to load
+    assert isinstance(xor.operands[1], ImmOp) and xor.operands[1].value == 0xFFFFFFFF
+    assert not [i for i in code if i.mnemonic == "mov" and isinstance(i.operands[1], ImmOp)]
+
+
+def test_byte_loop_is_simulated() -> None:
+    src = "@data(n = 4096, s = const(1), c = 2)\n" + BYTES.split("test ", maxsplit=1)[0]
+    f = compile_ok(src).function("find")
+    assert f is not None
+    report = analyze_loop(f, f.loops()[0], GOLDEN_COVE)
+    assert report.memory is not None and report.memory.iterations == 128  # 4096 bytes, 32 per test
+    assert report.cycles_per_iter < 2.0  # 32 bytes: under 0.07 cycle each

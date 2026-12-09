@@ -57,11 +57,14 @@ fn str_hash(s: ptr<u8>, n: u64) -> u64 {
     return h
 }
 
-// l'indice du premier octet c, ou n s'il n'y en a pas
+// l'indice du premier octet c, ou n s'il n'y en a pas ; 32 octets par test (vpcmpeqb +
+// vpmovmskb + tzcnt), les derniers (moins de 32) un par un
 @data(n = 4096, s = const(1), c = 0)
 fn str_find(s: ptr<u8>, n: u64, c: u8) -> u64 {
     var i: u64 = 0
-    @expect(cycles_per_iter <= 1.5)
+    @vectorize
+    @expect(golden_cove: cycles_per_iter <= 2.0)
+    @expect(gracemont: cycles_per_iter <= 3.0)
     while (i < n && s[i] != c) {
         i += 1
     }

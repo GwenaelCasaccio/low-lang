@@ -62,6 +62,7 @@ TYPES = {
         Type("f64", RegClass.VEC, 128, "f64", scalar=True),
         # integer lanes: comparison masks (all ones = -1) and counters, + and - only
         Type("i32x8", RegClass.VEC, 256, "i32"),
+        Type("u8x32", RegClass.VEC, 256, "u8"),  # 32 bytes: a search for a byte (vpcmpeqb)
         Type("i64x4", RegClass.VEC, 256, "i64"),
     )
 }
@@ -1769,6 +1770,8 @@ class Lowerer:
         t = self.type
         if splat and at.cls is RegClass.GPR and at.width == 32 and t.elem == "i32" and t.bits == 256:
             return  # an i32 / u32 into i32x8: vmovd + vpbroadcastd
+        if splat and at.cls is RegClass.GPR and at.width == 8 and t.elem == "u8" and t.bits == 256:
+            return  # a u8 / i8 into u8x32: vmovd + vpbroadcastb
         if splat:
             if not at.scalar:
                 raise self.fail(
@@ -2004,6 +2007,8 @@ class Lowerer:
             return e not in self.narrow
         if isinstance(e, s.Name) and e.ident in self.fn.arrays:
             return False
+        if isinstance(e, s.Imm) and self.type.width == 32 and 0 <= e.value < (1 << 32):
+            return True  # a 32-bit operation: 0xffffffff is the imm32 -1, nothing to load
         return isinstance(e, s.Name) or (isinstance(e, s.Imm) and _fits32(e.value))
 
     def setcc(self, e: s.BinOp, t: RegOp) -> None:
@@ -2177,14 +2182,15 @@ class Lowerer:
     def splat(self, e: s.Call, t: RegOp) -> None:
         """A scalar copied into every lane: vbroadcastss / vbroadcastsd (from a register or memory)."""
         mnemonic = "vbroadcastsd" if self.type.elem == "f64" else "vbroadcastss"
-        if self.type.elem == "i32":  # an integer: into the vector unit first (vmovd), then every lane
+        if self.type.elem in ("i32", "u8"):  # an integer: into the vector unit first (vmovd), then every lane
             low = RegOp(sized(t.info.canonical, RegClass.VEC, 128))
+            broadcast, size = ("vpbroadcastd", "dword") if self.type.elem == "i32" else ("vpbroadcastb", "byte")
             if isinstance(e.arg, s.Name):
                 self.emit("vmovd", low, RegOp(sized(self.reg(e.arg).info.canonical, RegClass.GPR, 32)))
-                self.emit("vpbroadcastd", t, low)
+                self.emit(broadcast, t, low)
             else:
                 assert isinstance(e.arg, s.Mem)
-                self.emit("vpbroadcastd", t, self.operand(dataclasses.replace(e.arg, size="dword")))
+                self.emit(broadcast, t, self.operand(dataclasses.replace(e.arg, size=size)))
             return
         if isinstance(e.arg, s.Name):
             src = self.reg(e.arg)

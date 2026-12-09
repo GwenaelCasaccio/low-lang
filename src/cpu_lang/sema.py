@@ -1178,6 +1178,11 @@ def analyze(module: s.Module, *, avx512: bool = False) -> tuple[Program, list[Di
         body = _with_stack_args(body, fn.alloc, f.line)
         body = _with_entry_moves(body, fn.alloc, fn, f.line, f.params)
         ir = IrFunction(f.name, body, f.line, dict(fn.names), params, dict(f.data), dict(f.contents), allocated)
+        ir.elems = {
+            p.name: exprs.ELEM_SIZE.get(t.pointee, 8)
+            for p in f.params
+            if (t := exprs.type_of(p.kind)) is not None and t.pointee is not None
+        }
         ir.module = f.module
         places = exprs.arg_locations(f.params)
         for p in f.params:
