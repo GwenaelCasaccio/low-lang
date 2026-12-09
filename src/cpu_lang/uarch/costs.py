@@ -249,10 +249,13 @@ def lookup(ua: Uarch, instr: IrInstr, shape: str) -> Cost | None:
     ops = instr.operands
     if instr.mnemonic == "imul" and len(ops) == 2 and isinstance(ops[1], ImmOp):
         instr = dataclasses.replace(instr, operands=(ops[0], *ops))  # `imul r, imm` encodes `imul r, r, imm`
+    manual = ua.cost(instr.mnemonic, shape, _width(instr))
+    if manual is not None and manual.busy > 1:
+        return manual  # a unit that is not pipelined (the divider): uops.info gives no occupancy
     v = match(ua, instr)
     if v is not None:
         return from_uops_info(ua, instr, v)
-    return ua.cost(instr.mnemonic, shape, _width(instr))
+    return manual
 
 
 def _width(instr: IrInstr) -> int:

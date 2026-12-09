@@ -1137,8 +1137,8 @@ src/cpu_lang/
 - [x] Modules (`import`)
 - [x] Bibliothèque standard : std.reduce, std.vec (avec contrats P/E), std.mem, std.io (libc)
 - [x] Blocs de test (`test "nom" { assert(...) }`), exécutés sur la machine par `cpu-lang test`
-- [ ] `uarch import-uops` réimporte `div` et `vdivss`, qui masquent alors la table manuelle du diviseur
-  non pipeliné (latences absentes dans uops.info) : à exclure à l'extraction
+- [x] Une entrée manuelle qui occupe son port plusieurs cycles (`busy`, le diviseur) passe avant
+  la mesure uops.info : les tables complètes (conversions, divisions mesurées) sont réimportées
 - [ ] Comparaisons flottantes et NaN (`jp`) ; `assert` sur une expression (aujourd'hui des opérandes)
 - [x] Conversion entre types de pointeurs (`ptr<f32>(p)`), allocations typées alignées (`alloc_f32`)
 - [x] Écrire une expression dans un élément flottant (`a[i] = f32(i) * x`, `d[i] = 0.5`)

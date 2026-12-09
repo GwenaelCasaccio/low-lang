@@ -4,7 +4,7 @@ from pathlib import Path
 
 import pytest
 
-from cpu_lang.ir import IrInstr
+from cpu_lang.ir import IrInstr, RegOp
 from cpu_lang.sim.lower import UopKind, lower_body
 from cpu_lang.uarch import GOLDEN_COVE, costs, uops_info
 
@@ -117,3 +117,13 @@ def test_jcc_aliases_reach_uops_info_names() -> None:
     v = costs.match(GOLDEN_COVE, jne)
     assert v is not None
     assert v.form.startswith("JNZ")
+
+
+def test_the_divider_table_wins_over_measurements() -> None:
+    """uops.info measures div and vdivss too, but not how long the divider stays busy: the
+    manual entry (busy > 1) is kept, else divisions would look pipelined."""
+    data = costs.load("adl-p.json")
+    assert "div" in data and "vdivss" in data  # imported...
+    div = IrInstr("div", (RegOp("rcx"),), 1, "div rcx")
+    cost = costs.lookup(GOLDEN_COVE, div, "r")
+    assert cost is not None and cost.busy > 1 and cost.source != "uops.info"  # ... but not used
