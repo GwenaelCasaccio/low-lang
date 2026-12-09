@@ -15,6 +15,7 @@ fn sum_f32(a: ptr<f32>, n: u64) -> f32 {
     var s: f32
     @expect(golden_cove: cycles_per_element <= 0.0625)
     @expect(gracemont: cycles_per_element <= 0.125)
+    @expect(vector_bits == 256)  // ymm : 8 f32 ou 4 f64 par instruction
     s = sum(i in 0..n, unroll = U) a[i]
     return s
 }
@@ -25,6 +26,7 @@ fn sum_f64(a: ptr<f64>, n: u64) -> f64 {
     var s: f64
     @expect(golden_cove: cycles_per_element <= 0.125)
     @expect(gracemont: cycles_per_element <= 0.25)
+    @expect(vector_bits == 256)  // ymm : 8 f32 ou 4 f64 par instruction
     s = sum(i in 0..n, unroll = U) a[i]
     return s
 }
@@ -45,6 +47,7 @@ fn dot_f32(a: ptr<f32>, b: ptr<f32>, n: u64) -> f32 {
     var s: f32
     @expect(golden_cove: cycles_per_element <= 0.084)
     @expect(gracemont: cycles_per_element <= 0.25)
+    @expect(vector_bits == 256)  // ymm : 8 f32 ou 4 f64 par instruction
     s = sum(i in 0..n, unroll = U) a[i] * b[i]
     return s
 }
@@ -55,6 +58,7 @@ fn max_f32(a: ptr<f32>, n: u64) -> f32 {
     var s: f32
     @expect(golden_cove: cycles_per_element <= 0.0625)
     @expect(gracemont: cycles_per_element <= 0.125)
+    @expect(vector_bits == 256)  // ymm : 8 f32 ou 4 f64 par instruction
     s = max(i in 0..n, unroll = U) a[i]
     return s
 }
@@ -65,6 +69,7 @@ fn min_f32(a: ptr<f32>, n: u64) -> f32 {
     var s: f32
     @expect(golden_cove: cycles_per_element <= 0.0625)
     @expect(gracemont: cycles_per_element <= 0.125)
+    @expect(vector_bits == 256)  // ymm : 8 f32 ou 4 f64 par instruction
     s = min(i in 0..n, unroll = U) a[i]
     return s
 }

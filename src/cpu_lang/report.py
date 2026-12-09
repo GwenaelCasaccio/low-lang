@@ -56,6 +56,11 @@ def _summary(r: LoopReport) -> Table:
     if r.footprint is not None:
         t.add_row("code", _code_text(r))
     t.add_row("registres", f"{r.gpr_used}/16 gpr · {r.vec_used}/{r.uarch.vector_regs} vecteur")
+    if r.vector is not None and (r.vector.packed or r.vector.scalar):
+        v = r.vector
+        width = f"{v.bits} bits" if v.bits else "aucune opération vectorielle"
+        text = f"{width} · {v.packed} op. vectorielle(s), {v.scalar} flottante(s) scalaire(s) / itér."
+        t.add_row("vectorisation", Text(text, style="" if v.bits else "yellow"))
     if r.allocation:
         t.add_row("allocation", Text(", ".join(f"{v} → {reg}" for v, reg in r.allocation.items())))
     measured = sum(1 for li in r.body if li.measured)

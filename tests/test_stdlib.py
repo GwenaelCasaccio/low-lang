@@ -47,7 +47,7 @@ def test_std_contracts_hold_on_both_cores(module: str, key: str) -> None:
 def test_every_std_loop_has_a_contract_for_each_core() -> None:
     for module in ("reduce", "vec"):
         for fn in _functions(LIB / "std" / f"{module}.cl"):
-            cores = {e.uarch for e in fn.loops()[0].expects}
+            cores = {e.uarch for e in fn.loops()[0].expects} - {None, ""}  # unprefixed: both cores
             assert cores == set(UARCHS), (fn.name, cores)
 
 

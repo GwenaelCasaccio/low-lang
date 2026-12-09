@@ -13,6 +13,7 @@ fn add_f32(a: ptr<f32>, b: ptr<f32>, c: ptr<f32>, n: u64) {
     comptime U = 2
     @expect(golden_cove: cycles_per_element <= 0.105)
     @expect(gracemont: cycles_per_element <= 0.375)
+    @expect(vector_bits == 256)  // ymm : 8 f32 ou 4 f64 par instruction
     for i in 0..n, unroll = U {
         c[i] = a[i] + b[i]
     }
@@ -23,6 +24,7 @@ fn mul_f32(a: ptr<f32>, b: ptr<f32>, c: ptr<f32>, n: u64) {
     comptime U = 2
     @expect(golden_cove: cycles_per_element <= 0.105)
     @expect(gracemont: cycles_per_element <= 0.375)
+    @expect(vector_bits == 256)  // ymm : 8 f32 ou 4 f64 par instruction
     for i in 0..n, unroll = U {
         c[i] = a[i] * b[i]
     }
@@ -34,6 +36,7 @@ fn fma_f32(a: ptr<f32>, b: ptr<f32>, c: ptr<f32>, n: u64) {
     comptime U = 2
     @expect(golden_cove: cycles_per_element <= 0.125)
     @expect(gracemont: cycles_per_element <= 0.375)
+    @expect(vector_bits == 256)  // ymm : 8 f32 ou 4 f64 par instruction
     for i in 0..n, unroll = U {
         c[i] += a[i] * b[i]
     }
@@ -44,6 +47,7 @@ fn copy_f32(d: ptr<f32>, s: ptr<f32>, n: u64) {
     comptime U = 2
     @expect(golden_cove: cycles_per_element <= 0.0625)
     @expect(gracemont: cycles_per_element <= 0.16)
+    @expect(vector_bits == 256)  // ymm : 8 f32 ou 4 f64 par instruction
     for i in 0..n, unroll = U {
         d[i] = s[i]
     }
@@ -55,6 +59,7 @@ fn add_f64(a: ptr<f64>, b: ptr<f64>, c: ptr<f64>, n: u64) {
     comptime U = 2
     @expect(golden_cove: cycles_per_element <= 0.375)
     @expect(gracemont: cycles_per_element <= 0.75)
+    @expect(vector_bits == 256)  // ymm : 8 f32 ou 4 f64 par instruction
     for i in 0..n, unroll = U {
         c[i] = a[i] + b[i]
     }

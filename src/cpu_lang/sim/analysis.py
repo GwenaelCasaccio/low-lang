@@ -189,6 +189,7 @@ class LoopReport:
 
     gpr_used: int = 0
     vec_used: int = 0
+    vector: VectorShape | None = None  # packed (SIMD) and scalar floating-point work of the loop
 
     @property
     def fused_uops(self) -> float:
@@ -220,6 +221,39 @@ class LoopReport:
     @property
     def failed(self) -> bool:
         return any(not e.ok for e in self.expects)
+
+
+@dataclass(frozen=True)
+class VectorShape:
+    """What the loop asks of the vector units, per iteration (its body, as written)."""
+
+    bits: int  # widest packed operation: 0 (none), 128 (xmm), 256 (ymm), 512 (zmm)
+    packed: int  # packed operations (ps, pd, integer vp*, broadcasts): several elements each
+    scalar: int  # scalar floating-point operations (ss, sd): one element each
+    legacy_sse: int  # SSE encodings (addps...) without the VEX prefix
+
+
+_SCALAR_SUFFIX = ("ss", "sd")
+_PACKED_SUFFIX = ("ps", "pd")
+
+
+def vector_shape(loop: IrLoop) -> VectorShape:
+    bits = packed = scalar = legacy = 0
+    for i in loop.instrs():
+        widths = [o.info.bits for o in i.operands if isinstance(o, RegOp) and o.info.cls is RegClass.VEC]
+        if not widths:
+            continue
+        m = i.mnemonic
+        if not m.startswith("v"):
+            legacy += 1
+        if m.endswith(_SCALAR_SUFFIX) and not m.startswith("vbroadcast") and not m.startswith("vcvt"):
+            scalar += 1
+        elif m.startswith("vcvt") and m.endswith(_SCALAR_SUFFIX) and max(widths) <= 128 and "2s" in m:
+            scalar += 1  # vcvtsi2ss, vcvtss2sd: one element
+        elif m.endswith(_PACKED_SUFFIX) or m.startswith(("vp", "vbroadcast")) or m in ("vmovdqu", "vmovdqa"):
+            packed += 1
+            bits = max(bits, *widths)
+    return VectorShape(bits, packed, scalar, legacy)
 
 
 def spill_accesses(loop: IrLoop) -> int:
@@ -463,6 +497,10 @@ def analyze_loop(
         "uops_per_iter": float(report.fused_uops),
         "spills_per_iter": float(spill_accesses(loop)),
     }
+    shape = vector_shape(loop)
+    metrics["vector_bits"] = float(shape.bits)
+    metrics["packed_ops_per_iter"] = float(shape.packed)
+    metrics["scalar_fp_per_iter"] = float(shape.scalar)
     if loop.elements:
         metrics["cycles_per_element"] = report.cycles_per_iter / loop.elements
     if prof is not None:
@@ -504,6 +542,7 @@ def analyze_loop(
 
     regs = {o.info.canonical: o.info.cls for i in loop.instrs() for o in i.operands if isinstance(o, RegOp)}
     report.gpr_used = sum(1 for c in regs.values() if c is RegClass.GPR)
+    report.vector = vector_shape(loop)
     report.vec_used = sum(1 for c in regs.values() if c is RegClass.VEC)
     report.hints = _hints(report, pb, pset, fb, db)
     if report.other_cores:

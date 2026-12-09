@@ -742,6 +742,30 @@ circulaire est signalé. Chaque module est d'abord vérifié seul, et une erreur
 dans son propre fichier (`import bad : bad.cl:2: nom inconnu 'y'`). Les fonctions importées
 sont compilées et liées ; `sim` n'analyse que les boucles du fichier donné, sauf `-f nom`.
 
+### Vectorisation : le vérifier, ne pas l'espérer
+
+Le langage ne vectorise pas en cachette : `sum`, `for i in 0..n` et les types `f32x8` donnent
+des instructions vectorielles, une boucle `while` sur `a[i]` reste scalaire. Le rapport le
+montre (`vectorisation : 256 bits · 5 op. vectorielle(s), 0 flottante(s) scalaire(s) / itér.`)
+et un contrat le garantit :
+
+```
+@expect(vector_bits == 256)       // ymm : échoue si la boucle est scalaire (0) ou en xmm (128)
+@expect(scalar_fp_per_iter == 0)  // aucune opération ss / sd dans la boucle
+```
+
+Métriques : `vector_bits` (opération vectorielle la plus large : 0, 128, 256, 512),
+`packed_ops_per_iter`, `scalar_fp_per_iter`. Toutes les boucles flottantes de `std.reduce` et
+`std.vec` portent `@expect(vector_bits == 256)`.
+
+**SSE et AVX** : le code généré est entièrement en encodage VEX (`vaddps`, `vmovups`...), avec
+`vzeroupper` avant chaque `ret` qui suit l'usage de ymm. Une instruction SSE écrite à la main
+(`addps xmm0, [p]`) est signalée : son opérande mémoire doit être aligné sur 16 o (sinon faute,
+sauf `movups` / `movdqu`), elle n'écrit que 128 bits et laisse le haut des ymm, ce qui, mélangé
+à de l'AVX, coûte une transition d'état ou une fausse dépendance. Les formes VEX n'exigent
+aucun alignement (sauf `vmovaps` / `vmovdqa`) ; le coût d'un mauvais alignement est une ligne
+coupée (`line_splits_per_iter`, voir le simulateur).
+
 ### Bibliothèque standard : `import std.*`
 
 `examples/stdlib.cl` s'en sert. Chaque fonction écrite dans le langage porte **ses contrats de

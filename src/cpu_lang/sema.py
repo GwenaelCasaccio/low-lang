@@ -348,7 +348,16 @@ class _Fn:
 
 def _check_shape(fn: _Fn, instr: s.Instr) -> None:
     sem = isa.semantics(instr.mnemonic)
-    if not sem.known:
+    if not sem.known and isa.semantics("v" + instr.mnemonic).known:
+        fn.warn(
+            instr.line,
+            f"'{instr.mnemonic}' : encodage SSE (sans VEX). Ses opérandes mémoire doivent être alignés sur "
+            f"16 o (sinon faute, sauf movups/movdqu), il n'écrit que 128 bits et laisse le haut des ymm : "
+            f"mélangé à de l'AVX, une transition d'état (ou une fausse dépendance sur le haut du registre). "
+            f"Préférer 'v{instr.mnemonic}' (VEX), comme le code généré",
+            key=f"sse:{instr.mnemonic}",
+        )
+    elif not sem.known:
         fn.warn(
             instr.line,
             f"'{instr.mnemonic}' inconnue du modèle ISA: on suppose que le 1er opérande est lu et écrit",
