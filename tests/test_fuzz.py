@@ -24,7 +24,7 @@ def test_programs_are_reproducible() -> None:
 
 
 @needs_cc
-@pytest.mark.parametrize("seed", [1, 2, 3, 4, 5, 6, 40, 41, 70, 220, 387, 1792])
+@pytest.mark.parametrize("seed", [1, 2, 3, 4, 5, 6, 40, 41, 70, 220, 387, 1792, 6402])
 def test_the_machine_agrees_with_the_evaluator(seed: int) -> None:
     """40: a missing jmp after an inner if (fell into the else); 41: two stack arguments
     compared (two memory operands); 70: entry copies in sequence (p3: rcx -> r9 before
@@ -32,6 +32,7 @@ def test_the_machine_agrees_with_the_evaluator(seed: int) -> None:
     (p7 >> p6) * x < (669112755 << 8) ran out of registers (the wide constant was loaded
     before the expression, which needed two temporaries of its own); 1792: a spilled shift
     count needed one more temporary than estimated (the retry now adds one, up to MAX_HELD);
+    6402: an estimate above MAX_HELD skipped the retry altogether;
     the others:
     imm64 constants in conditions, calls."""
     case = fuzz.run_case(seed)

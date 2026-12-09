@@ -1224,7 +1224,7 @@ def analyze(module: s.Module, *, avx512: bool = False) -> tuple[Program, list[Di
     for f in order:
         first_diag = len(diags)
         ir = lower_function(f, 1)
-        held = max(2, exprs.temp_need(f))
+        held = min(max(2, exprs.temp_need(f)), exprs.MAX_HELD)  # the estimate can exceed the cap
         while any(SHORTAGE in d.message for d in diags[first_diag:]) and held <= exprs.MAX_HELD:
             # computations ran out of temporaries: again, with as many registers kept free
             # as the expressions need (more spills, but it compiles; rare, by design). The
