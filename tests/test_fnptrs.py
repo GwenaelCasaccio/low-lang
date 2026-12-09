@@ -112,3 +112,9 @@ def test_the_simulator_says_why_it_stops() -> None:
     assert f is not None
     report = analyze_loop(f, f.loops()[0], GOLDEN_COVE)
     assert report.memory_error is not None and "appel indirect" in report.memory_error
+
+
+def test_a_table_of_functions_alone() -> None:
+    """ptr<fn(u64)->u64> is a type even when no variable fn(u64)->u64 was seen before it."""
+    src = "global P: [fn(u64) -> u64; 3]\nfn g(n: u64) -> u64 {\n    var f: fn(u64) -> u64 = P[n]\n    return f(n)\n}\n"
+    assert _errors(src) == []

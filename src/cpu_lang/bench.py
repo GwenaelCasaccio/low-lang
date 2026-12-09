@@ -141,10 +141,10 @@ def _arg_kinds(fn: IrFunction, loop: IrLoop) -> tuple[list[int], int, int, list[
     offsets: list[int] = []
     has_count = False
     for name, reg in fn.params.items():
-        info = reg_info(reg)
-        if info is None or info.canonical not in SYSV_INT_ARGS:
+        info, entry = reg_info(reg), reg_info(fn.entry_regs.get(name, reg))  # entry: before `mov r13, rdi`
+        if info is None or entry is None or entry.canonical not in SYSV_INT_ARGS:
             raise BenchError(f"{fn.name}: le paramètre '{name}' ({reg}) n'est pas un registre d'argument System V")
-        pos = SYSV_INT_ARGS.index(info.canonical)
+        pos = SYSV_INT_ARGS.index(entry.canonical)
         if info.canonical in address:
             kinds[pos] = 2 + nbuf
             nbuf += 1
@@ -338,7 +338,7 @@ def _harness_args(fn: IrFunction) -> tuple[list[int], list[int], list[tuple[str,
     kinds, values = [0] * 6, [0] * 6
     buffers: list[tuple[str, bytes, int]] = []
     for name, reg in fn.params.items():
-        info = reg_info(reg)
+        info = reg_info(fn.entry_regs.get(name, reg))  # where the caller puts it: rdi, before `mov r13, rdi`
         if info is None or info.canonical not in SYSV_INT_ARGS:
             raise BenchError(f"{fn.name}: le paramètre '{name}' ({reg}) n'est pas un entier ou un pointeur")
         pos = SYSV_INT_ARGS.index(info.canonical)

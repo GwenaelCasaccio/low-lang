@@ -906,9 +906,22 @@ l'indirection se lit dans l'assembleur :
 - **la prédiction** : `call r13` est un saut indirect, prédit par le BTB / ITTAGE comme le
   `jmp` d'une table de sauts.
 - **vérifié** : `var h: fn(u64) -> u64 = &add` avec `add` à deux paramètres est une erreur ;
-  `&puts` aussi (une fonction de la libc passerait par la GOT, non gérée). Le simulateur ne
-  suit pas un appel indirect : la boucle est analysée statiquement, et le rapport dit
-  pourquoi elle n'est pas simulée.
+  `&puts` aussi (une fonction de la libc passerait par la GOT, non gérée).
+- **simulé** : chaque fonction du programme a une adresse (`&f`), les stores de 8 octets
+  sont retenus à toute adresse connue (`PRIMS[0] = &add` avant la boucle), et `call r11`
+  va à la fonction que désigne la valeur du registre. Les cibles possibles sont les
+  fonctions dont le programme prend l'adresse ; chaque appel est un événement du
+  prédicteur indirect, comme le `jmp` d'un `match` :
+
+  ```
+  23   call f  [3 cible(s) ; colonne : part de la plus fréquente]   données   33%   0.5%
+  ```
+
+  `PRIMS[i % 3]` alterne add, mul, sub : la rotation est apprise (0,5 % de mauvaises
+  prédictions). Mesuré (`bench --method tsc`, 100 000 itérations) : 9,93 cycles sur
+  Golden Cove pour 10,00 simulés ; la division `i % 3` borne la boucle, l'appel et son
+  retour passent dans son ombre. Une table jamais remplie, ou une adresse qui n'est pas une
+  fonction, est signalée plutôt que devinée.
 
 ### Pointeurs : accès chaînés et adresses
 
@@ -1809,6 +1822,7 @@ src/cpu_lang/
 - [x] `std.array` : tableau qui grandit, indices vérifiés ; appels terminaux sans registre à garder
 - [x] `std.map` : table de hachage (adressage ouvert, suppression par recul)
 - [x] `std.pool` : libération individuelle par liste libre, au-dessus de l'arène
+- [x] Simulation des appels indirects (`call rax`) : adresses des fonctions, stores suivis
 - [x] Littéraux de caractères (`'a'`, `'\n'`, `'\x1b'`), partout où un entier est accepté
 - [x] Erreur de syntaxe sur un mot réservé : le mot est nommé (`'word' est un mot réservé`)
 - [x] Expressions constantes dans les `const` / `global` (pliées), listes sur plusieurs lignes

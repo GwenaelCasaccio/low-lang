@@ -354,6 +354,8 @@ def type_of(kind: str) -> Type | None:
     if kind.startswith("fn(") and fn_signature(kind) is not None:
         ELEM_SIZE.setdefault(kind, 8)  # in an array, a table of functions: 8 bytes each
         return Type(kind, RegClass.GPR, 64)
+    if kind.startswith("ptr<") and kind.endswith(">") and kind[4:-1].startswith("fn("):
+        type_of(kind[4:-1])  # a table of functions: its elements are known, even before any fn(...) variable
     if kind.startswith("ptr<") and kind.endswith(">") and kind[4:-1].startswith("ptr<"):
         if type_of(kind[4:-1]) is None:
             return None

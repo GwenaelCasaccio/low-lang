@@ -16,7 +16,7 @@ import dataclasses
 from dataclasses import dataclass
 
 from cpu_lang import isa
-from cpu_lang.ir import IrFunction, IrInstr, IrLoop, LabelOp, Program
+from cpu_lang.ir import IrFunction, IrInstr, IrLoop, LabelOp, MemOp, Program
 
 RENAMED = "@rec"  # suffix of the local labels in the copy of a self-recursive function
 
@@ -33,6 +33,7 @@ class Code:
     loop_size: int
     owner: list[str]  # function of each instruction
     originals: list[IrInstr] = dataclasses.field(default_factory=list)  # instruction in the source program
+    indirect: tuple[str, ...] = ()  # possible callees of an indirect call: the functions whose address is taken
 
     def is_back_edge(self, instr: IrInstr) -> bool:
         return instr.mnemonic in isa.JCC and target(instr) == self.loop_label
@@ -47,13 +48,33 @@ def target(instr: IrInstr) -> str | None:
     return op.label if isinstance(op, LabelOp) else None
 
 
-def _no_indirect(instrs: list[IrInstr]) -> None:
-    for i in instrs:
-        if i.mnemonic == "call" and target(i) is None:
-            raise CodeError(
-                f"appel indirect ({i.source}, ligne {i.line}) : la fonction appelée n'est connue qu'à "
-                "l'exécution, la boucle n'est pas simulée"
-            )
+def is_indirect_call(instr: IrInstr) -> bool:
+    return instr.mnemonic == "call" and target(instr) is None
+
+
+def address_taken(program: Program) -> tuple[str, ...]:
+    """The functions whose address the program takes (`lea rax, [rip + add]`): the possible
+    targets of `call rax`, in the order of the program."""
+    names = {f.name for f in program.functions}
+    taken: set[str] = set()
+    for f in program.functions:
+        for i in f.code()[0]:
+            taken |= {op.symbol for op in i.operands if isinstance(op, MemOp) and op.symbol in names}
+    return tuple(f.name for f in program.functions if f.name in taken)
+
+
+def _indirect(instrs: list[IrInstr], program: Program | None) -> tuple[str, ...]:
+    """The callees of the indirect calls among instrs (none: ())."""
+    call = next((i for i in instrs if is_indirect_call(i)), None)
+    if call is None:
+        return ()
+    callees = address_taken(program) if program is not None else ()
+    if not callees:
+        raise CodeError(
+            f"appel indirect ({call.source}, ligne {call.line}) : aucune fonction du programme dont l'adresse "
+            "est prise (&f), la cible n'est pas connue : la boucle n'est pas simulée"
+        )
+    return callees
 
 
 def loop_code(fn: IrFunction, loop: IrLoop, program: Program | None = None) -> Code:
@@ -61,8 +82,8 @@ def loop_code(fn: IrFunction, loop: IrLoop, program: Program | None = None) -> C
     originals = list(instrs)
     labels = loop.labels()
     owner = [fn.name] * len(instrs)
-    pending = [target(i) for i in instrs if i.mnemonic == "call"]
-    _no_indirect(instrs)
+    indirect = _indirect(instrs, program)
+    pending = [target(i) for i in instrs if i.mnemonic == "call"] + list(indirect)
     seen: set[str] = set()
     while pending:
         name = pending.pop(0)
@@ -86,9 +107,10 @@ def loop_code(fn: IrFunction, loop: IrLoop, program: Program | None = None) -> C
         instrs = instrs + copies
         originals += body
         owner += [name] * len(body)
-        _no_indirect(body)
+        if not indirect and (indirect := _indirect(body, program)):
+            pending += list(indirect)
         pending += [target(i) for i in body if i.mnemonic == "call"]
-    return Code(instrs, labels, loop.label, len(loop.instrs()), owner, originals)
+    return Code(instrs, labels, loop.label, len(loop.instrs()), owner, originals, indirect)
 
 
 def _renamed(instr: IrInstr, function: str) -> IrInstr:

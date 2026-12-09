@@ -23,13 +23,15 @@ from cpu_lang import isa
 from cpu_lang.exprs import ELEM_SIZE, global_alignment
 from cpu_lang.ir import ImmOp, IrFunction, IrInstr, IrLoop, LabelOp, MemOp, Program, RegOp
 from cpu_lang.registers import RegClass, reg_info
-from cpu_lang.sim.code import CodeError, loop_code
+from cpu_lang.sim.code import CodeError, is_indirect_call, loop_code
 from cpu_lang.sim.vector import VectorUnit, f32, fcmp_condition
 from cpu_lang.syntax import BranchProfile, Distribution
 
 MASK = (1 << 64) - 1
 BUFFER_BASE = 0x1000_0000
 GLOBALS_BASE = 0x40_0000  # globals: near the code, like a non-PIE executable's data
+FUNCTIONS_BASE = 0x40_1000_0000  # &f: the address of a function (64 bytes apart, never a data address)
+FUNCTION_STRIDE = 64
 BUFFER_STRIDE = 0x1_0000_0000  # 4 GiB apart: buffers never overlap or alias in the caches by accident
 STACK_TOP = 0x7FFF_0000_0000 - 8  # rsp at the function entry (return address just pushed)
 
@@ -133,7 +135,10 @@ class _Machine:
         # None: depends on an unknown value; ("fcmp", a, b): after vucomiss, a and b floats
         self.flags: tuple[str, int, int] | tuple[str, float, float] | None = ("res", 1, 0)
         self.buffers = buffers
-        self.stack: dict[int, int | None] = {}  # values pushed (return addresses: None)
+        # qwords written: pushed (return addresses: None), spilled, or stored at a known address
+        # (PRIMS[0] = &add): a later load reads them back
+        self.stack: dict[int, int | None] = {}
+        self.functions: dict[int, str] = {}  # address -> function (&f, then call rax)
         self.regs["rsp"] = STACK_TOP
         self.symbols = {b.name: b.base for b in buffers if b.table is not None}  # globals
         self.vec = VectorUnit(self)  # float and vector values
@@ -168,9 +173,45 @@ class _Machine:
                 addr += self.read(reg) * scale
         return addr & MASK
 
+    def place_functions(self, names: list[str]) -> None:
+        """&f gives FUNCTIONS_BASE + 64 k for the k-th function of the program."""
+        for k, name in enumerate(names):
+            self.symbols[name] = FUNCTIONS_BASE + FUNCTION_STRIDE * k
+            self.functions[FUNCTIONS_BASE + FUNCTION_STRIDE * k] = name
+
+    def callee(self, instr: IrInstr) -> str:
+        """The function `call rax` / `call qword ptr [...]` reaches, from the value of its operand."""
+        op = instr.operands[0]
+        if isinstance(op, MemOp):
+            address: int | None = self.load(self.address(op), 8)
+        elif isinstance(op, RegOp) and self.known(op):
+            address = self.read(op)
+        else:
+            address = None
+        if address is None:
+            raise InterpError(
+                f"ligne {instr.line}: « {instr.source} » : l'adresse appelée dépend d'une valeur inconnue "
+                "(une table de fonctions doit être remplie par le programme, &f, avant la boucle)"
+            )
+        if address not in self.functions:
+            raise InterpError(
+                f"ligne {instr.line}: « {instr.source} » appelle {address:#x}, qui n'est pas une fonction"
+            )
+        return self.functions[address]
+
+    def _overlapping(self, address: int, size: int) -> list[int]:
+        return [q for q in range(address - 7, address + size) if q in self.stack]
+
     def load(self, address: int, size: int) -> int | None:
-        if size == 8 and address in self.stack:  # pushed, spilled, or a stack argument
+        if size == 8 and address in self.stack:  # pushed, spilled, a stack argument, or stored
             return self.stack[address]
+        if self.stack and (written := self._overlapping(address, size)):  # part of a written qword
+            if len(written) != 1 or written[0] > address or written[0] + 8 < address + size:
+                return None
+            value = self.stack[written[0]]
+            if value is None:
+                return None
+            return (value >> (8 * (address - written[0]))) & ((1 << (8 * size)) - 1)
         for b in self.buffers:
             end = b.base + (b.elem * len(b.table) if b.table is not None else BUFFER_STRIDE)
             if b.base <= address < end:
@@ -258,13 +299,16 @@ class _Machine:
             self._divide(instr)
             return
         dest = ops[0] if ops else None
-        if isinstance(dest, MemOp) and dest.base == "rsp" and _access_size(instr, dest) == 8:
-            self._stack_store(instr, dest)
-            return
+        if isinstance(dest, MemOp) and sem.dest_written and self._known_address(dest):
+            if _access_size(instr, dest) == 8:
+                self._stack_store(instr, dest)
+                return
+            for q in self._overlapping(self.address(dest), _access_size(instr, dest)):
+                self.stack[q] = None  # a byte of a written qword changed: no longer known
         if not isinstance(dest, RegOp) or dest.info.cls is not RegClass.GPR:
             if sem.writes_flags:
                 self.flags = None
-            return  # an integer store: not followed (except on the stack)
+            return  # another store: not followed
         regs = [o for o in ops if isinstance(o, RegOp)]
         if sem.zero_idiom and len(regs) == len(ops) == 2 and regs[0].info.canonical == regs[1].info.canonical:
             self.write(dest, 0)
@@ -345,16 +389,19 @@ class _Machine:
         if isa.semantics(m).writes_flags:
             self.flags = flags
 
+    def _known_address(self, mem: MemOp) -> bool:
+        return mem.symbol is not None or all(r is None or self.known(RegOp(r)) for r in (mem.base, mem.index))
+
     def _stack_store(self, instr: IrInstr, dest: MemOp) -> None:
-        """An integer written to the stack (a spilled variable): kept, so that a counter or a
-        bound in memory still decides the branches."""
+        """An integer qword written to memory (a spilled variable, PRIMS[0] = &add): kept, so that
+        a counter or a bound in memory still decides the branches, and a table of functions its calls."""
         m, ops = instr.mnemonic, instr.operands
         address = self.address(dest)
         src_op = ops[1] if len(ops) > 1 else None
         src = None if src_op is None or isinstance(src_op, MemOp) or not self.known(src_op) else self.read(src_op)
         if isinstance(src_op, RegOp) and src_op.info.cls is not RegClass.GPR:
             src = None
-        cur = self.stack.get(address)
+        cur = self.load(address, 8)
         value = None
         if m == "mov":
             value = src
@@ -362,7 +409,11 @@ class _Machine:
             value = self._alu(m, cur, src)
         elif m in {"inc", "dec", "neg", "not"} and cur is not None:
             value = self._alu(m, cur, 0)
-        self.stack[address] = value
+        described = dest.base != "rsp" and any(b.table is None and b.contains(address) for b in self.buffers)
+        if value is None and described:
+            self.stack.pop(address, None)  # unknown: the @data description of the buffer stays the model
+        else:
+            self.stack[address] = value
         if isa.semantics(m).writes_flags:
             self.flags = None if value is None else ("res", value & MASK, 0)
 
@@ -556,6 +607,10 @@ def setup(fn: IrFunction, data: dict[str, int]) -> tuple[dict[str, int], list[Bu
             base = BUFFER_BASE + len(buffers) * BUFFER_STRIDE + data.get(f"{name}.offset", 0)
             buffers.append(Buffer(name, base, fn.contents.get(name), length, elem=fn.elems.get(name, 8)))
             regs[info.canonical] = base
+    for name, abi in fn.entry_regs.items():  # copied out of its ABI register at the entry (mov r13, rdi)
+        info, abi_info = reg_info(fn.params.get(name, "")), reg_info(abi)
+        if info is not None and abi_info is not None and info.canonical in regs:
+            regs[abi_info.canonical] = regs[info.canonical]
     for g in fn.globals.values():  # .rodata / .data / .bss: one block, after the code
         values = g.values or (0,) * (g.count or 1)
         buffers.append(Buffer(g.name, placed[g.name], None, g.count or 1, values, ELEM_SIZE[g.kind]))
@@ -581,12 +636,13 @@ def initial_registers(fn: IrFunction, data: dict[str, int]) -> dict[str, int]:
 MAX_PROLOGUE = 2_000_000  # instructions executed before reaching the simulated loop
 
 
-def _start(fn: IrFunction, loop: IrLoop, data: dict[str, int]) -> _Machine:
+def _start(fn: IrFunction, loop: IrLoop, data: dict[str, int], program: Program | None = None) -> _Machine:
     """The machine at the first entry into `loop`: the function runs from its start, jumps and
     earlier loops included (an inner loop: its first entry, in the first outer iteration; a tail
     loop: after the main loop, with the index it left)."""
     regs, buffers = setup(fn, data)
     machine = _Machine(buffers)
+    machine.place_functions([f.name for f in program.functions] if program is not None else [fn.name])
     for reg, value in regs.items():
         if reg.startswith("zmm"):  # a float parameter, @data(x = 100): 100.0 in its first lane
             machine.vec.regs[reg] = (float(value),)
@@ -679,7 +735,7 @@ def execute(
         code = loop_code(fn, loop, program)
     except CodeError as exc:
         raise InterpError(str(exc)) from exc
-    machine = _start(fn, loop, data)
+    machine = _start(fn, loop, data, program)
     instrs, labels = code.instrs, code.labels
     draw = _ProfileDraw(seed)
     out = Execution(0, False)
@@ -760,10 +816,20 @@ def execute(
         elif m == "call":
             if len(returns) >= MAX_CALL_DEPTH:
                 raise InterpError(f"récursion de plus de {MAX_CALL_DEPTH} appels: condition d'arrêt jamais vraie ?")
+            if is_indirect_call(instr):  # call rax: the target, an event for the indirect predictor
+                callee = machine.callee(instr)
+                if callee not in code.indirect:
+                    raise InterpError(
+                        f"ligne {instr.line}: appel indirect de '{callee}', dont l'adresse n'est pas prise"
+                    )
+                out.branches.append((it, pc, True))
+                out.targets[len(out.branches) - 1] = code.indirect.index(callee)
+            else:
+                callee = _label(instr)
             rsp = machine.push(None)
             record(pc, rsp, 8, True)
             returns.append(pc + 1)
-            nxt = labels[_label(instr)]
+            nxt = labels[callee]
         elif m == "ret":
             if not returns:
                 nxt = None  # return from the function: the loop ends
