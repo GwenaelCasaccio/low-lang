@@ -22,6 +22,7 @@ extern fn malloc(n: u64) -> ptr<u8>
 extern fn calloc(count: u64, size: u64) -> ptr<u8>
 extern fn aligned_alloc(alignment: u64, n: u64) -> ptr<u8>   // alignment : 64 pour une ligne
 extern fn free(p: ptr<u8>)
+extern fn realloc(p: ptr<u8>, n: u64) -> ptr<u8>   // peut déplacer le bloc (NULL si la mémoire manque)
 extern fn memcpy(dst: ptr<u8>, src: ptr<u8>, n: u64) -> ptr<u8>
 extern fn memmove(dst: ptr<u8>, src: ptr<u8>, n: u64) -> ptr<u8>
 extern fn memset(dst: ptr<u8>, value: i32, n: u64) -> ptr<u8>

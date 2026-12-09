@@ -1037,7 +1037,10 @@ def _call_of(st: s.Stmt) -> s.FnCall | None:
 def dead_end_calls(f: s.Function, noreturn: frozenset[str]) -> set[int]:
     """Calls after which nothing of the function is read: a call to abort(), and the calls
     before it in the same block when no statement in between reads a variable
-    (`write(2, "...", 30) ; abort()`). No value needs to survive them."""
+    (`write(2, "...", 30) ; abort()`). No value needs to survive them. Also a call in tail
+    position, `return f(x)` or `f(x)` then `return`: after it the function only returns, so a
+    variable read further down the text (on the other path of an if) need not survive it:
+    a slow path in a call keeps the fast path free of callee-saved registers."""
     out: set[int] = set()
 
     def block(stmts: tuple[s.Stmt, ...]) -> None:
@@ -1045,6 +1048,12 @@ def dead_end_calls(f: s.Function, noreturn: frozenset[str]) -> set[int]:
             for v in vars(st).values() if dataclasses.is_dataclass(st) else ():
                 if isinstance(v, tuple) and v and all(dataclasses.is_dataclass(x) for x in v):
                     block(v)  # nested blocks (if, loops)
+        for k, st in enumerate(stmts):
+            if isinstance(st, s.Return) and isinstance(st.value, s.FnCall):
+                out.add(id(st))
+            nxt = stmts[k + 1] if k + 1 < len(stmts) else None
+            if isinstance(st, s.CallStmt) and isinstance(nxt, s.Return) and nxt.value is None:
+                out.add(id(st))
         end = next((k for k, st in enumerate(stmts) if (c := _call_of(st)) and c.fn in noreturn), None)
         if end is None:
             return

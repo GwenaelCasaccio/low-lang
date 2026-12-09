@@ -1166,6 +1166,7 @@ coût par élément, pour le P-core et pour l'E-core**, vérifiés par
 | `std.vec` | `add_f32`, `mul_f32`, `fma_f32`, `copy_f32`, `add_f64` | 0,06 à 0,375 | 0,16 à 0,75 |
 | `std.mem` | `alloc_f32`, `alloc_f64`, `alloc_u64`, `alloc_u8` (alignés sur 64 o) ; `malloc`, `calloc`, `aligned_alloc`, `free`, `memcpy`, `memmove`, `memset`, `memcmp` | libc | libc |
 | `std.arena` | `Arena`, `arena_init`, `arena_alloc`, `arena_reset`, `arena_free` : allocation par incrément, écrite dans le langage | ~12 instructions, sans appel | idem |
+| `std.array` | `Array`, `array_init`, `array_push`, `array_at`, `array_pop`, `array_*_u64`, `array_len`, `array_clear`, `array_free` : tableau qui grandit (capacité doublée par `realloc`), indices vérifiés | `array_push_u64` : 9 instructions sans registre sauvegardé ; `array_sum_u64` ≤ 1,5 c/élément | idem |
 | `std.pool` | `Pool`, `pool_init`, `pool_alloc`, `pool_free`, `pool_live` : objets d'une taille, libérables un par un (liste libre) | réutiliser : 1 lecture + 1 écriture ; libérer : 4 instructions | idem |
 | `std.str` | `str_len`, `str_eq`, `str_hash` (FNV-1a), `str_find`, `str_parse_u64`, `str_copy`, `str_concat`, `str_from_u64`, `str_print` : une adresse et une longueur | `str_hash` 4 c/octet (dépendances) ; `str_find` 2 c, `str_eq` 2,5 c / 32 octets | 6 ; `str_find` 3, `str_eq` 3,5 / 32 |
 | `std.io` | `printf`, `puts`, `putchar`, `print_u64`, `print_i64`, `print_f32`, `print_f64` | libc | libc |
@@ -1202,6 +1203,17 @@ coût par élément, pour le P-core et pour l'E-core**, vérifiés par
   coûte environ un cycle par octet (une comparaison et un branchement par octet) ; `str_find`
   et `str_eq` sont vectorisées (`@vectorize`, 32 octets par test : moins de 2 et 2,5 cycles
   par vecteur sur Golden Cove).
+- **Tableau qui grandit** (`std.array`) : des éléments d'une taille (`size_of(Token)`) ;
+  `array_push` rend l'adresse de la nouvelle case, `array_push_u64` / `array_pop_u64` font une
+  pile de valeurs. Plein, il double par `realloc` (une adresse rendue n'est valable que
+  jusqu'au push suivant) ; `array_at` / `array_pop` vérifient l'indice, et un indice hors du
+  tableau arrête le programme avec un message. L'agrandissement est dans une fonction à part,
+  appelée en position terminale : le chemin rapide n'a rien à garder à travers l'appel, donc
+  aucun registre callee-saved à sauvegarder (`mov` / `cmp` / `jne` / `mov` / `mov` / `add` / `mov`).
+  Écrit avec `array_grow(a)` suivi de l'écriture, chaque push payait 3 `push` + 3 `pop`.
+- **Appel terminal** : après `return f(x)`, ou `f(x)` suivi de `return`, la fonction ne relit
+  rien ; aucune variable n'a donc à survivre à cet appel, même si elle est relue plus bas
+  sur l'autre branche d'un `if`. C'est ce qui garde un chemin rapide sans sauvegarde de registres.
 - **Pool** (`std.pool`) : la libération un par un, que l'arène n'a pas. Des objets d'une
   seule taille (`pool_init(&pl, &ar, size_of(Node), align_of(Node))`) ; un bloc libéré garde
   dans ses 8 premiers octets l'adresse du libéré précédent, la liste libre ne coûte donc rien.
@@ -1607,6 +1619,7 @@ src/cpu_lang/
 - [x] Structs passées et renvoyées par valeur (par adresse, copie seulement si l'appelé écrit, `ret_out`)
 - [x] `std.str` : chaînes (adresse + longueur), hachage, comparaison, analyse, concaténation dans une arène
 - [x] `size_of` / `align_of` ; `std.arena` (allocation par incrément visible du simulateur)
+- [x] `std.array` : tableau qui grandit, indices vérifiés ; appels terminaux sans registre à garder
 - [x] `std.pool` : libération individuelle par liste libre, au-dessus de l'arène
 - [x] `goto (op) [étiquettes]` / `labels H = [...]` : saut indirect calculé (code threadé écrit à la main)
 - [x] VM à bytecode d'exemple ; `@threaded` (dispatch recopié par bras) ; `@data(p = GLOBALE)`
