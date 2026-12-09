@@ -27,7 +27,7 @@ jobs:
       - name: Dépendances
         run: uv sync --locked
       - name: gdb, compilateur croisé aarch64 et qemu (tests du débogage, d'aarch64)
-        run: sudo apt-get install -y --no-install-recommends gdb gcc-aarch64-linux-gnu libc6-dev-arm64-cross qemu-user
+        run: sudo apt-get update -q && sudo apt-get install -y --no-install-recommends gdb gcc-aarch64-linux-gnu libc6-dev-arm64-cross qemu-user
       - name: Lint et formatage
         run: mise run lint
       - name: Typage (mypy strict)
@@ -70,7 +70,7 @@ jobs:
       - uses: jdx/mise-action@v3
       - run: uv sync --locked
       - name: compilateur croisé et qemu
-        run: sudo apt-get install -y --no-install-recommends gcc-aarch64-linux-gnu libc6-dev-arm64-cross qemu-user
+        run: sudo apt-get update -q && sudo apt-get install -y --no-install-recommends gcc-aarch64-linux-gnu libc6-dev-arm64-cross qemu-user
       - name: 300 programmes aléatoires pour aarch64
         run: |
           SEED=${{ github.run_number }}0
