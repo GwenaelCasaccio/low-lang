@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import shutil
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -59,8 +60,8 @@ def test_aarch64_instruction_selection() -> None:
 
 
 def test_aarch64_refuses_what_it_does_not_have_yet() -> None:
-    _, diags = sema.analyze(parser.parse("fn f(x: f32) -> f32 {\n    return x\n}\n"), target=AARCH64)
-    assert any("aarch64 : le paramètre 'x: f32' pas encore" in d.message for d in diags)
+    _, diags = sema.analyze(parser.parse("fn f(x: f32x8) -> f32x8 {\n    return x\n}\n"), target=AARCH64)
+    assert any("aarch64 : le type f32x8 pas encore" in d.message for d in diags)
 
 
 def test_a_file_for_x86_is_not_compiled_for_aarch64() -> None:
@@ -83,3 +84,128 @@ def test_aarch64_tests_run_under_qemu(tmp_path: Path) -> None:
 def test_aarch64_fuzz(seed: int) -> None:
     case = fuzz.run_case(seed, "aarch64")
     assert not case.failures and not case.errors, (case.failures, case.errors)
+
+
+PORTABLE = r"""struct P { x: f32, y: f32, id: u32 }
+
+global hits: u64 = 0
+global scale: f64 = 0.5
+const T: [i16; 4] = [-3, 7, -11, 300]
+global F: [f32; 4] align 16
+
+fn wrap8(a: u8, b: u8) -> u8 {
+    return a + b                         // modulo 256
+}
+
+fn neg32(x: i32) -> i64 {
+    var y: i32 = x * 3
+    return i64(y)
+}
+
+fn sum16() -> i64 {
+    var s: i64 = 0
+    var i: u64 = 0
+    while (i < 4) {
+        s += T[i]
+        i += 1
+    }
+    return s
+}
+
+fn norm(p: ptr<P>, n: u64) -> f32 {
+    var s: f32 = 0.0
+    var i: u64 = 0
+    while (i < n) {
+        s += p[i].x * p[i].x + p[i].y * p[i].y
+        i += 1
+    }
+    return s
+}
+
+fn mean(a: ptr<i32>, n: u64) -> f64 {
+    var s: i64 = 0
+    var i: u64 = 0
+    do {
+        s += a[i]
+        hits += 1
+        i += 1
+    } while (i < n)
+    return f64(s) / f64(n) * scale
+}
+
+fn twice(x: u64) -> u64 {
+    return x * 2
+}
+
+fn apply(f: fn(u64) -> u64, x: u64) -> u64 {
+    return f(x)
+}
+
+fn local() -> u64 {
+    var buf: [u32; 8]
+    var i: u64 = 0
+    while (i < 8) {
+        buf[i] = u32(i * i)
+        i += 1
+    }
+    return u64(buf[3]) + u64(buf[7]) + i
+}
+
+fn first(a: ptr<f32> align 16, n: u64) -> f32 {
+    return a[n]
+}
+
+test "portable" {
+    assert(wrap8(200, 100) == 44)
+    assert(neg32(-5) == -15)
+    assert(neg32(1000000000) == -1294967296)
+    assert(sum16() == 293)
+    var ps: [P; 2]
+    ps[0].x = 3.0
+    ps[0].y = 4.0
+    ps[1].x = 1.0
+    ps[1].y = 2.0
+    ps[1].id = 9
+    assert(norm(ps, 2) == 30.0)
+    var v: [i32; 4]
+    v[0] = -4
+    v[1] = 10
+    v[2] = 6
+    v[3] = 0
+    assert(mean(v, 4) == 1.5)
+    assert(hits == 4)
+    assert(apply(&twice, 21) == 42)
+    assert(local() == 66)
+    F[1] = 2.5
+    assert(first(F, 1) == 2.5)
+}
+"""
+
+
+@needs_qemu
+@pytest.mark.parametrize("target", [None, "aarch64"])
+def test_the_same_program_on_both_targets(tmp_path: Path, target: str | None) -> None:
+    """Narrow integers (wrapping, extension), f32 / f64, struct fields, globals, a const array,
+    a local array, an indirect call, `align`: the same tests pass on x86-64 and on aarch64."""
+    if target is None and shutil.which("cc") is None:
+        pytest.skip("cc absent")
+    path = tmp_path / "portable.cl"
+    path.write_text(PORTABLE)
+    outcomes, diags, _ = testing.run(path, target=target)
+    assert not [d for d in diags if d.level.name == "ERROR"]
+    assert [(o.ok, o.detail) for o in outcomes] == [(True, "")]
+
+
+@needs_qemu
+def test_hello_on_aarch64(tmp_path: Path) -> None:
+    """main, the libc (puts, printf with a double in d0), strings in .rodata (adrp + :lo12:)."""
+    from typer.testing import CliRunner
+
+    from cpu_lang.cli import app
+
+    exe = tmp_path / "hello"
+    examples = Path(__file__).parent.parent / "examples"
+    result = CliRunner().invoke(app, ["build", str(examples / "hello.cl"), "--target", "aarch64", "-o", str(exe)])
+    assert result.exit_code == 0, result.output
+    out = subprocess.run([*AARCH64.runner, str(exe)], capture_output=True, text=True, check=True).stdout
+    assert out == "bonjour, processeur\nsomme des 10 premiers entiers : 45, moyenne 4.50\n"

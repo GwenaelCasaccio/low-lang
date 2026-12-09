@@ -1281,12 +1281,36 @@ dans x9-x15, le côté le plus exigeant d'une expression d'abord ; un argument e
 directement dans son registre. Un fichier qui nomme la machine x86 (`x: rax`,
 `[rsp + 8]`, `f32x8`, `target x86_64`) reste x86 : il est refusé avec une explication.
 
-Étape 2 du plan (correct d'abord) : entiers 64 bits, fonctions, appels, `if` / `while` /
-`do` / `for`, `&&` `||` `!`, `break` / `continue` ; 800 programmes du fuzz sur 800 identiques
-à l'évaluation Python, sous qemu. Viendront : les autres types, pointeurs, structures,
-globales, `match`, puis l'interpréteur, le simulateur et le modèle du N2 (latences de LLVM et
-du guide d'optimisation d'Arm, recoupées avec llvm-mca, puis mesurées sur la machine arm64 de
-la CI), enfin NEON.
+Ce qui est pris en charge : entiers de toutes largeurs et `bool`, `f32` / `f64` scalaires,
+pointeurs typés et champs de structures, globales et chaînes, tableaux locaux, fonctions,
+appels directs et indirects (la libc comprise : `examples/hello.cl` tourne), `if` / `while` /
+`do` / `for`, `&&` `||` `!`, `break` / `continue`, les contrats `align N` vérifiés par
+`cpu-lang test`. Ce que la machine fait autrement se voit dans l'assembleur :
+
+```
+    ldrsw x9, [x19, x22, lsl #2]      // s += a[i] (i32) : l'indice mis à l'échelle dans l'adresse,
+    add x21, x21, x9                  //   le chargement étend le signe lui-même
+    adrp x9, hits                     // hits += 1 : une globale, la page de 4 Kio de son adresse...
+    ldr x9, [x9, :lo12:hits]          //   ...puis les 12 bits du bas dans l'instruction
+    add x9, x9, #1
+    adrp x17, hits
+    str x9, [x17, :lo12:hits]
+    add x0, x19, x20 / uxtb w0, w0    // u8 : calculé en 64 bits, ramené à 8 bits (comme movzx)
+    lsl w9, w19, w20                  // u32 << n : forme 32 bits, n modulo 32 comme sur x86
+    scvtf d16, x21 / fdiv d17, d16, d17   // flottants dans d16-d31 ; d8-d15 sauvés par l'appelé
+    movz x16, #16420, lsl #48 / fmov d16, x16   // 10.0 : ses bits, sans lecture en mémoire
+```
+
+Les entiers étroits restent étendus à 64 bits dans leur registre (comme sur x86), après
+toute opération qui peut déborder de leur largeur. Les arguments entiers et flottants se
+comptent à part (x0-x7, v0-v7), y compris pour `printf`.
+
+Vérifié sous qemu : 1100 programmes du fuzz identiques à l'évaluation Python ; les programmes
+de la suite de tests qui n'utilisent que ce cœur passent les mêmes tests sur les deux cibles.
+Encore refusé (avec la raison) : vecteurs (étape 6, NEON), `match`, `goto`, résultats
+multiples, `@copy`, `&variable`, instructions x86 écrites à la main. Viendront ensuite
+l'interpréteur, le simulateur et le modèle du N2 (latences de LLVM et du guide
+d'optimisation d'Arm, recoupées avec llvm-mca, puis mesurées sur la machine arm64 de la CI).
 
 Outils : `sudo apt install gcc-aarch64-linux-gnu qemu-user` (le compilateur croisé lie avec
 la libc aarch64, qemu exécute ; `cpu-lang test` les appelle).
