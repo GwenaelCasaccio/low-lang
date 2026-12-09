@@ -247,6 +247,9 @@ def _names(e: s.Expr | s.Operand | None) -> Iterator[str]:
         case s.Index(base, index):
             yield base
             yield from _names(index)
+        case s.Masked(value, mask):
+            yield mask
+            yield from _names(value)
         case s.Call(_, arg) | s.Convert(_, arg):
             yield from _names(arg)
         case s.FnCall(_, args):
@@ -957,7 +960,7 @@ SETCC = {"<": "setb", "<=": "setbe", ">": "seta", ">=": "setae", "==": "sete", "
 SETCC_SIGNED = {"<": "setl", "<=": "setle", ">": "setg", ">=": "setge", "==": "sete", "!=": "setne"}
 HORIZONTAL = {"hsum": "add", "hmax": "max", "hmin": "min"}  # across the lanes of a vector
 INT_LANES = {"i32": "f32", "i64": "f64"}  # integer lanes -> the floats whose comparison they hold
-BUILTINS = (*HORIZONTAL, "splat", "popcount")
+BUILTINS = (*HORIZONTAL, "splat", "popcount", "mask")
 VEC_BITWISE = {"&": "vandps", "|": "vorps", "^": "vxorps"}
 
 
@@ -1123,6 +1126,9 @@ class Lowerer:
                     raise self.fail(f"{v} hors de l'intervalle de {t.name} ({lo}..{hi})")
             case s.Index(base, index, field):
                 self.check_index(base, index, field)
+            case s.Masked(s.Index(base, index, field), mask):
+                self.check_index(base, index, field)
+                self.check_mask(mask)
             case s.Call(name, arg):
                 self.check_call(name, arg)
             case s.FnCall():
@@ -1230,6 +1236,8 @@ class Lowerer:
                 return t
             case s.Index(base, _, field):
                 return type_of(self.element(base, field)[0]) or TYPES["u64"]
+            case s.Masked(value, _):
+                return self.source_type(value)
             case s.Convert(kind, _):
                 return type_of(kind) or TYPES["u64"]
             case s.FloatLit():
@@ -1383,6 +1391,8 @@ class Lowerer:
         match e:
             case s.Index(base, index, field):
                 return self.index_mem(base, index, field)
+            case s.Masked(s.Index(base, index, field), mask):
+                return s.Masked(self.index_mem(base, index, field), mask)
             case s.FloatLit(v):
                 return self.constant(v)
             case s.Imm(v) if v != 0 and self.type.cls is RegClass.VEC and self.type.scalar:
@@ -1408,9 +1418,21 @@ class Lowerer:
                     self.type = t
         return e
 
+    def check_mask(self, mask: str) -> None:
+        mt = self.fn.var_type(mask, self.line)
+        if mt is None:
+            raise _LoweringError
+        if mt.cls is not RegClass.VEC or mt.scalar or mt.bits != self.type.bits:
+            raise self.fail(f"masque '{mask}' : {mt.name}, un vecteur de la largeur de {self.type.name} est attendu")
+
     def check_call(self, name: str, arg: s.Expr) -> None:
         if name not in BUILTINS:
             raise self.fail(f"fonction intégrée inconnue '{name}' (disponible: {', '.join(BUILTINS)})")
+        if name == "mask":  # mask(n): lanes 0 .. n-1 on (n below the lane count)
+            at = self.fn.var_type(arg.ident, self.line) if isinstance(arg, s.Name) else None
+            if at is None or at.cls is not RegClass.GPR or self.type.cls is not RegClass.VEC or self.type.scalar:
+                raise self.fail(f"mask({arg}) : un entier (variable) vers un vecteur f32x8 / f64x4")
+            return
         splat = name == "splat"
         if splat and isinstance(arg, s.Index):  # splat(a[k]): broadcast by the load port
             self.check_index(arg.base, arg.index)
@@ -1804,10 +1826,55 @@ class Lowerer:
                 self.emit(self.mov_mem_at(e), t, self.operand(e))
             case s.Call("splat"):
                 self.splat(e, t)
+            case s.Call("mask", s.Name() as n):
+                self.lane_mask(n, t)
+            case s.Masked(s.Mem() as mem, mask):  # a[i] already replaced by its address (indexed)
+                self.emit(f"vmaskmov{self.suffix}", t, self.reg(s.Name(mask)), self.operand(mem))
             case s.Call():
                 self.horizontal(e, t)
             case s.Convert(kind, arg):
                 self.convert_float(TYPES[kind], arg, t)
+
+    def masked_store(self, target: s.Masked, value: s.Expr) -> list[IrInstr]:
+        """`c[i] = v` on the lanes of the mask only: vmaskmovps [c + i*4], mask, v."""
+        try:
+            if not isinstance(value, s.Name) or not isinstance(target.value, s.Index):
+                raise self.fail(f"'{target} = {value}' : une variable vecteur vers un élément")
+            t = self.fn.var_type(value.ident, self.line)
+            if t is None:
+                raise _LoweringError
+            self.type = t
+            idx = target.value
+            self.check_index(idx.base, idx.index, idx.field)
+            self.check_mask(target.mask)
+            mem = self.operand(self.index_mem(idx.base, idx.index, idx.field))
+            self.emit(f"vmaskmov{self.suffix}", mem, self.reg(s.Name(target.mask)), self.reg(value))
+        except _LoweringError:
+            pass
+        finally:
+            self.release_index_temps()
+        return self.out
+
+    def lane_mask(self, n: s.Name, t: RegOp) -> None:
+        """mask(n): lane k all ones when k < n. n is broadcast, then compared to the constant
+        0, 1, 2... (.rodata): vmovd + vpbroadcastd + vpcmpgtd (q for f64x4). n < 2^31."""
+        wide = self.type.elem in ("f64", "i64")
+        lanes = self.type.bits // (64 if wide else 32)
+        src = self.reg(n)
+        low = RegOp(sized(t.info.canonical, RegClass.VEC, 128))
+        if wide:
+            self.emit("vmovq", low, RegOp(sized(src.info.canonical, RegClass.GPR, 64)))
+            self.emit("vpbroadcastq", t, low)
+        else:
+            self.emit("vmovd", low, RegOp(sized(src.info.canonical, RegClass.GPR, 32)))
+            self.emit("vpbroadcastd", t, low)
+        elem = "i64" if wide else "i32"
+        key = (f"iota.{elem}", lanes, 0.0)
+        if key not in self.fn.pool:
+            name = f".LC{len(self.fn.pool)}"
+            self.fn.pool[key] = s.Global(name, "u64" if wide else "u32", lanes, tuple(range(lanes)), True, self.line)
+        iota = self.operand(s.Mem((), None, self.fn.pool[key].name))
+        self.emit("vpcmpgtq" if wide else "vpcmpgtd", t, t, iota)
 
     def vec_source(self, e: s.Expr, *, memory: bool, temps: list[RegOp]) -> IrOperand:
         """A register (or, as the last operand, a memory location) holding e."""
@@ -1880,6 +1947,8 @@ class Lowerer:
     def assign(self, stmt: s.Assign) -> list[IrInstr]:
         """Types are checked on the statement as written; then variables kept in memory
         (spilled) become memory operands, and an assignment to one of them a store."""
+        if isinstance(stmt.target, s.Masked):
+            return self.masked_store(stmt.target, stmt.value)
         try:
             if isinstance(stmt.target, s.Name):
                 t = self.fn.var_type(stmt.target.ident, self.line)
@@ -2072,7 +2141,7 @@ class Lowerer:
         return s.Assign(stmt.target, stmt.op, s.Imm(stmt.value.value * ELEM_SIZE[elem]), stmt.line)
 
     def store(self, stmt: s.Assign, value: s.Expr) -> None:
-        assert not isinstance(stmt.target, s.Index)  # replaced by its memory operand in assign()
+        assert not isinstance(stmt.target, (s.Index, s.Masked))  # replaced by its memory operand in assign()
         mem = self.operand(stmt.target)
         assert isinstance(mem, MemOp)
         if self.type.cls is RegClass.VEC:

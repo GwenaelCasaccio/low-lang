@@ -790,6 +790,15 @@ et un contrat le garantit :
 @expect(scalar_fp_per_iter == 0)  // aucune opération ss / sd dans la boucle
 ```
 
+**Les derniers éléments** d'une boucle `for i in 0..n` (moins d'un pas) : `tail = scalar`
+(défaut, une boucle scalaire `vaddss`…), `tail = none` (n multiple du pas, aucune fin) ou
+`tail = mask` : un vecteur à la fois sous un masque, `n - i` diffusé et comparé à
+`0, 1, …, 7` (`vmovd`, `vpbroadcastd`, `vpcmpgtd`), lectures et écriture par `vmaskmovps`. Les
+voies éteintes ne sont ni lues (pas de faute après la fin du tableau) ni écrites. Le coût
+est visible : sur Golden Cove le store masqué fait 3 uops (p0 + p49 + p78), le reste masqué
+d'`axpy` 2,5 c/itér. contre 2,0 pour la boucle principale ; la boucle scalaire en fait
+jusqu'à 7 fois plus d'itérations.
+
 Métriques : `vector_bits` (opération vectorielle la plus large : 0, 128, 256, 512),
 `packed_ops_per_iter`, `scalar_fp_per_iter`. Toutes les boucles flottantes de `std.reduce` et
 `std.vec` portent `@expect(vector_bits == 256)`.

@@ -139,6 +139,12 @@ TABLE: dict[str, Semantics] = {
     "vpand": _AVX3,
     "vpor": _AVX3,
     "vpaddd": _AVX3,
+    "vpcmpgtd": _AVX3,  # lane > lane (signed): all ones / zeros (masks of tail = mask)
+    "vpcmpgtq": _AVX3,
+    "vpbroadcastd": _MOVE,
+    "vpbroadcastq": _MOVE,
+    "vmaskmovps": _AVX3,  # load: dest, mask, [m]; store: [m], mask, src (lanes off: untouched)
+    "vmaskmovpd": _AVX3,
     "vpaddq": _AVX3,
     "vpsubd": _AVX3,
     "vpsubq": _AVX3,

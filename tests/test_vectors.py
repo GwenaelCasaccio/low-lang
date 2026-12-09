@@ -120,3 +120,78 @@ def test_vmovaps_faults_on_a_broken_hypothesis(tmp_path: Path) -> None:
     subprocess.run(["cc", "-o", str(exe), str(tmp_path / "main.c"), str(tmp_path / "k.s")], check=True)
     assert subprocess.run([str(exe), "0"], check=False).returncode == 0
     assert subprocess.run([str(exe), "1"], check=False).returncode == -signal.SIGSEGV
+
+
+MASKED = """import std.mem
+
+fn axpy(a: ptr<f32>, b: ptr<f32>, c: ptr<f32>, n: u64) {
+    for i in 0..n, unroll = 2, tail = mask {
+        c[i] = a[i] * 2.0 + b[i]
+    }
+}
+
+fn addd(a: ptr<f64>, c: ptr<f64>, n: u64) {
+    for i in 0..n, tail = mask {
+        c[i] += a[i]
+    }
+}
+
+test "fin masquée" {
+    var a: ptr<f32> = alloc_f32(64)
+    var b: ptr<f32> = alloc_f32(64)
+    var c: ptr<f32> = alloc_f32(64)
+    var d: ptr<f64> = alloc_f64(64)
+    var e: ptr<f64> = alloc_f64(64)
+    var k: u64 = 0
+    while (k < 64) {
+        a[k] = f32(k)
+        b[k] = 1.0
+        c[k] = -1.0
+        d[k] = f64(k)
+        e[k] = 0.5
+        k += 1
+    }
+    axpy(a, b, c, 21)
+    assert(c[0] == 1.0)
+    assert(c[20] == 41.0)
+    assert(c[21] == -1.0)
+    axpy(a, b, c, 3)
+    assert(c[2] == 5.0)
+    assert(c[3] == 7.0)
+    addd(d, e, 7)
+    assert(e[6] == 6.5)
+    assert(e[7] == 0.5)
+}
+"""
+
+
+@needs_cc
+def test_masked_tail_runs_and_stops_at_n(tmp_path: Path) -> None:
+    """tail = mask: the last elements under a mask (vmaskmovps), nothing written past n."""
+    from cpu_lang import testing
+    from cpu_lang.ir import Level
+
+    path = tmp_path / "m.cl"
+    path.write_text(MASKED)
+    outcomes, diags, _ = testing.run(path)
+    assert not [d for d in diags if d.level is Level.ERROR], diags
+    assert [o.ok for o in outcomes] == [True], outcomes
+
+
+def test_masked_tail_shape() -> None:
+    f = compile_ok(MASKED.split("test ", maxsplit=1)[0].replace("import std.mem", "")).function("axpy")
+    assert f is not None
+    _, rest = f.loops()
+    assert rest.role == "for, reste masqué" and rest.elements == 8
+    texts = [i.mnemonic for i in rest.instrs()]
+    assert texts[:4] == ["mov", "sub", "vmovd", "vpbroadcastd"] and "vpcmpgtd" in texts
+    assert texts.count("vmaskmovps") == 3  # a, b loaded under the mask, c stored under it
+    assert "vmovss" not in texts  # no scalar loop
+
+
+def test_masked_tail_only_for_vectors() -> None:
+    src = "fn f(a: ptr<u64>, n: u64) {\n    for i in 0..n, tail = mask {\n        a[i] = 1\n    }\n}\n"
+    from cpu_lang.parser import ParseError
+
+    with pytest.raises(ParseError, match="tail = mask pour des vecteurs"):
+        compile_source(src)

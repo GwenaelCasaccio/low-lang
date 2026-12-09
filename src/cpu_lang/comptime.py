@@ -274,6 +274,10 @@ def _operand(op: s.Operand, env: Env, line: int) -> s.Operand:
 def _expr(e: s.Expr, env: Env, line: int) -> s.Expr:
     if isinstance(e, s.Index):
         return s.Index(_name(e.base, env, line), _expr(e.index, env, line), e.field)
+    if isinstance(e, s.Masked):
+        value = _expr(e.value, env, line)
+        assert isinstance(value, (s.Index, s.Mem))
+        return s.Masked(value, e.mask)
     if isinstance(e, s.Call):
         return s.Call(e.fn, _expr(e.arg, env, line))
     if isinstance(e, s.Convert):
@@ -364,7 +368,7 @@ def _block(
                 new_target = _expr(target, env, line)
                 if isinstance(new_target, s.Imm):
                     raise ComptimeError(f"on ne peut pas affecter la constante comptime '{target}'", line)
-                assert isinstance(new_target, (s.Name, s.Mem, s.Index))
+                assert isinstance(new_target, (s.Name, s.Mem, s.Index, s.Masked))
                 out.append(s.Assign(new_target, op, _expr(value, env, line), line))
             case s.Label(name, line):
                 out.append(s.Label(_name(name, env, line), line))
@@ -435,11 +439,25 @@ def _unroll(options: tuple[tuple[str, int | str], ...], env: Env, what: str, lin
     return unroll
 
 
-def _tail_option(options: tuple[tuple[str, int | str], ...], default: str, what: str, line: int) -> str:
+def _tail_option(
+    options: tuple[tuple[str, int | str], ...], default: str, what: str, line: int, allowed: tuple[str, ...] = TAILS
+) -> str:
     tail = str(dict(options).get("tail", default))
-    if tail not in TAILS:
-        raise ComptimeError(f"{what}: tail = {tail} ({' ou '.join(TAILS)})", line)
+    if tail not in allowed:
+        raise ComptimeError(f"{what}: tail = {tail} ({' ou '.join(allowed)})", line)
     return tail
+
+
+def _masked_reads(e: s.Expr, mask: str) -> s.Expr:
+    """Every element read becomes a masked read (vmaskmovps): no lane past the end."""
+    match e:
+        case s.Index():
+            return s.Masked(e, mask)
+        case s.BinOp(op, lhs, rhs):
+            return s.BinOp(op, _masked_reads(lhs, mask), _masked_reads(rhs, mask))
+        case s.Convert(kind, arg):
+            return s.Convert(kind, _masked_reads(arg, mask))
+    return e
 
 
 def _guarded(
@@ -698,7 +716,9 @@ def elementwise(f: s.ForEach, env: Env, decls: dict[str, str]) -> tuple[s.Stmt, 
     else:
         raise ComptimeError(f"for: éléments {elem} non pris en charge (f32, f64, u64, i64)", line)
     unroll = _unroll(f.options, env, what, line)
-    tail = _tail_option(f.options, "scalar" if lanes > 1 else "none", what, line)
+    tail = _tail_option(f.options, "scalar" if lanes > 1 else "none", what, line, (*TAILS, "mask"))
+    if tail == "mask" and lanes == 1:
+        raise ComptimeError(f"for: tail = mask pour des vecteurs (f32, f64), ici {elem}", line)
     lo, hi = _operand(f.lo, env, line), _operand(f.hi, env, line)
     step = lanes * unroll
     vec, one = f"{f.var}.v", f"{f.var}.e"
@@ -721,4 +741,30 @@ def elementwise(f: s.ForEach, env: Env, decls: dict[str, str]) -> tuple[s.Stmt, 
     if tail == "scalar" and step > 1:
         out.append(s.VarDecl(one, elem, line))
         out.append(_rest(tuple(x for st in f.body for x in through(st, one, 0)), f.var, hi, (what, line)))
+    if tail == "mask":
+        out += _masked_rest(f, vec, vtype, lanes, hi)
     return tuple(out)
+
+
+def _masked_rest(f: s.ForEach, vec: str, vtype: str, lanes: int, hi: s.Operand) -> list[s.Stmt]:
+    """The last elements (fewer than a step) a vector at a time, under a mask:
+    `n = hi - i ; m = mask(n)` (lanes 0 .. n-1), masked loads and stores (vmaskmovps), no
+    scalar loop. At most `unroll` passes, the last one partial."""
+    line, i = f.line, s.Name(f.var)
+    rem, m = f"{f.var}.n", f"{f.var}.m"
+    body: list[s.Stmt] = [
+        s.Assign(s.Name(rem), "", s.BinOp("-", hi, i), line),
+        s.Assign(s.Name(m), "", s.Call("mask", s.Name(rem)), line),
+    ]
+    for st in f.body:
+        assert isinstance(st, s.Assign) and isinstance(st.target, s.Index)
+        value = s.BinOp(st.op, st.target, st.value) if st.op else st.value
+        body.append(s.Assign(s.Name(vec), "", _masked_reads(value, m), st.line))
+        body.append(s.Assign(s.Masked(st.target, m), "", s.Name(vec), st.line))
+    body.append(s.Assign(i, "+", s.Imm(lanes), line))
+    loop = s.Loop(tuple(body), s.Cond(i, "<", hi, line), (), line, "for, reste masqué", lanes)
+    return [
+        s.VarDecl(rem, "u64", line),
+        s.VarDecl(m, vtype, line),
+        s.If(s.Cond(i, "<", hi, line), (loop,), (), None, line),
+    ]
