@@ -20,7 +20,7 @@ from cpu_lang.report import print_bench, print_diagnostics, print_loop, print_wh
 from cpu_lang.sim import analyze_loop
 from cpu_lang.sim import predictor as predictors
 from cpu_lang.sim.frontend import Source
-from cpu_lang.target import TARGETS
+from cpu_lang.target import TARGETS, TargetError, select
 from cpu_lang.uarch import DEFAULT, UARCHS, Uarch, costs, uops_info
 
 app = typer.Typer(
@@ -34,27 +34,33 @@ console = Console()
 err = Console(stderr=True)
 
 FileArg = Annotated[Path, typer.Argument(exists=True, dir_okay=False, readable=True, help="fichier source .cl")]
+TargetOpt = Annotated[
+    str | None,
+    typer.Option("--target", "-t", help=f"jeu d'instructions ({', '.join(TARGETS)}) ; sinon la ligne `target`"),
+]
 UarchOpt = Annotated[str | None, typer.Option("--uarch", "-u", help=f"microarchitecture ({', '.join(UARCHS)})")]
 SimUarchOpt = Annotated[
     str | None, typer.Option("--uarch", "-u", help=f"microarchitecture ({', '.join(UARCHS)}, ou all : toutes)")
 ]
 
 
-def _load(path: Path, uarch_key: str | None) -> tuple[Program, Uarch]:
+def _load(path: Path, uarch_key: str | None, target: str | None = None) -> tuple[Program, Uarch]:
     try:
         module = parser.parse(path.read_text(), base=path.parent)
     except parser.ParseError as e:
         err.print(f"[bold]{path}:{e.line}:{e.column}:[/] [bold red]erreur:[/] {e.args[0].split(': ', 1)[-1]}")
         raise typer.Exit(2) from e
-    if module.target is not None and module.target not in TARGETS:
-        err.print(f"[bold red]erreur:[/] cible inconnue '{module.target}' (disponibles: {', '.join(TARGETS)})")
-        raise typer.Exit(2)
+    try:
+        machine = select(module.target, target)
+    except TargetError as e:
+        err.print(f"[bold red]erreur:[/] {e}")
+        raise typer.Exit(2) from e
     key = uarch_key or module.uarch or DEFAULT
     if key not in UARCHS:
         err.print(f"[bold red]erreur:[/] microarchitecture inconnue '{key}' (disponibles: {', '.join(UARCHS)})")
         raise typer.Exit(2)
     ua = UARCHS[key]
-    program, diags = sema.analyze(module, avx512=ua.avx512)
+    program, diags = sema.analyze(module, avx512=ua.avx512, target=machine)
     print_diagnostics(err, diags, str(path))
     if any(d.level is Level.ERROR for d in diags):
         raise typer.Exit(1)
@@ -62,9 +68,9 @@ def _load(path: Path, uarch_key: str | None) -> tuple[Program, Uarch]:
 
 
 @app.command()
-def check(file: FileArg, uarch: UarchOpt = None) -> None:
+def check(file: FileArg, uarch: UarchOpt = None, target: TargetOpt = None) -> None:
     """Vérifie le programme: noms, registres, ABI, lectures avant écriture."""
-    program, _ = _load(file, uarch)
+    program, _ = _load(file, uarch, target)
     loops = sum(len(f.loops()) for f in program.functions)
     console.print(f"[green]✔[/] {file}: {len(program.functions)} fonction(s), {loops} boucle(s)")
     for f in program.functions:
@@ -78,9 +84,10 @@ def asm(
     file: FileArg,
     output: Annotated[Path | None, typer.Option("--output", "-o", help="fichier .s (stdout par défaut)")] = None,
     uarch: UarchOpt = None,
+    target: TargetOpt = None,
 ) -> None:
-    """Génère l'assembleur x86-64 (syntaxe Intel, GNU as)."""
-    program, _ = _load(file, uarch)
+    """Génère l'assembleur (x86-64 : syntaxe Intel, GNU as)."""
+    program, _ = _load(file, uarch, target)
     text = codegen.generate(program, file.name)
     if output is None:
         print(text, end="")
@@ -98,7 +105,7 @@ def layout(file: FileArg, uarch: UarchOpt = None) -> None:
 
 
 @app.command()
-def build(
+def build(  # noqa: PLR0917 - typer maps parameters to CLI options
     file: FileArg,
     output: Annotated[
         Path | None, typer.Option("--output", "-o", help="exécutable, ou fichier objet avec --obj")
@@ -106,21 +113,24 @@ def build(
     obj: Annotated[bool, typer.Option("--obj", "-c", help="fichier objet (.o) même s'il y a un main")] = False,
     debug: Annotated[bool, typer.Option(help="lignes du source (.loc) pour gdb et perf")] = True,
     uarch: UarchOpt = None,
+    target: TargetOpt = None,
 ) -> None:
     """Assemble le programme : un exécutable s'il a un `main` (lié par cc, avec la libc),
     sinon un fichier objet (.o) à lier avec du C."""
-    program, _ = _load(file, uarch)
+    program, _ = _load(file, uarch, target)
+    machine = TARGETS[program.target]
     executable = not obj and program.function("main") is not None
-    tool = shutil.which("cc") if executable else shutil.which("as")
+    name = machine.cc if executable else machine.assembler[0]
+    tool = shutil.which(name)
     if tool is None:
-        err.print(f"[bold red]erreur:[/] {'cc' if executable else 'GNU as'} introuvable")
+        err.print(f"[bold red]erreur:[/] {name} introuvable")
         raise typer.Exit(2)
     out = output or (file.with_suffix("") if executable else file.with_suffix(".o"))
     text = codegen.generate(program, file.name, debug=str(file.resolve()) if debug else None)
     with tempfile.NamedTemporaryFile("w", suffix=".s") as tmp:
         tmp.write(text)
         tmp.flush()
-        cmd = [tool, "-o", str(out), tmp.name] if executable else [tool, "--64", "-o", str(out), tmp.name]
+        cmd = [tool, *(() if executable else machine.assembler[1:]), "-o", str(out), tmp.name]
         res = subprocess.run(cmd, capture_output=True, text=True, check=False)
     if res.returncode != 0:
         err.print(res.stderr.replace(tmp.name, file.with_suffix(".s").name))
@@ -129,14 +139,15 @@ def build(
 
 
 @app.command("test")
-def test_cmd(file: FileArg, uarch: UarchOpt = None) -> None:
-    """Exécute les blocs `test "nom" { ... assert(...) ... }` sur la machine (code assemblé, lié par cc)."""
+def test_cmd(file: FileArg, uarch: UarchOpt = None, target: TargetOpt = None) -> None:
+    """Exécute les blocs `test "nom" { ... assert(...) ... }` sur la machine (code assemblé, lié par
+    cc ; une autre cible tourne dans son émulateur, qemu-aarch64)."""
     from cpu_lang import testing  # noqa: PLC0415
 
-    _, ua = _load(file, uarch)  # the program as written must compile
+    _, ua = _load(file, uarch, target)  # the program as written must compile
     try:
         with console.status("compilation et exécution des tests..."):
-            outcomes, diags, output = testing.run(file, uarch_avx512=ua.avx512)
+            outcomes, diags, output = testing.run(file, uarch_avx512=ua.avx512, target=target)
     except (testing.TestError, parser.ParseError) as e:
         err.print(f"[bold red]erreur:[/] {e}")
         raise typer.Exit(2) from e
@@ -166,6 +177,7 @@ def fuzz(
     seed: Annotated[int, typer.Option("--seed", help="première graine")] = 1,
     count: Annotated[int, typer.Option("--count", "-n", min=1, help="programmes générés")] = 20,
     keep: Annotated[Path | None, typer.Option("--keep", help="dossier où garder les programmes en défaut")] = None,
+    target: TargetOpt = None,
 ) -> None:
     """Test différentiel : programmes aléatoires évalués en Python puis exécutés sur la machine.
 
@@ -176,7 +188,7 @@ def fuzz(
     wrong = refused = 0
     for k in range(seed, seed + count):
         with console.status(f"programme {k}..."):
-            case = fz.run_case(k)
+            case = fz.run_case(k, target)
         if not case.failures and not case.errors:
             continue
         pressure = all("plus de registre" in e for e in case.errors) and not case.failures
@@ -186,7 +198,8 @@ def fuzz(
             refused += 1
         style = "yellow" if pressure else "bold red"
         console.print(Text(f"graine {k} : ", style=style) + Text("; ".join([*case.failures, *case.errors][:3])))
-        console.print(Text(f"  reproduire : cpu-lang fuzz --seed {k} --count 1 --keep fuzz-cas", style="dim"))
+        again = f"cpu-lang fuzz --seed {k} --count 1 --keep fuzz-cas" + (f" --target {target}" if target else "")
+        console.print(Text(f"  reproduire : {again}", style="dim"))
         if keep is not None:
             keep.mkdir(parents=True, exist_ok=True)
             (keep / f"fuzz{k}.cl").write_text(case.source)

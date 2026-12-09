@@ -32,6 +32,7 @@ from cpu_lang.ir import (
     StackSlot,
 )
 from cpu_lang.registers import CALLEE_SAVED_SYSV, FLAGS, RegClass, needs_avx512, reg_info
+from cpu_lang.target import X86_64, Target
 
 # cmp lhs, rhs ; j<cc>. Unsigned by default, `signed` selects the signed condition codes.
 COND_JUMP = {"<": "jb", "<=": "jbe", ">": "ja", ">=": "jae", "==": "je", "!=": "jne"}
@@ -1057,7 +1058,9 @@ GAS_OPERATORS = frozenset(
 )
 
 
-def analyze(module: s.Module, *, avx512: bool = False) -> tuple[Program, list[Diagnostic]]:
+def analyze(module: s.Module, *, avx512: bool = False, target: Target = X86_64) -> tuple[Program, list[Diagnostic]]:
+    """Checks and lowers `module` for `target`."""
+    assert target is X86_64, target.name
     diags: list[Diagnostic] = [
         Diagnostic(Level.ERROR, line, msg) for line, msg in exprs.register_structs(module.structs)
     ]
@@ -1271,4 +1274,4 @@ def analyze(module: s.Module, *, avx512: bool = False) -> tuple[Program, list[Di
     diags.sort(key=lambda d: d.line)
     externs = [f.name for f in module.externs]
     globals_ = [*module.globals, *pool.values()]
-    return Program([lowered[f.name] for f in module.functions], globals_, externs), diags
+    return Program([lowered[f.name] for f in module.functions], globals_, externs, target.name), diags

@@ -276,6 +276,7 @@ class Program:
     functions: list[IrFunction]
     globals: list[Global] = field(default_factory=list)
     externs: list[str] = field(default_factory=list)  # functions defined elsewhere (libc)
+    target: str = "x86_64"
 
     def function(self, name: str) -> IrFunction | None:
         return next((f for f in self.functions if f.name == name), None)

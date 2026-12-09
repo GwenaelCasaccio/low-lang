@@ -19,6 +19,7 @@ from typing import Any
 from cpu_lang import codegen, parser, sema
 from cpu_lang import syntax as s
 from cpu_lang.ir import Diagnostic
+from cpu_lang.target import TargetError, select
 
 PREFIX = "cl_test_"
 
@@ -121,18 +122,27 @@ int main(void) {
 """
 
 
-def run(path: Path, *, uarch_avx512: bool = False) -> tuple[list[Outcome], list[Diagnostic], str]:
-    """Compile the tests of `path`, run them; returns the outcomes, diagnostics, and their output."""
+def run(
+    path: Path, *, uarch_avx512: bool = False, target: str | None = None
+) -> tuple[list[Outcome], list[Diagnostic], str]:
+    """Compile the tests of `path`, run them; returns the outcomes, diagnostics, and their output.
+    `target`: --target (else the file's `target` line, else x86_64); another ISA runs in its emulator."""
     module = parser.parse(path.read_text(), expand=False, base=path.parent)
+    try:
+        machine = select(module.target, target)
+    except TargetError as e:
+        raise TestError(str(e)) from e
     if not module.tests:
         return [], [], ""
     tested, asserts = with_tests(module)
-    program, diags = sema.analyze(parser.expand_module(tested), avx512=uarch_avx512)
+    program, diags = sema.analyze(parser.expand_module(tested), avx512=uarch_avx512, target=machine)
     if any(d.level.name == "ERROR" for d in diags):
         return [], diags, ""
-    cc = shutil.which("cc")
+    cc = shutil.which(machine.cc)
     if cc is None:
-        raise TestError("cc introuvable : les tests sont exécutés sur la machine")
+        raise TestError(f"{machine.cc} introuvable : les tests sont exécutés sur la machine")
+    if machine.runner and shutil.which(machine.runner[0]) is None:
+        raise TestError(f"{machine.runner[0]} introuvable : il exécute les tests {machine.name} sur cette machine")
     n = len(module.tests)
     harness = HARNESS % {
         "decls": "\n".join(f"uint64_t {PREFIX}{k}(void);" for k in range(n)),
@@ -145,7 +155,7 @@ def run(path: Path, *, uarch_avx512: bool = False) -> tuple[list[Outcome], list[
         res = subprocess.run([cc, "-o", str(exe), str(c), str(asm)], capture_output=True, text=True, check=False)
         if res.returncode != 0:
             raise TestError(res.stderr)
-        proc = subprocess.run([str(exe)], capture_output=True, text=True, check=False, timeout=600)
+        proc = subprocess.run([*machine.runner, str(exe)], capture_output=True, text=True, check=False, timeout=600)
     params = {line: name for f in program.functions for name, (_, _, line) in f.aligns.items()}
     return _outcomes(module.tests, asserts, proc.stdout, proc.stderr, params), diags, _output(proc.stdout)
 

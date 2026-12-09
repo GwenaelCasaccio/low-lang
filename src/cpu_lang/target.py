@@ -19,6 +19,9 @@ class Target:
     callee_saved: frozenset[str]  # preserved across a call (stack pointer included)
     red_zone: int  # bytes below the stack pointer a leaf function may use without moving it
     vec: str  # canonical name prefix of the vector registers (zmm0...)
+    cc: str  # links an executable (with the libc)
+    assembler: tuple[str, ...]  # assembles an object file
+    runner: tuple[str, ...] = ()  # runs an executable of this target on this machine (an emulator)
 
     def vec_reg(self, k: int) -> str:
         return f"{self.vec}{k}"
@@ -42,7 +45,24 @@ X86_64 = Target(
     callee_saved=frozenset({"rbx", "rbp", "rsp", "r12", "r13", "r14", "r15"}),
     red_zone=128,
     vec="zmm",
+    cc="cc",
+    assembler=("as", "--64"),
 )
 
 TARGETS = {X86_64.name: X86_64}
 DEFAULT = X86_64
+
+
+class TargetError(Exception):
+    pass
+
+
+def select(written: str | None, option: str | None) -> Target:
+    """The target of a file: `--target`, else its `target` line, else x86_64. A file written for
+    one target (it names it) is not compiled for another."""
+    for name in (option, written):
+        if name is not None and name not in TARGETS:
+            raise TargetError(f"cible inconnue '{name}' (disponibles: {', '.join(TARGETS)})")
+    if option is not None and written is not None and option != written:
+        raise TargetError(f"ce fichier est écrit pour {written} (ligne `target {written}`), pas pour {option}")
+    return TARGETS[option or written or DEFAULT.name]

@@ -409,13 +409,13 @@ def program(seed: int, functions: int = 6, calls: int = 8) -> tuple[str, list[tu
     return f'{text}\n\ntest "fuzz {seed}" {{\n{body}\n}}\n', checks
 
 
-def run_case(seed: int) -> Case:
+def run_case(seed: int, target: str | None = None) -> Case:
     source, _ = program(seed)
     with tempfile.TemporaryDirectory() as tmp:
         path = Path(tmp) / f"fuzz{seed}.cl"
         path.write_text(source)
         try:
-            outcomes, diags, _ = testing.run(path)
+            outcomes, diags, _ = testing.run(path, target=target)
         except testing.TestError as e:
             return Case(seed, source, [], [f"assemblage : {e}"])
     errors = [f"ligne {d.line} : {d.message}" for d in diags if d.level.name == "ERROR"]

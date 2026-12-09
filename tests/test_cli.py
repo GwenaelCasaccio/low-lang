@@ -46,3 +46,12 @@ def test_unknown_target_is_refused(tmp_path: Path) -> None:
     result = runner.invoke(app, ["check", str(source)])
     assert result.exit_code == 2
     assert "cible inconnue 'arm'" in result.output
+
+
+def test_a_file_written_for_a_target_keeps_it(tmp_path: Path) -> None:
+    source = tmp_path / "t.cl"
+    source.write_text("target x86_64\n\nfn main() -> i32 {\n    return 0\n}\n")
+    assert runner.invoke(app, ["check", str(source), "--target", "x86_64"]).exit_code == 0
+    result = runner.invoke(app, ["check", str(source), "--target", "riscv"])
+    assert result.exit_code == 2
+    assert "cible inconnue 'riscv'" in result.output
