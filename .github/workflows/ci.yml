@@ -26,6 +26,8 @@ jobs:
         run: grep -m1 "model name" /proc/cpuinfo; grep -o -w -E "avx2|bmi2|avx512f" /proc/cpuinfo | sort -u | tr '\n' ' '
       - name: Dépendances
         run: uv sync --locked
+      - name: gdb (tests du débogage)
+        run: sudo apt-get install -y --no-install-recommends gdb
       - name: Lint et formatage
         run: mise run lint
       - name: Typage (mypy strict)
