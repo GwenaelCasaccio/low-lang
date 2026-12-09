@@ -122,3 +122,36 @@ def test_std_mem_tests_pass_on_the_machine() -> None:
 
     outcomes, _, _ = testing.run(LIB / "std" / "mem.cl")
     assert len(outcomes) == 2 and all(o.ok for o in outcomes), outcomes
+
+
+@pytest.mark.skipif(shutil.which("cc") is None, reason="pas de compilateur C")
+@pytest.mark.parametrize(
+    ("n", "message"),
+    [
+        ("0", None),  # a valid block anyway
+        ("72057594037927937", "taille hors limite"),  # 2^56 + 1 elements: n * 4 would overflow
+        ("36028797018963968", "std.mem: alloc: "),  # 2^55 floats = 128 Pio: refused by the libc (perror)
+    ],
+)
+def test_alloc_never_returns_null(tmp_path: Path, n: str, message: str | None) -> None:
+    src = f"""import std.mem
+import std.io
+fn main() -> i32 {{
+    var big: u64 = {n}
+    var a: ptr<f32> = alloc_f32(big)
+    var addr: u64 = u64(a)
+    print_u64(addr)
+    return 0
+}}
+"""
+    path = tmp_path / "alloc.cl"
+    path.write_text(src)
+    exe = tmp_path / "alloc"
+    res = CliRunner().invoke(app, ["build", str(path), "-o", str(exe)])
+    assert res.exit_code == 0, res.output
+    run = subprocess.run([str(exe)], capture_output=True, text=True, check=False)
+    if message is None:
+        assert run.returncode == 0 and int(run.stdout) % 64 == 0 and int(run.stdout) != 0
+    else:
+        assert run.returncode == -6, run  # SIGABRT
+        assert message in run.stderr and run.stdout == ""

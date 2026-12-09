@@ -10,7 +10,9 @@
 //
 // alloc_* arrondit la taille à un multiple de 64 o et aligne sur 64 (aligned_alloc) : aucune
 // ligne de cache n'est partagée avec un autre bloc (pas de faux partage entre deux tableaux),
-// et un vecteur de 32 o n'est jamais à cheval sur deux lignes. Pas de vérification de NULL.
+// et un vecteur de 32 o n'est jamais à cheval sur deux lignes. Elle ne rend jamais NULL : si la
+// mémoire manque ou si n * taille déborde, un message sur stderr puis abort(). malloc, lui,
+// peut rendre NULL, comme en C : if (p == 0) { ... }.
 //
 // Ces fonctions sont celles de la libc (liées par `cpu-lang build`) : le simulateur ne voit
 // pas leur code, une boucle qui les appelle n'est pas simulée. Pour copier des tableaux de
@@ -24,36 +26,50 @@ extern fn memcpy(dst: ptr<u8>, src: ptr<u8>, n: u64) -> ptr<u8>
 extern fn memmove(dst: ptr<u8>, src: ptr<u8>, n: u64) -> ptr<u8>
 extern fn memset(dst: ptr<u8>, value: i32, n: u64) -> ptr<u8>
 extern fn memcmp(a: ptr<u8>, b: ptr<u8>, n: u64) -> i32
+extern fn abort()
+extern fn perror(s: ptr<u8>)
+extern fn write(fd: i32, buf: ptr<u8>, n: u64) -> i64
 
-fn _bytes64(n: u64, size: u64) -> u64 {
+// La taille en octets d'un bloc de n éléments de `size` octets, arrondie à 64. Au-delà de
+// 2^56 éléments, n * size pourrait dépasser 64 bits et allouer un bloc trop petit : arrêt.
+fn _alloc64(n: u64, size: u64) -> ptr<u8> {
+    var limit: u64 = 72057594037927936
+    if (n > limit) {
+        write(2, "std.mem: alloc: taille hors limite (> 2^56 éléments)\n", 55)
+        abort()
+    }
     var total: u64 = n * size
     total += 63
     total = total >> 6
     total = total << 6
-    return total
+    if (total == 0) {
+        total = 64  // n = 0 : un bloc valide quand même (aligned_alloc(64, 0) peut rendre NULL)
+    }
+    var p: ptr<u8> = aligned_alloc(64, total)
+    if (p == 0) {
+        perror("std.mem: alloc")  // la raison donnée par la libc (errno)
+        abort()
+    }
+    return p
 }
 
 fn alloc_u8(n: u64) -> ptr<u8> {
-    var total: u64 = _bytes64(n, 1)
-    var p: ptr<u8> = aligned_alloc(64, total)
+    var p: ptr<u8> = _alloc64(n, 1)
     return p
 }
 
 fn alloc_u64(n: u64) -> ptr<u64> {
-    var total: u64 = _bytes64(n, 8)
-    var p: ptr<u8> = aligned_alloc(64, total)
+    var p: ptr<u8> = _alloc64(n, 8)
     return ptr<u64>(p)
 }
 
 fn alloc_f32(n: u64) -> ptr<f32> {
-    var total: u64 = _bytes64(n, 4)
-    var p: ptr<u8> = aligned_alloc(64, total)
+    var p: ptr<u8> = _alloc64(n, 4)
     return ptr<f32>(p)
 }
 
 fn alloc_f64(n: u64) -> ptr<f64> {
-    var total: u64 = _bytes64(n, 8)
-    var p: ptr<u8> = aligned_alloc(64, total)
+    var p: ptr<u8> = _alloc64(n, 8)
     return ptr<f64>(p)
 }
 

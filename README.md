@@ -768,7 +768,13 @@ coût par élément, pour le P-core et pour l'E-core**, vérifiés par
 - **Allocation typée** : `alloc_f32(n)` arrondit à un multiple de 64 o et aligne sur 64
   (`aligned_alloc`) : aucune ligne partagée avec un autre bloc (pas de faux partage), aucun
   vecteur de 32 o à cheval sur deux lignes. `free(ptr<u8>(a))` la rend. Testé sur la machine
-  (alignement, n de 1 à 729 éléments écrits puis relus). Pas de vérification de NULL.
+  (alignement, n de 1 à 729 éléments écrits puis relus).
+- **Jamais NULL** : `alloc_*` s'arrête (`abort`, message sur stderr) si la mémoire manque
+  (`perror` : la raison donnée par la libc) ou si `n × taille` déborderait 64 bits (au-delà
+  de 2^56 éléments : sans ce contrôle, un bloc trop petit serait alloué). `n = 0` donne un
+  bloc valide de 64 o. `malloc` peut rendre NULL, comme en C : `if (p == 0) { ... }`.
+  Testé sur la machine (0, débordement, 128 Pio refusés). Les branches d'erreur coûtent trois
+  `push` / `pop` : l'allocateur ne sait pas encore qu'`abort` ne revient pas.
 - Les fonctions de la libc restent opaques pour le simulateur.
 
 ### Tests : `test "nom" { ... assert(...) ... }`
@@ -1136,6 +1142,8 @@ src/cpu_lang/
 - [ ] Comparaisons flottantes et NaN (`jp`) ; `assert` sur une expression (aujourd'hui des opérandes)
 - [x] Conversion entre types de pointeurs (`ptr<f32>(p)`), allocations typées alignées (`alloc_f32`)
 - [x] Écrire une expression dans un élément flottant (`a[i] = f32(i) * x`, `d[i] = 0.5`)
+- [x] `alloc_*` ne rend jamais NULL (abort avec message), taille contrôlée
+- [ ] Fonctions qui ne reviennent pas (`abort`, `exit`) : rien de vivant après, pas de callee-saved pour elles
 - [ ] GEMM : n quelconque (stores masqués `vmaskmovps`), plusieurs cœurs
 - [x] Spill visible quand les registres manquent (zone rouge, transfert store→load)
 - [x] Spill avec cadre de pile (fonctions qui appellent), choix des variables à évincer selon l'usage
