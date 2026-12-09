@@ -1215,6 +1215,7 @@ def analyze(module: s.Module, *, avx512: bool = False) -> tuple[Program, list[Di
                 ir.aligns[p.name] = (entry, p.align, p.line)
         ir.stack_args = dict(fn.alloc.stack_args)
         ir.entry_regs = dict(fn.alloc.entry_moves)
+        ir.source = f.source
         ir.stack = _frame(f, fn)
         ir.tables = list(fn.tables)
         ir.globals = {g.name: g for g in module.globals if g.symbol}

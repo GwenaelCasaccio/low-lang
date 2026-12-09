@@ -1153,7 +1153,9 @@ un appel à du code que le compilateur ne voit pas reste lisible :
   `lea rdi, [rip + HELLO]`, sans garder de pointeur dans un registre.
 - **infos de débogage** : `build` émet `.file` / `.loc` (table de lignes DWARF) : `gdb ./hello`,
   `break hello.cl:35`, `perf annotate` relie les instructions aux lignes du `.cl`
-  (`asm` ne les émet pas, pour rester lisible).
+  (`asm` ne les émet pas, pour rester lisible). Une fonction importée garde les lignes de son
+  propre fichier (`.file 2 ".../std/map.cl"`) : `break map_get` ouvre `map.cl`, et `bt` passe
+  d'un fichier à l'autre.
 - **limite** : le simulateur ne voit pas dans la libc ; une boucle qui l'appelle est
   analysée statiquement mais pas simulée (le rapport le dit).
 

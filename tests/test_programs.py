@@ -80,6 +80,20 @@ def test_debug_line_info() -> None:
     assert ".loc" not in codegen.generate(compile_ok(HELLO.read_text()), "hello.cl")
 
 
+def test_an_imported_function_has_the_lines_of_its_file() -> None:
+    """std.str: its own .file, so that gdb shows str.cl, not the lines of the program."""
+    src = (
+        "import std.str\n\nfn main() -> i32 {\n"
+        '    var (v: u64, k: u64) = str_parse_u64("42", 2)\n    return i32(v)\n}\n'
+    )
+    text = codegen.generate(compile_ok(src), "p.cl", debug="/src/p.cl")
+    assert '.file 1 "/src/p.cl"' in text
+    assert '.file 2 "' in text and 'std/str.cl"' in text
+    imported = text[text.index("str_parse_u64:") :]
+    assert ".loc 2 " in imported.split(".size", 1)[0]
+    assert ".loc 1 " in text[text.index("main:") :].split(".size", 1)[0]
+
+
 def test_a_loop_calling_the_libc_is_not_simulated() -> None:
     src = "extern fn putchar(c: i32) -> i32\nfn main() -> i32 {\n    var i: i32 = 0\n    do {\n        putchar(i)\n"
     src += "        i += 1\n    } while (i < 5)\n    return 0\n}"
