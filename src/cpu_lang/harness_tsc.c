@@ -9,7 +9,8 @@
 // region): every call runs the same work, from the state the simulator starts from.
 //
 //   usage: bench <data file> <reps> <trials>
-//   output: one line "cycles_per_call ghz ticks_per_call cycles_per_tick empty_ticks" (median trial)
+//   output: one line "cycles_per_call ghz ticks_per_call cycles_per_tick empty_ticks rejected" (median
+//   trial; rejected: trials done again because the clock moved between their two calibrations)
 //
 // Per trial: the fastest call (in ticks), times the trial's clock ratio. Across trials: the median,
 // not the minimum: the clock ratio varies by a few percent from one window to the next, and the
@@ -18,6 +19,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <math.h>
 #include <string.h>
 #include <time.h>
 
@@ -55,6 +57,7 @@ static double now_ns(void) {
 }
 
 #define CHAIN_ADDS 32          // dependent adds per loop turn: the loop branch is hidden under them
+#define MAX_DRIFT 0.02         // the two calibrations of a trial agree within 2 %, or it is done again
 #define CHAIN_LOOPS 500000L   // x 32: 16 M cycles, a few ms
 
 // core cycles per TSC tick, and the core clock (GHz)
@@ -133,6 +136,7 @@ int main(int argc, char **argv) {
     double *cycles_of = malloc(sizeof(double) * (size_t)trials), *ghz_of = malloc(sizeof(double) * (size_t)trials);
     double *ticks_of = malloc(sizeof(double) * (size_t)trials), *ratio_of = malloc(sizeof(double) * (size_t)trials);
     if (!cycles_of || !ghz_of || !ticks_of || !ratio_of) { perror("malloc"); return 1; }
+    long rejected = 0;  // trials whose clock changed between the two calibrations: done again
     for (long t = 0; t < trials; t++) {
         double r0, g0, r1, g1;
         clock_ratio(&r0, &g0);
@@ -148,6 +152,13 @@ int main(int argc, char **argv) {
             if (d < fastest) fastest = d;
         }
         clock_ratio(&r1, &g1);
+        // the clock moved during the trial (another program woke up, the turbo changed): its
+        // ratio is unknown, its cycles would be wrong. Again, up to 10 times the trials asked
+        if (fabs(r1 - r0) > MAX_DRIFT * (r0 + r1) / 2 && rejected < 10 * trials) {
+            rejected++;
+            t--;
+            continue;
+        }
         ratio_of[t] = (r0 + r1) / 2;
         ghz_of[t] = (g0 + g1) / 2;
         ticks_of[t] = (double)fastest;
@@ -162,7 +173,7 @@ int main(int argc, char **argv) {
         }
         if (below <= trials / 2 && below + equal > trials / 2) { mid = a; break; }
     }
-    printf("%.1f %.3f %.1f %.4f %llu\n", cycles_of[mid], ghz_of[mid], ticks_of[mid], ratio_of[mid],
-           (unsigned long long)empty);
+    printf("%.1f %.3f %.1f %.4f %llu %ld\n", cycles_of[mid], ghz_of[mid], ticks_of[mid], ratio_of[mid],
+           (unsigned long long)empty, rejected);
     return 0;
 }

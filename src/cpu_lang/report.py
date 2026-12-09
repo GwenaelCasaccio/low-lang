@@ -488,6 +488,14 @@ def print_whole(console: Console, results: list[WholeResult]) -> None:
         )
     )
     for r in results:
+        if r.redone:
+            console.print(
+                Text(
+                    f"{r.function} (CPU {r.cpu}) : {r.redone} essai(s) refait(s), la fréquence du cœur ayant changé "
+                    "pendant (les deux étalonnages d'un essai doivent concorder à 2 %).",
+                    style="dim",
+                )
+            )
         if r.sibling_busy is not None and r.sibling_busy > SIBLING_BUSY:
             console.print(
                 Text(

@@ -1712,6 +1712,10 @@ cpu-lang bench examples/regvm.cl -f run --uarch all   # un P-core et un E-core
 - **l'autre hyperthread du cœur** : il partage ports, caches et tampons. Le banc lit son
   activité (`/proc/stat`) pendant la mesure et avertit au-delà de 10 % : une boucle active
   sur le CPU jumeau fait passer `regvm` de 4,3 à 5,8 cycles par instruction.
+- **la fréquence bouge pendant un essai** : chaque essai étalonne avant et après ; si les deux
+  rapports diffèrent de plus de 2 %, l'essai est refait (le rapport dit combien). Sans cela,
+  une boucle de `div` sur Gracemont a été mesurée à 4,7 cycles au lieu de 9 pendant que la
+  suite de tests chargeait la machine.
 - **un appel trop court est refusé** : sous 20 fois le coût d'un appel vide (et 2 000
   ticks), lire le TSC coûte autant que ce qu'on mesure ; le banc le dit et demande une
   taille plus grande dans `@data`, plutôt qu'un chiffre faux (une machine virtuelle de la CI

@@ -247,6 +247,7 @@ class WholeResult:
     cpu: int
     simulated: int  # iterations the simulator ran for its estimate
     sibling_busy: float | None = None  # share of the time the other hyperthread(s) of the core ran
+    redone: int = 0  # trials done again: the clock of the core changed during them
 
     @property
     def cycles_per_iter(self) -> float:
@@ -468,11 +469,16 @@ def measure_whole(
         busy = _busy(before, _cpu_times(others_on_core))
     if res.returncode != 0:
         raise BenchError(f"exécution échouée ({res.returncode}): {res.stderr.strip()}")
-    cycles, ghz, ticks, _, empty = (float(x) for x in res.stdout.split())
+    cycles, ghz, ticks, _, empty, rejected = (float(x) for x in res.stdout.split())
+    if rejected >= 10 * trials:
+        raise BenchError(
+            f"{fn.name}: l'horloge du cœur a changé pendant presque tous les essais ({rejected:.0f} refaits) : "
+            "la machine est trop chargée pour une mesure, ou le cœur change sans cesse de fréquence"
+        )
     if ticks < max(SHORTEST * empty, MIN_TICKS):
         raise BenchError(
             f"{fn.name}: un appel dure {ticks:.0f} ticks, trop peu pour le TSC (un appel vide en coûte {empty:.0f}) : "
             f"augmente la taille dans @data ({counts[main]} itérations)"
         )
     others = sum(counts) - counts[main]
-    return WholeResult(fn.name, report, counts[main], others, cycles, ghz, cpu, simulate, busy)
+    return WholeResult(fn.name, report, counts[main], others, cycles, ghz, cpu, simulate, busy, int(rejected))
