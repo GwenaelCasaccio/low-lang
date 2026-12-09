@@ -82,6 +82,8 @@ class _Fn:
     signatures: dict[str, s.Function] = field(default_factory=dict)  # functions of the program
     pool: dict[tuple[str, int, float], s.Global] = field(default_factory=dict)  # float literals (.rodata)
     tables: list[JumpTable] = field(default_factory=list)  # jump tables of the match statements
+    pos: int | None = None  # position of the statement being lowered (live ranges); None: unknown
+    lent: set[str] = field(default_factory=set)  # temporaries in the register of a dead variable
     loop_stack: list[_LoopLabels] = field(default_factory=list)  # enclosing loops: break / continue
     ret: exprs.Type | None = None  # `-> type`: type of the result
     rets: list[exprs.Type] | None = None  # `-> (u64, f64)`: types of the results
@@ -192,19 +194,39 @@ class _Fn:
         return exprs.register_type(info) if info is not None else None
 
     def temp(self, cls: RegClass, bits: int) -> str | None:
-        """A register for an intermediate result: free in the whole function."""
+        """A register for an intermediate result: one free in the whole function, else the
+        register of a variable that is dead at this statement (lent: shown under its own name)."""
         pool = exprs.POOL_GPR if cls is RegClass.GPR else [f"zmm{k}" for k in range(exprs.POOL_VEC)]
         busy = self.alloc.reserved | set(self.owner) | self.live_temps
         free = next((c for c in pool if c not in busy), None)
+        if free is None and (dead := self._dead_here()):
+            free = next((c for c in pool if c in dead), None)
+            if free is not None:
+                self.lent.add(free)
         if free is None:
             return None
         self.live_temps.add(free)
         return exprs.sized(free, cls, bits)
 
+    def _dead_here(self) -> set[str]:
+        """Registers of variables, none of which is live at the current statement."""
+        if self.pos is None:
+            return set()
+        held: dict[str, bool] = {}  # canonical -> some variable in it is live here
+        for name, reg in self.alloc.registers.items():
+            info = reg_info(reg)
+            if info is None:
+                continue
+            span = self.alloc.spans.get(name)
+            live = span is None or span[0] <= self.pos <= span[1]
+            held[info.canonical] = held.get(info.canonical, False) or live
+        return {c for c, live in held.items() if not live} - self.alloc.named - self.live_temps
+
     def release(self, reg: str) -> None:
         info = reg_info(reg)
         if info is not None:
             self.live_temps.discard(info.canonical)
+            self.lent.discard(info.canonical)
 
     def typed_cond(self, c: s.Cond) -> s.Cond:
         """A comparison involving an i64 variable is signed."""
@@ -448,6 +470,8 @@ def _focus(fn: _Fn, stmt: s.Stmt) -> None:
 def _lower_block(fn: _Fn, stmts: tuple[s.Stmt, ...]) -> list[IrNode]:
     out: list[IrNode] = []
     for stmt in stmts:
+        # a loop's test runs at its end, not at its position: no position for it
+        fn.pos = None if isinstance(stmt, s.Loop) else fn.alloc.positions.get(id(stmt))
         if not isinstance(stmt, s.Loop):
             _focus(fn, stmt)
         match stmt:
@@ -687,6 +711,7 @@ def _lower_loop(fn: _Fn, loop: s.Loop) -> list[IrNode]:
     if exits.next_used:
         body.append(IrLabel(exits.next))
     body += _lower_block(fn, loop.latch)
+    fn.pos = None  # the test: at the end of the body, where any variable of the loop may be live
     c = normalize(loop.cond)
     last = c
     while isinstance(last, s.BoolOp) and last.op == "&&":

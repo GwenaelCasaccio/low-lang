@@ -328,6 +328,11 @@ class Allocation:
     # at the entry; one in a register is loaded after the prologue, one in memory stays there
     stack_args: dict[str, int] = dataclasses.field(default_factory=dict)
     entry_moves: dict[str, str] = dataclasses.field(default_factory=dict)  # parameter -> its ABI register
+    # for the temporaries (sema._Fn.temp): where each variable is live, the position of each
+    # statement, and the registers named in the code (never lent)
+    spans: dict[str, tuple[int, int]] = dataclasses.field(default_factory=dict)
+    positions: dict[int, int] = dataclasses.field(default_factory=dict)
+    named: frozenset[str] = frozenset()
 
     def entry_offset(self, name: str) -> int:
         """Displacement of a stack argument from rsp once the prologue (push, sub rsp) has run."""
@@ -504,6 +509,9 @@ def allocate(
     reserved = named_registers(f, variables)
     out = Allocation({}, reserved, [])
     live = live_ranges(f, noreturn)
+    out.named = frozenset(reserved)
+    if live is not None:
+        out.spans, out.positions = live.ranges, live.positions
 
     def span(name: str) -> tuple[int, int]:
         return live.ranges.get(name, (0, 0)) if live is not None else (0, _FOREVER)
@@ -556,6 +564,19 @@ def allocate(
             continue
         out.registers[p.name] = abi
         taken[t.cls].append((p.name, canonical))  # its register is free again after its last use
+    if held > 1:
+        # a retry short of temporaries: the parameters fill the caller-saved registers that
+        # would be kept free; the least used leave their ABI register (copied at the entry,
+        # then placed like a variable: callee-saved register or memory)
+        use = usage(f)
+        params_gpr = {r for _, r in taken[RegClass.GPR]}
+        spare = [c for c in POOL_GPR if c not in reserved and c not in params_gpr]
+        for name, reg in sorted(taken[RegClass.GPR], key=lambda x: use.get(x[0], 0.0)):
+            if len(spare) >= min(MAX_HELD, held):
+                break
+            out.entry_moves[name] = out.registers.pop(name)
+            taken[RegClass.GPR].remove((name, reg))
+            spare.append(reg)
     moved = out.stack_args.keys() | out.entry_moves.keys()
     auto: list[tuple[s.VarDecl | s.Param, Type]] = [
         (p, t) for p in f.params if p.name in moved and (t := type_of(p.kind)) is not None
@@ -804,6 +825,7 @@ class LiveRanges:
     calls: list[int]  # positions of the typed calls
     callees: list[str] = dataclasses.field(default_factory=list)  # ... and the function each one calls
     divs: list[int] = dataclasses.field(default_factory=list)  # integer divisions (div uses rax, rdx)
+    positions: dict[int, int] = dataclasses.field(default_factory=dict)  # id(statement) -> its position
 
 
 def int_divisions(f: s.Function) -> list[s.Assign | s.VarDecl]:
@@ -915,9 +937,12 @@ def live_ranges(f: s.Function, noreturn: frozenset[str] = frozenset()) -> LiveRa
             touch(_names(target))
             touch(iter(read))
 
+    positions: dict[int, int] = {}
+
     def visit(stmts: tuple[s.Stmt, ...]) -> bool:
         nonlocal pos, ids
         for st in stmts:
+            positions[id(st)] = pos
             match st:
                 case s.Label():
                     return False
@@ -1015,7 +1040,7 @@ def live_ranges(f: s.Function, noreturn: frozenset[str] = frozenset()) -> LiveRa
                     lo, hi = min(lo, start), max(hi, end)
                     changed = True
         ranges[n] = (lo, hi)
-    return LiveRanges(ranges, calls, callees, divs)
+    return LiveRanges(ranges, calls, callees, divs, positions)
 
 
 def usage(f: s.Function) -> dict[str, float]:
@@ -1170,7 +1195,8 @@ class Lowerer:
     def text(self, op: IrOperand) -> str:
         def name(reg: str) -> str:
             info = reg_info(reg)
-            var = self.fn.owner.get(info.canonical) if info is not None else None
+            lent = info is not None and info.canonical in self.fn.lent  # a dead variable's register, as a temporary
+            var = self.fn.owner.get(info.canonical) if info is not None and not lent else None
             return var if var is not None else reg  # also for a narrower view (xor i, i on eax)
 
         match op:
@@ -2439,7 +2465,13 @@ def _load_register_args(low: Lowerer, args: list[tuple[s.Expr, Type, str]], load
         if k is not None:
             a, t, d, _ = pending.pop(k)
             low.type = t
-            _load(low, a, t, d)
+            mine = d.info.canonical not in fn.live_temps
+            fn.live_temps.add(d.info.canonical)  # its destination: no temporary of its computation may take it
+            try:
+                _load(low, a, t, d)
+            finally:
+                if mine:
+                    fn.live_temps.discard(d.info.canonical)
             done(d)
             continue
         a, t, d, _ = pending.pop(0)  # a cycle: this one through a temporary

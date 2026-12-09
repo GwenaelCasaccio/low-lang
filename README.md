@@ -842,10 +842,23 @@ type) ; les copies des paramètres à l'entrée faites l'une après l'autre (`p3
 écrasait r9 avant que `p5 : r9 → r15` ne le lise ; désormais une copie parallèle) ;
 trop peu de registres gardés pour les calculs intermédiaires (si une fonction en manque,
 elle est allouée une seconde fois en gardant libres autant de registres que ses expressions
-en demandent, nombre de Sethi-Ullman ; les noyaux qui tiennent du premier coup ne changent pas). Limite restante : une
-fonction à 8 arguments avec des chaînes de constantes de 64 bits peut manquer de
-temporaires (erreur claire, pas de code faux) ; il faudrait des temporaires choisis selon la
-vivacité au point courant.
+en demandent, nombre de Sethi-Ullman ; les noyaux qui tiennent du premier coup ne changent pas) ;
+un argument calculé dans son registre (`p1 + 16871836306206027404` vers r9) prenait r9 lui-même
+comme temporaire pour la constante de 64 bits, et écrasait `p1` : résultat faux.
+
+Les temporaires suivent maintenant la vivacité au point courant :
+
+- un registre libre dans toute la fonction d'abord ; sinon celui d'une variable **morte à
+  cette instruction** (elle n'est plus relue), affiché sous son nom de registre (`mov rdx, p5`
+  quand `p2`, dans rdx, ne sert plus) : pas de seconde allocation, pas de push ;
+- dans le test d'une boucle, rien n'est prêté (il s'exécute à la fin du corps, où toute
+  variable de la boucle peut vivre) ;
+- si la seconde allocation ne trouve pas assez de registres caller-saved (6 paramètres dans
+  rdi…r9), les paramètres les moins utilisés quittent leur registre ABI : copiés à l'entrée,
+  placés comme des variables (callee-saved ou mémoire).
+
+Depuis, 900 programmes aléatoires sur 900 (graines 0, 1000, 2000) sont identiques à
+l'évaluation Python, sans refus.
 
 ### Vectorisation : le vérifier, ne pas l'espérer
 
@@ -1062,8 +1075,8 @@ visible dans l'assembleur et le rapport (`examples/functions.cl`) :
   ne serait pas toujours évalué) ;
 
 - **arguments** chargés dans les registres System V (rdi, rsi... ; xmm0, ymm1...) ; au-delà
-  du 6e entier, posés en bas du cadre (`mov qword ptr [rsp + 8], 40`) ; un appel est seul à
-  droite de `=` (pas de `f(x) + 1` : le temporaire ne survivrait pas à l'appel) ;
+  du 6e entier, posés en bas du cadre (`mov qword ptr [rsp + 8], 40`) ; chaque argument est
+  calculé directement dans son registre, qu'aucun temporaire de son calcul ne peut prendre ;
 - **registres, appel par appel** : une variable vivante à travers un appel évite les registres
   que **cet appel-là** touche : ses arguments, le résultat, et ce que l'appelée écrit vraiment
   (analysé, transitivement ; inconnu, libc ou récursion : tous les caller-saved). Une variable
@@ -1352,6 +1365,7 @@ src/cpu_lang/
 - [ ] Coût du faux partage sur les stores (store buffer, fusion) : à modéliser et calibrer
 - [x] Allocation appel par appel ; arguments en copie parallèle ; résultat dans rax / xmm0
 - [x] Plusieurs résultats (`-> (u64, u64)` dans rax:rdx, xmm0:xmm1), reçus en copie parallèle
+- [x] Temporaires choisis selon la vivacité (registre d'une variable morte, paramètres sortis de leur registre ABI)
 - [x] Appels imbriqués et divisions entières dans les expressions (calculés d'abord, dans l'ordre)
 - [x] `match` : table de sauts (relative, comme gcc) ou comparaisons ; saut indirect prédit (ITTAGE simplifié)
 - [x] Recherche vectorisée (`@vectorize while`) : vcmpps / vpcmpeqd + vmovmskps + tzcnt
