@@ -305,6 +305,7 @@ class While:
     body: tuple[Stmt, ...]
     expects: tuple[Expect, ...]
     line: int
+    vectorize: bool = False  # @vectorize: a search loop, 8 (f32) / 4 (f64) elements per test
 
 
 @dataclass(frozen=True)

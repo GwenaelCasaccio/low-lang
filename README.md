@@ -863,6 +863,29 @@ Les deux s'exécutent pareil sur une adresse alignée ; sur une adresse qui ne l
 Le code de `build` n'a pas le test d'entrée (aucun coût) ; `alloc_f32` et les autres donnent des
 adresses alignées sur 64 o, `global buf: [f32; 256] align 64` une globale alignée.
 
+**Recherche vectorisée : `@vectorize while`.** Une boucle de recherche s'écrit comme en scalaire,
+et l'annotation demande la version par vecteurs :
+
+```
+@vectorize
+@expect(vector_bits == 256)
+while (i < n && a[i] <= x) {
+    i += 1
+}
+```
+
+8 éléments f32 (4 en f64) sont testés à la fois : `vmovups`, `vcmpps` avec le prédicat de
+sortie (`a[i] <= x` sort sur `NLE_US` : un NaN arrête la recherche, comme en scalaire),
+`vmovmskps`, puis `tzcnt` pour retrouver le premier élément qui sort. La sortie est dans le
+test de boucle (`i.b == 0 && i + 8 <= n`), donc rien n'est pris tant que rien n'est trouvé : un
+seul saut pris par vecteur. Les derniers éléments (moins d'un vecteur) passent par la boucle
+scalaire d'origine, et rien n'est lu après `n`. Le rapport nomme les deux boucles
+(`@vectorize, 8 f32 par test`, `@vectorize, reste`). Sur Golden Cove : 1,5 c par vecteur de 8,
+contre 1 c par élément en scalaire. Formes acceptées : `while (i < n && a[i] OP x) { i += 1 }`
+sur f32 / f64 (les six comparaisons), et `==` / `!=` sur i32 / u32 (`vpcmpeqd`, la clé
+diffusée par `vmovd` + `vpbroadcastd`). Une autre forme est une erreur qui le dit, plutôt
+qu'une boucle restée scalaire sans le dire.
+
 ### Bibliothèque standard : `import std.*`
 
 `examples/stdlib.cl` s'en sert. Chaque fonction écrite dans le langage porte **ses contrats de
@@ -1272,6 +1295,7 @@ src/cpu_lang/
 - [ ] Coût du faux partage sur les stores (store buffer, fusion) : à modéliser et calibrer
 - [x] Allocation appel par appel ; arguments en copie parallèle ; résultat dans rax / xmm0
 - [x] Plusieurs résultats (`-> (u64, u64)` dans rax:rdx, xmm0:xmm1), reçus en copie parallèle
+- [x] Recherche vectorisée (`@vectorize while`) : vcmpps / vpcmpeqd + vmovmskps + tzcnt
 - [x] Structs : copie annotée (`@copy`), variable locale `var it: Item` dans le cadre ; pas de
   passage par valeur (erreur avec son coût)
 - [x] Modules (`import`)

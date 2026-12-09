@@ -88,6 +88,7 @@ TABLE: dict[str, Semantics] = {
     "not": _sem(arity=(1,), dest_read=True),
     "imul": _sem(arity=(2,), dest_read=True, writes_flags=True),
     "popcnt": _sem(arity=(2,), writes_flags=True),
+    "tzcnt": _sem(arity=(2,), writes_flags=True),  # index of the lowest set bit (64 when none)
     # div r: rdx:rax / r -> quotient in rax, remainder in rdx (the operand is only read)
     **{
         d: _sem(
@@ -139,7 +140,8 @@ TABLE: dict[str, Semantics] = {
     "vpand": _AVX3,
     "vpor": _AVX3,
     "vpaddd": _AVX3,
-    "vpcmpgtd": _AVX3,  # lane > lane (signed): all ones / zeros (masks of tail = mask)
+    "vpcmpgtd": _AVX3,
+    "vpcmpeqd": _AVX3,  # lane > lane (signed): all ones / zeros (masks of tail = mask)
     "vpcmpgtq": _AVX3,
     "vpbroadcastd": _MOVE,
     "vpbroadcastq": _MOVE,

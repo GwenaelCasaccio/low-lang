@@ -209,6 +209,11 @@ class _ToSyntax(Transformer[Token, s.Module]):
         *expects, cond, body = ch
         return s.While(cond, body, tuple(expects), meta.line)
 
+    def vectorized_while(self, meta: Meta, ch: list[Any]) -> s.While:
+        loop = ch[0]
+        assert isinstance(loop, s.While)
+        return dataclasses.replace(loop, vectorize=True)
+
     def cfor_stmt(self, meta: Meta, ch: list[Any]) -> s.For:
         *expects, init, cond, step, body = ch
         return s.For(init, cond, step, body, tuple(expects), meta.line)

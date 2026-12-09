@@ -386,6 +386,8 @@ def _block(
                         st, body=block(st.body, env), cond=_cond(st.cond, env), latch=block(st.latch, env)
                     )
                 )
+            case s.While(vectorize=True):
+                out.extend(block(vectorized_while(st, env, decls), env))
             case s.While(cond, body, expects, line):  # tested first: if (c) { do { ... } while (c) }
                 loop = s.Loop(body, cond, expects, line)
                 out.extend(block((s.If(cond, (loop,), (), None, line),), env))
@@ -746,6 +748,77 @@ def elementwise(f: s.ForEach, env: Env, decls: dict[str, str]) -> tuple[s.Stmt, 
     if tail == "mask":
         out += _masked_rest(f, vec, vtype, lanes, hi)
     return tuple(out)
+
+
+# exit lanes of `a[i] OP x`: where the condition fails (vcmpps predicate). NaN fails every
+# comparison but != (as in C): the predicates of <, <=, >, >=, == are the unordered negations
+EXIT_PREDICATE = {"==": 4, "!=": 0, "<": 5, "<=": 6, ">": 10, ">=": 9}  # NEQ_UQ, EQ_OQ, NLT_US...
+
+
+def vectorized_while(w: s.While, env: Env, decls: dict[str, str]) -> tuple[s.Stmt, ...]:
+    """`@vectorize while (i < n && a[i] OP x) { i += 1 }`: a search, a vector of elements per test.
+
+        i.k = x (every lane) ; i.b = 0 ; if (i + 8 <= n) do {
+            i.m = a[i] ; vcmpps i.m, i.m, i.k, <the lanes where a[i] OP x fails>
+            vmovmskps i.b, i.m ; i += 8
+        } while (i.b == 0 && i + 8 <= n)      (the exit in the test: one taken jump per vector)
+        if (i.b != 0) { tzcnt i.b, i.b ; i -= 8 ; i += i.b }
+        while (i < n && a[i] OP x) { i += 1 }   (the last elements; and the one found, tested again)
+
+    Reads a whole vector only below n: nothing past the end. f32 / f64, and == / != on i32 / u32
+    (vpcmpeqd). @expect(...) applies to the vector loop."""
+    from cpu_lang.exprs import type_of  # noqa: PLC0415
+
+    line = w.line
+    shape = "while (i < n && a[i] OP x) { i += 1 }"
+    match w.cond, w.body:
+        case (
+            s.BoolOp("&&", s.Cond(s.Name(i), "<", bound), s.Cond(s.Index(base, s.Name(j), None), op, key)),
+            (s.Assign(s.Name(k), "+", s.Imm(1)),),
+        ) if i == j == k:
+            pass
+        case _:
+            raise ComptimeError(f"@vectorize : une recherche, `{shape}` (ici `while ({w.cond})`)", line)
+    if decls.get(i) not in ("u64", "i64"):
+        raise ComptimeError(f"@vectorize : l'indice '{i}' est une variable u64 (ici {decls.get(i, 'inconnu')})", line)
+    pt = type_of(decls.get(base, ""))
+    elem = pt.pointee if pt is not None else None
+    if elem in ("f32", "f64"):
+        lanes, vtype = (8, "f32x8") if elem == "f32" else (4, "f64x4")
+        cmp = [s.Instr(f"vcmp{'ps' if elem == 'f32' else 'pd'}", (s.Name(f"{i}.m"), s.Name(f"{i}.m"),
+                       s.Name(f"{i}.k"), s.Imm(EXIT_PREDICATE[op])), line)]  # fmt: skip
+        movmsk = "vmovmskps" if elem == "f32" else "vmovmskpd"
+    elif elem in ("i32", "u32") and op in ("==", "!="):
+        lanes, vtype, movmsk = 8, "i32x8", "vmovmskps"
+        cmp = [s.Instr("vpcmpeqd", (s.Name(f"{i}.m"), s.Name(f"{i}.m"), s.Name(f"{i}.k")), line)]
+    else:
+        what = f"{elem} avec {op}" if elem else f"'{base}' (pas un pointeur typé)"
+        raise ComptimeError(f"@vectorize : éléments f32 / f64, ou i32 / u32 avec == / != (ici {what})", line)
+    if isinstance(key, s.Imm) and elem in ("f32", "f64"):
+        key = s.FloatLit(float(key.value))  # a[i] != 0 on floats: 0.0
+    idx, m, bits = s.Name(i), s.Name(f"{i}.m"), s.Name(f"{i}.b")
+    body: list[s.Stmt] = [s.Assign(m, "", s.Index(base, idx, None), line), *cmp, s.Instr(movmsk, (bits, m), line)]
+    if elem in ("i32", "u32") and op == "==":  # vpcmpeqd marks the equal lanes: exit on the others
+        body.append(s.Assign(bits, "^", s.Imm((1 << lanes) - 1), line))
+    body.append(s.Assign(idx, "+", s.Imm(lanes), line))
+    fits = s.Cond(s.BinOp("+", idx, s.Imm(lanes)), "<=", bound, line)
+    # the exit is in the loop test (not taken while nothing is found): one taken jump per vector
+    go_on = s.BoolOp("&&", s.Cond(bits, "==", s.Imm(0), line), fits)
+    main = s.Loop(tuple(body), go_on, w.expects, line, f"@vectorize, {lanes} {elem} par test", lanes)
+    found = (  # back to the vector that stopped the loop, then to its first exit lane
+        s.Instr("tzcnt", (bits, bits), line),
+        s.Assign(idx, "-", s.Imm(lanes), line),
+        s.Assign(idx, "+", bits, line),
+    )
+    rest = s.Loop(w.body, w.cond, (), line, "@vectorize, reste", 1)
+    return (
+        s.VarDecl(f"{i}.k", vtype, line, init=s.Call("splat", key)),
+        s.VarDecl(f"{i}.m", vtype, line),
+        s.VarDecl(f"{i}.b", "u64", line, init=s.Imm(0)),
+        s.If(fits, (main,), (), None, line),
+        s.If(s.Cond(bits, "!=", s.Imm(0), line), found, (), None, line),
+        s.If(w.cond, (rest,), (), None, line),
+    )
 
 
 def _masked_rest(f: s.ForEach, vec: str, vtype: str, lanes: int, hi: s.Operand) -> list[s.Stmt]:

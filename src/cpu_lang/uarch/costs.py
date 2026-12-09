@@ -11,7 +11,7 @@ from typing import Any
 
 from cpu_lang import isa
 from cpu_lang.ir import ImmOp, IrInstr, LabelOp, MemOp, RegOp
-from cpu_lang.registers import RegClass
+from cpu_lang.registers import REGISTERS, RegClass
 from cpu_lang.uarch.model import PORT_DIGITS, Cost, Uarch
 from cpu_lang.uarch.uops_info import DATA_DIR, canonical_mnemonic
 
@@ -253,9 +253,21 @@ def lookup(ua: Uarch, instr: IrInstr, shape: str) -> Cost | None:
     if manual is not None and manual.busy > 1:
         return manual  # a unit that is not pipelined (the divider): uops.info gives no occupancy
     v = match(ua, instr)
+    if v is None and instr.mnemonic in GPR32_ONLY:  # vmovmskps rcx, ymm: encoded as the r32 form
+        narrow = tuple(RegOp(_r32(o.info.canonical)) if isinstance(o, RegOp) and o.info.bits == 64 else o for o in ops)
+        v = match(ua, dataclasses.replace(instr, operands=narrow))
     if v is not None:
         return from_uops_info(ua, instr, v)
     return manual
+
+
+def _r32(canonical: str) -> str:
+    return next(n for n, i in REGISTERS.items() if i.canonical == canonical and i.cls is RegClass.GPR and i.bits == 32)
+
+
+# a 64-bit destination is the same instruction as the 32-bit one (W ignored, upper bits zeroed):
+# uops.info measures only R32
+GPR32_ONLY = frozenset({"vmovmskps", "vmovmskpd", "vpmovmskb"})
 
 
 def _width(instr: IrInstr) -> int:

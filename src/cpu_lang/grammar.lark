@@ -61,6 +61,7 @@ block: "{" _NL stmt* "}"
      | assign
      | branch_attr instr -> profiled_instr   // @branch(taken = 10%) before a free jcc
      | "@copy" _NL assign -> copy_stmt       // @copy then p[i] = q[j]: a whole struct, copied on purpose
+     | "@vectorize" _NL while_stmt -> vectorized_while  // while (i < n && a[i] != x) { i += 1 }, by vectors
      | label
      | comptime_for
      | for_each
