@@ -213,7 +213,20 @@ class _Fn:
         lhs, rhs = self.unspill(c.lhs), self.unspill(c.rhs)
         if isinstance(lhs, s.Mem) and isinstance(rhs, s.Mem) and lhs != c.lhs:
             self.error(c.line, f"({c}): deux opérandes en mémoire, x86 n'en compare qu'un")
-        return s.Instr("cmp", (lhs, rhs), c.line)
+        kinds = {t.name for o in (c.lhs, c.rhs) if isinstance(o, s.Name) and (t := self.types.get(o.ident))}
+        floats = kinds & {"f32", "f64"}
+        if not floats:
+            return s.Instr("cmp", (lhs, rhs), c.line)
+        # floats: vucomiss sets the flags as an unsigned cmp would, so jb/ja/je follow
+        if len(kinds) > 1:
+            self.error(c.line, f"({c}): les deux côtés doivent avoir le même type ({', '.join(sorted(kinds))})")
+        if any(isinstance(o, s.Imm) for o in (c.lhs, c.rhs)):
+            self.error(c.line, f"({c}): un flottant se compare à une variable (var k: f32 = 4.0), pas à un entier")
+        if c.signed:
+            self.error(c.line, f"({c}): 'signed' ne s'applique pas aux flottants")
+        if isinstance(lhs, s.Mem):
+            self.error(c.line, f"({c}): le premier opérande de vucomiss est un registre (inverser la comparaison)")
+        return s.Instr("vucomiss" if "f32" in floats else "vucomisd", (lhs, rhs), c.line)
 
     def resolve_reg(self, name: str, line: int) -> str | None:
         if name in self.spills:
@@ -301,7 +314,7 @@ class _Fn:
         if instr.mnemonic == "push" and regs:
             self.pushed.add(regs[0].info.canonical)
         if instr.mnemonic == "call":
-            self.defined.add("rax")  # return value
+            self.defined.update(("rax", "zmm0"))  # return value: integer or floating point
         if sem.dest_written and instr.operands and isinstance(instr.operands[0], RegOp):
             canonical = instr.operands[0].info.canonical
             self.defined.add(canonical)

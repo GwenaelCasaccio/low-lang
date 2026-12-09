@@ -3,8 +3,9 @@
 A module is a .cl file. `import a.b` looks for a/b.cl next to the importing file, then in the
 library shipped with cpu-lang (cpu_lang/lib: the standard library, `std.*`). Its functions,
 externs, structs and globals join the program under their own names (one flat namespace, as in
-C): a name defined twice is an error. Each module is checked on its own first, so that an error
-in it is reported in its own file. Imported functions are compiled and linked, but `sim` only
+C): a name defined twice is an error. Its tests are not imported, nor the globals only they
+use. Each module is checked on its own first, so that an error in it is reported in its own
+file. Imported functions are compiled and linked, but `sim` only
 analyzes the loops of the file it is given (`-f` names an imported one).
 """
 
@@ -14,6 +15,7 @@ from dataclasses import replace
 from pathlib import Path
 
 from cpu_lang import syntax as s
+from cpu_lang.comptime import used_names
 
 LIB = Path(__file__).parent / "lib"
 
@@ -87,8 +89,13 @@ def _merge(into: s.Module, sub: s.Module, name: str, line: int, path: Path) -> N
             into.structs.append(t)
         elif t not in into.structs:
             raise clash("la struct", t.name)
+    # the data of the module's tests stays in the module
+    used = set(used_names(sub.functions)) | {g.size for g in sub.globals if g.size}
+    test_only = set(used_names(sub.tests)) - used
     globals_ = {g.name for g in into.globals}
     for g in sub.globals:
+        if g.name in test_only:
+            continue
         if g.name not in globals_:
             into.globals.append(g)
         elif g not in into.globals:

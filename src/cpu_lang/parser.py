@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import dataclasses
+from collections.abc import Iterable
 from dataclasses import dataclass
 from functools import cache
 from importlib.resources import files
@@ -80,9 +81,18 @@ class _ToSyntax(Transformer[Token, s.Module]):
                 module.externs.append(item.function)
             elif isinstance(item, _Import):
                 module.imports.append((item.name, item.line))
+            elif isinstance(item, s.Test):
+                module.tests.append(item)
             else:
                 module.target, module.uarch = item
         return module
+
+    def test_decl(self, meta: Meta, ch: list[Any]) -> s.Test:
+        name, body = ch
+        return s.Test(self.ginit_str(meta, [name]), body, meta.line)
+
+    def assert_stmt(self, meta: Meta, ch: list[Any]) -> s.Assert:
+        return s.Assert(ch[0], meta.line)
 
     def import_decl(self, meta: Meta, ch: list[Token]) -> _Import:
         return _Import(str(ch[0]), meta.line)
@@ -97,6 +107,8 @@ class _ToSyntax(Transformer[Token, s.Module]):
             items, ch = ch[0].items, ch[1:]
         name, *params, body = ch
         ret = params.pop() if params and isinstance(params[-1], _RetType) else None
+        if (line := _first_assert(body)) is not None:
+            raise ParseError('assert : seulement dans un bloc test (test "nom" { ... })', line, 1)
         values = tuple((k, v) for k, v in items if isinstance(v, int))
         contents = tuple((k, v) for k, v in items if isinstance(v, s.Distribution))
         return s.Function(
@@ -467,6 +479,17 @@ class _ToSyntax(Transformer[Token, s.Module]):
             else:
                 terms.append(term)
         return s.Mem(tuple(terms), str(size) if size is not None else None)
+
+
+def _first_assert(node: object) -> int | None:
+    if isinstance(node, s.Assert):
+        return node.line
+    children: Iterable[object] = ()
+    if isinstance(node, (tuple, list)):
+        children = node
+    elif dataclasses.is_dataclass(node) and not isinstance(node, type):
+        children = (getattr(node, f.name) for f in dataclasses.fields(node))
+    return next((line for c in children if (line := _first_assert(c)) is not None), None)
 
 
 def parse(source: str, *, expand: bool = True, base: Path | None = None, _seen: tuple[Path, ...] = ()) -> s.Module:

@@ -761,6 +761,36 @@ coût par élément, pour le P-core et pour l'E-core**, vérifiés par
 - Limites : pas de conversion entre types de pointeurs (`malloc` rend un `ptr<u8>`) ; les
   fonctions de la libc sont opaques pour le simulateur.
 
+### Tests : `test "nom" { ... assert(...) ... }`
+
+```
+test "somme u64" {
+    var s: u64 = sum_u64(T, 4)
+    assert(s == 10)
+}
+```
+
+`cpu-lang test fichier.cl` exécute les tests **sur la machine** : chaque bloc devient une
+fonction `cl_test_k() -> u64` (`assert(c)` : `if (!(c)) { return <ligne> }`), assemblée comme
+par `build` et appelée par un petit lanceur C, un processus fils par test (un plantage n'échoue
+que son test) :
+
+```
+✔ double  (tt.cl:11)
+✘ faux exprès  (tt.cl:27)  ligne 30 : assert(s == 10)
+✘ plante  (tt.cl:33)  signal 11 (plantage)
+```
+
+- `assert` n'existe que dans un bloc `test` ; les blocs sont ignorés par `build`, `sim`, `check`.
+- Les tests d'un module ne sont pas importés, ni les globales dont seuls ses tests se servent.
+- `std.reduce` et `std.vec` ont leurs tests : chaque fonction comparée à une boucle scalaire
+  pour n de 0 à 64 (boucle principale vide, pleine, chaque taille de reste), et une
+  sentinelle vérifie que rien n'est écrit après n.
+- Les conditions sur des flottants (`if (x < y)`, `assert(m == want)`) sont des `vucomiss` /
+  `vucomisd`, qui posent les drapeaux comme une comparaison non signée (`jb`, `ja`, `je`).
+  Elles comparaient auparavant par un `cmp xmm` que l'assembleur refusait. Un NaN rend `==`
+  vrai (ZF = 1) : non traité.
+
 ### Disposition de la mémoire : `cpu-lang layout`
 
 Où vit chaque donnée, à l'octet près :
@@ -1080,7 +1110,10 @@ src/cpu_lang/
 - [ ] Allocation : registres écrits par chaque appel (aujourd'hui : l'union sur la fonction)
 - [x] Modules (`import`)
 - [x] Bibliothèque standard : std.reduce, std.vec (avec contrats P/E), std.mem, std.io (libc)
-- [ ] Blocs de test
+- [x] Blocs de test (`test "nom" { assert(...) }`), exécutés sur la machine par `cpu-lang test`
+- [ ] `uarch import-uops` réimporte `div` et `vdivss`, qui masquent alors la table manuelle du diviseur
+  non pipeliné (latences absentes dans uops.info) : à exclure à l'extraction
+- [ ] Comparaisons flottantes et NaN (`jp`) ; `assert` sur une expression (aujourd'hui des opérandes)
 - [ ] Conversion entre types de pointeurs (`ptr<f32>(p)`), écrire une expression dans un élément f32
 - [ ] GEMM : n quelconque (stores masqués `vmaskmovps`), plusieurs cœurs
 - [x] Spill visible quand les registres manquent (zone rouge, transfert store→load)

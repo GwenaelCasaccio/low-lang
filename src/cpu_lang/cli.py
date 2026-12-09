@@ -124,6 +124,39 @@ def build(
     console.print(f"[green]✔[/] {out}" + (" (exécutable)" if executable else ""))
 
 
+@app.command("test")
+def test_cmd(file: FileArg, uarch: UarchOpt = None) -> None:
+    """Exécute les blocs `test "nom" { ... assert(...) ... }` sur la machine (code assemblé, lié par cc)."""
+    from cpu_lang import testing  # noqa: PLC0415
+
+    _, ua = _load(file, uarch)  # the program as written must compile
+    try:
+        with console.status("compilation et exécution des tests..."):
+            outcomes, diags, output = testing.run(file, uarch_avx512=ua.avx512)
+    except (testing.TestError, parser.ParseError) as e:
+        err.print(f"[bold red]erreur:[/] {e}")
+        raise typer.Exit(2) from e
+    print_diagnostics(err, diags, str(file))
+    if any(d.level is Level.ERROR for d in diags):
+        raise typer.Exit(1)
+    if not outcomes:
+        console.print('[yellow]aucun test[/] (test "nom" { ... assert(...) ... })')
+        return
+    if output:
+        console.print(Text(output.rstrip("\n")), style="dim")
+    for o in outcomes:
+        mark = Text("✔ ", style="green") if o.ok else Text("✘ ", style="bold red")
+        line = Text.assemble(mark, (o.name, "bold"), f"  ({file.name}:{o.line})")
+        if not o.ok:
+            line.append(f"  {o.detail}", style="red")
+        console.print(line)
+    failed = sum(not o.ok for o in outcomes)
+    style = "bold red" if failed else "bold green"
+    console.print(Text(f"{len(outcomes) - failed}/{len(outcomes)} tests réussis", style=style))
+    if failed:
+        raise typer.Exit(1)
+
+
 @app.command()
 def sim(  # noqa: PLR0917 - typer maps parameters to CLI options
     file: FileArg,

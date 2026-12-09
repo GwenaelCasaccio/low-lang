@@ -1,0 +1,148 @@
+"""`test "nom" { ... assert(cond) ... }` : tests run on the machine.
+
+Each test block becomes a function `cl_test_<k>() -> u64` (0: passed, else the line of the
+first failing assert): `assert(c)` is `if (!(c)) { return <line> }`. A small C harness
+calls each one in a child process (fork), so that a crash (SIGSEGV...) fails that test only.
+The code tested is the code `build` emits: real instructions on the real core.
+"""
+
+from __future__ import annotations
+
+import dataclasses
+import shutil
+import subprocess
+import tempfile
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from cpu_lang import codegen, parser, sema
+from cpu_lang import syntax as s
+from cpu_lang.ir import Diagnostic
+
+PREFIX = "cl_test_"
+
+
+class TestError(Exception):
+    pass
+
+
+@dataclass(frozen=True)
+class Outcome:
+    name: str
+    line: int  # of the test block
+    ok: bool
+    detail: str = ""  # failing assert (line and condition), or the signal
+
+
+def _lower(stmt: s.Stmt) -> s.Stmt:
+    if isinstance(stmt, s.Assert):
+        return s.If(s.Not(stmt.cond), (s.Return(s.Imm(stmt.line), stmt.line),), (), None, stmt.line)
+    changes = {
+        f.name: tuple(_lower(x) for x in v)
+        for f in dataclasses.fields(stmt)
+        if isinstance(v := getattr(stmt, f.name), tuple) and v and all(hasattr(x, "line") for x in v)
+    }
+    node: Any = stmt  # any statement with nested blocks (if, while, for...)
+    return dataclasses.replace(node, **changes) if changes else stmt
+
+
+def _asserts(node: object) -> dict[int, str]:
+    found: dict[int, str] = {}
+    if isinstance(node, s.Assert):
+        found[node.line] = str(node.cond)
+    elif isinstance(node, (tuple, list)):
+        for x in node:
+            found |= _asserts(x)
+    elif dataclasses.is_dataclass(node) and not isinstance(node, type):
+        for f in dataclasses.fields(node):
+            found |= _asserts(getattr(node, f.name))
+    return found
+
+
+def with_tests(module: s.Module) -> tuple[s.Module, dict[int, str]]:
+    """The module with one function per test (and without its `main`), and the asserts by line."""
+    functions = [f for f in module.functions if f.name != "main"]
+    for k, t in enumerate(module.tests):
+        body = (*(_lower(x) for x in t.body), s.Return(s.Imm(0), t.line))
+        functions.append(s.Function(f"{PREFIX}{k}", (), body, t.line, ret="u64"))
+    return dataclasses.replace(module, functions=functions), _asserts(module.tests)
+
+
+HARNESS = r"""
+#include <stdint.h>
+#include <stdio.h>
+#include <sys/wait.h>
+#include <unistd.h>
+%(decls)s
+static uint64_t (*const TESTS[])(void) = {%(table)s};
+int main(void) {
+    int failed = 0;
+    for (unsigned k = 0; k < sizeof TESTS / sizeof *TESTS; k++) {
+        fflush(stdout);
+        pid_t pid = fork();
+        if (pid == 0) {
+            uint64_t line = TESTS[k]();
+            fflush(stdout);
+            if (line) fprintf(stderr, "@cl-line %%lu\n", (unsigned long)line);  /* exit codes stop at 255 */
+            _exit(line ? 1 : 0);
+        }
+        int status = 0;
+        waitpid(pid, &status, 0);
+        if (WIFSIGNALED(status)) printf("@cl-test %%u signal %%d\n", k, WTERMSIG(status));
+        else printf("@cl-test %%u exit %%d\n", k, WEXITSTATUS(status));
+        failed |= status != 0;
+    }
+    return failed;
+}
+"""
+
+
+def run(path: Path, *, uarch_avx512: bool = False) -> tuple[list[Outcome], list[Diagnostic], str]:
+    """Compile the tests of `path`, run them; returns the outcomes, diagnostics, and their output."""
+    module = parser.parse(path.read_text(), expand=False, base=path.parent)
+    if not module.tests:
+        return [], [], ""
+    tested, asserts = with_tests(module)
+    program, diags = sema.analyze(parser.expand_module(tested), avx512=uarch_avx512)
+    if any(d.level.name == "ERROR" for d in diags):
+        return [], diags, ""
+    cc = shutil.which("cc")
+    if cc is None:
+        raise TestError("cc introuvable : les tests sont exécutés sur la machine")
+    n = len(module.tests)
+    harness = HARNESS % {
+        "decls": "\n".join(f"uint64_t {PREFIX}{k}(void);" for k in range(n)),
+        "table": ", ".join(f"{PREFIX}{k}" for k in range(n)),
+    }
+    with tempfile.TemporaryDirectory() as tmp:
+        asm, c, exe = Path(tmp) / "t.s", Path(tmp) / "harness.c", Path(tmp) / "tests"
+        asm.write_text(codegen.generate(program, path.name, debug=str(path.resolve())))
+        c.write_text(harness)
+        res = subprocess.run([cc, "-o", str(exe), str(c), str(asm)], capture_output=True, text=True, check=False)
+        if res.returncode != 0:
+            raise TestError(res.stderr)
+        proc = subprocess.run([str(exe)], capture_output=True, text=True, check=False, timeout=600)
+    return _outcomes(module.tests, asserts, proc.stdout, proc.stderr), diags, _output(proc.stdout)
+
+
+def _output(stdout: str) -> str:
+    return "".join(line + "\n" for line in stdout.splitlines() if not line.startswith("@cl-test "))
+
+
+def _outcomes(tests: list[s.Test], asserts: dict[int, str], stdout: str, stderr: str) -> list[Outcome]:
+    lines = iter(int(x.split()[1]) for x in stderr.splitlines() if x.startswith("@cl-line "))
+    results: list[Outcome] = []
+    for x in stdout.splitlines():
+        if not x.startswith("@cl-test "):
+            continue
+        _, k, how, value = x.split()
+        t = tests[int(k)]
+        if how == "signal":
+            results.append(Outcome(t.name, t.line, ok=False, detail=f"signal {value} (plantage)"))
+        elif value == "0":
+            results.append(Outcome(t.name, t.line, ok=True))
+        else:
+            line = next(lines, 0)
+            results.append(Outcome(t.name, t.line, ok=False, detail=f"ligne {line} : assert({asserts.get(line, '?')})"))
+    return results

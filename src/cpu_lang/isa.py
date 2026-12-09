@@ -161,6 +161,8 @@ TABLE: dict[str, Semantics] = {
     "vcvttss2si": _MOVE,
     "vcvttsd2si": _MOVE,
     **{f"v{op}{t}": _AVX3 for op in ("max", "min") for t in ("ps", "pd", "ss", "sd")},
+    # compare two floats into the flags as an unsigned comparison would (jb, ja, je); unordered (NaN): ZF=PF=CF=1
+    **{f"vucomis{t}": _sem(arity=(2,), dest_written=False, dest_read=True, writes_flags=True) for t in ("s", "d")},
     "vmovhlps": _AVX3,
     **{f"vcmp{t}": _sem(arity=(4,)) for t in ("ps", "pd", "ss", "sd")},  # predicate as immediate
     "vmovmskps": _MOVE,  # sign bit of each lane -> bits of a general register

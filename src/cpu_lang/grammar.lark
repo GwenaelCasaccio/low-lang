@@ -1,6 +1,9 @@
 // cpu-lang grammar (LALR). Newlines terminate statements.
 
-start: _NL? (target_decl | import_decl | function | schedule | global_decl | struct_decl | extern_decl)*
+start: _NL? (target_decl | import_decl | function | schedule | global_decl | struct_decl | extern_decl | test_decl)*
+
+// test "somme" { ... assert(s == 10) ... } : run on the machine by `cpu-lang test`
+test_decl: "test" STRING block _NL
 
 // import std.mem : std/mem.cl next to this file, else in the library shipped with cpu-lang
 import_decl: "import" NAME _NL
@@ -66,6 +69,7 @@ block: "{" _NL stmt* "}"
      | return_stmt
      | while_stmt
      | cfor_stmt
+     | "assert" "(" bcond ")" _NL -> assert_stmt
      | "break" _NL -> break_stmt
      | "continue" _NL -> continue_stmt
 

@@ -415,6 +415,14 @@ class Return:
         return "return" if self.value is None else f"return {self.value}"
 
 
+@dataclass(frozen=True)
+class Assert:
+    """`assert(s == 10)` in a `test` block: the test fails (at this line) if the condition is false."""
+
+    cond: CondExpr
+    line: int
+
+
 type Stmt = (
     VarDecl
     | Instr
@@ -432,6 +440,7 @@ type Stmt = (
     | For
     | Break
     | Continue
+    | Assert
 )
 
 
@@ -469,6 +478,16 @@ class Schedule:
     function: str
     args: tuple[tuple[str, int], ...]
     expects: tuple[Expect, ...]
+    line: int
+
+
+@dataclass(frozen=True)
+class Test:
+    """`test "somme de 4 éléments" { ... assert(s == 10) ... }`: compiled into a function,
+    run on the machine by `cpu-lang test`; ignored otherwise."""
+
+    name: str
+    body: tuple[Stmt, ...]
     line: int
 
 
@@ -514,3 +533,4 @@ class Module:
     structs: list[Struct] = field(default_factory=list)
     externs: list[Function] = field(default_factory=list)
     imports: list[tuple[str, int]] = field(default_factory=list)  # (module, line)
+    tests: list[Test] = field(default_factory=list)  # `test "nom" { ... }`: run by `cpu-lang test`

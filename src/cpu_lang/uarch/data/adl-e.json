@@ -1149,6 +1149,14 @@
    {"form": "VSUBSS (XMM, XMM, M32)", "operands": ["v128", "v128", "m32"], "operand_idx": [1, 2, 3], "flags_idx": [], "ports": "", "uops": 1, "slots": null, "throughput": 0.5, "latency": [{"from": 2, "to": 1, "reg": 3}, {"from": 3, "to": 1, "mem": 12, "upper_bound": ["mem", "addr"], "addr": 12}]},
    {"form": "VSUBSS (XMM, XMM, XMM)", "operands": ["v128", "v128", "v32"], "operand_idx": [1, 2, 3], "flags_idx": [], "ports": "", "uops": 1, "slots": null, "throughput": 0.5, "latency": [{"from": 2, "to": 1, "reg": 3}, {"from": 3, "to": 1, "reg": 3}]}
   ],
+  "vucomisd": [
+   {"form": "VUCOMISD (XMM, M64)", "operands": ["v128", "m64"], "operand_idx": [1, 2], "flags_idx": [3], "ports": "", "uops": 1, "slots": null, "throughput": 1.0, "latency": [{"from": 1, "to": 3, "reg": 9, "upper_bound": ["cycles"]}, {"from": 2, "to": 3, "mem": 12, "upper_bound": ["mem"], "addr": 10}]},
+   {"form": "VUCOMISD (XMM, XMM)", "operands": ["v128", "v64"], "operand_idx": [1, 2], "flags_idx": [3], "ports": "", "uops": 1, "slots": null, "throughput": 1.0, "latency": [{"from": 1, "to": 3, "reg": 9, "upper_bound": ["cycles"]}, {"from": 2, "to": 3, "reg": 9, "upper_bound": ["cycles"]}]}
+  ],
+  "vucomiss": [
+   {"form": "VUCOMISS (XMM, M32)", "operands": ["v128", "m32"], "operand_idx": [1, 2], "flags_idx": [3], "ports": "", "uops": 1, "slots": null, "throughput": 1.0, "latency": [{"from": 1, "to": 3, "reg": 9, "upper_bound": ["cycles"]}, {"from": 2, "to": 3, "mem": 12, "upper_bound": ["mem"], "addr": 10}]},
+   {"form": "VUCOMISS (XMM, XMM)", "operands": ["v128", "v32"], "operand_idx": [1, 2], "flags_idx": [3], "ports": "", "uops": 1, "slots": null, "throughput": 1.0, "latency": [{"from": 1, "to": 3, "reg": 9, "upper_bound": ["cycles"]}, {"from": 2, "to": 3, "reg": 9, "upper_bound": ["cycles"]}]}
+  ],
   "vunpckhpd": [
    {"form": "VUNPCKHPD (XMM, XMM, M128)", "operands": ["v128", "v128", "m128"], "operand_idx": [1, 2, 3], "flags_idx": [], "ports": "", "uops": 1, "slots": null, "throughput": 0.5, "latency": [{"from": 2, "to": 1, "reg": 1}, {"from": 3, "to": 1, "mem": 8, "upper_bound": ["mem", "addr"], "addr": 11}]},
    {"form": "VUNPCKHPD (XMM, XMM, XMM)", "operands": ["v128", "v128", "v128"], "operand_idx": [1, 2, 3], "flags_idx": [], "ports": "", "uops": 1, "slots": null, "throughput": 0.33, "latency": [{"from": 2, "to": 1, "reg": 1}, {"from": 3, "to": 1, "reg": 1}]},
