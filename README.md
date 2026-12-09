@@ -744,6 +744,21 @@ du simulateur le calcule.
   par 0). x86 n'a pas d'adressage `[rip + index]` : une fonction qui lit `POP[i]` reçoit à
   l'entrée un pointeur du même nom, `lea POP, [rip + POP]`, qui prend un registre (visible
   dans l'allocation). Écrire dans une constante est une erreur.
+- **les valeurs sont des expressions constantes**, pliées à la compilation (aucune
+  instruction) : `| ^ & << >> + - * / %`, parenthèses, et les constantes entières du fichier,
+  membres d'enum compris, même déclarées plus loin. Une liste peut tenir sur plusieurs lignes :
+
+  ```
+  const SUM: [u64; 3] = [
+      Op.Li | 1 << 8 | 1000 << 32,     // li r1, 1000
+      Op.Add | 1 << 24,                // add r0, r0, r1
+      N * 4 - 1,
+  ]
+  const MASK = (1 << 20) - 1
+  ```
+
+  Comme sur la machine, un décalage prend son nombre de bits modulo 64 ; un nom inconnu est
+  une erreur (`'Y + 1' n'est pas calculable à la compilation`).
 - **`global calls: u64 = 0`** : en `.data` (ou `.bss` s'il vaut 0), lu et écrit en place
   (`add qword ptr [rip + calls], 1`) : une lecture-écriture mémoire par accès, comme une
   variable évincée. Un scalaire global est `u64`/`i64`/`f32`/`f64` ; `const SCALE: f32 = 0.5`
@@ -1029,8 +1044,9 @@ que 0,04 mauvaise prédiction par instruction, et le front-end (environ 18 uops 
 instruction) devient la limite. Une fenêtre de 200 itérations ne montre que l'apprentissage.
 Le binaire complet (`collatz.s`, 100 000 départs, 79,6 M instructions) prend 0,08 s
 épinglé sur un P-core : 1 ns par instruction, cohérent avec la mesure. Les deux bytecodes
-simulés sont des constantes du fichier ; un test vérifie qu'ils sont bien ceux que produit
-l'assembleur.
+simulés sont des constantes du fichier, écrites champ par champ
+(`Op.SubI | 1 << 8 | 1 << 16 | 1 << 32`) ; un test vérifie qu'ils sont bien ceux que
+produit l'assembleur.
 
 ### Énumérations et unions étiquetées
 
@@ -1771,6 +1787,7 @@ src/cpu_lang/
 - [x] `std.array` : tableau qui grandit, indices vérifiés ; appels terminaux sans registre à garder
 - [x] `std.map` : table de hachage (adressage ouvert, suppression par recul)
 - [x] `std.pool` : libération individuelle par liste libre, au-dessus de l'arène
+- [x] Expressions constantes dans les `const` / `global` (pliées), listes sur plusieurs lignes
 - [x] Variables en mémoire (spill) utilisables comme base ou indice d'adresse, en lecture et en écriture
 - [x] `bench --method tsc` : appel entier avec ses `@data`, sans droits PMU, P-core et E-core
 - [x] CI (lint, mypy, tests avec exécutables, fuzz, démo) ; release sur tag `v*` (wheel, sdist)

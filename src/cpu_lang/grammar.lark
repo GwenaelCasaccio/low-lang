@@ -32,10 +32,23 @@ union_decl: expect* "union" NAME "{" sfield ("," sfield)* "}" _NL
 // const N = 64 ; const T: [u8; 4] = [1, 2, 3, 4] ; const MSG = "salut" ; global hits: u64 = 0
 global_decl: GKIND NAME [":" kind] ["align" INT] ["=" ginit] _NL   // align 64: on a cache line
 GKIND: "const" | "global"
-?ginit: gnum
-      | "[" gnum ("," gnum)* "]" -> ginit_list
+?ginit: gval
+      | "[" _NL? gval ("," _NL? gval)* ","? _NL? "]" -> ginit_list   // one per line allowed
       | STRING                   -> ginit_str
-gnum: INT | "-" INT -> gneg | FLOAT | NAME -> gname   // NAME: an integer const of this file (Op.Push)
+// a value: a constant expression, folded at the end of the file (1 | 2 << 8, Op.Push, N * 4 - 1)
+gval: gbor
+?gbor: gbxor | gbor "|" gbxor       -> binop_or
+?gbxor: gband | gbxor "^" gband     -> binop_xor
+?gband: gshift | gband "&" gshift   -> binop_and
+?gshift: gsum | gshift SHIFTOP gsum -> binop_shift
+?gsum: gprod | gsum ADDOP gprod     -> binop_add
+?gprod: gatom | gprod MULOP gatom   -> binop_add
+?gatom: INT                         -> imm
+      | "-" INT                     -> neg_imm
+      | FLOAT                       -> float_lit
+      | "-" FLOAT                   -> neg_float
+      | NAME                        -> name      // an integer const of this file (Op.Push)
+      | "(" gbor ")"
 
 // A variant of a function with other values for its leading `comptime` constants.
 schedule: expect* "schedule" NAME "=" NAME "(" [sched_arg ("," sched_arg)*] ")" _NL

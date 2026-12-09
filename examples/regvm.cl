@@ -406,12 +406,47 @@ fn assemble(src: ptr<u8>, n: u64, code: ptr<Array>) -> (u64, u64) {
 
 // Bytecode de la boucle de l'en-tête (somme de 1 à 1000), encodé par l'assembleur :
 //   0: li r1, 1000   1: add r0, r0, r1   2: sub r1, r1, 1   3: bnez r1, 1   4: print r0   5: halt
-const SUM: [u64; 6] = [4294967296257, 16777219, 4295033094, 4294967573, 26, 0]
+const SUM: [u64; 6] = [
+    Op.Li | 1 << 8 | 1000 << 32,
+    Op.Add | 1 << 24,
+    Op.SubI | 1 << 8 | 1 << 16 | 1 << 32,
+    Op.Bnez | 1 << 8 | 1 << 32,
+    Op.Print,
+    Op.Halt,
+]
 global SUM_MEM: [u64; 69632]    // MEM_WORDS + OUT_MAX
 
 // examples/regvm/collatz.s, départs sous 1000 (li r9, 1000) : le vol le plus long. La suite des
 // opcodes dépend de la parité de chaque valeur : les sauts indirects ne suivent plus un cycle fixe.
-const COLLATZ: [u64; 27] = [4294967553, 4294967298305, 1281, 1537, 66050, 769, 4294968321, 73014706705, 67241739, 60129543956, 12885033480, 4295098884, 4295164676, 25769803792, 4295098895, 4295164676, 25769803792, 90194641683, 90194641681, 197890, 67074, 4295033092, 17180459283, 1562, 1306, 0, 0]
+const COLLATZ: [u64; 27] = [
+    Op.Li | 1 << 8 | 1 << 32,
+    Op.Li | 9 << 8 | 1000 << 32,
+    Op.Li | 5 << 8,
+    Op.Li | 6 << 8,
+    Op.Mov | 2 << 8 | 1 << 16,
+    Op.Li | 3 << 8,
+    Op.Li | 4 << 8 | 1 << 32,
+    Op.Beq | 2 << 8 | 4 << 16 | 17 << 32,
+    Op.And | 7 << 8 | 2 << 16 | 4 << 24,
+    Op.Beqz | 7 << 8 | 14 << 32,
+    Op.MulI | 2 << 8 | 2 << 16 | 3 << 32,
+    Op.AddI | 2 << 8 | 2 << 16 | 1 << 32,
+    Op.AddI | 3 << 8 | 3 << 16 | 1 << 32,
+    Op.Jmp | 6 << 32,
+    Op.ShrI | 2 << 8 | 2 << 16 | 1 << 32,
+    Op.AddI | 3 << 8 | 3 << 16 | 1 << 32,
+    Op.Jmp | 6 << 32,
+    Op.BltU | 3 << 8 | 5 << 16 | 21 << 32,
+    Op.Beq | 3 << 8 | 5 << 16 | 21 << 32,
+    Op.Mov | 5 << 8 | 3 << 16,
+    Op.Mov | 6 << 8 | 1 << 16,
+    Op.AddI | 1 << 8 | 1 << 16 | 1 << 32,
+    Op.BltU | 1 << 8 | 9 << 16 | 4 << 32,
+    Op.Print | 6 << 8,
+    Op.Print | 5 << 8,
+    Op.Halt,
+    Op.Halt,
+]
 const COLLATZ_SRC = "; le plus long vol de Collatz pour un départ sous 100000 : affiche le départ, puis la longueur\n    li   r1, 1              ; départ\n    li   r9, 1000\n    li   r5, 0              ; meilleure longueur\n    li   r6, 0              ; son départ\nstart:\n    mov  r2, r1\n    li   r3, 0              ; longueur\nstep:\n    li   r4, 1\n    beq  r2, r4, landed\n    and  r7, r2, r4         ; parité\n    beqz r7, even\n    mul  r2, r2, 3\n    add  r2, r2, 1\n    add  r3, r3, 1\n    jmp  step\neven:\n    shr  r2, r2, 1\n    add  r3, r3, 1\n    jmp  step\nlanded:\n    blt  r3, r5, worse\n    beq  r3, r5, worse\n    mov  r5, r3\n    mov  r6, r1\nworse:\n    add  r1, r1, 1\n    blt  r1, r9, start\n    print r6\n    print r5\n    halt\n"
 
 // exécute code ; mem : MEM_WORDS mots pour load / store, puis OUT_MAX pour les valeurs de

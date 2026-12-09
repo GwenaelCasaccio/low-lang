@@ -74,6 +74,30 @@ class _ConstName(str):
     __slots__ = ()
 
 
+class _ConstExpr:
+    """`const W: [u64; 2] = [Op.Add | 1 << 8, N * 4]`: an expression among the values, folded at the
+    end of the file, once the constants it names are known."""
+
+    __slots__ = ("expr",)
+
+    def __init__(self, expr: s.Expr) -> None:
+        self.expr = expr
+
+    def __str__(self) -> str:
+        return str(self.expr)
+
+
+def _fold(e: _ConstExpr, known: dict[str, int]) -> int | None:
+    """Its value, or None while a name in it is not known yet."""
+    from cpu_lang import comptime  # noqa: PLC0415
+
+    try:
+        out = comptime._expr(e.expr, known, 0)
+    except comptime.ComptimeError:
+        return None
+    return out.value if isinstance(out, s.Imm) else None
+
+
 def _balanced(kind: str, meta: Meta) -> None:
     """ptr<ptr<u8>>: as many `>` as `ptr<` (one token, the regex cannot count them)."""
     if kind.count("<") != kind.count(">"):
@@ -145,18 +169,26 @@ def _resolve_const_names(module: s.Module) -> None:
                 known.setdefault(g.name, g.values[0])
         pending = False
         for k, g in enumerate(module.globals):
-            if not any(isinstance(v, _ConstName) for v in g.values):
+            if not any(isinstance(v, (_ConstName, _ConstExpr)) for v in g.values):
                 continue
-            if all(not isinstance(v, _ConstName) or v in known for v in g.values):
-                values = tuple(known[v] if isinstance(v, _ConstName) else v for v in g.values)
+            values = tuple(
+                known.get(v) if isinstance(v, _ConstName) else _fold(v, known) if isinstance(v, _ConstExpr) else v
+                for v in g.values
+            )
+            if all(v is not None for v in values):
                 module.globals[k] = dataclasses.replace(g, values=values)
             else:
                 pending = True
         if not pending:
             return
-    g = next(g for g in module.globals if any(isinstance(v, _ConstName) for v in g.values))
-    bad = next(v for v in g.values if isinstance(v, _ConstName) and v not in known)
-    raise ParseError(f"'{g.name}': '{bad}' n'est pas une constante entière de ce fichier", g.line, 1)
+    g = next(g for g in module.globals if any(isinstance(v, (_ConstName, _ConstExpr)) for v in g.values))
+    bad = next(
+        v
+        for v in g.values
+        if (isinstance(v, _ConstName) and v not in known) or (isinstance(v, _ConstExpr) and _fold(v, known) is None)
+    )
+    what = "une constante entière de ce fichier" if isinstance(bad, _ConstName) else "calculable à la compilation"
+    raise ParseError(f"'{g.name}': '{bad}' n'est pas {what}", g.line, 1)
 
 
 @v_args(meta=True)
@@ -439,15 +471,19 @@ class _ToSyntax(Transformer[Token, s.Module]):
         elem, count = ch
         return f"[{elem}; {count}]"
 
-    def gnum(self, meta: Meta, ch: list[Token]) -> int | float:
-        tok = ch[0]
-        return float(tok) if tok.type == "FLOAT" else _int(tok)
+    def gval(self, meta: Meta, ch: list[s.Expr]) -> int | float:
+        """A literal stays a number; a name or an expression is resolved by _resolve_const_names."""
+        match ch[0]:
+            case s.Imm(value):
+                return value
+            case s.FloatLit(value):
+                return value
+            case s.Name(ident):
+                return _ConstName(ident)  # type: ignore[return-value]
+        return _ConstExpr(ch[0])  # type: ignore[return-value]
 
-    def gname(self, meta: Meta, ch: list[Token]) -> int:
-        return _ConstName(str(ch[0]))  # type: ignore[return-value]  # resolved by _resolve_const_names
-
-    def gneg(self, meta: Meta, ch: list[Token]) -> int:
-        return -_int(ch[0])
+    def neg_float(self, meta: Meta, ch: list[Token]) -> s.FloatLit:
+        return s.FloatLit(-float(ch[0]))
 
     def ginit_list(self, meta: Meta, ch: list[int | float]) -> tuple[int | float, ...]:
         return tuple(ch)
