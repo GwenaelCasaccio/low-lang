@@ -299,6 +299,12 @@ class _ToSyntax(Transformer[Token, s.Module]):
     def index(self, meta: Meta, ch: list[Any]) -> s.Index:
         return s.Index(str(ch[0])[:-1], ch[1], str(ch[2]) if len(ch) > 2 and ch[2] is not None else None)
 
+    def ptr_cast(self, meta: Meta, ch: list[Any]) -> s.Convert:
+        ptr, elem, arg = ch
+        if str(ptr) != "ptr":
+            raise ParseError(f"'{ptr}<{elem}>(...)' : seule la conversion ptr<T>(p) existe", meta.line, meta.column)
+        return s.Convert(f"ptr<{elem}>", arg)
+
     def call(self, meta: Meta, ch: list[Any]) -> s.Expr:
         """A built-in (hsum(v), max(a, b)) or a call to a function of the program."""
         name, *args = ch

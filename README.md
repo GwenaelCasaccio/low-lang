@@ -749,7 +749,7 @@ coût par élément, pour le P-core et pour l'E-core**, vérifiés par
 |---|---|---|---|
 | `std.reduce` | `sum_f32`, `sum_f64`, `sum_u64`, `dot_f32`, `max_f32`, `min_f32` | 0,06 à 0,34 c/élém. | 0,12 à 0,5 |
 | `std.vec` | `add_f32`, `mul_f32`, `fma_f32`, `copy_f32`, `add_f64` | 0,06 à 0,375 | 0,16 à 0,75 |
-| `std.mem` | `malloc`, `calloc`, `aligned_alloc`, `free`, `memcpy`, `memmove`, `memset`, `memcmp` | libc | libc |
+| `std.mem` | `alloc_f32`, `alloc_f64`, `alloc_u64`, `alloc_u8` (alignés sur 64 o) ; `malloc`, `calloc`, `aligned_alloc`, `free`, `memcpy`, `memmove`, `memset`, `memcmp` | libc | libc |
 | `std.io` | `printf`, `puts`, `putchar`, `print_u64`, `print_i64`, `print_f32`, `print_f64` | libc | libc |
 
 - Le nombre d'accumulateurs de chaque réduction vient d'`explore` : 4 pour `sum_f32` (latence 2
@@ -758,8 +758,15 @@ coût par élément, pour le P-core et pour l'E-core**, vérifiés par
 - `add_f64` sur 4096 éléments : 96 Kio, plus que le L1 ; le contrat le dit (L2).
 - Un paramètre ou une variable locale masque la globale de même nom (comme en C) : sans cela,
   le `a` d'une fonction importée se heurtait au tableau global `a` du programme.
-- Limites : pas de conversion entre types de pointeurs (`malloc` rend un `ptr<u8>`) ; les
-  fonctions de la libc sont opaques pour le simulateur.
+- **Pointeurs typés** : `ptr<f32>(p)` voit la même adresse comme des f32 (depuis un autre
+  pointeur ou une adresse u64), sans aucune instruction : `var a: ptr<f32> = ptr<f32>(raw)`
+  reprend le registre de `raw` quand `raw` ne sert plus (la copie disparaît). `u64(p)` donne
+  l'adresse (`u64(a) & 63` : alignement).
+- **Allocation typée** : `alloc_f32(n)` arrondit à un multiple de 64 o et aligne sur 64
+  (`aligned_alloc`) : aucune ligne partagée avec un autre bloc (pas de faux partage), aucun
+  vecteur de 32 o à cheval sur deux lignes. `free(ptr<u8>(a))` la rend. Testé sur la machine
+  (alignement, n de 1 à 729 éléments écrits puis relus). Pas de vérification de NULL.
+- Les fonctions de la libc restent opaques pour le simulateur.
 
 ### Tests : `test "nom" { ... assert(...) ... }`
 
@@ -1124,7 +1131,8 @@ src/cpu_lang/
 - [ ] `uarch import-uops` réimporte `div` et `vdivss`, qui masquent alors la table manuelle du diviseur
   non pipeliné (latences absentes dans uops.info) : à exclure à l'extraction
 - [ ] Comparaisons flottantes et NaN (`jp`) ; `assert` sur une expression (aujourd'hui des opérandes)
-- [ ] Conversion entre types de pointeurs (`ptr<f32>(p)`), écrire une expression dans un élément f32
+- [x] Conversion entre types de pointeurs (`ptr<f32>(p)`), allocations typées alignées (`alloc_f32`)
+- [ ] Écrire une expression dans un élément f32 (`a[i] = f32(i)` : aujourd'hui via une variable)
 - [ ] GEMM : n quelconque (stores masqués `vmaskmovps`), plusieurs cœurs
 - [x] Spill visible quand les registres manquent (zone rouge, transfert store→load)
 - [x] Spill avec cadre de pile (fonctions qui appellent), choix des variables à évincer selon l'usage

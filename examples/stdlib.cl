@@ -43,5 +43,11 @@ fn main() -> i32 {
     var last: u64 = p[63]
     print_u64(last)                     // 7
     free(p)
+
+    var d: ptr<f32> = alloc_f32(N)      // aligned_alloc(64, ...) : une ligne de cache
+    copy_f32(d, a, N)
+    s = sum_f32(d, N)
+    print_f32(s)                        // 523776
+    free(ptr<u8>(d))                    // ptr<T>(p) : même adresse, aucune instruction
     return 0
 }

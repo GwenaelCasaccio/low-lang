@@ -122,6 +122,7 @@ MULOP: "*" | "/" | "%"
      | mem
      | index
      | NAME "(" [expr ("," expr)*] ")" -> call    // hsum(v), max(a, b), f(a, n): a function of the program
+     | NAME "<" NAME ">" "(" expr ")" -> ptr_cast   // ptr<f32>(p): the same address, other elements
      | "(" expr ")"
 // a[i + 8]: element i + 8 of a typed pointer (name and "[" without space, else a memory operand)
 index: INDEX_OPEN expr "]" ["." NAME]   // p[i].x: a field of a struct element
@@ -174,7 +175,7 @@ mem: [SIZE ["ptr"]] "[" mem_term (ADDOP mem_term)* "]"
          | NAME         -> mname
          | INT          -> mint
 
-SIZE.2: "byte" | "word" | "dword" | "qword" | "xmmword" | "ymmword" | "zmmword"
+SIZE.2: /(byte|word|dword|qword|xmmword|ymmword|zmmword)(?![A-Za-z0-9_])/  // whole words: `bytes` is a name
 CMPOP: "<=" | ">=" | "==" | "!=" | "<" | ">"
 ADDOP: "+" | "-"
 NAME: /[A-Za-z_.][A-Za-z0-9_]*(\.[A-Za-z0-9_]+)*(#[A-Za-z0-9_]+)*/  // acc#k, acc#r#q, acc#r#0: comptime names

@@ -207,16 +207,16 @@ class _Fn:
             self.warn(c.line, f"comparaison entre entiers signé et non signé ({c}): signée")
         return dataclasses.replace(c, signed=True) if True in signs else c
 
-    def compare(self, c: s.Cond) -> s.Instr:
+    def compare(self, c: s.Cond) -> list[s.Instr]:
         """cmp of a condition; a variable kept in memory is read in place (one side at most)."""
         assert not isinstance(c.lhs, s.Index) and not isinstance(c.rhs, s.Index)  # see exprs.lower_cond_index
         lhs, rhs = self.unspill(c.lhs), self.unspill(c.rhs)
-        if isinstance(lhs, s.Mem) and isinstance(rhs, s.Mem) and lhs != c.lhs:
-            self.error(c.line, f"({c}): deux opérandes en mémoire, x86 n'en compare qu'un")
         kinds = {t.name for o in (c.lhs, c.rhs) if isinstance(o, s.Name) and (t := self.types.get(o.ident))}
         floats = kinds & {"f32", "f64"}
         if not floats:
-            return s.Instr("cmp", (lhs, rhs), c.line)
+            if isinstance(lhs, s.Mem) and isinstance(rhs, s.Mem) and lhs != c.lhs:
+                self.error(c.line, f"({c}): deux opérandes en mémoire, x86 n'en compare qu'un")
+            return [s.Instr("cmp", (lhs, rhs), c.line)]
         # floats: vucomiss sets the flags as an unsigned cmp would, so jb/ja/je follow
         if len(kinds) > 1:
             self.error(c.line, f"({c}): les deux côtés doivent avoir le même type ({', '.join(sorted(kinds))})")
@@ -224,9 +224,18 @@ class _Fn:
             self.error(c.line, f"({c}): un flottant se compare à une variable (var k: f32 = 4.0), pas à un entier")
         if c.signed:
             self.error(c.line, f"({c}): 'signed' ne s'applique pas aux flottants")
-        if isinstance(lhs, s.Mem):
-            self.error(c.line, f"({c}): le premier opérande de vucomiss est un registre (inverser la comparaison)")
-        return s.Instr("vucomiss" if "f32" in floats else "vucomisd", (lhs, rhs), c.line)
+        f32 = "f32" in floats
+        out: list[s.Instr] = []
+        if isinstance(lhs, s.Mem):  # in memory (spilled): vucomiss wants a register first
+            tmp = self.temp(RegClass.VEC, 128)
+            if tmp is None:
+                self.error(c.line, f"({c}): plus de registre vecteur libre pour charger '{c.lhs}'")
+                return []
+            self.release(tmp)  # read by the vucomis just below, free after
+            out.append(s.Instr("vmovss" if f32 else "vmovsd", (s.Name(tmp), lhs), c.line))
+            lhs = s.Name(tmp)
+        out.append(s.Instr("vucomiss" if f32 else "vucomisd", (lhs, rhs), c.line))
+        return out
 
     def resolve_reg(self, name: str, line: int) -> str | None:
         if name in self.spills:
@@ -483,8 +492,9 @@ def _cond_jumps(
                 return out
             out += lowered[0]
             tc = lowered[1]
-            if (cmp := _lower_instr(fn, fn.compare(tc))) is not None:
-                out.append(cmp)
+            for instr in fn.compare(tc):
+                if (cmp := _lower_instr(fn, instr)) is not None:
+                    out.append(cmp)
             jcc = _jump(tc, inverse=not when)
             ir = IrInstr(jcc, (LabelOp(target),), tc.line, f"{jcc} <{text}>", BranchInfo(profile, when))
             fn.track(ir)

@@ -120,7 +120,8 @@ class FnCall:
 
 @dataclass(frozen=True)
 class Convert:
-    """`f32(i)`, `u8(x)`, `i64(f)`: explicit conversion (cvtsi2ss, movzx, cvttss2si...)."""
+    """`f32(i)`, `u8(x)`, `i64(f)`: explicit conversion (cvtsi2ss, movzx, cvttss2si...).
+    `ptr<f32>(p)`: the same address seen as other elements (no instruction)."""
 
     kind: str
     arg: Expr

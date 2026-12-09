@@ -485,6 +485,7 @@ def allocate(
     weight = usage(f)
     order = {d.name: k for k, (d, _) in enumerate(auto)}
     hints = _return_hints(f)  # rax / xmm0: a result of a call, or the value returned
+    copies = _copies(f)  # `var a = ptr<f32>(raw)`: a may take the register of raw if raw dies there
 
     at_calls = set(live.calls) if live is not None else set()
 
@@ -493,6 +494,8 @@ def allocate(
         # `t = g(..., r)` with r dead after: r is read before the call, t written after it
         if (hi1 == lo2 and lo2 in at_calls and b in hints) or (hi2 == lo1 and lo1 in at_calls and a in hints):
             return False
+        if (hi1 == lo2 and copies.get(b) == a) or (hi2 == lo1 and copies.get(a) == b):
+            return False  # the copy reads the source, then writes the same register
         return lo1 <= hi2 and lo2 <= hi1
 
     def color(names: list[str], regs: list[str], busy: list[tuple[str, str]]) -> tuple[dict[str, str], list[str]]:
@@ -510,6 +513,8 @@ def allocate(
             used = {r for _, r in holders}
             ok = [c for c in regs if c not in forbid]
             hint = hints.get(n, {}).get(cls)
+            if n in copies:
+                hint = next((r for other, r in holders if other == copies[n]), hint)
             reg = (hint if hint in ok else None) or next((c for c in ok if c not in used), None) or next(iter(ok), None)
             if reg is None:
                 failed.append(n)
@@ -607,6 +612,20 @@ def _return_hints(f: s.Function) -> dict[str, dict[RegClass, str]]:
             case s.Return(value=s.Name(n)):
                 names.add(n)
     return {n: {RegClass.GPR: "rax", RegClass.VEC: "zmm0"} for n in names}
+
+
+def _copies(f: s.Function) -> dict[str, str]:
+    """`var a: T = b`, `a = b`, `var a = ptr<f32>(b)`: a -> b (the same value, maybe another type)."""
+    out: dict[str, str] = {}
+    for st in walk(f.body):
+        match st:
+            case s.VarDecl(name=n, init=s.Name(src)) | s.Assign(target=s.Name(n), op="", value=s.Name(src)):
+                out[n] = src
+            case s.VarDecl(name=n, init=s.Convert(kind, s.Name(src))) if kind.startswith("ptr<"):
+                out[n] = src
+            case s.Assign(target=s.Name(n), op="", value=s.Convert(kind, s.Name(src))) if kind.startswith("ptr<"):
+                out[n] = src
+    return out
 
 
 LOOP_WEIGHT = 8.0  # usage() of one occurrence inside a loop
@@ -1108,7 +1127,7 @@ class Lowerer:
             case s.Index(base, _, field):
                 return type_of(self.element(base, field)[0]) or TYPES["u64"]
             case s.Convert(kind, _):
-                return TYPES[kind]
+                return type_of(kind) or TYPES["u64"]
             case s.FloatLit():
                 return TYPES["f64"]  # like C: 0.5 is a double
             case s.Mem() if e in self.mem_types:
@@ -1121,6 +1140,9 @@ class Lowerer:
         return TYPES["u64"]
 
     def check_convert(self, kind: str, arg: s.Expr) -> None:
+        if kind.startswith("ptr<"):
+            self.check_ptr_cast(kind, arg)
+            return
         t, kt = self.type, TYPES[kind]
         if t.cls is RegClass.VEC and kt != t:
             raise self.fail(f"'{kind}(...)' dans une expression {t.name} : le résultat doit être {t.name}")
@@ -1131,6 +1153,25 @@ class Lowerer:
         at = self.source_type(arg)
         if at.cls is RegClass.VEC and not at.scalar:
             raise self.fail(f"'{kind}({arg})': conversion de vecteur non prise en charge")
+        self.type = at
+        try:
+            self.check(arg)
+        finally:
+            self.type = t
+
+    def check_ptr_cast(self, kind: str, arg: s.Expr) -> None:
+        """`ptr<f32>(p)`: p is a pointer (or a 64-bit integer: an address); same register, no
+        instruction. The result is used where a ptr<f32> is expected."""
+        t, kt = self.type, type_of(kind)
+        if kt is None:
+            raise self.fail(f"'{kind}(...)' : type d'élément inconnu ({', '.join(ELEM_SIZE)})")
+        if t.cls is not RegClass.GPR or t.width != 64:
+            raise self.fail(f"'{kind}(...)' est une adresse, l'expression est {t.name}")
+        if t.pointee is not None and t.name != kind:
+            raise self.fail(f"'{kind}(...)' : l'expression attend un {t.name}")
+        at = self.source_type(arg)
+        if at.cls is not RegClass.GPR or at.width != 64 or (at.pointee is None and at.name not in ("u64", "i64")):
+            raise self.fail(f"'{kind}({arg})' : convertit un pointeur ou une adresse u64, pas un {at.name}")
         self.type = at
         try:
             self.check(arg)
@@ -1242,6 +1283,8 @@ class Lowerer:
                 return s.BinOp(op, self.indexed(lhs), self.indexed(rhs))
             case s.Call(name, arg):
                 return s.Call(name, self.indexed(arg))
+            case s.Convert(kind, arg) if kind.startswith("ptr<"):
+                return self.indexed(arg)  # the same value, seen as another pointer: no instruction
             case s.Convert(kind, arg):
                 t = self.type
                 at = self.source_type(arg)
@@ -1385,7 +1428,7 @@ class Lowerer:
             case s.Mem() if e in self.narrow:
                 return widens(TYPES[self.narrow[e]], ty)
             case s.Convert(kind, _):
-                return widens(TYPES[kind], ty)
+                return kind.startswith("ptr<") or widens(TYPES[kind], ty)
             case s.Imm():
                 return True
             case s.BinOp(op) if op in s.COMPARISONS:

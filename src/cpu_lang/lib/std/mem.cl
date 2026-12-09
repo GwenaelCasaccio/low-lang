@@ -1,7 +1,16 @@
 // std.mem : mémoire dynamique et blocs d'octets, par la libc.
 //
 //   import std.mem
-//   var p: ptr<u8> = malloc(4096)
+//   var a: ptr<f32> = alloc_f32(n)        // n floats, alignés sur une ligne de cache (64 o)
+//   ...
+//   free(ptr<u8>(a))                      // ptr<T>(p) : même adresse, aucune instruction
+//
+//   var raw: ptr<u8> = malloc(4096)       // la libc rend des octets...
+//   var b: ptr<f64> = ptr<f64>(raw)       // ... vus comme des f64
+//
+// alloc_* arrondit la taille à un multiple de 64 o et aligne sur 64 (aligned_alloc) : aucune
+// ligne de cache n'est partagée avec un autre bloc (pas de faux partage entre deux tableaux),
+// et un vecteur de 32 o n'est jamais à cheval sur deux lignes. Pas de vérification de NULL.
 //
 // Ces fonctions sont celles de la libc (liées par `cpu-lang build`) : le simulateur ne voit
 // pas leur code, une boucle qui les appelle n'est pas simulée. Pour copier des tableaux de
@@ -15,3 +24,90 @@ extern fn memcpy(dst: ptr<u8>, src: ptr<u8>, n: u64) -> ptr<u8>
 extern fn memmove(dst: ptr<u8>, src: ptr<u8>, n: u64) -> ptr<u8>
 extern fn memset(dst: ptr<u8>, value: i32, n: u64) -> ptr<u8>
 extern fn memcmp(a: ptr<u8>, b: ptr<u8>, n: u64) -> i32
+
+fn _bytes64(n: u64, size: u64) -> u64 {
+    var total: u64 = n * size
+    total += 63
+    total = total >> 6
+    total = total << 6
+    return total
+}
+
+fn alloc_u8(n: u64) -> ptr<u8> {
+    var total: u64 = _bytes64(n, 1)
+    var p: ptr<u8> = aligned_alloc(64, total)
+    return p
+}
+
+fn alloc_u64(n: u64) -> ptr<u64> {
+    var total: u64 = _bytes64(n, 8)
+    var p: ptr<u8> = aligned_alloc(64, total)
+    return ptr<u64>(p)
+}
+
+fn alloc_f32(n: u64) -> ptr<f32> {
+    var total: u64 = _bytes64(n, 4)
+    var p: ptr<u8> = aligned_alloc(64, total)
+    return ptr<f32>(p)
+}
+
+fn alloc_f64(n: u64) -> ptr<f64> {
+    var total: u64 = _bytes64(n, 8)
+    var p: ptr<u8> = aligned_alloc(64, total)
+    return ptr<f64>(p)
+}
+
+// --- tests : `cpu-lang test src/cpu_lang/lib/std/mem.cl` (exécutés sur la machine) ----------
+
+test "alloc_* : alignés sur 64 o, n éléments écrits puis relus" {
+    var n: u64 = 1
+    var i: u64
+    var x: f32
+    var got: f32
+    var addr: u64
+    var low: u64
+    while (n <= 1000) {
+        var a: ptr<f32> = alloc_f32(n)
+        addr = u64(a)
+        low = addr & 63
+        assert(low == 0)
+        i = 0
+        while (i < n) {
+            x = f32(i)
+            a[i] = x
+            i += 1
+        }
+        i = 0
+        while (i < n) {
+            x = f32(i)
+            got = a[i]
+            assert(got == x)
+            i += 1
+        }
+        free(ptr<u8>(a))
+        n = n * 3
+    }
+    var d: ptr<f64> = alloc_f64(5)
+    addr = u64(d)
+    low = addr & 63
+    assert(low == 0)
+    free(ptr<u8>(d))
+    var w: ptr<u64> = alloc_u64(9)
+    addr = u64(w)
+    low = addr & 63
+    assert(low == 0)
+    free(ptr<u8>(w))
+}
+
+test "memset, memcmp sur un bloc d'octets" {
+    var p: ptr<u8> = alloc_u8(100)
+    var q: ptr<u8> = alloc_u8(100)
+    memset(p, 7, 100)
+    memset(q, 7, 100)
+    var same: i32 = memcmp(p, q, 100)
+    assert(same == 0)
+    var last: u64 = p[99]
+    assert(last == 7)
+    free(p)
+    free(q)
+}

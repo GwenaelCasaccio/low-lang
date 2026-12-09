@@ -82,4 +82,43 @@ def test_stdlib_example_runs(tmp_path: Path) -> None:
     res = CliRunner().invoke(app, ["build", str(EXAMPLES / "stdlib.cl"), "-o", str(exe)])
     assert res.exit_code == 0, res.output
     run = subprocess.run([str(exe)], capture_output=True, text=True, check=True)
-    assert run.stdout.split() == ["523776", "1047552", "1023", "525824", "7"]
+    assert run.stdout.split() == ["523776", "1047552", "1023", "525824", "7", "523776"]
+
+
+def test_pointer_conversion_costs_no_instruction() -> None:
+    src = """extern fn malloc(n: u64) -> ptr<u8>
+fn f(n: u64) -> f32 {
+    var raw: ptr<u8> = malloc(n)
+    var a: ptr<f32> = ptr<f32>(raw)
+    var x: f32 = a[3]
+    return x
+}"""
+    f = compile_ok(src).functions[0]
+    texts = [codegen.instr_text(i) for i in f.body if isinstance(i, IrInstr)]
+    assert f.allocated["a"] == f.allocated["raw"] == "rax"  # the same register, no copy
+    assert texts[texts.index("call malloc@PLT") + 1] == "vmovss xmm0, [rax + 12]"  # a[3] straight from rax
+
+
+@pytest.mark.parametrize(
+    ("body", "message"),
+    [
+        ("var x: f32 = 1.0\n    var a: ptr<f32> = ptr<f32>(x)", "convertit un pointeur ou une adresse"),
+        ("var p: ptr<u8> = 0\n    var a: ptr<f64> = ptr<f32>(p)", "l'expression attend un ptr<f64>"),
+        ("var p: ptr<u8> = 0\n    var a: u32 = ptr<f32>(p)", "est une adresse"),
+    ],
+)
+def test_pointer_conversion_errors(body: str, message: str) -> None:
+    _, diags = analyze(parser.parse(f"fn f() {{\n    {body}\n}}\n"))
+    assert any(message in d.message for d in diags if d.level is Level.ERROR), diags
+
+
+def test_names_may_start_like_a_memory_size() -> None:
+    compile_ok("fn f(bytes: u64, words: u64) -> u64 {\n    var qwords: u64 = bytes + words\n    return qwords\n}\n")
+
+
+@pytest.mark.skipif(shutil.which("cc") is None, reason="pas de compilateur C")
+def test_std_mem_tests_pass_on_the_machine() -> None:
+    from cpu_lang import testing
+
+    outcomes, _, _ = testing.run(LIB / "std" / "mem.cl")
+    assert len(outcomes) == 2 and all(o.ok for o in outcomes), outcomes
