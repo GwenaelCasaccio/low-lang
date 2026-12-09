@@ -246,6 +246,7 @@ class WholeResult:
     ghz: float
     cpu: int
     simulated: int  # iterations the simulator ran for its estimate
+    sibling_busy: float | None = None  # share of the time the other hyperthread(s) of the core ran
 
     @property
     def cycles_per_iter(self) -> float:
@@ -258,7 +259,42 @@ class WholeResult:
 
 
 DEFAULT_SIMULATED = 10_000
+SHORTEST, MIN_TICKS = 20, 2000  # below: the cost of reading the TSC (and its noise) is not negligible
 MAX_INTERPRETED = 50_000_000  # loop iterations the interpreter counts (Python: about 20 000 per second)
+
+
+def siblings(cpu: int) -> list[int]:
+    """The other hyperthreads of cpu's core: they share its ports, caches and buffers."""
+    path = Path(f"/sys/devices/system/cpu/cpu{cpu}/topology/thread_siblings_list")
+    try:
+        return [c for c in _cpu_list(path.read_text()) if c != cpu]
+    except OSError:
+        return []
+
+
+def _cpu_times(cpus: list[int]) -> dict[int, tuple[int, int]]:
+    """(busy, total) jiffies of each CPU, from /proc/stat."""
+    out: dict[int, tuple[int, int]] = {}
+    try:
+        lines = Path("/proc/stat").read_text().splitlines()
+    except OSError:
+        return out
+    for line in lines:
+        name, *fields = line.split()
+        if name.startswith("cpu") and name[3:].isdigit() and int(name[3:]) in cpus:
+            values = [int(x) for x in fields]
+            idle = values[3] + (values[4] if len(values) > 4 else 0)  # idle + iowait
+            out[int(name[3:])] = (sum(values) - idle, sum(values))
+    return out
+
+
+def _busy(before: dict[int, tuple[int, int]], after: dict[int, tuple[int, int]]) -> float | None:
+    shares = [
+        (after[c][0] - before[c][0]) / (after[c][1] - before[c][1])
+        for c in before
+        if c in after and after[c][1] > before[c][1]
+    ]
+    return max(shares) if shares else None
 
 
 def pmu_available() -> bool:
@@ -421,14 +457,22 @@ def measure_whole(
     simulate = simulate or min(counts[main], DEFAULT_SIMULATED)
     options = {} if predictor_kind is None else {"predictor_kind": predictor_kind}
     report = analyze_loop(fn, loops[main], ua, simulate, program=program, **options)  # type: ignore[arg-type]
+    others_on_core = siblings(cpu)
     with tempfile.TemporaryDirectory(prefix="cpu-lang-bench-") as tmp:
         exe, data = build_whole(program, fn, Path(tmp))
         cmd = [str(exe), str(data), str(reps), str(trials)]
         if (taskset := shutil.which("taskset")) is not None:
             cmd = [taskset, "-c", str(cpu), *cmd]
+        before = _cpu_times(others_on_core)
         res = subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=1800)
+        busy = _busy(before, _cpu_times(others_on_core))
     if res.returncode != 0:
         raise BenchError(f"exécution échouée ({res.returncode}): {res.stderr.strip()}")
-    cycles, ghz, _, _ = (float(x) for x in res.stdout.split())
+    cycles, ghz, ticks, _, empty = (float(x) for x in res.stdout.split())
+    if ticks < max(SHORTEST * empty, MIN_TICKS):
+        raise BenchError(
+            f"{fn.name}: un appel dure {ticks:.0f} ticks, trop peu pour le TSC (un appel vide en coûte {empty:.0f}) : "
+            f"augmente la taille dans @data ({counts[main]} itérations)"
+        )
     others = sum(counts) - counts[main]
-    return WholeResult(fn.name, report, counts[main], others, cycles, ghz, cpu, simulate)
+    return WholeResult(fn.name, report, counts[main], others, cycles, ghz, cpu, simulate, busy)

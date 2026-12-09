@@ -18,7 +18,7 @@ alder_lake = pytest.mark.skipif(not Path("/sys/devices/cpu_core").is_dir(), reas
 
 CHAIN = r"""
 // 3 cycles par itération sur Golden Cove (latence de imul r64), 5 sur Gracemont
-@data(n = 2000000, x = 3)
+@data(n = 200000, x = 3)
 fn chain(n: u64, x: u64) -> u64 {
     var i: u64 = 0
     while (i < n) {
@@ -33,7 +33,7 @@ BUFFERS = r"""
 global TABLE: [u64; 4] = [1, 2, 3, 4]
 const RO: [u64; 2] = [5, 6]
 
-@data(n = 16, a = const(55), f = ramp(1, 2), t = TABLE)
+@data(n = 12000, a = const(55), f = ramp(1, 2), t = TABLE)
 fn mix(n: u64, a: ptr<u8>, f: ptr<f32>, t: ptr<u64>) -> u64 {
     var s: u64 = 0
     var i: u64 = 0
@@ -60,7 +60,7 @@ def test_arguments_as_the_simulator_places_them() -> None:
     assert fn is not None
     kinds, values, buffers = bench._harness_args(fn)
     assert kinds[:4] == [0, 2, 2, 1]  # n: a value; a, f: buffers; t: a global
-    assert values[0] == 16
+    assert values[0] == 12000
     assert list(fn.globals)[values[3]] == "TABLE"
     (a_name, a_bytes, _), (f_name, f_bytes, _) = buffers
     assert (a_name, a_bytes[:4]) == ("a", bytes([55, 55, 55, 55]))  # u8 elements
@@ -75,7 +75,16 @@ def test_a_whole_call_is_measured(tmp_path: Path) -> None:
     fn = program.function("mix")
     assert fn is not None
     r = bench.measure_whole(program, fn, UARCHS["golden_cove"], reps=3, trials=3)
-    assert r.iterations == 16 and r.cycles_per_call > 0 and r.ghz > 0.3
+    assert r.iterations == 12_000 and r.cycles_per_iter > 0.2 and r.ghz > 0.3
+
+
+@needs_cc
+def test_a_call_too_short_for_the_tsc_is_refused() -> None:
+    program = compile_ok(BUFFERS.replace("n = 12000", "n = 4"))
+    fn = program.function("mix")
+    assert fn is not None
+    with pytest.raises(bench.BenchError, match="trop peu pour le TSC"):
+        bench.measure_whole(program, fn, UARCHS["golden_cove"], reps=3, trials=3)
 
 
 @needs_cc
@@ -96,6 +105,18 @@ def test_an_imul_chain_costs_its_latency(core: str, latency: float) -> None:
     fn = program.function("chain")
     assert fn is not None
     r = bench.measure_whole(program, fn, UARCHS[core], reps=5, trials=9)
-    assert r.iterations == 2_000_000
+    assert r.iterations == 200_000
     assert abs(r.cycles_per_iter - latency) / latency < 0.08, r.cycles_per_iter
     assert abs(r.report.cycles_per_iter - latency) / latency < 0.02
+
+
+def test_a_busy_sibling_is_seen() -> None:
+    before = {3: (100, 1000)}
+    assert bench._busy(before, {3: (190, 1100)}) == pytest.approx(0.9)  # 90 busy jiffies out of 100
+    assert bench._busy(before, {3: (100, 1000)}) is None  # no time elapsed
+    assert bench._busy({}, {}) is None
+
+
+@pytest.mark.skipif(not Path("/sys/devices/system/cpu/cpu0/topology").is_dir(), reason="pas de topologie")
+def test_siblings_exclude_the_cpu_itself() -> None:
+    assert 0 not in bench.siblings(0)

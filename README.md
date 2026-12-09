@@ -1646,6 +1646,13 @@ cpu-lang bench examples/regvm.cl -f run --uarch all   # un P-core et un E-core
 - **la fenêtre simulée** : autant d'itérations que l'appel, au plus 10 000 (`--simulate`).
   Les prédicteurs apprennent : sur la VM `regvm`, 200 itérations donnent 5,8 cycles,
   10 000 donnent 4,0, pour 4,2 mesurés.
+- **l'autre hyperthread du cœur** : il partage ports, caches et tampons. Le banc lit son
+  activité (`/proc/stat`) pendant la mesure et avertit au-delà de 10 % : une boucle active
+  sur le CPU jumeau fait passer `regvm` de 4,3 à 5,8 cycles par instruction.
+- **un appel trop court est refusé** : sous 20 fois le coût d'un appel vide (et 2 000
+  ticks), lire le TSC coûte autant que ce qu'on mesure ; le banc le dit et demande une
+  taille plus grande dans `@data`, plutôt qu'un chiffre faux (une machine virtuelle de la CI
+  a ainsi rendu 0 cycle pour un appel de 16 itérations).
 - **vérifié** : une chaîne de `imul` dépendants mesure 2,97 cycles par itération sur
   Golden Cove (latence 3) et 4,99 sur Gracemont (latence 5), simulés 3,00 et 5,00.
 

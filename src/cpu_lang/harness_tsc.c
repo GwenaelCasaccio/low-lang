@@ -9,7 +9,7 @@
 // region): every call runs the same work, from the state the simulator starts from.
 //
 //   usage: bench <data file> <reps> <trials>
-//   output: one line "cycles_per_call ghz ticks_per_call cycles_per_tick" (median trial)
+//   output: one line "cycles_per_call ghz ticks_per_call cycles_per_tick empty_ticks" (median trial)
 //
 // Per trial: the fastest call (in ticks), times the trial's clock ratio. Across trials: the median,
 // not the minimum: the clock ratio varies by a few percent from one window to the next, and the
@@ -162,6 +162,7 @@ int main(int argc, char **argv) {
         }
         if (below <= trials / 2 && below + equal > trials / 2) { mid = a; break; }
     }
-    printf("%.1f %.3f %.1f %.4f\n", cycles_of[mid], ghz_of[mid], ticks_of[mid], ratio_of[mid]);
+    printf("%.1f %.3f %.1f %.4f %llu\n", cycles_of[mid], ghz_of[mid], ticks_of[mid], ratio_of[mid],
+           (unsigned long long)empty);
     return 0;
 }

@@ -441,6 +441,9 @@ def print_bench(console: Console, results: list[BenchResult]) -> None:
             console.print(Text.assemble(("→ ", "bold yellow"), (f"{r.function}: ", "bold"), msg))
 
 
+SIBLING_BUSY = 0.10  # above: the other hyperthread of the core shared it enough to inflate the cycles
+
+
 def print_whole(console: Console, results: list[WholeResult]) -> None:
     """Whole calls timed by the TSC, against the simulated main loop."""
     if not results:
@@ -484,6 +487,16 @@ def print_whole(console: Console, results: list[WholeResult]) -> None:
             style="dim italic",
         )
     )
+    for r in results:
+        if r.sibling_busy is not None and r.sibling_busy > SIBLING_BUSY:
+            console.print(
+                Text(
+                    f"⚠ {r.function} : l'autre hyperthread du cœur de CPU {r.cpu} a travaillé {r.sibling_busy:.0%} du "
+                    "temps de la mesure ; il partage les ports, les caches et les tampons du cœur : les cycles mesurés "
+                    "sont gonflés. À refaire sur une machine au calme, ou avec --cpu sur un autre cœur.",
+                    style="yellow",
+                )
+            )
 
 
 def bench_findings(r: BenchResult) -> list[str]:
