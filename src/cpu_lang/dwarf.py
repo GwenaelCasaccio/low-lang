@@ -15,7 +15,6 @@ a variable is not yet in its place; vectors (f32x8...) are not described.
 from __future__ import annotations
 
 import os
-import re
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -61,39 +60,40 @@ def end_label(fn: IrFunction) -> str:
 
 @dataclass
 class Plan:
-    """Where each register variable holds its value: from the instruction after its first
-    mention (its definition) to its last one (its last use), to the end of a loop it lives
-    across. Elsewhere its register may hold another variable, or what a call left there:
-    gdb says <optimized out> rather than show it."""
+    """Where each register variable holds its value: over its live range as the allocator
+    computed it (the statements from its definition to its last use, a loop it lives across
+    included), which is where the allocator kept its register for it. Elsewhere the register
+    may hold another variable, or what a call left there: gdb says <optimized out> rather
+    than show it."""
 
-    ranges: dict[str, tuple[str, str] | None]  # variable -> (start label, end label); None: never valid
+    ranges: dict[str, list[tuple[str, str]]]  # variable -> [(start label, end label)]; []: never valid
     marks: dict[int, str]  # id(instruction) -> label to emit before it
+
+
+CALLER_SAVED = frozenset({"rax", "rcx", "rdx", "rsi", "rdi", "r8", "r9", "r10", "r11"})
+CFI_UNDEFINED = ("rcx", "rdx", "rsi", "rdi", "r8", "r9", "r10", "r11", *(f"xmm{n}" for n in range(16)))
 
 
 def plan(fn: IrFunction) -> Plan:
     instrs: list[IrInstr] = []
-    loops: list[tuple[int, int]] = []
 
     def walk(nodes: list[IrNode]) -> None:
         for n in nodes:
             if isinstance(n, IrInstr):
                 instrs.append(n)
             elif isinstance(n, IrLoop):
-                start = len(instrs)
                 walk(n.body)
-                loops.append((start, len(instrs)))
 
     walk(fn.body)
-    names = [v for v, *_ in fn.variables if v in fn.names]
+    # the statement of each instruction; a loop test or an epilogue (-1) belongs with the one before
+    at: list[int | None] = []
+    current: int | None = None
+    for i in instrs:
+        if i.pos is not None and i.pos >= 0:
+            current = i.pos
+        at.append(current)
+    body = next((k for k, p in enumerate(at) if p is not None), len(instrs))  # after the prologue
     params = {v for v, _, _, param in fn.variables if param}
-    first: dict[str, int] = {}
-    last: dict[str, int] = {}
-    if names:
-        word = re.compile(r"(?<![\w.])(" + "|".join(map(re.escape, sorted(names, key=len, reverse=True))) + r")(?!\w)")
-        for k, i in enumerate(instrs):
-            for name in set(word.findall(i.source)):
-                first.setdefault(name, k)
-                last[name] = k
     marks: dict[int, str] = {}
 
     def label(k: int) -> str:
@@ -101,18 +101,48 @@ def plan(fn: IrFunction) -> Plan:
             return end_label(fn)
         return marks.setdefault(id(instrs[k]), f".Ldbg_{fn.name}_{k}")
 
-    ranges: dict[str, tuple[str, str] | None] = {}
-    for name in names:
-        if name not in first:
-            ranges[name] = None
+    ranges: dict[str, list[tuple[str, str]]] = {}
+    for name in (v for v, *_ in fn.variables if v in fn.names):
+        if fn.spans is None:  # live ranges unknown (goto): each variable has its own register
+            ranges[name] = [(label(body), label(len(instrs)))]
             continue
-        # a parameter is in its register from the entry, unless copied there at the entry
-        start = 0 if name in params and name not in fn.entry_regs else first[name] + 1
-        end = last[name] + 1
-        for lo, hi in loops:  # live across the iterations: until the end of the loop
-            if first[name] < lo <= last[name] < hi:
-                end = max(end, hi)
-        ranges[name] = (label(start), label(end)) if start < end else None
+        span = fn.spans.get(name)
+        if span is None:
+            ranges[name] = []
+            continue
+        lo, hi = span
+        info = reg_info(fn.names[name])
+        caller_saved = info is None or info.canonical in CALLER_SAVED or info.canonical.startswith("zmm")
+        valid = [False] * len(instrs)
+        for k, p in enumerate(at):
+            if p is None:
+                continue
+            if name in params:
+                valid[k] = p <= hi
+            else:
+                valid[k] = lo < p <= hi  # at lo: the statement that gives it its value
+        if name not in params and any(at[k] == lo for k in range(len(instrs))):
+            # its definition: valid after the last instruction of the defining statement
+            last = max(k for k in range(len(instrs)) if at[k] == lo)
+            for k in range(last + 1, len(instrs)):
+                if at[k] is not None and at[k] == lo:
+                    valid[k] = True
+        if caller_saved:  # its last statement: until a call there overwrites the register
+            calls = [k for k in range(len(instrs)) if at[k] == hi and instrs[k].mnemonic == "call"]
+            for k in (k for k in range(len(instrs)) if at[k] == hi and calls and k > calls[0]):
+                valid[k] = False  # the call itself: still there (the caller's frame: .cfi_undefined)
+        pieces: list[tuple[str, str]] = []
+        k = 0
+        while k < len(instrs):
+            if valid[k]:
+                j = k
+                while j < len(instrs) and valid[j]:
+                    j += 1
+                pieces.append((label(k), label(j)))
+                k = j
+            else:
+                k += 1
+        ranges[name] = pieces
     return Plan(ranges, marks)
 
 
@@ -239,11 +269,10 @@ def sections(program: Program, files: dict[str, int], main: str, plans: dict[str
             if target is None or (reg is None and where is None):
                 continue
             if reg is not None:  # valid over its range only
-                ranges = plans[fn.name].ranges.get(name)
                 head = f".Ldbg_loc{len(loc)}"
                 loc.append(f"{head}:")
-                if ranges is not None:
-                    loc += [f"    .quad {ranges[0]} - {base}", f"    .quad {ranges[1]} - {base}",
+                for lo, hi in plans[fn.name].ranges.get(name, []):
+                    loc += [f"    .quad {lo} - {base}", f"    .quad {hi} - {base}",
                             f"    .short {len(reg)}", f"    .byte {', '.join(map(str, reg))}"]  # fmt: skip
                 loc.append("    .quad 0, 0")
                 where = [f"    .long {head}"]

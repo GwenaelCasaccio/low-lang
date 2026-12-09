@@ -105,6 +105,9 @@ class IrInstr:
     table: JumpTable | None = None  # an indirect jump through a match's table
     dispatch: bool = False  # a goto's jump in a loop: each opcode handler is one iteration (simulator)
     loop_test: bool = False  # @threaded: a copy of the loop test (exits when taken; falling through = next iteration)
+    # position of the statement it was generated for, as the allocator numbers them (its live
+    # ranges); -1: none (a loop test, an epilogue); None: not from a statement (prologue)
+    pos: int | None = None
 
 
 @dataclass(frozen=True)
@@ -224,6 +227,7 @@ class IrFunction:
     # parameters, then variables, as declared: (name, kind, line, is a parameter); for gdb (DWARF)
     variables: list[tuple[str, str, int, bool]] = field(default_factory=list)
     ret: str | None = None  # type of the result (`-> u64`), None: none or several
+    spans: dict[str, tuple[int, int]] | None = None  # live range of each variable in statement positions
     globals: dict[str, Global] = field(default_factory=dict)  # globals of the program (for the interpreter)
     stack: Frame | None = None  # spills and local arrays (cpu-lang layout)
     module: str | None = None  # `import std.mem`: the module it comes from (None: the file itself)

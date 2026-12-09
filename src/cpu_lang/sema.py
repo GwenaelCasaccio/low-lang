@@ -469,9 +469,20 @@ def _focus(fn: _Fn, stmt: s.Stmt) -> None:
             fn.focus(exprs.names_of(value))
 
 
+def _tag(nodes: list[IrNode], pos: int) -> None:
+    """Instructions just generated for a statement at `pos` (gdb: where its variables are valid)."""
+    for k, n in enumerate(nodes):
+        if isinstance(n, IrInstr) and n.pos is None:
+            nodes[k] = dataclasses.replace(n, pos=pos)
+        elif isinstance(n, IrLoop):
+            _tag(n.body, pos)
+
+
 def _lower_block(fn: _Fn, stmts: tuple[s.Stmt, ...]) -> list[IrNode]:
     out: list[IrNode] = []
     for stmt in stmts:
+        start = len(out)
+        _tag_pos = fn.alloc.positions.get(id(stmt))
         # a loop's test runs at its end, not at its position: no position for it
         fn.pos = None if isinstance(stmt, s.Loop) else fn.alloc.positions.get(id(stmt))
         if not isinstance(stmt, s.Loop):
@@ -514,6 +525,9 @@ def _lower_block(fn: _Fn, stmts: tuple[s.Stmt, ...]) -> list[IrNode]:
                 out.extend(_lower_if(fn, stmt))
             case s.Match():
                 out.extend(_lower_match(fn, stmt))
+        tail = out[start:]
+        _tag(tail, -1 if isinstance(stmt, s.Loop) or _tag_pos is None else _tag_pos)
+        out[start:] = tail
     return out
 
 
@@ -1217,6 +1231,7 @@ def analyze(module: s.Module, *, avx512: bool = False) -> tuple[Program, list[Di
         ir.entry_regs = dict(fn.alloc.entry_moves)
         ir.source = f.source
         ir.ret = f.ret if f.ret is not None and not f.ret.startswith("(") else None
+        ir.spans = dict(fn.alloc.spans) if fn.alloc.positions else None  # None: not known (goto)
         ir.variables = [(p.name, p.kind, p.line, True) for p in f.params]
         ir.variables += [(d.name, d.kind, d.line, False) for d in exprs.walk(f.body) if isinstance(d, s.VarDecl)]
         ir.stack = _frame(f, fn)

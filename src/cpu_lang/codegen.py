@@ -49,6 +49,55 @@ def instr_text(i: IrInstr) -> str:
 type Marker = Callable[[IrInstr], str | None]
 
 
+class _Cfi:
+    """Call frame information (.cfi_*), for gdb and perf to unwind the stack: where the
+    caller's frame is (CFA = rsp + offset) and where the callee-saved registers were pushed.
+    Followed instruction by instruction: push, pop, sub / add rsp; after a `ret` followed by
+    more code (an early return has its own epilogue), the state of the body comes back."""
+
+    def __init__(self) -> None:
+        self.offset = 8  # the call pushed the return address
+        self.saved: dict[str, int] = {}  # register -> its slot, from the CFA
+        self.body: tuple[int, dict[str, int]] | None = None  # state after the prologue
+
+    def after(self, i: IrInstr) -> list[str]:
+        m, ops = i.mnemonic, i.operands
+        out: list[str] = []
+        if m == "push":
+            self.offset += 8
+            out.append("    .cfi_adjust_cfa_offset 8")
+            if isinstance(ops[0], RegOp) and ops[0].info.canonical not in self.saved:
+                self.saved[ops[0].info.canonical] = -self.offset
+                out.append(f"    .cfi_offset {ops[0].info.canonical}, {-self.offset}")
+        elif m == "pop":
+            self.offset -= 8
+            out.append("    .cfi_adjust_cfa_offset -8")
+            if isinstance(ops[0], RegOp) and self.saved.pop(ops[0].info.canonical, None) is not None:
+                out.append(f"    .cfi_restore {ops[0].info.canonical}")
+        elif (
+            m in ("sub", "add")
+            and isinstance(ops[0], RegOp)
+            and ops[0].info.canonical == "rsp"
+            and isinstance(ops[1], ImmOp)
+        ):
+            delta = ops[1].value if m == "sub" else -ops[1].value
+            self.offset += delta
+            out.append(f"    .cfi_adjust_cfa_offset {delta}")
+        return out
+
+    def mark_body(self) -> None:
+        if self.body is None:
+            self.body = (self.offset, dict(self.saved))
+
+    def resume(self) -> list[str]:
+        """After a ret: the next instruction is reached by a jump from the body."""
+        offset, saved = self.body if self.body is not None else (8, {})
+        out = [f"    .cfi_def_cfa_offset {offset}"] if offset != self.offset else []
+        out += [f"    .cfi_offset {r}, {o}" for r, o in saved.items() if self.saved.get(r) != o]
+        self.offset, self.saved = offset, dict(saved)
+        return out
+
+
 def _emit(
     nodes: list[IrNode], out: list[str], mark: Marker | None = None, *, debug: int | None = None, entry: int = 0
 ) -> None:
@@ -56,6 +105,8 @@ def _emit(
     `entry`: line of the prologue (the function's line: pushes, frame, entry copies)."""
     previous: list[IrInstr | None] = [None]
     prologue = [True]
+    cfi = _Cfi() if debug is not None else None
+    after_ret = [False]
 
     def walk(nodes: list[IrNode]) -> None:
         for n in nodes:
@@ -76,10 +127,18 @@ def _emit(
                     end = prologue[0] and n.line != entry
                     out.append(f"    .loc {debug} {n.line}" + (" prologue_end" if end else ""))
                     prologue[0] = prologue[0] and not end
+                    if end and cfi is not None:
+                        cfi.mark_body()
+                if cfi is not None and after_ret[0]:
+                    out.extend(cfi.resume())
+                    after_ret[0] = False
                 previous[0] = n
                 if mark is not None and (name := mark(n)) is not None:
                     out.append(f"{name}:")
                 out.append(f"    {instr_text(n):<44} # {n.line}: {n.source}")
+                if cfi is not None:
+                    out.extend(cfi.after(n))
+                    after_ret[0] = n.mnemonic in ("ret", "jmp")  # what follows is reached by a jump from the body
 
     walk(nodes)
 
@@ -116,6 +175,11 @@ def generate(
                 out.append(f"    .file {files[path]} {_quoted(path)}")
     for f in program.functions:
         out += ["", f"    .globl {f.name}", f"    .type {f.name}, @function", "    .p2align 6", f"{f.name}:"]
+        if debug is not None:
+            out.append("    .cfi_startproc")
+            # the callee does not preserve these (System V): in the caller's frame, gdb says
+            # <not saved> rather than show what the callee left there
+            out += [f"    .cfi_undefined {r}" for r in dwarf.CFI_UNDEFINED]
         stubs = _align_checks(f, out) if check_align else []
         number = files.get(os.path.realpath(f.source) if f.source else debug or "")
         mark: Marker | None = None
@@ -127,6 +191,7 @@ def generate(
         out += stubs
         if debug is not None:
             out.append(f"{dwarf.end_label(f)}:")  # high_pc of the function for gdb
+            out.append("    .cfi_endproc")
         out += jump_tables(f)
         out.append(f"    .size {f.name}, .-{f.name}")
     out += data_sections(program.globals)

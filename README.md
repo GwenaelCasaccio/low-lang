@@ -1169,12 +1169,18 @@ un appel à du code que le compilateur ne voit pas reste lisible :
   $2 = {hash = 4997696071990056320, key = 0x55555555927b "jmp", klen = 3, value = 528}
   ```
 
-  Une variable dans un registre n'y est valable que de sa définition à sa dernière
-  utilisation (prolongée jusqu'à la fin d'une boucle qu'elle traverse) : ailleurs le registre
+  Une variable dans un registre n'y est valable que sur sa durée de vie telle que
+  l'allocateur l'a calculée (c'est là qu'il lui garde son registre) : ailleurs le registre
   sert à une autre variable, ou un appel l'a écrasé, et gdb dit `<optimized out>` plutôt que
   d'afficher une valeur fausse (une liste de positions dans `.debug_loc`). `break f`
   s'arrête après le prologue (`prologue_end`), quand les paramètres sont recopiés à leur
-  place. Limites : une variable en mémoire montre une valeur quelconque avant d'être écrite
+  place.
+- **la pile, cadre par cadre** : chaque fonction décrit son cadre (`.cfi_*` : `push`, `pop`,
+  `sub rsp`, les retours anticipés et leurs épilogues). `bt`, `up` et `finish` retrouvent
+  l'appelant ; ses variables en registre callee-saved sont relues là où l'appelé les a
+  empilées, ses tableaux dans son propre cadre ; un registre caller-saved y est
+  `<not saved>` (`.cfi_undefined`), puisque l'appelé ne le préserve pas. Sans cela, gdb
+  montrait `main (argc=1431671368, argv=0x4)` : les registres de l'appelé. Limites : une variable en mémoire montre une valeur quelconque avant d'être écrite
   (comme en C) ; les vecteurs (`f32x8`) ne sont pas décrits.
 - **limite** : le simulateur ne voit pas dans la libc ; une boucle qui l'appelle est
   analysée statiquement mais pas simulée (le rapport le dit).
