@@ -238,7 +238,7 @@ class _Machine:
     def execute(self, instr: IrInstr) -> None:
         m, ops = instr.mnemonic, instr.operands
         sem = isa.semantics(m)
-        if m in isa.JCC or m in {"ret", "nop", "vzeroupper", "jmp", "call"}:
+        if m in isa.JCC or m in {"ret", "nop", "vzeroupper", "jmp", "call", "pause"} or m.startswith("prefetch"):
             return
         if VectorUnit.handles(instr):
             self.vec.execute(instr)
@@ -286,6 +286,9 @@ class _Machine:
             elif c:
                 self.write(dest, self.read(ops[1]))
             return
+        if m in BITS:
+            self._bits(instr, dest)
+            return
         src_op = ops[1] if len(ops) > 1 else None
         if m in {"movsx", "movsxd"} and src_op is not None:  # sign of the source width
             bits = 8 * _access_size(instr, src_op) if isinstance(src_op, MemOp) else src_op.info.bits  # type: ignore[union-attr]
@@ -321,6 +324,26 @@ class _Machine:
         self.write(dest, value)
         if sem.writes_flags:
             self.flags = ("res", value & MASK, 0)
+
+    def _value(self, instr: IrInstr, op: RegOp | ImmOp | MemOp | LabelOp) -> int | None:
+        if isinstance(op, MemOp):
+            return self.load(self.address(op), _access_size(instr, op))
+        return self.read(op) if self.known(op) else None
+
+    def _bits(self, instr: IrInstr, dest: RegOp) -> None:
+        """Rotations, bit scans, byte swap, BMI1 / BMI2: at the width of the destination."""
+        m, ops = instr.mnemonic, instr.operands
+        bits = dest.info.bits
+        values = [self._value(instr, o) for o in ops]
+        sources = values[1:] if m not in {"rol", "ror", "bswap"} else values
+        if any(v is None for v in sources):
+            self.write(dest, None)
+            self.flags = None if isa.semantics(m).writes_flags else self.flags
+            return
+        value, flags = _bit_op(m, [v or 0 for v in values], bits)
+        self.write(dest, value)
+        if isa.semantics(m).writes_flags:
+            self.flags = flags
 
     def _stack_store(self, instr: IrInstr, dest: MemOp) -> None:
         """An integer written to the stack (a spilled variable): kept, so that a counter or a
@@ -409,6 +432,66 @@ class _Machine:
         }  # fmt: skip
         f = table.get(m)
         return None if f is None else f() & MASK
+
+
+BITS = frozenset(
+    {"rol", "ror", "rorx", "shlx", "shrx", "sarx", "andn", "blsr", "blsi", "blsmsk", "bzhi", "pdep", "pext",
+     "lzcnt", "bsf", "bsr", "bswap"}
+)  # fmt: skip
+
+
+def _deposit(src: int, mask: int, bits: int) -> int:
+    out, k = 0, 0
+    for b in range(bits):
+        if mask >> b & 1:
+            out |= (src >> k & 1) << b
+            k += 1
+    return out
+
+
+def _extract(src: int, mask: int, bits: int) -> int:
+    out, k = 0, 0
+    for b in range(bits):
+        if mask >> b & 1:
+            out |= (src >> b & 1) << k
+            k += 1
+    return out
+
+
+def _bit_op(m: str, v: list[int], bits: int) -> tuple[int | None, tuple[str, int, int] | None]:
+    """value of m on the operand values v (v[0]: the destination's), and the flags it leaves
+    (ZF from the result, except bsf / bsr: from the source; rotations: unknown)."""
+    mask = (1 << bits) - 1
+    x = [a & mask for a in v]
+    if m in {"rol", "ror", "rorx"}:
+        a, n = (x[0], x[1]) if m != "rorx" else (x[1], x[2])
+        n %= bits
+        left = n if m == "rol" else (bits - n) % bits
+        return ((a << left) | (a >> (bits - left))) & mask, None
+    if m in {"shlx", "shrx", "sarx"}:
+        a, n = x[1], x[2] & (bits - 1)
+        signed = a - (1 << bits) if a >> (bits - 1) else a
+        r = a << n if m == "shlx" else a >> n if m == "shrx" else signed >> n
+        return r & mask, None
+    if m == "bswap":
+        return int.from_bytes(x[0].to_bytes(bits // 8, "little"), "big"), None
+    if m in {"bsf", "bsr"}:
+        a = x[1]
+        if a == 0:
+            return x[0], ("res", 0, 0)  # destination unchanged, ZF set
+        return ((a & -a).bit_length() - 1 if m == "bsf" else a.bit_length() - 1), ("res", 1, 0)
+    a = x[1]
+    r = {
+        "lzcnt": lambda: bits - a.bit_length(),
+        "andn": lambda: ~a & x[2],
+        "blsr": lambda: a & (a - 1),
+        "blsi": lambda: a & -a,
+        "blsmsk": lambda: a ^ (a - 1),
+        "bzhi": lambda: a & ((1 << (x[2] & 0xFF)) - 1) if (x[2] & 0xFF) < bits else a,
+        "pdep": lambda: _deposit(a, x[2], bits),
+        "pext": lambda: _extract(a, x[2], bits),
+    }[m]() & mask
+    return r, ("res", r, 0)
 
 
 def _sign_extend(value: int, bits: int) -> int:

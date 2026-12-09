@@ -106,6 +106,32 @@ TABLE: dict[str, Semantics] = {
     "shl": _ALU_RMW,
     "shr": _ALU_RMW,
     "sar": _ALU_RMW,
+    "rol": _ALU_RMW,  # rotations: hashes (rol h, 5), byte order
+    "ror": _ALU_RMW,
+    "sbb": _sem(arity=(2,), dest_read=True, writes_flags=True, reads_flags=True),
+    "bswap": _sem(arity=(1,), dest_read=True),  # byte order reversed (big-endian data)
+    "lzcnt": _sem(arity=(2,), writes_flags=True),  # leading zeros (64 when 0): log2, normalisation
+    # bsf / bsr: destination unchanged when the source is 0, so also read (a dependency on it)
+    "bsf": _sem(arity=(2,), dest_read=True, writes_flags=True),
+    "bsr": _sem(arity=(2,), dest_read=True, writes_flags=True),
+    "bt": _sem(arity=(2,), dest_written=False, dest_read=True, writes_flags=True),  # CF = bit
+    # BMI1 / BMI2 (Alder Lake: both cores): bit fields without a chain of and / shift / not
+    "andn": _sem(arity=(3,), writes_flags=True),  # d = ~a & b
+    "blsr": _sem(arity=(2,), writes_flags=True),  # lowest set bit cleared: x & (x - 1)
+    "blsi": _sem(arity=(2,), writes_flags=True),  # lowest set bit alone: x & -x
+    "blsmsk": _sem(arity=(2,), writes_flags=True),  # up to the lowest set bit: x ^ (x - 1)
+    "bzhi": _sem(arity=(3,), writes_flags=True),  # bits from index n up cleared
+    "pdep": _sem(arity=(3,)),  # bits of a deposited where the mask has ones
+    "pext": _sem(arity=(3,)),  # bits of a under the mask, packed
+    "shlx": _sem(arity=(3,)),  # shifts by any register (not only cl), no flags: no dependency on them
+    "shrx": _sem(arity=(3,)),
+    "sarx": _sem(arity=(3,)),
+    "rorx": _sem(arity=(3,)),  # rotation by an immediate into another register, no flags
+    "prefetcht0": _sem(arity=(1,), dest_written=False),  # a line brought into L1 (no register written)
+    "prefetcht1": _sem(arity=(1,), dest_written=False),  # ... into L2
+    "prefetcht2": _sem(arity=(1,), dest_written=False),
+    "prefetchnta": _sem(arity=(1,), dest_written=False),  # ... without polluting the caches (streaming)
+    "pause": _sem(arity=(0,), dest_written=False),  # a spin-wait loop: yields to the other thread
     "cmp": _sem(arity=(2,), dest_written=False, dest_read=True, writes_flags=True, fuses_with_jcc=True),
     "test": _sem(arity=(2,), dest_written=False, dest_read=True, writes_flags=True, fuses_with_jcc=True),
     "nop": _sem(arity=(0,), dest_written=False),
@@ -144,6 +170,35 @@ TABLE: dict[str, Semantics] = {
     "vpcmpeqd": _AVX3,  # lane > lane (signed): all ones / zeros (masks of tail = mask)
     "vpcmpgtq": _AVX3,
     "vpcmpeqb": _AVX3,  # byte == byte: 0xff / 0x00 (32 lanes in a ymm)
+    "vpcmpgtb": _AVX3,  # byte > byte (signed)
+    "vpcmpeqq": _AVX3,
+    "vpaddb": _AVX3,
+    "vpsubb": _AVX3,
+    "vpminub": _AVX3,  # unsigned byte minimum: a zero byte search (vpminub then vpcmpeqb with 0)
+    "vpmaxub": _AVX3,
+    "vpandn": _AVX3,  # ~a & b
+    "vandnps": _AVX3,
+    "vpshufb": _AVX3,  # a byte table lookup per lane (16 entries): classification, nibble counts
+    "vpsadbw": _AVX3,  # sums of |a - b| over 8 bytes: byte sums (with b = 0)
+    **{f"vp{op}{t}": _AVX3 for op in ("sll", "srl") for t in ("d", "q")},  # by an immediate (or xmm)
+    "vpsrad": _AVX3,
+    "vptest": _sem(arity=(2,), dest_written=False, dest_read=True, writes_flags=True),  # ZF: a & b == 0
+    "vpblendvb": _sem(arity=(4,)),  # per byte: the mask's top bit picks a or b
+    "vblendvps": _sem(arity=(4,)),
+    "vblendvpd": _sem(arity=(4,)),
+    "vsqrtps": _MOVE,
+    "vsqrtpd": _MOVE,
+    "vsqrtss": _AVX3,
+    "vsqrtsd": _AVX3,
+    "vroundps": _sem(arity=(3,)),  # rounding mode as immediate (floor 9, ceil 10, trunc 11)
+    "vroundpd": _sem(arity=(3,)),
+    "vcvtdq2ps": _MOVE,  # i32 lanes -> f32
+    "vcvttps2dq": _MOVE,  # f32 lanes -> i32 (truncated)
+    "vinsertf128": _sem(arity=(4,)),
+    "vinserti128": _sem(arity=(4,)),
+    "vperm2f128": _sem(arity=(4,)),
+    "vpermps": _AVX3,  # any lane from any lane (index vector first)
+    "vpermd": _AVX3,
     "vpbroadcastb": _MOVE,
     "vpbroadcastd": _MOVE,
     "vpbroadcastq": _MOVE,

@@ -41,7 +41,7 @@ def f32(x: float) -> float:
 
 def _elem(m: str) -> tuple[int, bool]:
     """Element size and scalar form of a float instruction: vaddss (4, True), vmulpd (8, False)."""
-    if m in ("vpbroadcastb", "vpcmpeqb", "vpmovmskb"):
+    if m in ("vpbroadcastb", "vpcmpeqb", "vpcmpgtb", "vpmovmskb") or m in BYTE_OPS:
         return 1, False
     if m.endswith(("ss", "ss2sd")) or m in ("vbroadcastss", "vmovd", "vpbroadcastd"):
         return 4, m.endswith("ss")
@@ -94,6 +94,14 @@ PREDICATES: dict[int, Callable[[float, float], bool]] = {
     12: lambda a, b: a != b and not (math.isnan(a) or math.isnan(b)), 13: lambda a, b: a >= b,
     14: lambda a, b: a > b, 15: lambda a, b: True,
 }  # fmt: skip
+
+
+BYTE_OPS: dict[str, Callable[[int, int], int]] = {  # on 32 byte lanes, unsigned 0..255
+    "vpaddb": lambda a, b: a + b,
+    "vpsubb": lambda a, b: a - b,
+    "vpminub": min,
+    "vpmaxub": max,
+}
 
 
 class VectorUnit:
@@ -165,6 +173,14 @@ class VectorUnit:
                     self.memory.pop(base + k * size, None)
                 else:
                     self.memory[base + k * size] = (size, v)
+            return
+        if m == "vptest":  # ZF: no bit in common (byte lanes, or integer lanes of the same width)
+            xs, ys = self._bytes(ops[0], width), self._bytes(ops[1], width)  # type: ignore[arg-type]
+            if all(v is not None for v in (*xs, *ys)):
+                common = any(int(x) & int(y) for x, y in zip(xs, ys, strict=True))  # type: ignore[arg-type]
+                self.m.flags = ("res", int(common), 0)
+            else:
+                self.m.flags = None
             return
         if m in ("vucomiss", "vucomisd", "vcomiss", "vcomisd"):
             a = self.lanes(ops[0], size, 1)[0]  # type: ignore[arg-type]
@@ -253,10 +269,16 @@ class VectorUnit:
             return (None if v is None else _round(v, out), *self.lanes(srcs[0], out, 16 // out)[1:])
         if m.startswith(("vpcmpeq", "vpcmpgt")):
             return self._int_compare(m, srcs, dest)
+        if m in BYTE_OPS:
+            xs, ys = self._bytes(srcs[0], dest.info.bits), self._bytes(srcs[1], dest.info.bits)
+            return tuple(
+                None if x is None or y is None else BYTE_OPS[m](int(x) & 0xFF, int(y) & 0xFF) & 0xFF
+                for x, y in zip(xs, ys, strict=True)
+            )
         if m.startswith("vcmp"):
             pred = srcs[2].value & 15 if isinstance(srcs[2], ImmOp) else None
             return self._merge(self._float_compare(pred, srcs, size, count), srcs[0], size, scalar)
-        if m in ("vandps", "vandpd", "vorps", "vorpd", "vandnps", "vandnpd", "vpand", "vpor"):
+        if m in ("vandps", "vandpd", "vorps", "vorpd", "vandnps", "vandnpd", "vpand", "vpandn", "vpor"):
             return self._logic(m, srcs, size, count)
         if m.startswith("vsqrt"):
             roots = tuple(

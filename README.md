@@ -691,6 +691,29 @@ pour `u8`, `u16`, `u32`, `bool` ; signe pour `i8`, `i16`, `i32`. Chaque extensio
   Ces coûts viennent de la table manuelle (approximations : les données uops.info extraites ne
   couvrent pas encore `div` ni les conversions).
 
+### Instructions de bits et d'octets
+
+Elles s'écrivent comme toute instruction, avec des variables pour opérandes
+(`rorx r, x, 7`, `blsr x, x`, `vpminub m, va, vb`). Toutes ont leurs mesures uops.info sur les
+deux cœurs, et l'interpréteur du simulateur les calcule : une boucle sur les bits à 1
+(`while (x != 0) { blsr x, x ; k += 1 }`) fait autant d'itérations simulées que `x` a de bits.
+
+| famille | instructions | à quoi bon (Golden Cove) |
+|---|---|---|
+| rotations | `rol`, `ror`, `rorx` | hachages ; `rorx` écrit ailleurs et ne touche pas aux drapeaux (p0/p6, 1 c) |
+| décalages BMI2 | `shlx`, `shrx`, `sarx` | décalage par n'importe quel registre (pas seulement `cl`), sans drapeaux : pas de dépendance sur eux |
+| champs de bits BMI1/2 | `andn`, `blsr`, `blsi`, `blsmsk`, `bzhi`, `pdep`, `pext` | `x & (x - 1)` en une instruction ; `pdep` / `pext` : 3 c sur p1 (les deux cœurs) |
+| balayages | `lzcnt`, `bsf`, `bsr`, `bt` | `lzcnt` : log2 ; `bsf` / `bsr` gardent la destination si la source est nulle, donc la lisent (une dépendance de plus que `tzcnt` / `lzcnt`) |
+| octets | `bswap`, `sbb` | ordre des octets (données big-endian), retenue |
+| mémoire | `prefetcht0/1/2`, `prefetchnta`, `pause` | précharger sans rien écrire ; `pause` dans une attente active |
+| vecteurs d'octets | `vpcmpgtb`, `vpaddb`, `vpsubb`, `vpminub`, `vpmaxub`, `vpshufb`, `vpsadbw` | `vpminub` + `vpcmpeqb` : un octet nul ou un intervalle ; `vpshufb` : une table de 16 entrées par voie (p1/p5, 1 c ; 2 uops sur Gracemont) |
+| autres vecteurs | `vpandn`, `vandnps`, `vptest`, `vpcmpeqq`, `vpsll/srl d/q`, `vpsrad`, `vpblendvb`, `vblendvps/pd`, `vsqrtps/pd/ss/sd`, `vroundps/pd`, `vcvtdq2ps`, `vcvttps2dq`, `vinsertf128`, `vinserti128`, `vperm2f128`, `vpermps`, `vpermd` | `vptest` : 6 c de latence jusqu'aux drapeaux (10 sur Gracemont), plus lent qu'un `vpmovmskb` + `test` |
+
+L'interpréteur suit les octets (`vpaddb`, `vpsubb`, `vpminub`, `vpmaxub`, `vpcmpgtb`, `vptest`) ;
+les autres instructions vectorielles laissent leur résultat inconnu, comme avant. `mul` et
+`mulx` (le produit 128 bits) n'y sont pas : ils écrivent `rdx:rax` sans les nommer, et
+l'allocateur ne réserve ces registres que pour la division du langage.
+
 ### Constantes, globales, chaînes, tableaux locaux
 
 `examples/data.cl`. Où vit chaque donnée, et ce que coûte d'y accéder, se lit dans l'assembleur :
@@ -1566,6 +1589,7 @@ src/cpu_lang/
 - [x] Allocation appel par appel ; arguments en copie parallèle ; résultat dans rax / xmm0
 - [x] Plusieurs résultats (`-> (u64, u64)` dans rax:rdx, xmm0:xmm1), reçus en copie parallèle
 - [x] Structs imbriquées par valeur (champs aplatis, disposition C, cycles refusés)
+- [x] Instructions de bits (BMI1/2, rotations, balayages) et d'octets vectoriels, mesurées et interprétées
 - [x] Structs passées et renvoyées par valeur (par adresse, copie seulement si l'appelé écrit, `ret_out`)
 - [x] `std.str` : chaînes (adresse + longueur), hachage, comparaison, analyse, concaténation dans une arène
 - [x] `size_of` / `align_of` ; `std.arena` (allocation par incrément visible du simulateur)
