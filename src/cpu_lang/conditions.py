@@ -219,7 +219,7 @@ class _Hoister:
                 new = self.calls(call, line, out, top=True)
                 assert isinstance(new, s.FnCall)
                 return s.CallStmt(new, line)
-            case s.Match(value, _, line):
+            case s.Match(value, _, line) | s.Goto(value, _, line):
                 return dataclasses.replace(st, value=self.calls(value, line, out))
         return st
 

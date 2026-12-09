@@ -380,6 +380,26 @@ class Label:
 
 
 @dataclass(frozen=True)
+class Goto:
+    """`goto (op) [h_add, h_mul, h_halt]`: an indirect jump through a table of labels of the
+    function (gcc's `goto *table[op]`). An index outside the table goes on after the goto."""
+
+    value: Expr
+    labels: tuple[str, ...]
+    line: int
+    table: str | None = None  # `goto (op) H`: the labels of `labels H = [...]` (parser.py)
+
+
+@dataclass(frozen=True)
+class LabelTable:
+    """`labels H = [a, b, c]`: a list of labels named once, for `goto (op) H` (removed by the parser)."""
+
+    name: str
+    labels: tuple[str, ...]
+    line: int
+
+
+@dataclass(frozen=True)
 class If:
     cond: CondExpr
     then: tuple[Stmt, ...]
@@ -528,6 +548,8 @@ type Stmt = (
     | Continue
     | Assert
     | Match
+    | Goto
+    | LabelTable
 )
 
 

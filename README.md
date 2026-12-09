@@ -815,7 +815,7 @@ var q: ptr<i64> = &p[i].value      // d'un champ ; &p[i] : d'un élément ; &G :
 ### Une VM à bytecode : switch ou code threadé (`examples/vm.cl`)
 
 Un interpréteur lit un opcode, saute à son code, recommence : tout se joue sur la prédiction
-du saut indirect. `examples/vm.cl` écrit la même VM deux fois :
+du saut indirect. `examples/vm.cl` écrit la même VM trois fois :
 
 ```
 @data(ops = COLLATZ, args = COLLATZ_ARG)       // le paramètre pointe sur le programme
@@ -840,16 +840,24 @@ fn run_threaded(ops: ptr<u8>, args: ptr<u32>) -> u64 {
   (`[table de sauts : 12 entrées, 1 saut indirect ; copie du dispatch après le bras 5
   (@threaded) ; Op : 12/12 variantes]`). Une `var` déclarée avant le `match` devient une
   affectation dans les copies.
+- **`goto`** (`run_goto`) : le threading écrit à la main, comme `goto *table[op]` en C.
+  `goto (ops[pc]) [h_set, h_load, …]` saute à une étiquette de la fonction par une table de
+  sauts (toujours une table, même à 2 étiquettes) ; un index hors table continue après le
+  `goto`. `labels HANDLERS = [h_set, h_load, …]` nomme la liste une fois, puis
+  `goto (ops[pc]) HANDLERS` à la fin de chaque gestionnaire. Plus de test de boucle par
+  opcode : seul `h_halt` revient au `while`. Dans une boucle, le simulateur compte une
+  itération par saut de `goto` (un gestionnaire), puisque l'arc de retour n'est plus emprunté.
 - les programmes sont des constantes, avec les noms de l'enum :
   `const COLLATZ: [u8; 9] = [Op.SetR, Op.Load, Op.Even, …]` (une constante entière du fichier
   peut figurer dans une liste de valeurs).
 
 Simulé sur Golden Cove, programme Collatz depuis 27 (la suite des opcodes dépend de la parité) :
 
-| prédicteur | `run_switch` | `run_threaded` |
-|---|---|---|
-| `--predictor gshare` (sauts indirects : BTB seul) | 32,1 c/itér., 1,10 mauvaise prédiction/itér. | 8,6 c/itér., 0,32 |
-| `--predictor tage` (ITTAGE simplifié, défaut) | 4,1 c/itér., 0,10 | 2,9 c/itér., 0,14 |
+| prédicteur | `run_switch` | `run_threaded` | `run_goto` |
+|---|---|---|---|
+| `--predictor gshare` (sauts indirects : BTB seul) | 32,1 c/itér., 1,10 mauvaise prédiction/itér. | 8,6 c/itér., 0,32 | 9,0 c/itér., 0,31 |
+| `--predictor tage` (ITTAGE simplifié, défaut) | 4,1 c/itér., 0,10 | 2,9 c/itér., 0,14 | 2,8 c/itér., 0,12 |
+| instructions exécutées par opcode / dans le code | 13,3 / 51 | 12,3 / 148 | 10,3 / 117 |
 
 Avec un BTB seul, le saut partagé redonne la cible de l'opcode précédent, presque toujours
 fausse. Les sauts recopiés, eux, prédisent chacun le successeur habituel de leur opcode :
@@ -1516,6 +1524,7 @@ src/cpu_lang/
 - [x] Structs imbriquées par valeur (champs aplatis, disposition C, cycles refusés)
 - [x] `std.str` : chaînes (adresse + longueur), hachage, comparaison, analyse, concaténation dans une arène
 - [x] `size_of` / `align_of` ; `std.arena` (allocation par incrément visible du simulateur)
+- [x] `goto (op) [étiquettes]` / `labels H = [...]` : saut indirect calculé (code threadé écrit à la main)
 - [x] VM à bytecode d'exemple ; `@threaded` (dispatch recopié par bras) ; `@data(p = GLOBALE)`
 - [x] Accès chaînés `p[i].next[j].x` (chargements dépendants visibles) et adresses `&x`, `&p[i].f`
 - [x] `enum` (match exhaustif) et unions étiquetées (disposition, variante lue vérifiée par bras)

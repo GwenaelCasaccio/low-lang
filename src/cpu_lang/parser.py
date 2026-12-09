@@ -74,6 +74,63 @@ class _ConstName(str):
     __slots__ = ()
 
 
+def _resolve_label_tables(f: s.Function) -> s.Function:
+    """`labels H = [a, b]` then `goto (op) H`: the list written once, the declaration removed."""
+    from cpu_lang.comptime import map_nodes  # noqa: PLC0415  (comptime imports this module)
+
+    tables: dict[str, tuple[str, ...]] = {}
+    stack: list[object] = [f.body]
+    while stack:
+        node = stack.pop()
+        if isinstance(node, s.LabelTable):
+            if node.name in tables:
+                raise ParseError(f"labels {node.name} : déjà déclaré dans {f.name}", node.line, 1)
+            tables[node.name] = node.labels
+        if isinstance(node, (tuple, list)):
+            stack.extend(node)
+        elif dataclasses.is_dataclass(node) and not isinstance(node, type):
+            stack.extend(getattr(node, fl.name) for fl in dataclasses.fields(node))
+
+    def resolve(g: s.Goto) -> s.Goto:
+        if g.table is None:
+            return g
+        if g.table not in tables:
+            raise ParseError(f"goto ({g.value}) {g.table} : pas de `labels {g.table} = [...]` dans {f.name}", g.line, 1)
+        return dataclasses.replace(g, labels=tables[g.table], table=None)
+
+    def drop(node: Any) -> Any:
+        """node without its `labels` declarations, at any depth."""
+        if isinstance(node, tuple):
+            return tuple(drop(x) for x in node if not isinstance(x, s.LabelTable))
+        if dataclasses.is_dataclass(node) and not isinstance(node, type):
+            changed = {fl.name: drop(getattr(node, fl.name)) for fl in dataclasses.fields(node)}
+            return dataclasses.replace(node, **changed)
+        return node
+
+    if not tables:
+        return f if not any(isinstance(n, s.Goto) and n.table for n in _all_nodes(f.body)) else _fail_tables(f)
+    return dataclasses.replace(f, body=drop(map_nodes(f.body, s.Goto, resolve)))
+
+
+def _all_nodes(node: object) -> list[object]:
+    out: list[object] = []
+    stack = [node]
+    while stack:
+        n = stack.pop()
+        out.append(n)
+        if isinstance(n, (tuple, list)):
+            stack.extend(n)
+        elif dataclasses.is_dataclass(n) and not isinstance(n, type):
+            stack.extend(getattr(n, fl.name) for fl in dataclasses.fields(n))
+    return out
+
+
+def _fail_tables(f: s.Function) -> s.Function:
+    g = next(n for n in _all_nodes(f.body) if isinstance(n, s.Goto) and n.table)
+    assert isinstance(g, s.Goto)
+    raise ParseError(f"goto ({g.value}) {g.table} : pas de `labels {g.table} = [...]` dans {f.name}", g.line, 1)
+
+
 def _resolve_const_names(module: s.Module) -> None:
     known: dict[str, int] = {}
     for _ in range(len(module.globals) + 1):  # a const may name another one, declared later
@@ -126,6 +183,7 @@ class _ToSyntax(Transformer[Token, s.Module]):
             else:
                 module.target, module.uarch = item
         _resolve_const_names(module)
+        module.functions = [_resolve_label_tables(f) for f in module.functions]
         return module
 
     def test_decl(self, meta: Meta, ch: list[Any]) -> s.Test:
@@ -238,6 +296,18 @@ class _ToSyntax(Transformer[Token, s.Module]):
         if len(defaults) > 1 or (defaults and arms[-1].values):
             raise ParseError("match : un seul `else =>`, en dernier", meta.line, meta.column)
         return s.Match(value, tuple(arms), meta.line)
+
+    def goto_named(self, meta: Meta, ch: list[Any]) -> s.Goto:
+        value, table = ch
+        return s.Goto(value, (), meta.line, str(table))
+
+    def labels_decl(self, meta: Meta, ch: list[Token]) -> s.LabelTable:
+        name, *labels = ch
+        return s.LabelTable(str(name), tuple(str(n) for n in labels), meta.line)
+
+    def goto_stmt(self, meta: Meta, ch: list[Any]) -> s.Goto:
+        value, *labels = ch
+        return s.Goto(value, tuple(str(n) for n in labels), meta.line)
 
     def match_arm(self, meta: Meta, ch: list[Any]) -> s.Arm:
         *values, body = ch

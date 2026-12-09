@@ -455,7 +455,7 @@ def named_registers(f: s.Function, variables: set[str]) -> set[str]:
             case s.CallStmt(call):
                 for n in _names(call):
                     add(n)
-            case s.Return(value) | s.Match(value=value):
+            case s.Return(value) | s.Match(value=value) | s.Goto(value=value):
                 for n in _names(value):
                     add(n)
     return found
@@ -1102,7 +1102,7 @@ def live_ranges(f: s.Function, noreturn: frozenset[str] = frozenset()) -> LiveRa
         for st in stmts:
             positions[id(st)] = pos
             match st:
-                case s.Label():
+                case s.Label() | s.Goto():
                     return False
                 case s.Instr(mnemonic=m) if m == "jmp" or m.startswith("j"):
                     return False
@@ -1233,6 +1233,8 @@ def usage(f: s.Function) -> dict[str, float]:
                     count(cond_names(c), w)
                     visit(then, depth)
                     visit(orelse, depth)
+                case s.Goto(value=value):
+                    count(_names(value), w)
                 case s.Match(value=value, arms=arms):
                     count(_names(value), w)
                     for a in arms:
@@ -2973,7 +2975,15 @@ MIN_TABLE = 4  # fewer values: compares
 
 
 def lower_match_dispatch(
-    fn: _Fn, stmt: s.Match, labels: list[str], end: str, table_label: str, *, copy: int | None = None
+    fn: _Fn,
+    stmt: s.Match,
+    labels: list[str],
+    end: str,
+    table_label: str,
+    *,
+    copy: int | None = None,
+    what: str = "match",
+    dispatch: bool = False,
 ) -> list[IrInstr]:
     """The jump to the arm of `match (v)`.
 
@@ -2981,7 +2991,7 @@ def lower_match_dispatch(
     gcc builds it, `idx = v - lo ; cmp idx, span - 1 ; ja else ; lea t, [rip + table] ;
     movsxd r, dword [t + idx*4] ; add t, r ; jmp t` (one indirect jump: predicted by target).
     Otherwise `cmp v, k ; je arm` for each value, then `jmp else` (conditional jumps)."""
-    low = _lowerer(fn, stmt.line, f"match ({stmt.value})")
+    low = _lowerer(fn, stmt.line, f"{what} ({stmt.value})")
     cases: dict[int, int] = {}  # value -> arm
     for j, arm in enumerate(stmt.arms):
         for case in arm.values:
@@ -3036,8 +3046,8 @@ def lower_match_dispatch(
         values = sorted(cases)
         lo, hi = (values[0], values[-1]) if values else (0, -1)
         span = hi - lo + 1
-        if len(values) >= MIN_TABLE and span <= 2 * len(values) and span <= MAX_TABLE:
-            low.origin = f"match ({stmt.value})  [table de sauts : {span} entrées, 1 saut indirect{note}]"
+        if what == "goto" or (len(values) >= MIN_TABLE and span <= 2 * len(values) and span <= MAX_TABLE):
+            low.origin = f"{what} ({stmt.value})  [table de sauts : {span} entrées, 1 saut indirect{note}]"
             idx = v
             if lo:
                 idx = temp()
@@ -3051,7 +3061,9 @@ def lower_match_dispatch(
             low.emit("add", base, offset)
             targets = tuple(labels[cases[k]] if k in cases else default for k in range(lo, hi + 1))
             table = JumpTable(table_label, targets, idx.info.canonical)
-            ir = IrInstr("jmp", (base,), stmt.line, "jmp <table du match>", origin=low.origin, table=table)
+            ir = IrInstr(
+                "jmp", (base,), stmt.line, f"jmp <table du {what}>", origin=low.origin, table=table, dispatch=dispatch
+            )
             fn.track(ir)
             low.out.append(ir)
             fn.tables.append(table)

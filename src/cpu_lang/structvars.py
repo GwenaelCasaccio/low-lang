@@ -62,7 +62,7 @@ def _function(f: s.Function, structs: set[str], errors: list[Error]) -> s.Functi
 
 _STMTS = (
     s.VarDecl, s.Instr, s.Assign, s.Label, s.Loop, s.If, s.ComptimeFor, s.ComptimeLet, s.Reduction,
-    s.ForEach, s.CallStmt, s.Return, s.While, s.For, s.Break, s.Continue, s.Assert, s.Match,
+    s.ForEach, s.CallStmt, s.Return, s.While, s.For, s.Break, s.Continue, s.Assert, s.Match, s.Goto,
 )  # fmt: skip
 
 

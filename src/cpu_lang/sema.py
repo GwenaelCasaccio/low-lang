@@ -465,7 +465,7 @@ def _focus(fn: _Fn, stmt: s.Stmt) -> None:
                     fn.owner[c] = result
         case s.If(cond=c) | s.Loop(cond=c):
             fn.focus(exprs.cond_names(c))
-        case s.Match(value=value):
+        case s.Match(value=value) | s.Goto(value=value):
             fn.focus(exprs.names_of(value))
 
 
@@ -499,6 +499,8 @@ def _lower_block(fn: _Fn, stmts: tuple[s.Stmt, ...]) -> list[IrNode]:
             case s.Instr():
                 if (ir := _lower_instr(fn, stmt)) is not None:
                     out.append(ir)
+            case s.Goto():
+                out.extend(_lower_goto(fn, stmt))
             case s.Label(name, line):
                 if name in fn.labels:
                     fn.error(line, f"label '{name}' déjà défini")
@@ -654,6 +656,25 @@ def _lower_match(fn: _Fn, stmt: s.Match) -> list[IrNode]:
         if not final and not (isinstance(last, IrInstr) and last.mnemonic in {"jmp", "ret"}):
             out.append(IrInstr("jmp", (LabelOp(end),), arm.line, "jmp <fin du match>"))
     out.append(IrLabel(end))
+    return out
+
+
+def _lower_goto(fn: _Fn, stmt: s.Goto) -> list[IrNode]:
+    """goto (op) [a, b, c]: the jump table of a match whose arms are labels of the function;
+    an index outside goes on after the goto. In a loop, each such jump starts an iteration
+    for the simulator (one opcode handler per iteration, the jumps never reach the back-edge)."""
+    k = fn.if_count
+    fn.if_count += 1
+    base = f".L{fn.name}_goto{k}"
+    after = f"{base}_end"
+    fn.jumps += [(n, stmt.line) for n in stmt.labels]
+    arms = tuple(s.Arm((s.Imm(j),), (), stmt.line) for j in range(len(stmt.labels)))
+    match = s.Match(stmt.value, arms, stmt.line)
+    labels = [fn.label(n) for n in stmt.labels]
+    out: list[IrNode] = list(
+        exprs.lower_match_dispatch(fn, match, labels, after, f"{base}_table", what="goto", dispatch=bool(fn.loop_stack))
+    )
+    out.append(IrLabel(after))
     return out
 
 

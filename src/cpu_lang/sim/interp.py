@@ -656,6 +656,12 @@ def execute(
             out.branches.append((it, pc, True))
             out.targets[len(out.branches) - 1] = instr.table.targets.index(target)
             nxt = labels.get(target)
+            if instr.dispatch and nxt is not None and nxt < code.loop_size:  # goto: the next handler
+                end_iteration()
+                it += 1
+                if it >= max_iterations:
+                    out.truncated = True
+                    break
         elif m == "jmp":
             nxt = labels.get(_label(instr))
         elif m == "call":

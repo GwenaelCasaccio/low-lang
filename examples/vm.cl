@@ -164,9 +164,77 @@ fn run_threaded(ops: ptr<u8>, args: ptr<u32>) -> u64 {
     return acc + r
 }
 
+// le même, threadé à la main : chaque gestionnaire saute au suivant par `goto` (le `goto *` de
+// gcc) ; l'ordre de la liste suit celui de l'enum Op
+@data(ops = COLLATZ, args = COLLATZ_ARG)
+fn run_goto(ops: ptr<u8>, args: ptr<u32>) -> u64 {
+    var pc: u64 = 0
+    var acc: u64 = 0
+    var r: u64 = 0
+    var going: u64 = 1
+    labels HANDLERS = [h_setr, h_load, h_addr, h_decr, h_jnz, h_even, h_mul3, h_half, h_incr, h_notone, h_jmp, h_halt]
+    while (going != 0) {
+        goto (ops[pc]) HANDLERS
+    h_setr:
+        r = args[pc]
+        pc += 1
+        goto (ops[pc]) HANDLERS
+    h_load:
+        acc = args[pc]
+        pc += 1
+        goto (ops[pc]) HANDLERS
+    h_addr:
+        acc += r
+        pc += 1
+        goto (ops[pc]) HANDLERS
+    h_decr:
+        r -= 1
+        pc += 1
+        goto (ops[pc]) HANDLERS
+    h_jnz:
+        pc += 1
+        if (r != 0) {
+            pc = args[pc - 1]
+        }
+        goto (ops[pc]) HANDLERS
+    h_even:
+        pc += 1
+        if ((acc & 1) == 0) {
+            pc = args[pc - 1]
+        }
+        goto (ops[pc]) HANDLERS
+    h_mul3:
+        acc = acc * 3 + 1
+        pc += 1
+        goto (ops[pc]) HANDLERS
+    h_half:
+        acc = acc >> 1
+        pc += 1
+        goto (ops[pc]) HANDLERS
+    h_incr:
+        r += 1
+        pc += 1
+        goto (ops[pc]) HANDLERS
+    h_notone:
+        pc += 1
+        if (acc != 1) {
+            pc = args[pc - 1]
+        }
+        goto (ops[pc]) HANDLERS
+    h_jmp:
+        pc = args[pc]
+        goto (ops[pc]) HANDLERS
+    h_halt:
+        going = 0
+    }
+    return acc + r
+}
+
 test "la VM calcule" {
     assert(run_switch(SUM, SUM_ARG) == 500500)
     assert(run_threaded(SUM, SUM_ARG) == 500500)
     assert(run_switch(COLLATZ, COLLATZ_ARG) == 112)
     assert(run_threaded(COLLATZ, COLLATZ_ARG) == 112)
+    assert(run_goto(SUM, SUM_ARG) == 500500)
+    assert(run_goto(COLLATZ, COLLATZ_ARG) == 112)
 }

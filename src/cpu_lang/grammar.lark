@@ -81,6 +81,8 @@ block: "{" _NL stmt* "}"
      | loop
      | if_stmt
      | match_stmt
+     | goto_stmt
+     | "labels" NAME "=" "[" NAME ("," NAME)* "]" _NL -> labels_decl  // labels H = [a, b]: goto (op) H
      | call_stmt
      | return_stmt
      | while_stmt
@@ -175,6 +177,10 @@ red_opt: NAME "=" (INT | NAME)
 for_each: expect* "for" NAME "in" operand ".." operand ("," red_opt)* block _NL
 // cycles_per_iter <= 2 | bottleneck == ports | gracemont: cycles_per_iter <= 3 (one core only)
 expect: "@expect" "(" [NAME ":"] NAME CMPOP (NUMBER | NAME) ")" _NL
+
+// goto (op) [h_add, h_mul]: an indirect jump to a label of the function, chosen by op
+goto_stmt: "goto" "(" expr ")" "[" NAME ("," NAME)* "]" _NL
+         | "goto" "(" expr ")" NAME _NL -> goto_named
 
 // match (op) { 0 => { ... } 1, 2 => { ... } else => { ... } }: a jump table when the values are dense
 match_stmt: "match" "(" expr ")" "{" _NL match_arm+ "}" _NL
