@@ -151,8 +151,10 @@ GOLDEN_COVE = Uarch(
         # throughput), so that a second division waits for the first one.
         "div:32": Cost(ports("0"), 12, _DIV, slots=4, busy=6),
         "div:64": Cost(ports("0"), 15, _DIV, slots=4, busy=10),
-        "idiv:32": Cost(ports("0"), 13, _DIV, slots=4, busy=6),
-        "idiv:64": Cost(ports("0"), 18, _DIV, slots=4, busy=10),
+        # idiv measured on an i7-1260P (bench --method tsc, dividend < 2^17): 12 and 14 cycles of
+        # latency, not 13 and 18 (div and the throughputs: as in the table, within 1 %)
+        "idiv:32": Cost(ports("0"), 12, _DIV, slots=4, busy=6),
+        "idiv:64": Cost(ports("0"), 14, _DIV, slots=4, busy=10),
         "cqo": Cost(ports("06"), 1),
         "cdq": Cost(ports("06"), 1),
         "vdivss": Cost(ports("0"), 11, _DIV, slots=1, busy=4),

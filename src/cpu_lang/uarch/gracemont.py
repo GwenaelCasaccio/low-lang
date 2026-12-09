@@ -35,6 +35,7 @@ ALU = (0, 1, 2, 3)
 JUMP = (4, 5)
 VECTOR = (12, 13, 14)
 _DIV = "diviseur non pipeliné: occupe son port plusieurs cycles (table manuelle, approximation)"
+_DIV_MEASURED = "diviseur non pipeliné: occupe son port plusieurs cycles (mesuré, petits opérandes)"
 
 GRACEMONT = Uarch(
     key="gracemont",
@@ -87,12 +88,14 @@ GRACEMONT = Uarch(
         "jmp": Cost((frozenset(JUMP),), 1),
         "vmovss:mv": Cost((), 0, "store pur"),
         "vmovsd:mv": Cost((), 0, "store pur"),
-        # division and conversions (approximations, Agner Fog): the divider is not pipelined,
-        # its uop holds the port `busy` cycles
-        "div:32": Cost((frozenset({ALU[0]}),), 12, _DIV, slots=3, busy=8),
-        "div:64": Cost((frozenset({ALU[0]}),), 15, _DIV, slots=3, busy=12),
-        "idiv:32": Cost((frozenset({ALU[0]}),), 13, _DIV, slots=3, busy=8),
-        "idiv:64": Cost((frozenset({ALU[0]}),), 18, _DIV, slots=3, busy=12),
+        # division: the divider is not pipelined, its uop holds the port `busy` cycles. Measured
+        # on an i7-1260P (bench --method tsc, dividend < 2^17, divisor 1 or 3): 32 and 64 bits
+        # cost the same, 16 cycles of latency (15 signed) and one division every 9 cycles
+        # (Agner Fog's 12 / 15 / 18 overestimated the throughput bound by a third)
+        "div:32": Cost((frozenset({ALU[0]}),), 16, _DIV_MEASURED, slots=3, busy=9),
+        "div:64": Cost((frozenset({ALU[0]}),), 16, _DIV_MEASURED, slots=3, busy=9),
+        "idiv:32": Cost((frozenset({ALU[0]}),), 15, _DIV_MEASURED, slots=3, busy=9),
+        "idiv:64": Cost((frozenset({ALU[0]}),), 15, _DIV_MEASURED, slots=3, busy=9),
         "cqo": Cost((frozenset(ALU),), 1),
         "cdq": Cost((frozenset(ALU),), 1),
         **{d: Cost((frozenset({VECTOR[0]}),), 12, _DIV, slots=1, busy=5) for d in ("vdivss", "vdivps:128")},

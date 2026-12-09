@@ -110,6 +110,35 @@ def test_an_imul_chain_costs_its_latency(core: str, latency: float) -> None:
     assert abs(r.report.cycles_per_iter - latency) / latency < 0.02
 
 
+DIVS = r"""
+// le diviseur n'est pas pipeliné : une division indépendante par itération mesure son occupation
+@data(n = 100000, d = 3)
+fn divs(n: u64, d: u64) -> u64 {
+    var acc: u64 = 1
+    var i: u64 = 0
+    while (i < n) {
+        var k: u64 = i % d
+        acc = acc + k
+        i += 1
+    }
+    return acc
+}
+"""
+
+
+@needs_cc
+@alder_lake
+@pytest.mark.parametrize(("core", "busy"), [("golden_cove", 10.0), ("gracemont", 9.0)])
+def test_the_divider_is_busy_as_measured(core: str, busy: float) -> None:
+    """Gracemont: 9 cycles per div r64 (the former table, from Agner Fog, said 12)."""
+    program = compile_ok(DIVS)
+    fn = program.function("divs")
+    assert fn is not None
+    r = bench.measure_whole(program, fn, UARCHS[core], reps=5, trials=9)
+    assert abs(r.cycles_per_iter - busy) / busy < 0.08, r.cycles_per_iter
+    assert r.report.cycles_per_iter == pytest.approx(busy)
+
+
 def test_a_busy_sibling_is_seen() -> None:
     before = {3: (100, 1000)}
     assert bench._busy(before, {3: (190, 1100)}) == pytest.approx(0.9)  # 90 busy jiffies out of 100

@@ -698,8 +698,21 @@ pour `u8`, `u16`, `u32`, `bool` ; signe pour `i8`, `i16`, `i32`. Chaque extensio
   10 pour `div r64`, 4 pour `vdivss`, 5 pour `vdivps ymm`). `scale_div` divise chaque élément :
   4 c/itér. ; `scale_mul` multiplie par l'inverse calculé une fois : 1 c/itér. `digits`
   divise par 10 en boucle : 15 c/itér., la latence de `div r64` (chaîne portée par la boucle).
-  Ces coûts viennent de la table manuelle (approximations : les données uops.info extraites ne
-  couvrent pas encore `div` ni les conversions).
+  Ces coûts viennent de la table manuelle (les données uops.info extraites ne couvrent pas
+  `div` ni les conversions), **vérifiée sur la machine** pour les divisions entières
+  (`bench --method tsc`, petit dividende) :
+
+  | cycles (latence / occupation) | Golden Cove | Gracemont |
+  |---|---|---|
+  | `div r32` / `div r64` | 12 / 6 · 15 / 10 | 16 / 9 · 16 / 9 |
+  | `idiv r32` / `idiv r64` | 12 / 6 · 14 / 10 | 15 / 9 · 15 / 9 |
+
+  Les chiffres d'Agner Fog repris au départ étaient justes sur Golden Cove sauf pour `idiv`
+  (13 et 18), et faux sur Gracemont, où 32 et 64 bits coûtent pareil : une boucle de `i % 3`
+  y était simulée à 12 cycles par itération, mesurée à 9,0. Les 16 cas (débit, latence,
+  signé ou non, 32 ou 64 bits, deux cœurs) sont maintenant à moins de 3 %. La latence
+  réelle dépend des opérandes (un grand dividende coûte plus) : la table vaut pour des
+  valeurs courantes.
 
 ### Instructions de bits et d'octets
 
