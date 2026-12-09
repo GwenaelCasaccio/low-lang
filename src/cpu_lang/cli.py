@@ -182,6 +182,7 @@ def fuzz(
             refused += 1
         style = "yellow" if pressure else "bold red"
         console.print(Text(f"graine {k} : ", style=style) + Text("; ".join([*case.failures, *case.errors][:3])))
+        console.print(Text(f"  reproduire : cpu-lang fuzz --seed {k} --count 1 --keep fuzz-cas", style="dim"))
         if keep is not None:
             keep.mkdir(parents=True, exist_ok=True)
             (keep / f"fuzz{k}.cl").write_text(case.source)

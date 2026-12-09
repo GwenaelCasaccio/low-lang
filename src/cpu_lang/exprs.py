@@ -3314,6 +3314,22 @@ def _cond_with_registers(fn: _Fn, c: s.Cond) -> tuple[list[IrInstr], s.Cond, lis
     """A constant that cmp cannot take (wider than imm32, or both sides constant): loaded
     into a temporary with mov (movabs for 64 bits), the rest as usual."""
     low = _lowerer(fn, c.line, str(c))
+    lhs_type = None if _trivial(c.lhs) or isinstance(c.lhs, s.Imm) else low.source_type(c.lhs)
+    if isinstance(c.rhs, s.Imm) and lhs_type is not None and lhs_type.cls is RegClass.GPR and lhs_type.width == 64:
+        # `(p7 >> p6) * x < (1 << 40)`: the expression first, then the constant: the temporaries
+        # of the expression are free again when the constant takes its register
+        first = lower_cond_sides(fn, dataclasses.replace(c, rhs=s.Imm(0)))
+        if first is None:
+            return None
+        tmp = fn.temp(RegClass.GPR, 64)
+        if tmp is None:
+            fn.error(c.line, f"({c}): plus de registre libre pour la constante {c.rhs.value}")
+            for t in first[2]:
+                fn.release(t)
+            return None
+        fn.types[tmp] = TYPES["u64"]
+        load = IrInstr("mov", (RegOp(tmp), ImmOp(c.rhs.value)), c.line, f"mov {tmp}, {c.rhs.value}")
+        return [*first[0], load], dataclasses.replace(first[1], rhs=s.Name(tmp)), [*first[2], tmp]
     instrs: list[IrInstr] = []
     temps: list[str] = []
     sides: list[s.Expr] = []

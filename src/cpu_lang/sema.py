@@ -1224,11 +1224,15 @@ def analyze(module: s.Module, *, avx512: bool = False) -> tuple[Program, list[Di
     for f in order:
         first_diag = len(diags)
         ir = lower_function(f, 1)
-        if any(SHORTAGE in d.message for d in diags[first_diag:]):
+        held = max(2, exprs.temp_need(f))
+        while any(SHORTAGE in d.message for d in diags[first_diag:]) and held <= exprs.MAX_HELD:
             # computations ran out of temporaries: again, with as many registers kept free
-            # as the expressions need (more spills, but it compiles; rare, by design)
+            # as the expressions need (more spills, but it compiles; rare, by design). The
+            # estimate goes by the shape of the expressions; a spilled variable can need one
+            # more (a shift count, the target of *=): then one more register, up to MAX_HELD
             del diags[first_diag:]
-            ir = lower_function(f, max(2, exprs.temp_need(f)))
+            ir = lower_function(f, held)
+            held += 1
         writes[f.name] = calls.written_by(ir, written)
         lowered[f.name] = ir
         if f.source is not None:  # imported: its lines are those of its own file
