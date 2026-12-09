@@ -506,6 +506,9 @@ class _ToSyntax(Transformer[Token, s.Module]):
     def ref(self, meta: Meta, ch: list[Any]) -> s.Ref:
         return s.Ref(ch[0])
 
+    def ptr_type(self, meta: Meta, ch: list[Token]) -> s.Name:
+        return s.Name(str(ch[0]))  # only meaningful for size_of / align_of (exprs.fold_sizes)
+
     def ptr_cast(self, meta: Meta, ch: list[Any]) -> s.Convert:
         head, arg = ch
         return s.Convert(str(head)[:-1], arg)  # `ptr<f32>(` -> ptr<f32>

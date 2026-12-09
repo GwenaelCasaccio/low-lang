@@ -95,6 +95,8 @@ def _value(expr: str, decls: str = "") -> int:
     [
         ("size_of(u8)", 1),
         ("size_of(ptr)", 8),
+        ("size_of(ptr<f32>)", 8),
+        ("align_of(ptr<S>)", 8),
         ("size_of(f32x8)", 32),
         ("align_of(f64x4)", 32),
         ("size_of(S)", 16),

@@ -1112,7 +1112,7 @@ coût par élément, pour le P-core et pour l'E-core**, vérifiés par
   vecteur de 32 o à cheval sur deux lignes. `free(ptr<u8>(a))` la rend. Testé sur la machine
   (alignement, n de 1 à 729 éléments écrits puis relus).
 - **`size_of(T)`, `align_of(T)`** : constantes, comme C dispose le type (une struct, une
-  union, `u32`, `f32x8`, `ptr`) : `size_of(Node)` devient `16` dans l'instruction.
+  union, `u32`, `f32x8`, `ptr`, `ptr<Node>`) : `size_of(Node)` devient `16` dans l'instruction.
 - **Arène** (`std.arena`) : un seul `aligned_alloc`, puis
   `ptr<Node>(arena_alloc(&ar, size_of(Node), align_of(Node)))` arrondit, compare et additionne.
   Le chemin rapide fait une douzaine d'instructions, sans appel, que le simulateur suit, là où
