@@ -3,6 +3,8 @@ name = "cpu-lang"
 version = "0.1.0"
 description = "Un langage bas niveau x86-64 qui rend la microarchitecture visible et simulable"
 readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
 authors = [
     { name = "Gwenael Casaccio", email = "gwenael.casaccio@gmail.com" }
 ]

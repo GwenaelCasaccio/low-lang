@@ -1763,3 +1763,7 @@ src/cpu_lang/
 - [x] Spill visible quand les registres manquent (zone rouge, transfert store→load)
 - [x] Spill avec cadre de pile (fonctions qui appellent), choix des variables à évincer selon l'usage
 - [x] Registres callee-saved (push/pop visibles) avant la pile pour les variables utilisées en boucle
+
+## Licence
+
+MIT : voir [LICENSE](LICENSE).
