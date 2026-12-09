@@ -111,7 +111,11 @@ fn g(x: f64, y: f64) -> u64 {
 }"""
     f, g = compile_ok(src).functions
     texts = [codegen.instr_text(i) for fn in (f, g) for i in fn.body if isinstance(i, IrInstr)]
-    assert "vucomiss xmm0, xmm1" in texts and "vucomisd xmm0, xmm1" in texts
+    # x < y is tested as y > x: ja / jbe are false / taken on NaN, as C wants
+    i = texts.index("vucomiss xmm1, xmm0")
+    assert texts[i + 1] == "jbe .Lf_endif0"
+    j = texts.index("vucomisd xmm0, xmm1")  # x == y: equal means ZF = 1 and PF = 0
+    assert texts[j + 1 : j + 3] == ["jne .Lg_endif0", "jp .Lg_endif0"]
     assert not any(t.startswith("cmp xmm") for t in texts)
 
 
@@ -127,3 +131,84 @@ def test_a_float_result_is_defined_after_the_call() -> None:
     )
     _, diags = compile_source(src)
     assert not [d for d in diags if "lu avant" in d.message]
+
+
+EXPRESSIONS = """import std.reduce
+global T: [u64; 4] = [1, 2, 3, 4]
+global F: [f32; 3] = [1.5, 2.5, 3.0]
+
+fn double(x: u64) -> u64 {
+    return x + x
+}
+
+test "assert sur des expressions" {
+    var n: u64 = 4
+    assert(sum_u64(T, 4) == 10)
+    assert(double(n) == n + 4)
+    assert(T[3] == 4)
+    assert(sum_f32(F, 3) == 7.0)
+    assert(F[1] > 2.0)
+    var ok: u64 = n < 5
+    assert(ok)
+    assert(double(n) < 8)
+}
+"""
+
+
+@needs_cc
+def test_assert_on_expressions(tmp_path: Path) -> None:
+    path = tmp_path / "e.cl"
+    path.write_text(EXPRESSIONS)
+    outcomes, diags, _ = testing.run(path)
+    assert not [d for d in diags if d.level is Level.ERROR], diags
+    (o,) = outcomes
+    assert not o.ok and o.detail == "ligne 18 : assert(double(n) < 8)"  # the last one is false: 8 < 8
+
+
+NAN = """fn cmp(x: f64, y: f64) -> u64 {
+    var r: u64 = 0
+    if (x < y) {
+        r += 1
+    }
+    if (x <= y) {
+        r += 2
+    }
+    if (x > y) {
+        r += 4
+    }
+    if (x >= y) {
+        r += 8
+    }
+    if (x == y) {
+        r += 16
+    }
+    if (x != y) {
+        r += 32
+    }
+    return r
+}
+
+test "ordonnés" {
+    assert(cmp(1.0, 2.0) == 35)
+    assert(cmp(2.0, 1.0) == 44)
+    assert(cmp(1.0, 1.0) == 26)
+}
+
+test "NaN : tout est faux sauf !=" {
+    var z: f64 = 0.0
+    var nan: f64 = z / z
+    var one: f64 = 1.0
+    assert(cmp(nan, one) == 32)
+    assert(cmp(one, nan) == 32)
+    assert(cmp(nan, nan) == 32)
+}
+"""
+
+
+@needs_cc
+def test_float_comparisons_follow_c_on_nan(tmp_path: Path) -> None:
+    path = tmp_path / "nan.cl"
+    path.write_text(NAN)
+    outcomes, diags, _ = testing.run(path)
+    assert not [d for d in diags if d.level is Level.ERROR], diags
+    assert [o.ok for o in outcomes] == [True, True], outcomes

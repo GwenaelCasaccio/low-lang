@@ -286,3 +286,21 @@ def test_nothing_needs_to_survive_a_call_that_does_not_return() -> None:
 def test_noreturn_errors(src: str, message: str) -> None:
     _, diags = compile_source(src)
     assert any(message in d.message for d in diags if d.level is Level.ERROR), diags
+
+
+def test_a_call_result_may_take_rax_after_an_early_return() -> None:
+    """`return 8` shows rax as the result; a later `var c = double(n)` in rax is no conflict
+    (regression: the return hint put c in rax, sema reported a shared register)."""
+    src = """fn double(x: u64) -> u64 {
+    return x + x
+}
+fn t(a: u64) -> u64 {
+    var n: u64 = 4
+    if (a == 3) {
+        return 8
+    }
+    var c: u64 = double(n)
+    return c
+}"""
+    t = compile_ok(src).function("t")
+    assert t is not None and t.allocated["c"] == "rax"

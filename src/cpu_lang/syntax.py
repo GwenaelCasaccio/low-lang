@@ -418,9 +418,10 @@ class Return:
 
 @dataclass(frozen=True)
 class Assert:
-    """`assert(s == 10)` in a `test` block: the test fails (at this line) if the condition is false."""
+    """`assert(s == 10)`, `assert(sum_u64(t, 4) == 10)` in a `test` block: the test fails (at
+    this line) if the comparison is false (`assert(ok)`: if ok is 0)."""
 
-    cond: CondExpr
+    value: Expr
     line: int
 
 

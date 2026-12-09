@@ -69,7 +69,7 @@ block: "{" _NL stmt* "}"
      | return_stmt
      | while_stmt
      | cfor_stmt
-     | "assert" "(" bcond ")" _NL -> assert_stmt
+     | "assert" "(" value ")" _NL -> assert_stmt   // assert(sum(a, n) == 10), assert(ok)
      | "break" _NL -> break_stmt
      | "continue" _NL -> continue_stmt
 
@@ -122,11 +122,12 @@ MULOP: "*" | "/" | "%"
      | mem
      | index
      | NAME "(" [expr ("," expr)*] ")" -> call    // hsum(v), max(a, b), f(a, n): a function of the program
-     | NAME "<" NAME ">" "(" expr ")" -> ptr_cast   // ptr<f32>(p): the same address, other elements
+     | PTR_CAST expr ")"            -> ptr_cast   // ptr<f32>(p): the same address, other elements
      | "(" expr ")"
 // a[i + 8]: element i + 8 of a typed pointer (name and "[" without space, else a memory operand)
 index: INDEX_OPEN expr "]" ["." NAME]   // p[i].x: a field of a struct element
 INDEX_OPEN.1: /[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z0-9_]+)*\[/
+PTR_CAST.2: /ptr<[A-Za-z0-9_]+>\(/  // one token: `n < 5` stays a comparison
 SHIFTOP.2: "<<" | ">>"  // before CMPOP: `k >> 7` is not `k > > 7`
 label: NAME ":" _NL
 

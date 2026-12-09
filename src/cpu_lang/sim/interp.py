@@ -219,6 +219,8 @@ class _Machine:
             self._stack_store(instr, dest)
             return
         if not isinstance(dest, RegOp) or dest.info.cls is not RegClass.GPR:
+            if sem.writes_flags:
+                self.flags = None  # vucomiss: the flags of a float comparison are not followed
             return  # vector results and stores do not feed addresses
         regs = [o for o in ops if isinstance(o, RegOp)]
         if sem.zero_idiom and len(regs) == len(ops) == 2 and regs[0].info.canonical == regs[1].info.canonical:

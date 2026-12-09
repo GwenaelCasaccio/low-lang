@@ -35,22 +35,90 @@ class Outcome:
     detail: str = ""  # failing assert (line and condition), or the signal
 
 
-def _lower(stmt: s.Stmt) -> s.Stmt:
-    if isinstance(stmt, s.Assert):
-        return s.If(s.Not(stmt.cond), (s.Return(s.Imm(stmt.line), stmt.line),), (), None, stmt.line)
-    changes = {
-        f.name: tuple(_lower(x) for x in v)
-        for f in dataclasses.fields(stmt)
-        if isinstance(v := getattr(stmt, f.name), tuple) and v and all(hasattr(x, "line") for x in v)
-    }
-    node: Any = stmt  # any statement with nested blocks (if, while, for...)
-    return dataclasses.replace(node, **changes) if changes else stmt
+class _Kinds:
+    """The type of an expression of a test, as far as its names tell: variables of the test,
+    globals, results of functions, elements of pointers and arrays."""
+
+    def __init__(self, module: s.Module, body: tuple[s.Stmt, ...]) -> None:
+        self.vars: dict[str, str] = {g.name: g.kind for g in module.globals}
+        self.arrays = {g.name for g in module.globals if g.count is not None}
+        self.rets = {f.name: f.ret for f in (*module.functions, *module.externs) if f.ret}
+        stack: list[object] = [body]
+        while stack:
+            node = stack.pop()
+            if isinstance(node, s.VarDecl):
+                self.vars[node.name] = node.kind
+            if isinstance(node, (tuple, list)):
+                stack.extend(node)
+            elif dataclasses.is_dataclass(node) and not isinstance(node, type):
+                stack.extend(getattr(node, f.name) for f in dataclasses.fields(node))
+
+    def of(self, e: s.Expr) -> str | None:
+        match e:
+            case s.Name(n):
+                kind = self.vars.get(n)
+                return None if n in self.arrays else kind
+            case s.FnCall(fn):
+                return self.rets.get(fn)
+            case s.Index(base, _, None):
+                kind = self.vars.get(base, "")
+                return kind[4:-1] if kind.startswith("ptr<") else kind if base in self.arrays else None
+            case s.Convert(kind, _):
+                return kind
+            case s.FloatLit():
+                return "f64"
+            case s.BinOp(op, lhs, rhs) if op not in s.COMPARISONS:
+                return self.of(lhs) or self.of(rhs)
+        return None
+
+
+def _assert(stmt: s.Assert, kinds: _Kinds) -> list[s.Stmt]:
+    """`assert(a op b)` -> `if (!(a op b)) { return line }`; a side that is not a variable or a
+    constant (a call, an expression) is computed first into `__assert_<line>_<k>`."""
+    v, line = stmt.value, stmt.line
+    if isinstance(v, s.BinOp) and v.op in s.COMPARISONS:
+        sides, op = [v.lhs, v.rhs], v.op
+    else:
+        sides, op = [v, s.Imm(0)], "!="
+    literal = (s.Imm, s.FloatLit)  # takes the type of the other side: F[1] > 2.0 is an f32 comparison
+    known = [kd for side in sides if not isinstance(side, literal) and (kd := kinds.of(side))]
+    kind = known[0] if known else kinds.of(sides[0]) or kinds.of(sides[1]) or "u64"
+    floating = kind in ("f32", "f64")
+    out: list[s.Stmt] = []
+    for k, side in enumerate(sides):
+        simple = isinstance(side, s.Name) and side.ident not in kinds.arrays
+        if simple or (isinstance(side, s.Imm) and not floating):
+            continue
+        name = f"__assert_{line}_{k}"
+        own = None if isinstance(side, literal) else kinds.of(side)
+        out.append(s.VarDecl(name, own or kind, line, init=side))
+        sides[k] = s.Name(name)
+    cond = s.Cond(sides[0], op, sides[1], line)  # type: ignore[arg-type]
+    out.append(s.If(s.Not(cond), (s.Return(s.Imm(line), line),), (), None, line))
+    return out
+
+
+def _lower(stmts: tuple[s.Stmt, ...], kinds: _Kinds) -> tuple[s.Stmt, ...]:
+    out: list[s.Stmt] = []
+    for stmt in stmts:
+        if isinstance(stmt, s.Assert):
+            out += _assert(stmt, kinds)
+            continue
+        changes = {
+            f.name: _lower(v, kinds)
+            for f in dataclasses.fields(stmt)
+            if isinstance(v := getattr(stmt, f.name), tuple) and v and all(hasattr(x, "line") for x in v)
+        }
+        node: Any = stmt  # any statement with nested blocks (if, while, for...)
+        out.append(dataclasses.replace(node, **changes) if changes else stmt)
+    return tuple(out)
 
 
 def _asserts(node: object) -> dict[int, str]:
     found: dict[int, str] = {}
     if isinstance(node, s.Assert):
-        found[node.line] = str(node.cond)
+        v = node.value
+        found[node.line] = f"{v.lhs} {v.op} {v.rhs}" if isinstance(v, s.BinOp) and v.op in s.COMPARISONS else str(v)
     elif isinstance(node, (tuple, list)):
         for x in node:
             found |= _asserts(x)
@@ -64,7 +132,7 @@ def with_tests(module: s.Module) -> tuple[s.Module, dict[int, str]]:
     """The module with one function per test (and without its `main`), and the asserts by line."""
     functions = [f for f in module.functions if f.name != "main"]
     for k, t in enumerate(module.tests):
-        body = (*(_lower(x) for x in t.body), s.Return(s.Imm(0), t.line))
+        body = (*_lower(t.body, _Kinds(module, t.body)), s.Return(s.Imm(0), t.line))
         functions.append(s.Function(f"{PREFIX}{k}", (), body, t.line, ret="u64"))
     return dataclasses.replace(module, functions=functions), _asserts(module.tests)
 

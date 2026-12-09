@@ -808,7 +808,11 @@ que son test) :
 - Les conditions sur des flottants (`if (x < y)`, `assert(m == want)`) sont des `vucomiss` /
   `vucomisd`, qui posent les drapeaux comme une comparaison non signée (`jb`, `ja`, `je`).
   Elles comparaient auparavant par un `cmp xmm` que l'assembleur refusait. Un NaN rend `==`
-  vrai (ZF = 1) : non traité.
+  vrai : corrigé. `<` et `<=` sont testés à l'envers (`b > a` : `ja` / `jae`, faux sur NaN),
+  `==` vérifie aussi PF (`jp`), comme en C : sur NaN, tout est faux sauf `!=`. L'interpréteur
+  du simulateur ne suit pas les flottants : une branche sur un flottant suit son `@branch`.
+- `assert` prend une expression : `assert(sum_u64(T, 4) == 10)`, `assert(F[1] > 2.0)`,
+  `assert(ok)` ; un côté calculé passe par une variable du type de l'autre côté.
 
 ### Disposition de la mémoire : `cpu-lang layout`
 
@@ -1142,7 +1146,8 @@ src/cpu_lang/
 - [x] Blocs de test (`test "nom" { assert(...) }`), exécutés sur la machine par `cpu-lang test`
 - [x] Une entrée manuelle qui occupe son port plusieurs cycles (`busy`, le diviseur) passe avant
   la mesure uops.info : les tables complètes (conversions, divisions mesurées) sont réimportées
-- [ ] Comparaisons flottantes et NaN (`jp`) ; `assert` sur une expression (aujourd'hui des opérandes)
+- [x] Comparaisons flottantes conformes à C sur NaN ; `assert` sur une expression (`assert(f(x) == 3)`)
+- [ ] Suivre les valeurs flottantes dans l'interpréteur (une branche sur un flottant suit son @branch)
 - [x] Conversion entre types de pointeurs (`ptr<f32>(p)`), allocations typées alignées (`alloc_f32`)
 - [x] Écrire une expression dans un élément flottant (`a[i] = f32(i) * x`, `d[i] = 0.5`)
 - [x] `alloc_*` ne rend jamais NULL (abort avec message), taille contrôlée

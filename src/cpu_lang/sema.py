@@ -123,8 +123,10 @@ class _Fn:
             return
         if info.canonical in self.owner:
             other = self.owner[info.canonical]
-            # the allocator shares a register between variables that are never live together
-            if not (name in self.alloc.registers and other in self.alloc.registers):
+            # the allocator shares a register between variables that are never live together;
+            # `rax` as owner only labels the result of an earlier return (display)
+            shown_as_itself = reg_info(other) is not None and other not in self.names
+            if not shown_as_itself and not (name in self.alloc.registers and other in self.alloc.registers):
                 self.error(line, f"'{name}' et '{other}' partagent le registre {info.canonical}")
                 return
         self.names[name] = info.name
@@ -206,6 +208,12 @@ class _Fn:
         if True in signs and False in signs:
             self.warn(c.line, f"comparaison entre entiers signé et non signé ({c}): signée")
         return dataclasses.replace(c, signed=True) if True in signs else c
+
+    def is_float_cond(self, c: s.Cond) -> bool:
+        return any(
+            isinstance(o, s.Name) and (t := self.types.get(o.ident)) is not None and t.name in ("f32", "f64")
+            for o in (c.lhs, c.rhs)
+        )
 
     def compare(self, c: s.Cond) -> list[s.Instr]:
         """cmp of a condition; a variable kept in memory is read in place (one side at most)."""
@@ -492,13 +500,30 @@ def _cond_jumps(
                 return out
             out += lowered[0]
             tc = lowered[1]
+            floating = fn.is_float_cond(tc)
+            if floating and tc.op in ("<", "<="):  # b > a: ja / jae are false on NaN, as in C
+                tc = dataclasses.replace(tc, lhs=tc.rhs, rhs=tc.lhs, op={"<": ">", "<=": ">="}[tc.op])
             for instr in fn.compare(tc):
                 if (cmp := _lower_instr(fn, instr)) is not None:
                     out.append(cmp)
-            jcc = _jump(tc, inverse=not when)
-            ir = IrInstr(jcc, (LabelOp(target),), tc.line, f"{jcc} <{text}>", BranchInfo(profile, when))
-            fn.track(ir)
-            out.append(ir)
+
+            def jump(jcc: str, to: str) -> None:
+                ir = IrInstr(jcc, (LabelOp(to),), tc.line, f"{jcc} <{text}>", BranchInfo(profile, when))
+                fn.track(ir)
+                out.append(ir)
+
+            if floating and tc.op in ("==", "!="):
+                # unordered (NaN): ZF = PF = CF = 1. Equal means ZF = 1 and PF = 0.
+                if (tc.op == "==") == when:  # jump if equal
+                    skip = _label(fn, "nan")
+                    jump("jp", skip)
+                    jump("je", target)
+                    out.append(IrLabel(skip))
+                else:  # jump if not equal (or NaN)
+                    jump("jne", target)
+                    jump("jp", target)
+            else:
+                jump(_jump(tc, inverse=not when), target)
         case s.BoolOp(op, lhs, rhs) if (op == "&&") == when:  # && true / || false: both must hold
             other = skip or _label(fn, "cond")
             out += _cond_jumps(fn, lhs, other, when=not when, text=text)
