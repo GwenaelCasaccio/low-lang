@@ -1,0 +1,60 @@
+name: CI
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+  workflow_call:  # reused by the release workflow
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  check:
+    name: lint · types · tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+      - uses: jdx/mise-action@v3  # python 3.14 and uv, from mise.toml
+      - name: CPU
+        run: grep -m1 "model name" /proc/cpuinfo; grep -o -w -E "avx2|bmi2|avx512f" /proc/cpuinfo | sort -u | tr '\n' ' '
+      - name: Dépendances
+        run: uv sync --locked
+      - name: Lint et formatage
+        run: mise run lint
+      - name: Typage (mypy strict)
+        run: mise run typecheck
+      - name: Tests (dont les exécutables compilés et lancés)
+        run: mise run test
+
+  fuzz:
+    name: fuzz (compilé contre l'évaluation Python)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      matrix:
+        seed: [1, 2, 3]
+    steps:
+      - uses: actions/checkout@v5
+      - uses: jdx/mise-action@v3
+      - run: uv sync --locked
+      - name: 300 programmes aléatoires
+        run: |
+          uv run cpu-lang fuzz --count 300 --seed ${{ matrix.seed }}${{ github.run_number }} | tee fuzz.txt
+          grep -q "0 résultat(s) faux · 0 refusé(s)" fuzz.txt
+
+  demo:
+    name: démo (simulation des exemples)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+      - uses: jdx/mise-action@v3
+      - run: uv sync --locked
+      - run: mise run demo

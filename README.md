@@ -1,5 +1,7 @@
 # cpu-lang
 
+[![CI](https://github.com/GwenaelCasaccio/low-lang/actions/workflows/ci.yml/badge.svg)](https://github.com/GwenaelCasaccio/low-lang/actions/workflows/ci.yml)
+
 Un langage bas niveau pour x86-64 qui **rend la microarchitecture visible**.
 L'objectif n'est pas de contrôler le CPU (sur x86, l'out-of-order, le renommage
 et le prédicteur ne sont pas programmables), mais d'**avoir conscience** de ce
@@ -1732,6 +1734,7 @@ src/cpu_lang/
 - [x] `std.array` : tableau qui grandit, indices vérifiés ; appels terminaux sans registre à garder
 - [x] `std.map` : table de hachage (adressage ouvert, suppression par recul)
 - [x] `std.pool` : libération individuelle par liste libre, au-dessus de l'arène
+- [x] CI (lint, mypy, tests avec exécutables, fuzz, démo) ; release sur tag `v*` (wheel, sdist)
 - [x] Décalages par une variable (`shlx`, `shrx`, `sarx`), nombre de bits modulo 64
 - [x] Exemple : machine à registres complète (assembleur texte, bytecode 64 bits, dispatch threadé)
 - [x] `goto (op) [étiquettes]` / `labels H = [...]` : saut indirect calculé (code threadé écrit à la main)
