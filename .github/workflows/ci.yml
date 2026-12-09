@@ -26,8 +26,8 @@ jobs:
         run: grep -m1 "model name" /proc/cpuinfo; grep -o -w -E "avx2|bmi2|avx512f" /proc/cpuinfo | sort -u | tr '\n' ' '
       - name: Dépendances
         run: uv sync --locked
-      - name: gdb (tests du débogage)
-        run: sudo apt-get install -y --no-install-recommends gdb
+      - name: gdb, compilateur croisé aarch64 et qemu (tests du débogage, d'aarch64)
+        run: sudo apt-get install -y --no-install-recommends gdb gcc-aarch64-linux-gnu libc6-dev-arm64-cross qemu-user
       - name: Lint et formatage
         run: mise run lint
       - name: Typage (mypy strict)
@@ -54,6 +54,31 @@ jobs:
           if ! grep -q "0 résultat(s) faux · 0 refusé(s)" fuzz.txt; then
             {
               echo "### fuzz : échec à partir de la graine $SEED"
+              echo '```'
+              grep -E "^graine |reproduire|identiques" fuzz.txt
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+
+  fuzz-aarch64:
+    name: fuzz aarch64, graines ${{ github.run_number }}0 à +299 (sous qemu, contre l'évaluation Python)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+      - uses: jdx/mise-action@v3
+      - run: uv sync --locked
+      - name: compilateur croisé et qemu
+        run: sudo apt-get install -y --no-install-recommends gcc-aarch64-linux-gnu libc6-dev-arm64-cross qemu-user
+      - name: 300 programmes aléatoires pour aarch64
+        run: |
+          SEED=${{ github.run_number }}0
+          echo "graine de départ : $SEED (programmes $SEED à $((SEED + 299)))"
+          COLUMNS=200 uv run cpu-lang fuzz --count 300 --seed "$SEED" --target aarch64 | tee fuzz.txt
+          if ! grep -q "0 résultat(s) faux · 0 refusé(s)" fuzz.txt; then
+            {
+              echo "### fuzz aarch64 : échec à partir de la graine $SEED"
               echo '```'
               grep -E "^graine |reproduire|identiques" fuzz.txt
               echo '```'

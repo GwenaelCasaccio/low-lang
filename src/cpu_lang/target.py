@@ -49,7 +49,25 @@ X86_64 = Target(
     assembler=("as", "--64"),
 )
 
-TARGETS = {X86_64.name: X86_64}
+# AAPCS64, Linux; selection and assembly in aarch64.py
+AARCH64 = Target(
+    name="aarch64",
+    arg_gpr=tuple(f"x{k}" for k in range(8)),
+    arg_vec=8,  # v0-v7
+    pool_gpr=tuple(f"x{k}" for k in range(9, 16)),  # temporaries; x16, x17: the linker's (veneers)
+    saved_gpr=tuple(f"x{k}" for k in range(19, 29)),
+    pool_vec=32,
+    return_regs=frozenset({"x0", "v0"}),
+    stack_pointer="sp",
+    callee_saved=frozenset({*(f"x{k}" for k in range(19, 30)), "sp"}),
+    red_zone=0,  # none on Linux
+    vec="v",
+    cc="aarch64-linux-gnu-gcc",
+    assembler=("aarch64-linux-gnu-as",),
+    runner=("qemu-aarch64", "-L", "/usr/aarch64-linux-gnu"),
+)
+
+TARGETS = {X86_64.name: X86_64, AARCH64.name: AARCH64}
 DEFAULT = X86_64
 
 

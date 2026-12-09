@@ -1060,7 +1060,17 @@ GAS_OPERATORS = frozenset(
 
 def analyze(module: s.Module, *, avx512: bool = False, target: Target = X86_64) -> tuple[Program, list[Diagnostic]]:
     """Checks and lowers `module` for `target`."""
-    assert target is X86_64, target.name
+    if target is not X86_64:
+        from cpu_lang import aarch64  # noqa: PLC0415 - it uses front()
+
+        return aarch64.analyze(module)
+    module, diags = front(module)
+    return _x86(module, diags, avx512)
+
+
+def front(module: s.Module) -> tuple[s.Module, list[Diagnostic]]:
+    """What every target shares: struct layouts, size_of, function pointers, structs by value,
+    calls and divisions out of the conditions."""
     diags: list[Diagnostic] = [
         Diagnostic(Level.ERROR, line, msg) for line, msg in exprs.register_structs(module.structs)
     ]
@@ -1076,6 +1086,10 @@ def analyze(module: s.Module, *, avx512: bool = False, target: Target = X86_64) 
     module, hoisting = conditions.hoist(module)  # calls and divisions out of the conditions
     for line, msg, f in hoisting:
         diags.append(Diagnostic(Level.ERROR, line, msg, file=f.source))
+    return module, diags
+
+
+def _x86(module: s.Module, diags: list[Diagnostic], avx512: bool) -> tuple[Program, list[Diagnostic]]:
     lowered: dict[str, IrFunction] = {}
     names = frozenset(f.name for f in [*module.functions, *module.externs])
     writes: dict[str, set[str]] = {}  # function -> registers a call to it may change
@@ -1274,4 +1288,4 @@ def analyze(module: s.Module, *, avx512: bool = False, target: Target = X86_64) 
     diags.sort(key=lambda d: d.line)
     externs = [f.name for f in module.externs]
     globals_ = [*module.globals, *pool.values()]
-    return Program([lowered[f.name] for f in module.functions], globals_, externs, target.name), diags
+    return Program([lowered[f.name] for f in module.functions], globals_, externs, X86_64.name), diags

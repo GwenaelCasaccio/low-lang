@@ -1251,6 +1251,46 @@ Les temporaires suivent maintenant la vivacité au point courant :
 Depuis, 1200 programmes aléatoires sur 1200 (graines 0, 1000, 2000, 3000) sont identiques à
 l'évaluation Python, sans refus.
 
+### Une deuxième cible : aarch64 (en cours)
+
+```
+cpu-lang test prog.cl --target aarch64      # assemblé pour aarch64, exécuté sous qemu-aarch64
+cpu-lang fuzz --count 300 --target aarch64
+cpu-lang asm prog.cl --target aarch64
+```
+
+Le cœur de référence sera le **Neoverse N2** (les machines arm64 de GitHub Actions). Le
+frontal est partagé (analyse, `comptime`, structures, appels sortis des conditions) ; la
+sélection d'instructions est propre à la cible, pas une traduction de celle de x86, car c'est
+ce que la machine fait autrement que le langage doit montrer :
+
+```
+    mul x9, x21, x21                              // 5: s += i * i
+    add x20, x20, x9                              // 5: s += i * i     trois opérandes
+    add x21, x21, #1                              // 6: i += 1         la constante dans l'instruction
+    cmp x21, x19                                  // 4: i < n          seul cmp écrit les drapeaux
+    b.lo .Lsq_loop3                               //                   lo : inférieur non signé
+    movz x9, #38188 / movk x9, #43992, lsl #16... // une constante de 64 bits, 16 bits à la fois
+    udiv x16, x9, x10 / msub x21, x16, x10, x9    // le reste : a - (a / b) * b
+```
+
+ABI AAPCS64 : arguments dans x0-x7, résultat dans x0, adresse de retour dans x30, sauvée
+avec x29 par `stp x29, x30, [sp, #-N]!`. Les variables vivent dans x19-x28 (callee-saved :
+elles traversent les appels sans rien faire), puis dans le cadre ; les calculs intermédiaires
+dans x9-x15, le côté le plus exigeant d'une expression d'abord ; un argument est calculé
+directement dans son registre. Un fichier qui nomme la machine x86 (`x: rax`,
+`[rsp + 8]`, `f32x8`, `target x86_64`) reste x86 : il est refusé avec une explication.
+
+Étape 2 du plan (correct d'abord) : entiers 64 bits, fonctions, appels, `if` / `while` /
+`do` / `for`, `&&` `||` `!`, `break` / `continue` ; 800 programmes du fuzz sur 800 identiques
+à l'évaluation Python, sous qemu. Viendront : les autres types, pointeurs, structures,
+globales, `match`, puis l'interpréteur, le simulateur et le modèle du N2 (latences de LLVM et
+du guide d'optimisation d'Arm, recoupées avec llvm-mca, puis mesurées sur la machine arm64 de
+la CI), enfin NEON.
+
+Outils : `sudo apt install gcc-aarch64-linux-gnu qemu-user` (le compilateur croisé lie avec
+la libc aarch64, qemu exécute ; `cpu-lang test` les appelle).
+
 ### Vectorisation : le vérifier, ne pas l'espérer
 
 Le langage ne vectorise pas en cachette : `sum`, `for i in 0..n` et les types `f32x8` donnent
