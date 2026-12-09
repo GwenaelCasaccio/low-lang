@@ -766,6 +766,19 @@ sauf `movups` / `movdqu`), elle n'écrit que 128 bits et laisse le haut des ymm,
 aucun alignement (sauf `vmovaps` / `vmovdqa`) ; le coût d'un mauvais alignement est une ligne
 coupée (`line_splits_per_iter`, voir le simulateur).
 
+**L'alignement, vérifié des deux côtés** : `a: ptr<f32> align 32` est une hypothèse écrite
+dans la signature. La simulation la confronte à `@data(a.offset = …)` ; `cpu-lang test`
+la vérifie sur la machine : dans le binaire de test seulement, chaque fonction commence par
+`test rdi, 31 ; jnz` (ou `test qword ptr [rsp + 8], 63` pour un argument sur la pile), et
+une adresse mal alignée fait échouer le test avec le paramètre et l'adresse reçue :
+
+```
+✘ registre décalé  (al.cl:18)  ligne 3 : 'a' doit être aligné sur 32 o, reçu 0x64d300c02044
+```
+
+Le code de `build` n'a pas ce test (aucun coût) ; `alloc_f32` et les autres donnent des
+adresses alignées sur 64 o, `global buf: [f32; 256] align 64` une globale alignée.
+
 ### Bibliothèque standard : `import std.*`
 
 `examples/stdlib.cl` s'en sert. Chaque fonction écrite dans le langage porte **ses contrats de

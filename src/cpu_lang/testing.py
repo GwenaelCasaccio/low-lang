@@ -144,6 +144,13 @@ HARNESS = r"""
 #include <unistd.h>
 %(decls)s
 static uint64_t (*const TESTS[])(void) = {%(table)s};
+/* `p: ptr<T> align N` received a misaligned address (checked at the entry of the function) */
+void cl_misaligned(uint64_t line, uint64_t align, uint64_t address) {
+    fflush(stdout);
+    fprintf(stderr, "@cl-misaligned %%lu %%lu %%#lx\n", (unsigned long)line, (unsigned long)align,
+            (unsigned long)address);
+    _exit(2);
+}
 int main(void) {
     int failed = 0;
     for (unsigned k = 0; k < sizeof TESTS / sizeof *TESTS; k++) {
@@ -185,21 +192,26 @@ def run(path: Path, *, uarch_avx512: bool = False) -> tuple[list[Outcome], list[
     }
     with tempfile.TemporaryDirectory() as tmp:
         asm, c, exe = Path(tmp) / "t.s", Path(tmp) / "harness.c", Path(tmp) / "tests"
-        asm.write_text(codegen.generate(program, path.name, debug=str(path.resolve())))
+        asm.write_text(codegen.generate(program, path.name, debug=str(path.resolve()), check_align=True))
         c.write_text(harness)
         res = subprocess.run([cc, "-o", str(exe), str(c), str(asm)], capture_output=True, text=True, check=False)
         if res.returncode != 0:
             raise TestError(res.stderr)
         proc = subprocess.run([str(exe)], capture_output=True, text=True, check=False, timeout=600)
-    return _outcomes(module.tests, asserts, proc.stdout, proc.stderr), diags, _output(proc.stdout)
+    params = {line: name for f in program.functions for name, (_, _, line) in f.aligns.items()}
+    return _outcomes(module.tests, asserts, proc.stdout, proc.stderr, params), diags, _output(proc.stdout)
 
 
 def _output(stdout: str) -> str:
     return "".join(line + "\n" for line in stdout.splitlines() if not line.startswith("@cl-test "))
 
 
-def _outcomes(tests: list[s.Test], asserts: dict[int, str], stdout: str, stderr: str) -> list[Outcome]:
-    lines = iter(int(x.split()[1]) for x in stderr.splitlines() if x.startswith("@cl-line "))
+def _outcomes(
+    tests: list[s.Test], asserts: dict[int, str], stdout: str, stderr: str, params: dict[int, str] | None = None
+) -> list[Outcome]:
+    """A failing child wrote one line on stderr (in the order of the tests): the assert, or
+    the misaligned pointer."""
+    events = iter(x.split() for x in stderr.splitlines() if x.startswith(("@cl-line ", "@cl-misaligned ")))
     results: list[Outcome] = []
     for x in stdout.splitlines():
         if not x.startswith("@cl-test "):
@@ -211,6 +223,12 @@ def _outcomes(tests: list[s.Test], asserts: dict[int, str], stdout: str, stderr:
         elif value == "0":
             results.append(Outcome(t.name, t.line, ok=True))
         else:
-            line = next(lines, 0)
-            results.append(Outcome(t.name, t.line, ok=False, detail=f"ligne {line} : assert({asserts.get(line, '?')})"))
+            event = next(events, ["@cl-line", "0"])
+            line = int(event[1])
+            if event[0] == "@cl-misaligned":
+                name = (params or {}).get(line, "?")
+                detail = f"ligne {line} : '{name}' doit être aligné sur {event[2]} o, reçu {event[3]}"
+            else:
+                detail = f"ligne {line} : assert({asserts.get(line, '?')})"
+            results.append(Outcome(t.name, t.line, ok=False, detail=detail))
     return results

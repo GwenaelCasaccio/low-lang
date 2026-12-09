@@ -212,3 +212,53 @@ def test_float_comparisons_follow_c_on_nan(tmp_path: Path) -> None:
     outcomes, diags, _ = testing.run(path)
     assert not [d for d in diags if d.level is Level.ERROR], diags
     assert [o.ok for o in outcomes] == [True, True], outcomes
+
+
+ALIGNED = """import std.mem
+
+fn first(a: ptr<f32> align 32, n: u64) -> f32 {
+    return a[n]
+}
+
+fn seventh(x1: u64, x2: u64, x3: u64, x4: u64, x5: u64, x6: u64, a: ptr<f32> align 64) -> f32 {
+    return a[0]
+}
+
+test "aligné" {
+    var a: ptr<f32> = alloc_f32(32)
+    a[1] = 2.5
+    assert(first(a, 1) == 2.5)
+    assert(seventh(1, 2, 3, 4, 5, 6, a) == a[0])
+}
+
+test "registre décalé" {
+    var a: ptr<f32> = alloc_f32(32)
+    var b: ptr<f32> = ptr<f32>(u64(a) + 4)
+    assert(first(b, 0) == a[1])
+}
+
+test "pile décalée" {
+    var a: ptr<f32> = alloc_f32(32)
+    var b: ptr<f32> = ptr<f32>(u64(a) + 32)
+    assert(seventh(1, 2, 3, 4, 5, 6, b) == a[8])
+}
+"""
+
+
+@needs_cc
+def test_align_is_checked_at_run_time(tmp_path: Path) -> None:
+    path = tmp_path / "al.cl"
+    path.write_text(ALIGNED)
+    outcomes, diags, _ = testing.run(path)
+    assert not [d for d in diags if d.level is Level.ERROR], diags
+    ok, reg, stack = outcomes
+    assert ok.ok, ok
+    assert not reg.ok and reg.detail.startswith("ligne 3 : 'a' doit être aligné sur 32 o, reçu 0x"), reg
+    assert not stack.ok and stack.detail.startswith("ligne 7 : 'a' doit être aligné sur 64 o"), stack
+
+
+def test_align_checks_only_in_test_builds() -> None:
+    program = compile_ok(ALIGNED.split("test ", maxsplit=1)[0])
+    assert "cl_misaligned" not in codegen.generate(program)
+    text = codegen.generate(program, check_align=True)
+    assert "test rdi, 31" in text and "test qword ptr [rsp + 8], 63" in text
