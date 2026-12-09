@@ -1112,7 +1112,10 @@ passe d'abord par une variable). Pour `==`, le masque est inversé par un seul
 `xor edx, 0xffffffff` (32 bits : la constante tient dans l'instruction). Simulé sur 4096
 octets : 128 itérations, 1,8 c par vecteur sur Golden Cove (`vpmovmskb` : 4 c de latence,
 p0) et 2,8 sur Gracemont (9 c), contre 1 et 1,2 c **par octet** en scalaire. Le simulateur
-suit les octets : un tampon `ptr<u8>` décrit par `@data` se charge en 32 voies d'un octet. Une autre forme est une erreur qui le dit, plutôt
+suit les octets : un tampon `ptr<u8>` décrit par `@data` se charge en 32 voies d'un octet.
+La clé peut aussi être un second tableau du même type, `while (i < n && a[i] == b[i])` : un
+vecteur de chacun par test (deux `vmovups`), aucune diffusion. `str_eq` s'en sert : 2,25 c
+par 32 octets sur Golden Cove, 3,3 sur Gracemont (au lieu d'environ 1 c par octet). Une autre forme est une erreur qui le dit, plutôt
 qu'une boucle restée scalaire sans le dire.
 
 ### Bibliothèque standard : `import std.*`
@@ -1128,7 +1131,7 @@ coût par élément, pour le P-core et pour l'E-core**, vérifiés par
 | `std.mem` | `alloc_f32`, `alloc_f64`, `alloc_u64`, `alloc_u8` (alignés sur 64 o) ; `malloc`, `calloc`, `aligned_alloc`, `free`, `memcpy`, `memmove`, `memset`, `memcmp` | libc | libc |
 | `std.arena` | `Arena`, `arena_init`, `arena_alloc`, `arena_reset`, `arena_free` : allocation par incrément, écrite dans le langage | ~12 instructions, sans appel | idem |
 | `std.pool` | `Pool`, `pool_init`, `pool_alloc`, `pool_free`, `pool_live` : objets d'une taille, libérables un par un (liste libre) | réutiliser : 1 lecture + 1 écriture ; libérer : 4 instructions | idem |
-| `std.str` | `str_len`, `str_eq`, `str_hash` (FNV-1a), `str_find`, `str_parse_u64`, `str_copy`, `str_concat`, `str_from_u64`, `str_print` : une adresse et une longueur | `str_hash` 4 c/octet (dépendances), `str_eq` 1 ; `str_find` 2 c / 32 octets | 6 ; `str_eq` 1,2 à 1,5 ; `str_find` 3 / 32 |
+| `std.str` | `str_len`, `str_eq`, `str_hash` (FNV-1a), `str_find`, `str_parse_u64`, `str_copy`, `str_concat`, `str_from_u64`, `str_print` : une adresse et une longueur | `str_hash` 4 c/octet (dépendances) ; `str_find` 2 c, `str_eq` 2,5 c / 32 octets | 6 ; `str_find` 3, `str_eq` 3,5 / 32 |
 | `std.io` | `printf`, `puts`, `putchar`, `print_u64`, `print_i64`, `print_f32`, `print_f64` | libc | libc |
 
 - Le nombre d'accumulateurs de chaque réduction vient d'`explore` : 4 pour `sum_f32` (latence 2
@@ -1161,8 +1164,8 @@ coût par élément, pour le P-core et pour l'E-core**, vérifiés par
   `str_hash` est bornée par sa chaîne `xor` → `imul` (4 cycles par octet sur Golden Cove, 6
   sur Gracemont : la latence d'`imul`, aucun parallélisme possible) ; comparer ou chercher
   coûte environ un cycle par octet (une comparaison et un branchement par octet) ; `str_find`
-  est vectorisée (`@vectorize`, 32 octets par test, moins de 2 cycles par vecteur).
-  `str_eq` compare deux tableaux (`a[i] == b[i]`), forme que `@vectorize` n'accepte pas encore.
+  et `str_eq` sont vectorisées (`@vectorize`, 32 octets par test : moins de 2 et 2,5 cycles
+  par vecteur sur Golden Cove).
 - **Pool** (`std.pool`) : la libération un par un, que l'arène n'a pas. Des objets d'une
   seule taille (`pool_init(&pl, &ar, size_of(Node), align_of(Node))`) ; un bloc libéré garde
   dans ses 8 premiers octets l'adresse du libéré précédent, la liste libre ne coûte donc rien.
@@ -1575,7 +1578,7 @@ src/cpu_lang/
 - [x] Appels imbriqués et divisions entières dans les expressions (calculés d'abord, dans l'ordre)
 - [x] `match` : table de sauts (relative, comme gcc) ou comparaisons ; saut indirect prédit (ITTAGE simplifié)
 - [x] Recherche vectorisée (`@vectorize while`) : vcmpps / vpcmpeqd + vmovmskps + tzcnt ;
-  octets : vpcmpeqb + vpmovmskb, 32 par test (`str_find`)
+  octets : vpcmpeqb + vpmovmskb, 32 par test (`str_find`) ; deux tableaux, `a[i] == b[i]` (`str_eq`)
 - [x] Structs : copie annotée (`@copy`), variable locale `var it: Item` dans le cadre ; pas de
   passage par valeur (erreur avec son coût)
 - [x] Modules (`import`)

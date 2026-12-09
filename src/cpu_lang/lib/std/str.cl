@@ -32,7 +32,9 @@ fn str_eq(a: ptr<u8>, an: u64, b: ptr<u8>, bn: u64) -> bool {
     var same: bool = 0
     if (an == bn) {
         var i: u64 = 0
-        @expect(cycles_per_iter <= 1.5)
+        @vectorize
+        @expect(golden_cove: cycles_per_iter <= 2.5)
+        @expect(gracemont: cycles_per_iter <= 3.5)
         while (i < an && a[i] == b[i]) {
             i += 1
         }

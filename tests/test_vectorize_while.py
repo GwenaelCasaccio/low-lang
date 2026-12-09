@@ -207,3 +207,83 @@ def test_byte_loop_is_simulated() -> None:
     report = analyze_loop(f, f.loops()[0], GOLDEN_COVE)
     assert report.memory is not None and report.memory.iterations == 128  # 4096 bytes, 32 per test
     assert report.cycles_per_iter < 2.0  # 32 bytes: under 0.07 cycle each
+
+
+TWO = """
+import std.str
+
+fn same_prefix(a: ptr<u8>, b: ptr<u8>, n: u64) -> u64 {
+    var i: u64 = 0
+    @vectorize
+    while (i < n && a[i] == b[i]) {
+        i += 1
+    }
+    return i
+}
+
+fn first_diff_f32(a: ptr<f32>, b: ptr<f32>, n: u64) -> u64 {
+    var i: u64 = 0
+    @vectorize
+    while (i < n && a[i] <= b[i]) {
+        i += 1
+    }
+    return i
+}
+
+global A: [u8; 100]
+global B: [u8; 100]
+global X: [f32; 20]
+global Y: [f32; 20]
+
+test "deux tableaux" {
+    var k: u64 = 0
+    while (k < 100) {
+        A[k] = u8(k)
+        B[k] = u8(k)
+        k += 1
+    }
+    assert(same_prefix(A, B, 100) == 100)
+    B[70] = 0
+    assert(same_prefix(A, B, 100) == 70)
+    assert(same_prefix(A, B, 50) == 50)
+    B[3] = 9
+    assert(same_prefix(A, B, 100) == 3)
+    k = 0
+    while (k < 20) {
+        X[k] = 1.0
+        Y[k] = 2.0
+        k += 1
+    }
+    X[13] = 3.0
+    assert(first_diff_f32(X, Y, 20) == 13)
+    var s1: ptr<u8> = "une longue chaîne de plus de trente-deux octets !"
+    var s2: ptr<u8> = "une longue chaîne de plus de trente-deux octets ?"
+    assert(str_eq(s1, 50, "une longue chaîne de plus de trente-deux octets !", 50))
+    var differ: bool = str_eq(s1, 50, s2, 50)
+    assert(differ == 0)
+}
+"""
+
+
+@needs_cc
+def test_two_arrays_run(tmp_path: Path) -> None:
+    path = tmp_path / "two.cl"
+    path.write_text(TWO)
+    outcomes, diags, _ = testing.run(path)
+    assert not [d for d in diags if d.level is Level.ERROR], diags
+    assert [o.ok for o in outcomes] == [True], outcomes
+
+
+def test_two_arrays_load_both_and_broadcast_nothing() -> None:
+    main, _ = _loops(TWO.split("test ", maxsplit=1)[0], "same_prefix")
+    ops = [i.mnemonic for i in main.instrs()]
+    assert [m for m in ops if m.startswith("v")] == ["vmovups", "vmovups", "vpcmpeqb", "vpmovmskb"]
+
+
+def test_two_arrays_of_other_elements() -> None:
+    src = (
+        "fn f(a: ptr<u8>, b: ptr<u32>, n: u64) -> u64 {\n    var i: u64 = 0\n    @vectorize\n"
+        "    while (i < n && a[i] == b[i]) {\n        i += 1\n    }\n    return i\n}\n"
+    )
+    with pytest.raises(ParseError, match="'b' a les éléments de 'a' \\(u8\\), ici u32"):
+        compile_source(src)

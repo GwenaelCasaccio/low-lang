@@ -792,7 +792,7 @@ def vectorized_while(w: s.While, env: Env, decls: dict[str, str]) -> tuple[s.Stm
     from cpu_lang.exprs import type_of  # noqa: PLC0415
 
     line = w.line
-    shape = "while (i < n && a[i] OP x) { i += 1 }"
+    shape = "while (i < n && a[i] OP x) { i += 1 }, x une variable ou b[i]"
     match w.cond, w.body:
         case (
             s.BoolOp("&&", s.Cond(s.Name(i), "<", bound), s.Cond(s.Index(base, s.Name(j), None), op, key)),
@@ -820,13 +820,23 @@ def vectorized_while(w: s.While, env: Env, decls: dict[str, str]) -> tuple[s.Stm
         what = f"{elem} avec {op}" if elem else f"'{base}' (pas un pointeur typé)"
         raise ComptimeError(f"@vectorize : éléments f32 / f64, ou i32 / u32 / u8 / i8 avec == / != (ici {what})", line)
     key_decl: tuple[s.Stmt, ...] = ()
-    if isinstance(key, s.Imm) and elem not in ("f32", "f64"):  # s[i] == 32: the constant in a variable
+    other = None  # a[i] == b[i]: a second array, a vector of it per test instead of a broadcast key
+    if isinstance(key, s.Index) and key.index == s.Name(i) and key.field is None:
+        ot = type_of(decls.get(key.base, ""))
+        if ot is None or ot.pointee != elem:
+            got = ot.pointee if ot is not None and ot.pointee else "pas un pointeur typé"
+            raise ComptimeError(f"@vectorize : '{key.base}' a les éléments de '{base}' ({elem}), ici {got}", line)
+        other = key.base
+    elif isinstance(key, s.Imm) and elem not in ("f32", "f64"):  # s[i] == 32: the constant in a variable
         key_decl = (s.VarDecl(f"{i}.c", "u8" if lanes == 32 else "u32", line, init=key),)
         key = s.Name(f"{i}.c")
     if isinstance(key, s.Imm) and elem in ("f32", "f64"):
         key = s.FloatLit(float(key.value))  # a[i] != 0 on floats: 0.0
     idx, m, bits = s.Name(i), s.Name(f"{i}.m"), s.Name(f"{i}.b")
-    body: list[s.Stmt] = [s.Assign(m, "", s.Index(base, idx, None), line), *cmp, s.Instr(movmsk, (bits, m), line)]
+    body: list[s.Stmt] = [s.Assign(m, "", s.Index(base, idx, None), line)]
+    if other is not None:
+        body.append(s.Assign(s.Name(f"{i}.k"), "", s.Index(other, idx, None), line))
+    body += [*cmp, s.Instr(movmsk, (bits, m), line)]
     if elem in ("i32", "u32", "u8", "i8") and op == "==":  # vpcmpeq marks the equal lanes: exit on the others
         body.append(s.Assign(bits, "^", s.Imm((1 << lanes) - 1), line))
     body.append(s.Assign(idx, "+", s.Imm(lanes), line))
@@ -842,7 +852,7 @@ def vectorized_while(w: s.While, env: Env, decls: dict[str, str]) -> tuple[s.Stm
     rest = s.Loop(w.body, w.cond, (), line, "@vectorize, reste", 1)
     return (
         *key_decl,
-        s.VarDecl(f"{i}.k", vtype, line, init=s.Call("splat", key)),
+        s.VarDecl(f"{i}.k", vtype, line, init=None if other is not None else s.Call("splat", key)),
         s.VarDecl(f"{i}.m", vtype, line),
         s.VarDecl(f"{i}.b", "u32" if lanes == 32 else "u64", line, init=s.Imm(0)),  # 32 bits: xor edx, -1
         s.If(fits, (main,), (), None, line),
