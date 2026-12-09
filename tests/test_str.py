@@ -12,12 +12,15 @@ from cpu_lang.ir import Level
 from cpu_lang.modules import LIB
 from cpu_lang.sema import analyze
 from cpu_lang.sim import analyze_loop
-from cpu_lang.uarch import UARCHS
+from cpu_lang.uarch import UARCHS, for_target
+
+X86_CORES = sorted(u.key for u in for_target("x86_64"))  # the x86 code of these tests
 
 needs_cc = pytest.mark.skipif(shutil.which("cc") is None, reason="cc absent")
 
 SRC = """
 import std.str
+
 
 fn check_all() -> u64 {
     var ar: Arena
@@ -62,7 +65,7 @@ def test_strings_run(tmp_path: Path) -> None:
     assert [o.ok for o in outcomes] == [True], outcomes
 
 
-@pytest.mark.parametrize("key", sorted(UARCHS))
+@pytest.mark.parametrize("key", X86_CORES)
 def test_contracts_hold(key: str) -> None:
     path = LIB / "std" / "str.cl"
     program, diags = analyze(parser.parse(path.read_text(), base=path.parent))

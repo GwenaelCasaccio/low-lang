@@ -1313,9 +1313,36 @@ Vérifié sous qemu : 1300 programmes du fuzz identiques à l'évaluation Python
 programmes de la suite de tests qui ne nomment pas la machine passent les mêmes tests sur
 les deux cibles (aucune différence). Restent refusés, avec la raison : les vecteurs
 (`f32x8`, `u8x32` : étape 6, NEON ; donc aussi `std.str` et `regvm.cl`), et ce qui est
-propre à x86 par nature (un registre nommé, `[rsp + 8]`, une instruction écrite à la main). Viendront ensuite
-l'interpréteur, le simulateur et le modèle du N2 (latences de LLVM et du guide
-d'optimisation d'Arm, recoupées avec llvm-mca, puis mesurées sur la machine arm64 de la CI).
+propre à x86 par nature (un registre nommé, `[rsp + 8]`, une instruction écrite à la main).
+
+**Le simulateur sur aarch64.** `cpu-lang sim prog.cl --target aarch64` simule les boucles sur
+un modèle du **Neoverse N2** (`neoverse_n2`, choisi d'office pour cette cible ; un fichier
+qui nomme `uarch golden_cove` passe au N2 quand on le compile pour aarch64). Le même
+simulateur que pour x86 (interpréteur, caches, prédicteur, front-end, pipeline) ; ce qui
+change est dit par la cible :
+
+- l'interpréteur suit les instructions générées (drapeaux NZCV de `cmp` / `tst` / `fcmp`,
+  `ldp` / `stp`, accès pré/post-indexés, `adrp` + `:lo12:`, tables de saut) : sur les
+  exemples compilables pour les deux cibles, chaque boucle fait les mêmes itérations, les
+  mêmes accès et les mêmes branchements (c'est cette comparaison qui a trouvé `p += 1` sur un
+  `ptr<Struct>` qui n'avançait que d'un octet) ;
+- les coûts sont ceux du modèle d'ordonnancement de LLVM pour le N2 : ports B0-B1
+  (branchements), S0-S1 M0-M1 (entiers), V0-V1 (flottants), L0-L2 (loads), D0-D1 (données
+  des stores). Un load avec index registre (`ldr x9, [x19, x22, lsl #3]`) prend un uop entier
+  de plus, la mise à jour de la base d'un `[sp], #48` aussi ; `cmp` et `b.lo` restent deux
+  instructions (pas de fusion) ;
+- le code a une taille fixe (4 octets par instruction) : pas besoin d'assembleur pour placer
+  les lignes de code, l'uop cache du N2 (1,5 K macro-ops) en livre 8 par cycle, le
+  renommage 5.
+
+`--compare` recoupe avec `llvm-mca -mcpu=neoverse-n2` : latences et nombres d'uops sont
+identiques pour toutes les instructions des exemples, sauf `fdiv` (LLVM compte ses 10 cycles
+sur V0 comme 10 micro-ops, nous comme un uop qui occupe V0). Les cycles par itération
+diffèrent quand il y a des branchements (llvm-mca ne prédit rien) et de 20 % sur les petites
+boucles : llvm-mca renomme 5 uops par cycle, le guide d'Arm annonce 5 macro-ops (jusqu'à
+10 uops). Les contrats des exemples portables (`cores.cl` : faux partage, `structs.cl` :
+octets utiles, `data.cl` : transfert store → load) tiennent aussi sur le N2.
+Viendra ensuite la mesure sur la machine arm64 de la CI.
 
 Outils : `sudo apt install gcc-aarch64-linux-gnu qemu-user` (le compilateur croisé lie avec
 la libc aarch64, qemu exécute ; `cpu-lang test` les appelle).

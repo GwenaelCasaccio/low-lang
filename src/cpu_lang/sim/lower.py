@@ -239,6 +239,10 @@ def _macro_fuse(first: LoweredInstr, jcc: IrInstr, ua: Uarch) -> LoweredInstr | 
 
 def lower_body(instrs: list[IrInstr], ua: Uarch, targets: set[int] | None = None) -> list[LoweredInstr]:
     """`targets`: instruction indices reached by a jump (never macro-fused with what precedes them)."""
+    if ua.isa == "aarch64":
+        from cpu_lang.sim import lower_a64  # noqa: PLC0415 - it builds on this module
+
+        return lower_a64.lower_body(instrs, ua)
     out: list[LoweredInstr] = []
     targets = targets or set()
     i = 0

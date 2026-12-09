@@ -102,6 +102,7 @@ class Uarch:
     port_classes: dict[str, tuple[int, ...]] = field(default_factory=dict)
     costs: dict[str, Cost] = field(default_factory=dict)
     sources: tuple[str, ...] = ()
+    isa: str = "x86_64"  # the instruction set this core runs (a cpu_lang.target name)
 
     def cost(self, mnemonic: str, shape: str, bits: int = 64) -> Cost | None:
         """Look up `mnemonic:shape` (e.g. `mov:rr`), then `mnemonic:<bits>` (`div:32`), then `mnemonic`."""

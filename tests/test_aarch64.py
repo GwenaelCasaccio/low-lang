@@ -9,7 +9,9 @@ from pathlib import Path
 import pytest
 
 from cpu_lang import codegen, fuzz, parser, sema, testing
-from cpu_lang.target import AARCH64, X86_64, TargetError, select
+from cpu_lang.ir import Program
+from cpu_lang.target import AARCH64, TARGETS, X86_64, TargetError, select
+from cpu_lang.uarch import NEOVERSE_N2
 
 needs_qemu = pytest.mark.skipif(
     shutil.which(AARCH64.cc) is None or shutil.which(AARCH64.runner[0]) is None,
@@ -276,3 +278,56 @@ def test_the_interpreter_follows_both_targets_alike(example: str) -> None:
     assert module.functions
     assert runs[0] == runs[1]
     assert runs[0]
+
+
+def _program(example: str, target: str) -> Program:
+    path = Path(__file__).parent.parent / "examples" / example
+    program, _ = sema.analyze(parser.parse(path.read_text(), base=path.parent), target=TARGETS[target])
+    return program
+
+
+@pytest.mark.parametrize("example", ["cores.cl", "structs.cl", "data.cl"])
+def test_the_contracts_hold_on_the_neoverse_n2(example: str) -> None:
+    """The simulator on aarch64 code and the N2 model: the examples' @expect (false sharing,
+    useful bytes, store forwarding, cycles) hold there too."""
+    from cpu_lang.sim.analysis import analyze_loop
+
+    program = _program(example, "aarch64")
+    reports = [analyze_loop(fn, loop, NEOVERSE_N2, program=program) for fn in program.functions
+               for loop in fn.loops() if fn.module is None]  # fmt: skip
+    assert reports
+    assert [(r.function, e.expect.metric) for r in reports for e in r.expects if not e.ok] == []
+    assert all(li.modeled for r in reports for li in r.body)
+
+
+@pytest.mark.skipif(shutil.which("llvm-mca") is None, reason="llvm-mca absent")
+def test_the_n2_costs_are_llvms() -> None:
+    """Latency and uop count of each instruction: as llvm-mca -mcpu=neoverse-n2 gives them
+    (fdiv aside: LLVM counts its 10 cycles on V0 as 10 micro-ops, we as one uop holding V0)."""
+    from cpu_lang import mca
+    from cpu_lang.sim.lower import lower_body
+
+    checked = 0
+    for example in ("structs.cl", "types.cl", "data.cl", "vm.cl"):
+        for fn in _program(example, "aarch64").functions:
+            for loop in fn.loops():
+                result = mca.compare(loop, lower_body(loop.instrs(), NEOVERSE_N2), NEOVERSE_N2)
+                assert [r.text for r in result.disagreements if not r.text.startswith("fdiv")] == []
+                checked += len(result.instrs)
+    assert checked > 50
+
+
+def test_a_file_for_x86_simulated_on_aarch64_gets_the_n2(tmp_path: Path) -> None:
+    """vm.cl names golden_cove; compiled for aarch64 it runs on the N2. Naming an x86 core
+    with --target aarch64 is an error."""
+    from typer.testing import CliRunner
+
+    from cpu_lang.cli import app
+
+    vm = str(Path(__file__).parent.parent / "examples" / "vm.cl")
+    ok = CliRunner().invoke(app, ["sim", vm, "--target", "aarch64", "-t", "0", "-f", "run_goto"])
+    assert ok.exit_code == 0, ok.output
+    assert "Neoverse N2" in ok.output
+    bad = CliRunner().invoke(app, ["sim", vm, "--target", "aarch64", "--uarch", "golden_cove"])
+    assert bad.exit_code == 2
+    assert "exécute du x86_64" in bad.output

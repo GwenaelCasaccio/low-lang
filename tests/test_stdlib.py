@@ -13,9 +13,11 @@ from cpu_lang.ir import IrFunction, IrInstr, Level
 from cpu_lang.modules import LIB
 from cpu_lang.sema import analyze
 from cpu_lang.sim import analyze_loop
-from cpu_lang.uarch import UARCHS
+from cpu_lang.uarch import UARCHS, for_target
 
 from .conftest import EXAMPLES, compile_ok
+
+X86_CORES = sorted(u.key for u in for_target("x86_64"))  # the x86 code of these tests
 
 STD = sorted((LIB / "std").glob("*.cl"))
 
@@ -31,7 +33,7 @@ def test_std_module_compiles_alone(path: Path) -> None:
     _functions(path)
 
 
-@pytest.mark.parametrize("key", sorted(UARCHS))
+@pytest.mark.parametrize("key", X86_CORES)
 @pytest.mark.parametrize("module", ["reduce", "vec"])
 def test_std_contracts_hold_on_both_cores(module: str, key: str) -> None:
     checked = 0
@@ -48,7 +50,7 @@ def test_every_std_loop_has_a_contract_for_each_core() -> None:
     for module in ("reduce", "vec"):
         for fn in _functions(LIB / "std" / f"{module}.cl"):
             cores = {e.uarch for e in fn.loops()[0].expects} - {None, ""}  # unprefixed: both cores
-            assert cores == set(UARCHS), (fn.name, cores)
+            assert cores == set(X86_CORES), (fn.name, cores)
 
 
 def test_imported_functions_keep_their_module() -> None:
@@ -136,6 +138,7 @@ def test_std_mem_tests_pass_on_the_machine() -> None:
 def test_alloc_never_returns_null(tmp_path: Path, n: str, message: str | None) -> None:
     src = f"""import std.mem
 import std.io
+
 fn main() -> i32 {{
     var big: u64 = {n}
     var a: ptr<f32> = alloc_f32(big)

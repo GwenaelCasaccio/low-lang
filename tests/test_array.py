@@ -15,9 +15,11 @@ from cpu_lang.ir import Level
 from cpu_lang.modules import LIB
 from cpu_lang.sema import analyze
 from cpu_lang.sim import analyze_loop
-from cpu_lang.uarch import UARCHS
+from cpu_lang.uarch import UARCHS, for_target
 
 from .conftest import compile_ok
+
+X86_CORES = sorted(u.key for u in for_target("x86_64"))  # the x86 code of these tests
 
 needs_cc = pytest.mark.skipif(shutil.which("cc") is None, reason="cc absent")
 
@@ -68,6 +70,7 @@ test "tableau qui grandit" {
 
 OUT_OF_BOUNDS = r"""
 import std.array
+
 
 fn main() -> i32 {
     var a: Array
@@ -146,7 +149,7 @@ def test_a_tail_call_keeps_nothing_alive() -> None:
     assert "push" not in [i.mnemonic for i in f.code()[0]]
 
 
-@pytest.mark.parametrize("key", sorted(UARCHS))
+@pytest.mark.parametrize("key", X86_CORES)
 def test_contracts_hold(key: str) -> None:
     program = _lib()
     checked = 0

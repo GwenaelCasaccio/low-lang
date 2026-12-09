@@ -59,7 +59,8 @@ def _summary(r: LoopReport) -> Table:
     t.add_row("front-end", _frontend_text(r))
     if r.footprint is not None:
         t.add_row("code", _code_text(r))
-    t.add_row("registres", f"{r.gpr_used}/16 gpr · {r.vec_used}/{r.uarch.vector_regs} vecteur")
+    gprs = 31 if r.uarch.isa == "aarch64" else 16  # x0-x30 / rax-r15
+    t.add_row("registres", f"{r.gpr_used}/{gprs} gpr · {r.vec_used}/{r.uarch.vector_regs} vecteur")
     if r.vector is not None and (r.vector.packed or r.vector.scalar):
         v = r.vector
         width = f"{v.bits} bits" if v.bits else "aucune opération vectorielle"
@@ -69,12 +70,17 @@ def _summary(r: LoopReport) -> Table:
         t.add_row("allocation", Text(", ".join(f"{v} → {reg}" for v, reg in r.allocation.items())))
     measured = sum(1 for li in r.body if li.measured)
     style = "green" if measured == len(r.body) else "yellow"
-    t.add_row(
-        "coûts",
-        Text.assemble(
-            (f"{measured}/{len(r.body)}", style), " instructions mesurées (uops.info), le reste: table manuelle"
-        ),
-    )
+    if r.uarch.isa == "aarch64":
+        modeled = sum(1 for li in r.body if li.modeled)
+        style = "green" if modeled == len(r.body) else "yellow"
+        t.add_row("coûts", Text.assemble((f"{modeled}/{len(r.body)}", style), " instructions du modèle LLVM du N2"))
+    else:
+        t.add_row(
+            "coûts",
+            Text.assemble(
+                (f"{measured}/{len(r.body)}", style), " instructions mesurées (uops.info), le reste: table manuelle"
+            ),
+        )
     for e in r.expects:
         icon, style = ("✔", "green") if e.ok else ("✘", "bold red")
         t.add_row(
@@ -368,6 +374,10 @@ def print_loop(console: Console, r: LoopReport, *, timeline_iters: int = 2, mca:
         hypotheses = hypotheses.replace("loads toujours en L1", "caches simulés (LRU, prefetch simplifié)")
     if r.branches:
         hypotheses = hypotheses.replace("branchements toujours prédits", f"prédicteur {r.predictor}")
+    if r.uarch.isa == "aarch64":
+        hypotheses = hypotheses.replace("rsp ± k", "[x29, #k]").replace(
+            "mesures uops.info (CC BY 3.0) sinon table manuelle", "modèle d'ordonnancement LLVM du Neoverse N2"
+        )
     title = Text.assemble(
         (r.function, "bold"),
         f" · {r.loop.title} · ",

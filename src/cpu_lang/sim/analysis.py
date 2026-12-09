@@ -813,10 +813,11 @@ def _hints(r: LoopReport, pb: float, pset: frozenset[int], fb: float, db: float)
     if r.memory_error:
         hints.append(f"Simulation de l'exécution impossible: {r.memory_error}.")
     cost = ua.mispredict_penalty + 2
+    branchless = "cset/csel" if ua.isa == "aarch64" else "setcc/cmov"
     hints.extend(
         f"Branchement ligne {b.line} mal prédit {b.mispredict_rate:.0%} du temps "
         f"(≈{b.mispredicts_per_iter * cost:.1f} c/itér. perdus): une version sans branchement "
-        "(setcc/cmov) ou des données triées/partitionnées éviteraient ces vidages du pipeline."
+        f"({branchless}) ou des données triées/partitionnées éviteraient ces vidages du pipeline."
         for b in r.branches
         if b.kind != "boucle" and b.mispredicts_per_iter * cost > 0.2 * max(r.cycles_per_iter, 1.0)
     )

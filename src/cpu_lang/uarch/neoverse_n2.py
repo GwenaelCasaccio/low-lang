@@ -1,0 +1,144 @@
+"""Arm Neoverse N2: the core of the aarch64 servers (Azure Cobalt 100, the GitHub arm64 runners).
+
+Costs come from LLVM's scheduling model for the N2 (`llvm-mca -mcpu=neoverse-n2`, which follows
+the Arm Neoverse N2 Software Optimization Guide): `cpu-lang sim --compare` checks them against it.
+
+Ports (the SWOG's names):
+  B0 B1          : branches
+  S0 S1 M0 M1    : integer ALU (M0 M1: also multiply; M0: divide, transfers to the FP side)
+  V0 V1          : FP / ASIMD (V0: divide, compare, conversions)
+  L0 L1 L2       : loads (L0 L1: also store addresses)
+  D0 D1          : store data
+
+A load with a register offset (`ldr x9, [x19, x20, lsl #3]`) takes one more integer uop, as
+does the base update of a pre/post-indexed access (`ldp x29, x30, [sp], #48`). No uop cache
+entry is shared with fusion: LLVM models none (cmp + b.cc stay two instructions).
+"""
+
+from __future__ import annotations
+
+from cpu_lang.uarch.model import CacheSpec, Cost, TlbSpec, Uarch
+
+B0, B1, S0, S1, M0, M1, V0, V1, L0, L1, L2, D0, D1 = range(13)
+NAMES = ("B0", "B1", "S0", "S1", "M0", "M1", "V0", "V1", "L0", "L1", "L2", "D0", "D1")
+
+
+def _on(*units: int) -> frozenset[int]:
+    return frozenset(units)
+
+
+INT = (_on(S0, S1, M0, M1),)
+MUL = (_on(M0, M1),)
+BRANCH = (_on(B0, B1),)
+FP = (_on(V0, V1),)
+_DIV = "diviseur non pipeliné (modèle LLVM du N2)"
+_TRANSFER = "transfert entier -> flottant par M0 (modèle LLVM : occupe M0 3 cycles)"
+
+NEOVERSE_N2 = Uarch(
+    key="neoverse_n2",
+    name="Neoverse N2",
+    description="Arm Neoverse N2 (Azure Cobalt 100, runners arm64 de GitHub)",
+    isa="aarch64",
+    port_count=13,
+    port_names=NAMES,
+    issue_width=5,  # instructions (macro-ops) renamed per cycle
+    retire_width=8,
+    rob_size=160,
+    scheduler_size=96,  # approximation: per-port queues in the real core
+    load_ports=_on(L0, L1, L2),
+    store_addr_ports=_on(L0, L1),
+    store_data_ports=_on(D0, D1),
+    branch_ports=_on(B0, B1),
+    load_latency_gpr=4,
+    load_latency_vec=6,
+    vector_regs=32,
+    avx512=False,
+    llvm_mcpu="neoverse-n2",
+    # Cobalt 100: 64 KiB L1D, 1 MiB L2 per core, a system level cache shared by the cores.
+    # Latencies of the outer levels are approximations (Chips and Cheese, Arm).
+    caches=(
+        CacheSpec("L1", 64 * 1024, 4, 4, 64.0),
+        CacheSpec("L2", 1024 * 1024, 8, 11, 32.0),
+        CacheSpec("SLC", 32 * 1024 * 1024, 16, 55, 8.0),
+    ),
+    dram_latency=350,
+    fill_buffers=20,
+    # 48-entry L1 DTLB (fully associative), 1536-entry L2 TLB (SWOG); penalties approximate
+    dtlb=TlbSpec(l1_4k=48, l1_2m=48, l1_ways=48, stlb=1536, stlb_ways=6, stlb_latency=5, walk_latency=30),
+    # Front-end: 64 KiB L1I, 1.5K-entry macro-op cache delivering 8 per cycle, 5 decoders,
+    # one taken branch per cycle; no loop buffer; a misprediction costs about 11 cycles.
+    l1i=CacheSpec("L1i", 64 * 1024, 4, 0, 32.0),
+    dsb_uops=1536,
+    btb_entries=8 * 1024,
+    dsb_width=8,
+    decode_width=5,
+    fetch_bytes=32,
+    idq_size=64,
+    lsd_uops=0,
+    taken_per_cycle=1,
+    mispredict_penalty=11,
+    macro_fusion=False,
+    datapath_bits=128,
+    pmu_device="armv8_pmuv3_0",
+    port_classes={"alu": (S0, S1, M0, M1)},
+    sources=("LLVM, modèle d'ordonnancement Neoverse N2", "Arm Neoverse N2 Software Optimization Guide"),
+    costs={
+        # --- integer: the computation part; loads, stores and base updates come from the lowering ---
+        **{
+            m: Cost(INT, 1)
+            for m in (
+                "mov",
+                "movz",
+                "movk",
+                "add",
+                "sub",
+                "and",
+                "orr",
+                "eor",
+                "lsl",
+                "lsr",
+                "asr",
+                "cmp",
+                "tst",
+                "cset",
+                "csel",
+                "uxtb",
+                "uxth",
+                "sxtb",
+                "sxth",
+                "sxtw",
+                "adrp",
+            )
+        },
+        "mul": Cost(MUL, 2),
+        "madd": Cost(MUL, 2),
+        "msub": Cost(MUL, 2),
+        "umulh": Cost(MUL, 3),
+        "smulh": Cost(MUL, 3),
+        "udiv": Cost((_on(M0),), 20, _DIV, busy=20),
+        "sdiv": Cost((_on(M0),), 20, _DIV, busy=20),
+        # --- control ---
+        "b": Cost(BRANCH, 1),
+        **{f"b.{c}": Cost(BRANCH, 1) for c in ("eq", "ne", "lo", "hs", "ls", "hi", "lt", "ge", "le", "gt", "mi", "pl")},
+        "br": Cost(BRANCH, 1),
+        "ret": Cost(BRANCH, 1),
+        "bl": Cost((*BRANCH, *INT), 1, "branchement + écriture de x30"),
+        "blr": Cost((*BRANCH, *INT), 1, "branchement + écriture de x30"),
+        # --- floating point (scalar) ---
+        "fmov:vv": Cost(FP, 2),
+        "fmov:vr": Cost((_on(M0),), 3, _TRANSFER, busy=3),
+        "fadd": Cost(FP, 2),
+        "fsub": Cost(FP, 2),
+        "fmaxnm": Cost(FP, 2),
+        "fminnm": Cost(FP, 2),
+        "fmul": Cost(FP, 3),
+        "fdiv:32": Cost((_on(V0),), 10, _DIV, busy=10),
+        "fdiv:64": Cost((_on(V0),), 15, _DIV, busy=15),
+        "fcmp": Cost((_on(V0),), 2),
+        "scvtf": Cost((_on(M0),), 3, _TRANSFER, busy=3),
+        "ucvtf": Cost((_on(M0),), 3, _TRANSFER, busy=3),
+        "fcvtzs": Cost(FP, 3),
+        "fcvtzu": Cost(FP, 3),
+        "fcvt": Cost((_on(V0),), 3),
+    },
+)

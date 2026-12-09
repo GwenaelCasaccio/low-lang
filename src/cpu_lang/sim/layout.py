@@ -65,12 +65,31 @@ def code_layout(functions: list[IrFunction], instrs: list[IrInstr], loop: int) -
     def mark(i: IrInstr) -> str:
         return names.setdefault(id(i), f".Lcl_{len(names)}")
 
+    if functions and functions[0].target == "aarch64":
+        return _fixed_layout(functions, instrs, loop)
     source = codegen.functions_asm(functions, mark) + ".Lcl_end:\n"
     symbols = _assemble(source)
     order = sorted({symbols[n] for n in [*names.values(), ".Lcl_end"]})
     offsets = [symbols[names[id(i)]] for i in instrs]
     lengths = [order[bisect.bisect_right(order, off)] - off for off in offsets]  # next marker
     return Layout(tuple(offsets), tuple(lengths), loop)
+
+
+A64_INSTR = 4  # aarch64: every instruction is 4 bytes
+FUNCTION_ALIGN = 64  # .p2align 6 before each function
+
+
+def _fixed_layout(functions: list[IrFunction], instrs: list[IrInstr], loop: int) -> Layout:
+    """aarch64: no assembler needed, the offset of an instruction is 4 times its rank."""
+    at: dict[int, int] = {}
+    start = 0
+    for f in functions:
+        code = f.code()[0]
+        for k, i in enumerate(code):
+            at[id(i)] = start + A64_INSTR * k
+        start = -(-(start + A64_INSTR * len(code)) // FUNCTION_ALIGN) * FUNCTION_ALIGN
+    offsets = tuple(at[id(i)] for i in instrs)
+    return Layout(offsets, (A64_INSTR,) * len(instrs), loop)
 
 
 def loop_layout(fn: IrFunction, loop: IrLoop) -> Layout:

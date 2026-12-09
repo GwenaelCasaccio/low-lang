@@ -1,0 +1,147 @@
+"""Lower aarch64 instructions to uops (the instructions aarch64.py generates).
+
+The same uops as for x86 (sim/lower.py), with what aarch64 makes explicit:
+  - a load or a store names its registers (`ldp x19, x20, [sp, #16]`: two loads),
+  - a register offset (`[x19, x20, lsl #3]`) takes one more integer uop for an integer
+    register (LLVM's N2 model; not for s / d registers),
+  - a pre/post-indexed access (`[sp, #-48]!`, `[sp], #48`) updates its base: one integer uop,
+  - the zero register (xzr, wzr) reads 0 and is never a dependency,
+  - b.cc, cset, csel read the flags (NZCV) written by cmp, tst, fcmp.
+No macro-fusion: cmp and b.cc stay two instructions (LLVM models none on the N2).
+"""
+
+from __future__ import annotations
+
+from cpu_lang import isa
+from cpu_lang.ir import ImmOp, IrInstr, MemOp, RegOp
+from cpu_lang.registers import FLAGS, ZERO_REGISTER, RegClass
+from cpu_lang.sim.lower import LoweredInstr, Uop, UopKind, shape
+from cpu_lang.uarch.model import Cost, Uarch
+
+_COMPARES = frozenset({"cmp", "tst", "fcmp"})  # write only the flags
+_READS_FLAGS = frozenset({"cset", "csel"}) | isa.JCC_A64
+_READS_DEST = frozenset({"movk"})  # inserts 16 bits: the rest of the register is kept
+_NO_DEST = _COMPARES | isa.JCC_A64 | {"b", "br", "ret", "bl", "blr"}
+_LINK = "x30"
+
+
+def _reg(op: RegOp) -> str | None:
+    """The canonical register, None for the zero register (no dependency)."""
+    canonical = op.info.canonical
+    return None if canonical == ZERO_REGISTER else canonical
+
+
+def _alu(ua: Uarch) -> frozenset[int]:
+    return frozenset(ua.port_classes.get("alu", ()))
+
+
+def _slot(mem: MemOp, k: int, size: int) -> str | None:
+    """A fixed place in the frame ([x29, #24]: a spilled variable): a store and a later load
+    of it form a dependency, like a register (store-to-load forwarding)."""
+    if mem.base not in ("x29", "xsp") or mem.index is not None or mem.symbol is not None or mem.size == "!":
+        return None
+    return f"mem:{mem.base}{mem.disp + k * size:+d}"
+
+
+def _writeback(instr: IrInstr, mem: MemOp) -> bool:
+    after = instr.operands[instr.operands.index(mem) + 1 :]
+    return mem.size == "!" or any(isinstance(o, ImmOp) for o in after)
+
+
+def _memory(instr: IrInstr, ua: Uarch) -> LoweredInstr:
+    """ldr / ldp / str / stp: one load (store) per register named, plus the address uops."""
+    m = instr.mnemonic
+    mem = next(o for o in instr.operands if isinstance(o, MemOp))
+    regs = [o for o in instr.operands if isinstance(o, RegOp)]
+    address = [r for r in mem.address_regs if r != ZERO_REGISTER]
+    size = max(1, regs[0].info.bits // 8) if regs else 8
+    uops: list[Uop] = []
+    notes = ["modèle LLVM du Neoverse N2"]
+    fp = bool(regs) and regs[0].info.cls is RegClass.VEC
+    if mem.index is not None and not fp:  # [x19, x20, lsl #3]: the index added by an integer uop
+        uops.append(Uop(UopKind.EXEC, _alu(ua), 1, list(address)))
+        notes.append("adresse base + index décalé : un uop entier de plus")
+    if m.startswith("ld"):
+        for k, r in enumerate(regs):
+            lat = ua.load_latency_vec if r.info.cls is RegClass.VEC else ua.load_latency_gpr
+            slot = _slot(mem, k, size)
+            dest = _reg(r)
+            uops.append(
+                Uop(
+                    UopKind.LOAD,
+                    ua.load_ports,
+                    lat,
+                    [*address, *([slot] if slot else [])],
+                    writes=[dest] if dest else [],
+                    secondary=k > 0,
+                )
+            )
+    else:
+        for k, r in enumerate(regs):
+            src = _reg(r)
+            slot = _slot(mem, k, size)
+            uops.append(Uop(UopKind.STORE_ADDR, ua.store_addr_ports, 1, list(address)))
+            uops.append(Uop(UopKind.STORE_DATA, ua.store_data_ports, 2 if fp else 1, [src] if src else [],
+                            writes=[slot] if slot else []))  # fmt: skip
+            if m == "stp":  # one store-address uop for the pair (LLVM: 2 uops)
+                break
+        if m == "stp" and len(regs) == 2:
+            second = _reg(regs[1])
+            uops[-1].reg_srcs += [second] if second else []
+            slot = _slot(mem, 1, size)
+            uops[-1].writes += [slot] if slot else []
+    if _writeback(instr, mem):
+        assert mem.base is not None
+        uops.append(Uop(UopKind.EXEC, _alu(ua), 1, [mem.base], writes=[mem.base]))
+        notes.append("mise à jour de la base (pré/post-indexé) : un uop entier")
+    return LoweredInstr([instr], uops, 1, notes, True, False)
+
+
+def _lower_one(instr: IrInstr, ua: Uarch) -> LoweredInstr:
+    m = instr.mnemonic
+    if m.startswith(("ldr", "ldp", "str", "stp")):
+        return _memory(instr, ua)
+    cost = ua.cost(m, shape(instr), _width(instr))
+    notes: list[str] = []
+    modeled = cost is not None
+    if cost is None:
+        cost = Cost((_alu(ua),), 1)
+        notes.append("coût inconnu du modèle: 1 uop ALU, latence 1 supposés")
+    else:
+        notes.append("modèle LLVM du Neoverse N2")
+        if cost.note:
+            notes.append(cost.note)
+    regs = [o for o in instr.operands if isinstance(o, RegOp)]
+    has_dest = m not in _NO_DEST and bool(regs)
+    sources = regs[1:] if has_dest else regs
+    if m in _READS_DEST and regs:
+        sources = regs
+    reg_srcs = [r for o in sources if (r := _reg(o)) is not None]
+    if m in _READS_FLAGS:
+        reg_srcs.append(FLAGS)
+    if m == "ret":
+        reg_srcs.append(_LINK)
+    writes: list[str] = []
+    if has_dest and (dest := _reg(regs[0])) is not None:
+        writes.append(dest)
+    if m in _COMPARES:
+        writes.append(FLAGS)
+    if m in {"bl", "blr"}:
+        writes.append(_LINK)
+    uops = [
+        Uop(UopKind.EXEC, ports, cost.latency if k == len(cost.ports) - 1 else 1, list(reg_srcs), [],
+            writes if k == len(cost.ports) - 1 else [], busy=cost.busy if k == len(cost.ports) - 1 else 1)
+        for k, ports in enumerate(cost.ports)
+    ]  # fmt: skip
+    if not uops:
+        uops = [Uop(UopKind.ELIMINATED, frozenset(), 0, reg_srcs, [], writes)]
+    return LoweredInstr([instr], uops, 1, notes, modeled, False)
+
+
+def _width(instr: IrInstr) -> int:
+    """`fdiv s0, ...`: 32, `fdiv d0, ...`: 64 (the cost key `fdiv:32`)."""
+    return max((o.info.bits for o in instr.operands if isinstance(o, RegOp)), default=64)
+
+
+def lower_body(instrs: list[IrInstr], ua: Uarch) -> list[LoweredInstr]:
+    return [_lower_one(i, ua) for i in instrs]

@@ -21,7 +21,7 @@ from cpu_lang.sim import analyze_loop
 from cpu_lang.sim import predictor as predictors
 from cpu_lang.sim.frontend import Source
 from cpu_lang.target import TARGETS, TargetError, select
-from cpu_lang.uarch import DEFAULT, UARCHS, Uarch, costs, uops_info
+from cpu_lang.uarch import DEFAULT, DEFAULTS, UARCHS, Uarch, costs, for_target, uops_info
 
 app = typer.Typer(
     help="cpu-lang: un langage bas niveau qui rend la microarchitecture visible.",
@@ -37,6 +37,10 @@ FileArg = Annotated[Path, typer.Argument(exists=True, dir_okay=False, readable=T
 TargetOpt = Annotated[
     str | None,
     typer.Option("--target", "-t", help=f"jeu d'instructions ({', '.join(TARGETS)}) ; sinon la ligne `target`"),
+]
+SimTargetOpt = Annotated[  # sim: -t is the timeline
+    str | None,
+    typer.Option("--target", help=f"jeu d'instructions ({', '.join(TARGETS)}) ; sinon la ligne `target`"),
 ]
 UarchOpt = Annotated[str | None, typer.Option("--uarch", "-u", help=f"microarchitecture ({', '.join(UARCHS)})")]
 SimUarchOpt = Annotated[
@@ -55,11 +59,16 @@ def _load(path: Path, uarch_key: str | None, target: str | None = None) -> tuple
     except TargetError as e:
         err.print(f"[bold red]erreur:[/] {e}")
         raise typer.Exit(2) from e
-    key = uarch_key or module.uarch or DEFAULT
+    written = module.uarch if module.uarch in UARCHS and UARCHS[module.uarch].isa == machine.name else None
+    key = uarch_key or written or DEFAULTS[machine.name]  # `uarch golden_cove` in a file compiled for aarch64: N2
     if key not in UARCHS:
         err.print(f"[bold red]erreur:[/] microarchitecture inconnue '{key}' (disponibles: {', '.join(UARCHS)})")
         raise typer.Exit(2)
     ua = UARCHS[key]
+    if ua.isa != machine.name:
+        cores = ", ".join(u.key for u in for_target(machine.name))
+        err.print(f"[bold red]erreur:[/] {ua.name} exécute du {ua.isa}, pas du {machine.name} (cœurs : {cores})")
+        raise typer.Exit(2)
     program, diags = sema.analyze(module, avx512=ua.avx512, target=machine)
     print_diagnostics(err, diags, str(path))
     if any(d.level is Level.ERROR for d in diags):
@@ -240,13 +249,14 @@ def sim(  # noqa: PLR0917 - typer maps parameters to CLI options
         Source,
         typer.Option(help="source des uops: auto (uop cache si le code y tient), dsb (uop cache), mite (décodeurs)"),
     ] = Source.AUTO,
+    target: SimTargetOpt = None,
 ) -> None:
     """Simule les boucles sur le modèle de microarchitecture et vérifie les @expect.
 
-    `--uarch all` : chaque boucle sur chaque microarchitecture (contrats `@expect(gracemont: ...)`)."""
+    `--uarch all` : chaque boucle sur chaque microarchitecture de la cible (contrats `@expect(gracemont: ...)`)."""
     every = uarch == "all"
-    program, ua = _load(file, None if every else uarch)
-    cores = list(UARCHS.values()) if every else [ua]
+    program, ua = _load(file, None if every else uarch, target)
+    cores = for_target(program.target) if every else [ua]
     if predictor not in predictors.PREDICTORS:
         err.print(f"[bold red]erreur:[/] prédicteur inconnu '{predictor}' ({', '.join(predictors.PREDICTORS)})")
         raise typer.Exit(2)
@@ -324,7 +334,7 @@ def bench(  # noqa: PLR0917 - typer maps parameters to CLI options
         raise typer.Exit(2)
     every = uarch == "all"
     program, ua = _load(file, None if every else uarch)
-    cores = list(UARCHS.values()) if every else [ua]
+    cores = for_target(program.target) if every else [ua]
     try:
         lo, hi = (int(x) for x in sizes.split(","))
     except ValueError:
@@ -419,6 +429,8 @@ def uarch_list() -> None:
     for ua in UARCHS.values():
         info = costs.data_info(ua.uops_data) if ua.uops_data else {}
         data = f"uops.info {info.get('arch')} ({info.get('date')})" if info else "table manuelle seulement"
+        if ua.isa != "x86_64":
+            data = f"modèle LLVM ({ua.llvm_mcpu}) · jeu d'instructions {ua.isa}"
         console.print(f"[bold]{ua.key}[/]  {ua.name} — {ua.description} · coûts: {data}")
 
 

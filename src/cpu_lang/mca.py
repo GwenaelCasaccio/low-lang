@@ -61,19 +61,21 @@ def find_llvm_mca() -> str | None:
     return shutil.which("llvm-mca")
 
 
-def loop_source(loop: IrLoop) -> str:
-    lines = [".intel_syntax noprefix", f"{loop.label}:"]
+def loop_source(loop: IrLoop, isa: str = "x86_64") -> str:
+    lines = [".intel_syntax noprefix"] if isa == "x86_64" else []
+    lines.append(f"{loop.label}:")
     for n in loop.body:
         if isinstance(n, IrLabel):
             lines.append(f"{n.name}:")
         elif isinstance(n, IrInstr):
-            lines.append(instr_text(n))
+            lines.append(instr_text(n) if isa == "x86_64" else n.source)  # aarch64: as generated
     return "\n".join(lines) + "\n"
 
 
-def _run(tool: str, cpu: str, source: Path, iterations: int) -> dict[str, object]:
+def _run(tool: str, cpu: str, source: Path, iterations: int, isa: str = "x86_64") -> dict[str, object]:
+    triple = [] if isa == "x86_64" else [f"-mtriple={isa}"]
     res = subprocess.run(
-        [tool, f"-mcpu={cpu}", f"-iterations={iterations}", "--json", str(source)],
+        [tool, *triple, f"-mcpu={cpu}", f"-iterations={iterations}", "--json", str(source)],
         capture_output=True,
         text=True,
         check=False,
@@ -125,10 +127,10 @@ def compare(loop: IrLoop, body: list[LoweredInstr], ua: Uarch, iterations: int =
         raise McaError(f"pas de modèle llvm-mca associé à {ua.name}")
     with tempfile.TemporaryDirectory(prefix="cpu-lang-mca-") as tmp:
         src = Path(tmp) / "loop.s"
-        src.write_text(loop_source(loop))
+        src.write_text(loop_source(loop, ua.isa))
         # Steady state: difference between two runs removes the pipeline ramp-up.
-        short = _run(tool, ua.llvm_mcpu, src, iterations)
-        long = _run(tool, ua.llvm_mcpu, src, iterations * 2)
+        short = _run(tool, ua.llvm_mcpu, src, iterations, ua.isa)
+        long = _run(tool, ua.llvm_mcpu, src, iterations * 2, ua.isa)
     cpi = (_total_cycles(long) - _total_cycles(short)) / iterations
 
     info = _region(short)["InstructionInfoView"]
