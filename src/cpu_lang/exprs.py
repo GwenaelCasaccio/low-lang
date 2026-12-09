@@ -24,6 +24,7 @@ from cpu_lang import isa
 from cpu_lang import syntax as s
 from cpu_lang.ir import ImmOp, IrInstr, IrOperand, JumpTable, LabelOp, MemOp, RegOp
 from cpu_lang.registers import REGISTERS, RegClass, RegInfo, reg_info
+from cpu_lang.target import X86_64
 
 if TYPE_CHECKING:
     from cpu_lang.sema import _Fn
@@ -367,12 +368,12 @@ def type_of(kind: str) -> Type | None:
 
 TYPE_NAMES = ", ".join([*TYPES, "ptr<T>"])
 
-ABI_GPR = ("rdi", "rsi", "rdx", "rcx", "r8", "r9")  # System V integer arguments
-ABI_VEC = 8  # xmm0-7 / ymm0-7
-ARG_REGS = frozenset({*ABI_GPR, "rax", *(f"zmm{k}" for k in range(ABI_VEC))})  # written to set up a call
-POOL_GPR = ("rax", "rcx", "rdx", "rsi", "rdi", "r8", "r9", "r10", "r11")  # caller-saved
-SAVED_GPR = ("rbx", "rbp", "r12", "r13", "r14", "r15")  # callee-saved: push at the entry, pop before ret
-POOL_VEC = 16
+ABI_GPR = X86_64.arg_gpr  # System V integer arguments
+ABI_VEC = X86_64.arg_vec  # xmm0-7 / ymm0-7
+ARG_REGS = X86_64.arg_regs  # written to set up a call
+POOL_GPR = X86_64.pool_gpr  # caller-saved
+SAVED_GPR = X86_64.saved_gpr  # callee-saved: push at the entry, pop before ret
+POOL_VEC = X86_64.pool_vec
 
 
 def register_type(info: RegInfo) -> Type:
@@ -539,7 +540,7 @@ class Allocation:
         return self.stack_args[name] + 8 * len(self.saved) + self.frame
 
 
-RED_ZONE = 128  # System V: bytes below rsp that a leaf function may use without moving rsp
+RED_ZONE = X86_64.red_zone  # System V: bytes below rsp that a leaf function may use without moving rsp
 
 
 def spill_slot(disp: int, t: Type) -> s.Mem:

@@ -20,6 +20,7 @@ from cpu_lang.report import print_bench, print_diagnostics, print_loop, print_wh
 from cpu_lang.sim import analyze_loop
 from cpu_lang.sim import predictor as predictors
 from cpu_lang.sim.frontend import Source
+from cpu_lang.target import TARGETS
 from cpu_lang.uarch import DEFAULT, UARCHS, Uarch, costs, uops_info
 
 app = typer.Typer(
@@ -45,6 +46,9 @@ def _load(path: Path, uarch_key: str | None) -> tuple[Program, Uarch]:
     except parser.ParseError as e:
         err.print(f"[bold]{path}:{e.line}:{e.column}:[/] [bold red]erreur:[/] {e.args[0].split(': ', 1)[-1]}")
         raise typer.Exit(2) from e
+    if module.target is not None and module.target not in TARGETS:
+        err.print(f"[bold red]erreur:[/] cible inconnue '{module.target}' (disponibles: {', '.join(TARGETS)})")
+        raise typer.Exit(2)
     key = uarch_key or module.uarch or DEFAULT
     if key not in UARCHS:
         err.print(f"[bold red]erreur:[/] microarchitecture inconnue '{key}' (disponibles: {', '.join(UARCHS)})")

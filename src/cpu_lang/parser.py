@@ -260,7 +260,7 @@ class _ToSyntax(Transformer[Token, s.Module]):
         return _Import(str(name), meta.line, str(alias) if alias is not None else None)
 
     def target_decl(self, meta: Meta, ch: list[Token | None]) -> tuple[str, str | None]:
-        target, uarch = ch
+        target, uarch = (*ch, None)[:2]  # without `uarch`, lark gives a single child
         return str(target), str(uarch) if uarch is not None else None
 
     def function(self, meta: Meta, ch: list[Any]) -> s.Function:

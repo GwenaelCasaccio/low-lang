@@ -38,3 +38,11 @@ def test_sim_on_every_core(tmp_path: Path) -> None:
     result = runner.invoke(app, ["sim", str(src), "-u", "all", "-t", "0"])
     assert "Golden Cove" in result.output and "Gracemont" in result.output
     assert result.exit_code == 1  # Gracemont is slower: its contract fails
+
+
+def test_unknown_target_is_refused(tmp_path: Path) -> None:
+    source = tmp_path / "t.cl"
+    source.write_text("target arm\n\nfn main() -> i32 {\n    return 0\n}\n")
+    result = runner.invoke(app, ["check", str(source)])
+    assert result.exit_code == 2
+    assert "cible inconnue 'arm'" in result.output

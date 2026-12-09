@@ -16,9 +16,10 @@ from collections.abc import Callable, Iterator
 from cpu_lang import isa
 from cpu_lang.ir import Diagnostic, IrFunction, IrInstr, IrLabel, IrLoop, IrNode, LabelOp, Level, MemOp, RegOp
 from cpu_lang.registers import reg_info
+from cpu_lang.target import X86_64
 
-RETURN_REGS = frozenset({"rax", "zmm0"})
-STACK_POINTER = "rsp"
+RETURN_REGS = X86_64.return_regs
+STACK_POINTER = X86_64.stack_pointer
 
 type Item = IrInstr | IrLabel
 

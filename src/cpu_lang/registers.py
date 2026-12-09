@@ -5,6 +5,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from enum import StrEnum
 
+from cpu_lang.target import X86_64
+
 
 class RegClass(StrEnum):
     GPR = "gpr"
@@ -28,7 +30,7 @@ _LEGACY_16 = ["ax", "bx", "cx", "dx", "si", "di", "bp", "sp"]
 _LEGACY_8 = ["al", "bl", "cl", "dl", "sil", "dil", "bpl", "spl"]
 
 GPR64 = [*_LEGACY, *(f"r{i}" for i in range(8, 16))]
-CALLEE_SAVED_SYSV = frozenset({"rbx", "rbp", "rsp", "r12", "r13", "r14", "r15"})
+CALLEE_SAVED_SYSV = X86_64.callee_saved
 
 
 def _build() -> dict[str, RegInfo]:
