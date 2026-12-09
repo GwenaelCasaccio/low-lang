@@ -64,6 +64,8 @@ enum Op: u8 {
     Call     // empile pc + 1, pc = k
     Ret
     Print    // out[n] = a
+    Shl      // a = b << c (c modulo 64) ; ajoutés en fin : les bytecodes ci-dessous restent valides
+    Shr
 }
 
 const MEM_WORDS = 65536
@@ -357,8 +359,8 @@ fn _mnemonics(m: ptr<Map>) {
     _form(m, "and", Op.And, RRR, 0, 0)
     _form(m, "or", Op.Or, RRR, 0, 0)
     _form(m, "xor", Op.Xor, RRR, 0, 0)
-    _form(m, "shl", Op.ShlI, RRI, 0, 0)
-    _form(m, "shr", Op.ShrI, RRI, 0, 0)
+    _form(m, "shl", Op.Shl, RRR, Op.ShlI, RRI)
+    _form(m, "shr", Op.Shr, RRR, Op.ShrI, RRI)
     _form(m, "jmp", Op.Jmp, I, 0, 0)
     _form(m, "beq", Op.Beq, RRI, 0, 0)
     _form(m, "bne", Op.Bne, RRI, 0, 0)
@@ -438,7 +440,7 @@ fn run(code: ptr<u64>, mem: ptr<u64>) -> u64 {
     var s: i64 = 0
     var w: u64 = code[0]
     var op: u64 = w & 255
-    labels H = [h_halt, h_li, h_mov, h_add, h_addi, h_sub, h_subi, h_mul, h_muli, h_divu, h_remu, h_and, h_or, h_xor, h_shli, h_shri, h_jmp, h_beq, h_bne, h_bltu, h_beqz, h_bnez, h_load, h_store, h_call, h_ret, h_print]
+    labels H = [h_halt, h_li, h_mov, h_add, h_addi, h_sub, h_subi, h_mul, h_muli, h_divu, h_remu, h_and, h_or, h_xor, h_shli, h_shri, h_jmp, h_beq, h_bne, h_bltu, h_beqz, h_bnez, h_load, h_store, h_call, h_ret, h_print, h_shl, h_shr]
     while (1 == 1) {
         goto (op) H
     h_li:
@@ -578,13 +580,8 @@ fn run(code: ptr<u64>, mem: ptr<u64>) -> u64 {
     h_shli:
         a = w >> 8 & 15
         b = w >> 16 & 15
-        x = regs[b]
-        c = w >> 32 & 63
-        while (c != 0) {                 // pas de décalage par une variable (il exigerait cl)
-            x = x << 1
-            c -= 1
-        }
-        regs[a] = x
+        c = w >> 32                      // shlx : le nombre de bits dans n'importe quel registre
+        regs[a] = regs[b] << c
         pc += 1
         w = code[pc]
         op = w & 255
@@ -592,13 +589,8 @@ fn run(code: ptr<u64>, mem: ptr<u64>) -> u64 {
     h_shri:
         a = w >> 8 & 15
         b = w >> 16 & 15
-        x = regs[b]
-        c = w >> 32 & 63
-        while (c != 0) {
-            x = x >> 1
-            c -= 1
-        }
-        regs[a] = x
+        c = w >> 32
+        regs[a] = regs[b] >> c
         pc += 1
         w = code[pc]
         op = w & 255
@@ -690,6 +682,26 @@ fn run(code: ptr<u64>, mem: ptr<u64>) -> u64 {
         depth -= 1
         x = depth & 255
         pc = stack[x]
+        w = code[pc]
+        op = w & 255
+        goto (op) H
+    h_shl:
+        a = w >> 8 & 15
+        b = w >> 16 & 15
+        c = w >> 24 & 15
+        x = regs[c]
+        regs[a] = regs[b] << x
+        pc += 1
+        w = code[pc]
+        op = w & 255
+        goto (op) H
+    h_shr:
+        a = w >> 8 & 15
+        b = w >> 16 & 15
+        c = w >> 24 & 15
+        x = regs[c]
+        regs[a] = regs[b] >> x
+        pc += 1
         w = code[pc]
         op = w & 255
         goto (op) H
@@ -850,10 +862,10 @@ test "crible d'Ératosthène en mémoire" {
 test "arithmétique : négatifs, division, décalages" {
     var o: Outcome
     var r: ptr<Outcome> = &o
-    _exec("li r1, -7\nli r2, 3\nmul r3, r1, r2\nadd r3, r3, 100   ; 79\nli r4, 10\ndiv r5, r3, r4    ; 7\nrem r6, r3, r4    ; 9\nshl r7, r5, 4     ; 112\nshr r8, r7, 3     ; 14\nxor r9, r8, r6    ; 7\nor r9, r9, r4     ; 15\nand r9, r9, r6    ; 9\nsub r9, r9, r1    ; 16\nprint r3\nprint r9\n", r)
+    _exec("li r1, -7\nli r2, 3\nmul r3, r1, r2\nadd r3, r3, 100   ; 79\nli r4, 10\ndiv r5, r3, r4    ; 7\nrem r6, r3, r4    ; 9\nshl r7, r5, 4     ; 112\nshr r8, r7, 3     ; 14\nxor r9, r8, r6    ; 7\nor r9, r9, r4     ; 15\nand r9, r9, r6    ; 9\nsub r9, r9, r1    ; 16\nli r10, 60\nshl r9, r9, r10   ; 16 << 60 = 0\nli r10, 3\nshl r11, r4, r10  ; 80\nshr r11, r11, r2  ; 10\nadd r9, r9, r11   ; 10\nprint r3\nprint r9\n", r)
     assert(r[0].count == 2)
     assert(r[0].first == 79)
-    assert(r[0].last == 16)
+    assert(r[0].last == 10)
 }
 
 test "erreurs de l'assembleur : ligne et cause" {
@@ -866,7 +878,7 @@ test "erreurs de l'assembleur : ligne et cause" {
     _exec("li r1, 1\n\n  jmp nowhere\n", r)
     assert(r[0].count == (E_LABEL | bad))
     assert(r[0].first == 3)
-    _exec("shl r1, r2, r3\n", r)
+    _exec("div r1, r2, 3\n", r)
     assert(r[0].count == (E_OPERANDS | bad))
     _exec("a:\na:\n", r)
     assert(r[0].count == (E_TWICE | bad))

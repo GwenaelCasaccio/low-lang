@@ -1526,8 +1526,6 @@ class Lowerer:
                     raise self.fail(f"{op}(a, b): flottants seulement (f32, f64, f32x8...), l'expression est {t.name}")
                 if t.cls is RegClass.VEC and op in ("<<", ">>"):
                     raise self.fail("décalage de vecteur non pris en charge")
-                if op in ("<<", ">>") and not isinstance(rhs, s.Imm):
-                    raise self.fail("décalage: le nombre de bits doit être une constante (une variable exigerait cl)")
                 self.check(lhs)
                 self.check(rhs)
 
@@ -2168,10 +2166,20 @@ class Lowerer:
                 self.release(tmp)
                 return
         self.gen_int(lhs, t)
-        if e.op in ("<<", ">>"):
-            assert isinstance(rhs, s.Imm)
+        if e.op in ("<<", ">>") and isinstance(rhs, s.Imm):
             mnemonic = "shl" if e.op == "<<" else ("sar" if self.type.signed else "shr")
             self.emit(mnemonic, t, ImmOp(rhs.value & 63))
+            return
+        if e.op in ("<<", ">>"):  # by a variable: shlx (BMI2), any register for the count, no flags
+            mnemonic = "shlx" if e.op == "<<" else ("sarx" if self.type.signed else "shrx")
+            count = self.operand(rhs) if isinstance(rhs, s.Name) and self.int_simple(rhs) else None
+            if isinstance(count, RegOp):
+                self.emit(mnemonic, t, t, count)
+                return
+            tmp = self.temp()
+            self.gen_int(rhs, tmp)
+            self.emit(mnemonic, t, t, tmp)
+            self.release(tmp)
             return
         if self.int_simple(rhs):
             self.emit(INT_OPS[e.op], t, self.operand(rhs))  # type: ignore[arg-type]

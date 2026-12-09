@@ -178,10 +178,10 @@ def _apply(op: str, a: int, b: int) -> int:
             return a | b
         case "^":
             return a ^ b
-        case "<<":
-            return (a << b) & MASK
+        case "<<":  # x86: the count is taken modulo 64 (shl, shlx)
+            return (a << (b & 63)) & MASK
         case ">>":
-            return a >> b
+            return a >> (b & 63)
         case "/":
             return a // b
         case "%":
@@ -275,6 +275,9 @@ class Generator:
     rng: random.Random
     functions: list[Function] = field(default_factory=list)
     count: int = 0
+    # shifts by a variable are drawn from their own stream: the main one, and so the programs of
+    # the seeds kept by the regression tests, stay what they were
+    shifts: random.Random = field(default_factory=lambda: random.Random(0))
 
     def fresh(self, prefix: str) -> str:
         self.count += 1
@@ -298,7 +301,10 @@ class Generator:
         op = self.rng.choice(["+", "-", "*", "&", "|", "^", "<<", ">>"])
         lhs = self.expr(scope, depth - 1, False)
         if op in ("<<", ">>"):
-            return Bin(op, lhs, Const(self.rng.randrange(0, 64)))
+            count = Const(self.rng.randrange(0, 64))
+            if scope.readable and self.shifts.random() < 0.5:  # by a variable: shlx / shrx, modulo 64
+                return Bin(op, lhs, Var(self.shifts.choice(scope.readable)))
+            return Bin(op, lhs, count)
         return Bin(op, lhs, self.expr(scope, depth - 1, False))
 
     def division(self, scope: _Scope) -> Bin:
@@ -389,7 +395,7 @@ class Case:
 def program(seed: int, functions: int = 6, calls: int = 8) -> tuple[str, list[tuple[str, list[int], int]]]:
     """The source of a random program with its test, and the expected calls."""
     rng = random.Random(seed)
-    gen = Generator(rng)
+    gen = Generator(rng, shifts=random.Random(seed ^ 0x5F1F7))
     for _ in range(functions):
         gen.function()
     ev = Evaluator(gen.functions)

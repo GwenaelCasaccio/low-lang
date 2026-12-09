@@ -93,7 +93,7 @@ def test_signed_type_selects_signed_jumps() -> None:
     ("source", "message"),
     [
         ("fn f() {\n    var x: u64\n    var v: f32x8\n    x = v\n}", "types incompatibles"),
-        ("fn f() {\n    var x: u64\n    var y: u64\n    x <<= y\n}", "constante"),
+        ("fn f() {\n    var v: f32x8\n    var w: f32x8\n    v = w << 2\n}", "décalage de vecteur"),
         ("fn f() {\n    var v: ymm1\n    v = v + v\n}", "type d'élément inconnu"),
         ("fn f() {\n    var v: f32x8\n    v = 1\n}", "seule la constante 0"),
         ("fn f() {\n    var x: f32x8 in rax\n}", "ne convient pas"),

@@ -205,7 +205,12 @@ fn dot(a: ptr, b: ptr, n: u64) {        // a → rdi, b → rsi, n → rdx (ABI 
   `x = 0` donne `xor` (idiome de mise à zéro) ; une sous-expression qui n'est ni variable, ni
   constante 32 bits, ni accès mémoire passe par un registre temporaire ; si `x` est lu à droite
   d'une opération non commutative, le calcul se fait à part puis est copié.
-  `[m] += 1` reste une instruction lecture-modification-écriture. Les décalages prennent une constante.
+  `[m] += 1` reste une instruction lecture-modification-écriture.
+- **Décalages** : `x << 3` donne `shl x, 3` ; `x << n`, `n` variable, donne `shlx x, x, n`
+  (BMI2 : le nombre de bits dans n'importe quel registre, pas seulement `cl`, et pas
+  d'écriture des drapeaux), `shrx` ou `sarx` pour `>>` selon le signe. Comme sur le
+  processeur, le nombre de bits est pris modulo 64 (modulo 32 sur un type 32 bits) :
+  `1 << 64` vaut 1, et le repli des constantes à la compilation fait de même.
 - **Vecteurs** : formes AVX à trois opérandes, l'accès mémoire en dernier opérande ;
   `c + a * b` devient **un FMA** (`vfmadd231`, un seul arrondi au lieu de deux) ; seule la
   constante `0` existe (pas de diffusion implicite).
@@ -998,8 +1003,9 @@ print r1' | ./regvm                  # 42 ; une erreur : « ligne 2 : instructio
   store, et l'instruction suivante relit `r2` par store forwarding.
 - **les limites du langage s'y voient** : 12 variables vivantes dans `run`, une de plus
   part en mémoire (le compilateur le dit) ; les valeurs de `print` sont rangées après la
-  mémoire de la machine plutôt que dans un 13e pointeur. Pas de décalage par une variable
-  (il exigerait `cl`) : `shl` boucle bit par bit.
+  mémoire de la machine plutôt que dans un 13e pointeur. `shl r1, r2, 3` et
+  `shl r1, r2, r3` sont un seul `shlx` (le nombre de bits lu dans `c` ou dans un registre
+  de la machine).
 
 Mesuré et simulé (Golden Cove) :
 
@@ -1726,6 +1732,7 @@ src/cpu_lang/
 - [x] `std.array` : tableau qui grandit, indices vérifiés ; appels terminaux sans registre à garder
 - [x] `std.map` : table de hachage (adressage ouvert, suppression par recul)
 - [x] `std.pool` : libération individuelle par liste libre, au-dessus de l'arène
+- [x] Décalages par une variable (`shlx`, `shrx`, `sarx`), nombre de bits modulo 64
 - [x] Exemple : machine à registres complète (assembleur texte, bytecode 64 bits, dispatch threadé)
 - [x] `goto (op) [étiquettes]` / `labels H = [...]` : saut indirect calculé (code threadé écrit à la main)
 - [x] VM à bytecode d'exemple ; `@threaded` (dispatch recopié par bras) ; `@data(p = GLOBALE)`

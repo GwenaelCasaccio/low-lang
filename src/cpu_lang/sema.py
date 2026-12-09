@@ -1036,6 +1036,13 @@ def _parallel(moves: list[IrInstr], line: int) -> list[IrInstr]:
 SHORTAGE = "plus de registre libre pour"  # a temporary missing (exprs, sema)
 
 
+# Names gas (Intel syntax) reads as operators or keywords: `call shl` does not assemble (checked
+# with GNU as; mul, add, div... are fine as symbols)
+GAS_OPERATORS = frozenset(
+    {"shl", "shr", "and", "or", "xor", "not", "mod", "eq", "ne", "lt", "le", "gt", "ge", "flat", "rip", "st"}
+)
+
+
 def analyze(module: s.Module, *, avx512: bool = False) -> tuple[Program, list[Diagnostic]]:
     diags: list[Diagnostic] = [
         Diagnostic(Level.ERROR, line, msg) for line, msg in exprs.register_structs(module.structs)
@@ -1064,6 +1071,15 @@ def analyze(module: s.Module, *, avx512: bool = False) -> tuple[Program, list[Di
     by_name = {f.name: f for f in module.functions}
     signatures = {f.name: f for f in module.externs} | by_name
     pool: dict[tuple[str, int, float], s.Global] = {}  # shared: one constant per value and shape
+    for f in [*module.functions, *module.externs]:
+        if f.name in GAS_OPERATORS:  # `call shl`: an operator of gas's Intel syntax, not a symbol
+            msg = (
+                f"fonction '{f.name}' : un opérateur de l'assembleur (syntaxe Intel), `call {f.name}` ne s'assemble pas"
+            )
+            diags.append(Diagnostic(Level.ERROR, f.line, msg, file=f.source))
+        elif reg_info(f.name) is not None:  # `call rax` assembles: an indirect call through rax
+            msg = f"fonction '{f.name}' : un nom de registre, `call {f.name}` serait un appel indirect par {f.name}"
+            diags.append(Diagnostic(Level.ERROR, f.line, msg, file=f.source))
     for f in module.externs:
         if f.name in by_name:
             diags.append(Diagnostic(Level.ERROR, f.line, f"extern {f.name}: une fonction du programme porte ce nom"))

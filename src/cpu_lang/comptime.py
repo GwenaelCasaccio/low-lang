@@ -39,8 +39,8 @@ _FOLD: dict[str, Callable[[int, int], int]] = {
     "&": lambda a, b: a & b,
     "|": lambda a, b: a | b,
     "^": lambda a, b: a ^ b,
-    "<<": lambda a, b: a << b,
-    ">>": lambda a, b: a >> b,
+    "<<": lambda a, b: a << (b & 63),  # the count modulo 64, as shl / shlx take it
+    ">>": lambda a, b: a >> (b & 63),
     "/": _cdiv,
     "%": lambda a, b: a - b * _cdiv(a, b),
 }
