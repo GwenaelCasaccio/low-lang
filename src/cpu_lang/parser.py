@@ -189,6 +189,20 @@ class _ToSyntax(Transformer[Token, s.Module]):
         cond, then, *orelse = rest
         return s.If(cond, then, orelse[0] if orelse and orelse[0] is not None else (), profile, meta.line)
 
+    def match_stmt(self, meta: Meta, ch: list[Any]) -> s.Match:
+        value, *arms = ch
+        defaults = [a for a in arms if not a.values]
+        if len(defaults) > 1 or (defaults and arms[-1].values):
+            raise ParseError("match : un seul `else =>`, en dernier", meta.line, meta.column)
+        return s.Match(value, tuple(arms), meta.line)
+
+    def match_arm(self, meta: Meta, ch: list[Any]) -> s.Arm:
+        *values, body = ch
+        return s.Arm(tuple(values), body, meta.line)
+
+    def match_else(self, meta: Meta, ch: list[Any]) -> s.Arm:
+        return s.Arm((), ch[0], meta.line)
+
     def else_part(self, meta: Meta, ch: list[tuple[s.Stmt, ...]]) -> tuple[s.Stmt, ...]:
         return ch[0]
 

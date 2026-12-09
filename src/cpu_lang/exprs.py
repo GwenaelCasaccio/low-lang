@@ -22,7 +22,7 @@ from typing import TYPE_CHECKING
 
 from cpu_lang import isa
 from cpu_lang import syntax as s
-from cpu_lang.ir import ImmOp, IrInstr, IrOperand, LabelOp, MemOp, RegOp
+from cpu_lang.ir import ImmOp, IrInstr, IrOperand, JumpTable, LabelOp, MemOp, RegOp
 from cpu_lang.registers import REGISTERS, RegClass, RegInfo, reg_info
 
 if TYPE_CHECKING:
@@ -233,6 +233,9 @@ def walk(stmts: tuple[s.Stmt, ...]) -> Iterator[s.Stmt]:
         elif isinstance(st, s.If):
             yield from walk(st.then)
             yield from walk(st.orelse)
+        elif isinstance(st, s.Match):
+            for arm in st.arms:
+                yield from walk(arm.body)
 
 
 def _names(e: s.Expr | s.Operand | None) -> Iterator[str]:
@@ -306,7 +309,7 @@ def named_registers(f: s.Function, variables: set[str]) -> set[str]:
             case s.CallStmt(call):
                 for n in _names(call):
                     add(n)
-            case s.Return(value):
+            case s.Return(value) | s.Match(value=value):
                 for n in _names(value):
                     add(n)
     return found
@@ -972,6 +975,14 @@ def live_ranges(f: s.Function, noreturn: frozenset[str] = frozenset()) -> LiveRa
                     if not visit(then) or not visit(orelse):
                         return False
                     path.pop()
+                case s.Match(value=value, arms=arms):  # like an if with several branches
+                    touch(_names(value))
+                    ids += 1
+                    path.append(ids)
+                    pos += 1
+                    if not all(visit(a.body) for a in arms):
+                        return False
+                    path.pop()
             pos += 1
         return True
 
@@ -1039,6 +1050,10 @@ def usage(f: s.Function) -> dict[str, float]:
                     count(cond_names(c), w)
                     visit(then, depth)
                     visit(orelse, depth)
+                case s.Match(value=value, arms=arms):
+                    count(_names(value), w)
+                    for a in arms:
+                        visit(a.body, depth)
 
     visit(f.body, 0)
     return out
@@ -2683,6 +2698,99 @@ def lower_return(fn: _Fn, stmt: s.Return) -> list[IrInstr]:
     ir = IrInstr("ret", (), stmt.line, "ret", origin=str(stmt))
     fn.track(ir)
     low.out.append(ir)
+    return low.out
+
+
+MAX_TABLE = 4096  # entries of a jump table at most
+MIN_TABLE = 4  # fewer values: compares
+
+
+def lower_match_dispatch(fn: _Fn, stmt: s.Match, labels: list[str], end: str, table_label: str) -> list[IrInstr]:
+    """The jump to the arm of `match (v)`.
+
+    Dense values (at least MIN_TABLE, the span at most twice their number): a jump table, as
+    gcc builds it, `idx = v - lo ; cmp idx, span - 1 ; ja else ; lea t, [rip + table] ;
+    movsxd r, dword [t + idx*4] ; add t, r ; jmp t` (one indirect jump: predicted by target).
+    Otherwise `cmp v, k ; je arm` for each value, then `jmp else` (conditional jumps)."""
+    low = _lowerer(fn, stmt.line, f"match ({stmt.value})")
+    cases: dict[int, int] = {}  # value -> arm
+    for j, arm in enumerate(stmt.arms):
+        for case in arm.values:
+            if not isinstance(case, s.Imm):
+                fn.error(arm.line, f"match : '{case}' n'est pas une constante entière (un entier, une const)")
+                return []
+            if case.value in cases:
+                fn.error(arm.line, f"match : la valeur {case.value} apparaît deux fois")
+                return []
+            cases[case.value] = j
+    default = next((labels[j] for j, arm in enumerate(stmt.arms) if not arm.values), end)
+    temps: list[str] = []
+
+    def temp() -> RegOp:
+        r = fn.temp(RegClass.GPR, 64)
+        if r is None:
+            raise low.fail(f"match ({stmt.value}) : plus de registre libre pour l'aiguillage")
+        temps.append(r)
+        return RegOp(r)
+
+    def jump(mnemonic: str, label: str, text: str) -> None:
+        ir = IrInstr(mnemonic, (LabelOp(label),), stmt.line, text, origin=low.origin)
+        fn.track(ir)
+        low.out.append(ir)
+
+    try:
+        if isinstance(stmt.value, s.FnCall):
+            raise low.fail(f"match ({stmt.value}) : mets d'abord le résultat dans une variable")
+        t = low.source_type(stmt.value) if not isinstance(stmt.value, s.Imm) else TYPES["u64"]
+        if t.cls is not RegClass.GPR:
+            raise low.fail(f"match ({stmt.value}) : une valeur entière (ici {t.name})")
+        low.type = TYPES["i64" if t.signed else "u64"]
+        value = fn.unspill(stmt.value)
+        if isinstance(value, s.Name) and value.ident in fn.types:
+            v = RegOp(sized(low.reg(value).info.canonical, RegClass.GPR, 64))
+        else:
+            v = temp()
+            low.check(stmt.value)
+            _load(low, low.indexed(stmt.value), low.type, v)
+            low.release_index_temps()
+        values = sorted(cases)
+        lo, hi = (values[0], values[-1]) if values else (0, -1)
+        span = hi - lo + 1
+        if len(values) >= MIN_TABLE and span <= 2 * len(values) and span <= MAX_TABLE:
+            low.origin = f"match ({stmt.value})  [table de sauts : {span} entrées, 1 saut indirect]"
+            idx = v
+            if lo:
+                idx = temp()
+                low.emit("mov", idx, v)
+                low.emit("sub" if lo > 0 else "add", idx, ImmOp(abs(lo)))
+            low.emit("cmp", idx, ImmOp(span - 1))
+            jump("ja", default, f"ja <match: hors table, {default.rsplit('_', 1)[-1]}>")
+            base, offset = temp(), temp()
+            low.emit("lea", base, MemOp("rip", None, 1, 0, None, table_label))
+            low.emit("movsxd", offset, MemOp(base.name, idx.name, 4, 0, "dword"))
+            low.emit("add", base, offset)
+            targets = tuple(labels[cases[k]] if k in cases else default for k in range(lo, hi + 1))
+            table = JumpTable(table_label, targets, idx.info.canonical)
+            ir = IrInstr("jmp", (base,), stmt.line, "jmp <table du match>", origin=low.origin, table=table)
+            fn.track(ir)
+            low.out.append(ir)
+            fn.tables.append(table)
+        else:
+            low.origin = f"match ({stmt.value})  [{len(values)} comparaison(s) : valeurs dispersées]"
+            for k in values:
+                if _fits32(k):
+                    low.emit("cmp", v, ImmOp(k))
+                else:
+                    wide = temp()
+                    low.emit("mov", wide, ImmOp(k))
+                    low.emit("cmp", v, wide)
+                jump("je", labels[cases[k]], f"je <match: {k}>")
+            jump("jmp", default, "jmp <match: aucune valeur>")
+    except _LoweringError:
+        pass
+    finally:
+        for r in temps:
+            fn.release(r)
     return low.out
 
 

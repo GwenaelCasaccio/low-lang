@@ -153,6 +153,9 @@ class _Hoister:
                             st, cond=cond, body=self.block(st.body), latch=(*self.block(st.latch), *again)
                         )
                     )
+                case s.Match():
+                    arms = tuple(dataclasses.replace(a, body=self.block(a.body)) for a in st.arms)
+                    result.append(dataclasses.replace(st, arms=arms))
                 case _:
                     result.append(st)
         return tuple(result)

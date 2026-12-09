@@ -9,6 +9,7 @@ learn (and how long a history it needs), and random outcomes it cannot.
   gshare  : 2-bit counters indexed by (branch address XOR 14 bits of global history)
   bimodal : one 2-bit saturating counter per branch
   perfect : never wrong (upper bound)
+Indirect jumps (a match's jump table) predict a target, not taken / not taken: see Indirect.
 """
 
 from __future__ import annotations
@@ -20,21 +21,35 @@ PREDICTORS = ("tage", "gshare", "bimodal", "perfect")
 DEFAULT = "tage"
 
 
-def mispredictions(kind: str, outcomes: Iterable[tuple[int, int, bool]], history_bits: int = 14) -> list[bool]:
-    """One flag per outcome (iteration, branch index, taken): True when the prediction was wrong."""
+def mispredictions(
+    kind: str,
+    outcomes: Iterable[tuple[int, int, bool]],
+    history_bits: int = 14,
+    targets: dict[int, int] | None = None,
+) -> list[bool]:
+    """One flag per outcome (iteration, branch index, taken): True when the prediction was wrong.
+    `targets`: outcomes that are indirect jumps (a match), by position -> the entry taken; their
+    target is predicted by Indirect (the conditional predictor does not see them)."""
     if kind not in PREDICTORS:
         raise ValueError(f"prédicteur inconnu '{kind}' ({', '.join(PREDICTORS)})")
-    if kind == "tage":
-        tage = Tage()
-        return [tage.predict_and_update(idx, taken) for _, idx, taken in outcomes]
+    targets = targets or {}
+    indirect = Indirect(with_history=kind == "tage")
+    tage = Tage() if kind == "tage" else None
     size = 1 << history_bits
     mask = size - 1
     table = [2] * size  # weakly taken
     history = 0
     out: list[bool] = []
-    for _, idx, taken in outcomes:
+    for n, (_, idx, taken) in enumerate(outcomes):
         if kind == "perfect":
             out.append(False)
+            continue
+        if n in targets:
+            out.append(indirect.predict_and_update(idx, targets[n]))
+            continue
+        indirect.observe(taken)
+        if tage is not None:
+            out.append(tage.predict_and_update(idx, taken))
             continue
         pc = _pc(idx) & mask
         slot = (pc ^ history) & mask if kind == "gshare" else pc
@@ -43,6 +58,69 @@ def mispredictions(kind: str, outcomes: Iterable[tuple[int, int, bool]], history
         table[slot] = min(3, table[slot] + 1) if taken else max(0, table[slot] - 1)
         history = ((history << 1) | int(taken)) & mask
     return out
+
+
+class Indirect:
+    """Target of an indirect jump (`jmp rcx` of a match).
+
+    The BTB alone remembers the last target of each jump: right only when the same entry comes
+    back (bimodal, gshare). With the history (tage, the default), tagged tables indexed by the
+    jump and the recent path, conditional outcomes and indirect targets, of lengths 8, 32 and
+    128 bits, as ITTAGE (Seznec, 2011, simplified): a bytecode that repeats a sequence of
+    opcodes is learned, random opcodes are not."""
+
+    HISTORIES = (8, 32, 128)
+    INDEX_BITS = 10
+    TAG_BITS = 9
+
+    def __init__(self, *, with_history: bool) -> None:
+        self.with_history = with_history
+        self.btb: dict[int, int] = {}
+        self.tables: list[dict[int, tuple[int, int, int]]] = [{} for _ in self.HISTORIES]  # index -> tag, target, conf
+        self.history = 0
+
+    def observe(self, taken: bool) -> None:
+        self.history = ((self.history << 1) | int(taken)) & ((1 << self.HISTORIES[-1]) - 1)
+
+    def _slot(self, t: int, pc: int) -> tuple[int, int]:
+        length = self.HISTORIES[t]
+        h = _fold(self.history, length, self.INDEX_BITS)
+        tag = (pc ^ _fold(self.history, length, self.TAG_BITS) ^ (t << 3)) & ((1 << self.TAG_BITS) - 1)
+        return (pc ^ (pc >> self.INDEX_BITS) ^ h) & ((1 << self.INDEX_BITS) - 1), tag
+
+    def predict_and_update(self, idx: int, target: int) -> bool:
+        pc = _pc(idx)
+        slots = [self._slot(t, pc) for t in range(len(self.tables))] if self.with_history else []
+        provider = None
+        prediction = self.btb.get(pc)
+        for t in reversed(range(len(slots))):
+            index, tag = slots[t]
+            entry = self.tables[t].get(index)
+            if entry is not None and entry[0] == tag:
+                provider, prediction = t, entry[1]
+                break
+        wrong = prediction != target
+        if provider is not None:
+            index, tag = slots[provider]
+            _, old, conf = self.tables[provider][index]
+            if old == target:
+                self.tables[provider][index] = (tag, old, min(3, conf + 1))
+            elif conf > 0:
+                self.tables[provider][index] = (tag, old, conf - 1)
+            else:
+                self.tables[provider][index] = (tag, target, 0)
+        if wrong and slots:  # allocate in a longer history
+            start = 0 if provider is None else provider + 1
+            for t in range(start, len(slots)):
+                index, tag = slots[t]
+                entry = self.tables[t].get(index)
+                if entry is None or entry[2] == 0:
+                    self.tables[t][index] = (tag, target, 0)
+                    break
+                self.tables[t][index] = (entry[0], entry[1], entry[2] - 1)
+        self.btb[pc] = target
+        self.history = ((self.history << 4) ^ (target & 0xF) ^ (pc & 0xF)) & ((1 << self.HISTORIES[-1]) - 1)
+        return wrong
 
 
 def _pc(idx: int) -> int:

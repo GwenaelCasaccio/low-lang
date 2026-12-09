@@ -87,7 +87,9 @@ def _successors(items: list[Item]) -> list[list[int]]:
             succ.append(nxt)
             continue
         target = i.operands[0].label if i.operands and isinstance(i.operands[0], LabelOp) else None
-        if i.mnemonic == "ret" or (
+        if i.table is not None:  # a match: every entry of its table
+            succ.append(sorted({labels[t] for t in i.table.targets if t in labels}))
+        elif i.mnemonic == "ret" or (
             i.mnemonic == "call" and isinstance(i.operands[0], LabelOp) and i.operands[0].noreturn
         ):
             succ.append([])  # abort(), exit(): nothing runs after

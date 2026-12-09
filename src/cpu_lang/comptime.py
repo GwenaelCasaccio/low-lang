@@ -402,6 +402,11 @@ def _block(
                         st, cond=_cond(st.cond, env), then=block(st.then, env), orelse=block(st.orelse, env)
                     )
                 )
+            case s.Match(value, arms, line):
+                folded = tuple(
+                    s.Arm(tuple(_expr(v, env, a.line) for v in a.values), block(a.body, env), a.line) for a in arms
+                )
+                out.append(s.Match(_expr(value, env, line), folded, line))
     return tuple(out)
 
 

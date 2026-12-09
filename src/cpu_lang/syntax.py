@@ -361,6 +361,25 @@ class If:
 
 
 @dataclass(frozen=True)
+class Arm:
+    """`1, 2 => { ... }` in a match; `else => { ... }`: no values."""
+
+    values: tuple[Expr, ...]
+    body: tuple[Stmt, ...]
+    line: int
+
+
+@dataclass(frozen=True)
+class Match:
+    """`match (op) { 0 => { ... } 1, 2 => { ... } else => { ... } }`: one arm runs, no fall-through.
+    Dense values: a jump table and one indirect jump; sparse ones: a chain of cmp / je."""
+
+    value: Expr
+    arms: tuple[Arm, ...]
+    line: int
+
+
+@dataclass(frozen=True)
 class Distribution:
     """Contents of a buffer: uniform(lo, hi), sorted(lo, hi), const(v), ramp(start, step)."""
 
@@ -472,6 +491,7 @@ type Stmt = (
     | Break
     | Continue
     | Assert
+    | Match
 )
 
 

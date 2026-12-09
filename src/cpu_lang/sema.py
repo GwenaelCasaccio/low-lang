@@ -23,6 +23,7 @@ from cpu_lang.ir import (
     IrLoop,
     IrNode,
     IrOperand,
+    JumpTable,
     LabelOp,
     Level,
     MemOp,
@@ -80,6 +81,7 @@ class _Fn:
     readonly: set[str] = field(default_factory=set)  # const globals (in .rodata)
     signatures: dict[str, s.Function] = field(default_factory=dict)  # functions of the program
     pool: dict[tuple[str, int, float], s.Global] = field(default_factory=dict)  # float literals (.rodata)
+    tables: list[JumpTable] = field(default_factory=list)  # jump tables of the match statements
     loop_stack: list[_LoopLabels] = field(default_factory=list)  # enclosing loops: break / continue
     ret: exprs.Type | None = None  # `-> type`: type of the result
     rets: list[exprs.Type] | None = None  # `-> (u64, f64)`: types of the results
@@ -439,6 +441,8 @@ def _focus(fn: _Fn, stmt: s.Stmt) -> None:
                     fn.owner[c] = result
         case s.If(cond=c) | s.Loop(cond=c):
             fn.focus(exprs.cond_names(c))
+        case s.Match(value=value):
+            fn.focus(exprs.names_of(value))
 
 
 def _lower_block(fn: _Fn, stmts: tuple[s.Stmt, ...]) -> list[IrNode]:
@@ -480,6 +484,8 @@ def _lower_block(fn: _Fn, stmts: tuple[s.Stmt, ...]) -> list[IrNode]:
                 out.extend(_lower_break(fn, stmt))
             case s.If():
                 out.extend(_lower_if(fn, stmt))
+            case s.Match():
+                out.extend(_lower_match(fn, stmt))
     return out
 
 
@@ -597,6 +603,27 @@ def _lower_if(fn: _Fn, stmt: s.If) -> list[IrNode]:
         out.append(IrLabel(else_label))
         out += _lower_block(fn, stmt.orelse)
     out.append(IrLabel(end_label))
+    return out
+
+
+def _lower_match(fn: _Fn, stmt: s.Match) -> list[IrNode]:
+    """match: the dispatch (a jump table or compares, exprs.lower_match_dispatch), then each arm
+    under its label, ending with a jump to the end (no fall-through)."""
+    k = fn.if_count
+    fn.if_count += 1
+    base = f".L{fn.name}_match{k}"
+    end = f"{base}_end"
+    labels = [f"{base}_arm{j}" if arm.values else f"{base}_else" for j, arm in enumerate(stmt.arms)]
+    out: list[IrNode] = list(exprs.lower_match_dispatch(fn, stmt, labels, end, f"{base}_table"))
+    for j, (arm, label) in enumerate(zip(stmt.arms, labels, strict=True)):
+        out.append(IrLabel(label))
+        body = _lower_block(fn, arm.body)
+        out += body
+        last = body[-1] if body else None
+        final = j == len(stmt.arms) - 1  # the last arm falls through to the end
+        if not final and not (isinstance(last, IrInstr) and last.mnemonic in {"jmp", "ret"}):
+            out.append(IrInstr("jmp", (LabelOp(end),), arm.line, "jmp <fin du match>"))
+    out.append(IrLabel(end))
     return out
 
 
@@ -1059,6 +1086,7 @@ def analyze(module: s.Module, *, avx512: bool = False) -> tuple[Program, list[Di
                 ir.aligns[p.name] = (entry, p.align, p.line)
         ir.stack_args = dict(fn.alloc.stack_args)
         ir.stack = _frame(f, fn)
+        ir.tables = list(fn.tables)
         ir.globals = {g.name: g for g in module.globals if g.symbol}
         ir.globals |= {g.name: g for g in pool.values()}  # float literals: the interpreter compares with them
         return ir

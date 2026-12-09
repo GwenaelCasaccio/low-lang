@@ -82,6 +82,7 @@ def functions_asm(fns: list[IrFunction], mark: Marker | None = None) -> str:
     for fn in fns:
         out += ["    .p2align 6", f"{fn.name}:"]
         _emit(fn.body, out, mark)
+        out += jump_tables(fn)
     return "\n".join([*out, ""])
 
 
@@ -101,10 +102,22 @@ def generate(
         stubs = _align_checks(f, out) if check_align else []
         _emit(f.body, out, debug=debug is not None)
         out += stubs
+        out += jump_tables(f)
         out.append(f"    .size {f.name}, .-{f.name}")
     out += data_sections(program.globals)
     out += ["", '    .section .note.GNU-stack,"",@progbits', ""]
     return "\n".join(out)
+
+
+def jump_tables(f: IrFunction) -> list[str]:
+    """The tables of the match statements: 32-bit offsets of the targets from the table, as gcc
+    does (no relocation: valid in a position-independent executable)."""
+    out: list[str] = []
+    for t in f.tables:
+        out += ["    .section .rodata", "    .p2align 2", f"{t.label}:"]
+        out += [f"    .long {target} - {t.label}" for target in t.targets]
+        out.append("    .text")
+    return out
 
 
 def _align_checks(f: IrFunction, out: list[str]) -> list[str]:

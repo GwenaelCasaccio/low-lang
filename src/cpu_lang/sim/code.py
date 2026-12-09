@@ -81,6 +81,9 @@ def loop_code(fn: IrFunction, loop: IrLoop, program: Program | None = None) -> C
 
 
 def _renamed(instr: IrInstr, function: str) -> IrInstr:
+    if instr.table is not None:  # a match's indirect jump: its targets
+        t = instr.table
+        return dataclasses.replace(instr, table=dataclasses.replace(t, targets=tuple(x + RENAMED for x in t.targets)))
     label = target(instr)
     if label is None or instr.mnemonic == "call" or label == function:
         return instr

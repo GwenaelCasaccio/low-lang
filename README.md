@@ -546,6 +546,12 @@ fn count(a: rdi, n: rsi) {
 - **Exécution** : l'interpréteur suit le vrai flot de contrôle. Il lit les valeurs des tableaux
   décrits dans `@data`. Pour un branchement profilé, il tire l'issue (tirage déterministe).
   Si une issue dépend d'une valeur inconnue sans profil, la simulation est refusée.
+- **Sauts indirects** (le `jmp` d'un `match`) : la cible est prédite. Sans historique
+  (`bimodal`, `gshare`), le BTB redonne la dernière cible de ce saut. Avec `tage` (défaut),
+  trois tables étiquetées indexées par le chemin récent (issues des sauts conditionnels et
+  cibles des sauts indirects, 8, 32 et 128 bits), comme ITTAGE simplifié. Dans la table des
+  branchements, la ligne du saut indirect donne le nombre de cibles et la part de la plus
+  fréquente.
 - **Flottants et vecteurs** (`sim/vector.py`) : un registre vectoriel y est une liste de voies
   (flottant, entier ou inconnu). Sont suivis : chargements (contenus `@data`, globales et
   constantes `.rodata`, flottants spillés sur la pile), diffusions, `+ - * /`, min, max, racine,
@@ -620,6 +626,36 @@ label après la boucle) et un compte à rebours, qui exige `signed`. `sum_rows` 
   arrière ; écrire `if (...) { break }`), et `@branch` ne s'applique qu'à une comparaison
   simple. Dans une boucle qui a un `break` ou un `continue`, aucune variable n'est « neuve à
   chaque itération » pour l'allocateur : le saut pourrait éviter son écriture.
+
+### Aiguillage : `match`
+
+```
+match (op) {
+    0 => { acc += 1 }
+    ADD, 2 => { acc = acc * 3 }       // plusieurs valeurs, ou une const
+    else => { acc -= 1 }              // facultatif, en dernier
+}
+```
+
+Un seul bras s'exécute, sans retombée dans le suivant ; `break` / `continue` visent la boucle
+qui contient le `match`. Les valeurs sont des constantes entières. Le choix de la compilation est
+annoncé dans l'assembleur :
+
+- **valeurs denses** (au moins 4, l'étendue au plus le double de leur nombre) : une table de
+  sauts comme gcc la construit, sans relocation, `cmp op, 5 ; ja else ; lea rcx, [rip + table] ;
+  movsxd rdx, dword [rcx + op*4] ; add rcx, rdx ; jmp rcx`
+  (`# 5: match (op)  [table de sauts : 6 entrées, 1 saut indirect]`). Les trous de la table vont
+  au `else`, des valeurs négatives ou décalées sont ramenées à 0 (`add idx, 2`) ;
+- **valeurs dispersées** : `cmp op, 10 ; je …` pour chacune, puis `jmp else`
+  (`[2 comparaison(s) : valeurs dispersées]`).
+
+Le `jmp rcx` est un saut indirect : le prédicteur doit en deviner la **cible**, pas seulement
+« pris ou non ». Le simulateur suit la vraie cible (l'interpréteur lit l'index dans le registre)
+et la prédit avec un modèle de type ITTAGE (voir *Branchements*). Pour une mini VM qui lit un
+opcode par itération : des opcodes aléatoires parmi 5 font 0,8 mauvaise prédiction par
+itération (24 c/itér. sur Golden Cove), une séquence qui se répète (0, 1, 2, 3, 0…) est apprise
+(2,8 c/itér.). Le rapport montre aussi le coût du test de bornes : un opcode hors table (le
+`else`) est un `ja` pris, mal prédit à son tour.
 
 ### Entiers étroits, conversions, division
 
@@ -1306,6 +1342,7 @@ src/cpu_lang/
 - [ ] Coût du faux partage sur les stores (store buffer, fusion) : à modéliser et calibrer
 - [x] Allocation appel par appel ; arguments en copie parallèle ; résultat dans rax / xmm0
 - [x] Plusieurs résultats (`-> (u64, u64)` dans rax:rdx, xmm0:xmm1), reçus en copie parallèle
+- [x] `match` : table de sauts (relative, comme gcc) ou comparaisons ; saut indirect prédit (ITTAGE simplifié)
 - [x] Recherche vectorisée (`@vectorize while`) : vcmpps / vpcmpeqd + vmovmskps + tzcnt
 - [x] Structs : copie annotée (`@copy`), variable locale `var it: Item` dans le cadre ; pas de
   passage par valeur (erreur avec son coût)

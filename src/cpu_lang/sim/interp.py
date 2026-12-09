@@ -204,6 +204,20 @@ class _Machine:
         self.regs["rsp"] = (rsp + 8) & MASK
         return self.stack.get(rsp)
 
+    def table_target(self, instr: IrInstr) -> str:
+        """The label a match's `jmp` goes to: the entry of its index register."""
+        assert instr.table is not None
+        reg = RegOp(instr.table.index)
+        if not self.known(reg):
+            raise InterpError(
+                f"ligne {instr.line}: la valeur du match dépend d'une valeur mémoire inconnue. "
+                "Décris le contenu du tableau (@data(code = uniform(0, 7)))"
+            )
+        k = self.read(reg)
+        if not 0 <= k < len(instr.table.targets):
+            raise InterpError(f"ligne {instr.line}: entrée {k} hors de la table du match")
+        return instr.table.target(k)
+
     def cond(self, mnemonic: str) -> bool | None:
         """Condition of a jcc/setcc/cmovcc; None if the flags depend on an unknown value."""
         if self.flags is None:
@@ -487,6 +501,9 @@ def _start(fn: IrFunction, loop: IrLoop, data: dict[str, int]) -> _Machine:
             raise InterpError("la fonction se termine sans entrer dans la boucle simulée (avec ces données)")
         instr = instrs[pc]
         m = instr.mnemonic
+        if instr.table is not None:  # a match: the entry its index register selects
+            pc = labels[machine.table_target(instr)]
+            continue
         if m in isa.JCC or m == "jmp":
             label = instr.operands[0]
             assert isinstance(label, LabelOp)
@@ -516,6 +533,8 @@ class Execution:
     paths: list[tuple[int, ...]] = field(default_factory=list)  # per iteration: executed instruction indices
     branches: list[tuple[int, int, bool]] = field(default_factory=list)  # (iteration, idx, taken)
     accesses: list[tuple[int, int, int, int, bool]] = field(default_factory=list)  # (it, idx, addr, size, store)
+    # indirect jumps (a match): position in `branches` -> entry of the table taken (the target)
+    targets: dict[int, int] = field(default_factory=dict)
 
 
 class _ProfileDraw:
@@ -613,6 +632,11 @@ def execute(
                     if it >= max_iterations:
                         out.truncated = True
                         break
+        elif instr.table is not None:  # a match's indirect jump: its target is an event of its own
+            target = machine.table_target(instr)
+            out.branches.append((it, pc, True))
+            out.targets[len(out.branches) - 1] = instr.table.targets.index(target)
+            nxt = labels.get(target)
         elif m == "jmp":
             nxt = labels.get(_label(instr))
         elif m == "call":

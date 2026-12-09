@@ -82,6 +82,19 @@ class BranchInfo:
 
 
 @dataclass(frozen=True)
+class JumpTable:
+    """`jmp r` of a match: the entry number is in `index`, entry k goes to `targets[k]`. The
+    table itself (`label`, .rodata) holds the offsets of the targets from its own address."""
+
+    label: str
+    targets: tuple[str, ...]
+    index: str  # canonical register holding the entry number
+
+    def target(self, k: int) -> str:
+        return self.targets[k]
+
+
+@dataclass(frozen=True)
 class IrInstr:
     mnemonic: str
     operands: tuple[IrOperand, ...]
@@ -89,6 +102,7 @@ class IrInstr:
     source: str  # as written by the user, with variable names
     branch: BranchInfo | None = None
     origin: str | None = None  # the expression statement this instruction was generated from
+    table: JumpTable | None = None  # an indirect jump through a match's table
 
 
 @dataclass(frozen=True)
@@ -208,6 +222,7 @@ class IrFunction:
     module: str | None = None  # `import std.mem`: the module it comes from (None: the file itself)
     # `a: ptr<f32> align 32`: parameter -> (where it is at the entry: register or [rsp + k], N, line)
     aligns: dict[str, tuple[str, int, int]] = field(default_factory=dict)
+    tables: list[JumpTable] = field(default_factory=list)  # jump tables of the match statements (.rodata)
 
     def loops(self) -> list[IrLoop]:
         found: list[IrLoop] = []

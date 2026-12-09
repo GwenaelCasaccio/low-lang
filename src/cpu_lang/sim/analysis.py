@@ -391,13 +391,13 @@ def analyze_loop(
                 b = position[i]
                 if not out or out[-1] != b or len(body[b].instrs) == 1:
                     out.append(b)
-                if instrs[i].mnemonic in isa.JCC:
+                if instrs[i].mnemonic in isa.JCC or instrs[i].table is not None:  # a match: indirect
                     jumps.append(len(out) - 1)
             return tuple(out), jumps
 
         converted = {it: to_path(run.paths[it]) for it in set(window)}
         paths = [converted[it][0] for it in window]
-        misses = predictor.mispredictions(predictor_kind, run.branches)
+        misses = predictor.mispredictions(predictor_kind, run.branches, targets=run.targets)
         by_it: dict[int, list[int]] = {}  # iteration -> occurrence numbers (among its jumps) mispredicted
         seen: dict[int, int] = {}
         for (it, _, _), miss in zip(run.branches, misses, strict=True):
@@ -629,11 +629,15 @@ def _weights(body: list[LoweredInstr], paths: list[tuple[int, ...]] | None) -> l
 
 def _branch_stats(code: Code, run: Execution, misses: list[bool]) -> list[BranchStat]:
     agg: dict[int, list[int]] = {}  # idx -> [executions, taken, mispredicted]
-    for (_, idx, taken), miss in zip(run.branches, misses, strict=True):
+    entries: dict[int, dict[int, int]] = {}  # indirect jump -> entry -> times
+    for n, ((_, idx, taken), miss) in enumerate(zip(run.branches, misses, strict=True)):
         a = agg.setdefault(idx, [0, 0, 0])
         a[0] += 1
         a[1] += int(taken)
         a[2] += int(miss)
+        if n in run.targets:
+            counts = entries.setdefault(idx, {})
+            counts[run.targets[n]] = counts.get(run.targets[n], 0) + 1
     out: list[BranchStat] = []
     n = max(1, run.iterations)
     for idx, (execs, n_taken, n_miss) in sorted(agg.items()):
@@ -643,6 +647,12 @@ def _branch_stats(code: Code, run: Execution, misses: list[bool]) -> list[Branch
         kind = "boucle" if code.is_back_edge(instr) else ("if" if is_if else "saut")
         # if: share where the source condition holds (the jump skips the block when it is false)
         true_share = 1 - n_taken / execs if is_if else n_taken / execs
+        if idx in entries:  # a match: the share of its most frequent target, and how many there are
+            kind = "indirect"
+            true_share = max(entries[idx].values()) / execs  # shown in the "condition vraie" column
+            text_extra = f"  [{len(entries[idx])} cible(s) ; colonne : part de la plus fréquente]"
+        else:
+            text_extra = ""
         profiled = info is not None and info.profile is not None
         source = "boucle" if kind == "boucle" else ("profil" if profiled else "données")
         text = instr.source
@@ -650,6 +660,7 @@ def _branch_stats(code: Code, run: Execution, misses: list[bool]) -> list[Branch
             text = f"{code.owner[idx]}: {text}"
         if info is not None and info.profile is not None:
             text += f"  @branch({info.profile})"
+        text += text_extra
         out.append(BranchStat(instr.line, text, kind, source, execs / n, true_share, n_miss / execs))
     return out
 
@@ -697,7 +708,7 @@ def _taken_hint(r: LoopReport) -> str:
     advice = []
     if r.code is not None and r.code.callees:
         advice.append(f"recopie {', '.join(r.code.callees)} dans la boucle (call + ret = 2 sauts pris)")
-    if any(b.kind != "boucle" and b.condition_true < 0.5 for b in r.branches):
+    if any(b.kind in ("if", "saut") and b.condition_true < 0.5 for b in r.branches):
         advice.append("organise les tests pour que le cas fréquent ne saute pas")
     advice.append("déroule la boucle (un saut arrière pour plusieurs éléments)")
     return (

@@ -68,6 +68,7 @@ block: "{" _NL stmt* "}"
      | comptime_let
      | loop
      | if_stmt
+     | match_stmt
      | call_stmt
      | return_stmt
      | while_stmt
@@ -160,6 +161,11 @@ red_opt: NAME "=" (INT | NAME)
 for_each: expect* "for" NAME "in" operand ".." operand ("," red_opt)* block _NL
 // cycles_per_iter <= 2 | bottleneck == ports | gracemont: cycles_per_iter <= 3 (one core only)
 expect: "@expect" "(" [NAME ":"] NAME CMPOP (NUMBER | NAME) ")" _NL
+
+// match (op) { 0 => { ... } 1, 2 => { ... } else => { ... } }: a jump table when the values are dense
+match_stmt: "match" "(" expr ")" "{" _NL match_arm+ "}" _NL
+match_arm: expr ("," expr)* "=>" block _NL
+         | "else" "=>" block _NL -> match_else
 
 // if (cond) { ... } else { ... }  ->  cmp + jcc (inverse) + jmp
 if_stmt: branch_attr? "if" "(" bcond ")" block else_part? _NL
