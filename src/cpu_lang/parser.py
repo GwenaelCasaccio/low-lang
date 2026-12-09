@@ -44,6 +44,7 @@ class _Variadic:
 class _Import:
     name: str
     line: int
+    alias: str | None = None
 
 
 class ParseError(Exception):
@@ -80,7 +81,7 @@ class _ToSyntax(Transformer[Token, s.Module]):
             elif isinstance(item, _Extern):
                 module.externs.append(item.function)
             elif isinstance(item, _Import):
-                module.imports.append((item.name, item.line))
+                module.imports.append((item.name, item.line, item.alias))
             elif isinstance(item, s.Test):
                 module.tests.append(item)
             else:
@@ -95,7 +96,10 @@ class _ToSyntax(Transformer[Token, s.Module]):
         return s.Assert(ch[0], meta.line)
 
     def import_decl(self, meta: Meta, ch: list[Token]) -> _Import:
-        return _Import(str(ch[0]), meta.line)
+        name, alias = ch
+        if alias is not None and "." in str(alias):
+            raise ParseError(f"import {name} as {alias} : un nom simple après as", meta.line, meta.column)
+        return _Import(str(name), meta.line, str(alias) if alias is not None else None)
 
     def target_decl(self, meta: Meta, ch: list[Token | None]) -> tuple[str, str | None]:
         target, uarch = ch

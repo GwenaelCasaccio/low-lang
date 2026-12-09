@@ -6,7 +6,7 @@ start: _NL? (target_decl | import_decl | function | schedule | global_decl | str
 test_decl: "test" STRING block _NL
 
 // import std.mem : std/mem.cl next to this file, else in the library shipped with cpu-lang
-import_decl: "import" NAME _NL
+import_decl: "import" NAME ["as" NAME] _NL   // import std.mem as mem: mem.alloc_f32(n)
 
 // extern fn puts(s: ptr<u8>) -> i32   /   extern fn printf(fmt: ptr<u8>, ...) -> i32
 extern_decl: "extern" "fn" NAME "(" [param ("," param)*] [variadic] ")" ret_type? _NL

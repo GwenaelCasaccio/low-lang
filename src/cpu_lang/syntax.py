@@ -549,5 +549,5 @@ class Module:
     globals: list[Global] = field(default_factory=list)
     structs: list[Struct] = field(default_factory=list)
     externs: list[Function] = field(default_factory=list)
-    imports: list[tuple[str, int]] = field(default_factory=list)  # (module, line)
+    imports: list[tuple[str, int, str | None]] = field(default_factory=list)  # (module, line, alias)
     tests: list[Test] = field(default_factory=list)  # `test "nom" { ... }`: run by `cpu-lang test`

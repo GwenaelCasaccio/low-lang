@@ -1,12 +1,15 @@
 from __future__ import annotations
 
+import shutil
 from pathlib import Path
 
 import pytest
 
-from cpu_lang import parser
+from cpu_lang import parser, testing
 from cpu_lang.ir import Level
 from cpu_lang.sema import analyze
+
+needs_cc = pytest.mark.skipif(shutil.which("cc") is None, reason="cc absent")
 
 SOMME = """fn somme(a: ptr<u64>, n: u64) -> u64 {
     var s: u64 = 0
@@ -57,3 +60,54 @@ def test_import_errors(tmp_path: Path, files: dict[str, str], src: str, message:
         parser.parse(src, base=base)
     assert message in info.value.message
     assert info.value.line == 1
+
+
+ALIASED = """import std.reduce as r
+import std.mem as mem
+
+global F: [f32; 4] = [1.0, 2.0, 3.0, 4.0]
+
+fn sum_f32(a: ptr<f32>, n: u64) -> f32 {
+    var s: f32 = 100.0
+    return s
+}
+
+test "espaces de noms" {
+    assert(sum_f32(F, 4) == 100.0)
+    assert(r.sum_f32(F, 4) == 10.0)
+    var p: ptr<f32> = mem.alloc_f32(16)
+    p[0] = 2.5
+    assert(r.max_f32(p, 1) == 2.5)
+    mem.free(ptr<u8>(p))
+}
+"""
+
+
+@needs_cc
+def test_import_as_keeps_names_apart(tmp_path: Path) -> None:
+    """Own sum_f32 and r.sum_f32 side by side; mem.free reaches the C symbol free."""
+    path = tmp_path / "ns.cl"
+    path.write_text(ALIASED)
+    outcomes, diags, _ = testing.run(path)
+    assert not [d for d in diags if d.level is Level.ERROR], diags
+    assert [o.ok for o in outcomes] == [True], outcomes
+
+
+def test_aliased_module_renames_its_own_calls(tmp_path: Path) -> None:
+    (tmp_path / "lib.cl").write_text(
+        "global K: u64 = 3\n\nfn helper(x: u64) -> u64 {\n    return x + K\n}\n\n"
+        "fn twice(x: u64) -> u64 {\n    var K: u64 = 1\n    var y: u64 = helper(x)\n    return y + K\n}\n"
+    )
+    src = "import lib\nimport lib as l\n\nfn main(x: u64) -> u64 {\n    var a: u64 = l.twice(x)\n    return a\n}\n"
+    m = parser.parse(src, base=tmp_path)
+    names = sorted(f.name for f in m.functions)
+    assert names == ["helper", "l.helper", "l.twice", "main", "twice"]
+    twice = next(f for f in m.functions if f.name == "l.twice")
+    body = " ".join(map(str, twice.body))
+    assert "l.helper(x)" in body and "y + K" in body  # the local K hides l.K: not renamed
+    assert {g.name for g in m.globals} == {"K", "l.K"}
+
+
+def test_alias_is_a_simple_name(tmp_path: Path) -> None:
+    with pytest.raises(parser.ParseError, match="un nom simple après as"):
+        parser.parse("import std.mem as a.b\n", base=tmp_path)

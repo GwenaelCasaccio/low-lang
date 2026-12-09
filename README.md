@@ -759,6 +759,12 @@ circulaire est signalé. Chaque module est d'abord vérifié seul, et une erreur
 dans son propre fichier (`import bad : bad.cl:2: nom inconnu 'y'`). Les fonctions importées
 sont compilées et liées ; `sim` n'analyse que les boucles du fichier donné, sauf `-f nom`.
 
+`import std.reduce as r` garde les noms à part : les fonctions et globales du module
+deviennent `r.sum_f32`, `r.X` (dans le module aussi : ses propres appels suivent, une variable
+locale du même nom n'est pas touchée), et le programme peut avoir son propre `sum_f32`. Les
+`extern` (symboles C) et les structs restent globaux ; `mem.free(p)` atteint `free`. Les
+symboles de l'assembleur portent le préfixe (`r.sum_f32:`), visibles dans `perf` et `gdb`.
+
 ### Test différentiel : `cpu-lang fuzz`
 
 ```

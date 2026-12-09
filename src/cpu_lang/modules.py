@@ -3,7 +3,9 @@
 A module is a .cl file. `import a.b` looks for a/b.cl next to the importing file, then in the
 library shipped with cpu-lang (cpu_lang/lib: the standard library, `std.*`). Its functions,
 externs, structs and globals join the program under their own names (one flat namespace, as in
-C): a name defined twice is an error. Its tests are not imported, nor the globals only they
+C): a name defined twice is an error. `import std.mem as mem` keeps them apart: its functions
+and globals are `mem.alloc_f32`, `mem.X` (also inside the module), only its externs (C
+symbols: malloc) and structs stay global. Its tests are not imported, nor the globals only they
 use. Each module is checked on its own first, so that an error in it is reported in its own
 file. Imported functions are compiled and linked, but `sim` only
 analyzes the loops of the file it is given (`-f` names an imported one).
@@ -11,7 +13,7 @@ analyzes the loops of the file it is given (`-f` names an imported one).
 
 from __future__ import annotations
 
-from dataclasses import replace
+from dataclasses import fields, is_dataclass, replace
 from pathlib import Path
 
 from cpu_lang import syntax as s
@@ -39,17 +41,17 @@ def resolve(module: s.Module, base: Path | None, *, _seen: tuple[Path, ...] = ()
     from cpu_lang import parser, sema  # noqa: PLC0415  (parser calls this module)
     from cpu_lang.ir import Level  # noqa: PLC0415
 
-    done: set[Path] = set()
-    for name, line in module.imports:
+    done: set[tuple[Path, str | None]] = set()
+    for name, line, alias in module.imports:
         path = find(name, base)
         if path is None:
             raise ModuleError(f"import {name} : module introuvable ({Path(*name.split('.'))}.cl)", line)
         path = path.resolve()
         if path in _seen:
             raise ModuleError(f"import {name} : import circulaire ({path.name})", line)
-        if path in done:
+        if (path, alias) in done:
             continue
-        done.add(path)
+        done.add((path, alias))
         try:
             sub = parser.parse(path.read_text(), expand=False, base=path.parent, _seen=(*_seen, path))
         except parser.ParseError as e:
@@ -58,8 +60,57 @@ def resolve(module: s.Module, base: Path | None, *, _seen: tuple[Path, ...] = ()
         errors = [d for d in diags if d.level is Level.ERROR]
         if errors:
             raise ModuleError(f"import {name} : {path}:{errors[0].line}: {errors[0].message}", line)
+        if alias is not None:
+            sub = _prefixed(sub, alias)
+            # mem.free(p): an extern of the module is its C symbol, reached through the alias too
+            c_names = {f"{alias}.{e.name}": e.name for e in sub.externs}
+            module.functions[:] = [_renamed(f, c_names, frozenset()) for f in module.functions]
+            module.tests[:] = [_renamed(x, c_names, frozenset()) for x in module.tests]
         _merge(module, sub, name, line, path)
     return module
+
+
+def _prefixed(sub: s.Module, alias: str) -> s.Module:
+    """The module's functions and globals under `alias.` : declarations, calls, uses (a local
+    variable of the same name hides a global, and is left alone)."""
+    from cpu_lang.comptime import local_names  # noqa: PLC0415
+
+    names = {f.name: f"{alias}.{f.name}" for f in sub.functions}
+    names |= {g.name: f"{alias}.{g.name}" for g in sub.globals}
+    functions = [
+        replace(_renamed(f, names, local_names(f)), name=names[f.name], module=f.module or alias) for f in sub.functions
+    ]
+    globals_ = [replace(g, name=names[g.name]) for g in sub.globals]
+    tests = [_renamed(t, names, frozenset()) for t in sub.tests]
+    return replace(sub, functions=functions, globals=globals_, tests=tests)
+
+
+def _renamed[T](node: T, names: dict[str, str], local: frozenset[str] | set[str]) -> T:
+    """node with the names of `names` replaced, where they designate the module's own."""
+    match node:
+        case s.Name(ident) if ident in names and ident not in local:
+            return s.Name(names[ident])  # type: ignore[return-value]
+        case s.FnCall(fn, args):
+            return s.FnCall(names.get(fn, fn), _renamed(args, names, local))  # type: ignore[return-value]
+        case s.Index(base, index, field) if base in names and base not in local:
+            return s.Index(names[base], _renamed(index, names, local), field)  # type: ignore[return-value]
+        case s.MemTerm(name=n) if n in names and n not in local:
+            return replace(node, name=names[n])
+        case s.AddrOf(symbol) if symbol in names:
+            return s.AddrOf(names[symbol])  # type: ignore[return-value]
+        case tuple():
+            return tuple(_renamed(x, names, local) for x in node)  # type: ignore[return-value]
+        case list():
+            return [_renamed(x, names, local) for x in node]  # type: ignore[return-value]
+    if is_dataclass(node) and not isinstance(node, type):
+        changes = {}
+        for f in fields(node):
+            value = getattr(node, f.name)
+            new = _renamed(value, names, local)
+            if new is not value:
+                changes[f.name] = new
+        return replace(node, **changes) if changes else node
+    return node
 
 
 def _merge(into: s.Module, sub: s.Module, name: str, line: int, path: Path) -> None:
