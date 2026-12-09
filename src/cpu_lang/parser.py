@@ -493,6 +493,11 @@ class _ToSyntax(Transformer[Token, s.Module]):
             raise ParseError(f"const {name}: une valeur est nécessaire", line, meta.column)
         return s.Global(str(name), str(kind), None, values, const, line)
 
+    def fn_kind(self, meta: Meta, ch: list[Any]) -> str:
+        *params, ret = ch
+        kinds = [str(p) for p in params if p is not None]
+        return f"fn({','.join(kinds)})" + (f"->{ret}" if ret is not None else "")
+
     def ptr_kind(self, meta: Meta, ch: list[Any]) -> str:
         base, elem = ch
         if str(base) != "ptr":

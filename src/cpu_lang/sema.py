@@ -6,7 +6,7 @@ import dataclasses
 from collections.abc import Iterator
 from dataclasses import dataclass, field
 
-from cpu_lang import alignment, calls, conditions, exprs, isa, structvars
+from cpu_lang import alignment, calls, conditions, exprs, fnptrs, isa, structvars
 from cpu_lang import syntax as s
 from cpu_lang.comptime import local_names
 from cpu_lang.ir import (
@@ -1043,6 +1043,9 @@ def analyze(module: s.Module, *, avx512: bool = False) -> tuple[Program, list[Di
     module, folded = exprs.fold_sizes(module)  # size_of(Node), align_of(Node): constants
     for line, msg, f in folded:
         diags.append(Diagnostic(Level.ERROR, line, msg, file=f.source))
+    module, addresses = fnptrs.rewrite(module)  # &f, h(x) through a variable of type fn(...)
+    for line, msg, f in addresses:
+        diags.append(Diagnostic(Level.ERROR, line, msg, file=f.source))
     module, by_value = structvars.by_value(module)  # var it: Item -> a one-element array in the frame
     for line, msg, f in by_value:
         diags.append(Diagnostic(Level.ERROR, line, msg, file=f.source))
@@ -1092,7 +1095,8 @@ def analyze(module: s.Module, *, avx512: bool = False) -> tuple[Program, list[Di
         outgoing = 0
         call_writes: dict[str, frozenset[str]] = {}  # callee -> registers a call to it writes
         for call in typed:  # arguments and result of a typed call: written at each call
-            if (callee := signatures.get(call.fn)) is None:
+            callee = exprs.indirect_signature(call) if call.via is not None else signatures.get(call.fn)
+            if callee is None:
                 clobbered |= written(call.fn)
                 continue
             regs = set(written(call.fn)) | calls.RETURN_REGS  # extern: every caller-saved register
@@ -1216,7 +1220,7 @@ def analyze(module: s.Module, *, avx512: bool = False) -> tuple[Program, list[Di
     while changed:
         changed = False
         for name, ir in lowered.items():
-            new = calls.written_by(ir, lambda n: writes.get(n, set()))
+            new = calls.written_by(ir, lambda n: writes[n] if n in lowered else written(n))  # extern, indirect: all
             if new != writes[name]:
                 writes[name], changed = new, True
     for ir in lowered.values():

@@ -47,12 +47,22 @@ def target(instr: IrInstr) -> str | None:
     return op.label if isinstance(op, LabelOp) else None
 
 
+def _no_indirect(instrs: list[IrInstr]) -> None:
+    for i in instrs:
+        if i.mnemonic == "call" and target(i) is None:
+            raise CodeError(
+                f"appel indirect ({i.source}, ligne {i.line}) : la fonction appelée n'est connue qu'à "
+                "l'exécution, la boucle n'est pas simulée"
+            )
+
+
 def loop_code(fn: IrFunction, loop: IrLoop, program: Program | None = None) -> Code:
     instrs = loop.instrs()
     originals = list(instrs)
     labels = loop.labels()
     owner = [fn.name] * len(instrs)
     pending = [target(i) for i in instrs if i.mnemonic == "call"]
+    _no_indirect(instrs)
     seen: set[str] = set()
     while pending:
         name = pending.pop(0)
@@ -76,6 +86,7 @@ def loop_code(fn: IrFunction, loop: IrLoop, program: Program | None = None) -> C
         instrs = instrs + copies
         originals += body
         owner += [name] * len(body)
+        _no_indirect(body)
         pending += [target(i) for i in body if i.mnemonic == "call"]
     return Code(instrs, labels, loop.label, len(loop.instrs()), owner, originals)
 

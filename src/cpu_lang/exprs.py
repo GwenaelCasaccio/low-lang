@@ -311,8 +311,49 @@ def ext_load(elem: str) -> tuple[str, int]:
     return ("movsx", 64) if t.signed else ("movzx", 32)
 
 
+def fn_signature(kind: str) -> tuple[list[str], str | None] | None:
+    """`fn(u64,ptr<u8>)->u64` (as the parser writes it): its parameter kinds and its result."""
+    depth, end = 0, None
+    for k, c in enumerate(kind):
+        depth += c in "(<"
+        depth -= c in ")>"
+        if c == ")" and depth == 0:
+            end = k
+            break
+    if not kind.startswith("fn(") or end is None:
+        return None
+    inner, rest = kind[3:end], kind[end + 1 :]
+    params: list[str] = []
+    depth, start = 0, 0
+    for k, c in enumerate(inner):
+        depth += c in "(<"
+        depth -= c in ")>"
+        if c == "," and depth == 0:
+            params.append(inner[start:k])
+            start = k + 1
+    if inner:
+        params.append(inner[start:])
+    if rest and not rest.startswith("->"):
+        return None
+    return params, (rest[2:] or None)
+
+
+def indirect_signature(call: s.FnCall) -> s.Function | None:
+    """The callee of h(x), h of type fn(...): a function without body, as an extern is."""
+    sig = fn_signature(call.via or "")
+    if sig is None:
+        return None
+    params, ret = sig
+    return s.Function(
+        call.fn, tuple(s.Param(f"arg{k + 1}", kind, 0) for k, kind in enumerate(params)), (), 0, ret=ret, extern=True
+    )
+
+
 def type_of(kind: str) -> Type | None:
     """A type name (`f32x8`, `ptr<f32>`), None if it is not one (a register, a mistake)."""
+    if kind.startswith("fn(") and fn_signature(kind) is not None:
+        ELEM_SIZE.setdefault(kind, 8)  # in an array, a table of functions: 8 bytes each
+        return Type(kind, RegClass.GPR, 64)
     if kind.startswith("ptr<") and kind.endswith(">") and kind[4:-1].startswith("ptr<"):
         if type_of(kind[4:-1]) is None:
             return None
@@ -391,7 +432,12 @@ def _names(e: s.Expr | s.Operand | None) -> Iterator[str]:
             yield from _names(value)
         case s.Call(_, arg) | s.Convert(_, arg) | s.Ref(arg):
             yield from _names(arg)
-        case s.FnCall(_, args) | s.Values(args):
+        case s.FnCall(fn, args, via):
+            if via is not None:
+                yield fn  # an indirect call reads the variable holding the address
+            for a in args:
+                yield from _names(a)
+        case s.Values(args):
             for a in args:
                 yield from _names(a)
 
@@ -1535,7 +1581,7 @@ class Lowerer:
         if t.cls is RegClass.VEC and t.elem != elem:
             raise self.fail(f"types incompatibles: '{what}' est {elem}, l'expression est {t.name}")
         if t.cls is RegClass.GPR:
-            if elem.startswith("f"):
+            if elem in ("f32", "f64"):
                 raise self.fail(f"'{what}' est {elem}: convertis avec {t.name}({what})")
             et = type_of(elem)
             assert et is not None
@@ -2749,7 +2795,7 @@ def lower_call(
     """`target = f(args)` or `f(args)`: arguments in the System V places (integers beyond the 6th
     at the bottom of the frame, [rsp], [rsp + 8]...), call, result from rax / xmm0."""
     low = _lowerer(fn, line, origin)
-    callee = fn.signatures.get(call.fn)
+    callee = indirect_signature(call) if call.via is not None else fn.signatures.get(call.fn)
     if callee is None:
         fn.error(line, f"appel: fonction inconnue '{call.fn}'")
         return []
@@ -2799,7 +2845,18 @@ def lower_call(
                 _load(low, a, t, tmp)
                 low.emit("mov", slot, tmp)
                 low.release(tmp)
-        _load_register_args(low, [(a, t, place) for a, t, place in typed if isinstance(place, str)], loaded)
+        reg_args = [(a, t, place) for a, t, place in typed if isinstance(place, str)]
+        target_op: RegOp | LabelOp | None = None
+        if call.via is not None:  # the address: in its register if no argument overwrites it, else via r11
+            where = fn.names.get(call.fn)
+            info = reg_info(where) if where is not None and call.fn not in fn.spills else None
+            dests = {reg_info(place).canonical for _, _, place in reg_args}  # type: ignore[union-attr]
+            if info is not None and info.cls is RegClass.GPR and info.canonical not in dests | {"rax"}:
+                target_op = RegOp(info.canonical)
+            else:
+                reg_args.append((s.Name(call.fn), TYPES["u64"], "r11"))
+                target_op = RegOp("r11")
+        _load_register_args(low, reg_args, loaded)
         if callee.variadic:  # System V: al = number of vector registers used by a variadic call
             vectors = sum(1 for _, t, place in typed if isinstance(place, str) and t.cls is RegClass.VEC)
             if vectors:
@@ -2810,7 +2867,10 @@ def lower_call(
         label = LabelOp(
             call.fn, callee.extern, noreturn=callee.ret == NORETURN, results=tuple(results) if results else ()
         )
-        ir = IrInstr("call", (label,), line, f"call {call.fn}", origin=origin)
+        if target_op is not None:
+            ir = IrInstr("call", (target_op,), line, f"call {call.fn}", origin=f"{origin}  [appel indirect]")
+        else:
+            ir = IrInstr("call", (label,), line, f"call {call.fn}", origin=origin)
         fn.track(ir)
         low.out.append(ir)
     except _LoweringError:

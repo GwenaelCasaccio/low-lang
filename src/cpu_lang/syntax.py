@@ -113,6 +113,7 @@ class FnCall:
 
     fn: str
     args: tuple[Expr, ...]
+    via: str | None = None  # h(x), h a variable `fn(u64) -> u64`: an indirect call, its type (fnptrs.py)
 
     def __str__(self) -> str:
         return f"{self.fn}({', '.join(str(a) for a in self.args)})"

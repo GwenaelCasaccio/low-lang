@@ -59,6 +59,11 @@ class Kinds:
             case s.Name(n):
                 kind = self.vars.get(n)
                 return None if n in self.arrays else kind
+            case s.FnCall(fn, via=via) if via is not None:  # h(x), h: fn(...) -> u64
+                from cpu_lang import exprs  # noqa: PLC0415
+
+                sig = exprs.fn_signature(via)
+                return sig[1] if sig is not None else None
             case s.FnCall(fn):
                 return self.rets.get(fn)
             case s.Index(base, _, None):
@@ -109,8 +114,9 @@ class _Hoister:
         match e:
             case s.Chained():
                 return self.chain(e, line, out)
-            case s.FnCall(fn, args):  # its own arguments first (g(f(x)))
-                return self.named(s.FnCall(fn, tuple(self.calls(a, line, out) for a in args)), kind, line, out)
+            case s.FnCall(_, args):  # its own arguments first (g(f(x)))
+                inner = dataclasses.replace(e, args=tuple(self.calls(a, line, out) for a in args))
+                return self.named(inner, kind, line, out)
             case s.BinOp(op, lhs, rhs) if op in ("/", "%") and _needs_statement(e, self.kinds):
                 a, b = self.operand(lhs, kind, line, out), self.operand(rhs, kind, line, out)
                 return self.named(s.BinOp(op, a, b), kind, line, out)
@@ -175,10 +181,10 @@ class _Hoister:
             case s.Chained():
                 return self.chain(e, line, out)
             case s.FnCall(fn, args):
-                call = s.FnCall(fn, tuple(self.calls(a, line, out) for a in args))
+                call = dataclasses.replace(e, args=tuple(self.calls(a, line, out) for a in args))
                 if top:
                     return call
-                ret = self.kinds.rets.get(fn)
+                ret = self.kinds.of(call)
                 if ret is not None and ret.startswith("("):  # several results: no single value
                     if not any(line == x[0] for x in self.errors):
                         msg = f"{fn} renvoie {ret} : reçois les résultats, `a, b = {call}`, puis utilise-les"

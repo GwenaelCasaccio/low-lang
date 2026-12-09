@@ -73,6 +73,8 @@ def written_by(fn: IrFunction, callees: Callable[[str], set[str]]) -> set[str]:
             (pushed if i.mnemonic == "push" else popped).add(i.operands[0].info.canonical)
         elif i.mnemonic == "call" and isinstance(i.operands[0], LabelOp):
             out |= callees(i.operands[0].label)
+        elif i.mnemonic == "call":  # indirect: an unknown function, every caller-saved register
+            out |= callees("")
         else:
             out |= reads_writes(i)[1]
     return out - (pushed & popped) - {STACK_POINTER}

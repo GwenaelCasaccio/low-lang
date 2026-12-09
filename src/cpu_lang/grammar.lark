@@ -54,6 +54,7 @@ data_item: NAME "=" INT                                -> data_value
          | "-" INT -> neg_int
 param: NAME ":" kind ["in" NAME] ["align" INT]  // a: rdi | n: i64 in rsi | a: ptr<f32> align 32
 kind: NAME                            // a type or a register
+    | "fn" "(" [kind ("," kind)*] ")" ["->" kind] -> fn_kind  // fn(u64, u64) -> u64: a function's address
     | NAME "<" kind ">"  -> ptr_kind  // ptr<f32>: pointer to f32 elements; ptr<ptr<u8>>: to pointers
     | "[" kind ";" (INT | NAME) "]" -> array_kind  // [f32; 64]: an array (on the stack, or a global)
 

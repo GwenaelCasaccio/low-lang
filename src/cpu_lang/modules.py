@@ -13,6 +13,7 @@ analyzes the loops of the file it is given (`-f` names an imported one).
 
 from __future__ import annotations
 
+import dataclasses
 from dataclasses import fields, is_dataclass, replace
 from pathlib import Path
 
@@ -91,7 +92,8 @@ def _renamed[T](node: T, names: dict[str, str], local: frozenset[str] | set[str]
         case s.Name(ident) if ident in names and ident not in local:
             return s.Name(names[ident])  # type: ignore[return-value]
         case s.FnCall(fn, args):
-            return s.FnCall(names.get(fn, fn), _renamed(args, names, local))  # type: ignore[return-value]
+            renamed = dataclasses.replace(node, fn=names.get(fn, fn), args=_renamed(args, names, local))
+            return renamed
         case s.Index(base, index, field) if base in names and base not in local:
             return s.Index(names[base], _renamed(index, names, local), field)  # type: ignore[return-value]
         case s.MemTerm(name=n) if n in names and n not in local:

@@ -294,7 +294,7 @@ def _expr(e: s.Expr, env: Env, line: int) -> s.Expr:
     if isinstance(e, s.Convert):
         return s.Convert(e.kind, _expr(e.arg, env, line))
     if isinstance(e, s.FnCall):
-        return s.FnCall(e.fn, tuple(_expr(a, env, line) for a in e.args))
+        return dataclasses.replace(e, args=tuple(_expr(a, env, line) for a in e.args))
     if isinstance(e, s.Values):
         return s.Values(tuple(_expr(a, env, line) for a in e.items))
     if isinstance(e, s.BinOp):

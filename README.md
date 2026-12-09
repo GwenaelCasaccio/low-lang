@@ -847,6 +847,34 @@ Un pointeur est un élément comme un autre, de 8 octets : `ptr<ptr<T>>` à tout
 tableaux de pointeurs, conversions et `size_of(ptr<ptr<u8>>)`. `main(argc, argv)` reçoit les
 arguments de la ligne de commande (testé : un exécutable construit puis lancé).
 
+### Pointeurs de fonction : `fn(u64, u64) -> u64`, `&f`
+
+```
+global PRIMS: [fn(u64, u64) -> u64; 3]      // une table de primitives, 8 o par entrée
+PRIMS[0] = &add                             // lea rax, [rip + add]
+var f: fn(u64, u64) -> u64 = PRIMS[op]
+acc = f(acc, i)                             // call r13 : un appel indirect
+```
+
+Un type `fn(...) -> T` est une adresse de 8 octets : variable, paramètre, élément de tableau.
+`&f` prend l'adresse d'une fonction du programme ; une variable de ce type s'appelle comme une
+fonction, et les arguments suivent System V comme pour un appel direct. Ce que coûte
+l'indirection se lit dans l'assembleur :
+
+- **l'appelé est inconnu** : tous les registres caller-saved sont perdus, comme pour la libc.
+  Dans une boucle, `acc`, `i` et `n` passent en callee-saved (`push rbx` ... à l'entrée) ;
+  avec un appel direct, seuls les registres que la fonction écrit vraiment comptaient.
+- **l'adresse elle-même** : appelée dans son registre (`call r13`) si aucun argument ne
+  l'écrase ; arrivée dans un registre d'argument (`apply(h, x, y)` : `h` dans `rdi`, que
+  prend `y`), elle passe d'abord par `r11` (`mov r11, rdi` puis `call r11`), dans la même
+  copie parallèle que les arguments.
+- **la prédiction** : `call r13` est un saut indirect, prédit par le BTB / ITTAGE comme le
+  `jmp` d'une table de sauts.
+- **vérifié** : `var h: fn(u64) -> u64 = &add` avec `add` à deux paramètres est une erreur ;
+  `&puts` aussi (une fonction de la libc passerait par la GOT, non gérée). Le simulateur ne
+  suit pas un appel indirect : la boucle est analysée statiquement, et le rapport dit
+  pourquoi elle n'est pas simulée.
+
 ### Pointeurs : accès chaînés et adresses
 
 ```
@@ -1626,6 +1654,7 @@ src/cpu_lang/
 - [x] Structs imbriquées par valeur (champs aplatis, disposition C, cycles refusés)
 - [x] Instructions de bits (BMI1/2, rotations, balayages) et d'octets vectoriels, mesurées et interprétées
 - [x] `ptr<ptr<T>>`, tableaux de pointeurs, `main(argc, argv)`
+- [x] Pointeurs de fonction (`fn(...) -> T`, `&f`, appels indirects, tables de fonctions)
 - [x] Structs passées et renvoyées par valeur (par adresse, copie seulement si l'appelé écrit, `ret_out`)
 - [x] `std.str` : chaînes (adresse + longueur), hachage, comparaison, analyse, concaténation dans une arène
 - [x] `size_of` / `align_of` ; `std.arena` (allocation par incrément visible du simulateur)
