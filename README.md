@@ -1196,6 +1196,7 @@ coût par élément, pour le P-core et pour l'E-core**, vérifiés par
 | `std.arena` | `Arena`, `arena_init`, `arena_alloc`, `arena_reset`, `arena_free` : allocation par incrément, écrite dans le langage | ~12 instructions, sans appel | idem |
 | `std.array` | `Array`, `array_init`, `array_push`, `array_at`, `array_pop`, `array_*_u64`, `array_len`, `array_clear`, `array_free` : tableau qui grandit (capacité doublée par `realloc`), indices vérifiés | `array_push_u64` : 9 instructions sans registre sauvegardé ; `array_sum_u64` ≤ 1,5 c/élément | idem |
 | `std.map` | `Map`, `map_init`, `map_put`, `map_get` (→ `(trouvé, valeur)`), `map_del`, `map_len`, `map_free` : clés chaînes → `u64` | une case de 32 o par sondage ; `str_hash` ~4 c/octet de clé | idem |
+| `std.file` | `read_file`, `read_all` (→ `(octets, longueur)`, un 0 après), `Reader`, `reader_init`, `reader_line`, `reader_free` ; `open`, `read`, `close` | une ligne : `str_find` (32 octets par test), un `read` par tampon de 64 Kio | idem |
 | `std.pool` | `Pool`, `pool_init`, `pool_alloc`, `pool_free`, `pool_live` : objets d'une taille, libérables un par un (liste libre) | réutiliser : 1 lecture + 1 écriture ; libérer : 4 instructions | idem |
 | `std.str` | `str_len`, `str_eq`, `str_hash` (FNV-1a), `str_find`, `str_parse_u64`, `str_copy`, `str_concat`, `str_from_u64`, `str_print` : une adresse et une longueur | `str_hash` 4 c/octet (dépendances) ; `str_find` 2 c, `str_eq` 2,5 c / 32 octets | 6 ; `str_find` 3, `str_eq` 3,5 / 32 |
 | `std.io` | `printf`, `puts`, `putchar`, `print_u64`, `print_i64`, `print_f32`, `print_f64` | libc | libc |
@@ -1249,6 +1250,13 @@ coût par élément, pour le P-core et pour l'E-core**, vérifiés par
   « supprimée », qui allongerait les recherches suivantes (testé presque pleine : 760 clés
   pour 1024 cases, une sur trois supprimée). Les clés ne sont pas copiées : elles doivent
   vivre aussi longtemps que la table (dans le source, ou une arène).
+- **Fichiers et entrée** (`std.file`) : `read_file("prog.txt")` rend le fichier entier, suivi
+  d'un 0, dans un bloc qui double par `realloc` (`(0, 0)` si le fichier ne s'ouvre pas, et
+  `perror` dit pourquoi). `Reader` lit ligne par ligne (l'entrée standard pour une boucle
+  d'interprétation) : le saut de ligne est cherché par `str_find`, vectorisée, et l'appel
+  système `read` n'a lieu que lorsque le tampon est épuisé. Une ligne plus longue que le
+  tampon le fait doubler ; la ligne rendue vit dans le tampon jusqu'à l'appel suivant.
+  Testé avec un exécutable `wc -l` (200 000 lignes, une ligne de 200 000 octets, une entrée vide).
 - **Appel terminal** : après `return f(x)`, ou `f(x)` suivi de `return`, la fonction ne relit
   rien ; aucune variable n'a donc à survivre à cet appel, même si elle est relue plus bas
   sur l'autre branche d'un `if`. C'est ce qui garde un chemin rapide sans sauvegarde de registres.
@@ -1654,6 +1662,7 @@ src/cpu_lang/
 - [x] Structs imbriquées par valeur (champs aplatis, disposition C, cycles refusés)
 - [x] Instructions de bits (BMI1/2, rotations, balayages) et d'octets vectoriels, mesurées et interprétées
 - [x] `ptr<ptr<T>>`, tableaux de pointeurs, `main(argc, argv)`
+- [x] `std.file` : fichiers entiers, lecture ligne par ligne (entrée standard)
 - [x] Pointeurs de fonction (`fn(...) -> T`, `&f`, appels indirects, tables de fonctions)
 - [x] Structs passées et renvoyées par valeur (par adresse, copie seulement si l'appelé écrit, `ret_out`)
 - [x] `std.str` : chaînes (adresse + longueur), hachage, comparaison, analyse, concaténation dans une arène
