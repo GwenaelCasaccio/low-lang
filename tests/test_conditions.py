@@ -115,3 +115,31 @@ def test_a_float_compares_to_an_integer_constant() -> None:
     f = compile_ok(src).function("pos")
     assert f is not None
     assert "vucomiss" in [i.mnemonic for i in f.code()[0]]
+
+
+LITERALS = """global F: [f32; 2] = [1.5, 2.5]
+
+fn affine(x: f32) -> f32 {
+    var y: f32 = x * 3 + 1
+    return y
+}
+
+test "un littéral prend le type d'en face" {
+    var x: f32 = 2.5
+    assert(0.5 + F[0] == 2.0)
+    assert(x * 2 > 4.5)
+    assert(2.0 * x == 5.0)
+    assert(affine(x) == 8.5)
+}
+"""
+
+
+@needs_cc
+def test_literals_take_the_type_of_the_expression(tmp_path: Path) -> None:
+    path = tmp_path / "lit.cl"
+    path.write_text(LITERALS)
+    outcomes, diags, _ = testing.run(path)
+    assert not [d for d in diags if d.level is Level.ERROR], diags
+    assert [o.ok for o in outcomes] == [True], outcomes
+    f = compile_ok(LITERALS.split("test ", maxsplit=1)[0]).function("affine")
+    assert f is not None and "vfmadd231ss" in [i.mnemonic for i in f.code()[0]]  # 3 and 1 as .float

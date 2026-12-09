@@ -1071,7 +1071,7 @@ class Lowerer:
                 raise self.fail(f"{v!r} : littéral flottant dans une expression {t.name} (entière)")
             case s.FloatLit() if t.elem not in ("f32", "f64"):
                 raise self.fail(f"'{e}' : type d'élément inconnu pour {t.name}")
-            case s.Imm(v) if t.cls is RegClass.VEC and v != 0:
+            case s.Imm(v) if t.cls is RegClass.VEC and v != 0 and not t.scalar:
                 raise self.fail("vecteur: seule la constante 0 est possible (pas de diffusion implicite)")
             case s.BinOp(op, lhs, rhs):
                 if t.cls is RegClass.VEC and t.elem is None:
@@ -1176,6 +1176,8 @@ class Lowerer:
                 return TYPES["f64"]  # like C: 0.5 is a double
             case s.Mem() if e in self.mem_types:
                 return self.mem_types[e]
+            case s.BinOp(_, lhs, rhs) if isinstance(lhs, (s.Imm, s.FloatLit)) != isinstance(rhs, (s.Imm, s.FloatLit)):
+                return self.source_type(rhs if isinstance(lhs, (s.Imm, s.FloatLit)) else lhs)  # 0.5 * x: x's type
             case s.BinOp(_, lhs, rhs):
                 a, b = self.source_type(lhs), self.source_type(rhs)
                 if a.cls is RegClass.VEC or b.cls is RegClass.VEC:
@@ -1323,6 +1325,8 @@ class Lowerer:
                 return self.index_mem(base, index, field)
             case s.FloatLit(v):
                 return self.constant(v)
+            case s.Imm(v) if v != 0 and self.type.cls is RegClass.VEC and self.type.scalar:
+                return self.constant(float(v))  # x * 2 on an f32: 2.0, a constant of .rodata
             case s.BinOp(op, lhs, rhs):
                 return s.BinOp(op, self.indexed(lhs), self.indexed(rhs))
             case s.Call(name, arg):

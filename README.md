@@ -673,6 +673,8 @@ pour `u8`, `u16`, `u32`, `bool` ; signe pour `i8`, `i16`, `i32`. Chaque extensio
   registres que l'allocation doit voir ; dans une boucle, elle est recalculée à chaque tour
   (dans le latch). Après `&&` / `||`, un appel ne serait évalué que si le premier terme ne
   décide pas : c'est une erreur, qui demande de le calculer avant.
+- **Littéraux** : une constante prend le type de l'expression : `x * 3 + 1` sur un f32 donne
+  `3.0` et `1.0` en `.float` (un FMA), `0.5 + F[0]` est un calcul f32 (pas f64 comme en C).
 - **store → load à une adresse calculée** : le simulateur relie chaque load au store en vol
   qui a écrit ses octets (adresses réelles de la trace). `h[x] += 1` (histogramme) : avec
   des octets tous égaux, chaque incrément attend le précédent par la mémoire, 7 c/itér. ;
