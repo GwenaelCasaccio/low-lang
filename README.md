@@ -1342,7 +1342,16 @@ diffèrent quand il y a des branchements (llvm-mca ne prédit rien) et de 20 % s
 boucles : llvm-mca renomme 5 uops par cycle, le guide d'Arm annonce 5 macro-ops (jusqu'à
 10 uops). Les contrats des exemples portables (`cores.cl` : faux partage, `structs.cl` :
 octets utiles, `data.cl` : transfert store → load) tiennent aussi sur le N2.
-Viendra ensuite la mesure sur la machine arm64 de la CI.
+
+**La mesure sur un vrai N2.** `cpu-lang bench prog.cl --target aarch64` chronomètre l'appel
+entier avec `cntvct_el0` (le compteur du timer générique, lisible sans droits, 1 GHz depuis
+Armv8.6) et convertit en cycles par une chaîne de `add x0, x0, x1` dépendants (1 cycle
+chacun sur le N2), comme `rdtsc` sur x86. Sur une machine arm64 le programme est compilé
+par le `cc` du système ; ailleurs par le compilateur croisé et exécuté sous qemu, et le
+rapport prévient que ces temps sont ceux de l'émulateur. La CI a un job sur le runner arm64
+de GitHub (`ubuntu-24.04-arm`, un Azure Cobalt 100 : des cœurs Neoverse N2) : il exécute
+les tests de `vm.cl` nativement, puis mesure les exemples portables contre le simulateur
+et publie le tableau dans le résumé du job.
 
 Outils : `sudo apt install gcc-aarch64-linux-gnu qemu-user` (le compilateur croisé lie avec
 la libc aarch64, qemu exécute ; `cpu-lang test` les appelle).

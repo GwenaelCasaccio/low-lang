@@ -3,7 +3,10 @@ machine it emits code for, so that a second ISA (aarch64) is a second `Target`, 
 
 from __future__ import annotations
 
+import platform
 from dataclasses import dataclass
+
+_HOST_NAMES = {"x86_64": {"x86_64", "amd64"}, "aarch64": {"aarch64", "arm64"}}
 
 
 @dataclass(frozen=True)
@@ -25,6 +28,25 @@ class Target:
 
     def vec_reg(self, k: int) -> str:
         return f"{self.vec}{k}"
+
+    @property
+    def native(self) -> bool:
+        """This machine runs the target's code itself (an arm64 machine for aarch64)."""
+        return platform.machine().lower() in _HOST_NAMES[self.name]
+
+    @property
+    def compiler(self) -> str:
+        """Links an executable here: the system's cc on a machine of the target, else the cross one."""
+        return "cc" if self.native else self.cc
+
+    @property
+    def assemble(self) -> tuple[str, ...]:
+        return ("as",) if self.native and self.name != "x86_64" else self.assembler
+
+    @property
+    def emulator(self) -> tuple[str, ...]:
+        """Runs an executable of the target here: nothing on a machine of the target."""
+        return () if self.native else self.runner
 
     @property
     def arg_regs(self) -> frozenset[str]:

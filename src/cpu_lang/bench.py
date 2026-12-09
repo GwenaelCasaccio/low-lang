@@ -19,8 +19,9 @@ from pathlib import Path
 
 from cpu_lang import codegen
 from cpu_lang.ir import IrFunction, IrInstr, IrLoop, MemOp, Program, RegOp
-from cpu_lang.registers import reg_info
+from cpu_lang.registers import any_reg_info, reg_info
 from cpu_lang.sim import LoopReport, analyze_loop
+from cpu_lang.target import TARGETS
 from cpu_lang.uarch.model import Uarch
 
 SYSV_INT_ARGS = ("rdi", "rsi", "rdx", "rcx", "r8", "r9")
@@ -248,6 +249,7 @@ class WholeResult:
     simulated: int  # iterations the simulator ran for its estimate
     sibling_busy: float | None = None  # share of the time the other hyperthread(s) of the core ran
     redone: int = 0  # trials done again: the clock of the core changed during them
+    emulated: bool = False  # run in an emulator (qemu): the times say nothing of the core
 
     @property
     def cycles_per_iter(self) -> float:
@@ -333,16 +335,17 @@ def _harness_args(fn: IrFunction) -> tuple[list[int], list[int], list[tuple[str,
 
     if fn.stack_args:
         raise BenchError(f"{fn.name}: plus de 6 paramètres entiers (passés sur la pile), non géré")
+    args = TARGETS[fn.target].arg_gpr[:6]  # the harness passes six integers
     _, sim_buffers = interp.setup(fn, dict(fn.data))
     by_name = {b.name: b for b in sim_buffers}
     order = [g.name for g in fn.globals.values()]
     kinds, values = [0] * 6, [0] * 6
     buffers: list[tuple[str, bytes, int]] = []
     for name, reg in fn.params.items():
-        info = reg_info(fn.entry_regs.get(name, reg))  # where the caller puts it: rdi, before `mov r13, rdi`
-        if info is None or info.canonical not in SYSV_INT_ARGS:
+        info = any_reg_info(fn.entry_regs.get(name, reg))  # where the caller puts it: rdi, before `mov r13, rdi`
+        if info is None or info.canonical not in args:
             raise BenchError(f"{fn.name}: le paramètre '{name}' ({reg}) n'est pas un entier ou un pointeur")
-        pos = SYSV_INT_ARGS.index(info.canonical)
+        pos = args.index(info.canonical)
         dist = fn.contents.get(name)
         if name in fn.data:
             values[pos] = fn.data[name] & (1 << 64) - 1
@@ -373,12 +376,21 @@ def _globals_asm(fn: IrFunction) -> str:
     lines = ["", "    .text", "    .globl cpulang_bench_globals", "cpulang_bench_globals:"]
     for k, g in enumerate(fn.globals.values()):
         size = len(g.text.encode()) + 1 if g.text is not None else ELEM_SIZE[g.kind] * (g.count or 1)
+        if fn.target == "aarch64":
+            lines += [
+                f"    adrp x9, {g.name}",
+                f"    add x9, x9, :lo12:{g.name}",
+                f"    ldr x10, ={size}",
+                f"    stp x9, x10, [x0, #{16 * k}]",
+            ]
+            continue
         lines += [
             f"    lea rax, [rip + {g.name}]",
             f"    mov [rdi + {16 * k}], rax",
             f"    mov qword ptr [rdi + {16 * k + 8}], {size}",
         ]
-    lines += ["    ret", "    .globl cpulang_bench_empty", "cpulang_bench_empty:", "    ret", ""]
+    lines += ["    ret", "    .ltorg"] if fn.target == "aarch64" else ["    ret"]  # ltorg: the constants of ldr =
+    lines += ["    .globl cpulang_bench_empty", "cpulang_bench_empty:", "    ret", ""]
     return "\n".join(lines)
 
 
@@ -392,9 +404,13 @@ def _without_main(asm: str) -> str:
 
 def build_whole(program: Program, fn: IrFunction, workdir: Path) -> tuple[Path, Path]:
     kinds, values, buffers = _harness_args(fn)
-    cc = shutil.which("cc") or shutil.which("gcc") or shutil.which("clang")
+    machine = TARGETS[fn.target]
+    if machine.native:
+        cc = shutil.which("cc") or shutil.which("gcc") or shutil.which("clang")
+    else:
+        cc = shutil.which(machine.compiler)  # another target: cross-compiled, run in its emulator
     if cc is None:
-        raise BenchError("aucun compilateur C trouvé (cc, gcc, clang)")
+        raise BenchError(f"aucun compilateur C trouvé ({'cc, gcc, clang' if machine.native else machine.compiler})")
     restore = [0 if g.const else 1 for g in fn.globals.values()]
     harness = (
         files("cpu_lang")
@@ -461,7 +477,7 @@ def measure_whole(
     others_on_core = siblings(cpu)
     with tempfile.TemporaryDirectory(prefix="cpu-lang-bench-") as tmp:
         exe, data = build_whole(program, fn, Path(tmp))
-        cmd = [str(exe), str(data), str(reps), str(trials)]
+        cmd = [*TARGETS[fn.target].emulator, str(exe), str(data), str(reps), str(trials)]
         if (taskset := shutil.which("taskset")) is not None:
             cmd = [taskset, "-c", str(cpu), *cmd]
         before = _cpu_times(others_on_core)
@@ -481,4 +497,5 @@ def measure_whole(
             f"augmente la taille dans @data ({counts[main]} itérations)"
         )
     others = sum(counts) - counts[main]
-    return WholeResult(fn.name, report, counts[main], others, cycles, ghz, cpu, simulate, busy, int(rejected))
+    emulated = bool(TARGETS[fn.target].emulator)
+    return WholeResult(fn.name, report, counts[main], others, cycles, ghz, cpu, simulate, busy, int(rejected), emulated)

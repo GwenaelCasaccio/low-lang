@@ -1,9 +1,10 @@
 // Benchmark harness without PMU access: a whole function, called with the values of its @data.
 //
-// Time: rdtsc (readable by any user). The TSC ticks at a fixed rate, not at the core's clock, so
-// each trial measures the core clock too: a chain of dependent `add rax, rdx` costs exactly one
-// cycle per add on Golden Cove and Gracemont (register + register: not eliminated at rename, unlike
-// `add rax, 1` on Golden Cove). Calibrated before and after the timed calls of the trial.
+// Time: rdtsc on x86-64, cntvct_el0 on aarch64 (both readable by any user). They tick at a fixed
+// rate, not at the core's clock, so each trial measures the core clock too: a chain of dependent
+// `add rax, rdx` costs exactly one cycle per add on Golden Cove and Gracemont (register + register:
+// not eliminated at rename, unlike `add rax, 1` on Golden Cove), `add x0, x0, x1` one cycle on the
+// Neoverse N2. Calibrated before and after the timed calls of the trial.
 //
 // Before each call, the globals and buffers get back their initial contents (outside the timed
 // region): every call runs the same work, from the state the simulator starts from.
@@ -38,6 +39,16 @@ extern void FN(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
 extern void cpulang_bench_globals(uint64_t *table);  // generated assembly: (address, bytes) per global
 extern void cpulang_bench_empty(void);               // `ret`: the cost of timing a call
 
+#if defined(__aarch64__)
+// the generic timer's virtual count (1 GHz from Armv8.6: the N2); isb: what precedes completes first
+static inline uint64_t tsc_start(void) {
+    uint64_t t;
+    __asm__ volatile("isb\n\tmrs %0, cntvct_el0\n\tisb" : "=r"(t)::"memory");
+    return t;
+}
+
+static inline uint64_t tsc_stop(void) { return tsc_start(); }
+#else
 static inline uint64_t tsc_start(void) {
     uint32_t lo, hi;
     __asm__ volatile("lfence\n\trdtsc\n\tlfence" : "=a"(lo), "=d"(hi)::"memory");
@@ -49,6 +60,7 @@ static inline uint64_t tsc_stop(void) {
     __asm__ volatile("rdtscp\n\tlfence" : "=a"(lo), "=d"(hi), "=c"(aux)::"memory");
     return (uint64_t)hi << 32 | lo;
 }
+#endif
 
 static double now_ns(void) {
     struct timespec t;
@@ -66,6 +78,15 @@ static void clock_ratio(double *per_tick, double *ghz) {
     long n = CHAIN_LOOPS;
     double n0 = now_ns();
     uint64_t t0 = tsc_start();
+#if defined(__aarch64__)
+    __asm__ volatile(
+        "1:\n\t"
+        ".rept 32\n\tadd %[x], %[x], %[one]\n\t.endr\n\t"
+        "subs %[n], %[n], #1\n\tb.ne 1b"
+        : [x] "+r"(x), [n] "+r"(n)
+        : [one] "r"(one)
+        : "cc");
+#else
     __asm__ volatile(
         "1:\n\t"
         ".rept 32\n\tadd %[one], %[x]\n\t.endr\n\t"
@@ -73,6 +94,7 @@ static void clock_ratio(double *per_tick, double *ghz) {
         : [x] "+r"(x), [n] "+r"(n)
         : [one] "r"(one)
         : "cc");
+#endif
     uint64_t t1 = tsc_stop();
     double n1 = now_ns();
     double cycles = (double)CHAIN_ADDS * CHAIN_LOOPS;

@@ -603,14 +603,21 @@ def _access_size(instr: IrInstr, mem: MemOp) -> int:
 
 
 def _address_params(fn: IrFunction) -> set[str]:
-    return {
-        r
-        for n in fn.body
-        for i in (n.instrs() if isinstance(n, IrLoop) else [n] if isinstance(n, IrInstr) else [])
-        for o in i.operands
-        if isinstance(o, MemOp) and i.mnemonic != "lea"
-        for r in o.address_regs
+    instrs = [
+        i for n in fn.body for i in (n.instrs() if isinstance(n, IrLoop) else [n] if isinstance(n, IrInstr) else [])
+    ]
+    regs = {
+        r for i in instrs for o in i.operands if isinstance(o, MemOp) and i.mnemonic != "lea" for r in o.address_regs
     }
+    if fn.target == "aarch64":  # add x9, x19, x21, lsl #4 ; ldr s16, [x9, #4]: x19 is an address too
+        regs |= {
+            i.operands[1].info.canonical
+            for i in instrs
+            if i.mnemonic in {"add", "sub", "mov"} and len(i.operands) >= 2
+            and isinstance(i.operands[0], RegOp) and isinstance(i.operands[1], RegOp)
+            and i.operands[0].info.canonical in regs
+        }  # fmt: skip
+    return regs
 
 
 def setup(fn: IrFunction, data: dict[str, int]) -> tuple[dict[str, int], list[Buffer]]:

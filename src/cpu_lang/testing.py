@@ -138,11 +138,11 @@ def run(
     program, diags = sema.analyze(parser.expand_module(tested), avx512=uarch_avx512, target=machine)
     if any(d.level.name == "ERROR" for d in diags):
         return [], diags, ""
-    cc = shutil.which(machine.cc)
+    cc = shutil.which(machine.compiler)
     if cc is None:
-        raise TestError(f"{machine.cc} introuvable : les tests sont exécutés sur la machine")
-    if machine.runner and shutil.which(machine.runner[0]) is None:
-        raise TestError(f"{machine.runner[0]} introuvable : il exécute les tests {machine.name} sur cette machine")
+        raise TestError(f"{machine.compiler} introuvable : les tests sont exécutés sur la machine")
+    if machine.emulator and shutil.which(machine.emulator[0]) is None:
+        raise TestError(f"{machine.emulator[0]} introuvable : il exécute les tests {machine.name} sur cette machine")
     n = len(module.tests)
     harness = HARNESS % {
         "decls": "\n".join(f"uint64_t {PREFIX}{k}(void);" for k in range(n)),
@@ -155,7 +155,7 @@ def run(
         res = subprocess.run([cc, "-o", str(exe), str(c), str(asm)], capture_output=True, text=True, check=False)
         if res.returncode != 0:
             raise TestError(res.stderr)
-        proc = subprocess.run([*machine.runner, str(exe)], capture_output=True, text=True, check=False, timeout=600)
+        proc = subprocess.run([*machine.emulator, str(exe)], capture_output=True, text=True, check=False, timeout=600)
     params = {line: name for f in program.functions for name, (_, _, line) in f.aligns.items()}
     return _outcomes(module.tests, asserts, proc.stdout, proc.stderr, params), diags, _output(proc.stdout)
 

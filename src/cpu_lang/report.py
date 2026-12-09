@@ -486,9 +486,18 @@ def print_whole(console: Console, results: list[WholeResult]) -> None:
             f"{r.cycles_per_call:,.0f} c".replace(",", " "),
         )
     console.print(t)
+    timer = "cntvct_el0" if results[0].report.uarch.isa == "aarch64" else "le TSC"
+    if any(r.emulated for r in results):
+        console.print(
+            Text(
+                "⚠ exécuté sous émulation (qemu) : ces temps sont ceux de l'émulateur, pas du cœur ; "
+                "la mesure vaut sur une machine de la cible (la CI arm64 pour aarch64).",
+                style="yellow",
+            )
+        )
     console.print(
         Text(
-            "Mesure : l'appel entier avec les valeurs de @data, chronométré par le TSC (sans droits), converti en "
+            f"Mesure : l'appel entier avec les valeurs de @data, chronométré par {timer} (sans droits), converti en "
             "cycles cœur par une chaîne de add dépendants (1 cycle chacun) mesurée avant et après ; état initial "
             "restauré avant chaque appel ; par essai l'appel le plus rapide, puis la médiane des essais. "
             "Itérations : la boucle principale, comptée par l'interpréteur sur les mêmes données "

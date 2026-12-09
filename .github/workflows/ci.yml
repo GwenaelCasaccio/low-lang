@@ -86,6 +86,30 @@ jobs:
             exit 1
           fi
 
+  arm64:
+    name: arm64 natif (Neoverse N2) · tests et mesure contre le simulateur
+    runs-on: ubuntu-24.04-arm  # Azure Cobalt 100 : des cœurs Neoverse N2
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+      - uses: jdx/mise-action@v3
+      - name: CPU
+        run: lscpu | grep -E "Model name|Vendor ID|^CPU\(s\)|L1d|L2|L3" || true
+      - run: uv sync --locked
+      - name: Tests de vm.cl, compilés et exécutés nativement
+        run: uv run cpu-lang test examples/vm.cl --target aarch64
+      - name: Mesure (cntvct_el0) contre le simulateur du N2
+        run: |
+          for f in structs data cores types vm; do
+            COLUMNS=200 uv run cpu-lang bench "examples/$f.cl" --target aarch64 2>&1 | tee -a bench.txt
+          done
+          {
+            echo '### Neoverse N2 : simulé contre mesuré (cycles / itération)'
+            echo '```'
+            grep -E "^ +[a-z_]+ +Neoverse|non mesurée" bench.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
   demo:
     name: démo (simulation des exemples)
     runs-on: ubuntu-latest

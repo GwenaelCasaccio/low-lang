@@ -129,7 +129,7 @@ def build(  # noqa: PLR0917 - typer maps parameters to CLI options
     program, _ = _load(file, uarch, target)
     machine = TARGETS[program.target]
     executable = not obj and program.function("main") is not None
-    name = machine.cc if executable else machine.assembler[0]
+    name = machine.compiler if executable else machine.assemble[0]
     tool = shutil.which(name)
     if tool is None:
         err.print(f"[bold red]erreur:[/] {name} introuvable")
@@ -139,7 +139,7 @@ def build(  # noqa: PLR0917 - typer maps parameters to CLI options
     with tempfile.NamedTemporaryFile("w", suffix=".s") as tmp:
         tmp.write(text)
         tmp.flush()
-        cmd = [tool, *(() if executable else machine.assembler[1:]), "-o", str(out), tmp.name]
+        cmd = [tool, *(() if executable else machine.assemble[1:]), "-o", str(out), tmp.name]
         res = subprocess.run(cmd, capture_output=True, text=True, check=False)
     if res.returncode != 0:
         err.print(res.stderr.replace(tmp.name, file.with_suffix(".s").name))
@@ -325,6 +325,7 @@ def bench(  # noqa: PLR0917 - typer maps parameters to CLI options
         int | None,
         typer.Option(min=1, help="tsc : itérations simulées (défaut : celles de l'appel, au plus 10 000)"),
     ] = None,
+    target: TargetOpt = None,
 ) -> None:
     """Mesure sur le CPU réel et compare avec le simulateur.
 
@@ -333,8 +334,13 @@ def bench(  # noqa: PLR0917 - typer maps parameters to CLI options
         err.print(f"[bold red]erreur:[/] --method attend auto, pmu ou tsc (reçu '{method}')")
         raise typer.Exit(2)
     every = uarch == "all"
-    program, ua = _load(file, None if every else uarch)
+    program, ua = _load(file, None if every else uarch, target)
     cores = for_target(program.target) if every else [ua]
+    if program.target != "x86_64":  # the PMU harness reads x86 counters (rdpmc)
+        if method == "pmu":
+            err.print(f"[bold red]erreur:[/] --method pmu : x86_64 seulement ({program.target} : tsc, cntvct_el0)")
+            raise typer.Exit(2)
+        method = "tsc"
     try:
         lo, hi = (int(x) for x in sizes.split(","))
     except ValueError:
