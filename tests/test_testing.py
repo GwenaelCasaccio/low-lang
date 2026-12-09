@@ -119,9 +119,13 @@ fn g(x: f64, y: f64) -> u64 {
     assert not any(t.startswith("cmp xmm") for t in texts)
 
 
-def test_float_compared_to_an_integer_is_an_error() -> None:
-    _, diags = compile_source("fn f(x: f32) -> u64 {\n    if (x < 1) {\n        return 1\n    }\n    return 0\n}\n")
-    assert any("se compare à une variable" in d.message for d in diags if d.level is Level.ERROR)
+def test_float_compared_to_an_integer_variable_is_an_error() -> None:
+    """x < 1 is x < 1.0 (a constant takes the type of the other side); x < n mixes types."""
+    src = "fn f(x: f32, n: u64) -> u64 {\n    if (x < n) {\n        return 1\n    }\n    return 0\n}\n"
+    _, diags = compile_source(src)
+    assert any("même type" in d.message for d in diags if d.level is Level.ERROR), diags
+    _, diags = compile_source(src.replace("x < n", "x < 1"))
+    assert not [d for d in diags if d.level is Level.ERROR]
 
 
 def test_a_float_result_is_defined_after_the_call() -> None:

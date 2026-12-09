@@ -6,7 +6,7 @@ import dataclasses
 from collections.abc import Iterator
 from dataclasses import dataclass, field
 
-from cpu_lang import alignment, calls, exprs, isa
+from cpu_lang import alignment, calls, conditions, exprs, isa
 from cpu_lang import syntax as s
 from cpu_lang.comptime import local_names
 from cpu_lang.ir import (
@@ -218,7 +218,8 @@ class _Fn:
 
     def compare(self, c: s.Cond) -> list[s.Instr]:
         """cmp of a condition; a variable kept in memory is read in place (one side at most)."""
-        assert not isinstance(c.lhs, s.Index) and not isinstance(c.rhs, s.Index)  # see exprs.lower_cond_index
+        assert not isinstance(c.lhs, s.Index) and not isinstance(c.rhs, s.Index)  # see exprs.lower_cond_sides
+        assert isinstance(c.lhs, (s.Name, s.Imm, s.Mem)) and isinstance(c.rhs, (s.Name, s.Imm, s.Mem))
         lhs, rhs = self.unspill(c.lhs), self.unspill(c.rhs)
         kinds = {t.name for o in (c.lhs, c.rhs) if isinstance(o, s.Name) and (t := self.types.get(o.ident))}
         floats = kinds & {"f32", "f64"}
@@ -505,17 +506,20 @@ def _cond_jumps(
     out: list[IrNode] = []
     match c:
         case s.Cond():
-            lowered = exprs.lower_cond_index(fn, fn.typed_cond(c))
+            lowered = exprs.lower_cond_sides(fn, fn.typed_cond(c))
             if lowered is None:
                 return out
             out += lowered[0]
-            tc = lowered[1]
+            tc, temps = lowered[1], lowered[2]
             floating = fn.is_float_cond(tc)
             if floating and tc.op in ("<", "<="):  # b > a: ja / jae are false on NaN, as in C
                 tc = dataclasses.replace(tc, lhs=tc.rhs, rhs=tc.lhs, op={"<": ">", "<=": ">="}[tc.op])
             for instr in fn.compare(tc):
                 if (cmp := _lower_instr(fn, instr)) is not None:
                     out.append(cmp)
+            for tmp in temps:  # read by the cmp: free again
+                fn.release(tmp)
+                fn.types.pop(tmp, None)
 
             def jump(jcc: str, to: str) -> None:
                 ir = IrInstr(jcc, (LabelOp(to),), tc.line, f"{jcc} <{text}>", BranchInfo(profile, when))
@@ -860,6 +864,9 @@ def analyze(module: s.Module, *, avx512: bool = False) -> tuple[Program, list[Di
     diags: list[Diagnostic] = [
         Diagnostic(Level.ERROR, line, msg) for line, msg in exprs.register_structs(module.structs)
     ]
+    module, hoisting = conditions.hoist(module)  # calls and divisions out of the conditions
+    for line, msg, f in hoisting:
+        diags.append(Diagnostic(Level.ERROR, line, msg, file=f.source))
     lowered: dict[str, IrFunction] = {}
     names = frozenset(f.name for f in [*module.functions, *module.externs])
     writes: dict[str, set[str]] = {}  # function -> registers a call to it may change

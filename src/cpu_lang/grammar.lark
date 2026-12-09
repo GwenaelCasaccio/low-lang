@@ -87,7 +87,7 @@ cfor_stmt: expect* "for" "(" simple ";" bcond ";" simple ")" block _NL
 ?c_not: "!" c_not -> c_not
       | "(" bcond ")"
       | cond
-      | cond_operand -> truth             // if (b): b != 0
+      | expr -> truth                     // if (b), if (f(x)): != 0
 
 call_stmt: NAME "(" [expr ("," expr)*] ")" _NL        // f(a, n): result ignored
 return_stmt: "return" [expr] _NL
@@ -162,7 +162,7 @@ else_part: "else" block
 branch_attr: "@branch" "(" branch_item ("," branch_item)* ")" _NL
 branch_item: NAME "=" NUMBER PERCENT? -> branch_number
            | NAME "=" STRING          -> branch_string
-cond: SIGNED? cond_operand CMPOP cond_operand   // unsigned by default (jb/ja...), `signed` -> jl/jg...
+cond: SIGNED? expr CMPOP expr   // unsigned by default (jb/ja...), `signed` -> jl/jg...
 ?cond_operand: operand | index
 SIGNED: "signed"
 

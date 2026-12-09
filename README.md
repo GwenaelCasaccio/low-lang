@@ -665,6 +665,14 @@ pour `u8`, `u16`, `u32`, `bool` ; signe pour `i8`, `i16`, `i32`. Chaque extensio
   cadre (`sub rsp`). Passé à une fonction, c'est son adresse (`lea rdi, [rsp + 16]`).
 - **`a[i]` dans une condition** : contre une constante, lu en place (`cmp byte ptr [MSG + n], 0`,
   `while (MSG[n] != 0)`), sinon chargé d'abord.
+- **Une condition compare des expressions** : `while (i < n && a[i] * 2.0 <= limit)`,
+  `if ((n & 1) == 1)`, `if (x > 0)` sur un f32 (la constante prend le type d'en face :
+  `0.0`). Un côté calculé l'est dans un temporaire au moment du test : `a[i] * 2.0` n'est lu
+  que si `i < n` (comme en C). Un **appel** ou une **division entière** passe d'abord par une
+  variable (`if (double(k) < n)` → `var __c18_0 = double(k)`), parce qu'il écrit des
+  registres que l'allocation doit voir ; dans une boucle, elle est recalculée à chaque tour
+  (dans le latch). Après `&&` / `||`, un appel ne serait évalué que si le premier terme ne
+  décide pas : c'est une erreur, qui demande de le calculer avant.
 - **store → load à une adresse calculée** : le simulateur relie chaque load au store en vol
   qui a écrit ses octets (adresses réelles de la trace). `h[x] += 1` (histogramme) : avec
   des octets tous égaux, chaque incrément attend le précédent par la mémoire, 7 c/itér. ;

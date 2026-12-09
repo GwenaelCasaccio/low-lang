@@ -285,16 +285,10 @@ def _expr(e: s.Expr, env: Env, line: int) -> s.Expr:
     return _operand(e, env, line)
 
 
-def _side(x: s.Operand | s.Index, env: Env, line: int) -> s.Operand | s.Index:
-    if isinstance(x, s.Index):
-        return s.Index(_name(x.base, env, line), _expr(x.index, env, line), x.field)
-    return _operand(x, env, line)
-
-
 def _cond(c: s.CondExpr, env: Env) -> s.CondExpr:
     match c:
         case s.Cond():
-            return dataclasses.replace(c, lhs=_side(c.lhs, env, c.line), rhs=_side(c.rhs, env, c.line))
+            return dataclasses.replace(c, lhs=_expr(c.lhs, env, c.line), rhs=_expr(c.rhs, env, c.line))
         case s.BoolOp(op, lhs, rhs):
             return s.BoolOp(op, _cond(lhs, env), _cond(rhs, env))
         case s.Not(inner):

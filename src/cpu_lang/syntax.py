@@ -223,9 +223,9 @@ class Expect:
 
 @dataclass(frozen=True)
 class Cond:
-    lhs: Operand | Index  # a[i] is loaded (or read in place against a constant) before the cmp
+    lhs: Expr  # an expression: computed at the test (exprs.lower_cond_sides) or before (conditions.py)
     op: str
-    rhs: Operand | Index
+    rhs: Expr
     line: int
     signed: bool = False
 

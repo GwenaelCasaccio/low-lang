@@ -2267,41 +2267,93 @@ def lower_return(fn: _Fn, stmt: s.Return) -> list[IrInstr]:
     return low.out
 
 
-def lower_cond_index(fn: _Fn, c: s.Cond) -> tuple[list[IrInstr], s.Cond] | None:
-    """`a[i] op x` in a condition: against a constant, the element is compared in place
-    (`cmp byte ptr [a + i], 0`); otherwise it is loaded (movzx...) into a temporary first.
-    None after an error (reported)."""
-    if not isinstance(c.lhs, s.Index) and not isinstance(c.rhs, s.Index):
-        return [], c
+def _trivial(e: s.Expr) -> bool:
+    return isinstance(e, (s.Name, s.Imm, s.Mem))
+
+
+def lower_cond_sides(fn: _Fn, c: s.Cond) -> tuple[list[IrInstr], s.Cond, list[str]] | None:
+    """The sides of a comparison made comparable by one cmp / vucomis:
+
+    - a variable, a register, a constant: as they are;
+    - `a[i] op x` on integers: against a constant, the element is compared in place
+      (`cmp byte ptr [a + i], 0`); otherwise it is loaded (movzx...) into a temporary;
+    - any other expression (`a + b`, `a[i] * 2.0`, `f32(n)`, `1.5`): computed into a temporary
+      of its type, at the point of the test (so `i < n && a[i] + 1 != 0` reads a[i] only when
+      i < n). A literal takes the type of the other side: `x > 0` on an f32 is `x > 0.0`.
+
+    Calls and divisions are not computed here: sema moves them to a variable first (they
+    clobber registers, which the allocator must know). Returns the instructions, the
+    comparison on operands, and the temporaries (busy until the cmp is emitted, then to
+    release). None after an error (reported)."""
+    if _trivial(c.lhs) and _trivial(c.rhs) and not (_float_operand(fn, c.lhs) or _float_operand(fn, c.rhs)):
+        return [], c, []
     low = _lowerer(fn, c.line, str(c))
     sides: list[s.Operand] = []
     temps: list[str] = []
+
+    def own_type(e: s.Expr) -> Type | None:
+        if isinstance(e, (s.Imm, s.FloatLit)):
+            return None
+        if isinstance(e, s.Name) and e.ident not in fn.types:
+            return None  # a register named directly
+        return low.source_type(e)
+
     try:
-        for side, other in ((c.lhs, c.rhs), (c.rhs, c.lhs)):
-            if not isinstance(side, s.Index):
+        for written, other in ((c.lhs, c.rhs), (c.rhs, c.lhs)):
+            side = written
+            mine, theirs = own_type(side), own_type(other)
+            t = mine or theirs or (TYPES["f64"] if isinstance(side, s.FloatLit) else TYPES["u64"])
+            floating = t.cls is RegClass.VEC
+            if isinstance(side, s.Imm) and floating:
+                side = s.FloatLit(float(side.value))  # x > 0 on a float: 0.0
+            if isinstance(side, (s.Name, s.Imm, s.Mem)):
                 sides.append(side)
                 continue
-            elem, _, _ = low.element(side.base, side.field)
-            et = type_of(elem)
-            if et is None or et.cls is not RegClass.GPR:
-                raise low.fail(f"({c}): comparaison d'entiers, '{side}' est {elem}")
-            low.type = et
-            low.check_index(side.base, side.index, side.field)
-            mem = low.index_mem(side.base, side.index, side.field)
-            if isinstance(other, s.Imm) or (mem not in low.narrow and not isinstance(other, (s.Index, s.Mem))):
-                sides.append(mem if mem.size else dataclasses.replace(mem, size="qword"))
+            if isinstance(side, s.Index) and not floating:
+                elem, _, _ = low.element(side.base, side.field)
+                et = type_of(elem)
+                if et is None or et.cls is not RegClass.GPR:
+                    raise low.fail(f"({c}): comparaison d'entiers, '{side}' est {elem}")
+                low.type = et
+                low.check_index(side.base, side.index, side.field)
+                mem = low.index_mem(side.base, side.index, side.field)
+                if isinstance(other, s.Imm) or (
+                    mem not in low.narrow and _trivial(other) and not isinstance(other, s.Mem)
+                ):
+                    sides.append(mem if mem.size else dataclasses.replace(mem, size="qword"))
+                    continue
+                tmp = fn.temp(RegClass.GPR, 64)
+                if tmp is None:
+                    raise low.fail(f"({c}): plus de registre libre pour charger '{side}'")
+                temps.append(tmp)
+                low.gen_int(mem, RegOp(tmp))
+                fn.types[tmp] = TYPES["i64" if et.signed else "u64"]
+                sides.append(s.Name(tmp))
                 continue
-            tmp = fn.temp(RegClass.GPR, 64)
+            if not floating and t.width < 64:
+                t = TYPES["i64" if t.signed else "u64"]  # compared on 64 bits
+            if floating and not t.scalar:
+                raise low.fail(f"({c}): '{side}' est un vecteur {t.name} : une condition compare des scalaires")
+            tmp = fn.temp(t.cls, 64 if not floating else 128)
             if tmp is None:
-                raise low.fail(f"({c}): plus de registre libre pour charger '{side}'")
+                raise low.fail(f"({c}): plus de registre libre pour calculer '{side}'")
             temps.append(tmp)
-            low.gen_int(mem, RegOp(tmp))
+            _load(low, side, t, RegOp(tmp))
+            low.release_index_temps()
+            fn.types[tmp] = t
             sides.append(s.Name(tmp))
     except _LoweringError:
+        for tmp in temps:
+            fn.release(tmp)
+            fn.types.pop(tmp, None)
         return None
     finally:
-        for tmp in temps:  # read by the cmp that follows at once
-            fn.release(tmp)
         low.release_index_temps()
-    signed = c.signed or any(isinstance(x, s.Index) and low.elem_type(x).signed for x in (c.lhs, c.rhs))
-    return low.out, dataclasses.replace(c, lhs=sides[0], rhs=sides[1], signed=signed)
+    typed = [x for e in (c.lhs, c.rhs) if (x := own_type(e)) is not None]
+    signed = c.signed or any(x.signed and x.cls is RegClass.GPR for x in typed)
+    return low.out, dataclasses.replace(c, lhs=sides[0], rhs=sides[1], signed=signed), temps
+
+
+def _float_operand(fn: _Fn, e: s.Expr) -> bool:
+    """A variable of float type compared to an integer constant: the constant becomes a float."""
+    return isinstance(e, s.Name) and (t := fn.types.get(e.ident)) is not None and t.name in ("f32", "f64")

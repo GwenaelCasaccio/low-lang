@@ -1,0 +1,145 @@
+"""Calls and integer divisions in a condition: computed into a variable before the test.
+
+`if (f(x) == 3)` becomes `var __c7_0: u64 = f(x)` then `if (__c7_0 == 3)`. A call writes the
+caller-saved registers, a division rax and rdx: the allocator must see them where they happen,
+as statements. Other expressions (`a[i] + 1`, `x * 2.0`) stay in the condition: they are
+computed into a temporary at the test itself (exprs.lower_cond_sides).
+
+In a loop, the condition is tested again after each iteration: the variable is computed
+again at the end of the body (the latch, where `continue` goes).
+
+&& and || only evaluate their second term when the first does not decide: a call there cannot
+be computed beforehand without changing the program (`i < n && f(a[i])`): an error says so.
+"""
+
+from __future__ import annotations
+
+import dataclasses
+
+from cpu_lang import syntax as s
+
+
+class Kinds:
+    """The type of an expression, as far as its names tell: variables, parameters, globals,
+    results of functions, elements of pointers and arrays."""
+
+    def __init__(self, module: s.Module, body: tuple[s.Stmt, ...], params: tuple[s.Param, ...] = ()) -> None:
+        self.vars: dict[str, str] = {g.name: g.kind for g in module.globals}
+        self.arrays = {g.name for g in module.globals if g.count is not None}
+        self.vars |= {p.name: p.kind for p in params}
+        self.rets = {f.name: f.ret for f in (*module.functions, *module.externs) if f.ret}
+        stack: list[object] = [body]
+        while stack:
+            node = stack.pop()
+            if isinstance(node, s.VarDecl):
+                self.vars[node.name] = node.kind
+            if isinstance(node, (tuple, list)):
+                stack.extend(node)
+            elif dataclasses.is_dataclass(node) and not isinstance(node, type):
+                stack.extend(getattr(node, f.name) for f in dataclasses.fields(node))
+
+    def of(self, e: s.Expr) -> str | None:
+        match e:
+            case s.Name(n):
+                kind = self.vars.get(n)
+                return None if n in self.arrays else kind
+            case s.FnCall(fn):
+                return self.rets.get(fn)
+            case s.Index(base, _, None):
+                kind = self.vars.get(base, "")
+                return kind[4:-1] if kind.startswith("ptr<") else kind if base in self.arrays else None
+            case s.Convert(kind, _):
+                return kind
+            case s.FloatLit():
+                return "f64"
+            case s.BinOp(op, lhs, rhs) if op not in s.COMPARISONS:
+                return self.of(lhs) or self.of(rhs)
+        return None
+
+
+def _needs_statement(e: s.Expr, kinds: Kinds) -> bool:
+    match e:
+        case s.FnCall():
+            return True
+        case s.BinOp(op, lhs, rhs):
+            division = op in ("/", "%") and kinds.of(e) not in ("f32", "f64")
+            return division or _needs_statement(lhs, kinds) or _needs_statement(rhs, kinds)
+        case s.Convert(_, arg):
+            return _needs_statement(arg, kinds)
+    return False
+
+
+@dataclasses.dataclass
+class _Hoister:
+    kinds: Kinds
+    line_count: dict[int, int] = dataclasses.field(default_factory=dict)
+    errors: list[tuple[int, str]] = dataclasses.field(default_factory=list)
+
+    def name(self, line: int) -> str:
+        k = self.line_count.get(line, 0)
+        self.line_count[line] = k + 1
+        return f"__c{line}_{k}"
+
+    def side(self, e: s.Expr, other: s.Expr, line: int, out: list[tuple[str, str, s.Expr]]) -> s.Expr:
+        """e with its calls / divisions replaced by variables (out: name, kind, expression)."""
+        if not _needs_statement(e, self.kinds):
+            return e
+        literal = (s.Imm, s.FloatLit)
+        kind = self.kinds.of(e) or (None if isinstance(other, literal) else self.kinds.of(other)) or "u64"
+        name = self.name(line)
+        out.append((name, kind, e))
+        return s.Name(name)
+
+    def cond(self, c: s.CondExpr, out: list[tuple[str, str, s.Expr]], first: list[bool]) -> s.CondExpr:
+        match c:
+            case s.Cond(lhs, op, rhs, line):
+                before = len(out)
+                new = dataclasses.replace(c, lhs=self.side(lhs, rhs, line, out), rhs=self.side(rhs, lhs, line, out))
+                if len(out) > before and not first[0]:
+                    self.errors.append(
+                        (line, f"({c}) : un appel ou une division après && / || n'est calculé que si le "
+                               "premier terme ne décide pas ; le calculer dans une variable avant (var t = ...)")
+                    )  # fmt: skip
+                first[0] = False
+                return new
+            case s.BoolOp(op, lhs, rhs):
+                return s.BoolOp(op, self.cond(lhs, out, first), self.cond(rhs, out, first))
+            case s.Not(inner):
+                return s.Not(self.cond(inner, out, first))
+        raise AssertionError(c)
+
+    def block(self, stmts: tuple[s.Stmt, ...]) -> tuple[s.Stmt, ...]:
+        result: list[s.Stmt] = []
+        for st in stmts:
+            match st:
+                case s.If():
+                    pre: list[tuple[str, str, s.Expr]] = []
+                    cond = self.cond(st.cond, pre, [True])
+                    result += [s.VarDecl(n, k, st.line, init=e) for n, k, e in pre]
+                    result.append(
+                        dataclasses.replace(st, cond=cond, then=self.block(st.then), orelse=self.block(st.orelse))
+                    )
+                case s.Loop():
+                    pre = []
+                    cond = self.cond(st.cond, pre, [True])
+                    result += [s.VarDecl(n, k, st.line) for n, k, _ in pre]  # declared once, outside
+                    again = tuple(s.Assign(s.Name(n), "", e, st.line) for n, _, e in pre)
+                    result.append(
+                        dataclasses.replace(
+                            st, cond=cond, body=self.block(st.body), latch=(*self.block(st.latch), *again)
+                        )
+                    )
+                case _:
+                    result.append(st)
+        return tuple(result)
+
+
+def hoist(module: s.Module) -> tuple[s.Module, list[tuple[int, str, s.Function]]]:
+    """The module with calls and divisions out of its conditions; errors (line, message, function)."""
+    functions: list[s.Function] = []
+    errors: list[tuple[int, str, s.Function]] = []
+    for f in module.functions:
+        h = _Hoister(Kinds(module, f.body, f.params))
+        functions.append(dataclasses.replace(f, body=h.block(f.body)))
+        errors += [(line, msg, f) for line, msg in h.errors]
+    return dataclasses.replace(module, functions=functions), errors
