@@ -194,7 +194,10 @@ fn dot(a: ptr, b: ptr, n: u64) {        // a → rdi, b → rsi, n → rdx (ABI 
   Les expressions les lisent et les écrivent en place (`add qword ptr [rsp - 24], i`) ou via ce
   registre. Le simulateur relie chaque relecture au store précédent du même emplacement
   (transfert store→load) : une somme dont l'accumulateur part en mémoire passe de 1 à 7 c/itér.
-  (≈ 5-6 sur le vrai cœur : approximation, latence du store + latence du load). Une instruction
+  (≈ 5-6 sur le vrai cœur : approximation, latence du store + latence du load). Un pointeur ou
+  un indice en mémoire sert quand même d'adresse : il est d'abord chargé dans un registre
+  temporaire (`mov r11, qword ptr [rsp - 40]` puis `mov [r11 + rax*8], rcx`), une adresse
+  x86 ne lisant que des registres ; un load de plus par accès, visible dans l'assembleur. Une instruction
   écrite à la main ne peut pas utiliser une variable en mémoire (certaines formes x86 refusent
   la mémoire) ; pas de spill dans une fonction qui fait des `push`/`pop` (ils déplacent `rsp`).
   `explore` en tient compte : `dot` avec U = 16 garde 15 accumulateurs en registre, 2 en pile,
@@ -1003,9 +1006,10 @@ print r1' | ./regvm                  # 42 ; une erreur : « ligne 2 : instructio
   `goto (op) H` (27 sauts indirects, un par gestionnaire). Les registres de la machine
   sont un tableau sur la pile (`[rsp + a*8]`) : `add r2, r2, r1` est un load, un load, un
   store, et l'instruction suivante relit `r2` par store forwarding.
-- **les limites du langage s'y voient** : 12 variables vivantes dans `run`, une de plus
-  part en mémoire (le compilateur le dit) ; les valeurs de `print` sont rangées après la
-  mémoire de la machine plutôt que dans un 13e pointeur. `shl r1, r2, 3` et
+- **la pression sur les registres s'y voit** : 12 variables vivantes dans `run` ; un 13e
+  pointeur pour les valeurs de `print` partirait en mémoire, et chaque `print` le
+  rechargerait (`mov rax, qword ptr [rsp]`) : elles sont rangées après la mémoire de la
+  machine, adressées par `mem`, déjà en registre. `shl r1, r2, 3` et
   `shl r1, r2, r3` sont un seul `shlx` (le nombre de bits lu dans `c` ou dans un registre
   de la machine).
 
@@ -1767,6 +1771,7 @@ src/cpu_lang/
 - [x] `std.array` : tableau qui grandit, indices vérifiés ; appels terminaux sans registre à garder
 - [x] `std.map` : table de hachage (adressage ouvert, suppression par recul)
 - [x] `std.pool` : libération individuelle par liste libre, au-dessus de l'arène
+- [x] Variables en mémoire (spill) utilisables comme base ou indice d'adresse, en lecture et en écriture
 - [x] `bench --method tsc` : appel entier avec ses `@data`, sans droits PMU, P-core et E-core
 - [x] CI (lint, mypy, tests avec exécutables, fuzz, démo) ; release sur tag `v*` (wheel, sdist)
 - [x] Décalages par une variable (`shlx`, `shrx`, `sarx`), nombre de bits modulo 64

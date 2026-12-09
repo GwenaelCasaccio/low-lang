@@ -1703,13 +1703,13 @@ class Lowerer:
         names = {n: c for n, c in form[0].items() if c}
         if len(names) > 1:
             raise self.fail(f"'{what}': un seul indice variable (une adresse x86 a un seul index)")
-        terms = [s.MemTerm(base)]
+        terms = [s.MemTerm(self.in_register(base, validate))]
         if base in self.fn.arrays:  # a local array: [rsp + i*4 + its displacement]
             terms = [s.MemTerm("rsp"), s.MemTerm(None, disp=self.fn.arrays[base])]
         for n, c in names.items():
             scale = c * stride
             if scale in (1, 2, 4, 8):
-                terms.append(s.MemTerm(n, scale=scale))
+                terms.append(s.MemTerm(self.in_register(n, validate), scale=scale))
             elif not validate:
                 terms.append(self.scaled_index(n, scale))
         disp = form[1] * stride + offset
@@ -1734,6 +1734,24 @@ class Lowerer:
             self.fn.pool[key] = s.Global(name, t.elem, lanes, (value,) * lanes, True, self.line)
         size = SIZE_NAME[ELEM_SIZE[t.elem]] if t.scalar else None
         return s.Mem((), size, self.fn.pool[key].name)
+
+    def in_register(self, name: str, validate: bool = False) -> str:
+        """A base or an index of an address: a variable kept in memory (spill) is loaded into a
+        temporary first (`mov t, [rsp + 16]`, then `[t + i*8]`): x86 addresses only read registers.
+        The temporary lives until the end of the statement, like those of scaled_index."""
+        if validate or name not in self.fn.spills:
+            return name
+        if (name, 0) in self.scaled:
+            reg = self.scaled[name, 0].name
+            assert reg is not None
+            return reg
+        reg = self.fn.temp(RegClass.GPR, 64)
+        if reg is None:
+            raise self.fail(f"'{self.origin}': plus de registre libre pour charger '{name}' (en mémoire)")
+        self.index_temps.append(reg)
+        self.raw("mov", RegOp(reg), self.operand(self.fn.unspill(s.Name(name))))
+        self.scaled[name, 0] = s.MemTerm(reg)
+        return reg
 
     def scaled_index(self, name: str, scale: int) -> s.MemTerm:
         """i * scale as an address term when scale is not 1, 2, 4 or 8: one lea when scale is

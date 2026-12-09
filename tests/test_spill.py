@@ -1,8 +1,11 @@
 from __future__ import annotations
 
+import shutil
+from pathlib import Path
+
 import pytest
 
-from cpu_lang import codegen
+from cpu_lang import codegen, testing
 from cpu_lang.ir import IrInstr, Level
 from cpu_lang.sim import analyze_loop
 from cpu_lang.sim.analysis import spill_accesses
@@ -143,3 +146,39 @@ POOL = {"rax", "rcx", "rdx", "rsi", "r8", "r9", "r10", "r11"}
 def test_no_spill_with_push() -> None:
     errors = _errors(_hot_sum("    push rbx\n    pop rbx\n"))
     assert any("push/pop déplacent rsp" in e for e in errors), errors
+
+
+SPILLED_ADDRESS = (
+    "fn f(n: u64, out: ptr<u64>) -> u64 {\n    var i: u64 = 0\n" + HOT_FILLERS + "    var s: u64 = 0\n"
+    "    var p: ptr<u64> = out\n    var k: u64 = 2\n"
+    "    do {\n" + HOT + "        s += i\n        i += 1\n    } while (i < n)\n"
+    "    p[k] = s\n    p[k + 1] = p[k] + 1\n"
+    + "".join(f"    s += f{j}\n" for j in range(14))
+    + "    return s + out[0]\n}\n"
+)
+
+
+def test_a_spilled_pointer_and_index_address_memory_through_a_temporary() -> None:
+    """p and k in memory: an address only reads registers, so they are loaded first
+    (`mov t, [rsp - 40]`), for a store as for a load."""
+    f = compile_ok(SPILLED_ADDRESS).functions[0]
+    assert f.allocated["p"].endswith("(pile)") and f.allocated["k"].endswith("(pile)")
+    code = f.code()[0]
+    store = [codegen.instr_text(i) for i in code if i.origin == "p[k] = s"]
+    p_slot, k_slot = (f.allocated[v].split(" (")[0] for v in ("p", "k"))
+    assert store[0].startswith("mov ") and store[0].endswith(f"qword ptr {p_slot}")
+    assert store[1].startswith("mov ") and store[1].endswith(f"qword ptr {k_slot}")
+    assert store[2].startswith("mov [") and "*8]" in store[2]  # [p + k*8], both in registers
+
+
+@pytest.mark.skipif(shutil.which("cc") is None, reason="cc absent")
+def test_a_spilled_pointer_and_index_run(tmp_path: Path) -> None:
+    src = SPILLED_ADDRESS + (
+        'global O: [u64; 8]\ntest "adresses en mémoire" {\n    var r: u64 = f(4, O)\n'
+        "    assert(O[2] == 6)\n    assert(O[3] == 7)\n    assert(r == 6 + 14 * 6 + 0)\n}\n"
+    )
+    path = tmp_path / "s.cl"
+    path.write_text(src)
+    outcomes, diags, _ = testing.run(path)
+    assert not [d for d in diags if d.level is Level.ERROR], diags
+    assert [o.ok for o in outcomes] == [True], outcomes
