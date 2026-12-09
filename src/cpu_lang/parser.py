@@ -74,8 +74,17 @@ def reserved_words() -> frozenset[str]:
     return frozenset(re.findall(r'"([a-z_]+)"', code)) | SIZE_WORDS
 
 
+CHAR_ESCAPES = {"n": 10, "r": 13, "t": 9, "0": 0, "\\": 92, "'": 39, '"': 34}
+
+
 def _int(tok: Token) -> int:
-    return int(str(tok), 0)
+    text = str(tok)
+    if text.startswith("'"):  # 'a' -> 97, '\n' -> 10, '\x1b' -> 27
+        body = text[1:-1]
+        if body.startswith("\\x"):
+            return int(body[2:], 16)
+        return CHAR_ESCAPES[body[1]] if body.startswith("\\") else ord(body)
+    return int(text, 0)
 
 
 ENUM_BASES = ("u8", "u16", "u32", "u64", "i8", "i16", "i32", "i64")

@@ -115,7 +115,7 @@ fn reader_line(r: ptr<Reader>) -> (ptr<u8>, u64) {
         var start: ptr<u8> = r[0].buf
         var pos: u64 = r[0].pos
         start += pos
-        var k: u64 = str_find(start, avail, 10)
+        var k: u64 = str_find(start, avail, '\n')
         if (k < avail) {                           // une ligne entière dans le tampon
             r[0].pos = pos + k + 1
             return (start, k)

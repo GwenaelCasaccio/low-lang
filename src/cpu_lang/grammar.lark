@@ -228,7 +228,8 @@ SIZE.2: /(byte|word|dword|qword|xmmword|ymmword|zmmword)(?![A-Za-z0-9_])/  // wh
 CMPOP: "<=" | ">=" | "==" | "!=" | "<" | ">"
 ADDOP: "+" | "-"
 NAME: /[A-Za-z_.][A-Za-z0-9_]*(\.[A-Za-z0-9_]+)*(#[A-Za-z0-9_]+)*/  // acc#k, acc#r#q, acc#r#0: comptime names
-INT: /0x[0-9a-fA-F]+|[0-9]+/
+// 'a', '\n', '\x1b': a character is its byte (ASCII), an integer like any other
+INT: /0x[0-9a-fA-F]+|[0-9]+|'([ -&(-\[\]-~]|\\[nrt0\\'"]|\\x[0-9a-fA-F]{2})'/
 NUMBER: /[0-9]+(\.[0-9]+)?/
 PERCENT: "%"
 STRING: /"([^"\\\n]|\\.)*"/

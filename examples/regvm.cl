@@ -145,13 +145,13 @@ fn _skip(a: ptr<Asm>) {
     var i: u64 = a[0].pos
     while (i < n) {
         var chr: u8 = s[i]
-        if (chr != 32 && chr != 9 && chr != 44 && chr != 13) {
+        if (chr != ' ' && chr != '\t' && chr != ',' && chr != '\r') {
             break
         }
         i += 1
     }
-    if (i < n && s[i] == 59) {
-        while (i < n && s[i] != 10) {
+    if (i < n && s[i] == ';') {
+        while (i < n && s[i] != '\n') {
             i += 1
         }
     }
@@ -167,15 +167,15 @@ fn _word(a: ptr<Asm>) -> (ptr<u8>, u64) {
     var i: u64 = start
     while (i < n) {
         var chr: u8 = s[i]
-        var lower: u8 = chr | 32
+        var lower: u8 = chr | 32                 // 'A' | 32 == 'a' : une seule comparaison pour les deux casses
         var ok: u64 = 0
-        if (lower >= 97 && lower <= 122) {
+        if (lower >= 'a' && lower <= 'z') {
             ok = 1
         }
-        if (chr >= 48 && chr <= 57) {
+        if (chr >= '0' && chr <= '9') {
             ok = 1
         }
-        if (chr == 95 || chr == 46 || chr == 45) {
+        if (chr == '_' || chr == '.' || chr == '-') {
             ok = 1
         }
         if (ok == 0) {
@@ -197,7 +197,7 @@ fn _operand(a: ptr<Asm>) -> (u64, u64) {
         return (0, 0)
     }
     var c: u8 = w[0]
-    if (c == 114 && k >= 2 && w[1] >= 48 && w[1] <= 57) {         // r0 .. r15
+    if (c == 'r' && k >= 2 && w[1] >= '0' && w[1] <= '9') {         // r0 .. r15
         var digits: ptr<u8> = w
         digits += 1
         var (r: u64, used: u64) = str_parse_u64(digits, k - 1)
@@ -207,11 +207,11 @@ fn _operand(a: ptr<Asm>) -> (u64, u64) {
         _fail(a, E_OPERAND)
         return (0, 0)
     }
-    if (c == 45 || (c >= 48 && c <= 57)) {                          // -12, 4096
+    if (c == '-' || (c >= '0' && c <= '9')) {                          // -12, 4096
         var negative: u64 = 0
         var from: ptr<u8> = w
         var len: u64 = k
-        if (c == 45) {
+        if (c == '-') {
             negative = 1
             from += 1
             len -= 1
@@ -264,7 +264,7 @@ fn _line(a: ptr<Asm>) {
     var s: ptr<u8> = a[0].src
     var pos: u64 = a[0].pos
     var labels: ptr<Map> = a[0].labels
-    if (pos < a[0].n && s[pos] == 58) {                        // "nom:"
+    if (pos < a[0].n && s[pos] == ':') {                        // "nom:"
         a[0].pos = pos + 1
         if (a[0].pass == 1) {
             var (twice: u64, old: u64) = map_get(labels, w, k)
@@ -329,7 +329,7 @@ fn _pass(a: ptr<Asm>, pass: u64) {
         _skip(a)
         var pos: u64 = a[0].pos
         if (pos < n) {
-            if (s[pos] != 10) {
+            if (s[pos] != '\n') {
                 _fail(a, E_JUNK)
             }
             a[0].pos = pos + 1

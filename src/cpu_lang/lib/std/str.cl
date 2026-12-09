@@ -79,8 +79,8 @@ fn str_find(s: ptr<u8>, n: u64, c: u8) -> u64 {
 fn str_parse_u64(s: ptr<u8>, n: u64) -> (u64, u64) {
     var v: u64 = 0
     var i: u64 = 0
-    while (i < n && s[i] >= 48 && s[i] <= 57) {
-        v = v * 10 + (s[i] - 48)
+    while (i < n && s[i] >= '0' && s[i] <= '9') {
+        v = v * 10 + (s[i] - '0')
         i += 1
     }
     return (v, i)
@@ -131,7 +131,7 @@ fn str_from_u64(ar: ptr<Arena>, x: u64) -> (ptr<u8>, u64) {
     while (k > 0) {
         k -= 1
         var q: u64 = rest / 10
-        out[k] = u8(rest - q * 10 + 48)
+        out[k] = u8(rest - q * 10 + '0')
         rest = q
     }
     out[digits] = 0

@@ -1079,6 +1079,21 @@ struct Instr { op: Op, arg: u32 }                  // 8 o : op est un u8
   Value : ce bras traite Value.Int, et lit la variante Real`). Écrire une autre variante
   reste permis, c'est ainsi qu'une valeur en change. Hors d'un `match`, rien n'est vérifié.
 
+### Littéraux de caractères : `'a'`, `'\n'`
+
+Un caractère est l'octet qui le code (ASCII) : un entier comme un autre, accepté partout où
+un entier l'est (expressions, conditions, bras de `match`, listes de `const`, arguments) :
+
+```
+if (c >= '0' && c <= '9') { v = v * 10 + (c - '0') }   // cmp dil, 48 : un immédiat, rien en mémoire
+match (c) { ' ', '\t', '\n' => { ... } }
+const SEP: [u8; 3] = [';', ',', ':']
+```
+
+Échappements : `\n \r \t \0 \\ \' \"` et `\xHH`. Un seul octet ASCII : `'é'` (deux octets
+en UTF-8) est une erreur. L'assembleur montre la valeur (`cmp dil, 48`) : c'est ce que le
+processeur compare.
+
 ### Littéraux : constantes en mémoire
 
 `examples/literals.cl`. x86 n'a pas d'immédiat flottant : `x * 0.5` lit une constante en
@@ -1794,6 +1809,7 @@ src/cpu_lang/
 - [x] `std.array` : tableau qui grandit, indices vérifiés ; appels terminaux sans registre à garder
 - [x] `std.map` : table de hachage (adressage ouvert, suppression par recul)
 - [x] `std.pool` : libération individuelle par liste libre, au-dessus de l'arène
+- [x] Littéraux de caractères (`'a'`, `'\n'`, `'\x1b'`), partout où un entier est accepté
 - [x] Erreur de syntaxe sur un mot réservé : le mot est nommé (`'word' est un mot réservé`)
 - [x] Expressions constantes dans les `const` / `global` (pliées), listes sur plusieurs lignes
 - [x] Variables en mémoire (spill) utilisables comme base ou indice d'adresse, en lecture et en écriture
