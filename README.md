@@ -760,10 +760,9 @@ l'adressage se voit :
   des registres. La remplir ou la recopier est une copie comme une autre, donc annotée :
   `@copy` puis `best = p[i]`, `@copy` puis `out[0] = best`. `var best: Item = p[0]` est
   refusé (la copie y serait implicite).
-- **Pas de struct passée ou renvoyée par valeur** : `fn f(it: Item)`, `-> Item`, `g(best)`
-  sont des erreurs qui en donnent le coût (`16 o copiés à chaque appel (dans des registres
-  en System V)`, ou par la pile au-delà de 16 o) et la forme sans copie : passer l'adresse,
-  `ptr<Item>(u64(best))`.
+- **Struct passée ou renvoyée par valeur** : `fn f(it: Item)`, `-> Item`, `g(best)` passent
+  par adresse ; l'appelé ne copie que ce qu'il modifie (voir « Structs passées et renvoyées
+  par valeur » plus bas). `var best: Item = g(p)` écrit directement dans `best`.
 
 ### Structs imbriquées
 
@@ -785,6 +784,32 @@ struct intérieure entière se copie avec `@copy`, vers une autre ou vers une va
 (`@copy` puis `t = b[i].pos`, `b[i].pos = b[j].vel`) : `[struct Vec2 : 8 o en 1 morceau(x)]`,
 un seul `mov` de 8 octets aller et retour ; sans `@copy`, une erreur dit ce que la copie coûte.
 Ailleurs elle n'est pas une valeur (`z = p[0].pos` : choisis un champ) ; son adresse en est une.
+
+### Structs passées et renvoyées par valeur
+
+```
+fn dot(a: Vec2, b: Vec2) -> f32 { return a.x * b.x + a.y * b.y }   // lues en place
+fn scaled(v: Vec2, k: f32) -> Vec2 { v.x = v.x * k ... return v }   // v modifiée : copiée
+var b: Vec2 = scaled(a, 3.0)                                         // écrite directement dans b
+@copy
+p[i].pos = add(p[i].pos, scaled(p[i].vel, dt))
+```
+
+L'appel est réécrit comme un compilateur le ferait, et le listing le montre :
+
+- **un paramètre struct passe par son adresse.** Un appelé qui ne fait que le lire le lit chez
+  l'appelant : `dot` fait 4 accès `[a]`, `[a + 4]`, `[b]`, `[b + 4]`, aucune copie. Un appelé qui
+  le modifie, ou prend son adresse, le copie d'abord dans son cadre (`[v_in]` → `[rsp - 8]`) :
+  la copie qu'une valeur impose, faite une fois, là où elle sert.
+- **un résultat struct est écrit là où l'appelant le veut**, par un premier paramètre caché
+  `ret_out` (le `sret` de System V) : `var b: Vec2 = scaled(a, 3.0)` passe `&b`,
+  `@copy p[i].pos = f(...)` passe `&p[i].pos`. Pas de temporaire ni de seconde copie, sauf si
+  la destination est aussi un argument (`c = add(c, a)` : un temporaire, puis la copie).
+- un appel à résultat struct passé à un autre (`add(x, scaled(v, k))`) va d'abord dans une
+  variable ; utilisé dans une expression (`1 + g(p)`), c'est une erreur : range-le d'abord.
+
+C'est la convention du langage, pas celle de System V, qui passe jusqu'à 16 octets dans des
+registres : une `extern fn` avec une struct par valeur reste une erreur.
 
 ### Pointeurs : accès chaînés et adresses
 
@@ -1531,6 +1556,7 @@ src/cpu_lang/
 - [x] Allocation appel par appel ; arguments en copie parallèle ; résultat dans rax / xmm0
 - [x] Plusieurs résultats (`-> (u64, u64)` dans rax:rdx, xmm0:xmm1), reçus en copie parallèle
 - [x] Structs imbriquées par valeur (champs aplatis, disposition C, cycles refusés)
+- [x] Structs passées et renvoyées par valeur (par adresse, copie seulement si l'appelé écrit, `ret_out`)
 - [x] `std.str` : chaînes (adresse + longueur), hachage, comparaison, analyse, concaténation dans une arène
 - [x] `size_of` / `align_of` ; `std.arena` (allocation par incrément visible du simulateur)
 - [x] `std.pool` : libération individuelle par liste libre, au-dessus de l'arène

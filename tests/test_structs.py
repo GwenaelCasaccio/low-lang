@@ -276,9 +276,12 @@ ITEM = "struct Item {\n    price: f64\n    id: u32\n    weight: u8\n}\n\n"
     [
         ("fn f(p: ptr<Item>) {\n    var it: Item\n    it = p[0]\n}\n", "Écris @copy"),
         ("fn f(p: ptr<Item>) {\n    var it: Item = p[0]\n}\n", "déclare `var it: Item`, puis `@copy`"),
-        ("fn f(it: Item) {\n}\n", "passée par valeur, 16 o copiés à chaque appel (dans des registres"),
-        ("fn f(p: ptr<Item>) -> Item {\n    return p\n}\n", "renvoyée par valeur"),
-        ("fn g(p: ptr<Item>) {\n}\nfn f() {\n    var it: Item\n    g(it)\n}\n", "ptr<Item>(u64(it))"),
+        ("extern fn f(it: Item)\n", "'it: Item' : un type"),
+        ("fn f(p: ptr<Item>) -> Item {\n    return\n}\n", "return : f renvoie une struct Item"),
+        ("fn g(it: Item) -> f64 {\n    return it.price\n}\nfn f() -> f64 {\n    return g(3)\n}\n",
+         "g(3) : une struct Item attendue"),
+        ("fn g(p: ptr<Item>) -> Item {\n    return p[0]\n}\nfn f(p: ptr<Item>) -> u64 {\n"
+         "    var x: u64 = 1 + g(p)\n    return x\n}\n", "range-la d'abord (var t: Item = g(p))"),
         ("fn f() {\n    var it: Item\n    it += 1\n}\n", "seulement ses champs"),
     ],
 )  # fmt: skip

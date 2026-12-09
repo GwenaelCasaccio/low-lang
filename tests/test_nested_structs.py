@@ -72,6 +72,72 @@ test "structs imbriquées" {
 
 FUNCS = SRC.split("test ", maxsplit=1)[0]
 
+BY_VALUE = """
+struct Vec2 {
+    x: f32
+    y: f32
+}
+
+struct Body {
+    tag: u8
+    pos: Vec2
+    vel: Vec2
+    mass: f64
+}
+
+global B: [Body; 4]
+
+fn dot(a: Vec2, b: Vec2) -> f32 {          // lues en place : aucune copie
+    return a.x * b.x + a.y * b.y
+}
+
+fn add(a: Vec2, b: Vec2) -> Vec2 {
+    var r: Vec2
+    r.x = a.x + b.x
+    r.y = a.y + b.y
+    return r
+}
+
+fn scaled(v: Vec2, k: f32) -> Vec2 {       // v modifiée : copiée chez l'appelé
+    v.x = v.x * k
+    v.y = v.y * k
+    return v
+}
+
+fn twice(v: Vec2) -> Vec2 {
+    return add(v, v)
+}
+
+fn moved(b: ptr<Body>, i: u64, dt: f32) {
+    @copy
+    b[i].pos = add(b[i].pos, scaled(b[i].vel, dt))
+}
+
+test "structs par valeur" {
+    var a: Vec2
+    a.x = 1.0
+    a.y = 2.0
+    var b: Vec2 = scaled(a, 3.0)
+    assert(a.x == 1.0)
+    assert(b.y == 6.0)
+    assert(dot(a, b) == 15.0)
+    var c: Vec2 = twice(b)
+    assert(c.x == 6.0)
+    c = add(c, a)
+    assert(c.x == 7.0)
+    assert(c.y == 14.0)
+    B[2].vel.x = 4.0
+    B[2].vel.y = 8.0
+    B[2].pos = scaled(B[2].vel, 0.5)
+    assert(B[2].pos.y == 4.0)
+    assert(dot(B[2].pos, B[2].vel) == 40.0)
+    moved(B, 2, 0.25)                      // pos + vel * 0.25 = (2, 4) + (1, 2)
+    assert(B[2].pos.x == 3.0)
+    assert(B[2].pos.y == 6.0)
+    add(a, a)                              // résultat ignoré : une variable temporaire
+}
+"""
+
 COPY = """
 struct Vec2 {
     x: f32
@@ -195,3 +261,28 @@ def test_inner_struct_copy_is_one_move() -> None:
 def test_inner_struct_copy_needs_copy() -> None:
     src = COPY.split("test ", maxsplit=1)[0].replace("    @copy\n    b[i].pos = b[i].vel", "    b[i].pos = b[i].vel")
     assert any("copie une struct Vec2 entière : 8 octets" in e for e in _errors(src))
+
+
+@needs_cc
+def test_structs_by_value_run(tmp_path: Path) -> None:
+    path = tmp_path / "v.cl"
+    path.write_text(BY_VALUE)
+    outcomes, diags, _ = testing.run(path)
+    assert not [d for d in diags if d.level is Level.ERROR], diags
+    assert [o.ok for o in outcomes] == [True], outcomes
+
+
+def _code(name: str) -> list[str]:
+    f = compile_ok(BY_VALUE.split("test ", maxsplit=1)[0]).function(name)
+    assert f is not None
+    return [str(i) for i in f.code()[0]]
+
+
+def test_a_struct_only_read_is_read_in_place() -> None:
+    code = _code("dot")
+    assert len(code) == 5 and not any("rsp" in i for i in code)  # 4 reads through a and b, ret
+
+
+def test_a_struct_written_is_copied_by_the_callee_and_the_result_written_through_ret_out() -> None:
+    code = " / ".join(_code("scaled"))
+    assert "[v_in]" in code and "[ret_out]" in code

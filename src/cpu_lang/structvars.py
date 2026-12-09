@@ -2,9 +2,8 @@
 
 `it.price` reads or writes a field in place (`[rsp + 16]`); the struct is never in registers as a
 whole. Copying it, `@copy it = p[i]` or `@copy p[i] = it`, is a struct copy like any other: an
-error without `@copy`, which says what it costs. Passing or returning a struct by value would
-copy it at each call (System V: in registers up to 16 bytes, through the stack beyond): it is an
-error that says so, a pointer (`ptr<Item>(u64(it))`) passes its address instead.
+error without `@copy`, which says what it costs. Passed or returned by value, a struct goes by
+address (structcalls.py).
 """
 
 from __future__ import annotations
@@ -13,6 +12,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, fields, is_dataclass, replace
 from typing import Any
 
+from cpu_lang import structcalls
 from cpu_lang import syntax as s
 from cpu_lang.exprs import ELEM_SIZE, walk
 
@@ -23,35 +23,19 @@ def by_value(module: s.Module) -> tuple[s.Module, list[Error]]:
     structs = {t.name for t in module.structs}
     if not structs:
         return module, []
-    errors: list[Error] = []
+    module, errors = structcalls.rewrite(module, structs)  # by value across a call: pointers
     functions = [_function(f, structs, errors) for f in module.functions]
     return replace(module, functions=functions), errors
-
-
-def _cost(kind: str) -> str:
-    size = ELEM_SIZE.get(kind, 0)
-    where = "dans des registres" if size <= 16 else "par la pile"
-    return f"{size} o copiés à chaque appel ({where} en System V)"
 
 
 def _function(f: s.Function, structs: set[str], errors: list[Error]) -> s.Function:
     def error(line: int, msg: str) -> None:
         errors.append((line, msg, f))
 
-    for p in f.params:
-        if p.kind in structs:
-            error(
-                p.line,
-                f"'{p.name}: {p.kind}' : une struct passée par valeur, {_cost(p.kind)}. "
-                f"Passe son adresse, `{p.name}: ptr<{p.kind}>`",
-            )
-    if f.ret in structs:
-        error(
-            f.line,
-            f"-> {f.ret} : une struct renvoyée par valeur, {_cost(f.ret)}. "
-            f"Écris-la là où l'appelant le dit (un paramètre ptr<{f.ret}>)",
-        )
     held: dict[str, str] = {}  # variable -> struct
+    for p in f.params:  # a struct parameter read in place (structcalls): p.x -> p[0].x
+        if p.name in structcalls.BY_POINTER.get(f.name, ()):
+            held[p.name] = p.kind[4:-1]
     for st in walk(f.body):
         if isinstance(st, s.VarDecl) and st.kind in structs:
             held[st.name] = st.kind
@@ -91,17 +75,6 @@ class _Rewriter:
                         self.error(line, f"'{st}' : une struct entière n'a pas d'opération, seulement ses champs")
                     out.append(replace(st, target=whole, value=self.whole(self.expr(value))))
                     continue
-                case s.Return(value=s.Name(n), line=line) if n in held:
-                    self.error(line, f"return {n} : une struct renvoyée par valeur, {_cost(held[n])}")
-                case s.CallStmt(call, line) | s.VarDecl(init=s.FnCall() as call, line=line):
-                    for a in call.args:
-                        if isinstance(a, s.Name) and a.ident in held:
-                            kind = held[a.ident]
-                            self.error(
-                                line,
-                                f"{call.fn}({a.ident}) : une struct passée par valeur, {_cost(kind)}. "
-                                f"Passe son adresse, ptr<{kind}>(u64({a.ident}))",
-                            )
             out.append(self.expr(st))
         return tuple(out)
 
