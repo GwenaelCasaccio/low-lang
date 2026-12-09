@@ -627,6 +627,9 @@ pour `u8`, `u16`, `u32`, `bool` ; signe pour `i8`, `i16`, `i32`. Chaque extensio
   `f32(i)` donne `vxorps` puis `vcvtsi2ss` : sans le `vxorps`, la conversion attendrait
   l'ancienne valeur du registre, dont elle garde les voies hautes. `i64(f)` : `vcvttss2si`,
   troncature comme en C. Un `u64` ≥ 2^63 converti en flottant est faux (conversion signée).
+- **écrire un élément flottant** : `a[i] = f32(i) * x` est calculé au type de l'élément et
+  écrit un seul élément (`vmovss [a + i*4]`) ; `d[i] = 0.5` lit la constante en f64. Seul un
+  vecteur (`a[i] = v`, `v: f32x8`) écrit 8 éléments.
 - **booléens** : `ok = x < y` donne `xor eax, eax ; cmp ; setb al` (la mise à zéro avant le
   `cmp` évite un `movzx`) ; `if (ok)`, `&`, `|`, `^` entre booléens.
 - **division entière** : `div` lit rdx:rax et écrit rax (quotient) et rdx (reste). L'allocateur
@@ -1132,7 +1135,7 @@ src/cpu_lang/
   non pipeliné (latences absentes dans uops.info) : à exclure à l'extraction
 - [ ] Comparaisons flottantes et NaN (`jp`) ; `assert` sur une expression (aujourd'hui des opérandes)
 - [x] Conversion entre types de pointeurs (`ptr<f32>(p)`), allocations typées alignées (`alloc_f32`)
-- [ ] Écrire une expression dans un élément f32 (`a[i] = f32(i)` : aujourd'hui via une variable)
+- [x] Écrire une expression dans un élément flottant (`a[i] = f32(i) * x`, `d[i] = 0.5`)
 - [ ] GEMM : n quelconque (stores masqués `vmaskmovps`), plusieurs cœurs
 - [x] Spill visible quand les registres manquent (zone rouge, transfert store→load)
 - [x] Spill avec cadre de pile (fonctions qui appellent), choix des variables à évincer selon l'usage

@@ -20,12 +20,9 @@ global c: [f32; N] align 64
 
 fn main() -> i32 {
     var i: u64 = 0
-    var x: f32
-    var two: f32 = 2.0
     while (i < N) {
-        x = f32(i)
-        a[i] = x
-        b[i] = two
+        a[i] = f32(i)
+        b[i] = 2.0
         i += 1
     }
     var s: f32 = sum_f32(a, N)

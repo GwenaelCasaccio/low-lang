@@ -1766,6 +1766,12 @@ class Lowerer:
             else:
                 typed = [t for n in _leaves(stmt.value) if (t := self._known_type(n)) is not None]
                 t = typed[0] if typed else TYPES["u64"]
+                vector = next((x for x in typed if x.cls is RegClass.VEC and not x.scalar), None)
+                if isinstance(stmt.target, s.Index) and vector is None:
+                    elem, _, _ = self.element(stmt.target.base, stmt.target.field)
+                    t = TYPES.get(elem, t)  # a[i] = f32(i), a[i] = 2.0: one element, of its type
+                elif vector is not None:
+                    t = vector  # a[i] = v (f32x8): 8 elements at once
             self.type = t
             element = isinstance(stmt.target, s.Index)
             written = stmt.target.base if isinstance(stmt.target, s.Index) else str(stmt.target)

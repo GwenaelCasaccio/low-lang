@@ -174,3 +174,61 @@ int main(void) {
     return bad;
 }
 """
+
+
+FLOAT_STORES = """global A: [f32; 16]
+global D: [f64; 4]
+
+fn fill(a: ptr<f32>, d: ptr<f64>, x: f32) {
+    var i: u64 = 0
+    while (i < 8) {
+        a[i] = f32(i) * x
+        i += 1
+    }
+    a[8] = 2.0
+    var v: f32x8 = splat(x)
+    a[9] = v
+    d[0] = f64(x)
+    d[1] = 0.5
+}
+
+test "écritures d'éléments flottants" {
+    var x: f32 = 3.0
+    fill(A, D, x)
+    var got: f32 = A[7]
+    var want: f32 = 21.0
+    assert(got == want)
+    got = A[8]
+    want = 2.0
+    assert(got == want)
+    got = A[15]
+    want = 3.0
+    assert(got == want)
+    var g: f64 = D[0]
+    var w: f64 = 3.0
+    assert(g == w)
+    g = D[1]
+    w = 0.5
+    assert(g == w)
+}
+"""
+
+
+def test_a_float_element_receives_an_expression_of_its_type() -> None:
+    fill = compile_ok(FLOAT_STORES).function("fill")
+    assert fill is not None
+    loop = [codegen.instr_text(i) for i in fill.loops()[0].instrs()]
+    assert any(t.startswith("vcvtsi2ss") for t in loop) and any(t.startswith("vmovss [") for t in loop)
+    texts = [codegen.instr_text(i) for i in fill.body if isinstance(i, IrInstr)]
+    stores = [t.split()[0] for t in texts if t.startswith(("vmovss [", "vmovsd [", "vmovups ["))]
+    assert stores == ["vmovss", "vmovups", "vmovsd", "vmovsd"]  # one element each; a[9] = v (f32x8): 8
+
+
+@pytest.mark.skipif(shutil.which("cc") is None, reason="pas de compilateur C")
+def test_float_element_stores_on_the_machine(tmp_path: Path) -> None:
+    from cpu_lang import testing
+
+    path = tmp_path / "stores.cl"
+    path.write_text(FLOAT_STORES)
+    outcomes, _, _ = testing.run(path)
+    assert [o.ok for o in outcomes] == [True], outcomes
