@@ -1,0 +1,880 @@
+// Une machine à registres : un assembleur texte, un bytecode de 64 bits, un interpréteur threadé.
+//
+//   cpu-lang build examples/regvm.cl -o regvm
+//   ./regvm examples/regvm/fib.s              (un programme ; sans argument : l'entrée standard)
+//   cpu-lang sim examples/regvm.cl            (la boucle d'exécution, sur le bytecode de SUM)
+//
+// Le programme source :
+//
+//       li   r1, 1000          ; r1 = 1000
+//   loop:
+//       add  r0, r0, r1        ; trois registres
+//       sub  r1, r1, 1         ; ou deux et une constante : un autre opcode
+//       bnez r1, loop
+//       print r0
+//       halt
+//
+// 16 registres r0..r15 de 64 bits, une mémoire de 65 536 mots (load r1, r2, 8 : r1 = mem[r2 + 8]),
+// une pile d'adresses de retour (call, ret). `print` range la valeur dans un tampon : main les
+// affiche à la fin, la boucle d'exécution n'appelle pas la libc (le simulateur la suit en entier).
+//
+// Une instruction tient dans un u64 (comme le bytecode de Lua) :
+//
+//   bits  0..7   opcode       8..15  a      16..23  b      24..31  c      32..63  constante (i32)
+//
+// L'assembleur choisit l'opcode d'après la forme des opérandes : `add r0, r0, r1` est Add,
+// `add r0, r0, 5` est AddI. Un gestionnaire ne teste donc jamais si son opérande est un registre.
+// Deux passes sur le texte : la première note l'adresse des étiquettes (std.map), la seconde
+// encode (std.array). Les mnémoniques sont aussi dans une table de hachage : nom -> formes.
+
+import std.file
+import std.map
+import std.array
+import std.str
+
+extern fn printf(fmt: ptr<u8>, ...) -> i32
+
+target x86_64 uarch golden_cove
+
+enum Op: u8 {
+    Halt
+    Li       // a = k
+    Mov      // a = b
+    Add      // a = b + c
+    AddI     // a = b + k
+    Sub
+    SubI
+    Mul
+    MulI
+    DivU     // a = b / c (non signé ; c = 0 : 0)
+    RemU
+    And
+    Or
+    Xor
+    ShlI     // a = b << k
+    ShrI
+    Jmp      // pc = k
+    Beq      // si a == b : pc = k
+    Bne
+    BltU     // si a < b (non signé) : pc = k
+    Beqz     // si a == 0 : pc = k
+    Bnez
+    Load     // a = mem[b + k]
+    Store    // mem[b + k] = a
+    Call     // empile pc + 1, pc = k
+    Ret
+    Print    // out[n] = a
+}
+
+const MEM_WORDS = 65536
+const STACK = 256          // profondeur d'appels
+const OUT_MAX = 4096       // valeurs affichées gardées
+
+// la forme des opérandes : 1 par registre, 2 par constante, en base 4 (r, r, k -> 1 + 4 + 32)
+const NONE = 0
+const R = 1
+const RR = 5
+const RI = 9
+const RRR = 21
+const RRI = 37
+const I = 2
+
+// erreurs de l'assembleur
+const E_MNEMONIC = 1
+const E_OPERANDS = 2
+const E_OPERAND = 3
+const E_LABEL = 4
+const E_TWICE = 5
+const E_RANGE = 6
+const E_JUNK = 7
+
+fn asm_message(err: u64) -> ptr<u8> {
+    if (err == E_MNEMONIC) {
+        return "instruction inconnue"
+    }
+    if (err == E_OPERANDS) {
+        return "opérandes inattendus pour cette instruction"
+    }
+    if (err == E_OPERAND) {
+        return "opérande illisible (r0..r15, un entier ou une étiquette)"
+    }
+    if (err == E_LABEL) {
+        return "étiquette inconnue"
+    }
+    if (err == E_TWICE) {
+        return "étiquette définie deux fois"
+    }
+    if (err == E_RANGE) {
+        return "constante hors de i32"
+    }
+    if (err == E_JUNK) {
+        return "texte en trop en fin de ligne"
+    }
+    return "erreur"
+}
+
+// --- l'assembleur -------------------------------------------------------------------------
+
+struct Asm {
+    src: ptr<u8>
+    n: u64
+    pos: u64
+    line: u64
+    pass: u64           // 1 : les étiquettes ; 2 : le code
+    count: u64          // adresse de l'instruction suivante
+    err: u64
+    errline: u64
+    code: ptr<Array>
+    labels: ptr<Map>
+    mnem: ptr<Map>
+}
+
+fn _fail(a: ptr<Asm>, err: u64) {
+    if (a[0].err == 0) {
+        a[0].err = err
+        a[0].errline = a[0].line
+    }
+}
+
+// blancs, virgules et commentaire (de ';' à la fin de la ligne)
+fn _skip(a: ptr<Asm>) {
+    var s: ptr<u8> = a[0].src
+    var n: u64 = a[0].n
+    var i: u64 = a[0].pos
+    while (i < n) {
+        var chr: u8 = s[i]
+        if (chr != 32 && chr != 9 && chr != 44 && chr != 13) {
+            break
+        }
+        i += 1
+    }
+    if (i < n && s[i] == 59) {
+        while (i < n && s[i] != 10) {
+            i += 1
+        }
+    }
+    a[0].pos = i
+}
+
+// un mot : lettres, chiffres, '_', '.', '-'
+fn _word(a: ptr<Asm>) -> (ptr<u8>, u64) {
+    _skip(a)
+    var s: ptr<u8> = a[0].src
+    var n: u64 = a[0].n
+    var start: u64 = a[0].pos
+    var i: u64 = start
+    while (i < n) {
+        var chr: u8 = s[i]
+        var lower: u8 = chr | 32
+        var ok: u64 = 0
+        if (lower >= 97 && lower <= 122) {
+            ok = 1
+        }
+        if (chr >= 48 && chr <= 57) {
+            ok = 1
+        }
+        if (chr == 95 || chr == 46 || chr == 45) {
+            ok = 1
+        }
+        if (ok == 0) {
+            break
+        }
+        i += 1
+    }
+    a[0].pos = i
+    var w: ptr<u8> = s
+    w += start
+    return (w, i - start)
+}
+
+// un opérande : (genre, valeur), genre 0 : aucun (fin de ligne), R, I ; une erreur : genre 0
+// et a.err posé
+fn _operand(a: ptr<Asm>) -> (u64, u64) {
+    var (w: ptr<u8>, k: u64) = _word(a)
+    if (k == 0) {
+        return (0, 0)
+    }
+    var c: u8 = w[0]
+    if (c == 114 && k >= 2 && w[1] >= 48 && w[1] <= 57) {         // r0 .. r15
+        var digits: ptr<u8> = w
+        digits += 1
+        var (r: u64, used: u64) = str_parse_u64(digits, k - 1)
+        if (used == k - 1 && r < 16) {
+            return (R, r)
+        }
+        _fail(a, E_OPERAND)
+        return (0, 0)
+    }
+    if (c == 45 || (c >= 48 && c <= 57)) {                          // -12, 4096
+        var negative: u64 = 0
+        var from: ptr<u8> = w
+        var len: u64 = k
+        if (c == 45) {
+            negative = 1
+            from += 1
+            len -= 1
+        }
+        var (v: u64, read: u64) = str_parse_u64(from, len)
+        if (read != len || len == 0) {
+            _fail(a, E_OPERAND)
+            return (0, 0)
+        }
+        if (negative != 0) {
+            if (v > 2147483648) {
+                _fail(a, E_RANGE)
+            }
+            v = 0 - v
+        } else {
+            if (v > 2147483647) {
+                _fail(a, E_RANGE)
+            }
+        }
+        return (I, v)
+    }
+    var labels: ptr<Map> = a[0].labels
+    var (found: u64, addr: u64) = map_get(labels, w, k)                // une étiquette
+    if (found == 0 && a[0].pass == 2) {
+        _fail(a, E_LABEL)
+    }
+    return (I, addr)
+}
+
+// place un opérande : un registre dans le champ suivant (a, puis b, puis c), une constante en haut
+fn _place(ins: u64, slot: u64, kind: u64, v: u64) -> (u64, u64) {
+    var placed: u64 = ins
+    var next: u64 = slot
+    if (kind == R) {
+        placed = ins | v * slot
+        next = slot * 256
+    }
+    if (kind == I) {
+        placed = ins | (v & 4294967295) * 4294967296
+    }
+    return (placed, next)
+}
+
+// une ligne : [étiquette:] [instruction opérandes]
+fn _line(a: ptr<Asm>) {
+    var (w: ptr<u8>, k: u64) = _word(a)
+    if (k == 0) {
+        return
+    }
+    var s: ptr<u8> = a[0].src
+    var pos: u64 = a[0].pos
+    var labels: ptr<Map> = a[0].labels
+    if (pos < a[0].n && s[pos] == 58) {                        // "nom:"
+        a[0].pos = pos + 1
+        if (a[0].pass == 1) {
+            var (twice: u64, old: u64) = map_get(labels, w, k)
+            if (twice != 0) {
+                _fail(a, E_TWICE)
+            }
+            map_put(labels, w, k, a[0].count)
+        }
+        w, k = _word(a)                                       // une instruction peut suivre
+        if (k == 0) {
+            return
+        }
+    }
+    var mnem: ptr<Map> = a[0].mnem
+    var (known: u64, forms: u64) = map_get(mnem, w, k)
+    if (known == 0) {
+        _fail(a, E_MNEMONIC)
+        return
+    }
+    var (k0: u64, v0: u64) = _operand(a)
+    var (k1: u64, v1: u64) = _operand(a)
+    var (k2: u64, v2: u64) = _operand(a)
+    var (k3: u64, v3: u64) = _operand(a)
+    if (k3 != 0) {
+        _fail(a, E_OPERANDS)
+    }
+    // forms : deux formes de 16 bits, (forme << 8) | opcode ; la seconde peut manquer
+    var shape: u64 = k0 + k1 * 4 + k2 * 16
+    var op: u64 = 255
+    if ((forms >> 8 & 255) == shape) {
+        op = forms & 255
+    }
+    var second: u64 = forms >> 16
+    if (second != 0 && (second >> 8 & 255) == shape) {
+        op = second & 255
+    }
+    if (op == 255) {
+        _fail(a, E_OPERANDS)
+        return
+    }
+    if (a[0].pass == 2) {
+        var ins: u64 = op
+        var slot: u64 = 256
+        ins, slot = _place(ins, slot, k0, v0)
+        ins, slot = _place(ins, slot, k1, v1)
+        ins, slot = _place(ins, slot, k2, v2)
+        var code: ptr<Array> = a[0].code
+        array_push_u64(code, ins)
+    }
+    a[0].count += 1
+}
+
+fn _pass(a: ptr<Asm>, pass: u64) {
+    a[0].pass = pass
+    a[0].pos = 0
+    a[0].line = 1
+    a[0].count = 0
+    var s: ptr<u8> = a[0].src
+    var n: u64 = a[0].n
+    while (a[0].pos < n && a[0].err == 0) {
+        _line(a)
+        _skip(a)
+        var pos: u64 = a[0].pos
+        if (pos < n) {
+            if (s[pos] != 10) {
+                _fail(a, E_JUNK)
+            }
+            a[0].pos = pos + 1
+            a[0].line += 1
+        }
+    }
+}
+
+fn _form(m: ptr<Map>, name: ptr<u8>, op: u64, shape: u64, op2: u64, shape2: u64) {
+    var n: u64 = str_len(name)
+    var forms: u64 = op | shape * 256
+    if (shape2 != 0) {
+        forms = forms | (op2 | shape2 * 256) * 65536
+    }
+    map_put(m, name, n, forms)
+}
+
+fn _mnemonics(m: ptr<Map>) {
+    _form(m, "halt", Op.Halt, NONE, 0, 0)
+    _form(m, "li", Op.Li, RI, 0, 0)
+    _form(m, "mov", Op.Mov, RR, 0, 0)
+    _form(m, "add", Op.Add, RRR, Op.AddI, RRI)
+    _form(m, "sub", Op.Sub, RRR, Op.SubI, RRI)
+    _form(m, "mul", Op.Mul, RRR, Op.MulI, RRI)
+    _form(m, "div", Op.DivU, RRR, 0, 0)
+    _form(m, "rem", Op.RemU, RRR, 0, 0)
+    _form(m, "and", Op.And, RRR, 0, 0)
+    _form(m, "or", Op.Or, RRR, 0, 0)
+    _form(m, "xor", Op.Xor, RRR, 0, 0)
+    _form(m, "shl", Op.ShlI, RRI, 0, 0)
+    _form(m, "shr", Op.ShrI, RRI, 0, 0)
+    _form(m, "jmp", Op.Jmp, I, 0, 0)
+    _form(m, "beq", Op.Beq, RRI, 0, 0)
+    _form(m, "bne", Op.Bne, RRI, 0, 0)
+    _form(m, "blt", Op.BltU, RRI, 0, 0)
+    _form(m, "beqz", Op.Beqz, RI, 0, 0)
+    _form(m, "bnez", Op.Bnez, RI, 0, 0)
+    _form(m, "load", Op.Load, RRI, 0, 0)
+    _form(m, "store", Op.Store, RRI, 0, 0)
+    _form(m, "call", Op.Call, I, 0, 0)
+    _form(m, "ret", Op.Ret, NONE, 0, 0)
+    _form(m, "print", Op.Print, R, 0, 0)
+}
+
+// le texte src (n octets) en bytecode, ajouté à code, suivi d'un halt : (erreur, ligne), (0, 0) si
+// le programme est correct
+fn assemble(src: ptr<u8>, n: u64, code: ptr<Array>) -> (u64, u64) {
+    var labels: Map
+    var mnem: Map
+    map_init(&labels, 64)
+    map_init(&mnem, 64)
+    _mnemonics(&mnem)
+    var a: Asm
+    var ap: ptr<Asm> = &a
+    ap[0].src = src
+    ap[0].n = n
+    ap[0].err = 0
+    ap[0].errline = 0
+    ap[0].code = code
+    ap[0].labels = &labels
+    ap[0].mnem = &mnem
+    _pass(ap, 1)
+    if (ap[0].err == 0) {
+        _pass(ap, 2)
+    }
+    var none: u64 = Op.Halt
+    array_push_u64(code, none)                     // tomber de la fin : s'arrêter
+    map_free(&labels)
+    map_free(&mnem)
+    return (ap[0].err, ap[0].errline)
+}
+
+// --- l'interpréteur -----------------------------------------------------------------------
+
+// Bytecode de la boucle de l'en-tête (somme de 1 à 1000), encodé par l'assembleur :
+//   0: li r1, 1000   1: add r0, r0, r1   2: sub r1, r1, 1   3: bnez r1, 1   4: print r0   5: halt
+const SUM: [u64; 6] = [4294967296257, 16777219, 4295033094, 4294967573, 26, 0]
+global SUM_MEM: [u64; 69632]    // MEM_WORDS + OUT_MAX
+
+// examples/regvm/collatz.s, départs sous 1000 (li r9, 1000) : le vol le plus long. La suite des
+// opcodes dépend de la parité de chaque valeur : les sauts indirects ne suivent plus un cycle fixe.
+const COLLATZ: [u64; 27] = [4294967553, 4294967298305, 1281, 1537, 66050, 769, 4294968321, 73014706705, 67241739, 60129543956, 12885033480, 4295098884, 4295164676, 25769803792, 4295098895, 4295164676, 25769803792, 90194641683, 90194641681, 197890, 67074, 4295033092, 17180459283, 1562, 1306, 0, 0]
+const COLLATZ_SRC = "; le plus long vol de Collatz pour un départ sous 100000 : affiche le départ, puis la longueur\n    li   r1, 1              ; départ\n    li   r9, 1000\n    li   r5, 0              ; meilleure longueur\n    li   r6, 0              ; son départ\nstart:\n    mov  r2, r1\n    li   r3, 0              ; longueur\nstep:\n    li   r4, 1\n    beq  r2, r4, landed\n    and  r7, r2, r4         ; parité\n    beqz r7, even\n    mul  r2, r2, 3\n    add  r2, r2, 1\n    add  r3, r3, 1\n    jmp  step\neven:\n    shr  r2, r2, 1\n    add  r3, r3, 1\n    jmp  step\nlanded:\n    blt  r3, r5, worse\n    beq  r3, r5, worse\n    mov  r5, r3\n    mov  r6, r1\nworse:\n    add  r1, r1, 1\n    blt  r1, r9, start\n    print r6\n    print r5\n    halt\n"
+
+// exécute code ; mem : MEM_WORDS mots pour load / store, puis OUT_MAX pour les valeurs de
+// `print` (hors de portée du programme : son adresse est masquée à 65535) ; renvoie le nombre
+// de `print`
+//
+// Threadé : chaque gestionnaire lit l'instruction suivante et saute à son gestionnaire par la
+// table H, un saut indirect par gestionnaire (le prédicteur apprend « après Add vient Sub »).
+// Les registres de la machine sont un tableau sur la pile ([rsp + a*8]) : un registre de la
+// machine est un accès mémoire, que le store forwarding relie à l'instruction suivante.
+@data(code = COLLATZ, mem = SUM_MEM)
+fn run(code: ptr<u64>, mem: ptr<u64>) -> u64 {
+    var regs: [u64; 16]
+    var stack: [u64; STACK]              // adresses de retour ; depth & 255 : un débordement reboucle
+    var x: u64 = 0
+    while (x < 16) {
+        regs[x] = 0
+        x += 1
+    }
+    var pc: u64 = 0
+    var depth: u64 = 0
+    var nout: u64 = 0
+    var a: u64 = 0
+    var b: u64 = 0
+    var c: u64 = 0
+    var s: i64 = 0
+    var w: u64 = code[0]
+    var op: u64 = w & 255
+    labels H = [h_halt, h_li, h_mov, h_add, h_addi, h_sub, h_subi, h_mul, h_muli, h_divu, h_remu, h_and, h_or, h_xor, h_shli, h_shri, h_jmp, h_beq, h_bne, h_bltu, h_beqz, h_bnez, h_load, h_store, h_call, h_ret, h_print]
+    while (1 == 1) {
+        goto (op) H
+    h_li:
+        a = w >> 8 & 15
+        s = i64(w)
+        s = s >> 32                      // sar : la constante, signe étendu
+        regs[a] = u64(s)
+        pc += 1
+        w = code[pc]
+        op = w & 255
+        goto (op) H
+    h_mov:
+        a = w >> 8 & 15
+        b = w >> 16 & 15
+        regs[a] = regs[b]
+        pc += 1
+        w = code[pc]
+        op = w & 255
+        goto (op) H
+    h_add:
+        a = w >> 8 & 15
+        b = w >> 16 & 15
+        c = w >> 24 & 15
+        regs[a] = regs[b] + regs[c]
+        pc += 1
+        w = code[pc]
+        op = w & 255
+        goto (op) H
+    h_addi:
+        a = w >> 8 & 15
+        b = w >> 16 & 15
+        s = i64(w)
+        s = s >> 32
+        x = u64(s)
+        regs[a] = regs[b] + x
+        pc += 1
+        w = code[pc]
+        op = w & 255
+        goto (op) H
+    h_sub:
+        a = w >> 8 & 15
+        b = w >> 16 & 15
+        c = w >> 24 & 15
+        regs[a] = regs[b] - regs[c]
+        pc += 1
+        w = code[pc]
+        op = w & 255
+        goto (op) H
+    h_subi:
+        a = w >> 8 & 15
+        b = w >> 16 & 15
+        s = i64(w)
+        s = s >> 32
+        x = u64(s)
+        regs[a] = regs[b] - x
+        pc += 1
+        w = code[pc]
+        op = w & 255
+        goto (op) H
+    h_mul:
+        a = w >> 8 & 15
+        b = w >> 16 & 15
+        c = w >> 24 & 15
+        regs[a] = regs[b] * regs[c]
+        pc += 1
+        w = code[pc]
+        op = w & 255
+        goto (op) H
+    h_muli:
+        a = w >> 8 & 15
+        b = w >> 16 & 15
+        s = i64(w)
+        s = s >> 32
+        x = u64(s)
+        regs[a] = regs[b] * x
+        pc += 1
+        w = code[pc]
+        op = w & 255
+        goto (op) H
+    h_divu:
+        a = w >> 8 & 15
+        b = w >> 16 & 15
+        c = w >> 24 & 15
+        x = 0
+        c = regs[c]
+        if (c != 0) {
+            x = regs[b]
+            x = x / c
+        }
+        regs[a] = x
+        pc += 1
+        w = code[pc]
+        op = w & 255
+        goto (op) H
+    h_remu:
+        a = w >> 8 & 15
+        b = w >> 16 & 15
+        c = w >> 24 & 15
+        x = 0
+        c = regs[c]
+        if (c != 0) {
+            x = regs[b]
+            x = x % c
+        }
+        regs[a] = x
+        pc += 1
+        w = code[pc]
+        op = w & 255
+        goto (op) H
+    h_and:
+        a = w >> 8 & 15
+        b = w >> 16 & 15
+        c = w >> 24 & 15
+        regs[a] = regs[b] & regs[c]
+        pc += 1
+        w = code[pc]
+        op = w & 255
+        goto (op) H
+    h_or:
+        a = w >> 8 & 15
+        b = w >> 16 & 15
+        c = w >> 24 & 15
+        regs[a] = regs[b] | regs[c]
+        pc += 1
+        w = code[pc]
+        op = w & 255
+        goto (op) H
+    h_xor:
+        a = w >> 8 & 15
+        b = w >> 16 & 15
+        c = w >> 24 & 15
+        regs[a] = regs[b] ^ regs[c]
+        pc += 1
+        w = code[pc]
+        op = w & 255
+        goto (op) H
+    h_shli:
+        a = w >> 8 & 15
+        b = w >> 16 & 15
+        x = regs[b]
+        c = w >> 32 & 63
+        while (c != 0) {                 // pas de décalage par une variable (il exigerait cl)
+            x = x << 1
+            c -= 1
+        }
+        regs[a] = x
+        pc += 1
+        w = code[pc]
+        op = w & 255
+        goto (op) H
+    h_shri:
+        a = w >> 8 & 15
+        b = w >> 16 & 15
+        x = regs[b]
+        c = w >> 32 & 63
+        while (c != 0) {
+            x = x >> 1
+            c -= 1
+        }
+        regs[a] = x
+        pc += 1
+        w = code[pc]
+        op = w & 255
+        goto (op) H
+    h_jmp:
+        pc = w >> 32
+        w = code[pc]
+        op = w & 255
+        goto (op) H
+    h_beq:
+        a = w >> 8 & 15
+        b = w >> 16 & 15
+        pc += 1
+        if (regs[a] == regs[b]) {
+            pc = w >> 32
+        }
+        w = code[pc]
+        op = w & 255
+        goto (op) H
+    h_bne:
+        a = w >> 8 & 15
+        b = w >> 16 & 15
+        pc += 1
+        if (regs[a] != regs[b]) {
+            pc = w >> 32
+        }
+        w = code[pc]
+        op = w & 255
+        goto (op) H
+    h_bltu:
+        a = w >> 8 & 15
+        b = w >> 16 & 15
+        pc += 1
+        if (regs[a] < regs[b]) {
+            pc = w >> 32
+        }
+        w = code[pc]
+        op = w & 255
+        goto (op) H
+    h_beqz:
+        a = w >> 8 & 15
+        pc += 1
+        if (regs[a] == 0) {
+            pc = w >> 32
+        }
+        w = code[pc]
+        op = w & 255
+        goto (op) H
+    h_bnez:
+        a = w >> 8 & 15
+        pc += 1
+        if (regs[a] != 0) {
+            pc = w >> 32
+        }
+        w = code[pc]
+        op = w & 255
+        goto (op) H
+    h_load:
+        a = w >> 8 & 15
+        b = w >> 16 & 15
+        s = i64(w)
+        s = s >> 32
+        x = regs[b] + u64(s) & 65535
+        regs[a] = mem[x]
+        pc += 1
+        w = code[pc]
+        op = w & 255
+        goto (op) H
+    h_store:
+        a = w >> 8 & 15
+        b = w >> 16 & 15
+        s = i64(w)
+        s = s >> 32
+        x = regs[b] + u64(s) & 65535
+        mem[x] = regs[a]
+        pc += 1
+        w = code[pc]
+        op = w & 255
+        goto (op) H
+    h_call:
+        x = depth & 255
+        stack[x] = pc + 1
+        depth += 1
+        pc = w >> 32
+        w = code[pc]
+        op = w & 255
+        goto (op) H
+    h_ret:
+        depth -= 1
+        x = depth & 255
+        pc = stack[x]
+        w = code[pc]
+        op = w & 255
+        goto (op) H
+    h_print:
+        a = w >> 8 & 15
+        if (nout < OUT_MAX) {
+            x = regs[a]
+            mem[nout + MEM_WORDS] = x
+        }
+        nout += 1
+        pc += 1
+        w = code[pc]
+        op = w & 255
+        goto (op) H
+    h_halt:
+        return nout
+    }
+    return nout
+}
+
+// --- le programme ---------------------------------------------------------------------------
+
+fn main(argc: i32, argv: ptr<ptr<u8>>) -> i32 {
+    var src: ptr<u8> = 0
+    var n: u64 = 0
+    if (argc >= 2) {
+        var path: ptr<u8> = argv[1]
+        src, n = read_file(path)
+    } else {
+        src, n = read_all(0)
+    }
+    if (u64(src) == 0) {
+        return 1
+    }
+    var code: Array
+    array_init(&code, 8, 64)
+    var (err: u64, line: u64) = assemble(src, n, &code)
+    if (err != 0) {
+        var msg: ptr<u8> = asm_message(err)
+        printf("ligne %lu : %s\n", line, msg)
+        return 2
+    }
+    var mem: ptr<u64> = alloc_u64(MEM_WORDS + OUT_MAX)
+    var bytecode: ptr<u64> = code.data
+    var count: u64 = run(bytecode, mem)
+    var out: ptr<u64> = mem
+    var skip: u64 = MEM_WORDS                     // en éléments : out += k avance de k * 8 octets
+    out += skip
+    var shown: u64 = count
+    if (shown > OUT_MAX) {
+        shown = OUT_MAX
+    }
+    var i: u64 = 0
+    while (i < shown) {
+        printf("%lu\n", out[i])
+        i += 1
+    }
+    return 0
+}
+
+// --- tests ----------------------------------------------------------------------------------
+
+struct Outcome {
+    count: u64       // nombre de print ; une erreur d'assemblage : l'erreur, le bit 63 posé
+    first: u64       // premier print ; une erreur : la ligne
+    last: u64
+}
+
+// assemble et exécute src, le résultat dans r
+fn _exec(src: ptr<u8>, r: ptr<Outcome>) {
+    var n: u64 = str_len(src)
+    var code: Array
+    array_init(&code, 8, 64)
+    var (err: u64, line: u64) = assemble(src, n, &code)
+    if (err != 0) {
+        array_free(&code)
+        r[0].count = err | 9223372036854775808
+        r[0].first = line
+        r[0].last = 0
+        return
+    }
+    var mem: ptr<u64> = alloc_u64(MEM_WORDS + OUT_MAX)
+    var bytecode: ptr<u64> = code.data
+    var count: u64 = run(bytecode, mem)
+    var first: u64 = mem[MEM_WORDS]
+    var last: u64 = mem[count - 1 + MEM_WORDS]
+    free(ptr<u8>(mem))
+    array_free(&code)
+    r[0].count = count
+    r[0].first = first
+    r[0].last = last
+}
+
+test "somme de 1 à 1000" {
+    var o: Outcome
+    var r: ptr<Outcome> = &o
+    _exec("    li r1, 1000\nloop:\n    add r0, r0, r1\n    sub r1, r1, 1\n    bnez r1, loop\n    print r0\n    halt\n", r)
+    assert(r[0].count == 1)
+    assert(r[0].first == 500500)
+}
+
+test "le bytecode de SUM est celui de l'assembleur" {
+    var src: ptr<u8> = "li r1, 1000\nadd r0, r0, r1\nsub r1, r1, 1\nbnez r1, 1\nprint r0\nhalt\n"
+    var code: Array
+    array_init(&code, 8, 8)
+    var (err: u64, line: u64) = assemble(src, str_len(src), &code)
+    assert(err == 0)
+    var k: u64 = 0
+    while (k < 6) {
+        var got: u64 = array_get_u64(&code, k)
+        assert(got == SUM[k])
+        k += 1
+    }
+    var count: u64 = run(SUM, SUM_MEM)
+    assert(count == 1)
+    assert(SUM_MEM[MEM_WORDS] == 500500)
+}
+
+test "le bytecode de COLLATZ est celui de l'assembleur" {
+    var code: Array
+    array_init(&code, 8, 8)
+    var (err: u64, line: u64) = assemble(COLLATZ_SRC, str_len(COLLATZ_SRC), &code)
+    assert(err == 0)
+    var len: u64 = array_len(&code)
+    assert(len == 27)
+    var k: u64 = 0
+    while (k < 27) {
+        var got: u64 = array_get_u64(&code, k)
+        assert(got == COLLATZ[k])
+        k += 1
+    }
+    var count: u64 = run(COLLATZ, SUM_MEM)
+    assert(count == 2)
+    assert(SUM_MEM[MEM_WORDS] == 871)
+    assert(SUM_MEM[MEM_WORDS + 1] == 178)
+}
+
+test "fibonacci récursif : call, ret, une pile en mémoire" {
+    // fib(n) dans r0 ; r15 : sommet de la pile de données (sauvegarde de n et de fib(n - 1))
+    var o: Outcome
+    var r: ptr<Outcome> = &o
+    _exec("    li r15, 1000\n    li r1, 0\nnext:\n    mov r0, r1\n    call fib\n    print r0\n    add r1, r1, 1\n    li r2, 21\n    blt r1, r2, next\n    halt\n\nfib:                    ; r0 = fib(r0), r1 et r2 préservés\n    li r3, 2\n    blt r0, r3, done\n    store r0, r15, 0\n    add r15, r15, 2\n    sub r0, r0, 1\n    call fib\n    store r0, r15, -1\n    load r0, r15, -2\n    sub r0, r0, 2\n    call fib\n    load r3, r15, -1\n    add r0, r0, r3\n    sub r15, r15, 2\ndone:\n    ret\n", r)
+    assert(r[0].count == 21)
+    assert(r[0].first == 0)
+    assert(r[0].last == 6765)
+}
+
+test "crible d'Ératosthène en mémoire" {
+    // les premiers < 1000 : 168, le dernier 997
+    var o: Outcome
+    var r: ptr<Outcome> = &o
+    _exec("    li r1, 2\n    li r9, 1000\nouter:\n    load r2, r1, 0\n    bnez r2, skip      ; composé\n    print r1\n    mul r3, r1, r1\nmark:\n    blt r3, r9, set\n    jmp skip\nset:\n    li r4, 1\n    store r4, r3, 0\n    add r3, r3, r1\n    jmp mark\nskip:\n    add r1, r1, 1\n    blt r1, r9, outer\n", r)
+    assert(r[0].count == 168)
+    assert(r[0].first == 2)
+    assert(r[0].last == 997)
+}
+
+test "arithmétique : négatifs, division, décalages" {
+    var o: Outcome
+    var r: ptr<Outcome> = &o
+    _exec("li r1, -7\nli r2, 3\nmul r3, r1, r2\nadd r3, r3, 100   ; 79\nli r4, 10\ndiv r5, r3, r4    ; 7\nrem r6, r3, r4    ; 9\nshl r7, r5, 4     ; 112\nshr r8, r7, 3     ; 14\nxor r9, r8, r6    ; 7\nor r9, r9, r4     ; 15\nand r9, r9, r6    ; 9\nsub r9, r9, r1    ; 16\nprint r3\nprint r9\n", r)
+    assert(r[0].count == 2)
+    assert(r[0].first == 79)
+    assert(r[0].last == 16)
+}
+
+test "erreurs de l'assembleur : ligne et cause" {
+    var o: Outcome
+    var r: ptr<Outcome> = &o
+    var bad: u64 = 9223372036854775808
+    _exec("li r1, 1\nfoo r1\n", r)
+    assert(r[0].count == (E_MNEMONIC | bad))
+    assert(r[0].first == 2)
+    _exec("li r1, 1\n\n  jmp nowhere\n", r)
+    assert(r[0].count == (E_LABEL | bad))
+    assert(r[0].first == 3)
+    _exec("shl r1, r2, r3\n", r)
+    assert(r[0].count == (E_OPERANDS | bad))
+    _exec("a:\na:\n", r)
+    assert(r[0].count == (E_TWICE | bad))
+    assert(r[0].first == 2)
+    _exec("li r16, 1\n", r)
+    assert(r[0].count == (E_OPERAND | bad))
+    _exec("li r1, 3000000000\n", r)
+    assert(r[0].count == (E_RANGE | bad))
+    _exec("li r1, 2 r3\n", r)
+    assert(r[0].count == (E_OPERANDS | bad))
+}

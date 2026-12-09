@@ -969,6 +969,51 @@ Swamy et Seznec (« Branch prediction and the performance of interpreters — Do
 folklore », CGO 2015) sur Haswell. Le prix : 148 instructions au lieu de 51, 9 lignes de cache
 au lieu de 4.
 
+### Une machine à registres complète (`examples/regvm.cl`)
+
+Un assembleur et un interpréteur, écrits en cpu_lang avec la bibliothèque standard :
+
+```
+cpu-lang build examples/regvm.cl -o regvm
+./regvm examples/regvm/fib.s         # fib(0) .. fib(20), récursif : call / ret, pile en mémoire
+./regvm examples/regvm/sieve.s       # les 168 premiers sous 1000
+./regvm examples/regvm/collatz.s     # le plus long vol de Collatz sous 100 000 : 77031, 350
+echo 'li r1, 7
+mul r1, r1, 6
+print r1' | ./regvm                  # 42 ; une erreur : « ligne 2 : instruction inconnue »
+```
+
+- **le source** : 16 registres de 64 bits, `add r0, r0, r1` ou `add r0, r0, 5`, `load` /
+  `store` dans une mémoire de 65 536 mots, `beq`, `blt`, `bnez`, `call` / `ret`, `print`,
+  étiquettes, commentaires `;`. `std.file` lit le fichier (ou l'entrée standard), `std.map`
+  tient les étiquettes et les mnémoniques, `std.array` reçoit le bytecode. Deux passes :
+  les adresses des étiquettes, puis l'encodage.
+- **une instruction = un `u64`**, comme le bytecode de Lua : opcode, trois registres de 8
+  bits, une constante `i32` en haut, lue par un seul `sar` (`s = i64(w)`, `s >> 32`).
+  L'assembleur choisit l'opcode d'après la forme des opérandes (`Add` ou `AddI`) : aucun
+  gestionnaire ne teste si son opérande est un registre.
+- **threadée** : chaque gestionnaire décode l'instruction suivante et saute par
+  `goto (op) H` (27 sauts indirects, un par gestionnaire). Les registres de la machine
+  sont un tableau sur la pile (`[rsp + a*8]`) : `add r2, r2, r1` est un load, un load, un
+  store, et l'instruction suivante relit `r2` par store forwarding.
+- **les limites du langage s'y voient** : 12 variables vivantes dans `run`, une de plus
+  part en mémoire (le compilateur le dit) ; les valeurs de `print` sont rangées après la
+  mémoire de la machine plutôt que dans un 13e pointeur. Pas de décalage par une variable
+  (il exigerait `cl`) : `shl` boucle bit par bit.
+
+Mesuré et simulé (Golden Cove) :
+
+| | cycles / instruction de la machine |
+|---|---|
+| `SUM` simulé (somme 1..1000, 3 opcodes en cycle) | 3,7 : le front-end (18 à 20 uops par instruction) |
+| `COLLATZ` simulé, prédicteur `tage` | 6,1 : 0,19 mauvaise prédiction par instruction |
+| `COLLATZ` simulé, `--predictor gshare` | 14,0 : 0,56 mauvaise prédiction |
+| `collatz.s` sur la machine (79,6 M instructions) | 0,40 s, ≈ 5 ns par instruction |
+
+La suite des opcodes de Collatz dépend de la parité de chaque valeur : c'est le
+dispatch, et non le calcul, qui coûte. Les deux bytecodes simulés sont des constantes du
+fichier ; un test vérifie qu'ils sont bien ceux que produit l'assembleur.
+
 ### Énumérations et unions étiquetées
 
 ```
@@ -1681,6 +1726,7 @@ src/cpu_lang/
 - [x] `std.array` : tableau qui grandit, indices vérifiés ; appels terminaux sans registre à garder
 - [x] `std.map` : table de hachage (adressage ouvert, suppression par recul)
 - [x] `std.pool` : libération individuelle par liste libre, au-dessus de l'arène
+- [x] Exemple : machine à registres complète (assembleur texte, bytecode 64 bits, dispatch threadé)
 - [x] `goto (op) [étiquettes]` / `labels H = [...]` : saut indirect calculé (code threadé écrit à la main)
 - [x] VM à bytecode d'exemple ; `@threaded` (dispatch recopié par bras) ; `@data(p = GLOBALE)`
 - [x] Accès chaînés `p[i].next[j].x` (chargements dépendants visibles) et adresses `&x`, `&p[i].f`
