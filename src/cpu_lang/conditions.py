@@ -83,7 +83,7 @@ def _needs_statement(e: s.Expr, kinds: Kinds) -> bool:
         case s.FnCall() | s.Chained():
             return True
         case s.BinOp(op, lhs, rhs):
-            division = op in ("/", "%") and kinds.of(e) not in ("f32", "f64")
+            division = op in s.DIVLIKE and kinds.of(e) not in ("f32", "f64")
             return division or _needs_statement(lhs, kinds) or _needs_statement(rhs, kinds)
         case s.Convert(_, arg):
             return _needs_statement(arg, kinds)
@@ -117,7 +117,7 @@ class _Hoister:
             case s.FnCall(_, args):  # its own arguments first (g(f(x)))
                 inner = dataclasses.replace(e, args=tuple(self.calls(a, line, out) for a in args))
                 return self.named(inner, kind, line, out)
-            case s.BinOp(op, lhs, rhs) if op in ("/", "%") and _needs_statement(e, self.kinds):
+            case s.BinOp(op, lhs, rhs) if op in s.DIVLIKE and _needs_statement(e, self.kinds):
                 a, b = self.operand(lhs, kind, line, out), self.operand(rhs, kind, line, out)
                 return self.named(s.BinOp(op, a, b), kind, line, out)
             case s.BinOp(op, lhs, rhs):
@@ -193,7 +193,7 @@ class _Hoister:
                 return self.named(call, "u64", line, out)
             case s.BinOp(op, lhs, rhs):
                 new = s.BinOp(op, self.calls(lhs, line, out), self.calls(rhs, line, out))
-                if op in ("/", "%") and not top and self.kinds.of(e) not in ("f32", "f64"):
+                if op in s.DIVLIKE and not top and self.kinds.of(e) not in ("f32", "f64"):
                     # an integer division inside an expression: alone first (div: rdx:rax)
                     kind = self.kinds.of(e) or "u64"
                     a, b = self.operand(new.lhs, kind, line, out), self.operand(new.rhs, kind, line, out)

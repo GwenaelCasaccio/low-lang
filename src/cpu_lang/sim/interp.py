@@ -254,7 +254,7 @@ class _Machine:
         if m in {"cmp", "test"}:
             self._compare(instr)
             return
-        if m in {"div", "idiv", "cqo", "cdq"}:
+        if m in {"div", "idiv", "cqo", "cdq", "mul"}:
             self._divide(instr)
             return
         dest = ops[0] if ops else None
@@ -387,6 +387,16 @@ class _Machine:
         lo = self.read(rax) if self.known(rax) else None
         hi = self.read(rdx) if self.known(rdx) else None
         self.flags = None
+        if m == "mul":  # rdx:rax = rax * op
+            q_reg, r_reg = (RegOp("rax"), RegOp("rdx")) if bits == 64 else (RegOp("eax"), RegOp("edx"))
+            if d is None or lo is None:
+                self.write(q_reg, None)
+                self.write(r_reg, None)
+                return
+            product = (lo & mask) * (d & mask)
+            self.write(q_reg, product & mask)
+            self.write(r_reg, product >> bits & mask)
+            return
         q_reg, r_reg = (RegOp("rax"), RegOp("rdx")) if bits == 64 else (RegOp("eax"), RegOp("edx"))
         if d is None or lo is None or hi is None or not d & mask:
             self.write(q_reg, None)

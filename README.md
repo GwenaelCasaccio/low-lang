@@ -710,9 +710,19 @@ deux cœurs, et l'interpréteur du simulateur les calcule : une boucle sur les b
 | autres vecteurs | `vpandn`, `vandnps`, `vptest`, `vpcmpeqq`, `vpsll/srl d/q`, `vpsrad`, `vpblendvb`, `vblendvps/pd`, `vsqrtps/pd/ss/sd`, `vroundps/pd`, `vcvtdq2ps`, `vcvttps2dq`, `vinsertf128`, `vinserti128`, `vperm2f128`, `vpermps`, `vpermd` | `vptest` : 6 c de latence jusqu'aux drapeaux (10 sur Gracemont), plus lent qu'un `vpmovmskb` + `test` |
 
 L'interpréteur suit les octets (`vpaddb`, `vpsubb`, `vpminub`, `vpmaxub`, `vpcmpgtb`, `vptest`) ;
-les autres instructions vectorielles laissent leur résultat inconnu, comme avant. `mul` et
-`mulx` (le produit 128 bits) n'y sont pas : ils écrivent `rdx:rax` sans les nommer, et
-l'allocateur ne réserve ces registres que pour la division du langage.
+les autres instructions vectorielles laissent leur résultat inconnu, comme avant. Le produit
+128 bits s'écrit `h = mulhi(a, b)` (ci-dessous) : `mul` écrit `rdx:rax` sans les nommer, le
+langage le traite donc comme une division, qui réserve ces deux registres.
+
+### Produit haut : `mulhi(a, b)`
+
+`h = mulhi(a, b)` : les 64 bits hauts du produit 128 bits de deux `u64` (`mov rax, a` /
+`mul b`, le résultat dans `rdx`). Comme `/` et `%`, il prend `rax` et `rdx` : seul sur sa
+ligne, ou sorti d'abord d'une expression (`x = (mulhi(a, b) ^ (a * b)) + 1`). Il sert aux
+hachages rapides et à diviser par une constante comme le font les compilateurs :
+`mulhi(n, 0xCCCCCCCCCCCCCCCD) >> 3` vaut `n / 10` sans `div` (uops.info, Golden Cove : 3 à
+4 c de latence pour `mul r64`, 14 à 18 pour `div r64`, un par 10 cycles au mieux). L'interpréteur
+du simulateur le calcule.
 
 ### Constantes, globales, chaînes, tableaux locaux
 
@@ -1662,6 +1672,7 @@ src/cpu_lang/
 - [x] Structs imbriquées par valeur (champs aplatis, disposition C, cycles refusés)
 - [x] Instructions de bits (BMI1/2, rotations, balayages) et d'octets vectoriels, mesurées et interprétées
 - [x] `ptr<ptr<T>>`, tableaux de pointeurs, `main(argc, argv)`
+- [x] `mulhi(a, b)` : produit 128 bits (`mul`), division par une constante sans `div`
 - [x] `std.file` : fichiers entiers, lecture ligne par ligne (entrée standard)
 - [x] Pointeurs de fonction (`fn(...) -> T`, `&f`, appels indirects, tables de fonctions)
 - [x] Structs passées et renvoyées par valeur (par adresse, copie seulement si l'appelé écrit, `ret_out`)

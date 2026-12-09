@@ -101,6 +101,15 @@ TABLE: dict[str, Semantics] = {
         )
         for d in ("div", "idiv")
     },
+    # mul r: rdx:rax = rax * r (unsigned, 128 bits); the language writes it for mulhi(a, b)
+    "mul": _sem(
+        arity=(1,),
+        dest_written=False,
+        dest_read=True,
+        writes_flags=True,
+        implicit_reads=("rax",),
+        implicit_writes=("rax", "rdx"),
+    ),
     "cqo": _sem(arity=(0,), dest_written=False, implicit_reads=("rax",), implicit_writes=("rdx",)),
     "cdq": _sem(arity=(0,), dest_written=False, implicit_reads=("rax",), implicit_writes=("rdx",)),
     "shl": _ALU_RMW,

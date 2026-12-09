@@ -1042,14 +1042,14 @@ def int_divisions(f: s.Function) -> list[s.Assign | s.VarDecl]:
     kinds = {p.name: p.kind for p in f.params} | {d.name: d.kind for d in walk(f.body) if isinstance(d, s.VarDecl)}
     out: list[s.Assign | s.VarDecl] = []
     for st in walk(f.body):
-        if isinstance(st, s.VarDecl) and isinstance(st.init, s.BinOp) and st.init.op in ("/", "%"):
+        if isinstance(st, s.VarDecl) and isinstance(st.init, s.BinOp) and st.init.op in s.DIVLIKE:
             t = type_of(st.kind)
             if t is not None and t.cls is RegClass.GPR:
                 out.append(st)
             continue
         if not isinstance(st, s.Assign):
             continue
-        divides = st.op in ("/", "%") or (not st.op and isinstance(st.value, s.BinOp) and st.value.op in ("/", "%"))
+        divides = st.op in ("/", "%") or (not st.op and isinstance(st.value, s.BinOp) and st.value.op in s.DIVLIKE)
         if not divides:
             continue
         match st.target:
@@ -1507,10 +1507,15 @@ class Lowerer:
                 if op in s.COMPARISONS:
                     (self.check_compare_int if t.cls is RegClass.GPR else self.check_compare)(e)
                     return
-                if t.cls is RegClass.GPR and op in ("/", "%"):
-                    raise self.fail(
-                        f"'{e}': une division entière s'écrit seule, q = a / b (div lit rdx:rax et écrit rax, rdx)"
+                if op == "mulhi" and (t.cls is not RegClass.GPR or t.width != 64 or t.signed):
+                    raise self.fail(f"'{e}': mulhi prend deux u64 (les 64 bits hauts du produit), ici {t.name}")
+                if t.cls is RegClass.GPR and op in s.DIVLIKE:
+                    what = (
+                        "un produit haut s'écrit seul, h = mulhi(a, b) (mul"
+                        if op == "mulhi"
+                        else ("une division entière s'écrit seule, q = a / b (div")
                     )
+                    raise self.fail(f"'{e}': {what} lit rdx:rax et écrit rax, rdx)")
                 if t.cls is RegClass.VEC and op == "%":
                     raise self.fail("'%' : entiers seulement")
                 if t.name == "bool" and op not in ("&", "|", "^"):
@@ -2484,7 +2489,7 @@ class Lowerer:
             if written in self.fn.readonly and (element or written in self.fn.spills):  # not the pointer set at entry
                 raise self.fail(f"'{written}' est une constante (.rodata) : on ne l'écrit pas")
             div = stmt.op if stmt.op in ("/", "%") else None
-            if not stmt.op and isinstance(stmt.value, s.BinOp) and stmt.value.op in ("/", "%"):
+            if not stmt.op and isinstance(stmt.value, s.BinOp) and stmt.value.op in s.DIVLIKE:
                 div = stmt.value.op
             if div is not None and t.cls is RegClass.GPR:
                 a, b = (stmt.target, stmt.value) if stmt.op else (stmt.value.lhs, stmt.value.rhs)  # type: ignore[union-attr]
@@ -2533,7 +2538,9 @@ class Lowerer:
                     f"'{stmt}': une division porte sur des variables ou des constantes (calcule '{x}' avant)"
                 )
             self.check(x)
-        if isinstance(b, s.Imm):
+        if op == "mulhi" and (t.signed or t.width != 64):
+            raise self.fail(f"'{stmt}': mulhi prend deux u64 (les 64 bits hauts du produit), ici {t.name}")
+        if isinstance(b, s.Imm) and op != "mulhi":
             if b.value == 0:
                 raise self.fail(f"'{stmt}': division par zéro")
             if b.value > 0 and b.value & (b.value - 1) == 0 and not t.signed:
@@ -2562,6 +2569,11 @@ class Lowerer:
                 temps.append(tmp)
                 self.gen_int(b, tmp)
                 d = tmp
+            if op == "mulhi":  # rdx:rax = rax * d, unsigned: the high half
+                self.emit("mul", d)
+                self.w32 = False
+                self.finish_reg(stmt.target, rdx, normalize=False)
+                return
             if t.signed:
                 self.emit("cdq" if self.w32 else "cqo")
             else:

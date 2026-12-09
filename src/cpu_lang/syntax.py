@@ -84,7 +84,9 @@ COMPARISONS = {"==": 0, "<": 1, "<=": 2, "!=": 4, ">=": 13, ">": 14}  # vcmpps p
 PRECEDENCE |= dict.fromkeys(COMPARISONS, 0)
 COMMUTATIVE = frozenset({"+", "*", "&", "|", "^"})
 # Binary operators written as functions: max(a, b) -> vmaxps (lane by lane).
-FUNCTIONS = frozenset({"max", "min"})
+FUNCTIONS = frozenset({"max", "min", "mulhi"})
+# Take rax and rdx (div, mul): computed alone, `q = a / b`, `h = mulhi(a, b)` (the high 64 bits of a * b).
+DIVLIKE = frozenset({"/", "%", "mulhi"})
 
 
 @dataclass(frozen=True)
