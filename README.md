@@ -1180,8 +1180,13 @@ un appel à du code que le compilateur ne voit pas reste lisible :
   l'appelant ; ses variables en registre callee-saved sont relues là où l'appelé les a
   empilées, ses tableaux dans son propre cadre ; un registre caller-saved y est
   `<not saved>` (`.cfi_undefined`), puisque l'appelé ne le préserve pas. Sans cela, gdb
-  montrait `main (argc=1431671368, argv=0x4)` : les registres de l'appelé. Limites : une variable en mémoire montre une valeur quelconque avant d'être écrite
-  (comme en C) ; les vecteurs (`f32x8`) ne sont pas décrits.
+  montrait `main (argc=1431671368, argv=0x4)` : les registres de l'appelé.
+- **mémoire et vecteurs** : une variable en mémoire (spill, tableau local, argument sur la
+  pile) est repérée depuis le CFA, juste où que soit `rsp`, et n'est montrée qu'une fois
+  écrite (avant : `<optimized out>`, pas le contenu quelconque de la pile) ; sa case n'étant
+  jamais réutilisée, elle reste visible jusqu'à la fin de la fonction. Un vecteur est un
+  tableau de voies : `f32x8` dans `ymm3` s'affiche `{2, 4, 6, 8, 10, 12, 14, 16}`, et
+  `print w[7]` donne une voie.
 - **limite** : le simulateur ne voit pas dans la libc ; une boucle qui l'appelle est
   analysée statiquement mais pas simulée (le rapport le dit).
 

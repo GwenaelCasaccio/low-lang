@@ -84,11 +84,12 @@ def test_gdb_prints_the_variables(tmp_path: Path) -> None:
     text = codegen.generate(compile_ok(SRC), "dbg.cl", debug=str(source))
     (tmp_path / "dbg.s").write_text(text)
     subprocess.run(["cc", "-o", str(exe), str(tmp_path / "dbg.s")], check=True)
-    out = _gdb(exe, "break mix", "break dbg.cl:23", "run", "info args", "next", "next", "print x", "print y",
-               "continue", "info locals")  # fmt: skip
+    out = _gdb(exe, "break mix", "break dbg.cl:23", "run", "info args", "info locals", "next", "next", "print x",
+               "print y", "continue", "info locals")  # fmt: skip
     assert "mix (a=1, b=2, c=3, d=4, e=5, f=6, g=7, h=8)" in out  # g, h: on the stack
     assert "dbg.cl:5" in out  # break mix: after the prologue, on the first statement
     assert "$1 = 14" in out and "$2 = 86" in out  # x in a register, y spilled
+    assert "w = <optimized out>" in out  # spilled, not yet written: not shown (it would be garbage)
     assert "buf = {7, " in out and ", 9}" in out  # a local array (buf[1], buf[2]: never written)
     assert "ok = true" in out
     assert "scale = <optimized out>" in out  # dead after printf: its xmm register was overwritten
@@ -108,3 +109,38 @@ def test_gdb_unwinds_to_the_caller(tmp_path: Path) -> None:
     assert "$1 = 97" in out
     assert "$2 = true" in out
     assert "<not saved>" in out
+
+
+VEC = r"""extern fn printf(f: ptr<u8>, ...) -> i32
+const FMT = "%f\n"
+global A: [f32; 8] = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0]
+
+fn twice(a: ptr<f32>) -> f32 {
+    var v: f32x8 = a[0]
+    var k: f32 = 2.0
+    var s: f32x8
+    s = splat(k)
+    var w: f32x8 = v * s
+    var r: f32 = hsum(w)
+    return r
+}
+
+fn main() -> i32 {
+    var r: f32 = twice(A)
+    printf(FMT, f64(r))
+    return 0
+}
+"""
+
+
+@needs_gdb
+def test_gdb_prints_a_vector(tmp_path: Path) -> None:
+    """f32x8 in ymm3: a vector of 8 floats, its lanes in gdb."""
+    source = tmp_path / "vec.cl"
+    source.write_text(VEC)
+    exe = tmp_path / "vec"
+    (tmp_path / "vec.s").write_text(codegen.generate(compile_ok(VEC), "vec.cl", debug=str(source)))
+    subprocess.run(["cc", "-o", str(exe), str(tmp_path / "vec.s")], check=True)
+    out = _gdb(exe, "break vec.cl:11", "run", "print w", "print w[7]")
+    assert "$1 = {2, 4, 6, 8, 10, 12, 14, 16}" in out
+    assert "$2 = 16" in out

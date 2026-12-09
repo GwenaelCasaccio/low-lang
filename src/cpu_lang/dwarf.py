@@ -47,8 +47,10 @@ _ABBREVS: list[tuple[str, bool, list[tuple[int, int]]]] = [  # (tag, children, [
     # in a register: valid over a range only (a location list in .debug_loc)
     ("param", False, [(0x03, 0x08), (0x3A, 0x0F), (0x3B, 0x0F), (0x49, 0x13), (0x02, 0x17)]),
     ("var", False, [(0x03, 0x08), (0x3A, 0x0F), (0x3B, 0x0F), (0x49, 0x13), (0x02, 0x17)]),
+    ("array", True, [(0x49, 0x13), (0x2107, 0x19)]),  # DW_AT_GNU_vector: f32x8, gdb prints its lanes
 ]
-CU, BASE, PTR, VOID_PTR, STRUCT, MEMBER, ARRAY, RANGE, SUB, SUB_VOID, PARAM, VAR, PARAM_LIST, VAR_LIST = range(1, 15)
+(CU, BASE, PTR, VOID_PTR, STRUCT, MEMBER, ARRAY, RANGE, SUB, SUB_VOID, PARAM, VAR, PARAM_LIST, VAR_LIST,
+ VECTOR) = range(1, 16)  # fmt: skip
 
 DW_ATE_BOOLEAN, DW_ATE_FLOAT, DW_ATE_SIGNED, DW_ATE_UNSIGNED = 0x02, 0x04, 0x05, 0x07
 DW_LANG_C99 = 0x0C
@@ -102,8 +104,8 @@ def plan(fn: IrFunction) -> Plan:
         return marks.setdefault(id(instrs[k]), f".Ldbg_{fn.name}_{k}")
 
     ranges: dict[str, list[tuple[str, str]]] = {}
-    for name in (v for v, *_ in fn.variables if v in fn.names):
-        if fn.spans is None:  # live ranges unknown (goto): each variable has its own register
+    for name in (v for v, *_ in fn.variables if _place(fn, v) is not None):
+        if fn.spans is None:  # live ranges unknown (goto): each variable has its own place
             ranges[name] = [(label(body), label(len(instrs)))]
             continue
         span = fn.spans.get(name)
@@ -111,8 +113,10 @@ def plan(fn: IrFunction) -> Plan:
             ranges[name] = []
             continue
         lo, hi = span
-        info = reg_info(fn.names[name])
-        caller_saved = info is None or info.canonical in CALLER_SAVED or info.canonical.startswith("zmm")
+        info = reg_info(fn.names[name]) if name in fn.names else None  # None: in memory, kept across calls
+        if info is None:  # a slot of its own in the frame, never reused: its last value stays there
+            hi = max((p for p in at if p is not None), default=hi)
+        caller_saved = info is not None and (info.canonical in CALLER_SAVED or info.canonical.startswith("zmm"))
         valid = [False] * len(instrs)
         for k, p in enumerate(at):
             if p is None:
@@ -188,8 +192,15 @@ class _Types:
         if kind == "bool":
             return [f"    .uleb128 {BASE}", '    .string "bool"', f"    .byte {DW_ATE_BOOLEAN}", "    .byte 1"]
         t = exprs.TYPES.get(kind)
-        if t is None or (t.elem is not None and not t.scalar):  # vectors: not described
+        if t is None:
             return None
+        if t.elem is not None and not t.scalar:  # f32x8 in ymm1: a vector of 8 floats (DW_OP_reg18 + 32 bytes: ymm1)
+            target = self.ref(t.elem)
+            if target is None or t.elem not in exprs.ELEM_SIZE:
+                return None
+            lanes = t.bits // (8 * exprs.ELEM_SIZE[t.elem])
+            return [f"    .uleb128 {VECTOR}", f"    .long {target} - .Ldbg_info", f"    .uleb128 {RANGE}",
+                    f"    .uleb128 {lanes}", "    .byte 0"]  # fmt: skip
         encoding = DW_ATE_FLOAT if t.scalar else (DW_ATE_SIGNED if t.signed else DW_ATE_UNSIGNED)
         size = (32 if t.elem == "f32" else 64) // 8 if t.scalar else t.width // 8
         return [f"    .uleb128 {BASE}", f'    .string "{kind}"', f"    .byte {encoding}", f"    .byte {size}"]
@@ -215,13 +226,19 @@ def _register(fn: IrFunction, name: str) -> list[int] | None:
     return None
 
 
-def _location(fn: IrFunction, name: str) -> list[str] | None:
-    """DWARF expression of the slot of the frame of `name` (a spill, a local array)."""
+def _memory(fn: IrFunction, name: str) -> list[int] | None:
+    """DWARF expression of the slot of the frame of `name` (a spill, a local array, a stack
+    argument): from the CFA (the caller's rsp before the call, which .cfi_* follows), so that
+    it holds wherever rsp is. [rsp + disp] after the prologue = CFA - (8 + pushes + frame) + disp."""
     slot = next((sl for sl in (fn.stack.slots if fn.stack else []) if sl.name == name), None)
-    if slot is None:
+    if slot is None or fn.stack is None:
         return None
-    body = [0x77, *_sleb(slot.disp)]  # DW_OP_breg7 (rsp) + disp: valid after the prologue
-    return [f"    .uleb128 {len(body)}", f"    .byte {', '.join(map(str, body))}"]
+    body = 8 + 8 * len(fn.stack.saved) + fn.stack.frame
+    return [0x9C, 0x11, *_sleb(slot.disp - body), 0x22]  # DW_OP_call_frame_cfa, DW_OP_consts, DW_OP_plus
+
+
+def _place(fn: IrFunction, name: str) -> list[int] | None:
+    return _register(fn, name) or _memory(fn, name)
 
 
 def _uleb(n: int) -> list[int]:
@@ -264,21 +281,18 @@ def sections(program: Program, files: dict[str, int], main: str, plans: dict[str
         for name, kind, line, param in fn.variables:
             if not name.isidentifier() or name.startswith("__"):
                 continue
-            target, reg = types.ref(kind), _register(fn, name)
-            where = None if reg is not None else _location(fn, name)
-            if target is None or (reg is None and where is None):
+            target, place = types.ref(kind), _place(fn, name)
+            if target is None or place is None:
                 continue
-            if reg is not None:  # valid over its range only
-                head = f".Ldbg_loc{len(loc)}"
-                loc.append(f"{head}:")
-                for lo, hi in plans[fn.name].ranges.get(name, []):
-                    loc += [f"    .quad {lo} - {base}", f"    .quad {hi} - {base}",
-                            f"    .short {len(reg)}", f"    .byte {', '.join(map(str, reg))}"]  # fmt: skip
-                loc.append("    .quad 0, 0")
-                where = [f"    .long {head}"]
-            code = (PARAM_LIST if param else VAR_LIST) if reg is not None else (PARAM if param else VAR)
-            body += [f"    .uleb128 {code}", f'    .string "{name}"', f"    .uleb128 {number}",
-                     f"    .uleb128 {line}", f"    .long {target} - .Ldbg_info", *(where or [])]  # fmt: skip
+            head = f".Ldbg_loc{len(loc)}"  # valid over its range only: a location list
+            loc.append(f"{head}:")
+            for lo, hi in plans[fn.name].ranges.get(name, []):
+                loc += [f"    .quad {lo} - {base}", f"    .quad {hi} - {base}",
+                        f"    .short {len(place)}", f"    .byte {', '.join(map(str, place))}"]  # fmt: skip
+            loc.append("    .quad 0, 0")
+            body += [f"    .uleb128 {PARAM_LIST if param else VAR_LIST}", f'    .string "{name}"',
+                     f"    .uleb128 {number}", f"    .uleb128 {line}", f"    .long {target} - .Ldbg_info",
+                     f"    .long {head}"]  # fmt: skip
         body.append("    .byte 0")
     abbrev = ["", '    .section .debug_abbrev,"",@progbits', ".Ldbg_abbrev:"]
     for code, (tag, children, attrs) in enumerate(_ABBREVS, 1):
