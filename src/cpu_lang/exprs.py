@@ -313,6 +313,10 @@ def ext_load(elem: str) -> tuple[str, int]:
 
 def type_of(kind: str) -> Type | None:
     """A type name (`f32x8`, `ptr<f32>`), None if it is not one (a register, a mistake)."""
+    if kind.startswith("ptr<") and kind.endswith(">") and kind[4:-1].startswith("ptr<"):
+        if type_of(kind[4:-1]) is None:
+            return None
+        ELEM_SIZE.setdefault(kind[4:-1], 8)  # ptr<ptr<u8>>: elements of 8 bytes, each an address
     if kind.startswith("ptr<") and kind.endswith(">") and kind[4:-1] in ELEM_SIZE:
         return Type(kind, RegClass.GPR, 64, pointee=kind[4:-1])
     return TYPES.get(kind)

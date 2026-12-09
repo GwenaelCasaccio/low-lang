@@ -74,6 +74,12 @@ class _ConstName(str):
     __slots__ = ()
 
 
+def _balanced(kind: str, meta: Meta) -> None:
+    """ptr<ptr<u8>>: as many `>` as `ptr<` (one token, the regex cannot count them)."""
+    if kind.count("<") != kind.count(">"):
+        raise ParseError(f"'{kind}' : autant de '>' que de 'ptr<'", meta.line, meta.column)
+
+
 def _resolve_label_tables(f: s.Function) -> s.Function:
     """`labels H = [a, b]` then `goto (op) H`: the list written once, the declaration removed."""
     from cpu_lang.comptime import map_nodes  # noqa: PLC0415  (comptime imports this module)
@@ -429,7 +435,7 @@ class _ToSyntax(Transformer[Token, s.Module]):
     def sfield(self, meta: Meta, ch: list[Any]) -> tuple[str, str]:
         return str(ch[0]), str(ch[1])
 
-    def array_kind(self, meta: Meta, ch: list[Token]) -> str:
+    def array_kind(self, meta: Meta, ch: list[Any]) -> str:
         elem, count = ch
         return f"[{elem}; {count}]"
 
@@ -487,7 +493,7 @@ class _ToSyntax(Transformer[Token, s.Module]):
             raise ParseError(f"const {name}: une valeur est nécessaire", line, meta.column)
         return s.Global(str(name), str(kind), None, values, const, line)
 
-    def ptr_kind(self, meta: Meta, ch: list[Token]) -> str:
+    def ptr_kind(self, meta: Meta, ch: list[Any]) -> str:
         base, elem = ch
         if str(base) != "ptr":
             raise ParseError(f"'{base}<{elem}>': seul ptr<T> prend un type d'élément", meta.line, meta.column)
@@ -507,10 +513,12 @@ class _ToSyntax(Transformer[Token, s.Module]):
         return s.Ref(ch[0])
 
     def ptr_type(self, meta: Meta, ch: list[Token]) -> s.Name:
+        _balanced(str(ch[0]), meta)
         return s.Name(str(ch[0]))  # only meaningful for size_of / align_of (exprs.fold_sizes)
 
     def ptr_cast(self, meta: Meta, ch: list[Any]) -> s.Convert:
         head, arg = ch
+        _balanced(str(head)[:-1], meta)
         return s.Convert(str(head)[:-1], arg)  # `ptr<f32>(` -> ptr<f32>
 
     def call(self, meta: Meta, ch: list[Any]) -> s.Expr:

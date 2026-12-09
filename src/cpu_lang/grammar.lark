@@ -54,8 +54,8 @@ data_item: NAME "=" INT                                -> data_value
          | "-" INT -> neg_int
 param: NAME ":" kind ["in" NAME] ["align" INT]  // a: rdi | n: i64 in rsi | a: ptr<f32> align 32
 kind: NAME                            // a type or a register
-    | NAME "<" NAME ">"  -> ptr_kind  // ptr<f32>: pointer to f32 elements
-    | "[" NAME ";" (INT | NAME) "]" -> array_kind  // [f32; 64]: an array (on the stack, or a global)
+    | NAME "<" kind ">"  -> ptr_kind  // ptr<f32>: pointer to f32 elements; ptr<ptr<u8>>: to pointers
+    | "[" kind ";" (INT | NAME) "]" -> array_kind  // [f32; 64]: an array (on the stack, or a global)
 
 block: "{" _NL stmt* "}"
      | "{" inline_stmt "}"       // one-line block: if (c) { add x, 1 }, if (x > K) { x = K }
@@ -151,8 +151,8 @@ MULOP: "*" | "/" | "%"
 index: INDEX_OPEN expr "]" ["." NAME] link*  // p[i].x: a field of a struct element
 link: "[" expr "]" ["." NAME]                 // p[i].next[j].x: through a pointer field
 INDEX_OPEN.1: /[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z0-9_]+)*\[/
-PTR_CAST.2: /ptr<[A-Za-z0-9_]+>\(/  // one token: `n < 5` stays a comparison
-PTR_TYPE.2: /ptr<[A-Za-z0-9_]+>(?!\()/  // the type alone (size_of, align_of)
+PTR_CAST.2: /(?:ptr<)+[A-Za-z0-9_]+>+\(/  // one token: `n < 5` stays a comparison
+PTR_TYPE.2: /(?:ptr<)+[A-Za-z0-9_]+>+(?![>(])/  // the type alone (size_of, align_of)
 SHIFTOP.2: "<<" | ">>"  // before CMPOP: `k >> 7` is not `k > > 7`
 label: NAME ":" _NL
 

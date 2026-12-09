@@ -834,6 +834,19 @@ L'appel est réécrit comme un compilateur le ferait, et le listing le montre :
 C'est la convention du langage, pas celle de System V, qui passe jusqu'à 16 octets dans des
 registres : une `extern fn` avec une struct par valeur reste une erreur.
 
+### Pointeurs de pointeurs : `ptr<ptr<u8>>`, `argv`
+
+```
+fn main(argc: i32, argv: ptr<ptr<u8>>) -> i32 {
+    var a: ptr<u8> = argv[1]          // mov rax, [argv + 8] : un élément de 8 octets, une adresse
+global WORDS: [ptr<u8>; 3]            // un tableau de chaînes
+var back: ptr<ptr<u8>> = ptr<ptr<u8>>(raw)
+```
+
+Un pointeur est un élément comme un autre, de 8 octets : `ptr<ptr<T>>` à toute profondeur,
+tableaux de pointeurs, conversions et `size_of(ptr<ptr<u8>>)`. `main(argc, argv)` reçoit les
+arguments de la ligne de commande (testé : un exécutable construit puis lancé).
+
 ### Pointeurs : accès chaînés et adresses
 
 ```
@@ -1590,6 +1603,7 @@ src/cpu_lang/
 - [x] Plusieurs résultats (`-> (u64, u64)` dans rax:rdx, xmm0:xmm1), reçus en copie parallèle
 - [x] Structs imbriquées par valeur (champs aplatis, disposition C, cycles refusés)
 - [x] Instructions de bits (BMI1/2, rotations, balayages) et d'octets vectoriels, mesurées et interprétées
+- [x] `ptr<ptr<T>>`, tableaux de pointeurs, `main(argc, argv)`
 - [x] Structs passées et renvoyées par valeur (par adresse, copie seulement si l'appelé écrit, `ret_out`)
 - [x] `std.str` : chaînes (adresse + longueur), hachage, comparaison, analyse, concaténation dans une arène
 - [x] `size_of` / `align_of` ; `std.arena` (allocation par incrément visible du simulateur)
