@@ -61,6 +61,19 @@ def _parser() -> Lark:
     return Lark(grammar, parser="lalr", propagate_positions=True, maybe_placeholders=True)
 
 
+SIZE_WORDS = frozenset({"byte", "word", "dword", "qword", "xmmword", "ymmword", "zmmword"})  # [rsp]: an access size
+
+
+@cache
+def reserved_words() -> frozenset[str]:
+    """The keywords of the grammar ("var", "return"...) and the sizes of a memory access (word...)."""
+    import re  # noqa: PLC0415
+
+    grammar = files("cpu_lang").joinpath("grammar.lark").read_text()
+    code = "\n".join(line.split("//", 1)[0] for line in grammar.splitlines())
+    return frozenset(re.findall(r'"([a-z_]+)"', code)) | SIZE_WORDS
+
+
 def _int(tok: Token) -> int:
     return int(str(tok), 0)
 
@@ -769,7 +782,16 @@ def parse(source: str, *, expand: bool = True, base: Path | None = None, _seen: 
     try:
         tree = _parser().parse(source + "\n")
     except UnexpectedInput as e:
-        raise ParseError(f"syntaxe invalide près de {e.get_context(source).strip()!r}", e.line, e.column) from e
+        import re  # noqa: PLC0415
+
+        pos = e.pos_in_stream or 0
+        at = re.match(r"[A-Za-z_][A-Za-z0-9_]*", source[pos:])
+        before = re.search(r"([A-Za-z_][A-Za-z0-9_]*)[\t ]*$", source[:pos])  # `return word`: read as a size
+        token = str(getattr(e, "token", "")).strip() or (at.group(0) if at else "")
+        if token not in reserved_words() and before is not None and before.group(1) in SIZE_WORDS:
+            token = before.group(1)
+        hint = f" : '{token}' est un mot réservé, choisis un autre nom" if token in reserved_words() else ""
+        raise ParseError(f"syntaxe invalide près de {e.get_context(source).strip()!r}{hint}", e.line, e.column) from e
     try:
         module = _ToSyntax().transform(tree)
     except VisitError as e:

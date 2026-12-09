@@ -1787,6 +1787,7 @@ src/cpu_lang/
 - [x] `std.array` : tableau qui grandit, indices vérifiés ; appels terminaux sans registre à garder
 - [x] `std.map` : table de hachage (adressage ouvert, suppression par recul)
 - [x] `std.pool` : libération individuelle par liste libre, au-dessus de l'arène
+- [x] Erreur de syntaxe sur un mot réservé : le mot est nommé (`'word' est un mot réservé`)
 - [x] Expressions constantes dans les `const` / `global` (pliées), listes sur plusieurs lignes
 - [x] Variables en mémoire (spill) utilisables comme base ou indice d'adresse, en lecture et en écriture
 - [x] `bench --method tsc` : appel entier avec ses `@data`, sans droits PMU, P-core et E-core
