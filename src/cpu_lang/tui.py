@@ -118,7 +118,7 @@ class CpuLangApp(App[None]):
     # --- program -------------------------------------------------------------
     def load(self) -> None:
         try:
-            module = parser.parse(self.path.read_text())
+            module = parser.parse(self.path.read_text(), base=self.path.parent)
         except (OSError, parser.ParseError) as exc:
             self.show_error(f"{self.path}: {exc}")
             return

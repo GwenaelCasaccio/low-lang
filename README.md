@@ -726,6 +726,19 @@ un appel à du code que le compilateur ne voit pas reste lisible :
 - **limite** : le simulateur ne voit pas dans la libc ; une boucle qui l'appelle est
   analysée statiquement mais pas simulée (le rapport le dit).
 
+### Modules : `import`
+
+```
+import outils.somme      // outils/somme.cl à côté de ce fichier, sinon la bibliothèque livrée (std.*)
+```
+
+Un module est un fichier `.cl`. Ses fonctions, `extern`, structs et globales rejoignent le
+programme sous leur propre nom (un seul espace de noms, comme en C) : un nom défini deux fois
+est une erreur, un module atteint par deux chemins n'est fusionné qu'une fois, un import
+circulaire est signalé. Chaque module est d'abord vérifié seul, et une erreur est signalée
+dans son propre fichier (`import bad : bad.cl:2: nom inconnu 'y'`). Les fonctions importées
+sont compilées et liées ; `sim` n'analyse que les boucles du fichier donné, sauf `-f nom`.
+
 ### Disposition de la mémoire : `cpu-lang layout`
 
 Où vit chaque donnée, à l'octet près :
@@ -1043,7 +1056,8 @@ src/cpu_lang/
 - [x] Plusieurs cœurs sur une même boucle (`@data(threads = N, x.stride = k)`) : cohérence, faux partage
 - [ ] Coût du faux partage sur les stores (store buffer, fusion) : à modéliser et calibrer
 - [ ] Allocation : registres écrits par chaque appel (aujourd'hui : l'union sur la fonction)
-- [ ] Modules (`import`), bibliothèque standard, blocs de test
+- [x] Modules (`import`)
+- [ ] Bibliothèque standard, blocs de test
 - [ ] GEMM : n quelconque (stores masqués `vmaskmovps`), plusieurs cœurs
 - [x] Spill visible quand les registres manquent (zone rouge, transfert store→load)
 - [x] Spill avec cadre de pile (fonctions qui appellent), choix des variables à évincer selon l'usage

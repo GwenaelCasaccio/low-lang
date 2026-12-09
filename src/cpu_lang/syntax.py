@@ -457,6 +457,7 @@ class Function:
     ret: str | None = None  # `-> f32`: type of the result (None: no result)
     extern: bool = False  # `extern fn puts(s: ptr<u8>) -> i32`: defined elsewhere (libc), no body
     variadic: bool = False  # `extern fn printf(f: ptr<u8>, ...) -> i32`
+    module: str | None = None  # `import std.mem`: the module it comes from (None: this file)
 
 
 @dataclass(frozen=True)
@@ -511,3 +512,4 @@ class Module:
     globals: list[Global] = field(default_factory=list)
     structs: list[Struct] = field(default_factory=list)
     externs: list[Function] = field(default_factory=list)
+    imports: list[tuple[str, int]] = field(default_factory=list)  # (module, line)

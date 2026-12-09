@@ -6,6 +6,7 @@ import dataclasses
 from dataclasses import dataclass
 from functools import cache
 from importlib.resources import files
+from pathlib import Path
 from typing import Any
 
 from lark import Lark, Token, Transformer, v_args
@@ -38,9 +39,16 @@ class _Variadic:
     pass
 
 
+@dataclass(frozen=True)
+class _Import:
+    name: str
+    line: int
+
+
 class ParseError(Exception):
     def __init__(self, message: str, line: int, column: int) -> None:
         super().__init__(f"{line}:{column}: {message}")
+        self.message = message
         self.line = line
         self.column = column
 
@@ -70,9 +78,14 @@ class _ToSyntax(Transformer[Token, s.Module]):
                 module.structs.append(item)
             elif isinstance(item, _Extern):
                 module.externs.append(item.function)
+            elif isinstance(item, _Import):
+                module.imports.append((item.name, item.line))
             else:
                 module.target, module.uarch = item
         return module
+
+    def import_decl(self, meta: Meta, ch: list[Token]) -> _Import:
+        return _Import(str(ch[0]), meta.line)
 
     def target_decl(self, meta: Meta, ch: list[Token | None]) -> tuple[str, str | None]:
         target, uarch = ch
@@ -456,8 +469,10 @@ class _ToSyntax(Transformer[Token, s.Module]):
         return s.Mem(tuple(terms), str(size) if size is not None else None)
 
 
-def parse(source: str, *, expand: bool = True) -> s.Module:
-    """Source -> syntax tree; with `expand`, comptime and schedules are expanded (see comptime.py)."""
+def parse(source: str, *, expand: bool = True, base: Path | None = None, _seen: tuple[Path, ...] = ()) -> s.Module:
+    """Source -> syntax tree; with `expand`, comptime and schedules are expanded (see comptime.py).
+
+    `import` statements are resolved from `base` (the directory of the file), then the library."""
     try:
         tree = _parser().parse(source + "\n")
     except UnexpectedInput as e:
@@ -468,6 +483,13 @@ def parse(source: str, *, expand: bool = True) -> s.Module:
         if isinstance(e.orig_exc, ParseError):
             raise e.orig_exc from None
         raise
+    if module.imports:
+        from cpu_lang import modules  # noqa: PLC0415  (modules imports this module)
+
+        try:
+            module = modules.resolve(module, base, _seen=_seen)
+        except modules.ModuleError as e:
+            raise ParseError(str(e), e.line, 1) from None
     if not expand:
         return module
     return expand_module(module)

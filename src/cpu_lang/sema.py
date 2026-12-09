@@ -904,6 +904,7 @@ def analyze(module: s.Module, *, avx512: bool = False) -> tuple[Program, list[Di
         body = _with_stack_args(body, fn.alloc, f.line)
         body = _with_entry_moves(body, fn.alloc, fn, f.line, f.params)
         ir = IrFunction(f.name, body, f.line, dict(fn.names), params, dict(f.data), dict(f.contents), allocated)
+        ir.module = f.module
         ir.stack_args = dict(fn.alloc.stack_args)
         ir.stack = _frame(f, fn)
         ir.globals = {g.name: g for g in module.globals if g.symbol}

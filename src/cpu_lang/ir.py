@@ -202,6 +202,7 @@ class IrFunction:
     stack_args: dict[str, int] = field(default_factory=dict)  # parameter passed on the stack -> [rsp + k] at entry
     globals: dict[str, Global] = field(default_factory=dict)  # globals of the program (for the interpreter)
     stack: Frame | None = None  # spills and local arrays (cpu-lang layout)
+    module: str | None = None  # `import std.mem`: the module it comes from (None: the file itself)
 
     def loops(self) -> list[IrLoop]:
         found: list[IrLoop] = []

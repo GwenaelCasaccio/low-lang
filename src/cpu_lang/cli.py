@@ -41,7 +41,7 @@ SimUarchOpt = Annotated[
 
 def _load(path: Path, uarch_key: str | None) -> tuple[Program, Uarch]:
     try:
-        module = parser.parse(path.read_text())
+        module = parser.parse(path.read_text(), base=path.parent)
     except parser.ParseError as e:
         err.print(f"[bold]{path}:{e.line}:{e.column}:[/] [bold red]erreur:[/] {e.args[0].split(': ', 1)[-1]}")
         raise typer.Exit(2) from e
@@ -172,8 +172,8 @@ def sim(  # noqa: PLR0917 - typer maps parameters to CLI options
     failed = False
     found = False
     for fn in program.functions:
-        if function is not None and fn.name != function:
-            continue
+        if fn.name != function and (function is not None or fn.module is not None):
+            continue  # imported functions: analyzed in their own file, or by name (-f)
         for loop in fn.loops():
             found = True
             for core in cores:
@@ -358,7 +358,7 @@ def explore(
     from cpu_lang import explore as ex  # noqa: PLC0415
 
     _, ua = _load(file, uarch)  # checks the file as written
-    module = parser.parse(file.read_text(), expand=False)
+    module = parser.parse(file.read_text(), expand=False, base=file.parent)
     try:
         points = ex.explore(module, function, ex.parse_grid(sets), ua, per=per)
     except ex.ExploreError as e:
