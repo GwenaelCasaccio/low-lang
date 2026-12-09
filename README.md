@@ -776,7 +776,23 @@ une adresse mal alignée fait échouer le test avec le paramètre et l'adresse r
 ✘ registre décalé  (al.cl:18)  ligne 3 : 'a' doit être aligné sur 32 o, reçu 0x64d300c02044
 ```
 
-Le code de `build` n'a pas ce test (aucun coût) ; `alloc_f32` et les autres donnent des
+**`vmovaps` quand l'alignement est prouvé** : dans une fonction, `a[i]` d'un vecteur devient
+`vmovaps` (au lieu de `vmovups`) si `a` est un paramètre `align N` jamais réécrit, `N` au moins
+la largeur du vecteur, et si l'indice est toujours un multiple suffisant (chaque écriture de `i`
+est une constante ou un pas constant : `i = 0`, `i += 16`) :
+
+```
+    # 3: c[i] = i.v  [aligné sur 32 o prouvé (c align 64, i multiple de 16) : vmovaps]
+    vmovaps [rdx + rax*4], ymm0
+```
+
+Les deux s'exécutent pareil sur une adresse alignée ; sur une adresse qui ne l'est pas,
+`vmovups` coupe des lignes sans rien dire, `vmovaps` fait une faute (SIGSEGV). Une hypothèse
+`align` fausse devient donc un plantage plutôt qu'un ralentissement invisible. Sans preuve
+(`for i in k..n`, `a += 4`, pointeur sans `align`), l'accès reste `vmovups`. Une instruction
+écrite à la main n'est jamais changée.
+
+Le code de `build` n'a pas le test d'entrée (aucun coût) ; `alloc_f32` et les autres donnent des
 adresses alignées sur 64 o, `global buf: [f32; 256] align 64` une globale alignée.
 
 ### Bibliothèque standard : `import std.*`

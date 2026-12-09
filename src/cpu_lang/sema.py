@@ -6,7 +6,7 @@ import dataclasses
 from collections.abc import Iterator
 from dataclasses import dataclass, field
 
-from cpu_lang import calls, exprs, isa
+from cpu_lang import alignment, calls, exprs, isa
 from cpu_lang import syntax as s
 from cpu_lang.comptime import local_names
 from cpu_lang.ir import (
@@ -82,6 +82,7 @@ class _Fn:
     pool: dict[tuple[str, int, float], s.Global] = field(default_factory=dict)  # float literals (.rodata)
     loop_stack: list[_LoopLabels] = field(default_factory=list)  # enclosing loops: break / continue
     ret: exprs.Type | None = None  # `-> type`: type of the result
+    aligned: alignment.Facts = field(default_factory=lambda: alignment.Facts({}, {}))  # vmovaps proofs
 
     def unspill[E: (s.Expr, s.Name | s.Mem, s.Operand)](self, e: E) -> E:
         """Variables kept in memory become their memory slot."""
@@ -378,7 +379,7 @@ def _lower_instr(fn: _Fn, instr: s.Instr) -> IrInstr | None:
     ops = [fn.resolve(o, instr.line) for o in instr.operands]
     if any(o is None for o in ops):
         return None
-    ir = IrInstr(m, tuple(o for o in ops if o is not None), instr.line, str(instr))
+    ir = IrInstr(m, tuple(o for o in ops if o is not None), instr.line, str(instr))  # as written
     fn.track(ir)
     return ir
 
@@ -927,6 +928,7 @@ def analyze(module: s.Module, *, avx512: bool = False) -> tuple[Program, list[Di
             fn.error(line, msg)
         fn.defined.add("rsp")
         fn.pushed |= set(fn.alloc.saved)  # saved by the prologue that _with_saved adds
+        fn.aligned = alignment.facts(f)
         hidden = local_names(f)
         _declare_globals(fn, [g for g in module.globals if g.name not in hidden])
         for p in f.params:

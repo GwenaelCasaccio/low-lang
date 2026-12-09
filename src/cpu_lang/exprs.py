@@ -1672,6 +1672,22 @@ class Lowerer:
         """Load / store: vmovss / vmovsd for a scalar (only the element is read or written)."""
         return f"vmov{self.suffix}" if self.type.scalar else f"vmovu{self.suffix}"
 
+    def mov_mem_at(self, mem: s.Expr | s.Operand) -> str:
+        """vmovaps / vmovapd where the address is proven aligned on the vector (alignment.py):
+        a misaligned pointer then faults instead of silently splitting cache lines."""
+        from cpu_lang import alignment  # noqa: PLC0415
+
+        mov = self.mov_mem
+        if self.type.scalar or not isinstance(mem, s.Mem) or mov not in alignment.ALIGNED:
+            return mov
+        width = self.type.bits // 8
+        if (why := self.fn.aligned.why(mem, width)) is None:
+            return mov
+        note = f"aligné sur {width} o prouvé ({why})"
+        if note not in self.origin:
+            self.origin = f"{self.origin}  [{note} : {alignment.ALIGNED[mov]}]"
+        return alignment.ALIGNED[mov]
+
     def horizontal(self, e: s.Call, t: RegOp) -> None:
         """Sum (max, min) of the lanes of a vector into lane 0 of t; the vector is not modified.
 
@@ -1721,7 +1737,7 @@ class Lowerer:
             case s.Name():
                 self.emit(self.mov_reg, t, self.reg(e))
             case s.Mem():
-                self.emit(self.mov_mem, t, self.operand(e))
+                self.emit(self.mov_mem_at(e), t, self.operand(e))
             case s.Call("splat"):
                 self.splat(e, t)
             case s.Call():
@@ -1997,11 +2013,11 @@ class Lowerer:
         assert isinstance(mem, MemOp)
         if self.type.cls is RegClass.VEC:
             if isinstance(value, s.Name):
-                self.emit(self.mov_mem, mem, self.reg(value))
+                self.emit(self.mov_mem_at(stmt.target), mem, self.reg(value))
                 return
             tmp = self.temp()
             self.gen_vec(value, tmp)
-            self.emit(self.mov_mem, mem, tmp)
+            self.emit(self.mov_mem_at(stmt.target), mem, tmp)
             self.release(tmp)
             return
         rhs = stmt.value
