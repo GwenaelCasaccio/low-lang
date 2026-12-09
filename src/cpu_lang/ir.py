@@ -258,3 +258,4 @@ class Diagnostic:
     level: Level
     line: int
     message: str
+    file: str | None = None  # an imported module (None: the file being compiled)

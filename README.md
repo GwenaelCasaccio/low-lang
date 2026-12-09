@@ -739,6 +739,28 @@ circulaire est signalé. Chaque module est d'abord vérifié seul, et une erreur
 dans son propre fichier (`import bad : bad.cl:2: nom inconnu 'y'`). Les fonctions importées
 sont compilées et liées ; `sim` n'analyse que les boucles du fichier donné, sauf `-f nom`.
 
+### Bibliothèque standard : `import std.*`
+
+`examples/stdlib.cl` s'en sert. Chaque fonction écrite dans le langage porte **ses contrats de
+coût par élément, pour le P-core et pour l'E-core**, vérifiés par
+`cpu-lang sim src/cpu_lang/lib/std/reduce.cl --uarch all` et par les tests :
+
+| module | fonctions | Golden Cove | Gracemont |
+|---|---|---|---|
+| `std.reduce` | `sum_f32`, `sum_f64`, `sum_u64`, `dot_f32`, `max_f32`, `min_f32` | 0,06 à 0,34 c/élém. | 0,12 à 0,5 |
+| `std.vec` | `add_f32`, `mul_f32`, `fma_f32`, `copy_f32`, `add_f64` | 0,06 à 0,375 | 0,16 à 0,75 |
+| `std.mem` | `malloc`, `calloc`, `aligned_alloc`, `free`, `memcpy`, `memmove`, `memset`, `memcmp` | libc | libc |
+| `std.io` | `printf`, `puts`, `putchar`, `print_u64`, `print_i64`, `print_f32`, `print_f64` | libc | libc |
+
+- Le nombre d'accumulateurs de chaque réduction vient d'`explore` : 4 pour `sum_f32` (latence 2
+  du `vaddps`, 2 ports), 6 pour `dot_f32` (latence 4 du FMA), 8 pour `max_f32`.
+- Gracemont coupe chaque opération de 256 bits en deux : deux fois moins d'éléments par cycle.
+- `add_f64` sur 4096 éléments : 96 Kio, plus que le L1 ; le contrat le dit (L2).
+- Un paramètre ou une variable locale masque la globale de même nom (comme en C) : sans cela,
+  le `a` d'une fonction importée se heurtait au tableau global `a` du programme.
+- Limites : pas de conversion entre types de pointeurs (`malloc` rend un `ptr<u8>`) ; les
+  fonctions de la libc sont opaques pour le simulateur.
+
 ### Disposition de la mémoire : `cpu-lang layout`
 
 Où vit chaque donnée, à l'octet près :
@@ -1057,7 +1079,9 @@ src/cpu_lang/
 - [ ] Coût du faux partage sur les stores (store buffer, fusion) : à modéliser et calibrer
 - [ ] Allocation : registres écrits par chaque appel (aujourd'hui : l'union sur la fonction)
 - [x] Modules (`import`)
-- [ ] Bibliothèque standard, blocs de test
+- [x] Bibliothèque standard : std.reduce, std.vec (avec contrats P/E), std.mem, std.io (libc)
+- [ ] Blocs de test
+- [ ] Conversion entre types de pointeurs (`ptr<f32>(p)`), écrire une expression dans un élément f32
 - [ ] GEMM : n quelconque (stores masqués `vmaskmovps`), plusieurs cœurs
 - [x] Spill visible quand les registres manquent (zone rouge, transfert store→load)
 - [x] Spill avec cadre de pile (fonctions qui appellent), choix des variables à évincer selon l'usage

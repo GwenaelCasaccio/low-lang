@@ -8,6 +8,7 @@ from dataclasses import dataclass, field
 
 from cpu_lang import calls, exprs, isa
 from cpu_lang import syntax as s
+from cpu_lang.comptime import local_names
 from cpu_lang.ir import (
     BOTTLENECKS,
     FRONTENDS,
@@ -837,6 +838,7 @@ def analyze(module: s.Module, *, avx512: bool = False) -> tuple[Program, list[Di
     for f in module.functions:
         visit(f)
     for f in order:
+        first_diag = len(diags)
         clobbered = set().union(*(written(c) for c in exprs.callees(f) if c in by_name))
         typed = exprs.fn_calls(f)
         outgoing = 0
@@ -862,7 +864,8 @@ def analyze(module: s.Module, *, avx512: bool = False) -> tuple[Program, list[Di
             fn.error(line, msg)
         fn.defined.add("rsp")
         fn.pushed |= set(fn.alloc.saved)  # saved by the prologue that _with_saved adds
-        _declare_globals(fn, module.globals)
+        hidden = local_names(f)
+        _declare_globals(fn, [g for g in module.globals if g.name not in hidden])
         for p in f.params:
             fn.declare(p.name, p.kind, p.pin, p.line)
             if (reg := fn.names.get(p.name)) is not None and (info := reg_info(reg)) is not None:
@@ -910,6 +913,8 @@ def analyze(module: s.Module, *, avx512: bool = False) -> tuple[Program, list[Di
         ir.globals = {g.name: g for g in module.globals if g.symbol}
         writes[f.name] = calls.written_by(ir, written)
         lowered[f.name] = ir
+        if f.source is not None:  # imported: its lines are those of its own file
+            diags[first_diag:] = [dataclasses.replace(d, file=f.source) for d in diags[first_diag:]]
     # recursion: what a function writes includes what its recursive calls write (fixed point)
     for name in lowered:
         writes[name] = set()

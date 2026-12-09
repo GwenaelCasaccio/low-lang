@@ -71,7 +71,7 @@ def expand(module: s.Module) -> s.Module:
             consts[g.name] = value
     module = dataclasses.replace(module, globals=[_sized(g, consts) for g in module.globals])
     functions = [
-        dataclasses.replace(f, body=_with_globals(_block(f.body, consts, None, _params(f)), module.globals))
+        dataclasses.replace(f, body=_with_globals(_block(f.body, consts, None, _params(f)), module.globals, f))
         for f in module.functions
     ]
     by_name = {f.name: f for f in module.functions}
@@ -90,7 +90,7 @@ def expand(module: s.Module) -> s.Module:
                 f"(paramètres: {known})",
                 sc.line,
             )
-        body = _with_globals(_block(f.body, consts, dict(sc.args), _params(f)), module.globals)
+        body = _with_globals(_block(f.body, consts, dict(sc.args), _params(f)), module.globals, f)
         if sc.expects:
             body = _replace_expects(body, sc.expects)
         functions.append(dataclasses.replace(f, name=sc.name, body=body))
@@ -115,10 +115,31 @@ def used_names(node: object) -> Iterator[str]:
                 yield from used_names(getattr(node, f.name))
 
 
-def _with_globals(body: tuple[s.Stmt, ...], globals_: list[s.Global]) -> tuple[s.Stmt, ...]:
+def local_names(f: s.Function) -> set[str]:
+    """Parameters and variables of the function: they hide the globals of the same name."""
+    found = {p.name for p in f.params}
+
+    def walk(node: object) -> None:
+        if isinstance(node, s.VarDecl) and node.init != s.AddrOf(node.name):  # not the pointer to a global array
+            found.add(node.name)
+        if isinstance(node, (tuple, list)):
+            for x in node:
+                walk(x)
+        elif dataclasses.is_dataclass(node) and not isinstance(node, type):
+            for fld in dataclasses.fields(node):
+                walk(getattr(node, fld.name))
+
+    walk(f.body)
+    return found
+
+
+def _with_globals(body: tuple[s.Stmt, ...], globals_: list[s.Global], f: s.Function) -> tuple[s.Stmt, ...]:
     """A global array used by the function: a pointer variable of the same name, set at the
     entry by `lea name, [rip + name]` (x86 has no [rip + index] form). Passed to a function,
-    `puts(MSG)`, it is its address computed in the argument register: `lea rdi, [rip + MSG]`."""
+    `puts(MSG)`, it is its address computed in the argument register: `lea rdi, [rip + MSG]`.
+    A parameter or a variable of the same name hides the global (as in C)."""
+    hidden = local_names(f)
+    globals_ = [g for g in globals_ if g.name not in hidden]
     arrays = {g.name for g in globals_ if g.count is not None}
     body = _map_nodes(body, s.FnCall, lambda c: _addresses(c, arrays))
     used = set(used_names(body))

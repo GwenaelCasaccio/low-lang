@@ -33,7 +33,7 @@ HYPOTHESES = (
 def print_diagnostics(console: Console, diags: list[Diagnostic], path: str) -> None:
     for d in diags:
         style = "bold red" if d.level is Level.ERROR else "yellow"
-        console.print(Text.assemble((f"{path}:{d.line}: ", "bold"), (f"{d.level}: ", style), d.message))
+        console.print(Text.assemble((f"{d.file or path}:{d.line}: ", "bold"), (f"{d.level}: ", style), d.message))
 
 
 def _summary(r: LoopReport) -> Table:

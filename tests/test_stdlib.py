@@ -1,0 +1,85 @@
+from __future__ import annotations
+
+import shutil
+import subprocess
+from pathlib import Path
+
+import pytest
+from typer.testing import CliRunner
+
+from cpu_lang import codegen, parser
+from cpu_lang.cli import app
+from cpu_lang.ir import IrFunction, IrInstr, Level
+from cpu_lang.modules import LIB
+from cpu_lang.sema import analyze
+from cpu_lang.sim import analyze_loop
+from cpu_lang.uarch import UARCHS
+
+from .conftest import EXAMPLES, compile_ok
+
+STD = sorted((LIB / "std").glob("*.cl"))
+
+
+def _functions(path: Path) -> list[IrFunction]:
+    program, diags = analyze(parser.parse(path.read_text(), base=path.parent))
+    assert not [d for d in diags if d.level is Level.ERROR], diags
+    return program.functions
+
+
+@pytest.mark.parametrize("path", STD, ids=lambda p: p.stem)
+def test_std_module_compiles_alone(path: Path) -> None:
+    _functions(path)
+
+
+@pytest.mark.parametrize("key", sorted(UARCHS))
+@pytest.mark.parametrize("module", ["reduce", "vec"])
+def test_std_contracts_hold_on_both_cores(module: str, key: str) -> None:
+    checked = 0
+    for fn in _functions(LIB / "std" / f"{module}.cl"):
+        loop = fn.loops()[0]  # the main loop carries the contracts
+        report = analyze_loop(fn, loop, UARCHS[key])
+        failed = [f"{fn.name}: {e.expect}" for e in report.expects if not e.ok]
+        assert not failed, failed
+        checked += len(report.expects)
+    assert checked >= 5
+
+
+def test_every_std_loop_has_a_contract_for_each_core() -> None:
+    for module in ("reduce", "vec"):
+        for fn in _functions(LIB / "std" / f"{module}.cl"):
+            cores = {e.uarch for e in fn.loops()[0].expects}
+            assert cores == set(UARCHS), (fn.name, cores)
+
+
+def test_imported_functions_keep_their_module() -> None:
+    program = compile_ok("import std.reduce\nfn f(a: ptr<f32>, n: u64) -> f32 {\n    return sum_f32(a, n)\n}\n")
+    modules = {f.name: f.module for f in program.functions}
+    assert modules["sum_f32"] == "std.reduce" and modules["f"] is None
+
+
+def test_a_parameter_hides_a_global_of_the_same_name() -> None:
+    src = """global a: [f32; 8]
+fn first(a: ptr<u64>) -> u64 {
+    var x: u64 = a[0]
+    return x
+}
+fn g() -> f32 {
+    var y: f32 = a[1]
+    return y
+}"""
+    first, g = compile_ok(src).functions
+
+    def texts(f: IrFunction) -> str:
+        return "\n".join(codegen.instr_text(i) for i in f.body if isinstance(i, IrInstr))
+
+    assert "rip + a" not in texts(first)  # the parameter, not the global
+    assert "[rip + a]" in texts(g)
+
+
+@pytest.mark.skipif(shutil.which("cc") is None, reason="pas de compilateur C")
+def test_stdlib_example_runs(tmp_path: Path) -> None:
+    exe = tmp_path / "stdlib"
+    res = CliRunner().invoke(app, ["build", str(EXAMPLES / "stdlib.cl"), "-o", str(exe)])
+    assert res.exit_code == 0, res.output
+    run = subprocess.run([str(exe)], capture_output=True, text=True, check=True)
+    assert run.stdout.split() == ["523776", "1047552", "1023", "525824", "7"]

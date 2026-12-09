@@ -56,11 +56,11 @@ def resolve(module: s.Module, base: Path | None, *, _seen: tuple[Path, ...] = ()
         errors = [d for d in diags if d.level is Level.ERROR]
         if errors:
             raise ModuleError(f"import {name} : {path}:{errors[0].line}: {errors[0].message}", line)
-        _merge(module, sub, name, line)
+        _merge(module, sub, name, line, path)
     return module
 
 
-def _merge(into: s.Module, sub: s.Module, name: str, line: int) -> None:
+def _merge(into: s.Module, sub: s.Module, name: str, line: int, path: Path) -> None:
     def clash(kind: str, what: str) -> ModuleError:
         return ModuleError(f"import {name} : {kind} '{what}' est déjà défini(e)", line)
 
@@ -71,7 +71,7 @@ def _merge(into: s.Module, sub: s.Module, name: str, line: int) -> None:
             continue  # the same module reached twice (this file imports std.mem, and so does b)
         if f.name in functions:
             raise clash("la fonction", f.name)
-        into.functions.append(replace(f, module=origin))
+        into.functions.append(replace(f, module=origin, source=f.source or str(path)))
     externs = {f.name: f for f in into.externs}
     for f in sub.externs:
         if f.name in functions:

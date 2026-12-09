@@ -458,6 +458,7 @@ class Function:
     extern: bool = False  # `extern fn puts(s: ptr<u8>) -> i32`: defined elsewhere (libc), no body
     variadic: bool = False  # `extern fn printf(f: ptr<u8>, ...) -> i32`
     module: str | None = None  # `import std.mem`: the module it comes from (None: this file)
+    source: str | None = None  # ... and its file, for the diagnostics
 
 
 @dataclass(frozen=True)
