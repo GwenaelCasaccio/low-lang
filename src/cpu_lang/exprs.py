@@ -16,7 +16,7 @@ and can be shown next to the source line that produced them:
 from __future__ import annotations
 
 import dataclasses
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
@@ -405,12 +405,18 @@ def return_register(t: Type) -> str:
 
 
 def allocate(
-    f: s.Function, clobbered: set[str] | frozenset[str] = frozenset(), *, strict: bool = False, outgoing: int = 0
+    f: s.Function,
+    clobbered: set[str] | frozenset[str] = frozenset(),
+    *,
+    strict: bool = False,
+    outgoing: int = 0,
+    call_writes: Mapping[str, frozenset[str]] | None = None,
 ) -> Allocation:
     """`clobbered`: registers that the functions f calls may write; used only when nothing else is free.
-    `strict` (f makes typed calls): no variable in a clobbered register, those are the arguments,
-    the result and what the callees write; a parameter that arrives in one is copied at the entry.
-    `outgoing`: bytes at the bottom of the frame for the stack arguments of the calls."""
+    `strict` (f makes typed calls): a variable live across a call is not in a register that
+    this call writes: its arguments, its result and what the callee writes (`call_writes`,
+    by callee; `clobbered` for a callee it does not name). A parameter that arrives in one is
+    copied at the entry. `outgoing`: bytes at the bottom of the frame for the stack arguments."""
     decls = [st for st in walk(f.body) if isinstance(st, s.VarDecl)]
     variables = {p.name for p in f.params} | {d.name for d in decls}
     reserved = named_registers(f, variables)
@@ -427,13 +433,18 @@ def allocate(
         lo, hi = span(name)
         return live is None or any(lo < c < hi for c in live.calls)
 
-    def read_by_call(name: str) -> bool:
-        """Last read as an argument of a call: it need not survive the call, but loading the
-        arguments must not overwrite it before it is read (not in an argument register)."""
-        if not strict or live is None:
-            return False
+    def crossed(name: str) -> set[str]:
+        """Registers written by the calls that `name` lives across."""
+        if not strict:
+            return set()
+        if live is None or call_writes is None:
+            return set(clobbered)
         lo, hi = span(name)
-        return any(lo < c == hi for c in live.calls)
+        out: set[str] = set()
+        for c, callee in zip(live.calls, live.callees, strict=True):
+            if lo < c < hi:
+                out |= call_writes.get(callee, clobbered)
+        return out
 
     has_div = bool(int_divisions(f))
 
@@ -458,11 +469,7 @@ def allocate(
             out.errors.append((p.line, f"'{p.name}': plus de registre vecteur d'argument System V (pile non gérée)"))
             continue
         canonical = reg_info(abi).canonical  # type: ignore[union-attr]
-        if (
-            (strict and canonical in clobbered and crosses_call(p.name))
-            or (canonical in ARG_REGS and read_by_call(p.name))
-            or (canonical in DIV_REGS and at_div(p.name))
-        ):
+        if (crosses_call(p.name) and canonical in crossed(p.name)) or (canonical in DIV_REGS and at_div(p.name)):
             out.entry_moves[p.name] = abi  # a call or a div would overwrite it: copied elsewhere at the entry
             continue
         out.registers[p.name] = abi
@@ -477,14 +484,18 @@ def allocate(
     chosen: dict[str, str] = {}  # variable -> caller-saved register
     weight = usage(f)
     order = {d.name: k for k, (d, _) in enumerate(auto)}
+    hints = _return_hints(f)  # rax / xmm0: a result of a call, or the value returned
+
+    at_calls = set(live.calls) if live is not None else set()
 
     def overlap(a: str, b: str) -> bool:
         (lo1, hi1), (lo2, hi2) = span(a), span(b)
+        # `t = g(..., r)` with r dead after: r is read before the call, t written after it
+        if (hi1 == lo2 and lo2 in at_calls and b in hints) or (hi2 == lo1 and lo1 in at_calls and a in hints):
+            return False
         return lo1 <= hi2 and lo2 <= hi1
 
-    def color(
-        names: list[str], regs: list[str], busy: list[tuple[str, str]], avoid: set[str]
-    ) -> tuple[dict[str, str], list[str]]:
+    def color(names: list[str], regs: list[str], busy: list[tuple[str, str]]) -> tuple[dict[str, str], list[str]]:
         """Each name gets a register that no overlapping variable holds; a register never
         used yet first (variables share one only when they must)."""
         got: dict[str, str] = {}
@@ -493,14 +504,13 @@ def allocate(
         for n in names:
             forbid = {r for other, r in holders if overlap(other, n)}
             if crosses_call(n):
-                forbid |= avoid
-            elif read_by_call(n):
-                forbid |= ARG_REGS
+                forbid |= crossed(n)
             if cls is RegClass.GPR and at_div(n):
                 forbid |= DIV_REGS
             used = {r for _, r in holders}
             ok = [c for c in regs if c not in forbid]
-            reg = next((c for c in ok if c not in used), None) or next(iter(ok), None)
+            hint = hints.get(n, {}).get(cls)
+            reg = (hint if hint in ok else None) or next((c for c in ok if c not in used), None) or next(iter(ok), None)
             if reg is None:
                 failed.append(n)
                 continue
@@ -519,10 +529,10 @@ def allocate(
         if len(wanted) > free:  # pressure: one register stays free for computations
             held = next((c for c in reversed(caller) if c not in params_regs), None)
             regs = [c for c in caller if c != held]
-        got, failed = color(wanted, regs, taken[cls], set(clobbered))
+        got, failed = color(wanted, regs, taken[cls])
         if failed:  # the most used first (uses inside loops weigh more; at equal use, the first declared)
             hot = sorted(wanted, key=lambda n: (-weight.get(n, 0.0), order[n]))
-            got, failed = color(hot, regs, taken[cls], set(clobbered))
+            got, failed = color(hot, regs, taken[cls])
         chosen.update(got)
         taken[cls] += [(n, r) for n, r in got.items()]
         # the others: a callee-saved register if used in a loop (a push and a pop per call,
@@ -530,7 +540,7 @@ def allocate(
         eligible = [n for n in failed if strict or weight.get(n, 0.0) >= LOOP_WEIGHT]
         if cls is RegClass.GPR and not _no_spill(f) and eligible:
             saved = [c for c in SAVED_GPR if c not in reserved]
-            got_saved, _ = color(eligible, saved, [], set())
+            got_saved, _ = color(eligible, saved, [])
             callee.update(got_saved)
         in_memory |= {n for n in failed if n not in callee}
     out.saved = [c for c in SAVED_GPR if c in callee.values()]
@@ -586,6 +596,19 @@ def allocate(
     return out
 
 
+def _return_hints(f: s.Function) -> dict[str, dict[RegClass, str]]:
+    """Variables that receive the result of a call, or are returned: in the return register
+    (rax / xmm0) they need no copy."""
+    names: set[str] = set()
+    for st in walk(f.body):
+        match st:
+            case s.VarDecl(name=n, init=s.FnCall()) | s.Assign(target=s.Name(n), op="", value=s.FnCall()):
+                names.add(n)
+            case s.Return(value=s.Name(n)):
+                names.add(n)
+    return {n: {RegClass.GPR: "rax", RegClass.VEC: "zmm0"} for n in names}
+
+
 LOOP_WEIGHT = 8.0  # usage() of one occurrence inside a loop
 _FOREVER = 1 << 30
 
@@ -594,6 +617,7 @@ _FOREVER = 1 << 30
 class LiveRanges:
     ranges: dict[str, tuple[int, int]]  # variable -> first and last position where it is live
     calls: list[int]  # positions of the typed calls
+    callees: list[str] = dataclasses.field(default_factory=list)  # ... and the function each one calls
     divs: list[int] = dataclasses.field(default_factory=list)  # integer divisions (div uses rax, rdx)
 
 
@@ -641,6 +665,7 @@ def live_ranges(f: s.Function) -> LiveRanges | None:
         occurrences[p.name] = [(0, True, ())]
     loops: dict[int, tuple[int, int]] = {}  # construct id -> (start, end); ifs have no entry
     calls: list[int] = []
+    callees: list[str] = []
     divs: list[int] = []
     dividing = {id(st) for st in int_divisions(f)}
     jumpy: set[int] = set()  # loops with their own break / continue
@@ -681,21 +706,25 @@ def live_ranges(f: s.Function) -> LiveRanges | None:
                     touch(iter([name]), write=True)
                     if isinstance(init, s.FnCall):
                         calls.append(pos)
+                        callees.append(init.fn)
                     if id(st) in dividing:
                         divs.append(pos)
                 case s.Assign(target, op, value):
                     assign(target, op, value)
                     if isinstance(value, s.FnCall):
                         calls.append(pos)
+                        callees.append(value.fn)
                     if id(st) in dividing:
                         divs.append(pos)
                 case s.CallStmt(call):
                     touch(_names(call))
                     calls.append(pos)
+                    callees.append(call.fn)
                 case s.Return(value):
                     touch(_names(value))
                     if isinstance(value, s.FnCall):
                         calls.append(pos)
+                        callees.append(value.fn)
                 case s.Break() | s.Continue():
                     if inner := [k for k in path if k in loop_ids]:
                         jumpy.add(inner[-1])
@@ -750,7 +779,7 @@ def live_ranges(f: s.Function) -> LiveRanges | None:
                     lo, hi = min(lo, start), max(hi, end)
                     changed = True
         ranges[n] = (lo, hi)
-    return LiveRanges(ranges, calls, divs)
+    return LiveRanges(ranges, calls, callees, divs)
 
 
 def usage(f: s.Function) -> dict[str, float]:
@@ -1936,6 +1965,68 @@ def _load(low: Lowerer, e: s.Expr, t: Type, dest: RegOp) -> None:
     low.gen_typed(value, dest)
 
 
+def _load_register_args(low: Lowerer, args: list[tuple[s.Expr, Type, str]], loaded: list[str]) -> None:
+    """The register arguments, as a parallel copy: a variable may sit in the register of another
+    argument (k in rsi, passed in rcx, while rsi receives another value). An argument is loaded
+    once no other pending argument still reads its destination; in a cycle (rsi <-> rcx), one
+    is first computed into a temporary, and copied to its register at the end."""
+    fn = low.fn
+
+    def dest(place: str, t: Type) -> RegOp:
+        return RegOp(sized(reg_info(place).canonical, t.cls, t.bits))  # type: ignore[union-attr]
+
+    def reads(a: s.Expr) -> set[str]:
+        regs = (fn.names.get(n) for n in _names(a))
+        return {info.canonical for r in regs if r is not None and (info := reg_info(r)) is not None}
+
+    def done(d: RegOp) -> None:
+        fn.live_temps.add(d.info.canonical)  # loaded: no temporary may take it
+        loaded.append(d.info.canonical)
+
+    pending = [(a, t, dest(place, t), reads(a)) for a, t, place in args]
+    deferred: list[tuple[RegOp, RegOp, Type]] = []
+
+    def flush() -> None:
+        """A deferred argument goes to its register as soon as no pending one reads it."""
+        for item in list(deferred):
+            tmp, d, t = item
+            if not any(d.info.canonical in r for *_, r in pending):
+                low.type = t
+                low.emit("mov" if t.cls is RegClass.GPR else low.mov_reg, d, tmp)
+                low.release(tmp)
+                done(d)
+                deferred.remove(item)
+
+    while pending:
+        flush()
+        k = next(
+            (
+                k
+                for k, (_, _, d, _) in enumerate(pending)
+                if not any(d.info.canonical in r for j, (_, _, _, r) in enumerate(pending) if j != k)
+            ),
+            None,
+        )
+        if k is not None:
+            a, t, d, _ = pending.pop(k)
+            low.type = t
+            _load(low, a, t, d)
+            done(d)
+            continue
+        a, t, d, _ = pending.pop(0)  # a cycle: this one through a temporary
+        targets = {p[2].info.canonical for p in pending} - fn.live_temps
+        fn.live_temps |= targets  # the temporary must not be a register still to be loaded
+        low.type = t
+        try:
+            tmp = low.temp()
+        finally:
+            fn.live_temps -= targets
+        _load(low, a, t, tmp)
+        deferred.append((tmp, d, t))
+    flush()
+    assert not deferred
+
+
 def lower_call(fn: _Fn, call: s.FnCall, line: int, origin: str, target: s.Name | None = None) -> list[IrInstr]:
     """`target = f(args)` or `f(args)`: arguments in the System V places (integers beyond the 6th
     at the bottom of the frame, [rsp], [rsp + 8]...), call, result from rax / xmm0."""
@@ -1981,12 +2072,7 @@ def lower_call(fn: _Fn, call: s.FnCall, line: int, origin: str, target: s.Name |
                 _load(low, a, t, tmp)
                 low.emit("mov", slot, tmp)
                 low.release(tmp)
-        for a, t, place in typed:
-            if isinstance(place, str):
-                dest = RegOp(sized(reg_info(place).canonical, t.cls, t.bits))  # type: ignore[union-attr]
-                _load(low, a, t, dest)
-                fn.live_temps.add(dest.info.canonical)  # loaded: no temporary may take it
-                loaded.append(dest.info.canonical)
+        _load_register_args(low, [(a, t, place) for a, t, place in typed if isinstance(place, str)], loaded)
         if callee.variadic:  # System V: al = number of vector registers used by a variadic call
             vectors = sum(1 for _, t, place in typed if isinstance(place, str) and t.cls is RegClass.VEC)
             if vectors:

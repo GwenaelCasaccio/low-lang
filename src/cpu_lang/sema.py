@@ -855,19 +855,20 @@ def analyze(module: s.Module, *, avx512: bool = False) -> tuple[Program, list[Di
         clobbered = set().union(*(written(c) for c in exprs.callees(f) if c in by_name))
         typed = exprs.fn_calls(f)
         outgoing = 0
+        call_writes: dict[str, frozenset[str]] = {}  # callee -> registers a call to it writes
         for call in typed:  # arguments and result of a typed call: written at each call
             if (callee := signatures.get(call.fn)) is None:
                 clobbered |= written(call.fn)
                 continue
-            if callee.extern:  # its code is unknown: every caller-saved register
-                clobbered |= written(call.fn)
+            regs = set(written(call.fn)) | calls.RETURN_REGS  # extern: every caller-saved register
             for place in exprs.arg_locations(callee.params).values():
                 if isinstance(place, str):
-                    clobbered.add(reg_info(place).canonical)  # type: ignore[union-attr]
+                    regs.add(reg_info(place).canonical)  # type: ignore[union-attr]
                 else:
                     outgoing = max(outgoing, place)
-            clobbered |= calls.RETURN_REGS
-        alloc = exprs.allocate(f, clobbered, strict=bool(typed), outgoing=outgoing)
+            call_writes[call.fn] = frozenset(regs)
+            clobbered |= regs
+        alloc = exprs.allocate(f, clobbered, strict=bool(typed), outgoing=outgoing, call_writes=call_writes)
         fn = _Fn(f.name, avx512, diags, functions=names, alloc=alloc, signatures=signatures, pool=pool)
         if f.ret is not None:
             fn.ret = exprs.type_of(f.ret)

@@ -62,8 +62,10 @@ def test_scalar_constants() -> None:
     assert texts[0] == "vsubsd xmm1, xmm0, qword ptr [rip + .LC2]"
     main = _texts(compile_ok(LITERALS.read_text()).function("main"))
     assert "vmovsd xmm0, qword ptr [rip + .LC5]" in main  # celsius(212.0)
-    assert "vxorps xmm0, xmm0, xmm0" in main  # x = 0.0: no constant
-    assert "vcvtss2sd xmm0, xmm0, xmm0" in main  # f64(x), x spilled: converted, not reinterpreted
+    assert "vxorps xmm2, xmm2, xmm2" in main  # x = 0.0: no constant
+    # x lives across celsius(), which writes only xmm0 and xmm1: it stays in xmm2 (no spill)
+    assert not any("rsp +" in t for t in main)
+    assert "vcvtss2sd xmm0, xmm0, xmm0" in main  # f64(x): converted, not reinterpreted
     i = main.index("call printf@PLT")
     assert main[i - 1] == "mov eax, 3"  # f64(x), c, 0.125
 

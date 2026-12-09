@@ -840,12 +840,22 @@ visible dans l'assembleur et le rapport (`examples/functions.cl`) :
 - **arguments** chargés dans les registres System V (rdi, rsi... ; xmm0, ymm1...) ; au-delà
   du 6e entier, posés en bas du cadre (`mov qword ptr [rsp + 8], 40`) ; un appel est seul à
   droite de `=` (pas de `f(x) + 1` : le temporaire ne survivrait pas à l'appel) ;
-- **registres** : une fonction qui appelle place ses variables hors des registres que l'appel
-  touche : arguments, résultat, et ce que l'appelée écrit vraiment (analysé, transitivement ;
-  inconnu ou récursion : tous les caller-saved). `norm2` garde `s` en xmm2 parce que `sq`
-  n'écrit que xmm0 : rien à sauvegarder. Sinon, callee-saved (`fib` : n, a, b en rbx, rbp,
-  r12, avec `push`/`pop`), ou la pile. Un paramètre dont le registre est écrit par un appel
-  est recopié à l'entrée (`mov rbx, rdi`) ;
+- **registres, appel par appel** : une variable vivante à travers un appel évite les registres
+  que **cet appel-là** touche : ses arguments, le résultat, et ce que l'appelée écrit vraiment
+  (analysé, transitivement ; inconnu, libc ou récursion : tous les caller-saved). Une variable
+  qui ne traverse que `one(x)` peut donc occuper rsi...r9, les arguments d'un autre appel
+  (avant : l'union de tous les appels de la fonction, qui envoyait des variables en
+  callee-saved avec `push`/`pop`). `norm2` garde `s` en xmm2 parce que `sq` n'écrit que xmm0.
+  Sinon, callee-saved (`fib` : n, a en rbx, rbp), ou la pile. Un paramètre dont le registre
+  est écrit par un appel qu'il traverse est recopié à l'entrée (`mov rbx, rdi`) ;
+- **arguments en copie parallèle** : une variable peut être dans le registre d'un autre
+  argument ; chaque argument est chargé quand plus aucun autre ne lit sa destination, et un
+  cycle (rsi ↔ rcx) passe par un temporaire, recopié dès que possible
+  (`code(f, e, d, c, b, a)` : trois échanges, deux temporaires suffisent). Testé sur la machine
+  (échange, cycle de 3, rotation, inversion, expressions, flottants) ;
+- **résultat où il arrive** : `y = f(...)` et `return y` préfèrent rax / xmm0, et partagent
+  ce registre avec un argument qui meurt à l'appel : `t = six(..., r)` puis `return t` ne
+  coûte aucune copie. `hello.cl` : `m` est calculé directement dans xmm0 pour `printf` ;
 - **pile** : `rsp` aligné sur 16 à chaque appel (`sub rsp, 8` si les `push` ne suffisent pas) ;
 - **résultat** dans rax / xmm0 / ymm0 ; `return x * x` se calcule directement dans xmm0
   (`vmulss xmm0, xmm0, xmm0`) ; une fonction sans `-> type` reçoit un `ret` implicite ;
@@ -1107,7 +1117,7 @@ src/cpu_lang/
 - [x] TLB de données (DTLB, STLB, parcours de table), pages de 2 Mio (`@data(page_kib = 2048)`)
 - [x] Plusieurs cœurs sur une même boucle (`@data(threads = N, x.stride = k)`) : cohérence, faux partage
 - [ ] Coût du faux partage sur les stores (store buffer, fusion) : à modéliser et calibrer
-- [ ] Allocation : registres écrits par chaque appel (aujourd'hui : l'union sur la fonction)
+- [x] Allocation appel par appel ; arguments en copie parallèle ; résultat dans rax / xmm0
 - [x] Modules (`import`)
 - [x] Bibliothèque standard : std.reduce, std.vec (avec contrats P/E), std.mem, std.io (libc)
 - [x] Blocs de test (`test "nom" { assert(...) }`), exécutés sur la machine par `cpu-lang test`

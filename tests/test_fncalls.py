@@ -42,7 +42,8 @@ def test_callers_variables_avoid_what_the_callee_writes() -> None:
     norm2 = _program()["norm2"]
     loop = [codegen.instr_text(i) for i in norm2.loops()[0].instrs()]
     assert loop[1] == "call sq"
-    assert "xmm0" not in {norm2.allocated[v] for v in ("s", "y")}  # sq writes xmm0 only
+    assert norm2.allocated["s"] != "xmm0"  # lives across sq, which writes xmm0
+    assert norm2.allocated["y"] == "xmm0"  # y = sq(...): the result where it arrives, no copy
     assert _texts(norm2)[0] == "sub rsp, 8"  # rsp 16-aligned at the call
 
 
@@ -57,7 +58,7 @@ def test_recursion_keeps_values_in_callee_saved_registers() -> None:
 
 def test_stack_arguments_at_the_bottom_of_the_frame() -> None:
     texts = _texts(_program()["call_pick"])
-    assert "mov qword ptr [rsp], r11" in texts and "mov qword ptr [rsp + 8], 40" in texts  # n: out of rdi
+    assert "mov qword ptr [rsp], rdi" in texts and "mov qword ptr [rsp + 8], 40" in texts  # n stored before rdi = 1
     assert not any(t.startswith("push") for t in texts)  # n is read by the call: no callee-saved register
     assert texts[texts.index("call pick") - 1] == "mov r9, 6"
 
@@ -133,3 +134,108 @@ int main(void) {
     return bad;
 }
 """
+
+
+def test_a_variable_avoids_only_the_registers_of_the_calls_it_crosses() -> None:
+    src = """fn one(a: u64) -> u64 {
+    return a + 1
+}
+fn six(a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> u64 {
+    return a + f
+}
+fn caller(x: u64) -> u64 {
+    var k1: u64 = x + 1
+    var k2: u64 = x + 2
+    var k3: u64 = x + 3
+    var k4: u64 = x + 4
+    var r: u64 = one(x)
+    r += k1
+    r += k2
+    r += k3
+    r += k4
+    var t: u64 = six(r, r, r, r, r, r)
+    return t
+}"""
+    caller = compile_ok(src).function("caller")
+    assert caller is not None
+    # k1..k4 live across one() only, which writes rdi and rax. With the union of all the calls
+    # (the arguments of six too) only r10 and r11 were left: two of them went to callee-saved
+    # registers, pushed and popped. Per call, rsi...r9 are fine.
+    for k in ("k1", "k2", "k3", "k4"):
+        assert caller.allocated[k] not in {"rdi", "rax", "rbx", "rbp", "r12", "r13", "r14", "r15"}
+    assert not any(isinstance(i, IrInstr) and i.mnemonic == "push" for i in caller.body)
+
+
+@pytest.mark.skipif(shutil.which("cc") is None, reason="pas de compilateur C")
+def test_per_call_allocation_runs_correctly(tmp_path: Path) -> None:
+    from cpu_lang import testing
+
+    path = tmp_path / "calls.cl"
+    path.write_text("""fn one(a: u64) -> u64 {
+    return a + 1
+}
+fn six(a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> u64 {
+    return a + b + c + d + e + f
+}
+fn caller(x: u64) -> u64 {
+    var k1: u64 = x + 1
+    var k2: u64 = x + 2
+    var k3: u64 = x + 3
+    var k4: u64 = x + 4
+    var r: u64 = one(x)
+    r += k1
+    r += k2
+    r += k3
+    r += k4
+    var t: u64 = six(r, k1, k2, k3, k4, r)
+    return t
+}
+test "valeurs vivantes à travers les appels" {
+    var t: u64 = caller(10)
+    assert(t == 172)  // one(10) = 11 ; r = 11 + 11 + 12 + 13 + 14 = 61 ; 61 + 50 + 61
+}
+""")
+    outcomes, _, _ = testing.run(path)
+    assert [o.ok for o in outcomes] == [True], outcomes
+
+
+@pytest.mark.skipif(shutil.which("cc") is None, reason="pas de compilateur C")
+def test_arguments_are_a_parallel_copy_on_the_machine(tmp_path: Path) -> None:
+    """The parameters arrive in rdi..r9 and are passed again in another order: swaps, cycles,
+    a rotation, cycles mixed with expressions, and floats (xmm0 <-> xmm1)."""
+    from cpu_lang import testing
+
+    digits = "fn code(a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> u64 {\n"
+    digits += "    var r: u64 = a * 100000 + b * 10000\n    r += c * 1000\n    r += d * 100\n"
+    digits += "    r += e * 10\n    r += f\n    return r\n}\n"
+    orders = {
+        "swap": ("b", "a", "c", "d", "e", "f", 213456),
+        "cycle3": ("c", "a", "b", "d", "e", "f", 312456),
+        "rotation": ("f", "a", "b", "c", "d", "e", 612345),
+        "reverse": ("f", "e", "d", "c", "b", "a", 654321),
+    }
+    src = digits
+    for name, (*args, _) in orders.items():
+        src += f"fn {name}(a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> u64 {{\n"
+        src += f"    var r: u64 = code({', '.join(args)})\n    return r\n}}\n"
+    src += """fn mixed(a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> u64 {
+    var r: u64 = code(b, a + 1, c, f, e, d - 1)
+    return r
+}
+fn fsub(x: f64, y: f64) -> f64 {
+    return x - y
+}
+fn fswap(x: f64, y: f64) -> f64 {
+    var r: f64 = fsub(y, x)
+    return r
+}
+"""
+    for name, (*_, want) in orders.items():
+        src += f'test "{name}" {{\n    var r: u64 = {name}(1, 2, 3, 4, 5, 6)\n    assert(r == {want})\n}}\n'
+    src += 'test "mixed" {\n    var r: u64 = mixed(1, 2, 3, 4, 5, 6)\n    assert(r == 223653)\n}\n'
+    src += 'test "fswap" {\n    var r: f64 = fswap(1.0, 3.0)\n    var want: f64 = 2.0\n    assert(r == want)\n}\n'
+    path = tmp_path / "perm.cl"
+    path.write_text(src)
+    outcomes, diags, _ = testing.run(path)
+    assert not [d for d in diags if d.level is Level.ERROR], diags
+    assert len(outcomes) == 6 and all(o.ok for o in outcomes), outcomes

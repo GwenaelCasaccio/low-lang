@@ -42,7 +42,8 @@ def test_libc_calls_through_the_plt() -> None:
     assert texts[texts.index("call puts@PLT") - 1] == "lea rdi, [rip + HELLO]"
     i = texts.index("call printf@PLT")
     assert texts[i - 1] == "mov eax, 1"  # variadic: al = vector registers used (m in xmm0)
-    assert texts[i - 2] == "vmovapd xmm0, xmm8"
+    # the arguments as a parallel copy: n (rdx) goes to rsi before s (rax) takes rdx
+    assert texts[i - 3 : i - 1] == ["mov rsi, rdx", "mov rdx, rax"]
 
 
 def test_variadic_without_floats_sets_al_to_zero() -> None:
@@ -55,8 +56,11 @@ def test_variadic_without_floats_sets_al_to_zero() -> None:
 def test_a_value_read_only_by_the_call_needs_no_saved_register() -> None:
     main = compile_ok(HELLO.read_text()).function("main")
     assert main is not None
-    assert main.allocated["m"] == "xmm8"  # caller-saved, but read by printf itself
-    assert main.allocated["n"] in {"rbx", "rbp", "r12", "r13", "r14", "r15"}  # read after sum(n)
+    assert main.allocated["m"] == "xmm0"  # computed where printf wants it: no copy
+    # n is read after sum(n): it must survive that call, but only that one. sum (ours) leaves
+    # rdx alone, so n stays there: no callee-saved register, no push / pop (puts is not crossed)
+    assert main.allocated["n"] == "rdx"
+    assert not any(t.startswith("push") for t in _texts(main))
 
 
 def test_errors() -> None:
