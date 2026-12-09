@@ -82,19 +82,33 @@ def register_structs(structs: list[s.Struct]) -> list[tuple[int, str]]:
     STRUCT_ALIGN.clear()
     errors: list[tuple[int, str]] = []
     UNIONS.clear()
+    SUBSTRUCTS.clear()
+    names = {st.name for st in structs}
     for st in structs:  # known first: ptr<Node> in Node itself, or in a struct declared before
         ELEM_SIZE.setdefault(st.name, 8)
-    for st in structs:
+    for st in _by_dependency(structs, errors):
         if st.union:
             errors += _register_union(st)
             continue
         offset, align = 0, 1
         fields: dict[str, tuple[str, int]] = {}
+        inner: dict[str, tuple[str, int]] = {}
         for fname, kind in st.fields:
+            if kind in STRUCTS and kind not in UNIONS:  # a struct by value: its fields, flattened
+                size, falign = ELEM_SIZE[kind], STRUCT_ALIGN[kind]
+                offset = -(-offset // falign) * falign
+                inner[fname] = (kind, offset)
+                inner |= {f"{fname}.{k}": (sk, offset + so) for k, (sk, so) in SUBSTRUCTS.get(kind, {}).items()}
+                fields |= {f"{fname}.{k}": (fk, offset + fo) for k, (fk, fo) in STRUCTS[kind].items()}
+                offset += size
+                align = max(align, falign)
+                continue
+            if kind in names:  # a struct of the program not laid out: a cycle, already reported
+                continue
             t = type_of(kind)
             if t is None or (t.cls is RegClass.VEC and not t.scalar):
                 errors.append(
-                    (st.line, f"struct {st.name}: champ '{fname}' de type '{kind}' (entier, f32, f64, ptr<T>)")
+                    (st.line, f"struct {st.name}: champ '{fname}' de type '{kind}' (entier, f32, f64, ptr<T>, struct)")
                 )
                 continue
             size = ELEM_SIZE.get(kind, 8)
@@ -103,12 +117,42 @@ def register_structs(structs: list[s.Struct]) -> list[tuple[int, str]]:
             offset += size
             align = max(align, size)
         STRUCTS[st.name] = fields
+        SUBSTRUCTS[st.name] = inner
         ELEM_SIZE[st.name] = -(-offset // align) * align
         STRUCT_ALIGN[st.name] = align
         errors += _check_layout(st)
     return errors
 
 
+def _by_dependency(structs: list[s.Struct], errors: list[tuple[int, str]]) -> list[s.Struct]:
+    """A struct after the structs it holds by value; a cycle (A holds B holds A) is an error:
+    its size would be infinite (a pointer, ptr<A>, breaks it)."""
+    by_name = {st.name: st for st in structs}
+    out: list[s.Struct] = []
+    state: dict[str, int] = {}
+
+    def visit(st: s.Struct, path: tuple[str, ...]) -> None:
+        if state.get(st.name) == 2:
+            return
+        if state.get(st.name) == 1:
+            cycle = " -> ".join((*path[path.index(st.name) :], st.name))
+            errors.append(
+                (st.line, f"struct {st.name}: se contient par valeur ({cycle}) ; un ptr<{st.name}> brise le cycle")
+            )
+            return
+        state[st.name] = 1
+        for _, kind in st.fields if not st.union else ():
+            if kind in by_name:
+                visit(by_name[kind], (*path, st.name))
+        state[st.name] = 2
+        out.append(st)
+
+    for st in structs:
+        visit(st, ())
+    return out
+
+
+SUBSTRUCTS: dict[str, dict[str, tuple[str, int]]] = {}  # struct -> field holding a struct -> (struct, offset)
 STRUCT_ALIGN: dict[str, int] = {}
 UNIONS: set[str] = set()  # tagged unions among STRUCTS: their variants share one offset
 LAYOUT_METRICS = ("size", "padding", "align")
@@ -1448,6 +1492,13 @@ class Lowerer:
             fields = STRUCTS[bt.pointee]
             if field is None and whole:
                 return bt.pointee, stride, 0
+            if whole and field in SUBSTRUCTS.get(bt.pointee, {}):  # &p[i].pos: a struct inside
+                kind, offset = SUBSTRUCTS[bt.pointee][field]
+                return kind, stride, offset
+            if field in SUBSTRUCTS.get(bt.pointee, {}):
+                kind = SUBSTRUCTS[bt.pointee][field][0]
+                inner = ", ".join(f"{field}.{k}" for k in STRUCTS[kind])
+                raise self.fail(f"'{base}[...].{field}' est une struct {kind} : choisis un champ ({inner})")
             if field is None:
                 raise self.fail(f"'{base}[...]' est une struct {bt.pointee} : choisis un champ ({', '.join(fields)})")
             if field not in fields:

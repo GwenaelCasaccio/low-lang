@@ -765,6 +765,25 @@ l'adressage se voit :
   en System V)`, ou par la pile au-delà de 16 o) et la forme sans copie : passer l'adresse,
   `ptr<Item>(u64(best))`.
 
+### Structs imbriquées
+
+```
+struct Vec2 { x: f32, y: f32 }
+struct Body { tag: u8, pos: Vec2, vel: Vec2, mass: f64 }    // 32 o
+
+b[i].pos.x = b[i].pos.x + b[i].vel.x * dt    // [b + i*32 + 4] : un seul décalage
+var v: ptr<Vec2> = &b[i].vel                  // l'adresse de la struct intérieure
+```
+
+Une struct contenue par valeur est disposée comme en C : alignée sur son propre alignement,
+ses champs à plat dans ceux de l'extérieure (`pos.x` à 4, `vel.y` à 16). L'accès ne coûte rien
+de plus qu'un champ simple, le décalage est additionné à la compilation. `cpu-lang layout`
+montre les champs aplatis et les trous (3 o après `tag`, que l'alignement de `Vec2` impose, puis
+4 avant `mass`). L'ordre des déclarations est libre ; une struct qui se contient elle-même par
+valeur, directement ou non, est une erreur (`A -> B -> A`), un `ptr<A>` brise le cycle. Une
+struct intérieure entière n'est pas une valeur (`z = p[0].pos` : choisis un champ), mais son
+adresse en est une.
+
 ### Pointeurs : accès chaînés et adresses
 
 ```
@@ -1494,6 +1513,7 @@ src/cpu_lang/
 - [ ] Coût du faux partage sur les stores (store buffer, fusion) : à modéliser et calibrer
 - [x] Allocation appel par appel ; arguments en copie parallèle ; résultat dans rax / xmm0
 - [x] Plusieurs résultats (`-> (u64, u64)` dans rax:rdx, xmm0:xmm1), reçus en copie parallèle
+- [x] Structs imbriquées par valeur (champs aplatis, disposition C, cycles refusés)
 - [x] `std.str` : chaînes (adresse + longueur), hachage, comparaison, analyse, concaténation dans une arène
 - [x] `size_of` / `align_of` ; `std.arena` (allocation par incrément visible du simulateur)
 - [x] VM à bytecode d'exemple ; `@threaded` (dispatch recopié par bras) ; `@data(p = GLOBALE)`
