@@ -137,6 +137,51 @@ def _register_union(st: s.Struct) -> list[tuple[int, str]]:
     return errors + _check_layout(st)
 
 
+def size_and_align(kind: str) -> tuple[int, int] | None:
+    """Bytes and alignment of a type, as C lays it out (a struct: register_structs)."""
+    if kind in STRUCTS:
+        return ELEM_SIZE[kind], STRUCT_ALIGN[kind]
+    t = type_of(kind)
+    if t is None:
+        return None
+    if t.cls is RegClass.VEC and not t.scalar:
+        return t.bits // 8, t.bits // 8
+    size = ELEM_SIZE.get(kind, 8)  # ptr, ptr<T>: 8
+    return size, size
+
+
+def fold_sizes(module: s.Module) -> tuple[s.Module, list[tuple[int, str, s.Function]]]:
+    """`size_of(Node)`, `align_of(Node)`: constants, once the structs are laid out."""
+    from typing import get_args  # noqa: PLC0415
+
+    from cpu_lang.comptime import map_nodes  # noqa: PLC0415  (comptime imports exprs)
+
+    stmts = get_args(s.Stmt.__value__)
+    errors: list[tuple[int, str, s.Function]] = []
+
+    def fold(call: s.FnCall, line: int, f: s.Function) -> s.Expr:
+        if call.fn not in ("size_of", "align_of"):
+            return call
+        arg = call.args[0] if len(call.args) == 1 else None
+        known = size_and_align(arg.ident) if isinstance(arg, s.Name) else None
+        if known is None:
+            shown = ", ".join(map(str, call.args))
+            errors.append((line, f"{call.fn}({shown}) : un type (u32, f64, ptr<T>, une struct ou une union)", f))
+            return s.Imm(8)
+        return s.Imm(known[0] if call.fn == "size_of" else known[1])
+
+    functions = []
+    for f in module.functions:
+
+        def statement(st: s.Stmt, f: s.Function = f) -> s.Stmt:
+            line = getattr(st, "line", f.line)
+            return map_nodes(st, s.FnCall, lambda c: fold(c, line, f))
+
+        body = map_nodes(f.body, stmts, statement)  # nested statements first, each with its own line
+        functions.append(dataclasses.replace(f, body=body))
+    return dataclasses.replace(module, functions=functions), errors
+
+
 def struct_padding(name: str) -> int:
     """Bytes of a struct that no field uses (holes before fields, and at the end). A union:
     besides its tag, its largest variant (a smaller one leaves more unused, by its nature)."""

@@ -1019,6 +1019,9 @@ def analyze(module: s.Module, *, avx512: bool = False) -> tuple[Program, list[Di
     diags: list[Diagnostic] = [
         Diagnostic(Level.ERROR, line, msg) for line, msg in exprs.register_structs(module.structs)
     ]
+    module, folded = exprs.fold_sizes(module)  # size_of(Node), align_of(Node): constants
+    for line, msg, f in folded:
+        diags.append(Diagnostic(Level.ERROR, line, msg, file=f.source))
     module, by_value = structvars.by_value(module)  # var it: Item -> a one-element array in the frame
     for line, msg, f in by_value:
         diags.append(Diagnostic(Level.ERROR, line, msg, file=f.source))

@@ -1066,6 +1066,7 @@ coût par élément, pour le P-core et pour l'E-core**, vérifiés par
 | `std.reduce` | `sum_f32`, `sum_f64`, `sum_u64`, `dot_f32`, `max_f32`, `min_f32` | 0,06 à 0,34 c/élém. | 0,12 à 0,5 |
 | `std.vec` | `add_f32`, `mul_f32`, `fma_f32`, `copy_f32`, `add_f64` | 0,06 à 0,375 | 0,16 à 0,75 |
 | `std.mem` | `alloc_f32`, `alloc_f64`, `alloc_u64`, `alloc_u8` (alignés sur 64 o) ; `malloc`, `calloc`, `aligned_alloc`, `free`, `memcpy`, `memmove`, `memset`, `memcmp` | libc | libc |
+| `std.arena` | `Arena`, `arena_init`, `arena_alloc`, `arena_reset`, `arena_free` : allocation par incrément, écrite dans le langage | ~12 instructions, sans appel | idem |
 | `std.io` | `printf`, `puts`, `putchar`, `print_u64`, `print_i64`, `print_f32`, `print_f64` | libc | libc |
 
 - Le nombre d'accumulateurs de chaque réduction vient d'`explore` : 4 pour `sum_f32` (latence 2
@@ -1082,6 +1083,14 @@ coût par élément, pour le P-core et pour l'E-core**, vérifiés par
   (`aligned_alloc`) : aucune ligne partagée avec un autre bloc (pas de faux partage), aucun
   vecteur de 32 o à cheval sur deux lignes. `free(ptr<u8>(a))` la rend. Testé sur la machine
   (alignement, n de 1 à 729 éléments écrits puis relus).
+- **`size_of(T)`, `align_of(T)`** : constantes, comme C dispose le type (une struct, une
+  union, `u32`, `f32x8`, `ptr`) : `size_of(Node)` devient `16` dans l'instruction.
+- **Arène** (`std.arena`) : un seul `aligned_alloc`, puis
+  `ptr<Node>(arena_alloc(&ar, size_of(Node), align_of(Node)))` arrondit, compare et additionne.
+  Le chemin rapide fait une douzaine d'instructions, sans appel, que le simulateur suit, là où
+  le code de `malloc` lui est invisible. Les objets se suivent en mémoire dans l'ordre
+  d'allocation : une liste construite d'un trait se parcourt comme un tableau, et le
+  préchargeur le voit. `arena_reset` libère tout d'un coup ; pas de libération individuelle.
 - **Jamais NULL** : `alloc_*` s'arrête (`abort`, message sur stderr) si la mémoire manque
   (`perror` : la raison donnée par la libc) ou si `n × taille` déborderait 64 bits (au-delà
   de 2^56 éléments : sans ce contrôle, un bloc trop petit serait alloué). `n = 0` donne un
@@ -1475,6 +1484,7 @@ src/cpu_lang/
 - [ ] Coût du faux partage sur les stores (store buffer, fusion) : à modéliser et calibrer
 - [x] Allocation appel par appel ; arguments en copie parallèle ; résultat dans rax / xmm0
 - [x] Plusieurs résultats (`-> (u64, u64)` dans rax:rdx, xmm0:xmm1), reçus en copie parallèle
+- [x] `size_of` / `align_of` ; `std.arena` (allocation par incrément visible du simulateur)
 - [x] VM à bytecode d'exemple ; `@threaded` (dispatch recopié par bras) ; `@data(p = GLOBALE)`
 - [x] Accès chaînés `p[i].next[j].x` (chargements dépendants visibles) et adresses `&x`, `&p[i].f`
 - [x] `enum` (match exhaustif) et unions étiquetées (disposition, variante lue vérifiée par bras)

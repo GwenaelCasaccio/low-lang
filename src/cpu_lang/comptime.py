@@ -147,7 +147,7 @@ def _with_globals(body: tuple[s.Stmt, ...], globals_: list[s.Global], f: s.Funct
     hidden = local_names(f)
     globals_ = [g for g in globals_ if g.name not in hidden]
     arrays = {g.name for g in globals_ if g.count is not None}
-    body = _map_nodes(body, s.FnCall, lambda c: _addresses(c, arrays))
+    body = map_nodes(body, s.FnCall, lambda c: _addresses(c, arrays))
     scalars = {g.name for g in globals_ if g.count is None and g.symbol}
 
     def global_ref(r: s.Ref) -> s.Expr:
@@ -158,7 +158,7 @@ def _with_globals(body: tuple[s.Stmt, ...], globals_: list[s.Global], f: s.Funct
             return s.AddrOf(r.target.ident)
         return r
 
-    body = _map_nodes(body, s.Ref, global_ref)
+    body = map_nodes(body, s.Ref, global_ref)
     used = set(used_names(body))
     first = next((st.line for st in body if hasattr(st, "line")), 0)
     ptrs = tuple(
@@ -204,7 +204,7 @@ def _literals(module: s.Module) -> s.Module:
 
     functions = []
     for f in module.functions:
-        body = _map_nodes(_map_nodes(f.body, s.StrLit, string), (s.Assign, s.VarDecl), zero)
+        body = map_nodes(map_nodes(f.body, s.StrLit, string), (s.Assign, s.VarDecl), zero)
         functions.append(dataclasses.replace(f, body=body))
     return dataclasses.replace(module, functions=functions, globals=[*module.globals, *strings.values()])
 
@@ -214,17 +214,17 @@ def _addresses(call: s.FnCall, arrays: set[str]) -> s.FnCall:
     return dataclasses.replace(call, args=args) if args != call.args else call
 
 
-def _map_nodes[T](node: T, cls: type | tuple[type, ...], f: Callable[[Any], Any]) -> T:
+def map_nodes[T](node: T, cls: type | tuple[type, ...], f: Callable[[Any], Any]) -> T:
     """node with every piece of syntax of class cls replaced by f(piece), at any depth
     (inside first: f sees its parts already replaced)."""
     if isinstance(node, tuple):
-        items = tuple(_map_nodes(x, cls, f) for x in node)
+        items = tuple(map_nodes(x, cls, f) for x in node)
         return node if all(a is b for a, b in zip(items, node, strict=True)) else items  # type: ignore[return-value]
     if dataclasses.is_dataclass(node) and not isinstance(node, type):
         changed = {}
         for fld in dataclasses.fields(node):
             old = getattr(node, fld.name)
-            new = _map_nodes(old, cls, f)
+            new = map_nodes(old, cls, f)
             if new is not old:
                 changed[fld.name] = new
         if changed:
