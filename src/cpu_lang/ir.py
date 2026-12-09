@@ -221,6 +221,9 @@ class IrFunction:
     stack_args: dict[str, int] = field(default_factory=dict)  # parameter passed on the stack -> [rsp + k] at entry
     entry_regs: dict[str, str] = field(default_factory=dict)  # parameter copied at the entry -> its ABI register
     source: str | None = None  # file of an imported function (std/map.cl); None: the main file
+    # parameters, then variables, as declared: (name, kind, line, is a parameter); for gdb (DWARF)
+    variables: list[tuple[str, str, int, bool]] = field(default_factory=list)
+    ret: str | None = None  # type of the result (`-> u64`), None: none or several
     globals: dict[str, Global] = field(default_factory=dict)  # globals of the program (for the interpreter)
     stack: Frame | None = None  # spills and local arrays (cpu-lang layout)
     module: str | None = None  # `import std.mem`: the module it comes from (None: the file itself)

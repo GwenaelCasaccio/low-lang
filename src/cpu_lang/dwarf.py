@@ -1,0 +1,285 @@
+"""DWARF for gdb: functions, parameters and variables, where the allocator put them.
+
+`build` emits `.file` / `.loc` (the line table, written by the assembler); this module adds
+`.debug_info` and `.debug_abbrev`, written by hand as gcc does: a compile unit, a subprogram
+per function, and for each variable its type and its place, which the compiler knows
+exactly: a register for the whole function (`DW_OP_reg`), or a slot of the frame
+(`[rsp + k]` after the prologue: `DW_OP_breg7`). Described as C, so that gdb evaluates
+`print m->slots[i].value` or `print buf[3]`.
+
+Limits (said in the README): a register shared by two variables whose lives do not overlap
+shows the value of the one that is live; in the prologue (before the copies and the pushes)
+a variable is not yet in its place; vectors (f32x8...) are not described.
+"""
+
+from __future__ import annotations
+
+import os
+import re
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from cpu_lang import exprs
+from cpu_lang.ir import IrFunction, IrInstr, IrLoop, IrNode, Program
+from cpu_lang.registers import reg_info
+
+# System V x86-64 DWARF register numbers
+_GPR = ["rax", "rdx", "rcx", "rbx", "rsi", "rdi", "rbp", "rsp", *(f"r{n}" for n in range(8, 16))]
+DW_REG = {name: k for k, name in enumerate(_GPR)}
+DW_REG |= {f"zmm{n}": (17 + n if n < 16 else 67 + n - 16) for n in range(32)}  # xmm0..15, then xmm16..31
+
+# tags, attributes, forms
+_TAG = {"cu": 0x11, "base": 0x24, "ptr": 0x0F, "struct": 0x13, "member": 0x0D, "array": 0x01, "range": 0x21,
+        "sub": 0x2E, "param": 0x05, "var": 0x34}  # fmt: skip
+_ABBREVS: list[tuple[str, bool, list[tuple[int, int]]]] = [  # (tag, children, [(attribute, form)])
+    ("cu", True, [(0x25, 0x08), (0x13, 0x05), (0x03, 0x08), (0x1B, 0x08), (0x11, 0x01), (0x12, 0x07), (0x10, 0x17)]),
+    ("base", False, [(0x03, 0x08), (0x3E, 0x0B), (0x0B, 0x0B)]),  # name, encoding, byte_size
+    ("ptr", False, [(0x0B, 0x0B), (0x49, 0x13)]),  # byte_size, type
+    ("ptr", False, [(0x0B, 0x0B)]),  # void *
+    ("struct", True, [(0x03, 0x08), (0x0B, 0x0F)]),  # name, byte_size
+    ("member", False, [(0x03, 0x08), (0x49, 0x13), (0x38, 0x0F)]),  # name, type, offset
+    ("array", True, [(0x49, 0x13)]),
+    ("range", False, [(0x37, 0x0F)]),  # count
+    # external, name, decl_file, decl_line, low_pc, high_pc (length), type
+    ("sub", True, [(0x3F, 0x19), (0x03, 0x08), (0x3A, 0x0F), (0x3B, 0x0F), (0x11, 0x01), (0x12, 0x07), (0x49, 0x13)]),
+    ("sub", True, [(0x3F, 0x19), (0x03, 0x08), (0x3A, 0x0F), (0x3B, 0x0F), (0x11, 0x01), (0x12, 0x07)]),
+    ("param", False, [(0x03, 0x08), (0x3A, 0x0F), (0x3B, 0x0F), (0x49, 0x13), (0x02, 0x18)]),
+    ("var", False, [(0x03, 0x08), (0x3A, 0x0F), (0x3B, 0x0F), (0x49, 0x13), (0x02, 0x18)]),
+    # in a register: valid over a range only (a location list in .debug_loc)
+    ("param", False, [(0x03, 0x08), (0x3A, 0x0F), (0x3B, 0x0F), (0x49, 0x13), (0x02, 0x17)]),
+    ("var", False, [(0x03, 0x08), (0x3A, 0x0F), (0x3B, 0x0F), (0x49, 0x13), (0x02, 0x17)]),
+]
+CU, BASE, PTR, VOID_PTR, STRUCT, MEMBER, ARRAY, RANGE, SUB, SUB_VOID, PARAM, VAR, PARAM_LIST, VAR_LIST = range(1, 15)
+
+DW_ATE_BOOLEAN, DW_ATE_FLOAT, DW_ATE_SIGNED, DW_ATE_UNSIGNED = 0x02, 0x04, 0x05, 0x07
+DW_LANG_C99 = 0x0C
+
+
+def end_label(fn: IrFunction) -> str:
+    return f".Ldbg_end_{fn.name}"
+
+
+@dataclass
+class Plan:
+    """Where each register variable holds its value: from the instruction after its first
+    mention (its definition) to its last one (its last use), to the end of a loop it lives
+    across. Elsewhere its register may hold another variable, or what a call left there:
+    gdb says <optimized out> rather than show it."""
+
+    ranges: dict[str, tuple[str, str] | None]  # variable -> (start label, end label); None: never valid
+    marks: dict[int, str]  # id(instruction) -> label to emit before it
+
+
+def plan(fn: IrFunction) -> Plan:
+    instrs: list[IrInstr] = []
+    loops: list[tuple[int, int]] = []
+
+    def walk(nodes: list[IrNode]) -> None:
+        for n in nodes:
+            if isinstance(n, IrInstr):
+                instrs.append(n)
+            elif isinstance(n, IrLoop):
+                start = len(instrs)
+                walk(n.body)
+                loops.append((start, len(instrs)))
+
+    walk(fn.body)
+    names = [v for v, *_ in fn.variables if v in fn.names]
+    params = {v for v, _, _, param in fn.variables if param}
+    first: dict[str, int] = {}
+    last: dict[str, int] = {}
+    if names:
+        word = re.compile(r"(?<![\w.])(" + "|".join(map(re.escape, sorted(names, key=len, reverse=True))) + r")(?!\w)")
+        for k, i in enumerate(instrs):
+            for name in set(word.findall(i.source)):
+                first.setdefault(name, k)
+                last[name] = k
+    marks: dict[int, str] = {}
+
+    def label(k: int) -> str:
+        if k >= len(instrs):
+            return end_label(fn)
+        return marks.setdefault(id(instrs[k]), f".Ldbg_{fn.name}_{k}")
+
+    ranges: dict[str, tuple[str, str] | None] = {}
+    for name in names:
+        if name not in first:
+            ranges[name] = None
+            continue
+        # a parameter is in its register from the entry, unless copied there at the entry
+        start = 0 if name in params and name not in fn.entry_regs else first[name] + 1
+        end = last[name] + 1
+        for lo, hi in loops:  # live across the iterations: until the end of the loop
+            if first[name] < lo <= last[name] < hi:
+                end = max(end, hi)
+        ranges[name] = (label(start), label(end)) if start < end else None
+    return Plan(ranges, marks)
+
+
+@dataclass
+class _Types:
+    """Type DIEs, each once, labelled `.Ldbg_tN`; emitted after the functions."""
+
+    out: list[str] = field(default_factory=list)
+    labels: dict[str, str] = field(default_factory=dict)
+
+    def ref(self, kind: str) -> str | None:
+        """Label of the DIE of `kind`, None if gdb is not told about it (a vector)."""
+        if kind in self.labels:
+            return self.labels[kind]
+        label = f".Ldbg_t{len(self.labels)}"
+        self.labels[kind] = label  # before the parts: a struct may point to itself (ptr<Node> in Node)
+        body = self._die(kind)
+        if body is None:
+            del self.labels[kind]
+            return None
+        self.out += [f"{label}:", *body]
+        return label
+
+    def _die(self, kind: str) -> list[str] | None:
+        if reg_info(kind) is not None:  # `p: rdi`: a register named as the type, 64 bits
+            kind = "u64"
+        if kind == "ptr" or kind.startswith("fn("):
+            return [f"    .uleb128 {VOID_PTR}", "    .byte 8"]
+        if kind.startswith("ptr<") and kind.endswith(">"):
+            target = self.ref(kind[4:-1])
+            if target is None:
+                return [f"    .uleb128 {VOID_PTR}", "    .byte 8"]
+            return [f"    .uleb128 {PTR}", "    .byte 8", f"    .long {target} - .Ldbg_info"]
+        if kind.startswith("[") and kind.endswith("]") and "; " in kind:
+            elem, count = kind[1:-1].split("; ")
+            target = self.ref(elem)
+            if target is None or not count.isdigit():
+                return None
+            return [f"    .uleb128 {ARRAY}", f"    .long {target} - .Ldbg_info", f"    .uleb128 {RANGE}",
+                    f"    .uleb128 {count}", "    .byte 0"]  # fmt: skip
+        if kind in exprs.STRUCTS:
+            return self._struct(kind)
+        if kind == "bool":
+            return [f"    .uleb128 {BASE}", '    .string "bool"', f"    .byte {DW_ATE_BOOLEAN}", "    .byte 1"]
+        t = exprs.TYPES.get(kind)
+        if t is None or (t.elem is not None and not t.scalar):  # vectors: not described
+            return None
+        encoding = DW_ATE_FLOAT if t.scalar else (DW_ATE_SIGNED if t.signed else DW_ATE_UNSIGNED)
+        size = (32 if t.elem == "f32" else 64) // 8 if t.scalar else t.width // 8
+        return [f"    .uleb128 {BASE}", f'    .string "{kind}"', f"    .byte {encoding}", f"    .byte {size}"]
+
+    def _struct(self, name: str) -> list[str]:
+        fields = {k: v for k, v in exprs.STRUCTS[name].items() if "." not in k}
+        fields |= {k: v for k, v in exprs.SUBSTRUCTS.get(name, {}).items() if "." not in k}  # a struct inside
+        size = exprs.ELEM_SIZE.get(name, 0)
+        out = [f"    .uleb128 {STRUCT}", f'    .string "{name}"', f"    .uleb128 {size}"]
+        for fname, (fkind, offset) in sorted(fields.items(), key=lambda kv: kv[1][1]):
+            target = self.ref(fkind)
+            if target is not None:
+                out += [f"    .uleb128 {MEMBER}", f'    .string "{fname}"', f"    .long {target} - .Ldbg_info",
+                        f"    .uleb128 {offset}"]  # fmt: skip
+        return [*out, "    .byte 0"]
+
+
+def _register(fn: IrFunction, name: str) -> list[int] | None:
+    """DW_OP_reg of the register of `name`, None if it is not in a register."""
+    if name in fn.names and (info := reg_info(fn.names[name])) is not None and info.canonical in DW_REG:
+        n = DW_REG[info.canonical]
+        return [0x50 + n] if n < 32 else [0x90, *_uleb(n)]
+    return None
+
+
+def _location(fn: IrFunction, name: str) -> list[str] | None:
+    """DWARF expression of the slot of the frame of `name` (a spill, a local array)."""
+    slot = next((sl for sl in (fn.stack.slots if fn.stack else []) if sl.name == name), None)
+    if slot is None:
+        return None
+    body = [0x77, *_sleb(slot.disp)]  # DW_OP_breg7 (rsp) + disp: valid after the prologue
+    return [f"    .uleb128 {len(body)}", f"    .byte {', '.join(map(str, body))}"]
+
+
+def _uleb(n: int) -> list[int]:
+    out = []
+    while True:
+        byte, n = n & 0x7F, n >> 7
+        out.append(byte | (0x80 if n else 0))
+        if not n:
+            return out
+
+
+def _sleb(n: int) -> list[int]:
+    out = []
+    while True:
+        byte, n = n & 0x7F, n >> 7
+        done = (n == 0 and not byte & 0x40) or (n == -1 and byte & 0x40)
+        out.append(byte | (0 if done else 0x80))
+        if done:
+            return out
+
+
+def _quoted(text: str) -> str:
+    return '"' + text.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
+def sections(program: Program, files: dict[str, int], main: str, plans: dict[str, Plan]) -> list[str]:
+    """`.debug_abbrev`, `.debug_info` and `.debug_loc` for the functions of `program` (already
+    emitted with their end labels and the labels of `plans`); `files`: path -> number of its `.file`."""
+    types = _Types()
+    body: list[str] = []
+    loc: list[str] = ["", '    .section .debug_loc,"",@progbits']
+    base = program.functions[0].name  # addresses of a location list: from the start of the unit
+    for fn in program.functions:
+        number = files.get(os.path.realpath(fn.source) if fn.source else main, 1)
+        ret = types.ref(fn.ret) if fn.ret else None
+        body += [f"    .uleb128 {SUB if ret else SUB_VOID}", f'    .string "{fn.name}"', f"    .uleb128 {number}"]
+        body += [f"    .uleb128 {fn.line}", f"    .quad {fn.name}", f"    .quad {end_label(fn)} - {fn.name}"]
+        if ret:
+            body.append(f"    .long {ret} - .Ldbg_info")
+        for name, kind, line, param in fn.variables:
+            if not name.isidentifier() or name.startswith("__"):
+                continue
+            target, reg = types.ref(kind), _register(fn, name)
+            where = None if reg is not None else _location(fn, name)
+            if target is None or (reg is None and where is None):
+                continue
+            if reg is not None:  # valid over its range only
+                ranges = plans[fn.name].ranges.get(name)
+                head = f".Ldbg_loc{len(loc)}"
+                loc.append(f"{head}:")
+                if ranges is not None:
+                    loc += [f"    .quad {ranges[0]} - {base}", f"    .quad {ranges[1]} - {base}",
+                            f"    .short {len(reg)}", f"    .byte {', '.join(map(str, reg))}"]  # fmt: skip
+                loc.append("    .quad 0, 0")
+                where = [f"    .long {head}"]
+            code = (PARAM_LIST if param else VAR_LIST) if reg is not None else (PARAM if param else VAR)
+            body += [f"    .uleb128 {code}", f'    .string "{name}"', f"    .uleb128 {number}",
+                     f"    .uleb128 {line}", f"    .long {target} - .Ldbg_info", *(where or [])]  # fmt: skip
+        body.append("    .byte 0")
+    abbrev = ["", '    .section .debug_abbrev,"",@progbits', ".Ldbg_abbrev:"]
+    for code, (tag, children, attrs) in enumerate(_ABBREVS, 1):
+        abbrev += [f"    .uleb128 {code}", f"    .uleb128 {_TAG[tag]}", f"    .byte {int(children)}"]
+        abbrev += [f"    .uleb128 {a}, {f}" for a, f in attrs] + ["    .byte 0, 0"]
+    abbrev.append("    .byte 0")
+    first, last = program.functions[0], program.functions[-1]
+    info = [
+        "",
+        '    .section .debug_info,"",@progbits',
+        ".Ldbg_info:",
+        "    .long .Ldbg_info_end - .Ldbg_info_start",
+        ".Ldbg_info_start:",
+        "    .short 4",  # DWARF 4
+        "    .long .Ldbg_abbrev",
+        "    .byte 8",
+        f"    .uleb128 {CU}",
+        '    .string "cpu-lang"',
+        f"    .short {DW_LANG_C99}",  # C: gdb evaluates m->slots[i].value
+        f"    .string {_quoted(main)}",
+        f"    .string {_quoted(str(Path.cwd()))}",
+        f"    .quad {first.name}",
+        f"    .quad {end_label(last)} - {first.name}",
+        "    .long .Ldbg_line",
+        *body,
+        *types.out,
+        "    .byte 0",
+        ".Ldbg_info_end:",
+        "",
+        '    .section .debug_line,"",@progbits',  # filled by the assembler from .file / .loc
+        ".Ldbg_line:",
+    ]
+    return abbrev + info + loc

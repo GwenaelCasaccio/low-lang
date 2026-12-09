@@ -1156,6 +1156,26 @@ un appel à du code que le compilateur ne voit pas reste lisible :
   (`asm` ne les émet pas, pour rester lisible). Une fonction importée garde les lignes de son
   propre fichier (`.file 2 ".../std/map.cl"`) : `break map_get` ouvre `map.cl`, et `bt` passe
   d'un fichier à l'autre.
+- **les variables dans gdb** : `build` écrit aussi le DWARF des fonctions et des variables
+  (`.debug_info`, comme gcc), tiré de l'allocation : chaque variable est là où le compilateur
+  l'a mise, un registre ou une case du cadre (`[rsp + k]`), avec son type décrit en C.
+
+  ```
+  (gdb) break map_get
+  Breakpoint 1, map_get (m=0x7fffffffd358, key=0x5555555e4068 "li   r15, ...", klen=2) at .../std/map.cl:135
+  (gdb) print *m
+  $1 = {slots = 0x5555555f4a60, cap = 64, len = 24}
+  (gdb) print m->slots[0]
+  $2 = {hash = 4997696071990056320, key = 0x55555555927b "jmp", klen = 3, value = 528}
+  ```
+
+  Une variable dans un registre n'y est valable que de sa définition à sa dernière
+  utilisation (prolongée jusqu'à la fin d'une boucle qu'elle traverse) : ailleurs le registre
+  sert à une autre variable, ou un appel l'a écrasé, et gdb dit `<optimized out>` plutôt que
+  d'afficher une valeur fausse (une liste de positions dans `.debug_loc`). `break f`
+  s'arrête après le prologue (`prologue_end`), quand les paramètres sont recopiés à leur
+  place. Limites : une variable en mémoire montre une valeur quelconque avant d'être écrite
+  (comme en C) ; les vecteurs (`f32x8`) ne sont pas décrits.
 - **limite** : le simulateur ne voit pas dans la libc ; une boucle qui l'appelle est
   analysée statiquement mais pas simulée (le rapport le dit).
 
@@ -1837,6 +1857,7 @@ src/cpu_lang/
 - [x] `std.array` : tableau qui grandit, indices vérifiés ; appels terminaux sans registre à garder
 - [x] `std.map` : table de hachage (adressage ouvert, suppression par recul)
 - [x] `std.pool` : libération individuelle par liste libre, au-dessus de l'arène
+- [x] gdb : variables et paramètres (DWARF tiré de l'allocation, plages de validité), structures, fichiers importés
 - [x] Simulation des appels indirects (`call rax`) : adresses des fonctions, stores suivis
 - [x] Littéraux de caractères (`'a'`, `'\n'`, `'\x1b'`), partout où un entier est accepté
 - [x] Erreur de syntaxe sur un mot réservé : le mot est nommé (`'word' est un mot réservé`)
