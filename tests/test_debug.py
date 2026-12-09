@@ -89,7 +89,7 @@ def test_gdb_prints_the_variables(tmp_path: Path) -> None:
     assert "mix (a=1, b=2, c=3, d=4, e=5, f=6, g=7, h=8)" in out  # g, h: on the stack
     assert "dbg.cl:5" in out  # break mix: after the prologue, on the first statement
     assert "$1 = 14" in out and "$2 = 86" in out  # x in a register, y spilled
-    assert "buf = {7, 0, 0, 9}" in out  # a local array
+    assert "buf = {7, " in out and ", 9}" in out  # a local array (buf[1], buf[2]: never written)
     assert "ok = true" in out
     assert "scale = <optimized out>" in out  # dead after printf: its xmm register was overwritten
 
@@ -103,8 +103,8 @@ def test_gdb_unwinds_to_the_caller(tmp_path: Path) -> None:
     exe = tmp_path / "dbg"
     (tmp_path / "dbg.s").write_text(codegen.generate(compile_ok(SRC), "dbg.cl", debug=str(source)))
     subprocess.run(["cc", "-o", str(exe), str(tmp_path / "dbg.s")], check=True)
-    out = _gdb(exe, "break mix", "run", "bt", "up", "print buf", "print ok", "info registers rdi")
+    out = _gdb(exe, "break mix", "run", "bt", "up", "print buf[3] * 10 + buf[0]", "print ok", "info registers rdi")
     assert "#1 " in out and "in main ()" in out
-    assert "$1 = {7, 0, 0, 9}" in out
+    assert "$1 = 97" in out
     assert "$2 = true" in out
     assert "<not saved>" in out
