@@ -1284,8 +1284,12 @@ directement dans son registre. Un fichier qui nomme la machine x86 (`x: rax`,
 Ce qui est pris en charge : entiers de toutes largeurs et `bool`, `f32` / `f64` scalaires,
 pointeurs typés et champs de structures, globales et chaînes, tableaux locaux, fonctions,
 appels directs et indirects (la libc comprise : `examples/hello.cl` tourne), `if` / `while` /
-`do` / `for`, `&&` `||` `!`, `break` / `continue`, les contrats `align N` vérifiés par
-`cpu-lang test`. Ce que la machine fait autrement se voit dans l'assembleur :
+`do` / `for`, `&&` `||` `!`, `break` / `continue`, `match` (une table d'offsets en `.rodata`
+puis `br`, ou `cmp` / `b.eq` si les valeurs sont éparses), `goto (op) [...]`, `&x` et
+`&p[i].f`, résultats multiples (x0, x1 / d0, d1), structures par valeur et `@copy`
+(`ldp` / `stp` de 16 octets), les contrats `align N` vérifiés par `cpu-lang test`.
+`examples/vm.cl` (la VM à bytecode) passe ses tests sur les deux cibles : la ligne
+`uarch golden_cove`, seule, choisit le cœur simulé sans fixer le jeu d'instructions. Ce que la machine fait autrement se voit dans l'assembleur :
 
 ```
     ldrsw x9, [x19, x22, lsl #2]      // s += a[i] (i32) : l'indice mis à l'échelle dans l'adresse,
@@ -1305,10 +1309,11 @@ Les entiers étroits restent étendus à 64 bits dans leur registre (comme sur x
 toute opération qui peut déborder de leur largeur. Les arguments entiers et flottants se
 comptent à part (x0-x7, v0-v7), y compris pour `printf`.
 
-Vérifié sous qemu : 1100 programmes du fuzz identiques à l'évaluation Python ; les programmes
-de la suite de tests qui n'utilisent que ce cœur passent les mêmes tests sur les deux cibles.
-Encore refusé (avec la raison) : vecteurs (étape 6, NEON), `match`, `goto`, résultats
-multiples, `@copy`, `&variable`, instructions x86 écrites à la main. Viendront ensuite
+Vérifié sous qemu : 1300 programmes du fuzz identiques à l'évaluation Python ; les 31
+programmes de la suite de tests qui ne nomment pas la machine passent les mêmes tests sur
+les deux cibles (aucune différence). Restent refusés, avec la raison : les vecteurs
+(`f32x8`, `u8x32` : étape 6, NEON ; donc aussi `std.str` et `regvm.cl`), et ce qui est
+propre à x86 par nature (un registre nommé, `[rsp + 8]`, une instruction écrite à la main). Viendront ensuite
 l'interpréteur, le simulateur et le modèle du N2 (latences de LLVM et du guide
 d'optimisation d'Arm, recoupées avec llvm-mca, puis mesurées sur la machine arm64 de la CI).
 

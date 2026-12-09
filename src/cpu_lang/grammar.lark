@@ -55,6 +55,7 @@ schedule: expect* "schedule" NAME "=" NAME "(" [sched_arg ("," sched_arg)*] ")" 
 sched_arg: NAME "=" INT
 
 target_decl: "target" NAME ("uarch" NAME)? _NL
+         | "uarch" NAME _NL -> uarch_decl   // the core simulated, the instruction set left open
 
 function: data_attr? "fn" NAME "(" [param ("," param)*] ")" ret_type? block _NL
 ret_type: "->" kind                                   // fn f(x: f32) -> f32

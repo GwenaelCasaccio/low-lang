@@ -209,3 +209,24 @@ def test_hello_on_aarch64(tmp_path: Path) -> None:
     assert result.exit_code == 0, result.output
     out = subprocess.run([*AARCH64.runner, str(exe)], capture_output=True, text=True, check=True).stdout
     assert out == "bonjour, processeur\nsomme des 10 premiers entiers : 45, moyenne 4.50\n"
+
+
+@needs_qemu
+def test_the_bytecode_vm_on_aarch64() -> None:
+    """examples/vm.cl: a match on the opcode (a jump table in .rodata, br), on both targets."""
+    path = Path(__file__).parent.parent / "examples" / "vm.cl"
+    outcomes, diags, _ = testing.run(path, target="aarch64")
+    assert not [d for d in diags if d.level.name == "ERROR"]
+    assert all(o.ok for o in outcomes) and outcomes
+
+
+def test_a_uarch_line_leaves_the_instruction_set_open() -> None:
+    module = parser.parse("uarch golden_cove\n\nfn f() -> u64 {\n    return 1\n}\n")
+    assert module.uarch == "golden_cove" and module.target is None
+    program, _ = sema.analyze(module, target=AARCH64)
+    assert program.target == "aarch64"
+
+
+def test_a_register_variable_is_x86() -> None:
+    _, diags = sema.analyze(parser.parse("fn f(p: rdi) -> u64 {\n    return p\n}\n"), target=AARCH64)
+    assert any("nomme un registre x86" in d.message for d in diags)

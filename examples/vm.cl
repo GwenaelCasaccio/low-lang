@@ -3,7 +3,7 @@
 // opcode, comme `goto *table[op]` en C). Le simulateur prédit ces sauts par cible :
 //   cpu-lang sim examples/vm.cl                         (prédicteur tage : ITTAGE simplifié)
 //   cpu-lang sim examples/vm.cl --predictor gshare      (BTB seul pour les sauts indirects)
-target x86_64 uarch golden_cove
+uarch golden_cove        // le cœur simulé ; l'ISA reste libre : cpu-lang test examples/vm.cl --target aarch64
 
 enum Op: u8 {
     SetR     // r = arg

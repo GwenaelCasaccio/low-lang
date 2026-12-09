@@ -241,7 +241,8 @@ class _ToSyntax(Transformer[Token, s.Module]):
             elif isinstance(item, s.Test):
                 module.tests.append(item)
             else:
-                module.target, module.uarch = item
+                target, module.uarch = item
+                module.target = target or module.target  # `uarch golden_cove` alone: the ISA left open
         _resolve_const_names(module)
         module.functions = [_resolve_label_tables(f) for f in module.functions]
         return module
@@ -258,6 +259,9 @@ class _ToSyntax(Transformer[Token, s.Module]):
         if alias is not None and "." in str(alias):
             raise ParseError(f"import {name} as {alias} : un nom simple après as", meta.line, meta.column)
         return _Import(str(name), meta.line, str(alias) if alias is not None else None)
+
+    def uarch_decl(self, meta: Meta, ch: list[Token]) -> tuple[None, str]:
+        return None, str(ch[0])
 
     def target_decl(self, meta: Meta, ch: list[Token | None]) -> tuple[str, str | None]:
         target, uarch = (*ch, None)[:2]  # without `uarch`, lark gives a single child

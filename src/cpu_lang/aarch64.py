@@ -21,6 +21,7 @@ plan); live ranges and the reuse of registers come with the simulation.
 
 from __future__ import annotations
 
+import dataclasses
 import os
 import struct
 from dataclasses import dataclass, field
@@ -28,8 +29,21 @@ from dataclasses import dataclass, field
 from cpu_lang import codegen, exprs
 from cpu_lang import syntax as s
 from cpu_lang.exprs import ELEM_SIZE, STRUCTS, TYPES, Type
-from cpu_lang.ir import Diagnostic, ImmOp, IrFunction, IrInstr, IrLabel, IrNode, LabelOp, Level, MemOp, Program, RegOp
-from cpu_lang.registers import RegClass
+from cpu_lang.ir import (
+    Diagnostic,
+    ImmOp,
+    IrFunction,
+    IrInstr,
+    IrLabel,
+    IrNode,
+    JumpTable,
+    LabelOp,
+    Level,
+    MemOp,
+    Program,
+    RegOp,
+)
+from cpu_lang.registers import RegClass, reg_info
 from cpu_lang.target import AARCH64
 
 U64 = TYPES["u64"]
@@ -76,6 +90,17 @@ def _w(reg: str) -> str:
     return "wzr" if reg == "xzr" else "w" + reg[1:]
 
 
+@dataclass(frozen=True)
+class _InReg:
+    """A value already in a register (a result received in x1): stored like an expression."""
+
+    reg: str
+    kind: Type
+
+
+type _Expr = s.Expr | _InReg
+
+
 @dataclass
 class _Val:
     reg: str  # x9, v16 (canonical: the view comes from the type)
@@ -101,6 +126,8 @@ class _Fn:
     saved: list[str] = field(default_factory=list)
     saved_fp: list[str] = field(default_factory=list)
     slots: int = 0
+    tables: list[JumpTable] = field(default_factory=list)
+    addressed: set[str] = field(default_factory=set)  # &x: lives in its slot in the frame
 
     # --- output ---------------------------------------------------------------------------
     def emit(self, mnemonic: str, *ops: RegOp | ImmOp | MemOp | LabelOp) -> None:
@@ -140,11 +167,13 @@ class _Fn:
             self.types[name] = Type(f"ptr<{elem}>", RegClass.GPR, 64, pointee=elem)
             return
         t = exprs.type_of(kind)
+        if reg_info(kind) is not None:
+            raise UnsupportedError(line, f"'{name}: {kind}' nomme un registre x86 : propre à x86_64")
         if t is None or (t.cls is RegClass.VEC and not t.scalar):
             raise _not_yet(line, f"le type {kind}")
         self.types[name] = t
         pool, used = (FP_SAVED, self.saved_fp) if t.scalar else (AARCH64.saved_gpr, self.saved)
-        reg = next((r for r in pool if r not in used), None)
+        reg = next((r for r in pool if r not in used), None) if name not in self.addressed else None
         if reg is not None:
             self.homes[name] = reg
             used.append(reg)
@@ -156,7 +185,7 @@ class _Fn:
         return 16 + 8 * (len(self.saved) + len(self.saved_fp)) + 8 * k
 
     # --- types ----------------------------------------------------------------------------
-    def type_of(self, e: s.Expr) -> Type | None:
+    def type_of(self, e: _Expr) -> Type | None:
         match e:
             case s.Name(n):
                 if n in self.types:
@@ -174,8 +203,10 @@ class _Fn:
             case s.FnCall():
                 sig = self.signature(e)
                 return exprs.type_of(sig.ret) if sig is not None and sig.ret else None
-            case s.AddrOf():
+            case s.AddrOf() | s.Ref():
                 return PTR
+            case _InReg(kind=held):
+                return held
         return None
 
     def signature(self, c: s.FnCall) -> s.Function | None:
@@ -225,7 +256,7 @@ class _Fn:
             self.emit("fmov", RegOp(_view(dest, t)), RegOp(_w(SCRATCH)))
 
     # --- expressions ----------------------------------------------------------------------
-    def need(self, e: s.Expr) -> int:
+    def need(self, e: _Expr) -> int:
         """Temporaries needed to compute e (Sethi-Ullman): the most demanding side goes first."""
         match e:
             case s.Name(n):
@@ -239,7 +270,7 @@ class _Fn:
                 return 1 + self.need(index)
         return 1
 
-    def value(self, e: s.Expr, t: Type | None = None, dest: str | None = None) -> _Val:
+    def value(self, e: _Expr, t: Type | None = None, dest: str | None = None) -> _Val:
         """The register holding e, computed as type t (the destination's); `dest`: computed
         there (a variable's own register, an argument register)."""
         t = t or self.type_of(e) or U64
@@ -271,6 +302,19 @@ class _Fn:
                 reg = dest or self.temp()
                 self.constant(v, reg)
                 return _Val(reg, dest is None)
+            case _InReg(reg):
+                if dest is not None and dest != reg:
+                    self.emit("mov", RegOp(dest), RegOp(reg))
+                    return _Val(dest, False)
+                return _Val(reg, False)
+            case s.Ref(s.Index() as idx):
+                return self.lea(idx, dest)
+            case s.Ref(s.Name(n)) if n in self.arrays or n in self.globals or n in self.signatures:
+                return self.value(s.Name(n) if n in self.arrays else s.AddrOf(n), PTR, dest)
+            case s.Ref(s.Name(n)) if isinstance(self.homes.get(n), int):  # its slot in the frame
+                reg = dest or self.temp()
+                self.emit("add", RegOp(reg), RegOp("x29"), ImmOp(self.slot(self.homes[n])))  # type: ignore[arg-type]
+                return _Val(reg, dest is None)
             case s.AddrOf(symbol):  # adrp: the 4 KiB page of the symbol, :lo12: its place in it
                 reg = dest or self.temp()
                 self.emit("adrp", RegOp(reg), LabelOp(symbol))
@@ -301,10 +345,15 @@ class _Fn:
                 return _Val(reg, dest is None)
         raise _not_yet(self.line, f"l'expression '{e}'")
 
-    def float_value(self, e: s.Expr, t: Type, dest: str | None) -> _Val:
+    def float_value(self, e: _Expr, t: Type, dest: str | None) -> _Val:
         match e:
             case s.Name(n) if n not in self.homes and n in self.globals:
                 return self.global_value(n, t, dest)
+            case _InReg(reg):
+                if dest is not None and dest != reg:
+                    self.emit("fmov", RegOp(_view(dest, t)), RegOp(_view(reg, t)))
+                    return _Val(dest, False)
+                return _Val(reg, False)
             case s.Name(n):
                 home = self.home(n)
                 if isinstance(home, str):
@@ -444,6 +493,14 @@ class _Fn:
     # --- memory ---------------------------------------------------------------------------
     def element(self, idx: s.Index) -> tuple[Type, int, int]:
         """(type of what is read or written, size of an element, offset of the field)."""
+        kind, size, offset = self.place_of(idx)
+        t = exprs.type_of(kind)
+        if t is None or (t.cls is RegClass.VEC and not t.scalar):
+            raise _not_yet(self.line, f"un élément {kind or '?'} ('{idx}')")
+        return t, size, offset
+
+    def place_of(self, idx: s.Index) -> tuple[str, int, int]:
+        """(kind of what is there, size of an element, offset of the field): a struct too."""
         if idx.base in self.arrays:
             pointee = self.arrays[idx.base][0]
         elif idx.base in self.types:
@@ -452,23 +509,21 @@ class _Fn:
             pointee = g.kind
         else:
             raise UnsupportedError(self.line, f"'{idx.base}' : ni pointeur typé, ni tableau")
-        if idx.field is not None:
-            if pointee not in STRUCTS or idx.field not in STRUCTS[pointee]:
+        if idx.field is not None:  # w[0].first.vel: a path, laid out flat (a struct field too)
+            where = STRUCTS.get(pointee, {}).get(idx.field) or exprs.SUBSTRUCTS.get(pointee, {}).get(idx.field)
+            if where is None:
                 raise UnsupportedError(self.line, f"'{idx}' : pas de champ {idx.field}")
-            kind, offset = STRUCTS[pointee][idx.field]
-            t = exprs.type_of(kind)
-            if t is None:
-                raise _not_yet(self.line, f"le champ {idx.field}: {kind}")
-            return t, ELEM_SIZE[pointee], offset
-        t = exprs.type_of(pointee)
-        if pointee not in ELEM_SIZE or t is None or (t.cls is RegClass.VEC and not t.scalar):
+            kind, offset = where
+            return kind, ELEM_SIZE[pointee], offset
+        if pointee not in ELEM_SIZE:
             raise _not_yet(self.line, f"un élément {pointee or '?'} ('{idx}')")
-        return t, ELEM_SIZE[pointee], 0
+        return pointee, ELEM_SIZE[pointee], 0
 
-    def address(self, idx: s.Index) -> tuple[MemOp, list[_Val]]:
-        """The address of a[i] (a[i].x) as an addressing mode: [x19, #k], [x19, x20, lsl #2]."""
-        t, size, offset = self.element(idx)
-        access = ELEM_SIZE.get(t.name, 8)
+    def address(self, idx: s.Index, access: int | None = None) -> tuple[MemOp, list[_Val]]:
+        """The address of a[i] (a[i].x) as an addressing mode: [x19, #k], [x19, x20, lsl #2].
+        `access`: bytes read or written there (the scale an address may hold)."""
+        kind, size, offset = self.place_of(idx)
+        access = access or ELEM_SIZE.get(kind, 8)
         held: list[_Val] = []
         if idx.base in self.arrays:
             base = _Val("x29", False)
@@ -498,6 +553,44 @@ class _Fn:
         held.append(_Val(addr, True))
         return MemOp(addr, None, disp=offset), held
 
+    def lea(self, idx: s.Index, dest: str | None) -> _Val:
+        """&p[i], &p[i].f: the address itself, in a register (add, the shift in the instruction)."""
+        at, held = self.address(idx, access=1)
+        for v in held:
+            self.release(v)
+        out = dest or self.temp()  # it may be a held register: read before written
+        assert at.base is not None
+        if at.index is not None:
+            shift = (LabelOp(f"lsl #{at.scale.bit_length() - 1}"),) if at.scale > 1 else ()
+            self.emit("add", RegOp(out), RegOp(at.base), RegOp(at.index), *shift)
+        elif at.disp:
+            self.emit("add", RegOp(out), RegOp(at.base), ImmOp(at.disp))
+        elif at.base != out:
+            self.emit("mov", RegOp(out), RegOp(at.base))
+        return _Val(out, dest is None)
+
+    def copy(self, target: s.Expr, value: s.Expr) -> None:
+        """@copy a = b: a whole struct, 16 bytes at a time (ldp / stp through x16, x17)."""
+        if not isinstance(target, s.Index) or not isinstance(value, s.Index):
+            raise _not_yet(self.line, f"@copy {target} = {value}")
+        size = ELEM_SIZE.get(self.place_of(target)[0], 0)
+        if size == 0 or size != ELEM_SIZE.get(self.place_of(value)[0], -1):
+            raise UnsupportedError(self.line, f"@copy {target} = {value} : tailles différentes")
+        src = self.lea(value, None)
+        dst = self.lea(target, None)
+        plan = [(o + k, 16) for o, n in exprs.copy_plan(size) for k in range(0, n, 16)] if size >= 16 else []
+        rest = [(o, n) for o, n in exprs.copy_plan(size) if n < 16]
+        for off, _ in plan:
+            self.emit("ldp", RegOp(SCRATCH), RegOp(ADDRESS), MemOp(src.reg, None, disp=off))
+            self.emit("stp", RegOp(SCRATCH), RegOp(ADDRESS), MemOp(dst.reg, None, disp=off))
+        for off, n in rest:
+            load, store, reg = {8: ("ldr", "str", SCRATCH), 4: ("ldr", "str", _w(SCRATCH)),
+                                2: ("ldrh", "strh", _w(SCRATCH)), 1: ("ldrb", "strb", _w(SCRATCH))}[n]  # fmt: skip
+            self.emit(load, RegOp(reg), MemOp(src.reg, None, disp=off))
+            self.emit(store, RegOp(reg), MemOp(dst.reg, None, disp=off))
+        self.release(src)
+        self.release(dst)
+
     def load(self, idx: s.Index, dest: str) -> None:
         t = self.element(idx)[0]
         at, held = self.address(idx)
@@ -513,7 +606,7 @@ class _Fn:
         for v in held:
             self.release(v)
 
-    def store_index(self, idx: s.Index, e: s.Expr) -> None:
+    def store_index(self, idx: s.Index, e: _Expr) -> None:
         t = self.element(idx)[0]
         v = self.value(e, t)
         at, held = self.address(idx)
@@ -527,7 +620,7 @@ class _Fn:
         for h in [v, *held]:
             self.release(h)
 
-    def store(self, name: str, e: s.Expr) -> None:
+    def store(self, name: str, e: _Expr) -> None:
         if name in self.homes:
             t = self.types[name]
             home = self.homes[name]
@@ -552,7 +645,7 @@ class _Fn:
         self.emit("str", RegOp(_view(v.reg, t) if _is_float(t) else v.reg), MemOp(ADDRESS, None, symbol=name))
         self.release(v)
 
-    def narrowed(self, reg: str, t: Type, e: s.Expr) -> None:
+    def narrowed(self, reg: str, t: Type, e: _Expr) -> None:
         """A narrow variable written from a value of another type (`var r: u8 = x`): extended
         again. Of its own type, it already is (a carrying operation is followed by it)."""
         src = self.type_of(e)
@@ -657,10 +750,69 @@ class _Fn:
                 self.store(n, s.BinOp(op, s.Name(n), value))
             case s.Assign(s.Index() as idx, "", value):
                 self.store_index(idx, value)
+            case s.Assign(target, "copy", value):
+                self.copy(target, value)
+            case s.Assign(s.Values(items), "", s.FnCall() as c):  # q, r = divmod(a, b): x0, x1 / d0, d1
+                sig = self.signature(c)
+                kinds = exprs.ret_kinds(sig.ret if sig is not None else None)
+                if kinds is None or len(kinds) != len(items):
+                    raise UnsupportedError(self.line, f"'{c}' ne rend pas {len(items)} résultats")
+                self.call(c)
+                regs = _result_registers([exprs.type_of(k) or U64 for k in kinds])
+                held = []  # out of x0, x1... first: storing one may need them
+                for reg, kind in zip(regs, kinds, strict=True):
+                    kt = exprs.type_of(kind) or U64
+                    tmp = self.temp(kt)
+                    self.emit("fmov" if _is_float(kt) else "mov", RegOp(_view(tmp, kt)), RegOp(_view(reg, kt)))
+                    held.append(_InReg(tmp, kt))
+                for item, src in zip(items, held, strict=True):
+                    if isinstance(item, s.Name):
+                        self.store(item.ident, src)
+                    elif isinstance(item, s.Index):
+                        self.store_index(item, src)
+                    else:
+                        raise _not_yet(self.line, f"le résultat reçu dans '{item}'")
+                    self.release(_Val(src.reg, True))
+            case s.Label(name):
+                self.place(f".L{self.f.name}_{name}")
+            case s.Goto(value, labels):  # goto *table[v]: an index outside the table goes on
+                after = self.label("goto")
+                jumps = {k: f".L{self.f.name}_{name}" for k, name in enumerate(labels)}
+                self.dispatch(value, jumps, after, f"goto ({value})")
+                self.place(after)
+            case s.Match(value, arms):
+                for line, msg in st.misuse:
+                    raise UnsupportedError(line, msg)
+                end = self.label("endmatch")
+                targets = [self.label("arm") for _ in arms]
+                cases: dict[int, str] = {}
+                for arm, label in zip(arms, targets, strict=True):
+                    for v in arm.values:
+                        if not isinstance(v, s.Imm):
+                            raise UnsupportedError(arm.line, f"match : '{v}' n'est pas une constante entière")
+                        if v.value in cases:
+                            raise UnsupportedError(arm.line, f"match : la valeur {v.value} apparaît deux fois")
+                        cases[v.value] = label
+                default = next((lb for arm, lb in zip(arms, targets, strict=True) if not arm.values), end)
+                self.dispatch(value, cases, default, f"match ({value})")
+                for arm, label in zip(arms, targets, strict=True):
+                    self.place(label)
+                    self.block(arm.body)
+                    self.emit("b", LabelOp(end))
+                self.place(end)
             case s.Assign(s.Index() as idx, op, value) if op in {*_INT_OPS, *_FP_OPS, ">>", "%"}:
                 self.store_index(idx, s.BinOp(op, idx, value))
             case s.CallStmt(call):
                 self.call(call)
+            case s.Return(s.Values(items)):  # several results: x0, x1... / d0, d1...
+                results = [exprs.type_of(k) or U64 for k in exprs.ret_kinds(self.f.ret) or []]
+                if len(results) != len(items):
+                    raise UnsupportedError(self.line, f"{len(items)} résultats pour {self.f.ret}")
+                for item, kt, reg in zip(items, results, _result_registers(results), strict=True):
+                    self.value(item, kt, dest=reg)
+                    if not _is_float(kt):
+                        self.narrowed(reg, kt, item)
+                self.emit("b", LabelOp(f".L{self.f.name}_ret"))
             case s.Return(value):
                 if value is not None:
                     t = exprs.type_of(self.f.ret or "u64") or U64
@@ -690,6 +842,53 @@ class _Fn:
                 self.emit("b", LabelOp(self.loops[-1][1]))
             case _:
                 raise _not_yet(self.line, f"l'instruction {type(st).__name__} ('{st}')")
+
+    def dispatch(self, value: s.Expr, cases: dict[int, str], default: str, origin: str) -> None:
+        """To cases[v], else to default. Dense values (at least MIN_TABLE, the span at most
+        twice their number): a table of 32-bit offsets and one indirect jump (br), as gcc
+        builds it; otherwise cmp / b.eq for each value."""
+        self.origin = origin
+        t = self.type_of(value) or U64
+        v = self.value(value, t)
+        lo, hi = (min(cases), max(cases)) if cases else (0, -1)
+        span = hi - lo + 1
+        if len(cases) < exprs.MIN_TABLE or span > 2 * len(cases):
+            for k, label in sorted(cases.items()):
+                if 0 <= k < 4096:
+                    self.emit("cmp", RegOp(v.reg), ImmOp(k))
+                else:
+                    c = self.value(s.Imm(k), t)
+                    self.emit("cmp", RegOp(v.reg), RegOp(c.reg))
+                    self.release(c)
+                self.emit("b.eq", LabelOp(label))
+            self.release(v)
+            self.emit("b", LabelOp(default))
+            return
+        idx = v
+        if lo != 0:
+            self.release(v)
+            idx = _Val(self.temp(), True)
+            if 0 < lo < 4096:
+                self.emit("sub", RegOp(idx.reg), RegOp(v.reg), ImmOp(lo))
+            else:
+                self.constant(-lo, SCRATCH)
+                self.emit("add", RegOp(idx.reg), RegOp(v.reg), RegOp(SCRATCH))
+        if span - 1 < 4096:
+            self.emit("cmp", RegOp(idx.reg), ImmOp(span - 1))
+        else:
+            self.constant(span - 1, SCRATCH)
+            self.emit("cmp", RegOp(idx.reg), RegOp(SCRATCH))
+        self.emit("b.hi", LabelOp(default))  # unsigned: below lo is above the table too
+        table = self.label("table")
+        targets = tuple(cases.get(lo + k, default) for k in range(span))
+        self.tables.append(JumpTable(table, targets, idx.reg))
+        self.emit("adrp", RegOp(SCRATCH), LabelOp(table))
+        self.emit("add", RegOp(SCRATCH), RegOp(SCRATCH), LabelOp(f":lo12:{table}"))
+        self.emit("ldrsw", RegOp(ADDRESS), MemOp(SCRATCH, idx.reg, scale=4))
+        self.emit("add", RegOp(SCRATCH), RegOp(SCRATCH), RegOp(ADDRESS))
+        self.out.append(IrInstr("br", (RegOp(SCRATCH),), self.line, f"br {SCRATCH}", origin=origin,
+                                table=self.tables[-1]))  # fmt: skip
+        self.release(idx)
 
     def loop(self, body: tuple[s.Stmt, ...], cond: s.CondExpr, latch: tuple[s.Stmt, ...],
              first: s.CondExpr | None = None) -> None:  # fmt: skip
@@ -754,6 +953,31 @@ def _small(op: str, rhs: s.Expr) -> bool:
     return (op in {"+", "-"} and 0 <= rhs.value < 4096) or op in {"<<", ">>"}
 
 
+def _result_registers(kinds: list[Type]) -> list[str]:
+    """Results in x0, x1... and v0, v1..., counted apart (AAPCS64)."""
+    ints = floats = 0
+    out: list[str] = []
+    for kt in kinds:
+        if _is_float(kt):
+            out.append(f"v{floats}")
+            floats += 1
+        else:
+            out.append(f"x{ints}")
+            ints += 1
+    return out
+
+
+def _refs(node: object) -> list[s.Ref]:
+    """Every &x in a function body."""
+    if isinstance(node, s.Ref):
+        return [node, *_refs(node.target)]
+    if isinstance(node, (tuple, list)):
+        return [r for x in node for r in _refs(x)]
+    if dataclasses.is_dataclass(node) and not isinstance(node, type):
+        return [r for f in dataclasses.fields(node) for r in _refs(getattr(node, f.name))]
+    return []
+
+
 def _walk(stmts: tuple[s.Stmt, ...]) -> list[s.VarDecl]:
     found: list[s.VarDecl] = []
     for st in stmts:
@@ -761,6 +985,9 @@ def _walk(stmts: tuple[s.Stmt, ...]) -> list[s.VarDecl]:
             found.append(st)
         for name in ("then", "orelse", "body", "latch"):
             found += _walk(getattr(st, name, ()))
+        if isinstance(st, s.Match):
+            for arm in st.arms:
+                found += _walk(arm.body)
         if isinstance(st, s.For):
             found += _walk((st.init, st.step))
     return found
@@ -768,13 +995,14 @@ def _walk(stmts: tuple[s.Stmt, ...]) -> list[s.VarDecl]:
 
 def lower(f: s.Function, signatures: dict[str, s.Function], globals_: dict[str, s.Global]) -> IrFunction:
     fn = _Fn(f, signatures, globals_)
+    fn.addressed = {r.target.ident for r in _refs(f.body) if isinstance(r.target, s.Name)}
     for p in f.params:
         if p.pin is not None:
             raise _not_yet(p.line, f"le paramètre '{p.name}: {p.pin}' (un registre x86)")
         fn.declare(p.name, p.kind, p.line)
     for d in _walk(f.body):
         fn.declare(d.name, d.kind, d.line)
-    if f.ret is not None and exprs.type_of(f.ret) is None:
+    if f.ret is not None and exprs.type_of(f.ret) is None and exprs.ret_kinds(f.ret) is None:
         raise _not_yet(f.line, f"le résultat {f.ret}")
     end = fn.slot(fn.slots)
     for name, (elem, count) in fn.arrays.items():  # local arrays above the slots, each aligned
@@ -835,6 +1063,7 @@ def lower(f: s.Function, signatures: dict[str, s.Function], globals_: dict[str, 
                     for v, h in fn.homes.items()}  # fmt: skip
     ir.allocated |= {a: f"[x29, #{at}]" for a, at in fn.array_at.items()}
     ir.params = params
+    ir.tables = fn.tables
     ir.aligns = {p.name: (params[p.name], p.align, p.line) for p in f.params if p.align}
     return ir
 
@@ -899,6 +1128,10 @@ def generate(
             out.append(f"    {n.source:<44}{comment}".rstrip())
         out += stubs
         out.append(f"    .size {f.name}, .-{f.name}")
+    for f in program.functions:  # jump tables: offsets from the table, 32 bits each
+        for jt in f.tables:
+            out += ["", "    .section .rodata", "    .p2align 2", f"{jt.label}:"]
+            out += [f"    .word {target} - {jt.label}" for target in jt.targets]
     out += [line.replace("@object", "%object") for line in codegen.data_sections(program.globals)]
     out += ["", '    .section .note.GNU-stack,"",%progbits', ""]
     return "\n".join(out)
