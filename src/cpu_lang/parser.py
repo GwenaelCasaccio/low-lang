@@ -381,8 +381,18 @@ class _ToSyntax(Transformer[Token, s.Module]):
             raise ParseError(f"'{base}<{elem}>': seul ptr<T> prend un type d'élément", meta.line, meta.column)
         return f"ptr<{elem}>"
 
-    def index(self, meta: Meta, ch: list[Any]) -> s.Index:
-        return s.Index(str(ch[0])[:-1], ch[1], str(ch[2]) if len(ch) > 2 and ch[2] is not None else None)
+    def index(self, meta: Meta, ch: list[Any]) -> s.Expr:
+        head, idx, field, *links = ch
+        e: s.Expr = s.Index(str(head)[:-1], idx, str(field) if field is not None else None)
+        for j, f in links:
+            e = s.Chained(e, j, f)
+        return e
+
+    def link(self, meta: Meta, ch: list[Any]) -> tuple[s.Expr, str | None]:
+        return ch[0], (str(ch[1]) if ch[1] is not None else None)
+
+    def ref(self, meta: Meta, ch: list[Any]) -> s.Ref:
+        return s.Ref(ch[0])
 
     def ptr_cast(self, meta: Meta, ch: list[Any]) -> s.Convert:
         head, arg = ch

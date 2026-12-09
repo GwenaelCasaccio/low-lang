@@ -39,6 +39,21 @@ class Kinds:
             elif dataclasses.is_dataclass(node) and not isinstance(node, type):
                 stack.extend(getattr(node, f.name) for f in dataclasses.fields(node))
 
+    def of_field(self, e: s.Expr) -> str | None:
+        """Type of p[i].f (a struct field, from the registered layouts), else as `of`."""
+        if isinstance(e, s.Index) and e.field is not None:
+            from cpu_lang import exprs  # noqa: PLC0415
+
+            kind = self.vars.get(e.base, "")
+            if kind.startswith("ptr<"):
+                elem = kind[4:-1]
+            elif kind.startswith("[") and ";" in kind:  # a local array
+                elem = kind[1:].split(";")[0].strip()
+            else:
+                elem = kind if e.base in self.arrays else ""
+            return exprs.STRUCTS.get(elem, {}).get(e.field, (None, 0))[0]
+        return self.of(e)
+
     def of(self, e: s.Expr) -> str | None:
         match e:
             case s.Name(n):
@@ -60,7 +75,7 @@ class Kinds:
 
 def _needs_statement(e: s.Expr, kinds: Kinds) -> bool:
     match e:
-        case s.FnCall():
+        case s.FnCall() | s.Chained():
             return True
         case s.BinOp(op, lhs, rhs):
             division = op in ("/", "%") and kinds.of(e) not in ("f32", "f64")
@@ -92,6 +107,8 @@ class _Hoister:
 
     def split(self, e: s.Expr, kind: str, line: int, out: list[tuple[str, str, s.Expr]]) -> s.Expr:
         match e:
+            case s.Chained():
+                return self.chain(e, line, out)
             case s.FnCall(fn, args):  # its own arguments first (g(f(x)))
                 return self.named(s.FnCall(fn, tuple(self.calls(a, line, out) for a in args)), kind, line, out)
             case s.BinOp(op, lhs, rhs) if op in ("/", "%") and _needs_statement(e, self.kinds):
@@ -133,11 +150,30 @@ class _Hoister:
                 return s.Not(self.cond(inner, out, first))
         raise AssertionError(c)
 
+    # --- p[i].next[j].x -----------------------------------------------------------
+    def chain(self, e: s.Chained, line: int, out: list[tuple[str, str, s.Expr]]) -> s.Index:
+        """The pointer of each link loaded first, into its variable: `p[i].next[j].x` gives
+        `var __c12_0: ptr<Node> = p[i].next` then `__c12_0[j].x` (one dependent load per link)."""
+        first: s.Expr = self.chain(e.inner, line, out) if isinstance(e.inner, s.Chained) else e.inner
+        inner = self.calls(first, line, out)
+        kind = self.kinds.of_field(inner)
+        if kind is None or not kind.startswith("ptr<"):
+            if not any(line == x[0] for x in self.errors):
+                self.errors.append(
+                    (line, f"'{e}' : '{inner}' n'est pas un pointeur (ptr<T>), on ne peut pas l'indexer")
+                )
+            return s.Index("__invalid", s.Imm(0))
+        ptr = self.named(inner, kind, line, out)
+        self.kinds.vars[ptr.ident] = kind
+        return s.Index(ptr.ident, self.calls(e.index, line, out), e.field)
+
     # --- calls inside expressions -------------------------------------------------
     def calls(self, e: s.Expr, line: int, out: list[tuple[str, str, s.Expr]], *, top: bool = False) -> s.Expr:
         """e with every call that is not the whole of it (`top`) computed first into a variable,
         inner calls first, left to right: `x = g(f(a)) + 1` gives `t0 = f(a)`, `t1 = g(t0)`."""
         match e:
+            case s.Chained():
+                return self.chain(e, line, out)
             case s.FnCall(fn, args):
                 call = s.FnCall(fn, tuple(self.calls(a, line, out) for a in args))
                 if top:
@@ -165,6 +201,8 @@ class _Hoister:
                 return s.Index(base, self.calls(index, line, out), field)
             case s.Values(items):
                 return s.Values(tuple(self.calls(x, line, out) for x in items))
+            case s.Ref(target):
+                return s.Ref(self.calls(target, line, out))
         return e
 
     def statement(self, st: s.Stmt, out: list[tuple[str, str, s.Expr]]) -> s.Stmt:

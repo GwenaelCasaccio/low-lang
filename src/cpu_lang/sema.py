@@ -895,6 +895,8 @@ def _with_entry_moves(
         vec = src.info.cls is not RegClass.GPR
         mov = ("vmovapd" if t is not None and t.elem == "f64" else "vmovaps") if vec else "mov"
         why = f"'{name}' : copié hors de {abi}, écrit plus loin (appel ou div)"
+        if name in alloc.addressed:
+            why = f"'{name}' : son adresse est prise (&{name}) : copié de {abi} dans la pile"
         if name in alloc.registers:
             dest: RegOp | MemOp = RegOp(alloc.registers[name])
         elif name in alloc.spills:

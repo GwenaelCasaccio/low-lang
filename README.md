@@ -765,6 +765,34 @@ l'adressage se voit :
   en System V)`, ou par la pile au-delà de 16 o) et la forme sans copie : passer l'adresse,
   `ptr<Item>(u64(best))`.
 
+### Pointeurs : accès chaînés et adresses
+
+```
+struct Node { value: i64, next: ptr<Node>, kids: ptr<u32> }   // ptr<Node> dans Node : permis
+
+v = p[0].next[0].next[0].value     // chaque maillon : un chargement dépendant
+p[i].kids[j] = x                   // aussi comme cible
+bump(&count)                       // l'adresse d'une variable
+var q: ptr<i64> = &p[i].value      // d'un champ ; &p[i] : d'un élément ; &G : d'une globale
+```
+
+- **chaîne** : le pointeur de chaque maillon est d'abord chargé dans sa variable, et
+  l'assembleur le montre (`# 16: __c16_0 = p[0].next` puis `mov rax, [rdi + 8]`,
+  `mov rcx, [rax + 8]`, `mov rax, [rcx]`). L'adresse d'un chargement vient du précédent :
+  c'est une chaîne de latences (5 cycles par maillon en L1 sur Golden Cove, bien plus hors
+  cache), que ni le réordonnancement ni le préchargement ne raccourcissent, celui des listes
+  chaînées. Indexer un champ qui n'est pas un `ptr<T>` est une erreur.
+- **`&x`** sur une variable locale ou un paramètre : la variable vit **en mémoire**, à une
+  place fixe du cadre, pour toute la fonction (`lea rdi, [rsp]`). Chaque lecture devient un
+  chargement, chaque écriture un store, et l'annotation le dit : `['count' vit en mémoire :
+  son adresse est prise, chaque lecture est un chargement]`. Un paramètre est recopié de son
+  registre dans la pile à l'entrée.
+- **`&p[i].f`, `&p[i]`** : le `lea` de l'opérande mémoire, sans accès
+  (`lea rax, [rdi + rcx*8]`). **`&G`** : `lea r, [rip + G]` ; un tableau global est déjà
+  son adresse.
+- `&x` est de type `ptr<T>` (T, celui de x) : `var q: ptr<u32> = &p[0].value` sur un
+  `i64` est une erreur. Une conversion explicite (`u64(&x)`) reste possible.
+
 ### Énumérations et unions étiquetées
 
 ```
@@ -1396,6 +1424,7 @@ src/cpu_lang/
 - [ ] Coût du faux partage sur les stores (store buffer, fusion) : à modéliser et calibrer
 - [x] Allocation appel par appel ; arguments en copie parallèle ; résultat dans rax / xmm0
 - [x] Plusieurs résultats (`-> (u64, u64)` dans rax:rdx, xmm0:xmm1), reçus en copie parallèle
+- [x] Accès chaînés `p[i].next[j].x` (chargements dépendants visibles) et adresses `&x`, `&p[i].f`
 - [x] `enum` (match exhaustif) et unions étiquetées (disposition, variante lue vérifiée par bras)
 - [x] Temporaires choisis selon la vivacité (registre d'une variable morte, paramètres sortis de leur registre ABI)
 - [x] Appels imbriqués et divisions entières dans les expressions (calculés d'abord, dans l'ordre)

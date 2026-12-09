@@ -185,14 +185,40 @@ class Values:
         return f"({', '.join(str(x) for x in self.items)})"
 
 
-type Expr = Operand | BinOp | Index | Call | FnCall | Convert | AddrOf | FloatLit | StrLit | Masked | Values
+@dataclass(frozen=True)
+class Ref:
+    """`&x`, `&p[i]`, `&p[i].f`: an address. A variable whose address is taken lives in memory
+    (its slot in the frame); an element's address is the `lea` of its memory operand."""
+
+    target: Expr
+
+    def __str__(self) -> str:
+        return f"&{self.target}"
+
+
+@dataclass(frozen=True)
+class Chained:
+    """`p[i].next[j].x`: `inner` gives a pointer, loaded from memory, then indexed. Computed
+    before the statement into a variable (conditions.py): each link is a dependent load."""
+
+    inner: Expr
+    index: Expr
+    field: str | None = None
+
+    def __str__(self) -> str:
+        return f"{self.inner}[{self.index}]" + (f".{self.field}" if self.field else "")
+
+
+type Expr = (
+    Operand | BinOp | Index | Call | FnCall | Convert | AddrOf | FloatLit | StrLit | Masked | Values | Ref | Chained
+)
 
 
 @dataclass(frozen=True)
 class Assign:
     """`target = value` or `target op= value` (op is "" for a plain assignment)."""
 
-    target: Name | Mem | Index | Masked | Values
+    target: Name | Mem | Index | Masked | Values | Chained  # Chained: until conditions.py
     op: str
     value: Expr
     line: int

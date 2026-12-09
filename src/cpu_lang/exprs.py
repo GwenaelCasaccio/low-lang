@@ -82,6 +82,8 @@ def register_structs(structs: list[s.Struct]) -> list[tuple[int, str]]:
     STRUCT_ALIGN.clear()
     errors: list[tuple[int, str]] = []
     UNIONS.clear()
+    for st in structs:  # known first: ptr<Node> in Node itself, or in a struct declared before
+        ELEM_SIZE.setdefault(st.name, 8)
     for st in structs:
         if st.union:
             errors += _register_union(st)
@@ -293,11 +295,26 @@ def _names(e: s.Expr | s.Operand | None) -> Iterator[str]:
         case s.Masked(value, mask):
             yield mask
             yield from _names(value)
-        case s.Call(_, arg) | s.Convert(_, arg):
+        case s.Call(_, arg) | s.Convert(_, arg) | s.Ref(arg):
             yield from _names(arg)
         case s.FnCall(_, args) | s.Values(args):
             for a in args:
                 yield from _names(a)
+
+
+def address_taken(f: s.Function) -> set[str]:
+    """Variables named by `&x`: they live in memory, at a fixed slot of the frame."""
+    out: set[str] = set()
+    stack: list[object] = [f.body]
+    while stack:
+        node = stack.pop()
+        if isinstance(node, s.Ref) and isinstance(node.target, s.Name):
+            out.add(node.target.ident)
+        if isinstance(node, (tuple, list)):
+            stack.extend(node)
+        elif dataclasses.is_dataclass(node) and not isinstance(node, type):
+            stack.extend(getattr(node, fl.name) for fl in dataclasses.fields(node))
+    return out
 
 
 def cond_names(c: s.CondExpr) -> Iterator[str]:
@@ -373,6 +390,7 @@ class Allocation:
     spans: dict[str, tuple[int, int]] = dataclasses.field(default_factory=dict)
     positions: dict[int, int] = dataclasses.field(default_factory=dict)
     named: frozenset[str] = frozenset()
+    addressed: frozenset[str] = frozenset()  # variables whose address is taken (&x): in memory
 
     def entry_offset(self, name: str) -> int:
         """Displacement of a stack argument from rsp once the prologue (push, sub rsp) has run."""
@@ -548,6 +566,8 @@ def allocate(
     variables = {p.name for p in f.params} | {d.name for d in decls}
     reserved = named_registers(f, variables)
     out = Allocation({}, reserved, [])
+    addressed = address_taken(f)
+    out.addressed = frozenset(addressed)
     live = live_ranges(f, noreturn)
     out.named = frozenset(reserved)
     if live is not None:
@@ -599,7 +619,11 @@ def allocate(
             out.errors.append((p.line, f"'{p.name}': plus de registre vecteur d'argument System V (pile non gérée)"))
             continue
         canonical = reg_info(abi).canonical  # type: ignore[union-attr]
-        if (crosses_call(p.name) and canonical in crossed(p.name)) or (canonical in DIV_REGS and at_div(p.name)):
+        if (
+            (crosses_call(p.name) and canonical in crossed(p.name))
+            or (canonical in DIV_REGS and at_div(p.name))
+            or p.name in addressed
+        ):
             out.entry_moves[p.name] = abi  # a call or a div would overwrite it: copied elsewhere at the entry
             continue
         out.registers[p.name] = abi
@@ -622,7 +646,7 @@ def allocate(
         (p, t) for p in f.params if p.name in moved and (t := type_of(p.kind)) is not None
     ]
     auto += [(d, t) for d in decls if (t := type_of(d.kind)) is not None and d.pin is None]
-    in_memory: set[str] = set()
+    in_memory: set[str] = {n for n in addressed if n in variables}  # &x: x lives in its slot
     callee: dict[str, str] = {}  # variable -> callee-saved register
     chosen: dict[str, str] = {}  # variable -> caller-saved register
     weight = usage(f)
@@ -667,7 +691,7 @@ def allocate(
         return got, failed
 
     for cls in (RegClass.GPR, RegClass.VEC):
-        wanted = [d.name for d, t in auto if t.cls is cls]
+        wanted = [d.name for d, t in auto if t.cls is cls and d.name not in in_memory]
         if not wanted:
             continue
         caller = [c for c in sorted(_pool(Type("", cls, 64)), key=lambda c: c in clobbered) if c not in reserved]
@@ -1306,6 +1330,8 @@ class Lowerer:
                     raise self.fail(f"{v} hors de l'intervalle de {t.name} ({lo}..{hi})")
             case s.Index(base, index, field):
                 self.check_index(base, index, field)
+            case s.Ref(target):
+                self.check_ref(target)
             case s.Masked(s.Index(base, index, field), mask):
                 self.check_index(base, index, field)
                 self.check_mask(mask)
@@ -1359,8 +1385,9 @@ class Lowerer:
         finally:
             self.type = t
 
-    def element(self, base: str, field: str | None) -> tuple[str, int, int]:
-        """What base[i] (or base[i].field) designates: element type, stride, field offset."""
+    def element(self, base: str, field: str | None, *, whole: bool = False) -> tuple[str, int, int]:
+        """What base[i] (or base[i].field) designates: element type, stride, field offset.
+        `whole`: a struct element itself is allowed (&p[i], its address)."""
         bt = self.fn.var_type(base, self.line)
         if bt is None:
             raise _LoweringError
@@ -1369,6 +1396,8 @@ class Lowerer:
         stride = ELEM_SIZE[bt.pointee]
         if bt.pointee in STRUCTS:
             fields = STRUCTS[bt.pointee]
+            if field is None and whole:
+                return bt.pointee, stride, 0
             if field is None:
                 raise self.fail(f"'{base}[...]' est une struct {bt.pointee} : choisis un champ ({', '.join(fields)})")
             if field not in fields:
@@ -1422,6 +1451,8 @@ class Lowerer:
                 return type_of(kind) or TYPES["u64"]
             case s.FloatLit():
                 return TYPES["f64"]  # like C: 0.5 is a double
+            case s.Ref():
+                return type_of(f"ptr<{self.ref_elem(e)}>") or TYPES["ptr"]
             case s.Mem() if e in self.mem_types:
                 return self.mem_types[e]
             case s.BinOp(_, lhs, rhs) if isinstance(lhs, (s.Imm, s.FloatLit)) != isinstance(rhs, (s.Imm, s.FloatLit)):
@@ -1489,10 +1520,12 @@ class Lowerer:
             raise self.fail(f"'{e}': deux constantes")
         self.cmp_signed = signed
 
-    def index_mem(self, base: str, index: s.Expr, field: str | None = None, *, validate: bool = False) -> s.Mem:
+    def index_mem(
+        self, base: str, index: s.Expr, field: str | None = None, *, validate: bool = False, whole: bool = False
+    ) -> s.Mem:
         """`a[i + 8]` with a: ptr<f32> -> `[a + i*4 + 32]`; `p[i].y` with a 16-byte struct ->
         `lea t, [i*2]` then `[p + t*8 + 4]` (x86 scales stop at 8)."""
-        elem, stride, offset = self.element(base, field)
+        elem, stride, offset = self.element(base, field, whole=whole)
         size = ELEM_SIZE.get(elem, 8)  # a ptr<T> field: 8
         form = _affine(index)
         what = str(s.Index(base, index, field))
@@ -1795,6 +1828,8 @@ class Lowerer:
                 self.raw(
                     "lea", RegOp(sized(t.info.canonical, RegClass.GPR, 64)), MemOp("rip", None, 1, 0, None, symbol)
                 )
+            case s.Ref(target):
+                self.gen_ref(target, RegOp(sized(t.info.canonical, RegClass.GPR, 64)))
             case s.Convert(kind, arg):
                 self.convert_int(TYPES[kind], arg, t)
             case s.Imm(0):
@@ -1810,6 +1845,53 @@ class Lowerer:
                 self.int_hsum(e, t)
             case _:
                 raise self.fail(f"'{e}': pas d'abaissement pour un entier")
+
+    def ref_elem(self, e: s.Ref) -> str:
+        """Type of what &x points to."""
+        match e.target:
+            case s.Index(base, _, field):
+                return self.element(base, field, whole=True)[0]
+            case s.Name(ident) if ident in self.fn.arrays:
+                return (self.fn.var_type(ident, self.line) or TYPES["ptr"]).pointee or "u8"
+            case s.Name(ident):
+                t = self.fn.var_type(ident, self.line)
+                return t.name if t is not None else "u64"
+        return "u8"
+
+    def check_ref(self, target: s.Expr) -> None:
+        t = self.type
+        if t.cls is not RegClass.GPR or t.width != 64:
+            raise self.fail(f"'&{target}' est une adresse (64 bits), l'expression est {t.name}")
+        if not isinstance(target, (s.Name, s.Index)):
+            raise self.fail(f"'&{target}' : l'adresse d'une variable, de p[i] ou de p[i].champ")
+        if isinstance(target, s.Index):
+            self.index_mem(target.base, target.index, target.field, validate=True, whole=True)
+        elem = self.ref_elem(s.Ref(target))
+        if t.pointee is not None and t.pointee not in (elem, "u8"):
+            raise self.fail(f"types incompatibles : '&{target}' pointe sur {elem}, l'expression est {t.name}")
+
+    def gen_ref(self, target: s.Expr, t: RegOp) -> None:
+        """&p[i].f: the lea of its memory operand; &x: the lea of x's slot in the frame."""
+        match target:
+            case s.Index(base, index, field):
+                outer = self.type
+                self.type = TYPES["u64"]  # a full address: no narrow access size
+                try:
+                    mem = self.index_mem(base, index, field, whole=True)
+                finally:
+                    self.type = outer
+                self.raw("lea", t, self.operand(s.Mem(mem.terms)))
+            case s.Name(ident) if ident in self.fn.arrays:
+                self.raw("lea", t, MemOp("rsp", None, 1, self.fn.arrays[ident]))
+            case s.Name(ident) if ident in self.fn.spills:
+                slot = self.fn.spills[ident]
+                assert isinstance(slot, s.Mem)
+                note = f"'{ident}' vit en mémoire : son adresse est prise, chaque lecture est un chargement"
+                if note not in self.origin:
+                    self.origin = f"{self.origin}  [{note}]"
+                self.raw("lea", t, self.operand(s.Mem(slot.terms)))
+            case _:
+                raise self.fail(f"'&{target}' : pas d'adresse (registre nommé ?)")
 
     def int_simple(self, e: s.Expr) -> bool:
         if isinstance(e, s.Mem):
@@ -2394,7 +2476,8 @@ class Lowerer:
         return s.Assign(stmt.target, stmt.op, s.Imm(stmt.value.value * ELEM_SIZE[elem]), stmt.line)
 
     def store(self, stmt: s.Assign, value: s.Expr) -> None:
-        assert not isinstance(stmt.target, (s.Index, s.Masked, s.Values))  # replaced in assign(); Values: sema
+        # Index, Masked: replaced in assign(); Values: sema; Chained: conditions.py
+        assert not isinstance(stmt.target, (s.Index, s.Masked, s.Values, s.Chained))
         mem = self.operand(stmt.target)
         assert isinstance(mem, MemOp)
         if self.type.cls is RegClass.VEC:

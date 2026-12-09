@@ -141,8 +141,10 @@ MULOP: "*" | "/" | "%"
      | NAME "(" [expr ("," expr)*] ")" -> call    // hsum(v), max(a, b), f(a, n): a function of the program
      | PTR_CAST expr ")"            -> ptr_cast   // ptr<f32>(p): the same address, other elements
      | "(" expr ")"
+     | "&" atom                     -> ref        // &x, &p[i], &p[i].f: an address
 // a[i + 8]: element i + 8 of a typed pointer (name and "[" without space, else a memory operand)
-index: INDEX_OPEN expr "]" ["." NAME]   // p[i].x: a field of a struct element
+index: INDEX_OPEN expr "]" ["." NAME] link*  // p[i].x: a field of a struct element
+link: "[" expr "]" ["." NAME]                 // p[i].next[j].x: through a pointer field
 INDEX_OPEN.1: /[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z0-9_]+)*\[/
 PTR_CAST.2: /ptr<[A-Za-z0-9_]+>\(/  // one token: `n < 5` stays a comparison
 SHIFTOP.2: "<<" | ">>"  // before CMPOP: `k >> 7` is not `k > > 7`

@@ -148,6 +148,17 @@ def _with_globals(body: tuple[s.Stmt, ...], globals_: list[s.Global], f: s.Funct
     globals_ = [g for g in globals_ if g.name not in hidden]
     arrays = {g.name for g in globals_ if g.count is not None}
     body = _map_nodes(body, s.FnCall, lambda c: _addresses(c, arrays))
+    scalars = {g.name for g in globals_ if g.count is None and g.symbol}
+
+    def global_ref(r: s.Ref) -> s.Expr:
+        """&G of a global array: its pointer variable; of a global scalar: its address."""
+        if isinstance(r.target, s.Name) and r.target.ident in arrays:
+            return r.target
+        if isinstance(r.target, s.Name) and r.target.ident in scalars:
+            return s.AddrOf(r.target.ident)
+        return r
+
+    body = _map_nodes(body, s.Ref, global_ref)
     used = set(used_names(body))
     first = next((st.line for st in body if hasattr(st, "line")), 0)
     ptrs = tuple(
@@ -302,6 +313,10 @@ def _expr(e: s.Expr, env: Env, line: int) -> s.Expr:
         ):  # fmt: skip
             return s.Imm(_wrap64(_FOLD[e.op](lhs.value, rhs.value)))
         return s.BinOp(e.op, lhs, rhs)
+    if isinstance(e, s.Ref):
+        return s.Ref(_expr(e.target, env, line))
+    if isinstance(e, s.Chained):
+        return s.Chained(_expr(e.inner, env, line), _expr(e.index, env, line), e.field)
     if isinstance(e, (s.AddrOf, s.FloatLit)):
         return e
     assert not isinstance(e, s.StrLit)  # replaced by _literals
@@ -370,7 +385,7 @@ def _block(
                 new_target = _expr(target, env, line)
                 if isinstance(new_target, s.Imm):
                     raise ComptimeError(f"on ne peut pas affecter la constante comptime '{target}'", line)
-                assert isinstance(new_target, (s.Name, s.Mem, s.Index, s.Masked, s.Values))
+                assert isinstance(new_target, (s.Name, s.Mem, s.Index, s.Masked, s.Values, s.Chained))
                 out.append(s.Assign(new_target, op, _expr(value, env, line), line))
             case s.Label(name, line):
                 out.append(s.Label(_name(name, env, line), line))
