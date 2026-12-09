@@ -106,7 +106,9 @@ def _compatible(ours: IrInstr, v: Variant, *, strict_mem: bool) -> bool:
             case RegOp():
                 prefix = "r" if op.info.cls is RegClass.GPR else "v"
                 expected = "r8h" if op.name in {"ah", "bh", "ch", "dh"} else f"{prefix}{op.info.bits}"
-                if kind != expected:
+                # uops.info writes the element of a scalar operand (vucomiss xmm, xmm: v128, v32)
+                scalar_view = prefix == "v" and op.info.bits == 128 and kind in ("v32", "v64")
+                if kind != expected and not scalar_view:
                     return False
             case MemOp():
                 if ours.mnemonic == "lea":

@@ -1060,6 +1060,7 @@ def analyze(module: s.Module, *, avx512: bool = False) -> tuple[Program, list[Di
         ir.stack_args = dict(fn.alloc.stack_args)
         ir.stack = _frame(f, fn)
         ir.globals = {g.name: g for g in module.globals if g.symbol}
+        ir.globals |= {g.name: g for g in pool.values()}  # float literals: the interpreter compares with them
         return ir
 
     for f in order:

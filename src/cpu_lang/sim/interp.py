@@ -9,7 +9,8 @@ parameter values:
 Values loaded from memory are known when the buffer contents are described
 (`@data(a = uniform(0, 255))`), unknown otherwise. Unknown values propagate;
 the interpreter only gives up when an address, or a branch without a declared
-profile (`@branch(...)`), depends on one. Vector values are not computed.
+profile (`@branch(...)`), depends on one. Floats and vectors are followed by sim/vector.py
+(vucomiss, vcmpps + vmovmskps decide branches when the values are known).
 """
 
 from __future__ import annotations
@@ -23,6 +24,7 @@ from cpu_lang.exprs import ELEM_SIZE, global_alignment
 from cpu_lang.ir import ImmOp, IrFunction, IrInstr, IrLoop, LabelOp, MemOp, Program, RegOp
 from cpu_lang.registers import RegClass, reg_info
 from cpu_lang.sim.code import CodeError, loop_code
+from cpu_lang.sim.vector import VectorUnit, f32, fcmp_condition
 from cpu_lang.syntax import BranchProfile, Distribution
 
 MASK = (1 << 64) - 1
@@ -82,15 +84,34 @@ class Buffer:
     table: tuple[int | float, ...] | None = None  # a global: its initial values (elements of `elem` bytes)
     elem: int = 8
 
+    def contains(self, address: int) -> bool:
+        end = self.base + (self.elem * len(self.table) if self.table is not None else BUFFER_STRIDE)
+        return self.base <= address < end
+
+    def float_value(self, address: int, size: int) -> float | None:
+        """An element read as a float (vmovss, vmovups...): a global's value, or the described
+        contents (uniform(0, 255) gives the floats 0.0 .. 255.0)."""
+        if self.table is not None:
+            k = (address - self.base) // self.elem
+            if size != self.elem or not 0 <= k < len(self.table):
+                return None
+            v = float(self.table[k])
+            return f32(v) if size == 4 else v
+        raw = self._raw((address - self.base) // max(size, 1))
+        return None if raw is None else (f32(float(raw)) if size == 4 else float(raw))
+
     def value(self, address: int, size: int) -> int | None:
         if self.table is not None:
             k = (address - self.base) // self.elem
             if size != self.elem or not 0 <= k < len(self.table) or isinstance(self.table[k], float):
                 return None
             return int(self.table[k]) & ((1 << (8 * size)) - 1)
+        v = self._raw((address - self.base) // max(size, 1))
+        return None if v is None else v & ((1 << (8 * size)) - 1)
+
+    def _raw(self, k: int) -> int | None:
         if self.contents is None:
             return None
-        k = (address - self.base) // max(size, 1)
         kind, args = self.contents.kind, self.contents.args
         if kind == "uniform":
             lo, hi = args
@@ -102,18 +123,20 @@ class Buffer:
             v = args[0]
         else:  # ramp
             v = args[0] + args[1] * k
-        return v & ((1 << (8 * size)) - 1)
+        return v
 
 
 class _Machine:
     def __init__(self, buffers: list[Buffer]) -> None:
         self.regs: dict[str, int] = {}
         self.unknown: set[str] = set()
-        self.flags: tuple[str, int, int] | None = ("res", 1, 0)  # None: depends on an unknown value
+        # None: depends on an unknown value; ("fcmp", a, b): after vucomiss, a and b floats
+        self.flags: tuple[str, int, int] | tuple[str, float, float] | None = ("res", 1, 0)
         self.buffers = buffers
         self.stack: dict[int, int | None] = {}  # values pushed (return addresses: None)
         self.regs["rsp"] = STACK_TOP
         self.symbols = {b.name: b.base for b in buffers if b.table is not None}  # globals
+        self.vec = VectorUnit(self)  # float and vector values
 
     # --- values -----------------------------------------------------------
     def known(self, op: RegOp | ImmOp | MemOp | LabelOp) -> bool:
@@ -189,6 +212,9 @@ class _Machine:
         if cc not in _CONDITIONS:
             raise InterpError(f"condition '{cc}' non supportée par l'interpréteur")
         kind, a, b = self.flags
+        if kind == "fcmp":  # vucomiss: CF, ZF, PF from a float comparison (NaN: unordered)
+            return fcmp_condition(cc, a, b)
+        assert isinstance(a, int) and isinstance(b, int)
         if kind == "res":  # flags of an arithmetic result: compare it with 0
             b = 0
         ua, ub = a & MASK, b & MASK
@@ -199,6 +225,9 @@ class _Machine:
         m, ops = instr.mnemonic, instr.operands
         sem = isa.semantics(m)
         if m in isa.JCC or m in {"ret", "nop", "vzeroupper", "jmp", "call"}:
+            return
+        if VectorUnit.handles(instr):
+            self.vec.execute(instr)
             return
         if m == "push":
             self.push(self.read(ops[0]) if self.known(ops[0]) else None)
@@ -220,8 +249,8 @@ class _Machine:
             return
         if not isinstance(dest, RegOp) or dest.info.cls is not RegClass.GPR:
             if sem.writes_flags:
-                self.flags = None  # vucomiss: the flags of a float comparison are not followed
-            return  # vector results and stores do not feed addresses
+                self.flags = None
+            return  # an integer store: not followed (except on the stack)
         regs = [o for o in ops if isinstance(o, RegOp)]
         if sem.zero_idiom and len(regs) == len(ops) == 2 and regs[0].info.canonical == regs[1].info.canonical:
             self.write(dest, 0)
@@ -361,6 +390,8 @@ class _Machine:
             "shl": lambda: cur << (src & 63), "shr": lambda: cur >> (src & 63),
             "sar": lambda: _signed(cur) >> (src & 63), "inc": lambda: cur + 1, "dec": lambda: cur - 1,
             "neg": lambda: -cur, "not": lambda: ~cur,
+            "tzcnt": lambda: (src & -src).bit_length() - 1 if src else 64,
+            "lzcnt": lambda: 64 - src.bit_length(), "popcnt": src.bit_count,
         }  # fmt: skip
         f = table.get(m)
         return None if f is None else f() & MASK
@@ -439,7 +470,11 @@ def _start(fn: IrFunction, loop: IrLoop, data: dict[str, int]) -> _Machine:
     loop: after the main loop, with the index it left)."""
     regs, buffers = setup(fn, data)
     machine = _Machine(buffers)
-    machine.regs.update(regs)
+    for reg, value in regs.items():
+        if reg.startswith("zmm"):  # a float parameter, @data(x = 100): 100.0 in its first lane
+            machine.vec.regs[reg] = (float(value),)
+        else:
+            machine.regs[reg] = value
     for name, offset in fn.stack_args.items():  # System V: 7th integer argument and beyond
         machine.stack[STACK_TOP + offset] = data[name] & MASK if name in data else None
     instrs, labels = fn.code()
@@ -462,8 +497,10 @@ def _start(fn: IrFunction, loop: IrLoop, data: dict[str, int]) -> _Machine:
                 raise InterpError("la fonction sort avant d'entrer dans la boucle simulée")
             pc = labels[label.label] if taken else pc + 1
             continue
-        if m in ("call", "ret"):
-            raise InterpError(f"avant la boucle: « {instr.source} » (appel ou retour) n'est pas suivi")
+        if m == "ret":
+            raise InterpError("avec ces données (@data), la fonction se termine sans entrer dans cette boucle")
+        if m == "call":
+            raise InterpError(f"avant la boucle: « {instr.source} » (appel) n'est pas suivi")
         machine.execute(instr)
         pc += 1
     raise InterpError(f"plus de {MAX_PROLOGUE} instructions avant d'entrer dans la boucle simulée")
@@ -694,9 +731,9 @@ def affine_plan(fn: IrFunction, loop: IrLoop, data: dict[str, int], max_iteratio
         snaps.append(dict(machine.regs))
         for instr in instrs[:-1]:
             machine.execute(instr)
-        if machine.flags is None or machine.unknown:
+        if machine.flags is None or machine.flags[0] == "fcmp" or machine.unknown:
             return None
-        flags.append(machine.flags)
+        flags.append(machine.flags)  # type: ignore[arg-type]
     snaps.append(dict(machine.regs))
     regs = set().union(*snaps)
     steps = {r: snaps[1].get(r, 0) - snaps[0].get(r, 0) for r in regs}

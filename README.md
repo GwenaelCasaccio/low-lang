@@ -546,6 +546,16 @@ fn count(a: rdi, n: rsi) {
 - **Exécution** : l'interpréteur suit le vrai flot de contrôle. Il lit les valeurs des tableaux
   décrits dans `@data`. Pour un branchement profilé, il tire l'issue (tirage déterministe).
   Si une issue dépend d'une valeur inconnue sans profil, la simulation est refusée.
+- **Flottants et vecteurs** (`sim/vector.py`) : un registre vectoriel y est une liste de voies
+  (flottant, entier ou inconnu). Sont suivis : chargements (contenus `@data`, globales et
+  constantes `.rodata`, flottants spillés sur la pile), diffusions, `+ - * /`, min, max, racine,
+  FMA (132 / 213 / 231), conversions, comparaisons (`vcmpps` et ses 16 prédicats, `vpcmpeqd`,
+  `vpcmpgtd`), `vmovmskps` et `vucomiss` (CF, ZF, PF ; NaN : non ordonné). Un résultat f32 est
+  arrondi en simple précision. Un paramètre flottant prend sa valeur de `@data(x = 100)`.
+  `uniform(0, 99)` donne pour un `ptr<f32>` les flottants 0.0 à 99.0. Exemple :
+  `if (a[i] > 49.5)` coûte 14 c/itér. sur `uniform(0, 99)` (0,5 mauvaise prédiction par
+  itération) et 2 c/itér. sur `ramp(0, 1)` (trié : le prédicteur ne se trompe qu'une fois).
+  Une recherche `@vectorize while` s'arrête dans la simulation au bon vecteur.
 - **Prédicteur** (`--predictor`) : `tage` (défaut), `gshare`, `bimodal` ou `perfect`. Les vrais
   prédicteurs ne sont pas documentés ; Golden Cove et Gracemont utilisent des designs de la
   famille TAGE. Le modèle `tage` a une table bimodale de base et 4 tables étiquetées, indexées
@@ -954,7 +964,8 @@ que son test) :
   Elles comparaient auparavant par un `cmp xmm` que l'assembleur refusait. Un NaN rend `==`
   vrai : corrigé. `<` et `<=` sont testés à l'envers (`b > a` : `ja` / `jae`, faux sur NaN),
   `==` vérifie aussi PF (`jp`), comme en C : sur NaN, tout est faux sauf `!=`. L'interpréteur
-  du simulateur ne suit pas les flottants : une branche sur un flottant suit son `@branch`.
+  du simulateur suit les flottants (voir *Branchements*) : une branche sur un flottant décrit
+  par `@data` se décide sur sa valeur, sinon sur son `@branch`.
 - `assert` prend une expression : `assert(sum_u64(T, 4) == 10)`, `assert(F[1] > 2.0)`,
   `assert(ok)` ; un côté calculé passe par une variable du type de l'autre côté.
 
@@ -1304,7 +1315,7 @@ src/cpu_lang/
 - [x] Une entrée manuelle qui occupe son port plusieurs cycles (`busy`, le diviseur) passe avant
   la mesure uops.info : les tables complètes (conversions, divisions mesurées) sont réimportées
 - [x] Comparaisons flottantes conformes à C sur NaN ; `assert` sur une expression (`assert(f(x) == 3)`)
-- [ ] Suivre les valeurs flottantes dans l'interpréteur (une branche sur un flottant suit son @branch)
+- [x] Suivre les valeurs flottantes et vectorielles dans l'interpréteur (vucomiss, vcmpps + vmovmskps)
 - [x] Conversion entre types de pointeurs (`ptr<f32>(p)`), allocations typées alignées (`alloc_f32`)
 - [x] Écrire une expression dans un élément flottant (`a[i] = f32(i) * x`, `d[i] = 0.5`)
 - [x] `alloc_*` ne rend jamais NULL (abort avec message), taille contrôlée
