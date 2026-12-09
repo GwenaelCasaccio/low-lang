@@ -10,7 +10,7 @@ from rich.panel import Panel
 from rich.table import Table
 from rich.text import Text
 
-from cpu_lang.bench import BenchResult
+from cpu_lang.bench import BenchResult, WholeResult
 from cpu_lang.ir import Diagnostic, Level, Program
 from cpu_lang.mca import McaResult
 
@@ -439,6 +439,51 @@ def print_bench(console: Console, results: list[BenchResult]) -> None:
     for r in results:
         for msg in bench_findings(r):
             console.print(Text.assemble(("→ ", "bold yellow"), (f"{r.function}: ", "bold"), msg))
+
+
+def print_whole(console: Console, results: list[WholeResult]) -> None:
+    """Whole calls timed by the TSC, against the simulated main loop."""
+    if not results:
+        return
+    t = Table(box=box.SIMPLE_HEAD, padding=(0, 1), title="simulé vs mesuré (cycles / itération)", title_style="bold")
+    for col, just in [
+        ("fonction", "left"),
+        ("cœur", "left"),
+        ("simulé", "right"),
+        ("mesuré", "right"),
+        ("écart", "right"),
+        ("itérations", "right"),
+        ("simulées", "right"),
+        ("horloge", "right"),
+        ("appel", "right"),
+    ]:
+        t.add_column(col, justify=just)  # type: ignore[arg-type]
+    for r in results:
+        err = r.error
+        style = "green" if abs(err) <= 0.10 else ("yellow" if abs(err) <= 0.25 else "bold red")
+        t.add_row(
+            Text(r.function, style="bold"),
+            f"{r.report.uarch.name} (CPU {r.cpu})",
+            f"{r.report.cycles_per_iter:.2f}",
+            Text(f"{r.cycles_per_iter:.2f}", style="bold cyan"),
+            Text(f"{err:+.0%}", style=style),
+            f"{r.iterations}" + (f" (+{r.others})" if r.others else ""),
+            f"{r.simulated}",
+            f"{r.ghz:.2f} GHz",
+            f"{r.cycles_per_call:,.0f} c".replace(",", " "),
+        )
+    console.print(t)
+    console.print(
+        Text(
+            "Mesure : l'appel entier avec les valeurs de @data, chronométré par le TSC (sans droits), converti en "
+            "cycles cœur par une chaîne de add dépendants (1 cycle chacun) mesurée avant et après ; état initial "
+            "restauré avant chaque appel ; par essai l'appel le plus rapide, puis la médiane des essais. "
+            "Itérations : la boucle principale, comptée par l'interpréteur sur les mêmes données "
+            "(+ celles des autres boucles, comprises dans l'appel). "
+            "Simulées : la fenêtre de l'estimation (les prédicteurs apprennent : trop courte, elle surestime).",
+            style="dim italic",
+        )
+    )
 
 
 def bench_findings(r: BenchResult) -> list[str]:

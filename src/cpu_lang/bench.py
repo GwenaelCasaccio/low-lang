@@ -226,3 +226,209 @@ def measure(
     if runs[1].instructions <= runs[0].instructions:
         raise BenchError("le nombre d'instructions ne croît pas avec la taille: paramètre de taille mal identifié ?")
     return BenchResult(fn.name, report, sizes, runs, n_instrs, cpu, per_count)
+
+
+# --- a whole function with its @data, timed by the TSC (no PMU access needed) ---------------
+
+
+@dataclass(frozen=True)
+class WholeResult:
+    """A whole call measured on the machine, with the values of its @data, against the simulated loop.
+
+    The call includes everything (prologue, other loops): `others` says how many iterations the
+    other loops of the function make, to judge what the division by `iterations` attributes."""
+
+    function: str
+    report: LoopReport
+    iterations: int  # of the loop, from the simulator's interpreter, on the same data
+    others: int  # iterations of the other top-level loops of the function
+    cycles_per_call: float
+    ghz: float
+    cpu: int
+    simulated: int  # iterations the simulator ran for its estimate
+
+    @property
+    def cycles_per_iter(self) -> float:
+        return self.cycles_per_call / self.iterations
+
+    @property
+    def error(self) -> float:
+        """Relative error of the simulator against the measurement."""
+        return (self.report.cycles_per_iter - self.cycles_per_iter) / self.cycles_per_iter
+
+
+DEFAULT_SIMULATED = 10_000
+MAX_INTERPRETED = 50_000_000  # loop iterations the interpreter counts (Python: about 20 000 per second)
+
+
+def pmu_available() -> bool:
+    try:
+        check_permissions()
+    except BenchError:
+        return False
+    return True
+
+
+def _top_loops(fn: IrFunction) -> list[IrLoop]:
+    return [n for n in fn.body if isinstance(n, IrLoop)]
+
+
+def _iterations(program: Program, fn: IrFunction, loop: IrLoop) -> int:
+    from cpu_lang.sim.interp import InterpError, execute  # noqa: PLC0415
+
+    try:
+        run = execute(fn, loop, dict(fn.data), MAX_INTERPRETED, accesses=False, program=program)
+    except InterpError as e:
+        raise BenchError(f"{fn.name}: l'interpréteur ne peut pas compter les itérations ({e})") from e
+    if run.truncated:
+        raise BenchError(
+            f"{fn.name}: plus de {MAX_INTERPRETED} itérations, trop long à compter : réduis la taille dans @data"
+        )
+    return run.iterations
+
+
+def _harness_args(fn: IrFunction) -> tuple[list[int], list[int], list[tuple[str, bytes, int]]]:
+    """Per System V position: kind (0 value, 1 global, 2 buffer) and value; the buffers (name,
+    contents, page offset). As `interp.setup` places them for the simulation."""
+    import struct  # noqa: PLC0415
+
+    from cpu_lang.sim import interp  # noqa: PLC0415
+
+    if fn.stack_args:
+        raise BenchError(f"{fn.name}: plus de 6 paramètres entiers (passés sur la pile), non géré")
+    _, sim_buffers = interp.setup(fn, dict(fn.data))
+    by_name = {b.name: b for b in sim_buffers}
+    order = [g.name for g in fn.globals.values()]
+    kinds, values = [0] * 6, [0] * 6
+    buffers: list[tuple[str, bytes, int]] = []
+    for name, reg in fn.params.items():
+        info = reg_info(reg)
+        if info is None or info.canonical not in SYSV_INT_ARGS:
+            raise BenchError(f"{fn.name}: le paramètre '{name}' ({reg}) n'est pas un entier ou un pointeur")
+        pos = SYSV_INT_ARGS.index(info.canonical)
+        dist = fn.contents.get(name)
+        if name in fn.data:
+            values[pos] = fn.data[name] & (1 << 64) - 1
+        elif dist is not None and dist.symbol is not None:
+            kinds[pos], values[pos] = 1, order.index(dist.symbol)
+        elif name in by_name:
+            b = by_name[name]
+            elem = fn.elems.get(name, 8)
+            pointee = fn.pointees.get(name, "u64")
+            out = bytearray()
+            for k in range(b.length):
+                address = b.base + k * elem
+                if pointee in ("f32", "f64"):
+                    v = b.float_value(address, elem)
+                    out += struct.pack("<f" if elem == 4 else "<d", 0.0 if v is None else v)
+                else:
+                    raw = b.value(address, elem)
+                    out += (raw or 0).to_bytes(elem, "little")
+            kinds[pos], values[pos] = 2, len(buffers)
+            buffers.append((name, bytes(out), fn.data.get(f"{name}.offset", 0) % 4096))
+    return kinds, values, buffers
+
+
+def _globals_asm(fn: IrFunction) -> str:
+    """cpulang_bench_globals(table): (address, bytes) of each global, local symbols of kernel.s."""
+    from cpu_lang.exprs import ELEM_SIZE  # noqa: PLC0415
+
+    lines = ["", "    .text", "    .globl cpulang_bench_globals", "cpulang_bench_globals:"]
+    for k, g in enumerate(fn.globals.values()):
+        size = len(g.text.encode()) + 1 if g.text is not None else ELEM_SIZE[g.kind] * (g.count or 1)
+        lines += [
+            f"    lea rax, [rip + {g.name}]",
+            f"    mov [rdi + {16 * k}], rax",
+            f"    mov qword ptr [rdi + {16 * k + 8}], {size}",
+        ]
+    lines += ["    ret", "    .globl cpulang_bench_empty", "cpulang_bench_empty:", "    ret", ""]
+    return "\n".join(lines)
+
+
+def _without_main(asm: str) -> str:
+    """The program's own `main`, renamed: the harness has its main (a program like regvm.cl is
+    measured through one of its functions)."""
+    import re  # noqa: PLC0415
+
+    return re.sub(r"(?m)(?<![\w.])main(?=\b(?![.\w]))", "cpulang_program_main", asm)
+
+
+def build_whole(program: Program, fn: IrFunction, workdir: Path) -> tuple[Path, Path]:
+    kinds, values, buffers = _harness_args(fn)
+    cc = shutil.which("cc") or shutil.which("gcc") or shutil.which("clang")
+    if cc is None:
+        raise BenchError("aucun compilateur C trouvé (cc, gcc, clang)")
+    restore = [0 if g.const else 1 for g in fn.globals.values()]
+    harness = (
+        files("cpu_lang")
+        .joinpath("harness_tsc.c")
+        .read_text()
+        .replace("@FN@", fn.name)
+        .replace("@NBUF@", str(len(buffers)))
+        .replace("@NGLOBAL@", str(len(restore)))
+        .replace("@ARG_KIND@", ", ".join(map(str, kinds)))
+        .replace("@ARG_VALUE@", ", ".join(f"{v}ULL" for v in values))
+        .replace("@BUF_BYTES@", ", ".join(str(len(b)) for _, b, _ in buffers) or "0")
+        .replace("@BUF_OFFSET@", ", ".join(str(o) for _, _, o in buffers) or "0")
+        .replace("@RESTORE@", ", ".join(map(str, restore)) or "0")
+    )
+    (workdir / "harness.c").write_text(harness)
+    (workdir / "kernel.s").write_text(_without_main(codegen.generate(program)) + _globals_asm(fn))
+    data = workdir / "data.bin"
+    data.write_bytes(b"".join(b for _, b, _ in buffers))
+    exe = workdir / "bench"
+    res = subprocess.run(
+        [cc, "-O2", "-o", str(exe), str(workdir / "harness.c"), str(workdir / "kernel.s")],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if res.returncode != 0:
+        raise BenchError(f"compilation du harnais échouée:\n{res.stderr}")
+    return exe, data
+
+
+def measure_whole(
+    program: Program,
+    fn: IrFunction,
+    ua: Uarch,
+    *,
+    reps: int = 20,
+    trials: int = 10,
+    cpu: int | None = None,
+    simulate: int | None = None,
+    predictor_kind: str | None = None,
+) -> WholeResult:
+    """Time whole calls of fn with its @data (TSC, core clock measured alongside), on a core of
+    `ua`'s type, and compare with the simulation of its main loop: the top-level loop with the
+    most iterations, counted by the interpreter on the same data."""
+    if fn.name == "main":
+        raise BenchError("main : mesure une fonction qu'il appelle (le harnais a son propre main)")
+    loops = _top_loops(fn)
+    if not loops:
+        raise BenchError(f"{fn.name}: pas de boucle à comparer")
+    counts = [_iterations(program, fn, lp) for lp in loops]
+    main = max(range(len(loops)), key=lambda k: counts[k])
+    if counts[main] == 0:
+        raise BenchError(f"{fn.name}: avec ces données (@data), aucune boucle ne s'exécute")
+    _, cpus = performance_cores(ua.pmu_device)
+    if cpu is None:
+        cpu = cpus[min(2, len(cpus) - 1)]  # avoid the first CPU, which handles more interrupts
+    elif cpu not in cpus:
+        raise BenchError(f"le CPU {cpu} n'est pas un cœur {ua.name} (disponibles: {cpus})")
+    # the predictors learn: a window of a few hundred iterations overstates the mispredictions of
+    # a long run (regvm, Collatz: 5.8 cycles simulated on 200 iterations, 4.0 on 10 000, 4.2 measured)
+    simulate = simulate or min(counts[main], DEFAULT_SIMULATED)
+    options = {} if predictor_kind is None else {"predictor_kind": predictor_kind}
+    report = analyze_loop(fn, loops[main], ua, simulate, program=program, **options)  # type: ignore[arg-type]
+    with tempfile.TemporaryDirectory(prefix="cpu-lang-bench-") as tmp:
+        exe, data = build_whole(program, fn, Path(tmp))
+        cmd = [str(exe), str(data), str(reps), str(trials)]
+        if (taskset := shutil.which("taskset")) is not None:
+            cmd = [taskset, "-c", str(cpu), *cmd]
+        res = subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=1800)
+    if res.returncode != 0:
+        raise BenchError(f"exécution échouée ({res.returncode}): {res.stderr.strip()}")
+    cycles, ghz, _, _ = (float(x) for x in res.stdout.split())
+    others = sum(counts) - counts[main]
+    return WholeResult(fn.name, report, counts[main], others, cycles, ghz, cpu, simulate)

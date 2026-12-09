@@ -58,7 +58,7 @@ uv run cpu-lang sim   examples/stream.cl --data n=1000000   # simulation des cac
 uv run cpu-lang sim   examples/stream.cl --no-prefetch --cold  # sans prefetcher, cache froid
 uv run cpu-lang tui   examples/branch.cl       # vue interactive (Textual)
 uv run cpu-lang explore examples/expr.cl -f dot --set U=1,2,4,8 --per "8*U"  # compare des planifications
-uv run cpu-lang bench examples/dot.cl          # mesure sur le CPU réel (compteurs PMU)
+uv run cpu-lang bench examples/dot.cl          # mesure sur le CPU réel (compteurs PMU, ou TSC sans droits)
 uv run cpu-lang uarch info vfmadd231ps         # coûts mesurés d'une instruction, toutes formes
 uv run cpu-lang uarch import-uops              # régénère les données depuis uops.info
 ```
@@ -1009,18 +1009,24 @@ print r1' | ./regvm                  # 42 ; une erreur : « ligne 2 : instructio
   `shl r1, r2, r3` sont un seul `shlx` (le nombre de bits lu dans `c` ou dans un registre
   de la machine).
 
-Mesuré et simulé (Golden Cove) :
+Mesuré (`cpu-lang bench examples/regvm.cl -f run --uarch all`) et simulé, `COLLATZ`
+(départs sous 1000 : 442 696 instructions de la machine) :
 
-| | cycles / instruction de la machine |
-|---|---|
-| `SUM` simulé (somme 1..1000, 3 opcodes en cycle) | 3,7 : le front-end (18 à 20 uops par instruction) |
-| `COLLATZ` simulé, prédicteur `tage` | 6,1 : 0,19 mauvaise prédiction par instruction |
-| `COLLATZ` simulé, `--predictor gshare` | 14,0 : 0,56 mauvaise prédiction |
-| `collatz.s` sur la machine (79,6 M instructions) | 0,40 s, ≈ 5 ns par instruction |
+| | Golden Cove | Gracemont |
+|---|---|---|
+| mesuré (TSC, cycles cœur) | **4,2** c / instruction (4,1 GHz) | **4,9** (3,4 GHz) |
+| simulé sur 10 000 itérations | 4,0 (−6 %) | 4,7 (−4 %) |
+| simulé sur 200 itérations (défaut de `sim`) | 5,8 (+37 %) : 0,18 mauvaise prédiction / instr. | |
+| `--predictor gshare`, 200 itérations | 14,0 : 0,56 mauvaise prédiction | |
 
-La suite des opcodes de Collatz dépend de la parité de chaque valeur : c'est le
-dispatch, et non le calcul, qui coûte. Les deux bytecodes simulés sont des constantes du
-fichier ; un test vérifie qu'ils sont bien ceux que produit l'assembleur.
+La suite des opcodes de Collatz dépend de la parité de chaque valeur, mais le prédicteur
+(ITTAGE, simulé par `tage`) finit par l'apprendre : sur 10 000 itérations, il ne reste
+que 0,04 mauvaise prédiction par instruction, et le front-end (environ 18 uops par
+instruction) devient la limite. Une fenêtre de 200 itérations ne montre que l'apprentissage.
+Le binaire complet (`collatz.s`, 100 000 départs, 79,6 M instructions) prend 0,08 s
+épinglé sur un P-core : 1 ns par instruction, cohérent avec la mesure. Les deux bytecodes
+simulés sont des constantes du fichier ; un test vérifie qu'ils sont bien ceux que produit
+l'assembleur.
 
 ### Énumérations et unions étiquetées
 
@@ -1596,6 +1602,33 @@ La différence entre les deux annule le coût de l'appel, et le nombre exact
 d'itérations se déduit des instructions retirées. Le banc vérifie aussi les
 hypothèses du simulateur (miss L1D, mauvaises prédictions).
 
+**`bench --method tsc`** : sans droit particulier (`perf_event_paranoid` à 4, la valeur
+d'Ubuntu et Debian, interdit les compteurs ; `--method auto`, le défaut, y passe seul) et
+pour toute fonction qui a des `@data`, pas seulement un noyau à taille variable :
+
+```sh
+cpu-lang bench examples/regvm.cl -f run --uarch all   # un P-core et un E-core
+```
+
+- **l'appel entier**, avec les valeurs de la simulation : `@data(code = COLLATZ)` passe
+  l'adresse de la globale, `a = uniform(0, 255)` un tampon au même contenu octet pour octet,
+  au même décalage dans sa page. Globales et tampons reprennent leur état initial avant
+  chaque appel (hors chronométrage).
+- **des cycles cœur, pas du temps** : le TSC compte à fréquence fixe ; chaque essai mesure
+  l'horloge du cœur par une chaîne de `add rax, rdx` dépendants (1 cycle chacun, avant et
+  après les appels). Pas `add rax, 1` : Golden Cove l'élimine au renommage (environ 5 par
+  cycle mesurés), la chaîne mentirait. Par essai l'appel le plus rapide, puis la **médiane**
+  des essais : la fréquence varie de quelques % d'une fenêtre à l'autre, et le minimum
+  retenait l'essai où le rapport sortait bas (2,8 cycles pour une chaîne de `imul` à 3).
+- **par itération** : l'interpréteur du simulateur compte les itérations de la boucle
+  principale sur les mêmes données ; le tableau dit aussi celles des autres boucles,
+  comprises dans l'appel.
+- **la fenêtre simulée** : autant d'itérations que l'appel, au plus 10 000 (`--simulate`).
+  Les prédicteurs apprennent : sur la VM `regvm`, 200 itérations donnent 5,8 cycles,
+  10 000 donnent 4,0, pour 4,2 mesurés.
+- **vérifié** : une chaîne de `imul` dépendants mesure 2,97 cycles par itération sur
+  Golden Cove (latence 3) et 4,99 sur Gracemont (latence 5), simulés 3,00 et 5,00.
+
 **`calibrate`** : des paramètres du modèle déduits de mesures. Chaque sonde est un petit noyau
 dont le coût dépend surtout d'un paramètre. Elle est mesurée par `bench`, puis simulée avec
 plusieurs valeurs du paramètre ; la valeur dont la simulation reproduit la mesure est
@@ -1734,6 +1767,7 @@ src/cpu_lang/
 - [x] `std.array` : tableau qui grandit, indices vérifiés ; appels terminaux sans registre à garder
 - [x] `std.map` : table de hachage (adressage ouvert, suppression par recul)
 - [x] `std.pool` : libération individuelle par liste libre, au-dessus de l'arène
+- [x] `bench --method tsc` : appel entier avec ses `@data`, sans droits PMU, P-core et E-core
 - [x] CI (lint, mypy, tests avec exécutables, fuzz, démo) ; release sur tag `v*` (wheel, sdist)
 - [x] Décalages par une variable (`shlx`, `shrx`, `sarx`), nombre de bits modulo 64
 - [x] Exemple : machine à registres complète (assembleur texte, bytecode 64 bits, dispatch threadé)

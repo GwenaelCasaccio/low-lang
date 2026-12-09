@@ -1203,6 +1203,9 @@ def analyze(module: s.Module, *, avx512: bool = False) -> tuple[Program, list[Di
             for p in f.params
             if (t := exprs.type_of(p.kind)) is not None and t.pointee is not None
         }
+        ir.pointees = {
+            p.name: t.pointee for p in f.params if (t := exprs.type_of(p.kind)) is not None and t.pointee is not None
+        }
         ir.module = f.module
         places = exprs.arg_locations(f.params)
         for p in f.params:

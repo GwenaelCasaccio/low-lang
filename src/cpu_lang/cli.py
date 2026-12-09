@@ -16,7 +16,7 @@ from cpu_lang import bench as bench_mod
 from cpu_lang import calibrate as calibrate_mod
 from cpu_lang import codegen, mca, parser, report, sema
 from cpu_lang.ir import Level, Program
-from cpu_lang.report import print_bench, print_diagnostics, print_loop
+from cpu_lang.report import print_bench, print_diagnostics, print_loop, print_whole
 from cpu_lang.sim import analyze_loop
 from cpu_lang.sim import predictor as predictors
 from cpu_lang.sim.frontend import Source
@@ -282,29 +282,79 @@ def bench(  # noqa: PLR0917 - typer maps parameters to CLI options
     file: FileArg,
     uarch: UarchOpt = None,
     function: Annotated[str | None, typer.Option("--function", "-f", help="ne mesurer que cette fonction")] = None,
-    sizes: Annotated[str, typer.Option(help="deux valeurs du paramètre de taille, ex. 1024,4096")] = "1024,4096",
-    reps: Annotated[int, typer.Option(min=1, help="appels par mesure")] = 200,
-    trials: Annotated[int, typer.Option(min=1, help="mesures (on garde la meilleure)")] = 30,
-    cpu: Annotated[int | None, typer.Option(help="CPU (P-core) sur lequel épingler")] = None,
+    method: Annotated[
+        str,
+        typer.Option(
+            help="pmu : compteurs matériels, noyau à taille variable ; tsc : la fonction entière avec ses @data, "
+            "sans droits ; auto : pmu si permis et applicable, sinon tsc"
+        ),
+    ] = "auto",
+    sizes: Annotated[str, typer.Option(help="pmu : deux valeurs du paramètre de taille, ex. 1024,4096")] = "1024,4096",
+    reps: Annotated[int | None, typer.Option(min=1, help="appels par mesure (pmu 200, tsc 20)")] = None,
+    trials: Annotated[int | None, typer.Option(min=1, help="mesures, on garde la meilleure (pmu 30, tsc 10)")] = None,
+    cpu: Annotated[int | None, typer.Option(help="CPU sur lequel épingler (du type de cœur choisi)")] = None,
+    simulate: Annotated[
+        int | None,
+        typer.Option(min=1, help="tsc : itérations simulées (défaut : celles de l'appel, au plus 10 000)"),
+    ] = None,
 ) -> None:
-    """Mesure les boucles sur le CPU réel (PMU) et compare avec le simulateur."""
-    program, ua = _load(file, uarch)
+    """Mesure sur le CPU réel et compare avec le simulateur.
+
+    `--uarch all` : sur un cœur de chaque type (P-core Golden Cove, E-core Gracemont)."""
+    if method not in ("auto", "pmu", "tsc"):
+        err.print(f"[bold red]erreur:[/] --method attend auto, pmu ou tsc (reçu '{method}')")
+        raise typer.Exit(2)
+    every = uarch == "all"
+    program, ua = _load(file, None if every else uarch)
+    cores = list(UARCHS.values()) if every else [ua]
     try:
         lo, hi = (int(x) for x in sizes.split(","))
     except ValueError:
         err.print("[bold red]erreur:[/] --sizes attend deux entiers, ex. 1024,4096")
         raise typer.Exit(2) from None
-    results = []
-    for fn in program.functions:
-        if function is not None and fn.name != function:
-            continue
-        try:
-            with console.status(f"mesure de {fn.name} sur le CPU réel..."):
-                results.append(bench_mod.measure(program, fn, ua, sizes=(lo, hi), reps=reps, trials=trials, cpu=cpu))
-        except bench_mod.BenchError as e:
-            err.print(f"[bold red]erreur:[/] {e}")
-            raise typer.Exit(1) from e
+    pmu = method == "pmu" or (method == "auto" and bench_mod.pmu_available())
+    chosen = [
+        fn
+        for fn in program.functions
+        if (
+            fn.name == function
+            if function is not None
+            else fn.module is None and fn.name != "main" and fn.loops() and (pmu or fn.data or fn.contents)
+        )
+    ]
+    if function is not None and not chosen:
+        err.print(f"[bold red]erreur:[/] pas de fonction '{function}'")
+        raise typer.Exit(2)
+    results: list[bench_mod.BenchResult] = []
+    wholes: list[bench_mod.WholeResult] = []
+    for core in cores:
+        for fn in chosen:
+            try:
+                with console.status(f"mesure de {fn.name} sur un cœur {core.name}..."):
+                    kernel = None
+                    if pmu:
+                        try:
+                            kernel = bench_mod.measure(
+                                program, fn, core, sizes=(lo, hi), reps=reps or 200, trials=trials or 30, cpu=cpu
+                            )
+                        except bench_mod.BenchError:
+                            if method == "pmu":
+                                raise  # auto: not a kernel with a size parameter, the whole call instead
+                    if kernel is not None:
+                        results.append(kernel)
+                    else:
+                        wholes.append(
+                            bench_mod.measure_whole(
+                                program, fn, core, reps=reps or 20, trials=trials or 10, cpu=cpu, simulate=simulate
+                            )
+                        )
+            except bench_mod.BenchError as e:
+                if function is not None or method == "pmu":
+                    err.print(f"[bold red]erreur:[/] {e}")
+                    raise typer.Exit(1) from e
+                err.print(f"[dim]{fn.name} : non mesurée ({e})[/]")
     print_bench(console, results)
+    print_whole(console, wholes)
 
 
 @app.command()

@@ -1,0 +1,101 @@
+"""bench --method tsc: a whole call with its @data, timed by the TSC, against the simulated loop."""
+
+from __future__ import annotations
+
+import shutil
+import struct
+from pathlib import Path
+
+import pytest
+
+from cpu_lang import bench
+from cpu_lang.uarch import UARCHS
+
+from .conftest import EXAMPLES, compile_ok
+
+needs_cc = pytest.mark.skipif(shutil.which("cc") is None, reason="cc absent")
+alder_lake = pytest.mark.skipif(not Path("/sys/devices/cpu_core").is_dir(), reason="pas un Intel hybride")
+
+CHAIN = r"""
+// 3 cycles par itération sur Golden Cove (latence de imul r64), 5 sur Gracemont
+@data(n = 2000000, x = 3)
+fn chain(n: u64, x: u64) -> u64 {
+    var i: u64 = 0
+    while (i < n) {
+        x = x * 7
+        i += 1
+    }
+    return x
+}
+"""
+
+BUFFERS = r"""
+global TABLE: [u64; 4] = [1, 2, 3, 4]
+const RO: [u64; 2] = [5, 6]
+
+@data(n = 16, a = const(55), f = ramp(1, 2), t = TABLE)
+fn mix(n: u64, a: ptr<u8>, f: ptr<f32>, t: ptr<u64>) -> u64 {
+    var s: u64 = 0
+    var i: u64 = 0
+    while (i < n) {
+        s += a[i]
+        i += 1
+    }
+    t[0] = s + RO[1]
+    return s
+}
+"""
+
+
+def test_the_programs_main_is_renamed() -> None:
+    asm = "    .globl main\n    .type main, @function\nmain:\n    call main\n    jmp .Lmain_loop0\n    call domain\n"
+    out = bench._without_main(asm)
+    assert "cpulang_program_main:" in out and "call cpulang_program_main" in out
+    assert ".Lmain_loop0" in out and "call domain" in out and "\nmain:" not in out
+
+
+def test_arguments_as_the_simulator_places_them() -> None:
+    program = compile_ok(BUFFERS)
+    fn = program.function("mix")
+    assert fn is not None
+    kinds, values, buffers = bench._harness_args(fn)
+    assert kinds[:4] == [0, 2, 2, 1]  # n: a value; a, f: buffers; t: a global
+    assert values[0] == 16
+    assert list(fn.globals)[values[3]] == "TABLE"
+    (a_name, a_bytes, _), (f_name, f_bytes, _) = buffers
+    assert (a_name, a_bytes[:4]) == ("a", bytes([55, 55, 55, 55]))  # u8 elements
+    assert f_name == "f" and struct.unpack("<3f", f_bytes[:12]) == (1.0, 3.0, 5.0)  # f32, ramp(1, 2)
+    asm = bench._globals_asm(fn)
+    assert "lea rax, [rip + TABLE]" in asm and "mov qword ptr [rdi + 8], 32" in asm
+
+
+@needs_cc
+def test_a_whole_call_is_measured(tmp_path: Path) -> None:
+    program = compile_ok(BUFFERS)
+    fn = program.function("mix")
+    assert fn is not None
+    r = bench.measure_whole(program, fn, UARCHS["golden_cove"], reps=3, trials=3)
+    assert r.iterations == 16 and r.cycles_per_call > 0 and r.ghz > 0.3
+
+
+@needs_cc
+def test_regvm_run_with_its_program() -> None:
+    from cpu_lang import parser, sema
+
+    module = parser.parse((EXAMPLES / "regvm.cl").read_text(), base=EXAMPLES)
+    program, _ = sema.analyze(module)
+    kinds, _, buffers = bench._harness_args(program.function("run"))  # type: ignore[arg-type]
+    assert kinds[:2] == [1, 1] and not buffers  # code = COLLATZ, mem = SUM_MEM: their addresses
+
+
+@needs_cc
+@alder_lake
+@pytest.mark.parametrize(("core", "latency"), [("golden_cove", 3.0), ("gracemont", 5.0)])
+def test_an_imul_chain_costs_its_latency(core: str, latency: float) -> None:
+    program = compile_ok(CHAIN)
+    fn = program.function("chain")
+    assert fn is not None
+    r = bench.measure_whole(program, fn, UARCHS[core], reps=5, trials=9)
+    assert r.iterations == 2_000_000
+    assert abs(r.cycles_per_iter - latency) / latency < 0.08, r.cycles_per_iter
+    assert abs(r.report.cycles_per_iter - latency) / latency < 0.02
