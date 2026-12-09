@@ -192,6 +192,12 @@ class LoopReport:
     vector: VectorShape | None = None  # packed (SIMD) and scalar floating-point work of the loop
 
     @property
+    def instructions(self) -> float:
+        """Instructions executed per iteration (a branchy body runs only part of its code)."""
+        w = self.weights or [1.0] * len(self.body)
+        return sum(len(li.instrs) * w[i] for i, li in enumerate(self.body))
+
+    @property
     def fused_uops(self) -> float:
         w = self.weights or [1.0] * len(self.body)
         return sum(max(1, li.fused_uops) * w[i] for i, li in enumerate(self.body))
@@ -644,7 +650,7 @@ def _branch_stats(code: Code, run: Execution, misses: list[bool]) -> list[Branch
         instr = code.instrs[idx]
         info = instr.branch
         is_if = info is not None and not info.jumps_when_true
-        kind = "boucle" if code.is_back_edge(instr) else ("if" if is_if else "saut")
+        kind = "boucle" if code.is_back_edge(instr) or instr.loop_test else ("if" if is_if else "saut")
         # if: share where the source condition holds (the jump skips the block when it is false)
         true_share = 1 - n_taken / execs if is_if else n_taken / execs
         if idx in entries:  # a match: the share of its most frequent target, and how many there are

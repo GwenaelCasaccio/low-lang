@@ -321,6 +321,7 @@ class Loop:
     role: str = ""  # generated loops: "principale", "reste" (shown in the reports)
     elements: int = 0  # generated loops: elements handled per iteration (cost per element)
     latch: tuple[Stmt, ...] = ()  # `for (...; ...; i += 1)`: run before the test; `continue` comes here
+    threaded: bool = False  # @threaded: the final match's dispatch copied at the end of each arm
 
 
 @dataclass(frozen=True)
@@ -332,6 +333,7 @@ class While:
     expects: tuple[Expect, ...]
     line: int
     vectorize: bool = False  # @vectorize: a search loop, 8 (f32) / 4 (f64) elements per test
+    threaded: bool = False  # @threaded: ends with a match whose dispatch each arm repeats (threaded code)
 
 
 @dataclass(frozen=True)
@@ -416,8 +418,11 @@ class Distribution:
 
     kind: str
     args: tuple[int, ...]
+    symbol: str | None = None  # kind "global": `@data(code = PROG)`, the parameter points to PROG
 
     def __str__(self) -> str:
+        if self.symbol is not None:
+            return self.symbol
         return f"{self.kind}({', '.join(map(str, self.args))})"
 
 

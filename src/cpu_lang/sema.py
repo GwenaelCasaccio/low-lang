@@ -46,7 +46,7 @@ def _jump(c: s.Cond, *, inverse: bool) -> str:
     return (INVERSE_JUMP if inverse else COND_JUMP)[c.op]
 
 
-DISTRIBUTIONS = {"uniform": 2, "sorted": 2, "const": 1, "ramp": 2}
+DISTRIBUTIONS = {"uniform": 2, "sorted": 2, "const": 1, "ramp": 2, "global": 0}
 
 
 @dataclass
@@ -82,8 +82,10 @@ class _Fn:
     signatures: dict[str, s.Function] = field(default_factory=dict)  # functions of the program
     pool: dict[tuple[str, int, float], s.Global] = field(default_factory=dict)  # float literals (.rodata)
     tables: list[JumpTable] = field(default_factory=list)  # jump tables of the match statements
+    threads: dict[int, tuple[s.Loop, _LoopLabels]] = field(default_factory=dict)  # id(final match) -> its loop
     pos: int | None = None  # position of the statement being lowered (live ranges); None: unknown
     lent: set[str] = field(default_factory=set)  # temporaries in the register of a dead variable
+    spare: set[str] = field(default_factory=set)  # lendable now: the result of a call, while its arguments load
     loop_stack: list[_LoopLabels] = field(default_factory=list)  # enclosing loops: break / continue
     ret: exprs.Type | None = None  # `-> type`: type of the result
     rets: list[exprs.Type] | None = None  # `-> (u64, f64)`: types of the results
@@ -199,7 +201,7 @@ class _Fn:
         pool = exprs.POOL_GPR if cls is RegClass.GPR else [f"zmm{k}" for k in range(exprs.POOL_VEC)]
         busy = self.alloc.reserved | set(self.owner) | self.live_temps
         free = next((c for c in pool if c not in busy), None)
-        if free is None and (dead := self._dead_here()):
+        if free is None and (dead := self._dead_here() | (self.spare - self.live_temps)):
             free = next((c for c in pool if c in dead), None)
             if free is not None:
                 self.lent.add(free)
@@ -639,15 +641,59 @@ def _lower_match(fn: _Fn, stmt: s.Match) -> list[IrNode]:
     end = f"{base}_end"
     labels = [f"{base}_arm{j}" if arm.values else f"{base}_else" for j, arm in enumerate(stmt.arms)]
     out: list[IrNode] = list(exprs.lower_match_dispatch(fn, stmt, labels, end, f"{base}_table"))
+    thread = fn.threads.pop(id(stmt), None)
     for j, (arm, label) in enumerate(zip(stmt.arms, labels, strict=True)):
         out.append(IrLabel(label))
         body = _lower_block(fn, arm.body)
         out += body
         last = body[-1] if body else None
+        if thread is not None and not (isinstance(last, IrInstr) and last.mnemonic in {"jmp", "ret"}):
+            out += _thread_tail(fn, stmt, thread, labels, end, copy=(j, f"{base}_table{j}"))
+            continue
         final = j == len(stmt.arms) - 1  # the last arm falls through to the end
         if not final and not (isinstance(last, IrInstr) and last.mnemonic in {"jmp", "ret"}):
             out.append(IrInstr("jmp", (LabelOp(end),), arm.line, "jmp <fin du match>"))
     out.append(IrLabel(end))
+    return out
+
+
+def _thread_tail(
+    fn: _Fn,
+    stmt: s.Match,
+    thread: tuple[s.Loop, _LoopLabels],
+    labels: list[str],
+    end: str,
+    *,
+    copy: tuple[int, str],
+) -> list[IrNode]:
+    """@threaded: after an arm, the rest of the iteration and the start of the next one, copied
+    here: the loop's latch, its test (exit when false), the statements before the match, and
+    the dispatch itself. Each arm then has its own indirect jump, which the predictor learns
+    separately: the opcode that follows this one (threaded code, `goto *table[op]` in C)."""
+    loop, exits = thread
+    j, table = copy
+
+    def again(stmts: tuple[s.Stmt, ...]) -> tuple[s.Stmt, ...]:
+        """Lowered a second time: a declaration becomes the assignment of its value."""
+        return tuple(
+            s.Assign(s.Name(st.name), "", st.init, st.line) if isinstance(st, s.VarDecl) and st.init is not None else st
+            for st in stmts
+            if not (isinstance(st, s.VarDecl) and st.init is None)
+        )
+
+    out: list[IrNode] = list(_lower_block(fn, again(loop.latch)))
+    fn.pos = None
+    _focus(fn, loop)
+    test = _cond_jumps(fn, normalize(loop.cond), exits.end, when=False, text="fin de boucle (test répliqué)")
+    exits.end_used = True
+    jumps = [k for k, n in enumerate(test) if isinstance(n, IrInstr) and n.mnemonic in isa.JCC]
+    if jumps:  # falling through the last one: the next iteration starts here
+        last = test[jumps[-1]]
+        assert isinstance(last, IrInstr)
+        test[jumps[-1]] = dataclasses.replace(last, loop_test=True)
+    out += test
+    out += _lower_block(fn, again(loop.body[:-1]))
+    out += exprs.lower_match_dispatch(fn, stmt, labels, end, table, copy=j)
     return out
 
 
@@ -706,6 +752,8 @@ def _lower_loop(fn: _Fn, loop: s.Loop) -> list[IrNode]:
         _check_expect(fn, e, loop)
     exits = _LoopLabels(f".L{fn.name}_end{k}", f".L{fn.name}_next{k}")
     fn.loop_stack.append(exits)
+    if loop.threaded and loop.body and isinstance(loop.body[-1], s.Match):
+        fn.threads[id(loop.body[-1])] = (loop, exits)
     body = _lower_block(fn, loop.body)
     fn.loop_stack.pop()
     if exits.next_used:
@@ -1093,6 +1141,8 @@ def analyze(module: s.Module, *, avx512: bool = False) -> tuple[Program, list[Di
         for _name, dist in f.contents:
             if dist.kind not in DISTRIBUTIONS:
                 fn.error(f.line, f"@data: contenu '{dist.kind}' inconnu ({', '.join(DISTRIBUTIONS)})")
+            elif dist.kind == "global" and not any(g.name == dist.symbol and g.symbol for g in module.globals):
+                fn.error(f.line, f"@data({_name} = {dist.symbol}) : '{dist.symbol}' n'est pas un tableau global")
             elif len(dist.args) != DISTRIBUTIONS[dist.kind]:
                 fn.error(f.line, f"@data: {dist.kind} attend {DISTRIBUTIONS[dist.kind]} argument(s)")
         allocated = {v: r for v, r in fn.alloc.registers.items() if fn.names.get(v) == r}

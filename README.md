@@ -119,7 +119,7 @@ sur son cœur ; sur un seul modèle, le rapport signale les contrats d'un autre 
 | struct | `struct P { x: f32, y: f32 }` (disposition C) ; `p: ptr<P>`, `p[i].x`, `p += 1` (avance de `sizeof(P)`) ; `var ps: [P; 8]` |
 | division | `q = a / b`, `r = a % b`, `x /= n` : `div`/`idiv` (rdx:rax), par 2^k non signé : `shr`/`and` ; flottants : `vdivss`/`vdivps` |
 | contrôle | `while (c) { ... }`, `for (i = 0; i < n; i += 1) { ... }`, `break`, `continue` ; blocs d'une ligne : `if (x > K) { x = K }` |
-| données | `@data(n = 1000000, a = uniform(0, 255))` avant `fn` : valeurs des paramètres et contenu des tableaux (`uniform`, `sorted`, `const`, `ramp`) |
+| données | `@data(n = 1000000, a = uniform(0, 255))` avant `fn` : valeurs des paramètres et contenu des tableaux (`uniform`, `sorted`, `const`, `ramp`) ; `@data(code = PROG)` : le paramètre pointe sur un tableau global initialisé |
 | commentaire | `// ...` |
 
 Vérifications : registres inconnus ou partagés, AVX-512 absent de la cible,
@@ -793,6 +793,54 @@ var q: ptr<i64> = &p[i].value      // d'un champ ; &p[i] : d'un élément ; &G :
 - `&x` est de type `ptr<T>` (T, celui de x) : `var q: ptr<u32> = &p[0].value` sur un
   `i64` est une erreur. Une conversion explicite (`u64(&x)`) reste possible.
 
+### Une VM à bytecode : switch ou code threadé (`examples/vm.cl`)
+
+Un interpréteur lit un opcode, saute à son code, recommence : tout se joue sur la prédiction
+du saut indirect. `examples/vm.cl` écrit la même VM deux fois :
+
+```
+@data(ops = COLLATZ, args = COLLATZ_ARG)       // le paramètre pointe sur le programme
+fn run_threaded(ops: ptr<u8>, args: ptr<u32>) -> u64 {
+    ...
+    @threaded
+    while (going != 0) {
+        match (ops[pc]) {
+            Op.Even => { ... }
+            ...
+        }
+    }
+}
+```
+
+- **`run_switch`** : un `match` en fin de boucle, donc **un seul** `jmp` indirect pour tous
+  les opcodes (le `switch` d'un interpréteur en C).
+- **`@threaded`** : la boucle se termine par un `match`, et le compilateur **recopie** à la fin
+  de chaque bras la suite de l'itération : le latch, le test de boucle (sortie si faux), les
+  instructions avant le `match`, puis le dispatch. Chaque opcode a son propre saut indirect,
+  comme le `goto *table[op]` des interpréteurs threadés en C. L'assembleur annote chaque copie
+  (`[table de sauts : 12 entrées, 1 saut indirect ; copie du dispatch après le bras 5
+  (@threaded) ; Op : 12/12 variantes]`). Une `var` déclarée avant le `match` devient une
+  affectation dans les copies.
+- les programmes sont des constantes, avec les noms de l'enum :
+  `const COLLATZ: [u8; 9] = [Op.SetR, Op.Load, Op.Even, …]` (une constante entière du fichier
+  peut figurer dans une liste de valeurs).
+
+Simulé sur Golden Cove, programme Collatz depuis 27 (la suite des opcodes dépend de la parité) :
+
+| prédicteur | `run_switch` | `run_threaded` |
+|---|---|---|
+| `--predictor gshare` (sauts indirects : BTB seul) | 32,1 c/itér., 1,10 mauvaise prédiction/itér. | 8,6 c/itér., 0,32 |
+| `--predictor tage` (ITTAGE simplifié, défaut) | 4,1 c/itér., 0,10 | 2,9 c/itér., 0,14 |
+
+Avec un BTB seul, le saut partagé redonne la cible de l'opcode précédent, presque toujours
+fausse. Les sauts recopiés, eux, prédisent chacun le successeur habituel de leur opcode :
+×3,7. Avec un prédicteur indexé par le chemin récent, le saut partagé est bien prédit lui
+aussi, et l'avantage du code threadé se réduit à ses instructions en moins (pas de retour en
+tête de boucle : 12,3 contre 13,3 instructions par itération). C'est le constat de Rohou,
+Swamy et Seznec (« Branch prediction and the performance of interpreters — Don't trust
+folklore », CGO 2015) sur Haswell. Le prix : 148 instructions au lieu de 51, 9 lignes de cache
+au lieu de 4.
+
 ### Énumérations et unions étiquetées
 
 ```
@@ -916,7 +964,10 @@ Les temporaires suivent maintenant la vivacité au point courant :
   rdi…r9), les paramètres les moins utilisés quittent leur registre ABI : copiés à l'entrée,
   placés comme des variables (callee-saved ou mémoire).
 
-Depuis, 900 programmes aléatoires sur 900 (graines 0, 1000, 2000) sont identiques à
+- pendant que les arguments d'un appel se chargent, le registre de la variable qui recevra
+  le résultat peut servir de temporaire (l'appel l'écrit après), sauf si un argument la lit.
+
+Depuis, 1200 programmes aléatoires sur 1200 (graines 0, 1000, 2000, 3000) sont identiques à
 l'évaluation Python, sans refus.
 
 ### Vectorisation : le vérifier, ne pas l'espérer
@@ -1424,6 +1475,7 @@ src/cpu_lang/
 - [ ] Coût du faux partage sur les stores (store buffer, fusion) : à modéliser et calibrer
 - [x] Allocation appel par appel ; arguments en copie parallèle ; résultat dans rax / xmm0
 - [x] Plusieurs résultats (`-> (u64, u64)` dans rax:rdx, xmm0:xmm1), reçus en copie parallèle
+- [x] VM à bytecode d'exemple ; `@threaded` (dispatch recopié par bras) ; `@data(p = GLOBALE)`
 - [x] Accès chaînés `p[i].next[j].x` (chargements dépendants visibles) et adresses `&x`, `&p[i].f`
 - [x] `enum` (match exhaustif) et unions étiquetées (disposition, variante lue vérifiée par bras)
 - [x] Temporaires choisis selon la vivacité (registre d'une variable morte, paramètres sortis de leur registre ABI)

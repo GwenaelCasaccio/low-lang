@@ -447,6 +447,7 @@ def setup(fn: IrFunction, data: dict[str, int]) -> tuple[dict[str, int], list[Bu
     address_regs = _address_params(fn)
     data = {k: v for k, v in data.items() if k not in ("page_kib", "threads") and not k.endswith(".stride")}
     length = max(data.values(), default=1 << 16)
+    placed = _global_bases(fn)
     for name, reg in fn.params.items():
         if name in fn.stack_args:
             continue
@@ -454,21 +455,30 @@ def setup(fn: IrFunction, data: dict[str, int]) -> tuple[dict[str, int], list[Bu
         assert info is not None
         if name in data:
             regs[info.canonical] = data[name] & MASK
+        elif (dist := fn.contents.get(name)) is not None and dist.symbol is not None:
+            regs[info.canonical] = placed[dist.symbol]  # @data(code = PROG): the address of the global
         elif info.canonical in address_regs or name in fn.contents:
             # 4 GiB apart: same bits 11..0, like large page-aligned allocations; `@data(a.offset = 64)`
             # moves one (4K aliasing between arrays depends on these offsets)
             base = BUFFER_BASE + len(buffers) * BUFFER_STRIDE + data.get(f"{name}.offset", 0)
             buffers.append(Buffer(name, base, fn.contents.get(name), length))
             regs[info.canonical] = base
-    offset = 0
     for g in fn.globals.values():  # .rodata / .data / .bss: one block, after the code
-        size = ELEM_SIZE[g.kind]
-        align = global_alignment(g)  # as the assembler places it: same lines, same splits
-        offset = -(-offset // align) * align
         values = g.values or (0,) * (g.count or 1)
-        buffers.append(Buffer(g.name, GLOBALS_BASE + offset, None, g.count or 1, values, size))
-        offset += size * (g.count or 1)
+        buffers.append(Buffer(g.name, placed[g.name], None, g.count or 1, values, ELEM_SIZE[g.kind]))
     return regs, buffers
+
+
+def _global_bases(fn: IrFunction) -> dict[str, int]:
+    """Address of each global, as the assembler places them: same lines, same splits."""
+    out: dict[str, int] = {}
+    offset = 0
+    for g in fn.globals.values():
+        align = global_alignment(g)
+        offset = -(-offset // align) * align
+        out[g.name] = GLOBALS_BASE + offset
+        offset += ELEM_SIZE[g.kind] * (g.count or 1)
+    return out
 
 
 def initial_registers(fn: IrFunction, data: dict[str, int]) -> dict[str, int]:
@@ -622,8 +632,17 @@ def execute(
                         record(pc, addr, size, True)
         nxt: int | None = pc + 1
         if m in isa.JCC:
-            taken = _outcome(machine, instr, pc, draw, free_running and code.is_back_edge(instr))
+            if free_running and instr.loop_test:
+                taken = False  # @threaded: a copy of the loop test, which stays in the loop
+            else:
+                taken = _outcome(machine, instr, pc, draw, free_running and code.is_back_edge(instr))
             out.branches.append((it, pc, taken))
+            if instr.loop_test and not taken:  # @threaded: the next iteration starts here
+                end_iteration()
+                it += 1
+                if it >= max_iterations:
+                    out.truncated = True
+                    break
             if taken:
                 nxt = labels.get(_label(instr))
                 if code.is_back_edge(instr):

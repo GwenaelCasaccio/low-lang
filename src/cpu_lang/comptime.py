@@ -404,7 +404,7 @@ def _block(
             case s.While(vectorize=True):
                 out.extend(block(vectorized_while(st, env, decls), env))
             case s.While(cond, body, expects, line):  # tested first: if (c) { do { ... } while (c) }
-                loop = s.Loop(body, cond, expects, line)
+                loop = s.Loop(body, cond, expects, line, threaded=st.threaded)
                 out.extend(block((s.If(cond, (loop,), (), None, line),), env))
             case s.For(init, cond, step, body, expects, line):  # init ; while (c) { body ; step }
                 loop = s.Loop(body, cond, expects, line, latch=(step,))

@@ -103,6 +103,7 @@ class IrInstr:
     branch: BranchInfo | None = None
     origin: str | None = None  # the expression statement this instruction was generated from
     table: JumpTable | None = None  # an indirect jump through a match's table
+    loop_test: bool = False  # @threaded: a copy of the loop test (exits when taken; falling through = next iteration)
 
 
 @dataclass(frozen=True)

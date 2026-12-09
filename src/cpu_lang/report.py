@@ -41,12 +41,16 @@ def _summary(r: LoopReport) -> Table:
     t.add_column(style="bold")
     t.add_column()
     sim = r.sim
-    n_instrs = sum(len(li.instrs) for li in r.body)
+    n_instrs = r.instructions
+    in_code = sum(len(li.instrs) for li in r.body)
     cpi = Text(f"{r.cycles_per_iter:.2f}", style="bold cyan")
     if r.bandwidth_limited:
         cpi.append(f"  limité par la bande passante mémoire (pipeline seul: {sim.cycles_per_iter:.2f})", style="")
     t.add_row("cycles / itération", cpi)
-    t.add_row("IPC", f"{n_instrs / r.cycles_per_iter if r.cycles_per_iter else 0:.2f}  ({n_instrs} instructions)")
+    shown = f"{n_instrs:.3g} exécutées / itération" + (
+        f" sur {in_code} dans le code" if round(n_instrs) != in_code else ""
+    )
+    t.add_row("IPC", f"{n_instrs / r.cycles_per_iter if r.cycles_per_iter else 0:.2f}  ({shown})")
     t.add_row("uops / itération", f"{r.fused_uops:.3g} fusionnés (renommage) · {r.unfused_uops:.3g} exécutés (ports)")
     worst = r.bottleneck
     for b in r.bounds:
@@ -411,7 +415,7 @@ def print_bench(console: Console, results: list[BenchResult]) -> None:
     for r in results:
         err = r.error
         style = "green" if abs(err) <= 0.10 else ("yellow" if abs(err) <= 0.25 else "bold red")
-        n_instrs = sum(len(li.instrs) for li in r.report.body)
+        n_instrs = r.report.instructions
         t.add_row(
             Text(r.function, style="bold"),
             f"{r.report.cycles_per_iter:.2f}",

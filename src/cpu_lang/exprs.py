@@ -831,6 +831,11 @@ def temp_need(f: s.Function) -> int:
     """Temporaries the statements of f may need at once (an estimate, by expression shape)."""
     need = 0
     for st in walk(f.body):
+        call = getattr(st, "init", None) or getattr(st, "value", None) or getattr(st, "call", None)
+        if isinstance(call, s.FnCall) and call.args:
+            # arguments computed in their registers, each held once loaded: an argument that
+            # needs a temporary (a 64-bit constant) needs one besides its own register
+            need = max(need, 1 + max(_su(a) for a in call.args))
         match st:
             # the Lowerer computes the sides of an operation aside before combining them: one
             # more than Sethi-Ullman for a statement (and for x op= e, e itself aside)
@@ -2626,6 +2631,15 @@ def lower_call(
         fn.error(line, f"{call.fn} attend {at_least}{len(callee.params)} argument(s), {len(call.args)} donné(s)")
         return []
     loaded: list[str] = []
+    # the variable receiving the result is written by the call: while the arguments load, its
+    # register may hold a temporary (unless an argument reads that variable)
+    spare = None
+    if isinstance(target, s.Name) and target.ident not in {n for a in call.args for n in _names(a)}:
+        reg = fn.names.get(target.ident)
+        info = reg_info(reg) if reg is not None else None
+        if info is not None and info.cls is RegClass.GPR and target.ident in fn.alloc.registers:
+            spare = info.canonical
+            fn.spare.add(spare)
     try:
         params = callee.params + _variadic_params(low, call, len(callee.params), line)
         places = arg_locations(params)
@@ -2678,6 +2692,8 @@ def lower_call(
         for r in loaded:
             fn.live_temps.discard(r)
         low.release_index_temps()
+        if spare is not None:
+            fn.spare.discard(spare)
     if isinstance(target, s.Values):
         _receive(low, call, callee, target)
         return low.out
@@ -2860,7 +2876,9 @@ MAX_TABLE = 4096  # entries of a jump table at most
 MIN_TABLE = 4  # fewer values: compares
 
 
-def lower_match_dispatch(fn: _Fn, stmt: s.Match, labels: list[str], end: str, table_label: str) -> list[IrInstr]:
+def lower_match_dispatch(
+    fn: _Fn, stmt: s.Match, labels: list[str], end: str, table_label: str, *, copy: int | None = None
+) -> list[IrInstr]:
     """The jump to the arm of `match (v)`.
 
     Dense values (at least MIN_TABLE, the span at most twice their number): a jump table, as
@@ -2879,12 +2897,12 @@ def lower_match_dispatch(fn: _Fn, stmt: s.Match, labels: list[str], end: str, ta
                 return []
             cases[case.value] = j
     default = next((labels[j] for j, arm in enumerate(stmt.arms) if not arm.values), end)
-    for line, msg in stmt.misuse:
+    for line, msg in stmt.misuse if copy is None else ():
         fn.error(line, msg)
-    note = ""
+    note = f" ; copie du dispatch après le bras {copy} (@threaded)" if copy is not None else ""
     if stmt.enum is not None:
-        note = f" ; {stmt.enum} : {stmt.total - len(stmt.missing)}/{stmt.total} variantes"
-        if stmt.missing and default == end:
+        note += f" ; {stmt.enum} : {stmt.total - len(stmt.missing)}/{stmt.total} variantes"
+        if stmt.missing and default == end and copy is None:
             fn.error(
                 stmt.line,
                 f"match ({stmt.value}) sur {stmt.enum} : {', '.join(stmt.missing)} sans bras ; "

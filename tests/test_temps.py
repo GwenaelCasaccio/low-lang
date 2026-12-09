@@ -86,6 +86,6 @@ def test_a_retry_moves_parameters_out_of_their_registers() -> None:
 
 @needs_cc
 def test_fuzz_seeds_that_ran_out_of_registers(tmp_path: Path) -> None:
-    for seed in (23, 201, 1204, 1205):
+    for seed in (23, 201, 1204, 1205, 3186):
         case = fuzz.run_case(seed)
         assert not case.errors and not case.failures, (seed, case.errors, case.failures)

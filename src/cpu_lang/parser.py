@@ -68,6 +68,34 @@ def _int(tok: Token) -> int:
 ENUM_BASES = ("u8", "u16", "u32", "u64", "i8", "i16", "i32", "i64")
 
 
+class _ConstName(str):
+    """`const OPS: [u8; 3] = [Op.Push, Op.Add, 0]`: a name among the values, resolved at the end of the file."""
+
+    __slots__ = ()
+
+
+def _resolve_const_names(module: s.Module) -> None:
+    known: dict[str, int] = {}
+    for _ in range(len(module.globals) + 1):  # a const may name another one, declared later
+        for g in module.globals:
+            if g.const and g.count is None and g.values and isinstance(g.values[0], int):
+                known.setdefault(g.name, g.values[0])
+        pending = False
+        for k, g in enumerate(module.globals):
+            if not any(isinstance(v, _ConstName) for v in g.values):
+                continue
+            if all(not isinstance(v, _ConstName) or v in known for v in g.values):
+                values = tuple(known[v] if isinstance(v, _ConstName) else v for v in g.values)
+                module.globals[k] = dataclasses.replace(g, values=values)
+            else:
+                pending = True
+        if not pending:
+            return
+    g = next(g for g in module.globals if any(isinstance(v, _ConstName) for v in g.values))
+    bad = next(v for v in g.values if isinstance(v, _ConstName) and v not in known)
+    raise ParseError(f"'{g.name}': '{bad}' n'est pas une constante entière de ce fichier", g.line, 1)
+
+
 @v_args(meta=True)
 class _ToSyntax(Transformer[Token, s.Module]):
     def start(self, meta: Meta, items: list[Any]) -> s.Module:
@@ -97,6 +125,7 @@ class _ToSyntax(Transformer[Token, s.Module]):
                 module.tests.append(item)
             else:
                 module.target, module.uarch = item
+        _resolve_const_names(module)
         return module
 
     def test_decl(self, meta: Meta, ch: list[Any]) -> s.Test:
@@ -188,6 +217,9 @@ class _ToSyntax(Transformer[Token, s.Module]):
         name, kind, *args = ch
         return str(name), s.Distribution(str(kind), tuple(a for a in args if a is not None))
 
+    def data_global(self, meta: Meta, ch: list[Token]) -> tuple[str, s.Distribution]:
+        return str(ch[0]), s.Distribution("global", (), str(ch[1]))
+
     def pos_int(self, meta: Meta, ch: list[Token]) -> int:
         return _int(ch[0])
 
@@ -238,6 +270,13 @@ class _ToSyntax(Transformer[Token, s.Module]):
         loop = ch[0]
         assert isinstance(loop, s.While)
         return dataclasses.replace(loop, vectorize=True)
+
+    def threaded_while(self, meta: Meta, ch: list[Any]) -> s.While:
+        loop = ch[0]
+        assert isinstance(loop, s.While)
+        if not loop.body or not isinstance(loop.body[-1], s.Match):
+            raise ParseError("@threaded : la boucle doit se terminer par un match (le dispatch répliqué)", meta.line, 1)
+        return dataclasses.replace(loop, threaded=True)
 
     def cfor_stmt(self, meta: Meta, ch: list[Any]) -> s.For:
         *expects, init, cond, step, body = ch
@@ -327,6 +366,9 @@ class _ToSyntax(Transformer[Token, s.Module]):
     def gnum(self, meta: Meta, ch: list[Token]) -> int | float:
         tok = ch[0]
         return float(tok) if tok.type == "FLOAT" else _int(tok)
+
+    def gname(self, meta: Meta, ch: list[Token]) -> int:
+        return _ConstName(str(ch[0]))  # type: ignore[return-value]  # resolved by _resolve_const_names
 
     def gneg(self, meta: Meta, ch: list[Token]) -> int:
         return -_int(ch[0])

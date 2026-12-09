@@ -79,7 +79,7 @@ class SimResult:
     port_totals: dict[int, float]  # port -> uops per iteration
     fetch_stall_cycles: int = 0  # front-end cycles spent waiting for code lines (whole run)
 
-    def ipc(self, instrs_per_iter: int) -> float:
+    def ipc(self, instrs_per_iter: float) -> float:
         return instrs_per_iter / self.cycles_per_iter if self.cycles_per_iter else 0.0
 
 
