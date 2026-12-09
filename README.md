@@ -1067,6 +1067,7 @@ coût par élément, pour le P-core et pour l'E-core**, vérifiés par
 | `std.vec` | `add_f32`, `mul_f32`, `fma_f32`, `copy_f32`, `add_f64` | 0,06 à 0,375 | 0,16 à 0,75 |
 | `std.mem` | `alloc_f32`, `alloc_f64`, `alloc_u64`, `alloc_u8` (alignés sur 64 o) ; `malloc`, `calloc`, `aligned_alloc`, `free`, `memcpy`, `memmove`, `memset`, `memcmp` | libc | libc |
 | `std.arena` | `Arena`, `arena_init`, `arena_alloc`, `arena_reset`, `arena_free` : allocation par incrément, écrite dans le langage | ~12 instructions, sans appel | idem |
+| `std.str` | `str_len`, `str_eq`, `str_hash` (FNV-1a), `str_find`, `str_parse_u64`, `str_copy`, `str_concat`, `str_from_u64`, `str_print` : une adresse et une longueur | `str_hash` 4 c/octet (dépendances), `str_eq`, `str_find` 1 | 6 ; 1,2 à 1,5 |
 | `std.io` | `printf`, `puts`, `putchar`, `print_u64`, `print_i64`, `print_f32`, `print_f64` | libc | libc |
 
 - Le nombre d'accumulateurs de chaque réduction vient d'`explore` : 4 pour `sum_f32` (latence 2
@@ -1091,6 +1092,15 @@ coût par élément, pour le P-core et pour l'E-core**, vérifiés par
   le code de `malloc` lui est invisible. Les objets se suivent en mémoire dans l'ordre
   d'allocation : une liste construite d'un trait se parcourt comme un tableau, et le
   préchargeur le voit. `arena_reset` libère tout d'un coup ; pas de libération individuelle.
+- **Chaînes** (`std.str`) : une chaîne est une adresse et une longueur, passées côte à côte
+  (`str_eq(a, an, b, bn)`) ; les fonctions qui en fabriquent rendent les deux
+  (`var (s: ptr<u8>, n: u64) = str_from_u64(&ar, x)`) et écrivent dans une arène, avec un 0
+  final pour la libc. Un littéral (`"bonjour"`) est un `ptr<u8>` terminé par 0 : `str_len`
+  le mesure. Tout est écrit dans le langage, octet par octet, avec des contrats par cœur :
+  `str_hash` est bornée par sa chaîne `xor` → `imul` (4 cycles par octet sur Golden Cove, 6
+  sur Gracemont : la latence d'`imul`, aucun parallélisme possible) ; comparer ou chercher
+  coûte environ un cycle par octet (une comparaison et un branchement par octet, pas de
+  vecteurs : `@vectorize while` ne lit pas encore d'octets).
 - **Jamais NULL** : `alloc_*` s'arrête (`abort`, message sur stderr) si la mémoire manque
   (`perror` : la raison donnée par la libc) ou si `n × taille` déborderait 64 bits (au-delà
   de 2^56 éléments : sans ce contrôle, un bloc trop petit serait alloué). `n = 0` donne un
@@ -1484,6 +1494,7 @@ src/cpu_lang/
 - [ ] Coût du faux partage sur les stores (store buffer, fusion) : à modéliser et calibrer
 - [x] Allocation appel par appel ; arguments en copie parallèle ; résultat dans rax / xmm0
 - [x] Plusieurs résultats (`-> (u64, u64)` dans rax:rdx, xmm0:xmm1), reçus en copie parallèle
+- [x] `std.str` : chaînes (adresse + longueur), hachage, comparaison, analyse, concaténation dans une arène
 - [x] `size_of` / `align_of` ; `std.arena` (allocation par incrément visible du simulateur)
 - [x] VM à bytecode d'exemple ; `@threaded` (dispatch recopié par bras) ; `@data(p = GLOBALE)`
 - [x] Accès chaînés `p[i].next[j].x` (chargements dépendants visibles) et adresses `&x`, `&p[i].f`
