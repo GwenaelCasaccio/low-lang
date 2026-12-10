@@ -1434,6 +1434,7 @@ def lower(f: s.Function, signatures: dict[str, s.Function], globals_: dict[str, 
     # (the simulator places a buffer in x21 and copies it to x2, where the caller puts it)
     ir.params = {n: home if isinstance(home := fn.homes[n], str) else src for n, src in params.items()}
     ir.entry_regs = {n: src for n, src in params.items() if ir.params[n] != src}
+    ir.variables = [(p.name, p.kind, p.line, True) for p in f.params]  # their types (bench: f32 / f64)
     ir.tables = fn.tables
     ir.target = AARCH64.name
     ir.data, ir.contents = dict(f.data), dict(f.contents)
