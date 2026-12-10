@@ -93,6 +93,22 @@ type de cœur ; sans préfixe, il vaut pour tous :
 `cpu-lang sim --uarch all` simule chaque boucle sur chaque modèle et vérifie chaque contrat
 sur son cœur ; sur un seul modèle, le rapport signale les contrats d'un autre cœur non vérifiés.
 
+**Ce que la boucle porte d'un tour à l'autre.** Le cœur exécute dans le désordre tout ce qui
+ne dépend pas du tour précédent ; seules les variables portées (lues avant d'être écrites dans
+le tour) le freinent. On les déclare, et le simulateur vérifie :
+
+```
+@carries(i, acc)              // ce que le tour passe au suivant, rien d'autre
+@expect(carried(acc) <= 2)    // la valeur de acc arrive au plus 2 cycles plus tard à chaque tour
+```
+
+`@carries` échoue en nommant ce qui est vraiment porté (`obtenu i, s, t`) : une variable
+oubliée dans une réécriture (`t = t * s`) fait une chaîne de plus. `carried(x)` est la
+latence de la chaîne qui passe par x, sur le cœur simulé : `carried(acc)` vaut 4 pour une
+chaîne de `vfmadd231ps` sur Golden Cove, 2 pour une chaîne de `fmla` sur le Neoverse N2
+(l'accumulateur y arrive en avance), et `carried(i)` 0 sur Golden Cove, qui fait `add rax, 4`
+au renommage.
+
 ## Le langage (v0)
 
 | Élément | Syntaxe |
@@ -109,7 +125,7 @@ sur son cœur ; sur un seul modèle, le rapport signale les contrats d'un autre 
 | expression | `acc += x * [b + i*4]`, `h = (h ^ k) * 31 + (k >> 7)`, `[p + 8] += 1` ; voir « Couche haut niveau » |
 | instruction | mnémonique x86 Intel, opérandes = variables, registres, immédiats, `[base + index*k + disp]` |
 | boucle | `do { ... } while (i < n)` → `cmp` + `jcc` (non signé : `jb`) ; `while (signed i < n)` → `jl` |
-| contrat | `@expect(cycles_per_iter <= 1.5)`, `cycles_per_element`, `uops_per_iter`, `l1_misses_per_iter`, `mispredicts_per_iter`, `spills_per_iter`, `footprint_kib`, `useful_bytes_ratio`, `dtlb_misses_per_iter`, `page_walks_per_iter`, `store_forwards_per_iter`, `false_sharing_per_iter`, `bottleneck == ports` ; code : `code_lines`, `code_uops`, `branch_sites`, `l1i_misses_per_iter`, `frontend == lsd` |
+| contrat | `@expect(cycles_per_iter <= 1.5)`, `cycles_per_element`, `uops_per_iter`, `l1_misses_per_iter`, `mispredicts_per_iter`, `spills_per_iter`, `footprint_kib`, `useful_bytes_ratio`, `dtlb_misses_per_iter`, `page_walks_per_iter`, `store_forwards_per_iter`, `false_sharing_per_iter`, `bottleneck == ports` ; code : `code_lines`, `code_uops`, `branch_sites`, `l1i_misses_per_iter`, `frontend == lsd` ; ce qui est porté : `carried(acc) <= 2`, `@carries(i, acc)` |
 | saut libre | `fin:` puis `jne fin`, `jmp fin` ; `@branch(taken = 5%)` devant un saut conditionnel ; un saut vers un label hors de la boucle la termine |
 | fonction typée | `fn sq(x: f32) -> f32 { return x * x }`, `y = sq(a[i])`, `f(a, n)` : arguments et résultat System V ; `ret` (et `vzeroupper` si des ymm servent) implicites en fin de fonction |
 | appel à la main | `call f` (fonction du même fichier), `push`/`pop`, `ret` |

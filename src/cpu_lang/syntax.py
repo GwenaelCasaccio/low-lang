@@ -272,10 +272,14 @@ class Expect:
     line: int
     word: str = ""  # symbolic value: @expect(bottleneck == ports)
     uarch: str = ""  # @expect(gracemont: ...): checked on this microarchitecture only
+    arg: str = ""  # carried(acc): the variable the metric is about
 
     def __str__(self) -> str:
         core = f"{self.uarch}: " if self.uarch else ""
-        return f"{core}{self.metric} {self.op} {self.word or f'{self.value:g}'}"
+        if self.metric == "carries":
+            return f"carries({', '.join(self.word.split(','))})"
+        metric = f"{self.metric}({self.arg})" if self.arg else self.metric
+        return f"{core}{metric} {self.op} {self.word or f'{self.value:g}'}"
 
 
 @dataclass(frozen=True)

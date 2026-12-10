@@ -768,6 +768,15 @@ def _check_expect(fn: _Fn, e: s.Expect, loop: s.Loop) -> None:
     elif e.metric == "frontend":
         if e.op not in ("==", "!=") or e.word not in FRONTENDS:
             fn.error(e.line, f"@expect(frontend == ...): {' | '.join(FRONTENDS)} (LSD, uop cache, décodeurs)")
+    elif e.metric == "carried":
+        if not e.arg:
+            fn.error(e.line, "@expect(carried(x) <= n): nomme la variable dont la chaîne est mesurée")
+        elif e.word:
+            fn.error(e.line, f"@expect({e}): carried(x) se compare à un nombre de cycles")
+    elif e.metric == "carries":
+        pass  # the names are checked by the simulator, once the loop's variables are known
+    elif e.arg:
+        fn.error(e.line, f"@expect({e}): seule carried(x) prend une variable")
     elif e.metric not in METRICS:
         known = ", ".join(sorted(METRICS | {"bottleneck", "frontend"}))
         fn.error(e.line, f"métrique inconnue '{e.metric}' (connues: {known})")

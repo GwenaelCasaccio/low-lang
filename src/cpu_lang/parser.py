@@ -671,11 +671,16 @@ class _ToSyntax(Transformer[Token, s.Module]):
         return s.Loop(body, cond, tuple(expects), meta.line)
 
     def expect(self, meta: Meta, ch: list[Token]) -> s.Expect:
-        core, metric, op, value = ch
+        core, metric, arg, op, value = ch
         uarch = str(core) if core is not None else ""
+        of = str(arg) if arg is not None else ""
         if value.type == "NAME":
-            return s.Expect(str(metric), str(op), 0.0, meta.line, word=str(value), uarch=uarch)
-        return s.Expect(str(metric), str(op), float(value), meta.line, uarch=uarch)
+            return s.Expect(str(metric), str(op), 0.0, meta.line, word=str(value), uarch=uarch, arg=of)
+        return s.Expect(str(metric), str(op), float(value), meta.line, uarch=uarch, arg=of)
+
+    def carries(self, meta: Meta, ch: list[Token]) -> s.Expect:
+        """@carries(i, acc): an Expect checked like the others (metric `carries`, the names in word)."""
+        return s.Expect("carries", "==", 0.0, meta.line, word=",".join(str(t) for t in ch))
 
     def cond(self, meta: Meta, ch: list[Any]) -> s.Cond:
         signed = bool(ch) and isinstance(ch[0], Token) and ch[0].type == "SIGNED"

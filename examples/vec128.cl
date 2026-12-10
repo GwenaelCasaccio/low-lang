@@ -22,7 +22,9 @@ fn dot(a: ptr<f32>, b: ptr<f32>, n: u64) -> f32 {
     var acc: f32x4 = 0
     var i: u64 = 0
     @expect(vector_bits == 128)
+    @carries(i, acc)                    // ce qu'un tour passe au suivant : rien d'autre
     @expect(bottleneck == dependances)  // la chaîne sur acc, pas les ports
+    @expect(carried(i) <= 1)            // le compteur : un add par tour
     @expect(golden_cove: cycles_per_iter >= 4)   // vfmadd231ps : 4 cycles avant le suivant
     @expect(neoverse_n2: cycles_per_iter >= 2)   // fmla : 4 cycles, mais l'accumulateur arrive
                                                  // en 2 d'une fmla à la suivante (mesuré : 2.07)
@@ -41,6 +43,7 @@ fn dot4(a: ptr<f32>, b: ptr<f32>, n: u64) -> f32 {
     var s2: f32x4 = 0
     var s3: f32x4 = 0
     var i: u64 = 0
+    @carries(i, s0, s1, s2, s3)
     @expect(packed_ops_per_iter >= 8)   // x86 : 4 vmovups + 4 vfmadd (un load replié) ; NEON : 8 ldr q + 4 fmla
     @expect(cycles_per_iter <= 8)       // 4 fois plus de travail en moins de 2 fois plus de temps
     while (i < n) {

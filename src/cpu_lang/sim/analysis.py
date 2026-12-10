@@ -7,7 +7,7 @@ from dataclasses import dataclass, field
 
 from cpu_lang import isa
 from cpu_lang.ir import BOTTLENECKS, CODE_METRICS, IrFunction, IrInstr, IrLoop, MemOp, Program, RegOp
-from cpu_lang.registers import RegClass
+from cpu_lang.registers import FLAGS, RegClass, any_reg_info
 from cpu_lang.sim import frontend, icache, memory, predictor
 from cpu_lang.sim.code import Code, CodeError, loop_code
 from cpu_lang.sim.frontend import Source
@@ -67,12 +67,17 @@ def frontend_bound(body: list[LoweredInstr], ua: Uarch, weights: list[float] | N
 
 
 def dependency_bound(
-    body: list[LoweredInstr], iterations: int = 64, paths: list[tuple[int, ...]] | None = None
+    body: list[LoweredInstr],
+    iterations: int = 64,
+    paths: list[tuple[int, ...]] | None = None,
+    growth: dict[str, float] | None = None,
 ) -> tuple[float, list[int]]:
     """Loop-carried latency bound with infinite resources, and the critical recurrence.
 
     Returns cycles per iteration and the body indices of the instructions on the critical chain.
     `paths`: body indices executed in each iteration (cycled), default the whole body.
+    `growth`: filled with, per register, the cycles its value arrives later each iteration (the
+    loop-carried latency through it: carried(acc)).
     """
     type Key = tuple[int, int]  # (iteration, position in that iteration's path): an instruction of
     # an inner loop runs several times per iteration, each execution is its own node
@@ -82,6 +87,7 @@ def dependency_bound(
     pred: dict[Key, Key | None] = {}
     index: dict[Key, int] = {}
     last: dict[int, int] = {}  # iteration -> latest finish
+    snaps: dict[int, dict[str, int]] = {}  # iteration -> when each register's value is ready
     for it in range(iterations):
         for seq, idx in enumerate(paths[it % len(paths)] if paths else full):
             li = body[idx]
@@ -109,8 +115,12 @@ def dependency_bound(
             pred[(it, seq)] = src
             index[(it, seq)] = idx
             last[it] = max(last.get(it, 0), end)
+        if it in (iterations // 2, iterations - 1):
+            snaps[it] = {r: t for r, (t, _) in ready.items()}
 
     hi, lo = iterations - 1, iterations // 2
+    if growth is not None:
+        growth.update({r: (t - snaps[lo].get(r, 0)) / (hi - lo) for r, t in snaps[hi].items()})
     bound = (last[hi] - last[lo]) / (hi - lo)
     if bound < _EPS:
         return 0.0, []
@@ -122,6 +132,36 @@ def dependency_bound(
             chain.add(index[node])
         node = pred.get(node)
     return bound, sorted(chain)
+
+
+def variable_key(fn: IrFunction, name: str) -> str | None:
+    """Where a variable lives, as the simulator names it: its canonical register (rbx, v31), or
+    its frame slot (mem:x29+24); None if it is neither."""
+    where = fn.allocated.get(name) or fn.names.get(name)
+    if where is None:
+        return None
+    if where.startswith("[x29, #"):  # aarch64: a variable in the frame
+        return f"mem:x29+{int(where.removeprefix('[x29, #').rstrip(']'))}"
+    if where.startswith("[rsp"):
+        disp = where.removeprefix("[rsp").rstrip("]").replace(" ", "") or "+0"
+        return f"mem:rsp{int(disp):+d}"
+    info = any_reg_info(where)
+    return info.canonical if info is not None else None
+
+
+def carried_variables(fn: IrFunction, body: list[LoweredInstr]) -> list[str]:
+    """What one iteration hands to the next: the registers (and frame slots) read before being
+    written in the body, and written in it. Named by their variable, else by the register."""
+    written: set[str] = set()
+    read_first: list[str] = []
+    for li in body:
+        for u in li.uops:
+            for r in u.reg_srcs:
+                if r not in written and r not in read_first:
+                    read_first.append(r)
+            written.update(u.writes)
+    names = {variable_key(fn, v): v for v in [*fn.allocated, *fn.names]}
+    return sorted({names.get(r, r) for r in read_first if r in written and r != FLAGS})
 
 
 @dataclass(frozen=True)
@@ -474,7 +514,8 @@ def analyze_loop(
     pb, pset = port_bound(body, weights, taken, ua.taken_branch_ports)
     rename = frontend_bound(body, ua, weights)
     fb = max(rename, delivery)
-    db, chain = dependency_bound(body, paths=paths)
+    growth: dict[str, float] = {}
+    db, chain = dependency_bound(body, paths=paths, growth=growth)
     unfused = pb * len(pset)  # uops that can only go to pset
     fused = sum(max(1, li.fused_uops) * weights[i] for i, li in enumerate(body))
     bounds = [
@@ -555,6 +596,17 @@ def analyze_loop(
         elif e.metric == "frontend":
             got = str(report.source)
             report.expects.append(ExpectResult(e, 0.0, (got == e.word) == (e.op == "=="), word=got))
+        elif e.metric == "carried":
+            key = variable_key(fn, e.arg)
+            if key is None:
+                report.expects.append(ExpectResult(e, 0.0, False, word=f"'{e.arg}' : ni registre ni emplacement"))
+            else:
+                actual = growth.get(key, 0.0)
+                report.expects.append(ExpectResult(e, actual, _check(actual, e.op, e.value)))
+        elif e.metric == "carries":
+            carried = carried_variables(fn, body)
+            declared = set(e.word.split(","))
+            report.expects.append(ExpectResult(e, 0.0, set(carried) == declared, word=", ".join(carried) or "rien"))
         elif e.metric in metrics:
             actual = metrics[e.metric]
             report.expects.append(ExpectResult(e, actual, _check(actual, e.op, e.value)))
