@@ -145,6 +145,9 @@ class _Fn:
     types: dict[str, Type] = field(default_factory=dict)
     arrays: dict[str, tuple[str, int]] = field(default_factory=dict)  # local array -> (element, count)
     array_at: dict[str, int] = field(default_factory=dict)  # local array -> its offset from x29
+    # a vector variable, when the function makes calls: its 16 bytes in the frame (x29 + k), where
+    # it waits during each call (v16-v31 are not preserved, v8-v15 only in their lower half)
+    vec_spill: dict[str, int] = field(default_factory=dict)
     out: list[IrNode] = field(default_factory=list)
     free: list[str] = field(default_factory=lambda: list(AARCH64.pool_gpr))
     free_fp: list[str] = field(default_factory=lambda: list(FP_TEMPS))
@@ -858,17 +861,17 @@ class _Fn:
         its register: nothing else lives there meanwhile. Returns the type of the result."""
         self.forget_addresses()
         sig = self.signature(c)
-        if any(_is_vec(t) for t in self.types.values()):
-            msg = ("aarch64 : un appel dans une fonction qui a des vecteurs : ils sont dans v16-v31, "
-                   "qu'un appel ne préserve pas (de v8-v15, seule la moitié basse l'est)")  # fmt: skip
-            raise UnsupportedError(self.line, msg)
+        spilled = [(f"q{reg[1:]}", self.vec_spill[n]) for n, reg in self.homes.items()
+                   if n in self.vec_spill and isinstance(reg, str)]  # fmt: skip
+        for q, at in spilled:  # the vectors wait in the frame during the call
+            self.emit("str", RegOp(q), _slot(at))
         kinds = [exprs.type_of(p.kind) for p in sig.params] if sig is not None else []
         ints = floats = 0
         for k, a in enumerate(c.args):
             if isinstance(a, s.FnCall):
                 raise _not_yet(self.line, "un appel en argument")
             t = kinds[k] if k < len(kinds) and kinds[k] is not None else self.type_of(a) or U64
-            if _is_float(t):
+            if _is_float(t) or _is_vec(t):
                 if floats == len(AARCH64.arg_gpr):
                     raise _not_yet(self.line, "plus de 8 arguments flottants (la pile)")
                 self.value(a, t, dest=f"v{floats}")
@@ -886,6 +889,8 @@ class _Fn:
         else:
             extern = sig is None or sig.extern
             self.emit("bl", LabelOp(c.fn, extern=extern))
+        for q, at in spilled:
+            self.emit("ldr", RegOp(q), _slot(at))
         return exprs.type_of(sig.ret) if sig is not None and sig.ret else None
 
     # --- conditions -----------------------------------------------------------------------
@@ -1318,6 +1323,16 @@ def _refs(node: object) -> list[s.Ref]:
     return []
 
 
+def _has_call(node: object) -> bool:
+    if isinstance(node, s.FnCall):
+        return True
+    if isinstance(node, (tuple, list)):
+        return any(_has_call(x) for x in node)
+    if dataclasses.is_dataclass(node) and not isinstance(node, type):
+        return any(_has_call(getattr(node, f.name)) for f in dataclasses.fields(node))
+    return False
+
+
 def _walk(stmts: tuple[s.Stmt, ...]) -> list[s.VarDecl]:
     found: list[s.VarDecl] = []
     for st in stmts:
@@ -1354,6 +1369,12 @@ def lower(f: s.Function, signatures: dict[str, s.Function], globals_: dict[str, 
         end = (end + align - 1) // align * align
         fn.array_at[name] = end
         end += size
+    if _has_call(f.body):  # a vector lives across a call: 16 bytes of the frame each, aligned
+        for name, t in fn.types.items():
+            if _is_vec(t) and isinstance(fn.homes.get(name), str):
+                end = (end + 15) // 16 * 16
+                fn.vec_spill[name] = end
+                end += 16
     frame = (end + 15) // 16 * 16
     body = fn.out
     # the prologue: the frame record (x29, x30), then the callee-saved registers it uses

@@ -82,10 +82,56 @@ def test_neon_instruction_selection() -> None:
     assert "dup v31.4s, v8.s[0]" in text and "fmaxnmv s0, v31.4s" in text and "movi v31.2d, #0" in text
 
 
-def test_a_vector_does_not_live_across_a_call() -> None:
-    source = "extern fn g()\nfn f() {\n    var v: f32x4 = 0\n    g()\n}\n"
-    _, diags = sema.analyze(parser.parse(source), target=AARCH64)
-    assert any("qu'un appel ne préserve pas" in d.message for d in diags)
+ACROSS_CALLS = """fn noisy(k: f32) -> f32 {
+    var v: f32x4 = splat(k)               // in v31, v30... like the caller's vectors
+    var w: f32x4 = v * v
+    var s: f32 = hsum(w)
+    return s
+}
+
+fn keep(a: ptr<f32>, n: u64) -> f32 {
+    var acc: f32x4 = 0
+    var extra: f32 = 0
+    var i: u64 = 0
+    while (i < n) {
+        acc = acc + a[i]
+        extra = extra + noisy(2.0)        // the vectors wait in the frame meanwhile
+        i += 4
+    }
+    var s: f32 = hsum(acc)
+    return s + extra
+}
+
+global A: [f32; 16]
+
+test "un vecteur traverse un appel" {
+    var k: u64 = 0
+    while (k < 16) {
+        A[k] = f32(k)
+        k += 1
+    }
+    assert(keep(&A[0], 16) == 184.0)      // 0 + 1 + ... + 15 = 120, et 4 appels de 16
+}
+"""
+
+
+def test_a_vector_lives_across_a_call_in_the_frame() -> None:
+    """v16-v31 are not preserved by a call (v8-v15 in their lower half only): each vector waits
+    in 16 bytes of the frame (str q / ldr q around the bl)."""
+    program, diags = sema.analyze(parser.parse(ACROSS_CALLS), target=AARCH64)
+    assert not diags, diags
+    text = codegen.generate(program, "a.cl")
+    keep = text[text.index("keep:") :]
+    assert "str q31, [x29, #" in keep and "ldr q31, [x29, #" in keep
+
+
+@needs_qemu
+def test_a_vector_across_calls_runs_under_qemu(tmp_path: Path) -> None:
+    path = tmp_path / "a.cl"
+    path.write_text(ACROSS_CALLS)
+    for target in ("aarch64", "x86_64"):
+        outcomes, diags, _ = testing.run(path, target=target)
+        assert not diags and outcomes and all(o.ok for o in outcomes), (target, outcomes)
 
 
 def test_a_file_for_x86_is_not_compiled_for_aarch64() -> None:

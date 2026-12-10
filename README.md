@@ -1400,8 +1400,10 @@ montre ce qui diffère :
 
 Le 256 bits de x86 (`f32x8`) est refusé sur aarch64 plutôt que découpé en deux registres en
 silence : la largeur de la machine reste visible. Un vecteur vit dans v16-v31, qu'un appel
-ne préserve pas (de v8-v15, seule la moitié basse l'est) : une fonction qui a des vecteurs
-et fait un appel est refusée.
+ne préserve pas (de v8-v15, seule la moitié basse l'est) : dans une fonction qui fait des
+appels, chaque vecteur a 16 octets dans le cadre, et y attend pendant l'appel (`str q31,
+[x29, #64]` avant le `bl`, `ldr q31` après : deux accès mémoire par vecteur et par appel,
+visibles dans le simulateur).
 
 **Les recherches (`@vectorize`) sur NEON.** `while (i < n && a[i] OP x) { i += 1 }` avec
 `@vectorize` teste un vecteur par tour sur les deux cibles : 8 f32 ou 32 octets sur x86, 4 f32
