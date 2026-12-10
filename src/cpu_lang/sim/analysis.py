@@ -71,6 +71,7 @@ def dependency_bound(
     iterations: int = 64,
     paths: list[tuple[int, ...]] | None = None,
     growth: dict[str, float] | None = None,
+    forwards: Forwards | None = None,
 ) -> tuple[float, list[int]]:
     """Loop-carried latency bound with infinite resources, and the critical recurrence.
 
@@ -78,6 +79,8 @@ def dependency_bound(
     `paths`: body indices executed in each iteration (cycled), default the whole body.
     `growth`: filled with, per register, the cycles its value arrives later each iteration (the
     loop-carried latency through it: carried(acc)).
+    `forwards`: the store -> load pairs of the memory profile: a load that reads what an older
+    store wrote waits for its data (a chain through memory: b[i] = a[i] + 1 with b = a + 8).
     """
     type Key = tuple[int, int]  # (iteration, position in that iteration's path): an instruction of
     # an inner loop runs several times per iteration, each execution is its own node
@@ -88,6 +91,7 @@ def dependency_bound(
     index: dict[Key, int] = {}
     last: dict[int, int] = {}  # iteration -> latest finish
     snaps: dict[int, dict[str, int]] = {}  # iteration -> when each register's value is ready
+    stored: dict[tuple[int, int], tuple[int, Key]] = {}  # (iteration, body index) -> its store's data ready
     for it in range(iterations):
         for seq, idx in enumerate(paths[it % len(paths)] if paths else full):
             li = body[idx]
@@ -107,7 +111,13 @@ def dependency_bound(
                 for j in u.uop_srcs:
                     if done[j][0] > start or (done[j][0] == start and src is None):
                         start, src = done[j]
+                if u.kind is UopKind.LOAD and forwards is not None and (hit := forwards(it, idx)) is not None:
+                    data = stored.get((hit[0], hit[1]))
+                    if data is not None and data[0] > start:
+                        start, src = data
                 done.append((start + u.latency, src))
+                if u.kind is UopKind.STORE_DATA:
+                    stored[(it, idx)] = (start + u.latency, (it, seq))
                 for wr in u.writes:
                     ready[wr] = (start + u.latency, (it, seq))
             end, src = max(done, default=(0, None), key=lambda d: d[0])
@@ -149,9 +159,10 @@ def variable_key(fn: IrFunction, name: str) -> str | None:
     return info.canonical if info is not None else None
 
 
-def carried_variables(fn: IrFunction, body: list[LoweredInstr]) -> list[str]:
+def carried_variables(fn: IrFunction, body: list[LoweredInstr], forwards: Forwards | None = None) -> list[str]:
     """What one iteration hands to the next: the registers (and frame slots) read before being
-    written in the body, and written in it. Named by their variable, else by the register."""
+    written in the body, and written in it. Named by their variable, else by the register;
+    "memoire" when a load reads what an earlier iteration stored (`forwards`)."""
     written: set[str] = set()
     read_first: list[str] = []
     for li in body:
@@ -161,7 +172,13 @@ def carried_variables(fn: IrFunction, body: list[LoweredInstr]) -> list[str]:
                     read_first.append(r)
             written.update(u.writes)
     names = {variable_key(fn, v): v for v in [*fn.allocated, *fn.names]}
-    return sorted({names.get(r, r) for r in read_first if r in written and r != FLAGS})
+    carried = {names.get(r, r) for r in read_first if r in written and r != FLAGS}
+    loads = [k for k, li in enumerate(body) if any(u.kind is UopKind.LOAD for u in li.uops)]
+    if forwards is not None and any(
+        (hit := forwards(it, k)) is not None and hit[0] < it for it in range(2, 10) for k in loads
+    ):
+        carried.add("memoire")
+    return sorted(carried)
 
 
 @dataclass(frozen=True)
@@ -515,7 +532,8 @@ def analyze_loop(
     rename = frontend_bound(body, ua, weights)
     fb = max(rename, delivery)
     growth: dict[str, float] = {}
-    db, chain = dependency_bound(body, paths=paths, growth=growth)
+    fw = _forwards(body, instrs, prof) if prof is not None and prof.forwards else None
+    db, chain = dependency_bound(body, paths=paths, growth=growth, forwards=fw)
     unfused = pb * len(pset)  # uops that can only go to pset
     fused = sum(max(1, li.fused_uops) * weights[i] for i, li in enumerate(body))
     bounds = [
@@ -544,7 +562,7 @@ def analyze_loop(
         spans=spans,
         measure_from=measure_from,
         fetch=(fetch := fetch_factory() if fetch_factory else None),
-        forwards=_forwards(body, instrs, prof) if prof is not None and prof.forwards else None,
+        forwards=fw,
     )
     report = LoopReport(
         fn.name, loop, ua, body, bounds, chain, sim, memory=prof, memory_error="; ".join(errors) or None,
@@ -616,7 +634,7 @@ def analyze_loop(
                 actual = sum(b.executions * share[e.metric](b) for b in mine) / execs
                 report.expects.append(ExpectResult(e, actual, _check(actual, e.op, e.value)))
         elif e.metric == "carries":
-            carried = carried_variables(fn, body)
+            carried = carried_variables(fn, body, fw)
             declared = set(e.word.split(","))
             report.expects.append(ExpectResult(e, 0.0, set(carried) == declared, word=", ".join(carried) or "rien"))
         elif e.metric in metrics:

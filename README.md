@@ -109,6 +109,15 @@ chaîne de `vfmadd231ps` sur Golden Cove, 2 pour une chaîne de `fmla` sur le Ne
 (l'accumulateur y arrive en avance), et `carried(i)` 0 sur Golden Cove, qui fait `add rax, 4`
 au renommage.
 
+**Deux pointeurs, une même mémoire.** `@data(b = a, b.offset = 8)` place `b` dans le tampon
+de `a`, un élément plus loin : `b[i] = a[i] + 1` relit alors à chaque tour ce que le tour
+précédent vient d'écrire. Le simulateur suit les adresses : le transfert store → load entre
+dans la borne de dépendances (6 cycles par tour au lieu de 1 sur Golden Cove), `@carries`
+nomme `memoire`, et `cpu-lang bench` passe au programme deux pointeurs dans le même tampon.
+À l'inverse, `dst: ptr<f32> noalias` déclare qu'aucun autre paramètre n'atteint la mémoire
+de `dst` : un `@data` qui fait se chevaucher les deux zones est une erreur (comme
+`align N` contre `a.offset`).
+
 ## Le langage (v0)
 
 | Élément | Syntaxe |
@@ -119,7 +128,7 @@ au renommage.
 | variable typée | `var acc: f32x8 = 0` (registre choisi par l'allocateur), `var i: i64 in rcx` (type + registre) ; paramètres `fn f(p: ptr, n: i64)` |
 | planification | `schedule dot8 = dot(U = 8)` : la fonction avec d'autres valeurs de ses constantes comptime de tête |
 | répétition | `comptime U = 4`, `comptime for k in 0..U { var acc#k: f32x8 = 0 }` : copié à la compilation ; `acc#r#q` → `acc1_0`, `acc#r#0` → `acc1_0` (un nombre vaut pour lui-même) |
-| pointeur typé | `a: ptr<f32>`, `a[i + 8]` → `[a + i*4 + 32]` ; `a: ptr<f32> align 32` (hypothèse vérifiée) |
+| pointeur typé | `a: ptr<f32>`, `a[i + 8]` → `[a + i*4 + 32]` ; `a: ptr<f32> align 32` (hypothèse vérifiée) ; `dst: ptr<f32> noalias` (aucun autre paramètre n'atteint sa mémoire) |
 | réduction | `s = sum(i in 0..n, unroll = U) a[i] * b[i]` (ou `max`, `min`), `k = count(i in 0..n) a[i] > b[i]` : boucle principale, `hsum`, reste générés |
 | élément par élément | `for i in 0..n, unroll = U { c[i] = a[i] * b[i] }` : boucle vectorielle + reste générés |
 | expression | `acc += x * [b + i*4]`, `h = (h ^ k) * 31 + (k >> 7)`, `[p + 8] += 1` ; voir « Couche haut niveau » |
@@ -1797,7 +1806,8 @@ Non modélisés : les limites par ligne de l'uop cache, les pénalités de préf
 longueur, les restrictions du décodeur complexe.
 
 Hypothèses actuelles : pas d'aliasing store→load, sauf sur les emplacements fixes de la pile
-(`[rsp ± k]` : spill), reliés comme des registres ;
+(`[rsp ± k]` : spill), reliés comme des registres, et entre les adresses que `@data` rend
+communes ;
 sans `@data`, loads toujours en L1. Latences et débits des caches : approximations
 (Chips and Cheese, Intel), à calibrer avec `cpu-lang bench`.
 

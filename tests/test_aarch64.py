@@ -288,7 +288,7 @@ def _loops(nodes: list) -> list:  # type: ignore[type-arg]
     return out
 
 
-@pytest.mark.parametrize("example", ["cores.cl", "data.cl", "structs.cl", "types.cl", "vm.cl", "vec128.cl"])
+@pytest.mark.parametrize("example", ["cores.cl", "data.cl", "structs.cl", "types.cl", "vm.cl", "vec128.cl", "alias.cl"])
 def test_the_interpreter_follows_both_targets_alike(example: str) -> None:
     """The simulator's interpreter on the aarch64 code: per loop, the same iterations, the same
     memory accesses (count) and the same branch outcomes as on the x86 code."""
@@ -317,7 +317,7 @@ def _program(example: str, target: str) -> Program:
     return program
 
 
-@pytest.mark.parametrize("example", ["cores.cl", "structs.cl", "data.cl", "vec128.cl"])
+@pytest.mark.parametrize("example", ["cores.cl", "structs.cl", "data.cl", "vec128.cl", "alias.cl"])
 def test_the_contracts_hold_on_the_neoverse_n2(example: str) -> None:
     """The simulator on aarch64 code and the N2 model: the examples' @expect (false sharing,
     useful bytes, store forwarding, cycles) hold there too."""

@@ -327,7 +327,7 @@ def _iterations(program: Program, fn: IrFunction, loop: IrLoop) -> int:
 
 
 def _harness_args(fn: IrFunction) -> tuple[list[int], list[int], list[tuple[str, bytes, int]]]:
-    """Per System V position: kind (0 value, 1 global, 2 buffer) and value; the buffers (name,
+    """Per System V position: kind (0 value, 1 global, 2 buffer, 3 inside a buffer) and value; the buffers (name,
     contents, page offset). As `interp.setup` places them for the simulation."""
     import struct  # noqa: PLC0415
 
@@ -341,6 +341,7 @@ def _harness_args(fn: IrFunction) -> tuple[list[int], list[int], list[tuple[str,
     order = [g.name for g in fn.globals.values()]
     kinds, values = [0] * 6, [0] * 6
     buffers: list[tuple[str, bytes, int]] = []
+    aliased: list[tuple[int, str, int]] = []
     for name, reg in fn.params.items():
         info = any_reg_info(fn.entry_regs.get(name, reg))  # where the caller puts it: rdi, before `mov r13, rdi`
         if info is None or info.canonical not in args:
@@ -349,6 +350,9 @@ def _harness_args(fn: IrFunction) -> tuple[list[int], list[int], list[tuple[str,
         dist = fn.contents.get(name)
         if name in fn.data:
             values[pos] = fn.data[name] & (1 << 64) - 1
+        elif dist is not None and dist.symbol in fn.params:  # @data(b = a): inside a's buffer
+            at = fn.data.get(f"{name}.offset", 0) - fn.data.get(f"{dist.symbol}.offset", 0)
+            aliased.append((pos, dist.symbol, at))
         elif dist is not None and dist.symbol is not None:
             kinds[pos], values[pos] = 1, order.index(dist.symbol)
         elif name in by_name:
@@ -366,6 +370,11 @@ def _harness_args(fn: IrFunction) -> tuple[list[int], list[int], list[tuple[str,
                     out += (raw or 0).to_bytes(elem, "little")
             kinds[pos], values[pos] = 2, len(buffers)
             buffers.append((name, bytes(out), fn.data.get(f"{name}.offset", 0) % 4096))
+    names = [b[0] for b in buffers]
+    for pos, target, at in aliased:  # kind 3: buffer index (high 32 bits) and byte offset (low 32)
+        if target not in names or not 0 <= at < 1 << 32:
+            raise BenchError(f"{fn.name}: @data, '{target}' n'a pas de tampon (ou décalage négatif)")
+        kinds[pos], values[pos] = 3, names.index(target) << 32 | at
     return kinds, values, buffers
 
 

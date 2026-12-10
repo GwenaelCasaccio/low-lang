@@ -755,6 +755,34 @@ def _check_alignment(fn: _Fn, f: s.Function) -> None:
 PAGE = 4096
 
 
+def check_noalias(f: s.Function) -> list[tuple[int, str]]:
+    """`noalias` on pointers only; `@data(b = a)` (b inside a's buffer, `b.offset` bytes on)
+    must not give a noalias pointer a zone another parameter also reaches."""
+    out: list[tuple[int, str]] = []
+    params = {p.name: p for p in f.params}
+    data = dict(f.data)
+    for p in f.params:
+        t = exprs.type_of(p.kind)
+        if p.noalias and (t is None or (t.name != "ptr" and t.pointee is None)):
+            out.append((p.line, f"noalias : '{p.name}' n'est pas un pointeur (ptr, ptr<T>)"))
+    length = max((v for k, v in data.items() if "." not in k and k not in ("page_kib", "threads")), default=1 << 16)
+    for name, dist in f.contents:
+        if dist.kind != "global" or dist.symbol not in params:
+            continue
+        target = params[dist.symbol]
+        if dist.symbol == name or dict(f.contents).get(dist.symbol, dist).symbol in params:
+            out.append((f.line, f"@data({name} = {dist.symbol}) : '{dist.symbol}' doit avoir son propre tampon"))
+            continue
+        gap = data.get(f"{name}.offset", 0) - data.get(f"{dist.symbol}.offset", 0)
+        tt = exprs.type_of(target.kind)
+        elem = exprs.ELEM_SIZE.get(tt.pointee or "u64", 8) if tt is not None else 8
+        if abs(gap) < length * elem and (params[name].noalias or target.noalias):
+            which = name if params[name].noalias else dist.symbol
+            out.append((f.line, f"@data({name} = {dist.symbol}, {name}.offset = {gap}) : les zones de {name} et "
+                                f"{dist.symbol} se chevauchent, alors que `{which}` est déclaré noalias"))  # fmt: skip
+    return out
+
+
 def _check_expect(fn: _Fn, e: s.Expect, loop: s.Loop) -> None:
     from cpu_lang.uarch import UARCHS  # noqa: PLC0415  (the models import ir, not sema)
 
@@ -1224,9 +1252,13 @@ def _x86(module: s.Module, diags: list[Diagnostic], avx512: bool) -> tuple[Progr
             if name not in ("page_kib", "threads") and base not in params:
                 fn.error(f.line, f"@data: '{name}' n'est pas un paramètre de {f.name}")
         _check_alignment(fn, f)
+        for line, msg in check_noalias(f):
+            fn.error(line, msg)
         for _name, dist in f.contents:
             if dist.kind not in DISTRIBUTIONS:
                 fn.error(f.line, f"@data: contenu '{dist.kind}' inconnu ({', '.join(DISTRIBUTIONS)})")
+            elif dist.kind == "global" and dist.symbol in params:
+                pass  # @data(b = a): b points into a's buffer (check_noalias)
             elif dist.kind == "global" and not any(g.name == dist.symbol and g.symbol for g in module.globals):
                 fn.error(f.line, f"@data({_name} = {dist.symbol}) : '{dist.symbol}' n'est pas un tableau global")
             elif len(dist.args) != DISTRIBUTIONS[dist.kind]:

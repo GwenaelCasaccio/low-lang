@@ -628,6 +628,7 @@ def setup(fn: IrFunction, data: dict[str, int]) -> tuple[dict[str, int], list[Bu
     data = {k: v for k, v in data.items() if k not in ("page_kib", "threads") and not k.endswith(".stride")}
     length = max(data.values(), default=1 << 16)
     placed = _global_bases(fn)
+    aliases: list[tuple[str, str, str]] = []  # @data(b = a): b inside a's buffer
     for name, reg in fn.params.items():
         if name in fn.stack_args:
             continue
@@ -635,6 +636,8 @@ def setup(fn: IrFunction, data: dict[str, int]) -> tuple[dict[str, int], list[Bu
         assert info is not None
         if name in data:
             regs[info.canonical] = data[name] & MASK
+        elif (dist := fn.contents.get(name)) is not None and dist.symbol in fn.params:
+            aliases.append((name, info.canonical, dist.symbol))
         elif (dist := fn.contents.get(name)) is not None and dist.symbol is not None:
             regs[info.canonical] = placed[dist.symbol]  # @data(code = PROG): the address of the global
         elif info.canonical in address_regs or name in fn.contents:
@@ -643,6 +646,10 @@ def setup(fn: IrFunction, data: dict[str, int]) -> tuple[dict[str, int], list[Bu
             base = BUFFER_BASE + len(buffers) * BUFFER_STRIDE + data.get(f"{name}.offset", 0)
             buffers.append(Buffer(name, base, fn.contents.get(name), length, elem=fn.elems.get(name, 8)))
             regs[info.canonical] = base
+    by_name = {b.name: b for b in buffers}
+    for name, canonical, target in aliases:  # `b.offset` bytes past a's start (a's own offset included)
+        if target in by_name:
+            regs[canonical] = by_name[target].base + data.get(f"{name}.offset", 0) - data.get(f"{target}.offset", 0)
     for name, abi in fn.entry_regs.items():  # copied out of its ABI register at the entry (mov r13, rdi)
         info, abi_info = any_reg_info(fn.params.get(name, "")), any_reg_info(abi)
         if info is not None and abi_info is not None and info.canonical in regs:

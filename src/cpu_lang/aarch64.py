@@ -28,6 +28,7 @@ import struct
 from dataclasses import dataclass, field
 
 from cpu_lang import codegen, exprs, isa
+from cpu_lang import sema as sema_checks
 from cpu_lang import syntax as s
 from cpu_lang.exprs import ELEM_SIZE, STRUCTS, TYPES, Type
 from cpu_lang.ir import (
@@ -1249,6 +1250,8 @@ def _walk(stmts: tuple[s.Stmt, ...]) -> list[s.VarDecl]:
 
 def lower(f: s.Function, signatures: dict[str, s.Function], globals_: dict[str, s.Global]) -> IrFunction:
     fn = _Fn(f, signatures, globals_)
+    for line, msg in sema_checks.check_noalias(f):
+        raise UnsupportedError(line, msg)
     fn.addressed = {r.target.ident for r in _refs(f.body) if isinstance(r.target, s.Name)}
     for p in f.params:
         if p.pin is not None:

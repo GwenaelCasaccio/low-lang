@@ -136,3 +136,52 @@ def test_misused_branch_contracts(attr: str, message: str) -> None:
     source = BRANCHES.replace("@branch(mispredict_rate >= 0.3, true_rate <= 0.6)", attr)
     with pytest.raises(Exception, match=message):
         parser.parse(source)
+
+
+ALIAS = """\
+@data(n = 1024, a = uniform(0, 255), b = a, b.offset = 8)
+fn shift(a: ptr<u64>, b: ptr<u64>, n: u64) {
+    var i: u64 = 0
+    @carries(i, memoire)
+    while (i < n) {
+        b[i] = a[i] + 1
+        i += 1
+    }
+}
+"""
+
+
+@pytest.mark.parametrize("target", [X86_64, AARCH64], ids=["x86_64", "aarch64"])
+def test_two_parameters_in_one_buffer(target: Target) -> None:
+    """@data(b = a, b.offset = 8): b is a's next element. Each iteration reads what the one
+    before stored: a chain through memory, in the dependency bound and in @carries."""
+    report = _report(ALIAS, target)
+    assert [(r.expect.metric, r.ok, r.word) for r in report.expects] == [("carries", True, "i, memoire")]
+    assert report.bottleneck.kind == "dépendances" and report.cycles_per_iter >= 5
+
+
+def test_the_harness_places_a_parameter_inside_another_buffer() -> None:
+    from cpu_lang.bench import _harness_args
+
+    program, _ = sema.analyze(parser.parse(ALIAS), target=X86_64)
+    kinds, values, buffers = _harness_args(program.functions[0])
+    assert kinds[:2] == [2, 3] and values[1] == 0 << 32 | 8 and [b[0] for b in buffers] == ["a"]
+
+
+@pytest.mark.parametrize("target", [X86_64, AARCH64], ids=["x86_64", "aarch64"])
+@pytest.mark.parametrize(
+    ("change", "message"),
+    [
+        (("b: ptr<u64>,", "b: ptr<u64> noalias,"), "se chevauchent, alors que `b` est déclaré noalias"),
+        (("n: u64)", "n: u64 noalias)"), "noalias : 'n' n'est pas un pointeur"),
+    ],
+)
+def test_noalias_against_data(target: Target, change: tuple[str, str], message: str) -> None:
+    _, diags = sema.analyze(parser.parse(ALIAS.replace(*change)), target=target)
+    assert any(message in d.message for d in diags), diags
+
+
+def test_noalias_holds_when_the_zones_are_apart() -> None:
+    source = ALIAS.replace("b: ptr<u64>,", "b: ptr<u64> noalias,").replace("b.offset = 8", "b.offset = 16384")
+    _, diags = sema.analyze(parser.parse(source), target=X86_64)
+    assert not [d for d in diags if d.level.name == "ERROR"], diags

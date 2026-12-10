@@ -102,7 +102,7 @@ jobs:
           uv run cpu-lang test examples/vec128.cl --target aarch64
       - name: Mesure (cntvct_el0) contre le simulateur du N2
         run: |
-          for f in structs data cores types vm vec128; do
+          for f in structs data cores types vm vec128 alias; do
             COLUMNS=200 uv run cpu-lang bench "examples/$f.cl" --target aarch64 2>&1 | tee -a bench.txt
           done
           {

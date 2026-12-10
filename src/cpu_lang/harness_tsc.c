@@ -141,7 +141,8 @@ int main(int argc, char **argv) {
     for (int i = 0; i < 6; i++)
         args[i] = ARG_KIND[i] == 0   ? ARG_VALUE[i]
                   : ARG_KIND[i] == 1 ? table[2 * ARG_VALUE[i]]
-                                     : (uint64_t)bufs[ARG_VALUE[i]];
+                  : ARG_KIND[i] == 2 ? (uint64_t)bufs[ARG_VALUE[i]]
+                                     : (uint64_t)bufs[ARG_VALUE[i] >> 32] + (ARG_VALUE[i] & 0xffffffffu);  // @data(b = a)
 
     // the cost of timing an empty call, subtracted
     uint64_t empty = UINT64_MAX;
