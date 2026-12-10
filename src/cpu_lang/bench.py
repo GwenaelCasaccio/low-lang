@@ -344,7 +344,10 @@ def _harness_args(fn: IrFunction) -> tuple[list[int], list[int], list[tuple[str,
     kinds, values = [0] * 6, [0] * 6
     buffers: list[tuple[str, bytes, int]] = []
     aliased: list[tuple[int, str, int]] = []
+    floats = _float_params(fn)
     for name, reg in fn.params.items():
+        if name in floats:
+            continue  # in a vector register: _float_args
         info = any_reg_info(fn.entry_regs.get(name, reg))  # where the caller puts it: rdi, before `mov r13, rdi`
         if info is None or info.canonical not in args:
             raise BenchError(f"{fn.name}: le paramètre '{name}' ({reg}) n'est pas un entier ou un pointeur")
@@ -378,6 +381,35 @@ def _harness_args(fn: IrFunction) -> tuple[list[int], list[int], list[tuple[str,
             raise BenchError(f"{fn.name}: @data, '{target}' n'a pas de tampon (ou décalage négatif)")
         kinds[pos], values[pos] = 3, names.index(target) << 32 | at
     return kinds, values, buffers
+
+
+def _float_params(fn: IrFunction) -> list[str]:
+    """The f32 / f64 parameters, in order: the n-th is in the n-th vector register (xmm / v)."""
+    return [name for name, kind, _, param in fn.variables if param and kind in ("f32", "f64")]
+
+
+def _float_args(fn: IrFunction) -> list[int]:
+    """The bits of the eight float arguments (xmm0-7 / v0-v7), passed by the harness as doubles:
+    an f64 whole, an f32 in the low 32 bits (what the callee reads). @data(x = 2000): 2000.0."""
+    import struct  # noqa: PLC0415
+
+    from cpu_lang.exprs import type_of  # noqa: PLC0415
+
+    kinds = {name: kind for name, kind, _, param in fn.variables if param}
+    vectors = [n for n, k in kinds.items() if (t := type_of(k)) is not None and t.cls.value == "vec" and not t.scalar]
+    if vectors:
+        raise BenchError(f"{fn.name}: le paramètre '{vectors[0]}' est un vecteur, non géré par le harnais")
+    names = _float_params(fn)
+    if len(names) > 8:
+        raise BenchError(f"{fn.name}: plus de 8 paramètres flottants (passés sur la pile), non géré")
+    bits = [0] * 8
+    for k, name in enumerate(names):
+        value = float(fn.data.get(name, 0))
+        if kinds[name] == "f32":
+            bits[k] = struct.unpack("<I", struct.pack("<f", value))[0]
+        else:
+            bits[k] = struct.unpack("<Q", struct.pack("<d", value))[0]
+    return bits
 
 
 def _globals_asm(fn: IrFunction) -> str:
@@ -432,6 +464,7 @@ def build_whole(program: Program, fn: IrFunction, workdir: Path) -> tuple[Path, 
         .replace("@NGLOBAL@", str(len(restore)))
         .replace("@ARG_KIND@", ", ".join(map(str, kinds)))
         .replace("@ARG_VALUE@", ", ".join(f"{v}ULL" for v in values))
+        .replace("@FARG_BITS@", ", ".join(f"{v}ULL" for v in _float_args(fn)))
         .replace("@BUF_BYTES@", ", ".join(str(len(b)) for _, b, _ in buffers) or "0")
         .replace("@BUF_OFFSET@", ", ".join(str(o) for _, _, o in buffers) or "0")
         .replace("@RESTORE@", ", ".join(map(str, restore)) or "0")

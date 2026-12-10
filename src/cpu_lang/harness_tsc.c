@@ -30,12 +30,15 @@
 #define NGLOBAL @NGLOBAL@
 static const int ARG_KIND[6] = {@ARG_KIND@};          // 0: value, 1: global k, 2: buffer k
 static const uint64_t ARG_VALUE[6] = {@ARG_VALUE@};   // the value, or k
+static const uint64_t FARG_BITS[8] = {@FARG_BITS@};   // xmm0-7 / v0-v7: an f64, or an f32 in the low 32 bits
 static const size_t BUF_BYTES[] = {@BUF_BYTES@};      // contents, from the data file, in order
 static const size_t BUF_OFFSET[] = {@BUF_OFFSET@};    // bytes after a page boundary (@data x.offset)
 static const int RESTORE[] = {@RESTORE@};             // per global: 1 if writable (.data, .bss), 0 (.rodata)
 // ---------------------------------------------------------------------------
 
-extern void FN(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
+// six integers and eight doubles: System V and AAPCS64 count them apart, so each lands in its register
+extern void FN(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t,
+               double, double, double, double, double, double, double, double);
 extern void cpulang_bench_globals(uint64_t *table);  // generated assembly: (address, bytes) per global
 extern void cpulang_bench_empty(void);               // `ret`: the cost of timing a call
 
@@ -144,6 +147,9 @@ int main(int argc, char **argv) {
                   : ARG_KIND[i] == 2 ? (uint64_t)bufs[ARG_VALUE[i]]
                                      : (uint64_t)bufs[ARG_VALUE[i] >> 32] + (ARG_VALUE[i] & 0xffffffffu);  // @data(b = a)
 
+    double fargs[8];
+    memcpy(fargs, FARG_BITS, sizeof fargs);  // the bits as they are (an f32 in the low half of a double)
+
     // the cost of timing an empty call, subtracted
     uint64_t empty = UINT64_MAX;
     for (int r = 0; r < 1000; r++) {
@@ -169,7 +175,7 @@ int main(int argc, char **argv) {
                 if (RESTORE[g]) memcpy((void *)table[2 * g], saved[g], table[2 * g + 1]);
             for (int k = 0; k < NBUF; k++) memcpy(bufs[k], images[k], BUF_BYTES[k]);
             uint64_t t0 = tsc_start();
-            FN(args[0], args[1], args[2], args[3], args[4], args[5]);
+            FN(args[0], args[1], args[2], args[3], args[4], args[5], fargs[0], fargs[1], fargs[2], fargs[3], fargs[4], fargs[5], fargs[6], fargs[7]);
             uint64_t t1 = tsc_stop();
             uint64_t d = t1 - t0 > empty ? t1 - t0 - empty : 0;
             if (d < fastest) fastest = d;

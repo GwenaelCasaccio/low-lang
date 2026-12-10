@@ -405,13 +405,13 @@ def test_vectorize_searches_with_neon() -> None:
 
 
 def test_the_interpreter_follows_a_neon_search() -> None:
-    """ramp(0, 1): 2001 is the first above 2000, in the vector 500 (elements 2000..2003); and a
+    """ramp(0, 1): 8001 is the first above 8000, in the vector 2000 (elements 8000..8003); and a
     byte found in the third vector of 16."""
     from cpu_lang.sim.interp import execute
 
     program = _program("search.cl", "aarch64")
     fn = next(f for f in program.functions if f.name == "first_above")
-    assert execute(fn, fn.loops()[0], dict(fn.data), 10_000).iterations == 501
+    assert execute(fn, fn.loops()[0], dict(fn.data), 10_000).iterations == 2001
     source = """@data(n = 4096, s = ramp(0, 1), c = 37)
 fn find(s: ptr<u8>, n: u64, c: u8) -> u64 {
     var i: u64 = 0

@@ -1420,7 +1420,7 @@ registre général, 4 bits par octet (`examples/search.cl`) :
 
 Pour `a[i] <= x` : `fcmge` (opérandes échangés) puis `mvn`, pour qu'un NaN arrête la recherche
 comme sur x86. L'interpréteur suit ces lanes (le vecteur qui arrête la boucle est le bon :
-501e tour pour 2001 dans `ramp(0, 1)`). Sur le N2 de la CI : 2,09 cycles par test de 16
+2001e tour pour 8001 dans `ramp(0, 1)`). Sur le N2 de la CI : 2,09 cycles par test de 16
 octets, 2,39 par test de 4 i32 ; le simulateur 1,99 et 2,41. Le modèle de LLVM fait occuper M0
 3 cycles à `fmov x, d` (3,00 par test) ; le guide d'Arm le place sur V1 en 2 cycles,
 pipeliné, et la mesure lui donne raison.
@@ -1475,7 +1475,7 @@ chacun sur le N2), comme `rdtsc` sur x86. Sur une machine arm64 le programme est
 par le `cc` du système ; ailleurs par le compilateur croisé et exécuté sous qemu, et le
 rapport prévient que ces temps sont ceux de l'émulateur. La CI a un job sur le runner arm64
 de GitHub (`ubuntu-24.04-arm`, un Azure Cobalt 100 : des cœurs Neoverse N2) : il exécute
-les tests de `vm.cl` et `vec128.cl` nativement, puis mesure les exemples portables contre le simulateur
+les tests de `vm.cl`, `regvm.cl`, `vec128.cl` et `search.cl` nativement, puis mesure les exemples portables contre le simulateur
 et publie le tableau dans le résumé du job.
 
 Outils : `sudo apt install gcc-aarch64-linux-gnu qemu-user` (le compilateur croisé lie avec
@@ -1937,7 +1937,9 @@ cpu-lang bench examples/regvm.cl -f run --uarch all   # un P-core et un E-core
 
 - **l'appel entier**, avec les valeurs de la simulation : `@data(code = COLLATZ)` passe
   l'adresse de la globale, `a = uniform(0, 255)` un tampon au même contenu octet pour octet,
-  au même décalage dans sa page. Globales et tampons reprennent leur état initial avant
+  au même décalage dans sa page, `x = 2000` sur un `f32` 2000.0 dans xmm0 / s0 (le harnais
+  déclare 6 entiers et 8 doubles : System V et AAPCS64 les comptent à part ; un f32 est passé
+  dans les 32 bits bas d'un double). Globales et tampons reprennent leur état initial avant
   chaque appel (hors chronométrage).
 - **des cycles cœur, pas du temps** : le TSC compte à fréquence fixe ; chaque essai mesure
   l'horloge du cœur par une chaîne de `add rax, rdx` dépendants (1 cycle chacun, avant et

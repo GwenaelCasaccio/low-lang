@@ -63,3 +63,29 @@ def test_harness_compiles(examples: Path, tmp_path: Path) -> None:
     program = compile_ok((examples / "sum.cl").read_text())
     exe = bench.build_harness(program, program.functions[0], tmp_path)
     assert exe.exists()
+
+
+def test_float_parameters_go_to_the_harness_as_bits() -> None:
+    """f32 / f64 parameters: the n-th in the n-th vector register, as the bits of a double (an f32
+    in the low 32 bits, what the callee reads); the integers keep their six registers."""
+    import struct
+
+    from cpu_lang import bench, parser, sema
+
+    source = """@data(n = 64, k = 3, d = 2)
+fn mixed(a: ptr<f32>, k: f32, n: u64, d: f64) {
+    var i: u64 = 0
+    while (i < n) {
+        a[i] = a[i] * k
+        i += 1
+    }
+}
+"""
+    program, _ = sema.analyze(parser.parse(source))
+    fn = program.functions[0]
+    bits = bench._float_args(fn)
+    assert bits[0] == struct.unpack("<I", struct.pack("<f", 3.0))[0]
+    assert bits[1] == struct.unpack("<Q", struct.pack("<d", 2.0))[0]
+    assert bits[2:] == [0] * 6
+    kinds, values, _ = bench._harness_args(fn)
+    assert kinds[:2] == [2, 0] and values[1] == 64  # a: a buffer (rdi), n: 64 (rsi)

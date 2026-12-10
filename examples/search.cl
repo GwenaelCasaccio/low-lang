@@ -11,8 +11,8 @@
 //   cpu-lang sim examples/search.cl --target aarch64
 import std.str
 
-// le premier au-dessus de x : 2001, dans le vecteur 250 (x86, 8 f32) ou 500 (aarch64, 4 f32)
-@data(n = 4096, x = 2000, a = ramp(0, 1))
+// le premier au-dessus de x : 8001, dans le vecteur 1000 (x86, 8 f32) ou 2000 (aarch64, 4 f32)
+@data(n = 16384, x = 8000, a = ramp(0, 1))
 fn first_above(a: ptr<f32>, n: u64, x: f32) -> u64 {
     var i: u64 = 0
     @vectorize
