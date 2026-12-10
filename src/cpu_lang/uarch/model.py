@@ -47,6 +47,9 @@ class Cost:
     source: str = "table"  # "table" (manual) or "uops.info" (measured)
     form: str = ""  # uops.info instruction form, e.g. "VFMADD231PS (YMM, YMM, M256)"
     busy: int = 1  # cycles the last execution uop holds its port (a divider is not pipelined)
+    # a locked operation (lock add, ldaddal, a fence): starts once every older instruction has
+    # completed (the store buffer drained), and none other starts for `serial` cycles
+    serial: int = 0
 
 
 def ports(*groups: str) -> tuple[frozenset[int], ...]:
@@ -77,6 +80,9 @@ class Uarch:
     caches: tuple[CacheSpec, ...] = ()
     dram_latency: int = 300
     fill_buffers: int = 16  # outstanding L1 misses
+    # cycles from a store's retirement to its write into the L1: what a fence (or a lock) waits
+    # for after a plain store, beyond the retirement
+    store_commit: int = 0
     coherence_latency: int = 100  # a line modified by another core: transfer between cores (approx.)
     forward_fail_penalty: int = 12  # a load partly covered by an older store waits for it to commit (approx.)
     # memory renaming: a load that reads a whole older store at the same base + displacement (no

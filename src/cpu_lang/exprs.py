@@ -457,7 +457,7 @@ def _names(e: s.Expr | s.Operand | None) -> Iterator[str]:
                 yield fn  # an indirect call reads the variable holding the address
             for a in args:
                 yield from _names(a)
-        case s.Values(args):
+        case s.Values(args) | s.Atomic(_, args):
             for a in args:
                 yield from _names(a)
 
@@ -758,12 +758,15 @@ def allocate(
 
     has_div = bool(int_divisions(f))
 
-    def at_div(name: str) -> bool:
-        """Live at an integer division: not in rax or rdx, which div overwrites."""
+    def at_div(name: str) -> frozenset[str]:
+        """The registers it cannot be in, live at an integer division (rax and rdx, which div
+        overwrites) or a cas (rax, which cmpxchg takes)."""
         if not has_div:
-            return False
+            return frozenset()
+        if live is None:
+            return DIV_REGS
         lo, hi = span(name)
-        return live is None or any(lo <= d <= hi for d in live.divs)
+        return frozenset().union(*(live.taken_at.get(d, DIV_REGS) for d in live.divs if lo <= d <= hi))
 
     places = arg_locations(f.params)  # System V: the n-th integer argument is in ABI_GPR[n]
     taken: dict[RegClass, list[tuple[str, str]]] = {RegClass.GPR: [], RegClass.VEC: []}  # (variable, register)
@@ -781,7 +784,7 @@ def allocate(
         canonical = reg_info(abi).canonical  # type: ignore[union-attr]
         if (
             (crosses_call(p.name) and canonical in crossed(p.name))
-            or (canonical in DIV_REGS and at_div(p.name))
+            or canonical in at_div(p.name)
             or p.name in addressed
         ):
             out.entry_moves[p.name] = abi  # a call or a div would overwrite it: copied elsewhere at the entry
@@ -835,8 +838,8 @@ def allocate(
             forbid = {r for other, r in holders if overlap(other, n)}
             if crosses_call(n):
                 forbid |= crossed(n)
-            if cls is RegClass.GPR and at_div(n):
-                forbid |= DIV_REGS
+            if cls is RegClass.GPR:
+                forbid |= at_div(n)
             used = {r for _, r in holders}
             ok = [c for c in regs if c not in forbid]
             hint = hints.get(n, {}).get(cls)
@@ -1055,6 +1058,8 @@ class LiveRanges:
     callees: list[str] = dataclasses.field(default_factory=list)  # ... and the function each one calls
     divs: list[int] = dataclasses.field(default_factory=list)  # integer divisions (div uses rax, rdx)
     positions: dict[int, int] = dataclasses.field(default_factory=dict)  # id(statement) -> its position
+    # the registers taken at a position of `divs` when not both rax and rdx (cas: rax only)
+    taken_at: dict[int, frozenset[str]] = dataclasses.field(default_factory=dict)
 
 
 def int_divisions(f: s.Function) -> list[s.Assign | s.VarDecl]:
@@ -1075,6 +1080,9 @@ def int_divisions(f: s.Function) -> list[s.Assign | s.VarDecl]:
                 out.append(st)
             continue
         if not isinstance(st, s.Assign):
+            continue
+        if not st.op and isinstance(st.value, s.Atomic) and st.value.fn == "cas":
+            out.append(st)  # lock cmpxchg: the expected value in rax
             continue
         divides = st.op in ("/", "%") or (
             not st.op and isinstance(st.value, s.BinOp) and st.value.op in {*s.DIVLIKE, "mul_overflow"}
@@ -1207,6 +1215,7 @@ def live_ranges(f: s.Function, noreturn: frozenset[str] = frozenset()) -> LiveRa
             touch(iter(read))
 
     positions: dict[int, int] = {}
+    taken_at: dict[int, frozenset[str]] = {}
 
     def visit(stmts: tuple[s.Stmt, ...]) -> bool:
         nonlocal pos, ids
@@ -1237,6 +1246,8 @@ def live_ranges(f: s.Function, noreturn: frozenset[str] = frozenset()) -> LiveRa
                         callees.append(value.fn)
                     if id(st) in dividing:
                         divs.append(pos)
+                    if isinstance(value, s.Atomic):  # cas: lock cmpxchg takes rax only
+                        taken_at[pos] = frozenset({"rax"})
                 case s.CallStmt(call):
                     touch(_names(call))
                     if id(st) not in dead:  # abort() and what leads to it: nothing to keep across
@@ -1309,7 +1320,7 @@ def live_ranges(f: s.Function, noreturn: frozenset[str] = frozenset()) -> LiveRa
                     lo, hi = min(lo, start), max(hi, end)
                     changed = True
         ranges[n] = (lo, hi)
-    return LiveRanges(ranges, calls, callees, divs, positions)
+    return LiveRanges(ranges, calls, callees, divs, positions, taken_at)
 
 
 def usage(f: s.Function) -> dict[str, float]:
@@ -2993,6 +3004,99 @@ class Lowerer:
             return []
         return self.out
 
+    def atomic(self, stmt: s.Assign) -> list[IrInstr]:
+        """atomic_add(c[i], v): lock add ; old = atomic_add(c[i], v): lock xadd (the old value
+        comes back in the register) ; ok = cas(c[i], e, n): lock cmpxchg (e in rax) + sete ;
+        fence(): mfence. A lock instruction is a full barrier: the store buffer drained first."""
+        e = stmt.value
+        assert isinstance(e, s.Atomic)
+        try:
+            result = None if isinstance(stmt.target, s.Values) and not stmt.target.items else stmt.target
+            if stmt.op or (result is not None and not isinstance(result, s.Name)):
+                raise self.fail(f"'{stmt}': le résultat de {e.fn} va dans une variable, `x = {e}`")
+            if e.fn == "fence":
+                if result is not None:
+                    raise self.fail(f"'{stmt}': fence() ne rend rien")
+                self.raw("mfence")
+                return self.out
+            cell, *args = e.args
+            if not isinstance(cell, s.Index):
+                raise self.fail(f"'{e}': porte sur un élément en mémoire, `{e.fn}(c[i], ...)` (c: ptr<u64>)")
+            elem, _, _ = self.element(cell.base, cell.field)
+            if elem not in ("u64", "i64"):
+                raise self.fail(f"'{e}': '{cell}' est {elem} ; les opérations atomiques portent sur des u64 / i64")
+            self.type = TYPES[elem]
+            for x in args:
+                if not isinstance(x, (s.Name, s.Imm)):
+                    raise self.fail(f"'{e}': porte sur des variables ou des constantes (calcule '{x}' avant)")
+                self.check(x)
+            if result is not None:
+                rt = self.fn.var_type(result.ident, self.line)
+                if rt is None:
+                    raise _LoweringError
+                want = "bool" if e.fn == "cas" else elem
+                if rt.name != want and not (want != "bool" and rt.name in ("u64", "i64")):
+                    what = "la réussite, un bool" if want == "bool" else f"l'ancienne valeur, un {want}"
+                    raise self.fail(f"'{stmt}': '{result}' reçoit {what} ; il est {rt.name}")
+            if e.fn == "atomic_add":
+                self.atomic_add(cell, args[0], result)
+            else:
+                self.cas(cell, args[0], args[1], result)
+        except _LoweringError:
+            return []
+        return self.out
+
+    def cell(self, cell: s.Index) -> MemOp:
+        mem = self.operand(self.fn.unspill(self.index_mem(cell.base, cell.index, cell.field)))
+        assert isinstance(mem, MemOp)
+        return dataclasses.replace(mem, size="qword")
+
+    def atomic_add(self, cell: s.Index, v: s.Expr, result: s.Name | None) -> None:
+        mem = self.cell(cell)
+        value = self.fn.unspill(v)
+        if result is None:  # nothing comes back: lock add [m], v
+            if isinstance(value, s.Imm) and _fits32(value.value):
+                self.raw("lock add", mem, ImmOp(value.value))
+            elif isinstance(value, s.Name):
+                self.raw("lock add", mem, self.reg(value))
+            else:
+                tmp = self.temp()
+                self.gen_int(value, tmp)
+                self.raw("lock add", mem, tmp)
+                self.release(tmp)
+            return
+        home = self.fn.unspill(result)
+        in_place = isinstance(home, s.Name) and self.reg(home).info.canonical not in self.reads(cell)
+        dest = self.reg(home) if in_place and isinstance(home, s.Name) else self.temp()
+        self.gen_int(value, dest)
+        self.raw("lock xadd", mem, dest)  # dest: the value before the addition
+        if not in_place:
+            self.finish_reg(result, dest, normalize=False)
+            self.release(dest)
+
+    def cas(self, cell: s.Index, expected: s.Expr, new: s.Expr, result: s.Name | None) -> None:
+        """lock cmpxchg [m], n: if [m] == rax then [m] = n (ZF = 1), else rax = [m]."""
+        live = self.fn.live_temps
+        busy = [] if "rax" in live else ["rax"]
+        live.update(busy)
+        try:
+            for x in (cell, expected, new):
+                if "rax" in self.reads(x):
+                    raise self.fail(f"'{self.origin}': '{x}' est dans rax, que cmpxchg prend")
+            mem = self.cell(cell)
+            self.gen_int(self.fn.unspill(expected), RegOp("rax"))
+            n = self.fn.unspill(new)
+            src = self.reg(n) if isinstance(n, s.Name) else self.temp()
+            if not isinstance(n, s.Name):
+                self.gen_int(n, src)
+            self.raw("lock cmpxchg", mem, src)
+            if not isinstance(n, s.Name):
+                self.release(src)
+            if result is not None:
+                self.overflow_flag("sete", result, False)
+        finally:
+            live.difference_update(busy)
+
     def unsigned_mul_overflow(self, r: s.Expr, a: s.Expr, b: s.Expr) -> None:
         """mul: rdx:rax = rax * b, CF (and OF) set when rdx, the high half, is not zero."""
         live = self.fn.live_temps
@@ -3058,6 +3162,10 @@ def lower_assign(fn: _Fn, stmt: s.Assign) -> list[IrInstr]:
 
 def lower_overflow(fn: _Fn, stmt: s.Assign) -> list[IrInstr]:
     return Lowerer(fn, stmt).overflow(stmt)
+
+
+def lower_atomic(fn: _Fn, stmt: s.Assign) -> list[IrInstr]:
+    return Lowerer(fn, stmt).atomic(stmt)
 
 
 # --- calls and returns -------------------------------------------------------------------

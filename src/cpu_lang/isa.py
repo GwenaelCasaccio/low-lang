@@ -23,6 +23,7 @@ class Semantics:
     known: bool = True
     implicit_reads: tuple[str, ...] = ()  # canonical registers read without being named (div: rdx:rax)
     implicit_writes: tuple[str, ...] = ()
+    src_written: bool = False  # operand 1 is also written (xadd: the old value)
 
 
 def _sem(**kw: object) -> Semantics:
@@ -142,6 +143,13 @@ TABLE: dict[str, Semantics] = {
     "prefetchnta": _sem(arity=(1,), dest_written=False),  # ... without polluting the caches (streaming)
     "pause": _sem(arity=(0,), dest_written=False),  # a spin-wait loop: yields to the other thread
     "ud2": _sem(arity=(0,), dest_written=False),  # the trap of overflow(check): SIGILL
+    # atomics (the lock prefix: the cache line held, the store buffer drained, a full barrier)
+    "lock add": _sem(arity=(2,), dest_read=True, writes_flags=True),
+    "lock xadd": _sem(arity=(2,), dest_read=True, writes_flags=True, src_written=True),  # src = old value
+    "lock cmpxchg": _sem(
+        arity=(2,), dest_read=True, writes_flags=True, implicit_reads=("rax",), implicit_writes=("rax",)
+    ),
+    "mfence": _sem(arity=(0,), dest_written=False),
     "cmp": _sem(arity=(2,), dest_written=False, dest_read=True, writes_flags=True, fuses_with_jcc=True),
     "test": _sem(arity=(2,), dest_written=False, dest_read=True, writes_flags=True, fuses_with_jcc=True),
     "nop": _sem(arity=(0,), dest_written=False),

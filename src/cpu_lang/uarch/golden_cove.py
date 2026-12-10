@@ -23,6 +23,8 @@ from cpu_lang.uarch.model import CacheSpec, Cost, TlbSpec, Uarch, ports
 ALU = ports("0156B")
 NONE: tuple[frozenset[int], ...] = ()
 _DIV = "diviseur non pipeliné: occupe p0 plusieurs cycles (table manuelle, approximation)"
+_LOCK = "verrouillé: attend que tout ce qui précède soit fini (store buffer vidé), seul pendant 18 cycles (mesuré)"
+_FENCE = "barrière: attend que tout ce qui précède soit fini, seule pendant 39 cycles (mesuré)"
 
 GOLDEN_COVE = Uarch(
     key="golden_cove",
@@ -55,6 +57,7 @@ GOLDEN_COVE = Uarch(
     ),
     dram_latency=400,
     fill_buffers=16,
+    store_commit=6,  # store puis mfence : 45 cycles mesurés, 39 sans le store (i7-1260P)
     # data TLBs (Intel optimization manual, Chips and Cheese): 96-entry load DTLB for 4 KiB pages,
     # 32 for 2 MiB, 2048-entry STLB. Penalties are approximations, to calibrate (no PMU access).
     dtlb=TlbSpec(l1_4k=96, l1_2m=32, l1_ways=6, stlb=2048, stlb_ways=16, stlb_latency=7, walk_latency=30),
@@ -162,6 +165,14 @@ GOLDEN_COVE = Uarch(
         # latency, not 13 and 18 (div and the throughputs: as in the table, within 1 %)
         "idiv:32": Cost(ports("0"), 12, _DIV, slots=4, busy=6),
         "idiv:64": Cost(ports("0"), 14, _DIV, slots=4, busy=10),
+        # --- atomics, measured on an i7-1260P (core cycles, one cell in L1, no other core): an
+        # independent lock add / xadd every 18 cycles, two cells 36 (never together), cmpxchg 19,
+        # the old value of xadd 16 cycles after its operand; mfence 39 cycles. Younger loads of
+        # other cells go on meanwhile (8 of them: still 18), integer work only in part (40 add: 25)
+        "lock add": Cost(ports("0156B"), 11, _LOCK, serial=18),
+        "lock xadd": Cost(ports("0156B"), 11, _LOCK, serial=18),
+        "lock cmpxchg": Cost(ports("0156B"), 11, _LOCK, serial=19),
+        "mfence": Cost(ports("0156B"), 39, _FENCE, serial=39),  # done (retired) after the 39 cycles
         "cqo": Cost(ports("06"), 1),
         "cdq": Cost(ports("06"), 1),
         "vdivss": Cost(ports("0"), 11, _DIV, slots=1, busy=4),

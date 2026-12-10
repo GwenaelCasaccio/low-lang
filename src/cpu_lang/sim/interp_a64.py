@@ -68,6 +68,9 @@ def _f32(x: float) -> float:
     return float(struct.unpack("<f", struct.pack("<f", x))[0]) if math.isfinite(x) else x
 
 
+ATOMICS = frozenset({"ldaddal", "casal"})  # LSE: a load and a store, locked together
+
+
 class A64Machine(_Machine):
     def __init__(self, buffers: list) -> None:  # type: ignore[type-arg]
         super().__init__(buffers)
@@ -142,6 +145,8 @@ class A64Machine(_Machine):
     def accesses_of(self, instr: IrInstr) -> list[tuple[int, int, bool]]:
         m = instr.mnemonic
         mem = next((o for o in instr.operands if isinstance(o, MemOp)), None)
+        if mem is not None and m in ATOMICS:  # read, then written
+            return [(self.address(mem), 8, False), (self.address(mem), 8, True)]
         if mem is None or not (m.startswith(("ldr", "ldp", "str", "stp"))):
             return []
         size = _access(instr)
@@ -159,7 +164,10 @@ class A64Machine(_Machine):
     # --- execution ----------------------------------------------------------
     def execute(self, instr: IrInstr) -> None:
         m, ops = instr.mnemonic, instr.operands
-        if m in {"b", "bl", "blr", "br", "ret", "cbz", "cbnz"} or m.startswith("b."):
+        if m in {"b", "bl", "blr", "br", "ret", "cbz", "cbnz", "dmb"} or m.startswith("b."):
+            return
+        if m in ATOMICS:
+            self._atomic(instr)
             return
         if m.startswith(("ldr", "ldp")):
             self._load(instr)
@@ -293,6 +301,26 @@ class A64Machine(_Machine):
             else:
                 self.write(dest, _sign_extend(raw, 8 * size) if m.startswith("ldrs") else raw)
         self._writeback(instr, mem)
+
+    def _atomic(self, instr: IrInstr) -> None:
+        """ldaddal xs, xt, [xn]: xt = old, [xn] = old + xs ; casal xs, xt, [xn]: if [xn] == xs
+        then [xn] = xt ; xs = old either way."""
+        a, b, mem = instr.operands
+        assert isinstance(a, RegOp) and isinstance(b, RegOp) and isinstance(mem, MemOp)
+        address = self.address(mem)
+        old = self.load(address, 8)
+        x, y = self.value(a), self.value(b)
+        if instr.mnemonic == "ldaddal":
+            new = None if old is None or x is None else (old + x) & MASK
+            self.write(b, old)
+        else:
+            same = None if old is None or x is None else old == x
+            new = y if same else old if same is False else None
+            self.write(a, old)
+        if new is None:
+            self.stack.pop(address, None)  # unknown: a described buffer keeps its @data model
+        else:
+            self.stack[address] = new
 
     def _store(self, instr: IrInstr) -> None:
         mem = next(o for o in instr.operands if isinstance(o, MemOp))

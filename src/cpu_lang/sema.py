@@ -494,6 +494,9 @@ def _lower_block(fn: _Fn, stmts: tuple[s.Stmt, ...]) -> list[IrNode]:
         fn.pos = None if isinstance(stmt, s.Loop) else fn.alloc.positions.get(id(stmt))
         if not isinstance(stmt, s.Loop):
             _focus(fn, stmt)
+        if (misplaced := s.misplaced_atomic(stmt)) is not None:
+            fn.error(getattr(stmt, "line", 0), misplaced)
+            continue
         match stmt:
             case s.VarDecl(name, kind, line, pin, init):
                 fn.declare(name, kind, pin, line)
@@ -505,6 +508,8 @@ def _lower_block(fn: _Fn, stmts: tuple[s.Stmt, ...]) -> list[IrNode]:
                 fn.overflow.pop()
             case s.OverflowMode(mode):
                 fn.overflow.append(mode)
+            case s.Assign(_, _, s.Atomic()):  # old = atomic_add(c[i], 1), ok = cas(...), fence()
+                out.extend(exprs.lower_atomic(fn, stmt))
             case s.Assign(s.Values(), "", s.BinOp(op)) if op in s.OVERFLOW:  # r, o = add_overflow(a, b)
                 out.extend(exprs.lower_overflow(fn, stmt))
             case s.Assign(s.Values() as target, op, value, line) if op or not isinstance(value, s.FnCall):

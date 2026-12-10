@@ -15,6 +15,7 @@ profile (`@branch(...)`), depends on one. Floats and vectors are followed by sim
 
 from __future__ import annotations
 
+import dataclasses
 import random
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
@@ -366,6 +367,14 @@ class _Machine:
         if m in {"div", "idiv", "cqo", "cdq", "mul"}:
             self._divide(instr)
             return
+        if m == "mfence":
+            return
+        if m in {"lock xadd", "lock cmpxchg"}:
+            self._exchange(instr)
+            return
+        if m.startswith("lock "):  # lock add: the same value as add
+            m, instr = m[5:], dataclasses.replace(instr, mnemonic=m[5:])
+            sem = isa.semantics(m)
         dest = ops[0] if ops else None
         if isinstance(dest, MemOp) and sem.dest_written and self._known_address(dest):
             if _access_size(instr, dest) == 8:
@@ -489,6 +498,32 @@ class _Machine:
             self.stack[address] = value
         if isa.semantics(m).writes_flags:
             self.flags = None if value is None else ("res", value & MASK, 0)
+
+    def _exchange(self, instr: IrInstr) -> None:
+        """lock xadd [m], r: r = old, [m] = old + r ; lock cmpxchg [m], r: if [m] == rax then
+        [m] = r (ZF = 1), else rax = [m] (ZF = 0)."""
+        mem, reg = instr.operands
+        assert isinstance(mem, MemOp) and isinstance(reg, RegOp)
+        known = self._known_address(mem)
+        address = self.address(mem) if known else 0
+        old = self.load(address, 8) if known else None
+        src = self.read(reg) if self.known(reg) else None
+        rax = RegOp("rax")
+        if instr.mnemonic == "lock xadd":
+            new = None if old is None or src is None else (old + src) & MASK
+            self.write(reg, old)
+            self.flags = None if new is None else ("res", new, 0)
+        else:
+            expected = self.read(rax) if self.known(rax) else None
+            equal = None if old is None or expected is None else old == expected
+            new = src if equal else old if equal is False else None
+            if equal is not True:
+                self.write(rax, old)
+            self.flags = None if expected is None or old is None else ("cmp", expected, old)
+        if known and new is None:
+            self.stack.pop(address, None)  # unknown: a described buffer keeps its @data model
+        elif known:
+            self.stack[address] = new
 
     def _divide(self, instr: IrInstr) -> None:
         """div / idiv r: rdx:rax / r (edx:eax for 32 bits); cqo / cdq: rdx = sign of rax."""

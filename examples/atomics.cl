@@ -1,0 +1,115 @@
+// Opérations atomiques : un élément de la mémoire lu, modifié et écrit d'un seul geste, que
+// les autres cœurs voient en entier ou pas du tout. Chacune est seule sur sa ligne :
+//
+//   atomic_add(c[i], v)            x86 : lock add [m], v       aarch64 : ldaddal v, xzr, [m]
+//   old = atomic_add(c[i], v)            lock xadd [m], r (r : l'ancienne valeur)   ldaddal v, old, [m]
+//   ok = cas(c[i], attendu, neuf)        lock cmpxchg [m], r (attendu dans rax) + sete
+//                                        aarch64 : casal + cmp + cset
+//   fence()                              mfence                aarch64 : dmb ish
+//
+// L'ordre est le plus strict (seq_cst) : le lock de x86 est une barrière complète, ldaddal et
+// casal ont acquire + release. Le prix, sur un seul cœur, sans personne d'autre sur la ligne :
+// une opération verrouillée attend que tout ce qui la précède soit fini (le store buffer
+// vidé), et aucune autre ne commence avant qu'elle ait fini. Mesuré sur un i7-1260P : 18
+// cycles par lock add, sur le P-core comme sur l'E-core ; mfence 39 cycles sur le P-core, 16
+// sur l'E-core. Les loads d'autres cellules continuent pendant ce temps.
+
+// un compteur partagé, incrémenté à chaque tour : 18 cycles par tour, quoi qu'on fasse autour
+@data(n = 4096)
+fn count_shared(c: ptr<u64>, n: u64) {
+    var i: u64 = 0
+    @expect(bottleneck == atomiques)
+    @expect(golden_cove: cycles_per_iter >= 17)   // 18 mesurés
+    @expect(gracemont: cycles_per_iter >= 17)
+    do {
+        atomic_add(c[0], 1)
+        i += 1
+    } while (i < n)
+}
+
+// le même compte, gardé dans un registre et publié une fois à la fin : un cycle par tour
+@data(n = 4096)
+fn count_batched(c: ptr<u64>, n: u64) {
+    var i: u64 = 0
+    var k: u64 = 0
+    @expect(cycles_per_iter <= 1.5)
+    do {
+        k += 1
+        i += 1
+    } while (i < n)
+    atomic_add(c[0], k)
+}
+
+// deux cellules indépendantes ne vont pas plus vite : les opérations verrouillées passent
+// l'une après l'autre (36 cycles), même sans lien entre elles
+@data(n = 4096)
+fn two_counters(c: ptr<u64>, n: u64) {
+    var i: u64 = 0
+    @expect(bottleneck == atomiques)
+    @expect(golden_cove: cycles_per_iter >= 34)   // 36 mesurés
+    do {
+        atomic_add(c[0], 1)
+        atomic_add(c[8], 1)
+        i += 1
+    } while (i < n)
+}
+
+// un ticket : l'ancienne valeur revient (lock xadd), le tour suivant en dépend
+@data(n = 4096)
+fn tickets(c: ptr<u64>, n: u64) -> u64 {
+    var i: u64 = 0
+    var last: u64 = 0
+    @expect(bottleneck == atomiques)
+    do {
+        last = atomic_add(c[0], 1)
+        i += 1
+    } while (i < n)
+    return last
+}
+
+// une écriture puis une barrière : la valeur est visible des autres cœurs avant la suite
+@data(n = 4096)
+fn publish(c: ptr<u64>, n: u64) {
+    var i: u64 = 0
+    @expect(bottleneck == atomiques)
+    @expect(golden_cove: cycles_per_iter >= 43)   // 45 mesurés : 39 de mfence, 6 pour écrire le store
+    @expect(gracemont: cycles_per_iter <= 26)     // 24 mesurés : mfence ne coûte que 16 sur l'E-core
+    do {
+        c[i] = i
+        fence()
+        i += 1
+    } while (i < n)
+}
+
+// lire, calculer, remplacer si personne n'a écrit entre-temps (cas) : la boucle de retry
+// s'arrête au premier essai tant qu'aucun autre cœur ne touche la cellule
+fn add_twice(c: ptr<u64>) -> u64 {
+    var old: u64 = 0
+    var ok: bool = 0
+    do {
+        old = c[0]
+        var new: u64 = old * 2
+        ok = cas(c[0], old, new)
+    } while (ok == 0)
+    return old
+}
+
+test "atomic_add rend l'ancienne valeur" {
+    var c: [u64; 16]
+    c[0] = 5
+    c[8] = 0
+    assert(tickets(c, 3) == 7)
+    assert(c[0] == 8)
+    two_counters(c, 2)
+    assert(c[0] == 10)
+    assert(c[8] == 2)
+    count_batched(c, 6)
+    assert(c[0] == 16)
+}
+
+test "cas remplace la valeur attendue" {
+    var c: [u64; 1]
+    c[0] = 21
+    assert(add_twice(c) == 21)
+    assert(c[0] == 42)
+}

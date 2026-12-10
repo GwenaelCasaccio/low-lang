@@ -907,6 +907,51 @@ l'historique dont le prédicteur a besoin pour voir la sortie d'une boucle court
 32 bits au lieu de 16), une table plus longue apprend moins vite, et la boucle de mise à zéro
 de `histogram_max` est simulée à 3,4 c/itér. contre 1,0 sur une fenêtre courte.
 
+### Opérations atomiques : `atomic_add`, `cas`, `fence`
+
+Un élément de la mémoire lu, modifié et écrit d'un seul geste, que les autres cœurs voient en
+entier ou pas du tout. Chaque opération est seule sur sa ligne, comme une division :
+
+| source | x86 | aarch64 (LSE) |
+|---|---|---|
+| `atomic_add(c[i], v)` | `lock add [m], v` | `ldaddal v, xzr, [m]` |
+| `old = atomic_add(c[i], v)` | `lock xadd [m], r` (r : l'ancienne valeur) | `ldaddal v, old, [m]` |
+| `ok = cas(c[i], attendu, neuf)` | `lock cmpxchg [m], r` (attendu dans rax) + `sete` | `casal` + `cmp` + `cset` |
+| `fence()` | `mfence` | `dmb ish` |
+
+L'élément est un `u64` ou un `i64` ; les opérandes sont des variables ou des constantes. L'ordre
+est le plus strict (seq_cst) : le `lock` de x86 est une barrière complète, `ldaddal` et `casal`
+ont acquire + release. `cas` ne prend que rax : une variable vivante autour garde rdx.
+
+**Le prix, sur un seul cœur**, sans personne d'autre sur la ligne (mesuré sur un i7-1260P,
+`cpu-lang bench examples/atomics.cl`) :
+
+| boucle | Golden Cove simulé / mesuré | Gracemont simulé / mesuré |
+|---|---|---|
+| `count_shared` : `atomic_add(c[0], 1)` par tour | 18 / 17,9 | 18 / 17,9 |
+| `two_counters` : deux cellules indépendantes | 36 / 35,7 | 36 / 35,9 |
+| `tickets` : `last = atomic_add(c[0], 1)` | 18 / 17,9 | 18 / 19,4 |
+| `publish` : `c[i] = i` puis `fence()` | 45 / 45,1 | 24 / 24,2 |
+| `count_batched` : compté dans un registre, publié à la fin | 1 / 0,6 | 1 / 1,1 |
+
+Une opération verrouillée attend que tout ce qui la précède soit retiré et que les stores
+soient écrits dans le L1 (le store buffer vidé : 6 cycles après le retrait sur le P-core, 8 sur
+l'E-core), et aucune autre ne commence avant qu'elle ait fini : 18 cycles pour un `lock add`,
+19 pour `lock cmpxchg`, 39 pour `mfence` sur le P-core mais 16 sur l'E-core. Deux cellules sans
+lien ne vont donc pas plus vite qu'une. Les loads d'autres cellules continuent pendant ce temps
+(8 loads à côté d'un `lock add` : toujours 18 cycles). Le simulateur le dit dans une borne à part :
+
+```
+borne atomiques       36.00  2 × lock add : l'un après l'autre, après tout ce qui précède ◀ goulot
+```
+
+et `@expect(bottleneck == atomiques)` en fait un contrat. Ce que le modèle ne voit pas encore :
+un load de la cellule qu'une opération verrouillée vient d'écrire l'attend plus longtemps
+(34 cycles mesurés par tour pour `lock xadd` puis un load de la même cellule, 18 simulés), et du
+travail entier indépendant ne s'y superpose qu'en partie (40 `add` à côté d'un `lock add` :
+25 cycles mesurés, 18 simulés). Sur le Neoverse N2, les coûts (`ldaddal`, `casal`, `dmb`) sont
+des estimations, que le job arm64 de la CI mesure.
+
 ### Constantes, globales, chaînes, tableaux locaux
 
 `examples/data.cl`. Où vit chaque donnée, et ce que coûte d'y accéder, se lit dans l'assembleur :
@@ -2228,7 +2273,9 @@ src/cpu_lang/
   mesuré ; macro-fusion selon la table d'Intel (`add` + `jo` ne fusionne pas)
 - [x] `--overflow-check` : le fichier entier vérifié, pour comparer les deux modes ; produits
   non signés vérifiés (borne, produit 64 bits, `mul` / `umulh` + `cbnz`)
-- [ ] Opérations atomiques (`atomic_add`, `cas`, `fence`), coût du `lock`, contention entre cœurs
+- [x] Opérations atomiques (`atomic_add`, `cas`, `fence`) : `lock` / LSE, leur coût sur un cœur
+  (sérialisées, mesurées), une borne « atomiques »
+- [ ] Contention entre cœurs : une ligne disputée (le cas qui échoue, la ligne qui voyage)
 - [x] `std.file` : fichiers entiers, lecture ligne par ligne (entrée standard)
 - [x] Pointeurs de fonction (`fn(...) -> T`, `&f`, appels indirects, tables de fonctions)
 - [x] Structs passées et renvoyées par valeur (par adresse, copie seulement si l'appelé écrit, `ret_out`)

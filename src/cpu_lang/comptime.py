@@ -297,6 +297,8 @@ def _expr(e: s.Expr, env: Env, line: int) -> s.Expr:
         return dataclasses.replace(e, args=tuple(_expr(a, env, line) for a in e.args))
     if isinstance(e, s.Values):
         return s.Values(tuple(_expr(a, env, line) for a in e.items))
+    if isinstance(e, s.Atomic):
+        return s.Atomic(e.fn, tuple(_expr(a, env, line) for a in e.args))
     if isinstance(e, s.BinOp):
         lhs, rhs = _expr(e.lhs, env, line), _expr(e.rhs, env, line)
         # >>, / and % of a negative constant depend on the type (shr or sar, div or idiv), not

@@ -36,6 +36,8 @@ JUMP = (4, 5)
 VECTOR = (12, 13, 14)
 _DIV = "diviseur non pipeliné: occupe son port plusieurs cycles (table manuelle, approximation)"
 _DIV_MEASURED = "diviseur non pipeliné: occupe son port plusieurs cycles (mesuré, petits opérandes)"
+_LOCK = "verrouillé: attend que tout ce qui précède soit fini (store buffer vidé), seul pendant 18 cycles (mesuré)"
+_FENCE = "barrière: attend que tout ce qui précède soit fini, seule pendant 16 cycles (mesuré)"
 
 GRACEMONT = Uarch(
     key="gracemont",
@@ -66,6 +68,7 @@ GRACEMONT = Uarch(
     # data TLBs (Intel, Chips and Cheese): 64-entry DTLB, 2048-entry 4-way STLB; approximations
     dtlb=TlbSpec(l1_4k=64, l1_2m=32, l1_ways=4, stlb=2048, stlb_ways=4, stlb_latency=8, walk_latency=35),
     fill_buffers=12,
+    store_commit=8,  # store puis mfence : 24 cycles mesurés, 16 sans le store (i7-1260P)
     l1i=CacheSpec("L1i", 64 * 1024, 8, 0, 32.0),
     dsb_uops=0,  # no uop cache
     btb_entries=5 * 1024,
@@ -97,6 +100,12 @@ GRACEMONT = Uarch(
         "div:64": Cost((frozenset({ALU[0]}),), 16, _DIV_MEASURED, slots=3, busy=9),
         "idiv:32": Cost((frozenset({ALU[0]}),), 15, _DIV_MEASURED, slots=3, busy=9),
         "idiv:64": Cost((frozenset({ALU[0]}),), 15, _DIV_MEASURED, slots=3, busy=9),
+        # atomics, measured on an i7-1260P E-core: lock add / xadd every 18 cycles (two cells: 36),
+        # cmpxchg 19, mfence 16 (cheaper than on the P-core: 39)
+        "lock add": Cost((frozenset(ALU),), 12, _LOCK, serial=18),
+        "lock xadd": Cost((frozenset(ALU),), 12, _LOCK, serial=18),
+        "lock cmpxchg": Cost((frozenset(ALU),), 12, _LOCK, serial=19),
+        "mfence": Cost((frozenset(ALU),), 16, _FENCE, serial=16),
         "cqo": Cost((frozenset(ALU),), 1),
         "cdq": Cost((frozenset(ALU),), 1),
         **{d: Cost((frozenset({VECTOR[0]}),), 12, _DIV, slots=1, busy=5) for d in ("vdivss", "vdivps:128")},

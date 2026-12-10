@@ -618,6 +618,16 @@ def analyze_loop(
         Bound("front-end", fb, _frontend_label(ua, source, fused, rename, delivery, sum(taken))),
         Bound("dépendances", db, "chaîne portée par la boucle" if chain else "aucune chaîne portée"),
     ]
+    locked = [(li, weights[i]) for i, li in enumerate(body) if any(u.serial for u in li.uops)]
+    if locked:  # atomics and fences: one after the other, each holding the line `serial` cycles
+        serial = sum(w * max(u.serial for u in li.uops) for li, w in locked)
+        names = sorted({li.instrs[0].mnemonic for li, _ in locked})
+        count = sum(w for _, w in locked)
+        bounds.append(
+            Bound(
+                "atomiques", serial, f"{count:g} × {', '.join(names)} : l'un après l'autre, après tout ce qui précède"
+            )
+        )
     if prof is not None:
         mb, label = memory.bandwidth_bound(ua, prof)
         bounds.append(Bound("mémoire", mb, label or "tout tient en L1"))

@@ -339,8 +339,10 @@ class _ToSyntax(Transformer[Token, s.Module]):
         decls: list[s.Stmt] = [s.VarDecl(n, str(k), meta.line) for n, k in zip(names, pairs[1::2], strict=True)]
         return [*decls, s.Assign(s.Values(tuple(s.Name(n) for n in names)), "", value, meta.line)]
 
-    def call_stmt(self, meta: Meta, ch: list[Any]) -> s.CallStmt:
+    def call_stmt(self, meta: Meta, ch: list[Any]) -> s.CallStmt | s.Assign:
         call = self.call(meta, ch)
+        if isinstance(call, s.Atomic):  # atomic_add(c[i], 1), fence(): no result
+            return s.Assign(s.Values(()), "", call, meta.line)
         if not isinstance(call, s.FnCall):
             raise ParseError(f"'{call}' seul sur sa ligne: son résultat serait perdu", meta.line, meta.column)
         return s.CallStmt(call, meta.line)
@@ -637,6 +639,10 @@ class _ToSyntax(Transformer[Token, s.Module]):
             if len(args) != 1:
                 raise ParseError(f"'{name}(x)' prend un argument (conversion)", meta.line, meta.column)
             return s.Convert(str(name), args[0])
+        if (arity := s.ATOMICS.get(str(name))) is not None:
+            if len(args) != arity:
+                raise ParseError(f"'{name}' prend {arity} argument(s)", meta.line, meta.column)
+            return s.Atomic(str(name), tuple(args))
         if str(name) in s.FUNCTIONS:
             if len(args) != 2:
                 raise ParseError(f"'{name}(a, b)' prend deux arguments", meta.line, meta.column)
@@ -660,8 +666,11 @@ class _ToSyntax(Transformer[Token, s.Module]):
     def block(self, meta: Meta, ch: list[s.Stmt | list[s.Stmt]]) -> tuple[s.Stmt, ...]:
         return tuple(x for c in ch for x in (c if isinstance(c, list) else [c]))
 
-    def var_decl(self, meta: Meta, ch: list[Any]) -> s.VarDecl:
+    def var_decl(self, meta: Meta, ch: list[Any]) -> s.VarDecl | list[s.Stmt]:
         name, kind, pin, init = ch
+        if isinstance(init, s.Atomic):  # var old: u64 = atomic_add(c[i], 1): declared, then received
+            decl = s.VarDecl(str(name), str(kind), meta.line, str(pin) if pin is not None else None)
+            return [decl, s.Assign(s.Name(str(name)), "", init, meta.line)]
         return s.VarDecl(str(name), str(kind), meta.line, str(pin) if pin is not None else None, init)
 
     def assign(self, meta: Meta, ch: list[Any]) -> s.Assign:

@@ -47,10 +47,11 @@ from cpu_lang.ir import (
     Program,
     RegOp,
 )
-from cpu_lang.registers import RegClass, reg_info
+from cpu_lang.registers import ZERO_REGISTER, RegClass, reg_info
 from cpu_lang.target import AARCH64
 
 U64 = TYPES["u64"]
+BOOL = TYPES["bool"]
 PTR = TYPES["ptr"]
 SCRATCH = "x16"  # the quotient of a remainder, a constant for a float: never live across a statement
 ADDRESS = "x17"  # the address of a store to a global
@@ -720,6 +721,77 @@ class _Fn:
         self.trap_used = True
         self.emit(f"b.{cc}", LabelOp(f".L{self.f.name}_overflow"))
 
+    def atomic(self, target: s.Expr, op: str, e: s.Atomic) -> None:
+        """LSE (ARMv8.1), acquire + release, the order of x86's lock: atomic_add is ldaddal (the
+        old value into xzr when unused), cas is casal (x16: the expected value in, the old one
+        out) + cmp + cset, fence is dmb ish. The address alone in a register: [x9]."""
+        result = None if isinstance(target, s.Values) and not target.items else target
+        if op or (result is not None and not isinstance(result, s.Name)):
+            raise UnsupportedError(self.line, f"'{e}' : le résultat va dans une variable, `x = {e}`")
+        if e.fn == "fence":
+            if result is not None:
+                raise UnsupportedError(self.line, "fence() ne rend rien")
+            self.emit("dmb", LabelOp("ish"))
+            return
+        cell, *args = e.args
+        if not isinstance(cell, s.Index):
+            raise UnsupportedError(self.line, f"'{e}' : porte sur un élément en mémoire, `{e.fn}(c[i], ...)`")
+        t = self.element(cell)[0]
+        if t.name not in ("u64", "i64"):
+            raise UnsupportedError(
+                self.line, f"'{e}' : '{cell}' est {t.name} ; les atomiques portent sur des u64 / i64"
+            )
+        for x in args:
+            if not isinstance(x, (s.Name, s.Imm)):
+                raise UnsupportedError(
+                    self.line, f"'{e}' : porte sur des variables ou des constantes (calcule '{x}' avant)"
+                )
+        rt = self.types.get(result.ident) if result is not None else None
+        want = "bool" if e.fn == "cas" else t.name
+        if rt is not None and rt.name != want and not (want != "bool" and rt.name in ("u64", "i64")):
+            raise UnsupportedError(
+                self.line,
+                f"'{e}' : '{result}' reçoit {'un bool' if want == 'bool' else 'un ' + want}, il est {rt.name}",
+            )
+        at, held = self.address(cell, access=1)
+        if at.index is None and not at.disp and at.base is not None:  # already in a register: [x9]
+            keep = next((h for h in held if h.reg == at.base), None)
+            held = [h for h in held if h is not keep]
+            addr = _Val(at.base, keep is not None and keep.temp)
+        else:  # [x9, x10, lsl #3], [x9, #8]: the sum first (an atomic takes [xn] only)
+            for v in held:
+                self.release(v)
+            held = []
+            addr = _Val(self.temp(), True)
+            shift = (LabelOp(f"lsl #{at.scale.bit_length() - 1}"),) if at.scale > 1 else ()
+            if at.index is not None:
+                self.emit("add", RegOp(addr.reg), RegOp(at.base or "xzr"), RegOp(at.index), *shift)
+            else:
+                self.emit("add", RegOp(addr.reg), RegOp(at.base or "xzr"), ImmOp(at.disp))
+        vals = [self.value(a, t) for a in args]
+        taken = {addr.reg, *(v.reg for v in vals)}
+        home = self.homes.get(result.ident) if result is not None else None
+        out = home if isinstance(home, str) and home not in taken else None
+        if e.fn == "atomic_add":
+            dest = ZERO_REGISTER if result is None else out or self.temp()
+            self.emit("ldaddal", RegOp(vals[0].reg), RegOp(dest), MemOp(addr.reg, None))
+            kind = t
+        else:
+            expected, new = vals
+            self.emit("mov", RegOp(SCRATCH), RegOp(expected.reg))
+            self.emit("casal", RegOp(SCRATCH), RegOp(new.reg), MemOp(addr.reg, None))
+            dest = ZERO_REGISTER
+            if result is not None:
+                dest = out or self.temp()
+                self.emit("cmp", RegOp(SCRATCH), RegOp(expected.reg))
+                self.emit("cset", RegOp(_w(dest)), LabelOp("eq"))
+            kind = BOOL
+        for v in (addr, *held, *vals):
+            self.release(v)
+        if result is not None and dest != home:
+            self.store(result.ident, _InReg(dest, kind))
+            self.release(_Val(dest, True))
+
     def overflow(self, items: tuple[s.Expr, ...], fn: str, lhs: s.Expr, rhs: s.Expr) -> None:
         """r, o = add_overflow(a, b). adds / subs write the flags (add / sub do not): then
         cset vs (signed), hs (a carry), lo (a borrow: no carry). A product has no flag:
@@ -1082,7 +1154,11 @@ class _Fn:
             case _:
                 self.forget_addresses()
         self.origin = str(st) if not isinstance(st, (s.If, s.While, s.Loop, s.For)) else ""
+        if (misplaced := s.misplaced_atomic(st)) is not None:
+            raise UnsupportedError(self.line, misplaced)
         match st:
+            case s.Assign(target, op, s.Atomic() as a):
+                self.atomic(target, op, a)
             case s.VarDecl(name, kind, line, pin, init):
                 if pin is not None:
                     raise _not_yet(line, f"`in {pin}` (un registre x86)")
@@ -1620,6 +1696,8 @@ def generate(
         for jt in f.tables:
             out += ["", "    .section .rodata", "    .p2align 2", f"{jt.label}:"]
             out += [f"    .word {target} - {jt.label}" for target in jt.targets]
+    if any(line.split()[:1] in (["ldaddal"], ["casal"]) for line in out):
+        out.insert(2, "    .arch_extension lse  // ldaddal, casal: ARMv8.1 atomics (the N2 has them)")
     out += [line.replace("@object", "%object") for line in codegen.data_sections(program.globals)]
     out += ["", '    .section .note.GNU-stack,"",%progbits', ""]
     return "\n".join(out)

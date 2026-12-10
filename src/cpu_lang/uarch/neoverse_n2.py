@@ -36,6 +36,7 @@ MUL = (_on(M0, M1),)
 BRANCH = (_on(B0, B1),)
 FP = (_on(V0, V1),)
 _DIV = "diviseur non pipeliné (modèle LLVM du N2)"
+_ATOMIC = "atomique: attend que tout ce qui précède soit fini, seule un moment (estimation)"
 _NEON_2 = ("fadd", "fsub", "fmaxnm", "fminnm", "faddp", "fmaxnmp", "fminnmp", "movi", "mov", "dup")  # 2 cycles
 _TRANSFER = "transfert entier -> flottant par M0 (modèle LLVM : occupe M0 3 cycles)"
 
@@ -136,6 +137,10 @@ NEOVERSE_N2 = Uarch(
         "cbnz": Cost(BRANCH, 1),
         "ret": Cost(BRANCH, 1),
         "brk": Cost(BRANCH, 1),  # the overflow(check) trap: never reached while nothing overflows
+        # atomics (LSE, acquire + release: seq_cst): estimates, to be measured on the CI's N2
+        "ldaddal": Cost((_on(L0, L1, L2),), 8, _ATOMIC, serial=12),
+        "casal": Cost((_on(L0, L1, L2),), 8, _ATOMIC, serial=12),
+        "dmb": Cost(INT, 12, "barrière: attend que tout ce qui précède soit fini (estimation)", serial=12),
         "bl": Cost((*BRANCH, *INT), 1, "branchement + écriture de x30"),
         "blr": Cost((*BRANCH, *INT), 1, "branchement + écriture de x30"),
         # --- floating point (scalar) ---

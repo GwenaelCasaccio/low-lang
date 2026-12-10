@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 from dataclasses import dataclass, field
 
 
@@ -90,6 +91,22 @@ OVERFLOW = {"add_overflow": "+", "sub_overflow": "-", "mul_overflow": "*"}
 FUNCTIONS = frozenset({"max", "min", "mulhi", *OVERFLOW})
 # Take rax and rdx (div, mul): computed alone, `q = a / b`, `h = mulhi(a, b)` (the high 64 bits of a * b).
 DIVLIKE = frozenset({"/", "%", "mulhi"})
+
+
+# Atomic operations on an element of memory, alone on their line (seq_cst: a full barrier):
+#   atomic_add(c[i], v) / old = atomic_add(c[i], v) : lock add / lock xadd ; ldaddal
+#   ok = cas(c[i], expected, new)                    : lock cmpxchg + sete ; casal + cmp + cset
+#   fence()                                          : mfence ; dmb ish
+ATOMICS = {"atomic_add": 2, "cas": 3, "fence": 0}
+
+
+@dataclass(frozen=True)
+class Atomic:
+    fn: str
+    args: tuple[Expr, ...]
+
+    def __str__(self) -> str:
+        return f"{self.fn}({', '.join(str(a) for a in self.args)})"
 
 
 @dataclass(frozen=True)
@@ -216,7 +233,20 @@ class Chained:
 
 
 type Expr = (
-    Operand | BinOp | Index | Call | FnCall | Convert | AddrOf | FloatLit | StrLit | Masked | Values | Ref | Chained
+    Operand
+    | BinOp
+    | Index
+    | Call
+    | FnCall
+    | Convert
+    | AddrOf
+    | FloatLit
+    | StrLit
+    | Masked
+    | Values
+    | Ref
+    | Chained
+    | Atomic
 )
 
 
@@ -232,6 +262,8 @@ class Assign:
     def __str__(self) -> str:
         if self.op in FUNCTIONS:
             return f"{self.target} = {self.op}({self.target}, {self.value})"
+        if isinstance(self.target, Values) and not self.target.items:  # atomic_add(c[i], 1), fence()
+            return str(self.value)
         if isinstance(self.target, Values):  # q, r = divmod(a, b)
             return f"{', '.join(str(x) for x in self.target.items)} = {self.value}"
         if self.op == "copy":  # @copy: a whole struct
@@ -711,3 +743,26 @@ class Module:
     externs: list[Function] = field(default_factory=list)
     imports: list[tuple[str, int, str | None]] = field(default_factory=list)  # (module, line, alias)
     tests: list[Test] = field(default_factory=list)  # `test "nom" { ... }`: run by `cpu-lang test`
+
+
+def misplaced_atomic(stmt: object) -> str | None:
+    """Why an atomic operation is where it cannot be (inside an expression, a condition), if it is:
+    it is a statement of its own, `x = atomic_add(c[i], 1)`, `ok = cas(...)`, or without result."""
+    match stmt:
+        case Assign(_, _, Atomic(_, args)):
+            parts: list[object] = [stmt.target, *args]
+        case Assign() | VarDecl() | Return() | CallStmt():
+            parts = [stmt]
+        case If(cond=c) | Loop(cond=c) | Match(value=c) | Goto(value=c):
+            parts = [c]
+        case _:
+            return None
+    while parts:
+        node = parts.pop()
+        if isinstance(node, Atomic):
+            return f"'{node}' s'écrit seul sur sa ligne : `x = {node}`, ou sans résultat"
+        if isinstance(node, (tuple, list)):
+            parts.extend(node)
+        elif dataclasses.is_dataclass(node) and not isinstance(node, type):
+            parts.extend(getattr(node, fl.name) for fl in dataclasses.fields(node))
+    return None

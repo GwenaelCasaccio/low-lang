@@ -34,6 +34,7 @@ class Uop:
     writes: list[str] = field(default_factory=list)
     secondary: bool = False  # second piece of a split access: same line, no extra fill buffer
     busy: int = 1  # cycles its port stays occupied (non-pipelined divider)
+    serial: int = 0  # a locked operation: after every older one, alone for that many cycles
     # sources read late (LLVM's ReadAdvance): register -> cycles after the start, when written by
     # an instruction of mnemonic `late_after` (fmla -> fmla: the accumulator forwarded late; several
     # mnemonics separated by "|")
@@ -163,6 +164,8 @@ def _lower_one(instr: IrInstr, ua: Uarch) -> LoweredInstr:
     if sem.writes_flags:
         writes.append(FLAGS)
     writes.extend(sem.implicit_writes)
+    if sem.src_written and len(ops) > 1 and isinstance(ops[1], RegOp):
+        writes.append(ops[1].info.canonical)  # xadd: the old value
 
     exec_srcs = list(range(pieces)) if load_idx is not None else []
     if cost.ports:
@@ -177,8 +180,9 @@ def _lower_one(instr: IrInstr, ua: Uarch) -> LoweredInstr:
                     cost.latency if last else 1,
                     list(reg_srcs),
                     list(exec_srcs),
-                    writes if last and store is None else [],
+                    writes if last and (store is None or cost.serial) else [],
                     busy=cost.busy if last else 1,
+                    serial=cost.serial if last else 0,
                 )
             )
     elif store is None:

@@ -137,6 +137,14 @@ def simulate(
     retired: list[_InstState] = []
     usage = dict.fromkeys(range(ua.port_count), 0)
     busy_until: dict[int, int] = {}
+    serial_until = 0  # a locked operation in progress: the next one waits
+
+    committed = 0  # when the plain stores retired so far are written into the L1
+
+    def drained(inst: _InstState) -> bool:
+        """Every instruction older than inst has retired, and its stores have left the store buffer."""
+        return (not rob or rob[0] is inst) and cycle >= committed
+
     l1_latency = max(ua.load_latency_gpr, ua.load_latency_vec)  # slower than any L1 hit: a miss
     fill_buffers: list[int] = []  # completion cycles of the L1 misses in flight
     cycle = 0
@@ -151,6 +159,8 @@ def simulate(
             if done is None or done > cycle or head.rename >= cycle:
                 break
             head.retire = cycle
+            if any(u.kind is UopKind.STORE_DATA for u in head.li.uops) and not any(u.serial for u in head.li.uops):
+                committed = cycle + ua.store_commit
             rob_uops -= max(1, head.li.fused_uops)
             retired.append(rob.popleft())
             n += 1
@@ -175,6 +185,8 @@ def simulate(
             choices = u.ports & free
             if not choices:
                 continue
+            if u.uop.serial and (cycle < serial_until or not drained(u.inst)):
+                continue
             miss = u.uop.kind is UopKind.LOAD and u.latency > l1_latency and not u.uop.secondary
             if miss and len(fill_buffers) >= ua.fill_buffers:
                 continue  # every fill buffer is busy: the L1 miss waits
@@ -184,6 +196,8 @@ def simulate(
             if u.uop.busy > 1:
                 busy_until[port] = cycle + u.uop.busy  # not pipelined: the port waits
             u.port, u.dispatch, u.complete = port, cycle, cycle + u.latency
+            if u.uop.serial:
+                serial_until = cycle + u.uop.serial
             if miss:
                 fill_buffers.append(u.complete)
         scheduler = [u for u in scheduler if u.dispatch is None]

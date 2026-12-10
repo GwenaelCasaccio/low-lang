@@ -36,6 +36,7 @@ BOTTLENECKS = {  # name in @expect (ASCII) -> bound of the report
     "dependances": "dépendances",
     "memoire": "mémoire",
     "branchements": "branchements",
+    "atomiques": "atomiques",  # lock add, ldaddal, mfence: serialized
 }
 
 

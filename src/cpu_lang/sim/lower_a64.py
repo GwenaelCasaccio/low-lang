@@ -110,8 +110,27 @@ def _memory(instr: IrInstr, ua: Uarch) -> LoweredInstr:
     return LoweredInstr([instr], uops, 1, notes, True, False)
 
 
+# LSE atomics: the operand that receives the old value (ldaddal xs, xt, [xn]: xt ; casal: xs)
+_ATOMIC_RESULT = {"ldaddal": 1, "casal": 0}
+
+
+def _atomic(instr: IrInstr, ua: Uarch) -> LoweredInstr:
+    """One uop on the load ports: reads the operands and the address, gives the old value, and
+    waits (serial) for every older instruction, like a fence."""
+    m = instr.mnemonic
+    cost = ua.cost(m, shape(instr)) or Cost((ua.load_ports,), ua.load_latency_gpr)
+    regs = [o for o in instr.operands if isinstance(o, RegOp)]
+    mem = next(o for o in instr.operands if isinstance(o, MemOp))
+    srcs = [r for o in regs if (r := _reg(o)) is not None] + [r for r in mem.address_regs if r != ZERO_REGISTER]
+    out = _reg(regs[_ATOMIC_RESULT[m]])
+    uop = Uop(UopKind.EXEC, cost.ports[0], cost.latency, srcs, writes=[out] if out else [], serial=cost.serial)
+    return LoweredInstr([instr], [uop], 1, ["atomique LSE", cost.note] if cost.note else ["atomique LSE"], True, False)
+
+
 def _lower_one(instr: IrInstr, ua: Uarch) -> LoweredInstr:
     m = instr.mnemonic
+    if m in _ATOMIC_RESULT:
+        return _atomic(instr, ua)
     if m.startswith(("ldr", "ldp", "str", "stp")):
         return _memory(instr, ua)
     lanes = _lanes(instr)
@@ -147,7 +166,8 @@ def _lower_one(instr: IrInstr, ua: Uarch) -> LoweredInstr:
         writes.append(_LINK)
     uops = [
         Uop(UopKind.EXEC, ports, cost.latency if k == len(cost.ports) - 1 else 1, list(reg_srcs), [],
-            writes if k == len(cost.ports) - 1 else [], busy=cost.busy if k == len(cost.ports) - 1 else 1)
+            writes if k == len(cost.ports) - 1 else [], busy=cost.busy if k == len(cost.ports) - 1 else 1,
+            serial=cost.serial if k == len(cost.ports) - 1 else 0)
         for k, ports in enumerate(cost.ports)
     ]  # fmt: skip
     if not uops:
