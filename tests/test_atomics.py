@@ -157,7 +157,8 @@ def test_a_counter_kept_in_a_register_is_not_serialized() -> None:
 
 def _report(name: str, ua: Uarch):  # type: ignore[no-untyped-def]
     path = EXAMPLES / "atomics.cl"
-    program, _ = sema.analyze(parser.parse(path.read_text(), base=path.parent))
+    target = AARCH64 if ua.isa == "aarch64" else X86_64
+    program, _ = sema.analyze(parser.parse(path.read_text(), base=path.parent), target=target)
     f = next(f for f in program.functions if f.name == name)
     return analyze_loop(f, f.loops()[0], ua, 100, program=program)
 
@@ -170,6 +171,7 @@ def _report(name: str, ua: Uarch):  # type: ignore[no-untyped-def]
         ("shared_by_4", GOLDEN_COVE, 187, 199),
         ("shared_by_4", GRACEMONT, 164, 180),
         ("same_line_4", GOLDEN_COVE, 133, 249),
+        ("shared_by_4", NEOVERSE_N2, 90, 97),  # the CI's arm64 job
     ],
 )
 def test_a_contended_line_costs_n_times_the_operation_and_the_transfer(
@@ -177,7 +179,7 @@ def test_a_contended_line_costs_n_times_the_operation_and_the_transfer(
 ) -> None:
     r = _report(name, ua)
     assert r.memory is not None and r.memory.contended_per_iter == pytest.approx(1.0)
-    assert r.cycles_per_iter == 4 * (18 + ua.line_transfer)
+    assert r.cycles_per_iter == 4 * ((13 if ua is NEOVERSE_N2 else 18) + ua.line_transfer)
     assert low * 0.85 <= r.cycles_per_iter <= high * 1.15
     assert r.bottleneck.kind == "atomiques"
     assert any("Atomiques disputées" in h for h in r.hints)

@@ -973,6 +973,10 @@ cœur, avec une barrière active avant chaque appel, et mesure le cœur 0 :
 | `own_line_4` : une ligne chacun (64 o) | 18 / 18,0 | 18 / 18,0 |
 | `cas_by_4` : lire, ajouter, `cas`, recommencer | 208 / 490 à 610 | 176 / 491 |
 
+Sur le Neoverse N2 (job arm64 de la CI, 4 cœurs) : `shared_by_4` 90 cycles mesurés,
+`same_line_4` 97, `own_line_4` 13,0, `cas_by_4` 293. La ligne y voyage en ≈10 cycles,
+d'où 92 simulés pour une cellule partagée.
+
 Les fourchettes viennent de plusieurs séries, avec ou sans autres programmes en marche. Le
 matériel lui-même n'est pas régulier : un cœur garde parfois la ligne pour quelques opérations
 de suite (à 2 cœurs sur une cellule : 72 à 107 mesurés, 102 simulés). Le faux partage coûte ici

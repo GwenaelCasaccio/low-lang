@@ -86,6 +86,7 @@ NEOVERSE_N2 = Uarch(
     macro_fusion=False,
     datapath_bits=128,
     pmu_device="armv8_pmuv3_0",
+    line_transfer=10,  # ldaddal on one cell, 4 cores: 90 cycles per operation, so 4 x (13 + 10) (CI)
     port_classes={"alu": (S0, S1, M0, M1)},
     sources=("LLVM, modèle d'ordonnancement Neoverse N2", "Arm Neoverse N2 Software Optimization Guide"),
     costs={
