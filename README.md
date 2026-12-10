@@ -654,7 +654,7 @@ while (i < n) { m = max(m, a[i]) ... }    // max : maxsd / fmaxnm, aucun saut
   contexte prédit. Il apprend un motif de période 30 ou 100 sans erreur (gshare et ses
   14 bits d'historique ratent chaque sortie), et reste à 50 % sur des données aléatoires.
 - **Pipeline** : chaque itération suit son chemin réel. Après une mauvaise prédiction, rien
-  n'est renommé jusqu'à la résolution du branchement, puis pendant ~15 cycles de redirection.
+  n'est renommé jusqu'à la résolution du branchement, puis pendant ~18 cycles de redirection (Golden Cove, calibré).
 - **Rapport** : une table par branchement (condition vraie, taux de mauvaise prédiction,
   coût), une borne « branchements » et la métrique `@expect(mispredicts_per_iter ...)`.
 
@@ -2001,6 +2001,7 @@ l'estimation (interpolée entre entiers, jamais extrapolée hors de l'intervalle
 ```sh
 cpu-lang calibrate --uarch golden_cove      # sur un P-core
 cpu-lang calibrate --uarch gracemont        # sur un E-core (pmu cpu_atom)
+cpu-lang calibrate --uarch gracemont --method tsc  # sans droits : l'appel entier chronométré
 ```
 
 | sonde | paramètre | noyau |
@@ -2016,8 +2017,22 @@ dans le modèle, l'uop cache livre déjà plus que le renommage n'accepte, donc 
 aucun nombre de cycles (seul le compteur LSD.UOPS, non lu par le harnais, le verrait).
 
 Testé sans matériel (la « mesure » y est une simulation avec d'autres valeurs, retrouvées
-par l'inférence) ; **pas encore exécuté sur le CPU réel**. La machine doit être au calme :
-d'autres processus chargés faussent les cycles mesurés.
+par l'inférence). **Exécuté sur l'i7-1260P** avec `--method tsc` (n = 100 000 tours par
+sonde), valeurs reportées dans le modèle :
+
+| sonde | Golden Cove (mesuré · avant → après) | Gracemont (mesuré · avant → après) |
+|-------|--------------------------------------|------------------------------------|
+| `fusion` | (non sondé : les ports de saut bornent) | 4,18 c · pas de fusion, confirmé |
+| `load_chain` | 5,96 c · 5, confirmé | 4,97 c · 4, confirmé |
+| `mispredict` | 16,8 à 17,1 c · 15 → **18** | 16,0 c · 12 → **10** |
+| `store_forward` | 0,9 à 1,9 c (6 simulés) → renommage mémoire | 1,99 c (6 simulés) → renommage mémoire |
+
+La sonde `store_forward` a révélé le **renommage mémoire** (voir « renommage mémoire »). Et
+avec n = 4096, `mispredict` tombe à 5,7 cycles sur Golden Cove : le prédicteur apprend la
+suite des 4096 bits xorshift, rejouée à l'identique d'un appel à l'autre (pas Gracemont :
+16,0). Le simulateur n'apprend pas d'un appel au suivant ; c'est aussi l'écart de
+`count_random` (`branch.cl`, 32 768 éléments aléatoires) : 12,5 cycles simulés, 3,5 mesurés.
+La machine doit être au calme : d'autres processus chargés faussent les cycles mesurés.
 
 Ubuntu interdit par défaut les compteurs aux utilisateurs (`perf_event_paranoid = 4`).
 Réglage permanent, à faire une fois :
@@ -2074,12 +2089,13 @@ src/cpu_lang/
 - [x] Prédicteur de branchement (bimodal, gshare), profils `@branch(...)` et contenus `@data(a = ...)`
 - [x] Prédicteur de type TAGE (défaut)
 - [x] `calibrate` : pénalité de mauvaise prédiction, latence du load, macro-fusion (Gracemont), store→load
-- [ ] Exécuter `calibrate` sur le CPU réel et reporter les valeurs (demande `perf_event_paranoid ≤ 2`)
+- [x] Exécuter `calibrate` sur le CPU réel et reporter les valeurs (`--method tsc`, sans droits)
 - [x] Front-end : uop cache, décodeurs legacy, sauts pris, tailles d'encodage et alignement
 - [x] LSD (capacité en uops ; boucles sans branchement interne ni appel)
 - [ ] Front-end, suite : limites par ligne de l'uop cache, mesures (LSD.UOPS, IDQ.*, DSB2MITE)
 - [x] Modèle Gracemont (E-cores) : grappes de décodeurs, 128 bits, ports déduits du débit
-- [ ] Gracemont : vérifier la macro-fusion et la pénalité de mauvaise prédiction (bench sur E-core)
+- [x] Gracemont : macro-fusion (absente, confirmée) et pénalité de mauvaise prédiction (10) mesurées sur E-core
+- [ ] Prédicteur : apprentissage d'un appel à l'autre (Golden Cove retient 4096 branchements aléatoires rejoués)
 - [x] Comparaisons signées, labels et sauts libres, appels (pile, stack engine, RSB)
 - [x] Fonctions appelées contenant des boucles, récursion
 - [x] Cache d'instructions : L1i, capacité de l'uop cache (choix automatique), BTB, premier passage

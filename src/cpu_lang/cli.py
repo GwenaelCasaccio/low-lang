@@ -397,17 +397,29 @@ def calibrate(
     reps: Annotated[int, typer.Option(min=1, help="appels par mesure")] = 200,
     trials: Annotated[int, typer.Option(min=1, help="mesures (on garde la meilleure)")] = 30,
     cpu: Annotated[int | None, typer.Option(help="CPU sur lequel épingler (du type de cœur choisi)")] = None,
+    method: Annotated[
+        str, typer.Option(help="pmu (compteurs), tsc (sans droits : l'appel entier chronométré), auto")
+    ] = "auto",
 ) -> None:
     """Mesure des noyaux sur le CPU réel et en déduit des paramètres du modèle."""
+    if method not in ("auto", "pmu", "tsc"):
+        err.print(f"[bold red]erreur:[/] --method attend auto, pmu ou tsc (reçu '{method}')")
+        raise typer.Exit(2)
+    pmu = method == "pmu" or (method == "auto" and bench_mod.pmu_available())
     key = uarch or DEFAULT
     if key not in UARCHS:
         err.print(f"[bold red]erreur:[/] microarchitecture inconnue '{key}' (disponibles: {', '.join(UARCHS)})")
         raise typer.Exit(2)
     ua = UARCHS[key]
 
-    def measure(program: Program, probe: calibrate_mod.Probe) -> bench_mod.BenchResult:
+    def measure(program: Program, probe: calibrate_mod.Probe) -> calibrate_mod.Measured:
         fn = program.function(probe.name)
         assert fn is not None
+        if not pmu:  # the whole call, its iterations counted by the interpreter (more of them)
+            whole = probe.whole_program()
+            fn = whole.function(probe.name)
+            assert fn is not None
+            return bench_mod.measure_whole(whole, fn, ua, reps=20, trials=10, cpu=cpu)
         return bench_mod.measure(program, fn, ua, reps=reps, trials=trials, cpu=cpu, per_count=probe.per_count)
 
     try:

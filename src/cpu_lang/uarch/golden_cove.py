@@ -71,7 +71,9 @@ GOLDEN_COVE = Uarch(
     lsd_uops=144,  # the LSD replays loops that fit in the IDQ
     taken_per_cycle=1,
     taken_branch_ports=frozenset({6}),
-    mispredict_penalty=15,
+    # calibrated (calibrate's mispredict probe, bench --method tsc, i7-1260P): a xorshift bit, 50 %
+    # mispredicted, 16.8-17.1 cycles per iteration measured: the simulation matches at 18
+    mispredict_penalty=18,
     # measured (bench --method tsc, i7-1260P): store [rsp - 8] then load [rsp - 8] then imul,
     # 2.8-3.0 cycles per iteration, as the imul alone; through [rdi + r8*8], 6 (forwarding 5)
     memory_renaming=True,

@@ -27,9 +27,9 @@ def test_numeric_parameter_is_recovered() -> None:
     # a "measurement" made by the model itself with another penalty: the inference finds it back
     measured = simulate(MISPREDICT, GOLDEN_COVE, 20)
     e = infer(MISPREDICT, GOLDEN_COVE, measured)
-    assert e.current == 15
+    assert e.current == 18
     assert e.value == pytest.approx(20, abs=0.5)
-    assert e.simulated == pytest.approx(simulate(MISPREDICT, GOLDEN_COVE, 15))
+    assert e.simulated == pytest.approx(simulate(MISPREDICT, GOLDEN_COVE, 18))
     loads = infer(LOAD, GOLDEN_COVE, 6.5)  # chain = load latency + 1 (the and)
     assert loads.value == pytest.approx(5.5, abs=0.05)
 
@@ -60,14 +60,14 @@ def _fake_measure(ua_values: Mapping[str, Any]) -> Callable[[Program, calibrate.
 
 
 def test_calibrate_end_to_end_and_table() -> None:
-    real = {"macro_fusion": True, "mispredict_penalty": 18, "load_latency_gpr": 4}
+    real = {"macro_fusion": True, "mispredict_penalty": 14, "load_latency_gpr": 4}
     estimates = calibrate.calibrate(GRACEMONT, _fake_measure(real))
     by_name = {e.probe.name: e for e in estimates}
     assert by_name["fusion"].value is True  # the hypothesis "no macro-fusion" would be contradicted
     assert by_name["fusion"].current is False
     # found although the fusion changes the uops of the mispredict kernel: estimates are chained
-    assert by_name["mispredict"].value == pytest.approx(18, abs=0.5)
-    assert by_name["mispredict"].current == 12
+    assert by_name["mispredict"].value == pytest.approx(14, abs=0.5)
+    assert by_name["mispredict"].current == 10
     assert by_name["load_chain"].value == pytest.approx(4, abs=0.1)
     assert by_name["store_forward"].value is None and by_name["store_forward"].error == pytest.approx(0)
     console = Console(width=200, record=True)
@@ -89,6 +89,6 @@ def test_cli_fails_cleanly_without_pmu(monkeypatch: pytest.MonkeyPatch) -> None:
         raise bench.BenchError("kernel.perf_event_paranoid = 4: compteurs matériels interdits")
 
     monkeypatch.setattr(bench, "check_permissions", refuse)
-    result = CliRunner().invoke(app, ["calibrate", "--uarch", "golden_cove"])
+    result = CliRunner().invoke(app, ["calibrate", "--uarch", "golden_cove", "--method", "pmu"])
     assert result.exit_code == 1
     assert "perf_event_paranoid" in result.output

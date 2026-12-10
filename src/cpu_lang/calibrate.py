@@ -1,10 +1,10 @@
 """Calibrate model parameters against the real CPU.
 
 Each probe is a small kernel whose cost depends mostly on one parameter of the model. The
-kernel is measured on the real core (bench.measure, PMU counters), then simulated with
-several values of the parameter: the value whose simulation matches the measurement is the
-estimate. The inference is pure (it only needs the measured cycles per iteration), so it is
-tested without hardware; the measurement needs the PMU (kernel.perf_event_paranoid <= 2).
+kernel is measured on the real core (bench.measure with the PMU counters, or
+bench.measure_whole with the TSC and no rights), then simulated with several values of the
+parameter: the value whose simulation matches the measurement is the estimate. The inference
+is pure (it only needs the measured cycles per iteration), so it is tested without hardware.
 
 Not calibrated: the LSD of Golden Cove. In the model the uop cache already delivers more
 uops per cycle than rename accepts, so the LSD changes no cycle count; only the LSD.UOPS
@@ -18,15 +18,22 @@ import functools
 import itertools
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Protocol
 
 from cpu_lang import parser, sema
-from cpu_lang.bench import BenchResult
 from cpu_lang.ir import Level, Program
 from cpu_lang.sim import analyze_loop
 from cpu_lang.uarch.model import Uarch
 
 type Value = int | bool
+
+
+class Measured(Protocol):
+    """A measurement of a probe: bench.BenchResult (PMU) or bench.WholeResult (TSC)."""
+
+    @property
+    def cycles_per_iter(self) -> float: ...
+
 
 ITERATIONS = 400  # simulated iterations per probe
 
@@ -43,6 +50,10 @@ class Probe:
 
     def program(self) -> Program:
         return _compile(self.source)
+
+    def whole_program(self) -> Program:
+        """The probe with TSC_N iterations, for a measurement of whole calls."""
+        return _compile(self.source.replace("@data(n = 4096)", f"@data(n = {TSC_N})"))
 
 
 @functools.cache
@@ -118,6 +129,11 @@ def _interpolate(bracket: tuple[Point, Point], measured: float) -> float:
 
 
 # --- probes ------------------------------------------------------------------------------
+# Measured whole (--method tsc), a probe runs TSC_N iterations, not its @data's 4096 (kept for
+# the simulation, which walks the data): every call replays the same data, and Golden Cove's
+# predictor learns a sequence of 4096 xorshift bits replayed from call to call (5.7 cycles per
+# iteration instead of 16.8); not one of 100 000.
+TSC_N = 100_000
 
 MISPREDICT = Probe(
     "mispredict",
@@ -241,7 +257,7 @@ def probes_for(ua: Uarch) -> list[Probe]:
 
 def calibrate(
     ua: Uarch,
-    measure: Callable[[Program, Probe], BenchResult],
+    measure: Callable[[Program, Probe], Measured],
     on_probe: Callable[[Probe], None] | None = None,
 ) -> list[Estimate]:
     """Measure every probe of `ua` and infer its parameter. `measure` runs one probe on the
