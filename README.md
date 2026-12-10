@@ -1446,7 +1446,9 @@ change est dit par la cible :
   `ldr q` le garde. La mise à jour de la base d'un `[sp], #48` en prend un ; `cmp` et `b.lo`
   restent deux instructions (pas de fusion). Les boucles d'un cycle (5 instructions, un saut
   pris par cycle : `sum_bytes`, `mean`) sont mesurées 13 à 20 % plus lentes que simulées, sans
-  cause établie ;
+  cause établie. `fdiv s` : 10 cycles non pipelinés pour LLVM, mais `scale_div` (`types.cl`)
+  est mesuré à 1,50 cycle par élément (10,00 simulés) ; ses données sont des entiers (1 à 100),
+  une sortie anticipée du diviseur est probable, à vérifier sur des mantisses quelconques ;
 - NEON : `fadd` / `fmul` / `fmla` (2, 3, 4 cycles) sur V0-V1, `fdiv` sur V0 seul (10
   cycles pour `.4s`, 15 pour `.2d`), un `ldr q` en 6 cycles et un uop entier de plus avec
   un index registre. Une `fmla` dure 4 cycles, mais son accumulateur peut arriver 2 cycles

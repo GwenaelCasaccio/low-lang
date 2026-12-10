@@ -256,7 +256,12 @@ class A64Machine(_Machine):
             self.vregs.pop(dest.info.canonical, None)
             raw = self.load(address + k * size, size)
             if dest.info.cls.value == "vec":
-                self.fregs[dest.info.canonical] = None if raw is None else _from_bits(raw, size)
+                at = address + k * size
+                buf = next((b for b in self.buffers if b.contains(at)), None)
+                if buf is not None and not self._overlapping(at, size):  # a described buffer: its floats (8001.0)
+                    self.fregs[dest.info.canonical] = buf.float_value(at, size)
+                else:  # a spill, or a value stored earlier: its bits
+                    self.fregs[dest.info.canonical] = None if raw is None else _from_bits(raw, size)
             elif raw is None:
                 self.write(dest, None)
             else:

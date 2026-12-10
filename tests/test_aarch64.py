@@ -478,3 +478,22 @@ def test_neon_searches_run_under_qemu() -> None:
     outcomes, diags, _ = testing.run(Path(__file__).parent.parent / "examples" / "search.cl", target="aarch64")
     assert not diags
     assert outcomes and all(o.ok for o in outcomes)
+
+
+def test_the_interpreter_reads_floats_from_a_described_buffer() -> None:
+    """ldr s16 from a(ramp(0, 1)): 8001.0, not the bits of the integer 8001 (a denormal, always <= x)."""
+    from cpu_lang.sim.interp import execute
+
+    source = """@data(n = 16384, x = 8000, a = ramp(0, 1))
+fn first_above(a: ptr<f32>, n: u64, x: f32) -> u64 {
+    var i: u64 = 0
+    while (i < n && a[i] <= x) {
+        i += 1
+    }
+    return i
+}
+"""
+    for target, count in ((AARCH64, 8001), (X86_64, 8001)):
+        program, _ = sema.analyze(parser.parse(source), target=target)
+        fn = program.functions[0]
+        assert execute(fn, fn.loops()[0], dict(fn.data), 100_000).iterations == count, target.name
