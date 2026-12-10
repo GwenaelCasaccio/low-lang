@@ -569,6 +569,18 @@ fn count(a: rdi, n: rsi) {
 }
 ```
 
+Un branchement peut aussi porter des contrats, vérifiés avec sa boucle sur ce branchement
+seul (le taux par exécution, pas par itération), avec ou sans profil déclaré :
+
+```
+@branch(mispredict_rate <= 0.02)          // ce if est bien prédit sur ces données
+@branch(taken = 50%, true_rate >= 0.4)    // profil + part des exécutions où la condition tient
+if (a[i] >= 128) { c += 1 }
+
+@expect(branches_per_iter == 1)           // sur la boucle : seul son propre saut reste
+while (i < n) { m = max(m, a[i]) ... }    // max : maxsd / fmaxnm, aucun saut
+```
+
 - **Exécution** : l'interpréteur suit le vrai flot de contrôle. Il lit les valeurs des tableaux
   décrits dans `@data`. Pour un branchement profilé, il tire l'issue (tirage déterministe).
   Si une issue dépend d'une valeur inconnue sans profil, la simulation est refusée.

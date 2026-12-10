@@ -775,6 +775,8 @@ def _check_expect(fn: _Fn, e: s.Expect, loop: s.Loop) -> None:
             fn.error(e.line, f"@expect({e}): carried(x) se compare à un nombre de cycles")
     elif e.metric == "carries":
         pass  # the names are checked by the simulator, once the loop's variables are known
+    elif e.at:
+        pass  # @branch(mispredict_rate <= 0.02): checked by the parser
     elif e.arg:
         fn.error(e.line, f"@expect({e}): seule carried(x) prend une variable")
     elif e.metric not in METRICS:

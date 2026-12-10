@@ -579,6 +579,9 @@ def analyze_loop(
         metrics["forward_fails_per_iter"] = prof.forward_fails_per_iter
     if stats:
         metrics["mispredicts_per_iter"] = report.mispredicts_per_iter
+    metrics["branches_per_iter"] = sum(
+        weights[k] for k, li in enumerate(body) if any(i.mnemonic in isa.BRANCHES for i in li.instrs)
+    )
     if foot is not None:  # what the loop executes, against the L1i, the uop cache, the BTB
         metrics["code_lines"] = float(foot.lines)
         metrics["code_uops"] = float(foot.uops)
@@ -602,6 +605,15 @@ def analyze_loop(
                 report.expects.append(ExpectResult(e, 0.0, False, word=f"'{e.arg}' : ni registre ni emplacement"))
             else:
                 actual = growth.get(key, 0.0)
+                report.expects.append(ExpectResult(e, actual, _check(actual, e.op, e.value)))
+        elif e.at:  # @branch(mispredict_rate <= 0.02) on the if at line e.at
+            mine = [b for b in stats if b.line == e.at and b.kind == "if"]
+            execs = sum(b.executions for b in mine)
+            if not execs:
+                report.expects.append(ExpectResult(e, 0.0, False, word=f"aucun branchement exécuté ligne {e.at}"))
+            else:
+                share = {"mispredict_rate": lambda b: b.mispredict_rate, "true_rate": lambda b: b.condition_true}
+                actual = sum(b.executions * share[e.metric](b) for b in mine) / execs
                 report.expects.append(ExpectResult(e, actual, _check(actual, e.op, e.value)))
         elif e.metric == "carries":
             carried = carried_variables(fn, body)

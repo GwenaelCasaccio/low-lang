@@ -31,6 +31,7 @@ from cpu_lang import codegen, exprs, isa
 from cpu_lang import syntax as s
 from cpu_lang.exprs import ELEM_SIZE, STRUCTS, TYPES, Type
 from cpu_lang.ir import (
+    BranchInfo,
     Diagnostic,
     ImmOp,
     IrFunction,
@@ -878,24 +879,29 @@ class _Fn:
             self.release(b)
         return (_CC_SIGNED if signed else _CC)[op]
 
-    def jump(self, c: s.CondExpr, target: str, when: bool) -> None:
-        """Jumps to `target` when c is `when`; && and || stop as soon as the result is known."""
+    def jump(self, c: s.CondExpr, target: str, when: bool, profile: s.BranchProfile | None = None,
+             branch: bool = False) -> None:  # fmt: skip
+        """Jumps to `target` when c is `when`; && and || stop as soon as the result is known.
+        `branch`: the test of an if (its outcome followed, `profile`: its declared behaviour)."""
         match c:
             case s.Not(inner):
-                self.jump(inner, target, not when)
+                self.jump(inner, target, not when, profile, branch)
             case s.BoolOp(op, lhs, rhs):
                 if (op == "&&") == when:  # both must hold (&& true, || false)
                     skip = self.label("skip")
-                    self.jump(lhs, skip, not when)
-                    self.jump(rhs, target, when)
+                    self.jump(lhs, skip, not when, profile, branch)
+                    self.jump(rhs, target, when, profile, branch)
                     self.place(skip)
                 else:
-                    self.jump(lhs, target, when)
-                    self.jump(rhs, target, when)
+                    self.jump(lhs, target, when, profile, branch)
+                    self.jump(rhs, target, when, profile, branch)
             case s.Cond(line=line):
                 self.line, self.origin = line, str(c)
                 cc = self.compare(c)
-                self.emit(f"b.{cc if when else _INVERSE[cc]}", LabelOp(target))
+                mnemonic = f"b.{cc if when else _INVERSE[cc]}"
+                info = BranchInfo(profile, when) if branch else None
+                self.out.append(IrInstr(mnemonic, (LabelOp(target),), self.line, f"{mnemonic} {target}",
+                                        info, origin=self.origin))  # fmt: skip
 
     # --- statements -----------------------------------------------------------------------
     def block(self, stmts: tuple[s.Stmt, ...]) -> None:
@@ -1004,7 +1010,7 @@ class _Fn:
                 self.emit("b", LabelOp(f".L{self.f.name}_ret"))
             case s.If(cond, then, orelse):
                 other, end = self.label("else"), self.label("end")
-                self.jump(cond, other if orelse else end, when=False)
+                self.jump(cond, other if orelse else end, when=False, profile=st.profile, branch=True)
                 self.block(then)
                 if orelse:
                     self.emit("b", LabelOp(end))

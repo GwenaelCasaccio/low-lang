@@ -273,6 +273,7 @@ class Expect:
     word: str = ""  # symbolic value: @expect(bottleneck == ports)
     uarch: str = ""  # @expect(gracemont: ...): checked on this microarchitecture only
     arg: str = ""  # carried(acc): the variable the metric is about
+    at: int = 0  # written before an `if`: the line of its condition (the branch it is about)
 
     def __str__(self) -> str:
         core = f"{self.uarch}: " if self.uarch else ""
@@ -375,9 +376,15 @@ class BranchProfile:
 
     taken: float | None = None
     pattern: str | None = None
+    expects: tuple[Expect, ...] = ()  # @branch(mispredict_rate <= 0.02): contracts on the branch
 
     def __str__(self) -> str:
         return f'pattern = "{self.pattern}"' if self.pattern else f"taken = {self.taken:.0%}"
+
+    @property
+    def declared(self) -> bool:
+        """A behaviour is declared (taken or pattern), not only contracts."""
+        return self.taken is not None or self.pattern is not None
 
 
 @dataclass(frozen=True)
@@ -413,6 +420,7 @@ class If:
     orelse: tuple[Stmt, ...]
     profile: BranchProfile | None
     line: int
+    expects: tuple[Expect, ...] = ()  # @expect(mispredict_rate <= 0.02) before the if
 
 
 @dataclass(frozen=True)

@@ -6,7 +6,7 @@ import pytest
 
 from cpu_lang import parser, sema
 from cpu_lang import syntax as s
-from cpu_lang.sim.analysis import analyze_loop
+from cpu_lang.sim.analysis import LoopReport, analyze_loop
 from cpu_lang.target import AARCH64, X86_64, Target
 from cpu_lang.uarch import DEFAULTS, UARCHS
 
@@ -29,7 +29,7 @@ fn f(a: ptr<u64>, n: u64) -> u64 {
 """
 
 
-def _report(source: str, target: Target):  # type: ignore[no-untyped-def]
+def _report(source: str, target: Target) -> LoopReport:
     program, diags = sema.analyze(parser.parse(source), target=target)
     assert not [d for d in diags if d.level.name == "ERROR"], diags
     fn = program.functions[0]
@@ -67,3 +67,72 @@ def test_misused_annotations(line: str, message: str) -> None:
     source = CHAIN.replace("@expect(carried(s) <= 1)", line)
     _, diags = sema.analyze(parser.parse(source), target=X86_64)
     assert any(message in d.message for d in diags)
+
+
+BRANCHES = """\
+@data(n = 4096, a = uniform(0, 255))
+fn count_big(a: ptr<u64>, n: u64) -> u64 {
+    var c: u64 = 0
+    var i: u64 = 0
+    while (i < n) {
+        @branch(mispredict_rate >= 0.3, true_rate <= 0.6)
+        if (a[i] >= 128) {
+            c += 1
+        }
+        i += 1
+    }
+    return c
+}
+
+@data(n = 4096, a = uniform(0, 255))
+fn biggest(a: ptr<f64>, n: u64) -> f64 {
+    var m: f64 = 0
+    var i: u64 = 0
+    @expect(branches_per_iter == 1)
+    while (i < n) {
+        m = max(m, a[i])
+        i += 1
+    }
+    return m
+}
+"""
+
+
+@pytest.mark.parametrize("target", [X86_64, AARCH64], ids=["x86_64", "aarch64"])
+def test_contracts_on_one_branch(target: Target) -> None:
+    """@branch(...) before an if: contracts on that branch, checked with its loop. On random
+    bytes, a >= 128 holds half the time and is mispredicted about as often; max() leaves only
+    the loop's own branch (cmov... maxsd / fmaxnm: no jump)."""
+    program, diags = sema.analyze(parser.parse(BRANCHES), target=target)
+    assert not [d for d in diags if d.level.name == "ERROR"], diags
+    ua = UARCHS[DEFAULTS[target.name]]
+    results = [r for fn in program.functions for r in analyze_loop(fn, fn.loops()[0], ua, program=program).expects]
+    assert [(r.expect.metric, r.ok) for r in results] == [
+        ("mispredict_rate", True), ("true_rate", True), ("branches_per_iter", True)
+    ]  # fmt: skip
+    assert results[0].actual == pytest.approx(0.5, abs=0.1)
+    assert results[0].expect.at == 7  # the line of the condition, not of @branch
+
+
+def test_a_branch_contract_is_parsed_with_its_profile() -> None:
+    source = BRANCHES.replace(
+        "@branch(mispredict_rate >= 0.3, true_rate <= 0.6)", "@branch(taken = 50%, mispredict_rate <= 0.1)"
+    )
+    outer = parser.parse(source).functions[0].body[2]  # while: if (c) do { ... } while (c)
+    assert isinstance(outer, s.If) and isinstance(outer.then[0], s.Loop)
+    branch = outer.then[0].body[0]
+    assert isinstance(branch, s.If) and branch.profile == s.BranchProfile(0.5)
+    assert [(e.metric, e.at) for e in branch.expects] == [("mispredict_rate", 7)]
+
+
+@pytest.mark.parametrize(
+    ("attr", "message"),
+    [
+        ("@branch(mispredicts <= 0.1)", "contrat inconnu 'mispredicts'"),
+        ('@branch(taken = 50%, pattern = "TN")', "soit taken, soit pattern"),
+    ],
+)
+def test_misused_branch_contracts(attr: str, message: str) -> None:
+    source = BRANCHES.replace("@branch(mispredict_rate >= 0.3, true_rate <= 0.6)", attr)
+    with pytest.raises(Exception, match=message):
+        parser.parse(source)

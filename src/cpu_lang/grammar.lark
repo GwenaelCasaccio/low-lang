@@ -208,11 +208,13 @@ match_arm: expr ("," expr)* "=>" block _NL
          | "else" "=>" block _NL -> match_else
 
 // if (cond) { ... } else { ... }  ->  cmp + jcc (inverse) + jmp
+// @branch(taken = 30%, mispredict_rate <= 0.02): a profile and/or contracts on this branch
 if_stmt: branch_attr? "if" "(" bcond ")" block else_part? _NL
 else_part: "else" block
          | "else" "if" "(" bcond ")" block [else_part] -> else_if
 branch_attr: "@branch" "(" branch_item ("," branch_item)* ")" _NL
 branch_item: NAME "=" NUMBER PERCENT? -> branch_number
+           | NAME CMPOP NUMBER        -> branch_contract
            | NAME "=" STRING          -> branch_string
 cond: SIGNED? expr CMPOP expr   // unsigned by default (jb/ja...), `signed` -> jl/jg...
 ?cond_operand: operand | index

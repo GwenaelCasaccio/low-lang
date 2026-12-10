@@ -61,6 +61,7 @@ def _parser() -> Lark:
     return Lark(grammar, parser="lalr", propagate_positions=True, maybe_placeholders=True)
 
 
+BRANCH_METRICS = ("mispredict_rate", "true_rate")  # @branch(mispredict_rate <= 0.02): per execution
 SIZE_WORDS = frozenset({"byte", "word", "dword", "qword", "xmmword", "ymmword", "zmmword"})  # [rsp]: an access size
 
 
@@ -350,9 +351,13 @@ class _ToSyntax(Transformer[Token, s.Module]):
 
     def if_stmt(self, meta: Meta, ch: list[Any]) -> s.If:
         profile = ch[0] if isinstance(ch[0], s.BranchProfile) else None
-        rest = ch[1:] if profile is not None else ch
-        cond, then, *orelse = rest
-        return s.If(cond, then, orelse[0] if orelse and orelse[0] is not None else (), profile, meta.line)
+        cond, then, *orelse = ch[1:] if profile is not None else ch
+        expects: tuple[s.Expect, ...] = ()
+        if profile is not None:  # the contracts go to the loop, each on this branch (its line)
+            at = _first_line(cond) or meta.line
+            expects = tuple(dataclasses.replace(c, at=at) for c in profile.expects)
+            profile = dataclasses.replace(profile, expects=()) if profile.declared else None
+        return s.If(cond, then, orelse[0] if orelse and orelse[0] is not None else (), profile, meta.line, expects)
 
     def match_stmt(self, meta: Meta, ch: list[Any]) -> s.Match:
         value, *arms = ch
@@ -398,7 +403,7 @@ class _ToSyntax(Transformer[Token, s.Module]):
 
     def while_stmt(self, meta: Meta, ch: list[Any]) -> s.While:
         *expects, cond, body = ch
-        return s.While(cond, body, tuple(expects), meta.line)
+        return s.While(cond, body, (*expects, *_branch_expects(body)), meta.line)
 
     def vectorized_while(self, meta: Meta, ch: list[Any]) -> s.While:
         loop = ch[0]
@@ -414,7 +419,7 @@ class _ToSyntax(Transformer[Token, s.Module]):
 
     def cfor_stmt(self, meta: Meta, ch: list[Any]) -> s.For:
         *expects, init, cond, step, body = ch
-        return s.For(init, cond, step, body, tuple(expects), meta.line)
+        return s.For(init, cond, step, body, (*expects, *_branch_expects(body)), meta.line)
 
     def break_stmt(self, meta: Meta, ch: list[Any]) -> s.Break:
         return s.Break(meta.line)
@@ -422,8 +427,9 @@ class _ToSyntax(Transformer[Token, s.Module]):
     def continue_stmt(self, meta: Meta, ch: list[Any]) -> s.Continue:
         return s.Continue(meta.line)
 
-    def branch_attr(self, meta: Meta, ch: list[tuple[str, Any]]) -> s.BranchProfile:
-        fields = dict(ch)
+    def branch_attr(self, meta: Meta, ch: list[Any]) -> s.BranchProfile:
+        expects = tuple(c for c in ch if isinstance(c, s.Expect))
+        fields = dict(c for c in ch if not isinstance(c, s.Expect))
         unknown = set(fields) - {"taken", "pattern"}
         if unknown:
             raise ParseError(f"@branch: paramètre inconnu {sorted(unknown)} (taken, pattern)", meta.line, meta.column)
@@ -433,9 +439,15 @@ class _ToSyntax(Transformer[Token, s.Module]):
         taken = fields.get("taken")
         if taken is not None and not 0 <= taken <= 1:
             raise ParseError("@branch: taken entre 0% et 100%", meta.line, meta.column)
-        if (taken is None) == (pattern is None):
-            raise ParseError("@branch: donner soit taken, soit pattern", meta.line, meta.column)
-        return s.BranchProfile(taken, pattern)
+        if (taken is not None and pattern is not None) or (taken is None and pattern is None and not expects):
+            raise ParseError("@branch: donner soit taken, soit pattern (et/ou des contrats)", meta.line, meta.column)
+        return s.BranchProfile(taken, pattern, expects)
+
+    def branch_contract(self, meta: Meta, ch: list[Token]) -> s.Expect:
+        name, op, value = ch
+        if str(name) not in BRANCH_METRICS:
+            raise ParseError(f"@branch: contrat inconnu '{name}' ({', '.join(BRANCH_METRICS)})", meta.line, meta.column)
+        return s.Expect(str(name), str(op), float(str(value)), meta.line)
 
     def branch_number(self, meta: Meta, ch: list[Token]) -> tuple[str, float]:
         name, value, *percent = ch  # the "%" token is absent when not written
@@ -668,7 +680,7 @@ class _ToSyntax(Transformer[Token, s.Module]):
 
     def loop(self, meta: Meta, ch: list[Any]) -> s.Loop:
         *expects, body, cond = ch
-        return s.Loop(body, cond, tuple(expects), meta.line)
+        return s.Loop(body, cond, (*expects, *_branch_expects(body)), meta.line)
 
     def expect(self, meta: Meta, ch: list[Token]) -> s.Expect:
         core, metric, arg, op, value = ch
@@ -749,6 +761,8 @@ class _ToSyntax(Transformer[Token, s.Module]):
 
     def profiled_instr(self, meta: Meta, ch: list[Any]) -> s.Instr:
         profile, instr = ch
+        if profile.expects or not profile.declared:
+            raise ParseError("@branch devant une instruction : taken ou pattern, sans contrat", meta.line, meta.column)
         return s.Instr(instr.mnemonic, instr.operands, instr.line, profile)
 
     def name(self, meta: Meta, ch: list[Token]) -> s.Name:
@@ -836,3 +850,28 @@ def expand_module(module: s.Module) -> s.Module:
         return expand(enums.resolve(module))  # before the folding: match arms still name their variants
     except ComptimeError as e:
         raise ParseError(str(e), e.line, 1) from None
+
+
+def _first_line(c: object) -> int:
+    """The line of the first comparison of a condition: where its branch is."""
+    match c:
+        case s.Cond(line=line):
+            return line
+        case s.Not(inner):
+            return _first_line(inner)
+        case s.BoolOp(_, lhs, _):
+            return _first_line(lhs)
+    return 0
+
+
+def _branch_expects(body: tuple[s.Stmt, ...]) -> list[s.Expect]:
+    """The contracts written before the ifs of a loop body (not of an inner loop): checked
+    with the loop, each on its branch."""
+    out: list[s.Expect] = []
+    for st in body:
+        if isinstance(st, s.If):
+            out += [*st.expects, *_branch_expects(st.then), *_branch_expects(st.orelse)]
+        elif isinstance(st, s.Match):
+            for arm in st.arms:
+                out += _branch_expects(arm.body)
+    return out
