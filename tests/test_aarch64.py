@@ -332,6 +332,12 @@ def test_the_contracts_hold_on_the_neoverse_n2(example: str) -> None:
 
 
 @pytest.mark.skipif(shutil.which("llvm-mca") is None, reason="llvm-mca absent")
+def _measured_not_llvm(r: object) -> bool:
+    text, uops = getattr(r, "text", ""), getattr(r, "mca_uops", 0)
+    indexed = text.startswith(("ldr", "str")) and not text.split()[1].startswith("q") and ", x" in text.split("[")[-1]
+    return text.startswith(("fdiv", "fmov x")) or (indexed and getattr(r, "ours_uops", 0) == uops - 1)
+
+
 def test_the_n2_costs_are_llvms() -> None:
     """Latency and uop count of each instruction: as llvm-mca -mcpu=neoverse-n2 gives them
     (fdiv aside: LLVM counts its 10 cycles on V0 as 10 micro-ops, we as one uop holding V0)."""
@@ -343,8 +349,9 @@ def test_the_n2_costs_are_llvms() -> None:
         for fn in _program(example, "aarch64").functions:
             for loop in fn.loops():
                 result = mca.compare(loop, lower_body(loop.instrs(), NEOVERSE_N2), NEOVERSE_N2)
-                # fdiv: see the docstring; fmov x <- d: Arm's guide, measured (neoverse_n2.py)
-                assert [r.text for r in result.disagreements if not r.text.startswith(("fdiv", "fmov x"))] == []
+                # fdiv: see the docstring; fmov x <- d: Arm's guide, measured (neoverse_n2.py); a
+                # general register at [base, index]: no integer uop for the index (lower_a64.py)
+                assert [r.text for r in result.disagreements if not _measured_not_llvm(r)] == []
                 checked += len(result.instrs)
     assert checked > 50
 

@@ -65,9 +65,13 @@ def _memory(instr: IrInstr, ua: Uarch) -> LoweredInstr:
     uops: list[Uop] = []
     notes = ["modèle LLVM du Neoverse N2"]
     fp = bool(regs) and regs[0].info.cls is RegClass.VEC
-    if mem.index is not None and (not fp or size == 16):  # [x19, x20, lsl #3]: the index added by an integer uop
+    # [x19, x20, lsl #3]: LLVM adds an integer uop for the index. Arm's guide does not for these
+    # forms (index unscaled or scaled by the access), and the CI's N2 agrees (popcount_table: 2.17
+    # measured, 2.50 with the uop, 2.20 without; apart: 1.25, 1.88 / 1.20). A q register keeps it
+    # (search.cl: find measured 2.02, simulated 2.00 with it).
+    if mem.index is not None and fp and size == 16:
         uops.append(Uop(UopKind.EXEC, _alu(ua), 1, list(address)))
-        notes.append("adresse base + index décalé : un uop entier de plus" + (" (registre q)" if fp else ""))
+        notes.append("adresse base + index (registre q) : un uop entier de plus")
     if m.startswith("ld"):
         for k, r in enumerate(regs):
             lat = ua.load_latency_vec if r.info.cls is RegClass.VEC else ua.load_latency_gpr

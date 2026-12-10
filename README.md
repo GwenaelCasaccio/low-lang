@@ -1438,9 +1438,13 @@ change est dit par la cible :
   `ptr<Struct>` qui n'avançait que d'un octet) ;
 - les coûts sont ceux du modèle d'ordonnancement de LLVM pour le N2 : ports B0-B1
   (branchements), S0-S1 M0-M1 (entiers), V0-V1 (flottants), L0-L2 (loads), D0-D1 (données
-  des stores). Un load avec index registre (`ldr x9, [x19, x22, lsl #3]`) prend un uop entier
-  de plus, la mise à jour de la base d'un `[sp], #48` aussi ; `cmp` et `b.lo` restent deux
-  instructions (pas de fusion) ;
+  des stores). LLVM donne un uop entier de plus à un accès avec index registre (`ldr x9,
+  [x19, x22, lsl #3]`) ; le guide d'Arm non, et la mesure lui donne raison (`popcount_table` :
+  2,17 cycles mesurés, 2,50 avec ce uop, 2,20 sans ; `apart` : 1,25, 1,88 / 1,18) : seul un
+  `ldr q` le garde. La mise à jour de la base d'un `[sp], #48` en prend un ; `cmp` et `b.lo`
+  restent deux instructions (pas de fusion). Les boucles d'un cycle (5 instructions, un saut
+  pris par cycle : `sum_bytes`, `mean`) sont mesurées 13 à 20 % plus lentes que simulées, sans
+  cause établie ;
 - NEON : `fadd` / `fmul` / `fmla` (2, 3, 4 cycles) sur V0-V1, `fdiv` sur V0 seul (10
   cycles pour `.4s`, 15 pour `.2d`), un `ldr q` en 6 cycles et un uop entier de plus avec
   un index registre. Une `fmla` dure 4 cycles, mais son accumulateur peut arriver 2 cycles
