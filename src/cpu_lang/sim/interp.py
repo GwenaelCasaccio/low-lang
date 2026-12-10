@@ -391,6 +391,9 @@ class _Machine:
         else:
             src = 0
         cur = (self.read(dest) if self.known(dest) else None) if sem.dest_read else 0
+        if m == "imul" and len(ops) == 3:  # imul d, s, imm: d = s * imm (d's old value unused)
+            imm = ops[2]
+            cur, src = src, (imm.value if isinstance(imm, ImmOp) else None)
         if src is None or cur is None:
             self.write(dest, None)
             if sem.writes_flags:

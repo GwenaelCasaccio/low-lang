@@ -39,12 +39,24 @@ fn mean(a: ptr<i32>, n: u64) -> f32 {
     return m
 }
 
-// nombre de chiffres décimaux : chaque tour attend la division du précédent (latence de div)
+// nombre de chiffres décimaux : chaque tour attend la division du précédent. Par la constante
+// 10 : une multiplication par 0xCCCCCCCCCCCCCCCD et un décalage (mul + shr, 5 cycles par tour)
 @data(x = 1000000000000000000)
 fn digits(x: u64) -> u64 {
     var d: u64 = 0
     do {
         x = x / 10
+        d += 1
+    } while (x != 0)
+    return d
+}
+
+// le même dans une base inconnue à la compilation : div, 15 cycles par tour
+@data(x = 1000000000000000000, base = 10)
+fn digits_in(x: u64, base: u64) -> u64 {
+    var d: u64 = 0
+    do {
+        x = x / base
         d += 1
     } while (x != 0)
     return d

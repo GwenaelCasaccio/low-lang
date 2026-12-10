@@ -172,7 +172,7 @@ garde environ 47 tours en vol (512 uops dans le ROB) et 15 défauts ensemble, le
 | littéraux | `x * 0.5` (constante en .rodata : `dword`/`qword`, ou le vecteur entier, plié dans l'instruction), `x = 0.0` (vxorps), `puts("texte")` (tableau anonyme, son adresse) |
 | programme | `extern fn puts(s: ptr<u8>) -> i32`, `extern fn printf(f: ptr<u8>, ...) -> i32` (libc) ; `fn main() -> i32` ; `cpu-lang build` → exécutable, lignes du `.cl` pour gdb |
 | struct | `struct P { x: f32, y: f32 }` (disposition C) ; `p: ptr<P>`, `p[i].x`, `p += 1` (avance de `sizeof(P)`) ; `var ps: [P; 8]` |
-| division | `q = a / b`, `r = a % b`, `x /= n` : `div`/`idiv` (rdx:rax), par 2^k non signé : `shr`/`and` ; flottants : `vdivss`/`vdivps` |
+| division | `q = a / b`, `r = a % b`, `x /= n` : `div`/`idiv` (rdx:rax), par 2^k non signé : `shr`/`and`, par une autre constante non signée : `mul` par l'inverse ; flottants : `vdivss`/`vdivps` |
 | contrôle | `while (c) { ... }`, `for (i = 0; i < n; i += 1) { ... }`, `break`, `continue` ; blocs d'une ligne : `if (x > K) { x = K }` |
 | données | `@data(n = 1000000, a = uniform(0, 255))` avant `fn` : valeurs des paramètres et contenu des tableaux (`uniform`, `sorted`, `const`, `ramp`) ; `@data(code = PROG)` : le paramètre pointe sur un tableau global initialisé |
 | commentaire | `// ...` |
@@ -757,12 +757,15 @@ pour `u8`, `u16`, `u32`, `bool` ; signe pour `i8`, `i16`, `i32`. Chaque extensio
   laisse ces deux registres libres là où une division a lieu (un paramètre arrivé dans rdx en
   sort à l'entrée), et la division s'écrit seule (`q = a / b`, `r = a % b`). 32 bits ou moins :
   `div ecx` (12 cycles) plutôt que `div rcx` (15). Par une puissance de deux non signée :
-  `shr`/`and`, comme un compilateur ; par une autre constante, un compilateur multiplierait par
-  l'inverse (pas encore fait ici).
+  `shr`/`and`, comme un compilateur. Par une autre constante non signée, une multiplication
+  par un nombre magique, comme gcc : `x / 10` devient `mov rax, 0xCCCCCCCCCCCCCCCD` /
+  `mul x` / `shr rdx, 3` ; quand l'inverse demande 65 bits (7, 641…), la correction
+  `((x - t) >> 1) + t` ; le reste, `x - q * d`. Signée, la division garde `idiv`.
 - **le diviseur n'est pas pipeliné** : son uop occupe p0 plusieurs cycles (6 pour `div r32`,
   10 pour `div r64`, 4 pour `vdivss`, 5 pour `vdivps ymm`). `scale_div` divise chaque élément :
   4 c/itér. ; `scale_mul` multiplie par l'inverse calculé une fois : 1 c/itér. `digits`
-  divise par 10 en boucle : 15 c/itér., la latence de `div r64` (chaîne portée par la boucle).
+  divise par 10 en boucle : 5 c/itér. (`mul` 4 + `shr` 1, chaîne portée par la boucle) ;
+  `digits_in`, par une base reçue en paramètre : 15 c/itér., la latence de `div r64`.
   Ces coûts viennent de la table manuelle (les données uops.info extraites ne couvrent pas
   `div` ni les conversions), **vérifiée sur la machine** pour les divisions entières
   (`bench --method tsc`, petit dividende) :
@@ -807,8 +810,8 @@ langage le traite donc comme une division, qui réserve ces deux registres.
 `h = mulhi(a, b)` : les 64 bits hauts du produit 128 bits de deux `u64` (`mov rax, a` /
 `mul b`, le résultat dans `rdx`). Comme `/` et `%`, il prend `rax` et `rdx` : seul sur sa
 ligne, ou sorti d'abord d'une expression (`x = (mulhi(a, b) ^ (a * b)) + 1`). Il sert aux
-hachages rapides et à diviser par une constante comme le font les compilateurs :
-`mulhi(n, 0xCCCCCCCCCCCCCCCD) >> 3` vaut `n / 10` sans `div` (uops.info, Golden Cove : 3 à
+hachages rapides ; `n / 10` s'écrit maintenant tel quel, le compilateur fait lui-même
+`mulhi(n, 0xCCCCCCCCCCCCCCCD) >> 3` (sans `div`) (uops.info, Golden Cove : 3 à
 4 c de latence pour `mul r64`, 14 à 18 pour `div r64`, un par 10 cycles au mieux). L'interpréteur
 du simulateur le calcule.
 
@@ -2101,6 +2104,7 @@ src/cpu_lang/
 - [x] Instructions de bits (BMI1/2, rotations, balayages) et d'octets vectoriels, mesurées et interprétées
 - [x] `ptr<ptr<T>>`, tableaux de pointeurs, `main(argc, argv)`
 - [x] `mulhi(a, b)` : produit 128 bits (`mul`), division par une constante sans `div`
+- [x] `x / d`, `x % d` par une constante non signée : multiplication par l'inverse, faite par le compilateur
 - [x] `std.file` : fichiers entiers, lecture ligne par ligne (entrée standard)
 - [x] Pointeurs de fonction (`fn(...) -> T`, `&f`, appels indirects, tables de fonctions)
 - [x] Structs passées et renvoyées par valeur (par adresse, copie seulement si l'appelé écrit, `ret_out`)

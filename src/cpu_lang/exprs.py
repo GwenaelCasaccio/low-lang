@@ -288,6 +288,20 @@ def global_alignment(g: s.Global) -> int:
     return 32 if size >= 32 else ELEM_SIZE[g.kind]
 
 
+def magic_divisor(d: int) -> tuple[int, int, bool]:
+    """(m, p, fixup) for an unsigned 64-bit division by d (not a power of two): n // d ==
+    high(n * m) >> p (Granlund and Montgomery: 2^(64+p) <= m * d <= 2^(64+p) + 2^p); when no
+    such m fits in 64 bits, the 65-bit form with p = ceil(log2 d), fixup True."""
+    for p in range(64):
+        m = -(-(1 << (64 + p)) // d)
+        if m >= 1 << 64:
+            break
+        if m * d - (1 << (64 + p)) <= 1 << p:
+            return m, p, False
+    s = (d - 1).bit_length()
+    return (1 << 64) * ((1 << s) - d) // d + 1, s, True
+
+
 DIV_REGS = frozenset({"rax", "rdx"})  # div / idiv: dividend in rdx:rax, quotient in rax, remainder in rdx
 
 
@@ -2589,6 +2603,9 @@ class Lowerer:
         try:
             if isinstance(b, s.Name) and self.reg(b).info.canonical in DIV_REGS:
                 raise self.fail(f"'{stmt}': le diviseur est dans {self.reg(b).info.canonical}, que div écrit")
+            if isinstance(b, s.Imm) and op != "mulhi" and not t.signed and 0 < b.value < 1 << 64:
+                self.divide_by_constant(stmt, op, a, b.value, temps)
+                return
             self.w32 = t.width <= 32
             rax, rdx = RegOp("rax"), RegOp("rdx")
             self.gen_int(a, rax)
@@ -2620,6 +2637,42 @@ class Lowerer:
                 self.release(tmp)
             for r in busy:
                 live.discard(r)
+
+    def divide_by_constant(self, stmt: s.Assign, op: str, a: s.Expr, d: int, temps: list[RegOp]) -> None:
+        """Unsigned a / d, a % d by a constant, as compilers do: a multiplication by a magic
+        number (mul: 3-4 cycles; div: 14-18). q = high(a * m) >> p, or, when m needs 65 bits,
+        t = high(a * m), q = (((a - t) >> 1) + t) >> (p - 1); a % d = a - q * d."""
+        m, p, fixup = magic_divisor(d)
+        if op == "/" and isinstance(a, s.Name) and self.type.width == 64 and self.reg(a).info.canonical not in DIV_REGS:
+            n = self.reg(a)  # mul reads it, nothing writes it
+        else:
+            n = self.temp()
+            temps.append(n)
+            self.gen_int(a, n)  # zero-extended to 64 bits: the 64-bit magic number serves every width
+        rax, rdx = RegOp("rax"), RegOp("rdx")
+        self.raw("mov", rax, ImmOp(m))
+        self.raw("mul", n)  # rdx:rax = m * a
+        if fixup:
+            self.raw("mov", rax, n)
+            self.raw("sub", rax, rdx)
+            self.raw("shr", rax, ImmOp(1))
+            self.raw("add", rax, rdx)
+            q, shift = rax, p - 1
+        else:
+            q, shift = rdx, p
+        if shift:
+            self.raw("shr", q, ImmOp(shift))
+        if op == "/":
+            self.finish_reg(stmt.target, q, normalize=False)
+            return
+        if d < 1 << 31:
+            self.raw("imul", q, q, ImmOp(d))
+        else:
+            other = rax if q is rdx else rdx
+            self.raw("mov", other, ImmOp(d))
+            self.raw("imul", q, other)
+        self.raw("sub", n, q)  # the remainder: a - q * d
+        self.finish_reg(stmt.target, n, normalize=False)
 
     def finish(self, target: s.Expr, value: s.Expr) -> None:
         """target = value (already checked)."""
