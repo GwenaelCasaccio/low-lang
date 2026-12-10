@@ -176,7 +176,7 @@ def build_harness(program: Program, fn: IrFunction, workdir: Path) -> Path:
     (workdir / "kernel.s").write_text(codegen.generate(program))
     exe = workdir / "bench"
     res = subprocess.run(
-        [cc, "-O2", "-o", str(exe), str(workdir / "harness.c"), str(workdir / "kernel.s")],
+        [cc, "-O2", "-pthread", "-o", str(exe), str(workdir / "harness.c"), str(workdir / "kernel.s"), "-lm"],
         capture_output=True,
         text=True,
         check=False,
@@ -250,6 +250,7 @@ class WholeResult:
     sibling_busy: float | None = None  # share of the time the other hyperthread(s) of the core ran
     redone: int = 0  # trials done again: the clock of the core changed during them
     emulated: bool = False  # run in an emulator (qemu): the times say nothing of the core
+    with_cpus: tuple[int, ...] = ()  # @data(threads = N): the CPUs of the other threads, running alongside
 
     @property
     def cycles_per_iter(self) -> float:
@@ -264,6 +265,21 @@ class WholeResult:
 DEFAULT_SIMULATED = 10_000
 SHORTEST, MIN_TICKS = 20, 2000  # below: the cost of reading the TSC (and its noise) is not negligible
 MAX_INTERPRETED = 50_000_000  # loop iterations the interpreter counts (Python: about 20 000 per second)
+
+
+def _other_cores(cpu: int, cpus: list[int], n: int) -> list[int]:
+    """n CPUs of the same type as cpu, each on a core of its own (not a hyperthread of another)."""
+    taken = {cpu, *siblings(cpu)}
+    out: list[int] = []
+    for c in cpus:
+        if len(out) == n:
+            break
+        if c not in taken:
+            out.append(c)
+            taken |= {c, *siblings(c)}
+    if len(out) < n:
+        raise BenchError(f"@data(threads = {n + 1}) : seulement {len(out) + 1} cœurs de ce type ({cpus})")
+    return out
 
 
 def siblings(cpu: int) -> list[int]:
@@ -468,6 +484,8 @@ def build_whole(program: Program, fn: IrFunction, workdir: Path) -> tuple[Path, 
         .replace("@BUF_BYTES@", ", ".join(str(len(b)) for _, b, _ in buffers) or "0")
         .replace("@BUF_OFFSET@", ", ".join(str(o) for _, _, o in buffers) or "0")
         .replace("@RESTORE@", ", ".join(map(str, restore)) or "0")
+        .replace("@THREADS@", str(fn.data.get("threads", 1)))
+        .replace("@BUF_STRIDE@", ", ".join(str(fn.data.get(f"{n}.stride", 0)) for n, _, _ in buffers) or "0")
     )
     (workdir / "harness.c").write_text(harness)
     (workdir / "kernel.s").write_text(_without_main(codegen.generate(program)) + _globals_asm(fn))
@@ -518,12 +536,15 @@ def measure_whole(
     simulate = simulate or min(counts[main], DEFAULT_SIMULATED)
     options = {} if predictor_kind is None else {"predictor_kind": predictor_kind}
     report = analyze_loop(fn, loops[main], ua, simulate, program=program, **options)  # type: ignore[arg-type]
-    others_on_core = siblings(cpu)
+    threads = fn.data.get("threads", 1)
+    team = [cpu, *_other_cores(cpu, cpus, threads - 1)] if threads > 1 else [cpu]
+    others_on_core = [c for c in siblings(cpu) if c not in team]
     with tempfile.TemporaryDirectory(prefix="cpu-lang-bench-") as tmp:
         exe, data = build_whole(program, fn, Path(tmp))
         cmd = [*TARGETS[fn.target].emulator, str(exe), str(data), str(reps), str(trials)]
+        cmd += [str(c) for c in team] if threads > 1 else []
         if (taskset := shutil.which("taskset")) is not None:
-            cmd = [taskset, "-c", str(cpu), *cmd]
+            cmd = [taskset, "-c", ",".join(map(str, team)), *cmd]
         before = _cpu_times(others_on_core)
         res = subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=1800)
         busy = _busy(before, _cpu_times(others_on_core))
@@ -545,4 +566,17 @@ def measure_whole(
         )
     others = sum(counts) - counts[main]
     emulated = bool(TARGETS[fn.target].emulator)
-    return WholeResult(fn.name, report, counts[main], others, cycles, ghz, cpu, simulate, busy, int(rejected), emulated)
+    return WholeResult(
+        fn.name,
+        report,
+        counts[main],
+        others,
+        cycles,
+        ghz,
+        cpu,
+        simulate,
+        busy,
+        int(rejected),
+        emulated,
+        tuple(team[1:]),
+    )

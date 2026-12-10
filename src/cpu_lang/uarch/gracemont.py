@@ -69,6 +69,7 @@ GRACEMONT = Uarch(
     dtlb=TlbSpec(l1_4k=64, l1_2m=32, l1_ways=4, stlb=2048, stlb_ways=4, stlb_latency=8, walk_latency=35),
     fill_buffers=12,
     store_commit=8,  # store puis mfence : 24 cycles mesurés, 16 sans le store (i7-1260P)
+    line_transfer=25,  # lock add on one cell, 2 E-cores of a cluster: 82 cycles, 4: 176 (i7-1260P)
     l1i=CacheSpec("L1i", 64 * 1024, 8, 0, 32.0),
     dsb_uops=0,  # no uop cache
     btb_entries=5 * 1024,

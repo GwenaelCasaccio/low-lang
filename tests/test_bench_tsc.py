@@ -149,3 +149,37 @@ def test_a_busy_sibling_is_seen() -> None:
 @pytest.mark.skipif(not Path("/sys/devices/system/cpu/cpu0/topology").is_dir(), reason="pas de topologie")
 def test_siblings_exclude_the_cpu_itself() -> None:
     assert 0 not in bench.siblings(0)
+
+
+SHARED = r"""
+@data(n = 20000, threads = 2)
+fn shared(c: ptr<u64>, n: u64) {
+    var i: u64 = 0
+    do {
+        atomic_add(c[0], 1)
+        i += 1
+    } while (i < n)
+}
+"""
+
+
+@needs_cc
+def test_threads_run_together_on_cores_of_their_own() -> None:
+    """@data(threads = 2): two threads, on two different cores, call the function together."""
+    cores = {frozenset([c, *bench.siblings(c)]) for c in bench.performance_cores()[1]}
+    if len(cores) < 2:
+        pytest.skip("un seul cœur")
+    program = compile_ok(SHARED)
+    fn = program.function("shared")
+    assert fn is not None
+    r = bench.measure_whole(program, fn, UARCHS["golden_cove"], reps=3, trials=3, simulate=200)
+    assert len(r.with_cpus) == 1 and r.with_cpus[0] not in (r.cpu, *bench.siblings(r.cpu))
+    assert r.iterations == 20_000 and r.cycles_per_iter > 1
+
+
+def test_the_other_cores_are_not_hyperthreads(monkeypatch: pytest.MonkeyPatch) -> None:
+    pairs = {0: [1], 1: [0], 2: [3], 3: [2], 4: [5], 5: [4]}
+    monkeypatch.setattr(bench, "siblings", lambda c: pairs[c])
+    assert bench._other_cores(2, [0, 1, 2, 3, 4, 5], 2) == [0, 4]
+    with pytest.raises(bench.BenchError, match="threads = 4"):
+        bench._other_cores(2, [0, 1, 2, 3, 4, 5], 3)

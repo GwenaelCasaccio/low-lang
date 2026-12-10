@@ -58,6 +58,8 @@ GOLDEN_COVE = Uarch(
     dram_latency=400,
     fill_buffers=16,
     store_commit=6,  # store puis mfence : 45 cycles mesurés, 39 sans le store (i7-1260P)
+    line_transfer=33,  # lock add on one cell, 2 P-cores: 107 cycles per operation, 4: 187 (i7-1260P)
+    locked_reload=17,  # lock xadd then a load of its cell: 39 cycles a turn (36 simulated), cas + retry 33 (34)
     # data TLBs (Intel optimization manual, Chips and Cheese): 96-entry load DTLB for 4 KiB pages,
     # 32 for 2 MiB, 2048-entry STLB. Penalties are approximations, to calibrate (no PMU access).
     dtlb=TlbSpec(l1_4k=96, l1_2m=32, l1_ways=6, stlb=2048, stlb_ways=16, stlb_latency=7, walk_latency=30),

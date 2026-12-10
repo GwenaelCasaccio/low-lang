@@ -945,16 +945,41 @@ lien ne vont donc pas plus vite qu'une. Les loads d'autres cellules continuent p
 borne atomiques       36.00  2 × lock add : l'un après l'autre, après tout ce qui précède ◀ goulot
 ```
 
-et `@expect(bottleneck == atomiques)` en fait un contrat. Ce que le modèle ne voit pas encore :
-un load de la cellule qu'une opération verrouillée vient d'écrire l'attend plus longtemps
-(34 cycles mesurés par tour pour `lock xadd` puis un load de la même cellule, 18 simulés), et du
-travail entier indépendant ne s'y superpose qu'en partie (40 `add` à côté d'un `lock add` :
-25 cycles mesurés, 18 simulés).
+et `@expect(bottleneck == atomiques)` en fait un contrat. Un load de la cellule qu'une
+opération verrouillée vient d'écrire ne la reçoit pas du store buffer : il attend qu'elle soit
+écrite, 17 cycles de plus sur le P-core, presque rien sur l'E-core. Une boucle `cas` + retry
+seule : 33 mesurés, 34 simulés (P) ; 22 et 19 (E). Ce que le modèle ne voit pas encore : du
+travail entier indépendant ne se superpose qu'en partie à une opération verrouillée (40 `add`
+à côté d'un `lock add` : 25 cycles mesurés, 18 simulés).
 
 Sur le Neoverse N2 (mesuré par le job arm64 de la CI) : `ldaddal` sur une cellule 13 cycles par
 tour (12,97), le ticket 12,98, une écriture puis `dmb ish` 11,98 ; le simulateur donne 13, 13
 et 12. Deux cellules : 19,96 mesurés, 26 simulés : le N2 superpose en partie des atomiques sur
 des lignes différentes, ce que le modèle (une à la fois) ne fait pas encore.
+
+**Plusieurs cœurs sur une ligne.** `@data(threads = 4)` fait exécuter la boucle par 4 cœurs au
+même rythme (`c.stride = k` : le cœur t sur `c + t*k` octets ; sans stride, la même cellule).
+Une opération verrouillée prend d'abord la ligne au cœur qui l'a écrite, puis s'exécute, et les
+cœurs passent l'un après l'autre : chacun attend N × (opération + transfert de la ligne).
+Le transfert vaut ≈33 cycles entre P-cores et ≈25 entre E-cores d'une grappe, déduits de la
+mesure. `contended_per_iter` compte ces opérations disputées, la borne « atomiques » les
+facture, et un conseil propose le remède. `cpu-lang bench` lance vraiment les 4 threads, un par
+cœur, avec une barrière active avant chaque appel, et mesure le cœur 0 :
+
+| `examples/atomics.cl`, 4 cœurs | P-cores simulé / mesuré | E-cores simulé / mesuré |
+|---|---|---|
+| `shared_by_4` : une cellule pour tous | 204 / 187 à 199 | 172 / 164 à 180 |
+| `same_line_4` : une cellule chacun, 8 o d'écart | 204 / 133 à 249 | 172 / 154 à 172 |
+| `own_line_4` : une ligne chacun (64 o) | 18 / 18,0 | 18 / 18,0 |
+| `cas_by_4` : lire, ajouter, `cas`, recommencer | 208 / 490 à 610 | 176 / 491 |
+
+Les fourchettes viennent de plusieurs séries, avec ou sans autres programmes en marche. Le
+matériel lui-même n'est pas régulier : un cœur garde parfois la ligne pour quelques opérations
+de suite (à 2 cœurs sur une cellule : 72 à 107 mesurés, 102 simulés). Le faux partage coûte ici
+autant que le vrai : 8 octets d'écart ne protègent de rien, une ligne chacun rend les 18 cycles
+d'un cœur seul. Un `cas` disputé échoue et recommence : 45 % d'échecs à 4 P-cores, 25 % à 4
+E-cores (mesuré par un programme C à part). Le simulateur, qui fait avancer les cœurs au même
+rythme, ne simule pas ces échecs. Il donne un plancher, et son conseil le dit.
 
 ### Constantes, globales, chaînes, tableaux locaux
 
@@ -1896,7 +1921,9 @@ Où vit chaque donnée, à l'octet près :
   store buffer attend la ligne (≈100 cycles, approximatif). Le coût sur les stores n'est pas
   simulé, et c'est mesuré : sur cette machine, des compteurs voisins coûtent ×1,27 (`+=`) et
   ×1,0 à ×1,4 (stores seuls) ; le store buffer et la fusion des stores l'absorbent. Une
-  première version qui facturait chaque store prédisait ×14 : retirée.
+  première version qui facturait chaque store prédisait ×14 : retirée. `cpu-lang bench` lance
+  vraiment les N threads, chacun sur un cœur à lui (pas l'hyperthread d'un autre), avec le
+  même décalage, et mesure le cœur 0 (voir les atomiques, plus haut).
 - **pile de chaque fonction** : registres sauvegardés, zone rouge ou cadre, adresse de chaque
   variable évincée et de chaque tableau local, et l'**alignement réellement garanti** : rsp
   vaut 8 mod 16 à l'entrée, un cadre l'aligne sur 16, jamais sur 32. Un tableau de flottants
@@ -2279,7 +2306,9 @@ src/cpu_lang/
   non signés vérifiés (borne, produit 64 bits, `mul` / `umulh` + `cbnz`)
 - [x] Opérations atomiques (`atomic_add`, `cas`, `fence`) : `lock` / LSE, leur coût sur un cœur
   (sérialisées, mesurées), une borne « atomiques »
-- [ ] Contention entre cœurs : une ligne disputée (le cas qui échoue, la ligne qui voyage)
+- [x] Contention entre cœurs : une ligne disputée par des atomiques (N × (opération +
+  transfert)), `contended_per_iter`, `bench` sur N cœurs à la fois (`@data(threads = N)`)
+- [ ] Les échecs d'un `cas` disputé (45 % à 4 P-cores) : mesurés, pas simulés
 - [x] `std.file` : fichiers entiers, lecture ligne par ligne (entrée standard)
 - [x] Pointeurs de fonction (`fn(...) -> T`, `&f`, appels indirects, tables de fonctions)
 - [x] Structs passées et renvoyées par valeur (par adresse, copie seulement si l'appelé écrit, `ret_out`)

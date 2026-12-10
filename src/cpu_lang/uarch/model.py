@@ -84,7 +84,12 @@ class Uarch:
     # for after a plain store, beyond the retirement
     store_commit: int = 0
     coherence_latency: int = 100  # a line modified by another core: transfer between cores (approx.)
+    # a locked operation on a line the other cores keep using: the line comes, then the operation,
+    # one core at a time; each of N cores waits N x (serial + line_transfer) per operation
+    line_transfer: int = 30
     forward_fail_penalty: int = 12  # a load partly covered by an older store waits for it to commit (approx.)
+    # a load of the cell a locked operation just wrote: not forwarded, waits this much more
+    locked_reload: int = 0
     # memory renaming: a load that reads a whole older store at the same base + displacement (no
     # index: [rsp - 8], [rdi + 16]) gets the stored register's value at rename, no load latency
     memory_renaming: bool = False

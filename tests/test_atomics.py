@@ -150,3 +150,72 @@ def test_a_counter_kept_in_a_register_is_not_serialized() -> None:
     cycles, bound = _cycles("count_batched", GOLDEN_COVE)
     assert cycles <= 1.5
     assert bound != "atomiques"
+
+
+# --- several cores: @data(threads = 4) ------------------------------------------------------
+
+
+def _report(name: str, ua: Uarch):  # type: ignore[no-untyped-def]
+    path = EXAMPLES / "atomics.cl"
+    program, _ = sema.analyze(parser.parse(path.read_text(), base=path.parent))
+    f = next(f for f in program.functions if f.name == name)
+    return analyze_loop(f, f.loops()[0], ua, 100, program=program)
+
+
+@pytest.mark.parametrize(
+    ("name", "ua", "low", "high"),
+    [
+        # cpu-lang bench on an i7-1260P, 4 threads (a spinning barrier before each call): the range
+        # of several runs, other programs running or not
+        ("shared_by_4", GOLDEN_COVE, 187, 199),
+        ("shared_by_4", GRACEMONT, 164, 180),
+        ("same_line_4", GOLDEN_COVE, 133, 249),
+    ],
+)
+def test_a_contended_line_costs_n_times_the_operation_and_the_transfer(
+    name: str, ua: Uarch, low: float, high: float
+) -> None:
+    r = _report(name, ua)
+    assert r.memory is not None and r.memory.contended_per_iter == pytest.approx(1.0)
+    assert r.cycles_per_iter == 4 * (18 + ua.line_transfer)
+    assert low * 0.85 <= r.cycles_per_iter <= high * 1.15
+    assert r.bottleneck.kind == "atomiques"
+    assert any("Atomiques disputées" in h for h in r.hints)
+
+
+def test_a_line_of_its_own_is_not_contended() -> None:
+    r = _report("own_line_4", GOLDEN_COVE)
+    assert r.memory is not None and r.memory.contended_per_iter == 0
+    assert r.cycles_per_iter == 18
+
+
+def test_failed_cas_are_not_simulated_and_the_hint_says_so() -> None:
+    r = _report("cas_by_4", GOLDEN_COVE)
+    assert r.cycles_per_iter < 300  # measured 490 to 610: retries not simulated
+    assert any("les échecs ne sont pas simulés" in h for h in r.hints)
+
+
+def test_a_cas_reloads_its_cell_after_the_locked_write() -> None:
+    """Measured: cas + retry alone, 33 cycles on Golden Cove (the load waits for the locked
+    write), 22 on Gracemont (barely)."""
+    src = """@data(n = 4096, c = uniform(0, 0))
+fn f(c: ptr<u64>, n: u64) {
+    var i: u64 = 0
+    var ok: bool = 0
+    var old: u64 = 0
+    do {
+        do {
+            old = c[0]
+            var new: u64 = old + 1
+            ok = cas(c[0], old, new)
+        } while (ok == 0)
+        i += 1
+    } while (i < n)
+}
+"""
+    program, errors = _compile(src)
+    assert not errors
+    f = program.functions[0]
+    outer = f.loops()[0]
+    assert analyze_loop(f, outer, GOLDEN_COVE, 100, program=program).cycles_per_iter == pytest.approx(33, rel=0.1)
+    assert analyze_loop(f, outer, GRACEMONT, 100, program=program).cycles_per_iter == pytest.approx(22, rel=0.15)

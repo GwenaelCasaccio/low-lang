@@ -94,6 +94,69 @@ fn add_twice(c: ptr<u64>) -> u64 {
     return old
 }
 
+// --- plusieurs cœurs ------------------------------------------------------------------------
+// @data(threads = 4) : 4 cœurs exécutent la même boucle au même rythme ; c.stride = k : le cœur
+// t sur c + t*k octets (sans stride : la même cellule). `cpu-lang bench` les lance vraiment sur
+// 4 cœurs (un thread par cœur, une barrière avant chaque appel) et mesure le cœur 0.
+//
+// Une opération verrouillée prend la ligne au cœur qui l'a écrite (≈30 cycles de transfert),
+// puis s'exécute ; les cœurs passent l'un après l'autre : chacun attend 4 × (18 + 33) cycles.
+
+// le compteur partagé : un seul pour 4 cœurs
+@data(n = 4096, threads = 4)
+fn shared_by_4(c: ptr<u64>, n: u64) {
+    var i: u64 = 0
+    @expect(contended_per_iter >= 0.9)
+    @expect(bottleneck == atomiques)
+    @expect(golden_cove: cycles_per_iter >= 150)
+    do {
+        atomic_add(c[0], 1)
+        i += 1
+    } while (i < n)
+}
+
+// une cellule par cœur, mais dans la même ligne (8 o d'écart) : le même prix, la ligne voyage
+@data(n = 4096, threads = 4, c.stride = 8)
+fn same_line_4(c: ptr<u64>, n: u64) {
+    var i: u64 = 0
+    @expect(contended_per_iter >= 0.9)
+    @expect(golden_cove: cycles_per_iter >= 150)
+    do {
+        atomic_add(c[0], 1)
+        i += 1
+    } while (i < n)
+}
+
+// une ligne par cœur (64 o d'écart) : chacun garde la sienne, 18 cycles comme seul
+@data(n = 4096, threads = 4, c.stride = 64)
+fn own_line_4(c: ptr<u64>, n: u64) {
+    var i: u64 = 0
+    @expect(contended_per_iter == 0)
+    @expect(golden_cove: cycles_per_iter <= 25)
+    do {
+        atomic_add(c[0], 1)
+        i += 1
+    } while (i < n)
+}
+
+// lire, ajouter, cas, recommencer si un autre cœur a écrit entre-temps : à 4 cœurs, une partie
+// des cas échoue et recommence. Ces échecs ne sont pas simulés : la simulation est un plancher
+@data(n = 4096, threads = 4, c = uniform(0, 0))
+fn cas_by_4(c: ptr<u64>, n: u64) {
+    var i: u64 = 0
+    var ok: bool = 0
+    var old: u64 = 0
+    @expect(contended_per_iter >= 0.9)
+    do {
+        do {
+            old = c[0]
+            var new: u64 = old + 1
+            ok = cas(c[0], old, new)
+        } while (ok == 0)
+        i += 1
+    } while (i < n)
+}
+
 test "atomic_add rend l'ancienne valeur" {
     var c: [u64; 16]
     c[0] = 5

@@ -15,6 +15,9 @@ MAX_ACCESSES = 600_000
 PAGE = 4096  # 4K aliasing: a load is checked against older stores on address bits 11..0 only
 
 
+LOCKED_A64 = frozenset({"ldaddal", "casal"})  # LSE atomics: like x86's lock
+
+
 @dataclass
 class MemoryProfile:
     data: dict[str, int]
@@ -46,6 +49,19 @@ class MemoryProfile:
     shared: int = 0  # accesses of core 0 that waited for a line another core modified
     false_shared: int = 0  # ... whose bytes no other core touched (false sharing)
     shared_stores: int = 0  # stores that had to take their line back from another core (RFO)
+    # locked operations (lock add, ldaddal...) whose line another core modified: idx -> count, and
+    # (iteration, idx) of those in the pipeline's window
+    contended: Counter[int] = field(default_factory=Counter)
+    locked_runs: Counter[int] = field(default_factory=Counter)  # idx -> executions of the operation
+    contended_window: set[tuple[int, int]] = field(default_factory=set)
+
+    @property
+    def contended_per_iter(self) -> float:
+        return sum(self.contended.values()) / max(1, self.iterations)
+
+    def is_contended(self, iteration: int, idx: int) -> bool:
+        span = max(1, min(self.iterations, len(self.window_iterations)))
+        return (self.window_start + iteration % span, idx) in self.contended_window
 
     @property
     def sharing_per_iter(self) -> float:
@@ -196,11 +212,13 @@ def profile(
     # accesses a store stays in flight: the ROB's instructions, at the loop's share of memory
     # instructions (counted in accesses, not iterations: an iteration of an outer loop is long)
     code = loop.instrs()
+    locked = {k for k, i in enumerate(code) if i.mnemonic.startswith("lock ") or i.mnemonic in LOCKED_A64}
     with_memory = sum(1 for i in code if i.mnemonic != "lea" and any(isinstance(o, MemOp) for o in i.operands))
     in_flight = max(1, ua.rob_size * max(1, with_memory) // max(1, len(code)))
     recent: dict[int, deque[tuple[int, int, int, int]]] = {}  # line of the 4 KiB page -> (seq, idx, addr, size)
     written: dict[int, deque[tuple[int, int, int, int, int]]] = {}  # line -> (seq, it, idx, addr, size) in flight
     forwards: dict[tuple[int, int], tuple[int, int, bool]] = {}
+    contended_at: set[tuple[int, int]] = set()
     for seq, (it, idx, address, size, store) in enumerate(stream()):
         last_it = it
         level = access(address, size, store)
@@ -212,6 +230,13 @@ def profile(
             for core in range(1, threads):  # the other cores, in lockstep, just before
                 coherence.access(core, address + core * shift, size, store)
             waited, false = coherence.access(0, address, size, store)
+            if idx in locked and not store:  # the read of the operation: one per execution
+                prof.locked_runs[idx] += 1
+            if waited and idx in locked:  # the line comes to this core, then the operation: serialized
+                if (it, idx) not in contended_at:
+                    contended_at.add((it, idx))
+                    prof.contended[idx] += 1
+                waited = False
             if waited:
                 prof.shared += 1
                 prof.false_shared += false
@@ -264,6 +289,7 @@ def profile(
     prof.window = {k: v for k, v in window.items() if k[0] in keep}
     prof.extra_window = {k: v for k, v in extra_window.items() if k[0] in keep}
     prof.forwards = {k: v for k, v in forwards.items() if k[0] in keep}
+    prof.contended_window = {k for k in contended_at if k[0] in keep}
     prof.pages = len(page_set)
     if tlb is not None:
         prof.dtlb_misses, prof.page_walks = tlb.misses, tlb.walks

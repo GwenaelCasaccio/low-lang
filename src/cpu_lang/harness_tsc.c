@@ -9,7 +9,13 @@
 // Before each call, the globals and buffers get back their initial contents (outside the timed
 // region): every call runs the same work, from the state the simulator starts from.
 //
-//   usage: bench <data file> <reps> <trials>
+//   usage: bench <data file> <reps> <trials> [cpu of each thread...]
+//
+// @data(threads = N, x.stride = k): N threads, one per CPU given, call the function together
+// (a barrier before each call), thread t on buffer x + t*k bytes, like the simulator's cores in
+// lockstep. Measured: thread 0's call, the median over the calls of a trial (the fastest would
+// pick a call the others did not overlap), with its clock calibrated while the others calibrate
+// theirs (the cores' clock drops when several work).
 //   output: one line "cycles_per_call ghz ticks_per_call cycles_per_tick empty_ticks rejected" (median
 //   trial; rejected: trials done again because the clock moved between their two calibrations)
 //
@@ -23,6 +29,8 @@
 #include <math.h>
 #include <string.h>
 #include <time.h>
+#include <pthread.h>
+#include <sched.h>
 
 // --- generated -------------------------------------------------------------
 #define FN @FN@
@@ -34,6 +42,8 @@ static const uint64_t FARG_BITS[8] = {@FARG_BITS@};   // xmm0-7 / v0-v7: an f64,
 static const size_t BUF_BYTES[] = {@BUF_BYTES@};      // contents, from the data file, in order
 static const size_t BUF_OFFSET[] = {@BUF_OFFSET@};    // bytes after a page boundary (@data x.offset)
 static const int RESTORE[] = {@RESTORE@};             // per global: 1 if writable (.data, .bss), 0 (.rodata)
+#define THREADS @THREADS@                              // cores running the function together
+static const size_t BUF_STRIDE[] = {@BUF_STRIDE@};    // bytes between two threads' views of a buffer
 // ---------------------------------------------------------------------------
 
 // six integers and eight doubles: System V and AAPCS64 count them apart, so each lands in its register
@@ -105,9 +115,79 @@ static void clock_ratio(double *per_tick, double *ghz) {
     *ghz = cycles / (n1 - n0);
 }
 
+// --- several threads (THREADS > 1) -----------------------------------------------------------
+// a spinning barrier: a sleeping one (pthread_barrier_t) wakes its threads tens of microseconds
+// apart, a good part of a call: the threads would not contend for the whole call
+static struct {
+    volatile int arrived, generation;
+} together;
+
+static void meet(void) {
+    int gen = __atomic_load_n(&together.generation, __ATOMIC_ACQUIRE);
+    if (__atomic_add_fetch(&together.arrived, 1, __ATOMIC_ACQ_REL) == THREADS) {
+        __atomic_store_n(&together.arrived, 0, __ATOMIC_RELAXED);
+        __atomic_store_n(&together.generation, gen + 1, __ATOMIC_RELEASE);
+        return;
+    }
+    while (__atomic_load_n(&together.generation, __ATOMIC_ACQUIRE) == gen) {
+#if defined(__aarch64__)
+        __asm__ volatile("yield");
+#else
+        __asm__ volatile("pause");
+#endif
+    }
+}
+static double shared_fargs[8];
+static uint64_t *thread_ticks;  // [rep]: thread 0's ticks for each call of the trial (main)
+static long shared_reps;
+static volatile int stop_threads;
+static uint64_t thread_args[THREADS > 0 ? THREADS : 1][6];
+static int thread_cpu[THREADS > 0 ? THREADS : 1];
+
+static void clock_ratio(double *per_tick, double *ghz);
+
+static void pin(int cpu) {
+    cpu_set_t set;
+    CPU_ZERO(&set);
+    CPU_SET(cpu, &set);
+    if (pthread_setaffinity_np(pthread_self(), sizeof set, &set) != 0) fprintf(stderr, "CPU %d inaccessible\n", cpu);
+}
+
+// one trial for thread t: calibrate, the calls (each after the barrier), calibrate again
+static void trial_of(int t, double *r0, double *r1) {
+    double g;
+    meet();
+    clock_ratio(r0, &g);
+    for (long r = 0; r < shared_reps; r++) {
+        meet();  // thread 0 restored the data before
+        uint64_t *a = thread_args[t];
+        FN(a[0], a[1], a[2], a[3], a[4], a[5], shared_fargs[0], shared_fargs[1], shared_fargs[2], shared_fargs[3],
+           shared_fargs[4], shared_fargs[5], shared_fargs[6], shared_fargs[7]);
+        meet();
+    }
+    meet();
+    clock_ratio(r1, &g);
+}
+
+static void *worker(void *arg) {
+    int t = (int)(long)arg;
+    pin(thread_cpu[t]);
+    for (;;) {
+        meet();  // a trial starts, or the end
+        if (stop_threads) return NULL;
+        double r0, r1;
+        trial_of(t, &r0, &r1);
+    }
+}
+
+static int compare_u64(const void *a, const void *b) {
+    uint64_t x = *(const uint64_t *)a, y = *(const uint64_t *)b;
+    return x < y ? -1 : x > y;
+}
+
 int main(int argc, char **argv) {
-    if (argc != 4) {
-        fprintf(stderr, "usage: %s data reps trials\n", argv[0]);
+    if (argc != 4 + (THREADS > 1 ? THREADS : 0)) {
+        fprintf(stderr, "usage: %s data reps trials [cpu of each of the %d threads]\n", argv[0], THREADS);
         return 2;
     }
     long reps = atol(argv[2]);
@@ -119,7 +199,7 @@ int main(int argc, char **argv) {
     uint8_t *bufs[NBUF > 0 ? NBUF : 1];
     uint8_t *images[NBUF > 0 ? NBUF : 1];
     for (int k = 0; k < NBUF; k++) {
-        size_t total = (BUF_OFFSET[k] + BUF_BYTES[k] + 8192 + 4095) & ~(size_t)4095;
+        size_t total = (BUF_OFFSET[k] + BUF_BYTES[k] + BUF_STRIDE[k] * THREADS + 8192 + 4095) & ~(size_t)4095;
         uint8_t *p = aligned_alloc(4096, total);
         images[k] = malloc(BUF_BYTES[k] + 1);
         if (!p || !images[k]) { perror("alloc"); return 1; }
@@ -162,15 +242,53 @@ int main(int argc, char **argv) {
     double warm_ratio, warm_ghz;  // reach a steady clock before the first trial
     for (int w = 0; w < 20; w++) clock_ratio(&warm_ratio, &warm_ghz);
 
+    if (THREADS > 1) {  // the other threads' arguments: their view of each buffer, stride bytes further
+        for (int t = 0; t < THREADS; t++) {
+            thread_cpu[t] = atoi(argv[4 + t]);
+            for (int i = 0; i < 6; i++) {
+                thread_args[t][i] = args[i];
+                if (ARG_KIND[i] == 2) thread_args[t][i] += (uint64_t)t * BUF_STRIDE[ARG_VALUE[i]];
+                if (ARG_KIND[i] == 3) thread_args[t][i] += (uint64_t)t * BUF_STRIDE[ARG_VALUE[i] >> 32];
+            }
+        }
+        memcpy(shared_fargs, fargs, sizeof fargs);
+        pin(thread_cpu[0]);
+        pthread_t th[THREADS > 1 ? THREADS : 1];
+        for (int t = 1; t < THREADS; t++) pthread_create(&th[t], NULL, worker, (void *)(long)t);
+        thread_ticks = malloc(sizeof(uint64_t) * (size_t)reps);
+        shared_reps = reps;
+    }
+
     double *cycles_of = malloc(sizeof(double) * (size_t)trials), *ghz_of = malloc(sizeof(double) * (size_t)trials);
     double *ticks_of = malloc(sizeof(double) * (size_t)trials), *ratio_of = malloc(sizeof(double) * (size_t)trials);
     if (!cycles_of || !ghz_of || !ticks_of || !ratio_of) { perror("malloc"); return 1; }
     long rejected = 0;  // trials whose clock changed between the two calibrations: done again
     for (long t = 0; t < trials; t++) {
         double r0, g0, r1, g1;
-        clock_ratio(&r0, &g0);
         uint64_t fastest = UINT64_MAX;
-        for (long r = 0; r < reps; r++) {
+        if (THREADS > 1) {  // thread 0 here: restores the data between the calls of everyone
+            meet();  // the workers start the trial
+            meet();
+            clock_ratio(&r0, &g0);
+            for (long r = 0; r < reps; r++) {
+                for (int g = 0; g < NGLOBAL; g++)
+                    if (RESTORE[g]) memcpy((void *)table[2 * g], saved[g], table[2 * g + 1]);
+                for (int k = 0; k < NBUF; k++) memcpy(bufs[k], images[k], BUF_BYTES[k]);
+                meet();
+                uint64_t t0 = tsc_start();
+                FN(args[0], args[1], args[2], args[3], args[4], args[5], fargs[0], fargs[1], fargs[2], fargs[3],
+                   fargs[4], fargs[5], fargs[6], fargs[7]);
+                uint64_t t1 = tsc_stop();
+                thread_ticks[r] = t1 - t0 > empty ? t1 - t0 - empty : 0;
+                meet();
+            }
+            meet();
+            clock_ratio(&r1, &g1);
+            qsort(thread_ticks, (size_t)reps, sizeof(uint64_t), compare_u64);
+            fastest = thread_ticks[reps / 2];
+        }
+        else clock_ratio(&r0, &g0);
+        for (long r = 0; r < (THREADS > 1 ? 0 : reps); r++) {
             for (int g = 0; g < NGLOBAL; g++)
                 if (RESTORE[g]) memcpy((void *)table[2 * g], saved[g], table[2 * g + 1]);
             for (int k = 0; k < NBUF; k++) memcpy(bufs[k], images[k], BUF_BYTES[k]);
@@ -180,7 +298,7 @@ int main(int argc, char **argv) {
             uint64_t d = t1 - t0 > empty ? t1 - t0 - empty : 0;
             if (d < fastest) fastest = d;
         }
-        clock_ratio(&r1, &g1);
+        if (THREADS <= 1) clock_ratio(&r1, &g1);
         // the clock moved during the trial (another program woke up, the turbo changed): its
         // ratio is unknown, its cycles would be wrong. Again, up to 10 times the trials asked
         if (fabs(r1 - r0) > MAX_DRIFT * (r0 + r1) / 2 && rejected < 10 * trials) {
@@ -201,6 +319,10 @@ int main(int argc, char **argv) {
             equal += cycles_of[b] == cycles_of[a];
         }
         if (below <= trials / 2 && below + equal > trials / 2) { mid = a; break; }
+    }
+    if (THREADS > 1) {
+        stop_threads = 1;
+        meet();
     }
     printf("%.1f %.3f %.1f %.4f %llu %ld\n", cycles_of[mid], ghz_of[mid], ticks_of[mid], ratio_of[mid],
            (unsigned long long)empty, rejected);

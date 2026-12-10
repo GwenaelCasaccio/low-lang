@@ -20,6 +20,7 @@ from cpu_lang.sim.lower import LoweredInstr, Uop, UopKind
 from cpu_lang.uarch.model import Uarch
 
 type LoadLatency = Callable[[int, int], int]  # (iteration, body index) -> load-to-use latency
+type SerialCost = Callable[[int, int, int], int]  # (iteration, body index, serial) -> cycles held
 # load -> (iteration, idx, whole, renamed) of its store; renamed: the core passes the value at
 # rename (memory renaming), the load adds no latency
 type Forwards = Callable[[int, int], tuple[int, int, bool, bool] | None]
@@ -36,6 +37,7 @@ class _UopState:
     complete: int | None = None
     port: int | None = None
     advances: list[int] = field(default_factory=list)  # per dep: cycles it may arrive late
+    serial: int = 0  # a locked operation: cycles it holds the line (contended: longer)
 
     def ready_at(self) -> int | None:
         """Cycle at which all inputs are available, None if still unknown."""
@@ -111,6 +113,7 @@ def simulate(
     measure_from: int | None = None,
     fetch: Fetch | None = None,
     forwards: Forwards | None = None,
+    serial_cost: SerialCost | None = None,
 ) -> SimResult:
     """`paths`: body indices executed in each iteration (default: the whole body).
     `mispredicted`: (iteration, position in its path) of the branches the predictor got wrong.
@@ -185,7 +188,7 @@ def simulate(
             choices = u.ports & free
             if not choices:
                 continue
-            if u.uop.serial and (cycle < serial_until or not drained(u.inst)):
+            if u.serial and (cycle < serial_until or not drained(u.inst)):
                 continue
             miss = u.uop.kind is UopKind.LOAD and u.latency > l1_latency and not u.uop.secondary
             if miss and len(fill_buffers) >= ua.fill_buffers:
@@ -196,8 +199,8 @@ def simulate(
             if u.uop.busy > 1:
                 busy_until[port] = cycle + u.uop.busy  # not pipelined: the port waits
             u.port, u.dispatch, u.complete = port, cycle, cycle + u.latency
-            if u.uop.serial:
-                serial_until = cycle + u.uop.serial
+            if u.serial:
+                serial_until = cycle + u.serial
             if miss:
                 fill_buffers.append(u.complete)
         scheduler = [u for u in scheduler if u.dispatch is None]
@@ -234,13 +237,16 @@ def simulate(
                             latency = 0
                         else:
                             deps.append(older)  # the value comes from the store, through memory
-                        if not src[2]:
+                        if not src[2] and any(u.serial for u in older.inst.li.uops):
+                            latency += ua.locked_reload  # a locked write: read back once written
+                        elif not src[2]:
                             latency += ua.forward_fail_penalty  # partial: waits for the store to commit
                 ports = uop.ports
                 if k == branch_at[idx] and fe.taken[pos] and ports & ua.taken_branch_ports:
                     ports = ports & ua.taken_branch_ports
+                serial = uop.serial if not uop.serial or serial_cost is None else serial_cost(it, idx, uop.serial)
                 state = _UopState(uop, inst, deps, latency, ports=ports,
-                                  advances=advances if any(advances) else [])  # fmt: skip
+                                  advances=advances if any(advances) else [], serial=serial)  # fmt: skip
                 inst.uops.append(state)
                 if uop.ports:
                     scheduler.append(state)

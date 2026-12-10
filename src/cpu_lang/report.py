@@ -476,7 +476,7 @@ def print_whole(console: Console, results: list[WholeResult]) -> None:
         style = "green" if abs(err) <= 0.10 else ("yellow" if abs(err) <= 0.25 else "bold red")
         t.add_row(
             Text(r.function, style="bold"),
-            f"{r.report.uarch.name} (CPU {r.cpu})",
+            f"{r.report.uarch.name} (CPU {r.cpu}{_with_cpus(r)})",
             f"{r.report.cycles_per_iter:.2f}",
             Text(f"{r.cycles_per_iter:.2f}", style="bold cyan"),
             Text(f"{err:+.0%}", style=style),
@@ -709,3 +709,9 @@ def print_layout(console: Console, program: Program) -> None:
                     style="yellow",
                 )
             )
+
+
+def _with_cpus(r: object) -> str:
+    """@data(threads = N): the CPUs of the other threads, after the measured one."""
+    others = getattr(r, "with_cpus", ())
+    return " + " + ", ".join(map(str, others)) if others else ""

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Callable
 from dataclasses import dataclass, field
 
 from cpu_lang import isa
@@ -445,9 +446,51 @@ def _forwards(
             and slots[idx] == slots[store]
             and body[store].instrs[-1].mnemonic in PLAIN_STORES  # a register as it is (not add [m], r)
         )
+        locked = any(u.serial for u in body[store].uops) and not any(u.serial for u in body[idx].uops)
+        if locked:  # a locked write is not forwarded to a plain load: written first
+            return hit[0], store, False, False
         return hit[0], store, hit[2], renamed
 
     return forwards
+
+
+def _contended(serial: int, ua: Uarch, prof: memory.MemoryProfile | None) -> int:
+    """A locked operation on a line the other cores use too: the line comes from the last one
+    (line_transfer), then the operation; the N cores take turns, each waits N times that."""
+    threads = prof.threads if prof is not None else 1
+    return threads * (serial + ua.line_transfer)
+
+
+def _serial_cost(
+    body: list[LoweredInstr], instrs: list[IrInstr], ua: Uarch, prof: memory.MemoryProfile
+) -> Callable[[int, int, int], int]:
+    position = {id(instr): k for k, instr in enumerate(instrs)}
+    first_instr = [position[id(li.instrs[0])] for li in body]
+
+    def cost(it: int, idx: int, serial: int) -> int:
+        return _contended(serial, ua, prof) if prof.is_contended(it, first_instr[idx]) else serial
+
+    return cost
+
+
+def _locked_bound(
+    locked: list[tuple[LoweredInstr, float]], instrs: list[IrInstr], ua: Uarch, prof: memory.MemoryProfile | None
+) -> Bound:
+    """Locked operations take turns: the sum of the cycles each holds the line."""
+    at = {id(instr): k for k, instr in enumerate(instrs)}
+    serial = contended = 0.0
+    for li, w in locked:
+        own = max(u.serial for u in li.uops)
+        k = at[id(li.instrs[0])]
+        share = prof.contended[k] / max(1, prof.locked_runs[k]) if prof is not None and prof.contended else 0.0
+        contended += w * share
+        serial += w * ((1 - share) * own + share * _contended(own, ua, prof))
+    names = sorted({li.instrs[0].mnemonic for li, _ in locked})
+    count = sum(w for _, w in locked)
+    detail = f"{count:g} × {', '.join(names)} : l'un après l'autre, après tout ce qui précède"
+    if contended and prof is not None:
+        detail += f" ; ligne disputée par {prof.threads} cœurs, chacun attend {prof.threads} × (opération + transfert)"
+    return Bound("atomiques", serial, detail)
 
 
 def _load_latency(
@@ -620,14 +663,7 @@ def analyze_loop(
     ]
     locked = [(li, weights[i]) for i, li in enumerate(body) if any(u.serial for u in li.uops)]
     if locked:  # atomics and fences: one after the other, each holding the line `serial` cycles
-        serial = sum(w * max(u.serial for u in li.uops) for li, w in locked)
-        names = sorted({li.instrs[0].mnemonic for li, _ in locked})
-        count = sum(w for _, w in locked)
-        bounds.append(
-            Bound(
-                "atomiques", serial, f"{count:g} × {', '.join(names)} : l'un après l'autre, après tout ce qui précède"
-            )
-        )
+        bounds.append(_locked_bound(locked, instrs, ua, prof))
     if prof is not None:
         mb, label = memory.bandwidth_bound(ua, prof)
         bounds.append(Bound("mémoire", mb, label or "tout tient en L1"))
@@ -650,6 +686,7 @@ def analyze_loop(
         measure_from=measure_from,
         fetch=(fetch := fetch_factory() if fetch_factory else None),
         forwards=fw,
+        serial_cost=_serial_cost(body, instrs, ua, prof) if prof is not None and prof.contended else None,
     )
     report = LoopReport(
         fn.name, loop, ua, body, bounds, chain, sim, memory=prof, memory_error="; ".join(errors) or None,
@@ -681,6 +718,7 @@ def analyze_loop(
         metrics["store_forwards_per_iter"] = prof.forwarded_per_iter
         metrics["sharing_per_iter"] = prof.sharing_per_iter
         metrics["false_sharing_per_iter"] = prof.false_sharing_per_iter
+        metrics["contended_per_iter"] = prof.contended_per_iter
         metrics["forward_fails_per_iter"] = prof.forward_fails_per_iter
     if stats:
         metrics["mispredicts_per_iter"] = report.mispredicts_per_iter
@@ -770,6 +808,22 @@ def analyze_loop(
             f"chacun) : {prof.pages} pages de {prof.page // 1024} Kio touchées, au-delà du STLB ({ua.dtlb.stlb} "
             "entrées). Un pas d'au moins une page par accès en est la cause typique ; des pages de 2 Mio "
             "(@data(page_kib = 2048) pour le simuler ; madvise(MADV_HUGEPAGE) en vrai) couvrent 512 fois plus."
+        )
+    if prof is not None and prof.contended_per_iter >= ALIASING_HINT:
+        n = prof.threads
+        cas = any(i.mnemonic in ("lock cmpxchg", "casal") for i in loop.instrs())
+        report.hints.append(
+            f"Atomiques disputées : {prof.contended_per_iter:.2f} opération(s) verrouillée(s)/itér. trouvent leur "
+            f"ligne chez un autre cœur. Les {n} cœurs passent l'un après l'autre : chacun attend {n} × (opération "
+            f"+ transfert de la ligne, ≈{ua.line_transfer} cycles), même sur des cellules différentes d'une ligne. "
+            "Remède : une cellule par cœur, sur sa propre ligne (stride ≥ 64), ou compter en registre et "
+            "publier une fois."
+            + (
+                " Un cas qui échoue recommence : les échecs ne sont pas simulés (mesuré sur un i7-1260P : 45 % "
+                "d'échecs à 4 P-cores, le coût réel est 2 à 3 fois celui simulé)."
+                if cas
+                else ""
+            )
         )
     if prof is not None and prof.false_sharing_per_iter >= ALIASING_HINT:
         report.hints.append(
