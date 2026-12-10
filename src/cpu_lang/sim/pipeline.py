@@ -33,13 +33,15 @@ class _UopState:
     dispatch: int | None = None
     complete: int | None = None
     port: int | None = None
+    advances: list[int] = field(default_factory=list)  # per dep: cycles it may arrive late
 
     def ready_at(self) -> int | None:
         """Cycle at which all inputs are available, None if still unknown."""
         times = [d.complete for d in self.deps]
         if any(t is None for t in times):
             return None
-        return max([self.inst.rename + 1, *(t for t in times if t is not None)])
+        late = self.advances or [0] * len(times)
+        return max([self.inst.rename + 1, *(t - a for t, a in zip(times, late, strict=False) if t is not None)])
 
 
 @dataclass(eq=False)
@@ -81,6 +83,14 @@ class SimResult:
 
     def ipc(self, instrs_per_iter: float) -> float:
         return instrs_per_iter / self.cycles_per_iter if self.cycles_per_iter else 0.0
+
+
+def _advance(uop: Uop, reg: str, producer: _UopState) -> int:
+    """Cycles by which `reg` may come late (a late-forwarded accumulator), 0 for most sources."""
+    if reg not in uop.late:
+        return 0
+    instrs = producer.inst.li.instrs
+    return uop.late[reg] if not uop.late_after or (instrs and instrs[-1].mnemonic == uop.late_after) else 0
 
 
 def simulate(
@@ -189,7 +199,9 @@ def simulate(
             inst = _InstState(it, idx, li, cycle)
             for k, uop in enumerate(li.uops):
                 deps = [rat[r] for r in uop.reg_srcs if r in rat]
+                advances = [_advance(uop, r, rat[r]) for r in uop.reg_srcs if r in rat]
                 deps += [inst.uops[j] for j in uop.uop_srcs]
+                advances += [0] * len(uop.uop_srcs)
                 latency = uop.latency
                 if uop.kind is UopKind.LOAD and load_latency is not None:
                     latency = load_latency(it, idx)
@@ -202,7 +214,8 @@ def simulate(
                 ports = uop.ports
                 if k == branch_at[idx] and fe.taken[pos] and ports & ua.taken_branch_ports:
                     ports = ports & ua.taken_branch_ports
-                state = _UopState(uop, inst, deps, latency, ports=ports)
+                state = _UopState(uop, inst, deps, latency, ports=ports,
+                                  advances=advances if any(advances) else [])  # fmt: skip
                 inst.uops.append(state)
                 if uop.ports:
                     scheduler.append(state)

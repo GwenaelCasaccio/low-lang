@@ -89,8 +89,15 @@ def dependency_bound(
             for u in li.uops:
                 start, src = 0, None
                 for r in u.reg_srcs:
-                    if r in ready and ready[r][0] > start:
-                        start, src = ready[r]
+                    at, key = ready.get(r, (0, None))
+                    if (
+                        r in u.late
+                        and key is not None
+                        and (not u.late_after or body[index.get(key, idx)].instrs[-1].mnemonic == u.late_after)
+                    ):
+                        at = max(0, at - u.late[r])  # read late: the producer may finish later
+                    if r in ready and at > start:
+                        start, src = at, key
                 for j in u.uop_srcs:
                     if done[j][0] > start or (done[j][0] == start and src is None):
                         start, src = done[j]

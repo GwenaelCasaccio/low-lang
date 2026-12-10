@@ -34,6 +34,10 @@ class Uop:
     writes: list[str] = field(default_factory=list)
     secondary: bool = False  # second piece of a split access: same line, no extra fill buffer
     busy: int = 1  # cycles its port stays occupied (non-pipelined divider)
+    # sources read late (LLVM's ReadAdvance): register -> cycles after the start, when written by
+    # an instruction of mnemonic `late_after` (fmla -> fmla: the accumulator forwarded late)
+    late: dict[str, int] = field(default_factory=dict)
+    late_after: str = ""
 
 
 @dataclass

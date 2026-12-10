@@ -5,10 +5,12 @@
 // - aarch64 : un registre v de NEON, les lanes nommées dans chaque opérande (fmla v31.4s,
 //   v16.4s, v17.4s). Rien en mémoire dans un calcul : un ldr q d'abord, et son index se
 //   multiplie par 16 ou pas du tout, d'où un add par chargement : 8 instructions par tour.
-// - Un seul accumulateur : chaque fmla (vfmadd) attend le précédent, 4 cycles par tour
-//   sur les deux cœurs, alors que les ports en feraient deux par cycle. Quatre accumulateurs
-//   cassent la chaîne : dot4 traite 16 flottants dans le temps où dot en traite 4... ou
-//   presque : le front-end du N2 (5 instructions par cycle) devient la limite.
+// - Un seul accumulateur : chaque vfmadd attend le précédent, 4 cycles par tour sur Golden
+//   Cove, alors que les ports en feraient deux par cycle. Le N2 transmet l'accumulateur
+//   d'une fmla à la suivante en avance : 2 cycles par tour (le modèle de LLVM l'ignore et
+//   en annonce 4 ; la mesure sur le runner arm64 dit 2.07). Quatre accumulateurs cassent la
+//   chaîne : dot4 traite 16 flottants par tour, en 4 cycles sur Golden Cove, en 4.6 sur le
+//   N2, dont le front-end (5 instructions par cycle) devient la limite.
 // - Le 256 bits de x86 (f32x8, ymm) n'existe pas sur NEON : `--target aarch64` le refuse.
 //
 //   cpu-lang sim examples/vec128.cl --target aarch64 -t 0
@@ -20,7 +22,10 @@ fn dot(a: ptr<f32>, b: ptr<f32>, n: u64) -> f32 {
     var acc: f32x4 = 0
     var i: u64 = 0
     @expect(vector_bits == 128)
-    @expect(cycles_per_iter >= 4)       // la chaîne de dépendance sur acc
+    @expect(bottleneck == dependances)  // la chaîne sur acc, pas les ports
+    @expect(golden_cove: cycles_per_iter >= 4)   // vfmadd231ps : 4 cycles avant le suivant
+    @expect(neoverse_n2: cycles_per_iter >= 2)   // fmla : 4 cycles, mais l'accumulateur arrive
+                                                 // en 2 d'une fmla à la suivante (mesuré : 2.07)
     while (i < n) {
         acc = acc + a[i] * b[i]
         i += 4

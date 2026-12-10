@@ -8,7 +8,8 @@ The same uops as for x86 (sim/lower.py), with what aarch64 makes explicit:
   - the zero register (xzr, wzr) reads 0 and is never a dependency,
   - b.cc, cset, csel read the flags (NZCV) written by cmp, tst, fcmp,
   - NEON names its lanes in the operands (v16.4s): the cost `fadd.v`, `fdiv.4s`; fmla reads
-    its destination (the accumulator), a q load with a register offset takes an integer uop.
+    its destination (the accumulator) 2 cycles late when another fmla wrote it (a chain of
+    fmla: 2 cycles each, not 4), a q load with a register offset takes an integer uop.
 No macro-fusion: cmp and b.cc stay two instructions (LLVM models none on the N2).
 """
 
@@ -25,6 +26,10 @@ _READS_FLAGS = frozenset({"cset", "csel"}) | isa.JCC_A64
 _READS_DEST = frozenset({"movk", "fmla"})  # movk inserts 16 bits; fmla adds to its destination
 _NO_DEST = _COMPARES | isa.JCC_A64 | {"b", "br", "ret", "bl", "blr"}
 _LINK = "x30"
+# Arm's N2 Software Optimization Guide: "FP multiply-accumulate: latency 4 (2)", the accumulator
+# forwarded late from one fmla to the next. LLVM's model leaves it out (llvm-mca: 4 cycles per
+# fmla in a chain); the N2 of the CI runs one every 2.
+_LATE_ACCUMULATOR = {"fmla": 2}
 
 
 def _reg(op: RegOp) -> str | None:
@@ -141,6 +146,10 @@ def _lower_one(instr: IrInstr, ua: Uarch) -> LoweredInstr:
     ]  # fmt: skip
     if not uops:
         uops = [Uop(UopKind.ELIMINATED, frozenset(), 0, reg_srcs, [], writes)]
+    if m in _LATE_ACCUMULATOR and (acc := _reg(regs[0])) is not None:
+        uops[-1].late, uops[-1].late_after = {acc: _LATE_ACCUMULATOR[m]}, m
+        notes.append(f"accumulateur lu {_LATE_ACCUMULATOR[m]} cycles plus tard : d'une {m} à la suivante, "
+                     f"{cost.latency - _LATE_ACCUMULATOR[m]} cycles (guide d'optimisation d'Arm)")  # fmt: skip
     return LoweredInstr([instr], uops, 1, notes, modeled, False)
 
 

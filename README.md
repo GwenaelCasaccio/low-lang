@@ -1358,9 +1358,12 @@ change est dit par la cible :
   instructions (pas de fusion) ;
 - NEON : `fadd` / `fmul` / `fmla` (2, 3, 4 cycles) sur V0-V1, `fdiv` sur V0 seul (10
   cycles pour `.4s`, 15 pour `.2d`), un `ldr q` en 6 cycles et un uop entier de plus avec
-  un index registre. Dans `vec128.cl`, `dot` (un accumulateur) attend 4 cycles par tour la
-  `fmla` précédente ; `dot4` (quatre) fait quatre fois le travail en 4,6 cycles, limité
-  par le front-end (5 instructions par cycle) ;
+  un index registre. Une `fmla` dure 4 cycles, mais son accumulateur peut arriver 2 cycles
+  après les facteurs (le guide d'optimisation d'Arm) : une chaîne de `fmla` sur le même
+  accumulateur en fait une tous les 2 cycles. Le modèle de LLVM l'ignore (llvm-mca : 4) ;
+  le N2 de la CI mesure 2,07 sur `dot` (`vec128.cl`), le simulateur 2,00. `dot4` (quatre
+  accumulateurs) fait quatre fois le travail en 4,6 cycles, limité par le front-end
+  (5 instructions par cycle) ;
 - le code a une taille fixe (4 octets par instruction) : pas besoin d'assembleur pour placer
   les lignes de code, l'uop cache du N2 (1,5 K macro-ops) en livre 8 par cycle, le
   renommage 5.

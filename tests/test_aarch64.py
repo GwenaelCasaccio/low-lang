@@ -348,6 +348,19 @@ def test_the_n2_costs_are_llvms() -> None:
     assert checked > 50
 
 
+def test_fmla_forwards_its_accumulator_late() -> None:
+    """examples/vec128.cl, dot: a chain of fmla on one accumulator. LLVM gives 4 cycles per
+    fmla; the N2 forwards the accumulator from one to the next in 2 (Arm's guide; measured
+    2.07 on the CI's runner): 2 cycles per iteration, in the pipeline and in the bound."""
+    from cpu_lang.sim.analysis import analyze_loop
+
+    program = _program("vec128.cl", "aarch64")
+    fn = next(f for f in program.functions if f.name == "dot")
+    report = analyze_loop(fn, fn.loops()[0], NEOVERSE_N2, program=program)
+    assert report.cycles_per_iter == pytest.approx(2.0, abs=0.05)
+    assert report.bottleneck.kind == "dépendances"
+
+
 def test_a_file_for_x86_simulated_on_aarch64_gets_the_n2(tmp_path: Path) -> None:
     """vm.cl names golden_cove; compiled for aarch64 it runs on the N2. Naming an x86 core
     with --target aarch64 is an error."""
