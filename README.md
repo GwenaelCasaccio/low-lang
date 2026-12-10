@@ -575,8 +575,12 @@ par élément quel que soit U (ports).
      même position dans leur page (comme de gros `malloc` alignés) ; `@data(c.offset = 64)` en
      décale un. Avec `c` 64 octets en avance, chaque load de `mul` touche le store de `c` d'une
      itération plus tôt : le rapport le signale avec la paire load/store, et
-     `@expect(aliasing_4k_per_iter == 0)` le vérifie. La pénalité (quelques cycles) n'est pas
-     ajoutée aux cycles simulés ;
+     `@expect(aliasing_4k_per_iter == 0)` le vérifie. Aucune pénalité n'est ajoutée aux cycles
+     simulés : mesurée, elle ne se voit pas. `page_apart` (`alias.cl`) est `shift` sans le
+     chevauchement, `b` à la même position dans sa page que `a + 8` : chaque load a les 12 bits
+     bas du store d'avant, et Golden Cove tourne à 0,97-1,07 cycle comme `apart` (1,00
+     simulé) ; une copie vectorielle (`c[i] = a[i] * 2.0`, f32x8) dans le L1 ne varie pas non
+     plus selon le décalage de `c` (0 à 4064 octets, 3 % au plus) ;
    - les **lignes coupées** : un accès qui franchit une frontière de 64 octets fait deux accès
      L1. Une instruction coupée au moins une fois sur deux reçoit un uop de load (ou d'adresse
      de store) de plus : `dot_sum` avec `@data(a.offset = 4)` coupe 3 loads sur 12 et passe de
@@ -2077,7 +2081,7 @@ src/cpu_lang/
 - [x] `@expect` étendu : `bottleneck == ports|frontend|dependances|memoire|branchements`,
   `cycles_per_element` (boucles générées), `spills_per_iter`, `footprint_kib`
 - [x] Aliasing 4K détecté sur les adresses de `@data` (`x.offset`, `aliasing_4k_per_iter`)
-- [ ] Pénalité d'aliasing 4K dans le pipeline (à calibrer sur le matériel)
+- [x] Pénalité d'aliasing 4K : mesurée (Golden Cove, N2 dans la CI), invisible, donc pas ajoutée
 - [x] Lignes coupées (uop de load en plus), `align N` sur les pointeurs, banc placé comme la simulation
 - [x] Contrats par type de cœur (`@expect(gracemont: ...)`), `sim --uarch all`
 - [x] Micro-noyau GEMM bloqué en registres (`acc#r#q`, `splat(a[r])`, pointeurs typés en éléments)

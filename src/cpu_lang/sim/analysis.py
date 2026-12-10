@@ -927,7 +927,8 @@ def _aliasing_hint(prof: memory.MemoryProfile, instrs: list[IrInstr]) -> str:
     return (
         f"Aliasing 4K : {prof.aliasing_per_iter:.2f} load(s)/itér. — « {text[0]} » (ligne {instrs[load].line}) a "
         f"les mêmes 12 bits d'adresse bas que « {text[1]} » (ligne {instrs[store].line}), store encore en vol : "
-        "le load attend la vérification de l'adresse complète (quelques cycles, non comptés dans la simulation). "
+        "le processeur vérifie l'adresse complète (non compté dans la simulation : sans coût mesurable sur "
+        "Golden Cove pour un load hors de toute chaîne, examples/alias.cl page_apart). "
         "Les deux adresses ont la même position dans une page de 4 Kio : changer le décalage relatif des tableaux "
         "(@data(x.offset = ...)) supprime la fausse dépendance."
     )
