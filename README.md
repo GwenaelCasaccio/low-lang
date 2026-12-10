@@ -579,7 +579,7 @@ par élément quel que soit U (ports).
      simulés : mesurée, elle ne se voit pas. `page_apart` (`alias.cl`) est `shift` sans le
      chevauchement, `b` à la même position dans sa page que `a + 8` : chaque load a les 12 bits
      bas du store d'avant, et Golden Cove tourne à 0,97-1,07 cycle comme `apart` (1,00
-     simulé) ; une copie vectorielle (`c[i] = a[i] * 2.0`, f32x8) dans le L1 ne varie pas non
+     simulé), le N2 à 1,26 contre 1,25 pour `apart` ; une copie vectorielle (`c[i] = a[i] * 2.0`, f32x8) dans le L1 ne varie pas non
      plus selon le décalage de `c` (0 à 4064 octets, 3 % au plus) ;
    - les **lignes coupées** : un accès qui franchit une frontière de 64 octets fait deux accès
      L1. Une instruction coupée au moins une fois sur deux reçoit un uop de load (ou d'adresse

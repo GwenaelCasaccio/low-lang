@@ -39,8 +39,8 @@ fn apart(a: ptr<u64>, b: ptr<u64> noalias, n: u64) {
 
 // shift sans le chevauchement : b dans son propre tampon, mais à la même position dans sa page
 // que a + 8. Chaque load a les mêmes 12 bits bas que le store du tour d'avant (aliasing 4K) :
-// le processeur doit vérifier l'adresse complète. Mesuré sur Golden Cove : aucun coût visible
-// (0.97 à 1.07 cycle, comme apart), d'où aucune pénalité ajoutée dans la simulation.
+// le processeur doit vérifier l'adresse complète. Mesuré : aucun coût visible (Golden Cove :
+// 0.97 à 1.07 cycle, N2 : 1.26, comme apart), d'où aucune pénalité ajoutée dans la simulation.
 @data(n = 16384, a = uniform(0, 255), b = uniform(0, 255), b.offset = 8)
 fn page_apart(a: ptr<u64>, b: ptr<u64> noalias, n: u64) {
     var i: u64 = 0
