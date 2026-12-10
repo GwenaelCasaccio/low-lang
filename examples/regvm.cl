@@ -225,7 +225,7 @@ fn _operand(a: ptr<Asm>) -> (u64, u64) {
             if (v > 2147483648) {
                 _fail(a, E_RANGE)
             }
-            v = 0 - v
+            overflow(wrap) { v = 0 - v }  // -v en complément à deux, dans un u64
         } else {
             if (v > 2147483647) {
                 _fail(a, E_RANGE)
@@ -499,7 +499,7 @@ fn run(code: ptr<u64>, mem: ptr<u64>) -> u64 {
         a = w >> 8 & 15
         b = w >> 16 & 15
         c = w >> 24 & 15
-        regs[a] = regs[b] + regs[c]
+        overflow(wrap) { regs[a] = regs[b] + regs[c] }  // la machine émulée boucle, comme la vraie
         pc += 1
         w = code[pc]
         op = w & 255
@@ -510,7 +510,7 @@ fn run(code: ptr<u64>, mem: ptr<u64>) -> u64 {
         s = i64(w)
         s = s >> 32
         x = u64(s)
-        regs[a] = regs[b] + x
+        overflow(wrap) { regs[a] = regs[b] + x }  // la machine émulée boucle, comme la vraie
         pc += 1
         w = code[pc]
         op = w & 255
@@ -519,7 +519,7 @@ fn run(code: ptr<u64>, mem: ptr<u64>) -> u64 {
         a = w >> 8 & 15
         b = w >> 16 & 15
         c = w >> 24 & 15
-        regs[a] = regs[b] - regs[c]
+        overflow(wrap) { regs[a] = regs[b] - regs[c] }  // la machine émulée boucle, comme la vraie
         pc += 1
         w = code[pc]
         op = w & 255
@@ -530,7 +530,7 @@ fn run(code: ptr<u64>, mem: ptr<u64>) -> u64 {
         s = i64(w)
         s = s >> 32
         x = u64(s)
-        regs[a] = regs[b] - x
+        overflow(wrap) { regs[a] = regs[b] - x }  // la machine émulée boucle, comme la vraie
         pc += 1
         w = code[pc]
         op = w & 255
@@ -539,7 +539,7 @@ fn run(code: ptr<u64>, mem: ptr<u64>) -> u64 {
         a = w >> 8 & 15
         b = w >> 16 & 15
         c = w >> 24 & 15
-        regs[a] = regs[b] * regs[c]
+        overflow(wrap) { regs[a] = regs[b] * regs[c] }  // la machine émulée boucle, comme la vraie
         pc += 1
         w = code[pc]
         op = w & 255
@@ -550,7 +550,7 @@ fn run(code: ptr<u64>, mem: ptr<u64>) -> u64 {
         s = i64(w)
         s = s >> 32
         x = u64(s)
-        regs[a] = regs[b] * x
+        overflow(wrap) { regs[a] = regs[b] * x }  // la machine émulée boucle, comme la vraie
         pc += 1
         w = code[pc]
         op = w & 255
@@ -688,7 +688,7 @@ fn run(code: ptr<u64>, mem: ptr<u64>) -> u64 {
         b = w >> 16 & 15
         s = i64(w)
         s = s >> 32
-        x = regs[b] + u64(s) & 65535
+        overflow(wrap) { x = regs[b] + u64(s) & 65535 }  // un décalage négatif : modulo 2^64
         regs[a] = mem[x]
         pc += 1
         w = code[pc]
@@ -699,7 +699,7 @@ fn run(code: ptr<u64>, mem: ptr<u64>) -> u64 {
         b = w >> 16 & 15
         s = i64(w)
         s = s >> 32
-        x = regs[b] + u64(s) & 65535
+        overflow(wrap) { x = regs[b] + u64(s) & 65535 }  // un décalage négatif : modulo 2^64
         mem[x] = regs[a]
         pc += 1
         w = code[pc]

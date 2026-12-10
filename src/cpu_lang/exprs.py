@@ -1061,7 +1061,14 @@ def int_divisions(f: s.Function) -> list[s.Assign | s.VarDecl]:
     """Integer divisions and remainders (`q = a / b`, `x %= n`): rax and rdx are taken there."""
     kinds = {p.name: p.kind for p in f.params} | {d.name: d.kind for d in walk(f.body) if isinstance(d, s.VarDecl)}
     out: list[s.Assign | s.VarDecl] = []
+    modes = ["wrap"]
     for st in walk(f.body):
+        if isinstance(st, s.OverflowMode):
+            modes.pop() if st.mode == "end" else modes.append(st.mode)
+            continue
+        if modes[-1] == "check" and isinstance(st, (s.Assign, s.VarDecl)) and _u64_product(st, kinds):
+            out.append(st)  # overflow(check): x = a * b on u64 is a mul
+            continue
         if isinstance(st, s.VarDecl) and isinstance(st.init, s.BinOp) and st.init.op in s.DIVLIKE:
             t = type_of(st.kind)
             if t is not None and t.cls is RegClass.GPR:
@@ -1088,6 +1095,28 @@ def int_divisions(f: s.Function) -> list[s.Assign | s.VarDecl]:
         if integer:
             out.append(st)
     return out
+
+
+def _u64_product(st: s.Assign | s.VarDecl, kinds: dict[str, str]) -> bool:
+    """`x = a * b` / `x *= b` with x a u64 (variable or element) and no constant operand."""
+    if isinstance(st, s.VarDecl):
+        st = s.Assign(s.Name(st.name), "", st.init if st.init is not None else s.Imm(0), st.line)
+    match st.target:
+        case s.Name(ident):
+            kind = kinds.get(ident, "")
+        case s.Index(base, _, None):
+            kind = kinds.get(base, "")[4:-1]
+        case _:
+            return False
+    if kind != "u64":
+        return False
+    if st.op == "*":
+        operands: tuple[s.Expr, ...] = (st.value,)
+    elif not st.op and isinstance(st.value, s.BinOp) and st.value.op == "*":
+        operands = (st.value.lhs, st.value.rhs)
+    else:
+        return False
+    return not any(isinstance(x, s.Imm) for x in operands)
 
 
 NORETURN = "noreturn"  # `extern fn abort() -> noreturn`
@@ -2004,7 +2033,8 @@ class Lowerer:
             return
         r32 = RegOp(sized(c, RegClass.GPR, 32))
         if ty.width == 32 and not ty.signed:
-            last = self.out[-1] if self.out else None
+            trap = self.fn.label("overflow")  # a jump to the trap after the operation: look past it
+            last = next((i for i in reversed(self.out) if not (i.operands and i.operands[0] == LabelOp(trap))), None)
             wrote32 = (
                 not force
                 and last is not None
@@ -2207,6 +2237,9 @@ class Lowerer:
                 self.emit("mov", t, tmp)
                 self.release(tmp)
                 return
+        if e.op == "*" and self.checks(e.op) and not self.type.signed:
+            self.checked_unsigned_mul(lhs, rhs, t)
+            return
         self.gen_int(lhs, t)
         if e.op in ("<<", ">>") and isinstance(rhs, s.Imm):
             mnemonic = "shl" if e.op == "<<" else ("sar" if self.type.signed else "shr")
@@ -2223,41 +2256,107 @@ class Lowerer:
             self.emit(mnemonic, t, t, tmp)
             self.release(tmp)
             return
+        self.int_apply(e.op, t, rhs)
+        self.trap_on_overflow(e.op)
+
+    def int_apply(self, op: str, t: RegOp, rhs: s.Expr) -> None:
+        """t = t op rhs (rhs as an operand, or computed aside)."""
         if self.int_simple(rhs):
-            self.emit(INT_OPS[e.op], t, self.operand(rhs))  # type: ignore[arg-type]
-            self.trap_on_overflow(e.op)
+            self.emit(INT_OPS[op], t, self.operand(rhs))  # type: ignore[arg-type]
             return
         tmp = self.temp()
         self.gen_int(rhs, tmp)
-        self.emit(INT_OPS[e.op], t, tmp)
-        self.trap_on_overflow(e.op)
+        self.emit(INT_OPS[op], t, tmp)
         self.release(tmp)
+
+    def checked_unsigned_mul(self, lhs: s.Expr, rhs: s.Expr, t: RegOp) -> None:
+        """An unsigned product in a checked region: imul leaves no flag for it. By a constant c,
+        a bound tested before (cmp t, max // c + ja: one fused uop); u32 by u32, the exact
+        64-bit product, whose upper half must be zero. u64 by u64 takes mul (assign())."""
+        if isinstance(lhs, s.Imm):
+            lhs, rhs = rhs, lhs
+        bits = self.type.width
+        if bits < 32:
+            self.trap_on_overflow("*")  # refused there: no flag at that width
+        mask = (1 << bits) - 1
+        self.gen_int(lhs, t)
+        if isinstance(rhs, s.Imm):
+            c = rhs.value & mask
+            if c > 1:
+                bound = mask // c
+                if bound < 1 << 31 or (bits == 32 and bound < 1 << 32):
+                    self.emit("cmp", t, ImmOp(bound))
+                else:
+                    tmp = self.temp()
+                    self.emit("mov", tmp, ImmOp(bound))
+                    self.emit("cmp", t, tmp)
+                    self.release(tmp)
+                self.jump_to_trap("ja")
+            self.int_apply("*", t, rhs)
+            return
+        if bits == 64:
+            raise self.fail(
+                f"'{self.origin}': overflow(check) : un produit u64 de deux variables s'écrit seul, "
+                "`x = a * b` (mul : rdx:rax, comme une division), ou dans overflow(wrap) { }"
+            )
+        w32, self.w32 = self.w32, False  # u32: kept zero-extended, the 64-bit product is exact
+        try:
+            self.int_apply("*", t, rhs)
+            tmp = self.temp()
+            self.emit("mov", tmp, t)
+            self.emit("shr", tmp, ImmOp(32))  # ZF: the upper half is zero
+            self.release(tmp)
+        finally:
+            self.w32 = w32
+        self.jump_to_trap("jne")  # past it, the upper half is zero: nothing to clear
+
+    def u64_product(self, stmt: s.Assign, t: Type) -> tuple[s.Expr, s.Expr] | None:
+        """`x = a * b`, `x *= b` on u64 variables in a checked region: the operands (else None)."""
+        self.type = t
+        if t.name != "u64" or not self.checks("*"):
+            return None
+        pair: tuple[s.Expr, s.Expr]
+        if stmt.op == "*":
+            pair = (stmt.target, stmt.value)
+        elif not stmt.op and isinstance(stmt.value, s.BinOp) and stmt.value.op == "*":
+            pair = (stmt.value.lhs, stmt.value.rhs)
+        else:
+            return None
+        if any(isinstance(x, s.Imm) for x in pair):
+            return None  # by a constant: a bound, checked_unsigned_mul
+        for x in pair:
+            if not isinstance(x, (s.Name, s.Index)):
+                raise self.fail(f"'{stmt}': un produit u64 vérifié porte sur des variables (calcule '{x}' avant)")
+            self.check(x)
+        return pair
+
+    def checks(self, op: str) -> bool:
+        """An integer + - * that overflow(check) applies to here (not an address)."""
+        t = self.type
+        if not self.fn.checked or op not in ("+", "-", "*"):
+            return False
+        return t.cls is RegClass.GPR and t.pointee is None and t.name not in ("ptr", "bool")
+
+    def jump_to_trap(self, jcc: str) -> None:
+        ir = IrInstr(jcc, (LabelOp(self.fn.label("overflow")),), self.line, f"{jcc} <débordement>", origin=self.origin)
+        self.fn.track(ir)
+        self.out.append(ir)
+        self.fn.trap_used = True
 
     def trap_on_overflow(self, op: str) -> None:
         """In a checked region (@overflow(check), overflow(check) { }): right after an integer
         + - *, a jump on the flag it wrote to the trap at the end of the function (jo: signed;
         jc: unsigned, the carry or the borrow). Never taken while nothing overflows: predicted,
         but one more uop when it does not fuse with the operation."""
-        if not self.fn.checked or op not in ("+", "-", "*"):
-            return
+        if not self.checks(op):
+            return  # not checked here, or an address: not an integer that can overflow
         t = self.type
-        if t.cls is not RegClass.GPR or t.pointee is not None or t.name in ("ptr", "bool"):
-            return  # an address: not an integer that can overflow
         if t.width < 32:
             raise self.fail(
                 f"'{self.origin}': overflow(check) sur {t.name} : calculé en 32 bits, le débordement à "
                 f"{t.width} bits ne laisse pas de flag (entiers de 32 ou 64 bits seulement)"
             )
-        if op == "*" and not t.signed:
-            raise self.fail(
-                f"'{self.origin}': overflow(check) : imul ne dit pas si un produit non signé déborde "
-                "(mul prend rdx:rax) ; écris `var (r: u64, o: bool) = mul_overflow(a, b)`"
-            )
-        jcc = "jo" if t.signed else "jc"
-        ir = IrInstr(jcc, (LabelOp(self.fn.label("overflow")),), self.line, f"{jcc} <débordement>", origin=self.origin)
-        self.fn.track(ir)
-        self.out.append(ir)
-        self.fn.trap_used = True
+        self.jump_to_trap("jo" if t.signed else "jc")  # an unsigned *: checked_unsigned_mul
 
     # --- vectors ---------------------------------------------------------------------------
     @property
@@ -2566,6 +2665,11 @@ class Lowerer:
             written = stmt.target.base if isinstance(stmt.target, s.Index) else str(stmt.target)
             if written in self.fn.readonly and (element or written in self.fn.spills):  # not the pointer set at entry
                 raise self.fail(f"'{written}' est une constante (.rodata) : on ne l'écrit pas")
+            if (pair := self.u64_product(stmt, t)) is not None:  # checked: mul, rdx:rax, then jc
+                a, b = (self.fn.unspill(self.indexed(x)) for x in pair)
+                self.unsigned_mul_overflow(stmt.target, a, b)
+                self.jump_to_trap("jc")
+                return self.out
             div = stmt.op if stmt.op in ("/", "%") else None
             if not stmt.op and isinstance(stmt.value, s.BinOp) and stmt.value.op in s.DIVLIKE:
                 div = stmt.value.op
@@ -2889,7 +2993,7 @@ class Lowerer:
             return []
         return self.out
 
-    def unsigned_mul_overflow(self, r: s.Name, a: s.Expr, b: s.Expr) -> None:
+    def unsigned_mul_overflow(self, r: s.Expr, a: s.Expr, b: s.Expr) -> None:
         """mul: rdx:rax = rax * b, CF (and OF) set when rdx, the high half, is not zero."""
         live = self.fn.live_temps
         busy = [x for x in DIV_REGS if x not in live]

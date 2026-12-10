@@ -288,7 +288,7 @@ class _ToSyntax(Transformer[Token, s.Module]):
             if isinstance(ch[0], _DataAttr):
                 items = ch[0].items
             else:
-                ch[-1] = (s.OverflowMode(ch[0].mode, meta.line), *ch[-1])
+                ch[-1] = with_mode(ch[-1], ch[0].mode, meta.line)
             ch = ch[1:]
         name, *params, body = ch
         ret = params.pop() if params and isinstance(params[-1], _RetType) else None
@@ -832,10 +832,19 @@ def _first_assert(node: object) -> int | None:
     return next((line for c in children if (line := _first_assert(c)) is not None), None)
 
 
-def parse(source: str, *, expand: bool = True, base: Path | None = None, _seen: tuple[Path, ...] = ()) -> s.Module:
+def parse(
+    source: str,
+    *,
+    expand: bool = True,
+    base: Path | None = None,
+    overflow_check: bool = False,
+    _seen: tuple[Path, ...] = (),
+) -> s.Module:
     """Source -> syntax tree; with `expand`, comptime and schedules are expanded (see comptime.py).
 
-    `import` statements are resolved from `base` (the directory of the file), then the library."""
+    `import` statements are resolved from `base` (the directory of the file), then the library.
+    `overflow_check` (--overflow-check): every function of the file is @overflow(check), as if
+    written so; `@overflow(wrap)` and `overflow(wrap) { }` still wrap. Imported ones keep theirs."""
     try:
         tree = _parser().parse(source + "\n")
     except UnexpectedInput as e:
@@ -855,6 +864,8 @@ def parse(source: str, *, expand: bool = True, base: Path | None = None, _seen: 
         if isinstance(e.orig_exc, ParseError):
             raise e.orig_exc from None
         raise
+    if overflow_check:
+        module = checked(module)
     if module.imports:
         from cpu_lang import modules  # noqa: PLC0415  (modules imports this module)
 
@@ -865,6 +876,23 @@ def parse(source: str, *, expand: bool = True, base: Path | None = None, _seen: 
     if not expand:
         return module
     return expand_module(module)
+
+
+def with_mode(body: tuple[s.Stmt, ...], mode: str, line: int) -> tuple[s.Stmt, ...]:
+    """The body in overflow `mode` from its start: after its leading comptime constants, which
+    a schedule looks for there."""
+    k = 0
+    while k < len(body) and isinstance(body[k], s.ComptimeLet):
+        k += 1
+    return (*body[:k], s.OverflowMode(mode, line), *body[k:])
+
+
+def checked(module: s.Module) -> s.Module:
+    """Every function of the module in overflow(check) mode (its own @overflow comes after)."""
+    functions = [
+        f if f.extern else dataclasses.replace(f, body=with_mode(f.body, "check", f.line)) for f in module.functions
+    ]
+    return dataclasses.replace(module, functions=functions)
 
 
 def expand_module(module: s.Module) -> s.Module:

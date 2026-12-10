@@ -206,11 +206,11 @@ def test_the_trap_stops_the_program(tmp_path: Path, target: str | None) -> None:
     ("body", "msg"),
     [
         ("var r: u8 = a + b", "32 ou 64 bits"),
-        ("var r: u64 = a * b", "mul_overflow"),
+        ("var r: u16 = a * b", "32 ou 64 bits"),
     ],
 )
 def test_what_overflow_check_cannot_check_is_refused(body: str, msg: str) -> None:
-    t = "u8" if "u8" in body else "u64"
+    t = body.split(":")[1].split(maxsplit=1)[0]
     src = f"@overflow(check)\nfn f(a: {t}, b: {t}) -> {t} {{\n    {body}\n    return r\n}}"
     for target in (X86_64, AARCH64):
         _, diags = sema.analyze(parser.parse(src), target=target)
@@ -231,3 +231,118 @@ def test_macro_fusion_follows_intels_table() -> None:
     assert not fuses("add", "jo") and not fuses("sub", "js") and not fuses("cmp", "jp")
     assert fuses("dec", "jne") and not fuses("inc", "jc") and not fuses("dec", "ja")
     assert not fuses("imul", "jo")
+
+
+# --- --overflow-check: the whole file checked -------------------------------------------
+
+
+def _checked_asm(src: str, target: object = X86_64) -> str:
+    program, diags = sema.analyze(parser.parse(src, overflow_check=True), target=target)  # type: ignore[arg-type]
+    assert not [d for d in diags if d.level is Level.ERROR], diags
+    return codegen.generate(program, "a.cl")
+
+
+def test_the_option_checks_every_function_but_an_explicit_wrap() -> None:
+    src = (
+        "fn f(a: i64, b: i64) -> i64 {\n    return a + b\n}\n\n"
+        "@overflow(wrap)\nfn g(a: i64, b: i64) -> i64 {\n    return a + b\n}\n"
+    )
+    text = _checked_asm(src)
+    assert "jo .Lf_overflow" in text
+    assert ".Lg_overflow" not in text
+    assert "jo" not in _asm(src)  # without the option: nothing
+
+
+def test_declarative_loops_are_not_checked() -> None:
+    """`for i in 0..n, unroll`: i.last = n - 16 wraps on purpose (guarded by n >= 16)."""
+    src = "fn f(a: ptr<f32>, n: u64) {\n    for i in 0..n, unroll = 2 {\n        a[i] = a[i] * 2.0\n    }\n}\n"
+    assert "overflow" not in _checked_asm(src)
+
+
+def test_a_schedule_still_finds_its_comptime_constants() -> None:
+    path = EXAMPLES / "expr.cl"
+    module = parser.parse(path.read_text(), base=path.parent, overflow_check=True)
+    _, diags = sema.analyze(module)
+    assert not [d for d in diags if d.level is Level.ERROR]
+
+
+@pytest.mark.parametrize(
+    ("body", "want"),
+    [
+        ("return a * 1000", ["cmp rax, rcx", "ja .Lf_overflow", "imul rax, 1000"]),  # a bound, before
+        ("var r: u64 = a * b\n    return r", ["mul rsi", "jc .Lf_overflow"]),  # rdx:rax
+        ("return c | a * b", ["mul rsi", "jc .Lf_overflow"]),  # taken out of the expression first
+    ],
+)
+def test_an_unsigned_product_is_checked(body: str, want: list[str]) -> None:
+    text = _checked_asm(f"fn f(a: u64, b: u64, c: u64) -> u64 {{\n    {body}\n}}\n")
+    lines = [ln.split("#")[0].strip() for ln in text.splitlines()]
+    for w in want:
+        assert w in lines, (w, text)
+
+
+UNSIGNED = """fn m64(a: u64, b: u64) -> u64 {
+    var r: u64 = a * b
+    return r
+}
+
+fn m32(a: u32, b: u32) -> u32 {
+    return a * b + 1
+}
+
+fn mk(a: u64) -> u64 {
+    return a * 1000 + (a * 3) * 7
+}
+
+fn nested(a: u64, b: u64, c: u64) -> u64 {
+    return c | a * b
+}
+
+test "ok" {
+    assert(m64(4294967296, 4294967295) == 18446744069414584320)
+    assert(m32(65536, 65535) == 4294901761)
+    assert(mk(5) == 5105)
+    assert(nested(3, 4, 1) == 13)
+}
+
+test "m64" {
+    assert(m64(4294967296, 4294967296) == 0)
+}
+
+test "m32" {
+    assert(m32(65536, 65536) == 0)
+}
+
+test "mk" {
+    assert(mk(18446744073709552) == 0)
+}
+
+test "nested" {
+    assert(nested(4294967296, 4294967296, 0) == 0)
+}
+"""
+
+
+@pytest.mark.parametrize("target", [None, "aarch64"])
+def test_unsigned_products_trap_exactly_at_the_bound(tmp_path: Path, target: str | None) -> None:
+    if target is None and shutil.which("cc") is None:
+        pytest.skip("cc absent")
+    if target is not None and (shutil.which(AARCH64.cc) is None or shutil.which(AARCH64.runner[0]) is None):
+        pytest.skip("aarch64-linux-gnu-gcc ou qemu-aarch64 absent")
+    path = tmp_path / "umul.cl"
+    path.write_text(UNSIGNED)
+    outcomes, diags, _ = testing.run(path, target=target, overflow_check=True)
+    assert not [d for d in diags if d.level is Level.ERROR]
+    assert [(o.name, o.ok) for o in outcomes] == [
+        ("ok", True), ("m64", False), ("m32", False), ("mk", False), ("nested", False)
+    ]  # fmt: skip
+
+
+@pytest.mark.parametrize("example", ["alias.cl", "vm.cl", "overflow.cl", "regvm.cl", "search.cl", "vec128.cl"])
+def test_the_examples_pass_their_tests_with_every_operation_checked(example: str) -> None:
+    """regvm emulates a 64-bit machine: its own wrapping is written `overflow(wrap) { }`."""
+    if shutil.which("cc") is None:
+        pytest.skip("cc absent")
+    outcomes, diags, _ = testing.run(EXAMPLES / example, overflow_check=True)
+    assert not [d for d in diags if d.level is Level.ERROR]
+    assert [(o.name, o.detail) for o in outcomes if not o.ok] == []

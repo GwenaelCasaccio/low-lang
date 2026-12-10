@@ -855,9 +855,19 @@ ou un bloc (`overflow(check) { ... }`), chaque `+`, `-`, `*` entier est suivi d'
 piège en fin de fonction : `add` + `jo` (signé), `add` + `jc` (non signé) ; `adds` + `b.vs` /
 `b.hs` / `b.lo` sur aarch64. Le piège est `ud2` (SIGILL ; `brk`, SIGTRAP, sur aarch64), et
 `cpu-lang test` l'annonce : `signal 4 (débordement, overflow(check) : ud2)`.
-`overflow(wrap) { }` revient au bouclage à l'intérieur. Les adresses ne sont pas vérifiées ; un
-`u8`/`u16` (calculé en 32 bits, sans flag à sa largeur) et un produit non signé (`imul` ne le
-signale pas, `mul` prend rdx:rax) sont refusés en mode vérifié, avec `mul_overflow` en conseil.
+`overflow(wrap) { }` revient au bouclage à l'intérieur. Les adresses ne sont pas vérifiées, ni
+les boucles déclaratives (`sum`, `count`, `for … unroll`, `@vectorize while`) : leur arithmétique
+est celle du compilateur (`i.last = n - 16` boucle exprès, gardé par `n >= 16`) et les vecteurs
+n'ont pas de flags. Un `u8`/`u16` (calculé en 32 bits, sans flag à sa largeur) est refusé.
+Un produit non signé ne laisse pas de flag utile à `imul`, il se vérifie autrement :
+
+- par une constante c : une borne testée avant, `cmp a, max / c` + `ja` (un uop fusionné), puis
+  `imul` ;
+- `u32 * u32` : le produit 64 bits exact (`imul rax, rsi`), sa moitié haute doit être nulle
+  (`shr` + `jne`) ;
+- `u64 * u64` : `mul` (rdx:rax) + `jc`, comme une division : seul sur sa ligne, ou sorti d'abord
+  de l'expression (`c | a * b` devient `t = a * b`, puis `c | t`) ;
+- aarch64 : `umulh` (ou `lsr #32` du produit) puis `cbnz` vers le piège, une instruction.
 
 Le saut n'est jamais pris, toujours prédit, mais il coûte, et la mesure le montre
 (`examples/overflow.cl`, `bench --method tsc`) :
@@ -875,6 +885,27 @@ mesurée. Gracemont ne fusionne rien, signé et non signé y coûtent pareil. Et
 opération est vérifiée, le goulot devient les sauts : deux par cycle (p0, p6 ; jmp0, jmp1),
 quelle que soit la fusion. (L'écart de Gracemont, +0,5 c, est déjà celui de la boucle sans
 vérification : 1,99 mesuré contre 1,50, la limite connue des petites boucles.)
+
+**Tout le fichier : `--overflow-check`.** `cpu-lang sim`, `asm`, `build`, `test`, `bench`,
+`check` acceptent `--overflow-check` : chaque fonction du fichier est compilée comme si elle
+portait `@overflow(check)` (les fonctions importées gardent leur mode ; `@overflow(wrap)` et
+`overflow(wrap) { }` bouclent toujours). Le même source, dans les deux modes, se compare :
+
+```
+cpu-lang sim examples/types.cl -f mean                    # 1,00 c/itér.
+cpu-lang sim examples/types.cl -f mean --overflow-check   # 1,50 : add i, 1 + jc, un saut de plus
+```
+
+Sur les 97 boucles des exemples (Golden Cove, simulé) : 65 ne changent pas (flottants, vecteurs,
+boucles déclaratives) ; une petite boucle entière coûte typiquement 1,5× (le compteur vérifié :
+deux sauts par tour, dont un seul pris) ; `digits` 1,38× (`n / 10` reste un `mul` non vérifié,
+c'est le compilateur qui le fait). Les tests des exemples passent avec l'option, une fois dit
+ce qui boucle exprès : `regvm` émule une machine 64 bits, ses `add`, `sub`, `mul` et ses
+décalages négatifs s'écrivent `overflow(wrap) { regs[a] = regs[b] + regs[c] }`, ce qui ne change
+rien au code par défaut. Un effet de plus, dans le modèle : un saut de plus par tour double
+l'historique dont le prédicteur a besoin pour voir la sortie d'une boucle courte (16 tours :
+32 bits au lieu de 16), une table plus longue apprend moins vite, et la boucle de mise à zéro
+de `histogram_max` est simulée à 3,4 c/itér. contre 1,0 sur une fenêtre courte.
 
 ### Constantes, globales, chaînes, tableaux locaux
 
@@ -2195,7 +2226,9 @@ src/cpu_lang/
 - [x] Débordement explicite : `r, o = add_overflow(a, b)` (et `sub`, `mul`), flags lus (x86, aarch64)
 - [x] `@overflow(check)` / `overflow(check) { }` : arrêt au débordement (`jo` / `jc` → `ud2`), coût
   mesuré ; macro-fusion selon la table d'Intel (`add` + `jo` ne fusionne pas)
-- [ ] `--overflow-check` pour comparer les deux modes ; opérations atomiques
+- [x] `--overflow-check` : le fichier entier vérifié, pour comparer les deux modes ; produits
+  non signés vérifiés (borne, produit 64 bits, `mul` / `umulh` + `cbnz`)
+- [ ] Opérations atomiques (`atomic_add`, `cas`, `fence`), coût du `lock`, contention entre cœurs
 - [x] `std.file` : fichiers entiers, lecture ligne par ligne (entrée standard)
 - [x] Pointeurs de fonction (`fn(...) -> T`, `&f`, appels indirects, tables de fonctions)
 - [x] Structs passées et renvoyées par valeur (par adresse, copie seulement si l'appelé écrit, `ret_out`)

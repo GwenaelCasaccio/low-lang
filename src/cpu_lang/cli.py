@@ -48,9 +48,20 @@ SimUarchOpt = Annotated[
 ]
 
 
-def _load(path: Path, uarch_key: str | None, target: str | None = None) -> tuple[Program, Uarch]:
+OverflowOpt = Annotated[
+    bool,
+    typer.Option(
+        "--overflow-check",
+        help="tout le fichier en @overflow(check) : chaque + - * entier saute vers un piège s'il déborde",
+    ),
+]
+
+
+def _load(
+    path: Path, uarch_key: str | None, target: str | None = None, overflow_check: bool = False
+) -> tuple[Program, Uarch]:
     try:
-        module = parser.parse(path.read_text(), base=path.parent)
+        module = parser.parse(path.read_text(), base=path.parent, overflow_check=overflow_check)
     except parser.ParseError as e:
         err.print(f"[bold]{path}:{e.line}:{e.column}:[/] [bold red]erreur:[/] {e.args[0].split(': ', 1)[-1]}")
         raise typer.Exit(2) from e
@@ -77,9 +88,9 @@ def _load(path: Path, uarch_key: str | None, target: str | None = None) -> tuple
 
 
 @app.command()
-def check(file: FileArg, uarch: UarchOpt = None, target: TargetOpt = None) -> None:
+def check(file: FileArg, uarch: UarchOpt = None, target: TargetOpt = None, overflow_check: OverflowOpt = False) -> None:
     """Vérifie le programme: noms, registres, ABI, lectures avant écriture."""
-    program, _ = _load(file, uarch, target)
+    program, _ = _load(file, uarch, target, overflow_check)
     loops = sum(len(f.loops()) for f in program.functions)
     console.print(f"[green]✔[/] {file}: {len(program.functions)} fonction(s), {loops} boucle(s)")
     for f in program.functions:
@@ -94,9 +105,10 @@ def asm(
     output: Annotated[Path | None, typer.Option("--output", "-o", help="fichier .s (stdout par défaut)")] = None,
     uarch: UarchOpt = None,
     target: TargetOpt = None,
+    overflow_check: OverflowOpt = False,
 ) -> None:
     """Génère l'assembleur (x86-64 : syntaxe Intel, GNU as)."""
-    program, _ = _load(file, uarch, target)
+    program, _ = _load(file, uarch, target, overflow_check)
     text = codegen.generate(program, file.name)
     if output is None:
         print(text, end="")
@@ -123,10 +135,11 @@ def build(  # noqa: PLR0917 - typer maps parameters to CLI options
     debug: Annotated[bool, typer.Option(help="lignes du source (.loc) pour gdb et perf")] = True,
     uarch: UarchOpt = None,
     target: TargetOpt = None,
+    overflow_check: OverflowOpt = False,
 ) -> None:
     """Assemble le programme : un exécutable s'il a un `main` (lié par cc, avec la libc),
     sinon un fichier objet (.o) à lier avec du C."""
-    program, _ = _load(file, uarch, target)
+    program, _ = _load(file, uarch, target, overflow_check)
     machine = TARGETS[program.target]
     executable = not obj and program.function("main") is not None
     name = machine.compiler if executable else machine.assemble[0]
@@ -148,15 +161,19 @@ def build(  # noqa: PLR0917 - typer maps parameters to CLI options
 
 
 @app.command("test")
-def test_cmd(file: FileArg, uarch: UarchOpt = None, target: TargetOpt = None) -> None:
+def test_cmd(
+    file: FileArg, uarch: UarchOpt = None, target: TargetOpt = None, overflow_check: OverflowOpt = False
+) -> None:
     """Exécute les blocs `test "nom" { ... assert(...) ... }` sur la machine (code assemblé, lié par
     cc ; une autre cible tourne dans son émulateur, qemu-aarch64)."""
     from cpu_lang import testing  # noqa: PLC0415
 
-    _, ua = _load(file, uarch, target)  # the program as written must compile
+    _, ua = _load(file, uarch, target, overflow_check)  # the program as written must compile
     try:
         with console.status("compilation et exécution des tests..."):
-            outcomes, diags, output = testing.run(file, uarch_avx512=ua.avx512, target=target)
+            outcomes, diags, output = testing.run(
+                file, uarch_avx512=ua.avx512, target=target, overflow_check=overflow_check
+            )
     except (testing.TestError, parser.ParseError) as e:
         err.print(f"[bold red]erreur:[/] {e}")
         raise typer.Exit(2) from e
@@ -250,12 +267,13 @@ def sim(  # noqa: PLR0917 - typer maps parameters to CLI options
         typer.Option(help="source des uops: auto (uop cache si le code y tient), dsb (uop cache), mite (décodeurs)"),
     ] = Source.AUTO,
     target: SimTargetOpt = None,
+    overflow_check: OverflowOpt = False,
 ) -> None:
     """Simule les boucles sur le modèle de microarchitecture et vérifie les @expect.
 
     `--uarch all` : chaque boucle sur chaque microarchitecture de la cible (contrats `@expect(gracemont: ...)`)."""
     every = uarch == "all"
-    program, ua = _load(file, None if every else uarch, target)
+    program, ua = _load(file, None if every else uarch, target, overflow_check)
     cores = for_target(program.target) if every else [ua]
     if predictor not in predictors.PREDICTORS:
         err.print(f"[bold red]erreur:[/] prédicteur inconnu '{predictor}' ({', '.join(predictors.PREDICTORS)})")
@@ -326,6 +344,7 @@ def bench(  # noqa: PLR0917 - typer maps parameters to CLI options
         typer.Option(min=1, help="tsc : itérations simulées (défaut : celles de l'appel, au plus 10 000)"),
     ] = None,
     target: TargetOpt = None,
+    overflow_check: OverflowOpt = False,
 ) -> None:
     """Mesure sur le CPU réel et compare avec le simulateur.
 
@@ -334,7 +353,7 @@ def bench(  # noqa: PLR0917 - typer maps parameters to CLI options
         err.print(f"[bold red]erreur:[/] --method attend auto, pmu ou tsc (reçu '{method}')")
         raise typer.Exit(2)
     every = uarch == "all"
-    program, ua = _load(file, None if every else uarch, target)
+    program, ua = _load(file, None if every else uarch, target, overflow_check)
     cores = for_target(program.target) if every else [ua]
     if program.target != "x86_64":  # the PMU harness reads x86 counters (rdpmc)
         if method == "pmu":

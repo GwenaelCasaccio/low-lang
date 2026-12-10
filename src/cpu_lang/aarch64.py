@@ -673,6 +673,14 @@ class _Fn:
             case "+" | "-" if checked:
                 self.emit("adds" if op == "+" else "subs", RegOp(view(out)), RegOp(view(a.reg)), RegOp(view(b.reg)))
                 self.trap(_TRAP_CC[op, signed])
+            case "*" if checked and not signed:  # no flag: the high half must be zero
+                if t.width == 64:
+                    self.emit("umulh", RegOp(SCRATCH), ra, rb)
+                    self.emit("mul", RegOp(out), ra, rb)
+                else:  # u32, kept zero-extended: the 64-bit product is exact
+                    self.emit("mul", RegOp(out), ra, rb)
+                    self.emit("lsr", RegOp(SCRATCH), RegOp(out), ImmOp(32))
+                self.trap_if_nonzero(SCRATCH)
             case "*" if checked and t.width == 64:  # no flag: the high half must be the sign of the low one
                 self.emit("smulh", RegOp(SCRATCH), ra, rb)  # first: out may be a or b
                 self.emit("mul", RegOp(out), ra, rb)
@@ -698,13 +706,14 @@ class _Fn:
             raise UnsupportedError(
                 self.line, f"'{self.origin}': overflow(check) sur {t.name} : entiers de 32 ou 64 bits seulement"
             )
-        if op == "*" and not t.signed:
-            raise UnsupportedError(
-                self.line,
-                f"'{self.origin}': overflow(check) : un produit non signé s'écrit "
-                "`var (r: u64, o: bool) = mul_overflow(a, b)`",
-            )
         return True
+
+    def trap_if_nonzero(self, reg: str) -> None:
+        """cbnz to the trap: a test and a branch in one instruction, no flags."""
+        self.trap_used = True
+        target = f".L{self.f.name}_overflow"
+        text = f"cbnz {reg}, {target}"
+        self.out.append(IrInstr("cbnz", (LabelOp(target), RegOp(reg)), self.line, text, origin=self.origin))
 
     def trap(self, cc: str) -> None:
         """b.cc to the function's trap (brk, after its epilogue): never taken while nothing overflows."""

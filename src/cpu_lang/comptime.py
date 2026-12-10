@@ -357,9 +357,9 @@ def _block(
     for st in stmts:
         match st:
             case s.Reduction():
-                out.extend(block(reduction(st, env, decls), env))
+                out.extend(_generated(block(reduction(st, env, decls), env), st.line))
             case s.ForEach():
-                out.extend(block(elementwise(st, env, decls), env))
+                out.extend(_generated(block(elementwise(st, env, decls), env), st.line))
             case s.ComptimeLet(name, value, line):
                 if name in env:
                     raise ComptimeError(f"constante comptime '{name}' déjà définie", line)
@@ -407,7 +407,8 @@ def _block(
                 )
             case s.While(vectorize=True):
                 x86 = block(vectorized_while(st, env, decls), env)
-                out.append(s.Vectorized(x86, block(vectorized_neon(st, decls), env), st.line))
+                neon = block(vectorized_neon(st, decls), env)
+                out.extend(_generated((s.Vectorized(x86, neon, st.line),), st.line))
             case s.While(cond, body, expects, line):  # tested first: if (c) { do { ... } while (c) }
                 loop = s.Loop(body, cond, expects, line, threaded=st.threaded)
                 out.extend(block((s.If(cond, (loop,), (), None, line),), env))
@@ -487,6 +488,13 @@ def _masked_reads(e: s.Expr, mask: str) -> s.Expr:
         case s.Convert(kind, arg):
             return s.Convert(kind, _masked_reads(arg, mask))
     return e
+
+
+def _generated(stmts: tuple[s.Stmt, ...], line: int) -> tuple[s.Stmt, ...]:
+    """A declarative loop (sum, count, for, @vectorize while) is not overflow-checked: its
+    arithmetic is the compiler's (`i.last = n - 16` wraps on purpose, guarded by `n >= 16`), and
+    vectors have no flags."""
+    return (s.OverflowMode("wrap", line), *stmts, s.OverflowMode("end", line))
 
 
 def _guarded(
