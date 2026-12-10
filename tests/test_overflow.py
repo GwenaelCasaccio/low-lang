@@ -154,3 +154,80 @@ def test_compile_ok_keeps_the_wrap_by_default() -> None:
     program = compile_ok("fn f(a: i64, b: i64) -> i64 {\n    var r: i64 = a + b\n    return r\n}")
     texts = [i.mnemonic for i in program.functions[0].body if isinstance(i, IrInstr)]
     assert not any(m.startswith(("seto", "jo")) for m in texts)
+
+
+CHECKED = """@overflow(check)
+fn f(a: {t}, b: {t}) -> {t} {{
+    var r: {t} = a + b
+    overflow(wrap) {{
+        r += 1
+    }}
+    return r
+}}"""
+
+
+@pytest.mark.parametrize(("t", "jcc"), [("i64", "jo"), ("u64", "jc"), ("i32", "jo")])
+def test_overflow_check_jumps_to_a_trap(t: str, jcc: str) -> None:
+    """@overflow(check): a jcc after the add, one trap (ud2) after the ret; overflow(wrap) { }
+    inside goes back to the plain add."""
+    text = _asm(CHECKED.format(t=t))
+    lines = [ln.split("#")[0].strip() for ln in text.splitlines()]
+    assert lines.count(f"{jcc} .Lf_overflow") == 1  # r += 1 is in the wrap block
+    assert lines.index("ret") < lines.index(".Lf_overflow:") < lines.index("ud2")
+
+
+@pytest.mark.parametrize(("t", "want"), [("i64", ["adds", "b.vs"]), ("u64", ["adds", "b.hs"])])
+def test_overflow_check_on_aarch64(t: str, want: list[str]) -> None:
+    text = _asm(CHECKED.format(t=t), AARCH64)
+    mnemonics = [ln.split()[0] for ln in text.splitlines() if ln.startswith("    ") and ln.split()]
+    for w in want:
+        assert w in mnemonics
+    assert "brk" in mnemonics
+
+
+@pytest.mark.parametrize("target", [None, "aarch64"])
+def test_the_trap_stops_the_program(tmp_path: Path, target: str | None) -> None:
+    if target is None and shutil.which("cc") is None:
+        pytest.skip("cc absent")
+    if target is not None and (shutil.which(AARCH64.cc) is None or shutil.which(AARCH64.runner[0]) is None):
+        pytest.skip("aarch64-linux-gnu-gcc ou qemu-aarch64 absent")
+    path = tmp_path / "trap.cl"
+    path.write_text(
+        "@overflow(check)\nfn twice(x: i64) -> i64 {\n    return x + x\n}\n\n"
+        'test "ok" {\n    assert(twice(21) == 42)\n}\n\n'
+        'test "piège" {\n    assert(twice(9223372036854775807) == 0)\n}\n'
+    )
+    outcomes, _, _ = testing.run(path, target=target)
+    assert [o.ok for o in outcomes] == [True, False]
+    assert "débordement" in outcomes[1].detail
+
+
+@pytest.mark.parametrize(
+    ("body", "msg"),
+    [
+        ("var r: u8 = a + b", "32 ou 64 bits"),
+        ("var r: u64 = a * b", "mul_overflow"),
+    ],
+)
+def test_what_overflow_check_cannot_check_is_refused(body: str, msg: str) -> None:
+    t = "u8" if "u8" in body else "u64"
+    src = f"@overflow(check)\nfn f(a: {t}, b: {t}) -> {t} {{\n    {body}\n    return r\n}}"
+    for target in (X86_64, AARCH64):
+        _, diags = sema.analyze(parser.parse(src), target=target)
+        assert any(msg in d.message for d in diags if d.level is Level.ERROR), (target, diags)
+
+
+def test_a_mode_other_than_check_or_wrap_is_refused() -> None:
+    with pytest.raises(parser.ParseError, match="check ou wrap"):
+        parser.parse("fn f(a: u64) -> u64 {\n    overflow(trap) {\n        a += 1\n    }\n    return a\n}")
+
+
+def test_macro_fusion_follows_intels_table() -> None:
+    """add / sub / cmp do not fuse with jo, js, jp; inc / dec neither with the carry jumps.
+    Measured on Golden Cove (examples/overflow.cl): add + jo 2.04 c/iter, add + jc 1.59."""
+    from cpu_lang.sim.lower import fuses
+
+    assert fuses("add", "jc") and fuses("cmp", "jl") and fuses("test", "jo")
+    assert not fuses("add", "jo") and not fuses("sub", "js") and not fuses("cmp", "jp")
+    assert fuses("dec", "jne") and not fuses("inc", "jc") and not fuses("dec", "ja")
+    assert not fuses("imul", "jo")

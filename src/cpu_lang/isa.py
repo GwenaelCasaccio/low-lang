@@ -141,6 +141,7 @@ TABLE: dict[str, Semantics] = {
     "prefetcht2": _sem(arity=(1,), dest_written=False),
     "prefetchnta": _sem(arity=(1,), dest_written=False),  # ... without polluting the caches (streaming)
     "pause": _sem(arity=(0,), dest_written=False),  # a spin-wait loop: yields to the other thread
+    "ud2": _sem(arity=(0,), dest_written=False),  # the trap of overflow(check): SIGILL
     "cmp": _sem(arity=(2,), dest_written=False, dest_read=True, writes_flags=True, fuses_with_jcc=True),
     "test": _sem(arity=(2,), dest_written=False, dest_read=True, writes_flags=True, fuses_with_jcc=True),
     "nop": _sem(arity=(0,), dest_written=False),

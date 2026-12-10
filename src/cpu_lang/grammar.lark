@@ -57,7 +57,9 @@ sched_arg: NAME "=" INT
 target_decl: "target" NAME ("uarch" NAME)? _NL
          | "uarch" NAME _NL -> uarch_decl   // the core simulated, the instruction set left open
 
-function: data_attr? "fn" NAME "(" [param ("," param)*] ")" ret_type? block _NL
+function: (data_attr | overflow_attr)* "fn" NAME "(" [param ("," param)*] ")" ret_type? block _NL
+// @overflow(check): each integer + - * of the function stops the program when it overflows
+overflow_attr: "@overflow" "(" NAME ")" _NL
 ret_type: "->" kind                                   // fn f(x: f32) -> f32
         | "->" "(" kind ("," kind)+ ")" -> ret_tuple  // fn divmod(a: u64, b: u64) -> (u64, u64): rax, rdx
 data_attr: "@data" "(" data_item ("," data_item)* ")" _NL
@@ -90,6 +92,7 @@ block: "{" _NL stmt* "}"
      | "@copy" _NL assign -> copy_stmt       // @copy then p[i] = q[j]: a whole struct, copied on purpose
      | "@vectorize" _NL while_stmt -> vectorized_while  // while (i < n && a[i] != x) { i += 1 }, by vectors
      | "@threaded" _NL while_stmt -> threaded_while     // a dispatch loop: each arm of its match jumps on its own
+     | "overflow" "(" NAME ")" block _NL -> overflow_block  // overflow(check) { ... }: checked here
      | label
      | comptime_for
      | for_each

@@ -27,6 +27,14 @@ class _DataAttr:
 
 
 @dataclass(frozen=True)
+class _OverflowAttr:
+    mode: str
+
+
+OVERFLOW_MODES = ("check", "wrap")
+
+
+@dataclass(frozen=True)
 class _RetType:
     kind: str
 
@@ -66,6 +74,12 @@ SIZE_WORDS = frozenset({"byte", "word", "dword", "qword", "xmmword", "ymmword", 
 
 
 @cache
+def _overflow_mode(token: Token, meta: Meta) -> str:
+    if str(token) not in OVERFLOW_MODES:
+        raise ParseError(f"overflow({token}) : check ou wrap", meta.line, meta.column)
+    return str(token)
+
+
 def reserved_words() -> frozenset[str]:
     """The keywords of the grammar ("var", "return"...) and the sizes of a memory access (word...)."""
     import re  # noqa: PLC0415
@@ -270,8 +284,12 @@ class _ToSyntax(Transformer[Token, s.Module]):
 
     def function(self, meta: Meta, ch: list[Any]) -> s.Function:
         items: tuple[tuple[str, int | s.Distribution], ...] = ()
-        if ch and isinstance(ch[0], _DataAttr):
-            items, ch = ch[0].items, ch[1:]
+        while ch and isinstance(ch[0], (_DataAttr, _OverflowAttr)):  # @data, @overflow: either order
+            if isinstance(ch[0], _DataAttr):
+                items = ch[0].items
+            else:
+                ch[-1] = (s.OverflowMode(ch[0].mode, meta.line), *ch[-1])
+            ch = ch[1:]
         name, *params, body = ch
         ret = params.pop() if params and isinstance(params[-1], _RetType) else None
         if (line := _first_assert(body)) is not None:
@@ -329,6 +347,13 @@ class _ToSyntax(Transformer[Token, s.Module]):
 
     def return_stmt(self, meta: Meta, ch: list[Any]) -> s.Return:
         return s.Return(ch[0] if ch else None, meta.line)
+
+    def overflow_attr(self, meta: Meta, ch: list[Token]) -> _OverflowAttr:
+        return _OverflowAttr(_overflow_mode(ch[0], meta))
+
+    def overflow_block(self, meta: Meta, ch: list[Any]) -> list[s.Stmt]:
+        mode, body = ch
+        return [s.OverflowMode(_overflow_mode(mode, meta), meta.line), *body, s.OverflowMode("end", meta.line)]
 
     def data_attr(self, meta: Meta, ch: list[tuple[str, int | s.Distribution]]) -> _DataAttr:
         return _DataAttr(tuple(ch))

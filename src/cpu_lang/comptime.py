@@ -389,6 +389,8 @@ def _block(
                 out.append(s.Assign(new_target, op, _expr(value, env, line), line))
             case s.Label(name, line):
                 out.append(s.Label(_name(name, env, line), line))
+            case s.OverflowMode():
+                out.append(st)
             case s.Goto(value, labels, line):
                 out.append(s.Goto(_expr(value, env, line), tuple(_name(n, env, line) for n in labels), line))
             case s.CallStmt(call, line):

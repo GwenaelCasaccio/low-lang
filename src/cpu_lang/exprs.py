@@ -2225,11 +2225,39 @@ class Lowerer:
             return
         if self.int_simple(rhs):
             self.emit(INT_OPS[e.op], t, self.operand(rhs))  # type: ignore[arg-type]
+            self.trap_on_overflow(e.op)
             return
         tmp = self.temp()
         self.gen_int(rhs, tmp)
         self.emit(INT_OPS[e.op], t, tmp)
+        self.trap_on_overflow(e.op)
         self.release(tmp)
+
+    def trap_on_overflow(self, op: str) -> None:
+        """In a checked region (@overflow(check), overflow(check) { }): right after an integer
+        + - *, a jump on the flag it wrote to the trap at the end of the function (jo: signed;
+        jc: unsigned, the carry or the borrow). Never taken while nothing overflows: predicted,
+        but one more uop when it does not fuse with the operation."""
+        if not self.fn.checked or op not in ("+", "-", "*"):
+            return
+        t = self.type
+        if t.cls is not RegClass.GPR or t.pointee is not None or t.name in ("ptr", "bool"):
+            return  # an address: not an integer that can overflow
+        if t.width < 32:
+            raise self.fail(
+                f"'{self.origin}': overflow(check) sur {t.name} : calculé en 32 bits, le débordement à "
+                f"{t.width} bits ne laisse pas de flag (entiers de 32 ou 64 bits seulement)"
+            )
+        if op == "*" and not t.signed:
+            raise self.fail(
+                f"'{self.origin}': overflow(check) : imul ne dit pas si un produit non signé déborde "
+                "(mul prend rdx:rax) ; écris `var (r: u64, o: bool) = mul_overflow(a, b)`"
+            )
+        jcc = "jo" if t.signed else "jc"
+        ir = IrInstr(jcc, (LabelOp(self.fn.label("overflow")),), self.line, f"{jcc} <débordement>", origin=self.origin)
+        self.fn.track(ir)
+        self.out.append(ir)
+        self.fn.trap_used = True
 
     # --- vectors ---------------------------------------------------------------------------
     @property
@@ -2788,6 +2816,7 @@ class Lowerer:
         if direct and stmt.op in ("", "+", "-", "&", "|", "^"):
             target = qword if isinstance(rhs, s.Imm) else mem
             self.emit(INT_OPS[stmt.op] if stmt.op else "mov", target, self.operand(rhs))  # type: ignore[arg-type]
+            self.trap_on_overflow(stmt.op)
             return
         tmp = self.temp()
         self.gen_int(value, tmp)

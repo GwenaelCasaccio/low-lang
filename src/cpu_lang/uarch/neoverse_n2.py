@@ -135,6 +135,7 @@ NEOVERSE_N2 = Uarch(
         "cbz": Cost(BRANCH, 1),
         "cbnz": Cost(BRANCH, 1),
         "ret": Cost(BRANCH, 1),
+        "brk": Cost(BRANCH, 1),  # the overflow(check) trap: never reached while nothing overflows
         "bl": Cost((*BRANCH, *INT), 1, "branchement + écriture de x30"),
         "blr": Cost((*BRANCH, *INT), 1, "branchement + écriture de x30"),
         # --- floating point (scalar) ---

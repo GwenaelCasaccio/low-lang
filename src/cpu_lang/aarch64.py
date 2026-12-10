@@ -58,6 +58,8 @@ FP_SAVED = tuple(f"v{k}" for k in range(8, 16))  # d8-d15: their low 64 bits sur
 FP_TEMPS = tuple(f"v{k}" for k in range(16, 32))
 _INT_OPS = {"+": "add", "-": "sub", "*": "mul", "&": "and", "|": "orr", "^": "eor", "<<": "lsl", "mulhi": "umulh"}
 _FP_OPS = {"+": "fadd", "-": "fsub", "*": "fmul", "/": "fdiv", "max": "fmaxnm", "min": "fminnm"}
+# overflow(check): the condition of the trap after adds / subs (C set: a carry; clear: a borrow)
+_TRAP_CC = {("+", True): "vs", ("-", True): "vs", ("+", False): "hs", ("-", False): "lo"}
 _CARRY = frozenset({"+", "-", "*", "<<"})  # may carry past the width of a narrow integer
 _CC = {"==": "eq", "!=": "ne", "<": "lo", "<=": "ls", ">": "hi", ">=": "hs"}
 _CC_SIGNED = {"==": "eq", "!=": "ne", "<": "lt", "<=": "le", ">": "gt", ">=": "ge"}
@@ -160,6 +162,8 @@ class _Fn:
     slots: int = 0
     tables: list[JumpTable] = field(default_factory=list)
     addressed: set[str] = field(default_factory=set)  # &x: lives in its slot in the frame
+    modes: list[str] = field(default_factory=lambda: ["wrap"])  # @overflow(check), overflow(check) { }
+    trap_used: bool = False  # a checked operation branches to the trap (brk) after the epilogue
     # @threaded: the loop's final match -> (its test, latch, statements before the match, exit)
     threads: dict[int, tuple[s.CondExpr, tuple[s.Stmt, ...], tuple[s.Stmt, ...], str]] = field(default_factory=dict)
     # base + index * size kept in a register (a q access cannot scale by 4): (base, index, size) ->
@@ -623,13 +627,18 @@ class _Fn:
         # a narrow integer shifts like on x86 (computed in 32 bits): the count modulo 32
         narrow = op in {"<<", ">>"} and t.width < 64
         view = _w if narrow else (lambda r: r)
+        checked = self.checking(op, t)
+        if checked:
+            view = _w if t.width == 32 else (lambda r: r)  # the flags of the type's width
         if _small(op, rhs) and isinstance(rhs, s.Imm):  # add x9, x19, #1 / lsl x9, x19, #3
             a = self.value(lhs, t)
             self.release(a)
             out = dest or self.temp()
             mnemonic = {"<<": "lsl", ">>": "asr" if signed else "lsr"}.get(op, _INT_OPS.get(op, ""))
             amount = rhs.value & (31 if narrow else 63) if op in {"<<", ">>"} else rhs.value
-            self.emit(mnemonic, RegOp(view(out)), RegOp(view(a.reg)), ImmOp(amount))
+            self.emit(mnemonic + ("s" if checked else ""), RegOp(view(out)), RegOp(view(a.reg)), ImmOp(amount))
+            if checked:
+                self.trap(_TRAP_CC[op, signed])
             if narrow:
                 self.normalize(out, t)
             return _Val(out, dest is None)
@@ -661,9 +670,46 @@ class _Fn:
                 self.emit("csel", RegOp(out), ra, rb, LabelOp(cc[op, signed]))
             case "mulhi":
                 self.emit("smulh" if signed else "umulh", RegOp(out), ra, rb)
+            case "+" | "-" if checked:
+                self.emit("adds" if op == "+" else "subs", RegOp(view(out)), RegOp(view(a.reg)), RegOp(view(b.reg)))
+                self.trap(_TRAP_CC[op, signed])
+            case "*" if checked and t.width == 64:  # no flag: the high half must be the sign of the low one
+                self.emit("smulh", RegOp(SCRATCH), ra, rb)  # first: out may be a or b
+                self.emit("mul", RegOp(out), ra, rb)
+                self.emit("asr", RegOp(ADDRESS), RegOp(out), ImmOp(63))
+                self.emit("cmp", RegOp(SCRATCH), RegOp(ADDRESS))
+                self.trap("ne")
+            case "*" if checked:  # i32, kept sign-extended: the 64-bit product is exact
+                self.emit("mul", RegOp(out), ra, rb)
+                self.emit("sxtw", RegOp(SCRATCH), RegOp(_w(out)))
+                self.emit("cmp", RegOp(out), RegOp(SCRATCH))
+                self.trap("ne")
             case _:
                 self.emit(_INT_OPS[op], RegOp(out), ra, rb)
         return _Val(out, dest is None)
+
+    def checking(self, op: str, t: Type) -> bool:
+        """An integer + - * in a checked region (@overflow(check)): the same refusals as on x86."""
+        if self.modes[-1] != "check" or op not in ("+", "-", "*"):
+            return False
+        if _is_float(t) or _is_vec(t) or t.pointee is not None or t.name in ("ptr", "bool"):
+            return False
+        if t.width < 32:
+            raise UnsupportedError(
+                self.line, f"'{self.origin}': overflow(check) sur {t.name} : entiers de 32 ou 64 bits seulement"
+            )
+        if op == "*" and not t.signed:
+            raise UnsupportedError(
+                self.line,
+                f"'{self.origin}': overflow(check) : un produit non signé s'écrit "
+                "`var (r: u64, o: bool) = mul_overflow(a, b)`",
+            )
+        return True
+
+    def trap(self, cc: str) -> None:
+        """b.cc to the function's trap (brk, after its epilogue): never taken while nothing overflows."""
+        self.trap_used = True
+        self.emit(f"b.{cc}", LabelOp(f".L{self.f.name}_overflow"))
 
     def overflow(self, items: tuple[s.Expr, ...], fn: str, lhs: s.Expr, rhs: s.Expr) -> None:
         """r, o = add_overflow(a, b). adds / subs write the flags (add / sub do not): then
@@ -1052,6 +1098,10 @@ class _Fn:
                 self.store_index(idx, value)
             case s.Assign(target, "copy", value):
                 self.copy(target, value)
+            case s.OverflowMode("end"):
+                self.modes.pop()
+            case s.OverflowMode(mode):
+                self.modes.append(mode)
             case s.Assign(s.Values(items), "", s.BinOp(fn, lhs, rhs)) if fn in s.OVERFLOW:
                 self.overflow(items, fn, lhs, rhs)
             case s.Assign(s.Values(items), "", s.FnCall() as c):  # q, r = divmod(a, b): x0, x1 / d0, d1
@@ -1483,6 +1533,9 @@ def lower(f: s.Function, signatures: dict[str, s.Function], globals_: dict[str, 
         fn.emit("ldp", RegOp("x29"), RegOp("x30"), MemOp("xsp", None))
         fn.emit("add", RegOp("xsp"), RegOp("xsp"), ImmOp(frame))
     fn.emit("ret")
+    if fn.trap_used:  # the overflow trap: SIGTRAP
+        fn.place(f".L{f.name}_overflow")
+        fn.emit("brk", ImmOp(1))
     ir = IrFunction(f.name, body, f.line, source=f.source, module=f.module, ret=f.ret)
     ir.allocated = {v: (_lanes(h, fn.types[v]) if _is_vec(fn.types[v]) else _view(h, fn.types[v]))
                     if isinstance(h, str) else f"[x29, #{fn.slot(h)}]" for v, h in fn.homes.items()}  # fmt: skip

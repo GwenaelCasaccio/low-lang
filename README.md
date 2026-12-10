@@ -850,6 +850,32 @@ Un `mul` non signé prend `rax` et `rdx`, comme une division. L'interpréteur du
 suit la retenue et le débordement (CF, OF ; C, V) : le branchement sur `o` est calculé, pas
 deviné (`count_overflows` voit le débordement au 41ᵉ tour, 3^41 > 2^64).
 
+**Vérifier partout : `@overflow(check)`.** Sur une fonction (`@overflow(check)` avant `fn`)
+ou un bloc (`overflow(check) { ... }`), chaque `+`, `-`, `*` entier est suivi d'un saut vers un
+piège en fin de fonction : `add` + `jo` (signé), `add` + `jc` (non signé) ; `adds` + `b.vs` /
+`b.hs` / `b.lo` sur aarch64. Le piège est `ud2` (SIGILL ; `brk`, SIGTRAP, sur aarch64), et
+`cpu-lang test` l'annonce : `signal 4 (débordement, overflow(check) : ud2)`.
+`overflow(wrap) { }` revient au bouclage à l'intérieur. Les adresses ne sont pas vérifiées ; un
+`u8`/`u16` (calculé en 32 bits, sans flag à sa largeur) et un produit non signé (`imul` ne le
+signale pas, `mul` prend rdx:rax) sont refusés en mode vérifié, avec `mul_overflow` en conseil.
+
+Le saut n'est jamais pris, toujours prédit, mais il coûte, et la mesure le montre
+(`examples/overflow.cl`, `bench --method tsc`) :
+
+| c/itér. (2 additions vérifiées, 5 non) | simulé | Golden Cove | Gracemont |
+|---|---|---|---|
+| signé : `add` + `jo` | 2,00 / 2,20 | 2,04 | 2,39 |
+| non signé : `add` + `jc` | 1,50 / 2,20 | 1,59 | 2,39 |
+| 4 additions vérifiées par tour (signé ou non) | 3,00 | 2,98 | 3,59 |
+
+Golden Cove fusionne `add` + `jc` en un uop, pas `add` + `jo` (manuel d'optimisation
+d'Intel : `add`, `sub`, `cmp` ne fusionnent pas avec `jo`, `js`, `jp` ; `inc`, `dec` pas non plus
+avec les sauts sur la retenue). Le simulateur fusionnait tout : la règle est corrigée et
+mesurée. Gracemont ne fusionne rien, signé et non signé y coûtent pareil. Et quand chaque
+opération est vérifiée, le goulot devient les sauts : deux par cycle (p0, p6 ; jmp0, jmp1),
+quelle que soit la fusion. (L'écart de Gracemont, +0,5 c, est déjà celui de la boucle sans
+vérification : 1,99 mesuré contre 1,50, la limite connue des petites boucles.)
+
 ### Constantes, globales, chaînes, tableaux locaux
 
 `examples/data.cl`. Où vit chaque donnée, et ce que coûte d'y accéder, se lit dans l'assembleur :
@@ -2167,8 +2193,9 @@ src/cpu_lang/
 - [x] `mulhi(a, b)` : produit 128 bits (`mul`), division par une constante sans `div`
 - [x] `x / d`, `x % d` par une constante non signée : multiplication par l'inverse, faite par le compilateur
 - [x] Débordement explicite : `r, o = add_overflow(a, b)` (et `sub`, `mul`), flags lus (x86, aarch64)
-- [ ] `@overflow(check)` / `overflow(check) { }` : arrêt au débordement (`jo`), coût visible ;
-  `--overflow-check` pour comparer les deux modes ; opérations atomiques
+- [x] `@overflow(check)` / `overflow(check) { }` : arrêt au débordement (`jo` / `jc` → `ud2`), coût
+  mesuré ; macro-fusion selon la table d'Intel (`add` + `jo` ne fusionne pas)
+- [ ] `--overflow-check` pour comparer les deux modes ; opérations atomiques
 - [x] `std.file` : fichiers entiers, lecture ligne par ligne (entrée standard)
 - [x] Pointeurs de fonction (`fn(...) -> T`, `&f`, appels indirects, tables de fonctions)
 - [x] Structs passées et renvoyées par valeur (par adresse, copie seulement si l'appelé écrit, `ret_out`)

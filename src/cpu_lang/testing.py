@@ -23,6 +23,9 @@ from cpu_lang.target import TargetError, select
 
 PREFIX = "cl_test_"
 
+# the trap of overflow(check): ud2 (SIGILL) on x86, brk (SIGTRAP) on aarch64
+TRAPS = {4: "débordement, overflow(check) : ud2", 5: "débordement, overflow(check) : brk"}
+
 
 class TestError(Exception):
     pass
@@ -177,7 +180,8 @@ def _outcomes(
         _, k, how, value = x.split()
         t = tests[int(k)]
         if how == "signal":
-            results.append(Outcome(t.name, t.line, ok=False, detail=f"signal {value} (plantage)"))
+            why = TRAPS.get(int(value), "plantage")
+            results.append(Outcome(t.name, t.line, ok=False, detail=f"signal {value} ({why})"))
         elif value == "0":
             results.append(Outcome(t.name, t.line, ok=True))
         else:

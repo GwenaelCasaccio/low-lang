@@ -91,6 +91,12 @@ class _Fn:
     ret: exprs.Type | None = None  # `-> type`: type of the result
     rets: list[exprs.Type] | None = None  # `-> (u64, f64)`: types of the results
     aligned: alignment.Facts = field(default_factory=lambda: alignment.Facts({}, {}))  # vmovaps proofs
+    overflow: list[str] = field(default_factory=lambda: ["wrap"])  # @overflow(check), overflow(check) { }
+    trap_used: bool = False  # a checked operation jumps to the trap (ud2) at the end of the function
+
+    @property
+    def checked(self) -> bool:
+        return self.overflow[-1] == "check"
 
     def unspill[E: (s.Expr, s.Name | s.Mem, s.Operand)](self, e: E) -> E:
         """Variables kept in memory become their memory slot."""
@@ -495,6 +501,10 @@ def _lower_block(fn: _Fn, stmts: tuple[s.Stmt, ...]) -> list[IrNode]:
                     out.extend(exprs.lower_call(fn, init, line, str(stmt), s.Name(name)))
                 elif init is not None and (name in fn.names or name in fn.spills):  # spilled: stored
                     out.extend(exprs.lower_assign(fn, s.Assign(s.Name(name), "", init, line)))
+            case s.OverflowMode("end"):
+                fn.overflow.pop()
+            case s.OverflowMode(mode):
+                fn.overflow.append(mode)
             case s.Assign(s.Values(), "", s.BinOp(op)) if op in s.OVERFLOW:  # r, o = add_overflow(a, b)
                 out.extend(exprs.lower_overflow(fn, stmt))
             case s.Assign(s.Values() as target, op, value, line) if op or not isinstance(value, s.FnCall):
@@ -931,6 +941,8 @@ def _with_stack_args(body: list[IrNode], alloc: exprs.Allocation, line: int) -> 
 
 def _ends(stmts: tuple[s.Stmt, ...]) -> bool:
     """The last statement leaves the function (return, ret, jmp)."""
+    while stmts and isinstance(stmts[-1], s.OverflowMode):  # the end of an overflow(check) { } block
+        stmts = stmts[:-1]
     if not stmts:
         return False
     last = stmts[-1]
@@ -1241,6 +1253,9 @@ def _x86(module: s.Module, diags: list[Diagnostic], avx512: bool) -> tuple[Progr
             else:  # implicit ret at the end of a function without result
                 end = max((st.line for st in f.body if hasattr(st, "line")), default=f.line)
                 body.append(IrInstr("ret", (), end, "ret", origin="fin de la fonction: ret implicite"))
+        if fn.trap_used:  # one trap per function, after its code: the jumps to it are never taken
+            body.append(IrLabel(fn.label("overflow")))
+            body.append(IrInstr("ud2", (), f.line, "ud2", origin="débordement : arrêt du programme (SIGILL)"))
         body = _with_vzeroupper(fn, body)
         for label, line in fn.jumps:
             if label not in fn.labels:

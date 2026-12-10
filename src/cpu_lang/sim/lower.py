@@ -254,10 +254,29 @@ def _lower_stack(instr: IrInstr, ua: Uarch, cost: Cost, notes: list[str], modele
     return LoweredInstr([instr], uops, fused, notes, modeled, cost.source == "uops.info")
 
 
+# Intel's optimization manual (Sandy Bridge on, Golden Cove included): test / and fuse with
+# every jcc; cmp / add / sub not with jo, js, jp (and their negations); inc / dec neither with
+# those nor with the jumps that read the carry, which they do not write.
+_NEVER_FUSED = frozenset({"o", "no", "s", "ns", "p", "pe", "np", "po"})
+_ON_CARRY = frozenset({"b", "nae", "c", "ae", "nb", "nc", "a", "nbe", "be", "na"})
+
+
+def fuses(first: str, jcc: str) -> bool:
+    """Whether `first` followed by `jcc` is one macro-fused uop (on a core that fuses)."""
+    if not isa.semantics(first).fuses_with_jcc:
+        return False
+    cc = jcc.removeprefix("j")
+    if first in ("test", "and"):
+        return True
+    if first in ("inc", "dec"):
+        return cc not in _NEVER_FUSED and cc not in _ON_CARRY
+    return cc not in _NEVER_FUSED
+
+
 def _macro_fuse(first: LoweredInstr, jcc: IrInstr, ua: Uarch) -> LoweredInstr | None:
     """cmp/test/add/sub/and/inc/dec followed by jcc -> one uop on the branch ports."""
     instr = first.instrs[0]
-    if not isa.semantics(instr.mnemonic).fuses_with_jcc:
+    if not fuses(instr.mnemonic, jcc.mnemonic):
         return None
     has_mem = any(isinstance(o, MemOp) for o in instr.operands)
     has_imm = any(isinstance(o, ImmOp) for o in instr.operands)

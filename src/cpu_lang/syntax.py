@@ -411,6 +411,16 @@ class Label:
 
 
 @dataclass(frozen=True)
+class OverflowMode:
+    """`@overflow(check)` on a function, `overflow(check) { ... }` around statements: from here
+    each integer + - * jumps to a trap when it overflows (jo / jc, b.vs / b.hs / b.lo). `mode`:
+    "check" or "wrap" (entered), "end" (back to the enclosing mode, at the end of a block)."""
+
+    mode: str
+    line: int
+
+
+@dataclass(frozen=True)
 class Goto:
     """`goto (op) [h_add, h_mul, h_halt]`: an indirect jump through a table of labels of the
     function (gcc's `goto *table[op]`). An index outside the table goes on after the goto."""
@@ -583,6 +593,7 @@ type Stmt = (
     | Goto
     | LabelTable
     | Vectorized
+    | OverflowMode
 )
 
 
