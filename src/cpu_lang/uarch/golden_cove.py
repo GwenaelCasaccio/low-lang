@@ -72,6 +72,9 @@ GOLDEN_COVE = Uarch(
     taken_per_cycle=1,
     taken_branch_ports=frozenset({6}),
     mispredict_penalty=15,
+    # measured (bench --method tsc, i7-1260P): store [rsp - 8] then load [rsp - 8] then imul,
+    # 2.8-3.0 cycles per iteration, as the imul alone; through [rdi + r8*8], 6 (forwarding 5)
+    memory_renaming=True,
     sources=("uops.info (ADL-P)", "Agner Fog, instruction tables", "Chips and Cheese, Golden Cove"),
     costs={
         # --- integer ---

@@ -35,9 +35,14 @@ class Uop:
     secondary: bool = False  # second piece of a split access: same line, no extra fill buffer
     busy: int = 1  # cycles its port stays occupied (non-pipelined divider)
     # sources read late (LLVM's ReadAdvance): register -> cycles after the start, when written by
-    # an instruction of mnemonic `late_after` (fmla -> fmla: the accumulator forwarded late)
+    # an instruction of mnemonic `late_after` (fmla -> fmla: the accumulator forwarded late; several
+    # mnemonics separated by "|")
     late: dict[str, int] = field(default_factory=dict)
     late_after: str = ""
+
+    def reads_late(self, producer: str) -> bool:
+        """Whether the late sources apply when written by an instruction of mnemonic `producer`."""
+        return not self.late_after or producer in self.late_after.split("|")
 
 
 @dataclass
@@ -123,11 +128,29 @@ def _lower_one(instr: IrInstr, ua: Uarch) -> LoweredInstr:
     if mem_src is not None:
         lat = ua.load_latency_vec if any(r.info.cls is RegClass.VEC for r in regs) else ua.load_latency_gpr
         slot = _slot(mem_src)
+        # memory renaming: the value of the slot comes with the stored register, the load's
+        # latency and the store's data uop (1 cycle) hidden
+        vector = any(r.info.cls is RegClass.VEC for r in regs)
+        late = {slot: lat + 1} if slot and ua.memory_renaming and not vector else {}
+        after = "|".join(sorted(PLAIN_STORES)) if late else ""
         uops.extend(
-            Uop(UopKind.LOAD, ua.load_ports, lat, [*mem_src.address_regs, *([slot] if slot else [])], secondary=k > 0)
+            Uop(
+                UopKind.LOAD,
+                ua.load_ports,
+                lat,
+                [*mem_src.address_regs, *([slot] if slot else [])],
+                secondary=k > 0,
+                late=dict(late),
+                late_after=after,
+            )
             for k in range(pieces)
         )
-        if slot:
+        if slot and late:
+            notes.append(
+                "relit la pile: si le store précédent y a mis un registre (mov), sa valeur vient au renommage "
+                "(renommage mémoire) ; sinon, transfert store→load"
+            )
+        elif slot:
             notes.append("relit la pile: attend le store précédent au même endroit (transfert store→load)")
         load_idx = pieces - 1
         if pieces > 1:
@@ -185,6 +208,13 @@ def _lower_one(instr: IrInstr, ua: Uarch) -> LoweredInstr:
     fused = cost.slots if cost.slots is not None else max(1, exec_count + stores, pieces if mem_src else 1)
     measured = cost.source == "uops.info"
     return LoweredInstr([instr], uops, fused, notes, modeled, measured)
+
+
+# stores whose data is an integer register as it is: memory renaming passes that register to a
+# later load of the same slot. Measured (bench --method tsc), Golden Cove and Gracemont: mov [rsp - 8],
+# rdx then mov rdx, [rsp - 8]: no latency; add [rsp - 8], rax repeated: 8 cycles per iteration on
+# Golden Cove (forwarding); vmovups [rsp - 64], xmm1 / ymm1 then the load: 6 to 7 cycles (forwarding)
+PLAIN_STORES = frozenset({"mov"})
 
 
 def _slot(mem: MemOp | None) -> str | None:

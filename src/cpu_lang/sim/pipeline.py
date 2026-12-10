@@ -20,7 +20,9 @@ from cpu_lang.sim.lower import LoweredInstr, Uop, UopKind
 from cpu_lang.uarch.model import Uarch
 
 type LoadLatency = Callable[[int, int], int]  # (iteration, body index) -> load-to-use latency
-type Forwards = Callable[[int, int], tuple[int, int, bool] | None]  # load -> (iteration, idx, whole) of its store
+# load -> (iteration, idx, whole, renamed) of its store; renamed: the core passes the value at
+# rename (memory renaming), the load adds no latency
+type Forwards = Callable[[int, int], tuple[int, int, bool, bool] | None]
 
 
 @dataclass(eq=False)
@@ -93,7 +95,7 @@ def _advance(uop: Uop, reg: str, producer: _UopState) -> int:
     if reg not in uop.late:
         return 0
     instrs = producer.inst.li.instrs
-    return uop.late[reg] if not uop.late_after or (instrs and instrs[-1].mnemonic == uop.late_after) else 0
+    return uop.late[reg] if uop.reads_late(instrs[-1].mnemonic if instrs else "") else 0
 
 
 def simulate(
@@ -213,7 +215,11 @@ def simulate(
                 if uop.kind is UopKind.LOAD and forwards is not None and (src := forwards(it, idx)) is not None:
                     older = store_data.get((src[0], src[1]))
                     if older is not None:
-                        deps.append(older)  # the value comes from the store, through memory
+                        if src[3]:  # memory renaming: the load reads the register the store wrote
+                            deps += older.deps
+                            latency = 0
+                        else:
+                            deps.append(older)  # the value comes from the store, through memory
                         if not src[2]:
                             latency += ua.forward_fail_penalty  # partial: waits for the store to commit
                 ports = uop.ports

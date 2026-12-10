@@ -75,6 +75,7 @@ GRACEMONT = Uarch(
     idq_size=64,
     taken_per_cycle=1,
     mispredict_penalty=12,
+    memory_renaming=True,  # measured: the same probe at 4.96 cycles, the imul alone at 4.98
     macro_fusion=False,
     datapath_bits=128,
     pmu_device="cpu_atom",

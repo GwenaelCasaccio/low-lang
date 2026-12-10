@@ -79,6 +79,9 @@ class Uarch:
     fill_buffers: int = 16  # outstanding L1 misses
     coherence_latency: int = 100  # a line modified by another core: transfer between cores (approx.)
     forward_fail_penalty: int = 12  # a load partly covered by an older store waits for it to commit (approx.)
+    # memory renaming: a load that reads a whole older store at the same base + displacement (no
+    # index: [rsp - 8], [rdi + 16]) gets the stored register's value at rename, no load latency
+    memory_renaming: bool = False
     dtlb: TlbSpec | None = None
     # front-end
     l1i: CacheSpec | None = None  # instruction cache (backed by caches[1:])

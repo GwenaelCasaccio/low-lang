@@ -877,6 +877,15 @@ du simulateur le calcule.
   qu'une partie du load (écrire un octet, relire 8) ne transfère pas : le load attend
   l'écriture (≈+12 cycles, approximatif). Métriques `store_forwards_per_iter`,
   `forward_fails_per_iter`.
+- **renommage mémoire** (Golden Cove, Gracemont) : `mov [rsp - 8], rdx` puis
+  `mov rdx, [rsp - 8]` ne coûte aucune latence, le cœur passe le registre au renommage. Mesuré
+  (`bench --method tsc`) : avec un `imul` derrière, 2,8 à 3,0 cycles par tour sur Golden Cove,
+  comme l'`imul` seul (4,96 contre 4,98 sur Gracemont) ; le simulateur en comptait 9. La règle
+  modélisée suit les mesures : un `mov` d'un registre entier, relu à la même base +
+  déplacement, sans index. Un `add [rsp - 8], rax` répété attend le transfert (7,96 cycles
+  mesurés, 7 simulés), `[rdi + r8*8]` aussi (5,97 ; 6), et les vecteurs (`vmovups` d'un
+  `xmm` : 7,96 ; 8). Un spill entier écrit par `mov` et relu ne coûte donc presque rien sur ces
+  cœurs ; un spill vectoriel ou modifié en place, si. Paramètre `memory_renaming` du modèle.
 
 ### Structures
 

@@ -62,3 +62,39 @@ def test_histogram_example_contract() -> None:
     assert fn is not None
     r = analyze_loop(fn, fn.loops()[1], GOLDEN_COVE, program=program)
     assert all(e.ok for e in r.expects)
+
+
+RENAMING = """@data(n = 1000)
+fn {name}(p: rdi, n: rsi) {{
+    xor ecx, ecx
+    xor edx, edx
+    xor r8d, r8d
+    mov r9, 3
+    vxorps xmm1, xmm1, xmm1
+    vxorps xmm2, xmm2, xmm2
+    do {{
+{body}
+        add rcx, 1
+    }} while (rcx < n)
+    ret
+}}"""
+
+
+@pytest.mark.parametrize(
+    ("body", "cycles"),
+    [
+        # a mov of an integer register, read back at the same base + displacement: renamed
+        ("        mov [rsp - 8], rdx\n        mov rdx, [rsp - 8]\n        imul rdx, r9", 3.0),
+        ("        mov [rdi + 8], rdx\n        mov rdx, [rdi + 8]\n        imul rdx, r9", 3.0),
+        # computed in place, indexed, or a vector: forwarded (load latency + store data)
+        ("        add [rsp - 8], rcx\n        mov rdx, [rsp - 8]", 7.0),
+        ("        mov [rdi + r8*8], rdx\n        mov rdx, [rdi + r8*8]\n        add rdx, 1", 6.0),
+        ("        vmovups [rsp - 64], xmm1\n        vmovups xmm1, [rsp - 64]\n        vaddps xmm1, xmm1, xmm2", 8.0),
+    ],
+)
+def test_memory_renaming(body: str, cycles: float) -> None:
+    """Measured on Golden Cove (bench --method tsc): 2.8-3.0 (the imul alone: 3), 7.96 for add [rsp - 8]
+    repeated, 5.97 indexed, 7.96 for the xmm."""
+    f = compile_ok(RENAMING.format(name="f", body=body)).functions[0]
+    r = analyze_loop(f, f.loops()[0], GOLDEN_COVE, 200)
+    assert r.cycles_per_iter == pytest.approx(cycles, abs=0.1)

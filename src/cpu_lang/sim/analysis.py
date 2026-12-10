@@ -13,7 +13,7 @@ from cpu_lang.sim.code import Code, CodeError, loop_code
 from cpu_lang.sim.frontend import Source
 from cpu_lang.sim.interp import Execution, InterpError, execute
 from cpu_lang.sim.layout import Layout, LayoutError, code_layout
-from cpu_lang.sim.lower import LoweredInstr, Uop, UopKind, lower_body
+from cpu_lang.sim.lower import PLAIN_STORES, LoweredInstr, Uop, UopKind, lower_body
 from cpu_lang.sim.pipeline import Forwards, LoadLatency, SimResult, simulate
 from cpu_lang.syntax import Expect
 from cpu_lang.uarch.model import Uarch
@@ -92,6 +92,7 @@ def dependency_bound(
     last: dict[int, int] = {}  # iteration -> latest finish
     snaps: dict[int, dict[str, int]] = {}  # iteration -> when each register's value is ready
     stored: dict[tuple[int, int], tuple[int, Key]] = {}  # (iteration, body index) -> its store's data ready
+    renamed: dict[tuple[int, int], tuple[int, Key]] = {}  # the same, when the stored register is ready
     for it in range(iterations):
         for seq, idx in enumerate(paths[it % len(paths)] if paths else full):
             li = body[idx]
@@ -100,24 +101,24 @@ def dependency_bound(
                 start, src = 0, None
                 for r in u.reg_srcs:
                     at, key = ready.get(r, (0, None))
-                    if (
-                        r in u.late
-                        and key is not None
-                        and (not u.late_after or body[index.get(key, idx)].instrs[-1].mnemonic == u.late_after)
-                    ):
+                    if r in u.late and key is not None and u.reads_late(body[index.get(key, idx)].instrs[-1].mnemonic):
                         at = max(0, at - u.late[r])  # read late: the producer may finish later
                     if r in ready and at > start:
                         start, src = at, key
                 for j in u.uop_srcs:
                     if done[j][0] > start or (done[j][0] == start and src is None):
                         start, src = done[j]
+                latency = u.latency
                 if u.kind is UopKind.LOAD and forwards is not None and (hit := forwards(it, idx)) is not None:
                     data = stored.get((hit[0], hit[1]))
+                    if data is not None and hit[3]:  # memory renaming: the stored register, at once
+                        data, latency = renamed.get((hit[0], hit[1]), data), 0
                     if data is not None and data[0] > start:
                         start, src = data
-                done.append((start + u.latency, src))
+                done.append((start + latency, src))
                 if u.kind is UopKind.STORE_DATA:
                     stored[(it, idx)] = (start + u.latency, (it, seq))
+                    renamed[(it, idx)] = (start, src if src is not None else (it, seq))
                 for wr in u.writes:
                     ready[wr] = (start + u.latency, (it, seq))
             end, src = max(done, default=(0, None), key=lambda d: d[0])
@@ -412,17 +413,39 @@ def _ports_label(ua: Uarch, ports: frozenset[int]) -> str:
     return "+".join(ua.port_name(p) for p in sorted(ports))
 
 
-def _forwards(body: list[LoweredInstr], instrs: list[IrInstr], prof: memory.MemoryProfile) -> Forwards:
-    """The memory profile's store -> load pairs (instruction indices) in body indices."""
+def _slot(li: LoweredInstr) -> tuple[str | None, int, str | None] | None:
+    """The memory operand of an instruction when it names a fixed slot: a base register and a
+    displacement, no index ([rsp - 8], [rdi + 16]); None otherwise."""
+    mem = next((o for i in li.instrs for o in i.operands if isinstance(o, MemOp)), None)
+    if mem is None or mem.index is not None or mem.base is None:
+        return None
+    return mem.base, mem.disp, mem.symbol
+
+
+def _forwards(
+    body: list[LoweredInstr], instrs: list[IrInstr], prof: memory.MemoryProfile, *, renaming: bool = False
+) -> Forwards:
+    """The memory profile's store -> load pairs (instruction indices) in body indices. With
+    `renaming` (the core's memory renaming), a whole forward between two accesses written the
+    same way, base + displacement without index, is renamed: no load latency."""
     position = {id(instr): k for k, instr in enumerate(instrs)}
     first_instr = [position[id(li.instrs[0])] for li in body]
     to_body = {position[id(i)]: k for k, li in enumerate(body) for i in li.instrs}
+    slots = [_slot(li) for li in body] if renaming else []
 
-    def forwards(it: int, idx: int) -> tuple[int, int, bool] | None:
+    def forwards(it: int, idx: int) -> tuple[int, int, bool, bool] | None:
         hit = prof.forward_of(it, first_instr[idx])
         if hit is None or hit[0] < 0 or hit[1] not in to_body:
             return None
-        return hit[0], to_body[hit[1]], hit[2]
+        store = to_body[hit[1]]
+        renamed = (
+            renaming
+            and hit[2]
+            and slots[idx] is not None
+            and slots[idx] == slots[store]
+            and body[store].instrs[-1].mnemonic in PLAIN_STORES  # a register as it is (not add [m], r)
+        )
+        return hit[0], store, hit[2], renamed
 
     return forwards
 
@@ -586,7 +609,7 @@ def analyze_loop(
     rename = frontend_bound(body, ua, weights)
     fb = max(rename, delivery)
     growth: dict[str, float] = {}
-    fw = _forwards(body, instrs, prof) if prof is not None and prof.forwards else None
+    fw = _forwards(body, instrs, prof, renaming=ua.memory_renaming) if prof is not None and prof.forwards else None
     db, chain = dependency_bound(body, paths=paths, growth=growth, forwards=fw)
     unfused = pb * len(pset)  # uops that can only go to pset
     fused = sum(max(1, li.fused_uops) * weights[i] for i, li in enumerate(body))
