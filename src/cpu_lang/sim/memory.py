@@ -28,6 +28,7 @@ class MemoryProfile:
     window: dict[tuple[int, int], int] = field(default_factory=dict)  # (iteration, idx) -> level, for the pipeline
     window_start: int = 0
     traffic: list[float] = field(default_factory=list)  # bytes / iteration filled into each cache level
+    writeback: list[float] = field(default_factory=list)  # bytes / iteration each level writes to the one below
     stores_per_iter: float = 0.0
     # 4K aliasing: (load idx, store idx) -> loads whose bits 11..0 match a store still in flight
     # (within one ROB of instructions) at another address; the load waits for the full check.
@@ -170,11 +171,12 @@ def profile(
     warm = warm and not truncated and estimate <= 2 * last_level
     if warm:
         access = hierarchy.access
-        for _, _, address, size, _ in stream():
-            access(address, size)
+        for _, _, address, size, store in stream():
+            access(address, size, store)
             if tlb is not None:
                 tlb.translate(address)
         hierarchy.fills = [0] * len(ua.caches)
+        hierarchy.writebacks = [0] * len(ua.caches)
         if tlb is not None:
             tlb.misses = tlb.walks = 0
 
@@ -201,7 +203,7 @@ def profile(
     forwards: dict[tuple[int, int], tuple[int, int, bool]] = {}
     for seq, (it, idx, address, size, store) in enumerate(stream()):
         last_it = it
-        level = access(address, size)
+        level = access(address, size, store)
         coherence_wait = False
         page_set.add(address // page)
         extra = tlb.translate(address) if tlb is not None else 0
@@ -267,6 +269,7 @@ def profile(
         prof.dtlb_misses, prof.page_walks = tlb.misses, tlb.walks
     n = max(1, prof.iterations)
     prof.traffic = [f * LINE / n for f in hierarchy.fills]
+    prof.writeback = [w * LINE / n for w in hierarchy.writebacks]
     prof.stores_per_iter = stores / n
     return prof
 
@@ -324,11 +327,15 @@ def bandwidth_bound(ua: Uarch, prof: MemoryProfile) -> tuple[float, str]:
     """Cycles per iteration needed to move the bytes filled into each cache from the level below."""
     best, label = 0.0, ""
     for k, spec in enumerate(ua.caches):
-        cycles = prof.traffic[k] / spec.fill_bytes_per_cycle
+        back = prof.writeback[k] if k < len(prof.writeback) else 0.0
+        cycles = (prof.traffic[k] + back) / spec.fill_bytes_per_cycle
         if cycles > best:
             source = prof.level_names[k + 1]
             best = cycles
-            label = f"{prof.traffic[k]:.0f} o/itér. {source}→{spec.name} à {spec.fill_bytes_per_cycle:g} o/cycle"
+            label = f"{prof.traffic[k]:.0f} o/itér. {source}→{spec.name}"
+            if back:
+                label += f" + {back:.0f} o {spec.name}→{source} (lignes modifiées)"
+            label += f" à {spec.fill_bytes_per_cycle:g} o/cycle"
     # No cost for stores to a line another core holds: they wait in the store buffer, and
     # Golden Cove writes consecutive stores to one line together once it is back. Measured on
     # an i7-1260P (4 P-cores, counters 8 bytes apart): x1.0 to x1.4 for stores, x1.27 for +=.

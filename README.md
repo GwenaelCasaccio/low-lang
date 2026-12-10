@@ -567,7 +567,13 @@ par élément quel que soit U (ports).
    - chaque load reçoit dans le pipeline la latence du niveau qui l'a servi, avec 16 miss L1 en
      vol au maximum (fill buffers) ;
    - une **borne de bande passante** par niveau (octets par itération / octets par cycle). Le
-     pipeline ne modélise pas le débit, donc le résultat annoncé est le maximum des deux ;
+     pipeline ne modélise pas le débit, donc le résultat annoncé est le maximum des deux. Une
+     ligne modifiée qui quitte un niveau est réécrite dans le suivant, sur le même lien : une
+     copie dans le L2 déplace 128 o lus et 64 o réécrits par 64 o copiés (« 128 o/itér.
+     L2→L1 + 64 o L1→L2 (lignes modifiées) »). Golden Cove : 38 o/cycle du L2 vers le L1 et
+     non le pic de 64, mesuré (`bench --method tsc`, données dans le L2) : une somme de
+     produits lit 256 o en 6,6 à 7,5 cycles, une copie en 4,5 à 5,1 ; `add_f64` (`std.vec`,
+     96 Kio) 6,74 simulés, 7,9 mesurés (2,0 et 3,0 auparavant) ;
    - l'**aliasing 4K** : un load n'est d'abord comparé aux stores plus anciens que sur les bits
      11..0 de l'adresse ; s'ils coïncident avec un store encore en vol (dans la fenêtre du ROB,
      comptée en accès mémoire : 512 instructions à la proportion d'accès de la boucle, ce qui
@@ -2081,6 +2087,7 @@ src/cpu_lang/
 - [x] `@expect` étendu : `bottleneck == ports|frontend|dependances|memoire|branchements`,
   `cycles_per_element` (boucles générées), `spills_per_iter`, `footprint_kib`
 - [x] Aliasing 4K détecté sur les adresses de `@data` (`x.offset`, `aliasing_4k_per_iter`)
+- [x] Bande passante : lignes modifiées réécrites au niveau inférieur, L2→L1 de Golden Cove mesuré
 - [x] Pénalité d'aliasing 4K : mesurée (Golden Cove, N2 dans la CI), invisible, donc pas ajoutée
 - [x] Lignes coupées (uop de load en plus), `align N` sur les pointeurs, banc placé comme la simulation
 - [x] Contrats par type de cœur (`@expect(gracemont: ...)`), `sim --uarch all`

@@ -25,6 +25,7 @@ class _Cache:
         self.spec = spec
         self.n_sets = max(1, spec.size // (LINE * spec.ways))
         self.sets: list[dict[int, None]] = [{} for _ in range(self.n_sets)]
+        self.dirty: set[int] = set()  # lines written since they came in: evicted, they go down
 
     def lookup(self, line: int) -> bool:
         s = self.sets[line % self.n_sets]
@@ -118,12 +119,35 @@ class Hierarchy:
     prefetch: bool = True
     l2_distance: int = 8
     fills: list[int] = field(default_factory=list)  # lines filled into each level (demand + prefetch)
+    # modified lines evicted from each level and written to the one below: on the same link as
+    # the fills of that level (a copy writes back one line for each one it reads)
+    writebacks: list[int] = field(default_factory=list)
     _caches: list[_Cache] = field(default_factory=list)
     _streams: dict[int, _Stream] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         self._caches = [_Cache(s) for s in self.specs]
         self.fills = [0] * len(self.specs)
+        self.writebacks = [0] * len(self.specs)
+
+    def _evict(self, k: int, s: dict[int, None]) -> None:
+        """Make room in a set of level k: its least recently used line leaves; modified, it is
+        written to level k + 1 (dirty there too: it goes on down when evicted again)."""
+        c = self._caches[k]
+        victim = next(iter(s))
+        del s[victim]
+        if victim not in c.dirty:
+            return
+        c.dirty.discard(victim)
+        self.writebacks[k] += 1
+        if k + 1 < len(self._caches):
+            below = self._caches[k + 1]
+            t = below.sets[victim % below.n_sets]
+            if victim not in t:
+                if len(t) >= below.spec.ways:
+                    self._evict(k + 1, t)
+                t[victim] = None
+            below.dirty.add(victim)
 
     @property
     def memory_level(self) -> int:
@@ -145,20 +169,25 @@ class Hierarchy:
             c = caches[k]
             s = c.sets[line % c.n_sets]
             if len(s) >= c.spec.ways:
-                del s[next(iter(s))]
+                self._evict(k, s)
             s[line] = None
             self.fills[k] += 1
         return found
 
-    def access(self, address: int, size: int = 1) -> int:
-        """Demand access; returns the level that served it (0 = L1, len(specs) = memory)."""
+    def access(self, address: int, size: int = 1, store: bool = False) -> int:
+        """Demand access; returns the level that served it (0 = L1, len(specs) = memory). A
+        store brings the line in like a load (read for ownership) and marks it modified."""
         first, last = address // LINE, (address + max(size, 1) - 1) // LINE
         if first == last and self._caches[0].lookup(first):  # fast path: L1 hit
+            if store:
+                self._caches[0].dirty.add(first)
             return 0
         level = 0
         for line in range(first, last + 1):
             found = self._fetch(line, 0)
             level = max(level, found)
+            if store:
+                self._caches[0].dirty.add(line)
             if self.prefetch and found > 0:
                 self._prefetch(line)
         return level

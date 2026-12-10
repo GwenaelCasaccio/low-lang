@@ -38,7 +38,7 @@ def test_inner_loop_is_flattened(examples: Path) -> None:
 def test_outer_loop_is_simulated(examples: Path) -> None:
     f = _matvec(examples)
     r = _report(f, f.loops()[0])
-    assert r.cycles_per_iter == pytest.approx(85.33, abs=0.5)  # 256 loads per row, 3 load ports
+    assert r.cycles_per_iter == pytest.approx(108.1, abs=0.5)  # a row of 4 KiB from the L2 at 38 B/cycle
     assert r.memory is not None and r.memory.iterations == 64
     assert r.memory.aliasing_per_iter > 1.5  # rows of exactly 4 KiB (the store of y[r] is 4 bytes)
 

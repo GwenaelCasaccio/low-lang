@@ -12,7 +12,7 @@
 fn add_f32(a: ptr<f32>, b: ptr<f32>, c: ptr<f32>, n: u64) {
     comptime U = 2
     @expect(golden_cove: cycles_per_element <= 0.105)
-    @expect(gracemont: cycles_per_element <= 0.375)
+    @expect(gracemont: cycles_per_element <= 0.5)  // 48 Kio > son L1 de 32 : L2, lignes réécrites
     @expect(vector_bits == 256)  // ymm : 8 f32 ou 4 f64 par instruction
     for i in 0..n, unroll = U {
         c[i] = a[i] + b[i]
@@ -23,7 +23,7 @@ fn add_f32(a: ptr<f32>, b: ptr<f32>, c: ptr<f32>, n: u64) {
 fn mul_f32(a: ptr<f32>, b: ptr<f32>, c: ptr<f32>, n: u64) {
     comptime U = 2
     @expect(golden_cove: cycles_per_element <= 0.105)
-    @expect(gracemont: cycles_per_element <= 0.375)
+    @expect(gracemont: cycles_per_element <= 0.5)  // 48 Kio > son L1 de 32 : L2, lignes réécrites
     @expect(vector_bits == 256)  // ymm : 8 f32 ou 4 f64 par instruction
     for i in 0..n, unroll = U {
         c[i] = a[i] * b[i]
@@ -35,7 +35,7 @@ fn mul_f32(a: ptr<f32>, b: ptr<f32>, c: ptr<f32>, n: u64) {
 fn fma_f32(a: ptr<f32>, b: ptr<f32>, c: ptr<f32>, n: u64) {
     comptime U = 2
     @expect(golden_cove: cycles_per_element <= 0.125)
-    @expect(gracemont: cycles_per_element <= 0.375)
+    @expect(gracemont: cycles_per_element <= 0.5)  // 48 Kio > son L1 de 32 : L2, lignes réécrites
     @expect(vector_bits == 256)  // ymm : 8 f32 ou 4 f64 par instruction
     for i in 0..n, unroll = U {
         c[i] += a[i] * b[i]
@@ -53,12 +53,13 @@ fn copy_f32(d: ptr<f32>, s: ptr<f32>, n: u64) {
     }
 }
 
-// 3 tableaux de 4096 f64 = 96 Kio : plus que le L1 (48 Kio), le L2 fixe le rythme
+// 3 tableaux de 4096 f64 = 96 Kio : plus que le L1 (48 Kio), le L2 fixe le rythme : par tour
+// de 8 éléments, 192 o lus du L2 et 64 o de lignes modifiées réécrites, à ~38 o/cycle
 @data(n = 4096)
 fn add_f64(a: ptr<f64>, b: ptr<f64>, c: ptr<f64>, n: u64) {
     comptime U = 2
-    @expect(golden_cove: cycles_per_element <= 0.375)
-    @expect(gracemont: cycles_per_element <= 0.75)
+    @expect(golden_cove: cycles_per_element <= 0.875)  // mesuré : 0.98 à 1.0 (bench --method tsc)
+    @expect(gracemont: cycles_per_element <= 1.0)
     @expect(vector_bits == 256)  // ymm : 8 f32 ou 4 f64 par instruction
     for i in 0..n, unroll = U {
         c[i] = a[i] + b[i]

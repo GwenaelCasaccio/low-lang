@@ -45,9 +45,11 @@ GOLDEN_COVE = Uarch(
     uops_data="adl-p.json",
     # i7-1260P. Latencies and bandwidths are approximations (Chips and Cheese, Intel):
     # the L3 is shared with the other cores, DRAM is LPDDR5/DDR4 depending on the laptop.
-    # fill bandwidth: L2->L1 64 B/cycle, L3->L2 ~20 B/cycle per core, DRAM->L3 ~7 B/cycle per core
+    # fill bandwidth: L2->L1 64 B/cycle at peak, 38 sustained (measured, bench --method tsc, data
+    # in the L2: a sum of products reads 256 B in 6.6-7.5 cycles, a copy fills 128 B and writes
+    # back 64 B in 4.5-5.1); L3->L2 ~20 B/cycle per core, DRAM->L3 ~7 B/cycle per core
     caches=(
-        CacheSpec("L1", 48 * 1024, 12, 5, 64.0),
+        CacheSpec("L1", 48 * 1024, 12, 5, 38.0),
         CacheSpec("L2", 1280 * 1024, 10, 15, 20.0),
         CacheSpec("L3", 18 * 1024 * 1024, 12, 60, 7.0),
     ),
