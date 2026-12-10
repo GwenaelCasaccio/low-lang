@@ -118,6 +118,20 @@ nomme `memoire`, et `cpu-lang bench` passe au programme deux pointeurs dans le m
 de `dst` : un `@data` qui fait se chevaucher les deux zones est une erreur (comme
 `align N` contre `a.offset`).
 
+**Ce que fait le renommage.** Un même registre physique porte plusieurs noms (`al`, `ax`,
+`eax`, `rax` ; `s0`, `d0`, `q0`, `v0`) : une écriture partielle garde le reste, donc le lit.
+Trois métriques le montrent :
+
+```
+@expect(merges_per_iter == 0)       // mov cl, [..] fusionne avec rcx (movzx ecx : non)
+@expect(false_deps_per_iter == 0)   // vcvtsi2ss xmm1, xmm1, rcx attend l'ancien xmm1 (sauf vxorps avant)
+@expect(eliminated_per_iter >= 1)   // uops faits au renommage : idiomes zéro, mov, add rax, 1
+```
+
+Une conversion sans `vxorps` devant fait une chaîne d'un tour au suivant : 9 cycles par tour
+au lieu de 2 dans le test de `tests/test_annotations.py`, et le rapport le dit. Sur aarch64,
+écrire `w9` ou `s16` efface le reste du registre : ni fusion ni fausse dépendance.
+
 ## Le langage (v0)
 
 | Élément | Syntaxe |

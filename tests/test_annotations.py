@@ -185,3 +185,47 @@ def test_noalias_holds_when_the_zones_are_apart() -> None:
     source = ALIAS.replace("b: ptr<u64>,", "b: ptr<u64> noalias,").replace("b.offset = 8", "b.offset = 16384")
     _, diags = sema.analyze(parser.parse(source), target=X86_64)
     assert not [d for d in diags if d.level.name == "ERROR"], diags
+
+
+RENAMING = """\
+target x86_64
+@data(n = 4096, a = uniform(0, 255))
+fn bytes(a: rdi, n: rsi) {
+    xor edx, edx
+    vxorps xmm0, xmm0, xmm0
+    @expect(merges_per_iter == 1)
+    @expect(false_deps_per_iter == 1)
+    do {
+        mov cl, byte [a + rdx]
+        vcvtsi2ss xmm1, xmm1, rcx
+        vaddss xmm0, xmm0, xmm1
+        add rdx, 1
+    } while (rdx < n)
+}
+"""
+
+
+def test_partial_writes_and_false_dependencies() -> None:
+    """mov cl merges into rcx (it reads it); vcvtsi2ss xmm1, xmm1 keeps xmm1's upper lanes, so it
+    waits for the previous one: a chain of conversions. A vxorps xmm1 first, and movzx, cut both."""
+    report = _report(RENAMING, X86_64)
+    assert all(r.ok for r in report.expects), [(str(r.expect), r.actual) for r in report.expects]
+    assert report.bottleneck.kind == "dépendances"
+    assert "fausse(s) dépendance(s)" in report.hints[1] and "écriture(s) partielle(s)" in report.hints[0]
+    fixed = RENAMING.replace("mov cl, byte [a + rdx]", "movzx ecx, byte [a + rdx]\n        vxorps xmm1, xmm1, xmm1")
+    fixed = fixed.replace("merges_per_iter == 1", "merges_per_iter == 0").replace(
+        "deps_per_iter == 1", "deps_per_iter == 0"
+    )
+    report = _report(fixed, X86_64)
+    assert all(r.ok for r in report.expects) and report.cycles_per_iter < 5
+
+
+@pytest.mark.parametrize(("target", "eliminated"), [(X86_64, 2.0), (AARCH64, 0.0)], ids=["x86_64", "aarch64"])
+def test_eliminated_at_rename(target: Target, eliminated: float) -> None:
+    """vxorps (zero idiom) and add rax, 1 are done at rename on Golden Cove; the N2 model has no such uop."""
+    source = (
+        "@data(n = 4096, a = uniform(0, 255))\nfn avg(a: ptr<u64>, n: u64) -> f32 {\n    var s: f32 = 0\n"
+        "    var i: u64 = 0\n    @expect(eliminated_per_iter >= 0)\n    while (i < n) {\n"
+        "        s = s + f32(a[i])\n        i += 1\n    }\n    return s\n}\n"
+    )
+    assert _report(source, target).expects[0].actual == eliminated

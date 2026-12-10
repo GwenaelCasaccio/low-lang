@@ -144,6 +144,37 @@ def dependency_bound(
     return bound, sorted(chain)
 
 
+# scalar instructions whose first source gives only the upper lanes of the result: a register
+# the program does not need, but must wait for (unless a zero idiom wrote it just before)
+MERGE_ONLY_SRC1 = frozenset({"vcvtsi2ss", "vcvtsi2sd", "vcvtss2sd", "vcvtsd2ss", "vsqrtss", "vsqrtsd"})
+
+
+def rename_traits(body: list[LoweredInstr], weights: list[float]) -> dict[str, float]:
+    """What renaming does to the loop, per iteration: merges (a write to al / ax keeps the rest
+    of rax, so it reads it), false dependencies (an upper-lanes-only source not zeroed in the
+    iteration), uops eliminated at rename (zero idioms, move elimination, immediate adds)."""
+    merges = false = eliminated = 0.0
+    zeroed: set[str] = set()  # written by a zero idiom in this iteration, not since
+    for k, li in enumerate(body):
+        w = weights[k] if k < len(weights) else 1.0
+        eliminated += w * sum(1 for u in li.uops if u.kind is UopKind.ELIMINATED)
+        idiom = any("zero idiom" in n for n in li.notes)
+        for instr in li.instrs:
+            ops = instr.operands
+            regs = [o for o in ops if isinstance(o, RegOp)]
+            if instr.mnemonic in MERGE_ONLY_SRC1 and len(ops) == 3 and isinstance(ops[1], RegOp):
+                src1 = ops[1].info.canonical
+                real = ops[2].info.canonical if isinstance(ops[2], RegOp) else None
+                if src1 not in zeroed and src1 != real:
+                    false += w
+            sem = isa.semantics(instr.mnemonic)
+            if regs and isinstance(ops[0], RegOp) and sem.dest_written:
+                if ops[0].info.merges:
+                    merges += w
+                (zeroed.add if idiom else zeroed.discard)(ops[0].info.canonical)
+    return {"merges_per_iter": merges, "false_deps_per_iter": false, "eliminated_per_iter": eliminated}
+
+
 def variable_key(fn: IrFunction, name: str) -> str | None:
     """Where a variable lives, as the simulator names it: its canonical register (rbx, v31), or
     its frame slot (mem:x29+24); None if it is neither."""
@@ -597,6 +628,7 @@ def analyze_loop(
         metrics["forward_fails_per_iter"] = prof.forward_fails_per_iter
     if stats:
         metrics["mispredicts_per_iter"] = report.mispredicts_per_iter
+    metrics.update(rename_traits(body, weights))
     metrics["branches_per_iter"] = sum(
         weights[k] for k, li in enumerate(body) if any(i.mnemonic in isa.BRANCHES for i in li.instrs)
     )
@@ -648,6 +680,20 @@ def analyze_loop(
     report.vector = vector_shape(loop)
     report.vec_used = sum(1 for c in regs.values() if c is RegClass.VEC)
     report.hints = _hints(report, pb, pset, fb, db)
+    if metrics.get("false_deps_per_iter", 0) > 0:
+        report.hints.insert(
+            0,
+            f"{metrics['false_deps_per_iter']:g} fausse(s) dépendance(s) par tour : vcvtsi2ss / vsqrtss... gardent "
+            "les voies hautes de leur 1re source, donc l'attendent ; un vxorps de ce registre juste avant "
+            "(idiome zéro, éliminé au renommage) coupe la chaîne.",
+        )
+    if metrics.get("merges_per_iter", 0) > 0:
+        report.hints.insert(
+            0,
+            f"{metrics['merges_per_iter']:g} écriture(s) partielle(s) par tour (al, ax...) : le reste du registre "
+            "est gardé, l'instruction attend donc son ancienne valeur ; movzx (ou une écriture 32 bits, qui "
+            "efface le haut) n'en dépend pas.",
+        )
     if report.other_cores:
         cores = sorted({e.uarch for e in report.other_cores})
         report.hints.append(
