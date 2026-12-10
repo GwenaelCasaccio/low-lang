@@ -98,6 +98,12 @@ class A64Machine(_Machine):
         if op.info.canonical != ZERO_REGISTER:
             super().write(op, value)
 
+    def taken(self, instr: IrInstr) -> bool | None:
+        if instr.mnemonic in {"cbz", "cbnz"}:
+            v = self.value(instr.operands[1])
+            return None if v is None else (v == 0) == (instr.mnemonic == "cbz")
+        return self.cond(instr.mnemonic)
+
     def cond(self, mnemonic: str) -> bool | None:
         cc = mnemonic.removeprefix("b.")
         if self.flags is None:
@@ -133,7 +139,7 @@ class A64Machine(_Machine):
     # --- execution ----------------------------------------------------------
     def execute(self, instr: IrInstr) -> None:
         m, ops = instr.mnemonic, instr.operands
-        if m in {"b", "bl", "blr", "br", "ret"} or m.startswith("b."):
+        if m in {"b", "bl", "blr", "br", "ret", "cbz", "cbnz"} or m.startswith("b."):
             return
         if m.startswith(("ldr", "ldp")):
             self._load(instr)

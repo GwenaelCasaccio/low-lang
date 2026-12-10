@@ -127,6 +127,8 @@ NEOVERSE_N2 = Uarch(
         "b": Cost(BRANCH, 1),
         **{f"b.{c}": Cost(BRANCH, 1) for c in ("eq", "ne", "lo", "hs", "ls", "hi", "lt", "ge", "le", "gt", "mi", "pl")},
         "br": Cost(BRANCH, 1),
+        "cbz": Cost(BRANCH, 1),
+        "cbnz": Cost(BRANCH, 1),
         "ret": Cost(BRANCH, 1),
         "bl": Cost((*BRANCH, *INT), 1, "branchement + écriture de x30"),
         "blr": Cost((*BRANCH, *INT), 1, "branchement + écriture de x30"),

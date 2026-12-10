@@ -260,7 +260,8 @@ STACK = frozenset({"push", "pop", "call", "ret"})  # implicit rsp-relative memor
 # aarch64: b.cc reads the flags (NZCV) of the last cmp / tst / fcmp
 A64_CONDITIONS = ("eq", "ne", "lo", "hs", "ls", "hi", "lt", "ge", "le", "gt", "mi", "pl")
 JCC_A64 = frozenset(f"b.{c}" for c in A64_CONDITIONS)
-BRANCHES = JCC | JCC_A64  # conditional jumps, either instruction set
+CBZ_A64 = frozenset({"cbz", "cbnz"})  # cbz x9, label: jumps when x9 == 0 (no flags); the label is operand 0
+BRANCHES = JCC | JCC_A64 | CBZ_A64  # conditional jumps, either instruction set
 JUMPS = frozenset({"jmp", "b"})  # unconditional, to a label
 CALLS = frozenset({"call", "bl", "blr"})
 CONTROL = BRANCHES | JUMPS | CALLS | {"ret", "br"}  # br: aarch64's jump through a register (a match)

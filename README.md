@@ -1391,9 +1391,9 @@ montre ce qui diffère :
     vmovups xmm1, [rdi + rax*4]               x86 : l'index multiplié par 4 dans l'adresse,
     vfmadd231ps xmm0, xmm1, [rsi + rax*4]     un opérande en mémoire : 5 instructions par tour
     add x9, x19, x22, lsl #2                  aarch64 : un ldr q multiplie son index par 16
-    ldr q16, [x9]                             ou pas du tout : un add par chargement,
-    add x9, x20, x22, lsl #2                  et rien en mémoire dans le calcul
-    ldr q17, [x9]
+    ldr q16, [x9]                             ou pas du tout : un add par tableau (gardé
+    add x10, x20, x22, lsl #2                 pour a[i + 4] : [x9, #16]), et rien en
+    ldr q17, [x10]                            mémoire dans le calcul
     fmla v31.4s, v16.4s, v17.4s               8 instructions par tour
     faddp v0.4s, v31.4s, v31.4s / faddp s0, v0.2s   hsum : par paires, 4 -> 2 -> 1
 ```
@@ -1451,8 +1451,11 @@ change est dit par la cible :
   après les facteurs (le guide d'optimisation d'Arm) : une chaîne de `fmla` sur le même
   accumulateur en fait une tous les 2 cycles. Le modèle de LLVM l'ignore (llvm-mca : 4) ;
   le N2 de la CI mesure 2,07 sur `dot` (`vec128.cl`), le simulateur 2,00. `dot4` (quatre
-  accumulateurs) fait quatre fois le travail en 4,6 cycles, limité par le front-end
-  (5 instructions par cycle) ;
+  accumulateurs) fait quatre fois le travail en 3,4 cycles, limité par le front-end
+  (5 instructions par cycle) : `base + i * 4`, qu'un `ldr q` ne sait pas calculer, est
+  gardé dans un registre tant que ni `i` ni la base ne changent, et `a[i + 4]` devient
+  `ldr q17, [x9, #16]` (2 `add` par tour au lieu de 8). Un test `x == 0` / `x != 0` devient
+  `cbz` / `cbnz` (ni `cmp` ni drapeaux) ;
 - le code a une taille fixe (4 octets par instruction) : pas besoin d'assembleur pour placer
   les lignes de code, l'uop cache du N2 (1,5 K macro-ops) en livre 8 par cycle, le
   renommage 5.

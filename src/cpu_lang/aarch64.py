@@ -159,6 +159,9 @@ class _Fn:
     addressed: set[str] = field(default_factory=set)  # &x: lives in its slot in the frame
     # @threaded: the loop's final match -> (its test, latch, statements before the match, exit)
     threads: dict[int, tuple[s.CondExpr, tuple[s.Stmt, ...], tuple[s.Stmt, ...], str]] = field(default_factory=dict)
+    # base + index * size kept in a register (a q access cannot scale by 4): (base, index, size) ->
+    # register, reused by a[i + 4]... until base or index is written, a label, a call
+    addresses: dict[tuple[str, str, int], str] = field(default_factory=dict)
 
     # --- output ---------------------------------------------------------------------------
     def emit(self, mnemonic: str, *ops: RegOp | ImmOp | MemOp | LabelOp) -> None:
@@ -173,7 +176,13 @@ class _Fn:
         return f".L{self.f.name}_{what}{self.count}"
 
     def place(self, name: str) -> None:
+        self.forget_addresses()
         self.out.append(IrLabel(name))
+
+    def forget_addresses(self, names: set[str] | None = None) -> None:
+        """Drop the kept addresses (of `names` as base or index; all by default)."""
+        for key in [k for k in self.addresses if names is None or k[0] in names or k[1] in names]:
+            self.free.insert(0, self.addresses.pop(key))
 
     # --- registers ------------------------------------------------------------------------
     def temp(self, t: Type | None = None) -> str:
@@ -716,9 +725,16 @@ class _Fn:
         match index:  # a[i + 4] (ldr q): the constant goes to the displacement, [x9, #16]
             case s.BinOp("+", rest, s.Imm(n)) if 0 <= (d := n * size + offset) < 4096 * access and d % access == 0:
                 index, offset = rest, d
+        key = (idx.base, index.ident, size) if isinstance(index, s.Name) and idx.base in self.types else None
+        if key is not None and key in self.addresses:  # a[i + 4] after a[i]: the same base + i * 4
+            return MemOp(self.addresses[key], None, disp=offset), held
         i = self.value(index, U64)
         held.append(i)
         addr = self.temp()
+        if key is not None and size & (size - 1) == 0 and not i.temp and len(self.free) > 3:  # kept for later
+            self.emit("add", RegOp(addr), RegOp(base.reg), RegOp(i.reg), LabelOp(f"lsl #{size.bit_length() - 1}"))
+            self.addresses[key] = addr
+            return MemOp(addr, None, disp=offset), held
         if size & (size - 1) == 0:
             self.emit("add", RegOp(addr), RegOp(base.reg), RegOp(i.reg), LabelOp(f"lsl #{size.bit_length() - 1}"))
         else:
@@ -840,6 +856,7 @@ class _Fn:
     def call(self, c: s.FnCall) -> Type | None:
         """Arguments in x0-x7 and v0-v7, counted apart (AAPCS64), each computed straight into
         its register: nothing else lives there meanwhile. Returns the type of the result."""
+        self.forget_addresses()
         sig = self.signature(c)
         if any(_is_vec(t) for t in self.types.values()):
             msg = ("aarch64 : un appel dans une fonction qui a des vecteurs : ils sont dans v16-v31, "
@@ -898,6 +915,11 @@ class _Fn:
             self.release(b)
         return (_CC_SIGNED if signed else _CC)[op]
 
+    def zero_test(self, e: s.Expr) -> bool:
+        """`x == 0` as cbz / cbnz: an integer (kept extended to 64 bits in its register)."""
+        t = self.type_of(e) or U64
+        return not _is_float(t) and not _is_vec(t) and not isinstance(e, s.Imm)
+
     def jump(self, c: s.CondExpr, target: str, when: bool, profile: s.BranchProfile | None = None,
              branch: bool = False) -> None:  # fmt: skip
         """Jumps to `target` when c is `when`; && and || stop as soon as the result is known.
@@ -914,6 +936,14 @@ class _Fn:
                 else:
                     self.jump(lhs, target, when, profile, branch)
                     self.jump(rhs, target, when, profile, branch)
+            case s.Cond(lhs, "==" | "!=" as op, s.Imm(0), line) if self.zero_test(lhs):
+                self.line, self.origin = line, str(c)
+                a = self.value(lhs, self.type_of(lhs) or U64)
+                self.release(a)
+                mnemonic = "cbz" if (op == "==") == when else "cbnz"  # no cmp, no flags
+                info = BranchInfo(profile, when) if branch else None
+                self.out.append(IrInstr(mnemonic, (LabelOp(target), RegOp(a.reg)), self.line,
+                                        f"{mnemonic} {a.reg}, {target}", info, origin=self.origin))  # fmt: skip
             case s.Cond(line=line):
                 self.line, self.origin = line, str(c)
                 cc = self.compare(c)
@@ -929,6 +959,13 @@ class _Fn:
 
     def statement(self, st: s.Stmt) -> None:
         self.line = getattr(st, "line", self.line)
+        match st:  # kept addresses survive only straight-line assignments of other variables
+            case s.Assign(s.Name(n)):
+                self.forget_addresses({n})
+            case s.Assign(s.Index()):
+                pass
+            case _:
+                self.forget_addresses()
         self.origin = str(st) if not isinstance(st, (s.If, s.While, s.Loop, s.For)) else ""
         match st:
             case s.VarDecl(name, kind, line, pin, init):
@@ -1100,7 +1137,7 @@ class _Fn:
         start = len(self.out)
         self.jump(cond, exit_, when=False)
         tests = [k for k in range(start, len(self.out)) if isinstance(self.out[k], IrInstr)
-                 and self.out[k].mnemonic in isa.JCC_A64]  # type: ignore[union-attr]  # fmt: skip
+                 and self.out[k].mnemonic in isa.BRANCHES]  # type: ignore[union-attr]  # fmt: skip
         if tests:
             last = self.out[tests[-1]]
             assert isinstance(last, IrInstr)

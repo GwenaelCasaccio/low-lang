@@ -263,6 +263,10 @@ class _Machine:
             raise InterpError(f"ligne {instr.line}: entrée {k} hors de la table du match")
         return instr.table.target(k)
 
+    def taken(self, instr: IrInstr) -> bool | None:
+        """Whether a conditional jump jumps (by the flags; aarch64's cbz by its register)."""
+        return self.cond(instr.mnemonic)
+
     def cond(self, mnemonic: str) -> bool | None:
         """Condition of a jcc/setcc/cmovcc; None if the flags depend on an unknown value."""
         if self.flags is None:
@@ -718,7 +722,7 @@ def _start(fn: IrFunction, loop: IrLoop, data: dict[str, int], program: Program 
         if m in isa.BRANCHES or m in isa.JUMPS:
             label = instr.operands[0]
             assert isinstance(label, LabelOp)
-            taken = True if m in isa.JUMPS else machine.cond(m)
+            taken = True if m in isa.JUMPS else machine.taken(instr)
             if taken is None:
                 raise InterpError(f"avant la boucle: condition inconnue pour « {instr.source} »")
             if taken and label.label not in labels:
@@ -914,7 +918,7 @@ def _outcome(machine: _Machine, instr: IrInstr, idx: int, draw: _ProfileDraw, al
         return cond if info.jumps_when_true else not cond
     if always_taken:
         return True
-    taken = machine.cond(instr.mnemonic)
+    taken = machine.taken(instr)
     if taken is None:
         raise InterpError(
             f"ligne {instr.line}: l'issue du branchement dépend d'une valeur mémoire inconnue. "

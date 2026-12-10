@@ -24,7 +24,7 @@ from cpu_lang.uarch.model import Cost, Uarch
 _COMPARES = frozenset({"cmp", "tst", "fcmp"})  # write only the flags
 _READS_FLAGS = frozenset({"cset", "csel"}) | isa.JCC_A64
 _READS_DEST = frozenset({"movk", "fmla"})  # movk inserts 16 bits; fmla adds to its destination
-_NO_DEST = _COMPARES | isa.JCC_A64 | {"b", "br", "ret", "bl", "blr"}
+_NO_DEST = _COMPARES | isa.JCC_A64 | isa.CBZ_A64 | {"b", "br", "ret", "bl", "blr"}
 _LINK = "x30"
 # Arm's N2 Software Optimization Guide: "FP multiply-accumulate: latency 4 (2)", the accumulator
 # forwarded late from one fmla to the next. LLVM's model leaves it out (llvm-mca: 4 cycles per
