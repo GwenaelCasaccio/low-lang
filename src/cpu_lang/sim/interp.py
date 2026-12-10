@@ -56,6 +56,10 @@ class InterpError(Exception):
     pass
 
 
+class NotEnteredError(InterpError):
+    """The function returns without reaching the loop (its data skip it: 0 iterations)."""
+
+
 @dataclass(frozen=True)
 class Access:
     iteration: int
@@ -718,11 +722,11 @@ def _start(fn: IrFunction, loop: IrLoop, data: dict[str, int], program: Program 
             if taken is None:
                 raise InterpError(f"avant la boucle: condition inconnue pour « {instr.source} »")
             if taken and label.label not in labels:
-                raise InterpError("la fonction sort avant d'entrer dans la boucle simulée")
+                raise NotEnteredError("la fonction sort avant d'entrer dans la boucle simulée")
             pc = labels[label.label] if taken else pc + 1
             continue
         if m == "ret":
-            raise InterpError("avec ces données (@data), la fonction se termine sans entrer dans cette boucle")
+            raise NotEnteredError("avec ces données (@data), la fonction se termine sans entrer dans cette boucle")
         if m in isa.CALLS:
             raise InterpError(f"avant la boucle: « {instr.source} » (appel) n'est pas suivi")
         machine.execute(instr)

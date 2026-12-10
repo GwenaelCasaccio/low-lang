@@ -313,10 +313,12 @@ def _top_loops(fn: IrFunction) -> list[IrLoop]:
 
 
 def _iterations(program: Program, fn: IrFunction, loop: IrLoop) -> int:
-    from cpu_lang.sim.interp import InterpError, execute  # noqa: PLC0415
+    from cpu_lang.sim.interp import InterpError, NotEnteredError, execute  # noqa: PLC0415
 
     try:
         run = execute(fn, loop, dict(fn.data), MAX_INTERPRETED, accesses=False, program=program)
+    except NotEnteredError:
+        return 0  # skipped with these data (the rest of a search that found its element)
     except InterpError as e:
         raise BenchError(f"{fn.name}: l'interpréteur ne peut pas compter les itérations ({e})") from e
     if run.truncated:

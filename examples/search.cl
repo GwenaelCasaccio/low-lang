@@ -24,7 +24,7 @@ fn first_above(a: ptr<f32>, n: u64, x: f32) -> u64 {
 }
 
 // le premier différent de x (vpcmpeqd / cmeq, puis les lanes inversées)
-@data(n = 4096, x = 1, a = const(1))
+@data(n = 16384, x = 1, a = const(1))
 fn first_other(a: ptr<i32>, n: u64, x: i32) -> u64 {
     var i: u64 = 0
     @vectorize
@@ -36,10 +36,17 @@ fn first_other(a: ptr<i32>, n: u64, x: i32) -> u64 {
     return i
 }
 
-// un octet : 32 par test sur x86, 16 sur aarch64 (std.str)
-@data(n = 4096, s = const(1), c = 0)
+// un octet : 32 par test sur x86, 16 sur aarch64 (comme str_find de std.str)
+@data(n = 32768, s = const(1), c = 0)
 fn find(s: ptr<u8>, n: u64, c: u8) -> u64 {
-    return str_find(s, n, c)
+    var i: u64 = 0
+    @vectorize
+    @expect(golden_cove: cycles_per_iter <= 2)
+    @expect(neoverse_n2: cycles_per_iter <= 3)
+    while (i < n && s[i] != c) {
+        i += 1
+    }
+    return i
 }
 
 global B: [u8; 100]
@@ -58,6 +65,7 @@ test "les recherches s'arrêtent au bon élément" {
     assert(find(&B[0], 100, 3) == 3)
     assert(find(&B[0], 100, 97) == 97)          // dans le reste, après le dernier vecteur
     assert(find(&B[0], 100, 200) == 100)
+    assert(str_find(&B[0], 100, 37) == 37)
     assert(str_eq(&B[0], 100, &C[0], 100))
     C[71] = 0
     assert(str_eq(&B[0], 100, &C[0], 100) == 0)
