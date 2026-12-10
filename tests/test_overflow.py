@@ -1,0 +1,156 @@
+"""r, o = add_overflow(a, b), sub_overflow, mul_overflow: the result wrapped like `+`, and a bool
+read from the flags the operation writes anyway (x86: seto / setc; aarch64: adds + cset)."""
+
+from __future__ import annotations
+
+import shutil
+from pathlib import Path
+
+import pytest
+
+from cpu_lang import codegen, parser, sema, testing
+from cpu_lang.ir import IrInstr, IrLoop, Level
+from cpu_lang.target import AARCH64, X86_64
+
+from .conftest import EXAMPLES, compile_ok, compile_source
+
+TYPES = {"i32": (32, True), "u32": (32, False), "i64": (64, True), "u64": (64, False)}
+OPS = {"add_overflow": lambda a, b: a + b, "sub_overflow": lambda a, b: a - b, "mul_overflow": lambda a, b: a * b}
+
+
+def _values(bits: int, signed: bool) -> list[int]:
+    lo, hi = (-(1 << (bits - 1)), (1 << (bits - 1)) - 1) if signed else (0, (1 << bits) - 1)
+    near = [0, 1, 2, 3, hi, hi - 1, hi // 2, hi // 2 + 1, 1 << (bits // 2), (1 << (bits // 2)) - 1]
+    if signed:
+        near += [lo, lo + 1, -1, -2, lo // 2, -(1 << (bits // 2))]
+    return sorted({v for v in near if lo <= v <= hi})
+
+
+def _expected(op: str, a: int, b: int, bits: int, signed: bool) -> tuple[int, bool]:
+    exact = OPS[op](a, b)
+    lo, hi = (-(1 << (bits - 1)), (1 << (bits - 1)) - 1) if signed else (0, (1 << bits) - 1)
+    wrapped = exact % (1 << bits)
+    if signed and wrapped > hi:
+        wrapped -= 1 << bits
+    return wrapped, not lo <= exact <= hi
+
+
+def _program() -> str:
+    """One function per (operation, type), then a test of every pair of edge values."""
+    out, checks = [], []
+    for op in OPS:
+        for t, (bits, signed) in TYPES.items():
+            f = f"{op}_{t}"
+            out.append(
+                f"fn {f}(a: {t}, b: {t}) -> ({t}, bool) {{\n"
+                f"    var (r: {t}, o: bool) = {op}(a, b)\n    return (r, o)\n}}\n"
+            )
+            for a in _values(bits, signed):
+                for b in _values(bits, signed):
+                    r, o = _expected(op, a, b, bits, signed)
+                    checks.append(f"    r_{t}, o = {f}({a}, {b})\n    assert(r_{t} == {r})\n    assert(o == {int(o)})")
+    decls = "\n".join(f"    var r_{t}: {t} = 0" for t in TYPES) + "\n    var o: bool = 0"
+    return "\n".join(out) + '\ntest "bords" {\n' + decls + "\n" + "\n".join(checks) + "\n}\n"
+
+
+@pytest.mark.parametrize("target", [None, "aarch64"])
+def test_overflow_is_exact_on_the_edges(tmp_path: Path, target: str | None) -> None:
+    """Every operation, every type, against Python on the extremes (min, max, -1, 2^(n/2)...)."""
+    runner = shutil.which("cc") if target is None else shutil.which(AARCH64.runner[0])
+    if runner is None or (target is not None and shutil.which(AARCH64.cc) is None):
+        pytest.skip("compilateur ou émulateur absent")
+    path = tmp_path / "ovf.cl"
+    path.write_text(_program())
+    outcomes, diags, _ = testing.run(path, target=target)
+    assert not [d for d in diags if d.level is Level.ERROR]
+    assert [(o.ok, o.detail) for o in outcomes] == [(True, "")]
+
+
+def _asm(src: str, target: object = X86_64) -> str:
+    program, diags = sema.analyze(parser.parse(src), target=target)  # type: ignore[arg-type]
+    assert not [d for d in diags if d.level is Level.ERROR], diags
+    return codegen.generate(program, "a.cl")
+
+
+ADD = """fn f(a: {t}, b: {t}) -> ({t}, bool) {{
+    var (r: {t}, o: bool) = {op}(a, b)
+    return (r, o)
+}}"""
+
+
+@pytest.mark.parametrize(
+    ("t", "op", "want"),
+    [
+        ("u64", "add_overflow", ["xor edx, edx", "add rax, rsi", "setc dl"]),
+        ("i64", "add_overflow", ["add rax, rsi", "seto dl"]),
+        ("u64", "sub_overflow", ["sub rax, rsi", "setc dl"]),  # the borrow
+        ("i32", "mul_overflow", ["imul ecx, esi", "seto r8b", "movsxd rcx, ecx"]),
+        ("u64", "mul_overflow", ["mov rax, rdi", "mul rsi", "setc r8b"]),  # rdx:rax
+    ],
+)
+def test_x86_reads_the_flag_the_operation_writes(t: str, op: str, want: list[str]) -> None:
+    text = _asm(ADD.format(t=t, op=op))
+    lines = [ln.split("#")[0].strip() for ln in text.splitlines()]
+    for w in want:
+        assert w in lines, (w, text)
+    assert "movzx" not in text  # o zeroed before (no merge with its old value), not extended after
+
+
+@pytest.mark.parametrize(
+    ("t", "op", "want"),
+    [
+        ("u64", "add_overflow", ["adds x21, x19, x20", "cset w22, hs"]),
+        ("i64", "sub_overflow", ["subs x21, x19, x20", "cset w22, vs"]),
+        ("u32", "sub_overflow", ["subs w21, w19, w20", "cset w22, lo"]),  # lo: no carry, a borrow
+        ("u64", "mul_overflow", ["mul x21, x19, x20", "umulh x22, x19, x20", "cmp x22, #0", "cset w22, ne"]),
+        ("i32", "mul_overflow", ["smull x21, w19, w20", "sxtw x16, w21", "cmp x21, x16"]),
+    ],
+)
+def test_aarch64_sets_the_flags_on_purpose(t: str, op: str, want: list[str]) -> None:
+    text = _asm(ADD.format(t=t, op=op), AARCH64)
+    lines = [ln.split("//")[0].strip() for ln in text.splitlines()]
+    for w in want:
+        assert w in lines, (w, text)
+
+
+@pytest.mark.parametrize(
+    ("src", "msg"),
+    [
+        ("fn f(a: u8, b: u8) -> u8 {\n    var (r: u8, o: bool) = add_overflow(a, b)\n    return r\n}", "32 ou 64 bits"),
+        ("fn f(a: u64, b: u64) -> u64 {\n    var (r: u64, o: u64) = add_overflow(a, b)\n    return r\n}", "un bool"),
+        ("fn f(a: u64, b: u64) -> u64 {\n    var r: u64 = add_overflow(a, b)\n    return r\n}", "rend deux valeurs"),
+        (
+            "fn f(a: u64, b: u64) -> u64 {\n    var (r: u64, o: bool) = add_overflow(a + 1, b)\n    return r\n}",
+            "calcule",
+        ),
+    ],
+)
+def test_misuses_are_refused(src: str, msg: str) -> None:
+    _, diags = compile_source(src)
+    errors = [d.message for d in diags if d.level is Level.ERROR]
+    assert any(msg in e for e in errors), errors
+
+
+def _branches(fn_name: str, target: object) -> list[bool]:
+    from cpu_lang.sim.interp import execute
+
+    path = EXAMPLES / "overflow.cl"
+    program, _ = sema.analyze(parser.parse(path.read_text(), base=path.parent), target=target)  # type: ignore[arg-type]
+    fn = next(f for f in program.functions if f.name == fn_name)
+    loop = next(n for n in fn.body if isinstance(n, IrLoop))
+    return [b[2] for b in execute(fn, loop, dict(fn.data), 64).branches]
+
+
+def test_the_interpreter_follows_the_overflow_flag() -> None:
+    """x *= 3 overflows a u64 at the 41st step (3^41 > 2^64): the simulator's interpreter
+    knows it (CF of mul; umulh then cmp on aarch64), the branch on o is followed, not guessed."""
+    x86 = _branches("count_overflows", X86_64)
+    assert [k for k, taken in enumerate(x86) if not taken] == [80]  # 2 branches per turn: turn 40
+    assert _branches("count_overflows", AARCH64) == x86
+
+
+def test_compile_ok_keeps_the_wrap_by_default() -> None:
+    """`+` stays an add: no check is added where none is asked for."""
+    program = compile_ok("fn f(a: i64, b: i64) -> i64 {\n    var r: i64 = a + b\n    return r\n}")
+    texts = [i.mnemonic for i in program.functions[0].body if isinstance(i, IrInstr)]
+    assert not any(m.startswith(("seto", "jo")) for m in texts)

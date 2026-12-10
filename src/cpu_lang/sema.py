@@ -495,6 +495,8 @@ def _lower_block(fn: _Fn, stmts: tuple[s.Stmt, ...]) -> list[IrNode]:
                     out.extend(exprs.lower_call(fn, init, line, str(stmt), s.Name(name)))
                 elif init is not None and (name in fn.names or name in fn.spills):  # spilled: stored
                     out.extend(exprs.lower_assign(fn, s.Assign(s.Name(name), "", init, line)))
+            case s.Assign(s.Values(), "", s.BinOp(op)) if op in s.OVERFLOW:  # r, o = add_overflow(a, b)
+                out.extend(exprs.lower_overflow(fn, stmt))
             case s.Assign(s.Values() as target, op, value, line) if op or not isinstance(value, s.FnCall):
                 fn.error(line, f"'{stmt}': plusieurs variables reçoivent les résultats d'un appel, `a, b = f(...)`")
             case s.Assign(target, op, s.FnCall() as call, line):

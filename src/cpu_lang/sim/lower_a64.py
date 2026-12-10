@@ -6,7 +6,7 @@ The same uops as for x86 (sim/lower.py), with what aarch64 makes explicit:
     register (LLVM's N2 model; not for s / d registers),
   - a pre/post-indexed access (`[sp, #-48]!`, `[sp], #48`) updates its base: one integer uop,
   - the zero register (xzr, wzr) reads 0 and is never a dependency,
-  - b.cc, cset, csel read the flags (NZCV) written by cmp, tst, fcmp,
+  - b.cc, cset, csel read the flags (NZCV) written by cmp, tst, fcmp, adds, subs,
   - NEON names its lanes in the operands (v16.4s): the cost `fadd.v`, `fdiv.4s`; fmla reads
     its destination (the accumulator) 2 cycles late when another fmla wrote it (a chain of
     fmla: 2 cycles each, not 4), a q load with a register offset takes an integer uop.
@@ -22,6 +22,7 @@ from cpu_lang.sim.lower import LoweredInstr, Uop, UopKind, shape
 from cpu_lang.uarch.model import Cost, Uarch
 
 _COMPARES = frozenset({"cmp", "tst", "fcmp"})  # write only the flags
+_SETS_FLAGS = frozenset({"adds", "subs"})  # a result and the flags
 _READS_FLAGS = frozenset({"cset", "csel"}) | isa.JCC_A64
 _READS_DEST = frozenset({"movk", "fmla"})  # movk inserts 16 bits; fmla adds to its destination
 _NO_DEST = _COMPARES | isa.JCC_A64 | isa.CBZ_A64 | {"b", "br", "ret", "bl", "blr"}
@@ -140,7 +141,7 @@ def _lower_one(instr: IrInstr, ua: Uarch) -> LoweredInstr:
     writes: list[str] = []
     if has_dest and (dest := _reg(regs[0])) is not None:
         writes.append(dest)
-    if m in _COMPARES:
+    if m in _COMPARES or m in _SETS_FLAGS:
         writes.append(FLAGS)
     if m in {"bl", "blr"}:
         writes.append(_LINK)

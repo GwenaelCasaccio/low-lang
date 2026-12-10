@@ -20,6 +20,7 @@ entry is shared with fusion: LLVM models none (cmp + b.cc stay two instructions)
 
 from __future__ import annotations
 
+from cpu_lang import isa
 from cpu_lang.uarch.model import CacheSpec, Cost, TlbSpec, Uarch
 
 B0, B1, S0, S1, M0, M1, V0, V1, L0, L1, L2, D0, D1 = range(13)
@@ -96,6 +97,8 @@ NEOVERSE_N2 = Uarch(
                 "movk",
                 "add",
                 "sub",
+                "adds",  # the flags too: r, o = add_overflow(a, b)
+                "subs",
                 "and",
                 "orr",
                 "eor",
@@ -120,12 +123,14 @@ NEOVERSE_N2 = Uarch(
         "madd": Cost(MUL, 2),
         "msub": Cost(MUL, 2),
         "umulh": Cost(MUL, 3),
+        "smull": Cost(MUL, 2),  # 32 x 32 -> 64 bits: mul_overflow on i32 / u32
+        "umull": Cost(MUL, 2),
         "smulh": Cost(MUL, 3),
         "udiv": Cost((_on(M0),), 20, _DIV, busy=20),
         "sdiv": Cost((_on(M0),), 20, _DIV, busy=20),
         # --- control ---
         "b": Cost(BRANCH, 1),
-        **{f"b.{c}": Cost(BRANCH, 1) for c in ("eq", "ne", "lo", "hs", "ls", "hi", "lt", "ge", "le", "gt", "mi", "pl")},
+        **{f"b.{c}": Cost(BRANCH, 1) for c in isa.A64_CONDITIONS},
         "br": Cost(BRANCH, 1),
         "cbz": Cost(BRANCH, 1),
         "cbnz": Cost(BRANCH, 1),

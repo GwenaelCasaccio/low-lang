@@ -19,7 +19,16 @@ from collections.abc import Callable
 
 from cpu_lang.ir import ImmOp, IrInstr, LabelOp, MemOp, RegOp
 from cpu_lang.registers import ZERO_REGISTER
-from cpu_lang.sim.interp import _CONDITIONS, MASK, STACK_TOP, InterpError, _Machine, _sign_extend, _signed
+from cpu_lang.sim.interp import (
+    _CONDITIONS,
+    MASK,
+    STACK_TOP,
+    InterpError,
+    _Machine,
+    _sign_extend,
+    _signed,
+    carry_overflow,
+)
 
 TABLES_BASE = 0x30_0000  # jump tables: before the globals
 _CC = {"eq": "e", "ne": "ne", "lo": "b", "hs": "ae", "ls": "be", "hi": "a", "lt": "l", "ge": "ge", "le": "le",
@@ -35,7 +44,12 @@ _ALU: dict[str, Callable[[int, int, int], int]] = {
     "sdiv": lambda a, b, bits: _sdiv(_sign_extend(a, bits), _sign_extend(b, bits)),
     "umulh": lambda a, b, bits: (a * b) >> 64,
     "smulh": lambda a, b, bits: (_signed(a) * _signed(b)) >> 64,
+    "adds": lambda a, b, bits: a + b, "subs": lambda a, b, bits: a - b,
+    "smull": lambda a, b, bits: _sign_extend(a, 32) * _sign_extend(b, 32),
+    "umull": lambda a, b, bits: (a & 0xFFFFFFFF) * (b & 0xFFFFFFFF),
 }  # fmt: skip
+# after adds / subs: the conditions on C (a carry; for subs, no borrow) and V (signed overflow)
+_CARRY_CC = {"hs": (1, True), "cs": (1, True), "lo": (1, False), "cc": (1, False), "vs": (2, True), "vc": (2, False)}
 _FLOAT: dict[str, Callable[[float, float], float]] = {
     "fadd": lambda a, b: a + b, "fsub": lambda a, b: a - b, "fmul": lambda a, b: a * b,
     "fdiv": lambda a, b: a / b if b else math.copysign(math.inf, a) if a else math.nan,
@@ -116,6 +130,12 @@ class A64Machine(_Machine):
             if cc not in table:
                 raise InterpError(f"condition flottante '{cc}' non suivie")
             return table[cc]
+        carry = self.carry if self.carry is not None and self.carry[0] is self.flags else None
+        if carry is not None and cc in _CARRY_CC:
+            k, when = _CARRY_CC[cc]
+            return carry[k] == when
+        if cc in {"vs", "vc"}:  # V after cmp: the signed difference out of range
+            return super().cond("jo" if cc == "vs" else "jno")
         return super().cond("j" + _CC[cc]) if cc in _CC else None
 
     # --- what the execution loop asks ------------------------------------------
@@ -224,10 +244,16 @@ class A64Machine(_Machine):
                     b <<= int(ops[3].label.removeprefix("lsl #"))
                 if a is None or b is None:
                     result = None
+                    if m in {"adds", "subs"}:
+                        self.flags = None
                 else:
                     width = bits if m in {"lsl", "lsr", "asr", "udiv", "sdiv"} else 64
                     mask = (1 << width) - 1
                     result = _ALU[m](a & mask, b & mask, width)
+                    if m in {"adds", "subs"}:  # NZCV at the width of the destination
+                        x86 = carry_overflow("add" if m == "adds" else "sub", a, b, bits)
+                        self.flags = ("res", result & ((1 << bits) - 1), 0)
+                        self.carry = (self.flags, x86[0] != (m == "subs"), x86[1])  # C: no borrow
             case _:
                 raise InterpError(f"ligne {instr.line}: « {instr.source} » non suivi par l'interpréteur aarch64")
         self.write(dest, None if result is None else result & MASK)

@@ -63,7 +63,7 @@ _CC = {"==": "eq", "!=": "ne", "<": "lo", "<=": "ls", ">": "hi", ">=": "hs"}
 _CC_SIGNED = {"==": "eq", "!=": "ne", "<": "lt", "<=": "le", ">": "gt", ">=": "ge"}
 _CC_FLOAT = {"==": "eq", "!=": "ne", "<": "mi", "<=": "ls", ">": "gt", ">=": "ge"}  # false when unordered
 _INVERSE = {"eq": "ne", "ne": "eq", "lo": "hs", "hs": "lo", "ls": "hi", "hi": "ls", "lt": "ge", "ge": "lt",
-            "le": "gt", "gt": "le", "mi": "pl", "pl": "mi"}  # fmt: skip
+            "le": "gt", "gt": "le", "mi": "pl", "pl": "mi", "vs": "vc", "vc": "vs"}  # fmt: skip
 _LOAD = {(1, False): "ldrb", (1, True): "ldrsb", (2, False): "ldrh", (2, True): "ldrsh", (4, True): "ldrsw"}
 _STORE = {1: "strb", 2: "strh"}
 MASK = (1 << 64) - 1
@@ -665,6 +665,61 @@ class _Fn:
                 self.emit(_INT_OPS[op], RegOp(out), ra, rb)
         return _Val(out, dest is None)
 
+    def overflow(self, items: tuple[s.Expr, ...], fn: str, lhs: s.Expr, rhs: s.Expr) -> None:
+        """r, o = add_overflow(a, b). adds / subs write the flags (add / sub do not): then
+        cset vs (signed), hs (a carry), lo (a borrow: no carry). A product has no flag:
+        the high half is computed (smulh / umulh; smull / umull for 32 bits) and compared."""
+        e = s.BinOp(fn, lhs, rhs)
+        if len(items) != 2 or not all(isinstance(x, s.Name) for x in items):
+            raise UnsupportedError(self.line, f"'{e}' : deux variables reçoivent le résultat et le débordement")
+        r, o = items
+        assert isinstance(r, s.Name) and isinstance(o, s.Name)
+        t, ot = self.types.get(r.ident), self.types.get(o.ident)
+        if t is None or ot is None:
+            raise UnsupportedError(self.line, f"'{e}' : '{r}' et '{o}' sont des variables")
+        if _is_float(t) or _is_vec(t) or t.pointee is not None or t.name in ("bool", "ptr") or t.width < 32:
+            raise UnsupportedError(self.line, f"'{e}' : entiers de 32 ou 64 bits (i32, u32, i64, u64), pas {t.name}")
+        if ot.name != "bool":
+            raise UnsupportedError(self.line, f"'{e}' : '{o}' reçoit le débordement, un bool ; il est {ot.name}")
+        op = s.OVERFLOW[fn]
+        view = _w if t.width == 32 else (lambda x: x)
+        a = self.value(lhs, t)
+        b = self.value(rhs, t)
+        r_home, o_home = self.homes.get(r.ident), self.homes.get(o.ident)
+        # straight into the variables' registers; a product reads its operands twice (mul, then
+        # smulh): not into one of them
+        in_place = isinstance(r_home, str) and (op != "*" or r_home not in (a.reg, b.reg))
+        out = r_home if in_place and isinstance(r_home, str) else self.temp()
+        flag = o_home if isinstance(o_home, str) else self.temp()
+        ra, rb = RegOp(view(a.reg)), RegOp(view(b.reg))
+        if op != "*":
+            self.emit("adds" if op == "+" else "subs", RegOp(view(out)), ra, rb)
+            cc = "vs" if t.signed else "hs" if op == "+" else "lo"
+            self.emit("cset", RegOp(_w(flag)), LabelOp(cc))
+            if t.signed:  # unsigned: the 32-bit write already cleared the upper half
+                self.normalize(out, t)
+        elif t.width == 64:
+            self.emit("mul", RegOp(out), ra, rb)
+            self.emit("smulh" if t.signed else "umulh", RegOp(flag), ra, rb)
+            if t.signed:  # fits when the high half is the sign of the low one
+                self.emit("asr", RegOp(SCRATCH), RegOp(out), ImmOp(63))
+                self.emit("cmp", RegOp(flag), RegOp(SCRATCH))
+            else:
+                self.emit("cmp", RegOp(flag), ImmOp(0))
+            self.emit("cset", RegOp(_w(flag)), LabelOp("ne"))
+        else:  # the 64-bit product of two 32-bit values: it fits when it is its own low half, extended
+            self.emit("smull" if t.signed else "umull", RegOp(out), ra, rb)
+            self.emit("sxtw" if t.signed else "mov", RegOp(SCRATCH if t.signed else "w16"), RegOp(_w(out)))
+            self.emit("cmp", RegOp(out), RegOp(SCRATCH))
+            self.emit("cset", RegOp(_w(flag)), LabelOp("ne"))
+            self.emit("mov", RegOp(out), RegOp(SCRATCH))
+        self.release(a)
+        self.release(b)
+        for name, reg, kind in ((r.ident, out, t), (o.ident, flag, ot)):
+            if reg != self.homes.get(name):
+                self.store(name, _InReg(reg, kind))
+                self.release(_Val(reg, True))
+
     def home(self, name: str) -> str | int:
         if name not in self.homes:
             raise UnsupportedError(self.line, f"'{name}' inconnu (aarch64 : les registres x86 ne sont pas des noms)")
@@ -997,6 +1052,8 @@ class _Fn:
                 self.store_index(idx, value)
             case s.Assign(target, "copy", value):
                 self.copy(target, value)
+            case s.Assign(s.Values(items), "", s.BinOp(fn, lhs, rhs)) if fn in s.OVERFLOW:
+                self.overflow(items, fn, lhs, rhs)
             case s.Assign(s.Values(items), "", s.FnCall() as c):  # q, r = divmod(a, b): x0, x1 / d0, d1
                 sig = self.signature(c)
                 kinds = exprs.ret_kinds(sig.ret if sig is not None else None)

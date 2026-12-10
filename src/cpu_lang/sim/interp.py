@@ -52,6 +52,23 @@ _CONDITIONS: dict[str, Callable[[int, int, int, int], bool]] = {
 }  # fmt: skip
 
 
+_CARRY_CONDITIONS = {"c": True, "b": True, "nae": True, "nc": False, "ae": False, "nb": False}  # CF set or not
+
+
+def carry_overflow(m: str, a: int, b: int, bits: int) -> tuple[bool, bool]:
+    """CF and OF of add / sub / imul on bits-wide operands (x86: CF is the borrow of a sub)."""
+    mask = (1 << bits) - 1
+    ua, ub = a & mask, b & mask
+    sa, sb = _sign_extend(ua, bits), _sign_extend(ub, bits)
+    lo, hi = -(1 << (bits - 1)), 1 << (bits - 1)
+    if m == "add":
+        return ua + ub > mask, not lo <= sa + sb < hi
+    if m == "sub":
+        return ua < ub, not lo <= sa - sb < hi
+    of = not lo <= sa * sb < hi  # imul: CF = OF, the signed product does not fit
+    return of, of
+
+
 class InterpError(Exception):
     pass
 
@@ -138,6 +155,9 @@ class _Machine:
         self.unknown: set[str] = set()
         # None: depends on an unknown value; ("fcmp", a, b): after vucomiss, a and b floats
         self.flags: tuple[str, int, int] | tuple[str, float, float] | None = ("res", 1, 0)
+        # carry and overflow of an add / sub / imul / mul: (the flags they go with, CF, OF). The
+        # flags above give the rest (ZF, SF); valid while those flags are the current ones
+        self.carry: tuple[object, bool, bool] | None = None
         self.buffers = buffers
         # qwords written: pushed (return addresses: None), spilled, or stored at a known address
         # (PRIMS[0] = &add): a later load reads them back
@@ -272,12 +292,23 @@ class _Machine:
         if self.flags is None:
             return None
         cc = mnemonic.removeprefix("cmov").removeprefix("set").removeprefix("j")
-        if cc not in _CONDITIONS:
+        if cc not in _CONDITIONS and cc not in ("o", "no"):
             raise InterpError(f"condition '{cc}' non supportée par l'interpréteur")
         kind, a, b = self.flags
         if kind == "fcmp":  # vucomiss: CF, ZF, PF from a float comparison (NaN: unordered)
             return fcmp_condition(cc, a, b)
         assert isinstance(a, int) and isinstance(b, int)
+        carry = self.carry if self.carry is not None and self.carry[0] is self.flags else None
+        if cc in ("o", "no"):  # OF: after cmp, the signed difference out of range
+            if carry is not None:
+                of = carry[2]
+            elif kind == "cmp":
+                of = not -(1 << 63) <= _signed(a & MASK) - _signed(b & MASK) < 1 << 63
+            else:
+                return None
+            return of == (cc == "o")
+        if carry is not None and cc in _CARRY_CONDITIONS:
+            return carry[1] == _CARRY_CONDITIONS[cc]
         if kind == "res":  # flags of an arithmetic result: compare it with 0
             b = 0
         ua, ub = a & MASK, b & MASK
@@ -408,6 +439,8 @@ class _Machine:
         self.write(dest, value)
         if sem.writes_flags:
             self.flags = ("res", value & MASK, 0)
+            if m in {"add", "sub", "imul"}:
+                self.carry = (self.flags, *carry_overflow(m, cur, src, dest.info.bits))
 
     def _value(self, instr: IrInstr, op: RegOp | ImmOp | MemOp | LabelOp) -> int | None:
         if isinstance(op, MemOp):
@@ -487,6 +520,8 @@ class _Machine:
             product = (lo & mask) * (d & mask)
             self.write(q_reg, product & mask)
             self.write(r_reg, product >> bits & mask)
+            self.flags = ("res", product & mask, 0)  # ZF, SF: undefined; CF = OF: a high half
+            self.carry = (self.flags, product > mask, product > mask)
             return
         q_reg, r_reg = (RegOp("rax"), RegOp("rdx")) if bits == 64 else (RegOp("eax"), RegOp("edx"))
         if d is None or lo is None or hi is None or not d & mask:

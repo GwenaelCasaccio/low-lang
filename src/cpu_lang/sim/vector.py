@@ -381,6 +381,6 @@ def fcmp_condition(cc: str, a: float, b: float) -> bool:
         "be": cf or zf, "na": cf or zf, "a": not (cf or zf), "nbe": not (cf or zf),
         "p": pf, "pe": pf, "np": not pf, "po": not pf,
         "l": False, "nge": False, "ge": True, "nl": True,  # SF = OF = 0
-        "g": not zf, "nle": not zf, "le": zf, "ng": zf, "s": False, "ns": True,
+        "g": not zf, "nle": not zf, "le": zf, "ng": zf, "s": False, "ns": True, "o": False, "no": True,
     }  # fmt: skip
     return table[cc]

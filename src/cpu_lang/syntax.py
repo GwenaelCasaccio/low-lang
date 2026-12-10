@@ -84,7 +84,10 @@ COMPARISONS = {"==": 0, "<": 1, "<=": 2, "!=": 4, ">=": 13, ">": 14}  # vcmpps p
 PRECEDENCE |= dict.fromkeys(COMPARISONS, 0)
 COMMUTATIVE = frozenset({"+", "*", "&", "|", "^"})
 # Binary operators written as functions: max(a, b) -> vmaxps (lane by lane).
-FUNCTIONS = frozenset({"max", "min", "mulhi"})
+# r, o = add_overflow(a, b): the result, wrapped like `+`, and whether it overflowed (a bool, from
+# the flags: seto / setc on x86, cset vs / hs / lo on aarch64). Signed or not by the type of r.
+OVERFLOW = {"add_overflow": "+", "sub_overflow": "-", "mul_overflow": "*"}
+FUNCTIONS = frozenset({"max", "min", "mulhi", *OVERFLOW})
 # Take rax and rdx (div, mul): computed alone, `q = a / b`, `h = mulhi(a, b)` (the high 64 bits of a * b).
 DIVLIKE = frozenset({"/", "%", "mulhi"})
 

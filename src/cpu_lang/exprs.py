@@ -1069,7 +1069,9 @@ def int_divisions(f: s.Function) -> list[s.Assign | s.VarDecl]:
             continue
         if not isinstance(st, s.Assign):
             continue
-        divides = st.op in ("/", "%") or (not st.op and isinstance(st.value, s.BinOp) and st.value.op in s.DIVLIKE)
+        divides = st.op in ("/", "%") or (
+            not st.op and isinstance(st.value, s.BinOp) and st.value.op in {*s.DIVLIKE, "mul_overflow"}
+        )  # mul_overflow: unsigned, `mul` (rdx:rax)
         if not divides:
             continue
         match st.target:
@@ -1542,6 +1544,8 @@ class Lowerer:
                     raise self.fail(f"bool: seulement &, |, ^ (pas '{op}')")
                 if t.elem in INT_LANES and op not in ("+", "-"):
                     raise self.fail(f"{t.name}: seuls + et - (vpaddd, vpsubd), pas '{op}'")
+                if op in s.OVERFLOW:
+                    raise self.fail(f"'{e}' rend deux valeurs : il s'écrit seul, `r, o = {e}`")
                 if op in s.FUNCTIONS and t.elem not in ("f32", "f64"):
                     raise self.fail(f"{op}(a, b): flottants seulement (f32, f64, f32x8...), l'expression est {t.name}")
                 if t.cls is RegClass.VEC and op in ("<<", ">>"):
@@ -2790,6 +2794,124 @@ class Lowerer:
         self.emit("mov", mem, tmp)
         self.release(tmp)
 
+    def overflow(self, stmt: s.Assign) -> list[IrInstr]:
+        """r, o = add_overflow(a, b): the operation as `r = a + b` would do it (add, sub, imul;
+        unsigned *: mul, rdx:rax), then the flag it leaves: seto (signed), setc (unsigned:
+        the carry, the borrow, a high half that is not zero). The check is one instruction
+        after the operation, nothing more: the language only names the flag."""
+        assert isinstance(stmt.target, s.Values) and isinstance(stmt.value, s.BinOp)
+        e = stmt.value
+        try:
+            items = stmt.target.items
+            if len(items) != 2 or not all(isinstance(x, s.Name) for x in items):
+                raise self.fail(f"'{stmt}': deux variables reçoivent le résultat et le débordement, `r, o = {e}`")
+            r, o = items
+            assert isinstance(r, s.Name) and isinstance(o, s.Name)
+            t, ot = self.fn.var_type(r.ident, self.line), self.fn.var_type(o.ident, self.line)
+            if t is None or ot is None:
+                raise _LoweringError
+            if t.cls is not RegClass.GPR or t.pointee is not None or t.name in ("bool", "ptr") or t.width < 32:
+                raise self.fail(
+                    f"'{stmt}': {e.op} porte sur des entiers de 32 ou 64 bits (i32, u32, i64, u64), '{r}' est {t.name}"
+                )
+            if ot.name != "bool":
+                raise self.fail(f"'{stmt}': '{o}' reçoit le débordement, un bool ; il est {ot.name}")
+            for x in (e.lhs, e.rhs):
+                if not isinstance(x, (s.Name, s.Imm)):
+                    raise self.fail(f"'{stmt}': porte sur des variables ou des constantes (calcule '{x}' avant)")
+            self.type = t
+            self.check(e.lhs)
+            self.check(e.rhs)
+            op = s.OVERFLOW[e.op]
+            a, b = self.fn.unspill(e.lhs), self.fn.unspill(e.rhs)
+            unsigned_mul = op == "*" and not t.signed
+            home, o_home = self.fn.unspill(r), self.fn.unspill(o)
+            # o zeroed before (xor: no dependency on its old value, which setcc would merge),
+            # when nothing the operation reads or writes is in its register
+            zeroed = None
+            if isinstance(o_home, s.Name):
+                c = self.reg(o_home).info.canonical
+                taken = self.reads(e) | (self.reads(home) if isinstance(home, s.Name) else set())
+                if c not in taken and not (unsigned_mul and c in DIV_REGS):
+                    zeroed = c
+                    self.raw("xor", RegOp(sized(c, RegClass.GPR, 32)), RegOp(sized(c, RegClass.GPR, 32)))
+                    self.fn.live_temps.add(c)  # no temporary of the operation in it
+            try:
+                if unsigned_mul:
+                    self.unsigned_mul_overflow(r, a, b)
+                    self.overflow_flag("setc", o, zeroed is not None)
+                    return self.out
+                dest = self.reg(home) if isinstance(home, s.Name) else self.temp()
+                self.w32 = t.width == 32
+                try:
+                    self.int_binop(s.BinOp(op, a, b), dest)
+                finally:
+                    self.w32 = False
+            finally:
+                if zeroed is not None:
+                    self.fn.live_temps.discard(zeroed)
+            self.overflow_flag("seto" if t.signed else "setc", o, zeroed is not None)
+            if t.signed and t.width == 32:
+                self.normalize(t, dest, force=True)
+            if not isinstance(home, s.Name):
+                self.finish_reg(r, dest, normalize=False)
+                self.release(dest)
+        except _LoweringError:
+            return []
+        return self.out
+
+    def unsigned_mul_overflow(self, r: s.Name, a: s.Expr, b: s.Expr) -> None:
+        """mul: rdx:rax = rax * b, CF (and OF) set when rdx, the high half, is not zero."""
+        live = self.fn.live_temps
+        busy = [x for x in DIV_REGS if x not in live]
+        live.update(busy)
+        temps: list[RegOp] = []
+        try:
+            if isinstance(b, s.Name) and self.reg(b).info.canonical in DIV_REGS:
+                if isinstance(a, s.Name) and self.reg(a).info.canonical not in DIV_REGS:
+                    a, b = b, a  # commutative: the operand mul reads in place is the other one
+                else:
+                    raise self.fail(f"'{self.origin}': '{b}' est dans {self.reg(b).info.canonical}, que mul écrit")
+            rax = RegOp("rax")
+            self.w32 = self.type.width == 32
+            self.gen_int(a, rax)
+            if isinstance(b, s.Name):
+                d: IrOperand = self.reg(b)
+            elif isinstance(b, s.Mem):
+                d = dataclasses.replace(self.operand(b), size="dword" if self.w32 else "qword")  # type: ignore[arg-type]
+            else:
+                tmp = self.temp()
+                temps.append(tmp)
+                self.gen_int(b, tmp)
+                d = tmp
+            self.emit("mul", d)
+            self.w32 = False
+            self.finish_reg(r, rax, normalize=False)  # mov: the flags stay
+        finally:
+            self.w32 = False
+            for tmp in temps:
+                self.release(tmp)
+            for x in busy:
+                live.discard(x)
+
+    def overflow_flag(self, setcc: str, o: s.Name, zeroed: bool) -> None:
+        """o = the flag: setcc into its low byte, zeroed before the operation, or else
+        extended after (movzx: a xor between the operation and setcc would write the flags)."""
+        home = self.fn.unspill(o)
+        dest = self.reg(home) if isinstance(home, s.Name) else self.temp()
+        c = dest.info.canonical
+        low = RegOp(sized(c, RegClass.GPR, 8))
+        if not zeroed:
+            self.fn.defined.add(c)  # setcc merges with the old value, movzx drops it
+        self.raw(setcc, low)
+        if not zeroed:
+            self.raw("movzx", RegOp(sized(c, RegClass.GPR, 32)), low)
+        if not isinstance(home, s.Name):
+            mem = self.operand(home)
+            assert isinstance(mem, MemOp)
+            self.raw("mov", dataclasses.replace(mem, size="qword"), dest)
+            self.release(dest)
+
     def _known_type(self, name: str) -> Type | None:
         if name in self.fn.types:
             return self.fn.types[name]
@@ -2799,6 +2921,10 @@ class Lowerer:
 
 def lower_assign(fn: _Fn, stmt: s.Assign) -> list[IrInstr]:
     return Lowerer(fn, stmt).assign(stmt)
+
+
+def lower_overflow(fn: _Fn, stmt: s.Assign) -> list[IrInstr]:
+    return Lowerer(fn, stmt).overflow(stmt)
 
 
 # --- calls and returns -------------------------------------------------------------------

@@ -825,6 +825,31 @@ hachages rapides ; `n / 10` s'écrit maintenant tel quel, le compilateur fait lu
 4 c de latence pour `mul r64`, 14 à 18 pour `div r64`, un par 10 cycles au mieux). L'interpréteur
 du simulateur le calcule.
 
+### Débordement : `add_overflow`, `sub_overflow`, `mul_overflow`
+
+`examples/overflow.cl`. `+`, `-` et `*` bouclent modulo 2^n, comme la machine : aucun test
+n'est ajouté là où on n'en demande pas. Le débordement se demande :
+`var (r: i64, o: bool) = add_overflow(a, b)` rend le résultat (bouclé, le même que `a + b`) et
+un `bool`, lu dans les flags que l'opération écrit de toute façon. Signé ou non selon le type
+de `r` (32 ou 64 bits) ; `a` et `b` sont des variables ou des constantes.
+
+| | x86 | aarch64 |
+|---|---|---|
+| `add` / `sub`, signé | `add` + `seto` | `adds` + `cset vs` |
+| `add`, non signé | `add` + `setc` (la retenue) | `adds` + `cset hs` |
+| `sub`, non signé | `sub` + `setc` (l'emprunt) | `subs` + `cset lo` (pas de retenue) |
+| `mul`, signé | `imul` + `seto` | `mul` + `smulh` + `asr` + `cmp` + `cset ne` (32 bits : `smull`) |
+| `mul`, non signé | `mul` (rdx:rax) + `setc` | `mul` + `umulh` + `cmp` + `cset ne` (32 bits : `umull`) |
+
+Ce que les deux machines font différemment se voit : sur x86, toute opération écrit les
+flags, le test coûte un `setcc` ; sur aarch64, `add` ne les écrit pas, il faut `adds`, et
+aucune multiplication n'en écrit : le débordement d'un produit se calcule (la moitié haute,
+puis une comparaison). Le `bool` est mis à zéro avant l'opération (`xor`) quand son registre
+le permet : `setc dl` seul écrirait 8 bits et garderait une dépendance sur l'ancien `rdx`.
+Un `mul` non signé prend `rax` et `rdx`, comme une division. L'interpréteur du simulateur
+suit la retenue et le débordement (CF, OF ; C, V) : le branchement sur `o` est calculé, pas
+deviné (`count_overflows` voit le débordement au 41ᵉ tour, 3^41 > 2^64).
+
 ### Constantes, globales, chaînes, tableaux locaux
 
 `examples/data.cl`. Où vit chaque donnée, et ce que coûte d'y accéder, se lit dans l'assembleur :
@@ -2141,6 +2166,9 @@ src/cpu_lang/
 - [x] `ptr<ptr<T>>`, tableaux de pointeurs, `main(argc, argv)`
 - [x] `mulhi(a, b)` : produit 128 bits (`mul`), division par une constante sans `div`
 - [x] `x / d`, `x % d` par une constante non signée : multiplication par l'inverse, faite par le compilateur
+- [x] Débordement explicite : `r, o = add_overflow(a, b)` (et `sub`, `mul`), flags lus (x86, aarch64)
+- [ ] `@overflow(check)` / `overflow(check) { }` : arrêt au débordement (`jo`), coût visible ;
+  `--overflow-check` pour comparer les deux modes ; opérations atomiques
 - [x] `std.file` : fichiers entiers, lecture ligne par ligne (entrée standard)
 - [x] Pointeurs de fonction (`fn(...) -> T`, `&f`, appels indirects, tables de fonctions)
 - [x] Structs passées et renvoyées par valeur (par adresse, copie seulement si l'appelé écrit, `ret_out`)

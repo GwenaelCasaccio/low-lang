@@ -258,7 +258,7 @@ TABLE |= {f"cmov{c}": _sem(arity=(2,), dest_read=True, reads_flags=True) for c i
 
 STACK = frozenset({"push", "pop", "call", "ret"})  # implicit rsp-relative memory access
 # aarch64: b.cc reads the flags (NZCV) of the last cmp / tst / fcmp
-A64_CONDITIONS = ("eq", "ne", "lo", "hs", "ls", "hi", "lt", "ge", "le", "gt", "mi", "pl")
+A64_CONDITIONS = ("eq", "ne", "lo", "hs", "ls", "hi", "lt", "ge", "le", "gt", "mi", "pl", "vs", "vc")
 JCC_A64 = frozenset(f"b.{c}" for c in A64_CONDITIONS)
 CBZ_A64 = frozenset({"cbz", "cbnz"})  # cbz x9, label: jumps when x9 == 0 (no flags); the label is operand 0
 BRANCHES = JCC | JCC_A64 | CBZ_A64  # conditional jumps, either instruction set
