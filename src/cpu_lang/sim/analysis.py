@@ -175,6 +175,29 @@ def rename_traits(body: list[LoweredInstr], weights: list[float]) -> dict[str, f
     return {"merges_per_iter": merges, "false_deps_per_iter": false, "eliminated_per_iter": eliminated}
 
 
+def window_traits(
+    sim: SimResult, body: list[LoweredInstr], weights: list[float], cycles_per_iter: float
+) -> dict[str, float]:
+    """The out-of-order window, per iteration: macro-fused pairs, iterations in flight (from
+    the first rename of an iteration to its last retirement, in iterations), cycles the ROB
+    was full, and the L1 misses in flight together when there is one (MLP). In flight: Little's
+    law, the span of an iteration over the cycles per iteration of the report (the memory bound
+    when it limits)."""
+    fused = sum(weights[k] for k, li in enumerate(body) if len(li.instrs) > 1)
+    spans: dict[int, list[int]] = {}
+    for r in sim.records:
+        first, last = spans.setdefault(r.it, [r.rename, r.retire])
+        spans[r.it] = [min(first, r.rename), max(last, r.retire)]
+    steady = [b - a for it, (a, b) in spans.items() if it >= sim.iterations // 2]
+    in_flight = sum(steady) / len(steady) / cycles_per_iter if steady and cycles_per_iter else 1.0
+    return {
+        "fused_per_iter": fused,
+        "in_flight": in_flight,
+        "rob_full_per_iter": sim.rob_full_cycles / max(1, sim.iterations),
+        "mlp": sim.miss_load / sim.miss_cycles if sim.miss_cycles else 0.0,
+    }
+
+
 def variable_key(fn: IrFunction, name: str) -> str | None:
     """Where a variable lives, as the simulator names it: its canonical register (rbx, v31), or
     its frame slot (mem:x29+24); None if it is neither."""
@@ -629,6 +652,7 @@ def analyze_loop(
     if stats:
         metrics["mispredicts_per_iter"] = report.mispredicts_per_iter
     metrics.update(rename_traits(body, weights))
+    metrics.update(window_traits(report.sim, body, weights, report.cycles_per_iter))
     metrics["branches_per_iter"] = sum(
         weights[k] for k, li in enumerate(body) if any(i.mnemonic in isa.BRANCHES for i in li.instrs)
     )

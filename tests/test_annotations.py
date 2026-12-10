@@ -229,3 +229,50 @@ def test_eliminated_at_rename(target: Target, eliminated: float) -> None:
         "        s = s + f32(a[i])\n        i += 1\n    }\n    return s\n}\n"
     )
     assert _report(source, target).expects[0].actual == eliminated
+
+
+WINDOW = """\
+@data(n = 1048576, a = uniform(0, 1048575))
+fn chase(a: ptr<u64>, n: u64) -> u64 {
+    var j: u64 = 0
+    var i: u64 = 0
+    @expect(mlp <= 1.5)
+    while (i < n) {
+        j = a[j]
+        i += 1
+    }
+    return j
+}
+
+@data(n = 1048576, a = uniform(0, 1048575))
+fn gather(a: ptr<u64>, n: u64) -> u64 {
+    var s: u64 = 0
+    var i: u64 = 0
+    @expect(mlp >= 4)
+    @expect(in_flight >= 10)
+    while (i < n) {
+        var k: u64 = a[i]
+        s += a[k]
+        i += 1
+    }
+    return s
+}
+"""
+
+
+@pytest.mark.parametrize(("target", "fused"), [(X86_64, 1.0), (AARCH64, 0.0)], ids=["x86_64", "aarch64"])
+def test_the_out_of_order_window(target: Target, fused: float) -> None:
+    """8 MiB read at random. chase: each address comes from the load before, one miss at a time.
+    gather: the addresses are known ahead, the window holds many iterations and their misses
+    overlap. cmp + jcc fuse on Golden Cove, not on the N2."""
+    program, _ = sema.analyze(parser.parse(WINDOW), target=target)
+    ua = UARCHS[DEFAULTS[target.name]]
+    reports = [analyze_loop(fn, fn.loops()[0], ua, program=program) for fn in program.functions]
+    assert all(r.ok for rep in reports for r in rep.expects), [
+        (str(r.expect), r.actual) for rep in reports for r in rep.expects
+    ]
+    window = reports[1].expects[1].actual
+    assert window * 7 <= ua.rob_size  # no more iterations in flight than the ROB holds
+    from cpu_lang.sim.analysis import window_traits
+
+    assert window_traits(reports[1].sim, reports[1].body, [1.0] * len(reports[1].body), 1.0)["fused_per_iter"] == fused

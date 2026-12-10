@@ -80,6 +80,9 @@ class SimResult:
     port_usage: list[dict[int, float]]  # per body index: port -> uops per iteration
     port_totals: dict[int, float]  # port -> uops per iteration
     fetch_stall_cycles: int = 0  # front-end cycles spent waiting for code lines (whole run)
+    rob_full_cycles: int = 0  # cycles the renamer waited for room in the ROB (whole run)
+    miss_cycles: int = 0  # cycles with at least one L1 miss in flight
+    miss_load: int = 0  # sum over those cycles of the misses in flight (MLP = miss_load / miss_cycles)
 
     def ipc(self, instrs_per_iter: float) -> float:
         return instrs_per_iter / self.cycles_per_iter if self.cycles_per_iter else 0.0
@@ -135,6 +138,7 @@ def simulate(
     l1_latency = max(ua.load_latency_gpr, ua.load_latency_vec)  # slower than any L1 hit: a miss
     fill_buffers: list[int] = []  # completion cycles of the L1 misses in flight
     cycle = 0
+    rob_full = miss_cycles = miss_load = 0
 
     while fe.pending or idq or rob:
         # --- retire ---------------------------------------------------------
@@ -192,6 +196,7 @@ def simulate(
             if need > slots and slots < ua.issue_width:
                 break
             if rob_uops + need > ua.rob_size or len(scheduler) + len(li.uops) > ua.scheduler_size:
+                rob_full += rob_uops + need > ua.rob_size
                 break
             idq.popleft()
             idq_uops -= need
@@ -247,10 +252,14 @@ def simulate(
                 idq_uops += max(1, body[stream[pos][1]].fused_uops)
                 if fe.stop[pos]:
                     waiting = pos
+        if (in_flight := sum(1 for c in fill_buffers if c > cycle)) > 0:
+            miss_cycles += 1
+            miss_load += in_flight
         cycle += 1
 
     result = _summarize(retired, body, iterations, cycle, measure_from)
     result.fetch_stall_cycles = fe.stall_cycles
+    result.rob_full_cycles, result.miss_cycles, result.miss_load = rob_full, miss_cycles, miss_load
     return result
 
 

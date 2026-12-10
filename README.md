@@ -132,6 +132,20 @@ Une conversion sans `vxorps` devant fait une chaîne d'un tour au suivant : 9 cy
 au lieu de 2 dans le test de `tests/test_annotations.py`, et le rapport le dit. Sur aarch64,
 écrire `w9` ou `s16` efface le reste du registre : ni fusion ni fausse dépendance.
 
+**La fenêtre d'exécution.** Ce que le cœur garde en vol, mesuré sur la simulation :
+
+```
+@expect(in_flight >= 10)        // tours entre leur renommage et leur retrait (loi de Little)
+@expect(rob_full_per_iter == 0) // cycles où le renommage attend une place dans le ROB
+@expect(mlp >= 4)               // défauts du L1 en vol ensemble (1 : un à la fois)
+@expect(fused_per_iter >= 1)    // paires cmp + jcc fusionnées (Golden Cove ; aucune sur le N2)
+```
+
+Sur 8 Mio lus au hasard, `j = a[j]` (chaque adresse vient du load précédent) n'a jamais
+qu'un défaut en vol (`mlp` 1) ; `s += a[a[i]]` connaît ses adresses d'avance : Golden Cove
+garde environ 47 tours en vol (512 uops dans le ROB) et 15 défauts ensemble, le N2 17 tours
+(160 uops) et 10 défauts.
+
 ## Le langage (v0)
 
 | Élément | Syntaxe |

@@ -18,6 +18,9 @@ METRICS = frozenset({
     # renaming: partial writes merged with the old register, inputs read only for their upper
     # bits (vcvtsi2ss x, x, rax without vxorps), uops removed at rename (zero idioms, moves)
     "merges_per_iter", "false_deps_per_iter", "eliminated_per_iter",
+    # out of order: macro-fused pairs, iterations between rename and retire, cycles the ROB was
+    # full, L1 misses overlapped (memory-level parallelism: 1 = one at a time)
+    "fused_per_iter", "in_flight", "rob_full_per_iter", "mlp",
     "aliasing_4k_per_iter", "line_splits_per_iter", "useful_bytes_ratio",
     "dtlb_misses_per_iter", "page_walks_per_iter", "store_forwards_per_iter", "forward_fails_per_iter",
     "sharing_per_iter", "false_sharing_per_iter",
