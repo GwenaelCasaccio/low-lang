@@ -1,0 +1,76 @@
+// Des recherches, un vecteur d'éléments par test (@vectorize) : le premier élément qui arrête
+// la boucle, n s'il n'y en a pas. Le même source pour les deux cibles :
+//
+//   x86_64   AVX2, 256 bits : vcmpps / vpcmpeqb, vmovmskps / vpmovmskb, tzcnt
+//   aarch64  NEON, 128 bits : fcmge / cmeq (+ mvn), shrn + fmov (NEON n'a pas de movemask :
+//            chaque lane réduite de moitié, le masque tient dans 64 bits), rbit + clz
+//
+// Sur le N2, fmov x <- d occupe M0 3 cycles (modèle LLVM) : 3 cycles par test, la borne.
+//
+//   cpu-lang sim examples/search.cl --target aarch64
+import std.str
+
+// le premier au-dessus de x : 2001, dans le vecteur 250 (x86, 8 f32) ou 500 (aarch64, 4 f32)
+@data(n = 4096, x = 2000, a = ramp(0, 1))
+fn first_above(a: ptr<f32>, n: u64, x: f32) -> u64 {
+    var i: u64 = 0
+    @vectorize
+    @expect(golden_cove: cycles_per_iter <= 2)
+    @expect(neoverse_n2: cycles_per_iter <= 3)
+    while (i < n && a[i] <= x) {
+        i += 1
+    }
+    return i
+}
+
+// le premier différent de x (vpcmpeqd / cmeq, puis les lanes inversées)
+@data(n = 4096, x = 1, a = const(1))
+fn first_other(a: ptr<i32>, n: u64, x: i32) -> u64 {
+    var i: u64 = 0
+    @vectorize
+    @expect(golden_cove: cycles_per_iter <= 2)
+    @expect(neoverse_n2: cycles_per_iter <= 3)
+    while (i < n && a[i] == x) {
+        i += 1
+    }
+    return i
+}
+
+// un octet : 32 par test sur x86, 16 sur aarch64 (std.str)
+@data(n = 4096, s = const(1), c = 0)
+fn find(s: ptr<u8>, n: u64, c: u8) -> u64 {
+    return str_find(s, n, c)
+}
+
+global B: [u8; 100]
+global C: [u8; 100]
+global F: [f32; 40]
+global I: [i32; 40]
+
+test "les recherches s'arrêtent au bon élément" {
+    var k: u64 = 0
+    while (k < 100) {
+        B[k] = u8(k)
+        C[k] = u8(k)
+        k += 1
+    }
+    assert(find(&B[0], 100, 37) == 37)
+    assert(find(&B[0], 100, 3) == 3)
+    assert(find(&B[0], 100, 97) == 97)          // dans le reste, après le dernier vecteur
+    assert(find(&B[0], 100, 200) == 100)
+    assert(str_eq(&B[0], 100, &C[0], 100))
+    C[71] = 0
+    assert(str_eq(&B[0], 100, &C[0], 100) == 0)
+    k = 0
+    while (k < 40) {
+        F[k] = f32(k)
+        I[k] = 5
+        k += 1
+    }
+    assert(first_above(&F[0], 40, 100.0) == 40)
+    assert(first_above(&F[0], 40, 8.5) == 9)
+    I[33] = 6
+    assert(first_other(&I[0], 40, 5) == 33)
+    I[2] = -5
+    assert(first_other(&I[0], 40, 5) == 2)
+}

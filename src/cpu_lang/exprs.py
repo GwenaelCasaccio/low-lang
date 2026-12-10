@@ -65,6 +65,9 @@ TYPES = {
         Type("i32x8", RegClass.VEC, 256, "i32"),
         Type("u8x32", RegClass.VEC, 256, "u8"),  # 32 bytes: a search for a byte (vpcmpeqb)
         Type("i64x4", RegClass.VEC, 256, "i64"),
+        # NEON (aarch64): 128 bits, the searches of @vectorize (cmeq)
+        Type("i32x4", RegClass.VEC, 128, "i32"),
+        Type("u8x16", RegClass.VEC, 128, "u8"),
     )
 }
 

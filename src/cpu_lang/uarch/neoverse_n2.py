@@ -112,6 +112,8 @@ NEOVERSE_N2 = Uarch(
                 "sxth",
                 "sxtw",
                 "adrp",
+                "rbit",
+                "clz",
             )
         },
         "mul": Cost(MUL, 2),
@@ -131,6 +133,9 @@ NEOVERSE_N2 = Uarch(
         # --- floating point (scalar) ---
         "fmov:vv": Cost(FP, 2),
         "fmov:vr": Cost((_on(M0),), 3, _TRANSFER, busy=3),
+        "fmov:rv": Cost(
+            (_on(M0),), 3, "transfert flottant -> entier par M0 (modèle LLVM : occupe M0 3 cycles)", busy=3
+        ),
         "fadd": Cost(FP, 2),
         "fsub": Cost(FP, 2),
         "fmaxnm": Cost(FP, 2),
@@ -151,6 +156,8 @@ NEOVERSE_N2 = Uarch(
         "fmaxnmv.v": Cost(FP, 4, "réduction des 4 lanes"),
         "fminnmv.v": Cost(FP, 4, "réduction des 4 lanes"),
         "dup.v:vr": Cost((_on(M0),), 3, _TRANSFER, busy=3),
+        **{f"{m}.v": Cost(FP, 2) for m in ("cmeq", "fcmeq", "fcmgt", "fcmge", "mvn")},  # masks
+        "shrn.v": Cost((_on(V1),), 2, "décalage à droite et rétrécissement : V1 seulement"),
         "fdiv.4s": Cost((_on(V0),), 10, _DIV, busy=10),
         "fdiv.2d": Cost((_on(V0),), 15, _DIV, busy=15),
     },

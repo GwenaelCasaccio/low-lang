@@ -34,7 +34,7 @@ import std.str
 
 extern fn printf(fmt: ptr<u8>, ...) -> i32
 
-target x86_64 uarch golden_cove
+uarch golden_cove        // le cœur simulé ; l'ISA reste libre : cpu-lang test examples/regvm.cl --target aarch64
 
 enum Op: u8 {
     Halt
@@ -780,6 +780,7 @@ fn main(argc: i32, argv: ptr<ptr<u8>>) -> i32 {
         return 2
     }
     var mem: ptr<u64> = alloc_u64(MEM_WORDS + OUT_MAX)
+    memset(ptr<u8>(mem), 0, (MEM_WORDS + OUT_MAX) * 8)   // la mémoire de la machine part de zéro
     var bytecode: ptr<u64> = code.data
     var count: u64 = run(bytecode, mem)
     var out: ptr<u64> = mem
@@ -819,6 +820,7 @@ fn _exec(src: ptr<u8>, r: ptr<Outcome>) {
         return
     }
     var mem: ptr<u64> = alloc_u64(MEM_WORDS + OUT_MAX)
+    memset(ptr<u8>(mem), 0, (MEM_WORDS + OUT_MAX) * 8)   // la mémoire de la machine part de zéro
     var bytecode: ptr<u64> = code.data
     var count: u64 = run(bytecode, mem)
     var first: u64 = mem[MEM_WORDS]

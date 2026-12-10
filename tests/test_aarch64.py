@@ -317,7 +317,7 @@ def _program(example: str, target: str) -> Program:
     return program
 
 
-@pytest.mark.parametrize("example", ["cores.cl", "structs.cl", "data.cl", "vec128.cl", "alias.cl"])
+@pytest.mark.parametrize("example", ["cores.cl", "structs.cl", "data.cl", "vec128.cl", "alias.cl", "search.cl"])
 def test_the_contracts_hold_on_the_neoverse_n2(example: str) -> None:
     """The simulator on aarch64 code and the N2 model: the examples' @expect (false sharing,
     useful bytes, store forwarding, cycles) hold there too."""
@@ -339,7 +339,7 @@ def test_the_n2_costs_are_llvms() -> None:
     from cpu_lang.sim.lower import lower_body
 
     checked = 0
-    for example in ("structs.cl", "types.cl", "data.cl", "vm.cl", "vec128.cl"):
+    for example in ("structs.cl", "types.cl", "data.cl", "vm.cl", "vec128.cl", "search.cl"):
         for fn in _program(example, "aarch64").functions:
             for loop in fn.loops():
                 result = mca.compare(loop, lower_body(loop.instrs(), NEOVERSE_N2), NEOVERSE_N2)
@@ -375,3 +375,52 @@ def test_a_file_for_x86_simulated_on_aarch64_gets_the_n2(tmp_path: Path) -> None
     bad = CliRunner().invoke(app, ["sim", vm, "--target", "aarch64", "--uarch", "golden_cove"])
     assert bad.exit_code == 2
     assert "exécute du x86_64" in bad.output
+
+
+def test_vectorize_searches_with_neon() -> None:
+    """examples/search.cl: @vectorize on aarch64, 128 bits per test. cmeq / fcmge (operands
+    swapped for <=, then mvn: a NaN exits, as on x86), shrn to put the mask in 64 bits, fmov to
+    a general register, rbit + clz for the first exit lane."""
+    text = codegen.generate(_program("search.cl", "aarch64"), "search.cl")
+    for line in (
+        "cmeq v30.16b, v30.16b, v31.16b",  # str_find: 16 bytes
+        "shrn v30.8b, v30.8h, #4",
+        "fcmge v30.4s, v31.4s, v30.4s",  # first_above: x >= a[i], then the others
+        "mvn v30.16b, v30.16b",
+        "shrn v30.4h, v30.4s, #16",
+        "dup v31.4s, w",  # first_other: an i32 from a general register
+        "ldr q30, [x19, x22]",  # bytes: the index unscaled, no add
+    ):
+        assert line in text, line
+    for line in ("fmov x", "rbit x", "clz x"):
+        assert line in text, line
+
+
+def test_the_interpreter_follows_a_neon_search() -> None:
+    """ramp(0, 1): 2001 is the first above 2000, in the vector 500 (elements 2000..2003); and a
+    byte found in the third vector of 16."""
+    from cpu_lang.sim.interp import execute
+
+    program = _program("search.cl", "aarch64")
+    fn = next(f for f in program.functions if f.name == "first_above")
+    assert execute(fn, fn.loops()[0], dict(fn.data), 10_000).iterations == 501
+    source = """@data(n = 4096, s = ramp(0, 1), c = 37)
+fn find(s: ptr<u8>, n: u64, c: u8) -> u64 {
+    var i: u64 = 0
+    @vectorize
+    while (i < n && s[i] != c) {
+        i += 1
+    }
+    return i
+}
+"""
+    program, _ = sema.analyze(parser.parse(source), target=AARCH64)
+    fn = program.functions[0]
+    assert execute(fn, fn.loops()[0], dict(fn.data), 10_000).iterations == 3
+
+
+@needs_qemu
+def test_neon_searches_run_under_qemu() -> None:
+    outcomes, diags, _ = testing.run(Path(__file__).parent.parent / "examples" / "search.cl", target="aarch64")
+    assert not diags
+    assert outcomes and all(o.ok for o in outcomes)

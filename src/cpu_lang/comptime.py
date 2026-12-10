@@ -404,7 +404,8 @@ def _block(
                     )
                 )
             case s.While(vectorize=True):
-                out.extend(block(vectorized_while(st, env, decls), env))
+                x86 = block(vectorized_while(st, env, decls), env)
+                out.append(s.Vectorized(x86, block(vectorized_neon(st, decls), env), st.line))
             case s.While(cond, body, expects, line):  # tested first: if (c) { do { ... } while (c) }
                 loop = s.Loop(body, cond, expects, line, threaded=st.threaded)
                 out.extend(block((s.If(cond, (loop,), (), None, line),), env))
@@ -859,6 +860,101 @@ def vectorized_while(w: s.While, env: Env, decls: dict[str, str]) -> tuple[s.Stm
         s.If(s.Cond(bits, "!=", s.Imm(0), line), found, (), None, line),
         s.If(w.cond, (rest,), (), None, line),
     )
+
+
+# NEON: the lanes where `a[i] OP x` holds (the instruction, its operands swapped or not); the
+# exit lanes are the others (mvn), so a NaN exits as it does on x86 (unordered predicates)
+NEON_CONTINUE = {"<": ("fcmgt", True), "<=": ("fcmge", True), ">": ("fcmgt", False), ">=": ("fcmge", False)}
+
+
+def vectorized_neon(w: s.While, decls: dict[str, str]) -> tuple[s.Stmt, ...]:
+    """The same search on aarch64, 128 bits per test (16 u8, 4 i32 / f32, 2 f64):
+
+        i.m = a[i] ; cmeq i.m, i.m, i.k (fcmgt...) ; [mvn i.m, i.m]  : the exit lanes, all ones
+        shrn i.m.8b, i.m.8h, #4 ; fmov i.b, d(i.m)                   : 4 bits per byte lane
+        if (i.b != 0) { rbit ; clz ; i.b >> 2 : the lane ; i -= 16 ; i += i.b }
+
+    NEON has no movemask: shrn halves each lane, so the 128-bit mask fits in a general
+    register (64 / lanes bits per lane). vectorized_while has already checked the shape."""
+    from cpu_lang.exprs import type_of  # noqa: PLC0415
+
+    line = w.line
+    match w.cond:
+        case s.BoolOp("&&", s.Cond(s.Name(i), "<", bound), s.Cond(s.Index(base, _, None), op, key)):
+            pass
+        case _:  # pragma: no cover - vectorized_while refused it
+            raise ComptimeError("@vectorize : forme inattendue", line)
+    pt = type_of(decls.get(base, ""))
+    elem = pt.pointee if pt is not None else ""
+    lanes, vtype = {"f32": (4, "f32x4"), "f64": (2, "f64x2"), "u8": (16, "u8x16"), "i8": (16, "u8x16")}.get(
+        elem or "", (4, "i32x4")
+    )
+    idx, m, k, bits = s.Name(i), s.Name(f"{i}.m"), s.Name(f"{i}.k"), s.Name(f"{i}.b")
+    key_decl: tuple[s.Stmt, ...] = ()
+    other = None
+    if isinstance(key, s.Index) and key.index == idx and key.field is None:
+        other = key.base
+    elif isinstance(key, s.Imm) and elem not in ("f32", "f64"):
+        key_decl = (s.VarDecl(f"{i}.c", "u8" if lanes == 16 else "u32", line, init=key),)
+        key = s.Name(f"{i}.c")
+    if isinstance(key, s.Imm) and elem in ("f32", "f64"):
+        key = s.FloatLit(float(key.value))
+    body: list[s.Stmt] = [s.Assign(m, "", s.Index(base, idx, None), line)]
+    if other is not None:
+        body.append(s.Assign(k, "", s.Index(other, idx, None), line))
+    if op in NEON_CONTINUE:  # floats only (vectorized_while checked it)
+        mnemonic, swap = NEON_CONTINUE[op]
+        body += [s.Instr(mnemonic, (m, k, m) if swap else (m, m, k), line), s.Instr("mvn", (m, m), line)]
+    else:
+        body.append(s.Instr("fcmeq" if elem in ("f32", "f64") else "cmeq", (m, m, k), line))
+        if op == "==":  # the equal lanes go on: exit on the others
+            body.append(s.Instr("mvn", (m, m), line))
+    shift = {16: 4, 4: 16, 2: 32}[lanes]
+    body += [s.Instr("shrn", (m, m, s.Imm(shift)), line), s.Instr("fmov", (bits, m), line)]
+    body.append(s.Assign(idx, "+", s.Imm(lanes), line))
+    fits = s.Cond(s.BinOp("+", idx, s.Imm(lanes)), "<=", bound, line)
+    go_on = s.BoolOp("&&", s.Cond(bits, "==", s.Imm(0), line), fits)
+    main = s.Loop(tuple(body), go_on, w.expects, line, f"@vectorize, {lanes} {elem} par test", lanes)
+    found = (
+        s.Instr("rbit", (bits, bits), line),
+        s.Instr("clz", (bits, bits), line),
+        s.Assign(bits, ">>", s.Imm({16: 2, 4: 4, 2: 5}[lanes]), line),  # 64 / lanes bits per lane
+        s.Assign(idx, "-", s.Imm(lanes), line),
+        s.Assign(idx, "+", bits, line),
+    )
+    rest = s.Loop(w.body, w.cond, (), line, "@vectorize, reste", 1)
+    return (
+        *key_decl,
+        s.VarDecl(f"{i}.k", vtype, line, init=None if other is not None else s.Call("splat", key)),
+        s.VarDecl(f"{i}.m", vtype, line),
+        s.VarDecl(f"{i}.b", "u64", line, init=s.Imm(0)),
+        s.If(fits, (main,), (), None, line),
+        s.If(s.Cond(bits, "!=", s.Imm(0), line), found, (), None, line),
+        s.If(w.cond, (rest,), (), None, line),
+    )
+
+
+def select_isa(module: s.Module, neon: bool) -> s.Module:
+    """Each @vectorize replaced by the statements of the target (see s.Vectorized)."""
+
+    def block(stmts: tuple[s.Stmt, ...]) -> tuple[s.Stmt, ...]:
+        out: list[s.Stmt] = []
+        for st in stmts:
+            match st:
+                case s.Vectorized():
+                    out.extend(block(st.neon if neon else st.x86))
+                case s.If():
+                    out.append(dataclasses.replace(st, then=block(st.then), orelse=block(st.orelse)))
+                case s.Loop():
+                    out.append(dataclasses.replace(st, body=block(st.body), latch=block(st.latch)))
+                case s.Match():
+                    arms = tuple(dataclasses.replace(a, body=block(a.body)) for a in st.arms)
+                    out.append(dataclasses.replace(st, arms=arms))
+                case _:
+                    out.append(st)
+        return tuple(out)
+
+    return dataclasses.replace(module, functions=[dataclasses.replace(f, body=block(f.body)) for f in module.functions])
 
 
 def _masked_rest(f: s.ForEach, vec: str, vtype: str, lanes: int, hi: s.Operand) -> list[s.Stmt]:

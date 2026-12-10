@@ -333,6 +333,20 @@ class Loop:
 
 
 @dataclass(frozen=True)
+class Vectorized:
+    """A `@vectorize while`, rewritten for both ISAs by comptime (the target is chosen after
+    the parse): AVX2 (256 bits, vmovmskps) and NEON (128 bits, shrn + fmov). sema.analyze keeps
+    the one of its target; nothing else sees this node."""
+
+    x86: tuple[Stmt, ...]
+    neon: tuple[Stmt, ...]
+    line: int
+
+    def __str__(self) -> str:
+        return f"@vectorize (ligne {self.line})"
+
+
+@dataclass(frozen=True)
 class While:
     """`while (c) { ... }`: tested first. Lowered as `if (c) { do { ... } while (c) }`."""
 
@@ -565,6 +579,7 @@ type Stmt = (
     | Match
     | Goto
     | LabelTable
+    | Vectorized
 )
 
 

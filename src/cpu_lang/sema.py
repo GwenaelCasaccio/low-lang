@@ -1099,6 +1099,9 @@ GAS_OPERATORS = frozenset(
 
 def analyze(module: s.Module, *, avx512: bool = False, target: Target = X86_64) -> tuple[Program, list[Diagnostic]]:
     """Checks and lowers `module` for `target`."""
+    from cpu_lang.comptime import select_isa  # noqa: PLC0415  (comptime imports the parser)
+
+    module = select_isa(module, neon=target is not X86_64)
     if target is not X86_64:
         from cpu_lang import aarch64  # noqa: PLC0415 - it uses front()
 

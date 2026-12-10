@@ -88,15 +88,23 @@ def _is_vec(t: Type | None) -> bool:
     return t is not None and t.cls is RegClass.VEC and not t.scalar
 
 
+_ARRANGEMENT = {"f32": "4s", "i32": "4s", "f64": "2d", "u8": "16b"}
+# shrn: each lane halved (the mask of a search into 64 bits): (source, destination)
+_NARROW = {"16b": ("8h", "8b"), "4s": ("4s", "4h"), "2d": ("2d", "2s")}
+
+
+_RAW = frozenset({"cmeq", "fcmeq", "fcmgt", "fcmge", "mvn", "shrn", "fmov", "rbit", "clz"})
+
+
 def _lanes(reg: str, t: Type) -> str:
-    """v16.4s (four f32), v16.2d (two f64): NEON names the lanes in each operand."""
-    return f"{reg}.4s" if t.elem == "f32" else f"{reg}.2d"
+    """v16.4s (four f32 / i32), v16.2d (two f64), v16.16b (16 bytes): NEON names the lanes."""
+    return f"{reg}.{_ARRANGEMENT[t.elem or 'f32']}"
 
 
 def _check_vec(t: Type, line: int) -> None:
-    if t.bits != 128 or t.elem not in {"f32", "f64"}:
+    if t.bits != 128 or t.elem not in _ARRANGEMENT:
         msg = (f"aarch64 : {t.name} fait {t.bits} bits, un registre NEON en a 128 : "
-               "f32x4 ou f64x2 (deux vecteurs pour 256 bits)")  # fmt: skip
+               "f32x4, f64x2, i32x4 ou u8x16 (deux vecteurs pour 256 bits)")  # fmt: skip
         raise UnsupportedError(line, msg)
 
 
@@ -475,8 +483,17 @@ class _Fn:
                 reg = dest or self.temp(t)
                 self.load_vec(e, reg, t)
                 return _Val(reg, dest is None)
+            case s.Call("splat", arg) if not t.elem or not t.elem.startswith("f"):  # dup v16.16b, w9
+                at = self.type_of(arg) or U64
+                if _is_float(at) or _is_vec(at):
+                    raise UnsupportedError(self.line, f"splat({arg}) : un entier vers {t.name}")
+                a = self.value(arg, at)
+                self.release(a)
+                out = dest or self.temp(t)
+                self.emit("dup", RegOp(_lanes(out, t)), RegOp(_w(a.reg)))
+                return _Val(out, dest is None)
             case s.Call("splat", arg):  # one f32 into the four lanes: dup v16.4s, v17.s[0]
-                st = self.type_of(arg)
+                st = TYPES[t.elem or "f32"] if isinstance(arg, s.FloatLit) else self.type_of(arg)
                 if st is None or not st.scalar or st.elem != t.elem:
                     raise UnsupportedError(self.line, f"splat({arg}) : un scalaire {t.elem} vers {t.name}")
                 a = self.value(arg, st)
@@ -540,7 +557,8 @@ class _Fn:
 
     def lanes_of(self, idx: s.Index, t: Type) -> None:
         elem = self.element(idx)[0]
-        if elem.name != t.elem:
+        same = elem.name == t.elem or (not elem.scalar and ELEM_SIZE.get(elem.name) == ELEM_SIZE.get(t.elem or ""))
+        if not same:  # i8 in u8x16, u32 in i32x4: the same bytes
             raise UnsupportedError(self.line, f"'{idx}' : des {elem.name}, pas des lanes de {t.name}")
 
     def global_value(self, name: str, t: Type, dest: str | None) -> _Val:
@@ -691,7 +709,7 @@ class _Fn:
             held.append(k)
             return MemOp(base.reg, k.reg), held
         index: s.Expr = idx.index
-        if size == access and offset == 0:  # the index scaled by the size of the access
+        if size in {access, 1} and offset == 0:  # the index scaled by the access, or not at all
             i = self.value(index, U64)
             held.append(i)
             return MemOp(base.reg, i.reg, scale=size), held
@@ -1021,7 +1039,8 @@ class _Fn:
             case s.While(cond, body, expects, line):  # if (c) do { ... } while (c): one branch per iteration
                 self.loop(body, cond, (), first=cond, expects=expects, line=line, threaded=st.threaded)
             case s.Loop(body, cond, expects, line, _, _, latch):
-                self.loop(body, cond, latch, expects=expects, line=line, threaded=st.threaded)
+                self.loop(body, cond, latch, expects=expects, line=line, threaded=st.threaded, role=st.role,
+                          elements=st.elements)  # fmt: skip
             case s.For(init, cond, step, body, expects, line):
                 self.statement(init)
                 self.loop(body, cond, (step,), first=cond, expects=expects, line=line)
@@ -1029,8 +1048,37 @@ class _Fn:
                 self.emit("b", LabelOp(self.loops[-1][0]))
             case s.Continue():
                 self.emit("b", LabelOp(self.loops[-1][1]))
+            case s.Instr(mnemonic, ops) if mnemonic in _RAW:
+                self.raw(mnemonic, ops)
             case _:
                 raise _not_yet(self.line, f"l'instruction {type(st).__name__} ('{st}')")
+
+    def raw(self, mnemonic: str, ops: tuple[s.Operand, ...]) -> None:
+        """The instructions of a @vectorize search (comptime.vectorized_neon), on variables:
+        cmeq / fcmgt... and mvn on vectors, shrn (lanes halved), fmov x <- d, rbit / clz."""
+
+        def reg(op: s.Operand) -> tuple[str, Type]:
+            if not isinstance(op, s.Name) or not isinstance(home := self.homes.get(op.ident), str):
+                raise _not_yet(self.line, f"{mnemonic} : '{op}' hors d'un registre")
+            return home, self.types[op.ident]
+
+        if mnemonic in {"rbit", "clz"}:
+            (d, _), (a, _) = reg(ops[0]), reg(ops[1])
+            self.emit(mnemonic, RegOp(d), RegOp(a))
+        elif mnemonic == "fmov":  # the low 64 bits of a vector into a general register
+            (d, _), (a, _) = reg(ops[0]), reg(ops[1])
+            self.emit("fmov", RegOp(d), RegOp(f"d{a[1:]}"))
+        elif mnemonic == "shrn":
+            (d, t), (a, _) = reg(ops[0]), reg(ops[1])
+            assert isinstance(ops[2], s.Imm)
+            wide, narrow = _NARROW[_ARRANGEMENT[t.elem or "f32"]]
+            self.emit("shrn", RegOp(f"{d}.{narrow}"), RegOp(f"{a}.{wide}"), ImmOp(ops[2].value))
+        elif mnemonic == "mvn":
+            (d, _), (a, _) = reg(ops[0]), reg(ops[1])
+            self.emit("mvn", RegOp(f"{d}.16b"), RegOp(f"{a}.16b"))
+        else:
+            (d, t), (a, _), (b, _) = reg(ops[0]), reg(ops[1]), reg(ops[2])
+            self.emit(mnemonic, RegOp(_lanes(d, t)), RegOp(_lanes(a, t)), RegOp(_lanes(b, t)))
 
     def thread(self, match: s.Match, cases: dict[int, str], default: str, shared: JumpTable | None, arm: int) -> None:
         """@threaded: after an arm, the rest of the iteration and the start of the next one: the
@@ -1114,7 +1162,7 @@ class _Fn:
 
     def loop(self, body: tuple[s.Stmt, ...], cond: s.CondExpr, latch: tuple[s.Stmt, ...], *,
              first: s.CondExpr | None = None, expects: tuple[s.Expect, ...] = (), line: int = 0,
-             threaded: bool = False) -> None:  # fmt: skip
+             threaded: bool = False, role: str = "", elements: int = 0) -> None:  # fmt: skip
         """An IrLoop (what the simulator measures, per iteration): its body, then the test that
         goes back to its start."""
         top, step, end = self.label("loop"), self.label("next"), self.label("done")
@@ -1130,7 +1178,7 @@ class _Fn:
         self.block(latch)
         self.jump(cond, top, when=True)
         inner, self.out = self.out, outer
-        self.out.append(IrLoop(top, inner, expects, line or self.line))
+        self.out.append(IrLoop(top, inner, expects, line or self.line, role, elements))
         self.place(end)
 
 

@@ -81,6 +81,7 @@ def _memory(instr: IrInstr, ua: Uarch) -> LoweredInstr:
                     [*address, *([slot] if slot else [])],
                     writes=[dest] if dest else [],
                     secondary=k > 0,
+                    uop_srcs=[0] if fp and uops else [],  # a q register: after the sum (LLVM: 6 + 1)
                 )
             )
     else:

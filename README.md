@@ -1376,10 +1376,9 @@ comptent à part (x0-x7, v0-v7), y compris pour `printf`.
 
 Vérifié sous qemu : 1300 programmes du fuzz identiques à l'évaluation Python ; les 31
 programmes de la suite de tests qui ne nomment pas la machine passent les mêmes tests sur
-les deux cibles (aucune différence). Restent refusés, avec la raison : les vecteurs
-de 256 bits (`f32x8`, `u8x32` : NEON en a 128 ; donc aussi `std.str` et `regvm.cl`), et ce
-qui est propre à x86 par nature (un registre nommé, `[rsp + 8]`, une instruction écrite à
-la main).
+les deux cibles (aucune différence), `regvm.cl` et `std.str` compris. Restent refusés, avec
+la raison : les vecteurs de 256 bits (`f32x8`, `u8x32` : NEON en a 128), et ce qui est
+propre à x86 par nature (un registre nommé, `[rsp + 8]`, une instruction écrite à la main).
 
 **Les vecteurs : NEON, 128 bits.** `f32x4` (4 flottants) et `f64x2` (2 doubles) existent sur
 les deux cibles : un xmm sur x86, un registre v de NEON sur aarch64. NEON nomme les lanes dans
@@ -1402,8 +1401,27 @@ montre ce qui diffère :
 Le 256 bits de x86 (`f32x8`) est refusé sur aarch64 plutôt que découpé en deux registres en
 silence : la largeur de la machine reste visible. Un vecteur vit dans v16-v31, qu'un appel
 ne préserve pas (de v8-v15, seule la moitié basse l'est) : une fonction qui a des vecteurs
-et fait un appel est refusée. Pas encore : les masques de comparaison (`fcmgt`), les lanes
-entières.
+et fait un appel est refusée.
+
+**Les recherches (`@vectorize`) sur NEON.** `while (i < n && a[i] OP x) { i += 1 }` avec
+`@vectorize` teste un vecteur par tour sur les deux cibles : 8 f32 ou 32 octets sur x86, 4 f32
+(`i32x4`, 2 f64) ou 16 octets (`u8x16`) sur aarch64. Comme la cible n'est choisie qu'après
+l'analyse du source, comptime écrit les deux versions et `sema` garde la sienne. NEON n'a
+pas de `movemask` : `shrn` réduit chaque lane de moitié et le masque de 128 bits tient dans un
+registre général, 4 bits par octet (`examples/search.cl`) :
+
+```
+    ldr q30, [x19, x22]                  16 octets (un index d'octets : pas d'add)
+    cmeq v30.16b, v30.16b, v31.16b       0xff où s[i] == c
+    shrn v30.8b, v30.8h, #4              4 bits par lane : 64 bits en tout
+    fmov x23, d30                        vers un registre général ; 0 : on continue
+    rbit x23, x23 / clz x23, x23         puis la lane : clz(rbit(m)) / 4
+```
+
+Pour `a[i] <= x` : `fcmge` (opérandes échangés) puis `mvn`, pour qu'un NaN arrête la recherche
+comme sur x86. L'interpréteur suit ces lanes (le vecteur qui arrête la boucle est le bon :
+501e tour pour 2001 dans `ramp(0, 1)`). Sur le N2, `fmov x, d` occupe M0 3 cycles (modèle de
+LLVM) : 3 cycles par test, la borne.
 
 **Le simulateur sur aarch64.** `cpu-lang sim prog.cl --target aarch64` simule les boucles sur
 un modèle du **Neoverse N2** (`neoverse_n2`, choisi d'office pour cette cible ; un fichier

@@ -4,8 +4,9 @@ Same model as for x86 (interp.py): integer registers and flags followed exactly,
 from the described buffers (@data) and from the qwords written at known addresses (the frame:
 spills, saved registers), unknown values propagated. Floats are followed when they come from
 constants and integers (fmov, scvtf); a float loaded from memory is unknown. A NEON vector
-(v16.4s, a q register) is not followed lane by lane: its value is unknown, its accesses (16
-bytes) are.
+(v16.4s, a q register) is followed for the searches of @vectorize: ldr q from a described
+buffer, dup, cmeq / fcmeq / fcmgt / fcmge, mvn, shrn, then fmov x <- d (the exit decides a
+branch); any other NEON instruction makes it unknown. Its accesses (16 bytes) are always known.
 
 Calls write no memory (the return address goes to x30, saved by the callee's own stp).
 """
@@ -59,6 +60,7 @@ class A64Machine(_Machine):
         del self.regs["rsp"]
         self.regs["xsp"] = STACK_TOP + 8  # no return address pushed: it is in x30
         self.fregs: dict[str, float | None] = {}
+        self.vregs: dict[str, _Vec] = {}  # canonical (v16) -> its lanes, when followed
         self.tables: list[str] = []
 
     # --- values -----------------------------------------------------------
@@ -143,7 +145,21 @@ class A64Machine(_Machine):
             dest = ops[0]
             assert isinstance(dest, RegOp)
             self.fregs[dest.info.canonical] = None
+            lanes = self._neon(instr)
+            if lanes is None:
+                self.vregs.pop(dest.info.canonical, None)
+            else:
+                self.vregs[dest.info.canonical] = lanes
             return
+        if m == "fmov" and isinstance(ops[0], RegOp) and ops[0].info.cls.value == "gpr":  # fmov x9, d16
+            src = ops[1]
+            assert isinstance(src, RegOp)
+            low = _repack(self.vregs.get(src.info.canonical), 8)
+            first = low[1][0] if low is not None else None
+            self.write(ops[0], first if isinstance(first, int) else None)
+            return
+        if ops and isinstance(ops[0], RegOp) and ops[0].info.cls.value == "vec":
+            self.vregs.pop(ops[0].info.canonical, None)  # a scalar write: the lanes are no longer followed
         if m.startswith("f") or m in {"scvtf", "ucvtf"}:
             self._float(instr)
             return
@@ -188,6 +204,10 @@ class A64Machine(_Machine):
             case "sxtb" | "sxth" | "sxtw":
                 width = {"sxtb": 8, "sxth": 16, "sxtw": 32}[m]
                 result = None if vals[0] is None else _sign_extend(vals[0], width)
+            case "rbit":
+                result = None if vals[0] is None else int(f"{vals[0] & ((1 << bits) - 1):0{bits}b}"[::-1], 2)
+            case "clz":
+                result = None if vals[0] is None else bits - (vals[0] & ((1 << bits) - 1)).bit_length()
             case "madd" | "msub":
                 x, y, z = vals
                 product = None if x is None or y is None else x * y
@@ -223,9 +243,11 @@ class A64Machine(_Machine):
         size = _access(instr) // len(dests)
         address = self.address(mem)
         for k, dest in enumerate(dests):
-            if size == 16:  # ldr q16: four lanes, not followed
+            if size == 16:  # ldr q16: the 16 bytes, read lane by lane when they are used
                 self.fregs[dest.info.canonical] = None
+                self.vregs[dest.info.canonical] = (0, (address + k * size,))
                 continue
+            self.vregs.pop(dest.info.canonical, None)
             raw = self.load(address + k * size, size)
             if dest.info.cls.value == "vec":
                 self.fregs[dest.info.canonical] = None if raw is None else _from_bits(raw, size)
@@ -262,6 +284,61 @@ class A64Machine(_Machine):
                     self.stack[q] = None
         self._writeback(instr, mem)
 
+    # --- NEON ---------------------------------------------------------------
+    def lanes(self, op: RegOp, size: int, floats: bool) -> tuple[int | float | None, ...]:
+        """The lanes of `op` (16 / size of them): ints (bit patterns) or floats."""
+        count = 16 // size
+        held = self.vregs.get(op.info.canonical)
+        if held is not None and held[0] == 0:  # loaded: read from memory now that the size is known
+            at = held[1][0]
+            assert isinstance(at, int)
+            buf = next((b for b in self.buffers if b.contains(at)), None)
+            if buf is None:
+                return (None,) * count
+            read = buf.float_value if floats else buf.value
+            return tuple(read(at + k * size, size) for k in range(count))
+        if held is not None and floats and held[0] == size:
+            return tuple(v if isinstance(v, float) else None for v in held[1])
+        ints = _repack(held, size)
+        return ints[1] if ints is not None else (None,) * count
+
+    def _neon(self, instr: IrInstr) -> _Vec | None:
+        m, ops = instr.mnemonic, instr.operands
+        dest = ops[0]
+        assert isinstance(dest, RegOp)
+        size = _LANE_SIZE.get(dest.name.split(".")[-1], 0)
+        src = ops[1] if len(ops) > 1 else None
+        if m == "dup" and isinstance(src, RegOp) and size:
+            if src.info.cls.value == "gpr":
+                v = self.value(src)
+                return size, (None if v is None else v & ((1 << (8 * size)) - 1),) * (16 // size)
+            return size, (self.fregs.get(src.info.canonical),) * (16 // size)  # dup v.4s, v17.s[0]
+        if m == "movi":
+            return 8, (0, 0)
+        if m == "mov" and isinstance(src, RegOp):
+            return self.vregs.get(src.info.canonical)
+        if m in {"cmeq", "fcmeq", "fcmgt", "fcmge"} and size and isinstance(src, RegOp):
+            other = ops[2]
+            assert isinstance(other, RegOp)
+            floats = m.startswith("f")
+            test = _COMPARE[m.removeprefix("f")]
+            ones = (1 << (8 * size)) - 1
+            out = tuple(
+                None if a is None or b is None else ones if test(a, b) else 0
+                for a, b in zip(self.lanes(src, size, floats), self.lanes(other, size, floats), strict=True)
+            )
+            return size, out
+        if m == "mvn" and isinstance(src, RegOp):
+            got = _repack(self.vregs.get(src.info.canonical), 1)
+            return None if got is None else (1, tuple(~v & 0xFF if isinstance(v, int) else None for v in got[1]))
+        if m == "shrn" and isinstance(src, RegOp) and isinstance(ops[2], ImmOp):
+            wide = _LANE_SIZE[src.name.split(".")[-1]]
+            shift, half = ops[2].value, (1 << (4 * wide)) - 1
+            lanes = self.lanes(src, wide, False)
+            low = tuple(None if v is None else (int(v) >> shift) & half for v in lanes)
+            return wide // 2, low + (0,) * len(low)  # the upper 64 bits: zero
+        return None
+
     def _float(self, instr: IrInstr) -> None:
         m, ops = instr.mnemonic, instr.operands
         dest = ops[0]
@@ -294,6 +371,40 @@ class A64Machine(_Machine):
         if result is not None and single:
             result = _f32(result)
         self.fregs[dest.info.canonical] = result
+
+
+# a NEON register: (lane size, lanes); lane size 0: (address,) of a ldr q, read when used
+type _Vec = tuple[int, tuple[int | float | None, ...]]
+_LANE_SIZE = {"16b": 1, "8b": 1, "8h": 2, "4h": 2, "4s": 4, "2s": 4, "2d": 8}
+_COMPARE: dict[str, Callable[[float, float], bool]] = {
+    "cmeq": lambda a, b: a == b, "cmgt": lambda a, b: a > b, "cmge": lambda a, b: a >= b,
+}  # fmt: skip
+
+
+def _repack(vec: _Vec | None, size: int) -> _Vec | None:
+    """Integer lanes regrouped into lanes of `size` bytes (little-endian), None if unknown."""
+    if vec is None or vec[0] == 0:
+        return None
+    ints = [v for v in vec[1] if isinstance(v, int)]
+    if len(ints) != len(vec[1]):
+        return None if not ints else _partial(vec, size)
+    raw = sum(v << (8 * vec[0] * k) for k, v in enumerate(ints))
+    return size, tuple((raw >> (8 * size * k)) & ((1 << (8 * size)) - 1) for k in range(16 // size))
+
+
+def _partial(vec: _Vec, size: int) -> _Vec | None:
+    """Some lanes unknown: a lane of `size` bytes is known when every byte of it is."""
+    if size < vec[0] or any(isinstance(v, float) for v in vec[1]):
+        return None
+    per = size // vec[0]
+    out: list[int | float | None] = []
+    for k in range(16 // size):
+        part = vec[1][k * per : (k + 1) * per]
+        if any(v is None for v in part):
+            out.append(None)
+        else:
+            out.append(sum(int(v or 0) << (8 * vec[0] * j) for j, v in enumerate(part)))
+    return size, tuple(out)
 
 
 def _access(instr: IrInstr) -> int:
