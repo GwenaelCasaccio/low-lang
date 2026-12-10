@@ -949,8 +949,12 @@ et `@expect(bottleneck == atomiques)` en fait un contrat. Ce que le modèle ne v
 un load de la cellule qu'une opération verrouillée vient d'écrire l'attend plus longtemps
 (34 cycles mesurés par tour pour `lock xadd` puis un load de la même cellule, 18 simulés), et du
 travail entier indépendant ne s'y superpose qu'en partie (40 `add` à côté d'un `lock add` :
-25 cycles mesurés, 18 simulés). Sur le Neoverse N2, les coûts (`ldaddal`, `casal`, `dmb`) sont
-des estimations, que le job arm64 de la CI mesure.
+25 cycles mesurés, 18 simulés).
+
+Sur le Neoverse N2 (mesuré par le job arm64 de la CI) : `ldaddal` sur une cellule 13 cycles par
+tour (12,97), le ticket 12,98, une écriture puis `dmb ish` 11,98 ; le simulateur donne 13, 13
+et 12. Deux cellules : 19,96 mesurés, 26 simulés : le N2 superpose en partie des atomiques sur
+des lignes différentes, ce que le modèle (une à la fois) ne fait pas encore.
 
 ### Constantes, globales, chaînes, tableaux locaux
 

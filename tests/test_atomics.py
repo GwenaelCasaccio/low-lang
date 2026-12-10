@@ -129,11 +129,21 @@ def test_locked_operations_are_serialized_as_measured(name: str, ua: Uarch, meas
     assert bound == "atomiques"
 
 
-def test_n2_atomics_are_serialized_too() -> None:
-    one, _ = _cycles("count_shared", NEOVERSE_N2)
-    two, bound = _cycles("two_counters", NEOVERSE_N2)
-    assert two == pytest.approx(2 * one, rel=0.05)
+@pytest.mark.parametrize(
+    ("name", "measured"),
+    [("count_shared", 12.97), ("tickets", 12.98), ("publish", 11.98)],  # the CI's N2 (cntvct_el0)
+)
+def test_n2_atomics_as_measured(name: str, measured: float) -> None:
+    cycles, bound = _cycles(name, NEOVERSE_N2)
+    assert cycles == pytest.approx(measured, rel=0.05)
     assert bound == "atomiques"
+
+
+def test_n2_two_cells_are_modeled_one_at_a_time() -> None:
+    """Measured 19.96: the N2 overlaps atomics on two lines in part; the model does not (26)."""
+    one, _ = _cycles("count_shared", NEOVERSE_N2)
+    two, _ = _cycles("two_counters", NEOVERSE_N2)
+    assert two == pytest.approx(2 * one, rel=0.05)
 
 
 def test_a_counter_kept_in_a_register_is_not_serialized() -> None:
