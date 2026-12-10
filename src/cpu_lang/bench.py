@@ -491,7 +491,10 @@ def measure_whole(
             f"{fn.name}: l'horloge du cœur a changé pendant presque tous les essais ({rejected:.0f} refaits) : "
             "la machine est trop chargée pour une mesure, ou le cœur change sans cesse de fréquence"
         )
-    if ticks < max(SHORTEST * empty, MIN_TICKS):
+    # MIN_TICKS is counted at the core's clock (the TSC); a slower counter (cntvct_el0, 1 GHz
+    # on aarch64) reaches the same duration in fewer ticks
+    min_ticks = MIN_TICKS * min(1.0, ticks / cycles) if cycles > 0 else MIN_TICKS
+    if ticks < max(SHORTEST * empty, min_ticks):
         raise BenchError(
             f"{fn.name}: un appel dure {ticks:.0f} ticks, trop peu pour le TSC (un appel vide en coûte {empty:.0f}) : "
             f"augmente la taille dans @data ({counts[main]} itérations)"
