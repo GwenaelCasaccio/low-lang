@@ -331,13 +331,13 @@ def test_the_contracts_hold_on_the_neoverse_n2(example: str) -> None:
     assert all(li.modeled for r in reports for li in r.body)
 
 
-@pytest.mark.skipif(shutil.which("llvm-mca") is None, reason="llvm-mca absent")
 def _measured_not_llvm(r: object) -> bool:
     text, uops = getattr(r, "text", ""), getattr(r, "mca_uops", 0)
     indexed = text.startswith(("ldr", "str")) and not text.split()[1].startswith("q") and ", x" in text.split("[")[-1]
     return text.startswith(("fdiv", "fmov x")) or (indexed and getattr(r, "ours_uops", 0) == uops - 1)
 
 
+@pytest.mark.skipif(shutil.which("llvm-mca") is None, reason="llvm-mca absent")
 def test_the_n2_costs_are_llvms() -> None:
     """Latency and uop count of each instruction: as llvm-mca -mcpu=neoverse-n2 gives them
     (fdiv aside: LLVM counts its 10 cycles on V0 as 10 micro-ops, we as one uop holding V0)."""
