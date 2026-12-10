@@ -10,6 +10,9 @@ Ports (the SWOG's names):
   L0 L1 L2       : loads (L0 L1: also store addresses)
   D0 D1          : store data
 
+NEON (128 bits): the lanes are named in each operand (`fadd v16.4s, v17.4s, v18.4s`), costs
+keyed `fadd.v` (any lanes) or `fdiv.4s`; a q load is 6 cycles, 7 with a register offset.
+
 A load with a register offset (`ldr x9, [x19, x20, lsl #3]`) takes one more integer uop, as
 does the base update of a pre/post-indexed access (`ldp x29, x30, [sp], #48`). No uop cache
 entry is shared with fusion: LLVM models none (cmp + b.cc stay two instructions).
@@ -32,6 +35,7 @@ MUL = (_on(M0, M1),)
 BRANCH = (_on(B0, B1),)
 FP = (_on(V0, V1),)
 _DIV = "diviseur non pipeliné (modèle LLVM du N2)"
+_NEON_2 = ("fadd", "fsub", "fmaxnm", "fminnm", "faddp", "fmaxnmp", "fminnmp", "movi", "mov", "dup")  # 2 cycles
 _TRANSFER = "transfert entier -> flottant par M0 (modèle LLVM : occupe M0 3 cycles)"
 
 NEOVERSE_N2 = Uarch(
@@ -140,5 +144,14 @@ NEOVERSE_N2 = Uarch(
         "fcvtzs": Cost(FP, 3),
         "fcvtzu": Cost(FP, 3),
         "fcvt": Cost((_on(V0),), 3),
+        # --- NEON: 128-bit vectors (`fadd.v`: any lanes; `fdiv.4s`: four f32) ---
+        **{f"{m}.v": Cost(FP, 2) for m in _NEON_2},
+        "fmul.v": Cost(FP, 3),
+        "fmla.v": Cost(FP, 4, "multiplication-addition fusionnée : lit son accumulateur"),
+        "fmaxnmv.v": Cost(FP, 4, "réduction des 4 lanes"),
+        "fminnmv.v": Cost(FP, 4, "réduction des 4 lanes"),
+        "dup.v:vr": Cost((_on(M0),), 3, _TRANSFER, busy=3),
+        "fdiv.4s": Cost((_on(V0),), 10, _DIV, busy=10),
+        "fdiv.2d": Cost((_on(V0),), 15, _DIV, busy=15),
     },
 )

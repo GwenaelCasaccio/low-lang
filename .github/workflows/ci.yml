@@ -96,11 +96,13 @@ jobs:
       - name: CPU
         run: lscpu | grep -E "Model name|Vendor ID|^CPU\(s\)|L1d|L2|L3" || true
       - run: uv sync --locked
-      - name: Tests de vm.cl, compilés et exécutés nativement
-        run: uv run cpu-lang test examples/vm.cl --target aarch64
+      - name: Tests de vm.cl et vec128.cl (NEON), compilés et exécutés nativement
+        run: |
+          uv run cpu-lang test examples/vm.cl --target aarch64
+          uv run cpu-lang test examples/vec128.cl --target aarch64
       - name: Mesure (cntvct_el0) contre le simulateur du N2
         run: |
-          for f in structs data cores types vm; do
+          for f in structs data cores types vm vec128; do
             COLUMNS=200 uv run cpu-lang bench "examples/$f.cl" --target aarch64 2>&1 | tee -a bench.txt
           done
           {

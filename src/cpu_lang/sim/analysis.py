@@ -250,6 +250,14 @@ def vector_shape(loop: IrLoop) -> VectorShape:
         if not widths:
             continue
         m = i.mnemonic
+        names = [o.name for o in i.operands if isinstance(o, RegOp) and o.info.cls is RegClass.VEC]
+        if not names[0].startswith(("x", "y", "z")):  # aarch64: NEON names its lanes (v16.4s), q16 is 128 bits
+            if any("." in n or n.startswith("q") for n in names):
+                packed += 1
+                bits = max(bits, *widths)
+            else:
+                scalar += 1  # s16, d16: one float
+            continue
         if not m.startswith("v"):
             legacy += 1
         if m.endswith(_SCALAR_SUFFIX) and not m.startswith("vbroadcast") and not m.startswith("vcvt"):

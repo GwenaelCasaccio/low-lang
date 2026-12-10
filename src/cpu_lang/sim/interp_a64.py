@@ -3,7 +3,9 @@
 Same model as for x86 (interp.py): integer registers and flags followed exactly, memory read
 from the described buffers (@data) and from the qwords written at known addresses (the frame:
 spills, saved registers), unknown values propagated. Floats are followed when they come from
-constants and integers (fmov, scvtf); a float loaded from memory is unknown.
+constants and integers (fmov, scvtf); a float loaded from memory is unknown. A NEON vector
+(v16.4s, a q register) is not followed lane by lane: its value is unknown, its accesses (16
+bytes) are.
 
 Calls write no memory (the return address goes to x30, saved by the callee's own stp).
 """
@@ -137,6 +139,11 @@ class A64Machine(_Machine):
         if m.startswith(("str", "stp")):
             self._store(instr)
             return
+        if any(isinstance(o, RegOp) and "." in o.name for o in ops):  # NEON: fadd v16.4s, faddp s0, v0.2s
+            dest = ops[0]
+            assert isinstance(dest, RegOp)
+            self.fregs[dest.info.canonical] = None
+            return
         if m.startswith("f") or m in {"scvtf", "ucvtf"}:
             self._float(instr)
             return
@@ -216,6 +223,9 @@ class A64Machine(_Machine):
         size = _access(instr) // len(dests)
         address = self.address(mem)
         for k, dest in enumerate(dests):
+            if size == 16:  # ldr q16: four lanes, not followed
+                self.fregs[dest.info.canonical] = None
+                continue
             raw = self.load(address + k * size, size)
             if dest.info.cls.value == "vec":
                 self.fregs[dest.info.canonical] = None if raw is None else _from_bits(raw, size)
@@ -232,6 +242,10 @@ class A64Machine(_Machine):
         address = self.address(mem)
         for k, src in enumerate(srcs):
             at = address + k * size
+            if size == 16:  # str q16: the 16 bytes are no longer known
+                for q in self._overlapping(at, size):
+                    self.stack[q] = None
+                continue
             if src.info.cls.value == "vec":
                 f = self.fregs.get(src.info.canonical)
                 value = None if f is None else _to_bits(f, size)

@@ -1,7 +1,8 @@
 """aarch64 (AAPCS64, Linux): instruction selection and assembly for the portable part of the
 language: integers of every width, bool, f32 / f64 scalars, typed pointers and struct fields,
 globals and strings, local arrays, functions, direct and indirect calls (the libc included),
-if / while / do / for, && || !, break / continue.
+if / while / do / for, && || !, break / continue, and NEON vectors of 128 bits (f32x4, f64x2:
+the lanes named in each operand, fmla, faddp / fmaxnmv across the lanes; f32x8 is refused).
 
 A separate selection, not a translation of the x86 one: what the machine does differently is
 what the language is there to show. Three-operand instructions (`add x9, x19, x20`), no flags
@@ -80,6 +81,23 @@ def _is_float(t: Type | None) -> bool:
     return t is not None and t.scalar
 
 
+def _is_vec(t: Type | None) -> bool:
+    """A NEON vector: f32x4 (v16.4s), f64x2 (v16.2d)."""
+    return t is not None and t.cls is RegClass.VEC and not t.scalar
+
+
+def _lanes(reg: str, t: Type) -> str:
+    """v16.4s (four f32), v16.2d (two f64): NEON names the lanes in each operand."""
+    return f"{reg}.4s" if t.elem == "f32" else f"{reg}.2d"
+
+
+def _check_vec(t: Type, line: int) -> None:
+    if t.bits != 128 or t.elem not in {"f32", "f64"}:
+        msg = (f"aarch64 : {t.name} fait {t.bits} bits, un registre NEON en a 128 : "
+               "f32x4 ou f64x2 (deux vecteurs pour 256 bits)")  # fmt: skip
+        raise UnsupportedError(line, msg)
+
+
 def _view(reg: str, t: Type | None) -> str:
     """The name of `reg` for a value of type t: d8 / s8 (an integer: its 64-bit name)."""
     if reg.startswith("v"):
@@ -149,7 +167,7 @@ class _Fn:
 
     # --- registers ------------------------------------------------------------------------
     def temp(self, t: Type | None = None) -> str:
-        pool = self.free_fp if _is_float(t) else self.free
+        pool = self.free_fp if _is_float(t) or _is_vec(t) else self.free
         if not pool:
             msg = f"'{self.origin}' : plus de registre libre pour un résultat intermédiaire"
             raise UnsupportedError(self.line, msg)
@@ -172,8 +190,17 @@ class _Fn:
         t = exprs.type_of(kind)
         if reg_info(kind) is not None:
             raise UnsupportedError(line, f"'{name}: {kind}' nomme un registre x86 : propre à x86_64")
-        if t is None or (t.cls is RegClass.VEC and not t.scalar):
+        if t is None:
             raise _not_yet(line, f"le type {kind}")
+        if _is_vec(t):  # a whole register: v31, v30... (from the end of the temporaries)
+            _check_vec(t, line)
+            if name in self.addressed:
+                raise _not_yet(line, f"&{name} : l'adresse d'un vecteur")
+            if len(self.free_fp) < 4:
+                raise UnsupportedError(line, f"'{name}: {kind}' : plus de registre v libre")
+            self.types[name] = t
+            self.homes[name] = self.free_fp.pop()
+            return
         self.types[name] = t
         pool, used = (FP_SAVED, self.saved_fp) if t.scalar else (AARCH64.saved_gpr, self.saved)
         reg = next((r for r in pool if r not in used), None) if name not in self.addressed else None
@@ -208,6 +235,9 @@ class _Fn:
                 return exprs.type_of(sig.ret) if sig is not None and sig.ret else None
             case s.AddrOf() | s.Ref():
                 return PTR
+            case s.Call(fn, arg) if fn in exprs.HORIZONTAL:  # hsum(v): one lane's type
+                vt = self.type_of(arg)
+                return TYPES.get(vt.elem) if vt is not None and vt.elem is not None else None
             case _InReg(kind=held):
                 return held
         return None
@@ -277,6 +307,8 @@ class _Fn:
         """The register holding e, computed as type t (the destination's); `dest`: computed
         there (a variable's own register, an argument register)."""
         t = t or self.type_of(e) or U64
+        if _is_vec(t):
+            return self.vec_value(e, t, dest)
         if _is_float(t):
             return self.float_value(e, t, dest)
         match e:
@@ -394,7 +426,120 @@ class _Fn:
                 reg = dest or self.temp(t)
                 self.emit("fmov", RegOp(_view(reg, t)), RegOp(_view("v0", t)))
                 return _Val(reg, dest is None)
+            case s.Call(fn, arg) if fn in exprs.HORIZONTAL:
+                return self.horizontal(fn, arg, t, dest)
         raise _not_yet(self.line, f"l'expression flottante '{e}'")
+
+    # --- NEON -----------------------------------------------------------------------------
+    def vec_value(self, e: _Expr, t: Type, dest: str | None) -> _Val:
+        """A vector of 128 bits: one instruction for all its lanes (fadd v16.4s, v17.4s, v18.4s)."""
+        _check_vec(t, self.line)
+        match e:
+            case s.Name(n) if n in self.homes:
+                home = self.home(n)
+                assert isinstance(home, str)
+                if dest is not None and dest != home:  # a vector copy: mov v.16b (fmov moves a lane)
+                    self.emit("mov", RegOp(f"{dest}.16b"), RegOp(f"{home}.16b"))
+                    return _Val(dest, False)
+                return _Val(home, False)
+            case _InReg(reg):
+                if dest is not None and dest != reg:
+                    self.emit("mov", RegOp(f"{dest}.16b"), RegOp(f"{reg}.16b"))
+                    return _Val(dest, False)
+                return _Val(reg, False)
+            case s.Imm(0) | s.FloatLit(0.0):
+                reg = dest or self.temp(t)
+                self.emit("movi", RegOp(f"{reg}.2d"), ImmOp(0))
+                return _Val(reg, dest is None)
+            case s.BinOp("+", lhs, rhs) if _product(rhs) or _product(lhs):  # c + a * b: fmla
+                prod, add = (rhs, lhs) if _product(rhs) else (lhs, rhs)
+                assert isinstance(prod, s.BinOp)
+                return self.fma(prod, add, t, dest)
+            case s.BinOp(op, lhs, rhs) if op in _FP_OPS:
+                if self.need(rhs) > self.need(lhs):
+                    b = self.value(rhs, t)
+                    a = self.value(lhs, t)
+                else:
+                    a = self.value(lhs, t)
+                    b = self.value(rhs, t)
+                self.release(a)
+                self.release(b)
+                out = dest or self.temp(t)
+                self.emit(_FP_OPS[op], RegOp(_lanes(out, t)), RegOp(_lanes(a.reg, t)), RegOp(_lanes(b.reg, t)))
+                return _Val(out, dest is None)
+            case s.BinOp(op) if op in s.COMPARISONS:
+                raise _not_yet(self.line, f"le masque de comparaison '{e}' (fcmgt...)")
+            case s.Index():
+                reg = dest or self.temp(t)
+                self.load_vec(e, reg, t)
+                return _Val(reg, dest is None)
+            case s.Call("splat", arg):  # one f32 into the four lanes: dup v16.4s, v17.s[0]
+                st = self.type_of(arg)
+                if st is None or not st.scalar or st.elem != t.elem:
+                    raise UnsupportedError(self.line, f"splat({arg}) : un scalaire {t.elem} vers {t.name}")
+                a = self.value(arg, st)
+                self.release(a)
+                out = dest or self.temp(t)
+                lane = f"{a.reg}.s[0]" if t.elem == "f32" else f"{a.reg}.d[0]"
+                self.emit("dup", RegOp(_lanes(out, t)), RegOp(lane))
+                return _Val(out, dest is None)
+        raise _not_yet(self.line, f"l'expression vectorielle '{e}'")
+
+    def fma(self, prod: s.BinOp, add: _Expr, t: Type, dest: str | None) -> _Val:
+        """c + a * b: fmla, which adds to its destination (one rounding, like vfmadd231)."""
+        a = self.value(prod.lhs, t)
+        b = self.value(prod.rhs, t)
+        if dest is not None and isinstance(add, s.Name) and self.homes.get(add.ident) == dest:
+            out = dest  # v = v + a * b: in place
+        else:
+            out = self.temp(t)
+            self.value(add, t, dest=out)
+        self.emit("fmla", RegOp(_lanes(out, t)), RegOp(_lanes(a.reg, t)), RegOp(_lanes(b.reg, t)))
+        self.release(a)
+        self.release(b)
+        if dest is not None and out != dest:
+            self.emit("mov", RegOp(f"{dest}.16b"), RegOp(f"{out}.16b"))
+            self.release(_Val(out, True))
+            return _Val(dest, False)
+        return _Val(out, dest is None)
+
+    def horizontal(self, fn: str, arg: s.Expr, t: Type, dest: str | None) -> _Val:
+        """Across the lanes, to a scalar. f32x4: faddp (pairs: 4 -> 2), faddp (2 -> 1);
+        fmaxnmv / fminnmv in one instruction. f64x2: one pairwise instruction (faddp d16, v17.2d)."""
+        vt = self.type_of(arg)
+        if not _is_vec(vt) or vt is None:
+            raise UnsupportedError(self.line, f"{fn}({arg}) : un vecteur (f32x4, f64x2) est attendu")
+        _check_vec(vt, self.line)
+        v = self.value(arg, vt)
+        self.release(v)
+        out = dest or self.temp(t)
+        st = TYPES[vt.elem or "f32"]
+        if vt.elem == "f32":
+            if fn == "hsum":
+                self.emit("faddp", RegOp(f"{out}.4s"), RegOp(f"{v.reg}.4s"), RegOp(f"{v.reg}.4s"))
+                self.emit("faddp", RegOp(_view(out, st)), RegOp(f"{out}.2s"))
+            else:
+                self.emit("fmaxnmv" if fn == "hmax" else "fminnmv", RegOp(_view(out, st)), RegOp(f"{v.reg}.4s"))
+        else:
+            m = {"hsum": "faddp", "hmax": "fmaxnmp", "hmin": "fminnmp"}[fn]
+            self.emit(m, RegOp(_view(out, st)), RegOp(f"{v.reg}.2d"))
+        if st.elem != t.elem:
+            raise UnsupportedError(self.line, f"{fn}({arg}) est {st.name}, pas {t.name}")
+        return _Val(out, dest is None)
+
+    def load_vec(self, idx: s.Index, dest: str, t: Type) -> None:
+        """v = a[i]: the 16 bytes from a[i] on (4 f32, 2 f64), into a q register. Its register
+        offset is scaled by 16 or not at all: a[i] with i counted in f32 needs an add first."""
+        self.lanes_of(idx, t)
+        at, held = self.address(idx, access=16)
+        self.emit("ldr", RegOp(f"q{dest[1:]}"), at)
+        for v in held:
+            self.release(v)
+
+    def lanes_of(self, idx: s.Index, t: Type) -> None:
+        elem = self.element(idx)[0]
+        if elem.name != t.elem:
+            raise UnsupportedError(self.line, f"'{idx}' : des {elem.name}, pas des lanes de {t.name}")
 
     def global_value(self, name: str, t: Type, dest: str | None) -> _Val:
         """A global scalar, read in place: adrp for its page, then a load at :lo12:."""
@@ -543,10 +688,16 @@ class _Fn:
             k = self.value(s.Imm(disp), U64)
             held.append(k)
             return MemOp(base.reg, k.reg), held
-        i = self.value(idx.index, U64)
-        held.append(i)
+        index: s.Expr = idx.index
         if size == access and offset == 0:  # the index scaled by the size of the access
+            i = self.value(index, U64)
+            held.append(i)
             return MemOp(base.reg, i.reg, scale=size), held
+        match index:  # a[i + 4] (ldr q): the constant goes to the displacement, [x9, #16]
+            case s.BinOp("+", rest, s.Imm(n)) if 0 <= (d := n * size + offset) < 4096 * access and d % access == 0:
+                index, offset = rest, d
+        i = self.value(index, U64)
+        held.append(i)
         addr = self.temp()
         if size & (size - 1) == 0:
             self.emit("add", RegOp(addr), RegOp(base.reg), RegOp(i.reg), LabelOp(f"lsl #{size.bit_length() - 1}"))
@@ -610,6 +761,16 @@ class _Fn:
             self.release(v)
 
     def store_index(self, idx: s.Index, e: _Expr) -> None:
+        vt = self.type_of(e)
+        if _is_vec(vt) and vt is not None:  # a[i] = v: 16 bytes from a[i] on (str q16)
+            _check_vec(vt, self.line)
+            self.lanes_of(idx, vt)
+            vv = self.value(e, vt)
+            at, held = self.address(idx, access=16)
+            self.emit("str", RegOp(f"q{vv.reg[1:]}"), at)
+            for h in [vv, *held]:
+                self.release(h)
+            return
         t = self.element(idx)[0]
         v = self.value(e, t)
         at, held = self.address(idx)
@@ -660,6 +821,10 @@ class _Fn:
         """Arguments in x0-x7 and v0-v7, counted apart (AAPCS64), each computed straight into
         its register: nothing else lives there meanwhile. Returns the type of the result."""
         sig = self.signature(c)
+        if any(_is_vec(t) for t in self.types.values()):
+            msg = ("aarch64 : un appel dans une fonction qui a des vecteurs : ils sont dans v16-v31, "
+                   "qu'un appel ne préserve pas (de v8-v15, seule la moitié basse l'est)")  # fmt: skip
+            raise UnsupportedError(self.line, msg)
         kinds = [exprs.type_of(p.kind) for p in sig.params] if sig is not None else []
         ints = floats = 0
         for k, a in enumerate(c.args):
@@ -833,7 +998,7 @@ class _Fn:
             case s.Return(value):
                 if value is not None:
                     t = exprs.type_of(self.f.ret or "u64") or U64
-                    self.value(value, t, dest="v0" if _is_float(t) else "x0")
+                    self.value(value, t, dest="v0" if _is_float(t) or _is_vec(t) else "x0")
                     if not _is_float(t):
                         self.narrowed("x0", t, value)
                 self.emit("b", LabelOp(f".L{self.f.name}_ret"))
@@ -1021,6 +1186,10 @@ def _slot(offset: int) -> MemOp:
     return MemOp("x29", None, disp=offset)
 
 
+def _product(e: _Expr) -> bool:
+    return isinstance(e, s.BinOp) and e.op == "*"
+
+
 def _plain(e: s.Expr) -> bool:
     return isinstance(e, (s.Name, s.Imm))
 
@@ -1083,6 +1252,8 @@ def lower(f: s.Function, signatures: dict[str, s.Function], globals_: dict[str, 
         fn.declare(d.name, d.kind, d.line)
     if f.ret is not None and exprs.type_of(f.ret) is None and exprs.ret_kinds(f.ret) is None:
         raise _not_yet(f.line, f"le résultat {f.ret}")
+    if _is_vec(rt := exprs.type_of(f.ret or "")) and rt is not None:
+        _check_vec(rt, f.line)
     end = fn.slot(fn.slots)
     for name, (elem, count) in fn.arrays.items():  # local arrays above the slots, each aligned
         size, align = ELEM_SIZE[elem] * count, 16  # like sp: an array's start may be given to `align 16`
@@ -1106,7 +1277,7 @@ def lower(f: s.Function, signatures: dict[str, s.Function], globals_: dict[str, 
     params: dict[str, str] = {}
     for p in f.params:  # each parameter to its home
         t = fn.types[p.name]
-        if _is_float(t):
+        if _is_float(t) or _is_vec(t):
             src, floats = f"v{floats}", floats + 1
         else:
             if ints == len(AARCH64.arg_gpr):
@@ -1114,6 +1285,9 @@ def lower(f: s.Function, signatures: dict[str, s.Function], globals_: dict[str, 
             src, ints = AARCH64.arg_gpr[ints], ints + 1
         params[p.name] = src
         home = fn.homes[p.name]
+        if _is_vec(t):  # q0 -> its register (v31...)
+            fn.emit("mov", RegOp(f"{home}.16b"), RegOp(f"{src}.16b"))
+            continue
         if _is_float(t):
             if isinstance(home, str):
                 fn.emit("fmov", RegOp(_view(home, t)), RegOp(_view(src, t)))
@@ -1138,8 +1312,8 @@ def lower(f: s.Function, signatures: dict[str, s.Function], globals_: dict[str, 
         fn.emit("add", RegOp("xsp"), RegOp("xsp"), ImmOp(frame))
     fn.emit("ret")
     ir = IrFunction(f.name, body, f.line, source=f.source, module=f.module, ret=f.ret)
-    ir.allocated = {v: _view(h, fn.types[v]) if isinstance(h, str) else f"[x29, #{fn.slot(h)}]"
-                    for v, h in fn.homes.items()}  # fmt: skip
+    ir.allocated = {v: (_lanes(h, fn.types[v]) if _is_vec(fn.types[v]) else _view(h, fn.types[v]))
+                    if isinstance(h, str) else f"[x29, #{fn.slot(h)}]" for v, h in fn.homes.items()}  # fmt: skip
     ir.allocated |= {a: f"[x29, #{at}]" for a, at in fn.array_at.items()}
     # like x86: a parameter is named by the register it lives in, entry_regs gives the ABI one
     # (the simulator places a buffer in x21 and copies it to x2, where the caller puts it)

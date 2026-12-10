@@ -83,6 +83,9 @@ def _build_a64() -> dict[str, RegInfo]:
     for k in range(32):
         for view, bits in (("v", 128), ("q", 128), ("d", 64), ("s", 32)):
             regs[f"{view}{k}"] = RegInfo(f"{view}{k}", f"v{k}", RegClass.VEC, bits, False)
+        # NEON: the lanes named in the operand (v16.4s: four f32), one lane (v16.s[0]: for dup)
+        for lanes, bits in ((".4s", 128), (".2d", 128), (".16b", 128), (".2s", 64), (".s[0]", 32), (".d[0]", 64)):
+            regs[f"v{k}{lanes}"] = RegInfo(f"v{k}{lanes}", f"v{k}", RegClass.VEC, bits, False)
     return regs
 
 

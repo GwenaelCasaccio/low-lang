@@ -1251,7 +1251,7 @@ Les temporaires suivent maintenant la vivacité au point courant :
 Depuis, 1200 programmes aléatoires sur 1200 (graines 0, 1000, 2000, 3000) sont identiques à
 l'évaluation Python, sans refus.
 
-### Une deuxième cible : aarch64 (en cours)
+### Une deuxième cible : aarch64
 
 ```
 cpu-lang test prog.cl --target aarch64      # assemblé pour aarch64, exécuté sous qemu-aarch64
@@ -1312,8 +1312,33 @@ comptent à part (x0-x7, v0-v7), y compris pour `printf`.
 Vérifié sous qemu : 1300 programmes du fuzz identiques à l'évaluation Python ; les 31
 programmes de la suite de tests qui ne nomment pas la machine passent les mêmes tests sur
 les deux cibles (aucune différence). Restent refusés, avec la raison : les vecteurs
-(`f32x8`, `u8x32` : étape 6, NEON ; donc aussi `std.str` et `regvm.cl`), et ce qui est
-propre à x86 par nature (un registre nommé, `[rsp + 8]`, une instruction écrite à la main).
+de 256 bits (`f32x8`, `u8x32` : NEON en a 128 ; donc aussi `std.str` et `regvm.cl`), et ce
+qui est propre à x86 par nature (un registre nommé, `[rsp + 8]`, une instruction écrite à
+la main).
+
+**Les vecteurs : NEON, 128 bits.** `f32x4` (4 flottants) et `f64x2` (2 doubles) existent sur
+les deux cibles : un xmm sur x86, un registre v de NEON sur aarch64. NEON nomme les lanes dans
+chaque opérande ; `c + a * b` devient `fmla`, qui ajoute à son accumulateur ; `splat`, `hsum`,
+`hmax` / `hmin`, `min` / `max`, `a[i]` (les 16 octets à partir de a[i]) et `a[i] = v` sont
+pris en charge. `examples/vec128.cl` passe ses tests sur les deux cibles, et l'assembleur
+montre ce qui diffère :
+
+```
+    vmovups xmm1, [rdi + rax*4]               x86 : l'index multiplié par 4 dans l'adresse,
+    vfmadd231ps xmm0, xmm1, [rsi + rax*4]     un opérande en mémoire : 5 instructions par tour
+    add x9, x19, x22, lsl #2                  aarch64 : un ldr q multiplie son index par 16
+    ldr q16, [x9]                             ou pas du tout : un add par chargement,
+    add x9, x20, x22, lsl #2                  et rien en mémoire dans le calcul
+    ldr q17, [x9]
+    fmla v31.4s, v16.4s, v17.4s               8 instructions par tour
+    faddp v0.4s, v31.4s, v31.4s / faddp s0, v0.2s   hsum : par paires, 4 -> 2 -> 1
+```
+
+Le 256 bits de x86 (`f32x8`) est refusé sur aarch64 plutôt que découpé en deux registres en
+silence : la largeur de la machine reste visible. Un vecteur vit dans v16-v31, qu'un appel
+ne préserve pas (de v8-v15, seule la moitié basse l'est) : une fonction qui a des vecteurs
+et fait un appel est refusée. Pas encore : les masques de comparaison (`fcmgt`), les lanes
+entières.
 
 **Le simulateur sur aarch64.** `cpu-lang sim prog.cl --target aarch64` simule les boucles sur
 un modèle du **Neoverse N2** (`neoverse_n2`, choisi d'office pour cette cible ; un fichier
@@ -1331,6 +1356,11 @@ change est dit par la cible :
   des stores). Un load avec index registre (`ldr x9, [x19, x22, lsl #3]`) prend un uop entier
   de plus, la mise à jour de la base d'un `[sp], #48` aussi ; `cmp` et `b.lo` restent deux
   instructions (pas de fusion) ;
+- NEON : `fadd` / `fmul` / `fmla` (2, 3, 4 cycles) sur V0-V1, `fdiv` sur V0 seul (10
+  cycles pour `.4s`, 15 pour `.2d`), un `ldr q` en 6 cycles et un uop entier de plus avec
+  un index registre. Dans `vec128.cl`, `dot` (un accumulateur) attend 4 cycles par tour la
+  `fmla` précédente ; `dot4` (quatre) fait quatre fois le travail en 4,6 cycles, limité
+  par le front-end (5 instructions par cycle) ;
 - le code a une taille fixe (4 octets par instruction) : pas besoin d'assembleur pour placer
   les lignes de code, l'uop cache du N2 (1,5 K macro-ops) en livre 8 par cycle, le
   renommage 5.
@@ -1350,7 +1380,7 @@ chacun sur le N2), comme `rdtsc` sur x86. Sur une machine arm64 le programme est
 par le `cc` du système ; ailleurs par le compilateur croisé et exécuté sous qemu, et le
 rapport prévient que ces temps sont ceux de l'émulateur. La CI a un job sur le runner arm64
 de GitHub (`ubuntu-24.04-arm`, un Azure Cobalt 100 : des cœurs Neoverse N2) : il exécute
-les tests de `vm.cl` nativement, puis mesure les exemples portables contre le simulateur
+les tests de `vm.cl` et `vec128.cl` nativement, puis mesure les exemples portables contre le simulateur
 et publie le tableau dans le résumé du job.
 
 Outils : `sudo apt install gcc-aarch64-linux-gnu qemu-user` (le compilateur croisé lie avec

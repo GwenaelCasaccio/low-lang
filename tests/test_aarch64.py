@@ -61,9 +61,31 @@ def test_aarch64_instruction_selection() -> None:
     assert "ldp x29, x30, [sp], #48" in text and "\n    ret" in text
 
 
-def test_aarch64_refuses_what_it_does_not_have_yet() -> None:
+def test_aarch64_refuses_256_bit_vectors() -> None:
+    """NEON has 128 bits: f32x8 (a ymm on x86) is refused, f32x4 / f64x2 are offered."""
     _, diags = sema.analyze(parser.parse("fn f(x: f32x8) -> f32x8 {\n    return x\n}\n"), target=AARCH64)
-    assert any("aarch64 : le type f32x8 pas encore" in d.message for d in diags)
+    assert any("f32x8 fait 256 bits, un registre NEON en a 128" in d.message for d in diags)
+
+
+def test_neon_instruction_selection() -> None:
+    """examples/vec128.cl: lanes named in the operands, fmla for c + a * b, a q load whose
+    index needs an add (scaled by 16 or not at all), the constant of a[i + 4] in the
+    displacement, the horizontal sum in two faddp."""
+    path = Path(__file__).parent.parent / "examples" / "vec128.cl"
+    program, diags = sema.analyze(parser.parse(path.read_text(), base=path.parent), target=AARCH64)
+    assert not diags, diags
+    text = codegen.generate(program, "vec128.cl")
+    assert "fmla v31.4s, v16.4s, v17.4s" in text
+    assert "add x9, x19, x22, lsl #2" in text and "ldr q16, [x9]" in text
+    assert "ldr q17, [x9, #16]" in text
+    assert "faddp v0.4s, v31.4s, v31.4s" in text and "faddp s0, v0.2s" in text
+    assert "dup v31.4s, v8.s[0]" in text and "fmaxnmv s0, v31.4s" in text and "movi v31.2d, #0" in text
+
+
+def test_a_vector_does_not_live_across_a_call() -> None:
+    source = "extern fn g()\nfn f() {\n    var v: f32x4 = 0\n    g()\n}\n"
+    _, diags = sema.analyze(parser.parse(source), target=AARCH64)
+    assert any("qu'un appel ne préserve pas" in d.message for d in diags)
 
 
 def test_a_file_for_x86_is_not_compiled_for_aarch64() -> None:
@@ -227,6 +249,15 @@ def test_hello_on_aarch64(tmp_path: Path) -> None:
 
 
 @needs_qemu
+def test_neon_on_aarch64() -> None:
+    """examples/vec128.cl: f32x4 and f64x2 computed by NEON, the same results as on x86."""
+    path = Path(__file__).parent.parent / "examples" / "vec128.cl"
+    outcomes, diags, _ = testing.run(path, target="aarch64")
+    assert not [d for d in diags if d.level.name == "ERROR"]
+    assert all(o.ok for o in outcomes) and outcomes
+
+
+@needs_qemu
 def test_the_bytecode_vm_on_aarch64() -> None:
     """examples/vm.cl: a match on the opcode (a jump table in .rodata, br), on both targets."""
     path = Path(__file__).parent.parent / "examples" / "vm.cl"
@@ -257,7 +288,7 @@ def _loops(nodes: list) -> list:  # type: ignore[type-arg]
     return out
 
 
-@pytest.mark.parametrize("example", ["cores.cl", "data.cl", "structs.cl", "types.cl", "vm.cl"])
+@pytest.mark.parametrize("example", ["cores.cl", "data.cl", "structs.cl", "types.cl", "vm.cl", "vec128.cl"])
 def test_the_interpreter_follows_both_targets_alike(example: str) -> None:
     """The simulator's interpreter on the aarch64 code: per loop, the same iterations, the same
     memory accesses (count) and the same branch outcomes as on the x86 code."""
@@ -286,7 +317,7 @@ def _program(example: str, target: str) -> Program:
     return program
 
 
-@pytest.mark.parametrize("example", ["cores.cl", "structs.cl", "data.cl"])
+@pytest.mark.parametrize("example", ["cores.cl", "structs.cl", "data.cl", "vec128.cl"])
 def test_the_contracts_hold_on_the_neoverse_n2(example: str) -> None:
     """The simulator on aarch64 code and the N2 model: the examples' @expect (false sharing,
     useful bytes, store forwarding, cycles) hold there too."""
@@ -308,7 +339,7 @@ def test_the_n2_costs_are_llvms() -> None:
     from cpu_lang.sim.lower import lower_body
 
     checked = 0
-    for example in ("structs.cl", "types.cl", "data.cl", "vm.cl"):
+    for example in ("structs.cl", "types.cl", "data.cl", "vm.cl", "vec128.cl"):
         for fn in _program(example, "aarch64").functions:
             for loop in fn.loops():
                 result = mca.compare(loop, lower_body(loop.instrs(), NEOVERSE_N2), NEOVERSE_N2)

@@ -6,7 +6,9 @@ The same uops as for x86 (sim/lower.py), with what aarch64 makes explicit:
     register (LLVM's N2 model; not for s / d registers),
   - a pre/post-indexed access (`[sp, #-48]!`, `[sp], #48`) updates its base: one integer uop,
   - the zero register (xzr, wzr) reads 0 and is never a dependency,
-  - b.cc, cset, csel read the flags (NZCV) written by cmp, tst, fcmp.
+  - b.cc, cset, csel read the flags (NZCV) written by cmp, tst, fcmp,
+  - NEON names its lanes in the operands (v16.4s): the cost `fadd.v`, `fdiv.4s`; fmla reads
+    its destination (the accumulator), a q load with a register offset takes an integer uop.
 No macro-fusion: cmp and b.cc stay two instructions (LLVM models none on the N2).
 """
 
@@ -20,7 +22,7 @@ from cpu_lang.uarch.model import Cost, Uarch
 
 _COMPARES = frozenset({"cmp", "tst", "fcmp"})  # write only the flags
 _READS_FLAGS = frozenset({"cset", "csel"}) | isa.JCC_A64
-_READS_DEST = frozenset({"movk"})  # inserts 16 bits: the rest of the register is kept
+_READS_DEST = frozenset({"movk", "fmla"})  # movk inserts 16 bits; fmla adds to its destination
 _NO_DEST = _COMPARES | isa.JCC_A64 | {"b", "br", "ret", "bl", "blr"}
 _LINK = "x30"
 
@@ -58,9 +60,9 @@ def _memory(instr: IrInstr, ua: Uarch) -> LoweredInstr:
     uops: list[Uop] = []
     notes = ["modèle LLVM du Neoverse N2"]
     fp = bool(regs) and regs[0].info.cls is RegClass.VEC
-    if mem.index is not None and not fp:  # [x19, x20, lsl #3]: the index added by an integer uop
+    if mem.index is not None and (not fp or size == 16):  # [x19, x20, lsl #3]: the index added by an integer uop
         uops.append(Uop(UopKind.EXEC, _alu(ua), 1, list(address)))
-        notes.append("adresse base + index décalé : un uop entier de plus")
+        notes.append("adresse base + index décalé : un uop entier de plus" + (" (registre q)" if fp else ""))
     if m.startswith("ld"):
         for k, r in enumerate(regs):
             lat = ua.load_latency_vec if r.info.cls is RegClass.VEC else ua.load_latency_gpr
@@ -101,7 +103,11 @@ def _lower_one(instr: IrInstr, ua: Uarch) -> LoweredInstr:
     m = instr.mnemonic
     if m.startswith(("ldr", "ldp", "str", "stp")):
         return _memory(instr, ua)
-    cost = ua.cost(m, shape(instr), _width(instr))
+    lanes = _lanes(instr)
+    if lanes is not None:  # NEON: fadd.4s, then fadd.v:<shape> (dup.v:vr from a w register), then fadd.v
+        cost = ua.costs.get(f"{m}.{lanes}") or ua.costs.get(f"{m}.v:{shape(instr)}") or ua.costs.get(f"{m}.v")
+    else:
+        cost = ua.cost(m, shape(instr), _width(instr))
     notes: list[str] = []
     modeled = cost is not None
     if cost is None:
@@ -136,6 +142,14 @@ def _lower_one(instr: IrInstr, ua: Uarch) -> LoweredInstr:
     if not uops:
         uops = [Uop(UopKind.ELIMINATED, frozenset(), 0, reg_srcs, [], writes)]
     return LoweredInstr([instr], uops, 1, notes, modeled, False)
+
+
+def _lanes(instr: IrInstr) -> str | None:
+    """The lanes of a NEON instruction (`v16.4s`: "4s"), None for a scalar one."""
+    for o in instr.operands:
+        if isinstance(o, RegOp) and "." in o.name:
+            return o.name.split(".", 1)[1]
+    return None
 
 
 def _width(instr: IrInstr) -> int:
