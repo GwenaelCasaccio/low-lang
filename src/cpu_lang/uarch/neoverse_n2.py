@@ -133,9 +133,9 @@ NEOVERSE_N2 = Uarch(
         # --- floating point (scalar) ---
         "fmov:vv": Cost(FP, 2),
         "fmov:vr": Cost((_on(M0),), 3, _TRANSFER, busy=3),
-        "fmov:rv": Cost(
-            (_on(M0),), 3, "transfert flottant -> entier par M0 (modèle LLVM : occupe M0 3 cycles)", busy=3
-        ),
+        # LLVM: M0 held 3 cycles; Arm's guide: V1, 2 cycles, pipelined. Measured on the CI's N2
+        # (search.cl): find 2.09, first_other 2.39 cycles per test; LLVM gives 3.00, this 1.99 / 2.41
+        "fmov:rv": Cost((_on(V1),), 2, "transfert flottant -> entier par V1 (guide d'Arm ; LLVM : M0 3 cycles)"),
         "fadd": Cost(FP, 2),
         "fsub": Cost(FP, 2),
         "fmaxnm": Cost(FP, 2),

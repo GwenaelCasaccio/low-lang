@@ -1420,8 +1420,10 @@ registre général, 4 bits par octet (`examples/search.cl`) :
 
 Pour `a[i] <= x` : `fcmge` (opérandes échangés) puis `mvn`, pour qu'un NaN arrête la recherche
 comme sur x86. L'interpréteur suit ces lanes (le vecteur qui arrête la boucle est le bon :
-501e tour pour 2001 dans `ramp(0, 1)`). Sur le N2, `fmov x, d` occupe M0 3 cycles (modèle de
-LLVM) : 3 cycles par test, la borne.
+501e tour pour 2001 dans `ramp(0, 1)`). Sur le N2 de la CI : 2,09 cycles par test de 16
+octets, 2,39 par test de 4 i32 ; le simulateur 1,99 et 2,41. Le modèle de LLVM fait occuper M0
+3 cycles à `fmov x, d` (3,00 par test) ; le guide d'Arm le place sur V1 en 2 cycles,
+pipeliné, et la mesure lui donne raison.
 
 **Le simulateur sur aarch64.** `cpu-lang sim prog.cl --target aarch64` simule les boucles sur
 un modèle du **Neoverse N2** (`neoverse_n2`, choisi d'office pour cette cible ; un fichier

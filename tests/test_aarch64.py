@@ -343,7 +343,8 @@ def test_the_n2_costs_are_llvms() -> None:
         for fn in _program(example, "aarch64").functions:
             for loop in fn.loops():
                 result = mca.compare(loop, lower_body(loop.instrs(), NEOVERSE_N2), NEOVERSE_N2)
-                assert [r.text for r in result.disagreements if not r.text.startswith("fdiv")] == []
+                # fdiv: see the docstring; fmov x <- d: Arm's guide, measured (neoverse_n2.py)
+                assert [r.text for r in result.disagreements if not r.text.startswith(("fdiv", "fmov x"))] == []
                 checked += len(result.instrs)
     assert checked > 50
 

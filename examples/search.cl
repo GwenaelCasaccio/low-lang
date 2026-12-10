@@ -5,7 +5,8 @@
 //   aarch64  NEON, 128 bits : fcmge / cmeq (+ mvn), shrn + fmov (NEON n'a pas de movemask :
 //            chaque lane réduite de moitié, le masque tient dans 64 bits), rbit + clz
 //
-// Sur le N2, fmov x <- d occupe M0 3 cycles (modèle LLVM) : 3 cycles par test, la borne.
+// Sur le N2 de la CI : find 2.09 cycles par test (16 octets), first_other 2.39 (4 i32) ; le
+// simulateur 1.99 et 2.41 (fmov x <- d sur V1 en 2 cycles, le guide d'Arm ; LLVM en dit 3).
 //
 //   cpu-lang sim examples/search.cl --target aarch64
 import std.str
@@ -16,7 +17,7 @@ fn first_above(a: ptr<f32>, n: u64, x: f32) -> u64 {
     var i: u64 = 0
     @vectorize
     @expect(golden_cove: cycles_per_iter <= 2)
-    @expect(neoverse_n2: cycles_per_iter <= 3)
+    @expect(neoverse_n2: cycles_per_iter <= 2.5)
     while (i < n && a[i] <= x) {
         i += 1
     }
@@ -29,7 +30,7 @@ fn first_other(a: ptr<i32>, n: u64, x: i32) -> u64 {
     var i: u64 = 0
     @vectorize
     @expect(golden_cove: cycles_per_iter <= 2)
-    @expect(neoverse_n2: cycles_per_iter <= 3)
+    @expect(neoverse_n2: cycles_per_iter <= 2.5)
     while (i < n && a[i] == x) {
         i += 1
     }
@@ -42,7 +43,7 @@ fn find(s: ptr<u8>, n: u64, c: u8) -> u64 {
     var i: u64 = 0
     @vectorize
     @expect(golden_cove: cycles_per_iter <= 2)
-    @expect(neoverse_n2: cycles_per_iter <= 3)
+    @expect(neoverse_n2: cycles_per_iter <= 2.5)
     while (i < n && s[i] != c) {
         i += 1
     }
