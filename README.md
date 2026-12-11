@@ -2477,8 +2477,9 @@ Les instructions passent par le front-end avant le renommage :
   exacte de chaque instruction (colonne « o »). Par exemple, `cmp rdx, 128` fait 7 octets,
   parce que 128 ne tient pas dans un immédiat signé de 8 bits. Le rapport indique aussi la taille
   de la boucle, les lignes de 64 octets qu'elle occupe et son alignement.
-- **uop cache (DSB)**, par défaut : 8 uops par cycle, et **un seul saut pris par cycle**. En
-  plus, un saut pris ne s'exécute que sur p6 (p0 ne traite que les sauts prédits non pris).
+- **uop cache (DSB)** : 8 uops par cycle, et **un seul saut pris par cycle**. Un saut pris
+  s'exécute sur p0 ou p6, comme un saut non pris (mesuré : 41 sauts pris par tour servis par
+  l'uop cache, `uops_dispatched` 30,8 sur p0 et 10,6 sur p6).
 - **Décodeurs legacy (MITE)**, avec `--frontend mite` (code trop gros pour l'uop cache, ou
   premier passage) : une fenêtre alignée de 32 octets par cycle, 6 instructions au plus. Une
   instruction à cheval sur deux fenêtres est décodée avec celle qui contient sa fin. Chaque saut
@@ -2487,9 +2488,10 @@ Les instructions passent par le front-end avant le renommage :
   le front-end s'arrête jusqu'à la résolution du saut.
 
 `examples/frontend.cl` : à données égales, un `if` dont le cas fréquent ne saute pas tourne à
-1,0 c/itér. ; écrit dans l'autre sens, il saute à chaque fois et passe à 2,0. Déroulée deux
-fois, la boucle descend à 1,5 c par élément. En décodage legacy, la première version passe à
-2,0 : la boucle (26 octets, début à +16) est à cheval sur deux fenêtres de 32 octets.
+1,0 c/itér. ; écrit dans l'autre sens, il saute à chaque fois : 2,0 depuis l'uop cache
+(`--frontend dsb`), 1,0 rejoué par le LSD (le cas par défaut, mesuré 1,07). Déroulée deux fois,
+3,0 et 1,5 (mesuré 1,6). En décodage legacy, la première version passe à 2,0 : la boucle (26
+octets, début à +16) est à cheval sur deux fenêtres de 32 octets.
 
 **Cache d'instructions.** Le rapport mesure l'empreinte du code exécuté (la boucle et les
 fonctions qu'elle appelle) : lignes de 64 octets, uops, sites de saut. Il la compare au L1i
@@ -2568,6 +2570,23 @@ maintenant les boucles à branchements conditionnels internes ; un `jmp` interne
 cache. Douze `add r, imm32` (7 octets, 4 par fenêtre de 32 o) coûtent 4,0 c/itér. par les
 décodeurs et 2,9 rejoués par le LSD (mesuré 2,86 à 2,92 : l'`add rax, 1` replié s'exécute aussi).
 Gracemont n'a pas de LSD dans le modèle.
+
+**Les sauts pris depuis le LSD** : deux par cycle, pas un. Blocs espacés par `.p2align 5`,
+chacun finissant par un `jcc` toujours pris, tout rejoué par le LSD :
+
+| sauts pris par tour | cycles | sauts pris par cycle |
+|--------------------:|-------:|---------------------:|
+| 2                   |   1,12 |                 1,78 |
+| 3                   |   1,61 |                 1,86 |
+| 5                   |   2,55 |                 1,96 |
+| 8                   |   4,05 |                 1,98 |
+
+Pour 8 sauts, `uops_dispatched` donne 4,00 sur p0 et 4,01 sur p6 : la limite est celle des
+deux ports de saut. Le saut arrière, lui, reste à un par cycle : une boucle de 1 à 6 uops
+tourne à 1,01 cycle par tour ; au-delà, le tour suivant démarre dans le même cycle (7 uops :
+1,23 ; 13 : 2,21). Le modèle suit les deux règles : `jumps_over` passe de 2,0 à 1,0 simulé
+(mesuré 1,07), `jumps_over_unrolled` de 3,0 à 1,5 (1,6), `branch.cl` `count_sorted` de 1,44
+à 1,01 (1,18).
 
 **Une boucle à cheval sur deux fenêtres de 64 o** perd en partie le LSD, au profit des
 décodeurs : six `add r, imm32` et la boucle (48 octets), 1,70 cycle tant qu'ils tiennent dans

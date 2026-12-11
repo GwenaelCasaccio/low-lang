@@ -56,3 +56,22 @@ def test_loops_the_lsd_cannot_replay(examples: Path) -> None:
     r = analyze_loop(f, f.loops()[0], GOLDEN_COVE, 100, program=program, source=Source.LSD)
     assert r.source is Source.DSB  # an inner jmp: forced LSD falls back to the automatic choice
     assert _report(LONG, ua=GRACEMONT).source is Source.MITE  # no LSD on Gracemont
+
+
+def _adds(n: int) -> str:
+    regs = ["rbx", "rcx", "rdx", "r8", "r9", "r10", "r11", "r12"]
+    body = "".join(f"        add {regs[k % len(regs)]}, 1\n" for k in range(n))
+    return f"fn f(n: rsi) {{\n    do {{\n{body}        sub n, 1\n    }} while (n != 0)\n    ret\n}}"
+
+
+@pytest.mark.parametrize(
+    ("adds", "measured", "tol"), [(0, 1.01, 0.05), (3, 1.01, 0.05), (6, 1.23, 0.15), (12, 2.21, 0.15)]
+)
+def test_one_back_edge_per_cycle(adds: int, measured: float, tol: float) -> None:
+    """Measured on Golden Cove (`add r, 1` and a `sub`/`jnz` loop, all from the LSD): a loop of 1
+    to 6 uops runs 1.01 cycles per turn, never two turns per cycle; beyond, the next turn starts in
+    the same cycle (7 uops: 1.23, 13: 2.21, about uops / 6). The model gives 1.35 and 2.35 for the
+    last two (the ALU ports and the folded adds, not the back-edge: the same without the rule)."""
+    r = _report(_adds(adds))
+    assert r.source is Source.LSD
+    assert r.cycles_per_iter == pytest.approx(measured, abs=tol)

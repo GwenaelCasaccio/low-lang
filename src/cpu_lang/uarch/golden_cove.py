@@ -107,8 +107,10 @@ GOLDEN_COVE = Uarch(
     fetch_bytes=32,
     idq_size=144,
     lsd_uops=144,  # the LSD replays loops that fit in the IDQ
+    # the uop cache follows one taken branch per cycle (measured: under 1 cycle each up to 32 taken
+    # branches in a loop, 1.2 from 64 to 128, 1.8 at 256: the BTB levels, not modeled); from the
+    # LSD, 2 per cycle, executed on p0 and p6 alike (uops_dispatched: 4.00 and 4.01 for 8 taken)
     taken_per_cycle=1,
-    taken_branch_ports=frozenset({6}),
     # calibrated (calibrate's mispredict probe, bench --method tsc, i7-1260P): a xorshift bit, 50 %
     # mispredicted, 16.8-17.1 cycles per iteration measured: the simulation matches at 18
     mispredict_penalty=18,

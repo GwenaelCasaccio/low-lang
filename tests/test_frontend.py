@@ -56,14 +56,23 @@ def test_imm8_is_sign_extended() -> None:
 @needs_as
 def test_one_taken_branch_per_cycle(examples: Path) -> None:
     r = _reports(examples)
+    # from the uop cache: one taken branch per cycle (the front-end)
     assert r["falls_through"].cycles_per_iter == pytest.approx(1.0, abs=0.05)
     assert r["jumps_over"].cycles_per_iter == pytest.approx(2.0, abs=0.05)
     assert r["jumps_over"].taken_per_iter == pytest.approx(2.0)
     # unrolled: 3 taken branches for 2 elements
     assert r["jumps_over_unrolled"].cycles_per_iter == pytest.approx(3.0, abs=0.05)
-    # taken branches execute on p6 only
-    assert r["jumps_over"].sim.port_totals.get(6, 0.0) == pytest.approx(2.0, abs=0.05)
     assert any("saut(s) pris" in h for h in r["jumps_over"].hints)
+    # replayed by the LSD: 2 taken branches per cycle, on p0 and p6 (measured on the i7-1260P,
+    # bench --method tsc: falls_through 1.18, jumps_over 1.17, jumps_over_unrolled 1.5; 8 taken
+    # branches per turn in 4.05 cycles, uops_dispatched p0 4.00 and p6 4.01)
+    lsd = _reports(examples, Source.LSD)
+    assert lsd["jumps_over"].source is Source.LSD
+    assert lsd["jumps_over"].cycles_per_iter == pytest.approx(1.0, abs=0.05)
+    assert lsd["jumps_over_unrolled"].cycles_per_iter == pytest.approx(1.5, abs=0.05)
+    totals = lsd["jumps_over"].sim.port_totals
+    assert totals.get(0, 0.0) + totals.get(6, 0.0) >= 2.0 - 0.05
+    assert totals.get(0, 0.0) > 0.5  # not only p6
 
 
 @needs_as

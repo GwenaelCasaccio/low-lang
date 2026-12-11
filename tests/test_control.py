@@ -203,6 +203,8 @@ def test_call_costs_two_taken_branches(examples: Path) -> None:
     assert called.code is not None and called.code.callees == ["square_plus_one"]
     assert any("recopie square_plus_one" in h for h in called.hints)
     ret = next(li for li in called.body if li.instrs[0].mnemonic == "ret")
-    assert any(u.ports == frozenset({0, 6}) for u in ret.uops)  # p06, restricted to p6 when taken
-    assert called.sim.port_totals.get(6, 0.0) == pytest.approx(2.0, abs=0.05)  # ret + back-edge
+    assert any(u.ports == frozenset({0, 6}) for u in ret.uops)  # p06, taken or not (measured)
+    # the uop cache follows one taken branch per cycle: 3 cycles for the call, the ret and the back-edge
+    totals = called.sim.port_totals
+    assert totals.get(0, 0.0) + totals.get(6, 0.0) >= 2.0 - 0.05
     assert all(isinstance(i, IrInstr) for i in called.code.instrs)

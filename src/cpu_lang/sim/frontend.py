@@ -225,10 +225,20 @@ class FrontEnd:
     def _lsd(self, room: int) -> list[int]:
         out: list[int] = []
         uops = 0
+        turned = False
         while self.pos < len(self.stream):
             need = self.unit[self.stream[self.pos][1]].uops
             if (uops + need > min(self.ua.issue_width, room) and out) or need > room:
                 break
+            # one back-edge per cycle: a turn per cycle at most, the next turn's start may follow it
+            # (measured on Golden Cove: a loop of 1 to 6 uops runs 1.01 cycles per turn, of 7 1.23,
+            # of 13 2.21); a taken branch inside the turn does not count (8 taken per turn, 11
+            # uops: 4.05 cycles, the 2 branch ports)
+            nxt = self.pos + 1
+            back_edge = nxt < len(self.stream) and self.stream[nxt][0] != self.stream[self.pos][0]
+            if back_edge and turned:
+                break
+            turned = turned or back_edge
             out.append(self.pos)
             uops += need
             room -= need
