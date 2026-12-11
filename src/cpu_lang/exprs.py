@@ -582,18 +582,24 @@ def callees(f: s.Function) -> list[str]:
 
 def fn_calls(f: s.Function) -> list[s.FnCall]:
     """Typed calls `g(a, n)`: alone, as the right-hand side of `=`, or returned."""
-    out: list[s.FnCall] = []
+    return [call for st in walk(f.body) if (call := _call_of(st)) is not None]
+
+
+def cold_calls(f: s.Function) -> list[tuple[s.Stmt, str]] | None:
+    """The calls of f, when all are in @cold blocks: (statement, callee); None if one is not
+    (or a `call` written by hand). Without live ranges (labels, goto), the allocator then
+    treats f as making no call, and each cold block saves around its call every variable in a
+    register the call writes."""
+    cold = {id(x) for st in walk(f.body) if isinstance(st, s.If) and st.cold for x in walk(st.then)}
+    out: list[tuple[s.Stmt, str]] = []
     for st in walk(f.body):
-        match st:
-            case s.CallStmt(call):
-                out.append(call)
-            case (
-                s.Assign(value=s.FnCall() as call)
-                | s.Return(value=s.FnCall() as call)
-                | s.VarDecl(init=s.FnCall() as call)
-            ):
-                out.append(call)
-    return out
+        if isinstance(st, s.Instr) and st.mnemonic == "call":
+            return None
+        if (call := _call_of(st)) is not None:
+            if id(st) not in cold:
+                return None
+            out.append((st, call.fn))
+    return out or None
 
 
 def arg_locations(params: tuple[s.Param, ...]) -> dict[str, str | int]:
@@ -720,6 +726,7 @@ def allocate(
     call_writes: Mapping[str, frozenset[str]] | None = None,
     noreturn: frozenset[str] = frozenset(),
     held: int = 1,
+    free_params: bool = False,
 ) -> Allocation:
     """`clobbered`: registers that the functions f calls may write; used only when nothing else is free.
     `strict` (f makes typed calls): a variable live across a call is not in a register that
@@ -733,6 +740,8 @@ def allocate(
     addressed = address_taken(f)
     out.addressed = frozenset(addressed)
     live = live_ranges(f, noreturn)
+    only_cold = cold_calls(f) if live is None and strict else None
+    calling = strict and only_cold is None  # a call on the way of every iteration: registers must survive it
     out.named = frozenset(reserved)
     if live is not None:
         out.spans, out.positions = live.ranges, live.positions
@@ -742,14 +751,14 @@ def allocate(
 
     def crosses_call(name: str) -> bool:
         """Live at a typed call: its register must survive the call."""
-        if not strict:
+        if not calling:
             return False
         lo, hi = span(name)
         return live is None or any(lo < c < hi for c in live.calls)
 
     def crossed(name: str) -> set[str]:
         """Registers written by the calls that `name` lives across."""
-        if not strict:
+        if not calling:
             return set()
         if live is None or call_writes is None:
             return set(clobbered)
@@ -801,6 +810,9 @@ def allocate(
             or p.name in addressed
         ):
             out.entry_moves[p.name] = abi  # a call or a div would overwrite it: copied elsewhere at the entry
+            continue
+        if free_params and p.name not in f.hot:  # a @hot variable needs its register: placed like a variable
+            out.entry_moves[p.name] = abi
             continue
         out.registers[p.name] = abi
         taken[t.cls].append((p.name, canonical))  # its register is free again after its last use
@@ -872,7 +884,7 @@ def allocate(
             continue
         caller = [c for c in sorted(_pool(Type("", cls, 64)), key=lambda c: c in clobbered) if c not in reserved]
         params_regs = {r for _, r in taken[cls]}
-        free = sum(1 for c in caller if c not in params_regs and not (strict and c in clobbered))
+        free = sum(1 for c in caller if c not in params_regs and not (calling and c in clobbered))
         regs = caller
         # integers: as many as the expressions need; vectors: one (their temporaries are rare,
         # and a ymm register held free is an accumulator less for a GEMM kernel)
@@ -890,7 +902,7 @@ def allocate(
         def to_callee(failed: list[str], cls: RegClass = cls) -> dict[str, str]:
             """The others: a callee-saved register if used in a loop (a push and a pop per call,
             instead of memory accesses at each iteration), or @hot; else memory."""
-            eligible = [n for n in failed if strict or weight.get(n, 0.0) >= LOOP_WEIGHT or n in f.hot]
+            eligible = [n for n in failed if calling or weight.get(n, 0.0) >= LOOP_WEIGHT or n in f.hot]
             if cls is not RegClass.GPR or _no_spill(f) or not eligible:
                 return {}
             return color(eligible, [c for c in SAVED_GPR if c not in reserved], [])[0]
@@ -978,6 +990,13 @@ def allocate(
         out.arrays[name] = outgoing + offsets[name] if frame else -(offsets[name] + size)
     for at, names in saves.items():  # strict (a typed call): always a frame
         out.cold_saves[at] = [(n, reg, outgoing + offsets[f"{at}:{n}"]) for n, reg in names]
+    if not free_params and any(n in in_memory for n in f.hot) and set(out.registers) - set(f.hot):
+        # a @hot variable left in memory while a parameter holds a register (all of them, when
+        # f has no live ranges: labels, goto): the parameters leave their ABI registers
+        again = allocate(f, clobbered, strict=strict, outgoing=outgoing, call_writes=call_writes,
+                         noreturn=noreturn, held=held, free_params=True)  # fmt: skip
+        if not any(n in again.why for n in f.hot):
+            return again
     return out
 
 
@@ -991,12 +1010,16 @@ def _cold_saves(
     clobbered: set[str] | frozenset[str],
 ) -> dict[int, list[tuple[str, str]]]:
     """For each call in a @cold block: the variables live across it (before and after) in a
-    register it writes, except the one it assigns. Statement id -> [(variable, register)]."""
+    register it writes, except the one it assigns. Statement id -> [(variable, register)].
+    Without live ranges (labels, goto), all of them, when every call of f is cold."""
     if live is None:
-        return {}
+        only = cold_calls(f) or []
+        sites = [(_FOREVER // 2, callee, id(st)) for st, callee in only]
+    else:
+        sites = list(live.cold_calls)
     statements = {id(st): st for st in walk(f.body)}
     out: dict[int, list[tuple[str, str]]] = {}
-    for at, callee, sid in live.cold_calls:
+    for at, callee, sid in sites:
         writes = call_writes.get(callee, clobbered) if call_writes is not None else clobbered
         st = statements.get(sid)
         assigned: set[str] = set()
@@ -1005,7 +1028,8 @@ def _cold_saves(
                 assigned = {name}
             case s.Assign(target=target):
                 assigned = set(_names(target))
-        across = {n for n, (lo, hi) in live.ranges.items() if lo < at < hi}  # live before and after
+        # live before and after it; without live ranges, all of them
+        across = set(held) if live is None else {n for n, (lo, hi) in live.ranges.items() if lo < at < hi}
         names = [(n, reg) for n, reg in held.items() if reg in writes and n in across and n not in assigned]
         if names:
             out[sid] = sorted(names, key=lambda x: (kinds.get(x[0]) is not RegClass.GPR, x[1]))

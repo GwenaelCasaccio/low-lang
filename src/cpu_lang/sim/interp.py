@@ -25,7 +25,7 @@ from cpu_lang.exprs import ELEM_SIZE, global_alignment
 from cpu_lang.ir import ImmOp, IrFunction, IrInstr, IrLoop, LabelOp, MemOp, Program, RegOp
 from cpu_lang.registers import RegClass, any_reg_info
 from cpu_lang.sim.code import CodeError, is_indirect_call, loop_code
-from cpu_lang.sim.vector import VectorUnit, f32, fcmp_condition
+from cpu_lang.sim.vector import VectorUnit, f32, fcmp_condition, from_bits, to_bits
 from cpu_lang.syntax import BranchProfile, Distribution
 
 MASK = (1 << 64) - 1
@@ -107,6 +107,7 @@ class Buffer:
     length: int  # elements, for sorted()
     table: tuple[int | float, ...] | None = None  # a global: its initial values (elements of `elem` bytes)
     elem: int = 8
+    floats: bool = False  # a global of f32 / f64: an integer value in its table is a number, not bits
 
     def contains(self, address: int) -> bool:
         end = self.base + (self.elem * len(self.table) if self.table is not None else BUFFER_STRIDE)
@@ -119,7 +120,10 @@ class Buffer:
             k = (address - self.base) // self.elem
             if size != self.elem or not 0 <= k < len(self.table):
                 return None
-            v = float(self.table[k])
+            initial = self.table[k]
+            if isinstance(initial, int) and not self.floats and size in (4, 8):
+                return from_bits(initial, size)  # an integer table read as floats (ptr<f64>(k)): its bits
+            v = float(initial)
             return f32(v) if size == 4 else v
         raw = self._raw((address - self.base) // max(size, 1))
         return None if raw is None else (f32(float(raw)) if size == 4 else float(raw))
@@ -223,6 +227,17 @@ class _Machine:
                 f"ligne {instr.line}: « {instr.source} » appelle {address:#x}, qui n'est pas une fonction"
             )
         return self.functions[address]
+
+    def stored_float(self, address: int, size: int, value: float | int | None) -> None:
+        """A vector register stored there (vmovsd [m], xmm): the integer view of the same bytes."""
+        described = any(b.table is None and b.contains(address) for b in self.buffers)
+        if size == 8 and value is not None:
+            self.stack[address] = to_bits(value, 8)
+            return
+        for q in self._overlapping(address, size):
+            self.stack[q] = None
+        if size == 8 and described:
+            self.stack.pop(address, None)  # unknown: the @data description stays the model
 
     def _overlapping(self, address: int, size: int) -> list[int]:
         return [q for q in range(address - 7, address + size) if q in self.stack]
@@ -377,6 +392,7 @@ class _Machine:
             sem = isa.semantics(m)
         dest = ops[0] if ops else None
         if isinstance(dest, MemOp) and sem.dest_written and self._known_address(dest):
+            self.vec.forget(self.address(dest), _access_size(instr, dest))  # a float stored there is stale
             if _access_size(instr, dest) == 8:
                 self._stack_store(instr, dest)
                 return
@@ -740,7 +756,8 @@ def setup(fn: IrFunction, data: dict[str, int]) -> tuple[dict[str, int], list[Bu
             regs[abi_info.canonical] = regs[info.canonical]
     for g in fn.globals.values():  # .rodata / .data / .bss: one block, after the code
         values = g.values or (0,) * (g.count or 1)
-        buffers.append(Buffer(g.name, placed[g.name], None, g.count or 1, values, ELEM_SIZE[g.kind]))
+        floats = g.kind in ("f32", "f64")
+        buffers.append(Buffer(g.name, placed[g.name], None, g.count or 1, values, ELEM_SIZE[g.kind], floats))
     return regs, buffers
 
 

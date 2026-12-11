@@ -400,3 +400,79 @@ fn f(a: ptr<u64>, n: u64) -> u64 {
     r = analyze_loop(f, f.loops()[0], GOLDEN_COVE, 50, program=program)
     (res,) = r.expects
     assert not res.ok and "aucun saut indirect" in res.text
+
+
+# --- H5: what the Lua VM needed -----------------------------------------------------------
+
+GOTO_COLD = """extern fn grow(n: u64) -> u64
+
+@hot(pc, x, a, b, c, d, e)
+@expect(in_register(pc, x, a, b, c, d, e))
+fn f(code: ptr<u64>, n: u64) -> u64 {
+    var pc: u64 = 0
+    var x: u64 = 0
+    var a: u64 = 1
+    var b: u64 = 2
+    var c: u64 = 3
+    var d: u64 = 4
+    var e: u64 = 5
+    var op: u64 = code[0]
+    labels H = [h_add, h_end]
+    while (1 == 1) {
+        goto (op) H
+    h_add:
+        x = x + a + b + c + d + e
+        @cold
+        if (x > 1000000) {
+            x = grow(x)
+        }
+        pc += 1
+        op = code[pc]
+        goto (op) H
+    h_end:
+        return x
+    }
+    return x
+}
+"""
+
+
+def test_a_cold_call_in_a_goto_function_saves_only_on_its_path() -> None:
+    """No live ranges (labels): the cold call still leaves caller-saved registers to the
+    variables, and its block saves those the call writes."""
+    program, errors = _compile(GOTO_COLD)
+    assert not errors, errors
+    lines = _asm_lines(GOTO_COLD)
+    block = lines[next(k for k, ln in enumerate(lines) if ln.startswith(".Lf_cold")) :]
+    block = block[: next(k for k, ln in enumerate(block) if ln.startswith("jmp"))]
+    call = next(k for k, ln in enumerate(block) if ln.startswith("call"))
+    saves = [ln for ln in block[:call] if ln.startswith("mov qword ptr [rsp")]
+    assert saves  # the variables in rax, rcx... kept in the frame around the call
+    f = program.function("f")
+    assert f is not None
+    assert any(r in f.allocated.values() for r in ("rcx", "rdx", "rsi", "r8", "r9", "r10", "r11"))
+
+
+def test_hot_variables_take_the_registers_of_parameters() -> None:
+    """Without live ranges, a parameter keeps its ABI register for the whole function: when a
+    @hot variable would be left in memory, the parameters are copied out at the entry."""
+    src = (EXAMPLES / "luavm.cl").read_text()
+    program, errors = _compile(src)
+    assert not errors, errors
+    f = program.function("run")
+    assert f is not None
+    assert all("pile" not in str(f.allocated.get(n, "")) for n in ("pc", "ins", "op", "b", "fb", "code"))
+
+
+def test_the_simulator_reads_an_integer_as_a_double() -> None:
+    """NaN-boxing: a qword written by mov is read by movsd (and back), as the machine does."""
+    from cpu_lang.sim import memory
+    from cpu_lang.sim.interp import execute
+
+    program, errors = _compile((EXAMPLES / "luavm.cl").read_text())
+    assert not errors
+    f = program.function("run")
+    assert f is not None
+    loop = f.loops()[0]
+    run = execute(f, loop, dict(f.data), memory.max_iterations_for(loop), program=program)
+    assert run.iterations > 100  # fib(15): the comparisons on doubles go the right way

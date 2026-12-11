@@ -57,6 +57,7 @@ run = [
     "uv run cpu-lang sim examples/locks.cl -t 0 --uarch all",
     "uv run cpu-lang sim examples/scaling.cl -t 0 --uarch all",
     "uv run cpu-lang sim examples/hot.cl -t 0 --uarch all",
+    "uv run cpu-lang sim examples/luavm.cl -t 0 --uarch all",
     "uv run cpu-lang sim src/cpu_lang/lib/std/reduce.cl --uarch all -t 0",
     "uv run cpu-lang test src/cpu_lang/lib/std/reduce.cl",
     "uv run cpu-lang layout examples/structs.cl",

@@ -337,6 +337,49 @@ fn dot(a: ptr, b: ptr, n: u64) {        // a → rdi, b → rsi, n → rdx (ABI 
   position) en font cinq ; LuaJIT n'a ni l'une ni l'autre. Sur aarch64, `adrp` et `add`
   recalculent l'adresse de la table. `examples/regvm.cl` décode l'opcode avant le `goto`
   (`op = w & 255`), ce qui donne 6 sur x86 et 7 sur aarch64.
+- **Un sous-ensemble de Lua** (`examples/lua/`, `examples/luavm.cl`) :
+  - **ce qu'il couvre :** des nombres (doubles), nil, true, false, des tables utilisées comme
+    tableaux, des variables locales, des fonctions déclarées au premier niveau (récursion
+    comprise), `if`, `while`, `for` numérique, `print` ;
+  - **le compilateur :** `luac.py`, en Python, produit un bytecode proche de celui de LuaJIT
+    (mots de 32 bits, `op | A << 8 | C << 16 | B << 24`, comparaison suivie de sa cible). Il
+    refuse avec la ligne ce qui sort du sous-ensemble ;
+  - **la VM :** un interpréteur threadé par `goto` qui suit les choix de LuaJIT :
+    - NaN-boxing ;
+    - une case lue en entier pour tester son étiquette, puis en double pour calculer ;
+    - le pc de retour rangé dans la case 0 du cadre, le lien de cadre de LuaJIT ;
+    - les erreurs de type, les clés hors de la table et la pile pleine sous `@cold`, sortant
+      par un `return`, sans appel ;
+    - `realloc` est le seul appel, quand une table grandit.
+
+  `@hot` garde le dispatch, les opérandes et le cadre en registre ; le contrat
+  `in_register` le vérifie sur les deux cibles. `dispatch_instrs` vaut 6 sur x86 (7 sur
+  aarch64). Sur l'i7-1260P, `cpu-lang bench` mesure 5,95 cycles par bytecode sur le P-core et
+  6,12 sur l'E-core (`fib`), pour 6,93 et 7,31 simulés. Les trois programmes de
+  `examples/lua/` donnent :
+
+  | programme | P-core | E-core |
+  |---|---|---|
+  | `fib.lua` (fib(32), 39 millions de bytecodes) | 0,069 s | 0,095 s |
+  | `loop.lua` (10⁸ tours sur des doubles) | 0,93 s | 1,19 s |
+  | `sieve.lua` (20 cribles de 10⁶) | 0,69 s | 0,90 s |
+
+  `python examples/lua/bench.py` refait ces mesures, et les compare à `luajit -joff` quand
+  `luajit` est dans le PATH (ou `$LUAJIT`). La comparaison n'est pas encore faite : luajit
+  n'est pas installé sur la machine de mesure.
+
+  La VM a trouvé trois défauts, corrigés :
+  - **l'allocateur, sans plages de vie** (une fonction à étiquettes ou `goto`), traitait un
+    appel `@cold` comme un appel du chemin de chaque tour. Désormais, quand tous les appels
+    sont froids, les variables gardent leurs registres caller-saved, et le bloc froid sauve
+    autour de son appel toutes celles que l'appel écrit ;
+  - **dans une telle fonction, un paramètre** gardait son registre d'argument jusqu'au bout.
+    Si une variable `@hot` resterait en pile, les paramètres sont copiés à l'entrée et placés
+    comme des variables ;
+  - **le simulateur x86** gardait à part les entiers et les flottants écrits en mémoire. Une
+    case écrite par `mov` puis lue par `vmovsd` donnait une conversion numérique au lieu des
+    mêmes bits, et `fib` s'arrêtait après 19 bytecodes. Les deux vues sont maintenant
+    cohérentes, et une table de `u64` lue par un `ptr<f64>` donne ses bits.
 - **Valeur écrasée par un appel** : erreur si un registre écrit par la fonction appelée
   contient une valeur définie avant le `call` et relue après (analyse de vivacité et
   définitions atteignantes, boucles comprises). Lire `rax` après un appel sans l'avoir écrit
@@ -2626,7 +2669,10 @@ src/cpu_lang/
 - [x] `@expect(dispatch_instrs <= N)` : le chemin d'un gestionnaire au suivant, lu dans le code
 - [ ] Dispatch : supprimer la borne quand l'opcode tient dans la table (`u8` et 256 entrées),
   garder l'adresse de la table dans un registre (aarch64 : `adrp` + `add` à chaque saut)
-- [ ] Un sous-ensemble de Lua face à `luajit -joff`
+- [x] Un sous-ensemble de Lua (`examples/lua/`), sa VM threadée (`examples/luavm.cl`) et le
+  script de comparaison (`examples/lua/bench.py`)
+- [ ] La comparaison avec `luajit -joff` elle-même : luajit à installer sur la machine de
+  mesure
 
 ## Licence
 
