@@ -70,6 +70,9 @@ def carry_overflow(m: str, a: int, b: int, bits: int) -> tuple[bool, bool]:
     return of, of
 
 
+HIGH_BYTES = frozenset({"ah", "bh", "ch", "dh"})  # bits 8 to 15 of rax, rbx, rcx, rdx
+
+
 class InterpError(Exception):
     pass
 
@@ -184,6 +187,8 @@ class _Machine:
             if canonical in self.unknown:
                 raise InterpError(f"{canonical} dépend d'une valeur mémoire inconnue")
             value = self.regs.get(canonical, 0)
+            if op.info.name in HIGH_BYTES:  # ah: bits 8 to 15
+                return (value >> 8) & 0xFF
             return value & ((1 << op.info.bits) - 1) if op.info.bits < 64 else value
         raise InterpError("opérande non lisible")
 
@@ -266,6 +271,11 @@ class _Machine:
         if op.info.merges:  # 8/16-bit write keeps the upper bits
             if canonical in self.unknown:
                 self.unknown.add(canonical)
+                return
+            if op.info.name in HIGH_BYTES:  # ah: bits 8 to 15, the rest kept
+                value = (self.regs.get(canonical, 0) & ~0xFF00) | ((value & 0xFF) << 8)
+                self.unknown.discard(canonical)
+                self.regs[canonical] = value & MASK
                 return
             mask = (1 << op.info.bits) - 1
             value = (self.regs.get(canonical, 0) & ~mask) | (value & mask)

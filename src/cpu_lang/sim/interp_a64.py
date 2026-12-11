@@ -236,6 +236,9 @@ class A64Machine(_Machine):
                 assert isinstance(label, LabelOp)
                 c = self.cond(label.label)
                 result = None if c is None else (vals[0] if c else vals[1])
+            case "ubfx":  # ubfx x9, x19, #k, #n: n bits from bit k
+                x, k, n = vals
+                result = None if x is None or k is None or n is None else (x >> k) & ((1 << n) - 1)
             case "uxtb" | "uxth":
                 result = None if vals[0] is None else vals[0] & (0xFF if m == "uxtb" else 0xFFFF)
             case "sxtb" | "sxth" | "sxtw":
