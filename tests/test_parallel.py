@@ -116,8 +116,9 @@ def test_atomics_are_counted_per_iteration(target: object, ua: Uarch) -> None:
     assert count("if (i == 0) {\n            atomic_add(c[0], 1)\n        }") < 0.05  # a rare path
 
 
-def test_example_contracts() -> None:
-    path = EXAMPLES / "atomics.cl"
+@pytest.mark.parametrize("name", ["atomics.cl", "locks.cl"])
+def test_example_contracts(name: str) -> None:
+    path = EXAMPLES / name
     for target, ua in TARGETS:
         program, errors = _compile(path.read_text(), target)
         assert not errors
@@ -346,3 +347,169 @@ def test_release_is_free_on_x86() -> None:
     start = lines.index("publish_release:")
     body = lines[start : lines.index("ret", start)]
     assert not any(ln.startswith(("lock", "mfence", "xchg")) for ln in body)
+
+
+# --- 3. cas failures, pause, lock(m[i]) { } --------------------------------------------------
+
+
+def _example(path: str, name: str, ua: Uarch, loop: int = 0) -> LoopReport:
+    target = AARCH64 if ua.isa == "aarch64" else X86_64
+    program, errors = _compile((EXAMPLES / path).read_text(), target)
+    assert not errors, errors
+    f = next(f for f in program.functions if f.name == name)
+    return analyze_loop(f, f.loops()[loop], ua, 200, program=program)
+
+
+@pytest.mark.parametrize(
+    ("ua", "low", "high"),
+    [
+        # cas loop (old = c[0] ; cas) at 4 cores: the measured range of several runs
+        (GOLDEN_COVE, 285, 655),  # i7-1260P, 4 P-cores
+        (GRACEMONT, 323, 367),  # 4 E-cores
+        (NEOVERSE_N2, 275, 310),  # the CI's N2 (293)
+    ],
+)
+def test_a_contended_cas_loop_reloads_and_retries(ua: Uarch, low: float, high: float) -> None:
+    r = _example("atomics.cl", "cas_by_4", ua)
+    assert low <= r.cycles_per_iter <= high
+    assert r.memory is not None and sum(r.memory.reloaded.values()) > 0
+    assert any("essais par réussite simulés" in h for h in r.hints)
+
+
+def test_pause_holds_everything_after_it() -> None:
+    src = _loop("pause()", "n = 64")
+    for ua, measured in ((GOLDEN_COVE, 164.7), (GRACEMONT, 61.75)):
+        assert _report(src, "f", X86_64, ua).cycles_per_iter == pytest.approx(measured, rel=0.02)
+    assert "yield" in [ln.split()[0] for ln in _asm(src, AARCH64) if ln and not ln.startswith(".")]
+
+
+def test_lock_takes_with_a_cas_and_gives_back_with_a_release_store() -> None:
+    src = """fn f(m: ptr<u64>, c: ptr<u64>) {
+    lock(m[0]) {
+        c[0] += 1
+    }
+}
+"""
+    x86 = _asm(src, X86_64)
+    assert any(ln.startswith("lock cmpxchg qword ptr [rdi]") for ln in x86)
+    assert "pause" in x86 and "mov qword ptr [rdi], 0" in x86
+    arm = [ln.split()[0] for ln in _asm(src, AARCH64) if ln and not ln.startswith(".")]
+    for want in ("casa", "yield", "ldr", "stlr"):
+        assert want in arm, (want, arm)
+    program, _ = _compile(src)
+    marks = [(i.mnemonic, i.section) for i in program.functions[0].code()[0] if i.section]
+    assert marks == [("lock cmpxchg", "acquire"), ("mov", "release")]
+
+
+@pytest.mark.parametrize(
+    ("body", "msg"),
+    [
+        ("var q: u64 = c[0] / 3", "une division"),
+        ("g(c)", "un appel"),
+        ("var q: u64 = g(c)", "un appel"),
+        ("return", "un return"),
+        ("break", "un break"),
+    ],
+)
+def test_a_section_refuses_what_would_hold_or_skip_the_lock(body: str, msg: str) -> None:
+    from cpu_lang.parser import ParseError
+
+    src = f"""fn g(c: ptr<u64>) -> u64 {{
+    return 1
+}}
+fn f(m: ptr<u64>, c: ptr<u64>) {{
+    lock(m[0]) {{
+        {body}
+    }}
+}}
+"""
+    with pytest.raises(ParseError, match=msg):
+        parser.parse(src)
+
+
+def test_a_loop_inside_a_section_may_break() -> None:
+    src = """fn f(m: ptr<u64>, c: ptr<u64>, n: u64) {
+    lock(m[0]) {
+        var i: u64 = 0
+        while (i < n) {
+            if (c[i] == 0) {
+                break
+            }
+            i += 1
+        }
+    }
+}
+"""
+    assert not _compile(src)[1]
+
+
+@pytest.mark.parametrize(
+    ("name", "ua", "low", "high"),
+    [
+        # cpu-lang bench examples/locks.cl on an i7-1260P: the range of several runs
+        ("alone", GOLDEN_COVE, 27.9, 28.8),
+        ("alone", GRACEMONT, 23.9, 25.4),
+        ("by_2", GOLDEN_COVE, 88, 122),
+        ("by_2", GRACEMONT, 95, 131),
+        ("by_4", GOLDEN_COVE, 498, 704),  # the herd: 1 + 0.6 x 3 passes of the line
+        ("by_4", GRACEMONT, 352, 430),
+    ],
+)
+def test_lock_costs_as_measured(name: str, ua: Uarch, low: float, high: float) -> None:
+    r = _example("locks.cl", name, ua)
+    assert low * 0.85 <= r.cycles_per_iter <= high * 1.15
+
+
+def test_a_contended_lock_waits_for_the_other_sections() -> None:
+    r = _example("locks.cl", "by_4", GOLDEN_COVE)
+    assert r.memory is not None and r.memory.races_per_iter == 0  # c[0] += 1 is protected
+    hint = next(h for h in r.hints if h.startswith("Verrou disputé"))
+    assert "4 cœurs" in hint
+    assert next(b for b in r.bounds if b.kind == "atomiques").cycles == pytest.approx(r.cycles_per_iter, rel=0.05)
+
+
+def test_held_is_the_section() -> None:
+    long = """@data(n = 1024, m = uniform(0, 0))
+fn f(m: ptr<u64>, c: ptr<u64>, n: u64) {
+    var i: u64 = 0
+    @expect(held >= 0)
+    do {
+        lock(m[0]) {
+            var x: u64 = c[0]
+            comptime for k in 0..12 {
+                x = x * 3
+            }
+            c[0] = x
+        }
+        i += 1
+    } while (i < n)
+}
+"""
+    short = _example("locks.cl", "alone", GOLDEN_COVE).expects[0].actual
+    held = _report(long, "f", X86_64, GOLDEN_COVE).expects[0].actual
+    # twelve multiplications of 3 cycles in a chain: longer than the cas, they show (a short
+    # section runs while the cas completes: the core does not wait for it to read ahead)
+    assert held > short + 15
+
+
+def test_lock_and_data_on_one_line_are_seen() -> None:
+    same = _example("locks.cl", "same_line", GOLDEN_COVE)
+    assert same.memory is not None and same.memory.lock_shared_lines == 1
+    assert any(h.startswith("Verrou et données sur une même ligne") for h in same.hints)
+    apart = _example("locks.cl", "apart", GOLDEN_COVE)
+    assert apart.memory is not None and apart.memory.lock_shared_lines == 0
+
+
+@pytest.mark.parametrize("target", [None, "aarch64"])
+def test_the_locks_example_runs(target: str | None) -> None:
+    import shutil
+
+    from cpu_lang import testing
+
+    if target is None and shutil.which("cc") is None:
+        pytest.skip("cc absent")
+    if target is not None and (shutil.which(AARCH64.cc) is None or shutil.which(AARCH64.runner[0]) is None):
+        pytest.skip("aarch64-linux-gnu-gcc ou qemu-aarch64 absent")
+    outcomes, diags, _ = testing.run(EXAMPLES / "locks.cl", target=target)
+    assert not [d for d in diags if d.level is Level.ERROR]
+    assert outcomes and all(o.ok for o in outcomes)

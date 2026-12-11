@@ -191,10 +191,10 @@ def test_a_line_of_its_own_is_not_contended() -> None:
     assert r.cycles_per_iter == 18
 
 
-def test_failed_cas_are_not_simulated_and_the_hint_says_so() -> None:
+def test_failed_cas_are_simulated_and_the_hint_says_so() -> None:
     r = _report("cas_by_4", GOLDEN_COVE)
-    assert r.cycles_per_iter < 300  # measured 490 to 610: retries not simulated
-    assert any("les échecs ne sont pas simulés" in h for h in r.hints)
+    assert 285 <= r.cycles_per_iter <= 655  # measured 285 to 655: the reload and the retries
+    assert any("essais par réussite simulés" in h for h in r.hints)
 
 
 def test_a_cas_reloads_its_cell_after_the_locked_write() -> None:

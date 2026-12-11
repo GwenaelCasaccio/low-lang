@@ -66,9 +66,17 @@ class MemoryProfile:
     contended: Counter[int] = field(default_factory=Counter)
     locked_runs: Counter[int] = field(default_factory=Counter)  # idx -> executions of the operation
     contended_window: set[tuple[int, int]] = field(default_factory=set)
+    # ... of those, the ones whose cell a plain load of the same iteration read first (the cas
+    # loop: old = c[0], then cas): the line came twice, a shared copy for the load, then for the
+    # operation. idx -> count, and (iteration, idx) in the window
+    reloaded: Counter[int] = field(default_factory=Counter)
+    reloaded_window: set[tuple[int, int]] = field(default_factory=set)
     # data races: idx -> executions of core 0 that touched bytes another core also touches, at
     # least one of the two with a plain store (not an atomic operation)
     races: Counter[int] = field(default_factory=Counter)
+    # lock(m[i]) { }: lines that hold a lock and data its section accesses (the waiting cores'
+    # loads take the line the holder works on)
+    lock_shared_lines: int = 0
 
     @property
     def races_per_iter(self) -> float:
@@ -81,6 +89,10 @@ class MemoryProfile:
     def is_contended(self, iteration: int, idx: int) -> bool:
         span = max(1, min(self.iterations, len(self.window_iterations)))
         return (self.window_start + iteration % span, idx) in self.contended_window
+
+    def is_reloaded(self, iteration: int, idx: int) -> bool:
+        span = max(1, min(self.iterations, len(self.window_iterations)))
+        return (self.window_start + iteration % span, idx) in self.reloaded_window
 
     @property
     def sharing_per_iter(self) -> float:
@@ -233,6 +245,11 @@ def profile(
     code = loop.instrs()
     locked = {k for k, i in enumerate(code) if is_locked(i)}
     atomics = {k for k, i in enumerate(code) if is_atomic(i)}
+    takes = {k for k, i in enumerate(code) if i.section == "acquire"}  # lock(m[i]) { }: its cas
+    gives = {k for k, i in enumerate(code) if i.section == "release"}  # ... and its release store
+    protected = False  # between the two: the lock orders the accesses, no race
+    lock_lines: set[int] = set()
+    section_lines: set[int] = set()
     with_memory = sum(1 for i in code if i.mnemonic != "lea" and any(isinstance(o, MemOp) for o in i.operands))
     in_flight = max(1, ua.rob_size * max(1, with_memory) // max(1, len(code)))
     recent: dict[int, deque[tuple[int, int, int, int]]] = {}  # line of the 4 KiB page -> (seq, idx, addr, size)
@@ -240,6 +257,8 @@ def profile(
     forwards: dict[tuple[int, int], tuple[int, int, bool]] = {}
     contended_at: set[tuple[int, int]] = set()
     raced_at: set[tuple[int, int]] = set()
+    loaded: set[tuple[int, int]] = set()  # (iteration, line) a plain load read
+    reloaded_at: set[tuple[int, int]] = set()
     for seq, (it, idx, address, size, store) in enumerate(stream()):
         last_it = it
         level = access(address, size, store)
@@ -252,15 +271,25 @@ def profile(
             for core in range(1, threads):  # the other cores, in lockstep, just before
                 coherence.access(core, address + core * shift, size, store, atomic)
             waited, false = coherence.access(0, address, size, store, atomic)
-            if (it, idx) not in raced_at and coherence.races(0, address, size, store, atomic):
+            protected = (protected or idx in takes) and idx not in gives
+            if idx in takes or idx in gives:
+                lock_lines.add(address // LINE)
+            elif protected:
+                section_lines.add(address // LINE)
+            if not protected and (it, idx) not in raced_at and coherence.races(0, address, size, store, atomic):
                 raced_at.add((it, idx))
                 prof.races[idx] += 1
             if idx in locked and not store:  # the read of the operation: one per execution
                 prof.locked_runs[idx] += 1
+            if not store and idx not in atomics:  # in lockstep the others read it first: core 0 never waits
+                loaded.add((it, address // LINE))
             if waited and idx in locked:  # the line comes to this core, then the operation: serialized
                 if (it, idx) not in contended_at:
                     contended_at.add((it, idx))
                     prof.contended[idx] += 1
+                    if (it, address // LINE) in loaded:
+                        reloaded_at.add((it, idx))
+                        prof.reloaded[idx] += 1
                 waited = False
             if waited:
                 prof.shared += 1
@@ -315,6 +344,8 @@ def profile(
     prof.extra_window = {k: v for k, v in extra_window.items() if k[0] in keep}
     prof.forwards = {k: v for k, v in forwards.items() if k[0] in keep}
     prof.contended_window = {k for k in contended_at if k[0] in keep}
+    prof.reloaded_window = {k for k in reloaded_at if k[0] in keep}
+    prof.lock_shared_lines = len(lock_lines & section_lines)
     prof.pages = len(page_set)
     if tlb is not None:
         prof.dtlb_misses, prof.page_walks = tlb.misses, tlb.walks

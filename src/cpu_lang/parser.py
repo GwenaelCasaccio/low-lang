@@ -355,6 +355,33 @@ class _ToSyntax(Transformer[Token, s.Module]):
     def overflow_attr(self, meta: Meta, ch: list[Token]) -> _OverflowAttr:
         return _OverflowAttr(_overflow_mode(ch[0], meta))
 
+    def lock_stmt(self, meta: Meta, ch: list[Any]) -> list[s.Stmt]:
+        """lock(m[i]) { body }: take the lock (a cas from 0 to 1, acquire; on failure, wait with
+        pause() for a relaxed load to read 0, then try again: test and test-and-set), the body,
+        give it back (a release store of 0). The waiting core reads its own copy of the line
+        instead of taking it from the holder at each try."""
+        cell, (body, end) = ch
+        if not isinstance(cell, s.Index):
+            raise ParseError(f"lock({cell}) : le verrou est un élément en mémoire, lock(m[i]) (m: ptr<u64>)",
+                             meta.line, meta.column)  # fmt: skip
+        if (why := _not_in_section(body)) is not None:
+            raise ParseError(f"lock({cell}) : {why} dans la section critique", meta.line, meta.column)
+        line = meta.line
+        ok, v = s.Name(f"lock{line}.ok"), s.Name(f"lock{line}.v")
+        take = s.Assign(ok, "", s.Atomic("cas", (cell, s.Imm(0), s.Imm(1)), "acquire", "acquire"), line)
+        spin = s.Loop(
+            (s.Assign(s.Values(()), "", s.Atomic("pause", ()), line),
+             s.Assign(v, "", s.Atomic("atomic_load", (cell,), "relaxed"), line)),
+            s.Cond(v, "!=", s.Imm(0), line), (), line, role="attente du verrou",
+        )  # fmt: skip
+        wait = s.If(s.Cond(ok, "==", s.Imm(0), line), (spin,), (), None, line)
+        acquire = s.Loop((take, wait), s.Cond(ok, "==", s.Imm(0), line), (), line, role="prise du verrou")
+        release = s.Assign(s.Values(()), "", s.Atomic("atomic_store", (cell, s.Imm(0)), "release", "release"), end)
+        return [s.VarDecl(ok.ident, "bool", line), s.VarDecl(v.ident, "u64", line), acquire, *body, release]
+
+    def section(self, meta: Meta, ch: list[s.Stmt | list[s.Stmt]]) -> tuple[tuple[s.Stmt, ...], int]:
+        return self.block(meta, ch), meta.end_line
+
     def overflow_block(self, meta: Meta, ch: list[Any]) -> list[s.Stmt]:
         mode, body = ch
         return [s.OverflowMode(_overflow_mode(mode, meta), meta.line), *body, s.OverflowMode("end", meta.line)]
@@ -941,6 +968,50 @@ def _first_line(c: object) -> int:
         case s.BoolOp(_, lhs, _):
             return _first_line(lhs)
     return 0
+
+
+def _not_in_section(body: tuple[s.Stmt, ...], in_loop: bool = False) -> str | None:
+    """What a critical section must not hold: a call (it may take long, or take the lock again),
+    a division (tens of cycles), a way out that skips the release (return, goto; break or
+    continue outside a loop of the section)."""
+    for st in body:
+        match st:
+            case s.Return():
+                return "un return (le verrou ne serait pas rendu)"
+            case s.Goto():
+                return "un goto (le verrou ne serait pas rendu)"
+            case s.Break() | s.Continue() if not in_loop:
+                return "un break / continue (le verrou ne serait pas rendu)"
+            case s.CallStmt():
+                return "un appel"
+        for node in _nodes(st):
+            if isinstance(node, s.FnCall):
+                return "un appel"
+            if isinstance(node, s.BinOp) and node.op in ("/", "%"):
+                return "une division"
+        inner = [getattr(st, a) for a in ("then", "orelse", "body") if isinstance(getattr(st, a, None), tuple)]
+        inner += [arm.body for arm in getattr(st, "arms", ())]
+        loop = isinstance(st, (s.Loop, s.While, s.For))
+        for block in inner:
+            if (why := _not_in_section(block, in_loop or loop)) is not None:
+                return why
+    return None
+
+
+def _nodes(st: object) -> list[object]:
+    """The expressions of a statement, not those of its nested blocks."""
+    out: list[object] = []
+    skip = ("then", "orelse", "body", "arms")
+    fields = dataclasses.fields(st) if dataclasses.is_dataclass(st) and not isinstance(st, type) else ()
+    todo: list[object] = [getattr(st, f.name) for f in fields if f.name not in skip]
+    while todo:
+        node = todo.pop()
+        out.append(node)
+        if isinstance(node, tuple):
+            todo.extend(node)
+        elif dataclasses.is_dataclass(node) and not isinstance(node, type):
+            todo.extend(getattr(node, f.name) for f in dataclasses.fields(node))
+    return out
 
 
 def _branch_expects(body: tuple[s.Stmt, ...]) -> list[s.Expect]:

@@ -721,11 +721,12 @@ class _Fn:
         self.trap_used = True
         self.emit(f"b.{cc}", LabelOp(f".L{self.f.name}_overflow"))
 
-    def marked(self) -> None:
-        """The instruction just emitted is an atomic access: not a data race for the simulator."""
+    def marked(self, role: str = "") -> None:
+        """The instruction just emitted is an atomic access: not a data race for the simulator.
+        `role`: it takes ("acquire") or gives back ("release") the lock of a lock(m[i]) { }."""
         last = self.out[-1]
         assert isinstance(last, IrInstr)
-        self.out[-1] = dataclasses.replace(last, atomic=True)
+        self.out[-1] = dataclasses.replace(last, atomic=True, section=role)
 
     def atomic(self, target: s.Expr, op: str, e: s.Atomic) -> None:
         """LSE (ARMv8.1). seq_cst: acquire + release, the order of x86's lock: atomic_add is
@@ -740,6 +741,11 @@ class _Fn:
             if result is not None:
                 raise UnsupportedError(self.line, "fence() ne rend rien")
             self.emit("dmb", LabelOp("ish"))
+            return
+        if e.fn == "pause":  # a spin-wait loop: a hint to the core
+            if result is not None:
+                raise UnsupportedError(self.line, "pause() ne rend rien")
+            self.emit("yield")
             return
         if e.fn == "atomic_store" and result is not None:
             raise UnsupportedError(self.line, f"'{e}' : atomic_store ne rend rien")
@@ -788,23 +794,23 @@ class _Fn:
         if e.fn == "atomic_add":
             dest = ZERO_REGISTER if result is None else out or self.temp()
             self.emit(mnemonic, RegOp(vals[0].reg), RegOp(dest), MemOp(addr.reg, None))
-            self.marked()
+            self.marked(e.role)
             kind = t
         elif e.fn == "atomic_load":
             dest = out or self.temp()
             self.emit(mnemonic, RegOp(dest), MemOp(addr.reg, None))
-            self.marked()
+            self.marked(e.role)
             kind = t
         elif e.fn == "atomic_store":
             self.emit(mnemonic, RegOp(vals[0].reg), MemOp(addr.reg, None))
-            self.marked()
+            self.marked(e.role)
             dest = ZERO_REGISTER
             kind = t
         else:
             expected, new = vals
             self.emit("mov", RegOp(SCRATCH), RegOp(expected.reg))
             self.emit(mnemonic, RegOp(SCRATCH), RegOp(new.reg), MemOp(addr.reg, None))
-            self.marked()
+            self.marked(e.role)
             dest = ZERO_REGISTER
             if result is not None:
                 dest = out or self.temp()

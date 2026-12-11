@@ -162,7 +162,7 @@ garde environ 47 tours en vol (512 uops dans le ROB) et 15 défauts ensemble, le
 | expression | `acc += x * [b + i*4]`, `h = (h ^ k) * 31 + (k >> 7)`, `[p + 8] += 1` ; voir « Couche haut niveau » |
 | instruction | mnémonique x86 Intel, opérandes = variables, registres, immédiats, `[base + index*k + disp]` |
 | boucle | `do { ... } while (i < n)` → `cmp` + `jcc` (non signé : `jb`) ; `while (signed i < n)` → `jl` |
-| contrat | `@expect(cycles_per_iter <= 1.5)`, `cycles_per_element`, `uops_per_iter`, `l1_misses_per_iter`, `mispredicts_per_iter`, `spills_per_iter`, `footprint_kib`, `useful_bytes_ratio`, `dtlb_misses_per_iter`, `page_walks_per_iter`, `store_forwards_per_iter`, `false_sharing_per_iter`, `races_per_iter`, `atomics_per_iter`, `own_lines`, `publishes(data before flag)`, `bottleneck == ports` ; code : `code_lines`, `code_uops`, `branch_sites`, `l1i_misses_per_iter`, `frontend == lsd` ; ce qui est porté : `carried(acc) <= 2`, `@carries(i, acc)` |
+| contrat | `@expect(cycles_per_iter <= 1.5)`, `cycles_per_element`, `uops_per_iter`, `l1_misses_per_iter`, `mispredicts_per_iter`, `spills_per_iter`, `footprint_kib`, `useful_bytes_ratio`, `dtlb_misses_per_iter`, `page_walks_per_iter`, `store_forwards_per_iter`, `false_sharing_per_iter`, `races_per_iter`, `atomics_per_iter`, `own_lines`, `publishes(data before flag)`, `held`, `lock_shared_lines`, `bottleneck == ports` ; code : `code_lines`, `code_uops`, `branch_sites`, `l1i_misses_per_iter`, `frontend == lsd` ; ce qui est porté : `carried(acc) <= 2`, `@carries(i, acc)` |
 | saut libre | `fin:` puis `jne fin`, `jmp fin` ; `@branch(taken = 5%)` devant un saut conditionnel ; un saut vers un label hors de la boucle la termine |
 | fonction typée | `fn sq(x: f32) -> f32 { return x * x }`, `y = sq(a[i])`, `f(a, n)` : arguments et résultat System V ; `ret` (et `vzeroupper` si des ymm servent) implicites en fin de fonction |
 | appel à la main | `call f` (fonction du même fichier), `push`/`pop`, `ret` |
@@ -971,7 +971,7 @@ cœur, avec une barrière active avant chaque appel, et mesure le cœur 0 :
 | `shared_by_4` : une cellule pour tous | 204 / 187 à 199 | 172 / 164 à 180 |
 | `same_line_4` : une cellule chacun, 8 o d'écart | 204 / 133 à 249 | 172 / 154 à 172 |
 | `own_line_4` : une ligne chacun (64 o) | 18 / 18,0 | 18 / 18,0 |
-| `cas_by_4` : lire, ajouter, `cas`, recommencer | 208 / 490 à 610 | 176 / 491 |
+| `cas_by_4` : lire, ajouter, `cas`, recommencer | 391 / 285 à 655 | 359 / 323 à 367 |
 
 Sur le Neoverse N2 (job arm64 de la CI, 4 cœurs) : `shared_by_4` 90 cycles mesurés,
 `same_line_4` 97, `own_line_4` 13,0, `cas_by_4` 293. La ligne y voyage en ≈10 cycles,
@@ -981,9 +981,16 @@ Les fourchettes viennent de plusieurs séries, avec ou sans autres programmes en
 matériel lui-même n'est pas régulier : un cœur garde parfois la ligne pour quelques opérations
 de suite (à 2 cœurs sur une cellule : 72 à 107 mesurés, 102 simulés). Le faux partage coûte ici
 autant que le vrai : 8 octets d'écart ne protègent de rien, une ligne chacun rend les 18 cycles
-d'un cœur seul. Un `cas` disputé échoue et recommence : 45 % d'échecs à 4 P-cores, 25 % à 4
-E-cores (mesuré par un programme C à part). Le simulateur, qui fait avancer les cœurs au même
-rythme, ne simule pas ces échecs. Il donne un plancher, et son conseil le dit.
+d'un cœur seul.
+
+**Un `cas` disputé.** La boucle `old = c[0]` puis `cas` fait venir la ligne deux fois : une copie
+partagée pour le load, puis la ligne entière pour le `cas`. Un `cas` dont un autre cœur a changé
+la cellule entre-temps échoue et recommence. Le simulateur compte N × (opération + 2 transferts)
+× (1 + p × (N − 1)) essais, p ajusté sur la mesure : 0,05 sur les P-cores, 0,1 sur les E-cores,
+0,4 sur le N2. À 2 P-cores 178 simulés (161 à 194 mesurés), à 4 391 (285 à 655 : le matériel
+varie du simple au double d'une série à l'autre), à 2 E-cores 152 (150 à 165), à 4 359 (323 à
+367). Sur le N2, à 4 cœurs, 290 simulés pour 293 mesurés par la CI (un seul point).
+
 
 **Contrats à plusieurs cœurs.** Le même modèle de cohérence donne trois contrats :
 
@@ -1051,6 +1058,49 @@ Un store release ou seq_cst, un atomique release (`ldaddl`) ou un `fence()` entr
 satisfont sur les deux cibles. Le store simple passe sur x86, mais `races_per_iter` le signale
 quand un autre cœur lit `flag` : c'est une course dans le langage, même si le matériel la
 tolère.
+
+### Verrous : `lock(m[i]) { ... }`
+
+`examples/locks.cl`. Une section critique : un seul cœur à la fois l'exécute.
+
+```
+lock(m[0]) {        prendre : cas(m[0], 0, 1, acquire) ; s'il échoue, attendre avec pause()
+    c[0] += 1           qu'un load relaxed lise 0, puis réessayer (test and test-and-set : le
+}                       cœur qui attend lit sa copie de la ligne, sans la prendre à chaque essai)
+                    rendre : atomic_store(m[0], 0, release)
+```
+
+Sur x86 : `lock cmpxchg`, `pause`, `mov` ; sur aarch64 : `casa`, `yield`, `ldr`, `stlr`. La
+section refuse un appel, une division, et tout ce qui sauterait la libération (`return`,
+`goto`, un `break` hors d'une boucle de la section). Ses accès ne sont pas des courses : le
+verrou les ordonne. `pause()` existe aussi seul : 165 cycles sur le P-core, 62 sur l'E-core
+(mesurés), pendant lesquels rien ne démarre après lui.
+
+Contrats : `held` (les cycles entre la prise et la libération, simulés ; une section courte se
+fait pendant que le `cas` finit) et `lock_shared_lines` (les lignes qui portent à la fois un
+verrou et des données de sa section).
+
+**À plusieurs cœurs.** Avec un seul cœur en attente, le verrou coûte ce qu'un `cas` disputé
+coûte. Au-delà, à chaque libération, les cœurs en attente se ruent sur le verrou, et les `cas`
+perdants reprennent la ligne au gagnant. Le simulateur facture une prise N × (opération +
+transfert) × (1 + h × (N−1)(N−2)/2), plus les sections des N − 1 autres. h est ajusté sur la
+mesure : 0,6 sur les P-cores, 0,37 sur les E-cores, et une estimation de 0,5 sur le N2, que le job
+arm64 de la CI mesure.
+
+| `examples/locks.cl` | P-cores simulé / mesuré | E-cores simulé / mesuré |
+|---|---|---|
+| `alone` : un cœur | 25 / 28 | 24 / 24 à 25 |
+| `by_2` : deux cœurs, un compteur protégé | 112 / 88 à 122 | 91 / 95 à 131 |
+| `by_4` : quatre cœurs | 594 / 498 à 704 | 380 / 352 à 430 |
+| `counted_apart` : chacun compte, une atomique à la fin | 1 / 0,7 | 1 / 1,1 |
+
+Pour un `add`, quatre cœurs paient ainsi 600 cycles par prise. Le contrat `held` et le conseil le
+disent, et le remède est de compter chacun de son côté. Le verrou et la donnée sur une même ligne
+(`same_line`) se mesurent plus lents sur les P-cores (163 à 240 cycles, contre 128 à 152 pour une
+autre ligne). Les séries sur les E-cores sont trop dispersées pour conclure. `lock_shared_lines`
+le signale, sans coût simulé. Une donnée sur la ligne voisine (`apart`, `m[8]`) se mesure aussi
+plus lente que dans un autre tampon (`by_2`) : le préchargeur d'Intel apparie les lignes par
+128 o, ce qui n'est pas simulé.
 
 ### Constantes, globales, chaînes, tableaux locaux
 
@@ -2379,13 +2429,17 @@ src/cpu_lang/
   (sérialisées, mesurées), une borne « atomiques »
 - [x] Contention entre cœurs : une ligne disputée par des atomiques (N × (opération +
   transfert)), `contended_per_iter`, `bench` sur N cœurs à la fois (`@data(threads = N)`)
-- [ ] Les échecs d'un `cas` disputé (45 % à 4 P-cores) : mesurés, pas simulés
 - [x] Contrats à plusieurs cœurs : `races_per_iter` (course de données : un store simple sur des
   octets d'un autre cœur), `atomics_per_iter`, `@expect(own_lines)` vérifié à la compilation
 - [x] Ordre mémoire : `atomic_load` / `atomic_store`, un ordre sur chaque atomique (`relaxed`,
   `acquire`, `release`, `seq_cst`) ; x86 `mov` / `lock xchg`, aarch64 `ldar` / `ldapr` / `stlr`
   / `ldadd{a,l}` / `cas{a,l}` ; `@expect(publishes(data before flag))` selon la cible
 - [ ] Le coût de l'ordre sur le N2 (`stlr`, `ldar`, `ldadd` contre `ldaddal`) : à mesurer par la CI
+- [x] Échecs d'un `cas` disputé : la ligne vient deux fois (load puis cas), 1 + p × (N−1) essais,
+  ajustés sur la mesure (P, E, N2)
+- [x] Verrous : `lock(m[i]) { }` (test and test-and-set, `pause()` / `yield`), contrats `held` et
+  `lock_shared_lines`, le troupeau à la libération (ajusté sur la mesure, P et E)
+- [ ] Le troupeau sur le N2, la donnée sur la ligne du verrou, la paire de lignes d'Intel : non simulés
 - [x] `std.file` : fichiers entiers, lecture ligne par ligne (entrée standard)
 - [x] Pointeurs de fonction (`fn(...) -> T`, `&f`, appels indirects, tables de fonctions)
 - [x] Structs passées et renvoyées par valeur (par adresse, copie seulement si l'appelé écrit, `ret_out`)

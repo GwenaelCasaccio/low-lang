@@ -167,7 +167,7 @@ class A64Machine(_Machine):
     # --- execution ----------------------------------------------------------
     def execute(self, instr: IrInstr) -> None:
         m, ops = instr.mnemonic, instr.operands
-        if m in {"b", "bl", "blr", "br", "ret", "cbz", "cbnz", "dmb"} or m.startswith("b."):
+        if m in {"b", "bl", "blr", "br", "ret", "cbz", "cbnz", "dmb", "yield"} or m.startswith("b."):
             return
         if m in ATOMICS:
             self._atomic(instr)

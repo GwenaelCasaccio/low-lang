@@ -3019,6 +3019,11 @@ class Lowerer:
                     raise self.fail(f"'{stmt}': fence() ne rend rien")
                 self.raw("mfence")
                 return self.out
+            if e.fn == "pause":  # a spin-wait loop: lets the other hyperthread run, saves power
+                if result is not None:
+                    raise self.fail(f"'{stmt}': pause() ne rend rien")
+                self.raw("pause")
+                return self.out
             if e.fn == "atomic_store" and result is not None:
                 raise self.fail(f"'{stmt}': atomic_store ne rend rien")
             if e.fn == "atomic_load" and result is None:
@@ -3051,6 +3056,9 @@ class Lowerer:
                 self.atomic_store(cell, args[0], e.order)
             else:
                 self.cas(cell, args[0], args[1], result)
+            if e.role:  # lock(m[i]) { }: the instruction that takes or gives back the lock
+                k = max(k for k, i in enumerate(self.out) if i.atomic or i.mnemonic.startswith("lock "))
+                self.out[k] = dataclasses.replace(self.out[k], section=e.role)
         except _LoweringError:
             return []
         return self.out

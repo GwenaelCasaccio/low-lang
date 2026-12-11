@@ -70,6 +70,8 @@ GRACEMONT = Uarch(
     fill_buffers=12,
     store_commit=8,  # store puis mfence : 24 cycles mesurés, 16 sans le store (i7-1260P)
     line_transfer=25,  # lock add on one cell, 2 E-cores of a cluster: 82 cycles, 4: 176 (i7-1260P)
+    cas_retry=0.1,  # cas loop: 2 E-cores 150 to 165 cycles (152 simulated), 4: 323 to 367 (359)
+    lock_herd=0.37,  # lock(m[0]) { c[0] += 1 }: 2 E-cores 95 to 131 cycles (88), 4: 352 to 430 (371)
     l1i=CacheSpec("L1i", 64 * 1024, 8, 0, 32.0),
     dsb_uops=0,  # no uop cache
     btb_entries=5 * 1024,
@@ -108,6 +110,7 @@ GRACEMONT = Uarch(
         "lock cmpxchg": Cost((frozenset(ALU),), 12, _LOCK, serial=19),
         # atomic_store seq_cst: lock xchg every 19.7 cycles, 19.4 after a plain store (overlapped)
         "lock xchg": Cost((frozenset(ALU),), 12, _LOCK, serial=20),
+        "pause": Cost((frozenset(ALU),), 1, "pause : rien ne démarre avant 62 cycles (mesuré)", serial=62),  # 61.75
         "mfence": Cost((frozenset(ALU),), 16, _FENCE, serial=16),
         "cqo": Cost((frozenset(ALU),), 1),
         "cdq": Cost((frozenset(ALU),), 1),

@@ -59,6 +59,10 @@ GOLDEN_COVE = Uarch(
     fill_buffers=16,
     store_commit=6,  # store puis mfence : 45 cycles mesurés, 39 sans le store (i7-1260P)
     line_transfer=33,  # lock add on one cell, 2 P-cores: 107 cycles per operation, 4: 187 (i7-1260P)
+    # cas loop (old = c[0] ; cas), i7-1260P: 2 P-cores 161 to 194 cycles, 4: 285 to 655 (noisy);
+    # the line comes twice (load, then cas): 2 x (19 + 2 x 33) x 1.05 = 178, 4: 371
+    cas_retry=0.05,
+    lock_herd=0.6,  # lock(m[0]) { c[0] += 1 }: 2 P-cores 88 to 122 cycles (104), 4: 498 to 677 (582)
     stores_wait_locked=True,  # store + lock xchg: 22.4 cycles, lock xchg alone 17.0 (i7-1260P)
     locked_reload=17,  # lock xadd then a load of its cell: 39 cycles a turn (36 simulated), cas + retry 33 (34)
     # data TLBs (Intel optimization manual, Chips and Cheese): 96-entry load DTLB for 4 KiB pages,
@@ -178,6 +182,8 @@ GOLDEN_COVE = Uarch(
         # atomic_store seq_cst: lock xchg alone every 16.95 cycles; after a plain store 22.4 (the
         # store written once the xchg is over: stores_wait_locked)
         "lock xchg": Cost(ports("0156B"), 11, _LOCK, serial=17),
+        # a spin-wait hint: a loop of pause, 164.7 cycles a turn (i7-1260P); nothing after it starts
+        "pause": Cost(ports("0156B"), 1, "pause : rien ne démarre avant 165 cycles (mesuré)", serial=165),
         "mfence": Cost(ports("0156B"), 39, _FENCE, serial=39),  # done (retired) after the 39 cycles
         "cqo": Cost(ports("06"), 1),
         "cdq": Cost(ports("06"), 1),

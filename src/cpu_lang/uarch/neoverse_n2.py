@@ -87,6 +87,8 @@ NEOVERSE_N2 = Uarch(
     datapath_bits=128,
     pmu_device="armv8_pmuv3_0",
     line_transfer=10,  # ldaddal on one cell, 4 cores: 90 cycles per operation, so 4 x (13 + 10) (CI)
+    cas_retry=0.4,  # cas loop, 4 cores: 293 cycles (CI), 4 x (13 + 2 x 10) x 2.2 = 290; one point only
+    lock_herd=0.5,  # estimation, between the two x86 cores: examples/locks.cl measures it on the CI
     port_classes={"alu": (S0, S1, M0, M1)},
     sources=("LLVM, modèle d'ordonnancement Neoverse N2", "Arm Neoverse N2 Software Optimization Guide"),
     costs={
@@ -148,6 +150,7 @@ NEOVERSE_N2 = Uarch(
         # measured yet, the cost of ldaddal / casal (examples/atomics.cl measures them on the CI)
         **{m: Cost((_on(L0, L1, L2),), 9, _ATOMIC, serial=13) for m in ("ldadd", "ldadda", "ldaddl")},
         **{m: Cost((_on(L0, L1, L2),), 9, _ATOMIC, serial=13) for m in ("cas", "casa", "casl")},
+        "yield": Cost(INT, 1, "yield : un indice pour le cœur, presque une nop (estimation)"),
         "dmb": Cost(INT, 12, "barrière: attend que tout ce qui précède soit fini (mesuré : 12 cycles)", serial=12),
         "bl": Cost((*BRANCH, *INT), 1, "branchement + écriture de x30"),
         "blr": Cost((*BRANCH, *INT), 1, "branchement + écriture de x30"),

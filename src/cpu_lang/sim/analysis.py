@@ -454,31 +454,67 @@ def _forwards(
     return forwards
 
 
-def _contended(serial: int, ua: Uarch, prof: memory.MemoryProfile | None) -> int:
+CAS = frozenset({"lock cmpxchg", "cas", "casa", "casl", "casal"})
+
+
+def _contended(
+    serial: int,
+    ua: Uarch,
+    prof: memory.MemoryProfile | None,
+    *,
+    cas: bool = False,
+    reload: bool = False,
+    lock: bool = False,
+    held: float = 0.0,
+) -> int:
     """A locked operation on a line the other cores use too: the line comes from the last one
-    (line_transfer), then the operation; the N cores take turns, each waits N times that."""
+    (line_transfer), then the operation; the N cores take turns, each waits N times that.
+    `reload`: a plain load of the cell came first (old = c[0], then cas): the line came twice.
+    `cas`: a cas that another core's beat fails and is tried again, attempts() times.
+    `lock`: the cas that takes a lock(m[i]) { }: the line passes herd() times per acquisition,
+    and the core also waits for the N - 1 others' sections (`held` cycles each)."""
     threads = prof.threads if prof is not None else 1
-    return threads * (serial + ua.line_transfer)
+    if lock:
+        return round(threads * (serial + ua.line_transfer) * herd(ua, threads) + (threads - 1) * held)
+    attempt = serial + ua.line_transfer * (2 if reload else 1)
+    return round(threads * attempt * (attempts(ua, threads) if cas else 1.0))
+
+
+def herd(ua: Uarch, threads: int) -> float:
+    """Passes of the line per acquisition of a lock shared by `threads` cores: at each release the
+    waiting cores rush for it, the losers' cas take the line from the winner."""
+    return 1 + ua.lock_herd * (threads - 1) * (threads - 2) / 2
+
+
+def attempts(ua: Uarch, threads: int) -> float:
+    """Tries per successful contended cas: 1 + cas_retry per other core (fitted on the measures)."""
+    return 1 + ua.cas_retry * (threads - 1)
 
 
 def _serial_cost(
-    body: list[LoweredInstr], instrs: list[IrInstr], ua: Uarch, prof: memory.MemoryProfile
+    body: list[LoweredInstr], instrs: list[IrInstr], ua: Uarch, prof: memory.MemoryProfile, held: float = 0.0
 ) -> Callable[[int, int, int], int]:
     position = {id(instr): k for k, instr in enumerate(instrs)}
     first_instr = [position[id(li.instrs[0])] for li in body]
+    is_cas = [li.instrs[0].mnemonic in CAS for li in body]
+    takes = [li.instrs[0].section == "acquire" for li in body]
 
     def cost(it: int, idx: int, serial: int) -> int:
-        return _contended(serial, ua, prof) if prof.is_contended(it, first_instr[idx]) else serial
+        k = first_instr[idx]
+        if not prof.is_contended(it, k):
+            return serial
+        return _contended(serial, ua, prof, cas=is_cas[idx], reload=prof.is_reloaded(it, k), lock=takes[idx], held=held)
 
     return cost
 
 
-def _locked_bound(
+def _locked_bound(  # noqa: PLR0917
     locked: list[tuple[LoweredInstr, float]],
     instrs: list[IrInstr],
     ua: Uarch,
     prof: memory.MemoryProfile | None,
     stores: bool = False,
+    held: float = 0.0,
 ) -> Bound:
     """Locked operations take turns: the sum of the cycles each holds the line. `stores`: the
     loop has plain stores; where they wait for the locked operation (stores_wait_locked), each
@@ -487,17 +523,45 @@ def _locked_bound(
     serial = contended = 0.0
     wait = ua.store_commit if stores and ua.stores_wait_locked else 0
     for li, w in locked:
-        own = max(u.serial for u in li.uops) + wait
+        base = max(u.serial for u in li.uops)  # contended: the line's passes dominate (the pipeline's cost)
+        own = base + wait
         k = at[id(li.instrs[0])]
-        share = prof.contended[k] / max(1, prof.locked_runs[k]) if prof is not None and prof.contended else 0.0
+        runs = max(1, prof.locked_runs[k]) if prof is not None else 1
+        share = prof.contended[k] / runs if prof is not None and prof.contended else 0.0
+        again = prof.reloaded[k] / max(1, prof.contended[k]) if prof is not None and prof.contended else 0.0
+        cas, lock = li.instrs[0].mnemonic in CAS, li.instrs[0].section == "acquire"
+        turn = (1 - again) * _contended(base, ua, prof, cas=cas, lock=lock, held=held) + again * _contended(
+            base, ua, prof, cas=cas, reload=True, lock=lock, held=held
+        )
         contended += w * share
-        serial += w * ((1 - share) * own + share * _contended(own, ua, prof))
+        serial += w * ((1 - share) * own + share * turn)
     names = sorted({li.instrs[0].mnemonic for li, _ in locked})
     count = sum(w for _, w in locked)
     detail = f"{count:g} × {', '.join(names)} : l'un après l'autre, après tout ce qui précède"
-    if contended and prof is not None:
+    if contended and prof is not None and any(li.instrs[0].section == "acquire" for li, _ in locked):
+        detail += f" ; verrou disputé par {prof.threads} cœurs : passages de la ligne et sections des autres"
+    elif contended and prof is not None:
         detail += f" ; ligne disputée par {prof.threads} cœurs, chacun attend {prof.threads} × (opération + transfert)"
     return Bound("atomiques", serial, detail)
+
+
+def _held(sim: SimResult, body: list[LoweredInstr]) -> float | None:
+    """lock(m[i]) { }: cycles from the cas that takes the lock to the release store retired, the
+    mean over the second half of the iterations; None without a section."""
+    takes = {k for k, li in enumerate(body) if any(i.section == "acquire" for i in li.instrs)}
+    gives = {k for k, li in enumerate(body) if any(i.section == "release" for i in li.instrs)}
+    if not takes or not gives:
+        return None
+    start: dict[int, int] = {}
+    spans: list[int] = []
+    for r in sim.records:
+        if r.it < sim.iterations // 2:
+            continue
+        if r.idx in takes:
+            start[r.it] = r.complete
+        elif r.idx in gives and r.it in start:
+            spans.append(r.retire - start.pop(r.it))
+    return sum(spans) / len(spans) if spans else None
 
 
 def _load_latency(
@@ -669,10 +733,10 @@ def analyze_loop(
         Bound("dépendances", db, "chaîne portée par la boucle" if chain else "aucune chaîne portée"),
     ]
     locked = [(li, weights[i]) for i, li in enumerate(body) if any(u.serial for u in li.uops)]
+    plain = any(
+        any(u.kind is UopKind.STORE_DATA for u in li.uops) and not any(u.serial for u in li.uops) for li in body
+    )
     if locked:  # atomics and fences: one after the other, each holding the line `serial` cycles
-        plain = any(
-            any(u.kind is UopKind.STORE_DATA for u in li.uops) and not any(u.serial for u in li.uops) for li in body
-        )
         bounds.append(_locked_bound(locked, instrs, ua, prof, plain))
     if prof is not None:
         mb, label = memory.bandwidth_bound(ua, prof)
@@ -684,20 +748,30 @@ def analyze_loop(
             Bound("branchements", per_iter * cost, f"{per_iter:.2f} mauvaise(s) prédiction(s)/itér. × ~{cost} cycles")
         )
     latency = _load_latency(body, instrs, ua, prof) if prof is not None else None
-    sim = simulate(
-        body,
-        ua,
-        iterations,
-        latency,
-        paths=paths,
-        mispredicted=mispredicted,
-        source=source,
-        spans=spans,
-        measure_from=measure_from,
-        fetch=(fetch := fetch_factory() if fetch_factory else None),
-        forwards=fw,
-        serial_cost=_serial_cost(body, instrs, ua, prof) if prof is not None and prof.contended else None,
-    )
+
+    def run_pipeline(held: float = 0.0) -> tuple[SimResult, icache.CodeFetch | None]:
+        fetch = fetch_factory() if fetch_factory else None
+        return simulate(
+            body,
+            ua,
+            iterations,
+            latency,
+            paths=paths,
+            mispredicted=mispredicted,
+            source=source,
+            spans=spans,
+            measure_from=measure_from,
+            fetch=fetch,
+            forwards=fw,
+            serial_cost=_serial_cost(body, instrs, ua, prof, held) if prof is not None and prof.contended else None,
+        ), fetch
+
+    sim, fetch = run_pipeline()
+    held = _held(sim, body)
+    if held and prof is not None and prof.threads > 1 and prof.contended:  # each waits for the others' sections
+        sim, fetch = run_pipeline(held)
+        bounds = [b for b in bounds if b.kind != "atomiques"]
+        bounds.insert(3, _locked_bound(locked, instrs, ua, prof, plain, held))
     report = LoopReport(
         fn.name, loop, ua, body, bounds, chain, sim, memory=prof, memory_error="; ".join(errors) or None,
         branches=stats, predictor=predictor_kind, weights=weights, layout=layout, layout_error=layout_error,
@@ -730,11 +804,14 @@ def analyze_loop(
         metrics["false_sharing_per_iter"] = prof.false_sharing_per_iter
         metrics["contended_per_iter"] = prof.contended_per_iter
         metrics["races_per_iter"] = prof.races_per_iter
+        metrics["lock_shared_lines"] = float(prof.lock_shared_lines)
         metrics["forward_fails_per_iter"] = prof.forward_fails_per_iter
     if stats:
         metrics["mispredicts_per_iter"] = report.mispredicts_per_iter
     metrics.update(rename_traits(body, weights))
     metrics.update(window_traits(report.sim, body, weights, report.cycles_per_iter))
+    if held is not None:
+        metrics["held"] = held
     metrics["atomics_per_iter"] = sum(
         weights[k] for k, li in enumerate(body) if any(memory.is_atomic(i) for i in li.instrs)
     )
@@ -827,9 +904,25 @@ def analyze_loop(
         )
     if prof is not None and prof.races_per_iter >= ALIASING_HINT:
         report.hints.append(_race_hint(prof, instrs))
-    if prof is not None and prof.contended_per_iter >= ALIASING_HINT:
+    lock = any(i.section == "acquire" for i in instrs)
+    if prof is not None and prof.lock_shared_lines:
+        report.hints.append(
+            f"Verrou et données sur une même ligne ({prof.lock_shared_lines}) : les cœurs qui attendent lisent le "
+            "verrou, donc prennent la ligne au cœur qui travaille dessus. Un verrou seul sur sa ligne (64 o), "
+            "loin des données qu'il protège."
+        )
+    if prof is not None and prof.contended_per_iter >= ALIASING_HINT and lock:
         n = prof.threads
-        cas = any(i.mnemonic in ("lock cmpxchg", "cas", "casa", "casl", "casal") for i in loop.instrs())
+        report.hints.append(
+            f"Verrou disputé par {n} cœurs : chacun attend son tour, la section des {n - 1} autres "
+            f"({metrics.get('held', 0):.0f} cycles chacune) et à chaque libération les cœurs en attente se "
+            f"ruent sur le verrou (≈{herd(ua, n):.1f} passages de la ligne par prise, ajusté sur la mesure). "
+            "Remède : une section plus courte, un verrou par donnée, ou compter chacun de son côté et publier "
+            "une fois (atomic_add)."
+        )
+    elif prof is not None and prof.contended_per_iter >= ALIASING_HINT:
+        n = prof.threads
+        cas = any(i.mnemonic in CAS for i in loop.instrs())
         report.hints.append(
             f"Atomiques disputées : {prof.contended_per_iter:.2f} opération(s) verrouillée(s)/itér. trouvent leur "
             f"ligne chez un autre cœur. Les {n} cœurs passent l'un après l'autre : chacun attend {n} × (opération "
@@ -837,8 +930,8 @@ def analyze_loop(
             "Remède : une cellule par cœur, sur sa propre ligne (stride ≥ 64), ou compter en registre et "
             "publier une fois."
             + (
-                " Un cas qui échoue recommence : les échecs ne sont pas simulés (mesuré sur un i7-1260P : 45 % "
-                "d'échecs à 4 P-cores, le coût réel est 2 à 3 fois celui simulé)."
+                f" Un cas qui échoue recommence : {attempts(ua, n):.2f} essais par réussite simulés (1 + "
+                f"{ua.cas_retry:g} par autre cœur, ajusté sur la mesure, qui varie du simple au double)."
                 if cas
                 else ""
             )

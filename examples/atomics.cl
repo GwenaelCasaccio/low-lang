@@ -229,8 +229,9 @@ fn own_line_4(c: ptr<u64>, n: u64) {
     } while (i < n)
 }
 
-// lire, ajouter, cas, recommencer si un autre cœur a écrit entre-temps : à 4 cœurs, une partie
-// des cas échoue et recommence. Ces échecs ne sont pas simulés : la simulation est un plancher
+// lire, ajouter, cas, recommencer si un autre cœur a écrit entre-temps : la ligne vient deux fois
+// (le load, puis le cas), et une partie des cas échoue et recommence (285 à 655 cycles mesurés
+// sur 4 P-cores, 391 simulés)
 @data(n = 4096, threads = 4, c = uniform(0, 0))
 fn cas_by_4(c: ptr<u64>, n: u64) {
     var i: u64 = 0

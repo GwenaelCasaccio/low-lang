@@ -75,6 +75,7 @@ kind: NAME                            // a type or a register
     | NAME "<" kind ">"  -> ptr_kind  // ptr<f32>: pointer to f32 elements; ptr<ptr<u8>>: to pointers
     | "[" kind ";" (INT | NAME) "]" -> array_kind  // [f32; 64]: an array (on the stack, or a global)
 
+section: "{" _NL stmt* "}"  // the body of a lock: a block whose closing line is kept (the release)
 block: "{" _NL stmt* "}"
      | "{" inline_stmt "}"       // one-line block: if (c) { add x, 1 }, if (x > K) { x = K }
 ?inline_stmt: NAME [operand ("," operand)*] -> inline_instr
@@ -93,6 +94,7 @@ block: "{" _NL stmt* "}"
      | "@vectorize" _NL while_stmt -> vectorized_while  // while (i < n && a[i] != x) { i += 1 }, by vectors
      | "@threaded" _NL while_stmt -> threaded_while     // a dispatch loop: each arm of its match jumps on its own
      | "overflow" "(" NAME ")" block _NL -> overflow_block  // overflow(check) { ... }: checked here
+     | "lock" "(" lvalue ")" section _NL -> lock_stmt  // lock(m[0]) { ... }: a critical section
      | label
      | comptime_for
      | for_each

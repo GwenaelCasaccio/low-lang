@@ -87,6 +87,13 @@ class Uarch:
     # a locked operation on a line the other cores keep using: the line comes, then the operation,
     # one core at a time; each of N cores waits N x (serial + line_transfer) per operation
     line_transfer: int = 30
+    # a contended cas fails when another core's lands first, and is tried again: 1 + cas_retry
+    # tries per success for each other core
+    cas_retry: float = 0.0
+    # lock(m[i]) { } shared by N cores: at each release the N - 1 waiting ones rush for the lock,
+    # the losers' cas take the line from the winner: 1 + lock_herd x (N-1)(N-2)/2 passes of the
+    # line per acquisition (none with one waiting core)
+    lock_herd: float = 0.0
     forward_fail_penalty: int = 12  # a load partly covered by an older store waits for it to commit (approx.)
     # a load of the cell a locked operation just wrote: not forwarded, waits this much more
     locked_reload: int = 0

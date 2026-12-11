@@ -27,6 +27,9 @@ METRICS = frozenset({
     # several cores: accesses racing with another core's (one of them a plain store), atomic
     # operations executed (lock add, ldaddal, cas...)
     "races_per_iter", "atomics_per_iter",
+    # lock(m[i]) { }: cycles from taking the lock to giving it back (simulated), lines holding
+    # both a lock and data of its section
+    "held", "lock_shared_lines",
     "vector_bits", "packed_ops_per_iter", "scalar_fp_per_iter",
     # the code itself (the loop and the functions it calls), laid out by GNU as
     "code_lines", "code_uops", "branch_sites", "l1i_misses_per_iter",
@@ -123,6 +126,7 @@ class IrInstr:
     # an atomic access (atomic_load / atomic_store): on x86 a plain mov, on aarch64 ldar / stlr...;
     # the simulator does not count it as a data race
     atomic: bool = False
+    section: str = ""  # lock(m[i]) { }: "acquire" (the cas that takes it), "release" (the store)
 
 
 @dataclass(frozen=True)
