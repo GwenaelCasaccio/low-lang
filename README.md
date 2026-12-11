@@ -365,8 +365,36 @@ fn dot(a: ptr, b: ptr, n: u64) {        // a → rdi, b → rsi, n → rdx (ABI 
   | `sieve.lua` (20 cribles de 10⁶) | 0,69 s | 0,90 s |
 
   `python examples/lua/bench.py` refait ces mesures, et les compare à `luajit -joff` quand
-  `luajit` est dans le PATH (ou `$LUAJIT`). La comparaison n'est pas encore faite : luajit
-  n'est pas installé sur la machine de mesure.
+  `luajit` est dans le PATH (ou `$LUAJIT`). Contre LuaJIT 2.1 (branche stable `v2.1`, commit
+  b82d612, compilé depuis les sources), le meilleur de 7 passes, sorties identiques :
+
+  | programme | P-core : luavm / luajit -joff | E-core : luavm / luajit -joff |
+  |---|---|---|
+  | `fib.lua` | 0,053 s / 0,074 s (0,72×) | 0,075 s / 0,099 s (0,75×) |
+  | `loop.lua` | 0,685 s / 0,585 s (1,17×) | 0,940 s / 0,887 s (1,06×) |
+  | `sieve.lua` | 0,514 s / 0,513 s (1,00×) | 0,721 s / 1,342 s (0,54×) |
+
+  Ce que les rapports veulent dire :
+  - **`loop`, le seul face-à-face exact.** Les deux exécutent la même séquence, 6 dispatches
+    par tour (`MULVV`, `ADDVV`, `ADDVN`, `KSET`/`KSHORT`, `ISGE`, `FORL` ; `ISGE` consomme
+    lui-même sa cible, le `JMP` de LuaJIT). luavm est 17 % plus lent sur le P-core : 5,3
+    cycles par dispatch contre 4,5.
+  - **`fib` gagne par le bytecode, pas par les gestionnaires.** Un appel coûte 8 dispatches
+    à luavm (appel statique) et 11 à LuaJIT (`UGET` deux fois pour relire `fib`, puis
+    l'en-tête `FUNCF` de la fonction appelée). Par dispatch, les deux vont à la même
+    vitesse, environ 6,4 cycles.
+  - **`sieve` sur l'E-core** : LuaJIT y est 2,6 fois plus lent que sur son P-core, luavm 1,4
+    fois. L'écart n'est pas expliqué ici (la croissance des tables, le ramasse-miettes ?).
+
+  D'où viennent les cycles de `loop` : `MULVV` fait 25 instructions dans luavm.
+  - **9 pour décoder** A, B et C : `mov`, `shr`, `and` pour chacun, là où LuaJIT prend un
+    `movzx` par opérande ;
+  - **9 pour le dispatch** : `and` de l'opcode, la borne `cmp`/`ja`, la table relative
+    `lea`/`movsxd`/`add`, puis le saut. LuaJIT fait `jmp [DISPATCH + op*8]`, avec la base
+    de la table gardée dans un registre ;
+  - **7 pour le travail** : deux tests d'étiquette, `vmovsd`, `vmulsd`, `vmovsd`.
+
+  Les deux premiers postes sont du code produit par le compilateur, pas des choix de la VM.
 
   La VM a trouvé trois défauts, corrigés :
   - **l'allocateur, sans plages de vie** (une fonction à étiquettes ou `goto`), traitait un
@@ -2671,8 +2699,9 @@ src/cpu_lang/
   garder l'adresse de la table dans un registre (aarch64 : `adrp` + `add` à chaque saut)
 - [x] Un sous-ensemble de Lua (`examples/lua/`), sa VM threadée (`examples/luavm.cl`) et le
   script de comparaison (`examples/lua/bench.py`)
-- [ ] La comparaison avec `luajit -joff` elle-même : luajit à installer sur la machine de
-  mesure
+- [x] La comparaison avec `luajit -joff` : `fib` 0,72×, `loop` 1,17×, `sieve` 1,00× (P-core)
+- [ ] Extraire un octet en une instruction (`(x >> 8) & 255` : `movzx`, ou `bextr`), et
+  `op & 255` en `movzx` : 9 instructions de décodage par gestionnaire aujourd'hui
 
 ## Licence
 
