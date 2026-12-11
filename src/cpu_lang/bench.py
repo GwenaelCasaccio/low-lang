@@ -233,6 +233,15 @@ def measure(
 
 
 @dataclass(frozen=True)
+class Counted:
+    """The core's own counts for one call (perf_event_open around each call, the empty call's subtracted)."""
+
+    cycles: float
+    instructions: float
+    branch_misses: float
+
+
+@dataclass(frozen=True)
 class WholeResult:
     """A whole call measured on the machine, with the values of its @data, against the simulated loop.
 
@@ -251,6 +260,7 @@ class WholeResult:
     redone: int = 0  # trials done again: the clock of the core changed during them
     emulated: bool = False  # run in an emulator (qemu): the times say nothing of the core
     with_cpus: tuple[int, ...] = ()  # @data(threads = N): the CPUs of the other threads, running alongside
+    counted: Counted | None = None  # the core's counters around the calls, when perf allows them
 
     @property
     def cycles_per_iter(self) -> float:
@@ -526,7 +536,7 @@ def measure_whole(
     main = max(range(len(loops)), key=lambda k: counts[k])
     if counts[main] == 0:
         raise BenchError(f"{fn.name}: avec ces données (@data), aucune boucle ne s'exécute")
-    _, cpus = performance_cores(ua.pmu_device)
+    pmu, cpus = performance_cores(ua.pmu_device)
     if cpu is None:
         cpu = cpus[min(2, len(cpus) - 1)]  # avoid the first CPU, which handles more interrupts
     elif cpu not in cpus:
@@ -548,12 +558,19 @@ def measure_whole(
         cmd += [str(c) for c in team] if threads > 1 else []
         if (taskset := shutil.which("taskset")) is not None:
             cmd = [taskset, "-c", ",".join(map(str, team)), *cmd]
+        env = dict(os.environ)
+        env.pop("CPULANG_PMU", None)
+        if fn.target == "x86_64" and not TARGETS[fn.target].emulator and threads == 1 and pmu_available():
+            env["CPULANG_PMU"] = str(pmu)  # the harness counts around the calls (cycles, instructions, misses)
         before = _cpu_times(others_on_core)
-        res = subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=1800)
+        res = subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=1800, env=env)
         busy = _busy(before, _cpu_times(others_on_core))
     if res.returncode != 0:
         raise BenchError(f"exécution échouée ({res.returncode}): {res.stderr.strip()}")
-    cycles, ghz, ticks, _, empty, rejected = (float(x) for x in res.stdout.split())
+    fields = [float(x) for x in res.stdout.split()]
+    cycles, ghz, ticks, _, empty, rejected = fields[:6]
+    counts_of_call = fields[6:9]
+    counted = Counted(*counts_of_call) if len(counts_of_call) == 3 and counts_of_call[0] >= 0 else None
     if rejected >= 10 * trials:
         raise BenchError(
             f"{fn.name}: l'horloge du cœur a changé pendant presque tous les essais ({rejected:.0f} refaits) : "
@@ -582,4 +599,5 @@ def measure_whole(
         int(rejected),
         emulated,
         tuple(team[1:]),
+        counted,
     )

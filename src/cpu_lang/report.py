@@ -488,6 +488,7 @@ def print_whole(console: Console, results: list[WholeResult]) -> None:
             f"{r.cycles_per_call:,.0f} c".replace(",", " "),
         )
     console.print(t)
+    _print_counted(console, results)
     timer = "cntvct_el0" if results[0].report.uarch.isa == "aarch64" else "le TSC"
     if any(r.emulated for r in results):
         console.print(
@@ -526,6 +527,52 @@ def print_whole(console: Console, results: list[WholeResult]) -> None:
                     style="yellow",
                 )
             )
+
+
+def _print_counted(console: Console, results: list[WholeResult]) -> None:
+    """The core's counters around the same calls (perf allowed): what the simulator assumed, checked."""
+    counted = [r for r in results if r.counted is not None]
+    if not counted:
+        return
+    t = Table(box=box.SIMPLE_HEAD, padding=(0, 1), title="compteurs du cœur (par itération)", title_style="bold")
+    for col, just in [
+        ("fonction", "left"),
+        ("cœur", "left"),
+        ("cycles", "right"),
+        ("instructions : simulé", "right"),
+        ("mesuré", "right"),
+        ("mal prédits : simulé", "right"),
+        ("mesuré", "right"),
+    ]:
+        t.add_column(col, justify=just)  # type: ignore[arg-type]
+    for r in counted:
+        c = r.counted
+        assert c is not None
+        n = r.iterations
+        instr, miss = c.instructions / n, c.branch_misses / n
+        sim_instr, sim_miss = r.report.instructions, r.report.mispredicts_per_iter
+        far = abs(instr - sim_instr) > 0.10 * max(sim_instr, 1e-9)
+        wrong = abs(miss - sim_miss) > max(0.02, 0.5 * sim_miss)
+        t.add_row(
+            Text(r.function, style="bold"),
+            f"{r.report.uarch.name} (CPU {r.cpu})",
+            f"{c.cycles / n:.2f}",
+            f"{sim_instr:.2f}",
+            Text(f"{instr:.2f}", style="yellow" if far else "cyan"),
+            f"{sim_miss:.3f}",
+            Text(f"{miss:.3f}", style="yellow" if wrong else "cyan"),
+        )
+    console.print(t)
+    console.print(
+        Text(
+            "Compteurs : perf_event_open (espace utilisateur) autour de chaque appel, hors de la fenêtre du TSC, "
+            "moyennés sur tous les appels, moins ceux d'un appel vide ; divisés par les itérations de la boucle "
+            "principale (les autres boucles et le prologue y sont compris). Cycles : ceux du cœur, sans conversion. "
+            "Un écart d'instructions : l'appel fait autre chose que la boucle simulée ; de mauvaises prédictions : "
+            "le prédicteur du modèle.",
+            style="dim italic",
+        )
+    )
 
 
 def bench_findings(r: BenchResult) -> list[str]:

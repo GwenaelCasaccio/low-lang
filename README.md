@@ -2630,6 +2630,37 @@ cpu-lang bench examples/regvm.cl -f run --uarch all   # un P-core et un E-core
   a ainsi rendu 0 cycle pour un appel de 16 itérations).
 - **vérifié** : une chaîne de `imul` dépendants mesure 2,97 cycles par itération sur
   Golden Cove (latence 3) et 4,99 sur Gracemont (latence 5), simulés 3,00 et 5,00.
+- **les compteurs du cœur, quand ils sont permis** (`perf_event_paranoid` ≤ 2, x86-64, un
+  thread) : une passe d'appels à part, après les appels chronométrés, lit les cycles, les
+  instructions et les sauts mal prédits autour de chaque appel (`perf_event_open`, espace
+  utilisateur, moins ceux d'un appel vide). Un second tableau les met en face de la
+  simulation, par itération. À part, parce qu'un `ioctl` juste avant l'appel entre dans le
+  noyau, qui dérange caches et prédicteurs : dans la fenêtre du TSC, `run_switch` passait
+  de 6,84 à 7,65 cycles. Les cycles comptés recoupent ceux du TSC (6,66 à 6,85 contre 6,76
+  à 6,98), sans conversion d'horloge.
+- **la fenêtre ne dépasse pas l'exécution** : une boucle sans `@data` est simulée en mode
+  libre (le retour en arrière toujours pris : sa borne est inconnue). Une boucle qui, sur
+  des données connues, sort réellement après au moins 8 itérations s'arrête maintenant là.
+  Avant, la fenêtre de `bench` (autant d'itérations que l'appel) faisait tourner
+  `run_switch` après son `Halt`, en répétant le bras `Halt` : 11,6 instructions par
+  itération au lieu des 13,3 comptées par le cœur, 3,27 cycles simulés au lieu de 4,73.
+  Les simulations des exemples (`cpu-lang sim`, fenêtre de 200) ne changent pas.
+
+**`run_switch` aux compteurs** (`vm.cl`, Golden Cove : 6,7 cycles par itération mesurés,
+4,7 simulés). Les compteurs lus autour des seuls appels (pas la calibration du harnais, qui
+est une chaîne de `add` : elle domine un `perf stat` du programme entier et fausse le topdown)
+disent où passe le temps, par itération :
+- **0,01 saut mal prédit**, pour 0,107 simulés : l'écart n'est pas là, le prédicteur du
+  modèle est même trop pessimiste ;
+- **1,8 cycle de bascule du cache d'uops vers le décodeur** (`dsb2mite_switches.penalty_cycles`),
+  1,2 uop sur 11 venant du décodeur classique (`idq.mite_uops`), alors que le simulateur dit
+  que le code « tient dans l'uop cache ». `frontend_retired.dsb_miss` les place toutes dans
+  une fenêtre de 64 octets, 0x1f00-0x1f3f : cinq bras du `match`, chacun fini par son `jmp`,
+  plus deux sauts conditionnels. La fenêtre voisine, presque aussi chargée, tient dans le
+  cache. La règle (nombre de voies par fenêtre, sauts par voie) reste à établir ;
+- **2,0 cycles d'attente de chargements** (`exe_activity.bound_on_loads`) : la chaîne pc →
+  opcode → entrée de la table → `jmp` ;
+- 3,1 sauts pris par itération, 11 uops, aucun port saturé.
 
 **`calibrate`** : des paramètres du modèle déduits de mesures. Chaque sonde est un petit noyau
 dont le coût dépend surtout d'un paramètre. Elle est mesurée par `bench`, puis simulée avec

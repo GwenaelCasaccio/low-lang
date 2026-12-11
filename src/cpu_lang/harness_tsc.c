@@ -17,7 +17,13 @@
 // pick a call the others did not overlap), with its clock calibrated while the others calibrate
 // theirs (the cores' clock drops when several work).
 //   output: one line "cycles_per_call ghz ticks_per_call cycles_per_tick empty_ticks rejected" (median
-//   trial; rejected: trials done again because the clock moved between their two calibrations)
+//   trial; rejected: trials done again because the clock moved between their two calibrations),
+//   then "pmu_cycles instructions branch_misses" per call, or "-1 -1 -1"
+//
+// Counters: with CPULANG_PMU=<type of the PMU> (cpu_core, cpu_atom: hybrid CPUs; x86-64, one
+// thread), the core's own counts (perf_event_open, user space) around each call of a pass of
+// their own, after the timed calls, averaged, minus those of an empty call. Without the right
+// (kernel.perf_event_paranoid > 2), "-1 -1 -1": the times stay valid.
 //
 // Per trial: the fastest call (in ticks), times the trial's clock ratio. Across trials: the median,
 // not the minimum: the clock ratio varies by a few percent from one window to the next, and the
@@ -31,6 +37,12 @@
 #include <time.h>
 #include <pthread.h>
 #include <sched.h>
+#if defined(__x86_64__)
+#include <linux/perf_event.h>
+#include <sys/ioctl.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+#endif
 
 // --- generated -------------------------------------------------------------
 #define FN @FN@
@@ -180,6 +192,59 @@ static void *worker(void *arg) {
     }
 }
 
+// --- counters (CPULANG_PMU) -------------------------------------------------------------------
+enum { PC_CYCLES, PC_INSTR, PC_BRMISS, PC_COUNT };
+static int pmu_leader = -1;
+static double pmu_total[PC_COUNT];
+
+#if defined(__x86_64__)
+static void pmu_open(void) {
+    const char *env = getenv("CPULANG_PMU");
+    if (!env || THREADS > 1) return;
+    uint64_t ext = strtoull(env, NULL, 10) << 32;  // hybrid CPUs: the PMU of the core type measured
+    const uint64_t cfg[PC_COUNT] = {PERF_COUNT_HW_CPU_CYCLES, PERF_COUNT_HW_INSTRUCTIONS, PERF_COUNT_HW_BRANCH_MISSES};
+    for (int e = 0; e < PC_COUNT; e++) {
+        struct perf_event_attr a;
+        memset(&a, 0, sizeof a);
+        a.size = sizeof a;
+        a.type = PERF_TYPE_HARDWARE;
+        a.config = cfg[e] | ext;
+        a.disabled = e == 0;
+        a.exclude_kernel = 1;
+        a.exclude_hv = 1;
+        a.read_format = PERF_FORMAT_GROUP;
+        int fd = (int)syscall(SYS_perf_event_open, &a, 0, -1, e == 0 ? -1 : pmu_leader, 0);
+        if (fd < 0) {  // no right, or no such event: the times alone
+            if (pmu_leader >= 0) close(pmu_leader);
+            pmu_leader = -1;
+            return;
+        }
+        if (e == 0) pmu_leader = fd;
+    }
+}
+
+static inline void pmu_on(void) {
+    if (pmu_leader >= 0) ioctl(pmu_leader, PERF_EVENT_IOC_ENABLE, PERF_IOC_FLAG_GROUP);
+}
+
+static inline void pmu_off(void) {
+    if (pmu_leader >= 0) ioctl(pmu_leader, PERF_EVENT_IOC_DISABLE, PERF_IOC_FLAG_GROUP);
+}
+
+// the counts since the last call, added to pmu_total
+static void pmu_take(double *into) {
+    struct { uint64_t nr; uint64_t v[PC_COUNT]; } d;
+    if (pmu_leader < 0 || read(pmu_leader, &d, sizeof d) < (ssize_t)sizeof d) return;
+    for (int e = 0; e < PC_COUNT; e++) into[e] += (double)d.v[e];
+    ioctl(pmu_leader, PERF_EVENT_IOC_RESET, PERF_IOC_FLAG_GROUP);
+}
+#else
+static void pmu_open(void) {}
+static inline void pmu_on(void) {}
+static inline void pmu_off(void) {}
+static void pmu_take(double *into) { (void)into; }
+#endif
+
 static int compare_u64(const void *a, const void *b) {
     uint64_t x = *(const uint64_t *)a, y = *(const uint64_t *)b;
     return x < y ? -1 : x > y;
@@ -230,7 +295,9 @@ int main(int argc, char **argv) {
     double fargs[8];
     memcpy(fargs, FARG_BITS, sizeof fargs);  // the bits as they are (an f32 in the low half of a double)
 
-    // the cost of timing an empty call, subtracted
+    // the cost of timing an empty call, subtracted (its counts too)
+    pmu_open();
+    double pmu_empty[PC_COUNT] = {0};
     uint64_t empty = UINT64_MAX;
     for (int r = 0; r < 1000; r++) {
         uint64_t t0 = tsc_start();
@@ -238,6 +305,13 @@ int main(int argc, char **argv) {
         uint64_t t1 = tsc_stop();
         if (t1 - t0 < empty) empty = t1 - t0;
     }
+    for (int r = 0; r < 1000; r++) {  // the counts of an empty call, subtracted from the others
+        pmu_on();
+        cpulang_bench_empty();
+        pmu_off();
+    }
+    pmu_take(pmu_empty);
+    long pmu_calls = 0;
 
     double warm_ratio, warm_ghz;  // reach a steady clock before the first trial
     for (int w = 0; w < 20; w++) clock_ratio(&warm_ratio, &warm_ghz);
@@ -324,7 +398,28 @@ int main(int argc, char **argv) {
         stop_threads = 1;
         meet();
     }
-    printf("%.1f %.3f %.1f %.4f %llu %ld\n", cycles_of[mid], ghz_of[mid], ticks_of[mid], ratio_of[mid],
+    printf("%.1f %.3f %.1f %.4f %llu %ld", cycles_of[mid], ghz_of[mid], ticks_of[mid], ratio_of[mid],
            (unsigned long long)empty, rejected);
+    // the counted calls: a pass of their own, after the timed ones (the ioctl around each call
+    // enters the kernel, which disturbs the caches and predictors: kept out of the timing)
+    for (long r = 0; pmu_leader >= 0 && r < reps * trials; r++) {
+        for (int g = 0; g < NGLOBAL; g++)
+            if (RESTORE[g]) memcpy((void *)table[2 * g], saved[g], table[2 * g + 1]);
+        for (int k = 0; k < NBUF; k++) memcpy(bufs[k], images[k], BUF_BYTES[k]);
+        pmu_on();
+        FN(args[0], args[1], args[2], args[3], args[4], args[5], fargs[0], fargs[1], fargs[2], fargs[3], fargs[4],
+           fargs[5], fargs[6], fargs[7]);
+        pmu_off();
+        pmu_calls++;
+    }
+    pmu_take(pmu_total);
+    if (pmu_leader >= 0 && pmu_calls > 0) {
+        for (int e = 0; e < PC_COUNT; e++) {
+            double v = pmu_total[e] / (double)pmu_calls - pmu_empty[e] / 1000.0;
+            printf(" %.2f", v > 0 ? v : 0.0);
+        }
+        printf("\n");
+    } else
+        printf(" -1 -1 -1\n");
     return 0;
 }

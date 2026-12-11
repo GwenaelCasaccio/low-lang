@@ -883,6 +883,11 @@ MAX_STEPS_PER_ITERATION = 2_000_000
 MAX_CALL_DEPTH = 10_000
 
 
+# free-running: a loop that ran this many iterations on known data and then really exits stops
+# there, instead of repeating its last path (regvm, vm.cl: the Halt arm, over and over)
+NATURAL_END = 8
+
+
 def execute(
     fn: IrFunction,
     loop: IrLoop,
@@ -943,7 +948,11 @@ def execute(
             if free_running and instr.loop_test:
                 taken = False  # @threaded: a copy of the loop test, which stays in the loop
             else:
-                taken = _outcome(machine, instr, pc, draw, free_running and code.is_back_edge(instr))
+                forced = free_running and code.is_back_edge(instr)
+                described = instr.branch is not None and instr.branch.profile is not None
+                if forced and it >= NATURAL_END and not described and machine.taken(instr) is False:
+                    forced = False  # the data known, the loop ends here (a VM halts): not past its end
+                taken = _outcome(machine, instr, pc, draw, forced)
             out.branches.append((it, pc, taken))
             if instr.loop_test and not taken:  # @threaded: the next iteration starts here
                 end_iteration()

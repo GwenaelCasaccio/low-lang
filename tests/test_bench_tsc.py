@@ -79,6 +79,40 @@ def test_a_whole_call_is_measured(tmp_path: Path) -> None:
 
 
 @needs_cc
+@alder_lake
+@pytest.mark.skipif(not bench.pmu_available(), reason="compteurs interdits (perf_event_paranoid)")
+def test_the_counters_follow_the_calls() -> None:
+    """perf allowed: the harness counts around the calls; a chain of 200 000 imul: about 1 instruction
+    (+ the loop's 3) per iteration, no misprediction, the core's cycles agreeing with the TSC."""
+    program = compile_ok(CHAIN)
+    fn = program.function("chain")
+    assert fn is not None
+    r = bench.measure_whole(program, fn, UARCHS["golden_cove"], reps=3, trials=3)
+    assert r.counted is not None
+    n = r.iterations
+    assert 3.5 < r.counted.instructions / n < 4.5
+    assert r.counted.branch_misses / n < 0.001
+    assert abs(r.counted.cycles / n - r.cycles_per_iter) < 0.15 * r.cycles_per_iter
+
+
+def test_a_window_longer_than_the_run_stops_at_its_end() -> None:
+    """vm.cl, run_switch: its program halts after 488 iterations. A window of 488 (bench) used to
+    run the loop on past the Halt (the back-edge forced), repeating the Halt arm: 11.6 instructions
+    per iteration instead of 13.3, 3.27 cycles instead of 4.7."""
+    from cpu_lang import parser, sema
+    from cpu_lang.sim import analyze_loop
+
+    module = parser.parse((EXAMPLES / "vm.cl").read_text(), base=EXAMPLES)
+    program, _ = sema.analyze(module)
+    fn = program.function("run_switch")
+    assert fn is not None
+    loop = bench._top_loops(fn)[0]
+    short = analyze_loop(fn, loop, UARCHS["golden_cove"], 100, program=program)
+    whole = analyze_loop(fn, loop, UARCHS["golden_cove"], 488, program=program)
+    assert abs(whole.instructions - short.instructions) < 0.1
+
+
+@needs_cc
 def test_a_call_too_short_for_the_tsc_is_refused() -> None:
     program = compile_ok(BUFFERS.replace("n = 12000", "n = 4"))
     fn = program.function("mix")
