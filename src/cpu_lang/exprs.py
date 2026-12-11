@@ -3019,6 +3019,10 @@ class Lowerer:
                     raise self.fail(f"'{stmt}': fence() ne rend rien")
                 self.raw("mfence")
                 return self.out
+            if e.fn == "atomic_store" and result is not None:
+                raise self.fail(f"'{stmt}': atomic_store ne rend rien")
+            if e.fn == "atomic_load" and result is None:
+                raise self.fail(f"'{stmt}': le résultat de atomic_load va dans une variable")
             cell, *args = e.args
             if not isinstance(cell, s.Index):
                 raise self.fail(f"'{e}': porte sur un élément en mémoire, `{e.fn}(c[i], ...)` (c: ptr<u64>)")
@@ -3040,6 +3044,11 @@ class Lowerer:
                     raise self.fail(f"'{stmt}': '{result}' reçoit {what} ; il est {rt.name}")
             if e.fn == "atomic_add":
                 self.atomic_add(cell, args[0], result)
+            elif e.fn == "atomic_load":
+                assert result is not None
+                self.atomic_load(cell, result)
+            elif e.fn == "atomic_store":
+                self.atomic_store(cell, args[0], e.order)
             else:
                 self.cas(cell, args[0], args[1], result)
         except _LoweringError:
@@ -3050,6 +3059,43 @@ class Lowerer:
         mem = self.operand(self.fn.unspill(self.index_mem(cell.base, cell.index, cell.field)))
         assert isinstance(mem, MemOp)
         return dataclasses.replace(mem, size="qword")
+
+    def marked(self) -> None:
+        """The instruction just emitted is an atomic access (a plain mov that other cores see whole)."""
+        self.out[-1] = dataclasses.replace(self.out[-1], atomic=True)
+
+    def atomic_load(self, cell: s.Index, result: s.Name) -> None:
+        """x86 (TSO): every aligned load is atomic and acquires; seq_cst too (the stores pay)."""
+        mem = self.cell(cell)
+        home = self.fn.unspill(result)
+        dest = self.reg(home) if isinstance(home, s.Name) else self.temp()
+        self.raw("mov", dest, mem)
+        self.marked()
+        if not isinstance(home, s.Name):
+            self.finish_reg(result, dest, normalize=False)
+            self.release(dest)
+
+    def atomic_store(self, cell: s.Index, v: s.Expr, order: str) -> None:
+        """relaxed / release: a plain mov (TSO keeps the stores in order); seq_cst: lock xchg, a
+        full barrier (a later load must not pass the store: mov alone would let it)."""
+        mem = self.cell(cell)
+        value = self.fn.unspill(v)
+        if order != "seq_cst":
+            if isinstance(value, s.Imm) and _fits32(value.value):
+                self.raw("mov", mem, ImmOp(value.value))
+            elif isinstance(value, s.Name):
+                self.raw("mov", mem, self.reg(value))
+            else:
+                tmp = self.temp()
+                self.gen_int(value, tmp)
+                self.raw("mov", mem, tmp)
+                self.release(tmp)
+            self.marked()
+            return
+        tmp = self.temp()  # xchg gives the old value back in its register: a copy
+        self.gen_int(value, tmp)
+        self.raw("lock xchg", mem, tmp)
+        self.release(tmp)
 
     def atomic_add(self, cell: s.Index, v: s.Expr, result: s.Name | None) -> None:
         mem = self.cell(cell)

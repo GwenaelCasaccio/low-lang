@@ -90,6 +90,9 @@ class Uarch:
     forward_fail_penalty: int = 12  # a load partly covered by an older store waits for it to commit (approx.)
     # a load of the cell a locked operation just wrote: not forwarded, waits this much more
     locked_reload: int = 0
+    # a plain store retired during a locked operation is written into the L1 only once that
+    # operation is over (it holds the store buffer); otherwise the two overlap
+    stores_wait_locked: bool = False
     # memory renaming: a load that reads a whole older store at the same base + displacement (no
     # index: [rsp - 8], [rdi + 16]) gets the stored register's value at rename, no load latency
     memory_renaming: bool = False

@@ -144,6 +144,10 @@ NEOVERSE_N2 = Uarch(
         # part, which this model (one at a time) does not
         "ldaddal": Cost((_on(L0, L1, L2),), 9, _ATOMIC, serial=13),
         "casal": Cost((_on(L0, L1, L2),), 9, _ATOMIC, serial=13),
+        # the weaker orders (ldadd relaxed, ldadda acquire, ldaddl release; cas, casa, casl): not
+        # measured yet, the cost of ldaddal / casal (examples/atomics.cl measures them on the CI)
+        **{m: Cost((_on(L0, L1, L2),), 9, _ATOMIC, serial=13) for m in ("ldadd", "ldadda", "ldaddl")},
+        **{m: Cost((_on(L0, L1, L2),), 9, _ATOMIC, serial=13) for m in ("cas", "casa", "casl")},
         "dmb": Cost(INT, 12, "barrière: attend que tout ce qui précède soit fini (mesuré : 12 cycles)", serial=12),
         "bl": Cost((*BRANCH, *INT), 1, "branchement + écriture de x30"),
         "blr": Cost((*BRANCH, *INT), 1, "branchement + écriture de x30"),

@@ -149,6 +149,8 @@ TABLE: dict[str, Semantics] = {
     "lock cmpxchg": _sem(
         arity=(2,), dest_read=True, writes_flags=True, implicit_reads=("rax",), implicit_writes=("rax",)
     ),
+    # atomic_store(c[i], v) seq_cst: xchg with memory is locked even without the prefix (written)
+    "lock xchg": _sem(arity=(2,), dest_read=True, src_written=True),  # src = old value
     "mfence": _sem(arity=(0,), dest_written=False),
     "cmp": _sem(arity=(2,), dest_written=False, dest_read=True, writes_flags=True, fuses_with_jcc=True),
     "test": _sem(arity=(2,), dest_written=False, dest_read=True, writes_flags=True, fuses_with_jcc=True),

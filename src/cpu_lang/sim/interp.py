@@ -369,7 +369,7 @@ class _Machine:
             return
         if m == "mfence":
             return
-        if m in {"lock xadd", "lock cmpxchg"}:
+        if m in {"lock xadd", "lock cmpxchg", "lock xchg"}:
             self._exchange(instr)
             return
         if m.startswith("lock "):  # lock add: the same value as add
@@ -513,6 +513,9 @@ class _Machine:
             new = None if old is None or src is None else (old + src) & MASK
             self.write(reg, old)
             self.flags = None if new is None else ("res", new, 0)
+        elif instr.mnemonic == "lock xchg":  # r = old, [m] = r ; no flag written
+            new = src
+            self.write(reg, old)
         else:
             expected = self.read(rax) if self.known(rax) else None
             equal = None if old is None or expected is None else old == expected

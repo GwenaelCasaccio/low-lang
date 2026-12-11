@@ -341,6 +341,8 @@ class _ToSyntax(Transformer[Token, s.Module]):
 
     def call_stmt(self, meta: Meta, ch: list[Any]) -> s.CallStmt | s.Assign:
         call = self.call(meta, ch)
+        if isinstance(call, s.Atomic) and call.fn == "atomic_load":
+            raise ParseError(f"'{call}' seul sur sa ligne: son résultat serait perdu", meta.line, meta.column)
         if isinstance(call, s.Atomic):  # atomic_add(c[i], 1), fence(): no result
             return s.Assign(s.Values(()), "", call, meta.line)
         if not isinstance(call, s.FnCall):
@@ -640,9 +642,16 @@ class _ToSyntax(Transformer[Token, s.Module]):
                 raise ParseError(f"'{name}(x)' prend un argument (conversion)", meta.line, meta.column)
             return s.Convert(str(name), args[0])
         if (arity := s.ATOMICS.get(str(name))) is not None:
+            order = "seq_cst"
+            if len(args) == arity + 1 and isinstance(args[-1], s.Name) and args[-1].ident in s.ORDERS:
+                order = args.pop().ident  # atomic_store(c[i], v, release)
+                if order not in s.ORDERS_OF[str(name)]:
+                    allowed = ", ".join(s.ORDERS_OF[str(name)])
+                    raise ParseError(f"'{name}' : ordre {order} impossible ({allowed})", meta.line, meta.column)
             if len(args) != arity:
-                raise ParseError(f"'{name}' prend {arity} argument(s)", meta.line, meta.column)
-            return s.Atomic(str(name), tuple(args))
+                more = " (+ un ordre : relaxed, acquire, release, seq_cst)" if arity else ""
+                raise ParseError(f"'{name}' prend {arity} argument(s){more}", meta.line, meta.column)
+            return s.Atomic(str(name), tuple(args), order)
         if str(name) in s.FUNCTIONS:
             if len(args) != 2:
                 raise ParseError(f"'{name}(a, b)' prend deux arguments", meta.line, meta.column)
@@ -727,6 +736,10 @@ class _ToSyntax(Transformer[Token, s.Module]):
     def expect_flag(self, meta: Meta, ch: list[Token]) -> s.Expect:
         """@expect(own_lines): a property, without a comparison (op "")."""
         return s.Expect(str(ch[0]), "", 0.0, meta.line)
+
+    def expect_publishes(self, meta: Meta, ch: list[Token]) -> s.Expect:
+        """@expect(publishes(data before flag)): the two pointers in word ("data,flag")."""
+        return s.Expect("publishes", "", 0.0, meta.line, word=f"{ch[0]},{ch[1]}")
 
     def carries(self, meta: Meta, ch: list[Token]) -> s.Expect:
         """@carries(i, acc): an Expect checked like the others (metric `carries`, the names in word)."""

@@ -721,10 +721,18 @@ class _Fn:
         self.trap_used = True
         self.emit(f"b.{cc}", LabelOp(f".L{self.f.name}_overflow"))
 
+    def marked(self) -> None:
+        """The instruction just emitted is an atomic access: not a data race for the simulator."""
+        last = self.out[-1]
+        assert isinstance(last, IrInstr)
+        self.out[-1] = dataclasses.replace(last, atomic=True)
+
     def atomic(self, target: s.Expr, op: str, e: s.Atomic) -> None:
-        """LSE (ARMv8.1), acquire + release, the order of x86's lock: atomic_add is ldaddal (the
-        old value into xzr when unused), cas is casal (x16: the expected value in, the old one
-        out) + cmp + cset, fence is dmb ish. The address alone in a register: [x9]."""
+        """LSE (ARMv8.1). seq_cst: acquire + release, the order of x86's lock: atomic_add is
+        ldaddal (the old value into xzr when unused), cas is casal (x16: the expected value in,
+        the old one out) + cmp + cset, atomic_load ldar, atomic_store stlr, fence dmb ish. A
+        weaker order drops a half (ORDERED: ldadda acquires, ldaddl releases, ldadd neither;
+        an acquire load is ldapr). The address alone in a register: [x9]."""
         result = None if isinstance(target, s.Values) and not target.items else target
         if op or (result is not None and not isinstance(result, s.Name)):
             raise UnsupportedError(self.line, f"'{e}' : le résultat va dans une variable, `x = {e}`")
@@ -733,6 +741,10 @@ class _Fn:
                 raise UnsupportedError(self.line, "fence() ne rend rien")
             self.emit("dmb", LabelOp("ish"))
             return
+        if e.fn == "atomic_store" and result is not None:
+            raise UnsupportedError(self.line, f"'{e}' : atomic_store ne rend rien")
+        if e.fn == "atomic_load" and result is None:
+            raise UnsupportedError(self.line, f"'{e}' : le résultat de atomic_load va dans une variable")
         cell, *args = e.args
         if not isinstance(cell, s.Index):
             raise UnsupportedError(self.line, f"'{e}' : porte sur un élément en mémoire, `{e.fn}(c[i], ...)`")
@@ -772,14 +784,27 @@ class _Fn:
         taken = {addr.reg, *(v.reg for v in vals)}
         home = self.homes.get(result.ident) if result is not None else None
         out = home if isinstance(home, str) and home not in taken else None
+        mnemonic = ORDERED[e.fn][e.order]
         if e.fn == "atomic_add":
             dest = ZERO_REGISTER if result is None else out or self.temp()
-            self.emit("ldaddal", RegOp(vals[0].reg), RegOp(dest), MemOp(addr.reg, None))
+            self.emit(mnemonic, RegOp(vals[0].reg), RegOp(dest), MemOp(addr.reg, None))
+            self.marked()
+            kind = t
+        elif e.fn == "atomic_load":
+            dest = out or self.temp()
+            self.emit(mnemonic, RegOp(dest), MemOp(addr.reg, None))
+            self.marked()
+            kind = t
+        elif e.fn == "atomic_store":
+            self.emit(mnemonic, RegOp(vals[0].reg), MemOp(addr.reg, None))
+            self.marked()
+            dest = ZERO_REGISTER
             kind = t
         else:
             expected, new = vals
             self.emit("mov", RegOp(SCRATCH), RegOp(expected.reg))
-            self.emit("casal", RegOp(SCRATCH), RegOp(new.reg), MemOp(addr.reg, None))
+            self.emit(mnemonic, RegOp(SCRATCH), RegOp(new.reg), MemOp(addr.reg, None))
+            self.marked()
             dest = ZERO_REGISTER
             if result is not None:
                 dest = out or self.temp()
@@ -1540,11 +1565,23 @@ def _walk(stmts: tuple[s.Stmt, ...]) -> list[s.VarDecl]:
     return found
 
 
+# The instruction of each atomic operation, by order (seq_cst: acquire and release)
+ORDERED = {
+    "atomic_add": {"relaxed": "ldadd", "acquire": "ldadda", "release": "ldaddl", "seq_cst": "ldaddal"},
+    "cas": {"relaxed": "cas", "acquire": "casa", "release": "casl", "seq_cst": "casal"},
+    "atomic_load": {"relaxed": "ldr", "acquire": "ldapr", "seq_cst": "ldar"},
+    "atomic_store": {"relaxed": "str", "release": "stlr", "seq_cst": "stlr"},
+}
+LSE = frozenset(ORDERED["atomic_add"].values()) | frozenset(ORDERED["cas"].values())
+
+
 def lower(f: s.Function, signatures: dict[str, s.Function], globals_: dict[str, s.Global]) -> IrFunction:
     fn = _Fn(f, signatures, globals_)
     for line, msg in sema_checks.check_noalias(f):
         raise UnsupportedError(line, msg)
     for line, msg in sema_checks.check_own_lines(f, frozenset(globals_)):
+        raise UnsupportedError(line, msg)
+    for line, msg in sema_checks.check_publishes(f, tso=False):
         raise UnsupportedError(line, msg)
     fn.addressed = {r.target.ident for r in _refs(f.body) if isinstance(r.target, s.Name)}
     for p in f.params:
@@ -1698,7 +1735,10 @@ def generate(
         for jt in f.tables:
             out += ["", "    .section .rodata", "    .p2align 2", f"{jt.label}:"]
             out += [f"    .word {target} - {jt.label}" for target in jt.targets]
-    if any(line.split()[:1] in (["ldaddal"], ["casal"]) for line in out):
+    firsts = {line.split()[0] for line in out if line.strip()}
+    if "ldapr" in firsts:
+        out.insert(2, "    .arch_extension rcpc  // ldapr: ARMv8.3 acquire load (the N2 has it)")
+    if firsts & LSE:
         out.insert(2, "    .arch_extension lse  // ldaddal, casal: ARMv8.1 atomics (the N2 has them)")
     out += [line.replace("@object", "%object") for line in codegen.data_sections(program.globals)]
     out += ["", '    .section .note.GNU-stack,"",%progbits', ""]

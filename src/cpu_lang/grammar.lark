@@ -200,8 +200,11 @@ for_each: expect* "for" NAME "in" operand ".." operand ("," red_opt)* block _NL
 // carried(acc) <= 2: the loop-carried latency through one variable
 // @carries(i, acc): the variables a loop carries from one iteration to the next (checked)
 // own_lines: with @data(threads = N), each core writes lines of its own (checked at compile time)
+// publishes(data before flag): another core that sees the store to flag sees those to data
+// (checked at compile time, for the target: x86 keeps the stores in order, aarch64 does not)
 expect: "@expect" "(" [NAME ":"] NAME ["(" NAME ")"] CMPOP (NUMBER | NAME) ")" _NL
       | "@expect" "(" NAME ")" _NL -> expect_flag
+      | "@expect" "(" "publishes" "(" NAME "before" NAME ")" ")" _NL -> expect_publishes
       | "@carries" "(" NAME ("," NAME)* ")" _NL -> carries
 
 // goto (op) [h_add, h_mul]: an indirect jump to a label of the function, chosen by op

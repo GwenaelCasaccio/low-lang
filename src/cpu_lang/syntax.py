@@ -96,17 +96,28 @@ DIVLIKE = frozenset({"/", "%", "mulhi"})
 # Atomic operations on an element of memory, alone on their line (seq_cst: a full barrier):
 #   atomic_add(c[i], v) / old = atomic_add(c[i], v) : lock add / lock xadd ; ldaddal
 #   ok = cas(c[i], expected, new)                    : lock cmpxchg + sete ; casal + cmp + cset
+#   x = atomic_load(c[i])                            : mov ; ldar
+#   atomic_store(c[i], v)                            : lock xchg ; stlr
 #   fence()                                          : mfence ; dmb ish
-ATOMICS = {"atomic_add": 2, "cas": 3, "fence": 0}
+# A last argument gives a weaker order: atomic_store(c[i], v, release), atomic_load(c[i], acquire),
+# atomic_add(c[i], 1, relaxed) (ldadd), cas(c[i], e, n, acquire) (casa)...
+ATOMICS = {"atomic_add": 2, "cas": 3, "fence": 0, "atomic_load": 1, "atomic_store": 2}
+ORDERS = ("relaxed", "acquire", "release", "seq_cst")
+ORDERS_OF = {  # the orders each operation takes (a load does not release, a store does not acquire)
+    "atomic_add": ORDERS, "cas": ORDERS, "fence": ("seq_cst",),
+    "atomic_load": ("relaxed", "acquire", "seq_cst"), "atomic_store": ("relaxed", "release", "seq_cst"),
+}  # fmt: skip
 
 
 @dataclass(frozen=True)
 class Atomic:
     fn: str
     args: tuple[Expr, ...]
+    order: str = "seq_cst"
 
     def __str__(self) -> str:
-        return f"{self.fn}({', '.join(str(a) for a in self.args)})"
+        args = [str(a) for a in self.args] + ([self.order] if self.order != "seq_cst" else [])
+        return f"{self.fn}({', '.join(args)})"
 
 
 @dataclass(frozen=True)
@@ -315,6 +326,8 @@ class Expect:
         if self.metric == "carries":
             return f"carries({', '.join(self.word.split(','))})"
         metric = f"{self.metric}({self.arg})" if self.arg else self.metric
+        if self.metric == "publishes":
+            return "publishes({} before {})".format(*self.word.split(","))
         if not self.op:  # @expect(own_lines): a property
             return f"{core}{metric}"
         return f"{core}{metric} {self.op} {self.word or f'{self.value:g}'}"

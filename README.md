@@ -162,7 +162,7 @@ garde environ 47 tours en vol (512 uops dans le ROB) et 15 défauts ensemble, le
 | expression | `acc += x * [b + i*4]`, `h = (h ^ k) * 31 + (k >> 7)`, `[p + 8] += 1` ; voir « Couche haut niveau » |
 | instruction | mnémonique x86 Intel, opérandes = variables, registres, immédiats, `[base + index*k + disp]` |
 | boucle | `do { ... } while (i < n)` → `cmp` + `jcc` (non signé : `jb`) ; `while (signed i < n)` → `jl` |
-| contrat | `@expect(cycles_per_iter <= 1.5)`, `cycles_per_element`, `uops_per_iter`, `l1_misses_per_iter`, `mispredicts_per_iter`, `spills_per_iter`, `footprint_kib`, `useful_bytes_ratio`, `dtlb_misses_per_iter`, `page_walks_per_iter`, `store_forwards_per_iter`, `false_sharing_per_iter`, `races_per_iter`, `atomics_per_iter`, `own_lines`, `bottleneck == ports` ; code : `code_lines`, `code_uops`, `branch_sites`, `l1i_misses_per_iter`, `frontend == lsd` ; ce qui est porté : `carried(acc) <= 2`, `@carries(i, acc)` |
+| contrat | `@expect(cycles_per_iter <= 1.5)`, `cycles_per_element`, `uops_per_iter`, `l1_misses_per_iter`, `mispredicts_per_iter`, `spills_per_iter`, `footprint_kib`, `useful_bytes_ratio`, `dtlb_misses_per_iter`, `page_walks_per_iter`, `store_forwards_per_iter`, `false_sharing_per_iter`, `races_per_iter`, `atomics_per_iter`, `own_lines`, `publishes(data before flag)`, `bottleneck == ports` ; code : `code_lines`, `code_uops`, `branch_sites`, `l1i_misses_per_iter`, `frontend == lsd` ; ce qui est porté : `carried(acc) <= 2`, `@carries(i, acc)` |
 | saut libre | `fin:` puis `jne fin`, `jmp fin` ; `@branch(taken = 5%)` devant un saut conditionnel ; un saut vers un label hors de la boucle la termine |
 | fonction typée | `fn sq(x: f32) -> f32 { return x * x }`, `y = sq(a[i])`, `f(a, n)` : arguments et résultat System V ; `ret` (et `vzeroupper` si des ymm servent) implicites en fin de fonction |
 | appel à la main | `call f` (fonction du même fichier), `push`/`pop`, `ret` |
@@ -1012,6 +1012,45 @@ les cœurs t et t + 1 se partagent une ligne
 ```
 
 La pile de chaque cœur est à lui : les spills et tableaux locaux ne comptent pas comme partagés.
+
+**L'ordre mémoire : là où x86 et Arm diffèrent.** `atomic_load(c[i])` et `atomic_store(c[i], v)`
+lisent et écrivent une cellule entière, vue d'un bloc par les autres cœurs. Un dernier argument
+affaiblit l'ordre, qui est seq_cst par défaut : `atomic_store(c[i], v, release)`,
+`atomic_load(c[i], acquire)`, `atomic_add(c[i], 1, relaxed)`, `cas(c[i], e, n, acquire)`.
+
+| source | x86 (TSO) | aarch64 |
+|---|---|---|
+| `atomic_load`, relaxed / acquire / seq_cst | `mov` / `mov` / `mov` | `ldr` / `ldapr` / `ldar` |
+| `atomic_store`, relaxed / release / seq_cst | `mov` / `mov` / `lock xchg` | `str` / `stlr` / `stlr` |
+| `atomic_add`, relaxed / acquire / release / seq_cst | `lock add` (tous) | `ldadd` / `ldadda` / `ldaddl` / `ldaddal` |
+| `cas`, idem | `lock cmpxchg` (tous) | `cas` / `casa` / `casl` / `casal` |
+
+Sur x86, chaque store garde son ordre et chaque load acquiert : release et acquire sont un `mov`
+simple. `publish_release` et la même boucle avec un store simple ont le même code, et la même
+mesure (3,32 et 3,33 cycles sur le P-core). Seul un store seq_cst a besoin d'un verrou, pour
+qu'un load qui le suit ne passe pas devant : `lock xchg`, 17 cycles seul, 22,4 après un store
+simple sur le P-core (le store n'est écrit qu'une fois le `lock xchg` fini, 23 simulés), 19,4 sur
+l'E-core (superposé, 21 simulés). Un `fence()` coûte 45. Sur x86, `relaxed` ne fait rien gagner :
+`count_relaxed` reste un `lock add` à 18 cycles. Sur aarch64 l'ordre se paie instruction par
+instruction (`ldadd` n'a pas de barrière, `ldaddal` les deux). Le modèle du N2 ne facture pas encore
+cette différence : `stlr`, `ldapr` et `ldar` y coûtent un accès simple, et les variantes LSE le prix
+de `ldaddal`. Le job arm64 de la CI mesure `publish_release`, `publish_seq_cst`, `consume_acquire`
+et `count_relaxed` pour le calibrer.
+
+`@expect(publishes(data before flag))` sur une boucle : un cœur qui voit l'écriture de `flag`
+voit aussi celles de `data` qui la précèdent. C'est vérifié à la compilation, **pour la cible**.
+Avec `flag[0] = i`, le contrat passe sur x86 (TSO) mais il est refusé sur aarch64 :
+
+```
+erreur: @expect(publishes(c before flag)) : flag écrit par un store simple ; sur aarch64 les
+stores ne gardent pas leur ordre, un autre cœur peut voir flag avant c.
+atomic_store(flag[i], v, release) (stlr) ou fence() avant
+```
+
+Un store release ou seq_cst, un atomique release (`ldaddl`) ou un `fence()` entre les deux le
+satisfont sur les deux cibles. Le store simple passe sur x86, mais `races_per_iter` le signale
+quand un autre cœur lit `flag` : c'est une course dans le langage, même si le matériel la
+tolère.
 
 ### Constantes, globales, chaînes, tableaux locaux
 
@@ -2343,6 +2382,10 @@ src/cpu_lang/
 - [ ] Les échecs d'un `cas` disputé (45 % à 4 P-cores) : mesurés, pas simulés
 - [x] Contrats à plusieurs cœurs : `races_per_iter` (course de données : un store simple sur des
   octets d'un autre cœur), `atomics_per_iter`, `@expect(own_lines)` vérifié à la compilation
+- [x] Ordre mémoire : `atomic_load` / `atomic_store`, un ordre sur chaque atomique (`relaxed`,
+  `acquire`, `release`, `seq_cst`) ; x86 `mov` / `lock xchg`, aarch64 `ldar` / `ldapr` / `stlr`
+  / `ldadd{a,l}` / `cas{a,l}` ; `@expect(publishes(data before flag))` selon la cible
+- [ ] Le coût de l'ordre sur le N2 (`stlr`, `ldar`, `ldadd` contre `ldaddal`) : à mesurer par la CI
 - [x] `std.file` : fichiers entiers, lecture ligne par ligne (entrée standard)
 - [x] Pointeurs de fonction (`fn(...) -> T`, `&f`, appels indirects, tables de fonctions)
 - [x] Structs passées et renvoyées par valeur (par adresse, copie seulement si l'appelé écrit, `ret_out`)

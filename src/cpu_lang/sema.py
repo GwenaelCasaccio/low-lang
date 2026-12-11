@@ -773,7 +773,8 @@ PAGE = 4096
 
 
 LINE = 64
-PROPERTIES = frozenset({"own_lines"})  # @expect(own_lines): without a comparison, checked at compile time
+# @expect(own_lines), @expect(publishes(data before flag)): no comparison, checked at compile time
+PROPERTIES = frozenset({"own_lines", "publishes"})
 
 
 def _statements(node: object) -> Iterator[object]:
@@ -849,6 +850,58 @@ def check_own_lines(f: s.Function, globals_: frozenset[str] = frozenset()) -> li
                 if start < 0 or start + size > stride:
                     out.append((line, f"{where} : octets {start} à {start + size - 1}, au-delà de {name}.stride "
                                       f"= {stride} : dans le bloc du cœur suivant"))  # fmt: skip
+    return out
+
+
+def _stores(node: object) -> Iterator[tuple[str, str, int]]:
+    """The memory writes and barriers of a loop body, in program order: (pointer written, how,
+    line). how: "plain" (c[i] = v), "relaxed" / "acquire" / "release" / "seq_cst" (an atomic of
+    that order), "fence" (fence(), pointer "")."""
+    for st in _statements(node):
+        if not isinstance(st, s.Assign):
+            continue
+        if isinstance(st.value, s.Atomic):
+            a = st.value
+            if a.fn == "fence":
+                yield "", "fence", st.line
+            elif a.fn != "atomic_load" and a.args and isinstance(a.args[0], s.Index):
+                yield a.args[0].base, a.order, st.line
+        elif isinstance(st.target, s.Index):
+            yield st.target.base, "plain", st.line
+
+
+def check_publishes(f: s.Function, *, tso: bool) -> list[tuple[int, str]]:
+    """@expect(publishes(data before flag)) on a loop: a core that sees a store to flag also sees
+    the stores to data written before it. On x86 (TSO, `tso`) every store keeps its order: a
+    plain store to flag is enough (it still races, races_per_iter). On aarch64 stores do not
+    keep their order: flag needs a release store (atomic_store(flag[i], v, release): stlr), a
+    release atomic, or a fence() after the data."""
+    out: list[tuple[int, str]] = []
+    for st in _statements(f.body):
+        for e in getattr(st, "expects", ()):
+            if not isinstance(e, s.Expect) or e.metric != "publishes":
+                continue
+            data, flag = e.word.split(",")
+            events = list(_stores(st))
+            if not any(p == data for p, _, _ in events) or not any(p == flag for p, _, _ in events):
+                missing = data if not any(p == data for p, _, _ in events) else flag
+                out.append((e.line, f"@expect({e}) : la boucle n'écrit pas {missing}"))
+                continue
+            for k, (p, how, line) in enumerate(events):
+                if p != flag:
+                    continue
+                before = [(q, h) for q, h, _ in events[:k]]
+                if not any(q == data for q, _ in before):
+                    out.append((line, f"@expect({e}) : {flag} est écrit avant tout store à {data}"))
+                    continue
+                last = max(i for i, (q, _) in enumerate(before) if q == data)
+                fenced = any(h == "fence" for _, h in before[last + 1 :])
+                if how in ("release", "seq_cst") or fenced or tso:
+                    continue
+                kind = "un store simple" if how == "plain" else f"un atomique {how}"
+                out.append((line, f"@expect({e}) : {flag} écrit par {kind} ; sur aarch64 les stores ne gardent "
+                                  f"pas leur ordre, un autre cœur peut voir {flag} avant {data}. "
+                                  f"atomic_store({flag}[i], v, release) (stlr) ou fence() avant"))  # fmt: skip
     return out
 
 
@@ -1363,6 +1416,8 @@ def _x86(module: s.Module, diags: list[Diagnostic], avx512: bool) -> tuple[Progr
         for line, msg in check_noalias(f):
             fn.error(line, msg)
         for line, msg in check_own_lines(f, frozenset(g.name for g in module.globals)):
+            fn.error(line, msg)
+        for line, msg in check_publishes(f, tso=True):
             fn.error(line, msg)
         for _name, dist in f.contents:
             if dist.kind not in DISTRIBUTIONS:

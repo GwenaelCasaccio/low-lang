@@ -120,6 +120,9 @@ class IrInstr:
     # position of the statement it was generated for, as the allocator numbers them (its live
     # ranges); -1: none (a loop test, an epilogue); None: not from a statement (prologue)
     pos: int | None = None
+    # an atomic access (atomic_load / atomic_store): on x86 a plain mov, on aarch64 ldar / stlr...;
+    # the simulator does not count it as a data race
+    atomic: bool = False
 
 
 @dataclass(frozen=True)

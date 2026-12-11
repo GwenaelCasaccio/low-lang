@@ -474,13 +474,20 @@ def _serial_cost(
 
 
 def _locked_bound(
-    locked: list[tuple[LoweredInstr, float]], instrs: list[IrInstr], ua: Uarch, prof: memory.MemoryProfile | None
+    locked: list[tuple[LoweredInstr, float]],
+    instrs: list[IrInstr],
+    ua: Uarch,
+    prof: memory.MemoryProfile | None,
+    stores: bool = False,
 ) -> Bound:
-    """Locked operations take turns: the sum of the cycles each holds the line."""
+    """Locked operations take turns: the sum of the cycles each holds the line. `stores`: the
+    loop has plain stores; where they wait for the locked operation (stores_wait_locked), each
+    is written after it, before the next one starts."""
     at = {id(instr): k for k, instr in enumerate(instrs)}
     serial = contended = 0.0
+    wait = ua.store_commit if stores and ua.stores_wait_locked else 0
     for li, w in locked:
-        own = max(u.serial for u in li.uops)
+        own = max(u.serial for u in li.uops) + wait
         k = at[id(li.instrs[0])]
         share = prof.contended[k] / max(1, prof.locked_runs[k]) if prof is not None and prof.contended else 0.0
         contended += w * share
@@ -663,7 +670,10 @@ def analyze_loop(
     ]
     locked = [(li, weights[i]) for i, li in enumerate(body) if any(u.serial for u in li.uops)]
     if locked:  # atomics and fences: one after the other, each holding the line `serial` cycles
-        bounds.append(_locked_bound(locked, instrs, ua, prof))
+        plain = any(
+            any(u.kind is UopKind.STORE_DATA for u in li.uops) and not any(u.serial for u in li.uops) for li in body
+        )
+        bounds.append(_locked_bound(locked, instrs, ua, prof, plain))
     if prof is not None:
         mb, label = memory.bandwidth_bound(ua, prof)
         bounds.append(Bound("mémoire", mb, label or "tout tient en L1"))
@@ -819,7 +829,7 @@ def analyze_loop(
         report.hints.append(_race_hint(prof, instrs))
     if prof is not None and prof.contended_per_iter >= ALIASING_HINT:
         n = prof.threads
-        cas = any(i.mnemonic in ("lock cmpxchg", "casal") for i in loop.instrs())
+        cas = any(i.mnemonic in ("lock cmpxchg", "cas", "casa", "casl", "casal") for i in loop.instrs())
         report.hints.append(
             f"Atomiques disputées : {prof.contended_per_iter:.2f} opération(s) verrouillée(s)/itér. trouvent leur "
             f"ligne chez un autre cœur. Les {n} cœurs passent l'un après l'autre : chacun attend {n} × (opération "

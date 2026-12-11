@@ -163,7 +163,9 @@ def simulate(
                 break
             head.retire = cycle
             if any(u.kind is UopKind.STORE_DATA for u in head.li.uops) and not any(u.serial for u in head.li.uops):
-                committed = cycle + ua.store_commit
+                # some cores write it only after the locked operation in progress (Golden Cove)
+                after = max(cycle, serial_until) if ua.stores_wait_locked else cycle
+                committed = after + ua.store_commit
             rob_uops -= max(1, head.li.fused_uops)
             retired.append(rob.popleft())
             n += 1

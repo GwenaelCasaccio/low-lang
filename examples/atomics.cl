@@ -83,6 +83,78 @@ fn publish(c: ptr<u64>, n: u64) {
     } while (i < n)
 }
 
+// --- l'ordre ---------------------------------------------------------------------------------
+// atomic_store(c[i], v, release) : les écritures d'avant sont visibles avant celle-ci ;
+// atomic_load(c[i], acquire) : les lectures d'après voient ce qui précédait l'écriture lue. Sur
+// x86 (TSO), chaque store garde l'ordre et chaque load acquiert : release et acquire sont un mov
+// simple, gratuits. Sur aarch64 l'ordre se paie : stlr, ldapr (ldar pour seq_cst).
+//
+//                       x86                    aarch64
+//   load relaxed        mov                    ldr
+//   load acquire        mov                    ldapr
+//   load seq_cst        mov                    ldar
+//   store relaxed       mov                    str
+//   store release       mov                    stlr
+//   store seq_cst       lock xchg              stlr
+//   atomic_add relaxed  lock add               ldadd   (acquire ldadda, release ldaddl)
+
+// publier une valeur : la donnée, puis le drapeau en release. Sur x86 le même mov qu'un store
+// simple (3,3 cycles mesurés dans les deux cas) ; un store seq_cst (lock xchg) coûte 22, un
+// fence() 45. publishes(c before flag) le vérifie à la compilation, pour la cible : avec
+// flag[0] = i, il passe sur x86 (TSO) et refuse sur aarch64
+@data(n = 4096)
+fn publish_release(c: ptr<u64>, flag: ptr<u64>, n: u64) {
+    var i: u64 = 0
+    @expect(publishes(c before flag))             // flag[0] = i suffirait sur x86, pas sur aarch64
+    @expect(atomics_per_iter == 1)
+    do {
+        c[i] = i
+        atomic_store(flag[0], i, release)
+        i += 1
+    } while (i < n)
+}
+
+// le même drapeau en seq_cst : un load d'après ne doit pas passer devant le store. x86 ne le
+// garantit qu'avec un verrou (lock xchg) ; aarch64 avec stlr, que ldar attend
+@data(n = 4096)
+fn publish_seq_cst(c: ptr<u64>, flag: ptr<u64>, n: u64) {
+    var i: u64 = 0
+    @expect(golden_cove: bottleneck == atomiques)   // 22,4 mesurés : 17 de lock xchg, puis le store
+    @expect(gracemont: bottleneck == atomiques)     // 19,4 : le store se superpose au lock xchg
+    do {
+        c[i] = i
+        atomic_store(flag[0], i)
+        i += 1
+    } while (i < n)
+}
+
+// lire le drapeau en acquire, puis la donnée : sur x86 deux mov
+@data(n = 4096)
+fn consume_acquire(c: ptr<u64>, flag: ptr<u64>, n: u64) -> u64 {
+    var i: u64 = 0
+    var s: u64 = 0
+    @expect(atomics_per_iter == 1)
+    do {
+        var f: u64 = atomic_load(flag[0], acquire)
+        var x: u64 = c[i]
+        s += x + f
+        i += 1
+    } while (i < n)
+    return s
+}
+
+// un compteur de statistiques, relaxed : aucun ordre demandé. x86 ne sait faire que lock add ;
+// aarch64 a ldadd, sans barrière
+@data(n = 4096)
+fn count_relaxed(c: ptr<u64>, n: u64) {
+    var i: u64 = 0
+    @expect(atomics_per_iter == 1)
+    do {
+        atomic_add(c[0], 1, relaxed)
+        i += 1
+    } while (i < n)
+}
+
 // lire, calculer, remplacer si personne n'a écrit entre-temps (cas) : la boucle de retry
 // s'arrête au premier essai tant qu'aucun autre cœur ne touche la cellule
 fn add_twice(c: ptr<u64>) -> u64 {
@@ -187,6 +259,20 @@ test "atomic_add rend l'ancienne valeur" {
     assert(c[8] == 2)
     count_batched(c, 6)
     assert(c[0] == 16)
+}
+
+test "atomic_load, atomic_store et les ordres" {
+    var c: [u64; 16]
+    var f: [u64; 8]
+    publish_release(c, f, 3)
+    assert(f[0] == 2)
+    assert(c[2] == 2)
+    publish_seq_cst(c, f, 5)
+    assert(f[0] == 4)
+    assert(consume_acquire(c, f, 3) == 15)
+    c[0] = 0
+    count_relaxed(c, 7)
+    assert(c[0] == 7)
 }
 
 test "cas remplace la valeur attendue" {

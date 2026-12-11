@@ -106,6 +106,8 @@ GRACEMONT = Uarch(
         "lock add": Cost((frozenset(ALU),), 12, _LOCK, serial=18),
         "lock xadd": Cost((frozenset(ALU),), 12, _LOCK, serial=18),
         "lock cmpxchg": Cost((frozenset(ALU),), 12, _LOCK, serial=19),
+        # atomic_store seq_cst: lock xchg every 19.7 cycles, 19.4 after a plain store (overlapped)
+        "lock xchg": Cost((frozenset(ALU),), 12, _LOCK, serial=20),
         "mfence": Cost((frozenset(ALU),), 16, _FENCE, serial=16),
         "cqo": Cost((frozenset(ALU),), 1),
         "cdq": Cost((frozenset(ALU),), 1),

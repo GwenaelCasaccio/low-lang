@@ -15,13 +15,19 @@ MAX_ACCESSES = 600_000
 PAGE = 4096  # 4K aliasing: a load is checked against older stores on address bits 11..0 only
 
 
-LOCKED_A64 = frozenset({"ldaddal", "casal"})  # LSE atomics: like x86's lock
+# LSE atomics: like x86's lock (a, l: acquire, release)
+LOCKED_A64 = frozenset({"ldadd", "ldadda", "ldaddl", "ldaddal", "cas", "casa", "casl", "casal"})
 STACK_FLOOR = STACK_TOP - (1 << 32)  # above: the stack, each core has its own
 
 
-def is_atomic(instr: IrInstr) -> bool:
-    """An atomic operation on memory (lock add, ldaddal, casal...): other cores see it whole."""
+def is_locked(instr: IrInstr) -> bool:
+    """A locked read-modify-write (lock add, lock xchg, ldaddal, casal...): holds its line."""
     return instr.mnemonic.startswith("lock ") or instr.mnemonic in LOCKED_A64
+
+
+def is_atomic(instr: IrInstr) -> bool:
+    """An atomic access: a locked operation, or atomic_load / atomic_store (mov, ldar, stlr)."""
+    return instr.atomic or is_locked(instr)
 
 
 @dataclass
@@ -225,7 +231,8 @@ def profile(
     # accesses a store stays in flight: the ROB's instructions, at the loop's share of memory
     # instructions (counted in accesses, not iterations: an iteration of an outer loop is long)
     code = loop.instrs()
-    locked = {k for k, i in enumerate(code) if is_atomic(i)}
+    locked = {k for k, i in enumerate(code) if is_locked(i)}
+    atomics = {k for k, i in enumerate(code) if is_atomic(i)}
     with_memory = sum(1 for i in code if i.mnemonic != "lea" and any(isinstance(o, MemOp) for o in i.operands))
     in_flight = max(1, ua.rob_size * max(1, with_memory) // max(1, len(code)))
     recent: dict[int, deque[tuple[int, int, int, int]]] = {}  # line of the 4 KiB page -> (seq, idx, addr, size)
@@ -241,7 +248,7 @@ def profile(
         extra = tlb.translate(address) if tlb is not None else 0
         if coherence is not None and address < STACK_FLOOR:
             shift = next((k for lo, hi, k in shifted if lo <= address < hi), 0)
-            atomic = idx in locked
+            atomic = idx in atomics
             for core in range(1, threads):  # the other cores, in lockstep, just before
                 coherence.access(core, address + core * shift, size, store, atomic)
             waited, false = coherence.access(0, address, size, store, atomic)
