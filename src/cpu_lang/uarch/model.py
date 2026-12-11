@@ -122,6 +122,9 @@ class Uarch:
     # the PMU's per-port dispatch counters (raw config of the core's PMU) and the model's ports
     # each one covers: bench compares them with the simulation (none: no per-port counter)
     pmu_port_events: tuple[tuple[str, int, frozenset[int]], ...] = ()
+    # where the uops came from, counted in one group: core cycles, then the uops of the legacy
+    # decoders, of the uop cache and of the LSD (raw configs; empty: not counted)
+    pmu_source_events: tuple[int, int, int, int] | None = None
     # add/sub/inc/dec reg, imm folded at rename (uops.info: no port): measured, about one per cycle
     # still executes (on these ports, 1 cycle), and none beyond `imm_fold_limit` (0: all folded)
     imm_fold_limit: int = 0

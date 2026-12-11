@@ -93,6 +93,46 @@ def test_the_counters_follow_the_calls() -> None:
     assert 3.5 < r.counted.instructions / n < 4.5
     assert r.counted.branch_misses / n < 0.001
     assert abs(r.counted.cycles / n - r.cycles_per_iter) < 0.15 * r.cycles_per_iter
+    # a pass of its own: where the uops came from (cycles, decoders, uop cache, LSD)
+    assert len(r.counted.sources) == 4 and r.counted.sources[0] > 0
+    assert r.counted.decoded_share is not None
+
+
+def _whole(counted: bench.Counted, cycles_per_call: float = 1000.0) -> bench.WholeResult:
+    from cpu_lang.sim import analyze_loop
+
+    program = compile_ok(CHAIN)
+    fn = program.function("chain")
+    assert fn is not None
+    report = analyze_loop(fn, fn.loops()[0], UARCHS["golden_cove"], 50, program=program)
+    return bench.WholeResult("chain", report, 100, 0, cycles_per_call, 4.0, 2, 50, counted=counted)
+
+
+def test_a_pass_on_the_decoders_is_flagged() -> None:
+    """Measured on Golden Cove: frontend.cl jumps_over, whole counted passes with 74 to 100 % of the
+    uops from the legacy decoders (3.2 cycles per iteration against 1.0 for the timed calls), the
+    other passes of the same run on the LSD; the mode changes from one pass to the next."""
+    from rich.console import Console
+
+    from cpu_lang import report
+
+    def shown(counted: bench.Counted) -> str:
+        console = Console(record=True, width=200)
+        report._print_sources(console, _whole(counted))
+        return console.export_text()
+
+    lsd = bench.Counted(1000.0, 400.0, 0.0, (), (1000.0, 2.0, 1.0, 397.0))
+    assert lsd.decoded_share == pytest.approx(0.005)
+    out = shown(lsd)
+    assert "LSD 99%" in out and "⚠" not in out
+    decoded = bench.Counted(1000.0, 400.0, 0.0, (), (3200.0, 390.0, 0.0, 10.0))
+    out = shown(decoded)
+    assert "98% des uops sont venues des décodeurs" in out
+    assert "bien plus lente" in out and "source des uops 32.00" in out  # 3.2 times the timed call
+    slow = bench.Counted(4740.0, 400.0, 0.0)  # no source counters: the cycles alone
+    out = shown(slow)
+    assert "compteurs généraux 47.40" in out and "décodeurs legacy" not in out
+    assert bench.Counted(1.0, 1.0, 0.0).decoded_share is None
 
 
 def test_a_window_longer_than_the_run_stops_at_its_end() -> None:

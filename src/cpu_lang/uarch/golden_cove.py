@@ -94,6 +94,8 @@ GOLDEN_COVE = Uarch(
     imm_fold_limit=1023,
     imm_fold_ports=frozenset({0, 1, 5, 6, 11}),
     # uops_dispatched.port_* (event 0xb2): some counters cover several ports
+    # cpu_clk_unhalted.thread_p, idq.mite_uops, idq.dsb_uops, lsd.uops
+    pmu_source_events=(0x3C, 0x479, 0x879, 0x1A8),
     pmu_port_events=(
         ("p0", 0x01B2, frozenset({0})),
         ("p1", 0x02B2, frozenset({1})),

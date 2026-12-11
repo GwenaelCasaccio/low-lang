@@ -2731,6 +2731,21 @@ cpu-lang bench examples/regvm.cl -f run --uarch all   # un P-core et un E-core
   (sept compteurs, en groupes de quatre ; `pmu_port_events` dans le modèle du cœur). Un
   troisième tableau les compare aux ports où la simulation a envoyé ses uops. Gracemont n'a
   pas ces compteurs.
+- **la source des uops** (Golden Cove) : une passe de plus lit les cycles, `idq.mite_uops`,
+  `idq.dsb_uops` et `lsd.uops` (`pmu_source_events`). Le rapport donne la part des
+  décodeurs, de l'uop cache et du LSD, et la source simulée. Il signale une passe dont plus
+  de la moitié des uops viennent des décodeurs alors que la simulation suppose l'uop cache
+  ou le LSD, et toute passe comptée 1,3 fois plus lente que le meilleur appel chronométré.
+  Le régime du front-end change d'une passe à l'autre, pour le même binaire :
+  `frontend.cl` `jumps_over_unrolled` a passé des passes entières aux décodeurs
+  (`idq.mite_uops` ≈ toutes les uops, 3,4 fois plus lent ; 6 passes sur 8 dans un
+  processus), `jumps_over` aussi (74 à 100 % des uops, 2,6 à 3,2 cycles contre 1,0). Le
+  TSC garde l'appel le plus rapide et ne le voit pas ; la moyenne des compteurs, si.
+  Non modélisé : la cause. Ni les voies de l'uop cache partagées avec l'entrée de la
+  fonction (une boucle à 4 voies, sous la limite de 5, reste aux décodeurs 8 passes sur 12 ;
+  une autre, qui la dépasserait, jamais), ni l'appel vide placé derrière. Le seul indice
+  net : déplacer la boucle de `jumps_over_unrolled` de 16 octets ou plus la fait
+  disparaître (0 passe sur 12, contre 5 sur 12).
 - **`--method auto` garde la fonction entière** quand le harnais à deux tailles ne reproduirait
   pas les `@data` : contenus des tampons (`uniform`, `const`), deux tampons liés
   (`b = a, b.offset = 8`), threads. `alias.cl`, `shift` mesurait ainsi 0,89 cycle (des
@@ -2946,6 +2961,8 @@ src/cpu_lang/
 - [x] Front-end, suite : voies de l'uop cache par fenêtre de 64 o, mesurées (LSD.UOPS, IDQ.*, DSB2MITE)
 - [x] LSD : boucles à branchements conditionnels internes (mesuré : rejouées)
 - [ ] LSD à cheval sur deux fenêtres de 64 o, remplacement exact des voies
+- [x] bench : la source des uops par passe comptée ; une passe aux décodeurs signalée
+- [ ] Les passes entières aux décodeurs (`jumps_over*`) : cause à trouver
 - [x] Modèle Gracemont (E-cores) : grappes de décodeurs, 128 bits, ports déduits du débit
 - [x] Gracemont : macro-fusion (absente, confirmée) et pénalité de mauvaise prédiction (10) mesurées sur E-core
 - [ ] Prédicteur : apprentissage d'un appel à l'autre (Golden Cove retient 4096 branchements aléatoires rejoués)

@@ -573,6 +573,8 @@ def _print_counted(console: Console, results: list[WholeResult]) -> None:
     console.print(t)
     for r in counted:
         _print_ports(console, r)
+    for r in counted:
+        _print_sources(console, r)
     console.print(
         Text(
             "Compteurs : perf_event_open (espace utilisateur) autour de chaque appel, hors de la fenêtre du TSC, "
@@ -583,6 +585,57 @@ def _print_counted(console: Console, results: list[WholeResult]) -> None:
             style="dim italic",
         )
     )
+
+
+SLOW_PASS = 1.3  # counted cycles per call against the fastest timed call: another regime
+
+
+def _print_sources(console: Console, r: WholeResult) -> None:
+    """Where the uops came from in a counted pass, and a pass that ran in another regime than the
+    timed calls (measured on Golden Cove: frontend.cl jumps_over_unrolled, whole passes of calls
+    on the legacy decoders, 3.4 times slower, 6 passes in 8 in one process, none in another)."""
+    c = r.counted
+    if c is None:
+        return
+    n = r.iterations
+    share = c.decoded_share
+    if share is not None:
+        mite, dsb, lsd = c.sources[1:]
+        total = mite + dsb + lsd
+        console.print(
+            Text(
+                f"{r.function} : uops livrées (une passe comptée à part, {c.sources[0] / n:.2f} cycles/itér.) : "
+                f"décodeurs {mite / total:.0%}, uop cache {dsb / total:.0%}, LSD {lsd / total:.0%} ; "
+                f"simulé : {r.report.source.value}",
+                style="dim",
+            )
+        )
+        if share > 0.5 and r.report.source is not Source.MITE:
+            console.print(
+                Text(
+                    f"⚠ {r.function} : pendant cette passe, {share:.0%} des uops sont venues des décodeurs legacy, "
+                    f"le simulateur les suppose dans {r.report.source.value}. Le régime du front-end peut changer "
+                    "d'une passe à l'autre pour le même binaire (cause non identifiée : selon l'adresse de la boucle, "
+                    "et d'un processus à l'autre) : les compteurs de cette passe ne décrivent pas les appels "
+                    "chronométrés.",
+                    style="yellow",
+                )
+            )
+    slow = [
+        (what, cycles)
+        for what, cycles in (("compteurs généraux", c.cycles), ("source des uops", c.sources[0] if c.sources else 0.0))
+        if cycles > SLOW_PASS * r.cycles_per_call
+    ]
+    if slow:
+        passes = ", ".join(f"{what} {cycles / n:.2f}" for what, cycles in slow)
+        console.print(
+            Text(
+                f"⚠ {r.function} : une passe comptée est bien plus lente que le meilleur appel chronométré "
+                f"({passes} cycles/itér., contre {r.cycles_per_iter:.2f}) : ses appels ont tourné dans un autre "
+                "régime (front-end aux décodeurs, cache froid) ; ses moyennes ne valent pas pour les appels rapides.",
+                style="yellow",
+            )
+        )
 
 
 def _print_ports(console: Console, r: WholeResult) -> None:

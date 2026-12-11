@@ -240,6 +240,16 @@ class Counted:
     instructions: float
     branch_misses: float
     ports: tuple[float, ...] = ()  # per uarch.pmu_port_events: uops dispatched there per call
+    # per call, in a pass of its own (uarch.pmu_source_events): cycles, uops from the legacy
+    # decoders, from the uop cache, from the LSD
+    sources: tuple[float, ...] = ()
+
+    @property
+    def decoded_share(self) -> float | None:
+        """Share of the uops the legacy decoders delivered in the sources' pass."""
+        if len(self.sources) != 4 or sum(self.sources[1:]) <= 0:
+            return None
+        return self.sources[1] / sum(self.sources[1:])
 
 
 @dataclass(frozen=True)
@@ -603,7 +613,10 @@ def measure_whole(
         if fn.target == "x86_64" and not TARGETS[fn.target].emulator and threads == 1 and pmu_available():
             env["CPULANG_PMU"] = str(pmu)  # the harness counts around the calls (cycles, instructions, misses)
             events = [hex(cfg) for _, cfg, _ in ua.pmu_port_events]  # per port: groups of 4 counters
-            env["CPULANG_PMU_RAW"] = ";".join(",".join(events[k : k + 4]) for k in range(0, len(events), 4))
+            groups = [",".join(events[k : k + 4]) for k in range(0, len(events), 4)]
+            if ua.pmu_source_events:  # a pass of its own: where the uops came from
+                groups.append(",".join(hex(cfg) for cfg in ua.pmu_source_events))
+            env["CPULANG_PMU_RAW"] = ";".join(groups)
         before = _cpu_times(others_on_core)
         res = subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=1800, env=env)
         busy = _busy(before, _cpu_times(others_on_core))
@@ -612,10 +625,12 @@ def measure_whole(
     fields = [float(x) for x in res.stdout.split()]
     cycles, ghz, ticks, _, empty, rejected = fields[:6]
     counts_of_call = fields[6:9]
-    ports = tuple(fields[9:]) if len(fields) - 9 == len(ua.pmu_port_events) and min(fields[9:], default=0) >= 0 else ()
+    n_ports, n_sources = len(ua.pmu_port_events), len(ua.pmu_source_events or ())
+    raw = fields[9:] if len(fields) - 9 == n_ports + n_sources and min(fields[9:], default=0) >= 0 else []
+    ports, sources = tuple(raw[:n_ports]), tuple(raw[n_ports:])
     counted = None
     if len(counts_of_call) == 3 and counts_of_call[0] >= 0:
-        counted = Counted(counts_of_call[0], counts_of_call[1], counts_of_call[2], ports)
+        counted = Counted(counts_of_call[0], counts_of_call[1], counts_of_call[2], ports, sources)
     if rejected >= 10 * trials:
         raise BenchError(
             f"{fn.name}: l'horloge du cœur a changé pendant presque tous les essais ({rejected:.0f} refaits) : "
