@@ -152,6 +152,7 @@ class _Fn:
     # it waits during each call (v16-v31 are not preserved, v8-v15 only in their lower half)
     vec_spill: dict[str, int] = field(default_factory=dict)
     out: list[IrNode] = field(default_factory=list)
+    cold_blocks: list[list[IrNode]] = field(default_factory=list)  # @cold: placed after the function's code
     free: list[str] = field(default_factory=lambda: list(AARCH64.pool_gpr))
     free_fp: list[str] = field(default_factory=lambda: list(FP_TEMPS))
     loops: list[tuple[str, str]] = field(default_factory=list)  # (break, continue) labels
@@ -163,6 +164,8 @@ class _Fn:
     slots: int = 0
     tables: list[JumpTable] = field(default_factory=list)
     addressed: set[str] = field(default_factory=set)  # &x: lives in its slot in the frame
+    # the scalars that may take a callee-saved register (None: all, in order of declaration)
+    allowed: set[str] | None = None
     modes: list[str] = field(default_factory=lambda: ["wrap"])  # @overflow(check), overflow(check) { }
     trap_used: bool = False  # a checked operation branches to the trap (brk) after the epilogue
     # @threaded: the loop's final match -> (its test, latch, statements before the match, exit)
@@ -230,7 +233,8 @@ class _Fn:
             return
         self.types[name] = t
         pool, used = (FP_SAVED, self.saved_fp) if t.scalar else (AARCH64.saved_gpr, self.saved)
-        reg = next((r for r in pool if r not in used), None) if name not in self.addressed else None
+        wanted = name not in self.addressed and (self.allowed is None or name in self.allowed)
+        reg = next((r for r in pool if r not in used), None) if wanted else None
         if reg is not None:
             self.homes[name] = reg
             used.append(reg)
@@ -1292,6 +1296,21 @@ class _Fn:
                     if not _is_float(t):
                         self.narrowed("x0", t, value)
                 self.emit("b", LabelOp(f".L{self.f.name}_ret"))
+            case s.If(cond, then, orelse) if st.cold:  # jump out when true; the else stays on the way
+                cold, end = self.label("cold"), self.label("end")
+                self.jump(cond, cold, when=True, profile=st.profile, branch=True)
+                self.block(orelse)
+                self.place(end)
+                hot, self.out = self.out, []
+                self.place(cold)
+                self.block(then)
+                last = self.out[-1] if self.out else None
+                if not (isinstance(last, IrInstr) and last.mnemonic in {"b", "ret"}):
+                    self.emit("b", LabelOp(end))
+                self.place(f"{cold}_end")
+                self.cold_blocks.append(self.out)
+                self.out = hot
+                self.forget_addresses()  # what the block left in registers is not known after the if
             case s.If(cond, then, orelse):
                 other, end = self.label("else"), self.label("end")
                 self.jump(cond, other if orelse else end, when=False, profile=st.profile, branch=True)
@@ -1581,10 +1600,32 @@ ORDERED = {
 LSE = frozenset(ORDERED["atomic_add"].values()) | frozenset(ORDERED["cas"].values())
 
 
+def _register_choice(f: s.Function, decls: list[tuple[str, str, int]], addressed: set[str]) -> set[str] | None:
+    """When the integer (or scalar float) variables outnumber the callee-saved registers
+    (x19-x28, d8-d15): the ones that get one, @hot first, then the most used (an occurrence
+    weighs 8^loop depth, 64 times less in a @cold block), the first declared on ties. They
+    take the registers in order of declaration. None: there are enough for all."""
+    weight = exprs.usage(f)
+    order = {name: k for k, (name, _, _) in reversed(list(enumerate(decls)))}
+    classes: dict[bool, list[str]] = {False: [], True: []}  # scalar float?
+    for name, kind, _ in decls:
+        t = exprs.type_of(kind)
+        if t is None or kind.startswith("[") or _is_vec(t) or name in addressed or name in classes[t.scalar]:
+            continue
+        classes[t.scalar].append(name)
+    if len(classes[False]) <= len(AARCH64.saved_gpr) and len(classes[True]) <= len(FP_SAVED):
+        return None
+    allowed: set[str] = set()
+    for fp, names in classes.items():
+        ranked = sorted(names, key=lambda n: (n not in f.hot, -weight.get(n, 0.0), order[n]))
+        allowed |= set(ranked[: len(FP_SAVED) if fp else len(AARCH64.saved_gpr)])
+    return allowed
+
+
 def _check_in_register(f: s.Function, fn: _Fn) -> list[tuple[int, str]]:
     """@expect(in_register(a, b)) on aarch64: each one in a register for the whole function.
-    Integers and scalar floats go to the callee-saved registers (x19-x28, d8-d15) in the order
-    of declaration, parameters first; the next ones live in the frame. A vector has a register
+    Integers and scalar floats go to the callee-saved registers (x19-x28, d8-d15), the most
+    used first when they do not all fit (_register_choice); the others live in the frame. A vector has a register
     of its own, saved to the frame around each call (no v register survives one whole)."""
     limits = {"entières": (len(AARCH64.saved_gpr), "x19 à x28, préservés"), "flottantes": (len(FP_SAVED), "d8 à d15"),
               "vecteurs": (len(FP_TEMPS) - 4, "v16 à v31, quatre gardés pour les calculs")}  # fmt: skip
@@ -1602,8 +1643,8 @@ def _check_in_register(f: s.Function, fn: _Fn) -> list[tuple[int, str]]:
                 pool, used = ("d8 à d15", fn.saved_fp) if t.scalar else ("x19 à x28", fn.saved)
                 same = [n for n, h in fn.homes.items() if isinstance(h, str) and h in used]
                 why = (
-                    f"les {len(used)} registres préservés ({pool}) vont aux premières déclarées, paramètres "
-                    f"d'abord : {', '.join(same)} ; déclarer '{name}' plus tôt lui en donnerait un"
+                    f"les {len(used)} registres préservés ({pool}) vont aux plus utilisées (une occurrence pèse "
+                    f"8^profondeur de boucle, @hot d'abord) : {', '.join(same)}"
                 )
             out.append((c.line, f"{label} : '{name}' en pile ([sp + {fn.slot(home)}]) : {why}"))
         elif name in fn.vec_spill:
@@ -1626,8 +1667,7 @@ def lower(f: s.Function, signatures: dict[str, s.Function], globals_: dict[str, 
         if p.pin is not None:
             raise _not_yet(p.line, f"le paramètre '{p.name}: {p.pin}' (un registre x86)")
     decls = [(p.name, p.kind, p.line) for p in f.params] + [(d.name, d.kind, d.line) for d in _walk(f.body)]
-    # @hot(pc, op): declared first, they take the callee-saved registers before the others
-    decls.sort(key=lambda d: d[0] not in f.hot)
+    fn.allowed = _register_choice(f, decls, fn.addressed)
     for name, kind, line in decls:
         fn.declare(name, kind, line)
     if f.ret is not None and exprs.type_of(f.ret) is None and exprs.ret_kinds(f.ret) is None:
@@ -1699,10 +1739,15 @@ def lower(f: s.Function, signatures: dict[str, s.Function], globals_: dict[str, 
         fn.emit("ldp", RegOp("x29"), RegOp("x30"), MemOp("xsp", None))
         fn.emit("add", RegOp("xsp"), RegOp("xsp"), ImmOp(frame))
     fn.emit("ret")
+    for block in fn.cold_blocks:  # @cold: after the function's code, off the lines of the hot path
+        fn.out += block
     if fn.trap_used:  # the overflow trap: SIGTRAP
         fn.place(f".L{f.name}_overflow")
         fn.emit("brk", ImmOp(1))
     ir = IrFunction(f.name, body, f.line, source=f.source, module=f.module, ret=f.ret)
+    ir.cold = [
+        (b[0].name, b[-1].name) for b in fn.cold_blocks if isinstance(b[0], IrLabel) and isinstance(b[-1], IrLabel)
+    ]
     ir.allocated = {v: (_lanes(h, fn.types[v]) if _is_vec(fn.types[v]) else _view(h, fn.types[v]))
                     if isinstance(h, str) else f"[x29, #{fn.slot(h)}]" for v, h in fn.homes.items()}  # fmt: skip
     ir.allocated |= {a: f"[x29, #{at}]" for a, at in fn.array_at.items()}

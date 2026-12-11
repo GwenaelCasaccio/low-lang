@@ -499,6 +499,7 @@ class If:
     profile: BranchProfile | None
     line: int
     expects: tuple[Expect, ...] = ()  # @expect(mispredict_rate <= 0.02) before the if
+    cold: bool = False  # @cold: `then` is rare, placed after the function's code
 
 
 @dataclass(frozen=True)

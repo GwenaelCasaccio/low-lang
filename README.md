@@ -271,12 +271,12 @@ fn dot(a: ptr, b: ptr, n: u64) {        // a → rdi, b → rsi, n → rdx (ABI 
   Les autres raisons possibles : plus de registre libre (les variables qui passent avant sont
   nommées, avec leur registre), les registres préservés pris par d'autres variables vivantes à
   travers un appel, ou une adresse prise (`&x`). Sur aarch64, les variables entières et les
-  flottants scalaires prennent x19 à x28 et d8 à d15 dans l'ordre de déclaration, paramètres
-  d'abord, puis vont en pile. Un vecteur y est sauvé en pile autour de chaque appel. C'est ce
-  que montre le contrat sur la fonction `run` de `examples/regvm.cl` : sur x86, `pc`, `w`, `op`,
-  `a`, `b` et `c` sont tous en registre ; sur aarch64, `w` et `op`, les plus chauds de
-  l'interpréteur, sont en pile, parce qu'ils sont déclarés après les dix autres. `@hot` règle
-  ce cas (ci-dessous).
+  flottants scalaires prennent x19 à x28 et d8 à d15. Quand ils ne suffisent pas, ces registres
+  vont aux variables les plus utilisées, comme sur x86, et les autres vont en pile. Un vecteur y
+  est sauvé en pile autour de chaque appel. Le contrat a d'abord trouvé ce défaut dans la
+  fonction `run` de `examples/regvm.cl` : sur aarch64, `w` et `op`, les plus chauds de
+  l'interpréteur, étaient en pile, parce que les registres allaient aux dix premières variables
+  déclarées.
 - **`@hot(hits, i, a)`** devant `fn` : ces variables ne sont jamais évincées. Sur x86, elles
   passent d'abord pour les registres, préservés compris, mais seulement si l'allocation
   normale en laissait une en pile : sans ce besoin, ou sans `@hot`, rien ne change. Sur
@@ -293,10 +293,26 @@ fn dot(a: ptr, b: ptr, n: u64) {        // a → rdi, b → rsi, n → rdx (ABI 
   | `quiet_hot` : `@hot(hits, i, a, n)` | 2 / 1,22 | 2 / 2,12 |
 
   La version en pile est surestimée, parce que le simulateur compte trop cher le transfert
-  store→load (voir « Spill visible »). Sur le N2, la simulation donne 7 puis 2. Dans
-  `examples/regvm.cl`, `@hot(pc, w, op, a, b, c, s, code)` ne change rien sur x86, où tout
-  tenait déjà. Sur aarch64, le dispatch ne passe plus par la pile : 8,03 cycles simulés par
-  instruction interprétée avant, 6,06 après.
+  store→load (voir « Spill visible »). Sur le N2, la simulation donne 6 puis 2. Dans
+  `examples/regvm.cl`, `@hot(pc, w, op, a, b, c, s, code)` dit l'intention et la fait vérifier.
+  Il ne change rien sur x86, où tout tenait déjà. Sur aarch64, le dispatch ne passe plus par la
+  pile : 8,03 cycles simulés par instruction interprétée avant, 6,06 après. Le choix des
+  registres par usage obtient le même résultat sans `@hot`.
+- **`@cold`** devant un `if` : le bloc `then` est rare. Le compilateur en tire trois choses :
+  - le bloc est placé après le code de la fonction, et le chemin de chaque tour continue tout
+    droit (`je .L…_cold0`, non pris) ;
+  - ses occurrences pèsent 64 fois moins dans le classement des variables ;
+  - ses appels ne réservent plus de registre préservé. Une variable qui vit à travers l'appel
+    reste dans son registre, même s'il est caller-saved, et le bloc la sauve dans le cadre
+    autour de l'appel, lui seul (`mov qword ptr [rsp + 24], rax` … `call` …
+    `mov rax, qword ptr [rsp + 24]`).
+
+  Dans `examples/hot.cl`, `quiet_cold` obtient le gain de `quiet_hot` sans nommer de
+  variable : 1,25 cycle par tour sur le P-core, 2,11 sur l'E-core. Le simulateur suit un bloc
+  froid quand la boucle y saute, puis revient avec elle. Il prête au chemin qui ne saute plus
+  par-dessus le bloc un avantage que la machine ne montre pas : 1 et 1,2 cycles simulés. Sur
+  aarch64, seule la disposition change, parce que les variables y sont toujours dans des
+  registres préservés.
 - **Valeur écrasée par un appel** : erreur si un registre écrit par la fonction appelée
   contient une valeur définie avant le `call` et relue après (analyse de vivacité et
   définitions atteignantes, boucles comprises). Lire `rax` après un appel sans l'avoir écrit
@@ -2577,10 +2593,13 @@ src/cpu_lang/
   compilation (x86 et aarch64), avec l'emplacement et la raison quand ce n'est pas le cas
 - [x] `@hot(...)` : jamais évincées, registres préservés d'abord, vérifié ; un appel externe sur
   un chemin jamais pris n'empêche plus la simulation (elle s'arrête seulement s'il est exécuté)
-- [ ] `@cold` sur une branche ; `@expect(dispatch_instrs <= N)` ; un sous-ensemble de Lua face
-  à `luajit -joff`
-- [ ] aarch64 : les registres préservés vont aux premières variables déclarées, pas aux plus
-  utilisées (sans `@hot`)
+- [x] `@cold` sur un `if` : bloc après la fonction, poids divisés par 64, sauvegardes autour de
+  ses seuls appels (x86) ; le simulateur suit le bloc et revient
+- [x] aarch64 : les registres préservés vont aux variables les plus utilisées quand ils ne
+  suffisent pas (avant : les premières déclarées)
+- [ ] Un saut pris de plus par tour (sauter par-dessus un bloc) : coûteux au simulateur, pas
+  mesuré sur la machine
+- [ ] `@expect(dispatch_instrs <= N)` ; un sous-ensemble de Lua face à `luajit -joff`
 
 ## Licence
 

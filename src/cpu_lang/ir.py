@@ -260,6 +260,9 @@ class IrFunction:
     elems: dict[str, int] = field(default_factory=dict)  # pointer parameter -> element size (sim: byte loads)
     pointees: dict[str, str] = field(default_factory=dict)  # pointer parameter -> pointed type (bench: f32 buffers)
     target: str = "x86_64"  # the instruction set of its code
+    # @cold blocks, after the function's code: (first label, label after the block). The
+    # simulator follows a loop's jump into one as part of the loop (it jumps back)
+    cold: list[tuple[str, str]] = field(default_factory=list)
 
     def loops(self) -> list[IrLoop]:
         found: list[IrLoop] = []

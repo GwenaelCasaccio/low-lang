@@ -32,6 +32,11 @@ class _OverflowAttr:
 
 
 @dataclass(frozen=True)
+class _ColdAttr:
+    pass
+
+
+@dataclass(frozen=True)
 class _HotAttr:
     names: tuple[str, ...]
 
@@ -425,6 +430,8 @@ class _ToSyntax(Transformer[Token, s.Module]):
         return -_int(ch[0])
 
     def if_stmt(self, meta: Meta, ch: list[Any]) -> s.If:
+        cold = any(isinstance(c, _ColdAttr) for c in ch)
+        ch = [c for c in ch if not isinstance(c, _ColdAttr)]
         profile = ch[0] if isinstance(ch[0], s.BranchProfile) else None
         cond, then, *orelse = ch[1:] if profile is not None else ch
         expects: tuple[s.Expect, ...] = ()
@@ -432,7 +439,12 @@ class _ToSyntax(Transformer[Token, s.Module]):
             at = _first_line(cond) or meta.line
             expects = tuple(dataclasses.replace(c, at=at) for c in profile.expects)
             profile = dataclasses.replace(profile, expects=()) if profile.declared else None
-        return s.If(cond, then, orelse[0] if orelse and orelse[0] is not None else (), profile, meta.line, expects)
+        return s.If(
+            cond, then, orelse[0] if orelse and orelse[0] is not None else (), profile, meta.line, expects, cold
+        )
+
+    def cold_attr(self, meta: Meta, ch: list[Any]) -> _ColdAttr:
+        return _ColdAttr()
 
     def match_stmt(self, meta: Meta, ch: list[Any]) -> s.Match:
         value, *arms = ch

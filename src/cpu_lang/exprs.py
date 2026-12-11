@@ -552,6 +552,9 @@ class Allocation:
     named: frozenset[str] = frozenset()
     addressed: frozenset[str] = frozenset()  # variables whose address is taken (&x): in memory
     why: dict[str, str] = dataclasses.field(default_factory=dict)  # variable in memory -> the reason
+    # a call in a @cold block -> (variable, register, slot) saved before it, restored after: the
+    # variables live across it in a register it writes (the hot path keeps them there)
+    cold_saves: dict[int, list[tuple[str, str, int]]] = dataclasses.field(default_factory=dict)
 
     def entry_offset(self, name: str) -> int:
         """Displacement of a stack argument from rsp once the prologue (push, sub rsp) has run."""
@@ -931,6 +934,20 @@ def allocate(
         start = -(-end // align) * align
         offsets[d.name], sizes[d.name] = start, size
         end = start + size
+    saves = _cold_saves(
+        f, live, held={n: r for c in taken.values() for n, r in c} | callee, kinds=kinds,
+        call_writes=call_writes, clobbered=clobbered,
+    )  # fmt: skip
+    saves_end = end
+    for at, names in saves.items():  # the slots: after the arrays, shared by the cold calls
+        offset = end
+        for name, _ in names:
+            size = 8 if kinds.get(name, RegClass.GPR) is RegClass.GPR else 32
+            offset = -(-offset // size) * size
+            offsets[f"{at}:{name}"] = offset
+            offset += size
+        saves_end = max(saves_end, offset)
+    end = saves_end
     # a frame when spills cannot use the red zone, or for typed calls (rsp aligned, stack arguments)
     frame = (bool(spilled or sizes) and (bool(callees(f)) or end > RED_ZONE)) or strict
     if frame:  # rsp 16-aligned at the calls: return address + pushes + frame = 0 mod 16
@@ -959,6 +976,39 @@ def allocate(
             out.spills[name] = out.entry_offset(name)
     for name, size in sizes.items():
         out.arrays[name] = outgoing + offsets[name] if frame else -(offsets[name] + size)
+    for at, names in saves.items():  # strict (a typed call): always a frame
+        out.cold_saves[at] = [(n, reg, outgoing + offsets[f"{at}:{n}"]) for n, reg in names]
+    return out
+
+
+def _cold_saves(
+    f: s.Function,
+    live: LiveRanges | None,
+    *,
+    held: Mapping[str, str],
+    kinds: Mapping[str, RegClass],
+    call_writes: Mapping[str, frozenset[str]] | None,
+    clobbered: set[str] | frozenset[str],
+) -> dict[int, list[tuple[str, str]]]:
+    """For each call in a @cold block: the variables live across it (before and after) in a
+    register it writes, except the one it assigns. Statement id -> [(variable, register)]."""
+    if live is None:
+        return {}
+    statements = {id(st): st for st in walk(f.body)}
+    out: dict[int, list[tuple[str, str]]] = {}
+    for at, callee, sid in live.cold_calls:
+        writes = call_writes.get(callee, clobbered) if call_writes is not None else clobbered
+        st = statements.get(sid)
+        assigned: set[str] = set()
+        match st:
+            case s.VarDecl(name=name):
+                assigned = {name}
+            case s.Assign(target=target):
+                assigned = set(_names(target))
+        across = {n for n, (lo, hi) in live.ranges.items() if lo < at < hi}  # live before and after
+        names = [(n, reg) for n, reg in held.items() if reg in writes and n in across and n not in assigned]
+        if names:
+            out[sid] = sorted(names, key=lambda x: (kinds.get(x[0]) is not RegClass.GPR, x[1]))
     return out
 
 
@@ -1120,6 +1170,9 @@ class LiveRanges:
     positions: dict[int, int] = dataclasses.field(default_factory=dict)  # id(statement) -> its position
     # the registers taken at a position of `divs` when not both rax and rdx (cas: rax only)
     taken_at: dict[int, frozenset[str]] = dataclasses.field(default_factory=dict)
+    # typed calls in a @cold block: (position, callee, statement id). Not in `calls`: a variable
+    # may live across one in a register it writes; that call alone saves and restores it
+    cold_calls: list[tuple[int, str, int]] = dataclasses.field(default_factory=list)
 
 
 def int_divisions(f: s.Function) -> list[s.Assign | s.VarDecl]:
@@ -1276,9 +1329,18 @@ def live_ranges(f: s.Function, noreturn: frozenset[str] = frozenset()) -> LiveRa
 
     positions: dict[int, int] = {}
     taken_at: dict[int, frozenset[str]] = {}
+    cold_calls: list[tuple[int, str, int]] = []
+    cold = 0  # depth of @cold blocks around the statement
+
+    def call_at(callee: str, st: s.Stmt) -> None:
+        if cold:
+            cold_calls.append((pos, callee, id(st)))
+        else:
+            calls.append(pos)
+            callees.append(callee)
 
     def visit(stmts: tuple[s.Stmt, ...]) -> bool:
-        nonlocal pos, ids
+        nonlocal pos, ids, cold
         for st in stmts:
             positions[id(st)] = pos
             match st:
@@ -1295,15 +1357,13 @@ def live_ranges(f: s.Function, noreturn: frozenset[str] = frozenset()) -> LiveRa
                     touch(_names(init))
                     touch(iter([name]), write=True)
                     if isinstance(init, s.FnCall) and id(st) not in dead:
-                        calls.append(pos)
-                        callees.append(init.fn)
+                        call_at(init.fn, st)
                     if id(st) in dividing:
                         divs.append(pos)
                 case s.Assign(target, op, value):
                     assign(target, op, value)
                     if isinstance(value, s.FnCall) and id(st) not in dead:
-                        calls.append(pos)
-                        callees.append(value.fn)
+                        call_at(value.fn, st)
                     if id(st) in dividing:
                         divs.append(pos)
                     if isinstance(value, s.Atomic):  # cas: lock cmpxchg takes rax only
@@ -1311,13 +1371,11 @@ def live_ranges(f: s.Function, noreturn: frozenset[str] = frozenset()) -> LiveRa
                 case s.CallStmt(call):
                     touch(_names(call))
                     if id(st) not in dead:  # abort() and what leads to it: nothing to keep across
-                        calls.append(pos)
-                        callees.append(call.fn)
+                        call_at(call.fn, st)
                 case s.Return(value):
                     touch(_names(value))
                     if isinstance(value, s.FnCall) and id(st) not in dead:
-                        calls.append(pos)
-                        callees.append(value.fn)
+                        call_at(value.fn, st)
                 case s.Break() | s.Continue():
                     if inner := [k for k in path if k in loop_ids]:
                         jumpy.add(inner[-1])
@@ -1332,12 +1390,16 @@ def live_ranges(f: s.Function, noreturn: frozenset[str] = frozenset()) -> LiveRa
                     touch(cond_names(c))
                     path.pop()
                     loops[me] = (start, pos)
-                case s.If(cond=c, then=then, orelse=orelse):
+                case s.If(cond=c, then=then, orelse=orelse, cold=is_cold):
                     touch(cond_names(c))
                     ids += 1
                     path.append(ids)
                     pos += 1
-                    if not visit(then) or not visit(orelse):
+                    cold += is_cold
+                    if not visit(then):
+                        return False
+                    cold -= is_cold
+                    if not visit(orelse):
                         return False
                     path.pop()
                 case s.Match(value=value, arms=arms):  # like an if with several branches
@@ -1380,19 +1442,20 @@ def live_ranges(f: s.Function, noreturn: frozenset[str] = frozenset()) -> LiveRa
                     lo, hi = min(lo, start), max(hi, end)
                     changed = True
         ranges[n] = (lo, hi)
-    return LiveRanges(ranges, calls, callees, divs, positions, taken_at)
+    return LiveRanges(ranges, calls, callees, divs, positions, taken_at, cold_calls)
 
 
 def usage(f: s.Function) -> dict[str, float]:
-    """How much each name is used: an occurrence weighs 8 ** (loop depth)."""
+    """How much each name is used: an occurrence weighs 8 ** (loop depth); in a @cold block,
+    64 times less (as if two loops further out)."""
     out: dict[str, float] = {}
 
     def count(names: Iterator[str], w: float) -> None:
         for n in names:
             out[n] = out.get(n, 0.0) + w
 
-    def visit(stmts: tuple[s.Stmt, ...], depth: int) -> None:
-        w = 8.0**depth
+    def visit(stmts: tuple[s.Stmt, ...], depth: int, scale: float = 1.0) -> None:
+        w = 8.0**depth * scale
         for st in stmts:
             match st:
                 case s.Instr(operands=ops):
@@ -1408,19 +1471,19 @@ def usage(f: s.Function) -> dict[str, float]:
                 case s.Return(value):
                     count(_names(value), w)
                 case s.Loop(body=body, cond=c, latch=latch):
-                    visit(body, depth + 1)
-                    visit(latch, depth + 1)
-                    count(cond_names(c), 8.0 ** (depth + 1))
-                case s.If(cond=c, then=then, orelse=orelse):
+                    visit(body, depth + 1, scale)
+                    visit(latch, depth + 1, scale)
+                    count(cond_names(c), 8.0 ** (depth + 1) * scale)
+                case s.If(cond=c, then=then, orelse=orelse, cold=cold):
                     count(cond_names(c), w)
-                    visit(then, depth)
-                    visit(orelse, depth)
+                    visit(then, depth, scale / 64 if cold else scale)
+                    visit(orelse, depth, scale)
                 case s.Goto(value=value):
                     count(_names(value), w)
                 case s.Match(value=value, arms=arms):
                     count(_names(value), w)
                     for a in arms:
-                        visit(a.body, depth)
+                        visit(a.body, depth, scale)
 
     visit(f.body, 0)
     return out

@@ -89,11 +89,11 @@ def test_x86_no_vector_register_survives_a_call() -> None:
     ]
 
 
-def test_aarch64_gives_the_saved_registers_in_order_of_declaration() -> None:
+def test_aarch64_names_the_variables_that_took_the_saved_registers() -> None:
     errors = _compile(_pressure(16, "@expect(in_register(cold))"), AARCH64)[1]
     assert len(errors) == 1
     assert "'cold' en pile ([sp + " in errors[0]
-    assert "x19 à x28" in errors[0] and "a, n, v0, v1" in errors[0] and "déclarer 'cold' plus tôt" in errors[0]
+    assert "x19 à x28" in errors[0] and "aux plus utilisées" in errors[0] and "v0" in errors[0]
 
 
 def test_aarch64_saves_a_vector_around_each_call() -> None:
@@ -199,10 +199,12 @@ def test_without_hot_the_allocation_is_unchanged() -> None:
 
 
 def test_hot_first_on_aarch64() -> None:
-    src = (EXAMPLES / "regvm.cl").read_text()
-    assert not _compile(src, AARCH64)[1]  # pc, w, op... in x19-x28
-    errors = _compile(src.replace("@hot(pc, w, op, a, b, c, s, code)", "", 1), AARCH64)[1]
-    assert any("'w' en pile" in e for e in errors)  # its @expect(in_register(...)) without @hot
+    src = (EXAMPLES / "hot.cl").read_text()
+    assert not _compile(src, AARCH64)[1]  # quiet_hot: hits, i, a, n in x19-x28
+    errors = _compile(src.replace("@hot(hits, i, a, n)\n", ""), AARCH64)[1]
+    assert any("'hits' en pile" in e for e in errors)  # the rare path's variables weigh more
+    regvm = (EXAMPLES / "regvm.cl").read_text()  # the most used get the registers, @hot or not
+    assert not _compile(regvm.replace("@hot(pc, w, op, a, b, c, s, code)", "", 1), AARCH64)[1]
 
 
 @pytest.mark.parametrize("target", TARGETS)
@@ -238,3 +240,99 @@ def test_the_hot_example_runs() -> None:
     outcomes, diags, _ = testing.run(EXAMPLES / "hot.cl")
     assert not [d for d in diags if d.level is Level.ERROR]
     assert outcomes and all(o.ok for o in outcomes)
+
+
+# --- H3: @cold ---------------------------------------------------------------------------
+
+COLD = """@data(n = 4096, a = uniform(0, 1000))
+fn f(a: ptr<u64>, n: u64) -> u64 {
+    var hits: u64 = 0
+    var i: u64 = 0
+    do {
+        hits += a[i]
+        @cold
+        if (a[i] < 100) {
+            hits = hits * 3
+        }
+        i += 1
+    } while (i < n)
+    return hits
+}
+"""
+
+
+def _asm_lines(src: str, target: object = X86_64) -> list[str]:
+    from cpu_lang import codegen
+
+    program, errors = _compile(src, target)
+    assert not errors, errors
+    return [ln.split("#")[0].split("//")[0].strip() for ln in codegen.generate(program, "a.cl").splitlines()]
+
+
+@pytest.mark.parametrize("target", TARGETS)
+def test_a_cold_block_goes_after_the_function(target: object) -> None:
+    lines = _asm_lines(COLD, target)
+    ret = lines.index("ret")
+    cold = next(k for k, ln in enumerate(lines) if "_cold" in ln and ln.endswith(":") and "_end" not in ln)
+    assert cold > ret  # after the function's code
+    name = lines[cold][:-1]
+    jump = next(ln for ln in lines if ln.endswith(name) and not ln.endswith(":"))
+    assert jump.split()[0] in ("jb", "b.lo")  # jumps out when the condition holds
+
+
+def test_cold_uses_weigh_less() -> None:
+    from cpu_lang import exprs
+
+    f = parser.parse(COLD).functions[0]
+    w = exprs.usage(f)
+    plain = exprs.usage(parser.parse(COLD.replace("        @cold\n", "")).functions[0])
+    assert w["i"] == plain["i"] and w["hits"] < plain["hits"]
+
+
+@pytest.mark.parametrize("target", TARGETS)
+def test_a_cold_block_taken_is_simulated(target: object) -> None:
+    from cpu_lang.uarch import NEOVERSE_N2
+
+    program, errors = _compile(COLD, target)
+    assert not errors
+    f = program.functions[0]
+    ua = NEOVERSE_N2 if target is AARCH64 else GOLDEN_COVE
+    r = analyze_loop(f, f.loops()[0], ua, 200, program=program)
+    assert r.memory_error is None
+    assert r.mispredicts_per_iter > 0.05  # 10 % taken, at random: the simulator went there and back
+
+
+def test_a_cold_call_saves_only_on_its_path() -> None:
+    src = (EXAMPLES / "hot.cl").read_text()
+    lines = _asm_lines(src)
+    start = lines.index("quiet_cold:")
+    body = lines[start : lines.index("ret", start)]
+    assert not any(ln.startswith("call") for ln in body)  # the hot part: no call, no save
+    block = lines[next(k for k, ln in enumerate(lines) if ln.startswith(".Lquiet_cold_cold")) :]
+    block = block[: next(k for k, ln in enumerate(block) if ln.startswith("jmp"))]
+    call = next(k for k, ln in enumerate(block) if ln.startswith("call"))
+    saves = [ln for ln in block[:call] if ln.startswith("mov qword ptr [rsp")]
+    restores = [ln for ln in block[call:] if "qword ptr [rsp" in ln and ln.startswith("mov ")]
+    assert len(saves) == len(restores) >= 3  # hits, i, a at least: kept in the frame during the call
+
+
+@pytest.mark.parametrize(
+    ("name", "measured"),
+    [("quiet_cold", (1.25, 2.11))],  # i7-1260P: like quiet_hot (1.22, 2.12)
+)
+def test_cold_example_cycles(name: str, measured: tuple[float, float]) -> None:
+    from cpu_lang.uarch import GRACEMONT
+
+    program, f = _function("hot.cl", name)
+    for ua, m in zip((GOLDEN_COVE, GRACEMONT), measured, strict=True):
+        r = analyze_loop(f, f.loops()[0], ua, 200, program=program)  # type: ignore[arg-type, attr-defined]
+        # underestimated: the simulator credits the straight hot path more than the machine does
+        assert m * 0.45 <= r.cycles_per_iter <= m
+
+
+def test_aarch64_gives_the_saved_registers_to_the_most_used() -> None:
+    src = (EXAMPLES / "hot.cl").read_text()
+    _, errors = _compile(src.replace("@hot(hits, i, a, n)\n", ""), AARCH64)
+    assert any("'hits'" in e for e in errors)  # quiet_hot's contract: the rare path's v0..v7 weigh more
+    f = parser.parse(COLD).functions[0]
+    assert f.body  # fewer than 10 variables: all in registers, in order of declaration, as before

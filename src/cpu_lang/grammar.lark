@@ -226,7 +226,9 @@ match_arm: expr ("," expr)* "=>" block _NL
 
 // if (cond) { ... } else { ... }  ->  cmp + jcc (inverse) + jmp
 // @branch(taken = 30%, mispredict_rate <= 0.02): a profile and/or contracts on this branch
-if_stmt: branch_attr? "if" "(" bcond ")" block else_part? _NL
+// @cold: the then block is rare: placed after the function's code, its calls alone save registers
+if_stmt: (branch_attr | cold_attr)* "if" "(" bcond ")" block else_part? _NL
+cold_attr: "@cold" _NL
 else_part: "else" block
          | "else" "if" "(" bcond ")" block [else_part] -> else_if
 branch_attr: "@branch" "(" branch_item ("," branch_item)* ")" _NL

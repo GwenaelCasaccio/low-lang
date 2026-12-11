@@ -93,6 +93,7 @@ class _Fn:
     aligned: alignment.Facts = field(default_factory=lambda: alignment.Facts({}, {}))  # vmovaps proofs
     overflow: list[str] = field(default_factory=lambda: ["wrap"])  # @overflow(check), overflow(check) { }
     trap_used: bool = False  # a checked operation jumps to the trap (ud2) at the end of the function
+    cold_blocks: list[list[IrNode]] = field(default_factory=list)  # @cold: placed after the function's code
 
     @property
     def checked(self) -> bool:
@@ -497,6 +498,11 @@ def _lower_block(fn: _Fn, stmts: tuple[s.Stmt, ...]) -> list[IrNode]:
         if (misplaced := s.misplaced_atomic(stmt)) is not None:
             fn.error(getattr(stmt, "line", 0), misplaced)
             continue
+        saves = fn.alloc.cold_saves.get(id(stmt), [])
+        out += _cold_save(fn, stmt, saves, restore=False)
+        # their argument and result registers carry other values during the call: shown as registers
+        lend = {c for _, c, _ in saves if c in X86_64.arg_regs or c in calls.RETURN_REGS} - fn.lent
+        fn.lent |= lend
         match stmt:
             case s.VarDecl(name, kind, line, pin, init):
                 fn.declare(name, kind, pin, line)
@@ -543,9 +549,32 @@ def _lower_block(fn: _Fn, stmts: tuple[s.Stmt, ...]) -> list[IrNode]:
                 out.extend(_lower_if(fn, stmt))
             case s.Match():
                 out.extend(_lower_match(fn, stmt))
+        fn.lent -= lend
+        out += _cold_save(fn, stmt, saves, restore=True)
         tail = out[start:]
         _tag(tail, -1 if isinstance(stmt, s.Loop) or _tag_pos is None else _tag_pos)
         out[start:] = tail
+    return out
+
+
+def _cold_save(fn: _Fn, stmt: s.Stmt, saves: list[tuple[str, str, int]], *, restore: bool) -> list[IrNode]:
+    """Around a call in a @cold block: the variables it would overwrite, kept in the frame
+    (before the arguments are set up, back after the result is stored)."""
+    out: list[IrNode] = []
+    line = getattr(stmt, "line", 0)
+    for name, canonical, disp in saves:
+        reg = fn.alloc.registers.get(name, canonical)
+        info = reg_info(reg)
+        vec = info is not None and info.cls is not RegClass.GPR
+        if vec:
+            mov, size = "vmovups", ("ymmword" if info is not None and info.bits == 256 else "xmmword")
+        else:
+            mov, size, reg = "mov", "qword", canonical
+        slot = MemOp("rsp", None, 1, disp, size)
+        ops = (RegOp(reg), slot) if restore else (slot, RegOp(reg))
+        what = f"rendu à '{name}' après l'appel" if restore else f"'{name}' gardé dans le cadre pendant l'appel"
+        text = f"{mov} {name}, [rsp + {disp}]" if restore else f"{mov} [rsp + {disp}], {name}"
+        out.append(IrInstr(mov, ops, line, text, origin=f"@cold : {what} (il vit dans {reg}, que l'appel écrit)"))
     return out
 
 
@@ -651,6 +680,17 @@ def _lower_if(fn: _Fn, stmt: s.If) -> list[IrNode]:
             exits.next_used = True
             target, word = exits.next, "continue"
         return _cond_jumps(fn, c, target, when=True, text=f"{word} si ({stmt.cond})", profile=stmt.profile)
+    if stmt.cold:  # jump out when true; the else (if any) stays on the way
+        cold_label = f".L{fn.name}_cold{k}"
+        out = _cond_jumps(fn, c, cold_label, when=True, text=f"froid si ({stmt.cond})", profile=stmt.profile)
+        out += _lower_block(fn, stmt.orelse)
+        out.append(IrLabel(end_label))
+        block: list[IrNode] = [IrLabel(cold_label), *_lower_block(fn, stmt.then)]
+        if not (isinstance(block[-1], IrInstr) and block[-1].mnemonic in {"jmp", "ret"}):
+            block.append(IrInstr("jmp", (LabelOp(end_label),), stmt.line, "jmp <retour du bloc froid>"))
+        block.append(IrLabel(f"{cold_label}_end"))
+        fn.cold_blocks.append(block)
+        return out
     target = else_label if stmt.orelse else end_label
     out = _cond_jumps(fn, c, target, when=False, text=f"si non ({stmt.cond})", profile=stmt.profile)
     then = _lower_block(fn, stmt.then)
@@ -1485,6 +1525,8 @@ def _x86(module: s.Module, diags: list[Diagnostic], avx512: bool) -> tuple[Progr
             else:  # implicit ret at the end of a function without result
                 end = max((st.line for st in f.body if hasattr(st, "line")), default=f.line)
                 body.append(IrInstr("ret", (), end, "ret", origin="fin de la fonction: ret implicite"))
+        for block in fn.cold_blocks:  # @cold: after the function's code, off the lines of the hot path
+            body += block
         if fn.trap_used:  # one trap per function, after its code: the jumps to it are never taken
             body.append(IrLabel(fn.label("overflow")))
             body.append(IrInstr("ud2", (), f.line, "ud2", origin="débordement : arrêt du programme (SIGILL)"))
@@ -1533,6 +1575,9 @@ def _x86(module: s.Module, diags: list[Diagnostic], avx512: bool) -> tuple[Progr
         body = _with_stack_args(body, fn.alloc, f.line)
         body = _with_entry_moves(body, fn.alloc, fn, f.line, f.params)
         ir = IrFunction(f.name, body, f.line, dict(fn.names), params, dict(f.data), dict(f.contents), allocated)
+        ir.cold = [
+            (b[0].name, b[-1].name) for b in fn.cold_blocks if isinstance(b[0], IrLabel) and isinstance(b[-1], IrLabel)
+        ]
         ir.elems = {
             p.name: exprs.ELEM_SIZE.get(t.pointee, 8)
             for p in f.params
