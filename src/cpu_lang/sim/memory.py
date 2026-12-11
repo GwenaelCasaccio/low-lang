@@ -6,9 +6,9 @@ from collections import Counter, deque
 from collections.abc import Iterator
 from dataclasses import dataclass, field
 
-from cpu_lang.ir import IrFunction, IrLoop, MemOp
+from cpu_lang.ir import IrFunction, IrInstr, IrLoop, MemOp
 from cpu_lang.sim.cache import LINE, Coherence, Hierarchy, Tlb
-from cpu_lang.sim.interp import BUFFER_STRIDE, AffinePlan, Execution, affine_plan, execute, setup
+from cpu_lang.sim.interp import BUFFER_STRIDE, STACK_TOP, AffinePlan, Execution, affine_plan, execute, setup
 from cpu_lang.uarch.model import Uarch
 
 MAX_ACCESSES = 600_000
@@ -16,6 +16,12 @@ PAGE = 4096  # 4K aliasing: a load is checked against older stores on address bi
 
 
 LOCKED_A64 = frozenset({"ldaddal", "casal"})  # LSE atomics: like x86's lock
+STACK_FLOOR = STACK_TOP - (1 << 32)  # above: the stack, each core has its own
+
+
+def is_atomic(instr: IrInstr) -> bool:
+    """An atomic operation on memory (lock add, ldaddal, casal...): other cores see it whole."""
+    return instr.mnemonic.startswith("lock ") or instr.mnemonic in LOCKED_A64
 
 
 @dataclass
@@ -54,6 +60,13 @@ class MemoryProfile:
     contended: Counter[int] = field(default_factory=Counter)
     locked_runs: Counter[int] = field(default_factory=Counter)  # idx -> executions of the operation
     contended_window: set[tuple[int, int]] = field(default_factory=set)
+    # data races: idx -> executions of core 0 that touched bytes another core also touches, at
+    # least one of the two with a plain store (not an atomic operation)
+    races: Counter[int] = field(default_factory=Counter)
+
+    @property
+    def races_per_iter(self) -> float:
+        return sum(self.races.values()) / max(1, self.iterations)
 
     @property
     def contended_per_iter(self) -> float:
@@ -212,24 +225,29 @@ def profile(
     # accesses a store stays in flight: the ROB's instructions, at the loop's share of memory
     # instructions (counted in accesses, not iterations: an iteration of an outer loop is long)
     code = loop.instrs()
-    locked = {k for k, i in enumerate(code) if i.mnemonic.startswith("lock ") or i.mnemonic in LOCKED_A64}
+    locked = {k for k, i in enumerate(code) if is_atomic(i)}
     with_memory = sum(1 for i in code if i.mnemonic != "lea" and any(isinstance(o, MemOp) for o in i.operands))
     in_flight = max(1, ua.rob_size * max(1, with_memory) // max(1, len(code)))
     recent: dict[int, deque[tuple[int, int, int, int]]] = {}  # line of the 4 KiB page -> (seq, idx, addr, size)
     written: dict[int, deque[tuple[int, int, int, int, int]]] = {}  # line -> (seq, it, idx, addr, size) in flight
     forwards: dict[tuple[int, int], tuple[int, int, bool]] = {}
     contended_at: set[tuple[int, int]] = set()
+    raced_at: set[tuple[int, int]] = set()
     for seq, (it, idx, address, size, store) in enumerate(stream()):
         last_it = it
         level = access(address, size, store)
         coherence_wait = False
         page_set.add(address // page)
         extra = tlb.translate(address) if tlb is not None else 0
-        if coherence is not None:
+        if coherence is not None and address < STACK_FLOOR:
             shift = next((k for lo, hi, k in shifted if lo <= address < hi), 0)
+            atomic = idx in locked
             for core in range(1, threads):  # the other cores, in lockstep, just before
-                coherence.access(core, address + core * shift, size, store)
-            waited, false = coherence.access(0, address, size, store)
+                coherence.access(core, address + core * shift, size, store, atomic)
+            waited, false = coherence.access(0, address, size, store, atomic)
+            if (it, idx) not in raced_at and coherence.races(0, address, size, store, atomic):
+                raced_at.add((it, idx))
+                prof.races[idx] += 1
             if idx in locked and not store:  # the read of the operation: one per execution
                 prof.locked_runs[idx] += 1
             if waited and idx in locked:  # the line comes to this core, then the operation: serialized

@@ -772,6 +772,86 @@ def _check_alignment(fn: _Fn, f: s.Function) -> None:
 PAGE = 4096
 
 
+LINE = 64
+PROPERTIES = frozenset({"own_lines"})  # @expect(own_lines): without a comparison, checked at compile time
+
+
+def _statements(node: object) -> Iterator[object]:
+    """Every statement and expression under `node` (dataclasses, tuples), node included."""
+    yield node
+    if isinstance(node, tuple):
+        for x in node:
+            yield from _statements(x)
+    elif dataclasses.is_dataclass(node) and not isinstance(node, (s.Expect, type)):
+        for f in dataclasses.fields(node):
+            yield from _statements(getattr(node, f.name))
+
+
+def _writes(node: object) -> Iterator[tuple[s.Index, int]]:
+    """The elements of memory a loop writes (`c[i] = ...`, `c[i] += ...`, atomic_add(c[i], ...)),
+    with the line of the statement."""
+    for st in _statements(node):
+        if not isinstance(st, s.Assign):
+            continue
+        if isinstance(st.target, s.Index):
+            yield st.target, st.line
+        if isinstance(st.value, s.Atomic) and st.value.args and isinstance(st.value.args[0], s.Index):
+            yield st.value.args[0], st.line
+
+
+def check_own_lines(f: s.Function, globals_: frozenset[str] = frozenset()) -> list[tuple[int, str]]:
+    """@expect(own_lines) on a loop: with @data(threads = N), each core writes only lines of its
+    own, no false sharing, no line passed from core to core. Decided from @data alone (no
+    simulation): a written buffer has a stride, a multiple of 64, from a line boundary, and each
+    element written lies within one core's stride."""
+    out: list[tuple[int, str]] = []
+    data = dict(f.data)
+    threads = data.get("threads", 1)
+    params = {p.name: p for p in f.params}
+    for st in _statements(f.body):
+        expects = getattr(st, "expects", ())
+        e = next((e for e in expects if isinstance(e, s.Expect) and e.metric == "own_lines"), None)
+        if e is None:
+            continue
+        if threads < 2:
+            out.append((e.line, "@expect(own_lines) : n'a de sens qu'à plusieurs cœurs, @data(threads = N), N ≥ 2"))
+            continue
+        for cell, line in _writes(st):
+            name = cell.base
+            if name not in params:
+                if name in globals_:
+                    out.append((line, f"@expect(own_lines) : '{cell}' écrit le global '{name}', commun aux "
+                                      f"{threads} cœurs"))  # fmt: skip
+                continue  # a local array: on each core's stack
+            stride = data.get(f"{name}.stride", 0)
+            offset = data.get(f"{name}.offset", 0)
+            where = f"@expect(own_lines) : '{cell}'"
+            if not stride:
+                out.append((line, f"{where} : les {threads} cœurs écrivent le même {name} (pas de {name}.stride) "
+                                  "— une cellule commune, pas une ligne à soi"))  # fmt: skip
+            elif stride % LINE:
+                out.append((line, f"{where} : faux partage, {name}.stride = {stride} n'est pas un multiple de "
+                                  f"{LINE} : les cœurs t et t + 1 se partagent une ligne"))  # fmt: skip
+            elif offset % LINE:
+                out.append((line, f"{where} : {name}.offset = {offset} n'est pas un multiple de {LINE} : le "
+                                  "bloc de chaque cœur commence au milieu d'une ligne, que le cœur d'avant "
+                                  "touche"))  # fmt: skip
+            elif not isinstance(cell.index, s.Imm):
+                out.append((line, f"{where} : indice variable, sa portée n'est pas connue à la "
+                                  "compilation (false_sharing_per_iter et sharing_per_iter la mesurent en "
+                                  "simulation)"))  # fmt: skip
+            else:
+                t = exprs.type_of(params[name].kind)
+                pointee = t.pointee if t is not None and t.pointee else "u64"
+                size, start = exprs.ELEM_SIZE.get(pointee, 8), cell.index.value * exprs.ELEM_SIZE.get(pointee, 8)
+                if cell.field and (fld := exprs.STRUCTS.get(pointee, {}).get(cell.field)) is not None:
+                    start, size = start + fld[1], exprs.ELEM_SIZE.get(fld[0], 8)
+                if start < 0 or start + size > stride:
+                    out.append((line, f"{where} : octets {start} à {start + size - 1}, au-delà de {name}.stride "
+                                      f"= {stride} : dans le bloc du cœur suivant"))  # fmt: skip
+    return out
+
+
 def check_noalias(f: s.Function) -> list[tuple[int, str]]:
     """`noalias` on pointers only; `@data(b = a)` (b inside a's buffer, `b.offset` bytes on)
     must not give a noalias pointer a zone another parameter also reaches."""
@@ -820,12 +900,15 @@ def _check_expect(fn: _Fn, e: s.Expect, loop: s.Loop) -> None:
             fn.error(e.line, f"@expect({e}): carried(x) se compare à un nombre de cycles")
     elif e.metric == "carries":
         pass  # the names are checked by the simulator, once the loop's variables are known
+    elif not e.op:  # @expect(own_lines): checked from @data (check_own_lines)
+        if e.metric not in PROPERTIES:
+            fn.error(e.line, f"@expect({e}): attendu une comparaison, ou une propriété ({', '.join(PROPERTIES)})")
     elif e.at:
         pass  # @branch(mispredict_rate <= 0.02): checked by the parser
     elif e.arg:
         fn.error(e.line, f"@expect({e}): seule carried(x) prend une variable")
     elif e.metric not in METRICS:
-        known = ", ".join(sorted(METRICS | {"bottleneck", "frontend"}))
+        known = ", ".join(sorted(METRICS | {"bottleneck", "frontend"} | PROPERTIES))
         fn.error(e.line, f"métrique inconnue '{e.metric}' (connues: {known})")
     elif e.word:
         fn.error(e.line, f"@expect({e}): {e.metric} se compare à un nombre")
@@ -1278,6 +1361,8 @@ def _x86(module: s.Module, diags: list[Diagnostic], avx512: bool) -> tuple[Progr
                 fn.error(f.line, f"@data: '{name}' n'est pas un paramètre de {f.name}")
         _check_alignment(fn, f)
         for line, msg in check_noalias(f):
+            fn.error(line, msg)
+        for line, msg in check_own_lines(f, frozenset(g.name for g in module.globals)):
             fn.error(line, msg)
         for _name, dist in f.contents:
             if dist.kind not in DISTRIBUTIONS:

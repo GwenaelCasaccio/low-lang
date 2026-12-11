@@ -719,11 +719,15 @@ def analyze_loop(
         metrics["sharing_per_iter"] = prof.sharing_per_iter
         metrics["false_sharing_per_iter"] = prof.false_sharing_per_iter
         metrics["contended_per_iter"] = prof.contended_per_iter
+        metrics["races_per_iter"] = prof.races_per_iter
         metrics["forward_fails_per_iter"] = prof.forward_fails_per_iter
     if stats:
         metrics["mispredicts_per_iter"] = report.mispredicts_per_iter
     metrics.update(rename_traits(body, weights))
     metrics.update(window_traits(report.sim, body, weights, report.cycles_per_iter))
+    metrics["atomics_per_iter"] = sum(
+        weights[k] for k, li in enumerate(body) if any(memory.is_atomic(i) for i in li.instrs)
+    )
     metrics["branches_per_iter"] = sum(
         weights[k] for k, li in enumerate(body) if any(i.mnemonic in isa.BRANCHES for i in li.instrs)
     )
@@ -760,6 +764,8 @@ def analyze_loop(
                 share = {"mispredict_rate": lambda b: b.mispredict_rate, "true_rate": lambda b: b.condition_true}
                 actual = sum(b.executions * share[e.metric](b) for b in mine) / execs
                 report.expects.append(ExpectResult(e, actual, _check(actual, e.op, e.value)))
+        elif not e.op:  # @expect(own_lines): proved at compile time from @data
+            report.expects.append(ExpectResult(e, 0.0, True, word="vérifié à la compilation"))
         elif e.metric == "carries":
             carried = carried_variables(fn, body, fw)
             declared = set(e.word.split(","))
@@ -809,6 +815,8 @@ def analyze_loop(
             "entrées). Un pas d'au moins une page par accès en est la cause typique ; des pages de 2 Mio "
             "(@data(page_kib = 2048) pour le simuler ; madvise(MADV_HUGEPAGE) en vrai) couvrent 512 fois plus."
         )
+    if prof is not None and prof.races_per_iter >= ALIASING_HINT:
+        report.hints.append(_race_hint(prof, instrs))
     if prof is not None and prof.contended_per_iter >= ALIASING_HINT:
         n = prof.threads
         cas = any(i.mnemonic in ("lock cmpxchg", "casal") for i in loop.instrs())
@@ -1001,6 +1009,18 @@ def _split_hint(prof: memory.MemoryProfile, instrs: list[IrInstr]) -> str:
         f"« {instrs[idx].source} » (ligne {instrs[idx].line}) dans {prof.split_fraction(idx):.0%} des cas. "
         "Chaque accès coupé occupe deux fois le port de load (ou de store). Aligner le tableau sur la taille "
         "des accès (align 32 sur le pointeur, @data(x.offset = multiple de 32)) les supprime."
+    )
+
+
+def _race_hint(prof: memory.MemoryProfile, instrs: list[IrInstr]) -> str:
+    idx, _ = prof.races.most_common(1)[0]
+    instr = instrs[idx]
+    return (
+        f"Course de données : {prof.races_per_iter:.2f} accès/itér. touchent des octets qu'un autre des "
+        f"{prof.threads} cœurs touche aussi, l'un des deux par un store simple — « {instr.source} » "
+        f"(ligne {instr.line}) sur une cellule commune. Le résultat dépend de l'ordre des cœurs : deux "
+        "`+=` simultanés en perdent un. Remède : atomic_add (ou cas) pour une cellule commune, une cellule "
+        "par cœur (x.stride ≥ 64), ou accumuler en registre et publier une fois par atomic_add."
     )
 
 

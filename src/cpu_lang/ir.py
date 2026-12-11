@@ -24,6 +24,9 @@ METRICS = frozenset({
     "aliasing_4k_per_iter", "line_splits_per_iter", "useful_bytes_ratio",
     "dtlb_misses_per_iter", "page_walks_per_iter", "store_forwards_per_iter", "forward_fails_per_iter",
     "sharing_per_iter", "false_sharing_per_iter", "contended_per_iter",
+    # several cores: accesses racing with another core's (one of them a plain store), atomic
+    # operations executed (lock add, ldaddal, cas...)
+    "races_per_iter", "atomics_per_iter",
     "vector_bits", "packed_ops_per_iter", "scalar_fp_per_iter",
     # the code itself (the loop and the functions it calls), laid out by GNU as
     "code_lines", "code_uops", "branch_sites", "l1i_misses_per_iter",

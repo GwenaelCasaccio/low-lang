@@ -18,6 +18,7 @@
 @data(n = 4096)
 fn count_shared(c: ptr<u64>, n: u64) {
     var i: u64 = 0
+    @expect(atomics_per_iter == 1)
     @expect(bottleneck == atomiques)
     @expect(golden_cove: cycles_per_iter >= 17)   // 18 mesurés
     @expect(gracemont: cycles_per_iter >= 17)
@@ -32,6 +33,7 @@ fn count_shared(c: ptr<u64>, n: u64) {
 fn count_batched(c: ptr<u64>, n: u64) {
     var i: u64 = 0
     var k: u64 = 0
+    @expect(atomics_per_iter <= 0.01)             // l'atomique est après la boucle
     @expect(cycles_per_iter <= 1.5)
     do {
         k += 1
@@ -106,11 +108,26 @@ fn add_twice(c: ptr<u64>) -> u64 {
 @data(n = 4096, threads = 4)
 fn shared_by_4(c: ptr<u64>, n: u64) {
     var i: u64 = 0
+    @expect(races_per_iter == 0)                  // disputée, mais atomique : pas de course
     @expect(contended_per_iter >= 0.9)
     @expect(bottleneck == atomiques)
     @expect(golden_cove: cycles_per_iter >= 150)
     do {
         atomic_add(c[0], 1)
+        i += 1
+    } while (i < n)
+}
+
+// le même compteur, avec un += simple : plus rapide (1,4 cycle mesuré, chaque cœur relit sa propre
+// valeur dans son store buffer), mais faux. Deux cœurs lisent la même valeur, ajoutent 1,
+// écrivent : un incrément est perdu. races_per_iter le voit, le conseil nomme la ligne
+@data(n = 4096, threads = 4)
+fn racy_by_4(c: ptr<u64>, n: u64) {
+    var i: u64 = 0
+    @expect(races_per_iter >= 0.9)                // shared_by_4 : races_per_iter == 0
+    @expect(atomics_per_iter == 0)
+    do {
+        c[0] += 1
         i += 1
     } while (i < n)
 }
@@ -131,6 +148,7 @@ fn same_line_4(c: ptr<u64>, n: u64) {
 @data(n = 4096, threads = 4, c.stride = 64)
 fn own_line_4(c: ptr<u64>, n: u64) {
     var i: u64 = 0
+    @expect(own_lines)                            // vérifié à la compilation : stride 64, c[0] dedans
     @expect(contended_per_iter == 0)
     @expect(golden_cove: cycles_per_iter <= 25)
     do {
@@ -147,6 +165,7 @@ fn cas_by_4(c: ptr<u64>, n: u64) {
     var ok: bool = 0
     var old: u64 = 0
     @expect(contended_per_iter >= 0.9)
+    @expect(races_per_iter == 0)                  // le load de c[0] est simple, mais aucun store simple
     do {
         do {
             old = c[0]

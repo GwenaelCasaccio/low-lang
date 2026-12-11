@@ -162,7 +162,7 @@ garde environ 47 tours en vol (512 uops dans le ROB) et 15 défauts ensemble, le
 | expression | `acc += x * [b + i*4]`, `h = (h ^ k) * 31 + (k >> 7)`, `[p + 8] += 1` ; voir « Couche haut niveau » |
 | instruction | mnémonique x86 Intel, opérandes = variables, registres, immédiats, `[base + index*k + disp]` |
 | boucle | `do { ... } while (i < n)` → `cmp` + `jcc` (non signé : `jb`) ; `while (signed i < n)` → `jl` |
-| contrat | `@expect(cycles_per_iter <= 1.5)`, `cycles_per_element`, `uops_per_iter`, `l1_misses_per_iter`, `mispredicts_per_iter`, `spills_per_iter`, `footprint_kib`, `useful_bytes_ratio`, `dtlb_misses_per_iter`, `page_walks_per_iter`, `store_forwards_per_iter`, `false_sharing_per_iter`, `bottleneck == ports` ; code : `code_lines`, `code_uops`, `branch_sites`, `l1i_misses_per_iter`, `frontend == lsd` ; ce qui est porté : `carried(acc) <= 2`, `@carries(i, acc)` |
+| contrat | `@expect(cycles_per_iter <= 1.5)`, `cycles_per_element`, `uops_per_iter`, `l1_misses_per_iter`, `mispredicts_per_iter`, `spills_per_iter`, `footprint_kib`, `useful_bytes_ratio`, `dtlb_misses_per_iter`, `page_walks_per_iter`, `store_forwards_per_iter`, `false_sharing_per_iter`, `races_per_iter`, `atomics_per_iter`, `own_lines`, `bottleneck == ports` ; code : `code_lines`, `code_uops`, `branch_sites`, `l1i_misses_per_iter`, `frontend == lsd` ; ce qui est porté : `carried(acc) <= 2`, `@carries(i, acc)` |
 | saut libre | `fin:` puis `jne fin`, `jmp fin` ; `@branch(taken = 5%)` devant un saut conditionnel ; un saut vers un label hors de la boucle la termine |
 | fonction typée | `fn sq(x: f32) -> f32 { return x * x }`, `y = sq(a[i])`, `f(a, n)` : arguments et résultat System V ; `ret` (et `vzeroupper` si des ymm servent) implicites en fin de fonction |
 | appel à la main | `call f` (fonction du même fichier), `push`/`pop`, `ret` |
@@ -984,6 +984,34 @@ autant que le vrai : 8 octets d'écart ne protègent de rien, une ligne chacun r
 d'un cœur seul. Un `cas` disputé échoue et recommence : 45 % d'échecs à 4 P-cores, 25 % à 4
 E-cores (mesuré par un programme C à part). Le simulateur, qui fait avancer les cœurs au même
 rythme, ne simule pas ces échecs. Il donne un plancher, et son conseil le dit.
+
+**Contrats à plusieurs cœurs.** Le même modèle de cohérence donne trois contrats :
+
+- `races_per_iter` : les accès de la boucle qui touchent des octets qu'un autre cœur touche
+  aussi, l'un des deux par un store simple. Deux atomiques ne font pas de course, ni des loads
+  seuls, ni un load simple de la cellule qu'un `cas` écrit. `@expect(races_per_iter == 0)` en
+  fait un contrat, et le conseil nomme l'instruction et sa ligne. Dans `racy_by_4`,
+  `c[0] += 1` à 4 cœurs fait 1 course par tour (2 sur aarch64 : `ldr` et `str`). La même
+  boucle avec `atomic_add` (`shared_by_4`) n'en fait aucune. La version fautive est aussi la
+  plus rapide : 1,4 cycle mesuré contre 194, chaque cœur relit sa propre valeur dans son store
+  buffer, et des incréments se perdent.
+- `atomics_per_iter` : les opérations atomiques exécutées par tour (`lock add`, `ldaddal`,
+  `cas`...), sans `@data`. `@expect(atomics_per_iter <= 0.01)` dit que le compteur est tenu en
+  registre et publié une fois (`count_batched`).
+- `@expect(own_lines)` : chaque cœur n'écrit que des lignes à lui. C'est décidé **à la
+  compilation**, par `@data` seul : un tampon écrit a un `x.stride` multiple de 64, un
+  `x.offset` multiple de 64, et chaque élément écrit (`c[3]`, `c[0].champ`) tient dans le pas
+  d'un cœur. Un indice variable est refusé, car sa portée n'est pas connue à la compilation.
+  `false_sharing_per_iter` et `sharing_per_iter` le mesurent alors en simulation, après coup.
+  Le contrat statique ne coûte aucune simulation et vaut pour toutes les données, la métrique
+  vaut pour les données simulées.
+
+```
+erreur: @expect(own_lines) : 'c[0]' : faux partage, c.stride = 8 n'est pas un multiple de 64 :
+les cœurs t et t + 1 se partagent une ligne
+```
+
+La pile de chaque cœur est à lui : les spills et tableaux locaux ne comptent pas comme partagés.
 
 ### Constantes, globales, chaînes, tableaux locaux
 
@@ -2313,6 +2341,8 @@ src/cpu_lang/
 - [x] Contention entre cœurs : une ligne disputée par des atomiques (N × (opération +
   transfert)), `contended_per_iter`, `bench` sur N cœurs à la fois (`@data(threads = N)`)
 - [ ] Les échecs d'un `cas` disputé (45 % à 4 P-cores) : mesurés, pas simulés
+- [x] Contrats à plusieurs cœurs : `races_per_iter` (course de données : un store simple sur des
+  octets d'un autre cœur), `atomics_per_iter`, `@expect(own_lines)` vérifié à la compilation
 - [x] `std.file` : fichiers entiers, lecture ligne par ligne (entrée standard)
 - [x] Pointeurs de fonction (`fn(...) -> T`, `&f`, appels indirects, tables de fonctions)
 - [x] Structs passées et renvoyées par valeur (par adresse, copie seulement si l'appelé écrit, `ret_out`)

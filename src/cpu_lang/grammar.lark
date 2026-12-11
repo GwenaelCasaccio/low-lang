@@ -199,7 +199,9 @@ for_each: expect* "for" NAME "in" operand ".." operand ("," red_opt)* block _NL
 // cycles_per_iter <= 2 | bottleneck == ports | gracemont: cycles_per_iter <= 3 (one core only)
 // carried(acc) <= 2: the loop-carried latency through one variable
 // @carries(i, acc): the variables a loop carries from one iteration to the next (checked)
+// own_lines: with @data(threads = N), each core writes lines of its own (checked at compile time)
 expect: "@expect" "(" [NAME ":"] NAME ["(" NAME ")"] CMPOP (NUMBER | NAME) ")" _NL
+      | "@expect" "(" NAME ")" _NL -> expect_flag
       | "@carries" "(" NAME ("," NAME)* ")" _NL -> carries
 
 // goto (op) [h_add, h_mul]: an indirect jump to a label of the function, chosen by op

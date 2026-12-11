@@ -315,6 +315,8 @@ class Expect:
         if self.metric == "carries":
             return f"carries({', '.join(self.word.split(','))})"
         metric = f"{self.metric}({self.arg})" if self.arg else self.metric
+        if not self.op:  # @expect(own_lines): a property
+            return f"{core}{metric}"
         return f"{core}{metric} {self.op} {self.word or f'{self.value:g}'}"
 
 

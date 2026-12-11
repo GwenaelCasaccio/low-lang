@@ -724,6 +724,10 @@ class _ToSyntax(Transformer[Token, s.Module]):
             return s.Expect(str(metric), str(op), 0.0, meta.line, word=str(value), uarch=uarch, arg=of)
         return s.Expect(str(metric), str(op), float(value), meta.line, uarch=uarch, arg=of)
 
+    def expect_flag(self, meta: Meta, ch: list[Token]) -> s.Expect:
+        """@expect(own_lines): a property, without a comparison (op "")."""
+        return s.Expect(str(ch[0]), "", 0.0, meta.line)
+
     def carries(self, meta: Meta, ch: list[Token]) -> s.Expect:
         """@carries(i, acc): an Expect checked like the others (metric `carries`, the names in word)."""
         return s.Expect("carries", "==", 0.0, meta.line, word=",".join(str(t) for t in ch))
