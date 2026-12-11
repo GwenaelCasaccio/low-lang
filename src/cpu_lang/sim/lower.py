@@ -40,6 +40,7 @@ class Uop:
     # mnemonics separated by "|")
     late: dict[str, int] = field(default_factory=dict)
     late_after: str = ""
+    folded: bool = False  # add reg, imm folded at rename: may still execute (imm_fold_ports)
 
     def reads_late(self, producer: str) -> bool:
         """Whether the late sources apply when written by an instruction of mnemonic `producer`."""
@@ -62,6 +63,22 @@ class LoweredInstr:
     @property
     def text(self) -> str:
         return " + ".join(i.source for i in self.instrs)
+
+
+FOLDABLE = frozenset({"add", "sub", "inc", "dec"})
+
+
+def _folded(instr: IrInstr, ua: Uarch) -> bool | None:
+    """An add/sub reg, imm (inc, dec) the core folds at rename: True; one whose immediate is too
+    large to fold: False; anything else (or a core without the rule): None."""
+    if not ua.imm_fold_limit or instr.mnemonic not in FOLDABLE or not instr.operands:
+        return None
+    if not isinstance(instr.operands[0], RegOp):
+        return None
+    imm = next((o.value for o in instr.operands[1:] if isinstance(o, ImmOp)), 1 if len(instr.operands) == 1 else None)
+    if imm is None:
+        return None
+    return abs(imm) <= ua.imm_fold_limit
 
 
 def shape(instr: IrInstr) -> str:
@@ -193,7 +210,9 @@ def _lower_one(instr: IrInstr, ua: Uarch) -> LoweredInstr:
             uops[load_idx].writes = writes
             uops[load_idx].uop_srcs = list(range(load_idx))  # the value needs every piece
         else:
-            uops.append(Uop(kind, frozenset(), 0, reg_srcs, [], writes))
+            uops.append(Uop(kind, frozenset(), 0, reg_srcs, [], writes, folded=_folded(instr, ua) is True))
+            if _folded(instr, ua) is False:  # too large an immediate: executed like add reg, reg
+                uops[-1] = Uop(UopKind.EXEC, ua.imm_fold_ports, 1, reg_srcs, [], writes)
 
     if store is not None:
         data_srcs = [len(uops) - 1] if uops else []

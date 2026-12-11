@@ -85,6 +85,21 @@ GOLDEN_COVE = Uarch(
     dsb_window_ways=5,
     dsb_way_uops=6,
     dsb_switch_penalty=7,
+    # measured (uops_executed.thread, uops_issued.any): n `add reg, 1` per turn, one alone is
+    # executed, 2 of 8 and 3.8 of 16 too (about one per cycle); add reg, 2047 and beyond: never
+    # folded (127 and 1000: in part, here folded)
+    imm_fold_limit=1023,
+    imm_fold_ports=frozenset({0, 1, 5, 6, 11}),
+    # uops_dispatched.port_* (event 0xb2): some counters cover several ports
+    pmu_port_events=(
+        ("p0", 0x01B2, frozenset({0})),
+        ("p1", 0x02B2, frozenset({1})),
+        ("p2 p3 p10", 0x04B2, frozenset({2, 3, 10})),
+        ("p4 p9", 0x10B2, frozenset({4, 9})),
+        ("p5 p11", 0x20B2, frozenset({5, 11})),
+        ("p6", 0x40B2, frozenset({6})),
+        ("p7 p8", 0x80B2, frozenset({7, 8})),
+    ),
     decode_width=6,
     fetch_bytes=32,
     idq_size=144,

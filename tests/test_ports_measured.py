@@ -1,0 +1,71 @@
+"""What the per-port counters showed on Golden Cove (uops_dispatched.port_*, uops_executed.thread,
+i7-1260P), and how bench uses them."""
+
+from __future__ import annotations
+
+from cpu_lang import bench
+from cpu_lang.ir import ImmOp, IrInstr, MemOp, RegOp
+from cpu_lang.sim import lower
+from cpu_lang.sim.pipeline import simulate
+from cpu_lang.uarch import UARCHS
+
+from .conftest import compile_ok
+
+GC = UARCHS["golden_cove"]
+
+
+def _lowered(instr: IrInstr) -> lower.LoweredInstr:
+    return lower.lower_body([instr], GC, set())[0]
+
+
+def test_lea_rip_runs_on_p1() -> None:
+    """lea r, [rip + table]: uops.info's LEA_R_D32, p1 only; 8 of them take 8 cycles (measured)."""
+    li = _lowered(IrInstr("lea", (RegOp("r10"), MemOp("rip", None, symbol="table")), 1, "lea"))
+    assert [sorted(u.ports) for u in li.uops] == [[1]]
+
+
+def test_small_immediates_fold_large_ones_execute() -> None:
+    small = _lowered(IrInstr("add", (RegOp("rax"), ImmOp(1)), 1, "add")).uops[0]
+    large = _lowered(IrInstr("add", (RegOp("rax"), ImmOp(4096)), 1, "add")).uops[0]
+    assert small.folded and not small.ports
+    assert not large.folded and large.ports == GC.imm_fold_ports
+
+
+def test_one_folded_add_per_cycle_executes() -> None:
+    """Eight `add reg, 1` and the loop: measured 1.6 cycles, about 2 of the 8 executed."""
+    regs = ["rax", "rcx", "rdx", "rsi", "r8", "r9", "r10", "r11"]
+    body = lower.lower_body([IrInstr("add", (RegOp(r), ImmOp(1)), 1, "add") for r in regs], GC, set())
+    sim = simulate(body, GC, 200)
+    executed = sum(sim.port_totals.values())
+    assert 1.0 <= executed <= 2.5
+    assert 1.2 <= sim.cycles_per_iter <= 1.8
+
+
+def test_auto_times_the_whole_call_when_the_data_tie_buffers() -> None:
+    """@data(b = a, b.offset = 8): the PMU harness has buffers of its own, it would not see the
+    store-load chain (alias.cl, shift: 0.89 cycles measured that way, 7.04 with the TSC)."""
+    program = compile_ok(
+        """
+@data(n = 4096, a = uniform(0, 255), b = a, b.offset = 8)
+fn shift(a: ptr<u64>, b: ptr<u64>, n: u64) {
+    var i: u64 = 0
+    while (i < n) {
+        b[i] = a[i] + 1
+        i += 1
+    }
+}
+
+@data(n = 4096)
+fn plain(a: ptr<f32>, n: u64) {
+    var i: u64 = 0
+    while (i < n) {
+        a[i] = a[i] * a[i]
+        i += 1
+    }
+}
+"""
+    )
+    shift, plain = program.function("shift"), program.function("plain")
+    assert shift is not None and plain is not None
+    assert not bench.pmu_reproduces(shift)
+    assert bench.pmu_reproduces(plain)

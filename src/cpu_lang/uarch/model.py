@@ -119,6 +119,13 @@ class Uarch:
     dsb_window_ways: int = 0
     dsb_way_uops: int = 6
     dsb_switch_penalty: int = 0  # cycles lost switching from the uop cache to the legacy decoders
+    # the PMU's per-port dispatch counters (raw config of the core's PMU) and the model's ports
+    # each one covers: bench compares them with the simulation (none: no per-port counter)
+    pmu_port_events: tuple[tuple[str, int, frozenset[int]], ...] = ()
+    # add/sub/inc/dec reg, imm folded at rename (uops.info: no port): measured, about one per cycle
+    # still executes (on these ports, 1 cycle), and none beyond `imm_fold_limit` (0: all folded)
+    imm_fold_limit: int = 0
+    imm_fold_ports: frozenset[int] = frozenset()
     decode_width: int = 4  # legacy decoders: instructions/cycle
     fetch_bytes: int = 16  # legacy decode: bytes fetched per cycle (aligned window)
     idq_size: int = 64  # uop queue between the front-end and rename

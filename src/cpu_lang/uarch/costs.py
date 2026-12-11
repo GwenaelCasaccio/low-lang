@@ -80,6 +80,8 @@ def parse_ports(spec: str) -> list[frozenset[int]]:
 
 
 def _lea_form(mem: MemOp) -> str:
+    if mem.base == "rip":  # lea r, [rip + symbol]: uops.info's LEA_R_D32, p1 only (measured: 1 per cycle)
+        return "LEA_R_D32 ("
     parts = []
     if mem.base:
         parts.append("B")

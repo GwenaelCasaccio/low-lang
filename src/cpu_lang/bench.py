@@ -239,6 +239,7 @@ class Counted:
     cycles: float
     instructions: float
     branch_misses: float
+    ports: tuple[float, ...] = ()  # per uarch.pmu_port_events: uops dispatched there per call
 
 
 @dataclass(frozen=True)
@@ -324,6 +325,15 @@ def _busy(before: dict[int, tuple[int, int]], after: dict[int, tuple[int, int]])
         if c in after and after[c][1] > before[c][1]
     ]
     return max(shares) if shares else None
+
+
+def pmu_reproduces(fn: IrFunction) -> bool:
+    """Whether the PMU harness (a kernel at two sizes, its buffers filled with its own floats)
+    measures what the @data describe: not when they give buffer contents (uniform, const, a global),
+    tie two buffers (@data(b = a)) or ask for threads. `--method auto` then times the whole call."""
+    if any(name in fn.params for name in fn.contents):
+        return False
+    return not any(k in ("threads", "smt") or k.endswith(".stride") for k in fn.data)
 
 
 def pmu_available() -> bool:
@@ -560,8 +570,11 @@ def measure_whole(
             cmd = [taskset, "-c", ",".join(map(str, team)), *cmd]
         env = dict(os.environ)
         env.pop("CPULANG_PMU", None)
+        env.pop("CPULANG_PMU_RAW", None)
         if fn.target == "x86_64" and not TARGETS[fn.target].emulator and threads == 1 and pmu_available():
             env["CPULANG_PMU"] = str(pmu)  # the harness counts around the calls (cycles, instructions, misses)
+            events = [hex(cfg) for _, cfg, _ in ua.pmu_port_events]  # per port: groups of 4 counters
+            env["CPULANG_PMU_RAW"] = ";".join(",".join(events[k : k + 4]) for k in range(0, len(events), 4))
         before = _cpu_times(others_on_core)
         res = subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=1800, env=env)
         busy = _busy(before, _cpu_times(others_on_core))
@@ -570,7 +583,10 @@ def measure_whole(
     fields = [float(x) for x in res.stdout.split()]
     cycles, ghz, ticks, _, empty, rejected = fields[:6]
     counts_of_call = fields[6:9]
-    counted = Counted(*counts_of_call) if len(counts_of_call) == 3 and counts_of_call[0] >= 0 else None
+    ports = tuple(fields[9:]) if len(fields) - 9 == len(ua.pmu_port_events) and min(fields[9:], default=0) >= 0 else ()
+    counted = None
+    if len(counts_of_call) == 3 and counts_of_call[0] >= 0:
+        counted = Counted(counts_of_call[0], counts_of_call[1], counts_of_call[2], ports)
     if rejected >= 10 * trials:
         raise BenchError(
             f"{fn.name}: l'horloge du cœur a changé pendant presque tous les essais ({rejected:.0f} refaits) : "

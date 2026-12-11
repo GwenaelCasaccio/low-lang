@@ -31,9 +31,11 @@ def test_small_loop_without_branch_is_replayed_by_the_lsd() -> None:
     assert lsd.source is Source.LSD
     mite = _report(LONG, Source.MITE)
     assert mite.source is Source.MITE
-    # decoders: 4 long instructions per window -> 4 cycles; LSD: 14 uops at 6/cycle, 13 ALU uops on 5 ports
+    # decoders: 4 long instructions per window -> 4 cycles; LSD: 14 uops at 6/cycle, 13 ALU uops on 5 ports,
+    # and the add rax, 1 folded at rename still executed (one per cycle): measured 2.86-2.92 cycles,
+    # 14.06 uops executed (i7-1260P, P-core)
     assert mite.cycles_per_iter == pytest.approx(4.0, abs=0.2)
-    assert lsd.cycles_per_iter == pytest.approx(13 / 5, abs=0.2)
+    assert lsd.cycles_per_iter == pytest.approx(2.9, abs=0.15)
 
 
 def test_loops_the_lsd_cannot_replay(examples: Path) -> None:

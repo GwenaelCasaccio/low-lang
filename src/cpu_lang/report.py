@@ -570,6 +570,8 @@ def _print_counted(console: Console, results: list[WholeResult]) -> None:
             Text(f"{miss:.3f}", style="yellow" if wrong else "cyan"),
         )
     console.print(t)
+    for r in counted:
+        _print_ports(console, r)
     console.print(
         Text(
             "Compteurs : perf_event_open (espace utilisateur) autour de chaque appel, hors de la fenêtre du TSC, "
@@ -580,6 +582,29 @@ def _print_counted(console: Console, results: list[WholeResult]) -> None:
             style="dim italic",
         )
     )
+
+
+def _print_ports(console: Console, r: WholeResult) -> None:
+    """Uops dispatched per port (group of ports), simulated against the PMU's per-port counters."""
+    c, ua = r.counted, r.report.uarch
+    if c is None or not c.ports:
+        return
+    t = Table(
+        box=box.SIMPLE_HEAD,
+        padding=(0, 1),
+        title=f"{r.function} : uops par port (par itération)",
+        title_style="bold",
+    )
+    for col, just in [("ports", "left"), ("simulé", "right"), ("mesuré", "right"), ("écart", "right")]:
+        t.add_column(col, justify=just)  # type: ignore[arg-type]
+    totals = r.report.sim.port_totals
+    for (label, _, ports), measured in zip(ua.pmu_port_events, c.ports, strict=True):
+        sim = sum(totals.get(p, 0.0) for p in ports)
+        got = measured / r.iterations
+        gap = got - sim
+        far = abs(gap) > max(0.1, 0.15 * max(sim, got))
+        t.add_row(label, f"{sim:.2f}", Text(f"{got:.2f}", style="yellow" if far else "cyan"), f"{gap:+.2f}")
+    console.print(t)
 
 
 def bench_findings(r: BenchResult) -> list[str]:

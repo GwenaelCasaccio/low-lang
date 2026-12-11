@@ -210,6 +210,7 @@ def simulate(
 
         # --- rename -----------------------------------------------------------
         slots = ua.issue_width
+        fold_executed = False  # the first folded add of the cycle still executes (measured)
         while idq and slots > 0:
             pos = idq[0]
             it, idx = stream[pos]
@@ -245,13 +246,16 @@ def simulate(
                         elif not src[2]:
                             latency += ua.forward_fail_penalty  # partial: waits for the store to commit
                 ports = uop.ports
+                if uop.folded and not fold_executed:  # one folded add per cycle executes, 1 cycle
+                    fold_executed = True
+                    ports, latency = ua.imm_fold_ports, 0  # its port only: the value comes at rename
                 if k == branch_at[idx] and fe.taken[pos] and ports & ua.taken_branch_ports:
                     ports = ports & ua.taken_branch_ports
                 serial = uop.serial if not uop.serial or serial_cost is None else serial_cost(it, idx, uop.serial)
                 state = _UopState(uop, inst, deps, latency, ports=ports,
                                   advances=advances if any(advances) else [], serial=serial)  # fmt: skip
                 inst.uops.append(state)
-                if uop.ports:
+                if ports:
                     scheduler.append(state)
                 elif deps:
                     eliminated.append(state)

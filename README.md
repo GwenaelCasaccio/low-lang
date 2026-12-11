@@ -2671,6 +2671,41 @@ cpu-lang bench examples/regvm.cl -f run --uarch all   # un P-core et un E-core
   `run_switch` après son `Halt`, en répétant le bras `Halt` : 11,6 instructions par
   itération au lieu des 13,3 comptées par le cœur, 3,27 cycles simulés au lieu de 4,73.
   Les simulations des exemples (`cpu-lang sim`, fenêtre de 200) ne changent pas.
+- **les uops par port** (Golden Cove) : la même passe lit aussi `uops_dispatched.port_*`
+  (sept compteurs, en groupes de quatre ; `pmu_port_events` dans le modèle du cœur). Un
+  troisième tableau les compare aux ports où la simulation a envoyé ses uops. Gracemont n'a
+  pas ces compteurs.
+- **`--method auto` garde la fonction entière** quand le harnais à deux tailles ne reproduirait
+  pas les `@data` : contenus des tampons (`uniform`, `const`), deux tampons liés
+  (`b = a, b.offset = 8`), threads. `alias.cl`, `shift` mesurait ainsi 0,89 cycle (des
+  tampons distincts, sans la chaîne store → load), contre 7,04 au TSC, simulé 7.
+
+**Ce que les ports ont appris** (microbenchmarks, `uops_executed.thread` contre
+`uops_issued.any`) :
+
+| boucle (P-core)                    | cycles | uops émises | exécutées |
+|------------------------------------|-------:|------------:|----------:|
+| 1 `add rax, 1`                     |   1,02 |        2,03 |      2,02 |
+| 8 `add rax, 1` (chaîne)            |   1,62 |        9,03 |      3,07 |
+| 16 `add rax, 1`                    |   3,03 |       17,04 |      4,77 |
+| 8 `add rax, 127`                   |   2,70 |        9,13 |      4,82 |
+| 8 `add rax, 2047` (et au-delà)     |   8,04 |        9,06 |      9,04 |
+| 8 `lea r10, [rip + tab]`           |   8,06 |        9,06 |      9,05 |
+
+- **`lea r, [rip + symbole]` ne passe que par p1** : 8 par tour prennent 8 cycles. C'est la
+  forme `LEA_R_D32` d'uops.info, que la recherche ne trouvait pas (elle cherchait
+  `LEA_D32`, p0156). Il sert à chaque `match` en table de sauts.
+- **l'`add` immédiat est replié au renommage, mais pas toujours** : environ un par cycle
+  s'exécute encore sur un port ALU, et un immédiat de 2047 ou plus n'est jamais replié
+  (entre 127 et 1000, en partie). Le modèle exécute le premier `add`/`sub`/`inc`/`dec`
+  immédiat de chaque cycle de renommage, sans latence : dans une chaîne store → load,
+  `add rcx, 1` coûte 0 cycle (6,02 cycles par tour), `add rcx, rbx` un (7,10). Au-delà de
+  1023, il est exécuté avec sa latence.
+- **`run_switch`** : les uops exécutées se recoupent (9,3 simulées, 9,1 mesurées par
+  itération ; p1 1,09 contre 1,65 au lieu de 0,44). Mais le simulateur charge p5/p11 (2,14
+  contre 0,85) là où le cœur charge p0, p1 et p6 : même total sur les ports ALU, autre choix
+  de port (le cœur le fixe à l'allocation, le modèle prend le moins chargé à l'exécution).
+  Le temps n'en dépend pas ici.
 
 **`run_switch` aux compteurs** (`vm.cl`, Golden Cove : 6,7 cycles par itération mesurés,
 4,7 simulés). Les compteurs lus autour des seuls appels (pas la calibration du harnais, qui

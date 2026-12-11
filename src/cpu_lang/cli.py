@@ -385,7 +385,7 @@ def bench(  # noqa: PLR0917 - typer maps parameters to CLI options
             try:
                 with console.status(f"mesure de {fn.name} sur un cœur {core.name}..."):
                     kernel = None
-                    if pmu:
+                    if pmu and (method == "pmu" or bench_mod.pmu_reproduces(fn)):
                         try:
                             kernel = bench_mod.measure(
                                 program, fn, core, sizes=(lo, hi), reps=reps or 200, trials=trials or 30, cpu=cpu
