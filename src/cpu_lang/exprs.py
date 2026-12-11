@@ -1522,6 +1522,8 @@ def _no_spill(f: s.Function) -> str | None:
 
 # --- expressions -----------------------------------------------------------------------
 
+_NO_REX = frozenset({"rax", "rbx", "rcx", "rdx", "rsi", "rdi", "rbp", "rsp"})  # encodable with ah..dh
+
 INT_OPS = {"+": "add", "-": "sub", "*": "imul", "&": "and", "|": "or", "^": "xor", "<<": "shl"}
 VEC_OPS = {"+": "vadd", "-": "vsub", "*": "vmul", "/": "vdiv", "max": "vmax", "min": "vmin"}
 SETCC = {"<": "setb", "<=": "setbe", ">": "seta", ">=": "setae", "==": "sete", "!=": "setne"}
@@ -2398,6 +2400,8 @@ class Lowerer:
         if e.op == "*" and self.checks(e.op) and not self.type.signed:
             self.checked_unsigned_mul(lhs, rhs, t)
             return
+        if self.bitfield(e, t):
+            return
         self.gen_int(lhs, t)
         if e.op in ("<<", ">>") and isinstance(rhs, s.Imm):
             mnemonic = "shl" if e.op == "<<" else ("sar" if self.type.signed else "shr")
@@ -2416,6 +2420,54 @@ class Lowerer:
             return
         self.int_apply(e.op, t, rhs)
         self.trap_on_overflow(e.op)
+
+    def bitfield(self, e: s.BinOp, t: RegOp) -> bool:
+        """`x & m` and `(x >> k) & m`, m = 2^n - 1, x in a register: the field without copying x.
+        A byte, a word, a dword: movzx / mov r32 (one instruction instead of mov + and). Shifted:
+        bits 8 to 15 of rax..rdx into eax..edi, `movzx ecx, ah` (LuaJIT's decoding); otherwise
+        rorx (BMI2: rotates into another register, no flags) then movzx / and: two instead of
+        mov, shr, and."""
+        rhs = e.rhs
+        if e.op != "&" or not isinstance(rhs, s.Imm) or self.type.signed or self.type.cls is not RegClass.GPR:
+            return False
+        m = rhs.value
+        n = m.bit_length()
+        if m <= 0 or m != (1 << n) - 1 or n > 32:
+            return False
+        src, k = e.lhs, 0
+        shift = src
+        if isinstance(shift, s.BinOp) and shift.op == ">>" and isinstance(shift.rhs, s.Imm):
+            src, k = shift.lhs, shift.rhs.value
+            if not 0 < k < 64 or k + n > 64:
+                return False
+        if not isinstance(src, s.Name) or src.ident in self.fn.arrays:
+            return False
+        kind = self.fn.var_type(src.ident, self.line)
+        reg = self.operand(src)
+        if kind is None or kind.signed or kind.cls is not RegClass.GPR or not isinstance(reg, RegOp):
+            return False
+        width = {8: 8, 16: 16, 32: 32}.get(n)
+        if k == 0 and width is None:
+            return False  # mov + and: the general form
+        sc, tc = reg.info.canonical, t.info.canonical
+        t32 = RegOp(sized(tc, RegClass.GPR, 32))
+        if k == 0:
+            assert width is not None
+            self.emit("mov" if width == 32 else "movzx", t32, RegOp(sized(sc, RegClass.GPR, width)))
+            return True
+        high = {"rax": "ah", "rbx": "bh", "rcx": "ch", "rdx": "dh"}
+        if k == 8 and n == 8 and sc in high and tc in _NO_REX:  # ah cannot be encoded with a REX prefix
+            self.emit("movzx", t32, RegOp(high[sc]))
+            return True
+        t64 = RegOp(sized(tc, RegClass.GPR, 64))
+        self.emit("rorx", t64, RegOp(sized(sc, RegClass.GPR, 64)), ImmOp(k))
+        if width == 32:
+            self.emit("mov", t32, t32)
+        elif width is not None:
+            self.emit("movzx", t32, RegOp(sized(tc, RegClass.GPR, width)))
+        else:
+            self.emit("and", t64, ImmOp(m))
+        return True
 
     def int_apply(self, op: str, t: RegOp, rhs: s.Expr) -> None:
         """t = t op rhs (rhs as an operand, or computed aside)."""
@@ -3728,6 +3780,17 @@ MAX_TABLE = 4096  # entries of a jump table at most
 MIN_TABLE = 4  # fewer values: compares
 
 
+def masked_entries(value: s.Expr) -> int | None:
+    """`match (x & m)` / `goto (x & m)`, m = 2^n - 1: the value is below 2^n by construction, so a
+    table of 2^n entries (the missing ones go to the default) needs no bound check (no cmp + ja,
+    LuaJIT's dispatch). None for any other value."""
+    if isinstance(value, s.BinOp) and value.op == "&" and isinstance(value.rhs, s.Imm):
+        m = value.rhs.value
+        if m > 0 and m & (m + 1) == 0 and m < MAX_TABLE:
+            return m + 1
+    return None
+
+
 def lower_match_dispatch(
     fn: _Fn,
     stmt: s.Match,
@@ -3801,14 +3864,21 @@ def lower_match_dispatch(
         lo, hi = (values[0], values[-1]) if values else (0, -1)
         span = hi - lo + 1
         if what == "goto" or (len(values) >= MIN_TABLE and span <= 2 * len(values) and span <= MAX_TABLE):
+            entries = masked_entries(stmt.value)
+            bounded = entries is not None and lo >= 0 and hi < entries
+            if bounded:  # x & (2^n - 1): every value has its entry, no bound to check
+                assert entries is not None
+                lo, hi, span = 0, entries - 1, entries
+                note += " ; valeur masquée : sans borne"
             low.origin = f"{what} ({stmt.value})  [table de sauts : {span} entrées, 1 saut indirect{note}]"
             idx = v
             if lo:
                 idx = temp()
                 low.emit("mov", idx, v)
                 low.emit("sub" if lo > 0 else "add", idx, ImmOp(abs(lo)))
-            low.emit("cmp", idx, ImmOp(span - 1))
-            jump("ja", default, f"ja <match: hors table, {default.rsplit('_', 1)[-1]}>")
+            if not bounded:
+                low.emit("cmp", idx, ImmOp(span - 1))
+                jump("ja", default, f"ja <match: hors table, {default.rsplit('_', 1)[-1]}>")
             base, offset = temp(), temp()
             low.emit("lea", base, MemOp("rip", None, 1, 0, None, table_label))
             low.emit("movsxd", offset, MemOp(base.name, idx.name, 4, 0, "dword"))

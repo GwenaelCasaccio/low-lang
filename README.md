@@ -336,7 +336,9 @@ fn dot(a: ptr, b: ptr, n: u64) {        // a → rdi, b → rsi, n → rdx (ABI 
   table relative (`lea, movsxd, add`, 32 bits par entrée, comme gcc en code indépendant de la
   position) en font cinq ; LuaJIT n'a ni l'une ni l'autre. Sur aarch64, `adrp` et `add`
   recalculent l'adresse de la table. `examples/regvm.cl` décode l'opcode avant le `goto`
-  (`op = w & 255`), ce qui donne 6 sur x86 et 7 sur aarch64.
+  (`op = w & 255`), ce qui donne 6 sur x86 et 7 sur aarch64. `goto (ins & 255) H` masque
+  l'opcode dans le `goto` lui-même : une table de 256 entrées, plus de borne, 5 sur x86
+  (`movzx, lea, movsxd, add, jmp`) et 6 sur aarch64 (`examples/luavm.cl`).
 - **Un sous-ensemble de Lua** (`examples/lua/`, `examples/luavm.cl`) :
   - **ce qu'il couvre :** des nombres (doubles), nil, true, false, des tables utilisées comme
     tableaux, des variables locales, des fonctions déclarées au premier niveau (récursion
@@ -353,32 +355,28 @@ fn dot(a: ptr, b: ptr, n: u64) {        // a → rdi, b → rsi, n → rdx (ABI 
     - `realloc` est le seul appel, quand une table grandit.
 
   `@hot` garde le dispatch, les opérandes et le cadre en registre ; le contrat
-  `in_register` le vérifie sur les deux cibles. `dispatch_instrs` vaut 6 sur x86 (7 sur
-  aarch64). Sur l'i7-1260P, `cpu-lang bench` mesure 5,95 cycles par bytecode sur le P-core et
-  6,12 sur l'E-core (`fib`), pour 6,93 et 7,31 simulés. Les trois programmes de
-  `examples/lua/` donnent :
-
-  | programme | P-core | E-core |
-  |---|---|---|
-  | `fib.lua` (fib(32), 39 millions de bytecodes) | 0,069 s | 0,095 s |
-  | `loop.lua` (10⁸ tours sur des doubles) | 0,93 s | 1,19 s |
-  | `sieve.lua` (20 cribles de 10⁶) | 0,69 s | 0,90 s |
+  `in_register` le vérifie sur les deux cibles. Le dispatch est `goto (ins & 255) H` :
+  `dispatch_instrs` vaut 5 sur x86 (6 sur aarch64). Sur le P-core de l'i7-1260P,
+  `cpu-lang bench` mesure 5,34 cycles par bytecode (`fib`), pour 6,52 simulés. Les trois
+  programmes de `examples/lua/` : `fib.lua` (fib(32), 39 millions de bytecodes), `loop.lua`
+  (10⁸ tours sur des doubles), `sieve.lua` (20 cribles de 10⁶).
 
   `python examples/lua/bench.py` refait ces mesures, et les compare à `luajit -joff` quand
   `luajit` est dans le PATH (ou `$LUAJIT`). Contre LuaJIT 2.1 (branche stable `v2.1`, commit
-  b82d612, compilé depuis les sources), le meilleur de 7 passes, sorties identiques :
+  b82d612, compilé depuis les sources), le meilleur de 7 passes, sorties identiques. Avant
+  et après le travail sur le décodage et le dispatch (plus bas) :
 
   | programme | P-core : luavm / luajit -joff | E-core : luavm / luajit -joff |
   |---|---|---|
-  | `fib.lua` | 0,053 s / 0,074 s (0,72×) | 0,075 s / 0,099 s (0,75×) |
-  | `loop.lua` | 0,685 s / 0,585 s (1,17×) | 0,940 s / 0,887 s (1,06×) |
-  | `sieve.lua` | 0,514 s / 0,513 s (1,00×) | 0,721 s / 1,342 s (0,54×) |
+  | `fib.lua` | 0,049 s / 0,074 s (0,66×) ; avant 0,72× | 0,068 s / 0,099 s (0,69×) |
+  | `loop.lua` | 0,568 s / 0,583 s (0,98×) ; avant 1,17× | 0,906 s / 0,887 s (1,02×) |
+  | `sieve.lua` | 0,425 s / 0,508 s (0,84×) ; avant 1,00× | 0,626 s / 1,368 s (0,46×) |
 
   Ce que les rapports veulent dire :
   - **`loop`, le seul face-à-face exact.** Les deux exécutent la même séquence, 6 dispatches
     par tour (`MULVV`, `ADDVV`, `ADDVN`, `KSET`/`KSHORT`, `ISGE`, `FORL` ; `ISGE` consomme
-    lui-même sa cible, le `JMP` de LuaJIT). luavm est 17 % plus lent sur le P-core : 5,3
-    cycles par dispatch contre 4,5.
+    lui-même sa cible, le `JMP` de LuaJIT). luavm était 17 % plus lent sur le P-core (5,3
+    cycles par dispatch contre 4,5) ; il est maintenant à égalité (4,4).
   - **`fib` gagne par le bytecode, pas par les gestionnaires.** Un appel coûte 8 dispatches
     à luavm (appel statique) et 11 à LuaJIT (`UGET` deux fois pour relire `fib`, puis
     l'en-tête `FUNCF` de la fonction appelée). Par dispatch, les deux vont à la même
@@ -386,7 +384,7 @@ fn dot(a: ptr, b: ptr, n: u64) {        // a → rdi, b → rsi, n → rdx (ABI 
   - **`sieve` sur l'E-core** : LuaJIT y est 2,6 fois plus lent que sur son P-core, luavm 1,4
     fois. L'écart n'est pas expliqué ici (la croissance des tables, le ramasse-miettes ?).
 
-  D'où viennent les cycles de `loop` : `MULVV` fait 25 instructions dans luavm.
+  D'où venaient les cycles de `loop` : `MULVV` faisait 25 instructions dans luavm.
   - **9 pour décoder** A, B et C : `mov`, `shr`, `and` pour chacun, là où LuaJIT prend un
     `movzx` par opérande ;
   - **9 pour le dispatch** : `and` de l'opcode, la borne `cmp`/`ja`, la table relative
@@ -394,7 +392,12 @@ fn dot(a: ptr, b: ptr, n: u64) {        // a → rdi, b → rsi, n → rdx (ABI 
     de la table gardée dans un registre ;
   - **7 pour le travail** : deux tests d'étiquette, `vmovsd`, `vmulsd`, `vmovsd`.
 
-  Les deux premiers postes sont du code produit par le compilateur, pas des choix de la VM.
+  Les deux premiers postes venaient du compilateur. Les champs de bits (`movzx ecx, ah`,
+  `rorx` + `movzx` ; `ubfx` sur aarch64) et le `goto` sur une valeur masquée les ramènent à
+  6 et 5 : `MULVV` fait 19 instructions sur x86 (31 → 21 sur aarch64, où `tags` gagne le
+  registre libéré par `op`). Simulé, le bytecode passe de 6,18 à 4,74 cycles sur Golden Cove
+  et de 6,60 à 4,92 sur Gracemont. Il reste `mov` + `shr` pour B (`ins >> 24`) et la table
+  relative.
 
   La VM a trouvé trois défauts, corrigés :
   - **l'allocateur, sans plages de vie** (une fonction à étiquettes ou `goto`), traitait un
@@ -884,6 +887,9 @@ annoncé dans l'assembleur :
   movsxd rdx, dword [rcx + op*4] ; add rcx, rdx ; jmp rcx`
   (`# 5: match (op)  [table de sauts : 6 entrées, 1 saut indirect]`). Les trous de la table vont
   au `else`, des valeurs négatives ou décalées sont ramenées à 0 (`add idx, 2`) ;
+- **valeur masquée** (`match (x & 7)`, `goto (ins & 255) H`, un masque 2^n − 1) : la valeur
+  est sous 2^n par construction, la table a donc 2^n entrées (les absentes vont au `else`) et
+  ni `cmp` ni `ja` (`[… ; valeur masquée : sans borne]`), le dispatch de LuaJIT ;
 - **valeurs dispersées** : `cmp op, 10 ; je …` pour chacune, puis `jmp else`
   (`[2 comparaison(s) : valeurs dispersées]`).
 
@@ -914,6 +920,11 @@ pour `u8`, `u16`, `u32`, `bool` ; signe pour `i8`, `i16`, `i32`. Chaque extensio
 - **écrire un élément flottant** : `a[i] = f32(i) * x` est calculé au type de l'élément et
   écrit un seul élément (`vmovss [a + i*4]`) ; `d[i] = 0.5` lit la constante en f64. Seul un
   vecteur (`a[i] = v`, `v: f32x8`) écrit 8 éléments.
+- **champs de bits** : `x & m` et `(x >> k) & m`, m = 2^n − 1, sans copier `x` : un octet,
+  un mot, 32 bits sont un `movzx`/`mov r32` ; les bits 8 à 15 de rax..rdx, un
+  `movzx ecx, ah` (le décodage de LuaJIT) ; un champ décalé, `rorx` (BMI2 : rotation vers un
+  autre registre, sans drapeaux) puis `movzx`/`and`. Deux instructions au lieu de
+  `mov, shr, and`. Sur aarch64, un seul `ubfx x9, x19, #k, #n` au lieu de `lsr, movz, and`.
 - **booléens** : `ok = x < y` donne `xor eax, eax ; cmp ; setb al` (la mise à zéro avant le
   `cmp` évite un `movzx`) ; `if (ok)`, `&`, `|`, `^` entre booléens.
 - **division entière** : `div` lit rdx:rax et écrit rax (quotient) et rdx (reste). L'allocateur
@@ -2695,13 +2706,15 @@ src/cpu_lang/
 - [ ] Un saut pris de plus par tour (sauter par-dessus un bloc) : coûteux au simulateur, pas
   mesuré sur la machine
 - [x] `@expect(dispatch_instrs <= N)` : le chemin d'un gestionnaire au suivant, lu dans le code
-- [ ] Dispatch : supprimer la borne quand l'opcode tient dans la table (`u8` et 256 entrées),
-  garder l'adresse de la table dans un registre (aarch64 : `adrp` + `add` à chaque saut)
+- [x] Dispatch : supprimer la borne quand l'opcode tient dans la table (`goto (ins & 255)` :
+  256 entrées, ni `cmp` ni `ja`)
+- [ ] Dispatch : garder l'adresse de la table dans un registre (aarch64 : `adrp` + `add` à
+  chaque saut), une table absolue (`jmp [base + op*8]`)
 - [x] Un sous-ensemble de Lua (`examples/lua/`), sa VM threadée (`examples/luavm.cl`) et le
   script de comparaison (`examples/lua/bench.py`)
 - [x] La comparaison avec `luajit -joff` : `fib` 0,72×, `loop` 1,17×, `sieve` 1,00× (P-core)
-- [ ] Extraire un octet en une instruction (`(x >> 8) & 255` : `movzx`, ou `bextr`), et
-  `op & 255` en `movzx` : 9 instructions de décodage par gestionnaire aujourd'hui
+- [x] Extraire un champ de bits sans copie (`movzx`, `movzx r32, ah`, `rorx` ; `ubfx` sur
+  aarch64) : `loop` passe de 1,17× à 0,98× contre `luajit -joff`
 
 ## Licence
 

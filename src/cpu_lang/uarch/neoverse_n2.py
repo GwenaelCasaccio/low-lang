@@ -115,6 +115,7 @@ NEOVERSE_N2 = Uarch(
                 "csel",
                 "uxtb",
                 "uxth",
+                "ubfx",  # a bit field: (x >> k) & (2^n - 1)
                 "sxtb",
                 "sxth",
                 "sxtw",

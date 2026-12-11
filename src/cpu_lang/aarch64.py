@@ -140,6 +140,23 @@ class _Val:
     temp: bool  # a temporary to give back once used
 
 
+def _bitfield(op: str, lhs: s.Expr, rhs: s.Expr, t: Type) -> tuple[s.Expr, int, int] | None:
+    """`x & m` or `(x >> k) & m`, m = 2^n - 1, unsigned 64 bits: (x, k, n) for one ubfx (instead
+    of lsr, movz, and)."""
+    if op != "&" or not isinstance(rhs, s.Imm) or t.signed or t.width != 64 or t.cls is not RegClass.GPR:
+        return None
+    m = rhs.value
+    n = m.bit_length()
+    if m <= 0 or m != (1 << n) - 1 or n >= 64:
+        return None
+    if isinstance(lhs, s.BinOp) and lhs.op == ">>" and isinstance(lhs.rhs, s.Imm):
+        k = lhs.rhs.value
+        if not 0 < k < 64 or k + n > 64:
+            return None
+        return lhs.lhs, k, n
+    return lhs, 0, n
+
+
 @dataclass
 class _Fn:
     f: s.Function
@@ -636,6 +653,13 @@ class _Fn:
         checked = self.checking(op, t)
         if checked:
             view = _w if t.width == 32 else (lambda r: r)  # the flags of the type's width
+        if (field := _bitfield(op, lhs, rhs, t)) is not None:  # (x >> k) & (2^n - 1): ubfx
+            src, k, n = field
+            a = self.value(src, t)
+            self.release(a)
+            out = dest or self.temp()
+            self.emit("ubfx", RegOp(out), RegOp(a.reg), ImmOp(k), ImmOp(n))
+            return _Val(out, dest is None)
         if _small(op, rhs) and isinstance(rhs, s.Imm):  # add x9, x19, #1 / lsl x9, x19, #3
             a = self.value(lhs, t)
             self.release(a)
@@ -1422,6 +1446,11 @@ class _Fn:
             self.release(v)
             self.emit("b", LabelOp(default))
             return
+        entries = exprs.masked_entries(value)
+        bounded = entries is not None and lo >= 0 and hi < entries
+        if bounded:  # x & (2^n - 1): every value has its entry, no bound to check
+            assert entries is not None
+            lo, span = 0, entries
         idx = v
         if lo != 0:
             self.release(v)
@@ -1431,12 +1460,15 @@ class _Fn:
             else:
                 self.constant(-lo, SCRATCH)
                 self.emit("add", RegOp(idx.reg), RegOp(v.reg), RegOp(SCRATCH))
-        if span - 1 < 4096:
+        if bounded:
+            pass
+        elif span - 1 < 4096:
             self.emit("cmp", RegOp(idx.reg), ImmOp(span - 1))
+            self.emit("b.hi", LabelOp(default))  # unsigned: below lo is above the table too
         else:
             self.constant(span - 1, SCRATCH)
             self.emit("cmp", RegOp(idx.reg), RegOp(SCRATCH))
-        self.emit("b.hi", LabelOp(default))  # unsigned: below lo is above the table too
+            self.emit("b.hi", LabelOp(default))
         if table is None:
             targets = tuple(cases.get(lo + k, default) for k in range(span))
             table = JumpTable(self.label("table"), targets, idx.reg)

@@ -115,8 +115,8 @@ const FIB15_K: [u64; 3] = [
 // le programme rend (0, nombre de valeurs affichées), ou (erreur | pc << 8, ...) ; `room` : les
 // cases de `slots` qu'un cadre peut prendre (SLOTS moins le plus grand cadre)
 @data(code = FIB_CODE, k = FIB15_K, entry = FIB_F, slots = FIB_SLOTS, room = 4000)
-@hot(pc, ins, op, a, bb, c, b, fb, code, x)   // le dispatch, les opérandes, le cadre (10 : aarch64 en a autant)
-@expect(in_register(pc, ins, op, a, bb, c, b, fb, code, x))
+@hot(pc, ins, a, bb, c, b, fb, code, x)   // le dispatch, les opérandes, le cadre
+@expect(in_register(pc, ins, a, bb, c, b, fb, code, x))
 fn run(code: ptr<u32>, k: ptr<u64>, entry: ptr<u32>, slots: ptr<u64>, room: u64) -> (u64, u64) {
     var b: ptr<u64> = slots
     var fb: ptr<f64> = ptr<f64>(slots)
@@ -137,12 +137,11 @@ fn run(code: ptr<u32>, k: ptr<u64>, entry: ptr<u32>, slots: ptr<u64>, room: u64)
     b[0] = 0                                     // le lien du programme : pc de retour 0
     var pc: u64 = u64(entry[0])
     var ins: u64 = u64(code[pc])
-    var op: u64 = ins & 255
     labels H = [h_ret0, h_ret1, h_mov, h_kset, h_addvv, h_subvv, h_mulvv, h_divvv, h_addvn, h_subvn, h_mulvn, h_divvn, h_subnv, h_divnv, h_unm, h_islt, h_isge, h_isle, h_isgt, h_iseq, h_isne, h_ist, h_isf, h_jmp, h_fori, h_forl, h_tnew, h_tgetv, h_tsetv, h_len, h_call, h_print, h_not]
-    // l'opcode décodé (op = ins & 255) : la borne de la table, la table, le saut ; LuaJIT : 3 ou 4
-    @expect(dispatch_instrs <= 7)   // 6 sur x86, 7 sur aarch64 (adrp + add)
+    // goto (ins & 255) : l'opcode masqué, une table de 256 entrées, donc sans borne ; LuaJIT : 3 ou 4
+    @expect(dispatch_instrs <= 6)   // 5 sur x86, 6 sur aarch64 (adrp + add)
     while (1 == 1) {
-        goto (op) H
+        goto (ins & 255) H
     h_ret0:
         x = NIL
         a = b[0]                                 // le pc de retour
@@ -156,8 +155,7 @@ fn run(code: ptr<u32>, k: ptr<u64>, entry: ptr<u32>, slots: ptr<u64>, room: u64)
         fb = ptr<f64>(x)
         pc = a
         ins = u64(code[pc])
-        op = ins & 255
-        goto (op) H
+        goto (ins & 255) H
     h_ret1:
         a = ins >> 8 & 255
         x = b[a]
@@ -172,24 +170,21 @@ fn run(code: ptr<u32>, k: ptr<u64>, entry: ptr<u32>, slots: ptr<u64>, room: u64)
         fb = ptr<f64>(x)
         pc = a
         ins = u64(code[pc])
-        op = ins & 255
-        goto (op) H
+        goto (ins & 255) H
     h_mov:
         a = ins >> 8 & 255
         c = ins >> 16
         b[a] = b[c]
         pc += 1
         ins = u64(code[pc])
-        op = ins & 255
-        goto (op) H
+        goto (ins & 255) H
     h_kset:
         a = ins >> 8 & 255
         c = ins >> 16
         b[a] = k[c]
         pc += 1
         ins = u64(code[pc])
-        op = ins & 255
-        goto (op) H
+        goto (ins & 255) H
     h_addvv:
         a = ins >> 8 & 255
         c = ins >> 16 & 255
@@ -205,8 +200,7 @@ fn run(code: ptr<u32>, k: ptr<u64>, entry: ptr<u32>, slots: ptr<u64>, room: u64)
         fb[a] = fb[bb] + fb[c]
         pc += 1
         ins = u64(code[pc])
-        op = ins & 255
-        goto (op) H
+        goto (ins & 255) H
     h_subvv:
         a = ins >> 8 & 255
         c = ins >> 16 & 255
@@ -222,8 +216,7 @@ fn run(code: ptr<u32>, k: ptr<u64>, entry: ptr<u32>, slots: ptr<u64>, room: u64)
         fb[a] = fb[bb] - fb[c]
         pc += 1
         ins = u64(code[pc])
-        op = ins & 255
-        goto (op) H
+        goto (ins & 255) H
     h_mulvv:
         a = ins >> 8 & 255
         c = ins >> 16 & 255
@@ -239,8 +232,7 @@ fn run(code: ptr<u32>, k: ptr<u64>, entry: ptr<u32>, slots: ptr<u64>, room: u64)
         fb[a] = fb[bb] * fb[c]
         pc += 1
         ins = u64(code[pc])
-        op = ins & 255
-        goto (op) H
+        goto (ins & 255) H
     h_divvv:
         a = ins >> 8 & 255
         c = ins >> 16 & 255
@@ -256,8 +248,7 @@ fn run(code: ptr<u32>, k: ptr<u64>, entry: ptr<u32>, slots: ptr<u64>, room: u64)
         fb[a] = fb[bb] / fb[c]
         pc += 1
         ins = u64(code[pc])
-        op = ins & 255
-        goto (op) H
+        goto (ins & 255) H
     h_addvn:                                     // une constante d'un calcul est un nombre
         a = ins >> 8 & 255
         c = ins >> 16 & 255
@@ -269,8 +260,7 @@ fn run(code: ptr<u32>, k: ptr<u64>, entry: ptr<u32>, slots: ptr<u64>, room: u64)
         fb[a] = fb[bb] + fk[c]
         pc += 1
         ins = u64(code[pc])
-        op = ins & 255
-        goto (op) H
+        goto (ins & 255) H
     h_subvn:
         a = ins >> 8 & 255
         c = ins >> 16 & 255
@@ -282,8 +272,7 @@ fn run(code: ptr<u32>, k: ptr<u64>, entry: ptr<u32>, slots: ptr<u64>, room: u64)
         fb[a] = fb[bb] - fk[c]
         pc += 1
         ins = u64(code[pc])
-        op = ins & 255
-        goto (op) H
+        goto (ins & 255) H
     h_mulvn:
         a = ins >> 8 & 255
         c = ins >> 16 & 255
@@ -295,8 +284,7 @@ fn run(code: ptr<u32>, k: ptr<u64>, entry: ptr<u32>, slots: ptr<u64>, room: u64)
         fb[a] = fb[bb] * fk[c]
         pc += 1
         ins = u64(code[pc])
-        op = ins & 255
-        goto (op) H
+        goto (ins & 255) H
     h_divvn:
         a = ins >> 8 & 255
         c = ins >> 16 & 255
@@ -308,8 +296,7 @@ fn run(code: ptr<u32>, k: ptr<u64>, entry: ptr<u32>, slots: ptr<u64>, room: u64)
         fb[a] = fb[bb] / fk[c]
         pc += 1
         ins = u64(code[pc])
-        op = ins & 255
-        goto (op) H
+        goto (ins & 255) H
     h_subnv:
         a = ins >> 8 & 255
         c = ins >> 16 & 255
@@ -321,8 +308,7 @@ fn run(code: ptr<u32>, k: ptr<u64>, entry: ptr<u32>, slots: ptr<u64>, room: u64)
         fb[a] = fk[bb] - fb[c]
         pc += 1
         ins = u64(code[pc])
-        op = ins & 255
-        goto (op) H
+        goto (ins & 255) H
     h_divnv:
         a = ins >> 8 & 255
         c = ins >> 16 & 255
@@ -334,8 +320,7 @@ fn run(code: ptr<u32>, k: ptr<u64>, entry: ptr<u32>, slots: ptr<u64>, room: u64)
         fb[a] = fk[bb] / fb[c]
         pc += 1
         ins = u64(code[pc])
-        op = ins & 255
-        goto (op) H
+        goto (ins & 255) H
     h_unm:                                       // le bit de signe : -0 et NaN compris
         a = ins >> 8 & 255
         c = ins >> 16
@@ -347,8 +332,7 @@ fn run(code: ptr<u32>, k: ptr<u64>, entry: ptr<u32>, slots: ptr<u64>, room: u64)
         b[a] = x ^ SIGN
         pc += 1
         ins = u64(code[pc])
-        op = ins & 255
-        goto (op) H
+        goto (ins & 255) H
     h_islt:
         a = ins >> 8 & 255
         c = ins >> 16
@@ -366,8 +350,7 @@ fn run(code: ptr<u32>, k: ptr<u64>, entry: ptr<u32>, slots: ptr<u64>, room: u64)
             pc += 2
         }
         ins = u64(code[pc])
-        op = ins & 255
-        goto (op) H
+        goto (ins & 255) H
     h_isge:
         a = ins >> 8 & 255
         c = ins >> 16
@@ -385,8 +368,7 @@ fn run(code: ptr<u32>, k: ptr<u64>, entry: ptr<u32>, slots: ptr<u64>, room: u64)
             pc = u64(code[pc + 1])
         }
         ins = u64(code[pc])
-        op = ins & 255
-        goto (op) H
+        goto (ins & 255) H
     h_isle:
         a = ins >> 8 & 255
         c = ins >> 16
@@ -404,8 +386,7 @@ fn run(code: ptr<u32>, k: ptr<u64>, entry: ptr<u32>, slots: ptr<u64>, room: u64)
             pc += 2
         }
         ins = u64(code[pc])
-        op = ins & 255
-        goto (op) H
+        goto (ins & 255) H
     h_isgt:
         a = ins >> 8 & 255
         c = ins >> 16
@@ -423,8 +404,7 @@ fn run(code: ptr<u32>, k: ptr<u64>, entry: ptr<u32>, slots: ptr<u64>, room: u64)
             pc = u64(code[pc + 1])
         }
         ins = u64(code[pc])
-        op = ins & 255
-        goto (op) H
+        goto (ins & 255) H
     h_iseq:                                      // deux nombres : ==, NaN compris ; sinon les bits
         a = ins >> 8 & 255
         c = ins >> 16
@@ -448,8 +428,7 @@ fn run(code: ptr<u32>, k: ptr<u64>, entry: ptr<u32>, slots: ptr<u64>, room: u64)
             pc += 2
         }
         ins = u64(code[pc])
-        op = ins & 255
-        goto (op) H
+        goto (ins & 255) H
     h_isne:
         a = ins >> 8 & 255
         c = ins >> 16
@@ -473,8 +452,7 @@ fn run(code: ptr<u32>, k: ptr<u64>, entry: ptr<u32>, slots: ptr<u64>, room: u64)
             pc += 2
         }
         ins = u64(code[pc])
-        op = ins & 255
-        goto (op) H
+        goto (ins & 255) H
     h_ist:
         a = ins >> 8 & 255
         if (b[a] < FALSE) {
@@ -483,8 +461,7 @@ fn run(code: ptr<u32>, k: ptr<u64>, entry: ptr<u32>, slots: ptr<u64>, room: u64)
             pc += 2
         }
         ins = u64(code[pc])
-        op = ins & 255
-        goto (op) H
+        goto (ins & 255) H
     h_isf:
         a = ins >> 8 & 255
         if (b[a] >= FALSE) {
@@ -493,13 +470,11 @@ fn run(code: ptr<u32>, k: ptr<u64>, entry: ptr<u32>, slots: ptr<u64>, room: u64)
             pc += 2
         }
         ins = u64(code[pc])
-        op = ins & 255
-        goto (op) H
+        goto (ins & 255) H
     h_jmp:
         pc = ins >> 16
         ins = u64(code[pc])
-        op = ins & 255
-        goto (op) H
+        goto (ins & 255) H
     h_fori:                                      // A : indice, A+1 : fin, A+2 : pas, A+3 : variable
         a = ins >> 8 & 255
         @cold
@@ -531,8 +506,7 @@ fn run(code: ptr<u32>, k: ptr<u64>, entry: ptr<u32>, slots: ptr<u64>, room: u64)
             pc = ins >> 16
         }
         ins = u64(code[pc])
-        op = ins & 255
-        goto (op) H
+        goto (ins & 255) H
     h_forl:
         a = ins >> 8 & 255
         fb[a] = fb[a] + fb[a + 2]
@@ -553,8 +527,7 @@ fn run(code: ptr<u32>, k: ptr<u64>, entry: ptr<u32>, slots: ptr<u64>, room: u64)
             pc += 1
         }
         ins = u64(code[pc])
-        op = ins & 255
-        goto (op) H
+        goto (ins & 255) H
     h_tnew:
         a = ins >> 8 & 255
         @cold
@@ -569,8 +542,7 @@ fn run(code: ptr<u32>, k: ptr<u64>, entry: ptr<u32>, slots: ptr<u64>, room: u64)
         ntab += 1
         pc += 1
         ins = u64(code[pc])
-        op = ins & 255
-        goto (op) H
+        goto (ins & 255) H
     h_tgetv:                                     // A = B[C] ; au-delà de #t : nil
         a = ins >> 8 & 255
         c = ins >> 16 & 255
@@ -599,8 +571,7 @@ fn run(code: ptr<u32>, k: ptr<u64>, entry: ptr<u32>, slots: ptr<u64>, room: u64)
         }
         pc += 1
         ins = u64(code[pc])
-        op = ins & 255
-        goto (op) H
+        goto (ins & 255) H
     h_tsetv:                                     // B[C] = A ; à #t + 1 : la table grandit
         a = ins >> 8 & 255
         c = ins >> 16 & 255
@@ -643,8 +614,7 @@ fn run(code: ptr<u32>, k: ptr<u64>, entry: ptr<u32>, slots: ptr<u64>, room: u64)
         p[n] = b[a]
         pc += 1
         ins = u64(code[pc])
-        op = ins & 255
-        goto (op) H
+        goto (ins & 255) H
     h_len:
         a = ins >> 8 & 255
         c = ins >> 16
@@ -657,8 +627,7 @@ fn run(code: ptr<u32>, k: ptr<u64>, entry: ptr<u32>, slots: ptr<u64>, room: u64)
         fb[a] = f64(i64(TABS[x].len))
         pc += 1
         ins = u64(code[pc])
-        op = ins & 255
-        goto (op) H
+        goto (ins & 255) H
     h_call:                                      // le cadre appelé commence à la case A
         a = ins >> 8 & 255
         c = ins >> 16
@@ -671,8 +640,7 @@ fn run(code: ptr<u32>, k: ptr<u64>, entry: ptr<u32>, slots: ptr<u64>, room: u64)
         }
         pc = u64(entry[c])
         ins = u64(code[pc])
-        op = ins & 255
-        goto (op) H
+        goto (ins & 255) H
     h_print:
         a = ins >> 8 & 255
         if (nout < OUT_MAX) {
@@ -681,8 +649,7 @@ fn run(code: ptr<u32>, k: ptr<u64>, entry: ptr<u32>, slots: ptr<u64>, room: u64)
         nout += 1
         pc += 1
         ins = u64(code[pc])
-        op = ins & 255
-        goto (op) H
+        goto (ins & 255) H
     h_not:
         a = ins >> 8 & 255
         c = ins >> 16
@@ -693,8 +660,7 @@ fn run(code: ptr<u32>, k: ptr<u64>, entry: ptr<u32>, slots: ptr<u64>, room: u64)
         }
         pc += 1
         ins = u64(code[pc])
-        op = ins & 255
-        goto (op) H
+        goto (ins & 255) H
     }
     return (0, nout)
 }
