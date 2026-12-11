@@ -79,6 +79,7 @@ class _Fn:
     alloc: exprs.Allocation = field(default_factory=lambda: exprs.Allocation({}, set(), []))
     live_temps: set[str] = field(default_factory=set)  # canonical registers of temporaries in use
     spills: dict[str, s.Mem] = field(default_factory=dict)  # variable kept in memory -> its slot
+    addresses: dict[str, str] = field(default_factory=dict)  # `G = &G`, never written again: G's symbol
     arrays: dict[str, int] = field(default_factory=dict)  # local array -> displacement from rsp
     readonly: set[str] = field(default_factory=set)  # const globals (in .rodata)
     signatures: dict[str, s.Function] = field(default_factory=dict)  # functions of the program
@@ -494,6 +495,30 @@ def _focus(fn: _Fn, stmt: s.Stmt) -> None:
             fn.focus(iter([*exprs.names_of(value), *([base] if base else [])]))
         case s.Match(value=value):
             fn.focus(exprs.names_of(value))
+
+
+def constant_addresses(f: s.Function) -> dict[str, str]:
+    """Variables that hold a global's address for the whole function (`var G: ptr<T> = &G` for a
+    global array, never assigned again): kept in memory, their address is recomputed by
+    `lea t, [rip + G]` instead of being reloaded from the stack (rematerialization)."""
+    found: dict[str, str] = {}
+    written: set[str] = set()
+    stack: list[object] = [f.body]
+    while stack:
+        node = stack.pop()
+        if isinstance(node, (tuple, list)):
+            stack.extend(node)
+            continue
+        if dataclasses.is_dataclass(node) and not isinstance(node, type):
+            stack.extend(getattr(node, fl.name) for fl in dataclasses.fields(node))
+        match node:
+            case s.VarDecl(name, init=s.AddrOf(symbol)):
+                found[name] = symbol
+            case s.VarDecl(name):
+                written.add(name)
+            case s.Assign(target=s.Name(name)):
+                written.add(name)
+    return {n: sym for n, sym in found.items() if n not in written}
 
 
 def _tag(nodes: list[IrNode], pos: int) -> None:
@@ -1553,6 +1578,7 @@ def _x86(module: s.Module, diags: list[Diagnostic], avx512: bool) -> tuple[Progr
         fn.defined.add("rsp")
         fn.pushed |= set(fn.alloc.saved)  # saved by the prologue that _with_saved adds
         fn.aligned = alignment.facts(f)
+        fn.addresses = constant_addresses(f)
         hidden = local_names(f)
         _declare_globals(fn, [g for g in module.globals if g.name not in hidden])
         for p in f.params:

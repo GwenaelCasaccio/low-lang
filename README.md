@@ -250,7 +250,10 @@ fn dot(a: ptr, b: ptr, n: u64) {        // a → rdi, b → rsi, n → rdx (ABI 
   (≈ 5-6 sur le vrai cœur : approximation, latence du store + latence du load). Un pointeur ou
   un indice en mémoire sert quand même d'adresse : il est d'abord chargé dans un registre
   temporaire (`mov r11, qword ptr [rsp - 40]` puis `mov [r11 + rax*8], rcx`), une adresse
-  x86 ne lisant que des registres ; un load de plus par accès, visible dans l'assembleur. Une instruction
+  x86 ne lisant que des registres ; un load de plus par accès, visible dans l'assembleur.
+  **Rematérialisation** : le pointeur d'un tableau global (`G`, l'adresse de la globale) ne
+  change jamais ; en mémoire, il est recalculé au lieu d'être relu (`lea r9, [rip + G]`, sans
+  accès mémoire), à condition de ne jamais être réaffecté. Une instruction
   écrite à la main ne peut pas utiliser une variable en mémoire (certaines formes x86 refusent
   la mémoire) ; pas de spill dans une fonction qui fait des `push`/`pop` (ils déplacent `rsp`).
   `explore` en tient compte : `dot` avec U = 16 garde 15 accumulateurs en registre, 2 en pile,
@@ -357,20 +360,21 @@ fn dot(a: ptr, b: ptr, n: u64) {        // a → rdi, b → rsi, n → rdx (ABI 
   `@hot` garde le dispatch, les opérandes et le cadre en registre ; le contrat
   `in_register` le vérifie sur les deux cibles. Le dispatch est `goto (ins & 255) H` :
   `dispatch_instrs` vaut 5 sur x86 (6 sur aarch64). Sur le P-core de l'i7-1260P,
-  `cpu-lang bench` mesure 5,34 cycles par bytecode (`fib`), pour 6,52 simulés. Les trois
+  `cpu-lang bench` mesure 5,37 cycles par bytecode (`fib`), pour 6,14 simulés. Les trois
   programmes de `examples/lua/` : `fib.lua` (fib(32), 39 millions de bytecodes), `loop.lua`
   (10⁸ tours sur des doubles), `sieve.lua` (20 cribles de 10⁶).
 
   `python examples/lua/bench.py` refait ces mesures, et les compare à `luajit -joff` quand
   `luajit` est dans le PATH (ou `$LUAJIT`). Contre LuaJIT 2.1 (branche stable `v2.1`, commit
-  b82d612, compilé depuis les sources), le meilleur de 7 passes, sorties identiques. Avant
-  et après le travail sur le décodage et le dispatch (plus bas) :
+  b82d612, compilé depuis les sources), le meilleur de 9 passes, sorties identiques. Le
+  rapport au fil des trois étapes, plus bas : la première mesure, le décodage et le dispatch,
+  puis `FORL`, les constantes et les tables :
 
-  | programme | P-core : luavm / luajit -joff | E-core : luavm / luajit -joff |
-  |---|---|---|
-  | `fib.lua` | 0,049 s / 0,074 s (0,66×) ; avant 0,72× | 0,068 s / 0,099 s (0,69×) |
-  | `loop.lua` | 0,568 s / 0,583 s (0,98×) ; avant 1,17× | 0,906 s / 0,887 s (1,02×) |
-  | `sieve.lua` | 0,425 s / 0,508 s (0,84×) ; avant 1,00× | 0,626 s / 1,368 s (0,46×) |
+  | programme | P-core : luavm / luajit -joff | E-core : luavm / luajit -joff | P-core : 1re, 2e |
+  |---|---|---|---|
+  | `fib.lua` | 0,047 s / 0,072 s (0,66×) | 0,066 s / 0,099 s (0,66×) | 0,72×, 0,66× |
+  | `loop.lua` | 0,492 s / 0,581 s (0,85×) | 0,799 s / 0,888 s (0,90×) | 1,17×, 0,98× |
+  | `sieve.lua` | 0,403 s / 0,508 s (0,79×) | 0,564 s / 1,296 s (0,44×) | 1,00×, 0,84× |
 
   Ce que les rapports veulent dire :
   - **`loop`, le seul face-à-face exact.** Les deux exécutent la même séquence, 6 dispatches
@@ -408,6 +412,46 @@ fn dot(a: ptr, b: ptr, n: u64) {        // a → rdi, b → rsi, n → rdx (ABI 
   `jmp [mémoire]` n'y est pour rien : `mov r11, [H + op*8] ; jmp r11` fait les mêmes temps
   sur les deux cœurs. Il n'explique donc pas non plus le `sieve` de LuaJIT sur l'E-core.
   `examples/luavm.cl` garde la table relative.
+
+  **Instruction par instruction (callgrind).** `perf` étant fermé ici, valgrind compte les
+  instructions exécutées par chaque gestionnaire des deux VM : fib(27), 10⁷ tours de `loop`,
+  2 cribles. Avant la troisième étape :
+
+  | programme | bytecodes : luavm / LuaJIT | instructions par bytecode | instructions, luavm / LuaJIT |
+  |---|---|---|---|
+  | `fib` | 3,50 M / 4,77 M | 18,0 / 16,2 | 0,81× |
+  | `loop` | 60,0 M / 60,0 M | 19,2 / 17,2 | 1,12× |
+  | `sieve` | 33,7 M / 37,9 M (les `ILOOP` de LuaJIT) | 23,2 / 17,9 | 1,15× |
+
+  luavm exécutait donc plus d'instructions que LuaJIT sur `loop` et `sieve`, et allait
+  pourtant plus vite : il en exécute davantage par seconde (21 milliards contre 18 sur `loop`,
+  P-core ; 12 contre 5 sur `sieve`, E-core). Les décodages se valent : LuaJIT décode A et D
+  du gestionnaire suivant à la fin du précédent, 6 instructions avec le saut. Ses tests de type
+  coûtent 4 instructions par opérande (`mov, sar, cmp, jae`), ceux de luavm 2 (`cmp [case],
+  r12 ; jae`), `tags` étant en registre. Les écarts étaient dans trois gestionnaires :
+  - **`FORL`, 28 instructions contre 18** : un booléen calculé puis testé, l'index relu juste
+    après son écriture, `0.0` lu en mémoire. Réécrit : l'index reste dans une variable `f64`,
+    le signe du pas est lu sur ses bits (`i64(b[a + 2]) > 0`, le même résultat que `> 0.0`,
+    NaN et ±0 compris), la boucle repart de la branche qui continue : 19 ;
+  - **`KSET` et les `…VN`** : `k`, l'adresse des constantes, était en pile. `k` et `fk`
+    étaient deux noms de la même adresse ; `fk` seul, dans `@hot` : `KSET` 13 → 12,
+    `ADDVN` 18 → 17 ;
+  - **`TSETV`, `TGETV`, 44 et 42 contre 36 et 33** : la clé passait par la pile (`ki`), et
+    `TABS[x]` était recalculé à chaque champ. La clé va dans `bb`, libre à ce point ;
+    l'en-tête de la table est lu une fois par `p = ptr<u64>(&TABS[x])` (`p[0]` données,
+    `p[1]` longueur, `p[2]` place). L'adresse de `TABS`, une globale, était relue en pile :
+    le compilateur la recalcule désormais (`lea t, [rip + TABS]`, voir *Rematérialisation*).
+    39 et 38.
+
+  Après : 61,7 M instructions pour `fib` (LuaJIT 77,2 M), 1040 M pour `loop` (1030 M),
+  700 M pour `sieve` (678 M). Sur les vrais programmes, `loop` gagne 10 % et `sieve` 7 % sur
+  le P-core, 15 % sur l'E-core ; `fib` ne bouge pas.
+
+  Le `sieve` de LuaJIT sur l'E-core reste inexpliqué : il y exécute 5 milliards
+  d'instructions par seconde, contre 13 sur le P-core. Ni le ramasse-miettes
+  (`collectgarbage("stop")` : 1,37 s → 1,38 s), ni la croissance de la table (`table.new` :
+  1,35 s → 1,34 s), ni le `jmp [mémoire]` n'en sont la cause. Il faudrait les compteurs
+  matériels (`kernel.perf_event_paranoid` ≤ 1).
 
   La VM a trouvé trois défauts, corrigés :
   - **l'allocateur, sans plages de vie** (une fonction à étiquettes ou `goto`), traitait un

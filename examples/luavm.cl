@@ -115,8 +115,8 @@ const FIB15_K: [u64; 3] = [
 // le programme rend (0, nombre de valeurs affichées), ou (erreur | pc << 8, ...) ; `room` : les
 // cases de `slots` qu'un cadre peut prendre (SLOTS moins le plus grand cadre)
 @data(code = FIB_CODE, k = FIB15_K, entry = FIB_F, slots = FIB_SLOTS, room = 4000)
-@hot(pc, ins, a, bb, c, b, fb, code, x)   // le dispatch, les opérandes, le cadre
-@expect(in_register(pc, ins, a, bb, c, b, fb, code, x))
+@hot(pc, ins, a, bb, c, b, fb, code, fk, p)   // le dispatch, les opérandes, le cadre, les constantes, une table
+@expect(in_register(pc, ins, a, bb, c, b, fb, code, fk, p))
 fn run(code: ptr<u32>, k: ptr<u64>, entry: ptr<u32>, slots: ptr<u64>, room: u64) -> (u64, u64) {
     var b: ptr<u64> = slots
     var fb: ptr<f64> = ptr<f64>(slots)
@@ -131,7 +131,7 @@ fn run(code: ptr<u32>, k: ptr<u64>, entry: ptr<u32>, slots: ptr<u64>, room: u64)
     var bb: u64 = 0
     var c: u64 = 0
     var n: u64 = 0
-    var ki: i64 = 0
+    var fi: f64 = 0.0
     var p: ptr<u64> = 0
     var q: ptr<u8> = 0
     b[0] = 0                                     // le lien du programme : pc de retour 0
@@ -181,7 +181,7 @@ fn run(code: ptr<u32>, k: ptr<u64>, entry: ptr<u32>, slots: ptr<u64>, room: u64)
     h_kset:
         a = ins >> 8 & 255
         c = ins >> 16
-        b[a] = k[c]
+        fb[a] = fk[c]                            // les 64 bits, par un registre xmm (fk : les constantes)
         pc += 1
         ins = u64(code[pc])
         goto (ins & 255) H
@@ -507,25 +507,26 @@ fn run(code: ptr<u32>, k: ptr<u64>, entry: ptr<u32>, slots: ptr<u64>, room: u64)
         }
         ins = u64(code[pc])
         goto (ins & 255) H
-    h_forl:
+    h_forl:                                      // l'index gardé en registre, le pas lu par son signe
         a = ins >> 8 & 255
-        fb[a] = fb[a] + fb[a + 2]
-        n = 0
-        if (fb[a + 2] > 0.0) {
-            if (fb[a] <= fb[a + 1]) {
-                n = 1
+        fi = fb[a] + fb[a + 2]
+        fb[a] = fi
+        if (i64(b[a + 2]) > 0) {                 // pas > 0 : les bits, comme un entier (NaN, ±0 : comme > 0.0)
+            if (fi <= fb[a + 1]) {
+                fb[a + 3] = fi
+                pc = ins >> 16
+                ins = u64(code[pc])
+                goto (ins & 255) H
             }
         } else {
-            if (fb[a] >= fb[a + 1]) {
-                n = 1
+            if (fi >= fb[a + 1]) {
+                fb[a + 3] = fi
+                pc = ins >> 16
+                ins = u64(code[pc])
+                goto (ins & 255) H
             }
         }
-        if (n != 0) {
-            b[a + 3] = b[a]
-            pc = ins >> 16
-        } else {
-            pc += 1
-        }
+        pc += 1
         ins = u64(code[pc])
         goto (ins & 255) H
     h_tnew:
@@ -557,15 +558,16 @@ fn run(code: ptr<u32>, k: ptr<u64>, entry: ptr<u32>, slots: ptr<u64>, room: u64)
         if (b[c] >= tags) {
             return (E_KEY | pc << 8, nout)
         }
-        ki = i64(fb[c])
+        bb = u64(i64(fb[c]))                     // la clé, entière : dans bb, sans détour par la pile
         @cold
-        if (f64(ki) != fb[c]) {
+        if (f64(i64(bb)) != fb[c]) {
             return (E_KEY | pc << 8, nout)
         }
-        n = u64(ki) - 1                          // 0 et les négatifs : très grands, hors de la table
-        if (n < TABS[x].len) {
-            p = ptr<u64>(TABS[x].data)
-            b[a] = p[n]
+        bb = bb - 1                              // 0 et les négatifs : très grands, hors de la table
+        p = ptr<u64>(&TABS[x])                   // la table, une fois : p[0] données, p[1] longueur, p[2] place
+        if (bb < p[1]) {
+            p = ptr<u64>(p[0])
+            b[a] = p[bb]
         } else {
             b[a] = NIL
         }
@@ -586,32 +588,33 @@ fn run(code: ptr<u32>, k: ptr<u64>, entry: ptr<u32>, slots: ptr<u64>, room: u64)
         if (b[c] >= tags) {
             return (E_KEY | pc << 8, nout)
         }
-        ki = i64(fb[c])
+        bb = u64(i64(fb[c]))
         @cold
-        if (f64(ki) != fb[c]) {
+        if (f64(i64(bb)) != fb[c]) {
             return (E_KEY | pc << 8, nout)
         }
-        n = u64(ki) - 1
-        if (n >= TABS[x].len) {
+        bb = bb - 1
+        p = ptr<u64>(&TABS[x])
+        if (bb >= p[1]) {
             @cold
-            if (n != TABS[x].len) {
+            if (bb != p[1]) {
                 return (E_KEY | pc << 8, nout)
             }
             @cold
-            if (n == TABS[x].cap) {              // pleine : le double, plus 8
-                y = n * 2 + 8
-                q = realloc(ptr<u8>(TABS[x].data), y * 8)
-                p = ptr<u64>(q)
-                if (u64(p) == 0) {
+            if (bb == p[2]) {                     // pleine : le double, plus 8
+                y = bb * 2 + 8
+                q = realloc(ptr<u8>(p[0]), y * 8)
+                @cold
+                if (u64(q) == 0) {
                     return (E_MEMORY | pc << 8, nout)
                 }
-                TABS[x].data = u64(p)
-                TABS[x].cap = y
+                p[0] = u64(q)
+                p[2] = y
             }
-            TABS[x].len = n + 1
+            p[1] = bb + 1
         }
-        p = ptr<u64>(TABS[x].data)
-        p[n] = b[a]
+        p = ptr<u64>(p[0])
+        p[bb] = b[a]
         pc += 1
         ins = u64(code[pc])
         goto (ins & 255) H

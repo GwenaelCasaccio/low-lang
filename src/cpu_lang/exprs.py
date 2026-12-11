@@ -1966,7 +1966,10 @@ class Lowerer:
         if reg is None:
             raise self.fail(f"'{self.origin}': plus de registre libre pour charger '{name}' (en mémoire)")
         self.index_temps.append(reg)
-        self.raw("mov", RegOp(reg), self.operand(self.fn.unspill(s.Name(name))))
+        if (symbol := self.fn.addresses.get(name)) is not None:  # a global's address: recomputed, not reloaded
+            self.raw("lea", RegOp(reg), MemOp("rip", None, 1, 0, None, symbol))
+        else:
+            self.raw("mov", RegOp(reg), self.operand(self.fn.unspill(s.Name(name))))
         self.scaled[name, 0] = s.MemTerm(reg)
         return reg
 
