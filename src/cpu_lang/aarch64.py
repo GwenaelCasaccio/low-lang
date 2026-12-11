@@ -653,6 +653,11 @@ class _Fn:
         checked = self.checking(op, t)
         if checked:
             view = _w if t.width == 32 else (lambda r: r)  # the flags of the type's width
+        if op == "*" and not checked and not _is_float(t) and not _is_vec(t):  # x * 2^k: lsl, not mul
+            if 0 < (k := exprs._log2(rhs)) < t.width:
+                return self.binop("<<", lhs, s.Imm(k), t, dest)
+            if 0 < (k := exprs._log2(lhs)) < t.width:
+                return self.binop("<<", rhs, s.Imm(k), t, dest)
         if (field := _bitfield(op, lhs, rhs, t)) is not None:  # (x >> k) & (2^n - 1): ubfx
             src, k, n = field
             a = self.value(src, t)

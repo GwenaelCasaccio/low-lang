@@ -13,8 +13,9 @@ The bytecode follows LuaJIT's (lj_bc.h): 32-bit words, `op | A << 8 | C << 16 | 
 `op | A << 8 | D << 16`; the operands are slots of the frame (`base[A]`) or constants (`K[D]`).
 A comparison (ISLT...) jumps when it holds; its target is the next word (LuaJIT: the JMP that
 follows it, read by the same handler). A frame starts with its link: slot 0 holds the return
-pc, the parameters are slots 1..n (`CALL A D`: the callee's base is the caller's base + A, so
-its slot 0 is the caller's slot A, where RET writes the result, as LuaJIT's frame link).
+pc and, from bit 32, 8 × A; the parameters are slots 1..n (`CALL A D`: the callee's base is the
+caller's base + A, so its slot 0 is the caller's slot A, where RET writes the result, as
+LuaJIT's frame link; D is the callee's entry pc, the calls being static).
 
 The file: 4 u32 (constants, functions, code words, largest frame), the constants (u64: a double,
 or a tagged value), the functions (u32 entry pc), the code (u32), the entry is function 0.
@@ -23,6 +24,7 @@ or a tagged value), the functions (u32 entry pc), the code (u32), the entry is f
 from __future__ import annotations
 
 import argparse
+import itertools
 import math
 import re
 import struct
@@ -35,6 +37,7 @@ OPS = [
     "RET0", "RET1", "MOV", "KSET", "ADDVV", "SUBVV", "MULVV", "DIVVV", "ADDVN", "SUBVN", "MULVN", "DIVVN",
     "SUBNV", "DIVNV", "UNM", "ISLT", "ISGE", "ISLE", "ISGT", "ISEQ", "ISNE", "IST", "ISF", "JMP", "FORI",
     "FORL", "TNEW", "TGETV", "TSETV", "LEN", "CALL", "PRINT", "NOT",
+    "ISLTN", "ISGEN", "ISLEN", "ISGTN", "ISEQN", "ISNEN",  # A op K[D]: a number, without KSET
 ]  # fmt: skip
 OP = {name: k for k, name in enumerate(OPS)}
 
@@ -43,6 +46,11 @@ NIL = 0xFFFF_FFFF_FFFF_FFFF
 FALSE = 0xFFFF_FFFF_FFFF_FFFE
 TRUE = 0xFFFF_FFFF_FFFF_FFFD
 MAX_SLOTS = 250  # A, B, C: 8 bits
+
+
+def is_number(bits: int) -> bool:
+    """A constant's bits: a double, not a tagged value (nil, false, true, a table)."""
+    return bits < 0xFFF9_0000_0000_0000
 
 
 class LuaError(Exception):
@@ -391,8 +399,17 @@ class Compiler:
             at = [self.emit_word(0)]
         else:
             self.next()
+            rhs = self.binary(1)
+            if lhs[0] == "k" and rhs[0] == "slot":  # 2 < n: n > 2
+                lhs, rhs = rhs, lhs
+                rel = {"<": ">", "<=": ">=", ">": "<", ">=": "<="}.get(rel, rel)
+            if lhs[0] == "slot" and rhs[0] == "k" and is_number(rhs[1]):  # against a constant: no KSET
+                op = {"<": "ISGEN", "<=": "ISGTN", ">": "ISLEN", ">=": "ISLTN", "==": "ISNEN", "~=": "ISEQN"}[rel]
+                self.emit_ad(op, lhs[1], self.const(rhs[1]))
+                self.f.free = free
+                return [self.emit_word(0)]
             a = self.to_slot(lhs, line)
-            b = self.to_slot(self.binary(1), line)
+            b = self.to_slot(rhs, line)
             op, x, y = {
                 "<": ("ISGE", a, b), "<=": ("ISGT", a, b), ">": ("ISGE", b, a), ">=": ("ISGT", b, a),
                 "==": ("ISNE", a, b), "~=": ("ISEQ", a, b),
@@ -593,16 +610,16 @@ def compile_lua(src: str) -> Bytecode:
     c = Compiler(src)
     c.program()
     code: list[int] = []
-    entries: list[int] = []
     jumps = {OP["JMP"], OP["FORI"], OP["FORL"]}
-    for f in c.funcs:  # the jump targets, relative to the function, made absolute
-        start = len(code)
-        entries.append(start)
+    entries = [0, *itertools.accumulate(len(f.code) for f in c.funcs)][:-1]  # where each function starts
+    for f, start in zip(c.funcs, entries, strict=True):  # jump targets made absolute; CALL: the callee's pc
         for k, w in enumerate(f.code):
             if k in f.words:
                 code.append(w + start)
             elif w & 255 in jumps:
                 code.append(w & 0xFFFF | ((w >> 16) + start) << 16)
+            elif w & 255 == OP["CALL"]:
+                code.append(w & 0xFFFF | entries[w >> 16] << 16)
             else:
                 code.append(w)
     if len(code) >= 65536:

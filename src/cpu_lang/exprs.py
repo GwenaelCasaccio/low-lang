@@ -2407,6 +2407,11 @@ class Lowerer:
         if e.op == "*" and self.checks(e.op) and not self.type.signed:
             self.checked_unsigned_mul(lhs, rhs, t)
             return
+        k = _log2(lhs if isinstance(lhs, s.Imm) else rhs) if e.op == "*" else 0
+        if k and k < self.type.width and not self.checks(e.op):
+            # x * 2^k: shl (1 cycle) rather than imul (3); the same bits, wrapping included
+            self.int_binop(s.BinOp("<<", rhs if isinstance(lhs, s.Imm) else lhs, s.Imm(k)), t)
+            return
         if self.bitfield(e, t):
             return
         self.gen_int(lhs, t)
@@ -3960,7 +3965,7 @@ def lower_cond_sides(fn: _Fn, c: s.Cond) -> tuple[list[IrInstr], s.Cond, list[st
 
     try:
         for written, other in ((c.lhs, c.rhs), (c.rhs, c.lhs)):
-            side = written
+            side = _same_bits(fn, written)
             mine, theirs = own_type(side), own_type(other)
             t = mine or theirs or (TYPES["f64"] if isinstance(side, s.FloatLit) else TYPES["u64"])
             floating = t.cls is RegClass.VEC
@@ -4016,6 +4021,23 @@ def lower_cond_sides(fn: _Fn, c: s.Cond) -> tuple[list[IrInstr], s.Cond, list[st
     typed = [x for e in (c.lhs, c.rhs) if (x := own_type(e)) is not None]
     signed = c.signed or any(x.signed and x.cls is RegClass.GPR for x in typed)
     return low.out, dataclasses.replace(c, lhs=sides[0], rhs=sides[1], signed=signed), temps
+
+
+def _log2(e: s.Expr) -> int:
+    """k for a constant 2^k (k >= 1), else 0."""
+    if isinstance(e, s.Imm) and e.value > 1 and e.value & (e.value - 1) == 0:
+        return e.value.bit_length() - 1
+    return 0
+
+
+def _same_bits(fn: _Fn, e: s.Expr) -> s.Expr:
+    """`u64(b)` of a 64-bit unsigned variable (a pointer, a u64): the same register, compared as
+    it is (`cmp r8, [rsp + 48]`, not `mov r9, r8` first)."""
+    if isinstance(e, s.Convert) and e.kind == "u64" and isinstance(e.arg, s.Name):
+        t = fn.var_type(e.arg.ident, 0)
+        if t is not None and t.cls is RegClass.GPR and t.width == 64 and not t.signed:
+            return e.arg
+    return e
 
 
 MIRRORED = {"<": ">", "<=": ">=", ">": "<", ">=": "<=", "==": "==", "!=": "!="}

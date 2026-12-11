@@ -352,7 +352,7 @@ fn dot(a: ptr, b: ptr, n: u64) {        // a → rdi, b → rsi, n → rdx (ABI 
   - **la VM :** un interpréteur threadé par `goto` qui suit les choix de LuaJIT :
     - NaN-boxing ;
     - une case lue en entier pour tester son étiquette, puis en double pour calculer ;
-    - le pc de retour rangé dans la case 0 du cadre, le lien de cadre de LuaJIT ;
+    - le lien de cadre de LuaJIT : la case 0 garde le pc de retour et le recul du cadre ;
     - les erreurs de type, les clés hors de la table et la pile pleine sous `@cold`, sortant
       par un `return`, sans appel ;
     - `realloc` est le seul appel, quand une table grandit.
@@ -360,31 +360,31 @@ fn dot(a: ptr, b: ptr, n: u64) {        // a → rdi, b → rsi, n → rdx (ABI 
   `@hot` garde le dispatch, les opérandes et le cadre en registre ; le contrat
   `in_register` le vérifie sur les deux cibles. Le dispatch est `goto (ins & 255) H` :
   `dispatch_instrs` vaut 5 sur x86 (6 sur aarch64). Sur le P-core de l'i7-1260P,
-  `cpu-lang bench` mesure 5,37 cycles par bytecode (`fib`), pour 6,14 simulés. Les trois
+  `cpu-lang bench` mesure 4,57 cycles par bytecode (`fib`), pour 5,15 simulés. Les trois
   programmes de `examples/lua/` : `fib.lua` (fib(32), 39 millions de bytecodes), `loop.lua`
   (10⁸ tours sur des doubles), `sieve.lua` (20 cribles de 10⁶).
 
   `python examples/lua/bench.py` refait ces mesures, et les compare à `luajit -joff` quand
   `luajit` est dans le PATH (ou `$LUAJIT`). Contre LuaJIT 2.1 (branche stable `v2.1`, commit
   b82d612, compilé depuis les sources), le meilleur de 9 passes, sorties identiques. Le
-  rapport au fil des trois étapes, plus bas : la première mesure, le décodage et le dispatch,
-  puis `FORL`, les constantes et les tables :
+  rapport au fil des étapes, plus bas : la première mesure, le décodage et le dispatch,
+  `FORL`, les constantes et les tables, puis les appels :
 
-  | programme | P-core : luavm / luajit -joff | E-core : luavm / luajit -joff | P-core : 1re, 2e |
+  | programme | P-core : luavm / luajit -joff | E-core : luavm / luajit -joff | P-core : 1re, 2e, 3e |
   |---|---|---|---|
-  | `fib.lua` | 0,047 s / 0,072 s (0,66×) | 0,066 s / 0,099 s (0,66×) | 0,72×, 0,66× |
-  | `loop.lua` | 0,492 s / 0,581 s (0,85×) | 0,799 s / 0,888 s (0,90×) | 1,17×, 0,98× |
-  | `sieve.lua` | 0,403 s / 0,508 s (0,79×) | 0,564 s / 1,296 s (0,44×) | 1,00×, 0,84× |
+  | `fib.lua` | 0,034 s / 0,076 s (0,44×) | 0,050 s / 0,099 s (0,51×) | 0,72×, 0,66×, 0,66× |
+  | `loop.lua` | 0,456 s / 0,588 s (0,78×) | 0,726 s / 0,887 s (0,82×) | 1,17×, 0,98×, 0,85× |
+  | `sieve.lua` | 0,410 s / 0,514 s (0,80×) | 0,568 s / 1,363 s (0,42×) | 1,00×, 0,84×, 0,79× |
 
   Ce que les rapports veulent dire :
   - **`loop`, le seul face-à-face exact.** Les deux exécutent la même séquence, 6 dispatches
     par tour (`MULVV`, `ADDVV`, `ADDVN`, `KSET`/`KSHORT`, `ISGE`, `FORL` ; `ISGE` consomme
     lui-même sa cible, le `JMP` de LuaJIT). luavm était 17 % plus lent sur le P-core (5,3
     cycles par dispatch contre 4,5) ; il est maintenant à égalité (4,4).
-  - **`fib` gagne par le bytecode, pas par les gestionnaires.** Un appel coûte 8 dispatches
-    à luavm (appel statique) et 11 à LuaJIT (`UGET` deux fois pour relire `fib`, puis
-    l'en-tête `FUNCF` de la fonction appelée). Par dispatch, les deux vont à la même
-    vitesse, environ 6,4 cycles.
+  - **`fib` gagne par le bytecode, puis par les appels.** Un appel récursif coûte 7
+    dispatches à luavm (appel statique, comparaison à une constante) et 11 à LuaJIT (`UGET`
+    deux fois pour relire `fib`, `KSHORT`, puis l'en-tête `FUNCF` de la fonction appelée).
+    Le détail des appels est plus bas.
   - **`sieve` sur l'E-core** : LuaJIT y est 2,6 fois plus lent que sur son P-core, luavm 1,4
     fois. L'écart n'est pas expliqué ici (la croissance des tables, le ramasse-miettes ?).
 
@@ -447,6 +447,35 @@ fn dot(a: ptr, b: ptr, n: u64) {        // a → rdi, b → rsi, n → rdx (ABI 
   700 M pour `sieve` (678 M). Sur les vrais programmes, `loop` gagne 10 % et `sieve` 7 % sur
   le P-core, 15 % sur l'E-core ; `fib` ne bouge pas.
 
+  **Les appels (`fib`).** Un appel récursif exécutait 8 bytecodes, un cas de base 3 ; `CALL`
+  et `RET1` coûtaient 19 et 21 instructions. Quatre changements, mesurés un par un sur
+  `fib(35)` (P-core, puis E-core) :
+  - **le retour** relisait le `CALL` dans le code pour retrouver A (`code[pc - 1]`, puis
+    décodage, puis `imul`) : deux chargements à la suite avant de connaître le cadre de
+    l'appelant, la chaîne critique que le simulateur montrait. `CALL` range maintenant dans le
+    lien le pc de retour et le recul du cadre (`(pc + 1) | A << 35`), et `RET1` n'a plus
+    qu'un chargement et un décalage. `CALL` y perd 3 instructions, `RET1` en gagne 2, et le
+    temps baisse quand même : 0,193 → 0,182 s, 0,273 → 0,250 s. C'est la latence qui comptait,
+    pas le nombre ;
+  - **la comparaison à une constante** : `if n < 2` donnait `KSET` puis `ISGE`. Six opcodes
+    (`ISLTN`, `ISGEN`, `ISLEN`, `ISGTN`, `ISEQN`, `ISNEN`) comparent une case à `fk[D]`, avec
+    la même règle que les autres (saut quand la comparaison échoue, NaN compris) ; une
+    constante qui n'est pas un nombre garde l'ancien chemin. Un bytecode de moins par appel,
+    et par tour de `loop` (`if x > 1000`) : 0,182 → 0,154 s, 0,250 → 0,222 s ;
+  - **`CALL`** : les appels étant statiques, D porte le pc d'entrée de l'appelée (`luac.py`
+    le reloge), plus de lecture dans `entry` (en pile) ; et `u64(b) > lim` compare `b` en place,
+    sans copie (le compilateur) ;
+  - **`x * 2^k`** donne un décalage (`shl`, `lsl`) au lieu d'une multiplication, hors des
+    régions `@overflow(check)` et pour k plus petit que la largeur du type ; cela change aussi
+    `regvm`, `atomics` et la bibliothèque. Ces deux derniers points : 0,154 → 0,138 s,
+    0,222 → 0,207 s.
+
+  En tout, `fib(35)` passe de 0,193 à 0,138 s (−28 %) sur le P-core, de 0,273 à 0,207 s sur
+  l'E-core ; fib(27) exécute 51,6 M instructions au lieu de 61,7 M (LuaJIT : 77,2 M). Un
+  retour reste une prédiction difficile pour les deux VM : après `RET1`, le saut indirect
+  alterne entre `SUBVN` et `ADDVV` selon la profondeur, là où un `ret` natif serait prédit par
+  la pile de retours du processeur.
+
   Le `sieve` de LuaJIT sur l'E-core reste inexpliqué : il y exécute 5 milliards
   d'instructions par seconde, contre 13 sur le P-core. Ni le ramasse-miettes
   (`collectgarbage("stop")` : 1,37 s → 1,38 s), ni la croissance de la table (`table.new` :
@@ -480,7 +509,9 @@ fn dot(a: ptr, b: ptr, n: u64) {        // a → rdi, b → rsi, n → rdx (ABI 
   `x = 0` donne `xor` (idiome de mise à zéro) ; une sous-expression qui n'est ni variable, ni
   constante 32 bits, ni accès mémoire passe par un registre temporaire ; si `x` est lu à droite
   d'une opération non commutative, le calcul se fait à part puis est copié.
-  `[m] += 1` reste une instruction lecture-modification-écriture.
+  `[m] += 1` reste une instruction lecture-modification-écriture. `x * 8` donne `shl x, 3`
+  (1 cycle au lieu de 3 pour `imul` ; `lsl` sur aarch64), sauf sous `@overflow(check)`, où la
+  multiplication garde son test de dépassement.
 - **Décalages** : `x << 3` donne `shl x, 3` ; `x << n`, `n` variable, donne `shlx x, x, n`
   (BMI2 : le nombre de bits dans n'importe quel registre, pas seulement `cl`, et pas
   d'écriture des drapeaux), `shrx` ou `sarx` pour `>>` selon le signe. Comme sur le
@@ -2782,7 +2813,7 @@ src/cpu_lang/
   registre de `H` coûte plus que les 3 instructions qu'il économise
 - [x] Un sous-ensemble de Lua (`examples/lua/`), sa VM threadée (`examples/luavm.cl`) et le
   script de comparaison (`examples/lua/bench.py`)
-- [x] La comparaison avec `luajit -joff` : `fib` 0,72×, `loop` 1,17×, `sieve` 1,00× (P-core)
+- [x] La comparaison avec `luajit -joff` : `fib` 0,72×, `loop` 1,17×, `sieve` 1,00× (P-core) au départ ; 0,44×, 0,78×, 0,80× ensuite
 - [x] Extraire un champ de bits sans copie (`movzx`, `movzx r32, ah`, `rorx` ; `ubfx` sur
   aarch64) : `loop` passe de 1,17× à 0,98× contre `luajit -joff`
 

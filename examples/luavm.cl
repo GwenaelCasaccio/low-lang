@@ -13,12 +13,12 @@
 // le même octet vu par un ptr<f64>).
 //
 // Le bytecode, mots de 32 bits : `op | A << 8 | C << 16 | B << 24` ou `op | A << 8 | D << 16`.
-// A, B, C : des cases du cadre courant ; D (rangé dans c) : une case, une constante (K[D]), une cible, une
-// fonction. Une comparaison saute quand elle est vraie, à la cible écrite dans le mot suivant.
-// Un cadre commence par son lien : la case 0 garde le pc de retour (0 : la fin du programme),
-// les paramètres suivent. CALL A D : le cadre appelé commence à la case A de l'appelant, dont
-// RET écrit le résultat dans cette case et retrouve A en relisant le CALL (pc de retour - 1),
-// comme le lien de cadre de LuaJIT.
+// A, B, C : des cases du cadre courant ; D (rangé dans c) : une case, une constante (K[D]), une cible, un
+// pc d'entrée (CALL). Une comparaison saute quand elle est vraie, à la cible écrite dans le mot suivant.
+// Un cadre commence par son lien : la case 0 garde le pc de retour et, au-dessus du bit 32, le
+// recul du cadre (8 × A) ; 0 : la fin du programme. Les paramètres suivent. CALL A D : le cadre
+// appelé commence à la case A de l'appelant ; RET écrit le résultat dans cette case et recule
+// de 8 × A octets, lus dans le lien sans relire le CALL, comme le lien de cadre de LuaJIT.
 //
 // Les cas rares sortent du chemin : erreur de type, clé hors de la table, pile pleine, table à
 // agrandir (le seul appel, realloc). Ils sont @cold : placés après la fonction, et seul le
@@ -101,12 +101,12 @@ const FIB_K: [u64; 3] = [
     0x4000000000000000, 0x3ff0000000000000, 0x4040000000000000
 ]
 const FIB_F: [u32; 2] = [0, 4]
-const FIB_CODE: [u32; 15] = [
-    0x00020203, 0x0001011e, 0x0000011f, 0x00000000, 0x00000203, 0x00020110, 0x00000008, 0x00000101,
-    0x01010309, 0x0001021e, 0x01000409, 0x0001031e, 0x02030404, 0x00000401, 0x00000000
+const FIB_CODE: [u32; 14] = [
+    0x00020203, 0x0004011e, 0x0000011f, 0x00000000, 0x00000122, 0x00000007, 0x00000101, 0x01010309,
+    0x0004021e, 0x01000409, 0x0004031e, 0x02030404, 0x00000401, 0x00000000
 ]
 global FIB_SLOTS: [u64; 4096]
-// le même avec fib(15) (K[2] = 15.0) : 10 900 instructions de bytecode, ce que bench et le
+// le même avec fib(15) (K[2] = 15.0) : 8 881 instructions de bytecode, ce que bench et le
 // simulateur exécutent en entier (fib(32) en a 39 millions)
 const FIB15_K: [u64; 3] = [
     0x4000000000000000, 0x3ff0000000000000, 0x402e000000000000
@@ -137,23 +137,22 @@ fn run(code: ptr<u32>, k: ptr<u64>, entry: ptr<u32>, slots: ptr<u64>, room: u64)
     b[0] = 0                                     // le lien du programme : pc de retour 0
     var pc: u64 = u64(entry[0])
     var ins: u64 = u64(code[pc])
-    labels H = [h_ret0, h_ret1, h_mov, h_kset, h_addvv, h_subvv, h_mulvv, h_divvv, h_addvn, h_subvn, h_mulvn, h_divvn, h_subnv, h_divnv, h_unm, h_islt, h_isge, h_isle, h_isgt, h_iseq, h_isne, h_ist, h_isf, h_jmp, h_fori, h_forl, h_tnew, h_tgetv, h_tsetv, h_len, h_call, h_print, h_not]
+    labels H = [h_ret0, h_ret1, h_mov, h_kset, h_addvv, h_subvv, h_mulvv, h_divvv, h_addvn, h_subvn, h_mulvn, h_divvn, h_subnv, h_divnv, h_unm, h_islt, h_isge, h_isle, h_isgt, h_iseq, h_isne, h_ist, h_isf, h_jmp, h_fori, h_forl, h_tnew, h_tgetv, h_tsetv, h_len, h_call, h_print, h_not, h_isltn, h_isgen, h_islen, h_isgtn, h_iseqn, h_isnen]
     // goto (ins & 255) : l'opcode masqué, une table de 256 entrées, donc sans borne ; LuaJIT : 3 ou 4
     @expect(dispatch_instrs <= 6)   // 5 sur x86, 6 sur aarch64 (adrp + add)
     while (1 == 1) {
         goto (ins & 255) H
     h_ret0:
         x = NIL
-        a = b[0]                                 // le pc de retour
+        a = b[0]                                 // le lien : pc de retour | (8 × A) << 32 (CALL)
         if (a == 0) {
             return (0, nout)
         }
         b[0] = x
-        ins = u64(code[a - 1])                   // le CALL : où commençait ce cadre
-        x = u64(b) - (ins >> 8 & 255) * 8      // pas de ptr -= n : l'adresse, recalculée
+        x = u64(b) - (a >> 32)                   // le cadre de l'appelant, sans relire le CALL
         b = ptr<u64>(x)
         fb = ptr<f64>(x)
-        pc = a
+        pc = a & 0xffffffff
         ins = u64(code[pc])
         goto (ins & 255) H
     h_ret1:
@@ -164,11 +163,10 @@ fn run(code: ptr<u32>, k: ptr<u64>, entry: ptr<u32>, slots: ptr<u64>, room: u64)
             return (0, nout)
         }
         b[0] = x                                 // la case A de l'appelant
-        ins = u64(code[a - 1])
-        x = u64(b) - (ins >> 8 & 255) * 8      // pas de ptr -= n : l'adresse, recalculée
+        x = u64(b) - (a >> 32)                   // pas de ptr -= n : l'adresse, recalculée
         b = ptr<u64>(x)
         fb = ptr<f64>(x)
-        pc = a
+        pc = a & 0xffffffff
         ins = u64(code[pc])
         goto (ins & 255) H
     h_mov:
@@ -633,15 +631,14 @@ fn run(code: ptr<u32>, k: ptr<u64>, entry: ptr<u32>, slots: ptr<u64>, room: u64)
         goto (ins & 255) H
     h_call:                                      // le cadre appelé commence à la case A
         a = ins >> 8 & 255
-        c = ins >> 16
-        b[a] = pc + 1                            // son lien : le pc de retour
+        b[a] = (pc + 1) | a << 35                // son lien : le pc de retour, et 8 × A (le recul du cadre)
         b += a
         fb += a
         @cold
         if (u64(b) > lim) {
             return (E_STACK | pc << 8, nout)
         }
-        pc = u64(entry[c])
+        pc = ins >> 16                           // D : le pc d'entrée de l'appelée (appel statique, luac.py)
         ins = u64(code[pc])
         goto (ins & 255) H
     h_print:
@@ -662,6 +659,88 @@ fn run(code: ptr<u32>, k: ptr<u64>, entry: ptr<u32>, slots: ptr<u64>, room: u64)
             b[a] = FALSE
         }
         pc += 1
+        ins = u64(code[pc])
+        goto (ins & 255) H
+    h_isltn:                                     // A op K[D] : la constante lue dans fk, sans KSET
+        a = ins >> 8 & 255
+        c = ins >> 16
+        @cold
+        if (b[a] >= tags) {
+            return (E_COMPARE | pc << 8, nout)
+        }
+        if (fb[a] >= fk[c]) {                    // saute quand la comparaison échoue, NaN compris (ISGE)
+            pc += 2
+        } else {
+            pc = u64(code[pc + 1])
+        }
+        ins = u64(code[pc])
+        goto (ins & 255) H
+    h_isgen:
+        a = ins >> 8 & 255
+        c = ins >> 16
+        @cold
+        if (b[a] >= tags) {
+            return (E_COMPARE | pc << 8, nout)
+        }
+        if (fb[a] < fk[c]) {
+            pc += 2
+        } else {
+            pc = u64(code[pc + 1])
+        }
+        ins = u64(code[pc])
+        goto (ins & 255) H
+    h_islen:
+        a = ins >> 8 & 255
+        c = ins >> 16
+        @cold
+        if (b[a] >= tags) {
+            return (E_COMPARE | pc << 8, nout)
+        }
+        if (fb[a] > fk[c]) {
+            pc += 2
+        } else {
+            pc = u64(code[pc + 1])
+        }
+        ins = u64(code[pc])
+        goto (ins & 255) H
+    h_isgtn:
+        a = ins >> 8 & 255
+        c = ins >> 16
+        @cold
+        if (b[a] >= tags) {
+            return (E_COMPARE | pc << 8, nout)
+        }
+        if (fb[a] <= fk[c]) {
+            pc += 2
+        } else {
+            pc = u64(code[pc + 1])
+        }
+        ins = u64(code[pc])
+        goto (ins & 255) H
+    h_iseqn:                                     // A == K[D], un nombre : faux si A n'en est pas un
+        a = ins >> 8 & 255
+        c = ins >> 16
+        if (b[a] < tags) {
+            if (fb[a] == fk[c]) {
+                pc = u64(code[pc + 1])
+                ins = u64(code[pc])
+                goto (ins & 255) H
+            }
+        }
+        pc += 2
+        ins = u64(code[pc])
+        goto (ins & 255) H
+    h_isnen:
+        a = ins >> 8 & 255
+        c = ins >> 16
+        if (b[a] < tags) {
+            if (fb[a] == fk[c]) {
+                pc += 2
+                ins = u64(code[pc])
+                goto (ins & 255) H
+            }
+        }
+        pc = u64(code[pc + 1])
         ins = u64(code[pc])
         goto (ins & 255) H
     }
