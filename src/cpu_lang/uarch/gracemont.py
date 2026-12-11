@@ -89,6 +89,8 @@ GRACEMONT = Uarch(
     datapath_bits=128,
     pmu_device="cpu_atom",
     ports_at_alloc=True,
+    # the same loop: learned up to P = 44, missed from P = 48 (lengths searched to give the same bounds)
+    tage_histories=(5, 15, 36, 88),
     port_names=NAMES,
     port_classes={"alu": ALU, "branch": JUMP, "vector": VECTOR},
     sources=("uops.info (ADL-E)", "Intel, optimization manual (E-core)", "Chips and Cheese, Gracemont"),

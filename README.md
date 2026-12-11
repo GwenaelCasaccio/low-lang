@@ -2765,12 +2765,41 @@ petites boucles mesuraient 2 cycles là où le modèle en donnait 1 à 1,6. Micr
   luavm sur l'E-core avec le décodage `al`/`ah` (plus d'emplacements `fe_bound.decode`) ne se
   reproduit pas isolément.
 
+**Le prédicteur aux compteurs** (`branch-misses`). Une boucle dont un saut est pris sauf une
+fois tous les P tours (deux sauts par tour) :
+
+| P (tours)         | 16    | 24    | 32    | 41    | 44    | 48    | 64    |
+|-------------------|------:|------:|------:|------:|------:|------:|------:|
+| Golden Cove : manqués par période | 0,005 | 0,028 | 0,79 | 1,01 | 0,90 | 1,02 | 1,02 |
+| Gracemont         | 0,006 | 0,009 | 0,011 | 0,015 | 0,016 | 1,33 | 1,11 |
+
+- **l'historique du modèle était trop long** : son TAGE (historiques de 5, 15, 44 et 130
+  issues) apprenait jusqu'à P = 65. `overflow.cl` `count_overflows` (x *= 3, remis à 1 tous
+  les 41 tours) y perdait sa chaîne de `mul` à chaque remise à 1 bien prédite : 2,21 cycles
+  simulés, 3,7 à 4,25 mesurés, 0,01 saut mal prédit pour 0,025. Chaque cœur a maintenant ses
+  longueurs (`tage_histories`), cherchées pour donner les mêmes bornes : Golden Cove
+  (4, 10, 22, 46), Gracemont (5, 15, 36, 88). Gracemont retient deux fois plus loin que
+  Golden Cove. `count_overflows` : 4,51 cycles, 0,03 saut mal prédit par itération.
+- **un appel répété est connu du prédicteur** : le harnais de `bench` rappelle la fonction avec
+  les mêmes données, et le cœur retient ses sauts d'un appel à l'autre. La simulation de
+  `bench` passe donc deux fois les issues dans le prédicteur et compte la seconde
+  (`repeated`) ; `cpu-lang sim` garde un seul passage (des données vues une fois). `luavm` :
+  0,054 saut mal prédit par itération à froid, 0,022 ainsi, 0,005 mesuré ; 5,35 cycles → 4,72,
+  mesuré 4,60.
+- **non reproduit** : `run_switch` (l'interprète de Collatz de `vm.cl`) rate 31 fois par appel
+  le test de parité (113 issues, sans période), même au second passage ; le cœur en rate
+  environ 5. Il retient une suite que le modèle, dont l'historique ne garde que des bits
+  pris / non pris, ne peut pas distinguer en 46 issues ; le vrai historique est un chemin de
+  sauts pris (adresses et cibles), plus riche à longueur égale. Y verser les cibles des sauts
+  indirects n'aide pas.
+
 **`run_switch` aux compteurs** (`vm.cl`, Golden Cove : 6,7 cycles par itération mesurés,
 4,7 simulés). Les compteurs lus autour des seuls appels (pas la calibration du harnais, qui
 est une chaîne de `add` : elle domine un `perf stat` du programme entier et fausse le topdown)
 disent où passe le temps, par itération :
 - **0,01 saut mal prédit**, pour 0,107 simulés : l'écart n'est pas là, le prédicteur du
-  modèle est même trop pessimiste ;
+  modèle est même trop pessimiste (voir « le prédicteur aux compteurs » : c'est la parité de
+  Collatz, que le cœur retient d'un appel à l'autre) ;
 - **1,8 cycle de bascule du cache d'uops vers le décodeur** (`dsb2mite_switches.penalty_cycles`),
   1,2 uop sur 11 venant du décodeur classique (`idq.mite_uops`), alors que le simulateur dit
   que le code « tient dans l'uop cache ». `frontend_retired.dsb_miss` les place toutes dans

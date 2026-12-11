@@ -127,6 +127,9 @@ class Uarch:
     imm_fold_limit: int = 0
     # the port of a uop is chosen at allocation (the least queued one), not when it executes
     ports_at_alloc: bool = False
+    # global history lengths (conditional outcomes) of the TAGE model's tagged tables; () the
+    # predictor's default (5, 15, 44, 130). The longest bounds the period of a pattern it learns
+    tage_histories: tuple[int, ...] = ()
     imm_fold_ports: frozenset[int] = frozenset()
     decode_width: int = 4  # legacy decoders: instructions/cycle
     fetch_bytes: int = 16  # legacy decode: bytes fetched per cycle (aligned window)

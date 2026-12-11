@@ -582,7 +582,9 @@ def measure_whole(
     # a long run (regvm, Collatz: 5.8 cycles simulated on 200 iterations, 4.0 on 10 000, 4.2 measured)
     simulate = simulate or min(counts[main], DEFAULT_SIMULATED)
     options = {} if predictor_kind is None else {"predictor_kind": predictor_kind}
-    report = analyze_loop(fn, loops[main], ua, simulate, program=program, **options)  # type: ignore[arg-type]
+    # the harness calls it again and again with the same data: the predictors know its branches
+    # (luavm: 0.054 mispredictions per iteration simulated cold, 0.022 warm, 0.005 measured)
+    report = analyze_loop(fn, loops[main], ua, simulate, program=program, repeated=True, **options)  # type: ignore[arg-type]
     threads = fn.data.get("threads", 1)
     if fn.data.get("smt", 1) > 1 and (twin := siblings(cpu)):  # the two hyperthreads of one core
         team = [cpu, twin[0]]  # (a core without SMT: two cores, as the simulation does)

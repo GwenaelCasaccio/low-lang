@@ -26,15 +26,26 @@ def mispredictions(
     outcomes: Iterable[tuple[int, int, bool]],
     history_bits: int = 14,
     targets: dict[int, int] | None = None,
+    *,
+    histories: tuple[int, ...] | None = None,
+    passes: int = 1,
 ) -> list[bool]:
     """One flag per outcome (iteration, branch index, taken): True when the prediction was wrong.
     `targets`: outcomes that are indirect jumps (a match), by position -> the entry taken; their
-    target is predicted by Indirect (the conditional predictor does not see them)."""
+    target is predicted by Indirect (the conditional predictor does not see them). `histories`:
+    the global history lengths of TAGE's tagged tables (the core's, default Tage.HISTORIES).
+    `passes`: the outcomes seen that many times, the last pass counted (a call repeated with the
+    same data: the predictor learned it during the previous ones)."""
+    if passes > 1:
+        once = list(outcomes)
+        n = len(once)
+        again = {k + p * n: v for p in range(passes) for k, v in (targets or {}).items()}
+        return mispredictions(kind, once * passes, history_bits, again, histories=histories)[-n:] if n else []
     if kind not in PREDICTORS:
         raise ValueError(f"prédicteur inconnu '{kind}' ({', '.join(PREDICTORS)})")
     targets = targets or {}
     indirect = Indirect(with_history=kind == "tage")
-    tage = Tage() if kind == "tage" else None
+    tage = Tage(histories) if kind == "tage" else None
     size = 1 << history_bits
     mask = size - 1
     table = [2] * size  # weakly taken
@@ -146,13 +157,15 @@ class _Entry:
 
 
 class Tage:
-    HISTORIES = (5, 15, 44, 130)
+    HISTORIES: tuple[int, ...] = (5, 15, 44, 130)
     INDEX_BITS = 10  # 1K entries per tagged table
     TAG_BITS = 9
     BASE_BITS = 12  # 4K bimodal counters
     RESET_PERIOD = 1 << 18  # branches between two halvings of the useful counters
 
-    def __init__(self) -> None:
+    def __init__(self, histories: tuple[int, ...] | None = None) -> None:
+        if histories:
+            self.HISTORIES = histories
         self.base = [2] * (1 << self.BASE_BITS)
         self.tables = [[_Entry() for _ in range(1 << self.INDEX_BITS)] for _ in self.HISTORIES]
         self.history = 0  # global history, newest outcome in bit 0

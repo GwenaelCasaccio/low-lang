@@ -88,6 +88,9 @@ GOLDEN_COVE = Uarch(
     # measured (uops_executed.thread, uops_issued.any): n `add reg, 1` per turn, one alone is
     # executed, 2 of 8 and 3.8 of 16 too (about one per cycle); add reg, 2047 and beyond: never
     # folded (127 and 1000: in part, here folded)
+    # a branch taken once every P turns of a loop (2 branches per turn): learned up to P = 24,
+    # missed once per period from P = 32 (branch-misses); lengths searched to give the same bounds
+    tage_histories=(4, 10, 22, 46),
     imm_fold_limit=1023,
     imm_fold_ports=frozenset({0, 1, 5, 6, 11}),
     # uops_dispatched.port_* (event 0xb2): some counters cover several ports

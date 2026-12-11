@@ -611,8 +611,10 @@ def analyze_loop(
     predictor_kind: str = predictor.DEFAULT,
     source: Source = Source.AUTO,
     program: Program | None = None,
+    repeated: bool = False,
 ) -> LoopReport:
-    """`program`: the whole program, to follow calls into other functions."""
+    """`program`: the whole program, to follow calls into other functions. `repeated`: the call
+    comes back with the same data (bench): the predictor saw its branches the previous times."""
     errors: list[str] = []
     try:
         code = loop_code(fn, loop, program)
@@ -694,7 +696,13 @@ def analyze_loop(
 
         converted = {it: to_path(run.paths[it]) for it in set(window)}
         paths = [converted[it][0] for it in window]
-        misses = predictor.mispredictions(predictor_kind, run.branches, targets=run.targets)
+        misses = predictor.mispredictions(
+            predictor_kind,
+            run.branches,
+            targets=run.targets,
+            histories=ua.tage_histories or None,
+            passes=2 if repeated else 1,
+        )
         by_it: dict[int, list[int]] = {}  # iteration -> occurrence numbers (among its jumps) mispredicted
         seen: dict[int, int] = {}
         for (it, _, _), miss in zip(run.branches, misses, strict=True):
@@ -863,7 +871,7 @@ def analyze_loop(
         # the same loop on one core alone: what N cores reach together, against it
         alone = analyze_loop(
             fn, loop, ua, iterations, data={**(data or {}), "threads": 1, "smt": 1}, warm=warm, prefetch=prefetch,
-            predictor_kind=predictor_kind, source=source, program=program,
+            predictor_kind=predictor_kind, source=source, program=program, repeated=repeated,
         )  # fmt: skip
         metrics["scaling"] = threads * alone.cycles_per_iter / max(report.cycles_per_iter, _EPS)
     metrics["atomics_per_iter"] = sum(
