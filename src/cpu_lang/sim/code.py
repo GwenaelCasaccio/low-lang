@@ -92,6 +92,8 @@ def loop_code(fn: IrFunction, loop: IrLoop, program: Program | None = None) -> C
         if name is None or name in seen:
             continue
         if program is not None and name in program.externs:
+            if loop.has_branches:  # perhaps on a path never taken (a slow path): the interpreter decides
+                continue
             raise CodeError(
                 f"appel de '{name}' (externe, libc) : son code n'est pas connu, la boucle n'est pas simulée"
             )

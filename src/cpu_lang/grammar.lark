@@ -58,7 +58,9 @@ target_decl: "target" NAME ("uarch" NAME)? _NL
          | "uarch" NAME _NL -> uarch_decl   // the core simulated, the instruction set left open
 
 // the expects first share the prefix of struct_decl and schedule (LALR): after a @data, any order
-function: expect* ((data_attr | overflow_attr) (data_attr | overflow_attr | expect)*)? "fn" NAME "(" [param ("," param)*] ")" ret_type? block _NL
+function: expect* ((data_attr | overflow_attr | hot_attr) (data_attr | overflow_attr | hot_attr | expect)*)? "fn" NAME "(" [param ("," param)*] ")" ret_type? block _NL
+// @hot(pc, op): never evicted, callee-saved registers first if the function calls (checked: in_register)
+hot_attr: "@hot" "(" NAME ("," NAME)* ")" _NL
 // @overflow(check): each integer + - * of the function stops the program when it overflows
 overflow_attr: "@overflow" "(" NAME ")" _NL
 ret_type: "->" kind                                   // fn f(x: f32) -> f32

@@ -1586,8 +1586,13 @@ def _check_in_register(f: s.Function, fn: _Fn) -> list[tuple[int, str]]:
     Integers and scalar floats go to the callee-saved registers (x19-x28, d8-d15) in the order
     of declaration, parameters first; the next ones live in the frame. A vector has a register
     of its own, saved to the frame around each call (no v register survives one whole)."""
-    pairs, out = sema_checks.in_register_names(f)
-    for e, name in pairs:
+    limits = {"entières": (len(AARCH64.saved_gpr), "x19 à x28, préservés"), "flottantes": (len(FP_SAVED), "d8 à d15"),
+              "vecteurs": (len(FP_TEMPS) - 4, "v16 à v31, quatre gardés pour les calculs")}  # fmt: skip
+    if too_many := sema_checks.check_hot_count(f, limits):
+        return too_many
+    claims, out = sema_checks.in_register_names(f)
+    for c in claims:
+        name, label = c.name, c.label
         home = fn.homes.get(name)
         if isinstance(home, int):
             t = fn.types[name]
@@ -1600,9 +1605,9 @@ def _check_in_register(f: s.Function, fn: _Fn) -> list[tuple[int, str]]:
                     f"les {len(used)} registres préservés ({pool}) vont aux premières déclarées, paramètres "
                     f"d'abord : {', '.join(same)} ; déclarer '{name}' plus tôt lui en donnerait un"
                 )
-            out.append((e.line, f"@expect({e}) : '{name}' en pile ([sp + {fn.slot(home)}]) : {why}"))
+            out.append((c.line, f"{label} : '{name}' en pile ([sp + {fn.slot(home)}]) : {why}"))
         elif name in fn.vec_spill:
-            out.append((e.line, f"@expect({e}) : '{name}' sauvée en pile autour de chaque appel "
+            out.append((c.line, f"{label} : '{name}' sauvée en pile autour de chaque appel "
                                 f"([sp + {fn.vec_spill[name]}]) : aucun registre v ne survit entier à un appel "
                                 "(AAPCS64 : seules les moitiés basses de v8 à v15)"))  # fmt: skip
     return out
@@ -1620,9 +1625,11 @@ def lower(f: s.Function, signatures: dict[str, s.Function], globals_: dict[str, 
     for p in f.params:
         if p.pin is not None:
             raise _not_yet(p.line, f"le paramètre '{p.name}: {p.pin}' (un registre x86)")
-        fn.declare(p.name, p.kind, p.line)
-    for d in _walk(f.body):
-        fn.declare(d.name, d.kind, d.line)
+    decls = [(p.name, p.kind, p.line) for p in f.params] + [(d.name, d.kind, d.line) for d in _walk(f.body)]
+    # @hot(pc, op): declared first, they take the callee-saved registers before the others
+    decls.sort(key=lambda d: d[0] not in f.hot)
+    for name, kind, line in decls:
+        fn.declare(name, kind, line)
     if f.ret is not None and exprs.type_of(f.ret) is None and exprs.ret_kinds(f.ret) is None:
         raise _not_yet(f.line, f"le résultat {f.ret}")
     if _is_vec(rt := exprs.type_of(f.ret or "")) and rt is not None:

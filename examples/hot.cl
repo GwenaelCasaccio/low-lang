@@ -1,0 +1,97 @@
+// @hot(...) : des variables que l'allocateur n'évince jamais.
+//
+// L'allocateur classe les variables par leurs occurrences, chacune pesant 8^profondeur de
+// boucle. Il ne sait pas quel chemin s'exécute : ici, le chemin rare (un if jamais vrai) nomme
+// huit variables, trois fois chacune, et le chemin de chaque tour n'en nomme que quatre (hits,
+// i, a, n). Comme le chemin rare appelle une fonction externe, tout ce qui vit à travers cet
+// appel a besoin d'un des 6 registres préservés (rbx, rbp, r12 à r15). Le classement les donne
+// au chemin rare : hits, i et a finissent en pile, et chaque tour relit et réécrit la pile.
+//
+// @hot(hits, i, a, n) les fait passer d'abord. C'est vérifié : si l'un d'eux ne peut pas
+// rester en registre, la compilation échoue en disant pourquoi (comme
+// @expect(in_register(...))). Sans @hot, l'allocation ne change pas.
+//
+// Mesuré sur un i7-1260P (cpu-lang bench examples/hot.cl --uarch all), en cycles par tour :
+//   quiet       4,05 sur le P-core, 5,01 sur l'E-core (simulé 8 : le simulateur surestime
+//               le transfert store→load d'une variable en pile)
+//   quiet_hot   1,22 sur le P-core, 2,12 sur l'E-core (simulé 2)
+// Sur aarch64, les variables @hot prennent x19 à x28 avant les autres.
+
+extern fn labs(x: i64) -> i64
+
+@data(n = 4096, a = uniform(0, 1000))
+fn quiet(a: ptr<u64>, n: u64) -> u64 {
+    var v0: u64 = a[0]
+    var v1: u64 = a[1]
+    var v2: u64 = a[2]
+    var v3: u64 = a[3]
+    var v4: u64 = a[4]
+    var v5: u64 = a[5]
+    var v6: u64 = a[6]
+    var v7: u64 = a[7]
+    var hits: u64 = 0
+    var i: u64 = 0
+    @expect(golden_cove: cycles_per_iter >= 3)   // hits, i et a en pile
+    do {
+        hits += a[i]                    // le chemin de chaque tour
+        if (a[i] == 7777) {             // le chemin rare : jamais avec ces données
+            v0 = v0 + v1 + v2
+            v1 = v1 + v2 + v3
+            v2 = v2 + v3 + v4
+            v3 = v3 + v4 + v5
+            v4 = v4 + v5 + v6
+            v5 = v5 + v6 + v7
+            v6 = v6 + v7 + v0
+            v7 = v7 + v0 + v1
+            v0 = u64(labs(i64(v0)))     // un appel externe : il peut écrire tous les caller-saved
+        }
+        i += 1
+    } while (i < n)
+    return hits + v0 + v1 + v2 + v3 + v4 + v5 + v6 + v7
+}
+
+@data(n = 4096, a = uniform(0, 1000))
+@hot(hits, i, a, n)
+fn quiet_hot(a: ptr<u64>, n: u64) -> u64 {
+    var v0: u64 = a[0]
+    var v1: u64 = a[1]
+    var v2: u64 = a[2]
+    var v3: u64 = a[3]
+    var v4: u64 = a[4]
+    var v5: u64 = a[5]
+    var v6: u64 = a[6]
+    var v7: u64 = a[7]
+    var hits: u64 = 0
+    var i: u64 = 0
+    @expect(in_register(hits, i))
+    @expect(cycles_per_iter <= 2.5)
+    do {
+        hits += a[i]                    // le chemin de chaque tour
+        if (a[i] == 7777) {             // le chemin rare : jamais avec ces données
+            v0 = v0 + v1 + v2
+            v1 = v1 + v2 + v3
+            v2 = v2 + v3 + v4
+            v3 = v3 + v4 + v5
+            v4 = v4 + v5 + v6
+            v5 = v5 + v6 + v7
+            v6 = v6 + v7 + v0
+            v7 = v7 + v0 + v1
+            v0 = u64(labs(i64(v0)))     // un appel externe : il peut écrire tous les caller-saved
+        }
+        i += 1
+    } while (i < n)
+    return hits + v0 + v1 + v2 + v3 + v4 + v5 + v6 + v7
+}
+
+test "le chemin rare et le chemin chaud donnent le même résultat" {
+    var a: [u64; 16]
+    var k: u64 = 0
+    while (k < 16) {
+        a[k] = k
+        k += 1
+    }
+    assert(quiet(a, 16) == quiet_hot(a, 16))
+    assert(quiet(a, 16) == 120 + 28)
+    a[3] = 7777
+    assert(quiet(a, 16) == quiet_hot(a, 16))
+}

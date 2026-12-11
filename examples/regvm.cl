@@ -458,6 +458,8 @@ const COLLATZ_SRC = "; le plus long vol de Collatz pour un départ sous 100000 :
 // Les registres de la machine sont un tableau sur la pile ([rsp + a*8]) : un registre de la
 // machine est un accès mémoire, que le store forwarding relie à l'instruction suivante.
 @data(code = COLLATZ, mem = SUM_MEM)
+@hot(pc, w, op, a, b, c, s, code)   // le dispatch et les opérandes : jamais en pile
+@expect(in_register(pc, w, op, a, b, c, s, code))
 fn run(code: ptr<u64>, mem: ptr<u64>) -> u64 {
     var regs: [u64; 16]
     var stack: [u64; STACK]              // adresses de retour ; depth & 255 : un débordement reboucle

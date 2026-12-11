@@ -31,6 +31,11 @@ class _OverflowAttr:
     mode: str
 
 
+@dataclass(frozen=True)
+class _HotAttr:
+    names: tuple[str, ...]
+
+
 OVERFLOW_MODES = ("check", "wrap")
 
 
@@ -285,8 +290,11 @@ class _ToSyntax(Transformer[Token, s.Module]):
     def function(self, meta: Meta, ch: list[Any]) -> s.Function:
         items: tuple[tuple[str, int | s.Distribution], ...] = ()
         expects: list[s.Expect] = []
-        while ch and isinstance(ch[0], (_DataAttr, _OverflowAttr, s.Expect)):  # @data, @overflow, @expect
-            if isinstance(ch[0], s.Expect):
+        hot: tuple[str, ...] = ()
+        while ch and isinstance(ch[0], (_DataAttr, _OverflowAttr, _HotAttr, s.Expect)):  # either order
+            if isinstance(ch[0], _HotAttr):
+                hot += tuple(n for n in ch[0].names if n not in hot)
+            elif isinstance(ch[0], s.Expect):
                 if ch[0].metric != "in_register":
                     raise ParseError(f"@expect({ch[0]}) avant fn : seulement in_register(...) ; les autres "
                                      "contrats se placent avant une boucle", ch[0].line, 1)  # fmt: skip
@@ -311,7 +319,11 @@ class _ToSyntax(Transformer[Token, s.Module]):
             contents,
             ret.kind if ret is not None else None,
             expects=tuple(expects),
+            hot=hot,
         )
+
+    def hot_attr(self, meta: Meta, ch: list[Token]) -> _HotAttr:
+        return _HotAttr(tuple(str(t) for t in ch))
 
     def extern_decl(self, meta: Meta, ch: list[Any]) -> _Extern:
         name, *params = ch

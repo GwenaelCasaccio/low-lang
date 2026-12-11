@@ -716,7 +716,7 @@ def setup(fn: IrFunction, data: dict[str, int]) -> tuple[dict[str, int], list[Bu
     for name, reg in fn.params.items():
         if name in fn.stack_args:
             continue
-        info = any_reg_info(reg)
+        info = any_reg_info(reg) or any_reg_info(fn.entry_regs.get(name, ""))  # in memory: its ABI register
         assert info is not None
         if name in data:
             regs[info.canonical] = data[name] & MASK
@@ -953,6 +953,11 @@ def execute(
                 callee = _label(instr)
             for addr, size, store in machine.call():
                 record(pc, addr, size, store)
+            if callee not in labels:  # an extern on a path taken (see loop_code)
+                raise InterpError(
+                    f"ligne {instr.line}: appel de '{callee}' (externe, libc) exécuté : son code n'est pas connu, "
+                    "la boucle n'est pas simulée"
+                )
             returns.append(pc + 1)
             nxt = labels[callee]
         elif m == "ret":

@@ -149,3 +149,92 @@ def test_the_interpreter_example_keeps_its_hot_variables_in_registers_on_x86() -
     src = (EXAMPLES / "regvm.cl").read_text()
     src = src.replace("fn run(", "@expect(in_register(pc, w, op, a, b, c))\nfn run(", 1)
     assert not _compile(src)[1]
+
+
+# --- H2: @hot(...) -----------------------------------------------------------------------
+
+
+def _function(path: str, name: str, target: object = X86_64) -> tuple[Program, object]:
+    program, errors = _compile((EXAMPLES / path).read_text(), target)
+    assert not errors, errors
+    return program, next(f for f in program.functions if f.name == name)
+
+
+def test_hot_is_parsed_with_data_and_expects_in_any_order() -> None:
+    src = "@data(n = 8)\n@hot(n)\n@expect(in_register(n))\nfn f(n: u64) -> u64 {\n    return n\n}\n"
+    f = parser.parse(src).functions[0]
+    assert f.hot == ("n",) and f.data == (("n", 8),)
+    assert parser.parse("@hot(n)\n@hot(n, m)\nfn f(n: u64, m: u64) {\n    return\n}\n").functions[0].hot == ("n", "m")
+
+
+@pytest.mark.parametrize("target", TARGETS)
+def test_hot_takes_the_registers_from_the_rare_path(target: object) -> None:
+    src = (EXAMPLES / "hot.cl").read_text()
+    _, errors = _compile(src.replace("@hot(hits, i, a, n)\n", ""), target)  # quiet_hot without @hot
+    assert any("'hits' " in e and "en pile" in e for e in errors), errors  # its @expect(in_register) fails
+    assert not _compile(src, target)[1]
+
+
+@pytest.mark.parametrize(
+    ("name", "ua_measured"),
+    [("quiet", (4.05, 5.01)), ("quiet_hot", (1.22, 2.12))],  # i7-1260P: P-core, E-core
+)
+def test_hot_example_cycles(name: str, ua_measured: tuple[float, float]) -> None:
+    from cpu_lang.uarch import GRACEMONT
+
+    program, f = _function("hot.cl", name)
+    for ua, measured in zip((GOLDEN_COVE, GRACEMONT), ua_measured, strict=True):
+        r = analyze_loop(f, f.loops()[0], ua, 200, program=program)  # type: ignore[arg-type, attr-defined]
+        assert r.memory_error is None  # the extern call is on a path never taken: simulated
+        # the spilled version is overestimated (store->load forwarding: 8 simulated, 4 to 5 measured)
+        assert measured * 0.9 <= r.cycles_per_iter <= measured * (2.0 if name == "quiet" else 1.7)
+
+
+def test_without_hot_the_allocation_is_unchanged() -> None:
+    src = (EXAMPLES / "regvm.cl").read_text()
+    with_hot = _compile(src)[0]
+    without = _compile(src.replace("@hot(pc, w, op, a, b, c, s, code)", "", 1))[0]
+    run = [next(f for f in p.functions if f.name == "run") for p in (with_hot, without)]
+    assert run[0].code()[0] == run[1].code()[0]  # x86: everything fitted already, nothing moves
+
+
+def test_hot_first_on_aarch64() -> None:
+    src = (EXAMPLES / "regvm.cl").read_text()
+    assert not _compile(src, AARCH64)[1]  # pc, w, op... in x19-x28
+    errors = _compile(src.replace("@hot(pc, w, op, a, b, c, s, code)", "", 1), AARCH64)[1]
+    assert any("'w' en pile" in e for e in errors)  # its @expect(in_register(...)) without @hot
+
+
+@pytest.mark.parametrize("target", TARGETS)
+def test_more_hot_variables_than_registers(target: object) -> None:
+    names = [f"v{k}" for k in range(16)]
+    decl = "\n".join(f"    var {n}: u64 = {k}" for k, n in enumerate(names))
+    src = f"@hot({', '.join(names)})\nfn f() -> u64 {{\n{decl}\n    return {' + '.join(names)}\n}}\n"
+    errors = _compile(src, target)[1]
+    assert any("16 variables entières chaudes" in e and "registres" in e for e in errors), errors
+
+
+def test_hot_names_are_checked() -> None:
+    errors = _compile("@hot(nope)\nfn f(n: u64) -> u64 {\n    return n\n}\n")[1]
+    assert errors == ["@hot(nope) : 'nope' n'est ni un paramètre ni une variable de f"]
+
+
+def test_an_extern_call_taken_stops_the_simulation() -> None:
+    src = (EXAMPLES / "hot.cl").read_text().replace("a = uniform(0, 1000))\n@hot", "a = uniform(7777, 7777))\n@hot")
+    program, errors = _compile(src)
+    assert not errors
+    f = next(f for f in program.functions if f.name == "quiet_hot")
+    r = analyze_loop(f, f.loops()[0], GOLDEN_COVE, 50, program=program)
+    assert r.memory_error is not None and "appel de 'labs' (externe, libc) exécuté" in r.memory_error
+
+
+def test_the_hot_example_runs() -> None:
+    import shutil
+
+    from cpu_lang import testing
+
+    if shutil.which("cc") is None:
+        pytest.skip("cc absent")
+    outcomes, diags, _ = testing.run(EXAMPLES / "hot.cl")
+    assert not [d for d in diags if d.level is Level.ERROR]
+    assert outcomes and all(o.ok for o in outcomes)

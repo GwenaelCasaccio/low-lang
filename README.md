@@ -275,8 +275,28 @@ fn dot(a: ptr, b: ptr, n: u64) {        // a → rdi, b → rsi, n → rdx (ABI 
   d'abord, puis vont en pile. Un vecteur y est sauvé en pile autour de chaque appel. C'est ce
   que montre le contrat sur la fonction `run` de `examples/regvm.cl` : sur x86, `pc`, `w`, `op`,
   `a`, `b` et `c` sont tous en registre ; sur aarch64, `w` et `op`, les plus chauds de
-  l'interpréteur, sont en pile, parce qu'ils sont déclarés après les dix autres. C'est la
-  raison d'être de `@hot` (étape suivante).
+  l'interpréteur, sont en pile, parce qu'ils sont déclarés après les dix autres. `@hot` règle
+  ce cas (ci-dessous).
+- **`@hot(hits, i, a)`** devant `fn` : ces variables ne sont jamais évincées. Sur x86, elles
+  passent d'abord pour les registres, préservés compris, mais seulement si l'allocation
+  normale en laissait une en pile : sans ce besoin, ou sans `@hot`, rien ne change. Sur
+  aarch64, elles prennent x19 à x28 (ou d8 à d15) avant les autres. C'est vérifié comme
+  `in_register`, et `@hot` est refusé s'il nomme plus de variables qu'il n'y a de registres
+  pour les garder. Le cas typique, `examples/hot.cl` : un chemin rare (un `if` jamais vrai,
+  avec un appel externe) nomme huit variables trois fois chacune, alors que le chemin de chaque
+  tour n'en nomme que quatre. Le classement par occurrences donne les six registres préservés
+  au chemin rare. Cycles par tour sur un i7-1260P :
+
+  | `examples/hot.cl` | P-core simulé / mesuré | E-core simulé / mesuré |
+  |---|---|---|
+  | `quiet` : `hits`, `i`, `a` en pile | 8 / 4,05 | 8 / 5,01 |
+  | `quiet_hot` : `@hot(hits, i, a, n)` | 2 / 1,22 | 2 / 2,12 |
+
+  La version en pile est surestimée, parce que le simulateur compte trop cher le transfert
+  store→load (voir « Spill visible »). Sur le N2, la simulation donne 7 puis 2. Dans
+  `examples/regvm.cl`, `@hot(pc, w, op, a, b, c, s, code)` ne change rien sur x86, où tout
+  tenait déjà. Sur aarch64, le dispatch ne passe plus par la pile : 8,03 cycles simulés par
+  instruction interprétée avant, 6,06 après.
 - **Valeur écrasée par un appel** : erreur si un registre écrit par la fonction appelée
   contient une valeur définie avant le `call` et relue après (analyse de vivacité et
   définitions atteignantes, boucles comprises). Lire `rax` après un appel sans l'avoir écrit
@@ -2555,8 +2575,12 @@ src/cpu_lang/
 - [x] Registres callee-saved (push/pop visibles) avant la pile pour les variables utilisées en boucle
 - [x] `@expect(in_register(...))` : une variable en registre dans toute la fonction, vérifié à la
   compilation (x86 et aarch64), avec l'emplacement et la raison quand ce n'est pas le cas
-- [ ] `@hot(...)` : jamais évincées, registres préservés d'abord ; `@cold` sur une branche ;
-  `@expect(dispatch_instrs <= N)` ; un sous-ensemble de Lua face à `luajit -joff`
+- [x] `@hot(...)` : jamais évincées, registres préservés d'abord, vérifié ; un appel externe sur
+  un chemin jamais pris n'empêche plus la simulation (elle s'arrête seulement s'il est exécuté)
+- [ ] `@cold` sur une branche ; `@expect(dispatch_instrs <= N)` ; un sous-ensemble de Lua face
+  à `luajit -joff`
+- [ ] aarch64 : les registres préservés vont aux premières variables déclarées, pas aux plus
+  utilisées (sans `@hot`)
 
 ## Licence
 

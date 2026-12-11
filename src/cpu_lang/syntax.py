@@ -674,6 +674,7 @@ class Function:
     module: str | None = None  # `import std.mem`: the module it comes from (None: this file)
     source: str | None = None  # ... and its file, for the diagnostics
     expects: tuple[Expect, ...] = ()  # @expect(in_register(pc)) before fn: checked at compile time
+    hot: tuple[str, ...] = ()  # @hot(pc, op): never evicted, callee-saved registers first (checked)
 
 
 @dataclass(frozen=True)

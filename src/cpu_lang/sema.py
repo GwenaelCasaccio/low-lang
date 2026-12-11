@@ -807,42 +807,85 @@ def in_register_expects(f: s.Function) -> Iterator[s.Expect]:
         yield from (e for e in getattr(st, "expects", ()) if isinstance(e, s.Expect) and e.metric == "in_register")
 
 
-def in_register_names(f: s.Function) -> tuple[list[tuple[s.Expect, str]], list[tuple[int, str]]]:
-    """(expect, variable) pairs to check, and the errors for names that are not scalar or
-    vector variables of f (an array, a global, an unknown name)."""
+@dataclass(frozen=True)
+class RegisterClaim:
+    """A variable that must stay in a register: named by @expect(in_register(...)) or @hot(...)."""
+
+    line: int
+    label: str  # "@expect(in_register(pc, op))" or "@hot(pc, op)": how the messages start
+    name: str
+
+
+def in_register_names(f: s.Function) -> tuple[list[RegisterClaim], list[tuple[int, str]]]:
+    """The variables to check, and the errors for names that are not scalar or vector
+    variables of f (an array, a global, an unknown name)."""
     kinds = {p.name: p.kind for p in f.params} | {
         st.name: st.kind for st in _statements(f.body) if isinstance(st, s.VarDecl)
     }
-    pairs: list[tuple[s.Expect, str]] = []
+    groups = [(e.line, f"@expect({e})", e.word.split(",")) for e in in_register_expects(f)]
+    if f.hot:
+        groups.insert(0, (f.line, f"@hot({', '.join(f.hot)})", list(f.hot)))
+    claims: list[RegisterClaim] = []
     errors: list[tuple[int, str]] = []
-    for e in in_register_expects(f):
-        for name in e.word.split(","):
+    for line, label, names in groups:
+        for name in names:
             kind = kinds.get(name)
             if kind is None:
-                errors.append((e.line, f"@expect({e}) : '{name}' n'est ni un paramètre ni une variable de {f.name}"))
+                errors.append((line, f"{label} : '{name}' n'est ni un paramètre ni une variable de {f.name}"))
             elif kind.startswith("["):
-                errors.append((e.line, f"@expect({e}) : '{name}' est un tableau : il vit en mémoire"))
+                errors.append((line, f"{label} : '{name}' est un tableau : il vit en mémoire"))
             else:
-                pairs.append((e, name))
-    return pairs, errors
+                claims.append(RegisterClaim(line, label, name))
+    return claims, errors
+
+
+def check_hot_count(f: s.Function, limits: dict[str, tuple[int, str]]) -> list[tuple[int, str]]:
+    """@hot: refused when it names more variables of a class than the registers that can hold
+    them for the whole function. `limits`: class ("entières", "flottantes", "vecteurs") ->
+    (registers, which ones)."""
+    kinds = {p.name: p.kind for p in f.params} | {
+        st.name: st.kind for st in _statements(f.body) if isinstance(st, s.VarDecl)
+    }
+    count: dict[str, list[str]] = {}
+    for name in f.hot:
+        t = exprs.type_of(kinds.get(name, ""))
+        if t is None:
+            continue
+        cls = "vecteurs" if t.cls is RegClass.VEC and not t.scalar else (
+            "flottantes" if t.cls is RegClass.VEC else "entières")  # fmt: skip
+        count.setdefault(cls, []).append(name)
+    out: list[tuple[int, str]] = []
+    for cls, names in count.items():
+        regs, which = limits.get(cls, (0, ""))
+        if len(names) > regs:
+            out.append((f.line, f"@hot({', '.join(f.hot)}) : {len(names)} variables {cls} chaudes "
+                                f"({', '.join(names)}) pour {regs} registres ({which})"))  # fmt: skip
+    return out
+
+
+HOT_LIMITS_X86 = {
+    "entières": (len(exprs.POOL_GPR) + len(exprs.SAVED_GPR) - 1, "rsp exclu, un gardé pour les calculs"),
+    "flottantes": (15, "xmm0 à xmm15, un gardé pour les calculs"),
+    "vecteurs": (15, "ymm0 à ymm15, un gardé pour les calculs"),
+}
 
 
 def check_in_register(f: s.Function, alloc: exprs.Allocation) -> list[tuple[int, str]]:
     """@expect(in_register(a, b)) on x86: each one in a register for the whole function."""
-    pairs, out = in_register_names(f)
+    claims, out = in_register_names(f)
     pinned = {p.name for p in f.params if p.pin is not None} | {
         st.name for st in _statements(f.body) if isinstance(st, s.VarDecl) and (st.pin or reg_info(st.kind))
     }
-    for e, name in pairs:
-        if name in pinned or name in alloc.registers:
+    for c in claims:
+        if c.name in pinned or c.name in alloc.registers:
             continue
-        if name in alloc.spills:
-            d = alloc.spills[name]
+        if c.name in alloc.spills:
+            d = alloc.spills[c.name]
             where = f"[rsp {'+' if d >= 0 else '-'} {abs(d)}]"
-            why = alloc.why.get(name, "")
-            out.append((e.line, f"@expect({e}) : '{name}' évincée en pile ({where})" + (f" : {why}" if why else "")))
-        elif name not in alloc.entry_moves:
-            out.append((e.line, f"@expect({e}) : '{name}' n'a pas de registre (type sans registre)"))
+            why = alloc.why.get(c.name, "")
+            out.append((c.line, f"{c.label} : '{c.name}' évincée en pile ({where})" + (f" : {why}" if why else "")))
+        elif c.name not in alloc.entry_moves:
+            out.append((c.line, f"{c.label} : '{c.name}' n'a pas de registre (type sans registre)"))
     return out
 
 
@@ -1466,7 +1509,7 @@ def _x86(module: s.Module, diags: list[Diagnostic], avx512: bool) -> tuple[Progr
         _check_alignment(fn, f)
         for line, msg in check_noalias(f):
             fn.error(line, msg)
-        for line, msg in check_in_register(f, fn.alloc):
+        for line, msg in check_hot_count(f, HOT_LIMITS_X86) or check_in_register(f, fn.alloc):
             fn.error(line, msg)
         for line, msg in check_own_lines(f, frozenset(g.name for g in module.globals)):
             fn.error(line, msg)

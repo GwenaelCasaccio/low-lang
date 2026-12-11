@@ -881,17 +881,25 @@ def allocate(
             regs = [c for c in caller if c not in kept]
         got, failed = color(wanted, regs, taken[cls])
         if failed:  # the most used first (uses inside loops weigh more; at equal use, the first declared)
-            hot = sorted(wanted, key=lambda n: (-weight.get(n, 0.0), order[n]))
-            got, failed = color(hot, regs, taken[cls])
+            ranked = sorted(wanted, key=lambda n: (-weight.get(n, 0.0), order[n]))
+            got, failed = color(ranked, regs, taken[cls])
+
+        def to_callee(failed: list[str], cls: RegClass = cls) -> dict[str, str]:
+            """The others: a callee-saved register if used in a loop (a push and a pop per call,
+            instead of memory accesses at each iteration), or @hot; else memory."""
+            eligible = [n for n in failed if strict or weight.get(n, 0.0) >= LOOP_WEIGHT or n in f.hot]
+            if cls is not RegClass.GPR or _no_spill(f) or not eligible:
+                return {}
+            return color(eligible, [c for c in SAVED_GPR if c not in reserved], [])[0]
+
+        got_saved = to_callee(failed)
+        if any(n in f.hot and n not in got_saved for n in failed):  # a @hot one left in memory: hot first
+            got, failed = color(sorted(wanted, key=lambda n: (n not in f.hot, -weight.get(n, 0.0), order[n])),
+                                regs, taken[cls])  # fmt: skip
+            got_saved = to_callee(sorted(failed, key=lambda n: n not in f.hot))
         chosen.update(got)
         taken[cls] += [(n, r) for n, r in got.items()]
-        # the others: a callee-saved register if used in a loop (a push and a pop per call,
-        # instead of memory accesses at each iteration), else memory
-        eligible = [n for n in failed if strict or weight.get(n, 0.0) >= LOOP_WEIGHT]
-        if cls is RegClass.GPR and not _no_spill(f) and eligible:
-            saved = [c for c in SAVED_GPR if c not in reserved]
-            got_saved, _ = color(eligible, saved, [])
-            callee.update(got_saved)
+        callee.update(got_saved)
         in_memory |= {n for n in failed if n not in callee}
     out.saved = [c for c in SAVED_GPR if c in callee.values()]
     kinds = {d.name: t.cls for d, t in auto} | {p.name: t.cls for p in f.params if (t := type_of(p.kind)) is not None}
