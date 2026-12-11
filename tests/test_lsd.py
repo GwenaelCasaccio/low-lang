@@ -38,10 +38,21 @@ def test_small_loop_without_branch_is_replayed_by_the_lsd() -> None:
     assert lsd.cycles_per_iter == pytest.approx(2.9, abs=0.15)
 
 
-def test_loops_the_lsd_cannot_replay(examples: Path) -> None:
+def test_inner_conditional_branches_are_replayed(examples: Path) -> None:
+    """Measured on Golden Cove (lsd.uops against uops_issued.any): a jcc never taken, always taken
+    or taken one time in two inside the loop, all replayed by the LSD; search.cl first_above 7.9
+    of 8.3 uops per iteration."""
     program = compile_ok((examples / "branch.cl").read_text())
     f = program.function("count_random")
     assert f is not None
     r = analyze_loop(f, f.loops()[0], GOLDEN_COVE, 100, program=program, source=Source.LSD)
-    assert r.source is Source.DSB  # an inner branch: forced LSD falls back to the automatic choice
+    assert r.source is Source.LSD
+
+
+def test_loops_the_lsd_cannot_replay(examples: Path) -> None:
+    program = compile_ok((examples / "vm.cl").read_text())
+    f = program.function("run_switch")
+    assert f is not None
+    r = analyze_loop(f, f.loops()[0], GOLDEN_COVE, 100, program=program, source=Source.LSD)
+    assert r.source is Source.DSB  # an inner jmp: forced LSD falls back to the automatic choice
     assert _report(LONG, ua=GRACEMONT).source is Source.MITE  # no LSD on Gracemont

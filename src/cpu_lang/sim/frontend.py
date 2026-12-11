@@ -1,9 +1,10 @@
 """Front-end: how instructions reach the uop queue (IDQ) in front of rename.
 
 Three sources:
-  lsd  : the loop stream detector. A loop without inner branch or call whose uops fit in
-         the IDQ is replayed from it: `issue_width` uops/cycle, across the back-edge (the
-         loop is unrolled in the queue), no uop cache, no decoders, no instruction fetch.
+  lsd  : the loop stream detector. A loop without inner jmp or call whose uops fit in
+         the IDQ is replayed from it (inner conditional branches too, taken or not):
+         `issue_width` uops/cycle, across the back-edge (the loop is unrolled in the
+         queue), no uop cache, no decoders, no instruction fetch.
          The back-edge still executes on a branch port (1 taken branch per cycle).
   dsb  : the uop cache. Delivers `dsb_width` uops/cycle; a taken branch ends the
          cycle (at most `taken_per_cycle` taken branches followed per cycle).

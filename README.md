@@ -2538,16 +2538,43 @@ Un déroulage trop généreux, une fonction appelée qui grossit, un `comptime f
 le contrat échoue (`sim` sort en 1) au lieu de laisser le front-end ralentir en silence.
 Le passage à froid (premier appel), lui, est un coût unique affiché à part.
 
-**LSD (loop stream detector).** Sur Golden Cove, une boucle sans branchement interne ni appel
+**LSD (loop stream detector).** Sur Golden Cove, une boucle sans `jmp` interne ni appel
 dont les uops tiennent dans l'IDQ (144) est rejouée depuis cette file : jusqu'à 6 uops par
-cycle, à travers le saut arrière, sans uop cache, sans décodeurs, sans lecture du L1i. Le saut
-arrière s'exécute toujours sur p6 : une itération par cycle au plus. Douze `add r, imm32`
-(7 octets, 4 par fenêtre de 32 o) coûtent 4,0 c/itér. par les décodeurs et 2,6 rejoués par le
-LSD (13 uops ALU sur 5 ports). Gracemont n'a pas de LSD dans le modèle. Les mesures
-ci-dessus montrent que le LSD rejoue aussi des boucles à sauts internes (5 blocs finis par
-un `jmp` : `lsd.uops` 12 sur 16), ce que le modèle ne fait pas.
+cycle, à travers le saut arrière, sans uop cache, sans décodeurs, sans lecture du L1i. Les
+branchements conditionnels internes ne l'en empêchent pas (mesuré, `lsd.uops` contre
+`uops_issued.any`, trois `add` et la boucle) :
 
-Non modélisés : le LSD au-delà des boucles sans saut interne, les pénalités de préfixes
+| saut interne                    | cycles | uops émises | LSD  |
+|---------------------------------|-------:|------------:|-----:|
+| aucun                           |   1,60 |        4,18 | 3,95 |
+| `jcc` jamais pris               |   1,04 |        6,07 | 6,00 |
+| `jcc` toujours pris             |   1,04 |        5,07 | 5,00 |
+| `jcc` pris une fois sur deux    |   1,59 |        5,57 | 5,50 |
+| un `jmp`                        |   1,30 |        5,07 | 4,29 |
+| cinq `jmp` (vers l'instruction suivante) | 12,0 |  9,11 | 0    |
+
+`search.cl` `first_above` sort aussi du LSD (7,9 uops sur 8,3 par itération). Le modèle rejoue
+maintenant les boucles à branchements conditionnels internes ; un `jmp` interne garde l'uop
+cache. Douze `add r, imm32` (7 octets, 4 par fenêtre de 32 o) coûtent 4,0 c/itér. par les
+décodeurs et 2,9 rejoués par le LSD (mesuré 2,86 à 2,92 : l'`add rax, 1` replié s'exécute aussi).
+Gracemont n'a pas de LSD dans le modèle.
+
+**Une boucle à cheval sur deux fenêtres de 64 o** perd en partie le LSD, au profit des
+décodeurs : six `add r, imm32` et la boucle (48 octets), 1,70 cycle tant qu'ils tiennent dans
+une fenêtre, de 1,77 à 2,40 selon l'octet de départ quand ils la débordent (`lsd.uops` de 7 à
+2,3 sur 7). `search.cl` `find` (la boucle vectorielle, 35 octets) tombe entièrement aux
+décodeurs à son adresse dans le harnais (3,0 cycles), au LSD une fois alignée sur 64
+(1,70). Non modélisé : la règle n'est pas nette (ni « toute instruction à cheval », ni « toute
+boucle sur deux fenêtres »). Le modèle simule 1,50 pour `find`, mesuré 2,0 à 2,3.
+
+**Un saut bien prédit casse une chaîne** : `overflow.cl` `count_overflows` (x *= 3, remis à 1
+au débordement, tous les 41 tours) passe de 3,06 à 2,21 cycles simulés avec le LSD, mesuré
+3,7 à 4,25. La chaîne du `mul` (4 cycles) se rompt à chaque remise à 1 : quand le prédicteur
+du modèle l'a vue venir, les tours suivants démarrent une nouvelle chaîne sans attendre
+l'ancienne. Le cœur, lui, rate chaque remise à 1 (0,025 saut mal prédit par itération, contre
+0,01 simulé) : c'est le prédicteur du modèle qui est trop bon.
+
+Non modélisés : le LSD à cheval sur deux fenêtres, les pénalités de préfixes
 changeant la longueur, les restrictions du décodeur complexe.
 
 Hypothèses actuelles : pas d'aliasing store→load, sauf sur les emplacements fixes de la pile
@@ -2774,9 +2801,8 @@ cpu-lang calibrate --uarch gracemont --method tsc  # sans droits : l'appel entie
 | `store_forward` | — (vérification) | store puis load de `[rsp - 8]`, + 1 : simulé contre mesuré |
 
 Les sondes s'enchaînent : chaque estimation est appliquée au modèle avant les suivantes (la
-macro-fusion change les uops du noyau `mispredict`). Le LSD de Golden Cove n'est pas calibré :
-dans le modèle, l'uop cache livre déjà plus que le renommage n'accepte, donc le LSD ne change
-aucun nombre de cycles (seul le compteur LSD.UOPS, non lu par le harnais, le verrait).
+macro-fusion change les uops du noyau `mispredict`). Le LSD de Golden Cove n'est pas calibré par
+`calibrate` : ses règles viennent des compteurs (`lsd.uops`, voir le front-end).
 
 Testé sans matériel (la « mesure » y est une simulation avec d'autres valeurs, retrouvées
 par l'inférence). **Exécuté sur l'i7-1260P** avec `--method tsc` (n = 100 000 tours par
@@ -2855,7 +2881,8 @@ src/cpu_lang/
 - [x] Front-end : uop cache, décodeurs legacy, sauts pris, tailles d'encodage et alignement
 - [x] LSD (capacité en uops ; boucles sans branchement interne ni appel)
 - [x] Front-end, suite : voies de l'uop cache par fenêtre de 64 o, mesurées (LSD.UOPS, IDQ.*, DSB2MITE)
-- [ ] LSD : boucles à sauts internes (mesuré : rejouées), remplacement exact des voies
+- [x] LSD : boucles à branchements conditionnels internes (mesuré : rejouées)
+- [ ] LSD à cheval sur deux fenêtres de 64 o, remplacement exact des voies
 - [x] Modèle Gracemont (E-cores) : grappes de décodeurs, 128 bits, ports déduits du débit
 - [x] Gracemont : macro-fusion (absente, confirmée) et pénalité de mauvaise prédiction (10) mesurées sur E-core
 - [ ] Prédicteur : apprentissage d'un appel à l'autre (Golden Cove retient 4096 branchements aléatoires rejoués)
