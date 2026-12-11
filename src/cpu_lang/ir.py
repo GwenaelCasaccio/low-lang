@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import functools
 from dataclasses import dataclass, field
 from enum import StrEnum
@@ -35,6 +36,8 @@ METRICS = frozenset({
     "vector_bits", "packed_ops_per_iter", "scalar_fp_per_iter",
     # the code itself (the loop and the functions it calls), laid out by GNU as
     "code_lines", "code_uops", "branch_sites", "l1i_misses_per_iter",
+    # an interpreter: the instructions from the end of a handler to the jump to the next one
+    "dispatch_instrs",
 })  # fmt: skip
 CODE_METRICS = frozenset({"code_lines", "code_uops", "branch_sites", "l1i_misses_per_iter"})
 FRONTENDS = ("lsd", "dsb", "mite")  # @expect(frontend == lsd): where the uops come from
@@ -131,6 +134,9 @@ class IrInstr:
     # the simulator does not count it as a data race
     atomic: bool = False
     section: str = ""  # lock(m[i]) { }: "acquire" (the cas that takes it), "release" (the store)
+    # @expect(dispatch_instrs <= N): on the way from a handler to the next one (the opcode, the
+    # table, the indirect jump; in a match loop, its test and the statements before the match)
+    dispatch_part: bool = False
 
 
 @dataclass(frozen=True)
@@ -205,6 +211,14 @@ def _target(instr: IrInstr) -> str | None:
 
 
 type IrNode = IrInstr | IrLoop | IrLabel
+
+
+def mark_dispatch(nodes: list[IrNode], start: int = 0, stop: int | None = None) -> None:
+    """The instructions of nodes[start:stop] are on a dispatch path (not the loops inside)."""
+    for k in range(start, len(nodes) if stop is None else stop):
+        n = nodes[k]
+        if isinstance(n, IrInstr) and not n.dispatch_part:
+            nodes[k] = dataclasses.replace(n, dispatch_part=True)
 
 
 @dataclass(frozen=True)

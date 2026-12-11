@@ -162,7 +162,7 @@ garde environ 47 tours en vol (512 uops dans le ROB) et 15 défauts ensemble, le
 | expression | `acc += x * [b + i*4]`, `h = (h ^ k) * 31 + (k >> 7)`, `[p + 8] += 1` ; voir « Couche haut niveau » |
 | instruction | mnémonique x86 Intel, opérandes = variables, registres, immédiats, `[base + index*k + disp]` |
 | boucle | `do { ... } while (i < n)` → `cmp` + `jcc` (non signé : `jb`) ; `while (signed i < n)` → `jl` |
-| contrat | `@expect(cycles_per_iter <= 1.5)`, `cycles_per_element`, `uops_per_iter`, `l1_misses_per_iter`, `mispredicts_per_iter`, `spills_per_iter`, `footprint_kib`, `useful_bytes_ratio`, `dtlb_misses_per_iter`, `page_walks_per_iter`, `store_forwards_per_iter`, `false_sharing_per_iter`, `races_per_iter`, `atomics_per_iter`, `own_lines`, `publishes(data before flag)`, `in_register(pc, op)`, `held`, `lock_shared_lines`, `scaling`, `bottleneck == ports` ; code : `code_lines`, `code_uops`, `branch_sites`, `l1i_misses_per_iter`, `frontend == lsd` ; ce qui est porté : `carried(acc) <= 2`, `@carries(i, acc)` |
+| contrat | `@expect(cycles_per_iter <= 1.5)`, `cycles_per_element`, `uops_per_iter`, `l1_misses_per_iter`, `mispredicts_per_iter`, `spills_per_iter`, `footprint_kib`, `useful_bytes_ratio`, `dtlb_misses_per_iter`, `page_walks_per_iter`, `store_forwards_per_iter`, `false_sharing_per_iter`, `races_per_iter`, `atomics_per_iter`, `own_lines`, `publishes(data before flag)`, `in_register(pc, op)`, `dispatch_instrs`, `held`, `lock_shared_lines`, `scaling`, `bottleneck == ports` ; code : `code_lines`, `code_uops`, `branch_sites`, `l1i_misses_per_iter`, `frontend == lsd` ; ce qui est porté : `carried(acc) <= 2`, `@carries(i, acc)` |
 | saut libre | `fin:` puis `jne fin`, `jmp fin` ; `@branch(taken = 5%)` devant un saut conditionnel ; un saut vers un label hors de la boucle la termine |
 | fonction typée | `fn sq(x: f32) -> f32 { return x * x }`, `y = sq(a[i])`, `f(a, n)` : arguments et résultat System V ; `ret` (et `vzeroupper` si des ymm servent) implicites en fin de fonction |
 | appel à la main | `call f` (fonction du même fichier), `push`/`pop`, `ret` |
@@ -313,6 +313,30 @@ fn dot(a: ptr, b: ptr, n: u64) {        // a → rdi, b → rsi, n → rdx (ABI 
   par-dessus le bloc un avantage que la machine ne montre pas : 1 et 1,2 cycles simulés. Sur
   aarch64, seule la disposition change, parce que les variables y sont toujours dans des
   registres préservés.
+- **`@expect(dispatch_instrs <= N)`** sur une boucle d'interpréteur : les instructions
+  exécutées entre la fin d'un gestionnaire et le saut vers le suivant. C'est le chiffre clé
+  de l'interpréteur de LuaJIT, 3 ou 4 instructions. Pour chaque saut indirect de la boucle,
+  le chemin est relu dans le code produit :
+  - `goto (op) TABLE` : l'opcode, sa borne, la table, le saut ;
+  - un `match` `@threaded` : la copie après chaque bras (latch, test de boucle recopié,
+    instructions avant le `match`, dispatch) ;
+  - une boucle `match` : le saut à la fin du `match`, le latch, le test de boucle, puis, au
+    tour suivant, ce qui précède le `match` et son dispatch.
+
+  Le plus long chemin compte, et le résultat nomme ses instructions. Les trois formes de
+  `examples/vm.cl` donnent :
+
+  | forme | x86 | aarch64 |
+  |---|---|---|
+  | `match` | 10 | 10 |
+  | `@threaded` | 9 | 9 |
+  | `goto` | 7 | 8 |
+
+  Sur x86, `goto` coûte `movzx, cmp, ja, lea, movsxd, add, jmp`. La borne (`cmp, ja`) et la
+  table relative (`lea, movsxd, add`, 32 bits par entrée, comme gcc en code indépendant de la
+  position) en font cinq ; LuaJIT n'a ni l'une ni l'autre. Sur aarch64, `adrp` et `add`
+  recalculent l'adresse de la table. `examples/regvm.cl` décode l'opcode avant le `goto`
+  (`op = w & 255`), ce qui donne 6 sur x86 et 7 sur aarch64.
 - **Valeur écrasée par un appel** : erreur si un registre écrit par la fonction appelée
   contient une valeur définie avant le `call` et relue après (analyse de vivacité et
   définitions atteignantes, boucles comprises). Lire `rax` après un appel sans l'avoir écrit
@@ -2599,7 +2623,10 @@ src/cpu_lang/
   suffisent pas (avant : les premières déclarées)
 - [ ] Un saut pris de plus par tour (sauter par-dessus un bloc) : coûteux au simulateur, pas
   mesuré sur la machine
-- [ ] `@expect(dispatch_instrs <= N)` ; un sous-ensemble de Lua face à `luajit -joff`
+- [x] `@expect(dispatch_instrs <= N)` : le chemin d'un gestionnaire au suivant, lu dans le code
+- [ ] Dispatch : supprimer la borne quand l'opcode tient dans la table (`u8` et 256 entrées),
+  garder l'adresse de la table dans un registre (aarch64 : `adrp` + `add` à chaque saut)
+- [ ] Un sous-ensemble de Lua face à `luajit -joff`
 
 ## Licence
 

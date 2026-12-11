@@ -38,6 +38,8 @@ fn run_switch(ops: ptr<u8>, args: ptr<u32>) -> u64 {
     var acc: u64 = 0
     var r: u64 = 0
     var going: u64 = 1
+    // d'un bras au suivant : jmp <fin du match>, le test de boucle, l'opcode, sa borne, la table
+    @expect(dispatch_instrs <= 10)
     while (going != 0) {
         match (ops[pc]) {
             Op.SetR => {
@@ -105,6 +107,7 @@ fn run_threaded(ops: ptr<u8>, args: ptr<u32>) -> u64 {
     var r: u64 = 0
     var going: u64 = 1
     @threaded
+    @expect(dispatch_instrs <= 9)   // le test de boucle recopié, puis le même dispatch
     while (going != 0) {
         match (ops[pc]) {
             Op.SetR => {
@@ -173,6 +176,8 @@ fn run_goto(ops: ptr<u8>, args: ptr<u32>) -> u64 {
     var r: u64 = 0
     var going: u64 = 1
     labels HANDLERS = [h_setr, h_load, h_addr, h_decr, h_jnz, h_even, h_mul3, h_half, h_incr, h_notone, h_jmp, h_halt]
+    // movzx, cmp, ja, lea, movsxd, add, jmp sur x86 (7) ; aarch64 : adrp + add pour la table (8)
+    @expect(dispatch_instrs <= 8)
     while (going != 0) {
         goto (ops[pc]) HANDLERS
     h_setr:

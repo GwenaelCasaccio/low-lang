@@ -336,3 +336,67 @@ def test_aarch64_gives_the_saved_registers_to_the_most_used() -> None:
     assert any("'hits'" in e for e in errors)  # quiet_hot's contract: the rare path's v0..v7 weigh more
     f = parser.parse(COLD).functions[0]
     assert f.body  # fewer than 10 variables: all in registers, in order of declaration, as before
+
+
+# --- H4: @expect(dispatch_instrs <= N) ----------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("target", "expected"),
+    [
+        (X86_64, {"run_switch": 10, "run_threaded": 9, "run_goto": 7}),
+        (AARCH64, {"run_switch": 10, "run_threaded": 9, "run_goto": 8}),
+    ],
+)
+def test_dispatch_paths_of_the_three_vms(target: object, expected: dict[str, int]) -> None:
+    from cpu_lang.sim.dispatch import dispatch_paths
+
+    for name, n in expected.items():
+        _, f = _function("vm.cl", name, target)
+        paths = dispatch_paths(f.loops()[0])  # type: ignore[attr-defined]
+        assert max(len(p) for p in paths) == n, name
+        assert paths[-1].instrs[-1].table is not None  # each ends with the indirect jump
+        worst = max(paths, key=len)  # @threaded: the first dispatch, at the top, is the match's own
+        assert worst.kind == {"run_switch": "match", "run_threaded": "@threaded", "run_goto": "goto"}[name]
+
+
+def test_a_switch_path_goes_through_the_loop_test() -> None:
+    from cpu_lang.sim.dispatch import dispatch_paths
+
+    _, f = _function("vm.cl", "run_switch")
+    (path,) = dispatch_paths(f.loops()[0])  # type: ignore[attr-defined]
+    mnemonics = [i.mnemonic for i in path.instrs]
+    assert mnemonics == ["jmp", "cmp", "jne", "movzx", "cmp", "ja", "lea", "movsxd", "add", "jmp"]
+
+
+def test_dispatch_contract_names_the_instructions() -> None:
+    src = (EXAMPLES / "vm.cl").read_text().replace("@expect(dispatch_instrs <= 8)", "@expect(dispatch_instrs <= 4)")
+    program, errors = _compile(src)
+    assert not errors
+    f = program.function("run_goto")
+    assert f is not None
+    r = analyze_loop(f, f.loops()[0], GOLDEN_COVE, 50, program=program)
+    (res,) = [x for x in r.expects if x.expect.metric == "dispatch_instrs"]
+    assert not res.ok and res.actual == 7
+    assert "movzx, cmp, ja, lea, movsxd, add, jmp" in res.text
+
+
+def test_dispatch_contract_without_a_dispatch() -> None:
+    src = """@data(n = 64, a = uniform(0, 9))
+fn f(a: ptr<u64>, n: u64) -> u64 {
+    var s: u64 = 0
+    var i: u64 = 0
+    @expect(dispatch_instrs <= 4)
+    do {
+        s += a[i]
+        i += 1
+    } while (i < n)
+    return s
+}
+"""
+    program, errors = _compile(src)
+    assert not errors
+    f = program.functions[0]
+    r = analyze_loop(f, f.loops()[0], GOLDEN_COVE, 50, program=program)
+    (res,) = r.expects
+    assert not res.ok and "aucun saut indirect" in res.text

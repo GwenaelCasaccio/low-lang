@@ -478,6 +478,8 @@ fn run(code: ptr<u64>, mem: ptr<u64>) -> u64 {
     var w: u64 = code[0]
     var op: u64 = w & 255
     labels H = [h_halt, h_li, h_mov, h_add, h_addi, h_sub, h_subi, h_mul, h_muli, h_divu, h_remu, h_and, h_or, h_xor, h_shli, h_shri, h_jmp, h_beq, h_bne, h_bltu, h_beqz, h_bnez, h_load, h_store, h_call, h_ret, h_print, h_shl, h_shr]
+    // l'opcode est déjà décodé (op = w & 255) : la borne, la table, le saut ; 6 sur x86, 7 sur aarch64
+    @expect(dispatch_instrs <= 7)
     while (1 == 1) {
         goto (op) H
     h_li:

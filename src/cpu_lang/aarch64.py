@@ -46,6 +46,7 @@ from cpu_lang.ir import (
     MemOp,
     Program,
     RegOp,
+    mark_dispatch,
 )
 from cpu_lang.registers import ZERO_REGISTER, RegClass, reg_info
 from cpu_lang.target import AARCH64
@@ -1250,7 +1251,9 @@ class _Fn:
             case s.Goto(value, labels):  # goto *table[v]: an index outside the table goes on
                 after = self.label("goto")
                 jumps = {k: f".L{self.f.name}_{name}" for k, name in enumerate(labels)}
+                start = len(self.out)
                 self.dispatch(value, jumps, after, f"goto ({value})", handler=bool(self.loops))
+                mark_dispatch(self.out, start)
                 self.place(after)
             case s.Match(value, arms):
                 for line, msg in st.misuse:
@@ -1266,15 +1269,19 @@ class _Fn:
                             raise UnsupportedError(arm.line, f"match : la valeur {v.value} apparaît deux fois")
                         cases[v.value] = label
                 default = next((lb for arm, lb in zip(arms, targets, strict=True) if not arm.values), end)
+                start = len(self.out)
                 self.dispatch(value, cases, default, f"match ({value})")
+                mark_dispatch(self.out, start)
                 shared = self.tables[-1] if self.out[-1].table is not None else None  # type: ignore[union-attr]
                 for k, (arm, label) in enumerate(zip(arms, targets, strict=True)):
                     self.place(label)
                     self.block(arm.body)
+                    start = len(self.out)
                     if id(st) in self.threads:
                         self.thread(st, cases, default, shared, k)
                     else:
                         self.emit("b", LabelOp(end))
+                    mark_dispatch(self.out, start)
                 self.place(end)
             case s.Assign(s.Index() as idx, op, value) if op in {*_INT_OPS, *_FP_OPS, ">>", "%"}:
                 self.store_index(idx, s.BinOp(op, idx, value))
@@ -1458,9 +1465,16 @@ class _Fn:
         self.loops.append((end, step))
         self.block(body)
         self.loops.pop()
+        switch = not threaded and bool(body) and isinstance(body[-1], s.Match)
+        if switch:  # a match loop: from an arm to the next, the statements before the match too
+            top_end = next((k for k, n in enumerate(self.out) if isinstance(n, IrInstr) and n.dispatch_part), 0)
+            mark_dispatch(self.out, 0, top_end)
+        start = len(self.out)
         self.place(step)
         self.block(latch)
         self.jump(cond, top, when=True)
+        if switch:  # ... and the latch and the test
+            mark_dispatch(self.out, start)
         inner, self.out = self.out, outer
         self.out.append(IrLoop(top, inner, expects, line or self.line, role, elements))
         self.place(end)

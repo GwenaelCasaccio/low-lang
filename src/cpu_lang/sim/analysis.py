@@ -11,6 +11,7 @@ from cpu_lang.ir import BOTTLENECKS, CODE_METRICS, IrFunction, IrInstr, IrLoop, 
 from cpu_lang.registers import FLAGS, RegClass, any_reg_info
 from cpu_lang.sim import frontend, icache, memory, predictor
 from cpu_lang.sim.code import Code, CodeError, loop_code
+from cpu_lang.sim.dispatch import dispatch_paths
 from cpu_lang.sim.frontend import Source
 from cpu_lang.sim.interp import Execution, InterpError, execute
 from cpu_lang.sim.layout import Layout, LayoutError, code_layout
@@ -862,6 +863,8 @@ def analyze_loop(
     metrics["branches_per_iter"] = sum(
         weights[k] for k, li in enumerate(body) if any(i.mnemonic in isa.BRANCHES for i in li.instrs)
     )
+    if handlers := dispatch_paths(loop):
+        metrics["dispatch_instrs"] = float(max(len(p) for p in handlers))
     if foot is not None:  # what the loop executes, against the L1i, the uop cache, the BTB
         metrics["code_lines"] = float(foot.lines)
         metrics["code_uops"] = float(foot.uops)
@@ -901,6 +904,13 @@ def analyze_loop(
             carried = carried_variables(fn, body, fw)
             declared = set(e.word.split(","))
             report.expects.append(ExpectResult(e, 0.0, set(carried) == declared, word=", ".join(carried) or "rien"))
+        elif e.metric == "dispatch_instrs":  # the longest way from a handler to the next
+            if not handlers:
+                why = "aucun saut indirect dans la boucle : ni goto (op) TABLE, ni match par table"
+                report.expects.append(ExpectResult(e, 0.0, False, word=why))
+            else:
+                worst = max(handlers, key=len)
+                report.expects.append(ExpectResult(e, len(worst), _check(len(worst), e.op, e.value), word=worst.text))
         elif e.metric in metrics:
             actual = metrics[e.metric]
             report.expects.append(ExpectResult(e, actual, _check(actual, e.op, e.value)))

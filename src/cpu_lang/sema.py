@@ -30,6 +30,7 @@ from cpu_lang.ir import (
     Program,
     RegOp,
     StackSlot,
+    mark_dispatch,
 )
 from cpu_lang.registers import CALLEE_SAVED_SYSV, FLAGS, RegClass, needs_avx512, reg_info
 from cpu_lang.target import X86_64, Target
@@ -715,6 +716,7 @@ def _lower_match(fn: _Fn, stmt: s.Match) -> list[IrNode]:
     end = f"{base}_end"
     labels = [f"{base}_arm{j}" if arm.values else f"{base}_else" for j, arm in enumerate(stmt.arms)]
     out: list[IrNode] = list(exprs.lower_match_dispatch(fn, stmt, labels, end, f"{base}_table"))
+    mark_dispatch(out)
     thread = fn.threads.pop(id(stmt), None)
     for j, (arm, label) in enumerate(zip(stmt.arms, labels, strict=True)):
         out.append(IrLabel(label))
@@ -722,11 +724,13 @@ def _lower_match(fn: _Fn, stmt: s.Match) -> list[IrNode]:
         out += body
         last = body[-1] if body else None
         if thread is not None and not (isinstance(last, IrInstr) and last.mnemonic in {"jmp", "ret"}):
-            out += _thread_tail(fn, stmt, thread, labels, end, copy=(j, f"{base}_table{j}"))
+            tail = _thread_tail(fn, stmt, thread, labels, end, copy=(j, f"{base}_table{j}"))
+            mark_dispatch(tail)
+            out += tail
             continue
         final = j == len(stmt.arms) - 1  # the last arm falls through to the end
         if not final and not (isinstance(last, IrInstr) and last.mnemonic in {"jmp", "ret"}):
-            out.append(IrInstr("jmp", (LabelOp(end),), arm.line, "jmp <fin du match>"))
+            out.append(IrInstr("jmp", (LabelOp(end),), arm.line, "jmp <fin du match>", dispatch_part=True))
     out.append(IrLabel(end))
     return out
 
@@ -746,6 +750,7 @@ def _lower_goto(fn: _Fn, stmt: s.Goto) -> list[IrNode]:
     out: list[IrNode] = list(
         exprs.lower_match_dispatch(fn, match, labels, after, f"{base}_table", what="goto", dispatch=bool(fn.loop_stack))
     )
+    mark_dispatch(out)
     out.append(IrLabel(after))
     return out
 
@@ -1115,6 +1120,11 @@ def _lower_loop(fn: _Fn, loop: s.Loop) -> list[IrNode]:
         fn.threads[id(loop.body[-1])] = (loop, exits)
     body = _lower_block(fn, loop.body)
     fn.loop_stack.pop()
+    switch = not loop.threaded and bool(loop.body) and isinstance(loop.body[-1], s.Match)
+    if switch:  # a match loop: from an arm to the next, the statements before the match too
+        first = next((k for k, n in enumerate(body) if isinstance(n, IrInstr) and n.dispatch_part), 0)
+        mark_dispatch(body, 0, first)
+    tail_start = len(body)
     if exits.next_used:
         body.append(IrLabel(exits.next))
     body += _lower_block(fn, loop.latch)
@@ -1130,6 +1140,8 @@ def _lower_loop(fn: _Fn, loop: s.Loop) -> list[IrNode]:
     _focus(fn, loop)
     needs_exit = isinstance(c, s.BoolOp)
     body += _cond_jumps(fn, c, label, when=True, text="début de boucle", skip=exits.end)
+    if switch:  # ... and the latch and the test
+        mark_dispatch(body, tail_start)
     out: list[IrNode] = [IrLoop(label, body, loop.expects, loop.line, loop.role, loop.elements)]
     if exits.end_used or needs_exit:
         out.append(IrLabel(exits.end))
