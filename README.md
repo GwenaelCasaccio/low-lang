@@ -534,7 +534,17 @@ fn dot(a: ptr, b: ptr, n: u64) {        // a → rdi, b → rsi, n → rdx (ABI 
     décodage limité de 1 175 à 1 807 M places et la sérialisation de 237 à 397 M. Le
     `movzx ecx, ah` du début de chaque gestionnaire, juste après le chargement, ne coûte
     rien : le remplacer par `rorx` + `movzx` rend luavm plus lent partout sauf `loop` sur
-    l'E-core (jusqu'à +14 % sur le P-core), sans changer le décodage.
+    l'E-core (jusqu'à +14 % sur le P-core), sans changer le décodage. Isolé, un
+    `movzx esi, dh` après `shr rdx, 16` ne coûte rien sur Gracemont, ni en débit ni en
+    latence (voir « Gracemont aux compteurs ») : c'est dans le flot de luavm que le décodeur
+    s'en ressent.
+  - **L'instruction de retour dans le lien, écartée** : chaque mauvaise prédiction du retour
+    se paie jusqu'à la résolution du saut, qui attend trois chargements (le lien, `code[pc]`,
+    la table). `CALL` rangeant aussi l'instruction de retour dans le lien
+    (`code[pc + 1] | (pc + 1) << 32 | 8A << 48`), `RET1` n'en attend plus que deux : la
+    spéculation perdue de `fib` sur l'E-core baisse (14,3 % → 10,9 % des places), mais `CALL`
+    fait une lecture et deux opérations de plus (+5 % d'instructions) et `fib` ralentit
+    (P-core 148 → 157 M cycles, E-core 166 → 171), `sieve` inchangé.
 
   La VM a trouvé trois défauts, corrigés :
   - **l'allocateur, sans plages de vie** (une fonction à étiquettes ou `goto`), traitait un
