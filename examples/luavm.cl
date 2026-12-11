@@ -7,7 +7,7 @@
 //   cpu-lang sim examples/luavm.cl                                  (la boucle, sur fib)
 //
 // Une valeur tient dans 64 bits. Un double est lui-même. Au-dessus de TAG (0xfff9 << 48), une
-// valeur étiquetée : nil, false, true, une table (TABLE | son numéro). Les NaN de la machine
+// valeur étiquetée : nil, false, true, une table (TABLE | son adresse, 48 bits). Les NaN de la machine
 // (0xfff8 << 48, 0x7ff8 << 48) restent des nombres. Une case du cadre est lue deux fois, comme
 // dans LuaJIT : en entier pour tester l'étiquette (b[x] < TAG), en double pour calculer (fb[x],
 // le même octet vu par un ptr<f64>).
@@ -68,7 +68,7 @@ enum Op: u8 {
 }
 
 const TAG: u64 = 0xfff9000000000000      // au-dessus : une valeur étiquetée
-const TABLE: u64 = 0xfffa000000000000     // | le numéro de la table
+const TABLE: u64 = 0xfffa000000000000     // | l'adresse de son en-tête (TABS[k]), comme LuaJIT
 const NIL: u64 = 0xffffffffffffffff
 const FALSE: u64 = 0xfffffffffffffffe     // nil et false : les deux seules valeurs fausses
 const TRUE: u64 = 0xfffffffffffffffd
@@ -171,15 +171,15 @@ fn run(code: ptr<u32>, k: ptr<u64>, entry: ptr<u32>, slots: ptr<u64>, room: u64)
         goto (ins & 255) H
     h_mov:
         a = ins >> 8 & 255
-        c = ins >> 16
-        b[a] = b[c]
+        ins = ins >> 16                          // D, en place
+        b[a] = b[ins]
         pc += 1
         ins = u64(code[pc])
         goto (ins & 255) H
     h_kset:
         a = ins >> 8 & 255
-        c = ins >> 16
-        fb[a] = fk[c]                            // les 64 bits, par un registre xmm (fk : les constantes)
+        ins = ins >> 16                          // D, en place
+        fb[a] = fk[ins]                          // les 64 bits, par un registre xmm (fk : les constantes)
         pc += 1
         ins = u64(code[pc])
         goto (ins & 255) H
@@ -321,8 +321,8 @@ fn run(code: ptr<u32>, k: ptr<u64>, entry: ptr<u32>, slots: ptr<u64>, room: u64)
         goto (ins & 255) H
     h_unm:                                       // le bit de signe : -0 et NaN compris
         a = ins >> 8 & 255
-        c = ins >> 16
-        x = b[c]
+        ins = ins >> 16                          // D, en place
+        x = b[ins]
         @cold
         if (x >= tags) {
             return (E_ARITH | pc << 8, nout)
@@ -333,16 +333,16 @@ fn run(code: ptr<u32>, k: ptr<u64>, entry: ptr<u32>, slots: ptr<u64>, room: u64)
         goto (ins & 255) H
     h_islt:
         a = ins >> 8 & 255
-        c = ins >> 16
+        ins = ins >> 16                          // D, en place
         @cold
         if (b[a] >= tags) {
             return (E_COMPARE | pc << 8, nout)
         }
         @cold
-        if (b[c] >= tags) {
+        if (b[ins] >= tags) {
             return (E_COMPARE | pc << 8, nout)
         }
-        if (fb[a] < fb[c]) {
+        if (fb[a] < fb[ins]) {
             pc = u64(code[pc + 1])
         } else {
             pc += 2
@@ -351,16 +351,16 @@ fn run(code: ptr<u32>, k: ptr<u64>, entry: ptr<u32>, slots: ptr<u64>, room: u64)
         goto (ins & 255) H
     h_isge:
         a = ins >> 8 & 255
-        c = ins >> 16
+        ins = ins >> 16                          // D, en place
         @cold
         if (b[a] >= tags) {
             return (E_COMPARE | pc << 8, nout)
         }
         @cold
-        if (b[c] >= tags) {
+        if (b[ins] >= tags) {
             return (E_COMPARE | pc << 8, nout)
         }
-        if (fb[a] < fb[c]) {
+        if (fb[a] < fb[ins]) {
             pc += 2
         } else {
             pc = u64(code[pc + 1])
@@ -369,16 +369,16 @@ fn run(code: ptr<u32>, k: ptr<u64>, entry: ptr<u32>, slots: ptr<u64>, room: u64)
         goto (ins & 255) H
     h_isle:
         a = ins >> 8 & 255
-        c = ins >> 16
+        ins = ins >> 16                          // D, en place
         @cold
         if (b[a] >= tags) {
             return (E_COMPARE | pc << 8, nout)
         }
         @cold
-        if (b[c] >= tags) {
+        if (b[ins] >= tags) {
             return (E_COMPARE | pc << 8, nout)
         }
-        if (fb[a] <= fb[c]) {
+        if (fb[a] <= fb[ins]) {
             pc = u64(code[pc + 1])
         } else {
             pc += 2
@@ -387,16 +387,16 @@ fn run(code: ptr<u32>, k: ptr<u64>, entry: ptr<u32>, slots: ptr<u64>, room: u64)
         goto (ins & 255) H
     h_isgt:
         a = ins >> 8 & 255
-        c = ins >> 16
+        ins = ins >> 16                          // D, en place
         @cold
         if (b[a] >= tags) {
             return (E_COMPARE | pc << 8, nout)
         }
         @cold
-        if (b[c] >= tags) {
+        if (b[ins] >= tags) {
             return (E_COMPARE | pc << 8, nout)
         }
-        if (fb[a] <= fb[c]) {
+        if (fb[a] <= fb[ins]) {
             pc += 2
         } else {
             pc = u64(code[pc + 1])
@@ -405,13 +405,13 @@ fn run(code: ptr<u32>, k: ptr<u64>, entry: ptr<u32>, slots: ptr<u64>, room: u64)
         goto (ins & 255) H
     h_iseq:                                      // deux nombres : ==, NaN compris ; sinon les bits
         a = ins >> 8 & 255
-        c = ins >> 16
+        ins = ins >> 16                          // D, en place
         x = b[a]
-        y = b[c]
+        y = b[ins]
         n = 0
         if (x < tags) {
             if (y < tags) {
-                if (fb[a] == fb[c]) {
+                if (fb[a] == fb[ins]) {
                     n = 1
                 }
             }
@@ -429,13 +429,13 @@ fn run(code: ptr<u32>, k: ptr<u64>, entry: ptr<u32>, slots: ptr<u64>, room: u64)
         goto (ins & 255) H
     h_isne:
         a = ins >> 8 & 255
-        c = ins >> 16
+        ins = ins >> 16                          // D, en place
         x = b[a]
-        y = b[c]
+        y = b[ins]
         n = 0
         if (x < tags) {
             if (y < tags) {
-                if (fb[a] == fb[c]) {
+                if (fb[a] == fb[ins]) {
                     n = 1
                 }
             }
@@ -534,10 +534,11 @@ fn run(code: ptr<u32>, k: ptr<u64>, entry: ptr<u32>, slots: ptr<u64>, room: u64)
             return (E_TABLES | pc << 8, nout)
         }
         x = ntab
-        TABS[x].data = 0
-        TABS[x].len = 0
-        TABS[x].cap = 0
-        b[a] = TABLE | x
+        p = ptr<u64>(&TABS[x])                   // l'en-tête : données, longueur, place
+        p[0] = 0
+        p[1] = 0
+        p[2] = 0
+        b[a] = TABLE | u64(p)                    // l'adresse dans la valeur : plus de TABS[k] ensuite
         ntab += 1
         pc += 1
         ins = u64(code[pc])
@@ -551,7 +552,6 @@ fn run(code: ptr<u32>, k: ptr<u64>, entry: ptr<u32>, slots: ptr<u64>, room: u64)
         if (x >> 48 != 0xfffa) {
             return (E_INDEX | pc << 8, nout)
         }
-        x = x & 0xffffffff                       // le numéro de la table
         @cold
         if (b[c] >= tags) {
             return (E_KEY | pc << 8, nout)
@@ -562,7 +562,7 @@ fn run(code: ptr<u32>, k: ptr<u64>, entry: ptr<u32>, slots: ptr<u64>, room: u64)
             return (E_KEY | pc << 8, nout)
         }
         bb = bb - 1                              // 0 et les négatifs : très grands, hors de la table
-        p = ptr<u64>(&TABS[x])                   // la table, une fois : p[0] données, p[1] longueur, p[2] place
+        p = ptr<u64>(x << 16 >> 16)              // l'en-tête, tiré de la valeur : données, longueur, place
         if (bb < p[1]) {
             p = ptr<u64>(p[0])
             b[a] = p[bb]
@@ -581,7 +581,6 @@ fn run(code: ptr<u32>, k: ptr<u64>, entry: ptr<u32>, slots: ptr<u64>, room: u64)
         if (x >> 48 != 0xfffa) {
             return (E_INDEX | pc << 8, nout)
         }
-        x = x & 0xffffffff                       // le numéro de la table
         @cold
         if (b[c] >= tags) {
             return (E_KEY | pc << 8, nout)
@@ -592,7 +591,7 @@ fn run(code: ptr<u32>, k: ptr<u64>, entry: ptr<u32>, slots: ptr<u64>, room: u64)
             return (E_KEY | pc << 8, nout)
         }
         bb = bb - 1
-        p = ptr<u64>(&TABS[x])
+        p = ptr<u64>(x << 16 >> 16)
         if (bb >= p[1]) {
             @cold
             if (bb != p[1]) {
@@ -618,14 +617,14 @@ fn run(code: ptr<u32>, k: ptr<u64>, entry: ptr<u32>, slots: ptr<u64>, room: u64)
         goto (ins & 255) H
     h_len:
         a = ins >> 8 & 255
-        c = ins >> 16
-        x = b[c]
+        ins = ins >> 16                          // D, en place
+        x = b[ins]
         @cold
         if (x >> 48 != 0xfffa) {
             return (E_INDEX | pc << 8, nout)
         }
-        x = x & 0xffffffff                       // le numéro de la table
-        fb[a] = f64(i64(TABS[x].len))
+        p = ptr<u64>(x << 16 >> 16)
+        fb[a] = f64(i64(p[1]))
         pc += 1
         ins = u64(code[pc])
         goto (ins & 255) H
@@ -652,8 +651,8 @@ fn run(code: ptr<u32>, k: ptr<u64>, entry: ptr<u32>, slots: ptr<u64>, room: u64)
         goto (ins & 255) H
     h_not:
         a = ins >> 8 & 255
-        c = ins >> 16
-        if (b[c] >= FALSE) {
+        ins = ins >> 16                          // D, en place
+        if (b[ins] >= FALSE) {
             b[a] = TRUE
         } else {
             b[a] = FALSE
@@ -663,12 +662,12 @@ fn run(code: ptr<u32>, k: ptr<u64>, entry: ptr<u32>, slots: ptr<u64>, room: u64)
         goto (ins & 255) H
     h_isltn:                                     // A op K[D] : la constante lue dans fk, sans KSET
         a = ins >> 8 & 255
-        c = ins >> 16
+        ins = ins >> 16                          // D, en place
         @cold
         if (b[a] >= tags) {
             return (E_COMPARE | pc << 8, nout)
         }
-        if (fb[a] >= fk[c]) {                    // saute quand la comparaison échoue, NaN compris (ISGE)
+        if (fb[a] >= fk[ins]) {                  // saute quand la comparaison échoue, NaN compris (ISGE)
             pc += 2
         } else {
             pc = u64(code[pc + 1])
@@ -677,12 +676,12 @@ fn run(code: ptr<u32>, k: ptr<u64>, entry: ptr<u32>, slots: ptr<u64>, room: u64)
         goto (ins & 255) H
     h_isgen:
         a = ins >> 8 & 255
-        c = ins >> 16
+        ins = ins >> 16                          // D, en place
         @cold
         if (b[a] >= tags) {
             return (E_COMPARE | pc << 8, nout)
         }
-        if (fb[a] < fk[c]) {
+        if (fb[a] < fk[ins]) {
             pc += 2
         } else {
             pc = u64(code[pc + 1])
@@ -691,12 +690,12 @@ fn run(code: ptr<u32>, k: ptr<u64>, entry: ptr<u32>, slots: ptr<u64>, room: u64)
         goto (ins & 255) H
     h_islen:
         a = ins >> 8 & 255
-        c = ins >> 16
+        ins = ins >> 16                          // D, en place
         @cold
         if (b[a] >= tags) {
             return (E_COMPARE | pc << 8, nout)
         }
-        if (fb[a] > fk[c]) {
+        if (fb[a] > fk[ins]) {
             pc += 2
         } else {
             pc = u64(code[pc + 1])
@@ -705,12 +704,12 @@ fn run(code: ptr<u32>, k: ptr<u64>, entry: ptr<u32>, slots: ptr<u64>, room: u64)
         goto (ins & 255) H
     h_isgtn:
         a = ins >> 8 & 255
-        c = ins >> 16
+        ins = ins >> 16                          // D, en place
         @cold
         if (b[a] >= tags) {
             return (E_COMPARE | pc << 8, nout)
         }
-        if (fb[a] <= fk[c]) {
+        if (fb[a] <= fk[ins]) {
             pc += 2
         } else {
             pc = u64(code[pc + 1])
@@ -719,9 +718,9 @@ fn run(code: ptr<u32>, k: ptr<u64>, entry: ptr<u32>, slots: ptr<u64>, room: u64)
         goto (ins & 255) H
     h_iseqn:                                     // A == K[D], un nombre : faux si A n'en est pas un
         a = ins >> 8 & 255
-        c = ins >> 16
+        ins = ins >> 16                          // D, en place
         if (b[a] < tags) {
-            if (fb[a] == fk[c]) {
+            if (fb[a] == fk[ins]) {
                 pc = u64(code[pc + 1])
                 ins = u64(code[pc])
                 goto (ins & 255) H
@@ -732,9 +731,9 @@ fn run(code: ptr<u32>, k: ptr<u64>, entry: ptr<u32>, slots: ptr<u64>, room: u64)
         goto (ins & 255) H
     h_isnen:
         a = ins >> 8 & 255
-        c = ins >> 16
+        ins = ins >> 16                          // D, en place
         if (b[a] < tags) {
-            if (fb[a] == fk[c]) {
+            if (fb[a] == fk[ins]) {
                 pc += 2
                 ins = u64(code[pc])
                 goto (ins & 255) H
@@ -785,7 +784,7 @@ fn show(v: u64, f: f64) {
                 if (v == FALSE) {
                     printf("false\n")
                 } else {
-                    printf("table: %lu\n", v & 0xffffffff)
+                    printf("table: %lu\n", ((v << 16 >> 16) - u64(&TABS[0])) / 24)  // son numéro
                 }
             }
         }

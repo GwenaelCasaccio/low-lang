@@ -476,6 +476,28 @@ fn dot(a: ptr, b: ptr, n: u64) {        // a → rdi, b → rsi, n → rdx (ABI 
   alterne entre `SUBVN` et `ADDVV` selon la profondeur, là où un `ret` natif serait prédit par
   la pile de retours du processeur.
 
+  **Les tables et le décodage, contre l'interpréteur de LuaJIT.** Après les appels, callgrind
+  montrait deux écarts par gestionnaire : `TSETV`/`TGETV` (39 et 38 instructions, LuaJIT 36
+  et 33) et le décodage des opérandes. Deux changements, dont un seul gagne du temps :
+  - **la table dans la valeur** : une valeur table porte l'adresse de son en-tête
+    (`TABLE | &TABS[k]`, 48 bits), comme le pointeur d'objet de LuaJIT, au lieu de son numéro.
+    `TSETV`/`TGETV`/`LEN` n'ont plus à relire `TABS` en pile ni à multiplier par 24 : une
+    instruction de moins, et un chargement de moins avant les données. Temps : neutre sur le
+    P-core, `sieve` un peu meilleur sur l'E-core (0,566 → 0,559 s) ;
+  - **le décodage en place** : LuaJIT décale l'instruction elle-même (`shr eax, 16`) puis lit
+    C et B dans `al` et `ah`, là où luavm copiait avant de décaler. Fait partout, c'est 1
+    instruction de moins par bytecode (17,4 par bytecode sur `fib`)... et `sieve` 17 % plus lent
+    sur l'E-core (0,56 → 0,66 s). La cause, isolée par variantes : lire `ah` juste après
+    `shr rax, 16` ; extraire B sans `ah` rend le temps. Aucune variante ne bat l'ancien
+    décodage : on garde D décodé en place (`ins = ins >> 16`, puis `fk[ins]`), qui retire
+    une instruction sans rien coûter, et C, B comme avant.
+
+  Le nombre d'instructions n'est donc plus ce qui limite : fib(27) passe à 51,0 M
+  instructions, loop à 890 M, sieve à 681 M (LuaJIT : 77,2 M, 1031 M, 697 M) sans changer
+  le temps. Les rapports restent ceux du tableau (fib 0,44–0,48×, loop 0,75–0,78×, sieve
+  0,80×, selon la passe) ; le simulateur, lui, voit le dispatch de `fib` passer de 5,13 à
+  4,79 cycles par bytecode, mais pas la latence de `ah` sur Gracemont qu'il ne modélise pas.
+
   Le `sieve` de LuaJIT sur l'E-core reste inexpliqué : il y exécute 5 milliards
   d'instructions par seconde, contre 13 sur le P-core. Ni le ramasse-miettes
   (`collectgarbage("stop")` : 1,37 s → 1,38 s), ni la croissance de la table (`table.new` :
