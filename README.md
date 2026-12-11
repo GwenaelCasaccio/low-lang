@@ -162,7 +162,7 @@ garde environ 47 tours en vol (512 uops dans le ROB) et 15 défauts ensemble, le
 | expression | `acc += x * [b + i*4]`, `h = (h ^ k) * 31 + (k >> 7)`, `[p + 8] += 1` ; voir « Couche haut niveau » |
 | instruction | mnémonique x86 Intel, opérandes = variables, registres, immédiats, `[base + index*k + disp]` |
 | boucle | `do { ... } while (i < n)` → `cmp` + `jcc` (non signé : `jb`) ; `while (signed i < n)` → `jl` |
-| contrat | `@expect(cycles_per_iter <= 1.5)`, `cycles_per_element`, `uops_per_iter`, `l1_misses_per_iter`, `mispredicts_per_iter`, `spills_per_iter`, `footprint_kib`, `useful_bytes_ratio`, `dtlb_misses_per_iter`, `page_walks_per_iter`, `store_forwards_per_iter`, `false_sharing_per_iter`, `races_per_iter`, `atomics_per_iter`, `own_lines`, `publishes(data before flag)`, `held`, `lock_shared_lines`, `scaling`, `bottleneck == ports` ; code : `code_lines`, `code_uops`, `branch_sites`, `l1i_misses_per_iter`, `frontend == lsd` ; ce qui est porté : `carried(acc) <= 2`, `@carries(i, acc)` |
+| contrat | `@expect(cycles_per_iter <= 1.5)`, `cycles_per_element`, `uops_per_iter`, `l1_misses_per_iter`, `mispredicts_per_iter`, `spills_per_iter`, `footprint_kib`, `useful_bytes_ratio`, `dtlb_misses_per_iter`, `page_walks_per_iter`, `store_forwards_per_iter`, `false_sharing_per_iter`, `races_per_iter`, `atomics_per_iter`, `own_lines`, `publishes(data before flag)`, `in_register(pc, op)`, `held`, `lock_shared_lines`, `scaling`, `bottleneck == ports` ; code : `code_lines`, `code_uops`, `branch_sites`, `l1i_misses_per_iter`, `frontend == lsd` ; ce qui est porté : `carried(acc) <= 2`, `@carries(i, acc)` |
 | saut libre | `fin:` puis `jne fin`, `jmp fin` ; `@branch(taken = 5%)` devant un saut conditionnel ; un saut vers un label hors de la boucle la termine |
 | fonction typée | `fn sq(x: f32) -> f32 { return x * x }`, `y = sq(a[i])`, `f(a, n)` : arguments et résultat System V ; `ret` (et `vzeroupper` si des ymm servent) implicites en fin de fonction |
 | appel à la main | `call f` (fonction du même fichier), `push`/`pop`, `ret` |
@@ -255,6 +255,28 @@ fn dot(a: ptr, b: ptr, n: u64) {        // a → rdi, b → rsi, n → rdx (ABI 
   la mémoire) ; pas de spill dans une fonction qui fait des `push`/`pop` (ils déplacent `rsp`).
   `explore` en tient compte : `dot` avec U = 16 garde 15 accumulateurs en registre, 2 en pile,
   et coûte plus par élément que U = 8.
+- **`@expect(in_register(pc, w, op))`** : un contrat sur l'allocation, devant `fn` (après
+  `@data` s'il y en a) ou devant une boucle. Il est vérifié à la compilation et ne change pas
+  le code produit. Chaque variable nommée doit tenir dans un registre pendant toute la
+  fonction : elle ne doit pas être en mémoire, ni sauvée autour d'un appel. Sinon, l'erreur
+  donne l'emplacement et la raison :
+
+  ```
+  @expect(in_register(v0, cold)) : 'cold' évincée en pile ([rsp - 40]) : utilisée hors des
+    boucles seulement : les registres vont d'abord aux variables des boucles (v0 (rax), ...)
+  @expect(in_register(x)) : 'x' évincée en pile ([rsp + 0]) : vivante à travers l'appel à
+    gc_step : aucun registre vecteur ne survit à un appel (System V)
+  ```
+
+  Les autres raisons possibles : plus de registre libre (les variables qui passent avant sont
+  nommées, avec leur registre), les registres préservés pris par d'autres variables vivantes à
+  travers un appel, ou une adresse prise (`&x`). Sur aarch64, les variables entières et les
+  flottants scalaires prennent x19 à x28 et d8 à d15 dans l'ordre de déclaration, paramètres
+  d'abord, puis vont en pile. Un vecteur y est sauvé en pile autour de chaque appel. C'est ce
+  que montre le contrat sur la fonction `run` de `examples/regvm.cl` : sur x86, `pc`, `w`, `op`,
+  `a`, `b` et `c` sont tous en registre ; sur aarch64, `w` et `op`, les plus chauds de
+  l'interpréteur, sont en pile, parce qu'ils sont déclarés après les dix autres. C'est la
+  raison d'être de `@hot` (étape suivante).
 - **Valeur écrasée par un appel** : erreur si un registre écrit par la fonction appelée
   contient une valeur définie avant le `call` et relue après (analyse de vivacité et
   définitions atteignantes, boucles comprises). Lire `rax` après un appel sans l'avoir écrit
@@ -2531,6 +2553,10 @@ src/cpu_lang/
 - [x] Spill visible quand les registres manquent (zone rouge, transfert store→load)
 - [x] Spill avec cadre de pile (fonctions qui appellent), choix des variables à évincer selon l'usage
 - [x] Registres callee-saved (push/pop visibles) avant la pile pour les variables utilisées en boucle
+- [x] `@expect(in_register(...))` : une variable en registre dans toute la fonction, vérifié à la
+  compilation (x86 et aarch64), avec l'emplacement et la raison quand ce n'est pas le cas
+- [ ] `@hot(...)` : jamais évincées, registres préservés d'abord ; `@cold` sur une branche ;
+  `@expect(dispatch_instrs <= N)` ; un sous-ensemble de Lua face à `luajit -joff`
 
 ## Licence
 

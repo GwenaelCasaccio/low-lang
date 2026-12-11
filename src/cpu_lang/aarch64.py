@@ -1581,6 +1581,33 @@ ORDERED = {
 LSE = frozenset(ORDERED["atomic_add"].values()) | frozenset(ORDERED["cas"].values())
 
 
+def _check_in_register(f: s.Function, fn: _Fn) -> list[tuple[int, str]]:
+    """@expect(in_register(a, b)) on aarch64: each one in a register for the whole function.
+    Integers and scalar floats go to the callee-saved registers (x19-x28, d8-d15) in the order
+    of declaration, parameters first; the next ones live in the frame. A vector has a register
+    of its own, saved to the frame around each call (no v register survives one whole)."""
+    pairs, out = sema_checks.in_register_names(f)
+    for e, name in pairs:
+        home = fn.homes.get(name)
+        if isinstance(home, int):
+            t = fn.types[name]
+            if name in fn.addressed:
+                why = f"son adresse est prise (&{name}) : elle vit à son adresse"
+            else:
+                pool, used = ("d8 à d15", fn.saved_fp) if t.scalar else ("x19 à x28", fn.saved)
+                same = [n for n, h in fn.homes.items() if isinstance(h, str) and h in used]
+                why = (
+                    f"les {len(used)} registres préservés ({pool}) vont aux premières déclarées, paramètres "
+                    f"d'abord : {', '.join(same)} ; déclarer '{name}' plus tôt lui en donnerait un"
+                )
+            out.append((e.line, f"@expect({e}) : '{name}' en pile ([sp + {fn.slot(home)}]) : {why}"))
+        elif name in fn.vec_spill:
+            out.append((e.line, f"@expect({e}) : '{name}' sauvée en pile autour de chaque appel "
+                                f"([sp + {fn.vec_spill[name]}]) : aucun registre v ne survit entier à un appel "
+                                "(AAPCS64 : seules les moitiés basses de v8 à v15)"))  # fmt: skip
+    return out
+
+
 def lower(f: s.Function, signatures: dict[str, s.Function], globals_: dict[str, s.Global]) -> IrFunction:
     fn = _Fn(f, signatures, globals_)
     for line, msg in sema_checks.check_noalias(f):
@@ -1612,6 +1639,8 @@ def lower(f: s.Function, signatures: dict[str, s.Function], globals_: dict[str, 
                 end = (end + 15) // 16 * 16
                 fn.vec_spill[name] = end
                 end += 16
+    for line, msg in _check_in_register(f, fn):
+        raise UnsupportedError(line, msg)
     frame = (end + 15) // 16 * 16
     body = fn.out
     # the prologue: the frame record (x29, x30), then the callee-saved registers it uses

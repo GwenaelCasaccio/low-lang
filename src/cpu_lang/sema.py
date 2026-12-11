@@ -774,7 +774,7 @@ PAGE = 4096
 
 LINE = 64
 # @expect(own_lines), @expect(publishes(data before flag)): no comparison, checked at compile time
-PROPERTIES = frozenset({"own_lines", "publishes"})
+PROPERTIES = frozenset({"own_lines", "publishes", "in_register"})
 
 
 def _statements(node: object) -> Iterator[object]:
@@ -798,6 +798,52 @@ def _writes(node: object) -> Iterator[tuple[s.Index, int]]:
             yield st.target, st.line
         if isinstance(st.value, s.Atomic) and st.value.args and isinstance(st.value.args[0], s.Index):
             yield st.value.args[0], st.line
+
+
+def in_register_expects(f: s.Function) -> Iterator[s.Expect]:
+    """The @expect(in_register(...)) of f: before fn, or before one of its loops."""
+    yield from (e for e in f.expects if e.metric == "in_register")
+    for st in _statements(f.body):
+        yield from (e for e in getattr(st, "expects", ()) if isinstance(e, s.Expect) and e.metric == "in_register")
+
+
+def in_register_names(f: s.Function) -> tuple[list[tuple[s.Expect, str]], list[tuple[int, str]]]:
+    """(expect, variable) pairs to check, and the errors for names that are not scalar or
+    vector variables of f (an array, a global, an unknown name)."""
+    kinds = {p.name: p.kind for p in f.params} | {
+        st.name: st.kind for st in _statements(f.body) if isinstance(st, s.VarDecl)
+    }
+    pairs: list[tuple[s.Expect, str]] = []
+    errors: list[tuple[int, str]] = []
+    for e in in_register_expects(f):
+        for name in e.word.split(","):
+            kind = kinds.get(name)
+            if kind is None:
+                errors.append((e.line, f"@expect({e}) : '{name}' n'est ni un paramètre ni une variable de {f.name}"))
+            elif kind.startswith("["):
+                errors.append((e.line, f"@expect({e}) : '{name}' est un tableau : il vit en mémoire"))
+            else:
+                pairs.append((e, name))
+    return pairs, errors
+
+
+def check_in_register(f: s.Function, alloc: exprs.Allocation) -> list[tuple[int, str]]:
+    """@expect(in_register(a, b)) on x86: each one in a register for the whole function."""
+    pairs, out = in_register_names(f)
+    pinned = {p.name for p in f.params if p.pin is not None} | {
+        st.name for st in _statements(f.body) if isinstance(st, s.VarDecl) and (st.pin or reg_info(st.kind))
+    }
+    for e, name in pairs:
+        if name in pinned or name in alloc.registers:
+            continue
+        if name in alloc.spills:
+            d = alloc.spills[name]
+            where = f"[rsp {'+' if d >= 0 else '-'} {abs(d)}]"
+            why = alloc.why.get(name, "")
+            out.append((e.line, f"@expect({e}) : '{name}' évincée en pile ({where})" + (f" : {why}" if why else "")))
+        elif name not in alloc.entry_moves:
+            out.append((e.line, f"@expect({e}) : '{name}' n'a pas de registre (type sans registre)"))
+    return out
 
 
 def check_own_lines(f: s.Function, globals_: frozenset[str] = frozenset()) -> list[tuple[int, str]]:
@@ -1419,6 +1465,8 @@ def _x86(module: s.Module, diags: list[Diagnostic], avx512: bool) -> tuple[Progr
                 fn.error(f.line, f"@data: '{name}' n'est pas un paramètre de {f.name}")
         _check_alignment(fn, f)
         for line, msg in check_noalias(f):
+            fn.error(line, msg)
+        for line, msg in check_in_register(f, fn.alloc):
             fn.error(line, msg)
         for line, msg in check_own_lines(f, frozenset(g.name for g in module.globals)):
             fn.error(line, msg)

@@ -57,7 +57,8 @@ sched_arg: NAME "=" INT
 target_decl: "target" NAME ("uarch" NAME)? _NL
          | "uarch" NAME _NL -> uarch_decl   // the core simulated, the instruction set left open
 
-function: (data_attr | overflow_attr)* "fn" NAME "(" [param ("," param)*] ")" ret_type? block _NL
+// the expects first share the prefix of struct_decl and schedule (LALR): after a @data, any order
+function: expect* ((data_attr | overflow_attr) (data_attr | overflow_attr | expect)*)? "fn" NAME "(" [param ("," param)*] ")" ret_type? block _NL
 // @overflow(check): each integer + - * of the function stops the program when it overflows
 overflow_attr: "@overflow" "(" NAME ")" _NL
 ret_type: "->" kind                                   // fn f(x: f32) -> f32
@@ -204,9 +205,12 @@ for_each: expect* "for" NAME "in" operand ".." operand ("," red_opt)* block _NL
 // own_lines: with @data(threads = N), each core writes lines of its own (checked at compile time)
 // publishes(data before flag): another core that sees the store to flag sees those to data
 // (checked at compile time, for the target: x86 keeps the stores in order, aarch64 does not)
+// in_register(pc, base): each variable stays in a register, in the whole function: not in
+// memory, not saved around a call (checked at compile time; before a loop or before `fn`)
 expect: "@expect" "(" [NAME ":"] NAME ["(" NAME ")"] CMPOP (NUMBER | NAME) ")" _NL
       | "@expect" "(" NAME ")" _NL -> expect_flag
       | "@expect" "(" "publishes" "(" NAME "before" NAME ")" ")" _NL -> expect_publishes
+      | "@expect" "(" "in_register" "(" NAME ("," NAME)* ")" ")" _NL -> expect_in_register
       | "@carries" "(" NAME ("," NAME)* ")" _NL -> carries
 
 // goto (op) [h_add, h_mul]: an indirect jump to a label of the function, chosen by op

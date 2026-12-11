@@ -551,6 +551,7 @@ class Allocation:
     positions: dict[int, int] = dataclasses.field(default_factory=dict)
     named: frozenset[str] = frozenset()
     addressed: frozenset[str] = frozenset()  # variables whose address is taken (&x): in memory
+    why: dict[str, str] = dataclasses.field(default_factory=dict)  # variable in memory -> the reason
 
     def entry_offset(self, name: str) -> int:
         """Displacement of a stack argument from rsp once the prologue (push, sub rsp) has run."""
@@ -756,6 +757,15 @@ def allocate(
                 out |= call_writes.get(callee, clobbered)
         return out
 
+    def calls_across(name: str) -> list[str]:
+        """The functions called while `name` is live (its register must survive them)."""
+        if not crosses_call(name):
+            return []
+        if live is None:
+            return sorted(callees(f))
+        lo, hi = span(name)
+        return sorted({g for c, g in zip(live.calls, live.callees, strict=True) if lo < c < hi})
+
     has_div = bool(int_divisions(f))
 
     def at_div(name: str) -> frozenset[str]:
@@ -884,6 +894,14 @@ def allocate(
             callee.update(got_saved)
         in_memory |= {n for n in failed if n not in callee}
     out.saved = [c for c in SAVED_GPR if c in callee.values()]
+    kinds = {d.name: t.cls for d, t in auto} | {p.name: t.cls for p in f.params if (t := type_of(p.kind)) is not None}
+    held_regs = {n: r for c in taken.values() for n, r in c} | callee
+    for n in in_memory:
+        out.why[n] = _why_in_memory(
+            n, kinds.get(n, RegClass.GPR), addressed=n in addressed, weight=weight, held=held_regs,
+            rivals=[m for m in held_regs if kinds.get(m) is kinds.get(n) and overlap(m, n)],
+            across=calls_across(n), callee=callee,
+        )  # fmt: skip
     spilled = [(d, t) for d, t in auto if d.name in in_memory and d.name not in out.stack_args]
     why = _no_spill(f) if spilled else None
     offsets: dict[str, int] = {}
@@ -934,6 +952,40 @@ def allocate(
     for name, size in sizes.items():
         out.arrays[name] = outgoing + offsets[name] if frame else -(offsets[name] + size)
     return out
+
+
+def _why_in_memory(
+    name: str,
+    cls: RegClass,
+    *,
+    addressed: bool,
+    weight: Mapping[str, float],
+    held: Mapping[str, str],
+    rivals: list[str],
+    across: list[str],
+    callee: Mapping[str, str],
+) -> str:
+    """Why the allocator left `name` in memory, in words (for @expect(in_register(...)))."""
+    if addressed:
+        return f"son adresse est prise (&{name}) : elle vit à son adresse"
+    ahead = sorted(rivals, key=lambda m: -weight.get(m, 0.0))
+    shown = ", ".join(f"{m} ({held[m]})" for m in ahead[:8]) + (" ..." if len(ahead) > 8 else "")
+    if across:
+        calls = ", ".join(across)
+        if cls is RegClass.VEC:
+            return f"vivante à travers l'appel à {calls} : aucun registre vecteur ne survit à un appel (System V)"
+        taken = [m for m in ahead if m in callee]
+        return (
+            f"vivante à travers l'appel à {calls} : seuls les {len(SAVED_GPR)} registres préservés "
+            f"({', '.join(SAVED_GPR)}) y survivent, pris par " + (", ".join(f"{m} ({callee[m]})" for m in taken) or "?")
+        )
+    if weight.get(name, 0.0) < LOOP_WEIGHT:
+        return f"utilisée hors des boucles seulement : les registres vont d'abord aux variables des boucles ({shown})"
+    kind = "entier" if cls is RegClass.GPR else "vecteur"
+    return (
+        f"plus de registre {kind} libre : {len(ahead)} variables vivantes en même temps passent avant, les plus "
+        f"utilisées (une occurrence pèse 8^profondeur de boucle) : {shown}"
+    )
 
 
 def copy_plan(size: int) -> list[tuple[int, int]]:

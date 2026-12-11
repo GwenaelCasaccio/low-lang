@@ -328,6 +328,8 @@ class Expect:
         if self.metric == "carries":
             return f"carries({', '.join(self.word.split(','))})"
         metric = f"{self.metric}({self.arg})" if self.arg else self.metric
+        if self.metric == "in_register":
+            return f"in_register({', '.join(self.word.split(','))})"
         if self.metric == "publishes":
             return "publishes({} before {})".format(*self.word.split(","))
         if not self.op:  # @expect(own_lines): a property
@@ -671,6 +673,7 @@ class Function:
     variadic: bool = False  # `extern fn printf(f: ptr<u8>, ...) -> i32`
     module: str | None = None  # `import std.mem`: the module it comes from (None: this file)
     source: str | None = None  # ... and its file, for the diagnostics
+    expects: tuple[Expect, ...] = ()  # @expect(in_register(pc)) before fn: checked at compile time
 
 
 @dataclass(frozen=True)

@@ -284,8 +284,14 @@ class _ToSyntax(Transformer[Token, s.Module]):
 
     def function(self, meta: Meta, ch: list[Any]) -> s.Function:
         items: tuple[tuple[str, int | s.Distribution], ...] = ()
-        while ch and isinstance(ch[0], (_DataAttr, _OverflowAttr)):  # @data, @overflow: either order
-            if isinstance(ch[0], _DataAttr):
+        expects: list[s.Expect] = []
+        while ch and isinstance(ch[0], (_DataAttr, _OverflowAttr, s.Expect)):  # @data, @overflow, @expect
+            if isinstance(ch[0], s.Expect):
+                if ch[0].metric != "in_register":
+                    raise ParseError(f"@expect({ch[0]}) avant fn : seulement in_register(...) ; les autres "
+                                     "contrats se placent avant une boucle", ch[0].line, 1)  # fmt: skip
+                expects.append(ch[0])
+            elif isinstance(ch[0], _DataAttr):
                 items = ch[0].items
             else:
                 ch[-1] = with_mode(ch[-1], ch[0].mode, meta.line)
@@ -304,6 +310,7 @@ class _ToSyntax(Transformer[Token, s.Module]):
             values,
             contents,
             ret.kind if ret is not None else None,
+            expects=tuple(expects),
         )
 
     def extern_decl(self, meta: Meta, ch: list[Any]) -> _Extern:
@@ -767,6 +774,10 @@ class _ToSyntax(Transformer[Token, s.Module]):
     def expect_publishes(self, meta: Meta, ch: list[Token]) -> s.Expect:
         """@expect(publishes(data before flag)): the two pointers in word ("data,flag")."""
         return s.Expect("publishes", "", 0.0, meta.line, word=f"{ch[0]},{ch[1]}")
+
+    def expect_in_register(self, meta: Meta, ch: list[Token]) -> s.Expect:
+        """@expect(in_register(pc, base)): the names in word ("pc,base")."""
+        return s.Expect("in_register", "", 0.0, meta.line, word=",".join(str(t) for t in ch))
 
     def carries(self, meta: Meta, ch: list[Token]) -> s.Expect:
         """@carries(i, acc): an Expect checked like the others (metric `carries`, the names in word)."""
