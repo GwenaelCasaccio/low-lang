@@ -498,11 +498,43 @@ fn dot(a: ptr, b: ptr, n: u64) {        // a → rdi, b → rsi, n → rdx (ABI 
   0,80×, selon la passe) ; le simulateur, lui, voit le dispatch de `fib` passer de 5,13 à
   4,79 cycles par bytecode, mais pas la latence de `ah` sur Gracemont qu'il ne modélise pas.
 
-  Le `sieve` de LuaJIT sur l'E-core reste inexpliqué : il y exécute 5 milliards
-  d'instructions par seconde, contre 13 sur le P-core. Ni le ramasse-miettes
-  (`collectgarbage("stop")` : 1,37 s → 1,38 s), ni la croissance de la table (`table.new` :
-  1,35 s → 1,34 s), ni le `jmp [mémoire]` n'en sont la cause. Il faudrait les compteurs
-  matériels (`kernel.perf_event_paranoid` ≤ 1).
+  **Les compteurs matériels** (`perf stat`, `perf record`, `perf_event_paranoid` à 1 ;
+  programmes complets, le meilleur de 3) expliquent ce que callgrind ne voyait pas :
+
+  | programme | cœur | IPC luavm / LuaJIT | sauts mal prédits (‰ des sauts) | back-end luavm / LuaJIT |
+  |---|---|---|---|---|
+  | `fib` | P | 3,82 / 2,65 | 2,0 / 2,1 | 28 % / 49 % |
+  | `fib` | E | 3,35 / 2,59 | 11,9 / 6,9 | 2 % / 38 % |
+  | `loop` | P | 4,46 / 4,10 | 0,04 / 0,04 | 23 % / 23 % |
+  | `loop` | E | 3,60 / 3,43 | 0,05 / 0,05 | 26 % / 31 % |
+  | `sieve` | P | 3,97 / 3,28 | 1,4 / 1,4 | 25 % / 31 % |
+  | `sieve` | E | 3,73 / 1,47 | 1,5 / 1,5 | 11 % / 67 % |
+
+  - **Les deux VM prédisent aussi bien** leurs sauts indirects : ce n'est pas le dispatch qui
+    les sépare, mais le back-end de LuaJIT, plus souvent plein.
+  - **Le `sieve` de LuaJIT sur l'E-core** : 30 % de ses cycles attendent un chargement
+    (`mem_bound_stalls.load`, dont 788 M servis par le L2 ; luavm : 15 M en tout), et 97,7 %
+    de ces chargements sont une seule instruction de `lj_BC_TSETV` : `cmpq $-1, (%rax)`.
+    Avant d'écrire `t[k]`, LuaJIT lit l'ancienne valeur, pour savoir si la case était nil
+    (un `__newindex` de métatable doit alors être appelé). Dans le crible, `p[j] = false`
+    avance par pas de `i` dans 8 Mo : chaque lecture manque le L1. luavm, sans métatables,
+    ne fait qu'écrire, et une écriture qui manque le cache part dans le tampon d'écriture
+    sans bloquer. Golden Cove, plus large, recouvre ces attentes ; Gracemont sature son
+    planificateur mémoire (`topdown_be_bound.mem_scheduler`). Une partie de l'avance de luavm
+    sur `sieve` vient donc d'une sémantique qu'il n'a pas.
+  - **Le `fib` de LuaJIT sur le P-core** (49 % back-end, 11,8 % liés à la mémoire) : son
+    `CALL` enchaîne trois chargements, la fonction dans sa case (que `UGET` vient d'écrire),
+    `func->pc`, la première instruction, avant le saut ; `perf annotate` y place la moitié des
+    cycles. luavm n'en fait qu'un : le pc est dans `CALL`.
+  - **luavm sur l'E-core** : ses sauts mal prédits viennent tous (99,8 %, mesure précise)
+    du dispatch de `RET1`, le retour qui alterne entre `SUBVN` et `ADDVV` ; son front-end
+    est limité par le décodage (14 % des places : Gracemont n'a pas de cache de micro-opérations).
+  - **Le décodage al/ah écarté plus haut** : les compteurs corrigent la cause. Ce n'est pas
+    une latence : relire `ah` juste après que `shr rax, 16` l'a réécrit fait monter le
+    décodage limité de 1 175 à 1 807 M places et la sérialisation de 237 à 397 M. Le
+    `movzx ecx, ah` du début de chaque gestionnaire, juste après le chargement, ne coûte
+    rien : le remplacer par `rorx` + `movzx` rend luavm plus lent partout sauf `loop` sur
+    l'E-core (jusqu'à +14 % sur le P-core), sans changer le décodage.
 
   La VM a trouvé trois défauts, corrigés :
   - **l'allocateur, sans plages de vie** (une fonction à étiquettes ou `goto`), traitait un
