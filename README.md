@@ -2818,8 +2818,13 @@ sonde), valeurs reportées dans le modèle :
 La sonde `store_forward` a révélé le **renommage mémoire** (voir « renommage mémoire »). Et
 avec n = 4096, `mispredict` tombe à 5,7 cycles sur Golden Cove : le prédicteur apprend la
 suite des 4096 bits xorshift, rejouée à l'identique d'un appel à l'autre (pas Gracemont :
-16,0). Le simulateur n'apprend pas d'un appel au suivant ; c'est aussi l'écart de
-`count_random` (`branch.cl`, 32 768 éléments aléatoires) : 12,5 cycles simulés, 3,5 mesurés.
+16,0). Le simulateur n'apprend pas d'un appel au suivant. `count_random` (`branch.cl`,
+32 768 octets aléatoires), qu'on croyait dans ce cas (12,5 cycles simulés, 3,5 mesurés), ne
+l'était pas : le harnais remplissait un tampon sans type (`a: rdi`) d'une valeur 0..255 par
+mot de 8 octets, alors que la boucle lit des octets ; 7 octets sur 8 valaient 0, le
+branchement était pris une fois sur 16 (6,06 instructions par itération comptées au lieu de
+6,5). Rempli à la taille de ses accès, il mesure 12,1 cycles et 0,44 saut mal prédit par
+itération (13,2 et 0,50 simulés) : le cœur n'apprend presque rien de 32 768 tirages.
 La machine doit être au calme : d'autres processus chargés faussent les cycles mesurés.
 
 Ubuntu interdit par défaut les compteurs aux utilisateurs (`perf_event_paranoid = 4`).

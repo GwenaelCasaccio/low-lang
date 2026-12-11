@@ -3,6 +3,8 @@ i7-1260P), and how bench uses them."""
 
 from __future__ import annotations
 
+from pathlib import Path
+
 from cpu_lang import bench
 from cpu_lang.ir import ImmOp, IrInstr, MemOp, RegOp
 from cpu_lang.sim import lower
@@ -69,3 +71,18 @@ fn plain(a: ptr<f32>, n: u64) {
     assert shift is not None and plain is not None
     assert not bench.pmu_reproduces(shift)
     assert bench.pmu_reproduces(plain)
+
+
+def test_an_untyped_buffer_is_filled_at_its_access_size(examples: Path) -> None:
+    """count_random (`a: rdi`, `byte [a + i]`): the simulation draws one byte per element. The
+    harness wrote one uniform(0, 255) value per 8 bytes: x >= 128 one time in 16, 6.06
+    instructions per iteration measured instead of 6.5, and 3.5 cycles that looked like a
+    predictor learning 32768 random outcomes across calls (12.1 once filled right, 13.2 simulated)."""
+    program = compile_ok((examples / "branch.cl").read_text())
+    fn = program.function("count_random")
+    assert fn is not None
+    assert bench._access_size(fn, "rdi") == 1
+    _, _, buffers = bench._harness_args(fn)
+    data = buffers[0][1]
+    high = sum(b >= 128 for b in data) / len(data)
+    assert 0.45 <= high <= 0.55

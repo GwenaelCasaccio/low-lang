@@ -398,7 +398,7 @@ def _harness_args(fn: IrFunction) -> tuple[list[int], list[int], list[tuple[str,
             kinds[pos], values[pos] = 1, order.index(dist.symbol)
         elif name in by_name:
             b = by_name[name]
-            elem = fn.elems.get(name, 8)
+            elem = fn.elems.get(name) or _access_size(fn, fn.entry_regs.get(name, reg)) or 8
             pointee = fn.pointees.get(name, "u64")
             out = bytearray()
             for k in range(b.length):
@@ -417,6 +417,33 @@ def _harness_args(fn: IrFunction) -> tuple[list[int], list[int], list[tuple[str,
             raise BenchError(f"{fn.name}: @data, '{target}' n'a pas de tampon (ou décalage négatif)")
         kinds[pos], values[pos] = 3, names.index(target) << 32 | at
     return kinds, values, buffers
+
+
+_ACCESS_BITS = {"byte": 8, "word": 16, "dword": 32, "qword": 64}
+
+
+def _access_size(fn: IrFunction, reg: str) -> int | None:
+    """Bytes read or written through an untyped pointer parameter (`a: rdi`, `byte [a + i]`): the
+    simulation reads element k of `uniform(...)` at `a + k * size`, the harness must fill it so.
+    None when the accesses have several sizes or none."""
+    info = any_reg_info(reg)
+    if info is None:
+        return None
+    sizes: set[int] = set()
+    instrs = [
+        i for n in fn.body for i in ([n] if isinstance(n, IrInstr) else n.instrs() if isinstance(n, IrLoop) else [])
+    ]
+    for instr in instrs:
+        for op in instr.operands:
+            if not isinstance(op, MemOp) or op.base is None or (b := any_reg_info(op.base)) is None:
+                continue
+            if b.canonical != info.canonical:
+                continue
+            widths = [o.info.bits for o in instr.operands if isinstance(o, RegOp)]
+            bits = _ACCESS_BITS.get(op.size or "") or max(widths, default=0)
+            if bits:
+                sizes.add(bits // 8)
+    return sizes.pop() if len(sizes) == 1 else None
 
 
 def _float_params(fn: IrFunction) -> list[str]:
