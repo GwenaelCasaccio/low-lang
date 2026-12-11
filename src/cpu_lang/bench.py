@@ -537,7 +537,10 @@ def measure_whole(
     options = {} if predictor_kind is None else {"predictor_kind": predictor_kind}
     report = analyze_loop(fn, loops[main], ua, simulate, program=program, **options)  # type: ignore[arg-type]
     threads = fn.data.get("threads", 1)
-    team = [cpu, *_other_cores(cpu, cpus, threads - 1)] if threads > 1 else [cpu]
+    if fn.data.get("smt", 1) > 1 and (twin := siblings(cpu)):  # the two hyperthreads of one core
+        team = [cpu, twin[0]]  # (a core without SMT: two cores, as the simulation does)
+    else:
+        team = [cpu, *_other_cores(cpu, cpus, threads - 1)] if threads > 1 else [cpu]
     others_on_core = [c for c in siblings(cpu) if c not in team]
     with tempfile.TemporaryDirectory(prefix="cpu-lang-bench-") as tmp:
         exe, data = build_whole(program, fn, Path(tmp))

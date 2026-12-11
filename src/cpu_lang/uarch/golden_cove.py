@@ -53,7 +53,9 @@ GOLDEN_COVE = Uarch(
     caches=(
         CacheSpec("L1", 48 * 1024, 12, 5, 38.0),
         CacheSpec("L2", 1280 * 1024, 10, 15, 20.0),
-        CacheSpec("L3", 18 * 1024 * 1024, 12, 60, 7.0),
+        # shared by the 12 cores; DRAM -> L3 for all: 4 P-cores summing 8 MiB each (32 MiB, beyond
+        # the L3) take 24.3 cycles per 128 bytes, 21 bytes per cycle together (i7-1260P, LPDDR5)
+        CacheSpec("L3", 18 * 1024 * 1024, 12, 60, 7.0, shared=12, shared_fill=21.0),
     ),
     dram_latency=400,
     fill_buffers=16,
@@ -61,6 +63,7 @@ GOLDEN_COVE = Uarch(
     line_transfer=33,  # lock add on one cell, 2 P-cores: 107 cycles per operation, 4: 187 (i7-1260P)
     # cas loop (old = c[0] ; cas), i7-1260P: 2 P-cores 161 to 194 cycles, 4: 285 to 655 (noisy);
     # the line comes twice (load, then cas): 2 x (19 + 2 x 33) x 1.05 = 178, 4: 371
+    smt=2,  # the core's two threads share ports, caches, buffers; a line does not move between them
     cas_retry=0.05,
     lock_herd=0.6,  # lock(m[0]) { c[0] += 1 }: 2 P-cores 88 to 122 cycles (104), 4: 498 to 677 (582)
     stores_wait_locked=True,  # store + lock xchg: 22.4 cycles, lock xchg alone 17.0 (i7-1260P)

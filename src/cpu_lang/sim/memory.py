@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 from collections import Counter, deque
 from collections.abc import Iterator
 from dataclasses import dataclass, field
@@ -9,7 +10,7 @@ from dataclasses import dataclass, field
 from cpu_lang.ir import IrFunction, IrInstr, IrLoop, MemOp
 from cpu_lang.sim.cache import LINE, Coherence, Hierarchy, Tlb
 from cpu_lang.sim.interp import BUFFER_STRIDE, STACK_TOP, AffinePlan, Execution, affine_plan, execute, setup
-from cpu_lang.uarch.model import Uarch
+from cpu_lang.uarch.model import CacheSpec, Uarch
 
 MAX_ACCESSES = 600_000
 PAGE = 4096  # 4K aliasing: a load is checked against older stores on address bits 11..0 only
@@ -58,6 +59,7 @@ class MemoryProfile:
     page_walks: int = 0  # STLB misses
     extra_window: dict[tuple[int, int], int] = field(default_factory=dict)  # (iteration, idx) -> extra cycles
     threads: int = 1  # cores running the same loop in lockstep (@data(threads = 4))
+    siblings: bool = False  # @data(smt = 2): the threads are the two of one core (one L1, no transfer)
     shared: int = 0  # accesses of core 0 that waited for a line another core modified
     false_shared: int = 0  # ... whose bytes no other core touched (false sharing)
     shared_stores: int = 0  # stores that had to take their line back from another core (RFO)
@@ -200,10 +202,12 @@ def profile(
     page: int = 4096,
     threads: int = 1,
     strides: dict[str, int] | None = None,
+    siblings: bool = False,
 ) -> MemoryProfile:
     """Cache behaviour of the loop; `run`: an execution already made (loops with branches)."""
     max_iterations = max_iterations_for(loop)
-    hierarchy = Hierarchy(ua.caches, prefetch=prefetch)
+    caches = shared_caches(ua, threads, strides or {}, siblings=siblings)
+    hierarchy = Hierarchy(caches, prefetch=prefetch)
     tlb = Tlb(ua.dtlb, page) if ua.dtlb is not None else None
     names = [s.name for s in ua.caches] + ["DRAM"]
     source, estimate, truncated = _accesses(fn, loop, data, max_iterations, run)
@@ -214,7 +218,7 @@ def profile(
     # Previous call: leaves its data in the caches, like repeated calls in a benchmark.
     # Useless (and slow) when the data is far larger than the last-level cache.
     # A truncated trace means the real data is larger than what is simulated: no warm start.
-    last_level = ua.caches[-1].size if ua.caches else 0
+    last_level = caches[-1].size if caches else 0
     warm = warm and not truncated and estimate <= 2 * last_level
     if warm:
         access = hierarchy.access
@@ -227,7 +231,7 @@ def profile(
         if tlb is not None:
             tlb.misses = tlb.walks = 0
 
-    prof = MemoryProfile(dict(data), warm, prefetch, names, 0, False, 0, page=page, threads=threads)
+    prof = MemoryProfile(dict(data), warm, prefetch, names, 0, False, 0, page=page, threads=threads, siblings=siblings)
     coherence = Coherence() if threads > 1 else None
     # core t runs the same accesses; in a buffer with a stride, t * stride bytes further
     shifted = [(b.base, b.base + BUFFER_STRIDE, (strides or {})[b.name]) for b in setup(fn, data)[1]
@@ -323,7 +327,7 @@ def profile(
                     prof.forward_fails += 1
                 forwards[(it, idx)] = (s_it, s_idx, full)
                 coherence_wait = coherence_wait and not full  # served by its own store buffer
-        if coherence_wait:
+        if coherence_wait and not siblings:
             extra += ua.coherence_latency  # the line comes back from the core that modified it
         per_instr.setdefault(idx, Counter())[level] += 1
         window[(it, idx)] = level
@@ -354,6 +358,38 @@ def profile(
     prof.writeback = [w * LINE / n for w in hierarchy.writebacks]
     prof.stores_per_iter = stores / n
     return prof
+
+
+def shared_caches(ua: Uarch, threads: int, strides: dict[str, int], *, siblings: bool = False) -> tuple[CacheSpec, ...]:
+    """The caches as one core sees them when `threads` cores run the loop, each on data of its
+    own (a stride of at least a line): a shared cache holds the data of the cores that share
+    it, each gets its share; the two threads of one core (`siblings`) share all its caches.
+    Without a stride the cores read the same data: one copy for all."""
+    if threads < 2 or not any(k >= LINE for k in strides.values()):
+        return ua.caches
+    share = [threads if siblings else min(threads, c.shared) for c in ua.caches]
+    return tuple(
+        dataclasses.replace(c, size=c.size // n) if n > 1 else c for c, n in zip(ua.caches, share, strict=True)
+    )
+
+
+def shared_bound(ua: Uarch, prof: MemoryProfile) -> tuple[float, str]:
+    """Cycles per iteration the links shared by the cores impose: N cores x the bytes each
+    moves, at the bandwidth the link gives them all (the L3 ring, the DRAM controller)."""
+    best, label = 0.0, ""
+    for k, spec in enumerate(ua.caches):
+        if not spec.shared_fill or prof.threads < 2 or k >= len(prof.traffic):
+            continue
+        n = min(prof.threads, spec.shared)
+        moved = prof.traffic[k] + (prof.writeback[k] if k < len(prof.writeback) else 0.0)
+        cycles = n * moved / spec.shared_fill
+        if cycles > best:
+            best = cycles
+            label = (
+                f"{n} cœurs × {moved:.0f} o/itér. {prof.level_names[k + 1]}→{spec.name}, "
+                f"{spec.shared_fill:g} o/cycle pour tous"
+            )
+    return best, label
 
 
 def _forwarding(
@@ -411,6 +447,8 @@ def bandwidth_bound(ua: Uarch, prof: MemoryProfile) -> tuple[float, str]:
     for k, spec in enumerate(ua.caches):
         back = prof.writeback[k] if k < len(prof.writeback) else 0.0
         cycles = (prof.traffic[k] + back) / spec.fill_bytes_per_cycle
+        if prof.siblings and not spec.shared_fill:  # the core's links serve its two threads
+            cycles *= prof.threads
         if cycles > best:
             source = prof.level_names[k + 1]
             best = cycles
@@ -418,6 +456,8 @@ def bandwidth_bound(ua: Uarch, prof: MemoryProfile) -> tuple[float, str]:
             if back:
                 label += f" + {back:.0f} o {spec.name}→{source} (lignes modifiées)"
             label += f" à {spec.fill_bytes_per_cycle:g} o/cycle"
+            if prof.siblings and not spec.shared_fill:
+                label += f", partagés par les {prof.threads} threads du cœur"
     # No cost for stores to a line another core holds: they wait in the store buffer, and
     # Golden Cove writes consecutive stores to one line together once it is back. Measured on
     # an i7-1260P (4 P-cores, counters 8 bytes apart): x1.0 to x1.4 for stores, x1.27 for +=.

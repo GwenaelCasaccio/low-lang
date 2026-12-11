@@ -329,16 +329,27 @@ class LoopReport:
 
     @property
     def memory_bound(self) -> float:
-        return next((b.cycles for b in self.bounds if b.kind == "mémoire"), 0.0)
+        """Moving the data: the core's own links, and those it shares with other cores."""
+        return max((b.cycles for b in self.bounds if b.kind in ("mémoire", "bus")), default=0.0)
+
+    @property
+    def smt_bound(self) -> float:
+        """@data(smt = 2): the core's ports and front-end serve its two threads."""
+        return next((b.cycles for b in self.bounds if b.kind == "smt"), 0.0)
 
     @property
     def cycles_per_iter(self) -> float:
-        """Pipeline result, unless moving the data takes longer (the pipeline does not model bandwidth)."""
-        return max(self.sim.cycles_per_iter, self.memory_bound)
+        """Pipeline result, unless moving the data takes longer (the pipeline does not model
+        bandwidth), or the other thread of the core takes its share of the ports."""
+        return max(self.sim.cycles_per_iter, self.memory_bound, self.smt_bound)
 
     @property
     def bandwidth_limited(self) -> bool:
-        return self.memory_bound > self.sim.cycles_per_iter + _EPS
+        return self.memory_bound > self.sim.cycles_per_iter + _EPS and self.memory_bound >= self.smt_bound
+
+    @property
+    def smt_limited(self) -> bool:
+        return self.smt_bound > max(self.sim.cycles_per_iter, self.memory_bound) + _EPS
 
     @property
     def bottleneck(self) -> Bound:
@@ -474,9 +485,10 @@ def _contended(
     `lock`: the cas that takes a lock(m[i]) { }: the line passes herd() times per acquisition,
     and the core also waits for the N - 1 others' sections (`held` cycles each)."""
     threads = prof.threads if prof is not None else 1
+    transfer = 0 if prof is not None and prof.siblings else ua.line_transfer  # one core: one L1
     if lock:
-        return round(threads * (serial + ua.line_transfer) * herd(ua, threads) + (threads - 1) * held)
-    attempt = serial + ua.line_transfer * (2 if reload else 1)
+        return round(threads * (serial + transfer) * herd(ua, threads) + (threads - 1) * held)
+    attempt = serial + transfer * (2 if reload else 1)
     return round(threads * attempt * (attempts(ua, threads) if cas else 1.0))
 
 
@@ -538,7 +550,9 @@ def _locked_bound(  # noqa: PLR0917
     names = sorted({li.instrs[0].mnemonic for li, _ in locked})
     count = sum(w for _, w in locked)
     detail = f"{count:g} × {', '.join(names)} : l'un après l'autre, après tout ce qui précède"
-    if contended and prof is not None and any(li.instrs[0].section == "acquire" for li, _ in locked):
+    if contended and prof is not None and prof.siblings:
+        detail += f" ; {prof.threads} threads d'un cœur : chacun attend l'autre, sans transfert de ligne"
+    elif contended and prof is not None and any(li.instrs[0].section == "acquire" for li, _ in locked):
         detail += f" ; verrou disputé par {prof.threads} cœurs : passages de la ligne et sections des autres"
     elif contended and prof is not None:
         detail += f" ; ligne disputée par {prof.threads} cœurs, chacun attend {prof.threads} × (opération + transfert)"
@@ -613,6 +627,8 @@ def analyze_loop(
     page = 1024 * values.pop("page_kib", 4)  # not a parameter: the page size of the data
     threads = values.pop("threads", 1)  # cores running this loop (lockstep), sharing lines
     strides = {k.removesuffix(".stride"): values.pop(k) for k in list(values) if k.endswith(".stride")}
+    smt = values.pop("smt", 1)  # @data(smt = 2): the threads are the hyperthreads of one core
+    siblings = smt > 1 and ua.smt >= smt
     run: Execution | None = None
     if loop.has_branches and not errors:
         try:
@@ -627,7 +643,17 @@ def analyze_loop(
     if values and ua.caches and (run is not None or not loop.has_branches):
         try:
             prof = memory.profile(
-                fn, loop, ua, values, warm=warm, prefetch=prefetch, run=run, page=page, threads=threads, strides=strides
+                fn,
+                loop,
+                ua,
+                values,
+                warm=warm,
+                prefetch=prefetch,
+                run=run,
+                page=page,
+                threads=threads,
+                strides=strides,
+                siblings=siblings,
             )
         except InterpError as exc:
             errors.append(str(exc))
@@ -738,9 +764,19 @@ def analyze_loop(
     )
     if locked:  # atomics and fences: one after the other, each holding the line `serial` cycles
         bounds.append(_locked_bound(locked, instrs, ua, prof, plain))
+    if siblings:  # the other thread issues as much: the core's throughput is split in two
+        what = "ports" if pb >= fb else "front-end"
+        bounds.append(
+            Bound(
+                "smt", smt * max(pb, fb), f"{what} partagés par les {smt} threads du cœur ({max(pb, fb):.2f} × {smt})"
+            )
+        )
     if prof is not None:
         mb, label = memory.bandwidth_bound(ua, prof)
         bounds.append(Bound("mémoire", mb, label or "tout tient en L1"))
+        sb, label = memory.shared_bound(ua, prof)
+        if sb:
+            bounds.append(Bound("bus", sb, label))
     if stats:
         per_iter = sum(b.mispredicts_per_iter for b in stats)
         cost = ua.mispredict_penalty + 2
@@ -812,6 +848,14 @@ def analyze_loop(
     metrics.update(window_traits(report.sim, body, weights, report.cycles_per_iter))
     if held is not None:
         metrics["held"] = held
+    metrics["scaling"] = 1.0
+    if threads > 1 and any(e.metric == "scaling" and e.uarch in ("", ua.key) for e in loop.expects):
+        # the same loop on one core alone: what N cores reach together, against it
+        alone = analyze_loop(
+            fn, loop, ua, iterations, data={**(data or {}), "threads": 1, "smt": 1}, warm=warm, prefetch=prefetch,
+            predictor_kind=predictor_kind, source=source, program=program,
+        )  # fmt: skip
+        metrics["scaling"] = threads * alone.cycles_per_iter / max(report.cycles_per_iter, _EPS)
     metrics["atomics_per_iter"] = sum(
         weights[k] for k, li in enumerate(body) if any(memory.is_atomic(i) for i in li.instrs)
     )
@@ -868,6 +912,9 @@ def analyze_loop(
     report.vector = vector_shape(loop)
     report.vec_used = sum(1 for c in regs.values() if c is RegClass.VEC)
     report.hints = _hints(report, pb, pset, fb, db)
+    if smt > 1 and not siblings:
+        report.hints.append(f"@data(smt = {smt}) : {ua.name} n'a pas de SMT, les {threads} threads tournent sur "
+                            f"{threads} cœurs.")  # fmt: skip
     if metrics.get("false_deps_per_iter", 0) > 0:
         report.hints.insert(
             0,
@@ -920,6 +967,13 @@ def analyze_loop(
             "Remède : une section plus courte, un verrou par donnée, ou compter chacun de son côté et publier "
             "une fois (atomic_add)."
         )
+    elif prof is not None and prof.siblings:
+        report.hints.append(
+            f"SMT : les {prof.threads} threads tournent sur un même cœur. Ils se partagent ses ports, son front-end "
+            "et ses caches (chacun en a la moitié) ; une ligne commune ne voyage pas (une seule L1), mais les "
+            "atomiques passent toujours l'une après l'autre. Une boucle limitée par les latences gagne à "
+            "partager le cœur, une boucle limitée par les ports n'y gagne rien."
+        )
     elif prof is not None and prof.contended_per_iter >= ALIASING_HINT:
         n = prof.threads
         cas = any(i.mnemonic in CAS for i in loop.instrs())
@@ -936,7 +990,9 @@ def analyze_loop(
                 else ""
             )
         )
-    if prof is not None and prof.false_sharing_per_iter >= ALIASING_HINT:
+    if prof is not None and prof.siblings:
+        pass  # one L1: no line waits for the other thread
+    elif prof is not None and prof.false_sharing_per_iter >= ALIASING_HINT:
         report.hints.append(
             f"Faux partage : {prof.false_sharing_per_iter:.2f} accès/itér. trouvent leur ligne modifiée par un autre "
             "cœur, sans en toucher les mêmes octets : les données de chaque cœur partagent une ligne de 64 o. "

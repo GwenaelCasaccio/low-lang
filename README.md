@@ -162,7 +162,7 @@ garde environ 47 tours en vol (512 uops dans le ROB) et 15 défauts ensemble, le
 | expression | `acc += x * [b + i*4]`, `h = (h ^ k) * 31 + (k >> 7)`, `[p + 8] += 1` ; voir « Couche haut niveau » |
 | instruction | mnémonique x86 Intel, opérandes = variables, registres, immédiats, `[base + index*k + disp]` |
 | boucle | `do { ... } while (i < n)` → `cmp` + `jcc` (non signé : `jb`) ; `while (signed i < n)` → `jl` |
-| contrat | `@expect(cycles_per_iter <= 1.5)`, `cycles_per_element`, `uops_per_iter`, `l1_misses_per_iter`, `mispredicts_per_iter`, `spills_per_iter`, `footprint_kib`, `useful_bytes_ratio`, `dtlb_misses_per_iter`, `page_walks_per_iter`, `store_forwards_per_iter`, `false_sharing_per_iter`, `races_per_iter`, `atomics_per_iter`, `own_lines`, `publishes(data before flag)`, `held`, `lock_shared_lines`, `bottleneck == ports` ; code : `code_lines`, `code_uops`, `branch_sites`, `l1i_misses_per_iter`, `frontend == lsd` ; ce qui est porté : `carried(acc) <= 2`, `@carries(i, acc)` |
+| contrat | `@expect(cycles_per_iter <= 1.5)`, `cycles_per_element`, `uops_per_iter`, `l1_misses_per_iter`, `mispredicts_per_iter`, `spills_per_iter`, `footprint_kib`, `useful_bytes_ratio`, `dtlb_misses_per_iter`, `page_walks_per_iter`, `store_forwards_per_iter`, `false_sharing_per_iter`, `races_per_iter`, `atomics_per_iter`, `own_lines`, `publishes(data before flag)`, `held`, `lock_shared_lines`, `scaling`, `bottleneck == ports` ; code : `code_lines`, `code_uops`, `branch_sites`, `l1i_misses_per_iter`, `frontend == lsd` ; ce qui est porté : `carried(acc) <= 2`, `@carries(i, acc)` |
 | saut libre | `fin:` puis `jne fin`, `jmp fin` ; `@branch(taken = 5%)` devant un saut conditionnel ; un saut vers un label hors de la boucle la termine |
 | fonction typée | `fn sq(x: f32) -> f32 { return x * x }`, `y = sq(a[i])`, `f(a, n)` : arguments et résultat System V ; `ret` (et `vzeroupper` si des ymm servent) implicites en fin de fonction |
 | appel à la main | `call f` (fonction du même fichier), `push`/`pop`, `ret` |
@@ -1101,6 +1101,46 @@ autre ligne). Les séries sur les E-cores sont trop dispersées pour conclure. `
 le signale, sans coût simulé. Une donnée sur la ligne voisine (`apart`, `m[8]`) se mesure aussi
 plus lente que dans un autre tampon (`by_2`) : le préchargeur d'Intel apparie les lignes par
 128 o, ce qui n'est pas simulé.
+
+### Ce que les cœurs partagent : L3, DRAM, SMT
+
+`examples/scaling.cl`. Chaque cœur lit son propre tampon (`a.stride`) : pas de ligne commune,
+pas de course. Pourtant, N cœurs ne vont pas N fois plus vite dès que les données sortent des
+caches privés. Le simulateur, à `@data(threads = N)` :
+
+- partage la **capacité** : un cache commun garde les données de tous, et chacun en a sa part
+  (le L3 de 18 Mio pour 12 cœurs ; sur les E-cores, le L2 de 2 Mio d'une grappe de 4) ;
+- compte les **liens communs** : une borne `bus` de N × octets par itération / débit du lien
+  pour tous. Le débit a été mesuré : DRAM → L3, 21 o/cycle pour les P-cores et 10,5 pour les
+  E-cores ; L3 → L2 d'une grappe d'E-cores, 16. Contrat `@expect(bottleneck == bus)` ;
+- donne `scaling`, le débit des N cœurs rapporté à celui d'un seul (N = parfait), simulé deux
+  fois (seul, puis à N). Contrat `@expect(scaling >= 3.5)`.
+
+| `examples/scaling.cl`, 4 cœurs, cycles par 128 o | P-cores simulé / mesuré | E-cores simulé / mesuré |
+|---|---|---|
+| `sum_l3_by_4` : 2 Mio chacun | 6,4 / 8,0 à 8,6 (scaling 4) | 32 / 32,3 à 32,6 (bus) |
+| `sum_dram_by_4` : 8 Mio chacun | 24,4 / 24,3 à 27,7 (bus) | 48,8 / 47,7 à 48,9 (bus) |
+
+Sur les P-cores, chacun a son propre lien vers le L3 : 4 cœurs y vont 4 fois plus vite qu'un
+seul. Les 4 E-cores d'une grappe passent, eux, par un seul lien : 9,4 cycles à 1, 16 à 2, 32 à 4.
+La lacune : un cœur seul sur 8 Mio est sous-estimé (6,4 simulés, 12 mesurés sur le P-core ;
+8 Mio tiennent dans le L3 au simulateur, pas sur la machine). Le `scaling` de `sum_dram_by_4`
+est donc simulé à 1,05, pour 2,0 mesuré. Le SLC du N2 est partagé, mais le débit de ses liens
+n'est pas mesuré.
+
+**SMT : `@data(threads = 2, smt = 2)`.** Les deux threads tournent sur un même cœur, comme deux
+hyperthreads. Le simulateur partage ses ports et son front-end (borne `smt` : deux fois celle
+d'un thread), ses caches (chacun en a la moitié, liens compris), et ne fait pas voyager les
+lignes entre eux (une seule L1). La latence d'une chaîne reste celle d'un thread seul.
+
+| SMT sur un P-core | seul (mesuré) | deux threads simulé / mesuré |
+|---|---|---|
+| `ports_smt` : 5 add indépendants | 1,08 | 2,0 / 2,36 : deux threads ne font pas plus qu'un |
+| `chain_smt` : une chaîne de mul | 3,46 | 3,0 / 3,57 : le double du débit d'un cœur |
+| `add_smt` : `atomic_add` sur une cellule commune | | 36 / 37, contre 72 à 76 entre deux cœurs |
+
+Gracemont et le N2 n'ont pas de SMT : les deux threads y tournent sur deux cœurs, en simulation
+comme au banc, et le conseil le signale.
 
 ### Constantes, globales, chaînes, tableaux locaux
 
@@ -2044,7 +2084,8 @@ Où vit chaque donnée, à l'octet près :
   ×1,0 à ×1,4 (stores seuls) ; le store buffer et la fusion des stores l'absorbent. Une
   première version qui facturait chaque store prédisait ×14 : retirée. `cpu-lang bench` lance
   vraiment les N threads, chacun sur un cœur à lui (pas l'hyperthread d'un autre), avec le
-  même décalage, et mesure le cœur 0 (voir les atomiques, plus haut).
+  même décalage, et mesure le cœur 0 (voir les atomiques, plus haut). Avec `@data(smt = 2)`,
+  les deux threads tournent sur les deux hyperthreads d'un même cœur.
 - **pile de chaque fonction** : registres sauvegardés, zone rouge ou cadre, adresse de chaque
   variable évincée et de chaque tableau local, et l'**alignement réellement garanti** : rsp
   vaut 8 mod 16 à l'entrée, un cadre l'aligne sur 16, jamais sur 32. Un tableau de flottants
@@ -2440,6 +2481,12 @@ src/cpu_lang/
 - [x] Verrous : `lock(m[i]) { }` (test and test-and-set, `pause()` / `yield`), contrats `held` et
   `lock_shared_lines`, le troupeau à la libération (ajusté sur la mesure, P et E)
 - [ ] Le troupeau sur le N2, la donnée sur la ligne du verrou, la paire de lignes d'Intel : non simulés
+- [x] Ce que les cœurs partagent : capacité du L3 (et du L2 d'une grappe d'E-cores), liens DRAM → L3
+  et L3 → grappe (borne `bus`, débits mesurés), contrat `scaling`
+- [x] SMT : `@data(threads = 2, smt = 2)`, ports, front-end et caches partagés, pas de transfert
+  de ligne ; le banc épingle les deux hyperthreads d'un cœur
+- [ ] Un cœur seul sur 8 Mio (sous-estimé de moitié), le débit des liens du N2, plusieurs cœurs à
+  deux threads
 - [x] `std.file` : fichiers entiers, lecture ligne par ligne (entrée standard)
 - [x] Pointeurs de fonction (`fn(...) -> T`, `&f`, appels indirects, tables de fonctions)
 - [x] Structs passées et renvoyées par valeur (par adresse, copie seulement si l'appelé écrit, `ret_out`)

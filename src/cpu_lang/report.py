@@ -46,6 +46,8 @@ def _summary(r: LoopReport) -> Table:
     cpi = Text(f"{r.cycles_per_iter:.2f}", style="bold cyan")
     if r.bandwidth_limited:
         cpi.append(f"  limité par la bande passante mémoire (pipeline seul: {sim.cycles_per_iter:.2f})", style="")
+    elif r.smt_limited:
+        cpi.append(f"  limité par l'autre thread du cœur (pipeline seul: {sim.cycles_per_iter:.2f})", style="")
     t.add_row("cycles / itération", cpi)
     shown = f"{n_instrs:.3g} exécutées / itération" + (
         f" sur {in_code} dans le code" if round(n_instrs) != in_code else ""

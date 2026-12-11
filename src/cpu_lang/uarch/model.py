@@ -12,6 +12,10 @@ class CacheSpec:
     ways: int
     latency: int  # load-to-use, cycles
     fill_bytes_per_cycle: float  # bandwidth of the link from the level below into this cache
+    # cores sharing this cache (its capacity) and, when not 0, the bytes per cycle the link from
+    # the level below gives all of them together (@data(threads = N))
+    shared: int = 1
+    shared_fill: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -89,6 +93,7 @@ class Uarch:
     line_transfer: int = 30
     # a contended cas fails when another core's lands first, and is tried again: 1 + cas_retry
     # tries per success for each other core
+    smt: int = 1  # hardware threads per core (2: hyperthreading), for @data(smt = 2)
     cas_retry: float = 0.0
     # lock(m[i]) { } shared by N cores: at each release the N - 1 waiting ones rush for the lock,
     # the losers' cas take the line from the winner: 1 + lock_herd x (N-1)(N-2)/2 passes of the

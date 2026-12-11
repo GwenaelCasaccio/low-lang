@@ -65,7 +65,7 @@ NEOVERSE_N2 = Uarch(
     caches=(
         CacheSpec("L1", 64 * 1024, 4, 4, 64.0),
         CacheSpec("L2", 1024 * 1024, 8, 11, 32.0),
-        CacheSpec("SLC", 32 * 1024 * 1024, 16, 55, 8.0),
+        CacheSpec("SLC", 32 * 1024 * 1024, 16, 55, 8.0, shared=64),  # shared; its bandwidth not measured
     ),
     dram_latency=350,
     fill_buffers=20,

@@ -709,7 +709,7 @@ def setup(fn: IrFunction, data: dict[str, int]) -> tuple[dict[str, int], list[Bu
     regs: dict[str, int] = {}
     buffers: list[Buffer] = []
     address_regs = _address_params(fn)
-    data = {k: v for k, v in data.items() if k not in ("page_kib", "threads") and not k.endswith(".stride")}
+    data = {k: v for k, v in data.items() if k not in ("page_kib", "threads", "smt") and not k.endswith(".stride")}
     length = max(data.values(), default=1 << 16)
     placed = _global_bases(fn)
     aliases: list[tuple[str, str, str]] = []  # @data(b = a): b inside a's buffer

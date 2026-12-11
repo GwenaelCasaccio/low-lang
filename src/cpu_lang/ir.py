@@ -30,6 +30,8 @@ METRICS = frozenset({
     # lock(m[i]) { }: cycles from taking the lock to giving it back (simulated), lines holding
     # both a lock and data of its section
     "held", "lock_shared_lines",
+    # N cores: the throughput they reach together against one core alone (N = perfect)
+    "scaling",
     "vector_bits", "packed_ops_per_iter", "scalar_fp_per_iter",
     # the code itself (the loop and the functions it calls), laid out by GNU as
     "code_lines", "code_uops", "branch_sites", "l1i_misses_per_iter",
@@ -43,6 +45,8 @@ BOTTLENECKS = {  # name in @expect (ASCII) -> bound of the report
     "memoire": "mémoire",
     "branchements": "branchements",
     "atomiques": "atomiques",  # lock add, ldaddal, mfence: serialized
+    "bus": "bus",  # a link several cores share (@data(threads = N)): the DRAM, the L3 ring
+    "smt": "smt",  # @data(smt = 2): the two threads of a core share its ports
 }
 
 

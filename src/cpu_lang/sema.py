@@ -915,7 +915,9 @@ def check_noalias(f: s.Function) -> list[tuple[int, str]]:
         t = exprs.type_of(p.kind)
         if p.noalias and (t is None or (t.name != "ptr" and t.pointee is None)):
             out.append((p.line, f"noalias : '{p.name}' n'est pas un pointeur (ptr, ptr<T>)"))
-    length = max((v for k, v in data.items() if "." not in k and k not in ("page_kib", "threads")), default=1 << 16)
+    length = max(
+        (v for k, v in data.items() if "." not in k and k not in ("page_kib", "threads", "smt")), default=1 << 16
+    )
     for name, dist in f.contents:
         if dist.kind != "global" or dist.symbol not in params:
             continue
@@ -1408,9 +1410,12 @@ def _x86(module: s.Module, diags: list[Diagnostic], avx512: bool) -> tuple[Progr
                 fn.error(f.line, f"@data(page_kib = {value}) : 4 (pages normales) ou 2048 (pages de 2 Mio)")
             if name == "threads" and not 1 <= value <= 16:
                 fn.error(f.line, f"@data(threads = {value}) : de 1 à 16 cœurs")
+        if (smt := dict(f.data).get("smt", 1)) != 1 and (smt != 2 or dict(f.data).get("threads", 1) != 2):
+            fn.error(f.line, f"@data(smt = {smt}) : smt = 2 avec threads = 2, les deux threads d'un même cœur "
+                             "(plusieurs cœurs à deux threads : pas encore)")  # fmt: skip
         for name, _ in (*f.data, *f.contents):
             base = name.removesuffix(".offset").removesuffix(".stride")
-            if name not in ("page_kib", "threads") and base not in params:
+            if name not in ("page_kib", "threads", "smt") and base not in params:
                 fn.error(f.line, f"@data: '{name}' n'est pas un paramètre de {f.name}")
         _check_alignment(fn, f)
         for line, msg in check_noalias(f):

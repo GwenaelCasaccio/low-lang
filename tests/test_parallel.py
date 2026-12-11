@@ -116,7 +116,7 @@ def test_atomics_are_counted_per_iteration(target: object, ua: Uarch) -> None:
     assert count("if (i == 0) {\n            atomic_add(c[0], 1)\n        }") < 0.05  # a rare path
 
 
-@pytest.mark.parametrize("name", ["atomics.cl", "locks.cl"])
+@pytest.mark.parametrize("name", ["atomics.cl", "locks.cl", "scaling.cl"])
 def test_example_contracts(name: str) -> None:
     path = EXAMPLES / name
     for target, ua in TARGETS:
@@ -513,3 +513,67 @@ def test_the_locks_example_runs(target: str | None) -> None:
     outcomes, diags, _ = testing.run(EXAMPLES / "locks.cl", target=target)
     assert not [d for d in diags if d.level is Level.ERROR]
     assert outcomes and all(o.ok for o in outcomes)
+
+
+# --- 4. what the cores share: L3, DRAM, the two threads of a core ----------------------------
+
+
+@pytest.mark.parametrize(
+    ("name", "ua", "low", "high", "kind"),
+    [
+        # cpu-lang bench examples/scaling.cl on an i7-1260P, cycles per 128 bytes
+        ("sum_l3_by_4", GRACEMONT, 32.0, 32.6, "bus"),  # 4 E-cores: one L2 and one link to the L3
+        ("sum_dram_by_4", GOLDEN_COVE, 24.3, 27.7, "bus"),  # 4 P-cores: one DRAM
+        ("sum_dram_by_4", GRACEMONT, 47.7, 48.9, "bus"),
+        ("sum_l3_by_4", GOLDEN_COVE, 8.0, 8.6, "mémoire"),  # each P-core its own link to the L3
+    ],
+)
+def test_shared_links_bound_the_cores_together(name: str, ua: Uarch, low: float, high: float, kind: str) -> None:
+    r = _example("scaling.cl", name, ua)
+    assert r.bottleneck.kind == kind
+    assert low * 0.75 <= r.cycles_per_iter <= high * 1.05
+
+
+def test_shared_capacity_is_split_between_the_cores_with_data_of_their_own() -> None:
+    from cpu_lang.sim import memory
+
+    l3 = {c.name: c.size for c in memory.shared_caches(GOLDEN_COVE, 4, {"a": 1 << 21})}
+    assert l3["L3"] == 18 * 1024 * 1024 // 4 and l3["L2"] == GOLDEN_COVE.caches[1].size  # the L2 is private
+    gm = {c.name: c.size for c in memory.shared_caches(GRACEMONT, 4, {"a": 1 << 21})}
+    assert gm["L2"] == 512 * 1024  # a cluster's L2 for 4 E-cores
+    assert memory.shared_caches(GOLDEN_COVE, 4, {}) == GOLDEN_COVE.caches  # the same data: one copy
+    smt = {c.name: c.size for c in memory.shared_caches(GOLDEN_COVE, 2, {"a": 4096}, siblings=True)}
+    assert smt["L1"] == 24 * 1024  # two threads, one L1
+
+
+def test_scaling_compares_n_cores_with_one() -> None:
+    assert _example("scaling.cl", "sum_l3_by_4", GOLDEN_COVE).expects[0].actual == pytest.approx(4.0)
+    dram = next(e for e in _example("scaling.cl", "sum_dram_by_4", GOLDEN_COVE).expects if e.expect.metric == "scaling")
+    assert dram.actual < 1.5
+
+
+def test_smt_threads_share_the_ports_not_the_latency() -> None:
+    ports = _example("scaling.cl", "ports_smt", GOLDEN_COVE)
+    assert ports.bottleneck.kind == "smt"
+    assert ports.cycles_per_iter == pytest.approx(2.36, rel=0.2)  # 1.08 alone (i7-1260P, CPU 2 + 3)
+    chain = _example("scaling.cl", "chain_smt", GOLDEN_COVE)
+    assert chain.cycles_per_iter == pytest.approx(3.0)  # 3.46 alone, 3.57 with its sibling
+    assert any(h.startswith("SMT :") for h in chain.hints)
+
+
+def test_a_line_does_not_travel_between_siblings() -> None:
+    smt = _example("scaling.cl", "add_smt", GOLDEN_COVE)
+    assert smt.cycles_per_iter == pytest.approx(36.9, rel=0.1)  # measured, against 72 to 76 on two cores
+    assert "sans transfert" in smt.bottleneck.detail
+
+
+def test_without_smt_the_threads_take_two_cores() -> None:
+    r = _example("scaling.cl", "add_smt", GRACEMONT)
+    assert r.cycles_per_iter == pytest.approx(75.9, rel=0.15)  # measured on CPU 10 + 8
+    assert any("n'a pas de SMT" in h for h in r.hints)
+
+
+@pytest.mark.parametrize("data", ["smt = 2", "threads = 4, smt = 2", "threads = 2, smt = 3"])
+def test_smt_is_two_threads_of_one_core(data: str) -> None:
+    src = f"@data(n = 64, {data})\nfn f(c: ptr<u64>, n: u64) {{\n    c[0] = n\n}}\n"
+    assert any("smt" in e for e in _compile(src)[1])

@@ -61,8 +61,11 @@ GRACEMONT = Uarch(
     # L2 shared by a cluster of 4 E-cores; L3 shared with the P-cores (slower from the E-cores).
     caches=(
         CacheSpec("L1", 32 * 1024, 8, 4, 32.0),
-        CacheSpec("L2", 2 * 1024 * 1024, 16, 17, 16.0),
-        CacheSpec("L3", 18 * 1024 * 1024, 12, 75, 6.0),
+        # the L2 of a cluster of 4 E-cores, and its link to the L3: 4 cores summing 2 MiB each from
+        # the L3, 32.3 cycles per 128 bytes, 16 bytes per cycle together (i7-1260P)
+        CacheSpec("L2", 2 * 1024 * 1024, 16, 17, 16.0, shared=4, shared_fill=16.0),
+        # 8 MiB each from the DRAM: 48.9 cycles per 128 bytes at 4 cores, 10.5 bytes per cycle
+        CacheSpec("L3", 18 * 1024 * 1024, 12, 75, 6.0, shared=12, shared_fill=10.5),
     ),
     dram_latency=450,
     # data TLBs (Intel, Chips and Cheese): 64-entry DTLB, 2048-entry 4-way STLB; approximations
