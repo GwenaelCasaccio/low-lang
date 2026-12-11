@@ -2,20 +2,33 @@
 
 from __future__ import annotations
 
+import dataclasses
 from collections import Counter, deque
 from collections.abc import Iterator
 from dataclasses import dataclass, field
 
-from cpu_lang.ir import IrFunction, IrLoop, MemOp
+from cpu_lang.ir import IrFunction, IrInstr, IrLoop, MemOp
 from cpu_lang.sim.cache import LINE, Coherence, Hierarchy, Tlb
-from cpu_lang.sim.interp import BUFFER_STRIDE, AffinePlan, Execution, affine_plan, execute, setup
-from cpu_lang.uarch.model import Uarch
+from cpu_lang.sim.interp import BUFFER_STRIDE, STACK_TOP, AffinePlan, Execution, affine_plan, execute, setup
+from cpu_lang.uarch.model import CacheSpec, Uarch
 
 MAX_ACCESSES = 600_000
 PAGE = 4096  # 4K aliasing: a load is checked against older stores on address bits 11..0 only
 
 
-LOCKED_A64 = frozenset({"ldaddal", "casal"})  # LSE atomics: like x86's lock
+# LSE atomics: like x86's lock (a, l: acquire, release)
+LOCKED_A64 = frozenset({"ldadd", "ldadda", "ldaddl", "ldaddal", "cas", "casa", "casl", "casal"})
+STACK_FLOOR = STACK_TOP - (1 << 32)  # above: the stack, each core has its own
+
+
+def is_locked(instr: IrInstr) -> bool:
+    """A locked read-modify-write (lock add, lock xchg, ldaddal, casal...): holds its line."""
+    return instr.mnemonic.startswith("lock ") or instr.mnemonic in LOCKED_A64
+
+
+def is_atomic(instr: IrInstr) -> bool:
+    """An atomic access: a locked operation, or atomic_load / atomic_store (mov, ldar, stlr)."""
+    return instr.atomic or is_locked(instr)
 
 
 @dataclass
@@ -46,6 +59,7 @@ class MemoryProfile:
     page_walks: int = 0  # STLB misses
     extra_window: dict[tuple[int, int], int] = field(default_factory=dict)  # (iteration, idx) -> extra cycles
     threads: int = 1  # cores running the same loop in lockstep (@data(threads = 4))
+    siblings: bool = False  # @data(smt = 2): the threads are the two of one core (one L1, no transfer)
     shared: int = 0  # accesses of core 0 that waited for a line another core modified
     false_shared: int = 0  # ... whose bytes no other core touched (false sharing)
     shared_stores: int = 0  # stores that had to take their line back from another core (RFO)
@@ -54,6 +68,21 @@ class MemoryProfile:
     contended: Counter[int] = field(default_factory=Counter)
     locked_runs: Counter[int] = field(default_factory=Counter)  # idx -> executions of the operation
     contended_window: set[tuple[int, int]] = field(default_factory=set)
+    # ... of those, the ones whose cell a plain load of the same iteration read first (the cas
+    # loop: old = c[0], then cas): the line came twice, a shared copy for the load, then for the
+    # operation. idx -> count, and (iteration, idx) in the window
+    reloaded: Counter[int] = field(default_factory=Counter)
+    reloaded_window: set[tuple[int, int]] = field(default_factory=set)
+    # data races: idx -> executions of core 0 that touched bytes another core also touches, at
+    # least one of the two with a plain store (not an atomic operation)
+    races: Counter[int] = field(default_factory=Counter)
+    # lock(m[i]) { }: lines that hold a lock and data its section accesses (the waiting cores'
+    # loads take the line the holder works on)
+    lock_shared_lines: int = 0
+
+    @property
+    def races_per_iter(self) -> float:
+        return sum(self.races.values()) / max(1, self.iterations)
 
     @property
     def contended_per_iter(self) -> float:
@@ -62,6 +91,10 @@ class MemoryProfile:
     def is_contended(self, iteration: int, idx: int) -> bool:
         span = max(1, min(self.iterations, len(self.window_iterations)))
         return (self.window_start + iteration % span, idx) in self.contended_window
+
+    def is_reloaded(self, iteration: int, idx: int) -> bool:
+        span = max(1, min(self.iterations, len(self.window_iterations)))
+        return (self.window_start + iteration % span, idx) in self.reloaded_window
 
     @property
     def sharing_per_iter(self) -> float:
@@ -169,10 +202,12 @@ def profile(
     page: int = 4096,
     threads: int = 1,
     strides: dict[str, int] | None = None,
+    siblings: bool = False,
 ) -> MemoryProfile:
     """Cache behaviour of the loop; `run`: an execution already made (loops with branches)."""
     max_iterations = max_iterations_for(loop)
-    hierarchy = Hierarchy(ua.caches, prefetch=prefetch)
+    caches = shared_caches(ua, threads, strides or {}, siblings=siblings)
+    hierarchy = Hierarchy(caches, prefetch=prefetch)
     tlb = Tlb(ua.dtlb, page) if ua.dtlb is not None else None
     names = [s.name for s in ua.caches] + ["DRAM"]
     source, estimate, truncated = _accesses(fn, loop, data, max_iterations, run)
@@ -183,7 +218,7 @@ def profile(
     # Previous call: leaves its data in the caches, like repeated calls in a benchmark.
     # Useless (and slow) when the data is far larger than the last-level cache.
     # A truncated trace means the real data is larger than what is simulated: no warm start.
-    last_level = ua.caches[-1].size if ua.caches else 0
+    last_level = caches[-1].size if caches else 0
     warm = warm and not truncated and estimate <= 2 * last_level
     if warm:
         access = hierarchy.access
@@ -196,7 +231,7 @@ def profile(
         if tlb is not None:
             tlb.misses = tlb.walks = 0
 
-    prof = MemoryProfile(dict(data), warm, prefetch, names, 0, False, 0, page=page, threads=threads)
+    prof = MemoryProfile(dict(data), warm, prefetch, names, 0, False, 0, page=page, threads=threads, siblings=siblings)
     coherence = Coherence() if threads > 1 else None
     # core t runs the same accesses; in a buffer with a stride, t * stride bytes further
     shifted = [(b.base, b.base + BUFFER_STRIDE, (strides or {})[b.name]) for b in setup(fn, data)[1]
@@ -212,30 +247,53 @@ def profile(
     # accesses a store stays in flight: the ROB's instructions, at the loop's share of memory
     # instructions (counted in accesses, not iterations: an iteration of an outer loop is long)
     code = loop.instrs()
-    locked = {k for k, i in enumerate(code) if i.mnemonic.startswith("lock ") or i.mnemonic in LOCKED_A64}
+    locked = {k for k, i in enumerate(code) if is_locked(i)}
+    atomics = {k for k, i in enumerate(code) if is_atomic(i)}
+    takes = {k for k, i in enumerate(code) if i.section == "acquire"}  # lock(m[i]) { }: its cas
+    gives = {k for k, i in enumerate(code) if i.section == "release"}  # ... and its release store
+    protected = False  # between the two: the lock orders the accesses, no race
+    lock_lines: set[int] = set()
+    section_lines: set[int] = set()
     with_memory = sum(1 for i in code if i.mnemonic != "lea" and any(isinstance(o, MemOp) for o in i.operands))
     in_flight = max(1, ua.rob_size * max(1, with_memory) // max(1, len(code)))
     recent: dict[int, deque[tuple[int, int, int, int]]] = {}  # line of the 4 KiB page -> (seq, idx, addr, size)
     written: dict[int, deque[tuple[int, int, int, int, int]]] = {}  # line -> (seq, it, idx, addr, size) in flight
     forwards: dict[tuple[int, int], tuple[int, int, bool]] = {}
     contended_at: set[tuple[int, int]] = set()
+    raced_at: set[tuple[int, int]] = set()
+    loaded: set[tuple[int, int]] = set()  # (iteration, line) a plain load read
+    reloaded_at: set[tuple[int, int]] = set()
     for seq, (it, idx, address, size, store) in enumerate(stream()):
         last_it = it
         level = access(address, size, store)
         coherence_wait = False
         page_set.add(address // page)
         extra = tlb.translate(address) if tlb is not None else 0
-        if coherence is not None:
+        if coherence is not None and address < STACK_FLOOR:
             shift = next((k for lo, hi, k in shifted if lo <= address < hi), 0)
+            atomic = idx in atomics
             for core in range(1, threads):  # the other cores, in lockstep, just before
-                coherence.access(core, address + core * shift, size, store)
-            waited, false = coherence.access(0, address, size, store)
+                coherence.access(core, address + core * shift, size, store, atomic)
+            waited, false = coherence.access(0, address, size, store, atomic)
+            protected = (protected or idx in takes) and idx not in gives
+            if idx in takes or idx in gives:
+                lock_lines.add(address // LINE)
+            elif protected:
+                section_lines.add(address // LINE)
+            if not protected and (it, idx) not in raced_at and coherence.races(0, address, size, store, atomic):
+                raced_at.add((it, idx))
+                prof.races[idx] += 1
             if idx in locked and not store:  # the read of the operation: one per execution
                 prof.locked_runs[idx] += 1
+            if not store and idx not in atomics:  # in lockstep the others read it first: core 0 never waits
+                loaded.add((it, address // LINE))
             if waited and idx in locked:  # the line comes to this core, then the operation: serialized
                 if (it, idx) not in contended_at:
                     contended_at.add((it, idx))
                     prof.contended[idx] += 1
+                    if (it, address // LINE) in loaded:
+                        reloaded_at.add((it, idx))
+                        prof.reloaded[idx] += 1
                 waited = False
             if waited:
                 prof.shared += 1
@@ -269,7 +327,7 @@ def profile(
                     prof.forward_fails += 1
                 forwards[(it, idx)] = (s_it, s_idx, full)
                 coherence_wait = coherence_wait and not full  # served by its own store buffer
-        if coherence_wait:
+        if coherence_wait and not siblings:
             extra += ua.coherence_latency  # the line comes back from the core that modified it
         per_instr.setdefault(idx, Counter())[level] += 1
         window[(it, idx)] = level
@@ -290,6 +348,8 @@ def profile(
     prof.extra_window = {k: v for k, v in extra_window.items() if k[0] in keep}
     prof.forwards = {k: v for k, v in forwards.items() if k[0] in keep}
     prof.contended_window = {k for k in contended_at if k[0] in keep}
+    prof.reloaded_window = {k for k in reloaded_at if k[0] in keep}
+    prof.lock_shared_lines = len(lock_lines & section_lines)
     prof.pages = len(page_set)
     if tlb is not None:
         prof.dtlb_misses, prof.page_walks = tlb.misses, tlb.walks
@@ -298,6 +358,38 @@ def profile(
     prof.writeback = [w * LINE / n for w in hierarchy.writebacks]
     prof.stores_per_iter = stores / n
     return prof
+
+
+def shared_caches(ua: Uarch, threads: int, strides: dict[str, int], *, siblings: bool = False) -> tuple[CacheSpec, ...]:
+    """The caches as one core sees them when `threads` cores run the loop, each on data of its
+    own (a stride of at least a line): a shared cache holds the data of the cores that share
+    it, each gets its share; the two threads of one core (`siblings`) share all its caches.
+    Without a stride the cores read the same data: one copy for all."""
+    if threads < 2 or not any(k >= LINE for k in strides.values()):
+        return ua.caches
+    share = [threads if siblings else min(threads, c.shared) for c in ua.caches]
+    return tuple(
+        dataclasses.replace(c, size=c.size // n) if n > 1 else c for c, n in zip(ua.caches, share, strict=True)
+    )
+
+
+def shared_bound(ua: Uarch, prof: MemoryProfile) -> tuple[float, str]:
+    """Cycles per iteration the links shared by the cores impose: N cores x the bytes each
+    moves, at the bandwidth the link gives them all (the L3 ring, the DRAM controller)."""
+    best, label = 0.0, ""
+    for k, spec in enumerate(ua.caches):
+        if not spec.shared_fill or prof.threads < 2 or k >= len(prof.traffic):
+            continue
+        n = min(prof.threads, spec.shared)
+        moved = prof.traffic[k] + (prof.writeback[k] if k < len(prof.writeback) else 0.0)
+        cycles = n * moved / spec.shared_fill
+        if cycles > best:
+            best = cycles
+            label = (
+                f"{n} cœurs × {moved:.0f} o/itér. {prof.level_names[k + 1]}→{spec.name}, "
+                f"{spec.shared_fill:g} o/cycle pour tous"
+            )
+    return best, label
 
 
 def _forwarding(
@@ -355,6 +447,8 @@ def bandwidth_bound(ua: Uarch, prof: MemoryProfile) -> tuple[float, str]:
     for k, spec in enumerate(ua.caches):
         back = prof.writeback[k] if k < len(prof.writeback) else 0.0
         cycles = (prof.traffic[k] + back) / spec.fill_bytes_per_cycle
+        if prof.siblings and not spec.shared_fill:  # the core's links serve its two threads
+            cycles *= prof.threads
         if cycles > best:
             source = prof.level_names[k + 1]
             best = cycles
@@ -362,6 +456,8 @@ def bandwidth_bound(ua: Uarch, prof: MemoryProfile) -> tuple[float, str]:
             if back:
                 label += f" + {back:.0f} o {spec.name}→{source} (lignes modifiées)"
             label += f" à {spec.fill_bytes_per_cycle:g} o/cycle"
+            if prof.siblings and not spec.shared_fill:
+                label += f", partagés par les {prof.threads} threads du cœur"
     # No cost for stores to a line another core holds: they wait in the store buffer, and
     # Golden Cove writes consecutive stores to one line together once it is back. Measured on
     # an i7-1260P (4 P-cores, counters 8 bytes apart): x1.0 to x1.4 for stores, x1.27 for +=.

@@ -18,6 +18,7 @@
 @data(n = 4096)
 fn count_shared(c: ptr<u64>, n: u64) {
     var i: u64 = 0
+    @expect(atomics_per_iter == 1)
     @expect(bottleneck == atomiques)
     @expect(golden_cove: cycles_per_iter >= 17)   // 18 mesurés
     @expect(gracemont: cycles_per_iter >= 17)
@@ -32,6 +33,7 @@ fn count_shared(c: ptr<u64>, n: u64) {
 fn count_batched(c: ptr<u64>, n: u64) {
     var i: u64 = 0
     var k: u64 = 0
+    @expect(atomics_per_iter <= 0.01)             // l'atomique est après la boucle
     @expect(cycles_per_iter <= 1.5)
     do {
         k += 1
@@ -81,6 +83,78 @@ fn publish(c: ptr<u64>, n: u64) {
     } while (i < n)
 }
 
+// --- l'ordre ---------------------------------------------------------------------------------
+// atomic_store(c[i], v, release) : les écritures d'avant sont visibles avant celle-ci ;
+// atomic_load(c[i], acquire) : les lectures d'après voient ce qui précédait l'écriture lue. Sur
+// x86 (TSO), chaque store garde l'ordre et chaque load acquiert : release et acquire sont un mov
+// simple, gratuits. Sur aarch64 l'ordre se paie : stlr, ldapr (ldar pour seq_cst).
+//
+//                       x86                    aarch64
+//   load relaxed        mov                    ldr
+//   load acquire        mov                    ldapr
+//   load seq_cst        mov                    ldar
+//   store relaxed       mov                    str
+//   store release       mov                    stlr
+//   store seq_cst       lock xchg              stlr
+//   atomic_add relaxed  lock add               ldadd   (acquire ldadda, release ldaddl)
+
+// publier une valeur : la donnée, puis le drapeau en release. Sur x86 le même mov qu'un store
+// simple (3,3 cycles mesurés dans les deux cas) ; un store seq_cst (lock xchg) coûte 22, un
+// fence() 45. publishes(c before flag) le vérifie à la compilation, pour la cible : avec
+// flag[0] = i, il passe sur x86 (TSO) et refuse sur aarch64
+@data(n = 4096)
+fn publish_release(c: ptr<u64>, flag: ptr<u64>, n: u64) {
+    var i: u64 = 0
+    @expect(publishes(c before flag))             // flag[0] = i suffirait sur x86, pas sur aarch64
+    @expect(atomics_per_iter == 1)
+    do {
+        c[i] = i
+        atomic_store(flag[0], i, release)
+        i += 1
+    } while (i < n)
+}
+
+// le même drapeau en seq_cst : un load d'après ne doit pas passer devant le store. x86 ne le
+// garantit qu'avec un verrou (lock xchg) ; aarch64 avec stlr, que ldar attend
+@data(n = 4096)
+fn publish_seq_cst(c: ptr<u64>, flag: ptr<u64>, n: u64) {
+    var i: u64 = 0
+    @expect(golden_cove: bottleneck == atomiques)   // 22,4 mesurés : 17 de lock xchg, puis le store
+    @expect(gracemont: bottleneck == atomiques)     // 19,4 : le store se superpose au lock xchg
+    do {
+        c[i] = i
+        atomic_store(flag[0], i)
+        i += 1
+    } while (i < n)
+}
+
+// lire le drapeau en acquire, puis la donnée : sur x86 deux mov
+@data(n = 4096)
+fn consume_acquire(c: ptr<u64>, flag: ptr<u64>, n: u64) -> u64 {
+    var i: u64 = 0
+    var s: u64 = 0
+    @expect(atomics_per_iter == 1)
+    do {
+        var f: u64 = atomic_load(flag[0], acquire)
+        var x: u64 = c[i]
+        s += x + f
+        i += 1
+    } while (i < n)
+    return s
+}
+
+// un compteur de statistiques, relaxed : aucun ordre demandé. x86 ne sait faire que lock add ;
+// aarch64 a ldadd, sans barrière
+@data(n = 4096)
+fn count_relaxed(c: ptr<u64>, n: u64) {
+    var i: u64 = 0
+    @expect(atomics_per_iter == 1)
+    do {
+        atomic_add(c[0], 1, relaxed)
+        i += 1
+    } while (i < n)
+}
+
 // lire, calculer, remplacer si personne n'a écrit entre-temps (cas) : la boucle de retry
 // s'arrête au premier essai tant qu'aucun autre cœur ne touche la cellule
 fn add_twice(c: ptr<u64>) -> u64 {
@@ -106,11 +180,26 @@ fn add_twice(c: ptr<u64>) -> u64 {
 @data(n = 4096, threads = 4)
 fn shared_by_4(c: ptr<u64>, n: u64) {
     var i: u64 = 0
+    @expect(races_per_iter == 0)                  // disputée, mais atomique : pas de course
     @expect(contended_per_iter >= 0.9)
     @expect(bottleneck == atomiques)
     @expect(golden_cove: cycles_per_iter >= 150)
     do {
         atomic_add(c[0], 1)
+        i += 1
+    } while (i < n)
+}
+
+// le même compteur, avec un += simple : plus rapide (1,4 cycle mesuré, chaque cœur relit sa propre
+// valeur dans son store buffer), mais faux. Deux cœurs lisent la même valeur, ajoutent 1,
+// écrivent : un incrément est perdu. races_per_iter le voit, le conseil nomme la ligne
+@data(n = 4096, threads = 4)
+fn racy_by_4(c: ptr<u64>, n: u64) {
+    var i: u64 = 0
+    @expect(races_per_iter >= 0.9)                // shared_by_4 : races_per_iter == 0
+    @expect(atomics_per_iter == 0)
+    do {
+        c[0] += 1
         i += 1
     } while (i < n)
 }
@@ -131,6 +220,7 @@ fn same_line_4(c: ptr<u64>, n: u64) {
 @data(n = 4096, threads = 4, c.stride = 64)
 fn own_line_4(c: ptr<u64>, n: u64) {
     var i: u64 = 0
+    @expect(own_lines)                            // vérifié à la compilation : stride 64, c[0] dedans
     @expect(contended_per_iter == 0)
     @expect(golden_cove: cycles_per_iter <= 25)
     do {
@@ -139,14 +229,16 @@ fn own_line_4(c: ptr<u64>, n: u64) {
     } while (i < n)
 }
 
-// lire, ajouter, cas, recommencer si un autre cœur a écrit entre-temps : à 4 cœurs, une partie
-// des cas échoue et recommence. Ces échecs ne sont pas simulés : la simulation est un plancher
+// lire, ajouter, cas, recommencer si un autre cœur a écrit entre-temps : la ligne vient deux fois
+// (le load, puis le cas), et une partie des cas échoue et recommence (285 à 655 cycles mesurés
+// sur 4 P-cores, 391 simulés)
 @data(n = 4096, threads = 4, c = uniform(0, 0))
 fn cas_by_4(c: ptr<u64>, n: u64) {
     var i: u64 = 0
     var ok: bool = 0
     var old: u64 = 0
     @expect(contended_per_iter >= 0.9)
+    @expect(races_per_iter == 0)                  // le load de c[0] est simple, mais aucun store simple
     do {
         do {
             old = c[0]
@@ -168,6 +260,20 @@ test "atomic_add rend l'ancienne valeur" {
     assert(c[8] == 2)
     count_batched(c, 6)
     assert(c[0] == 16)
+}
+
+test "atomic_load, atomic_store et les ordres" {
+    var c: [u64; 16]
+    var f: [u64; 8]
+    publish_release(c, f, 3)
+    assert(f[0] == 2)
+    assert(c[2] == 2)
+    publish_seq_cst(c, f, 5)
+    assert(f[0] == 4)
+    assert(consume_acquire(c, f, 3) == 15)
+    c[0] = 0
+    count_relaxed(c, 7)
+    assert(c[0] == 7)
 }
 
 test "cas remplace la valeur attendue" {

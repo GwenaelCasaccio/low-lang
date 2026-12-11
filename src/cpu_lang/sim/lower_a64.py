@@ -73,6 +73,8 @@ def _memory(instr: IrInstr, ua: Uarch) -> LoweredInstr:
     if mem.index is not None and fp and size == 16:
         uops.append(Uop(UopKind.EXEC, _alu(ua), 1, list(address)))
         notes.append("adresse base + index (registre q) : un uop entier de plus")
+    if m in ("ldar", "ldapr", "stlr"):
+        notes.append("ordonné (acquire / release) : un accès simple pour le modèle, l'ordre n'est pas facturé")
     if m.startswith("ld"):
         for k, r in enumerate(regs):
             lat = ua.load_latency_vec if r.info.cls is RegClass.VEC else ua.load_latency_gpr
@@ -111,7 +113,9 @@ def _memory(instr: IrInstr, ua: Uarch) -> LoweredInstr:
 
 
 # LSE atomics: the operand that receives the old value (ldaddal xs, xt, [xn]: xt ; casal: xs)
-_ATOMIC_RESULT = {"ldaddal": 1, "casal": 0}
+_ATOMIC_RESULT = dict.fromkeys(("ldadd", "ldadda", "ldaddl", "ldaddal"), 1) | dict.fromkeys(
+    ("cas", "casa", "casl", "casal"), 0
+)
 
 
 def _atomic(instr: IrInstr, ua: Uarch) -> LoweredInstr:
@@ -131,7 +135,7 @@ def _lower_one(instr: IrInstr, ua: Uarch) -> LoweredInstr:
     m = instr.mnemonic
     if m in _ATOMIC_RESULT:
         return _atomic(instr, ua)
-    if m.startswith(("ldr", "ldp", "str", "stp")):
+    if m.startswith(("ldr", "ldp", "str", "stp", "ldar", "ldapr", "stlr")):
         return _memory(instr, ua)
     lanes = _lanes(instr)
     if lanes is not None:  # NEON: fadd.4s, then fadd.v:<shape> (dup.v:vr from a w register), then fadd.v

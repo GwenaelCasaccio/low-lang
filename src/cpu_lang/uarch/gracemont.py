@@ -61,8 +61,11 @@ GRACEMONT = Uarch(
     # L2 shared by a cluster of 4 E-cores; L3 shared with the P-cores (slower from the E-cores).
     caches=(
         CacheSpec("L1", 32 * 1024, 8, 4, 32.0),
-        CacheSpec("L2", 2 * 1024 * 1024, 16, 17, 16.0),
-        CacheSpec("L3", 18 * 1024 * 1024, 12, 75, 6.0),
+        # the L2 of a cluster of 4 E-cores, and its link to the L3: 4 cores summing 2 MiB each from
+        # the L3, 32.3 cycles per 128 bytes, 16 bytes per cycle together (i7-1260P)
+        CacheSpec("L2", 2 * 1024 * 1024, 16, 17, 16.0, shared=4, shared_fill=16.0),
+        # 8 MiB each from the DRAM: 48.9 cycles per 128 bytes at 4 cores, 10.5 bytes per cycle
+        CacheSpec("L3", 18 * 1024 * 1024, 12, 75, 6.0, shared=12, shared_fill=10.5),
     ),
     dram_latency=450,
     # data TLBs (Intel, Chips and Cheese): 64-entry DTLB, 2048-entry 4-way STLB; approximations
@@ -70,6 +73,8 @@ GRACEMONT = Uarch(
     fill_buffers=12,
     store_commit=8,  # store puis mfence : 24 cycles mesurés, 16 sans le store (i7-1260P)
     line_transfer=25,  # lock add on one cell, 2 E-cores of a cluster: 82 cycles, 4: 176 (i7-1260P)
+    cas_retry=0.1,  # cas loop: 2 E-cores 150 to 165 cycles (152 simulated), 4: 323 to 367 (359)
+    lock_herd=0.37,  # lock(m[0]) { c[0] += 1 }: 2 E-cores 95 to 131 cycles (88), 4: 352 to 430 (371)
     l1i=CacheSpec("L1i", 64 * 1024, 8, 0, 32.0),
     dsb_uops=0,  # no uop cache
     btb_entries=5 * 1024,
@@ -106,6 +111,9 @@ GRACEMONT = Uarch(
         "lock add": Cost((frozenset(ALU),), 12, _LOCK, serial=18),
         "lock xadd": Cost((frozenset(ALU),), 12, _LOCK, serial=18),
         "lock cmpxchg": Cost((frozenset(ALU),), 12, _LOCK, serial=19),
+        # atomic_store seq_cst: lock xchg every 19.7 cycles, 19.4 after a plain store (overlapped)
+        "lock xchg": Cost((frozenset(ALU),), 12, _LOCK, serial=20),
+        "pause": Cost((frozenset(ALU),), 1, "pause : rien ne démarre avant 62 cycles (mesuré)", serial=62),  # 61.75
         "mfence": Cost((frozenset(ALU),), 16, _FENCE, serial=16),
         "cqo": Cost((frozenset(ALU),), 1),
         "cdq": Cost((frozenset(ALU),), 1),

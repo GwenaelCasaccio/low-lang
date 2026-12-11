@@ -162,7 +162,7 @@ garde environ 47 tours en vol (512 uops dans le ROB) et 15 défauts ensemble, le
 | expression | `acc += x * [b + i*4]`, `h = (h ^ k) * 31 + (k >> 7)`, `[p + 8] += 1` ; voir « Couche haut niveau » |
 | instruction | mnémonique x86 Intel, opérandes = variables, registres, immédiats, `[base + index*k + disp]` |
 | boucle | `do { ... } while (i < n)` → `cmp` + `jcc` (non signé : `jb`) ; `while (signed i < n)` → `jl` |
-| contrat | `@expect(cycles_per_iter <= 1.5)`, `cycles_per_element`, `uops_per_iter`, `l1_misses_per_iter`, `mispredicts_per_iter`, `spills_per_iter`, `footprint_kib`, `useful_bytes_ratio`, `dtlb_misses_per_iter`, `page_walks_per_iter`, `store_forwards_per_iter`, `false_sharing_per_iter`, `bottleneck == ports` ; code : `code_lines`, `code_uops`, `branch_sites`, `l1i_misses_per_iter`, `frontend == lsd` ; ce qui est porté : `carried(acc) <= 2`, `@carries(i, acc)` |
+| contrat | `@expect(cycles_per_iter <= 1.5)`, `cycles_per_element`, `uops_per_iter`, `l1_misses_per_iter`, `mispredicts_per_iter`, `spills_per_iter`, `footprint_kib`, `useful_bytes_ratio`, `dtlb_misses_per_iter`, `page_walks_per_iter`, `store_forwards_per_iter`, `false_sharing_per_iter`, `races_per_iter`, `atomics_per_iter`, `own_lines`, `publishes(data before flag)`, `in_register(pc, op)`, `dispatch_instrs`, `held`, `lock_shared_lines`, `scaling`, `bottleneck == ports` ; code : `code_lines`, `code_uops`, `branch_sites`, `l1i_misses_per_iter`, `frontend == lsd` ; ce qui est porté : `carried(acc) <= 2`, `@carries(i, acc)` |
 | saut libre | `fin:` puis `jne fin`, `jmp fin` ; `@branch(taken = 5%)` devant un saut conditionnel ; un saut vers un label hors de la boucle la termine |
 | fonction typée | `fn sq(x: f32) -> f32 { return x * x }`, `y = sq(a[i])`, `f(a, n)` : arguments et résultat System V ; `ret` (et `vzeroupper` si des ymm servent) implicites en fin de fonction |
 | appel à la main | `call f` (fonction du même fichier), `push`/`pop`, `ret` |
@@ -255,6 +255,131 @@ fn dot(a: ptr, b: ptr, n: u64) {        // a → rdi, b → rsi, n → rdx (ABI 
   la mémoire) ; pas de spill dans une fonction qui fait des `push`/`pop` (ils déplacent `rsp`).
   `explore` en tient compte : `dot` avec U = 16 garde 15 accumulateurs en registre, 2 en pile,
   et coûte plus par élément que U = 8.
+- **`@expect(in_register(pc, w, op))`** : un contrat sur l'allocation, devant `fn` (après
+  `@data` s'il y en a) ou devant une boucle. Il est vérifié à la compilation et ne change pas
+  le code produit. Chaque variable nommée doit tenir dans un registre pendant toute la
+  fonction : elle ne doit pas être en mémoire, ni sauvée autour d'un appel. Sinon, l'erreur
+  donne l'emplacement et la raison :
+
+  ```
+  @expect(in_register(v0, cold)) : 'cold' évincée en pile ([rsp - 40]) : utilisée hors des
+    boucles seulement : les registres vont d'abord aux variables des boucles (v0 (rax), ...)
+  @expect(in_register(x)) : 'x' évincée en pile ([rsp + 0]) : vivante à travers l'appel à
+    gc_step : aucun registre vecteur ne survit à un appel (System V)
+  ```
+
+  Les autres raisons possibles : plus de registre libre (les variables qui passent avant sont
+  nommées, avec leur registre), les registres préservés pris par d'autres variables vivantes à
+  travers un appel, ou une adresse prise (`&x`). Sur aarch64, les variables entières et les
+  flottants scalaires prennent x19 à x28 et d8 à d15. Quand ils ne suffisent pas, ces registres
+  vont aux variables les plus utilisées, comme sur x86, et les autres vont en pile. Un vecteur y
+  est sauvé en pile autour de chaque appel. Le contrat a d'abord trouvé ce défaut dans la
+  fonction `run` de `examples/regvm.cl` : sur aarch64, `w` et `op`, les plus chauds de
+  l'interpréteur, étaient en pile, parce que les registres allaient aux dix premières variables
+  déclarées.
+- **`@hot(hits, i, a)`** devant `fn` : ces variables ne sont jamais évincées. Sur x86, elles
+  passent d'abord pour les registres, préservés compris, mais seulement si l'allocation
+  normale en laissait une en pile : sans ce besoin, ou sans `@hot`, rien ne change. Sur
+  aarch64, elles prennent x19 à x28 (ou d8 à d15) avant les autres. C'est vérifié comme
+  `in_register`, et `@hot` est refusé s'il nomme plus de variables qu'il n'y a de registres
+  pour les garder. Le cas typique, `examples/hot.cl` : un chemin rare (un `if` jamais vrai,
+  avec un appel externe) nomme huit variables trois fois chacune, alors que le chemin de chaque
+  tour n'en nomme que quatre. Le classement par occurrences donne les six registres préservés
+  au chemin rare. Cycles par tour sur un i7-1260P :
+
+  | `examples/hot.cl` | P-core simulé / mesuré | E-core simulé / mesuré |
+  |---|---|---|
+  | `quiet` : `hits`, `i`, `a` en pile | 8 / 4,05 | 8 / 5,01 |
+  | `quiet_hot` : `@hot(hits, i, a, n)` | 2 / 1,22 | 2 / 2,12 |
+
+  La version en pile est surestimée, parce que le simulateur compte trop cher le transfert
+  store→load (voir « Spill visible »). Sur le N2, la simulation donne 6 puis 2. Dans
+  `examples/regvm.cl`, `@hot(pc, w, op, a, b, c, s, code)` dit l'intention et la fait vérifier.
+  Il ne change rien sur x86, où tout tenait déjà. Sur aarch64, le dispatch ne passe plus par la
+  pile : 8,03 cycles simulés par instruction interprétée avant, 6,06 après. Le choix des
+  registres par usage obtient le même résultat sans `@hot`.
+- **`@cold`** devant un `if` : le bloc `then` est rare. Le compilateur en tire trois choses :
+  - le bloc est placé après le code de la fonction, et le chemin de chaque tour continue tout
+    droit (`je .L…_cold0`, non pris) ;
+  - ses occurrences pèsent 64 fois moins dans le classement des variables ;
+  - ses appels ne réservent plus de registre préservé. Une variable qui vit à travers l'appel
+    reste dans son registre, même s'il est caller-saved, et le bloc la sauve dans le cadre
+    autour de l'appel, lui seul (`mov qword ptr [rsp + 24], rax` … `call` …
+    `mov rax, qword ptr [rsp + 24]`).
+
+  Dans `examples/hot.cl`, `quiet_cold` obtient le gain de `quiet_hot` sans nommer de
+  variable : 1,25 cycle par tour sur le P-core, 2,11 sur l'E-core. Le simulateur suit un bloc
+  froid quand la boucle y saute, puis revient avec elle. Il prête au chemin qui ne saute plus
+  par-dessus le bloc un avantage que la machine ne montre pas : 1 et 1,2 cycles simulés. Sur
+  aarch64, seule la disposition change, parce que les variables y sont toujours dans des
+  registres préservés.
+- **`@expect(dispatch_instrs <= N)`** sur une boucle d'interpréteur : les instructions
+  exécutées entre la fin d'un gestionnaire et le saut vers le suivant. C'est le chiffre clé
+  de l'interpréteur de LuaJIT, 3 ou 4 instructions. Pour chaque saut indirect de la boucle,
+  le chemin est relu dans le code produit :
+  - `goto (op) TABLE` : l'opcode, sa borne, la table, le saut ;
+  - un `match` `@threaded` : la copie après chaque bras (latch, test de boucle recopié,
+    instructions avant le `match`, dispatch) ;
+  - une boucle `match` : le saut à la fin du `match`, le latch, le test de boucle, puis, au
+    tour suivant, ce qui précède le `match` et son dispatch.
+
+  Le plus long chemin compte, et le résultat nomme ses instructions. Les trois formes de
+  `examples/vm.cl` donnent :
+
+  | forme | x86 | aarch64 |
+  |---|---|---|
+  | `match` | 10 | 10 |
+  | `@threaded` | 9 | 9 |
+  | `goto` | 7 | 8 |
+
+  Sur x86, `goto` coûte `movzx, cmp, ja, lea, movsxd, add, jmp`. La borne (`cmp, ja`) et la
+  table relative (`lea, movsxd, add`, 32 bits par entrée, comme gcc en code indépendant de la
+  position) en font cinq ; LuaJIT n'a ni l'une ni l'autre. Sur aarch64, `adrp` et `add`
+  recalculent l'adresse de la table. `examples/regvm.cl` décode l'opcode avant le `goto`
+  (`op = w & 255`), ce qui donne 6 sur x86 et 7 sur aarch64.
+- **Un sous-ensemble de Lua** (`examples/lua/`, `examples/luavm.cl`) :
+  - **ce qu'il couvre :** des nombres (doubles), nil, true, false, des tables utilisées comme
+    tableaux, des variables locales, des fonctions déclarées au premier niveau (récursion
+    comprise), `if`, `while`, `for` numérique, `print` ;
+  - **le compilateur :** `luac.py`, en Python, produit un bytecode proche de celui de LuaJIT
+    (mots de 32 bits, `op | A << 8 | C << 16 | B << 24`, comparaison suivie de sa cible). Il
+    refuse avec la ligne ce qui sort du sous-ensemble ;
+  - **la VM :** un interpréteur threadé par `goto` qui suit les choix de LuaJIT :
+    - NaN-boxing ;
+    - une case lue en entier pour tester son étiquette, puis en double pour calculer ;
+    - le pc de retour rangé dans la case 0 du cadre, le lien de cadre de LuaJIT ;
+    - les erreurs de type, les clés hors de la table et la pile pleine sous `@cold`, sortant
+      par un `return`, sans appel ;
+    - `realloc` est le seul appel, quand une table grandit.
+
+  `@hot` garde le dispatch, les opérandes et le cadre en registre ; le contrat
+  `in_register` le vérifie sur les deux cibles. `dispatch_instrs` vaut 6 sur x86 (7 sur
+  aarch64). Sur l'i7-1260P, `cpu-lang bench` mesure 5,95 cycles par bytecode sur le P-core et
+  6,12 sur l'E-core (`fib`), pour 6,93 et 7,31 simulés. Les trois programmes de
+  `examples/lua/` donnent :
+
+  | programme | P-core | E-core |
+  |---|---|---|
+  | `fib.lua` (fib(32), 39 millions de bytecodes) | 0,069 s | 0,095 s |
+  | `loop.lua` (10⁸ tours sur des doubles) | 0,93 s | 1,19 s |
+  | `sieve.lua` (20 cribles de 10⁶) | 0,69 s | 0,90 s |
+
+  `python examples/lua/bench.py` refait ces mesures, et les compare à `luajit -joff` quand
+  `luajit` est dans le PATH (ou `$LUAJIT`). La comparaison n'est pas encore faite : luajit
+  n'est pas installé sur la machine de mesure.
+
+  La VM a trouvé trois défauts, corrigés :
+  - **l'allocateur, sans plages de vie** (une fonction à étiquettes ou `goto`), traitait un
+    appel `@cold` comme un appel du chemin de chaque tour. Désormais, quand tous les appels
+    sont froids, les variables gardent leurs registres caller-saved, et le bloc froid sauve
+    autour de son appel toutes celles que l'appel écrit ;
+  - **dans une telle fonction, un paramètre** gardait son registre d'argument jusqu'au bout.
+    Si une variable `@hot` resterait en pile, les paramètres sont copiés à l'entrée et placés
+    comme des variables ;
+  - **le simulateur x86** gardait à part les entiers et les flottants écrits en mémoire. Une
+    case écrite par `mov` puis lue par `vmovsd` donnait une conversion numérique au lieu des
+    mêmes bits, et `fib` s'arrêtait après 19 bytecodes. Les deux vues sont maintenant
+    cohérentes, et une table de `u64` lue par un `ptr<f64>` donne ses bits.
 - **Valeur écrasée par un appel** : erreur si un registre écrit par la fonction appelée
   contient une valeur définie avant le `call` et relue après (analyse de vivacité et
   définitions atteignantes, boucles comprises). Lire `rax` après un appel sans l'avoir écrit
@@ -971,7 +1096,7 @@ cœur, avec une barrière active avant chaque appel, et mesure le cœur 0 :
 | `shared_by_4` : une cellule pour tous | 204 / 187 à 199 | 172 / 164 à 180 |
 | `same_line_4` : une cellule chacun, 8 o d'écart | 204 / 133 à 249 | 172 / 154 à 172 |
 | `own_line_4` : une ligne chacun (64 o) | 18 / 18,0 | 18 / 18,0 |
-| `cas_by_4` : lire, ajouter, `cas`, recommencer | 208 / 490 à 610 | 176 / 491 |
+| `cas_by_4` : lire, ajouter, `cas`, recommencer | 391 / 285 à 655 | 359 / 323 à 367 |
 
 Sur le Neoverse N2 (job arm64 de la CI, 4 cœurs) : `shared_by_4` 90 cycles mesurés,
 `same_line_4` 97, `own_line_4` 13,0, `cas_by_4` 293. La ligne y voyage en ≈10 cycles,
@@ -981,9 +1106,166 @@ Les fourchettes viennent de plusieurs séries, avec ou sans autres programmes en
 matériel lui-même n'est pas régulier : un cœur garde parfois la ligne pour quelques opérations
 de suite (à 2 cœurs sur une cellule : 72 à 107 mesurés, 102 simulés). Le faux partage coûte ici
 autant que le vrai : 8 octets d'écart ne protègent de rien, une ligne chacun rend les 18 cycles
-d'un cœur seul. Un `cas` disputé échoue et recommence : 45 % d'échecs à 4 P-cores, 25 % à 4
-E-cores (mesuré par un programme C à part). Le simulateur, qui fait avancer les cœurs au même
-rythme, ne simule pas ces échecs. Il donne un plancher, et son conseil le dit.
+d'un cœur seul.
+
+**Un `cas` disputé.** La boucle `old = c[0]` puis `cas` fait venir la ligne deux fois : une copie
+partagée pour le load, puis la ligne entière pour le `cas`. Un `cas` dont un autre cœur a changé
+la cellule entre-temps échoue et recommence. Le simulateur compte N × (opération + 2 transferts)
+× (1 + p × (N − 1)) essais, p ajusté sur la mesure : 0,05 sur les P-cores, 0,1 sur les E-cores,
+0,4 sur le N2. À 2 P-cores 178 simulés (161 à 194 mesurés), à 4 391 (285 à 655 : le matériel
+varie du simple au double d'une série à l'autre), à 2 E-cores 152 (150 à 165), à 4 359 (323 à
+367). Sur le N2, à 4 cœurs, 290 simulés pour 293 mesurés par la CI (un seul point).
+
+
+**Contrats à plusieurs cœurs.** Le même modèle de cohérence donne trois contrats :
+
+- `races_per_iter` : les accès de la boucle qui touchent des octets qu'un autre cœur touche
+  aussi, l'un des deux par un store simple. Deux atomiques ne font pas de course, ni des loads
+  seuls, ni un load simple de la cellule qu'un `cas` écrit. `@expect(races_per_iter == 0)` en
+  fait un contrat, et le conseil nomme l'instruction et sa ligne. Dans `racy_by_4`,
+  `c[0] += 1` à 4 cœurs fait 1 course par tour (2 sur aarch64 : `ldr` et `str`). La même
+  boucle avec `atomic_add` (`shared_by_4`) n'en fait aucune. La version fautive est aussi la
+  plus rapide : 1,4 cycle mesuré contre 194, chaque cœur relit sa propre valeur dans son store
+  buffer, et des incréments se perdent.
+- `atomics_per_iter` : les opérations atomiques exécutées par tour (`lock add`, `ldaddal`,
+  `cas`...), sans `@data`. `@expect(atomics_per_iter <= 0.01)` dit que le compteur est tenu en
+  registre et publié une fois (`count_batched`).
+- `@expect(own_lines)` : chaque cœur n'écrit que des lignes à lui. C'est décidé **à la
+  compilation**, par `@data` seul : un tampon écrit a un `x.stride` multiple de 64, un
+  `x.offset` multiple de 64, et chaque élément écrit (`c[3]`, `c[0].champ`) tient dans le pas
+  d'un cœur. Un indice variable est refusé, car sa portée n'est pas connue à la compilation.
+  `false_sharing_per_iter` et `sharing_per_iter` le mesurent alors en simulation, après coup.
+  Le contrat statique ne coûte aucune simulation et vaut pour toutes les données, la métrique
+  vaut pour les données simulées.
+
+```
+erreur: @expect(own_lines) : 'c[0]' : faux partage, c.stride = 8 n'est pas un multiple de 64 :
+les cœurs t et t + 1 se partagent une ligne
+```
+
+La pile de chaque cœur est à lui : les spills et tableaux locaux ne comptent pas comme partagés.
+
+**L'ordre mémoire : là où x86 et Arm diffèrent.** `atomic_load(c[i])` et `atomic_store(c[i], v)`
+lisent et écrivent une cellule entière, vue d'un bloc par les autres cœurs. Un dernier argument
+affaiblit l'ordre, qui est seq_cst par défaut : `atomic_store(c[i], v, release)`,
+`atomic_load(c[i], acquire)`, `atomic_add(c[i], 1, relaxed)`, `cas(c[i], e, n, acquire)`.
+
+| source | x86 (TSO) | aarch64 |
+|---|---|---|
+| `atomic_load`, relaxed / acquire / seq_cst | `mov` / `mov` / `mov` | `ldr` / `ldapr` / `ldar` |
+| `atomic_store`, relaxed / release / seq_cst | `mov` / `mov` / `lock xchg` | `str` / `stlr` / `stlr` |
+| `atomic_add`, relaxed / acquire / release / seq_cst | `lock add` (tous) | `ldadd` / `ldadda` / `ldaddl` / `ldaddal` |
+| `cas`, idem | `lock cmpxchg` (tous) | `cas` / `casa` / `casl` / `casal` |
+
+Sur x86, chaque store garde son ordre et chaque load acquiert : release et acquire sont un `mov`
+simple. `publish_release` et la même boucle avec un store simple ont le même code, et la même
+mesure (3,32 et 3,33 cycles sur le P-core). Seul un store seq_cst a besoin d'un verrou, pour
+qu'un load qui le suit ne passe pas devant : `lock xchg`, 17 cycles seul, 22,4 après un store
+simple sur le P-core (le store n'est écrit qu'une fois le `lock xchg` fini, 23 simulés), 19,4 sur
+l'E-core (superposé, 21 simulés). Un `fence()` coûte 45. Sur x86, `relaxed` ne fait rien gagner :
+`count_relaxed` reste un `lock add` à 18 cycles. Sur aarch64 l'ordre se paie instruction par
+instruction (`ldadd` n'a pas de barrière, `ldaddal` les deux). Le modèle du N2 ne facture pas encore
+cette différence : `stlr`, `ldapr` et `ldar` y coûtent un accès simple, et les variantes LSE le prix
+de `ldaddal`. Le job arm64 de la CI mesure `publish_release`, `publish_seq_cst`, `consume_acquire`
+et `count_relaxed` pour le calibrer.
+
+`@expect(publishes(data before flag))` sur une boucle : un cœur qui voit l'écriture de `flag`
+voit aussi celles de `data` qui la précèdent. C'est vérifié à la compilation, **pour la cible**.
+Avec `flag[0] = i`, le contrat passe sur x86 (TSO) mais il est refusé sur aarch64 :
+
+```
+erreur: @expect(publishes(c before flag)) : flag écrit par un store simple ; sur aarch64 les
+stores ne gardent pas leur ordre, un autre cœur peut voir flag avant c.
+atomic_store(flag[i], v, release) (stlr) ou fence() avant
+```
+
+Un store release ou seq_cst, un atomique release (`ldaddl`) ou un `fence()` entre les deux le
+satisfont sur les deux cibles. Le store simple passe sur x86, mais `races_per_iter` le signale
+quand un autre cœur lit `flag` : c'est une course dans le langage, même si le matériel la
+tolère.
+
+### Verrous : `lock(m[i]) { ... }`
+
+`examples/locks.cl`. Une section critique : un seul cœur à la fois l'exécute.
+
+```
+lock(m[0]) {        prendre : cas(m[0], 0, 1, acquire) ; s'il échoue, attendre avec pause()
+    c[0] += 1           qu'un load relaxed lise 0, puis réessayer (test and test-and-set : le
+}                       cœur qui attend lit sa copie de la ligne, sans la prendre à chaque essai)
+                    rendre : atomic_store(m[0], 0, release)
+```
+
+Sur x86 : `lock cmpxchg`, `pause`, `mov` ; sur aarch64 : `casa`, `yield`, `ldr`, `stlr`. La
+section refuse un appel, une division, et tout ce qui sauterait la libération (`return`,
+`goto`, un `break` hors d'une boucle de la section). Ses accès ne sont pas des courses : le
+verrou les ordonne. `pause()` existe aussi seul : 165 cycles sur le P-core, 62 sur l'E-core
+(mesurés), pendant lesquels rien ne démarre après lui.
+
+Contrats : `held` (les cycles entre la prise et la libération, simulés ; une section courte se
+fait pendant que le `cas` finit) et `lock_shared_lines` (les lignes qui portent à la fois un
+verrou et des données de sa section).
+
+**À plusieurs cœurs.** Avec un seul cœur en attente, le verrou coûte ce qu'un `cas` disputé
+coûte. Au-delà, à chaque libération, les cœurs en attente se ruent sur le verrou, et les `cas`
+perdants reprennent la ligne au gagnant. Le simulateur facture une prise N × (opération +
+transfert) × (1 + h × (N−1)(N−2)/2), plus les sections des N − 1 autres. h est ajusté sur la
+mesure : 0,6 sur les P-cores, 0,37 sur les E-cores, et une estimation de 0,5 sur le N2, que le job
+arm64 de la CI mesure.
+
+| `examples/locks.cl` | P-cores simulé / mesuré | E-cores simulé / mesuré |
+|---|---|---|
+| `alone` : un cœur | 25 / 28 | 24 / 24 à 25 |
+| `by_2` : deux cœurs, un compteur protégé | 112 / 88 à 122 | 91 / 95 à 131 |
+| `by_4` : quatre cœurs | 594 / 498 à 704 | 380 / 352 à 430 |
+| `counted_apart` : chacun compte, une atomique à la fin | 1 / 0,7 | 1 / 1,1 |
+
+Pour un `add`, quatre cœurs paient ainsi 600 cycles par prise. Le contrat `held` et le conseil le
+disent, et le remède est de compter chacun de son côté. Le verrou et la donnée sur une même ligne
+(`same_line`) se mesurent plus lents sur les P-cores (163 à 240 cycles, contre 128 à 152 pour une
+autre ligne). Les séries sur les E-cores sont trop dispersées pour conclure. `lock_shared_lines`
+le signale, sans coût simulé. Une donnée sur la ligne voisine (`apart`, `m[8]`) se mesure aussi
+plus lente que dans un autre tampon (`by_2`) : le préchargeur d'Intel apparie les lignes par
+128 o, ce qui n'est pas simulé.
+
+### Ce que les cœurs partagent : L3, DRAM, SMT
+
+`examples/scaling.cl`. Chaque cœur lit son propre tampon (`a.stride`) : pas de ligne commune,
+pas de course. Pourtant, N cœurs ne vont pas N fois plus vite dès que les données sortent des
+caches privés. Le simulateur, à `@data(threads = N)` :
+
+- partage la **capacité** : un cache commun garde les données de tous, et chacun en a sa part
+  (le L3 de 18 Mio pour 12 cœurs ; sur les E-cores, le L2 de 2 Mio d'une grappe de 4) ;
+- compte les **liens communs** : une borne `bus` de N × octets par itération / débit du lien
+  pour tous. Le débit a été mesuré : DRAM → L3, 21 o/cycle pour les P-cores et 10,5 pour les
+  E-cores ; L3 → L2 d'une grappe d'E-cores, 16. Contrat `@expect(bottleneck == bus)` ;
+- donne `scaling`, le débit des N cœurs rapporté à celui d'un seul (N = parfait), simulé deux
+  fois (seul, puis à N). Contrat `@expect(scaling >= 3.5)`.
+
+| `examples/scaling.cl`, 4 cœurs, cycles par 128 o | P-cores simulé / mesuré | E-cores simulé / mesuré |
+|---|---|---|
+| `sum_l3_by_4` : 2 Mio chacun | 6,4 / 8,0 à 8,6 (scaling 4) | 32 / 32,3 à 32,6 (bus) |
+| `sum_dram_by_4` : 8 Mio chacun | 24,4 / 24,3 à 27,7 (bus) | 48,8 / 47,7 à 48,9 (bus) |
+
+Sur les P-cores, chacun a son propre lien vers le L3 : 4 cœurs y vont 4 fois plus vite qu'un
+seul. Les 4 E-cores d'une grappe passent, eux, par un seul lien : 9,4 cycles à 1, 16 à 2, 32 à 4.
+La lacune : un cœur seul sur 8 Mio est sous-estimé (6,4 simulés, 12 mesurés sur le P-core ;
+8 Mio tiennent dans le L3 au simulateur, pas sur la machine). Le `scaling` de `sum_dram_by_4`
+est donc simulé à 1,05, pour 2,0 mesuré. Le SLC du N2 est partagé, mais le débit de ses liens
+n'est pas mesuré.
+
+**SMT : `@data(threads = 2, smt = 2)`.** Les deux threads tournent sur un même cœur, comme deux
+hyperthreads. Le simulateur partage ses ports et son front-end (borne `smt` : deux fois celle
+d'un thread), ses caches (chacun en a la moitié, liens compris), et ne fait pas voyager les
+lignes entre eux (une seule L1). La latence d'une chaîne reste celle d'un thread seul.
+
+| SMT sur un P-core | seul (mesuré) | deux threads simulé / mesuré |
+|---|---|---|
+| `ports_smt` : 5 add indépendants | 1,08 | 2,0 / 2,36 : deux threads ne font pas plus qu'un |
+| `chain_smt` : une chaîne de mul | 3,46 | 3,0 / 3,57 : le double du débit d'un cœur |
+| `add_smt` : `atomic_add` sur une cellule commune | | 36 / 37, contre 72 à 76 entre deux cœurs |
+
+Gracemont et le N2 n'ont pas de SMT : les deux threads y tournent sur deux cœurs, en simulation
+comme au banc, et le conseil le signale.
 
 ### Constantes, globales, chaînes, tableaux locaux
 
@@ -1927,7 +2209,8 @@ Où vit chaque donnée, à l'octet près :
   ×1,0 à ×1,4 (stores seuls) ; le store buffer et la fusion des stores l'absorbent. Une
   première version qui facturait chaque store prédisait ×14 : retirée. `cpu-lang bench` lance
   vraiment les N threads, chacun sur un cœur à lui (pas l'hyperthread d'un autre), avec le
-  même décalage, et mesure le cœur 0 (voir les atomiques, plus haut).
+  même décalage, et mesure le cœur 0 (voir les atomiques, plus haut). Avec `@data(smt = 2)`,
+  les deux threads tournent sur les deux hyperthreads d'un même cœur.
 - **pile de chaque fonction** : registres sauvegardés, zone rouge ou cadre, adresse de chaque
   variable évincée et de chaque tableau local, et l'**alignement réellement garanti** : rsp
   vaut 8 mod 16 à l'entrée, un cadre l'aligne sur 16, jamais sur 32. Un tableau de flottants
@@ -2312,7 +2595,23 @@ src/cpu_lang/
   (sérialisées, mesurées), une borne « atomiques »
 - [x] Contention entre cœurs : une ligne disputée par des atomiques (N × (opération +
   transfert)), `contended_per_iter`, `bench` sur N cœurs à la fois (`@data(threads = N)`)
-- [ ] Les échecs d'un `cas` disputé (45 % à 4 P-cores) : mesurés, pas simulés
+- [x] Contrats à plusieurs cœurs : `races_per_iter` (course de données : un store simple sur des
+  octets d'un autre cœur), `atomics_per_iter`, `@expect(own_lines)` vérifié à la compilation
+- [x] Ordre mémoire : `atomic_load` / `atomic_store`, un ordre sur chaque atomique (`relaxed`,
+  `acquire`, `release`, `seq_cst`) ; x86 `mov` / `lock xchg`, aarch64 `ldar` / `ldapr` / `stlr`
+  / `ldadd{a,l}` / `cas{a,l}` ; `@expect(publishes(data before flag))` selon la cible
+- [ ] Le coût de l'ordre sur le N2 (`stlr`, `ldar`, `ldadd` contre `ldaddal`) : à mesurer par la CI
+- [x] Échecs d'un `cas` disputé : la ligne vient deux fois (load puis cas), 1 + p × (N−1) essais,
+  ajustés sur la mesure (P, E, N2)
+- [x] Verrous : `lock(m[i]) { }` (test and test-and-set, `pause()` / `yield`), contrats `held` et
+  `lock_shared_lines`, le troupeau à la libération (ajusté sur la mesure, P et E)
+- [ ] Le troupeau sur le N2, la donnée sur la ligne du verrou, la paire de lignes d'Intel : non simulés
+- [x] Ce que les cœurs partagent : capacité du L3 (et du L2 d'une grappe d'E-cores), liens DRAM → L3
+  et L3 → grappe (borne `bus`, débits mesurés), contrat `scaling`
+- [x] SMT : `@data(threads = 2, smt = 2)`, ports, front-end et caches partagés, pas de transfert
+  de ligne ; le banc épingle les deux hyperthreads d'un cœur
+- [ ] Un cœur seul sur 8 Mio (sous-estimé de moitié), le débit des liens du N2, plusieurs cœurs à
+  deux threads
 - [x] `std.file` : fichiers entiers, lecture ligne par ligne (entrée standard)
 - [x] Pointeurs de fonction (`fn(...) -> T`, `&f`, appels indirects, tables de fonctions)
 - [x] Structs passées et renvoyées par valeur (par adresse, copie seulement si l'appelé écrit, `ret_out`)
@@ -2357,6 +2656,23 @@ src/cpu_lang/
 - [x] Spill visible quand les registres manquent (zone rouge, transfert store→load)
 - [x] Spill avec cadre de pile (fonctions qui appellent), choix des variables à évincer selon l'usage
 - [x] Registres callee-saved (push/pop visibles) avant la pile pour les variables utilisées en boucle
+- [x] `@expect(in_register(...))` : une variable en registre dans toute la fonction, vérifié à la
+  compilation (x86 et aarch64), avec l'emplacement et la raison quand ce n'est pas le cas
+- [x] `@hot(...)` : jamais évincées, registres préservés d'abord, vérifié ; un appel externe sur
+  un chemin jamais pris n'empêche plus la simulation (elle s'arrête seulement s'il est exécuté)
+- [x] `@cold` sur un `if` : bloc après la fonction, poids divisés par 64, sauvegardes autour de
+  ses seuls appels (x86) ; le simulateur suit le bloc et revient
+- [x] aarch64 : les registres préservés vont aux variables les plus utilisées quand ils ne
+  suffisent pas (avant : les premières déclarées)
+- [ ] Un saut pris de plus par tour (sauter par-dessus un bloc) : coûteux au simulateur, pas
+  mesuré sur la machine
+- [x] `@expect(dispatch_instrs <= N)` : le chemin d'un gestionnaire au suivant, lu dans le code
+- [ ] Dispatch : supprimer la borne quand l'opcode tient dans la table (`u8` et 256 entrées),
+  garder l'adresse de la table dans un registre (aarch64 : `adrp` + `add` à chaque saut)
+- [x] Un sous-ensemble de Lua (`examples/lua/`), sa VM threadée (`examples/luavm.cl`) et le
+  script de comparaison (`examples/lua/bench.py`)
+- [ ] La comparaison avec `luajit -joff` elle-même : luajit à installer sur la machine de
+  mesure
 
 ## Licence
 

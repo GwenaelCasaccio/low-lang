@@ -25,7 +25,7 @@ from cpu_lang.exprs import ELEM_SIZE, global_alignment
 from cpu_lang.ir import ImmOp, IrFunction, IrInstr, IrLoop, LabelOp, MemOp, Program, RegOp
 from cpu_lang.registers import RegClass, any_reg_info
 from cpu_lang.sim.code import CodeError, is_indirect_call, loop_code
-from cpu_lang.sim.vector import VectorUnit, f32, fcmp_condition
+from cpu_lang.sim.vector import VectorUnit, f32, fcmp_condition, from_bits, to_bits
 from cpu_lang.syntax import BranchProfile, Distribution
 
 MASK = (1 << 64) - 1
@@ -107,6 +107,7 @@ class Buffer:
     length: int  # elements, for sorted()
     table: tuple[int | float, ...] | None = None  # a global: its initial values (elements of `elem` bytes)
     elem: int = 8
+    floats: bool = False  # a global of f32 / f64: an integer value in its table is a number, not bits
 
     def contains(self, address: int) -> bool:
         end = self.base + (self.elem * len(self.table) if self.table is not None else BUFFER_STRIDE)
@@ -119,7 +120,10 @@ class Buffer:
             k = (address - self.base) // self.elem
             if size != self.elem or not 0 <= k < len(self.table):
                 return None
-            v = float(self.table[k])
+            initial = self.table[k]
+            if isinstance(initial, int) and not self.floats and size in (4, 8):
+                return from_bits(initial, size)  # an integer table read as floats (ptr<f64>(k)): its bits
+            v = float(initial)
             return f32(v) if size == 4 else v
         raw = self._raw((address - self.base) // max(size, 1))
         return None if raw is None else (f32(float(raw)) if size == 4 else float(raw))
@@ -223,6 +227,17 @@ class _Machine:
                 f"ligne {instr.line}: « {instr.source} » appelle {address:#x}, qui n'est pas une fonction"
             )
         return self.functions[address]
+
+    def stored_float(self, address: int, size: int, value: float | int | None) -> None:
+        """A vector register stored there (vmovsd [m], xmm): the integer view of the same bytes."""
+        described = any(b.table is None and b.contains(address) for b in self.buffers)
+        if size == 8 and value is not None:
+            self.stack[address] = to_bits(value, 8)
+            return
+        for q in self._overlapping(address, size):
+            self.stack[q] = None
+        if size == 8 and described:
+            self.stack.pop(address, None)  # unknown: the @data description stays the model
 
     def _overlapping(self, address: int, size: int) -> list[int]:
         return [q for q in range(address - 7, address + size) if q in self.stack]
@@ -369,7 +384,7 @@ class _Machine:
             return
         if m == "mfence":
             return
-        if m in {"lock xadd", "lock cmpxchg"}:
+        if m in {"lock xadd", "lock cmpxchg", "lock xchg"}:
             self._exchange(instr)
             return
         if m.startswith("lock "):  # lock add: the same value as add
@@ -377,6 +392,7 @@ class _Machine:
             sem = isa.semantics(m)
         dest = ops[0] if ops else None
         if isinstance(dest, MemOp) and sem.dest_written and self._known_address(dest):
+            self.vec.forget(self.address(dest), _access_size(instr, dest))  # a float stored there is stale
             if _access_size(instr, dest) == 8:
                 self._stack_store(instr, dest)
                 return
@@ -513,6 +529,9 @@ class _Machine:
             new = None if old is None or src is None else (old + src) & MASK
             self.write(reg, old)
             self.flags = None if new is None else ("res", new, 0)
+        elif instr.mnemonic == "lock xchg":  # r = old, [m] = r ; no flag written
+            new = src
+            self.write(reg, old)
         else:
             expected = self.read(rax) if self.known(rax) else None
             equal = None if old is None or expected is None else old == expected
@@ -706,14 +725,14 @@ def setup(fn: IrFunction, data: dict[str, int]) -> tuple[dict[str, int], list[Bu
     regs: dict[str, int] = {}
     buffers: list[Buffer] = []
     address_regs = _address_params(fn)
-    data = {k: v for k, v in data.items() if k not in ("page_kib", "threads") and not k.endswith(".stride")}
+    data = {k: v for k, v in data.items() if k not in ("page_kib", "threads", "smt") and not k.endswith(".stride")}
     length = max(data.values(), default=1 << 16)
     placed = _global_bases(fn)
     aliases: list[tuple[str, str, str]] = []  # @data(b = a): b inside a's buffer
     for name, reg in fn.params.items():
         if name in fn.stack_args:
             continue
-        info = any_reg_info(reg)
+        info = any_reg_info(reg) or any_reg_info(fn.entry_regs.get(name, ""))  # in memory: its ABI register
         assert info is not None
         if name in data:
             regs[info.canonical] = data[name] & MASK
@@ -737,7 +756,8 @@ def setup(fn: IrFunction, data: dict[str, int]) -> tuple[dict[str, int], list[Bu
             regs[abi_info.canonical] = regs[info.canonical]
     for g in fn.globals.values():  # .rodata / .data / .bss: one block, after the code
         values = g.values or (0,) * (g.count or 1)
-        buffers.append(Buffer(g.name, placed[g.name], None, g.count or 1, values, ELEM_SIZE[g.kind]))
+        floats = g.kind in ("f32", "f64")
+        buffers.append(Buffer(g.name, placed[g.name], None, g.count or 1, values, ELEM_SIZE[g.kind], floats))
     return regs, buffers
 
 
@@ -950,6 +970,11 @@ def execute(
                 callee = _label(instr)
             for addr, size, store in machine.call():
                 record(pc, addr, size, store)
+            if callee not in labels:  # an extern on a path taken (see loop_code)
+                raise InterpError(
+                    f"ligne {instr.line}: appel de '{callee}' (externe, libc) exécuté : son code n'est pas connu, "
+                    "la boucle n'est pas simulée"
+                )
             returns.append(pc + 1)
             nxt = labels[callee]
         elif m == "ret":

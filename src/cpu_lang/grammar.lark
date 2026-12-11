@@ -57,7 +57,10 @@ sched_arg: NAME "=" INT
 target_decl: "target" NAME ("uarch" NAME)? _NL
          | "uarch" NAME _NL -> uarch_decl   // the core simulated, the instruction set left open
 
-function: (data_attr | overflow_attr)* "fn" NAME "(" [param ("," param)*] ")" ret_type? block _NL
+// the expects first share the prefix of struct_decl and schedule (LALR): after a @data, any order
+function: expect* ((data_attr | overflow_attr | hot_attr) (data_attr | overflow_attr | hot_attr | expect)*)? "fn" NAME "(" [param ("," param)*] ")" ret_type? block _NL
+// @hot(pc, op): never evicted, callee-saved registers first if the function calls (checked: in_register)
+hot_attr: "@hot" "(" NAME ("," NAME)* ")" _NL
 // @overflow(check): each integer + - * of the function stops the program when it overflows
 overflow_attr: "@overflow" "(" NAME ")" _NL
 ret_type: "->" kind                                   // fn f(x: f32) -> f32
@@ -75,6 +78,7 @@ kind: NAME                            // a type or a register
     | NAME "<" kind ">"  -> ptr_kind  // ptr<f32>: pointer to f32 elements; ptr<ptr<u8>>: to pointers
     | "[" kind ";" (INT | NAME) "]" -> array_kind  // [f32; 64]: an array (on the stack, or a global)
 
+section: "{" _NL stmt* "}"  // the body of a lock: a block whose closing line is kept (the release)
 block: "{" _NL stmt* "}"
      | "{" inline_stmt "}"       // one-line block: if (c) { add x, 1 }, if (x > K) { x = K }
 ?inline_stmt: NAME [operand ("," operand)*] -> inline_instr
@@ -93,6 +97,7 @@ block: "{" _NL stmt* "}"
      | "@vectorize" _NL while_stmt -> vectorized_while  // while (i < n && a[i] != x) { i += 1 }, by vectors
      | "@threaded" _NL while_stmt -> threaded_while     // a dispatch loop: each arm of its match jumps on its own
      | "overflow" "(" NAME ")" block _NL -> overflow_block  // overflow(check) { ... }: checked here
+     | "lock" "(" lvalue ")" section _NL -> lock_stmt  // lock(m[0]) { ... }: a critical section
      | label
      | comptime_for
      | for_each
@@ -199,7 +204,15 @@ for_each: expect* "for" NAME "in" operand ".." operand ("," red_opt)* block _NL
 // cycles_per_iter <= 2 | bottleneck == ports | gracemont: cycles_per_iter <= 3 (one core only)
 // carried(acc) <= 2: the loop-carried latency through one variable
 // @carries(i, acc): the variables a loop carries from one iteration to the next (checked)
+// own_lines: with @data(threads = N), each core writes lines of its own (checked at compile time)
+// publishes(data before flag): another core that sees the store to flag sees those to data
+// (checked at compile time, for the target: x86 keeps the stores in order, aarch64 does not)
+// in_register(pc, base): each variable stays in a register, in the whole function: not in
+// memory, not saved around a call (checked at compile time; before a loop or before `fn`)
 expect: "@expect" "(" [NAME ":"] NAME ["(" NAME ")"] CMPOP (NUMBER | NAME) ")" _NL
+      | "@expect" "(" NAME ")" _NL -> expect_flag
+      | "@expect" "(" "publishes" "(" NAME "before" NAME ")" ")" _NL -> expect_publishes
+      | "@expect" "(" "in_register" "(" NAME ("," NAME)* ")" ")" _NL -> expect_in_register
       | "@carries" "(" NAME ("," NAME)* ")" _NL -> carries
 
 // goto (op) [h_add, h_mul]: an indirect jump to a label of the function, chosen by op
@@ -213,7 +226,9 @@ match_arm: expr ("," expr)* "=>" block _NL
 
 // if (cond) { ... } else { ... }  ->  cmp + jcc (inverse) + jmp
 // @branch(taken = 30%, mispredict_rate <= 0.02): a profile and/or contracts on this branch
-if_stmt: branch_attr? "if" "(" bcond ")" block else_part? _NL
+// @cold: the then block is rare: placed after the function's code, its calls alone save registers
+if_stmt: (branch_attr | cold_attr)* "if" "(" bcond ")" block else_part? _NL
+cold_attr: "@cold" _NL
 else_part: "else" block
          | "else" "if" "(" bcond ")" block [else_part] -> else_if
 branch_attr: "@branch" "(" branch_item ("," branch_item)* ")" _NL

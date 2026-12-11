@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import functools
 from dataclasses import dataclass, field
 from enum import StrEnum
@@ -24,9 +25,19 @@ METRICS = frozenset({
     "aliasing_4k_per_iter", "line_splits_per_iter", "useful_bytes_ratio",
     "dtlb_misses_per_iter", "page_walks_per_iter", "store_forwards_per_iter", "forward_fails_per_iter",
     "sharing_per_iter", "false_sharing_per_iter", "contended_per_iter",
+    # several cores: accesses racing with another core's (one of them a plain store), atomic
+    # operations executed (lock add, ldaddal, cas...)
+    "races_per_iter", "atomics_per_iter",
+    # lock(m[i]) { }: cycles from taking the lock to giving it back (simulated), lines holding
+    # both a lock and data of its section
+    "held", "lock_shared_lines",
+    # N cores: the throughput they reach together against one core alone (N = perfect)
+    "scaling",
     "vector_bits", "packed_ops_per_iter", "scalar_fp_per_iter",
     # the code itself (the loop and the functions it calls), laid out by GNU as
     "code_lines", "code_uops", "branch_sites", "l1i_misses_per_iter",
+    # an interpreter: the instructions from the end of a handler to the jump to the next one
+    "dispatch_instrs",
 })  # fmt: skip
 CODE_METRICS = frozenset({"code_lines", "code_uops", "branch_sites", "l1i_misses_per_iter"})
 FRONTENDS = ("lsd", "dsb", "mite")  # @expect(frontend == lsd): where the uops come from
@@ -37,6 +48,8 @@ BOTTLENECKS = {  # name in @expect (ASCII) -> bound of the report
     "memoire": "mémoire",
     "branchements": "branchements",
     "atomiques": "atomiques",  # lock add, ldaddal, mfence: serialized
+    "bus": "bus",  # a link several cores share (@data(threads = N)): the DRAM, the L3 ring
+    "smt": "smt",  # @data(smt = 2): the two threads of a core share its ports
 }
 
 
@@ -117,6 +130,13 @@ class IrInstr:
     # position of the statement it was generated for, as the allocator numbers them (its live
     # ranges); -1: none (a loop test, an epilogue); None: not from a statement (prologue)
     pos: int | None = None
+    # an atomic access (atomic_load / atomic_store): on x86 a plain mov, on aarch64 ldar / stlr...;
+    # the simulator does not count it as a data race
+    atomic: bool = False
+    section: str = ""  # lock(m[i]) { }: "acquire" (the cas that takes it), "release" (the store)
+    # @expect(dispatch_instrs <= N): on the way from a handler to the next one (the opcode, the
+    # table, the indirect jump; in a match loop, its test and the statements before the match)
+    dispatch_part: bool = False
 
 
 @dataclass(frozen=True)
@@ -193,6 +213,14 @@ def _target(instr: IrInstr) -> str | None:
 type IrNode = IrInstr | IrLoop | IrLabel
 
 
+def mark_dispatch(nodes: list[IrNode], start: int = 0, stop: int | None = None) -> None:
+    """The instructions of nodes[start:stop] are on a dispatch path (not the loops inside)."""
+    for k in range(start, len(nodes) if stop is None else stop):
+        n = nodes[k]
+        if isinstance(n, IrInstr) and not n.dispatch_part:
+            nodes[k] = dataclasses.replace(n, dispatch_part=True)
+
+
 @dataclass(frozen=True)
 class StackSlot:
     """A variable kept in memory (spill) or a local array: [rsp + disp] after the prologue."""
@@ -246,6 +274,9 @@ class IrFunction:
     elems: dict[str, int] = field(default_factory=dict)  # pointer parameter -> element size (sim: byte loads)
     pointees: dict[str, str] = field(default_factory=dict)  # pointer parameter -> pointed type (bench: f32 buffers)
     target: str = "x86_64"  # the instruction set of its code
+    # @cold blocks, after the function's code: (first label, label after the block). The
+    # simulator follows a loop's jump into one as part of the loop (it jumps back)
+    cold: list[tuple[str, str]] = field(default_factory=list)
 
     def loops(self) -> list[IrLoop]:
         found: list[IrLoop] = []

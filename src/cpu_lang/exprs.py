@@ -551,6 +551,10 @@ class Allocation:
     positions: dict[int, int] = dataclasses.field(default_factory=dict)
     named: frozenset[str] = frozenset()
     addressed: frozenset[str] = frozenset()  # variables whose address is taken (&x): in memory
+    why: dict[str, str] = dataclasses.field(default_factory=dict)  # variable in memory -> the reason
+    # a call in a @cold block -> (variable, register, slot) saved before it, restored after: the
+    # variables live across it in a register it writes (the hot path keeps them there)
+    cold_saves: dict[int, list[tuple[str, str, int]]] = dataclasses.field(default_factory=dict)
 
     def entry_offset(self, name: str) -> int:
         """Displacement of a stack argument from rsp once the prologue (push, sub rsp) has run."""
@@ -578,18 +582,24 @@ def callees(f: s.Function) -> list[str]:
 
 def fn_calls(f: s.Function) -> list[s.FnCall]:
     """Typed calls `g(a, n)`: alone, as the right-hand side of `=`, or returned."""
-    out: list[s.FnCall] = []
+    return [call for st in walk(f.body) if (call := _call_of(st)) is not None]
+
+
+def cold_calls(f: s.Function) -> list[tuple[s.Stmt, str]] | None:
+    """The calls of f, when all are in @cold blocks: (statement, callee); None if one is not
+    (or a `call` written by hand). Without live ranges (labels, goto), the allocator then
+    treats f as making no call, and each cold block saves around its call every variable in a
+    register the call writes."""
+    cold = {id(x) for st in walk(f.body) if isinstance(st, s.If) and st.cold for x in walk(st.then)}
+    out: list[tuple[s.Stmt, str]] = []
     for st in walk(f.body):
-        match st:
-            case s.CallStmt(call):
-                out.append(call)
-            case (
-                s.Assign(value=s.FnCall() as call)
-                | s.Return(value=s.FnCall() as call)
-                | s.VarDecl(init=s.FnCall() as call)
-            ):
-                out.append(call)
-    return out
+        if isinstance(st, s.Instr) and st.mnemonic == "call":
+            return None
+        if (call := _call_of(st)) is not None:
+            if id(st) not in cold:
+                return None
+            out.append((st, call.fn))
+    return out or None
 
 
 def arg_locations(params: tuple[s.Param, ...]) -> dict[str, str | int]:
@@ -716,6 +726,7 @@ def allocate(
     call_writes: Mapping[str, frozenset[str]] | None = None,
     noreturn: frozenset[str] = frozenset(),
     held: int = 1,
+    free_params: bool = False,
 ) -> Allocation:
     """`clobbered`: registers that the functions f calls may write; used only when nothing else is free.
     `strict` (f makes typed calls): a variable live across a call is not in a register that
@@ -729,6 +740,8 @@ def allocate(
     addressed = address_taken(f)
     out.addressed = frozenset(addressed)
     live = live_ranges(f, noreturn)
+    only_cold = cold_calls(f) if live is None and strict else None
+    calling = strict and only_cold is None  # a call on the way of every iteration: registers must survive it
     out.named = frozenset(reserved)
     if live is not None:
         out.spans, out.positions = live.ranges, live.positions
@@ -738,14 +751,14 @@ def allocate(
 
     def crosses_call(name: str) -> bool:
         """Live at a typed call: its register must survive the call."""
-        if not strict:
+        if not calling:
             return False
         lo, hi = span(name)
         return live is None or any(lo < c < hi for c in live.calls)
 
     def crossed(name: str) -> set[str]:
         """Registers written by the calls that `name` lives across."""
-        if not strict:
+        if not calling:
             return set()
         if live is None or call_writes is None:
             return set(clobbered)
@@ -755,6 +768,15 @@ def allocate(
             if lo < c < hi:
                 out |= call_writes.get(callee, clobbered)
         return out
+
+    def calls_across(name: str) -> list[str]:
+        """The functions called while `name` is live (its register must survive them)."""
+        if not crosses_call(name):
+            return []
+        if live is None:
+            return sorted(callees(f))
+        lo, hi = span(name)
+        return sorted({g for c, g in zip(live.calls, live.callees, strict=True) if lo < c < hi})
 
     has_div = bool(int_divisions(f))
 
@@ -788,6 +810,9 @@ def allocate(
             or p.name in addressed
         ):
             out.entry_moves[p.name] = abi  # a call or a div would overwrite it: copied elsewhere at the entry
+            continue
+        if free_params and p.name not in f.hot:  # a @hot variable needs its register: placed like a variable
+            out.entry_moves[p.name] = abi
             continue
         out.registers[p.name] = abi
         taken[t.cls].append((p.name, canonical))  # its register is free again after its last use
@@ -859,7 +884,7 @@ def allocate(
             continue
         caller = [c for c in sorted(_pool(Type("", cls, 64)), key=lambda c: c in clobbered) if c not in reserved]
         params_regs = {r for _, r in taken[cls]}
-        free = sum(1 for c in caller if c not in params_regs and not (strict and c in clobbered))
+        free = sum(1 for c in caller if c not in params_regs and not (calling and c in clobbered))
         regs = caller
         # integers: as many as the expressions need; vectors: one (their temporaries are rare,
         # and a ymm register held free is an accumulator less for a GEMM kernel)
@@ -871,19 +896,35 @@ def allocate(
             regs = [c for c in caller if c not in kept]
         got, failed = color(wanted, regs, taken[cls])
         if failed:  # the most used first (uses inside loops weigh more; at equal use, the first declared)
-            hot = sorted(wanted, key=lambda n: (-weight.get(n, 0.0), order[n]))
-            got, failed = color(hot, regs, taken[cls])
+            ranked = sorted(wanted, key=lambda n: (-weight.get(n, 0.0), order[n]))
+            got, failed = color(ranked, regs, taken[cls])
+
+        def to_callee(failed: list[str], cls: RegClass = cls) -> dict[str, str]:
+            """The others: a callee-saved register if used in a loop (a push and a pop per call,
+            instead of memory accesses at each iteration), or @hot; else memory."""
+            eligible = [n for n in failed if calling or weight.get(n, 0.0) >= LOOP_WEIGHT or n in f.hot]
+            if cls is not RegClass.GPR or _no_spill(f) or not eligible:
+                return {}
+            return color(eligible, [c for c in SAVED_GPR if c not in reserved], [])[0]
+
+        got_saved = to_callee(failed)
+        if any(n in f.hot and n not in got_saved for n in failed):  # a @hot one left in memory: hot first
+            got, failed = color(sorted(wanted, key=lambda n: (n not in f.hot, -weight.get(n, 0.0), order[n])),
+                                regs, taken[cls])  # fmt: skip
+            got_saved = to_callee(sorted(failed, key=lambda n: n not in f.hot))
         chosen.update(got)
         taken[cls] += [(n, r) for n, r in got.items()]
-        # the others: a callee-saved register if used in a loop (a push and a pop per call,
-        # instead of memory accesses at each iteration), else memory
-        eligible = [n for n in failed if strict or weight.get(n, 0.0) >= LOOP_WEIGHT]
-        if cls is RegClass.GPR and not _no_spill(f) and eligible:
-            saved = [c for c in SAVED_GPR if c not in reserved]
-            got_saved, _ = color(eligible, saved, [])
-            callee.update(got_saved)
+        callee.update(got_saved)
         in_memory |= {n for n in failed if n not in callee}
     out.saved = [c for c in SAVED_GPR if c in callee.values()]
+    kinds = {d.name: t.cls for d, t in auto} | {p.name: t.cls for p in f.params if (t := type_of(p.kind)) is not None}
+    held_regs = {n: r for c in taken.values() for n, r in c} | callee
+    for n in in_memory:
+        out.why[n] = _why_in_memory(
+            n, kinds.get(n, RegClass.GPR), addressed=n in addressed, weight=weight, held=held_regs,
+            rivals=[m for m in held_regs if kinds.get(m) is kinds.get(n) and overlap(m, n)],
+            across=calls_across(n), callee=callee,
+        )  # fmt: skip
     spilled = [(d, t) for d, t in auto if d.name in in_memory and d.name not in out.stack_args]
     why = _no_spill(f) if spilled else None
     offsets: dict[str, int] = {}
@@ -905,6 +946,20 @@ def allocate(
         start = -(-end // align) * align
         offsets[d.name], sizes[d.name] = start, size
         end = start + size
+    saves = _cold_saves(
+        f, live, held={n: r for c in taken.values() for n, r in c} | callee, kinds=kinds,
+        call_writes=call_writes, clobbered=clobbered,
+    )  # fmt: skip
+    saves_end = end
+    for at, names in saves.items():  # the slots: after the arrays, shared by the cold calls
+        offset = end
+        for name, _ in names:
+            size = 8 if kinds.get(name, RegClass.GPR) is RegClass.GPR else 32
+            offset = -(-offset // size) * size
+            offsets[f"{at}:{name}"] = offset
+            offset += size
+        saves_end = max(saves_end, offset)
+    end = saves_end
     # a frame when spills cannot use the red zone, or for typed calls (rsp aligned, stack arguments)
     frame = (bool(spilled or sizes) and (bool(callees(f)) or end > RED_ZONE)) or strict
     if frame:  # rsp 16-aligned at the calls: return address + pushes + frame = 0 mod 16
@@ -933,7 +988,86 @@ def allocate(
             out.spills[name] = out.entry_offset(name)
     for name, size in sizes.items():
         out.arrays[name] = outgoing + offsets[name] if frame else -(offsets[name] + size)
+    for at, names in saves.items():  # strict (a typed call): always a frame
+        out.cold_saves[at] = [(n, reg, outgoing + offsets[f"{at}:{n}"]) for n, reg in names]
+    if not free_params and any(n in in_memory for n in f.hot) and set(out.registers) - set(f.hot):
+        # a @hot variable left in memory while a parameter holds a register (all of them, when
+        # f has no live ranges: labels, goto): the parameters leave their ABI registers
+        again = allocate(f, clobbered, strict=strict, outgoing=outgoing, call_writes=call_writes,
+                         noreturn=noreturn, held=held, free_params=True)  # fmt: skip
+        if not any(n in again.why for n in f.hot):
+            return again
     return out
+
+
+def _cold_saves(
+    f: s.Function,
+    live: LiveRanges | None,
+    *,
+    held: Mapping[str, str],
+    kinds: Mapping[str, RegClass],
+    call_writes: Mapping[str, frozenset[str]] | None,
+    clobbered: set[str] | frozenset[str],
+) -> dict[int, list[tuple[str, str]]]:
+    """For each call in a @cold block: the variables live across it (before and after) in a
+    register it writes, except the one it assigns. Statement id -> [(variable, register)].
+    Without live ranges (labels, goto), all of them, when every call of f is cold."""
+    if live is None:
+        only = cold_calls(f) or []
+        sites = [(_FOREVER // 2, callee, id(st)) for st, callee in only]
+    else:
+        sites = list(live.cold_calls)
+    statements = {id(st): st for st in walk(f.body)}
+    out: dict[int, list[tuple[str, str]]] = {}
+    for at, callee, sid in sites:
+        writes = call_writes.get(callee, clobbered) if call_writes is not None else clobbered
+        st = statements.get(sid)
+        assigned: set[str] = set()
+        match st:
+            case s.VarDecl(name=name):
+                assigned = {name}
+            case s.Assign(target=target):
+                assigned = set(_names(target))
+        # live before and after it; without live ranges, all of them
+        across = set(held) if live is None else {n for n, (lo, hi) in live.ranges.items() if lo < at < hi}
+        names = [(n, reg) for n, reg in held.items() if reg in writes and n in across and n not in assigned]
+        if names:
+            out[sid] = sorted(names, key=lambda x: (kinds.get(x[0]) is not RegClass.GPR, x[1]))
+    return out
+
+
+def _why_in_memory(
+    name: str,
+    cls: RegClass,
+    *,
+    addressed: bool,
+    weight: Mapping[str, float],
+    held: Mapping[str, str],
+    rivals: list[str],
+    across: list[str],
+    callee: Mapping[str, str],
+) -> str:
+    """Why the allocator left `name` in memory, in words (for @expect(in_register(...)))."""
+    if addressed:
+        return f"son adresse est prise (&{name}) : elle vit à son adresse"
+    ahead = sorted(rivals, key=lambda m: -weight.get(m, 0.0))
+    shown = ", ".join(f"{m} ({held[m]})" for m in ahead[:8]) + (" ..." if len(ahead) > 8 else "")
+    if across:
+        calls = ", ".join(across)
+        if cls is RegClass.VEC:
+            return f"vivante à travers l'appel à {calls} : aucun registre vecteur ne survit à un appel (System V)"
+        taken = [m for m in ahead if m in callee]
+        return (
+            f"vivante à travers l'appel à {calls} : seuls les {len(SAVED_GPR)} registres préservés "
+            f"({', '.join(SAVED_GPR)}) y survivent, pris par " + (", ".join(f"{m} ({callee[m]})" for m in taken) or "?")
+        )
+    if weight.get(name, 0.0) < LOOP_WEIGHT:
+        return f"utilisée hors des boucles seulement : les registres vont d'abord aux variables des boucles ({shown})"
+    kind = "entier" if cls is RegClass.GPR else "vecteur"
+    return (
+        f"plus de registre {kind} libre : {len(ahead)} variables vivantes en même temps passent avant, les plus "
+        f"utilisées (une occurrence pèse 8^profondeur de boucle) : {shown}"
+    )
 
 
 def copy_plan(size: int) -> list[tuple[int, int]]:
@@ -1060,6 +1194,9 @@ class LiveRanges:
     positions: dict[int, int] = dataclasses.field(default_factory=dict)  # id(statement) -> its position
     # the registers taken at a position of `divs` when not both rax and rdx (cas: rax only)
     taken_at: dict[int, frozenset[str]] = dataclasses.field(default_factory=dict)
+    # typed calls in a @cold block: (position, callee, statement id). Not in `calls`: a variable
+    # may live across one in a register it writes; that call alone saves and restores it
+    cold_calls: list[tuple[int, str, int]] = dataclasses.field(default_factory=list)
 
 
 def int_divisions(f: s.Function) -> list[s.Assign | s.VarDecl]:
@@ -1216,9 +1353,18 @@ def live_ranges(f: s.Function, noreturn: frozenset[str] = frozenset()) -> LiveRa
 
     positions: dict[int, int] = {}
     taken_at: dict[int, frozenset[str]] = {}
+    cold_calls: list[tuple[int, str, int]] = []
+    cold = 0  # depth of @cold blocks around the statement
+
+    def call_at(callee: str, st: s.Stmt) -> None:
+        if cold:
+            cold_calls.append((pos, callee, id(st)))
+        else:
+            calls.append(pos)
+            callees.append(callee)
 
     def visit(stmts: tuple[s.Stmt, ...]) -> bool:
-        nonlocal pos, ids
+        nonlocal pos, ids, cold
         for st in stmts:
             positions[id(st)] = pos
             match st:
@@ -1235,15 +1381,13 @@ def live_ranges(f: s.Function, noreturn: frozenset[str] = frozenset()) -> LiveRa
                     touch(_names(init))
                     touch(iter([name]), write=True)
                     if isinstance(init, s.FnCall) and id(st) not in dead:
-                        calls.append(pos)
-                        callees.append(init.fn)
+                        call_at(init.fn, st)
                     if id(st) in dividing:
                         divs.append(pos)
                 case s.Assign(target, op, value):
                     assign(target, op, value)
                     if isinstance(value, s.FnCall) and id(st) not in dead:
-                        calls.append(pos)
-                        callees.append(value.fn)
+                        call_at(value.fn, st)
                     if id(st) in dividing:
                         divs.append(pos)
                     if isinstance(value, s.Atomic):  # cas: lock cmpxchg takes rax only
@@ -1251,13 +1395,11 @@ def live_ranges(f: s.Function, noreturn: frozenset[str] = frozenset()) -> LiveRa
                 case s.CallStmt(call):
                     touch(_names(call))
                     if id(st) not in dead:  # abort() and what leads to it: nothing to keep across
-                        calls.append(pos)
-                        callees.append(call.fn)
+                        call_at(call.fn, st)
                 case s.Return(value):
                     touch(_names(value))
                     if isinstance(value, s.FnCall) and id(st) not in dead:
-                        calls.append(pos)
-                        callees.append(value.fn)
+                        call_at(value.fn, st)
                 case s.Break() | s.Continue():
                     if inner := [k for k in path if k in loop_ids]:
                         jumpy.add(inner[-1])
@@ -1272,12 +1414,16 @@ def live_ranges(f: s.Function, noreturn: frozenset[str] = frozenset()) -> LiveRa
                     touch(cond_names(c))
                     path.pop()
                     loops[me] = (start, pos)
-                case s.If(cond=c, then=then, orelse=orelse):
+                case s.If(cond=c, then=then, orelse=orelse, cold=is_cold):
                     touch(cond_names(c))
                     ids += 1
                     path.append(ids)
                     pos += 1
-                    if not visit(then) or not visit(orelse):
+                    cold += is_cold
+                    if not visit(then):
+                        return False
+                    cold -= is_cold
+                    if not visit(orelse):
                         return False
                     path.pop()
                 case s.Match(value=value, arms=arms):  # like an if with several branches
@@ -1320,19 +1466,20 @@ def live_ranges(f: s.Function, noreturn: frozenset[str] = frozenset()) -> LiveRa
                     lo, hi = min(lo, start), max(hi, end)
                     changed = True
         ranges[n] = (lo, hi)
-    return LiveRanges(ranges, calls, callees, divs, positions, taken_at)
+    return LiveRanges(ranges, calls, callees, divs, positions, taken_at, cold_calls)
 
 
 def usage(f: s.Function) -> dict[str, float]:
-    """How much each name is used: an occurrence weighs 8 ** (loop depth)."""
+    """How much each name is used: an occurrence weighs 8 ** (loop depth); in a @cold block,
+    64 times less (as if two loops further out)."""
     out: dict[str, float] = {}
 
     def count(names: Iterator[str], w: float) -> None:
         for n in names:
             out[n] = out.get(n, 0.0) + w
 
-    def visit(stmts: tuple[s.Stmt, ...], depth: int) -> None:
-        w = 8.0**depth
+    def visit(stmts: tuple[s.Stmt, ...], depth: int, scale: float = 1.0) -> None:
+        w = 8.0**depth * scale
         for st in stmts:
             match st:
                 case s.Instr(operands=ops):
@@ -1348,19 +1495,19 @@ def usage(f: s.Function) -> dict[str, float]:
                 case s.Return(value):
                     count(_names(value), w)
                 case s.Loop(body=body, cond=c, latch=latch):
-                    visit(body, depth + 1)
-                    visit(latch, depth + 1)
-                    count(cond_names(c), 8.0 ** (depth + 1))
-                case s.If(cond=c, then=then, orelse=orelse):
+                    visit(body, depth + 1, scale)
+                    visit(latch, depth + 1, scale)
+                    count(cond_names(c), 8.0 ** (depth + 1) * scale)
+                case s.If(cond=c, then=then, orelse=orelse, cold=cold):
                     count(cond_names(c), w)
-                    visit(then, depth)
-                    visit(orelse, depth)
+                    visit(then, depth, scale / 64 if cold else scale)
+                    visit(orelse, depth, scale)
                 case s.Goto(value=value):
                     count(_names(value), w)
                 case s.Match(value=value, arms=arms):
                     count(_names(value), w)
                     for a in arms:
-                        visit(a.body, depth)
+                        visit(a.body, depth, scale)
 
     visit(f.body, 0)
     return out
@@ -3019,6 +3166,15 @@ class Lowerer:
                     raise self.fail(f"'{stmt}': fence() ne rend rien")
                 self.raw("mfence")
                 return self.out
+            if e.fn == "pause":  # a spin-wait loop: lets the other hyperthread run, saves power
+                if result is not None:
+                    raise self.fail(f"'{stmt}': pause() ne rend rien")
+                self.raw("pause")
+                return self.out
+            if e.fn == "atomic_store" and result is not None:
+                raise self.fail(f"'{stmt}': atomic_store ne rend rien")
+            if e.fn == "atomic_load" and result is None:
+                raise self.fail(f"'{stmt}': le résultat de atomic_load va dans une variable")
             cell, *args = e.args
             if not isinstance(cell, s.Index):
                 raise self.fail(f"'{e}': porte sur un élément en mémoire, `{e.fn}(c[i], ...)` (c: ptr<u64>)")
@@ -3040,8 +3196,16 @@ class Lowerer:
                     raise self.fail(f"'{stmt}': '{result}' reçoit {what} ; il est {rt.name}")
             if e.fn == "atomic_add":
                 self.atomic_add(cell, args[0], result)
+            elif e.fn == "atomic_load":
+                assert result is not None
+                self.atomic_load(cell, result)
+            elif e.fn == "atomic_store":
+                self.atomic_store(cell, args[0], e.order)
             else:
                 self.cas(cell, args[0], args[1], result)
+            if e.role:  # lock(m[i]) { }: the instruction that takes or gives back the lock
+                k = max(k for k, i in enumerate(self.out) if i.atomic or i.mnemonic.startswith("lock "))
+                self.out[k] = dataclasses.replace(self.out[k], section=e.role)
         except _LoweringError:
             return []
         return self.out
@@ -3050,6 +3214,43 @@ class Lowerer:
         mem = self.operand(self.fn.unspill(self.index_mem(cell.base, cell.index, cell.field)))
         assert isinstance(mem, MemOp)
         return dataclasses.replace(mem, size="qword")
+
+    def marked(self) -> None:
+        """The instruction just emitted is an atomic access (a plain mov that other cores see whole)."""
+        self.out[-1] = dataclasses.replace(self.out[-1], atomic=True)
+
+    def atomic_load(self, cell: s.Index, result: s.Name) -> None:
+        """x86 (TSO): every aligned load is atomic and acquires; seq_cst too (the stores pay)."""
+        mem = self.cell(cell)
+        home = self.fn.unspill(result)
+        dest = self.reg(home) if isinstance(home, s.Name) else self.temp()
+        self.raw("mov", dest, mem)
+        self.marked()
+        if not isinstance(home, s.Name):
+            self.finish_reg(result, dest, normalize=False)
+            self.release(dest)
+
+    def atomic_store(self, cell: s.Index, v: s.Expr, order: str) -> None:
+        """relaxed / release: a plain mov (TSO keeps the stores in order); seq_cst: lock xchg, a
+        full barrier (a later load must not pass the store: mov alone would let it)."""
+        mem = self.cell(cell)
+        value = self.fn.unspill(v)
+        if order != "seq_cst":
+            if isinstance(value, s.Imm) and _fits32(value.value):
+                self.raw("mov", mem, ImmOp(value.value))
+            elif isinstance(value, s.Name):
+                self.raw("mov", mem, self.reg(value))
+            else:
+                tmp = self.temp()
+                self.gen_int(value, tmp)
+                self.raw("mov", mem, tmp)
+                self.release(tmp)
+            self.marked()
+            return
+        tmp = self.temp()  # xchg gives the old value back in its register: a copy
+        self.gen_int(value, tmp)
+        self.raw("lock xchg", mem, tmp)
+        self.release(tmp)
 
     def atomic_add(self, cell: s.Index, v: s.Expr, result: s.Name | None) -> None:
         mem = self.cell(cell)

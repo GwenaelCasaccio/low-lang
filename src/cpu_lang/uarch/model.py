@@ -12,6 +12,10 @@ class CacheSpec:
     ways: int
     latency: int  # load-to-use, cycles
     fill_bytes_per_cycle: float  # bandwidth of the link from the level below into this cache
+    # cores sharing this cache (its capacity) and, when not 0, the bytes per cycle the link from
+    # the level below gives all of them together (@data(threads = N))
+    shared: int = 1
+    shared_fill: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -87,9 +91,20 @@ class Uarch:
     # a locked operation on a line the other cores keep using: the line comes, then the operation,
     # one core at a time; each of N cores waits N x (serial + line_transfer) per operation
     line_transfer: int = 30
+    # a contended cas fails when another core's lands first, and is tried again: 1 + cas_retry
+    # tries per success for each other core
+    smt: int = 1  # hardware threads per core (2: hyperthreading), for @data(smt = 2)
+    cas_retry: float = 0.0
+    # lock(m[i]) { } shared by N cores: at each release the N - 1 waiting ones rush for the lock,
+    # the losers' cas take the line from the winner: 1 + lock_herd x (N-1)(N-2)/2 passes of the
+    # line per acquisition (none with one waiting core)
+    lock_herd: float = 0.0
     forward_fail_penalty: int = 12  # a load partly covered by an older store waits for it to commit (approx.)
     # a load of the cell a locked operation just wrote: not forwarded, waits this much more
     locked_reload: int = 0
+    # a plain store retired during a locked operation is written into the L1 only once that
+    # operation is over (it holds the store buffer); otherwise the two overlap
+    stores_wait_locked: bool = False
     # memory renaming: a load that reads a whole older store at the same base + displacement (no
     # index: [rsp - 8], [rdi + 16]) gets the stored register's value at rename, no load latency
     memory_renaming: bool = False

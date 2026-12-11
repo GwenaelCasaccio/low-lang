@@ -31,6 +31,16 @@ class _OverflowAttr:
     mode: str
 
 
+@dataclass(frozen=True)
+class _ColdAttr:
+    pass
+
+
+@dataclass(frozen=True)
+class _HotAttr:
+    names: tuple[str, ...]
+
+
 OVERFLOW_MODES = ("check", "wrap")
 
 
@@ -284,8 +294,17 @@ class _ToSyntax(Transformer[Token, s.Module]):
 
     def function(self, meta: Meta, ch: list[Any]) -> s.Function:
         items: tuple[tuple[str, int | s.Distribution], ...] = ()
-        while ch and isinstance(ch[0], (_DataAttr, _OverflowAttr)):  # @data, @overflow: either order
-            if isinstance(ch[0], _DataAttr):
+        expects: list[s.Expect] = []
+        hot: tuple[str, ...] = ()
+        while ch and isinstance(ch[0], (_DataAttr, _OverflowAttr, _HotAttr, s.Expect)):  # either order
+            if isinstance(ch[0], _HotAttr):
+                hot += tuple(n for n in ch[0].names if n not in hot)
+            elif isinstance(ch[0], s.Expect):
+                if ch[0].metric != "in_register":
+                    raise ParseError(f"@expect({ch[0]}) avant fn : seulement in_register(...) ; les autres "
+                                     "contrats se placent avant une boucle", ch[0].line, 1)  # fmt: skip
+                expects.append(ch[0])
+            elif isinstance(ch[0], _DataAttr):
                 items = ch[0].items
             else:
                 ch[-1] = with_mode(ch[-1], ch[0].mode, meta.line)
@@ -304,7 +323,12 @@ class _ToSyntax(Transformer[Token, s.Module]):
             values,
             contents,
             ret.kind if ret is not None else None,
+            expects=tuple(expects),
+            hot=hot,
         )
+
+    def hot_attr(self, meta: Meta, ch: list[Token]) -> _HotAttr:
+        return _HotAttr(tuple(str(t) for t in ch))
 
     def extern_decl(self, meta: Meta, ch: list[Any]) -> _Extern:
         name, *params = ch
@@ -341,6 +365,8 @@ class _ToSyntax(Transformer[Token, s.Module]):
 
     def call_stmt(self, meta: Meta, ch: list[Any]) -> s.CallStmt | s.Assign:
         call = self.call(meta, ch)
+        if isinstance(call, s.Atomic) and call.fn == "atomic_load":
+            raise ParseError(f"'{call}' seul sur sa ligne: son résultat serait perdu", meta.line, meta.column)
         if isinstance(call, s.Atomic):  # atomic_add(c[i], 1), fence(): no result
             return s.Assign(s.Values(()), "", call, meta.line)
         if not isinstance(call, s.FnCall):
@@ -352,6 +378,33 @@ class _ToSyntax(Transformer[Token, s.Module]):
 
     def overflow_attr(self, meta: Meta, ch: list[Token]) -> _OverflowAttr:
         return _OverflowAttr(_overflow_mode(ch[0], meta))
+
+    def lock_stmt(self, meta: Meta, ch: list[Any]) -> list[s.Stmt]:
+        """lock(m[i]) { body }: take the lock (a cas from 0 to 1, acquire; on failure, wait with
+        pause() for a relaxed load to read 0, then try again: test and test-and-set), the body,
+        give it back (a release store of 0). The waiting core reads its own copy of the line
+        instead of taking it from the holder at each try."""
+        cell, (body, end) = ch
+        if not isinstance(cell, s.Index):
+            raise ParseError(f"lock({cell}) : le verrou est un élément en mémoire, lock(m[i]) (m: ptr<u64>)",
+                             meta.line, meta.column)  # fmt: skip
+        if (why := _not_in_section(body)) is not None:
+            raise ParseError(f"lock({cell}) : {why} dans la section critique", meta.line, meta.column)
+        line = meta.line
+        ok, v = s.Name(f"lock{line}.ok"), s.Name(f"lock{line}.v")
+        take = s.Assign(ok, "", s.Atomic("cas", (cell, s.Imm(0), s.Imm(1)), "acquire", "acquire"), line)
+        spin = s.Loop(
+            (s.Assign(s.Values(()), "", s.Atomic("pause", ()), line),
+             s.Assign(v, "", s.Atomic("atomic_load", (cell,), "relaxed"), line)),
+            s.Cond(v, "!=", s.Imm(0), line), (), line, role="attente du verrou",
+        )  # fmt: skip
+        wait = s.If(s.Cond(ok, "==", s.Imm(0), line), (spin,), (), None, line)
+        acquire = s.Loop((take, wait), s.Cond(ok, "==", s.Imm(0), line), (), line, role="prise du verrou")
+        release = s.Assign(s.Values(()), "", s.Atomic("atomic_store", (cell, s.Imm(0)), "release", "release"), end)
+        return [s.VarDecl(ok.ident, "bool", line), s.VarDecl(v.ident, "u64", line), acquire, *body, release]
+
+    def section(self, meta: Meta, ch: list[s.Stmt | list[s.Stmt]]) -> tuple[tuple[s.Stmt, ...], int]:
+        return self.block(meta, ch), meta.end_line
 
     def overflow_block(self, meta: Meta, ch: list[Any]) -> list[s.Stmt]:
         mode, body = ch
@@ -377,6 +430,8 @@ class _ToSyntax(Transformer[Token, s.Module]):
         return -_int(ch[0])
 
     def if_stmt(self, meta: Meta, ch: list[Any]) -> s.If:
+        cold = any(isinstance(c, _ColdAttr) for c in ch)
+        ch = [c for c in ch if not isinstance(c, _ColdAttr)]
         profile = ch[0] if isinstance(ch[0], s.BranchProfile) else None
         cond, then, *orelse = ch[1:] if profile is not None else ch
         expects: tuple[s.Expect, ...] = ()
@@ -384,7 +439,12 @@ class _ToSyntax(Transformer[Token, s.Module]):
             at = _first_line(cond) or meta.line
             expects = tuple(dataclasses.replace(c, at=at) for c in profile.expects)
             profile = dataclasses.replace(profile, expects=()) if profile.declared else None
-        return s.If(cond, then, orelse[0] if orelse and orelse[0] is not None else (), profile, meta.line, expects)
+        return s.If(
+            cond, then, orelse[0] if orelse and orelse[0] is not None else (), profile, meta.line, expects, cold
+        )
+
+    def cold_attr(self, meta: Meta, ch: list[Any]) -> _ColdAttr:
+        return _ColdAttr()
 
     def match_stmt(self, meta: Meta, ch: list[Any]) -> s.Match:
         value, *arms = ch
@@ -640,9 +700,16 @@ class _ToSyntax(Transformer[Token, s.Module]):
                 raise ParseError(f"'{name}(x)' prend un argument (conversion)", meta.line, meta.column)
             return s.Convert(str(name), args[0])
         if (arity := s.ATOMICS.get(str(name))) is not None:
+            order = "seq_cst"
+            if len(args) == arity + 1 and isinstance(args[-1], s.Name) and args[-1].ident in s.ORDERS:
+                order = args.pop().ident  # atomic_store(c[i], v, release)
+                if order not in s.ORDERS_OF[str(name)]:
+                    allowed = ", ".join(s.ORDERS_OF[str(name)])
+                    raise ParseError(f"'{name}' : ordre {order} impossible ({allowed})", meta.line, meta.column)
             if len(args) != arity:
-                raise ParseError(f"'{name}' prend {arity} argument(s)", meta.line, meta.column)
-            return s.Atomic(str(name), tuple(args))
+                more = " (+ un ordre : relaxed, acquire, release, seq_cst)" if arity else ""
+                raise ParseError(f"'{name}' prend {arity} argument(s){more}", meta.line, meta.column)
+            return s.Atomic(str(name), tuple(args), order)
         if str(name) in s.FUNCTIONS:
             if len(args) != 2:
                 raise ParseError(f"'{name}(a, b)' prend deux arguments", meta.line, meta.column)
@@ -723,6 +790,18 @@ class _ToSyntax(Transformer[Token, s.Module]):
         if value.type == "NAME":
             return s.Expect(str(metric), str(op), 0.0, meta.line, word=str(value), uarch=uarch, arg=of)
         return s.Expect(str(metric), str(op), float(value), meta.line, uarch=uarch, arg=of)
+
+    def expect_flag(self, meta: Meta, ch: list[Token]) -> s.Expect:
+        """@expect(own_lines): a property, without a comparison (op "")."""
+        return s.Expect(str(ch[0]), "", 0.0, meta.line)
+
+    def expect_publishes(self, meta: Meta, ch: list[Token]) -> s.Expect:
+        """@expect(publishes(data before flag)): the two pointers in word ("data,flag")."""
+        return s.Expect("publishes", "", 0.0, meta.line, word=f"{ch[0]},{ch[1]}")
+
+    def expect_in_register(self, meta: Meta, ch: list[Token]) -> s.Expect:
+        """@expect(in_register(pc, base)): the names in word ("pc,base")."""
+        return s.Expect("in_register", "", 0.0, meta.line, word=",".join(str(t) for t in ch))
 
     def carries(self, meta: Meta, ch: list[Token]) -> s.Expect:
         """@carries(i, acc): an Expect checked like the others (metric `carries`, the names in word)."""
@@ -924,6 +1003,50 @@ def _first_line(c: object) -> int:
         case s.BoolOp(_, lhs, _):
             return _first_line(lhs)
     return 0
+
+
+def _not_in_section(body: tuple[s.Stmt, ...], in_loop: bool = False) -> str | None:
+    """What a critical section must not hold: a call (it may take long, or take the lock again),
+    a division (tens of cycles), a way out that skips the release (return, goto; break or
+    continue outside a loop of the section)."""
+    for st in body:
+        match st:
+            case s.Return():
+                return "un return (le verrou ne serait pas rendu)"
+            case s.Goto():
+                return "un goto (le verrou ne serait pas rendu)"
+            case s.Break() | s.Continue() if not in_loop:
+                return "un break / continue (le verrou ne serait pas rendu)"
+            case s.CallStmt():
+                return "un appel"
+        for node in _nodes(st):
+            if isinstance(node, s.FnCall):
+                return "un appel"
+            if isinstance(node, s.BinOp) and node.op in ("/", "%"):
+                return "une division"
+        inner = [getattr(st, a) for a in ("then", "orelse", "body") if isinstance(getattr(st, a, None), tuple)]
+        inner += [arm.body for arm in getattr(st, "arms", ())]
+        loop = isinstance(st, (s.Loop, s.While, s.For))
+        for block in inner:
+            if (why := _not_in_section(block, in_loop or loop)) is not None:
+                return why
+    return None
+
+
+def _nodes(st: object) -> list[object]:
+    """The expressions of a statement, not those of its nested blocks."""
+    out: list[object] = []
+    skip = ("then", "orelse", "body", "arms")
+    fields = dataclasses.fields(st) if dataclasses.is_dataclass(st) and not isinstance(st, type) else ()
+    todo: list[object] = [getattr(st, f.name) for f in fields if f.name not in skip]
+    while todo:
+        node = todo.pop()
+        out.append(node)
+        if isinstance(node, tuple):
+            todo.extend(node)
+        elif dataclasses.is_dataclass(node) and not isinstance(node, type):
+            todo.extend(getattr(node, f.name) for f in dataclasses.fields(node))
+    return out
 
 
 def _branch_expects(body: tuple[s.Stmt, ...]) -> list[s.Expect]:

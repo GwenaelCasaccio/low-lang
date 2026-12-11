@@ -127,10 +127,17 @@ class VectorUnit:
     def load(self, address: int, size: int) -> Lane:
         if address in self.memory and self.memory[address][0] == size:
             return self.memory[address][1]
+        if size in (4, 8) and self.m.stack and (raw := self.m.load(address, size)) is not None:
+            return from_bits(raw, size)  # written as an integer (NaN-boxing: the same qword, two views)
         for b in self.m.buffers:
             if b.contains(address):
                 return b.float_value(address, size)
         return None
+
+    def forget(self, address: int, size: int) -> None:
+        """An integer store over these bytes: the floats kept there are no longer what is in memory."""
+        for a in [a for a, (n, _) in self.memory.items() if a < address + size and address < a + n]:
+            del self.memory[a]
 
     def _buffer(self, address: int) -> Buffer | None:
         return next((b for b in self.m.buffers if b.contains(address)), None)
@@ -173,6 +180,7 @@ class VectorUnit:
                     self.memory.pop(base + k * size, None)
                 else:
                     self.memory[base + k * size] = (size, v)
+                self.m.stored_float(base + k * size, size, v)  # an integer load sees its bits
             return
         if m == "vptest":  # ZF: no bit in common (byte lanes, or integer lanes of the same width)
             xs, ys = self._bytes(ops[0], width), self._bytes(ops[1], width)  # type: ignore[arg-type]
@@ -367,6 +375,21 @@ def _int_lane(v: int, size: int) -> int:
 
 def _s(x: float | int, n: int) -> int | float:
     return _int_lane(x, n) if isinstance(x, int) else x
+
+
+def to_bits(value: float | int, size: int) -> int:
+    """The bits of a lane: a float's encoding, an integer lane as itself."""
+    if isinstance(value, int):
+        return value & ((1 << (8 * size)) - 1)
+    if size == 4:
+        return int(struct.unpack("<I", struct.pack("<f", value))[0])
+    return int(struct.unpack("<Q", struct.pack("<d", value))[0])
+
+
+def from_bits(raw: int, size: int) -> float:
+    if size == 4:
+        return float(struct.unpack("<f", struct.pack("<I", raw & 0xFFFFFFFF))[0])
+    return float(struct.unpack("<d", struct.pack("<Q", raw & ((1 << 64) - 1)))[0])
 
 
 def fcmp_condition(cc: str, a: float, b: float) -> bool:

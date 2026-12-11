@@ -68,7 +68,10 @@ def _f32(x: float) -> float:
     return float(struct.unpack("<f", struct.pack("<f", x))[0]) if math.isfinite(x) else x
 
 
-ATOMICS = frozenset({"ldaddal", "casal"})  # LSE: a load and a store, locked together
+# LSE: a load and a store, locked together (a, l: acquire, release)
+ATOMICS = frozenset({"ldadd", "ldadda", "ldaddl", "ldaddal", "cas", "casa", "casl", "casal"})
+ORDERED_LOADS = ("ldar", "ldapr")  # atomic_load: acquire loads, read like ldr
+ORDERED_STORES = ("stlr",)  # atomic_store: a release store, written like str
 
 
 class A64Machine(_Machine):
@@ -147,10 +150,10 @@ class A64Machine(_Machine):
         mem = next((o for o in instr.operands if isinstance(o, MemOp)), None)
         if mem is not None and m in ATOMICS:  # read, then written
             return [(self.address(mem), 8, False), (self.address(mem), 8, True)]
-        if mem is None or not (m.startswith(("ldr", "ldp", "str", "stp"))):
+        if mem is None or not (m.startswith(("ldr", "ldp", "str", "stp", *ORDERED_LOADS, *ORDERED_STORES))):
             return []
         size = _access(instr)
-        return [(self.address(mem), size, m.startswith("st"))]
+        return [(self.address(mem), size, m.startswith("st"))]  # stlr: a store
 
     def call(self) -> list[tuple[int, int, bool]]:
         return []
@@ -164,15 +167,15 @@ class A64Machine(_Machine):
     # --- execution ----------------------------------------------------------
     def execute(self, instr: IrInstr) -> None:
         m, ops = instr.mnemonic, instr.operands
-        if m in {"b", "bl", "blr", "br", "ret", "cbz", "cbnz", "dmb"} or m.startswith("b."):
+        if m in {"b", "bl", "blr", "br", "ret", "cbz", "cbnz", "dmb", "yield"} or m.startswith("b."):
             return
         if m in ATOMICS:
             self._atomic(instr)
             return
-        if m.startswith(("ldr", "ldp")):
+        if m.startswith(("ldr", "ldp", *ORDERED_LOADS)):
             self._load(instr)
             return
-        if m.startswith(("str", "stp")):
+        if m.startswith(("str", "stp", *ORDERED_STORES)):
             self._store(instr)
             return
         if any(isinstance(o, RegOp) and "." in o.name for o in ops):  # NEON: fadd v16.4s, faddp s0, v0.2s
@@ -310,7 +313,7 @@ class A64Machine(_Machine):
         address = self.address(mem)
         old = self.load(address, 8)
         x, y = self.value(a), self.value(b)
-        if instr.mnemonic == "ldaddal":
+        if instr.mnemonic.startswith("ldadd"):
             new = None if old is None or x is None else (old + x) & MASK
             self.write(b, old)
         else:

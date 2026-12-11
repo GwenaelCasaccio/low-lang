@@ -46,6 +46,7 @@ from cpu_lang.ir import (
     MemOp,
     Program,
     RegOp,
+    mark_dispatch,
 )
 from cpu_lang.registers import ZERO_REGISTER, RegClass, reg_info
 from cpu_lang.target import AARCH64
@@ -152,6 +153,7 @@ class _Fn:
     # it waits during each call (v16-v31 are not preserved, v8-v15 only in their lower half)
     vec_spill: dict[str, int] = field(default_factory=dict)
     out: list[IrNode] = field(default_factory=list)
+    cold_blocks: list[list[IrNode]] = field(default_factory=list)  # @cold: placed after the function's code
     free: list[str] = field(default_factory=lambda: list(AARCH64.pool_gpr))
     free_fp: list[str] = field(default_factory=lambda: list(FP_TEMPS))
     loops: list[tuple[str, str]] = field(default_factory=list)  # (break, continue) labels
@@ -163,6 +165,8 @@ class _Fn:
     slots: int = 0
     tables: list[JumpTable] = field(default_factory=list)
     addressed: set[str] = field(default_factory=set)  # &x: lives in its slot in the frame
+    # the scalars that may take a callee-saved register (None: all, in order of declaration)
+    allowed: set[str] | None = None
     modes: list[str] = field(default_factory=lambda: ["wrap"])  # @overflow(check), overflow(check) { }
     trap_used: bool = False  # a checked operation branches to the trap (brk) after the epilogue
     # @threaded: the loop's final match -> (its test, latch, statements before the match, exit)
@@ -230,7 +234,8 @@ class _Fn:
             return
         self.types[name] = t
         pool, used = (FP_SAVED, self.saved_fp) if t.scalar else (AARCH64.saved_gpr, self.saved)
-        reg = next((r for r in pool if r not in used), None) if name not in self.addressed else None
+        wanted = name not in self.addressed and (self.allowed is None or name in self.allowed)
+        reg = next((r for r in pool if r not in used), None) if wanted else None
         if reg is not None:
             self.homes[name] = reg
             used.append(reg)
@@ -721,10 +726,19 @@ class _Fn:
         self.trap_used = True
         self.emit(f"b.{cc}", LabelOp(f".L{self.f.name}_overflow"))
 
+    def marked(self, role: str = "") -> None:
+        """The instruction just emitted is an atomic access: not a data race for the simulator.
+        `role`: it takes ("acquire") or gives back ("release") the lock of a lock(m[i]) { }."""
+        last = self.out[-1]
+        assert isinstance(last, IrInstr)
+        self.out[-1] = dataclasses.replace(last, atomic=True, section=role)
+
     def atomic(self, target: s.Expr, op: str, e: s.Atomic) -> None:
-        """LSE (ARMv8.1), acquire + release, the order of x86's lock: atomic_add is ldaddal (the
-        old value into xzr when unused), cas is casal (x16: the expected value in, the old one
-        out) + cmp + cset, fence is dmb ish. The address alone in a register: [x9]."""
+        """LSE (ARMv8.1). seq_cst: acquire + release, the order of x86's lock: atomic_add is
+        ldaddal (the old value into xzr when unused), cas is casal (x16: the expected value in,
+        the old one out) + cmp + cset, atomic_load ldar, atomic_store stlr, fence dmb ish. A
+        weaker order drops a half (ORDERED: ldadda acquires, ldaddl releases, ldadd neither;
+        an acquire load is ldapr). The address alone in a register: [x9]."""
         result = None if isinstance(target, s.Values) and not target.items else target
         if op or (result is not None and not isinstance(result, s.Name)):
             raise UnsupportedError(self.line, f"'{e}' : le résultat va dans une variable, `x = {e}`")
@@ -733,6 +747,15 @@ class _Fn:
                 raise UnsupportedError(self.line, "fence() ne rend rien")
             self.emit("dmb", LabelOp("ish"))
             return
+        if e.fn == "pause":  # a spin-wait loop: a hint to the core
+            if result is not None:
+                raise UnsupportedError(self.line, "pause() ne rend rien")
+            self.emit("yield")
+            return
+        if e.fn == "atomic_store" and result is not None:
+            raise UnsupportedError(self.line, f"'{e}' : atomic_store ne rend rien")
+        if e.fn == "atomic_load" and result is None:
+            raise UnsupportedError(self.line, f"'{e}' : le résultat de atomic_load va dans une variable")
         cell, *args = e.args
         if not isinstance(cell, s.Index):
             raise UnsupportedError(self.line, f"'{e}' : porte sur un élément en mémoire, `{e.fn}(c[i], ...)`")
@@ -772,14 +795,27 @@ class _Fn:
         taken = {addr.reg, *(v.reg for v in vals)}
         home = self.homes.get(result.ident) if result is not None else None
         out = home if isinstance(home, str) and home not in taken else None
+        mnemonic = ORDERED[e.fn][e.order]
         if e.fn == "atomic_add":
             dest = ZERO_REGISTER if result is None else out or self.temp()
-            self.emit("ldaddal", RegOp(vals[0].reg), RegOp(dest), MemOp(addr.reg, None))
+            self.emit(mnemonic, RegOp(vals[0].reg), RegOp(dest), MemOp(addr.reg, None))
+            self.marked(e.role)
+            kind = t
+        elif e.fn == "atomic_load":
+            dest = out or self.temp()
+            self.emit(mnemonic, RegOp(dest), MemOp(addr.reg, None))
+            self.marked(e.role)
+            kind = t
+        elif e.fn == "atomic_store":
+            self.emit(mnemonic, RegOp(vals[0].reg), MemOp(addr.reg, None))
+            self.marked(e.role)
+            dest = ZERO_REGISTER
             kind = t
         else:
             expected, new = vals
             self.emit("mov", RegOp(SCRATCH), RegOp(expected.reg))
-            self.emit("casal", RegOp(SCRATCH), RegOp(new.reg), MemOp(addr.reg, None))
+            self.emit(mnemonic, RegOp(SCRATCH), RegOp(new.reg), MemOp(addr.reg, None))
+            self.marked(e.role)
             dest = ZERO_REGISTER
             if result is not None:
                 dest = out or self.temp()
@@ -1215,7 +1251,9 @@ class _Fn:
             case s.Goto(value, labels):  # goto *table[v]: an index outside the table goes on
                 after = self.label("goto")
                 jumps = {k: f".L{self.f.name}_{name}" for k, name in enumerate(labels)}
+                start = len(self.out)
                 self.dispatch(value, jumps, after, f"goto ({value})", handler=bool(self.loops))
+                mark_dispatch(self.out, start)
                 self.place(after)
             case s.Match(value, arms):
                 for line, msg in st.misuse:
@@ -1231,15 +1269,19 @@ class _Fn:
                             raise UnsupportedError(arm.line, f"match : la valeur {v.value} apparaît deux fois")
                         cases[v.value] = label
                 default = next((lb for arm, lb in zip(arms, targets, strict=True) if not arm.values), end)
+                start = len(self.out)
                 self.dispatch(value, cases, default, f"match ({value})")
+                mark_dispatch(self.out, start)
                 shared = self.tables[-1] if self.out[-1].table is not None else None  # type: ignore[union-attr]
                 for k, (arm, label) in enumerate(zip(arms, targets, strict=True)):
                     self.place(label)
                     self.block(arm.body)
+                    start = len(self.out)
                     if id(st) in self.threads:
                         self.thread(st, cases, default, shared, k)
                     else:
                         self.emit("b", LabelOp(end))
+                    mark_dispatch(self.out, start)
                 self.place(end)
             case s.Assign(s.Index() as idx, op, value) if op in {*_INT_OPS, *_FP_OPS, ">>", "%"}:
                 self.store_index(idx, s.BinOp(op, idx, value))
@@ -1261,6 +1303,21 @@ class _Fn:
                     if not _is_float(t):
                         self.narrowed("x0", t, value)
                 self.emit("b", LabelOp(f".L{self.f.name}_ret"))
+            case s.If(cond, then, orelse) if st.cold:  # jump out when true; the else stays on the way
+                cold, end = self.label("cold"), self.label("end")
+                self.jump(cond, cold, when=True, profile=st.profile, branch=True)
+                self.block(orelse)
+                self.place(end)
+                hot, self.out = self.out, []
+                self.place(cold)
+                self.block(then)
+                last = self.out[-1] if self.out else None
+                if not (isinstance(last, IrInstr) and last.mnemonic in {"b", "ret"}):
+                    self.emit("b", LabelOp(end))
+                self.place(f"{cold}_end")
+                self.cold_blocks.append(self.out)
+                self.out = hot
+                self.forget_addresses()  # what the block left in registers is not known after the if
             case s.If(cond, then, orelse):
                 other, end = self.label("else"), self.label("end")
                 self.jump(cond, other if orelse else end, when=False, profile=st.profile, branch=True)
@@ -1408,9 +1465,16 @@ class _Fn:
         self.loops.append((end, step))
         self.block(body)
         self.loops.pop()
+        switch = not threaded and bool(body) and isinstance(body[-1], s.Match)
+        if switch:  # a match loop: from an arm to the next, the statements before the match too
+            top_end = next((k for k, n in enumerate(self.out) if isinstance(n, IrInstr) and n.dispatch_part), 0)
+            mark_dispatch(self.out, 0, top_end)
+        start = len(self.out)
         self.place(step)
         self.block(latch)
         self.jump(cond, top, when=True)
+        if switch:  # ... and the latch and the test
+            mark_dispatch(self.out, start)
         inner, self.out = self.out, outer
         self.out.append(IrLoop(top, inner, expects, line or self.line, role, elements))
         self.place(end)
@@ -1540,17 +1604,86 @@ def _walk(stmts: tuple[s.Stmt, ...]) -> list[s.VarDecl]:
     return found
 
 
+# The instruction of each atomic operation, by order (seq_cst: acquire and release)
+ORDERED = {
+    "atomic_add": {"relaxed": "ldadd", "acquire": "ldadda", "release": "ldaddl", "seq_cst": "ldaddal"},
+    "cas": {"relaxed": "cas", "acquire": "casa", "release": "casl", "seq_cst": "casal"},
+    "atomic_load": {"relaxed": "ldr", "acquire": "ldapr", "seq_cst": "ldar"},
+    "atomic_store": {"relaxed": "str", "release": "stlr", "seq_cst": "stlr"},
+}
+LSE = frozenset(ORDERED["atomic_add"].values()) | frozenset(ORDERED["cas"].values())
+
+
+def _register_choice(f: s.Function, decls: list[tuple[str, str, int]], addressed: set[str]) -> set[str] | None:
+    """When the integer (or scalar float) variables outnumber the callee-saved registers
+    (x19-x28, d8-d15): the ones that get one, @hot first, then the most used (an occurrence
+    weighs 8^loop depth, 64 times less in a @cold block), the first declared on ties. They
+    take the registers in order of declaration. None: there are enough for all."""
+    weight = exprs.usage(f)
+    order = {name: k for k, (name, _, _) in reversed(list(enumerate(decls)))}
+    classes: dict[bool, list[str]] = {False: [], True: []}  # scalar float?
+    for name, kind, _ in decls:
+        t = exprs.type_of(kind)
+        if t is None or kind.startswith("[") or _is_vec(t) or name in addressed or name in classes[t.scalar]:
+            continue
+        classes[t.scalar].append(name)
+    if len(classes[False]) <= len(AARCH64.saved_gpr) and len(classes[True]) <= len(FP_SAVED):
+        return None
+    allowed: set[str] = set()
+    for fp, names in classes.items():
+        ranked = sorted(names, key=lambda n: (n not in f.hot, -weight.get(n, 0.0), order[n]))
+        allowed |= set(ranked[: len(FP_SAVED) if fp else len(AARCH64.saved_gpr)])
+    return allowed
+
+
+def _check_in_register(f: s.Function, fn: _Fn) -> list[tuple[int, str]]:
+    """@expect(in_register(a, b)) on aarch64: each one in a register for the whole function.
+    Integers and scalar floats go to the callee-saved registers (x19-x28, d8-d15), the most
+    used first when they do not all fit (_register_choice); the others live in the frame. A vector has a register
+    of its own, saved to the frame around each call (no v register survives one whole)."""
+    limits = {"entières": (len(AARCH64.saved_gpr), "x19 à x28, préservés"), "flottantes": (len(FP_SAVED), "d8 à d15"),
+              "vecteurs": (len(FP_TEMPS) - 4, "v16 à v31, quatre gardés pour les calculs")}  # fmt: skip
+    if too_many := sema_checks.check_hot_count(f, limits):
+        return too_many
+    claims, out = sema_checks.in_register_names(f)
+    for c in claims:
+        name, label = c.name, c.label
+        home = fn.homes.get(name)
+        if isinstance(home, int):
+            t = fn.types[name]
+            if name in fn.addressed:
+                why = f"son adresse est prise (&{name}) : elle vit à son adresse"
+            else:
+                pool, used = ("d8 à d15", fn.saved_fp) if t.scalar else ("x19 à x28", fn.saved)
+                same = [n for n, h in fn.homes.items() if isinstance(h, str) and h in used]
+                why = (
+                    f"les {len(used)} registres préservés ({pool}) vont aux plus utilisées (une occurrence pèse "
+                    f"8^profondeur de boucle, @hot d'abord) : {', '.join(same)}"
+                )
+            out.append((c.line, f"{label} : '{name}' en pile ([sp + {fn.slot(home)}]) : {why}"))
+        elif name in fn.vec_spill:
+            out.append((c.line, f"{label} : '{name}' sauvée en pile autour de chaque appel "
+                                f"([sp + {fn.vec_spill[name]}]) : aucun registre v ne survit entier à un appel "
+                                "(AAPCS64 : seules les moitiés basses de v8 à v15)"))  # fmt: skip
+    return out
+
+
 def lower(f: s.Function, signatures: dict[str, s.Function], globals_: dict[str, s.Global]) -> IrFunction:
     fn = _Fn(f, signatures, globals_)
     for line, msg in sema_checks.check_noalias(f):
+        raise UnsupportedError(line, msg)
+    for line, msg in sema_checks.check_own_lines(f, frozenset(globals_)):
+        raise UnsupportedError(line, msg)
+    for line, msg in sema_checks.check_publishes(f, tso=False):
         raise UnsupportedError(line, msg)
     fn.addressed = {r.target.ident for r in _refs(f.body) if isinstance(r.target, s.Name)}
     for p in f.params:
         if p.pin is not None:
             raise _not_yet(p.line, f"le paramètre '{p.name}: {p.pin}' (un registre x86)")
-        fn.declare(p.name, p.kind, p.line)
-    for d in _walk(f.body):
-        fn.declare(d.name, d.kind, d.line)
+    decls = [(p.name, p.kind, p.line) for p in f.params] + [(d.name, d.kind, d.line) for d in _walk(f.body)]
+    fn.allowed = _register_choice(f, decls, fn.addressed)
+    for name, kind, line in decls:
+        fn.declare(name, kind, line)
     if f.ret is not None and exprs.type_of(f.ret) is None and exprs.ret_kinds(f.ret) is None:
         raise _not_yet(f.line, f"le résultat {f.ret}")
     if _is_vec(rt := exprs.type_of(f.ret or "")) and rt is not None:
@@ -1567,6 +1700,8 @@ def lower(f: s.Function, signatures: dict[str, s.Function], globals_: dict[str, 
                 end = (end + 15) // 16 * 16
                 fn.vec_spill[name] = end
                 end += 16
+    for line, msg in _check_in_register(f, fn):
+        raise UnsupportedError(line, msg)
     frame = (end + 15) // 16 * 16
     body = fn.out
     # the prologue: the frame record (x29, x30), then the callee-saved registers it uses
@@ -1618,10 +1753,15 @@ def lower(f: s.Function, signatures: dict[str, s.Function], globals_: dict[str, 
         fn.emit("ldp", RegOp("x29"), RegOp("x30"), MemOp("xsp", None))
         fn.emit("add", RegOp("xsp"), RegOp("xsp"), ImmOp(frame))
     fn.emit("ret")
+    for block in fn.cold_blocks:  # @cold: after the function's code, off the lines of the hot path
+        fn.out += block
     if fn.trap_used:  # the overflow trap: SIGTRAP
         fn.place(f".L{f.name}_overflow")
         fn.emit("brk", ImmOp(1))
     ir = IrFunction(f.name, body, f.line, source=f.source, module=f.module, ret=f.ret)
+    ir.cold = [
+        (b[0].name, b[-1].name) for b in fn.cold_blocks if isinstance(b[0], IrLabel) and isinstance(b[-1], IrLabel)
+    ]
     ir.allocated = {v: (_lanes(h, fn.types[v]) if _is_vec(fn.types[v]) else _view(h, fn.types[v]))
                     if isinstance(h, str) else f"[x29, #{fn.slot(h)}]" for v, h in fn.homes.items()}  # fmt: skip
     ir.allocated |= {a: f"[x29, #{at}]" for a, at in fn.array_at.items()}
@@ -1696,7 +1836,10 @@ def generate(
         for jt in f.tables:
             out += ["", "    .section .rodata", "    .p2align 2", f"{jt.label}:"]
             out += [f"    .word {target} - {jt.label}" for target in jt.targets]
-    if any(line.split()[:1] in (["ldaddal"], ["casal"]) for line in out):
+    firsts = {line.split()[0] for line in out if line.strip()}
+    if "ldapr" in firsts:
+        out.insert(2, "    .arch_extension rcpc  // ldapr: ARMv8.3 acquire load (the N2 has it)")
+    if firsts & LSE:
         out.insert(2, "    .arch_extension lse  // ldaddal, casal: ARMv8.1 atomics (the N2 has them)")
     out += [line.replace("@object", "%object") for line in codegen.data_sections(program.globals)]
     out += ["", '    .section .note.GNU-stack,"",%progbits', ""]

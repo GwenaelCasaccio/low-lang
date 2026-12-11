@@ -81,8 +81,10 @@ def _indirect(instrs: list[IrInstr], program: Program | None) -> tuple[str, ...]
 
 def loop_code(fn: IrFunction, loop: IrLoop, program: Program | None = None) -> Code:
     instrs = loop.instrs()
-    originals = list(instrs)
     labels = loop.labels()
+    size = len(instrs)
+    instrs, labels = _with_cold(fn, instrs, labels)
+    originals = list(instrs)
     owner = [fn.name] * len(instrs)
     indirect = _indirect(instrs, program)
     pending = [target(i) for i in instrs if i.mnemonic in isa.CALLS] + list(indirect)
@@ -92,6 +94,8 @@ def loop_code(fn: IrFunction, loop: IrLoop, program: Program | None = None) -> C
         if name is None or name in seen:
             continue
         if program is not None and name in program.externs:
+            if loop.has_branches:  # perhaps on a path never taken (a slow path): the interpreter decides
+                continue
             raise CodeError(
                 f"appel de '{name}' (externe, libc) : son code n'est pas connu, la boucle n'est pas simulée"
             )
@@ -112,7 +116,36 @@ def loop_code(fn: IrFunction, loop: IrLoop, program: Program | None = None) -> C
         if not indirect and (indirect := _indirect(body, program)):
             pending += list(indirect)
         pending += [target(i) for i in body if i.mnemonic in isa.CALLS]
-    return Code(instrs, labels, loop.label, len(loop.instrs()), owner, originals, indirect)
+    return Code(instrs, labels, loop.label, size, owner, originals, indirect)
+
+
+def _with_cold(fn: IrFunction, instrs: list[IrInstr], labels: dict[str, int]) -> tuple[list[IrInstr], dict[str, int]]:
+    """The @cold blocks the loop jumps to (after the function's code), appended after the loop
+    body: the interpreter follows them, they jump back. First comes the instruction that
+    follows the loop in the function, never executed: falling to index len(loop) still means
+    leaving the loop, a jump into a block does not."""
+    if not fn.cold:
+        return instrs, labels
+    code, where = fn.code()
+    starts = dict(fn.cold)
+    wanted = [t for i in instrs if (t := target(i)) in starts and t not in labels and i.mnemonic not in isa.CALLS]
+    if not wanted:
+        return instrs, labels
+    instrs, labels = list(instrs), dict(labels)
+    after = where.get(next(iter(sorted(starts, key=lambda s: where[s]))), len(code))  # first block
+    last = max((k for k, i in enumerate(code) if any(i is x for x in instrs)), default=-1)
+    instrs.append(code[last + 1] if 0 <= last + 1 < after else code[last])  # the exit sentinel
+    while wanted:
+        start = wanted.pop(0)
+        if start in labels:
+            continue
+        lo, hi = where[start], where[starts[start]]
+        base = len(instrs) - lo
+        labels |= {k: base + v for k, v in where.items() if lo <= v <= hi and k not in labels}
+        block = code[lo:hi]
+        instrs += block
+        wanted += [t for i in block if (t := target(i)) in starts and t not in labels and i.mnemonic not in isa.CALLS]
+    return instrs, labels
 
 
 def _renamed(instr: IrInstr, function: str) -> IrInstr:

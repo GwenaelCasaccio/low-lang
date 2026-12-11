@@ -30,6 +30,7 @@ from cpu_lang.ir import (
     Program,
     RegOp,
     StackSlot,
+    mark_dispatch,
 )
 from cpu_lang.registers import CALLEE_SAVED_SYSV, FLAGS, RegClass, needs_avx512, reg_info
 from cpu_lang.target import X86_64, Target
@@ -93,6 +94,7 @@ class _Fn:
     aligned: alignment.Facts = field(default_factory=lambda: alignment.Facts({}, {}))  # vmovaps proofs
     overflow: list[str] = field(default_factory=lambda: ["wrap"])  # @overflow(check), overflow(check) { }
     trap_used: bool = False  # a checked operation jumps to the trap (ud2) at the end of the function
+    cold_blocks: list[list[IrNode]] = field(default_factory=list)  # @cold: placed after the function's code
 
     @property
     def checked(self) -> bool:
@@ -497,6 +499,11 @@ def _lower_block(fn: _Fn, stmts: tuple[s.Stmt, ...]) -> list[IrNode]:
         if (misplaced := s.misplaced_atomic(stmt)) is not None:
             fn.error(getattr(stmt, "line", 0), misplaced)
             continue
+        saves = fn.alloc.cold_saves.get(id(stmt), [])
+        out += _cold_save(fn, stmt, saves, restore=False)
+        # their argument and result registers carry other values during the call: shown as registers
+        lend = {c for _, c, _ in saves if c in X86_64.arg_regs or c in calls.RETURN_REGS} - fn.lent
+        fn.lent |= lend
         match stmt:
             case s.VarDecl(name, kind, line, pin, init):
                 fn.declare(name, kind, pin, line)
@@ -543,9 +550,32 @@ def _lower_block(fn: _Fn, stmts: tuple[s.Stmt, ...]) -> list[IrNode]:
                 out.extend(_lower_if(fn, stmt))
             case s.Match():
                 out.extend(_lower_match(fn, stmt))
+        fn.lent -= lend
+        out += _cold_save(fn, stmt, saves, restore=True)
         tail = out[start:]
         _tag(tail, -1 if isinstance(stmt, s.Loop) or _tag_pos is None else _tag_pos)
         out[start:] = tail
+    return out
+
+
+def _cold_save(fn: _Fn, stmt: s.Stmt, saves: list[tuple[str, str, int]], *, restore: bool) -> list[IrNode]:
+    """Around a call in a @cold block: the variables it would overwrite, kept in the frame
+    (before the arguments are set up, back after the result is stored)."""
+    out: list[IrNode] = []
+    line = getattr(stmt, "line", 0)
+    for name, canonical, disp in saves:
+        reg = fn.alloc.registers.get(name, canonical)
+        info = reg_info(reg)
+        vec = info is not None and info.cls is not RegClass.GPR
+        if vec:
+            mov, size = "vmovups", ("ymmword" if info is not None and info.bits == 256 else "xmmword")
+        else:
+            mov, size, reg = "mov", "qword", canonical
+        slot = MemOp("rsp", None, 1, disp, size)
+        ops = (RegOp(reg), slot) if restore else (slot, RegOp(reg))
+        what = f"rendu à '{name}' après l'appel" if restore else f"'{name}' gardé dans le cadre pendant l'appel"
+        text = f"{mov} {name}, [rsp + {disp}]" if restore else f"{mov} [rsp + {disp}], {name}"
+        out.append(IrInstr(mov, ops, line, text, origin=f"@cold : {what} (il vit dans {reg}, que l'appel écrit)"))
     return out
 
 
@@ -651,6 +681,17 @@ def _lower_if(fn: _Fn, stmt: s.If) -> list[IrNode]:
             exits.next_used = True
             target, word = exits.next, "continue"
         return _cond_jumps(fn, c, target, when=True, text=f"{word} si ({stmt.cond})", profile=stmt.profile)
+    if stmt.cold:  # jump out when true; the else (if any) stays on the way
+        cold_label = f".L{fn.name}_cold{k}"
+        out = _cond_jumps(fn, c, cold_label, when=True, text=f"froid si ({stmt.cond})", profile=stmt.profile)
+        out += _lower_block(fn, stmt.orelse)
+        out.append(IrLabel(end_label))
+        block: list[IrNode] = [IrLabel(cold_label), *_lower_block(fn, stmt.then)]
+        if not (isinstance(block[-1], IrInstr) and block[-1].mnemonic in {"jmp", "ret"}):
+            block.append(IrInstr("jmp", (LabelOp(end_label),), stmt.line, "jmp <retour du bloc froid>"))
+        block.append(IrLabel(f"{cold_label}_end"))
+        fn.cold_blocks.append(block)
+        return out
     target = else_label if stmt.orelse else end_label
     out = _cond_jumps(fn, c, target, when=False, text=f"si non ({stmt.cond})", profile=stmt.profile)
     then = _lower_block(fn, stmt.then)
@@ -675,6 +716,7 @@ def _lower_match(fn: _Fn, stmt: s.Match) -> list[IrNode]:
     end = f"{base}_end"
     labels = [f"{base}_arm{j}" if arm.values else f"{base}_else" for j, arm in enumerate(stmt.arms)]
     out: list[IrNode] = list(exprs.lower_match_dispatch(fn, stmt, labels, end, f"{base}_table"))
+    mark_dispatch(out)
     thread = fn.threads.pop(id(stmt), None)
     for j, (arm, label) in enumerate(zip(stmt.arms, labels, strict=True)):
         out.append(IrLabel(label))
@@ -682,11 +724,13 @@ def _lower_match(fn: _Fn, stmt: s.Match) -> list[IrNode]:
         out += body
         last = body[-1] if body else None
         if thread is not None and not (isinstance(last, IrInstr) and last.mnemonic in {"jmp", "ret"}):
-            out += _thread_tail(fn, stmt, thread, labels, end, copy=(j, f"{base}_table{j}"))
+            tail = _thread_tail(fn, stmt, thread, labels, end, copy=(j, f"{base}_table{j}"))
+            mark_dispatch(tail)
+            out += tail
             continue
         final = j == len(stmt.arms) - 1  # the last arm falls through to the end
         if not final and not (isinstance(last, IrInstr) and last.mnemonic in {"jmp", "ret"}):
-            out.append(IrInstr("jmp", (LabelOp(end),), arm.line, "jmp <fin du match>"))
+            out.append(IrInstr("jmp", (LabelOp(end),), arm.line, "jmp <fin du match>", dispatch_part=True))
     out.append(IrLabel(end))
     return out
 
@@ -706,6 +750,7 @@ def _lower_goto(fn: _Fn, stmt: s.Goto) -> list[IrNode]:
     out: list[IrNode] = list(
         exprs.lower_match_dispatch(fn, match, labels, after, f"{base}_table", what="goto", dispatch=bool(fn.loop_stack))
     )
+    mark_dispatch(out)
     out.append(IrLabel(after))
     return out
 
@@ -772,6 +817,228 @@ def _check_alignment(fn: _Fn, f: s.Function) -> None:
 PAGE = 4096
 
 
+LINE = 64
+# @expect(own_lines), @expect(publishes(data before flag)): no comparison, checked at compile time
+PROPERTIES = frozenset({"own_lines", "publishes", "in_register"})
+
+
+def _statements(node: object) -> Iterator[object]:
+    """Every statement and expression under `node` (dataclasses, tuples), node included."""
+    yield node
+    if isinstance(node, tuple):
+        for x in node:
+            yield from _statements(x)
+    elif dataclasses.is_dataclass(node) and not isinstance(node, (s.Expect, type)):
+        for f in dataclasses.fields(node):
+            yield from _statements(getattr(node, f.name))
+
+
+def _writes(node: object) -> Iterator[tuple[s.Index, int]]:
+    """The elements of memory a loop writes (`c[i] = ...`, `c[i] += ...`, atomic_add(c[i], ...)),
+    with the line of the statement."""
+    for st in _statements(node):
+        if not isinstance(st, s.Assign):
+            continue
+        if isinstance(st.target, s.Index):
+            yield st.target, st.line
+        if isinstance(st.value, s.Atomic) and st.value.args and isinstance(st.value.args[0], s.Index):
+            yield st.value.args[0], st.line
+
+
+def in_register_expects(f: s.Function) -> Iterator[s.Expect]:
+    """The @expect(in_register(...)) of f: before fn, or before one of its loops."""
+    yield from (e for e in f.expects if e.metric == "in_register")
+    for st in _statements(f.body):
+        yield from (e for e in getattr(st, "expects", ()) if isinstance(e, s.Expect) and e.metric == "in_register")
+
+
+@dataclass(frozen=True)
+class RegisterClaim:
+    """A variable that must stay in a register: named by @expect(in_register(...)) or @hot(...)."""
+
+    line: int
+    label: str  # "@expect(in_register(pc, op))" or "@hot(pc, op)": how the messages start
+    name: str
+
+
+def in_register_names(f: s.Function) -> tuple[list[RegisterClaim], list[tuple[int, str]]]:
+    """The variables to check, and the errors for names that are not scalar or vector
+    variables of f (an array, a global, an unknown name)."""
+    kinds = {p.name: p.kind for p in f.params} | {
+        st.name: st.kind for st in _statements(f.body) if isinstance(st, s.VarDecl)
+    }
+    groups = [(e.line, f"@expect({e})", e.word.split(",")) for e in in_register_expects(f)]
+    if f.hot:
+        groups.insert(0, (f.line, f"@hot({', '.join(f.hot)})", list(f.hot)))
+    claims: list[RegisterClaim] = []
+    errors: list[tuple[int, str]] = []
+    for line, label, names in groups:
+        for name in names:
+            kind = kinds.get(name)
+            if kind is None:
+                errors.append((line, f"{label} : '{name}' n'est ni un paramètre ni une variable de {f.name}"))
+            elif kind.startswith("["):
+                errors.append((line, f"{label} : '{name}' est un tableau : il vit en mémoire"))
+            else:
+                claims.append(RegisterClaim(line, label, name))
+    return claims, errors
+
+
+def check_hot_count(f: s.Function, limits: dict[str, tuple[int, str]]) -> list[tuple[int, str]]:
+    """@hot: refused when it names more variables of a class than the registers that can hold
+    them for the whole function. `limits`: class ("entières", "flottantes", "vecteurs") ->
+    (registers, which ones)."""
+    kinds = {p.name: p.kind for p in f.params} | {
+        st.name: st.kind for st in _statements(f.body) if isinstance(st, s.VarDecl)
+    }
+    count: dict[str, list[str]] = {}
+    for name in f.hot:
+        t = exprs.type_of(kinds.get(name, ""))
+        if t is None:
+            continue
+        cls = "vecteurs" if t.cls is RegClass.VEC and not t.scalar else (
+            "flottantes" if t.cls is RegClass.VEC else "entières")  # fmt: skip
+        count.setdefault(cls, []).append(name)
+    out: list[tuple[int, str]] = []
+    for cls, names in count.items():
+        regs, which = limits.get(cls, (0, ""))
+        if len(names) > regs:
+            out.append((f.line, f"@hot({', '.join(f.hot)}) : {len(names)} variables {cls} chaudes "
+                                f"({', '.join(names)}) pour {regs} registres ({which})"))  # fmt: skip
+    return out
+
+
+HOT_LIMITS_X86 = {
+    "entières": (len(exprs.POOL_GPR) + len(exprs.SAVED_GPR) - 1, "rsp exclu, un gardé pour les calculs"),
+    "flottantes": (15, "xmm0 à xmm15, un gardé pour les calculs"),
+    "vecteurs": (15, "ymm0 à ymm15, un gardé pour les calculs"),
+}
+
+
+def check_in_register(f: s.Function, alloc: exprs.Allocation) -> list[tuple[int, str]]:
+    """@expect(in_register(a, b)) on x86: each one in a register for the whole function."""
+    claims, out = in_register_names(f)
+    pinned = {p.name for p in f.params if p.pin is not None} | {
+        st.name for st in _statements(f.body) if isinstance(st, s.VarDecl) and (st.pin or reg_info(st.kind))
+    }
+    for c in claims:
+        if c.name in pinned or c.name in alloc.registers:
+            continue
+        if c.name in alloc.spills:
+            d = alloc.spills[c.name]
+            where = f"[rsp {'+' if d >= 0 else '-'} {abs(d)}]"
+            why = alloc.why.get(c.name, "")
+            out.append((c.line, f"{c.label} : '{c.name}' évincée en pile ({where})" + (f" : {why}" if why else "")))
+        elif c.name not in alloc.entry_moves:
+            out.append((c.line, f"{c.label} : '{c.name}' n'a pas de registre (type sans registre)"))
+    return out
+
+
+def check_own_lines(f: s.Function, globals_: frozenset[str] = frozenset()) -> list[tuple[int, str]]:
+    """@expect(own_lines) on a loop: with @data(threads = N), each core writes only lines of its
+    own, no false sharing, no line passed from core to core. Decided from @data alone (no
+    simulation): a written buffer has a stride, a multiple of 64, from a line boundary, and each
+    element written lies within one core's stride."""
+    out: list[tuple[int, str]] = []
+    data = dict(f.data)
+    threads = data.get("threads", 1)
+    params = {p.name: p for p in f.params}
+    for st in _statements(f.body):
+        expects = getattr(st, "expects", ())
+        e = next((e for e in expects if isinstance(e, s.Expect) and e.metric == "own_lines"), None)
+        if e is None:
+            continue
+        if threads < 2:
+            out.append((e.line, "@expect(own_lines) : n'a de sens qu'à plusieurs cœurs, @data(threads = N), N ≥ 2"))
+            continue
+        for cell, line in _writes(st):
+            name = cell.base
+            if name not in params:
+                if name in globals_:
+                    out.append((line, f"@expect(own_lines) : '{cell}' écrit le global '{name}', commun aux "
+                                      f"{threads} cœurs"))  # fmt: skip
+                continue  # a local array: on each core's stack
+            stride = data.get(f"{name}.stride", 0)
+            offset = data.get(f"{name}.offset", 0)
+            where = f"@expect(own_lines) : '{cell}'"
+            if not stride:
+                out.append((line, f"{where} : les {threads} cœurs écrivent le même {name} (pas de {name}.stride) "
+                                  "— une cellule commune, pas une ligne à soi"))  # fmt: skip
+            elif stride % LINE:
+                out.append((line, f"{where} : faux partage, {name}.stride = {stride} n'est pas un multiple de "
+                                  f"{LINE} : les cœurs t et t + 1 se partagent une ligne"))  # fmt: skip
+            elif offset % LINE:
+                out.append((line, f"{where} : {name}.offset = {offset} n'est pas un multiple de {LINE} : le "
+                                  "bloc de chaque cœur commence au milieu d'une ligne, que le cœur d'avant "
+                                  "touche"))  # fmt: skip
+            elif not isinstance(cell.index, s.Imm):
+                out.append((line, f"{where} : indice variable, sa portée n'est pas connue à la "
+                                  "compilation (false_sharing_per_iter et sharing_per_iter la mesurent en "
+                                  "simulation)"))  # fmt: skip
+            else:
+                t = exprs.type_of(params[name].kind)
+                pointee = t.pointee if t is not None and t.pointee else "u64"
+                size, start = exprs.ELEM_SIZE.get(pointee, 8), cell.index.value * exprs.ELEM_SIZE.get(pointee, 8)
+                if cell.field and (fld := exprs.STRUCTS.get(pointee, {}).get(cell.field)) is not None:
+                    start, size = start + fld[1], exprs.ELEM_SIZE.get(fld[0], 8)
+                if start < 0 or start + size > stride:
+                    out.append((line, f"{where} : octets {start} à {start + size - 1}, au-delà de {name}.stride "
+                                      f"= {stride} : dans le bloc du cœur suivant"))  # fmt: skip
+    return out
+
+
+def _stores(node: object) -> Iterator[tuple[str, str, int]]:
+    """The memory writes and barriers of a loop body, in program order: (pointer written, how,
+    line). how: "plain" (c[i] = v), "relaxed" / "acquire" / "release" / "seq_cst" (an atomic of
+    that order), "fence" (fence(), pointer "")."""
+    for st in _statements(node):
+        if not isinstance(st, s.Assign):
+            continue
+        if isinstance(st.value, s.Atomic):
+            a = st.value
+            if a.fn == "fence":
+                yield "", "fence", st.line
+            elif a.fn != "atomic_load" and a.args and isinstance(a.args[0], s.Index):
+                yield a.args[0].base, a.order, st.line
+        elif isinstance(st.target, s.Index):
+            yield st.target.base, "plain", st.line
+
+
+def check_publishes(f: s.Function, *, tso: bool) -> list[tuple[int, str]]:
+    """@expect(publishes(data before flag)) on a loop: a core that sees a store to flag also sees
+    the stores to data written before it. On x86 (TSO, `tso`) every store keeps its order: a
+    plain store to flag is enough (it still races, races_per_iter). On aarch64 stores do not
+    keep their order: flag needs a release store (atomic_store(flag[i], v, release): stlr), a
+    release atomic, or a fence() after the data."""
+    out: list[tuple[int, str]] = []
+    for st in _statements(f.body):
+        for e in getattr(st, "expects", ()):
+            if not isinstance(e, s.Expect) or e.metric != "publishes":
+                continue
+            data, flag = e.word.split(",")
+            events = list(_stores(st))
+            if not any(p == data for p, _, _ in events) or not any(p == flag for p, _, _ in events):
+                missing = data if not any(p == data for p, _, _ in events) else flag
+                out.append((e.line, f"@expect({e}) : la boucle n'écrit pas {missing}"))
+                continue
+            for k, (p, how, line) in enumerate(events):
+                if p != flag:
+                    continue
+                before = [(q, h) for q, h, _ in events[:k]]
+                if not any(q == data for q, _ in before):
+                    out.append((line, f"@expect({e}) : {flag} est écrit avant tout store à {data}"))
+                    continue
+                last = max(i for i, (q, _) in enumerate(before) if q == data)
+                fenced = any(h == "fence" for _, h in before[last + 1 :])
+                if how in ("release", "seq_cst") or fenced or tso:
+                    continue
+                kind = "un store simple" if how == "plain" else f"un atomique {how}"
+                out.append((line, f"@expect({e}) : {flag} écrit par {kind} ; sur aarch64 les stores ne gardent "
+                                  f"pas leur ordre, un autre cœur peut voir {flag} avant {data}. "
+                                  f"atomic_store({flag}[i], v, release) (stlr) ou fence() avant"))  # fmt: skip
+    return out
+
+
 def check_noalias(f: s.Function) -> list[tuple[int, str]]:
     """`noalias` on pointers only; `@data(b = a)` (b inside a's buffer, `b.offset` bytes on)
     must not give a noalias pointer a zone another parameter also reaches."""
@@ -782,7 +1049,9 @@ def check_noalias(f: s.Function) -> list[tuple[int, str]]:
         t = exprs.type_of(p.kind)
         if p.noalias and (t is None or (t.name != "ptr" and t.pointee is None)):
             out.append((p.line, f"noalias : '{p.name}' n'est pas un pointeur (ptr, ptr<T>)"))
-    length = max((v for k, v in data.items() if "." not in k and k not in ("page_kib", "threads")), default=1 << 16)
+    length = max(
+        (v for k, v in data.items() if "." not in k and k not in ("page_kib", "threads", "smt")), default=1 << 16
+    )
     for name, dist in f.contents:
         if dist.kind != "global" or dist.symbol not in params:
             continue
@@ -820,12 +1089,15 @@ def _check_expect(fn: _Fn, e: s.Expect, loop: s.Loop) -> None:
             fn.error(e.line, f"@expect({e}): carried(x) se compare à un nombre de cycles")
     elif e.metric == "carries":
         pass  # the names are checked by the simulator, once the loop's variables are known
+    elif not e.op:  # @expect(own_lines): checked from @data (check_own_lines)
+        if e.metric not in PROPERTIES:
+            fn.error(e.line, f"@expect({e}): attendu une comparaison, ou une propriété ({', '.join(PROPERTIES)})")
     elif e.at:
         pass  # @branch(mispredict_rate <= 0.02): checked by the parser
     elif e.arg:
         fn.error(e.line, f"@expect({e}): seule carried(x) prend une variable")
     elif e.metric not in METRICS:
-        known = ", ".join(sorted(METRICS | {"bottleneck", "frontend"}))
+        known = ", ".join(sorted(METRICS | {"bottleneck", "frontend"} | PROPERTIES))
         fn.error(e.line, f"métrique inconnue '{e.metric}' (connues: {known})")
     elif e.word:
         fn.error(e.line, f"@expect({e}): {e.metric} se compare à un nombre")
@@ -848,6 +1120,11 @@ def _lower_loop(fn: _Fn, loop: s.Loop) -> list[IrNode]:
         fn.threads[id(loop.body[-1])] = (loop, exits)
     body = _lower_block(fn, loop.body)
     fn.loop_stack.pop()
+    switch = not loop.threaded and bool(loop.body) and isinstance(loop.body[-1], s.Match)
+    if switch:  # a match loop: from an arm to the next, the statements before the match too
+        first = next((k for k, n in enumerate(body) if isinstance(n, IrInstr) and n.dispatch_part), 0)
+        mark_dispatch(body, 0, first)
+    tail_start = len(body)
     if exits.next_used:
         body.append(IrLabel(exits.next))
     body += _lower_block(fn, loop.latch)
@@ -863,6 +1140,8 @@ def _lower_loop(fn: _Fn, loop: s.Loop) -> list[IrNode]:
     _focus(fn, loop)
     needs_exit = isinstance(c, s.BoolOp)
     body += _cond_jumps(fn, c, label, when=True, text="début de boucle", skip=exits.end)
+    if switch:  # ... and the latch and the test
+        mark_dispatch(body, tail_start)
     out: list[IrNode] = [IrLoop(label, body, loop.expects, loop.line, loop.role, loop.elements)]
     if exits.end_used or needs_exit:
         out.append(IrLabel(exits.end))
@@ -1258,6 +1537,8 @@ def _x86(module: s.Module, diags: list[Diagnostic], avx512: bool) -> tuple[Progr
             else:  # implicit ret at the end of a function without result
                 end = max((st.line for st in f.body if hasattr(st, "line")), default=f.line)
                 body.append(IrInstr("ret", (), end, "ret", origin="fin de la fonction: ret implicite"))
+        for block in fn.cold_blocks:  # @cold: after the function's code, off the lines of the hot path
+            body += block
         if fn.trap_used:  # one trap per function, after its code: the jumps to it are never taken
             body.append(IrLabel(fn.label("overflow")))
             body.append(IrInstr("ud2", (), f.line, "ud2", origin="débordement : arrêt du programme (SIGILL)"))
@@ -1272,12 +1553,21 @@ def _x86(module: s.Module, diags: list[Diagnostic], avx512: bool) -> tuple[Progr
                 fn.error(f.line, f"@data(page_kib = {value}) : 4 (pages normales) ou 2048 (pages de 2 Mio)")
             if name == "threads" and not 1 <= value <= 16:
                 fn.error(f.line, f"@data(threads = {value}) : de 1 à 16 cœurs")
+        if (smt := dict(f.data).get("smt", 1)) != 1 and (smt != 2 or dict(f.data).get("threads", 1) != 2):
+            fn.error(f.line, f"@data(smt = {smt}) : smt = 2 avec threads = 2, les deux threads d'un même cœur "
+                             "(plusieurs cœurs à deux threads : pas encore)")  # fmt: skip
         for name, _ in (*f.data, *f.contents):
             base = name.removesuffix(".offset").removesuffix(".stride")
-            if name not in ("page_kib", "threads") and base not in params:
+            if name not in ("page_kib", "threads", "smt") and base not in params:
                 fn.error(f.line, f"@data: '{name}' n'est pas un paramètre de {f.name}")
         _check_alignment(fn, f)
         for line, msg in check_noalias(f):
+            fn.error(line, msg)
+        for line, msg in check_hot_count(f, HOT_LIMITS_X86) or check_in_register(f, fn.alloc):
+            fn.error(line, msg)
+        for line, msg in check_own_lines(f, frozenset(g.name for g in module.globals)):
+            fn.error(line, msg)
+        for line, msg in check_publishes(f, tso=True):
             fn.error(line, msg)
         for _name, dist in f.contents:
             if dist.kind not in DISTRIBUTIONS:
@@ -1297,6 +1587,9 @@ def _x86(module: s.Module, diags: list[Diagnostic], avx512: bool) -> tuple[Progr
         body = _with_stack_args(body, fn.alloc, f.line)
         body = _with_entry_moves(body, fn.alloc, fn, f.line, f.params)
         ir = IrFunction(f.name, body, f.line, dict(fn.names), params, dict(f.data), dict(f.contents), allocated)
+        ir.cold = [
+            (b[0].name, b[-1].name) for b in fn.cold_blocks if isinstance(b[0], IrLabel) and isinstance(b[-1], IrLabel)
+        ]
         ir.elems = {
             p.name: exprs.ELEM_SIZE.get(t.pointee, 8)
             for p in f.params

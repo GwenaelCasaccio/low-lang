@@ -252,8 +252,10 @@ def lookup(ua: Uarch, instr: IrInstr, shape: str) -> Cost | None:
     if instr.mnemonic == "imul" and len(ops) == 2 and isinstance(ops[1], ImmOp):
         instr = dataclasses.replace(instr, operands=(ops[0], *ops))  # `imul r, imm` encodes `imul r, r, imm`
     manual = ua.cost(instr.mnemonic, shape, _width(instr))
-    if manual is not None and manual.busy > 1:
-        return manual  # a unit that is not pipelined (the divider): uops.info gives no occupancy
+    if manual is not None and (manual.busy > 1 or manual.serial):
+        # a unit that is not pipelined (the divider), or an instruction that waits for the older
+        # ones and holds the next (pause, lock): uops.info gives neither
+        return manual
     v = match(ua, instr)
     if v is None and instr.mnemonic in GPR32_ONLY:  # vmovmskps rcx, ymm: encoded as the r32 form
         narrow = tuple(RegOp(_r32(o.info.canonical)) if isinstance(o, RegOp) and o.info.bits == 64 else o for o in ops)

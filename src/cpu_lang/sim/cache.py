@@ -82,11 +82,24 @@ class Coherence:
         self.modified: dict[int, int] = {}  # line -> core holding it Modified
         self.sharers: dict[int, set[int]] = {}  # line -> cores holding a copy
         self.touched: dict[tuple[int, int], int] = {}  # (line, core) -> bytes it accessed (mask)
+        self.plain: dict[tuple[int, int], int] = {}  # (line, core) -> bytes it wrote with a plain store
+        self.cores: set[int] = set()
 
-    def access(self, core: int, address: int, size: int, store: bool) -> tuple[bool, bool]:
+    def races(self, core: int, address: int, size: int, store: bool, atomic: bool) -> bool:
+        """A data race: bytes another core also accesses, at least one of the two a plain store
+        (not an atomic operation). Two atomics, or plain loads only, do not race."""
         line, off = divmod(address, LINE)
         mask = ((1 << min(size, LINE - off)) - 1) << off
+        theirs = self.touched if store and not atomic else self.plain
+        return any(theirs.get((line, r), 0) & mask for r in self.cores if r != core)
+
+    def access(self, core: int, address: int, size: int, store: bool, atomic: bool = False) -> tuple[bool, bool]:
+        line, off = divmod(address, LINE)
+        mask = ((1 << min(size, LINE - off)) - 1) << off
+        self.cores.add(core)
         self.touched[(line, core)] = self.touched.get((line, core), 0) | mask
+        if store and not atomic:
+            self.plain[(line, core)] = self.plain.get((line, core), 0) | mask
         owner = self.modified.get(line)
         others = self.sharers.get(line, set()) - {core}
         if store:
