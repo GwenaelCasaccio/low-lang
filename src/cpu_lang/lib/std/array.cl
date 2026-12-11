@@ -162,7 +162,8 @@ fn array_pop_u64(a: ptr<Array>) -> u64 {
 fn array_sum_u64(d: ptr<u64>, n: u64) -> u64 {
     var s: u64 = 0
     var i: u64 = 0
-    @expect(cycles_per_iter <= 1.5)
+    @expect(golden_cove: cycles_per_iter <= 1.5)
+    @expect(gracemont: cycles_per_iter <= 1.7)  // mesuré 1,37, simulé 1,62 (port choisi à l'allocation)
     while (i < n) {
         s += d[i]
         i += 1

@@ -449,7 +449,8 @@ def print_bench(console: Console, results: list[BenchResult]) -> None:
     console.print(t)
     console.print(
         Text(
-            f"Mesure: compteurs PMU utilisateur (perf_event_open) sur le CPU {results[0].cpu} (P-core), "
+            f"Mesure: compteurs PMU utilisateur (perf_event_open) sur le CPU {results[0].cpu} "
+            f"({'E-core' if results[0].report.uarch.pmu_device == 'cpu_atom' else 'P-core'}), "
             f"différence entre taille {lo} et {hi}, meilleur de plusieurs essais. "
             "Les cycles sont des cycles cœur, indépendants de la fréquence (turbo).",
             style="dim italic",

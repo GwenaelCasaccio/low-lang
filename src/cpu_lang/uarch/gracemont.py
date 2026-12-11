@@ -88,6 +88,7 @@ GRACEMONT = Uarch(
     macro_fusion=False,
     datapath_bits=128,
     pmu_device="cpu_atom",
+    ports_at_alloc=True,
     port_names=NAMES,
     port_classes={"alu": ALU, "branch": JUMP, "vector": VECTOR},
     sources=("uops.info (ADL-E)", "Intel, optimization manual (E-core)", "Chips and Cheese, Gracemont"),

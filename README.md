@@ -2707,6 +2707,37 @@ cpu-lang bench examples/regvm.cl -f run --uarch all   # un P-core et un E-core
   de port (le cœur le fixe à l'allocation, le modèle prend le moins chargé à l'exécution).
   Le temps n'en dépend pas ici.
 
+**Gracemont aux compteurs** (E-core, CPU 10 ; pas de compteur par port, mais le topdown
+`topdown_be_bound.*` et `uops_issued.any`). `bench -u gracemont` sur tous les exemples : les
+petites boucles mesuraient 2 cycles là où le modèle en donnait 1 à 1,6. Microbenchmarks :
+
+| boucle (E-core)                          | mesuré | modèle avant | après |
+|------------------------------------------|-------:|-------------:|------:|
+| 2 `add` ; `add rax, 1` ; `cmp` ; `jb`    |   1,06 |         1,00 |  1,00 |
+| 3 `add` ; `add rax, 1` ; `cmp` ; `jb`    | 1,67 à 2,0 |     1,25 |  1,66 |
+| 4 `add` ; …                              | 1,58 à 2,0 |     1,50 |  1,51 |
+| 6 `add` ; …                              |   2,06 |         2,00 |  2,00 |
+| 4 `add` ; `sub rsi, 1` ; `jnz`           |   1,36 |              |       |
+
+- **le port est choisi à l'allocation** : le temps perdu est compté dans
+  `topdown_be_bound.non_mem_scheduler` (l'ordonnanceur entier est plein), pas dans le
+  front-end ni dans l'allocation. Une uop liée à un port dès l'allocation y attend même quand
+  une autre ALU est libre ; une chaîne courte (`add rax, 1` → `cmp` → `jb`) en souffre plus que
+  `sub` → `jnz` à nombre d'uops égal. Le modèle de Gracemont fixe maintenant le port à
+  l'allocation (celui qui a le moins d'uops en attente, `ports_at_alloc`) ; Golden Cove garde
+  le choix à l'exécution (3 `add` : 1,08 mesuré, 1,00 simulé). Sur les exemples, l'écart moyen
+  passe de 38,8 % à 36,1 % : `sum_i…` −30 % → +1 %, `regvm` −15 % → −7 %, `consume` −20 % → −2 %,
+  mais `row_sum` −27 % → +18 % ; `find`, `apart`, `local` restent à −26 à −31 %.
+- **`dec` / `inc` après un autre écrivain des flags** coûte : `add rbx, r12 ; dec rdi ; jnz`
+  1,29 cycle, 1,06 avec `sub rdi, 1` (même nombre d'uops, `uops_issued.any` 3,06 dans les deux
+  cas). `dec` garde CF, qu'il doit prendre au dernier écrivain. Non modélisé : le compilateur
+  n'émet ni `inc` ni `dec`.
+- **lire `dh` après `shr rdx, 16`** ne coûte rien de plus sur Gracemont (une chaîne
+  `shr ; movzx edx, dh ; lea` : 3,06 cycles, comme avec `dl`), mais 2 cycles sur Golden Cove
+  (5,05 contre 3,05). Les deux sont déjà dans les latences d'uops.info. Ce qui ralentissait
+  luavm sur l'E-core avec le décodage `al`/`ah` (plus d'emplacements `fe_bound.decode`) ne se
+  reproduit pas isolément.
+
 **`run_switch` aux compteurs** (`vm.cl`, Golden Cove : 6,7 cycles par itération mesurés,
 4,7 simulés). Les compteurs lus autour des seuls appels (pas la calibration du harnais, qui
 est une chaîne de `add` : elle domine un `perf stat` du programme entier et fausse le topdown)

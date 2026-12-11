@@ -140,6 +140,7 @@ def simulate(
     eliminated: list[_UopState] = []
     retired: list[_InstState] = []
     usage = dict.fromkeys(range(ua.port_count), 0)
+    queued = dict.fromkeys(range(ua.port_count), 0)  # uops waiting, bound to one port
     busy_until: dict[int, int] = {}
     serial_until = 0  # a locked operation in progress: the next one waits
 
@@ -197,6 +198,8 @@ def simulate(
             if miss and len(fill_buffers) >= ua.fill_buffers:
                 continue  # every fill buffer is busy: the L1 miss waits
             port = min(choices, key=lambda p: (usage[p], p))
+            if len(u.ports) == 1:
+                queued[port] -= 1
             free.discard(port)
             usage[port] += u.uop.busy
             if u.uop.busy > 1:
@@ -251,6 +254,10 @@ def simulate(
                     ports, latency = ua.imm_fold_ports, 0  # its port only: the value comes at rename
                 if k == branch_at[idx] and fe.taken[pos] and ports & ua.taken_branch_ports:
                     ports = ports & ua.taken_branch_ports
+                if ua.ports_at_alloc and len(ports) > 1:  # bound now: the port with the shortest queue
+                    ports = frozenset({min(ports, key=lambda p: (queued[p], p))})
+                for p in ports if len(ports) == 1 else ():
+                    queued[p] += 1
                 serial = uop.serial if not uop.serial or serial_cost is None else serial_cost(it, idx, uop.serial)
                 state = _UopState(uop, inst, deps, latency, ports=ports,
                                   advances=advances if any(advances) else [], serial=serial)  # fmt: skip

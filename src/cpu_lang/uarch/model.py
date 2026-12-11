@@ -125,6 +125,8 @@ class Uarch:
     # add/sub/inc/dec reg, imm folded at rename (uops.info: no port): measured, about one per cycle
     # still executes (on these ports, 1 cycle), and none beyond `imm_fold_limit` (0: all folded)
     imm_fold_limit: int = 0
+    # the port of a uop is chosen at allocation (the least queued one), not when it executes
+    ports_at_alloc: bool = False
     imm_fold_ports: frozenset[int] = frozenset()
     decode_width: int = 4  # legacy decoders: instructions/cycle
     fetch_bytes: int = 16  # legacy decode: bytes fetched per cycle (aligned window)
