@@ -114,6 +114,11 @@ class Uarch:
     dsb_uops: int = 0  # uop cache capacity (0: no uop cache)
     btb_entries: int = 0  # branch target buffer
     dsb_width: int = 6  # uops/cycle delivered by the uop cache
+    # uop cache ways: a 64-byte code window holding more ways than this is served by the legacy
+    # decoders (0: not modeled). A way ends at a taken branch, at `dsb_way_uops` uops, at the window end
+    dsb_window_ways: int = 0
+    dsb_way_uops: int = 6
+    dsb_switch_penalty: int = 0  # cycles lost switching from the uop cache to the legacy decoders
     decode_width: int = 4  # legacy decoders: instructions/cycle
     fetch_bytes: int = 16  # legacy decode: bytes fetched per cycle (aligned window)
     idq_size: int = 64  # uop queue between the front-end and rename

@@ -15,7 +15,7 @@ from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass, field
 
-from cpu_lang.sim.frontend import Fetch, FrontEnd, Source, Span, branch_uop, units
+from cpu_lang.sim.frontend import Fetch, FrontEnd, Source, Span, Way, branch_uop, units
 from cpu_lang.sim.lower import LoweredInstr, Uop, UopKind
 from cpu_lang.uarch.model import Uarch
 
@@ -114,6 +114,7 @@ def simulate(
     fetch: Fetch | None = None,
     forwards: Forwards | None = None,
     serial_cost: SerialCost | None = None,
+    ways: dict[int, Way] | None = None,
 ) -> SimResult:
     """`paths`: body indices executed in each iteration (default: the whole body).
     `mispredicted`: (iteration, position in its path) of the branches the predictor got wrong.
@@ -125,7 +126,7 @@ def simulate(
     full = tuple(range(len(body)))
     stream = [(it, idx) for it in range(iterations) for idx in (paths[it] if paths else full)]
     mispredicted = mispredicted or set()
-    fe = FrontEnd(stream, units(body, spans), ua, source, mispredicted, fetch=fetch)
+    fe = FrontEnd(stream, units(body, spans), ua, source, mispredicted, fetch=fetch, ways=ways)
     branch_at = [branch_uop(li) for li in body]
     idq: deque[int] = deque()  # stream positions waiting for rename
     idq_uops = 0

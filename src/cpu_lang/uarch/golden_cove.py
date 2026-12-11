@@ -78,6 +78,13 @@ GOLDEN_COVE = Uarch(
     dsb_uops=4096,
     btb_entries=12 * 1024,
     dsb_width=8,
+    # measured (idq.dsb_uops, idq.mite_uops, dsb2mite_switches.penalty_cycles, i7-1260P): a 64-byte
+    # window of k blocks each ending in a taken jmp stays in the uop cache up to k = 5, not at 6
+    # (also 6 one-instruction blocks: ways, not uops; 3 blocks of 12 uops: 6 ways of 6); then
+    # about 7 cycles per switch to the decoders (vm.cl, run_switch: 1.8 cycles per iteration)
+    dsb_window_ways=5,
+    dsb_way_uops=6,
+    dsb_switch_penalty=7,
     decode_width=6,
     fetch_bytes=32,
     idq_size=144,

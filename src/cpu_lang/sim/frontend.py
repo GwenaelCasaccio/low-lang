@@ -12,8 +12,13 @@ Three sources:
          `decode_width` instructions ending in it; a taken branch ends the cycle;
          an instruction crossing the window end is decoded with the next window.
 
-Not modeled (hypotheses): uop cache line/way limits, LSD capacity rules beyond the uop count,
-length-changing-prefix stalls, complex-decoder restrictions, BTB misses.
+  A 64-byte window whose executed code needs more uop cache ways than the core allows (a way
+  ends at a taken branch, at `dsb_way_uops` uops, at the window end) is not in the uop cache:
+  the front-end switches to the decoders there (`dsb_switch_penalty` cycles) and stays on them
+  until a taken branch lands in a window that is (measured on Golden Cove: dsb_overflow).
+
+Not modeled (hypotheses): the exact uop cache replacement, LSD capacity rules beyond the uop
+count, length-changing-prefix stalls, complex-decoder restrictions, BTB misses.
 """
 
 from __future__ import annotations
@@ -62,6 +67,72 @@ def units(body: list[LoweredInstr], spans: list[Span] | None) -> list[Unit]:
     ]
 
 
+WINDOW = 64  # bytes: the code window the uop cache maps to a set
+
+
+type Way = tuple[int, int]  # (64-byte window, way number in it)
+
+
+def dsb_overflow(body: list[LoweredInstr], spans: list[Span] | None, weights: list[float], taken: list[float],
+                 ua: Uarch) -> dict[int, Way]:  # fmt: skip
+    """The uop cache ways of the body entries in 64-byte windows that need more of them than
+    `ua` allows (`dsb_window_ways`); the other entries are always in the uop cache.
+
+    Only the code executed fills ways (a `match` arm never taken takes none). A way ends at a
+    branch taken every time it runs, after `dsb_way_uops` uops, at a gap (code not executed, or
+    the target of a jump), and at the window end; an entry belongs to the window it starts in."""
+    if not ua.dsb_window_ways or not ua.dsb_uops or spans is None:
+        return {}
+    windows: dict[int, list[int]] = {}
+    for k, (start, _) in enumerate(spans):
+        if weights[k] > 0:
+            windows.setdefault(start // WINDOW, []).append(k)
+    out: dict[int, Way] = {}
+    for window, ks in windows.items():
+        ks.sort(key=lambda k: spans[k][0])
+        ways: dict[int, int] = {}
+        n = uops = 0
+        prev: int | None = None
+        for k in ks:
+            need = max(1, body[k].fused_uops)
+            # a way ends at a branch taken every time it runs (jmp; measured: a jcc always taken
+            # too); one taken only sometimes (vm.cl: jne 37 %, je 1 %) does not split it
+            contiguous = prev is not None and spans[prev][1] == spans[k][0] and taken[prev] < weights[prev] - 1e-9
+            if not contiguous or uops + need > ua.dsb_way_uops:
+                n += 1
+                uops = 0
+            uops += need
+            ways[k] = n
+            prev = k
+        if n > ua.dsb_window_ways:
+            out.update({k: (window, w) for k, w in ways.items()})
+    return out
+
+
+class WayCache:
+    """The ways of the overflowing windows held in the uop cache: `dsb_window_ways` per window,
+    a missing way replaces one at random (deterministic draws). Measured on Golden Cove: 6 blocks
+    ending in a jmp, run in turn, take 5.4 uops of 19 from the decoders, 8 blocks 11.7 of 25:
+    about what random replacement gives (1.4 and 3.6 misses per turn), not LRU (every access)."""
+
+    def __init__(self, ways: int) -> None:
+        self.ways = ways
+        self.held: dict[int, list[int]] = {}
+        self.draw = 0x9E3779B9
+
+    def access(self, way: Way) -> bool:
+        window, w = way
+        held = self.held.setdefault(window, [])
+        if w in held:
+            return True
+        if len(held) < self.ways:
+            held.append(w)
+        else:
+            self.draw = (self.draw * 1103515245 + 12345) & 0x7FFFFFFF
+            held[(self.draw >> 16) % self.ways] = w
+        return False
+
+
 def taken_flags(stream: list[tuple[int, int]], unit: list[Unit]) -> list[bool]:
     """A branch is taken when the next instruction executed is not the next one in the body."""
     out = [False] * len(stream)
@@ -91,10 +162,13 @@ class FrontEnd:
         stop_after: set[tuple[int, int]] | None = None,
         *,
         fetch: Fetch | None = None,
+        ways: dict[int, Way] | None = None,
     ) -> None:
         """`stop_after`: (iteration, position in that iteration's path) of mispredicted branches: the
         cycle ends after them (a branch may run several times per iteration: a loop in a callee).
-        `fetch`: the instruction cache; a missing code line stalls the delivery."""
+        `fetch`: the instruction cache; a missing code line stalls the delivery.
+        `ways`: the uop cache ways of the entries in overflowing windows (dsb_overflow): a way
+        missing from the uop cache comes from the decoders, even in DSB mode."""
         if source is Source.AUTO:
             source = Source.DSB if ua.dsb_uops else Source.MITE
         if source is Source.DSB and not ua.dsb_uops:
@@ -114,6 +188,13 @@ class FrontEnd:
         self.checked = -1  # last position whose code line was looked up
         self.stall_left = 0
         self.stall_cycles = 0
+        spans_known = all(u.span is not None for u in unit)
+        self.ways = (ways or {}) if self.source is Source.DSB and spans_known else {}
+        self.way_cache = WayCache(ua.dsb_window_ways)
+        self.current: Way | None = None  # the way of the last entry delivered
+        self.missed = False  # the next entry's way missed the uop cache (looked up already)
+        self.on_decoders = False  # DSB mode, switched to the decoders (a way not in the uop cache)
+        self.switches = 0
 
     @property
     def pending(self) -> bool:
@@ -127,6 +208,15 @@ class FrontEnd:
             return []
         if self.source is Source.LSD:
             return self._lsd(room)
+        if self.source is Source.DSB and self.on_decoders:
+            out = self._mite(room)
+            for p in out:  # what the decoders deliver fills the uop cache
+                self._look_up(self.stream[p][1])
+            last = out[-1] if out else None  # back to the uop cache after a taken branch into a way it holds
+            if last is not None and (self.taken[last] or self.stop[last]) and self.pos < len(self.stream):
+                self.on_decoders = not self._look_up(self.stream[self.pos][1])
+                self.missed = False
+            return out
         if self.source is Source.DSB:
             return self._dsb(room)
         return self._mite(room)
@@ -160,6 +250,13 @@ class FrontEnd:
         while self.pos < len(self.stream):
             if not self._fetched():
                 break
+            if self.missed or not self._look_up(self.stream[self.pos][1]):  # a way not in the uop cache
+                self.missed = bool(out)  # looked up: the switch happens at the next cycle
+                if not out:
+                    self.on_decoders = True
+                    self.switches += 1
+                    self.stall_left = self.ua.dsb_switch_penalty
+                break
             need = self.unit[self.stream[self.pos][1]].uops
             if uops + need > min(self.ua.dsb_width, room) and out:
                 break
@@ -176,6 +273,16 @@ class FrontEnd:
                 if taken >= self.ua.taken_per_cycle:
                     break
         return out
+
+    def _look_up(self, idx: int) -> bool:
+        """Entering a new way of an overflowing window: is it in the uop cache (it is put there
+        if not)? An entry of the way already delivered, or of a window that fits: yes."""
+        way = self.ways.get(idx)
+        if way is None or way == self.current:
+            self.current = way
+            return True
+        self.current = way
+        return self.way_cache.access(way)
 
     def _clusters(self, room: int) -> list[int]:
         """Clustered decoders (Gracemont). The code is cut into blocks at taken branches; the
@@ -261,12 +368,13 @@ def delivery_cycles(  # noqa: PLR0917
     paths: list[tuple[int, ...]] | None,
     iterations: int = 64,
     fetch: Fetch | None = None,
+    ways: dict[int, Way] | None = None,
 ) -> float:
     """Front-end alone, never stalled by the back-end: cycles per iteration."""
     full = tuple(range(len(body)))
     n = min(iterations, len(paths)) if paths else iterations
     stream = [(it, idx) for it in range(n) for idx in (paths[it] if paths else full)]
-    fe = FrontEnd(stream, units(body, spans), ua, source, fetch=fetch)
+    fe = FrontEnd(stream, units(body, spans), ua, source, fetch=fetch, ways=ways)
     cycles = 0
     while fe.pending:
         fe.deliver(ua.idq_size)

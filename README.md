@@ -2494,8 +2494,34 @@ fonctions qu'elle appelle) : lignes de 64 octets, uops, sites de saut. Il la com
 
 Une boucle de 4200 instructions AVX de 9 octets (37 Ko) déborde des deux : 63 défauts L1i par
 itération, décodeurs legacy. Hypothèses : le L1i ne partage pas le L2/L3 avec les données
-dans le modèle, l'uop cache est une capacité globale (sa géométrie n'est pas publiée), pas
-d'iTLB.
+dans le modèle, pas d'iTLB.
+
+**Les voies de l'uop cache** (Golden Cove ; Intel ne publie pas la géométrie, elle est
+mesurée sur l'i7-1260P avec `idq.dsb_uops`, `idq.mite_uops`, `lsd.uops`,
+`dsb2mite_switches.penalty_cycles`). Le code est rangé par fenêtres de 64 octets, chacune
+en **voies** ; une voie finit à un saut pris à chaque passage (`jmp`, ou un `jcc` toujours
+pris), à 6 uops, ou à la fin de la fenêtre. Seul le code exécuté prend des voies (un bras de
+`match` jamais choisi n'en prend pas).
+
+| fenêtre de 64 o, blocs finis par un `jmp` | uops du décodeur | cycles / tour |
+|---|---|---|
+| 5 blocs de 2 `add` | 0,3 sur 16 | 4,9 |
+| 6 blocs de 2 `add` | 5,4 sur 19 | 12,5 |
+| 6 blocs d'un seul `add` | 4,1 sur 13 | 12,9 |
+| 6 blocs de 4 `add` (84 o : 4 + 2 par fenêtre) | 0,1 sur 31 | 5,6 |
+| 6 blocs finis par un `jne` toujours pris | 4,3 sur 19 | 12,9 |
+| 10 blocs finis par un `je` jamais pris | 0 sur 31 | 5,2 |
+| 3 blocs de 11 `nop` (12 uops : 2 voies chacun) | 17,4 sur 37 | 7,6 |
+
+Au-delà de **5 voies** par fenêtre, une partie du code vient des décodeurs, avec ~7 cycles à
+chaque bascule ; on y reste jusqu'au prochain saut pris. Ce n'est pas toute la fenêtre : 6
+blocs en boucle donnent 1,7 bloc décodé par tour, 8 blocs 3,7 (LRU les manquerait tous). Le
+modèle garde 5 voies par fenêtre qui déborde, remplacées au hasard (tirages déterministes),
+et bascule vers les décodeurs à chaque voie absente. Sur `run_switch` (`vm.cl`) : 0,24
+bascule et 1,5 uop décodée par itération simulées, 0,25 et 1,2 mesurées ; 6,62 cycles
+simulés pour 6,83 mesurés (4,73 avant, −30 %). Les autres exemples ne changent pas : les
+gestionnaires de `luavm` sont plus longs qu'une fenêtre n'a de voies. Le rapport le dit à la
+ligne `code` (« fenêtre(s) de 64 o en partie hors de l'uop cache »).
 
 **Contrats sur le code.** Que le code tienne dans le L1i ou l'uop cache se vérifie comme le
 reste, par `@expect` sur la boucle (son corps et les fonctions qu'elle appelle) :
@@ -2517,12 +2543,12 @@ dont les uops tiennent dans l'IDQ (144) est rejouée depuis cette file : jusqu'�
 cycle, à travers le saut arrière, sans uop cache, sans décodeurs, sans lecture du L1i. Le saut
 arrière s'exécute toujours sur p6 : une itération par cycle au plus. Douze `add r, imm32`
 (7 octets, 4 par fenêtre de 32 o) coûtent 4,0 c/itér. par les décodeurs et 2,6 rejoués par le
-LSD (13 uops ALU sur 5 ports). Gracemont n'a pas de LSD dans le modèle. Les règles exactes
-(nombre de lignes de l'uop cache, sauts internes) ne sont pas publiées : seule la capacité en
-uops est modélisée.
+LSD (13 uops ALU sur 5 ports). Gracemont n'a pas de LSD dans le modèle. Les mesures
+ci-dessus montrent que le LSD rejoue aussi des boucles à sauts internes (5 blocs finis par
+un `jmp` : `lsd.uops` 12 sur 16), ce que le modèle ne fait pas.
 
-Non modélisés : les limites par ligne de l'uop cache, les pénalités de préfixes changeant la
-longueur, les restrictions du décodeur complexe.
+Non modélisés : le LSD au-delà des boucles sans saut interne, les pénalités de préfixes
+changeant la longueur, les restrictions du décodeur complexe.
 
 Hypothèses actuelles : pas d'aliasing store→load, sauf sur les emplacements fixes de la pile
 (`[rsp ± k]` : spill), reliés comme des registres, et entre les adresses que `@data` rend
@@ -2657,7 +2683,8 @@ disent où passe le temps, par itération :
   que le code « tient dans l'uop cache ». `frontend_retired.dsb_miss` les place toutes dans
   une fenêtre de 64 octets, 0x1f00-0x1f3f : cinq bras du `match`, chacun fini par son `jmp`,
   plus deux sauts conditionnels. La fenêtre voisine, presque aussi chargée, tient dans le
-  cache. La règle (nombre de voies par fenêtre, sauts par voie) reste à établir ;
+  cache : ses bras ne servent pas au programme de Collatz. D'où le modèle des voies de l'uop
+  cache (plus haut), qui ramène l'écart de −30 % à −3 % ;
 - **2,0 cycles d'attente de chargements** (`exe_activity.bound_on_loads`) : la chaîne pc →
   opcode → entrée de la table → `jmp` ;
 - 3,1 sauts pris par itération, 11 uops, aucun port saturé.
@@ -2761,14 +2788,15 @@ src/cpu_lang/
 - [x] Exécuter `calibrate` sur le CPU réel et reporter les valeurs (`--method tsc`, sans droits)
 - [x] Front-end : uop cache, décodeurs legacy, sauts pris, tailles d'encodage et alignement
 - [x] LSD (capacité en uops ; boucles sans branchement interne ni appel)
-- [ ] Front-end, suite : limites par ligne de l'uop cache, mesures (LSD.UOPS, IDQ.*, DSB2MITE)
+- [x] Front-end, suite : voies de l'uop cache par fenêtre de 64 o, mesurées (LSD.UOPS, IDQ.*, DSB2MITE)
+- [ ] LSD : boucles à sauts internes (mesuré : rejouées), remplacement exact des voies
 - [x] Modèle Gracemont (E-cores) : grappes de décodeurs, 128 bits, ports déduits du débit
 - [x] Gracemont : macro-fusion (absente, confirmée) et pénalité de mauvaise prédiction (10) mesurées sur E-core
 - [ ] Prédicteur : apprentissage d'un appel à l'autre (Golden Cove retient 4096 branchements aléatoires rejoués)
 - [x] Comparaisons signées, labels et sauts libres, appels (pile, stack engine, RSB)
 - [x] Fonctions appelées contenant des boucles, récursion
 - [x] Cache d'instructions : L1i, capacité de l'uop cache (choix automatique), BTB, premier passage
-- [ ] iTLB, géométrie de l'uop cache, L1i partageant le L2 avec les données
+- [ ] iTLB, L1i partageant le L2 avec les données
 - [x] Vue interactive (Textual) : `cpu-lang tui`
 - [x] Couche haut niveau 1 : types, allocation visible, expressions
 - [x] Couche haut niveau 2 : `comptime for` (déroulage généré)

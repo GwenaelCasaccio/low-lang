@@ -12,7 +12,7 @@ from cpu_lang.registers import FLAGS, RegClass, any_reg_info
 from cpu_lang.sim import frontend, icache, memory, predictor
 from cpu_lang.sim.code import Code, CodeError, loop_code
 from cpu_lang.sim.dispatch import dispatch_paths
-from cpu_lang.sim.frontend import Source
+from cpu_lang.sim.frontend import Source, Way
 from cpu_lang.sim.interp import Execution, InterpError, execute
 from cpu_lang.sim.layout import Layout, LayoutError, code_layout
 from cpu_lang.sim.lower import PLAIN_STORES, LoweredInstr, Uop, UopKind, lower_body
@@ -289,6 +289,7 @@ class LoopReport:
     code: Code | None = None  # the loop and the functions it calls
     allocation: dict[str, str] = field(default_factory=dict)  # variable -> register chosen by the allocator
     footprint: icache.CodeFootprint | None = None
+    decoded_windows: int = 0  # 64-byte windows needing more uop cache ways than the core has
     cold: icache.ColdPass | None = None  # first execution: code lines missed and front-end stall, once
     l1i_misses_per_iter: float = 0.0
     other_cores: list[Expect] = field(default_factory=list)  # contracts of another microarchitecture
@@ -742,8 +743,10 @@ def analyze_loop(
     elif source is Source.AUTO:
         source = Source.MITE if foot is not None and not foot.fits_dsb else Source.DSB
     taken = frontend.taken_per_iter(body, paths)
+    # windows needing more uop cache ways than the core has: from the decoders
+    ways = frontend.dsb_overflow(body, spans, weights, taken, ua) if source is Source.DSB else {}
     delivery = frontend.delivery_cycles(
-        body, ua, source, spans, paths, iterations, fetch_factory() if fetch_factory else None
+        body, ua, source, spans, paths, iterations, fetch_factory() if fetch_factory else None, ways
     )
 
     pb, pset = port_bound(body, weights, taken, ua.taken_branch_ports)
@@ -756,7 +759,7 @@ def analyze_loop(
     fused = sum(max(1, li.fused_uops) * weights[i] for i, li in enumerate(body))
     bounds = [
         Bound("ports", pb, f"{unfused:g} uops sur {_ports_label(ua, pset)}" if pset else "aucun uop"),
-        Bound("front-end", fb, _frontend_label(ua, source, fused, rename, delivery, sum(taken))),
+        Bound("front-end", fb, _frontend_label(ua, source, fused, rename, delivery, sum(taken), ways)),
         Bound("dépendances", db, "chaîne portée par la boucle" if chain else "aucune chaîne portée"),
     ]
     locked = [(li, weights[i]) for i, li in enumerate(body) if any(u.serial for u in li.uops)]
@@ -801,6 +804,7 @@ def analyze_loop(
             fetch=fetch,
             forwards=fw,
             serial_cost=_serial_cost(body, instrs, ua, prof, held) if prof is not None and prof.contended else None,
+            ways=ways,
         ), fetch
 
     sim, fetch = run_pipeline()
@@ -815,6 +819,7 @@ def analyze_loop(
         source=source, delivery=delivery, taken=taken, code=code, footprint=foot, cold=cold,
         allocation=dict(fn.allocated),
         l1i_misses_per_iter=fetch.misses / iterations if fetch is not None else 0.0,
+        decoded_windows=len({window for window, _ in ways.values()}),
     )  # fmt: skip
 
     metrics = {
@@ -1038,7 +1043,7 @@ def analyze_loop(
 
 
 def _frontend_label(  # noqa: PLR0917
-    ua: Uarch, source: Source, fused: float, rename: float, delivery: float, taken: float
+    ua: Uarch, source: Source, fused: float, rename: float, delivery: float, taken: float, ways: dict[int, Way]
 ) -> str:
     if delivery <= rename + _EPS:
         return f"{fused:g} uops fusionnés / {ua.issue_width} par cycle"
@@ -1051,6 +1056,12 @@ def _frontend_label(  # noqa: PLR0917
         )
     if source is Source.MITE:
         return f"décodage legacy: fenêtres de {ua.fetch_bytes} o, {ua.decode_width} instr./cycle"
+    if ways:
+        windows = len({w for w, _ in ways.values()})
+        return (
+            f"{taken:.2g} saut(s) pris/itér. ; {windows} fenêtre(s) de 64 o en partie hors de l'uop cache : "
+            f"décodeurs, ~{ua.dsb_switch_penalty} cycles par bascule"
+        )
     return f"{taken:.2g} saut(s) pris/itér., {ua.taken_per_cycle} par cycle au plus (uop cache)"
 
 

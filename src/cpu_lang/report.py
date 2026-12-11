@@ -115,6 +115,13 @@ def _code_text(r: LoopReport) -> Text:
         fit(f.fits_l1i, f"du L1i ({_bytes(ua.l1i.size)})" if not f.fits_l1i else f"dans le L1i ({_bytes(ua.l1i.size)})")
     if ua.dsb_uops:
         fit(f.fits_dsb, f"{'dans' if f.fits_dsb else 'de'} l'uop cache ({f.uops}/{ua.dsb_uops} uops)")
+    if r.decoded_windows:
+        out.append(
+            f" · {r.decoded_windows} fenêtre(s) de 64 o en partie hors de l'uop cache (plus de {ua.dsb_window_ways} "
+            f"voies : une voie finit à un saut toujours pris, à {ua.dsb_way_uops} uops) : décodeurs, "
+            f"~{ua.dsb_switch_penalty} cycles par bascule",
+            style="bold red",
+        )
     if ua.btb_entries:
         fit(f.fits_btb, f"{'dans le' if f.fits_btb else 'du'} BTB ({f.branch_sites}/{ua.btb_entries} sauts)")
     if r.l1i_misses_per_iter:
