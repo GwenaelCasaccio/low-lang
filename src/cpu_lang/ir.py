@@ -111,6 +111,7 @@ class JumpTable:
     label: str
     targets: tuple[str, ...]
     index: str  # canonical register holding the entry number
+    absolute: bool = False  # `labels H = [...] else d`: 64-bit addresses (.data.rel.ro), shared
 
     def target(self, k: int) -> str:
         return self.targets[k]

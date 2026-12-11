@@ -31,6 +31,9 @@ from cpu_lang.syntax import BranchProfile, Distribution
 MASK = (1 << 64) - 1
 BUFFER_BASE = 0x1000_0000
 GLOBALS_BASE = 0x40_0000  # globals: near the code, like a non-PIE executable's data
+# jump tables: before the globals, not 4 KiB apart from them (no false aliasing with a global's start)
+TABLES_BASE = 0x30_0840
+TABLE_STRIDE = 0x1040
 FUNCTIONS_BASE = 0x40_1000_0000  # &f: the address of a function (64 bytes apart, never a data address)
 FUNCTION_STRIDE = 64
 BUFFER_STRIDE = 0x1_0000_0000  # 4 GiB apart: buffers never overlap or alias in the caches by accident
@@ -173,6 +176,7 @@ class _Machine:
         self.functions: dict[int, str] = {}  # address -> function (&f, then call rax)
         self.regs["rsp"] = STACK_TOP
         self.symbols = {b.name: b.base for b in buffers if b.table is not None}  # globals
+        self.tables: list[str] = []  # jump tables (.rodata, .data.rel.ro), in the order first read
         self.vec = VectorUnit(self)  # float and vector values
 
     # --- values -----------------------------------------------------------
@@ -195,6 +199,9 @@ class _Machine:
     def address(self, mem: MemOp) -> int:
         addr = mem.disp
         if mem.symbol is not None:
+            if mem.symbol not in self.symbols and mem.symbol.startswith(".L"):  # a jump table: its own place
+                self.symbols[mem.symbol] = TABLES_BASE + TABLE_STRIDE * len(self.tables)
+                self.tables.append(mem.symbol)
             return (self.symbols.get(mem.symbol, GLOBALS_BASE) + addr) & MASK
         for name, scale in ((mem.base, 1), (mem.index, mem.scale)):
             if name is not None:

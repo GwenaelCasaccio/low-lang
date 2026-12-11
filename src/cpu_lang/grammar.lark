@@ -107,6 +107,7 @@ block: "{" _NL stmt* "}"
      | match_stmt
      | goto_stmt
      | "labels" NAME "=" "[" NAME ("," NAME)* "]" _NL -> labels_decl  // labels H = [a, b]: goto (op) H
+     | "labels" NAME "=" "[" NAME ("," NAME)* "]" "else" NAME _NL -> labels_else  // one shared table, its base in H
      | call_stmt
      | return_stmt
      | while_stmt

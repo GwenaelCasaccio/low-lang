@@ -399,6 +399,16 @@ fn dot(a: ptr, b: ptr, n: u64) {        // a → rdi, b → rsi, n → rdx (ABI 
   et de 6,60 à 4,92 sur Gracemont. Il reste `mov` + `shr` pour B (`ins >> 24`) et la table
   relative.
 
+  La table d'adresses (`labels H = [...] else h_bad`, plus haut) ramène le dispatch à 2
+  instructions sur x86 (`movzx`, `jmp [H + op*8]`) et à 3 sur aarch64, sans rien gagner de
+  mesurable : `loop` et `fib` restent au même temps, et `sieve` perd 6 % sur l'E-core
+  (0,61 s → 0,65 s), parce que `H` prend le registre de `TABS`. Le dispatch n'est plus le
+  goulot : 3 instructions de moins par bytecode ne se voient pas. Donner à `H` une place
+  dans `@hot` à la place d'une autre variable ne rattrape pas la perte, et le
+  `jmp [mémoire]` n'y est pour rien : `mov r11, [H + op*8] ; jmp r11` fait les mêmes temps
+  sur les deux cœurs. Il n'explique donc pas non plus le `sieve` de LuaJIT sur l'E-core.
+  `examples/luavm.cl` garde la table relative.
+
   La VM a trouvé trois défauts, corrigés :
   - **l'allocateur, sans plages de vie** (une fonction à étiquettes ou `goto`), traitait un
     appel `@cold` comme un appel du chemin de chaque tour. Désormais, quand tous les appels
@@ -411,6 +421,13 @@ fn dot(a: ptr, b: ptr, n: u64) {        // a → rdi, b → rsi, n → rdx (ABI 
     case écrite par `mov` puis lue par `vmovsd` donnait une conversion numérique au lieu des
     mêmes bits, et `fib` s'arrêtait après 19 bytecodes. Les deux vues sont maintenant
     cohérentes, et une table de `u64` lue par un `ptr<f64>` donne ses bits.
+
+  L'essai de la table d'adresses en a trouvé un quatrième, dans la génération de code x86 :
+  `n < TABS[x].len` avec `n` en pile rangeait l'index `x*3` dans `r9`, le relâchait avant
+  le `cmp`, puis rechargeait `n` dans ce même `r9` : le `cmp` lisait la mauvaise case, sans
+  aucune erreur. L'index reste maintenant réservé jusqu'au `cmp`. Quand aucun autre registre
+  n'est libre, l'élément est chargé dans son propre registre d'index, puis comparé à `n` en
+  mémoire (`cmp qword [rsp + k], r11`). `tests/test_cond_spill.py` reproduit le cas.
 - **Valeur écrasée par un appel** : erreur si un registre écrit par la fonction appelée
   contient une valeur définie avant le `call` et relue après (analyse de vivacité et
   définitions atteignantes, boucles comprises). Lire `rax` après un appel sans l'avoir écrit
@@ -1567,6 +1584,14 @@ fn run_threaded(ops: ptr<u8>, args: ptr<u32>) -> u64 {
   `goto (ops[pc]) HANDLERS` à la fin de chaque gestionnaire. Plus de test de boucle par
   opcode : seul `h_halt` revient au `while`. Dans une boucle, le simulateur compte une
   itération par saut de `goto` (un gestionnaire), puisque l'arc de retour n'est plus emprunté.
+- **`labels H = [...] else h_bad`** : une seule table pour tous les `goto (v) H`, des adresses
+  de 64 bits (`.data.rel.ro`, relogées au chargement), dont l'adresse est dans une variable
+  `H`, posée une fois à la déclaration (`lea` ; `adrp` + `add` sur aarch64). Le saut devient
+  `jmp qword ptr [H + v*8]` sur x86, `ldr x16, [H, v, lsl #3] ; br x16` sur aarch64, la forme
+  de LuaJIT. Comme la table est partagée, un index au-delà va à `h_bad`, et non plus après le
+  `goto`. La table a autant d'entrées que la plus large valeur masquée (`goto (ins & 255) H` :
+  256), les absentes vers `h_bad`. `H` est une variable comme une autre : `@hot(H)`,
+  `@expect(in_register(H))`. Sans `else`, chaque `goto` garde sa table relative.
 - les programmes sont des constantes, avec les noms de l'enum :
   `const COLLATZ: [u8; 9] = [Op.SetR, Op.Load, Op.Even, …]` (une constante entière du fichier
   peut figurer dans une liste de valeurs).
@@ -2708,8 +2733,9 @@ src/cpu_lang/
 - [x] `@expect(dispatch_instrs <= N)` : le chemin d'un gestionnaire au suivant, lu dans le code
 - [x] Dispatch : supprimer la borne quand l'opcode tient dans la table (`goto (ins & 255)` :
   256 entrées, ni `cmp` ni `ja`)
-- [ ] Dispatch : garder l'adresse de la table dans un registre (aarch64 : `adrp` + `add` à
-  chaque saut), une table absolue (`jmp [base + op*8]`)
+- [x] Dispatch : une table d'adresses partagée, sa base dans une variable
+  (`labels H = [...] else d` : `jmp [H + op*8]`). Mesuré sur luavm : rien de gagné, le
+  registre de `H` coûte plus que les 3 instructions qu'il économise
 - [x] Un sous-ensemble de Lua (`examples/lua/`), sa VM threadée (`examples/luavm.cl`) et le
   script de comparaison (`examples/lua/bench.py`)
 - [x] La comparaison avec `luajit -joff` : `fib` 0,72×, `loop` 1,17×, `sieve` 1,00× (P-core)

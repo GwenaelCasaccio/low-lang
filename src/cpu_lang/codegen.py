@@ -210,8 +210,12 @@ def jump_tables(f: IrFunction) -> list[str]:
     does (no relocation: valid in a position-independent executable)."""
     out: list[str] = []
     for t in f.tables:
-        out += ["    .section .rodata", "    .p2align 2", f"{t.label}:"]
-        out += [f"    .long {target} - {t.label}" for target in t.targets]
+        if t.absolute:  # addresses: relocated at load time in a position-independent executable
+            out += ["    .section .data.rel.ro", "    .p2align 3", f"{t.label}:"]
+            out += [f"    .quad {target}" for target in t.targets]
+        else:
+            out += ["    .section .rodata", "    .p2align 2", f"{t.label}:"]
+            out += [f"    .long {target} - {t.label}" for target in t.targets]
         out.append("    .text")
     return out
 

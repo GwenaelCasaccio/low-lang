@@ -1272,11 +1272,15 @@ class _Fn:
                     self.release(_Val(src.reg, True))
             case s.Label(name):
                 self.place(f".L{self.f.name}_{name}")
-            case s.Goto(value, labels):  # goto *table[v]: an index outside the table goes on
+            case s.Goto(value, labels, base=base, default=default):  # goto *table[v]: outside, goes on
                 after = self.label("goto")
                 jumps = {k: f".L{self.f.name}_{name}" for k, name in enumerate(labels)}
                 start = len(self.out)
-                self.dispatch(value, jumps, after, f"goto ({value})", handler=bool(self.loops))
+                if base is not None and default is not None:  # the shared table, its address in `base`
+                    self.dispatch(value, jumps, f".L{self.f.name}_{default}", f"goto ({value})",
+                                  handler=bool(self.loops), base=base)  # fmt: skip
+                else:
+                    self.dispatch(value, jumps, after, f"goto ({value})", handler=bool(self.loops))
                 mark_dispatch(self.out, start)
                 self.place(after)
             case s.Match(value, arms):
@@ -1424,7 +1428,7 @@ class _Fn:
         self.dispatch(match.value, cases, default, f"match ({match.value}) ; copie après le bras {arm}", table=shared)
 
     def dispatch(self, value: s.Expr, cases: dict[int, str], default: str, origin: str, *,
-                 handler: bool = False, table: JumpTable | None = None) -> None:  # fmt: skip
+                 handler: bool = False, table: JumpTable | None = None, base: str | None = None) -> None:  # fmt: skip
         """To cases[v], else to default. Dense values (at least MIN_TABLE, the span at most
         twice their number): a table of 32-bit offsets and one indirect jump (br), as gcc
         builds it; otherwise cmp / b.eq for each value. `handler`: a goto in a loop, each
@@ -1434,7 +1438,7 @@ class _Fn:
         v = self.value(value, t)
         lo, hi = (min(cases), max(cases)) if cases else (0, -1)
         span = hi - lo + 1
-        if len(cases) < exprs.MIN_TABLE or span > 2 * len(cases):
+        if base is None and (len(cases) < exprs.MIN_TABLE or span > 2 * len(cases)):
             for k, label in sorted(cases.items()):
                 if 0 <= k < 4096:
                     self.emit("cmp", RegOp(v.reg), ImmOp(k))
@@ -1447,10 +1451,11 @@ class _Fn:
             self.emit("b", LabelOp(default))
             return
         entries = exprs.masked_entries(value)
-        bounded = entries is not None and lo >= 0 and hi < entries
+        bounded = entries is not None and lo >= 0 and (hi < entries or (lo == 0 and entries <= span))
         if bounded:  # x & (2^n - 1): every value has its entry, no bound to check
             assert entries is not None
-            lo, span = 0, entries
+            if hi < entries:
+                lo, span = 0, entries
         idx = v
         if lo != 0:
             self.release(v)
@@ -1469,6 +1474,19 @@ class _Fn:
             self.constant(span - 1, SCRATCH)
             self.emit("cmp", RegOp(idx.reg), RegOp(SCRATCH))
             self.emit("b.hi", LabelOp(default))
+        if base is not None:  # ldr x16, [H, idx, lsl #3] ; br x16: the address, read from the table
+            label = s.table_symbol(self.f.name, base)
+            targets = tuple(cases.get(lo + k, default) for k in range(span))
+            table = JumpTable(label, targets, idx.reg, absolute=True)
+            if all(t.label != label for t in self.tables):
+                self.tables.append(table)
+            held = self.value(s.Name(base), U64)
+            self.emit("ldr", RegOp(SCRATCH), MemOp(held.reg, idx.reg, scale=8))
+            self.release(held)
+            self.out.append(IrInstr("br", (RegOp(SCRATCH),), self.line, f"br {SCRATCH}", origin=origin,
+                                    table=table, dispatch=handler))  # fmt: skip
+            self.release(idx)
+            return
         if table is None:
             targets = tuple(cases.get(lo + k, default) for k in range(span))
             table = JumpTable(self.label("table"), targets, idx.reg)
@@ -1866,8 +1884,12 @@ def generate(
         out.append(f"    .size {f.name}, .-{f.name}")
     for f in program.functions:  # jump tables: offsets from the table, 32 bits each
         for jt in f.tables:
-            out += ["", "    .section .rodata", "    .p2align 2", f"{jt.label}:"]
-            out += [f"    .word {target} - {jt.label}" for target in jt.targets]
+            if jt.absolute:  # addresses: relocated at load time in a position-independent executable
+                out += ["", "    .section .data.rel.ro", "    .p2align 3", f"{jt.label}:"]
+                out += [f"    .xword {target}" for target in jt.targets]
+            else:
+                out += ["", "    .section .rodata", "    .p2align 2", f"{jt.label}:"]
+                out += [f"    .word {target} - {jt.label}" for target in jt.targets]
     firsts = {line.split()[0] for line in out if line.strip()}
     if "ldapr" in firsts:
         out.insert(2, "    .arch_extension rcpc  // ldapr: ARMv8.3 acquire load (the N2 has it)")

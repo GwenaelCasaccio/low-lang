@@ -252,6 +252,17 @@ class _Fn:
             for o in (c.lhs, c.rhs)
         )
 
+    def _own_index(self, m: s.Mem) -> str | None:
+        """A 64-bit register of `m`'s address that is a temporary in use (`T[x].len`: x*3 aside),
+        when `m` is a qword: it may receive the value read at that address."""
+        if (m.size or "qword") != "qword":
+            return None
+        for term in m.terms:
+            info = reg_info(term.name) if term.name is not None else None
+            if info is not None and info.canonical in self.live_temps:
+                return info.canonical
+        return None
+
     def compare(self, c: s.Cond) -> list[s.Instr]:
         """cmp of a condition; a variable kept in memory is read in place (one side at most)."""
         assert not isinstance(c.lhs, s.Index) and not isinstance(c.rhs, s.Index)  # see exprs.lower_cond_sides
@@ -262,6 +273,11 @@ class _Fn:
         if not floats:
             if isinstance(lhs, s.Mem) and isinstance(rhs, s.Mem):  # x86 compares one memory operand
                 tmp = self.temp(RegClass.GPR, 64)
+                if tmp is None and (own := self._own_index(rhs)) is not None:
+                    # no register free: the element goes into its own index register (read by the
+                    # load, free after it), then `cmp [lhs], reg`: the same flags as cmp lhs, rhs
+                    load = s.Instr("mov", (s.Name(own), rhs), c.line)
+                    return [load, s.Instr("cmp", (lhs, s.Name(own)), c.line)]
                 if tmp is None:
                     self.error(c.line, f"({c}): deux opérandes en mémoire et plus de registre pour en charger un")
                     return []
@@ -474,7 +490,9 @@ def _focus(fn: _Fn, stmt: s.Stmt) -> None:
                     fn.owner[c] = result
         case s.If(cond=c) | s.Loop(cond=c):
             fn.focus(exprs.cond_names(c))
-        case s.Match(value=value) | s.Goto(value=value):
+        case s.Goto(value=value, base=base):
+            fn.focus(iter([*exprs.names_of(value), *([base] if base else [])]))
+        case s.Match(value=value):
             fn.focus(exprs.names_of(value))
 
 
@@ -747,9 +765,20 @@ def _lower_goto(fn: _Fn, stmt: s.Goto) -> list[IrNode]:
     arms = tuple(s.Arm((s.Imm(j),), (), stmt.line) for j in range(len(stmt.labels)))
     match = s.Match(stmt.value, arms, stmt.line)
     labels = [fn.label(n) for n in stmt.labels]
-    out: list[IrNode] = list(
-        exprs.lower_match_dispatch(fn, match, labels, after, f"{base}_table", what="goto", dispatch=bool(fn.loop_stack))
-    )
+    if stmt.base is not None and stmt.default is not None:  # the shared table, its address in a variable
+        fn.jumps.append((stmt.default, stmt.line))
+        out: list[IrNode] = list(
+            exprs.lower_match_dispatch(
+                fn, match, labels, fn.label(stmt.default), s.table_symbol(fn.name, stmt.base), what="goto",
+                dispatch=bool(fn.loop_stack), base=s.Name(stmt.base),
+            )
+        )  # fmt: skip
+    else:
+        out = list(
+            exprs.lower_match_dispatch(
+                fn, match, labels, after, f"{base}_table", what="goto", dispatch=bool(fn.loop_stack)
+            )
+        )
     mark_dispatch(out)
     out.append(IrLabel(after))
     return out

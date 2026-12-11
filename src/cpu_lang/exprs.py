@@ -526,7 +526,11 @@ def named_registers(f: s.Function, variables: set[str]) -> set[str]:
             case s.CallStmt(call):
                 for n in _names(call):
                     add(n)
-            case s.Return(value) | s.Match(value=value) | s.Goto(value=value):
+            case s.Goto(value=value, base=base):
+                for n in _names(value):
+                    add(n)
+                add(base)
+            case s.Return(value) | s.Match(value=value):
                 for n in _names(value):
                     add(n)
     return found
@@ -1502,8 +1506,8 @@ def usage(f: s.Function) -> dict[str, float]:
                     count(cond_names(c), w)
                     visit(then, depth, scale / 64 if cold else scale)
                     visit(orelse, depth, scale)
-                case s.Goto(value=value):
-                    count(_names(value), w)
+                case s.Goto(value=value, base=base):
+                    count(iter([*_names(value), *([base] if base else [])]), w)
                 case s.Match(value=value, arms=arms):
                     count(_names(value), w)
                     for a in arms:
@@ -3776,19 +3780,9 @@ def lower_return(fn: _Fn, stmt: s.Return) -> list[IrInstr]:
     return low.out
 
 
-MAX_TABLE = 4096  # entries of a jump table at most
+MAX_TABLE = s.MAX_TABLE  # entries of a jump table at most
 MIN_TABLE = 4  # fewer values: compares
-
-
-def masked_entries(value: s.Expr) -> int | None:
-    """`match (x & m)` / `goto (x & m)`, m = 2^n - 1: the value is below 2^n by construction, so a
-    table of 2^n entries (the missing ones go to the default) needs no bound check (no cmp + ja,
-    LuaJIT's dispatch). None for any other value."""
-    if isinstance(value, s.BinOp) and value.op == "&" and isinstance(value.rhs, s.Imm):
-        m = value.rhs.value
-        if m > 0 and m & (m + 1) == 0 and m < MAX_TABLE:
-            return m + 1
-    return None
+masked_entries = s.masked_entries
 
 
 def lower_match_dispatch(
@@ -3801,6 +3795,7 @@ def lower_match_dispatch(
     copy: int | None = None,
     what: str = "match",
     dispatch: bool = False,
+    base: s.Name | None = None,
 ) -> list[IrInstr]:
     """The jump to the arm of `match (v)`.
 
@@ -3865,11 +3860,14 @@ def lower_match_dispatch(
         span = hi - lo + 1
         if what == "goto" or (len(values) >= MIN_TABLE and span <= 2 * len(values) and span <= MAX_TABLE):
             entries = masked_entries(stmt.value)
-            bounded = entries is not None and lo >= 0 and hi < entries
+            bounded = entries is not None and lo >= 0 and (hi < entries or (lo == 0 and entries <= span))
             if bounded:  # x & (2^n - 1): every value has its entry, no bound to check
                 assert entries is not None
-                lo, hi, span = 0, entries - 1, entries
+                if hi < entries:
+                    lo, hi, span = 0, entries - 1, entries
                 note += " ; valeur masquée : sans borne"
+            if base is not None:
+                note += f" ; table partagée, son adresse dans {base.ident}"
             low.origin = f"{what} ({stmt.value})  [table de sauts : {span} entrées, 1 saut indirect{note}]"
             idx = v
             if lo:
@@ -3879,14 +3877,25 @@ def lower_match_dispatch(
             if not bounded:
                 low.emit("cmp", idx, ImmOp(span - 1))
                 jump("ja", default, f"ja <match: hors table, {default.rsplit('_', 1)[-1]}>")
-            base, offset = temp(), temp()
-            low.emit("lea", base, MemOp("rip", None, 1, 0, None, table_label))
-            low.emit("movsxd", offset, MemOp(base.name, idx.name, 4, 0, "dword"))
-            low.emit("add", base, offset)
             targets = tuple(labels[cases[k]] if k in cases else default for k in range(lo, hi + 1))
+            if base is not None:  # jmp [H + idx*8]: the address of the target, read from the table
+                held = RegOp(sized(low.reg(base).info.canonical, RegClass.GPR, 64))
+                table = JumpTable(table_label, targets, idx.info.canonical, absolute=True)
+                where = MemOp(held.name, sized(idx.info.canonical, RegClass.GPR, 64), 8, 0, "qword")
+                ir = IrInstr("jmp", (where,), stmt.line, f"jmp <table {base.ident}>", origin=low.origin,
+                             table=table, dispatch=dispatch)  # fmt: skip
+                fn.track(ir)
+                low.out.append(ir)
+                if all(t.label != table_label for t in fn.tables):
+                    fn.tables.append(table)
+                return low.out
+            start, offset = temp(), temp()
+            low.emit("lea", start, MemOp("rip", None, 1, 0, None, table_label))
+            low.emit("movsxd", offset, MemOp(start.name, idx.name, 4, 0, "dword"))
+            low.emit("add", start, offset)
             table = JumpTable(table_label, targets, idx.info.canonical)
             ir = IrInstr(
-                "jmp", (base,), stmt.line, f"jmp <table du {what}>", origin=low.origin, table=table, dispatch=dispatch
+                "jmp", (start,), stmt.line, f"jmp <table du {what}>", origin=low.origin, table=table, dispatch=dispatch
             )
             fn.track(ir)
             low.out.append(ir)
@@ -3969,6 +3978,10 @@ def lower_cond_sides(fn: _Fn, c: s.Cond) -> tuple[list[IrInstr], s.Cond, list[st
                     mem not in low.narrow and _trivial(other) and not isinstance(other, s.Mem)
                 ):
                     sides.append(mem if mem.size else dataclasses.replace(mem, size="qword"))
+                    # its index (TABS[x].len: x*3 aside) is read by the cmp itself: busy until then,
+                    # or a spilled variable on the other side would be reloaded into it
+                    temps.extend(low.index_temps)
+                    low.index_temps.clear()
                     continue
                 tmp = fn.temp(RegClass.GPR, 64)
                 if tmp is None:

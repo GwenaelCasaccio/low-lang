@@ -394,7 +394,8 @@ def _block(
             case s.OverflowMode():
                 out.append(st)
             case s.Goto(value, labels, line):
-                out.append(s.Goto(_expr(value, env, line), tuple(_name(n, env, line) for n in labels), line))
+                names = tuple(_name(n, env, line) for n in labels)
+                out.append(dataclasses.replace(st, value=_expr(value, env, line), labels=names))
             case s.CallStmt(call, line):
                 new_call = _expr(call, env, line)
                 assert isinstance(new_call, s.FnCall)

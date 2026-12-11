@@ -480,6 +480,8 @@ class Goto:
     labels: tuple[str, ...]
     line: int
     table: str | None = None  # `goto (op) H`: the labels of `labels H = [...]` (parser.py)
+    base: str | None = None  # `labels H = [...] else d`: H holds the address of the shared table
+    default: str | None = None  # ... and d, where an index past the table goes
 
 
 @dataclass(frozen=True)
@@ -489,6 +491,26 @@ class LabelTable:
     name: str
     labels: tuple[str, ...]
     line: int
+    default: str | None = None  # `else d`: one table for every goto, H its address, d past the labels
+
+
+MAX_TABLE = 4096  # entries of a jump table at most
+
+
+def masked_entries(value: Expr) -> int | None:
+    """`match (x & m)` / `goto (x & m)`, m = 2^n - 1: the value is below 2^n by construction, so a
+    table of 2^n entries (the missing ones go to the default) needs no bound check (no cmp + ja,
+    LuaJIT's dispatch). None for any other value."""
+    if isinstance(value, BinOp) and value.op == "&" and isinstance(value.rhs, Imm):
+        m = value.rhs.value
+        if m > 0 and m & (m + 1) == 0 and m < MAX_TABLE:
+            return m + 1
+    return None
+
+
+def table_symbol(function: str, table: str) -> str:
+    """The shared table of `labels H = [...] else d` in `function` (absolute addresses)."""
+    return f".L{function}_labels_{table}"
 
 
 @dataclass(frozen=True)

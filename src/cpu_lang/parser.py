@@ -156,6 +156,7 @@ def _resolve_label_tables(f: s.Function) -> s.Function:
     from cpu_lang.comptime import map_nodes  # noqa: PLC0415  (comptime imports this module)
 
     tables: dict[str, tuple[str, ...]] = {}
+    defaults: dict[str, str | None] = {}
     stack: list[object] = [f.body]
     while stack:
         node = stack.pop()
@@ -163,22 +164,43 @@ def _resolve_label_tables(f: s.Function) -> s.Function:
             if node.name in tables:
                 raise ParseError(f"labels {node.name} : déjà déclaré dans {f.name}", node.line, 1)
             tables[node.name] = node.labels
+            defaults[node.name] = node.default
         if isinstance(node, (tuple, list)):
             stack.extend(node)
         elif dataclasses.is_dataclass(node) and not isinstance(node, type):
             stack.extend(getattr(node, fl.name) for fl in dataclasses.fields(node))
+
+    masks: dict[str, list[int | None]] = {}  # the masked values of the gotos on each table
+    for n in _all_nodes(f.body):
+        if isinstance(n, s.Goto) and n.table is not None:
+            masks.setdefault(n.table, []).append(s.masked_entries(n.value))
 
     def resolve(g: s.Goto) -> s.Goto:
         if g.table is None:
             return g
         if g.table not in tables:
             raise ParseError(f"goto ({g.value}) {g.table} : pas de `labels {g.table} = [...]` dans {f.name}", g.line, 1)
-        return dataclasses.replace(g, labels=tables[g.table], table=None)
+        labels, default = tables[g.table], defaults[g.table]
+        if default is None:
+            return dataclasses.replace(g, labels=labels, table=None)
+        # one table for every goto on H: as many entries as the widest masked value, d after the labels
+        size = max([len(labels), *(n for n in masks.get(g.table, ()) if n is not None)])
+        padded = labels + (default,) * (size - len(labels))
+        return dataclasses.replace(g, labels=padded, table=None, base=g.table, default=default)
+
+    def declare(t: s.LabelTable) -> s.VarDecl:
+        """`labels H = [...] else d`: H, a variable, the table's address (lea / adrp + add, once)."""
+        return s.VarDecl(t.name, "u64", t.line, init=s.AddrOf(s.table_symbol(f.name, t.name)))
 
     def drop(node: Any) -> Any:
-        """node without its `labels` declarations, at any depth."""
+        """node without its `labels` declarations, at any depth (H's declaration in place of one
+        with `else`)."""
         if isinstance(node, tuple):
-            return tuple(drop(x) for x in node if not isinstance(x, s.LabelTable))
+            return tuple(
+                declare(x) if isinstance(x, s.LabelTable) else drop(x)
+                for x in node
+                if not isinstance(x, s.LabelTable) or x.default is not None
+            )
         if dataclasses.is_dataclass(node) and not isinstance(node, type):
             changed = {fl.name: drop(getattr(node, fl.name)) for fl in dataclasses.fields(node)}
             return dataclasses.replace(node, **changed)
@@ -460,6 +482,10 @@ class _ToSyntax(Transformer[Token, s.Module]):
     def labels_decl(self, meta: Meta, ch: list[Token]) -> s.LabelTable:
         name, *labels = ch
         return s.LabelTable(str(name), tuple(str(n) for n in labels), meta.line)
+
+    def labels_else(self, meta: Meta, ch: list[Token]) -> s.LabelTable:
+        name, *labels, default = ch
+        return s.LabelTable(str(name), tuple(str(n) for n in labels), meta.line, str(default))
 
     def goto_stmt(self, meta: Meta, ch: list[Any]) -> s.Goto:
         value, *labels = ch
