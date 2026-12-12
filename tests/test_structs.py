@@ -50,7 +50,7 @@ def test_layout_like_c() -> None:
 
 def test_a_16_byte_stride_needs_a_lea_once_per_statement() -> None:
     texts = _texts(_program()["step_indexed"])
-    assert texts.count("lea rcx, [rax*2]") == 2  # one per statement, shared by its accesses
+    assert texts.count("lea rcx, [rax + rax]") == 2  # one per statement, shared by its accesses (no [rax*2]: 8 bytes)
     assert "vmovss xmm1, [rdi + rcx*8 + 4]" in texts  # p[i].y
 
 

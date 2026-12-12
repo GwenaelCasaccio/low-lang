@@ -704,11 +704,16 @@ $ cpu-lang advise examples/advise.cl
 
   | cœur | simulé (`sim`) 24 → 16 o | mesuré (`bench`) 24 → 16 o |
   |---|---:|---:|
-  | Golden Cove | 3,43 → 2,32 | 2,64 → 2,48 |
-  | Gracemont | 6,20 → 5,08 | 3,83 → 4,36 |
+  | Golden Cove | 3,43 → 2,34 | 2,65 → 2,47 |
+  | Gracemont | 6,76 → 5,62 | 3,84 → 3,63 |
 
-  Sur l'E-core, la version compacte est mesurée plus lente : le modèle ne l'explique pas.
-  `advise` montre le gain du modèle, `bench` dit ce qu'il en est sur chaque cœur.
+  Sur l'E-core, la version compacte a d'abord été mesurée plus lente (3,83 → 4,36). La cause
+  n'était pas la mémoire : tout dans le L1, l'écart restait. C'était le code. `i * 16` passait
+  par `lea r, [i*2]`, une adresse sans base, donc avec un déplacement de 32 bits : 8 octets,
+  deux fois par tour. `lea r, [i + i]` dit la même chose en 4 octets, et la version compacte
+  devient la plus rapide sur les deux cœurs. Le modèle reste trop pessimiste sur l'E-core
+  (6,76 simulé, 3,84 mesuré). `advise` montre le gain du modèle, `bench` dit ce qu'il en est
+  sur chaque cœur.
   Ce cas a révélé deux défauts du modèle, corrigés (voir « Accès en rafales » plus bas). Avant
   eux, le modèle croyait la version de 16 octets 1,8 fois plus lente, sur les deux cœurs.
 
@@ -3304,8 +3309,10 @@ src/cpu_lang/
 - [ ] `advise` : d'autres réécritures (structure de tableaux, déroulage)
 - [x] Défauts en rafales : le coût ne dépend plus de la phase de la fenêtre mesurée ; prefetcher
   de page suivante sur Golden Cove
-- [ ] Gracemont : une structure de 16 octets mesurée plus lente qu'une de 24 (3,83 → 4,36), le
-  modèle prévoit l'inverse
+- [x] Gracemont : la structure de 16 octets mesurée plus lente venait de `lea r, [i*2]` (sans
+  base : 8 octets) ; `lea r, [i + i]` : 4,37 → 3,63, plus rapide que 24 octets (3,84)
+- [ ] Gracemont : `weighted` sur 3 Mio simulé 6,76, mesuré 3,84 (le modèle mémoire de l'E-core
+  trop pessimiste)
 - [x] `return tail f(x)` : un appel terminal à soi-même devient une boucle, vers une autre
   fonction un `jmp` (x86-64 et aarch64) ; proposé par `advise`
 - [x] `return tail` dans une boucle de la fonction (un saut vers son début), vers une fonction
