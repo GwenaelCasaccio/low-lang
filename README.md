@@ -847,7 +847,10 @@ sum_to:
   calculer ne le lit. Un cycle (`gcd(b, a % b)`) fait passer une valeur par une variable.
   Ni `call`, ni `ret`, ni pile qui grandit : `sum_to(3000000, 0)` tourne là où la récursion
   aurait épuisé la pile. La boucle n'a pas de test : elle n'en sort que par ses `return`, et
-  son arrière-saut est un `jmp` (un `b` sur aarch64). Le simulateur la mesure comme les
+  son arrière-saut est un `jmp` (un `b` sur aarch64). Un `while (1 == 1)` écrit à la main
+  est la même boucle : un `jmp` au lieu de `mov`, `cmp`, `je` (luavm, regvm, `std.file` ;
+  mesuré sans effet sur luavm, l'arrière-saut d'une boucle de dispatch ne s'exécute presque
+  jamais). Le simulateur la mesure comme les
   autres, et un `@expect` placé avant `fn` est un contrat de cette boucle.
 - **Vers une autre fonction**, l'appel devient un saut : les arguments vont dans leurs
   registres, puis l'épilogue (registres callee-saved, cadre), puis `jmp g` au lieu de

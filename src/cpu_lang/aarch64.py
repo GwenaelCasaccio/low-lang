@@ -1552,7 +1552,9 @@ class _Fn:
         start = len(self.out)
         self.place(step)
         self.block(latch)
-        if s.is_always(cond):  # left by return or break only (tailcall.py): an unconditional back-edge
+        if s.is_always(cond):  # left by return or break only: an unconditional back-edge
+            at = cond.line if isinstance(cond, s.Cond) and cond.line > 0 else line  # `while (1 == 1)`: its line
+            self.line, self.origin = at or self.line, "début de boucle"
             self.emit("b", LabelOp(top))
         else:
             self.jump(cond, top, when=True)

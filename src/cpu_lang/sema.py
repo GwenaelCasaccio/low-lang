@@ -1184,7 +1184,10 @@ def _lower_loop(fn: _Fn, loop: s.Loop) -> list[IrNode]:
     body += _lower_block(fn, loop.latch)
     fn.pos = None  # the test: at the end of the body, where any variable of the loop may be live
     if s.is_always(loop.cond):  # left by return or break only: an unconditional back-edge
-        back = IrInstr("jmp", (LabelOp(label),), loop.line, "jmp <début de boucle>")
+        at = (
+            loop.cond.line if isinstance(loop.cond, s.Cond) and loop.cond.line > 0 else loop.line
+        )  # `while (1 == 1)`: its line
+        back = IrInstr("jmp", (LabelOp(label),), at, "jmp <début de boucle>")
         fn.track(back)
         body.append(back)
         out_always: list[IrNode] = [IrLoop(label, body, loop.expects, loop.line, loop.role, loop.elements)]

@@ -378,13 +378,12 @@ class Not:
 type CondExpr = Cond | BoolOp | Not
 
 # the test of the loop a `return tail` makes of its function (tailcall.py): none, left only by
-# return, its back-edge a jmp. Line -1 sets it apart from a `while (1 == 1)` written by hand
-# (lowered as written: mov, cmp, je)
+# return or break, its back-edge a jmp. A `while (1 == 1)` written by hand is the same loop
 ALWAYS = Cond(Imm(1), "==", Imm(1), -1)
 
 
 def is_always(c: object) -> bool:
-    return c == ALWAYS
+    return isinstance(c, Cond) and c.lhs == Imm(1) and c.op == "==" and c.rhs == Imm(1)
 
 
 @dataclass(frozen=True)
