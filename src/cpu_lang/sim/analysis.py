@@ -838,6 +838,10 @@ def analyze_loop(
         "cycles_per_iter": report.cycles_per_iter,
         "uops_per_iter": float(report.fused_uops),
         "spills_per_iter": float(spill_accesses(loop)),
+        # calls executed per iteration (@expect(calls_per_iter == 0): the @inline took them all)
+        "calls_per_iter": sum(
+            w for li, w in zip(body, weights, strict=True) for i in li.instrs if i.mnemonic == "call"
+        ),
     }
     shape = vector_shape(loop)
     metrics["vector_bits"] = float(shape.bits)
@@ -1167,7 +1171,8 @@ def _taken_hint(r: LoopReport) -> str:
     )
     advice = []
     if r.code is not None and r.code.callees:
-        advice.append(f"recopie {', '.join(r.code.callees)} dans la boucle (call + ret = 2 sauts pris)")
+        names = ", ".join(r.code.callees)
+        advice.append(f"ajoute @inline à {names} : son corps recopié dans la boucle (call + ret = 2 sauts pris)")
     if any(b.kind in ("if", "saut") and b.condition_true < 0.5 for b in r.branches):
         advice.append("organise les tests pour que le cas fréquent ne saute pas")
     advice.append("déroule la boucle (un saut arrière pour plusieurs éléments)")

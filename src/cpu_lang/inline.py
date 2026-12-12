@@ -1,0 +1,350 @@
+"""`@inline`: each call to the function is replaced by a copy of its body.
+
+Two forms, as the function is written:
+  - typed (`fn f(x: u64) -> u64`), called `y = f(a)`: its parameters become variables set from
+    the arguments, its variables and labels are renamed (`f.1.x`), each `return e` becomes
+    `y = e`. A `return` in a branch makes the rest of the body the other branch;
+  - in registers (`fn f(x: rdi)`, ending in `ret`), called by `call f`: its instructions are
+    copied in place of the call, without the `ret` (the registers are already those of the ABI).
+
+Refused, with the reason: recursion (through other @inline functions too), a typed function
+that names a register or ends in `ret`, a `return` inside a loop or a `match`, a register
+function that touches the stack pointer or has a `ret` before its end, an indirect jump table.
+The overflow mode the copy enters is left after it: the caller keeps its own. The function
+itself stays in the program (other files, `&f`, tests).
+
+Done after the calls have been taken out of the expressions and conditions (sema.front):
+a call is then a statement of its own (`var t = f(a)`, `x = f(a)`, `f(a)`, `return f(a)`)."""
+
+from __future__ import annotations
+
+import dataclasses
+from collections.abc import Callable
+from dataclasses import dataclass, field, is_dataclass
+
+from cpu_lang import syntax as s
+from cpu_lang.ir import Diagnostic, Level
+
+
+class InlineError(Exception):
+    def __init__(self, message: str, line: int, source: str | None = None) -> None:
+        super().__init__(message)
+        self.message, self.line, self.source = message, line, source
+
+
+@dataclass
+class _State:
+    module: s.Module
+    targets: dict[str, s.Function]
+    done: dict[str, tuple[s.Stmt, ...]] = field(default_factory=dict)  # targets with their own calls inlined
+    active: list[str] = field(default_factory=list)  # being inlined: a cycle is recursion
+    copies: dict[str, int] = field(default_factory=dict)  # per caller: numbers the copies
+
+
+def inline(module: s.Module) -> tuple[s.Module, list[Diagnostic]]:
+    targets = {f.name: f for f in module.functions if f.inline}
+    if not targets:
+        return module, []
+    state = _State(module, targets)
+    diags: list[Diagnostic] = []
+    functions: list[s.Function] = []
+    for f in module.functions:
+        try:
+            body = _own(state, f.name) if f.name in targets else _inlined(state, f, f.body)
+        except InlineError as e:
+            diags.append(Diagnostic(Level.ERROR, e.line, e.message, file=e.source or f.source))
+            body = f.body
+        functions.append(dataclasses.replace(f, body=body))
+    return dataclasses.replace(module, functions=functions), diags
+
+
+def _own(state: _State, name: str) -> tuple[s.Stmt, ...]:
+    """The body of an @inline function with the calls it makes to others inlined (once)."""
+    if name in state.done:
+        return state.done[name]
+    if name in state.active:
+        cycle = " → ".join([*state.active[state.active.index(name) :], name])
+        f = state.targets[name]
+        raise InlineError(
+            f"@inline {name} : récursif ({cycle}), son corps ne se recopie pas sans fin", f.line, f.source
+        )
+    state.active.append(name)
+    f = state.targets[name]
+    body = _inlined(state, f, f.body)
+    state.active.pop()
+    state.done[name] = body
+    return body
+
+
+def _inlined(state: _State, caller: s.Function, stmts: tuple[s.Stmt, ...]) -> tuple[s.Stmt, ...]:
+    out: list[s.Stmt] = []
+    for st in stmts:
+        out.extend(_statement(state, caller, st))
+    return tuple(out)
+
+
+def _statement(state: _State, caller: s.Function, st: s.Stmt) -> list[s.Stmt]:
+    targets = state.targets
+    match st:
+        case s.Instr("call", (s.Name(fn),)) if fn in targets:
+            return _raw_copy(state, caller, targets[fn], st.line)
+        case s.VarDecl(init=s.FnCall(fn) as call) if fn in targets and call.via is None:
+            decl = dataclasses.replace(st, init=None)
+            return [decl, *_typed_copy(state, caller, targets[fn], call, st.line, (s.Name(st.name), ""))]
+        case s.Assign(target=s.Name() as t, op="", value=s.FnCall(fn) as call) if fn in targets and call.via is None:
+            return _typed_copy(state, caller, targets[fn], call, st.line, (t, ""))
+        case s.CallStmt(call=s.FnCall(fn) as call) if fn in targets and call.via is None:
+            return _typed_copy(state, caller, targets[fn], call, st.line, None)
+    # a call elsewhere (x += f(a), return f(a), a[i] = f(a)): through a variable of its own
+    before: list[s.Stmt] = []
+
+    def lift(call: s.FnCall) -> s.Expr:
+        if call.fn not in targets or call.via is not None:
+            return call
+        f = targets[call.fn]
+        if f.ret is None:
+            raise InlineError(f"{f.name} ne rend pas de valeur : son appel ne peut pas servir de valeur", st.line)
+        tmp = _fresh(state, caller, f"{f.name}.r")
+        before.append(s.VarDecl(tmp, f.ret, st.line))
+        before.extend(_typed_copy(state, caller, f, call, st.line, (s.Name(tmp), "")))
+        return s.Name(tmp)
+
+    rebuilt = _map_calls(st, lift)
+    if before:
+        return [*before, rebuilt]
+    match st:  # bodies of loops and branches
+        case s.Loop():
+            return [
+                dataclasses.replace(st, body=_inlined(state, caller, st.body), latch=_inlined(state, caller, st.latch))
+            ]
+        case s.If():
+            then, orelse = _inlined(state, caller, st.then), _inlined(state, caller, st.orelse)
+            return [dataclasses.replace(st, then=then, orelse=orelse)]
+        case s.Match():
+            arms = tuple(dataclasses.replace(a, body=_inlined(state, caller, a.body)) for a in st.arms)
+            return [dataclasses.replace(st, arms=arms)]
+    return [st]
+
+
+def _map_calls(st: s.Stmt, f: Callable[[s.FnCall], s.Expr]) -> s.Stmt:
+    """The calls of the statement itself replaced (not those of the statements it contains)."""
+    if isinstance(st, (s.Loop, s.If, s.Match)):
+        return st
+    from cpu_lang.comptime import map_nodes  # noqa: PLC0415  (comptime imports the parser)
+
+    return map_nodes(st, s.FnCall, f)
+
+
+def _fresh(state: _State, caller: s.Function, base: str) -> str:
+    k = state.copies.get(caller.name, 0) + 1
+    state.copies[caller.name] = k
+    return f"{base}.{k}"
+
+
+# --- a function written in registers, called by `call f` -------------------------------------------
+
+
+def _raw_copy(state: _State, caller: s.Function, f: s.Function, line: int) -> list[s.Stmt]:
+    if any(not _is_register(p.kind) for p in f.params):
+        raise InlineError(
+            f"@inline {f.name} : fonction typée, appelle-la {f.name}(...) plutôt que `call {f.name}`", line
+        )
+    body = _own(state, f.name)
+    rets = [k for k, st in enumerate(body) if isinstance(st, s.Instr) and st.mnemonic == "ret"]
+    if rets != [len(body) - 1]:
+        why = "ne finit pas par ret" if not rets or rets[-1] != len(body) - 1 else "a un ret avant sa fin"
+        raise InlineError(f"@inline {f.name} : {why}, son corps ne remplace pas `call {f.name}`", f.line, f.source)
+    for st in body:
+        if _names(st) & {"rsp", "esp", "sp"} or (isinstance(st, s.Instr) and st.mnemonic in ("push", "pop")):
+            raise InlineError(
+                f"@inline {f.name} : touche à la pile (ligne {st.line}) ; recopiée, elle n'aurait plus l'adresse "
+                "de retour au sommet",
+                f.line,
+                f.source,
+            )
+        _refuse_common(f, st)
+    tag = _fresh(state, caller, f.name)
+    names = {p.name: p.kind for p in f.params}  # x: rdi -> rdi
+    names |= {n: f"{tag}.{n}" for n in _declared(body)}
+    return _closed(list(_renamed(body[:-1], names)))
+
+
+# --- a typed function, called f(a) ---------------------------------------------------------------
+
+
+def _typed_copy(  # noqa: PLR0917
+    state: _State, caller: s.Function, f: s.Function, call: s.FnCall, line: int, sink: tuple[s.Expr, str] | None
+) -> list[s.Stmt]:
+    if any(_is_register(p.kind) for p in f.params):
+        raise InlineError(f"@inline {f.name} : paramètres en registres, appelle-la par `call {f.name}`", line)
+    if f.ret is not None and f.ret.startswith("("):
+        raise InlineError(f"@inline {f.name} : plusieurs résultats ({f.ret}), pas encore recopiable", f.line, f.source)
+    if len(call.args) != len(f.params):
+        return [s.CallStmt(call, line)]  # reported by the analysis, as for any call
+    body = _own(state, f.name)
+    for st in body:
+        _refuse_common(f, st)
+        for reg in sorted(_names(st) & _REGISTERS - _declared(body) - {p.name for p in f.params}):
+            raise InlineError(
+                f"@inline {f.name} : nomme le registre {reg} (ligne {st.line}) ; recopié dans l'appelant, il "
+                "écraserait ses valeurs",
+                f.line,
+                f.source,
+            )
+        if isinstance(st, s.Instr) and st.mnemonic == "ret":
+            raise InlineError(f"@inline {f.name} : `ret` dans une fonction typée, écris `return`", st.line, f.source)
+    tag = _fresh(state, caller, f.name)
+    names = {n: f"{tag}.{n}" for n in _declared(body) | {p.name for p in f.params}}
+    params = [s.VarDecl(names[p.name], p.kind, line, init=a) for p, a in zip(f.params, call.args, strict=True)]
+    copied = _renamed(body, names)
+    return _closed([*params, *_tail(f, copied, sink)])
+
+
+def _closed(copy: list[s.Stmt]) -> list[s.Stmt]:
+    """The overflow modes the copy enters (@overflow, --overflow-check: one at the top of the body)
+    left before the caller goes on: it keeps its own mode."""
+    opened = sum(1 if st.mode != "end" else -1 for st in copy if isinstance(st, s.OverflowMode))
+    line = copy[-1].line if copy else 0
+    return [*copy, *(s.OverflowMode("end", line) for _ in range(max(0, opened)))]
+
+
+def _tail(f: s.Function, stmts: tuple[s.Stmt, ...], sink: tuple[s.Expr, str] | None) -> list[s.Stmt]:
+    """Each `return e` replaced by `sink = e`; what follows a branch that returns goes in the
+    branch that does not (if (c) { return a } ; rest  ->  if (c) { r = a } else { rest })."""
+    out: list[s.Stmt] = []
+    for k, st in enumerate(stmts):
+        rest = stmts[k + 1 :]
+        if isinstance(st, s.Return):
+            if st.value is not None and sink is not None:
+                target, op = sink
+                out.append(s.Assign(target, op, st.value, st.line))  # type: ignore[arg-type]
+            return out  # what follows a return never runs
+        if isinstance(st, s.If) and _returns(st):
+            if _always_returns(st.then):
+                then, orelse = _tail(f, st.then, sink), _tail(f, (*st.orelse, *rest), sink)
+            elif _always_returns(st.orelse):
+                then, orelse = _tail(f, (*st.then, *rest), sink), _tail(f, st.orelse, sink)
+            elif any(isinstance(x, s.VarDecl) for x in rest):
+                raise InlineError(
+                    f"@inline {f.name} : un return imbriqué (ligne {st.line}) avec des variables déclarées après, "
+                    "pas encore recopiable",
+                    f.line,
+                    f.source,
+                )
+            else:  # the rest in both branches
+                then, orelse = _tail(f, (*st.then, *rest), sink), _tail(f, (*st.orelse, *rest), sink)
+            out.append(dataclasses.replace(st, then=tuple(then), orelse=tuple(orelse)))
+            return out
+        if _returns(st):
+            raise InlineError(
+                f"@inline {f.name} : return dans une boucle ou un match (ligne {st.line}), pas encore recopiable",
+                f.line,
+                f.source,
+            )
+        out.append(st)
+    return out
+
+
+def _returns(node: object) -> bool:
+    if isinstance(node, s.Return):
+        return True
+    if isinstance(node, (tuple, list)):
+        return any(_returns(x) for x in node)
+    if is_dataclass(node) and not isinstance(node, type):
+        return any(_returns(getattr(node, fld.name)) for fld in dataclasses.fields(node))
+    return False
+
+
+def _always_returns(stmts: tuple[s.Stmt, ...]) -> bool:
+    if not stmts:
+        return False
+    last = stmts[-1]
+    if isinstance(last, s.Return):
+        return True
+    return isinstance(last, s.If) and _always_returns(last.then) and _always_returns(last.orelse)
+
+
+# --- shared --------------------------------------------------------------------------------------
+
+
+def _refuse_common(f: s.Function, st: s.Stmt) -> None:
+    for node in _nodes(st):
+        if isinstance(node, (s.Goto, s.LabelTable)):
+            raise InlineError(f"@inline {f.name} : table de sauts (ligne {st.line}), pas recopiable", f.line, f.source)
+        if isinstance(node, s.VarDecl) and node.pin is not None:
+            raise InlineError(
+                f"@inline {f.name} : {node.name} est fixée dans {node.pin} (ligne {node.line}) ; recopiée, elle "
+                "prendrait ce registre à l'appelant",
+                f.line,
+                f.source,
+            )
+
+
+def _nodes(node: object):  # type: ignore[no-untyped-def]
+    yield node
+    if isinstance(node, (tuple, list)):
+        for x in node:
+            yield from _nodes(x)
+    elif is_dataclass(node) and not isinstance(node, type):
+        for fld in dataclasses.fields(node):
+            yield from _nodes(getattr(node, fld.name))
+
+
+def _names(node: object) -> set[str]:
+    return {n.ident for n in _nodes(node) if isinstance(n, s.Name)}
+
+
+def _declared(body: tuple[s.Stmt, ...]) -> set[str]:
+    """Variables and labels the body declares: renamed in each copy."""
+    out: set[str] = set()
+    for n in _nodes(body):
+        if isinstance(n, (s.VarDecl, s.Label)):
+            out.add(n.name)
+    return out
+
+
+def _renamed[T](node: T, names: dict[str, str]) -> T:
+    match node:
+        case s.Name(ident) if ident in names:
+            return s.Name(names[ident])  # type: ignore[return-value]
+        case s.MemTerm(name=n) if n is not None and n in names:
+            return dataclasses.replace(node, name=names[n])
+        case s.VarDecl(name=n) if n in names:
+            node = dataclasses.replace(node, name=names[n])
+        case s.Label(name=n) if n in names:
+            return dataclasses.replace(node, name=names[n])
+        case s.Index(base=b) if b in names:
+            node = dataclasses.replace(node, base=names[b])
+        case s.Masked(mask=m) if m in names:
+            node = dataclasses.replace(node, mask=names[m])
+        case tuple():
+            return tuple(_renamed(x, names) for x in node)  # type: ignore[return-value]
+        case list():
+            return [_renamed(x, names) for x in node]  # type: ignore[return-value]
+    if is_dataclass(node) and not isinstance(node, type):
+        changes = {}
+        for fld in dataclasses.fields(node):
+            value = getattr(node, fld.name)
+            new = _renamed(value, names)
+            if new is not value:
+                changes[fld.name] = new
+        return dataclasses.replace(node, **changes) if changes else node
+    return node
+
+
+def _is_register(kind: str) -> bool:
+    return kind in _REGISTERS
+
+
+def _aarch64_registers() -> set[str]:
+    regs = {f"{p}{k}" for p in "xwvqdsb" for k in range(32)}
+    return regs | {"sp", "xzr", "wzr", "lr", "fp"}
+
+
+def _x86_registers() -> set[str]:
+    from cpu_lang.registers import REGISTERS  # noqa: PLC0415
+
+    return set(REGISTERS)
+
+
+_REGISTERS = frozenset(_x86_registers() | _aarch64_registers())

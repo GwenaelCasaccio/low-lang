@@ -14,7 +14,7 @@ from cpu_lang.syntax import BranchProfile, Distribution, Expect, Global
 # @expect metrics. Numeric ones are compared to a number; `bottleneck` to the name of a bound.
 METRICS = frozenset({
     "cycles_per_iter", "cycles_per_element", "uops_per_iter", "l1_misses_per_iter", "mispredicts_per_iter",
-    "spills_per_iter", "footprint_kib",
+    "spills_per_iter", "footprint_kib", "calls_per_iter",
     "branches_per_iter",  # conditional branches executed per iteration, the loop's own included
     # renaming: partial writes merged with the old register, inputs read only for their upper
     # bits (vcvtsi2ss x, x, rax without vxorps), uops removed at rename (zero idioms, moves)

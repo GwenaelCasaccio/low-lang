@@ -52,6 +52,11 @@ class _RetType:
 
 
 @dataclass(frozen=True)
+class _InlineAttr:
+    pass
+
+
+@dataclass(frozen=True)
 class _VariantFor:
     names: tuple[str, ...]
 
@@ -325,8 +330,11 @@ class _ToSyntax(Transformer[Token, s.Module]):
         items: tuple[tuple[str, int | s.Distribution], ...] = ()
         expects: list[s.Expect] = []
         hot: tuple[str, ...] = ()
-        while ch and isinstance(ch[0], (_DataAttr, _OverflowAttr, _HotAttr, s.Expect)):  # either order
-            if isinstance(ch[0], _HotAttr):
+        inline = False
+        while ch and isinstance(ch[0], (_DataAttr, _OverflowAttr, _HotAttr, _InlineAttr, s.Expect)):  # either order
+            if isinstance(ch[0], _InlineAttr):
+                inline = True
+            elif isinstance(ch[0], _HotAttr):
                 hot += tuple(n for n in ch[0].names if n not in hot)
             elif isinstance(ch[0], s.Expect):
                 if ch[0].metric != "in_register":
@@ -356,6 +364,7 @@ class _ToSyntax(Transformer[Token, s.Module]):
             expects=tuple(expects),
             hot=hot,
             only=only,
+            inline=inline,
         )
 
     def variant_for(self, meta: Meta, ch: list[Token]) -> _VariantFor:
@@ -363,6 +372,9 @@ class _ToSyntax(Transformer[Token, s.Module]):
         if len(set(names)) != len(names):
             raise ParseError(f"for {', '.join(names)} : un nom répété", meta.line, meta.column)
         return _VariantFor(names)
+
+    def inline_attr(self, meta: Meta, ch: list[Token]) -> _InlineAttr:
+        return _InlineAttr()
 
     def hot_attr(self, meta: Meta, ch: list[Token]) -> _HotAttr:
         return _HotAttr(tuple(str(t) for t in ch))

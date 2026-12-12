@@ -6,7 +6,7 @@ import dataclasses
 from collections.abc import Iterator
 from dataclasses import dataclass, field
 
-from cpu_lang import alignment, calls, conditions, exprs, fnptrs, isa, structvars
+from cpu_lang import alignment, calls, conditions, exprs, fnptrs, inline, isa, structvars
 from cpu_lang import syntax as s
 from cpu_lang.comptime import local_names
 from cpu_lang.ir import (
@@ -1480,6 +1480,8 @@ def front(module: s.Module) -> tuple[s.Module, list[Diagnostic]]:
     module, hoisting = conditions.hoist(module)  # calls and divisions out of the conditions
     for line, msg, f in hoisting:
         diags.append(Diagnostic(Level.ERROR, line, msg, file=f.source))
+    module, inlined = inline.inline(module)  # @inline: the calls are statements of their own by now
+    diags.extend(inlined)
     return module, diags
 
 

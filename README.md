@@ -644,6 +644,60 @@ Sur Golden Cove, 6 accumulateurs suffisent : au-delà, les 3 ports de load limit
 Gracemont (`--uarch gracemont`), 4 suffisent. À coût égal, la variante qui utilise le moins
 de registres est retenue.
 
+### `@inline` : recopier une fonction à la place de ses appels
+
+`@inline` devant une fonction remplace chacun de ses appels par une copie de son corps. Rien
+n'est recopié sans l'annotation : le choix reste écrit dans le source.
+
+```
+@inline
+fn clamp(x: u64, hi: u64) -> u64 {
+    if (x > hi) {
+        return hi
+    }
+    return x
+}
+...
+        t += clamp(a[i], 500)      // le corps à cette place, ses variables renommées (clamp.1.x)
+```
+
+- **Une fonction typée**, appelée `f(a)` : ses paramètres deviennent des variables initialisées
+  par les arguments, ses variables et ses étiquettes sont renommées à chaque copie, chaque
+  `return e` devient une affectation. Un `return` dans une branche fait du reste du corps
+  l'autre branche (`if (c) { return a } ; reste` → `if (c) { r = a } else { reste }`).
+- **Une fonction en registres** (`fn f(x: rdi)`, finie par `ret`), appelée par `call f` : ses
+  instructions remplacent le `call`, sans le `ret`. Les registres sont déjà ceux de l'ABI.
+- **Une `@inline` qui en appelle une autre** est recopiée avec sa copie à elle.
+- **Refusé, avec la raison** :
+  - la récursion, y compris à travers d'autres `@inline` (`récursif (f → g → f)`) ;
+  - une fonction typée qui nomme un registre (recopiée, elle écraserait ceux de l'appelant) ;
+  - une variable fixée dans un registre (`var t: u64 in rbx`) ;
+  - un `return` dans une boucle ou un `match` ;
+  - une fonction en registres qui touche à la pile (`push`, `rsp` : l'adresse de retour n'y
+    serait plus) ou qui a un `ret` avant sa fin ;
+  - une table de sauts ;
+  - appeler une fonction typée par `call f`, ou une fonction en registres par `f(x)`.
+- **Le mode de débordement** (`@overflow(check)`, `--overflow-check`) de la copie s'arrête avec
+  elle : l'appelant garde le sien.
+- **La fonction elle-même reste** dans le programme (appels depuis un autre fichier, `&f`,
+  tests).
+- **Le contrat `calls_per_iter`** compte les appels exécutés par itération :
+  `@expect(calls_per_iter == 0)` garantit que la boucle n'en fait plus. Le conseil du rapport
+  sur les sauts pris dit maintenant « ajoute @inline à f ».
+
+Mesuré sur l'i7-1260P (P-core, `examples/control.cl`) :
+
+| boucle | appel | simulé | mesuré |
+|---|---|---:|---:|
+| `sum_with_call` | `call square_plus_one` | 3,00 | 2,75 |
+| `sum_inlined` | recopié à la main | 1,17 | 1,57 |
+| `sum_with_inline` | `@inline` | 1,17 | 1,65 |
+
+Le gain n'est pas toujours là. Avec deux `imul` (x³ + 1), le modèle prévoit 3,0 → 2,0 (le
+port 1 limite une fois l'appel parti), mais la machine mesure 2,45 et 2,42 : sans `@inline`,
+elle encaisse mieux les deux sauts pris de l'appel que le modèle ne le croit. À vérifier
+avec `bench` avant de garder l'annotation.
+
 ### Variantes : une fonction par jeu d'instructions ou par cœur
 
 Une définition suivie de `for` n'est compilée que pour ce jeu d'instructions ou ce cœur ;
@@ -3024,6 +3078,9 @@ src/cpu_lang/
 - [x] Couche haut niveau 3 : `schedule` (paramètres de planification) et `explore`
 - [x] Variantes par jeu d'instructions ou par cœur (`fn f() for x86_64`, `schedule g = f() for gracemont`)
 - [ ] Choix de la variante à l'exécution (type de cœur), pour un programme épinglé
+- [x] `@inline` (fonctions typées et en registres), contrat `calls_per_iter`
+- [ ] `inline f(x)` sur un seul appel ; `return` dans une boucle d'une fonction `@inline`
+- [ ] `cpu-lang profile` (points chauds mesurés, ramenés aux boucles du source), puis `advise`
 - [x] Réductions déclaratives (`s = sum(i in 0..n, unroll = U) ...`) : la boucle est générée
 - [x] Pointeurs typés (`ptr<f32>`, `a[i]`), scalaires `f32`/`f64`, `hsum`, reste de boucle visible
 - [x] Réductions `max`, `min` (`hmax`, `hmin`, `splat`) ; coût par élément des boucles générées

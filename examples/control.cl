@@ -112,3 +112,33 @@ fn sum_rows(m: rdx, rows: r8, k: r9) {
     } while (r < rows)
     ret
 }
+
+// Recopié par le compilateur : @inline remplace chaque `call` par le corps de la fonction,
+// sans son ret, ce que sum_inlined fait à la main. Mesuré (i7-1260P, P-core) : 2,75 c/itér.
+// par l'appel, 1,65 recopié (1,57 à la main ; simulé 3,0 et 1,17).
+@inline
+fn square_plus_one_copied(x: rdi) {
+    mov rax, rdi
+    imul rax, rdi
+    add rax, 1
+    ret
+}
+
+@data(n = 4096, a = uniform(0, 1000))
+fn sum_with_inline(n: rsi, a: rdx) {
+    var i: rcx
+    var s: r8
+
+    xor ecx, ecx
+    xor r8d, r8d
+    @expect(calls_per_iter == 0)
+    @expect(cycles_per_iter <= 1.3)
+    do {
+        mov rdi, qword [a + i*8]
+        call square_plus_one_copied
+        add s, rax
+        add i, 1
+    } while (i < n)
+    mov rax, r8
+    ret
+}

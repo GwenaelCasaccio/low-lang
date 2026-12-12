@@ -699,6 +699,7 @@ class Function:
     expects: tuple[Expect, ...] = ()  # @expect(in_register(pc)) before fn: checked at compile time
     hot: tuple[str, ...] = ()  # @hot(pc, op): never evicted, callee-saved registers first (checked)
     only: tuple[str, ...] = ()  # `fn f() for x86_64`: a variant, for these targets or cores (variants.py)
+    inline: bool = False  # @inline: its calls are replaced by a copy of its body (inline.py)
 
 
 @dataclass(frozen=True)
