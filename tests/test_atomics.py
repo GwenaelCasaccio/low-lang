@@ -60,9 +60,9 @@ def test_x86_one_locked_instruction_per_operation() -> None:
 def test_aarch64_lse_acquire_release() -> None:
     lines = _lines(FORMS, AARCH64)
     assert ".arch_extension lse" in lines
-    for want in ("ldaddal x10, xzr, [x9]", "dmb ish", "casal x16, x21, [x19]", "cset w23, eq"):
+    for want in ("ldaddal x10, xzr, [x9]", "dmb ish", "casal x16, x2, [x8]", "cset w6, eq"):  # a leaf: x0-x8
         assert want in lines, (want, lines)
-    assert any(ln.startswith("ldaddal x21, x22, [") for ln in lines)  # old = atomic_add(...)
+    assert any(ln.startswith("ldaddal x2, x7, [") for ln in lines)  # old = atomic_add(...)
 
 
 def test_no_lse_directive_without_atomics() -> None:

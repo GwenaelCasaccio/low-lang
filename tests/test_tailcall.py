@@ -327,3 +327,35 @@ def test_advise_proposes_tail(tmp_path: Path) -> None:
     assert jump.before is not None and jump.before.function == "parity_sum"  # the loop that calls is_even
     assert jump.gain > 0.2  # simulated 13.5 -> 9.5 cycles per iteration: a ret less per hop
     assert len(found) == 3  # is_even, is_odd, sum_to; not parity_sum's `return c`
+
+
+SHUFFLE = """
+fn h(a: u64, b: u64, c: u64) -> u64 {
+    return a * 100 + b * 10 + c
+}
+
+fn f(x: u64, y: u64, z: u64) -> u64 {
+    return tail h(y, z, y)
+}
+
+fn swap(x: u64, y: u64, z: u64) -> u64 {
+    return tail h(z, x + y, y)
+}
+
+test "copie parallèle" {
+    assert(f(1, 2, 3) == 232)
+    assert(swap(1, 2, 3) == 332)
+}
+"""
+
+
+@pytest.mark.skipif(shutil.which("cc") is None, reason="cc absent")
+@pytest.mark.parametrize("target", [[], ["--target", "aarch64"]])
+def test_arguments_written_where_a_later_one_reads(tmp_path: Path, target: list[str]) -> None:
+    """aarch64: y stays in x1, where it arrived (a leaf); h's second argument goes to x1 while the
+    third still reads y there: it waits in a temporary, written last."""
+    path = tmp_path / "shuffle.cl"
+    path.write_text(SHUFFLE)
+    res = runner.invoke(app, ["test", str(path), *target])
+    assert res.exit_code == 0, res.output
+    assert "1/1" in res.output

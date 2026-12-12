@@ -52,13 +52,13 @@ def _asm(source: str) -> str:
 
 def test_aarch64_instruction_selection() -> None:
     text = _asm(SOURCE)
-    assert "stp x29, x30, [sp, #-48]!" in text  # the frame record
-    assert "mov x20, xzr" in text  # zero: the zero register
-    assert "add x21, x21, #1" in text  # the constant in the instruction
+    assert "stp x29, x30, [sp, #-16]!" in text  # the frame record (no call: variables in x7, x6...)
+    assert "mov x7, xzr" in text  # zero: the zero register
+    assert "add x6, x6, #1" in text  # the constant in the instruction
     assert "b.lo .Lsq_loop" in text  # unsigned <: cmp then b.lo, flags only from cmp
     assert "movk x9, #45584, lsl #48" in text  # a 64-bit constant, 16 bits at a time
-    assert "msub x21, x16, x10, x9" in text  # remainder: a - (a / b) * b
-    assert "ldp x29, x30, [sp], #48" in text and "\n    ret" in text
+    assert "msub x7, x16, x10, x9" in text  # remainder: a - (a / b) * b
+    assert "ldp x29, x30, [sp], #16" in text and "\n    ret" in text
 
 
 def test_aarch64_refuses_256_bit_vectors() -> None:
@@ -76,7 +76,7 @@ def test_neon_instruction_selection() -> None:
     assert not diags, diags
     text = codegen.generate(program, "vec128.cl")
     assert "fmla v31.4s, v16.4s, v17.4s" in text
-    assert "add x9, x19, x22, lsl #2" in text and "ldr q16, [x9]" in text
+    assert "add x9, x8, x7, lsl #2" in text and "ldr q16, [x9]" in text
     assert "ldr q17, [x9, #16]" in text
     assert "faddp v0.4s, v31.4s, v31.4s" in text and "faddp s0, v0.2s" in text
     assert "dup v31.4s, v8.s[0]" in text and "fmaxnmv s0, v31.4s" in text and "movi v31.2d, #0" in text
@@ -445,7 +445,7 @@ def test_vectorize_searches_with_neon() -> None:
         "mvn v30.16b, v30.16b",
         "shrn v30.4h, v30.4s, #16",
         "dup v31.4s, w",  # first_other: an i32 from a general register
-        "ldr q30, [x19, x22]",  # bytes: the index unscaled, no add
+        "ldr q30, [x8, x7]",  # bytes: the index unscaled, no add
     ):
         assert line in text, line
     for line in ("fmov x", "rbit x", "clz x"):

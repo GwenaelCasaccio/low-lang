@@ -185,6 +185,12 @@ class _Fn:
     addressed: set[str] = field(default_factory=set)  # &x: lives in its slot in the frame
     # the scalars that may take a callee-saved register (None: all, in order of declaration)
     allowed: set[str] | None = None
+    # no call but `return tail g(x)` (nothing lives after one), one result at most: the argument
+    # registers hold variables, nothing to save and restore. A parameter stays where it arrives
+    # (x1, x2...: not the first, x0 is the result's), the others take what is left (x8, x7...)
+    leaf: bool = False
+    arg_homes: dict[str, str] = field(default_factory=dict)
+    leaf_pool: list[str] = field(default_factory=list)
     modes: list[str] = field(default_factory=lambda: ["wrap"])  # @overflow(check), overflow(check) { }
     trap_used: bool = False  # a checked operation branches to the trap (brk) after the epilogue
     # @threaded: the loop's final match -> (its test, latch, statements before the match, exit)
@@ -253,6 +259,9 @@ class _Fn:
         self.types[name] = t
         pool, used = (FP_SAVED, self.saved_fp) if t.scalar else (AARCH64.saved_gpr, self.saved)
         wanted = name not in self.addressed and (self.allowed is None or name in self.allowed)
+        if wanted and not t.scalar and self.leaf and (reg := self.arg_homes.get(name) or self._leaf_reg()):
+            self.homes[name] = reg
+            return
         reg = next((r for r in pool if r not in used), None) if wanted else None
         if reg is not None:
             self.homes[name] = reg
@@ -260,6 +269,19 @@ class _Fn:
         else:
             self.homes[name] = self.slots
             self.slots += 1
+
+    def _still_read(self, args: tuple[s.Expr, ...], reg: str) -> bool:
+        """An argument still to compute reads the variable living in reg."""
+        names = {n for a in args for n in exprs._names(a)}
+        return any(self.homes.get(n) == reg for n in names)
+
+    def _copied(self, v: _Val) -> _Val:
+        reg = self.temp()
+        self.emit("mov", RegOp(reg), RegOp(v.reg))
+        return _Val(reg, True)
+
+    def _leaf_reg(self) -> str | None:
+        return self.leaf_pool.pop() if self.leaf_pool else None
 
     def slot(self, k: int) -> int:
         return 16 + 8 * (len(self.saved) + len(self.saved_fp)) + 8 * k
@@ -1116,6 +1138,7 @@ class _Fn:
             self.emit("str", RegOp(q), _slot(at))
         kinds = [exprs.type_of(p.kind) for p in sig.params] if sig is not None else []
         ints = floats = 0
+        pending: list[tuple[str, _Val]] = []  # leaf: values that wait while their register is read
         for k, a in enumerate(c.args):
             if isinstance(a, s.FnCall):
                 raise _not_yet(self.line, "un appel en argument")
@@ -1128,10 +1151,21 @@ class _Fn:
             else:
                 if ints == len(AARCH64.arg_gpr):
                     raise _not_yet(self.line, "plus de 8 arguments entiers (la pile)")
-                v = self.value(a, t, dest=AARCH64.arg_gpr[ints])
-                if v.reg != AARCH64.arg_gpr[ints]:  # xzr
-                    self.emit("mov", RegOp(AARCH64.arg_gpr[ints]), RegOp(v.reg))
+                dest = AARCH64.arg_gpr[ints]
+                if self.leaf and self._still_read(c.args[k:], dest):  # a variable lives there (leaf)
+                    v = self.value(a, t)
+                    if not v.temp:
+                        v = self._copied(v)
+                    pending.append((dest, v))
+                    ints += 1
+                    continue
+                v = self.value(a, t, dest=dest)
+                if v.reg != dest:  # xzr
+                    self.emit("mov", RegOp(dest), RegOp(v.reg))
                 ints += 1
+        for dest, v in pending:  # every argument computed: their registers may be written
+            self.emit("mov", RegOp(dest), RegOp(v.reg))
+            self.release(v)
         if tail:
             self.emit("b", LabelOp(c.fn, extern=sig is None or sig.extern))
             self.out[-1] = dataclasses.replace(self.out[-1], tail=True)  # type: ignore[arg-type]
@@ -1687,6 +1721,19 @@ def _refs(node: object) -> list[s.Ref]:
     return []
 
 
+def _calls_before_end(node: object) -> bool:
+    """A call after which the function goes on: any but `return tail g(x)`."""
+    if isinstance(node, s.Return) and isinstance(node.value, s.FnCall) and node.value.mode == "tail":
+        return any(_has_call(a) for a in node.value.args)
+    if isinstance(node, s.FnCall):
+        return True
+    if isinstance(node, (tuple, list)):
+        return any(_calls_before_end(x) for x in node)
+    if dataclasses.is_dataclass(node) and not isinstance(node, type):
+        return any(_calls_before_end(getattr(node, f.name)) for f in dataclasses.fields(node))
+    return False
+
+
 def _has_call(node: object) -> bool:
     if isinstance(node, s.FnCall):
         return True
@@ -1733,7 +1780,9 @@ def _labels(node: object) -> set[str]:
     return set()
 
 
-def _register_choice(f: s.Function, decls: list[tuple[str, str, int]], addressed: set[str]) -> set[str] | None:
+def _register_choice(
+    f: s.Function, decls: list[tuple[str, str, int]], addressed: set[str], extra: int = 0
+) -> set[str] | None:
     """When the integer (or scalar float) variables outnumber the callee-saved registers
     (x19-x28, d8-d15): the ones that get one, @hot first, then the most used (an occurrence
     weighs 8^loop depth, 64 times less in a @cold block), the first declared on ties. They
@@ -1746,12 +1795,13 @@ def _register_choice(f: s.Function, decls: list[tuple[str, str, int]], addressed
         if t is None or kind.startswith("[") or _is_vec(t) or name in addressed or name in classes[t.scalar]:
             continue
         classes[t.scalar].append(name)
-    if len(classes[False]) <= len(AARCH64.saved_gpr) and len(classes[True]) <= len(FP_SAVED):
+    gprs = len(AARCH64.saved_gpr) + extra  # extra: the argument registers of a leaf
+    if len(classes[False]) <= gprs and len(classes[True]) <= len(FP_SAVED):
         return None
     allowed: set[str] = set()
     for fp, names in classes.items():
         ranked = sorted(names, key=lambda n: (n not in f.hot, -weight.get(n, 0.0), order[n]))
-        allowed |= set(ranked[: len(FP_SAVED) if fp else len(AARCH64.saved_gpr)])
+        allowed |= set(ranked[: len(FP_SAVED) if fp else gprs])
     return allowed
 
 
@@ -1773,10 +1823,16 @@ def _check_in_register(f: s.Function, fn: _Fn) -> list[tuple[int, str]]:
             if name in fn.addressed:
                 why = f"son adresse est prise (&{name}) : elle vit à son adresse"
             else:
-                pool, used = ("d8 à d15", fn.saved_fp) if t.scalar else ("x19 à x28", fn.saved)
+                pool, used = ("d8 à d15", list(fn.saved_fp)) if t.scalar else ("x19 à x28", list(fn.saved))
+                kind = "préservés"
+                if fn.leaf and not t.scalar:  # a leaf: the argument registers first
+                    args = sorted(
+                        {h for n, h in fn.homes.items() if isinstance(h, str) and h in (*AARCH64.arg_gpr, "x8")}
+                    )
+                    used, pool, kind = args + used, f"{', '.join(args)}, puis x19 à x28", "libres"
                 same = [n for n, h in fn.homes.items() if isinstance(h, str) and h in used]
                 why = (
-                    f"les {len(used)} registres préservés ({pool}) vont aux plus utilisées (une occurrence pèse "
+                    f"les {len(used)} registres {kind} ({pool}) vont aux plus utilisées (une occurrence pèse "
                     f"8^profondeur de boucle, @hot d'abord) : {', '.join(same)}"
                 )
             out.append((c.line, f"{label} : '{name}' en pile ([sp + {fn.slot(home)}]) : {why}"))
@@ -1800,7 +1856,14 @@ def lower(f: s.Function, signatures: dict[str, s.Function], globals_: dict[str, 
         if p.pin is not None:
             raise _not_yet(p.line, f"le paramètre '{p.name}: {p.pin}' (un registre x86)")
     decls = [(p.name, p.kind, p.line) for p in f.params] + [(d.name, d.kind, d.line) for d in _walk(f.body)]
-    fn.allowed = _register_choice(f, decls, fn.addressed)
+    fn.leaf = not _calls_before_end(f.body) and exprs.ret_kinds(f.ret) is None
+    if fn.leaf:
+        int_params = [p for p in f.params if (pt := exprs.type_of(p.kind)) is not None and not _is_float(pt)
+                and not _is_vec(pt)][: len(AARCH64.arg_gpr)]  # fmt: skip
+        taken = {p.name: AARCH64.arg_gpr[k] for k, p in enumerate(int_params)}
+        fn.arg_homes = {n: r for n, r in taken.items() if r != "x0" and n not in fn.addressed}
+        fn.leaf_pool = [r for r in (*AARCH64.arg_gpr[1:], "x8") if r not in taken.values()]
+    fn.allowed = _register_choice(f, decls, fn.addressed, extra=len(fn.arg_homes) + len(fn.leaf_pool))
     for name, kind, line in decls:
         fn.declare(name, kind, line)
     if f.ret is not None and exprs.type_of(f.ret) is None and exprs.ret_kinds(f.ret) is None:
@@ -1856,7 +1919,8 @@ def lower(f: s.Function, signatures: dict[str, s.Function], globals_: dict[str, 
                 fn.emit("str", RegOp(_view(src, t)), _slot(fn.slot(home)))
             continue
         if isinstance(home, str):
-            fn.emit("mov", RegOp(home), RegOp(src))
+            if home != src:  # a leaf's parameter stays where it arrives
+                fn.emit("mov", RegOp(home), RegOp(src))
             fn.normalize(home, t)  # AAPCS64: the upper bits of a narrow argument are undefined
         else:
             fn.normalize(src, t)

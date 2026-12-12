@@ -276,7 +276,8 @@ fn dot(a: ptr, b: ptr, n: u64) {        // a → rdi, b → rsi, n → rdx (ABI 
   Les autres raisons possibles : plus de registre libre (les variables qui passent avant sont
   nommées, avec leur registre), les registres préservés pris par d'autres variables vivantes à
   travers un appel, ou une adresse prise (`&x`). Sur aarch64, les variables entières et les
-  flottants scalaires prennent x19 à x28 et d8 à d15. Quand ils ne suffisent pas, ces registres
+  flottants scalaires prennent x19 à x28 et d8 à d15 (une fonction feuille, d'abord les registres
+  d'arguments). Quand ils ne suffisent pas, ces registres
   vont aux variables les plus utilisées, comme sur x86, et les autres vont en pile. Un vecteur y
   est sauvé en pile autour de chaque appel. Le contrat a d'abord trouvé ce défaut dans la
   fonction `run` de `examples/regvm.cl` : sur aarch64, `w` et `op`, les plus chauds de
@@ -2310,18 +2311,24 @@ sélection d'instructions est propre à la cible, pas une traduction de celle de
 ce que la machine fait autrement que le langage doit montrer :
 
 ```
-    mul x9, x21, x21                              // 5: s += i * i
-    add x20, x20, x9                              // 5: s += i * i     trois opérandes
-    add x21, x21, #1                              // 6: i += 1         la constante dans l'instruction
-    cmp x21, x19                                  // 4: i < n          seul cmp écrit les drapeaux
+    mul x9, x6, x6                                // 5: s += i * i
+    add x7, x7, x9                                // 5: s += i * i     trois opérandes
+    add x6, x6, #1                                // 6: i += 1         la constante dans l'instruction
+    cmp x6, x8                                    // 4: i < n          seul cmp écrit les drapeaux
     b.lo .Lsq_loop3                               //                   lo : inférieur non signé
     movz x9, #38188 / movk x9, #43992, lsl #16... // une constante de 64 bits, 16 bits à la fois
-    udiv x16, x9, x10 / msub x21, x16, x10, x9    // le reste : a - (a / b) * b
+    udiv x16, x9, x10 / msub x7, x16, x10, x9     // le reste : a - (a / b) * b
 ```
 
 ABI AAPCS64 : arguments dans x0-x7, résultat dans x0, adresse de retour dans x30, sauvée
 avec x29 par `stp x29, x30, [sp, #-N]!`. Les variables vivent dans x19-x28 (callee-saved :
-elles traversent les appels sans rien faire), puis dans le cadre ; les calculs intermédiaires
+elles traversent les appels sans rien faire), puis dans le cadre. Une fonction feuille (aucun
+appel, sauf un `return tail`, un seul résultat au plus) les met d'abord dans les registres
+d'arguments, sans rien sauver ni restaurer. Un paramètre reste où il arrive (x1, x2... ; x0
+est celui du résultat), les autres variables prennent x8, x7... Les arguments d'un
+`return tail` sont alors chargés comme une copie parallèle : une valeur dont le registre est
+encore lu par un argument suivant attend dans un temporaire. Sur le N2, rien ne ralentit et
+regvm passe de 180,4 à 175,4 cycles par itération simulés ; les calculs intermédiaires
 dans x9-x15, le côté le plus exigeant d'une expression d'abord ; un argument est calculé
 directement dans son registre. Un fichier qui nomme la machine x86 (`x: rax`,
 `[rsp + 8]`, `f32x8`, `target x86_64`) reste x86 : il est refusé avec une explication.
@@ -2337,8 +2344,8 @@ puis `br`, ou `cmp` / `b.eq` si les valeurs sont éparses), `goto (op) [...]`, `
 `uarch golden_cove`, seule, choisit le cœur simulé sans fixer le jeu d'instructions. Ce que la machine fait autrement se voit dans l'assembleur :
 
 ```
-    ldrsw x9, [x19, x22, lsl #2]      // s += a[i] (i32) : l'indice mis à l'échelle dans l'adresse,
-    add x21, x21, x9                  //   le chargement étend le signe lui-même
+    ldrsw x9, [x8, x6, lsl #2]        // s += a[i] (i32) : l'indice mis à l'échelle dans l'adresse,
+    add x7, x7, x9                    //   le chargement étend le signe lui-même
     adrp x9, hits                     // hits += 1 : une globale, la page de 4 Kio de son adresse...
     ldr x9, [x9, :lo12:hits]          //   ...puis les 12 bits du bas dans l'instruction
     add x9, x9, #1
@@ -2370,9 +2377,9 @@ montre ce qui diffère :
 ```
     vmovups xmm1, [rdi + rax*4]               x86 : l'index multiplié par 4 dans l'adresse,
     vfmadd231ps xmm0, xmm1, [rsi + rax*4]     un opérande en mémoire : 5 instructions par tour
-    add x9, x19, x22, lsl #2                  aarch64 : un ldr q multiplie son index par 16
+    add x9, x8, x7, lsl #2                    aarch64 : un ldr q multiplie son index par 16
     ldr q16, [x9]                             ou pas du tout : un add par tableau (gardé
-    add x10, x20, x22, lsl #2                 pour a[i + 4] : [x9, #16]), et rien en
+    add x10, x1, x7, lsl #2                   pour a[i + 4] : [x9, #16]), et rien en
     ldr q17, [x10]                            mémoire dans le calcul
     fmla v31.4s, v16.4s, v17.4s               8 instructions par tour
     faddp v0.4s, v31.4s, v31.4s / faddp s0, v0.2s   hsum : par paires, 4 -> 2 -> 1
@@ -2393,11 +2400,11 @@ pas de `movemask` : `shrn` réduit chaque lane de moitié et le masque de 128 bi
 registre général, 4 bits par octet (`examples/search.cl`) :
 
 ```
-    ldr q30, [x19, x22]                  16 octets (un index d'octets : pas d'add)
+    ldr q30, [x8, x7]                    16 octets (un index d'octets : pas d'add)
     cmeq v30.16b, v30.16b, v31.16b       0xff où s[i] == c
     shrn v30.8b, v30.8h, #4              4 bits par lane : 64 bits en tout
-    fmov x23, d30                        vers un registre général ; 0 : on continue
-    rbit x23, x23 / clz x23, x23         puis la lane : clz(rbit(m)) / 4
+    fmov x6, d30                         vers un registre général ; 0 : on continue
+    rbit x6, x6 / clz x6, x6             puis la lane : clz(rbit(m)) / 4
 ```
 
 Pour `a[i] <= x` : `fcmge` (opérandes échangés) puis `mvn`, pour qu'un NaN arrête la recherche
@@ -3306,8 +3313,8 @@ src/cpu_lang/
 - [ ] `return tail` avec des arguments sur la pile
 - [ ] Appels mutuels (`is_even` / `is_odd`) : coût absolu sous-estimé de 30 % (13,47 simulé,
   19,27 mesuré)
-- [ ] aarch64 : une fonction dont le seul appel est terminal garde ses variables dans des
-  registres callee-saved (sauvés puis restaurés pour rien)
+- [x] aarch64 : une fonction feuille (ou dont le seul appel est terminal) garde ses variables
+  dans les registres d'arguments, sans sauvegarde
 - [ ] `profile` : compter les itérations (et simuler sur les entrées réelles du programme)
 - [x] Réductions déclaratives (`s = sum(i in 0..n, unroll = U) ...`) : la boucle est générée
 - [x] Pointeurs typés (`ptr<f32>`, `a[i]`), scalaires `f32`/`f64`, `hsum`, reste de boucle visible
