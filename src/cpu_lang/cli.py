@@ -367,7 +367,8 @@ def advise(
         int | None, typer.Option("--apply", "-a", min=1, help="applique la réécriture N au fichier")
     ] = None,
     only: Annotated[
-        list[str] | None, typer.Option("--only", help="invariant, chargement, struct, inline (répétable)")
+        list[str] | None,
+        typer.Option("--only", help="invariant, chargement, struct, inline, tail, déroulage (répétable)"),
     ] = None,
 ) -> None:
     """Propose des réécritures du source, chacune avec son gain simulé, vérifiée sur la machine

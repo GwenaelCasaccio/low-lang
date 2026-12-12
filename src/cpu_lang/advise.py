@@ -50,7 +50,7 @@ class AdviseError(Exception):
 
 @dataclass
 class Rewrite:
-    kind: str  # invariant, chargement, struct, inline, tail
+    kind: str  # invariant, chargement, struct, inline, tail, déroulage
     title: str
     function: str | None  # the function whose loops it changes (None: all of them)
     text: str  # the whole source, rewritten
@@ -58,6 +58,7 @@ class Rewrite:
     layout: bool = False  # changes the layout of memory: the @data bytes no longer mean the same
     loop: tuple[str, int] | None = None  # a loop it creates (function, line): return tail to itself
     removed: list[int] = field(default_factory=list)  # lines from which the source moved up one
+    unrolled: tuple[str, int, int] | None = None  # (function, line, factor): its cycles per element
 
     def new_line(self, line: int) -> int:
         return line + sum(1 for at in self.inserted if at <= line) - sum(1 for at in self.removed if at <= line)
@@ -495,6 +496,115 @@ def tails(module: s.Module, lines: list[str]) -> Iterator[Rewrite]:
                 yield Rewrite("tail", title, None, text, removed=removed)
 
 
+UNROLL_FACTORS = (2, 4)
+INTEGERS = SCALARS - {"f32", "f64"}
+SPLIT = {"+": "+", "-": "+", "^": "^", "|": "|"}  # accumulator op -> how the partial ones join
+
+
+def _counted(loop: s.While, kinds: dict[str, str]) -> tuple[str, s.Expr] | None:
+    """(i, n) when the loop is `while (i < n) { ...; i += 1 }`, i an integer written only there,
+    n a constant or a name the loop does not write."""
+    c, body = loop.cond, loop.body
+    if not isinstance(c, s.Cond) or c.op != "<" or not isinstance(c.lhs, s.Name) or not body:
+        return None
+    i, last = c.lhs.ident, body[-1]
+    if kinds.get(i) not in INTEGERS or not isinstance(last, s.Assign) or last.target != s.Name(i):
+        return None
+    if last.op != "+" or last.value != s.Imm(1):
+        return None
+    written = _assigned(loop)
+    if written is None or not (isinstance(c.rhs, s.Imm) or (isinstance(c.rhs, s.Name) and c.rhs.ident not in written)):
+        return None
+    if any(isinstance(st, s.Assign) and st.target == s.Name(i) for st in body[:-1]):
+        return None
+    return i, c.rhs
+
+
+def _end_of(lines: list[str], start: int) -> int | None:
+    """The line of the `}` closing the block opened on line `start`."""
+    ind = _indent(lines[start - 1])
+    for k in range(start, len(lines)):
+        if _indent(lines[k]) == ind and _code(lines[k]) == "}":
+            return k + 1
+        if _code(lines[k]) and len(_indent(lines[k])) <= len(ind):
+            return None
+    return None
+
+
+def _accumulators(body: tuple[s.Stmt, ...], kinds: dict[str, str]) -> dict[str, str]:
+    """Integer names only accumulated in the body (`s += e`, read nowhere else): name -> op.
+    Not the floats: a sum split in parts rounds differently."""
+    out: dict[str, str] = {}
+    for st in body:
+        if isinstance(st, s.Assign) and isinstance(st.target, s.Name) and st.op in SPLIT:
+            name = st.target.ident
+            if kinds.get(name) in INTEGERS and name not in out:
+                out[name] = st.op
+            else:
+                out.pop(name, None)
+    for name in list(out):
+        uses = [n for st in body for n in _nodes(st) if n == s.Name(name)]
+        if len(uses) != 1:  # read elsewhere, or accumulated twice
+            del out[name]
+    return out
+
+
+def unrolls(module: s.Module, lines: list[str]) -> Iterator[Rewrite]:
+    """`while (i < n) { body; i += 1 }`, a body of assignments alone on their lines: the body
+    written U times (copy k reads i + k), then the loop as it was for the last elements. An
+    integer accumulated (`s += e`) gets U partial sums, joined after: U chains of dependency
+    instead of one."""
+    for f in _own_functions(module):
+        kinds = _kinds(f)
+        for loop in _loops(f.body):
+            if not isinstance(loop, s.While) or loop.expects or loop.vectorize or loop.threaded:
+                continue
+            counted = _counted(loop, kinds)
+            body = loop.body[:-1]
+            if counted is None or not body or not all(isinstance(st, (s.Assign, s.VarDecl)) for st in body):
+                continue
+            if (
+                not all(_alone(lines, st) for st in loop.body)
+                or _code(lines[loop.line - 1]) != f"while ({loop.cond}) {{"
+            ):
+                continue
+            if any(isinstance(n, (s.FnCall, s.Instr)) for n in _nodes(body)):
+                continue  # a call is not repeated: inline it first
+            end = _end_of(lines, loop.line)
+            if end is None:
+                continue
+            i, _ = counted
+            cond = loop.cond
+            assert isinstance(cond, s.Cond)  # _counted
+            accs = _accumulators(body, kinds)
+            local = [st.name for st in body if isinstance(st, s.VarDecl)]
+            ind, inner = _indent(lines[loop.line - 1]), _indent(lines[body[0].line - 1])
+            for factor in UNROLL_FACTORS:
+                taken: set[str] = set()
+                parts = {a: [_fresh(f, f"{a}_", taken) for _ in range(factor - 1)] for a in accs}
+                decls = [f"{ind}var {p}: {kinds[a]} = 0" for a, ps in parts.items() for p in ps]
+                main = [f"{ind}while ({dataclasses.replace(cond, lhs=s.BinOp('+', s.Name(i), s.Imm(factor - 1)))}) {{"]
+                for k in range(factor):
+                    names = {v: _fresh(f, f"{v}_", taken) for v in local}  # the loop below keeps v
+                    names |= {a: ps[k - 1] for a, ps in parts.items()} if k else {}
+                    for st in body:
+                        copy: object = _replace(st, s.Name(i), s.BinOp("+", s.Name(i), s.Imm(k))) if k else st
+                        for old, new in names.items():
+                            copy = _replace(copy, s.Name(old), s.Name(new))
+                        if isinstance(copy, s.VarDecl) and copy.name in names:
+                            copy = dataclasses.replace(copy, name=names[copy.name])
+                        main.append(f"{inner}{copy}")
+                main += [f"{inner}{i} += {factor}", f"{ind}}}"]
+                joins = [f"{ind}{a} {SPLIT[op]}= {f' {SPLIT[op]} '.join(parts[a])}" for a, op in accs.items()]
+                text = _edit(lines, {end: [lines[end - 1], *joins]}, {loop.line: decls + main})
+                # the line numbers: the declarations before the loop, which keeps its line in the main
+                # loop; the rest of the main loop and the joins shift what follows
+                inserted = [loop.line] * len(decls) + [loop.line + 1] * len(main) + [end + 1] * len(joins)
+                split = f", {len(accs)} somme(s) en {factor} parties" if accs else ""
+                title = f"déroulage ×{factor} de la boucle ligne {loop.line}{split}"
+                yield Rewrite("déroulage", title, f.name, text, inserted=inserted, unrolled=(f.name, loop.line, factor))
+
+
 # --- compile, simulate, check --------------------------------------------------
 
 
@@ -616,6 +726,7 @@ def evaluate(path: Path, ua: Uarch, *, kinds: set[str] | None = None) -> list[Ad
         *struct_orders(module, lines),
         *inlines(module, lines, original.program),
         *tails(module, lines),
+        *unrolls(module, lines),
     ]
     found = [r for r in found if kinds is None or r.kind in kinds]
     tests = _outcomes(path, text) if module.tests else None
@@ -645,6 +756,8 @@ def _best(old: Compiled, new: Compiled, rw: Rewrite) -> tuple[LoopCost | None, f
         after = new.costs.get((name, rw.new_line(line)))
         if after is None or (rw.kind == "tail" and abs(after - cycles) < 1e-9):
             continue  # a tail call changes only the loops on the way to it: not the others
+        if rw.unrolled is not None and (name, line) == rw.unrolled[:2]:
+            after /= rw.unrolled[2]  # an iteration does `factor` elements: compared per element
         if best[0] is None or abs(cycles - after) > abs(best[0].cycles - (best[1] or 0.0)):
             best = (LoopCost(name, line, cycles), after)
     return best

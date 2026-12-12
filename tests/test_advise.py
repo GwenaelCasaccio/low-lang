@@ -111,7 +111,8 @@ def test_a_struct_without_padding_is_left_alone() -> None:
 def test_the_example_four_rewrites_checked() -> None:
     found = advise.evaluate(EXAMPLE, GC)
     kinds = [a.rewrite.kind for a in found]
-    assert sorted(kinds) == ["chargement", "inline", "invariant", "struct"]
+    assert sorted(set(kinds)) == ["chargement", "déroulage", "inline", "invariant", "struct"]
+    assert kinds.count("déroulage") == 4  # scaled_sum and weighted, ×2 and ×4 (clamped_sum calls)
     assert found[0].rewrite.kind == "invariant" and found[0].gain > 0.4  # 2.0 -> 1.0 cycles
     assert all(a.ok for a in found), [(a.rewrite.title, a.checked) for a in found]
     struct = next(a for a in found if a.rewrite.kind == "struct")
@@ -154,3 +155,46 @@ def test_apply_writes_the_rewrite(tmp_path: Path) -> None:
     assert "var inv0: u64 = scale * bias + 1" in path.read_text()
     res = runner.invoke(app, ["advise", str(path), "--only", "invariant"])
     assert "aucune réécriture" in res.output  # done: nothing left to hoist
+
+
+def test_unrolling_repeats_the_body_and_splits_the_sum() -> None:
+    two, four = _found(LOOP, "unrolls")
+    assert two.unrolled == ("f", 5, 2) and four.unrolled == ("f", 5, 4)
+    assert "    var s_0: u64 = 0\n    var s_1: u64 = 0\n    var s_2: u64 = 0\n    while (i + 3 < n) {" in four.text
+    assert "        s_2 += a[i + 3] * (k * m + 3)\n        i += 4\n    }\n    while (i < n) {" in four.text
+    assert "    }\n    s += s_0 + s_1 + s_2\n    return s" in four.text
+    assert four.new_line(5) == 8  # the main loop, compared per element with the loop it replaces
+    assert four.new_line(9) == 9 + 3 + 7 + 1  # after the loop: declarations, main loop, join
+
+
+def test_unrolling_renames_the_locals_and_keeps_the_float_sums_whole() -> None:
+    src = LOOP.replace("        s += a[i] * (k * m + 3)\n", "        var t: f64 = f64(a[i])\n        x += t\n")
+    src = src.replace("    var s: u64 = 0\n", "    var s: u64 = 0\n    var x: f64 = 0.0\n")
+    two = _found(src, "unrolls")[0]
+    assert "        var t_0: f64 = f64(a[i])\n        x += t_0\n        var t_1: f64 = f64(a[i + 1])\n" in two.text
+    assert "x_" not in two.text and "somme" not in two.title  # rounded otherwise: not split
+
+
+@pytest.mark.parametrize(
+    ("change", "why"),
+    [
+        (("        i += 1\n", "        i += 2\n"), "a step other than 1"),
+        (("        i += 1\n", "        i += 1\n        n += 1\n"), "the bound written in the loop"),
+        (("while (i < n)", "while (i <= n)"), "another test"),
+        (("        s += a[i] * (k * m + 3)\n", "        s += g(a[i])\n"), "a call: inline it first"),
+        (("        s += a[i] * (k * m + 3)\n", "        if (a[i] > 3) {\n            s += 1\n        }\n"), "an if"),
+    ],
+)
+def test_what_is_not_unrolled(change: tuple[str, str], why: str) -> None:
+    src = "fn g(x: u64) -> u64 {\n    return x\n}\n" + LOOP.replace(*change)
+    assert not _found(src, "unrolls"), why
+
+
+@needs_cc
+def test_an_unrolled_loop_is_checked_and_compared_per_element(tmp_path: Path) -> None:
+    path = tmp_path / "f.cl"
+    path.write_text("@data(n = 512, a = uniform(0, 100), k = 3, m = 5)\n" + LOOP.lstrip())
+    found = advise.evaluate(path, GC, kinds={"déroulage"})
+    assert len(found) == 2 and all(a.ok for a in found), [(a.rewrite.title, a.checked) for a in found]
+    for a in found:
+        assert a.before is not None and a.after is not None and a.after < 2 * a.before.cycles  # per element

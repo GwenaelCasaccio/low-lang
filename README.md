@@ -668,7 +668,7 @@ $ cpu-lang advise examples/advise.cl
 +        s += a[i] * inv0
 ```
 
-- **Cinq réécritures**, pour commencer :
+- **Six réécritures**, pour commencer :
   - **un invariant de boucle** : un calcul dont aucune variable ne change dans la boucle est
     fait une fois, avant elle. Seulement `+ - * & | ^ << >> min max` et les conversions : une
     division pourrait faire planter le programme avant une boucle qui ne tourne jamais.
@@ -685,7 +685,24 @@ $ cpu-lang advise examples/advise.cl
     la table montre le coût de la boucle obtenue, avec « boucle » dans la colonne du gain.
     Vers une autre fonction, le gain est celui des boucles qui l'appellent (`is_odd` dans une
     boucle : 13,5 → 11,5 simulé). Le diff s'affiche même sans gain simulé : la pile ne grandit
-    plus.
+    plus ;
+  - **le déroulage**, ×2 et ×4, d'une boucle `while (i < n) { ...; i += 1 }` dont le corps
+    n'est fait que d'affectations, chacune seule sur sa ligne. Le corps est écrit U fois (la
+    copie k lit `i + k`), puis la boucle telle qu'elle était traite les derniers éléments.
+    Une somme entière (`s += e`, `s` lu nulle part ailleurs dans le corps) est coupée en U
+    parties, réunies après : U chaînes de dépendance au lieu d'une. Une somme flottante reste
+    entière : coupée, elle s'arrondirait autrement. Les variables du corps sont renommées dans
+    chaque copie. Ni appel (l'`@inline` d'abord), ni `if`. Le gain se compare par élément :
+    les cycles d'un tour de la boucle déroulée divisés par U. `weighted` :
+
+    | | Golden Cove : simulé, mesuré | Gracemont : simulé, mesuré |
+    |---|---|---|
+    | tel quel | 2,33, 2,57 | 3,35, 3,77 |
+    | ×2 | 2,33, 2,49 | 3,08, 3,51 |
+    | ×4 | 2,16, 2,43 | 2,65, 3,17 |
+
+    `scaled_sum` ne gagne rien (2,00 → 2,00) : deux `imul` par élément, le port 1 la limite,
+    pas la boucle. Le diff ne s'affiche que pour un gain.
 - **Le gain est celui du modèle** : la réécriture est compilée et ses boucles simulées à
   côté de celles du source tel qu'il est écrit. La table montre la boucle qu'elle change le
   plus. Un gain nul se montre aussi : lire `p[i].value` une fois ne change rien ici, les
@@ -3311,7 +3328,9 @@ src/cpu_lang/
 - [x] `cpu-lang profile` : cycles et IPC mesurés par boucle du source, à côté de la simulation
 - [x] `cpu-lang advise` : invariant, lecture répétée, ordre des champs, `@inline` ; gain simulé,
   vérifiées sur la machine, `--apply N`
-- [ ] `advise` : d'autres réécritures (structure de tableaux, déroulage)
+- [x] `advise` : le déroulage (×2, ×4, sommes entières coupées en parties)
+- [ ] `advise` : la structure de tableaux ; le déroulage des sommes flottantes (l'arrondi change :
+  à proposer avec une tolérance)
 - [x] Défauts en rafales : le coût ne dépend plus de la phase de la fenêtre mesurée ; prefetcher
   de page suivante sur Golden Cove
 - [x] Gracemont : la structure de 16 octets mesurée plus lente venait de `lea r, [i*2]` (sans
