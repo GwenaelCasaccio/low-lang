@@ -8,7 +8,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 
 from cpu_lang import isa
-from cpu_lang.ir import BOTTLENECKS, CODE_METRICS, IrFunction, IrInstr, IrLoop, MemOp, Program, RegOp
+from cpu_lang.ir import BOTTLENECKS, CODE_METRICS, IrFunction, IrInstr, IrLoop, LabelOp, MemOp, Program, RegOp
 from cpu_lang.registers import FLAGS, RegClass, any_reg_info
 from cpu_lang.sim import frontend, icache, memory, predictor
 from cpu_lang.sim.code import Code, CodeError, loop_code
@@ -601,6 +601,46 @@ MAX_SAMPLED_INSTRS = 20_000  # instructions simulated in the pipeline (dynamic)
 MIN_SAMPLED = 8
 
 
+def _writes_rsp(i: IrInstr) -> bool:
+    return (
+        i.mnemonic not in isa.STACK and bool(i.operands) and isinstance(i.operands[0], RegOp)
+        and i.operands[0].info.canonical == "rsp"
+    )  # fmt: skip
+
+
+def _stack_syncs(code: Code, body: list[LoweredInstr], latency: int) -> None:
+    """An explicit write of rsp (`sub rsp, 8`) after a call, ret, push or pop: the stack engine's
+    pending offset is folded into rsp first, a sync uop on its chain. Looking back in its function:
+    a stack instruction first, or the function's entry (reached by a call): the write waits
+    `latency` cycles more. In the loop, looking back wraps around the back-edge."""
+    instrs, n = code.instrs, code.loop_size
+    first = {o: k for k, o in reversed(list(enumerate(code.owner)))}
+    synced: set[int] = set()
+    for k, ins in enumerate(instrs):
+        if not _writes_rsp(ins):
+            continue
+        j = k
+        for _ in range(len(instrs)):
+            if k < n:
+                j = (j - 1) % n
+            else:
+                if j == first[code.owner[k]]:
+                    synced.add(id(ins))  # entered by a call
+                    break
+                j -= 1
+            if instrs[j].mnemonic in isa.STACK:
+                synced.add(id(ins))
+                break
+            if _writes_rsp(instrs[j]) or j == k:
+                break
+    for li in body:
+        if any(id(i) in synced for i in li.instrs):
+            for u in li.uops:
+                if "rsp" in u.writes:
+                    u.latency += latency
+            li.notes.append(f"rsp écrit après un call, ret, push ou pop : synchronisation du stack engine (+{latency})")
+
+
 def analyze_loop(
     fn: IrFunction,
     loop: IrLoop,
@@ -626,6 +666,8 @@ def analyze_loop(
         code = Code(loop.instrs(), loop.labels(), loop.label, n_loop, [fn.name] * n_loop)
     instrs = code.instrs
     body = lower_body(instrs, ua, set(code.labels.values()) - {0})
+    if ua.stack_sync_latency:
+        _stack_syncs(code, body, ua.stack_sync_latency)
     to_body = {id(i): k for k, li in enumerate(body) for i in li.instrs}
     position = [to_body[id(i)] for i in instrs]  # instruction index -> body index
 
@@ -747,12 +789,29 @@ def analyze_loop(
             fetch_factory = icache.make_fetch(ua, lines, order)
     loop_uops = sum(max(1, li.fused_uops) for li in body)
     # inner conditional branches are replayed too, taken or not (measured on Golden Cove: lsd.uops
-    # equal to the uops issued); an inner jmp only in part, a call not at all. A ret leaves the
-    # loop, like its exit (return tail: `if (n == 0) { return acc }` in the loop; measured 0.99
-    # cycle per iteration with its two taken branches, the LSD's rate)
+    # equal to the uops issued); an inner jmp only in part. A ret leaves the loop, like its exit
+    # (return tail: `if (n == 0) { return acc }` in the loop; measured 0.99 cycle per iteration
+    # with its two taken branches, the LSD's rate). A direct call is replayed with its callee
+    # (lsd.uops equal to the uops issued, 5 levels deep), when the callee is straight-line code
+    # of the program: no branch, no jmp, no call through a register or to the libc. Not a
+    # recursion: is_even / is_odd, called with i & 7 (the path changes every turn), 0 % from the LSD
     inner = [i for i in loop.instrs() if i.mnemonic in isa.CONTROL and not loop.is_back_edge(i)]
-    replayable = all(i.mnemonic in isa.BRANCHES or i.mnemonic == "ret" for i in inner)
-    lsd_ok = bool(ua.lsd_uops) and replayable and not code.callees and loop_uops <= ua.lsd_uops
+    in_callees = [i for i in instrs[code.loop_size :] if i.mnemonic in isa.CONTROL]
+    straight = all(i.mnemonic in {"call", "ret"} for i in in_callees) and fn.name not in code.callees
+    inner += in_callees
+    replayable = straight and all(
+        i.mnemonic in isa.BRANCHES
+        or i.mnemonic == "ret"
+        or (
+            i.mnemonic == "call"
+            and i.operands
+            and isinstance(i.operands[0], LabelOp)
+            and program is not None
+            and program.function(i.operands[0].label) is not None  # not the libc's (PLT)
+        )
+        for i in inner
+    )
+    lsd_ok = bool(ua.lsd_uops) and replayable and loop_uops <= ua.lsd_uops
     if source is Source.LSD and not lsd_ok:
         source = Source.AUTO  # not a loop the LSD can replay
     if source in {Source.AUTO, Source.LSD} and lsd_ok:

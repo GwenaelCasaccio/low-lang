@@ -115,6 +115,13 @@ GOLDEN_COVE = Uarch(
     # branches in a loop, 1.2 from 64 to 128, 1.8 at 256: the BTB levels, not modeled); from the
     # LSD, 2 per cycle, executed on p0 and p6 alike (uops_dispatched: 4.00 and 4.01 for 8 taken)
     taken_per_cycle=1,
+    # the LSD replays direct calls too (lsd.uops equal to the uops issued: a loop calling f1, which
+    # calls f0, up to 5 levels deep). It follows 2 taken branches inside a turn per cycle, the
+    # back-edge besides: a call to a leaf, 3 taken branches and 6 uops, 1.01 cycles per turn; each
+    # call level more, its call and its ret, 1 cycle more (2.02, 3.02 ...); 8 inner jcc taken 4.05
+    lsd_taken_per_cycle=2,
+    # the same chains with `sub rsp, 8` / `add rsp, 8` around each call: no slower than without
+    # (2.02, 3.02 ... cycles per iteration both ways): no sync cost measured (stack_sync_latency 0)
     # calibrated (calibrate's mispredict probe, bench --method tsc, i7-1260P): a xorshift bit, 50 %
     # mispredicted, 16.8-17.1 cycles per iteration measured: the simulation matches at 18
     mispredict_penalty=18,

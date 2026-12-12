@@ -11,6 +11,7 @@ from cpu_lang.sema import analyze
 from cpu_lang.sim import analyze_loop
 from cpu_lang.sim.analysis import LoopReport
 from cpu_lang.sim.code import loop_code
+from cpu_lang.sim.frontend import Source
 from cpu_lang.sim.interp import InterpError, execute
 from cpu_lang.syntax import BranchProfile, Cond, Instr, Label, Loop
 from cpu_lang.uarch import GOLDEN_COVE
@@ -198,13 +199,15 @@ def test_call_costs_two_taken_branches(examples: Path) -> None:
     program = _program(examples)
     called, inlined = _report(program, "sum_with_call"), _report(program, "sum_inlined")
     assert called.taken_per_iter == pytest.approx(3.0)
-    assert called.cycles_per_iter == pytest.approx(3.0, abs=0.1)
+    # replayed by the LSD with its callee (measured: 99 % of the uops from the LSD, 2.04 cycles):
+    # 10 uops at 6 per cycle, 2 taken branches inside the turn
+    assert called.source is Source.LSD
+    assert called.cycles_per_iter == pytest.approx(1.67, abs=0.1)
     assert inlined.cycles_per_iter < 1.5
     assert called.code is not None and called.code.callees == ["square_plus_one"]
     assert any("ajoute @inline à square_plus_one" in h for h in called.hints)
     ret = next(li for li in called.body if li.instrs[0].mnemonic == "ret")
     assert any(u.ports == frozenset({0, 6}) for u in ret.uops)  # p06, taken or not (measured)
-    # the uop cache follows one taken branch per cycle: 3 cycles for the call, the ret and the back-edge
     totals = called.sim.port_totals
     assert totals.get(0, 0.0) + totals.get(6, 0.0) >= 2.0 - 0.05
     assert all(isinstance(i, IrInstr) for i in called.code.instrs)

@@ -2996,6 +2996,35 @@ cache. Douze `add r, imm32` (7 octets, 4 par fenêtre de 32 o) coûtent 4,0 c/it
 décodeurs et 2,9 rejoués par le LSD (mesuré 2,86 à 2,92 : l'`add rax, 1` replié s'exécute aussi).
 Gracemont n'a pas de LSD dans le modèle.
 
+**Les appels dans le LSD.** Golden Cove rejoue aussi une boucle qui appelle une fonction, avec
+le corps de cette fonction : `lsd.uops` égal aux uops émises, pour une chaîne de 1 à 5 appels
+imbriqués (`f1` appelle `f0`, ...) comme pour `sum_with_call` (99 %). La fonction appelée doit
+être du code sans branchement du programme. La récursion `is_even` / `is_odd`, dont le chemin
+change à chaque tour (`i & 7`), reste à 0 % dans le LSD. Depuis le LSD, le front-end suit deux
+sauts pris par cycle à l'intérieur du tour (un `call` et son `ret`), plus le saut arrière. Le
+modèle suivait un saut par cycle depuis l'uop cache : 2 cycles par niveau d'appel au lieu de 1.
+
+Sur Gracemont, la même chaîne coûte 2 cycles par niveau, puis 4 à partir de la profondeur 2.
+Ce n'est pas le nombre de sauts : 13 `jcc` pris espacés passent à un par cycle. C'est le cadre.
+Chaque fonction de cpu-lang fait `sub rsp, 8` / `add rsp, 8` autour de son appel, pour aligner
+la pile. Écrire `rsp` après un `call` ou un `ret` force le stack engine à replier son décalage
+dans `rsp` : une uop de synchronisation sur la chaîne de `rsp`, soit 2 cycles par écriture et 4
+par niveau. Avec `push` / `pop` à la place, que le stack engine suit seul : 1 cycle par saut
+pris, sans palier. Golden Cove ne paie rien de tel. Mesuré (`perf stat`, l'autre hyperthread
+au repos ; avant, les mesures de ce cas étaient faussées par lui, du simple au double) :
+
+| profondeur (sauts pris) | 0 (3) | 1 (5) | 2 (7) | 3 (9) | 4 (11) | 5 (13) |
+|---|---:|---:|---:|---:|---:|---:|
+| Golden Cove, mesuré | 1,36 | 3,02 | 4,02 | 5,02 | 6,02 | 8,03 |
+| Golden Cove, simulé | 1,50 | 2,50 | 3,50 | 4,50 | 5,50 | 6,50 |
+| Gracemont, mesuré | 4,01 | 6,01 | 8,02 | 12,0 | 16,0 | 20,0 |
+| Gracemont, simulé | 3,00 | 5,00 | 8,00 | 12,0 | 16,0 | 20,0 |
+
+Reste sur Golden Cove un cycle entier qui va et vient selon la forme de la boucle. Un appel
+seul, `mov rdi, rbx; call f1; sub rbx, 1; jne` : 2,02 cycles. La même boucle avec un `nop` de
+plus, n'importe où : 3,02. Le LSD délivre par blocs entiers coupés aux sauts pris, d'une façon
+que le modèle (6 uops et 2 sauts pris par cycle) n'imite qu'en moyenne.
+
 **Les sauts pris depuis le LSD** : deux par cycle, pas un. Blocs espacés par `.p2align 5`,
 chacun finissant par un `jcc` toujours pris, tout rejoué par le LSD :
 
@@ -3429,9 +3458,12 @@ src/cpu_lang/
   `jmp`, `call` ou `ret` vers l'instruction suivante du code n'était pas compté comme pris
   (une boucle sans données : 1 saut pris par itération, même avec 78 appels). Version `tail`
   10,0 simulé pour 12,0 mesuré (8,0 avant) ; `run_switch` 6,59 pour 7,07 mesuré (5,31 avant)
-- [ ] Golden Cove : un appel imbriqué coûte 3,2 cycles de plus qu'un appel seul (mesuré :
-  `call` + `ret` + boucle 2,42 c, avec un appel de plus 5,58 c ; Gracemont régulier, ~1,25
-  cycle par saut pris) : pas encore modélisé
+- [x] Appels imbriqués : les « 3,2 cycles de plus » de Golden Cove venaient de l'autre
+  hyperthread (mesures du simple au double). Golden Cove rejoue les appels depuis le LSD, 2
+  sauts pris par cycle ; Gracemont paie la synchronisation du stack engine après chaque
+  `sub rsp` / `add rsp` qui suit un `call` ou un `ret` (4 cycles par niveau)
+- [ ] Golden Cove : un cycle entier selon la forme d'une boucle avec appel (2,02 ou 3,02 pour un
+  `nop` de plus), la livraison du LSD par blocs
 - [x] aarch64 : une fonction feuille (ou dont le seul appel est terminal) garde ses variables
   dans les registres d'arguments, sans sauvegarde
 - [x] `profile` : compter les itérations (sauts en arrière échantillonnés, mode précis)

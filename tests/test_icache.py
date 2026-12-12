@@ -22,7 +22,7 @@ def test_small_code_fits_everywhere(examples: Path) -> None:
     assert f is not None
     assert f.functions == 2  # the loop and square_plus_one
     assert f.fits_l1i and f.fits_dsb and f.fits_btb
-    assert r.source is Source.DSB  # auto: the code fits in the uop cache
+    assert r.source is Source.LSD  # auto: a straight-line callee, replayed with the loop (measured 99 %)
     assert r.l1i_misses_per_iter == 0
     assert r.cold is not None and r.cold.lines >= 1 and r.cold.cycles >= GOLDEN_COVE.dram_latency
 

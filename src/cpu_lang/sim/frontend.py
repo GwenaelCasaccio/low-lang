@@ -1,8 +1,9 @@
 """Front-end: how instructions reach the uop queue (IDQ) in front of rename.
 
 Three sources:
-  lsd  : the loop stream detector. A loop without inner jmp or call whose uops fit in
-         the IDQ is replayed from it (inner conditional branches too, taken or not):
+  lsd  : the loop stream detector. A loop without inner jmp or indirect call whose uops
+         (its callees' included) fit in the IDQ is replayed from it (inner conditional
+         branches and direct calls too, `lsd_taken_per_cycle` taken ones per cycle):
          `issue_width` uops/cycle, across the back-edge (the loop is unrolled in the
          queue), no uop cache, no decoders, no instruction fetch.
          The back-edge still executes on a branch port (1 taken branch per cycle).
@@ -228,7 +229,7 @@ class FrontEnd:
 
     def _lsd(self, room: int) -> list[int]:
         out: list[int] = []
-        uops = 0
+        uops = inner = 0
         turned = False
         while self.pos < len(self.stream):
             need = self.unit[self.stream[self.pos][1]].uops
@@ -249,6 +250,10 @@ class FrontEnd:
             self.pos += 1
             if self.stop[self.pos - 1]:
                 break
+            if self.taken[self.pos - 1] and not back_edge and self.ua.lsd_taken_per_cycle:
+                inner += 1  # a call, a ret, a jcc taken inside the turn
+                if inner >= self.ua.lsd_taken_per_cycle:
+                    break
         return out
 
     def _fetched(self) -> bool:

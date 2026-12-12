@@ -9,6 +9,7 @@ import pytest
 from cpu_lang import codegen, parser
 from cpu_lang.ir import IrFunction, IrInstr, Level
 from cpu_lang.sim import analyze_loop
+from cpu_lang.sim.frontend import Source
 from cpu_lang.uarch import GOLDEN_COVE
 
 from .conftest import EXAMPLES, compile_ok, compile_source
@@ -76,8 +77,10 @@ def test_a_call_in_a_loop_is_simulated() -> None:
     norm2 = program.function("norm2")
     assert norm2 is not None
     r = analyze_loop(norm2, norm2.loops()[0], GOLDEN_COVE, program=program)
-    assert r.cycles_per_iter == pytest.approx(3.0, abs=0.1)  # call, ret, back-edge: 3 taken jumps
-    assert r.bottleneck.kind == "front-end"
+    # call, ret, back-edge: 3 taken jumps, replayed by the LSD with sq (measured 1.50, bench pmu)
+    assert r.cycles_per_iter == pytest.approx(2.0, abs=0.1)
+    assert r.source is Source.LSD
+    assert r.bottleneck.kind == "dépendances"  # s += y: the vaddss chain, 2 cycles
 
 
 @pytest.mark.parametrize(
@@ -302,3 +305,34 @@ fn t(a: u64) -> u64 {
 }"""
     t = compile_ok(src).function("t")
     assert t is not None and t.allocated["c"] == "rax"
+
+
+def _chain(depth: int) -> str:
+    """f0 returns its argument, f1 .. f<depth> each call the previous one; `deep` calls f<depth>."""
+    out = ["fn f0(x: u64) -> u64 {\n    return x\n}\n"]
+    out += [f"fn f{k}(x: u64) -> u64 {{\n    return f{k - 1}(x)\n}}\n" for k in range(1, depth + 1)]
+    out.append(
+        f"@data(n = 1024)\nfn deep(n: u64) -> u64 {{\n    var s: u64 = 0\n    var i: u64 = 0\n"
+        f"    while (i < n) {{\n        s = f{depth}(i)\n        i += 1\n    }}\n    return s\n}}\n"
+    )
+    return "\n".join(out)
+
+
+@pytest.mark.parametrize(("depth", "golden_cove", "gracemont"), [(0, 1.5, 3.0), (2, 3.5, 8.0), (4, 5.5, 16.0)])
+def test_nested_calls_per_core(depth: int, golden_cove: float, gracemont: float) -> None:
+    # measured (perf stat, i7-1260P, the other hyperthread idle): Golden Cove 1.36, 4.02, 6.02, all
+    # from the LSD; Gracemont 4.01, 8.02, 16.0: each `sub rsp, 8` / `add rsp, 8` after a call or
+    # a ret waits for the stack engine's sync, 4 cycles per level on the chain through rsp
+    from cpu_lang.uarch import GRACEMONT
+
+    program = compile_ok(_chain(depth))
+    deep = program.function("deep")
+    assert deep is not None
+    r = analyze_loop(deep, deep.loops()[0], GOLDEN_COVE, program=program)
+    assert r.source is Source.LSD
+    assert r.cycles_per_iter == pytest.approx(golden_cove, abs=0.1)
+    r = analyze_loop(deep, deep.loops()[0], GRACEMONT, program=program)
+    assert r.cycles_per_iter == pytest.approx(gracemont, abs=0.1)
+    if depth >= 2:
+        assert r.bottleneck.kind == "dépendances"
+        assert any("stack engine" in n for li in r.body for n in li.notes)

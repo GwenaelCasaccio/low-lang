@@ -83,6 +83,11 @@ GRACEMONT = Uarch(
     fetch_bytes=32,
     idq_size=64,
     taken_per_cycle=1,
+    # measured (perf stat, i7-1260P): f1 .. f5 each `sub rsp, 8; call; add rsp, 8; ret`, the loop
+    # calling the deepest: 3, 5, 8, 12, 16, 20 cycles per iteration. With push / pop instead (the
+    # stack engine's own), 3, 5, 7, 9, 11, 13: one per taken branch. Each sub or add after a call
+    # or a ret waits a sync uop: 2 cycles per explicit write, 4 per level, the chain through rsp
+    stack_sync_latency=1,
     mispredict_penalty=10,  # calibrated as on Golden Cove: 16.0 cycles measured, matched at 10
     memory_renaming=True,  # measured: the same probe at 4.96 cycles, the imul alone at 4.98
     macro_fusion=False,
