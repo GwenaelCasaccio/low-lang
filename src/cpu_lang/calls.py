@@ -19,6 +19,7 @@ from cpu_lang.registers import reg_info
 from cpu_lang.target import X86_64
 
 RETURN_REGS = X86_64.return_regs
+ARG_READS = X86_64.arg_regs
 STACK_POINTER = X86_64.stack_pointer
 
 type Item = IrInstr | IrLabel
@@ -37,7 +38,7 @@ def flatten(nodes: list[IrNode]) -> list[Item]:
 
 def _calls(items: list[Item]) -> Iterator[tuple[int, IrInstr, str]]:
     for k, i in enumerate(items):
-        if isinstance(i, IrInstr) and i.mnemonic == "call" and isinstance(i.operands[0], LabelOp):
+        if isinstance(i, IrInstr) and (i.mnemonic == "call" or i.tail) and isinstance(i.operands[0], LabelOp):
             yield k, i, i.operands[0].label
 
 
@@ -72,8 +73,8 @@ def written_by(fn: IrFunction, callees: Callable[[str], set[str]]) -> set[str]:
             continue
         if i.mnemonic in {"push", "pop"} and isinstance(i.operands[0], RegOp):
             (pushed if i.mnemonic == "push" else popped).add(i.operands[0].info.canonical)
-        elif i.mnemonic == "call" and isinstance(i.operands[0], LabelOp):
-            out |= callees(i.operands[0].label)
+        elif (i.mnemonic == "call" or i.tail) and isinstance(i.operands[0], LabelOp):
+            out |= callees(i.operands[0].label)  # return tail g(x): what g writes, too
         elif i.mnemonic == "call":  # indirect: an unknown function, every caller-saved register
             out |= callees("")
         else:
@@ -120,6 +121,8 @@ def check_calls(fn: IrFunction, writes: Callable[[str], set[str]]) -> list[Diagn
     for i in items:
         if isinstance(i, IrInstr) and i.mnemonic == "call" and isinstance(i.operands[0], LabelOp):
             rw.append((set(), writes(i.operands[0].label)))
+        elif isinstance(i, IrInstr) and i.tail:  # return tail g(x): g reads its arguments
+            rw.append((set(ARG_READS), set()))
         elif isinstance(i, IrInstr):
             rw.append(reads_writes(i))
         else:

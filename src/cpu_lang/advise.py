@@ -1,12 +1,15 @@
 """`cpu-lang advise`: rewrites of the source, proposed with their simulated gain, checked.
 
 Like the passes of an optimizing compiler, but nothing changes without the user: each rewrite is
-a diff of the source, applied with `--apply N`. Four, for now:
+a diff of the source, applied with `--apply N`. Five, for now:
   - a loop invariant (`k * m + 3` in the loop, k and m never assigned there) computed once
     before the loop;
   - a repeated load (`a[i]` read twice, no store in between) read once into a variable;
   - the fields of a struct ordered by size, largest first (C's padding gone);
-  - `@inline` on a function a loop calls.
+  - `@inline` on a function a loop calls;
+  - `tail` on a `return f(x)` that can be a tail call (tailcall.py): to the function itself, the
+    recursion becomes a loop (no loop before to compare with: the loop's cost is shown); to
+    another function, a jmp instead of call + ret (the gain: that of the loops calling it).
 
 Each rewrite is compiled and its loops simulated beside those of the source as written: the gain
 is that of the model. Then it is checked on the machine: the file's tests, and each function
@@ -47,12 +50,13 @@ class AdviseError(Exception):
 
 @dataclass
 class Rewrite:
-    kind: str  # invariant, chargement, struct, inline
+    kind: str  # invariant, chargement, struct, inline, tail
     title: str
     function: str | None  # the function whose loops it changes (None: all of them)
     text: str  # the whole source, rewritten
     inserted: list[int] = field(default_factory=list)  # lines of the source before which a line was added
     layout: bool = False  # changes the layout of memory: the @data bytes no longer mean the same
+    loop: tuple[str, int] | None = None  # a loop it creates (function, line): return tail to itself
 
     def new_line(self, line: int) -> int:
         return line + sum(1 for at in self.inserted if at <= line)
@@ -73,6 +77,7 @@ class Advice:
     checked: str = ""  # what was checked, or why not
     ok: bool | None = None  # None: not checked
     error: str | None = None  # did not compile
+    created: LoopCost | None = None  # the loop the rewrite creates, its cycles per iteration
 
     @property
     def gain(self) -> float:
@@ -428,6 +433,37 @@ def inlines(module: s.Module, lines: list[str], program: Program) -> Iterator[Re
                 )
 
 
+def tails(module: s.Module, lines: list[str]) -> Iterator[Rewrite]:
+    """`return f(x)` that tailcall.py would take as `return tail f(x)`."""
+    own = {f.name: f for f in _own_functions(module)}
+    for f in own.values():
+        in_loops = {id(n) for loop in _loops(f.body) for n in _nodes(loop)}
+        arrays = {n.name for n in _nodes(f.body) if isinstance(n, s.VarDecl) and n.kind.startswith("[")}
+        for st in _nodes(f.body):
+            if not isinstance(st, s.Return) or not isinstance(call := st.value, s.FnCall) or call.mode is not None:
+                continue
+            callee = own.get(call.fn)
+            if callee is None or call.via is not None or callee.ret != f.ret or not _alone(lines, st):
+                continue
+            if len(call.args) != len(callee.params) or any(
+                isinstance(n, s.Ref) or (isinstance(n, s.Name) and n.ident in arrays) for n in _nodes(call.args)
+            ):
+                continue
+            itself = callee.name == f.name
+            if itself and (id(st) in in_loops or any(p.pin is not None for p in f.params)):
+                continue
+            if not itself and len(callee.params) > 6:  # the 7th on the stack (x86), 9th (aarch64)
+                continue
+            new = dataclasses.replace(st, value=dataclasses.replace(call, mode="tail"))
+            text = _edit(lines, {st.line: [f"{_indent(lines[st.line - 1])}{new}"]}, {})
+            if itself:
+                title = f"return tail {f.name}(...) ligne {st.line} : la récursion devient une boucle"
+                yield Rewrite("tail", title, f.name, text, loop=(f.name, f.line))
+            else:
+                title = f"return tail {call.fn}(...) ligne {st.line} : jmp au lieu de call + ret"
+                yield Rewrite("tail", title, None, text)
+
+
 # --- compile, simulate, check --------------------------------------------------
 
 
@@ -548,6 +584,7 @@ def evaluate(path: Path, ua: Uarch, *, kinds: set[str] | None = None) -> list[Ad
         *repeated_loads(module, lines),
         *struct_orders(module, lines),
         *inlines(module, lines, original.program),
+        *tails(module, lines),
     ]
     found = [r for r in found if kinds is None or r.kind in kinds]
     tests = _outcomes(path, text) if module.tests else None
@@ -561,6 +598,8 @@ def evaluate(path: Path, ua: Uarch, *, kinds: set[str] | None = None) -> list[Ad
             advice.error = str(e)
             continue
         advice.before, advice.after = _best(original, new, rw)
+        if rw.loop is not None and (cycles := new.costs.get(rw.loop)) is not None:
+            advice.created = LoopCost(*rw.loop, cycles)
         _check(advice, path, original, new, tests)
     out.sort(key=lambda a: (a.error is not None, a.ok is False, -a.gain))
     return out

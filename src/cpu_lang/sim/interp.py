@@ -981,6 +981,12 @@ def execute(
                     break
         elif m in isa.JUMPS:
             nxt = labels.get(_label(instr))
+            if code.is_back_edge(instr):  # a loop left only by return (tailcall.py)
+                end_iteration()
+                it += 1
+                if it >= max_iterations:
+                    out.truncated = True
+                    break
         elif m in isa.CALLS:
             if len(returns) >= MAX_CALL_DEPTH:
                 raise InterpError(f"récursion de plus de {MAX_CALL_DEPTH} appels: condition d'arrêt jamais vraie ?")

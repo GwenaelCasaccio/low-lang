@@ -337,9 +337,6 @@ class _ToSyntax(Transformer[Token, s.Module]):
             elif isinstance(ch[0], _HotAttr):
                 hot += tuple(n for n in ch[0].names if n not in hot)
             elif isinstance(ch[0], s.Expect):
-                if ch[0].metric != "in_register":
-                    raise ParseError(f"@expect({ch[0]}) avant fn : seulement in_register(...) ; les autres "
-                                     "contrats se placent avant une boucle", ch[0].line, 1)  # fmt: skip
                 expects.append(ch[0])
             elif isinstance(ch[0], _DataAttr):
                 items = ch[0].items
@@ -351,6 +348,11 @@ class _ToSyntax(Transformer[Token, s.Module]):
         ret = params.pop() if params and isinstance(params[-1], _RetType) else None
         if (line := _first_assert(body)) is not None:
             raise ParseError('assert : seulement dans un bloc test (test "nom" { ... })', line, 1)
+        looped = _tail_to(body, str(name))  # its loop: return tail to itself (tailcall.py)
+        for e in expects:
+            if e.metric != "in_register" and not looped:
+                raise ParseError(f"@expect({e}) avant fn : seulement in_register(...), ou un contrat de la boucle "
+                                 "d'un return tail ; les autres se placent avant une boucle", e.line, 1)  # fmt: skip
         values = tuple((k, v) for k, v in items if isinstance(v, int))
         contents = tuple((k, v) for k, v in items if isinstance(v, s.Distribution))
         return s.Function(
@@ -440,6 +442,13 @@ class _ToSyntax(Transformer[Token, s.Module]):
 
     def return_stmt(self, meta: Meta, ch: list[Any]) -> s.Return:
         return s.Return(ch[0] if ch else None, meta.line)
+
+    def tail_return(self, meta: Meta, ch: list[Any]) -> s.Return:
+        _, name, *args = ch
+        call = self.call(meta, [name, *args])
+        if not isinstance(call, s.FnCall):
+            raise ParseError(f"return tail {name}(...) : pas une fonction du programme", meta.line, meta.column)
+        return s.Return(dataclasses.replace(call, mode="tail"), meta.line)
 
     def overflow_attr(self, meta: Meta, ch: list[Token]) -> _OverflowAttr:
         return _OverflowAttr(_overflow_mode(ch[0], meta))
@@ -988,6 +997,17 @@ def _first_assert(node: object) -> int | None:
     elif dataclasses.is_dataclass(node) and not isinstance(node, type):
         children = (getattr(node, f.name) for f in dataclasses.fields(node))
     return next((line for c in children if (line := _first_assert(c)) is not None), None)
+
+
+def _tail_to(node: object, name: str) -> bool:
+    """A `return tail name(...)` somewhere in the body."""
+    if isinstance(node, s.Return):
+        return isinstance(node.value, s.FnCall) and node.value.mode == "tail" and node.value.fn == name
+    if isinstance(node, (tuple, list)):
+        return any(_tail_to(x, name) for x in node)
+    if dataclasses.is_dataclass(node) and not isinstance(node, type):
+        return any(_tail_to(getattr(node, f.name), name) for f in dataclasses.fields(node))
+    return False
 
 
 def parse(

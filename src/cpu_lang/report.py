@@ -947,14 +947,17 @@ def print_advice(console: Console, found: list[Advice], source: Path, ua: Uarch)
         where = f"{a.before.function}:{a.before.line}" if a.before else ""
         cost = f"{a.before.cycles:.2f} → {a.after:.2f}" if a.before and a.after is not None else ""
         gain = Text(f"{a.gain:+.0%}" if a.before else "", style="green" if a.gain > 0.005 else "dim")
+        if a.before is None and a.created is not None:  # a recursion become a loop: nothing to compare with
+            where, cost = f"{a.created.function}:{a.created.line}", f"→ {a.created.cycles:.2f}"
+            gain = Text("boucle", style="green")
         style = "red" if a.ok is False else ("green" if a.ok else "yellow")
         t.add_row(str(k), Text(a.rewrite.title), where, cost, gain, Text(a.checked, style=style))
     console.print(t)
     from cpu_lang.advise import diff  # noqa: PLC0415
 
     for k, a in enumerate(found, start=1):
-        if a.error is not None or a.ok is False or a.gain <= 0.005:
-            continue
+        if a.error is not None or a.ok is False or (a.gain <= 0.005 and a.rewrite.kind != "tail"):
+            continue  # a tail call: worth it without a simulated gain (no stack growing, no call)
         console.print(Text(f"{k}. {a.rewrite.title}", style="bold"))
         for line in diff(source, a)[2:]:
             style = (

@@ -25,6 +25,7 @@ from __future__ import annotations
 import dataclasses
 import os
 import struct
+from collections.abc import Iterator
 from dataclasses import dataclass, field
 
 from cpu_lang import codegen, exprs, isa
@@ -1103,13 +1104,14 @@ class _Fn:
             self.normalize(reg, t)
 
     # --- calls ----------------------------------------------------------------------------
-    def call(self, c: s.FnCall) -> Type | None:
+    def call(self, c: s.FnCall, *, tail: bool = False) -> Type | None:
         """Arguments in x0-x7 and v0-v7, counted apart (AAPCS64), each computed straight into
-        its register: nothing else lives there meanwhile. Returns the type of the result."""
+        its register: nothing else lives there meanwhile. Returns the type of the result.
+        `tail` (return tail g(x)): b g instead of bl g, the epilogue put before it later."""
         self.forget_addresses()
         sig = self.signature(c)
         spilled = [(f"q{reg[1:]}", self.vec_spill[n]) for n, reg in self.homes.items()
-                   if n in self.vec_spill and isinstance(reg, str)]  # fmt: skip
+                   if n in self.vec_spill and isinstance(reg, str) and not tail]  # fmt: skip
         for q, at in spilled:  # the vectors wait in the frame during the call
             self.emit("str", RegOp(q), _slot(at))
         kinds = [exprs.type_of(p.kind) for p in sig.params] if sig is not None else []
@@ -1130,7 +1132,10 @@ class _Fn:
                 if v.reg != AARCH64.arg_gpr[ints]:  # xzr
                     self.emit("mov", RegOp(AARCH64.arg_gpr[ints]), RegOp(v.reg))
                 ints += 1
-        if c.via is not None:  # through a variable: blr, the address in a register
+        if tail:
+            self.emit("b", LabelOp(c.fn))
+            self.out[-1] = dataclasses.replace(self.out[-1], tail=True)  # type: ignore[arg-type]
+        elif c.via is not None:  # through a variable: blr, the address in a register
             target = self.value(s.Name(c.fn), PTR, dest=None if isinstance(self.homes.get(c.fn), str) else SCRATCH)
             self.emit("blr", RegOp(target.reg))
         else:
@@ -1139,6 +1144,22 @@ class _Fn:
         for q, at in spilled:
             self.emit("ldr", RegOp(q), _slot(at))
         return exprs.type_of(sig.ret) if sig is not None and sig.ret else None
+
+    def tail_call(self, c: s.FnCall) -> None:
+        """return tail g(x): the arguments, then b g; the epilogue goes before it (_tail_epilogues),
+        g's ret returns to our caller."""
+        sig = self.signature(c)
+        arrays = set(self.arrays)
+        why = None
+        if c.via is not None:
+            why = "appel indirect, pas encore"
+        elif sig is None or sig.extern:
+            why = "fonction externe, pas encore"
+        elif any(isinstance(n, s.Ref) or (isinstance(n, s.Name) and n.ident in arrays) for n in _all(c.args)):
+            why = "une adresse locale en argument : notre cadre disparaît avant le saut"
+        if why is not None:
+            raise UnsupportedError(self.line, f"return tail {c.fn}(...) : {why}")
+        self.call(c, tail=True)
 
     # --- conditions -----------------------------------------------------------------------
     def compare(self, c: s.Cond) -> str:
@@ -1329,6 +1350,8 @@ class _Fn:
                     if not _is_float(kt):
                         self.narrowed(reg, kt, item)
                 self.emit("b", LabelOp(f".L{self.f.name}_ret"))
+            case s.Return(s.FnCall(mode="tail") as call) if call.fn != self.f.name:
+                self.tail_call(call)
             case s.Return(value):
                 if value is not None:
                     t = exprs.type_of(self.f.ret or "u64") or U64
@@ -1529,12 +1552,38 @@ class _Fn:
         start = len(self.out)
         self.place(step)
         self.block(latch)
-        self.jump(cond, top, when=True)
+        if s.is_always(cond):  # left by return or break only (tailcall.py): an unconditional back-edge
+            self.emit("b", LabelOp(top))
+        else:
+            self.jump(cond, top, when=True)
         if switch:  # ... and the latch and the test
             mark_dispatch(self.out, start)
         inner, self.out = self.out, outer
         self.out.append(IrLoop(top, inner, expects, line or self.line, role, elements))
         self.place(end)
+
+
+def _tail_epilogues(nodes: list[IrNode], epilogue: list[IrNode]) -> list[IrNode]:
+    """The epilogue (callee-saved registers, x29 and x30, the frame) before each b of a
+    return tail: the callee returns to our caller."""
+    out: list[IrNode] = []
+    for n in nodes:
+        if isinstance(n, IrLoop):
+            n.body = _tail_epilogues(n.body, epilogue)
+        elif isinstance(n, IrInstr) and n.tail:
+            out += [dataclasses.replace(e, line=n.line) if isinstance(e, IrInstr) else e for e in epilogue]
+        out.append(n)
+    return out
+
+
+def _all(node: object) -> Iterator[object]:
+    yield node
+    if isinstance(node, (tuple, list)):
+        for x in node:
+            yield from _all(x)
+    elif dataclasses.is_dataclass(node) and not isinstance(node, type):
+        for f in dataclasses.fields(node):
+            yield from _all(getattr(node, f.name))
 
 
 def _text(nodes: list[IrNode], number: int | None) -> list[str]:
@@ -1823,6 +1872,8 @@ def lower(f: s.Function, signatures: dict[str, s.Function], globals_: dict[str, 
     fn.emit("ret")
     for block in fn.cold_blocks:  # @cold: after the function's code, off the lines of the hot path
         fn.out += block
+    epilogue = fn.out[fn.out.index(IrLabel(f".L{f.name}_ret")) + 1 : -1 - sum(len(b) for b in fn.cold_blocks)]
+    fn.out[:] = _tail_epilogues(fn.out, epilogue)  # in place: the list is the body of the IrFunction
     if fn.trap_used:  # the overflow trap: SIGTRAP
         fn.place(f".L{f.name}_overflow")
         fn.emit("brk", ImmOp(1))

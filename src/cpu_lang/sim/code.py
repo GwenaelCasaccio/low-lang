@@ -36,7 +36,7 @@ class Code:
     indirect: tuple[str, ...] = ()  # possible callees of an indirect call: the functions whose address is taken
 
     def is_back_edge(self, instr: IrInstr) -> bool:
-        return instr.mnemonic in isa.BRANCHES and target(instr) == self.loop_label
+        return (instr.mnemonic in isa.BRANCHES or instr.mnemonic in isa.JUMPS) and target(instr) == self.loop_label
 
     @property
     def callees(self) -> list[str]:
@@ -87,7 +87,7 @@ def loop_code(fn: IrFunction, loop: IrLoop, program: Program | None = None) -> C
     originals = list(instrs)
     owner = [fn.name] * len(instrs)
     indirect = _indirect(instrs, program)
-    pending = [target(i) for i in instrs if i.mnemonic in isa.CALLS] + list(indirect)
+    pending = [target(i) for i in instrs if i.mnemonic in isa.CALLS or i.tail] + list(indirect)
     seen: set[str] = set()
     while pending:
         name = pending.pop(0)
@@ -115,7 +115,7 @@ def loop_code(fn: IrFunction, loop: IrLoop, program: Program | None = None) -> C
         owner += [name] * len(body)
         if not indirect and (indirect := _indirect(body, program)):
             pending += list(indirect)
-        pending += [target(i) for i in body if i.mnemonic in isa.CALLS]
+        pending += [target(i) for i in body if i.mnemonic in isa.CALLS or i.tail]  # return tail g(x): g
     return Code(instrs, labels, loop.label, size, owner, originals, indirect)
 
 
@@ -153,6 +153,6 @@ def _renamed(instr: IrInstr, function: str) -> IrInstr:
         t = instr.table
         return dataclasses.replace(instr, table=dataclasses.replace(t, targets=tuple(x + RENAMED for x in t.targets)))
     label = target(instr)
-    if label is None or instr.mnemonic in isa.CALLS or label == function:
+    if label is None or instr.mnemonic in isa.CALLS or instr.tail or label == function:
         return instr
     return dataclasses.replace(instr, operands=(LabelOp(label + RENAMED),))

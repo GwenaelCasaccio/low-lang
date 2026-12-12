@@ -142,7 +142,10 @@ call_stmt: NAME "(" [expr ("," expr)*] ")" _NL        // f(a, n): result ignored
 // inline f(a) / noinline f(a): this call copied, or not, whatever @inline says; inline call f
 CALL_MODE.2: "inline" | "noinline"
 return_stmt: "return" [expr] _NL
+           | "return" TAIL NAME "(" [expr ("," expr)*] ")" _NL -> tail_return
            | "return" "(" expr ("," expr)+ ")" _NL -> return_tuple   // return (q, r)
+// return tail f(a): the call is the function's last act, a jump (tailcall.py)
+TAIL.2: /tail(?=[ \t]+[A-Za-z_])/
 
 var_decl: "var" NAME ":" kind ["in" NAME] ["=" value] _NL   // var i: rax | var s: f32x8 [in ymm0] [= 0]
 

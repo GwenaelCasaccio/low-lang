@@ -138,6 +138,9 @@ class IrInstr:
     # @expect(dispatch_instrs <= N): on the way from a handler to the next one (the opcode, the
     # table, the indirect jump; in a match loop, its test and the statements before the match)
     dispatch_part: bool = False
+    # `return tail g(x)`: the jmp to g that replaces call + ret. The epilogue goes before it as
+    # before a ret; g's ret returns to our caller (tailcall.py)
+    tail: bool = False
 
 
 @dataclass(frozen=True)
@@ -198,7 +201,8 @@ class IrLoop:
         return out
 
     def is_back_edge(self, instr: IrInstr) -> bool:
-        return instr.mnemonic in isa.BRANCHES and _target(instr) == self.label
+        """The jump back to the start: a jcc, or a jmp for a loop left only by return (tailcall.py)."""
+        return (instr.mnemonic in isa.BRANCHES or instr.mnemonic in isa.JUMPS) and _target(instr) == self.label
 
     @property
     def has_branches(self) -> bool:

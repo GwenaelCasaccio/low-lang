@@ -3723,6 +3723,50 @@ def _return_values(low: Lowerer, values: s.Values) -> None:
             low.release(tmp)
 
 
+def tail_refusal(fn: _Fn, call: s.FnCall) -> str | None:
+    """Why `return tail g(x)` cannot be a jmp to g, or None. Self calls are loops by now
+    (tailcall.py); here, a call to another function: its arguments in registers, the epilogue,
+    then jmp g, g returning straight to our caller."""
+    callee = fn.signatures.get(call.fn)
+    if call.via is not None:
+        return "appel indirect, pas encore"
+    if callee is None:
+        return None  # reported by the call
+    if callee.extern:
+        return "fonction externe (son adresse passe par la PLT), pas encore"
+    places = arg_locations(callee.params)
+    if any(isinstance(place, int) for place in places.values()):
+        return "un argument passe par la pile : notre cadre disparaît avant le saut"
+    for a in call.args:
+        for n in _parts(a):
+            if isinstance(n, s.Ref) or (isinstance(n, s.Name) and n.ident in fn.arrays):
+                return f"une adresse locale en argument ({a}) : notre cadre disparaît avant le saut"
+    return None
+
+
+def _parts(node: object) -> Iterator[object]:
+    """The node and every node inside it."""
+    yield node
+    if dataclasses.is_dataclass(node) and not isinstance(node, type):
+        for f in dataclasses.fields(node):
+            v = getattr(node, f.name)
+            for x in v if isinstance(v, tuple) else (v,):
+                yield from _parts(x)
+
+
+def _tail_jump(fn: _Fn, stmt: s.Return, out: list[IrInstr]) -> list[IrInstr]:
+    call = stmt.value
+    assert isinstance(call, s.FnCall)
+    if (why := tail_refusal(fn, call)) is not None:
+        fn.error(stmt.line, f"return tail {call.fn}(...) : {why}")
+        return out
+    label = out[-1].operands[0]
+    jump = IrInstr("jmp", (label,), stmt.line, f"jmp {call.fn}", origin=f"{stmt}  [appel terminal : {call.fn} "
+                   "revient directement à notre appelant]", tail=True)  # fmt: skip
+    fn.track(jump)
+    return [*out[:-1], jump]
+
+
 def lower_return(fn: _Fn, stmt: s.Return) -> list[IrInstr]:
     """`return e`: e in rax / xmm0, then ret (the epilogue is added before every ret)."""
     low = _lowerer(fn, stmt.line, str(stmt))
@@ -3755,6 +3799,8 @@ def lower_return(fn: _Fn, stmt: s.Return) -> list[IrInstr]:
         callee = fn.signatures.get(stmt.value.fn)
         if callee is not None and (callee.ret is None or type_of(callee.ret) != result):
             fn.error(stmt.line, f"{stmt.value.fn} renvoie {callee.ret or 'rien'}, la fonction renvoie {result.name}")
+        elif stmt.value.mode == "tail" and out and out[-1].mnemonic == "call":
+            return _tail_jump(fn, stmt, out)
         low.out = out
     else:
         try:

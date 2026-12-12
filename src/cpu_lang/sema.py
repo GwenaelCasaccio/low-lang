@@ -6,7 +6,7 @@ import dataclasses
 from collections.abc import Iterator
 from dataclasses import dataclass, field
 
-from cpu_lang import alignment, calls, conditions, exprs, fnptrs, inline, isa, structvars
+from cpu_lang import alignment, calls, conditions, exprs, fnptrs, inline, isa, structvars, tailcall
 from cpu_lang import syntax as s
 from cpu_lang.comptime import local_names
 from cpu_lang.ir import (
@@ -1183,6 +1183,14 @@ def _lower_loop(fn: _Fn, loop: s.Loop) -> list[IrNode]:
         body.append(IrLabel(exits.next))
     body += _lower_block(fn, loop.latch)
     fn.pos = None  # the test: at the end of the body, where any variable of the loop may be live
+    if s.is_always(loop.cond):  # left by return or break only: an unconditional back-edge
+        back = IrInstr("jmp", (LabelOp(label),), loop.line, "jmp <début de boucle>")
+        fn.track(back)
+        body.append(back)
+        out_always: list[IrNode] = [IrLoop(label, body, loop.expects, loop.line, loop.role, loop.elements)]
+        if exits.end_used:
+            out_always.append(IrLabel(exits.end))
+        return out_always
     c = normalize(loop.cond)
     last = c
     while isinstance(last, s.BoolOp) and last.op == "&&":
@@ -1232,7 +1240,7 @@ def _with_frame(body: list[IrNode], size: int, line: int) -> list[IrNode]:
         for n in nodes:
             if isinstance(n, IrLoop):
                 n.body = walk(n.body)
-            elif isinstance(n, IrInstr) and n.mnemonic == "ret":
+            elif isinstance(n, IrInstr) and (n.mnemonic == "ret" or n.tail):
                 out.append(frame("add"))
             out.append(n)
         return out
@@ -1254,7 +1262,7 @@ def _with_saved(body: list[IrNode], saved: list[str], registers: dict[str, str],
         for n in nodes:
             if isinstance(n, IrLoop):
                 n.body = walk(n.body)
-            elif isinstance(n, IrInstr) and n.mnemonic == "ret":
+            elif isinstance(n, IrInstr) and (n.mnemonic == "ret" or n.tail):
                 out.extend(save("pop", r) for r in reversed(saved))
             out.append(n)
         return out
@@ -1284,7 +1292,22 @@ def _ends(stmts: tuple[s.Stmt, ...]) -> bool:
     if not stmts:
         return False
     last = stmts[-1]
+    if isinstance(last, s.Loop) and s.is_always(last.cond):  # return tail: left by its returns only
+        return not any(isinstance(n, s.Break) for n in _own_level(last.body))
     return isinstance(last, s.Return) or (isinstance(last, s.Instr) and last.mnemonic in {"ret", "jmp"})
+
+
+def _own_level(stmts: tuple[s.Stmt, ...]) -> list[s.Stmt]:
+    """The statements of a loop body, inside its ifs and matches, not inside inner loops."""
+    out: list[s.Stmt] = []
+    for st in stmts:
+        out.append(st)
+        if isinstance(st, s.If):
+            out += _own_level(st.then) + _own_level(st.orelse)
+        elif isinstance(st, s.Match):
+            for arm in st.arms:
+                out += _own_level(arm.body)
+    return out
 
 
 def _with_vzeroupper(fn: _Fn, body: list[IrNode]) -> list[IrNode]:
@@ -1299,7 +1322,7 @@ def _with_vzeroupper(fn: _Fn, body: list[IrNode]) -> list[IrNode]:
         for n in nodes:
             if isinstance(n, IrLoop):
                 n.body = walk(n.body)
-            elif isinstance(n, IrInstr) and n.mnemonic == "ret":
+            elif isinstance(n, IrInstr) and (n.mnemonic == "ret" or n.tail):
                 prev = next((p for p in reversed(out) if isinstance(p, IrInstr)), None)
                 if prev is None or prev.mnemonic != "vzeroupper":
                     if keep:
@@ -1482,6 +1505,8 @@ def front(module: s.Module) -> tuple[s.Module, list[Diagnostic]]:
         diags.append(Diagnostic(Level.ERROR, line, msg, file=f.source))
     module, inlined = inline.inline(module)  # @inline: the calls are statements of their own by now
     diags.extend(inlined)
+    module, tails = tailcall.tail_calls(module)  # return tail f(a): f itself, a loop
+    diags.extend(tails)
     return module, diags
 
 
@@ -1554,7 +1579,8 @@ def _x86(module: s.Module, diags: list[Diagnostic], avx512: bool) -> tuple[Progr
         alloc = exprs.allocate(
             f,
             clobbered,
-            strict=bool(typed),
+            # return tail g(x): no call from our frame (jmp after the epilogue), nothing lives after it
+            strict=any(call.mode != "tail" for call in typed),
             outgoing=outgoing,
             call_writes=call_writes,
             noreturn=noreturn,

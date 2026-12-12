@@ -743,9 +743,11 @@ def analyze_loop(
             fetch_factory = icache.make_fetch(ua, lines, order)
     loop_uops = sum(max(1, li.fused_uops) for li in body)
     # inner conditional branches are replayed too, taken or not (measured on Golden Cove: lsd.uops
-    # equal to the uops issued); an inner jmp only in part, a call not at all
+    # equal to the uops issued); an inner jmp only in part, a call not at all. A ret leaves the
+    # loop, like its exit (return tail: `if (n == 0) { return acc }` in the loop; measured 0.99
+    # cycle per iteration with its two taken branches, the LSD's rate)
     inner = [i for i in loop.instrs() if i.mnemonic in isa.CONTROL and not loop.is_back_edge(i)]
-    replayable = all(i.mnemonic in isa.BRANCHES for i in inner)
+    replayable = all(i.mnemonic in isa.BRANCHES or i.mnemonic == "ret" for i in inner)
     lsd_ok = bool(ua.lsd_uops) and replayable and not code.callees and loop_uops <= ua.lsd_uops
     if source is Source.LSD and not lsd_ok:
         source = Source.AUTO  # not a loop the LSD can replay

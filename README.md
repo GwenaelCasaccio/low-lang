@@ -667,7 +667,7 @@ $ cpu-lang advise examples/advise.cl
 +        s += a[i] * inv0
 ```
 
-- **Quatre réécritures**, pour commencer :
+- **Cinq réécritures**, pour commencer :
   - **un invariant de boucle** : un calcul dont aucune variable ne change dans la boucle est
     fait une fois, avant elle. Seulement `+ - * & | ^ << >> min max` et les conversions : une
     division pourrait faire planter le programme avant une boucle qui ne tourne jamais.
@@ -678,7 +678,13 @@ $ cpu-lang advise examples/advise.cl
     une variable ;
   - **l'ordre des champs d'une structure** : du plus grand au plus petit, le bourrage de C
     disparaît (`{ tag: u8, value: u64, weight: u8 }` : 24 → 16 octets) ;
-  - **`@inline`** sur une fonction qu'une boucle appelle (ni récursive, ni importée).
+  - **`@inline`** sur une fonction qu'une boucle appelle (ni récursive, ni importée) ;
+  - **`tail`** sur un `return f(x)` qui peut être un appel terminal. Vers la fonction
+    elle-même, la récursion devient une boucle. Il n'y a pas de boucle « avant » à comparer :
+    la table montre le coût de la boucle obtenue, avec « boucle » dans la colonne du gain.
+    Vers une autre fonction, le gain est celui des boucles qui l'appellent (`is_odd` dans une
+    boucle : 13,5 → 9,5 simulé). Le diff s'affiche même sans gain simulé : la pile ne grandit
+    plus.
 - **Le gain est celui du modèle** : la réécriture est compilée et ses boucles simulées à
   côté de celles du source tel qu'il est écrit. La table montre la boucle qu'elle change le
   plus. Un gain nul se montre aussi : lire `p[i].value` une fois ne change rien ici, les
@@ -807,6 +813,77 @@ Le gain n'est pas toujours là. Avec deux `imul` (x³ + 1), le modèle prévoit 
 port 1 limite une fois l'appel parti), mais la machine mesure 2,45 et 2,42 : sans `@inline`,
 elle encaisse mieux les deux sauts pris de l'appel que le modèle ne le croit. À vérifier
 avec `bench` avant de garder l'annotation.
+
+### `return tail f(x)` : l'appel terminal, écrit et vérifié
+
+`return tail f(x)` dit que l'appel est le dernier acte de la fonction. Le compilateur le
+vérifie et en tire la conséquence ; un `return f(x)` sans `tail` reste un appel
+(`examples/tail.cl`) :
+
+```
+@expect(cycles_per_iter <= 1.1)       // le contrat de la boucle que devient la fonction
+@data(n = 100000)
+fn sum_to(n: u64, acc: u64) -> u64 {
+    @cold
+    if (n == 0) {
+        return acc
+    }
+    return tail sum_to(n - 1, acc + n)
+}
+```
+```
+sum_to:
+.Lsum_to_loop0:
+    cmp rdi, 0
+    je .Lsum_to_cold0
+    add rsi, rdi                  # acc d'abord : il lit n
+    sub rdi, 1
+    jmp .Lsum_to_loop0
+```
+
+- **Vers la fonction elle-même**, la récursion devient une boucle. Chaque `return tail`
+  donne aux paramètres leurs nouvelles valeurs, toutes calculées sur les anciennes, puis
+  passe à l'itération suivante. Un paramètre est affecté dès qu'aucune valeur restant à
+  calculer ne le lit. Un cycle (`gcd(b, a % b)`) fait passer une valeur par une variable.
+  Ni `call`, ni `ret`, ni pile qui grandit : `sum_to(3000000, 0)` tourne là où la récursion
+  aurait épuisé la pile. La boucle n'a pas de test : elle n'en sort que par ses `return`, et
+  son arrière-saut est un `jmp` (un `b` sur aarch64). Le simulateur la mesure comme les
+  autres, et un `@expect` placé avant `fn` est un contrat de cette boucle.
+- **Vers une autre fonction**, l'appel devient un saut : les arguments vont dans leurs
+  registres, puis l'épilogue (registres callee-saved, cadre), puis `jmp g` au lieu de
+  `call g` + `ret`. `g` revient directement à notre appelant. Une fonction dont le seul
+  appel est terminal n'a plus de cadre à aligner pour lui. Le simulateur suit le saut dans
+  `g`, depuis une boucle qui appelle la fonction.
+- **Refusé, avec la raison** :
+  - un résultat d'un autre type, un autre nombre d'arguments ;
+  - une adresse locale en argument (`&x`, un tableau local). Dans la boucle, l'itération
+    suivante réutiliserait cette mémoire ; vers une autre fonction, notre cadre a disparu
+    avant le saut ;
+  - vers elle-même : un `return tail` dans une boucle de la fonction (pas encore), un
+    paramètre fixé dans un registre (`x: rdi` : du code brut, avec son ABI à lui) ;
+  - vers une autre fonction : une fonction externe (son adresse passe par la PLT), un appel
+    indirect, un argument passé par la pile (au-delà du 6e entier sur x86-64).
+- **`tail` reste un nom** : `var tail: u64` n'est pas touché. Le mot n'est reconnu qu'entre
+  `return` et un nom.
+- **Le cas de base garde le LSD** : le `ret` du cas de base sort de la boucle, comme une
+  sortie ordinaire. Mesuré : 0,99 cycle par itération avec ses deux sauts pris (le `jne` qui
+  contourne le `return`, le `jmp` de retour), soit le débit du LSD. Le modèle croyait à
+  2,00 (un saut pris par cycle, depuis l'uop cache) avant d'être corrigé. Avec `@cold`, un
+  seul saut pris : 1,00 simulé, 1,00 mesuré. La correction vaut pour toute boucle qui contient
+  un `return` : `sum_checked` (`examples/overflow.cl`) passe de 2,00 à 1,50 simulé, pour 1,49
+  mesuré (P-core).
+- **Deux fonctions qui s'appellent l'une l'autre** (`is_even` / `is_odd`, appelées dans une
+  boucle avec `i & 7`, mesurées par `bench`) :
+
+  | cœur | `return f(x)` simulé → mesuré | `return tail f(x)` simulé → mesuré |
+  |---|---:|---:|
+  | Golden Cove | 13,47 → 19,27 | 8,01 → 12,23 |
+  | Gracemont | 13,47 → 20,67 | 9,01 → 12,95 |
+
+  Le gain relatif est bien prévu (−40 % simulé, −37 % mesuré). Le coût absolu est
+  sous-estimé de 30 % dans les deux versions ; ce n'est pas encore expliqué.
+- **`advise` le propose** : un `return f(x)` qui pourrait être terminal reçoit la
+  réécriture `return tail f(x)`, vérifiée comme les autres.
 
 ### Variantes : une fonction par jeu d'instructions ou par cœur
 
@@ -3206,13 +3283,19 @@ src/cpu_lang/
 - [x] `cpu-lang profile` : cycles et IPC mesurés par boucle du source, à côté de la simulation
 - [x] `cpu-lang advise` : invariant, lecture répétée, ordre des champs, `@inline` ; gain simulé,
   vérifiées sur la machine, `--apply N`
-- [ ] `advise` : d'autres réécritures (appel terminal, structure de tableaux, déroulage)
+- [ ] `advise` : d'autres réécritures (structure de tableaux, déroulage)
 - [x] Défauts en rafales : le coût ne dépend plus de la phase de la fenêtre mesurée ; prefetcher
   de page suivante sur Golden Cove
 - [ ] Gracemont : une structure de 16 octets mesurée plus lente qu'une de 24 (3,83 → 4,36), le
   modèle prévoit l'inverse
-- [ ] `return tail f(x)` : un appel terminal à soi-même devient une boucle, vers une autre
-  fonction un `jmp`
+- [x] `return tail f(x)` : un appel terminal à soi-même devient une boucle, vers une autre
+  fonction un `jmp` (x86-64 et aarch64) ; proposé par `advise`
+- [ ] `return tail` : dans une boucle de la fonction, vers une fonction externe, avec des
+  arguments sur la pile ; `f(x)` suivi de `return` dans une fonction sans résultat
+- [ ] Appels mutuels (`is_even` / `is_odd`) : coût absolu sous-estimé de 30 % (13,47 simulé,
+  19,27 mesuré)
+- [ ] aarch64 : une fonction dont le seul appel est terminal garde ses variables dans des
+  registres callee-saved (sauvés puis restaurés pour rien)
 - [ ] `profile` : compter les itérations (et simuler sur les entrées réelles du programme)
 - [x] Réductions déclaratives (`s = sum(i in 0..n, unroll = U) ...`) : la boucle est générée
 - [x] Pointeurs typés (`ptr<f32>`, `a[i]`), scalaires `f32`/`f64`, `hsum`, reste de boucle visible
