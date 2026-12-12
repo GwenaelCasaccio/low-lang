@@ -72,7 +72,8 @@ class InstRecord:
     dispatch: int | None  # first execution uop dispatched
     complete: int
     retire: int
-    ports: tuple[int, ...]
+    ports: tuple[int, ...]  # one entry per cycle a port is busy (a divider: 4 for one uop)
+    uops: tuple[int, ...] = ()  # the port of each uop, once (what uops_dispatched counts)
 
 
 @dataclass
@@ -82,7 +83,8 @@ class SimResult:
     cycles_per_iter: float
     records: list[InstRecord]
     port_usage: list[dict[int, float]]  # per body index: port -> uops per iteration
-    port_totals: dict[int, float]  # port -> uops per iteration
+    port_totals: dict[int, float]  # port -> busy cycles per iteration (its pressure)
+    port_uops: dict[int, float] = field(default_factory=dict)  # port -> uops dispatched per iteration
     fetch_stall_cycles: int = 0  # front-end cycles spent waiting for code lines (whole run)
     rob_full_cycles: int = 0  # cycles the renamer waited for room in the ROB (whole run)
     miss_cycles: int = 0  # cycles with at least one L1 miss in flight
@@ -320,6 +322,7 @@ def _summarize(
                 complete,
                 inst.retire,
                 tuple(u.port for u in execs if u.port is not None for _ in range(u.uop.busy)),
+                tuple(u.port for u in execs if u.port is not None),
             )
         )
 
@@ -335,8 +338,11 @@ def _summarize(
     n_iter = iterations - start
     port_usage: list[dict[int, float]] = [{} for _ in body]
     totals: dict[int, float] = {}
+    dispatched: dict[int, float] = {}
     for r in steady:
         for p in r.ports:
             port_usage[r.idx][p] = port_usage[r.idx].get(p, 0.0) + 1.0 / n_iter
             totals[p] = totals.get(p, 0.0) + 1.0 / n_iter
-    return SimResult(iterations, cycles, cpi, records, port_usage, totals)
+        for p in r.uops:
+            dispatched[p] = dispatched.get(p, 0.0) + 1.0 / n_iter
+    return SimResult(iterations, cycles, cpi, records, port_usage, totals, dispatched)

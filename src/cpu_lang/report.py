@@ -655,7 +655,7 @@ def _print_ports(console: Console, r: WholeResult) -> None:
     )
     for col, just in [("ports", "left"), ("simulé", "right"), ("mesuré", "right"), ("écart", "right")]:
         t.add_column(col, justify=just)  # type: ignore[arg-type]
-    totals = r.report.sim.port_totals
+    totals = r.report.sim.port_uops  # uops, as the counters count them (a divider's: one, busy 4 cycles)
     for (label, _, ports), measured in zip(ua.pmu_port_events, c.ports, strict=True):
         sim = sum(totals.get(p, 0.0) for p in ports)
         got = measured / r.iterations

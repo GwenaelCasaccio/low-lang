@@ -3021,10 +3021,23 @@ au repos ; avant, les mesures de ce cas étaient faussées par lui, du simple au
 | Gracemont, mesuré | 4,01 | 6,01 | 8,02 | 12,0 | 16,0 | 20,0 |
 | Gracemont, simulé | 3,00 | 5,00 | 8,00 | 12,0 | 16,0 | 20,0 |
 
-Reste sur Golden Cove un cycle entier qui va et vient selon la forme de la boucle. Un appel
-seul, `mov rdi, rbx; call f1; sub rbx, 1; jne` : 2,02 cycles. La même boucle avec un `nop` de
-plus, n'importe où : 3,02. Le LSD délivre par blocs entiers coupés aux sauts pris, d'une façon
-que le modèle (6 uops et 2 sauts pris par cycle) n'imite qu'en moyenne.
+La règle de livraison a été choisie parmi plusieurs, sur 22 mesures. Une boucle qui appelle
+`f0` (profondeur 0) ou `f1` (profondeur 1), avec 0 à 8 `nop` de plus, et des boucles sans
+appel. Chaque cycle délivre au plus 6 uops, sans couper une instruction (un `call` fait 2
+uops), et s'arrête au 2e saut pris interne. Le saut arrière n'en fait pas partie, mais un seul
+passe par cycle. Mesuré (cycles par itération, autre hyperthread au repos) et simulé :
+
+| `nop` en plus | 0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| profondeur 0, mesuré | 1,02 | 1,23 | 1,42 | 2,02 | 2,01 | 2,02 | 2,02 | 2,28 | 2,46 |
+| profondeur 0, simulé | 1,00 | 1,33 | 1,50 | 2,00 | 2,00 | 2,00 | 2,00 | 2,33 | 2,50 |
+| profondeur 1, mesuré | 2,02 | 3,02 | 3,02 | 3,02 | 3,02 | 3,02 | 3,03 | 3,03 | 3,41 |
+| profondeur 1, simulé | 2,00 | 2,50 | 2,50 | 3,00 | 3,00 | 3,00 | 3,00 | 3,50 | 3,50 |
+
+19 points sur 22 à 0,1 cycle près. Les trois autres sont des demi-cycles en profondeur 1 : la
+machine arrondit au cycle entier là où le modèle alterne entre deux tours. Les variantes
+essayées font moins bien : compter le saut arrière, couper un `call`, finir le cycle après
+chaque `ret`, ou interdire un appel après le saut arrière.
 
 **Les sauts pris depuis le LSD** : deux par cycle, pas un. Blocs espacés par `.p2align 5`,
 chacun finissant par un `jcc` toujours pris, tout rejoué par le LSD :
@@ -3185,7 +3198,18 @@ cpu-lang bench examples/regvm.cl -f run --uarch all   # un P-core et un E-core
 - **les uops par port** (Golden Cove) : la même passe lit aussi `uops_dispatched.port_*`
   (sept compteurs, en groupes de quatre ; `pmu_port_events` dans le modèle du cœur). Un
   troisième tableau les compare aux ports où la simulation a envoyé ses uops. Gracemont n'a
-  pas ces compteurs.
+  pas ces compteurs. Validé sur les 58 boucles des exemples (`bench --method tsc`, CPU 5, son
+  autre hyperthread au repos). Le compteur compte aussi les uops rejouées ou exécutées sur le
+  mauvais chemin. Il gonfle donc avec les branchements mal prédits (`count_random` : 3,8 uops
+  simulées, 10,2 comptées), les opérations atomiques (`two_counters` : 10 contre 24) et les
+  stores qui recouvrent une lecture (`alias:shift` : p4 p9 1,0 contre 6,7). Restent 43
+  boucles, sans mauvaise prédiction, sans atomique, au même nombre d'instructions. Le total
+  d'uops y est juste (rapport médian 1,01), et 37 sur 43 sont à 20 % près, port par port. Un
+  biais demeure : p6 reçoit 0,27 uop par itération de plus que simulé, p5 et p11 0,11 de
+  moins. Deux autres choix de port font moins bien. Lier le port dès l'allocation, comme sur
+  Gracemont : écart total 1,18 par boucle contre 1,11. Préférer p6 à charge égale ne change
+  rien. Un défaut trouvé et corrigé : un diviseur compte une uop sur son port, pas ses 4
+  cycles d'occupation (`scale_div` comparé à 4,00 sur p0 pour 1,00 mesuré).
 - **la source des uops** (Golden Cove) : une passe de plus lit les cycles, `idq.mite_uops`,
   `idq.dsb_uops` et `lsd.uops` (`pmu_source_events`). Le rapport donne la part des
   décodeurs, de l'uop cache et du LSD, et la source simulée. Il signale une passe dont plus
@@ -3405,7 +3429,8 @@ src/cpu_lang/
 - [x] Charger les coûts depuis uops.info au lieu de la table manuelle
 - [x] Validation PMU : harnais de bench épinglé sur un P-core, comparaison simulé / mesuré
 - [x] Second avis llvm-mca
-- [ ] Compteurs par port (UOPS_DISPATCHED.*) pour valider la pression par port
+- [x] Compteurs par port (UOPS_DISPATCHED.*) pour valider la pression par port : 37 boucles
+  sur 43 à 20 % près, total juste ; p6 sous-estimé de 0,27 uop par itération (non expliqué)
 - [x] Simulateur de caches (L1/L2/L3, LRU, prefetchers) et tailles déclarées (`@data`)
 - [x] Prédicteur de branchement (bimodal, gshare), profils `@branch(...)` et contenus `@data(a = ...)`
 - [x] Prédicteur de type TAGE (défaut)
@@ -3468,8 +3493,8 @@ src/cpu_lang/
   hyperthread (mesures du simple au double). Golden Cove rejoue les appels depuis le LSD, 2
   sauts pris par cycle ; Gracemont paie la synchronisation du stack engine après chaque
   `sub rsp` / `add rsp` qui suit un `call` ou un `ret` (4 cycles par niveau)
-- [ ] Golden Cove : un cycle entier selon la forme d'une boucle avec appel (2,02 ou 3,02 pour un
-  `nop` de plus), la livraison du LSD par blocs
+- [ ] Golden Cove, LSD avec appels : trois demi-cycles sur 22 mesures (profondeur 1 avec 1, 2
+  ou 7 `nop` de plus : la machine arrondit au cycle entier, le modèle alterne)
 - [x] aarch64 : une fonction feuille (ou dont le seul appel est terminal) garde ses variables
   dans les registres d'arguments, sans sauvegarde
 - [x] `profile` : compter les itérations (sauts en arrière échantillonnés, mode précis)

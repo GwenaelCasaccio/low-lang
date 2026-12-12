@@ -86,3 +86,18 @@ def test_an_untyped_buffer_is_filled_at_its_access_size(examples: Path) -> None:
     data = buffers[0][1]
     high = sum(b >= 128 for b in data) / len(data)
     assert 0.45 <= high <= 0.55
+
+
+def test_a_divider_counts_one_uop_on_its_port() -> None:
+    """vdivss: one uop on p0 that holds the divider 4 cycles. Its pressure counts 4, the counters
+    one (types.cl scale_div: uops_dispatched.port_0 1.00 per iteration; compared at 4.00 before)."""
+    from cpu_lang.sim import analyze_loop
+
+    program = compile_ok(
+        "@data(n = 1024, k = 3)\nfn scale_div(a: ptr<f32>, n: u64, k: f32) {\n    var i: u64 = 0\n"
+        "    do {\n        a[i] = a[i] / k\n        i += 1\n    } while (i < n)\n}\n"
+    )
+    fn = program.functions[0]
+    r = analyze_loop(fn, fn.loops()[0], GC)
+    assert abs(r.sim.port_totals[0] - 4.0) < 0.05  # the divider busy
+    assert abs(r.sim.port_uops[0] - 1.0) < 0.05  # one uop dispatched
