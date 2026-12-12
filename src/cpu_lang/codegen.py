@@ -99,10 +99,17 @@ class _Cfi:
 
 
 def _emit(
-    nodes: list[IrNode], out: list[str], mark: Marker | None = None, *, debug: int | None = None, entry: int = 0
+    nodes: list[IrNode],
+    out: list[str],
+    mark: Marker | None = None,
+    *,
+    debug: int | None = None,
+    entry: int = 0,
+    loop_ends: bool = False,
 ) -> None:
     """`debug`: number of the source file (`.file N`) for the `.loc` lines, None: none.
-    `entry`: line of the prologue (the function's line: pushes, frame, entry copies)."""
+    `entry`: line of the prologue (the function's line: pushes, frame, entry copies).
+    `loop_ends`: a label `<loop label>_end` after each loop body (profile: address ranges)."""
     previous: list[IrInstr | None] = [None]
     prologue = [True]
     cfi = _Cfi() if debug is not None else None
@@ -114,6 +121,8 @@ def _emit(
                 out.append(f"    .p2align {LOOP_ALIGN_LOG2}")
                 out.append(f"{n.label}:")
                 walk(n.body)
+                if loop_ends:
+                    out.append(f"{n.label}_end:")
             elif isinstance(n, IrLabel):
                 out.append(f"{n.name}:")
             else:
@@ -158,9 +167,16 @@ def functions_asm(fns: list[IrFunction], mark: Marker | None = None) -> str:
 
 
 def generate(
-    program: Program, source_name: str = "<input>", *, debug: str | None = None, check_align: bool = False
+    program: Program,
+    source_name: str = "<input>",
+    *,
+    debug: str | None = None,
+    check_align: bool = False,
+    loop_ends: bool = False,
 ) -> str:
     """`debug`: path of the source, for `.file` / `.loc` (line info read by gdb, perf annotate).
+
+    `loop_ends` (cpu-lang profile): a label after each loop, its address range read back with nm.
 
     `check_align` (cpu-lang test): each `p: ptr<T> align N` is tested at the entry, before
     anything else (`test rdi, N-1` only writes flags, dead there); a misaligned address jumps
@@ -191,7 +207,7 @@ def generate(
             plans[f.name] = dwarf.plan(f)
             marks = plans[f.name].marks
             mark = lambda i, m=marks: m.get(id(i))  # noqa: E731
-        _emit(f.body, out, mark, debug=number, entry=f.line)
+        _emit(f.body, out, mark, debug=number, entry=f.line, loop_ends=loop_ends)
         out += stubs
         if debug is not None:
             out.append(f"{dwarf.end_label(f)}:")  # high_pc of the function for gdb

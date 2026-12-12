@@ -1,0 +1,345 @@
+"""`cpu-lang profile`: where the real program spends its cycles, loop by loop of the source.
+
+The program is built with its line table (`.loc`) and a label after each loop (`codegen`,
+`loop_ends`), assembled with its local labels kept (`-Wa,-L`) and linked at a fixed address
+(`-no-pie`): an address sampled by perf is then the address in the executable. `perf record`
+samples the user-space cycles and instructions on one core of each type, each sample weighted by
+its period (the kernel throttles a fast rate: counting samples would undercount); each sample
+goes to the innermost loop whose address range holds it, its line read by addr2line. The hot
+loops are simulated: the model says what limits them. Measured cycles over measured instructions
+give the loop's IPC; the simulated instructions per iteration divided by it, the cycles per
+iteration measured (an estimate: the iterations themselves are not counted).
+
+A program with a `main` runs with the arguments given; otherwise `-f f` runs the function with
+its @data through the bench harness, again and again."""
+
+from __future__ import annotations
+
+import os
+import shutil
+import subprocess
+import tempfile
+from collections import Counter
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from cpu_lang import bench, codegen
+from cpu_lang.ir import IrFunction, IrLoop, Program
+from cpu_lang.sim import analyze_loop
+from cpu_lang.sim.analysis import LoopReport
+from cpu_lang.target import TARGETS
+from cpu_lang.uarch import Uarch
+
+FREQUENCY = 4000  # samples per second and per event (perf_event_max_sample_rate: 20 000 here)
+MAX_RATE = Path("/proc/sys/kernel/perf_event_max_sample_rate")
+CALLS_CYCLES = 1_000_000_000  # -f: the calls of the function, about this long
+SIMULATED = 200
+
+
+class ProfileError(Exception):
+    pass
+
+
+@dataclass
+class Spot:
+    """A loop of the program (loop None: the function outside its loops)."""
+
+    function: IrFunction
+    loop: IrLoop | None
+    depth: int = 0
+    own: int = 0  # cycles in its body, not in a loop inside it
+    instructions: int = 0  # retired there
+    total: int = 0  # cycles with the loops inside it
+    lines: Counter[tuple[str, int]] = field(default_factory=Counter)  # cycles per source line
+    report: LoopReport | None = None
+    error: str | None = None  # not simulated: why
+
+    @property
+    def ipc(self) -> float | None:
+        return self.instructions / self.own if self.own and self.instructions else None
+
+    @property
+    def measured_per_iter(self) -> float | None:
+        """Simulated instructions per iteration over the measured IPC; None when the loop calls
+        (the callee's instructions are counted in the callee) or was not simulated."""
+        r = self.report
+        if r is None or self.ipc is None or self.loop is None:
+            return None
+        if any(i.mnemonic == "call" for i in self.loop.instrs()):
+            return None
+        per_iter = sum(len(li.instrs) * w for li, w in zip(r.body, r.weights, strict=False))
+        return per_iter / self.ipc if per_iter else None
+
+    @property
+    def where(self) -> str:
+        if self.loop is None:
+            return f"{self.function.name} (hors boucles)"
+        return f"{self.function.name}:{self.loop.line}"
+
+
+@dataclass
+class Profile:
+    uarch: Uarch
+    cpu: int
+    samples: int  # cycle samples of the process (user space)
+    cycles: int  # their periods summed
+    instructions: int
+    outside: int  # cycles in the libc, the loader, the harness: not code of the program
+    spots: list[Spot]
+    elapsed: float = 0.0  # seconds, perf included
+
+    def ranked(self) -> list[Spot]:
+        return sorted((s for s in self.spots if s.own), key=lambda s: -s.own)
+
+
+@dataclass
+class Built:
+    exe: Path
+    args: list[str]
+
+
+def _cc() -> str:
+    cc = shutil.which("cc") or shutil.which("gcc") or shutil.which("clang")
+    if cc is None:
+        raise ProfileError("aucun compilateur C trouvé (cc, gcc, clang)")
+    return cc
+
+
+def build(program: Program, source: Path, workdir: Path, function: str | None, args: list[str]) -> Built:
+    """The executable to sample: the program itself (its main), or the harness around `function`."""
+    if not TARGETS[program.target].native:
+        raise ProfileError(f"{program.target} : perf échantillonne la machine, la cible doit être la sienne")
+    text = codegen.generate(program, source.name, debug=str(source.resolve()), loop_ends=True)
+    if function is None:
+        if program.function("main") is None:
+            raise ProfileError("pas de main : profile une fonction avec ses @data (-f f)")
+        (workdir / "program.s").write_text(text)
+        exe = workdir / "program"
+        cmd = [_cc(), "-no-pie", "-Wa,-L", "-o", str(exe), str(workdir / "program.s")]
+        res = subprocess.run(cmd, capture_output=True, text=True, check=False)
+        if res.returncode != 0:
+            raise ProfileError(f"édition de liens échouée :\n{res.stderr}")
+        return Built(exe, args)
+    fn = program.function(function)
+    if fn is None:
+        raise ProfileError(f"pas de fonction {function}")
+    if not fn.data:
+        raise ProfileError(f"{function} : sans @data, rien pour l'appeler (ou profile le programme par son main)")
+    try:
+        exe, data = bench.build_whole(program, fn, workdir, text=text, flags=("-no-pie", "-Wa,-L"))
+    except bench.BenchError as e:
+        raise ProfileError(str(e)) from e
+    return Built(exe, [str(data), str(_calls(program, fn)), "1"])  # calls, one trial
+
+
+def _calls(program: Program, fn: IrFunction) -> int:
+    """Enough calls for about CALLS_CYCLES cycles in the function (its loops' iterations counted
+    by the interpreter, ~2 cycles each): the harness's own clock calibration then weighs little."""
+    try:
+        iterations = sum(bench._iterations(program, fn, lp) for lp in bench._top_loops(fn))
+    except Exception:  # the interpreter could not run it: a fixed count
+        iterations = 0
+    return max(10, min(10_000_000, CALLS_CYCLES // max(2 * iterations, 1000)))
+
+
+def _event(ua: Uarch, name: str) -> str:
+    if (Path("/sys/devices") / ua.pmu_device).is_dir():
+        return f"{ua.pmu_device}/{name}/u"  # hybrid: the counter of this core type
+    return f"{name}:u"
+
+
+def core_of(ua: Uarch) -> int:
+    _, cpus = bench.performance_cores(ua.pmu_device)
+    return cpus[min(2, len(cpus) - 1)]  # not the first CPU, which handles more interrupts
+
+
+def available(ua: Uarch) -> bool:
+    """This machine has cores of this type (or is not hybrid and runs this model's ISA)."""
+    if (Path("/sys/devices") / ua.pmu_device).is_dir():
+        return True
+    return not any(Path("/sys/devices").glob("cpu_*")) and TARGETS[ua.isa].native
+
+
+@dataclass(frozen=True)
+class Sample:
+    cycles: bool  # else instructions
+    period: int
+    ip: int
+
+
+def _frequency() -> int:
+    try:
+        limit = int(MAX_RATE.read_text())
+    except OSError, ValueError:
+        return FREQUENCY
+    return max(100, min(FREQUENCY, limit // 4))  # two events, and room before the kernel throttles
+
+
+def record(built: Built, ua: Uarch, cpu: int, workdir: Path) -> tuple[list[Sample], float]:
+    """The samples (cycles and instructions, user space), and the run's duration (seconds)."""
+    perf = shutil.which("perf")
+    if perf is None:
+        raise ProfileError("perf introuvable (paquet linux-tools)")
+    bench.check_permissions()
+    data = workdir / f"perf-{cpu}.data"
+    run = [str(built.exe), *built.args]
+    if (taskset := shutil.which("taskset")) is not None:
+        run = [taskset, "-c", str(cpu), *run]
+    events = ",".join(_event(ua, e) for e in ("cycles", "instructions"))
+    cmd = [perf, "record", "-q", "-e", events, "-F", str(_frequency()), "-o", str(data), "--", *run]
+    start = os.times().elapsed
+    res = subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=3600)
+    elapsed = os.times().elapsed - start
+    if res.returncode != 0 or not data.exists():
+        raise ProfileError(f"perf record échoué ({res.returncode}) : {res.stderr.strip()[-600:]}")
+    script = subprocess.run(
+        [perf, "script", "-i", str(data), "-F", "period,event,ip"],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=600,
+    )
+    if script.returncode != 0:
+        raise ProfileError(f"perf script échoué : {script.stderr.strip()[-600:]}")
+    return parse_script(script.stdout), elapsed
+
+
+def parse_script(text: str) -> list[Sample]:
+    """`perf script -F period,event,ip`: "  51 cpu_core/instructions/u:  77de9791a970"."""
+    samples: list[Sample] = []
+    for line in text.splitlines():
+        parts = line.split()
+        if len(parts) == 3 and parts[0].isdigit():
+            samples.append(Sample("cycles" in parts[1], int(parts[0]), int(parts[2], 16)))
+    return samples
+
+
+@dataclass
+class _Range:
+    lo: int
+    hi: int
+    spot: Spot
+
+
+def _symbols(exe: Path) -> dict[str, tuple[int, int]]:
+    """Symbol -> (address, size): nm -S, the local labels included (-Wa,-L)."""
+    res = subprocess.run(["nm", "-S", str(exe)], capture_output=True, text=True, check=True)
+    out: dict[str, tuple[int, int]] = {}
+    for line in res.stdout.splitlines():
+        parts = line.split()
+        if len(parts) == 4:
+            out[parts[3]] = (int(parts[0], 16), int(parts[1], 16))
+        elif len(parts) == 3:
+            out.setdefault(parts[2], (int(parts[0], 16), 0))
+    return out
+
+
+def _nested(fn: IrFunction) -> list[tuple[IrLoop, int]]:
+    """The loops of fn, outer before inner, with their depth."""
+    out: list[tuple[IrLoop, int]] = []
+
+    def walk(nodes: list[object], depth: int) -> None:
+        for n in nodes:
+            if isinstance(n, IrLoop):
+                out.append((n, depth))
+                walk(n.body, depth + 1)  # type: ignore[arg-type]
+
+    walk(fn.body, 0)  # type: ignore[arg-type]
+    return out
+
+
+def _ranges(program: Program, exe: Path) -> tuple[list[_Range], list[Spot]]:
+    """Address ranges of the functions and their loops, innermost last."""
+    symbols = _symbols(exe)
+    ranges: list[_Range] = []
+    spots: list[Spot] = []
+    for fn in program.functions:
+        if fn.name not in symbols:
+            continue
+        lo, size = symbols[fn.name]
+        whole = Spot(fn, None)
+        spots.append(whole)
+        ranges.append(_Range(lo, lo + size, whole))
+        for loop, depth in _nested(fn):
+            start, end = symbols.get(loop.label), symbols.get(f"{loop.label}_end")
+            if start is None or end is None:
+                continue
+            spot = Spot(fn, loop, depth + 1)
+            spots.append(spot)
+            ranges.append(_Range(start[0], end[0], spot))
+    return ranges, spots
+
+
+def _lines(exe: Path, addresses: list[int]) -> dict[int, tuple[str, int]]:
+    if not addresses or shutil.which("addr2line") is None:
+        return {}
+    text = "\n".join(hex(a) for a in addresses)
+    res = subprocess.run(["addr2line", "-e", str(exe)], input=text, capture_output=True, text=True, check=False)
+    out: dict[int, tuple[str, int]] = {}
+    for a, where in zip(addresses, res.stdout.splitlines(), strict=False):
+        path, _, line = where.rpartition(":")
+        number = line.split()[0] if line else ""
+        if number.isdigit() and number != "0":
+            out[a] = (path, int(number))
+    return out
+
+
+def attribute(program: Program, exe: Path, samples: list[Sample]) -> tuple[list[Spot], int]:
+    """Each sample to the innermost loop holding it; the cycles outside the program counted."""
+    ranges, spots = _ranges(program, exe)
+    cycles: Counter[int] = Counter()
+    instructions: Counter[int] = Counter()
+    for s in samples:
+        (cycles if s.cycles else instructions)[s.ip] += s.period
+    outside = 0
+    where: dict[int, Spot] = {}
+    for ip in cycles.keys() | instructions.keys():
+        holding = [r for r in ranges if r.lo <= ip < r.hi]
+        if not holding:
+            outside += cycles[ip]
+            continue
+        inner = max(holding, key=lambda r: (r.spot.depth, -(r.hi - r.lo)))
+        inner.spot.own += cycles[ip]
+        inner.spot.instructions += instructions[ip]
+        for r in holding:
+            if r.spot.function is inner.spot.function:
+                r.spot.total += cycles[ip]
+        if cycles[ip]:
+            where[ip] = inner.spot
+    for ip, line in _lines(exe, sorted(where)).items():
+        where[ip].lines[line] += cycles[ip]
+    return spots, outside
+
+
+def simulate(spot: Spot, program: Program, ua: Uarch) -> None:
+    if spot.loop is None:
+        return
+    try:
+        spot.report = analyze_loop(spot.function, spot.loop, ua, SIMULATED, program=program, repeated=True)
+    except Exception as e:  # any limit of the model: said, the profile goes on
+        spot.error = str(e).splitlines()[0] if str(e) else type(e).__name__
+
+
+def profile(
+    program: Program,
+    source: Path,
+    ua: Uarch,
+    *,
+    function: str | None = None,
+    args: list[str] | None = None,
+    cpu: int | None = None,
+    top: int = 6,
+) -> Profile:
+    with tempfile.TemporaryDirectory(prefix="cpu-lang-profile-") as tmp:
+        workdir = Path(tmp)
+        built = build(program, source, workdir, function, list(args or []))
+        cpu = core_of(ua) if cpu is None else cpu
+        samples, elapsed = record(built, ua, cpu, workdir)
+        spots, outside = attribute(program, built.exe, samples)
+    total = sum(s.period for s in samples if s.cycles)
+    count = sum(1 for s in samples if s.cycles)
+    retired = sum(s.period for s in samples if not s.cycles)
+    result = Profile(ua, cpu, count, total, retired, outside, spots, elapsed)
+    for spot in result.ranked()[:top]:
+        simulate(spot, program, ua)
+    return result

@@ -59,6 +59,7 @@ uv run cpu-lang sim   examples/stream.cl --no-prefetch --cold  # sans prefetcher
 uv run cpu-lang tui   examples/branch.cl       # vue interactive (Textual)
 uv run cpu-lang explore examples/expr.cl -f dot --set U=1,2,4,8 --per "8*U"  # compare des planifications
 uv run cpu-lang bench examples/dot.cl          # mesure sur le CPU réel (compteurs PMU, ou TSC sans droits)
+uv run cpu-lang profile examples/luavm.cl fib.lbc   # le programme réel sous perf, ses cycles par boucle
 uv run cpu-lang uarch info vfmadd231ps         # coûts mesurés d'une instruction, toutes formes
 uv run cpu-lang uarch import-uops              # régénère les données depuis uops.info
 ```
@@ -643,6 +644,48 @@ $ cpu-lang explore examples/expr.cl -f dot --set U=1,2,4,6,8,12,16 --per "8*U"
 Sur Golden Cove, 6 accumulateurs suffisent : au-delà, les 3 ports de load limitent. Sur
 Gracemont (`--uarch gracemont`), 4 suffisent. À coût égal, la variante qui utilise le moins
 de registres est retenue.
+
+### `cpu-lang profile` : les cycles du programme réel, boucle par boucle
+
+`bench` mesure une boucle avec ses `@data`. `profile` exécute le programme entier, avec ses
+vraies entrées, sous `perf record`, et ramène ce qu'il mesure aux boucles du source :
+
+```
+$ cpu-lang profile examples/luavm.cl sieve.lbc
+Golden Cove (CPU 2) : 1646 M cycles mesurés, IPC 4.13, 2406 échantillons, 0.65 s
+  part   boucle    lignes chaudes                   IPC   c/itér. simulé   c/itér. mesuré*   goulot simulé
+   98%   run:142   590 (23%), 561 (10%), 615 (4%)   4.20             3.99        4.15 (+4%)   dépendances (...)
+run:142 (98% des cycles du programme)
+  → La chaîne de dépendances (ligne 161, 169, 170) impose 3.8 c/itér. ...
+Gracemont (CPU 10) : 1697 M cycles mesurés, IPC 4.01, ...
+```
+
+- **Les arguments après le fichier** vont au programme (un `main`). Sans `main`, `-f f`
+  appelle `f` avec ses `@data` par le harnais de `bench`, assez de fois pour un milliard de
+  cycles environ.
+- **Un cœur de chaque type** de la machine (P-core, E-core), ou celui de `-u`.
+- **Le programme est assemblé** avec sa table de lignes (`.loc`) et une étiquette après chaque
+  boucle (`.Lf_loop0_end`), ses étiquettes locales gardées (`-Wa,-L`), lié à adresse fixe
+  (`-no-pie`) : une adresse échantillonnée par perf est celle de l'exécutable. Chaque
+  échantillon va à la boucle la plus intérieure qui le contient. Ses lignes viennent
+  d'addr2line. Le code n'est pas modifié : seuls des symboles s'ajoutent.
+- **Cycles et instructions** (espace utilisateur) sont échantillonnés, chaque échantillon
+  pesé par sa période. Le noyau limite le nombre d'échantillons par seconde
+  (`perf_event_max_sample_rate`) : à période fixe, compter les échantillons sous-estimait
+  les cycles de luavm d'un facteur 7.
+- **L'IPC mesuré de la boucle** divise les instructions par itération simulées : ce sont les
+  cycles par itération mesurés, sans compter les itérations. `sum_inlined` (control.cl) :
+  1,56 par ce calcul, 1,57 mesuré par `bench`. Rien quand la boucle appelle une fonction :
+  les instructions de l'appelée sont comptées chez elle.
+- **Les boucles chaudes sont simulées**, et les pistes du rapport de `sim` suivent les trois
+  premières.
+- **Limites** :
+  - la simulation d'une boucle utilise les `@data` de sa fonction, pas les entrées du
+    programme : celle de luavm simule fib, même quand le programme exécute sieve ;
+  - l'IPC d'une petite région (une fonction de quelques instructions) dérive : un
+    échantillon d'instructions tombe parfois quelques instructions plus loin que celle qui
+    l'a provoqué (skid) ;
+  - x86-64 seulement (perf échantillonne la machine elle-même).
 
 ### `@inline` : recopier une fonction à la place de ses appels
 
@@ -3087,7 +3130,9 @@ src/cpu_lang/
 - [ ] Choix de la variante à l'exécution (type de cœur), pour un programme épinglé
 - [x] `@inline` (fonctions typées et en registres), contrat `calls_per_iter`
 - [x] `inline f(x)` / `noinline f(x)` sur un seul appel ; `return` dans une boucle recopiée
-- [ ] `cpu-lang profile` (points chauds mesurés, ramenés aux boucles du source), puis `advise`
+- [x] `cpu-lang profile` : cycles et IPC mesurés par boucle du source, à côté de la simulation
+- [ ] `cpu-lang advise` : conseils classés par gain simulé, réécritures proposées en diff
+- [ ] `profile` : compter les itérations (et simuler sur les entrées réelles du programme)
 - [x] Réductions déclaratives (`s = sum(i in 0..n, unroll = U) ...`) : la boucle est générée
 - [x] Pointeurs typés (`ptr<f32>`, `a[i]`), scalaires `f32`/`f64`, `hsum`, reste de boucle visible
 - [x] Réductions `max`, `min` (`hmax`, `hmin`, `splat`) ; coût par élément des boucles générées

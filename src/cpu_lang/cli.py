@@ -15,6 +15,7 @@ from rich.text import Text
 from cpu_lang import bench as bench_mod
 from cpu_lang import calibrate as calibrate_mod
 from cpu_lang import codegen, mca, parser, report, sema, variants
+from cpu_lang import profile as profile_mod
 from cpu_lang.ir import IrFunction, IrLoop, Level, Program
 from cpu_lang.report import print_bench, print_diagnostics, print_loop, print_whole
 from cpu_lang.sim import analyze_loop
@@ -355,6 +356,45 @@ def sim(  # noqa: PLR0917 - typer maps parameters to CLI options
         console.print("[yellow]aucune boucle à simuler[/]")
     if failed and strict:
         raise typer.Exit(1)
+
+
+@app.command(context_settings={"allow_extra_args": True, "ignore_unknown_options": True})
+def profile(  # noqa: PLR0917 - typer maps parameters to CLI options
+    ctx: typer.Context,
+    file: FileArg,
+    uarch: SimUarchOpt = None,
+    function: Annotated[
+        str | None, typer.Option("--function", "-f", help="la fonction, appelée avec ses @data (sans main)")
+    ] = None,
+    top: Annotated[int, typer.Option("--top", "-n", min=1, help="boucles affichées et simulées")] = 6,
+    cpu: Annotated[int | None, typer.Option(help="le CPU (sinon un cœur de chaque type)")] = None,
+    overflow_check: OverflowOpt = False,
+) -> None:
+    """Exécute le programme sous perf et ramène ses cycles aux boucles du source, chacune à côté
+    de ce qu'en dit la simulation. Les arguments après le fichier vont au programme :
+
+        cpu-lang profile examples/luavm.cl fib.lbc
+
+    Sans `-u`, un cœur de chaque type de la machine (P-core et E-core)."""
+    program, ua = _load(file, None if uarch in (None, "all") else uarch, None, overflow_check)
+    if uarch in (None, "all"):
+        cores = [c for c in for_target(program.target) if profile_mod.available(c)] or [ua]
+    else:
+        cores = [ua]
+    programs = _per_core(file, cores, ua, program, target=None, overflow_check=overflow_check)
+    for core in cores:
+        try:
+            with console.status(f"{file.name} sous perf ({core.name})..."):
+                prof = profile_mod.profile(
+                    programs[core.key], file, core, function=function, args=ctx.args, cpu=cpu, top=top
+                )
+        except profile_mod.ProfileError as e:
+            err.print(f"[bold red]erreur:[/] {e}")
+            raise typer.Exit(1) from e
+        except bench_mod.BenchError as e:
+            err.print(f"[bold red]erreur:[/] {e}")
+            raise typer.Exit(2) from e
+        report.print_profile(console, prof, file, top=top)
 
 
 @app.command()

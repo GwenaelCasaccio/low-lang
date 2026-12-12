@@ -518,7 +518,11 @@ def _without_main(asm: str) -> str:
     return re.sub(r"(?m)(?<![\w.])main(?=\b(?![.\w]))", "cpulang_program_main", asm)
 
 
-def build_whole(program: Program, fn: IrFunction, workdir: Path) -> tuple[Path, Path]:
+def build_whole(
+    program: Program, fn: IrFunction, workdir: Path, *, text: str | None = None, flags: tuple[str, ...] = ()
+) -> tuple[Path, Path]:
+    """The harness around fn. `text`: the program's assembly (profile: with its line table and
+    loop labels), `flags`: for the C compiler (profile: -no-pie, -Wa,-L)."""
     kinds, values, buffers = _harness_args(fn)
     machine = TARGETS[fn.target]
     if machine.native:
@@ -545,12 +549,13 @@ def build_whole(program: Program, fn: IrFunction, workdir: Path) -> tuple[Path, 
         .replace("@BUF_STRIDE@", ", ".join(str(fn.data.get(f"{n}.stride", 0)) for n, _, _ in buffers) or "0")
     )
     (workdir / "harness.c").write_text(harness)
-    (workdir / "kernel.s").write_text(_without_main(codegen.generate(program)) + _globals_asm(fn))
+    asm = codegen.generate(program) if text is None else text
+    (workdir / "kernel.s").write_text(_without_main(asm) + _globals_asm(fn))
     data = workdir / "data.bin"
     data.write_bytes(b"".join(b for _, b, _ in buffers))
     exe = workdir / "bench"
     res = subprocess.run(
-        [cc, "-O2", "-o", str(exe), str(workdir / "harness.c"), str(workdir / "kernel.s")],
+        [cc, "-O2", *flags, "-o", str(exe), str(workdir / "harness.c"), str(workdir / "kernel.s")],
         capture_output=True,
         text=True,
         check=False,

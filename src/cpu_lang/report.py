@@ -15,8 +15,11 @@ from cpu_lang.ir import Diagnostic, Level, Program
 from cpu_lang.mca import McaResult
 
 if TYPE_CHECKING:
+    from pathlib import Path
+
     from cpu_lang.calibrate import Estimate
     from cpu_lang.explore import Point
+    from cpu_lang.profile import Profile
     from cpu_lang.uarch.model import Uarch
 from cpu_lang.sim.analysis import USEFUL_HINT, LoopReport
 from cpu_lang.sim.frontend import Source
@@ -850,3 +853,75 @@ def _with_cpus(r: object) -> str:
     """@data(threads = N): the CPUs of the other threads, after the measured one."""
     others = getattr(r, "with_cpus", ())
     return " + " + ", ".join(map(str, others)) if others else ""
+
+
+def print_profile(console: Console, prof: Profile, source: Path, *, top: int = 6, hints: int = 3) -> None:
+    """Where the measured cycles went, loop by loop, beside what the model says of each loop."""
+    ua = prof.uarch
+    ipc = prof.instructions / prof.cycles if prof.cycles else 0.0
+    inside = prof.cycles - prof.outside
+    head = (
+        f"{ua.name} (CPU {prof.cpu}) : {prof.cycles / 1e6:.0f} M cycles mesurés, IPC {ipc:.2f}, "
+        f"{prof.samples} échantillons, {prof.elapsed:.2f} s"
+    )
+    console.print(Text(head, style="bold"))
+    if not inside:
+        console.print("[yellow]aucun échantillon dans le code du programme : s'est-il exécuté ?[/]")
+        return
+    if prof.outside:
+        console.print(
+            Text(
+                f"{prof.outside / prof.cycles:.0%} hors du programme (libc, chargeur, harnais) ; "
+                "les parts ci-dessous sont celles de son code",
+                style="dim",
+            )
+        )
+    t = Table(box=box.SIMPLE_HEAD, padding=(0, 1))
+    t.add_column("part", justify="right", style="bold")
+    t.add_column("boucle", no_wrap=True)
+    t.add_column("lignes chaudes", style="dim")
+    t.add_column("IPC", justify="right")
+    t.add_column("c/itér. simulé", justify="right")
+    t.add_column("c/itér. mesuré*", justify="right")
+    t.add_column("goulot simulé")
+    ranked = prof.ranked()
+    root = str(source.resolve())
+
+    def line_name(path: str, line: int) -> str:
+        return str(line) if path == root else f"{Path(path).name}:{line}"
+
+    for spot in ranked[:top]:
+        lines = ", ".join(
+            f"{line_name(path, n)} ({count / spot.own:.0%})" for (path, n), count in spot.lines.most_common(3)
+        )
+        bound: str | Text = ""
+        sim = measured = ""
+        if spot.report is not None:
+            b = spot.report.bottleneck
+            sim, bound = f"{spot.report.cycles_per_iter:.2f}", f"{b.kind} ({b.detail})" if b.detail else b.kind
+            if (m := spot.measured_per_iter) is not None:
+                gap = m / spot.report.cycles_per_iter - 1 if spot.report.cycles_per_iter else 0.0
+                measured = f"{m:.2f} ({gap:+.0%})"
+        elif spot.error is not None:
+            sim, bound = "—", Text(spot.error[:60], style="red")
+        ipc_text = f"{spot.ipc:.2f}" if spot.ipc is not None else ""
+        t.add_row(f"{spot.own / inside:.0%}", spot.where, lines, ipc_text, sim, measured, bound)
+    rest = sum(s.own for s in ranked[top:])
+    if rest:
+        t.add_row(f"{rest / inside:.0%}", Text(f"{len(ranked) - top} autres", style="dim"), "", "", "", "", "")
+    console.print(t)
+    console.print(
+        Text(
+            "* instructions par itération simulées ÷ IPC mesuré (les itérations ne sont pas comptées) ; "
+            "rien si la boucle appelle une fonction",
+            style="dim",
+        )
+    )
+    shown = 0
+    for spot in ranked[:top]:
+        if spot.report is None or not spot.report.hints or shown >= hints:
+            continue
+        shown += 1
+        console.print(Text(f"{spot.where} ({spot.own / inside:.0%} des cycles du programme)", style="bold"))
+        for h in spot.report.hints:
+            console.print(Text.assemble(("  → ", "bold yellow"), h))
