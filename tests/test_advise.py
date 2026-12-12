@@ -117,7 +117,8 @@ def test_the_example_four_rewrites_checked() -> None:
     applied = [a for a in found if a.rewrite.diagnostic is None]
     assert all(a.ok for a in applied), [(a.rewrite.title, a.checked) for a in applied]
     (arrays,) = [a for a in found if a.rewrite.kind == "tableaux"]
-    assert arrays.ok is None and arrays.checked == "diagnostic, non vérifié" and arrays.gain > 0.1  # 2.31 -> 2.00
+    assert arrays.ok and arrays.checked == "✔ 1 test(s)" and arrays.gain > 0.1  # 2.31 -> 2.00, its test rewritten
+    assert "    assert(weighted(p_value, p_weight, 2) == 600 + 37 + 44 + 24 + 1 + 8)\n" in arrays.rewrite.text
     struct = next(a for a in found if a.rewrite.kind == "struct")
     assert "test" in struct.checked and "@data" not in struct.checked  # the layout changes what @data means
 
@@ -227,7 +228,7 @@ fn weighted(p: ptr<Sample>, n: u64) -> u64 {
 
 def test_fields_read_apart_are_diagnosed_not_applied() -> None:
     (rw,) = _found(STRUCTS, "arrays")
-    assert rw.kind == "tableaux" and rw.diagnostic is not None and "appelants" in rw.diagnostic
+    assert rw.kind == "tableaux" and rw.diagnostic is not None and "ses appelants sont ailleurs" in rw.diagnostic
     assert "9 octets utiles sur 24" in rw.title and "(value, weight)" in rw.title
     assert "fn weighted(p_value: ptr<u64>, p_weight: ptr<u8>, n: u64) -> u64 {" in rw.text
     assert "        s += p_value[i] * u64(p_weight[i + 1])\n" in rw.text  # the index kept, brackets inside
@@ -282,3 +283,43 @@ def test_a_float_sum_in_parts_is_checked_within_a_tolerance(tmp_path: Path) -> N
     assert "écart relatif total ≈" in four.checked and four.gain > 0.5  # 4 chains of additions instead of 1
     exact = [a for a in found if not a.rewrite.rounding]
     assert all("écart" not in a.checked for a in exact)  # compared bit for bit
+
+
+CALLED = (
+    STRUCTS
+    + """
+global ALL: [Sample; 8]
+
+fn twice(n: u64) -> u64 {
+    var local: [Sample; 4]
+    local[0].value = 5
+    local[1].weight = 2
+    return weighted(local, 1) + weighted(ALL, n)
+}
+"""
+)
+
+
+def test_the_callers_get_one_array_per_field() -> None:
+    (rw,) = _found(CALLED, "arrays")
+    assert rw.diagnostic is None and "weighted et 2 appel(s) réécrits" in rw.title
+    assert "global ALL_tag: [u8; 8]\nglobal ALL_value: [u64; 8]\nglobal ALL_weight: [u8; 8]\n" in rw.text
+    assert "    var local_tag: [u8; 4]\n    var local_value: [u64; 4]\n" in rw.text
+    assert "    local_value[0] = 5\n    local_weight[1] = 2\n" in rw.text
+    assert "    return weighted(local_value, local_weight, 1) + weighted(ALL_value, ALL_weight, n)\n" in rw.text
+
+
+def test_a_caller_passing_something_else_leaves_a_diagnostic() -> None:
+    src = CALLED + "\nfn via(q: ptr<Sample>) -> u64 {\n    return weighted(q, 1)\n}\n"
+    assert not _found(src, "arrays")  # nothing that compiles to simulate: said nothing
+
+
+@needs_cc
+def test_the_rewritten_callers_compile_and_pass_the_tests(tmp_path: Path) -> None:
+    path = tmp_path / "f.cl"
+    path.write_text(
+        CALLED + '\ntest "t" {\n    var p: [Sample; 2]\n    p[0].value = 3\n    p[0].weight = 2\n'
+        "    p[1].value = 1\n    p[1].weight = 4\n    assert(weighted(p, 1) == 12)\n    assert(twice(0) == 0)\n}\n"
+    )
+    (a,) = advise.evaluate(path, GC, kinds={"tableaux"})
+    assert a.ok and a.rewrite.diagnostic is None, (a.checked, a.error)

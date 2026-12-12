@@ -434,24 +434,129 @@ def _field_reads(line: str, p: str, renamed: dict[str, str]) -> str | None:
     return "".join(out) + line[k:]
 
 
+def _split_args(text: str) -> list[str] | None:
+    """`a, f(b, c), d` -> its top-level arguments; None when the brackets do not balance."""
+    out, depth, cur = [], 0, ""
+    for ch in text:
+        depth += 1 if ch in "([" else -1 if ch in ")]" else 0
+        if depth < 0:
+            return None
+        if ch == "," and depth == 0:
+            out.append(cur)
+            cur = ""
+        else:
+            cur += ch
+    return [*out, cur] if depth == 0 else None
+
+
+def _calls_in(line: str, name: str) -> Iterator[tuple[int, int, list[str]]]:
+    """Each `name(args)` in a line: (start of the arguments, their end, the arguments)."""
+    for m in re.finditer(rf"\b{re.escape(name)}\(", line):
+        depth, e = 1, m.end()
+        while e < len(line) and depth:
+            depth += {"(": 1, ")": -1}.get(line[e], 0)
+            e += 1
+        args = _split_args(line[m.end() : e - 1]) if not depth else None
+        if args is not None:
+            yield m.end(), e - 1, args
+
+
+def _containers(module: s.Module, lines: list[str]) -> list[tuple[str, int, int]]:
+    """(name, first line, line of its closing brace) of each function and test of the file."""
+    out = []
+    for g in _own_functions(module):
+        at = next((k for k in range(g.line, len(lines) + 1) if f"fn {g.name}(" in lines[k - 1]), None)
+        end = None if at is None else _end_of(lines, at)
+        if at is not None and end is not None:
+            out.append((g.name, at, end))
+    for test in module.tests:
+        end = _end_of(lines, test.line)
+        if end is not None:
+            out.append((f"test « {test.name} »", test.line, end))
+    return out
+
+
+def _callers(
+    module: s.Module,
+    lines: list[str],
+    f: s.Function,
+    index: int,
+    st: s.Struct,
+    *,
+    read: list[str],
+    skip: tuple[int, int],
+) -> dict[int, list[str]] | str:
+    """The callers of f rewritten: each array of S it receives (a local `var a: [S; N]` or a
+    `global a: [S; N]`) becomes one array per field (`a_value: [u64; N]`), `a[i].value` becomes
+    `a_value[i]`, and the call passes the arrays of the fields f reads. The line changes, or why not."""
+    kind = dict(st.fields)
+    changes: dict[int, list[str]] = {}
+    shape = re.compile(rf"(\s*)(var|global) (\w+): \[{re.escape(st.name)}; ([^\]]+)\]")
+    globals_ = {g.name for g in module.globals if g.kind == st.name and g.count is not None}
+    words = set(re.findall(r"\w+", "\n".join(lines)))
+
+    def split(a: str) -> dict[str, str] | str:
+        names = {fld: f"{a}_{fld}" for fld, _ in st.fields}
+        taken = [n for n in names.values() if n in words]
+        return f"{taken[0]} existe déjà" if taken else names
+
+    renamed: dict[str, dict[str, str]] = {}  # array -> field -> its array
+    for g in globals_:
+        r = split(g)
+        if isinstance(r, str):
+            return r
+        renamed[g] = r
+    regions = [list(range(at, end + 1)) for _, at, end in _containers(module, lines) if (at, end) != skip]
+    inside = {k for r in regions for k in r} | set(range(skip[0], skip[1] + 1))
+    top = [k for k in range(1, len(lines) + 1) if k not in inside]
+    for region in [top, *regions]:  # the globals first: the functions use them
+        local: dict[str, dict[str, str]] = {}
+        for k in region:
+            m = shape.fullmatch(lines[k - 1].split("//")[0].rstrip())
+            if m is None or (m.group(2) == "var") == (k in top):
+                continue
+            arr = m.group(3)
+            r = split(arr)
+            if isinstance(r, str):
+                return r
+            (renamed if m.group(2) == "global" else local)[arr] = r
+            changes[k] = [f"{m.group(1)}{m.group(2)} {r[fld]}: [{kind[fld]}; {m.group(4)}]" for fld, _ in st.fields]
+        arrays = renamed | local
+        for k in region:
+            if k in changes:
+                continue
+            line = lines[k - 1]
+            for start_, stop, given in reversed(list(_calls_in(line, f.name))):
+                passed = given[index].strip() if index < len(given) else ""
+                if passed not in arrays:
+                    return f"{f.name} reçoit autre chose qu'un tableau de {st.name} du fichier ({passed})"
+                listed = ", ".join(arrays[passed][fld] for fld in read)
+                rewritten = [*given[:index], " " * (index > 0) + listed, *given[index + 1 :]]
+                line = line[:start_] + ",".join(rewritten) + line[stop:]
+            for arr, fields in arrays.items():
+                new = _field_reads(line, arr, fields) if re.search(rf"\b{arr}\b", line) else line
+                if new is None:
+                    return f"{arr} sert autrement qu'à lire ou écrire {arr}[i].champ (ligne {k})"
+                line = new
+            if line != lines[k - 1]:
+                changes[k] = [line]
+    return changes
+
+
 def arrays(module: s.Module, lines: list[str]) -> Iterator[Rewrite]:
     """A parameter `p: ptr<S>` of which the function reads only some fields: each cache line
-    brings whole elements, the other fields too. Simulated with one array per field read
-    (`p_value: ptr<u64>`), not applied: the callers, the tests and @data would change."""
+    brings whole elements, the other fields too. One array per field read (`p_value: ptr<u64>`),
+    and its callers rewritten (_callers) when every one passes an array of S of the file; else a
+    diagnostic, simulated with the function alone."""
     structs = {st.name: st for st in module.structs if not st.union}
     own = _own_functions(module)
     for f in own:
-        callers = [
-            g.name
-            for g in own
-            if g is not f and any(isinstance(n, s.FnCall) and n.fn == f.name for n in _nodes(g.body))
-        ]
         start = next((k for k in range(f.line, len(lines) + 1) if f"fn {f.name}(" in lines[k - 1]), None)
         end = None if start is None else _end_of(lines, start)  # f.line: its first annotation
-        if start is None or end is None or callers:
+        if start is None or end is None:
             continue
         data = {name for name, _ in f.data} | {name for name, _ in f.contents}
-        for prm in f.params:
+        for index, prm in enumerate(f.params):
             st = structs.get(prm.kind.removeprefix("ptr<").removesuffix(">")) if prm.kind.startswith("ptr<") else None
             if st is None or prm.pin or prm.align or prm.noalias or prm.name in data:
                 continue
@@ -484,8 +589,22 @@ def arrays(module: s.Module, lines: list[str]) -> Iterator[Rewrite]:
                     f"{prm.name} : {len(fields)} champ(s) sur {len(st.fields)} lu(s) ({read}), {useful} octets utiles "
                     f"sur {size} par élément : un tableau par champ"
                 )
-                why = f"à faire à la main : {f.name} reçoit un tableau par champ, ses appelants, tests et @data aussi"
-                yield Rewrite("tableaux", title, f.name, _edit(lines, changes, {}), layout=True, diagnostic=why)
+                callers = _callers(module, lines, f, index, st, read=[name for name, _ in fields], skip=(start, end))
+                count = (
+                    sum(len(list(_calls_in(lines[k - 1], f.name))) for k in callers) if isinstance(callers, dict) else 0
+                )
+                if isinstance(callers, dict) and not count:
+                    callers = f"aucun appel de {f.name} dans le fichier : ses appelants sont ailleurs"
+                if isinstance(callers, dict):
+                    title += f", {f.name} et {count} appel(s) réécrits"
+                    yield Rewrite("tableaux", title, f.name, _edit(lines, changes | callers, {}), layout=True)
+                    continue
+                alone = _edit(lines, changes, {})
+                if any(isinstance(n, s.FnCall) and n.fn == f.name for g in own if g is not f for n in _nodes(g.body)):
+                    alone = ""  # a caller in a function would not compile: nothing to simulate
+                why = f"à faire à la main ({callers}) : {f.name} reçoit un tableau par champ, ses appelants aussi"
+                if alone:
+                    yield Rewrite("tableaux", title, f.name, alone, layout=True, diagnostic=why)
 
 
 def inlines(module: s.Module, lines: list[str], program: Program) -> Iterator[Rewrite]:

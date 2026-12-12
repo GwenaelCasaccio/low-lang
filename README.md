@@ -668,7 +668,7 @@ $ cpu-lang advise examples/advise.cl
 +        s += a[i] * inv0
 ```
 
-- **Six réécritures et un diagnostic**, pour commencer :
+- **Sept réécritures**, pour commencer :
   - **un invariant de boucle** : un calcul dont aucune variable ne change dans la boucle est
     fait une fois, avant elle. Seulement `+ - * & | ^ << >> min max` et les conversions : une
     division pourrait faire planter le programme avant une boucle qui ne tourne jamais.
@@ -715,14 +715,18 @@ $ cpu-lang advise examples/advise.cl
     | ×4, 4 parties | 1,00, 1,20 | 1,50, 1,50 |
 
     Le diff ne s'affiche que pour un gain ;
-  - **un tableau par champ**, en diagnostic seulement : une fonction qui reçoit
-    `p: ptr<Sample>` et n'en lit que certains champs fait venir les autres dans chaque ligne
-    de cache. `advise` le dit (« 2 champ(s) sur 3 lu(s) (value, weight), 9 octets utiles sur
-    24 par élément ») et simule la fonction avec un tableau par champ lu
-    (`p_value: ptr<u64>, p_weight: ptr<u8>`, `p[i].value` devenu `p_value[i]`). Il ne
-    l'applique pas : les appelants, les tests et les `@data` changeraient aussi, et
-    `--apply` refuse. Pas de diagnostic si un autre code du fichier appelle la fonction, ni si
-    `p` sert autrement qu'à lire `p[i].champ`. `weighted`, simulé 2,31 → 2,00, mesuré :
+  - **un tableau par champ** : une fonction qui reçoit `p: ptr<Sample>` et n'en lit que
+    certains champs fait venir les autres dans chaque ligne de cache (« 2 champ(s) sur 3
+    lu(s) (value, weight), 9 octets utiles sur 24 par élément »). Elle reçoit un tableau par
+    champ lu (`p_value: ptr<u64>, p_weight: ptr<u8>`, `p[i].value` devenu `p_value[i]`).
+    Ses appelants changent aussi, quand chacun lui passe un tableau de `Sample` du fichier,
+    local (`var a: [Sample; N]`) ou global, qui ne sert qu'à `a[i].champ`. Ce tableau devient
+    un tableau par champ (`a_tag`, `a_value`, `a_weight`), et l'appel reçoit ceux des
+    champs lus. Les tests du fichier vérifient la réécriture ; les `@data` ne veulent plus
+    dire la même chose. Sinon, un diagnostic : la fonction est simulée seule, et `--apply`
+    refuse. C'est le cas quand un appelant passe autre chose, par exemple un pointeur qu'il
+    a reçu. C'est aussi le cas quand aucun appel n'est dans le fichier : les appelants sont
+    ailleurs. `weighted`, simulé 2,31 → 2,00, mesuré :
 
     | n | Golden Cove | Gracemont |
     |---|---|---|
@@ -3383,9 +3387,8 @@ src/cpu_lang/
 - [x] `cpu-lang advise` : invariant, lecture répétée, ordre des champs, `@inline` ; gain simulé,
   vérifiées sur la machine, `--apply N`
 - [x] `advise` : le déroulage (×2, ×4, sommes entières coupées en parties)
-- [x] `advise` : la structure de tableaux, en diagnostic (simulée, non appliquée)
+- [x] `advise` : la structure de tableaux, appliquée avec ses appelants (diagnostic sinon)
 - [x] `advise` : le déroulage des sommes flottantes, vérifié à une tolérance près
-- [ ] `advise` : appliquer la structure de tableaux (appelants, tests, `@data`)
 - [x] Défauts en rafales : le coût ne dépend plus de la phase de la fenêtre mesurée ; prefetcher
   de page suivante sur Golden Cove
 - [x] Gracemont : la structure de 16 octets mesurée plus lente venait de `lea r, [i*2]` (sans
