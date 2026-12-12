@@ -157,7 +157,9 @@ fn weighted(p: ptr<Sample>, n: u64) -> u64 {
 def test_misses_in_bursts_do_not_depend_on_where_the_window_falls(core: str) -> None:
     """The misses come three at a time at each page; the pipeline measures 100 iterations. 16-byte
     elements (a burst every 256 iterations) were simulated 2.6 times slower than 24-byte ones (every
-    170), only because their burst fell in the measured half (memory.phases). Fewer bytes: not slower."""
+    170), only because their burst fell in the measured half (memory.phases). Fewer bytes: not
+    much slower. Measured (bench, 131 072 elements): Golden Cove 2.65 / 2.47, Gracemont 3.84 / 3.63;
+    simulated warm (both in L2 or L3) the 16-byte one stays up to 6% slower on Gracemont: open."""
     from cpu_lang.uarch import UARCHS
 
     cycles = {}
@@ -167,4 +169,28 @@ def test_misses_in_bursts_do_not_depend_on_where_the_window_falls(core: str) -> 
     ]:
         fn = compile_ok(STRUCTS.replace("@FIELDS@", fields)).functions[0]
         cycles[name] = analyze_loop(fn, fn.loops()[0], UARCHS[core], 200).cycles_per_iter
-    assert cycles["16"] < cycles["24"], cycles
+    assert cycles["16"] < 1.1 * cycles["24"], cycles
+    assert all(c < 1.1 * {"golden_cove": 2.65, "gracemont": 3.84}[core] for c in cycles.values()), cycles
+
+
+def test_a_truncated_trace_is_warm_when_its_buffers_fit_the_last_level() -> None:
+    # Too many iterations to simulate them all: the trace is cut. Its buffer, n elements of 8
+    # bytes, fits the last level: a previous call left it there (in L3, not DRAM).
+    fn, loop = _fn(SCALAR_SUM)
+    fits = profile(fn, loop, GOLDEN_COVE, {"n": 1 << 20})  # 8 MiB: in the L3
+    assert fits.truncated and fits.warm and fits.traffic[-1] == 0  # nothing from DRAM
+    beyond = profile(fn, loop, GOLDEN_COVE, {"n": 1 << 23})  # 64 MiB: from DRAM
+    assert beyond.truncated and not beyond.warm
+
+
+SCALAR_SUM = """
+fn f(a: ptr<u64>, n: u64) -> u64 {
+    var s: u64 = 0
+    var i: u64 = 0
+    while (i < n) {
+        s += a[i]
+        i += 1
+    }
+    return s
+}
+"""

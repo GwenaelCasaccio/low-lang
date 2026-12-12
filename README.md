@@ -1229,7 +1229,11 @@ par élément quel que soit U (ports).
      répartis (une lecture aléatoire, où la phase la plus calme attend déjà la moitié de la
      latence attendue) gardent une seule simulation ;
    - par défaut, on simule des **appels répétés** (les données restent en cache si elles tiennent),
-     comme le banc de mesure ; `--cold` pour un cache froid ;
+     comme le banc de mesure ; `--cold` pour un cache froid. Une trace coupée (trop
+     d'itérations pour les simuler toutes) reste chaude si les tampons de la fonction (n
+     éléments chacun) tiennent dans le dernier cache : `weighted` sur 3 Mio passait par la
+     DRAM, 3,43 / 6,76 simulé (Golden Cove / Gracemont), et vient maintenant du L3 : 2,32 /
+     3,34, pour 2,65 / 3,89 mesuré ;
    - chaque load reçoit dans le pipeline la latence du niveau qui l'a servi, avec 16 miss L1 en
      vol au maximum (fill buffers) ;
    - une **borne de bande passante** par niveau (octets par itération / octets par cycle). Le
@@ -3349,8 +3353,12 @@ src/cpu_lang/
   de page suivante sur Golden Cove
 - [x] Gracemont : la structure de 16 octets mesurée plus lente venait de `lea r, [i*2]` (sans
   base : 8 octets) ; `lea r, [i + i]` : 4,37 → 3,63, plus rapide que 24 octets (3,84)
-- [ ] Gracemont : `weighted` sur 3 Mio simulé 6,76, mesuré 3,84 (le modèle mémoire de l'E-core
-  trop pessimiste)
+- [x] `weighted` sur 3 Mio simulé 6,76 sur Gracemont, mesuré 3,84 : la trace coupée était
+  simulée à froid, depuis la DRAM ; ses tampons tiennent dans le L3 : 3,34 (2,32 sur Golden
+  Cove, mesuré 2,65)
+- [ ] Gracemont : la structure de 16 octets (dans le L2) simulée 6 % plus lente que celle de 24
+  (dans le L3), 3,54 contre 3,34 ; mesurée 5 % plus rapide (3,63 contre 3,84). Moins de latence
+  à cacher (166 cycles par 100 itérations contre 351), mais plus de temps perdu dans le pipeline
 - [x] `return tail f(x)` : un appel terminal à soi-même devient une boucle, vers une autre
   fonction un `jmp` (x86-64 et aarch64) ; proposé par `advise`
 - [x] `return tail` dans une boucle de la fonction (un saut vers son début), vers une fonction

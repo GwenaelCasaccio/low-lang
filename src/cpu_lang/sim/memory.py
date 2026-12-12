@@ -220,9 +220,15 @@ def profile(
 
     # Previous call: leaves its data in the caches, like repeated calls in a benchmark.
     # Useless (and slow) when the data is far larger than the last-level cache.
-    # A truncated trace means the real data is larger than what is simulated: no warm start.
+    # A truncated trace: the real data is larger than what is simulated. Its buffers (n elements
+    # each) fitting in the last level, the previous call left them there: warmed by the trace
+    # simulated (weighted, 3 MiB of 24-byte structs: cold from DRAM 6.76 cycles, measured 3.84)
     last_level = caches[-1].size if caches else 0
-    warm = warm and not truncated and estimate <= 2 * last_level
+    if truncated:
+        reach = sum(b.length * b.elem for b in setup(fn, data)[1] if b.table is None)
+        warm = warm and 0 < reach <= last_level
+    else:
+        warm = warm and estimate <= 2 * last_level
     if warm:
         access = hierarchy.access
         for _, _, address, size, store in stream():
