@@ -145,6 +145,9 @@ class Uarch:
     mispredict_penalty: int = 15  # cycles from the resolution of a mispredicted branch to renaming the right path
     decode_clusters: int = 1  # independent decoder clusters (Gracemont: 2 x 3), switching at taken branches
     macro_fusion: bool = True  # cmp/test + jcc fused into one uop
+    # the L2 streamer goes on into the next 4 KiB page (Intel's next-page prefetcher): a sequential
+    # stream does not learn again at each page, three misses to memory each time
+    next_page_prefetch: bool = False
     datapath_bits: int = 256  # vector width of the execution units and the load/store paths
     pmu_device: str = "cpu_core"  # /sys/devices/<name>: PMU and CPUs of this core type (hybrid Intel)
     port_names: tuple[str, ...] = ()  # display names (default p0, p1, ...)

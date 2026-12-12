@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import math
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -799,6 +800,10 @@ def analyze_loop(
         bounds.append(
             Bound("branchements", per_iter * cost, f"{per_iter:.2f} mauvaise(s) prédiction(s)/itér. × ~{cost} cycles")
         )
+    entries = None
+    if prof is not None:  # measured over the second half, or after a tenth (pipeline._summarize)
+        start = iterations // 2 if measure_from is None else min(measure_from, iterations - 2)
+        entries = memory.phases(ua, prof, iterations, start)
     latency = _load_latency(body, instrs, ua, prof) if prof is not None else None
 
     def run_pipeline(held: float = 0.0) -> tuple[SimResult, icache.CodeFetch | None]:
@@ -820,6 +825,15 @@ def analyze_loop(
         ), fetch
 
     sim, fetch = run_pipeline()
+    between = entries.between if entries is not None else None
+    if prof is not None and entries is not None and between is not None and prof.threads == 1:
+        # misses in bursts: the fewest, the most, and the run's rate in between (memory.phases)
+        prof.phase = entries.high
+        burst, _ = run_pipeline()
+        prof.phase = entries.low
+        sim, fetch = run_pipeline()
+        cpi = sim.cycles_per_iter + (burst.cycles_per_iter - sim.cycles_per_iter) * between
+        sim = dataclasses.replace(sim, cycles_per_iter=cpi)
     held = _held(sim, body)
     if held and prof is not None and prof.threads > 1 and prof.contended:  # each waits for the others' sections
         sim, fetch = run_pipeline(held)

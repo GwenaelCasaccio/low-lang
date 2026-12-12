@@ -5,7 +5,9 @@ Model (each simplification is stated):
     copied into every level above it (no strict inclusion/exclusion policy)
   - L1 "next line" prefetcher: an L1 miss on line L also brings L+1
   - L2 streamer: two consecutive line accesses in the same direction inside a
-    4 KiB page trigger the prefetch of the next `distance` lines into L2/L3
+    4 KiB page trigger the prefetch of the next `distance` lines into L2/L3;
+    with `next_page` (Intel's next-page prefetcher) it goes on into the next page,
+    otherwise it stops at the page's end and learns the stream again there
   - prefetched lines are assumed to arrive in time; their cost shows in the
     bandwidth bound (bytes per iteration crossing each level)
 """
@@ -131,6 +133,7 @@ class Hierarchy:
     specs: tuple[CacheSpec, ...]
     prefetch: bool = True
     l2_distance: int = 8
+    next_page: bool = False
     fills: list[int] = field(default_factory=list)  # lines filled into each level (demand + prefetch)
     # modified lines evicted from each level and written to the one below: on the same link as
     # the fills of that level (a copy writes back one line for each one it reads)
@@ -229,7 +232,7 @@ class Hierarchy:
                 start = st.ahead + direction
             stop = line + self.l2_distance * direction
             for target in range(start, stop + direction, direction):
-                if target // PAGE_LINES != page:
+                if target // PAGE_LINES != page and not (self.next_page and target // PAGE_LINES == page + direction):
                     break
                 self._fetch(target, 1)
                 st.ahead = target

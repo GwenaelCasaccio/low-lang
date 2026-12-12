@@ -43,6 +43,9 @@ class MemoryProfile:
     per_instr: dict[int, Counter[int]] = field(default_factory=dict)  # instr idx -> level -> demand loads
     window: dict[tuple[int, int], int] = field(default_factory=dict)  # (iteration, idx) -> level, for the pipeline
     window_start: int = 0
+    # the pipeline's iteration k reads the window at (k + phase) % its length: chosen so that the
+    # iterations it measures meet the memory latency of the whole run (choose_phase)
+    phase: int = 0
     traffic: list[float] = field(default_factory=list)  # bytes / iteration filled into each cache level
     writeback: list[float] = field(default_factory=list)  # bytes / iteration each level writes to the one below
     stores_per_iter: float = 0.0
@@ -90,11 +93,11 @@ class MemoryProfile:
 
     def is_contended(self, iteration: int, idx: int) -> bool:
         span = max(1, min(self.iterations, len(self.window_iterations)))
-        return (self.window_start + iteration % span, idx) in self.contended_window
+        return (self.window_start + (iteration + self.phase) % span, idx) in self.contended_window
 
     def is_reloaded(self, iteration: int, idx: int) -> bool:
         span = max(1, min(self.iterations, len(self.window_iterations)))
-        return (self.window_start + iteration % span, idx) in self.reloaded_window
+        return (self.window_start + (iteration + self.phase) % span, idx) in self.reloaded_window
 
     @property
     def sharing_per_iter(self) -> float:
@@ -121,7 +124,7 @@ class MemoryProfile:
     def forward_of(self, iteration: int, idx: int) -> tuple[int, int, bool] | None:
         """The store a load of the pipeline's `iteration` waits for, in pipeline iterations."""
         span = max(1, min(self.iterations, len(self.window_iterations)))
-        it = self.window_start + iteration % span
+        it = self.window_start + (iteration + self.phase) % span
         hit = self.forwards.get((it, idx))
         if hit is None:
             return None
@@ -137,7 +140,7 @@ class MemoryProfile:
 
     def extra(self, iteration: int, idx: int) -> int:
         span = max(1, min(self.iterations, len(self.window_iterations)))
-        return self.extra_window.get((self.window_start + iteration % span, idx), 0)
+        return self.extra_window.get((self.window_start + (iteration + self.phase) % span, idx), 0)
 
     @property
     def useful_ratio(self) -> float:
@@ -158,7 +161,7 @@ class MemoryProfile:
 
     def level_of(self, iteration: int, idx: int) -> int:
         span = max(1, min(self.iterations, len(self.window_iterations)))
-        it = self.window_start + iteration % span
+        it = self.window_start + (iteration + self.phase) % span
         return self.window.get((it, idx), 0)
 
     @property
@@ -207,7 +210,7 @@ def profile(
     """Cache behaviour of the loop; `run`: an execution already made (loops with branches)."""
     max_iterations = max_iterations_for(loop)
     caches = shared_caches(ua, threads, strides or {}, siblings=siblings)
-    hierarchy = Hierarchy(caches, prefetch=prefetch)
+    hierarchy = Hierarchy(caches, prefetch=prefetch, next_page=ua.next_page_prefetch)
     tlb = Tlb(ua.dtlb, page) if ua.dtlb is not None else None
     names = [s.name for s in ua.caches] + ["DRAM"]
     source, estimate, truncated = _accesses(fn, loop, data, max_iterations, run)
@@ -431,6 +434,59 @@ def _aliased(
             if s_low < high and low < s_low + s_size and not (s_addr < address + size and address < s_addr + s_size):
                 return s_idx
     return None
+
+
+@dataclass(frozen=True)
+class Phases:
+    """Where the pipeline may enter the window (see `phases`)."""
+
+    low: int  # they wait the least
+    high: int  # they wait the most
+    low_excess: int  # cycles beyond L1 hits in the measured iterations, at `low`
+    high_excess: int  # ... at `high`
+    expected: float  # ... at the rate of the whole run
+
+    @property
+    def between(self) -> float | None:
+        """Where `expected` lies from low (0) to high (1). None: not between them, or the misses
+        are not in bursts (the quietest phase already waits half as long as expected: spread out,
+        a random read; any phase then stands for the run)."""
+        if self.high_excess <= self.low_excess or not self.low_excess <= self.expected <= self.high_excess:
+            return None
+        if self.low_excess > self.expected / 2:
+            return None
+        return (self.expected - self.low_excess) / (self.high_excess - self.low_excess)
+
+
+def phases(ua: Uarch, prof: MemoryProfile, iterations: int, start: int) -> Phases | None:
+    """Misses come in bursts (three at the start of each page, one per row of a matrix): measured
+    over iterations start..end of the pipeline, a burst falls in or out by chance, and the cost
+    per iteration with it (a 16-byte struct 2.6 times slower than a 24-byte one, only because its
+    burst fell in the measured half). Cutting a burst to get the right count is no better: a
+    lone miss waits the whole latency, three of one burst wait it together. analyze_loop runs the
+    pipeline at `low` and at `high` and interpolates at `expected` (`between`). None: nothing
+    beyond L1 in the window."""
+    span = max(1, min(prof.iterations, len(prof.window_iterations)))
+    hit = load_latency(ua, 0, False)
+    excess: dict[int, int] = {}
+    for (it, _), level in prof.window.items():
+        if level:
+            excess[it] = excess.get(it, 0) + load_latency(ua, level, False) - hit
+    for (it, _), extra in prof.extra_window.items():
+        excess[it] = excess.get(it, 0) + extra
+    measured = iterations - start
+    if not excess or measured <= 0 or not prof.iterations:
+        return None
+    total = sum((load_latency(ua, level, False) - hit) * n for c in prof.per_instr.values() for level, n in c.items())
+    walks = sum(prof.extra_window.values()) / max(1, len(prof.window_iterations))  # TLB: the window's rate
+    expected = (total / prof.iterations + walks) * measured
+    low, high = (2**62, 0), (-1, 0)
+    for phase in range(span):
+        waited = sum(excess.get(prof.window_start + (k + phase) % span, 0) for k in range(start, iterations))
+        low = min(low, (waited, phase))
+        if waited > high[0]:
+            high = (waited, phase)
+    return Phases(low[1], high[1], low[0], high[0], expected)
 
 
 def load_latency(ua: Uarch, level: int, vector: bool) -> int:

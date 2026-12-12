@@ -106,7 +106,8 @@ def test_bandwidth_limits_the_unrolled_loop(examples: Path) -> None:
     l3 = analyze_loop(fn, loop, GOLDEN_COVE, 100, data={"n": 1 << 20})
     assert l1.cycles_per_iter == pytest.approx(2.0)
     assert l3.bandwidth_limited
-    assert l3.cycles_per_iter == pytest.approx(128 / 20)  # 128 B/iter at 20 B/cycle from L3
+    # 128 B/iter at 20 B/cycle from L3; the pipeline, its misses at the run's rate (memory.phases), just reaches it
+    assert l3.cycles_per_iter == pytest.approx(128 / 20, rel=1e-3)
 
 
 def test_stream_example_is_dram_bound(examples: Path) -> None:
@@ -115,3 +116,55 @@ def test_stream_example_is_dram_bound(examples: Path) -> None:
     assert r.bottleneck.kind == "mémoire"
     assert r.memory is not None and r.memory.truncated
     assert r.memory.traffic[2] > 0  # DRAM -> L3
+
+
+def test_the_streamer_goes_on_into_the_next_page() -> None:
+    """A sequential read, one access per line: without the next-page prefetcher, each 4 KiB page
+    starts with misses to memory while the streamer learns again; with it, only the first page."""
+    specs = GOLDEN_COVE.caches
+    memory = len(specs)
+
+    def to_memory(next_page: bool) -> list[int]:
+        h = Hierarchy(specs, prefetch=True, next_page=next_page)
+        return [line for line in range(0, 8 * 64) if h.access(line * 64, 8) == memory]
+
+    assert all(line < 64 for line in to_memory(True))
+    learnt_again = [line for line in to_memory(False) if line >= 64]
+    assert learnt_again and {line // 64 for line in learnt_again} == set(range(1, 8))
+
+
+STRUCTS = """
+target x86_64
+struct Sample {
+    @FIELDS@
+}
+
+@data(n = 131072)
+fn weighted(p: ptr<Sample>, n: u64) -> u64 {
+    var s: u64 = 0
+    var i: u64 = 0
+    while (i < n) {
+        var w: u64 = u64(p[i].weight)
+        s += p[i].value * w + (p[i].value >> 3) + (p[i].value & 255)
+        i += 1
+    }
+    return s
+}
+"""
+
+
+@pytest.mark.parametrize("core", ["golden_cove", "gracemont"])
+def test_misses_in_bursts_do_not_depend_on_where_the_window_falls(core: str) -> None:
+    """The misses come three at a time at each page; the pipeline measures 100 iterations. 16-byte
+    elements (a burst every 256 iterations) were simulated 2.6 times slower than 24-byte ones (every
+    170), only because their burst fell in the measured half (memory.phases). Fewer bytes: not slower."""
+    from cpu_lang.uarch import UARCHS
+
+    cycles = {}
+    for name, fields in [
+        ("24", "tag: u8\n    value: u64\n    weight: u8"),
+        ("16", "value: u64\n    tag: u8\n    weight: u8"),
+    ]:
+        fn = compile_ok(STRUCTS.replace("@FIELDS@", fields)).functions[0]
+        cycles[name] = analyze_loop(fn, fn.loops()[0], UARCHS[core], 200).cycles_per_iter
+    assert cycles["16"] < cycles["24"], cycles

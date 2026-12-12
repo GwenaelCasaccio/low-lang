@@ -693,10 +693,17 @@ $ cpu-lang advise examples/advise.cl
   l'imprime. Une ligne écrite autrement, ou suivie d'un commentaire, est laissée telle quelle.
 - **Mesuré** (P-core) : l'invariant de `scaled_sum` fait passer de 2,84 à 1,72 cycle par
   itération (simulé : 2,00 → 1,00).
-- **Une limite connue** : sur 131 072 éléments (au-delà du L2), la structure réordonnée est
-  mesurée un peu plus rapide (2,64 → 2,48 c/itér.), mais le modèle la croit plus lente
-  (3,43 → 6,15). C'est son prefetcher qui aide le pas de 24 octets bien plus que celui de 16
-  (sans prefetcher : 11,98 et 9,16). Une anomalie du modèle, notée ci-dessous.
+- **La structure réordonnée**, sur 131 072 éléments (au-delà du L2) :
+
+  | cœur | simulé (`sim`) 24 → 16 o | mesuré (`bench`) 24 → 16 o |
+  |---|---:|---:|
+  | Golden Cove | 3,43 → 2,32 | 2,64 → 2,48 |
+  | Gracemont | 6,20 → 5,08 | 3,83 → 4,36 |
+
+  Sur l'E-core, la version compacte est mesurée plus lente : le modèle ne l'explique pas.
+  `advise` montre le gain du modèle, `bench` dit ce qu'il en est sur chaque cœur.
+  Ce cas a révélé deux défauts du modèle, corrigés (voir « Accès en rafales » plus bas). Avant
+  eux, le modèle croyait la version de 16 octets 1,8 fois plus lente, sur les deux cœurs.
 
 ### `cpu-lang profile` : les cycles du programme réel, boucle par boucle
 
@@ -1078,7 +1085,20 @@ par élément quel que soit U (ports).
      adresses distinctes. Si l'adresse dépend d'une valeur chargée (pointer chasing), la
      simulation est refusée plutôt que devinée ;
    - L1D 48 Ko, L2 1,25 Mo et L3 18 Mo, associatifs et LRU, avec un prefetcher « next line » en L1
-     et un streamer en L2 (désactivables : `--no-prefetch`) ;
+     et un streamer en L2 (désactivables : `--no-prefetch`). Sur Golden Cove, le streamer
+     continue dans la page de 4 Ko suivante (le « next-page prefetcher » d'Intel) ; ailleurs il
+     s'arrête au bout de la page et réapprend le flux dans la suivante ;
+   - **accès en rafales** : les défauts de cache arrivent souvent groupés (trois au début de
+     chaque page sans prefetcher de page suivante, un par ligne d'une matrice), mais le pipeline
+     ne mesure que la seconde moitié de ses 200 itérations. Selon la phase, une rafale y
+     tombait ou pas, et le coût par itération avec elle : une structure de 16 octets (une
+     rafale toutes les 256 itérations) était simulée 1,8 fois plus lente qu'une de 24 (une
+     toutes les 170). Couper une rafale pour avoir le bon compte ne vaut pas mieux : un défaut
+     seul attend toute la latence, trois d'une même rafale l'attendent ensemble. Le pipeline
+     tourne donc deux fois, à la phase qui attend le moins et à celle qui attend le plus, et
+     le coût est interpolé à la latence attendue au rythme de toute la trace. Des défauts
+     répartis (une lecture aléatoire, où la phase la plus calme attend déjà la moitié de la
+     latence attendue) gardent une seule simulation ;
    - par défaut, on simule des **appels répétés** (les données restent en cache si elles tiennent),
      comme le banc de mesure ; `--cold` pour un cache froid ;
    - chaque load reçoit dans le pipeline la latence du niveau qui l'a servi, avec 16 miss L1 en
@@ -3187,7 +3207,10 @@ src/cpu_lang/
 - [x] `cpu-lang advise` : invariant, lecture répétée, ordre des champs, `@inline` ; gain simulé,
   vérifiées sur la machine, `--apply N`
 - [ ] `advise` : d'autres réécritures (appel terminal, structure de tableaux, déroulage)
-- [ ] Prefetcher simulé : un pas de 24 octets aidé bien plus qu'un pas de 16 (mesuré : l'inverse)
+- [x] Défauts en rafales : le coût ne dépend plus de la phase de la fenêtre mesurée ; prefetcher
+  de page suivante sur Golden Cove
+- [ ] Gracemont : une structure de 16 octets mesurée plus lente qu'une de 24 (3,83 → 4,36), le
+  modèle prévoit l'inverse
 - [ ] `return tail f(x)` : un appel terminal à soi-même devient une boucle, vers une autre
   fonction un `jmp`
 - [ ] `profile` : compter les itérations (et simuler sur les entrées réelles du programme)
