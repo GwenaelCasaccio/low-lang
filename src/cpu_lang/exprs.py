@@ -3732,8 +3732,6 @@ def tail_refusal(fn: _Fn, call: s.FnCall) -> str | None:
         return "appel indirect, pas encore"
     if callee is None:
         return None  # reported by the call
-    if callee.extern:
-        return "fonction externe (son adresse passe par la PLT), pas encore"
     places = arg_locations(callee.params)
     if any(isinstance(place, int) for place in places.values()):
         return "un argument passe par la pile : notre cadre disparaît avant le saut"
@@ -3789,6 +3787,15 @@ def lower_return(fn: _Fn, stmt: s.Return) -> list[IrInstr]:
         fn.track(ir)
         low.out.append(ir)
         return low.out
+    if result is None and isinstance(stmt.value, s.FnCall) and stmt.value.mode == "tail":
+        # return tail g(x) in a function without result: g must have none either
+        callee = fn.signatures.get(stmt.value.fn)
+        out = lower_call(fn, stmt.value, stmt.line, str(stmt))
+        if callee is not None and callee.ret is not None:
+            fn.error(stmt.line, f"{stmt.value.fn} renvoie {callee.ret}, la fonction ne renvoie rien")
+        elif out and out[-1].mnemonic == "call":
+            return _tail_jump(fn, stmt, out)
+        return out
     if stmt.value is None:
         if result is not None:
             fn.error(stmt.line, f"return sans valeur dans une fonction qui renvoie {result.name}")

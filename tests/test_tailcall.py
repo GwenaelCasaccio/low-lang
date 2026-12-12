@@ -109,10 +109,6 @@ def test_the_ret_of_the_base_case_keeps_the_lsd() -> None:
         (SUM.replace("n - 1, acc + n", "n - 1"), "1 argument"),
         ("fn f(x: rdi) {\n    return tail f(x)\n}\n", "paramètre en registre"),
         (SUM.replace("    return tail sum_to(n - 1, acc + n)\n",
-                     "    var i: u64 = 0\n    while (i < n) {\n        return tail sum_to(n - 1, acc)\n"
-                     "    }\n    return acc\n"),
-         "dans une boucle"),
-        (SUM.replace("    return tail sum_to(n - 1, acc + n)\n",
                      "    var b: [u64; 4]\n    return tail sum_to(n - 1, b[0] + u64(&b))\n"), "adresse locale"),
     ],
 )  # fmt: skip
@@ -182,8 +178,12 @@ def test_the_simulator_follows_the_jump() -> None:
 @pytest.mark.parametrize(
     ("source", "error"),
     [
-        (SUM.replace("tail sum_to(n - 1, acc + n)", "tail labs(n)") + "extern fn labs(x: u64) -> u64\n",
-         "fonction externe"),
+        ("fn g(x: u64) -> u64 {\n    return x\n}\n\nfn f(x: u64) {\n    return tail g(x)\n}\n",
+         "la fonction ne renvoie rien"),
+        ("@expect(cycles_per_iter <= 2)\n" + SUM.lstrip().replace(
+            "    return tail sum_to(n - 1, acc + n)\n",
+            "    var i: u64 = 0\n    while (i < n) {\n        return tail sum_to(n - 1, acc)\n    }\n    return acc\n"),
+         "ne devient pas une boucle"),
         ("fn g(p: ptr<u64>) -> u64 {\n    return p[0]\n}\n\nfn f(x: u64) -> u64 {\n    var a: [u64; 2]\n"
          "    a[0] = x\n    return tail g(a)\n}\n", "adresse locale"),
         ("fn g(a: u64, b: u64, c: u64, d: u64, e: u64, f: u64, h: u64) -> u64 {\n    return h\n}\n\n"
@@ -195,6 +195,91 @@ def test_the_simulator_follows_the_jump() -> None:
 def test_what_is_refused_for_another_function(source: str, error: str) -> None:
     _, errors = _compiled(source)
     assert any(error in e for e in errors), errors
+
+
+MORE = """
+extern fn labs(x: i64) -> i64
+
+fn absolute(x: i64) -> i64 {
+    return tail labs(x)
+}
+
+fn store(p: ptr<u64>, x: u64) {
+    p[0] = x
+}
+
+fn twice(p: ptr<u64>, x: u64) {
+    return tail store(p, x * 2)
+}
+
+fn find_run(p: ptr<u64>, n: u64, v: u64) -> u64 {
+    var i: u64 = 0
+    while (i < n) {
+        if (p[i] == v) {
+            return tail find_run(p + 8, n - 1, v + 1)
+        }
+        i = i + 1
+    }
+    return v
+}
+
+test "suite" {
+    assert(absolute(-5) == 5)
+    var a: [u64; 4]
+    twice(a, 3)
+    assert(a[0] == 6)
+    a[0] = 1
+    a[1] = 2
+    a[2] = 3
+    a[3] = 9
+    assert(find_run(a, 4, 1) == 4)
+}
+"""
+
+
+def test_an_extern_through_its_plt_entry() -> None:
+    assert "    jmp labs@PLT" in _asm(MORE, "absolute")
+
+
+def test_a_function_without_result_jumps_to_another() -> None:
+    asm = _asm(MORE, "twice")
+    assert "    jmp store" in asm and "    ret" not in asm
+
+
+def test_to_itself_inside_a_loop_a_jmp_to_its_entry() -> None:
+    asm = _asm(MORE, "find_run")
+    assert "    jmp find_run" in asm and "    call " not in asm  # the loop stays the function's own
+
+
+@pytest.mark.skipif(shutil.which("cc") is None, reason="cc absent")
+@pytest.mark.parametrize("target", [[], ["--target", "aarch64"]])
+def test_the_other_tail_calls_run(tmp_path: Path, target: list[str]) -> None:
+    path = tmp_path / "more.cl"
+    path.write_text(MORE)
+    res = runner.invoke(app, ["test", str(path), *target])
+    assert res.exit_code == 0, res.output
+    assert "1/1" in res.output
+
+
+def test_advise_takes_a_call_then_return_without_result(tmp_path: Path) -> None:
+    from cpu_lang import advise
+
+    path = tmp_path / "void.cl"
+    path.write_text(
+        "fn store(p: ptr<u64>, x: u64) {\n    p[0] = x\n}\n\n"
+        "fn thrice(p: ptr<u64>, x: u64) {\n    if (x == 0) {\n        store(p, 7)\n        return\n    }\n"
+        "    store(p, x * 3)\n}\n\n"
+        'test "t" {\n    var a: [u64; 1]\n    thrice(a, 0)\n    assert(a[0] == 7)\n    thrice(a, 2)\n'
+        "    assert(a[0] == 6)\n}\n"
+    )
+    found = advise.evaluate(path, UARCHS["golden_cove"], kinds={"tail"})
+    assert sorted(a.rewrite.title for a in found) == [
+        "return tail store(...) ligne 10 : jmp au lieu de call + ret",
+        "return tail store(...) ligne 7 : jmp au lieu de call + ret",
+    ]
+    assert all(a.ok for a in found)
+    seven = next(a for a in found if "ligne 7" in a.rewrite.title)
+    assert "        return tail store(p, 7)\n    }" in seven.rewrite.text  # the return after it, dropped
 
 
 @pytest.mark.skipif(shutil.which("cc") is None, reason="cc absent")

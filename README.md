@@ -856,16 +856,22 @@ sum_to:
   registres, puis l'épilogue (registres callee-saved, cadre), puis `jmp g` au lieu de
   `call g` + `ret`. `g` revient directement à notre appelant. Une fonction dont le seul
   appel est terminal n'a plus de cadre à aligner pour lui. Le simulateur suit le saut dans
-  `g`, depuis une boucle qui appelle la fonction.
+  `g`, depuis une boucle qui appelle la fonction. Une fonction externe passe par son entrée
+  de PLT (`jmp labs@PLT`). Une fonction sans résultat peut finir par `return tail g(x)`, si
+  `g` n'en a pas non plus.
+- **Vers elle-même, depuis une boucle de la fonction**, l'appel reste un saut, vers son
+  propre début après l'épilogue : un `continue` irait à la boucle intérieure. Seuls les
+  `return tail` hors des boucles font de la fonction une boucle.
 - **Refusé, avec la raison** :
   - un résultat d'un autre type, un autre nombre d'arguments ;
   - une adresse locale en argument (`&x`, un tableau local). Dans la boucle, l'itération
     suivante réutiliserait cette mémoire ; vers une autre fonction, notre cadre a disparu
     avant le saut ;
-  - vers elle-même : un `return tail` dans une boucle de la fonction (pas encore), un
-    paramètre fixé dans un registre (`x: rdi` : du code brut, avec son ABI à lui) ;
-  - vers une autre fonction : une fonction externe (son adresse passe par la PLT), un appel
-    indirect, un argument passé par la pile (au-delà du 6e entier sur x86-64).
+  - vers elle-même : un paramètre fixé dans un registre (`x: rdi` : du code brut, avec son
+    ABI à lui) ;
+  - vers une autre fonction : un appel indirect, un argument passé par la pile (au-delà du
+    6e entier sur x86-64) ;
+  - un `@expect` de boucle avant `fn` quand la fonction ne devient pas une boucle.
 - **`tail` reste un nom** : `var tail: u64` n'est pas touché. Le mot n'est reconnu qu'entre
   `return` et un nom.
 - **Le cas de base garde le LSD** : le `ret` du cas de base sort de la boucle, comme une
@@ -886,7 +892,9 @@ sum_to:
   Le gain relatif est bien prévu (−40 % simulé, −37 % mesuré). Le coût absolu est
   sous-estimé de 30 % dans les deux versions ; ce n'est pas encore expliqué.
 - **`advise` le propose** : un `return f(x)` qui pourrait être terminal reçoit la
-  réécriture `return tail f(x)`, vérifiée comme les autres.
+  réécriture `return tail f(x)`, vérifiée comme les autres. Dans une fonction sans résultat,
+  il fait de même pour un appel `f(x)` en fin de corps, ou suivi d'un `return` (qui
+  disparaît).
 
 ### Variantes : une fonction par jeu d'instructions ou par cœur
 
@@ -3293,8 +3301,9 @@ src/cpu_lang/
   modèle prévoit l'inverse
 - [x] `return tail f(x)` : un appel terminal à soi-même devient une boucle, vers une autre
   fonction un `jmp` (x86-64 et aarch64) ; proposé par `advise`
-- [ ] `return tail` : dans une boucle de la fonction, vers une fonction externe, avec des
-  arguments sur la pile ; `f(x)` suivi de `return` dans une fonction sans résultat
+- [x] `return tail` dans une boucle de la fonction (un saut vers son début), vers une fonction
+  externe (PLT), dans une fonction sans résultat ; `advise` y compris `f(x)` puis `return`
+- [ ] `return tail` avec des arguments sur la pile
 - [ ] Appels mutuels (`is_even` / `is_odd`) : coût absolu sous-estimé de 30 % (13,47 simulé,
   19,27 mesuré)
 - [ ] aarch64 : une fonction dont le seul appel est terminal garde ses variables dans des

@@ -57,9 +57,10 @@ class Rewrite:
     inserted: list[int] = field(default_factory=list)  # lines of the source before which a line was added
     layout: bool = False  # changes the layout of memory: the @data bytes no longer mean the same
     loop: tuple[str, int] | None = None  # a loop it creates (function, line): return tail to itself
+    removed: list[int] = field(default_factory=list)  # lines from which the source moved up one
 
     def new_line(self, line: int) -> int:
-        return line + sum(1 for at in self.inserted if at <= line)
+        return line + sum(1 for at in self.inserted if at <= line) - sum(1 for at in self.removed if at <= line)
 
 
 @dataclass
@@ -433,35 +434,65 @@ def inlines(module: s.Module, lines: list[str], program: Program) -> Iterator[Re
                 )
 
 
+def _blocks(node: object) -> Iterator[tuple[s.Stmt, ...]]:
+    """Every block of statements: a function's body, the branches of an if, a loop's body..."""
+    if isinstance(node, tuple):
+        if node and all(dataclasses.is_dataclass(x) and hasattr(x, "line") for x in node):
+            yield node
+        for x in node:
+            yield from _blocks(x)
+    elif dataclasses.is_dataclass(node) and not isinstance(node, type):
+        for f in dataclasses.fields(node):
+            yield from _blocks(getattr(node, f.name))
+
+
+def _terminal_calls(f: s.Function) -> Iterator[tuple[s.Stmt, s.FnCall, int | None]]:
+    """(statement, call, line of a `return` that follows it, to drop): `return f(x)`; and in a
+    function without result, `f(x)` last in the body or followed by `return`."""
+    for block in _blocks(f.body):
+        for k, st in enumerate(block):
+            if isinstance(st, s.Return) and isinstance(st.value, s.FnCall):
+                yield st, st.value, None
+            elif f.ret is None and isinstance(st, s.CallStmt) and isinstance(st.call, s.FnCall):
+                after = block[k + 1] if k + 1 < len(block) else None
+                if after is None and block is f.body:
+                    yield st, st.call, None
+                elif isinstance(after, s.Return) and after.value is None:
+                    yield st, st.call, after.line
+
+
 def tails(module: s.Module, lines: list[str]) -> Iterator[Rewrite]:
-    """`return f(x)` that tailcall.py would take as `return tail f(x)`."""
+    """Calls that tailcall.py would take as `return tail f(x)`."""
     own = {f.name: f for f in _own_functions(module)}
+    known = {f.name: f for f in module.functions}
     for f in own.values():
-        in_loops = {id(n) for loop in _loops(f.body) for n in _nodes(loop)}
+        outer = {id(n) for n in _nodes(f.body)} - {id(n) for loop in _loops(f.body) for n in _nodes(loop)}
         arrays = {n.name for n in _nodes(f.body) if isinstance(n, s.VarDecl) and n.kind.startswith("[")}
-        for st in _nodes(f.body):
-            if not isinstance(st, s.Return) or not isinstance(call := st.value, s.FnCall) or call.mode is not None:
+        for st, call, drop in _terminal_calls(f):
+            callee = known.get(call.fn)
+            if call.mode is not None or callee is None or call.via is not None or callee.ret != f.ret:
                 continue
-            callee = own.get(call.fn)
-            if callee is None or call.via is not None or callee.ret != f.ret or not _alone(lines, st):
+            if not _alone(lines, st) or (drop is not None and _code(lines[drop - 1]) != "return"):
                 continue
             if len(call.args) != len(callee.params) or any(
                 isinstance(n, s.Ref) or (isinstance(n, s.Name) and n.ident in arrays) for n in _nodes(call.args)
             ):
                 continue
             itself = callee.name == f.name
-            if itself and (id(st) in in_loops or any(p.pin is not None for p in f.params)):
+            if itself and any(p.pin is not None for p in f.params):
                 continue
             if not itself and len(callee.params) > 6:  # the 7th on the stack (x86), 9th (aarch64)
                 continue
-            new = dataclasses.replace(st, value=dataclasses.replace(call, mode="tail"))
-            text = _edit(lines, {st.line: [f"{_indent(lines[st.line - 1])}{new}"]}, {})
-            if itself:
+            new = s.Return(dataclasses.replace(call, mode="tail"), st.line)
+            changes = {st.line: [f"{_indent(lines[st.line - 1])}{new}"]} | ({drop: []} if drop else {})
+            text = _edit(lines, changes, {})
+            removed = [drop + 1] if drop else []  # the lines below move up one: see new_line
+            if itself and id(st) in outer:
                 title = f"return tail {f.name}(...) ligne {st.line} : la récursion devient une boucle"
-                yield Rewrite("tail", title, f.name, text, loop=(f.name, f.line))
+                yield Rewrite("tail", title, f.name, text, removed=removed, loop=(f.name, f.line))
             else:
                 title = f"return tail {call.fn}(...) ligne {st.line} : jmp au lieu de call + ret"
-                yield Rewrite("tail", title, None, text)
+                yield Rewrite("tail", title, None, text, removed=removed)
 
 
 # --- compile, simulate, check --------------------------------------------------
@@ -612,8 +643,8 @@ def _best(old: Compiled, new: Compiled, rw: Rewrite) -> tuple[LoopCost | None, f
         if rw.function is not None and name != rw.function:
             continue
         after = new.costs.get((name, rw.new_line(line)))
-        if after is None:
-            continue
+        if after is None or (rw.kind == "tail" and abs(after - cycles) < 1e-9):
+            continue  # a tail call changes only the loops on the way to it: not the others
         if best[0] is None or abs(cycles - after) > abs(best[0].cycles - (best[1] or 0.0)):
             best = (LoopCost(name, line, cycles), after)
     return best

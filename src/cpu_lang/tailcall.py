@@ -8,13 +8,17 @@ measures, its @expect checked, like any other.
 
 A tail call to another function g is lowered where calls are (exprs.lower_return, aarch64): the
 arguments in their registers, the epilogue, then jmp g instead of call g + ret; g returns
-straight to our caller. Refused there: an extern, an indirect call, a stack argument, the
-address of a local (our frame is gone before the jump).
+straight to our caller (an extern through its PLT entry). Refused there: an indirect call, a
+stack argument, the address of a local (our frame is gone before the jump).
 
-Refused here, with the reason: a result of another type, another number of arguments, a parameter in a register
-(`x: rdi`: raw code, its own ABI), a `return tail` inside a loop of the function (its `continue`
-would go to that loop), the address of a local in an argument (`&x`, a local array: the next
-iteration would reuse that memory where the recursion had a fresh one).
+Refused here, with the reason: a result of another type, another number of arguments, a
+parameter in a register (`x: rdi`: raw code, its own ABI), the address of a local in an argument
+(`&x`, a local array: the next iteration would reuse that memory where the recursion had a
+fresh one).
+
+A `return tail` to itself inside a loop of the function stays a tail call, lowered like one to
+another function: the epilogue, then jmp to its own entry (a `continue` there would go to the
+inner loop).
 
 An @expect before fn, other than in_register, is a contract of that loop.
 
@@ -61,7 +65,10 @@ def tail_calls(module: s.Module) -> tuple[s.Module, list[Diagnostic]]:
     diags: list[Diagnostic] = []
     functions: list[s.Function] = []
     for f in module.functions:
-        if f.extern or not any(True for _ in _tails(f.body, f.name)):
+        if f.extern or not _outer(f):  # none, or only in loops: each a jmp to f (exprs, aarch64)
+            if not f.extern and (e := next((e for e in f.expects if e.metric != "in_register"), None)):
+                why = "la fonction ne devient pas une boucle (aucun return tail vers elle-même hors des boucles)"
+                diags.append(Diagnostic(Level.ERROR, e.line, f"@expect({e}) avant fn : {why}", file=f.source))
             functions.append(f)
             continue
         try:
@@ -70,6 +77,12 @@ def tail_calls(module: s.Module) -> tuple[s.Module, list[Diagnostic]]:
             diags.append(Diagnostic(Level.ERROR, e.line, e.message, file=e.source or f.source))
             functions.append(f)
     return dataclasses.replace(module, functions=functions), diags
+
+
+def _outer(f: s.Function) -> list[s.Return]:
+    """The tail calls of f to itself outside its loops: those the loop takes."""
+    inner = {id(n) for loop in _nodes(f.body) if isinstance(loop, (s.Loop, s.While, s.For)) for n in _nodes(loop)}
+    return [r for r in _tails(f.body, f.name) if id(r) not in inner]
 
 
 def _looped(f: s.Function) -> s.Function:
@@ -97,11 +110,6 @@ def _looped(f: s.Function) -> s.Function:
                 "suivante réutiliserait la même mémoire, la récursion en aurait eu une neuve",
                 r.line,
                 f.source,
-            )
-    for loop in (n for n in _nodes(f.body) if isinstance(n, (s.Loop, s.While, s.For))):
-        if inner := next(_tails(loop, f.name), None):
-            raise TailError(
-                f"return tail {f.name} dans une boucle (ligne {inner.line}) : pas encore", inner.line, f.source
             )
     counter = [0]
     body = _block(f, f.body, counter)

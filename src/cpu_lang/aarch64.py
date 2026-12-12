@@ -1133,7 +1133,7 @@ class _Fn:
                     self.emit("mov", RegOp(AARCH64.arg_gpr[ints]), RegOp(v.reg))
                 ints += 1
         if tail:
-            self.emit("b", LabelOp(c.fn))
+            self.emit("b", LabelOp(c.fn, extern=sig is None or sig.extern))
             self.out[-1] = dataclasses.replace(self.out[-1], tail=True)  # type: ignore[arg-type]
         elif c.via is not None:  # through a variable: blr, the address in a register
             target = self.value(s.Name(c.fn), PTR, dest=None if isinstance(self.homes.get(c.fn), str) else SCRATCH)
@@ -1153,8 +1153,8 @@ class _Fn:
         why = None
         if c.via is not None:
             why = "appel indirect, pas encore"
-        elif sig is None or sig.extern:
-            why = "fonction externe, pas encore"
+        elif sig is None:
+            why = "fonction inconnue"
         elif any(isinstance(n, s.Ref) or (isinstance(n, s.Name) and n.ident in arrays) for n in _all(c.args)):
             why = "une adresse locale en argument : notre cadre disparaît avant le saut"
         if why is not None:
@@ -1350,7 +1350,7 @@ class _Fn:
                     if not _is_float(kt):
                         self.narrowed(reg, kt, item)
                 self.emit("b", LabelOp(f".L{self.f.name}_ret"))
-            case s.Return(s.FnCall(mode="tail") as call) if call.fn != self.f.name:
+            case s.Return(s.FnCall(mode="tail") as call):  # to itself: only from a loop (tailcall.py)
                 self.tail_call(call)
             case s.Return(value):
                 if value is not None:
