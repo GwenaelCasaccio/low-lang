@@ -191,12 +191,7 @@ fn f(x: u64) -> u64 {
             "fn g(x: u64) -> u64 {\n    return f(x)\n}\n",
             "nomme le registre rax",
         ),
-        (
-            "@inline\nfn f(n: u64) -> u64 {\n    var i: u64 = 0\n    while (i < n) {\n        if (i > 5) {\n"
-            "            return i\n        }\n        i += 1\n    }\n    return n\n}\n"
-            "fn g(x: u64) -> u64 {\n    return f(x)\n}\n",
-            "return dans une boucle",
-        ),
+        ("extern fn puts(s: ptr<u8>) -> i32\nfn g(s: ptr<u8>) {\n    inline puts(s)\n}\n", "fonction externe"),
         (
             "@inline\nfn f(x: rdi) {\n    push rbx\n    pop rbx\n    ret\n}\nfn g(x: rdi) {\n    call f\n    ret\n}\n",
             "touche à la pile",
@@ -220,3 +215,83 @@ def test_what_cannot_be_copied_is_said(source: str, error: str) -> None:
 def test_the_advice_names_inline(examples: Path) -> None:
     res = runner.invoke(app, ["sim", str(examples / "control.cl"), "-f", "sum_with_call"])
     assert "ajoute @inline à square_plus_one" in res.output.replace("\n", " ").replace("│", " ").replace("  ", " ")
+
+
+EARLY = """
+fn find(a: ptr<u64>, n: u64, v: u64) -> u64 {
+    var i: u64 = 0
+    while (i < n) {
+        if (a[i] == v) {
+            return i
+        }
+        i += 1
+    }
+    return n
+}
+
+@inline
+fn clamp(x: u64, hi: u64) -> u64 {
+    if (x > hi) {
+        return hi
+    }
+    var y: u64 = x
+    return y
+}
+
+fn depth(n: u64) -> u64 {
+    if (n == 0) {
+        return 0
+    }
+    return depth(n - 1) + 1
+}
+
+fn use(a: ptr<u64>, n: u64) -> u64 {
+    var k: u64 = inline find(a, n, 7)
+    var c: u64 = noinline clamp(k, 3)
+    return c + clamp(k, 9) + inline depth(3)
+}
+
+fn arr3(p: ptr<u64>) -> u64 {
+    p[0] = 5
+    p[1] = 7
+    p[2] = 9
+    return use(p, 3)
+}
+
+test "a return in a loop, nested, and one level of a recursive function" {
+    var buf: [u64; 3]
+    assert(arr3(buf) == 5)
+}
+"""
+
+
+def test_one_call_copied_or_kept() -> None:
+    use = _function(_asm(EARLY), "use")
+    assert "    call find" not in use and "jmp .Luse_find.1.end" in use  # its return in the loop: a jump
+    assert "    call clamp" in use and use.count("    call clamp") == 1  # noinline: that call only
+    assert "clamp.2.y" in use  # the other call of @inline clamp, copied (a return then a declaration)
+    assert "    call depth" in use and "depth.3.n" in use  # recursive: one level copied, its own call kept
+
+
+@pytest.mark.parametrize("target", [[], ["--target", "aarch64"]])
+def test_early_returns_compute_what_the_calls_did(tmp_path: Path, target: list[str]) -> None:
+    path = tmp_path / "early.cl"
+    path.write_text(EARLY)
+    res = runner.invoke(app, ["test", str(path), *target])
+    assert res.exit_code == 0, res.output
+    assert "1/1" in res.output
+
+
+def test_inline_call_of_a_register_function() -> None:
+    source = RAW.replace("@inline\nfn square_plus_one", "fn square_plus_one").replace(
+        "call square_plus_one", "inline call square_plus_one"
+    )
+    assert "    call " not in _function(_asm(source), "sum_with_call")
+    kept = RAW.replace("call square_plus_one", "noinline call square_plus_one")
+    assert "    call square_plus_one" in _function(_asm(kept), "sum_with_call")
+
+
+def test_inline_goes_before_a_call_only() -> None:
+    source = "fn g(x: u64) -> u64 {\n    inline mov rax, x\n    return x\n}\n"
+    with pytest.raises(parser.ParseError, match="seulement devant un call"):
+        parser.parse(source)

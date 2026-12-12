@@ -1372,6 +1372,8 @@ class _Fn:
                 self.emit("b", LabelOp(self.loops[-1][0]))
             case s.Continue():
                 self.emit("b", LabelOp(self.loops[-1][1]))
+            case s.Instr("jmp", (s.Name(label),)) if label in _labels(self.f.body):
+                self.emit("b", LabelOp(f".L{self.f.name}_{label}"))  # @inline: a return, to the end of the copy
             case s.Instr(mnemonic, ops) if mnemonic in _RAW:
                 self.raw(mnemonic, ops)
             case _:
@@ -1667,6 +1669,17 @@ ORDERED = {
     "atomic_store": {"relaxed": "str", "release": "stlr", "seq_cst": "stlr"},
 }
 LSE = frozenset(ORDERED["atomic_add"].values()) | frozenset(ORDERED["cas"].values())
+
+
+def _labels(node: object) -> set[str]:
+    """The labels a function body places."""
+    if isinstance(node, s.Label):
+        return {node.name}
+    if isinstance(node, (tuple, list)):
+        return set().union(*(_labels(x) for x in node)) if node else set()
+    if dataclasses.is_dataclass(node) and not isinstance(node, type):
+        return set().union(*(_labels(getattr(node, fld.name)) for fld in dataclasses.fields(node)))
+    return set()
 
 
 def _register_choice(f: s.Function, decls: list[tuple[str, str, int]], addressed: set[str]) -> set[str] | None:

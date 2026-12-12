@@ -412,6 +412,22 @@ class _ToSyntax(Transformer[Token, s.Module]):
         decls: list[s.Stmt] = [s.VarDecl(n, str(k), meta.line) for n, k in zip(names, pairs[1::2], strict=True)]
         return [*decls, s.Assign(s.Values(tuple(s.Name(n) for n in names)), "", value, meta.line)]
 
+    def mode_call(self, meta: Meta, ch: list[Any]) -> s.FnCall:
+        mode, name, *args = ch
+        call = self.call(meta, [name, *args])
+        if not isinstance(call, s.FnCall):
+            raise ParseError(f"{mode} {name}(...) : pas une fonction du programme", meta.line, meta.column)
+        return dataclasses.replace(call, mode=str(mode))
+
+    def mode_call_stmt(self, meta: Meta, ch: list[Any]) -> s.CallStmt:
+        return s.CallStmt(self.mode_call(meta, ch), meta.line)
+
+    def mode_instr(self, meta: Meta, ch: list[Any]) -> s.Instr:
+        mode, mnemonic, *ops = ch
+        if str(mnemonic).lower() != "call":
+            raise ParseError(f"{mode} {mnemonic} : seulement devant un call ({mode} call f)", meta.line, meta.column)
+        return dataclasses.replace(self.instr(meta, [mnemonic, *ops]), mode=str(mode))
+
     def call_stmt(self, meta: Meta, ch: list[Any]) -> s.CallStmt | s.Assign:
         call = self.call(meta, ch)
         if isinstance(call, s.Atomic) and call.fn == "atomic_load":

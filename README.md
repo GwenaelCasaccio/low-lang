@@ -668,11 +668,18 @@ fn clamp(x: u64, hi: u64) -> u64 {
 - **Une fonction en registres** (`fn f(x: rdi)`, finie par `ret`), appelée par `call f` : ses
   instructions remplacent le `call`, sans le `ret`. Les registres sont déjà ceux de l'ABI.
 - **Une `@inline` qui en appelle une autre** est recopiée avec sa copie à elle.
+- **Sur un seul appel** : `inline f(x)` (ou `inline call f`) recopie cet appel-là, d'une
+  fonction quelconque ; `noinline f(x)` garde cet appel d'une fonction `@inline`. Une
+  fonction récursive recopiée par `inline f(x)` l'est sur un niveau : son propre appel reste.
+- **Un `return` que les branches ne peuvent pas absorber** (dans une boucle, un `match`, ou
+  suivi de déclarations) devient un saut à la fin de la copie :
+  `while (...) { if (a[i] == v) { return i } }` → `k = i ; jmp find.1.end`.
 - **Refusé, avec la raison** :
   - la récursion, y compris à travers d'autres `@inline` (`récursif (f → g → f)`) ;
   - une fonction typée qui nomme un registre (recopiée, elle écraserait ceux de l'appelant) ;
   - une variable fixée dans un registre (`var t: u64 in rbx`) ;
-  - un `return` dans une boucle ou un `match` ;
+  - `inline f(x)` sur une fonction externe (pas de corps), `inline` devant autre chose qu'un
+    appel ;
   - une fonction en registres qui touche à la pile (`push`, `rsp` : l'adresse de retour n'y
     serait plus) ou qui a un `ret` avant sa fin ;
   - une table de sauts ;
@@ -3079,7 +3086,7 @@ src/cpu_lang/
 - [x] Variantes par jeu d'instructions ou par cœur (`fn f() for x86_64`, `schedule g = f() for gracemont`)
 - [ ] Choix de la variante à l'exécution (type de cœur), pour un programme épinglé
 - [x] `@inline` (fonctions typées et en registres), contrat `calls_per_iter`
-- [ ] `inline f(x)` sur un seul appel ; `return` dans une boucle d'une fonction `@inline`
+- [x] `inline f(x)` / `noinline f(x)` sur un seul appel ; `return` dans une boucle recopiée
 - [ ] `cpu-lang profile` (points chauds mesurés, ramenés aux boucles du source), puis `advise`
 - [x] Réductions déclaratives (`s = sum(i in 0..n, unroll = U) ...`) : la boucle est générée
 - [x] Pointeurs typés (`ptr<f32>`, `a[i]`), scalaires `f32`/`f64`, `hsum`, reste de boucle visible

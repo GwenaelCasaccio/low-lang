@@ -7,8 +7,12 @@ Two forms, as the function is written:
   - in registers (`fn f(x: rdi)`, ending in `ret`), called by `call f`: its instructions are
     copied in place of the call, without the `ret` (the registers are already those of the ABI).
 
+`inline f(x)` (`inline call f`) copies one call of any function, `noinline f(x)` keeps one call
+of an @inline function. A `return` the branches cannot absorb (in a loop, a match) becomes a
+jump to the end of the copy.
+
 Refused, with the reason: recursion (through other @inline functions too), a typed function
-that names a register or ends in `ret`, a `return` inside a loop or a `match`, a register
+that names a register or ends in `ret`, a register
 function that touches the stack pointer or has a `ret` before its end, an indirect jump table.
 The overflow mode the copy enters is left after it: the caller keeps its own. The function
 itself stays in the program (other files, `&f`, tests).
@@ -32,30 +36,51 @@ class InlineError(Exception):
         self.message, self.line, self.source = message, line, source
 
 
+class _NeedJump(Exception):  # noqa: N818 - not an error: the copy needs a jump to its end
+    pass
+
+
 @dataclass
 class _State:
     module: s.Module
-    targets: dict[str, s.Function]
+    targets: dict[str, s.Function]  # every function with a body: copied when a call asks for it
     done: dict[str, tuple[s.Stmt, ...]] = field(default_factory=dict)  # targets with their own calls inlined
     active: list[str] = field(default_factory=list)  # being inlined: a cycle is recursion
     copies: dict[str, int] = field(default_factory=dict)  # per caller: numbers the copies
 
 
 def inline(module: s.Module) -> tuple[s.Module, list[Diagnostic]]:
-    targets = {f.name: f for f in module.functions if f.inline}
-    if not targets:
+    asked = any(f.inline for f in module.functions) or any(
+        isinstance(n, (s.FnCall, s.Instr)) and n.mode == "inline" for f in module.functions for n in _nodes(f.body)
+    )
+    if not asked:
         return module, []
-    state = _State(module, targets)
+    state = _State(module, {f.name: f for f in module.functions if not f.extern})
     diags: list[Diagnostic] = []
     functions: list[s.Function] = []
     for f in module.functions:
         try:
-            body = _own(state, f.name) if f.name in targets else _inlined(state, f, f.body)
+            body = _own(state, f.name)
         except InlineError as e:
-            diags.append(Diagnostic(Level.ERROR, e.line, e.message, file=e.source or f.source))
+            d = Diagnostic(Level.ERROR, e.line, e.message, file=e.source or f.source)
+            if d not in diags:  # a callee's error, met again from each caller
+                diags.append(d)
             body = f.body
+            state.active.clear()
         functions.append(dataclasses.replace(f, body=body))
     return dataclasses.replace(module, functions=functions), diags
+
+
+def _wanted(state: _State, fn: str, mode: str | None, line: int) -> s.Function | None:
+    """The function to copy at this call: @inline (unless `noinline f(x)`), or `inline f(x)`."""
+    f = state.targets.get(fn)
+    if f is None:
+        if mode == "inline" and any(e.name == fn for e in state.module.externs):
+            raise InlineError(f"inline {fn} : fonction externe, pas de corps à recopier", line)
+        return None
+    if mode == "inline" or (f.inline and mode != "noinline"):
+        return f
+    return None
 
 
 def _own(state: _State, name: str) -> tuple[s.Stmt, ...]:
@@ -84,24 +109,29 @@ def _inlined(state: _State, caller: s.Function, stmts: tuple[s.Stmt, ...]) -> tu
 
 
 def _statement(state: _State, caller: s.Function, st: s.Stmt) -> list[s.Stmt]:
-    targets = state.targets
     match st:
-        case s.Instr("call", (s.Name(fn),)) if fn in targets:
-            return _raw_copy(state, caller, targets[fn], st.line)
-        case s.VarDecl(init=s.FnCall(fn) as call) if fn in targets and call.via is None:
+        case s.Instr("call", (s.Name(fn),)) if (f := _wanted(state, fn, st.mode, st.line)) is not None:
+            return _raw_copy(state, caller, f, st.line)
+        case s.VarDecl(init=s.FnCall(fn) as call) if (
+            call.via is None and (f := _wanted(state, fn, call.mode, st.line)) is not None
+        ):
             decl = dataclasses.replace(st, init=None)
-            return [decl, *_typed_copy(state, caller, targets[fn], call, st.line, (s.Name(st.name), ""))]
-        case s.Assign(target=s.Name() as t, op="", value=s.FnCall(fn) as call) if fn in targets and call.via is None:
-            return _typed_copy(state, caller, targets[fn], call, st.line, (t, ""))
-        case s.CallStmt(call=s.FnCall(fn) as call) if fn in targets and call.via is None:
-            return _typed_copy(state, caller, targets[fn], call, st.line, None)
+            return [decl, *_typed_copy(state, caller, f, call, st.line, (s.Name(st.name), ""))]
+        case s.Assign(target=s.Name() as t, op="", value=s.FnCall(fn) as call) if (
+            call.via is None and (f := _wanted(state, fn, call.mode, st.line)) is not None
+        ):
+            return _typed_copy(state, caller, f, call, st.line, (t, ""))
+        case s.CallStmt(call=s.FnCall(fn) as call) if (
+            call.via is None and (f := _wanted(state, fn, call.mode, st.line)) is not None
+        ):
+            return _typed_copy(state, caller, f, call, st.line, None)
     # a call elsewhere (x += f(a), return f(a), a[i] = f(a)): through a variable of its own
     before: list[s.Stmt] = []
 
     def lift(call: s.FnCall) -> s.Expr:
-        if call.fn not in targets or call.via is not None:
+        f = _wanted(state, call.fn, call.mode, st.line) if call.via is None else None
+        if f is None:
             return call
-        f = targets[call.fn]
         if f.ret is None:
             raise InlineError(f"{f.name} ne rend pas de valeur : son appel ne peut pas servir de valeur", st.line)
         tmp = _fresh(state, caller, f"{f.name}.r")
@@ -197,7 +227,11 @@ def _typed_copy(  # noqa: PLR0917
     names = {n: f"{tag}.{n}" for n in _declared(body) | {p.name for p in f.params}}
     params = [s.VarDecl(names[p.name], p.kind, line, init=a) for p, a in zip(f.params, call.args, strict=True)]
     copied = _renamed(body, names)
-    return _closed([*params, *_tail(f, copied, sink)])
+    try:
+        tail = _tail(f, copied, sink)
+    except _NeedJump:  # a return in a loop, a match, or nested before declarations: a jump to the end
+        tail = _jumps(f, copied, sink, f"{tag}.end")
+    return _closed([*params, *tail])
 
 
 def _closed(copy: list[s.Stmt]) -> list[s.Stmt]:
@@ -225,24 +259,47 @@ def _tail(f: s.Function, stmts: tuple[s.Stmt, ...], sink: tuple[s.Expr, str] | N
             elif _always_returns(st.orelse):
                 then, orelse = _tail(f, (*st.then, *rest), sink), _tail(f, st.orelse, sink)
             elif any(isinstance(x, s.VarDecl) for x in rest):
-                raise InlineError(
-                    f"@inline {f.name} : un return imbriqué (ligne {st.line}) avec des variables déclarées après, "
-                    "pas encore recopiable",
-                    f.line,
-                    f.source,
-                )
+                raise _NeedJump  # the rest in both branches would declare its variables twice
             else:  # the rest in both branches
                 then, orelse = _tail(f, (*st.then, *rest), sink), _tail(f, (*st.orelse, *rest), sink)
             out.append(dataclasses.replace(st, then=tuple(then), orelse=tuple(orelse)))
             return out
         if _returns(st):
-            raise InlineError(
-                f"@inline {f.name} : return dans une boucle ou un match (ligne {st.line}), pas encore recopiable",
-                f.line,
-                f.source,
-            )
+            raise _NeedJump  # in a loop or a match
         out.append(st)
     return out
+
+
+def _jumps(f: s.Function, stmts: tuple[s.Stmt, ...], sink: tuple[s.Expr, str] | None, end: str) -> list[s.Stmt]:
+    """Each `return e` replaced by `sink = e ; jmp end`, the label `end` after the copy."""
+
+    def block(body: tuple[s.Stmt, ...]) -> tuple[s.Stmt, ...]:
+        out: list[s.Stmt] = []
+        for st in body:
+            match st:
+                case s.Return():
+                    if st.value is not None and sink is not None:
+                        out.append(s.Assign(sink[0], sink[1], st.value, st.line))  # type: ignore[arg-type]
+                    out.append(s.Instr("jmp", (s.Name(end),), st.line))
+                case s.Loop():
+                    out.append(dataclasses.replace(st, body=block(st.body), latch=block(st.latch)))
+                case s.If():
+                    out.append(dataclasses.replace(st, then=block(st.then), orelse=block(st.orelse)))
+                case s.Match():
+                    arms = tuple(dataclasses.replace(a, body=block(a.body)) for a in st.arms)
+                    out.append(dataclasses.replace(st, arms=arms))
+                case _:
+                    out.append(st)
+        return tuple(out)
+
+    copy = list(block(stmts))
+    if _returns(copy):
+        line = next(n.line for n in _nodes(copy) if isinstance(n, s.Return))
+        raise InlineError(f"@inline {f.name} : return dans un bloc (ligne {line}), pas recopiable", f.line, f.source)
+    if copy and copy[-1] == s.Instr("jmp", (s.Name(end),), copy[-1].line):
+        copy.pop()  # the last return: the end follows
+    line = stmts[-1].line if stmts else f.line
+    return [*copy, s.Label(end, line)]
 
 
 def _returns(node: object) -> bool:

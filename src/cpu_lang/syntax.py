@@ -149,9 +149,11 @@ class FnCall:
     fn: str
     args: tuple[Expr, ...]
     via: str | None = None  # h(x), h a variable `fn(u64) -> u64`: an indirect call, its type (fnptrs.py)
+    mode: str | None = None  # `inline f(x)`, `noinline f(x)`: this call, whatever @inline says (inline.py)
 
     def __str__(self) -> str:
-        return f"{self.fn}({', '.join(str(a) for a in self.args)})"
+        mode = f"{self.mode} " if self.mode else ""
+        return f"{mode}{self.fn}({', '.join(str(a) for a in self.args)})"
 
 
 @dataclass(frozen=True)
@@ -290,10 +292,12 @@ class Instr:
     operands: tuple[Operand, ...]
     line: int
     profile: BranchProfile | None = None  # free jcc: probability that the jump is taken
+    mode: str | None = None  # `inline call f`, `noinline call f` (inline.py)
 
     def __str__(self) -> str:
         ops = ", ".join(str(o) for o in self.operands)
-        return f"{self.mnemonic} {ops}".rstrip()
+        mode = f"{self.mode} " if self.mode else ""
+        return f"{mode}{self.mnemonic} {ops}".rstrip()
 
 
 @dataclass(frozen=True)

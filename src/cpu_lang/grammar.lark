@@ -138,6 +138,9 @@ cfor_stmt: expect* "for" "(" simple ";" bcond ";" simple ")" block _NL
       | expr -> truth                     // if (b), if (f(x)): != 0
 
 call_stmt: NAME "(" [expr ("," expr)*] ")" _NL        // f(a, n): result ignored
+         | CALL_MODE NAME "(" [expr ("," expr)*] ")" _NL -> mode_call_stmt
+// inline f(a) / noinline f(a): this call copied, or not, whatever @inline says; inline call f
+CALL_MODE.2: "inline" | "noinline"
 return_stmt: "return" [expr] _NL
            | "return" "(" expr ("," expr)+ ")" _NL -> return_tuple   // return (q, r)
 
@@ -173,6 +176,7 @@ MULOP: "*" | "/" | "%"
      | mem
      | index
      | NAME "(" [expr ("," expr)*] ")" -> call    // hsum(v), max(a, b), f(a, n): a function of the program
+     | CALL_MODE NAME "(" [expr ("," expr)*] ")" -> mode_call  // inline f(a): this call copied (inline.py)
      | PTR_CAST expr ")"            -> ptr_cast   // ptr<f32>(p): the same address, other elements
      | PTR_TYPE                     -> ptr_type   // size_of(ptr<f32>): a type as an argument
      | "(" expr ")"
@@ -193,6 +197,7 @@ comptime_let: "comptime" NAME "=" INT _NL
 ?bound: INT  -> pos_int
       | NAME -> bound_name                // target of a free jump: jne done / jmp again
 instr: NAME [operand ("," operand)*] _NL
+     | CALL_MODE NAME [operand ("," operand)*] _NL -> mode_instr  // inline call f / noinline call f
 
 // do-while: the body runs at least once, the test is at the bottom (cmp + jcc).
 loop: expect* "do" block "while" "(" bcond ")" _NL
