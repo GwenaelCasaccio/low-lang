@@ -8,8 +8,10 @@ measures, its @expect checked, like any other.
 
 A tail call to another function g is lowered where calls are (exprs.lower_return, aarch64): the
 arguments in their registers, the epilogue, then jmp g instead of call g + ret; g returns
-straight to our caller (an extern through its PLT entry). Refused there: an indirect call, a
-stack argument, the address of a local (our frame is gone before the jump).
+straight to our caller (an extern through its PLT entry). Stack arguments (x86-64: the integers
+beyond the 6th) go where our caller put ours, as a parallel copy (exprs._tail_stack_args): g must
+not take more of them than we received. Refused there: an indirect call, more stack arguments
+than ours, a float on the stack, the address of a local (our frame is gone before the jump).
 
 Refused here, with the reason: a result of another type, another number of arguments, a
 parameter in a register (`x: rdi`: raw code, its own ABI), the address of a local in an argument

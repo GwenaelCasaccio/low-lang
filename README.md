@@ -900,6 +900,14 @@ sum_to:
   `g`, depuis une boucle qui appelle la fonction. Une fonction externe passe par son entrée
   de PLT (`jmp labs@PLT`). Une fonction sans résultat peut finir par `return tail g(x)`, si
   `g` n'en a pas non plus.
+- **Des arguments sur la pile** (au-delà du 6e entier sur x86-64) vont là où notre appelant a
+  mis les nôtres : `g` les trouve à `[rsp + 8]`, `[rsp + 16]`... une fois notre épilogue
+  passé, comme si notre appelant l'avait appelée. C'est une copie parallèle :
+  `tail g(..., y, x)` depuis `f(..., x, y)` échange deux places encore lues. Un argument
+  dont la place n'est plus lue par aucun autre est écrit tout de suite. Sinon, l'un d'eux
+  attend dans un registre que les autres soient écrits, et le cycle est rompu. `g` ne peut
+  pas en prendre plus que nous n'en avons reçu : leur place manquerait. Sur aarch64, huit
+  entiers passent en registres, et aucun appel ne passe encore par la pile.
 - **Vers elle-même, depuis une boucle de la fonction**, l'appel reste un saut, vers son
   propre début après l'épilogue : un `continue` irait à la boucle intérieure. Seuls les
   `return tail` hors des boucles font de la fonction une boucle.
@@ -910,8 +918,8 @@ sum_to:
     avant le saut ;
   - vers elle-même : un paramètre fixé dans un registre (`x: rdi` : du code brut, avec son
     ABI à lui) ;
-  - vers une autre fonction : un appel indirect, un argument passé par la pile (au-delà du
-    6e entier sur x86-64) ;
+  - vers une autre fonction : un appel indirect, plus d'arguments sur la pile que nous n'en
+    avons reçu, un flottant sur la pile ;
   - un `@expect` de boucle avant `fn` quand la fonction ne devient pas une boucle.
 - **`tail` reste un nom** : `var tail: u64` n'est pas touché. Le mot n'est reconnu qu'entre
   `return` et un nom.
@@ -3363,7 +3371,7 @@ src/cpu_lang/
   fonction un `jmp` (x86-64 et aarch64) ; proposé par `advise`
 - [x] `return tail` dans une boucle de la fonction (un saut vers son début), vers une fonction
   externe (PLT), dans une fonction sans résultat ; `advise` y compris `f(x)` puis `return`
-- [ ] `return tail` avec des arguments sur la pile
+- [x] `return tail` avec des arguments sur la pile (à la place des nôtres, copie parallèle)
 - [x] Appels mutuels (`is_even` / `is_odd`) : deux défauts du modèle trouvés. L'échantillonnage
   se repliait (`n = 100000` : une itération sur 500, `i & 7` ne valait que 0 ou 4), et un
   `jmp`, `call` ou `ret` vers l'instruction suivante du code n'était pas compté comme pris

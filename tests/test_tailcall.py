@@ -187,7 +187,7 @@ def test_the_simulator_follows_the_jump() -> None:
         ("fn g(p: ptr<u64>) -> u64 {\n    return p[0]\n}\n\nfn f(x: u64) -> u64 {\n    var a: [u64; 2]\n"
          "    a[0] = x\n    return tail g(a)\n}\n", "adresse locale"),
         ("fn g(a: u64, b: u64, c: u64, d: u64, e: u64, f: u64, h: u64) -> u64 {\n    return h\n}\n\n"
-         "fn f(x: u64) -> u64 {\n    return tail g(x, x, x, x, x, x, x)\n}\n", "par la pile"),
+         "fn f(x: u64) -> u64 {\n    return tail g(x, x, x, x, x, x, x)\n}\n", "nous n'en avons reçu que 0"),
         ("fn g(x: u64) -> u32 {\n    return 1\n}\n\nfn f(x: u64) -> u64 {\n    return tail g(x)\n}\n",
          "renvoie u32"),
     ],
@@ -359,3 +359,45 @@ def test_arguments_written_where_a_later_one_reads(tmp_path: Path, target: list[
     res = runner.invoke(app, ["test", str(path), *target])
     assert res.exit_code == 0, res.output
     assert "1/1" in res.output
+
+
+STACKED = """
+fn pong(a: u64, b: u64, c: u64, d: u64, e: u64, f: u64, x: u64, y: u64) -> u64 {
+    if (a == 0) {
+        return b + c + d + e + f + x * 3 + y * 5
+    }
+    return tail ping(a - 1, b, c, d, e, f, y, x + 1)
+}
+
+fn ping(a: u64, b: u64, c: u64, d: u64, e: u64, f: u64, x: u64, y: u64) -> u64 {
+    var k: u64 = b * c
+    return tail pong(a, c, b, e, d, f, y + k, x)
+}
+
+fn seven(a: u64, b: u64, c: u64, d: u64, e: u64, f: u64, x: u64, y: u64) -> u64 {
+    return tail pong(0, a, b, c, d, e, 7, f)
+}
+
+test "suite" {
+    assert(ping(0, 2, 3, 4, 5, 6, 7, 8) == 3 + 2 + 5 + 4 + 6 + (8 + 6) * 3 + 7 * 5)
+    assert(seven(1, 2, 3, 4, 5, 6, 0, 0) == 1 + 2 + 3 + 4 + 5 + 7 * 3 + 6 * 5)
+    var r: u64 = ping(1000000, 1, 1, 1, 1, 1, 0, 0)
+    assert(r > 0)
+}
+"""
+
+
+def test_stack_arguments_go_where_ours_were() -> None:
+    asm = _asm(STACKED, "ping")
+    assert "    jmp pong" in asm and "    call " not in asm
+    assert "qword ptr [rsp + " in asm  # x7, x8: written over our own, then the epilogue
+
+
+@pytest.mark.skipif(shutil.which("cc") is None, reason="cc absent")
+@pytest.mark.parametrize("target", [[], ["--target", "aarch64"]])
+def test_stack_arguments_run(tmp_path: Path, target: list[str]) -> None:
+    path = tmp_path / "stacked.cl"
+    path.write_text(STACKED)
+    res = runner.invoke(app, ["test", str(path), *target])
+    assert res.exit_code == 0, res.output
+    assert "1/1" in res.output  # two million jumps with eight arguments, x7 and x8 swapped: no stack

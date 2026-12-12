@@ -3452,6 +3452,59 @@ def _load(low: Lowerer, e: s.Expr, t: Type, dest: RegOp) -> None:
     low.gen_typed(value, dest)
 
 
+def _tail_stack_args(
+    low: Lowerer,
+    call: s.FnCall,
+    stack: list[tuple[s.Expr, Type, str | int]],
+    typed: list[tuple[s.Expr, Type, str | int]],
+    held: list[tuple[RegOp, int]],
+) -> None:
+    """return tail g(..., x7, x8): each stack argument goes where our caller put ours (`place`
+    bytes above the return address). A parallel copy: one of ours kept in memory may still be
+    read there by another argument (`tail g(..., y, x)` from f(..., x, y)). An argument whose place
+    nobody pending reads is stored at once; otherwise one is computed into a register, held, and
+    stored after the register arguments (`held`): the cycle is broken."""
+    fn = low.fn
+    entry = 8 * len(fn.alloc.saved) + fn.alloc.frame  # our return address, from rsp
+
+    def reads(a: s.Expr) -> set[int]:  # places of ours read from memory
+        return {fn.alloc.stack_args[n] for n in _names(a) if n in fn.alloc.stack_args and n not in fn.alloc.registers}
+
+    pending = list(stack)
+    registers = [reads(a) for a, _, place in typed if isinstance(place, str)]
+    while pending:
+        free = next(
+            (
+                item
+                for item in pending
+                if not any(item[2] in reads(other[0]) for other in pending if other is not item)
+                and not any(item[2] in r for r in registers)
+            ),
+            None,
+        )
+        a, t, place = free if free is not None else pending[0]
+        pending.remove((a, t, place))
+        assert isinstance(place, int)
+        if t.cls is not RegClass.GPR:
+            raise low.fail(f"return tail {call.fn}(...) : un flottant sur la pile, pas encore")
+        low.type = t
+        slot = MemOp("rsp", None, 1, place + entry, "qword")
+        if free is not None and isinstance(a, s.Imm) and _fits32(a.value):
+            low.emit("mov", slot, ImmOp(a.value))
+            continue
+        if free is not None and isinstance(a, s.Name) and a.ident in fn.alloc.registers and a.ident not in fn.arrays:
+            low.check(a)
+            low.emit("mov", slot, low.reg(a))
+            continue
+        tmp = low.temp()
+        _load(low, a, t, tmp)
+        if free is not None:
+            low.emit("mov", slot, RegOp(sized(tmp.info.canonical, RegClass.GPR, 64)))
+            low.release(tmp)
+        else:
+            held.append((tmp, place))
+
+
 def _load_register_args(low: Lowerer, args: list[tuple[s.Expr, Type, str]], loaded: list[str]) -> None:
     """The register arguments, as a parallel copy: a variable may sit in the register of another
     argument (k in rsi, passed in rcx, while rsi receives another value). An argument is loaded
@@ -3555,7 +3608,18 @@ def lower_call(
             if t is None or p.pin is not None or p.name not in places:
                 raise low.fail(f"{call.fn}: le paramètre '{p.name}' ({p.kind}) n'a pas de type: appel typé impossible")
             typed.append((a, t, places[p.name]))
+        tail = call.mode == "tail" and any(isinstance(place, int) for _, _, place in typed)
+        held: list[tuple[RegOp, int]] = []  # return tail g(..., x7): x7 computed, stored once all are read
+        blocked: set[str] = set()
+        if tail:  # their temporaries: not a register of an argument (loaded next, over them)
+            blocked = {reg_info(place).canonical for _, _, place in typed if isinstance(place, str)}  # type: ignore[union-attr]
+            blocked -= fn.live_temps
+            fn.live_temps |= blocked
+        if tail:
+            _tail_stack_args(low, call, [(a, t, place) for a, t, place in typed if isinstance(place, int)], typed, held)
         for a, t, place in typed:  # stack arguments first: their temporary may be any free register
+            if isinstance(place, int) and tail:
+                continue
             if isinstance(place, int):
                 slot = MemOp("rsp", None, 1, place - 8, "qword")  # [rsp + 8] at the entry is [rsp] at the call
                 if isinstance(a, s.Imm) and _fits32(a.value):
@@ -3587,7 +3651,14 @@ def lower_call(
             else:
                 reg_args.append((s.Name(call.fn), TYPES["u64"], "r11"))
                 target_op = RegOp("r11")
+        fn.live_temps -= blocked
         _load_register_args(low, reg_args, loaded)
+        for tmp, place in held:
+            # where our caller put our own stack arguments: g finds them at [rsp + place] once our
+            # epilogue has run, as if our caller had called it (tail_refusal: room enough)
+            slot = MemOp("rsp", None, 1, place + 8 * len(fn.alloc.saved) + fn.alloc.frame, "qword")
+            low.emit("mov", slot, RegOp(sized(tmp.info.canonical, RegClass.GPR, 64)))
+            low.release(tmp)
         if callee.variadic:  # System V: al = number of vector registers used by a variadic call
             vectors = sum(1 for _, t, place in typed if isinstance(place, str) and t.cls is RegClass.VEC)
             if vectors:
@@ -3735,8 +3806,15 @@ def tail_refusal(fn: _Fn, call: s.FnCall) -> str | None:
     if callee is None:
         return None  # reported by the call
     places = arg_locations(callee.params)
-    if any(isinstance(place, int) for place in places.values()):
-        return "un argument passe par la pile : notre cadre disparaît avant le saut"
+    needed = max((place for place in places.values() if isinstance(place, int)), default=0)
+    ours = max(fn.alloc.stack_args.values(), default=0)
+    if needed > ours:
+        return (
+            f"{needed // 8} argument(s) sur la pile, nous n'en avons reçu que {ours // 8} : leur place, celle "
+            "de nos propres arguments, manque"
+        )
+    if callee.variadic and needed:
+        return "un argument variadique sur la pile, pas encore"
     for a in call.args:
         for n in _parts(a):
             if isinstance(n, s.Ref) or (isinstance(n, s.Name) and n.ident in fn.arrays):

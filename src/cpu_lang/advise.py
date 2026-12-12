@@ -542,6 +542,15 @@ def _terminal_calls(f: s.Function) -> Iterator[tuple[s.Stmt, s.FnCall, int | Non
                     yield st, st.call, after.line
 
 
+def _stack_bytes(f: s.Function) -> int:
+    """Bytes of stack arguments f receives (x86-64: the integers beyond the 6th)."""
+    try:
+        places = exprs.arg_locations(f.params)
+    except Exception:  # a parameter without a type: raw code, its own ABI
+        return 1 << 30
+    return max((place for place in places.values() if isinstance(place, int)), default=0)
+
+
 def tails(module: s.Module, lines: list[str]) -> Iterator[Rewrite]:
     """Calls that tailcall.py would take as `return tail f(x)`."""
     own = {f.name: f for f in _own_functions(module)}
@@ -562,7 +571,7 @@ def tails(module: s.Module, lines: list[str]) -> Iterator[Rewrite]:
             itself = callee.name == f.name
             if itself and any(p.pin is not None for p in f.params):
                 continue
-            if not itself and len(callee.params) > 6:  # the 7th on the stack (x86), 9th (aarch64)
+            if not itself and _stack_bytes(callee) > _stack_bytes(f):  # their place: our own stack arguments
                 continue
             new = s.Return(dataclasses.replace(call, mode="tail"), st.line)
             changes = {st.line: [f"{_indent(lines[st.line - 1])}{new}"]} | ({drop: []} if drop else {})
