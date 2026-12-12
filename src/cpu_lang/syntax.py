@@ -698,6 +698,7 @@ class Function:
     source: str | None = None  # ... and its file, for the diagnostics
     expects: tuple[Expect, ...] = ()  # @expect(in_register(pc)) before fn: checked at compile time
     hot: tuple[str, ...] = ()  # @hot(pc, op): never evicted, callee-saved registers first (checked)
+    only: tuple[str, ...] = ()  # `fn f() for x86_64`: a variant, for these targets or cores (variants.py)
 
 
 @dataclass(frozen=True)
@@ -709,6 +710,7 @@ class Schedule:
     args: tuple[tuple[str, int], ...]
     expects: tuple[Expect, ...]
     line: int
+    only: tuple[str, ...] = ()  # `schedule ... for golden_cove`: a variant (variants.py)
 
 
 @dataclass(frozen=True)

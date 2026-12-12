@@ -239,7 +239,11 @@ def _replace_expects(stmts: tuple[s.Stmt, ...], expects: tuple[s.Expect, ...]) -
         if isinstance(st, s.Loop):
             inner = any(isinstance(x, s.Loop) for x in st.body)
             body = _replace_expects(st.body, expects)
-            out.append(dataclasses.replace(st, body=body, expects=st.expects if inner else expects))
+            own = inner or "reste" in st.role  # a generated remainder: its contracts are not the loop's
+            out.append(dataclasses.replace(st, body=body, expects=st.expects if own else expects))
+        elif isinstance(st, s.If):  # sum(...) expanded: its main loop under `if n >= step`
+            then, orelse = _replace_expects(st.then, expects), _replace_expects(st.orelse, expects)
+            out.append(dataclasses.replace(st, then=then, orelse=orelse))
         else:
             out.append(st)
     return tuple(out)

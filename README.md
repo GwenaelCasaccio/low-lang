@@ -644,6 +644,54 @@ Sur Golden Cove, 6 accumulateurs suffisent : au-delà, les 3 ports de load limit
 Gracemont (`--uarch gracemont`), 4 suffisent. À coût égal, la variante qui utilise le moins
 de registres est retenue.
 
+### Variantes : une fonction par jeu d'instructions ou par cœur
+
+Une définition suivie de `for` n'est compilée que pour ce jeu d'instructions ou ce cœur ;
+celle sans `for` sert ailleurs (`examples/variants.cl`) :
+
+```
+fn ones(x: u64) -> u64 for x86_64 {   // popcnt sur x86-64
+    var r: u64
+    popcnt r, x
+    return r
+}
+
+fn ones(x: u64) -> u64 {              // ailleurs : la boucle de Kernighan
+    ...
+}
+
+@expect(golden_cove: cycles_per_element <= 0.09)
+schedule dot_tuned = dot(U = 6) for golden_cove
+@expect(gracemont: cycles_per_element <= 0.26)
+schedule dot_tuned = dot(U = 4) for gracemont
+```
+
+- **Le choix** se fait à la compilation, selon `--target` et `--uarch` (sinon les lignes
+  `target` et `uarch` du fichier). La variante du cœur l'emporte sur celle du jeu
+  d'instructions, qui l'emporte sur la définition sans `for`. `for` accepte plusieurs noms
+  (`for golden_cove, gracemont`).
+- **Les vérifications** : les variantes d'une fonction ont la même signature (nombre de
+  paramètres, leurs types quand ce sont des types, le résultat ; un registre, `x: rdi`,
+  peut différer d'un jeu d'instructions à l'autre). Deux variantes pour le même cœur, un nom
+  inconnu après `for`, deux définitions sans `for` : des erreurs. Une fonction sans
+  variante pour la cible ni définition sans `for` n'existe pas sur cette cible : l'appeler
+  est une erreur qui dit quelles variantes existent (`g appelle f, qui n'a pas de variante
+  pour aarch64 ni neoverse_n2 (variantes : x86_64)`).
+- **`--uarch all`** (`sim`, `bench`) compile le programme pour chaque cœur : chacun est
+  simulé, ou mesuré, avec sa variante.
+- **Les cœurs hybrides.** Golden Cove et Gracemont forment un seul processeur (Alder Lake) :
+  sans épinglage, un même binaire passe de l'un à l'autre, et le noyau peut le déplacer à
+  tout moment. Retenir une variante faite pour l'un des deux affiche donc un avertissement :
+  `dot_tuned : variante pour Golden Cove retenue ; sur un processeur hybride, le même binaire
+  tourne aussi sur Gracemont si le programme n'est pas épinglé (taskset) : il aurait pris la
+  variante for gracemont (ligne 51), absente de ce binaire`. Le choix à l'exécution
+  (`cpuid`, feuille 0x1A) n'est pas proposé : sans épinglage, le thread peut changer de cœur
+  juste après le test.
+
+Les contrats d'un `schedule` s'appliquent aussi à la boucle principale d'une réduction
+(`sum`, `max`…) ; avant, ils se perdaient sous le test de longueur qui la précède. La boucle
+de reste garde les siens.
+
 ### Réductions déclaratives : `sum`, `max`, `min`
 
 On écrit le calcul, les boucles sont générées (même boucle principale que la version écrite
@@ -2974,6 +3022,8 @@ src/cpu_lang/
 - [x] Couche haut niveau 1 : types, allocation visible, expressions
 - [x] Couche haut niveau 2 : `comptime for` (déroulage généré)
 - [x] Couche haut niveau 3 : `schedule` (paramètres de planification) et `explore`
+- [x] Variantes par jeu d'instructions ou par cœur (`fn f() for x86_64`, `schedule g = f() for gracemont`)
+- [ ] Choix de la variante à l'exécution (type de cœur), pour un programme épinglé
 - [x] Réductions déclaratives (`s = sum(i in 0..n, unroll = U) ...`) : la boucle est générée
 - [x] Pointeurs typés (`ptr<f32>`, `a[i]`), scalaires `f32`/`f64`, `hsum`, reste de boucle visible
 - [x] Réductions `max`, `min` (`hmax`, `hmin`, `splat`) ; coût par élément des boucles générées

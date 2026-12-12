@@ -51,14 +51,17 @@ gval: gbor
       | "(" gbor ")"
 
 // A variant of a function with other values for its leading `comptime` constants.
-schedule: expect* "schedule" NAME "=" NAME "(" [sched_arg ("," sched_arg)*] ")" _NL
+schedule: expect* "schedule" NAME "=" NAME "(" [sched_arg ("," sched_arg)*] ")" variant_for? _NL
 sched_arg: NAME "=" INT
 
 target_decl: "target" NAME ("uarch" NAME)? _NL
          | "uarch" NAME _NL -> uarch_decl   // the core simulated, the instruction set left open
 
 // the expects first share the prefix of struct_decl and schedule (LALR): after a @data, any order
-function: expect* ((data_attr | overflow_attr | hot_attr) (data_attr | overflow_attr | hot_attr | expect)*)? "fn" NAME "(" [param ("," param)*] ")" ret_type? block _NL
+function: expect* ((data_attr | overflow_attr | hot_attr) (data_attr | overflow_attr | hot_attr | expect)*)? "fn" NAME "(" [param ("," param)*] ")" ret_type? variant_for? block _NL
+// fn crc(...) -> u32 for x86_64 { }: a variant, kept only when compiling for that instruction set or
+// core (schedule dot_best = dot(U = 6) for golden_cove too); a definition without `for`: the others
+variant_for: "for" NAME ("," NAME)*
 // @hot(pc, op): never evicted, callee-saved registers first if the function calls (checked: in_register)
 hot_attr: "@hot" "(" NAME ("," NAME)* ")" _NL
 // @overflow(check): each integer + - * of the function stops the program when it overflows

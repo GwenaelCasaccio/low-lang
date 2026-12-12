@@ -89,6 +89,7 @@ GRACEMONT = Uarch(
     datapath_bits=128,
     pmu_device="cpu_atom",
     ports_at_alloc=True,
+    hybrid_with=("golden_cove",),  # the E-cores of Alder Lake, next to its P-cores
     # the same loop: learned up to P = 44, missed from P = 48 (lengths searched to give the same bounds)
     tage_histories=(5, 15, 36, 88),
     port_names=NAMES,

@@ -96,6 +96,7 @@ GOLDEN_COVE = Uarch(
     # uops_dispatched.port_* (event 0xb2): some counters cover several ports
     # cpu_clk_unhalted.thread_p, idq.mite_uops, idq.dsb_uops, lsd.uops
     pmu_source_events=(0x3C, 0x479, 0x879, 0x1A8),
+    hybrid_with=("gracemont",),  # the P-cores of Alder Lake, next to its E-cores
     pmu_port_events=(
         ("p0", 0x01B2, frozenset({0})),
         ("p1", 0x02B2, frozenset({1})),

@@ -16,7 +16,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from cpu_lang import codegen, parser, sema
+from cpu_lang import codegen, parser, sema, variants
 from cpu_lang import syntax as s
 from cpu_lang.ir import Diagnostic
 from cpu_lang.target import TargetError, select
@@ -138,7 +138,8 @@ def run(
     if not module.tests:
         return [], [], ""
     tested, asserts = with_tests(module)
-    program, diags = sema.analyze(parser.expand_module(tested), avx512=uarch_avx512, target=machine)
+    on = variants.default_machine(dataclasses.replace(module, target=machine.name))  # `fn f() for x86_64`
+    program, diags = sema.analyze(parser.expand_module(tested, on), avx512=uarch_avx512, target=machine)
     if any(d.level.name == "ERROR" for d in diags):
         return [], diags, ""
     cc = shutil.which(machine.compiler)

@@ -14,8 +14,8 @@ from rich.text import Text
 
 from cpu_lang import bench as bench_mod
 from cpu_lang import calibrate as calibrate_mod
-from cpu_lang import codegen, mca, parser, report, sema
-from cpu_lang.ir import Level, Program
+from cpu_lang import codegen, mca, parser, report, sema, variants
+from cpu_lang.ir import IrFunction, IrLoop, Level, Program
 from cpu_lang.report import print_bench, print_diagnostics, print_loop, print_whole
 from cpu_lang.sim import analyze_loop
 from cpu_lang.sim import predictor as predictors
@@ -57,11 +57,14 @@ OverflowOpt = Annotated[
 ]
 
 
+_WITH_VARIANTS: set[Path] = set()  # files loaded by _load that have variants (`fn f() for x86_64`)
+
+
 def _load(
     path: Path, uarch_key: str | None, target: str | None = None, overflow_check: bool = False
 ) -> tuple[Program, Uarch]:
     try:
-        module = parser.parse(path.read_text(), base=path.parent, overflow_check=overflow_check)
+        module = parser.parse(path.read_text(), expand=False, base=path.parent, overflow_check=overflow_check)
     except parser.ParseError as e:
         err.print(f"[bold]{path}:{e.line}:{e.column}:[/] [bold red]erreur:[/] {e.args[0].split(': ', 1)[-1]}")
         raise typer.Exit(2) from e
@@ -80,11 +83,38 @@ def _load(
         cores = ", ".join(u.key for u in for_target(machine.name))
         err.print(f"[bold red]erreur:[/] {ua.name} exécute du {ua.isa}, pas du {machine.name} (cœurs : {cores})")
         raise typer.Exit(2)
+    if variants.has_variants(module):
+        _WITH_VARIANTS.add(path)
+    try:  # the variants of this target and core (`fn f() for x86_64`), then comptime and schedules
+        module, chosen = parser.select_variants(module, variants.Machine(machine.name, ua.key))
+        module = parser.expand_module(module)
+    except parser.ParseError as e:
+        err.print(f"[bold]{path}:{e.line}:{e.column}:[/] [bold red]erreur:[/] {e.args[0].split(': ', 1)[-1]}")
+        raise typer.Exit(2) from e
     program, diags = sema.analyze(module, avx512=ua.avx512, target=machine)
+    diags = [*chosen, *diags]
     print_diagnostics(err, diags, str(path))
     if any(d.level is Level.ERROR for d in diags):
         raise typer.Exit(1)
     return program, ua
+
+
+def _per_core(
+    file: Path, cores: list[Uarch], ua: Uarch, program: Program, *, target: str | None, overflow_check: bool
+) -> dict[str, Program]:
+    """The program each core compiles: one for all, unless the file has variants for some core
+    (`schedule dot_best = dot(U = 6) for golden_cove`)."""
+    if len(cores) > 1 and file in _WITH_VARIANTS:  # not parsed again: imports would redo the struct layouts
+        return {c.key: program if c is ua else _load(file, c.key, target, overflow_check)[0] for c in cores}
+    return {c.key: program for c in cores}
+
+
+def _same_loop(program: Program, fn: IrFunction, k: int) -> tuple[IrFunction, IrLoop] | None:
+    """The k-th loop of `fn` in another core's program (its own variant), if it has one."""
+    other = program.function(fn.name)
+    if other is None or k >= len(other.loops()):
+        return None
+    return other, other.loops()[k]
 
 
 @app.command()
@@ -275,6 +305,7 @@ def sim(  # noqa: PLR0917 - typer maps parameters to CLI options
     every = uarch == "all"
     program, ua = _load(file, None if every else uarch, target, overflow_check)
     cores = for_target(program.target) if every else [ua]
+    programs = _per_core(file, cores, ua, program, target=target, overflow_check=overflow_check)
     if predictor not in predictors.PREDICTORS:
         err.print(f"[bold red]erreur:[/] prédicteur inconnu '{predictor}' ({', '.join(predictors.PREDICTORS)})")
         raise typer.Exit(2)
@@ -293,21 +324,24 @@ def sim(  # noqa: PLR0917 - typer maps parameters to CLI options
     for fn in program.functions:
         if fn.name != function and (function is not None or fn.module is not None):
             continue  # imported functions: analyzed in their own file, or by name (-f)
-        for loop in fn.loops():
+        for k in range(len(fn.loops())):
             found = True
             for core in cores:
+                if (own := _same_loop(programs[core.key], fn, k)) is None:
+                    continue  # this core's variant of the function has fewer loops
+                cfn, loop = own
                 with console.status(f"simulation de {fn.name} ({core.key})..."):
                     report = analyze_loop(
-                        fn,
+                        cfn,
                         loop,
                         core,
                         iterations,
-                        data={k: v for k, v in values.items() if k.removesuffix(".offset") in fn.params},
+                        data={k: v for k, v in values.items() if k.removesuffix(".offset") in cfn.params},
                         warm=not cold,
                         prefetch=prefetch,
                         predictor_kind=predictor,
                         source=frontend,
-                        program=program,
+                        program=programs[core.key],
                     )
                 other = None
                 if compare:
@@ -355,6 +389,7 @@ def bench(  # noqa: PLR0917 - typer maps parameters to CLI options
     every = uarch == "all"
     program, ua = _load(file, None if every else uarch, target, overflow_check)
     cores = for_target(program.target) if every else [ua]
+    programs = _per_core(file, cores, ua, program, target=target, overflow_check=overflow_check)
     if program.target != "x86_64":  # the PMU harness reads x86 counters (rdpmc)
         if method == "pmu":
             err.print(f"[bold red]erreur:[/] --method pmu : x86_64 seulement ({program.target} : tsc, cntvct_el0)")
@@ -381,14 +416,15 @@ def bench(  # noqa: PLR0917 - typer maps parameters to CLI options
     results: list[bench_mod.BenchResult] = []
     wholes: list[bench_mod.WholeResult] = []
     for core in cores:
-        for fn in chosen:
+        own = programs[core.key]  # its own variants
+        for fn in (g for f in chosen if (g := own.function(f.name)) is not None):
             try:
                 with console.status(f"mesure de {fn.name} sur un cœur {core.name}..."):
                     kernel = None
                     if pmu and (method == "pmu" or bench_mod.pmu_reproduces(fn)):
                         try:
                             kernel = bench_mod.measure(
-                                program, fn, core, sizes=(lo, hi), reps=reps or 200, trials=trials or 30, cpu=cpu
+                                own, fn, core, sizes=(lo, hi), reps=reps or 200, trials=trials or 30, cpu=cpu
                             )
                         except bench_mod.BenchError:
                             if method == "pmu":
@@ -398,7 +434,7 @@ def bench(  # noqa: PLR0917 - typer maps parameters to CLI options
                     else:
                         wholes.append(
                             bench_mod.measure_whole(
-                                program, fn, core, reps=reps or 20, trials=trials or 10, cpu=cpu, simulate=simulate
+                                own, fn, core, reps=reps or 20, trials=trials or 10, cpu=cpu, simulate=simulate
                             )
                         )
             except bench_mod.BenchError as e:
@@ -549,6 +585,7 @@ def explore(
 
     _, ua = _load(file, uarch)  # checks the file as written
     module = parser.parse(file.read_text(), expand=False, base=file.parent)
+    module, _ = parser.select_variants(module, variants.Machine(ua.isa, ua.key))  # warnings shown by _load
     try:
         points = ex.explore(module, function, ex.parse_grid(sets), ua, per=per)
     except ex.ExploreError as e:

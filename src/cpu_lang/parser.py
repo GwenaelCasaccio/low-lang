@@ -15,6 +15,8 @@ from lark.exceptions import UnexpectedInput, VisitError
 from lark.tree import Meta
 
 from cpu_lang import syntax as s
+from cpu_lang import variants
+from cpu_lang.ir import Diagnostic
 
 REDUCTIONS = ("sum", "max", "min", "count")
 CONVERSIONS = frozenset({"u8", "u16", "u32", "u64", "i8", "i16", "i32", "i64", "bool", "f32", "f64"})
@@ -47,6 +49,11 @@ OVERFLOW_MODES = ("check", "wrap")
 @dataclass(frozen=True)
 class _RetType:
     kind: str
+
+
+@dataclass(frozen=True)
+class _VariantFor:
+    names: tuple[str, ...]
 
 
 @dataclass(frozen=True)
@@ -332,6 +339,7 @@ class _ToSyntax(Transformer[Token, s.Module]):
                 ch[-1] = with_mode(ch[-1], ch[0].mode, meta.line)
             ch = ch[1:]
         name, *params, body = ch
+        only = params.pop().names if params and isinstance(params[-1], _VariantFor) else ()
         ret = params.pop() if params and isinstance(params[-1], _RetType) else None
         if (line := _first_assert(body)) is not None:
             raise ParseError('assert : seulement dans un bloc test (test "nom" { ... })', line, 1)
@@ -347,7 +355,14 @@ class _ToSyntax(Transformer[Token, s.Module]):
             ret.kind if ret is not None else None,
             expects=tuple(expects),
             hot=hot,
+            only=only,
         )
+
+    def variant_for(self, meta: Meta, ch: list[Token]) -> _VariantFor:
+        names = tuple(str(t) for t in ch)
+        if len(set(names)) != len(names):
+            raise ParseError(f"for {', '.join(names)} : un nom répété", meta.line, meta.column)
+        return _VariantFor(names)
 
     def hot_attr(self, meta: Meta, ch: list[Token]) -> _HotAttr:
         return _HotAttr(tuple(str(t) for t in ch))
@@ -841,7 +856,8 @@ class _ToSyntax(Transformer[Token, s.Module]):
     def schedule(self, meta: Meta, ch: list[Any]) -> s.Schedule:
         expects = tuple(c for c in ch if isinstance(c, s.Expect))
         name, function, *args = ch[len(expects) :]
-        return s.Schedule(str(name), str(function), tuple(a for a in args if a is not None), expects, meta.line)
+        only = args.pop().names if args and isinstance(args[-1], _VariantFor) else ()
+        return s.Schedule(str(name), str(function), tuple(a for a in args if a is not None), expects, meta.line, only)
 
     def sched_arg(self, meta: Meta, ch: list[Token]) -> tuple[str, int]:
         return str(ch[0]), _int(ch[1])
@@ -1009,10 +1025,19 @@ def checked(module: s.Module) -> s.Module:
     return dataclasses.replace(module, functions=functions)
 
 
-def expand_module(module: s.Module) -> s.Module:
+def select_variants(module: s.Module, machine: variants.Machine | None = None) -> tuple[s.Module, list[Diagnostic]]:
+    """The definitions `machine` compiles (default: the machine the file names), see variants.py."""
+    try:
+        return variants.select(module, machine)
+    except variants.VariantError as e:
+        raise ParseError(e.message, e.line, 1) from None
+
+
+def expand_module(module: s.Module, machine: variants.Machine | None = None) -> s.Module:
     from cpu_lang import enums  # noqa: PLC0415
     from cpu_lang.comptime import ComptimeError, expand  # noqa: PLC0415  (comptime imports this module)
 
+    module, _ = select_variants(module, machine)  # already done by the caller that shows the warnings
     try:
         return expand(enums.resolve(module))  # before the folding: match arms still name their variants
     except ComptimeError as e:
