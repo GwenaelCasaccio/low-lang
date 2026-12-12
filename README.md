@@ -690,8 +690,11 @@ $ cpu-lang advise examples/advise.cl
     n'est fait que d'affectations, chacune seule sur sa ligne. Le corps est écrit U fois (la
     copie k lit `i + k`), puis la boucle telle qu'elle était traite les derniers éléments.
     Une somme entière (`s += e`, `s` lu nulle part ailleurs dans le corps) est coupée en U
-    parties, réunies après : U chaînes de dépendance au lieu d'une. Une somme flottante reste
-    entière : coupée, elle s'arrondirait autrement. Les variables du corps sont renommées dans
+    parties, réunies après : U chaînes de dépendance au lieu d'une. Une somme flottante est
+    proposée des deux façons : entière (résultat identique au bit près), et coupée en parties,
+    « l'arrondi change ». Les additions se font alors dans un autre ordre, et le résultat
+    flottant n'est comparé qu'à une tolérance relative près (f32 : 1e-4, f64 : 1e-10) ;
+    l'écart vu s'affiche (`écart relatif total ≈ 7.6e-07`). Les variables du corps sont renommées dans
     chaque copie. Ni appel (l'`@inline` d'abord), ni `if`. Le gain se compare par élément :
     les cycles d'un tour de la boucle déroulée divisés par U. `weighted` :
 
@@ -702,7 +705,16 @@ $ cpu-lang advise examples/advise.cl
     | ×4 | 2,16, 2,43 | 2,65, 3,17 |
 
     `scaled_sum` ne gagne rien (2,00 → 2,00) : deux `imul` par élément, le port 1 la limite,
-    pas la boucle. Le diff ne s'affiche que pour un gain ;
+    pas la boucle. Une somme de `f32` (`s += a[i] * 0.1`), elle, est limitée par la latence de
+    l'addition, et la couper paie pleinement :
+
+    | | Golden Cove : simulé, mesuré | Gracemont : simulé, mesuré |
+    |---|---|---|
+    | tel quel | 4,00, 4,67 | 6,00, 5,97 |
+    | ×2, 2 parties | 2,00, 2,40 | 3,00, 2,99 |
+    | ×4, 4 parties | 1,00, 1,20 | 1,50, 1,50 |
+
+    Le diff ne s'affiche que pour un gain ;
   - **un tableau par champ**, en diagnostic seulement : une fonction qui reçoit
     `p: ptr<Sample>` et n'en lit que certains champs fait venir les autres dans chaque ligne
     de cache. `advise` le dit (« 2 champ(s) sur 3 lu(s) (value, weight), 9 octets utiles sur
@@ -3355,8 +3367,8 @@ src/cpu_lang/
   vérifiées sur la machine, `--apply N`
 - [x] `advise` : le déroulage (×2, ×4, sommes entières coupées en parties)
 - [x] `advise` : la structure de tableaux, en diagnostic (simulée, non appliquée)
-- [ ] `advise` : appliquer la structure de tableaux (appelants, tests, `@data`) ; le déroulage
-  des sommes flottantes (l'arrondi change : à proposer avec une tolérance)
+- [x] `advise` : le déroulage des sommes flottantes, vérifié à une tolérance près
+- [ ] `advise` : appliquer la structure de tableaux (appelants, tests, `@data`)
 - [x] Défauts en rafales : le coût ne dépend plus de la phase de la fenêtre mesurée ; prefetcher
   de page suivante sur Golden Cove
 - [x] Gracemont : la structure de 16 octets mesurée plus lente venait de `lea r, [i*2]` (sans

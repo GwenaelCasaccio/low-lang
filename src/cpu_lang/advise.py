@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import dataclasses
 import difflib
+import itertools
 import re
 import shutil
 import subprocess
@@ -60,6 +61,7 @@ class Rewrite:
     removed: list[int] = field(default_factory=list)  # lines from which the source moved up one
     unrolled: tuple[str, int, int] | None = None  # (function, line, factor): its cycles per element
     diagnostic: str | None = None  # not to apply: what would have to be rewritten by hand, and why
+    rounding: bool = False  # a float sum cut in parts: the float result compared within a tolerance
 
     def new_line(self, line: int) -> int:
         return line + sum(1 for at in self.inserted if at <= line) - sum(1 for at in self.removed if at <= line)
@@ -587,7 +589,11 @@ def tails(module: s.Module, lines: list[str]) -> Iterator[Rewrite]:
 
 UNROLL_FACTORS = (2, 4)
 INTEGERS = SCALARS - {"f32", "f64"}
+FLOATS = {"f32", "f64"}
 SPLIT = {"+": "+", "-": "+", "^": "^", "|": "|"}  # accumulator op -> how the partial ones join
+# relative gap allowed on a float result when a sum is cut in parts: n elements in another order
+# round with an error up to about n * epsilon (f32: 6e-8 per addition, f64: 1e-16)
+TOLERANCE = {"f32": 1e-4, "f64": 1e-10}
 
 
 def _counted(loop: s.While, kinds: dict[str, str]) -> tuple[str, s.Expr] | None:
@@ -620,14 +626,15 @@ def _end_of(lines: list[str], start: int) -> int | None:
     return None
 
 
-def _accumulators(body: tuple[s.Stmt, ...], kinds: dict[str, str]) -> dict[str, str]:
-    """Integer names only accumulated in the body (`s += e`, read nowhere else): name -> op.
-    Not the floats: a sum split in parts rounds differently."""
+def _accumulators(body: tuple[s.Stmt, ...], kinds: dict[str, str], floats: bool = False) -> dict[str, str]:
+    """Names only accumulated in the body (`s += e`, read nowhere else): name -> op. Integers;
+    floats too (`+`, `-`) when `floats`: a sum cut in parts rounds otherwise."""
     out: dict[str, str] = {}
     for st in body:
         if isinstance(st, s.Assign) and isinstance(st.target, s.Name) and st.op in SPLIT:
             name = st.target.ident
-            if kinds.get(name) in INTEGERS and name not in out:
+            kind = kinds.get(name)
+            if (kind in INTEGERS or (floats and kind in FLOATS and st.op in "+-")) and name not in out:
                 out[name] = st.op
             else:
                 out.pop(name, None)
@@ -665,13 +672,16 @@ def unrolls(module: s.Module, lines: list[str]) -> Iterator[Rewrite]:
             i, _ = counted
             cond = loop.cond
             assert isinstance(cond, s.Cond)  # _counted
-            accs = _accumulators(body, kinds)
+            exact = _accumulators(body, kinds)
+            rounded = _accumulators(body, kinds, floats=True)
             local = [st.name for st in body if isinstance(st, s.VarDecl)]
             ind, inner = _indent(lines[loop.line - 1]), _indent(lines[body[0].line - 1])
-            for factor in UNROLL_FACTORS:
+            ways = [(exact, False)] + ([(rounded, True)] if rounded != exact else [])
+            for (accs, rounding), factor in itertools.product(ways, UNROLL_FACTORS):
                 taken: set[str] = set()
                 parts = {a: [_fresh(f, f"{a}_", taken) for _ in range(factor - 1)] for a in accs}
-                decls = [f"{ind}var {p}: {kinds[a]} = 0" for a, ps in parts.items() for p in ps]
+                zero = {a: "0.0" if kinds[a] in FLOATS else "0" for a in accs}
+                decls = [f"{ind}var {p}: {kinds[a]} = {zero[a]}" for a, ps in parts.items() for p in ps]
                 main = [f"{ind}while ({dataclasses.replace(cond, lhs=s.BinOp('+', s.Name(i), s.Imm(factor - 1)))}) {{"]
                 for k in range(factor):
                     names = {v: _fresh(f, f"{v}_", taken) for v in local}  # the loop below keeps v
@@ -690,8 +700,12 @@ def unrolls(module: s.Module, lines: list[str]) -> Iterator[Rewrite]:
                 # loop; the rest of the main loop and the joins shift what follows
                 inserted = [loop.line] * len(decls) + [loop.line + 1] * len(main) + [end + 1] * len(joins)
                 split = f", {len(accs)} somme(s) en {factor} parties" if accs else ""
+                split += " (flottante : l'arrondi change)" if rounding else ""
                 title = f"déroulage ×{factor} de la boucle ligne {loop.line}{split}"
-                yield Rewrite("déroulage", title, f.name, text, inserted=inserted, unrolled=(f.name, loop.line, factor))
+                yield Rewrite(
+                    "déroulage", title, f.name, text, inserted=inserted, unrolled=(f.name, loop.line, factor),
+                    rounding=rounding,
+                )  # fmt: skip
 
 
 # --- compile, simulate, check --------------------------------------------------
@@ -745,8 +759,9 @@ def _outcomes(path: Path, text: str) -> list[tuple[str, bool]] | str:
     return [(o.name, o.ok) for o in outcomes]
 
 
-def _differ(old: Compiled, new: Compiled, name: str) -> str | None:
-    """The function called in both versions on its @data: None if they agree, else what differs."""
+def _differ(old: Compiled, new: Compiled, name: str, rounding: bool = False) -> str | None:
+    """The function called in both versions on its @data: None if they agree, else what differs.
+    `rounding`: a float result may differ by TOLERANCE (relative); the gap seen, "≈ 3.1e-07"."""
     a, b = old.harness.get(name), new.harness.get(name)
     if isinstance(a, str) or isinstance(b, str) or a is None or b is None:
         return None if a is None else f"non comparée ({a if isinstance(a, str) else b})"
@@ -781,6 +796,7 @@ def _differ(old: Compiled, new: Compiled, name: str) -> str | None:
             .replace("@RET@", "uint64_t" if ret == "void" else ret)
             .replace("@VOID@", "1" if ret == "void" else "0")
             .replace("@WIDTH@", str(width))
+            .replace("@TOLERANCE@", str(TOLERANCE.get(fn.ret or "", 0.0) if rounding else 0.0))
             .replace("@NBUF@", str(len(buffers)))
             .replace("@ARG_KIND@", ", ".join(map(str, kinds)))
             .replace("@ARG_VALUE@", ", ".join(f"{v}ULL" for v in values))
@@ -800,7 +816,8 @@ def _differ(old: Compiled, new: Compiled, name: str) -> str | None:
         )
     if run.returncode != 0 or not run.stdout.startswith("ok"):
         return run.stdout.strip() or f"plantage ({run.returncode})"
-    return None
+    gap = run.stdout.split()[1:]
+    return f"≈ {gap[0]}" if gap else None
 
 
 def evaluate(path: Path, ua: Uarch, *, kinds: set[str] | None = None) -> list[Advice]:
@@ -872,14 +889,20 @@ def _check(
             done.append(f"{len(after)} test(s)")
     if not advice.rewrite.layout:
         compared = 0
+        gaps: list[str] = []
         for name in old.harness:
-            why = _differ(old, new, name)
+            why = _differ(old, new, name, advice.rewrite.rounding)
+            if why is not None and why.startswith("≈"):
+                gaps.append(f"{name} {why}")
+                why = None
             if why is not None and not why.startswith("non comparée"):
                 advice.ok, advice.checked = False, f"✘ {name} : {why}"
                 return
             compared += why is None
         if compared:
             done.append(f"{compared} fonction(s) sur leurs @data")
+        if gaps:
+            done.append("écart relatif " + ", ".join(gaps))
     advice.ok = bool(done) or None
     advice.checked = "✔ " + ", ".join(done) if done else "non vérifiée (ni test, ni @data)"
     if advice.rewrite.layout and not done:

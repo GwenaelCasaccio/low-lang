@@ -1,6 +1,7 @@
 // cpu-lang advise: one function in two versions (a_ the source as written, b_ rewritten), called
 // on the same @data, each with its own copy of the buffers. Prints "ok" when the results and the
 // buffers agree, otherwise what differs. Usage: diff data.bin
+#include <math.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -8,6 +9,7 @@
 
 // --- generated -------------------------------------------------------------
 #define NBUF @NBUF@
+#define TOLERANCE @TOLERANCE@                         // float result: relative gap allowed (0: none)
 #define WIDTH @WIDTH@                                 // bits of an integer result (u32: 32)
 static const int ARG_KIND[6] = {@ARG_KIND@};          // 0: value, 2: buffer k, 3: inside buffer
 static const uint64_t ARG_VALUE[6] = {@ARG_VALUE@};
@@ -67,8 +69,17 @@ int main(int argc, char **argv) {
         ba &= (1ULL << WIDTH) - 1;
         bb &= (1ULL << WIDTH) - 1;
     }
+    double gap = 0.0;  // a float sum cut in parts rounds otherwise: its relative gap, allowed up to TOLERANCE
+    if (TOLERANCE > 0.0 && (double)ra != (double)rb) {
+        double scale = fabs((double)ra) > 1e-300 ? fabs((double)ra) : 1.0;
+        gap = fabs((double)ra - (double)rb) / scale;
+        if (gap <= TOLERANCE) ba = bb;
+    }
     if (ba != bb) {
-        printf("résultat %llu, réécrit %llu\n", (unsigned long long)ba, (unsigned long long)bb);
+        if (TOLERANCE > 0.0)
+            printf("résultat %.17g, réécrit %.17g (écart relatif %.1e)\n", (double)ra, (double)rb, gap);
+        else
+            printf("résultat %llu, réécrit %llu\n", (unsigned long long)ba, (unsigned long long)bb);
         return 0;
     }
 #endif
@@ -78,6 +89,12 @@ int main(int argc, char **argv) {
                 printf("tampon %d, octet %zu : %u, réécrit %u\n", k, i, bufs[0][k][i], bufs[1][k][i]);
                 return 0;
             }
+#if !@VOID@
+    if (gap > 0.0) {
+        printf("ok %.1e\n", gap);
+        return 0;
+    }
+#endif
     printf("ok\n");
     return 0;
 }

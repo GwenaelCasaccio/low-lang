@@ -173,9 +173,11 @@ def test_unrolling_repeats_the_body_and_splits_the_sum() -> None:
 def test_unrolling_renames_the_locals_and_keeps_the_float_sums_whole() -> None:
     src = LOOP.replace("        s += a[i] * (k * m + 3)\n", "        var t: f64 = f64(a[i])\n        x += t\n")
     src = src.replace("    var s: u64 = 0\n", "    var s: u64 = 0\n    var x: f64 = 0.0\n")
-    two = _found(src, "unrolls")[0]
+    two, _, split, _ = _found(src, "unrolls")
     assert "        var t_0: f64 = f64(a[i])\n        x += t_0\n        var t_1: f64 = f64(a[i + 1])\n" in two.text
-    assert "x_" not in two.text and "somme" not in two.title  # rounded otherwise: not split
+    assert "x_" not in two.text and "somme" not in two.title and not two.rounding  # exact: not split
+    assert split.rounding and "l'arrondi change" in split.title  # split too, its result within a tolerance
+    assert "    var x_0: f64 = 0.0\n" in split.text and "        x_0 += t_1\n" in split.text
 
 
 @pytest.mark.parametrize(
@@ -253,3 +255,30 @@ def test_a_diagnostic_is_refused_by_apply(tmp_path: Path) -> None:
     res = runner.invoke(app, ["advise", str(path), "--only", "tableaux", "--apply", "1"])
     assert res.exit_code == 1 and "diagnostic" in res.output
     assert path.read_text() == STRUCTS
+
+
+FLOAT_SUM = """
+@data(n = 2048, a = uniform(0, 1000))
+fn total(a: ptr<f32>, n: u64) -> f32 {
+    var s: f32 = 0.0
+    var i: u64 = 0
+    while (i < n) {
+        s += a[i] * 0.1
+        i += 1
+    }
+    return s
+}
+"""
+
+
+@needs_cc
+def test_a_float_sum_in_parts_is_checked_within_a_tolerance(tmp_path: Path) -> None:
+    path = tmp_path / "f.cl"
+    path.write_text(FLOAT_SUM)
+    found = advise.evaluate(path, GC, kinds={"déroulage"})
+    split = [a for a in found if a.rewrite.rounding]
+    assert len(split) == 2 and all(a.ok for a in split), [(a.rewrite.title, a.checked) for a in split]
+    four = next(a for a in split if a.rewrite.unrolled and a.rewrite.unrolled[2] == 4)
+    assert "écart relatif total ≈" in four.checked and four.gain > 0.5  # 4 chains of additions instead of 1
+    exact = [a for a in found if not a.rewrite.rounding]
+    assert all("écart" not in a.checked for a in exact)  # compared bit for bit
