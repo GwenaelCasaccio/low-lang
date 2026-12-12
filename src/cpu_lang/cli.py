@@ -368,7 +368,7 @@ def advise(
     ] = None,
     only: Annotated[
         list[str] | None,
-        typer.Option("--only", help="invariant, chargement, struct, inline, tail, déroulage (répétable)"),
+        typer.Option("--only", help="invariant, chargement, struct, inline, tail, déroulage, tableaux (répétable)"),
     ] = None,
 ) -> None:
     """Propose des réécritures du source, chacune avec son gain simulé, vérifiée sur la machine
@@ -386,6 +386,9 @@ def advise(
             err.print(f"[bold red]erreur:[/] {len(found)} réécriture(s) proposée(s), pas de n° {apply}")
             raise typer.Exit(2)
         chosen = found[apply - 1]
+        if chosen.rewrite.diagnostic is not None:
+            err.print(f"[bold red]erreur:[/] la proposition {apply} est un diagnostic, {chosen.rewrite.diagnostic}")
+            raise typer.Exit(1)
         if chosen.error is not None or chosen.ok is False:
             err.print(
                 f"[bold red]erreur:[/] la réécriture {apply} ne compile pas ou change un résultat : non appliquée"

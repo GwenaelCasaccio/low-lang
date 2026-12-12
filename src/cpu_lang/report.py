@@ -975,4 +975,6 @@ def print_advice(console: Console, found: list[Advice], source: Path, ua: Uarch)
                 else ""
             )
             console.print(Text(line, style=style))
+        if a.rewrite.diagnostic is not None:
+            console.print(Text(f"  → diagnostic, {a.rewrite.diagnostic}", style="yellow"))
     console.print(Text("cpu-lang advise FICHIER --apply N : applique la réécriture N", style="dim"))

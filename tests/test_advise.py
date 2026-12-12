@@ -111,10 +111,13 @@ def test_a_struct_without_padding_is_left_alone() -> None:
 def test_the_example_four_rewrites_checked() -> None:
     found = advise.evaluate(EXAMPLE, GC)
     kinds = [a.rewrite.kind for a in found]
-    assert sorted(set(kinds)) == ["chargement", "déroulage", "inline", "invariant", "struct"]
+    assert sorted(set(kinds)) == ["chargement", "déroulage", "inline", "invariant", "struct", "tableaux"]
     assert kinds.count("déroulage") == 4  # scaled_sum and weighted, ×2 and ×4 (clamped_sum calls)
     assert found[0].rewrite.kind == "invariant" and found[0].gain > 0.4  # 2.0 -> 1.0 cycles
-    assert all(a.ok for a in found), [(a.rewrite.title, a.checked) for a in found]
+    applied = [a for a in found if a.rewrite.diagnostic is None]
+    assert all(a.ok for a in applied), [(a.rewrite.title, a.checked) for a in applied]
+    (arrays,) = [a for a in found if a.rewrite.kind == "tableaux"]
+    assert arrays.ok is None and arrays.checked == "diagnostic, non vérifié" and arrays.gain > 0.1  # 2.31 -> 2.00
     struct = next(a for a in found if a.rewrite.kind == "struct")
     assert "test" in struct.checked and "@data" not in struct.checked  # the layout changes what @data means
 
@@ -198,3 +201,55 @@ def test_an_unrolled_loop_is_checked_and_compared_per_element(tmp_path: Path) ->
     assert len(found) == 2 and all(a.ok for a in found), [(a.rewrite.title, a.checked) for a in found]
     for a in found:
         assert a.before is not None and a.after is not None and a.after < 2 * a.before.cycles  # per element
+
+
+STRUCTS = """
+struct Sample {
+    tag: u8
+    value: u64
+    weight: u8
+}
+
+@data(n = 64)
+fn weighted(p: ptr<Sample>, n: u64) -> u64 {
+    var s: u64 = 0
+    var i: u64 = 0
+    while (i < n) {
+        s += p[i].value * u64(p[i + 1].weight)
+        i += 1
+    }
+    return s
+}
+"""
+
+
+def test_fields_read_apart_are_diagnosed_not_applied() -> None:
+    (rw,) = _found(STRUCTS, "arrays")
+    assert rw.kind == "tableaux" and rw.diagnostic is not None and "appelants" in rw.diagnostic
+    assert "9 octets utiles sur 24" in rw.title and "(value, weight)" in rw.title
+    assert "fn weighted(p_value: ptr<u64>, p_weight: ptr<u8>, n: u64) -> u64 {" in rw.text
+    assert "        s += p_value[i] * u64(p_weight[i + 1])\n" in rw.text  # the index kept, brackets inside
+
+
+@pytest.mark.parametrize(
+    ("change", "why"),
+    [
+        (("u64(p[i + 1].weight)", "u64(p[i + 1].weight + p[i].tag)"), "every field read"),
+        (("        i += 1\n", "        var q: ptr<Sample> = p\n        i += 1\n"), "p used whole"),
+        (
+            ("@data(n = 64)\n", "@data(n = 64)\nfn other(p: ptr<Sample>) -> u64 {\n    return weighted(p, 4)\n}\n"),
+            "a caller in the file",
+        ),
+    ],
+)
+def test_what_is_not_diagnosed(change: tuple[str, str], why: str) -> None:
+    assert not _found(STRUCTS.replace(*change), "arrays"), why
+
+
+@needs_cc
+def test_a_diagnostic_is_refused_by_apply(tmp_path: Path) -> None:
+    path = tmp_path / "f.cl"
+    path.write_text(STRUCTS)
+    res = runner.invoke(app, ["advise", str(path), "--only", "tableaux", "--apply", "1"])
+    assert res.exit_code == 1 and "diagnostic" in res.output
+    assert path.read_text() == STRUCTS

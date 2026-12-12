@@ -668,7 +668,7 @@ $ cpu-lang advise examples/advise.cl
 +        s += a[i] * inv0
 ```
 
-- **Six réécritures**, pour commencer :
+- **Six réécritures et un diagnostic**, pour commencer :
   - **un invariant de boucle** : un calcul dont aucune variable ne change dans la boucle est
     fait une fois, avant elle. Seulement `+ - * & | ^ << >> min max` et les conversions : une
     division pourrait faire planter le programme avant une boucle qui ne tourne jamais.
@@ -702,7 +702,20 @@ $ cpu-lang advise examples/advise.cl
     | ×4 | 2,16, 2,43 | 2,65, 3,17 |
 
     `scaled_sum` ne gagne rien (2,00 → 2,00) : deux `imul` par élément, le port 1 la limite,
-    pas la boucle. Le diff ne s'affiche que pour un gain.
+    pas la boucle. Le diff ne s'affiche que pour un gain ;
+  - **un tableau par champ**, en diagnostic seulement : une fonction qui reçoit
+    `p: ptr<Sample>` et n'en lit que certains champs fait venir les autres dans chaque ligne
+    de cache. `advise` le dit (« 2 champ(s) sur 3 lu(s) (value, weight), 9 octets utiles sur
+    24 par élément ») et simule la fonction avec un tableau par champ lu
+    (`p_value: ptr<u64>, p_weight: ptr<u8>`, `p[i].value` devenu `p_value[i]`). Il ne
+    l'applique pas : les appelants, les tests et les `@data` changeraient aussi, et
+    `--apply` refuse. Pas de diagnostic si un autre code du fichier appelle la fonction, ni si
+    `p` sert autrement qu'à lire `p[i].champ`. `weighted`, simulé 2,31 → 2,00, mesuré :
+
+    | n | Golden Cove | Gracemont |
+    |---|---|---|
+    | 1024 (dans le L1) | 2,51 → 2,39 (−5 %) | 3,78 → 3,13 (−17 %) |
+    | 131 072 (3 Mio) | 2,65 → 2,16 (−18 %) | 3,89 → 3,19 (−18 %) |
 - **Le gain est celui du modèle** : la réécriture est compilée et ses boucles simulées à
   côté de celles du source tel qu'il est écrit. La table montre la boucle qu'elle change le
   plus. Un gain nul se montre aussi : lire `p[i].value` une fois ne change rien ici, les
@@ -3329,8 +3342,9 @@ src/cpu_lang/
 - [x] `cpu-lang advise` : invariant, lecture répétée, ordre des champs, `@inline` ; gain simulé,
   vérifiées sur la machine, `--apply N`
 - [x] `advise` : le déroulage (×2, ×4, sommes entières coupées en parties)
-- [ ] `advise` : la structure de tableaux ; le déroulage des sommes flottantes (l'arrondi change :
-  à proposer avec une tolérance)
+- [x] `advise` : la structure de tableaux, en diagnostic (simulée, non appliquée)
+- [ ] `advise` : appliquer la structure de tableaux (appelants, tests, `@data`) ; le déroulage
+  des sommes flottantes (l'arrondi change : à proposer avec une tolérance)
 - [x] Défauts en rafales : le coût ne dépend plus de la phase de la fenêtre mesurée ; prefetcher
   de page suivante sur Golden Cove
 - [x] Gracemont : la structure de 16 octets mesurée plus lente venait de `lea r, [i*2]` (sans

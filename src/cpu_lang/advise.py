@@ -59,6 +59,7 @@ class Rewrite:
     loop: tuple[str, int] | None = None  # a loop it creates (function, line): return tail to itself
     removed: list[int] = field(default_factory=list)  # lines from which the source moved up one
     unrolled: tuple[str, int, int] | None = None  # (function, line, factor): its cycles per element
+    diagnostic: str | None = None  # not to apply: what would have to be rewritten by hand, and why
 
     def new_line(self, line: int) -> int:
         return line + sum(1 for at in self.inserted if at <= line) - sum(1 for at in self.removed if at <= line)
@@ -406,6 +407,85 @@ def _struct_lines(lines: list[str], st: s.Struct, ordered: tuple[tuple[str, str]
     return {slot: [lines[where[name] - 1]] for slot, (name, _) in zip(slots, ordered, strict=True)}
 
 
+def _field_reads(line: str, p: str, renamed: dict[str, str]) -> str | None:
+    """`p[expr].f` -> `p_f[expr]` in a line; None when p is used otherwise (p alone, p[i] whole,
+    a field not in `renamed`)."""
+    out, k = [], 0
+    for m in re.finditer(rf"\b{re.escape(p)}\b", line):
+        if m.start() < k:
+            continue
+        out.append(line[k : m.start()])
+        j = m.end()
+        if j >= len(line) or line[j] != "[":
+            return None
+        depth, e = 0, j
+        while e < len(line):
+            depth += {"[": 1, "]": -1}.get(line[e], 0)
+            if depth == 0:
+                break
+            e += 1
+        field = re.match(r"\.(\w+)", line[e + 1 :])
+        if depth or field is None or field.group(1) not in renamed:
+            return None
+        out.append(f"{renamed[field.group(1)]}{line[j : e + 1]}")
+        k = e + 1 + field.end()
+    return "".join(out) + line[k:]
+
+
+def arrays(module: s.Module, lines: list[str]) -> Iterator[Rewrite]:
+    """A parameter `p: ptr<S>` of which the function reads only some fields: each cache line
+    brings whole elements, the other fields too. Simulated with one array per field read
+    (`p_value: ptr<u64>`), not applied: the callers, the tests and @data would change."""
+    structs = {st.name: st for st in module.structs if not st.union}
+    own = _own_functions(module)
+    for f in own:
+        callers = [
+            g.name
+            for g in own
+            if g is not f and any(isinstance(n, s.FnCall) and n.fn == f.name for n in _nodes(g.body))
+        ]
+        start = next((k for k in range(f.line, len(lines) + 1) if f"fn {f.name}(" in lines[k - 1]), None)
+        end = None if start is None else _end_of(lines, start)  # f.line: its first annotation
+        if start is None or end is None or callers:
+            continue
+        data = {name for name, _ in f.data} | {name for name, _ in f.contents}
+        for prm in f.params:
+            st = structs.get(prm.kind.removeprefix("ptr<").removesuffix(">")) if prm.kind.startswith("ptr<") else None
+            if st is None or prm.pin or prm.align or prm.noalias or prm.name in data:
+                continue
+            if any(kind not in SCALARS for _, kind in st.fields):
+                continue
+            uses = [n for n in _nodes(f.body) if isinstance(n, s.Index) and n.base == prm.name]
+            used = {n.field for n in uses}
+            if not uses or None in used or len(used) == len(st.fields):
+                continue
+            fields = [(name, kind) for name, kind in st.fields if name in used]
+            taken: set[str] = set()
+            renamed = {name: _fresh(f, f"{prm.name}_{name}", taken).removesuffix("0") for name, _ in fields}
+            head = lines[start - 1]
+            decl = re.search(rf"\b{re.escape(prm.name)}\s*:\s*{re.escape(prm.kind)}", head)
+            if decl is None:
+                continue
+            params = ", ".join(f"{renamed[name]}: ptr<{kind}>" for name, kind in fields)
+            changes = {start: [head[: decl.start()] + params + head[decl.end() :]]}
+            for k in range(start + 1, end):
+                new = _field_reads(lines[k - 1], prm.name, renamed)
+                if new is None:
+                    break
+                if new != lines[k - 1]:
+                    changes[k] = [new]
+            else:
+                size = _layout(st.fields)
+                useful = sum(exprs.ELEM_SIZE.get(kind, 8) for _, kind in fields)
+                read = ", ".join(name for name, _ in fields)
+                title = (
+                    f"{prm.name} : {len(fields)} champ(s) sur {len(st.fields)} lu(s) ({read}), {useful} octets utiles "
+                    f"sur {size} par élément : un tableau par champ"
+                )
+                why = f"à faire à la main : {f.name} reçoit un tableau par champ, ses appelants, tests et @data aussi"
+                yield Rewrite("tableaux", title, f.name, _edit(lines, changes, {}), layout=True, diagnostic=why)
+
+
 def inlines(module: s.Module, lines: list[str], program: Program) -> Iterator[Rewrite]:
     own = {f.name: f for f in _own_functions(module)}
     seen: set[str] = set()
@@ -727,6 +807,7 @@ def evaluate(path: Path, ua: Uarch, *, kinds: set[str] | None = None) -> list[Ad
         *inlines(module, lines, original.program),
         *tails(module, lines),
         *unrolls(module, lines),
+        *arrays(module, lines),
     ]
     found = [r for r in found if kinds is None or r.kind in kinds]
     tests = _outcomes(path, text) if module.tests else None
@@ -742,6 +823,9 @@ def evaluate(path: Path, ua: Uarch, *, kinds: set[str] | None = None) -> list[Ad
         advice.before, advice.after = _best(original, new, rw)
         if rw.loop is not None and (cycles := new.costs.get(rw.loop)) is not None:
             advice.created = LoopCost(*rw.loop, cycles)
+        if rw.diagnostic is not None:
+            advice.checked = "diagnostic, non vérifié"
+            continue
         _check(advice, path, original, new, tests)
     out.sort(key=lambda a: (a.error is not None, a.ok is False, -a.gain))
     return out
