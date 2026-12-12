@@ -915,14 +915,34 @@ def print_profile(console: Console, prof: Profile, source: Path, *, top: int = 6
     console.print(
         Text(
             (
-                "* cycles de la boucle ÷ ses sauts en arrière comptés (sauts pris échantillonnés)"
+                "* cycles de la boucle ÷ ses sauts en arrière comptés (sauts pris échantillonnés), sans ceux des "
+                "fonctions qu'elle appelle"
                 if counted
-                else "* instructions par itération simulées ÷ IPC mesuré (les itérations ne sont pas comptées)"
-            )
-            + " ; rien si la boucle appelle une fonction",
+                else "* instructions par itération simulées ÷ IPC mesuré (les itérations ne sont pas comptées) ; "
+                "rien si la boucle appelle une fonction"
+            ),
             style="dim",
         )
     )
+    for spot in ranked[:top]:
+        if spot.inputs is not None and spot.report is not None:
+            console.print(
+                Text(
+                    f"{spot.where} simulée sur les entrées du programme (1er appel : {spot.inputs[:160]})", style="dim"
+                )
+            )
+            run, real = spot.report.executed, spot.iterations
+            if run and real > 100 * run:  # the start of the program only: its phases may not be the rest
+                console.print(
+                    Text(
+                        f"  → ses {run} premières itérations seulement, sur {real / 1e6:.1f} M comptées : le début du "
+                        "programme, pas forcément son régime",
+                        style="yellow",
+                    )
+                )
+        elif spot.fallback is not None:
+            console.print(Text(f"{spot.where} simulée sur ses @data : les entrées du programme mènent à « "
+                               f"{spot.fallback[:120]} »", style="dim"))  # fmt: skip
     shown = 0
     for spot in ranked[:top]:
         if spot.report is None or not spot.report.hints or shown >= hints:

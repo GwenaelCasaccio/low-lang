@@ -148,7 +148,8 @@ def _emit(
                 previous[0] = n
                 if mark is not None and (name := mark(n)) is not None:
                     out.append(f"{name}:")
-                if loop_ends and loops and loops[-1][0].is_back_edge(n):
+                # a goto's dispatch (jmp to the next handler) is an iteration too, as for the simulator
+                if loop_ends and loops and (loops[-1][0].is_back_edge(n) or (n.dispatch and n.mnemonic == "jmp")):
                     loop, count = loops[-1]
                     out.append(f"{loop.label}_back{count[0]}:")
                     count[0] += 1

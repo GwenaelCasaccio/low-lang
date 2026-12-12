@@ -19,7 +19,9 @@ its @data through the bench harness, again and again."""
 
 from __future__ import annotations
 
+import json
 import os
+import shlex
 import shutil
 import subprocess
 import tempfile
@@ -29,6 +31,7 @@ from pathlib import Path
 
 from cpu_lang import bench, codegen
 from cpu_lang.ir import IrFunction, IrLoop, Program
+from cpu_lang.registers import RegClass, any_reg_info
 from cpu_lang.sim import analyze_loop
 from cpu_lang.sim.analysis import LoopReport
 from cpu_lang.target import TARGETS
@@ -57,6 +60,8 @@ class Spot:
     lines: Counter[tuple[str, int]] = field(default_factory=Counter)  # cycles per source line
     report: LoopReport | None = None
     error: str | None = None  # not simulated: why
+    inputs: str | None = None  # simulated on the real run's inputs: which ones (None: its @data)
+    fallback: str | None = None  # the real inputs could not be simulated: why (then its @data)
     iterations: int = 0  # its jumps back taken, counted (sampled taken branches): one less per entry
     counted: bool = False  # the taken branches were sampled
 
@@ -69,10 +74,12 @@ class Spot:
         """Its cycles (inner loops included) over its counted iterations; without a count,
         simulated instructions per iteration over the measured IPC. None when the loop calls
         (the callee's cycles are counted in the callee) or, without a count, was not simulated."""
-        if self.loop is None or any(i.mnemonic == "call" for i in self.loop.instrs()):
+        if self.loop is None:
             return None
-        if self.counted:
+        if self.counted:  # a call's own cycles are counted in the callee: left out
             return self.total / self.iterations if self.iterations else None
+        if any(i.mnemonic == "call" for i in self.loop.instrs()):
+            return None
         r = self.report
         if r is None or self.ipc is None:
             return None
@@ -342,13 +349,133 @@ def attribute(program: Program, exe: Path, samples: list[Sample]) -> tuple[list[
     return spots, outside
 
 
-def simulate(spot: Spot, program: Program, ua: Uarch) -> None:
+@dataclass
+class Inputs:
+    """A function's arguments at the entry of its first call in the real run: the integers in
+    their registers, and the memory each pointer points to (elements of its type)."""
+
+    scalars: dict[str, int]
+    memory: dict[str, tuple[int, ...]]
+
+    def describe(self) -> str:
+        parts = [f"{n} = {v}" for n, v in self.scalars.items()]
+        parts += [f"{n} : {len(t)} éléments" for n, t in self.memory.items()]
+        return ", ".join(parts)
+
+
+CAPTURED_BYTES = 4 << 20  # per pointer, at most: from it to the end of its mapping
+CAPTURE_SCRIPT = """
+import gdb, json
+targets = json.loads(TARGETS)
+out = {}
+gdb.execute("set pagination off")
+gdb.execute("set confirm off")
+breaks = {int(t["address"]): (name, gdb.Breakpoint("*" + str(t["address"]), internal=True))
+          for name, t in targets.items()}
+gdb.execute("run " + ARGS + " > /dev/null 2>&1")
+while breaks and gdb.selected_inferior().pid:
+    frame = gdb.selected_frame()
+    name, bp = breaks.pop(int(frame.pc()))
+    maps = []
+    for line in gdb.execute("info proc mappings", to_string=True).splitlines():
+        f = line.split()
+        if len(f) >= 2 and f[0].startswith("0x"):
+            maps.append((int(f[0], 16), int(f[1], 16)))
+    rec = {"scalars": {}, "memory": {}}
+    for param, reg in targets[name]["registers"].items():
+        v = int(frame.read_register(reg)) & (2 ** 64 - 1)
+        if param not in targets[name]["pointers"]:
+            rec["scalars"][param] = v
+            continue
+        end = next((hi for lo, hi in maps if lo <= v < hi), None)
+        if end is None:
+            continue
+        path = OUT + "/" + name + "." + param
+        with open(path, "wb") as fh:
+            fh.write(gdb.selected_inferior().read_memory(v, min(end - v, LIMIT)).tobytes())
+        rec["memory"][param] = path
+    out[name] = rec
+    bp.delete()
+    if breaks:
+        try:
+            gdb.execute("continue")
+        except gdb.error:
+            break
+with open(OUT + "/inputs.json", "w") as fh:
+    json.dump(out, fh)
+if gdb.selected_inferior().pid:
+    gdb.execute("kill")
+"""
+
+
+def capture(built: Built, functions: list[IrFunction], workdir: Path) -> dict[str, Inputs]:
+    """The arguments of the first call of each function in the real run (gdb, a breakpoint at
+    its first instruction): the integers in their System V registers, the memory behind each
+    pointer (up to CAPTURED_BYTES, within its mapping). {} without gdb, or when it fails."""
+    gdb = shutil.which("gdb")
+    if gdb is None or not functions:
+        return {}
+    symbols = _symbols(built.exe)
+    targets: dict[str, dict[str, object]] = {}
+    for fn in functions:
+        if fn.name not in symbols or fn.name in targets:
+            continue
+        registers = {}
+        for name, home in fn.params.items():
+            abi = fn.entry_regs.get(name, home)
+            info = any_reg_info(abi)
+            if info is not None and info.cls is RegClass.GPR:
+                registers[name] = info.canonical
+        targets[fn.name] = {"address": symbols[fn.name][0], "registers": registers, "pointers": list(fn.elems)}
+    script = workdir / "capture.py"
+    args = " ".join(shlex.quote(a) for a in built.args)
+    script.write_text(
+        f"TARGETS = {json.dumps(json.dumps(targets))}\nARGS = {args!r}\nOUT = {str(workdir)!r}\n"
+        f"LIMIT = {CAPTURED_BYTES}\n" + CAPTURE_SCRIPT
+    )
+    cmd = [gdb, "-q", "-nx", "-batch", "-x", str(script), str(built.exe)]
+    try:
+        subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=300)
+        found = json.loads((workdir / "inputs.json").read_text())
+    except OSError, ValueError, subprocess.TimeoutExpired:
+        return {}
+    out: dict[str, Inputs] = {}
+    by_name = {fn.name: fn for fn in functions}
+    for name, rec in found.items():
+        fn = by_name[name]
+        memory = {}
+        for param, path in rec["memory"].items():
+            raw = Path(path).read_bytes()
+            size = fn.elems.get(param, 8)
+            memory[param] = tuple(
+                int.from_bytes(raw[k : k + size], "little") for k in range(0, len(raw) - size + 1, size)
+            )
+        out[name] = Inputs(dict(rec["scalars"]), memory)
+    return out
+
+
+def simulate(spot: Spot, program: Program, ua: Uarch, inputs: Inputs | None = None) -> None:
     if spot.loop is None:
         return
+    fn = spot.function
+    data = None
+    if inputs is not None:
+        fn.captured = dict(inputs.memory)
+        data = dict(fn.data) | {n: v for n, v in inputs.scalars.items() if n not in fn.elems}
+        spot.inputs = inputs.describe()
     try:
-        spot.report = analyze_loop(spot.function, spot.loop, ua, SIMULATED, program=program, repeated=True)
-    except Exception as e:  # any limit of the model: said, the profile goes on
-        spot.error = str(e).splitlines()[0] if str(e) else type(e).__name__
+        spot.report = analyze_loop(fn, spot.loop, ua, SIMULATED, data=data, program=program, repeated=True)
+    except Exception as e:  # the real inputs lead where the model cannot follow: its @data, said
+        if inputs is None:
+            spot.error = str(e).splitlines()[0] if str(e) else type(e).__name__
+            return
+        why = str(e).splitlines()[0] if str(e) else type(e).__name__
+        fn.captured = {}
+        spot.inputs = None
+        spot.fallback = why
+        simulate(spot, program, ua)
+    finally:
+        fn.captured = {}
 
 
 def profile(
@@ -367,10 +494,16 @@ def profile(
         cpu = core_of(ua) if cpu is None else cpu
         samples, elapsed = record(built, ua, cpu, workdir)
         spots, outside = attribute(program, built.exe, samples)
-    total = sum(s.period for s in samples if s.cycles)
-    count = sum(1 for s in samples if s.cycles)
-    retired = sum(s.period for s in samples if not s.cycles)
-    result = Profile(ua, cpu, count, total, retired, outside, spots, elapsed)
-    for spot in result.ranked()[:top]:
-        simulate(spot, program, ua)
+        total = sum(s.period for s in samples if s.cycles)
+        count = sum(1 for s in samples if s.cycles)
+        retired = sum(s.period for s in samples if not s.cycles and not s.taken)
+        result = Profile(ua, cpu, count, total, retired, outside, spots, elapsed)
+        hot = result.ranked()[:top]
+        inputs: dict[str, Inputs] = {}
+        if function is None:  # a program with its own inputs: those of the first call of each hot function
+            capturing = workdir / "capture"
+            capturing.mkdir()
+            inputs = capture(built, [s.function for s in hot if s.loop is not None], capturing)
+    for spot in hot:
+        simulate(spot, program, ua, inputs.get(spot.function.name))
     return result

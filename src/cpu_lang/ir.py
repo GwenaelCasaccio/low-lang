@@ -277,6 +277,8 @@ class IrFunction:
     aligns: dict[str, tuple[str, int, int]] = field(default_factory=dict)
     tables: list[JumpTable] = field(default_factory=list)  # jump tables of the match statements (.rodata)
     elems: dict[str, int] = field(default_factory=dict)  # pointer parameter -> element size (sim: byte loads)
+    # profile: a pointer parameter's memory at the entry of the real run, in elements of elems[name]
+    captured: dict[str, tuple[int, ...]] = field(default_factory=dict)
     pointees: dict[str, str] = field(default_factory=dict)  # pointer parameter -> pointed type (bench: f32 buffers)
     target: str = "x86_64"  # the instruction set of its code
     # @cold blocks, after the function's code: (first label, label after the block). The

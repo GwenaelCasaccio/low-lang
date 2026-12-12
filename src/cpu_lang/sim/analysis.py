@@ -294,6 +294,7 @@ class LoopReport:
     cold: icache.ColdPass | None = None  # first execution: code lines missed and front-end stall, once
     l1i_misses_per_iter: float = 0.0
     other_cores: list[Expect] = field(default_factory=list)  # contracts of another microarchitecture
+    executed: int = 0  # iterations interpreted (the run its window is sampled from), 0: not interpreted
 
     def owner(self, idx: int) -> str:
         """Function of a body entry."""
@@ -848,7 +849,7 @@ def analyze_loop(
         fn.name, loop, ua, body, bounds, chain, sim, memory=prof, memory_error="; ".join(errors) or None,
         branches=stats, predictor=predictor_kind, weights=weights, layout=layout, layout_error=layout_error,
         source=source, delivery=delivery, taken=taken, code=code, footprint=foot, cold=cold,
-        allocation=dict(fn.allocated),
+        allocation=dict(fn.allocated), executed=len(run.paths) if run is not None else 0,
         l1i_misses_per_iter=fetch.misses / iterations if fetch is not None else 0.0,
         decoded_windows=len({window for window, _ in ways.values()}),
     )  # fmt: skip

@@ -325,9 +325,11 @@ class _Machine:
         if self.flags is None:
             return None
         cc = mnemonic.removeprefix("cmov").removeprefix("set").removeprefix("j")
+        kind, a, b = self.flags
+        if kind == "fcmp" and cc in ("p", "pe", "np", "po"):  # vucomiss then jp: NaN (unordered)
+            return fcmp_condition(cc, a, b)
         if cc not in _CONDITIONS and cc not in ("o", "no"):
             raise InterpError(f"condition '{cc}' non supportée par l'interpréteur")
-        kind, a, b = self.flags
         if kind == "fcmp":  # vucomiss: CF, ZF, PF from a float comparison (NaN: unordered)
             return fcmp_condition(cc, a, b)
         assert isinstance(a, int) and isinstance(b, int)
@@ -753,6 +755,11 @@ def setup(fn: IrFunction, data: dict[str, int]) -> tuple[dict[str, int], list[Bu
         assert info is not None
         if name in data:
             regs[info.canonical] = data[name] & MASK
+        elif name in fn.captured:  # profile: its memory in the real run, from the pointer on
+            base = BUFFER_BASE + len(buffers) * BUFFER_STRIDE
+            table = fn.captured[name]
+            buffers.append(Buffer(name, base, None, len(table), table, elem=fn.elems.get(name, 8)))
+            regs[info.canonical] = base
         elif (dist := fn.contents.get(name)) is not None and dist.symbol in fn.params:
             aliases.append((name, info.canonical, dist.symbol))
         elif (dist := fn.contents.get(name)) is not None and dist.symbol is not None:

@@ -793,14 +793,31 @@ Gracemont (CPU 10) : 1697 M cycles mesurés, IPC 4.01, ...
   échantillons tombés dessus, pesés par leur période, donnent ses itérations : 1,00003 × 10⁸
   sur une boucle de 10⁸. Les cycles de la boucle divisés par ce nombre : ses cycles par
   itération mesurés. `sum_inlined` (control.cl) : 1,52, et 1,58 par `bench`, qui compte
-  l'appel en plus. Sans cet événement (un autre processeur), une estimation : instructions
-  par itération simulées ÷ IPC mesuré. Rien quand la boucle appelle une fonction : les
-  cycles de l'appelée sont comptés chez elle.
-- **Les boucles chaudes sont simulées**, et les pistes du rapport de `sim` suivent les trois
-  premières.
+  l'appel en plus. Les cycles des fonctions que la boucle appelle sont comptés chez elles.
+  Sans cet événement (un autre processeur), une estimation : instructions par itération
+  simulées ÷ IPC mesuré, et rien quand la boucle appelle une fonction.
+- **Les boucles chaudes sont simulées sur les entrées du programme.** gdb l'arrête au premier
+  appel de chaque fonction chaude, à sa première instruction. Il lit ses entiers dans leurs
+  registres System V, et la mémoire derrière chaque pointeur, jusqu'à la fin de sa zone
+  mappée (4 Mio au plus). Le simulateur part de ces valeurs et de ces octets au lieu des
+  `@data`. Si ces entrées mènent là où le modèle ne suit pas (un appel à la libc exécuté),
+  la boucle est simulée sur ses `@data`, et la raison est dite. luavm, cycles par instruction
+  Lua (le dispatch d'un `goto` compte comme une itération, pour `profile` comme pour le
+  simulateur) :
+
+  | programme | Golden Cove : `@data`, entrées réelles, mesuré | Gracemont : `@data`, entrées réelles, mesuré |
+  |---|---|---|
+  | `fib.lua` | 5,69, 4,70, 5,47 | 5,50, 5,31, 5,35 |
+  | `loop.lua` | 5,69, 3,47, 3,98 | 5,50, 4,35, 4,94 |
+
+  Les `@data` de luavm sont fib : sur `loop`, elles se trompaient de 43 % (P-core), les
+  entrées réelles de 13 %. Les pistes du rapport de `sim` suivent les trois premières
+  boucles.
 - **Limites** :
-  - la simulation d'une boucle utilise les `@data` de sa fonction, pas les entrées du
-    programme : celle de luavm simule fib, même quand le programme exécute sieve ;
+  - la simulation part du premier appel de la fonction : le début du programme, pas
+    forcément son régime. `profile` le signale quand ce début est trop petit devant les
+    itérations comptées (sieve : 1823 sur 50 M, simulé 195 cycles par itération, mesuré
+    5,64) ;
   - l'IPC d'une petite région (une fonction de quelques instructions) dérive : un
     échantillon d'instructions tombe parfois quelques instructions plus loin que celle qui
     l'a provoqué (skid) ;
@@ -3395,7 +3412,8 @@ src/cpu_lang/
 - [x] aarch64 : une fonction feuille (ou dont le seul appel est terminal) garde ses variables
   dans les registres d'arguments, sans sauvegarde
 - [x] `profile` : compter les itérations (sauts en arrière échantillonnés, mode précis)
-- [ ] `profile` : simuler sur les entrées réelles du programme
+- [x] `profile` : simuler sur les entrées réelles du programme (gdb au premier appel)
+- [ ] `profile` : simuler un moment du régime plutôt que le début du programme (sieve)
 - [x] Réductions déclaratives (`s = sum(i in 0..n, unroll = U) ...`) : la boucle est générée
 - [x] Pointeurs typés (`ptr<f32>`, `a[i]`), scalaires `f32`/`f64`, `hsum`, reste de boucle visible
 - [x] Réductions `max`, `min` (`hmax`, `hmin`, `splat`) ; coût par élément des boucles générées

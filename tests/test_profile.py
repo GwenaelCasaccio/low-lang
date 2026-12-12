@@ -194,3 +194,27 @@ def test_the_iterations_are_counted(tmp_path: Path) -> None:
     spots, _ = profile_mod.attribute(program, built.exe, samples)
     outer = next(s for s in spots if s.loop is not None and s.function.name == "total" and s.depth == 1)
     assert 0.95 < outer.iterations / (20_000_000 * 63) < 1.05  # 64 iterations per call: 63 jumps back
+
+
+@needs_cc
+@pytest.mark.skipif(shutil.which("gdb") is None, reason="gdb absent")
+def test_the_real_inputs_are_captured(tmp_path: Path) -> None:
+    program = _program()
+    source = tmp_path / "p.cl"
+    source.write_text(SOURCE)
+    built = profile_mod.build(program, source, tmp_path, None, [])
+    total = program.function("total")
+    assert total is not None
+    (tmp_path / "c").mkdir()
+    inputs = profile_mod.capture(built, [total], tmp_path / "c")["total"]
+    assert inputs.scalars == {"n": 64}  # total(buf, 64): its first call
+    assert inputs.memory["a"][:4] == (0, 1, 2, 3)  # buf[k] = k, from the pointer to the end of its mapping
+
+
+def test_a_goto_dispatch_counts_as_an_iteration() -> None:
+    src = (EXAMPLES / "vm.cl").read_text()
+    module = parser.parse(src, base=EXAMPLES)
+    program, _ = sema.analyze(parser.expand_module(module))
+    marked = codegen.generate(program, "vm.cl", loop_ends=True)
+    body = marked.split("run_goto:", 1)[1].split(".size run_goto", 1)[0]
+    assert "_back" in body  # jmp to the next handler: what the simulator counts as an iteration
