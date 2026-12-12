@@ -126,11 +126,18 @@ int main(void) {
 
 
 def run(
-    path: Path, *, uarch_avx512: bool = False, target: str | None = None, overflow_check: bool = False
+    path: Path,
+    *,
+    uarch_avx512: bool = False,
+    target: str | None = None,
+    overflow_check: bool = False,
+    text: str | None = None,
 ) -> tuple[list[Outcome], list[Diagnostic], str]:
     """Compile the tests of `path`, run them; returns the outcomes, diagnostics, and their output.
-    `target`: --target (else the file's `target` line, else x86_64); another ISA runs in its emulator."""
-    module = parser.parse(path.read_text(), expand=False, base=path.parent, overflow_check=overflow_check)
+    `target`: --target (else the file's `target` line, else x86_64); another ISA runs in its emulator.
+    `text`: another version of the file (advise: a rewrite), its imports still beside `path`."""
+    source = path.read_text() if text is None else text
+    module = parser.parse(source, expand=False, base=path.parent, overflow_check=overflow_check)
     try:
         machine = select(module.target, target)
     except TargetError as e:

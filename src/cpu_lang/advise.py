@@ -1,0 +1,616 @@
+"""`cpu-lang advise`: rewrites of the source, proposed with their simulated gain, checked.
+
+Like the passes of an optimizing compiler, but nothing changes without the user: each rewrite is
+a diff of the source, applied with `--apply N`. Four, for now:
+  - a loop invariant (`k * m + 3` in the loop, k and m never assigned there) computed once
+    before the loop;
+  - a repeated load (`a[i]` read twice, no store in between) read once into a variable;
+  - the fields of a struct ordered by size, largest first (C's padding gone);
+  - `@inline` on a function a loop calls.
+
+Each rewrite is compiled and its loops simulated beside those of the source as written: the gain
+is that of the model. Then it is checked on the machine: the file's tests, and each function
+with @data called on the same data in both versions (result and buffers compared). A rewrite is
+proposed only if it compiles; one that changes a result is shown as such, never applied.
+
+Rewrites edit whole lines. A statement is rewritten only when it is alone on its line, written as
+the syntax tree prints it (`str(stmt)`): a line written differently is left alone."""
+
+from __future__ import annotations
+
+import dataclasses
+import difflib
+import re
+import shutil
+import subprocess
+import tempfile
+from collections.abc import Iterator
+from dataclasses import dataclass, field
+from importlib.resources import files
+from pathlib import Path
+
+from cpu_lang import bench, codegen, exprs, parser, sema, testing, variants
+from cpu_lang import syntax as s
+from cpu_lang.ir import LabelOp, Level, Program
+from cpu_lang.sim import analyze_loop
+from cpu_lang.target import TARGETS, select
+from cpu_lang.uarch import Uarch
+
+SIMULATED = 200
+SCALARS = {"u8", "u16", "u32", "u64", "i8", "i16", "i32", "i64", "f32", "f64"}
+PURE_OPS = {"+", "-", "*", "&", "|", "^", "<<", ">>", "min", "max"}  # no / or %: a division can trap
+
+
+class AdviseError(Exception):
+    pass
+
+
+@dataclass
+class Rewrite:
+    kind: str  # invariant, chargement, struct, inline
+    title: str
+    function: str | None  # the function whose loops it changes (None: all of them)
+    text: str  # the whole source, rewritten
+    inserted: list[int] = field(default_factory=list)  # lines of the source before which a line was added
+    layout: bool = False  # changes the layout of memory: the @data bytes no longer mean the same
+
+    def new_line(self, line: int) -> int:
+        return line + sum(1 for at in self.inserted if at <= line)
+
+
+@dataclass
+class LoopCost:
+    function: str
+    line: int
+    cycles: float
+
+
+@dataclass
+class Advice:
+    rewrite: Rewrite
+    before: LoopCost | None = None
+    after: float | None = None
+    checked: str = ""  # what was checked, or why not
+    ok: bool | None = None  # None: not checked
+    error: str | None = None  # did not compile
+
+    @property
+    def gain(self) -> float:
+        if self.before is None or self.after is None or self.before.cycles <= 0:
+            return 0.0
+        return 1 - self.after / self.before.cycles
+
+
+# --- source ------------------------------------------------------------------
+
+
+def _code(line: str) -> str:
+    return line.split("//", 1)[0].strip()
+
+
+def _indent(line: str) -> str:
+    return line[: len(line) - len(line.lstrip())]
+
+
+def _alone(lines: list[str], st: s.Stmt) -> bool:
+    """The statement is alone on its line, written as the tree prints it."""
+    line = getattr(st, "line", 0)
+    return 0 < line <= len(lines) and _code(lines[line - 1]) == str(st)
+
+
+def _nodes(node: object) -> Iterator[object]:
+    yield node
+    if isinstance(node, (tuple, list)):
+        for x in node:
+            yield from _nodes(x)
+    elif dataclasses.is_dataclass(node) and not isinstance(node, type):
+        for f in dataclasses.fields(node):
+            yield from _nodes(getattr(node, f.name))
+
+
+def _replace(node: object, old: object, new: object) -> object:
+    if node == old and type(node) is type(old):
+        return new
+    if isinstance(node, tuple):
+        return tuple(_replace(x, old, new) for x in node)
+    if dataclasses.is_dataclass(node) and not isinstance(node, type):
+        changes = {f.name: _replace(getattr(node, f.name), old, new) for f in dataclasses.fields(node)}
+        return dataclasses.replace(node, **changes)
+    return node
+
+
+def _kinds(f: s.Function) -> dict[str, str]:
+    """Each local and parameter of f, its declared type."""
+    kinds = {p.name: p.kind for p in f.params}
+    for n in _nodes(f.body):
+        if isinstance(n, s.VarDecl):
+            kinds.setdefault(n.name, n.kind)
+    return kinds
+
+
+def _fresh(f: s.Function, stem: str, taken: set[str]) -> str:
+    names = {n.ident for n in _nodes(f.body) if isinstance(n, s.Name)} | set(_kinds(f)) | taken
+    k = 0
+    while f"{stem}{k}" in names:
+        k += 1
+    taken.add(f"{stem}{k}")
+    return f"{stem}{k}"
+
+
+Looping = s.Loop | s.For | s.While
+
+
+def _loops(body: tuple[s.Stmt, ...]) -> Iterator[Looping]:
+    for n in _nodes(body):
+        if isinstance(n, (s.Loop, s.For, s.While)):
+            yield n
+
+
+def _own_functions(module: s.Module) -> list[s.Function]:
+    return [f for f in module.functions if f.module is None and f.source is None and not f.extern]
+
+
+def _edit(lines: list[str], changes: dict[int, list[str]], inserted: dict[int, list[str]]) -> str:
+    """Lines replaced (line -> its new lines) and lines inserted before others."""
+    out: list[str] = []
+    for k, line in enumerate(lines, start=1):
+        out += inserted.get(k, [])
+        out += changes.get(k, [line])
+    return "\n".join(out) + "\n"
+
+
+# --- rewrites ----------------------------------------------------------------
+
+
+def _assigned(loop: Looping) -> set[str] | None:
+    """Names a loop writes; None when it cannot be known (raw instructions)."""
+    names: set[str] = set()
+    for n in _nodes(loop):
+        match n:
+            case s.Instr():
+                return None
+            case s.Assign(target=s.Name(ident)):
+                names.add(ident)
+            case s.Assign(target=s.Values(items)):
+                names |= {i.ident for i in items if isinstance(i, s.Name)}
+            case s.VarDecl(name=name):
+                names.add(name)
+    return names
+
+
+def _invariant(e: object, kinds: dict[str, str], written: set[str]) -> bool:
+    match e:
+        case s.Imm():
+            return True
+        case s.Name(ident):
+            return ident in kinds and ident not in written and kinds[ident] in SCALARS
+        case s.BinOp(op, lhs, rhs):
+            return op in PURE_OPS and _invariant(lhs, kinds, written) and _invariant(rhs, kinds, written)
+        case s.Convert(_, arg):
+            return _invariant(arg, kinds, written)
+    return False
+
+
+def _maximal(e: object, kinds: dict[str, str], written: set[str]) -> Iterator[s.Expr]:
+    """The largest invariant computations inside e (not a lone name or constant)."""
+    if isinstance(e, (s.BinOp, s.Convert)) and _invariant(e, kinds, written):
+        if any(isinstance(n, s.Name) for n in _nodes(e)):
+            yield e
+        return
+    if isinstance(e, (s.Name, s.Imm)) or not dataclasses.is_dataclass(e):
+        return
+    for f in dataclasses.fields(e):
+        value = getattr(e, f.name)
+        for v in value if isinstance(value, tuple) else (value,):
+            yield from _maximal(v, kinds, written)
+
+
+def _simple(body: tuple[s.Stmt, ...]) -> Iterator[s.Assign | s.VarDecl]:
+    """Assignments and declarations of a body, inside its ifs too (not inside inner loops)."""
+    for st in body:
+        if isinstance(st, (s.Assign, s.VarDecl)):
+            yield st
+        elif isinstance(st, s.If):
+            yield from _simple(st.then)
+            yield from _simple(st.orelse)
+
+
+def _value(st: s.Assign | s.VarDecl) -> object:
+    return st.value if isinstance(st, s.Assign) else st.init
+
+
+def invariants(module: s.Module, lines: list[str]) -> Iterator[Rewrite]:
+    for f in _own_functions(module):
+        if any(isinstance(n, s.OverflowMode) and n.mode == "check" for n in _nodes(f.body)):
+            continue  # a hoisted + would trap where the loop never runs
+        if any(isinstance(n, s.Ref) for n in _nodes(f.body)):
+            continue  # &x: a call could write x
+        kinds = _kinds(f)
+        for loop in _loops(f.body):
+            written = _assigned(loop)
+            if written is None:
+                continue
+            body = (*loop.body, *(loop.latch if isinstance(loop, s.Loop) else ()))
+            found: dict[s.Expr, list[s.Assign | s.VarDecl]] = {}
+            for st in _simple(body):
+                if _alone(lines, st):
+                    for e in _maximal(_value(st), kinds, written):
+                        found.setdefault(e, []).append(st)
+            for e, users in found.items():
+                leaves = {kinds[n.ident] for n in _nodes(e) if isinstance(n, s.Name)}
+                if len(leaves) != 1:
+                    continue
+                (kind,) = leaves
+                if isinstance(e, s.Convert):
+                    kind = e.kind
+                name = _fresh(f, "inv", set())
+                at = loop.line  # its first @expect, if any: the declaration goes above
+                indent = _indent(lines[at - 1])
+                changes = {st.line: [_indent(lines[st.line - 1]) + str(_replace(st, e, s.Name(name)))] for st in users}
+                text = _edit(lines, changes, {at: [f"{indent}var {name}: {kind} = {e}"]})
+                yield Rewrite(
+                    "invariant",
+                    f"sortir {e} de la boucle ligne {loop.line} (calculé une fois, avant)",
+                    f.name,
+                    text,
+                    [at],
+                )
+
+
+def _reads(node: object) -> list[s.Index]:
+    return [n for n in _nodes(node) if isinstance(n, s.Index)]
+
+
+def _breaks(st: s.Stmt) -> bool:
+    """A store, a call, raw code: the memory may change."""
+    if isinstance(st, s.Assign) and not isinstance(st.target, s.Name):
+        return True
+    return any(isinstance(n, (s.FnCall, s.Instr, s.Atomic, s.CallStmt, s.Mem)) for n in _nodes(st)) or not isinstance(
+        st, (s.Assign, s.VarDecl)
+    )
+
+
+def _element(module: s.Module, kinds: dict[str, str], idx: s.Index) -> str | None:
+    kind = kinds.get(idx.base, "")
+    if (m := re.fullmatch(r"ptr<(\w+)>", kind)) or (m := re.fullmatch(r"\[(\w+);.*\]", kind)):
+        elem = m.group(1)
+    else:
+        return None
+    if idx.field is None:
+        return elem if elem in SCALARS else None
+    for st in module.structs:
+        if st.name == elem and not st.union:
+            fields = dict(st.fields)
+            return fields.get(idx.field) if fields.get(idx.field) in SCALARS else None
+    return None
+
+
+def repeated_loads(module: s.Module, lines: list[str]) -> Iterator[Rewrite]:
+    for f in _own_functions(module):
+        kinds = _kinds(f)
+        for loop in _loops(f.body):
+            yield from _runs(module, f, kinds, loop.body, lines)
+
+
+def _runs(
+    module: s.Module, f: s.Function, kinds: dict[str, str], body: tuple[s.Stmt, ...], lines: list[str]
+) -> Iterator[Rewrite]:
+    """In one block: a load read twice or more with nothing in between that could change it."""
+    open_: dict[s.Index, list[s.Assign | s.VarDecl]] = {}
+    counts: dict[s.Index, int] = {}
+    done: list[tuple[s.Index, list[s.Assign | s.VarDecl], int]] = []
+
+    def close(keys: list[s.Index]) -> None:
+        done.extend((k, open_.pop(k), counts.pop(k)) for k in keys)
+
+    for st in body:
+        if isinstance(st, (s.Assign, s.VarDecl)) and _alone(lines, st):
+            for idx in _reads(_value(st)):
+                if idx.base in kinds and _element(module, kinds, idx) is not None:
+                    users = open_.setdefault(idx, [])
+                    if st not in users:
+                        users.append(st)
+                    counts[idx] = counts.get(idx, 0) + 1
+            if _breaks(st):
+                close(list(open_))
+                continue
+            written = (
+                {st.name}
+                if isinstance(st, s.VarDecl)
+                else {t.ident for t in _nodes(st.target) if isinstance(t, s.Name)}
+            )
+            close([k for k in open_ if written & {n.ident for n in _nodes(k.index) if isinstance(n, s.Name)}])
+        else:
+            close(list(open_))
+    close(list(open_))
+    for idx, users, count in done:
+        if count < 2:
+            continue
+        name = _fresh(f, "ld", set())
+        first = users[0]
+        indent = _indent(lines[first.line - 1])
+        kind = _element(module, kinds, idx)
+        changes = {st.line: [_indent(lines[st.line - 1]) + str(_replace_reads(st, idx, s.Name(name)))] for st in users}
+        text = _edit(lines, changes, {first.line: [f"{indent}var {name}: {kind} = {idx}"]})
+        yield Rewrite(
+            "chargement", f"lire {idx} une fois ({count} lectures, ligne {first.line})", f.name, text, [first.line]
+        )
+
+
+def _replace_reads(st: s.Assign | s.VarDecl, idx: s.Index, name: s.Name) -> s.Stmt:
+    if isinstance(st, s.Assign):
+        return dataclasses.replace(st, value=_replace(st.value, idx, name))  # type: ignore[arg-type]
+    return dataclasses.replace(st, init=_replace(st.init, idx, name))  # type: ignore[arg-type]
+
+
+def _layout(fields: tuple[tuple[str, str], ...]) -> int:
+    offset, align = 0, 1
+    for _, kind in fields:
+        size = exprs.ELEM_SIZE.get(kind, 8)
+        offset = -(-offset // size) * size + size
+        align = max(align, size)
+    return -(-offset // align) * align
+
+
+def struct_orders(module: s.Module, lines: list[str]) -> Iterator[Rewrite]:
+    structs = {st.name for st in module.structs}
+    for st in module.structs:
+        if st.union or any(
+            kind in structs or not (kind in SCALARS or kind.startswith("ptr<")) for _, kind in st.fields
+        ):
+            continue
+        ordered = tuple(sorted(st.fields, key=lambda fk: -exprs.ELEM_SIZE.get(fk[1], 8)))
+        before, after = _layout(st.fields), _layout(ordered)
+        if after >= before:
+            continue
+        changes = _struct_lines(lines, st, ordered)
+        if changes is None:
+            continue
+        names = ", ".join(n for n, _ in ordered)
+        yield Rewrite(
+            "struct",
+            f"struct {st.name} : champs du plus grand au plus petit ({names}), {before} → {after} octets",
+            None,
+            _edit(lines, changes, {}),
+            layout=True,
+        )
+
+
+def _struct_lines(lines: list[str], st: s.Struct, ordered: tuple[tuple[str, str], ...]) -> dict[int, list[str]] | None:
+    head = lines[st.line - 1]
+    if "}" in _code(head):  # one line: struct P { a: u8, b: u64 }
+        start, end = head.index("{"), head.rindex("}")
+        if _code(head[start + 1 : end]).replace(" ", "") != ",".join(f"{n}:{k}" for n, k in st.fields):
+            return None
+        body = ", ".join(f"{n}: {k}" for n, k in ordered)
+        return {st.line: [f"{head[: start + 1]} {body} {head[end:]}"]}
+    where: dict[str, int] = {}
+    for k in range(st.line, min(len(lines), st.line + 4 * len(st.fields) + 4)):
+        code = _code(lines[k])
+        if code == "}":
+            break
+        if m := re.fullmatch(r"(\w+)\s*:\s*([\w<>\[\]; ]+)", code):
+            where[m.group(1)] = k + 1
+        elif code:
+            return None  # `x, y: f32`, a comment-only line kept in place: left alone
+    if set(where) != {n for n, _ in st.fields}:
+        return None
+    slots = sorted(where.values())
+    return {slot: [lines[where[name] - 1]] for slot, (name, _) in zip(slots, ordered, strict=True)}
+
+
+def inlines(module: s.Module, lines: list[str], program: Program) -> Iterator[Rewrite]:
+    own = {f.name: f for f in _own_functions(module)}
+    seen: set[str] = set()
+    for fn in program.functions:
+        for loop in fn.loops():
+            for i in loop.instrs():
+                if i.mnemonic != "call" or not i.operands or not isinstance(i.operands[0], LabelOp):
+                    continue
+                callee = own.get(i.operands[0].label)
+                if callee is None or callee.inline or callee.name in seen or callee.name == fn.name:
+                    continue
+                if any(isinstance(n, s.FnCall) and n.fn == callee.name for n in _nodes(callee.body)):
+                    continue  # recursive
+                at = next(
+                    (k for k in range(callee.line, 0, -1) if re.match(rf"\s*fn\s+{callee.name}\b", lines[k - 1])), 0
+                )
+                if not at:
+                    continue
+                seen.add(callee.name)
+                text = _edit(lines, {}, {at: [f"{_indent(lines[at - 1])}@inline"]})
+                yield Rewrite(
+                    "inline",
+                    f"@inline sur {callee.name}, appelée dans la boucle ligne {loop.line}",
+                    fn.name,
+                    text,
+                    [at],
+                )
+
+
+# --- compile, simulate, check --------------------------------------------------
+
+
+@dataclass
+class Compiled:
+    program: Program
+    asm: str
+    costs: dict[tuple[str, int], float]  # (function, loop line) -> cycles per iteration
+    harness: dict[str, tuple[list[int], list[int], list[tuple[str, bytes, int]]] | str]  # per @data function
+
+
+def _compile(text: str, path: Path, ua: Uarch, functions: set[str] | None) -> Compiled:
+    """Parsed, analyzed, its loops simulated (those of `functions`, all if None), its assembly: all
+    of it now, before another version is parsed (the struct layouts are global)."""
+    module = parser.parse(text, expand=False, base=path.parent)
+    machine = select(module.target, None)
+    module, _ = parser.select_variants(module, variants.Machine(machine.name, ua.key))
+    program, diags = sema.analyze(parser.expand_module(module), avx512=ua.avx512, target=machine)
+    errors = [d for d in diags if d.level is Level.ERROR]
+    if errors:
+        raise AdviseError(f"ligne {errors[0].line} : {errors[0].message}")
+    costs: dict[tuple[str, int], float] = {}
+    for fn in program.functions:
+        if fn.module is not None or (functions is not None and fn.name not in functions):
+            continue
+        for loop in fn.loops():
+            try:
+                r = analyze_loop(fn, loop, ua, SIMULATED, program=program)
+            except Exception:  # a loop the model cannot simulate: no gain to show for it
+                continue
+            costs[(fn.name, loop.line)] = r.cycles_per_iter
+    harness: dict[str, tuple[list[int], list[int], list[tuple[str, bytes, int]]] | str] = {}
+    for fn in program.functions:
+        if fn.data and fn.module is None and fn.name != "main":
+            try:
+                harness[fn.name] = bench._harness_args(fn)
+            except Exception as e:
+                harness[fn.name] = str(e)
+    return Compiled(program, codegen.generate(program), costs, harness)
+
+
+def _outcomes(path: Path, text: str) -> list[tuple[str, bool]] | str:
+    try:
+        outcomes, diags, _ = testing.run(path, text=text)
+    except testing.TestError as e:
+        return str(e).splitlines()[0] if str(e) else "les tests ne compilent pas"
+    if any(d.level is Level.ERROR for d in diags):
+        return "les tests ne compilent pas"
+    return [(o.name, o.ok) for o in outcomes]
+
+
+def _differ(old: Compiled, new: Compiled, name: str) -> str | None:
+    """The function called in both versions on its @data: None if they agree, else what differs."""
+    a, b = old.harness.get(name), new.harness.get(name)
+    if isinstance(a, str) or isinstance(b, str) or a is None or b is None:
+        return None if a is None else f"non comparée ({a if isinstance(a, str) else b})"
+    fn = old.program.function(name)
+    assert fn is not None
+    kinds, values, buffers = a
+    if 1 in kinds or fn.data.get("threads", 1) > 1:
+        return "non comparée (une globale en argument, ou plusieurs threads)"
+    cc = shutil.which("cc")
+    if cc is None or shutil.which("objcopy") is None or not TARGETS[fn.target].native:
+        return "non comparée (cc, objcopy, ou une autre cible)"
+    ret = {"f64": "double", "f32": "float"}.get(fn.ret or "", "uint64_t" if fn.ret else "void")
+    width = exprs.ELEM_SIZE.get(fn.ret or "", 8) * 8 if fn.ret and ret == "uint64_t" else 64
+    with tempfile.TemporaryDirectory(prefix="cpu-lang-advise-") as tmp:
+        work = Path(tmp)
+        for tag, compiled in (("a", old), ("b", new)):
+            asm = work / f"{tag}.s"
+            asm.write_text(bench._without_main(compiled.asm))
+            obj = work / f"{tag}.o"
+            res = subprocess.run([cc, "-c", "-o", str(obj), str(asm)], capture_output=True, text=True, check=False)
+            if res.returncode != 0:
+                return f"non comparée (assemblage : {res.stderr.strip()[:200]})"
+            nm = subprocess.run(["nm", "--defined-only", "-g", str(obj)], capture_output=True, text=True, check=True)
+            names = [line.split()[-1] for line in nm.stdout.splitlines() if line.strip()]
+            (work / f"{tag}.map").write_text("".join(f"{n} {tag}_{n}\n" for n in names))
+            subprocess.run(["objcopy", f"--redefine-syms={work / f'{tag}.map'}", str(obj)], check=True)
+        harness = (
+            files("cpu_lang")
+            .joinpath("harness_diff.c")
+            .read_text()
+            .replace("@FN@", name)
+            .replace("@RET@", "uint64_t" if ret == "void" else ret)
+            .replace("@VOID@", "1" if ret == "void" else "0")
+            .replace("@WIDTH@", str(width))
+            .replace("@NBUF@", str(len(buffers)))
+            .replace("@ARG_KIND@", ", ".join(map(str, kinds)))
+            .replace("@ARG_VALUE@", ", ".join(f"{v}ULL" for v in values))
+            .replace("@FARG_BITS@", ", ".join(f"{v}ULL" for v in bench._float_args(fn)))
+            .replace("@BUF_BYTES@", ", ".join(str(len(buf)) for _, buf, _ in buffers) or "0")
+            .replace("@BUF_OFFSET@", ", ".join(str(o) for _, _, o in buffers) or "0")
+        )
+        (work / "diff.c").write_text(harness)
+        (work / "data.bin").write_bytes(b"".join(buf for _, buf, _ in buffers))
+        exe = work / "diff"
+        cmd = [cc, "-O1", "-o", str(exe), str(work / "diff.c"), str(work / "a.o"), str(work / "b.o")]
+        res = subprocess.run(cmd, capture_output=True, text=True, check=False)
+        if res.returncode != 0:
+            return f"non comparée (édition de liens : {res.stderr.strip()[:200]})"
+        run = subprocess.run(
+            [str(exe), str(work / "data.bin")], capture_output=True, text=True, check=False, timeout=120
+        )
+    if run.returncode != 0 or not run.stdout.startswith("ok"):
+        return run.stdout.strip() or f"plantage ({run.returncode})"
+    return None
+
+
+def evaluate(path: Path, ua: Uarch, *, kinds: set[str] | None = None) -> list[Advice]:
+    """Every rewrite found in the file, compiled, simulated and checked; best gain first."""
+    text = path.read_text()
+    lines = text.splitlines()
+    original = _compile(text, path, ua, None)
+    module = parser.parse(text, expand=False, base=path.parent)
+    found: list[Rewrite] = [
+        *invariants(module, lines),
+        *repeated_loads(module, lines),
+        *struct_orders(module, lines),
+        *inlines(module, lines, original.program),
+    ]
+    found = [r for r in found if kinds is None or r.kind in kinds]
+    tests = _outcomes(path, text) if module.tests else None
+    out: list[Advice] = []
+    for rw in found:
+        advice = Advice(rw)
+        out.append(advice)
+        try:
+            new = _compile(rw.text, path, ua, None if rw.function is None else {rw.function})
+        except (AdviseError, parser.ParseError) as e:
+            advice.error = str(e)
+            continue
+        advice.before, advice.after = _best(original, new, rw)
+        _check(advice, path, original, new, tests)
+    out.sort(key=lambda a: (a.error is not None, a.ok is False, -a.gain))
+    return out
+
+
+def _best(old: Compiled, new: Compiled, rw: Rewrite) -> tuple[LoopCost | None, float | None]:
+    """The loop the rewrite changes most (its cycles per iteration before, after)."""
+    best: tuple[LoopCost | None, float | None] = (None, None)
+    for (name, line), cycles in old.costs.items():
+        if rw.function is not None and name != rw.function:
+            continue
+        after = new.costs.get((name, rw.new_line(line)))
+        if after is None:
+            continue
+        if best[0] is None or abs(cycles - after) > abs(best[0].cycles - (best[1] or 0.0)):
+            best = (LoopCost(name, line, cycles), after)
+    return best
+
+
+def _check(
+    advice: Advice, path: Path, old: Compiled, new: Compiled, tests: list[tuple[str, bool]] | str | None
+) -> None:
+    done: list[str] = []
+    if tests is not None:
+        after = _outcomes(path, advice.rewrite.text)
+        if isinstance(tests, str) or isinstance(after, str):
+            done.append(f"tests non exécutés ({after if isinstance(after, str) else tests})")
+        else:
+            broken = [n for (n, ok), (_, ok2) in zip(tests, after, strict=False) if ok and not ok2]
+            if broken:
+                advice.ok, advice.checked = False, f"✘ test « {broken[0]} »"
+                return
+            done.append(f"{len(after)} test(s)")
+    if not advice.rewrite.layout:
+        compared = 0
+        for name in old.harness:
+            why = _differ(old, new, name)
+            if why is not None and not why.startswith("non comparée"):
+                advice.ok, advice.checked = False, f"✘ {name} : {why}"
+                return
+            compared += why is None
+        if compared:
+            done.append(f"{compared} fonction(s) sur leurs @data")
+    advice.ok = bool(done) or None
+    advice.checked = "✔ " + ", ".join(done) if done else "non vérifiée (ni test, ni @data)"
+    if advice.rewrite.layout and not done:
+        advice.checked = "non vérifiée : sans test (la disposition change le sens des octets de @data)"
+
+
+def diff(path: Path, advice: Advice) -> list[str]:
+    old = path.read_text().splitlines()
+    new = advice.rewrite.text.splitlines()
+    return list(difflib.unified_diff(old, new, f"{path.name}", f"{path.name} (réécrit)", n=1, lineterm=""))

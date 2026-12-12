@@ -128,7 +128,7 @@ def test_profile_of_a_function_with_its_data() -> None:
     if not _hybrid():
         pytest.skip("golden_cove : un Intel hybride")
     assert res.exit_code == 0, res.output
-    assert "sum_inlined:43 " in res.output and "mesuré*" in res.output
+    assert "sum_inlined:43 " in res.output and "* instructions par itération simulées" in res.output
 
 
 def _hybrid() -> bool:

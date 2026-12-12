@@ -17,6 +17,7 @@ from cpu_lang.mca import McaResult
 if TYPE_CHECKING:
     from pathlib import Path
 
+    from cpu_lang.advise import Advice
     from cpu_lang.calibrate import Estimate
     from cpu_lang.explore import Point
     from cpu_lang.profile import Profile
@@ -925,3 +926,45 @@ def print_profile(console: Console, prof: Profile, source: Path, *, top: int = 6
         console.print(Text(f"{spot.where} ({spot.own / inside:.0%} des cycles du programme)", style="bold"))
         for h in spot.report.hints:
             console.print(Text.assemble(("  → ", "bold yellow"), h))
+
+
+def print_advice(console: Console, found: list[Advice], source: Path, ua: Uarch) -> None:
+    """The rewrites, best simulated gain first, then the diff of each one worth it."""
+    if not found:
+        console.print("aucune réécriture à proposer")
+        return
+    t = Table(box=box.SIMPLE_HEAD, padding=(0, 1), title=f"réécritures · {ua.name}", title_style="bold")
+    t.add_column("n°", justify="right", style="bold")
+    t.add_column("réécriture")
+    t.add_column("boucle", no_wrap=True)
+    t.add_column("c/itér.", justify="right", no_wrap=True)
+    t.add_column("gain", justify="right")
+    t.add_column("vérifiée")
+    for k, a in enumerate(found, start=1):
+        if a.error is not None:
+            t.add_row(str(k), Text(a.rewrite.title), "", "", "", Text(f"ne compile pas : {a.error}", style="red"))
+            continue
+        where = f"{a.before.function}:{a.before.line}" if a.before else ""
+        cost = f"{a.before.cycles:.2f} → {a.after:.2f}" if a.before and a.after is not None else ""
+        gain = Text(f"{a.gain:+.0%}" if a.before else "", style="green" if a.gain > 0.005 else "dim")
+        style = "red" if a.ok is False else ("green" if a.ok else "yellow")
+        t.add_row(str(k), Text(a.rewrite.title), where, cost, gain, Text(a.checked, style=style))
+    console.print(t)
+    from cpu_lang.advise import diff  # noqa: PLC0415
+
+    for k, a in enumerate(found, start=1):
+        if a.error is not None or a.ok is False or a.gain <= 0.005:
+            continue
+        console.print(Text(f"{k}. {a.rewrite.title}", style="bold"))
+        for line in diff(source, a)[2:]:
+            style = (
+                "green"
+                if line.startswith("+")
+                else "red"
+                if line.startswith("-")
+                else "cyan"
+                if line.startswith("@@")
+                else ""
+            )
+            console.print(Text(line, style=style))
+    console.print(Text("cpu-lang advise FICHIER --apply N : applique la réécriture N", style="dim"))

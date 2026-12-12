@@ -12,6 +12,7 @@ import typer
 from rich.console import Console
 from rich.text import Text
 
+from cpu_lang import advise as advise_mod
 from cpu_lang import bench as bench_mod
 from cpu_lang import calibrate as calibrate_mod
 from cpu_lang import codegen, mca, parser, report, sema, variants
@@ -356,6 +357,43 @@ def sim(  # noqa: PLR0917 - typer maps parameters to CLI options
         console.print("[yellow]aucune boucle à simuler[/]")
     if failed and strict:
         raise typer.Exit(1)
+
+
+@app.command()
+def advise(
+    file: FileArg,
+    uarch: UarchOpt = None,
+    apply: Annotated[
+        int | None, typer.Option("--apply", "-a", min=1, help="applique la réécriture N au fichier")
+    ] = None,
+    only: Annotated[
+        list[str] | None, typer.Option("--only", help="invariant, chargement, struct, inline (répétable)")
+    ] = None,
+) -> None:
+    """Propose des réécritures du source, chacune avec son gain simulé, vérifiée sur la machine
+    (les tests du fichier, et chaque fonction avec @data comparée avant/après). Rien ne change
+    sans --apply N."""
+    _, ua = _load(file, uarch, None, False)
+    with console.status(f"{file.name} : réécritures, simulations, vérifications..."):
+        try:
+            found = advise_mod.evaluate(file, ua, kinds=set(only) if only else None)
+        except advise_mod.AdviseError as e:
+            err.print(f"[bold red]erreur:[/] {e}")
+            raise typer.Exit(1) from e
+    if apply is not None:
+        if apply > len(found):
+            err.print(f"[bold red]erreur:[/] {len(found)} réécriture(s) proposée(s), pas de n° {apply}")
+            raise typer.Exit(2)
+        chosen = found[apply - 1]
+        if chosen.error is not None or chosen.ok is False:
+            err.print(
+                f"[bold red]erreur:[/] la réécriture {apply} ne compile pas ou change un résultat : non appliquée"
+            )
+            raise typer.Exit(1)
+        file.write_text(chosen.rewrite.text)
+        console.print(f"[green]✔[/] {file} : {chosen.rewrite.title}")
+        return
+    report.print_advice(console, found, file, ua)
 
 
 @app.command(context_settings={"allow_extra_args": True, "ignore_unknown_options": True})

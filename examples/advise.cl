@@ -1,0 +1,79 @@
+// cpu-lang advise : des réécritures proposées, chacune avec son gain simulé, vérifiée.
+//
+//   cpu-lang advise examples/advise.cl
+//   cpu-lang advise examples/advise.cl --apply 1     (réécrit le fichier)
+//
+// Ce fichier est écrit sans les optimisations qu'il appelle : advise les retrouve.
+
+target x86_64
+uarch golden_cove
+
+// 24 octets : a, 7 octets de bourrage, b, c, 7 octets. Du plus grand au plus petit : 16.
+struct Sample {
+    tag: u8
+    value: u64
+    weight: u8
+}
+
+// scale * bias + 1 ne change pas dans la boucle : calculé à chaque tour
+@data(n = 2048, a = uniform(0, 1000), scale = 3, bias = 7)
+fn scaled_sum(a: ptr<u64>, n: u64, scale: u64, bias: u64) -> u64 {
+    var s: u64 = 0
+    var i: u64 = 0
+    while (i < n) {
+        s += a[i] * (scale * bias + 1)
+        i += 1
+    }
+    return s
+}
+
+// p[i].value lu trois fois, rien n'écrit entre les lectures
+@data(n = 1024)
+fn weighted(p: ptr<Sample>, n: u64) -> u64 {
+    var s: u64 = 0
+    var i: u64 = 0
+    while (i < n) {
+        var w: u64 = u64(p[i].weight)
+        s += p[i].value * w + (p[i].value >> 3) + (p[i].value & 255)
+        i += 1
+    }
+    return s
+}
+
+fn clamp(x: u64, hi: u64) -> u64 {
+    if (x > hi) {
+        return hi
+    }
+    return x
+}
+
+// un appel par élément : call et ret, deux sauts pris
+@data(n = 2048, a = uniform(0, 1000))
+fn clamped_sum(a: ptr<u64>, n: u64) -> u64 {
+    var s: u64 = 0
+    var i: u64 = 0
+    while (i < n) {
+        var c: u64 = clamp(a[i], 500)
+        s += c
+        i += 1
+    }
+    return s
+}
+
+test "les trois sommes" {
+    var a: [u64; 4]
+    a[0] = 1
+    a[1] = 600
+    a[2] = 3
+    a[3] = 4
+    assert(scaled_sum(a, 4, 2, 5) == 6688)
+    assert(clamped_sum(a, 4) == 508)
+    var p: [Sample; 2]
+    p[0].tag = 1
+    p[0].value = 300
+    p[0].weight = 2
+    p[1].tag = 2
+    p[1].value = 8
+    p[1].weight = 3
+    assert(weighted(p, 2) == 600 + 37 + 44 + 24 + 1 + 8)
+}

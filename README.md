@@ -60,6 +60,7 @@ uv run cpu-lang tui   examples/branch.cl       # vue interactive (Textual)
 uv run cpu-lang explore examples/expr.cl -f dot --set U=1,2,4,8 --per "8*U"  # compare des planifications
 uv run cpu-lang bench examples/dot.cl          # mesure sur le CPU réel (compteurs PMU, ou TSC sans droits)
 uv run cpu-lang profile examples/luavm.cl fib.lbc   # le programme réel sous perf, ses cycles par boucle
+uv run cpu-lang advise examples/advise.cl      # réécritures proposées, gain simulé, vérifiées ; --apply N
 uv run cpu-lang uarch info vfmadd231ps         # coûts mesurés d'une instruction, toutes formes
 uv run cpu-lang uarch import-uops              # régénère les données depuis uops.info
 ```
@@ -644,6 +645,58 @@ $ cpu-lang explore examples/expr.cl -f dot --set U=1,2,4,6,8,12,16 --per "8*U"
 Sur Golden Cove, 6 accumulateurs suffisent : au-delà, les 3 ports de load limitent. Sur
 Gracemont (`--uarch gracemont`), 4 suffisent. À coût égal, la variante qui utilise le moins
 de registres est retenue.
+
+### `cpu-lang advise` : des réécritures proposées, jamais imposées
+
+Les passes d'un compilateur optimisant, en propositions : chaque réécriture est un diff du
+source, avec son gain simulé et ce qui l'a vérifiée. Rien ne change sans `--apply N`.
+
+```
+$ cpu-lang advise examples/advise.cl
+  n°   réécriture                                              boucle            c/itér.   gain   vérifiée
+   1   sortir scale * bias + 1 de la boucle ligne 23           scaled_sum:23   2.00 → 1.00   +50%   ✔ 1 test(s), 3 fonction(s) sur leurs @data
+   2   @inline sur clamp, appelée dans la boucle ligne 55      clamped_sum:55 16.77 → 14.96  +11%   ✔ ...
+   3   lire p[i].value une fois (3 lectures, ligne 37)         weighted:35     2.31 → 2.31    +0%   ✔ ...
+   4   struct Sample : champs du plus grand au plus petit ...  weighted:35     2.31 → 2.33    -1%   ✔ 1 test(s)
+1. sortir scale * bias + 1 de la boucle ligne 23 (calculé une fois, avant)
+@@ -22,4 +22,5 @@
+     var i: u64 = 0
++    var inv0: u64 = scale * bias + 1
+     while (i < n) {
+-        s += a[i] * (scale * bias + 1)
++        s += a[i] * inv0
+```
+
+- **Quatre réécritures**, pour commencer :
+  - **un invariant de boucle** : un calcul dont aucune variable ne change dans la boucle est
+    fait une fois, avant elle. Seulement `+ - * & | ^ << >> min max` et les conversions : une
+    division pourrait faire planter le programme avant une boucle qui ne tourne jamais.
+    Aucune proposition sous `@overflow(check)`, ni dans une fonction qui prend l'adresse
+    d'une variable (`&x`), ni dans une boucle qui contient de l'assembleur ;
+  - **une lecture répétée** : `p[i].value` lu plusieurs fois, rien entre les lectures qui
+    puisse changer la mémoire (une écriture, un appel, de l'assembleur), est lu une fois dans
+    une variable ;
+  - **l'ordre des champs d'une structure** : du plus grand au plus petit, le bourrage de C
+    disparaît (`{ tag: u8, value: u64, weight: u8 }` : 24 → 16 octets) ;
+  - **`@inline`** sur une fonction qu'une boucle appelle (ni récursive, ni importée).
+- **Le gain est celui du modèle** : la réécriture est compilée et ses boucles simulées à
+  côté de celles du source tel qu'il est écrit. La table montre la boucle qu'elle change le
+  plus. Un gain nul se montre aussi : lire `p[i].value` une fois ne change rien ici, les
+  trois lectures étant déjà fusionnées dans les instructions qui les utilisent.
+- **La vérification se fait sur la machine** : les tests du fichier, et chaque fonction avec
+  `@data`, appelée sur les mêmes données dans les deux versions. Les deux versions sont
+  liées dans un même harnais, leurs symboles renommés par `objcopy`, chacune avec sa copie
+  des tampons ; le résultat et les tampons sont comparés octet par octet. Une réécriture qui
+  change un résultat est marquée ✘ et `--apply` la refuse. Une structure réordonnée n'est
+  vérifiée que par les tests : ses octets de `@data` ne veulent plus dire la même chose.
+- **Une instruction n'est réécrite que seule sur sa ligne**, écrite comme l'arbre syntaxique
+  l'imprime. Une ligne écrite autrement, ou suivie d'un commentaire, est laissée telle quelle.
+- **Mesuré** (P-core) : l'invariant de `scaled_sum` fait passer de 2,84 à 1,72 cycle par
+  itération (simulé : 2,00 → 1,00).
+- **Une limite connue** : sur 131 072 éléments (au-delà du L2), la structure réordonnée est
+  mesurée un peu plus rapide (2,64 → 2,48 c/itér.), mais le modèle la croit plus lente
+  (3,43 → 6,15). C'est son prefetcher qui aide le pas de 24 octets bien plus que celui de 16
+  (sans prefetcher : 11,98 et 9,16). Une anomalie du modèle, notée ci-dessous.
 
 ### `cpu-lang profile` : les cycles du programme réel, boucle par boucle
 
@@ -3131,7 +3184,12 @@ src/cpu_lang/
 - [x] `@inline` (fonctions typées et en registres), contrat `calls_per_iter`
 - [x] `inline f(x)` / `noinline f(x)` sur un seul appel ; `return` dans une boucle recopiée
 - [x] `cpu-lang profile` : cycles et IPC mesurés par boucle du source, à côté de la simulation
-- [ ] `cpu-lang advise` : conseils classés par gain simulé, réécritures proposées en diff
+- [x] `cpu-lang advise` : invariant, lecture répétée, ordre des champs, `@inline` ; gain simulé,
+  vérifiées sur la machine, `--apply N`
+- [ ] `advise` : d'autres réécritures (appel terminal, structure de tableaux, déroulage)
+- [ ] Prefetcher simulé : un pas de 24 octets aidé bien plus qu'un pas de 16 (mesuré : l'inverse)
+- [ ] `return tail f(x)` : un appel terminal à soi-même devient une boucle, vers une autre
+  fonction un `jmp`
 - [ ] `profile` : compter les itérations (et simuler sur les entrées réelles du programme)
 - [x] Réductions déclaratives (`s = sum(i in 0..n, unroll = U) ...`) : la boucle est générée
 - [x] Pointeurs typés (`ptr<f32>`, `a[i]`), scalaires `f32`/`f64`, `hsum`, reste de boucle visible
