@@ -10,8 +10,11 @@ description = "Installe les dépendances (uv)"
 run = "uv sync"
 
 [tasks.test]
-description = "Lance les tests"
-run = "uv run pytest"
+description = "Lance les tests (en parallèle, puis ceux qui mesurent la machine, seuls)"
+run = [
+    "uv run pytest -n auto -m 'not serial' -q -p no:cacheprovider",
+    "uv run pytest -m serial -q",
+]
 
 [tasks.lint]
 description = "Lint + vérification du formatage"

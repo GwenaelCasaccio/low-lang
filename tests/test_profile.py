@@ -12,6 +12,9 @@ from cpu_lang import bench, codegen, parser, sema
 from cpu_lang import profile as profile_mod
 from cpu_lang.cli import app
 from cpu_lang.ir import Program
+from cpu_lang.uarch import UARCHS
+
+pytestmark = pytest.mark.serial  # measures the machine: alone, not beside the parallel tests
 
 runner = CliRunner()
 EXAMPLES = Path(__file__).parent.parent / "examples"
@@ -67,7 +70,8 @@ def test_loop_ends_only_add_labels() -> None:
     marked = codegen.generate(program, "p.cl", loop_ends=True)
     assert "_loop0_end:" not in plain
     added = [line for line in marked.splitlines() if line not in plain.splitlines()]
-    assert added and all(line.endswith("_end:") for line in added)
+    assert added and all(line.endswith("_end:") or "_back" in line for line in added)
+    assert "_loop0_back0:" in marked  # before the jump back of the loop
 
 
 @needs_cc
@@ -94,6 +98,30 @@ def test_samples_go_to_the_innermost_loop(tmp_path: Path) -> None:
     assert by_loop[id(outer)].own == 500 and by_loop[id(outer)].total == 1500
     assert outside == 200
     assert by_loop[id(inner)].lines  # addr2line: a line of the source
+    assert not by_loop[id(inner)].counted  # no taken branch sampled: the estimate from the IPC
+
+
+@needs_cc
+def test_taken_jumps_back_count_the_iterations(tmp_path: Path) -> None:
+    program = _program()
+    source = tmp_path / "p.cl"
+    source.write_text(SOURCE)
+    built = profile_mod.build(program, source, tmp_path, None, [])
+    symbols = profile_mod._symbols(built.exe)
+    outer = next(lp for lp in program.function("total").loops() if not lp.is_innermost)  # type: ignore[union-attr]
+    inner = next(lp for lp in program.function("total").loops() if lp.is_innermost)  # type: ignore[union-attr]
+    back = symbols[f"{outer.label}_back0"][0]
+    samples = [
+        profile_mod.Sample(True, 6000, symbols[inner.label][0]),
+        profile_mod.Sample(True, 2000, back),
+        profile_mod.Sample(False, 1000, back, taken=True),
+        profile_mod.Sample(False, 1000, back, taken=True),
+        profile_mod.Sample(False, 500, symbols["main"][0], taken=True),  # not a jump back
+    ]
+    spots, _ = profile_mod.attribute(program, built.exe, samples)
+    by_loop = {id(s.loop): s for s in spots}
+    assert by_loop[id(outer)].iterations == 2000 and by_loop[id(outer)].counted
+    assert by_loop[id(outer)].measured_per_iter == 4.0  # its cycles, the inner loop's included
 
 
 @needs_cc
@@ -128,7 +156,7 @@ def test_profile_of_a_function_with_its_data() -> None:
     if not _hybrid():
         pytest.skip("golden_cove : un Intel hybride")
     assert res.exit_code == 0, res.output
-    assert "sum_inlined:43 " in res.output and "* instructions par itération simulées" in res.output
+    assert "sum_inlined:43 " in res.output and "* cycles de la boucle ÷ ses sauts en arrière comptés" in res.output
 
 
 def _hybrid() -> bool:
@@ -140,10 +168,29 @@ def test_perf_script_lines_are_read() -> None:
         "    20011 cpu_core/cycles/u:      401a2f\n"
         "       51 cpu_core/instructions/u:      7f12aa001000\n"
         "  1200003 cycles:u:  401b00\n"
+        "   100003 cpu_core/br_inst_retired.near_taken/upp:  401a40\n"
         "garbage line\n"
     )
     assert profile_mod.parse_script(text) == [
         profile_mod.Sample(True, 20011, 0x401A2F),
         profile_mod.Sample(False, 51, 0x7F12AA001000),
         profile_mod.Sample(True, 1200003, 0x401B00),
+        profile_mod.Sample(False, 100003, 0x401A40, taken=True),
     ]
+
+
+@needs_cc
+@needs_perf
+def test_the_iterations_are_counted(tmp_path: Path) -> None:
+    if not _hybrid():
+        pytest.skip("br_inst_retired.near_taken : un Intel hybride")
+    longer = SOURCE.replace("t < 200000", "t < 20000000")  # about 0.3 s: enough samples
+    program = _program(longer)
+    source = tmp_path / "p.cl"
+    source.write_text(longer)
+    built = profile_mod.build(program, source, tmp_path, None, [])
+    ua = UARCHS["golden_cove"]
+    samples, _ = profile_mod.record(built, ua, profile_mod.core_of(ua), tmp_path)
+    spots, _ = profile_mod.attribute(program, built.exe, samples)
+    outer = next(s for s in spots if s.loop is not None and s.function.name == "total" and s.depth == 1)
+    assert 0.95 < outer.iterations / (20_000_000 * 63) < 1.05  # 64 iterations per call: 63 jumps back

@@ -745,10 +745,15 @@ Gracemont (CPU 10) : 1697 M cycles mesurés, IPC 4.01, ...
   pesé par sa période. Le noyau limite le nombre d'échantillons par seconde
   (`perf_event_max_sample_rate`) : à période fixe, compter les échantillons sous-estimait
   les cycles de luavm d'un facteur 7.
-- **L'IPC mesuré de la boucle** divise les instructions par itération simulées : ce sont les
-  cycles par itération mesurés, sans compter les itérations. `sum_inlined` (control.cl) :
-  1,56 par ce calcul, 1,57 mesuré par `bench`. Rien quand la boucle appelle une fonction :
-  les instructions de l'appelée sont comptées chez elle.
+- **Les itérations sont comptées.** Les sauts pris sont échantillonnés eux aussi, en mode
+  précis (`br_inst_retired.near_taken`, PEBS) : l'adresse de l'échantillon est celle du saut
+  lui-même. Une étiquette `.Lf_loop0_back0` précède chaque saut en arrière d'une boucle. Les
+  échantillons tombés dessus, pesés par leur période, donnent ses itérations : 1,00003 × 10⁸
+  sur une boucle de 10⁸. Les cycles de la boucle divisés par ce nombre : ses cycles par
+  itération mesurés. `sum_inlined` (control.cl) : 1,52, et 1,58 par `bench`, qui compte
+  l'appel en plus. Sans cet événement (un autre processeur), une estimation : instructions
+  par itération simulées ÷ IPC mesuré. Rien quand la boucle appelle une fonction : les
+  cycles de l'appelée sont comptés chez elle.
 - **Les boucles chaudes sont simulées**, et les pistes du rapport de `sim` suivent les trois
   premières.
 - **Limites** :
@@ -3236,7 +3241,7 @@ sudo sysctl --system
 ## Développement
 
 ```sh
-mise run check      # lint + mypy strict + tests
+mise run check      # lint + mypy strict + tests (en parallèle, puis ceux qui mesurent la machine, seuls)
 mise run fmt        # formatage ruff
 mise run demo       # simule les exemples
 ```
@@ -3328,7 +3333,8 @@ src/cpu_lang/
   cycle par saut pris) : pas encore modélisé
 - [x] aarch64 : une fonction feuille (ou dont le seul appel est terminal) garde ses variables
   dans les registres d'arguments, sans sauvegarde
-- [ ] `profile` : compter les itérations (et simuler sur les entrées réelles du programme)
+- [x] `profile` : compter les itérations (sauts en arrière échantillonnés, mode précis)
+- [ ] `profile` : simuler sur les entrées réelles du programme
 - [x] Réductions déclaratives (`s = sum(i in 0..n, unroll = U) ...`) : la boucle est générée
 - [x] Pointeurs typés (`ptr<f32>`, `a[i]`), scalaires `f32`/`f64`, `hsum`, reste de boucle visible
 - [x] Réductions `max`, `min` (`hmax`, `hmin`, `splat`) ; coût par élément des boucles générées

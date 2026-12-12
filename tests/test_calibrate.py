@@ -14,6 +14,8 @@ from cpu_lang.ir import Program
 from cpu_lang.sim import analyze_loop
 from cpu_lang.uarch import GOLDEN_COVE, GRACEMONT
 
+pytestmark = pytest.mark.serial  # measures the machine: alone, not beside the parallel tests
+
 
 @pytest.mark.parametrize("probe", [p for p in PROBES if p.parameter is not None], ids=lambda p: p.name)
 def test_every_probe_discriminates_its_parameter(probe: calibrate.Probe) -> None:

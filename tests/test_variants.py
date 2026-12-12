@@ -13,6 +13,8 @@ from cpu_lang.cli import app
 from cpu_lang.ir import Level
 from cpu_lang.target import AARCH64, X86_64
 
+pytestmark = pytest.mark.serial  # measures the machine: alone, not beside the parallel tests
+
 runner = CliRunner()
 
 TWICE = """

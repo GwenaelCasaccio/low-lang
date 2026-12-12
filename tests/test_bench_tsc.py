@@ -13,6 +13,8 @@ from cpu_lang.uarch import UARCHS
 
 from .conftest import EXAMPLES, compile_ok
 
+pytestmark = pytest.mark.serial  # measures the machine: alone, not beside the parallel tests
+
 needs_cc = pytest.mark.skipif(shutil.which("cc") is None, reason="cc absent")
 alder_lake = pytest.mark.skipif(not Path("/sys/devices/cpu_core").is_dir(), reason="pas un Intel hybride")
 

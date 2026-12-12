@@ -911,10 +911,15 @@ def print_profile(console: Console, prof: Profile, source: Path, *, top: int = 6
     if rest:
         t.add_row(f"{rest / inside:.0%}", Text(f"{len(ranked) - top} autres", style="dim"), "", "", "", "", "")
     console.print(t)
+    counted = any(s.counted for s in prof.spots)
     console.print(
         Text(
-            "* instructions par itération simulées ÷ IPC mesuré (les itérations ne sont pas comptées) ; "
-            "rien si la boucle appelle une fonction",
+            (
+                "* cycles de la boucle ÷ ses sauts en arrière comptés (sauts pris échantillonnés)"
+                if counted
+                else "* instructions par itération simulées ÷ IPC mesuré (les itérations ne sont pas comptées)"
+            )
+            + " ; rien si la boucle appelle une fonction",
             style="dim",
         )
     )

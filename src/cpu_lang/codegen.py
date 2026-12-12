@@ -109,8 +109,10 @@ def _emit(
 ) -> None:
     """`debug`: number of the source file (`.file N`) for the `.loc` lines, None: none.
     `entry`: line of the prologue (the function's line: pushes, frame, entry copies).
-    `loop_ends`: a label `<loop label>_end` after each loop body (profile: address ranges)."""
+    `loop_ends`: a label `<loop label>_end` after each loop body (profile: address ranges), and
+    `<loop label>_back<k>` before each jump back to its start (profile: the iterations)."""
     previous: list[IrInstr | None] = [None]
+    loops: list[tuple[IrLoop, list[int]]] = []  # the loops being written, innermost last: back-edges so far
     prologue = [True]
     cfi = _Cfi() if debug is not None else None
     after_ret = [False]
@@ -120,7 +122,9 @@ def _emit(
             if isinstance(n, IrLoop):
                 out.append(f"    .p2align {LOOP_ALIGN_LOG2}")
                 out.append(f"{n.label}:")
+                loops.append((n, [0]))
                 walk(n.body)
+                loops.pop()
                 if loop_ends:
                     out.append(f"{n.label}_end:")
             elif isinstance(n, IrLabel):
@@ -144,6 +148,10 @@ def _emit(
                 previous[0] = n
                 if mark is not None and (name := mark(n)) is not None:
                     out.append(f"{name}:")
+                if loop_ends and loops and loops[-1][0].is_back_edge(n):
+                    loop, count = loops[-1]
+                    out.append(f"{loop.label}_back{count[0]}:")
+                    count[0] += 1
                 out.append(f"    {instr_text(n):<44} # {n.line}: {n.source}")
                 if cfi is not None:
                     out.extend(cfi.after(n))

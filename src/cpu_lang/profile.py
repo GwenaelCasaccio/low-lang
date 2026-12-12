@@ -7,8 +7,12 @@ samples the user-space cycles and instructions on one core of each type, each sa
 its period (the kernel throttles a fast rate: counting samples would undercount); each sample
 goes to the innermost loop whose address range holds it, its line read by addr2line. The hot
 loops are simulated: the model says what limits them. Measured cycles over measured instructions
-give the loop's IPC; the simulated instructions per iteration divided by it, the cycles per
-iteration measured (an estimate: the iterations themselves are not counted).
+give the loop's IPC. The iterations are counted: the taken branches are sampled too, precisely
+(`br_inst_retired.near_taken`, PEBS: the sample's address is the branch itself), and those on a
+loop's jump back (a label `<loop>_back<k>` before it, `codegen`) summed, each weighted by its
+period: measured on a loop of 10^8 iterations, 1.00003 × 10^8. The cycles of the loop over
+them: its cycles per iteration measured. Without that event (another processor), the estimate:
+the simulated instructions per iteration over the measured IPC.
 
 A program with a `main` runs with the arguments given; otherwise `-f f` runs the function with
 its @data through the bench harness, again and again."""
@@ -53,6 +57,8 @@ class Spot:
     lines: Counter[tuple[str, int]] = field(default_factory=Counter)  # cycles per source line
     report: LoopReport | None = None
     error: str | None = None  # not simulated: why
+    iterations: int = 0  # its jumps back taken, counted (sampled taken branches): one less per entry
+    counted: bool = False  # the taken branches were sampled
 
     @property
     def ipc(self) -> float | None:
@@ -60,12 +66,15 @@ class Spot:
 
     @property
     def measured_per_iter(self) -> float | None:
-        """Simulated instructions per iteration over the measured IPC; None when the loop calls
-        (the callee's instructions are counted in the callee) or was not simulated."""
-        r = self.report
-        if r is None or self.ipc is None or self.loop is None:
+        """Its cycles (inner loops included) over its counted iterations; without a count,
+        simulated instructions per iteration over the measured IPC. None when the loop calls
+        (the callee's cycles are counted in the callee) or, without a count, was not simulated."""
+        if self.loop is None or any(i.mnemonic == "call" for i in self.loop.instrs()):
             return None
-        if any(i.mnemonic == "call" for i in self.loop.instrs()):
+        if self.counted:
+            return self.total / self.iterations if self.iterations else None
+        r = self.report
+        if r is None or self.ipc is None:
             return None
         per_iter = sum(len(li.instrs) * w for li, w in zip(r.body, r.weights, strict=False))
         return per_iter / self.ipc if per_iter else None
@@ -162,9 +171,10 @@ def available(ua: Uarch) -> bool:
 
 @dataclass(frozen=True)
 class Sample:
-    cycles: bool  # else instructions
+    cycles: bool  # else instructions (or taken branches)
     period: int
     ip: int
+    taken: bool = False  # a taken branch, ip its own address
 
 
 def _frequency() -> int:
@@ -172,7 +182,10 @@ def _frequency() -> int:
         limit = int(MAX_RATE.read_text())
     except OSError, ValueError:
         return FREQUENCY
-    return max(100, min(FREQUENCY, limit // 4))  # two events, and room before the kernel throttles
+    return max(100, min(FREQUENCY, limit // 4))  # three events, and room before the kernel throttles
+
+
+TAKEN = "br_inst_retired.near_taken"
 
 
 def record(built: Built, ua: Uarch, cpu: int, workdir: Path) -> tuple[list[Sample], float]:
@@ -186,10 +199,14 @@ def record(built: Built, ua: Uarch, cpu: int, workdir: Path) -> tuple[list[Sampl
     if (taskset := shutil.which("taskset")) is not None:
         run = [taskset, "-c", str(cpu), *run]
     events = ",".join(_event(ua, e) for e in ("cycles", "instructions"))
-    cmd = [perf, "record", "-q", "-e", events, "-F", str(_frequency()), "-o", str(data), "--", *run]
-    start = os.times().elapsed
-    res = subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=3600)
-    elapsed = os.times().elapsed - start
+    taken = _event(ua, TAKEN) + ("pp" if _event(ua, TAKEN).endswith("/u") else "")  # precise: the branch's address
+    for chosen in (f"{events},{taken}", events):  # without the taken branches if the core lacks the event
+        cmd = [perf, "record", "-q", "-e", chosen, "-F", str(_frequency()), "-o", str(data), "--", *run]
+        start = os.times().elapsed
+        res = subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=3600)
+        elapsed = os.times().elapsed - start
+        if res.returncode == 0 and data.exists():
+            break
     if res.returncode != 0 or not data.exists():
         raise ProfileError(f"perf record échoué ({res.returncode}) : {res.stderr.strip()[-600:]}")
     script = subprocess.run(
@@ -210,7 +227,8 @@ def parse_script(text: str) -> list[Sample]:
     for line in text.splitlines():
         parts = line.split()
         if len(parts) == 3 and parts[0].isdigit():
-            samples.append(Sample("cycles" in parts[1], int(parts[0]), int(parts[2], 16)))
+            taken = TAKEN in parts[1]
+            samples.append(Sample("cycles" in parts[1] and not taken, int(parts[0]), int(parts[2], 16), taken))
     return samples
 
 
@@ -248,8 +266,9 @@ def _nested(fn: IrFunction) -> list[tuple[IrLoop, int]]:
     return out
 
 
-def _ranges(program: Program, exe: Path) -> tuple[list[_Range], list[Spot]]:
-    """Address ranges of the functions and their loops, innermost last."""
+def _ranges(program: Program, exe: Path, backs: dict[int, Spot] | None = None) -> tuple[list[_Range], list[Spot]]:
+    """Address ranges of the functions and their loops, innermost last; `backs`, filled: the
+    address of each jump back to a loop's start."""
     symbols = _symbols(exe)
     ranges: list[_Range] = []
     spots: list[Spot] = []
@@ -267,6 +286,10 @@ def _ranges(program: Program, exe: Path) -> tuple[list[_Range], list[Spot]]:
             spot = Spot(fn, loop, depth + 1)
             spots.append(spot)
             ranges.append(_Range(start[0], end[0], spot))
+            k = 0
+            while backs is not None and (back := symbols.get(f"{loop.label}_back{k}")) is not None:
+                backs[back[0]] = spot
+                k += 1
     return ranges, spots
 
 
@@ -286,10 +309,18 @@ def _lines(exe: Path, addresses: list[int]) -> dict[int, tuple[str, int]]:
 
 def attribute(program: Program, exe: Path, samples: list[Sample]) -> tuple[list[Spot], int]:
     """Each sample to the innermost loop holding it; the cycles outside the program counted."""
-    ranges, spots = _ranges(program, exe)
+    backs: dict[int, Spot] = {}
+    ranges, spots = _ranges(program, exe, backs)
     cycles: Counter[int] = Counter()
     instructions: Counter[int] = Counter()
+    counted = any(s.taken for s in samples)
+    for spot in spots:
+        spot.counted = counted
     for s in samples:
+        if s.taken:
+            if (back := backs.get(s.ip)) is not None:
+                back.iterations += s.period
+            continue
         (cycles if s.cycles else instructions)[s.ip] += s.period
     outside = 0
     where: dict[int, Spot] = {}
