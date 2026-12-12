@@ -750,16 +750,17 @@ $ cpu-lang advise examples/advise.cl
 
   | cœur | simulé (`sim`) 24 → 16 o | mesuré (`bench`) 24 → 16 o |
   |---|---:|---:|
-  | Golden Cove | 3,43 → 2,34 | 2,65 → 2,47 |
-  | Gracemont | 6,76 → 5,62 | 3,84 → 3,63 |
+  | Golden Cove | 2,38 → 2,29 | 2,65 → 2,47 |
+  | Gracemont | 3,43 → 3,47 | 3,86 → 3,77 |
 
   Sur l'E-core, la version compacte a d'abord été mesurée plus lente (3,83 → 4,36). La cause
   n'était pas la mémoire : tout dans le L1, l'écart restait. C'était le code. `i * 16` passait
   par `lea r, [i*2]`, une adresse sans base, donc avec un déplacement de 32 bits : 8 octets,
   deux fois par tour. `lea r, [i + i]` dit la même chose en 4 octets, et la version compacte
-  devient la plus rapide sur les deux cœurs. Le modèle reste trop pessimiste sur l'E-core
-  (6,76 simulé, 3,84 mesuré). `advise` montre le gain du modèle, `bench` dit ce qu'il en est
-  sur chaque cœur.
+  devient la plus rapide sur les deux cœurs. Sur l'E-core, l'écart mesuré (3,86 → 3,77) est dans
+  le bruit (de 3,52 à 4,02 d'une mesure à l'autre, le L2 du groupe de cœurs est partagé), et le
+  modèle les donne égales à 1 % près. `advise` montre le gain du modèle, `bench` dit ce qu'il
+  en est sur chaque cœur.
   Ce cas a révélé deux défauts du modèle, corrigés (voir « Accès en rafales » plus bas). Avant
   eux, le modèle croyait la version de 16 octets 1,8 fois plus lente, sur les deux cœurs.
 
@@ -3445,9 +3446,14 @@ src/cpu_lang/
 - [x] `weighted` sur 3 Mio simulé 6,76 sur Gracemont, mesuré 3,84 : la trace coupée était
   simulée à froid, depuis la DRAM ; ses tampons tiennent dans le L3 : 3,34 (2,32 sur Golden
   Cove, mesuré 2,65)
-- [ ] Gracemont : la structure de 16 octets (dans le L2) simulée 6 % plus lente que celle de 24
-  (dans le L3), 3,54 contre 3,34 ; mesurée 5 % plus rapide (3,63 contre 3,84). Moins de latence
-  à cacher (166 cycles par 100 itérations contre 351), mais plus de temps perdu dans le pipeline
+- [x] Gracemont : la structure de 16 octets simulée 6 % plus lente que celle de 24 (3,54 contre
+  3,34), mesurée un peu plus rapide (3,77 contre 3,86, de 3,52 à 4,02 : le L2 du groupe de cœurs
+  est partagé). Trois défauts. Gracemont continue lui aussi dans la page suivante (une somme
+  sur 4 Mio coûte ce qu'elle coûte sur 512 Kio, 1,36 cycle). Une trace coupée réchauffait les
+  caches avec sa seule partie simulée : les 2 Mio tenaient dans le L2 ; les données restent
+  maintenant dans les niveaux qu'elles occupent (deux fois leur taille au moins). Sans rafales,
+  le pipeline partait de la phase 0 de la fenêtre, au hasard : il part de celle dont l'attente
+  est la plus proche de celle de l'exécution. Simulé 3,43 et 3,47
 - [x] `return tail f(x)` : un appel terminal à soi-même devient une boucle, vers une autre
   fonction un `jmp` (x86-64 et aarch64) ; proposé par `advise`
 - [x] `return tail` dans une boucle de la fonction (un saut vers son début), vers une fonction

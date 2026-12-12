@@ -95,6 +95,10 @@ GRACEMONT = Uarch(
     pmu_device="cpu_atom",
     ports_at_alloc=True,
     hybrid_with=("golden_cove",),  # the E-cores of Alder Lake, next to its P-cores
+    # measured (bench --method tsc): a sum over 4 MiB (L3) costs what it does over 512 KiB (L2),
+    # 1.36 cycles; weighted over 131 072 structs, 3.86 (24 bytes) and 3.77 (16 bytes), what it
+    # costs in L1 (3.78, 3.87): the start of each page is not missed, the stream goes on into it
+    next_page_prefetch=True,
     # the same loop: learned up to P = 44, missed from P = 48 (lengths searched to give the same bounds)
     tage_histories=(5, 15, 36, 88),
     port_names=NAMES,

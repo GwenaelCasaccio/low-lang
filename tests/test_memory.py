@@ -158,8 +158,9 @@ def test_misses_in_bursts_do_not_depend_on_where_the_window_falls(core: str) -> 
     """The misses come three at a time at each page; the pipeline measures 100 iterations. 16-byte
     elements (a burst every 256 iterations) were simulated 2.6 times slower than 24-byte ones (every
     170), only because their burst fell in the measured half (memory.phases). Fewer bytes: not
-    much slower. Measured (bench, 131 072 elements): Golden Cove 2.65 / 2.47, Gracemont 3.84 / 3.63;
-    simulated warm (both in L2 or L3) the 16-byte one stays up to 6% slower on Gracemont: open."""
+    much slower. Measured (bench, 131 072 elements): Golden Cove 2.65 / 2.47, Gracemont 3.86 / 3.77
+    (3.52 to 4.02: the cluster's L2 is shared). Gracemont goes on into the next page too, and a
+    phase of the window is chosen near the run's rate (it was phase 0): 3.43 / 3.47 simulated."""
     from cpu_lang.uarch import UARCHS
 
     cycles = {}
@@ -169,7 +170,7 @@ def test_misses_in_bursts_do_not_depend_on_where_the_window_falls(core: str) -> 
     ]:
         fn = compile_ok(STRUCTS.replace("@FIELDS@", fields)).functions[0]
         cycles[name] = analyze_loop(fn, fn.loops()[0], UARCHS[core], 200).cycles_per_iter
-    assert cycles["16"] < 1.1 * cycles["24"], cycles
+    assert cycles["16"] < 1.03 * cycles["24"], cycles
     assert all(c < 1.1 * {"golden_cove": 2.65, "gracemont": 3.84}[core] for c in cycles.values()), cycles
 
 

@@ -165,6 +165,17 @@ class Hierarchy:
                 t[victim] = None
             below.dirty.add(victim)
 
+    def keep_only_below(self, reach: int) -> None:
+        """The data of a previous call stays only in the levels it fits in: the levels smaller
+        than twice `reach` bytes are emptied (inclusive caches: the lines stay below). Twice: a
+        buffer as large as a cache does not survive in it (the code, the stack, the other cores
+        sharing it; Gracemont's L2 of 2 MiB for 4 cores)."""
+        for c in self._caches:
+            if c.spec.size < 2 * reach:
+                c.sets = [{} for _ in range(c.n_sets)]
+                c.dirty.clear()
+        self._streams.clear()
+
     @property
     def memory_level(self) -> int:
         return len(self.specs)

@@ -224,6 +224,7 @@ def profile(
     # each) fitting in the last level, the previous call left them there: warmed by the trace
     # simulated (weighted, 3 MiB of 24-byte structs: cold from DRAM 6.76 cycles, measured 3.84)
     last_level = caches[-1].size if caches else 0
+    reach = 0
     if truncated:
         reach = sum(b.length * b.elem for b in setup(fn, data)[1] if b.table is None)
         warm = warm and 0 < reach <= last_level
@@ -235,6 +236,8 @@ def profile(
             access(address, size, store)
             if tlb is not None:
                 tlb.translate(address)
+        if truncated:  # the trace is a part of the data: the rest of it pushed it down
+            hierarchy.keep_only_below(reach)
         hierarchy.fills = [0] * len(ua.caches)
         hierarchy.writebacks = [0] * len(ua.caches)
         if tlb is not None:
@@ -451,6 +454,7 @@ class Phases:
     low_excess: int  # cycles beyond L1 hits in the measured iterations, at `low`
     high_excess: int  # ... at `high`
     expected: float  # ... at the rate of the whole run
+    closest: int = 0  # the phase whose wait is nearest `expected`: the one to run when not interpolating
 
     @property
     def between(self) -> float | None:
@@ -487,12 +491,14 @@ def phases(ua: Uarch, prof: MemoryProfile, iterations: int, start: int) -> Phase
     walks = sum(prof.extra_window.values()) / max(1, len(prof.window_iterations))  # TLB: the window's rate
     expected = (total / prof.iterations + walks) * measured
     low, high = (2**62, 0), (-1, 0)
+    closest = (float("inf"), 0)
     for phase in range(span):
         waited = sum(excess.get(prof.window_start + (k + phase) % span, 0) for k in range(start, iterations))
         low = min(low, (waited, phase))
         if waited > high[0]:
             high = (waited, phase)
-    return Phases(low[1], high[1], low[0], high[0], expected)
+        closest = min(closest, (abs(waited - expected), phase))
+    return Phases(low[1], high[1], low[0], high[0], expected, closest[1])
 
 
 def load_latency(ua: Uarch, level: int, vector: bool) -> int:

@@ -889,8 +889,13 @@ def analyze_loop(
             ways=ways,
         ), fetch
 
-    sim, fetch = run_pipeline()
     between = entries.between if entries is not None else None
+    if prof is not None and entries is not None and between is None and prof.threads == 1:
+        # misses spread out (or the run's rate outside the phases): the phase nearest the run's
+        # rate, not phase 0 by chance (16-byte structs, a page every 256 iterations: phase 0 waited
+        # 1.5 times the run's rate, simulated 3.87 cycles for 3.77 measured, 24-byte ones 3.34)
+        prof.phase = entries.closest
+    sim, fetch = run_pipeline()
     if prof is not None and entries is not None and between is not None and prof.threads == 1:
         # misses in bursts: the fewest, the most, and the run's rate in between (memory.phases)
         prof.phase = entries.high
