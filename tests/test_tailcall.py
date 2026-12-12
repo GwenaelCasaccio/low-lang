@@ -325,7 +325,7 @@ def test_advise_proposes_tail(tmp_path: Path) -> None:
     jump = titles["return tail is_odd(...) ligne 13 : jmp au lieu de call + ret"]
     assert jump.ok
     assert jump.before is not None and jump.before.function == "parity_sum"  # the loop that calls is_even
-    assert jump.gain > 0.2  # simulated 13.5 -> 9.5 cycles per iteration: a ret less per hop
+    assert jump.gain > 0.1  # simulated 13.5 -> 11.5 cycles per iteration: a ret less per hop, a jmp more
     assert len(found) == 3  # is_even, is_odd, sum_to; not parity_sum's `return c`
 
 

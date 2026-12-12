@@ -684,7 +684,7 @@ $ cpu-lang advise examples/advise.cl
     elle-même, la récursion devient une boucle. Il n'y a pas de boucle « avant » à comparer :
     la table montre le coût de la boucle obtenue, avec « boucle » dans la colonne du gain.
     Vers une autre fonction, le gain est celui des boucles qui l'appellent (`is_odd` dans une
-    boucle : 13,5 → 9,5 simulé). Le diff s'affiche même sans gain simulé : la pile ne grandit
+    boucle : 13,5 → 11,5 simulé). Le diff s'affiche même sans gain simulé : la pile ne grandit
     plus.
 - **Le gain est celui du modèle** : la réécriture est compilée et ses boucles simulées à
   côté de celles du source tel qu'il est écrit. La table montre la boucle qu'elle change le
@@ -3311,8 +3311,14 @@ src/cpu_lang/
 - [x] `return tail` dans une boucle de la fonction (un saut vers son début), vers une fonction
   externe (PLT), dans une fonction sans résultat ; `advise` y compris `f(x)` puis `return`
 - [ ] `return tail` avec des arguments sur la pile
-- [ ] Appels mutuels (`is_even` / `is_odd`) : coût absolu sous-estimé de 30 % (13,47 simulé,
-  19,27 mesuré)
+- [x] Appels mutuels (`is_even` / `is_odd`) : deux défauts du modèle trouvés. L'échantillonnage
+  se repliait (`n = 100000` : une itération sur 500, `i & 7` ne valait que 0 ou 4), et un
+  `jmp`, `call` ou `ret` vers l'instruction suivante du code n'était pas compté comme pris
+  (une boucle sans données : 1 saut pris par itération, même avec 78 appels). Version `tail`
+  10,0 simulé pour 12,0 mesuré (8,0 avant) ; `run_switch` 6,59 pour 7,07 mesuré (5,31 avant)
+- [ ] Golden Cove : un appel imbriqué coûte 3,2 cycles de plus qu'un appel seul (mesuré :
+  `call` + `ret` + boucle 2,42 c, avec un appel de plus 5,58 c ; Gracemont régulier, ~1,25
+  cycle par saut pris) : pas encore modélisé
 - [x] aarch64 : une fonction feuille (ou dont le seul appel est terminal) garde ses variables
   dans les registres d'arguments, sans sauvegarde
 - [ ] `profile` : compter les itérations (et simuler sur les entrées réelles du programme)

@@ -54,6 +54,9 @@ class Unit:
     instrs: int  # decoder slots: a macro-fused cmp+jcc is decoded as one
     branch: bool
     span: Span | None
+    # jmp, call, ret, br: taken even when the target is the next instruction (a `jmp g` at the end
+    # of f, g right after it: still a taken branch for the front-end)
+    always: bool = False
 
 
 def units(body: list[LoweredInstr], spans: list[Span] | None) -> list[Unit]:
@@ -63,6 +66,7 @@ def units(body: list[LoweredInstr], spans: list[Span] | None) -> list[Unit]:
             1,
             any(i.mnemonic in isa.CONTROL for i in li.instrs),
             spans[k] if spans else None,
+            any(i.mnemonic in isa.CONTROL and i.mnemonic not in isa.BRANCHES for i in li.instrs),
         )
         for k, li in enumerate(body)
     ]
@@ -140,7 +144,7 @@ def taken_flags(stream: list[tuple[int, int]], unit: list[Unit]) -> list[bool]:
     for k, (it, idx) in enumerate(stream):
         if unit[idx].branch:
             nxt = stream[k + 1] if k + 1 < len(stream) else None
-            out[k] = nxt != (it, idx + 1)
+            out[k] = unit[idx].always or nxt != (it, idx + 1)
     return out
 
 

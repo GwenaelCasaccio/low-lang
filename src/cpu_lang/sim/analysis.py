@@ -680,6 +680,9 @@ def analyze_loop(
         window = (
             [k * n // iterations for k in range(iterations)] if n > iterations else [k % n for k in range(iterations)]
         )
+        if n % iterations == 0 and (n // iterations) % 2 == 0:  # an even stride, exactly: an odd one
+            # instead (i & 7 sampled every 500 iterations would only see 0 and 4)
+            window = [k * (n // iterations - 1) for k in range(iterations)]
         measure_from = max(1, iterations // 10)
 
         def to_path(p: tuple[int, ...]) -> tuple[tuple[int, ...], list[int]]:
