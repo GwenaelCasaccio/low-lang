@@ -925,7 +925,17 @@ def print_profile(console: Console, prof: Profile, source: Path, *, top: int = 6
         )
     )
     for spot in ranked[:top]:
-        if spot.inputs is not None and spot.report is not None:
+        if spot.resumed and spot.snapshot is not None:
+            mb = sum(len(raw) for _, raw in spot.snapshot.regions) / 1e6
+            spread = ", ".join(f"{c:.2f}" for c in spot.spread)
+            console.print(
+                Text(
+                    f"{spot.where} simulée pendant le programme : {len(spot.spread)} instantané(s) (registres, "
+                    f"{mb:.0f} Mo de mémoire), {spread} cycles par itération, le médian retenu",
+                    style="dim",
+                )
+            )
+        elif spot.inputs is not None and spot.report is not None:
             console.print(
                 Text(
                     f"{spot.where} simulée sur les entrées du programme (1er appel : {spot.inputs[:160]})", style="dim"

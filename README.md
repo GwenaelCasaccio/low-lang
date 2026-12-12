@@ -817,11 +817,31 @@ Gracemont (CPU 10) : 1697 M cycles mesurés, IPC 4.01, ...
   Les `@data` de luavm sont fib : sur `loop`, elles se trompaient de 43 % (P-core), les
   entrées réelles de 13 %. Les pistes du rapport de `sim` suivent les trois premières
   boucles.
+- **La boucle la plus chaude est simulée pendant le programme, pas à son début.** Un premier
+  appel n'est que le début du programme : sur `sieve`, 1823 itérations de mise en place, 195
+  cycles par itération simulés pour 5,64 mesurés. gdb relance donc le programme et attend sa
+  première entrée dans la boucle. Il l'interrompt ensuite au quart, à la moitié et aux trois
+  quarts de son temps : ses cycles comptés par perf, à 5 GHz supposés. À chaque fois, il
+  l'arrête à la tête de la boucle ou à l'un de ses sauts de dispatch, et relève les 16
+  registres entiers. Il relève aussi la mémoire inscriptible autour de chacun (1 Mio avant,
+  8 Mio après, la pile comprise) et autour des globales. L'interpréteur repart de chacun de
+  ces trois états, ses chargements lisent ces octets, et `profile` garde le rapport médian.
+  Il affiche les trois résultats, pour voir si le programme change de phase :
+
+  | programme | Golden Cove : trois instantanés → simulé, mesuré | Gracemont : trois instantanés → simulé, mesuré |
+  |---|---|---|
+  | `sieve.lua` | 3,23, 4,87, 6,05 → 4,87, 5,30 | 3,82, 5,77, 6,55 → 5,77, 5,66 |
+  | `fib.lua` | 4,56, 4,64, 4,68 → 4,64, 5,25 | 4,68, 4,89, 5,34 → 4,89, 5,06 |
+  | `loop.lua` | 3,39, 3,43, 3,46 → 3,43, 3,98 | 4,27, 4,27, 4,28 → 4,27, 4,94 |
+
+  `sieve` a des phases : le crible lui-même, puis le comptage des nombres premiers. Le
+  mesuré de `sieve` sur le P-core varie d'une exécution à l'autre (4,8 à 7,8 sur une machine
+  chargée). Les autres boucles chaudes sont encore simulées depuis le premier appel de leur
+  fonction.
 - **Limites** :
-  - la simulation part du premier appel de la fonction : le début du programme, pas
-    forcément son régime. `profile` le signale quand ce début est trop petit devant les
-    itérations comptées (sieve : 1823 sur 50 M, simulé 195 cycles par itération, mesuré
-    5,64) ;
+  - la simulation d'une boucle chaude autre que la première part du premier appel de la
+    fonction. `profile` le signale quand ce début est trop petit devant les itérations
+    comptées ;
   - l'IPC d'une petite région (une fonction de quelques instructions) dérive : un
     échantillon d'instructions tombe parfois quelques instructions plus loin que celle qui
     l'a provoqué (skid) ;
@@ -3416,7 +3436,7 @@ src/cpu_lang/
   dans les registres d'arguments, sans sauvegarde
 - [x] `profile` : compter les itérations (sauts en arrière échantillonnés, mode précis)
 - [x] `profile` : simuler sur les entrées réelles du programme (gdb au premier appel)
-- [ ] `profile` : simuler un moment du régime plutôt que le début du programme (sieve)
+- [x] `profile` : simuler la boucle la plus chaude pendant le programme (trois instantanés gdb), pas à son début
 - [x] Réductions déclaratives (`s = sum(i in 0..n, unroll = U) ...`) : la boucle est générée
 - [x] Pointeurs typés (`ptr<f32>`, `a[i]`), scalaires `f32`/`f64`, `hsum`, reste de boucle visible
 - [x] Réductions `max`, `min` (`hmax`, `hmin`, `splat`) ; coût par élément des boucles générées

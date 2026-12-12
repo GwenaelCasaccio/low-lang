@@ -30,10 +30,11 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from cpu_lang import bench, codegen
-from cpu_lang.ir import IrFunction, IrLoop, Program
+from cpu_lang.ir import IrFunction, IrInstr, IrLoop, Program
 from cpu_lang.registers import RegClass, any_reg_info
 from cpu_lang.sim import analyze_loop
 from cpu_lang.sim.analysis import LoopReport
+from cpu_lang.sim.interp import Snapshot
 from cpu_lang.target import TARGETS
 from cpu_lang.uarch import Uarch
 
@@ -62,6 +63,10 @@ class Spot:
     error: str | None = None  # not simulated: why
     inputs: str | None = None  # simulated on the real run's inputs: which ones (None: its @data)
     fallback: str | None = None  # the real inputs could not be simulated: why (then its @data)
+    snapshots: list[Snapshot] = field(default_factory=list)  # the machine during the run, at this loop
+    snapshot: Snapshot | None = None  # the one its report comes from (the median of their cycles)
+    spread: list[float] = field(default_factory=list)  # cycles per iteration from each snapshot
+    resumed: bool = False  # simulated from the snapshots
     iterations: int = 0  # its jumps back taken, counted (sampled taken branches): one less per entry
     counted: bool = False  # the taken branches were sampled
 
@@ -454,10 +459,167 @@ def capture(built: Built, functions: list[IrFunction], workdir: Path) -> dict[st
     return out
 
 
+SNAPSHOT_SCRIPT = """
+import gdb, json, os, signal, threading
+gdb.execute("set pagination off")
+gdb.execute("set confirm off")
+gdb.execute("handle SIGINT stop print nopass")
+gdb.execute("starti " + ARGS + " > /dev/null 2>&1")
+pid = gdb.selected_inferior().pid
+taken = []
+
+
+def alive():
+    return gdb.selected_inferior().pid != 0
+
+
+def snap(k):
+    frame = gdb.selected_frame()
+    regs = {r: int(frame.read_register(r)) & (2 ** 64 - 1) for r in GPRS}
+    maps = []
+    with open("/proc/%d/maps" % pid) as fh:
+        for line in fh:
+            f = line.split()
+            lo, hi = (int(x, 16) for x in f[0].split("-"))
+            if "w" in f[1]:
+                maps.append((lo, hi))
+    wanted = []
+    for v in list(regs.values()) + GLOBALS:
+        for lo, hi in maps:
+            if lo <= v < hi:
+                wanted.append((max(lo, v - BEFORE), min(hi, v + AFTER)))
+    wanted.sort()
+    merged = []
+    for lo, hi in wanted:
+        if merged and lo <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], hi))
+        else:
+            merged.append((lo, hi))
+    regions = []
+    for lo, hi in merged:
+        path = OUT + "/region-%d-%x" % (k, lo)
+        with open(path, "wb") as fh:
+            fh.write(gdb.selected_inferior().read_memory(lo, hi - lo).tobytes())
+        regions.append((lo, path))
+    taken.append({"pc": int(frame.pc()), "registers": regs, "regions": regions})
+
+
+try:
+    first = gdb.Breakpoint("*" + str(HEAD), internal=True)  # the clock starts in the loop
+    gdb.execute("continue")
+    first.delete()
+    for k, delay in enumerate(DELAYS):  # each after the previous one
+        threading.Timer(delay, lambda: os.kill(pid, signal.SIGINT)).start()
+        gdb.execute("continue")
+        if not alive():
+            break
+        stops = [gdb.Breakpoint("*" + str(a), internal=True) for a in ADDRESSES]
+        gdb.execute("continue")
+        for b in stops:
+            b.delete()
+        if not alive():
+            break
+        snap(k)
+except gdb.error:
+    pass
+with open(OUT + "/snapshot.json", "w") as fh:
+    json.dump(taken, fh)
+if alive():
+    gdb.execute("kill")
+"""
+GPRS = ["rax", "rbx", "rcx", "rdx", "rsi", "rdi", "rbp", "rsp", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15"]
+SNAPSHOT_STEPS = (0.25, 0.25, 0.25)  # each after the previous one: at 1/4, 1/2, 3/4 of the loop's time
+SNAPSHOT_HZ = 5e9  # cycles per second assumed to place the snapshot in time (above the cores' clocks)
+SNAPSHOT_BEFORE = 1 << 20  # bytes of a writable mapping kept before a register's value
+SNAPSHOT_AFTER = 8 << 20  # ... and after it
+
+
+def _starts(loop: IrLoop) -> list[tuple[int, int | None]]:
+    """(k of its label `<loop>_back<k>`, the ordinal of that jump among the loop's dispatch jumps)
+    for each labelled jump of the loop (codegen), None for a jump back (not a place to resume)."""
+    everything = loop.instrs()
+    dispatches = [i for i in everything if i.dispatch and i.mnemonic == "jmp"]
+    out: list[tuple[int, int | None]] = []
+
+    def walk(nodes: list[object]) -> None:
+        for n in nodes:
+            if not isinstance(n, IrInstr):
+                continue  # an inner loop: its own labels; a label
+            if loop.is_back_edge(n) or (n.dispatch and n.mnemonic == "jmp"):
+                ordinal = next((k for k, d in enumerate(dispatches) if d is n), None)
+                out.append((len(out), ordinal if n.mnemonic == "jmp" and n.dispatch else None))
+
+    walk(loop.body)  # type: ignore[arg-type]
+    return out
+
+
+def take_snapshots(built: Built, program: Program, spot: Spot, length: float, workdir: Path) -> list[Snapshot]:
+    """The machine at a quarter, half and three quarters of the loop's time (`length` seconds from
+    its first entry; gdb interrupts it, then stops at its head or at one of its dispatch jumps):
+    registers, the writable memory around them and around the globals. A program has phases: one
+    moment is not its regime. [] without gdb, or when the run ends first."""
+    gdb = shutil.which("gdb")
+    loop = spot.loop
+    if gdb is None or loop is None:
+        return []
+    symbols = _symbols(built.exe)
+    if loop.label not in symbols:
+        return []
+    head = symbols[loop.label][0]
+    places: dict[int, int | None] = {head: None}
+    for k, ordinal in _starts(loop):
+        if ordinal is not None and (at := symbols.get(f"{loop.label}_back{k}")) is not None:
+            places[at[0]] = ordinal
+    if not places:
+        return []
+    globals_ = {g: symbols[g][0] for g in {name for f in program.functions for name in f.globals} if g in symbols}
+    script = workdir / "snapshot.py"
+    args = " ".join(shlex.quote(a) for a in built.args)
+    script.write_text(
+        f"ARGS = {args!r}\nDELAYS = {[length * f for f in SNAPSHOT_STEPS]!r}\nHEAD = {head}\n"
+        f"ADDRESSES = {sorted(places)!r}\nGPRS = {GPRS!r}\n"
+        f"GLOBALS = {sorted(globals_.values())!r}\nBEFORE = {SNAPSHOT_BEFORE}\nAFTER = {SNAPSHOT_AFTER}\n"
+        f"OUT = {str(workdir)!r}\n" + SNAPSHOT_SCRIPT
+    )
+    try:
+        subprocess.run([gdb, "-q", "-nx", "-batch", "-x", str(script), str(built.exe)],
+                       capture_output=True, text=True, check=False, timeout=300 + 2 * length)  # fmt: skip
+        found = json.loads((workdir / "snapshot.json").read_text())
+    except OSError, ValueError, subprocess.TimeoutExpired:
+        return []
+    return [
+        Snapshot(
+            loop.label,
+            places[one["pc"]],
+            dict(one["registers"]),
+            [(int(lo), Path(path).read_bytes()) for lo, path in one["regions"]],
+            globals_,
+        )
+        for one in found
+        if one["pc"] in places
+    ]
+
+
 def simulate(spot: Spot, program: Program, ua: Uarch, inputs: Inputs | None = None) -> None:
     if spot.loop is None:
         return
     fn = spot.function
+    reports: list[tuple[float, LoopReport, Snapshot]] = []
+    for snap in spot.snapshots:  # during the run, else from its first call
+        fn.snapshot = snap
+        try:
+            r = analyze_loop(fn, spot.loop, ua, SIMULATED, data=None, program=program, repeated=True)
+            reports.append((r.cycles_per_iter, r, snap))
+        except Exception:  # this one leads where the model cannot follow
+            pass
+        finally:
+            fn.snapshot = None
+    if reports:
+        reports.sort(key=lambda x: x[0])
+        _, spot.report, spot.snapshot = reports[len(reports) // 2]
+        spot.spread = [c for c, _, _ in reports]
+        spot.resumed = True
+        return
     data = None
     if inputs is not None:
         fn.captured = dict(inputs.memory)
@@ -504,6 +666,13 @@ def profile(
             capturing = workdir / "capture"
             capturing.mkdir()
             inputs = capture(built, [s.function for s in hot if s.loop is not None], capturing)
+            first = next((s for s in hot if s.loop is not None), None)
+            if first is not None:  # the hottest loop: from the middle of the run, in its regime
+                snapping = workdir / "snapshot"
+                snapping.mkdir()
+                # half its time, counted from its first entry: its cycles at a high frequency (a
+                # delay too short only moves the snapshot earlier; too long, the run is over)
+                first.snapshots = take_snapshots(built, program, first, first.total / SNAPSHOT_HZ, snapping)
     for spot in hot:
         simulate(spot, program, ua, inputs.get(spot.function.name))
     return result

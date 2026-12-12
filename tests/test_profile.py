@@ -218,3 +218,52 @@ def test_a_goto_dispatch_counts_as_an_iteration() -> None:
     marked = codegen.generate(program, "vm.cl", loop_ends=True)
     body = marked.split("run_goto:", 1)[1].split(".size run_goto", 1)[0]
     assert "_back" in body  # jmp to the next handler: what the simulator counts as an iteration
+
+
+@needs_cc
+@pytest.mark.skipif(shutil.which("gdb") is None, reason="gdb absent")
+def test_snapshots_are_taken_during_the_run(tmp_path: Path) -> None:
+    longer = SOURCE.replace("t < 200000", "t < 20000000")  # about a second in total's loops
+    program = _program(longer)
+    source = tmp_path / "p.cl"
+    source.write_text(longer)
+    built = profile_mod.build(program, source, tmp_path, None, [])
+    total = program.function("total")
+    assert total is not None
+    outer = next(lp for lp in total.loops() if not lp.is_innermost)
+    spot = profile_mod.Spot(total, outer, 1, total=2_000_000_000)  # 0.4 s at the assumed 5 GHz
+    (tmp_path / "s").mkdir()
+    snaps = profile_mod.take_snapshots(built, program, spot, spot.total / profile_mod.SNAPSHOT_HZ, tmp_path / "s")
+    assert len(snaps) == 3 and all(s.start is None for s in snaps)  # at the head of the loop
+    assert all("rsp" in s.registers and s.regions for s in snaps)
+    spot.snapshots = snaps
+    profile_mod.simulate(spot, program, UARCHS["golden_cove"])
+    assert spot.resumed and spot.report is not None and len(spot.spread) == 3
+
+
+def test_the_interpreter_resumes_from_a_snapshot() -> None:
+    from cpu_lang.sim import interp
+
+    src = (
+        "fn f(a: ptr<u64>, n: u64) -> u64 {\n    var s: u64 = 0\n    var i: u64 = 0\n"
+        "    while (i < n) {\n        if (a[i] > 5) {\n            s += a[i]\n        }\n        i += 1\n    }\n"
+        "    return s\n}\n"
+    )
+    program = _program(src)
+    fn = program.function("f")
+    assert fn is not None
+    loop = fn.loops()[0]
+    values = [1, 9, 2, 8, 3, 7, 4, 6]
+    base = 0x7F0000001000
+    regs = {"rdi": base, "rsi": 8, "rax": 0, "rcx": 4, "rsp": 0x7FFF00000000}  # i = 4, half done
+    for r in ("rdx", "r8", "r9", "r10", "r11"):
+        regs.setdefault(r, 0)
+    raw = b"".join(v.to_bytes(8, "little") for v in values)
+    fn.snapshot = interp.Snapshot(loop.label, None, regs, [(base, raw)], {})
+    try:
+        run = interp.execute(fn, loop, {}, 100, program=program)
+    finally:
+        fn.snapshot = None
+    assert run.iterations == 4  # from i = 4 to 8
+    taken = [t for _, k, t in run.branches if loop.instrs()[k].mnemonic not in ("jb", "jae")]
+    assert taken == [True, False, True, False]  # skips the add for 3 and 4: the bytes of the run, not @data

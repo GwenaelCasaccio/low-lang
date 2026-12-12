@@ -114,14 +114,20 @@ class Buffer:
     table: tuple[int | float, ...] | None = None  # a global: its initial values (elements of `elem` bytes)
     elem: int = 8
     floats: bool = False  # a global of f32 / f64: an integer value in its table is a number, not bits
+    raw: bytes | None = None  # memory read in the real run (profile): its bytes, from base on
 
     def contains(self, address: int) -> bool:
+        if self.raw is not None:
+            return self.base <= address < self.base + len(self.raw)
         end = self.base + (self.elem * len(self.table) if self.table is not None else BUFFER_STRIDE)
         return self.base <= address < end
 
     def float_value(self, address: int, size: int) -> float | None:
         """An element read as a float (vmovss, vmovups...): a global's value, or the described
         contents (uniform(0, 255) gives the floats 0.0 .. 255.0)."""
+        if self.raw is not None:
+            bits = self.value(address, size)
+            return None if bits is None or size not in (4, 8) else from_bits(bits, size)
         if self.table is not None:
             k = (address - self.base) // self.elem
             if size != self.elem or not 0 <= k < len(self.table):
@@ -135,6 +141,9 @@ class Buffer:
         return None if raw is None else (f32(float(raw)) if size == 4 else float(raw))
 
     def value(self, address: int, size: int) -> int | None:
+        if self.raw is not None:
+            at = address - self.base
+            return int.from_bytes(self.raw[at : at + size], "little") if 0 <= at <= len(self.raw) - size else None
         if self.table is not None:
             k = (address - self.base) // self.elem
             if size != self.elem or not 0 <= k < len(self.table) or isinstance(self.table[k], float):
@@ -242,7 +251,7 @@ class _Machine:
 
     def stored_float(self, address: int, size: int, value: float | int | None) -> None:
         """A vector register stored there (vmovsd [m], xmm): the integer view of the same bytes."""
-        described = any(b.table is None and b.contains(address) for b in self.buffers)
+        described = any(b.table is None and b.raw is None and b.contains(address) for b in self.buffers)
         if size == 8 and value is not None:
             self.stack[address] = to_bits(value, 8)
             return
@@ -265,8 +274,7 @@ class _Machine:
                 return None
             return (value >> (8 * (address - written[0]))) & ((1 << (8 * size)) - 1)
         for b in self.buffers:
-            end = b.base + (b.elem * len(b.table) if b.table is not None else BUFFER_STRIDE)
-            if b.base <= address < end:
+            if b.contains(address):
                 return b.value(address, size)
         return None
 
@@ -526,7 +534,9 @@ class _Machine:
             value = self._alu(m, cur, src)
         elif m in {"inc", "dec", "neg", "not"} and cur is not None:
             value = self._alu(m, cur, 0)
-        described = dest.base != "rsp" and any(b.table is None and b.contains(address) for b in self.buffers)
+        described = dest.base != "rsp" and any(
+            b.table is None and b.raw is None and b.contains(address) for b in self.buffers
+        )
         if value is None and described:
             self.stack.pop(address, None)  # unknown: the @data description of the buffer stays the model
         else:
@@ -804,10 +814,43 @@ def initial_registers(fn: IrFunction, data: dict[str, int]) -> dict[str, int]:
 MAX_PROLOGUE = 2_000_000  # instructions executed before reaching the simulated loop
 
 
+@dataclass
+class Snapshot:
+    """The machine in the middle of the real run (profile, gdb): stopped at the head of `loop`
+    (`start` None) or at its k-th dispatch jump (`start` k, a goto's jmp to the next handler):
+    the integer registers, the memory around them (stack included), the globals at their
+    addresses."""
+
+    loop: str  # the label of the loop it was taken in
+    start: int | None
+    registers: dict[str, int]
+    regions: list[tuple[int, bytes]]
+    symbols: dict[str, int]  # global -> its address in the run
+
+
+def _resume(fn: IrFunction, snap: Snapshot, program: Program | None) -> _Machine:
+    machine = _Machine([Buffer(f"region{k}", base, None, 0, raw=raw) for k, (base, raw) in enumerate(snap.regions)])
+    machine.place_functions([f.name for f in program.functions] if program is not None else [fn.name])
+    machine.regs.update(snap.registers)
+    machine.symbols.update(snap.symbols)
+    return machine
+
+
+def snapshot_start(code_instrs: list[IrInstr], loop: IrLoop, snap: Snapshot) -> int:
+    """Index, in the loop's code, where a snapshot resumes: its head, or its k-th dispatch jump."""
+    if snap.start is None:
+        return 0
+    jumps = [k for k, i in enumerate(code_instrs[: len(loop.instrs())]) if i.dispatch and i.mnemonic == "jmp"]
+    return jumps[snap.start]
+
+
 def _start(fn: IrFunction, loop: IrLoop, data: dict[str, int], program: Program | None = None) -> _Machine:
     """The machine at the first entry into `loop`: the function runs from its start, jumps and
     earlier loops included (an inner loop: its first entry, in the first outer iteration; a tail
-    loop: after the main loop, with the index it left)."""
+    loop: after the main loop, with the index it left). From a snapshot of the real run, there."""
+    snap = getattr(fn, "snapshot", None)
+    if isinstance(snap, Snapshot) and snap.loop == loop.label and fn.target == "x86_64":
+        return _resume(fn, snap, program)
     regs, buffers = setup(fn, data)
     if fn.target == "aarch64":
         from cpu_lang.sim.interp_a64 import A64Machine  # noqa: PLC0415 - it builds on _Machine
@@ -915,12 +958,17 @@ def execute(
         raise InterpError(str(exc)) from exc
     machine = _start(fn, loop, data, program)
     instrs, labels = code.instrs, code.labels
+    snap = getattr(fn, "snapshot", None)
+    resumed = isinstance(snap, Snapshot) and snap.loop == loop.label and fn.target == "x86_64"
     draw = _ProfileDraw(seed)
     out = Execution(0, False)
     interned: dict[tuple[int, ...], tuple[int, ...]] = {}
     path: list[int] = []
     returns: list[int] = []  # call stack (instruction indices)
     it = pc = 0
+    if resumed:
+        assert isinstance(snap, Snapshot)
+        pc = snapshot_start(instrs, loop, snap)
     steps = 0  # in the current iteration: a callee may loop many times
 
     def check_progress() -> None:
