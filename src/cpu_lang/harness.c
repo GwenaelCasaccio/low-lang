@@ -22,6 +22,10 @@ static const size_t BUF_OFFSET[] = {@BUF_OFFSET@};  // bytes after a page bounda
 // ---------------------------------------------------------------------------
 
 extern void FN(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
+// the function through a pointer at file scope: its name may be that of a local of main (f, p, n)
+static __typeof__(FN) *const cl_fn = FN;
+#undef FN
+#define FN cl_fn
 
 enum { EV_CYCLES, EV_INSTR, EV_BRMISS, EV_L1DMISS, EV_COUNT };
 

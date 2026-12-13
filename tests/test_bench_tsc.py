@@ -259,3 +259,15 @@ def test_the_other_cores_are_not_hyperthreads(monkeypatch: pytest.MonkeyPatch) -
     assert bench._other_cores(2, [0, 1, 2, 3, 4, 5], 2) == [0, 4]
     with pytest.raises(bench.BenchError, match="threads = 4"):
         bench._other_cores(2, [0, 1, 2, 3, 4, 5], 3)
+
+
+@needs_cc
+@pytest.mark.parametrize("name", ["f", "p", "n"])
+def test_a_function_named_like_a_local_of_the_harness(tmp_path: Path, name: str) -> None:
+    # the harness called it by name inside main, where `FILE *f`, `float *p`, `int n` hid it
+    src = CHAIN.replace("fn chain(", f"fn {name}(").replace("200000", "20000")
+    program = compile_ok(src)
+    fn = program.function(name)
+    assert fn is not None
+    r = bench.measure_whole(program, fn, UARCHS["golden_cove"], reps=3, trials=3)
+    assert r.iterations == 20_000 and r.cycles_per_iter > 0.5

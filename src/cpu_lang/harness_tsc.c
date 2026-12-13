@@ -64,6 +64,10 @@ static const size_t BUF_STRIDE[] = {@BUF_STRIDE@};    // bytes between two threa
 // six integers and eight doubles: System V and AAPCS64 count them apart, so each lands in its register
 extern void FN(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t,
                double, double, double, double, double, double, double, double);
+// the function through a pointer at file scope: its name may be that of a local of main (f, p, n)
+static __typeof__(FN) *const cl_fn = FN;
+#undef FN
+#define FN cl_fn
 extern void cpulang_bench_globals(uint64_t *table);  // generated assembly: (address, bytes) per global
 extern void cpulang_bench_empty(void);               // `ret`: the cost of timing a call
 
