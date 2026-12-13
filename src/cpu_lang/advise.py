@@ -70,6 +70,7 @@ class Rewrite:
     moved: dict[int, int] = field(default_factory=dict)  # a loop now on another line: old -> new
     assumption: str | None = None  # legal under this hypothesis only (noalias, ...): confirmed by --apply
     fused: tuple[int, int] | None = None  # two loops made one: (kept loop's line, merged loop's line)
+    compared: int | None = None  # only this loop's cost tells the gain (the others change trip count)
 
     @property
     def level(self) -> str:
@@ -920,6 +921,89 @@ def fusions(module: s.Module, lines: list[str]) -> Iterator[Rewrite]:
                     "fusion", title, f.name, text, [step1.line] * len(moved), removed=removed,
                     fused=(l1.line, l2.line), assumption=", ".join(dict.fromkeys(hypotheses)) or None,
                 )  # fmt: skip
+
+
+def _strided(body: tuple[s.Stmt, ...], var: str) -> bool:
+    """var multiplied by a constant of 2 or more somewhere in the body: a stride, an element a
+    row further at each step of var."""
+    for n in (n for st in body for n in _nodes(st)):
+        if isinstance(n, s.BinOp) and n.op == "*":
+            for a, b in ((n.lhs, n.rhs), (n.rhs, n.lhs)):
+                if a == s.Name(var) and isinstance(b, s.Imm) and b.value >= 2:
+                    return True
+    return False
+
+
+def interchanges(module: s.Module, lines: list[str]) -> Iterator[Rewrite]:
+    """Two nested counted loops whose inner one walks a column (`k = 256 * i + j`, i the inner
+    counter: a row further each turn, a new cache line), the body writing no memory, only sums
+    and locals: the loops swapped, the inner one now walks a row. Legal: no store, the sums
+    only change order (exact on integers; on floats the rounding: a hypothesis). The bounds
+    must not depend on each other."""
+    for f in _own_functions(module):
+        kinds = _kinds(f)
+        for block in _blocks(f.body):
+            for k in range(1, len(block)):
+                outer = _counter_loop(block, k)
+                if outer is None:
+                    continue
+                j, m, ostep = outer
+                lo = block[k]
+                assert isinstance(lo, s.While)
+                if len(lo.body) != 3:
+                    continue
+                inner = _counter_loop(lo.body, 1)
+                if inner is None or not isinstance(lo.body[0], s.VarDecl):
+                    continue
+                i, n, istep = inner
+                li = lo.body[1]
+                assert isinstance(li, s.While)
+                body = li.body[:-1]
+                if s.Name(j) in _nodes(n) or s.Name(i) in _nodes(m) or not isinstance(block[k - 1], s.VarDecl):
+                    continue
+                if any(not isinstance(st, (s.Assign, s.VarDecl)) for st in body):
+                    continue
+                if any(isinstance(st, s.Assign) and not isinstance(st.target, s.Name) for st in body):
+                    continue  # a store: its order could matter
+                if any(isinstance(x, (s.FnCall, s.Mem, s.Masked)) for st in body for x in _nodes(st)):
+                    continue
+                decls = {st.name for st in body if isinstance(st, s.VarDecl)}
+                sums = [st for st in body if isinstance(st, s.Assign)]
+                if any(st.op != "+" or not isinstance(st.target, s.Name) or st.target.ident in decls for st in sums):
+                    continue  # only sums carried from turn to turn
+                if not _strided(body, i) or _strided(body, j):
+                    continue
+                if any(s.Name(x) in _nodes(st) for st in block[k + 1 :] for x in (i, j)):
+                    continue
+                ends = (_braced(lines, li.line), _braced(lines, lo.line))
+                if None in ends or not all(_alone(lines, st) for st in (block[k - 1], lo.body[0], istep, ostep)):
+                    continue
+                if (
+                    _code(lines[lo.line - 1]) != f"while ({lo.cond}) {{"
+                    or _code(lines[li.line - 1]) != f"while ({li.cond}) {{"
+                ):
+                    continue
+                oi, ii = block[k - 1], lo.body[0]
+                assert isinstance(oi, s.VarDecl) and isinstance(ii, s.VarDecl)
+
+                def at(line: int, text: str) -> list[str]:
+                    return [_indent(lines[line - 1]) + text]
+
+                changes = {
+                    oi.line: at(oi.line, str(ii)),
+                    lo.line: at(lo.line, f"while ({li.cond}) {{"),
+                    ii.line: at(ii.line, str(oi)),
+                    li.line: at(li.line, f"while ({lo.cond}) {{"),
+                    istep.line: at(istep.line, str(ostep)),
+                    ostep.line: at(ostep.line, str(istep)),
+                }
+                text = _edit(lines, changes, {})
+                floats = any(isinstance(st.target, s.Name) and kinds.get(st.target.ident) in FLOATS for st in sums)
+                title = (
+                    f"échanger les boucles lignes {lo.line} et {li.line} : la boucle intérieure "
+                    f"parcourt une ligne (sur {j}) au lieu d'une colonne (sur {i})"
+                )
+                yield Rewrite("échange", title, f.name, text, rounding=floats, compared=li.line)
 
 
 def vectorizations(module: s.Module, lines: list[str]) -> Iterator[Rewrite]:
@@ -2314,6 +2398,7 @@ def evaluate(path: Path, ua: Uarch, *, kinds: set[str] | None = None) -> list[Ad
         *idioms(module, lines),
         *vectorizations(module, lines),
         *fusions(module, lines),
+        *interchanges(module, lines),
         *unswitches(module, lines),
         *dead_code(module, lines),
         *divisions(module, lines),
@@ -2347,6 +2432,8 @@ def _best(old: Compiled, new: Compiled, rw: Rewrite) -> tuple[LoopCost | None, f
     best: tuple[LoopCost | None, float | None] = (None, None)
     for (name, line), cycles in old.costs.items():
         if rw.function is not None and name != rw.function:
+            continue
+        if rw.compared is not None and line != rw.compared:
             continue
         after = new.costs.get((name, rw.moved.get(line, rw.new_line(line))))
         if after is None or (rw.kind == "tail" and abs(after - cycles) < 1e-9):

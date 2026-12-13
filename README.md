@@ -659,24 +659,25 @@ source, avec son gain simulé et ce qui l'a vérifiée. Rien ne change sans `--a
 ```
 $ cpu-lang advise examples/advise.cl
   n°   réécriture                                              boucle            c/itér.   gain   vérifiée                                     niveau
-   1   la boucle ligne 248 est un count : count(x in ...  above:248      14.78 → 0.12   +99%   ✔ 1 test(s), 17 fonction(s) sur leurs @data  sûre
+   1   la boucle ligne 248 est un count : count(x in ...  above:248      14.78 → 0.12   +99%   ✔ 1 test(s), 18 fonction(s) sur leurs @data  sûre
    2   match ligne 152 : une table de 6 constantes, ...        costs:149      26.40 → 2.00   +92%   ✔ ...                                        sûre
    3   x = min(x, lim) sans branchement (ligne 113) : ...      clipped:111    13.20 → 1.49   +89%   ✔ ...                                        sûre
    4   la boucle ligne 261 en for i in 0..n : vector...  axpy:261        1.01 → 0.13   +87%   ✔ ...                                        hypothèse
    5   d ne change jamais : comptime d = 10 (ligne 86)         tens:87        10.00 → 1.67   +83%   ✔ ...                                        sûre
    6   bucket_10 : bucket avec width = 10 à la compil...  histo:219      20.00 → 3.75   +81%   ✔ ...                                        sûre
-   7   h(...) appelle toujours twice : un appel direct  doubled:236     3.00 → 1.50   +50%   ✔ ...                                        sûre
-   8   sortir scale * bias + 1 de la boucle ligne 23           scaled_sum:23   2.00 → 1.00   +50%   ✔ ...                                        sûre
-   9   acc : 2 variable(s) au lieu d'un tableau en pile ... moments:177     1.83 → 1.17   +36%   ✔ ...                                        sûre
-  10   fusionner les boucles lignes 271 et 276 : un...  two_passes:271  1.98 → 1.32   +33%   ✔ ...                                        hypothèse
-  11   i * a, i * b : une addition par tour au lieu d'une ...  stamps:100      2.00 → 1.51   +25%   ✔ ...                                        sûre
-  12   p : 2 champ(s) sur 3 lu(s) (value, weight), ...         weighted:35     2.31 → 2.00   +14%   ✔ 1 test(s)                                  hypothèse
-  13   out noalias, puis : lire k[0], k[1], k[2] une fois ...  rescale:126     1.32 → 1.16   +12%   ✔ ...                                        hypothèse
-  14   @inline sur clamp, appelée dans la boucle ligne 55      clamped_sum:55 16.77 → 14.96  +11%   ✔ ...                                        sûre
-  15   lire p[0].scale, p[0].bias, p[0].shift une fois, ...    affine_sum:74   1.33 → 1.20   +10%   ✔ ...                                        sûre
+   7   échanger les boucles lignes 287 et 289 : la ...  col_sum:289     3.37 → 1.00   +70%   ✔ ...                                        sûre
+   8   h(...) appelle toujours twice : un appel direct  doubled:236     3.00 → 1.50   +50%   ✔ ...                                        sûre
+   9   sortir scale * bias + 1 de la boucle ligne 23           scaled_sum:23   2.00 → 1.00   +50%   ✔ ...                                        sûre
+  10   acc : 2 variable(s) au lieu d'un tableau en pile ... moments:177     1.83 → 1.17   +36%   ✔ ...                                        sûre
+  11   fusionner les boucles lignes 271 et 276 : un...  two_passes:271  1.98 → 1.32   +33%   ✔ ...                                        hypothèse
+  12   i * a, i * b : une addition par tour au lieu d'une ...  stamps:100      2.00 → 1.51   +25%   ✔ ...                                        sûre
+  13   p : 2 champ(s) sur 3 lu(s) (value, weight), ...         weighted:35     2.31 → 2.00   +14%   ✔ 1 test(s)                                  hypothèse
+  14   out noalias, puis : lire k[0], k[1], k[2] une fois ...  rescale:126     1.32 → 1.16   +12%   ✔ ...                                        hypothèse
+  15   @inline sur clamp, appelée dans la boucle ligne 55      clamped_sum:55 16.77 → 14.96  +11%   ✔ ...                                        sûre
+  16   lire p[0].scale, p[0].bias, p[0].shift une fois, ...    affine_sum:74   1.33 → 1.20   +10%   ✔ ...                                        sûre
    ...
-  37   struct Sample : champs du plus grand au plus petit ...  weighted:35     2.31 → 2.33    -1%   ✔ 1 test(s)                                  hypothèse
-8. sortir scale * bias + 1 de la boucle ligne 23 (calculé une fois, avant)
+  41   struct Sample : champs du plus grand au plus petit ...  weighted:35     2.31 → 2.33    -1%   ✔ 1 test(s)                                  hypothèse
+9. sortir scale * bias + 1 de la boucle ligne 23 (calculé une fois, avant)
 @@ -22,4 +22,5 @@
      var i: u64 = 0
 +    var inv0: u64 = scale * bias + 1
@@ -768,6 +769,25 @@ $ cpu-lang advise examples/advise.cl
     boucle d'origine. Sur l'E-core, rien ne change : les deux boucles chevauchent deux
     fenêtres de 32 octets, et Gracemont en charge une par cycle (voir le modèle Gracemont ;
     le modèle annonçait d'abord 2,00 → 1,20, avant que cette règle y soit).
+  - **un échange de boucles** : deux boucles imbriquées dont l'intérieure parcourt une
+    colonne (`k = 64 * i + j`, `i` le compteur intérieur : une ligne plus loin à chaque
+    tour, donc une nouvelle ligne de cache). Les boucles sont échangées, et l'intérieure
+    parcourt alors une ligne. C'est légal parce que le corps n'écrit pas en mémoire : il ne
+    fait que des sommes, dont seul l'ordre change (exact sur des entiers ; sur des
+    flottants, l'arrondi change : c'est une hypothèse). Les bornes ne doivent pas dépendre
+    l'une de l'autre. Le gain se lit sur la boucle intérieure, par élément : le nombre de
+    tours de l'extérieure change (`Rewrite.compared`). `col_sum` (`examples/advise.cl`) :
+    simulé Golden Cove 3,37 → 1,00, Gracemont 4,00 → 1,56. Mesuré avec `--method tsc`, en
+    cycles pour toute la fonction :
+
+    | | 256 × 64 (128 Kio, en L2) | 4096 × 64 (2 Mio) |
+    |---|---|---|
+    | Golden Cove | 35 375 → 33 140 | 1 776 580 → 426 219 (÷ 4,2) |
+    | Gracemont | 40 615 → 24 876 | 1 310 764 → 400 423 (÷ 3,3) |
+
+    En L2, le prefetcher de Golden Cove suit le pas fixe : l'échange y gagne peu. Hors L2,
+    il gagne sur les deux cœurs. Sur la matrice de 2 Mio, le simulateur surestime le coût
+    d'une colonne sur Golden Cove (20,8 cycles par élément simulés, 6,8 mesurés : #173) ;
   - **une fusion** : deux boucles à la suite sur le même `0..n`, chaque élément touché à
     `[i]` seulement, la seconde ne lisant aucune variable que la première calcule (une
     somme de toute la première boucle l'interdit) : une seule boucle. Chaque élément est lu
@@ -4042,6 +4062,7 @@ src/cpu_lang/
 - [x] `advise` : dévirtualisation d'une variable locale de type `fn` (#28)
 - [x] `advise` : un comptage, une somme, un max écrits à la main deviennent la réduction
   du langage (#17)
+- [x] `advise` : échange de deux boucles imbriquées qui parcourent une colonne (#21)
 - [x] `advise` : fusion de deux boucles sur le même intervalle (#20) ; la fission reste à
   faire (#172)
 - [x] `advise` : un `while` élément par élément devient un `for` vectorisé (#16) ; la

@@ -116,18 +116,20 @@ def test_the_example_four_rewrites_checked() -> None:
         "chargement", "constante", "déroulage", "dévirtualisation", "froid", "fusion", "idiome", "inline",
         "invariant",
         "lecture invariante", "noalias", "réduction de force", "sans branchement", "spécialisation", "sroa",
-        "struct", "table", "tableaux", "vectorisation",
+        "struct", "table", "tableaux", "vectorisation", "échange",
     ]  # fmt: skip
-    assert kinds.count("déroulage") == 18  # scaled_sum, weighted, tens, stamps, spread, moments, axpy, two_passes
+    assert kinds.count("déroulage") == 20  # scaled_sum, weighted, tens, stamps, spread, moments, axpy, two_passes,
+    # col_sum
     assert found[0].rewrite.kind == "idiome" and found[0].gain > 0.9  # above: count, 14.8 -> 0.12 per element
     assert found[1].rewrite.kind == "table" and found[1].gain > 0.8  # costs: 26.4 -> 2.0
     assert found[2].rewrite.kind == "sans branchement" and found[2].gain > 0.8  # clipped: 13.2 -> 1.49
     assert found[3].rewrite.kind == "vectorisation" and found[3].gain > 0.8  # axpy: 1.01 -> 0.13 per element
     assert found[4].rewrite.kind == "constante" and found[4].gain > 0.8  # tens: div -> mul, 10 -> 1.67
     assert found[5].rewrite.kind == "spécialisation" and found[5].gain > 0.7  # histo: bucket_10, 20 -> 3.75
+    assert found[6].rewrite.kind == "échange" and found[6].gain > 0.6  # col_sum: a column, 3.37 -> 1.00
     # doubled: h -> twice, 3.0 -> 1.5; scaled_sum: the invariant, 2.0 -> 1.0 (the same gain)
-    assert {found[6].rewrite.kind, found[7].rewrite.kind} == {"dévirtualisation", "invariant"}
-    assert found[6].gain > 0.4 and found[7].gain > 0.4
+    assert {found[7].rewrite.kind, found[8].rewrite.kind} == {"dévirtualisation", "invariant"}
+    assert found[7].gain > 0.4 and found[8].gain > 0.4
     applied = [a for a in found if a.rewrite.diagnostic is None]
     assert all(a.ok for a in applied), [(a.rewrite.title, a.checked) for a in applied]
     (arrays,) = [a for a in found if a.rewrite.kind == "tableaux"]
@@ -1479,3 +1481,66 @@ def test_two_loops_over_the_same_range_are_fused(tmp_path: Path) -> None:
     assert "var j" not in rw.text.split("fn normalize")[0]
     assert rw.assumption is not None and "ne se chevauchent pas décalés" in rw.assumption
     assert a.ok and a.gain > 0.2, (a.checked, a.gain)  # the two loops 1.98 -> one 1.32
+
+
+INTERCHANGE = """
+@data(n = 16384, rows = 256, a = uniform(0, 1000))
+fn col_sum(a: ptr<u64>, n: u64, rows: u64) -> u64 {
+    var s: u64 = 0
+    var j: u64 = 0
+    while (j < 64) {
+        var i: u64 = 0
+        while (i < rows) {
+            var k: u64 = 64 * i + j
+            s += a[k]
+            i += 1
+        }
+        j += 1
+    }
+    return s
+}
+
+@data(n = 16384, rows = 256, a = uniform(0, 1000))
+fn col_copy(a: ptr<u64>, b: ptr<u64>, n: u64, rows: u64) {
+    var j: u64 = 0
+    while (j < 64) {
+        var i: u64 = 0
+        while (i < rows) {
+            var k: u64 = 64 * i + j
+            b[k] = a[k]
+            i += 1
+        }
+        j += 1
+    }
+}
+
+@data(n = 16384, rows = 256, a = uniform(0, 1000))
+fn row_sum(a: ptr<u64>, n: u64, rows: u64) -> u64 {
+    var s: u64 = 0
+    var i: u64 = 0
+    while (i < rows) {
+        var j: u64 = 0
+        while (j < 64) {
+            var k: u64 = 64 * i + j
+            s += a[k]
+            j += 1
+        }
+        i += 1
+    }
+    return s
+}
+"""
+
+
+@needs_cc
+def test_nested_loops_walking_a_column_are_interchanged(tmp_path: Path) -> None:
+    path = tmp_path / "x.cl"
+    path.write_text(INTERCHANGE)
+    (a,) = advise.evaluate(path, GC, kinds={"échange"})
+    # col_copy: a store (its order could matter); row_sum: the inner loop already walks a row
+    rw = a.rewrite
+    assert rw.function == "col_sum" and rw.level == "sûre" and rw.compared == 8
+    assert "    var i: u64 = 0\n    while (i < rows) {\n        var j: u64 = 0\n        while (j < 64) {\n" in rw.text
+    assert "            j += 1\n        }\n        i += 1\n" in rw.text
+    assert a.before is not None and a.before.line == 8  # the inner loop, per element
+    assert a.ok and a.gain > 0.5, (a.checked, a.gain)  # 3.37 -> 1.00

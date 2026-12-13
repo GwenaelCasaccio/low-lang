@@ -279,6 +279,23 @@ fn two_passes(a: ptr<u64>, b: ptr<u64>, c: ptr<u64>, n: u64) {
     }
 }
 
+// une colonne d'une matrice 256 × 64 : chaque tour de la boucle intérieure saute une ligne
+@data(n = 16384, rows = 256, a = uniform(0, 1000))
+fn col_sum(a: ptr<u64>, n: u64, rows: u64) -> u64 {
+    var s: u64 = 0
+    var j: u64 = 0
+    while (j < 64) {
+        var i: u64 = 0
+        while (i < rows) {
+            var k: u64 = 64 * i + j
+            s += a[k]
+            i += 1
+        }
+        j += 1
+    }
+    return s
+}
+
 test "les trois sommes" {
     var a: [u64; 4]
     a[0] = 1
