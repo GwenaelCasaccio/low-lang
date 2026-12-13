@@ -36,7 +36,7 @@ from pathlib import Path
 from cpu_lang import alias, bench, codegen, dataflow, effects, exprs, parser, reprint, sema, testing, variants
 from cpu_lang import syntax as s
 from cpu_lang.ir import LabelOp, Level, Program
-from cpu_lang.sim import analyze_loop
+from cpu_lang.sim import analyze_loop, layout
 from cpu_lang.target import TARGETS, select
 from cpu_lang.uarch import Uarch
 
@@ -1363,6 +1363,46 @@ def _select(st: s.If, kinds: dict[str, str]) -> s.Assign | None:
     return None if op is None else s.Assign(v, "", s.BinOp(op, v, e), st.line)
 
 
+FETCH_BLOCK = 32  # bytes the front-end fetches per cycle (Gracemont: 32-byte windows)
+
+
+def alignments(module: s.Module, lines: list[str], original: Compiled) -> Iterator[Rewrite]:
+    """`@align_loops(32)` on a function whose innermost loop, on its default 16-byte boundary,
+    touches one 32-byte fetch block more than its size needs: each turn the front-end fetches
+    a block for a few bytes. Aligned, the loop takes the fewest blocks."""
+    if original.program.target == "aarch64":
+        return
+    by_name = {f.name: f for f in _own_functions(module)}
+    for fn in original.program.functions:
+        f = by_name.get(fn.name)
+        if f is None or f.align_loops is not None or fn.loop_align >= FETCH_BLOCK:
+            continue
+        worst: tuple[int, int, int, int] | None = None  # (line, size, blocks, needed)
+        for loop in fn.loops():
+            if not loop.is_innermost:
+                continue
+            try:
+                lay = layout.loop_layout(fn, loop)
+            except layout.LayoutError:
+                return
+            if not lay.size:
+                continue
+            blocks = (lay.start + lay.size - 1) // FETCH_BLOCK - lay.start // FETCH_BLOCK + 1
+            needed = -(-lay.size // FETCH_BLOCK)
+            if blocks > needed and worst is None:
+                worst = (loop.line, lay.size, blocks, needed)
+        at = _fn_line(lines, f)
+        if worst is None or at is None:
+            continue
+        line, size, blocks, needed = worst
+        text = _edit(lines, {}, {at: [f"{_indent(lines[at - 1])}@align_loops(32)"]})
+        title = (
+            f"@align_loops(32) sur {f.name} : la boucle ligne {line} ({size} octets) touche {blocks} blocs "
+            f"de 32 octets au lieu de {needed}"
+        )
+        yield Rewrite("alignement", title, f.name, text, [at])
+
+
 def if_conversions(module: s.Module, lines: list[str], original: Compiled) -> Iterator[Rewrite]:
     """An if that only keeps the larger (or smaller) of two values, in a loop whose branches the
     simulated predictor misses on the @data: max / min instead, a cmp and a cmov, no branch.
@@ -2611,6 +2651,7 @@ def evaluate(path: Path, ua: Uarch, *, kinds: set[str] | None = None) -> list[Ad
         *fusions(module, lines),
         *interchanges(module, lines),
         *versions(module, lines, path),
+        *alignments(module, lines, original),
         *unswitches(module, lines),
         *dead_code(module, lines),
         *divisions(module, lines),

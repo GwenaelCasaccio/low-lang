@@ -66,6 +66,11 @@ class _InlineAttr:
 
 
 @dataclass(frozen=True)
+class _AlignAttr:
+    align: int
+
+
+@dataclass(frozen=True)
 class _VariantFor:
     names: tuple[str, ...]
 
@@ -363,10 +368,13 @@ class _ToSyntax(Transformer[Token, s.Module]):
         expects: list[s.Expect] = []
         hot: tuple[str, ...] = ()
         inline = False
-        attrs = (_DataAttr, _OverflowAttr, _BoundsAttr, _HotAttr, _InlineAttr, s.Expect)
+        align_loops: int | None = None
+        attrs = (_DataAttr, _OverflowAttr, _BoundsAttr, _HotAttr, _InlineAttr, _AlignAttr, s.Expect)
         while ch and isinstance(ch[0], attrs):  # either order
             if isinstance(ch[0], _InlineAttr):
                 inline = True
+            elif isinstance(ch[0], _AlignAttr):
+                align_loops = ch[0].align
             elif isinstance(ch[0], _BoundsAttr):
                 ch[-1] = (s.BoundsMode(ch[0].mode, meta.line), *ch[-1])
             elif isinstance(ch[0], _HotAttr):
@@ -402,6 +410,7 @@ class _ToSyntax(Transformer[Token, s.Module]):
             hot=hot,
             only=only,
             inline=inline,
+            align_loops=align_loops,
         )
 
     def variant_for(self, meta: Meta, ch: list[Token]) -> _VariantFor:
@@ -412,6 +421,12 @@ class _ToSyntax(Transformer[Token, s.Module]):
 
     def inline_attr(self, meta: Meta, ch: list[Token]) -> _InlineAttr:
         return _InlineAttr()
+
+    def align_attr(self, meta: Meta, ch: list[Token]) -> _AlignAttr:
+        n = int(ch[0])
+        if n not in (16, 32, 64):
+            raise ParseError(f"@align_loops({n}) : 16, 32 ou 64 octets", meta.line, meta.column)
+        return _AlignAttr(n)
 
     def hot_attr(self, meta: Meta, ch: list[Token]) -> _HotAttr:
         return _HotAttr(tuple(str(t) for t in ch))

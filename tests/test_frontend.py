@@ -5,6 +5,7 @@ from pathlib import Path
 
 import pytest
 
+from cpu_lang import codegen, parser
 from cpu_lang.ir import IrFunction, IrInstr
 from cpu_lang.sim import analyze_loop
 from cpu_lang.sim.analysis import LoopReport
@@ -105,3 +106,35 @@ def test_legacy_window_rule() -> None:
         fe.deliver(100)
         n += 1
     assert n == 4  # aligned on 32 bytes: one window, one cycle per iteration
+
+
+ALIGNED = """
+@align_loops(32)
+fn copy_plus(a: ptr<u64>, b: ptr<u64>, n: u64) {
+    var i: u64 = 0
+    while (i < n) {
+        b[i] = a[i] + 1
+        i += 1
+    }
+}
+
+fn plain(a: ptr<u64>, b: ptr<u64>, n: u64) {
+    var i: u64 = 0
+    while (i < n) {
+        b[i] = a[i] + 1
+        i += 1
+    }
+}
+"""
+
+
+@needs_as
+def test_align_loops_places_the_loops_of_one_function() -> None:
+    program = compile_ok(ALIGNED)
+    aligned, plain = program.functions
+    assert (aligned.loop_align, plain.loop_align) == (32, 16)
+    asm = codegen.generate(program)
+    assert asm.count("    .p2align 5\n") == 1 and "    .p2align 4\n" in asm
+    assert loop_layout(aligned, aligned.loops()[0]).start % 32 == 0  # the simulator sees it too
+    with pytest.raises(parser.ParseError, match="16, 32 ou 64"):
+        parser.parse(ALIGNED.replace("@align_loops(32)", "@align_loops(48)"))

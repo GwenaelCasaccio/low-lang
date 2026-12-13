@@ -113,10 +113,10 @@ def test_the_example_four_rewrites_checked() -> None:
     found = advise.evaluate(EXAMPLE, GC)
     kinds = [a.rewrite.kind for a in found]
     assert sorted(set(kinds)) == [
-        "chargement", "chaud/froid", "constante", "déroulage", "dévirtualisation", "froid", "fusion", "idiome",
-        "inline", "invariant",
-        "lecture invariante", "noalias", "réduction de force", "sans branchement", "spécialisation", "sroa",
-        "struct", "table", "tableaux", "vectorisation", "version", "échange",
+        "alignement", "chargement", "chaud/froid", "constante", "déroulage", "dévirtualisation", "froid",
+        "fusion", "idiome", "inline", "invariant", "lecture invariante", "noalias", "réduction de force",
+        "sans branchement", "spécialisation", "sroa", "struct", "table", "tableaux", "vectorisation",
+        "version", "échange",
     ]  # fmt: skip
     assert kinds.count("déroulage") == 20  # scaled_sum, weighted, tens, stamps, spread, moments, axpy, two_passes,
     # col_sum
@@ -1634,3 +1634,38 @@ def test_a_struct_is_split_in_hot_and_cold_fields(tmp_path: Path) -> None:
     assert "    var items_hot: [ItemHot; 2]\n    var items_cold: [ItemCold; 2]\n    items_cold[0].tag = 1\n" in rw.text
     assert "    assert(total(items_hot, 2) == 35)" in rw.text
     assert a.ok, a.checked  # the test passes on the split arrays
+
+
+ALIGNS = """
+@data(n = 16384, a = uniform(0, 255), b = uniform(0, 255))
+fn apart(a: ptr<u64>, b: ptr<u64> noalias, n: u64) {
+    var i: u64 = 0
+    while (i < n) {
+        b[i] = a[i] + 1
+        i += 1
+    }
+}
+
+@data(n = 16384, a = uniform(0, 255), b = uniform(0, 255))
+@align_loops(32)
+fn aligned(a: ptr<u64>, b: ptr<u64> noalias, n: u64) {
+    var i: u64 = 0
+    while (i < n) {
+        b[i] = a[i] + 1
+        i += 1
+    }
+}
+"""
+
+
+@needs_cc
+def test_a_loop_across_two_fetch_blocks_is_aligned_on_32(tmp_path: Path) -> None:
+    path = tmp_path / "a.cl"
+    path.write_text(ALIGNS)
+    (a,) = advise.evaluate(path, GM, kinds={"alignement"})
+    # aligned: already there
+    rw = a.rewrite
+    assert rw.function == "apart" and rw.level == "sûre"
+    assert "blocs de 32 octets au lieu de 1" in rw.title
+    assert "@align_loops(32)\nfn apart(" in rw.text
+    assert a.ok and a.gain > 0.2, (a.checked, a.gain)  # Gracemont: 2.00 -> 1.45 (measured 2.32 -> 1.57)

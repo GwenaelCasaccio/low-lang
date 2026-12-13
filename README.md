@@ -158,6 +158,7 @@ garde environ 47 tours en vol (512 uops dans le ROB) et 15 défauts ensemble, le
 | variable typée | `var acc: f32x8 = 0` (registre choisi par l'allocateur), `var i: i64 in rcx` (type + registre) ; paramètres `fn f(p: ptr, n: i64)` |
 | planification | `schedule dot8 = dot(U = 8)` : la fonction avec d'autres valeurs de ses constantes comptime de tête |
 | répétition | `comptime U = 4`, `comptime for k in 0..U { var acc#k: f32x8 = 0 }` : copié à la compilation ; `acc#r#q` → `acc1_0`, `acc#r#0` → `acc1_0` (un nombre vaut pour lui-même) |
+| alignement des boucles | `@align_loops(32)` avant `fn` : chaque boucle de la fonction commence sur une frontière de 32 octets (16 par défaut ; 16, 32 ou 64), dans l'assembleur et dans la disposition simulée ; x86-64 |
 | pointeur typé | `a: ptr<f32>`, `a[i + 8]` → `[a + i*4 + 32]` ; `a: ptr<f32> align 32` (hypothèse vérifiée) ; `dst: ptr<f32> noalias` (aucun autre paramètre n'atteint sa mémoire) |
 | réduction | `s = sum(i in 0..n, unroll = U) a[i] * b[i]` (ou `max`, `min`), `k = count(i in 0..n) a[i] > b[i]` : boucle principale, `hsum`, reste générés |
 | élément par élément | `for i in 0..n, unroll = U { c[i] = a[i] * b[i] }` : boucle vectorielle + reste générés |
@@ -677,7 +678,7 @@ $ cpu-lang advise examples/advise.cl
   18   @inline sur clamp, appelée dans la boucle ligne 55      clamped_sum:55 16.77 → 14.96  +11%   ✔ ...                                        sûre
   19   lire p[0].scale, p[0].bias, p[0].shift une fois, ...    affine_sum:74   1.33 → 1.20   +10%   ✔ ...                                        sûre
    ...
-  42   struct Sample : champs du plus grand au plus petit ...  weighted:35     2.31 → 2.33    -1%   ✔ 1 test(s)                                  hypothèse
+  49   struct Sample : champs du plus grand au plus petit ...  weighted:35     2.31 → 2.33    -1%   ✔ 1 test(s)                                  hypothèse
 9. sortir scale * bias + 1 de la boucle ligne 23 (calculé une fois, avant)
 @@ -22,4 +22,5 @@
      var i: u64 = 0
@@ -751,6 +752,25 @@ $ cpu-lang advise examples/advise.cl
     |---|---|---|
     | 1024 (dans le L1) | 2,51 → 2,39 (−5 %) | 3,78 → 3,13 (−17 %) |
     | 131 072 (3 Mio) | 2,65 → 2,16 (−18 %) | 3,89 → 3,19 (−18 %) |
+  - **un alignement de boucles** : `@align_loops(32)` sur une fonction dont une boucle
+    intérieure, posée sur sa frontière de 16 octets, touche un bloc de 32 octets de plus
+    que sa taille n'en demande (« 21 octets, 2 blocs au lieu de 1 »). À chaque tour, le
+    front-end va chercher un bloc pour quelques octets. Gracemont lit le code par fenêtres
+    de 32 octets ; Golden Cove rejoue ses petites boucles depuis le LSD et ne gagne rien.
+    Mesuré avec `--method tsc`, par tour :
+
+    | boucle | Gracemont simulé | Gracemont mesuré | Golden Cove mesuré |
+    |---|---|---|---|
+    | `apart` (`alias.cl`) | 2,00 → 1,45 | 2,32 → 1,57 | 0,98 → 0,89 |
+    | `histogram_max` (`data.cl`) | 2,00 → 1,00 | 2,01 → 1,42 | 1,36 → 1,33 |
+    | `sum_with_call` (`control.cl`) | 3,96 → 2,97 | 4,10 → 3,11 | 2,32 → 2,31 |
+    | `count_sorted` (`branch.cl`) | 2,09 → 1,82 | 2,01 → 1,81 | 1,00 → 1,08 |
+    | `sum_inlined` (`control.cl`) | 2,29 → 2,57 | 2,30 → 2,30 | |
+
+    Le modèle se trompe sur `sum_inlined` : il annonce une perte qui ne se mesure pas
+    (#184). L'alignement des données n'a rien à proposer : les globales sont déjà
+    sur 32 octets dès 32 octets (une lecture ymm ne coupe jamais de ligne), et l'adresse
+    d'un paramètre appartient à l'appelant (`align 32` n'y change que `vmovaps`) ;
   - **des champs chauds et froids** : une fonction qui lit deux champs ou plus d'un
     `p: ptr<Sample>`, mais pas tous, reçoit une structure des seuls champs lus
     (`SampleHot`, du plus grand au plus petit). Les autres vont dans `SampleCold`. Son corps
@@ -4086,6 +4106,7 @@ src/cpu_lang/
 - [x] `advise` : dévirtualisation d'une variable locale de type `fn` (#28)
 - [x] `advise` : un comptage, une somme, un max écrits à la main deviennent la réduction
   du langage (#17)
+- [x] `@align_loops(32)` et `advise` : une boucle sur deux blocs de 32 octets, alignée (#33)
 - [x] `advise` : séparer les champs chauds et froids d'une structure (#31)
 - [x] `advise` : une copie `noalias` appelée après un test de chevauchement à l'exécution
   (*loop versioning*, #22)

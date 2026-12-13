@@ -281,6 +281,7 @@ class IrFunction:
     elems: dict[str, int] = field(default_factory=dict)  # pointer parameter -> element size (sim: byte loads)
     # profile: a pointer parameter's memory at the entry of the real run, in elements of elems[name]
     captured: dict[str, tuple[int, ...]] = field(default_factory=dict)
+    loop_align: int = 16  # @align_loops(N): each loop starts on an N-byte boundary
     snapshot: object = None  # profile: the machine in the middle of the real run (sim.interp.Snapshot)
     pointees: dict[str, str] = field(default_factory=dict)  # pointer parameter -> pointed type (bench: f32 buffers)
     target: str = "x86_64"  # the instruction set of its code

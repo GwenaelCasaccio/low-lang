@@ -106,6 +106,7 @@ def _emit(
     debug: int | None = None,
     entry: int = 0,
     loop_ends: bool = False,
+    loop_align: int = 1 << 4,
 ) -> None:
     """`debug`: number of the source file (`.file N`) for the `.loc` lines, None: none.
     `entry`: line of the prologue (the function's line: pushes, frame, entry copies).
@@ -120,7 +121,7 @@ def _emit(
     def walk(nodes: list[IrNode]) -> None:
         for n in nodes:
             if isinstance(n, IrLoop):
-                out.append(f"    .p2align {LOOP_ALIGN_LOG2}")
+                out.append(f"    .p2align {loop_align.bit_length() - 1}")
                 out.append(f"{n.label}:")
                 loops.append((n, [0]))
                 walk(n.body)
@@ -170,7 +171,7 @@ def functions_asm(fns: list[IrFunction], mark: Marker | None = None) -> str:
     out = ["    .intel_syntax noprefix", "    .text"]
     for fn in fns:
         out += ["    .p2align 6", f"{fn.name}:"]
-        _emit(fn.body, out, mark)
+        _emit(fn.body, out, mark, loop_align=fn.loop_align)
         out += jump_tables(fn)
     return "\n".join([*out, ""])
 
@@ -216,7 +217,7 @@ def generate(
             plans[f.name] = dwarf.plan(f)
             marks = plans[f.name].marks
             mark = lambda i, m=marks: m.get(id(i))  # noqa: E731
-        _emit(f.body, out, mark, debug=number, entry=f.line, loop_ends=loop_ends)
+        _emit(f.body, out, mark, debug=number, entry=f.line, loop_ends=loop_ends, loop_align=f.loop_align)
         out += stubs
         if debug is not None:
             out.append(f"{dwarf.end_label(f)}:")  # high_pc of the function for gdb
