@@ -3709,6 +3709,8 @@ src/cpu_lang/
   les appels) (#5)
 - [x] `advise`, infrastructure : def-use (`dataflow.py` : quelle écriture atteint quelle
   lecture, boucles, `break` / `continue`, `match` ; assembleur et sauts : conservateur) (#6)
+- [x] `advise`, infrastructure : alias (`alias.py` : non / peut / certain, par `noalias`, types
+  d'éléments distincts, `@data(b = a)`, globales et tableaux locaux distincts) (#7)
 - [x] Défauts en rafales : le coût ne dépend plus de la phase de la fenêtre mesurée ; prefetcher
   de page suivante sur Golden Cove
 - [x] Gracemont : la structure de 16 octets mesurée plus lente venait de `lea r, [i*2]` (sans
