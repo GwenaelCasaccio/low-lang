@@ -247,6 +247,19 @@ class Chained:
         return f"{self.inner}[{self.index}]" + (f".{self.field}" if self.field else "")
 
 
+@dataclass(frozen=True)
+class Range:
+    """`a[lo..hi]`, `a[lo..]`, `a[..hi]`, `a[..]`: a slice of a slice, a typed pointer or an array.
+    Rewritten into a (pointer, length) pair before anything else (slices.py)."""
+
+    base: str
+    lo: Expr | None
+    hi: Expr | None
+
+    def __str__(self) -> str:
+        return f"{self.base}[{self.lo if self.lo is not None else ''}..{self.hi if self.hi is not None else ''}]"
+
+
 type Expr = (
     Operand
     | BinOp
@@ -262,6 +275,7 @@ type Expr = (
     | Ref
     | Chained
     | Atomic
+    | Range
 )
 
 

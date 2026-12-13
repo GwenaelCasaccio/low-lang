@@ -739,9 +739,14 @@ class _ToSyntax(Transformer[Token, s.Module]):
 
     def ptr_kind(self, meta: Meta, ch: list[Any]) -> str:
         base, elem = ch
-        if str(base) != "ptr":
-            raise ParseError(f"'{base}<{elem}>': seul ptr<T> prend un type d'élément", meta.line, meta.column)
-        return f"ptr<{elem}>"
+        if str(base) not in ("ptr", "slice"):
+            msg = f"'{base}<{elem}>': seuls ptr<T> et slice<T> prennent un type d'élément"
+            raise ParseError(msg, meta.line, meta.column)
+        return f"{base}<{elem}>"
+
+    def range_index(self, meta: Meta, ch: list[Any]) -> s.Range:
+        head, lo, hi = ch
+        return s.Range(str(head)[:-1], lo, hi)
 
     def index(self, meta: Meta, ch: list[Any]) -> s.Expr:
         head, idx, field, *links = ch

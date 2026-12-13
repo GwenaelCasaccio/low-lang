@@ -67,7 +67,14 @@ def parameters(f: s.Function) -> dict[str, int]:
 
 def expand(module: s.Module) -> s.Module:
     """Expand every function, then add one function per schedule. Integer `const` are
-    constants in every function; a function that uses a global array gets a pointer to it."""
+    constants in every function; a function that uses a global array gets a pointer to it.
+    Slices first: their (pointer, length) parts are what the loops below see (slices.py)."""
+    from cpu_lang import slices  # noqa: PLC0415
+
+    try:
+        module = slices.rewrite(module)
+    except slices.SliceError as e:
+        raise ComptimeError(str(e), e.line) from None
     module = _literals(module)
     consts: Env = {}
     for g in module.globals:
@@ -325,7 +332,7 @@ def _expr(e: s.Expr, env: Env, line: int) -> s.Expr:
         return s.Chained(_expr(e.inner, env, line), _expr(e.index, env, line), e.field)
     if isinstance(e, (s.AddrOf, s.FloatLit)):
         return e
-    assert not isinstance(e, s.StrLit)  # replaced by _literals
+    assert not isinstance(e, (s.StrLit, s.Range))  # replaced by _literals, by slices.rewrite
     return _operand(e, env, line)
 
 

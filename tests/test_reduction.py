@@ -222,5 +222,5 @@ def test_index_with_comptime_and_store() -> None:
     texts = [codegen.instr_text(i) for i in compile_ok(src).functions[0].body if isinstance(i, IrInstr)]
     assert "vaddpd ymm1, ymm1, [rdi + rax*8 + 32]" in texts  # a[i + 4]: 4 doubles = 32 bytes
     assert "vmovupd [rdi + rax*8 + 96], ymm1" in texts  # a[i + 12]
-    with pytest.raises(parser.ParseError, match="seul ptr<T>"):
+    with pytest.raises(parser.ParseError, match="seuls ptr<T> et slice<T>"):
         parser.parse("fn f(a: u64<f32>) {\n    ret\n}")

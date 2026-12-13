@@ -1,0 +1,163 @@
+"""slice<T>: a (pointer, length) pair, two registers, rewritten before anything else (slices.py)."""
+
+from __future__ import annotations
+
+import shutil
+from pathlib import Path
+
+import pytest
+
+from cpu_lang import aarch64, codegen, parser, sema, testing
+from cpu_lang.ir import Level
+from cpu_lang.sim import analyze_loop
+from cpu_lang.target import AARCH64
+from cpu_lang.uarch import GOLDEN_COVE
+
+from .conftest import compile_ok
+
+needs_cc = pytest.mark.skipif(shutil.which("cc") is None, reason="cc absent")
+needs_qemu = pytest.mark.skipif(
+    shutil.which("qemu-aarch64") is None or shutil.which("aarch64-linux-gnu-gcc") is None, reason="qemu absent"
+)
+
+SRC = r"""
+global buf: [f32; 8]
+
+@data(a.len = 1024)
+fn total(a: slice<f32>) -> f32 {
+    var s: f32 = 0
+    var i: u64 = 0
+    while (i < a.len) {
+        s += a[i]
+        i += 1
+    }
+    return s
+}
+
+fn tail(a: slice<f32>, k: u64) -> slice<f32> {
+    return a[k..]
+}
+
+fn count(text: slice<u8>, c: u8) -> u64 {
+    var n: u64 = 0
+    var i: u64 = 0
+    while (i < text.len) {
+        if (text[i] == c) { n += 1 }
+        i += 1
+    }
+    return n
+}
+
+fn first(p: ptr<f32>, n: u64) -> f32 {
+    var t: slice<f32> = tail(slice(p, n), 1)
+    t = t[1..]
+    return t[0] + f32(t.len)
+}
+
+test "tranches" {
+    var k: u64 = 0
+    while (k < 8) {
+        buf[k] = f32(k)
+        k += 1
+    }
+    var all: slice<f32> = buf[..]
+    assert(total(all) == 28.0)
+    var t: slice<f32> = tail(all, 3)
+    assert(t.len == 5)
+    assert(total(t) == 25.0)
+    assert(total(buf[2..4]) == 5.0)
+    assert(first(all.ptr, all.len) == 8.0)
+    var hello: slice<u8> = "hello world"
+    assert(hello.len == 11)
+    assert(count(hello, 108) == 3)
+    assert(count(hello[..5], 108) == 2)
+    assert(count(hello[5..5], 108) == 0)
+}
+"""
+
+FUNCS = SRC.split("test ", maxsplit=1)[0]
+
+
+def _module(src: str) -> object:
+    return parser.parse(src)
+
+
+def _error(src: str) -> str:
+    with pytest.raises(parser.ParseError) as e:
+        parser.parse(src)
+    return str(e.value)
+
+
+@needs_cc
+def test_runs(tmp_path: Path) -> None:
+    path = tmp_path / "s.cl"
+    path.write_text(SRC)
+    outcomes, diags, _ = testing.run(path)
+    assert not [d for d in diags if d.level is Level.ERROR], diags
+    assert [o.ok for o in outcomes] == [True], outcomes
+
+
+@needs_qemu
+def test_runs_on_aarch64(tmp_path: Path) -> None:
+    path = tmp_path / "s.cl"
+    path.write_text(SRC)
+    outcomes, diags, _ = testing.run(path, target="aarch64")
+    assert not [d for d in diags if d.level is Level.ERROR], diags
+    assert [o.ok for o in outcomes] == [True], outcomes
+
+
+def _asm(f: object) -> str:
+    return "\n".join(codegen.instr_text(i) for i in f.code()[0])  # type: ignore[attr-defined]
+
+
+def test_a_slice_is_two_registers() -> None:
+    f = compile_ok(FUNCS).function("total")
+    assert f is not None
+    text = _asm(f)
+    assert "[rdi + rax*4]" in text and "cmp rax, rsi" in text  # a_ptr in rdi, a_len in rsi
+
+
+def test_a_slice_result_is_rax_rdx() -> None:
+    f = compile_ok(FUNCS).function("tail")
+    assert f is not None
+    written = {line.split()[1].rstrip(",") for line in _asm(f).splitlines() if line.startswith(("mov", "lea"))}
+    assert {"rax", "rdx"} <= written
+
+
+def test_aarch64_x0_x1() -> None:
+    program, diags = sema.analyze(parser.parse(FUNCS), target=AARCH64)
+    assert not [d for d in diags if d.level is Level.ERROR], diags
+    text = aarch64.generate(program)
+    body = text.split("total:")[1].split("ret")[0]
+    assert "mov x8, x0" in body and "cmp x7, x1" in body, body  # a_ptr in x0, a_len in x1
+
+
+def test_an_extern_takes_the_two_parts() -> None:
+    """write(fd, buf, count): a slice<u8> is C's (pointer, length), in rsi and rdx."""
+    src = 'extern fn write(fd: i32, s: slice<u8>) -> i64\nfn hi() {\n    write(1, "salut\\n")\n}\n'
+    f = compile_ok(src).function("hi")
+    assert f is not None
+    code = _asm(f).splitlines()
+    assert any(c.startswith("lea rsi") for c in code) and any(c.startswith("mov rdx, 6") for c in code), code
+
+
+def test_a_constant_length_needs_no_variable() -> None:
+    m = _module('fn f() -> u64 {\n    var s: slice<u8> = "abc"\n    return s.len\n}\n')
+    body = m.functions[0].body  # type: ignore[attr-defined]
+    assert [str(st) for st in body] == ["var s_ptr: ptr<u8> = &.Lstr0", "return 3"]
+
+
+def test_the_simulator_reads_the_length_from_data() -> None:
+    f = compile_ok(FUNCS).function("total")
+    assert f is not None
+    report = analyze_loop(f, f.loops()[0], GOLDEN_COVE)
+    assert report.sim.iterations > 0 and report.memory_error is None
+
+
+def test_errors() -> None:
+    assert "se lit seulement" in _error("fn f(a: slice<u8>) {\n    a.len = 3\n}\n")
+    assert "a.ptr, a.len ou a[i]" in _error("fn f(a: slice<u8>) -> u64 {\n    return a + 1\n}\n")
+    assert "la fin est nécessaire" in _error("fn f(p: ptr<u8>) {\n    var s: slice<u8> = p[1..]\n}\n")
+    assert "deux registres" in _error("fn f(a: slice<u8> in rdi) {\n}\n")
+    assert "réservé" in _error("fn f(a: slice<u8>) {\n    var a_len: u64 = 0\n}\n")
+    assert "pas une tranche" in _error("fn f(a: slice<u8>, p: ptr<u8>) {\n    a = p\n}\n")

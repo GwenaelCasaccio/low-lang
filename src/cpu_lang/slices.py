@@ -1,0 +1,354 @@
+"""Slices `slice<T>`, rewritten into (pointer, length) pairs before anything else.
+
+A slice is two values and nothing more: `a: slice<f32>` is the two parameters `a_ptr: ptr<f32>`
+and `a_len: u64`, in two consecutive registers (rdi:rsi, x0:x1): the platform's C ABI for a
+`struct { float *ptr; size_t len; }`, so an `extern fn` taking one is called as C expects.
+
+- `a.ptr`, `a.len`: the two variables (`a.len` read-only); `a[i]` is `a_ptr[i]`, unchecked.
+- `a[lo..hi]`, `a[lo..]`, `a[..hi]`, `a[..]`: `&a_ptr[lo]` and `hi - lo`; on a `ptr<T>` the end
+  is required, on an array `[T; N]` (local or global) it defaults to N.
+- `slice(p, n)`, a string literal (its length is a constant).
+- a slice result is the pair (`-> (ptr<T>, u64)`: rax:rdx); `var s: slice<T> = f(x)` receives it.
+- a local slice that is never reassigned and whose length is a constant keeps no length
+  variable: `s.len` is that constant everywhere (the loop knows its trip count).
+- `@data(a.len = 1024)`, `@data(a = uniform(0, 9))`, `@data(a.offset = 4)`: the pair's parts.
+
+No conversion is implicit: a slice where a pointer is expected (or the reverse) is an error.
+"""
+
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass, field, replace
+from typing import Any
+
+from cpu_lang import syntax as s
+
+U64 = "u64"
+_SLICE = re.compile(r"slice<(.+)>")
+_ARRAY = re.compile(r"\[(\w+);\s*(\w+)\]")
+
+
+class SliceError(Exception):
+    def __init__(self, message: str, line: int) -> None:
+        super().__init__(message)
+        self.line = line
+
+
+def elem(kind: str | None) -> str | None:
+    m = _SLICE.fullmatch(kind or "")
+    return m.group(1) if m else None
+
+
+def ptr_name(name: str) -> str:
+    return f"{name}_ptr"
+
+
+def len_name(name: str) -> str:
+    return f"{name}_len"
+
+
+def rewrite(module: s.Module) -> s.Module:
+    """Every slice of the module as its two parts. Raises SliceError (the first error found)."""
+    sigs = {f.name: f for f in [*module.functions, *module.externs]}
+    if not _uses_slices(module):
+        return module
+    for st in module.structs:
+        for name, kind in st.fields:
+            if elem(kind) is not None:
+                msg = f"struct {st.name}: champ '{name}: {kind}' : une tranche dans une struct, pas encore"
+                raise SliceError(msg, st.line)
+    arrays = {g.name: (g.kind, g.count if g.count is not None else g.size) for g in module.globals if g.count or g.size}
+    functions = [_Fn(f, sigs, arrays).function() for f in module.functions]
+    externs = [replace(f, params=_params(f), ret=_ret(f)) for f in module.externs]
+    tests = [replace(t, body=_Fn(_as_function(t), sigs, arrays).body()) for t in module.tests]
+    return replace(module, functions=functions, externs=externs, tests=tests)
+
+
+def _uses_slices(module: s.Module) -> bool:
+    for f in [*module.functions, *module.externs]:
+        if elem(f.ret) or any(elem(p.kind) for p in f.params):
+            return True
+    return any(isinstance(n, s.Range) or (isinstance(n, s.VarDecl) and elem(n.kind)) for n in _nodes(module))
+
+
+def _as_function(t: s.Test) -> s.Function:
+    return s.Function(f"test {t.name}", (), t.body, t.line)
+
+
+def _params(f: s.Function) -> tuple[s.Param, ...]:
+    out: list[s.Param] = []
+    for p in f.params:
+        e = elem(p.kind)
+        if e is None:
+            out.append(p)
+            continue
+        if p.pin is not None:
+            msg = f"{p.name}: {p.kind} in {p.pin} : une tranche occupe deux registres, l'ABI les choisit"
+            raise SliceError(msg, p.line)
+        out += [
+            replace(p, name=ptr_name(p.name), kind=f"ptr<{e}>"),
+            s.Param(len_name(p.name), U64, p.line),
+        ]
+    return tuple(out)
+
+
+def _ret(f: s.Function) -> str | None:
+    e = elem(f.ret)
+    return f"(ptr<{e}>, {U64})" if e is not None else f.ret
+
+
+def _data(f: s.Function, names: set[str]) -> tuple[Any, Any]:
+    def key(k: str) -> str:
+        base, _, part = k.partition(".")
+        if base not in names:
+            return k
+        if part == "len":
+            return len_name(base)
+        return ptr_name(base) + (f".{part}" if part else "")
+
+    data = tuple((key(k), v) for k, v in f.data)
+    contents = tuple((key(k), replace(d, symbol=key(d.symbol)) if d.symbol in names else d) for k, d in f.contents)
+    return data, contents
+
+
+@dataclass
+class _Fn:
+    f: s.Function
+    sigs: dict[str, s.Function]
+    arrays: dict[str, tuple[str, int | str | None]]
+    slices: dict[str, str] = field(default_factory=dict)  # name -> element type
+    kinds: dict[str, str] = field(default_factory=dict)  # every declared name -> its type
+    constant: dict[str, s.Expr] = field(default_factory=dict)  # local slice -> its constant length
+
+    def __post_init__(self) -> None:
+        for p in self.f.params:
+            self.kinds[p.name] = p.kind
+        for n in _nodes(self.f.body):
+            if isinstance(n, s.VarDecl):
+                self.kinds[n.name] = n.kind
+        self.slices = {name: e for name, kind in self.kinds.items() if (e := elem(kind)) is not None}
+        for name in self.slices:
+            for part in (ptr_name(name), len_name(name)):
+                if part in self.kinds:
+                    raise SliceError(f"'{part}' : ce nom est réservé à la tranche {name}", self.f.line)
+        reassigned = {
+            n.target.ident for n in _nodes(self.f.body) if isinstance(n, s.Assign) and isinstance(n.target, s.Name)
+        }
+        for n in _nodes(self.f.body):
+            local = isinstance(n, s.VarDecl) and n.name in self.slices and n.name not in reassigned
+            if local and n.init is not None and not self.returns_slice(n.init):
+                _, length = self.value(n.init, n.line)
+                if isinstance(length, s.Imm):
+                    self.constant[n.name] = length
+
+    def error(self, line: int, msg: str) -> SliceError:
+        return SliceError(f"{self.f.name}: {msg}", line)
+
+    def function(self) -> s.Function:
+        names = {p.name for p in self.f.params if elem(p.kind)}
+        data, contents = _data(self.f, names)
+        return replace(self.f, params=_params(self.f), ret=_ret(self.f), body=self.body(), data=data, contents=contents)
+
+    def body(self) -> tuple[s.Stmt, ...]:
+        if not self.slices and not any(isinstance(n, (s.Range, s.FnCall)) for n in _nodes(self.f.body)):
+            return self.f.body
+        return self.block(self.f.body)
+
+    # statements
+
+    def block(self, stmts: tuple[s.Stmt, ...]) -> tuple[s.Stmt, ...]:
+        out: list[s.Stmt] = []
+        for st in stmts:
+            out += self.statement(st)
+        return tuple(out)
+
+    def statement(self, st: s.Stmt) -> list[s.Stmt]:
+        line = getattr(st, "line", self.f.line)
+        match st:
+            case s.VarDecl(name, kind, _, init=init) if (e := elem(kind)) is not None:
+                if st.pin is not None:
+                    raise self.error(line, f"var {name}: {kind} in {st.pin} : une tranche occupe deux registres")
+                ptr = s.VarDecl(ptr_name(name), f"ptr<{e}>", line)
+                length = s.VarDecl(len_name(name), U64, line)
+                if name in self.constant:
+                    p, _ = self.value(init, line)
+                    return [replace(ptr, init=self.expr(p, line))]
+                if init is None:
+                    return [ptr, length]
+                if self.returns_slice(init):
+                    return [ptr, length, self.receive(name, init, line)]
+                p, n = self.value(init, line)
+                return [replace(ptr, init=self.expr(p, line)), replace(length, init=self.expr(n, line))]
+            case s.Assign(s.Name(name), op, value, _) if name in self.slices:
+                if op != "":
+                    raise self.error(line, f"{name} {op}= ... : une tranche se remplace entière (a = a[1..])")
+                if self.returns_slice(value):
+                    return [self.receive(name, value, line)]
+                p, n = self.value(value, line)
+                return [  # the pointer first: the length never reads it
+                    s.Assign(s.Name(ptr_name(name)), "", self.expr(p, line), line),
+                    s.Assign(s.Name(len_name(name)), "", self.expr(n, line), line),
+                ]
+            case s.Assign(s.Name(target), _, _, _) if self.part(target) is not None:
+                if target.endswith(".len"):
+                    raise self.error(line, f"{target} : la longueur d'une tranche se lit seulement (a = a[..n])")
+            case s.Return(value, _) if elem(self.f.ret) is not None:
+                if value is None:
+                    raise self.error(line, f"return : {self.f.name} renvoie une tranche {self.f.ret}")
+                if self.returns_slice(value):
+                    return [s.Return(self.expr(value, line), line)]
+                p, n = self.value(value, line)
+                return [s.Return(s.Values((self.expr(p, line), self.expr(n, line))), line)]
+        return [self.nested(st, line)]
+
+    def nested(self, st: Any, line: int) -> Any:
+        """st with its inner blocks rewritten, then its expressions."""
+        from dataclasses import fields, is_dataclass  # noqa: PLC0415
+
+        changed: dict[str, Any] = {}
+        for fld in fields(st):
+            old = getattr(st, fld.name)
+            if _is_block(old):
+                changed[fld.name] = self.block(old)
+            elif isinstance(old, tuple) and old and all(isinstance(a, s.Arm) for a in old):
+                changed[fld.name] = tuple(replace(a, body=self.block(a.body)) for a in old)
+            elif fld.name not in ("line", "expects") and (is_dataclass(old) or isinstance(old, tuple)):
+                changed[fld.name] = self.expr(old, getattr(st, "line", line))
+        return replace(st, **changed) if changed else st
+
+    def receive(self, name: str, call: s.Expr, line: int) -> s.Assign:
+        return s.Assign(s.Values((s.Name(ptr_name(name)), s.Name(len_name(name)))), "", self.expr(call, line), line)
+
+    def returns_slice(self, e: Any) -> bool:
+        if not isinstance(e, s.FnCall) or e.fn == "slice":
+            return False
+        callee = self.sigs.get(e.fn)
+        return callee is not None and elem(callee.ret) is not None
+
+    def part(self, name: str) -> tuple[str, str] | None:
+        base, _, part = name.partition(".")
+        return (base, part) if base in self.slices and part in ("ptr", "len") else None
+
+    # slice values: (pointer expression, length expression)
+
+    def value(self, e: Any, line: int) -> tuple[s.Expr, s.Expr]:
+        match e:
+            case s.Name(name) if name in self.slices:
+                return s.Name(ptr_name(name)), self.constant.get(name, s.Name(len_name(name)))
+            case s.Range(base, lo, hi):
+                return self.range(base, lo, hi, line)
+            case s.FnCall("slice", args):
+                if len(args) != 2:
+                    raise self.error(line, f"{e} : slice(pointeur, longueur)")
+                return args[0], args[1]
+            case s.StrLit(text):
+                return e, s.Imm(len(text.encode()))
+        raise self.error(line, f"'{e}' n'est pas une tranche (a[lo..hi], slice(p, n), une variable slice<T>)")
+
+    def range(self, base: str, lo: Any, hi: Any, line: int) -> tuple[s.Expr, s.Expr]:
+        if base in self.slices:
+            ptr: str = ptr_name(base)
+            end: s.Expr | None = self.constant.get(base, s.Name(len_name(base)))
+        elif self.kinds.get(base, "").startswith("ptr<"):
+            ptr, end = base, None
+        elif (m := _ARRAY.fullmatch(self.kinds.get(base, ""))) is not None:
+            ptr, end = base, _number(m.group(2))
+        elif base in self.arrays:
+            count = self.arrays[base][1]
+            ptr, end = base, (_number(str(count)) if count is not None else None)
+        else:
+            what = f"de type {self.kinds[base]}" if base in self.kinds else "inconnu"
+            raise self.error(line, f"{base}[..] : '{base}' {what}, ni tranche, ni ptr<T>, ni tableau")
+        if hi is None:
+            if end is None:
+                start = lo if lo is not None else ""
+                raise self.error(line, f"{base}[{start}..] : la fin est nécessaire sur un pointeur")
+            hi = end
+        if lo is None or lo == s.Imm(0):
+            if ptr == base and not self.kinds.get(base, "").startswith("ptr<"):  # an array: its first element
+                return s.Ref(s.Index(base, s.Imm(0))), hi
+            return s.Name(ptr), hi
+        length = s.Imm(hi.value - lo.value) if isinstance(hi, s.Imm) and isinstance(lo, s.Imm) else s.BinOp("-", hi, lo)
+        return s.Ref(s.Index(ptr, lo)), length
+
+    # expressions
+
+    def expr(self, e: Any, line: int) -> Any:
+        if isinstance(e, tuple):
+            return tuple(self.expr(x, line) for x in e)
+        match e:
+            case s.FnCall(fn, args) if (callee := self.sigs.get(fn)) is not None and _takes_slices(callee):
+                out: list[s.Expr] = []
+                for j, a in enumerate(args):
+                    if j < len(callee.params) and elem(callee.params[j].kind) is not None:
+                        if self.returns_slice(a):
+                            raise self.error(line, f"{a} : range d'abord la tranche dans une variable")
+                        p, n = self.value(a, line)
+                        out += [self.expr(p, line), self.expr(n, line)]
+                    else:
+                        out.append(self.expr(a, line))
+                return replace(e, args=tuple(out))
+            case s.FnCall("slice", _) if "slice" not in self.sigs:
+                raise self.error(line, f"{e} : une tranche, seulement dans var, =, return ou un argument slice<T>")
+            case s.Range():
+                raise self.error(line, f"{e} : une tranche, seulement dans var, =, return ou un argument slice<T>")
+            case s.Name(name) if name in self.slices:
+                raise self.error(line, f"'{name}' est une tranche : {name}.ptr, {name}.len ou {name}[i]")
+            case s.Name(name) if (part := self.part(name)) is not None:
+                base, which = part
+                if which == "len":
+                    return self.constant.get(base, s.Name(len_name(base)))
+                return s.Name(ptr_name(base))
+            case s.Index(base, index, _):
+                b = self.part(base)
+                if base in self.slices or (b is not None and b[1] == "ptr"):
+                    return replace(e, base=ptr_name(base.partition(".")[0]), index=self.expr(index, line))
+            case s.MemTerm(name=name) if name is not None and (part := self.part(name)) is not None:
+                base, which = part
+                if which == "len":
+                    raise self.error(line, f"[{name}] : {name} n'est pas une adresse")
+                return replace(e, name=ptr_name(base))
+        from dataclasses import fields, is_dataclass  # noqa: PLC0415
+
+        if is_dataclass(e) and not isinstance(e, type):
+            changed = {}
+            for fld in fields(e):
+                old = getattr(e, fld.name)
+                if is_dataclass(old) or isinstance(old, tuple):
+                    new = self.expr(old, line)
+                    if new is not old and new != old:
+                        changed[fld.name] = new
+            return replace(e, **changed) if changed else e
+        return e
+
+
+def _takes_slices(f: s.Function) -> bool:
+    return any(elem(p.kind) for p in f.params)
+
+
+def _number(text: str) -> s.Expr:
+    return s.Imm(int(text)) if text.isdigit() else s.Name(text)
+
+
+def _is_block(x: Any) -> bool:
+    return isinstance(x, tuple) and bool(x) and isinstance(x[0], _STMTS)
+
+
+def _nodes(node: Any) -> list[Any]:
+    out: list[Any] = []
+    stack = [node]
+    while stack:
+        n = stack.pop()
+        out.append(n)
+        if isinstance(n, (tuple, list)):
+            stack.extend(n)
+        elif hasattr(n, "__dataclass_fields__") and not isinstance(n, type):
+            stack.extend(getattr(n, k) for k in n.__dataclass_fields__)
+    return out
+
+
+_STMTS = (
+    s.VarDecl, s.Instr, s.Assign, s.Label, s.Loop, s.If, s.ComptimeFor, s.ComptimeLet, s.Reduction,
+    s.ForEach, s.CallStmt, s.Return, s.While, s.For, s.Break, s.Continue, s.Assert, s.Match, s.Goto,
+)  # fmt: skip

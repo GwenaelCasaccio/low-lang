@@ -81,6 +81,7 @@ NOALIAS: "noalias"  // dst: ptr<f32> noalias: no other parameter reaches its mem
 kind: NAME                            // a type or a register
     | "fn" "(" [kind ("," kind)*] ")" ["->" kind] -> fn_kind  // fn(u64, u64) -> u64: a function's address
     | NAME "<" kind ">"  -> ptr_kind  // ptr<f32>: pointer to f32 elements; ptr<ptr<u8>>: to pointers
+                                      // slice<f32>: a (ptr, len) pair, two registers (slices.py)
     | "[" kind ";" (INT | NAME) "]" -> array_kind  // [f32; 64]: an array (on the stack, or a global)
 
 section: "{" _NL stmt* "}"  // the body of a lock: a block whose closing line is kept (the release)
@@ -178,6 +179,7 @@ MULOP: "*" | "/" | "%"
      | STRING                       -> str_lit      // "texte": an array in .rodata, its address
      | mem
      | index
+     | INDEX_OPEN [expr] ".." [expr] "]" -> range_index  // a[lo..hi], a[lo..], a[..hi], a[..]: a slice
      | NAME "(" [expr ("," expr)*] ")" -> call    // hsum(v), max(a, b), f(a, n): a function of the program
      | CALL_MODE NAME "(" [expr ("," expr)*] ")" -> mode_call  // inline f(a): this call copied (inline.py)
      | PTR_CAST expr ")"            -> ptr_cast   // ptr<f32>(p): the same address, other elements
@@ -266,6 +268,7 @@ mem: [SIZE ["ptr"]] "[" mem_term (ADDOP mem_term)* "]"
 SIZE.2: /(byte|word|dword|qword|xmmword|ymmword|zmmword)(?![A-Za-z0-9_])/  // whole words: `bytes` is a name
 CMPOP: "<=" | ">=" | "==" | "!=" | "<" | ">"
 ADDOP: "+" | "-"
+DOTDOT.3: ".."  // a[..hi], 0..n: never the start of a name (.L1)
 NAME: /[A-Za-z_.][A-Za-z0-9_]*(\.[A-Za-z0-9_]+)*(#[A-Za-z0-9_]+)*/  // acc#k, acc#r#q, acc#r#0: comptime names
 // 'a', '\n', '\x1b': a character is its byte (ASCII), an integer like any other
 INT: /0x[0-9a-fA-F]+|[0-9]+|'([ -&(-\[\]-~]|\\[nrt0\\'"]|\\x[0-9a-fA-F]{2})'/

@@ -2039,6 +2039,43 @@ Un pointeur est un élément comme un autre, de 8 octets : `ptr<ptr<T>>` à tout
 tableaux de pointeurs, conversions et `size_of(ptr<ptr<u8>>)`. `main(argc, argv)` reçoit les
 arguments de la ligne de commande (testé : un exécutable construit puis lancé).
 
+### Tranches : `slice<T>`
+
+```
+@data(a.len = 1024)
+fn total(a: slice<f32>) -> f32 {      // a → rdi:rsi (a_ptr, a_len) ; x0:x1 sur aarch64
+    var s: f32 = 0
+    var i: u64 = 0
+    while (i < a.len) {               // cmp i, a_len
+        s += a[i]                     // [a_ptr + i*4], sans vérification
+        i += 1
+    }
+    return s
+}
+
+fn tail(a: slice<f32>, k: u64) -> slice<f32> {
+    return a[k..]                     // rax = &a_ptr[k], rdx = a_len - k
+}
+
+extern fn write(fd: i32, s: slice<u8>) -> i64   // write(fd, buf, count) : l'ABI C de la paire
+var hello: slice<u8> = "salut"        // longueur constante : hello.len vaut 5 partout
+```
+
+Une tranche est une paire (pointeur, longueur), et rien d'autre : deux variables `a_ptr` et
+`a_len`, visibles dans l'allocation du rapport. Elle passe dans deux registres consécutifs et
+revient dans `rax:rdx` : c'est l'ABI C de la plateforme pour `struct { T *ptr; size_t len; }`,
+donc un `extern fn` la reçoit comme C l'attend.
+
+- `a.len` se lit seulement ; `a.ptr` est le pointeur ; `a[i]` n'est pas vérifié.
+- `a[lo..hi]`, `a[lo..]`, `a[..hi]`, `a[..]` : sur une tranche, un `ptr<T>` (la fin est alors
+  obligatoire) ou un tableau `[T; N]` (la fin vaut N) ; `slice(p, n)` ; une chaîne littérale.
+- une tranche locale jamais réaffectée, de longueur constante, n'a pas de variable de longueur.
+- `@data(a.len = …)`, `@data(a = uniform(0, 9))` décrivent ses deux parties.
+- aucune conversion implicite entre tranche et pointeur ; pas encore de tranche dans une struct.
+
+Les vérifications de bornes (`@bounds(check)`), la page protégée du harnais et les itérateurs
+(`for x in a`, `zip`) suivent : epic #66.
+
 ### Pointeurs de fonction : `fn(u64, u64) -> u64`, `&f`
 
 ```
@@ -3628,6 +3665,10 @@ src/cpu_lang/
 - [x] La comparaison avec `luajit -joff` : `fib` 0,72×, `loop` 1,17×, `sieve` 1,00× (P-core) au départ ; 0,44×, 0,78×, 0,80× ensuite
 - [x] Extraire un champ de bits sans copie (`movzx`, `movzx r32, ah`, `rorx` ; `ubfx` sur
   aarch64) : `loop` passe de 1,17× à 0,98× contre `luajit -joff`
+- [x] Tranches `slice<T>` : paire (pointeur, longueur) en deux registres, `a[lo..hi]`, chaînes,
+  résultat en `rax:rdx`, `extern fn` à l'ABI C (#67)
+- [ ] Tranches, suite : `@data` et page protégée (#68), `@bounds(check)` (#69), retrait des
+  vérifications (#70), `std.str` (#71), itérateurs (#72–#75)
 
 ## Licence
 
