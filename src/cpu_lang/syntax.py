@@ -740,6 +740,7 @@ class Function:
     hot: tuple[str, ...] = ()  # @hot(pc, op): never evicted, callee-saved registers first (checked)
     only: tuple[str, ...] = ()  # `fn f() for x86_64`: a variant, for these targets or cores (variants.py)
     inline: bool = False  # @inline: its calls are replaced by a copy of its body (inline.py)
+    sites: tuple[tuple[int, str, str], ...] = ()  # bounds(check): (line, a[i], rule or why kept), slices.py
 
 
 @dataclass(frozen=True)

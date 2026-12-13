@@ -2105,11 +2105,30 @@ prédiction, et `@expect(checks_per_iter == 0)` compte ceux qui restent dans une
 `cpu-lang test`, le piège devient un appel au harnais qui dit où, et avec quoi :
 `ligne 39 : indice 4 hors de la tranche (longueur 4), bounds(check)`.
 
-Refusés pour l'instant, avec un message : un `a[i]` dans la condition d'une boucle ou dans une
-condition composée (`&&`, `||` : le vérifier avant l'évaluerait même quand le côté gauche
-l'évite) ; dans une boucle générée (`sum`, `for i in lo..hi`), seul `a[i]` avec `i < a.len`
-est accepté, sans vérification dedans. Le retrait des vérifications prouvées inutiles vient
-ensuite (#70), puis les itérateurs (`for x in a`, `zip`) : epic #66.
+**Vérifications retirées quand elles sont prouvées**, par trois règles fixes, et le rapport
+de chaque boucle dit pour chaque accès ce qui a été fait :
+
+| règle | forme | ce qui reste |
+|---|---|---|
+| R1 | `while (i < a.len)` (ou `sum(i in 0..a.len)`), `a[i]` lu avant toute écriture de `i` dans le tour | rien |
+| R2 | `while (i < n)`, `a[i + k]` (k ≥ 0 constant, `n` inchangé dans la boucle) | un test avant la boucle : `n + k <= a.len` si elle tourne |
+| R3 | indice constant, longueur constante | rien, ou une erreur de compilation |
+
+```
+│   bornes   a[i] (l. 21) : R2 : un test avant la boucle (n <= a.len)
+│            a[i + 1] (l. 21) : R2 : un test avant la boucle (n + 1 <= a.len)
+│   bornes   a[i * 2] (l. 34) : gardée : indice non affine en i
+```
+
+Sinon la vérification reste dans le tour, avec sa raison : indice non affine, après
+l'écriture de `i`, borne modifiée dans la boucle, `do-while` (le premier tour n'est pas
+testé), hors d'une boucle sur la tranche. Le test de R2 échoue avant la boucle même si un
+`break` l'aurait arrêtée à temps : c'est le prix d'aucune vérification par tour.
+
+Refusés, avec un message : un `a[i]` dans la condition d'une boucle ou dans une condition
+composée (`&&`, `||` : le vérifier avant l'évaluerait même quand le côté gauche l'évite) ;
+dans une boucle générée (`sum`, `for i in lo..hi`), un indice autre que `i + k`. Les
+itérateurs (`for x in a`, `zip`) suivent : epic #66.
 
 ### Pointeurs de fonction : `fn(u64, u64) -> u64`, `&f`
 
@@ -3706,8 +3725,9 @@ src/cpu_lang/
   `a.len` éléments dans la simulation (#68)
 - [x] `@bounds(check)`, `bounds(check|off) { }` : `cmp` + `jae` vers `ud2` / `brk`, le site,
   l'indice et la longueur sous `cpu-lang test`, `checks_per_iter` (#69)
-- [ ] Tranches, suite : retrait des
-  vérifications (#70), `std.str` (#71), itérateurs (#72–#75)
+- [x] Retrait des vérifications prouvées (R1, R2 hissée avant la boucle, R3), rapport par
+  accès (#70)
+- [ ] Tranches, suite : `std.str` (#71), itérateurs (#72–#75)
 
 ## Licence
 

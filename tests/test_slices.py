@@ -238,10 +238,10 @@ fn total(a: slice<u32>) -> u64 {
     var s: u64 = 0
     var i: u64 = 0
     @expect(checks_per_iter == 1)
-    while (i < a.len) {
+    do {
         s += a[i]
         i += 1
-    }
+    } while (i < a.len)
     return s
 }
 
@@ -338,6 +338,134 @@ def test_bounds_errors() -> None:
     assert "condition d'une boucle" in _error(loop)
     both = head + "    if (i < n && a[i] == 0) { i = 1 }\n    return i\n}\n"
     assert "condition composée" in _error(both)
-    generated = head + "    i = sum(j in 0..n) a[j]\n    return i\n}\n"
+    generated = head + "    i = sum(j in 0..n) a[j * 2]\n    return i\n}\n"
     assert "boucle générée" in _error(generated)
     assert "check (chaque a[i]" in _error("@bounds(on)\nfn f() {\n}\n")
+
+
+RULES = r"""
+@bounds(check)
+@data(a.len = 1024, n = 1000)
+fn r1(a: slice<u32>, n: u64) -> u64 {
+    var s: u64 = 0
+    var i: u64 = 0
+    @expect(checks_per_iter == 0)
+    while (i < a.len) {
+        s += a[i]
+        i += 1
+    }
+    return s
+}
+
+@bounds(check)
+@data(a.len = 1024, n = 1000)
+fn r2(a: slice<u32>, n: u64) -> u64 {
+    var s: u64 = 0
+    var i: u64 = 0
+    @expect(checks_per_iter == 0)
+    while (i < n) {
+        s += a[i] + a[i + 1]
+        i += 1
+    }
+    return s
+}
+
+@bounds(check)
+@data(a.len = 1024, n = 1000)
+fn kept(a: slice<u32>, n: u64) -> u64 {
+    var s: u64 = 0
+    var i: u64 = 0
+    @expect(checks_per_iter == 1)
+    while (i < n) {
+        s += a[i * 2]
+        i += 1
+    }
+    return s
+}
+
+@bounds(check)
+@data(a.len = 1024)
+fn written(a: slice<u32>) -> u64 {
+    var s: u64 = 0
+    var i: u64 = 0
+    @expect(checks_per_iter == 1)
+    while (i < a.len) {
+        i += 1
+        s += a[i]
+    }
+    return s
+}
+
+@bounds(check)
+fn shifted(a: slice<u32>, n: u64) -> u64 {
+    var s: u64 = 0
+    s = sum(i in 0..n) a[i + 2]
+    return s
+}
+
+@bounds(check)
+fn r3() -> u8 {
+    var t: slice<u8> = "abc"
+    return t[2]
+}
+
+test "r2" {
+    var buf: [u32; 4]
+    var k: u64 = 0
+    while (k < 4) {
+        buf[k] = 1
+        k += 1
+    }
+    assert(r2(buf[..], 3) == 6)
+    assert(r2(buf[..], 0) == 0)
+    assert(shifted(buf[..], 2) == 2)
+    assert(r2(buf[..], 4) == 0)
+}
+"""
+
+
+def _sites(name: str) -> list[str]:
+    f = compile_ok(RULES).function(name)
+    assert f is not None
+    return [what.split(" :")[0] for _, _, what in f.sites]
+
+
+def test_the_rules_per_site() -> None:
+    assert _sites("r1") == ["R1"]
+    assert _sites("r2") == ["R2", "R2"]
+    assert _sites("kept") == ["gardée"]
+    assert _sites("written") == ["gardée"]
+    assert _sites("shifted") == ["R2"]
+    assert _sites("r3") == ["R3"]
+    f = compile_ok(RULES).function("written")
+    assert f is not None and f.sites[0][2] == "gardée : après l'écriture de i dans le tour"
+
+
+def test_no_check_per_iteration_with_r1_r2() -> None:
+    program = compile_ok(RULES)
+    for name in ("r1", "r2", "kept", "written"):
+        f = program.function(name)
+        assert f is not None
+        report = analyze_loop(f, f.loops()[0], GOLDEN_COVE)
+        assert not report.failed, name  # @expect(checks_per_iter == ...)
+        assert report.checks and report.checks[0].startswith("a[i"), report.checks
+    r2 = _asm(program.function("r2"))
+    assert r2.count("ud2") == 1 and "cmp r8, rsi" in r2  # n + 1 <= a_len, once, before the loop
+    assert "ud2" not in _asm(program.function("r3"))
+
+
+@needs_cc
+def test_the_hoisted_test_traps(tmp_path: Path) -> None:
+    path = tmp_path / "r.cl"
+    path.write_text(RULES)
+    outcomes, diags, _ = testing.run(path)
+    assert not [d for d in diags if d.level is Level.ERROR], diags
+    by_name = {o.name: o for o in outcomes}
+    assert by_name["r2"].detail == "ligne 20 : indice 4 hors de la tranche (longueur 4), bounds(check)"
+    assert by_name["@data r1"].ok and by_name["@data r2"].ok
+    assert "indice 1024" in by_name["@data kept"].detail  # a[i * 2] with n = 1000: really past the end
+
+
+def test_r3_out_of_bounds_at_compile_time() -> None:
+    src = '@bounds(check)\nfn f() -> u8 {\n    var t: slice<u8> = "abc"\n    return t[3]\n}\n'
+    assert "t.len vaut 3" in _error(src)

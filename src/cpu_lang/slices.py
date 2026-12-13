@@ -130,6 +130,9 @@ class _Fn:
     kinds: dict[str, str] = field(default_factory=dict)  # every declared name -> its type
     constant: dict[str, s.Expr] = field(default_factory=dict)  # local slice -> its constant length
     modes: list[str] = field(default_factory=lambda: ["off"])  # bounds(...): the innermost last
+    proven: dict[int, str] = field(default_factory=dict)  # id(a[i]) -> the rule that removes its check
+    kept: dict[int, str] = field(default_factory=dict)  # id(a[i]) -> why its check stays
+    sites: list[tuple[int, str, str]] = field(default_factory=list)  # (line, access, what was done)
 
     def __post_init__(self) -> None:
         for p in self.f.params:
@@ -158,7 +161,11 @@ class _Fn:
     def function(self) -> s.Function:
         names = {p.name for p in self.f.params if elem(p.kind)}
         data, contents = _data(self.f, names)
-        return replace(self.f, params=_params(self.f), ret=_ret(self.f), body=self.body(), data=data, contents=contents)
+        body = self.body()
+        return replace(
+            self.f, params=_params(self.f), ret=_ret(self.f), body=body, data=data, contents=contents,
+            sites=tuple(self.sites),
+        )  # fmt: skip
 
     def body(self) -> tuple[s.Stmt, ...]:
         kinds = (s.Range, s.FnCall, s.BoundsMode)
@@ -242,18 +249,22 @@ class _Fn:
 
     def checks(self, st: s.Stmt, line: int) -> list[s.Stmt]:
         """`@cold if (i >= a.len) { trap }` for each a[i] the statement itself evaluates (not its
-        inner blocks: their own statements get theirs), inner indices first."""
+        inner blocks: their own statements get theirs), inner indices first; none for an access
+        proven in bounds (R1, R2, R3). A loop also gets the tests R2 hoists before it."""
         match st:
             case s.Loop(cond=c) | s.While(cond=c) if _accesses(c, self.slices):
                 raise self.error(line, "bounds(check) : a[i] dans la condition d'une boucle, range-le d'abord")
             case s.If(cond=c) if not isinstance(c, s.Cond) and _accesses(c, self.slices):
                 raise self.error(line, "bounds(check) : a[i] dans une condition composée (&&, ||), range-le d'abord")
-            case s.Reduction(var=var, hi=hi, body=body):
-                self.proven(var, hi, _accesses(body, self.slices), line)
-                return []
-            case s.ForEach(var=var, hi=hi, body=body):
-                self.proven(var, hi, _accesses(body, self.slices), line)
-                return []
+            case s.Reduction(var=var, lo=lo, hi=hi, body=body) | s.ForEach(var=var, lo=lo, hi=hi, body=body):
+                return self.generated(var, lo, hi, _accesses(body, self.slices), line)
+            case s.While(cond=c, body=body):
+                return self.loop(c, body, None, line)
+            case s.For(init=init, cond=c, body=body):
+                return self.loop(c, body, init, line)
+            case s.Loop(body=body):  # do-while: the first iteration runs before any test
+                for e in _accesses(body, self.slices):
+                    self.kept.setdefault(id(e), "do-while : le premier tour n'est pas testé")
         own = [getattr(st, f) for f in getattr(st, "__dataclass_fields__", {}) if f not in ("line", "expects")]
         found = _accesses([x for x in own if not _is_block(x)], self.slices)
         out: list[s.Stmt] = []
@@ -262,29 +273,112 @@ class _Fn:
             if str(e) in seen:
                 continue
             seen.add(str(e))
-            length = self.constant.get(e.base, s.Name(len_name(e.base)))
+            if (rule := self.proven.get(id(e))) is not None:
+                self.site(line, e, rule)
+                continue
+            length = self.constant.get(e.base)
+            if isinstance(e.index, s.Imm) and isinstance(length, s.Imm):  # R3: decided now
+                if e.index.value >= length.value:
+                    raise self.error(line, f"{e} hors de la tranche : {e.base}.len vaut {length.value}")
+                self.site(line, e, f"R3 : {e.index.value} < {length.value}, vérifié à la compilation")
+                continue
+            self.site(line, e, f"gardée : {self.kept.get(id(e), 'hors d’une boucle sur la tranche')}")
             index = self.expr(e.index, line)
-            if "cl_bounds" in self.sigs:  # cpu-lang test: the harness says where, and with what
-                trap: s.Stmt = s.CallStmt(s.FnCall("cl_bounds", (s.Imm(line), index, length)), line)
-            else:
-                trap = s.Instr("ud2", (), line)
-            cond = s.Cond(index, ">=", length, line)
-            out.append(s.If(cond, (trap,), (), s.BranchProfile(taken=0.0, bounds=True), line, cold=True))
+            out.append(self.check(s.Cond(index, ">=", self.length(e.base), line), index, e.base, line))
         return out
 
-    def proven(self, var: str, hi: Any, found: list[s.Index], line: int) -> None:
-        """A generated loop (sum, for i in lo..hi) gets no check inside: each access must be
-        a[var] with hi = a.len (or the constant length of a), else it is refused."""
+    def length(self, base: str) -> s.Expr:
+        return self.constant.get(base, s.Name(len_name(base)))
+
+    def check(self, cond: s.CondExpr, index: s.Expr, base: str, line: int) -> s.If:
+        if "cl_bounds" in self.sigs:  # cpu-lang test: the harness says where, and with what
+            trap: s.Stmt = s.CallStmt(s.FnCall("cl_bounds", (s.Imm(line), index, self.length(base))), line)
+        else:
+            trap = s.Instr("ud2", (), line)
+        return s.If(cond, (trap,), (), s.BranchProfile(taken=0.0, bounds=True), line, cold=True)
+
+    def site(self, line: int, e: s.Index, what: str) -> None:
+        self.sites.append((line, str(e), what))
+
+    def is_len(self, hi: Any, base: str) -> bool:
+        if isinstance(hi, s.Name) and hi.ident in (f"{base}.len", len_name(base)):
+            return True
+        return base in self.constant and hi == self.constant[base]
+
+    def hoist(self, ks: dict[str, int], start: Any, hi: Any, line: int) -> list[s.Stmt]:
+        """R2: tests before the loop, `if (start < hi) { if (hi + k > a.len) trap }` with the
+        largest k of each slice: the loop runs and its last index would be past the end. The
+        trap reports that last index."""
+        if not ks:
+            return []
+        checks: list[s.Stmt] = []
+        for base, k in ks.items():
+            top = hi if k == 0 else s.BinOp("+", hi, s.Imm(k))
+            last = s.BinOp("-", top, s.Imm(1))
+            past = s.Cond(self.expr(top, line), ">", self.length(base), line)
+            checks.append(self.check(past, self.expr(last, line), base, line))
+        runs = s.Cond(self.expr(start, line), "<", self.expr(hi, line), line)
+        return [s.If(runs, tuple(checks), (), None, line)]
+
+    def loop(self, cond: Any, body: tuple[s.Stmt, ...], init: Any, line: int) -> list[s.Stmt]:
+        """R1, R2 for the accesses of a `while (i < hi)` / `for (i = lo; i < hi; ...)` body."""
+        accesses = _accesses(body, self.slices)
+        if not accesses:
+            return []
+        why = None
+        start: Any = None
+        if not (isinstance(cond, s.Cond) and cond.op == "<" and not cond.signed and isinstance(cond.lhs, s.Name)):
+            why = "condition de boucle autre que i < n"
+        else:
+            var, hi = cond.lhs.ident, cond.rhs
+            start = cond.lhs
+            if init is not None:
+                start = init.value if isinstance(init, s.Assign) and init.target == cond.lhs and not init.op else None
+            names = {n.ident.partition(".")[0] for n in _nodes(hi) if isinstance(n, s.Name)}
+            if any(_writes(body, n) for n in names):
+                why = f"{hi} change dans la boucle"
+            before = _before_write(body, var)
+            if before is None:
+                why = f"{var} écrit dans une boucle intérieure, ou son adresse prise"
+        if why is not None:
+            for e in accesses:
+                self.kept.setdefault(id(e), why)
+            return []
+        assert before is not None
+        ks: dict[str, int] = {}
+        for e in accesses:
+            if id(e) not in before:
+                self.kept.setdefault(id(e), f"après l'écriture de {var} dans le tour")
+                continue
+            k = _offset(e.index, var)
+            if k is None:
+                self.kept.setdefault(id(e), f"indice non affine en {var} ({e.index})")
+            elif k == 0 and self.is_len(hi, e.base):
+                self.proven[id(e)] = f"R1 : {var} < {e.base}.len, aucune vérification"
+            elif start is None:
+                self.kept.setdefault(id(e), f"début de {var} inconnu")
+            else:
+                ks[e.base] = max(ks.get(e.base, 0), k)
+                bound = f"{hi} + {k}" if k else str(hi)
+                self.proven[id(e)] = f"R2 : un test avant la boucle ({bound} <= {e.base}.len)"
+        return self.hoist(ks, start, hi, line)
+
+    def generated(self, var: str, lo: Any, hi: Any, found: list[s.Index], line: int) -> list[s.Stmt]:
+        """A generated loop (sum, for i in lo..hi) gets no check inside: a[var] with hi = a.len
+        needs none (R1), a[var + k] one test before the loop (R2); any other access is refused."""
+        ks: dict[str, int] = {}
         for e in found:
-            ends = {f"{e.base}.len", len_name(e.base)}
-            safe = (
-                isinstance(e.index, s.Name)
-                and e.index.ident == var
-                and ((isinstance(hi, s.Name) and hi.ident in ends) or hi == self.constant.get(e.base))
-            )
-            if not safe:
-                what = f"{e} dans une boucle générée, seul {e.base}[{var}] avec {var} < {e.base}.len est accepté"
+            k = _offset(e.index, var)
+            if k is None:
+                what = f"{e} dans une boucle générée, seul {e.base}[{var} + k] est accepté"
                 raise self.error(line, f"bounds(check) : {what}")
+            if k == 0 and self.is_len(hi, e.base):
+                self.site(line, e, f"R1 : {var} < {e.base}.len, aucune vérification")
+                continue
+            ks[e.base] = max(ks.get(e.base, 0), k)
+            bound = f"{hi} + {k}" if k else str(hi)
+            self.site(line, e, f"R2 : un test avant la boucle ({bound} <= {e.base}.len)")
+        return self.hoist(ks, lo, hi, line)
 
     def receive(self, name: str, call: s.Expr, line: int) -> s.Assign:
         return s.Assign(s.Values((s.Name(ptr_name(name)), s.Name(len_name(name)))), "", self.expr(call, line), line)
@@ -408,6 +502,75 @@ def _accesses(node: Any, slices: dict[str, str]) -> list[s.Index]:
 
     visit(node)
     return out
+
+
+def _offset(index: Any, var: str) -> int | None:
+    """k when index is var + k (k >= 0), else None."""
+    match index:
+        case s.Name(ident) if ident == var:
+            return 0
+        case s.BinOp("+", s.Name(ident), s.Imm(k)) | s.BinOp("+", s.Imm(k), s.Name(ident)) if ident == var and k >= 0:
+            return k
+    return None
+
+
+def _writes(node: Any, name: str) -> bool:
+    """node may change the variable (or the slice) `name`: assigned, its address taken, named
+    by an instruction, or a loop variable."""
+    for n in _nodes(node):
+        match n:
+            case s.Assign(target=s.Name(ident)) if ident == name:
+                return True
+            case s.Assign(target=s.Values(items)) if s.Name(name) in items:
+                return True
+            case s.Ref(s.Name(ident)) if ident == name:
+                return True
+            case s.Instr(operands=ops) if s.Name(name) in ops:
+                return True
+            case s.Reduction(target=t) if t == name:
+                return True
+            case s.Reduction(var=v) | s.ForEach(var=v) if v == name:
+                return True
+            case s.VarDecl(name=v) if v == name:
+                return True
+    return False
+
+
+_LOOPS = (s.Loop, s.While, s.For, s.ForEach, s.Reduction, s.ComptimeFor)
+
+
+def _before_write(body: tuple[s.Stmt, ...], var: str) -> set[int] | None:
+    """The ids of the slice accesses a loop body evaluates before its first write of var (there,
+    var still satisfies the loop condition). None when var is written inside an inner loop,
+    or through a label or a goto (the order of the text is not the order of execution)."""
+    out: set[int] = set()
+    written = False
+
+    def walk(stmts: tuple[s.Stmt, ...]) -> bool:
+        nonlocal written
+        for st in stmts:
+            if isinstance(st, (*_LOOPS, s.Goto, s.Label)) and _writes(st, var):
+                return False
+            fields_ = [getattr(st, f) for f in getattr(st, "__dataclass_fields__", {})]
+            own = [x for x in fields_ if not _is_block(x) and not isinstance(x, tuple | list)]
+            own += [x for x in fields_ if isinstance(x, tuple) and not _is_block(x) and not _arms(x)]
+            if not written:
+                out.update(id(n) for n in _nodes(own) if isinstance(n, s.Index))
+            for x in fields_:
+                if _is_block(x) and not walk(x):
+                    return False
+                if _arms(x) and not all(walk(a.body) for a in x):
+                    return False
+            blocks = any(_is_block(x) or _arms(x) for x in fields_)
+            if not blocks and _writes(st, var):  # the blocks' own writes: seen by walk
+                written = True
+        return True
+
+    return out if walk(body) else None
+
+
+def _arms(x: Any) -> bool:
+    return isinstance(x, tuple) and bool(x) and all(isinstance(a, s.Arm) for a in x)
 
 
 def _takes_slices(f: s.Function) -> bool:

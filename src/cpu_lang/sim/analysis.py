@@ -266,6 +266,15 @@ class ExpectResult:
         return self.word or f"{self.actual:.2f}"
 
 
+def _checks(fn: IrFunction, loop: IrLoop) -> tuple[str, ...]:
+    """The bounds sites (slices.py) whose line is in the loop: `a[i] (l. 8) : R1, ...`."""
+    lines = [i.line for i in loop.instrs()]
+    if not fn.sites or not lines:
+        return ()
+    lo, hi = min(*lines, loop.line), max(lines)
+    return tuple(f"{access} (l. {line}) : {what}" for line, access, what in fn.sites if lo <= line <= hi)
+
+
 @dataclass
 class LoopReport:
     function: str
@@ -291,6 +300,7 @@ class LoopReport:
     allocation: dict[str, str] = field(default_factory=dict)  # variable -> register chosen by the allocator
     footprint: icache.CodeFootprint | None = None
     decoded_windows: int = 0  # 64-byte windows needing more uop cache ways than the core has
+    checks: tuple[str, ...] = ()  # bounds(check) in the loop's lines: each access, its rule or why kept
     cold: icache.ColdPass | None = None  # first execution: code lines missed and front-end stall, once
     l1i_misses_per_iter: float = 0.0
     other_cores: list[Expect] = field(default_factory=list)  # contracts of another microarchitecture
@@ -916,6 +926,7 @@ def analyze_loop(
         allocation=dict(fn.allocated), executed=len(run.paths) if run is not None else 0,
         l1i_misses_per_iter=fetch.misses / iterations if fetch is not None else 0.0,
         decoded_windows=len({window for window, _ in ways.values()}),
+        checks=_checks(fn, loop),
     )  # fmt: skip
 
     metrics = {

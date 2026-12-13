@@ -276,6 +276,7 @@ class IrFunction:
     module: str | None = None  # `import std.mem`: the module it comes from (None: the file itself)
     # `a: ptr<f32> align 32`: parameter -> (where it is at the entry: register or [rsp + k], N, line)
     aligns: dict[str, tuple[str, int, int]] = field(default_factory=dict)
+    sites: tuple[tuple[int, str, str], ...] = ()  # bounds(check): (line, a[i], rule or why kept), slices.py
     tables: list[JumpTable] = field(default_factory=list)  # jump tables of the match statements (.rodata)
     elems: dict[str, int] = field(default_factory=dict)  # pointer parameter -> element size (sim: byte loads)
     # profile: a pointer parameter's memory at the entry of the real run, in elements of elems[name]
