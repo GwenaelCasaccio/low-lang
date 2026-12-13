@@ -42,6 +42,7 @@ from cpu_lang.uarch import Uarch
 
 SIMULATED = 200
 SCALARS = {"u8", "u16", "u32", "u64", "i8", "i16", "i32", "i64", "f32", "f64"}
+INTEGER_KINDS = {"u32", "u64", "i32", "i64"}  # a cmov: 32 or 64 bits
 PURE_OPS = {"+", "-", "*", "&", "|", "^", "<<", ">>", "min", "max"}  # no / or %: a division can trap
 
 
@@ -490,6 +491,62 @@ def constants(module: s.Module, lines: list[str]) -> Iterator[Rewrite]:
         text = _edit(lines, {g.line: [f"const {g.name} = {value}"]}, {})
         title = f"{g.name} : aucune fonction ne l'écrit, const {g.name} = {value} (ligne {g.line})"
         yield Rewrite("constante", title, None, text, assumption="aucun code C lié au programme ne l'écrit")
+
+
+MISSED = 0.02  # mispredicts per iteration from which a branch costs more than a cmov's latency
+
+
+def _select(st: s.If, kinds: dict[str, str]) -> s.Assign | None:
+    """`if (x > m) { m = x }` -> `m = max(m, x)`; `if (x > lim) { x = lim }` -> `x = min(x, lim)`.
+    The other value a name or a constant: computed every turn now, it must not trap."""
+    if st.orelse or st.expects or st.cold or len(st.then) != 1 or not isinstance(st.cond, s.Cond):
+        return None
+    (a,) = st.then
+    if not (isinstance(a, s.Assign) and a.op == "" and isinstance(a.target, s.Name)):
+        return None
+    v, e, c = a.target, a.value, st.cond
+    kind = kinds.get(v.ident)
+    if kind not in INTEGER_KINDS or not isinstance(e, (s.Name, s.Imm)):
+        return None
+    if isinstance(e, s.Name) and kinds.get(e.ident) != kind:
+        return None
+    if c.lhs == e and c.rhs == v:  # x > m: m grows to x
+        op = {">": "max", ">=": "max", "<": "min", "<=": "min"}.get(c.op)
+    elif c.lhs == v and c.rhs == e:  # m > lim: m falls to lim
+        op = {">": "min", ">=": "min", "<": "max", "<=": "max"}.get(c.op)
+    else:
+        return None
+    return None if op is None else s.Assign(v, "", s.BinOp(op, v, e), st.line)
+
+
+def if_conversions(module: s.Module, lines: list[str], original: Compiled) -> Iterator[Rewrite]:
+    """An if that only keeps the larger (or smaller) of two values, in a loop whose branches the
+    simulated predictor misses on the @data: max / min instead, a cmp and a cmov, no branch.
+    Not when the predictor guesses right: the cmov puts the compare on the dependency chain,
+    a well-predicted branch does not (a running maximum: it rarely changes)."""
+    for f in _own_functions(module):
+        kinds = _kinds(f)
+        for loop in _loops(f.body):
+            missed = original.misses.get((f.name, loop.line), 0.0)
+            if missed < MISSED:
+                continue
+            inner = {id(n) for other in _loops(loop.body) for n in _nodes(other)}
+            for st in _nodes(loop.body):
+                if not isinstance(st, s.If) or id(st) in inner:
+                    continue
+                new = _select(st, kinds)
+                at = reprint.span(lines, st)
+                if new is None or at is None:
+                    continue
+                out = reprint.replace(lines, at, (new,))
+                if out is None:
+                    continue
+                text, inserted, removed = out
+                title = (
+                    f"{new} sans branchement (ligne {st.line}) : la boucle ligne {loop.line} "
+                    f"rate {missed:.2f} prédiction(s) par tour"
+                )
+                yield Rewrite("sans branchement", title, f.name, text, inserted, removed=removed)
 
 
 LEA_SCALES = (1, 2, 3, 4, 5, 8, 9)  # i * c the address or a lea computes for free
@@ -1232,6 +1289,7 @@ class Compiled:
     asm: str
     costs: dict[tuple[str, int], float]  # (function, loop line) -> cycles per iteration
     harness: dict[str, tuple[list[int], list[int], list[tuple[str, bytes, int]]] | str]  # per @data function
+    misses: dict[tuple[str, int], float] = field(default_factory=dict)  # -> mispredicts per iteration
 
 
 def _compile(text: str, path: Path, ua: Uarch, functions: set[str] | None) -> Compiled:
@@ -1245,6 +1303,7 @@ def _compile(text: str, path: Path, ua: Uarch, functions: set[str] | None) -> Co
     if errors:
         raise AdviseError(f"ligne {errors[0].line} : {errors[0].message}")
     costs: dict[tuple[str, int], float] = {}
+    misses: dict[tuple[str, int], float] = {}
     for fn in program.functions:
         if fn.module is not None or (functions is not None and fn.name not in functions):
             continue
@@ -1254,6 +1313,7 @@ def _compile(text: str, path: Path, ua: Uarch, functions: set[str] | None) -> Co
             except Exception:  # a loop the model cannot simulate: no gain to show for it
                 continue
             costs[(fn.name, loop.line)] = r.cycles_per_iter
+            misses[(fn.name, loop.line)] = r.mispredicts_per_iter
     harness: dict[str, tuple[list[int], list[int], list[tuple[str, bytes, int]]] | str] = {}
     for fn in program.functions:
         if fn.data and fn.module is None and fn.name != "main":
@@ -1261,7 +1321,7 @@ def _compile(text: str, path: Path, ua: Uarch, functions: set[str] | None) -> Co
                 harness[fn.name] = bench._harness_args(fn)
             except Exception as e:
                 harness[fn.name] = str(e)
-    return Compiled(program, codegen.generate(program), costs, harness)
+    return Compiled(program, codegen.generate(program), costs, harness, misses)
 
 
 def _outcomes(path: Path, text: str) -> list[tuple[str, bool]] | str:
@@ -1534,6 +1594,7 @@ def evaluate(path: Path, ua: Uarch, *, kinds: set[str] | None = None) -> list[Ad
         *invariant_loads(module, lines),
         *constants(module, lines),
         *strength_reductions(module, lines),
+        *if_conversions(module, lines, original),
         *unswitches(module, lines),
         *dead_code(module, lines),
         *divisions(module, lines),

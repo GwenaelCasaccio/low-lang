@@ -9,6 +9,7 @@ import pytest
 from typer.testing import CliRunner
 
 from cpu_lang import advise, parser
+from cpu_lang import syntax as s
 from cpu_lang.cli import app
 from cpu_lang.uarch import UARCHS
 
@@ -113,11 +114,12 @@ def test_the_example_four_rewrites_checked() -> None:
     kinds = [a.rewrite.kind for a in found]
     assert sorted(set(kinds)) == [
         "chargement", "constante", "déroulage", "inline", "invariant", "lecture invariante",
-        "réduction de force", "struct", "tableaux",
+        "réduction de force", "sans branchement", "struct", "tableaux",
     ]  # fmt: skip
     assert kinds.count("déroulage") == 8  # scaled_sum, weighted, tens, stamps: ×2 and ×4 (clamped_sum calls)
-    assert found[0].rewrite.kind == "constante" and found[0].gain > 0.8  # tens: div -> mul, 10 -> 1.67
-    assert found[1].rewrite.kind == "invariant" and found[1].gain > 0.4  # 2.0 -> 1.0 cycles
+    assert found[0].rewrite.kind == "sans branchement" and found[0].gain > 0.8  # clipped: 13.2 -> 1.49
+    assert found[1].rewrite.kind == "constante" and found[1].gain > 0.8  # tens: div -> mul, 10 -> 1.67
+    assert found[2].rewrite.kind == "invariant" and found[2].gain > 0.4  # 2.0 -> 1.0 cycles
     applied = [a for a in found if a.rewrite.diagnostic is None]
     assert all(a.ok for a in applied), [(a.rewrite.title, a.checked) for a in applied]
     (arrays,) = [a for a in found if a.rewrite.kind == "tableaux"]
@@ -833,3 +835,84 @@ def test_a_strength_reduction_is_checked(tmp_path: Path) -> None:
     path.write_text(INDUCTION)
     (a,) = advise.evaluate(path, GC, kinds={"réduction de force"})
     assert a.ok and a.gain > 0.1, (a.checked, a.gain)  # imul on one port: 3.00 -> 2.51 simulated
+
+
+SELECTS = """
+@data(n = 4096, lim = 500, a = uniform(0, 1000))
+fn clipped(a: ptr<u64>, n: u64, lim: u64) -> u64 {
+    var s: u64 = 0
+    var i: u64 = 0
+    while (i < n) {
+        var x: u64 = a[i]
+        if (x > lim) {
+            x = lim
+        }
+        s += x
+        i += 1
+    }
+    return s
+}
+
+@data(n = 4096, a = uniform(0, 1000000))
+fn peak(a: ptr<u64>, n: u64) -> u64 {
+    var m: u64 = 0
+    var i: u64 = 0
+    while (i < n) {
+        var x: u64 = a[i]
+        if (x > m) {
+            m = x
+        }
+        i += 1
+    }
+    return m
+}
+
+@data(n = 4096, lim = 500, a = uniform(0, 1000))
+fn counted(a: ptr<u64>, n: u64, lim: u64) -> u64 {
+    var s: u64 = 0
+    var k: u64 = 0
+    var i: u64 = 0
+    while (i < n) {
+        var x: u64 = a[i]
+        if (x > lim) {
+            x = lim
+            k += 1
+        }
+        s += x
+        i += 1
+    }
+    return s + k
+}
+"""
+
+
+@needs_cc
+def test_a_mispredicted_if_becomes_a_min(tmp_path: Path) -> None:
+    path = tmp_path / "b.cl"
+    path.write_text(SELECTS)
+    (a,) = advise.evaluate(path, GC, kinds={"sans branchement"})
+    # peak: a running maximum, its branch predicted (it rarely changes): not proposed;
+    # counted: the if does two things
+    assert a.rewrite.function == "clipped" and a.rewrite.level == "sûre"
+    assert "        var x: u64 = a[i]\n        x = min(x, lim)\n        s += x\n" in a.rewrite.text
+    assert "prédiction(s) par tour" in a.rewrite.title
+    assert a.ok and a.gain > 0.5, (a.checked, a.gain)  # measured (tsc, @data): 3.35 -> 1.68
+
+
+def test_the_shapes_an_if_conversion_reads() -> None:
+    kinds = {"m": "u64", "x": "u64", "y": "i64", "f": "f64"}
+
+    def select(src: str) -> str | None:
+        st = parser.parse(f"fn g() {{\n{src}\n}}", expand=False).functions[0].body[0]
+        assert isinstance(st, s.If)
+        new = advise._select(st, kinds)
+        return None if new is None else str(new)
+
+    assert select("if (x > m) { m = x }") == "m = max(m, x)"
+    assert select("if (x <= m) { m = x }") == "m = min(m, x)"
+    assert select("if (m > 100) { m = 100 }") == "m = min(m, 100)"
+    assert select("if (m < x) { m = x }") == "m = max(m, x)"
+    assert select("if (x > m) { m = x } else { m = 0 }") is None
+    assert select("if (y > m) { m = y }") is None  # two types
+    assert select("if (f > 1.0) { f = 1.0 }") is None  # a float: no cmov
+    assert select("if (x > m) { m = x / 2 }") is None  # computed every turn, it could trap

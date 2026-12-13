@@ -103,6 +103,22 @@ fn stamps(out: ptr<u64>, n: u64, a: u64, b: u64) {
     }
 }
 
+// x > lim une fois sur deux, au hasard : le prédicteur rate un tour sur deux
+@data(n = 4096, lim = 500, a = uniform(0, 1000))
+fn clipped(a: ptr<u64>, n: u64, lim: u64) -> u64 {
+    var s: u64 = 0
+    var i: u64 = 0
+    while (i < n) {
+        var x: u64 = a[i]
+        if (x > lim) {
+            x = lim
+        }
+        s += x
+        i += 1
+    }
+    return s
+}
+
 test "les trois sommes" {
     var a: [u64; 4]
     a[0] = 1
@@ -128,4 +144,5 @@ test "les trois sommes" {
     var o: [u64; 3]
     stamps(o, 3, 3, 5)
     assert(o[2] == 7)
+    assert(clipped(a, 4, 500) == 508)
 }
