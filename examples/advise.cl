@@ -183,6 +183,30 @@ fn moments(a: ptr<u64>, n: u64) -> u64 {
     return acc[0].sum + acc[0].sq
 }
 
+// x > 990 : une fois sur 80 ; le bloc rare (un appel) reste au milieu de la boucle
+global errors: u64 = 0
+
+fn report(x: u64) -> u64 {
+    errors += 1
+    return x / 7 + errors
+}
+
+@data(n = 4096, a = uniform(0, 1000), lim = 990)
+fn guarded(a: ptr<u64>, n: u64, lim: u64) -> u64 {
+    var s: u64 = 0
+    var i: u64 = 0
+    while (i < n) {
+        var x: u64 = a[i]
+        if (x > lim) {
+            x = report(x)
+            s += 1
+        }
+        s += x
+        i += 1
+    }
+    return s
+}
+
 test "les trois sommes" {
     var a: [u64; 4]
     a[0] = 1
@@ -218,4 +242,5 @@ test "les trois sommes" {
     assert(spread(3) == 1000003 ^ 2000006)
     assert(costs(a, 4) == 9 + 5 + 7 + 9)
     assert(moments(a, 2) == 601 + 1 + 360000)
+    assert(guarded(a, 2, 500) == 1 + 1 + 600 / 7 + 1)
 }

@@ -113,7 +113,7 @@ def test_the_example_four_rewrites_checked() -> None:
     found = advise.evaluate(EXAMPLE, GC)
     kinds = [a.rewrite.kind for a in found]
     assert sorted(set(kinds)) == [
-        "chargement", "constante", "déroulage", "inline", "invariant", "lecture invariante",
+        "chargement", "constante", "déroulage", "froid", "inline", "invariant", "lecture invariante",
         "noalias", "réduction de force", "sans branchement", "sroa", "struct", "table", "tableaux",
     ]  # fmt: skip
     assert kinds.count("déroulage") == 12  # scaled_sum, weighted, tens, stamps, spread, moments: ×2, ×4
@@ -1146,3 +1146,59 @@ def test_a_local_struct_becomes_variables(tmp_path: Path) -> None:
     assert "    var acc_sum: u64 = 0\n    var acc_sq: u64 = 0\n    acc_sum = 0\n" in rw.text
     assert "        acc_sq = acc_sq + x * x\n" in rw.text and "    return acc_sum + acc_sq\n" in rw.text
     assert a.ok and a.gain > 0.2, (a.checked, a.gain)  # 1.83 -> 1.17 simulated; measured 2.00 -> 1.49
+
+
+COLD = """
+global errors: u64 = 0
+
+fn report(x: u64) -> u64 {
+    errors += 1
+    return x / 7 + errors
+}
+
+@data(n = 4096, a = uniform(0, 1000), lim = 990)
+fn guarded(a: ptr<u64>, n: u64, lim: u64) -> u64 {
+    var s: u64 = 0
+    var i: u64 = 0
+    while (i < n) {
+        var x: u64 = a[i]
+        if (x > lim) {
+            x = report(x)
+            s += 1
+        }
+        s += x
+        i += 1
+    }
+    return s
+}
+
+@data(n = 4096, a = uniform(0, 1000), lim = 500)
+fn half(a: ptr<u64>, n: u64, lim: u64) -> u64 {
+    var s: u64 = 0
+    var i: u64 = 0
+    while (i < n) {
+        var x: u64 = a[i]
+        if (x > lim) {
+            x = report(x)
+            s += 1
+        }
+        s += x
+        i += 1
+    }
+    return s
+}
+"""
+
+GM = UARCHS["gracemont"]
+
+
+@needs_cc
+def test_a_rare_if_is_marked_cold(tmp_path: Path) -> None:
+    path = tmp_path / "c.cl"
+    path.write_text(COLD)
+    (a,) = advise.evaluate(path, GM, kinds={"froid"})
+    # half: true one turn in two, not a cold path
+    rw = a.rewrite
+    assert rw.function == "guarded" and rw.title.startswith("@cold sur le if ligne 15 : vrai 1.")
+    assert "        var x: u64 = a[i]\n        @cold\n        if (x > lim) {\n" in rw.text
+    assert a.ok and a.gain > 0.2, (a.checked, a.gain)  # Gracemont 3.18 -> 2.21 simulated; measured 3.43 -> 2.47

@@ -379,7 +379,7 @@ def advise(
             "--only",
             help="invariant, chargement, struct, inline, tail, déroulage, tableaux, unswitching, "
             "code mort, appel pur, sous-expression, lecture invariante, constante, réduction de force, "
-            "sans branchement, noalias, table, sroa, division (répétable)",
+            "sans branchement, noalias, table, sroa, froid, division (répétable)",
         ),
     ] = None,
     yes: Annotated[bool, typer.Option("--oui", help="--apply d'une hypothèse sans demander de confirmation")] = False,

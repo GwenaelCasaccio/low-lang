@@ -659,7 +659,7 @@ source, avec son gain simulé et ce qui l'a vérifiée. Rien ne change sans `--a
 ```
 $ cpu-lang advise examples/advise.cl
   n°   réécriture                                              boucle            c/itér.   gain   vérifiée                                     niveau
-   1   match ligne 152 : une table de 6 constantes, ...        costs:149      26.40 → 2.00   +92%   ✔ 1 test(s), 11 fonction(s) sur leurs @data  sûre
+   1   match ligne 152 : une table de 6 constantes, ...        costs:149      26.40 → 2.00   +92%   ✔ 1 test(s), 12 fonction(s) sur leurs @data  sûre
    2   x = min(x, lim) sans branchement (ligne 113) : ...      clipped:111    13.20 → 1.49   +89%   ✔ ...                                        sûre
    3   d ne change jamais : comptime d = 10 (ligne 86)         tens:87        10.00 → 1.67   +83%   ✔ ...                                        sûre
    4   sortir scale * bias + 1 de la boucle ligne 23           scaled_sum:23   2.00 → 1.00   +50%   ✔ ...                                        sûre
@@ -763,6 +763,21 @@ $ cpu-lang advise examples/advise.cl
     boucle d'origine. Sur l'E-core, rien ne change : les deux boucles chevauchent deux
     fenêtres de 32 octets, et Gracemont en charge une par cycle (voir le modèle Gracemont ;
     le modèle annonçait d'abord 2,00 → 1,20, avant que cette règle y soit).
+  - **un chemin froid** : un `if` dans une boucle dont le bloc ne s'exécute presque jamais
+    sur les `@data` (le simulateur compte les passages : au plus une fois sur 20) et fait
+    plus qu'une instruction, ou un appel. On propose `@cold` devant : le bloc part après la
+    fonction, la boucle file tout droit (un saut non pris), et l'appel rare ne réserve plus
+    de registres. C'est le `[[unlikely]]` de C++ ou le `#[cold]` de Rust, mais déduit de la
+    part mesurée au lieu d'être deviné. `guarded` (`examples/advise.cl`, `x > 990` une fois
+    sur 80, un appel dans le bloc), mesuré avec `--method tsc` :
+
+    | | simulé | mesuré |
+    |---|---|---|
+    | Golden Cove | 1,31 → 1,36 | 2,19 → 1,66 |
+    | Gracemont | 3,18 → 2,21 | 3,43 → 2,47 |
+
+    Sur Golden Cove, le modèle prévoit un léger recul, alors que la machine gagne un quart
+    (#165) ;
   - **SROA** (*scalar replacement of aggregates*) : un tableau local lu et écrit seulement à
     des indices constants (`acc[0].sum`, `t[2]`), dont le nom n'est jamais passé ailleurs
     (argument d'un appel, `&acc`), devient une variable par case (`acc_sum`, `acc_sq`,
@@ -3948,6 +3963,7 @@ src/cpu_lang/
 - [x] `advise` : `noalias` proposé avec la réécriture qu'il débloque (#35)
 - [x] `advise` : un `match` de constantes devient une table lue sans branchement (#24)
 - [x] `advise` : SROA, un tableau local à indices constants devient des variables (#29)
+- [x] `advise` : `@cold` proposé sur un `if` que les `@data` passent rarement (#25)
 - [ ] prédicteur simulé : il n'apprend pas des données rejouées d'un appel à l'autre ; le
   vrai, si (`clipped` : 13,2 simulés, 3,35 mesurés) (#160)
 - [ ] `bench --method pmu` : le noyau ignore les `@data` (motif fixe, scalaires à 0) ; une

@@ -698,6 +698,35 @@ def lookup_tables(module: s.Module, lines: list[str]) -> Iterator[Rewrite]:
             yield Rewrite("table", title, f.name, text, [top] * len(table), removed=removed)
 
 
+RARE = 0.05  # an if true at most once in 20 turns: its block is the cold path
+
+
+def cold_paths(module: s.Module, lines: list[str], original: Compiled) -> Iterator[Rewrite]:
+    """An if in a loop whose block the @data rarely run (the simulator's count: at most once in
+    20 turns), more than one statement or a call: `@cold` before it. The block moves after the
+    function, the loop runs straight through (a not-taken jump), its registers are not kept for
+    the rare call. Like C++'s [[unlikely]] or Rust's #[cold], said from the measured share."""
+    for f in _own_functions(module):
+        for loop in _loops(f.body):
+            inner = {id(n) for other in _loops(loop.body) for n in _nodes(other)}
+            for st in _nodes(loop.body):
+                if not isinstance(st, s.If) or id(st) in inner or st.cold or st.orelse or st.expects:
+                    continue
+                if st.profile is not None or (f.name, st.line) not in original.taken:
+                    continue
+                share = original.taken[(f.name, st.line)]
+                calls = any(isinstance(n, (s.FnCall, s.CallStmt)) for n in _nodes(st.then))
+                if share > RARE or (len(st.then) < 2 and not calls):
+                    continue
+                code = _code(lines[st.line - 1]) if 0 < st.line <= len(lines) else ""
+                above = _code(lines[st.line - 2]) if st.line > 1 else ""
+                if not code.startswith("if (") or above.startswith("@"):
+                    continue
+                text = _edit(lines, {}, {st.line: [_indent(lines[st.line - 1]) + "@cold"]})
+                title = f"@cold sur le if ligne {st.line} : vrai {share:.1%} des tours sur les @data"
+                yield Rewrite("froid", title, f.name, text, [st.line])
+
+
 MISSED = 0.02  # mispredicts per iteration from which a branch costs more than a cmov's latency
 
 
@@ -1572,6 +1601,7 @@ class Compiled:
     costs: dict[tuple[str, int], float]  # (function, loop line) -> cycles per iteration
     harness: dict[str, tuple[list[int], list[int], list[tuple[str, bytes, int]]] | str]  # per @data function
     misses: dict[tuple[str, int], float] = field(default_factory=dict)  # -> mispredicts per iteration
+    taken: dict[tuple[str, int], float] = field(default_factory=dict)  # (function, if line) -> share true
 
 
 def _compile(text: str, path: Path, ua: Uarch, functions: set[str] | None) -> Compiled:
@@ -1586,6 +1616,7 @@ def _compile(text: str, path: Path, ua: Uarch, functions: set[str] | None) -> Co
         raise AdviseError(f"ligne {errors[0].line} : {errors[0].message}")
     costs: dict[tuple[str, int], float] = {}
     misses: dict[tuple[str, int], float] = {}
+    taken: dict[tuple[str, int], float] = {}
     for fn in program.functions:
         if fn.module is not None or (functions is not None and fn.name not in functions):
             continue
@@ -1596,6 +1627,9 @@ def _compile(text: str, path: Path, ua: Uarch, functions: set[str] | None) -> Co
                 continue
             costs[(fn.name, loop.line)] = r.cycles_per_iter
             misses[(fn.name, loop.line)] = r.mispredicts_per_iter
+            for b in r.branches:
+                if b.kind == "if":
+                    taken[(fn.name, b.line)] = max(taken.get((fn.name, b.line), 0.0), b.condition_true)
     harness: dict[str, tuple[list[int], list[int], list[tuple[str, bytes, int]]] | str] = {}
     for fn in program.functions:
         if fn.data and fn.module is None and fn.name != "main":
@@ -1603,7 +1637,7 @@ def _compile(text: str, path: Path, ua: Uarch, functions: set[str] | None) -> Co
                 harness[fn.name] = bench._harness_args(fn)
             except Exception as e:
                 harness[fn.name] = str(e)
-    return Compiled(program, codegen.generate(program), costs, harness, misses)
+    return Compiled(program, codegen.generate(program), costs, harness, misses, taken)
 
 
 def _outcomes(path: Path, text: str) -> list[tuple[str, bool]] | str:
@@ -1880,6 +1914,7 @@ def evaluate(path: Path, ua: Uarch, *, kinds: set[str] | None = None) -> list[Ad
         *noaliases(module, lines, path),
         *lookup_tables(module, lines),
         *scalar_replacements(module, lines),
+        *cold_paths(module, lines, original),
         *unswitches(module, lines),
         *dead_code(module, lines),
         *divisions(module, lines),
