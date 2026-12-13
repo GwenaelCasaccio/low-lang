@@ -114,9 +114,9 @@ def test_the_example_four_rewrites_checked() -> None:
     kinds = [a.rewrite.kind for a in found]
     assert sorted(set(kinds)) == [
         "chargement", "constante", "déroulage", "inline", "invariant", "lecture invariante",
-        "noalias", "réduction de force", "sans branchement", "struct", "table", "tableaux",
+        "noalias", "réduction de force", "sans branchement", "sroa", "struct", "table", "tableaux",
     ]  # fmt: skip
-    assert kinds.count("déroulage") == 10  # scaled_sum, weighted, tens, stamps, spread: ×2, ×4 (clamped_sum calls)
+    assert kinds.count("déroulage") == 12  # scaled_sum, weighted, tens, stamps, spread, moments: ×2, ×4
     assert found[0].rewrite.kind == "table" and found[0].gain > 0.8  # costs: 26.4 -> 2.0
     assert found[1].rewrite.kind == "sans branchement" and found[1].gain > 0.8  # clipped: 13.2 -> 1.49
     assert found[2].rewrite.kind == "constante" and found[2].gain > 0.8  # tens: div -> mul, 10 -> 1.67
@@ -1078,3 +1078,71 @@ def test_a_match_of_constants_becomes_a_table(tmp_path: Path) -> None:
     assert rw.text.startswith("\nconst COSTS_TABLE0: [u64; 6] = [3, 9, 1, 7, 9, 5]\n\n@data(")
     assert "        var key0: u64 = min(op, 5)\n        c = COSTS_TABLE0[key0]\n        s += c\n" in rw.text
     assert a.ok and a.gain > 0.8, (a.checked, a.gain)  # 26.4 -> 2.0 simulated; measured 23.8 -> 4.0
+
+
+SROA = """
+struct Acc {
+    sum: u64
+    sq: u64
+}
+
+fn total(acc: ptr<Acc>) -> u64 {
+    return acc[0].sum + acc[0].sq
+}
+
+@data(n = 4096, a = uniform(0, 1000))
+fn moments(a: ptr<u64>, n: u64) -> u64 {
+    var acc: [Acc; 1]
+    acc[0].sum = 0
+    acc[0].sq = 0
+    var i: u64 = 0
+    while (i < n) {
+        var x: u64 = a[i]
+        acc[0].sum = acc[0].sum + x
+        acc[0].sq = acc[0].sq + x * x
+        i += 1
+    }
+    return acc[0].sum + acc[0].sq
+}
+
+@data(n = 4096, a = uniform(0, 1000))
+fn passed(a: ptr<u64>, n: u64) -> u64 {
+    var acc: [Acc; 1]
+    acc[0].sum = 0
+    acc[0].sq = 0
+    var i: u64 = 0
+    while (i < n) {
+        acc[0].sum = acc[0].sum + a[i]
+        i += 1
+    }
+    return total(acc)
+}
+
+@data(n = 4096, a = uniform(0, 1000))
+fn counted(a: ptr<u64>, n: u64) -> u64 {
+    var h: [u64; 4]
+    h[0] = 0
+    h[1] = 0
+    h[2] = 0
+    h[3] = 0
+    var i: u64 = 0
+    while (i < 4) {
+        h[i] += a[i]
+        i += 1
+    }
+    return h[0] + h[3] + n
+}
+"""
+
+
+@needs_cc
+def test_a_local_struct_becomes_variables(tmp_path: Path) -> None:
+    path = tmp_path / "r.cl"
+    path.write_text(SROA)
+    (a,) = advise.evaluate(path, GC, kinds={"sroa"})
+    # passed: the array goes to a call; counted: an index that changes
+    rw = a.rewrite
+    assert rw.function == "moments" and rw.title.startswith("acc : 2 variable(s)")
+    assert "    var acc_sum: u64 = 0\n    var acc_sq: u64 = 0\n    acc_sum = 0\n" in rw.text
+    assert "        acc_sq = acc_sq + x * x\n" in rw.text and "    return acc_sum + acc_sq\n" in rw.text
+    assert a.ok and a.gain > 0.2, (a.checked, a.gain)  # 1.83 -> 1.17 simulated; measured 2.00 -> 1.49

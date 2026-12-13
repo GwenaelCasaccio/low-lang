@@ -659,17 +659,18 @@ source, avec son gain simulé et ce qui l'a vérifiée. Rien ne change sans `--a
 ```
 $ cpu-lang advise examples/advise.cl
   n°   réécriture                                              boucle            c/itér.   gain   vérifiée                                     niveau
-   1   match ligne 152 : une table de 6 constantes, ...        costs:149      26.40 → 2.00   +92%   ✔ 1 test(s), 10 fonction(s) sur leurs @data  sûre
+   1   match ligne 152 : une table de 6 constantes, ...        costs:149      26.40 → 2.00   +92%   ✔ 1 test(s), 11 fonction(s) sur leurs @data  sûre
    2   x = min(x, lim) sans branchement (ligne 113) : ...      clipped:111    13.20 → 1.49   +89%   ✔ ...                                        sûre
    3   d ne change jamais : comptime d = 10 (ligne 86)         tens:87        10.00 → 1.67   +83%   ✔ ...                                        sûre
    4   sortir scale * bias + 1 de la boucle ligne 23           scaled_sum:23   2.00 → 1.00   +50%   ✔ ...                                        sûre
-   5   i * a, i * b : une addition par tour au lieu d'une ...  stamps:100      2.00 → 1.51   +25%   ✔ ...                                        sûre
-   6   p : 2 champ(s) sur 3 lu(s) (value, weight), ...         weighted:35     2.31 → 2.00   +14%   ✔ 1 test(s)                                  hypothèse
-   7   out noalias, puis : lire k[0], k[1], k[2] une fois ...  rescale:126     1.32 → 1.16   +12%   ✔ ...                                        hypothèse
-   8   @inline sur clamp, appelée dans la boucle ligne 55      clamped_sum:55 16.77 → 14.96  +11%   ✔ ...                                        sûre
-   9   lire p[0].scale, p[0].bias, p[0].shift une fois, ...    affine_sum:74   1.33 → 1.20   +10%   ✔ ...                                        sûre
+   5   acc : 2 variable(s) au lieu d'un tableau en pile ... moments:177     1.83 → 1.17   +36%   ✔ ...                                        sûre
+   6   i * a, i * b : une addition par tour au lieu d'une ...  stamps:100      2.00 → 1.51   +25%   ✔ ...                                        sûre
+   7   p : 2 champ(s) sur 3 lu(s) (value, weight), ...         weighted:35     2.31 → 2.00   +14%   ✔ 1 test(s)                                  hypothèse
+   8   out noalias, puis : lire k[0], k[1], k[2] une fois ...  rescale:126     1.32 → 1.16   +12%   ✔ ...                                        hypothèse
+   9   @inline sur clamp, appelée dans la boucle ligne 55      clamped_sum:55 16.77 → 14.96  +11%   ✔ ...                                        sûre
+  10   lire p[0].scale, p[0].bias, p[0].shift une fois, ...    affine_sum:74   1.33 → 1.20   +10%   ✔ ...                                        sûre
    ...
-  22   struct Sample : champs du plus grand au plus petit ...  weighted:35     2.31 → 2.33    -1%   ✔ 1 test(s)                                  hypothèse
+  26   struct Sample : champs du plus grand au plus petit ...  weighted:35     2.31 → 2.33    -1%   ✔ 1 test(s)                                  hypothèse
 4. sortir scale * bias + 1 de la boucle ligne 23 (calculé une fois, avant)
 @@ -22,4 +22,5 @@
      var i: u64 = 0
@@ -762,6 +763,23 @@ $ cpu-lang advise examples/advise.cl
     boucle d'origine. Sur l'E-core, rien ne change : les deux boucles chevauchent deux
     fenêtres de 32 octets, et Gracemont en charge une par cycle (voir le modèle Gracemont ;
     le modèle annonçait d'abord 2,00 → 1,20, avant que cette règle y soit).
+  - **SROA** (*scalar replacement of aggregates*) : un tableau local lu et écrit seulement à
+    des indices constants (`acc[0].sum`, `t[2]`), dont le nom n'est jamais passé ailleurs
+    (argument d'un appel, `&acc`), devient une variable par case (`acc_sum`, `acc_sq`,
+    `t_2`). Elle tient dans un registre, au lieu d'être relue et réécrite en pile à chaque
+    tour. Au plus 16 variables ; des champs scalaires seulement ; un indice variable, une
+    lecture dans une condition ou une union empêchent la proposition. `moments`
+    (`examples/advise.cl`) :
+
+    | | simulé | mesuré |
+    |---|---|---|
+    | Golden Cove | 1,83 → 1,17 | 2,00 → 1,49 |
+    | Gracemont | 2,31 → 2,39 | 2,40 → 2,29 |
+
+    Une chaîne qui passe par la pile ne coûte que 2 cycles par tour sur ces cœurs, pas les
+    5 d'un load : le transfert store → load est rapide. Quand une autre chaîne domine (un
+    `max`, qui fait `cmp` + `cmov`, 2 cycles), la SROA ne gagne rien, ni simulée ni
+    mesurée ;
   - **une table** : un `match` dont chaque bras ne fait que donner une constante à la même
     variable (`0 => { c = 3 }`), avec un `else`, devient une table `const` lue à
     `min(op, N)`. La dernière case de la table est la valeur du `else`, et les trous
@@ -3929,6 +3947,7 @@ src/cpu_lang/
   rate (#23)
 - [x] `advise` : `noalias` proposé avec la réécriture qu'il débloque (#35)
 - [x] `advise` : un `match` de constantes devient une table lue sans branchement (#24)
+- [x] `advise` : SROA, un tableau local à indices constants devient des variables (#29)
 - [ ] prédicteur simulé : il n'apprend pas des données rejouées d'un appel à l'autre ; le
   vrai, si (`clipped` : 13,2 simulés, 3,35 mesurés)
 - [ ] `bench --method pmu` : le noyau ignore les `@data` (motif fixe, scalaires à 0) ; une

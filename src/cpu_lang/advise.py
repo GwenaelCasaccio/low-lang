@@ -534,6 +534,75 @@ def noaliases(module: s.Module, lines: list[str], path: Path) -> Iterator[Rewrit
                 yield dataclasses.replace(rw, kind="noalias", title=title, assumption=assumption)
 
 
+SCALAR_SLOTS = 16  # at most this many variables from one local array
+
+
+def _slot(array: str, count: int, k: int, fld: str | None) -> str:
+    """The variable for array[k] (.fld): `acc_sum` (one element), `acc_1_sum`, `t_2`."""
+    if fld is None:
+        return f"{array}_{k}"
+    return f"{array}_{fld}" if count == 1 else f"{array}_{k}_{fld}"
+
+
+def scalar_replacements(module: s.Module, lines: list[str]) -> Iterator[Rewrite]:
+    """SROA: a local array read and written only at constant indices (`acc[0].sum`, `t[2]`), its
+    name never passed on (an argument, `&acc`): each slot a variable (`acc_sum`, `t_2`), held in
+    a register instead of the stack, read and written back each turn."""
+    structs = {st.name: st for st in module.structs if not st.union}
+    for f in _own_functions(module):
+        names = set(_kinds(f)) | {n.ident for n in _nodes(f.body) if isinstance(n, s.Name)}
+        for decl in _nodes(f.body):
+            if not isinstance(decl, s.VarDecl) or decl.init is not None or not _alone(lines, decl):
+                continue
+            m = re.fullmatch(r"\[(\w+); (\d+)\]", decl.kind)
+            if m is None:
+                continue
+            elem, count = m.group(1), int(m.group(2))
+            if elem in SCALARS:
+                fields: list[tuple[str | None, str]] = [(None, elem)]
+            elif elem in structs and all(k in SCALARS for _, k in structs[elem].fields):
+                fields = [(name, k) for name, k in structs[elem].fields]
+            else:
+                continue
+            if count * len(fields) > SCALAR_SLOTS:
+                continue
+            a = decl.name
+            if s.Name(a) in list(_nodes(f.body)):
+                continue  # passed on, or its address taken
+            uses = [n for n in _nodes(f.body) if isinstance(n, s.Index) and n.base == a]
+            if any(not isinstance(n.index, s.Imm) or not 0 <= n.index.value < count for n in uses):
+                continue
+            if any((n.field is None) != (fields[0][0] is None) for n in uses):
+                continue
+            statements = [
+                st
+                for st in _nodes(f.body)
+                if isinstance(st, (s.Assign, s.VarDecl, s.Return))
+                and st is not decl
+                and any(isinstance(n, s.Index) and n.base == a for n in _nodes(st))
+            ]
+            covered = sum(1 for st in statements for n in _nodes(st) if isinstance(n, s.Index) and n.base == a)
+            if covered != len(uses) or not all(_alone(lines, st) for st in statements):
+                continue  # read in a condition, or a statement written another way
+
+            slots = [(_slot(a, count, k, fld), kind) for k in range(count) for fld, kind in fields]
+            if any(name in names for name, _ in slots):
+                continue
+            pad = _indent(lines[decl.line - 1])
+            zero = {k: "0.0" if k.startswith("f") else "0" for _, k in slots}
+            changes = {decl.line: [f"{pad}var {name}: {kind} = {zero[kind]}" for name, kind in slots]}
+            for st in statements:
+                new: object = st
+                for n in {n for n in _nodes(st) if isinstance(n, s.Index) and n.base == a}:
+                    assert isinstance(n.index, s.Imm)
+                    new = _replace(new, n, s.Name(_slot(a, count, n.index.value, n.field)))
+                changes[st.line] = [_indent(lines[st.line - 1]) + str(new)]
+            text = _edit(lines, changes, {})
+            grown = len(slots) - 1
+            title = f"{a} : {len(slots)} variable(s) au lieu d'un tableau en pile ({', '.join(n for n, _ in slots)})"
+            yield Rewrite("sroa", title, f.name, text, [decl.line + 1] * grown)
+
+
 TABLE_SPAN = 256  # at most this many entries: a lookup table that stays in a few cache lines
 
 
@@ -1810,6 +1879,7 @@ def evaluate(path: Path, ua: Uarch, *, kinds: set[str] | None = None) -> list[Ad
         *if_conversions(module, lines, original),
         *noaliases(module, lines, path),
         *lookup_tables(module, lines),
+        *scalar_replacements(module, lines),
         *unswitches(module, lines),
         *dead_code(module, lines),
         *divisions(module, lines),

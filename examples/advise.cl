@@ -162,6 +162,27 @@ fn costs(a: ptr<u64>, n: u64) -> u64 {
     return s
 }
 
+// acc reste en pile : chaque tour relit et réécrit ses deux champs
+struct Moments {
+    sum: u64
+    sq: u64
+}
+
+@data(n = 4096, a = uniform(0, 1000))
+fn moments(a: ptr<u64>, n: u64) -> u64 {
+    var acc: [Moments; 1]
+    acc[0].sum = 0
+    acc[0].sq = 0
+    var i: u64 = 0
+    while (i < n) {
+        var x: u64 = a[i]
+        acc[0].sum = acc[0].sum + x
+        acc[0].sq = acc[0].sq + x * x
+        i += 1
+    }
+    return acc[0].sum + acc[0].sq
+}
+
 test "les trois sommes" {
     var a: [u64; 4]
     a[0] = 1
@@ -196,4 +217,5 @@ test "les trois sommes" {
     assert(o[1] == 600)
     assert(spread(3) == 1000003 ^ 2000006)
     assert(costs(a, 4) == 9 + 5 + 7 + 9)
+    assert(moments(a, 2) == 601 + 1 + 360000)
 }
