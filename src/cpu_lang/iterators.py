@@ -130,7 +130,7 @@ def _masked(kind: str, when: s.BinOp, body: s.Expr, *, result: str | None, it: s
     """The body of a filtered reduction, without a branch: the comparison gives a mask (all ones
     where it holds), and the element is kept by an `and`.
       sum on floats : (x > 0) & x        vcmpps + vandps (vcmpss + vandps in the tail)
-      sum on integers: x & (0 - (x > 0)) cmp + setcc, neg, and
+      sum on integers: keep(x > 0, x)    x loaded once, cmp, cmov of a zeroed register (csel)
       count          : (x > 0) & (body)  the two masks combined, then counted as before
     max and min have no neutral element to put in the lanes left out (-inf would need a load)."""
     if kind in ("max", "min"):
@@ -143,8 +143,7 @@ def _masked(kind: str, when: s.BinOp, body: s.Expr, *, result: str | None, it: s
         return s.BinOp("&", when, body), ", filtre : les deux masques combinés (vandps)"
     if result in FLOATS:
         return s.BinOp("&", when, body), ", filtre : masque vcmpps + vandps, sans branchement"
-    keep = s.BinOp("-", s.Imm(0), when)
-    return s.BinOp("&", body, keep), ", filtre : masque setcc, neg, and, sans branchement"
+    return s.BinOp("keep", when, body), ", filtre : cmp + cmov depuis un registre à zéro, sans branchement"
 
 
 def _single_pass(st: s.ForEach | s.Reduction, it: s.Iter, line: int) -> None:

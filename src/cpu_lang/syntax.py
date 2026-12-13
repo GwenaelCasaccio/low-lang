@@ -89,6 +89,10 @@ COMMUTATIVE = frozenset({"+", "*", "&", "|", "^"})
 # the flags: seto / setc on x86, cset vs / hs / lo on aarch64). Signed or not by the type of r.
 OVERFLOW = {"add_overflow": "+", "sub_overflow": "-", "mul_overflow": "*"}
 FUNCTIONS = frozenset({"max", "min", "mulhi", *OVERFLOW})
+# keep(c, x): x where the comparison c holds, else 0; made by a filtered reduction on integers
+# (iterators.py), never written (a function of the program may be called keep): cmp + cmov from a
+# zeroed register (x86), csel with xzr (aarch64).
+INTERNAL = frozenset({"keep"})
 # Take rax and rdx (div, mul): computed alone, `q = a / b`, `h = mulhi(a, b)` (the high 64 bits of a * b).
 DIVLIKE = frozenset({"/", "%", "mulhi"})
 
@@ -129,11 +133,11 @@ class BinOp:
     rhs: Expr
 
     def __str__(self) -> str:
-        if self.op in FUNCTIONS:
+        if self.op in FUNCTIONS or self.op in INTERNAL:
             return f"{self.op}({self.lhs}, {self.rhs})"
 
         def side(e: Expr, right: bool) -> str:
-            if isinstance(e, BinOp) and e.op not in FUNCTIONS:
+            if isinstance(e, BinOp) and e.op not in FUNCTIONS and e.op not in INTERNAL:
                 inner, outer = PRECEDENCE[e.op], PRECEDENCE[self.op]
                 if inner < outer or (right and inner == outer and self.op not in COMMUTATIVE):
                     return f"({e})"

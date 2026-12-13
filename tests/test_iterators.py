@@ -9,7 +9,7 @@ from pathlib import Path
 import pytest
 
 from cpu_lang import codegen, parser, testing
-from cpu_lang.ir import IrInstr, Level
+from cpu_lang.ir import IrInstr, Level, MemOp
 from cpu_lang.sim import analyze_loop
 from cpu_lang.uarch import GOLDEN_COVE
 
@@ -425,15 +425,25 @@ def _mnemonics(src: str, name: str) -> list[str]:
 
 
 def test_filters_without_a_branch() -> None:
-    """The mask: vcmpps + vandps (f32), cmp + setcc + and (integers), vpand of two masks (count)."""
+    """The mask: vcmpps + vandps (f32), cmp + cmov of a zeroed register (integers: the element
+    loaded once), vpand of two masks (count)."""
     funcs = FILTERS.split("test ", maxsplit=1)[0]
     loops = compile_ok(funcs)
-    for name, wanted in (("pos", {"vcmpps", "vandps"}), ("above", {"seta", "and"}), ("between", {"vpand"})):
+    for name, wanted in (
+        ("pos", {"vcmpps", "vandps"}),
+        ("above", {"cmovbe"}),
+        ("negatives", {"cmovge"}),
+        ("between", {"vpand"}),
+    ):
         f = loops.function(name)
         assert f is not None
         main = [i.mnemonic for i in f.loops()[0].instrs()]
         assert wanted <= set(main), (name, main)
         assert [m for m in main if m.startswith("j")] == [main[-1]], (name, main)  # the loop's own jump only
+    above = loops.function("above")
+    assert above is not None
+    loads = [i for i in above.loops()[0].instrs() if any(isinstance(o, MemOp) for o in i.operands)]
+    assert len(loads) == 2, loads  # unroll = 2: one load per element, the comparison reads the register
     f = loops.function("clip")
     assert f is not None
     assert "un if par élément (filtre)" in f.sites[0][2]

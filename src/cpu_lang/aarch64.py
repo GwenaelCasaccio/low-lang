@@ -432,6 +432,11 @@ class _Fn:
                 cc = self.compare(s.Cond(lhs, op, rhs, self.line))
                 self.emit("cset", RegOp(_w(reg)), LabelOp(cc))
                 return _Val(reg, dest is None)
+            case s.BinOp("keep", s.BinOp() as cond, x):  # x where cond holds, else 0: cmp, csel with xzr
+                out = self.value(x, t, dest)
+                cc = self.compare_loaded(cond, x, out.reg, t)
+                self.emit("csel", RegOp(out.reg), RegOp(out.reg), RegOp("xzr"), LabelOp(cc))
+                return out
             case s.BinOp(op, lhs, rhs) if op in {*_INT_OPS, ">>", "/", "%", "max", "min"}:
                 out = self.binop(op, lhs, rhs, t, dest)
                 if op in _CARRY:
@@ -1196,6 +1201,23 @@ class _Fn:
         self.call(c, tail=True)
 
     # --- conditions -----------------------------------------------------------------------
+    def compare_loaded(self, cond: s.BinOp, x: _Expr, reg: str, t: Type) -> str:
+        """The condition code of cond, where x is already in reg (keep(x > lim, x): x loaded once)."""
+        lhs, op, rhs = cond.lhs, cond.op, cond.rhs
+        if rhs == x and lhs != x:
+            lhs, rhs, op = rhs, lhs, {"<": ">", "<=": ">=", ">": "<", ">=": "<="}.get(op, op)
+        if lhs != x or reg == "xzr":
+            return self.compare(s.Cond(cond.lhs, cond.op, cond.rhs, self.line))
+        other = self.type_of(rhs)
+        signed = t.signed or (other is not None and other.signed)
+        if isinstance(rhs, s.Imm) and 0 <= rhs.value < 4096:
+            self.emit("cmp", RegOp(reg), ImmOp(rhs.value))
+        else:
+            b = self.value(rhs, t)
+            self.emit("cmp", RegOp(reg), RegOp(b.reg))
+            self.release(b)
+        return (_CC_SIGNED if signed else _CC)[op]
+
     def compare(self, c: s.Cond) -> str:
         """cmp / fcmp of the two sides; the condition code that holds when c is true."""
         lhs, op, rhs = c.lhs, c.op, c.rhs

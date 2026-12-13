@@ -2170,17 +2170,20 @@ entières tournent aussi sur aarch64.
 
 ```
 s = sum(x in a if x > 0.0, unroll = 4) x          // vcmpps + vandps : aucun branchement
-s = sum(x in a if x > lim) x                      // entiers : cmp + seta, neg, and
+s = sum(x in a if x > lim) x                      // entiers : cmp + cmov (csel sur aarch64)
 k = count(x in a if x > 0.0) x < 3.0              // deux masques, vpand
 k = count(x in a if x > 0.0)                      // le filtre est ce qu'on compte
 for (&o, x) in zip(c, a) if x > 2.0 { o = 2.0 }   // boucle scalaire, un if par élément
 ```
 
 Dans une réduction, le filtre devient un masque et l'élément écarté vaut 0 : `(x > 0) & x`
-sur des flottants, `x & (0 - (x > lim))` sur des entiers, les deux masques combinés pour
-`count`. Pas de branchement, donc pas de mauvaise prédiction quelle que soit la répartition des
-données. La forme entière charge encore l'élément deux fois (`mov` puis `cmp [mem], lim`) ; un
-`cmov` ferait mieux. Un `for` filtré reste une boucle scalaire avec un `if`.
+sur des flottants, les deux masques combinés pour `count`. Sur des entiers, l'élément est
+chargé une fois et la comparaison lit le registre : `mov r, [a + i*8]`, `xor z, z`,
+`cmp r, lim`, `cmovbe r, z` (`ldr`, `cmp`, `csel r, r, xzr, hi` sur aarch64). Une première
+forme, `x & (0 - (x > lim))`, rechargeait l'élément et passait par `setcc`, `neg`, `and` :
+3,67 cycles pour deux éléments sur Golden Cove, contre 2,51 avec `cmov`. Pas de branchement,
+donc pas de mauvaise prédiction quelle que soit la répartition des données. Un `for` filtré
+reste une boucle scalaire avec un `if`.
 
 Refusé, avec la raison :
 

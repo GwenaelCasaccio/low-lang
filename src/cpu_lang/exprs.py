@@ -1533,6 +1533,9 @@ INT_OPS = {"+": "add", "-": "sub", "*": "imul", "&": "and", "|": "or", "^": "xor
 SELECT = {"min": {False: "a", True: "g"}, "max": {False: "b", True: "l"}}
 VEC_OPS = {"+": "vadd", "-": "vsub", "*": "vmul", "/": "vdiv", "max": "vmax", "min": "vmin"}
 SETCC = {"<": "setb", "<=": "setbe", ">": "seta", ">=": "setae", "==": "sete", "!=": "setne"}
+# keep(a op b, x): the cmov that puts 0 when the comparison does not hold (the opposite condition).
+KEEP = {"<": "ae", "<=": "a", ">": "be", ">=": "b", "==": "ne", "!=": "e"}
+KEEP_SIGNED = {"<": "ge", "<=": "g", ">": "le", ">=": "l", "==": "ne", "!=": "e"}
 SETCC_SIGNED = {"<": "setl", "<=": "setle", ">": "setg", ">=": "setge", "==": "sete", "!=": "setne"}
 HORIZONTAL = {"hsum": "add", "hmax": "max", "hmin": "min"}  # across the lanes of a vector
 INT_LANES = {"i32": "f32", "i64": "f64"}  # integer lanes -> the floats whose comparison they hold
@@ -1724,6 +1727,12 @@ class Lowerer:
                     raise self.fail(f"type d'élément inconnu pour {t.name}: déclare par ex. `var x: f32x8 in ymm0`")
                 if op in s.COMPARISONS:
                     (self.check_compare_int if t.cls is RegClass.GPR else self.check_compare)(e)
+                    return
+                if op == "keep":  # made by iterators.py: an integer, a comparison then a value
+                    if t.cls is not RegClass.GPR or not isinstance(lhs, s.BinOp) or lhs.op not in s.COMPARISONS:
+                        raise self.fail(f"'{e}': keep(comparaison, entier)")
+                    self.check_compare_int(lhs)
+                    self.check(rhs)
                     return
                 if op == "mulhi" and (t.cls is not RegClass.GPR or t.width != 64 or t.signed):
                     raise self.fail(f"'{e}': mulhi prend deux u64 (les 64 bits hauts du produit), ici {t.name}")
@@ -2242,6 +2251,8 @@ class Lowerer:
         match e:
             case s.BinOp(op) if op in s.COMPARISONS:
                 self.setcc(e, t)
+            case s.BinOp("keep"):
+                self.int_keep(e, t)
             case s.BinOp():
                 self.int_binop(e, t)
             case s.Mem() if e in self.narrow:
@@ -2525,6 +2536,37 @@ class Lowerer:
         self.emit("cmp", t, tmp)
         self.emit(f"cmov{cc}", t, tmp)
         self.release(tmp)
+
+    def int_keep(self, e: s.BinOp, t: RegOp) -> None:
+        """t = keep(x > lim, x): x where the comparison holds, else 0. x is loaded once into t,
+        the comparison reads t in its place (the same element), and the cmov of the opposite
+        condition puts a zeroed register: mov, xor (no uop past rename), cmp, cmov."""
+        cond, x = e.lhs, e.rhs
+        assert isinstance(cond, s.BinOp)
+        if t.info.canonical in self.reads(cond):  # the destination is compared: compute aside
+            tmp = self.temp()
+            self.int_keep(e, tmp)
+            self.emit("mov", t, tmp)
+            self.release(tmp)
+            return
+        signed = self.type.signed or any(  # checked before (check): signed if one side is
+            isinstance(o, s.Name) and (ot := self.fn.var_type(o.ident, self.line)) is not None and ot.signed
+            for o in (cond.lhs, cond.rhs)
+        )
+        self.gen_int(x, t)
+        lhs, op, rhs = cond.lhs, cond.op, cond.rhs
+        if isinstance(lhs, s.Imm):
+            lhs, rhs, op = rhs, lhs, {"<": ">", "<=": ">=", ">": "<", ">=": "<="}.get(op, op)
+        a: IrOperand = t if lhs == x else self.operand(lhs)  # type: ignore[arg-type]
+        b: IrOperand = t if rhs == x else self.operand(rhs)  # type: ignore[arg-type]
+        if isinstance(a, MemOp) and isinstance(b, ImmOp):
+            a = dataclasses.replace(a, size="qword")
+        zero = self.temp()
+        low = RegOp(sized(zero.info.canonical, RegClass.GPR, 32))
+        self.raw("xor", low, low)
+        self.emit("cmp", a, b)
+        self.emit(f"cmov{(KEEP_SIGNED if signed else KEEP)[op]}", t, zero)
+        self.release(zero)
 
     def int_apply(self, op: str, t: RegOp, rhs: s.Expr) -> None:
         """t = t op rhs (rhs as an operand, or computed aside)."""
