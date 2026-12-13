@@ -659,15 +659,16 @@ source, avec son gain simulé et ce qui l'a vérifiée. Rien ne change sans `--a
 ```
 $ cpu-lang advise examples/advise.cl
   n°   réécriture                                              boucle            c/itér.   gain   vérifiée                                     niveau
-   1   x = min(x, lim) sans branchement (ligne 113) : ...      clipped:111    13.20 → 1.49   +89%   ✔ 1 test(s), 7 fonction(s) sur leurs @data   sûre
+   1   x = min(x, lim) sans branchement (ligne 113) : ...      clipped:111    13.20 → 1.49   +89%   ✔ 1 test(s), 8 fonction(s) sur leurs @data   sûre
    2   d ne change jamais : comptime d = 10 (ligne 86)         tens:87        10.00 → 1.67   +83%   ✔ ...                                        sûre
    3   sortir scale * bias + 1 de la boucle ligne 23           scaled_sum:23   2.00 → 1.00   +50%   ✔ ...                                        sûre
    4   i * a, i * b : une addition par tour au lieu d'une ...  stamps:100      2.00 → 1.51   +25%   ✔ ...                                        sûre
    5   p : 2 champ(s) sur 3 lu(s) (value, weight), ...         weighted:35     2.31 → 2.00   +14%   ✔ 1 test(s)                                  hypothèse
-   6   @inline sur clamp, appelée dans la boucle ligne 55      clamped_sum:55 16.77 → 14.96  +11%   ✔ ...                                        sûre
-   7   lire p[0].scale, p[0].bias, p[0].shift une fois, ...    affine_sum:74   1.33 → 1.20   +10%   ✔ ...                                        sûre
+   6   out noalias, puis : lire k[0], k[1], k[2] une fois ...  rescale:126     1.32 → 1.16   +12%   ✔ ...                                        hypothèse
+   7   @inline sur clamp, appelée dans la boucle ligne 55      clamped_sum:55 16.77 → 14.96  +11%   ✔ ...                                        sûre
+   8   lire p[0].scale, p[0].bias, p[0].shift une fois, ...    affine_sum:74   1.33 → 1.20   +10%   ✔ ...                                        sûre
    ...
-  16   struct Sample : champs du plus grand au plus petit ...  weighted:35     2.31 → 2.33    -1%   ✔ 1 test(s)                                  hypothèse
+  17   struct Sample : champs du plus grand au plus petit ...  weighted:35     2.31 → 2.33    -1%   ✔ 1 test(s)                                  hypothèse
 3. sortir scale * bias + 1 de la boucle ligne 23 (calculé une fois, avant)
 @@ -22,4 +22,5 @@
      var i: u64 = 0
@@ -760,6 +761,19 @@ $ cpu-lang advise examples/advise.cl
     boucle d'origine. Sur l'E-core, rien ne change : les deux boucles chevauchent deux
     fenêtres de 32 octets, et Gracemont en charge une par cycle (voir le modèle Gracemont ;
     le modèle annonçait d'abord 2,00 → 1,20, avant que cette règle y soit).
+  - **`noalias`** sur un paramètre pointeur dont le tampon `@data` n'est partagé par aucun
+    autre paramètre, quand il débloque une réécriture que l'analyse d'alias retenait.
+    `noalias` seul ne change aucune instruction : la proposition le pose avec ce qu'il
+    débloque (aujourd'hui une lecture invariante ou une lecture répétée), et c'est
+    l'hypothèse nommée par `--apply`. Le pointeur écrit est préféré (la destination). Un
+    `@data(b = a)` qui place `b` dans `a` l'interdit (le langage refuserait aussi ce
+    `noalias`). `rescale` (`examples/advise.cl`) : `out[i] = a[i] * k[0] + k[1] >> k[2]`,
+    `out` et `k` sont deux `ptr<u64>`. Mesuré avec `--method tsc` :
+
+    | | simulé | mesuré |
+    |---|---|---|
+    | Golden Cove | 1,32 → 1,16 | 2,02 → 1,50 |
+    | Gracemont | 1,99 → 2,10 | 2,24 → 2,24 |
   - **sans branchement** : `if (x > lim) { x = lim }` devient `x = min(x, lim)` (`cmp` et
     `cmov`), et `if (x > m) { m = x }` devient `m = max(m, x)`. Seulement si le prédicteur
     simulé rate ce branchement sur les `@data` (au moins 0,02 fois par tour). Sinon, le
@@ -3878,6 +3892,7 @@ src/cpu_lang/
   la comparaison à une fin (LFTR) et les boucles `for` restent à faire
 - [x] `advise` : if-conversion (`min` / `max`) proposée seulement si le prédicteur simulé
   rate (#23)
+- [x] `advise` : `noalias` proposé avec la réécriture qu'il débloque (#35)
 - [ ] prédicteur simulé : il n'apprend pas des données rejouées d'un appel à l'autre ; le
   vrai, si (`clipped` : 13,2 simulés, 3,35 mesurés)
 - [ ] `bench --method pmu` : le noyau ignore les `@data` (motif fixe, scalaires à 0) ; une

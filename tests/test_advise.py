@@ -114,7 +114,7 @@ def test_the_example_four_rewrites_checked() -> None:
     kinds = [a.rewrite.kind for a in found]
     assert sorted(set(kinds)) == [
         "chargement", "constante", "déroulage", "inline", "invariant", "lecture invariante",
-        "réduction de force", "sans branchement", "struct", "tableaux",
+        "noalias", "réduction de force", "sans branchement", "struct", "tableaux",
     ]  # fmt: skip
     assert kinds.count("déroulage") == 8  # scaled_sum, weighted, tens, stamps: ×2 and ×4 (clamped_sum calls)
     assert found[0].rewrite.kind == "sans branchement" and found[0].gain > 0.8  # clipped: 13.2 -> 1.49
@@ -916,3 +916,38 @@ def test_the_shapes_an_if_conversion_reads() -> None:
     assert select("if (y > m) { m = y }") is None  # two types
     assert select("if (f > 1.0) { f = 1.0 }") is None  # a float: no cmov
     assert select("if (x > m) { m = x / 2 }") is None  # computed every turn, it could trap
+
+
+NOALIAS = """
+@data(n = 4096, a = uniform(0, 255), k = uniform(1, 4))
+fn affine(a: ptr<u64>, k: ptr<u64>, out: ptr<u64>, n: u64) {
+    var i: u64 = 0
+    do {
+        out[i] = a[i] * k[0] + k[1] >> k[2]
+        i += 1
+    } while (i < n)
+}
+
+@data(n = 4096, a = uniform(0, 255), b = a, b.offset = 8)
+fn shifted(a: ptr<u64>, b: ptr<u64>, n: u64) {
+    var i: u64 = 0
+    do {
+        b[i] = a[i] + a[0]
+        i += 1
+    } while (i < n)
+}
+"""
+
+
+@needs_cc
+def test_noalias_is_proposed_with_what_it_unlocks(tmp_path: Path) -> None:
+    path = tmp_path / "n.cl"
+    path.write_text(NOALIAS)
+    (a,) = advise.evaluate(path, GC, kinds={"noalias"})
+    # shifted: b is inside a's buffer (@data), noalias would be false: not proposed
+    rw = a.rewrite
+    assert rw.function == "affine" and rw.title.startswith("out noalias, puis : lire k[0], k[1], k[2] une fois")
+    assert rw.level == "hypothèse" and rw.assumption is not None and rw.assumption.startswith("out : aucun autre")
+    assert "fn affine(a: ptr<u64>, k: ptr<u64>, out: ptr<u64> noalias, n: u64) {\n" in rw.text
+    assert "    var load0: u64 = k[0]\n" in rw.text
+    assert a.ok and a.gain > 0.05, (a.checked, a.gain)  # 1.32 -> 1.16 simulated; measured 2.02 -> 1.50

@@ -493,6 +493,47 @@ def constants(module: s.Module, lines: list[str]) -> Iterator[Rewrite]:
         yield Rewrite("constante", title, None, text, assumption="aucun code C lié au programme ne l'écrit")
 
 
+def noaliases(module: s.Module, lines: list[str], path: Path) -> Iterator[Rewrite]:
+    """`noalias` on a pointer parameter whose @data buffer no other parameter shares, when it
+    lets a rewrite through that the alias analysis held back (a load read again each turn,
+    a store in the loop possibly reaching it): both proposed together, the noalias as the
+    hypothesis. noalias alone changes no instruction: what it unlocks is the gain."""
+    held = {r.title for r in (*invariant_loads(module, lines), *repeated_loads(module, lines))}
+    for f in _own_functions(module):
+        if not f.data:
+            continue  # no @data: nothing says the buffers are apart
+        shared = {name for name, dist in f.contents if dist.kind == "global"}
+        shared |= {dist.symbol for name, dist in f.contents if dist.kind == "global" and dist.symbol}
+        pointers = [p for p in f.params if p.kind.startswith("ptr") and not p.noalias and p.name not in shared]
+        stored = {n.target.base for n in _nodes(f.body) if isinstance(n, s.Assign) and isinstance(n.target, s.Index)}
+        pointers.sort(key=lambda p: p.name not in stored)  # the one written to first: the destination
+        seen: set[str] = set()
+        for p in pointers:
+            if p.align is not None or not 0 < p.line <= len(lines):
+                continue
+            line = lines[p.line - 1]
+            decl = f"{p.name}: {p.kind}"
+            spots = [m.start() for m in re.finditer(rf"\b{re.escape(decl)}(?=\s*[,)])", line)]
+            if len(spots) != 1:
+                continue
+            k = spots[0] + len(decl)
+            changed = [*lines[: p.line - 1], line[:k] + " noalias" + line[k:], *lines[p.line :]]
+            try:
+                other = parser.parse("\n".join(changed) + "\n", expand=False, base=path.parent)
+            except parser.ParseError:
+                continue
+            for rw in (*invariant_loads(other, changed), *repeated_loads(other, changed)):
+                what = rw.title.split(" (")[0]  # without the reason, which names the noalias pointer
+                if rw.function != f.name or rw.title in held or what in seen:
+                    continue
+                seen.add(what)
+                assumption = f"{p.name} : aucun autre paramètre n'atteint sa mémoire (ses @data n'en partagent pas)"
+                if rw.assumption and "noalias" not in rw.assumption:
+                    assumption += ", " + rw.assumption
+                title = f"{p.name} noalias, puis : {rw.title}"
+                yield dataclasses.replace(rw, kind="noalias", title=title, assumption=assumption)
+
+
 MISSED = 0.02  # mispredicts per iteration from which a branch costs more than a cmov's latency
 
 
@@ -1595,6 +1636,7 @@ def evaluate(path: Path, ua: Uarch, *, kinds: set[str] | None = None) -> list[Ad
         *constants(module, lines),
         *strength_reductions(module, lines),
         *if_conversions(module, lines, original),
+        *noaliases(module, lines, path),
         *unswitches(module, lines),
         *dead_code(module, lines),
         *divisions(module, lines),

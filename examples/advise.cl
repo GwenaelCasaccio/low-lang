@@ -119,6 +119,16 @@ fn clipped(a: ptr<u64>, n: u64, lim: u64) -> u64 {
     return s
 }
 
+// k[0], k[1], k[2] relus à chaque tour : out pourrait les écrire (deux ptr<u64>)
+@data(n = 4096, a = uniform(0, 255), k = uniform(1, 4))
+fn rescale(a: ptr<u64>, k: ptr<u64>, out: ptr<u64>, n: u64) {
+    var i: u64 = 0
+    do {
+        out[i] = a[i] * k[0] + k[1] >> k[2]
+        i += 1
+    } while (i < n)
+}
+
 test "les trois sommes" {
     var a: [u64; 4]
     a[0] = 1
@@ -145,4 +155,10 @@ test "les trois sommes" {
     stamps(o, 3, 3, 5)
     assert(o[2] == 7)
     assert(clipped(a, 4, 500) == 508)
+    var ks: [u64; 3]
+    ks[0] = 2
+    ks[1] = 1
+    ks[2] = 1
+    rescale(a, ks, o, 3)
+    assert(o[1] == 600)
 }
