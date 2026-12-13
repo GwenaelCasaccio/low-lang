@@ -756,6 +756,9 @@ def setup(fn: IrFunction, data: dict[str, int]) -> tuple[dict[str, int], list[Bu
     address_regs = _address_params(fn)
     data = {k: v for k, v in data.items() if k not in ("page_kib", "threads", "smt") and not k.endswith(".stride")}
     length = max(data.values(), default=1 << 16)
+    pairs = slice_pairs(fn.params)  # a slice: its buffer holds exactly a.len elements
+    for size in pairs.values():
+        data.setdefault(size, length)  # not given: as long as the other buffers
     placed = _global_bases(fn)
     aliases: list[tuple[str, str, str]] = []  # @data(b = a): b inside a's buffer
     for name, reg in fn.params.items():
@@ -778,7 +781,8 @@ def setup(fn: IrFunction, data: dict[str, int]) -> tuple[dict[str, int], list[Bu
             # 4 GiB apart: same bits 11..0, like large page-aligned allocations; `@data(a.offset = 64)`
             # moves one (4K aliasing between arrays depends on these offsets)
             base = BUFFER_BASE + len(buffers) * BUFFER_STRIDE + data.get(f"{name}.offset", 0)
-            buffers.append(Buffer(name, base, fn.contents.get(name), length, elem=fn.elems.get(name, 8)))
+            count = data[pairs[name]] if name in pairs else length
+            buffers.append(Buffer(name, base, fn.contents.get(name), count, elem=fn.elems.get(name, 8)))
             regs[info.canonical] = base
     by_name = {b.name: b for b in buffers}
     for name, canonical, target in aliases:  # `b.offset` bytes past a's start (a's own offset included)
@@ -793,6 +797,11 @@ def setup(fn: IrFunction, data: dict[str, int]) -> tuple[dict[str, int], list[Bu
         floats = g.kind in ("f32", "f64")
         buffers.append(Buffer(g.name, placed[g.name], None, g.count or 1, values, ELEM_SIZE[g.kind], floats))
     return regs, buffers
+
+
+def slice_pairs(params: dict[str, str]) -> dict[str, str]:
+    """The parameters that were one slice (slices.py): pointer name -> length name."""
+    return {name: f"{name[:-4]}_len" for name in params if name.endswith("_ptr") and f"{name[:-4]}_len" in params}
 
 
 def _global_bases(fn: IrFunction) -> dict[str, int]:

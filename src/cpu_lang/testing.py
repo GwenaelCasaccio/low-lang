@@ -16,9 +16,9 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from cpu_lang import codegen, parser, sema, variants
+from cpu_lang import codegen, parser, sema, slices, variants
 from cpu_lang import syntax as s
-from cpu_lang.ir import Diagnostic
+from cpu_lang.ir import Diagnostic, Program
 from cpu_lang.target import TargetError, select
 
 PREFIX = "cl_test_"
@@ -90,11 +90,54 @@ def with_tests(module: s.Module) -> tuple[s.Module, dict[int, str]]:
 
 
 HARNESS = r"""
+#include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
 #include <sys/wait.h>
 #include <unistd.h>
+/* guarded runs (@data with slices): each slice ends on a PROT_NONE page */
+#define PAGE 4096
+static uint8_t *DATA;
+static int guards;
+static uintptr_t guard_lo[64], guard_end[64];
+static int guard_id[64];
+static uint8_t *cl_place(const uint8_t *src, size_t bytes, int id, size_t align, size_t offset) {
+    size_t span = (bytes + PAGE - 1) & ~(size_t)(PAGE - 1);
+    uint8_t *base = aligned_alloc(PAGE, span + 2 * PAGE);
+    if (!base) _exit(5);
+    memset(base, 0, span + 2 * PAGE);
+    if (id < 0) {  /* not a slice: placed as the simulation does, room after it */
+        memcpy(base + offset, src, bytes);
+        return base + offset;
+    }
+    uint8_t *p = base + span - bytes;
+    if (align > 1) p = (uint8_t *)((uintptr_t)p & ~(uintptr_t)(align - 1));
+    memcpy(p, src, bytes);
+    if (mprotect(base + span, PAGE, PROT_NONE) != 0) _exit(5);
+    if (guards < 64) {
+        guard_lo[guards] = (uintptr_t)(base + span);
+        guard_end[guards] = (uintptr_t)(p + bytes);
+        guard_id[guards++] = id;
+    }
+    return p;
+}
+static void cl_segv(int sig, siginfo_t *info, void *ctx) {
+    (void)ctx;
+    uintptr_t a = (uintptr_t)info->si_addr;
+    for (int g = 0; g < guards; g++)
+        if (a >= guard_lo[g] && a < guard_lo[g] + PAGE) {
+            dprintf(2, "@cl-guard %%d %%lu\n", guard_id[g], (unsigned long)(a - guard_end[g]));
+            _exit(3);
+        }
+    signal(sig, SIG_DFL);  /* not a guard page: the usual crash */
+}
+typedef void (*cl_any)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t,
+                       double, double, double, double, double, double, double, double);
 %(decls)s
+%(guarded)s
 static uint64_t (*const TESTS[])(void) = {%(table)s};
 /* `p: ptr<T> align N` received a misaligned address (checked at the entry of the function) */
 void cl_misaligned(uint64_t line, uint64_t align, uint64_t address) {
@@ -103,8 +146,24 @@ void cl_misaligned(uint64_t line, uint64_t align, uint64_t address) {
             (unsigned long)address);
     _exit(2);
 }
-int main(void) {
+int main(int argc, char **argv) {
     int failed = 0;
+    if (argc > 1) {  /* the contents of the guarded buffers */
+        FILE *f = fopen(argv[1], "rb");
+        if (!f) { perror(argv[1]); return 2; }
+        fseek(f, 0, SEEK_END);
+        long size = ftell(f);
+        fseek(f, 0, SEEK_SET);
+        DATA = malloc((size_t)size + 1);
+        if (!DATA || fread(DATA, 1, (size_t)size, f) != (size_t)size) return 2;
+        fclose(f);
+    }
+    struct sigaction sa;
+    memset(&sa, 0, sizeof sa);
+    sa.sa_sigaction = cl_segv;
+    sa.sa_flags = SA_SIGINFO;
+    sigaction(SIGSEGV, &sa, NULL);
+    sigaction(SIGBUS, &sa, NULL);
     for (unsigned k = 0; k < sizeof TESTS / sizeof *TESTS; k++) {
         fflush(stdout);
         pid_t pid = fork();
@@ -132,17 +191,21 @@ def run(
     target: str | None = None,
     overflow_check: bool = False,
     text: str | None = None,
+    guard: bool = True,
 ) -> tuple[list[Outcome], list[Diagnostic], str]:
     """Compile the tests of `path`, run them; returns the outcomes, diagnostics, and their output.
     `target`: --target (else the file's `target` line, else x86_64); another ISA runs in its emulator.
-    `text`: another version of the file (advise: a rewrite), its imports still beside `path`."""
+    `text`: another version of the file (advise: a rewrite), its imports still beside `path`.
+    `guard`: each function with @data and slice parameters is also called once on its @data,
+    each slice ending on a protected page: reading or writing past its end fails (Guarded)."""
     source = path.read_text() if text is None else text
     module = parser.parse(source, expand=False, base=path.parent, overflow_check=overflow_check)
     try:
         machine = select(module.target, target)
     except TargetError as e:
         raise TestError(str(e)) from e
-    if not module.tests:
+    sliced = guard and any(f.data and any(slices.elem(p.kind) for p in f.params) for f in module.functions)
+    if not module.tests and not sliced:
         return [], [], ""
     tested, asserts = with_tests(module)
     on = variants.default_machine(dataclasses.replace(module, target=machine.name))  # `fn f() for x86_64`
@@ -155,20 +218,93 @@ def run(
     if machine.emulator and shutil.which(machine.emulator[0]) is None:
         raise TestError(f"{machine.emulator[0]} introuvable : il exécute les tests {machine.name} sur cette machine")
     n = len(module.tests)
+    runs = _guarded(program) if guard else []
+    data = b"".join(buf for r in runs for _, buf, _ in r.buffers)
+    names = [f"{PREFIX}{k}" for k in range(n)] + [f"cl_guard_{k}" for k in range(len(runs))]
     harness = HARNESS % {
         "decls": "\n".join(f"uint64_t {PREFIX}{k}(void);" for k in range(n)),
-        "table": ", ".join(f"{PREFIX}{k}" for k in range(n)),
+        "guarded": "\n".join(
+            _guarded_c(k, r, sum(len(b) for q in runs[:k] for _, b, _ in q.buffers)) for k, r in enumerate(runs)
+        ),
+        "table": ", ".join(names),
     }
     with tempfile.TemporaryDirectory() as tmp:
         asm, c, exe = Path(tmp) / "t.s", Path(tmp) / "harness.c", Path(tmp) / "tests"
         asm.write_text(codegen.generate(program, path.name, debug=str(path.resolve()), check_align=True))
         c.write_text(harness)
+        (Path(tmp) / "data.bin").write_bytes(data)
         res = subprocess.run([cc, "-o", str(exe), str(c), str(asm)], capture_output=True, text=True, check=False)
         if res.returncode != 0:
             raise TestError(res.stderr)
-        proc = subprocess.run([*machine.emulator, str(exe)], capture_output=True, text=True, check=False, timeout=600)
+        argv = [*machine.emulator, str(exe), *([str(Path(tmp) / "data.bin")] if runs else [])]
+        proc = subprocess.run(argv, capture_output=True, text=True, check=False, timeout=600)
     params = {line: name for f in program.functions for name, (_, _, line) in f.aligns.items()}
-    return _outcomes(module.tests, asserts, proc.stdout, proc.stderr, params), diags, _output(proc.stdout)
+    named = [*module.tests, *(s.Test(f"@data {r.function}", (), r.line) for r in runs)]
+    outcomes = _outcomes(named, asserts, proc.stdout, proc.stderr, params, runs=runs)
+    return outcomes, diags, _output(proc.stdout)
+
+
+@dataclass(frozen=True)
+class Guarded:
+    """A function called once on its @data, each slice right before a protected page."""
+
+    function: str
+    line: int
+    kinds: list[int]  # per argument register: 0 a value, 2 a buffer
+    values: list[int]
+    floats: list[int]  # bits of the eight float arguments
+    buffers: list[tuple[str, bytes, int]]  # (parameter, contents, page offset)
+    slices: dict[int, tuple[str, int, int, int]]  # buffer -> (slice, its length, gap before the page, align)
+
+
+def _guarded(program: Program) -> list[Guarded]:
+    """The functions of the file with @data and slice parameters that the harness can call
+    (integers, pointers and floats in registers; no global, no buffer inside another)."""
+    from cpu_lang import bench  # noqa: PLC0415
+    from cpu_lang.sim.interp import slice_pairs  # noqa: PLC0415
+
+    out: list[Guarded] = []
+    for fn in program.functions:
+        pairs = slice_pairs(fn.params)
+        if not fn.data or not pairs or fn.module is not None or fn.data.get("threads", 1) > 1:
+            continue
+        try:
+            kinds, values, buffers = bench._harness_args(fn)
+            floats = bench._float_args(fn)
+        except bench.BenchError:
+            continue
+        if any(k not in (0, 2) for k in kinds):
+            continue
+        guarded: dict[int, tuple[str, int, int, int]] = {}
+        for b, (name, buf, _) in enumerate(buffers):
+            if name in pairs:
+                align = fn.aligns[name][1] if name in fn.aligns else 1
+                gap = (-len(buf) % 4096) % align
+                elem = fn.elems.get(name, 8)
+                guarded[b] = (name[:-4], len(buf) // elem, gap, align)
+        out.append(Guarded(fn.name, fn.line, kinds, values, floats, buffers, guarded))
+    return out
+
+
+def _guarded_c(k: int, r: Guarded, start: int) -> str:
+    """cl_guard_k(): the buffers placed (the slices against their page), then the call."""
+    lines = [f'extern void cl_fn_{k}(void) __asm__("{r.function}");', f"uint64_t cl_guard_{k}(void) {{"]
+    lines.append(f"    uint8_t *b[{max(len(r.buffers), 1)}];")
+    for j, (name, buf, offset) in enumerate(r.buffers):
+        if j in r.slices:
+            lines.append(f"    b[{j}] = cl_place(DATA + {start}, {len(buf)}, {j}, {r.slices[j][3]}, 0);  /* {name} */")
+        else:
+            lines.append(f"    b[{j}] = cl_place(DATA + {start}, {len(buf)}, -1, 1, {offset});  /* {name} */")
+        start += len(buf)
+    args = [f"b[{v}]" if kind == 2 else f"{v}ULL" for kind, v in zip(r.kinds, r.values, strict=True)]
+    args = [f"(uint64_t){a}" for a in args]
+    lines.append(f"    static const uint64_t fbits[8] = {{{', '.join(f'{v}ULL' for v in r.floats)}}};")
+    lines.append("    double f[8];")
+    lines.append("    memcpy(f, fbits, sizeof f);")
+    lines.append(f"    ((cl_any)cl_fn_{k})({', '.join(args)}, f[0], f[1], f[2], f[3], f[4], f[5], f[6], f[7]);")
+    lines.append("    return 0;")
+    lines.append("}")
+    return "\n".join(lines)
 
 
 def _output(stdout: str) -> str:
@@ -176,11 +312,19 @@ def _output(stdout: str) -> str:
 
 
 def _outcomes(
-    tests: list[s.Test], asserts: dict[int, str], stdout: str, stderr: str, params: dict[int, str] | None = None
+    tests: list[s.Test],
+    asserts: dict[int, str],
+    stdout: str,
+    stderr: str,
+    params: dict[int, str] | None = None,
+    *,
+    runs: list[Guarded] | None = None,
 ) -> list[Outcome]:
-    """A failing child wrote one line on stderr (in the order of the tests): the assert, or
-    the misaligned pointer."""
-    events = iter(x.split() for x in stderr.splitlines() if x.startswith(("@cl-line ", "@cl-misaligned ")))
+    """A failing child wrote one line on stderr (in the order of the tests): the assert, the
+    misaligned pointer, or the slice read or written past its end (guarded runs, after the tests)."""
+    marks = ("@cl-line ", "@cl-misaligned ", "@cl-guard ")
+    events = iter(x.split() for x in stderr.splitlines() if x.startswith(marks))
+    first_run = len(tests) - len(runs or [])
     results: list[Outcome] = []
     for x in stdout.splitlines():
         if not x.startswith("@cl-test "):
@@ -191,11 +335,20 @@ def _outcomes(
             why = TRAPS.get(int(value), "plantage")
             results.append(Outcome(t.name, t.line, ok=False, detail=f"signal {value} ({why})"))
         elif value == "0":
-            results.append(Outcome(t.name, t.line, ok=True))
+            gaps = (
+                [(n, g) for n, _, g, _ in runs[int(k) - first_run].slices.values() if g]
+                if int(k) >= first_run and runs
+                else []
+            )
+            note = ", ".join(f"'{n}' : {g} o avant la page protégée (align)" for n, g in gaps)
+            results.append(Outcome(t.name, t.line, ok=True, detail=note))
         else:
             event = next(events, ["@cl-line", "0"])
             line = int(event[1])
-            if event[0] == "@cl-misaligned":
+            if event[0] == "@cl-guard" and runs:
+                name, length, _, _ = runs[int(k) - first_run].slices[int(event[1])]
+                detail = f"accès après la fin de '{name}' ({name}.len = {length}), {event[2]} o plus loin"
+            elif event[0] == "@cl-misaligned":
                 name = (params or {}).get(line, "?")
                 detail = f"ligne {line} : '{name}' doit être aligné sur {event[2]} o, reçu {event[3]}"
             else:

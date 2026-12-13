@@ -2073,8 +2073,25 @@ donc un `extern fn` la reçoit comme C l'attend.
 - `@data(a.len = …)`, `@data(a = uniform(0, 9))` décrivent ses deux parties.
 - aucune conversion implicite entre tranche et pointeur ; pas encore de tranche dans une struct.
 
-Les vérifications de bornes (`@bounds(check)`), la page protégée du harnais et les itérateurs
-(`for x in a`, `zip`) suivent : epic #66.
+**Page protégée.** `cpu-lang test` appelle aussi une fois chaque fonction à tranches qui a un
+`@data`, chaque tranche placée pour finir exactement contre une page `mprotect(PROT_NONE)` :
+lire ou écrire `a[a.len]` plante, et le test le dit, même sans vérification dans le code.
+
+```
+✔ @data total  (g.cl:1)
+✘ @data overrun  (g.cl:12)  accès après la fin de 'a' (a.len = 1000), 0 o plus loin
+✔ @data aligned  (g.cl:24)  'b' : 7 o avant la page protégée (align)
+```
+
+Un `align` déclaré est respecté : l'écart qu'il laisse avant la page est signalé (un
+dépassement de moins de cet écart passe). `--no-guard` saute ces appels. `bench` ne protège
+rien : coller la fin à une page déplacerait le début, donc l'alignement et les ensembles de
+cache, et les mesures ne seraient plus comparables. Dans la simulation et dans `bench`, le
+tampon d'une tranche fait exactement `a.len` éléments (sans `a.len` dans `@data` : la plus
+grande valeur donnée, comme les autres tampons).
+
+Les vérifications de bornes (`@bounds(check)`) et les itérateurs (`for x in a`, `zip`)
+suivent : epic #66.
 
 ### Pointeurs de fonction : `fn(u64, u64) -> u64`, `&f`
 
@@ -3667,7 +3684,9 @@ src/cpu_lang/
   aarch64) : `loop` passe de 1,17× à 0,98× contre `luajit -joff`
 - [x] Tranches `slice<T>` : paire (pointeur, longueur) en deux registres, `a[lo..hi]`, chaînes,
   résultat en `rax:rdx`, `extern fn` à l'ABI C (#67)
-- [ ] Tranches, suite : `@data` et page protégée (#68), `@bounds(check)` (#69), retrait des
+- [x] Page protégée après chaque tranche dans `cpu-lang test` (`--no-guard`), tampons de
+  `a.len` éléments dans la simulation (#68)
+- [ ] Tranches, suite : `@bounds(check)` (#69), retrait des
   vérifications (#70), `std.str` (#71), itérateurs (#72–#75)
 
 ## Licence

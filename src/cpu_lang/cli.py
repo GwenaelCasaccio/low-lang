@@ -194,17 +194,24 @@ def build(  # noqa: PLR0917 - typer maps parameters to CLI options
 
 @app.command("test")
 def test_cmd(
-    file: FileArg, uarch: UarchOpt = None, target: TargetOpt = None, overflow_check: OverflowOpt = False
+    file: FileArg,
+    uarch: UarchOpt = None,
+    target: TargetOpt = None,
+    overflow_check: OverflowOpt = False,
+    no_guard: Annotated[
+        bool, typer.Option("--no-guard", help="sans les appels sur @data dont les tranches touchent une page protégée")
+    ] = False,
 ) -> None:
     """Exécute les blocs `test "nom" { ... assert(...) ... }` sur la machine (code assemblé, lié par
-    cc ; une autre cible tourne dans son émulateur, qemu-aarch64)."""
+    cc ; une autre cible tourne dans son émulateur, qemu-aarch64). Chaque fonction à tranches avec
+    @data est aussi appelée une fois, chaque tranche finissant contre une page protégée."""
     from cpu_lang import testing  # noqa: PLC0415
 
     _, ua = _load(file, uarch, target, overflow_check)  # the program as written must compile
     try:
         with console.status("compilation et exécution des tests..."):
             outcomes, diags, output = testing.run(
-                file, uarch_avx512=ua.avx512, target=target, overflow_check=overflow_check
+                file, uarch_avx512=ua.avx512, target=target, overflow_check=overflow_check, guard=not no_guard
             )
     except (testing.TestError, parser.ParseError) as e:
         err.print(f"[bold red]erreur:[/] {e}")
@@ -220,8 +227,8 @@ def test_cmd(
     for o in outcomes:
         mark = Text("✔ ", style="green") if o.ok else Text("✘ ", style="bold red")
         line = Text.assemble(mark, (o.name, "bold"), f"  ({file.name}:{o.line})")
-        if not o.ok:
-            line.append(f"  {o.detail}", style="red")
+        if o.detail:
+            line.append(f"  {o.detail}", style="red" if not o.ok else "dim")
         console.print(line)
     failed = sum(not o.ok for o in outcomes)
     style = "bold red" if failed else "bold green"

@@ -94,7 +94,7 @@ def test_runs(tmp_path: Path) -> None:
     path.write_text(SRC)
     outcomes, diags, _ = testing.run(path)
     assert not [d for d in diags if d.level is Level.ERROR], diags
-    assert [o.ok for o in outcomes] == [True], outcomes
+    assert [o.ok for o in outcomes] == [True, True], outcomes  # the test, then total on its @data
 
 
 @needs_qemu
@@ -103,7 +103,7 @@ def test_runs_on_aarch64(tmp_path: Path) -> None:
     path.write_text(SRC)
     outcomes, diags, _ = testing.run(path, target="aarch64")
     assert not [d for d in diags if d.level is Level.ERROR], diags
-    assert [o.ok for o in outcomes] == [True], outcomes
+    assert [o.ok for o in outcomes] == [True, True], outcomes  # the test, then total on its @data
 
 
 def _asm(f: object) -> str:
@@ -161,3 +161,71 @@ def test_errors() -> None:
     assert "deux registres" in _error("fn f(a: slice<u8> in rdi) {\n}\n")
     assert "réservé" in _error("fn f(a: slice<u8>) {\n    var a_len: u64 = 0\n}\n")
     assert "pas une tranche" in _error("fn f(a: slice<u8>, p: ptr<u8>) {\n    a = p\n}\n")
+
+
+GUARDED = r"""
+@data(a.len = 1000, a = uniform(0, 9))
+fn total(a: slice<u32>) -> u64 {
+    var s: u64 = 0
+    var i: u64 = 0
+    while (i < a.len) {
+        s += a[i]
+        i += 1
+    }
+    return s
+}
+
+@data(a.len = 1000)
+fn overrun(a: slice<u32>) -> u64 {
+    var s: u64 = 0
+    var i: u64 = 0
+    while (i <= a.len) {
+        s += a[i]
+        i += 1
+    }
+    return s
+}
+
+@data(b.len = 1001)
+fn aligned(b: slice<u8> align 16) -> u64 {
+    return b[b.len - 1]
+}
+"""
+
+
+@needs_cc
+def test_a_read_past_the_end_hits_the_protected_page(tmp_path: Path) -> None:
+    path = tmp_path / "g.cl"
+    path.write_text(GUARDED)
+    outcomes, diags, _ = testing.run(path)
+    assert not [d for d in diags if d.level is Level.ERROR], diags
+    by_name = {o.name: o for o in outcomes}
+    assert by_name["@data total"].ok and by_name["@data aligned"].ok
+    bad = by_name["@data overrun"]
+    assert not bad.ok and bad.detail == "accès après la fin de 'a' (a.len = 1000), 0 o plus loin", bad
+    assert by_name["@data aligned"].detail == "'b' : 7 o avant la page protégée (align)"
+
+
+@needs_cc
+def test_no_guard(tmp_path: Path) -> None:
+    path = tmp_path / "g.cl"
+    path.write_text(GUARDED)
+    outcomes, _, _ = testing.run(path, guard=False)
+    assert outcomes == []
+
+
+@needs_qemu
+def test_the_protected_page_on_aarch64(tmp_path: Path) -> None:
+    path = tmp_path / "g.cl"
+    path.write_text(GUARDED)
+    outcomes, _, _ = testing.run(path, target="aarch64")
+    assert [o.ok for o in outcomes] == [True, False, True], outcomes
+
+
+def test_the_simulated_buffer_is_exactly_the_slice() -> None:
+    from cpu_lang.sim import interp
+
+    f = compile_ok(GUARDED).function("total")
+    assert f is not None
+    _, buffers = interp.setup(f, dict(f.data))
+    assert [b.length for b in buffers if b.name == "a_ptr"] == [1000]
