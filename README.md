@@ -737,6 +737,26 @@ $ cpu-lang advise examples/advise.cl
     |---|---|---|
     | 1024 (dans le L1) | 2,51 → 2,39 (−5 %) | 3,78 → 3,13 (−17 %) |
     | 131 072 (3 Mio) | 2,65 → 2,16 (−18 %) | 3,89 → 3,19 (−18 %) |
+  - **l'unswitching** : un `if` dont le test ne change d'aucun tour à l'autre (`mode == 1`,
+    `mode` un paramètre que la boucle n'écrit pas ; ni lecture mémoire, ni appel, ni division)
+    est testé une fois, avant, et la boucle est copiée dans chaque branche, sans lui. Les
+    variables déclarées dans la boucle sont renommées dans la seconde copie (`x_0`). La table
+    compare la boucle telle qu'elle est écrite à la copie de la branche « alors ». La boucle
+    entière doit se réimprimer telle qu'elle est écrite (`reprint.py`) : un commentaire à
+    l'intérieur, une annotation (`@expect`), une forme que le parseur réécrit (`if (o)`
+    devient `if (o != 0)`), et rien n'est proposé. Sur `scale` (un `* 3` ou un `+ 7` selon
+    `mode`, n = 16 384) :
+
+    | | simulé | mesuré |
+    |---|---|---|
+    | Golden Cove | 2,00 → 1,00 | 1,17–1,25 → 1,07 |
+    | Gracemont | 2,00 → 1,20 | 2,24 → 2,24 |
+
+    Le branchement est toujours bien prédit : le P-core le paie peu, et le modèle surestime la
+    boucle d'origine. Sur l'E-core, rien ne change. Ces boucles d'une lecture, d'une
+    écriture et de quelques calculs plafonnent vers 2 cycles par tour (`copy3`, mesuré 2,0 à 2,3,
+    simulé 1,20), alors que des boucles d'additions seules concordent (2,00 contre 2,00, 2,77
+    contre 2,75) : un écart du modèle de Gracemont, à comprendre.
 - **Le gain est celui du modèle** : la réécriture est compilée et ses boucles simulées à
   côté de celles du source tel qu'il est écrit. La table montre la boucle qu'elle change le
   plus. Un gain nul se montre aussi : lire `p[i].value` une fois ne change rien ici, les
@@ -3719,6 +3739,13 @@ src/cpu_lang/
   les appels) (#5)
 - [x] `advise`, infrastructure : def-use (`dataflow.py` : quelle écriture atteint quelle
   lecture, boucles, `break` / `continue`, `match` ; assembleur et sauts : conservateur) (#6)
+- [x] `advise`, infrastructure : réécrire une plage de lignes par un bloc réimprimé depuis
+  l'arbre (`reprint.py` : if / else if / else, while, do-while, for ; refus d'une plage qui ne
+  se réimprime pas telle quelle, commentaire ou annotation) (#8)
+- [x] `advise` : l'unswitching, un `if` invariant testé avant la boucle, une copie par
+  branche (#19)
+- [ ] modèle Gracemont : une boucle qui lit, calcule et écrit (`copy3`) mesurée vers 2,0
+  cycles par tour, simulée 1,20
 - [x] `advise` : trois niveaux, sûre / hypothèse (confirmée par `--apply`) / explication (ce
   que le compilateur fait déjà : la division par une constante) (#10)
 - [x] `advise`, infrastructure : alias (`alias.py` : non / peut / certain, par `noalias`, types

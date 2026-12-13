@@ -386,3 +386,71 @@ def test_an_explanation_shows_its_level_and_cannot_be_applied(tmp_path: Path) ->
     assert "explication" in res.output and "---" not in res.output  # no diff
     res = runner.invoke(app, ["advise", str(path), "--only", "division", "--apply", "1"])
     assert res.exit_code == 1 and "rien à appliquer" in res.output
+
+
+UNSWITCH = """
+@data(n = 1024, mode = 1, a = uniform(0, 255))
+fn scale(a: ptr<u64>, out: ptr<u64>, n: u64, mode: u64) {
+    var i: u64 = 0
+    while (i < n) {
+        var x: u64 = a[i]
+        if (mode == 1) {
+            x = x * 3
+        } else {
+            x = x + 7
+        }
+        out[i] = x
+        i += 1
+    }
+}
+
+test "scale" {
+    var a: [u64; 4]
+    var out: [u64; 4]
+    a[0] = 1
+    a[1] = 2
+    a[2] = 3
+    a[3] = 4
+    scale(a, out, 4, 1)
+    assert(out[2] == 9)
+    scale(a, out, 4, 0)
+    assert(out[2] == 10)
+}
+"""
+
+
+def test_unswitching_copies_the_loop_in_each_branch() -> None:
+    (rw,) = _found(UNSWITCH, "unswitches")
+    assert rw.kind == "unswitching" and "mode == 1" in rw.title and rw.level == "sûre"
+    assert (
+        "    if (mode == 1) {\n        while (i < n) {\n            var x: u64 = a[i]\n            x = x * 3\n"
+        in rw.text
+    )
+    assert "            var x_0: u64 = a[i]\n            x_0 = x_0 + 7\n" in rw.text  # one name per local
+    assert rw.moved == {5: 6}  # the loop of the `then` side, compared with the loop as written
+
+
+@pytest.mark.parametrize(
+    ("old", "new"),
+    [
+        ("if (mode == 1) {", "if (x == 1) {"),  # x changes at each turn
+        ("if (mode == 1) {", "if (a[i] == 1) {"),  # a load
+        ("        out[i] = x\n", "        out[i] = x  // stored\n"),  # a comment inside: not printed back
+        ("        i += 1\n", "        i += 1\n        mode = 0\n"),  # mode written in the loop
+    ],
+)
+def test_unswitching_needs_an_invariant_test_and_a_reprintable_loop(old: str, new: str) -> None:
+    assert not _found(UNSWITCH.replace(old, new), "unswitches")
+
+
+@needs_cc
+def test_unswitching_applied_compiles_and_passes_the_tests(tmp_path: Path) -> None:
+    path = tmp_path / "u.cl"
+    path.write_text(UNSWITCH)
+    (a,) = advise.evaluate(path, GC, kinds={"unswitching"})
+    assert a.ok and a.gain > 0.3, (a.checked, a.gain)  # 2.00 -> 1.00: the branch is gone
+    res = runner.invoke(app, ["advise", str(path), "--only", "unswitching", "--apply", "1"])
+    assert res.exit_code == 0, res.output
+    assert path.read_text() == a.rewrite.text
+    res = runner.invoke(app, ["test", str(path)])
+    assert res.exit_code == 0, res.output

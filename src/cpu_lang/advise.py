@@ -33,7 +33,7 @@ from dataclasses import dataclass, field
 from importlib.resources import files
 from pathlib import Path
 
-from cpu_lang import bench, codegen, effects, exprs, parser, sema, testing, variants
+from cpu_lang import bench, codegen, effects, exprs, parser, reprint, sema, testing, variants
 from cpu_lang import syntax as s
 from cpu_lang.ir import LabelOp, Level, Program
 from cpu_lang.sim import analyze_loop
@@ -66,6 +66,7 @@ class Rewrite:
     diagnostic: str | None = None  # not to apply: what would have to be rewritten by hand, and why
     rounding: bool = False  # a float sum cut in parts: the float result compared within a tolerance
     explanation: bool = False  # no diff: what the compiler already does, in one line (title)
+    moved: dict[int, int] = field(default_factory=dict)  # a loop now on another line: old -> new
 
     @property
     def level(self) -> str:
@@ -937,6 +938,61 @@ def _differ(old: Compiled, new: Compiled, name: str, rounding: bool = False) -> 
     return f"≈ {gap[0]}" if gap else None
 
 
+def _invariant_cond(c: object, kinds: dict[str, str], written: set[str]) -> bool:
+    """A test that gives the same answer at each turn: scalars the loop never writes, constants,
+    pure operations (no load, no call, no division)."""
+    match c:
+        case s.Cond(lhs=lhs, rhs=rhs):
+            return _invariant_cond(lhs, kinds, written) and _invariant_cond(rhs, kinds, written)
+        case s.BoolOp(lhs=lhs, rhs=rhs):
+            return _invariant_cond(lhs, kinds, written) and _invariant_cond(rhs, kinds, written)
+        case s.Not(cond=inner):
+            return _invariant_cond(inner, kinds, written)
+        case s.Imm() | s.FloatLit():
+            return True
+        case _:
+            return _invariant(c, kinds, written)
+
+
+def unswitches(module: s.Module, lines: list[str]) -> Iterator[Rewrite]:
+    """A loop whose body tests a condition no turn changes (`if (mode == 1)`, mode a parameter):
+    the test once, before, and a copy of the loop in each branch, without it. The branch goes,
+    and each copy is simpler (only the code of its side). The loop and the if must print back
+    as they are written (reprint.py): no comment inside, no annotation."""
+    for f in _own_functions(module):
+        if effects.of(f.body).addresses:
+            continue  # &x: a call in the loop could change what the test reads
+        kinds = _kinds(f)
+        for loop in _loops(f.body):
+            written = _assigned(loop)
+            at = reprint.span(lines, loop)
+            if written is None or at is None:
+                continue
+            for k, st in enumerate(loop.body):
+                if not isinstance(st, s.If) or not _invariant_cond(st.cond, kinds, written):
+                    continue
+                before, after = loop.body[:k], loop.body[k + 1 :]
+                then = dataclasses.replace(loop, body=(*before, *st.then, *after))
+                other: object = dataclasses.replace(loop, body=(*before, *st.orelse, *after))
+                taken: set[str] = set()
+                for decl in [n for n in _nodes(other) if isinstance(n, s.VarDecl)]:
+                    fresh = _fresh(f, f"{decl.name}_", taken)  # a function's locals: one name each
+                    other = _replace(
+                        _replace(other, s.Name(decl.name), s.Name(fresh)), decl, dataclasses.replace(decl, name=fresh)
+                    )
+                assert isinstance(other, (s.Loop, s.For, s.While))
+                split = dataclasses.replace(st, then=(then,), orelse=(other,))
+                out = reprint.replace(lines, at, (split,))
+                if out is None:
+                    continue
+                text, inserted, removed = out
+                title = f"tester {st.cond} une fois, avant la boucle ligne {loop.line} (une copie par branche)"
+                yield Rewrite(
+                    "unswitching", title, f.name, text, inserted, removed=removed, moved={loop.line: at.start + 1}
+                )
+                break  # one at a time: the next is proposed once this one is applied
+
+
 def divisions(module: s.Module, lines: list[str]) -> Iterator[Rewrite]:
     """An unsigned division by a constant in a loop: nothing to rewrite, the compiler already
     multiplies by the inverse (Granlund-Montgomery: mul, shr) or shifts (a power of two). Said
@@ -981,6 +1037,7 @@ def evaluate(path: Path, ua: Uarch, *, kinds: set[str] | None = None) -> list[Ad
         *tails(module, lines),
         *unrolls(module, lines),
         *arrays(module, lines),
+        *unswitches(module, lines),
         *divisions(module, lines),
     ]
     found = [r for r in found if kinds is None or r.kind in kinds]
@@ -1013,7 +1070,7 @@ def _best(old: Compiled, new: Compiled, rw: Rewrite) -> tuple[LoopCost | None, f
     for (name, line), cycles in old.costs.items():
         if rw.function is not None and name != rw.function:
             continue
-        after = new.costs.get((name, rw.new_line(line)))
+        after = new.costs.get((name, rw.moved.get(line, rw.new_line(line))))
         if after is None or (rw.kind == "tail" and abs(after - cycles) < 1e-9):
             continue  # a tail call changes only the loops on the way to it: not the others
         if rw.unrolled is not None and (name, line) == rw.unrolled[:2]:
