@@ -71,6 +71,7 @@ class Rewrite:
     assumption: str | None = None  # legal under this hypothesis only (noalias, ...): confirmed by --apply
     fused: tuple[int, int] | None = None  # two loops made one: (kept loop's line, merged loop's line)
     compared: int | None = None  # only this loop's cost tells the gain (the others change trip count)
+    copy: str | None = None  # the loops' new cost is read in this function (a versioned copy)
 
     @property
     def level(self) -> str:
@@ -818,11 +819,13 @@ def _lanewise(e: object, i: str, elem: str, kinds: dict[str, str], written: set[
     return None
 
 
-def _counter_loop(block: tuple[s.Stmt, ...], k: int) -> tuple[str, s.Expr, s.Assign] | None:
-    """block[k] a `while (i < n) { ... i += 1 }` whose i starts at 0 just before it (a `var i:
-    u64 = 0` or `i = 0`): (i, n, its step)."""
+def _counter_loop(
+    block: tuple[s.Stmt, ...], k: int, loops: tuple[type, ...] = (s.While,)
+) -> tuple[str, s.Expr, s.Assign] | None:
+    """block[k] a `while (i < n) { ... i += 1 }` (or, among `loops`, a `do { ... } while (i <
+    n)`) whose i starts at 0 just before it (a `var i: u64 = 0` or `i = 0`): (i, n, its step)."""
     loop = block[k]
-    if not isinstance(loop, s.While) or k == 0 or len(loop.body) < 2:
+    if not isinstance(loop, (s.While, s.Loop)) or not isinstance(loop, loops) or k == 0 or len(loop.body) < 2:
         return None
     first, step = block[k - 1], loop.body[-1]
     if isinstance(first, s.VarDecl) and first.init == s.Imm(0) and first.kind == "u64":
@@ -1004,6 +1007,141 @@ def interchanges(module: s.Module, lines: list[str]) -> Iterator[Rewrite]:
                     f"parcourt une ligne (sur {j}) au lieu d'une colonne (sur {i})"
                 )
                 yield Rewrite("échange", title, f.name, text, rounding=floats, compared=li.line)
+
+
+def _extents(f: s.Function) -> tuple[dict[str, s.Expr], set[str]] | None:
+    """How many elements each pointer parameter is touched over, as an expression of the
+    parameters (`n`, `n + 1`, `3`), and the bounds of do-while loops (run once even at 0);
+    None if one access is beyond that (an index computed, a counter not bounded by a parameter)."""
+    params = {p.name for p in f.params}
+    pointers = {p.name for p in f.params if p.kind.startswith("ptr")}
+    counters: dict[str, str] = {}
+    once: set[str] = set()
+    for block in _blocks(f.body):
+        for k in range(len(block)):
+            found = _counter_loop(block, k, (s.While, s.Loop))
+            if found is None:
+                continue
+            i, n, _ = found
+            if not isinstance(n, s.Name) or n.ident not in params or i in counters:
+                return None
+            counters[i] = n.ident
+            if isinstance(block[k], s.Loop):
+                once.add(n.ident)
+    written = effects.written(f.body)
+    if written is None or any(c in written for c in counters.values()):
+        return None
+    reach: dict[str, tuple[str | None, int]] = {}  # pointer -> (bound or None, constant)
+    for node in _nodes(f.body):
+        if isinstance(node, s.Name) and node.ident in pointers:
+            return None  # the pointer itself used (passed on, compared): its reach unknown
+        if not isinstance(node, s.Index) or node.base not in pointers:
+            continue
+        index = node.index
+        bound: str | None
+        if isinstance(index, s.Imm):
+            bound, extra = None, index.value + 1
+        elif isinstance(index, s.Name) and index.ident in counters:
+            bound, extra = counters[index.ident], 0
+        elif (
+            isinstance(index, s.BinOp)
+            and index.op == "+"
+            and isinstance(index.lhs, s.Name)
+            and index.lhs.ident in counters
+            and isinstance(index.rhs, s.Imm)
+        ):
+            bound, extra = counters[index.lhs.ident], index.rhs.value
+        else:
+            return None
+        old = reach.get(node.base)
+        if old is not None and old[0] is not None and bound is not None and old[0] != bound:
+            return None
+        if old is not None:
+            bound, extra = bound or old[0], max(extra, old[1])
+        reach[node.base] = (bound, extra)
+    out: dict[str, s.Expr] = {}
+    for name, (bound, extra) in reach.items():
+        if bound is None:
+            out[name] = s.Imm(extra)
+        else:
+            out[name] = s.Name(bound) if extra == 0 else s.BinOp("+", s.Name(bound), s.Imm(extra))
+    return out, once
+
+
+def _fn_line(lines: list[str], f: s.Function) -> int | None:
+    """The line of `fn name(... {`, from f.line (its first decorator) on; None if the header
+    takes more than one line."""
+    for k in range(f.line, min(f.line + 8, len(lines)) + 1):
+        code = _code(lines[k - 1])
+        if code.startswith(f"fn {f.name}("):
+            return k if code.endswith("{") else None
+    return None
+
+
+def versions(module: s.Module, lines: list[str], path: Path) -> Iterator[Rewrite]:
+    """Loop versioning (LLVM's): what `noalias` would let through, without the hypothesis. A
+    copy of the function with the noalias and what it unlocks (`f_apart`), called when a test
+    at run time finds the buffers apart (`out + n <= k || k + 3 <= out`, each pointer against
+    the others, over the elements the loops touch); the original body otherwise. One test per
+    call; the gain is the copy's loop."""
+    for rw in noaliases(module, lines, path):
+        f = next((g for g in _own_functions(module) if g.name == rw.function), None)
+        if f is None or not f.body or not _alone(lines, f.body[0]):
+            continue
+        header = _fn_line(lines, f)
+        if header is None:
+            continue
+        reach = _extents(f)
+        if reach is None:
+            continue
+        extents, once = reach
+        target = rw.title.split(" noalias", 1)[0]
+        if target not in extents or len(extents) < 2:
+            continue
+        name = f"{f.name}_apart"
+        if name in {g.name for g in module.functions}:
+            continue
+        other = parser.parse(rw.text, expand=False, base=path.parent)
+        g = next(g for g in _own_functions(other) if g.name == f.name)
+        new_lines = rw.text.split("\n")
+        new_header = _fn_line(new_lines, g)
+        if new_header is None:
+            continue
+        end = _braced(new_lines, new_header)
+        old_end = _braced(lines, header)
+        if end is None or old_end is None:
+            continue
+        copy = new_lines[new_header - 1 : end]
+        copy[0] = copy[0].replace(f"fn {f.name}(", f"fn {name}(", 1)
+        tests = [
+            f"{target} + {extents[target]} <= {q} || {q} + {extents[q]} <= {target}"
+            for q in sorted(extents)
+            if q != target
+        ]
+        guard = " && ".join(f"({c})" if len(tests) > 1 else c for c in tests)
+        if once:
+            guard = " && ".join([*(f"{n} > 0" for n in sorted(once)), f"({guard})" if len(tests) == 1 else guard])
+        pad = _indent(lines[f.body[0].line - 1])
+        args = ", ".join(p.name for p in f.params)
+        call = [f"{pad}return {name}({args})"] if f.ret else [f"{pad}{name}({args})", f"{pad}return"]
+        head = [f"{pad}if ({guard}) {{", *("    " + c for c in call), f"{pad}}}"]
+        changes = {
+            header: [lines[header - 1], *head],
+            old_end: [lines[old_end - 1], "", *copy],
+        }
+        text = _edit(lines, changes, {})
+        shift = len(head)
+        start = old_end + shift + 2  # the copy's first line
+        moved = {}
+        for loop in (x for x in _nodes(f.body) if isinstance(x, (s.While, s.Loop))):
+            moved[loop.line] = rw.new_line(loop.line) - new_header + start
+        extra = rw.assumption.split(", ", 1)[1] if rw.assumption and ", " in rw.assumption else None
+        what = rw.title.split(" noalias, puis : ", 1)[1]
+        title = f"{name} : {what}, appelée si {target} ne chevauche pas {', '.join(sorted(set(extents) - {target}))}"
+        yield Rewrite(
+            "version", title, f.name, text, [header + 1] * shift + [old_end + 1] * (len(copy) + 1),
+            moved=moved, assumption=extra, copy=name,
+        )  # fmt: skip
 
 
 def vectorizations(module: s.Module, lines: list[str]) -> Iterator[Rewrite]:
@@ -2399,6 +2537,7 @@ def evaluate(path: Path, ua: Uarch, *, kinds: set[str] | None = None) -> list[Ad
         *vectorizations(module, lines),
         *fusions(module, lines),
         *interchanges(module, lines),
+        *versions(module, lines, path),
         *unswitches(module, lines),
         *dead_code(module, lines),
         *divisions(module, lines),
@@ -2412,7 +2551,7 @@ def evaluate(path: Path, ua: Uarch, *, kinds: set[str] | None = None) -> list[Ad
         if rw.explanation:
             continue  # nothing compiled, nothing checked
         try:
-            new = _compile(rw.text, path, ua, None if rw.function is None else {rw.function})
+            new = _compile(rw.text, path, ua, None if rw.function is None else {rw.function, rw.copy or rw.function})
         except (AdviseError, parser.ParseError) as e:
             advice.error = str(e)
             continue
@@ -2435,7 +2574,7 @@ def _best(old: Compiled, new: Compiled, rw: Rewrite) -> tuple[LoopCost | None, f
             continue
         if rw.compared is not None and line != rw.compared:
             continue
-        after = new.costs.get((name, rw.moved.get(line, rw.new_line(line))))
+        after = new.costs.get((rw.copy or name, rw.moved.get(line, rw.new_line(line))))
         if after is None or (rw.kind == "tail" and abs(after - cycles) < 1e-9):
             continue  # a tail call changes only the loops on the way to it: not the others
         if rw.unrolled is not None and (name, line) == rw.unrolled[:2]:

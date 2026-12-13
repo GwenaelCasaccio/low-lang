@@ -671,12 +671,13 @@ $ cpu-lang advise examples/advise.cl
   10   acc : 2 variable(s) au lieu d'un tableau en pile ... moments:177     1.83 → 1.17   +36%   ✔ ...                                        sûre
   11   fusionner les boucles lignes 271 et 276 : un...  two_passes:271  1.98 → 1.32   +33%   ✔ ...                                        hypothèse
   12   i * a, i * b : une addition par tour au lieu d'une ...  stamps:100      2.00 → 1.51   +25%   ✔ ...                                        sûre
-  13   p : 2 champ(s) sur 3 lu(s) (value, weight), ...         weighted:35     2.31 → 2.00   +14%   ✔ 1 test(s)                                  hypothèse
-  14   out noalias, puis : lire k[0], k[1], k[2] une fois ...  rescale:126     1.32 → 1.16   +12%   ✔ ...                                        hypothèse
-  15   @inline sur clamp, appelée dans la boucle ligne 55      clamped_sum:55 16.77 → 14.96  +11%   ✔ ...                                        sûre
-  16   lire p[0].scale, p[0].bias, p[0].shift une fois, ...    affine_sum:74   1.33 → 1.20   +10%   ✔ ...                                        sûre
+  15   p : 2 champ(s) sur 3 lu(s) (value, weight), ...         weighted:35     2.31 → 2.00   +14%   ✔ 1 test(s)                                  hypothèse
+  16   out noalias, puis : lire k[0], k[1], k[2] une fois ...  rescale:126     1.32 → 1.16   +12%   ✔ ...                                        hypothèse
+  17   rescale_apart : lire k[0], k[1], k[2] une ...  rescale:126     1.32 → 1.17   +11%   ✔ ...                                        sûre
+  18   @inline sur clamp, appelée dans la boucle ligne 55      clamped_sum:55 16.77 → 14.96  +11%   ✔ ...                                        sûre
+  19   lire p[0].scale, p[0].bias, p[0].shift une fois, ...    affine_sum:74   1.33 → 1.20   +10%   ✔ ...                                        sûre
    ...
-  41   struct Sample : champs du plus grand au plus petit ...  weighted:35     2.31 → 2.33    -1%   ✔ 1 test(s)                                  hypothèse
+  42   struct Sample : champs du plus grand au plus petit ...  weighted:35     2.31 → 2.33    -1%   ✔ 1 test(s)                                  hypothèse
 9. sortir scale * bias + 1 de la boucle ligne 23 (calculé une fois, avant)
 @@ -22,4 +22,5 @@
      var i: u64 = 0
@@ -769,6 +770,18 @@ $ cpu-lang advise examples/advise.cl
     boucle d'origine. Sur l'E-core, rien ne change : les deux boucles chevauchent deux
     fenêtres de 32 octets, et Gracemont en charge une par cycle (voir le modèle Gracemont ;
     le modèle annonçait d'abord 2,00 → 1,20, avant que cette règle y soit).
+  - **une version** (le *loop versioning* de LLVM) : ce que `noalias` débloquerait, sans
+    l'hypothèse. La fonction reçoit une copie, `rescale_apart`, avec le `noalias` et la
+    réécriture qu'il permet. L'original l'appelle quand un test à l'exécution montre que
+    les tampons ne se chevauchent pas : chaque pointeur écrit contre les autres, sur les
+    éléments que les boucles touchent (`out + n <= k || k + 3 <= out`). Sinon, c'est le
+    corps d'origine qui tourne. Un `do … while` touche `out[0]` même à n = 0 : la copie
+    n'est alors appelée que si `n > 0`. Il n'y a qu'un test par appel. L'étendue de chaque
+    accès doit s'écrire avec les paramètres : `p[3]`, `p[i]` avec `i < n`, `p[i + 1]`. Un
+    `p[2 * i]` ou un pointeur passé à une autre fonction empêchent la proposition. Le gain
+    se lit sur la boucle de la copie (`Rewrite.copy`). `rescale` : simulé Golden Cove
+    1,32 → 1,17, Gracemont 1,99 → 2,03 ; mesuré avec `--method tsc`, par élément,
+    2,05 → 1,48 et 2,24 → 2,24 ;
   - **un échange de boucles** : deux boucles imbriquées dont l'intérieure parcourt une
     colonne (`k = 64 * i + j`, `i` le compteur intérieur : une ligne plus loin à chaque
     tour, donc une nouvelle ligne de cache). Les boucles sont échangées, et l'intérieure
@@ -4062,6 +4075,8 @@ src/cpu_lang/
 - [x] `advise` : dévirtualisation d'une variable locale de type `fn` (#28)
 - [x] `advise` : un comptage, une somme, un max écrits à la main deviennent la réduction
   du langage (#17)
+- [x] `advise` : une copie `noalias` appelée après un test de chevauchement à l'exécution
+  (*loop versioning*, #22)
 - [x] `advise` : échange de deux boucles imbriquées qui parcourent une colonne (#21)
 - [x] `advise` : fusion de deux boucles sur le même intervalle (#20) ; la fission reste à
   faire (#172)

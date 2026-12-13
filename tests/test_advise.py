@@ -116,7 +116,7 @@ def test_the_example_four_rewrites_checked() -> None:
         "chargement", "constante", "déroulage", "dévirtualisation", "froid", "fusion", "idiome", "inline",
         "invariant",
         "lecture invariante", "noalias", "réduction de force", "sans branchement", "spécialisation", "sroa",
-        "struct", "table", "tableaux", "vectorisation", "échange",
+        "struct", "table", "tableaux", "vectorisation", "version", "échange",
     ]  # fmt: skip
     assert kinds.count("déroulage") == 20  # scaled_sum, weighted, tens, stamps, spread, moments, axpy, two_passes,
     # col_sum
@@ -1544,3 +1544,40 @@ def test_nested_loops_walking_a_column_are_interchanged(tmp_path: Path) -> None:
     assert "            j += 1\n        }\n        i += 1\n" in rw.text
     assert a.before is not None and a.before.line == 8  # the inner loop, per element
     assert a.ok and a.gain > 0.5, (a.checked, a.gain)  # 3.37 -> 1.00
+
+
+VERSIONS = """
+@data(n = 4096, a = uniform(0, 255), k = uniform(1, 4))
+fn rescale(a: ptr<u64>, k: ptr<u64>, out: ptr<u64>, n: u64) {
+    var i: u64 = 0
+    do {
+        out[i] = a[i] * k[0] + k[1] >> k[2]
+        i += 1
+    } while (i < n)
+}
+
+@data(n = 4096, m = 2048, a = uniform(0, 255), k = uniform(1, 4))
+fn spaced(a: ptr<u64>, k: ptr<u64>, out: ptr<u64>, n: u64, m: u64) {
+    var i: u64 = 0
+    while (i < m) {
+        out[2 * i] = a[i] * k[0] + k[1]
+        i += 1
+    }
+}
+"""
+
+
+@needs_cc
+def test_a_noalias_copy_is_called_after_a_run_time_overlap_test(tmp_path: Path) -> None:
+    path = tmp_path / "v.cl"
+    path.write_text(VERSIONS)
+    (a,) = advise.evaluate(path, GC, kinds={"version"})
+    # spaced: out[2 * i], how far it reaches is not written in the parameters
+    rw = a.rewrite
+    assert rw.function == "rescale" and rw.copy == "rescale_apart" and rw.level == "sûre"
+    # a do-while touches out[0] even at n = 0: the copy only from n > 0
+    assert "    if (n > 0 && (out + n <= a || a + n <= out) && (out + n <= k || k + 3 <= out)) {\n" in rw.text
+    assert "        rescale_apart(a, k, out, n)\n        return\n    }\n" in rw.text
+    assert "fn rescale_apart(a: ptr<u64>, k: ptr<u64>, out: ptr<u64> noalias, n: u64) {" in rw.text
+    assert a.before is not None and a.before.function == "rescale"
+    assert a.ok and a.gain > 0.1, (a.checked, a.gain)  # k[0], k[1], k[2] read once, in the copy: 1.32 -> 1.17
