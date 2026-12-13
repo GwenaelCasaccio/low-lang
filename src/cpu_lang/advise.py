@@ -755,6 +755,51 @@ def specializations(module: s.Module, lines: list[str]) -> Iterator[Rewrite]:
                     yield Rewrite("spécialisation", title, g.name, text, [end + 1] * len(copy))
 
 
+def devirtualizations(module: s.Module, lines: list[str]) -> Iterator[Rewrite]:
+    """`var h: fn(u64) -> u64 = &twice`, h never assigned again nor its address taken: its calls
+    `h(x)` become `twice(x)`, a direct call. The compiler then knows which registers the callee
+    writes (an unknown callee clobbers every caller-saved one), and the predictor has no
+    indirect target to guess. A direct call can also be inlined next (`@inline`)."""
+    functions = {f.name for f in module.functions}
+    for f in _own_functions(module):
+        du = dataflow.analyze(f)
+        if not du.exact:
+            continue
+        for decl in _nodes(f.body):
+            if not (
+                isinstance(decl, s.VarDecl)
+                and decl.kind.startswith("fn(")
+                and isinstance(decl.init, s.Ref)
+                and isinstance(decl.init.target, s.Name)
+                and decl.init.target.ident in functions
+                and decl.name not in du.escaped
+            ):
+                continue
+            if sum(1 for d in du.defs if d.var == decl.name) != 1:
+                continue  # h = &other somewhere
+            h, target = decl.name, decl.init.target.ident
+            if any(isinstance(n, s.Name) and n.ident == h for n in _nodes(f.body)):
+                continue  # h passed on, or stored: its value leaves the function
+            statements = [
+                st
+                for st in _nodes(f.body)
+                if isinstance(st, (s.Assign, s.VarDecl, s.Return, s.CallStmt))
+                and any(isinstance(n, s.FnCall) and n.fn == h for n in _nodes(st))
+            ]
+            if not statements or not all(_alone(lines, st) for st in statements):
+                continue
+            changes = {}
+            for st in statements:
+                new: object = st
+                for call in {n for n in _nodes(st) if isinstance(n, s.FnCall) and n.fn == h}:
+                    new = _replace(new, call, dataclasses.replace(call, fn=target, via=None))
+                changes[st.line] = [_indent(lines[st.line - 1]) + str(new)]
+            text = _edit(lines, changes, {})
+            where = ", ".join(str(st.line) for st in statements)
+            title = f"{h}(...) appelle toujours {target} : un appel direct (ligne {where})"
+            yield Rewrite("dévirtualisation", title, f.name, text)
+
+
 RARE = 0.05  # an if true at most once in 20 turns: its block is the cold path
 
 
@@ -1973,6 +2018,7 @@ def evaluate(path: Path, ua: Uarch, *, kinds: set[str] | None = None) -> list[Ad
         *scalar_replacements(module, lines),
         *cold_paths(module, lines, original),
         *specializations(module, lines),
+        *devirtualizations(module, lines),
         *unswitches(module, lines),
         *dead_code(module, lines),
         *divisions(module, lines),

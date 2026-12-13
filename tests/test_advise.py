@@ -113,15 +113,18 @@ def test_the_example_four_rewrites_checked() -> None:
     found = advise.evaluate(EXAMPLE, GC)
     kinds = [a.rewrite.kind for a in found]
     assert sorted(set(kinds)) == [
-        "chargement", "constante", "déroulage", "froid", "inline", "invariant", "lecture invariante",
-        "noalias", "réduction de force", "sans branchement", "spécialisation", "sroa", "struct", "table", "tableaux",
+        "chargement", "constante", "déroulage", "dévirtualisation", "froid", "inline", "invariant",
+        "lecture invariante", "noalias", "réduction de force", "sans branchement", "spécialisation", "sroa",
+        "struct", "table", "tableaux",
     ]  # fmt: skip
     assert kinds.count("déroulage") == 12  # scaled_sum, weighted, tens, stamps, spread, moments: ×2, ×4
     assert found[0].rewrite.kind == "table" and found[0].gain > 0.8  # costs: 26.4 -> 2.0
     assert found[1].rewrite.kind == "sans branchement" and found[1].gain > 0.8  # clipped: 13.2 -> 1.49
     assert found[2].rewrite.kind == "constante" and found[2].gain > 0.8  # tens: div -> mul, 10 -> 1.67
     assert found[3].rewrite.kind == "spécialisation" and found[3].gain > 0.7  # histo: bucket_10, 20 -> 3.75
-    assert found[4].rewrite.kind == "invariant" and found[4].gain > 0.4  # 2.0 -> 1.0 cycles
+    # doubled: h -> twice, 3.0 -> 1.5; scaled_sum: the invariant, 2.0 -> 1.0 (the same gain)
+    assert {found[4].rewrite.kind, found[5].rewrite.kind} == {"dévirtualisation", "invariant"}
+    assert found[4].gain > 0.4 and found[5].gain > 0.4
     applied = [a for a in found if a.rewrite.diagnostic is None]
     assert all(a.ok for a in applied), [(a.rewrite.title, a.checked) for a in applied]
     (arrays,) = [a for a in found if a.rewrite.kind == "tableaux"]
@@ -1252,3 +1255,53 @@ def test_a_constant_argument_gives_a_specialized_copy(tmp_path: Path) -> None:
     assert "\nfn bucket_10(x: u64) -> u64 {\n    comptime width = 10\n    return x / width + x % width\n}\n" in rw.text
     assert "        s += bucket_10(a[i])\n        s += shrink(a[i], 10)\n" in rw.text
     assert a.ok and a.gain > 0.2, (a.checked, a.gain)  # two of its divisions by a constant: multiplications
+
+
+DEVIRT = """
+fn twice(x: u64) -> u64 {
+    return x + x
+}
+
+fn thrice(x: u64) -> u64 {
+    return x * 3
+}
+
+@data(n = 4096, a = uniform(0, 1000))
+fn local(a: ptr<u64>, n: u64) -> u64 {
+    var h: fn(u64) -> u64 = &twice
+    var s: u64 = 0
+    var i: u64 = 0
+    while (i < n) {
+        s += h(a[i])
+        i += 1
+    }
+    return s
+}
+
+@data(n = 4096, a = uniform(0, 1000))
+fn switched(a: ptr<u64>, n: u64) -> u64 {
+    var h: fn(u64) -> u64 = &twice
+    var s: u64 = 0
+    var i: u64 = 0
+    while (i < n) {
+        s += h(a[i])
+        if (s > 100000) {
+            h = &thrice
+        }
+        i += 1
+    }
+    return s
+}
+"""
+
+
+@needs_cc
+def test_a_call_through_a_known_pointer_becomes_direct(tmp_path: Path) -> None:
+    path = tmp_path / "d.cl"
+    path.write_text(DEVIRT)
+    (a,) = advise.evaluate(path, GC, kinds={"dévirtualisation"})
+    # switched: h changes in the loop
+    rw = a.rewrite
+    assert rw.function == "local" and rw.title.startswith("h(...) appelle toujours twice")
+    assert "        s += twice(a[i])\n" in rw.text and "        s += h(a[i])\n        if" in rw.text
+    assert a.ok and a.gain > 0.3, (a.checked, a.gain)  # 3.00 -> 1.50 simulated; measured 4.63 -> 2.32

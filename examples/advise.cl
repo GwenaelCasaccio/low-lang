@@ -223,6 +223,23 @@ fn histo(a: ptr<u64>, n: u64) -> u64 {
     return s
 }
 
+// h vaut toujours &twice : un appel indirect, tous les registres caller-saved perdus
+fn twice(x: u64) -> u64 {
+    return x + x
+}
+
+@data(n = 4096, a = uniform(0, 1000))
+fn doubled(a: ptr<u64>, n: u64) -> u64 {
+    var h: fn(u64) -> u64 = &twice
+    var s: u64 = 0
+    var i: u64 = 0
+    while (i < n) {
+        s += h(a[i])
+        i += 1
+    }
+    return s
+}
+
 test "les trois sommes" {
     var a: [u64; 4]
     a[0] = 1
@@ -260,4 +277,5 @@ test "les trois sommes" {
     assert(moments(a, 2) == 601 + 1 + 360000)
     assert(guarded(a, 2, 500) == 1 + 1 + 600 / 7 + 1)
     assert(histo(a, 2) == 0 + 1 + 60 + 0)
+    assert(doubled(a, 2) == 1202)
 }
