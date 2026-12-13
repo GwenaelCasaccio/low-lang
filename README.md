@@ -3707,6 +3707,8 @@ src/cpu_lang/
 - [x] `advise`, infrastructure : un module d'effets commun (`effects.py` : écritures, lectures et
   écritures mémoire, appels, assembleur, pièges, `&x` ; fonctions pures et `const` à travers
   les appels) (#5)
+- [x] `advise`, infrastructure : def-use (`dataflow.py` : quelle écriture atteint quelle
+  lecture, boucles, `break` / `continue`, `match` ; assembleur et sauts : conservateur) (#6)
 - [x] Défauts en rafales : le coût ne dépend plus de la phase de la fenêtre mesurée ; prefetcher
   de page suivante sur Golden Cove
 - [x] Gracemont : la structure de 16 octets mesurée plus lente venait de `lea r, [i*2]` (sans
