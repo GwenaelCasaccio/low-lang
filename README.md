@@ -659,13 +659,15 @@ source, avec son gain simulé et ce qui l'a vérifiée. Rien ne change sans `--a
 ```
 $ cpu-lang advise examples/advise.cl
   n°   réécriture                                              boucle            c/itér.   gain   vérifiée                                     niveau
-   1   sortir scale * bias + 1 de la boucle ligne 23           scaled_sum:23   2.00 → 1.00   +50%   ✔ 1 test(s), 4 fonction(s) sur leurs @data   sûre
-   2   p : 2 champ(s) sur 3 lu(s) (value, weight), ...         weighted:35     2.31 → 2.00   +14%   ✔ 1 test(s)                                  hypothèse
-   3   @inline sur clamp, appelée dans la boucle ligne 55      clamped_sum:55 16.77 → 14.96  +11%   ✔ ...                                        sûre
-   4   lire p[0].scale, p[0].bias, p[0].shift une fois, ...    affine_sum:74   1.33 → 1.20   +10%   ✔ ...                                        sûre
+   1   d ne change jamais : comptime d = 10 (ligne 86)         tens:87        10.00 → 1.67   +83%   ✔ 1 test(s), 6 fonction(s) sur leurs @data   sûre
+   2   sortir scale * bias + 1 de la boucle ligne 23           scaled_sum:23   2.00 → 1.00   +50%   ✔ ...                                        sûre
+   3   i * a, i * b : une addition par tour au lieu d'une ...  stamps:100      2.00 → 1.51   +25%   ✔ ...                                        sûre
+   4   p : 2 champ(s) sur 3 lu(s) (value, weight), ...         weighted:35     2.31 → 2.00   +14%   ✔ 1 test(s)                                  hypothèse
+   5   @inline sur clamp, appelée dans la boucle ligne 55      clamped_sum:55 16.77 → 14.96  +11%   ✔ ...                                        sûre
+   6   lire p[0].scale, p[0].bias, p[0].shift une fois, ...    affine_sum:74   1.33 → 1.20   +10%   ✔ ...                                        sûre
    ...
-   8   struct Sample : champs du plus grand au plus petit ...  weighted:35     2.31 → 2.33    -1%   ✔ 1 test(s)                                  hypothèse
-1. sortir scale * bias + 1 de la boucle ligne 23 (calculé une fois, avant)
+  15   struct Sample : champs du plus grand au plus petit ...  weighted:35     2.31 → 2.33    -1%   ✔ 1 test(s)                                  hypothèse
+2. sortir scale * bias + 1 de la boucle ligne 23 (calculé une fois, avant)
 @@ -22,4 +22,5 @@
      var i: u64 = 0
 +    var inv0: u64 = scale * bias + 1
@@ -674,7 +676,7 @@ $ cpu-lang advise examples/advise.cl
 +        s += a[i] * inv0
 ```
 
-- **Sept réécritures**, pour commencer :
+- **Les réécritures** :
   - **un invariant de boucle** : un calcul dont aucune variable ne change dans la boucle est
     fait une fois, avant elle. Seulement `+ - * & | ^ << >> min max` et les conversions : une
     division pourrait faire planter le programme avant une boucle qui ne tourne jamais.
@@ -757,6 +759,25 @@ $ cpu-lang advise examples/advise.cl
     boucle d'origine. Sur l'E-core, rien ne change : les deux boucles chevauchent deux
     fenêtres de 32 octets, et Gracemont en charge une par cycle (voir le modèle Gracemont ;
     le modèle annonçait d'abord 2,00 → 1,20, avant que cette règle y soit).
+  - **une réduction de force** : `i * k` dans une boucle dont le compteur avance par
+    `i += 1` (dernière instruction du corps, pas de `continue`, `i` écrit nulle part
+    ailleurs) : une multiplication par tour. Une variable `ix0 = i * k`, posée avant la
+    boucle et avancée de `k` avec `i`, la remplace par une addition. C'est juste même en
+    débordement : `(i + 1) * k = i * k + k` modulo 2^64. Pas de proposition pour
+    `i * 4` ni pour `a[3*i]` : l'adresse ou un `lea` les calculent gratuitement. Pas de
+    proposition non plus sous `overflow check`, ni dans un `for` (son pas est dans le
+    latch : pas encore traité). Le langage n'accepte pas `a[i * k]` avec `k` variable ;
+    l'indice `a[16 * i]`, lui, coûte un `imul` et est proposé. `stamps`
+    (`examples/advise.cl`, deux produits) et `mixes` (trois produits), n = 4096 :
+
+    | | simulé | mesuré |
+    |---|---|---|
+    | `stamps`, Golden Cove | 2,00 → 1,51 | 2,00 → 1,50 |
+    | `stamps`, Gracemont | 2,88 → 2,04 | 2,91 → 2,00 |
+    | `mixes`, Golden Cove | 3,00 → 1,84 | 3,00 → 2,00 |
+    | `mixes`, Gracemont | 3,91 → 2,75 | 3,60 → 2,46 |
+
+    Le modèle a raison ici : `imul` ne passe que par un port (le port 1) ;
   - **une constante** : `var d: u64 = 10` jamais réaffectée (`dataflow.py` : sa seule
     définition, son adresse jamais prise) devient `comptime d = 10` ; `global G: u64 = 5`
     qu'aucune fonction ni aucun test du module n'écrit devient `const G = 5`. C'est une
@@ -3832,6 +3853,8 @@ src/cpu_lang/
 - [x] `advise` : les lectures invariantes sorties de la boucle, sûres ou sous hypothèse (#15)
 - [x] `advise` : une valeur qui ne change jamais devient `comptime` (locale) ou `const`
   (globale, hypothèse) (#14)
+- [x] `advise` : réduction de force, `i * k` remplacé par une variable avancée de `k` (#12) ;
+  la comparaison à une fin (LFTR) et les boucles `for` restent à faire
 - [ ] modèle Gracemont : `div r64` par tour, 20 cycles mesurés (`tens` de `examples/advise.cl`),
   9 simulés
 - [x] `bench` : une fonction nommée comme une variable locale du harnais (`f`, `p`) ne

@@ -112,9 +112,10 @@ def test_the_example_four_rewrites_checked() -> None:
     found = advise.evaluate(EXAMPLE, GC)
     kinds = [a.rewrite.kind for a in found]
     assert sorted(set(kinds)) == [
-        "chargement", "constante", "déroulage", "inline", "invariant", "lecture invariante", "struct", "tableaux",
+        "chargement", "constante", "déroulage", "inline", "invariant", "lecture invariante",
+        "réduction de force", "struct", "tableaux",
     ]  # fmt: skip
-    assert kinds.count("déroulage") == 6  # scaled_sum, weighted, tens: ×2 and ×4 (clamped_sum calls)
+    assert kinds.count("déroulage") == 8  # scaled_sum, weighted, tens, stamps: ×2 and ×4 (clamped_sum calls)
     assert found[0].rewrite.kind == "constante" and found[0].gain > 0.8  # tens: div -> mul, 10 -> 1.67
     assert found[1].rewrite.kind == "invariant" and found[1].gain > 0.4  # 2.0 -> 1.0 cycles
     applied = [a for a in found if a.rewrite.diagnostic is None]
@@ -771,3 +772,64 @@ def test_a_constant_turns_a_division_into_a_multiplication(tmp_path: Path) -> No
     found = {a.rewrite.title.split(" ")[0]: a for a in advise.evaluate(path, GC, kinds={"constante"})}
     assert all(a.ok for a in found.values()), [(t, a.checked) for t, a in found.items()]
     assert found["d"].gain > 0.6  # div (10 cycles) -> mul + shr (2): measured 10.00 -> 2.40
+
+
+INDUCTION = """
+@data(n = 4096, a = 3, b = 5, c = 7)
+fn mixes(n: u64, a: u64, b: u64, c: u64) -> u64 {
+    var h: u64 = 0
+    var g: u64 = 0
+    var i: u64 = 0
+    while (i < n) {
+        h ^= i * a + (i * b >> 3)
+        g += i * c + i * 4
+        i += 1
+    }
+    return h + g
+}
+
+@data(n = 4096, a = 3)
+fn skips(n: u64, a: u64) -> u64 {
+    var h: u64 = 0
+    var i: u64 = 0
+    while (i < n) {
+        i += 1
+        if (i == 7) {
+            continue
+        }
+        h += i * a
+    }
+    return h
+}
+
+@data(n = 4096, a = 3)
+fn jumps(n: u64, a: u64) -> u64 {
+    var h: u64 = 0
+    var i: u64 = 0
+    while (i < n) {
+        h += i * a
+        if (h > 100000) {
+            i = n
+        }
+        i += 1
+    }
+    return h
+}
+"""
+
+
+def test_a_product_with_the_counter_becomes_an_addition() -> None:
+    (r,) = _found(INDUCTION, "strength_reductions")
+    assert r.function == "mixes" and r.level == "sûre"
+    assert r.title.startswith("i * a, i * b, i * c :")  # not i * 4: a lea, already free
+    assert "    var ix0: u64 = i * a\n" in r.text and "        h ^= ix0 + (ix1 >> 3)\n" in r.text
+    assert "        i += 1\n        ix0 += a\n        ix1 += b\n        ix2 += c\n    }\n" in r.text
+    # skips: a continue (the step is not last); jumps: i written twice
+
+
+@needs_cc
+def test_a_strength_reduction_is_checked(tmp_path: Path) -> None:
+    path = tmp_path / "s.cl"
+    path.write_text(INDUCTION)
+    (a,) = advise.evaluate(path, GC, kinds={"réduction de force"})
+    assert a.ok and a.gain > 0.1, (a.checked, a.gain)  # imul on one port: 3.00 -> 2.51 simulated

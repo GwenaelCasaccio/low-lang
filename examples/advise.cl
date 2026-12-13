@@ -93,6 +93,16 @@ fn tens(a: ptr<u64>, n: u64) -> u64 {
     return s
 }
 
+// i * a et i * b : deux multiplications par tour, sur le seul port qui multiplie
+@data(n = 4096, a = 3, b = 5)
+fn stamps(out: ptr<u64>, n: u64, a: u64, b: u64) {
+    var i: u64 = 0
+    while (i < n) {
+        out[i] = i * a ^ i * b >> 3
+        i += 1
+    }
+}
+
 test "les trois sommes" {
     var a: [u64; 4]
     a[0] = 1
@@ -115,4 +125,7 @@ test "les trois sommes" {
     q[0].shift = 1
     assert(affine_sum(a, q, 4) == 1 + 600 + 3 + 4)
     assert(tens(a, 4) == 60)
+    var o: [u64; 3]
+    stamps(o, 3, 3, 5)
+    assert(o[2] == 7)
 }
