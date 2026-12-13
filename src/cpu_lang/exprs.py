@@ -1529,6 +1529,8 @@ def _no_spill(f: s.Function) -> str | None:
 _NO_REX = frozenset({"rax", "rbx", "rcx", "rdx", "rsi", "rdi", "rbp", "rsp"})  # encodable with ah..dh
 
 INT_OPS = {"+": "add", "-": "sub", "*": "imul", "&": "and", "|": "or", "^": "xor", "<<": "shl"}
+# min / max on integers: t = a, then cmp t, b and cmov<cc> t, b when b must win (unsigned, signed).
+SELECT = {"min": {False: "a", True: "g"}, "max": {False: "b", True: "l"}}
 VEC_OPS = {"+": "vadd", "-": "vsub", "*": "vmul", "/": "vdiv", "max": "vmax", "min": "vmin"}
 SETCC = {"<": "setb", "<=": "setbe", ">": "seta", ">=": "setae", "==": "sete", "!=": "setne"}
 SETCC_SIGNED = {"<": "setl", "<=": "setle", ">": "setg", ">=": "setge", "==": "sete", "!=": "setne"}
@@ -1739,7 +1741,7 @@ class Lowerer:
                     raise self.fail(f"{t.name}: seuls + et - (vpaddd, vpsubd), pas '{op}'")
                 if op in s.OVERFLOW:
                     raise self.fail(f"'{e}' rend deux valeurs : il s'écrit seul, `r, o = {e}`")
-                if op in s.FUNCTIONS and t.elem not in ("f32", "f64"):
+                if op in s.FUNCTIONS and t.elem not in ("f32", "f64") and not (op in SELECT and t.cls is RegClass.GPR):
                     raise self.fail(f"{op}(a, b): flottants seulement (f32, f64, f32x8...), l'expression est {t.name}")
                 if t.cls is RegClass.VEC and op in ("<<", ">>"):
                     raise self.fail("décalage de vecteur non pris en charge")
@@ -2398,7 +2400,7 @@ class Lowerer:
         lhs, rhs = e.lhs, e.rhs
         tc = t.info.canonical
         if tc in self.reads(rhs):
-            if e.op in s.COMMUTATIVE and tc not in self.reads(lhs):
+            if (e.op in s.COMMUTATIVE or e.op in SELECT) and tc not in self.reads(lhs):
                 lhs, rhs = rhs, lhs
             else:  # the destination is read on the right: compute aside, then copy
                 tmp = self.temp()
@@ -2415,6 +2417,9 @@ class Lowerer:
             self.int_binop(s.BinOp("<<", rhs if isinstance(lhs, s.Imm) else lhs, s.Imm(k)), t)
             return
         if self.bitfield(e, t):
+            return
+        if e.op in SELECT:
+            self.int_select(e.op, lhs, rhs, t)
             return
         self.gen_int(lhs, t)
         if e.op in ("<<", ">>") and isinstance(rhs, s.Imm):
@@ -2482,6 +2487,27 @@ class Lowerer:
         else:
             self.emit("and", t64, ImmOp(m))
         return True
+
+    def int_select(self, op: str, lhs: s.Expr, rhs: s.Expr, t: RegOp) -> None:
+        """t = min(a, b) / max(a, b) on integers, without a branch: mov, cmp, cmov (3 instructions,
+        no misprediction; the cmov is on the dependency chain). Narrow values are kept in their
+        canonical 64-bit form (zero- or sign-extended): the full compare orders them, and the
+        result, one of the two, needs no normalization. cmov takes no immediate: a constant is
+        loaded aside first."""
+        if isinstance(lhs, s.Imm) and not isinstance(rhs, s.Imm):
+            lhs, rhs = rhs, lhs
+        self.gen_int(lhs, t)
+        cc = SELECT[op][self.type.signed]
+        if isinstance(rhs, s.Name) and self.int_simple(rhs) and isinstance(self.operand(rhs), RegOp):
+            src = self.operand(rhs)
+            self.emit("cmp", t, src)
+            self.emit(f"cmov{cc}", t, src)
+            return
+        tmp = self.temp()
+        self.gen_int(rhs, tmp)
+        self.emit("cmp", t, tmp)
+        self.emit(f"cmov{cc}", t, tmp)
+        self.release(tmp)
 
     def int_apply(self, op: str, t: RegOp, rhs: s.Expr) -> None:
         """t = t op rhs (rhs as an operand, or computed aside)."""

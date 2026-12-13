@@ -214,8 +214,12 @@ fn dot(a: ptr, b: ptr, n: u64) {        // a → rdi, b → rsi, n → rdx (ABI 
   f32x8 → `vextractf128`, `vaddps`, `vmovhlps`, `vaddps`, `vmovshdup`, `vaddss` (3 niveaux) ;
   f64x4 → `vextractf128`, `vaddpd`, `vunpckhpd`, `vaddsd`. Le résultat est un `f32`/`f64`.
   `hmax(v)` et `hmin(v)` suivent la même séquence avec `vmaxps` / `vminps`.
-- **`max(a, b)`, `min(a, b)`** : voie par voie, flottants seulement (`vmaxps`, `vminss`…) ;
-  sur un entier c'est une erreur (il faudrait `cmp` + `cmov`, non généré).
+- **`max(a, b)`, `min(a, b)`** : sur des flottants, voie par voie (`vmaxps`, `vminss`…) ;
+  sur un entier, sans branchement : `mov`, `cmp`, `cmov` (`cmova` / `cmovb` en non signé,
+  `cmovg` / `cmovl` en signé ; `cmp` + `csel` sur aarch64). Pas de mauvaise prédiction, mais
+  le `cmov` est sur la chaîne de dépendances : le simulateur le montre. `cmov` ne prend pas
+  d'immédiat, une constante (`min(x, 100)`) passe par un registre. Les vecteurs d'entiers
+  n'ont pas encore `min` / `max` (`vpminud`…).
 - **`splat(x)`** : un scalaire `f32`/`f64` copié dans toutes les voies (`vbroadcastss ymm, xmm`,
   ou depuis la mémoire si `x` est en pile : le port de load diffuse).
 - **Allocation** : les paramètres typés prennent les registres System V dans l'ordre ; les
@@ -2155,8 +2159,8 @@ un indice, selon une table fixe, et le rapport dit laquelle (une ligne par itér
 
 `n` est `a.len`. `zip` exige des longueurs égales : testées avant la boucle sous
 `bounds(check)` (`ligne 27 : zip de longueurs différentes (5 et 4)` sous `cpu-lang test`),
-supposées sinon ; `zip_shortest` prend la plus petite, une fois avant la boucle (un `if` par
-tranche : pas encore de `cmov` entier). Chaque élément lu ou écrit est `a[i]` avec
+supposées sinon ; `zip_shortest` prend la plus petite, une fois avant la boucle et sans
+branchement (`min(a.len, b.len)` : `cmp` + `cmova`). Chaque élément lu ou écrit est `a[i]` avec
 `i < n <= a.len` : aucune vérification dans le tour (R1), `checks_per_iter == 0`. Un nom lié
 est une valeur : `x = ...` est une erreur qui propose `&x`. Les formes f32 restent propres à
 x86 (vecteurs de 256 bits), comme les boucles générées qu'elles deviennent ; les formes
@@ -3765,6 +3769,7 @@ src/cpu_lang/
 - [x] `std.str` en `slice<u8>`, les appels (adresse, longueur) gardés, même assembleur (#71)
 - [x] Itérateurs `for x in a`, `zip` (longueurs égales), `zip_shortest`, `enumerate`,
   `&o` pour écrire, dépliés en boucles sur un indice, sans vérification par tour (#72)
+- [x] `min` / `max` entiers sans branchement : `cmp` + `cmov` (x86), `csel` (aarch64)
 - [ ] Itérateurs, suite : filtres (#73), `find` / `any` / `all` (#74), `chunks`, `rev` (#75)
 
 ## Licence

@@ -124,7 +124,7 @@ def test_parse_errors(body: str, message: str) -> None:
 @pytest.mark.parametrize(
     ("body", "message"),
     [
-        ("    var t: u64 = 0\n    var u: u64 = 1\n    t = max(t, u)", "flottants seulement"),
+        ("    var t: bool = 0\n    var u: bool = 1\n    t = max(t, u)", "bool: seulement &, |, ^"),
         ("    var s: f32\n    var i: u64 = 0\n    s = clamp(s, a[i])", "fonction inconnue 'clamp'"),
         ("    var s: f32\n    var v: f32x8 = 0\n    v = splat(v)", "'v' est f32x8, un scalaire"),
         ("    var s: f32\n    var v: f64x4 = 0\n    s = 0\n    v = splat(s)", "vecteur de f32, l'expression est f64x4"),
@@ -179,3 +179,81 @@ int main(void) {
     return bad;
 }
 """
+
+
+INTEGERS = """
+fn umin(a: u64, b: u64) -> u64 {
+    var r: u64 = min(a, b)
+    return r
+}
+fn smax(a: i64, b: i64) -> i64 {
+    var r: i64 = max(a, b)
+    return r
+}
+fn clamp(x: i32) -> i32 {
+    var r: i32 = min(max(x, -5), 100)
+    return r
+}
+fn bytes(a: u8, b: u8) -> u8 {
+    var r: u8 = max(a, b)
+    return r
+}
+fn shorts(a: i16, b: i16) -> i16 {
+    var r: i16 = min(b, a)
+    return r
+}
+fn second(a: u64, b: u64) -> u64 {
+    var r: u64 = min(b, a + 1)
+    return r
+}
+"""
+
+INTEGER_TESTS = """
+test "min max entiers" {
+    assert(umin(3, 9) == 3)
+    assert(umin(0xffffffffffffffff, 2) == 2)
+    assert(smax(-3, -9) == -3)
+    assert(smax(-1, 1) == 1)
+    assert(clamp(-50) == -5)
+    assert(clamp(500) == 100)
+    assert(clamp(7) == 7)
+    assert(bytes(200, 100) == 200)
+    assert(shorts(-300, 4) == -300)
+    assert(second(5, 2) == 2)
+    assert(second(5, 9) == 6)
+}
+"""
+
+
+@pytest.mark.parametrize(
+    ("name", "cmov"), [("umin", "cmova"), ("smax", "cmovl"), ("bytes", "cmovb"), ("shorts", "cmovg")]
+)
+def test_integers_without_a_branch(name: str, cmov: str) -> None:
+    """min / max on integers: mov, cmp, cmov; no jump (signed: cmovg / cmovl, unsigned: cmova / cmovb)."""
+    f = compile_ok(INTEGERS).function(name)
+    assert f is not None
+    names = [i.mnemonic for i in f.body if isinstance(i, IrInstr)]
+    assert cmov in names and "cmp" in names, names
+    assert not [m for m in names if m.startswith("j")], names
+
+
+def test_integer_constant_is_loaded_aside() -> None:
+    """cmov takes no immediate: max(x, -5) loads -5 into a register first."""
+    f = compile_ok(INTEGERS).function("clamp")
+    assert f is not None
+    names = [i.mnemonic for i in f.body if isinstance(i, IrInstr)]
+    assert names.count("cmovl") == 1 and names.count("cmovg") == 1, names
+
+
+@pytest.mark.parametrize("target", ["x86_64", "aarch64"])
+def test_integers_on_the_machine(tmp_path: Path, target: str) -> None:
+    from cpu_lang import testing
+
+    if target == "x86_64" and shutil.which("cc") is None:
+        pytest.skip("cc absent")
+    if target == "aarch64" and (shutil.which("qemu-aarch64") is None or shutil.which("aarch64-linux-gnu-gcc") is None):
+        pytest.skip("qemu absent")
+    path = tmp_path / "m.cl"
+    path.write_text(INTEGERS + INTEGER_TESTS)
+    outcomes, _, _ = testing.run(path, target=target)
+    assert [o.ok for o in outcomes] == [True], outcomes

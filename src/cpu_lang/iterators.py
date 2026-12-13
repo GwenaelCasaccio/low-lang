@@ -13,9 +13,9 @@ The forms, in this order (deterministic, one line of report per iterator):
 - any other `for`: a scalar loop `for (i = 0; i < n; i += 1)`, without options.
 
 n is `a.len`. `zip` requires equal lengths: tested before the loop under bounds(check), assumed
-otherwise; `zip_shortest` takes the smallest, once before the loop (an `if` per slice: no
-integer cmov yet). Every element read or written is a[i] with i < n <= a.len: no bounds check
-inside (R1).
+otherwise; `zip_shortest` takes the smallest, once before the loop, without a branch
+(`min`: cmp + cmov, csel on aarch64). Every element read or written is a[i] with
+i < n <= a.len: no bounds check inside (R1).
 
 A name is a value: `x = ...` is an error that proposes `&x`.
 """
@@ -55,10 +55,12 @@ def unfold(st: s.ForEach | s.Reduction, slices: set[str]) -> Unfolded:
     before: list[s.Stmt] = []
     lengths = [s.Name(f"{name}.len") for name in it.seqs]
     n = lengths[0]
-    if it.kind == "zip_shortest":  # once, before the loop: an if per other slice (no integer cmov yet)
+    if it.kind == "zip_shortest":  # once, before the loop, without a branch: cmp + cmov (csel)
+        smallest: s.Expr = lengths[0]
+        for other in lengths[1:]:
+            smallest = s.BinOp("min", smallest, other)
         n = s.Name(f"it{line}.n")
-        before.append(s.VarDecl(n.ident, "u64", line, init=lengths[0]))
-        before += [s.If(s.Cond(x, "<", n, line), (s.Assign(n, "", x, line),), (), None, line) for x in lengths[1:]]
+        before.append(s.VarDecl(n.ident, "u64", line, init=smallest))
     elements = it.binds[1:] if it.kind == "enumerate" else it.binds
     seqs = it.seqs if it.kind != "each" else it.seqs * len(elements)
     places = {name for name, place in elements if place}

@@ -9,7 +9,7 @@ from pathlib import Path
 import pytest
 
 from cpu_lang import codegen, parser, testing
-from cpu_lang.ir import Level
+from cpu_lang.ir import IrInstr, Level
 from cpu_lang.sim import analyze_loop
 from cpu_lang.uarch import GOLDEN_COVE
 
@@ -276,3 +276,17 @@ def test_integers_on_aarch64(tmp_path: Path) -> None:
     assert not [d for d in diags if d.level is Level.ERROR], diags
     assert [o.ok for o in outcomes] == [True, False], outcomes
     assert "zip de longueurs différentes (5 et 4)" in outcomes[1].detail
+
+
+def test_shortest_without_a_branch() -> None:
+    """zip_shortest: n = min(a.len, b.len, c.len), cmp + cmova, no jump before the loop."""
+    src = (
+        "fn f(a: slice<u64>, b: slice<u64>, c: slice<u64>) -> u64 {\n    var s: u64 = 0\n"
+        "    s = sum((x, y, z) in zip_shortest(a, b, c)) x + y + z\n    return s\n}\n"
+    )
+    f = compile_ok(src).function("f")
+    assert f is not None
+    names = [i.mnemonic for i in f.body if isinstance(i, IrInstr)]
+    before = names[: names.index("cmova") + 1]
+    assert names.count("cmova") == 2, names
+    assert not [m for m in before if m.startswith("j")], names
