@@ -78,6 +78,21 @@ fn affine_sum(a: ptr<u64>, p: ptr<Params>, n: u64) -> u64 {
     return s
 }
 
+// d ne change jamais : une variable, donc un div à chaque tour ; une constante, une multiplication
+@data(n = 2048, a = uniform(0, 1000))
+fn tens(a: ptr<u64>, n: u64) -> u64 {
+    var s: u64 = 0
+    var i: u64 = 0
+    var d: u64 = 10
+    while (i < n) {
+        var q: u64 = 0
+        q = a[i] / d
+        s += q
+        i += 1
+    }
+    return s
+}
+
 test "les trois sommes" {
     var a: [u64; 4]
     a[0] = 1
@@ -99,4 +114,5 @@ test "les trois sommes" {
     q[0].bias = 1
     q[0].shift = 1
     assert(affine_sum(a, q, 4) == 1 + 600 + 3 + 4)
+    assert(tens(a, 4) == 60)
 }

@@ -112,10 +112,11 @@ def test_the_example_four_rewrites_checked() -> None:
     found = advise.evaluate(EXAMPLE, GC)
     kinds = [a.rewrite.kind for a in found]
     assert sorted(set(kinds)) == [
-        "chargement", "déroulage", "inline", "invariant", "lecture invariante", "struct", "tableaux",
+        "chargement", "constante", "déroulage", "inline", "invariant", "lecture invariante", "struct", "tableaux",
     ]  # fmt: skip
-    assert kinds.count("déroulage") == 4  # scaled_sum and weighted, ×2 and ×4 (clamped_sum calls)
-    assert found[0].rewrite.kind == "invariant" and found[0].gain > 0.4  # 2.0 -> 1.0 cycles
+    assert kinds.count("déroulage") == 6  # scaled_sum, weighted, tens: ×2 and ×4 (clamped_sum calls)
+    assert found[0].rewrite.kind == "constante" and found[0].gain > 0.8  # tens: div -> mul, 10 -> 1.67
+    assert found[1].rewrite.kind == "invariant" and found[1].gain > 0.4  # 2.0 -> 1.0 cycles
     applied = [a for a in found if a.rewrite.diagnostic is None]
     assert all(a.ok for a in applied), [(a.rewrite.title, a.checked) for a in applied]
     (arrays,) = [a for a in found if a.rewrite.kind == "tableaux"]
@@ -718,3 +719,55 @@ def test_an_invariant_load_hoisted_is_checked(tmp_path: Path) -> None:
     assert len(found) == 2 and all(a.ok for a in found), [(a.rewrite.title, a.checked) for a in found]
     safe = next(a for a in found if a.rewrite.function == "affine_sum")
     assert safe.gain > 0.05  # simulated (measured: nothing, the L1 loads overlap the rest)
+
+
+CONSTANTS = """
+global BASE: u64 = 10
+global HITS: u64 = 0
+global SEEN: u64 = 0
+
+@data(n = 1024, a = uniform(0, 255))
+fn digits(a: ptr<u64>, n: u64) -> u64 {
+    var s: u64 = 0
+    var i: u64 = 0
+    var d: u64 = 10
+    var step: u64 = 1
+    var small: u32 = 3
+    while (i < n) {
+        var q: u64 = 0
+        q = a[i] / d
+        s += q + BASE + u64(small)
+        i += step
+        step = 1
+    }
+    HITS += 1
+    return s
+}
+
+test "digits" {
+    var a: [u64; 2]
+    a[0] = 25
+    a[1] = 7
+    SEEN = 1
+    assert(digits(a, 2) == 2 + 20 + 6)
+}
+"""
+
+
+def test_a_value_that_never_changes_becomes_a_constant() -> None:
+    found = {r.title.split(" ")[0]: r for r in _found(CONSTANTS, "constants")}
+    assert set(found) == {"d", "BASE"}, list(found)
+    # step: assigned again; small: a u32 (a constant would take the other operand's type);
+    # HITS: written by digits; SEEN: by the test
+    assert "    comptime d = 10\n" in found["d"].text and found["d"].level == "sûre"
+    assert found["BASE"].text.startswith("\nconst BASE = 10\n") and found["BASE"].level == "hypothèse"
+    assert found["BASE"].assumption == "aucun code C lié au programme ne l'écrit"
+
+
+@needs_cc
+def test_a_constant_turns_a_division_into_a_multiplication(tmp_path: Path) -> None:
+    path = tmp_path / "c.cl"
+    path.write_text(CONSTANTS)
+    found = {a.rewrite.title.split(" ")[0]: a for a in advise.evaluate(path, GC, kinds={"constante"})}
+    assert all(a.ok for a in found.values()), [(t, a.checked) for t, a in found.items()]
+    assert found["d"].gain > 0.6  # div (10 cycles) -> mul + shr (2): measured 10.00 -> 2.40

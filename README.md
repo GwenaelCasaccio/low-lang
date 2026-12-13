@@ -757,6 +757,21 @@ $ cpu-lang advise examples/advise.cl
     boucle d'origine. Sur l'E-core, rien ne change : les deux boucles chevauchent deux
     fenêtres de 32 octets, et Gracemont en charge une par cycle (voir le modèle Gracemont ;
     le modèle annonçait d'abord 2,00 → 1,20, avant que cette règle y soit).
+  - **une constante** : `var d: u64 = 10` jamais réaffectée (`dataflow.py` : sa seule
+    définition, son adresse jamais prise) devient `comptime d = 10` ; `global G: u64 = 5`
+    qu'aucune fonction ni aucun test du module n'écrit devient `const G = 5`. C'est une
+    hypothèse : du code C lié au programme pourrait l'écrire. Le compilateur écrit alors la
+    valeur dans les instructions au lieu de la garder dans un registre ou en mémoire. Une
+    division par une constante devient une multiplication (`mul` puis `shr`). Seulement
+    `u64` et `i64` : une constante prend le type de l'autre opérande. `tens`
+    (`examples/advise.cl`) :
+
+    | | simulé | mesuré |
+    |---|---|---|
+    | Golden Cove | 10,00 → 1,67 | 10,00 → 1,75 |
+    | Gracemont | 9,00 → 2,67 | 20,00 → 2,87 |
+
+    Le `div` de 64 bits coûte sur l'E-core deux fois ce que le modèle en dit ;
   - **une lecture invariante** : `p[0].scale` lu à chaque tour, `p` et l'indice inchangés,
     aucune écriture de la boucle qui puisse l'atteindre (`alias.py` : chaque pointeur écrit
     répond `non`) et aucun appel qui pourrait écrire : lu une fois, avant. Toutes les
@@ -3815,6 +3830,10 @@ src/cpu_lang/
 - [x] `advise` : sortir un appel pur de la boucle (#27)
 - [x] `advise` : les sous-expressions communes (#11)
 - [x] `advise` : les lectures invariantes sorties de la boucle, sûres ou sous hypothèse (#15)
+- [x] `advise` : une valeur qui ne change jamais devient `comptime` (locale) ou `const`
+  (globale, hypothèse) (#14)
+- [ ] modèle Gracemont : `div r64` par tour, 20 cycles mesurés (`tens` de `examples/advise.cl`),
+  9 simulés
 - [x] `bench` : une fonction nommée comme une variable locale du harnais (`f`, `p`) ne
   compilait pas ; le harnais l'appelle par un pointeur déclaré hors de `main`
 - [x] simulateur : une fausse chaîne portée à travers un appel. L'interpréteur s'arrêtait à

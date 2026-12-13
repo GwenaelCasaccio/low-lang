@@ -444,6 +444,54 @@ def invariant_loads(module: s.Module, lines: list[str]) -> Iterator[Rewrite]:
             )
 
 
+CONSTANT_KINDS = ("u64", "i64")  # 64 bits: a constant takes the type of the other operand, the same
+
+
+def constants(module: s.Module, lines: list[str]) -> Iterator[Rewrite]:
+    """A value that never changes, written as one that can: `var d: u64 = 10` never assigned
+    again (dataflow.py: its only definition, its address never taken) becomes `comptime d = 10`;
+    `global G: u64 = 5` that no function of the module writes becomes `const G = 5`. The
+    compiler then writes the value into the instructions (`add rax, 10`, a division by a
+    constant: a multiplication) instead of keeping it in a register, or in memory."""
+    for f in _own_functions(module):
+        du = dataflow.analyze(f)
+        if not du.exact:
+            continue
+        for st in f.body:
+            if not (
+                isinstance(st, s.VarDecl)
+                and isinstance(st.init, s.Imm)
+                and st.kind in CONSTANT_KINDS
+                and st.pin is None
+                and st.name not in du.escaped
+                and _alone(lines, st)
+            ):
+                continue
+            if sum(1 for d in du.defs if d.var == st.name) != 1 or not any(u.var == st.name for u in du.uses):
+                continue  # assigned again, or read nowhere (code mort's business)
+            text = _edit(lines, {st.line: [f"{_indent(lines[st.line - 1])}comptime {st.name} = {st.init}"]}, {})
+            title = f"{st.name} ne change jamais : comptime {st.name} = {st.init} (ligne {st.line})"
+            yield Rewrite("constante", title, f.name, text)
+    bodies = [f.body for f in _own_functions(module)] + [test.body for test in module.tests]
+    if any(effects.of(body).raw for body in bodies):
+        return  # assembly could write any global
+    written = set().union(*(effects.of(body).writes for body in bodies)) if bodies else set()
+    referenced = {
+        n.target.ident for body in bodies for n in _nodes(body) if isinstance(n, s.Ref) and isinstance(n.target, s.Name)
+    }
+    for g in module.globals:
+        if g.const or g.count is not None or g.size is not None or g.kind not in CONSTANT_KINDS or len(g.values) != 1:
+            continue
+        if g.name in written or g.name in referenced or not 0 < g.line <= len(lines):
+            continue
+        (value,) = g.values
+        if _code(lines[g.line - 1]) != f"global {g.name}: {g.kind} = {value}":
+            continue
+        text = _edit(lines, {g.line: [f"const {g.name} = {value}"]}, {})
+        title = f"{g.name} : aucune fonction ne l'écrit, const {g.name} = {value} (ligne {g.line})"
+        yield Rewrite("constante", title, None, text, assumption="aucun code C lié au programme ne l'écrit")
+
+
 def _computations(e: object, kinds: dict[str, str]) -> list[s.Expr]:
     """The pure computations inside e, the operations within them included (`a * b` in
     `a * b + 1`): candidates to be shared."""
@@ -1397,6 +1445,7 @@ def evaluate(path: Path, ua: Uarch, *, kinds: set[str] | None = None) -> list[Ad
         *pure_calls(module, lines),
         *common_subexpressions(module, lines),
         *invariant_loads(module, lines),
+        *constants(module, lines),
         *unswitches(module, lines),
         *dead_code(module, lines),
         *divisions(module, lines),
