@@ -114,12 +114,13 @@ def test_the_example_four_rewrites_checked() -> None:
     kinds = [a.rewrite.kind for a in found]
     assert sorted(set(kinds)) == [
         "chargement", "constante", "déroulage", "inline", "invariant", "lecture invariante",
-        "noalias", "réduction de force", "sans branchement", "struct", "tableaux",
+        "noalias", "réduction de force", "sans branchement", "struct", "table", "tableaux",
     ]  # fmt: skip
     assert kinds.count("déroulage") == 10  # scaled_sum, weighted, tens, stamps, spread: ×2, ×4 (clamped_sum calls)
-    assert found[0].rewrite.kind == "sans branchement" and found[0].gain > 0.8  # clipped: 13.2 -> 1.49
-    assert found[1].rewrite.kind == "constante" and found[1].gain > 0.8  # tens: div -> mul, 10 -> 1.67
-    assert found[2].rewrite.kind == "invariant" and found[2].gain > 0.4  # 2.0 -> 1.0 cycles
+    assert found[0].rewrite.kind == "table" and found[0].gain > 0.8  # costs: 26.4 -> 2.0
+    assert found[1].rewrite.kind == "sans branchement" and found[1].gain > 0.8  # clipped: 13.2 -> 1.49
+    assert found[2].rewrite.kind == "constante" and found[2].gain > 0.8  # tens: div -> mul, 10 -> 1.67
+    assert found[3].rewrite.kind == "invariant" and found[3].gain > 0.4  # 2.0 -> 1.0 cycles
     applied = [a for a in found if a.rewrite.diagnostic is None]
     assert all(a.ok for a in applied), [(a.rewrite.title, a.checked) for a in applied]
     (arrays,) = [a for a in found if a.rewrite.kind == "tableaux"]
@@ -1008,3 +1009,72 @@ def test_the_replaced_test_is_checked(tmp_path: Path) -> None:
     path.write_text(TESTED)
     found = advise.evaluate(path, GC, kinds={"réduction de force"})
     assert len(found) == 4 and all(a.ok for a in found), [(a.rewrite.title, a.checked) for a in found]
+
+
+TABLES = """
+@data(n = 4096, a = uniform(0, 5))
+fn costs(a: ptr<u64>, n: u64) -> u64 {
+    var s: u64 = 0
+    var i: u64 = 0
+    while (i < n) {
+        var op: u64 = a[i]
+        var c: u64 = 0
+        match (op) {
+            0 => { c = 3 }
+            1, 4 => { c = 9 }
+            2 => { c = 1 }
+            3 => { c = 7 }
+            else => { c = 5 }
+        }
+        s += c
+        i += 1
+    }
+    return s
+}
+
+fn partial(code: u64) -> u64 {
+    var w: u64 = 7
+    match (code) {
+        0 => { w = 1 }
+        1 => { w = 2 }
+    }
+    return w
+}
+
+fn busy(code: u64) -> u64 {
+    var w: u64 = 0
+    var k: u64 = 0
+    match (code) {
+        0 => { w = 1 }
+        1 => {
+            w = 2
+            k = 1
+        }
+        else => { w = 0 }
+    }
+    return w + k
+}
+
+test "costs" {
+    var a: [u64; 3]
+    a[0] = 4
+    a[1] = 2
+    a[2] = 77
+    assert(costs(a, 3) == 9 + 1 + 5)
+    assert(partial(5) == 7)
+    assert(busy(1) == 3)
+}
+"""
+
+
+@needs_cc
+def test_a_match_of_constants_becomes_a_table(tmp_path: Path) -> None:
+    path = tmp_path / "t.cl"
+    path.write_text(TABLES)
+    (a,) = advise.evaluate(path, GC, kinds={"table"})
+    # partial: no else (an unnamed value keeps w); busy: an arm does two things
+    rw = a.rewrite
+    assert rw.function == "costs" and rw.level == "sûre"
+    assert rw.text.startswith("\nconst COSTS_TABLE0: [u64; 6] = [3, 9, 1, 7, 9, 5]\n\n@data(")
+    assert "        var key0: u64 = min(op, 5)\n        c = COSTS_TABLE0[key0]\n        s += c\n" in rw.text
+    assert a.ok and a.gain > 0.8, (a.checked, a.gain)  # 26.4 -> 2.0 simulated; measured 23.8 -> 4.0

@@ -141,6 +141,27 @@ fn spread(n: u64) -> u64 {
     return s
 }
 
+// chaque bras donne une constante : une table de sauts, un saut indirect mal prédit
+@data(n = 4096, a = uniform(0, 5))
+fn costs(a: ptr<u64>, n: u64) -> u64 {
+    var s: u64 = 0
+    var i: u64 = 0
+    while (i < n) {
+        var op: u64 = a[i]
+        var c: u64 = 0
+        match (op) {
+            0 => { c = 3 }
+            1, 4 => { c = 9 }
+            2 => { c = 1 }
+            3 => { c = 7 }
+            else => { c = 5 }
+        }
+        s += c
+        i += 1
+    }
+    return s
+}
+
 test "les trois sommes" {
     var a: [u64; 4]
     a[0] = 1
@@ -174,4 +195,5 @@ test "les trois sommes" {
     rescale(a, ks, o, 3)
     assert(o[1] == 600)
     assert(spread(3) == 1000003 ^ 2000006)
+    assert(costs(a, 4) == 9 + 5 + 7 + 9)
 }

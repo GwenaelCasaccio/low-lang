@@ -534,6 +534,101 @@ def noaliases(module: s.Module, lines: list[str], path: Path) -> Iterator[Rewrit
                 yield dataclasses.replace(rw, kind="noalias", title=title, assumption=assumption)
 
 
+TABLE_SPAN = 256  # at most this many entries: a lookup table that stays in a few cache lines
+
+
+def _braced(lines: list[str], start: int) -> int | None:
+    """The line closing the block opened on line `start` (counting braces); None if a comment or
+    a character literal is in the way."""
+    depth = 0
+    for k in range(start - 1, len(lines)):
+        code = lines[k]
+        if "//" in code or "'" in code or '"' in code:
+            return None
+        depth += code.count("{") - code.count("}")
+        if depth == 0:
+            return k + 1
+    return None
+
+
+def _constant_arms(m: s.Match) -> tuple[s.Name | None, dict[int, int], int] | None:
+    """Each arm only gives a constant to the same variable (`c = 3`), or returns one: the variable
+    (None for returns), value -> constant, and the else's constant."""
+    target: s.Name | None = None
+    table: dict[int, int] = {}
+    otherwise: int | None = None
+    returns: set[bool] = set()
+    for arm in m.arms:
+        if len(arm.body) != 1:
+            return None
+        (st,) = arm.body
+        if isinstance(st, s.Assign) and st.op == "" and isinstance(st.target, s.Name) and isinstance(st.value, s.Imm):
+            if target is not None and st.target != target:
+                return None
+            target, value = st.target, st.value.value
+            returns.add(False)
+        elif isinstance(st, s.Return) and isinstance(st.value, s.Imm):
+            value = st.value.value
+            returns.add(True)
+        else:
+            return None
+        if not arm.values:
+            otherwise = value
+        for v in arm.values:
+            if not isinstance(v, s.Imm) or v.value < 0 or v.value in table:
+                return None
+            table[v.value] = value
+    if otherwise is None or len(returns) != 1 or not table or max(table) >= TABLE_SPAN:
+        return None  # no else: a value no arm names leaves the variable as it was
+    return (None if True in returns else target), table, otherwise
+
+
+def lookup_tables(module: s.Module, lines: list[str]) -> Iterator[Rewrite]:
+    """A match whose every arm gives a constant (`0 => { c = 3 }`, an else too): a `const` table
+    read at `min(op, N)`, its last entry the else's value. A load instead of a jump table's
+    indirect jump (or a chain of compares): no branch for the predictor to miss. LLVM's
+    switch-to-lookup."""
+    taken = {g.name for g in module.globals} | {f.name for f in module.functions}
+    for f in _own_functions(module):
+        kinds = _kinds(f)
+        for m in _nodes(f.body):
+            if not isinstance(m, s.Match) or m.enum is not None:
+                continue
+            found = _constant_arms(m)
+            if found is None or not isinstance(m.value, s.Name) or kinds.get(m.value.ident) != "u64":
+                continue
+            target, values, otherwise = found
+            kind = f.ret if target is None else kinds.get(target.ident)
+            if kind not in INTEGER_KINDS | {"u8", "u16", "i8", "i16"}:
+                continue
+            end = _braced(lines, m.line)
+            if end is None or _code(lines[m.line - 1]) != f"match ({m.value}) {{":
+                continue
+            size = max(values) + 1
+            entries = [values.get(k, otherwise) for k in range(size)] + [otherwise]
+            k = 0
+            while f"{f.name.upper()}_TABLE{k}" in taken:
+                k += 1
+            name = f"{f.name.upper()}_TABLE{k}"
+            taken.add(name)
+            key = _fresh(f, "key", set())
+            pad = _indent(lines[m.line - 1])
+            read = f"{name}[{key}]"
+            body = [
+                f"{pad}var {key}: u64 = min({m.value}, {size})",
+                pad + (f"return {read}" if target is None else f"{target} = {read}"),
+            ]
+            top = f.line
+            while top > 1 and lines[top - 2].lstrip().startswith("@"):
+                top -= 1  # above the function's annotations
+            table = [f"const {name}: [{kind}; {len(entries)}] = [{', '.join(map(str, entries))}]", ""]
+            out = [*lines[: top - 1], *table, *lines[top - 1 : m.line - 1], *body, *lines[end:]]
+            text = "\n".join(out) + "\n"
+            removed = [end + 1] * (end - m.line + 1 - len(body))
+            title = f"match ligne {m.line} : une table de {len(entries)} constantes, lue sans branchement"
+            yield Rewrite("table", title, f.name, text, [top] * len(table), removed=removed)
+
+
 MISSED = 0.02  # mispredicts per iteration from which a branch costs more than a cmov's latency
 
 
@@ -1714,6 +1809,7 @@ def evaluate(path: Path, ua: Uarch, *, kinds: set[str] | None = None) -> list[Ad
         *strength_reductions(module, lines),
         *if_conversions(module, lines, original),
         *noaliases(module, lines, path),
+        *lookup_tables(module, lines),
         *unswitches(module, lines),
         *dead_code(module, lines),
         *divisions(module, lines),
