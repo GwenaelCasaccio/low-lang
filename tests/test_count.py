@@ -108,7 +108,7 @@ def test_errors(body: str, message: str) -> None:
 @pytest.mark.parametrize(
     ("body", "message"),
     [
-        ("    var v: i32x8 = 0\n    var w: i32x8 = 0\n    v = v * w", "seuls + et -"),
+        ("    var v: i32x8 = 0\n    var w: i32x8 = 0\n    v = v * w", "seuls +, -, &, |, ^"),
         ("    var k: u64 = 0\n    var v: f32x8 = 0\n    k += popcount(k)", "popcount: 'k' est u64"),
         ("    var x: f32\n    var v: i32x8 = 0\n    x = hsum(v)", "se somme (hsum) vers un entier"),
     ],
@@ -164,3 +164,21 @@ int main(void) {
     return bad;
 }
 """
+
+
+@pytest.mark.skipif(shutil.which("cc") is None, reason="pas de compilateur C")
+def test_float_constant_in_the_vector_loop(tmp_path: Path) -> None:
+    """count(...) a[i] > 3.0: the mask has integer lanes, the constant stays a float (3.0 in
+    every lane, not the integer 3). Was wrong in the main loop."""
+    from cpu_lang import testing
+
+    src = (
+        "global A: [f32; 16]\nfn c(a: ptr<f32>, n: u64) -> u64 {\n    var k: u64\n"
+        "    k = count(i in 0..n) a[i] > 3.0\n    return k\n}\n"
+        'test "t" {\n    var j: u64 = 0\n    while (j < 16) {\n        A[j] = f32(j)\n        j += 1\n    }\n'
+        "    assert(c(&A[0], 16) == 12)\n}\n"
+    )
+    path = tmp_path / "c.cl"
+    path.write_text(src)
+    outcomes, _, _ = testing.run(path)
+    assert [o.ok for o in outcomes] == [True], outcomes

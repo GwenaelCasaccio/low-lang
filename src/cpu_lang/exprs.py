@@ -1538,6 +1538,7 @@ HORIZONTAL = {"hsum": "add", "hmax": "max", "hmin": "min"}  # across the lanes o
 INT_LANES = {"i32": "f32", "i64": "f64"}  # integer lanes -> the floats whose comparison they hold
 BUILTINS = (*HORIZONTAL, "splat", "popcount", "mask")
 VEC_BITWISE = {"&": "vandps", "|": "vorps", "^": "vxorps"}
+INT_BITWISE = {"&": "vpand", "|": "vpor", "^": "vpxor"}  # integer lanes (AVX2)
 
 
 def _leaves(e: s.Expr) -> Iterator[str]:
@@ -1737,8 +1738,8 @@ class Lowerer:
                     raise self.fail("'%' : entiers seulement")
                 if t.name == "bool" and op not in ("&", "|", "^"):
                     raise self.fail(f"bool: seulement &, |, ^ (pas '{op}')")
-                if t.elem in INT_LANES and op not in ("+", "-"):
-                    raise self.fail(f"{t.name}: seuls + et - (vpaddd, vpsubd), pas '{op}'")
+                if t.elem in INT_LANES and op not in ("+", "-", "&", "|", "^"):
+                    raise self.fail(f"{t.name}: seuls +, -, &, |, ^ (vpaddd, vpsubd, vpand...), pas '{op}'")
                 if op in s.OVERFLOW:
                     raise self.fail(f"'{e}' rend deux valeurs : il s'écrit seul, `r, o = {e}`")
                 if op in s.FUNCTIONS and t.elem not in ("f32", "f64") and not (op in SELECT and t.cls is RegClass.GPR):
@@ -1892,10 +1893,17 @@ class Lowerer:
             self.type = t
 
     def check_compare_int(self, e: s.BinOp) -> None:
-        """b = x < y: cmp + setcc. Operands: variables or constants; signed if one is."""
+        """b = x < y: cmp + setcc. Operands: variables or constants, or one 64-bit element
+        (a[i] > lim: cmp qword ptr [...], reg, x86 takes one memory operand); signed if one is."""
         signed = False
+        memory = [o for o in (e.lhs, e.rhs) if isinstance(o, s.Index)]
         for o in (e.lhs, e.rhs):
-            if isinstance(o, s.Name):
+            if isinstance(o, s.Index) and len(memory) == 1 and (et := self.elem_type(o)).cls is RegClass.GPR:
+                if et.width != 64:
+                    raise self.fail(f"'{e}': un élément {et.name} se charge d'abord (cmp sur 64 bits seulement)")
+                self.index_mem(o.base, o.index, o.field, validate=True)
+                signed |= et.signed
+            elif isinstance(o, s.Name):
                 ot = self.fn.var_type(o.ident, self.line)
                 if ot is None:
                     raise _LoweringError
@@ -2021,6 +2029,13 @@ class Lowerer:
                 return self.constant(v)
             case s.Imm(v) if v != 0 and self.type.cls is RegClass.VEC and self.type.scalar:
                 return self.constant(float(v))  # x * 2 on an f32: 2.0, a constant of .rodata
+            case s.BinOp(op, lhs, rhs) if op in s.COMPARISONS and self.type.elem in INT_LANES:
+                lanes = self.type  # a mask of integer lanes compares floats: 3.0 is a float constant
+                self.type = TYPES["f32x8" if lanes.elem == "i32" else "f64x4"]
+                try:
+                    return s.BinOp(op, self.indexed(lhs), self.indexed(rhs))
+                finally:
+                    self.type = lanes
             case s.BinOp(op, lhs, rhs):
                 return s.BinOp(op, self.indexed(lhs), self.indexed(rhs))
             case s.Call(name, arg):
@@ -2328,6 +2343,8 @@ class Lowerer:
         low, r32 = RegOp(sized(c, RegClass.GPR, 8)), RegOp(sized(c, RegClass.GPR, 32))
         a = self.operand(lhs)  # type: ignore[arg-type]
         b = self.operand(rhs)  # type: ignore[arg-type]
+        if isinstance(a, MemOp) and isinstance(b, ImmOp):  # cmp qword ptr [...], 0: the size is not implied
+            a = dataclasses.replace(a, size="qword")
         zero_first = c not in self.reads(e)
         if zero_first:
             self.raw("xor", r32, r32)
@@ -2858,6 +2875,8 @@ class Lowerer:
         b = self.vec_source(rhs, memory=True, temps=temps)
         if e.op in s.COMPARISONS:
             self.emit(f"vcmp{self.suffix}", t, a, b, ImmOp(s.COMPARISONS[e.op]))
+        elif self.type.elem in INT_LANES and e.op in VEC_BITWISE:  # masks combined: count(x in a if ...)
+            self.emit(INT_BITWISE[e.op], t, a, b)
         elif self.type.elem in INT_LANES:
             self.emit(("vpadd" if e.op == "+" else "vpsub") + ("q" if self.type.elem == "i64" else "d"), t, a, b)
         else:

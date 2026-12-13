@@ -207,7 +207,7 @@ def test_errors() -> None:
     assert "les options demandent" in _error(options)
     count = "fn f(a: slice<u64>, b: slice<u64>) {\n    for x in zip(a, b) {\n        x = 1\n    }\n}\n"
     assert "2 nom(s) attendu(s)" in _error(count)
-    unknown = "fn f(a: slice<u64>) {\n    for x in rev(a) {\n    }\n}\n"
+    unknown = "fn f(a: slice<u64>) {\n    for x in each(a) {\n    }\n}\n"
     assert "un itérateur" in _error(unknown)
 
 
@@ -290,3 +290,218 @@ def test_shortest_without_a_branch() -> None:
     before = names[: names.index("cmova") + 1]
     assert names.count("cmova") == 2, names
     assert not [m for m in before if m.startswith("j")], names
+
+
+FILTERS = r"""global A: [f32; 1003]
+global B: [f32; 1003]
+global C: [f32; 1003]
+global U: [u64; 1003]
+global I: [i64; 1003]
+
+fn pos(a: slice<f32>) -> f32 {
+    var s: f32
+    s = sum(x in a if x > 0.0, unroll = 4) x
+    return s
+}
+
+fn pos_ref(n: u64) -> f32 {
+    var s: f32 = 0
+    var i: u64 = 0
+    while (i < n) {
+        if (A[i] > 0.0) { s += A[i] }
+        i += 1
+    }
+    return s
+}
+
+fn above(a: slice<u64>, lim: u64) -> u64 {
+    var s: u64 = 0
+    s = sum(x in a if x > lim, unroll = 2) x
+    return s
+}
+
+fn negatives(a: slice<i64>) -> i64 {
+    var s: i64 = 0
+    s = sum(x in a if x < 0) x
+    return s
+}
+
+fn between(a: slice<f32>) -> u64 {
+    var k: u64
+    k = count(x in a if x > 0.0) x < 3.0
+    return k
+}
+
+fn positive(a: slice<f32>) -> u64 {
+    var k: u64
+    k = count(x in a if x > 0.0, via = popcnt)
+    return k
+}
+
+fn clip(c: slice<f32>, a: slice<f32>) {
+    for (&o, x) in zip(c, a) if x > 2.0 {
+        o = 2.0
+    }
+}
+
+test "filtres" {
+    var k: u64 = 0
+    while (k < 1003) {
+        A[k] = f32(k % 7) - 3.0
+        U[k] = k
+        I[k] = i64(k % 5) - 2
+        C[k] = 9.0
+        k += 1
+    }
+    var bad: u64 = 0
+    var j: u64 = 0
+    while (j < 11) {
+        var n: u64 = 0
+        match (j) {
+            0 => { n = 0 }
+            1 => { n = 1 }
+            2 => { n = 7 }
+            3 => { n = 8 }
+            4 => { n = 15 }
+            5 => { n = 16 }
+            6 => { n = 17 }
+            7 => { n = 31 }
+            8 => { n = 32 }
+            9 => { n = 33 }
+            else => { n = 1003 }
+        }
+        if (pos(A[..n]) != pos_ref(n)) { bad |= 1 }
+        var lim: u64 = n / 2
+        var want: u64 = 0
+        var m: u64 = lim + 1
+        while (m < n) {
+            want += m
+            m += 1
+        }
+        if (above(U[..n], lim) != want) { bad |= 2 }
+        var neg: i64 = 0
+        var cnt: u64 = 0
+        var pc: u64 = 0
+        m = 0
+        while (m < n) {
+            if (m % 5 == 0) { neg -= 2 }
+            if (m % 5 == 1) { neg -= 1 }
+            var r: u64 = m % 7
+            if (r == 4 || r == 5) { cnt += 1 }
+            if (r >= 4) { pc += 1 }
+            m += 1
+        }
+        if (negatives(I[..n]) != neg) { bad |= 4 }
+        if (between(A[..n]) != cnt) { bad |= 8 }
+        if (positive(A[..n]) != pc) { bad |= 16 }
+        j += 1
+    }
+    assert((bad & 1) == 0)
+    assert((bad & 2) == 0)
+    assert((bad & 4) == 0)
+    assert((bad & 8) == 0)
+    assert((bad & 16) == 0)
+    clip(C[..1003], A[..1003])
+    assert(C[6] == 2.0)
+    assert(C[5] == 9.0)
+}
+"""
+
+
+@needs_cc
+def test_filters_run(tmp_path: Path) -> None:
+    """Filtered sums (f32, u64, i64), counts with and without a body, a filtered write; n = 0 .. 1003."""
+    path = tmp_path / "f.cl"
+    path.write_text(FILTERS)
+    outcomes, diags, _ = testing.run(path)
+    assert not [d for d in diags if d.level is Level.ERROR], diags
+    assert [o.ok for o in outcomes] == [True], outcomes
+
+
+def _mnemonics(src: str, name: str) -> list[str]:
+    f = compile_ok(src).function(name)
+    assert f is not None
+    return [i.mnemonic for i in f.body if isinstance(i, IrInstr)]
+
+
+def test_filters_without_a_branch() -> None:
+    """The mask: vcmpps + vandps (f32), cmp + setcc + and (integers), vpand of two masks (count)."""
+    funcs = FILTERS.split("test ", maxsplit=1)[0]
+    loops = compile_ok(funcs)
+    for name, wanted in (("pos", {"vcmpps", "vandps"}), ("above", {"seta", "and"}), ("between", {"vpand"})):
+        f = loops.function(name)
+        assert f is not None
+        main = [i.mnemonic for i in f.loops()[0].instrs()]
+        assert wanted <= set(main), (name, main)
+        assert [m for m in main if m.startswith("j")] == [main[-1]], (name, main)  # the loop's own jump only
+    f = loops.function("clip")
+    assert f is not None
+    assert "un if par élément (filtre)" in f.sites[0][2]
+
+
+def test_filter_errors() -> None:
+    def fn(body: str) -> str:
+        head = "fn f(a: slice<f32>, b: slice<f32>, p: ptr<f32>, n: u64) -> f32 {\n    var s: f32\n"
+        return f"{head}{body}\n    return s\n}}\n"
+
+    cases = [
+        ("    s = max(x in a if x > 0.0) x", "pas d'élément neutre"),
+        ("    for (&o, x) in zip(a, b) if x > 0.0, unroll = 2 {\n        o = 1.0\n    }", "store masqué, ou compacter"),
+        ("    s = sum(x in a if x > total(a)) x", "double parcours"),
+        ("    s = sum(i in 0..n if i > 2) p[i]", "un filtre porte sur un itérateur"),
+        ("    s = sum(x in collect(a)) x", "pas d'allocation cachée"),
+        ("    s = sum(x in sort(a)) x", "n'est pas un parcours"),
+        ("    s = sum(x in flat_map(a)) x", "nombre d'éléments inconnu"),
+        ("    s = sum(x in a)", "il manque le corps"),
+    ]
+    for body, message in cases:
+        src = fn(body) + "fn total(a: slice<f32>) -> f32 {\n    return 0.0\n}\n"
+        assert message in _error(src), body
+
+
+INTEGER_FILTERS = r"""global U: [u64; 1003]
+global I: [i64; 1003]
+
+fn above(a: slice<u64>, lim: u64) -> u64 {
+    var s: u64 = 0
+    s = sum(x in a if x > lim, unroll = 2) x
+    return s
+}
+
+fn negatives(a: slice<i64>) -> i64 {
+    var s: i64 = 0
+    s = sum(x in a if x < 0) x
+    return s
+}
+
+fn bump(c: slice<u64>, a: slice<u64>) {
+    for (&o, x) in zip(c, a) if x > 10 {
+        o = x
+    }
+}
+
+test "filtres entiers" {
+    var k: u64 = 0
+    while (k < 1003) {
+        U[k] = k
+        I[k] = i64(k % 5) - 2
+        k += 1
+    }
+    assert(above(U[..1003], 1000) == 2003)
+    assert(above(U[..17], 8) == 100)
+    assert(above(U[..0], 8) == 0)
+    assert(negatives(I[..10]) == -6)
+    assert(negatives(I[..1]) == -2)
+    bump(U[..20], U[100..120])
+    assert(U[3] == 103)
+}
+"""
+
+
+@needs_qemu
+def test_integer_filters_on_aarch64(tmp_path: Path) -> None:
+    path = tmp_path / "f.cl"
+    path.write_text(INTEGER_FILTERS)
+    outcomes, diags, _ = testing.run(path, target="aarch64")
+    assert not [d for d in diags if d.level is Level.ERROR], diags
+    assert [o.ok for o in outcomes] == [True], outcomes

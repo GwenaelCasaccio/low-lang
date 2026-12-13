@@ -625,12 +625,13 @@ class Iter:
     kind: str  # each, zip, zip_shortest, enumerate
     seqs: tuple[str, ...]  # the slices
     binds: tuple[tuple[str, bool], ...]  # (name, is a place: &o)
+    when: BinOp | None = None  # `if x > 0`: a comparison, the filter (a mask in a reduction)
 
     def __str__(self) -> str:
         names = [("&" if place else "") + n for n, place in self.binds]
         bind = names[0] if len(names) == 1 else f"({', '.join(names)})"
         src = self.seqs[0] if self.kind == "each" else f"{self.kind}({', '.join(self.seqs)})"
-        return f"{bind} in {src}"
+        return f"{bind} in {src}" + (f" if {self.when}" if self.when is not None else "")
 
 
 @dataclass(frozen=True)

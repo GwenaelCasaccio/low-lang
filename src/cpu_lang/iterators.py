@@ -44,13 +44,15 @@ class Unfolded:
     report: str  # one line: the form chosen
 
 
-def unfold(st: s.ForEach | s.Reduction, slices: set[str]) -> Unfolded:
+def unfold(st: s.ForEach | s.Reduction, slices: dict[str, str], result: str | None = None) -> Unfolded:
+    """`slices`: each slice's element type; `result`: the type of a reduction's target."""
     it = st.source
     assert it is not None
     line = st.line
     for name in it.seqs:
         if name not in slices:
             raise IterError(f"{it} : '{name}' n'est pas une tranche (slice<T>)", line)
+    _single_pass(st, it, line)
     var = it.binds[0][0] if it.kind == "enumerate" else f"it{line}.i"
     before: list[s.Stmt] = []
     lengths = [s.Name(f"{name}.len") for name in it.seqs]
@@ -69,13 +71,27 @@ def unfold(st: s.ForEach | s.Reduction, slices: set[str]) -> Unfolded:
         values.add(var)
     at = {name: s.Index(seq, s.Name(var)) for (name, _), seq in zip(elements, seqs, strict=True)}
     equal = it.seqs[1:] if it.kind == "zip" else ()
+    when = _substitute(it.when, at) if it.when is not None else None
     if isinstance(st, s.Reduction):
         body = _substitute(st.body, at)
+        how = ""
+        if when is not None:
+            body, how = _masked(st.kind, when, body, result=result, it=it, line=line)
         red = replace(st, var=var, lo=s.Imm(0), hi=n, body=body, source=None)
-        return Unfolded(tuple(before), (red,), var, n, equal, f"{st.kind}({it}) : {st.kind}({var} in 0..{n})")
+        return Unfolded(tuple(before), (red,), var, n, equal, f"{st.kind}({it}) : {st.kind}({var} in 0..{n}){how}")
     body_stmts = tuple(_written(st.body, values, places, line))
     body_stmts = _substitute(body_stmts, at)
     elementwise = body_stmts and all(isinstance(x, s.Assign) and isinstance(x.target, s.Index) for x in body_stmts)
+    if when is not None:  # a branch per element: no masked store generated
+        if st.options:
+            raise IterError(
+                f"for {it} : un filtre suivi d'une écriture ne se vectorise pas (il faudrait un store masqué, ou "
+                "compacter les éléments retenus) ; sans option, c'est une boucle scalaire avec un if",
+                line,
+            )
+        assert isinstance(when, s.BinOp)
+        body_stmts = (s.If(s.Cond(when.lhs, when.op, when.rhs, line), body_stmts, (), None, line),)
+        elementwise = False
     if elementwise:
         loop = replace(st, var=var, lo=s.Imm(0), hi=n, body=body_stmts, source=None)
         return Unfolded(tuple(before), (loop,), var, n, equal, f"for {it} : for {var} in 0..{n}, élément par élément")
@@ -96,9 +112,58 @@ def unfold(st: s.ForEach | s.Reduction, slices: set[str]) -> Unfolded:
             line,
         )
     )
+    filtered = ", un if par élément (filtre)" if when is not None else ""
     return Unfolded(
-        tuple(before), tuple(loop_stmts), var, n, equal, f"for {it} : boucle scalaire for ({var} = 0; {var} < {n})"
+        tuple(before),
+        tuple(loop_stmts),
+        var,
+        n,
+        equal,
+        f"for {it} : boucle scalaire for ({var} = 0; {var} < {n}){filtered}",
     )
+
+
+FLOATS = ("f32", "f64")
+
+
+def _masked(kind: str, when: s.BinOp, body: s.Expr, *, result: str | None, it: s.Iter, line: int) -> tuple[s.Expr, str]:
+    """The body of a filtered reduction, without a branch: the comparison gives a mask (all ones
+    where it holds), and the element is kept by an `and`.
+      sum on floats : (x > 0) & x        vcmpps + vandps (vcmpss + vandps in the tail)
+      sum on integers: x & (0 - (x > 0)) cmp + setcc, neg, and
+      count          : (x > 0) & (body)  the two masks combined, then counted as before
+    max and min have no neutral element to put in the lanes left out (-inf would need a load)."""
+    if kind in ("max", "min"):
+        raise IterError(
+            f"{kind}({it}) : pas d'élément neutre pour les éléments écartés (il faudrait -inf / +inf en "
+            "mémoire) ; pas encore",
+            line,
+        )
+    if kind == "count":
+        return s.BinOp("&", when, body), ", filtre : les deux masques combinés (vandps)"
+    if result in FLOATS:
+        return s.BinOp("&", when, body), ", filtre : masque vcmpps + vandps, sans branchement"
+    keep = s.BinOp("-", s.Imm(0), when)
+    return s.BinOp("&", body, keep), ", filtre : masque setcc, neg, and, sans branchement"
+
+
+def _single_pass(st: s.ForEach | s.Reduction, it: s.Iter, line: int) -> None:
+    """A slice of the iterator passed whole to a call, in the body or the filter, would be read
+    again at every element: a second pass hidden in the first."""
+    parts: list[object] = [st.body]
+    if it.when is not None:
+        parts.append(it.when)
+    for n in _nodes(parts):
+        if isinstance(n, (s.FnCall, s.Call)):
+            args = n.args if isinstance(n, s.FnCall) else (n.arg,)
+            for a in args:
+                if isinstance(a, s.Name) and a.ident in it.seqs:
+                    shown = n.fn
+                    raise IterError(
+                        f"{it} : {shown}({a.ident}) lit toute la tranche à chaque élément (un double parcours) ; "
+                        "calcule-le avant la boucle",
+                        line,
+                    )
 
 
 def _written(body: tuple[s.Stmt, ...], values: set[str], places: set[str], line: int) -> tuple[s.Stmt, ...]:

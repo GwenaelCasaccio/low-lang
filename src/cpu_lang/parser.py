@@ -108,6 +108,21 @@ def _overflow_mode(token: Token, meta: Meta) -> str:
 
 
 ITERATORS = ("zip", "zip_shortest", "enumerate")
+# Iterators with no loop form: an error that says why, and what to write instead.
+REFUSED = {
+    "collect": "rangerait les éléments dans une tranche à allouer : pas d'allocation cachée, écris dans &o",
+    "sort": "n'est pas un parcours (plusieurs passes, des échanges) : appelle une fonction de tri",
+    "flat_map": "donnerait un nombre d'éléments inconnu par tour : écris deux boucles",
+    "map": "s'écrit dans le corps : sum(x in a) f(x), for (&o, x) in zip(c, a) { o = ... }",
+    "filter": "s'écrit après l'itérateur : sum(x in a if x > 0) x",
+    "rev": "pas encore (#75)",
+    "chunks": "pas encore (#75)",
+}
+
+
+@dataclasses.dataclass(frozen=True)
+class _Filter:
+    when: s.BinOp
 
 
 def _bounds_mode(token: Token, meta: Meta) -> str:
@@ -936,9 +951,24 @@ class _ToSyntax(Transformer[Token, s.Module]):
 
     def src_call(self, meta: Meta, ch: list[Token]) -> s.Iter:
         kind, *seqs = (str(c) for c in ch)
+        if kind in REFUSED:
+            raise ParseError(f"{kind}(...) {REFUSED[kind]}", meta.line, meta.column)
         if kind not in ITERATORS:
             raise ParseError(f"{kind}(...) : un itérateur ({', '.join(ITERATORS)})", meta.line, meta.column)
         return s.Iter(kind, tuple(seqs), ())
+
+    def iter_filter(self, meta: Meta, ch: list[Any]) -> _Filter:
+        lhs, op, rhs = ch
+        return _Filter(s.BinOp(str(op), lhs, rhs))
+
+    @staticmethod
+    def _filtered(it: s.Iter | None, rest: list[Any], meta: Meta) -> tuple[s.Iter | None, list[Any]]:
+        """The filter after the iterator, if any, moved into it."""
+        if not rest or not isinstance(rest[0], _Filter):
+            return it, rest
+        if it is None:
+            raise ParseError("un filtre porte sur un itérateur (x in a if ...), pas sur lo..hi", meta.line, meta.column)
+        return dataclasses.replace(it, when=rest[0].when), rest[1:]
 
     def bind_tuple(self, meta: Meta, ch: list[s.Expr]) -> tuple[s.Expr, ...]:
         return tuple(ch)
@@ -969,8 +999,15 @@ class _ToSyntax(Transformer[Token, s.Module]):
         return "", s.Imm(0), s.Imm(0), it
 
     def red_core(self, meta: Meta, ch: list[Any]) -> s.Reduction:
-        target, kind, binds, src, *opts, body = ch
+        target, kind, binds, src, *rest = ch
         var, lo, hi, it = self._source(binds, src, meta)
+        it, rest = self._filtered(it, rest, meta)
+        body = rest.pop() if rest and not isinstance(rest[-1], tuple) else None
+        opts = rest
+        if body is None:  # count(x in a if x > 0): the filter is what is counted
+            if str(kind) != "count" or it is None or it.when is None:
+                raise ParseError(f"{kind}(...) : il manque le corps (ce qui est réduit)", meta.line, meta.column)
+            body, it = it.when, dataclasses.replace(it, when=None)
         if it is not None and any(place for _, place in it.binds):
             raise ParseError(f"{kind}({it}) : une réduction lit les éléments, pas de &", meta.line, meta.column)
         if str(kind) not in REDUCTIONS:
@@ -1002,6 +1039,7 @@ class _ToSyntax(Transformer[Token, s.Module]):
             k += 1
         binds, src, *opts, body = ch[k:]
         var, lo, hi, it = self._source(binds, src, meta)
+        it, opts = self._filtered(it, opts, meta)
         line = ch[k - 1].line + 1 if k else meta.line  # the `for` line, after its @expect lines
         return s.ForEach(var, lo, hi, tuple(opts), body, line, tuple(ch[:k]), source=it)
 

@@ -2164,8 +2164,35 @@ branchement (`min(a.len, b.len)` : `cmp` + `cmova`). Chaque élément lu ou écr
 `i < n <= a.len` : aucune vérification dans le tour (R1), `checks_per_iter == 0`. Un nom lié
 est une valeur : `x = ...` est une erreur qui propose `&x`. Les formes f32 restent propres à
 x86 (vecteurs de 256 bits), comme les boucles générées qu'elles deviennent ; les formes
-entières tournent aussi sur aarch64. Filtres, `find` / `any` / `all`, `chunks` et `rev`
-suivent (#73–#75).
+entières tournent aussi sur aarch64.
+
+#### Filtres : `if` après l'itérateur
+
+```
+s = sum(x in a if x > 0.0, unroll = 4) x          // vcmpps + vandps : aucun branchement
+s = sum(x in a if x > lim) x                      // entiers : cmp + seta, neg, and
+k = count(x in a if x > 0.0) x < 3.0              // deux masques, vpand
+k = count(x in a if x > 0.0)                      // le filtre est ce qu'on compte
+for (&o, x) in zip(c, a) if x > 2.0 { o = 2.0 }   // boucle scalaire, un if par élément
+```
+
+Dans une réduction, le filtre devient un masque et l'élément écarté vaut 0 : `(x > 0) & x`
+sur des flottants, `x & (0 - (x > lim))` sur des entiers, les deux masques combinés pour
+`count`. Pas de branchement, donc pas de mauvaise prédiction quelle que soit la répartition des
+données. La forme entière charge encore l'élément deux fois (`mov` puis `cmp [mem], lim`) ; un
+`cmov` ferait mieux. Un `for` filtré reste une boucle scalaire avec un `if`.
+
+Refusé, avec la raison :
+
+| écrit | message |
+|---|---|
+| `max(x in a if ...)`, `min(...)` | pas d'élément neutre pour les voies écartées (−inf en mémoire) : pas encore |
+| `for ... if ..., unroll = 2` | une écriture filtrée ne se vectorise pas (store masqué ou compaction) |
+| `sum(x in a if x > f(a)) x` | double parcours : `f(a)` lit toute la tranche à chaque élément |
+| `i in 0..n if ...` | un filtre porte sur un itérateur |
+| `collect(a)`, `sort(a)`, `flat_map(a)` | allocation cachée, plusieurs passes, nombre d'éléments inconnu |
+
+`find` / `any` / `all`, `chunks` et `rev` suivent (#74, #75).
 
 ### Pointeurs de fonction : `fn(u64, u64) -> u64`, `&f`
 
@@ -3770,7 +3797,8 @@ src/cpu_lang/
 - [x] Itérateurs `for x in a`, `zip` (longueurs égales), `zip_shortest`, `enumerate`,
   `&o` pour écrire, dépliés en boucles sur un indice, sans vérification par tour (#72)
 - [x] `min` / `max` entiers sans branchement : `cmp` + `cmov` (x86), `csel` (aarch64)
-- [ ] Itérateurs, suite : filtres (#73), `find` / `any` / `all` (#74), `chunks`, `rev` (#75)
+- [x] Filtres `sum(x in a if x > 0) x`, `count(... if ...)` en masques, sans branchement (#73)
+- [ ] Itérateurs, suite : `find` / `any` / `all` (#74), `chunks`, `rev` (#75)
 
 ## Licence
 

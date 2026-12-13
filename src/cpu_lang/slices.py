@@ -206,7 +206,8 @@ class _Fn:
         """An iterator unfolded into its index loop (iterators.py); zip's equal lengths tested
         before it under bounds(check). Its elements need no check (R1)."""
         try:
-            u = iterators.unfold(st, set(self.slices))
+            result = self.kinds.get(st.target) if isinstance(st, s.Reduction) else None
+            u = iterators.unfold(st, self.slices, result)
         except iterators.IterError as e:
             raise self.error(e.line, str(e)) from None
         assert st.source is not None

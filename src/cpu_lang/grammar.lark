@@ -213,7 +213,9 @@ loop: expect* "do" block "while" "(" bcond ")" _NL
 
 // Declarative reduction: the loop is generated (see comptime.py). sum, max or min:
 //   s = sum(i in 0..n, unroll = 4) a[i] * b[i]
-red_core: lvalue "=" NAME "(" iter_binds "in" iter_src ("," red_opt)* ")" red_body _NL
+red_core: lvalue "=" NAME "(" iter_binds "in" iter_src iter_filter? ("," red_opt)* ")" red_body? _NL
+// sum(x in a if x > 0) x: the elements that pass, as a mask (iterators.py)
+iter_filter: "if" expr CMPOP expr
 // what a loop runs over: lo..hi, a slice, zip(a, b), zip_shortest(a, b), enumerate(a) (slices.py)
 iter_src: operand ".." operand          -> src_range
         | NAME                          -> src_each
@@ -227,7 +229,7 @@ iter_src: operand ".." operand          -> src_range
 red_opt: NAME "=" (INT | NAME)
 
 // Element-wise loop: c[i] = a[i] * b[i] for every i, vectorized (see comptime.py).
-for_each: expect* "for" iter_binds "in" iter_src ("," red_opt)* block _NL
+for_each: expect* "for" iter_binds "in" iter_src iter_filter? ("," red_opt)* block _NL
 // cycles_per_iter <= 2 | bottleneck == ports | gracemont: cycles_per_iter <= 3 (one core only)
 // carried(acc) <= 2: the loop-carried latency through one variable
 // @carries(i, acc): the variables a loop carries from one iteration to the next (checked)
