@@ -32,6 +32,7 @@ import typing
 from dataclasses import dataclass, field, replace
 from typing import Any
 
+from cpu_lang import iterators
 from cpu_lang import syntax as s
 
 U64 = "u64"
@@ -80,7 +81,10 @@ def _uses_slices(module: s.Module) -> bool:
         if elem(f.ret) or any(elem(p.kind) for p in f.params):
             return True
     return any(
-        isinstance(n, (s.Range, s.BoundsMode)) or (isinstance(n, s.VarDecl) and elem(n.kind)) for n in _nodes(module)
+        isinstance(n, (s.Range, s.BoundsMode))
+        or (isinstance(n, s.VarDecl) and elem(n.kind))
+        or (isinstance(n, (s.ForEach, s.Reduction)) and n.source is not None)
+        for n in _nodes(module)
     )
 
 
@@ -136,6 +140,7 @@ class _Fn:
     proven: dict[int, str] = field(default_factory=dict)  # id(a[i]) -> the rule that removes its check
     kept: dict[int, str] = field(default_factory=dict)  # id(a[i]) -> why its check stays
     sites: list[tuple[int, str, str]] = field(default_factory=list)  # (line, access, what was done)
+    by_iter: dict[tuple[str, str], str] = field(default_factory=dict)  # (slice, index) of an iterator -> rule
 
     def __post_init__(self) -> None:
         for p in self.f.params:
@@ -171,7 +176,7 @@ class _Fn:
         )  # fmt: skip
 
     def body(self) -> tuple[s.Stmt, ...]:
-        kinds = (s.Range, s.FnCall, s.BoundsMode)
+        kinds = (s.Range, s.FnCall, s.BoundsMode, s.Iter)
         if not self.slices and not any(isinstance(n, kinds) for n in _nodes(self.f.body)):
             return self.f.body
         return self.block(self.f.body)
@@ -192,8 +197,37 @@ class _Fn:
             else:
                 self.modes.append(st.mode)
             return []
+        if isinstance(st, (s.ForEach, s.Reduction)) and st.source is not None:
+            return list(self.block(self.iterate(st, line)))
         checks = self.checks(st, line) if self.modes[-1] == "check" else []
         return [*checks, *self.rewritten(st, line)]
+
+    def iterate(self, st: s.ForEach | s.Reduction, line: int) -> tuple[s.Stmt, ...]:
+        """An iterator unfolded into its index loop (iterators.py); zip's equal lengths tested
+        before it under bounds(check). Its elements need no check (R1)."""
+        try:
+            u = iterators.unfold(st, set(self.slices))
+        except iterators.IterError as e:
+            raise self.error(e.line, str(e)) from None
+        assert st.source is not None
+        check = self.modes[-1] == "check"
+        tests: list[s.Stmt] = []
+        first = st.source.seqs[0]
+        for other in u.equal:
+            if check:
+                differ = s.Cond(s.Name(f"{other}.len"), "!=", s.Name(f"{first}.len"), line)
+                length = self.expr(s.Name(f"{other}.len"), line)
+                tests.append(self.check(differ, length, first, line, other=length))
+        lengths = "testées avant la boucle" if check else "supposées (bounds(check) les teste)"
+        note = f", longueurs égales {lengths}" if u.equal else ""
+        self.sites.append((line, str(st.source), u.report + note))
+        rule = f"R1 : itérateur, {u.var} < {u.n}" + (", longueurs égales" if u.equal else "")
+        for seq in st.source.seqs:
+            self.by_iter[(seq, u.var)] = rule
+        return (*u.before, *tests, *u.loop)
+
+    def iterated(self, e: s.Index) -> str | None:
+        return self.by_iter.get((e.base, e.index.ident)) if isinstance(e.index, s.Name) else None
 
     def rewritten(self, st: s.Stmt, line: int) -> list[s.Stmt]:
         match st:
@@ -276,7 +310,7 @@ class _Fn:
             if str(e) in seen:
                 continue
             seen.add(str(e))
-            if (rule := self.proven.get(id(e))) is not None:
+            if (rule := self.proven.get(id(e)) or self.iterated(e)) is not None:
                 self.site(line, e, rule)
                 continue
             length = self.constant.get(e.base)
@@ -293,9 +327,12 @@ class _Fn:
     def length(self, base: str) -> s.Expr:
         return self.constant.get(base, s.Name(len_name(base)))
 
-    def check(self, cond: s.CondExpr, index: s.Expr, base: str, line: int) -> s.If:
-        if "cl_bounds" in self.sigs:  # cpu-lang test: the harness says where, and with what
-            trap: s.Stmt = s.CallStmt(s.FnCall("cl_bounds", (s.Imm(line), index, self.length(base))), line)
+    def check(self, cond: s.CondExpr, index: s.Expr, base: str, line: int, other: s.Expr | None = None) -> s.If:
+        """The test and its trap; `other`: zip's equal lengths, a.len against other."""
+        if other is not None and "cl_lengths" in self.sigs:
+            trap: s.Stmt = s.CallStmt(s.FnCall("cl_lengths", (s.Imm(line), self.length(base), other)), line)
+        elif "cl_bounds" in self.sigs:  # cpu-lang test: the harness says where, and with what
+            trap = s.CallStmt(s.FnCall("cl_bounds", (s.Imm(line), index, self.length(base))), line)
         else:
             trap = s.Instr("ud2", (), line)
         return s.If(cond, (trap,), (), s.BranchProfile(taken=0.0, bounds=True), line, cold=True)
@@ -350,6 +387,8 @@ class _Fn:
         assert before is not None
         ks: dict[str, int] = {}
         for e in accesses:
+            if self.iterated(e) is not None:
+                continue
             if id(e) not in before:
                 self.kept.setdefault(id(e), f"après l'écriture de {var} dans le tour")
                 continue
@@ -371,6 +410,9 @@ class _Fn:
         needs none (R1), a[var + k] one test before the loop (R2); any other access is refused."""
         ks: dict[str, int] = {}
         for e in found:
+            if (rule := self.iterated(e)) is not None:
+                self.site(line, e, rule)
+                continue
             k = _offset(e.index, var)
             if k is None:
                 what = f"{e} dans une boucle générée, seul {e.base}[{var} + k] est accepté"

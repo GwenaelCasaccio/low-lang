@@ -89,7 +89,9 @@ def with_tests(module: s.Module) -> tuple[s.Module, dict[int, str]]:
     # bounds(check): the harness says which line, which index, which length (slices.py)
     params = tuple(s.Param(n, "u64", 0) for n in ("line", "index", "length"))
     bounds = s.Function("cl_bounds", params, (), 0, ret="noreturn", extern=True)
-    externs = [*module.externs, bounds]
+    pair = tuple(s.Param(n, "u64", 0) for n in ("line", "first", "other"))
+    lengths = s.Function("cl_lengths", pair, (), 0, ret="noreturn", extern=True)  # zip(a, b): a.len != b.len
+    externs = [*module.externs, bounds, lengths]
     return dataclasses.replace(module, functions=functions, externs=externs), _asserts(module.tests)
 
 
@@ -142,6 +144,12 @@ static void cl_segv(int sig, siginfo_t *info, void *ctx) {
 void cl_bounds(uint64_t line, uint64_t index, uint64_t length) {
     fflush(stdout);
     dprintf(2, "@cl-bounds %%lu %%lu %%lu\n", (unsigned long)line, (unsigned long)index, (unsigned long)length);
+    _exit(6);
+}
+/* bounds(check): zip(a, b) of different lengths */
+void cl_lengths(uint64_t line, uint64_t first, uint64_t other) {
+    fflush(stdout);
+    dprintf(2, "@cl-lengths %%lu %%lu %%lu\n", (unsigned long)line, (unsigned long)first, (unsigned long)other);
     _exit(6);
 }
 typedef void (*cl_any)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t,
@@ -332,7 +340,7 @@ def _outcomes(
 ) -> list[Outcome]:
     """A failing child wrote one line on stderr (in the order of the tests): the assert, the
     misaligned pointer, or the slice read or written past its end (guarded runs, after the tests)."""
-    marks = ("@cl-line ", "@cl-misaligned ", "@cl-guard ", "@cl-bounds ")
+    marks = ("@cl-line ", "@cl-misaligned ", "@cl-guard ", "@cl-bounds ", "@cl-lengths ")
     events = iter(x.split() for x in stderr.splitlines() if x.startswith(marks))
     first_run = len(tests) - len(runs or [])
     results: list[Outcome] = []
@@ -355,7 +363,9 @@ def _outcomes(
         else:
             event = next(events, ["@cl-line", "0"])
             line = int(event[1])
-            if event[0] == "@cl-bounds":
+            if event[0] == "@cl-lengths":
+                detail = f"ligne {line} : zip de longueurs différentes ({event[2]} et {event[3]}), bounds(check)"
+            elif event[0] == "@cl-bounds":
                 detail = f"ligne {line} : indice {event[2]} hors de la tranche (longueur {event[3]}), bounds(check)"
             elif event[0] == "@cl-guard" and runs:
                 name, length, _, _ = runs[int(k) - first_run].slices[int(event[1])]

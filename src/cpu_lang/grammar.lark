@@ -213,13 +213,21 @@ loop: expect* "do" block "while" "(" bcond ")" _NL
 
 // Declarative reduction: the loop is generated (see comptime.py). sum, max or min:
 //   s = sum(i in 0..n, unroll = 4) a[i] * b[i]
-red_core: lvalue "=" NAME "(" NAME "in" operand ".." operand ("," red_opt)* ")" red_body _NL
+red_core: lvalue "=" NAME "(" iter_binds "in" iter_src ("," red_opt)* ")" red_body _NL
+// what a loop runs over: lo..hi, a slice, zip(a, b), zip_shortest(a, b), enumerate(a) (slices.py)
+iter_src: operand ".." operand          -> src_range
+        | NAME                          -> src_each
+        | NAME "(" NAME ("," NAME)* ")" -> src_call
+// what each element is called: x (a value), &o (a place: o = ... writes the element), (i, x)
+// (read as expressions: a name, &name; the LALR parser cannot tell them from a call's arguments)
+?iter_binds: expr
+           | "(" expr ("," expr)+ ")" -> bind_tuple
 ?red_body: expr
          | expr CMPOP expr -> compare      // count(i in 0..n) a[i] > b[i]
 red_opt: NAME "=" (INT | NAME)
 
 // Element-wise loop: c[i] = a[i] * b[i] for every i, vectorized (see comptime.py).
-for_each: expect* "for" NAME "in" operand ".." operand ("," red_opt)* block _NL
+for_each: expect* "for" iter_binds "in" iter_src ("," red_opt)* block _NL
 // cycles_per_iter <= 2 | bottleneck == ports | gracemont: cycles_per_iter <= 3 (one core only)
 // carried(acc) <= 2: the loop-carried latency through one variable
 // @carries(i, acc): the variables a loop carries from one iteration to the next (checked)

@@ -618,6 +618,22 @@ class ComptimeLet:
 
 
 @dataclass(frozen=True)
+class Iter:
+    """`x in a`, `(x, y) in zip(a, b)`, `(&o, x) in zip(c, a)`, `(i, x) in enumerate(a)`: what a
+    `for` or a reduction runs over, unfolded into an index loop before anything else (slices.py)."""
+
+    kind: str  # each, zip, zip_shortest, enumerate
+    seqs: tuple[str, ...]  # the slices
+    binds: tuple[tuple[str, bool], ...]  # (name, is a place: &o)
+
+    def __str__(self) -> str:
+        names = [("&" if place else "") + n for n, place in self.binds]
+        bind = names[0] if len(names) == 1 else f"({', '.join(names)})"
+        src = self.seqs[0] if self.kind == "each" else f"{self.kind}({', '.join(self.seqs)})"
+        return f"{bind} in {src}"
+
+
+@dataclass(frozen=True)
 class Reduction:
     """`s = sum(i in 0..n, unroll = 4) expr` (or max, min): the loop is generated (comptime.py)."""
 
@@ -630,6 +646,7 @@ class Reduction:
     line: int
     expects: tuple[Expect, ...] = ()
     kind: str = "sum"  # sum, max, min, count
+    source: Iter | None = None  # sum(x in a) x: over an iterator (var, lo, hi unused until slices.py)
 
     def __str__(self) -> str:
         opts = "".join(f", {k} = {v}" for k, v in self.options)
@@ -647,6 +664,7 @@ class ForEach:
     body: tuple[Stmt, ...]
     line: int
     expects: tuple[Expect, ...] = ()
+    source: Iter | None = None  # for x in a { }: over an iterator (var, lo, hi unused until slices.py)
 
     def __str__(self) -> str:
         opts = "".join(f", {k} = {v}" for k, v in self.options)

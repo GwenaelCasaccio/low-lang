@@ -107,6 +107,9 @@ def _overflow_mode(token: Token, meta: Meta) -> str:
     return str(token)
 
 
+ITERATORS = ("zip", "zip_shortest", "enumerate")
+
+
 def _bounds_mode(token: Token, meta: Meta) -> str:
     if str(token) not in ("check", "off"):
         raise ParseError(f"bounds({token}) : check (chaque a[i] comparé à a.len) ou off", meta.line, meta.column)
@@ -925,8 +928,51 @@ class _ToSyntax(Transformer[Token, s.Module]):
     def sched_arg(self, meta: Meta, ch: list[Token]) -> tuple[str, int]:
         return str(ch[0]), _int(ch[1])
 
+    def src_range(self, meta: Meta, ch: list[Any]) -> tuple[Any, Any]:
+        return ch[0], ch[1]
+
+    def src_each(self, meta: Meta, ch: list[Token]) -> s.Iter:
+        return s.Iter("each", (str(ch[0]),), ())
+
+    def src_call(self, meta: Meta, ch: list[Token]) -> s.Iter:
+        kind, *seqs = (str(c) for c in ch)
+        if kind not in ITERATORS:
+            raise ParseError(f"{kind}(...) : un itérateur ({', '.join(ITERATORS)})", meta.line, meta.column)
+        return s.Iter(kind, tuple(seqs), ())
+
+    def bind_tuple(self, meta: Meta, ch: list[s.Expr]) -> tuple[s.Expr, ...]:
+        return tuple(ch)
+
+    def _source(self, raw: Any, src: Any, meta: Meta) -> tuple[str, Any, Any, s.Iter | None]:
+        """(index, lo, hi, None) for `i in lo..hi`; ("", 0, 0, iterator) for the others."""
+        binds: list[tuple[str, bool]] = []
+        for b in raw if isinstance(raw, tuple) else (raw,):
+            match b:
+                case s.Name(name) if "." not in name:
+                    binds.append((name, False))
+                case s.Ref(s.Name(name)) if "." not in name:
+                    binds.append((name, True))
+                case _:
+                    raise ParseError(f"'{b}' : un nom (x) ou une place (&o) avant `in`", meta.line, meta.column)
+        if isinstance(src, tuple):
+            if len(binds) != 1 or binds[0][1]:
+                raise ParseError("i in lo..hi : un seul indice, une valeur", meta.line, meta.column)
+            return binds[0][0], src[0], src[1], None
+        it = dataclasses.replace(src, binds=tuple(binds))
+        want = {"each": 1, "enumerate": 2}.get(it.kind, len(it.seqs))
+        if len(binds) != want:
+            raise ParseError(f"{it} : {want} nom(s) attendu(s)", meta.line, meta.column)
+        if it.kind == "enumerate" and (binds[0][1] or len(it.seqs) != 1):
+            raise ParseError(f"{it} : enumerate(a) donne (i, x), l'indice est une valeur", meta.line, meta.column)
+        if it.kind.startswith("zip") and len(it.seqs) < 2:
+            raise ParseError(f"{it} : zip de deux tranches ou plus", meta.line, meta.column)
+        return "", s.Imm(0), s.Imm(0), it
+
     def red_core(self, meta: Meta, ch: list[Any]) -> s.Reduction:
-        target, kind, var, lo, hi, *opts, body = ch
+        target, kind, binds, src, *opts, body = ch
+        var, lo, hi, it = self._source(binds, src, meta)
+        if it is not None and any(place for _, place in it.binds):
+            raise ParseError(f"{kind}({it}) : une réduction lit les éléments, pas de &", meta.line, meta.column)
         if str(kind) not in REDUCTIONS:
             raise ParseError(
                 f"réduction inconnue '{kind}' ({', '.join(REDUCTIONS)})", kind.line or meta.line, kind.column or 0
@@ -936,7 +982,7 @@ class _ToSyntax(Transformer[Token, s.Module]):
         if (str(kind) == "count") != (isinstance(body, s.BinOp) and body.op in s.COMPARISONS):
             what = "count compte une comparaison (a[i] > b[i])" if kind == "count" else f"{kind}: pas de comparaison"
             raise ParseError(what, meta.line, meta.column)
-        return s.Reduction(target.ident, str(var), lo, hi, tuple(opts), body, meta.line, kind=str(kind))
+        return s.Reduction(target.ident, var, lo, hi, tuple(opts), body, meta.line, kind=str(kind), source=it)
 
     def red_opt(self, meta: Meta, ch: list[Token]) -> tuple[str, int | str]:
         name, value = ch
@@ -954,8 +1000,10 @@ class _ToSyntax(Transformer[Token, s.Module]):
         k = 0
         while isinstance(ch[k], s.Expect):
             k += 1
-        var, lo, hi, *opts, body = ch[k:]
-        return s.ForEach(str(var), lo, hi, tuple(opts), body, var.line or meta.line, tuple(ch[:k]))
+        binds, src, *opts, body = ch[k:]
+        var, lo, hi, it = self._source(binds, src, meta)
+        line = ch[k - 1].line + 1 if k else meta.line  # the `for` line, after its @expect lines
+        return s.ForEach(var, lo, hi, tuple(opts), body, line, tuple(ch[:k]), source=it)
 
     def comptime_for(self, meta: Meta, ch: list[Any]) -> s.ComptimeFor:
         var, lo, hi, body = ch

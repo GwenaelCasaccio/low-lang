@@ -2129,8 +2129,39 @@ testé), hors d'une boucle sur la tranche. Le test de R2 échoue avant la boucle
 
 Refusés, avec un message : un `a[i]` dans la condition d'une boucle ou dans une condition
 composée (`&&`, `||` : le vérifier avant l'évaluerait même quand le côté gauche l'évite) ;
-dans une boucle générée (`sum`, `for i in lo..hi`), un indice autre que `i + k`. Les
-itérateurs (`for x in a`, `zip`) suivent : epic #66.
+dans une boucle générée (`sum`, `for i in lo..hi`), un indice autre que `i + k`.
+
+### Itérateurs : `for x in a`, `zip`, `enumerate`
+
+```
+s = sum((x, y) in zip(a, b), unroll = 4) x * y    // la boucle de dot_sum, mêmes cycles (4,00)
+for (&o, x) in zip(c, a), unroll = 2 {            // o est la place c[i] : o = ... l'écrit
+    o = x * 2.0
+}
+for (i, x) in enumerate(a) {                      // i est l'indice
+    if (x > lim) { found = i ; break }
+}
+for x in a { s += x }                             // x est a[i], une valeur
+```
+
+Un itérateur n'existe pas à l'exécution : il se déplie avant tout le reste en une boucle sur
+un indice, selon une table fixe, et le rapport dit laquelle (une ligne par itérateur) :
+
+| forme | devient |
+|---|---|
+| `sum`, `max`, `min`, `count` sur un itérateur | la réduction générée sur `0..n` (options : unroll, tail) |
+| `for` dont le corps n'affecte que des éléments (`o = ...`) | la boucle vectorisée `for i in 0..n` (options : unroll, tail) |
+| tout autre `for` | une boucle scalaire `for (i = 0; i < n; i += 1)`, sans option |
+
+`n` est `a.len`. `zip` exige des longueurs égales : testées avant la boucle sous
+`bounds(check)` (`ligne 27 : zip de longueurs différentes (5 et 4)` sous `cpu-lang test`),
+supposées sinon ; `zip_shortest` prend la plus petite, une fois avant la boucle (un `if` par
+tranche : pas encore de `cmov` entier). Chaque élément lu ou écrit est `a[i]` avec
+`i < n <= a.len` : aucune vérification dans le tour (R1), `checks_per_iter == 0`. Un nom lié
+est une valeur : `x = ...` est une erreur qui propose `&x`. Les formes f32 restent propres à
+x86 (vecteurs de 256 bits), comme les boucles générées qu'elles deviennent ; les formes
+entières tournent aussi sur aarch64. Filtres, `find` / `any` / `all`, `chunks` et `rev`
+suivent (#73–#75).
 
 ### Pointeurs de fonction : `fn(u64, u64) -> u64`, `&f`
 
@@ -3732,7 +3763,9 @@ src/cpu_lang/
 - [x] Retrait des vérifications prouvées (R1, R2 hissée avant la boucle, R3), rapport par
   accès (#70)
 - [x] `std.str` en `slice<u8>`, les appels (adresse, longueur) gardés, même assembleur (#71)
-- [ ] Tranches, suite : itérateurs (#72–#75)
+- [x] Itérateurs `for x in a`, `zip` (longueurs égales), `zip_shortest`, `enumerate`,
+  `&o` pour écrire, dépliés en boucles sur un indice, sans vérification par tour (#72)
+- [ ] Itérateurs, suite : filtres (#73), `find` / `any` / `all` (#74), `chunks`, `rev` (#75)
 
 ## Licence
 
