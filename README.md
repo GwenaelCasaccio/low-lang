@@ -3942,18 +3942,20 @@ src/cpu_lang/
   (globale, hypothèse) (#14)
 - [x] `advise` : réduction de force, `i * k` remplacé par une variable avancée de `k` (#12) ;
   dans les boucles `for` aussi, et la LFTR (#127)
-- [ ] modèle Golden Cove : `s ^= i * 1000003`, 1,00 simulé, 1,97 mesuré (`spread`)
+- [ ] modèle Golden Cove : `s ^= i * 1000003`, 1,00 simulé, 1,97 mesuré (`spread`) (#164)
 - [x] `advise` : if-conversion (`min` / `max`) proposée seulement si le prédicteur simulé
   rate (#23)
 - [x] `advise` : `noalias` proposé avec la réécriture qu'il débloque (#35)
 - [x] `advise` : un `match` de constantes devient une table lue sans branchement (#24)
 - [x] `advise` : SROA, un tableau local à indices constants devient des variables (#29)
 - [ ] prédicteur simulé : il n'apprend pas des données rejouées d'un appel à l'autre ; le
-  vrai, si (`clipped` : 13,2 simulés, 3,35 mesurés)
+  vrai, si (`clipped` : 13,2 simulés, 3,35 mesurés) (#160)
 - [ ] `bench --method pmu` : le noyau ignore les `@data` (motif fixe, scalaires à 0) ; une
-  réécriture qui dépend des données se mesure avec `--method tsc`
+  réécriture qui dépend des données se mesure avec `--method tsc` (#161)
+- [ ] `bench --method pmu` : une borne de boucle calculée à partir d'un paramètre
+  (`end0 = n * c`, après LFTR) n'est pas reconnue (#162)
 - [ ] modèle Gracemont : `div r64` par tour, 20 cycles mesurés (`tens` de `examples/advise.cl`),
-  9 simulés
+  9 simulés (#163)
 - [x] `bench` : une fonction nommée comme une variable locale du harnais (`f`, `p`) ne
   compilait pas ; le harnais l'appelle par un pointeur déclaré hors de `main`
 - [x] simulateur : une fausse chaîne portée à travers un appel. L'interpréteur s'arrêtait à
