@@ -751,6 +751,17 @@ $ cpu-lang advise examples/advise.cl
     |---|---|---|
     | 1024 (dans le L1) | 2,51 → 2,39 (−5 %) | 3,78 → 3,13 (−17 %) |
     | 131 072 (3 Mio) | 2,65 → 2,16 (−18 %) | 3,89 → 3,19 (−18 %) |
+  - **des champs chauds et froids** : une fonction qui lit deux champs ou plus d'un
+    `p: ptr<Sample>`, mais pas tous, reçoit une structure des seuls champs lus
+    (`SampleHot`, du plus grand au plus petit). Les autres vont dans `SampleCold`. Son corps
+    ne change pas ; les tableaux de `Sample` de ses appelants deviennent deux tableaux
+    (`p_hot`, `p_cold`), comme pour un tableau par champ, et l'appel reçoit `p_hot`. Une
+    ligne de cache n'apporte plus que des champs chauds. Si un seul champ est lu, c'est un
+    tableau par champ. Comme lui, c'est une hypothèse vérifiée par les tests : les `@data`
+    changent de sens. `weighted`, de 24 à 16 octets par élément : simulé dans le L1 sans
+    gain (2,31 → 2,33). Mesuré avec `--method tsc` à n = 131 072 (3 Mio → 2 Mio), Golden
+    Cove 2,62 → 2,46 et Gracemont 3,87 → 3,62 ; un tableau par champ y fait mieux
+    (9 octets) ;
   - **l'unswitching** : un `if` dont le test ne change d'aucun tour à l'autre (`mode == 1`,
     `mode` un paramètre que la boucle n'écrit pas ; ni lecture mémoire, ni appel, ni division)
     est testé une fois, avant, et la boucle est copiée dans chaque branche, sans lui. Les
@@ -4075,6 +4086,7 @@ src/cpu_lang/
 - [x] `advise` : dévirtualisation d'une variable locale de type `fn` (#28)
 - [x] `advise` : un comptage, une somme, un max écrits à la main deviennent la réduction
   du langage (#17)
+- [x] `advise` : séparer les champs chauds et froids d'une structure (#31)
 - [x] `advise` : une copie `noalias` appelée après un test de chevauchement à l'exécution
   (*loop versioning*, #22)
 - [x] `advise` : échange de deux boucles imbriquées qui parcourent une colonne (#21)

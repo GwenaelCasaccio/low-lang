@@ -1783,9 +1783,9 @@ def _struct_lines(lines: list[str], st: s.Struct, ordered: tuple[tuple[str, str]
     return {slot: [lines[where[name] - 1]] for slot, (name, _) in zip(slots, ordered, strict=True)}
 
 
-def _field_reads(line: str, p: str, renamed: dict[str, str]) -> str | None:
-    """`p[expr].f` -> `p_f[expr]` in a line; None when p is used otherwise (p alone, p[i] whole,
-    a field not in `renamed`)."""
+def _field_reads(line: str, p: str, renamed: dict[str, str], keep: bool = False) -> str | None:
+    """`p[expr].f` -> `p_f[expr]` in a line (`p_hot[expr].f` with keep: the field stays); None
+    when p is used otherwise (p alone, p[i] whole, a field not in `renamed`)."""
     out, k = [], 0
     for m in re.finditer(rf"\b{re.escape(p)}\b", line):
         if m.start() < k:
@@ -1803,7 +1803,7 @@ def _field_reads(line: str, p: str, renamed: dict[str, str]) -> str | None:
         field = re.match(r"\.(\w+)", line[e + 1 :])
         if depth or field is None or field.group(1) not in renamed:
             return None
-        out.append(f"{renamed[field.group(1)]}{line[j : e + 1]}")
+        out.append(f"{renamed[field.group(1)]}{line[j : e + 1]}" + (field.group(0) if keep else ""))
         k = e + 1 + field.end()
     return "".join(out) + line[k:]
 
@@ -1859,19 +1859,23 @@ def _callers(
     *,
     read: list[str],
     skip: tuple[int, int],
+    groups: dict[str, tuple[str, list[str]]] | None = None,
 ) -> dict[int, list[str]] | str:
     """The callers of f rewritten: each array of S it receives (a local `var a: [S; N]` or a
     `global a: [S; N]`) becomes one array per field (`a_value: [u64; N]`), `a[i].value` becomes
-    `a_value[i]`, and the call passes the arrays of the fields f reads. The line changes, or why not."""
+    `a_value[i]`, and the call passes the arrays of the fields f reads. With groups (suffix ->
+    struct, its fields), one array per group instead (`a_hot: [SampleHot; N]`, `a[i].value` ->
+    `a_hot[i].value`), and the call passes the group of `read[0]`. The line changes, or why not."""
     kind = dict(st.fields)
+    group_of = {fld: sfx for sfx, (_, flds) in (groups or {}).items() for fld in flds}
     changes: dict[int, list[str]] = {}
     shape = re.compile(rf"(\s*)(var|global) (\w+): \[{re.escape(st.name)}; ([^\]]+)\]")
     globals_ = {g.name for g in module.globals if g.kind == st.name and g.count is not None}
     words = set(re.findall(r"\w+", "\n".join(lines)))
 
     def split(a: str) -> dict[str, str] | str:
-        names = {fld: f"{a}_{fld}" for fld, _ in st.fields}
-        taken = [n for n in names.values() if n in words]
+        names = {fld: f"{a}_{group_of[fld] if groups else fld}" for fld, _ in st.fields}
+        taken = [n for n in set(names.values()) if n in words]
         return f"{taken[0]} existe déjà" if taken else names
 
     renamed: dict[str, dict[str, str]] = {}  # array -> field -> its array
@@ -1894,7 +1898,12 @@ def _callers(
             if isinstance(r, str):
                 return r
             (renamed if m.group(2) == "global" else local)[arr] = r
-            changes[k] = [f"{m.group(1)}{m.group(2)} {r[fld]}: [{kind[fld]}; {m.group(4)}]" for fld, _ in st.fields]
+            if groups:
+                changes[k] = [
+                    f"{m.group(1)}{m.group(2)} {arr}_{sfx}: [{name}; {m.group(4)}]" for sfx, (name, _) in groups.items()
+                ]
+            else:
+                changes[k] = [f"{m.group(1)}{m.group(2)} {r[fld]}: [{kind[fld]}; {m.group(4)}]" for fld, _ in st.fields]
         arrays = renamed | local
         for k in region:
             if k in changes:
@@ -1904,11 +1913,11 @@ def _callers(
                 passed = given[index].strip() if index < len(given) else ""
                 if passed not in arrays:
                     return f"{f.name} reçoit autre chose qu'un tableau de {st.name} du fichier ({passed})"
-                listed = ", ".join(arrays[passed][fld] for fld in read)
+                listed = arrays[passed][read[0]] if groups else ", ".join(arrays[passed][fld] for fld in read)
                 rewritten = [*given[:index], " " * (index > 0) + listed, *given[index + 1 :]]
                 line = line[:start_] + ",".join(rewritten) + line[stop:]
             for arr, fields in arrays.items():
-                new = _field_reads(line, arr, fields) if re.search(rf"\b{arr}\b", line) else line
+                new = _field_reads(line, arr, fields, bool(groups)) if re.search(rf"\b{arr}\b", line) else line
                 if new is None:
                     return f"{arr} sert autrement qu'à lire ou écrire {arr}[i].champ (ligne {k})"
                 line = new
@@ -1979,6 +1988,69 @@ def arrays(module: s.Module, lines: list[str]) -> Iterator[Rewrite]:
                 why = f"à faire à la main ({callers}) : {f.name} reçoit un tableau par champ, ses appelants aussi"
                 if alone:
                     yield Rewrite("tableaux", title, f.name, alone, layout=True, diagnostic=why)
+
+
+def hot_colds(module: s.Module, lines: list[str]) -> Iterator[Rewrite]:
+    """A parameter `p: ptr<S>` of which the function reads two fields or more, not all: S split
+    in two structs, the fields read (`SampleHot`, largest first) and the others (`SampleCold`).
+    The function receives the hot one, its body unchanged; its callers' arrays of S become two
+    arrays (_callers with groups). A cache line brings only hot fields. One field read: that is
+    an array per field (arrays). The tests check it; the @data mean something else (layout)."""
+    structs = {st.name: st for st in module.structs if not st.union}
+    names = {st.name for st in module.structs}
+    for f in _own_functions(module):
+        start = _fn_line(lines, f)
+        end = None if start is None else _end_of(lines, start)
+        if start is None or end is None:
+            continue
+        data = {name for name, _ in f.data} | {name for name, _ in f.contents}
+        for index, prm in enumerate(f.params):
+            st = structs.get(prm.kind.removeprefix("ptr<").removesuffix(">")) if prm.kind.startswith("ptr<") else None
+            if st is None or prm.pin or prm.align or prm.noalias or prm.name in data:
+                continue
+            if any(kind not in SCALARS for _, kind in st.fields):
+                continue
+            uses = [n for n in _nodes(f.body) if isinstance(n, s.Index) and n.base == prm.name]
+            used = {n.field for n in uses}
+            if not uses or None in used or len(used) < 2 or len(used) == len(st.fields):
+                continue
+            hot = sorted(
+                (fk for fk in st.fields if fk[0] in used), key=lambda fk: -exprs.ELEM_SIZE.get(fk[1], 8)
+            )  # fmt: skip
+            cold = sorted(
+                (fk for fk in st.fields if fk[0] not in used), key=lambda fk: -exprs.ELEM_SIZE.get(fk[1], 8)
+            )  # fmt: skip
+            hot_name, cold_name = f"{st.name}Hot", f"{st.name}Cold"
+            if {hot_name, cold_name} & names:
+                continue
+            head = lines[start - 1]
+            decl = re.search(rf"\b{re.escape(prm.name)}\s*:\s*{re.escape(prm.kind)}", head)
+            at = next((k for k in range(1, len(lines) + 1) if _code(lines[k - 1]) == f"struct {st.name} {{"), None)
+            close = None if at is None else _braced(lines, at)
+            if decl is None or close is None:
+                continue
+            groups = {"hot": (hot_name, [n for n, _ in hot]), "cold": (cold_name, [n for n, _ in cold])}
+            callers = _callers(
+                module, lines, f, index, st, read=[hot[0][0]], skip=(start, end), groups=groups
+            )  # fmt: skip
+            if isinstance(callers, str) or not callers or close in callers:
+                continue
+            new_structs = [""]
+            for name, flds in ((hot_name, hot), (cold_name, cold)):
+                new_structs += [f"struct {name} {{", *(f"    {n}: {k}" for n, k in flds), "}", ""]
+            changes = {
+                start: [head[: decl.start()] + f"{prm.name}: ptr<{hot_name}>" + head[decl.end() :]],
+                close: [lines[close - 1], *new_structs[:-1]],
+            }
+            text = _edit(lines, changes | callers, {})
+            inserted = [k + 1 for k, new in (changes | callers).items() for _ in range(len(new) - 1)]
+            size, hot_size = _layout(st.fields), _layout(tuple(hot))
+            read = ", ".join(n for n, _ in hot)
+            title = (
+                f"{prm.name} : {st.name} en {hot_name} ({read}, {hot_size} octets) et {cold_name} "
+                f"({', '.join(n for n, _ in cold)}), au lieu de {size} octets par élément"
+            )
+            yield Rewrite("chaud/froid", title, f.name, text, inserted, layout=True)
 
 
 def inlines(module: s.Module, lines: list[str], program: Program) -> Iterator[Rewrite]:
@@ -2521,6 +2593,7 @@ def evaluate(path: Path, ua: Uarch, *, kinds: set[str] | None = None) -> list[Ad
         *tails(module, lines),
         *unrolls(module, lines),
         *arrays(module, lines),
+        *hot_colds(module, lines),
         *pure_calls(module, lines),
         *common_subexpressions(module, lines),
         *invariant_loads(module, lines),

@@ -113,8 +113,8 @@ def test_the_example_four_rewrites_checked() -> None:
     found = advise.evaluate(EXAMPLE, GC)
     kinds = [a.rewrite.kind for a in found]
     assert sorted(set(kinds)) == [
-        "chargement", "constante", "déroulage", "dévirtualisation", "froid", "fusion", "idiome", "inline",
-        "invariant",
+        "chargement", "chaud/froid", "constante", "déroulage", "dévirtualisation", "froid", "fusion", "idiome",
+        "inline", "invariant",
         "lecture invariante", "noalias", "réduction de force", "sans branchement", "spécialisation", "sroa",
         "struct", "table", "tableaux", "vectorisation", "version", "échange",
     ]  # fmt: skip
@@ -1581,3 +1581,56 @@ def test_a_noalias_copy_is_called_after_a_run_time_overlap_test(tmp_path: Path) 
     assert "fn rescale_apart(a: ptr<u64>, k: ptr<u64>, out: ptr<u64> noalias, n: u64) {" in rw.text
     assert a.before is not None and a.before.function == "rescale"
     assert a.ok and a.gain > 0.1, (a.checked, a.gain)  # k[0], k[1], k[2] read once, in the copy: 1.32 -> 1.17
+
+
+HOT_COLD = """
+struct Item {
+    tag: u8
+    price: u64
+    weight: u32
+    note: u64
+}
+
+fn total(p: ptr<Item>, n: u64) -> u64 {
+    var s: u64 = 0
+    var i: u64 = 0
+    while (i < n) {
+        s += p[i].price * u64(p[i].weight)
+        i += 1
+    }
+    return s
+}
+
+fn first_price(p: ptr<Item>) -> u64 {
+    return p[0].price
+}
+
+test "total" {
+    var items: [Item; 2]
+    items[0].tag = 1
+    items[0].price = 10
+    items[0].weight = 2
+    items[0].note = 7
+    items[1].price = 3
+    items[1].weight = 5
+    assert(total(items, 2) == 35)
+}
+"""
+
+
+@needs_cc
+def test_a_struct_is_split_in_hot_and_cold_fields(tmp_path: Path) -> None:
+    path = tmp_path / "h.cl"
+    path.write_text(HOT_COLD)
+    (a,) = advise.evaluate(path, GC, kinds={"chaud/froid"})
+    # first_price reads one field: that is an array per field (tableaux), not a split
+    rw = a.rewrite
+    assert rw.function == "total" and rw.level == "hypothèse"
+    assert (
+        "struct ItemHot {\n    price: u64\n    weight: u32\n}\n\nstruct ItemCold {\n    note: u64\n    tag: u8\n}\n"
+        in rw.text
+    )
+    assert "fn total(p: ptr<ItemHot>, n: u64) -> u64 {" in rw.text
+    assert "    var items_hot: [ItemHot; 2]\n    var items_cold: [ItemCold; 2]\n    items_cold[0].tag = 1\n" in rw.text
+    assert "    assert(total(items_hot, 2) == 35)" in rw.text
+    assert a.ok, a.checked  # the test passes on the split arrays
