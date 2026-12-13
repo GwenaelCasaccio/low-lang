@@ -659,9 +659,10 @@ source, avec son gain simulé et ce qui l'a vérifiée. Rien ne change sans `--a
 ```
 $ cpu-lang advise examples/advise.cl
   n°   réécriture                                              boucle            c/itér.   gain   vérifiée                                     niveau
-   1   sortir scale * bias + 1 de la boucle ligne 23           scaled_sum:23   2.00 → 1.00   +50%   ✔ 1 test(s), 3 fonction(s) sur leurs @data   sûre
+   1   sortir scale * bias + 1 de la boucle ligne 23           scaled_sum:23   2.00 → 1.00   +50%   ✔ 1 test(s), 4 fonction(s) sur leurs @data   sûre
    2   p : 2 champ(s) sur 3 lu(s) (value, weight), ...         weighted:35     2.31 → 2.00   +14%   ✔ 1 test(s)                                  hypothèse
    3   @inline sur clamp, appelée dans la boucle ligne 55      clamped_sum:55 16.77 → 14.96  +11%   ✔ ...                                        sûre
+   4   lire p[0].scale, p[0].bias, p[0].shift une fois, ...    affine_sum:74   1.33 → 1.20   +10%   ✔ ...                                        sûre
    ...
    8   struct Sample : champs du plus grand au plus petit ...  weighted:35     2.31 → 2.33    -1%   ✔ 1 test(s)                                  hypothèse
 1. sortir scale * bias + 1 de la boucle ligne 23 (calculé une fois, avant)
@@ -756,6 +757,25 @@ $ cpu-lang advise examples/advise.cl
     boucle d'origine. Sur l'E-core, rien ne change : les deux boucles chevauchent deux
     fenêtres de 32 octets, et Gracemont en charge une par cycle (voir le modèle Gracemont ;
     le modèle annonçait d'abord 2,00 → 1,20, avant que cette règle y soit).
+  - **une lecture invariante** : `p[0].scale` lu à chaque tour, `p` et l'indice inchangés,
+    aucune écriture de la boucle qui puisse l'atteindre (`alias.py` : chaque pointeur écrit
+    répond `non`) et aucun appel qui pourrait écrire : lu une fois, avant. Toutes les
+    lectures invariantes d'une boucle partent ensemble (une seule, l'autre restant, ne
+    gagnerait rien). **Sûre** si c'est prouvé : deux objets distincts, un tableau local, une
+    boucle sans écriture, et une boucle `do { } while` (elle tourne au moins une fois).
+    **Hypothèse** sinon : `noalias`, ou des types d'éléments distincts (`ptr<Params>`
+    et `ptr<u32>` : rien dans le langage n'empêche qu'ils se recouvrent), ou un `while` (la
+    lecture se fait désormais même si la boucle ne tourne pas, et pourrait lire au-delà d'un
+    tampon). `--apply` dit laquelle et demande confirmation. `affine_sum`
+    (`examples/advise.cl`, sûre), n = 4096 :
+
+    | | simulé | mesuré |
+    |---|---|---|
+    | Golden Cove | 1,33 → 1,20 | 1,42 → 1,49 |
+    | Gracemont | 2,12 → 2,47 | 2,61 → 2,59 |
+
+    Mesuré, rien ne change : trois lectures en cache L1 par tour ne coûtent presque rien,
+    le cœur les recouvre avec le reste. Le modèle se trompe dans les deux sens ;
   - **une sous-expression commune** : le même calcul pur (`+ - * & | ^ << >> min max`,
     conversions, sur des scalaires) écrit deux fois dans un bloc, aucune de ses variables
     écrite entre les deux : calculé une fois, dans une variable déclarée avant le premier
@@ -3794,6 +3814,7 @@ src/cpu_lang/
   continue (#13)
 - [x] `advise` : sortir un appel pur de la boucle (#27)
 - [x] `advise` : les sous-expressions communes (#11)
+- [x] `advise` : les lectures invariantes sorties de la boucle, sûres ou sous hypothèse (#15)
 - [x] `bench` : une fonction nommée comme une variable locale du harnais (`f`, `p`) ne
   compilait pas ; le harnais l'appelle par un pointeur déclaré hors de `main`
 - [x] simulateur : une fausse chaîne portée à travers un appel. L'interpréteur s'arrêtait à

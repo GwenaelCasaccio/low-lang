@@ -378,7 +378,7 @@ def advise(
         typer.Option(
             "--only",
             help="invariant, chargement, struct, inline, tail, déroulage, tableaux, unswitching, "
-            "code mort, appel pur, sous-expression, division (répétable)",
+            "code mort, appel pur, sous-expression, lecture invariante, division (répétable)",
         ),
     ] = None,
     yes: Annotated[bool, typer.Option("--oui", help="--apply d'une hypothèse sans demander de confirmation")] = False,
@@ -413,7 +413,9 @@ def advise(
             raise typer.Exit(1)
         if chosen.rewrite.level == advise_mod.HYPOTHESIS and not yes:
             why = (
-                "la disposition de la mémoire change : vérifiée par les tests seulement"
+                f"légale si : {chosen.rewrite.assumption}"
+                if chosen.rewrite.assumption
+                else "la disposition de la mémoire change : vérifiée par les tests seulement"
                 if chosen.rewrite.layout
                 else "le résultat flottant n'est égal qu'à une tolérance près"
             )

@@ -60,6 +60,24 @@ fn clamped_sum(a: ptr<u64>, n: u64) -> u64 {
     return s
 }
 
+// p[0].scale, p[0].bias, p[0].shift relus à chaque tour : la boucle n'écrit pas en mémoire
+struct Params {
+    scale: u64
+    bias: u64
+    shift: u64
+}
+
+@data(n = 4096, a = uniform(0, 255))
+fn affine_sum(a: ptr<u64>, p: ptr<Params>, n: u64) -> u64 {
+    var s: u64 = 0
+    var i: u64 = 0
+    do {
+        s += a[i] * p[0].scale + p[0].bias >> p[0].shift
+        i += 1
+    } while (i < n)
+    return s
+}
+
 test "les trois sommes" {
     var a: [u64; 4]
     a[0] = 1
@@ -76,4 +94,9 @@ test "les trois sommes" {
     p[1].value = 8
     p[1].weight = 3
     assert(weighted(p, 2) == 600 + 37 + 44 + 24 + 1 + 8)
+    var q: [Params; 1]
+    q[0].scale = 2
+    q[0].bias = 1
+    q[0].shift = 1
+    assert(affine_sum(a, q, 4) == 1 + 600 + 3 + 4)
 }

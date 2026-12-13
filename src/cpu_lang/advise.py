@@ -33,7 +33,7 @@ from dataclasses import dataclass, field
 from importlib.resources import files
 from pathlib import Path
 
-from cpu_lang import bench, codegen, dataflow, effects, exprs, parser, reprint, sema, testing, variants
+from cpu_lang import alias, bench, codegen, dataflow, effects, exprs, parser, reprint, sema, testing, variants
 from cpu_lang import syntax as s
 from cpu_lang.ir import LabelOp, Level, Program
 from cpu_lang.sim import analyze_loop
@@ -67,6 +67,7 @@ class Rewrite:
     rounding: bool = False  # a float sum cut in parts: the float result compared within a tolerance
     explanation: bool = False  # no diff: what the compiler already does, in one line (title)
     moved: dict[int, int] = field(default_factory=dict)  # a loop now on another line: old -> new
+    assumption: str | None = None  # legal under this hypothesis only (noalias, ...): confirmed by --apply
 
     @property
     def level(self) -> str:
@@ -75,7 +76,7 @@ class Rewrite:
         nothing to apply."""
         if self.explanation:
             return EXPLANATION
-        return HYPOTHESIS if self.layout or self.rounding else SAFE
+        return HYPOTHESIS if self.layout or self.rounding or self.assumption else SAFE
 
     def new_line(self, line: int) -> int:
         return line + sum(1 for at in self.inserted if at <= line) - sum(1 for at in self.removed if at <= line)
@@ -341,6 +342,106 @@ def pure_calls(module: s.Module, lines: list[str]) -> Iterator[Rewrite]:
                 text = _edit(lines, changes, {at: [f"{indent}var {name}: {ret} = {call}"]})
                 title = f"appeler {call} une fois, avant la boucle ligne {loop.line} ({call.fn} est pure)"
                 yield Rewrite("appel pur", title, f.name, text, [at])
+
+
+def _element_kind(base: str, fld: str | None, kinds: dict[str, str], module: s.Module) -> str | None:
+    """The type a[i] (or a[i].field) reads: a pointer's pointee, an array's element."""
+    kind = kinds.get(base) or next((g.kind for g in module.globals if g.name == base and g.count), None)
+    if kind is None:
+        return None
+    if m := re.fullmatch(r"ptr<(\w+)>|\[(\w+);.*\]", kind):
+        kind = m.group(1) or m.group(2)
+    elif base not in kinds:
+        pass  # a global array: its kind is the element's
+    else:
+        return None
+    if fld is None:
+        return kind if kind in SCALARS else None
+    struct = next((st for st in module.structs if st.name == kind and not st.union), None)
+    found = dict(struct.fields).get(fld) if struct is not None else None
+    return found if found in SCALARS else None
+
+
+def invariant_loads(module: s.Module, lines: list[str]) -> Iterator[Rewrite]:
+    """`a[k]` (or `p[k].len`) read in a loop, k and a unchanged there, and no write of the loop
+    can reach it (alias.py: every store's pointer `non`), no call that could write memory:
+    read once, before. Safe when the alias analysis proves it; a hypothesis when a `noalias`
+    does, or when the loop may not turn (a while: the read now happens even then, and could
+    read past the end of a buffer)."""
+    summary = effects.function_effects(module)
+    for f in _own_functions(module):
+        if effects.of(f.body).addresses:
+            continue
+        kinds = _kinds(f)
+        for loop in _loops(f.body):
+            written = _assigned(loop)
+            e = effects.of(loop)
+            if written is None or e.raw or e.opaque:
+                continue
+            if any(c not in summary or not summary[c].pure for c in e.calls):
+                continue  # a call could write the memory read
+            stores: set[str] = set()
+            for n in _nodes(loop):
+                if isinstance(n, s.Atomic) or (isinstance(n, s.Assign) and isinstance(n.target, (s.Mem, s.Masked))):
+                    stores.add("")  # unknown address
+                elif isinstance(n, s.Assign) and isinstance(n.target, s.Index):
+                    stores.add(n.target.base)
+            if "" in stores:
+                continue
+            body = (*loop.body, *(loop.latch if isinstance(loop, s.Loop) else ()))
+            found: dict[s.Index, list[s.Assign | s.VarDecl]] = {}
+            reasons: dict[s.Index, list[str]] = {}
+            for st in _simple(body):
+                if not _alone(lines, st):
+                    continue
+                for n in _nodes(_value(st)):
+                    if (
+                        not isinstance(n, s.Index)
+                        or n.base in written
+                        or not _invariant(n.index, kinds, written)
+                        or _element_kind(n.base, n.field, kinds, module) is None
+                    ):
+                        continue
+                    answers = [alias.may_alias(f, module, n.base, b) for b in stores]
+                    if any(a.may for a in answers):
+                        continue
+                    users = found.setdefault(n, [])
+                    if st not in users:
+                        users.append(st)
+                    reasons[n] = [a.reason for a in answers]
+            if not found:
+                continue
+            taken: set[str] = set()  # _fresh adds each name it gives
+            names = {load: _fresh(f, "load", taken) for load in found}
+            at = loop.line
+            indent = _indent(lines[at - 1])
+            users = list(dict.fromkeys(st for us in found.values() for st in us))
+            changes = {}
+            for st in users:
+                new: object = st
+                for load, name in names.items():
+                    new = _replace(new, load, s.Name(name))
+                changes[st.line] = [_indent(lines[st.line - 1]) + str(new)]
+            decls = [
+                f"{indent}var {name}: {_element_kind(load.base, load.field, kinds, module)} = {load}"
+                for load, name in names.items()
+            ]
+            text = _edit(lines, changes, {at: decls})
+            why = (
+                "; ".join(dict.fromkeys(r for rs in reasons.values() for r in rs)) or "la boucle n'écrit pas en mémoire"
+            )
+            # proofs: distinct objects, a local array, no store; noalias and distinct element
+            # types are what the signature (or C's strict aliasing) assumes, not a proof
+            hypotheses = list(
+                dict.fromkeys(r for rs in reasons.values() for r in rs if "noalias" in r or "types d'éléments" in r)
+            )
+            if not (isinstance(loop, s.Loop) and all(st in loop.body for st in users)):
+                hypotheses.append("lues même si la boucle ne tourne pas")
+            what = ", ".join(str(load) for load in found)
+            title = f"lire {what} une fois, avant la boucle ligne {loop.line} ({why})"
+            yield Rewrite(
+                "lecture invariante", title, f.name, text, [at] * len(decls), assumption=", ".join(hypotheses) or None
+            )
 
 
 def _computations(e: object, kinds: dict[str, str]) -> list[s.Expr]:
@@ -1295,6 +1396,7 @@ def evaluate(path: Path, ua: Uarch, *, kinds: set[str] | None = None) -> list[Ad
         *arrays(module, lines),
         *pure_calls(module, lines),
         *common_subexpressions(module, lines),
+        *invariant_loads(module, lines),
         *unswitches(module, lines),
         *dead_code(module, lines),
         *divisions(module, lines),

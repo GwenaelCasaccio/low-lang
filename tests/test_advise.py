@@ -111,7 +111,9 @@ def test_a_struct_without_padding_is_left_alone() -> None:
 def test_the_example_four_rewrites_checked() -> None:
     found = advise.evaluate(EXAMPLE, GC)
     kinds = [a.rewrite.kind for a in found]
-    assert sorted(set(kinds)) == ["chargement", "déroulage", "inline", "invariant", "struct", "tableaux"]
+    assert sorted(set(kinds)) == [
+        "chargement", "déroulage", "inline", "invariant", "lecture invariante", "struct", "tableaux",
+    ]  # fmt: skip
     assert kinds.count("déroulage") == 4  # scaled_sum and weighted, ×2 and ×4 (clamped_sum calls)
     assert found[0].rewrite.kind == "invariant" and found[0].gain > 0.4  # 2.0 -> 1.0 cycles
     applied = [a for a in found if a.rewrite.diagnostic is None]
@@ -651,3 +653,68 @@ def test_a_shared_computation_is_checked(tmp_path: Path) -> None:
     path.write_text(CSE)
     (a,) = advise.evaluate(path, GC, kinds={"sous-expression"})
     assert a.ok and a.gain > 0.1, (a.checked, a.gain)
+
+
+LOADS = """
+struct Params {
+    scale: u64
+    bias: u64
+    shift: u64
+}
+
+@data(n = 4096, a = uniform(0, 255))
+fn affine_sum(a: ptr<u64>, p: ptr<Params>, n: u64) -> u64 {
+    var s: u64 = 0
+    var i: u64 = 0
+    do {
+        s += a[i] * p[0].scale + p[0].bias >> p[0].shift
+        i += 1
+    } while (i < n)
+    return s
+}
+
+@data(n = 4096, a = uniform(0, 255))
+fn apply_params(a: ptr<u64>, p: ptr<Params>, out: ptr<u32>, n: u64) {
+    var i: u64 = 0
+    while (i < n) {
+        var x: u64 = a[i] * p[0].scale + p[0].bias
+        out[i] = u32(x)
+        i += 1
+    }
+}
+
+@data(n = 4096, a = uniform(0, 255))
+fn scaled(a: ptr<u64>, c: ptr<u64>, n: u64) {
+    var i: u64 = 0
+    while (i < n) {
+        a[i] = a[i] * c[0]
+        i += 1
+    }
+}
+"""
+
+
+def test_invariant_loads_leave_the_loop_together() -> None:
+    found = {r.function: r for r in _found(LOADS, "invariant_loads")}
+    safe = found["affine_sum"]
+    assert "p[0].scale, p[0].bias, p[0].shift" in safe.title and "n'écrit pas en mémoire" in safe.title
+    assert safe.level == "sûre"  # no store, a do-while: it turns at least once
+    assert (
+        "    var load0: u64 = p[0].scale\n    var load1: u64 = p[0].bias\n    var load2: u64 = p[0].shift\n    do {\n"
+        in safe.text
+    )
+    guessed = found["apply_params"]
+    assert guessed.level == "hypothèse" and guessed.assumption is not None
+    assert "types d'éléments distincts (Params, u32)" in guessed.assumption  # out: not a proof
+    assert "lues même si la boucle ne tourne pas" in guessed.assumption  # a while
+    assert "scaled" not in found  # c[0] and a[i]: two ptr<u64>, may be the same memory
+
+
+@needs_cc
+def test_an_invariant_load_hoisted_is_checked(tmp_path: Path) -> None:
+    path = tmp_path / "l.cl"
+    path.write_text(LOADS)
+    found = advise.evaluate(path, GC, kinds={"lecture invariante"})
+    assert len(found) == 2 and all(a.ok for a in found), [(a.rewrite.title, a.checked) for a in found]
+    safe = next(a for a in found if a.rewrite.function == "affine_sum")
+    assert safe.gain > 0.05  # simulated (measured: nothing, the L1 loads overlap the rest)
