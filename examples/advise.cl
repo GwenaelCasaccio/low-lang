@@ -129,6 +129,18 @@ fn rescale(a: ptr<u64>, k: ptr<u64>, out: ptr<u64>, n: u64) {
     } while (i < n)
 }
 
+// i * 1000003 : une multiplication par tour ; i ne sert qu'à elle et au test
+@data(n = 4096)
+fn spread(n: u64) -> u64 {
+    var s: u64 = 0
+    var i: u64 = 0
+    while (i < n) {
+        s ^= i * 1000003
+        i += 1
+    }
+    return s
+}
+
 test "les trois sommes" {
     var a: [u64; 4]
     a[0] = 1
@@ -161,4 +173,5 @@ test "les trois sommes" {
     ks[2] = 1
     rescale(a, ks, o, 3)
     assert(o[1] == 600)
+    assert(spread(3) == 1000003 ^ 2000006)
 }

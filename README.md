@@ -659,7 +659,7 @@ source, avec son gain simulé et ce qui l'a vérifiée. Rien ne change sans `--a
 ```
 $ cpu-lang advise examples/advise.cl
   n°   réécriture                                              boucle            c/itér.   gain   vérifiée                                     niveau
-   1   x = min(x, lim) sans branchement (ligne 113) : ...      clipped:111    13.20 → 1.49   +89%   ✔ 1 test(s), 8 fonction(s) sur leurs @data   sûre
+   1   x = min(x, lim) sans branchement (ligne 113) : ...      clipped:111    13.20 → 1.49   +89%   ✔ 1 test(s), 9 fonction(s) sur leurs @data   sûre
    2   d ne change jamais : comptime d = 10 (ligne 86)         tens:87        10.00 → 1.67   +83%   ✔ ...                                        sûre
    3   sortir scale * bias + 1 de la boucle ligne 23           scaled_sum:23   2.00 → 1.00   +50%   ✔ ...                                        sûre
    4   i * a, i * b : une addition par tour au lieu d'une ...  stamps:100      2.00 → 1.51   +25%   ✔ ...                                        sûre
@@ -800,9 +800,9 @@ $ cpu-lang advise examples/advise.cl
     boucle et avancée de `k` avec `i`, la remplace par une addition. C'est juste même en
     débordement : `(i + 1) * k = i * k + k` modulo 2^64. Pas de proposition pour
     `i * 4` ni pour `a[3*i]` : l'adresse ou un `lea` les calculent gratuitement. Pas de
-    proposition non plus sous `overflow check`, ni dans un `for` (son pas est dans le
-    latch : pas encore traité). Le langage n'accepte pas `a[i * k]` avec `k` variable ;
-    l'indice `a[16 * i]`, lui, coûte un `imul` et est proposé. `stamps`
+    proposition non plus sous `overflow check`. Dans un `for`, les variables réduites
+    avancent à la fin du corps, avant le pas du `for`. Le langage n'accepte pas
+    `a[i * k]` avec `k` variable ; l'indice `a[16 * i]`, lui, coûte un `imul` et est proposé. `stamps`
     (`examples/advise.cl`, deux produits) et `mixes` (trois produits), n = 4096 :
 
     | | simulé | mesuré |
@@ -812,7 +812,25 @@ $ cpu-lang advise examples/advise.cl
     | `mixes`, Golden Cove | 3,00 → 1,84 | 3,00 → 2,00 |
     | `mixes`, Gracemont | 3,91 → 2,75 | 3,60 → 2,46 |
 
-    Le modèle a raison ici : `imul` ne passe que par un port (le port 1) ;
+    Le modèle a raison ici : `imul` ne passe que par un port (le port 1).
+
+    **LFTR** (le test remplacé, comme dans LLVM) : quand `i` ne sert plus qu'au test
+    `while (i < n)` et à son pas, le test porte sur la variable réduite (`ix0 < end0`,
+    `end0 = n * c`) et `i` disparaît de la boucle. Une proposition à part, en hypothèse :
+    `n * c` ne doit pas déborder (`c` est une constante positive). `i` lu après la boucle :
+    pas de LFTR. `spread` (`examples/advise.cl`, `s ^= i * 1000003`), mesuré avec
+    `--method tsc` (le noyau PMU ne trouve plus le paramètre de taille quand la borne est
+    calculée) :
+
+    | | origine | réduite | + LFTR |
+    |---|---|---|---|
+    | Golden Cove, simulé | 1,00 | 1,00 | 1,00 |
+    | Golden Cove, mesuré | 1,97 | 1,48 | 1,11 |
+    | Gracemont, simulé | 2,00 | 1,00 | 1,00 |
+    | Gracemont, mesuré | 2,09 | 1,01 | 1,16 |
+
+    Sur Golden Cove, le modèle place la borne sur la chaîne de `s` (1 cycle) et ne voit
+    rien à gagner. La machine, elle, gagne à chaque étape ;
   - **une constante** : `var d: u64 = 10` jamais réaffectée (`dataflow.py` : sa seule
     définition, son adresse jamais prise) devient `comptime d = 10` ; `global G: u64 = 5`
     qu'aucune fonction ni aucun test du module n'écrit devient `const G = 5`. C'est une
@@ -3889,7 +3907,8 @@ src/cpu_lang/
 - [x] `advise` : une valeur qui ne change jamais devient `comptime` (locale) ou `const`
   (globale, hypothèse) (#14)
 - [x] `advise` : réduction de force, `i * k` remplacé par une variable avancée de `k` (#12) ;
-  la comparaison à une fin (LFTR) et les boucles `for` restent à faire (#127)
+  dans les boucles `for` aussi, et la LFTR (#127)
+- [ ] modèle Golden Cove : `s ^= i * 1000003`, 1,00 simulé, 1,97 mesuré (`spread`)
 - [x] `advise` : if-conversion (`min` / `max`) proposée seulement si le prédicteur simulé
   rate (#23)
 - [x] `advise` : `noalias` proposé avec la réécriture qu'il débloque (#35)

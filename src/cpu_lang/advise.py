@@ -594,13 +594,13 @@ LEA_SCALES = (1, 2, 3, 4, 5, 8, 9)  # i * c the address or a lea computes for fr
 
 
 def _induction(loop: Looping) -> s.Assign | None:
-    """The loop's counter step `i += step`: the last statement of its body, run once per turn.
-    None when a continue could skip it, or in a for (its step is in the latch: not yet)."""
-    if isinstance(loop, s.For) or (isinstance(loop, s.Loop) and loop.latch):
+    """The loop's counter step `i += step`, run once per turn: the last statement of its body,
+    or a for's step. None when a continue could skip the body's end, or in a generated loop."""
+    if isinstance(loop, s.Loop) and loop.latch:
         return None
     if any(isinstance(n, s.Continue) for n in _nodes(loop.body)):
         return None
-    last = loop.body[-1] if loop.body else None
+    last = loop.step if isinstance(loop, s.For) else loop.body[-1] if loop.body else None
     if isinstance(last, s.Assign) and isinstance(last.target, s.Name) and last.op in ("+", "-"):
         return last
     return None
@@ -616,6 +616,54 @@ def _scaled(e: object, i: str, kinds: dict[str, str], written: set[str]) -> s.Ex
     return None
 
 
+def _replaced_test(
+    f: s.Function,
+    loop: Looping,
+    lines: list[str],
+    *,
+    step: s.Assign,
+    reduced: dict[int, object],
+    changes: dict[int, list[str]],
+    names: dict[s.Expr, str],
+    products: dict[s.Expr, s.BinOp],
+    kinds: dict[str, str],
+    written: set[str],
+) -> Rewrite | None:
+    """LFTR: i read only by `while (i < n)` and its step once the products are reduced: the test
+    on the reduced variable instead, `ix0 < end0` with end0 = n * c, and i's step gone. Equal
+    when c > 0 and n * c does not wrap: the hypothesis (a constant c, the loop a plain while)."""
+    if not isinstance(loop, s.While) or len(names) != 1 or step.op != "+" or step.value != s.Imm(1):
+        return None
+    ((c, name),) = names.items()
+    cond, i = loop.cond, step.target.ident  # type: ignore[union-attr]
+    if not (isinstance(c, s.Imm) and c.value > 0 and isinstance(cond, s.Cond) and cond.op == "<"):
+        return None
+    if cond.lhs != s.Name(i) or not _invariant(cond.rhs, kinds, written):
+        return None
+    if _code(lines[loop.line - 1]) != f"while ({cond}) {{":
+        return None
+    others = [st for st in _simple(loop.body) if st is not step and st.line not in reduced]
+    if any(s.Name(i) in _nodes(st) for st in [*others, *reduced.values()]):
+        return None  # i still read in the loop
+    if any(isinstance(st, (s.If, s.Loop, s.While, s.For)) and s.Name(i) in _nodes(st) for st in loop.body):
+        return None  # read in a condition, or an inner loop
+    outside = [n for st in f.body if st is not loop for n in _nodes(st)]
+    if s.Name(i) in outside:
+        return None  # i read after the loop (or before it, in another way)
+    bound = _fresh(f, "end", set(names.values()))
+    pad = _indent(lines[loop.line - 1])
+    kind = kinds[i]
+    decls = [f"{pad}var {name}: {kind} = {products[c]}", f"{pad}var {bound}: {kind} = {cond.rhs} * {c}"]
+    tested = dict(changes)
+    tested[loop.line] = [f"{pad}while ({name} < {bound}) {{"]
+    tested[step.line] = [_indent(lines[step.line - 1]) + f"{name} += {c}"]
+    text = _edit(lines, tested, {loop.line: decls})
+    title = f"{products[c]} : une addition par tour, et le test sur {name} (i disparaît, boucle ligne {loop.line})"
+    return Rewrite(
+        "réduction de force", title, f.name, text, [loop.line] * 2, assumption=f"{cond.rhs} * {c} ne déborde pas"
+    )
+
+
 def strength_reductions(module: s.Module, lines: list[str]) -> Iterator[Rewrite]:
     """`i * k` (or `a[16*i]`) in a loop whose counter steps `i += 1`: a multiplication each turn.
     A variable `ik = i * k` set before the loop and stepped by `k` with i does it with an add.
@@ -629,8 +677,13 @@ def strength_reductions(module: s.Module, lines: list[str]) -> Iterator[Rewrite]
         for loop in _loops(f.body):
             step = _induction(loop)
             written = _assigned(loop)
-            if step is None or written is None or not _alone(lines, step):
+            if step is None or written is None:
                 continue
+            if not isinstance(loop, s.For) and not _alone(lines, step):
+                continue
+            end = reprint.span(lines, loop.body[-1]) if isinstance(loop, s.For) and loop.body else None
+            if isinstance(loop, s.For) and end is None:
+                continue  # where the body ends: the steps go there, before the for's own
             assert isinstance(step.target, s.Name)
             i = step.target.ident
             if kinds.get(i) not in CONSTANT_KINDS or not _invariant(step.value, kinds, written):
@@ -657,24 +710,48 @@ def strength_reductions(module: s.Module, lines: list[str]) -> Iterator[Rewrite]
             taken: set[str] = set()
             names = {c: _fresh(f, f"{i}x", taken) for c in products}
             changes: dict[int, list[str]] = {}
+            reduced: dict[int, object] = {}
             for st in users:
                 new: object = st
                 for c, name in names.items():
                     new = _replace(new, s.BinOp("*", s.Name(i), c), s.Name(name))
                     new = _replace(new, s.BinOp("*", c, s.Name(i)), s.Name(name))
+                reduced[st.line] = new
                 changes[st.line] = [_indent(lines[st.line - 1]) + str(new)]
-            pad = _indent(lines[step.line - 1])
-            stepped = [str(step)]
-            for c, name in names.items():
-                by = c if step.value == s.Imm(1) else s.BinOp("*", step.value, c)
-                stepped.append(f"{name} {step.op}= {by}")
-            changes[step.line] = [pad + x for x in stepped]
+            steps = [
+                f"{name} {step.op}= {c if step.value == s.Imm(1) else s.BinOp('*', step.value, c)}"
+                for c, name in names.items()
+            ]
             pad = _indent(lines[loop.line - 1])
-            decls = [f"{pad}var {name}: {kinds[i]} = {products[c]}" for c, name in names.items()]
-            text = _edit(lines, changes, {loop.line: decls})
+            start = {}
+            for c, name in names.items():
+                first: object = products[c]
+                if isinstance(loop, s.For):  # i is declared by the for: its first value
+                    assert isinstance(loop.init, s.VarDecl)
+                    first = _replace(first, s.Name(i), loop.init.init)
+                start[name] = "0" if isinstance(loop, s.For) and loop.init.init == s.Imm(0) else str(first)  # type: ignore[union-attr]
+            decls = [f"{pad}var {name}: {kinds[i]} = {start[name]}" for name in names.values()]
             what = ", ".join(str(p) for p in products.values())
             title = f"{what} : une addition par tour au lieu d'une multiplication (boucle ligne {loop.line})"
+            if isinstance(loop, s.For):
+                assert end is not None
+                inside = _indent(lines[loop.body[-1].line - 1])
+                inserted = {loop.line: decls, end.end + 1: [inside + x for x in steps]}
+                text = _edit(lines, changes, inserted)
+                yield Rewrite(
+                    "réduction de force", title, f.name, text, [loop.line] * len(decls) + [end.end + 1] * len(steps)
+                )
+                continue
+            pad_step = _indent(lines[step.line - 1])
+            changes[step.line] = [pad_step + x for x in (str(step), *steps)]
+            text = _edit(lines, changes, {loop.line: decls})
             yield Rewrite("réduction de force", title, f.name, text, [loop.line] * len(decls))
+            tested = _replaced_test(
+                f, loop, lines, step=step, reduced=reduced, changes=changes, names=names, products=products,
+                kinds=kinds, written=written,
+            )  # fmt: skip
+            if tested is not None:
+                yield tested
 
 
 def _computations(e: object, kinds: dict[str, str]) -> list[s.Expr]:

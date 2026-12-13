@@ -116,7 +116,7 @@ def test_the_example_four_rewrites_checked() -> None:
         "chargement", "constante", "déroulage", "inline", "invariant", "lecture invariante",
         "noalias", "réduction de force", "sans branchement", "struct", "tableaux",
     ]  # fmt: skip
-    assert kinds.count("déroulage") == 8  # scaled_sum, weighted, tens, stamps: ×2 and ×4 (clamped_sum calls)
+    assert kinds.count("déroulage") == 10  # scaled_sum, weighted, tens, stamps, spread: ×2, ×4 (clamped_sum calls)
     assert found[0].rewrite.kind == "sans branchement" and found[0].gain > 0.8  # clipped: 13.2 -> 1.49
     assert found[1].rewrite.kind == "constante" and found[1].gain > 0.8  # tens: div -> mul, 10 -> 1.67
     assert found[2].rewrite.kind == "invariant" and found[2].gain > 0.4  # 2.0 -> 1.0 cycles
@@ -951,3 +951,60 @@ def test_noalias_is_proposed_with_what_it_unlocks(tmp_path: Path) -> None:
     assert "fn affine(a: ptr<u64>, k: ptr<u64>, out: ptr<u64> noalias, n: u64) {\n" in rw.text
     assert "    var load0: u64 = k[0]\n" in rw.text
     assert a.ok and a.gain > 0.05, (a.checked, a.gain)  # 1.32 -> 1.16 simulated; measured 2.02 -> 1.50
+
+
+TESTED = """
+@data(n = 4096, a = 3, b = 5)
+fn stamps_for(out: ptr<u64>, n: u64, a: u64, b: u64) {
+    for (var i: u64 = 0; i < n; i += 1) {
+        out[i] = i * a ^ i * b >> 3
+    }
+}
+
+@data(n = 4096)
+fn hashes(n: u64) -> u64 {
+    var s: u64 = 0
+    var i: u64 = 0
+    while (i < n) {
+        s ^= i * 1000003
+        i += 1
+    }
+    return s
+}
+
+@data(n = 4096)
+fn hashes_and_count(n: u64) -> u64 {
+    var s: u64 = 0
+    var i: u64 = 0
+    while (i < n) {
+        s ^= i * 1000003
+        i += 1
+    }
+    return s + i
+}
+"""
+
+
+def test_strength_reduction_in_a_for_and_the_test_replaced() -> None:
+    found = [(r.function, r) for r in _found(TESTED, "strength_reductions")]
+    names = [name for name, _ in found]
+    assert names == ["stamps_for", "hashes", "hashes", "hashes_and_count"], names
+    (_, in_for), (_, reduced), (_, tested), _ = found
+    # a for: the steps at the end of the body, before the for's own i += 1
+    assert "    var ix0: u64 = 0\n    var ix1: u64 = 0\n    for (" in in_for.text
+    assert "        out[i] = ix0 ^ ix1 >> 3\n        ix0 += a\n        ix1 += b\n    }\n" in in_for.text
+    assert reduced.level == "sûre" and tested.level == "hypothèse"
+    assert tested.assumption == "n * 1000003 ne déborde pas"
+    assert (
+        "    var end0: u64 = n * 1000003\n    while (ix0 < end0) {\n        s ^= ix0\n        ix0 += 1000003\n    }\n"
+        in (tested.text)
+    )
+    # hashes_and_count: i read after the loop, the test stays on i (only the reduction)
+
+
+@needs_cc
+def test_the_replaced_test_is_checked(tmp_path: Path) -> None:
+    path = tmp_path / "t.cl"
+    path.write_text(TESTED)
+    found = advise.evaluate(path, GC, kinds={"réduction de force"})
+    assert len(found) == 4 and all(a.ok for a in found), [(a.rewrite.title, a.checked) for a in found]
