@@ -114,12 +114,12 @@ def test_the_example_four_rewrites_checked() -> None:
     kinds = [a.rewrite.kind for a in found]
     assert sorted(set(kinds)) == [
         "alignement", "chargement", "chaud/froid", "constante", "déroulage", "dévirtualisation", "froid",
-        "fusion", "idiome", "inline", "invariant", "lecture invariante", "noalias", "réduction de force",
+        "fusion", "idiome", "inline", "invariant", "lecture invariante", "noalias", "plage", "réduction de force",
         "sans branchement", "spécialisation", "sroa", "struct", "table", "tableaux", "vectorisation",
         "version", "échange",
     ]  # fmt: skip
-    assert kinds.count("déroulage") == 20  # scaled_sum, weighted, tens, stamps, spread, moments, axpy, two_passes,
-    # col_sum
+    assert kinds.count("déroulage") == 22  # scaled_sum, weighted, tens, stamps, spread, moments, axpy, two_passes,
+    # col_sum, checked_total
     assert found[0].rewrite.kind == "idiome" and found[0].gain > 0.9  # above: count, 14.8 -> 0.12 per element
     assert found[1].rewrite.kind == "table" and found[1].gain > 0.8  # costs: 26.4 -> 2.0
     assert found[2].rewrite.kind == "sans branchement" and found[2].gain > 0.8  # clipped: 13.2 -> 1.49
@@ -1669,3 +1669,43 @@ def test_a_loop_across_two_fetch_blocks_is_aligned_on_32(tmp_path: Path) -> None
     assert "blocs de 32 octets au lieu de 1" in rw.title
     assert "@align_loops(32)\nfn apart(" in rw.text
     assert a.ok and a.gain > 0.2, (a.checked, a.gain)  # Gracemont: 2.00 -> 1.45 (measured 2.32 -> 1.57)
+
+
+RANGES = """
+@data(n = 4096, a = uniform(0, 255))
+@overflow(check)
+fn total(a: ptr<u64>, n: u64) -> u64 {
+    var s: u64 = 0
+    var i: u64 = 0
+    while (i < n) {
+        s += a[i]
+        i += 1
+    }
+    return s
+}
+
+@data(n = 4096, a = uniform(0, 255))
+@overflow(check)
+fn narrow(a: ptr<u64>, n: u64) -> u64 {
+    var s: u64 = 0
+    var i: u32 = 0
+    while (u64(i) < n) {
+        s += a[i]
+        i += 1
+    }
+    return s
+}
+"""
+
+
+@needs_cc
+def test_a_counter_that_cannot_overflow_loses_its_check(tmp_path: Path) -> None:
+    path = tmp_path / "r.cl"
+    path.write_text(RANGES)
+    (a,) = advise.evaluate(path, GC, kinds={"plage"})
+    # narrow: the test reads u64(i), a u32 counter under a u64 bound: nothing keeps i + 1 in 32 bits
+    rw = a.rewrite
+    assert rw.function == "total" and rw.level == "sûre"
+    assert "        s += a[i]\n        overflow(wrap) { i += 1 }\n" in rw.text
+    assert "s += a[i]" in rw.text  # the sum keeps its check
+    assert a.ok and a.gain > 0.3, (a.checked, a.gain)  # 1.50 -> 1.00 (measured 2.31 -> 1.47)

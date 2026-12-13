@@ -296,6 +296,19 @@ fn col_sum(a: ptr<u64>, n: u64, rows: u64) -> u64 {
     return s
 }
 
+// sous @overflow(check), le compteur aussi est vérifié, alors que i < n le borne déjà
+@data(n = 4096, a = uniform(0, 255))
+@overflow(check)
+fn checked_total(a: ptr<u64>, n: u64) -> u64 {
+    var s: u64 = 0
+    var i: u64 = 0
+    while (i < n) {
+        s += a[i]
+        i += 1
+    }
+    return s
+}
+
 test "les trois sommes" {
     var a: [u64; 4]
     a[0] = 1
@@ -346,4 +359,5 @@ test "les trois sommes" {
     var uc: [u64; 2]
     two_passes(a, ub, uc, 2)
     assert(uc[1] == 2400)
+    assert(checked_total(a, 4) == 608)
 }

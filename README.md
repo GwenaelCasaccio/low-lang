@@ -669,16 +669,17 @@ $ cpu-lang advise examples/advise.cl
    7   échanger les boucles lignes 287 et 289 : la ...  col_sum:289     3.37 → 1.00   +70%   ✔ ...                                        sûre
    8   h(...) appelle toujours twice : un appel direct  doubled:236     3.00 → 1.50   +50%   ✔ ...                                        sûre
    9   sortir scale * bias + 1 de la boucle ligne 23           scaled_sum:23   2.00 → 1.00   +50%   ✔ ...                                        sûre
-  10   acc : 2 variable(s) au lieu d'un tableau en pile ... moments:177     1.83 → 1.17   +36%   ✔ ...                                        sûre
-  11   fusionner les boucles lignes 271 et 276 : un...  two_passes:271  1.98 → 1.32   +33%   ✔ ...                                        hypothèse
-  12   i * a, i * b : une addition par tour au lieu d'une ...  stamps:100      2.00 → 1.51   +25%   ✔ ...                                        sûre
-  15   p : 2 champ(s) sur 3 lu(s) (value, weight), ...         weighted:35     2.31 → 2.00   +14%   ✔ 1 test(s)                                  hypothèse
-  16   out noalias, puis : lire k[0], k[1], k[2] une fois ...  rescale:126     1.32 → 1.16   +12%   ✔ ...                                        hypothèse
-  17   rescale_apart : lire k[0], k[1], k[2] une ...  rescale:126     1.32 → 1.17   +11%   ✔ ...                                        sûre
-  18   @inline sur clamp, appelée dans la boucle ligne 55      clamped_sum:55 16.77 → 14.96  +11%   ✔ ...                                        sûre
-  19   lire p[0].scale, p[0].bias, p[0].shift une fois, ...    affine_sum:74   1.33 → 1.20   +10%   ✔ ...                                        sûre
+  11   acc : 2 variable(s) au lieu d'un tableau en pile ... moments:177     1.83 → 1.17   +36%   ✔ ...                                        sûre
+  12   i += 1 ligne 307 ne déborde pas (i < n ...  checked_total:305  1.50 → 1.00   +33%   ✔ ...                                     sûre
+  13   fusionner les boucles lignes 271 et 276 : un...  two_passes:271  1.98 → 1.32   +33%   ✔ ...                                        hypothèse
+  14   i * a, i * b : une addition par tour au lieu d'une ...  stamps:100      2.00 → 1.51   +25%   ✔ ...                                        sûre
+  18   p : 2 champ(s) sur 3 lu(s) (value, weight), ...         weighted:35     2.31 → 2.00   +14%   ✔ 1 test(s)                                  hypothèse
+  19   out noalias, puis : lire k[0], k[1], k[2] une fois ...  rescale:126     1.32 → 1.16   +12%   ✔ ...                                        hypothèse
+  20   rescale_apart : lire k[0], k[1], k[2] une ...  rescale:126     1.32 → 1.17   +11%   ✔ ...                                        sûre
+  21   @inline sur clamp, appelée dans la boucle ligne 55      clamped_sum:55 16.77 → 14.96  +11%   ✔ ...                                        sûre
+  22   lire p[0].scale, p[0].bias, p[0].shift une fois, ...    affine_sum:74   1.33 → 1.20   +10%   ✔ ...                                        sûre
    ...
-  49   struct Sample : champs du plus grand au plus petit ...  weighted:35     2.31 → 2.33    -1%   ✔ 1 test(s)                                  hypothèse
+  53   struct Sample : champs du plus grand au plus petit ...  weighted:35     2.31 → 2.33    -1%   ✔ 1 test(s)                                  hypothèse
 9. sortir scale * bias + 1 de la boucle ligne 23 (calculé une fois, avant)
 @@ -22,4 +22,5 @@
      var i: u64 = 0
@@ -752,6 +753,16 @@ $ cpu-lang advise examples/advise.cl
     |---|---|---|
     | 1024 (dans le L1) | 2,51 → 2,39 (−5 %) | 3,78 → 3,13 (−17 %) |
     | 131 072 (3 Mio) | 2,65 → 2,16 (−18 %) | 3,89 → 3,19 (−18 %) |
+  - **une plage** : sous `@overflow(check)`, un compteur `i += 1` vérifié alors qu'il ne
+    peut pas déborder. Dans `while (i < n) { … i += 1 }` (ou un `do … while`), `i` part de
+    0, ce pas est le seul à l'écrire, `n` est du type de `i` et la boucle ne l'écrit pas :
+    `i < n` tient juste avant le pas, donc `i + 1 <= n` tient dans le type. Le pas passe dans
+    `overflow(wrap) { i += 1 }`, avec un saut de moins par tour. C'est ce que fait rustc en
+    release, mais ici avec une preuve, pas une hypothèse. Le reste du corps garde sa
+    vérification. Pas de proposition si le corps appelle une fonction ou contient de
+    l'assembleur. Au-delà du compteur (sommes, indices, pas, masques) : #186. `checked_total` (`examples/advise.cl`), par tour : simulé Golden Cove
+    1,50 → 1,00 et Gracemont 2,00 → 1,68 ; mesuré avec `--method tsc` à n = 65 536,
+    2,31 → 1,47 et 2,12 → 1,35 ;
   - **un alignement de boucles** : `@align_loops(32)` sur une fonction dont une boucle
     intérieure, posée sur sa frontière de 16 octets, touche un bloc de 32 octets de plus
     que sa taille n'en demande (« 21 octets, 2 blocs au lieu de 1 »). À chaque tour, le
@@ -4106,6 +4117,8 @@ src/cpu_lang/
 - [x] `advise` : dévirtualisation d'une variable locale de type `fn` (#28)
 - [x] `advise` : un comptage, une somme, un max écrits à la main deviennent la réduction
   du langage (#17)
+- [x] `advise` : un compteur qui ne peut pas déborder, sans vérification sous
+  `@overflow(check)` (analyse de plages, #34)
 - [x] `@align_loops(32)` et `advise` : une boucle sur deux blocs de 32 octets, alignée (#33)
 - [x] `advise` : séparer les champs chauds et froids d'une structure (#31)
 - [x] `advise` : une copie `noalias` appelée après un test de chevauchement à l'exécution

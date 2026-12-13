@@ -381,7 +381,7 @@ def advise(
             "code mort, appel pur, sous-expression, lecture invariante, constante, réduction de force, "
             "sans branchement, noalias, table, sroa, froid, spécialisation, "
             "dévirtualisation, idiome, vectorisation, fusion, échange, version, chaud/froid, alignement, "
-            "division (répétable)",
+            "plage, division (répétable)",
         ),
     ] = None,
     yes: Annotated[bool, typer.Option("--oui", help="--apply d'une hypothèse sans demander de confirmation")] = False,

@@ -1363,6 +1363,66 @@ def _select(st: s.If, kinds: dict[str, str]) -> s.Assign | None:
     return None if op is None else s.Assign(v, "", s.BinOp(op, v, e), st.line)
 
 
+def _checked_lines(fn: object) -> set[int]:
+    """Lines of a function whose integer + - * jumps to the overflow trap (@overflow(check))."""
+    out: set[int] = set()
+    for i in fn.code()[0]:  # type: ignore[attr-defined]
+        if i.operands and isinstance(i.operands[0], LabelOp) and i.operands[0].label.endswith("_overflow"):
+            out.add(i.line)
+    return out
+
+
+def ranges(module: s.Module, lines: list[str], original: Compiled) -> Iterator[Rewrite]:
+    """Under @overflow(check), a loop counter `i += 1` checked although it cannot overflow: in
+    `while (i < n) { ... i += 1 }` (or do-while), i starting at 0, written by that step only,
+    n of i's type and unchanged by the loop, i < n holds before the step, so i + 1 <= n fits.
+    The step in `overflow(wrap) { i += 1 }`: one jump less per turn, proved, not assumed."""
+    checked = {fn.name: _checked_lines(fn) for fn in original.program.functions}
+    for f in _own_functions(module):
+        lines_checked = checked.get(f.name, set())
+        if not lines_checked:
+            continue
+        kinds = _kinds(f)
+        for block in _blocks(f.body):
+            for k in range(len(block)):
+                found = _counter_loop(block, k, (s.While, s.Loop))
+                if found is None:
+                    continue
+                i, n, step = found
+                loop = block[k]
+                assert isinstance(loop, (s.While, s.Loop))
+                cond = loop.cond
+                assert isinstance(cond, s.Cond)
+                if step.line not in lines_checked or not _alone(lines, step):
+                    continue
+                kind = kinds.get(i)
+                if kind not in ("u64", "i64", "u32", "i32") or cond.signed != kind.startswith("i"):
+                    continue
+                if isinstance(n, s.Name):
+                    if kinds.get(n.ident) != kind:
+                        continue  # a wider bound: i < n does not keep i + 1 within i's type
+                    bound = n.ident
+                elif not isinstance(n, s.Imm):
+                    continue
+                else:
+                    bound = str(n.value)
+                body_writes = [
+                    st for st in _nodes(loop.body)
+                    if isinstance(st, (s.Assign, s.VarDecl))
+                    and (st.name if isinstance(st, s.VarDecl) else getattr(st.target, "ident", None)) in (i, bound)
+                ]  # fmt: skip
+                if body_writes != [step]:
+                    continue  # i written elsewhere, or the bound changes
+                if any(isinstance(x, (s.Instr, s.FnCall)) for x in _nodes(loop.body)):
+                    continue  # raw code or a call could write them through a register or a pointer
+                if _code(lines[step.line - 1]) != f"{i} += 1":
+                    continue
+                pad = _indent(lines[step.line - 1])
+                text = _edit(lines, {step.line: [f"{pad}overflow(wrap) {{ {i} += 1 }}"]}, {})
+                title = f"{i} += 1 ligne {step.line} ne déborde pas ({i} < {bound} juste avant) : sans vérification"
+                yield Rewrite("plage", title, f.name, text)
+
+
 FETCH_BLOCK = 32  # bytes the front-end fetches per cycle (Gracemont: 32-byte windows)
 
 
@@ -2652,6 +2712,7 @@ def evaluate(path: Path, ua: Uarch, *, kinds: set[str] | None = None) -> list[Ad
         *interchanges(module, lines),
         *versions(module, lines, path),
         *alignments(module, lines, original),
+        *ranges(module, lines, original),
         *unswitches(module, lines),
         *dead_code(module, lines),
         *divisions(module, lines),
