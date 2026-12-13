@@ -3889,7 +3889,7 @@ src/cpu_lang/
 - [x] `advise` : une valeur qui ne change jamais devient `comptime` (locale) ou `const`
   (globale, hypothèse) (#14)
 - [x] `advise` : réduction de force, `i * k` remplacé par une variable avancée de `k` (#12) ;
-  la comparaison à une fin (LFTR) et les boucles `for` restent à faire
+  la comparaison à une fin (LFTR) et les boucles `for` restent à faire (#127)
 - [x] `advise` : if-conversion (`min` / `max`) proposée seulement si le prédicteur simulé
   rate (#23)
 - [x] `advise` : `noalias` proposé avec la réécriture qu'il débloque (#35)
