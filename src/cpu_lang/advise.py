@@ -758,6 +758,78 @@ def specializations(module: s.Module, lines: list[str]) -> Iterator[Rewrite]:
                     yield Rewrite("spécialisation", title, g.name, text, [end + 1] * len(copy))
 
 
+def devirtualized_params(module: s.Module, lines: list[str]) -> Iterator[Rewrite]:
+    """`apply(h: fn(u64) -> u64, ...)` whose every call in the file passes the same function
+    (`apply(&twice, a, n)`), h only called in apply (never written, passed on nor stored): a copy
+    `apply_twice` without h, its calls `h(x)` become `twice(x)`, and the calls go to the copy.
+    The loop is then compared in the copy (Rewrite.copy)."""
+    functions = {f.name: f for f in _own_functions(module)}
+    taken = {g.name for g in module.globals} | {f.name for f in module.functions}
+    regions = _containers(module, lines)
+    for f in functions.values():
+        if f.inline or f.only or f.expects or f.hot or f.data:
+            continue
+        header = _fn_line(lines, f)
+        end = None if header is None else _braced(lines, header)
+        if header is None or end is None:
+            continue
+        if re.sub(r"\s+", "", _code(lines[header - 1])) != re.sub(r"\s+", "", _header(f, f.name, f.params)):
+            continue  # pins, noalias, align: written another way
+        for k, p in enumerate(f.params):
+            if not p.kind.startswith("fn("):
+                continue
+            uses = [n for n in _nodes(f.body) if isinstance(n, s.Name) and n.ident == p.name]
+            calls = [n for n in _nodes(f.body) if isinstance(n, s.FnCall) and n.fn == p.name]
+            if uses or not calls or p.name in (effects.written(f.body) or {p.name}):
+                continue  # h passed on, stored, written: its value is not only called
+            sites = [
+                (line, start, stop, given)
+                for _, at, last in regions
+                if (at, last) != (header, end)
+                for line in range(at, last + 1)
+                for start, stop, given in _calls_in(lines[line - 1], f.name)
+            ]
+            passed = {given[k].strip() if k < len(given) else "" for *_, given in sites}
+            if len(passed) != 1:
+                continue  # no call, or two functions passed: one copy would not do
+            (arg,) = passed
+            m = re.fullmatch(r"&(\w+)", arg)
+            if m is None or m.group(1) not in functions or m.group(1) == f.name:
+                continue
+            target = m.group(1)
+            name = f"{f.name}_{target}"
+            while name in taken:
+                name += "_"
+            rest = tuple(
+                dataclasses.replace(q, kind=q.kind.replace(")->", ") -> ")) for q in f.params if q is not p
+            )  # fmt: skip
+            body = [re.sub(rf"\b{re.escape(p.name)}\(", f"{target}(", x) for x in lines[header:end]]
+            copy = ["", _header(f, name, rest), *body]
+            changes: dict[int, list[str]] = {}
+            for line, *_ in sites:
+                text = changes.get(line, [lines[line - 1]])[0]
+                for start, stop, given in reversed(list(_calls_in(text, f.name))):
+                    args = [a.strip() for j, a in enumerate(given) if j != k]
+                    text = text[: start - len(f.name) - 1] + f"{name}(" + ", ".join(args) + text[stop:]
+                changes[line] = [text]
+            out = _edit(lines, changes, {}).rstrip("\n").split("\n")
+            out[end:end] = copy
+            moved = {
+                loop.line: end + 2 + loop.line - header
+                for loop in _nodes(f.body)
+                if isinstance(loop, (s.While, s.Loop))
+            }
+            count = len(sites)
+            title = (
+                f"{name} : {f.name} sans {p.name}, ses appels {p.name}(...) deviennent {target}(...) ; "
+                f"{count} appel(s) changé(s)"
+            )
+            yield Rewrite(
+                "dévirtualisation", title, f.name, "\n".join(out) + "\n", [end + 1] * len(copy),
+                moved=moved, copy=name,
+            )  # fmt: skip
+
+
 def devirtualizations(module: s.Module, lines: list[str]) -> Iterator[Rewrite]:
     """`var h: fn(u64) -> u64 = &twice`, h never assigned again nor its address taken: its calls
     `h(x)` become `twice(x)`, a direct call. The compiler then knows which registers the callee
@@ -2706,6 +2778,7 @@ def evaluate(path: Path, ua: Uarch, *, kinds: set[str] | None = None) -> list[Ad
         *cold_paths(module, lines, original),
         *specializations(module, lines),
         *devirtualizations(module, lines),
+        *devirtualized_params(module, lines),
         *idioms(module, lines),
         *vectorizations(module, lines),
         *fusions(module, lines),

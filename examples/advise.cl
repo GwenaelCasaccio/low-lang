@@ -309,6 +309,22 @@ fn checked_total(a: ptr<u64>, n: u64) -> u64 {
     return s
 }
 
+// h reçoit toujours &twice : un appel indirect par tour, qu'une copie rendrait direct
+fn applied(h: fn(u64) -> u64, a: ptr<u64>, n: u64) -> u64 {
+    var s: u64 = 0
+    var i: u64 = 0
+    while (i < n) {
+        s += h(a[i])
+        i += 1
+    }
+    return s
+}
+
+@data(n = 4096, a = uniform(0, 1000))
+fn doubled_sum(a: ptr<u64>, n: u64) -> u64 {
+    return applied(&twice, a, n)
+}
+
 test "les trois sommes" {
     var a: [u64; 4]
     a[0] = 1
@@ -360,4 +376,5 @@ test "les trois sommes" {
     two_passes(a, ub, uc, 2)
     assert(uc[1] == 2400)
     assert(checked_total(a, 4) == 608)
+    assert(doubled_sum(a, 4) == 1216)
 }

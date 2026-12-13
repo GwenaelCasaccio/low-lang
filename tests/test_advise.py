@@ -1709,3 +1709,62 @@ def test_a_counter_that_cannot_overflow_loses_its_check(tmp_path: Path) -> None:
     assert "        s += a[i]\n        overflow(wrap) { i += 1 }\n" in rw.text
     assert "s += a[i]" in rw.text  # the sum keeps its check
     assert a.ok and a.gain > 0.3, (a.checked, a.gain)  # 1.50 -> 1.00 (measured 2.31 -> 1.47)
+
+
+DEVIRT_PARAMS = """
+fn twice(x: u64) -> u64 {
+    return x + x
+}
+
+fn square(x: u64) -> u64 {
+    return x * x
+}
+
+fn applied(h: fn(u64) -> u64, a: ptr<u64>, n: u64) -> u64 {
+    var s: u64 = 0
+    var i: u64 = 0
+    while (i < n) {
+        s += h(a[i])
+        i += 1
+    }
+    return s
+}
+
+fn mapped(h: fn(u64) -> u64, a: ptr<u64>, n: u64) -> u64 {
+    var s: u64 = 0
+    var i: u64 = 0
+    while (i < n) {
+        s += h(a[i])
+        i += 1
+    }
+    return s
+}
+
+@data(n = 4096, a = uniform(0, 1000))
+fn doubled_sum(a: ptr<u64>, n: u64) -> u64 {
+    return applied(&twice, a, n) + mapped(&twice, a, n) + mapped(&square, a, n)
+}
+
+test "applied" {
+    var a: [u64; 3]
+    a[0] = 1
+    a[1] = 2
+    a[2] = 3
+    assert(applied(&twice, a, 3) == 12)
+}
+"""
+
+
+@needs_cc
+def test_a_function_parameter_always_given_the_same_function_is_devirtualized(tmp_path: Path) -> None:
+    path = tmp_path / "d.cl"
+    path.write_text(DEVIRT_PARAMS)
+    (a,) = advise.evaluate(path, GC, kinds={"dévirtualisation"})
+    # mapped: given &twice and &square, one copy would not do
+    rw = a.rewrite
+    assert rw.function == "applied" and rw.copy == "applied_twice" and rw.level == "sûre"
+    assert "fn applied_twice(a: ptr<u64>, n: u64) -> u64 {\n" in rw.text
+    assert "        s += twice(a[i])\n" in rw.text
+    assert "return applied_twice(a, n) + mapped(&twice, a, n) + mapped(&square, a, n)" in rw.text
+    assert "assert(applied_twice(a, 3) == 12)" in rw.text
+    assert a.ok and a.gain > 0.2, (a.checked, a.gain)  # 2.00 -> 1.49 (measured 3.97 -> 1.98)

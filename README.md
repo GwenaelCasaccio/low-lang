@@ -672,14 +672,15 @@ $ cpu-lang advise examples/advise.cl
   11   acc : 2 variable(s) au lieu d'un tableau en pile ... moments:177     1.83 → 1.17   +36%   ✔ ...                                        sûre
   12   i += 1 ligne 307 ne déborde pas (i < n ...  checked_total:305  1.50 → 1.00   +33%   ✔ ...                                     sûre
   13   fusionner les boucles lignes 271 et 276 : un...  two_passes:271  1.98 → 1.32   +33%   ✔ ...                                        hypothèse
-  14   i * a, i * b : une addition par tour au lieu d'une ...  stamps:100      2.00 → 1.51   +25%   ✔ ...                                        sûre
-  18   p : 2 champ(s) sur 3 lu(s) (value, weight), ...         weighted:35     2.31 → 2.00   +14%   ✔ 1 test(s)                                  hypothèse
-  19   out noalias, puis : lire k[0], k[1], k[2] une fois ...  rescale:126     1.32 → 1.16   +12%   ✔ ...                                        hypothèse
-  20   rescale_apart : lire k[0], k[1], k[2] une ...  rescale:126     1.32 → 1.17   +11%   ✔ ...                                        sûre
-  21   @inline sur clamp, appelée dans la boucle ligne 55      clamped_sum:55 16.77 → 14.96  +11%   ✔ ...                                        sûre
-  22   lire p[0].scale, p[0].bias, p[0].shift une fois, ...    affine_sum:74   1.33 → 1.20   +10%   ✔ ...                                        sûre
+  14   applied_twice : applied sans h, ses appels...  applied:316     2.00 → 1.49   +25%   ✔ ...                                        sûre
+  15   i * a, i * b : une addition par tour au lieu d'une ...  stamps:100      2.00 → 1.51   +25%   ✔ ...                                        sûre
+  19   p : 2 champ(s) sur 3 lu(s) (value, weight), ...         weighted:35     2.31 → 2.00   +14%   ✔ 1 test(s)                                  hypothèse
+  20   out noalias, puis : lire k[0], k[1], k[2] une fois ...  rescale:126     1.32 → 1.16   +12%   ✔ ...                                        hypothèse
+  21   rescale_apart : lire k[0], k[1], k[2] une ...  rescale:126     1.32 → 1.17   +11%   ✔ ...                                        sûre
+  22   @inline sur clamp, appelée dans la boucle ligne 55      clamped_sum:55 16.77 → 14.96  +11%   ✔ ...                                        sûre
+  23   lire p[0].scale, p[0].bias, p[0].shift une fois, ...    affine_sum:74   1.33 → 1.20   +10%   ✔ ...                                        sûre
    ...
-  53   struct Sample : champs du plus grand au plus petit ...  weighted:35     2.31 → 2.33    -1%   ✔ 1 test(s)                                  hypothèse
+  54   struct Sample : champs du plus grand au plus petit ...  weighted:35     2.31 → 2.33    -1%   ✔ 1 test(s)                                  hypothèse
 9. sortir scale * bias + 1 de la boucle ligne 23 (calculé une fois, avant)
 @@ -22,4 +22,5 @@
      var i: u64 = 0
@@ -872,6 +873,15 @@ $ cpu-lang advise examples/advise.cl
     1,01 → 0,13 et Gracemont 2,00 → 0,50 ; mesuré avec `--method tsc` à n = 65 536 (trois
     tableaux en L2), 1,72 → 0,46 et 2,18 → 0,62. La recherche (`@vectorize while`) est le
     ticket #171 ;
+  - **un paramètre de type `fn` dévirtualisé** : `applied(h: fn(u64) -> u64, a, n)`, dont
+    chaque appel du fichier passe la même fonction (`applied(&twice, a, n)`), et où `h` n'est
+    qu'appelé (ni écrit, ni passé plus loin, ni rangé). advise propose une copie
+    `applied_twice` sans `h`, où les `h(x)` deviennent `twice(x)`, et les appels vont à la
+    copie. Si deux appels passent deux fonctions différentes, il n'y a pas de proposition.
+    La boucle se compare dans la copie (`Rewrite.copy`). Simulé Golden Cove 2,00 → 1,49,
+    Gracemont 3,00 → 3,00 ; mesuré (la même boucle, un appel indirect contre un appel
+    direct, `--method tsc`) 3,97 → 1,98 et 5,10 → 3,11. Le simulateur sous-estime l'appel
+    indirect sur Gracemont (#187) ;
   - **un idiome** : une boucle sur un tableau flottant, écrite à la main, que fait une
     réduction du langage. Un comptage (`if (a[i] > c) { k += 1 }`) devient `count(x in xs
     if x > c)`, une somme (`s += a[i]`) devient `sum`, `m = max(m, a[i])` devient `max` (ou
@@ -4117,6 +4127,7 @@ src/cpu_lang/
 - [x] `advise` : dévirtualisation d'une variable locale de type `fn` (#28)
 - [x] `advise` : un comptage, une somme, un max écrits à la main deviennent la réduction
   du langage (#17)
+- [x] `advise` : dévirtualiser un paramètre de type `fn` par une copie (#167)
 - [x] `advise` : un compteur qui ne peut pas déborder, sans vérification sous
   `@overflow(check)` (analyse de plages, #34)
 - [x] `@align_loops(32)` et `advise` : une boucle sur deux blocs de 32 octets, alignée (#33)
