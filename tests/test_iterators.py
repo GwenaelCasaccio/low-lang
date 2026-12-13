@@ -515,3 +515,214 @@ def test_integer_filters_on_aarch64(tmp_path: Path) -> None:
     outcomes, diags, _ = testing.run(path, target="aarch64")
     assert not [d for d in diags if d.level is Level.ERROR], diags
     assert [o.ok for o in outcomes] == [True], outcomes
+
+
+SEARCHES = r"""global A: [f32; 1003]
+global B: [u8; 1003]
+global C: [u8; 1003]
+global U: [u64; 1003]
+
+fn find_byte(s: slice<u8>, c: u8) -> u64 {
+    var i: u64
+    i = find(x in s) x == c
+    return i
+}
+
+fn first_space(s: slice<u8>) -> u64 {
+    var i: u64
+    i = find(x in s) x == 32
+    return i
+}
+
+fn has_neg(a: slice<f32>) -> bool {
+    var r: bool
+    r = any(x in a) x < 0.0
+    return r
+}
+
+fn all_small(a: slice<f32>, lim: f32) -> bool {
+    var r: bool
+    r = all(x in a) x <= lim
+    return r
+}
+
+fn same(a: slice<u8>, b: slice<u8>) -> bool {
+    var r: bool
+    r = all((x, y) in zip(a, b)) x == y
+    return r
+}
+
+fn above(a: slice<u64>, lim: u64) -> u64 {
+    var k: u64
+    k = find(x in a) lim < x
+    return k
+}
+
+fn ordered(a: slice<u64>) -> u64 {
+    var h: u64 = 7
+    h = fold(x in a) h * 31 + x
+    return h
+}
+
+fn ordered_ref(a: slice<u64>) -> u64 {
+    var h: u64 = 7
+    var i: u64 = 0
+    while (i < a.len) {
+        h = h * 31 + a[i]
+        i += 1
+    }
+    return h
+}
+
+fn evens(a: slice<u64>) -> u64 {
+    var s: u64 = 0
+    s = fold(x in a if x < 10) s + x
+    return s
+}
+
+test "recherches" {
+    var k: u64 = 0
+    while (k < 1003) {
+        A[k] = f32(k)
+        B[k] = u8(65 + k % 20)
+        C[k] = B[k]
+        U[k] = k
+        k += 1
+    }
+    var bad: u64 = 0
+    var j: u64 = 0
+    while (j < 11) {
+        var n: u64 = 0
+        match (j) {
+            0 => { n = 0 }
+            1 => { n = 1 }
+            2 => { n = 7 }
+            3 => { n = 8 }
+            4 => { n = 31 }
+            5 => { n = 32 }
+            6 => { n = 33 }
+            7 => { n = 63 }
+            8 => { n = 64 }
+            9 => { n = 65 }
+            else => { n = 1003 }
+        }
+        if (find_byte(B[..n], 0) != n) { bad |= 1 }
+        if (first_space(B[..n]) != n) { bad |= 2 }
+        if (has_neg(A[..n])) { bad |= 4 }
+        if (!all_small(A[..n], 2000.0)) { bad |= 8 }
+        if (!same(B[..n], C[..n])) { bad |= 16 }
+        if (above(U[..n], 5000) != n) { bad |= 32 }
+        if (ordered(U[..n]) != ordered_ref(U[..n])) { bad |= 64 }
+        if (n > 0) {
+            var last: u64 = n - 1
+            B[last] = 32
+            if (first_space(B[..n]) != last) { bad |= 128 }
+            if (find_byte(B[..n], 32) != last) { bad |= 256 }
+            B[last] = u8(65 + last % 20)
+            A[last] = -1.0
+            if (!has_neg(A[..n])) { bad |= 512 }
+            if (all_small(A[..n], -2.0)) { bad |= 1024 }
+            A[last] = f32(last)
+            C[last] = 0
+            if (same(B[..n], C[..n])) { bad |= 2048 }
+            C[last] = B[last]
+            if (above(U[..n], last - 1) != last && last > 0) { bad |= 4096 }
+        }
+        j += 1
+    }
+    assert(bad == 0)
+    assert(evens(U[..100]) == 45)
+}
+"""
+
+
+@needs_cc
+def test_searches_run(tmp_path: Path) -> None:
+    """find / any / all / fold, n = 0 .. 1003, found at the last element or not at all."""
+    path = tmp_path / "s.cl"
+    path.write_text(SEARCHES)
+    outcomes, diags, _ = testing.run(path)
+    assert not [d for d in diags if d.level is Level.ERROR], diags
+    assert [o.ok for o in outcomes] == [True], outcomes
+
+
+@needs_qemu
+def test_searches_on_aarch64(tmp_path: Path) -> None:
+    path = tmp_path / "s.cl"
+    path.write_text(SEARCHES)
+    outcomes, diags, _ = testing.run(path, target="aarch64")
+    assert not [d for d in diags if d.level is Level.ERROR], diags
+    assert [o.ok for o in outcomes] == [True], outcomes
+
+
+FIND = """
+fn by_find(s: slice<u8>, c: u8) -> u64 {
+    var i: u64
+    i = find(x in s) x == c
+    return i
+}
+
+fn by_hand(s: slice<u8>, c: u8) -> u64 {
+    var i: u64 = 0
+    @vectorize
+    while (i < s.len && s[i] != c) {
+        i += 1
+    }
+    return i
+}
+"""
+
+
+def test_find_is_the_vectorized_while() -> None:
+    """find(x in s) x == c: the instructions of the @vectorize while written by hand (str_find)."""
+    program = compile_ok(FIND)
+    shapes = []
+    for name in ("by_find", "by_hand"):
+        f = program.function(name)
+        assert f is not None
+        shapes.append([i.mnemonic for i in f.body if isinstance(i, IrInstr)])
+    assert shapes[0] == shapes[1]
+
+
+def test_searches_report_their_form() -> None:
+    funcs = SEARCHES.split("test ", maxsplit=1)[0]
+    program = compile_ok(funcs)
+    sites = {}
+    for name in ("find_byte", "above", "ordered"):
+        f = program.function(name)
+        assert f is not None
+        sites[name] = f.sites[0][2]
+    assert "@vectorize while, un vecteur par test" in sites["find_byte"]
+    assert "while scalaire (u64, <= : pas de comparaison vectorielle)" in sites["above"]
+    assert "boucle scalaire dans l'ordre" in sites["ordered"]
+
+
+def test_fold_keeps_the_chain() -> None:
+    """fold: one chain through s, its latency per element (vaddss: 2 cycles on Golden Cove);
+    sum on the same data reassociates (vectors, several accumulators)."""
+    src = (
+        "@data(a.len = 1000)\nfn f(a: slice<f32>) -> f32 {\n    var s: f32 = 0.0\n"
+        "    @expect(carried(s) <= 2)\n    s = fold(x in a) s + x\n    return s\n}\n"
+    )
+    f = compile_ok(src).function("f")
+    assert f is not None
+    report = analyze_loop(f, f.loops()[0], GOLDEN_COVE)
+    assert not report.failed
+    assert report.cycles_per_iter == pytest.approx(2.0, abs=0.05)
+
+
+def test_search_errors() -> None:
+    def fn(body: str) -> str:
+        head = "fn f(a: slice<u64>, b: slice<u64>, n: u64) -> u64 {\n    var k: u64\n"
+        return f"{head}{body}\n    return k\n}}\n"
+
+    cases = [
+        ("    k = find(i in 0..n) i == 3", "find porte sur un itérateur"),
+        ("    k = find(x in a) x", "find teste une comparaison"),
+        ("    k = find(x in a if x > 1) x == 3", "un filtre s'écrit dans la comparaison"),
+        ("    k = find((i, x) in enumerate(a)) x == 3", "find donne déjà l'indice"),
+        ("    k = find(x in a) n == 3", "la comparaison lit un élément"),
+        ("    k = fold(x in a, unroll = 2) k + x", "fold garde l'ordre des éléments"),
+    ]
+    for body, message in cases:
+        assert message in _error(fn(body)), body

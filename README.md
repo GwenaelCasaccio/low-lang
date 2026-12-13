@@ -2195,7 +2195,33 @@ Refusé, avec la raison :
 | `i in 0..n if ...` | un filtre porte sur un itérateur |
 | `collect(a)`, `sort(a)`, `flat_map(a)` | allocation cachée, plusieurs passes, nombre d'éléments inconnu |
 
-`find` / `any` / `all`, `chunks` et `rev` suivent (#74, #75).
+#### Recherches et pli : `find`, `any`, `all`, `fold`
+
+```
+i = find(x in s) x == c                  // l'indice du premier, s.len sinon : c'est str_find
+r = any(x in a) x < 0.0                  // bool
+r = all((x, y) in zip(a, b)) x == y      // deux tranches, un vecteur de chaque par test
+h = fold(x in a) h * 31 + x              // dans l'ordre, depuis la valeur de h avant
+```
+
+Une recherche devient la boucle `@vectorize while` : `find` et `any` tournent tant que
+l'élément ne correspond pas (la comparaison inverse), `all` tant qu'il correspond ; `any` donne
+`i < a.len`, `all` donne `i == a.len`. Une constante, ou une expression, est calculée une fois
+dans une variable, que `@vectorize` diffuse. `str_find` s'écrit maintenant en une ligne : même
+assembleur sur x86 et aarch64, mêmes cycles (1,79 par 32 octets sur Golden Cove). Quand le
+type ou la comparaison n'a pas de forme vectorielle (`u64`, ou `<` sur des octets), la boucle
+reste scalaire et le rapport le dit (`while scalaire (u64, <= : pas de comparaison
+vectorielle)`). Sur des flottants, l'inverse de `x > 0` est `x <= 0` : un NaN arrête la
+recherche comme s'il correspondait.
+
+`fold` garde l'ordre des éléments, un par un, là où `sum` réassocie (plusieurs accumulateurs,
+des vecteurs). Le résultat est exactement celui de la boucle scalaire, et son coût est la
+chaîne à travers l'accumulateur, visible par `carried(h)` : `s = fold(x in a) s + x` sur des
+f32 coûte 2 cycles par élément sur Golden Cove (la latence de `vaddss`), contre une fraction de
+cycle pour `sum`. Une option (`unroll`) est une erreur : elle changerait l'ordre. Un filtre
+`fold(x in a if x < 10)` devient un `if`.
+
+`chunks` et `rev` suivent (#75).
 
 ### Pointeurs de fonction : `fn(u64, u64) -> u64`, `&f`
 
@@ -3801,7 +3827,9 @@ src/cpu_lang/
   `&o` pour écrire, dépliés en boucles sur un indice, sans vérification par tour (#72)
 - [x] `min` / `max` entiers sans branchement : `cmp` + `cmov` (x86), `csel` (aarch64)
 - [x] Filtres `sum(x in a if x > 0) x`, `count(... if ...)` en masques, sans branchement (#73)
-- [ ] Itérateurs, suite : `find` / `any` / `all` (#74), `chunks`, `rev` (#75)
+- [x] `find` / `any` / `all` dépliés en `@vectorize while`, `fold` dans l'ordre (#74) ;
+  `str_find` en une ligne, même code
+- [ ] Itérateurs, suite : `chunks`, `rev`, `compact` (#75)
 
 ## Licence
 

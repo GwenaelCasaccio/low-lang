@@ -66,13 +66,10 @@ fn str_hash(s: slice<u8>) -> u64 {
 // vpmovmskb + tzcnt), les derniers (moins de 32) un par un
 @data(s.len = 4096, s = const(1), c = 0)
 fn str_find(s: slice<u8>, c: u8) -> u64 {
-    var i: u64 = 0
-    @vectorize
+    var i: u64
     @expect(golden_cove: cycles_per_iter <= 2.0)
     @expect(gracemont: cycles_per_iter <= 3.0)
-    while (i < s.len && s[i] != c) {
-        i += 1
-    }
+    i = find(x in s) x == c
     return i
 }
 

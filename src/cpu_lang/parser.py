@@ -19,6 +19,10 @@ from cpu_lang import variants
 from cpu_lang.ir import Diagnostic
 
 REDUCTIONS = ("sum", "max", "min", "count")
+# On an iterator only (iterators.py): the first element that matches, whether one does / all do,
+# and a fold in the strict order of the elements.
+SEARCHES = ("find", "any", "all")
+ITERATOR_ONLY = (*SEARCHES, "fold")
 CONVERSIONS = frozenset({"u8", "u16", "u32", "u64", "i8", "i16", "i32", "i64", "bool", "f32", "f64"})
 BUILTINS = ("hsum", "hmax", "hmin", "splat", "popcount")  # one argument, fixed instructions (exprs.py)
 
@@ -1010,14 +1014,19 @@ class _ToSyntax(Transformer[Token, s.Module]):
             body, it = it.when, dataclasses.replace(it, when=None)
         if it is not None and any(place for _, place in it.binds):
             raise ParseError(f"{kind}({it}) : une réduction lit les éléments, pas de &", meta.line, meta.column)
-        if str(kind) not in REDUCTIONS:
+        if str(kind) not in (*REDUCTIONS, *ITERATOR_ONLY):
             raise ParseError(
-                f"réduction inconnue '{kind}' ({', '.join(REDUCTIONS)})", kind.line or meta.line, kind.column or 0
+                f"réduction inconnue '{kind}' ({', '.join((*REDUCTIONS, *ITERATOR_ONLY))})",
+                kind.line or meta.line,
+                kind.column or 0,
             )
+        if str(kind) in ITERATOR_ONLY and it is None:
+            raise ParseError(f"{kind} porte sur un itérateur (x in a), pas sur lo..hi", meta.line, meta.column)
         if not isinstance(target, s.Name):
             raise ParseError(f"{kind}: le résultat doit être une variable", meta.line, meta.column)
-        if (str(kind) == "count") != (isinstance(body, s.BinOp) and body.op in s.COMPARISONS):
-            what = "count compte une comparaison (a[i] > b[i])" if kind == "count" else f"{kind}: pas de comparaison"
+        tests = str(kind) in ("count", *SEARCHES)
+        if tests != (isinstance(body, s.BinOp) and body.op in s.COMPARISONS):
+            what = f"{kind} teste une comparaison (x == c, a[i] > b[i])" if tests else f"{kind}: pas de comparaison"
             raise ParseError(what, meta.line, meta.column)
         return s.Reduction(target.ident, var, lo, hi, tuple(opts), body, meta.line, kind=str(kind), source=it)
 

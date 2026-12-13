@@ -72,6 +72,10 @@ def unfold(st: s.ForEach | s.Reduction, slices: dict[str, str], result: str | No
     at = {name: s.Index(seq, s.Name(var)) for (name, _), seq in zip(elements, seqs, strict=True)}
     equal = it.seqs[1:] if it.kind == "zip" else ()
     when = _substitute(it.when, at) if it.when is not None else None
+    if isinstance(st, s.Reduction) and st.kind in SEARCHES:
+        return _search(st, it, at=at, n=n, before=before, equal=equal, slices=slices)
+    if isinstance(st, s.Reduction) and st.kind == "fold":
+        return _fold(st, it, at=at, n=n, when=when, before=before, equal=equal)
     if isinstance(st, s.Reduction):
         body = _substitute(st.body, at)
         how = ""
@@ -124,6 +128,115 @@ def unfold(st: s.ForEach | s.Reduction, slices: dict[str, str], result: str | No
 
 
 FLOATS = ("f32", "f64")
+SEARCHES = ("find", "any", "all")
+NEGATED = {"==": "!=", "!=": "==", "<": ">=", ">=": "<", ">": "<=", "<=": ">"}
+SWAPPED = {"==": "==", "!=": "!=", "<": ">", ">": "<", "<=": ">=", ">=": "<="}
+# The element types @vectorize compares by vectors (comptime.vectorized_while), and with what.
+VECTOR_TESTS = {"f32": tuple(NEGATED), "f64": tuple(NEGATED)} | dict.fromkeys(("i32", "u32", "u8", "i8"), ("==", "!="))
+
+
+def _search(
+    st: s.Reduction,
+    it: s.Iter,
+    *,
+    at: dict[str, s.Index],
+    n: s.Name,
+    before: list[s.Stmt],
+    equal: tuple[str, ...],
+    slices: dict[str, str],
+) -> Unfolded:
+    """find / any / all: a search loop, the one @vectorize turns into vectors where it can.
+
+        k = find(x in a) x == c      k = 0 ; while (k < a.len && a[k] != c) { k += 1 }
+        r = any(x in a) x == c       the same on an index of its own, then r = i < a.len
+        r = all(x in a) x == c       while (i < a.len && a[i] == c) { i += 1 } ; r = i == a.len
+
+    find gives a.len when nothing matches. The loop runs while the element does not match (find,
+    any: the opposite comparison) or while it does (all). On floats the opposite of `x > 0` is
+    `x <= 0`: a NaN stops the search as if it matched. The key (c) is a variable or the element
+    of another slice (zip: a[k] == b[k], str_eq); a constant goes through a variable first."""
+    line = st.line
+    if it.when is not None:
+        raise IterError(f"{st.kind}({it}) : un filtre s'écrit dans la comparaison (x > 0 && ...) : pas encore", line)
+    if it.kind == "enumerate":
+        raise IterError(f"{st.kind}({it}) : find donne déjà l'indice", line)
+    body = _substitute(st.body, at)
+    assert isinstance(body, s.BinOp)
+    lhs, op, rhs = body.lhs, body.op, body.rhs
+    mine = set(it.seqs)
+    if not (isinstance(lhs, s.Index) and lhs.base in mine) and isinstance(rhs, s.Index) and rhs.base in mine:
+        lhs, rhs, op = rhs, lhs, SWAPPED[op]
+    if not isinstance(lhs, s.Index) or lhs.base not in mine:
+        raise IterError(f"{st.kind}({it}) {st.body} : la comparaison lit un élément (x == c)", line)
+    var = st.target if st.kind == "find" else f"it{line}.i"
+    elem = slices[lhs.base]
+    stmts = list(before)
+    i = s.Name(var)
+    if isinstance(rhs, s.Index):  # zip: the other slice's element, at the same index
+        rhs = s.Index(rhs.base, i)
+    elif not isinstance(rhs, s.Name):  # @vectorize takes a variable: the key, computed and broadcast once
+        key = s.Name(f"it{line}.k")
+        stmts.append(s.VarDecl(key.ident, elem, line, init=rhs))
+        rhs = key
+    if st.kind == "find":
+        stmts.append(s.Assign(s.Name(var), "", s.Imm(0), line))
+    else:
+        stmts.append(s.VarDecl(var, "u64", line, init=s.Imm(0)))
+    test = op if st.kind == "all" else NEGATED[op]
+    vector = test in VECTOR_TESTS.get(elem, ())
+    cond = s.BoolOp("&&", s.Cond(i, "<", n, line), s.Cond(s.Index(lhs.base, i), test, rhs, line))
+    stmts.append(s.While(cond, (s.Assign(i, "+", s.Imm(1), line),), st.expects, line, vectorize=vector))
+    if st.kind == "any":
+        stmts.append(s.Assign(s.Name(st.target), "", s.BinOp("<", i, n), line))
+    elif st.kind == "all":
+        stmts.append(s.Assign(s.Name(st.target), "", s.BinOp("==", i, n), line))
+    how = (
+        "@vectorize while, un vecteur par test"
+        if vector
+        else f"while scalaire ({elem}, {test} : pas de comparaison vectorielle)"
+    )
+    report = f"{st.kind}({it}) : {how}, while ({var} < {n} && {lhs.base}[{var}] {test} {rhs})"
+    return Unfolded((), tuple(stmts), var, n, equal, report)
+
+
+def _fold(
+    st: s.Reduction,
+    it: s.Iter,
+    *,
+    at: dict[str, s.Index],
+    n: s.Name,
+    when: s.Expr | None,
+    before: list[s.Stmt],
+    equal: tuple[str, ...],
+) -> Unfolded:
+    """s = fold(x in a) s + x: the elements in their order, one by one, from the value s has
+    before. Unlike sum, nothing is reassociated (no accumulators side by side, no vectors): the
+    result is exactly the scalar loop's, and the chain through s is the loop's cost, visible as
+    carried(s). Its options would reorder it: none."""
+    line = st.line
+    if st.options:
+        opts = ", ".join(k for k, _ in st.options)
+        raise IterError(
+            f"fold({it}), {opts} : fold garde l'ordre des éléments ; sum réassocie (unroll : plusieurs "
+            "accumulateurs, des vecteurs)",
+            line,
+        )
+    var = f"it{line}.i"
+    i = s.Name(var)
+    body: tuple[s.Stmt, ...] = (s.Assign(s.Name(st.target), "", _substitute(st.body, at), line),)
+    if when is not None:
+        assert isinstance(when, s.BinOp)
+        body = (s.If(s.Cond(when.lhs, when.op, when.rhs, line), body, (), None, line),)
+    loop = s.For(
+        s.Assign(i, "", s.Imm(0), line),
+        s.Cond(i, "<", n, line),
+        s.Assign(i, "+", s.Imm(1), line),
+        body,
+        st.expects,
+        line,
+    )
+    report = f"fold({it}) : boucle scalaire dans l'ordre, une chaîne par {st.target} (carried({st.target}))"
+    return Unfolded(tuple(before), (s.VarDecl(var, "u64", line), loop), var, n, equal, report)
 
 
 def _masked(kind: str, when: s.BinOp, body: s.Expr, *, result: str | None, it: s.Iter, line: int) -> tuple[s.Expr, str]:
