@@ -2234,21 +2234,48 @@ k = compact(x in a if x > lim, into = out)        // les retenus en tête de out
 tranches avancent ensemble et ont la même longueur, comme avec `zip`. Le corps calcule sur
 des vecteurs, ses accumulateurs compris. Le reste (moins de k éléments) repasse une fois sous
 un masque (`tail = mask`, défaut) : `vmaskmovps` ne lit ni n'écrit rien après la fin. Avec
+`tail = scalar`, le reste passe un élément à la fois, le corps sur des scalaires (`vmovss`,
+`vmulss`) : seulement quand le corps ne touche que ses noms et des scalaires ; un accumulateur
+`f32x8` est refusé (`le corps lit 'acc' (f32x8)`), un élément seul ne s'y combine pas. Avec
 `tail = none`, la longueur doit être un multiple de k : testé avant la boucle sous
 `bounds(check)` (`chunks : longueur 6, pas un multiple de 4`), supposé sinon. NEON n'a pas de
-chargement masqué : sur aarch64, `chunks<4>` (`f32x4`) avec `tail = none`. `break` et
+chargement masqué : sur aarch64, `chunks<4>` (`f32x4`) avec `tail = none` ou `scalar`. `break` et
 `continue` sont refusés (le reste masqué refait le corps).
 
 `rev(a)` parcourt de la fin au début : `i = a.len ; while (i > 0) { i -= 1 ; ... }`, une
-boucle scalaire. Pour `sum`, `max`, `min`, `count`, l'ordre ne change rien, la boucle reste
-celle de l'avant ; une recherche depuis la fin n'est pas encore là.
+boucle scalaire. Pour `sum`, `max`, `min`, `count`, `any`, `all`, l'ordre ne change rien, la
+boucle reste celle de l'avant. `k = find(x in rev(a)) x == c` donne l'indice du dernier élément
+qui correspond (`a.len` sinon, comme `find`) : une boucle scalaire de la fin qui s'arrête au
+premier trouvé, avec la comparaison écrite (un NaN ne correspond pas).
 
 `compact` range les éléments retenus au début de `out` et rend leur nombre. Sur des entiers,
 sans branchement : `out[k] = x` est écrit à chaque tour et `k` avance du résultat de la
 comparaison (`cmp`, `seta`, `add`) ; l'élément suivant écrase un élément écarté. Sur des
 flottants, un `if` par élément. `out` doit avoir `a.len` places : testé avant la boucle sous
 `bounds(check)` (`compact : 3 places pour 10 éléments`), supposé sinon ; aucun test dans la
-boucle. La table de permutations AVX2 (compacter 8 éléments par tour) n'est pas faite.
+boucle.
+
+Sur des `f32`, `via = permute` compacte 8 éléments par tour sans branchement, par une table de
+permutations AVX2 :
+
+```
+k = compact(x in a if x > lim, into = out, via = permute)
+    vmovups ymm4, [a + i*4]        // 8 éléments
+    vcmpps  ymm5, ymm4, lim, 14    // x > lim : un masque
+    vmovmskps r9, ymm5             // 8 bits
+    popcnt  rsi, r9                // combien sont retenus
+    vmovups ymm6, [table + r9*32]  // la permutation : les voies retenues d'abord
+    vpermps ymm4, ymm6, ymm4
+    vmovups [out + k*4], ymm4      // 8 écrites, les rsi premières comptent
+    add     k, rsi
+```
+
+La table fait 8 Kio de `.rodata` (256 lignes de 8 indices), ajoutée au module quand une
+fonction s'en sert ; le reste (moins de 8) passe par la boucle scalaire. Simulé sur
+1000 éléments : 2,17 cycles pour 8 sur Golden Cove (0,27 par élément) et 4,53 sur Gracemont
+(0,57), contre 1,51 et 1,60 cycle **par élément** pour la forme scalaire, dont la simulation
+suppose en plus le `if` bien prédit. Le corps doit être l'élément lui-même et le filtre
+`x OP clé`.
 
 ### Pointeurs de fonction : `fn(u64, u64) -> u64`, `&f`
 
@@ -3856,7 +3883,8 @@ src/cpu_lang/
 - [x] Filtres `sum(x in a if x > 0) x`, `count(... if ...)` en masques, sans branchement (#73)
 - [x] `find` / `any` / `all` dépliés en `@vectorize while`, `fold` dans l'ordre (#74) ;
   `str_find` en une ligne, même code
-- [x] `chunks<k>` (reste masqué ou aucun), `rev`, `compact` sans branchement sur des entiers (#75)
+- [x] `chunks<k>` (reste masqué, scalaire ou aucun), `rev` (avec `find` depuis la fin), `compact`
+  sans branchement sur des entiers, et par table de permutations AVX2 sur des f32 (#75)
 
 ## Licence
 

@@ -70,10 +70,16 @@ def rewrite(module: s.Module) -> s.Module:
                 msg = f"struct {st.name}: champ '{name}: {kind}' : une tranche dans une struct, pas encore"
                 raise SliceError(msg, st.line)
     arrays = {g.name: (g.kind, g.count if g.count is not None else g.size) for g in module.globals if g.count or g.size}
+    arrays[iterators.PERMUTATIONS] = ("i32", 2048)
     functions = [_Fn(f, sigs, arrays).function() for f in module.functions]
     externs = [replace(f, params=_params(f), ret=_ret(f)) for f in module.externs]
     tests = [replace(t, body=_Fn(_as_function(t), sigs, arrays).body()) for t in module.tests]
-    return replace(module, functions=functions, externs=externs, tests=tests)
+    globals_ = list(module.globals)
+    table = iterators.PERMUTATIONS
+    used = any(isinstance(n, s.Index) and n.base == table for n in _nodes(functions))
+    if used and all(g.name != table for g in globals_):  # compact(..., via = permute): 8 KiB of .rodata
+        globals_.append(s.Global(table, "i32", 2048, iterators.permutation_table(), True, 0, align=32))
+    return replace(module, functions=functions, externs=externs, tests=tests, globals=globals_)
 
 
 def _uses_slices(module: s.Module) -> bool:
@@ -207,7 +213,7 @@ class _Fn:
         before it under bounds(check). Its elements need no check (R1)."""
         try:
             result = self.kinds.get(st.target) if isinstance(st, s.Reduction) else None
-            u = iterators.unfold(st, self.slices, result)
+            u = iterators.unfold(st, self.slices, result, self.kinds)
         except iterators.IterError as e:
             raise self.error(e.line, str(e)) from None
         assert st.source is not None

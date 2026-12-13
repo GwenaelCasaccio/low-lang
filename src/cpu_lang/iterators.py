@@ -62,8 +62,14 @@ class Require:
 SHAPE_CHUNKS, SHAPE_COMPACT = 1, 2
 
 
-def unfold(st: s.ForEach | s.Reduction, slices: dict[str, str], result: str | None = None) -> Unfolded:
-    """`slices`: each slice's element type; `result`: the type of a reduction's target."""
+def unfold(
+    st: s.ForEach | s.Reduction,
+    slices: dict[str, str],
+    result: str | None = None,
+    kinds: dict[str, str] | None = None,
+) -> Unfolded:
+    """`slices`: each slice's element type; `result`: the type of a reduction's target;
+    `kinds`: every declared name's type (chunks, tail = scalar: no vector in the body)."""
     it = st.source
     assert it is not None
     line = st.line
@@ -82,7 +88,7 @@ def unfold(st: s.ForEach | s.Reduction, slices: dict[str, str], result: str | No
         n = s.Name(f"it{line}.n")
         before.append(s.VarDecl(n.ident, "u64", line, init=smallest))
     if it.kind == "chunks":
-        return _chunks(st, it, n, before, slices)
+        return _chunks(st, it, n, before, slices, kinds=kinds or {})
     if isinstance(st, s.Reduction) and st.kind == "compact":
         return _compact(st, it, n, before, slices)
     elements = it.binds[1:] if it.kind == "enumerate" else it.binds
@@ -94,8 +100,11 @@ def unfold(st: s.ForEach | s.Reduction, slices: dict[str, str], result: str | No
     at = {name: s.Index(seq, s.Name(var)) for (name, _), seq in zip(elements, seqs, strict=True)}
     equal = it.seqs[1:] if it.kind == "zip" else ()
     when = _substitute(it.when, at) if it.when is not None else None
-    if it.kind == "rev" and isinstance(st, s.Reduction) and st.kind in SEARCHES:
-        raise IterError(f"{st.kind}({it}) : une recherche depuis la fin, pas encore", line)
+    if it.kind == "rev" and isinstance(st, s.Reduction) and st.kind == "find":
+        return _find_last(st, it, at=at, n=n, var=var)
+    if it.kind == "rev" and isinstance(st, s.Reduction) and st.kind in SEARCHES:  # any, all: the order is irrelevant
+        it = replace(it, kind="each")
+        st = replace(st, source=it)
     if it.kind == "rev" and isinstance(st, s.ForEach):
         return _reversed_for(st, it, at=at, n=n, when=when, values=values, places=places)
     if isinstance(st, s.Reduction) and st.kind in SEARCHES:
@@ -390,7 +399,13 @@ def _reversed_for(
 
 
 def _chunks(
-    st: s.ForEach | s.Reduction, it: s.Iter, n: s.Name, before: list[s.Stmt], slices: dict[str, str]
+    st: s.ForEach | s.Reduction,
+    it: s.Iter,
+    n: s.Name,
+    before: list[s.Stmt],
+    slices: dict[str, str],
+    *,
+    kinds: dict[str, str],
 ) -> Unfolded:
     """for (&o, v) in chunks<8>(c, a) { o = v * 2.0 }: whole vectors, k elements at a time.
 
@@ -398,6 +413,9 @@ def _chunks(
         tail = mask (default): the last elements, fewer than k, once more under a mask:
             m = mask(n - i) ; v = a[i] masked (vmaskmovps: lanes off not read) ; body ;
             c[i] = o masked (lanes off not written)
+        tail = scalar: the last elements one by one, the body on scalars (vmovss, vmulss):
+            only when it reads and writes nothing but its names and scalars (no f32x8
+            accumulator: its lanes would mix with a scalar)
         tail = none: n must be a multiple of k (tested under bounds(check), assumed otherwise)
 
     Each name is a vector variable (f32x8 for chunks<8> of f32): the body computes on whole
@@ -416,8 +434,8 @@ def _chunks(
         raise IterError(f"for {it} : pas de vecteur {vtype} ({sizes})", line)
     tail = "mask"
     for key, value in st.options:
-        if key != "tail" or value not in ("mask", "none"):
-            raise IterError(f"for {it}, {key} = {value} : seulement tail = mask (défaut) ou none", line)
+        if key != "tail" or value not in ("mask", "scalar", "none"):
+            raise IterError(f"for {it}, {key} = {value} : seulement tail = mask (défaut), scalar ou none", line)
         tail = str(value)
     for node in _nodes(st.body):
         if isinstance(node, (s.Break, s.Continue)):
@@ -456,6 +474,29 @@ def _chunks(
         stmts += [s.VarDecl(rem.ident, "u64", line), s.VarDecl(m, vtype, line)]
         stmts.append(s.If(s.Cond(i, "<", n, line), rest, (), None, line))
         how = "reste masqué (vmaskmov : rien lu ni écrit après la fin)"
+    elif tail == "scalar":
+        bound = {name for name, _ in it.binds}
+        for node in _nodes(st.body):
+            if isinstance(node, s.Name) and node.ident not in bound and kinds.get(node.ident, "") in VECTORS:
+                raise IterError(
+                    f"for {it}, tail = scalar : le corps lit '{node.ident}' ({kinds[node.ident]}), un vecteur ; "
+                    "un élément seul ne s'y combine pas : tail = mask",
+                    line,
+                )
+        scalars = {name: s.Name(f"it{line}.{name}.e") for name, _ in it.binds}
+        body_e = _substitute(tuple(_written(st.body, values, set(), line)), scalars)
+        loads = tuple(
+            s.Assign(scalars[name], "", s.Index(seq, i), line) for (name, _), seq in zip(it.binds, it.seqs, strict=True)
+        )
+        stores = tuple(
+            s.Assign(s.Index(seq, i), "", scalars[name], line)
+            for (name, place), seq in zip(it.binds, it.seqs, strict=True)
+            if place
+        )
+        stmts += [s.VarDecl(v.ident, elem, line) for v in scalars.values()]
+        one_by_one = (*loads, *body_e, *stores, s.Assign(i, "+", s.Imm(1), line))
+        stmts.append(s.While(s.Cond(i, "<", n, line), one_by_one, (), line))
+        how = "reste scalaire (un élément par tour)"
     else:
         odd = s.Cond(s.BinOp("&", n, s.Imm(it.k - 1)), "!=", s.Imm(0), line)
         requires = (Require(SHAPE_CHUNKS, odd, n, k, f"{n} multiple de {it.k}"),)
@@ -481,8 +522,9 @@ def _compact(st: s.Reduction, it: s.Iter, n: s.Name, before: list[s.Stmt], slice
         raise IterError(f"compact({it}) : sans filtre c'est une copie (for (&o, x) in zip(out, a))", line)
     opts = dict(st.options)
     out = opts.pop("into", None)
-    if opts or not isinstance(out, str):
-        raise IterError(f"compact({it}, ...) : une option, into = la tranche de sortie", line)
+    via = opts.pop("via", "scalar")
+    if opts or not isinstance(out, str) or via not in ("scalar", "permute"):
+        raise IterError(f"compact({it}, ...) : into = la tranche de sortie, via = scalar (défaut) ou permute", line)
     if out not in slices:
         raise IterError(f"compact({it}, into = {out}) : '{out}' n'est pas une tranche", line)
     seq = it.seqs[0]
@@ -502,30 +544,106 @@ def _compact(st: s.Reduction, it: s.Iter, n: s.Name, before: list[s.Stmt], slice
             load,
             s.If(s.Cond(when.lhs, when.op, when.rhs, line), (write, s.Assign(k, "+", s.Imm(1), line)), (), None, line),
         )
-        how = "un if par élément (flottants)"
+        how = "boucle scalaire, un if par élément (flottants)"
     else:
         body = (load, write, s.Assign(k, "+", when, line))
-        how = "sans branchement : out[k] écrit à chaque tour, k += (filtre)"
-    loop = s.For(
-        s.Assign(i, "", s.Imm(0), line),
-        s.Cond(i, "<", n, line),
-        s.Assign(i, "+", s.Imm(1), line),
-        body,
-        st.expects,
-        line,
-    )
+        how = "boucle scalaire sans branchement : out[k] écrit à chaque tour, k += (filtre)"
+    vectors: tuple[s.Stmt, ...] = ()
+    if via == "permute":
+        if slices[seq] != "f32":
+            raise IterError(f"compact({it}, via = permute) : des f32 (vcmpps, vpermps), ici {slices[seq]}", line)
+        vectors = _permuted(st, it, seq, out, n=n, line=line)
+        how = "8 par tour par la table de permutations (vcmpps, vmovmskps, vpermps, popcnt), le reste " + how
+    step = s.Assign(i, "+", s.Imm(1), line)
+    rest = s.While(s.Cond(i, "<", n, line), (*body, step), () if vectors else st.expects, line)
     stmts = (
         *before,
         s.Assign(k, "", s.Imm(0), line),
         s.VarDecl(x.ident, slices[seq], line),
-        s.VarDecl(var, "u64", line),
-        loop,
+        s.VarDecl(var, "u64", line, init=s.Imm(0)),
+        *vectors,
+        rest,
     )
     room = s.Name(f"{out}.len")
     short = s.Cond(room, "<", n, line)
     requires = (Require(SHAPE_COMPACT, short, n, room, f"{out}.len >= {n}"),)
-    report = f"compact({it}, into = {out}) : boucle scalaire, {how}"
+    report = f"compact({it}, into = {out}) : {how}"
     return Unfolded((), stmts, var, n, (), report, requires, ((seq, var), (out, st.target)))
 
 
 VECTORS = ("f32x4", "f32x8", "f64x2", "f64x4", "i32x4", "i32x8", "i64x4", "u8x16", "u8x32")
+
+
+def _find_last(st: s.Reduction, it: s.Iter, *, at: dict[str, s.Index], n: s.Name, var: str) -> Unfolded:
+    """k = find(x in rev(a)) x == c: the index of the last element that matches, a.len if none
+    (as find). A scalar loop from the end that stops at the first match:
+        k = a.len ; i = a.len ; while (i > 0) { i -= 1 ; if (a[i] == c) { k = i ; break } }
+    The comparison is the one written (a NaN does not match), no vectors."""
+    line = st.line
+    if it.when is not None:
+        raise IterError(f"find({it}) : un filtre s'écrit dans la comparaison : pas encore", line)
+    body = _substitute(st.body, at)
+    assert isinstance(body, s.BinOp)
+    i, k = s.Name(var), s.Name(st.target)
+    found = s.If(s.Cond(body.lhs, body.op, body.rhs, line), (s.Assign(k, "", i, line), s.Break(line)), (), None, line)
+    stmts = (s.Assign(k, "", n, line), *_downward(var, n, (found,), st.expects, line))
+    report = f"find({it}) : boucle scalaire de la fin au début, le premier trouvé est le dernier de {it.seqs[0]}"
+    return Unfolded((), stmts, var, n, (), report)
+
+
+PERMUTATIONS = "cl_compact_perm"  # 256 rows of 8 i32: for each 8-bit mask, the lanes kept, in order
+
+
+def permutation_table() -> tuple[int, ...]:
+    """Row b: the indices of the bits set in b, then zeros (lanes past the count are rewritten)."""
+    rows: list[int] = []
+    for b in range(256):
+        kept = [lane for lane in range(8) if b >> lane & 1]
+        rows += kept + [0] * (8 - len(kept))
+    return tuple(rows)
+
+
+def _permuted(st: s.Reduction, it: s.Iter, seq: str, out: str, *, n: s.Name, line: int) -> tuple[s.Stmt, ...]:
+    """compact(..., via = permute) on f32, 8 elements a turn, without a branch:
+        v = a[i] ; m = v OP key (vcmpps) ; b = movemask(m) ; c = popcnt(b)
+        p = table[b * 8] (8 lane indices) ; v = vpermps(p, v): the kept lanes first
+        out[k] = v (8 lanes written, the first c are the kept ones) ; k += c ; i += 8
+    Writes up to out[k + 7] with k <= i and i + 8 <= a.len: within out.len >= a.len. The table
+    is 8 KiB of .rodata (256 rows of 32 bytes): a load per turn that the cache must hold."""
+    when = it.when
+    assert when is not None
+    mine = s.Name(it.binds[0][0])
+    if st.body != mine:
+        raise IterError(f"compact({it}, via = permute) {st.body} : les éléments eux-mêmes (le corps est x)", line)
+    lhs, op, rhs = when.lhs, when.op, when.rhs
+    if rhs == mine and lhs != mine:
+        lhs, rhs, op = rhs, lhs, SWAPPED[op]
+    if lhs != mine or mine in _nodes(rhs):
+        raise IterError(f"compact({it}, via = permute) : un filtre x OP clé (x > lim)", line)
+    tag = f"it{line}"
+    i, k = s.Name(f"{tag}.i"), s.Name(st.target)
+    v, keyv, m = s.Name(f"{tag}.v"), s.Name(f"{tag}.kv"), s.Name(f"{tag}.m")
+    b, c, p = s.Name(f"{tag}.b"), s.Name(f"{tag}.c"), s.Name(f"{tag}.p")
+    key = s.Name(f"{tag}.key")
+    body: tuple[s.Stmt, ...] = (
+        s.Assign(v, "", s.Index(seq, i), line),
+        s.Assign(m, "", s.BinOp(op, v, keyv), line),
+        s.Instr("vmovmskps", (b, m), line),
+        s.Instr("popcnt", (c, b), line),
+        s.Assign(b, "<<", s.Imm(3), line),
+        s.Assign(p, "", s.Index(PERMUTATIONS, b), line),
+        s.Instr("vpermps", (v, p, v), line),
+        s.Assign(s.Index(out, k), "", v, line),
+        s.Assign(k, "+", c, line),
+        s.Assign(i, "+", s.Imm(8), line),
+    )
+    return (
+        s.VarDecl(key.ident, "f32", line, init=rhs),
+        s.VarDecl(keyv.ident, "f32x8", line, init=s.Call("splat", key)),
+        s.VarDecl(v.ident, "f32x8", line),
+        s.VarDecl(m.ident, "f32x8", line),
+        s.VarDecl(p.ident, "i32x8", line),
+        s.VarDecl(b.ident, "u64", line),
+        s.VarDecl(c.ident, "u64", line),
+        s.While(s.Cond(s.BinOp("+", i, s.Imm(8)), "<=", n, line), body, st.expects, line),
+    )

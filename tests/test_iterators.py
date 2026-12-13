@@ -923,14 +923,185 @@ def test_last_iterator_errors() -> None:
     cases = [
         ("    s = sum(v in chunks<8>(a)) v", "chunks dans un for"),
         ("    for v in chunks<5>(a) {\n        s = 1.0\n    }", "pas de vecteur f32x5"),
-        ("    for v in chunks<8>(a), tail = scalar {\n        s = 1.0\n    }", "seulement tail = mask"),
+        (
+            "    for v in chunks<8>(a), tail = some {\n        s = 1.0\n    }",
+            "seulement tail = mask (défaut), scalar ou none",
+        ),
         ("    for v in chunks<8>(a) {\n        break\n    }", "break / continue dans chunks"),
         ("    for v in zip<8>(a) {\n        s = 1.0\n    }", "seul chunks prend une taille"),
-        ("    k = find(x in rev(u)) x == 3", "une recherche depuis la fin"),
         ("    for x in rev(u), unroll = 2 {\n        k += x\n    }", "rev est une boucle scalaire"),
         ("    k = compact(x in u, into = u)", "sans filtre c'est une copie"),
         ("    k = compact(x in u if x > 3)", "into = la tranche de sortie"),
         ("    k = compact(x in u if x > 3, into = a)", "'a' est de f32, 'u' de u64"),
+    ]
+    for body, message in cases:
+        assert message in _error(fn(body)), body
+
+
+FIND_LAST = r"""global U: [u64; 100]
+global A: [f32; 100]
+
+fn last_of(a: slice<u64>, c: u64) -> u64 {
+    var k: u64
+    k = find(x in rev(a)) x == c
+    return k
+}
+
+fn last_neg(a: slice<f32>) -> u64 {
+    var k: u64
+    k = find(x in rev(a)) x < 0.0
+    return k
+}
+
+fn any_back(a: slice<u64>, c: u64) -> bool {
+    var r: bool
+    r = any(x in rev(a)) x == c
+    return r
+}
+
+test "rev find" {
+    var i: u64 = 0
+    while (i < 100) {
+        U[i] = i % 10
+        A[i] = f32(i % 7) - 1.0
+        i += 1
+    }
+    assert(last_of(U[..100], 3) == 93)
+    assert(last_of(U[..100], 42) == 100)
+    assert(last_of(U[..0], 3) == 0)
+    assert(last_of(U[..4], 3) == 3)
+    assert(last_neg(A[..100]) == 98)
+    assert(any_back(U[..100], 9) == 1)
+    assert(any_back(U[..9], 9) == 0)
+}
+"""
+
+SCALAR_TAIL = r"""global A: [f32; 1003]
+global C: [f32; 1003]
+
+fn sq(c: slice<f32>, a: slice<f32>) {
+    for (&o, v) in chunks<8>(c, a), tail = scalar {
+        o = v * v + 1.0
+    }
+}
+
+fn sq_mask(c: slice<f32>, a: slice<f32>) {
+    for (&o, v) in chunks<8>(c, a) {
+        o = v * v + 1.0
+    }
+}
+
+test "scalar tail" {
+    var i: u64 = 0
+    while (i < 1003) {
+        A[i] = f32(i % 9) - 4.0
+        i += 1
+    }
+    C[1001] = 7.0
+    sq(C[..1001], A[..1001])
+    assert(C[1000] == A[1000] * A[1000] + 1.0)
+    assert(C[993] == A[993] * A[993] + 1.0)
+    assert(C[1001] == 7.0)
+    sq(C[..3], A[..3])
+    assert(C[2] == 5.0)
+}
+"""
+
+PERMUTE = r"""global A: [f32; 1003]
+global O: [f32; 1003]
+global Q: [f32; 1003]
+
+@data(a.len = 1000, out.len = 1000)
+fn keep_perm(out: slice<f32>, a: slice<f32>, lim: f32) -> u64 {
+    var k: u64
+    k = compact(x in a if x > lim, into = out, via = permute)
+    return k
+}
+
+@data(a.len = 1000, out.len = 1000)
+fn keep_scalar(out: slice<f32>, a: slice<f32>, lim: f32) -> u64 {
+    var k: u64
+    k = compact(x in a if x > lim, into = out)
+    return k
+}
+
+test "permute" {
+    var i: u64 = 0
+    while (i < 1003) {
+        A[i] = f32((i * 7919) % 13) - 6.0
+        i += 1
+    }
+    var bad: u64 = 0
+    var n: u64 = 0
+    while (n < 1003) {
+        var a: u64 = keep_perm(O[..1003], A[..n], 0.5)
+        var b: u64 = keep_scalar(Q[..1003], A[..n], 0.5)
+        if (a != b) { bad |= 1 }
+        var j: u64 = 0
+        while (j < b) {
+            if (O[j] != Q[j]) { bad |= 2 }
+            j += 1
+        }
+        n += 37
+    }
+    assert(bad == 0)
+}
+"""
+
+
+@needs_cc
+@pytest.mark.parametrize("src", [FIND_LAST, SCALAR_TAIL, PERMUTE], ids=["find-rev", "tail-scalar", "permute"])
+def test_leftovers_run(tmp_path: Path, src: str) -> None:
+    """find from the end; chunks with a scalar tail (nothing written past the end); compact by
+    the permutation table against the scalar compact, n = 0, 37, ... 999."""
+    path = tmp_path / "l.cl"
+    path.write_text(src)
+    outcomes, diags, _ = testing.run(path)
+    assert not [d for d in diags if d.level is Level.ERROR], diags
+    assert all(o.ok for o in outcomes), outcomes
+
+
+@needs_qemu
+def test_find_last_on_aarch64(tmp_path: Path) -> None:
+    path = tmp_path / "l.cl"
+    path.write_text(FIND_LAST)
+    outcomes, diags, _ = testing.run(path, target="aarch64")
+    assert not [d for d in diags if d.level is Level.ERROR], diags
+    assert [o.ok for o in outcomes] == [True], outcomes
+
+
+def test_permute_is_branchless_and_cheaper() -> None:
+    """8 elements a turn: vcmpps, vmovmskps, popcnt, vpermps, one store; 2.17 cycles per 8 on
+    Golden Cove against 1.51 per element for the scalar compact."""
+    program = compile_ok(PERMUTE.split("test ", maxsplit=1)[0])
+    f = program.function("keep_perm")
+    assert f is not None
+    loop = f.loops()[0]
+    main = [i.mnemonic for i in loop.instrs()]
+    assert {"vcmpps", "vmovmskps", "popcnt", "vpermps"} <= set(main), main
+    assert [m for m in main if m.startswith("j")] == [main[-1]], main
+    per_turn = analyze_loop(f, loop, GOLDEN_COVE).cycles_per_iter
+    g = program.function("keep_scalar")
+    assert g is not None
+    per_element = analyze_loop(g, g.loops()[0], GOLDEN_COVE).cycles_per_iter
+    assert per_turn / 8 < per_element / 4, (per_turn, per_element)
+    assert "table de permutations" in f.sites[0][2]
+
+
+def test_leftover_errors() -> None:
+    def fn(body: str) -> str:
+        head = (
+            "fn f(a: slice<f32>, c: slice<f32>, u: slice<u64>, w: slice<u64>) -> u64 {\n"
+            "    var k: u64\n    var acc: f32x8 = 0\n"
+        )
+        return f"{head}{body}\n    return k\n}}\n"
+
+    cases = [
+        ("    for v in chunks<8>(a), tail = scalar {\n        acc = acc + v\n    }", "le corps lit 'acc' (f32x8)"),
+        ("    k = compact(x in u if x > 3, into = w, via = permute)", "des f32 (vcmpps, vpermps), ici u64"),
+        ("    k = compact(x in a if x > 0.0, into = c, via = permute) x * 2.0", "les éléments eux-mêmes"),
+        ("    k = compact(x in a if x > x * 2.0, into = c, via = permute)", "un filtre x OP clé"),
+        ("    k = compact(x in a if x > 0.0, into = c, via = table)", "via = scalar (défaut) ou permute"),
     ]
     for body, message in cases:
         assert message in _error(fn(body)), body
