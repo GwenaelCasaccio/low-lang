@@ -323,3 +323,66 @@ def test_the_rewritten_callers_compile_and_pass_the_tests(tmp_path: Path) -> Non
     )
     (a,) = advise.evaluate(path, GC, kinds={"tableaux"})
     assert a.ok and a.rewrite.diagnostic is None, (a.checked, a.error)
+
+
+DIVISIONS = """
+fn f(a: ptr<u64>, n: u64) -> u64 {
+    var s: u64 = 0
+    var i: u64 = 0
+    while (i < n) {
+        var q: u64 = 0
+        q = a[i]
+        q = q / 7
+        var r: u64 = 0
+        r = q % 16
+        var t: i64 = 0
+        t = i64(r)
+        t = t / 3
+        s += q + r
+        i += 1
+    }
+    return s
+}
+"""
+
+
+def test_a_division_by_a_constant_is_explained() -> None:
+    found = _found(DIVISIONS, "divisions")
+    assert [r.level for r in found] == ["explication", "explication"]  # t / 3, signed: not said
+    q, r = found
+    assert "q = q / 7" in q.title and "multiplication par l'inverse" in q.title
+    assert "r = q % 16" in r.title and "un masque (and 15)" in r.title
+    assert q.text.strip() == DIVISIONS.strip()  # nothing changes
+
+
+def test_the_levels_of_the_rewrites() -> None:
+    (invariant,) = _found(LOOP, "invariants")
+    assert invariant.level == "sûre"
+    order = _found(STRUCTS, "struct_orders")
+    assert order and all(r.level == "hypothèse" for r in order)  # layout: the tests only
+    split = [r for r in _found(FLOAT_SUM, "unrolls") if r.rounding]
+    assert split and all(r.level == "hypothèse" for r in split)  # within a tolerance
+
+
+@needs_cc
+def test_apply_asks_before_a_hypothesis(tmp_path: Path) -> None:
+    path = tmp_path / "f.cl"
+    path.write_text(FLOAT_SUM)
+    found = advise.evaluate(path, GC, kinds={"déroulage"})
+    n = next(k for k, a in enumerate(found, start=1) if a.rewrite.rounding and a.ok)
+    res = runner.invoke(app, ["advise", str(path), "--only", "déroulage", "--apply", str(n)], input="n\n")
+    assert res.exit_code == 1 and "hypothèse" in res.output
+    assert path.read_text() == FLOAT_SUM  # refused: unchanged
+    res = runner.invoke(app, ["advise", str(path), "--only", "déroulage", "--apply", str(n), "--oui"])
+    assert res.exit_code == 0, res.output
+    assert path.read_text() != FLOAT_SUM
+
+
+def test_an_explanation_shows_its_level_and_cannot_be_applied(tmp_path: Path) -> None:
+    path = tmp_path / "d.cl"
+    path.write_text(DIVISIONS)
+    res = runner.invoke(app, ["advise", str(path), "--only", "division"])
+    assert res.exit_code == 0, res.output
+    assert "explication" in res.output and "---" not in res.output  # no diff
+    res = runner.invoke(app, ["advise", str(path), "--only", "division", "--apply", "1"])
+    assert res.exit_code == 1 and "rien à appliquer" in res.output

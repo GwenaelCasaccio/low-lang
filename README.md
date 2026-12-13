@@ -658,11 +658,12 @@ source, avec son gain simulé et ce qui l'a vérifiée. Rien ne change sans `--a
 
 ```
 $ cpu-lang advise examples/advise.cl
-  n°   réécriture                                              boucle            c/itér.   gain   vérifiée
-   1   sortir scale * bias + 1 de la boucle ligne 23           scaled_sum:23   2.00 → 1.00   +50%   ✔ 1 test(s), 3 fonction(s) sur leurs @data
-   2   @inline sur clamp, appelée dans la boucle ligne 55      clamped_sum:55 16.77 → 14.96  +11%   ✔ ...
-   3   lire p[i].value une fois (3 lectures, ligne 37)         weighted:35     2.31 → 2.31    +0%   ✔ ...
-   4   struct Sample : champs du plus grand au plus petit ...  weighted:35     2.31 → 2.33    -1%   ✔ 1 test(s)
+  n°   réécriture                                              boucle            c/itér.   gain   vérifiée                                     niveau
+   1   sortir scale * bias + 1 de la boucle ligne 23           scaled_sum:23   2.00 → 1.00   +50%   ✔ 1 test(s), 3 fonction(s) sur leurs @data   sûre
+   2   p : 2 champ(s) sur 3 lu(s) (value, weight), ...         weighted:35     2.31 → 2.00   +14%   ✔ 1 test(s)                                  hypothèse
+   3   @inline sur clamp, appelée dans la boucle ligne 55      clamped_sum:55 16.77 → 14.96  +11%   ✔ ...                                        sûre
+   ...
+   8   struct Sample : champs du plus grand au plus petit ...  weighted:35     2.31 → 2.33    -1%   ✔ 1 test(s)                                  hypothèse
 1. sortir scale * bias + 1 de la boucle ligne 23 (calculé une fois, avant)
 @@ -22,4 +22,5 @@
      var i: u64 = 0
@@ -746,6 +747,15 @@ $ cpu-lang advise examples/advise.cl
   des tampons ; le résultat et les tampons sont comparés octet par octet. Une réécriture qui
   change un résultat est marquée ✘ et `--apply` la refuse. Une structure réordonnée n'est
   vérifiée que par les tests : ses octets de `@data` ne veulent plus dire la même chose.
+- **Trois niveaux**, dans la dernière colonne :
+  - **sûre** : vérifiée par les tests et par les `@data`, octet par octet ;
+  - **hypothèse** : vérifiée par les tests seuls (une structure réordonnée, un tableau par
+    champ : la disposition de la mémoire change), ou à une tolérance près (une somme flottante
+    coupée en parties). `--apply` demande alors une confirmation, `--oui` la donne d'avance ;
+  - **explication** : pas de diff, une ligne qui dit ce que le compilateur fait déjà, pour
+    qu'on ne l'écrive pas à la main. Une division non signée par une constante, dans une
+    boucle : « déjà une multiplication par l'inverse (mul, shr), pas de div », ou un décalage,
+    un masque pour une puissance de deux. `--apply` n'a rien à appliquer.
 - **Une instruction n'est réécrite que seule sur sa ligne**, écrite comme l'arbre syntaxique
   l'imprime. Une ligne écrite autrement, ou suivie d'un commentaire, est laissée telle quelle.
 - **Mesuré** (P-core) : l'invariant de `scaled_sum` fait passer de 2,84 à 1,72 cycle par
@@ -3709,6 +3719,8 @@ src/cpu_lang/
   les appels) (#5)
 - [x] `advise`, infrastructure : def-use (`dataflow.py` : quelle écriture atteint quelle
   lecture, boucles, `break` / `continue`, `match` ; assembleur et sauts : conservateur) (#6)
+- [x] `advise` : trois niveaux, sûre / hypothèse (confirmée par `--apply`) / explication (ce
+  que le compilateur fait déjà : la division par une constante) (#10)
 - [x] `advise`, infrastructure : alias (`alias.py` : non / peut / certain, par `noalias`, types
   d'éléments distincts, `@data(b = a)`, globales et tableaux locaux distincts) (#7)
 - [x] Défauts en rafales : le coût ne dépend plus de la phase de la fenêtre mesurée ; prefetcher

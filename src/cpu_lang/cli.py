@@ -375,12 +375,17 @@ def advise(
     ] = None,
     only: Annotated[
         list[str] | None,
-        typer.Option("--only", help="invariant, chargement, struct, inline, tail, déroulage, tableaux (répétable)"),
+        typer.Option(
+            "--only", help="invariant, chargement, struct, inline, tail, déroulage, tableaux, division (répétable)"
+        ),
     ] = None,
+    yes: Annotated[bool, typer.Option("--oui", help="--apply d'une hypothèse sans demander de confirmation")] = False,
 ) -> None:
     """Propose des réécritures du source, chacune avec son gain simulé, vérifiée sur la machine
     (les tests du fichier, et chaque fonction avec @data comparée avant/après). Rien ne change
-    sans --apply N."""
+    sans --apply N. Niveaux : sûre (tests et @data octet par octet), hypothèse (tests seuls, ou
+    à une tolérance près : --apply demande confirmation), explication (ce que le compilateur
+    fait déjà, rien à appliquer)."""
     _, ua = _load(file, uarch, None, False)
     with console.status(f"{file.name} : réécritures, simulations, vérifications..."):
         try:
@@ -393,6 +398,9 @@ def advise(
             err.print(f"[bold red]erreur:[/] {len(found)} réécriture(s) proposée(s), pas de n° {apply}")
             raise typer.Exit(2)
         chosen = found[apply - 1]
+        if chosen.rewrite.explanation:
+            err.print(f"[bold red]erreur:[/] la proposition {apply} est une explication, rien à appliquer")
+            raise typer.Exit(1)
         if chosen.rewrite.diagnostic is not None:
             err.print(f"[bold red]erreur:[/] la proposition {apply} est un diagnostic, {chosen.rewrite.diagnostic}")
             raise typer.Exit(1)
@@ -401,6 +409,15 @@ def advise(
                 f"[bold red]erreur:[/] la réécriture {apply} ne compile pas ou change un résultat : non appliquée"
             )
             raise typer.Exit(1)
+        if chosen.rewrite.level == advise_mod.HYPOTHESIS and not yes:
+            why = (
+                "la disposition de la mémoire change : vérifiée par les tests seulement"
+                if chosen.rewrite.layout
+                else "le résultat flottant n'est égal qu'à une tolérance près"
+            )
+            if not typer.confirm(f"la réécriture {apply} est une hypothèse ({why}). L'appliquer ?", default=False):
+                err.print("non appliquée")
+                raise typer.Exit(1)
         file.write_text(chosen.rewrite.text)
         console.print(f"[green]✔[/] {file} : {chosen.rewrite.title}")
         return

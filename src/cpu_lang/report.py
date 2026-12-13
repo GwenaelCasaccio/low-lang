@@ -977,9 +977,17 @@ def print_advice(console: Console, found: list[Advice], source: Path, ua: Uarch)
     t.add_column("c/itér.", justify="right", no_wrap=True)
     t.add_column("gain", justify="right")
     t.add_column("vérifiée")
+    t.add_column("niveau", no_wrap=True)
+    levels = {"sûre": "green", "hypothèse": "yellow", "explication": "dim"}
     for k, a in enumerate(found, start=1):
+        level = Text(a.rewrite.level, style=levels[a.rewrite.level])
+        if a.rewrite.explanation:
+            t.add_row(str(k), Text(a.rewrite.title, style="dim"), "", "", "", "", level)
+            continue
         if a.error is not None:
-            t.add_row(str(k), Text(a.rewrite.title), "", "", "", Text(f"ne compile pas : {a.error}", style="red"))
+            t.add_row(
+                str(k), Text(a.rewrite.title), "", "", "", Text(f"ne compile pas : {a.error}", style="red"), level
+            )
             continue
         where = f"{a.before.function}:{a.before.line}" if a.before else ""
         cost = f"{a.before.cycles:.2f} → {a.after:.2f}" if a.before and a.after is not None else ""
@@ -988,12 +996,17 @@ def print_advice(console: Console, found: list[Advice], source: Path, ua: Uarch)
             where, cost = f"{a.created.function}:{a.created.line}", f"→ {a.created.cycles:.2f}"
             gain = Text("boucle", style="green")
         style = "red" if a.ok is False else ("green" if a.ok else "yellow")
-        t.add_row(str(k), Text(a.rewrite.title), where, cost, gain, Text(a.checked, style=style))
+        t.add_row(str(k), Text(a.rewrite.title), where, cost, gain, Text(a.checked, style=style), level)
     console.print(t)
     from cpu_lang.advise import diff  # noqa: PLC0415
 
     for k, a in enumerate(found, start=1):
-        if a.error is not None or a.ok is False or (a.gain <= 0.005 and a.rewrite.kind != "tail"):
+        if (
+            a.rewrite.explanation
+            or a.error is not None
+            or a.ok is False
+            or (a.gain <= 0.005 and a.rewrite.kind != "tail")
+        ):
             continue  # a tail call: worth it without a simulated gain (no stack growing, no call)
         console.print(Text(f"{k}. {a.rewrite.title}", style="bold"))
         for line in diff(source, a)[2:]:
@@ -1009,4 +1022,9 @@ def print_advice(console: Console, found: list[Advice], source: Path, ua: Uarch)
             console.print(Text(line, style=style))
         if a.rewrite.diagnostic is not None:
             console.print(Text(f"  → diagnostic, {a.rewrite.diagnostic}", style="yellow"))
-    console.print(Text("cpu-lang advise FICHIER --apply N : applique la réécriture N", style="dim"))
+    console.print(
+        Text(
+            "cpu-lang advise FICHIER --apply N : applique la réécriture N (une hypothèse : confirmée, ou --oui)",
+            style="dim",
+        )
+    )

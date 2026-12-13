@@ -1,7 +1,7 @@
 """`cpu-lang advise`: rewrites of the source, proposed with their simulated gain, checked.
 
 Like the passes of an optimizing compiler, but nothing changes without the user: each rewrite is
-a diff of the source, applied with `--apply N`. Five, for now:
+a diff of the source, applied with `--apply N`. Among them:
   - a loop invariant (`k * m + 3` in the loop, k and m never assigned there) computed once
     before the loop;
   - a repeated load (`a[i]` read twice, no store in between) read once into a variable;
@@ -45,6 +45,9 @@ SCALARS = {"u8", "u16", "u32", "u64", "i8", "i16", "i32", "i64", "f32", "f64"}
 PURE_OPS = {"+", "-", "*", "&", "|", "^", "<<", ">>", "min", "max"}  # no / or %: a division can trap
 
 
+SAFE, HYPOTHESIS, EXPLANATION = "sûre", "hypothèse", "explication"
+
+
 class AdviseError(Exception):
     pass
 
@@ -62,6 +65,16 @@ class Rewrite:
     unrolled: tuple[str, int, int] | None = None  # (function, line, factor): its cycles per element
     diagnostic: str | None = None  # not to apply: what would have to be rewritten by hand, and why
     rounding: bool = False  # a float sum cut in parts: the float result compared within a tolerance
+    explanation: bool = False  # no diff: what the compiler already does, in one line (title)
+
+    @property
+    def level(self) -> str:
+        """sûre: checked by the tests and @data byte for byte; hypothèse: by the tests only (the
+        layout of memory changes) or within a tolerance (floats reassociated); explication:
+        nothing to apply."""
+        if self.explanation:
+            return EXPLANATION
+        return HYPOTHESIS if self.layout or self.rounding else SAFE
 
     def new_line(self, line: int) -> int:
         return line + sum(1 for at in self.inserted if at <= line) - sum(1 for at in self.removed if at <= line)
@@ -924,6 +937,36 @@ def _differ(old: Compiled, new: Compiled, name: str, rounding: bool = False) -> 
     return f"≈ {gap[0]}" if gap else None
 
 
+def divisions(module: s.Module, lines: list[str]) -> Iterator[Rewrite]:
+    """An unsigned division by a constant in a loop: nothing to rewrite, the compiler already
+    multiplies by the inverse (Granlund-Montgomery: mul, shr) or shifts (a power of two). Said
+    in one line, so that nobody writes the multiplication by hand."""
+    text = "\n".join(lines) + "\n"
+    for f in _own_functions(module):
+        kinds = _kinds(f)
+        seen: set[int] = set()
+        for loop in _loops(f.body):
+            for st in _nodes(loop.body):
+                if not isinstance(st, s.Assign) or st.line in seen or not isinstance(st.target, s.Name):
+                    continue
+                match st.value:
+                    case s.BinOp(op=("/" | "%") as op, rhs=s.Imm(value=d)) if d > 1:
+                        pass
+                    case _:
+                        continue
+                if not kinds.get(st.target.ident, "").startswith("u"):
+                    continue  # signed: idiv (no magic number for those, yet)
+                seen.add(st.line)
+                if d & (d - 1) == 0:
+                    how = f"un décalage (shr {d.bit_length() - 1})" if op == "/" else f"un masque (and {d - 1})"
+                else:
+                    how = "une multiplication par l'inverse (mul, shr)" + (
+                        ", puis une soustraction" if op == "%" else ""
+                    )
+                title = f"`{st}` ({f.name}:{st.line}) : déjà {how}, pas de div"
+                yield Rewrite("division", title, f.name, text, explanation=True)
+
+
 def evaluate(path: Path, ua: Uarch, *, kinds: set[str] | None = None) -> list[Advice]:
     """Every rewrite found in the file, compiled, simulated and checked; best gain first."""
     text = path.read_text()
@@ -938,6 +981,7 @@ def evaluate(path: Path, ua: Uarch, *, kinds: set[str] | None = None) -> list[Ad
         *tails(module, lines),
         *unrolls(module, lines),
         *arrays(module, lines),
+        *divisions(module, lines),
     ]
     found = [r for r in found if kinds is None or r.kind in kinds]
     tests = _outcomes(path, text) if module.tests else None
@@ -945,6 +989,8 @@ def evaluate(path: Path, ua: Uarch, *, kinds: set[str] | None = None) -> list[Ad
     for rw in found:
         advice = Advice(rw)
         out.append(advice)
+        if rw.explanation:
+            continue  # nothing compiled, nothing checked
         try:
             new = _compile(rw.text, path, ua, None if rw.function is None else {rw.function})
         except (AdviseError, parser.ParseError) as e:
@@ -957,7 +1003,7 @@ def evaluate(path: Path, ua: Uarch, *, kinds: set[str] | None = None) -> list[Ad
             advice.checked = "diagnostic, non vérifié"
             continue
         _check(advice, path, original, new, tests)
-    out.sort(key=lambda a: (a.error is not None, a.ok is False, -a.gain))
+    out.sort(key=lambda a: (a.rewrite.explanation, a.error is not None, a.ok is False, -a.gain))
     return out
 
 
