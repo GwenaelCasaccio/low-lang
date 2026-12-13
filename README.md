@@ -3765,10 +3765,12 @@ src/cpu_lang/
 - [x] `advise` : le code mort, écritures mortes (point fixe) et lignes après return / break /
   continue (#13)
 - [x] `advise` : sortir un appel pur de la boucle (#27)
-- [ ] simulateur : une fausse chaîne portée à travers un appel. `s += a[i] * scale_of(k, m)`
-  puis `s += first_v0` (`first_v0` dans rbx, calculé avant la boucle) : simulé 6,00, chaîne
-  `imul rsi` → `imul rax, m` (dans `scale_of`) → `add rax, 3`, alors que `mov rsi, rcx` la
-  coupe à chaque tour ; la même boucle avec `first(a)` appelée dedans : 3,50
+- [x] simulateur : une fausse chaîne portée à travers un appel. L'interpréteur s'arrêtait à
+  un appel fait avant la boucle (`var f: u64 = first(a)`), et la boucle était alors prise
+  dans l'ordre de son code : le corps de l'appelée après le tour entier, une chaîne `imul` →
+  `scale_of` → `imul` qui n'existe pas (6,00 simulé au lieu de 2,32). L'interpréteur suit
+  maintenant les appels d'avant la boucle (`bench` mesure aussi ces fonctions), et sans
+  exécution, une boucle en ligne droite passe dans chaque appelée là où elle est appelée
 - [ ] modèle Gracemont : une boucle qui lit, calcule et écrit (`copy3`) mesurée vers 2,0
   cycles par tour, simulée 1,20
 - [x] `advise` : trois niveaux, sûre / hypothèse (confirmée par `--apply`) / explication (ce

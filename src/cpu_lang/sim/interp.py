@@ -878,8 +878,9 @@ def _start(fn: IrFunction, loop: IrLoop, data: dict[str, int], program: Program 
     instrs, labels = fn.code()
     entry = labels[loop.label]
     pc = 0
+    frames: list[tuple[list[IrInstr], dict[str, int], int]] = []  # calls followed: where each returns
     for _ in range(MAX_PROLOGUE):
-        if pc == entry:
+        if pc == entry and not frames:
             return machine
         if pc >= len(instrs):
             raise InterpError("la fonction se termine sans entrer dans la boucle simulée (avec ces données)")
@@ -899,9 +900,22 @@ def _start(fn: IrFunction, loop: IrLoop, data: dict[str, int], program: Program 
             pc = labels[label.label] if taken else pc + 1
             continue
         if m == "ret":
+            if frames:  # back from a call made before the loop
+                machine.ret()
+                instrs, labels, pc = frames.pop()
+                continue
             raise NotEnteredError("avec ces données (@data), la fonction se termine sans entrer dans cette boucle")
         if m in isa.CALLS:
-            raise InterpError(f"avant la boucle: « {instr.source} » (appel) n'est pas suivi")
+            callee = program.function(_label(instr)) if program is not None and not is_indirect_call(instr) else None
+            if callee is None or (program is not None and callee.name in program.externs):
+                raise InterpError(f"avant la boucle: « {instr.source} » (appel) n'est pas suivi")
+            if len(frames) >= MAX_CALL_DEPTH:
+                raise InterpError(f"avant la boucle: récursion de plus de {MAX_CALL_DEPTH} appels")
+            machine.call()
+            frames.append((instrs, labels, pc + 1))
+            instrs, labels = callee.code()
+            pc = labels[callee.name]
+            continue
         machine.execute(instr)
         pc += 1
     raise InterpError(f"plus de {MAX_PROLOGUE} instructions avant d'entrer dans la boucle simulée")

@@ -336,3 +336,75 @@ def test_nested_calls_per_core(depth: int, golden_cove: float, gracemont: float)
     if depth >= 2:
         assert r.bottleneck.kind == "dépendances"
         assert any("stack engine" in n for li in r.body for n in li.notes)
+
+
+CALL_BEFORE = """
+extern fn abs(x: i32) -> i32
+
+fn scale_of(k: u64, m: u64) -> u64 {
+    return k * m + 3
+}
+
+fn first(a: ptr<u64>) -> u64 {
+    return a[0] * 2
+}
+
+@data(n = 1024, k = 2, m = 3, a = uniform(0, 255))
+fn before(a: ptr<u64>, n: u64, k: u64, m: u64) -> u64 {
+    var s: u64 = 0
+    var i: u64 = 0
+    var f: u64 = first(a)
+    while (i < n) {
+        s += a[i] * scale_of(k, m)
+        s += f
+        i += 1
+    }
+    return s
+}
+
+@data(n = 1024, k = 2, m = 3, a = uniform(0, 255))
+fn libc_before(a: ptr<u64>, n: u64, k: u64, m: u64) -> u64 {
+    var s: u64 = 0
+    var i: u64 = 0
+    var z: i32 = abs(-3)
+    var f: u64 = u64(z)
+    while (i < n) {
+        s += a[i] * scale_of(k, m)
+        s += f
+        i += 1
+    }
+    return s
+}
+"""
+
+
+def test_a_call_before_the_loop_is_followed() -> None:
+    # the interpreter stopped at `call first`, before the loop; the loop was then taken in the
+    # order of its code: scale_of's body after the whole iteration, a chain imul -> scale_of ->
+    # imul that is not there (6 cycles instead of 2.33)
+    program = compile_ok(CALL_BEFORE)
+    fn = program.function("before")
+    assert fn is not None
+    r = analyze_loop(fn, fn.loops()[0], GOLDEN_COVE, program=program)
+    assert r.cycles_per_iter < 2.5, r.cycles_per_iter
+    chain = " ".join(r.body[i].text for i in r.chain)
+    assert "imul rax" not in chain, chain
+
+
+def test_without_execution_a_callee_runs_where_it_is_called() -> None:
+    # abs (the libc) before the loop is not followed: no execution; the straight-line path
+    # still goes into scale_of at its call and comes back after
+    from cpu_lang.sim.analysis import _straight_path
+    from cpu_lang.sim.code import loop_code
+
+    program = compile_ok(CALL_BEFORE)
+    fn = program.function("libc_before")
+    assert fn is not None
+    code = loop_code(fn, fn.loops()[0], program)
+    path = _straight_path(code)
+    assert path is not None
+    mnemonics = [code.instrs[i].mnemonic for i in path]
+    call, ret = mnemonics.index("call"), mnemonics.index("ret")
+    assert all(code.owner[i] == "scale_of" for i in path[call + 1 : ret + 1])  # its body, at the call
+    assert path[ret + 1] == path[call] + 1  # then back after the call
+    assert code.is_back_edge(code.instrs[path[-1]])

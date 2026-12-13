@@ -11,7 +11,7 @@ from cpu_lang import isa
 from cpu_lang.ir import BOTTLENECKS, CODE_METRICS, IrFunction, IrInstr, IrLoop, LabelOp, MemOp, Program, RegOp
 from cpu_lang.registers import FLAGS, RegClass, any_reg_info
 from cpu_lang.sim import frontend, icache, memory, predictor
-from cpu_lang.sim.code import Code, CodeError, loop_code
+from cpu_lang.sim.code import Code, CodeError, loop_code, target
 from cpu_lang.sim.dispatch import dispatch_paths
 from cpu_lang.sim.frontend import Source, Way
 from cpu_lang.sim.interp import Execution, InterpError, execute
@@ -771,6 +771,15 @@ def analyze_loop(
             jumps = converted[it][1]
             mispredicted.update((k, jumps[n]) for n in by_it.get(it, []) if n < len(jumps))
         stats = _branch_stats(code, run, misses)
+    elif paths is None and code.loop_size < len(instrs) and (static := _straight_path(code)) is not None:
+        # not executed (no @data, or the interpreter could not follow): a straight-line loop
+        # and callees still run in call order, each callee where it is called; in the order
+        # of the code, a callee would come after the whole iteration (a chain that is not there)
+        path: list[int] = []
+        for i in static:
+            if not path or path[-1] != position[i] or len(body[position[i]].instrs) == 1:
+                path.append(position[i])
+        paths = [tuple(path)] * iterations  # one per simulated iteration (simulate indexes them)
     weights = _weights(body, paths)
 
     layout: Layout | None = None
@@ -1181,6 +1190,38 @@ def _frontend_label(  # noqa: PLR0917
             f"décodeurs, ~{ua.dsb_switch_penalty} cycles par bascule"
         )
     return f"{taken:.2g} saut(s) pris/itér., {ua.taken_per_cycle} par cycle au plus (uop cache)"
+
+
+def _straight_path(code: Code) -> list[int] | None:
+    """The instructions an iteration runs, in order, when the loop and its callees have no
+    branch but the back-edge: each direct call followed into its callee, up to its ret. None
+    otherwise (a branch, an indirect call, a recursion: the interpreter decides)."""
+    out: list[int] = []
+    returns: list[int] = []
+    pc = 0
+    while len(out) <= 100_000:
+        if pc >= len(code.instrs) or (not returns and pc >= code.loop_size):
+            return out
+        instr = code.instrs[pc]
+        out.append(pc)
+        m = instr.mnemonic
+        if code.is_back_edge(instr):
+            return out if not returns else None
+        if m in isa.CALLS:
+            label = target(instr)
+            if label is None or label not in code.labels or len(returns) > 64:
+                return None
+            returns.append(pc + 1)
+            pc = code.labels[label]
+        elif m == "ret":
+            if not returns:
+                return None
+            pc = returns.pop()
+        elif m in isa.BRANCHES or m in isa.JUMPS or instr.table is not None:
+            return None
+        else:
+            pc += 1
+    return None
 
 
 def _weights(body: list[LoweredInstr], paths: list[tuple[int, ...]] | None) -> list[float]:
