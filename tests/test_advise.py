@@ -113,11 +113,12 @@ def test_the_example_four_rewrites_checked() -> None:
     found = advise.evaluate(EXAMPLE, GC)
     kinds = [a.rewrite.kind for a in found]
     assert sorted(set(kinds)) == [
-        "chargement", "constante", "déroulage", "dévirtualisation", "froid", "idiome", "inline", "invariant",
+        "chargement", "constante", "déroulage", "dévirtualisation", "froid", "fusion", "idiome", "inline",
+        "invariant",
         "lecture invariante", "noalias", "réduction de force", "sans branchement", "spécialisation", "sroa",
         "struct", "table", "tableaux", "vectorisation",
     ]  # fmt: skip
-    assert kinds.count("déroulage") == 14  # scaled_sum, weighted, tens, stamps, spread, moments, axpy: ×2, ×4
+    assert kinds.count("déroulage") == 18  # scaled_sum, weighted, tens, stamps, spread, moments, axpy, two_passes
     assert found[0].rewrite.kind == "idiome" and found[0].gain > 0.9  # above: count, 14.8 -> 0.12 per element
     assert found[1].rewrite.kind == "table" and found[1].gain > 0.8  # costs: 26.4 -> 2.0
     assert found[2].rewrite.kind == "sans branchement" and found[2].gain > 0.8  # clipped: 13.2 -> 1.49
@@ -1418,3 +1419,63 @@ def test_an_element_wise_while_becomes_a_vector_for(tmp_path: Path) -> None:
     assert rw.assumption is not None and "out et a ne se chevauchent pas décalés" in rw.assumption
     assert "fn axpy(a: ptr<f32>, b: ptr<f32>, out: ptr<f32>, n: u64) {\n    for i in 0..n {\n" in rw.text
     assert a.ok and a.gain > 0.7, (a.checked, a.gain)  # 1.01 -> 0.13 per element
+
+
+FUSION = """
+@data(n = 4096, a = uniform(0, 1000))
+fn two_passes(a: ptr<u64>, b: ptr<u64>, c: ptr<u64>, n: u64) {
+    var i: u64 = 0
+    while (i < n) {
+        b[i] = a[i] * 3
+        i += 1
+    }
+    var j: u64 = 0
+    while (j < n) {
+        c[j] = a[j] + b[j]
+        j += 1
+    }
+}
+
+@data(n = 4096, a = uniform(0, 1000))
+fn normalize(a: ptr<u64>, b: ptr<u64>, n: u64) {
+    var s: u64 = 0
+    var i: u64 = 0
+    while (i < n) {
+        s += a[i]
+        i += 1
+    }
+    var j: u64 = 0
+    while (j < n) {
+        b[j] = a[j] * 100 + s
+        j += 1
+    }
+}
+
+@data(n = 4096, a = uniform(0, 1000))
+fn neighbours(a: ptr<u64>, b: ptr<u64>, c: ptr<u64>, n: u64) {
+    var i: u64 = 0
+    while (i < n) {
+        b[i] = a[i] * 3
+        i += 1
+    }
+    var j: u64 = 0
+    while (j < n) {
+        c[j] = b[j + 1]
+        j += 1
+    }
+}
+"""
+
+
+@needs_cc
+def test_two_loops_over_the_same_range_are_fused(tmp_path: Path) -> None:
+    path = tmp_path / "f.cl"
+    path.write_text(FUSION)
+    (a,) = advise.evaluate(path, GC, kinds={"fusion"})
+    # normalize: s is the whole first loop's; neighbours: b[j + 1], written a turn later
+    rw = a.rewrite
+    assert rw.function == "two_passes" and rw.fused == (5, 10)
+    assert "        b[i] = a[i] * 3\n        c[i] = a[i] + b[i]\n        i += 1\n    }\n}\n" in rw.text
+    assert "var j" not in rw.text.split("fn normalize")[0]
+    assert rw.assumption is not None and "ne se chevauchent pas décalés" in rw.assumption
+    assert a.ok and a.gain > 0.2, (a.checked, a.gain)  # the two loops 1.98 -> one 1.32

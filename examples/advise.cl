@@ -264,6 +264,21 @@ fn axpy(a: ptr<f32>, b: ptr<f32>, out: ptr<f32>, n: u64) {
     }
 }
 
+// deux parcours de 0..n : a[i] lu deux fois, deux boucles à faire tourner
+@data(n = 4096, a = uniform(0, 1000))
+fn two_passes(a: ptr<u64>, b: ptr<u64>, c: ptr<u64>, n: u64) {
+    var i: u64 = 0
+    while (i < n) {
+        b[i] = a[i] * 3
+        i += 1
+    }
+    var j: u64 = 0
+    while (j < n) {
+        c[j] = a[j] + b[j]
+        j += 1
+    }
+}
+
 test "les trois sommes" {
     var a: [u64; 4]
     a[0] = 1
@@ -310,4 +325,8 @@ test "les trois sommes" {
     var gs: [f32; 3]
     axpy(fs, fs, gs, 3)
     assert(gs[1] == 2100.0)
+    var ub: [u64; 2]
+    var uc: [u64; 2]
+    two_passes(a, ub, uc, 2)
+    assert(uc[1] == 2400)
 }

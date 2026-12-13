@@ -659,7 +659,7 @@ source, avec son gain simulé et ce qui l'a vérifiée. Rien ne change sans `--a
 ```
 $ cpu-lang advise examples/advise.cl
   n°   réécriture                                              boucle            c/itér.   gain   vérifiée                                     niveau
-   1   la boucle ligne 248 est un count : count(x in ...  above:248      14.78 → 0.12   +99%   ✔ 1 test(s), 16 fonction(s) sur leurs @data  sûre
+   1   la boucle ligne 248 est un count : count(x in ...  above:248      14.78 → 0.12   +99%   ✔ 1 test(s), 17 fonction(s) sur leurs @data  sûre
    2   match ligne 152 : une table de 6 constantes, ...        costs:149      26.40 → 2.00   +92%   ✔ ...                                        sûre
    3   x = min(x, lim) sans branchement (ligne 113) : ...      clipped:111    13.20 → 1.49   +89%   ✔ ...                                        sûre
    4   la boucle ligne 261 en for i in 0..n : vector...  axpy:261        1.01 → 0.13   +87%   ✔ ...                                        hypothèse
@@ -668,13 +668,14 @@ $ cpu-lang advise examples/advise.cl
    7   h(...) appelle toujours twice : un appel direct  doubled:236     3.00 → 1.50   +50%   ✔ ...                                        sûre
    8   sortir scale * bias + 1 de la boucle ligne 23           scaled_sum:23   2.00 → 1.00   +50%   ✔ ...                                        sûre
    9   acc : 2 variable(s) au lieu d'un tableau en pile ... moments:177     1.83 → 1.17   +36%   ✔ ...                                        sûre
-  10   i * a, i * b : une addition par tour au lieu d'une ...  stamps:100      2.00 → 1.51   +25%   ✔ ...                                        sûre
-  11   p : 2 champ(s) sur 3 lu(s) (value, weight), ...         weighted:35     2.31 → 2.00   +14%   ✔ 1 test(s)                                  hypothèse
-  12   out noalias, puis : lire k[0], k[1], k[2] une fois ...  rescale:126     1.32 → 1.16   +12%   ✔ ...                                        hypothèse
-  13   @inline sur clamp, appelée dans la boucle ligne 55      clamped_sum:55 16.77 → 14.96  +11%   ✔ ...                                        sûre
-  14   lire p[0].scale, p[0].bias, p[0].shift une fois, ...    affine_sum:74   1.33 → 1.20   +10%   ✔ ...                                        sûre
+  10   fusionner les boucles lignes 271 et 276 : un...  two_passes:271  1.98 → 1.32   +33%   ✔ ...                                        hypothèse
+  11   i * a, i * b : une addition par tour au lieu d'une ...  stamps:100      2.00 → 1.51   +25%   ✔ ...                                        sûre
+  12   p : 2 champ(s) sur 3 lu(s) (value, weight), ...         weighted:35     2.31 → 2.00   +14%   ✔ 1 test(s)                                  hypothèse
+  13   out noalias, puis : lire k[0], k[1], k[2] une fois ...  rescale:126     1.32 → 1.16   +12%   ✔ ...                                        hypothèse
+  14   @inline sur clamp, appelée dans la boucle ligne 55      clamped_sum:55 16.77 → 14.96  +11%   ✔ ...                                        sûre
+  15   lire p[0].scale, p[0].bias, p[0].shift une fois, ...    affine_sum:74   1.33 → 1.20   +10%   ✔ ...                                        sûre
    ...
-  34   struct Sample : champs du plus grand au plus petit ...  weighted:35     2.31 → 2.33    -1%   ✔ 1 test(s)                                  hypothèse
+  37   struct Sample : champs du plus grand au plus petit ...  weighted:35     2.31 → 2.33    -1%   ✔ 1 test(s)                                  hypothèse
 8. sortir scale * bias + 1 de la boucle ligne 23 (calculé une fois, avant)
 @@ -22,4 +22,5 @@
      var i: u64 = 0
@@ -767,6 +768,24 @@ $ cpu-lang advise examples/advise.cl
     boucle d'origine. Sur l'E-core, rien ne change : les deux boucles chevauchent deux
     fenêtres de 32 octets, et Gracemont en charge une par cycle (voir le modèle Gracemont ;
     le modèle annonçait d'abord 2,00 → 1,20, avant que cette règle y soit).
+  - **une fusion** : deux boucles à la suite sur le même `0..n`, chaque élément touché à
+    `[i]` seulement, la seconde ne lisant aucune variable que la première calcule (une
+    somme de toute la première boucle l'interdit) : une seule boucle. Chaque élément est lu
+    une fois au lieu de deux, et le surcoût d'une boucle disparaît : c'est la fusion
+    d'itérateurs de Rust, écrite à la main. La légalité vient du test de dépendance : tout
+    se passe à `[i]`, rien ne passe d'une boucle à l'autre sinon les éléments du même tour.
+    Si deux tableaux peuvent se recouvrir avec un décalage, c'est une hypothèse. Le gain
+    compare les deux boucles d'avant à la boucle d'après. `two_passes`
+    (`examples/advise.cl`), par élément, les deux boucles comptées, mesuré avec
+    `--method tsc` :
+
+    | | simulé | mesuré |
+    |---|---|---|
+    | Golden Cove | 1,98 → 1,32 | 3,96 → 3,11 |
+    | Gracemont | 4,00 → 1,97 | 4,60 → 2,61 |
+
+    La fission (couper une boucle pour libérer des registres) est le ticket
+    #172 ;
   - **une vectorisation** : un `while` sur des tableaux flottants dont le corps n'écrit que
     des éléments `[i]`, calculés à partir d'éléments `[i]` (`out[i] = a[i] * 2.0 + b[i]`),
     devient `for i in 0..n`. Le langage le génère vectorisé, 8 `f32` ou 4 `f64` par tour.
@@ -4023,6 +4042,8 @@ src/cpu_lang/
 - [x] `advise` : dévirtualisation d'une variable locale de type `fn` (#28)
 - [x] `advise` : un comptage, une somme, un max écrits à la main deviennent la réduction
   du langage (#17)
+- [x] `advise` : fusion de deux boucles sur le même intervalle (#20) ; la fission reste à
+  faire (#172)
 - [x] `advise` : un `while` élément par élément devient un `for` vectorisé (#16) ; la
   recherche reste à faire (#171)
 - [ ] prédicteur simulé : il n'apprend pas des données rejouées d'un appel à l'autre ; le

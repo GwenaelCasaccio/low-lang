@@ -69,6 +69,7 @@ class Rewrite:
     explanation: bool = False  # no diff: what the compiler already does, in one line (title)
     moved: dict[int, int] = field(default_factory=dict)  # a loop now on another line: old -> new
     assumption: str | None = None  # legal under this hypothesis only (noalias, ...): confirmed by --apply
+    fused: tuple[int, int] | None = None  # two loops made one: (kept loop's line, merged loop's line)
 
     @property
     def level(self) -> str:
@@ -814,6 +815,111 @@ def _lanewise(e: object, i: str, elem: str, kinds: dict[str, str], written: set[
             a, b = _lanewise(lhs, i, elem, kinds, written), _lanewise(rhs, i, elem, kinds, written)
             return None if a is None or b is None else a | b
     return None
+
+
+def _counter_loop(block: tuple[s.Stmt, ...], k: int) -> tuple[str, s.Expr, s.Assign] | None:
+    """block[k] a `while (i < n) { ... i += 1 }` whose i starts at 0 just before it (a `var i:
+    u64 = 0` or `i = 0`): (i, n, its step)."""
+    loop = block[k]
+    if not isinstance(loop, s.While) or k == 0 or len(loop.body) < 2:
+        return None
+    first, step = block[k - 1], loop.body[-1]
+    if isinstance(first, s.VarDecl) and first.init == s.Imm(0) and first.kind == "u64":
+        i = first.name
+    elif (
+        isinstance(first, s.Assign) and first.op == "" and isinstance(first.target, s.Name) and first.value == s.Imm(0)
+    ):
+        i = first.target.ident
+    else:
+        return None
+    if step != s.Assign(s.Name(i), "+", s.Imm(1), step.line):
+        return None
+    cond = loop.cond
+    if not (isinstance(cond, s.Cond) and cond.lhs == s.Name(i) and cond.op == "<"):
+        return None
+    return i, cond.rhs, step
+
+
+def _same_index(body: tuple[s.Stmt, ...], i: str) -> bool:
+    """Every element the statements touch is at [i] (lane by lane), no if, call or inner loop."""
+    for st in body:
+        if not isinstance(st, (s.Assign, s.VarDecl)):
+            return False
+        for n in _nodes(st):
+            if isinstance(n, (s.FnCall, s.Mem, s.Masked)):
+                return False
+            if isinstance(n, s.Index) and n.index != s.Name(i):
+                return False
+    return True
+
+
+def fusions(module: s.Module, lines: list[str]) -> Iterator[Rewrite]:
+    """Two loops in a row over the same 0..n, each element touched at [i] only, the second
+    reading no scalar the first one computes (a sum over the whole first loop): one loop.
+    Each element is read once instead of twice, one loop's overhead goes. Rust's iterator
+    fusion, written out. Legal by the dependence test: everything at [i], nothing carried
+    from one loop to the other but elements of the same turn."""
+    for f in _own_functions(module):
+        for block in _blocks(f.body):
+            for k in range(len(block) - 2):
+                one = _counter_loop(block, k + 1) if k + 1 < len(block) else None
+                two = _counter_loop(block, k + 3) if k + 3 < len(block) else None
+                if one is None or two is None:
+                    continue
+                (i, n, step1), (j, m, _) = one, two
+                l1, l2 = block[k + 1], block[k + 3]
+                assert isinstance(l1, s.While) and isinstance(l2, s.While)
+                if n != m or not isinstance(n, s.Name):
+                    continue
+                body1, body2 = l1.body[:-1], l2.body[:-1]
+                if not (_same_index(body1, i) and _same_index(body2, j)):
+                    continue
+                w1, w2 = effects.written(l1) or set(), effects.written(l2) or set()
+                if n.ident in w1 | w2:
+                    continue
+                read2 = {x.ident for st in body2 for x in _nodes(st) if isinstance(x, s.Name)}
+                read1 = {x.ident for st in body1 for x in _nodes(st) if isinstance(x, s.Name)}
+                decl1 = {st.name for st in body1 if isinstance(st, s.VarDecl)}
+                decl2 = {st.name for st in body2 if isinstance(st, s.VarDecl)}
+                if (w1 - {i} - decl1) & read2 or (w2 - {j} - decl2) & (read1 | w1) or decl1 & decl2:
+                    continue  # a scalar from the first loop, or written by both
+                if any(s.Name(j) in _nodes(st) for st in block[k + 4 :]) and j != i:
+                    continue
+                between = block[k + 2]
+                if not all(_alone(lines, st) for st in (*body2, step1, between, block[k + 3 - 1])):
+                    continue
+                end2 = _braced(lines, l2.line)
+                if end2 is None or _code(lines[l2.line - 1]) != f"while ({l2.cond}) {{":
+                    continue
+                arrays1 = {x.base for st in body1 for x in _nodes(st) if isinstance(x, s.Index)}
+                arrays2 = {x.base for st in body2 for x in _nodes(st) if isinstance(x, s.Index)}
+                stored1 = {
+                    st.target.base for st in body1 if isinstance(st, s.Assign) and isinstance(st.target, s.Index)
+                }
+                stored2 = {
+                    st.target.base for st in body2 if isinstance(st, s.Assign) and isinstance(st.target, s.Index)
+                }
+                pairs = [
+                    (a, b) for x, others in ((stored1, arrays2), (stored2, arrays1)) for a in x for b in others - {a}
+                ]
+                hypotheses = [
+                    f"{min(a, b)} et {max(a, b)} ne se chevauchent pas décalés"
+                    for a, b in sorted(pairs)
+                    if alias.may_alias(f, module, a, b).may
+                ]
+                pad = _indent(lines[step1.line - 1])
+                moved = [pad + str(_replace(st, s.Name(j), s.Name(i))) for st in body2]
+                changes: dict[int, list[str]] = {step1.line: [*moved, lines[step1.line - 1]]}
+                changes[between.line] = []  # the second counter's reset or declaration
+                for line in range(l2.line, end2 + 1):
+                    changes[line] = []
+                text = _edit(lines, changes, {})
+                removed = [between.line + 1] + [end2 + 1] * (end2 - l2.line + 1)
+                title = f"fusionner les boucles lignes {l1.line} et {l2.line} : un seul parcours de 0..{n}"
+                yield Rewrite(
+                    "fusion", title, f.name, text, [step1.line] * len(moved), removed=removed,
+                    fused=(l1.line, l2.line), assumption=", ".join(dict.fromkeys(hypotheses)) or None,
+                )  # fmt: skip
 
 
 def vectorizations(module: s.Module, lines: list[str]) -> Iterator[Rewrite]:
@@ -2207,6 +2313,7 @@ def evaluate(path: Path, ua: Uarch, *, kinds: set[str] | None = None) -> list[Ad
         *devirtualizations(module, lines),
         *idioms(module, lines),
         *vectorizations(module, lines),
+        *fusions(module, lines),
         *unswitches(module, lines),
         *dead_code(module, lines),
         *divisions(module, lines),
@@ -2246,6 +2353,8 @@ def _best(old: Compiled, new: Compiled, rw: Rewrite) -> tuple[LoopCost | None, f
             continue  # a tail call changes only the loops on the way to it: not the others
         if rw.unrolled is not None and (name, line) == rw.unrolled[:2]:
             after /= rw.unrolled[2]  # an iteration does `factor` elements: compared per element
+        if rw.fused is not None and (name, line) == (rw.function, rw.fused[0]):
+            cycles = cycles + old.costs.get((name, rw.fused[1]), 0.0)  # noqa: PLW2901 (two loops before, one after)
         if best[0] is None or abs(cycles - after) > abs(best[0].cycles - (best[1] or 0.0)):
             best = (LoopCost(name, line, cycles), after)
     return best
