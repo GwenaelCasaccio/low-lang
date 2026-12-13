@@ -123,13 +123,14 @@ def test_the_example_four_rewrites_checked() -> None:
     assert found[0].rewrite.kind == "idiome" and found[0].gain > 0.9  # above: count, 14.8 -> 0.12 per element
     assert found[1].rewrite.kind == "table" and found[1].gain > 0.8  # costs: 26.4 -> 2.0
     assert found[2].rewrite.kind == "sans branchement" and found[2].gain > 0.8  # clipped: 13.2 -> 1.49
-    assert found[3].rewrite.kind == "vectorisation" and found[3].gain > 0.8  # axpy: 1.01 -> 0.13 per element
-    assert found[4].rewrite.kind == "constante" and found[4].gain > 0.8  # tens: div -> mul, 10 -> 1.67
-    assert found[5].rewrite.kind == "spécialisation" and found[5].gain > 0.7  # histo: bucket_10, 20 -> 3.75
-    assert found[6].rewrite.kind == "échange" and found[6].gain > 0.6  # col_sum: a column, 3.37 -> 1.00
+    # first_over: a search, @vectorize while, 1.50 -> 0.19 per element; axpy: 1.01 -> 0.13 per element
+    assert found[3].rewrite.kind == found[4].rewrite.kind == "vectorisation" and found[4].gain > 0.8
+    assert found[5].rewrite.kind == "constante" and found[5].gain > 0.8  # tens: div -> mul, 10 -> 1.67
+    assert found[6].rewrite.kind == "spécialisation" and found[6].gain > 0.7  # histo: bucket_10, 20 -> 3.75
+    assert found[7].rewrite.kind == "échange" and found[7].gain > 0.6  # col_sum: a column, 3.37 -> 1.00
     # doubled: h -> twice, 3.0 -> 1.5; scaled_sum: the invariant, 2.0 -> 1.0 (the same gain)
-    assert {found[7].rewrite.kind, found[8].rewrite.kind} == {"dévirtualisation", "invariant"}
-    assert found[7].gain > 0.4 and found[8].gain > 0.4
+    assert {found[8].rewrite.kind, found[9].rewrite.kind} == {"dévirtualisation", "invariant"}
+    assert found[8].gain > 0.4 and found[9].gain > 0.4
     applied = [a for a in found if a.rewrite.diagnostic is None]
     assert all(a.ok for a in applied), [(a.rewrite.title, a.checked) for a in applied]
     (arrays,) = [a for a in found if a.rewrite.kind == "tableaux"]
@@ -1768,3 +1769,53 @@ def test_a_function_parameter_always_given_the_same_function_is_devirtualized(tm
     assert "return applied_twice(a, n) + mapped(&twice, a, n) + mapped(&square, a, n)" in rw.text
     assert "assert(applied_twice(a, 3) == 12)" in rw.text
     assert a.ok and a.gain > 0.2, (a.checked, a.gain)  # 2.00 -> 1.49 (measured 3.97 -> 1.98)
+
+
+SEARCHES = """
+@data(n = 4096, a = uniform(0, 1000), x = 2000)
+fn first_above(a: ptr<f32>, n: u64, x: f32) -> u64 {
+    var i: u64 = 0
+    while (i < n) {
+        if (a[i] > x) {
+            break
+        }
+        i += 1
+    }
+    return i
+}
+
+@data(n = 4096, s = uniform(1, 255), c = 0)
+fn find_byte(s: ptr<u8>, n: u64, c: u8) -> u64 {
+    var i: u64 = 0
+    while (i < n && s[i] != c) {
+        i += 1
+    }
+    return i
+}
+
+@data(n = 4096, a = uniform(0, 1000), x = 2000)
+fn find_word(a: ptr<u64>, n: u64, x: u64) -> u64 {
+    var i: u64 = 0
+    while (i < n && a[i] != x) {
+        i += 1
+    }
+    return i
+}
+"""
+
+
+@needs_cc
+def test_a_hand_written_search_becomes_a_vectorized_while(tmp_path: Path) -> None:
+    path = tmp_path / "s.cl"
+    path.write_text(SEARCHES)
+    found = {a.rewrite.function: a for a in advise.evaluate(path, GC, kinds={"vectorisation"})}
+    assert set(found) == {"first_above", "find_byte"}  # find_word: u64 has no vector compare
+    above, byte = found["first_above"], found["find_byte"]
+    assert (
+        "    @vectorize\n    while (i < n && a[i] <= x) {\n        i += 1\n    }\n    return i\n" in above.rewrite.text
+    )
+    assert above.rewrite.level == "hypothèse" and "NaN" in (above.rewrite.assumption or "")
+    assert "    @vectorize\n    while (i < n && s[i] != c) {\n" in byte.rewrite.text
+    assert byte.rewrite.level == "sûre"
+    assert above.ok and above.gain > 0.8, (above.checked, above.gain)  # 1.50 -> 0.18 per element
+    assert byte.ok and byte.gain > 0.9, (byte.checked, byte.gain)  # 1.00 -> 0.05 per element

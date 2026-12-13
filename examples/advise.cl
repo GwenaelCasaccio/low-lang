@@ -325,6 +325,19 @@ fn doubled_sum(a: ptr<u64>, n: u64) -> u64 {
     return applied(&twice, a, n)
 }
 
+// une recherche écrite à la main : un élément par tour, un test et un saut chacun
+@data(n = 4096, a = uniform(0, 1000), x = 2000)
+fn first_over(a: ptr<f32>, n: u64, x: f32) -> u64 {
+    var i: u64 = 0
+    while (i < n) {
+        if (a[i] > x) {
+            break
+        }
+        i += 1
+    }
+    return i
+}
+
 test "les trois sommes" {
     var a: [u64; 4]
     a[0] = 1
@@ -377,4 +390,6 @@ test "les trois sommes" {
     assert(uc[1] == 2400)
     assert(checked_total(a, 4) == 608)
     assert(doubled_sum(a, 4) == 1216)
+    var limit: f32 = 600.0
+    assert(first_over(fs, 3, limit) == 1)
 }

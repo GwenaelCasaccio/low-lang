@@ -1216,6 +1216,97 @@ def versions(module: s.Module, lines: list[str], path: Path) -> Iterator[Rewrite
         )  # fmt: skip
 
 
+INVERSE = {">": "<=", "<=": ">", "<": ">=", ">=": "<", "==": "!=", "!=": "=="}
+SEARCH_KINDS = {"f32", "f64", "i32", "u32", "u8", "i8"}
+
+
+def _search_key(cond: object, i: str, kinds: dict[str, str]) -> tuple[str, str, str] | None:
+    """`a[i] OP x` (x a variable of a's element type, or b[i]) that @vectorize accepts: (a, OP,
+    the key as written); None otherwise."""
+    if not (isinstance(cond, s.Cond) and not cond.signed):
+        return None
+    lhs, rhs = cond.lhs, cond.rhs
+    if not (isinstance(lhs, s.Index) and lhs.index == s.Name(i) and lhs.field is None):
+        return None
+    elem = kinds.get(lhs.base, "").removeprefix("ptr<").removesuffix(">")
+    if elem not in SEARCH_KINDS or (elem not in FLOATS and cond.op not in ("==", "!=")):
+        return None
+    if isinstance(rhs, s.Name) and kinds.get(rhs.ident) == elem:
+        return lhs.base, cond.op, rhs.ident
+    same = isinstance(rhs, s.Index) and kinds.get(rhs.base) == kinds.get(lhs.base)
+    if same and isinstance(rhs, s.Index) and rhs.index == s.Name(i) and rhs.field is None:
+        return lhs.base, cond.op, str(rhs)
+    return None
+
+
+def searches(module: s.Module, lines: list[str]) -> Iterator[Rewrite]:
+    """A search written by hand: `while (i < n && a[i] OP x) { i += 1 }` without @vectorize, or
+    `while (i < n) { if (a[i] OP x) { break } i += 1 }`: `@vectorize while (i < n && a[i] OP' x)`,
+    a vector of elements per test (vcmpps / vpcmpeq + vmovmskps + tzcnt), the last ones by the
+    scalar loop: nothing read after n. From the break form on floats, a NaN now stops the search
+    (the opposite comparison is not its negation): a hypothesis."""
+    for f in _own_functions(module):
+        kinds = _kinds(f)
+        for block in _blocks(f.body):
+            for loop in block:
+                if not isinstance(loop, s.While) or loop.vectorize or loop.threaded:
+                    continue
+                cond, body = loop.cond, loop.body
+                if isinstance(cond, s.BoolOp) and cond.op == "&&" and len(body) == 1:
+                    head, test, step = cond.lhs, cond.rhs, body[0]
+                    form = "while"
+                elif isinstance(cond, s.Cond) and len(body) == 2 and isinstance(body[0], s.If):
+                    exit_ = body[0]
+                    if len(exit_.then) != 1 or not isinstance(exit_.then[0], s.Break) or exit_.orelse or exit_.cold:
+                        continue
+                    head, test, step = cond, exit_.cond, body[1]
+                    form = "break"
+                else:
+                    continue
+                if not (isinstance(head, s.Cond) and isinstance(head.lhs, s.Name) and head.op == "<"):
+                    continue
+                i = head.lhs.ident
+                if kinds.get(i) != "u64" or step != s.Assign(s.Name(i), "+", s.Imm(1), step.line):
+                    continue
+                key = _search_key(test, i, kinds)
+                if key is None:
+                    continue
+                a, op, x = key
+                if form == "break":
+                    op = INVERSE[op]
+                end = _braced(lines, loop.line)
+                if end is None or not _code(lines[loop.line - 1]).startswith("while ("):
+                    continue
+                top = loop.line
+                while top > 1 and lines[top - 2].lstrip().startswith("@"):
+                    top -= 1  # its @expect lines: @vectorize goes before them
+                pad = _indent(lines[loop.line - 1])
+                if form == "while":
+                    changes = {top: [f"{pad}@vectorize", lines[top - 1]]}
+                    inserted = [top]
+                    removed: list[int] = []
+                else:
+                    changes = {
+                        loop.line: [f"{pad}@vectorize", f"{pad}while ({head} && {a}[{i}] {op} {x}) {{"],
+                        **{k: [] for k in range(loop.line + 1, end)},
+                    }
+                    changes[end - 1] = [f"{pad}    {i} += 1"]
+                    inserted = [loop.line]
+                    removed = [loop.line + 2] * (end - loop.line - 2)
+                elem = kinds.get(a, "").removeprefix("ptr<").removesuffix(">")
+                lanes = {"f32": 8, "f64": 4, "i32": 8, "u32": 8, "u8": 32, "i8": 32}[elem]
+                text = _edit(lines, changes, {})
+                title = f"la recherche ligne {loop.line} en @vectorize while : {lanes} éléments {elem} par test"
+                hypothesis = (
+                    f"aucun NaN dans {a} (la recherche vectorisée s'arrête sur un NaN)"
+                    if form == "break" and elem in FLOATS
+                    else None
+                )
+                yield Rewrite(
+                    "vectorisation", title, f.name, text, inserted, removed=removed, assumption=hypothesis,
+                )  # fmt: skip
+
+
 def vectorizations(module: s.Module, lines: list[str]) -> Iterator[Rewrite]:
     """A while over float arrays whose body only writes elements at [i] (`out[i] = a[i] * k +
     b[i]`) from elements at [i]: `for i in 0..n`, which the language generates vectorized (8 f32
@@ -2484,7 +2575,7 @@ def _compile(text: str, path: Path, ua: Uarch, functions: set[str] | None) -> Co
             role = getattr(loop, "role", "")
             if "reste" in role and (fn.name, loop.line) in costs:
                 continue  # a generated loop's remainder: its main loop speaks for the line
-            per = max(getattr(loop, "elements", 0), 1) if "principale" in role else 1
+            per = max(getattr(loop, "elements", 0), 1) if role and "reste" not in role else 1
             costs[(fn.name, loop.line)] = r.cycles_per_iter / per  # a vector loop: per element
             misses[(fn.name, loop.line)] = r.mispredicts_per_iter / per
             for b in r.branches:
@@ -2781,6 +2872,7 @@ def evaluate(path: Path, ua: Uarch, *, kinds: set[str] | None = None) -> list[Ad
         *devirtualized_params(module, lines),
         *idioms(module, lines),
         *vectorizations(module, lines),
+        *searches(module, lines),
         *fusions(module, lines),
         *interchanges(module, lines),
         *versions(module, lines, path),

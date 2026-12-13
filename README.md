@@ -663,25 +663,26 @@ $ cpu-lang advise examples/advise.cl
    1   la boucle ligne 248 est un count : count(x in ...  above:248      14.78 → 0.12   +99%   ✔ 1 test(s), 18 fonction(s) sur leurs @data  sûre
    2   match ligne 152 : une table de 6 constantes, ...        costs:149      26.40 → 2.00   +92%   ✔ ...                                        sûre
    3   x = min(x, lim) sans branchement (ligne 113) : ...      clipped:111    13.20 → 1.49   +89%   ✔ ...                                        sûre
-   4   la boucle ligne 261 en for i in 0..n : vector...  axpy:261        1.01 → 0.13   +87%   ✔ ...                                        hypothèse
-   5   d ne change jamais : comptime d = 10 (ligne 86)         tens:87        10.00 → 1.67   +83%   ✔ ...                                        sûre
-   6   bucket_10 : bucket avec width = 10 à la compil...  histo:219      20.00 → 3.75   +81%   ✔ ...                                        sûre
-   7   échanger les boucles lignes 287 et 289 : la ...  col_sum:289     3.37 → 1.00   +70%   ✔ ...                                        sûre
-   8   h(...) appelle toujours twice : un appel direct  doubled:236     3.00 → 1.50   +50%   ✔ ...                                        sûre
-   9   sortir scale * bias + 1 de la boucle ligne 23           scaled_sum:23   2.00 → 1.00   +50%   ✔ ...                                        sûre
-  11   acc : 2 variable(s) au lieu d'un tableau en pile ... moments:177     1.83 → 1.17   +36%   ✔ ...                                        sûre
-  12   i += 1 ligne 307 ne déborde pas (i < n ...  checked_total:305  1.50 → 1.00   +33%   ✔ ...                                     sûre
-  13   fusionner les boucles lignes 271 et 276 : un...  two_passes:271  1.98 → 1.32   +33%   ✔ ...                                        hypothèse
-  14   applied_twice : applied sans h, ses appels...  applied:316     2.00 → 1.49   +25%   ✔ ...                                        sûre
-  15   i * a, i * b : une addition par tour au lieu d'une ...  stamps:100      2.00 → 1.51   +25%   ✔ ...                                        sûre
-  19   p : 2 champ(s) sur 3 lu(s) (value, weight), ...         weighted:35     2.31 → 2.00   +14%   ✔ 1 test(s)                                  hypothèse
-  20   out noalias, puis : lire k[0], k[1], k[2] une fois ...  rescale:126     1.32 → 1.16   +12%   ✔ ...                                        hypothèse
-  21   rescale_apart : lire k[0], k[1], k[2] une ...  rescale:126     1.32 → 1.17   +11%   ✔ ...                                        sûre
-  22   @inline sur clamp, appelée dans la boucle ligne 55      clamped_sum:55 16.77 → 14.96  +11%   ✔ ...                                        sûre
-  23   lire p[0].scale, p[0].bias, p[0].shift une fois, ...    affine_sum:74   1.33 → 1.20   +10%   ✔ ...                                        sûre
+   4   la recherche ligne 332 en @vectorize whil...  first_over:332  1.50 → 0.19   +88%   ✔ ...                                        hypothèse
+   5   la boucle ligne 261 en for i in 0..n : vector...  axpy:261        1.01 → 0.13   +87%   ✔ ...                                        hypothèse
+   6   d ne change jamais : comptime d = 10 (ligne 86)         tens:87        10.00 → 1.67   +83%   ✔ ...                                        sûre
+   7   bucket_10 : bucket avec width = 10 à la compil...  histo:219      20.00 → 3.75   +81%   ✔ ...                                        sûre
+   8   échanger les boucles lignes 287 et 289 : la ...  col_sum:289     3.37 → 1.00   +70%   ✔ ...                                        sûre
+   9   h(...) appelle toujours twice : un appel direct  doubled:236     3.00 → 1.50   +50%   ✔ ...                                        sûre
+  10   sortir scale * bias + 1 de la boucle ligne 23           scaled_sum:23   2.00 → 1.00   +50%   ✔ ...                                        sûre
+  12   acc : 2 variable(s) au lieu d'un tableau en pile ... moments:177     1.83 → 1.17   +36%   ✔ ...                                        sûre
+  13   i += 1 ligne 307 ne déborde pas (i < n ...  checked_total:305  1.50 → 1.00   +33%   ✔ ...                                     sûre
+  14   fusionner les boucles lignes 271 et 276 : un...  two_passes:271  1.98 → 1.32   +33%   ✔ ...                                        hypothèse
+  15   applied_twice : applied sans h, ses appels...  applied:316     2.00 → 1.49   +25%   ✔ ...                                        sûre
+  16   i * a, i * b : une addition par tour au lieu d'une ...  stamps:100      2.00 → 1.51   +25%   ✔ ...                                        sûre
+  20   p : 2 champ(s) sur 3 lu(s) (value, weight), ...         weighted:35     2.31 → 2.00   +14%   ✔ 1 test(s)                                  hypothèse
+  21   out noalias, puis : lire k[0], k[1], k[2] une fois ...  rescale:126     1.32 → 1.16   +12%   ✔ ...                                        hypothèse
+  22   rescale_apart : lire k[0], k[1], k[2] une ...  rescale:126     1.32 → 1.17   +11%   ✔ ...                                        sûre
+  23   @inline sur clamp, appelée dans la boucle ligne 55      clamped_sum:55 16.77 → 14.96  +11%   ✔ ...                                        sûre
+  24   lire p[0].scale, p[0].bias, p[0].shift une fois, ...    affine_sum:74   1.33 → 1.20   +10%   ✔ ...                                        sûre
    ...
-  54   struct Sample : champs du plus grand au plus petit ...  weighted:35     2.31 → 2.33    -1%   ✔ 1 test(s)                                  hypothèse
-9. sortir scale * bias + 1 de la boucle ligne 23 (calculé une fois, avant)
+  56   struct Sample : champs du plus grand au plus petit ...  weighted:35     2.31 → 2.33    -1%   ✔ 1 test(s)                                  hypothèse
+10. sortir scale * bias + 1 de la boucle ligne 23 (calculé une fois, avant)
 @@ -22,4 +22,5 @@
      var i: u64 = 0
 +    var inv0: u64 = scale * bias + 1
@@ -871,8 +872,22 @@ $ cpu-lang advise examples/advise.cl
     valeur portée d'un tour à l'autre (une somme partielle) empêchent la proposition.
     `axpy` (`examples/advise.cl`), par élément : simulé à n = 4096 (en L1), Golden Cove
     1,01 → 0,13 et Gracemont 2,00 → 0,50 ; mesuré avec `--method tsc` à n = 65 536 (trois
-    tableaux en L2), 1,72 → 0,46 et 2,18 → 0,62. La recherche (`@vectorize while`) est le
-    ticket #171 ;
+    tableaux en L2), 1,72 → 0,46 et 2,18 → 0,62 ;
+  - **une recherche vectorisée** : `while (i < n && a[i] OP x) { i += 1 }` écrite sans
+    annotation, ou `while (i < n) { if (a[i] OP x) { break } i += 1 }`, devient `@vectorize
+    while (i < n && a[i] OP' x)`, avec la comparaison inverse pour la forme `break`. C'est
+    un vecteur d'éléments par test : 8 `f32`, 4 `f64`, 8 `i32`/`u32`, 32 octets. Les
+    derniers éléments passent par la boucle scalaire, et rien n'est lu après `n`. Sur des
+    flottants, la forme `break` est une hypothèse : la recherche vectorisée s'arrête sur un
+    NaN, la boucle d'origine non. Un `u64`, ou `<` sur des octets, n'ont pas de comparaison
+    vectorielle : pas de proposition. Le coût d'une boucle générée (`@vectorize`, `for`,
+    une réduction) se compare par élément. Mesuré avec `--method tsc` à n = 65 536, en
+    cycles pour toute la fonction :
+
+    | | Golden Cove | Gracemont |
+    |---|---|---|
+    | `first_above` (f32, forme `break`) | 100 394 → 12 582 (÷ 8,0) | 134 674 → 20 437 (÷ 6,6) |
+    | `find_byte` (u8, sans annotation) | 65 095 → 4 387 (÷ 15) | 104 411 → 5 140 (÷ 20) |
   - **un paramètre de type `fn` dévirtualisé** : `applied(h: fn(u64) -> u64, a, n)`, dont
     chaque appel du fichier passe la même fonction (`applied(&twice, a, n)`), et où `h` n'est
     qu'appelé (ni écrit, ni passé plus loin, ni rangé). advise propose une copie
@@ -904,8 +919,8 @@ $ cpu-lang advise examples/advise.cl
     deviner, et la fonction peut ensuite être `@inline`. `doubled` (`examples/advise.cl`) :
     Golden Cove simulé 3,00 → 1,50, mesuré 4,63 → 2,32 (`--method tsc`). Sur Gracemont, le
     modèle ne voit rien (2,96 → 2,96) et la mesure, faite sur une machine chargée, n'est pas
-    concluante (de 3,17 → 3,16 à 2,08 → 2,61 d'un essai à l'autre). Le cas d'un paramètre
-    (`apply(&twice, a, n)`) est le ticket #167 ;
+    concluante (de 3,17 → 3,16 à 2,08 → 2,61 d'un essai à l'autre). Pour un paramètre
+    (`applied(&twice, a, n)`), voir plus haut ;
   - **une spécialisation** : `f(x, 10)` appelée dans une boucle, la constante toujours la
     même à cet appel, et `f` n'écrit pas ce paramètre. On propose une copie `f_10` où le
     paramètre devient `comptime width = 10`, et seul cet appel change. Le compilateur plie
@@ -4127,6 +4142,7 @@ src/cpu_lang/
 - [x] `advise` : dévirtualisation d'une variable locale de type `fn` (#28)
 - [x] `advise` : un comptage, une somme, un max écrits à la main deviennent la réduction
   du langage (#17)
+- [x] `advise` : une recherche écrite à la main devient `@vectorize while` (#171)
 - [x] `advise` : dévirtualiser un paramètre de type `fn` par une copie (#167)
 - [x] `advise` : un compteur qui ne peut pas déborder, sans vérification sous
   `@overflow(check)` (analyse de plages, #34)
@@ -4137,8 +4153,7 @@ src/cpu_lang/
 - [x] `advise` : échange de deux boucles imbriquées qui parcourent une colonne (#21)
 - [x] `advise` : fusion de deux boucles sur le même intervalle (#20) ; la fission reste à
   faire (#172)
-- [x] `advise` : un `while` élément par élément devient un `for` vectorisé (#16) ; la
-  recherche reste à faire (#171)
+- [x] `advise` : un `while` élément par élément devient un `for` vectorisé (#16)
 - [ ] prédicteur simulé : il n'apprend pas des données rejouées d'un appel à l'autre ; le
   vrai, si (`clipped` : 13,2 simulés, 3,35 mesurés) (#160)
 - [ ] `bench --method pmu` : le noyau ignore les `@data` (motif fixe, scalaires à 0) ; une
