@@ -229,3 +229,115 @@ def test_the_simulated_buffer_is_exactly_the_slice() -> None:
     assert f is not None
     _, buffers = interp.setup(f, dict(f.data))
     assert [b.length for b in buffers if b.name == "a_ptr"] == [1000]
+
+
+CHECKED = r"""
+@bounds(check)
+@data(a.len = 1024)
+fn total(a: slice<u32>) -> u64 {
+    var s: u64 = 0
+    var i: u64 = 0
+    @expect(checks_per_iter == 1)
+    while (i < a.len) {
+        s += a[i]
+        i += 1
+    }
+    return s
+}
+
+@bounds(check)
+@data(a.len = 1024)
+fn unchecked(a: slice<u32>) -> u64 {
+    var s: u64 = 0
+    var i: u64 = 0
+    @expect(checks_per_iter == 0)
+    while (i < a.len) {
+        bounds(off) {
+            s += a[i]
+        }
+        i += 1
+    }
+    return s
+}
+
+@bounds(check)
+fn summed(a: slice<u32>) -> u64 {
+    var s: u64 = 0
+    s = sum(i in 0..a.len) a[i]
+    return s
+}
+
+fn get(a: slice<u32>, i: u64) -> u32 {
+    bounds(check) {
+        return a[i]
+    }
+}
+
+test "bornes" {
+    var buf: [u32; 4]
+    buf[0] = 7
+    buf[1] = 0
+    buf[2] = 0
+    buf[3] = 0
+    var a: slice<u32> = buf[..]
+    assert(get(a, 0) == 7)
+    assert(summed(a) == 7)
+    assert(get(a, 4) == 0)
+}
+"""
+
+
+def test_a_check_is_cmp_and_jae_to_a_trap() -> None:
+    program = compile_ok(CHECKED)
+    total, unchecked = program.function("total"), program.function("unchecked")
+    assert total is not None and unchecked is not None
+    text = _asm(total)
+    assert "cmp rcx, rsi\njae .Ltotal_cold" in text and "ud2" in text, text
+    assert "ud2" not in _asm(unchecked) and "_cold" not in _asm(unchecked)
+
+
+def test_checks_per_iter() -> None:
+    program = compile_ok(CHECKED)
+    for name, count in (("total", 1.0), ("unchecked", 0.0)):
+        f = program.function(name)
+        assert f is not None
+        report = analyze_loop(f, f.loops()[0], GOLDEN_COVE)
+        assert not report.failed, (name, count)  # @expect(checks_per_iter == count)
+
+
+@needs_cc
+def test_the_trap_says_where_and_with_what(tmp_path: Path) -> None:
+    path = tmp_path / "b.cl"
+    path.write_text(CHECKED)
+    outcomes, diags, _ = testing.run(path)
+    assert not [d for d in diags if d.level is Level.ERROR], diags
+    by_name = {o.name: o for o in outcomes}
+    bad = by_name["bornes"]
+    assert not bad.ok and bad.detail == "ligne 39 : indice 4 hors de la tranche (longueur 4), bounds(check)", bad
+    assert by_name["@data total"].ok and by_name["@data unchecked"].ok
+
+
+@needs_qemu
+def test_the_trap_on_aarch64(tmp_path: Path) -> None:
+    path = tmp_path / "b.cl"
+    path.write_text(CHECKED)
+    outcomes, _, _ = testing.run(path, target="aarch64")
+    assert {o.name: o.ok for o in outcomes} == {"bornes": False, "@data total": True, "@data unchecked": True}
+    assert "indice 4" in outcomes[0].detail
+
+
+def test_aarch64_traps_with_brk() -> None:
+    program, diags = sema.analyze(parser.parse(CHECKED.split("test ", maxsplit=1)[0]), target=AARCH64)
+    assert not [d for d in diags if d.level is Level.ERROR], diags
+    assert "brk #1" in aarch64.generate(program).split("get:")[1]
+
+
+def test_bounds_errors() -> None:
+    head = "@bounds(check)\nfn f(a: slice<u8>, n: u64) -> u64 {\n    var i: u64 = 0\n"
+    loop = head + "    while (a[i] != 0) {\n        i += 1\n    }\n    return i\n}\n"
+    assert "condition d'une boucle" in _error(loop)
+    both = head + "    if (i < n && a[i] == 0) { i = 1 }\n    return i\n}\n"
+    assert "condition composée" in _error(both)
+    generated = head + "    i = sum(j in 0..n) a[j]\n    return i\n}\n"
+    assert "boucle générée" in _error(generated)
+    assert "check (chaque a[i]" in _error("@bounds(on)\nfn f() {\n}\n")

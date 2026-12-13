@@ -1431,6 +1431,8 @@ class _Fn:
                 self.emit("b", LabelOp(self.loops[-1][1]))
             case s.Instr("jmp", (s.Name(label),)) if label in _labels(self.f.body):
                 self.emit("b", LabelOp(f".L{self.f.name}_{label}"))  # @inline: a return, to the end of the copy
+            case s.Instr("ud2", ()):  # a bounds check's trap (slices.py): SIGTRAP
+                self.emit("brk", ImmOp(1))
             case s.Instr(mnemonic, ops) if mnemonic in _RAW:
                 self.raw(mnemonic, ops)
             case _:

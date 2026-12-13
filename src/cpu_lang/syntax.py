@@ -471,6 +471,7 @@ class BranchProfile:
     taken: float | None = None
     pattern: str | None = None
     expects: tuple[Expect, ...] = ()  # @branch(mispredict_rate <= 0.02): contracts on the branch
+    bounds: bool = False  # a bounds check (slices.py): never taken while the indices stay in bounds
 
     def __str__(self) -> str:
         return f'pattern = "{self.pattern}"' if self.pattern else f"taken = {self.taken:.0%}"
@@ -485,6 +486,18 @@ class BranchProfile:
 class Label:
     name: str
     line: int
+
+
+@dataclass(frozen=True)
+class BoundsMode:
+    """Start (`check`, `off`) or `end` of a bounds(...) { } block, or @bounds(check) at the top of
+    a function: whether a[i] on a slice is compared to a.len first. Consumed by slices.py."""
+
+    mode: str
+    line: int
+
+    def __str__(self) -> str:
+        return f"bounds({self.mode})"
 
 
 @dataclass(frozen=True)
@@ -694,6 +707,7 @@ type Stmt = (
     | LabelTable
     | Vectorized
     | OverflowMode
+    | BoundsMode
 )
 
 

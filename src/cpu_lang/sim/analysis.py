@@ -926,6 +926,13 @@ def analyze_loop(
         "calls_per_iter": sum(
             w for li, w in zip(body, weights, strict=True) for i in li.instrs if i.mnemonic == "call"
         ),
+        # bounds checks executed per iteration (@expect(checks_per_iter == 0): all of them proven)
+        "checks_per_iter": sum(
+            w
+            for li, w in zip(body, weights, strict=True)
+            for i in li.instrs
+            if i.branch is not None and i.branch.profile is not None and i.branch.profile.bounds
+        ),
     }
     shape = vector_shape(loop)
     metrics["vector_bits"] = float(shape.bits)

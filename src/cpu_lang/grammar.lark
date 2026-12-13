@@ -58,7 +58,7 @@ target_decl: "target" NAME ("uarch" NAME)? _NL
          | "uarch" NAME _NL -> uarch_decl   // the core simulated, the instruction set left open
 
 // the expects first share the prefix of struct_decl and schedule (LALR): after a @data, any order
-function: expect* ((data_attr | overflow_attr | hot_attr | inline_attr) (data_attr | overflow_attr | hot_attr | inline_attr | expect)*)? "fn" NAME "(" [param ("," param)*] ")" ret_type? variant_for? block _NL
+function: expect* ((data_attr | overflow_attr | bounds_attr | hot_attr | inline_attr) (data_attr | overflow_attr | bounds_attr | hot_attr | inline_attr | expect)*)? "fn" NAME "(" [param ("," param)*] ")" ret_type? variant_for? block _NL
 // fn crc(...) -> u32 for x86_64 { }: a variant, kept only when compiling for that instruction set or
 // core (schedule dot_best = dot(U = 6) for golden_cove too); a definition without `for`: the others
 variant_for: "for" NAME ("," NAME)*
@@ -68,6 +68,8 @@ hot_attr: "@hot" "(" NAME ("," NAME)* ")" _NL
 inline_attr: "@inline" _NL
 // @overflow(check): each integer + - * of the function stops the program when it overflows
 overflow_attr: "@overflow" "(" NAME ")" _NL
+// @bounds(check): each a[i] of a slice is compared to a.len first (cmp + jae to a trap, slices.py)
+bounds_attr: "@bounds" "(" NAME ")" _NL
 ret_type: "->" kind                                   // fn f(x: f32) -> f32
         | "->" "(" kind ("," kind)+ ")" -> ret_tuple  // fn divmod(a: u64, b: u64) -> (u64, u64): rax, rdx
 data_attr: "@data" "(" data_item ("," data_item)* ")" _NL
@@ -103,6 +105,7 @@ block: "{" _NL stmt* "}"
      | "@vectorize" _NL while_stmt -> vectorized_while  // while (i < n && a[i] != x) { i += 1 }, by vectors
      | "@threaded" _NL while_stmt -> threaded_while     // a dispatch loop: each arm of its match jumps on its own
      | "overflow" "(" NAME ")" block _NL -> overflow_block  // overflow(check) { ... }: checked here
+     | "bounds" "(" NAME ")" block _NL -> bounds_block  // bounds(check) { ... }, bounds(off) { ... }
      | "lock" "(" lvalue ")" section _NL -> lock_stmt  // lock(m[0]) { ... }: a critical section
      | label
      | comptime_for

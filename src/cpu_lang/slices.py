@@ -14,11 +14,18 @@ and `a_len: u64`, in two consecutive registers (rdi:rsi, x0:x1): the platform's 
 - `@data(a.len = 1024)`, `@data(a = uniform(0, 9))`, `@data(a.offset = 4)`: the pair's parts.
 
 No conversion is implicit: a slice where a pointer is expected (or the reverse) is an error.
+
+`@bounds(check)` on a function, `bounds(check) { }` / `bounds(off) { }` on a block: each `a[i]`
+is first compared to `a.len`, `@cold if (i >= a.len) { ud2 }` (cmp + jae, macro-fused, to a
+trap after the function's code; brk on aarch64). Under `cpu-lang test` the trap is a call to
+the harness's `cl_bounds(line, i, a.len)`, which says where and with what. The branch is
+declared never taken (BranchProfile.bounds): the metric `checks_per_iter` counts them.
 """
 
 from __future__ import annotations
 
 import re
+import typing
 from dataclasses import dataclass, field, replace
 from typing import Any
 
@@ -69,7 +76,9 @@ def _uses_slices(module: s.Module) -> bool:
     for f in [*module.functions, *module.externs]:
         if elem(f.ret) or any(elem(p.kind) for p in f.params):
             return True
-    return any(isinstance(n, s.Range) or (isinstance(n, s.VarDecl) and elem(n.kind)) for n in _nodes(module))
+    return any(
+        isinstance(n, (s.Range, s.BoundsMode)) or (isinstance(n, s.VarDecl) and elem(n.kind)) for n in _nodes(module)
+    )
 
 
 def _as_function(t: s.Test) -> s.Function:
@@ -120,6 +129,7 @@ class _Fn:
     slices: dict[str, str] = field(default_factory=dict)  # name -> element type
     kinds: dict[str, str] = field(default_factory=dict)  # every declared name -> its type
     constant: dict[str, s.Expr] = field(default_factory=dict)  # local slice -> its constant length
+    modes: list[str] = field(default_factory=lambda: ["off"])  # bounds(...): the innermost last
 
     def __post_init__(self) -> None:
         for p in self.f.params:
@@ -151,7 +161,8 @@ class _Fn:
         return replace(self.f, params=_params(self.f), ret=_ret(self.f), body=self.body(), data=data, contents=contents)
 
     def body(self) -> tuple[s.Stmt, ...]:
-        if not self.slices and not any(isinstance(n, (s.Range, s.FnCall)) for n in _nodes(self.f.body)):
+        kinds = (s.Range, s.FnCall, s.BoundsMode)
+        if not self.slices and not any(isinstance(n, kinds) for n in _nodes(self.f.body)):
             return self.f.body
         return self.block(self.f.body)
 
@@ -165,6 +176,16 @@ class _Fn:
 
     def statement(self, st: s.Stmt) -> list[s.Stmt]:
         line = getattr(st, "line", self.f.line)
+        if isinstance(st, s.BoundsMode):
+            if st.mode == "end":
+                self.modes.pop()
+            else:
+                self.modes.append(st.mode)
+            return []
+        checks = self.checks(st, line) if self.modes[-1] == "check" else []
+        return [*checks, *self.rewritten(st, line)]
+
+    def rewritten(self, st: s.Stmt, line: int) -> list[s.Stmt]:
         match st:
             case s.VarDecl(name, kind, _, init=init) if (e := elem(kind)) is not None:
                 if st.pin is not None:
@@ -216,6 +237,54 @@ class _Fn:
             elif fld.name not in ("line", "expects") and (is_dataclass(old) or isinstance(old, tuple)):
                 changed[fld.name] = self.expr(old, getattr(st, "line", line))
         return replace(st, **changed) if changed else st
+
+    # bounds checks
+
+    def checks(self, st: s.Stmt, line: int) -> list[s.Stmt]:
+        """`@cold if (i >= a.len) { trap }` for each a[i] the statement itself evaluates (not its
+        inner blocks: their own statements get theirs), inner indices first."""
+        match st:
+            case s.Loop(cond=c) | s.While(cond=c) if _accesses(c, self.slices):
+                raise self.error(line, "bounds(check) : a[i] dans la condition d'une boucle, range-le d'abord")
+            case s.If(cond=c) if not isinstance(c, s.Cond) and _accesses(c, self.slices):
+                raise self.error(line, "bounds(check) : a[i] dans une condition composée (&&, ||), range-le d'abord")
+            case s.Reduction(var=var, hi=hi, body=body):
+                self.proven(var, hi, _accesses(body, self.slices), line)
+                return []
+            case s.ForEach(var=var, hi=hi, body=body):
+                self.proven(var, hi, _accesses(body, self.slices), line)
+                return []
+        own = [getattr(st, f) for f in getattr(st, "__dataclass_fields__", {}) if f not in ("line", "expects")]
+        found = _accesses([x for x in own if not _is_block(x)], self.slices)
+        out: list[s.Stmt] = []
+        seen: set[str] = set()
+        for e in found:
+            if str(e) in seen:
+                continue
+            seen.add(str(e))
+            length = self.constant.get(e.base, s.Name(len_name(e.base)))
+            index = self.expr(e.index, line)
+            if "cl_bounds" in self.sigs:  # cpu-lang test: the harness says where, and with what
+                trap: s.Stmt = s.CallStmt(s.FnCall("cl_bounds", (s.Imm(line), index, length)), line)
+            else:
+                trap = s.Instr("ud2", (), line)
+            cond = s.Cond(index, ">=", length, line)
+            out.append(s.If(cond, (trap,), (), s.BranchProfile(taken=0.0, bounds=True), line, cold=True))
+        return out
+
+    def proven(self, var: str, hi: Any, found: list[s.Index], line: int) -> None:
+        """A generated loop (sum, for i in lo..hi) gets no check inside: each access must be
+        a[var] with hi = a.len (or the constant length of a), else it is refused."""
+        for e in found:
+            ends = {f"{e.base}.len", len_name(e.base)}
+            safe = (
+                isinstance(e.index, s.Name)
+                and e.index.ident == var
+                and ((isinstance(hi, s.Name) and hi.ident in ends) or hi == self.constant.get(e.base))
+            )
+            if not safe:
+                what = f"{e} dans une boucle générée, seul {e.base}[{var}] avec {var} < {e.base}.len est accepté"
+                raise self.error(line, f"bounds(check) : {what}")
 
     def receive(self, name: str, call: s.Expr, line: int) -> s.Assign:
         return s.Assign(s.Values((s.Name(ptr_name(name)), s.Name(len_name(name)))), "", self.expr(call, line), line)
@@ -323,6 +392,24 @@ class _Fn:
         return e
 
 
+def _accesses(node: Any, slices: dict[str, str]) -> list[s.Index]:
+    """The elements of slices read or written in node, inner ones first (a[b[i]]: b[i], then a[...])."""
+    out: list[s.Index] = []
+
+    def visit(n: Any) -> None:
+        if isinstance(n, (tuple, list)):
+            for x in n:
+                visit(x)
+        elif hasattr(n, "__dataclass_fields__") and not isinstance(n, type):
+            for k in n.__dataclass_fields__:
+                visit(getattr(n, k))
+            if isinstance(n, s.Index) and n.base in slices:
+                out.append(n)
+
+    visit(node)
+    return out
+
+
 def _takes_slices(f: s.Function) -> bool:
     return any(elem(p.kind) for p in f.params)
 
@@ -348,7 +435,4 @@ def _nodes(node: Any) -> list[Any]:
     return out
 
 
-_STMTS = (
-    s.VarDecl, s.Instr, s.Assign, s.Label, s.Loop, s.If, s.ComptimeFor, s.ComptimeLet, s.Reduction,
-    s.ForEach, s.CallStmt, s.Return, s.While, s.For, s.Break, s.Continue, s.Assert, s.Match, s.Goto,
-)  # fmt: skip
+_STMTS: tuple[type, ...] = typing.get_args(s.Stmt.__value__)  # every kind of statement

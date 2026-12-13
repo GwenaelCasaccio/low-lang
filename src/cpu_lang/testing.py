@@ -86,7 +86,11 @@ def with_tests(module: s.Module) -> tuple[s.Module, dict[int, str]]:
     for k, t in enumerate(module.tests):
         body = (*_lower(t.body), s.Return(s.Imm(0), t.line))
         functions.append(s.Function(f"{PREFIX}{k}", (), body, t.line, ret="u64"))
-    return dataclasses.replace(module, functions=functions), _asserts(module.tests)
+    # bounds(check): the harness says which line, which index, which length (slices.py)
+    params = tuple(s.Param(n, "u64", 0) for n in ("line", "index", "length"))
+    bounds = s.Function("cl_bounds", params, (), 0, ret="noreturn", extern=True)
+    externs = [*module.externs, bounds]
+    return dataclasses.replace(module, functions=functions, externs=externs), _asserts(module.tests)
 
 
 HARNESS = r"""
@@ -133,6 +137,12 @@ static void cl_segv(int sig, siginfo_t *info, void *ctx) {
             _exit(3);
         }
     signal(sig, SIG_DFL);  /* not a guard page: the usual crash */
+}
+/* bounds(check): a[i] with i >= a.len */
+void cl_bounds(uint64_t line, uint64_t index, uint64_t length) {
+    fflush(stdout);
+    dprintf(2, "@cl-bounds %%lu %%lu %%lu\n", (unsigned long)line, (unsigned long)index, (unsigned long)length);
+    _exit(6);
 }
 typedef void (*cl_any)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t,
                        double, double, double, double, double, double, double, double);
@@ -322,7 +332,7 @@ def _outcomes(
 ) -> list[Outcome]:
     """A failing child wrote one line on stderr (in the order of the tests): the assert, the
     misaligned pointer, or the slice read or written past its end (guarded runs, after the tests)."""
-    marks = ("@cl-line ", "@cl-misaligned ", "@cl-guard ")
+    marks = ("@cl-line ", "@cl-misaligned ", "@cl-guard ", "@cl-bounds ")
     events = iter(x.split() for x in stderr.splitlines() if x.startswith(marks))
     first_run = len(tests) - len(runs or [])
     results: list[Outcome] = []
@@ -345,7 +355,9 @@ def _outcomes(
         else:
             event = next(events, ["@cl-line", "0"])
             line = int(event[1])
-            if event[0] == "@cl-guard" and runs:
+            if event[0] == "@cl-bounds":
+                detail = f"ligne {line} : indice {event[2]} hors de la tranche (longueur {event[3]}), bounds(check)"
+            elif event[0] == "@cl-guard" and runs:
                 name, length, _, _ = runs[int(k) - first_run].slices[int(event[1])]
                 detail = f"accès après la fin de '{name}' ({name}.len = {length}), {event[2]} o plus loin"
             elif event[0] == "@cl-misaligned":

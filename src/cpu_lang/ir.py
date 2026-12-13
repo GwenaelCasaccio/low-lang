@@ -15,6 +15,7 @@ from cpu_lang.syntax import BranchProfile, Distribution, Expect, Global
 METRICS = frozenset({
     "cycles_per_iter", "cycles_per_element", "uops_per_iter", "l1_misses_per_iter", "mispredicts_per_iter",
     "spills_per_iter", "footprint_kib", "calls_per_iter",
+    "checks_per_iter",  # bounds checks executed per iteration (bounds(check), slices.py)
     "branches_per_iter",  # conditional branches executed per iteration, the loop's own included
     # renaming: partial writes merged with the old register, inputs read only for their upper
     # bits (vcvtsi2ss x, x, rax without vxorps), uops removed at rename (zero idioms, moves)

@@ -2090,8 +2090,26 @@ cache, et les mesures ne seraient plus comparables. Dans la simulation et dans `
 tampon d'une tranche fait exactement `a.len` éléments (sans `a.len` dans `@data` : la plus
 grande valeur donnée, comme les autres tampons).
 
-Les vérifications de bornes (`@bounds(check)`) et les itérateurs (`for x in a`, `zip`)
-suivent : epic #66.
+**Vérification des bornes.** `@bounds(check)` sur une fonction, `bounds(check) { }` ou
+`bounds(off) { }` sur un bloc : chaque `a[i]` est d'abord comparé à `a.len`.
+
+```
+@bounds(check)
+fn get(a: slice<u32>, i: u64) -> u32 {
+    return a[i]             // cmp rdx, rsi ; jae .Lget_cold0 (macro-fusionnés, jamais pris)
+}                           // .Lget_cold0: ud2   (brk #1 sur aarch64), après le code
+```
+
+Le saut est déclaré jamais pris : il coûte une uop fusionnée par accès, sans mauvaise
+prédiction, et `@expect(checks_per_iter == 0)` compte ceux qui restent dans une boucle. Sous
+`cpu-lang test`, le piège devient un appel au harnais qui dit où, et avec quoi :
+`ligne 39 : indice 4 hors de la tranche (longueur 4), bounds(check)`.
+
+Refusés pour l'instant, avec un message : un `a[i]` dans la condition d'une boucle ou dans une
+condition composée (`&&`, `||` : le vérifier avant l'évaluerait même quand le côté gauche
+l'évite) ; dans une boucle générée (`sum`, `for i in lo..hi`), seul `a[i]` avec `i < a.len`
+est accepté, sans vérification dedans. Le retrait des vérifications prouvées inutiles vient
+ensuite (#70), puis les itérateurs (`for x in a`, `zip`) : epic #66.
 
 ### Pointeurs de fonction : `fn(u64, u64) -> u64`, `&f`
 
@@ -3686,7 +3704,9 @@ src/cpu_lang/
   résultat en `rax:rdx`, `extern fn` à l'ABI C (#67)
 - [x] Page protégée après chaque tranche dans `cpu-lang test` (`--no-guard`), tampons de
   `a.len` éléments dans la simulation (#68)
-- [ ] Tranches, suite : `@bounds(check)` (#69), retrait des
+- [x] `@bounds(check)`, `bounds(check|off) { }` : `cmp` + `jae` vers `ud2` / `brk`, le site,
+  l'indice et la longueur sous `cpu-lang test`, `checks_per_iter` (#69)
+- [ ] Tranches, suite : retrait des
   vérifications (#70), `std.str` (#71), itérateurs (#72–#75)
 
 ## Licence

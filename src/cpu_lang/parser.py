@@ -29,6 +29,11 @@ class _DataAttr:
 
 
 @dataclass(frozen=True)
+class _BoundsAttr:
+    mode: str
+
+
+@dataclass(frozen=True)
 class _OverflowAttr:
     mode: str
 
@@ -99,6 +104,12 @@ SIZE_WORDS = frozenset({"byte", "word", "dword", "qword", "xmmword", "ymmword", 
 def _overflow_mode(token: Token, meta: Meta) -> str:
     if str(token) not in OVERFLOW_MODES:
         raise ParseError(f"overflow({token}) : check ou wrap", meta.line, meta.column)
+    return str(token)
+
+
+def _bounds_mode(token: Token, meta: Meta) -> str:
+    if str(token) not in ("check", "off"):
+        raise ParseError(f"bounds({token}) : check (chaque a[i] comparé à a.len) ou off", meta.line, meta.column)
     return str(token)
 
 
@@ -331,9 +342,12 @@ class _ToSyntax(Transformer[Token, s.Module]):
         expects: list[s.Expect] = []
         hot: tuple[str, ...] = ()
         inline = False
-        while ch and isinstance(ch[0], (_DataAttr, _OverflowAttr, _HotAttr, _InlineAttr, s.Expect)):  # either order
+        attrs = (_DataAttr, _OverflowAttr, _BoundsAttr, _HotAttr, _InlineAttr, s.Expect)
+        while ch and isinstance(ch[0], attrs):  # either order
             if isinstance(ch[0], _InlineAttr):
                 inline = True
+            elif isinstance(ch[0], _BoundsAttr):
+                ch[-1] = (s.BoundsMode(ch[0].mode, meta.line), *ch[-1])
             elif isinstance(ch[0], _HotAttr):
                 hot += tuple(n for n in ch[0].names if n not in hot)
             elif isinstance(ch[0], s.Expect):
@@ -452,6 +466,13 @@ class _ToSyntax(Transformer[Token, s.Module]):
 
     def overflow_attr(self, meta: Meta, ch: list[Token]) -> _OverflowAttr:
         return _OverflowAttr(_overflow_mode(ch[0], meta))
+
+    def bounds_attr(self, meta: Meta, ch: list[Token]) -> _BoundsAttr:
+        return _BoundsAttr(_bounds_mode(ch[0], meta))
+
+    def bounds_block(self, meta: Meta, ch: list[Any]) -> list[s.Stmt]:
+        mode, body = ch
+        return [s.BoundsMode(_bounds_mode(mode, meta), meta.line), *body, s.BoundsMode("end", meta.line)]
 
     def lock_stmt(self, meta: Meta, ch: list[Any]) -> list[s.Stmt]:
         """lock(m[i]) { body }: take the lock (a cas from 0 to 1, acquire; on failure, wait with
