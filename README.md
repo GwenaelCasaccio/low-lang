@@ -2071,6 +2071,8 @@ donc un `extern fn` la reçoit comme C l'attend.
   obligatoire) ou un tableau `[T; N]` (la fin vaut N) ; `slice(p, n)` ; une chaîne littérale.
 - une tranche locale jamais réaffectée, de longueur constante, n'a pas de variable de longueur.
 - `@data(a.len = …)`, `@data(a = uniform(0, 9))` décrivent ses deux parties.
+- un appel peut encore donner la tranche en deux arguments, `f(p, n)` pour
+  `f(a: slice<u8>)`, quand leur nombre le dit : mêmes registres, mêmes appelants.
 - aucune conversion implicite entre tranche et pointeur ; pas encore de tranche dans une struct.
 
 **Page protégée.** `cpu-lang test` appelle aussi une fois chaque fonction à tranches qui a un
@@ -2779,7 +2781,7 @@ coût par élément, pour le P-core et pour l'E-core**, vérifiés par
 | `std.map` | `Map`, `map_init`, `map_put`, `map_get` (→ `(trouvé, valeur)`), `map_del`, `map_len`, `map_free` : clés chaînes → `u64` | une case de 32 o par sondage ; `str_hash` ~4 c/octet de clé | idem |
 | `std.file` | `read_file`, `read_all` (→ `(octets, longueur)`, un 0 après), `Reader`, `reader_init`, `reader_line`, `reader_free` ; `open`, `read`, `close` | une ligne : `str_find` (32 octets par test), un `read` par tampon de 64 Kio | idem |
 | `std.pool` | `Pool`, `pool_init`, `pool_alloc`, `pool_free`, `pool_live` : objets d'une taille, libérables un par un (liste libre) | réutiliser : 1 lecture + 1 écriture ; libérer : 4 instructions | idem |
-| `std.str` | `str_len`, `str_eq`, `str_hash` (FNV-1a), `str_find`, `str_parse_u64`, `str_copy`, `str_concat`, `str_from_u64`, `str_print` : une adresse et une longueur | `str_hash` 4 c/octet (dépendances) ; `str_find` 2 c, `str_eq` 2,5 c / 32 octets | 6 ; `str_find` 3, `str_eq` 3,5 / 32 |
+| `std.str` | `str_len`, `str_eq`, `str_hash` (FNV-1a), `str_find`, `str_parse_u64`, `str_copy`, `str_concat`, `str_from_u64`, `str_print` : des `slice<u8>` | `str_hash` 4 c/octet (dépendances) ; `str_find` 2 c, `str_eq` 2,5 c / 32 octets | 6 ; `str_find` 3, `str_eq` 3,5 / 32 |
 | `std.io` | `printf`, `puts`, `putchar`, `print_u64`, `print_i64`, `print_f32`, `print_f64` | libc | libc |
 
 - Le nombre d'accumulateurs de chaque réduction vient d'`explore` : 4 pour `sum_f32` (latence 2
@@ -2804,11 +2806,13 @@ coût par élément, pour le P-core et pour l'E-core**, vérifiés par
   le code de `malloc` lui est invisible. Les objets se suivent en mémoire dans l'ordre
   d'allocation : une liste construite d'un trait se parcourt comme un tableau, et le
   préchargeur le voit. `arena_reset` libère tout d'un coup ; pas de libération individuelle.
-- **Chaînes** (`std.str`) : une chaîne est une adresse et une longueur, passées côte à côte
-  (`str_eq(a, an, b, bn)`) ; les fonctions qui en fabriquent rendent les deux
-  (`var (s: ptr<u8>, n: u64) = str_from_u64(&ar, x)`) et écrivent dans une arène, avec un 0
-  final pour la libc. Un littéral (`"bonjour"`) est un `ptr<u8>` terminé par 0 : `str_len`
-  le mesure. Tout est écrit dans le langage, octet par octet, avec des contrats par cœur :
+- **Chaînes** (`std.str`) : une chaîne est une tranche `slice<u8>` (`str_eq(a, b)`,
+  `str_find(s, ' ')`, `str_hash(s)`) ; les fonctions qui en fabriquent en rendent une
+  (`var s: slice<u8> = str_from_u64(&ar, x)`, rax:rdx) et écrivent dans une arène, avec un 0
+  final pour la libc. Une tranche passe dans les deux registres d'une adresse suivie d'une
+  longueur : l'ancienne forme `str_eq(a, an, b, bn)` reste acceptée et donne le même
+  assembleur (vérifié sur x86 et aarch64). Un littéral (`"bonjour"`) donne une tranche de
+  longueur constante, ou un `ptr<u8>` terminé par 0 : `str_len` le mesure. Tout est écrit dans le langage, octet par octet, avec des contrats par cœur :
   `str_hash` est bornée par sa chaîne `xor` → `imul` (4 cycles par octet sur Golden Cove, 6
   sur Gracemont : la latence d'`imul`, aucun parallélisme possible) ; comparer ou chercher
   coûte environ un cycle par octet (une comparaison et un branchement par octet) ; `str_find`
@@ -3727,7 +3731,8 @@ src/cpu_lang/
   l'indice et la longueur sous `cpu-lang test`, `checks_per_iter` (#69)
 - [x] Retrait des vérifications prouvées (R1, R2 hissée avant la boucle, R3), rapport par
   accès (#70)
-- [ ] Tranches, suite : `std.str` (#71), itérateurs (#72–#75)
+- [x] `std.str` en `slice<u8>`, les appels (adresse, longueur) gardés, même assembleur (#71)
+- [ ] Tranches, suite : itérateurs (#72–#75)
 
 ## Licence
 

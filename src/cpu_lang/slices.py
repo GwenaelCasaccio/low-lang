@@ -12,6 +12,9 @@ and `a_len: u64`, in two consecutive registers (rdi:rsi, x0:x1): the platform's 
 - a local slice that is never reassigned and whose length is a constant keeps no length
   variable: `s.len` is that constant everywhere (the loop knows its trip count).
 - `@data(a.len = 1024)`, `@data(a = uniform(0, 9))`, `@data(a.offset = 4)`: the pair's parts.
+- a call may still give a slice as its two parts, `f(p, n)` for `f(a: slice<u8>)`, when the
+  number of arguments says so: the same registers, so a function moved to slices keeps its
+  callers (std.str).
 
 No conversion is implicit: a slice where a pointer is expected (or the reverse) is an error.
 
@@ -442,6 +445,9 @@ class _Fn:
             return tuple(self.expr(x, line) for x in e)
         match e:
             case s.FnCall(fn, args) if (callee := self.sigs.get(fn)) is not None and _takes_slices(callee):
+                pairs = sum(1 for p in callee.params if elem(p.kind) is not None)
+                if len(args) == len(callee.params) + pairs:  # each slice as (pointer, length): the old form
+                    return replace(e, args=tuple(self.expr(a, line) for a in args))
                 out: list[s.Expr] = []
                 for j, a in enumerate(args):
                     if j < len(callee.params) and elem(callee.params[j].kind) is not None:

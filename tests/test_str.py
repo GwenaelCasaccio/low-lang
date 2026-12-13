@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from cpu_lang import parser, testing
+from cpu_lang import codegen, parser, testing
 from cpu_lang.ir import Level
 from cpu_lang.modules import LIB
 from cpu_lang.sema import analyze
@@ -90,3 +90,57 @@ def test_hash_is_bound_by_its_dependency_chain() -> None:
     report = analyze_loop(fn, fn.loops()[0], UARCHS["golden_cove"])
     assert report.bottleneck.kind == "dépendances"
     assert 3.5 <= report.cycles_per_iter <= 4.5  # xor (1) + imul (3) per byte
+
+
+SLICES = """
+import std.str
+
+fn check_slices() -> u64 {
+    var ar: Arena
+    arena_init(&ar, 4096)
+    var bad: u64 = 0
+    var hello: slice<u8> = "bonjour"
+    if (!str_eq(hello, "bonjour")) { bad += 1 }
+    if (str_eq(hello, hello[..3])) { bad += 2 }
+    if (!str_eq(hello[..3], "bon")) { bad += 4 }
+    if (str_find(hello, 'j') != 3) { bad += 8 }
+    if (str_hash("a") != 12638187200555641996) { bad += 16 }
+    var (v: u64, used: u64) = str_parse_u64("4096 + x")
+    if (v != 4096 || used != 4) { bad += 32 }
+    var c: ptr<u8> = str_concat(&ar, hello[..3], "soir")
+    if (!str_eq(slice(c, str_len(c)), "bonsoir")) { bad += 64 }
+    var d: slice<u8> = str_from_u64(&ar, 1234509)
+    if (!str_eq(d, "1234509")) { bad += 128 }
+    if (!str_eq(d.ptr, d.len, "1234509", 7)) { bad += 256 }   // the old form: (pointer, length) pairs
+    return bad
+}
+
+test "tranches" {
+    assert(check_slices() == 0)
+}
+"""
+
+
+@needs_cc
+def test_strings_as_slices(tmp_path: Path) -> None:
+    path = tmp_path / "s.cl"
+    path.write_text(SLICES)
+    outcomes, diags, _ = testing.run(path)
+    assert not [d for d in diags if d.level is Level.ERROR], diags
+    assert [o.ok for o in outcomes] == [True], outcomes
+
+
+def _asm(src: str) -> str:
+    program, diags = analyze(parser.parse(src))
+    assert not [d for d in diags if d.level is Level.ERROR], diags
+    return "\n".join(
+        line.split("#")[0].rstrip()
+        for line in codegen.generate(program).splitlines()
+        if not line.lstrip().startswith(("#", ".loc", ".file"))
+    )
+
+
+def test_the_slice_and_the_pair_give_the_same_code() -> None:
+    pair = 'import std.str\nfn f(p: ptr<u8>, n: u64) -> bool {\n    return str_eq(p, n, "abc", 3)\n}\n'
+    sliced = 'import std.str\nfn f(s: slice<u8>) -> bool {\n    return str_eq(s, "abc")\n}\n'
+    assert _asm(pair) == _asm(sliced)
