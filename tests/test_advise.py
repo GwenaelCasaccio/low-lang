@@ -114,13 +114,14 @@ def test_the_example_four_rewrites_checked() -> None:
     kinds = [a.rewrite.kind for a in found]
     assert sorted(set(kinds)) == [
         "chargement", "constante", "déroulage", "froid", "inline", "invariant", "lecture invariante",
-        "noalias", "réduction de force", "sans branchement", "sroa", "struct", "table", "tableaux",
+        "noalias", "réduction de force", "sans branchement", "spécialisation", "sroa", "struct", "table", "tableaux",
     ]  # fmt: skip
     assert kinds.count("déroulage") == 12  # scaled_sum, weighted, tens, stamps, spread, moments: ×2, ×4
     assert found[0].rewrite.kind == "table" and found[0].gain > 0.8  # costs: 26.4 -> 2.0
     assert found[1].rewrite.kind == "sans branchement" and found[1].gain > 0.8  # clipped: 13.2 -> 1.49
     assert found[2].rewrite.kind == "constante" and found[2].gain > 0.8  # tens: div -> mul, 10 -> 1.67
-    assert found[3].rewrite.kind == "invariant" and found[3].gain > 0.4  # 2.0 -> 1.0 cycles
+    assert found[3].rewrite.kind == "spécialisation" and found[3].gain > 0.7  # histo: bucket_10, 20 -> 3.75
+    assert found[4].rewrite.kind == "invariant" and found[4].gain > 0.4  # 2.0 -> 1.0 cycles
     applied = [a for a in found if a.rewrite.diagnostic is None]
     assert all(a.ok for a in applied), [(a.rewrite.title, a.checked) for a in applied]
     (arrays,) = [a for a in found if a.rewrite.kind == "tableaux"]
@@ -1202,3 +1203,52 @@ def test_a_rare_if_is_marked_cold(tmp_path: Path) -> None:
     assert rw.function == "guarded" and rw.title.startswith("@cold sur le if ligne 15 : vrai 1.")
     assert "        var x: u64 = a[i]\n        @cold\n        if (x > lim) {\n" in rw.text
     assert a.ok and a.gain > 0.2, (a.checked, a.gain)  # Gracemont 3.18 -> 2.21 simulated; measured 3.43 -> 2.47
+
+
+SPECIAL = """
+fn bucket(x: u64, width: u64) -> u64 {
+    return x / width + x % width
+}
+
+fn shrink(x: u64, width: u64) -> u64 {
+    width = width + 1
+    var q: u64 = 0
+    q = x / width
+    return q
+}
+
+fn steps(x: u64, k: u64) -> u64 {
+    if (x < k) {
+        return 0
+    }
+    var q: u64 = 0
+    q = x / k
+    return 1 + steps(q, k)
+}
+
+@data(n = 4096, a = uniform(0, 100000))
+fn histo(a: ptr<u64>, n: u64) -> u64 {
+    var s: u64 = 0
+    var i: u64 = 0
+    while (i < n) {
+        s += bucket(a[i], 10)
+        s += shrink(a[i], 10)
+        s += steps(a[i], 10)
+        i += 1
+    }
+    return s
+}
+"""
+
+
+@needs_cc
+def test_a_constant_argument_gives_a_specialized_copy(tmp_path: Path) -> None:
+    path = tmp_path / "f.cl"
+    path.write_text(SPECIAL)
+    (a,) = advise.evaluate(path, GC, kinds={"spécialisation"})
+    # shrink writes its parameter; steps calls itself
+    rw = a.rewrite
+    assert rw.title.startswith("bucket_10 : bucket avec width = 10 à la compilation")
+    assert "\nfn bucket_10(x: u64) -> u64 {\n    comptime width = 10\n    return x / width + x % width\n}\n" in rw.text
+    assert "        s += bucket_10(a[i])\n        s += shrink(a[i], 10)\n" in rw.text
+    assert a.ok and a.gain > 0.2, (a.checked, a.gain)  # two of its divisions by a constant: multiplications

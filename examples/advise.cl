@@ -207,6 +207,22 @@ fn guarded(a: ptr<u64>, n: u64, lim: u64) -> u64 {
     return s
 }
 
+// bucket(x, 10) : width vaut toujours 10 ici, mais bucket divise par une variable
+fn bucket(x: u64, width: u64) -> u64 {
+    return x / width + x % width
+}
+
+@data(n = 4096, a = uniform(0, 100000))
+fn histo(a: ptr<u64>, n: u64) -> u64 {
+    var s: u64 = 0
+    var i: u64 = 0
+    while (i < n) {
+        s += bucket(a[i], 10)
+        i += 1
+    }
+    return s
+}
+
 test "les trois sommes" {
     var a: [u64; 4]
     a[0] = 1
@@ -243,4 +259,5 @@ test "les trois sommes" {
     assert(costs(a, 4) == 9 + 5 + 7 + 9)
     assert(moments(a, 2) == 601 + 1 + 360000)
     assert(guarded(a, 2, 500) == 1 + 1 + 600 / 7 + 1)
+    assert(histo(a, 2) == 0 + 1 + 60 + 0)
 }

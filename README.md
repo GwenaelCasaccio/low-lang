@@ -659,19 +659,20 @@ source, avec son gain simulé et ce qui l'a vérifiée. Rien ne change sans `--a
 ```
 $ cpu-lang advise examples/advise.cl
   n°   réécriture                                              boucle            c/itér.   gain   vérifiée                                     niveau
-   1   match ligne 152 : une table de 6 constantes, ...        costs:149      26.40 → 2.00   +92%   ✔ 1 test(s), 12 fonction(s) sur leurs @data  sûre
+   1   match ligne 152 : une table de 6 constantes, ...        costs:149      26.40 → 2.00   +92%   ✔ 1 test(s), 13 fonction(s) sur leurs @data  sûre
    2   x = min(x, lim) sans branchement (ligne 113) : ...      clipped:111    13.20 → 1.49   +89%   ✔ ...                                        sûre
    3   d ne change jamais : comptime d = 10 (ligne 86)         tens:87        10.00 → 1.67   +83%   ✔ ...                                        sûre
-   4   sortir scale * bias + 1 de la boucle ligne 23           scaled_sum:23   2.00 → 1.00   +50%   ✔ ...                                        sûre
-   5   acc : 2 variable(s) au lieu d'un tableau en pile ... moments:177     1.83 → 1.17   +36%   ✔ ...                                        sûre
-   6   i * a, i * b : une addition par tour au lieu d'une ...  stamps:100      2.00 → 1.51   +25%   ✔ ...                                        sûre
-   7   p : 2 champ(s) sur 3 lu(s) (value, weight), ...         weighted:35     2.31 → 2.00   +14%   ✔ 1 test(s)                                  hypothèse
-   8   out noalias, puis : lire k[0], k[1], k[2] une fois ...  rescale:126     1.32 → 1.16   +12%   ✔ ...                                        hypothèse
-   9   @inline sur clamp, appelée dans la boucle ligne 55      clamped_sum:55 16.77 → 14.96  +11%   ✔ ...                                        sûre
-  10   lire p[0].scale, p[0].bias, p[0].shift une fois, ...    affine_sum:74   1.33 → 1.20   +10%   ✔ ...                                        sûre
+   4   bucket_10 : bucket avec width = 10 à la compil...  histo:219      20.00 → 3.75   +81%   ✔ ...                                        sûre
+   5   sortir scale * bias + 1 de la boucle ligne 23           scaled_sum:23   2.00 → 1.00   +50%   ✔ ...                                        sûre
+   6   acc : 2 variable(s) au lieu d'un tableau en pile ... moments:177     1.83 → 1.17   +36%   ✔ ...                                        sûre
+   7   i * a, i * b : une addition par tour au lieu d'une ...  stamps:100      2.00 → 1.51   +25%   ✔ ...                                        sûre
+   8   p : 2 champ(s) sur 3 lu(s) (value, weight), ...         weighted:35     2.31 → 2.00   +14%   ✔ 1 test(s)                                  hypothèse
+   9   out noalias, puis : lire k[0], k[1], k[2] une fois ...  rescale:126     1.32 → 1.16   +12%   ✔ ...                                        hypothèse
+  10   @inline sur clamp, appelée dans la boucle ligne 55      clamped_sum:55 16.77 → 14.96  +11%   ✔ ...                                        sûre
+  11   lire p[0].scale, p[0].bias, p[0].shift une fois, ...    affine_sum:74   1.33 → 1.20   +10%   ✔ ...                                        sûre
    ...
-  26   struct Sample : champs du plus grand au plus petit ...  weighted:35     2.31 → 2.33    -1%   ✔ 1 test(s)                                  hypothèse
-4. sortir scale * bias + 1 de la boucle ligne 23 (calculé une fois, avant)
+  29   struct Sample : champs du plus grand au plus petit ...  weighted:35     2.31 → 2.33    -1%   ✔ 1 test(s)                                  hypothèse
+5. sortir scale * bias + 1 de la boucle ligne 23 (calculé une fois, avant)
 @@ -22,4 +22,5 @@
      var i: u64 = 0
 +    var inv0: u64 = scale * bias + 1
@@ -763,6 +764,22 @@ $ cpu-lang advise examples/advise.cl
     boucle d'origine. Sur l'E-core, rien ne change : les deux boucles chevauchent deux
     fenêtres de 32 octets, et Gracemont en charge une par cycle (voir le modèle Gracemont ;
     le modèle annonçait d'abord 2,00 → 1,20, avant que cette règle y soit).
+  - **une spécialisation** : `f(x, 10)` appelée dans une boucle, la constante toujours la
+    même à cet appel, et `f` n'écrit pas ce paramètre. On propose une copie `f_10` où le
+    paramètre devient `comptime width = 10`, et seul cet appel change. Le compilateur plie
+    alors ce à quoi le paramètre participe : une division par lui devient une
+    multiplication, un produit par 8 un décalage. C'est l'argument `constexpr` de C++ ou le
+    paramètre `const` générique de Rust. Pas de proposition pour une fonction récursive,
+    `@inline`, ou à variantes. `histo` (`examples/advise.cl`, `bucket(a[i], 10)` fait
+    `x / width + x % width`), mesuré avec `--method tsc` :
+
+    | | simulé | mesuré |
+    |---|---|---|
+    | Golden Cove | 20,00 → 3,75 | 19,89 → 4,60 |
+    | Gracemont | 18,00 → 5,01 | 17,16 → 5,07 |
+
+    `--method pmu` rend ici des chiffres faux : une boucle qui appelle une fonction ne s'y
+    mesure pas encore (#166) ;
   - **un chemin froid** : un `if` dans une boucle dont le bloc ne s'exécute presque jamais
     sur les `@data` (le simulateur compte les passages : au plus une fois sur 20) et fait
     plus qu'une instruction, ou un appel. On propose `@cold` devant : le bloc part après la
@@ -3964,6 +3981,7 @@ src/cpu_lang/
 - [x] `advise` : un `match` de constantes devient une table lue sans branchement (#24)
 - [x] `advise` : SROA, un tableau local à indices constants devient des variables (#29)
 - [x] `advise` : `@cold` proposé sur un `if` que les `@data` passent rarement (#25)
+- [x] `advise` : une copie spécialisée pour un argument constant (#26)
 - [ ] prédicteur simulé : il n'apprend pas des données rejouées d'un appel à l'autre ; le
   vrai, si (`clipped` : 13,2 simulés, 3,35 mesurés) (#160)
 - [ ] `bench --method pmu` : le noyau ignore les `@data` (motif fixe, scalaires à 0) ; une

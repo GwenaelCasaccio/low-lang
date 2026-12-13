@@ -698,6 +698,63 @@ def lookup_tables(module: s.Module, lines: list[str]) -> Iterator[Rewrite]:
             yield Rewrite("table", title, f.name, text, [top] * len(table), removed=removed)
 
 
+def _header(f: s.Function, name: str, params: tuple[s.Param, ...]) -> str:
+    args = ", ".join(f"{q.name}: {q.kind}" for q in params)
+    return f"fn {name}({args})" + (f" -> {f.ret}" if f.ret else "") + " {"
+
+
+def specializations(module: s.Module, lines: list[str]) -> Iterator[Rewrite]:
+    """`f(x, 4)` called in a loop, the 4 a constant at every call of this site, f's parameter
+    never written in f: a copy `f_4` with `comptime d = 4` in place of the parameter. The
+    compiler folds what d takes part in (a division by d: a multiplication; d * 8: a shift).
+    Like a constexpr / const-generic argument; only this call site changes."""
+    functions = {f.name: f for f in _own_functions(module)}
+    taken = {g.name for g in module.globals} | set(functions)
+    seen: set[tuple[str, int, int]] = set()
+    for g in _own_functions(module):
+        for loop in _loops(g.body):
+            for st in _simple(loop.body):
+                calls = [n for n in _nodes(_value(st)) if isinstance(n, s.FnCall) and n.via is None]
+                if len(calls) != 1 or not _alone(lines, st):
+                    continue
+                (call,) = calls
+                f = functions.get(call.fn)
+                if f is None or f is g or f.inline or f.only or f.expects or f.hot or f.data:
+                    continue
+                if any(isinstance(n, s.FnCall) and n.fn == f.name for n in _nodes(f.body)):
+                    continue  # recursive
+                if _code(lines[f.line - 1]) != _header(f, f.name, f.params):
+                    continue  # pins, noalias, align: written another way
+                end = _braced(lines, f.line)
+                if end is None:
+                    continue
+                written = effects.written(f) or set()
+                addressed = {
+                    n.target.ident for n in _nodes(f.body) if isinstance(n, s.Ref) and isinstance(n.target, s.Name)
+                }
+                for k, (arg, p) in enumerate(zip(call.args, f.params, strict=False)):
+                    if not isinstance(arg, s.Imm) or p.kind not in INTEGER_KINDS | {"u8", "u16", "i8", "i16"}:
+                        continue
+                    if p.name in written or p.name in addressed or (f.name, k, arg.value) in seen:
+                        continue
+                    seen.add((f.name, k, arg.value))
+                    name = f"{f.name}_{arg.value}"
+                    while name in taken:
+                        name += "_"
+                    rest = tuple(q for q in f.params if q is not p)
+                    body = lines[f.line : end]  # its statements and the closing brace
+                    pad = _indent(lines[f.line]) if f.line < end - 1 else "    "
+                    copy = ["", _header(f, name, rest), f"{pad}comptime {p.name} = {arg.value}", *body]
+                    new = _replace(st, call, s.FnCall(name, tuple(a for j, a in enumerate(call.args) if j != k)))
+                    changes = {st.line: [_indent(lines[st.line - 1]) + str(new)]}
+                    out = _edit(lines, changes, {})
+                    added = out.rstrip("\n").split("\n")
+                    added[end:end] = copy
+                    text = "\n".join(added) + "\n"
+                    title = f"{name} : {f.name} avec {p.name} = {arg.value} à la compilation, appelée ligne {st.line}"
+                    yield Rewrite("spécialisation", title, g.name, text, [end + 1] * len(copy))
+
+
 RARE = 0.05  # an if true at most once in 20 turns: its block is the cold path
 
 
@@ -1915,6 +1972,7 @@ def evaluate(path: Path, ua: Uarch, *, kinds: set[str] | None = None) -> list[Ad
         *lookup_tables(module, lines),
         *scalar_replacements(module, lines),
         *cold_paths(module, lines, original),
+        *specializations(module, lines),
         *unswitches(module, lines),
         *dead_code(module, lines),
         *divisions(module, lines),
