@@ -9,7 +9,9 @@ measured throughput: `add` 0.25 -> 4 ALUs, `imul` 0.5 -> 2, `vaddps ymm`
 
 Structure (Intel optimization manual, Chips and Cheese):
   - no uop cache: two clusters of 3 decoders; a cluster starts a new block
-    after a taken branch, so straight-line code decodes at 3 per cycle;
+    after a taken branch, so straight-line code decodes at 3 per cycle; one
+    aligned 32-byte window fetched per cycle (measured: a 6-instruction loop
+    in one window 1.61 cycles per iteration, across two 2.00);
   - allocation 5 wide, retirement 8, ROB 256;
   - 128-bit vector units and load/store paths: a ymm operation is 2 uops,
     a ymm load or store 2 accesses;

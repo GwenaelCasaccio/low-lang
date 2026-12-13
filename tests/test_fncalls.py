@@ -318,7 +318,7 @@ def _chain(depth: int) -> str:
     return "\n".join(out)
 
 
-@pytest.mark.parametrize(("depth", "golden_cove", "gracemont"), [(0, 1.5, 3.0), (2, 3.5, 8.0), (4, 5.5, 16.0)])
+@pytest.mark.parametrize(("depth", "golden_cove", "gracemont"), [(0, 1.5, 4.0), (2, 3.5, 8.0), (4, 5.5, 16.0)])
 def test_nested_calls_per_core(depth: int, golden_cove: float, gracemont: float) -> None:
     # measured (perf stat, i7-1260P, the other hyperthread idle): Golden Cove 1.36, 4.02, 6.02, all
     # from the LSD; Gracemont 4.01, 8.02, 16.0: each `sub rsp, 8` / `add rsp, 8` after a call or
@@ -333,8 +333,8 @@ def test_nested_calls_per_core(depth: int, golden_cove: float, gracemont: float)
     assert r.cycles_per_iter == pytest.approx(golden_cove, abs=0.1)
     r = analyze_loop(deep, deep.loops()[0], GRACEMONT, program=program)
     assert r.cycles_per_iter == pytest.approx(gracemont, abs=0.1)
-    if depth >= 2:
-        assert r.bottleneck.kind == "dépendances"
+    if depth >= 2:  # at depth 2 the front-end (one fetch window a cycle) ties at 8 cycles
+        assert r.bottleneck.kind == "dépendances" or (depth == 2 and r.bottleneck.kind == "front-end")
         assert any("stack engine" in n for li in r.body for n in li.notes)
 
 

@@ -62,8 +62,9 @@ def test_no_macro_fusion(examples: Path) -> None:
 
 def test_clustered_decoders(examples: Path) -> None:
     r = _reports(examples, "frontend.cl")
-    # one block of 7 instructions per iteration: 3/cycle per cluster, two clusters in turn
-    assert r["falls_through"].cycles_per_iter == pytest.approx(1.5, abs=0.05)
+    # one block of 7 instructions per iteration, across two 32-byte windows: one window fetched
+    # per cycle (measured 2.93: the model is still short of it)
+    assert r["falls_through"].cycles_per_iter == pytest.approx(2.0, abs=0.05)
     # two blocks per iteration: the predictor hands out one block per cycle
     assert r["jumps_over"].cycles_per_iter == pytest.approx(2.0, abs=0.05)
     assert r["falls_through"].footprint is not None and r["falls_through"].footprint.dsb_uops == 0
@@ -80,3 +81,37 @@ def test_bench_pins_on_e_cores() -> None:
     _, cpus = performance_cores(GRACEMONT.pmu_device)
     _, p_cpus = performance_cores()
     assert cpus and not set(cpus) & set(p_cpus)
+
+
+WINDOWS = """
+@data(n = 4096, a = uniform(0, 255))
+fn across(a: ptr<u64>, n: u64) -> u64 {
+    var x0: u64 = 0
+    var x1: u64 = 0
+    var x2: u64 = 0
+    var i: u64 = 0
+    while (i < n) {
+        x0 = a[0]
+        x1 = x1 + 1
+        x2 = x2 + 1
+        i += 1
+    }
+    return i + x0 + x1 + x2
+}
+"""
+
+
+def test_a_loop_across_two_fetch_windows() -> None:
+    # 6 instructions, 20 bytes from +16: two aligned 32-byte windows, one fetched per cycle.
+    # Measured on an i7-1260P E-core (perf, 4096 iterations): 2.00 cycles per iteration, with 0
+    # to 3 of the instructions loads (simulated 1.20 to 1.66 before the windows were modeled)
+    from cpu_lang.sim import analyze_loop
+    from cpu_lang.uarch import GRACEMONT
+
+    from .conftest import compile_ok
+
+    program = compile_ok(WINDOWS)
+    fn = program.function("across")
+    assert fn is not None
+    r = analyze_loop(fn, fn.loops()[0], GRACEMONT, program=program)
+    assert r.cycles_per_iter == pytest.approx(2.0, abs=0.05)

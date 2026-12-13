@@ -305,40 +305,65 @@ class FrontEnd:
         return self.way_cache.access(way)
 
     def _clusters(self, room: int) -> list[int]:
-        """Clustered decoders (Gracemont). The code is cut into blocks at taken branches; the
-        branch predictor hands out one block per cycle, to the clusters in turn; each cluster
-        decodes `decode_width` instructions of its block per cycle. Delivery is in order."""
+        """Clustered decoders (Gracemont). The code is cut into blocks at taken branches, and
+        each block into chunks at the end of each aligned `fetch_bytes` window (an instruction
+        crossing it goes with the next one). The branch predictor hands out one chunk per
+        cycle; a block goes to the clusters in turn, all its chunks to the same one; each
+        cluster decodes `decode_width` instructions of its block per cycle. Delivery is in
+        order. Measured on an i7-1260P E-core: 6 instructions in one 32-byte window, 1.61 cycles
+        per iteration (its ALU ports); the same across two windows, 2.00, with or without loads
+        and stores (the second window waits a cycle); 12 instructions in two windows, 2.77."""
         if not hasattr(self, "_ready"):
-            self._ready = [False] * len(self.stream)
-            self._starts = [0] + [k + 1 for k in range(len(self.stream)) if self.taken[k] or self.stop[k]]
-            self._cluster: list[tuple[int, int] | None] = [None] * self.ua.decode_clusters  # (next pos, end)
-            self._next_block = 0
-            self._next_stop = [len(self.stream)] * (len(self.stream) + 1)  # first stop at or after k
-            for k in range(len(self.stream) - 1, -1, -1):
+            n = len(self.stream)
+            self._ready = [False] * n
+            # the window holding each entry's end: at most 15 bytes an instruction, the rest of a
+            # span is the alignment padding after it (a ret before the next function)
+            window = [
+                None
+                if (span := self.unit[idx].span) is None
+                else (min(span[1], span[0] + 15 * self.unit[idx].instrs) - 1) // self.ua.fetch_bytes
+                for _, idx in self.stream
+            ]
+            cut = [self.taken[k] or self.stop[k] for k in range(n)]
+            self._starts = [0] + [
+                k + 1
+                for k in range(n)
+                if cut[k] or (k + 1 < n and window[k] is not None and window[k + 1] != window[k])
+            ]
+            block, self._block = 0, []  # the block of each chunk
+            for j, start in enumerate(self._starts):
+                if j and start > 0 and cut[start - 1]:
+                    block += 1
+                self._block.append(block)
+            self._queues: list[list[tuple[int, int, int]]] = [[] for _ in range(self.ua.decode_clusters)]
+            self._next_block = 0  # the next chunk to hand out
+            self._next_stop = [n] * (n + 1)  # first stop at or after k
+            for k in range(n - 1, -1, -1):
                 self._next_stop[k] = k if self.stop[k] else self._next_stop[k + 1]
-        # the predictor hands out one block per cycle (never beyond a mispredicted branch)
+        # the predictor hands out one chunk per cycle (never beyond a mispredicted branch), to
+        # the cluster of its block, when that cluster has room for it (one chunk waiting)
         barrier = self._next_stop[self.pos]
-        for c, cur in enumerate(self._cluster):
-            if cur is None and self._next_block < len(self._starts):
-                start = self._starts[self._next_block]
-                if start >= len(self.stream) or start > barrier:
-                    break
-                end = (
-                    self._starts[self._next_block + 1] if self._next_block + 1 < len(self._starts) else len(self.stream)
-                )
-                self._cluster[c] = (start, end)
+        j = self._next_block
+        if j < len(self._starts) and self._starts[j] < len(self.stream) and self._starts[j] <= barrier:
+            queue = self._queues[self._block[j] % len(self._queues)]
+            if len(queue) < 2:
+                end = self._starts[j + 1] if j + 1 < len(self._starts) else len(self.stream)
+                queue.append((self._starts[j], end, self._block[j]))
                 self._next_block += 1
-                break
-        for c, cur in enumerate(self._cluster):
-            if cur is None:
-                continue
-            p, end = cur
+        for queue in self._queues:
             decoded = 0
-            while p < end and decoded + self.unit[self.stream[p][1]].instrs <= self.ua.decode_width:
-                self._ready[p] = True
-                decoded += self.unit[self.stream[p][1]].instrs
-                p += 1
-            self._cluster[c] = (p, end) if p < end else None
+            while queue:
+                p, end, blk = queue[0]
+                while p < end and decoded + self.unit[self.stream[p][1]].instrs <= self.ua.decode_width:
+                    self._ready[p] = True
+                    decoded += self.unit[self.stream[p][1]].instrs
+                    p += 1
+                if p < end:
+                    queue[0] = (p, end, blk)
+                    break
+                queue.pop(0)
+                if not queue or queue[0][2] != blk:
+                    break  # the next chunk is another block: the next cycle
         out: list[int] = []
         while self.pos < len(self.stream) and self._ready[self.pos]:
             if not self._fetched():

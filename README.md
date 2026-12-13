@@ -750,13 +750,12 @@ $ cpu-lang advise examples/advise.cl
     | | simulé | mesuré |
     |---|---|---|
     | Golden Cove | 2,00 → 1,00 | 1,17–1,25 → 1,07 |
-    | Gracemont | 2,00 → 1,20 | 2,24 → 2,24 |
+    | Gracemont | 1,99 → 2,00 | 2,24 → 2,24 |
 
     Le branchement est toujours bien prédit : le P-core le paie peu, et le modèle surestime la
-    boucle d'origine. Sur l'E-core, rien ne change. Ces boucles d'une lecture, d'une
-    écriture et de quelques calculs plafonnent vers 2 cycles par tour (`copy3`, mesuré 2,0 à 2,3,
-    simulé 1,20), alors que des boucles d'additions seules concordent (2,00 contre 2,00, 2,77
-    contre 2,75) : un écart du modèle de Gracemont, à comprendre.
+    boucle d'origine. Sur l'E-core, rien ne change : les deux boucles chevauchent deux
+    fenêtres de 32 octets, et Gracemont en charge une par cycle (voir le modèle Gracemont ;
+    le modèle annonçait d'abord 2,00 → 1,20, avant que cette règle y soit).
   - **un appel pur hors de la boucle** : `scale_of(k, m)` dans une boucle, `scale_of` pure
     (`effects.py` : ni écriture mémoire, ni globale écrite, ni assembleur, elle et ce qu'elle
     appelle), ses arguments inchangés par la boucle : appelée une fois, avant. Elle ne doit
@@ -3396,6 +3395,22 @@ llvm-mca `-mcpu=gracemont` annonce 6,0, mais uops.info mesure un débit d'un `vm
 par cycle). `falls_through` (`examples/frontend.cl`) passe de 1,0 à 1,5 : un bloc de
 7 instructions se décode à 3 par cycle et par grappe, et les deux grappes se relaient.
 
+**Une fenêtre de 32 octets par cycle.** Une boucle de 6 instructions (20 octets à partir de
++16) était simulée entre 1,20 et 1,66 cycle par tour ; mesurée (compteurs, CPU 10), elle
+en fait 2,00, avec 0, 1, 2 ou 3 lectures parmi ses instructions. La même boucle, placée à
++32, donc dans une seule fenêtre de 32 octets alignée, mesure 1,61 (ses ports ALU). C'est
+le chargement : une fenêtre alignée de 32 octets par cycle. Le modèle coupe donc chaque bloc
+(jusqu'au saut pris suivant) en morceaux aux frontières de fenêtre, et le prédicteur en
+distribue un par cycle. Tous les morceaux d'un bloc vont à la même grappe ; un saut pris
+fait passer à l'autre. Le remplissage d'alignement qui suit un `ret` n'est pas compté : une
+instruction fait au plus 15 octets. Sur 43 fonctions mesurées sur l'E-core (exemples et
+sondes), l'écart médian entre simulé et mesuré passe de 18,9 % à 11,0 % : 17 se
+rapprochent, 3 s'éloignent. Ce sont `count_random` et `count_declared` (déjà loin : 10,6
+simulés pour 2,9 mesurés), et `sum_checked` (3,47 → 3,00 pour 3,60). La chaîne d'appels de
+`test_nested_calls_per_core` tombe juste : 4, 8, 16 cycles pour 4,01, 8,02, 16,0 mesurés
+(l'ancien modèle donnait 3 à la profondeur 0). `falls_through` reste court : 1,99 simulé,
+2,93 mesuré.
+
 ### D'où viennent les coûts
 
 Les uops, ports, latences et slots de renommage viennent des **mesures
@@ -3771,8 +3786,11 @@ src/cpu_lang/
   `scale_of` → `imul` qui n'existe pas (6,00 simulé au lieu de 2,32). L'interpréteur suit
   maintenant les appels d'avant la boucle (`bench` mesure aussi ces fonctions), et sans
   exécution, une boucle en ligne droite passe dans chaque appelée là où elle est appelée
-- [ ] modèle Gracemont : une boucle qui lit, calcule et écrit (`copy3`) mesurée vers 2,0
-  cycles par tour, simulée 1,20
+- [x] modèle Gracemont : une fenêtre de 32 octets chargée par cycle (une boucle à cheval sur
+  deux fenêtres : 2,00 mesuré, 1,20 simulé avant), un bloc reste dans sa grappe ; écart
+  médian sur 43 fonctions mesurées 18,9 % → 11,0 %
+- [ ] modèle Gracemont : `falls_through` (1,99 simulé, 2,93 mesuré), `sum_checked` (3,00,
+  3,60), `count_random` (10,7, 2,9), `xor_load` (1,62, 1,37)
 - [x] `advise` : trois niveaux, sûre / hypothèse (confirmée par `--apply`) / explication (ce
   que le compilateur fait déjà : la division par une constante) (#10)
 - [x] `advise`, infrastructure : alias (`alias.py` : non / peut / certain, par `noalias`, types
