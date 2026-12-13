@@ -270,6 +270,79 @@ def invariants(module: s.Module, lines: list[str]) -> Iterator[Rewrite]:
                 )
 
 
+def _hoistable(name: str, module: s.Module, summary: dict[str, effects.Summary]) -> str | None:
+    """Can a call to name leave a loop: "const" (reads no memory, no global), "pure" (reads
+    memory: only if the loop writes none), None. Pure, no trap, and certain to end (neither
+    recursive nor with a loop, it and what it calls): run before a loop that may not turn, it
+    must not trap nor hang."""
+    own = {f.name: f for f in _own_functions(module)}
+    if name not in own or name not in summary:
+        return None
+    sm = summary[name]
+    reached = {name, *sm.effects.calls}
+    if not sm.pure or sm.effects.traps or name in sm.effects.calls or own[name].ret not in SCALARS:
+        return None
+    if any(c not in own or next(_loops(own[c].body), None) is not None for c in reached):
+        return None
+    globals_ = {g.name for g in module.globals if not g.const}
+    reads_globals = any(isinstance(n, s.Name) and n.ident in globals_ for c in reached for n in _nodes(own[c].body))
+    return "const" if sm.const and not reads_globals else "pure"
+
+
+def _same_pointer(e: object, kinds: dict[str, str], written: set[str]) -> bool:
+    """A pointer the loop never changes (what it points to may change: `calm` decides)."""
+    return isinstance(e, s.Name) and e.ident not in written and kinds.get(e.ident, "").startswith("ptr")
+
+
+def pure_calls(module: s.Module, lines: list[str]) -> Iterator[Rewrite]:
+    """`g(k, m)` in a loop, g pure (effects.py: no store, no global written, no assembly), its
+    arguments unchanged by the loop: called once, before. A g that reads memory (or a global)
+    only from a loop that writes none (no store, no call that could, no global assigned)."""
+    summary = effects.function_effects(module)
+    globals_ = {g.name for g in module.globals}
+    own = {f.name: f for f in _own_functions(module)}
+    for f in own.values():
+        if effects.of(f.body).addresses:
+            continue  # &x: a call could write x
+        kinds = _kinds(f)
+        for loop in _loops(f.body):
+            written = _assigned(loop)
+            if written is None:
+                continue
+            e = effects.of(loop)
+            calm = (
+                not (e.stores or e.raw or e.opaque)
+                and all(summary.get(c) is not None and summary[c].pure for c in e.calls)
+                and not written & globals_
+            )
+            body = (*loop.body, *(loop.latch if isinstance(loop, s.Loop) else ()))
+            found: dict[s.FnCall, list[s.Assign | s.VarDecl]] = {}
+            for st in _simple(body):
+                if not _alone(lines, st):
+                    continue
+                for n in _nodes(_value(st)):
+                    if (
+                        isinstance(n, s.FnCall)
+                        and n.via is None
+                        and n.mode is None
+                        and all(_invariant(a, kinds, written) or _same_pointer(a, kinds, written) for a in n.args)
+                        and (kind := _hoistable(n.fn, module, summary)) is not None
+                        and (kind == "const" or calm)
+                    ):
+                        found.setdefault(n, []).append(st)
+            for call, users in found.items():
+                name = _fresh(f, f"{call.fn}_v", set())
+                at = loop.line
+                indent = _indent(lines[at - 1])
+                ret = own[call.fn].ret
+                changes = {
+                    st.line: [_indent(lines[st.line - 1]) + str(_replace(st, call, s.Name(name)))] for st in users
+                }
+                text = _edit(lines, changes, {at: [f"{indent}var {name}: {ret} = {call}"]})
+                title = f"appeler {call} une fois, avant la boucle ligne {loop.line} ({call.fn} est pure)"
+                yield Rewrite("appel pur", title, f.name, text, [at])
+
+
 def _reads(node: object) -> list[s.Index]:
     return [n for n in _nodes(node) if isinstance(n, s.Index)]
 
@@ -1132,6 +1205,7 @@ def evaluate(path: Path, ua: Uarch, *, kinds: set[str] | None = None) -> list[Ad
         *tails(module, lines),
         *unrolls(module, lines),
         *arrays(module, lines),
+        *pure_calls(module, lines),
         *unswitches(module, lines),
         *dead_code(module, lines),
         *divisions(module, lines),

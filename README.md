@@ -757,6 +757,14 @@ $ cpu-lang advise examples/advise.cl
     écriture et de quelques calculs plafonnent vers 2 cycles par tour (`copy3`, mesuré 2,0 à 2,3,
     simulé 1,20), alors que des boucles d'additions seules concordent (2,00 contre 2,00, 2,77
     contre 2,75) : un écart du modèle de Gracemont, à comprendre.
+  - **un appel pur hors de la boucle** : `scale_of(k, m)` dans une boucle, `scale_of` pure
+    (`effects.py` : ni écriture mémoire, ni globale écrite, ni assembleur, elle et ce qu'elle
+    appelle), ses arguments inchangés par la boucle : appelée une fois, avant. Elle ne doit
+    ni piéger (pas de division), ni pouvoir ne pas finir (ni récursion, ni boucle) : elle
+    s'exécute désormais même quand la boucle ne tourne pas. Une fonction qui lit la mémoire
+    ou une globale (`first(a)`, `k + G`) seulement depuis une boucle qui n'écrit ni mémoire, ni
+    globale, ni n'appelle ce qui le pourrait. `sum_scaled` : 3,50 → 2,00 cycles par tour
+    simulés ;
   - **le code mort** : une écriture dont aucune lecture ne voit la valeur (`dataflow.py` :
     `x` réécrite avant d'être lue, `t` lue par personne) est retirée, si la calculer ne change
     rien d'autre (ni écriture mémoire, ni appel, ni assembleur, ni division qui pourrait
@@ -3756,6 +3764,11 @@ src/cpu_lang/
   branche (#19)
 - [x] `advise` : le code mort, écritures mortes (point fixe) et lignes après return / break /
   continue (#13)
+- [x] `advise` : sortir un appel pur de la boucle (#27)
+- [ ] simulateur : une fausse chaîne portée à travers un appel. `s += a[i] * scale_of(k, m)`
+  puis `s += first_v0` (`first_v0` dans rbx, calculé avant la boucle) : simulé 6,00, chaîne
+  `imul rsi` → `imul rax, m` (dans `scale_of`) → `add rax, 3`, alors que `mov rsi, rcx` la
+  coupe à chaque tour ; la même boucle avec `first(a)` appelée dedans : 3,50
 - [ ] modèle Gracemont : une boucle qui lit, calcule et écrit (`copy3`) mesurée vers 2,0
   cycles par tour, simulée 1,20
 - [x] `advise` : trois niveaux, sûre / hypothèse (confirmée par `--apply`) / explication (ce

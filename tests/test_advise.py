@@ -520,3 +520,81 @@ def test_dead_code_removed_is_checked(tmp_path: Path) -> None:
     path.write_text(DEAD)
     (a,) = advise.evaluate(path, GC, kinds={"code mort"})
     assert a.ok and a.gain > 0.5, (a.checked, a.gain)  # the multiplications gone from the loop
+
+
+PURE = """
+global G: u64 = 3
+
+fn scale_of(k: u64, m: u64) -> u64 {
+    return k * m + 3
+}
+
+fn first(a: ptr<u64>) -> u64 {
+    return a[0] * 2
+}
+
+fn with_global(k: u64) -> u64 {
+    return k + G
+}
+
+fn halve(k: u64, d: u64) -> u64 {
+    var q: u64 = 0
+    q = k / d
+    return q
+}
+
+fn walk(k: u64) -> u64 {
+    var t: u64 = 0
+    while (t < k) {
+        t += 1
+    }
+    return t
+}
+
+@data(n = 1024, k = 2, m = 3, a = uniform(0, 255))
+fn sum_scaled(a: ptr<u64>, n: u64, k: u64, m: u64) -> u64 {
+    var s: u64 = 0
+    var i: u64 = 0
+    while (i < n) {
+        s += a[i] * scale_of(k, m)
+        s += first(a) + with_global(k) + halve(k, m) + walk(k)
+        i += 1
+    }
+    return s
+}
+
+@data(n = 1024, a = uniform(0, 255))
+fn fill(a: ptr<u64>, n: u64, k: u64) {
+    var i: u64 = 1
+    while (i < n) {
+        a[i] = first(a) + scale_of(k, i) + with_global(k)
+        G = i
+        i += 1
+    }
+}
+
+test "sum_scaled" {
+    var a: [u64; 2]
+    a[0] = 1
+    a[1] = 2
+    assert(sum_scaled(a, 2, 2, 3) == 9 + 18 + 2 * (2 + 3 + 0 + 2))
+}
+"""
+
+
+def test_a_pure_call_leaves_the_loop() -> None:
+    found = {r.title.split(" ")[1]: r for r in _found(PURE, "pure_calls")}
+    assert set(found) == {"scale_of(k,", "first(a)", "with_global(k)"}, list(found)
+    rw = found["scale_of(k,"]
+    assert "    var scale_of_v0: u64 = scale_of(k, m)\n    while (i < n) {\n" in rw.text
+    assert "s += a[i] * scale_of_v0" in rw.text and rw.level == "sûre"
+    # halve: a division (may trap); walk: a loop (may not end); in fill: stores and a global
+    # written (first reads memory, with_global reads G), scale_of(k, i): i changes
+
+
+@needs_cc
+def test_a_pure_call_hoisted_is_checked(tmp_path: Path) -> None:
+    path = tmp_path / "p.cl"
+    path.write_text(PURE)
+    found = advise.evaluate(path, GC, kinds={"appel pur"})
+    assert len(found) == 3 and all(a.ok for a in found), [(a.rewrite.title, a.checked) for a in found]
