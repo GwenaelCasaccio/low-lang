@@ -3704,6 +3704,9 @@ src/cpu_lang/
 - [x] `advise` : le déroulage (×2, ×4, sommes entières coupées en parties)
 - [x] `advise` : la structure de tableaux, appliquée avec ses appelants (diagnostic sinon)
 - [x] `advise` : le déroulage des sommes flottantes, vérifié à une tolérance près
+- [x] `advise`, infrastructure : un module d'effets commun (`effects.py` : écritures, lectures et
+  écritures mémoire, appels, assembleur, pièges, `&x` ; fonctions pures et `const` à travers
+  les appels) (#5)
 - [x] Défauts en rafales : le coût ne dépend plus de la phase de la fenêtre mesurée ; prefetcher
   de page suivante sur Golden Cove
 - [x] Gracemont : la structure de 16 octets mesurée plus lente venait de `lea r, [i*2]` (sans

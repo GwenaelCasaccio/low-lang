@@ -33,7 +33,7 @@ from dataclasses import dataclass, field
 from importlib.resources import files
 from pathlib import Path
 
-from cpu_lang import bench, codegen, exprs, parser, sema, testing, variants
+from cpu_lang import bench, codegen, effects, exprs, parser, sema, testing, variants
 from cpu_lang import syntax as s
 from cpu_lang.ir import LabelOp, Level, Program
 from cpu_lang.sim import analyze_loop
@@ -174,18 +174,7 @@ def _edit(lines: list[str], changes: dict[int, list[str]], inserted: dict[int, l
 
 def _assigned(loop: Looping) -> set[str] | None:
     """Names a loop writes; None when it cannot be known (raw instructions)."""
-    names: set[str] = set()
-    for n in _nodes(loop):
-        match n:
-            case s.Instr():
-                return None
-            case s.Assign(target=s.Name(ident)):
-                names.add(ident)
-            case s.Assign(target=s.Values(items)):
-                names |= {i.ident for i in items if isinstance(i, s.Name)}
-            case s.VarDecl(name=name):
-                names.add(name)
-    return names
+    return effects.written(loop)
 
 
 def _invariant(e: object, kinds: dict[str, str], written: set[str]) -> bool:
@@ -233,7 +222,7 @@ def invariants(module: s.Module, lines: list[str]) -> Iterator[Rewrite]:
     for f in _own_functions(module):
         if any(isinstance(n, s.OverflowMode) and n.mode == "check" for n in _nodes(f.body)):
             continue  # a hoisted + would trap where the loop never runs
-        if any(isinstance(n, s.Ref) for n in _nodes(f.body)):
+        if effects.of(f.body).addresses:
             continue  # &x: a call could write x
         kinds = _kinds(f)
         for loop in _loops(f.body):
@@ -273,11 +262,7 @@ def _reads(node: object) -> list[s.Index]:
 
 def _breaks(st: s.Stmt) -> bool:
     """A store, a call, raw code: the memory may change."""
-    if isinstance(st, s.Assign) and not isinstance(st.target, s.Name):
-        return True
-    return any(isinstance(n, (s.FnCall, s.Instr, s.Atomic, s.CallStmt, s.Mem)) for n in _nodes(st)) or not isinstance(
-        st, (s.Assign, s.VarDecl)
-    )
+    return effects.changes_memory(st)
 
 
 def _element(module: s.Module, kinds: dict[str, str], idx: s.Index) -> str | None:
@@ -783,7 +768,7 @@ def unrolls(module: s.Module, lines: list[str]) -> Iterator[Rewrite]:
                 or _code(lines[loop.line - 1]) != f"while ({loop.cond}) {{"
             ):
                 continue
-            if any(isinstance(n, (s.FnCall, s.Instr)) for n in _nodes(body)):
+            if (e := effects.of(body)).calls or e.opaque or e.raw:
                 continue  # a call is not repeated: inline it first
             end = _end_of(lines, loop.line)
             if end is None:
