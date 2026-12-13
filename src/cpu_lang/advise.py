@@ -800,6 +800,110 @@ def devirtualizations(module: s.Module, lines: list[str]) -> Iterator[Rewrite]:
             yield Rewrite("dévirtualisation", title, f.name, text)
 
 
+FLOATS = {"f32", "f64"}
+
+
+def _idiom(st: s.Stmt, i: str, kinds: dict[str, str]) -> tuple[str, str, str, str] | None:
+    """The one statement of a loop over a[i], a reduction written by hand: (form, array, the
+    variable it updates, the filter or the min/max). count: `if (a[i] > c) { k += 1 }`;
+    sum: `s += a[i]`; max / min: `m = max(m, a[i])`."""
+
+    def element(e: object) -> str | None:
+        if isinstance(e, s.Index) and e.index == s.Name(i) and e.field is None:
+            kind = kinds.get(e.base, "")
+            if kind in ("ptr<f32>", "ptr<f64>"):
+                return e.base
+        return None
+
+    match st:
+        case s.If(
+            cond=s.Cond(lhs=lhs, op=op, rhs=rhs), then=(s.Assign(target=s.Name(k), op="+", value=s.Imm(1)),), orelse=()
+        ):
+            a = element(lhs)
+            if a is None or op not in ("<", "<=", ">", ">=") or s.Name(i) in _nodes(rhs) or isinstance(rhs, s.Index):
+                return None
+            if not (isinstance(rhs, (s.Imm, s.FloatLit)) or (isinstance(rhs, s.Name) and rhs.ident != k)):
+                return None
+            return "count", a, k, f"x {op} {rhs}"
+        case s.Assign(target=s.Name(v), op="+", value=value) if (a := element(value)) is not None:
+            return "sum", a, v, ""
+        case s.Assign(target=s.Name(v), op="", value=s.BinOp(op=("max" | "min") as op, lhs=s.Name(w), rhs=value)) if (
+            w == v and (a := element(value)) is not None
+        ):
+            return op, a, v, ""
+    return None
+
+
+def idioms(module: s.Module, lines: list[str]) -> Iterator[Rewrite]:
+    """A loop over a float array written by hand that one of the language's reductions does:
+    count (`if (a[i] > c) { k += 1 }`), sum (`s += a[i]`), max / min (`m = max(m, a[i])`). The
+    reduction is generated vectorized (8 f32 or 4 f64 per turn, masks for a filter), on a slice
+    `slice(a, n)`. A sum adds in another order: the rounding changes (a hypothesis)."""
+    for f in _own_functions(module):
+        kinds = _kinds(f)
+        for block in _blocks(f.body):
+            for k, loop in enumerate(block):
+                if not isinstance(loop, s.While) or k == 0 or len(loop.body) != 2:
+                    continue
+                first = block[k - 1]
+                step = loop.body[-1]
+                if not (isinstance(first, s.VarDecl) and first.init == s.Imm(0) and first.kind == "u64"):
+                    continue
+                i = first.name
+                if step != s.Assign(s.Name(i), "+", s.Imm(1), step.line):
+                    continue
+                cond = loop.cond
+                if not (
+                    isinstance(cond, s.Cond)
+                    and cond.lhs == s.Name(i)
+                    and cond.op == "<"
+                    and isinstance(cond.rhs, s.Name)
+                ):
+                    continue
+                n = cond.rhs.ident
+                found = _idiom(loop.body[0], i, kinds)
+                if found is None:
+                    continue
+                form, a, v, extra = found
+                elem = kinds[a][4:-1]
+                if form != "count" and kinds.get(v) != elem:
+                    continue
+                if any(s.Name(i) in _nodes(st) for st in block[k + 1 :]):
+                    continue  # i read after the loop
+                end = _braced(lines, loop.line)
+                if end is None or _code(lines[loop.line - 1]) != f"while ({cond}) {{":
+                    continue
+                taken: set[str] = set()
+                xs, r = _fresh(f, "xs", taken), _fresh(f, form, taken)
+                pad = _indent(lines[loop.line - 1])
+                kind = "u64" if form == "count" else elem
+                zero = "0" if form == "count" else "0.0"
+                call = {
+                    "count": f"count(x in {xs} if {extra})",
+                    "sum": f"sum(x in {xs}) x",
+                    "max": f"max(x in {xs}) x",
+                    "min": f"min(x in {xs}) x",
+                }[form]
+                join = f"{v} += {r}" if form in ("count", "sum") else f"{v} = {form}({v}, {r})"
+                new = [
+                    f"var {xs}: slice<{elem}> = slice({a}, {n})",
+                    f"var {r}: {kind} = {zero}",
+                    f"{r} = {call}",
+                    join,
+                ]
+                out = [*lines[: loop.line - 1], *(pad + x for x in new), *lines[end:]]
+                text = "\n".join(out) + "\n"
+                grown = len(new) - (end - loop.line + 1)
+                inserted = [loop.line + 1] * grown if grown > 0 else []
+                removed = [end + 1] * -grown if grown < 0 else []
+                lanes = 8 if elem == "f32" else 4
+                title = f"la boucle ligne {loop.line} est un {form} : {call}, {lanes} éléments par tour"
+                yield Rewrite(
+                    "idiome", title, f.name, text, inserted, removed=removed, rounding=form == "sum",
+                    moved={loop.line: loop.line + 2},
+                )  # fmt: skip
+
+
 RARE = 0.05  # an if true at most once in 20 turns: its block is the cold path
 
 
@@ -1727,8 +1831,12 @@ def _compile(text: str, path: Path, ua: Uarch, functions: set[str] | None) -> Co
                 r = analyze_loop(fn, loop, ua, SIMULATED, program=program)
             except Exception:  # a loop the model cannot simulate: no gain to show for it
                 continue
-            costs[(fn.name, loop.line)] = r.cycles_per_iter
-            misses[(fn.name, loop.line)] = r.mispredicts_per_iter
+            role = getattr(loop, "role", "")
+            if "reste" in role and (fn.name, loop.line) in costs:
+                continue  # a generated loop's remainder: its main loop speaks for the line
+            per = max(getattr(loop, "elements", 0), 1) if "principale" in role else 1
+            costs[(fn.name, loop.line)] = r.cycles_per_iter / per  # a vector loop: per element
+            misses[(fn.name, loop.line)] = r.mispredicts_per_iter / per
             for b in r.branches:
                 if b.kind == "if":
                     taken[(fn.name, b.line)] = max(taken.get((fn.name, b.line), 0.0), b.condition_true)
@@ -2019,6 +2127,7 @@ def evaluate(path: Path, ua: Uarch, *, kinds: set[str] | None = None) -> list[Ad
         *cold_paths(module, lines, original),
         *specializations(module, lines),
         *devirtualizations(module, lines),
+        *idioms(module, lines),
         *unswitches(module, lines),
         *dead_code(module, lines),
         *divisions(module, lines),

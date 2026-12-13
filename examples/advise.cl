@@ -240,6 +240,20 @@ fn doubled(a: ptr<u64>, n: u64) -> u64 {
     return s
 }
 
+// un comptage écrit à la main : un branchement par élément, mal prédit sur des données au hasard
+@data(n = 4096, a = uniform(0, 1000))
+fn above(a: ptr<f32>, n: u64) -> u64 {
+    var k: u64 = 0
+    var i: u64 = 0
+    while (i < n) {
+        if (a[i] > 500.0) {
+            k += 1
+        }
+        i += 1
+    }
+    return k
+}
+
 test "les trois sommes" {
     var a: [u64; 4]
     a[0] = 1
@@ -278,4 +292,9 @@ test "les trois sommes" {
     assert(guarded(a, 2, 500) == 1 + 1 + 600 / 7 + 1)
     assert(histo(a, 2) == 0 + 1 + 60 + 0)
     assert(doubled(a, 2) == 1202)
+    var fs: [f32; 3]
+    fs[0] = 100.0
+    fs[1] = 700.0
+    fs[2] = 900.0
+    assert(above(fs, 3) == 2)
 }

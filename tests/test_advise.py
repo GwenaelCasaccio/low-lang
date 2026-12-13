@@ -113,18 +113,19 @@ def test_the_example_four_rewrites_checked() -> None:
     found = advise.evaluate(EXAMPLE, GC)
     kinds = [a.rewrite.kind for a in found]
     assert sorted(set(kinds)) == [
-        "chargement", "constante", "déroulage", "dévirtualisation", "froid", "inline", "invariant",
+        "chargement", "constante", "déroulage", "dévirtualisation", "froid", "idiome", "inline", "invariant",
         "lecture invariante", "noalias", "réduction de force", "sans branchement", "spécialisation", "sroa",
         "struct", "table", "tableaux",
     ]  # fmt: skip
     assert kinds.count("déroulage") == 12  # scaled_sum, weighted, tens, stamps, spread, moments: ×2, ×4
-    assert found[0].rewrite.kind == "table" and found[0].gain > 0.8  # costs: 26.4 -> 2.0
-    assert found[1].rewrite.kind == "sans branchement" and found[1].gain > 0.8  # clipped: 13.2 -> 1.49
-    assert found[2].rewrite.kind == "constante" and found[2].gain > 0.8  # tens: div -> mul, 10 -> 1.67
-    assert found[3].rewrite.kind == "spécialisation" and found[3].gain > 0.7  # histo: bucket_10, 20 -> 3.75
+    assert found[0].rewrite.kind == "idiome" and found[0].gain > 0.9  # above: count, 14.8 -> 0.12 per element
+    assert found[1].rewrite.kind == "table" and found[1].gain > 0.8  # costs: 26.4 -> 2.0
+    assert found[2].rewrite.kind == "sans branchement" and found[2].gain > 0.8  # clipped: 13.2 -> 1.49
+    assert found[3].rewrite.kind == "constante" and found[3].gain > 0.8  # tens: div -> mul, 10 -> 1.67
+    assert found[4].rewrite.kind == "spécialisation" and found[4].gain > 0.7  # histo: bucket_10, 20 -> 3.75
     # doubled: h -> twice, 3.0 -> 1.5; scaled_sum: the invariant, 2.0 -> 1.0 (the same gain)
-    assert {found[4].rewrite.kind, found[5].rewrite.kind} == {"dévirtualisation", "invariant"}
-    assert found[4].gain > 0.4 and found[5].gain > 0.4
+    assert {found[5].rewrite.kind, found[6].rewrite.kind} == {"dévirtualisation", "invariant"}
+    assert found[5].gain > 0.4 and found[6].gain > 0.4
     applied = [a for a in found if a.rewrite.diagnostic is None]
     assert all(a.ok for a in applied), [(a.rewrite.title, a.checked) for a in applied]
     (arrays,) = [a for a in found if a.rewrite.kind == "tableaux"]
@@ -1305,3 +1306,68 @@ def test_a_call_through_a_known_pointer_becomes_direct(tmp_path: Path) -> None:
     assert rw.function == "local" and rw.title.startswith("h(...) appelle toujours twice")
     assert "        s += twice(a[i])\n" in rw.text and "        s += h(a[i])\n        if" in rw.text
     assert a.ok and a.gain > 0.3, (a.checked, a.gain)  # 3.00 -> 1.50 simulated; measured 4.63 -> 2.32
+
+
+IDIOMS = """
+@data(n = 4096, a = uniform(0, 1000))
+fn hits(a: ptr<f32>, n: u64) -> u64 {
+    var k: u64 = 0
+    var i: u64 = 0
+    while (i < n) {
+        if (a[i] > 500.0) {
+            k += 1
+        }
+        i += 1
+    }
+    return k
+}
+
+@data(n = 4096, a = uniform(0, 1000))
+fn top(a: ptr<f32>, n: u64) -> f32 {
+    var m: f32 = 0.0
+    var i: u64 = 0
+    while (i < n) {
+        m = max(m, a[i])
+        i += 1
+    }
+    return m
+}
+
+@data(n = 4096, a = uniform(0, 1000))
+fn total(a: ptr<f32>, n: u64) -> f32 {
+    var s: f32 = 0.0
+    var i: u64 = 0
+    while (i < n) {
+        s += a[i]
+        i += 1
+    }
+    return s
+}
+
+@data(n = 4096, a = uniform(0, 1000))
+fn last(a: ptr<f32>, n: u64) -> u64 {
+    var k: u64 = 0
+    var i: u64 = 0
+    while (i < n) {
+        if (a[i] > 500.0) {
+            k += 1
+        }
+        i += 1
+    }
+    return k + i
+}
+"""
+
+
+@needs_cc
+def test_a_hand_written_reduction_becomes_the_language_s(tmp_path: Path) -> None:
+    path = tmp_path / "i.cl"
+    path.write_text(IDIOMS)
+    found = {a.rewrite.function: a for a in advise.evaluate(path, GC, kinds={"idiome"})}
+    assert set(found) == {"hits", "top", "total"}, list(found)  # last: i read after the loop
+    hits = found["hits"]
+    assert "    var xs0: slice<f32> = slice(a, n)\n    var count0: u64 = 0\n" in hits.rewrite.text
+    assert "    count0 = count(x in xs0 if x > 500.0)\n    k += count0\n    return k\n" in hits.rewrite.text
+    assert hits.ok and hits.gain > 0.8 and hits.rewrite.level == "sûre"  # 8 per turn
+    assert "    m = max(m, max0)\n" in found["top"].rewrite.text and found["top"].rewrite.level == "sûre"
+    assert found["total"].rewrite.level == "hypothèse"  # another order of the additions: the rounding

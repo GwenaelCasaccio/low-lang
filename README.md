@@ -659,21 +659,22 @@ source, avec son gain simulé et ce qui l'a vérifiée. Rien ne change sans `--a
 ```
 $ cpu-lang advise examples/advise.cl
   n°   réécriture                                              boucle            c/itér.   gain   vérifiée                                     niveau
-   1   match ligne 152 : une table de 6 constantes, ...        costs:149      26.40 → 2.00   +92%   ✔ 1 test(s), 14 fonction(s) sur leurs @data  sûre
-   2   x = min(x, lim) sans branchement (ligne 113) : ...      clipped:111    13.20 → 1.49   +89%   ✔ ...                                        sûre
-   3   d ne change jamais : comptime d = 10 (ligne 86)         tens:87        10.00 → 1.67   +83%   ✔ ...                                        sûre
-   4   bucket_10 : bucket avec width = 10 à la compil...  histo:219      20.00 → 3.75   +81%   ✔ ...                                        sûre
-   5   h(...) appelle toujours twice : un appel direct  doubled:236     3.00 → 1.50   +50%   ✔ ...                                        sûre
-   6   sortir scale * bias + 1 de la boucle ligne 23           scaled_sum:23   2.00 → 1.00   +50%   ✔ ...                                        sûre
-   7   acc : 2 variable(s) au lieu d'un tableau en pile ... moments:177     1.83 → 1.17   +36%   ✔ ...                                        sûre
-   8   i * a, i * b : une addition par tour au lieu d'une ...  stamps:100      2.00 → 1.51   +25%   ✔ ...                                        sûre
-   9   p : 2 champ(s) sur 3 lu(s) (value, weight), ...         weighted:35     2.31 → 2.00   +14%   ✔ 1 test(s)                                  hypothèse
-  10   out noalias, puis : lire k[0], k[1], k[2] une fois ...  rescale:126     1.32 → 1.16   +12%   ✔ ...                                        hypothèse
-  11   @inline sur clamp, appelée dans la boucle ligne 55      clamped_sum:55 16.77 → 14.96  +11%   ✔ ...                                        sûre
-  12   lire p[0].scale, p[0].bias, p[0].shift une fois, ...    affine_sum:74   1.33 → 1.20   +10%   ✔ ...                                        sûre
+   1   la boucle ligne 248 est un count : count(x in ...  above:248      14.78 → 0.12   +99%   ✔ 1 test(s), 15 fonction(s) sur leurs @data  sûre
+   2   match ligne 152 : une table de 6 constantes, ...        costs:149      26.40 → 2.00   +92%   ✔ ...                                        sûre
+   3   x = min(x, lim) sans branchement (ligne 113) : ...      clipped:111    13.20 → 1.49   +89%   ✔ ...                                        sûre
+   4   d ne change jamais : comptime d = 10 (ligne 86)         tens:87        10.00 → 1.67   +83%   ✔ ...                                        sûre
+   5   bucket_10 : bucket avec width = 10 à la compil...  histo:219      20.00 → 3.75   +81%   ✔ ...                                        sûre
+   6   h(...) appelle toujours twice : un appel direct  doubled:236     3.00 → 1.50   +50%   ✔ ...                                        sûre
+   7   sortir scale * bias + 1 de la boucle ligne 23           scaled_sum:23   2.00 → 1.00   +50%   ✔ ...                                        sûre
+   8   acc : 2 variable(s) au lieu d'un tableau en pile ... moments:177     1.83 → 1.17   +36%   ✔ ...                                        sûre
+   9   i * a, i * b : une addition par tour au lieu d'une ...  stamps:100      2.00 → 1.51   +25%   ✔ ...                                        sûre
+  10   p : 2 champ(s) sur 3 lu(s) (value, weight), ...         weighted:35     2.31 → 2.00   +14%   ✔ 1 test(s)                                  hypothèse
+  11   out noalias, puis : lire k[0], k[1], k[2] une fois ...  rescale:126     1.32 → 1.16   +12%   ✔ ...                                        hypothèse
+  12   @inline sur clamp, appelée dans la boucle ligne 55      clamped_sum:55 16.77 → 14.96  +11%   ✔ ...                                        sûre
+  13   lire p[0].scale, p[0].bias, p[0].shift une fois, ...    affine_sum:74   1.33 → 1.20   +10%   ✔ ...                                        sûre
    ...
-  30   struct Sample : champs du plus grand au plus petit ...  weighted:35     2.31 → 2.33    -1%   ✔ 1 test(s)                                  hypothèse
-6. sortir scale * bias + 1 de la boucle ligne 23 (calculé une fois, avant)
+  31   struct Sample : champs du plus grand au plus petit ...  weighted:35     2.31 → 2.33    -1%   ✔ 1 test(s)                                  hypothèse
+7. sortir scale * bias + 1 de la boucle ligne 23 (calculé une fois, avant)
 @@ -22,4 +22,5 @@
      var i: u64 = 0
 +    var inv0: u64 = scale * bias + 1
@@ -765,6 +766,21 @@ $ cpu-lang advise examples/advise.cl
     boucle d'origine. Sur l'E-core, rien ne change : les deux boucles chevauchent deux
     fenêtres de 32 octets, et Gracemont en charge une par cycle (voir le modèle Gracemont ;
     le modèle annonçait d'abord 2,00 → 1,20, avant que cette règle y soit).
+  - **un idiome** : une boucle sur un tableau flottant, écrite à la main, que fait une
+    réduction du langage. Un comptage (`if (a[i] > c) { k += 1 }`) devient `count(x in xs
+    if x > c)`, une somme (`s += a[i]`) devient `sum`, `m = max(m, a[i])` devient `max` (ou
+    `min`), sur une tranche `slice(a, n)`. La réduction est générée vectorisée : 8 `f32` ou
+    4 `f64` par tour, et un masque à la place du branchement pour un filtre. La somme
+    additionne dans un autre ordre : l'arrondi change, c'est une hypothèse. Il faut que
+    l'indice parte de 0, avance de 1, et ne soit pas lu après la boucle. Les réductions du
+    langage ne prennent que des flottants (`count`, `max`) ; le reste attend le langage
+    (#168, #169, #170). Par élément, n = 65 536, mesuré avec
+    `--method tsc` :
+
+    | | Golden Cove simulé | mesuré | Gracemont simulé | mesuré |
+    |---|---|---|---|---|
+    | `count` (`above`) | 14,78 → 0,12 | 14,70 → 0,20 | 16,87 → 0,25 | 15,51 → 0,31 |
+    | `max` | 4,00 → 0,50 | 3,97 → 0,50 | 3,00 → 0,38 | 2,99 → 0,37 |
   - **une dévirtualisation** : `var h: fn(u64) -> u64 = &twice`, que rien ne réaffecte et
     dont la valeur ne sort pas de la fonction : ses appels `h(x)` deviennent `twice(x)`. Un
     appelé inconnu efface tous les registres caller-saved ; un appel direct ne coûte que
@@ -3993,6 +4009,8 @@ src/cpu_lang/
 - [x] `advise` : `@cold` proposé sur un `if` que les `@data` passent rarement (#25)
 - [x] `advise` : une copie spécialisée pour un argument constant (#26)
 - [x] `advise` : dévirtualisation d'une variable locale de type `fn` (#28)
+- [x] `advise` : un comptage, une somme, un max écrits à la main deviennent la réduction
+  du langage (#17)
 - [ ] prédicteur simulé : il n'apprend pas des données rejouées d'un appel à l'autre ; le
   vrai, si (`clipped` : 13,2 simulés, 3,35 mesurés) (#160)
 - [ ] `bench --method pmu` : le noyau ignore les `@data` (motif fixe, scalaires à 0) ; une
