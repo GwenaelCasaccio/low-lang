@@ -376,7 +376,9 @@ def advise(
     only: Annotated[
         list[str] | None,
         typer.Option(
-            "--only", help="invariant, chargement, struct, inline, tail, déroulage, tableaux, division (répétable)"
+            "--only",
+            help="invariant, chargement, struct, inline, tail, déroulage, tableaux, unswitching, "
+            "code mort, division (répétable)",
         ),
     ] = None,
     yes: Annotated[bool, typer.Option("--oui", help="--apply d'une hypothèse sans demander de confirmation")] = False,

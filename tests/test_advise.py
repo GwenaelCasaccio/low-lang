@@ -454,3 +454,69 @@ def test_unswitching_applied_compiles_and_passes_the_tests(tmp_path: Path) -> No
     assert path.read_text() == a.rewrite.text
     res = runner.invoke(app, ["test", str(path)])
     assert res.exit_code == 0, res.output
+
+
+DEAD = """
+global calls: u64 = 0
+
+@data(n = 1024, a = uniform(0, 255))
+fn f(a: ptr<u64>, n: u64) -> u64 {
+    var s: u64 = 0
+    var i: u64 = 0
+    var t: u64 = 5
+    while (i < n) {
+        var x: u64 = a[i] * 3
+        t = x * x
+        x = a[i] + 1
+        s += x
+        i += 1
+        if (s > 1000000) {
+            break
+            s = 0
+        }
+    }
+    calls += 1
+    return s
+}
+
+test "f" {
+    var a: [u64; 2]
+    a[0] = 1
+    a[1] = 2
+    assert(f(a, 2) == 5)
+}
+"""
+
+
+def test_dead_writes_to_a_fixed_point_and_unreachable_lines() -> None:
+    (rw,) = _found(DEAD, "dead_code")
+    assert rw.kind == "code mort" and rw.level == "sûre"
+    assert "3 écriture(s) morte(s) (ligne 8, 10, 11)" in rw.title and "1 ligne(s) jamais exécutée(s)" in rw.title
+    text = rw.text
+    assert "var t" not in text and "t = x * x" not in text  # t read by nobody: gone, declaration too
+    assert "        var x: u64\n        x = a[i] + 1\n" in text  # read only by t = x * x: dead in turn
+    assert "s = 0\n" not in text.split("break")[1].split("}")[0]  # after break
+    assert "calls += 1" in text  # a global: read elsewhere
+    assert "var s: u64 = 0" in text  # read
+
+
+@pytest.mark.parametrize(
+    ("old", "new"),
+    [
+        ("        t = x * x\n", "        t = x / 0\n"),  # a division can trap: kept
+        ("    var t: u64 = 5\n", "    var t: u64 = 5\n    mov rax, rax\n"),  # raw code: not followed
+        ("    return s\n", "    bump(&t)\n    return s\n"),  # &t: written through a pointer
+    ],
+)
+def test_dead_writes_are_kept_when_they_may_matter(old: str, new: str) -> None:
+    src = "fn bump(p: ptr<u64>) {\n    p[0] += 1\n}\n" + DEAD.replace(old, new)
+    found = _found(src, "dead_code")
+    assert all("    t = x " in r.text for r in found), [r.title for r in found]  # the write to t stays
+
+
+@needs_cc
+def test_dead_code_removed_is_checked(tmp_path: Path) -> None:
+    path = tmp_path / "d.cl"
+    path.write_text(DEAD)
+    (a,) = advise.evaluate(path, GC, kinds={"code mort"})
+    assert a.ok and a.gain > 0.5, (a.checked, a.gain)  # the multiplications gone from the loop

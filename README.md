@@ -757,6 +757,16 @@ $ cpu-lang advise examples/advise.cl
     écriture et de quelques calculs plafonnent vers 2 cycles par tour (`copy3`, mesuré 2,0 à 2,3,
     simulé 1,20), alors que des boucles d'additions seules concordent (2,00 contre 2,00, 2,77
     contre 2,75) : un écart du modèle de Gracemont, à comprendre.
+  - **le code mort** : une écriture dont aucune lecture ne voit la valeur (`dataflow.py` :
+    `x` réécrite avant d'être lue, `t` lue par personne) est retirée, si la calculer ne change
+    rien d'autre (ni écriture mémoire, ni appel, ni assembleur, ni division qui pourrait
+    piéger). Jusqu'au point fixe : `var x: u64 = a[i] * 3`, lue seulement par `t = x * x`,
+    elle-même morte, part aussi (la déclaration reste, sans valeur), et `var t`, qui ne sert
+    plus, disparaît. Les lignes après un `return`, un `break` ou un `continue` du même bloc
+    sont retirées. Jamais une globale (lue ailleurs), ni une variable dont l'adresse est
+    prise (`&x`), ni sous `@overflow(check)`, ni dans une fonction avec de l'assembleur ou des
+    `goto`. Une initialisation constante morte (`var last: u64 = 0`) est laissée : elle ne
+    coûte rien. L'exemple de `tests/test_advise.py` : 3,01 → 1,00 cycle par tour simulé ;
 - **Le gain est celui du modèle** : la réécriture est compilée et ses boucles simulées à
   côté de celles du source tel qu'il est écrit. La table montre la boucle qu'elle change le
   plus. Un gain nul se montre aussi : lire `p[i].value` une fois ne change rien ici, les
@@ -3744,6 +3754,8 @@ src/cpu_lang/
   se réimprime pas telle quelle, commentaire ou annotation) (#8)
 - [x] `advise` : l'unswitching, un `if` invariant testé avant la boucle, une copie par
   branche (#19)
+- [x] `advise` : le code mort, écritures mortes (point fixe) et lignes après return / break /
+  continue (#13)
 - [ ] modèle Gracemont : une boucle qui lit, calcule et écrit (`copy3`) mesurée vers 2,0
   cycles par tour, simulée 1,20
 - [x] `advise` : trois niveaux, sûre / hypothèse (confirmée par `--apply`) / explication (ce

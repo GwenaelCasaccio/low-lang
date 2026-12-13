@@ -33,7 +33,7 @@ from dataclasses import dataclass, field
 from importlib.resources import files
 from pathlib import Path
 
-from cpu_lang import bench, codegen, effects, exprs, parser, reprint, sema, testing, variants
+from cpu_lang import bench, codegen, dataflow, effects, exprs, parser, reprint, sema, testing, variants
 from cpu_lang import syntax as s
 from cpu_lang.ir import LabelOp, Level, Program
 from cpu_lang.sim import analyze_loop
@@ -993,6 +993,101 @@ def unswitches(module: s.Module, lines: list[str]) -> Iterator[Rewrite]:
                 break  # one at a time: the next is proposed once this one is applied
 
 
+def _harmless(e: object) -> bool:
+    """Computing e changes nothing but its value: no store, call, raw code, nor trap."""
+    x = effects.of(e)
+    return not (x.memory or x.traps)
+
+
+def _dead_writes(f: s.Function, lines: list[str], shared: set[str]) -> dict[int, str]:
+    """Writes no read can see (dataflow.py), line -> what goes there ("" removed, else the line
+    rewritten: `var x: u64 = e` whose value nobody reads becomes `var x: u64`). To a fixed point:
+    a write read only by removed statements is dead too (`x = a[i] * 3` read by `t = x * x`
+    alone, t read by nobody)."""
+    du = dataflow.analyze(f)
+    if not du.exact:
+        return {}
+
+    def removable(d: dataflow.Def) -> bool:
+        st = d.node
+        if d.var in du.escaped or d.var in shared or not _alone(lines, st):  # type: ignore[arg-type]
+            return False  # &x, or a global: read elsewhere
+        if isinstance(st, s.Assign):
+            return isinstance(st.target, s.Name) and st.op in ("", *PURE_OPS) and _harmless(st.value)
+        return (
+            isinstance(st, s.VarDecl)
+            and st.init is not None
+            and st.kind in SCALARS
+            and st.pin is None
+            and _harmless(st.init)
+        )
+
+    candidates = [d for d in du.defs if removable(d)]
+    gone: set[int] = set()  # id() of the statements whose reads disappear
+    dead: list[dataflow.Def] = []
+    changed = True
+    while changed:
+        changed = False
+        for d in candidates:
+            if d not in dead and all(id(u.stmt) in gone for u in du.uses_of(d)):
+                dead.append(d)
+                gone.add(id(d.node))
+                changed = True
+    out: dict[int, str] = {}
+    for d in dead:
+        st = d.node
+        if isinstance(st, s.Assign):
+            out[st.line] = ""
+            continue
+        assert isinstance(st, s.VarDecl)
+        unused = all(id(u.stmt) in gone for u in du.uses if u.var == st.name)
+        others_gone = all(o in dead for o in du.defs if o.var == st.name and o is not d)
+        if unused and others_gone:
+            out[st.line] = ""
+        elif not isinstance(st.init, (s.Imm, s.FloatLit)):  # `var x: u64 = 0`: costs nothing, kept
+            out[st.line] = _indent(lines[st.line - 1]) + str(dataclasses.replace(st, init=None))
+    return out
+
+
+def _unreachable(f: s.Function, lines: list[str]) -> dict[int, str] | None:
+    """Statements after a return, break or continue in the same block: never run. None when
+    one of them does not print back as written (its lines are not known)."""
+    out: dict[int, str] = {}
+    for n in _nodes(f.body):
+        if not isinstance(n, tuple) or not n or not all(hasattr(x, "line") for x in n):
+            continue
+        ends = [k for k, st in enumerate(n) if isinstance(st, (s.Return, s.Break, s.Continue))]
+        for st in n[ends[0] + 1 :] if ends else ():
+            at = reprint.span(lines, st)
+            if at is None:
+                return None
+            out |= dict.fromkeys(range(at.start, at.end + 1), "")
+    return out
+
+
+def dead_code(module: s.Module, lines: list[str]) -> Iterator[Rewrite]:
+    """A write whose value nobody reads (`x = a * b`, x overwritten before any read), computed
+    for nothing: removed when computing it changes nothing else (no store, call, assembly, nor
+    division that could trap). Statements after a return, a break or a continue: removed. One
+    proposal per function; removing a write can make another one dead: proposed next time."""
+    for f in _own_functions(module):
+        if any(isinstance(n, (s.OverflowMode, s.Label, s.Goto)) for n in _nodes(f.body)):
+            continue  # a + that could trap; code reached by a goto
+        writes = _dead_writes(f, lines, {g.name for g in module.globals})
+        never = _unreachable(f, lines) or {}
+        changes = never | {k: v for k, v in writes.items() if k not in never}
+        if not changes:
+            continue
+        parts = []
+        if dead := sorted(k for k in writes if k not in never):
+            parts.append(f"{len(dead)} écriture(s) morte(s) (ligne {', '.join(map(str, dead))})")
+        if never:
+            parts.append(f"{len(never)} ligne(s) jamais exécutée(s) (après return / break / continue)")
+        gone = sorted(k for k, v in changes.items() if not v)
+        text = _edit(lines, {k: [v] if v else [] for k, v in changes.items()}, {})
+        yield Rewrite("code mort", f"{f.name} : " + ", ".join(parts), f.name, text, removed=[k + 1 for k in gone])
+
+
 def divisions(module: s.Module, lines: list[str]) -> Iterator[Rewrite]:
     """An unsigned division by a constant in a loop: nothing to rewrite, the compiler already
     multiplies by the inverse (Granlund-Montgomery: mul, shr) or shifts (a power of two). Said
@@ -1038,6 +1133,7 @@ def evaluate(path: Path, ua: Uarch, *, kinds: set[str] | None = None) -> list[Ad
         *unrolls(module, lines),
         *arrays(module, lines),
         *unswitches(module, lines),
+        *dead_code(module, lines),
         *divisions(module, lines),
     ]
     found = [r for r in found if kinds is None or r.kind in kinds]
