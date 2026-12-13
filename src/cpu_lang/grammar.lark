@@ -220,6 +220,7 @@ iter_filter: "if" expr CMPOP expr
 iter_src: operand ".." operand          -> src_range
         | NAME                          -> src_each
         | NAME "(" NAME ("," NAME)* ")" -> src_call
+        | NAME "<" INT ">" "(" NAME ("," NAME)* ")" -> src_chunks  // chunks<8>(a, b): vectors
 // what each element is called: x (a value), &o (a place: o = ... writes the element), (i, x)
 // (read as expressions: a name, &name; the LALR parser cannot tell them from a call's arguments)
 ?iter_binds: expr

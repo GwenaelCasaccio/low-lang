@@ -22,6 +22,7 @@ A name is a value: `x = ...` is an error that proposes `&x`.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from typing import Any
 
@@ -42,6 +43,23 @@ class Unfolded:
     n: s.Name  # the number of elements: a.len, or the variable of zip_shortest
     equal: tuple[str, ...]  # zip: the slices whose length must equal seqs[0]'s
     report: str  # one line: the form chosen
+    requires: tuple[Require, ...] = ()  # tested before the loop under bounds(check), assumed otherwise
+    proven: tuple[tuple[str, str], ...] = ()  # (slice, index) read or written below its length
+
+
+@dataclass(frozen=True)
+class Require:
+    """A condition on the lengths: `fails` holds when it does not (the trap's test). `what`:
+    the harness's code (cl_shape), `a`, `b`: the two numbers it prints."""
+
+    what: int
+    fails: s.Cond
+    a: s.Expr
+    b: s.Expr
+    text: str  # in the report: tested / assumed
+
+
+SHAPE_CHUNKS, SHAPE_COMPACT = 1, 2
 
 
 def unfold(st: s.ForEach | s.Reduction, slices: dict[str, str], result: str | None = None) -> Unfolded:
@@ -63,8 +81,12 @@ def unfold(st: s.ForEach | s.Reduction, slices: dict[str, str], result: str | No
             smallest = s.BinOp("min", smallest, other)
         n = s.Name(f"it{line}.n")
         before.append(s.VarDecl(n.ident, "u64", line, init=smallest))
+    if it.kind == "chunks":
+        return _chunks(st, it, n, before, slices)
+    if isinstance(st, s.Reduction) and st.kind == "compact":
+        return _compact(st, it, n, before, slices)
     elements = it.binds[1:] if it.kind == "enumerate" else it.binds
-    seqs = it.seqs if it.kind != "each" else it.seqs * len(elements)
+    seqs = it.seqs if it.kind not in ("each", "rev") else it.seqs * len(elements)
     places = {name for name, place in elements if place}
     values = {name for name, place in elements if not place}
     if it.kind == "enumerate":
@@ -72,15 +94,20 @@ def unfold(st: s.ForEach | s.Reduction, slices: dict[str, str], result: str | No
     at = {name: s.Index(seq, s.Name(var)) for (name, _), seq in zip(elements, seqs, strict=True)}
     equal = it.seqs[1:] if it.kind == "zip" else ()
     when = _substitute(it.when, at) if it.when is not None else None
+    if it.kind == "rev" and isinstance(st, s.Reduction) and st.kind in SEARCHES:
+        raise IterError(f"{st.kind}({it}) : une recherche depuis la fin, pas encore", line)
+    if it.kind == "rev" and isinstance(st, s.ForEach):
+        return _reversed_for(st, it, at=at, n=n, when=when, values=values, places=places)
     if isinstance(st, s.Reduction) and st.kind in SEARCHES:
         return _search(st, it, at=at, n=n, before=before, equal=equal, slices=slices)
     if isinstance(st, s.Reduction) and st.kind == "fold":
         return _fold(st, it, at=at, n=n, when=when, before=before, equal=equal)
     if isinstance(st, s.Reduction):
         body = _substitute(st.body, at)
-        how = ""
+        how = ", rev : l'ordre ne change rien (réassocié de toute façon)" if it.kind == "rev" else ""
         if when is not None:
-            body, how = _masked(st.kind, when, body, result=result, it=it, line=line)
+            body, masked = _masked(st.kind, when, body, result=result, it=it, line=line)
+            how += masked
         red = replace(st, var=var, lo=s.Imm(0), hi=n, body=body, source=None)
         return Unfolded(tuple(before), (red,), var, n, equal, f"{st.kind}({it}) : {st.kind}({var} in 0..{n}){how}")
     body_stmts = tuple(_written(st.body, values, places, line))
@@ -227,6 +254,9 @@ def _fold(
     if when is not None:
         assert isinstance(when, s.BinOp)
         body = (s.If(s.Cond(when.lhs, when.op, when.rhs, line), body, (), None, line),)
+    if it.kind == "rev":
+        report = f"fold({it}) : boucle scalaire de la fin au début, une chaîne par {st.target}"
+        return Unfolded(tuple(before), _downward(var, n, body, st.expects, line), var, n, equal, report)
     loop = s.For(
         s.Assign(i, "", s.Imm(0), line),
         s.Cond(i, "<", n, line),
@@ -292,7 +322,7 @@ def _written(body: tuple[s.Stmt, ...], values: set[str], places: set[str], line:
     return body
 
 
-def _substitute(node: Any, at: dict[str, s.Index]) -> Any:
+def _substitute(node: Any, at: Mapping[str, s.Index | s.Name]) -> Any:
     """Each bound name replaced by its element, a[i] (read or written)."""
     if isinstance(node, s.Name) and node.ident in at:
         return at[node.ident]
@@ -320,3 +350,182 @@ def _nodes(node: Any) -> list[Any]:
         elif hasattr(n, "__dataclass_fields__") and not isinstance(n, type):
             stack.extend(getattr(n, k) for k in n.__dataclass_fields__)
     return out
+
+
+def _downward(
+    var: str, n: s.Name, body: tuple[s.Stmt, ...], expects: tuple[s.Expect, ...], line: int
+) -> tuple[s.Stmt, ...]:
+    """i = n ; while (i > 0) { i -= 1 ; body }: from the last element to the first, i < n inside."""
+    i = s.Name(var)
+    step = s.Assign(i, "-", s.Imm(1), line)
+    return (
+        s.VarDecl(var, "u64", line, init=n),
+        s.While(s.Cond(i, ">", s.Imm(0), line), (step, *body), expects, line),
+    )
+
+
+def _reversed_for(
+    st: s.ForEach,
+    it: s.Iter,
+    *,
+    at: dict[str, s.Index],
+    n: s.Name,
+    when: s.Expr | None,
+    values: set[str],
+    places: set[str],
+) -> Unfolded:
+    """for x in rev(a): a scalar loop from the end, the index decremented first (continue
+    keeps working). No options: the vectorized forms go forward."""
+    line = st.line
+    if st.options:
+        opts = ", ".join(k for k, _ in st.options)
+        raise IterError(f"for {it}, {opts} : rev est une boucle scalaire, sans option", line)
+    body = _substitute(tuple(_written(st.body, values, places, line)), at)
+    if when is not None:
+        assert isinstance(when, s.BinOp)
+        body = (s.If(s.Cond(when.lhs, when.op, when.rhs, line), body, (), None, line),)
+    var = f"it{line}.i"
+    report = f"for {it} : boucle scalaire de la fin au début, while ({var} > 0) {{ {var} -= 1 ; ... }}"
+    return Unfolded((), _downward(var, n, body, st.expects, line), var, n, (), report)
+
+
+def _chunks(
+    st: s.ForEach | s.Reduction, it: s.Iter, n: s.Name, before: list[s.Stmt], slices: dict[str, str]
+) -> Unfolded:
+    """for (&o, v) in chunks<8>(c, a) { o = v * 2.0 }: whole vectors, k elements at a time.
+
+        i = 0 ; while (i + k <= n) { v = a[i] (vmovups) ; o = c[i] ; body ; c[i] = o ; i += k }
+        tail = mask (default): the last elements, fewer than k, once more under a mask:
+            m = mask(n - i) ; v = a[i] masked (vmaskmovps: lanes off not read) ; body ;
+            c[i] = o masked (lanes off not written)
+        tail = none: n must be a multiple of k (tested under bounds(check), assumed otherwise)
+
+    Each name is a vector variable (f32x8 for chunks<8> of f32): the body computes on whole
+    vectors, its own accumulators included. Several slices advance together and must have
+    the same length (like zip)."""
+    line = st.line
+    if not isinstance(st, s.ForEach):
+        raise IterError(f"{st.kind}({it}) : chunks dans un for (le corps calcule sur des vecteurs)", line)
+    elems = {slices[x] for x in it.seqs}
+    if len(elems) != 1:
+        raise IterError(f"for {it} : des tranches d'un même type ({', '.join(sorted(elems))})", line)
+    (elem,) = elems
+    vtype = f"{elem}x{it.k}"
+    if vtype not in VECTORS:
+        sizes = ", ".join(sorted(VECTORS))
+        raise IterError(f"for {it} : pas de vecteur {vtype} ({sizes})", line)
+    tail = "mask"
+    for key, value in st.options:
+        if key != "tail" or value not in ("mask", "none"):
+            raise IterError(f"for {it}, {key} = {value} : seulement tail = mask (défaut) ou none", line)
+        tail = str(value)
+    for node in _nodes(st.body):
+        if isinstance(node, (s.Break, s.Continue)):
+            raise IterError(
+                f"for {it} : break / continue dans chunks (le reste masqué refait le corps) : pas encore", line
+            )
+    var = f"it{line}.i"
+    i = s.Name(var)
+    names = {name: s.Name(f"it{line}.{name}") for name, _ in it.binds}
+    values = {name for name, place in it.binds if not place}
+    body = _substitute(tuple(_written(st.body, values, set(), line)), names)
+    pairs = [(names[name], seq, place) for (name, place), seq in zip(it.binds, it.seqs, strict=True)]
+    decls = [s.VarDecl(v.ident, vtype, line) for v, _, _ in pairs]
+
+    def one(mask: str | None) -> tuple[s.Stmt, ...]:
+        def at(seq: str) -> s.Index | s.Masked:
+            e = s.Index(seq, i)
+            return s.Masked(e, mask) if mask else e
+
+        loads = tuple(s.Assign(v, "", at(seq), line) for v, seq, _ in pairs)
+        stores = tuple(s.Assign(at(seq), "", v, line) for v, seq, place in pairs if place)
+        return (*loads, *body, *stores)
+
+    k = s.Imm(it.k)
+    stmts: list[s.Stmt] = [*before, *decls, s.VarDecl(var, "u64", line, init=s.Imm(0))]
+    main = s.While(s.Cond(s.BinOp("+", i, k), "<=", n, line), (*one(None), s.Assign(i, "+", k, line)), st.expects, line)
+    stmts.append(main)
+    requires: tuple[Require, ...] = ()
+    if tail == "mask":
+        rem, m = s.Name(f"it{line}.n"), f"it{line}.m"
+        rest = (
+            s.Assign(rem, "", s.BinOp("-", n, i), line),
+            s.Assign(s.Name(m), "", s.Call("mask", rem), line),
+            *one(m),
+        )
+        stmts += [s.VarDecl(rem.ident, "u64", line), s.VarDecl(m, vtype, line)]
+        stmts.append(s.If(s.Cond(i, "<", n, line), rest, (), None, line))
+        how = "reste masqué (vmaskmov : rien lu ni écrit après la fin)"
+    else:
+        odd = s.Cond(s.BinOp("&", n, s.Imm(it.k - 1)), "!=", s.Imm(0), line)
+        requires = (Require(SHAPE_CHUNKS, odd, n, k, f"{n} multiple de {it.k}"),)
+        how = f"sans reste ({n} multiple de {it.k})"
+    report = f"for {it} : {vtype} par tour, while ({var} + {it.k} <= {n}), {how}"
+    proven = tuple((seq, var) for seq in it.seqs)
+    equal = it.seqs[1:]
+    return Unfolded((), tuple(stmts), var, n, equal, report, requires, proven)
+
+
+def _compact(st: s.Reduction, it: s.Iter, n: s.Name, before: list[s.Stmt], slices: dict[str, str]) -> Unfolded:
+    """k = compact(x in a if x > lim, into = out): the elements that pass, packed at the start
+    of out; k is how many. out needs a.len places (tested under bounds(check), assumed
+    otherwise).
+
+    Integers, without a branch: out[k] = x is written for every element, and k advances by
+    the comparison (0 or 1: cmp + setcc + add); the next element overwrites a rejected one.
+    Floats: a branch per element (an integer 0 / 1 from a float comparison is not generated)."""
+    line = st.line
+    if it.kind != "each":
+        raise IterError(f"compact({it}) : d'une tranche (x in a if ...)", line)
+    if it.when is None:
+        raise IterError(f"compact({it}) : sans filtre c'est une copie (for (&o, x) in zip(out, a))", line)
+    opts = dict(st.options)
+    out = opts.pop("into", None)
+    if opts or not isinstance(out, str):
+        raise IterError(f"compact({it}, ...) : une option, into = la tranche de sortie", line)
+    if out not in slices:
+        raise IterError(f"compact({it}, into = {out}) : '{out}' n'est pas une tranche", line)
+    seq = it.seqs[0]
+    if slices[out] != slices[seq]:
+        raise IterError(f"compact : '{out}' est de {slices[out]}, '{seq}' de {slices[seq]}", line)
+    var = f"it{line}.i"
+    i = s.Name(var)
+    x = s.Name(f"it{line}.x")  # the element, loaded once: written and compared
+    at = {it.binds[0][0]: x}
+    when = _substitute(it.when, at)
+    value = _substitute(st.body, at)
+    k = s.Name(st.target)
+    load = s.Assign(x, "", s.Index(seq, i), line)
+    write = s.Assign(s.Index(out, k), "", value, line)
+    if slices[seq] in FLOATS:
+        body: tuple[s.Stmt, ...] = (
+            load,
+            s.If(s.Cond(when.lhs, when.op, when.rhs, line), (write, s.Assign(k, "+", s.Imm(1), line)), (), None, line),
+        )
+        how = "un if par élément (flottants)"
+    else:
+        body = (load, write, s.Assign(k, "+", when, line))
+        how = "sans branchement : out[k] écrit à chaque tour, k += (filtre)"
+    loop = s.For(
+        s.Assign(i, "", s.Imm(0), line),
+        s.Cond(i, "<", n, line),
+        s.Assign(i, "+", s.Imm(1), line),
+        body,
+        st.expects,
+        line,
+    )
+    stmts = (
+        *before,
+        s.Assign(k, "", s.Imm(0), line),
+        s.VarDecl(x.ident, slices[seq], line),
+        s.VarDecl(var, "u64", line),
+        loop,
+    )
+    room = s.Name(f"{out}.len")
+    short = s.Cond(room, "<", n, line)
+    requires = (Require(SHAPE_COMPACT, short, n, room, f"{out}.len >= {n}"),)
+    report = f"compact({it}, into = {out}) : boucle scalaire, {how}"
+    return Unfolded((), stmts, var, n, (), report, requires, ((seq, var), (out, st.target)))
+
+
+VECTORS = ("f32x4", "f32x8", "f64x2", "f64x4", "i32x4", "i32x8", "i64x4", "u8x16", "u8x32")

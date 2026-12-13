@@ -91,7 +91,9 @@ def with_tests(module: s.Module) -> tuple[s.Module, dict[int, str]]:
     bounds = s.Function("cl_bounds", params, (), 0, ret="noreturn", extern=True)
     pair = tuple(s.Param(n, "u64", 0) for n in ("line", "first", "other"))
     lengths = s.Function("cl_lengths", pair, (), 0, ret="noreturn", extern=True)  # zip(a, b): a.len != b.len
-    externs = [*module.externs, bounds, lengths]
+    shape = tuple(s.Param(n, "u64", 0) for n in ("line", "what", "a", "b"))
+    shapes = s.Function("cl_shape", shape, (), 0, ret="noreturn", extern=True)  # chunks, compact: a length
+    externs = [*module.externs, bounds, lengths, shapes]
     return dataclasses.replace(module, functions=functions, externs=externs), _asserts(module.tests)
 
 
@@ -150,6 +152,13 @@ void cl_bounds(uint64_t line, uint64_t index, uint64_t length) {
 void cl_lengths(uint64_t line, uint64_t first, uint64_t other) {
     fflush(stdout);
     dprintf(2, "@cl-lengths %%lu %%lu %%lu\n", (unsigned long)line, (unsigned long)first, (unsigned long)other);
+    _exit(6);
+}
+/* bounds(check): a length an iterator needs (1: chunks<k> without a tail, 2: compact's room) */
+void cl_shape(uint64_t line, uint64_t what, uint64_t a, uint64_t b) {
+    fflush(stdout);
+    dprintf(2, "@cl-shape %%lu %%lu %%lu %%lu\n", (unsigned long)line, (unsigned long)what, (unsigned long)a,
+            (unsigned long)b);
     _exit(6);
 }
 typedef void (*cl_any)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t,
@@ -340,7 +349,7 @@ def _outcomes(
 ) -> list[Outcome]:
     """A failing child wrote one line on stderr (in the order of the tests): the assert, the
     misaligned pointer, or the slice read or written past its end (guarded runs, after the tests)."""
-    marks = ("@cl-line ", "@cl-misaligned ", "@cl-guard ", "@cl-bounds ", "@cl-lengths ")
+    marks = ("@cl-line ", "@cl-misaligned ", "@cl-guard ", "@cl-bounds ", "@cl-lengths ", "@cl-shape ")
     events = iter(x.split() for x in stderr.splitlines() if x.startswith(marks))
     first_run = len(tests) - len(runs or [])
     results: list[Outcome] = []
@@ -363,7 +372,11 @@ def _outcomes(
         else:
             event = next(events, ["@cl-line", "0"])
             line = int(event[1])
-            if event[0] == "@cl-lengths":
+            if event[0] == "@cl-shape" and event[2] == "1":
+                detail = f"ligne {line} : chunks : longueur {event[3]}, pas un multiple de {event[4]} (tail = none)"
+            elif event[0] == "@cl-shape":
+                detail = f"ligne {line} : compact : {event[4]} places pour {event[3]} éléments, bounds(check)"
+            elif event[0] == "@cl-lengths":
                 detail = f"ligne {line} : zip de longueurs différentes ({event[2]} et {event[3]}), bounds(check)"
             elif event[0] == "@cl-bounds":
                 detail = f"ligne {line} : indice {event[2]} hors de la tranche (longueur {event[3]}), bounds(check)"

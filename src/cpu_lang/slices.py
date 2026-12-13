@@ -221,11 +221,28 @@ class _Fn:
                 tests.append(self.check(differ, length, first, line, other=length))
         lengths = "testées avant la boucle" if check else "supposées (bounds(check) les teste)"
         note = f", longueurs égales {lengths}" if u.equal else ""
+        for req in u.requires:
+            if check:
+                tests.append(self.shape(req, line))
+            note += f", {req.text} " + ("testé avant la boucle" if check else "supposé (bounds(check) le teste)")
         self.sites.append((line, str(st.source), u.report + note))
         rule = f"R1 : itérateur, {u.var} < {u.n}" + (", longueurs égales" if u.equal else "")
         for seq in st.source.seqs:
             self.by_iter[(seq, u.var)] = rule
+        for seq, index in u.proven:
+            self.by_iter[(seq, index)] = rule
         return (*u.before, *tests, *u.loop)
+
+    def shape(self, req: iterators.Require, line: int) -> s.If:
+        """A length the iterator needs, tested before the loop: chunks<k> without a tail, the
+        room of compact's output. Under cpu-lang test the harness prints both numbers."""
+        a, b = self.expr(req.a, line), self.expr(req.b, line)
+        if "cl_shape" in self.sigs:
+            trap: s.Stmt = s.CallStmt(s.FnCall("cl_shape", (s.Imm(line), s.Imm(req.what), a, b)), line)
+        else:
+            trap = s.Instr("ud2", (), line)
+        fails = s.Cond(self.expr(req.fails.lhs, line), req.fails.op, self.expr(req.fails.rhs, line), line)
+        return s.If(fails, (trap,), (), s.BranchProfile(taken=0.0, bounds=True), line, cold=True)
 
     def iterated(self, e: s.Index) -> str | None:
         return self.by_iter.get((e.base, e.index.ident)) if isinstance(e.index, s.Name) else None

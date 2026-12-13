@@ -2221,7 +2221,34 @@ f32 coûte 2 cycles par élément sur Golden Cove (la latence de `vaddss`), cont
 cycle pour `sum`. Une option (`unroll`) est une erreur : elle changerait l'ordre. Un filtre
 `fold(x in a if x < 10)` devient un `if`.
 
-`chunks` et `rev` suivent (#75).
+#### Par vecteurs, à rebours, compacté : `chunks`, `rev`, `compact`
+
+```
+for (&o, v) in chunks<8>(c, a) { o = v * v }      // f32x8 par tour, reste masqué
+for v in chunks<8>(a), tail = none { acc = acc + v }
+h = fold(x in rev(a)) h * 3 + x                   // de la fin au début
+k = compact(x in a if x > lim, into = out)        // les retenus en tête de out, k = combien
+```
+
+`chunks<k>(a, b, ...)` donne des vecteurs entiers (`f32x8` pour `chunks<8>` de `f32`) ; les
+tranches avancent ensemble et ont la même longueur, comme avec `zip`. Le corps calcule sur
+des vecteurs, ses accumulateurs compris. Le reste (moins de k éléments) repasse une fois sous
+un masque (`tail = mask`, défaut) : `vmaskmovps` ne lit ni n'écrit rien après la fin. Avec
+`tail = none`, la longueur doit être un multiple de k : testé avant la boucle sous
+`bounds(check)` (`chunks : longueur 6, pas un multiple de 4`), supposé sinon. NEON n'a pas de
+chargement masqué : sur aarch64, `chunks<4>` (`f32x4`) avec `tail = none`. `break` et
+`continue` sont refusés (le reste masqué refait le corps).
+
+`rev(a)` parcourt de la fin au début : `i = a.len ; while (i > 0) { i -= 1 ; ... }`, une
+boucle scalaire. Pour `sum`, `max`, `min`, `count`, l'ordre ne change rien, la boucle reste
+celle de l'avant ; une recherche depuis la fin n'est pas encore là.
+
+`compact` range les éléments retenus au début de `out` et rend leur nombre. Sur des entiers,
+sans branchement : `out[k] = x` est écrit à chaque tour et `k` avance du résultat de la
+comparaison (`cmp`, `seta`, `add`) ; l'élément suivant écrase un élément écarté. Sur des
+flottants, un `if` par élément. `out` doit avoir `a.len` places : testé avant la boucle sous
+`bounds(check)` (`compact : 3 places pour 10 éléments`), supposé sinon ; aucun test dans la
+boucle. La table de permutations AVX2 (compacter 8 éléments par tour) n'est pas faite.
 
 ### Pointeurs de fonction : `fn(u64, u64) -> u64`, `&f`
 
@@ -3829,7 +3856,7 @@ src/cpu_lang/
 - [x] Filtres `sum(x in a if x > 0) x`, `count(... if ...)` en masques, sans branchement (#73)
 - [x] `find` / `any` / `all` dépliés en `@vectorize while`, `fold` dans l'ordre (#74) ;
   `str_find` en une ligne, même code
-- [ ] Itérateurs, suite : `chunks`, `rev`, `compact` (#75)
+- [x] `chunks<k>` (reste masqué ou aucun), `rev`, `compact` sans branchement sur des entiers (#75)
 
 ## Licence
 

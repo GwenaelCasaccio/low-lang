@@ -726,3 +726,211 @@ def test_search_errors() -> None:
     ]
     for body, message in cases:
         assert message in _error(fn(body)), body
+
+
+LAST = r"""global A: [f32; 1003]
+global C: [f32; 1003]
+global U: [u64; 1003]
+global O: [u64; 1003]
+global B: [u8; 1003]
+global P: [u8; 1003]
+
+fn twice(c: slice<f32>, a: slice<f32>) {
+    for (&o, v) in chunks<8>(c, a) {
+        o = v * v
+    }
+}
+
+@data(a.len = 1024)
+fn vsum(a: slice<f32>) -> f32 {
+    var acc: f32x8 = 0
+    @expect(cycles_per_iter <= 2.0)
+    for v in chunks<8>(a), tail = none {
+        acc = acc + v
+    }
+    var s: f32 = hsum(acc)
+    return s
+}
+
+fn backwards(a: slice<u64>) -> u64 {
+    var h: u64 = 0
+    h = fold(x in rev(a)) h * 3 + x
+    return h
+}
+
+fn last_big(a: slice<u64>, lim: u64) -> u64 {
+    var found: u64 = a.len
+    var k: u64 = a.len
+    for x in rev(a) {
+        k -= 1
+        if (x > lim) {
+            found = k
+            break
+        }
+    }
+    return found
+}
+
+@bounds(check)
+fn keep_big(out: slice<u64>, a: slice<u64>, lim: u64) -> u64 {
+    var k: u64
+    k = compact(x in a if x > lim, into = out)
+    return k
+}
+
+fn keep_pos(out: slice<f32>, a: slice<f32>) -> u64 {
+    var k: u64
+    k = compact(x in a if x > 0.0, into = out) x * 2.0
+    return k
+}
+
+fn letters(out: slice<u8>, a: slice<u8>) -> u64 {
+    var k: u64
+    k = compact(x in a if x >= 65, into = out)
+    return k
+}
+
+test "c" {
+    var i: u64 = 0
+    while (i < 1003) {
+        A[i] = f32(i % 9) - 4.0
+        U[i] = i
+        B[i] = u8(60 + i % 10)
+        i += 1
+    }
+    twice(C[..1003], A[..1003])
+    assert(C[0] == 16.0)
+    assert(C[1002] == A[1002] * A[1002])
+    assert(C[1001] == A[1001] * A[1001])
+    C[3] = 99.0
+    twice(C[..3], A[1..4])
+    assert(C[2] == 1.0)
+    assert(C[3] == 99.0)
+    assert(vsum(A[..1000]) == -4.0)
+    assert(backwards(U[..3]) == 2 * 9 + 1 * 3 + 0)
+    assert(last_big(U[..100], 50) == 99)
+    assert(last_big(U[..10], 50) == 10)
+    assert(keep_big(O[..1003], U[..1003], 1000) == 2)
+    assert(O[0] == 1001)
+    assert(O[1] == 1002)
+    assert(keep_pos(C[..1003], A[..9]) == 4)
+    assert(C[3] == 8.0)
+    assert(letters(P[..1003], B[..20]) == 10)
+    assert(P[9] == 69)
+}
+
+test "compact trop court" {
+    assert(keep_big(O[..3], U[..10], 0) == 9)
+}
+"""
+
+PORTABLE = r"""global A: [f32; 1004]
+global C: [f32; 1004]
+global U: [u64; 1003]
+global O: [u64; 1003]
+
+fn twice4(c: slice<f32>, a: slice<f32>) {
+    for (&o, v) in chunks<4>(c, a), tail = none {
+        o = v * v
+    }
+}
+
+fn backwards(a: slice<u64>) -> u64 {
+    var h: u64 = 0
+    h = fold(x in rev(a)) h * 3 + x
+    return h
+}
+
+fn keep_big(out: slice<u64>, a: slice<u64>, lim: u64) -> u64 {
+    var k: u64
+    k = compact(x in a if x > lim, into = out)
+    return k
+}
+
+@bounds(check)
+fn checked4(c: slice<f32>, a: slice<f32>) {
+    for (&o, v) in chunks<4>(c, a), tail = none {
+        o = v + v
+    }
+}
+
+test "a64" {
+    var i: u64 = 0
+    while (i < 1003) {
+        A[i] = f32(i % 9) - 4.0
+        U[i] = i
+        i += 1
+    }
+    twice4(C[..1004], A[..1004])
+    assert(C[0] == 16.0)
+    assert(C[1001] == A[1001] * A[1001])
+    assert(backwards(U[..3]) == 21)
+    assert(keep_big(O[..1003], U[..1003], 1000) == 2)
+    assert(O[1] == 1002)
+}
+
+test "chunks pas multiple" {
+    checked4(C[..6], A[..6])
+}
+"""
+
+
+@needs_cc
+def test_chunks_rev_compact_run(tmp_path: Path) -> None:
+    """chunks<8> with its masked tail (nothing written past the end), tail = none, fold over rev,
+    for over rev with break, compact of u64 / f32 / u8; compact's output too short, tested."""
+    path = tmp_path / "c.cl"
+    path.write_text(LAST)
+    outcomes, diags, _ = testing.run(path)
+    assert not [d for d in diags if d.level is Level.ERROR], diags
+    by_name = {o.name: o for o in outcomes}
+    assert by_name["c"].ok, by_name["c"]
+    assert by_name["@data vsum"].ok
+    short = by_name["compact trop court"]
+    assert not short.ok and "compact : 3 places pour 10 éléments" in short.detail
+
+
+@needs_qemu
+def test_chunks_rev_compact_on_aarch64(tmp_path: Path) -> None:
+    """chunks<4> (f32x4) with tail = none: NEON has no masked load; rev and compact as on x86."""
+    path = tmp_path / "c.cl"
+    path.write_text(PORTABLE)
+    outcomes, diags, _ = testing.run(path, target="aarch64")
+    assert not [d for d in diags if d.level is Level.ERROR], diags
+    assert [o.ok for o in outcomes] == [True, False], outcomes
+    assert "chunks : longueur 6, pas un multiple de 4 (tail = none)" in outcomes[1].detail
+
+
+def test_compact_without_a_branch() -> None:
+    funcs = LAST.split("test ", maxsplit=1)[0]
+    program = compile_ok(funcs)
+    f = program.function("keep_big")
+    assert f is not None
+    main = [i.mnemonic for i in f.loops()[0].instrs()]
+    assert "seta" in main and [m for m in main if m.startswith("j")] == [main[-1]], main
+    assert "sans branchement" in f.sites[0][2] and "out.len >= a.len testé avant la boucle" in f.sites[0][2]
+    twice = program.function("twice")
+    assert twice is not None
+    names = [i.mnemonic for i in twice.body if isinstance(i, IrInstr)]
+    assert "vmaskmovps" in names, names  # the tail: masked load and store
+
+
+def test_last_iterator_errors() -> None:
+    def fn(body: str) -> str:
+        head = "fn f(a: slice<f32>, b: slice<f32>, u: slice<u64>, n: u64) -> u64 {\n    var k: u64\n    var s: f32\n"
+        return f"{head}{body}\n    return k\n}}\n"
+
+    cases = [
+        ("    s = sum(v in chunks<8>(a)) v", "chunks dans un for"),
+        ("    for v in chunks<5>(a) {\n        s = 1.0\n    }", "pas de vecteur f32x5"),
+        ("    for v in chunks<8>(a), tail = scalar {\n        s = 1.0\n    }", "seulement tail = mask"),
+        ("    for v in chunks<8>(a) {\n        break\n    }", "break / continue dans chunks"),
+        ("    for v in zip<8>(a) {\n        s = 1.0\n    }", "seul chunks prend une taille"),
+        ("    k = find(x in rev(u)) x == 3", "une recherche depuis la fin"),
+        ("    for x in rev(u), unroll = 2 {\n        k += x\n    }", "rev est une boucle scalaire"),
+        ("    k = compact(x in u, into = u)", "sans filtre c'est une copie"),
+        ("    k = compact(x in u if x > 3)", "into = la tranche de sortie"),
+        ("    k = compact(x in u if x > 3, into = a)", "'a' est de f32, 'u' de u64"),
+    ]
+    for body, message in cases:
+        assert message in _error(fn(body)), body

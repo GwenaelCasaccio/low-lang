@@ -22,7 +22,7 @@ REDUCTIONS = ("sum", "max", "min", "count")
 # On an iterator only (iterators.py): the first element that matches, whether one does / all do,
 # and a fold in the strict order of the elements.
 SEARCHES = ("find", "any", "all")
-ITERATOR_ONLY = (*SEARCHES, "fold")
+ITERATOR_ONLY = (*SEARCHES, "fold", "compact")
 CONVERSIONS = frozenset({"u8", "u16", "u32", "u64", "i8", "i16", "i32", "i64", "bool", "f32", "f64"})
 BUILTINS = ("hsum", "hmax", "hmin", "splat", "popcount")  # one argument, fixed instructions (exprs.py)
 
@@ -111,7 +111,7 @@ def _overflow_mode(token: Token, meta: Meta) -> str:
     return str(token)
 
 
-ITERATORS = ("zip", "zip_shortest", "enumerate")
+ITERATORS = ("zip", "zip_shortest", "enumerate", "rev")
 # Iterators with no loop form: an error that says why, and what to write instead.
 REFUSED = {
     "collect": "rangerait les éléments dans une tranche à allouer : pas d'allocation cachée, écris dans &o",
@@ -119,8 +119,7 @@ REFUSED = {
     "flat_map": "donnerait un nombre d'éléments inconnu par tour : écris deux boucles",
     "map": "s'écrit dans le corps : sum(x in a) f(x), for (&o, x) in zip(c, a) { o = ... }",
     "filter": "s'écrit après l'itérateur : sum(x in a if x > 0) x",
-    "rev": "pas encore (#75)",
-    "chunks": "pas encore (#75)",
+    "chunks": "s'écrit avec sa taille : chunks<8>(a), des f32x8",
 }
 
 
@@ -961,6 +960,12 @@ class _ToSyntax(Transformer[Token, s.Module]):
             raise ParseError(f"{kind}(...) : un itérateur ({', '.join(ITERATORS)})", meta.line, meta.column)
         return s.Iter(kind, tuple(seqs), ())
 
+    def src_chunks(self, meta: Meta, ch: list[Token]) -> s.Iter:
+        kind, k, *seqs = ch
+        if str(kind) != "chunks":
+            raise ParseError(f"{kind}<{k}>(...) : seul chunks prend une taille", meta.line, meta.column)
+        return s.Iter("chunks", tuple(str(x) for x in seqs), (), k=_int(k))
+
     def iter_filter(self, meta: Meta, ch: list[Any]) -> _Filter:
         lhs, op, rhs = ch
         return _Filter(s.BinOp(str(op), lhs, rhs))
@@ -993,9 +998,11 @@ class _ToSyntax(Transformer[Token, s.Module]):
                 raise ParseError("i in lo..hi : un seul indice, une valeur", meta.line, meta.column)
             return binds[0][0], src[0], src[1], None
         it = dataclasses.replace(src, binds=tuple(binds))
-        want = {"each": 1, "enumerate": 2}.get(it.kind, len(it.seqs))
+        want = {"each": 1, "enumerate": 2, "rev": 1}.get(it.kind, len(it.seqs))
         if len(binds) != want:
             raise ParseError(f"{it} : {want} nom(s) attendu(s)", meta.line, meta.column)
+        if it.kind == "rev" and len(it.seqs) != 1:
+            raise ParseError(f"{it} : rev d'une tranche", meta.line, meta.column)
         if it.kind == "enumerate" and (binds[0][1] or len(it.seqs) != 1):
             raise ParseError(f"{it} : enumerate(a) donne (i, x), l'indice est une valeur", meta.line, meta.column)
         if it.kind.startswith("zip") and len(it.seqs) < 2:
@@ -1008,6 +1015,8 @@ class _ToSyntax(Transformer[Token, s.Module]):
         it, rest = self._filtered(it, rest, meta)
         body = rest.pop() if rest and not isinstance(rest[-1], tuple) else None
         opts = rest
+        if body is None and str(kind) == "compact" and it is not None and len(it.binds) == 1:
+            body = s.Name(it.binds[0][0])  # compact(x in a if ..., into = out): the element itself
         if body is None:  # count(x in a if x > 0): the filter is what is counted
             if str(kind) != "count" or it is None or it.when is None:
                 raise ParseError(f"{kind}(...) : il manque le corps (ce qui est réduit)", meta.line, meta.column)

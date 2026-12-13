@@ -626,15 +626,17 @@ class Iter:
     """`x in a`, `(x, y) in zip(a, b)`, `(&o, x) in zip(c, a)`, `(i, x) in enumerate(a)`: what a
     `for` or a reduction runs over, unfolded into an index loop before anything else (slices.py)."""
 
-    kind: str  # each, zip, zip_shortest, enumerate
+    kind: str  # each, zip, zip_shortest, enumerate, rev, chunks
     seqs: tuple[str, ...]  # the slices
     binds: tuple[tuple[str, bool], ...]  # (name, is a place: &o)
     when: BinOp | None = None  # `if x > 0`: a comparison, the filter (a mask in a reduction)
+    k: int = 0  # chunks<k>: the elements per vector
 
     def __str__(self) -> str:
         names = [("&" if place else "") + n for n, place in self.binds]
         bind = names[0] if len(names) == 1 else f"({', '.join(names)})"
-        src = self.seqs[0] if self.kind == "each" else f"{self.kind}({', '.join(self.seqs)})"
+        size = f"<{self.k}>" if self.kind == "chunks" else ""
+        src = self.seqs[0] if self.kind == "each" else f"{self.kind}{size}({', '.join(self.seqs)})"
         return f"{bind} in {src}" + (f" if {self.when}" if self.when is not None else "")
 
 
