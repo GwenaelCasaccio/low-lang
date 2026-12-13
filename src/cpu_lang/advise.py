@@ -343,6 +343,94 @@ def pure_calls(module: s.Module, lines: list[str]) -> Iterator[Rewrite]:
                 yield Rewrite("appel pur", title, f.name, text, [at])
 
 
+def _computations(e: object, kinds: dict[str, str]) -> list[s.Expr]:
+    """The pure computations inside e, the operations within them included (`a * b` in
+    `a * b + 1`): candidates to be shared."""
+    out: list[s.Expr] = []
+    addressing = {id(n.index) for n in _nodes(e) if isinstance(n, s.Index)}
+    for top in _maximal(e, kinds, set()):
+        if id(top) in addressing:
+            continue  # a[i + 4]: folded into the address ([a + i*8 + 32]), free
+        out += [
+            n
+            for n in _nodes(top)
+            if isinstance(n, (s.BinOp, s.Convert)) and any(isinstance(x, s.Name) for x in _nodes(n))
+        ]
+    return out
+
+
+def common_subexpressions(module: s.Module, lines: list[str]) -> Iterator[Rewrite]:
+    """The same pure computation (`+ - * & | ^ << >> min max`, conversions, on scalars) written
+    twice in a block, none of its variables written in between: computed once, into a variable
+    declared before its first use. Statements alone on their lines; any other statement (an if,
+    a loop, a call) in between ends the search (the block is cut there)."""
+    for f in _own_functions(module):
+        if effects.of(f.body).addresses:
+            continue  # &x: a call or a store could write x
+        kinds = _kinds(f)
+        taken: set[str] = set()
+        for block in _blocks(f.body):
+            groups = _shared(block, lines, kinds)
+            repeated = dict(groups)
+            for e, users in groups:
+                if any(
+                    other != e
+                    and any(n == e for n in _nodes(other))
+                    and sum(_count(st, other) for st in repeated[other]) == sum(_count(st, e) for st in users)
+                    for other in repeated
+                ):
+                    continue  # inside a larger repeated computation: that one is shared
+                leaves = {kinds[n.ident] for n in _nodes(e) if isinstance(n, s.Name)}
+                kind = e.kind if isinstance(e, s.Convert) else (leaves.pop() if len(leaves) == 1 else None)
+                if kind is None:
+                    continue
+                name = _fresh(f, "cse", taken)
+                taken.add(name)
+                first = users[0]
+                changes = {st.line: [_indent(lines[st.line - 1]) + str(_replace(st, e, s.Name(name)))] for st in users}
+                text = _edit(
+                    lines, changes, {first.line: [f"{_indent(lines[first.line - 1])}var {name}: {kind} = {e}"]}
+                )
+                count = sum(_count(st, e) for st in users)
+                title = f"calculer {e} une fois ({count} fois, ligne {', '.join(str(st.line) for st in users)})"
+                yield Rewrite("sous-expression", title, f.name, text, [first.line])
+
+
+type _Users = list[s.Assign | s.VarDecl]
+
+
+def _shared(block: tuple[s.Stmt, ...], lines: list[str], kinds: dict[str, str]) -> list[tuple[s.Expr, _Users]]:
+    """The computations a block writes twice or more, none of their variables written between
+    (each with the statements that write it). Cut at any statement but an assignment alone."""
+    groups: list[tuple[s.Expr, _Users]] = []
+    live: dict[s.Expr, _Users] = {}
+
+    def close(e: s.Expr) -> None:
+        users = live.pop(e)
+        if sum(_count(st, e) for st in users) >= 2:
+            groups.append((e, users))
+
+    for st in block:
+        if not isinstance(st, (s.Assign, s.VarDecl)) or not _alone(lines, st):
+            for e in list(live):
+                close(e)
+            continue
+        for e in dict.fromkeys(_computations(_value(st), kinds)):
+            users = live.setdefault(e, [])
+            if st not in users:
+                users.append(st)
+        written = effects.written(st) or set()
+        for e in [e for e in live if any(isinstance(n, s.Name) and n.ident in written for n in _nodes(e))]:
+            close(e)
+    for e in list(live):
+        close(e)
+    return groups
+
+
+def _count(st: s.Assign | s.VarDecl, e: s.Expr) -> int:
+    return sum(1 for n in _nodes(_value(st)) if n == e)
+
+
 def _reads(node: object) -> list[s.Index]:
     return [n for n in _nodes(node) if isinstance(n, s.Index)]
 
@@ -1206,6 +1294,7 @@ def evaluate(path: Path, ua: Uarch, *, kinds: set[str] | None = None) -> list[Ad
         *unrolls(module, lines),
         *arrays(module, lines),
         *pure_calls(module, lines),
+        *common_subexpressions(module, lines),
         *unswitches(module, lines),
         *dead_code(module, lines),
         *divisions(module, lines),

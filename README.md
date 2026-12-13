@@ -756,6 +756,19 @@ $ cpu-lang advise examples/advise.cl
     boucle d'origine. Sur l'E-core, rien ne change : les deux boucles chevauchent deux
     fenêtres de 32 octets, et Gracemont en charge une par cycle (voir le modèle Gracemont ;
     le modèle annonçait d'abord 2,00 → 1,20, avant que cette règle y soit).
+  - **une sous-expression commune** : le même calcul pur (`+ - * & | ^ << >> min max`,
+    conversions, sur des scalaires) écrit deux fois dans un bloc, aucune de ses variables
+    écrite entre les deux : calculé une fois, dans une variable déclarée avant le premier
+    usage (`var cse0: u64 = x * k + m`). Seul le plus grand calcul répété est proposé (pas
+    aussi `x * k`). Une écriture en mémoire entre les deux ne gêne pas (elle ne change pas
+    une variable locale dont l'adresse n'est pas prise) ; un `if`, une boucle ou un appel
+    arrête la recherche. Le calcul d'un indice (`a[i + 4]` deux fois) n'est pas proposé : il
+    est dans l'adresse (`[a + i*8 + 32]`), gratuit. Sur `mix` (n = 16 384) :
+
+    | | simulé | mesuré |
+    |---|---|---|
+    | Golden Cove | 3,00 → 2,17 | 2,96 → 2,19 |
+    | Gracemont | 3,90 → 3,55 | 4,70 → 2,92 (machine chargée) |
   - **un appel pur hors de la boucle** : `scale_of(k, m)` dans une boucle, `scale_of` pure
     (`effects.py` : ni écriture mémoire, ni globale écrite, ni assembleur, elle et ce qu'elle
     appelle), ses arguments inchangés par la boucle : appelée une fois, avant. Elle ne doit
@@ -3780,6 +3793,9 @@ src/cpu_lang/
 - [x] `advise` : le code mort, écritures mortes (point fixe) et lignes après return / break /
   continue (#13)
 - [x] `advise` : sortir un appel pur de la boucle (#27)
+- [x] `advise` : les sous-expressions communes (#11)
+- [x] `bench` : une fonction nommée comme une variable locale du harnais (`f`, `p`) ne
+  compilait pas ; le harnais l'appelle par un pointeur déclaré hors de `main`
 - [x] simulateur : une fausse chaîne portée à travers un appel. L'interpréteur s'arrêtait à
   un appel fait avant la boucle (`var f: u64 = first(a)`), et la boucle était alors prise
   dans l'ordre de son code : le corps de l'appelée après le tour entier, une chaîne `imul` →

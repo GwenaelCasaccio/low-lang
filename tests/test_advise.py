@@ -598,3 +598,56 @@ def test_a_pure_call_hoisted_is_checked(tmp_path: Path) -> None:
     path.write_text(PURE)
     found = advise.evaluate(path, GC, kinds={"appel pur"})
     assert len(found) == 3 and all(a.ok for a in found), [(a.rewrite.title, a.checked) for a in found]
+
+
+CSE = """
+@data(n = 1024, k = 3, m = 5, a = uniform(0, 255))
+fn f(a: ptr<u64>, out: ptr<u64>, n: u64, k: u64, m: u64) {
+    var i: u64 = 0
+    while (i < n) {
+        var x: u64 = a[i]
+        var y: u64 = (x * k + m) * 3
+        var z: u64 = x * k + m ^ y
+        out[i] = y + z + a[i + 4] * a[i + 4]
+        i += 1
+    }
+}
+
+test "f" {
+    var a: [u64; 8]
+    var out: [u64; 2]
+    a[0] = 1
+    a[1] = 2
+    f(a, out, 2, 3, 5)
+    assert(out[0] == 24 + (8 ^ 24))
+}
+"""
+
+
+def test_a_computation_written_twice_is_shared() -> None:
+    (rw,) = _found(CSE, "common_subexpressions")  # a[i + 4]: in the address, not proposed
+    assert rw.kind == "sous-expression" and "x * k + m" in rw.title and rw.level == "sûre"
+    assert (
+        "        var cse0: u64 = x * k + m\n        var y: u64 = cse0 * 3\n        var z: u64 = cse0 ^ y\n" in rw.text
+    )
+    assert "x * k" not in rw.title.replace("x * k + m", "")  # the largest one only, not x * k too
+
+
+@pytest.mark.parametrize(
+    ("old", "new"),
+    [
+        ("        var z: u64 = x * k + m ^ y\n", "        k = k + 1\n        var z: u64 = x * k + m ^ y\n"),
+        ("        var z: u64 = x * k + m ^ y\n", "        x = a[i + 1]\n        var z: u64 = x * k + m ^ y\n"),
+    ],
+)
+def test_a_computation_is_not_shared_across_a_write(old: str, new: str) -> None:
+    # k, or x, written in between: two different values (a store cannot change them: no &x)
+    assert not [r for r in _found(CSE.replace(old, new), "common_subexpressions") if "x * k" in r.title]
+
+
+@needs_cc
+def test_a_shared_computation_is_checked(tmp_path: Path) -> None:
+    path = tmp_path / "c.cl"
+    path.write_text(CSE)
+    (a,) = advise.evaluate(path, GC, kinds={"sous-expression"})
+    assert a.ok and a.gain > 0.1, (a.checked, a.gain)
