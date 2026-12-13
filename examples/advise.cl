@@ -254,6 +254,16 @@ fn above(a: ptr<f32>, n: u64) -> u64 {
     return k
 }
 
+// élément par élément : le langage ne vectorise que ce qu'on lui écrit en for
+@data(n = 4096)
+fn axpy(a: ptr<f32>, b: ptr<f32>, out: ptr<f32>, n: u64) {
+    var i: u64 = 0
+    while (i < n) {
+        out[i] = a[i] * 2.0 + b[i]
+        i += 1
+    }
+}
+
 test "les trois sommes" {
     var a: [u64; 4]
     a[0] = 1
@@ -297,4 +307,7 @@ test "les trois sommes" {
     fs[1] = 700.0
     fs[2] = 900.0
     assert(above(fs, 3) == 2)
+    var gs: [f32; 3]
+    axpy(fs, fs, gs, 3)
+    assert(gs[1] == 2100.0)
 }

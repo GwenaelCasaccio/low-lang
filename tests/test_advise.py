@@ -115,17 +115,18 @@ def test_the_example_four_rewrites_checked() -> None:
     assert sorted(set(kinds)) == [
         "chargement", "constante", "déroulage", "dévirtualisation", "froid", "idiome", "inline", "invariant",
         "lecture invariante", "noalias", "réduction de force", "sans branchement", "spécialisation", "sroa",
-        "struct", "table", "tableaux",
+        "struct", "table", "tableaux", "vectorisation",
     ]  # fmt: skip
-    assert kinds.count("déroulage") == 12  # scaled_sum, weighted, tens, stamps, spread, moments: ×2, ×4
+    assert kinds.count("déroulage") == 14  # scaled_sum, weighted, tens, stamps, spread, moments, axpy: ×2, ×4
     assert found[0].rewrite.kind == "idiome" and found[0].gain > 0.9  # above: count, 14.8 -> 0.12 per element
     assert found[1].rewrite.kind == "table" and found[1].gain > 0.8  # costs: 26.4 -> 2.0
     assert found[2].rewrite.kind == "sans branchement" and found[2].gain > 0.8  # clipped: 13.2 -> 1.49
-    assert found[3].rewrite.kind == "constante" and found[3].gain > 0.8  # tens: div -> mul, 10 -> 1.67
-    assert found[4].rewrite.kind == "spécialisation" and found[4].gain > 0.7  # histo: bucket_10, 20 -> 3.75
+    assert found[3].rewrite.kind == "vectorisation" and found[3].gain > 0.8  # axpy: 1.01 -> 0.13 per element
+    assert found[4].rewrite.kind == "constante" and found[4].gain > 0.8  # tens: div -> mul, 10 -> 1.67
+    assert found[5].rewrite.kind == "spécialisation" and found[5].gain > 0.7  # histo: bucket_10, 20 -> 3.75
     # doubled: h -> twice, 3.0 -> 1.5; scaled_sum: the invariant, 2.0 -> 1.0 (the same gain)
-    assert {found[5].rewrite.kind, found[6].rewrite.kind} == {"dévirtualisation", "invariant"}
-    assert found[5].gain > 0.4 and found[6].gain > 0.4
+    assert {found[6].rewrite.kind, found[7].rewrite.kind} == {"dévirtualisation", "invariant"}
+    assert found[6].gain > 0.4 and found[7].gain > 0.4
     applied = [a for a in found if a.rewrite.diagnostic is None]
     assert all(a.ok for a in applied), [(a.rewrite.title, a.checked) for a in applied]
     (arrays,) = [a for a in found if a.rewrite.kind == "tableaux"]
@@ -1371,3 +1372,49 @@ def test_a_hand_written_reduction_becomes_the_language_s(tmp_path: Path) -> None
     assert hits.ok and hits.gain > 0.8 and hits.rewrite.level == "sûre"  # 8 per turn
     assert "    m = max(m, max0)\n" in found["top"].rewrite.text and found["top"].rewrite.level == "sûre"
     assert found["total"].rewrite.level == "hypothèse"  # another order of the additions: the rounding
+
+
+VECTOR = """
+@data(n = 4096)
+fn axpy(a: ptr<f32>, b: ptr<f32>, out: ptr<f32>, n: u64) {
+    var i: u64 = 0
+    while (i < n) {
+        out[i] = a[i] * 2.0 + b[i]
+        i += 1
+    }
+}
+
+@data(n = 4096)
+fn shifted(a: ptr<f32>, n: u64) {
+    var i: u64 = 0
+    while (i < n) {
+        a[i] = a[i + 1] * 2.0
+        i += 1
+    }
+}
+
+@data(n = 4096)
+fn prefix(a: ptr<f32>, out: ptr<f32>, n: u64) -> f32 {
+    var s: f32 = 0.0
+    var i: u64 = 0
+    while (i < n) {
+        s += a[i]
+        out[i] = s
+        i += 1
+    }
+    return s
+}
+"""
+
+
+@needs_cc
+def test_an_element_wise_while_becomes_a_vector_for(tmp_path: Path) -> None:
+    path = tmp_path / "v.cl"
+    path.write_text(VECTOR)
+    (a,) = advise.evaluate(path, GC, kinds={"vectorisation"})
+    # shifted: a[i + 1], another lane; prefix: s carried from turn to turn
+    rw = a.rewrite
+    assert rw.function == "axpy" and rw.level == "hypothèse"
+    assert rw.assumption is not None and "out et a ne se chevauchent pas décalés" in rw.assumption
+    assert "fn axpy(a: ptr<f32>, b: ptr<f32>, out: ptr<f32>, n: u64) {\n    for i in 0..n {\n" in rw.text
+    assert a.ok and a.gain > 0.7, (a.checked, a.gain)  # 1.01 -> 0.13 per element

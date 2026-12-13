@@ -800,7 +800,83 @@ def devirtualizations(module: s.Module, lines: list[str]) -> Iterator[Rewrite]:
             yield Rewrite("dévirtualisation", title, f.name, text)
 
 
-FLOATS = {"f32", "f64"}
+def _lanewise(e: object, i: str, elem: str, kinds: dict[str, str], written: set[str]) -> set[str] | None:
+    """The arrays an expression reads at [i], if it computes lane by lane: + - * /, min/max,
+    float constants, unchanged float scalars; None otherwise."""
+    match e:
+        case s.FloatLit():
+            return set()
+        case s.Name(ident):
+            return set() if kinds.get(ident) == elem and ident not in written else None
+        case s.Index(base=base, index=s.Name(j), field=None) if j == i and kinds.get(base) == f"ptr<{elem}>":
+            return {base}
+        case s.BinOp(op=op, lhs=lhs, rhs=rhs) if op in ("+", "-", "*", "/", "min", "max"):
+            a, b = _lanewise(lhs, i, elem, kinds, written), _lanewise(rhs, i, elem, kinds, written)
+            return None if a is None or b is None else a | b
+    return None
+
+
+def vectorizations(module: s.Module, lines: list[str]) -> Iterator[Rewrite]:
+    """A while over float arrays whose body only writes elements at [i] (`out[i] = a[i] * k +
+    b[i]`) from elements at [i]: `for i in 0..n`, which the language generates vectorized (8 f32
+    or 4 f64 per turn). The language never vectorizes behind your back; this says where it
+    could. Arrays that may overlap shifted (out = a + 1) would give another result: then a
+    hypothesis, unless alias.py proves them apart."""
+    for f in _own_functions(module):
+        kinds = _kinds(f)
+        for block in _blocks(f.body):
+            for k, loop in enumerate(block):
+                if not isinstance(loop, s.While) or k == 0 or len(loop.body) < 2:
+                    continue
+                first, step = block[k - 1], loop.body[-1]
+                if not (isinstance(first, s.VarDecl) and first.init == s.Imm(0) and first.kind == "u64"):
+                    continue
+                i = first.name
+                if step != s.Assign(s.Name(i), "+", s.Imm(1), step.line):
+                    continue
+                cond = loop.cond
+                if not (isinstance(cond, s.Cond) and cond.lhs == s.Name(i) and cond.op == "<"):
+                    continue
+                if not isinstance(cond.rhs, s.Name) or any(s.Name(i) in _nodes(st) for st in block[k + 1 :]):
+                    continue
+                written = _assigned(loop) or set()
+                stores, reads, elem = [], set(), None
+                for st in loop.body[:-1]:
+                    if not (isinstance(st, s.Assign) and st.op == "" and isinstance(st.target, s.Index)):
+                        break
+                    tgt = st.target
+                    kind = kinds.get(tgt.base, "")
+                    if tgt.index != s.Name(i) or tgt.field is not None or kind not in ("ptr<f32>", "ptr<f64>"):
+                        break
+                    elem = elem or kind[4:-1]
+                    found = _lanewise(st.value, i, elem, kinds, written) if kind[4:-1] == elem else None
+                    if found is None or not _alone(lines, st):
+                        break
+                    stores.append(tgt.base)
+                    reads |= found
+                else:
+                    if not stores or _code(lines[loop.line - 1]) != f"while ({cond}) {{":
+                        continue
+                    hypotheses = []
+                    for out in dict.fromkeys(stores):
+                        for other in sorted((reads | set(stores)) - {out}):
+                            answer = alias.may_alias(f, module, out, other)
+                            if answer.may:
+                                hypotheses.append(f"{out} et {other} ne se chevauchent pas décalés")
+                    pad = _indent(lines[loop.line - 1])
+                    changes = {first.line: [], loop.line: [f"{pad}for {i} in 0..{cond.rhs} {{"], step.line: []}
+                    if not _alone(lines, first):
+                        continue
+                    text = _edit(lines, changes, {})
+                    lanes = 8 if elem == "f32" else 4
+                    title = (
+                        f"la boucle ligne {loop.line} en for {i} in 0..{cond.rhs} : vectorisée, "
+                        f"{lanes} éléments par tour"
+                    )
+                    yield Rewrite(
+                        "vectorisation", title, f.name, text, removed=[first.line + 1, step.line + 1],
+                        assumption=", ".join(dict.fromkeys(hypotheses)) or None,
+                    )  # fmt: skip
 
 
 def _idiom(st: s.Stmt, i: str, kinds: dict[str, str]) -> tuple[str, str, str, str] | None:
@@ -1679,6 +1755,8 @@ def tails(module: s.Module, lines: list[str]) -> Iterator[Rewrite]:
 UNROLL_FACTORS = (2, 4)
 INTEGERS = SCALARS - {"f32", "f64"}
 FLOATS = {"f32", "f64"}
+
+
 SPLIT = {"+": "+", "-": "+", "^": "^", "|": "|"}  # accumulator op -> how the partial ones join
 # relative gap allowed on a float result when a sum is cut in parts: n elements in another order
 # round with an error up to about n * epsilon (f32: 6e-8 per addition, f64: 1e-16)
@@ -2128,6 +2206,7 @@ def evaluate(path: Path, ua: Uarch, *, kinds: set[str] | None = None) -> list[Ad
         *specializations(module, lines),
         *devirtualizations(module, lines),
         *idioms(module, lines),
+        *vectorizations(module, lines),
         *unswitches(module, lines),
         *dead_code(module, lines),
         *divisions(module, lines),
