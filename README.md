@@ -945,7 +945,7 @@ $ cpu-lang advise examples/advise.cl
     additionne dans un autre ordre : l'arrondi change, c'est une hypothèse. Il faut que
     l'indice parte de 0, avance de 1, et ne soit pas lu après la boucle. Les réductions du
     langage ne prennent que des flottants (`count`, `max`) ; le reste attend le langage
-    (#168, #170). Par élément, n = 65 536, mesuré avec
+    (#168). Par élément, n = 65 536, mesuré avec
     `--method tsc` :
 
     | | Golden Cove simulé | mesuré | Gracemont simulé | mesuré |
@@ -965,6 +965,16 @@ $ cpu-lang advise examples/advise.cl
     |---|---|---|
     | Golden Cove | 34,34 → 1,00 | 44,72 → 1,23 |
     | Gracemont | 47,57 → 2,00 | 43,68 → 2,12 |
+
+    Une boucle de copie (`while (i < n) { b[i] = a[i] ; i += 1 }`, des `u8`, `u64` ou `f32`,
+    `i` parti de 0 et non relu) devient `copy_u64(b, a, n)` de `std.mem` (ajouté aux
+    `import`), 32 octets par vecteur. Comme pour `memcpy`, les deux blocs ne doivent pas se
+    chevaucher. Deux tableaux distincts (deux globales) : la réécriture est sûre. Deux
+    paramètres : c'est une hypothèse. La même base, ou `@data(b = a)`, et rien n'est proposé.
+    Le gain compare la boucle à celle de `copy_u8`, ramenée à un élément. `copied`
+    (`examples/advise.cl`, 2048 `u64`) : Golden Cove simulé 1,00 → 0,125 cycle par élément,
+    Gracemont 0,92 → 0,31. Mesuré par copie de 1024 `u64`, voir `std.mem` (726 → 247 et
+    2055 → 430 cycles) ;
   - **une dévirtualisation** : `var h: fn(u64) -> u64 = &twice`, que rien ne réaffecte et
     dont la valeur ne sort pas de la fonction : ses appels `h(x)` deviennent `twice(x)`. Un
     appelé inconnu efface tous les registres caller-saved ; un appel direct ne coûte que
@@ -3378,7 +3388,7 @@ coût par élément, pour le P-core et pour l'E-core**, vérifiés par
 |---|---|---|---|
 | `std.reduce` | `sum_f32`, `sum_f64`, `sum_u64`, `dot_f32`, `max_f32`, `min_f32` | 0,06 à 0,34 c/élém. | 0,12 à 0,5 |
 | `std.vec` | `add_f32`, `mul_f32`, `fma_f32`, `copy_f32`, `add_f64` | 0,06 à 0,375 | 0,16 à 0,75 |
-| `std.mem` | `alloc_f32`, `alloc_f64`, `alloc_u64`, `alloc_u8` (alignés sur 64 o) ; `malloc`, `calloc`, `aligned_alloc`, `free`, `memcpy`, `memmove`, `memset`, `memcmp` | libc | libc |
+| `std.mem` | `copy_u8`, `copy_u64`, `copy_f32` (copie sans chevauchement, écrite dans le langage) ; `alloc_f32`, `alloc_f64`, `alloc_u64`, `alloc_u8` (alignés sur 64 o) ; `malloc`, `calloc`, `aligned_alloc`, `free`, `memcpy`, `memmove`, `memset`, `memcmp` | copie de 8 Kio : 52 o/cycle simulés, 33 mesurés ; le reste : libc | copie : 24 o/c simulés, 19 mesurés |
 | `std.arena` | `Arena`, `arena_init`, `arena_alloc`, `arena_reset`, `arena_free` : allocation par incrément, écrite dans le langage | ~12 instructions, sans appel | idem |
 | `std.array` | `Array`, `array_init`, `array_push`, `array_at`, `array_pop`, `array_*_u64`, `array_len`, `array_clear`, `array_free` : tableau qui grandit (capacité doublée par `realloc`), indices vérifiés | `array_push_u64` : 9 instructions sans registre sauvegardé ; `array_sum_u64` ≤ 1,5 c/élément | idem |
 | `std.map` | `Map`, `map_init`, `map_put`, `map_get` (→ `(trouvé, valeur)`), `map_del`, `map_len`, `map_free` : clés chaînes → `u64` | une case de 32 o par sondage ; `str_hash` ~4 c/octet de clé | idem |
@@ -3397,6 +3407,16 @@ coût par élément, pour le P-core et pour l'E-core**, vérifiés par
   pointeur ou une adresse u64), sans aucune instruction : `var a: ptr<f32> = ptr<f32>(raw)`
   reprend le registre de `raw` quand `raw` ne sert plus (la copie disparaît). `u64(p)` donne
   l'adresse (`u64(a) & 63` : alignement).
+- **Copie** (`std.mem`) : `copy_u64(dst, src, n)` copie n éléments, comme `memcpy` (sans
+  chevauchement), mais en cpu-lang : le simulateur voit sa boucle. x86-64 : deux `vmovups`
+  ymm par tour (les octets vus comme des `f32`, les bits copiés tels quels), puis les derniers
+  octets un à un. aarch64 : deux registres q (`u8x16`) par tour. `copy_u64` et `copy_f32`
+  appellent `copy_u8` avec n · 8 et n · 4 octets. Pour 1024 `u64` (8 Kio, dans le L1),
+  `--method tsc`, appel compris : Golden Cove 726 → 247 cycles face à la boucle élément par
+  élément (simulé 1046 → 156), Gracemont 2055 → 430 (simulé 2063 → 343). `rep movsb` ne
+  s'écrit pas dans le langage (il fixe rdi, rsi et rcx). Le `memcpy` de la libc, `bench`
+  ne sait pas le mesurer : l'interpréteur ne voit pas son code. Testé sur les deux cibles
+  (n de 0 à 200 octets, rien d'écrit après n).
 - **Allocation typée** : `alloc_f32(n)` arrondit à un multiple de 64 o et aligne sur 64
   (`aligned_alloc`) : aucune ligne partagée avec un autre bloc (pas de faux partage), aucun
   vecteur de 32 o à cheval sur deux lignes. `free(ptr<u8>(a))` la rend. Testé sur la machine

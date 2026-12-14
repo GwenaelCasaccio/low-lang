@@ -414,6 +414,19 @@ fn total_bits(a: ptr<u64>, n: u64) -> u64 {
     return c
 }
 
+// une copie élément par élément, entre deux tableaux distincts : std.mem la fait par vecteurs
+global SRC: [u64; 2048]
+global DST: [u64; 2048]
+
+@data(n = 2048)
+fn copied(n: u64) {
+    var i: u64 = 0
+    while (i < n) {
+        DST[i] = SRC[i]
+        i += 1
+    }
+}
+
 test "les trois sommes" {
     var a: [u64; 4]
     a[0] = 1
@@ -477,4 +490,9 @@ test "les trois sommes" {
     slots[2].op = Op.Sub
     assert(count_adds(slots, 3) == 1)
     assert(total_bits(a, 4) == 1 + 4 + 2 + 1)  // 1, 600 = 0b1001011000, 3, 4
+    SRC[0] = 11
+    SRC[4] = 13
+    copied(5)
+    assert(DST[0] == 11)
+    assert(DST[4] == 13)
 }
