@@ -762,9 +762,25 @@ $ cpu-lang advise examples/advise.cl
     `overflow(wrap) { i += 1 }`, avec un saut de moins par tour. C'est ce que fait rustc en
     release, mais ici avec une preuve, pas une hypothèse. Le reste du corps garde sa
     vérification. Pas de proposition si le corps appelle une fonction ou contient de
-    l'assembleur. Au-delà du compteur (sommes, indices, pas, masques) : #186. `checked_total` (`examples/advise.cl`), par tour : simulé Golden Cove
+    l'assembleur. `checked_total` (`examples/advise.cl`), par tour : simulé Golden Cove
     1,50 → 1,00 et Gracemont 2,00 → 1,68 ; mesuré avec `--method tsc` à n = 65 536,
-    2,31 → 1,47 et 2,12 → 1,35 ;
+    2,31 → 1,47 et 2,12 → 1,35.
+    Au-delà du compteur, une analyse de plages (`intervals.py`) : un intervalle par variable
+    entière avant chaque instruction. Elle tient compte des constantes, des types (un `u8` lu :
+    0 à 255), des conversions, des masques (`x & 255`), des décalages, et des tests des `if`
+    et des boucles (`i < n - 1` dans la boucle). Une boucle est reprise jusqu'à ce que ses
+    plages ne bougent plus ; ce qui grandit encore après trois tours prend tout son type, puis
+    le test de la boucle le resserre. Un accumulateur (`s += e`, e ≥ 0, une fois par tour)
+    d'une boucle comptée est borné par le nombre de tours, ce que des intervalles seuls ne
+    voient pas. Sous `check`, une opération qui sort de son type s'arrête : la suite ne voit
+    que les valeurs qui tiennent. Toute affectation vérifiée dont chaque `+ - *` reste dans son
+    type passe dans `overflow(wrap) { }`, une déclaration sur trois lignes pour rester
+    visible après. Les quatre cas : la somme de `n` octets (`s += u64(a[i])`, au plus
+    255 · n), `var j: u64 = i + 1` sous `i < n - 1`, `i += 4` sous `i + 4 <= n`, `x * y`
+    de deux valeurs masquées par 255. La borne d'un paramètre peut venir de sa valeur
+    `@data` (`n <= 4096`) : c'est alors une hypothèse. Une fonction avec de l'assembleur
+    n'est pas analysée ; une variable dont l'adresse est prise, ou écrite dans une boucle à
+    `break` ou `continue`, prend tout son type ;
   - **un alignement de boucles** : `@align_loops(32)` sur une fonction dont une boucle
     intérieure, posée sur sa frontière de 16 octets, touche un bloc de 32 octets de plus
     que sa taille n'en demande (« 21 octets, 2 blocs au lieu de 1 »). À chaque tour, le
