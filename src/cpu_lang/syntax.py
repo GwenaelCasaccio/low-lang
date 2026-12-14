@@ -847,6 +847,16 @@ class Struct:
 
 
 @dataclass(frozen=True)
+class Distinct:
+    """`type Meters = distinct f64`: a type of its own, with the bits and the instructions of
+    `base`; mixed with another type only through a written conversion, Meters(x) or f64(m)."""
+
+    name: str
+    base: str
+    line: int
+
+
+@dataclass(frozen=True)
 class Enum:
     """`enum Op { Add, Sub, Mul = 7 }` (`enum Op: u8 { ... }`): the constants Op.Add... and the
     type Op, an integer of `base`. A union's tag is one too (type `V#tag`, constants V.A...)."""
@@ -879,6 +889,7 @@ class Module:
     externs: list[Function] = field(default_factory=list)
     imports: list[tuple[str, int, str | None]] = field(default_factory=list)  # (module, line, alias)
     tests: list[Test] = field(default_factory=list)  # `test "nom" { ... }`: run by `cpu-lang test`
+    distincts: list[Distinct] = field(default_factory=list)  # `type Meters = distinct f64` (distinct.py)
 
 
 def misplaced_atomic(stmt: object) -> str | None:

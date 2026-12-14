@@ -43,7 +43,7 @@ def resolve(module: s.Module) -> s.Module:
         kinds = dict(global_kinds) | {d.name: d.kind for d in _walk(t.body) if isinstance(d, s.VarDecl)}
         tests.append(dataclasses.replace(t, body=_Checker(enums, structs, unions, rets, kinds).block(t.body)))
     module = dataclasses.replace(module, functions=functions, tests=tests)
-    return _Retype(enums).module(module)
+    return Retype({n: e.base for n, e in enums.items()}).module(module)
 
 
 def _walk(node: Any) -> list[Any]:
@@ -189,17 +189,18 @@ class _Checker:
 
 
 @dataclasses.dataclass
-class _Retype:
-    """Every enum type replaced by its base type, in every kind of the module."""
+class Retype:
+    """Every named type (an enum, a distinct type) replaced by its base type, in every kind of
+    the module."""
 
-    enums: dict[str, s.Enum]
+    bases: dict[str, str]
 
     def __post_init__(self) -> None:
-        names = sorted(self.enums, key=len, reverse=True)
+        names = sorted(self.bases, key=len, reverse=True)
         self.pattern = re.compile(r"(?<![\w.#])(" + "|".join(re.escape(n) for n in names) + r")(?![\w#])")
 
     def kind(self, k: str) -> str:
-        return self.pattern.sub(lambda m: self.enums[m.group(1)].base, k)
+        return self.pattern.sub(lambda m: self.bases[m.group(1)], k)
 
     def node(self, n: Any) -> Any:
         if isinstance(n, tuple):

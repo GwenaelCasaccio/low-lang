@@ -142,6 +142,12 @@ def _merge(into: s.Module, sub: s.Module, name: str, line: int, path: Path) -> N
             into.structs.append(t)
         elif t not in into.structs:
             raise clash("la struct", t.name)
+    distincts = {d.name for d in into.distincts}
+    for d in sub.distincts:
+        if d.name not in distincts:
+            into.distincts.append(d)
+        elif d not in into.distincts:
+            raise clash("le type", d.name)
     enums = {e.name for e in into.enums}
     for e in sub.enums:
         if e.name not in enums:
