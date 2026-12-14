@@ -745,6 +745,12 @@ de registres est retenue.
 Les passes d'un compilateur optimisant, en propositions : chaque réécriture est un diff du
 source, avec son gain simulé et ce qui l'a vérifiée. Rien ne change sans `--apply N`.
 
+Les réécritures sont évaluées en parallèle, une par processus (`CPU_LANG_JOBS=N` pour en
+limiter le nombre ; par défaut, les CPU disponibles). Une fonction dont le code ne change pas,
+ni celui des fonctions qu'elle appelle, garde les cycles simulés de l'original et n'est pas
+réexécutée pour la vérification : le même code sur les mêmes `@data` donne le même résultat
+(`26 fonction(s) sur leurs @data (25 au même code)`).
+
 ```
 $ cpu-lang advise examples/advise.cl
   n°   réécriture                                              boucle            c/itér.   gain   vérifiée                                     niveau

@@ -8,10 +8,12 @@ from pathlib import Path
 import pytest
 from typer.testing import CliRunner
 
-from cpu_lang import advise, parser
+from cpu_lang import advise, codegen, parser
 from cpu_lang import syntax as s
 from cpu_lang.cli import app
 from cpu_lang.uarch import UARCHS
+
+from .conftest import compile_ok
 
 runner = CliRunner()
 EXAMPLE = Path(__file__).parent.parent / "examples" / "advise.cl"
@@ -2302,3 +2304,31 @@ def test_a_loop_that_spills_is_split_in_two(tmp_path: Path) -> None:
         in rw.text
     )
     assert a.ok and a.gain > 0.02, (a.checked, a.gain)  # 8.67 -> 8.31 (measured: no gain, see the README)
+
+
+SAME_CODE = """\
+fn leaf(x: u64) -> u64 {
+    return x * 3
+}
+
+fn caller(x: u64) -> u64 {
+    var y: u64 = leaf(x)
+    return y + 1
+}
+
+fn other(x: u64) -> u64 {
+    return x + 2
+}
+"""
+
+
+def test_same_code_skips_only_what_cannot_differ() -> None:
+    """A function whose code, and that of every function it names, is the same in both versions
+    is not run again: the same code on the same data gives the same result."""
+    before = compile_ok(SAME_CODE)
+    asm = codegen.generate(before)
+    assert advise._same_code(asm, asm) == {"leaf", "caller", "other"}
+    shifted = codegen.generate(compile_ok("// une ligne de plus\n\n" + SAME_CODE))
+    assert advise._same_code(asm, shifted) == {"leaf", "caller", "other"}  # its comments carry the lines
+    changed = codegen.generate(compile_ok(SAME_CODE.replace("x * 3", "x * 5")))
+    assert advise._same_code(asm, changed) == {"other"}  # leaf changed, and caller calls it
