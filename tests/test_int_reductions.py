@@ -114,3 +114,140 @@ def test_the_sums_run_on_aarch64(tmp_path: Path) -> None:
     path.write_text(SOURCE)
     outcomes, diags, _ = testing.run(path, target="aarch64")
     assert not diags and outcomes and all(o.ok for o in outcomes), outcomes
+
+
+COUNTS = """
+fn gt64(a: ptr<u64>, n: u64, lim: u64) -> u64 {
+    var k: u64 = 0
+    k = count(i in 0..n, unroll = 2) a[i] > lim
+    return k
+}
+
+fn le64(a: ptr<u64>, n: u64, lim: u64) -> u64 {
+    var k: u64 = 0
+    k = count(i in 0..n) lim >= a[i]
+    return k
+}
+
+fn lt_s64(a: ptr<i64>, n: u64, lim: i64) -> u64 {
+    var k: u64 = 0
+    k = count(i in 0..n) a[i] < lim
+    return k
+}
+
+fn ne32(a: ptr<u32>, b: ptr<u32>, n: u64) -> u64 {
+    var k: u64 = 0
+    k = count(i in 0..n, unroll = 2) a[i] != b[i]
+    return k
+}
+
+fn gt32(a: ptr<u32>, n: u64) -> u64 {
+    var k: u64 = 0
+    k = count(i in 0..n) a[i] > 3000000000
+    return k
+}
+
+fn ref_gt64(a: ptr<u64>, n: u64, lim: u64) -> u64 {
+    var k: u64 = 0
+    var i: u64 = 0
+    while (i < n) {
+        if (a[i] > lim) {
+            k += 1
+        }
+        i += 1
+    }
+    return k
+}
+
+fn ref_lt_s64(a: ptr<i64>, n: u64, lim: i64) -> u64 {
+    var k: u64 = 0
+    var i: u64 = 0
+    while (i < n) {
+        if (a[i] < lim) {
+            k += 1
+        }
+        i += 1
+    }
+    return k
+}
+
+fn ref_ne32(a: ptr<u32>, b: ptr<u32>, n: u64) -> u64 {
+    var k: u64 = 0
+    var i: u64 = 0
+    while (i < n) {
+        if (a[i] != b[i]) {
+            k += 1
+        }
+        i += 1
+    }
+    return k
+}
+
+fn ref_gt32(a: ptr<u32>, n: u64) -> u64 {
+    var k: u64 = 0
+    var i: u64 = 0
+    while (i < n) {
+        if (a[i] > 3000000000) {
+            k += 1
+        }
+        i += 1
+    }
+    return k
+}
+
+global A: [u64; 60]
+global S: [i64; 60]
+global P: [u32; 60]
+global Q: [u32; 60]
+
+test "count entiers" {
+    var j: u64 = 0
+    while (j < 60) {
+        A[j] = j * 1229782938247303441
+        S[j] = i64(j) * 3 - 90
+        P[j] = u32(j * 143165576)
+        Q[j] = u32(j * 143165576)
+        if ((j & 3) == 1) {
+            Q[j] = 7
+        }
+        j += 1
+    }
+    var n: u64 = 0
+    while (n <= 60) {
+        assert(gt64(A, n, 9223372036854775000) == ref_gt64(A, n, 9223372036854775000))
+        assert(gt64(A, n, 3) == ref_gt64(A, n, 3))
+        assert(le64(A, n, 9223372036854775000) + ref_gt64(A, n, 9223372036854775000) == n)
+        assert(lt_s64(S, n, 0 - 5) == ref_lt_s64(S, n, 0 - 5))
+        assert(ne32(P, Q, n) == ref_ne32(P, Q, n))
+        assert(gt32(P, n) == ref_gt32(P, n))
+        n += 1
+    }
+}
+"""
+
+
+def test_an_integer_count_compares_in_integer_lanes() -> None:
+    program, diags = sema.analyze(parser.parse(COUNTS), target=X86_64)
+    assert not [d for d in diags if d.level is Level.ERROR], diags
+    text = codegen.generate(program, "c.cl")
+    gt64 = text[text.index("gt64:") : text.index("le64:")]
+    assert "vpcmpgtq" in gt64 and "vpxor" in gt64 and "vpbroadcastq" in gt64  # unsigned: sign bits flipped
+    lt = text[text.index("lt_s64:") : text.index("ne32:")]
+    assert "vpcmpgtq" in lt and lt.count("vpxor") == 0  # signed: compared as is
+    assert "vpcmpeqd" in text[text.index("ne32:") : text.index("gt32:")]  # != : == inverted
+
+
+@needs_cc
+def test_the_integer_counts_run_on_x86(tmp_path: Path) -> None:
+    path = tmp_path / "c.cl"
+    path.write_text(COUNTS)
+    outcomes, diags, _ = testing.run(path)
+    assert not diags and outcomes and all(o.ok for o in outcomes), outcomes
+
+
+@needs_qemu
+def test_the_integer_counts_run_on_aarch64(tmp_path: Path) -> None:
+    path = tmp_path / "c.cl"
+    path.write_text(COUNTS)
+    outcomes, diags, _ = testing.run(path, target="aarch64")
+    assert not diags and outcomes and all(o.ok for o in outcomes), outcomes

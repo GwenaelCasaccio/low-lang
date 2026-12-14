@@ -2100,6 +2100,8 @@ class Lowerer:
         t = self.type
         if splat and at.cls is RegClass.GPR and at.width == 32 and t.elem == "i32" and t.bits == 256:
             return  # an i32 / u32 into i32x8: vmovd + vpbroadcastd
+        if splat and at.cls is RegClass.GPR and at.width == 64 and at.pointee is None and t.elem == "i64":
+            return  # a u64 / i64 into i64x4: vmovq + vpbroadcastq
         if splat and at.cls is RegClass.GPR and at.width == 8 and t.elem == "u8" and t.bits == 256:
             return  # a u8 / i8 into u8x32: vmovd + vpbroadcastb
         if splat:
@@ -2750,11 +2752,14 @@ class Lowerer:
     def splat(self, e: s.Call, t: RegOp) -> None:
         """A scalar copied into every lane: vbroadcastss / vbroadcastsd (from a register or memory)."""
         mnemonic = "vbroadcastsd" if self.type.elem == "f64" else "vbroadcastss"
-        if self.type.elem in ("i32", "u8"):  # an integer: into the vector unit first (vmovd), then every lane
+        if self.type.elem in ("i32", "u8", "i64"):  # an integer: into the vector unit first (vmovd), then every lane
             low = RegOp(sized(t.info.canonical, RegClass.VEC, 128))
-            broadcast, size = ("vpbroadcastd", "dword") if self.type.elem == "i32" else ("vpbroadcastb", "byte")
+            broadcast, size = {"i32": ("vpbroadcastd", "dword"), "u8": ("vpbroadcastb", "byte"),
+                               "i64": ("vpbroadcastq", "qword")}[self.type.elem]  # fmt: skip
             if isinstance(e.arg, s.Name):
-                self.emit("vmovd", low, RegOp(sized(self.reg(e.arg).info.canonical, RegClass.GPR, 32)))
+                wide = self.type.elem == "i64"
+                src = RegOp(sized(self.reg(e.arg).info.canonical, RegClass.GPR, 64 if wide else 32))
+                self.raw("vmovq" if wide else "vmovd", low, src)
                 self.emit(broadcast, t, low)
             else:
                 assert isinstance(e.arg, s.Mem)
