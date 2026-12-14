@@ -207,6 +207,7 @@ def generate(
         out += ["", f"    .globl {f.name}", f"    .type {f.name}, @function", "    .p2align 6", f"{f.name}:"]
         if f.instance is not None:
             out.append(f"    # instance de {f.instance}")
+        out += [f"    # {b} : noalias, déduit de mut (emprunt exclusif, vérifié à chaque appel)" for b in f.borrows]
         if debug is not None:
             out.append("    .cfi_startproc")
             # the callee does not preserve these (System V): in the caller's frame, gdb says

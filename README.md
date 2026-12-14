@@ -946,6 +946,48 @@ coûte la place gagnée.
 Une union qui mêle un pointeur et un entier, ou tient un vecteur, reste une struct en mémoire,
 passée par adresse.
 
+### Emprunts légers : `mut`, et `noalias` déduit
+
+`mut` sur un paramètre pointeur est un emprunt exclusif pour la durée de l'appel : pendant
+l'appel, `dst` est le seul chemin vers sa mémoire. La fonction reçoit `noalias` sur ce
+paramètre, déduit plutôt que supposé, et l'assembleur le dit :
+
+```
+fn scale(dst: mut ptr<f32>, src: ptr<f32>, k: ptr<f32>, n: u64) { ... }
+
+scale:
+    # dst : noalias, déduit de mut (emprunt exclusif, vérifié à chaque appel)
+```
+
+Ensuite, il sert comme un `noalias` écrit : l'analyse d'alias, `advise` et le contrôle des
+`@data` l'utilisent (`@data(dst = src)` le contredit, c'est une erreur). L'appel ne change
+pas : `scale(a, b, w, n)`.
+
+**À chaque appel**, l'argument d'un paramètre `mut` doit avoir une origine connue : un tableau
+local, une globale, un paramètre de l'appelant, ou un pointeur qui en dérive (`&a[8]`,
+`a + 64`, `ptr<u8>(a)`). Aucun autre argument pointeur ne doit la partager.
+
+| appel | |
+|---|---|
+| `scale(a, b, w, n)`, trois tableaux locaux | accepté |
+| `scale(a, a, w, n)`, ou `a` et `&a[8]` | double emprunt : `le tableau a est passé à dst (mut) et à src` |
+| `scale(x, y, w, n)`, `x` et `y` des paramètres sans `mut` | non prouvé : `rien ne sépare le paramètre x du paramètre y ; écris mut sur un des paramètres` |
+| la même chose avec `x: mut ptr<f32>` dans l'appelant | accepté : la preuve remonte |
+| `scale(x, TABLE, ...)`, un paramètre et une globale | non prouvé, sauf si `x` est `mut` |
+| `scale(t[0], ...)`, un pointeur lu en mémoire | non prouvé : pas d'origine connue |
+| `fill(TABLE)`, quand `fill` nomme `TABLE` directement | refusé : deux chemins |
+
+**Dans la fonction**, un paramètre `mut` ne s'échappe pas. On peut l'indexer (`dst[i]`, en
+lecture comme en écriture), le comparer (`dst != 0`), ou le passer à un autre paramètre `mut`,
+ce qui est un ré-emprunt vérifié de la même façon. Tout le reste est une erreur : le rendre, le
+ranger, le copier dans une variable, le passer à un paramètre sans `mut`, le déplacer
+(`dst = dst + 8`) ou en prendre une tranche. Sinon, un autre chemin survivrait à l'appel ou le
+partagerait.
+
+`mut` porte seulement sur un pointeur ; une fonction `extern` n'en a pas, puisque rien ne
+vérifierait son corps. Sans `mut`, rien ne change ; un `noalias` écrit à la main reste une
+hypothèse.
+
 ### `cpu-lang advise` : des réécritures proposées, jamais imposées
 
 Les passes d'un compilateur optimisant, en propositions : chaque réécriture est un diff du
@@ -4822,6 +4864,8 @@ src/cpu_lang/
   par valeur, registres seulement, jamais échappée (#59)
 - [x] Option / Result (`std.option`, unions génériques) en registres, `?` en branchement visible
   (`@branch(taken = 0.01)`), niches montrées par `layout` (#62)
+- [x] Emprunts légers : `dst: mut ptr<f32>`, `noalias` déduit et annoncé, double emprunt et emprunt
+  non prouvé refusés à l'appel, rien ne s'échappe (#63)
 - [x] Variantes par jeu d'instructions ou par cœur (`fn f() for x86_64`, `schedule g = f() for gracemont`)
 - [ ] Choix de la variante à l'exécution (type de cœur), pour un programme épinglé
 - [x] `@inline` (fonctions typées et en registres), contrat `calls_per_iter`

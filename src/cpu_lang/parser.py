@@ -956,11 +956,11 @@ class _ToSyntax(Transformer[Token, s.Module]):
         return s.BinOp(str(op), lhs, rhs)
 
     def param(self, meta: Meta, ch: list[Token | None]) -> s.Param:
-        name, kind, pin, align, noalias, copy, check, layout = ch
+        name, mut, kind, pin, align, noalias, copy, check, layout = ch
         return s.Param(
             str(name), str(kind), meta.line, str(pin) if pin is not None else None,
             _int(align) if align is not None else None, noalias is not None, copy is not None,
-            check is not None, layout,
+            check is not None, layout, mut=mut is not None,
         )  # fmt: skip
 
     def closure(self, meta: Meta, ch: list[Any]) -> s.Closure:
@@ -1353,7 +1353,7 @@ def select_variants(module: s.Module, machine: variants.Machine | None = None) -
 
 
 def expand_module(module: s.Module, machine: variants.Machine | None = None) -> s.Module:
-    from cpu_lang import distinct, enums, exprs, generics, regunions  # noqa: PLC0415
+    from cpu_lang import borrows, distinct, enums, exprs, generics, regunions  # noqa: PLC0415
     from cpu_lang.comptime import ComptimeError, expand  # noqa: PLC0415  (comptime imports this module)
 
     module, _ = select_variants(module, machine)  # already done by the caller that shows the warnings
@@ -1361,8 +1361,15 @@ def expand_module(module: s.Module, machine: variants.Machine | None = None) -> 
         module = generics.instantiate(module, frozenset(exprs.TYPES))  # first: then only functions
         module = distinct.resolve(module)  # what follows sees only the base types
         module = enums.resolve(module)  # before the folding: match arms still name their variants
-        return expand(regunions.rewrite(module))  # Option, Result in registers: their tags still names
-    except (ComptimeError, distinct.DistinctError, generics.GenericError, regunions.RegUnionError) as e:
+        module = regunions.rewrite(module)  # Option, Result in registers: their tags still names
+        return expand(borrows.check(module))  # mut: checked on the functions as written, noalias deduced
+    except (
+        ComptimeError,
+        distinct.DistinctError,
+        generics.GenericError,
+        regunions.RegUnionError,
+        borrows.BorrowError,
+    ) as e:
         raise ParseError(str(e), e.line, 1) from None
 
 

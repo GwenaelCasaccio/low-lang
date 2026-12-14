@@ -283,6 +283,7 @@ class IrFunction:
     stack: Frame | None = None  # spills and local arrays (cpu-lang layout)
     module: str | None = None  # `import std.mem`: the module it comes from (None: the file itself)
     instance: str | None = None  # `sum(T = f32)`: an instance of a generic (generics.py)
+    borrows: tuple[str, ...] = ()  # `dst: mut ptr<f32>`: noalias deduced from the borrow (borrows.py)
     # `a: ptr<f32> align 32`: parameter -> (where it is at the entry: register or [rsp + k], N, line)
     aligns: dict[str, tuple[str, int, int]] = field(default_factory=dict)
     sites: tuple[tuple[int, str, str], ...] = ()  # bounds(check): (line, a[i], rule or why kept), slices.py

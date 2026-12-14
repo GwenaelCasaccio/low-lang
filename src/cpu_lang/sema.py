@@ -1738,6 +1738,7 @@ def _x86(module: s.Module, diags: list[Diagnostic], avx512: bool) -> tuple[Progr
         }
         ir.module = f.module
         ir.instance = f.instance
+        ir.borrows = tuple(p.name for p in f.params if p.mut)
         places = exprs.arg_locations(f.params)
         for p in f.params:
             where = p.pin or places.get(p.name)
