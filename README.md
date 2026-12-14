@@ -1788,7 +1788,10 @@ par élément quel que soit U (ports).
    - L1D 48 Ko, L2 1,25 Mo et L3 18 Mo, associatifs et LRU, avec un prefetcher « next line » en L1
      et un streamer en L2 (désactivables : `--no-prefetch`). Sur Golden Cove, le streamer
      continue dans la page de 4 Ko suivante (le « next-page prefetcher » d'Intel) ; ailleurs il
-     s'arrête au bout de la page et réapprend le flux dans la suivante ;
+     s'arrête au bout de la page et réapprend le flux dans la suivante. Le streamer suit 32
+     pages à la fois (les dernières où un défaut a eu lieu) : des lectures aléatoires dans
+     une table de 32 Mio retrouvaient sinon, longtemps après, deux défauts dans une même page,
+     et préchargeaient 8 lignes pour chacun (275 octets par lecture venus du L3 au lieu de 128) ;
    - **accès en rafales** : les défauts de cache arrivent souvent groupés (trois au début de
      chaque page sans prefetcher de page suivante, un par ligne d'une matrice), mais le pipeline
      ne mesure que la seconde moitié de ses 200 itérations. Selon la phase, une rafale y
