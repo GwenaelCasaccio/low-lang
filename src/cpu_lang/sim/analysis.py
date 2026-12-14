@@ -8,7 +8,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 
 from cpu_lang import isa
-from cpu_lang.ir import BOTTLENECKS, CODE_METRICS, IrFunction, IrInstr, IrLoop, LabelOp, MemOp, Program, RegOp
+from cpu_lang.ir import BOTTLENECKS, CODE_METRICS, IrFunction, IrInstr, IrLoop, IrNode, LabelOp, MemOp, Program, RegOp
 from cpu_lang.registers import FLAGS, RegClass, any_reg_info
 from cpu_lang.sim import frontend, icache, memory, predictor
 from cpu_lang.sim.code import Code, CodeError, loop_code, target
@@ -266,6 +266,68 @@ class ExpectResult:
         return self.word or f"{self.actual:.2f}"
 
 
+CONSTRUCTIONS = {  # kind -> the metric of its cost (cycles per iteration)
+    "tests de bornes": "checks_cycles_per_iter",
+    "tests de débordement": "overflow_cycles_per_iter",
+    "copies de structs": "copies_cycles_per_iter",
+}  # not the indirect calls: their callee is not simulated (counted: indirect_calls_per_iter)
+
+
+def _constructions(loop: IrLoop) -> dict[str, set[int]]:
+    """The high-level constructions of a loop, each as the instructions that make it (ids): a
+    bounds test (its jump and the cmp before it), an overflow test (the jump; the cmp before a
+    ja, the bound of an unsigned product), a whole struct copy (its loads and stores)."""
+    out: dict[str, set[int]] = {}
+    instrs = loop.instrs()
+    for k, i in enumerate(instrs):
+        before = instrs[k - 1] if k > 0 else None
+        if i.branch is not None and i.branch.profile is not None and i.branch.profile.bounds:
+            out.setdefault("tests de bornes", set()).add(id(i))
+            if before is not None and before.mnemonic in ("cmp", "test", "subs") and before.line == i.line:
+                out["tests de bornes"].add(id(before))
+        elif _to_overflow(i):
+            out.setdefault("tests de débordement", set()).add(id(i))
+            if i.mnemonic == "ja" and before is not None and before.mnemonic == "cmp":
+                out["tests de débordement"].add(id(before))
+        elif i.copy:
+            out.setdefault("copies de structs", set()).add(id(i))
+    return out
+
+
+def _without(fn: IrFunction, loop: IrLoop, gone: set[int]) -> tuple[IrFunction, IrLoop]:
+    """fn and loop without the instructions of `gone`: the loop as if the construction were not
+    there (the other instructions are the same objects)."""
+    found: list[IrLoop] = []
+
+    def nodes(body: list[IrNode]) -> list[IrNode]:
+        out: list[IrNode] = []
+        for n in body:
+            if isinstance(n, IrLoop):
+                new = dataclasses.replace(n, body=nodes(n.body))
+                if n is loop:
+                    found.append(new)
+                out.append(new)
+            elif id(n) not in gone:
+                out.append(n)
+        return out
+
+    new_fn = dataclasses.replace(fn, body=nodes(fn.body))
+    assert found, loop.label
+    return new_fn, found[0]
+
+
+def _to_overflow(i: IrInstr) -> bool:
+    """A jump to the function's overflow trap (jo / jc / ja <débordement>, b.vs...)."""
+    return bool(i.operands) and isinstance(i.operands[0], LabelOp) and i.operands[0].label.endswith("_overflow")
+
+
+def is_indirect(i: IrInstr) -> bool:
+    """A call or a jump whose target is read from a register or memory."""
+    if i.mnemonic in ("blr", "br"):
+        return True
+    return i.mnemonic in ("call", "jmp") and bool(i.operands) and isinstance(i.operands[0], (RegOp, MemOp))
+
+
 def _checks(fn: IrFunction, loop: IrLoop) -> tuple[str, ...]:
     """The check sites whose line is in the loop: bounds (slices.py, `a[i] (l. 8) : R1, ...`),
     overflow checks the ranges removed (ranged.py)."""
@@ -303,6 +365,9 @@ class LoopReport:
     decoded_windows: int = 0  # 64-byte windows needing more uop cache ways than the core has
     checks: tuple[str, ...] = ()  # bounds(check) in the loop's lines: each access, its rule or why kept
     copies: tuple[str, ...] = ()  # whole struct copies in the loop: `l. 9 : @copy p[i] = q[i]  [struct Big : ...]`
+    # each kind of high-level construction in the loop: (kind, instructions, cycles per iteration
+    # it costs: the loop simulated with it, then without it)
+    costs: tuple[tuple[str, int, float], ...] = ()
     cold: icache.ColdPass | None = None  # first execution: code lines missed and front-end stall, once
     l1i_misses_per_iter: float = 0.0
     other_cores: list[Expect] = field(default_factory=list)  # contracts of another microarchitecture
@@ -673,9 +738,12 @@ def analyze_loop(
     source: Source = Source.AUTO,
     program: Program | None = None,
     repeated: bool = False,
+    costs: bool | None = None,
 ) -> LoopReport:
     """`program`: the whole program, to follow calls into other functions. `repeated`: the call
-    comes back with the same data (bench): the predictor saw its branches the previous times."""
+    comes back with the same data (bench): the predictor saw its branches the previous times.
+    `costs`: what each high-level construction costs, the loop analysed again without it. None:
+    only when a contract of the loop names one (checks_cycles_per_iter...); False: never."""
     errors: list[str] = []
     try:
         code = loop_code(fn, loop, program)
@@ -948,6 +1016,16 @@ def analyze_loop(
         checks=_checks(fn, loop),
         copies=tuple(f"l. {i.line} : {i.origin or i.source}" for i in loop.instrs() if i.copy),
     )  # fmt: skip
+    if costs is None:
+        costs = any(e.metric in CONSTRUCTIONS.values() for e in loop.expects)
+    if costs:  # each construction: the whole analysis again (memory included) without its instructions
+        for kind, gone in _constructions(loop).items():
+            other_fn, other_loop = _without(fn, loop, gone)
+            other = analyze_loop(
+                other_fn, other_loop, ua, iterations, data=data, warm=warm, prefetch=prefetch,
+                predictor_kind=predictor_kind, source=source, program=program, repeated=repeated, costs=False,
+            )  # fmt: skip
+            report.costs += ((kind, len(gone), max(0.0, report.cycles_per_iter - other.cycles_per_iter)),)
 
     metrics = {
         "cycles_per_iter": report.cycles_per_iter,
@@ -966,7 +1044,14 @@ def analyze_loop(
         ),
         # whole structs copied per iteration (@expect(copies_per_iter == 0): none in the loop)
         "copies_per_iter": sum(w for li, w in zip(body, weights, strict=True) for i in li.instrs if i.copy),
+        # through a register or memory (@expect(indirect_calls_per_iter == 0): all resolved)
+        "indirect_calls_per_iter": sum(
+            w for li, w in zip(body, weights, strict=True) for i in li.instrs if is_indirect(i)
+        ),
     }
+    # what each construction costs (0 without it): @expect(checks_cycles_per_iter <= 0.2)
+    metrics |= dict.fromkeys(CONSTRUCTIONS.values(), 0.0)
+    metrics |= {CONSTRUCTIONS[kind]: cycles for kind, _, cycles in report.costs}
     shape = vector_shape(loop)
     metrics["vector_bits"] = float(shape.bits)
     metrics["packed_ops_per_iter"] = float(shape.packed)
@@ -999,7 +1084,7 @@ def analyze_loop(
         # the same loop on one core alone: what N cores reach together, against it
         alone = analyze_loop(
             fn, loop, ua, iterations, data={**(data or {}), "threads": 1, "smt": 1}, warm=warm, prefetch=prefetch,
-            predictor_kind=predictor_kind, source=source, program=program, repeated=repeated,
+            predictor_kind=predictor_kind, source=source, program=program, repeated=repeated, costs=False,
         )  # fmt: skip
         metrics["scaling"] = threads * alone.cycles_per_iter / max(report.cycles_per_iter, _EPS)
     metrics["atomics_per_iter"] = sum(

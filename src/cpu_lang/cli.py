@@ -382,6 +382,7 @@ def sim(  # noqa: PLR0917 - typer maps parameters to CLI options
                         warm=not cold,
                         prefetch=prefetch,
                         predictor_kind=predictor,
+                        costs=True,
                         source=frontend,
                         program=programs[core.key],
                     )

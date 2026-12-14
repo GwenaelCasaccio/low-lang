@@ -17,6 +17,12 @@ METRICS = frozenset({
     "spills_per_iter", "footprint_kib", "calls_per_iter",
     "checks_per_iter",  # bounds checks executed per iteration (bounds(check), slices.py)
     "copies_per_iter",  # whole structs copied per iteration (@copy, a parameter `v: Big copy`)
+    # calls and jumps through a register or memory: a function pointer, a match's table (call
+    # rax / blr x9, jmp [table + rax*8] / br x16)
+    "indirect_calls_per_iter",
+    # what a construction costs, cycles per iteration: the loop simulated with it, then without
+    # (sim/analysis.py): bounds tests, overflow tests, struct copies
+    "checks_cycles_per_iter", "overflow_cycles_per_iter", "copies_cycles_per_iter",
     "branches_per_iter",  # conditional branches executed per iteration, the loop's own included
     # renaming: partial writes merged with the old register, inputs read only for their upper
     # bits (vcvtsi2ss x, x, rax without vxorps), uops removed at rename (zero idioms, moves)
