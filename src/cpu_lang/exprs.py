@@ -22,7 +22,7 @@ from typing import TYPE_CHECKING
 
 from cpu_lang import isa
 from cpu_lang import syntax as s
-from cpu_lang.ir import ImmOp, IrInstr, IrOperand, JumpTable, LabelOp, MemOp, RegOp
+from cpu_lang.ir import ImmOp, IrInstr, IrLabel, IrNode, IrOperand, JumpTable, LabelOp, MemOp, RegOp
 from cpu_lang.registers import REGISTERS, RegClass, RegInfo, reg_info
 from cpu_lang.target import X86_64
 
@@ -4041,6 +4041,12 @@ MIN_TABLE = 4  # fewer values: compares
 masked_entries = s.masked_entries
 
 
+def tree_compares(n: int) -> int:
+    """Compares on the longest path of a `match lower(tree)` over n values: the middle one, then
+    the larger half; three values or fewer, one by one."""
+    return n if n <= 3 else 1 + tree_compares(max(n // 2, n - n // 2 - 1))
+
+
 def lower_match_dispatch(
     fn: _Fn,
     stmt: s.Match,
@@ -4052,13 +4058,16 @@ def lower_match_dispatch(
     what: str = "match",
     dispatch: bool = False,
     base: s.Name | None = None,
-) -> list[IrInstr]:
+) -> list[IrNode]:
     """The jump to the arm of `match (v)`.
 
     Dense values (at least MIN_TABLE, the span at most twice their number): a jump table, as
     gcc builds it, `idx = v - lo ; cmp idx, span - 1 ; ja else ; lea t, [rip + table] ;
     movsxd r, dword [t + idx*4] ; add t, r ; jmp t` (one indirect jump: predicted by target).
-    Otherwise `cmp v, k ; je arm` for each value, then `jmp else` (conditional jumps)."""
+    Otherwise `cmp v, k ; je arm` for each value, then `jmp else` (conditional jumps).
+    `match lower(...)` chooses instead (planning.py): `table` (even sparse: the holes go to
+    else), `chain` (even dense), `tree`: a binary search, `cmp v, k ; je arm ; ja right` on the
+    middle value, three values or fewer compared one by one (log2 levels, not one per value)."""
     low = _lowerer(fn, stmt.line, f"{what} ({stmt.value})")
     cases: dict[int, int] = {}  # value -> arm
     for j, arm in enumerate(stmt.arms):
@@ -4114,7 +4123,17 @@ def lower_match_dispatch(
         values = sorted(cases)
         lo, hi = (values[0], values[-1]) if values else (0, -1)
         span = hi - lo + 1
-        if what == "goto" or (len(values) >= MIN_TABLE and span <= 2 * len(values) and span <= MAX_TABLE):
+        lower = stmt.lower if what == "match" else None
+        dense = len(values) >= MIN_TABLE and span <= 2 * len(values) and span <= MAX_TABLE
+        if lower == "table" and not (values and span <= MAX_TABLE):
+            raise low.fail(
+                f"match lower(table) ({stmt.value}) : {span} entrées de {lo} à {hi} (au plus {MAX_TABLE})"
+                if values
+                else f"match lower(table) ({stmt.value}) : aucune valeur"
+            )
+        if lower == "table":
+            note += f" ; lower(table) : {span - len(values)} trou(s) vers else" if span > len(values) else ""
+        if what == "goto" or lower == "table" or (lower is None and dense):
             entries = masked_entries(stmt.value)
             bounded = entries is not None and lo >= 0 and (hi < entries or (lo == 0 and entries <= span))
             if bounded:  # x & (2^n - 1): every value has its entry, no bound to check
@@ -4144,7 +4163,7 @@ def lower_match_dispatch(
                 low.out.append(ir)
                 if all(t.label != table_label for t in fn.tables):
                     fn.tables.append(table)
-                return low.out
+                return list(low.out)
             start, offset = temp(), temp()
             low.emit("lea", start, MemOp("rip", None, 1, 0, None, table_label))
             low.emit("movsxd", offset, MemOp(start.name, idx.name, 4, 0, "dword"))
@@ -4157,22 +4176,62 @@ def lower_match_dispatch(
             low.out.append(ir)
             fn.tables.append(table)
         else:
-            low.origin = f"match ({stmt.value})  [{len(values)} comparaison(s) : valeurs dispersées{note}]"
-            for k in values:
+
+            def compare(k: int) -> None:
                 if _fits32(k):
                     low.emit("cmp", v, ImmOp(k))
                 else:
                     wide = temp()
                     low.emit("mov", wide, ImmOp(k))
                     low.emit("cmp", v, wide)
-                jump("je", labels[cases[k]], f"je <match: {k}>")
-            jump("jmp", default, "jmp <match: aucune valeur>")
+
+            def chain(part: list[int]) -> None:
+                for k in part:
+                    compare(k)
+                    jump("je", labels[cases[k]], f"je <match: {k}>")
+                jump("jmp", default, "jmp <match: aucune valeur>")
+
+            def tree(part: list[int]) -> None:
+                if len(part) <= 3:
+                    chain(part)
+                    return
+                mid = len(part) // 2
+                right = f"{table_label}_t{len(places)}"
+                places.append((-1, right))
+                compare(part[mid])
+                jump("je", labels[cases[part[mid]]], f"je <match: {part[mid]}>")
+                jump(
+                    "jg" if low.type.signed else "ja",
+                    right,
+                    f"{'jg' if low.type.signed else 'ja'} <match: > {part[mid]}>",
+                )
+                tree(part[:mid])
+                places[places.index((-1, right))] = (len(low.out), right)
+                tree(part[mid + 1 :])
+
+            places: list[tuple[int, str]] = []  # labels of the tree: (position in low.out, name)
+            if lower == "tree":
+                low.origin = (
+                    f"match ({stmt.value})  [lower(tree) : arbre de comparaisons, {len(values)} valeur(s), "
+                    f"{tree_compares(len(values))} comparaison(s) au plus{note}]"
+                )
+                tree(values)
+            else:
+                why = "lower(chain)" if lower == "chain" else "valeurs dispersées"
+                low.origin = f"match ({stmt.value})  [{len(values)} comparaison(s) : {why}{note}]"
+                chain(values)
+            if places:
+                out: list[IrNode] = []
+                for k, ir in enumerate(low.out):
+                    out.extend(IrLabel(name) for pos, name in places if pos == k)  # a subtree starts here
+                    out.append(ir)
+                return out
     except _LoweringError:
         pass
     finally:
         for r in temps:
             fn.release(r)
-    return low.out
+    return list(low.out)
 
 
 def _trivial(e: s.Expr) -> bool:

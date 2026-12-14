@@ -56,12 +56,14 @@ type Env = dict[str, int]
 
 
 def parameters(f: s.Function) -> dict[str, int]:
-    """The leading `comptime` constants of a function: what a schedule can change."""
+    """The leading integer `comptime` constants of a function: what a schedule can change (with
+    its planning choices, planning.choices)."""
     out: dict[str, int] = {}
     for st in f.body:
         if not isinstance(st, s.ComptimeLet):
             break
-        out[st.name] = st.value
+        if isinstance(st.value, int):
+            out[st.name] = st.value
     return out
 
 
@@ -70,7 +72,7 @@ def expand(module: s.Module) -> s.Module:
     constants in every function; a function that uses a global array gets a pointer to it.
     Defers first, copied before the exits (defer.py); slices next: their (pointer, length) parts
     are what the loops below see (slices.py)."""
-    from cpu_lang import defer, ranged, slices  # noqa: PLC0415
+    from cpu_lang import defer, planning, ranged, slices  # noqa: PLC0415
 
     try:
         module = defer.rewrite(module)  # first: no pass below sees a defer
@@ -92,6 +94,15 @@ def expand(module: s.Module) -> s.Module:
             assert isinstance(value, int)
             consts[g.name] = value
     module = dataclasses.replace(module, globals=[_sized(g, consts) for g in module.globals])
+    originals = {f.name: f for f in module.functions}  # their planning choices still written
+
+    def planned(f: s.Function, overrides: dict[str, int | str]) -> s.Function:
+        try:
+            return planning.apply(f, overrides)
+        except planning.PlanningError as e:
+            raise ComptimeError(str(e), e.line) from None
+
+    module = dataclasses.replace(module, functions=[planned(f, {}) for f in module.functions])
     functions = [
         dataclasses.replace(f, body=_with_globals(_block(f.body, consts, None, _params(f)), module.globals, f))
         for f in module.functions
@@ -104,15 +115,21 @@ def expand(module: s.Module) -> s.Module:
         if sc.name in by_name or any(g.name == sc.name for g in functions):
             raise ComptimeError(f"schedule {sc.name}: ce nom est déjà pris", sc.line)
         params = parameters(f)
-        unknown = [k for k, _ in sc.args if k not in params]
+        chosen = planning.choices(originals[f.name])
+        unknown = [k for k, _ in sc.args if k not in params and k not in chosen]
         if unknown:
-            known = ", ".join(params) or "aucun"
+            known = ", ".join([*params, *chosen]) or "aucun"
             raise ComptimeError(
                 f"schedule {sc.name}: '{unknown[0]}' n'est pas une constante comptime en tête de {f.name} "
                 f"(paramètres: {known})",
                 sc.line,
             )
-        body = _with_globals(_block(f.body, consts, dict(sc.args), _params(f)), module.globals, f)
+        f = planned(originals[f.name], dict(sc.args))
+        numbers = {k: v for k, v in sc.args if isinstance(v, int)}
+        if any(k in params for k, v in sc.args if isinstance(v, str)):
+            bad = next(k for k, v in sc.args if isinstance(v, str) and k in params)
+            raise ComptimeError(f"schedule {sc.name}: '{bad}' est une constante entière de {f.name}", sc.line)
+        body = _with_globals(_block(f.body, consts, numbers, _params(f)), module.globals, f)
         if sc.expects:
             body = _replace_expects(body, sc.expects)
         functions.append(dataclasses.replace(f, name=sc.name, body=body, same_as=None))  # other constants: other costs
@@ -385,7 +402,7 @@ def _block(
                 out.extend(_generated(block(reduction(st, env, decls), env), st.line))
             case s.ForEach():
                 out.extend(_generated(block(elementwise(st, env, decls), env), st.line))
-            case s.ComptimeLet(name, value, line):
+            case s.ComptimeLet(name, value, line) if isinstance(value, int):
                 if name in env:
                     raise ComptimeError(f"constante comptime '{name}' déjà définie", line)
                 env[name] = overrides.get(name, value) if overrides else value

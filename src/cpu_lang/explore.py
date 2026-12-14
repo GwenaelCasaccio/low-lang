@@ -15,7 +15,7 @@ import itertools
 import operator
 from dataclasses import dataclass
 
-from cpu_lang import comptime, sema
+from cpu_lang import comptime, planning, sema
 from cpu_lang import syntax as s
 from cpu_lang.ir import Level
 from cpu_lang.sim import analyze_loop
@@ -29,7 +29,7 @@ class ExploreError(Exception):
 
 @dataclass
 class Point:
-    values: dict[str, int]
+    values: dict[str, int | str]  # a str: a planning choice (`D = tree`, planning.py)
     report: LoopReport | None = None
     error: str | None = None
     per: float | None = None  # elements per iteration
@@ -41,17 +41,21 @@ class Point:
         return self.report.cycles_per_iter / self.per
 
 
-def parse_grid(items: list[str]) -> dict[str, list[int]]:
-    """["U=1,2,4", "V=2"] -> {"U": [1, 2, 4], "V": [2]}"""
-    grid: dict[str, list[int]] = {}
+def parse_grid(items: list[str]) -> dict[str, list[int | str]]:
+    """["U=1,2,4", "D=table,tree"] -> {"U": [1, 2, 4], "D": ["table", "tree"]}: integers, or
+    the names of a planning choice."""
+    grid: dict[str, list[int | str]] = {}
     for item in items:
         name, sep, values = item.partition("=")
         if not sep:
             raise ExploreError(f"--set {item}: attendu NOM=v1,v2,...")
+        words = [v.strip() for v in values.split(",") if v.strip()]
         try:
-            grid[name.strip()] = [int(v, 0) for v in values.split(",") if v.strip()]
-        except ValueError as e:
-            raise ExploreError(f"--set {item}: valeurs entières attendues") from e
+            grid[name.strip()] = [int(v, 0) for v in words]
+        except ValueError:
+            if not all(w.isidentifier() for w in words):
+                raise ExploreError(f"--set {item}: des entiers, ou des noms (table,tree,chain)") from None
+            grid[name.strip()] = list(words)
     return grid
 
 
@@ -79,24 +83,32 @@ def evaluate(formula: str, values: dict[str, int]) -> float:
 
 
 def explore(
-    module: s.Module, function: str, grid: dict[str, list[int]], ua: Uarch, *, per: str | None = None
+    module: s.Module, function: str, grid: dict[str, list[int | str]], ua: Uarch, *, per: str | None = None
 ) -> list[Point]:
     """`module` must not be expanded yet (parser.parse(..., expand=False))."""
     f = next((g for g in module.functions if g.name == function), None)
     if f is None:
         raise ExploreError(f"fonction inconnue '{function}'")
     params = comptime.parameters(f)
-    unknown = [k for k in grid if k not in params]
+    choices = planning.choices(f)
+    unknown = [k for k in grid if k not in params and k not in choices]
     if unknown:
         raise ExploreError(
             f"'{unknown[0]}' n'est pas une constante comptime en tête de {function} (paramètres: "
-            f"{', '.join(params) or 'aucun'})"
+            f"{', '.join([*params, *choices]) or 'aucun'})"
         )
+    for name, values in grid.items():
+        named = [v for v in values if isinstance(v, str)]
+        if name in params and named:
+            raise ExploreError(f"'{name}' est une constante entière de {function}, pas un choix ({named[0]})")
+        if name in choices and len(named) != len(values):
+            raise ExploreError(f"'{name}' est un choix de {function} ({choices[name]}), pas un entier")
     names = list(grid)
     points: list[Point] = []
     for combo in itertools.product(*(grid[n] for n in names)):
-        values = {**params, **dict(zip(names, combo, strict=True))}
-        point = Point(dict(zip(names, combo, strict=True)), per=evaluate(per, values) if per else None)
+        chosen = dict(zip(names, combo, strict=True))
+        numbers = {**params, **{k: v for k, v in chosen.items() if isinstance(v, int)}}
+        point = Point(chosen, per=evaluate(per, numbers) if per else None)
         points.append(point)
         variant = f"{function}__" + "_".join(f"{n}{v}" for n, v in zip(names, combo, strict=True))
         sched = s.Schedule(variant, function, tuple(zip(names, combo, strict=True)), (), f.line)
