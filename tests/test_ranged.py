@@ -222,3 +222,86 @@ def test_an_unproven_argument_out_of_range_traps(tmp_path: Path) -> None:
     assert not [d for d in diags if d.level is Level.ERROR], diags
     (bad,) = outcomes
     assert not bad.ok and "ligne 13 : indice 64" in bad.detail, bad
+
+
+HOISTED = """
+const N = 64
+
+fn get(a: ptr<f32>, i: index<0..N> check) -> f32 {
+    return a[i]
+}
+
+@data(n = 1000)
+fn sum(a: ptr<f32>, n: u64, k: u64) -> f32 {
+    var s: f32 = 0.0
+    var i: u64 = 0
+    @expect(checks_per_iter == 0)
+    while (i < n) {
+        s += get(a, k)
+        s += get(a, i)
+        i += 1
+    }
+    return s
+}
+"""
+
+
+def _sites(source: str) -> tuple[str, ...]:
+    f = compile_ok(source).function("sum")
+    assert f is not None
+    report = analyze_loop(f, f.loops()[0], GOLDEN_COVE)
+    assert all(e.ok for e in report.expects), report.expects
+    return report.checks
+
+
+def test_a_test_that_decides_the_same_before_the_loop_leaves_it() -> None:
+    assert _sites(HOISTED) == (
+        "get(a, k) (l. 14) : test avant la boucle (k ne change pas dans la boucle) : k non prouvé "
+        "(0..18446744073709551615), i: index<0..64> check",
+        "get(a, i) (l. 15) : test avant la boucle (i va de i à n - 1) : i non prouvé "
+        "(0..18446744073709551614), i: index<0..64> check",
+    )
+    asm = codegen.functions_asm([f for f in compile_ok(HOISTED).functions if f.name == "sum"])
+    assert "cmp rdx, 64" in asm or "cmp rsi, 64" in asm, asm  # n > 64, before the loop
+
+
+def test_a_for_loop_and_a_do_while_too() -> None:
+    for_loop = HOISTED.replace(
+        "    var i: u64 = 0\n    @expect(checks_per_iter == 0)\n    while (i < n) {",
+        "    @expect(checks_per_iter == 0)\n    for (var i: u64 = 0; i < n; i += 1) {",
+    ).replace("        i += 1\n    }\n    return s", "    }\n    return s")
+    assert all("test avant la boucle" in c for c in _sites(for_loop))
+    do_while = HOISTED.replace("    while (i < n) {", "    do {").replace(
+        "        i += 1\n    }\n    return s", "        i += 1\n    } while (i < n)\n    return s"
+    )
+    assert all("test avant la boucle" in c for c in _sites(do_while))
+
+
+@pytest.mark.parametrize(
+    ("change", "why"),
+    [
+        (
+            ("        s += get(a, k)\n", "        if (s > 1.0) {\n            s += get(a, k)\n        }\n"),
+            "not every turn",
+        ),
+        (("        i += 1\n", "        i += 1\n        if (s > 9.0) {\n            break\n        }\n"), "a jump"),
+        (("        s += get(a, i)\n        i += 1\n", "        i += 1\n        s += get(a, i)\n"), "after the step"),
+        (("        s += get(a, k)\n", "        s += get(a, k)\n        k = k + 1\n"), "k written"),
+    ],
+)
+def test_otherwise_the_test_stays_at_the_call(change: tuple[str, str], why: str) -> None:
+    source = HOISTED.replace(*change).replace("    @expect(checks_per_iter == 0)\n", "")
+    f = compile_ok(source).function("sum")
+    assert f is not None
+    checks = analyze_loop(f, f.loops()[0], GOLDEN_COVE).checks
+    assert any("test à l'appel" in c for c in checks), (why, checks)
+
+
+@needs_cc
+def test_a_hoisted_test_traps_before_the_loop(tmp_path: Path) -> None:
+    path = tmp_path / "h.cl"
+    path.write_text(HOISTED + 'test "trop long" {\n    var a: [f32; 64]\n    var x: f32 = sum(&a[0], 65, 0)\n}\n')
+    outcomes, diags, _ = testing.run(path)
+    assert not [d for d in diags if d.level is Level.ERROR], diags
+    (bad,) = outcomes
+    assert not bad.ok and "ligne 15 : indice 65" in bad.detail, bad
