@@ -142,7 +142,7 @@ def _merge(into: s.Module, sub: s.Module, name: str, line: int, path: Path) -> N
             into.structs.append(t)
         elif t not in into.structs:
             raise clash("la struct", t.name)
-    for attr in ("interfaces", "impls"):  # declarations: appended, their clashes found by generics.py
+    for attr in ("interfaces", "impls", "generic_uses"):  # declarations: appended, their clashes found by generics.py
         getattr(into, attr).extend(x for x in getattr(sub, attr) if x not in getattr(into, attr))
     distincts = {d.name for d in into.distincts}
     for d in sub.distincts:

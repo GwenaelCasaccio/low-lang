@@ -28,8 +28,9 @@ def resolve(module: s.Module) -> s.Module:
     if not module.enums:
         return module
     enums = {e.name: e for e in module.enums}
+    module = dataclasses.replace(module, structs=[_with_niche(st, enums) for st in module.structs])
     structs = {st.name: dict(st.fields) for st in module.structs}
-    unions = {st.name for st in module.structs if st.union}
+    unions = {st.name: st.instance or st.name for st in module.structs if st.union}  # Option__u64: Option<u64>
     rets = {f.name: f.ret for f in (*module.functions, *module.externs) if f.ret}
     global_kinds = {g.name: (f"[{g.kind}; {g.count}]" if g.count is not None else g.kind) for g in module.globals}
     functions = []
@@ -68,11 +69,37 @@ def _elem(kind: str) -> str:
     return kind
 
 
+def _with_niche(st: s.Struct, enums: dict[str, s.Enum]) -> s.Struct:
+    """A union of two variants, one empty, the other a value with a spare bit pattern (a pointer:
+    0; an enum: a value none of its variants has; bool: 2): no tag, the empty variant is that
+    value (Rust's niche: Option<&T> is a pointer)."""
+    if not st.union or st.params:
+        return st
+    tag = enums.get(st.fields[0][1])
+    payload = st.fields[1:]
+    if tag is None or len(tag.variants) != 2 or len(payload) != 1:
+        return st
+    kind = payload[0][1]
+    empty = next(n for n, _ in tag.variants if n != payload[0][0])
+    if kind.startswith("ptr<"):
+        return dataclasses.replace(st, niche=(empty, 0))
+    if kind == "bool":
+        return dataclasses.replace(st, niche=(empty, 2))
+    e = enums.get(kind)
+    if e is not None and "#" not in kind:
+        bits = {"u8": 8, "u16": 16, "u32": 32}.get(e.base, 64)
+        used = {v for _, v in e.variants}
+        spare = next((v for v in range(len(used) + 1) if v not in used), None)
+        if spare is not None and spare < 2**bits:
+            return dataclasses.replace(st, niche=(empty, spare))
+    return st
+
+
 @dataclasses.dataclass
 class _Checker:
     enums: dict[str, s.Enum]
     structs: dict[str, dict[str, str]]
-    unions: set[str]
+    unions: dict[str, str]
     rets: dict[str, str]
     kinds: dict[str, str]
 
@@ -181,7 +208,7 @@ class _Checker:
                 field = field_of(e)
                 if field in variants and field not in allowed:
                     line = getattr(node, "line", arm.line)
-                    msg = (f"union {union} : ce bras traite {shown}, et lit la variante {field} ({e}) : "
+                    msg = (f"union {self.unions[union]} : ce bras traite {shown}, et lit la variante {field} ({e}) : "
                            "ses octets sont ceux d'une autre variante")  # fmt: skip
                     if (line, msg) not in out:
                         out.append((line, msg))

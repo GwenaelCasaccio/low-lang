@@ -351,6 +351,7 @@ class _ToSyntax(Transformer[Token, s.Module]):
             else:
                 target, module.uarch = item
                 module.target = target or module.target  # `uarch golden_cove` alone: the ISA left open
+        module.generic_uses = list(getattr(self, "generic_uses", []))
         _resolve_const_names(module)
         module.functions = [_resolve_label_tables(f) for f in module.functions]
         return module
@@ -500,6 +501,29 @@ class _ToSyntax(Transformer[Token, s.Module]):
         if str(mnemonic).lower() != "call":
             raise ParseError(f"{mode} {mnemonic} : seulement devant un call ({mode} call f)", meta.line, meta.column)
         return dataclasses.replace(self.instr(meta, [mnemonic, *ops]), mode=str(mode))
+
+    def profiled_try(self, meta: Meta, ch: list[Any]) -> s.Stmt:
+        """`@branch(taken = 0.2)` before a line with `?`: the profile of its failure branch."""
+        profile, st = ch
+        value = getattr(st, "init", None) if isinstance(st, s.VarDecl) else getattr(st, "value", None)
+        if not isinstance(value, s.Try):
+            raise ParseError("@branch devant une ligne : seulement si elle finit par ? (x = f(a)?)", meta.line, 1)
+        if profile.expects or not profile.declared:
+            raise ParseError("@branch devant un ? : taken ou pattern, sans contrat", meta.line, 1)
+        field = "init" if isinstance(st, s.VarDecl) else "value"
+        out: s.Stmt = dataclasses.replace(st, **{field: dataclasses.replace(value, profile=profile)})
+        return out
+
+    def try_call(self, meta: Meta, ch: list[Any]) -> s.Try:
+        call = self.call(meta, ch)
+        if not isinstance(call, s.FnCall):
+            raise ParseError(
+                f"'{call}?' : ? suit l'appel d'une fonction qui rend Option ou Result", meta.line, meta.column
+            )
+        return s.Try(call, meta.line)
+
+    def try_stmt(self, meta: Meta, ch: list[Any]) -> s.Assign:
+        return s.Assign(s.Name("_"), "", self.try_call(meta, ch), meta.line)  # the value dropped (regunions.py)
 
     def call_stmt(self, meta: Meta, ch: list[Any]) -> s.CallStmt | s.Assign:
         call = self.call(meta, ch)
@@ -752,8 +776,9 @@ class _ToSyntax(Transformer[Token, s.Module]):
 
     def union_decl(self, meta: Meta, ch: list[Any]) -> tuple[s.Enum, s.Struct]:
         expects = tuple(c for c in ch if isinstance(c, s.Expect))
-        name, *fields = [c for c in ch if not isinstance(c, s.Expect)]
-        names = [f[0] for f in fields]
+        name, params, *variants = [c for c in ch if not isinstance(c, s.Expect)]
+        names = [v[0] for v in variants]
+        fields = [v for v in variants if v[1] is not None]  # `None`: a tag, no payload
         if len(set(names)) != len(names) or "tag" in names:
             raise ParseError(f"union {name}: variante en double, ou nommée tag (le champ de l'étiquette)", meta.line, 1)
         if len(fields) > 256:
@@ -761,7 +786,24 @@ class _ToSyntax(Transformer[Token, s.Module]):
         tag = s.Enum(
             f"{name}#tag", "u8", tuple((n, k) for k, n in enumerate(names)), meta.line, str(name), f"union {name}"
         )
-        return tag, s.Struct(str(name), (("tag", tag.name), *fields), meta.line, expects, union=True)
+        st = s.Struct(str(name), (("tag", tag.name), *fields), meta.line, expects, union=True, params=params or ())
+        return tag, st
+
+    def union_params(self, meta: Meta, ch: list[Token]) -> tuple[str, ...]:
+        names, kinds = [str(n) for n in ch[::2]], [str(k) for k in ch[1::2]]
+        for n, k in zip(names, kinds, strict=True):
+            if k != "type":
+                raise ParseError(f"comptime {n}: {k} : le paramètre d'une union générique est un type",
+                                 meta.line, meta.column)  # fmt: skip
+        return tuple(names)
+
+    def ufield(self, meta: Meta, ch: list[Any]) -> tuple[str, str | None]:
+        return str(ch[0]), str(ch[1]) if ch[1] is not None else None
+
+    def generic_kind(self, meta: Meta, ch: list[Any]) -> str:
+        base, *args = ch
+        self._generic_uses().append((str(base), meta.line))
+        return f"{base}<{', '.join(map(str, args))}>"
 
     def sfield(self, meta: Meta, ch: list[Any]) -> tuple[str, str]:
         return str(ch[0]), str(ch[1])
@@ -842,10 +884,14 @@ class _ToSyntax(Transformer[Token, s.Module]):
 
     def ptr_kind(self, meta: Meta, ch: list[Any]) -> str:
         base, elem = ch
-        if str(base) not in ("ptr", "slice"):
-            msg = f"'{base}<{elem}>': seuls ptr<T> et slice<T> prennent un type d'élément"
-            raise ParseError(msg, meta.line, meta.column)
+        if str(base) not in ("ptr", "slice"):  # Option<u64>: a generic union, checked by generics.py
+            self._generic_uses().append((str(base), meta.line))
         return f"{base}<{elem}>"
+
+    def _generic_uses(self) -> list[tuple[str, int]]:
+        if not hasattr(self, "generic_uses"):
+            self.generic_uses: list[tuple[str, int]] = []
+        return self.generic_uses
 
     def range_index(self, meta: Meta, ch: list[Any]) -> s.Range:
         head, lo, hi = ch
@@ -1307,15 +1353,16 @@ def select_variants(module: s.Module, machine: variants.Machine | None = None) -
 
 
 def expand_module(module: s.Module, machine: variants.Machine | None = None) -> s.Module:
-    from cpu_lang import distinct, enums, exprs, generics  # noqa: PLC0415
+    from cpu_lang import distinct, enums, exprs, generics, regunions  # noqa: PLC0415
     from cpu_lang.comptime import ComptimeError, expand  # noqa: PLC0415  (comptime imports this module)
 
     module, _ = select_variants(module, machine)  # already done by the caller that shows the warnings
     try:
         module = generics.instantiate(module, frozenset(exprs.TYPES))  # first: then only functions
         module = distinct.resolve(module)  # what follows sees only the base types
-        return expand(enums.resolve(module))  # before the folding: match arms still name their variants
-    except (ComptimeError, distinct.DistinctError, generics.GenericError) as e:
+        module = enums.resolve(module)  # before the folding: match arms still name their variants
+        return expand(regunions.rewrite(module))  # Option, Result in registers: their tags still names
+    except (ComptimeError, distinct.DistinctError, generics.GenericError, regunions.RegUnionError) as e:
         raise ParseError(str(e), e.line, 1) from None
 
 

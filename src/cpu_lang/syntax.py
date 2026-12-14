@@ -161,6 +161,19 @@ class FnCall:
 
 
 @dataclass(frozen=True)
+class Try:
+    """`parse(s)?`: the call's Ok (Some) value, or its Err (None) returned at once by a visible
+    branch, `@branch(taken = 0.01)` unless written (regunions.py); never past it."""
+
+    call: FnCall
+    line: int
+    profile: BranchProfile | None = None
+
+    def __str__(self) -> str:
+        return f"{self.call}?"
+
+
+@dataclass(frozen=True)
 class Closure:
     """`|x| x * 2`: passed to a `comptime f: fn(u64) -> u64`, copied in place of each `f(e)` of the
     instance (generics.py); never a value of its own."""
@@ -296,6 +309,7 @@ type Expr = (
     | Atomic
     | Range
     | Closure  # only until generics.py
+    | Try  # only until regunions.py
 )
 
 
@@ -871,6 +885,9 @@ class Struct:
     line: int
     expects: tuple[Expect, ...] = ()  # @expect(padding == 0): layout contracts
     union: bool = False  # `union V { A: i64, B: f64 }`: fields[0] is the tag, the others share one place
+    params: tuple[str, ...] = ()  # `union Option(comptime T: type)`: generic, never laid out (generics.py)
+    instance: str | None = None  # `Option<u64>`: the generic union this one is an instance of
+    niche: tuple[str, int] | None = None  # Option<ptr<T>>: no tag; (None, 0): the empty variant is a value (enums.py)
 
 
 @dataclass(frozen=True)
@@ -949,6 +966,7 @@ class Module:
     distincts: list[Distinct] = field(default_factory=list)  # `type Meters = distinct f64` (distinct.py)
     interfaces: list[Interface] = field(default_factory=list)  # `interface Shape { ... }` (generics.py)
     impls: list[Impl] = field(default_factory=list)  # `impl Shape for Circle { ... }` (generics.py)
+    generic_uses: list[tuple[str, int]] = field(default_factory=list)  # Option<u64>: (Option, line), generics.py
 
 
 def misplaced_atomic(stmt: object) -> str | None:
