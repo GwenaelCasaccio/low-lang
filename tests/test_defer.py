@@ -7,11 +7,12 @@ from pathlib import Path
 
 import pytest
 
-from cpu_lang import parser, testing
+from cpu_lang import equivalence, parser, testing
 from cpu_lang import syntax as s
 from cpu_lang.defer import _nodes
 from cpu_lang.ir import Level
 from cpu_lang.parser import ParseError
+from cpu_lang.uarch import GOLDEN_COVE, GRACEMONT, Uarch
 
 from .conftest import compile_ok, compile_source
 
@@ -183,3 +184,19 @@ def test_a_tail_call_under_a_defer_is_refused() -> None:
 def test_refused_in_a_critical_section() -> None:
     src = "fn f(m: ptr<u64>, n: u64) {\n    lock(m[0]) {\n        defer {\n            n += 1\n        }\n    }\n}"
     assert any("un defer (il passerait après la libération" in e for e in _errors(src)), _errors(src)
+
+
+@pytest.mark.parametrize("core", [GOLDEN_COVE, GRACEMONT], ids=lambda u: u.key)
+def test_the_example_costs_what_the_hand_written_version_costs(examples: Path, core: Uarch) -> None:
+    program = compile_ok((examples / "defer.cl").read_text())
+    ((fn, ref),) = equivalence.pairs(program)
+    assert (fn.name, ref.name) == ("find", "find_by_hand")
+    (row,) = equivalence.simulated(program, fn, ref, core)
+    assert row.ok and row.gap == 0, row
+
+
+@needs_cc
+def test_the_example_runs(examples: Path) -> None:
+    outcomes, diags, _ = testing.run(examples / "defer.cl")
+    assert not [d for d in diags if d.level is Level.ERROR], diags
+    assert [o.ok for o in outcomes] == [True], outcomes

@@ -2082,6 +2082,53 @@ label après la boucle) et un compte à rebours, qui exige `signed`. `sum_rows` 
   simple. Dans une boucle qui a un `break` ou un `continue`, aucune variable n'est « neuve à
   chaque itération » pour l'allocateur : le saut pourrait éviter son écriture.
 
+### Code de sortie : `defer`
+
+`defer { ... }` (ou `defer f(x)`) écrit une fois, à un endroit visible du texte, ce qui doit
+passer à chaque sortie du bloc ; pas de destructeur déclenché par un type, pas de liste
+d'actions à l'exécution. Le corps est **recopié devant chaque sortie** avant toute autre passe
+(`cpu-lang expand` le montre dans la couche « déplié ») :
+
+| sortie | les defers qui passent |
+|---|---|
+| fin du bloc | ceux du bloc, sauf s'il finit déjà par une sortie |
+| `return`, `ret` | ceux de tous les blocs englobants, du plus intérieur au plus extérieur |
+| `break`, `continue` | ceux des blocs intérieurs à la boucle quittée (ou continuée) |
+
+Plusieurs defers d'un bloc passent le dernier écrit d'abord ; un defer n'est actif qu'à partir
+de sa ligne. `return e` rend la valeur de `e` **avant** les defers : si un defer peut la changer
+(e lit la mémoire, appelle, ou lit une variable qu'un defer écrit), `e` est calculé d'abord dans
+une variable du type du résultat ; sinon il est calculé après eux, sans variable de plus.
+
+```
+fn find(a: ptr<u64>, n: u64, x: u64, stats: ptr<u64>) -> u64 {
+    var i: u64 = 0
+    defer {                              // recopié devant `return i` et devant `return n`
+        stats[0] += 1
+        stats[1] += i
+    }
+    while (i < n) {
+        if (a[i] == x) {
+            return i
+        }
+        i += 1
+    }
+    return n
+}
+```
+
+`examples/defer.cl` met `find` à côté de `find_by_hand`, où les deux lignes sont écrites deux
+fois, avec `@same_as(find_by_hand)` : le même code, instruction pour instruction ; simulé 1,03
+et 2,02 c/itér. des deux côtés (Golden Cove, Gracemont) ; mesuré à moins de 2 % l'un de
+l'autre.
+
+Refusés, avec la raison : dans le corps, un `return` ou un `ret`, un `goto` ou un label, un
+`break` / `continue` qui sortirait du corps, une déclaration (chaque copie la redéclarerait),
+un autre `defer` ; un nom que le corps lit et qui est déclaré après le defer ; un `return tail`
+sous un defer (il devrait passer après l'appel, qui ne revient pas) ; un defer dans une fonction
+à labels ou `goto` (un saut sortirait du bloc sans lui), ou dans une section `lock` (il
+passerait après la libération) ; un `return` de plusieurs valeurs sous un defer (pas encore).
+
 ### Aiguillage : `match`
 
 ```
@@ -4381,6 +4428,7 @@ src/cpu_lang/
 - [x] Couche haut niveau 3 : `schedule` (paramètres de planification) et `explore`
 - [x] Critère d'admission du haut niveau, test d'équivalence `@same_as(ref)` (sim et bench) (#53)
 - [x] `cpu-lang expand` : le dépliage couche par couche, jusqu'à l'assembleur (#54)
+- [x] `defer` : le code de sortie recopié devant chaque sortie du bloc (#60)
 - [x] Variantes par jeu d'instructions ou par cœur (`fn f() for x86_64`, `schedule g = f() for gracemont`)
 - [ ] Choix de la variante à l'exécution (type de cœur), pour un programme épinglé
 - [x] `@inline` (fonctions typées et en registres), contrat `calls_per_iter`
