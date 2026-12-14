@@ -1470,8 +1470,9 @@ SHORTAGE = "plus de registre libre pour"  # a temporary missing (exprs, sema)
 
 # Names gas (Intel syntax) reads as operators or keywords: `call shl` does not assemble (checked
 # with GNU as; mul, add, div... are fine as symbols)
+SEGMENTS = frozenset({"cs", "ds", "es", "fs", "gs", "ss"})  # `ss:` a prefix: `.size ss, ...` is not a constant
 GAS_OPERATORS = frozenset(
-    {"shl", "shr", "and", "or", "xor", "not", "mod", "eq", "ne", "lt", "le", "gt", "ge", "flat", "rip", "st"}
+    {"shl", "shr", "and", "or", "xor", "not", "mod", "eq", "ne", "lt", "le", "gt", "ge", "flat", "rip", "st"} | SEGMENTS
 )
 
 
@@ -1528,9 +1529,8 @@ def _x86(module: s.Module, diags: list[Diagnostic], avx512: bool) -> tuple[Progr
     pool: dict[tuple[str, int, float], s.Global] = {}  # shared: one constant per value and shape
     for f in [*module.functions, *module.externs]:
         if f.name in GAS_OPERATORS:  # `call shl`: an operator of gas's Intel syntax, not a symbol
-            msg = (
-                f"fonction '{f.name}' : un opérateur de l'assembleur (syntaxe Intel), `call {f.name}` ne s'assemble pas"
-            )
+            what = "un registre de segment" if f.name in SEGMENTS else "un opérateur de l'assembleur (syntaxe Intel)"
+            msg = f"fonction '{f.name}' : {what}, `call {f.name}` ne s'assemble pas"
             diags.append(Diagnostic(Level.ERROR, f.line, msg, file=f.source))
         elif reg_info(f.name) is not None:  # `call rax` assembles: an indirect call through rax
             msg = f"fonction '{f.name}' : un nom de registre, `call {f.name}` serait un appel indirect par {f.name}"
