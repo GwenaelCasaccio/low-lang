@@ -88,6 +88,8 @@ def register_structs(structs: list[s.Struct]) -> list[tuple[int, str]]:
     errors: list[tuple[int, str]] = []
     UNIONS.clear()
     SUBSTRUCTS.clear()
+    SHOWN.clear()
+    SHOWN.update({st.name: st.instance for st in structs if st.instance})
     names = {st.name for st in structs}
     for st in structs:  # known first: ptr<Node> in Node itself, or in a struct declared before
         ELEM_SIZE.setdefault(st.name, 8)
@@ -99,7 +101,7 @@ def register_structs(structs: list[s.Struct]) -> list[tuple[int, str]]:
         fields: dict[str, tuple[str, int]] = {}
         inner: dict[str, tuple[str, int]] = {}
         for fname, kind in st.fields:
-            if kind in STRUCTS and kind not in UNIONS:  # a struct by value: its fields, flattened
+            if kind in STRUCTS:  # a struct or a union by value: its fields, flattened (val.tag, val.Some)
                 size, falign = ELEM_SIZE[kind], STRUCT_ALIGN[kind]
                 offset = -(-offset // falign) * falign
                 inner[fname] = (kind, offset)
@@ -160,6 +162,7 @@ def _by_dependency(structs: list[s.Struct], errors: list[tuple[int, str]]) -> li
 SUBSTRUCTS: dict[str, dict[str, tuple[str, int]]] = {}  # struct -> field holding a struct -> (struct, offset)
 STRUCT_ALIGN: dict[str, int] = {}
 UNIONS: set[str] = set()  # tagged unions among STRUCTS: their variants share one offset
+SHOWN: dict[str, str] = {}  # Option__u64 -> Option<u64>: an instance of a generic union (generics.py)
 LAYOUT_METRICS = ("size", "padding", "align")
 
 

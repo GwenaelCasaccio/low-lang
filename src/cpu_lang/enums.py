@@ -29,7 +29,7 @@ def resolve(module: s.Module) -> s.Module:
         return module
     enums = {e.name: e for e in module.enums}
     structs = {st.name: dict(st.fields) for st in module.structs}
-    unions = {st.name for st in module.structs if st.union}
+    unions = {st.name: st.instance or st.name for st in module.structs if st.union}  # Option__u64: Option<u64>
     rets = {f.name: f.ret for f in (*module.functions, *module.externs) if f.ret}
     global_kinds = {g.name: (f"[{g.kind}; {g.count}]" if g.count is not None else g.kind) for g in module.globals}
     functions = []
@@ -72,7 +72,7 @@ def _elem(kind: str) -> str:
 class _Checker:
     enums: dict[str, s.Enum]
     structs: dict[str, dict[str, str]]
-    unions: set[str]
+    unions: dict[str, str]
     rets: dict[str, str]
     kinds: dict[str, str]
 
@@ -181,7 +181,7 @@ class _Checker:
                 field = field_of(e)
                 if field in variants and field not in allowed:
                     line = getattr(node, "line", arm.line)
-                    msg = (f"union {union} : ce bras traite {shown}, et lit la variante {field} ({e}) : "
+                    msg = (f"union {self.unions[union]} : ce bras traite {shown}, et lit la variante {field} ({e}) : "
                            "ses octets sont ceux d'une autre variante")  # fmt: skip
                     if (line, msg) not in out:
                         out.append((line, msg))

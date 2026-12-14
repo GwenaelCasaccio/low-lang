@@ -25,6 +25,11 @@ instance: registers only (a scalar, a pointer), an array or a struct is refused.
 instance, f is only called: stored, passed on or returned, it would escape, refused. A
 function's name is called directly, its instance shared (map__double).
 
+Generic unions (#62): `union Option(comptime T: type) { None, Some: T }` is never laid out; each
+type written `Option<u64>` (a parameter, a variable, a field, a result) gets the instance
+Option__u64, a union like any other, shown by `cpu-lang layout` as `union Option<u64>`. The
+tag constants (Option.None, Option.Some) are the generic's, shared by its instances.
+
 Resolved first, before the distinct types and the enums: what follows sees only functions."""
 
 from __future__ import annotations
@@ -104,7 +109,8 @@ def _has_closure(node: object) -> bool:
 def instantiate(module: s.Module, builtin: frozenset[str]) -> s.Module:
     """`builtin`: the type names of the language (u64, f32, f32x8...)."""
     generic = {f.name: f for f in module.functions if any(p.generic for p in f.params)}
-    if not generic and not module.impls and not module.interfaces:
+    unions = any(st.params for st in module.structs)
+    if not generic and not module.impls and not module.interfaces and not module.generic_uses and not unions:
         if _has_closure((tuple(f.body for f in module.functions), tuple(t.body for t in module.tests))):
             raise GenericError(_lost_closure(module), 0)
         return module
@@ -301,10 +307,92 @@ def instantiate(module: s.Module, builtin: frozenset[str]) -> s.Module:
             made[name], body=body(made[name].body, made[name].line, made[name].params, name)
         )
     instances = [f if f.name in called else dataclasses.replace(f, base_only=True) for f in made.values()]
-    return dataclasses.replace(
+    done = dataclasses.replace(
         module, functions=[*functions, *instances, *closures], schedules=schedules, tests=tests, impls=[],
         interfaces=[]
     )  # fmt: skip
+    return _union_instances(done, types)
+
+
+def _union_instances(module: s.Module, types: frozenset[str]) -> s.Module:
+    """Every `Option<u64>` written in a type: the instance Option__u64 (made once), in its place."""
+    generic = {st.name: st for st in module.structs if st.params}
+    for name, line in module.generic_uses:
+        if name not in generic:
+            known = ", ".join(sorted(generic))
+            raise GenericError(
+                f"'{name}<...>' : seuls ptr<T>, slice<T> et les unions génériques"
+                + (f" ({known})" if known else "")
+                + " prennent des types",
+                line,
+            )
+    if not generic:
+        return dataclasses.replace(module, generic_uses=[])
+    made: dict[str, s.Struct] = {}
+    head = re.compile(r"(?<![A-Za-z0-9_])(" + "|".join(map(re.escape, generic)) + r")<")
+
+    def instance(name: str, args: list[str], line: int) -> str:
+        g = generic[name]
+        shown = f"{name}<{', '.join(args)}>"
+        if len(args) != len(g.params):
+            raise GenericError(f"{shown} : {name} prend {len(g.params)} type(s) ({', '.join(g.params)})", line)
+        for a in args:
+            if re.fullmatch(r"\w+", a) and a not in types and a not in made:
+                raise GenericError(f"{shown} : '{a}' n'est pas un type", line)
+        new = f"{name}__{'_'.join(re.sub(r'\W+', '_', a).strip('_') for a in args)}"
+        if new not in made:
+            if len(made) >= MAX_INSTANCES:
+                raise GenericError(f"{name} : plus de {MAX_INSTANCES} instances", line)
+            words = re.compile(r"(?<![A-Za-z0-9_.])(" + "|".join(map(re.escape, g.params)) + r")(?![A-Za-z0-9_])")
+            mapping = dict(zip(g.params, args, strict=True))
+            made[new] = g  # placeholder: a union that holds itself is caught by the layout
+            fields = tuple(
+                (n, k if n == "tag" else kind(words.sub(lambda m: mapping[m.group(1)], k), line)) for n, k in g.fields
+            )
+            made[new] = dataclasses.replace(g, name=new, fields=fields, params=(), instance=shown)
+        return new
+
+    def kind(text: str, line: int) -> str:
+        """`ptr<Option<u64>>` -> `ptr<Option__u64>`: the innermost first."""
+        while (m := head.search(text)) is not None:
+            depth, end = 1, m.end()
+            while depth:
+                if end >= len(text):
+                    raise GenericError(f"'{text}' : un '<' sans '>'", line)
+                depth += {"<": 1, ">": -1}.get(text[end], 0)
+                end += 1
+            inner, args, depth, start = text[m.end() : end - 1], [], 0, 0
+            for k, c in enumerate(inner + ","):
+                depth += {"<": 1, ">": -1}.get(c, 0)
+                if c == "," and depth == 0:
+                    args.append(kind(inner[start:k].strip(), line))
+                    start = k + 1
+            text = text[: m.start()] + instance(m.group(1), args, line) + text[end:]
+        return text
+
+    def relabel(node: object, line: int) -> object:
+        if isinstance(node, tuple):
+            return tuple(relabel(x, line) for x in node)
+        if not dataclasses.is_dataclass(node) or isinstance(node, type):
+            return node
+        line = getattr(node, "line", line) if isinstance(getattr(node, "line", None), int) else line
+        changes: dict[str, object] = {}
+        for fl in dataclasses.fields(node):
+            v = getattr(node, fl.name)
+            if fl.name in {"kind", "ret", "base", "elem"} and isinstance(v, str) and "<" in v:
+                changes[fl.name] = kind(v, line)
+            elif isinstance(v, (tuple, list)) or (dataclasses.is_dataclass(v) and not isinstance(v, type)):
+                new = relabel(tuple(v) if isinstance(v, list) else v, line)
+                changes[fl.name] = list(new) if isinstance(v, list) else new  # type: ignore[call-overload]
+        return dataclasses.replace(node, **changes) if changes else node
+
+    structs = [st for st in module.structs if not st.params]
+    structs = [dataclasses.replace(st, fields=tuple((n, kind(k, st.line)) for n, k in st.fields)) for st in structs]
+    lists = {
+        name: [relabel(x, 0) for x in getattr(module, name)]
+        for name in ("functions", "externs", "globals", "tests", "schedules")
+    }
+    return dataclasses.replace(module, structs=[*structs, *made.values()], generic_uses=[], **lists)  # type: ignore[arg-type]
 
 
 def _typed(sig: tuple[list[str], str | None], mapping: dict[str, str]) -> tuple[list[str], str | None]:

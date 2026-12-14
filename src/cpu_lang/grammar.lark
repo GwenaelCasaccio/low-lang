@@ -35,8 +35,12 @@ enum_decl: "enum" NAME [":" NAME] "{" variant ("," variant)* "}" _NL
 variant: NAME ["=" INT]
 
 // union Value { Int: i64, Real: f64 }: a tag (Value.Int, Value.Real), then the payload, shared
-union_decl: expect* "union" NAME "{" sfield ("," sfield)* "}" _NL
-          | expect* "union" NAME "{" _NL (sfield _NL)+ "}" _NL
+// union Option(comptime T: type) { None, Some: T }: generic, one instance per type (generics.py);
+// a variant without a type carries nothing (its tag only)
+union_decl: expect* "union" NAME [union_params] "{" ufield ("," ufield)* "}" _NL
+          | expect* "union" NAME [union_params] "{" _NL (ufield _NL)+ "}" _NL
+union_params: "(" "comptime" NAME ":" NAME ("," "comptime" NAME ":" NAME)* ")"
+ufield: NAME [":" kind]
 
 // const N = 64 ; const T: [u8; 4] = [1, 2, 3, 4] ; const MSG = "salut" ; global hits: u64 = 0
 global_decl: GKIND NAME [":" kind] ["align" INT] ["=" ginit] _NL   // align 64: on a cache line
@@ -102,6 +106,7 @@ CHECK: "check"  // i: index<0..64> check: a call that does not prove i tests it 
 kind: NAME                            // a type or a register
     | "fn" "(" [kind ("," kind)*] ")" ["->" kind] -> fn_kind  // fn(u64, u64) -> u64: a function's address
     | NAME "<" kind ">"  -> ptr_kind  // ptr<f32>: pointer to f32 elements; ptr<ptr<u8>>: to pointers
+    | NAME "<" kind ("," kind)+ ">" -> generic_kind  // Result<u64, Err>: an instance of a generic union
                                       // slice<f32>: a (ptr, len) pair, two registers (slices.py)
     | "[" kind ";" (INT | NAME) "]" -> array_kind  // [f32; 64]: an array (on the stack, or a global)
     | NAME "<" (INT | NAME) DOTDOT (INT | NAME) ">" -> range_kind  // index<0..64>: a u64 in 0..63 (ranged.py)

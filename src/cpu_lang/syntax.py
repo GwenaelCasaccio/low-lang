@@ -871,6 +871,8 @@ class Struct:
     line: int
     expects: tuple[Expect, ...] = ()  # @expect(padding == 0): layout contracts
     union: bool = False  # `union V { A: i64, B: f64 }`: fields[0] is the tag, the others share one place
+    params: tuple[str, ...] = ()  # `union Option(comptime T: type)`: generic, never laid out (generics.py)
+    instance: str | None = None  # `Option<u64>`: the generic union this one is an instance of
 
 
 @dataclass(frozen=True)
@@ -949,6 +951,7 @@ class Module:
     distincts: list[Distinct] = field(default_factory=list)  # `type Meters = distinct f64` (distinct.py)
     interfaces: list[Interface] = field(default_factory=list)  # `interface Shape { ... }` (generics.py)
     impls: list[Impl] = field(default_factory=list)  # `impl Shape for Circle { ... }` (generics.py)
+    generic_uses: list[tuple[str, int]] = field(default_factory=list)  # Option<u64>: (Option, line), generics.py
 
 
 def misplaced_atomic(stmt: object) -> str | None:

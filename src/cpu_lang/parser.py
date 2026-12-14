@@ -351,6 +351,7 @@ class _ToSyntax(Transformer[Token, s.Module]):
             else:
                 target, module.uarch = item
                 module.target = target or module.target  # `uarch golden_cove` alone: the ISA left open
+        module.generic_uses = list(getattr(self, "generic_uses", []))
         _resolve_const_names(module)
         module.functions = [_resolve_label_tables(f) for f in module.functions]
         return module
@@ -752,8 +753,9 @@ class _ToSyntax(Transformer[Token, s.Module]):
 
     def union_decl(self, meta: Meta, ch: list[Any]) -> tuple[s.Enum, s.Struct]:
         expects = tuple(c for c in ch if isinstance(c, s.Expect))
-        name, *fields = [c for c in ch if not isinstance(c, s.Expect)]
-        names = [f[0] for f in fields]
+        name, params, *variants = [c for c in ch if not isinstance(c, s.Expect)]
+        names = [v[0] for v in variants]
+        fields = [v for v in variants if v[1] is not None]  # `None`: a tag, no payload
         if len(set(names)) != len(names) or "tag" in names:
             raise ParseError(f"union {name}: variante en double, ou nommée tag (le champ de l'étiquette)", meta.line, 1)
         if len(fields) > 256:
@@ -761,7 +763,24 @@ class _ToSyntax(Transformer[Token, s.Module]):
         tag = s.Enum(
             f"{name}#tag", "u8", tuple((n, k) for k, n in enumerate(names)), meta.line, str(name), f"union {name}"
         )
-        return tag, s.Struct(str(name), (("tag", tag.name), *fields), meta.line, expects, union=True)
+        st = s.Struct(str(name), (("tag", tag.name), *fields), meta.line, expects, union=True, params=params or ())
+        return tag, st
+
+    def union_params(self, meta: Meta, ch: list[Token]) -> tuple[str, ...]:
+        names, kinds = [str(n) for n in ch[::2]], [str(k) for k in ch[1::2]]
+        for n, k in zip(names, kinds, strict=True):
+            if k != "type":
+                raise ParseError(f"comptime {n}: {k} : le paramètre d'une union générique est un type",
+                                 meta.line, meta.column)  # fmt: skip
+        return tuple(names)
+
+    def ufield(self, meta: Meta, ch: list[Any]) -> tuple[str, str | None]:
+        return str(ch[0]), str(ch[1]) if ch[1] is not None else None
+
+    def generic_kind(self, meta: Meta, ch: list[Any]) -> str:
+        base, *args = ch
+        self._generic_uses().append((str(base), meta.line))
+        return f"{base}<{', '.join(map(str, args))}>"
 
     def sfield(self, meta: Meta, ch: list[Any]) -> tuple[str, str]:
         return str(ch[0]), str(ch[1])
@@ -842,10 +861,14 @@ class _ToSyntax(Transformer[Token, s.Module]):
 
     def ptr_kind(self, meta: Meta, ch: list[Any]) -> str:
         base, elem = ch
-        if str(base) not in ("ptr", "slice"):
-            msg = f"'{base}<{elem}>': seuls ptr<T> et slice<T> prennent un type d'élément"
-            raise ParseError(msg, meta.line, meta.column)
+        if str(base) not in ("ptr", "slice"):  # Option<u64>: a generic union, checked by generics.py
+            self._generic_uses().append((str(base), meta.line))
         return f"{base}<{elem}>"
+
+    def _generic_uses(self) -> list[tuple[str, int]]:
+        if not hasattr(self, "generic_uses"):
+            self.generic_uses: list[tuple[str, int]] = []
+        return self.generic_uses
 
     def range_index(self, meta: Meta, ch: list[Any]) -> s.Range:
         head, lo, hi = ch
