@@ -2129,6 +2129,58 @@ sous un defer (il devrait passer après l'appel, qui ne revient pas) ; un defer 
 à labels ou `goto` (un saut sortirait du bloc sans lui), ou dans une section `lock` (il
 passerait après la libération) ; un `return` de plusieurs valeurs sous un defer (pas encore).
 
+### Entiers à plage : `index<lo..hi>`
+
+`i: index<0..64>` est un `u64` qui vaut de 0 à 63 : un fait donné au compilateur, **prouvé à la
+compilation, sans aucun coût** (le même assembleur qu'avec `u64`). Aucun test n'est ajouté à
+l'exécution : chaque écriture est prouvée par les plages de valeurs de `intervals.py`
+(constantes, masques, `%`, décalages, tests des `if` et des boucles), ou refusée avec la plage
+trouvée. Le test qu'une preuve demande s'écrit à la main, et se voit :
+
+```
+const N = 64
+
+fn get(a: ptr<f32>, i: index<0..N>) -> f32 {   // i < 64 dans le corps, sans le vérifier
+    return a[i]
+}
+
+fn slot(h: u64, c: u64) -> u64 {
+    var k: index<0..N> = (h * 31 + c) & 63      // prouvé : le masque borne la valeur
+    return k
+}
+
+fn sum(a: ptr<f32>, x: u64) -> f32 {
+    var s: f32 = 0.0
+    for (var i: u64 = 0; i < 64; i += 1) {
+        s += get(a, i)                          // prouvé par le test de la boucle
+    }
+    if (x < 64) {
+        s += get(a, x)                          // prouvé par le if écrit à la main
+    }
+    return s
+}
+```
+
+Sans le `if`, `get(a, x)` est une erreur qui le dit : `sum : get(a, x) : i: index<0..64> demande
+0 <= x < 64, la valeur va de 0..18446744073709551615. Écris le test : if (x < 64) { ... }`.
+De même `k += 1` sans test (`la valeur va de 1..64`), ou `k = k - 1` (`la valeur va de
+-1..62, hors de son type : elle reboucle`).
+
+- **Ce qui se prouve** : `var k: index<..> = e`, `k = e`, `k += e`, et chaque argument d'un
+  appel à une fonction qui prend un `index<..>` (dans les fonctions et les blocs `test`). Un
+  paramètre `index<lo..hi>` vaut lo..hi-1 dans sa fonction, comme une variable `index<..>`
+  partout, même après une boucle à `break` : toutes ses écritures sont prouvées.
+- **Les bornes** : des entiers ou des `const`, `0 <= lo < hi`. Un compteur de boucle atteint
+  la borne pour sortir : il reste un `u64` (`i < 64` suffit à prouver `get(a, i)`), ou prend
+  `index<0..65>`.
+- **Refusés** : `&k` (une écriture par pointeur ne serait pas prouvée), une fonction à
+  paramètre `index<..>` prise par son adresse (ses appels indirects non plus), une fonction à
+  instructions brutes, un `index<..>` en résultat, dans une struct, un global ou un élément
+  (`ptr<index<..>>`), sans valeur initiale, ou une valeur de `@data` hors de la plage.
+- Un appelant écrit en C n'est pas vérifié : la plage est un fait de ce langage.
+
+Après la preuve, `index<lo..hi>` est un `u64` pour tout le reste du compilateur.
+
 ### Aiguillage : `match`
 
 ```
@@ -4437,6 +4489,8 @@ src/cpu_lang/
 - [x] Critère d'admission du haut niveau, test d'équivalence `@same_as(ref)` (sim et bench) (#53)
 - [x] `cpu-lang expand` : le dépliage couche par couche, jusqu'à l'assembleur (#54)
 - [x] `defer` : le code de sortie recopié devant chaque sortie du bloc (#60)
+- [x] Entiers à plage `index<lo..hi>` : chaque écriture et chaque argument prouvés à la
+  compilation, sans test ajouté (#61)
 - [x] Variantes par jeu d'instructions ou par cœur (`fn f() for x86_64`, `schedule g = f() for gracemont`)
 - [ ] Choix de la variante à l'exécution (type de cœur), pour un programme épinglé
 - [x] `@inline` (fonctions typées et en registres), contrat `calls_per_iter`

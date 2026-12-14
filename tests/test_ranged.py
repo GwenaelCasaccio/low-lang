@@ -1,0 +1,107 @@
+"""Integers with a range, `index<lo..hi>` (#61): every write proven, or refused."""
+
+from __future__ import annotations
+
+import pytest
+
+from cpu_lang import codegen
+from cpu_lang.ir import Level
+from cpu_lang.parser import ParseError
+
+from .conftest import compile_ok, compile_source
+
+HEAD = "const N = 64\n\nfn get(a: ptr<f32>, i: index<0..N>) -> f32 {\n    return a[i]\n}\n\n"
+
+
+def _errors(source: str) -> list[str]:
+    try:
+        _, diags = compile_source(HEAD + source)
+    except ParseError as e:
+        return [str(e)]
+    return [d.message for d in diags if d.level is Level.ERROR]
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "fn f(h: u64, c: u64) -> u64 {\n    var k: index<0..N> = (h * 31 + c) & 63\n    return k\n}",
+        "fn f(h: u64) -> u64 {\n    var k: index<0..N> = h % 64\n    return k\n}",
+        "fn f(h: u64) -> u64 {\n    var k: index<0..N> = h >> 58\n    return k\n}",
+        "fn f(x: u64) -> u64 {\n    if (x < 64) {\n        var i: index<0..N> = x\n"
+        "        return i\n    }\n    return 0\n}",
+        "fn f(h: u64) -> u64 {\n    var k: index<0..N> = h & 63\n"
+        "    if (k < 63) {\n        k += 1\n    }\n    return k\n}",
+        # a loop with a break: its counter holds its range anyway (every write proven)
+        "fn f(h: u64) -> u64 {\n    var k: index<0..N> = 0\n    while (k < 63) {\n"
+        "        if (h == k) {\n            break\n        }\n        k += 1\n    }\n    return k\n}",
+        # calls: the argument proven by the loop's test, by its type, by a parameter's range
+        "fn f(a: ptr<f32>) -> f32 {\n    var s: f32 = 0.0\n    for (var i: u64 = 0; i < 64; i += 1) {\n"
+        "        s += get(a, i)\n    }\n    return s\n}",
+        "fn f(a: ptr<f32>, i: index<0..N>) -> f32 {\n    var j: index<0..N> = i\n    return get(a, j)\n}",
+        "fn f(a: ptr<f32>, n: index<0..65>) -> f32 {\n    var s: f32 = 0.0\n    var i: u64 = 0\n"
+        "    while (i < n) {\n        s += get(a, i)\n        i += 1\n    }\n    return s\n}",
+    ],
+)
+def test_proven_writes_and_arguments_are_accepted(body: str) -> None:
+    assert not _errors(body)
+
+
+@pytest.mark.parametrize(
+    ("body", "message"),
+    [
+        (
+            "fn f(h: u64) -> u64 {\n    var k: index<0..N> = h\n    return k\n}",
+            "f : `var k: index<0..64> = h` : k: index<0..64> demande 0 <= valeur < 64, la valeur va de "
+            "0..18446744073709551615. Écris le test : if (h < 64) { ... }",
+        ),
+        (
+            "fn f(h: u64) -> u64 {\n    var k: index<0..N> = h & 63\n    k += 1\n    return k\n}",
+            "f : `k += 1` : k: index<0..64> demande 0 <= valeur < 64, la valeur va de 1..64. "
+            "Range la valeur dans un u64 x, puis écris le test : if (x < 64) { ... }",
+        ),
+        (
+            "fn f(h: u64) -> u64 {\n    var k: index<0..N> = h & 63\n    k = k - 1\n    return k\n}",
+            "la valeur va de -1..62, hors de son type : elle reboucle",
+        ),
+        (
+            "fn f(a: ptr<f32>, x: u64) -> f32 {\n    return get(a, x)\n}",
+            "f : get(a, x) : i: index<0..64> demande 0 <= x < 64, la valeur va de 0..18446744073709551615. "
+            "Écris le test : if (x < 64) { ... }",
+        ),
+        (
+            "fn f(h: u64) -> u64 {\n    var k: index<0..N> = h & 63\n    var p: ptr<u64> = &k\n    return k\n}",
+            "&k : son adresse prise",
+        ),
+        ("fn f() -> u64 {\n    var k: index<0..N>\n    return k\n}", "sans valeur initiale"),
+        ("fn f(k: index<4..4>) -> u64 {\n    return k\n}", "index<4..4> : il faut 0 <= lo < hi"),
+        ("fn f(k: index<0..M>) -> u64 {\n    return k\n}", "M n'est pas une constante entière"),
+        ("fn f(h: u64) -> index<0..N> {\n    return h & 63\n}", "un résultat index<..> n'est pas encore prouvé"),
+        ("fn f(p: ptr<index<0..N>>) -> u64 {\n    return 0\n}", "seulement pour une variable ou un paramètre"),
+        ("@data(k = 64)\nfn f(k: index<0..N>) -> u64 {\n    return k\n}", "@data(k = 64) hors de index<0..64>"),
+        (
+            "fn f(a: ptr<f32>) -> f32 {\n    var h: fn(ptr<f32>, u64) -> f32 = get\n    return h(a, 1000)\n}",
+            "l'adresse de get : ses paramètres index<..> ne seraient pas prouvés",
+        ),
+    ],
+)
+def test_what_is_not_proven_is_refused(body: str, message: str) -> None:
+    errors = _errors(body)
+    assert any(message in e for e in errors), errors
+
+
+def test_a_range_on_a_struct_field_is_refused() -> None:
+    with pytest.raises(ParseError, match="seulement pour une variable ou un paramètre"):
+        compile_source("struct S { k: index<0..8> }\n")
+
+
+def test_an_index_is_a_u64_and_costs_nothing() -> None:
+    ranged = "fn f(a: ptr<f32>, h: u64) -> f32 {\n    var k: index<0..64> = h & 63\n    return a[k]\n}\n"
+    plain = ranged.replace("index<0..64>", "u64")
+    asm = [codegen.functions_asm(list(compile_ok(src).functions)) for src in (ranged, plain)]
+    assert asm[0] == asm[1]
+
+
+def test_a_test_block_proves_its_calls_too() -> None:
+    source = HEAD + 'test "get" {\n    var a: [f32; 4]\n    var x: f32 = get(&a[0], 100)\n}\n'
+    with pytest.raises(ParseError, match=r"get\(.*\) : i: index<0..64> demande 0 <= 100 < 64, la valeur va de 100"):
+        compile_source(source)

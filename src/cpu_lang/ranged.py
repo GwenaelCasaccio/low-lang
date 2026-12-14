@@ -1,0 +1,287 @@
+"""Integers with a range, `index<lo..hi>` (#61): a fact given to the compiler, proven, at no cost.
+
+`i: index<0..64>` is a u64 that holds 0..63. No test is ever added for it: every write is
+proven at compile time by the value ranges of intervals.py (constants, masks, the tests of if
+and of loops), or refused with the range found. A test that a proof needs is written by hand,
+and seen: `if (x < 64) { var i: index<0..64> = x ... }`.
+
+- `var i: index<lo..hi> = e`, `i = e`, `i += e`: e is proven in lo..hi-1, every + - * << in it
+  inside its type (no wrap, no trap). Nothing else may write i (no `&i`, no raw instructions).
+- a parameter `i: index<lo..hi>` holds lo..hi-1 in its function: each call proves its argument.
+- the bounds are integers or `const` names; lo >= 0, lo < hi.
+- refused: a function with such a parameter used by its address (its indirect calls would not
+  be proven), a range on a result, a struct field, a global or an element (ptr<index<..>>).
+  A caller in C is not checked: the range is this language's fact.
+
+Then `index<lo..hi>` is a u64 for everything that follows. What the ranges let go (overflow
+checks, bounds checks) is said in the report."""
+
+from __future__ import annotations
+
+import dataclasses
+import re
+import typing
+from collections.abc import Iterator
+
+from cpu_lang import intervals
+from cpu_lang import syntax as s
+
+RANGE = re.compile(r"index<(\w+)\.\.(\w+)>")
+U64 = "u64"
+STMTS = typing.get_args(s.Stmt.__value__)
+
+
+class RangeError(Exception):
+    def __init__(self, message: str, line: int) -> None:
+        super().__init__(message)
+        self.line = line
+
+
+def _nodes(node: object) -> Iterator[object]:
+    from cpu_lang.advise import _nodes as nodes  # noqa: PLC0415  (advise imports intervals)
+
+    return nodes(node)
+
+
+def bound(kind: str) -> tuple[int, int] | None:
+    """lo, hi of a resolved index<lo..hi>; None for any other type."""
+    m = intervals.INDEX.fullmatch(kind)
+    return (int(m.group(1)), int(m.group(2))) if m else None
+
+
+def _show(r: intervals.Interval | None) -> str:
+    if r is None:
+        return "inconnue"
+    return f"{r[0]}" if r[0] == r[1] else f"{r[0]}..{r[1]}"
+
+
+class _Resolve:
+    """index<lo..N> with N a const: index<lo..64>; the range checked once."""
+
+    def __init__(self, consts: dict[str, int]) -> None:
+        self.consts = consts
+
+    def kind(self, kind: str, line: int) -> str:
+        m = RANGE.fullmatch(kind)
+        if m is None:
+            if "index<" in kind:
+                raise RangeError(f"{kind} : index<lo..hi> seulement pour une variable ou un paramètre", line)
+            return kind
+        lo, hi = (self.value(g, line) for g in m.groups())
+        if lo < 0 or lo >= hi:
+            raise RangeError(f"{kind} : il faut 0 <= lo < hi", line)
+        return f"index<{lo}..{hi}>"
+
+    def value(self, text: str, line: int) -> int:
+        if text.isdigit():
+            return int(text)
+        if text not in self.consts:
+            raise RangeError(f"index<..{text}..> : {text} n'est pas une constante entière (const)", line)
+        return self.consts[text]
+
+
+def rewrite(module: s.Module) -> s.Module:
+    """Resolve, prove and erase the index<lo..hi> of every function: u64 afterwards."""
+    consts: dict[str, int] = {}
+    for g in module.globals:
+        if not g.symbol and g.size is None and isinstance(g.values[0], int):
+            consts[g.name] = g.values[0]
+    if not _mentions(module):
+        return module
+    resolve = _Resolve(consts)
+    for kind, line in [(k, st.line) for st in module.structs for _, k in st.fields] + [
+        (g.kind, g.line) for g in module.globals
+    ]:
+        if "index<" in kind:
+            raise RangeError(f"{kind} : index<lo..hi> seulement pour une variable ou un paramètre", line)
+    functions = [_resolved(f, resolve) for f in module.functions]
+    tests = [_resolved(s.Function(f"test {t.name}", (), t.body, t.line), resolve) for t in module.tests]
+    sigs = {f.name: f for f in functions}
+    for f in [*functions, *tests]:
+        if not f.extern:
+            _Proof(f, sigs).run()
+    return dataclasses.replace(
+        module,
+        functions=[_erased(f) for f in functions],
+        tests=[dataclasses.replace(t, body=_erased(f).body) for t, f in zip(module.tests, tests, strict=True)],
+    )
+
+
+def _mentions(module: s.Module) -> bool:
+    kinds = [p.kind for f in module.functions for p in f.params] + [f.ret or "" for f in module.functions]
+    kinds += [g.kind for g in module.globals] + [k for st in module.structs for _, k in st.fields]
+    kinds += [n.kind for f in module.functions for n in _nodes(f.body) if isinstance(n, s.VarDecl)]
+    kinds += [n.kind for t in module.tests for n in _nodes(t.body) if isinstance(n, s.VarDecl)]
+    return any("index<" in k for k in kinds)
+
+
+def _resolved(f: s.Function, resolve: _Resolve) -> s.Function:
+    if f.ret is not None and "index<" in f.ret:
+        raise RangeError(
+            f"{f.name} : un résultat index<..> n'est pas encore prouvé chez l'appelant ; rends un u64", f.line
+        )
+    params = tuple(dataclasses.replace(p, kind=resolve.kind(p.kind, p.line)) for p in f.params)
+    for p in params:
+        if (b := bound(p.kind)) is not None:
+            for name, v in f.data:
+                if name == p.name and not b[0] <= v < b[1]:
+                    raise RangeError(f"{f.name} : @data({name} = {v}) hors de {p.kind}", f.line)
+    return dataclasses.replace(f, params=params, body=_map_decls(f.body, lambda d: resolve.kind(d.kind, d.line)))
+
+
+def _erased(f: s.Function) -> s.Function:
+    params = tuple(dataclasses.replace(p, kind=U64) if bound(p.kind) else p for p in f.params)
+    return dataclasses.replace(f, params=params, body=_map_decls(f.body, lambda d: U64 if bound(d.kind) else d.kind))
+
+
+def _map_decls(body: object, kind: typing.Callable[[s.VarDecl], str]) -> typing.Any:
+    """body with each VarDecl's type replaced by kind(decl)."""
+    if isinstance(body, s.VarDecl):
+        new = kind(body)
+        return body if new == body.kind else dataclasses.replace(body, kind=new)
+    if isinstance(body, tuple):
+        return tuple(_map_decls(x, kind) for x in body)
+    if isinstance(body, list):
+        return [_map_decls(x, kind) for x in body]
+    if _is_stmt(body):
+        changed = {}
+        for fld in dataclasses.fields(typing.cast(typing.Any, body)):
+            old = getattr(body, fld.name)
+            if isinstance(old, (tuple, list, s.VarDecl)) or _is_stmt(old):
+                new = _map_decls(old, kind)
+                if new is not old:
+                    changed[fld.name] = new
+        return dataclasses.replace(body, **changed) if changed else body  # type: ignore[type-var]
+    return body
+
+
+def _is_stmt(x: object) -> bool:
+    """A statement or an arm: something that may hold a block (expressions hold no VarDecl)."""
+    return isinstance(x, (*STMTS, s.Arm))
+
+
+class _Proof:
+    def __init__(self, f: s.Function, sigs: dict[str, s.Function]) -> None:
+        self.f = f
+        self.sigs = sigs
+        self.kinds = {p.name: p.kind for p in f.params}
+        for n in _nodes(f.body):
+            if isinstance(n, s.VarDecl):
+                before = self.kinds.get(n.name)
+                if before is not None and bound(before) != bound(n.kind):
+                    raise RangeError(f"{f.name} : {n.name} déclarée deux fois, une fois index<..>", n.line)
+                self.kinds.setdefault(n.name, n.kind)
+        self.ranged = {v: b for v, k in self.kinds.items() if (b := bound(k)) is not None}
+
+    def run(self) -> None:
+        for n in _nodes(self.f.body):  # a function's address: its calls through it are not seen
+            g = self.sigs.get(n.ident) if isinstance(n, s.Name) and n.ident not in self.kinds else None
+            if g is not None and any(bound(p.kind) for p in g.params):
+                msg = f"{self.f.name} : l'adresse de {g.name} : ses paramètres index<..> ne seraient pas prouvés"
+                raise RangeError(msg, self.f.line)
+        calls = [n for n in _nodes(self.f.body) if isinstance(n, s.FnCall) and self._ranged_params(n)]
+        if not self.ranged and not calls:
+            return
+        pinned = {n.target.ident for n in _nodes(self.f.body) if isinstance(n, s.Ref) and isinstance(n.target, s.Name)}
+        for v in sorted(self.ranged.keys() & pinned):
+            raise RangeError(
+                f"{self.f.name} : &{v} : son adresse prise, {v} pourrait être écrite sans preuve", self.f.line
+            )
+        ranges = intervals.Ranges(self.f, self.kinds)
+        if not ranges.ok:
+            raise RangeError(
+                f"{self.f.name} : instructions brutes, les plages de index<..> ne se prouvent pas", self.f.line
+            )
+        for st in _statements(self.f.body):
+            self.writes(st, ranges)
+            self.arguments(st, ranges)
+
+    def _ranged_params(self, call: s.FnCall) -> list[tuple[int, s.Param]]:
+        g = self.sigs.get(call.fn) if call.via is None else None
+        if g is None:
+            return []
+        return [(k, p) for k, p in enumerate(g.params) if bound(p.kind) is not None]
+
+    def writes(self, st: s.Stmt, ranges: intervals.Ranges) -> None:
+        match st:
+            case s.VarDecl(name, _, line, _, init) if name in self.ranged:
+                if init is None:
+                    raise RangeError(f"{self.f.name} : var {name}: index<..> sans valeur initiale", line)
+                self.prove(name, init, st, ranges, str(st))
+            case s.Assign(s.Name(v), op, value, line) if v in self.ranged:
+                e = value if not op else s.BinOp(op, s.Name(v), value)
+                self.prove(v, e, st, ranges, str(st))
+            case s.Assign(s.Values(items), _, _, line):  # a, b = f(x): a call's results, unknown
+                for t in items:
+                    if isinstance(t, s.Name) and t.ident in self.ranged:
+                        msg = f"{self.f.name} : `{st}` écrit {t.ident} : seule une affectation simple se prouve"
+                        raise RangeError(msg, line)
+
+    def prove(self, v: str, e: s.Expr, st: s.Stmt, ranges: intervals.Ranges, text: str) -> None:
+        lo, hi = self.ranged[v]
+        line = getattr(st, "line", self.f.line)
+        if id(st) not in ranges.ranges:
+            raise RangeError(f"{self.f.name} : `{text}` : l'analyse des plages ne suit pas cette instruction", line)
+        problem = self.problem(e, st, ranges, lo, hi)
+        if problem:
+            raise RangeError(
+                f"{self.f.name} : `{text}` : {v}: index<{lo}..{hi}> demande {lo} <= valeur < {hi}, {problem}. "
+                + _hint(e, lo, hi),
+                line,
+            )
+
+    @staticmethod
+    def problem(e: s.Expr, st: s.Stmt, ranges: intervals.Ranges, lo: int, hi: int) -> str:
+        """Why e is not proven in lo..hi-1 before st ("" when it is)."""
+        r = ranges.value_at(e, st)
+        if r is None:
+            exact = ranges.value_at(e, st, mode="check")  # without wrapping: what it would be
+            if exact is not None:
+                return f"la valeur va de {_show(exact)}, hors de son type : elle reboucle"
+            return "plage de la valeur inconnue"
+        if not lo <= r[0] <= r[1] < hi:
+            return f"la valeur va de {_show(r)}"
+        return ""
+
+    def arguments(self, st: s.Stmt, ranges: intervals.Ranges) -> None:
+        """Each call of st itself (not of its inner blocks) proves its index<..> arguments."""
+        own = [getattr(st, f.name) for f in dataclasses.fields(st) if f.name not in ("line", "expects")]
+        exprs = [x for x in own if not (isinstance(x, tuple) and x and all(_is_stmt(y) for y in x))]
+        loop_test = isinstance(st, (s.While, s.Loop, s.For))
+        for n in _nodes(exprs):
+            if not isinstance(n, s.FnCall):
+                continue
+            for k, p in self._ranged_params(n):
+                if k >= len(n.args):
+                    continue
+                line = getattr(st, "line", self.f.line)
+                if loop_test:
+                    raise RangeError(
+                        f"{self.f.name} : {n} dans le test d'une boucle : range l'appel dans le corps", line
+                    )
+                b = bound(p.kind)
+                assert b is not None
+                if id(st) not in ranges.ranges:
+                    raise RangeError(f"{self.f.name} : {n} : l'analyse des plages ne suit pas cette instruction", line)
+                arg = n.args[k]
+                problem = self.problem(arg, st, ranges, *b)
+                if problem:
+                    raise RangeError(
+                        f"{self.f.name} : {n} : {p.name}: {p.kind} demande {b[0]} <= {arg} < {b[1]}, {problem}. "
+                        + _hint(arg, *b),
+                        line,
+                    )
+
+
+def _hint(e: s.Expr, lo: int, hi: int) -> str:
+    """The test to write by hand."""
+    test = f"{e} < {hi}" if lo == 0 else f"{e} >= {lo} && {e} < {hi}"
+    if isinstance(e, s.Name):
+        return f"Écris le test : if ({test}) {{ ... }}"
+    return f"Range la valeur dans un u64 x, puis écris le test : if ({test.replace(str(e), 'x')}) {{ ... }}"
+
+
+def _statements(body: object) -> Iterator[s.Stmt]:
+    for n in _nodes(body):
+        if isinstance(n, STMTS):
+            yield typing.cast(s.Stmt, n)
