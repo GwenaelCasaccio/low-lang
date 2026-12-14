@@ -56,7 +56,7 @@ class AdviseError(Exception):
 
 @dataclass
 class Rewrite:
-    kind: str  # invariant, chargement, struct, inline, tail, déroulage
+    kind: str  # invariant, chargement, struct, inline, tail, déroulage, prefetch...
     title: str
     function: str | None  # the function whose loops it changes (None: all of them)
     text: str  # the whole source, rewritten
@@ -3298,6 +3298,81 @@ def dead_code(module: s.Module, lines: list[str]) -> Iterator[Rewrite]:
         yield Rewrite("code mort", f"{f.name} : " + ", ".join(parts), f.name, text, removed=[k + 1 for k in gone])
 
 
+def _indirect(body: tuple[s.Stmt, ...], i: str, kinds: dict[str, str]) -> Iterator[tuple[str, str]]:
+    """(a, idx) of each read `a[j]` of the body after `var j = idx[i]` (j not written again):
+    an element of a, at an index read from idx."""
+    held = {
+        st.name: st.init.base
+        for st in body
+        if isinstance(st, s.VarDecl) and isinstance(st.init, s.Index) and st.init.field is None
+        and st.init.index == s.Name(i)
+    }  # fmt: skip
+    again = {st.target.ident for st in _nodes(body) if isinstance(st, s.Assign) and isinstance(st.target, s.Name)}
+    seen: set[tuple[str, str]] = set()
+    for n in _nodes(body):
+        if not isinstance(n, s.Index) or n.field is not None:
+            continue
+        if not isinstance(n.index, s.Name) or n.index.ident not in held or n.index.ident in again:
+            continue
+        pair = (n.base, held[n.index.ident])
+        if pair not in seen:
+            seen.add(pair)
+            yield pair
+
+
+def prefetches(module: s.Module, lines: list[str], original: Compiled, ua: Uarch) -> Iterator[Rewrite]:
+    """A read `a[j]`, `j = idx[i]`, in a counted loop: its line comes from wherever idx points, the hardware
+    prefetchers cannot guess it. A `prefetcht0` of the element D iterations ahead asks for it
+    early: it retires at once, its fill buffer waits for the line. D: the memory latency over the
+    loop's simulated cycles per iteration (a power of two, 8 to 64). Guarded by `D < n - i`: idx
+    is never read past n (and the test cannot wrap: i < n); the prefetch of any address is
+    harmless (no fault). x86-64 only (prefetcht0)."""
+    if module.target not in (None, "x86_64") or ua.isa != "x86_64":
+        return
+    for f in _own_functions(module):
+        kinds = _kinds(f)
+        for loop in _loops(f.body):
+            if not isinstance(loop, s.While) or not loop.body:
+                continue
+            counted = _counted(loop, kinds)
+            written = _assigned(loop)
+            if counted is None or written is None:
+                continue
+            i, n = counted
+            cycles = original.costs.get((f.name, loop.line))
+            first = getattr(loop.body[0], "line", 0)
+            if not cycles or not 0 < first <= len(lines):
+                continue
+            for a, idx in _indirect(loop.body, i, kinds):
+                elem, index = kinds.get(a, ""), kinds.get(idx, "")
+                if not (elem.startswith("ptr<") and index.startswith("ptr<")) or {a, idx} & written:
+                    continue
+                size = exprs.ELEM_SIZE.get(elem[4:-1])
+                kind = index[4:-1]
+                if size is None or kind not in INTEGERS:
+                    continue  # a struct element (no lea scale), or an index that is not an integer
+                distance = 8
+                while distance < 64 and distance * cycles < ua.dram_latency:
+                    distance *= 2
+                ahead = _fresh(f, "suivant", set())
+                read = f"{idx}[{i} + {distance}]"
+                indent = _indent(lines[first - 1])
+                inner = indent + "    "
+                block = [
+                    f"{indent}if ({distance} < {n} - {i}) {{",
+                    f"{inner}var {ahead}: u64 = " + (read if kind in ("u64", "i64") else f"u64({read})"),
+                    f"{inner}prefetcht0 [{a} + {ahead}*{size}]",
+                    f"{indent}}}",
+                ]
+                yield Rewrite(
+                    "prefetch",
+                    f"précharger {a}[{idx}[{i}]] {distance} itérations en avance (boucle ligne {loop.line})",
+                    f.name,
+                    _edit(lines, {}, {first: block}),
+                    [first] * len(block),
+                )
+
+
 def divisions(module: s.Module, lines: list[str]) -> Iterator[Rewrite]:
     """An unsigned division by a constant in a loop: nothing to rewrite, the compiler already
     multiplies by the inverse (Granlund-Montgomery: mul, shr) or shifts (a power of two). Said
@@ -3372,6 +3447,7 @@ def evaluate(path: Path, ua: Uarch, *, kinds: set[str] | None = None) -> list[Ad
         *unswitches(module, lines),
         *dead_code(module, lines),
         *divisions(module, lines),
+        *prefetches(module, lines, original, ua),
     ]
     found = [r for r in found if kinds is None or r.kind in kinds]
     tests = _outcomes(path, text) if module.tests else None

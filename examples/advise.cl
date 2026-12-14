@@ -427,6 +427,31 @@ fn copied(n: u64) {
     }
 }
 
+// des lectures au hasard dans une table de 32 Mio, 10 multiplications sur chacune : le ROB ne
+// tient que quelques tours, leurs défauts de cache se recouvrent peu
+@data(n = 16384, m = 4194304, idx = uniform(0, 4194303))
+fn scattered(a: ptr<u64>, idx: ptr<u64>, n: u64, m: u64) -> u64 {
+    var s: u64 = 0
+    var i: u64 = 0
+    while (i < n) {
+        var j: u64 = idx[i]
+        var x: u64 = a[j]
+        x = x * 3 + 1
+        x = x * 3 + 1
+        x = x * 3 + 1
+        x = x * 3 + 1
+        x = x * 3 + 1
+        x = x * 3 + 1
+        x = x * 3 + 1
+        x = x * 3 + 1
+        x = x * 3 + 1
+        x = x * 3 + 1
+        s += x
+        i += 1
+    }
+    return s
+}
+
 test "les trois sommes" {
     var a: [u64; 4]
     a[0] = 1
@@ -495,4 +520,13 @@ test "les trois sommes" {
     copied(5)
     assert(DST[0] == 11)
     assert(DST[4] == 13)
+    var table: [u64; 3]
+    table[0] = 5
+    table[1] = 600
+    table[2] = 3
+    var at: [u64; 3]
+    at[0] = 2
+    at[1] = 1
+    at[2] = 1
+    assert(scattered(table, at, 3, 3) == 206671 + 2 * 35458924)  // x -> 3x + 1, 10 fois : 59049x + 29524
 }
