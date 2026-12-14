@@ -659,7 +659,7 @@ suivante (sans `-f` : chaque fonction du fichier, schedules compris) :
 | couche | ce qui a été fait |
 |---|---|
 | source | la fonction telle qu'écrite |
-| déplié | `comptime`, schedules, réductions, `for`, itérateurs, tranches, `match` sur une énumération |
+| déplié | `defer`, `comptime`, schedules, réductions, `for`, itérateurs, tranches, `match` sur une énumération |
 | réécrit | appels et divisions sortis des conditions, structs par valeur, pointeurs de fonction, `@inline`, `return tail` |
 | bas niveau | les instructions cpu-lang, avec les noms des variables, sous l'instruction source d'où elles viennent |
 | assembleur | les mêmes instructions, ligne pour ligne, registres alloués |
