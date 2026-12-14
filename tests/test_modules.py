@@ -45,6 +45,24 @@ def test_the_same_module_twice_is_merged_once(tmp_path: Path) -> None:
     assert [f.name for f in module.functions].count("somme") == 1
 
 
+VARIANTS = """fn width() -> u64 for x86_64 {
+    return 32
+}
+
+fn width() -> u64 for aarch64 {
+    return 16
+}
+"""
+
+
+def test_both_variants_of_a_module_reached_twice_are_kept(tmp_path: Path) -> None:
+    """std.mem's copy_u8 has an x86_64 and an aarch64 variant; std.file and std.map both import
+    std.mem: the second variant is not the first one met again."""
+    base = _tree(tmp_path, {"w.cl": VARIANTS, "b.cl": "import w\nfn b() {\n}\n"})
+    module = parser.parse("import w\nimport b\nfn f() {\n}\n", base=base, expand=False)
+    assert sorted(f.only for f in module.functions if f.name == "width") == [("aarch64",), ("x86_64",)]
+
+
 @pytest.mark.parametrize(
     ("files", "src", "message"),
     [
