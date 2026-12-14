@@ -71,7 +71,9 @@ GRACEMONT = Uarch(
     ),
     dram_latency=450,
     # data TLBs (Intel, Chips and Cheese): 64-entry DTLB, 2048-entry 4-way STLB; approximations
-    dtlb=TlbSpec(l1_4k=64, l1_2m=32, l1_ways=4, stlb=2048, stlb_ways=4, stlb_latency=8, walk_latency=35),
+    # walk and walkers fitted (bench --method tsc, i7-1260P): the same reads, dependent 199 cycles
+    # each (197 simulated; 58 over 1 024 pages, within the STLB), independent 32.1 (30.6)
+    dtlb=TlbSpec(l1_4k=64, l1_2m=32, l1_ways=4, stlb=2048, stlb_ways=4, stlb_latency=8, walk_latency=160, walkers=4),
     fill_buffers=12,
     store_commit=8,  # store puis mfence : 24 cycles mesurés, 16 sans le store (i7-1260P)
     line_transfer=25,  # lock add on one cell, 2 E-cores of a cluster: 82 cycles, 4: 176 (i7-1260P)

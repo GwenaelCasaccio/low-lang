@@ -70,7 +70,10 @@ GOLDEN_COVE = Uarch(
     locked_reload=17,  # lock xadd then a load of its cell: 39 cycles a turn (36 simulated), cas + retry 33 (34)
     # data TLBs (Intel optimization manual, Chips and Cheese): 96-entry load DTLB for 4 KiB pages,
     # 32 for 2 MiB, 2048-entry STLB. Penalties are approximations, to calibrate (no PMU access).
-    dtlb=TlbSpec(l1_4k=96, l1_2m=32, l1_ways=6, stlb=2048, stlb_ways=16, stlb_latency=7, walk_latency=30),
+    # walk and walkers fitted (bench --method tsc, i7-1260P): 65 536 random reads of 4 MiB of lines
+    # spread over 8 192 pages (beyond the STLB), dependent 79.5 cycles each (80.9 simulated),
+    # independent 9.88 (9.92): the walks overlap two at a time
+    dtlb=TlbSpec(l1_4k=96, l1_2m=32, l1_ways=6, stlb=2048, stlb_ways=16, stlb_latency=7, walk_latency=20, walkers=2),
     # Front-end (Intel optimization manual, Chips and Cheese): uop cache 4K uops, 8 uops/cycle;
     # 6 legacy decoders fed by 32 aligned bytes/cycle; 144-entry uop queue; one taken branch
     # per cycle; taken branches execute on p6 only (p0 handles predicted not-taken ones).

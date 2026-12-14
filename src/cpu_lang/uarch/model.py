@@ -30,6 +30,7 @@ class TlbSpec:
     stlb_ways: int
     stlb_latency: int  # first level miss, STLB hit
     walk_latency: int  # STLB miss: page walk (page table entries in the data caches)
+    walkers: int = 4  # page walks in flight at once: a load missing the STLB waits for a free walker
 
 
 PORT_DIGITS = {**{str(i): i for i in range(10)}, "A": 10, "B": 11}

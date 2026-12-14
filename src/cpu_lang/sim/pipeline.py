@@ -20,6 +20,7 @@ from cpu_lang.sim.lower import LoweredInstr, Uop, UopKind
 from cpu_lang.uarch.model import Uarch
 
 type LoadLatency = Callable[[int, int], int]  # (iteration, body index) -> load-to-use latency
+type Walks = Callable[[int, int], bool]  # (iteration, body index) -> its translation walks the page table
 type SerialCost = Callable[[int, int, int], int]  # (iteration, body index, serial) -> cycles held
 # load -> (iteration, idx, whole, renamed) of its store; renamed: the core passes the value at
 # rename (memory renaming), the load adds no latency
@@ -117,6 +118,7 @@ def simulate(
     forwards: Forwards | None = None,
     serial_cost: SerialCost | None = None,
     ways: dict[int, Way] | None = None,
+    walks: Walks | None = None,
 ) -> SimResult:
     """`paths`: body indices executed in each iteration (default: the whole body).
     `mispredicted`: (iteration, position in its path) of the branches the predictor got wrong.
@@ -124,7 +126,9 @@ def simulate(
     `measure_from`: first iteration of the measurement (default: the second half).
     `forwards`: for a load (iteration, idx), the older store (iteration, idx, whole) whose bytes
     it reads through memory: the load waits for that store's data (forwarding), longer if the
-    store covers it only in part."""
+    store covers it only in part.
+    `walks`: the loads whose translation misses the STLB; each holds one of the core's page
+    walkers for the walk, a load finding them all busy waits."""
     full = tuple(range(len(body)))
     stream = [(it, idx) for it in range(iterations) for idx in (paths[it] if paths else full)]
     mispredicted = mispredicted or set()
@@ -154,6 +158,9 @@ def simulate(
 
     l1_latency = max(ua.load_latency_gpr, ua.load_latency_vec)  # slower than any L1 hit: a miss
     fill_buffers: list[int] = []  # completion cycles of the L1 misses in flight
+    walkers: list[int] = []  # end cycles of the page walks in flight
+    tlb = ua.dtlb
+    walk_cycles = tlb.stlb_latency + tlb.walk_latency if tlb is not None else 0
     cycle = 0
     rob_full = miss_cycles = miss_load = 0
 
@@ -199,6 +206,14 @@ def simulate(
             miss = u.uop.kind is UopKind.LOAD and u.latency > l1_latency and not u.uop.secondary
             if miss and len(fill_buffers) >= ua.fill_buffers:
                 continue  # every fill buffer is busy: the L1 miss waits
+            walk = (
+                tlb is not None and walks is not None and u.uop.kind is UopKind.LOAD and not u.uop.secondary
+                and walks(u.inst.it, u.inst.idx)
+            )  # fmt: skip
+            if walk:
+                walkers = [c for c in walkers if c > cycle]
+                if len(walkers) >= tlb.walkers:  # type: ignore[union-attr]
+                    continue  # every page walker is busy: the translation waits
             port = min(choices, key=lambda p: (usage[p], p))
             if len(u.ports) == 1:
                 queued[port] -= 1
@@ -211,6 +226,8 @@ def simulate(
                 serial_until = cycle + u.serial
             if miss:
                 fill_buffers.append(u.complete)
+            if walk:
+                walkers.append(cycle + walk_cycles)
         scheduler = [u for u in scheduler if u.dispatch is None]
 
         # --- rename -----------------------------------------------------------
