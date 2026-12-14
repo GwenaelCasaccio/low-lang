@@ -7,7 +7,10 @@
 // Neoverse N2. Calibrated before and after the timed calls of the trial.
 //
 // Before each call, the globals and buffers get back their initial contents (outside the timed
-// region): every call runs the same work, from the state the simulator starts from.
+// region): every call runs the same work, from the state the simulator starts from. A buffer the
+// first call left as it was is not copied again: the calls are repeated calls, like the
+// simulator's (a gather reading 4 MiB of a 32 MiB table found its lines in the L3; copied before
+// each call, the table pushed them out: 29 cycles per read on Golden Cove instead of 10).
 //
 //   usage: bench <data file> <reps> <trials> [cpu of each thread...]
 //
@@ -68,6 +71,21 @@ extern void FN(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t,
 static __typeof__(FN) *const cl_fn = FN;
 #undef FN
 #define FN cl_fn
+
+// Gives the buffers their initial contents before a call. The first time, all of them; then
+// only those the first call changed (compared once, after that call): the same work from the
+// same state changes the same buffers.
+static void refresh(uint8_t **bufs, uint8_t *const *images) {
+    static int state = 0;  // 0: no call yet, 1: one call made, 2: the changed buffers known
+    static int changed[NBUF > 0 ? NBUF : 1];
+    if (state == 1) {
+        for (int k = 0; k < NBUF; k++) changed[k] = memcmp(bufs[k], images[k], BUF_BYTES[k]) != 0;
+        state = 2;
+    }
+    for (int k = 0; k < NBUF; k++)
+        if (state == 0 || changed[k]) memcpy(bufs[k], images[k], BUF_BYTES[k]);
+    if (state == 0) state = 1;
+}
 extern void cpulang_bench_globals(uint64_t *table);  // generated assembly: (address, bytes) per global
 extern void cpulang_bench_empty(void);               // `ret`: the cost of timing a call
 
@@ -343,7 +361,7 @@ int main(int argc, char **argv) {
             for (long r = 0; r < reps; r++) {
                 for (int g = 0; g < NGLOBAL; g++)
                     if (RESTORE[g]) memcpy((void *)table[2 * g], saved[g], table[2 * g + 1]);
-                for (int k = 0; k < NBUF; k++) memcpy(bufs[k], images[k], BUF_BYTES[k]);
+                refresh(bufs, images);
                 meet();
                 uint64_t t0 = tsc_start();
                 FN(args[0], args[1], args[2], args[3], args[4], args[5], fargs[0], fargs[1], fargs[2], fargs[3],
@@ -361,7 +379,7 @@ int main(int argc, char **argv) {
         for (long r = 0; r < (THREADS > 1 ? 0 : reps); r++) {
             for (int g = 0; g < NGLOBAL; g++)
                 if (RESTORE[g]) memcpy((void *)table[2 * g], saved[g], table[2 * g + 1]);
-            for (int k = 0; k < NBUF; k++) memcpy(bufs[k], images[k], BUF_BYTES[k]);
+            refresh(bufs, images);
             uint64_t t0 = tsc_start();
             FN(args[0], args[1], args[2], args[3], args[4], args[5], fargs[0], fargs[1], fargs[2], fargs[3], fargs[4], fargs[5], fargs[6], fargs[7]);
             uint64_t t1 = tsc_stop();
@@ -432,7 +450,7 @@ int main(int argc, char **argv) {
             for (long r = 0; r < calls; r++) {
                 for (int g = 0; g < NGLOBAL; g++)
                     if (RESTORE[g]) memcpy((void *)table[2 * g], saved[g], table[2 * g + 1]);
-                for (int k = 0; k < NBUF; k++) memcpy(bufs[k], images[k], BUF_BYTES[k]);
+                refresh(bufs, images);
                 group_on(leader);
                 FN(args[0], args[1], args[2], args[3], args[4], args[5], fargs[0], fargs[1], fargs[2], fargs[3],
                    fargs[4], fargs[5], fargs[6], fargs[7]);

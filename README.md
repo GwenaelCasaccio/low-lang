@@ -3940,7 +3940,11 @@ cpu-lang bench examples/regvm.cl -f run --uarch all   # un P-core et un E-core
   au même décalage dans sa page, `x = 2000` sur un `f32` 2000.0 dans xmm0 / s0 (le harnais
   déclare 6 entiers et 8 doubles : System V et AAPCS64 les comptent à part ; un f32 est passé
   dans les 32 bits bas d'un double). Globales et tampons reprennent leur état initial avant
-  chaque appel (hors chronométrage).
+  chaque appel (hors chronométrage), sauf un tampon que le premier appel n'a pas modifié : il
+  n'est plus recopié, les appels sont des appels répétés comme ceux du simulateur. Un gather
+  qui lit 4 Mio d'une table de 32 Mio trouvait sinon ses lignes chassées du L3 par la copie
+  de la table : 29,2 cycles par lecture sur Golden Cove au lieu de 9,9 (47,0 au lieu de 32,1
+  sur Gracemont).
 - **des cycles cœur, pas du temps** : le TSC compte à fréquence fixe ; chaque essai mesure
   l'horloge du cœur par une chaîne de `add rax, rdx` dépendants (1 cycle chacun, avant et
   après les appels). Pas `add rax, 1` : Golden Cove l'élimine au renommage (environ 5 par
