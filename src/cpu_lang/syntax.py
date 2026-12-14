@@ -788,6 +788,7 @@ class Function:
     align_loops: int | None = None  # @align_loops(32): its loops start on that boundary (16 by default)
     same_as: str | None = None  # @same_as(dot_ref): its cost must be that of dot_ref (equivalence.py)
     sites: tuple[tuple[int, str, str], ...] = ()  # bounds(check): (line, a[i], rule or why kept), slices.py
+    ranges: tuple[tuple[str, int, int], ...] = ()  # (k, lo, hi): k an index<lo..hi>, now a u64 (ranged.py)
 
 
 @dataclass(frozen=True)

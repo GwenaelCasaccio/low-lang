@@ -97,9 +97,8 @@ def rewrite(module: s.Module) -> s.Module:
     functions = [_resolved(f, resolve) for f in module.functions]
     tests = [_resolved(s.Function(f"test {t.name}", (), t.body, t.line), resolve) for t in module.tests]
     sigs = {f.name: f for f in functions}
-    for f in [*functions, *tests]:
-        if not f.extern:
-            _Proof(f, sigs).run()
+    functions = [_Proof(f, sigs).run() if not f.extern else f for f in functions]
+    tests = [_Proof(f, sigs).run() for f in tests]
     return dataclasses.replace(
         module,
         functions=[_erased(f) for f in functions],
@@ -130,8 +129,13 @@ def _resolved(f: s.Function, resolve: _Resolve) -> s.Function:
 
 
 def _erased(f: s.Function) -> s.Function:
+    """index<lo..hi> becomes u64; what it was is kept in f.ranges (slices.py: R4)."""
+    facts = {p.name: b for p in f.params if (b := bound(p.kind))}
+    facts |= {n.name: b for n in _nodes(f.body) if isinstance(n, s.VarDecl) and (b := bound(n.kind))}
     params = tuple(dataclasses.replace(p, kind=U64) if bound(p.kind) else p for p in f.params)
-    return dataclasses.replace(f, params=params, body=_map_decls(f.body, lambda d: U64 if bound(d.kind) else d.kind))
+    body = _map_decls(f.body, lambda d: U64 if bound(d.kind) else d.kind)
+    ranges = tuple((v, lo, hi) for v, (lo, hi) in sorted(facts.items()))
+    return dataclasses.replace(f, params=params, body=body, ranges=ranges)
 
 
 def _map_decls(body: object, kind: typing.Callable[[s.VarDecl], str]) -> typing.Any:
@@ -173,7 +177,9 @@ class _Proof:
                 self.kinds.setdefault(n.name, n.kind)
         self.ranged = {v: b for v, k in self.kinds.items() if (b := bound(k)) is not None}
 
-    def run(self) -> None:
+    def run(self) -> s.Function:
+        """f, its index<..> proven; under overflow(check) the statements whose checks the ranges
+        make useless in overflow(wrap), each said in f.sites."""
         for n in _nodes(self.f.body):  # a function's address: its calls through it are not seen
             g = self.sigs.get(n.ident) if isinstance(n, s.Name) and n.ident not in self.kinds else None
             if g is not None and any(bound(p.kind) for p in g.params):
@@ -181,7 +187,7 @@ class _Proof:
                 raise RangeError(msg, self.f.line)
         calls = [n for n in _nodes(self.f.body) if isinstance(n, s.FnCall) and self._ranged_params(n)]
         if not self.ranged and not calls:
-            return
+            return self.f
         pinned = {n.target.ident for n in _nodes(self.f.body) if isinstance(n, s.Ref) and isinstance(n.target, s.Name)}
         for v in sorted(self.ranged.keys() & pinned):
             raise RangeError(
@@ -192,9 +198,46 @@ class _Proof:
             raise RangeError(
                 f"{self.f.name} : instructions brutes, les plages de index<..> ne se prouvent pas", self.f.line
             )
+        unchecked: dict[int, str] = {}
         for st in _statements(self.f.body):
             self.writes(st, ranges)
             self.arguments(st, ranges)
+            if (why := self.unchecked(st, ranges)) is not None:
+                unchecked[id(st)] = why
+        if not unchecked:
+            return self.f
+        sites = [
+            (getattr(st, "line", 0), str(st), unchecked[id(st)])
+            for st in _statements(self.f.body)
+            if id(st) in unchecked
+        ]
+        return dataclasses.replace(self.f, body=_wrapped(self.f.body, unchecked), sites=(*self.f.sites, *sites))
+
+    def unchecked(self, st: s.Stmt, ranges: intervals.Ranges) -> str | None:
+        """Under overflow(check), `x = e` / `var x = e` whose + - * cannot leave their type, by
+        the range of an index<..> they read: the reason its checks go (None: they stay)."""
+        match st:
+            case s.VarDecl(_, kind, _, _, init) if init is not None:
+                value: s.Expr = init
+            case s.Assign(s.Name(v), op, e) if not op or op in ("+", "-", "*"):
+                value = e if not op else s.BinOp(op, s.Name(v), e)
+                kind = self.kinds.get(v, "")
+            case _:
+                return None
+        if ranges.modes.get(id(st)) != "check" or id(st) not in ranges.ranges:
+            return None
+        read = sorted({n.ident for n in _nodes(value) if isinstance(n, s.Name) and n.ident in self.ranged})
+        ops = [n for n in _nodes(value) if isinstance(n, s.BinOp) and n.op in ("+", "-", "*")]
+        if not read or not ops or intervals.type_range(kind) is None:
+            return None
+        widest = 0
+        for n in ops:
+            held, r = ranges.kind_of(n), ranges.value_at(n, st, mode="check")
+            if held is None or r is None or not intervals.fits(r, held):
+                return None
+            widest = max(widest, abs(r[0]), abs(r[1]))
+        names = ", ".join(f"{v}: index<{self.ranged[v][0]}..{self.ranged[v][1]}>" for v in read)
+        return f"débordement : aucune vérification ({names} ; au plus {widest})"
 
     def _ranged_params(self, call: s.FnCall) -> list[tuple[int, s.Param]]:
         g = self.sigs.get(call.fn) if call.via is None else None
@@ -271,6 +314,30 @@ class _Proof:
                         + _hint(arg, *b),
                         line,
                     )
+
+
+def _wrapped(body: typing.Any, ids: dict[int, str]) -> typing.Any:
+    """body with each statement of ids inside overflow(wrap) { }."""
+    if isinstance(body, tuple) and body and all(_is_stmt(x) for x in body):
+        out: list[typing.Any] = []
+        for x in body:
+            new = _wrapped(x, ids)
+            if id(x) in ids:
+                line = getattr(x, "line", 0)
+                out += [s.OverflowMode("wrap", line), new, s.OverflowMode("end", line)]
+            else:
+                out.append(new)
+        return tuple(out)
+    if _is_stmt(body):
+        changed = {}
+        for fld in dataclasses.fields(typing.cast(typing.Any, body)):
+            old = getattr(body, fld.name)
+            if isinstance(old, tuple) or _is_stmt(old):
+                new = _wrapped(old, ids)
+                if new is not old:
+                    changed[fld.name] = new
+        return dataclasses.replace(body, **changed) if changed else body
+    return body
 
 
 def _hint(e: s.Expr, lo: int, hi: int) -> str:
