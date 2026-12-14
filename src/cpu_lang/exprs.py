@@ -92,6 +92,8 @@ def register_structs(structs: list[s.Struct]) -> list[tuple[int, str]]:
     SHOWN.update({st.name: st.instance for st in structs if st.instance})
     NICHES.clear()
     NICHES.update({st.name: st.niche for st in structs if st.niche is not None})
+    FRAMES.clear()
+    FRAMES.update({st.name: (st.frame[0], dict(st.frame[1])) for st in structs if st.frame is not None})
     names = {st.name for st in structs}
     for st in structs:  # known first: ptr<Node> in Node itself, or in a struct declared before
         ELEM_SIZE.setdefault(st.name, 8)
@@ -165,6 +167,7 @@ SUBSTRUCTS: dict[str, dict[str, tuple[str, int]]] = {}  # struct -> field holdin
 STRUCT_ALIGN: dict[str, int] = {}
 UNIONS: set[str] = set()  # tagged unions among STRUCTS: their variants share one offset
 SHOWN: dict[str, str] = {}  # Option__u64 -> Option<u64>: an instance of a generic union (generics.py)
+FRAMES: dict[str, tuple[str, dict[str, str]]] = {}  # range.frame: (title, field -> why), generators.py
 NICHES: dict[str, tuple[str, int]] = {}  # Option<ptr<T>>: no tag, ("None", 0) (enums.py, regunions.py)
 LAYOUT_METRICS = ("size", "padding", "align")
 

@@ -23,6 +23,7 @@ calls them. Their frames and `next(&g)` (a state machine) come later (steps 3 an
 from __future__ import annotations
 
 import dataclasses
+import re
 from collections.abc import Callable
 from dataclasses import dataclass, field
 
@@ -165,14 +166,30 @@ class _Fuser:
                     out.append(_map_bodies(st, at_yields, _everywhere))
             return tuple(out)
 
-        params = [s.VarDecl(names[p.name], p.kind, line, init=a) for p, a in zip(g.params, loop.call.args, strict=True)]
-        copied = self.body(at_yields(_renamed(g.body, names)), (*stack, name))
+        set_in_gen = {n.target.ident for n in _walk(g.body) if isinstance(n, s.Assign) and isinstance(n.target, s.Name)}
+        bases = {n.base for n in _walk(g.body) if isinstance(n, (s.Index, s.Range))}
+        constants = {  # a parameter never set, given a constant: the constant itself (cmp v, 500)
+            names[p.name]: a
+            for p, a in zip(g.params, loop.call.args, strict=True)
+            if isinstance(a, s.Imm) and p.name not in set_in_gen and p.name not in bases
+        }
+        params = [
+            s.VarDecl(names[p.name], p.kind, line, init=a)
+            for p, a in zip(g.params, loop.call.args, strict=True)
+            if names[p.name] not in constants
+        ]
+        body = _renamed(g.body, names)
+        if constants:
+            body = _rebuilt(body, lambda n: constants.get(n.ident) if isinstance(n, s.Name) else None)  # type: ignore[assignment]
+        copied = self.body(at_yields(body), (*stack, name))
         if copied and copied[-1] == jump(end, copied[-1].line):
             copied = copied[:-1]  # the last return: the end follows
             state["end"] = any(isinstance(n, s.Instr) and n == jump(end, n.line) for n in _walk(copied))
         note = f"for ({loop.var} in {loop.call}) : fusionné, aucune frame"
         if len(yields) > 1:
             note += f" ; corps copié {len(yields)} fois (un par yield de {name})"
+        if len(yields) > MAX_COPIES:
+            note += f" ; au-delà de {MAX_COPIES}, next(&g) garde un seul corps (une frame, un appel)"
         self.notes.append((line, note))
         tail = [s.Label(end, line)] if state["end"] else []
         declared = [s.VarDecl(var, g.ret or "u64", line)] if state["var"] else []
@@ -184,6 +201,7 @@ def fuse(module: s.Module) -> s.Module:
     gens = {f.name: f for f in module.functions if f.generator}
     bodies = [(f.name, f.body, f.generator) for f in module.functions] + [(t.name, t.body, False) for t in module.tests]
     if not gens:
+        _frames(module, gens)  # ptr<total.frame>, total not a generator
         for _, body, _ in bodies:
             for n in _walk(body):
                 if isinstance(n, s.Yield):
@@ -218,13 +236,46 @@ def fuse(module: s.Module) -> s.Module:
             body = fuser.body(f.body, ())
             functions.append(dataclasses.replace(f, body=body, fused=tuple(n for _, n in fuser.notes)))
     tests = [dataclasses.replace(t, body=fuser.body(t.body, ())) for t in module.tests]
-    return dataclasses.replace(module, functions=functions, tests=tests)
+    module = dataclasses.replace(module, functions=functions, tests=tests)
+    framed = _frames(module, gens)
+    if not framed:
+        return module
+    machines: dict[str, _Machine] = {}
+    for x in sorted(framed):
+        g = gens[x]
+        option = "Option__" + re.sub(r"\W+", "_", g.ret or "").strip("_")
+        if option not in structs:
+            raise GeneratorError(
+                f"gen fn {x} : next(&g) rend un Option<{g.ret}> ; import std.option, et écris-le "
+                f"(var r: Option<{g.ret}> = next(&g))",
+                g.line,
+            )
+        machines[x] = _machine(g, fuser.body(g.body, (x,)), option)
+    callers = _Callers(machines, gens, any(f.name == "next" for f in module.functions))
+    functions = [
+        dataclasses.replace(f, body=callers.body(f.body, {p.name: p.kind for p in f.params})) for f in module.functions
+    ]
+    tests = [dataclasses.replace(t, body=callers.body(t.body, {})) for t in module.tests]
+    return dataclasses.replace(
+        module,
+        functions=[*functions, *(m.function for m in machines.values())],
+        tests=tests,
+        structs=[*module.structs, *(m.struct for m in machines.values())],
+    )
 
 
 def _no_plain_call(body: tuple[s.Stmt, ...], gens: dict[str, s.Function]) -> None:
     """A generator is run by a for loop: called anywhere else, it is an error."""
 
     def visit(node: object, line: int) -> None:
+        made = (  # var g: range.frame = range(0, n), g = range(0, n): a frame made (checked by _Callers)
+            node.init if isinstance(node, s.VarDecl) and node.kind.endswith(".frame")
+            else node.value if isinstance(node, s.Assign) and isinstance(node.target, s.Name) and node.op == ""
+            else None
+        )  # fmt: skip
+        if isinstance(made, s.FnCall) and made.fn in gens:
+            visit(made.args, line)
+            return
         if isinstance(node, s.GenFor):
             for a in node.call.args:
                 visit(a, node.line)
@@ -243,3 +294,350 @@ def _no_plain_call(body: tuple[s.Stmt, ...], gens: dict[str, s.Function]) -> Non
                 visit(getattr(node, fl.name), line)
 
     visit(body, 0)
+
+
+# --- frames and next(&g): a state machine (steps 3 and 4) ------------------------------------------
+
+FRAME = "gen.frame"  # the parameter of X__next: the frame it resumes
+STATE = "state"  # the frame's field holding where to resume: 0 start, k after yield k, past the table: done
+
+
+@dataclass
+class _Node:
+    uses: set[str]
+    defs: set[str]
+    succ: list[int]
+
+
+class _Liveness:
+    """Backward liveness over the generator's body, statement by statement: which variables a
+    yield must keep in the frame (live after it), and which the start needs (live at entry)."""
+
+    def __init__(self, body: tuple[s.Stmt, ...], variables: set[str], name: str) -> None:
+        self.vars, self.name = variables, name
+        self.nodes: list[_Node] = []
+        self.labels: dict[str, int] = {}
+        self.yields: dict[int, int] = {}  # id(Yield) -> node
+        self.exit = self.node(set(), set(), [])
+        self.entry = self.block(body, self.exit, self.exit, self.exit)
+        for label, k in self.labels.items():
+            if not self.nodes[k].succ:
+                raise GeneratorError(f"{name} : l'étiquette {label} n'est pas dans le corps", 0)
+        self.live_in = [set[str]() for _ in self.nodes]
+        changed = True
+        while changed:
+            changed = False
+            for k in reversed(range(len(self.nodes))):
+                n = self.nodes[k]
+                out = set().union(*(self.live_in[j] for j in n.succ)) if n.succ else set()
+                new = n.uses | (out - n.defs)
+                if new != self.live_in[k]:
+                    self.live_in[k], changed = new, True
+
+    def live_out(self, k: int) -> set[str]:
+        return set().union(*(self.live_in[j] for j in self.nodes[k].succ)) & self.vars
+
+    def node(self, uses: set[str], defs: set[str], succ: list[int]) -> int:
+        self.nodes.append(_Node(uses & self.vars, defs & self.vars, succ))
+        return len(self.nodes) - 1
+
+    def label(self, name: str) -> int:
+        if name not in self.labels:
+            self.labels[name] = self.node(set(), set(), [])
+        return self.labels[name]
+
+    def block(self, body: tuple[s.Stmt, ...], nxt: int, brk: int, cont: int) -> int:
+        entry = nxt
+        for st in reversed(body):
+            entry = self.stmt(st, entry, brk, cont)
+        return entry
+
+    def stmt(self, st: s.Stmt, nxt: int, brk: int, cont: int) -> int:
+        match st:
+            case s.VarDecl():
+                return self.node(_reads(st.init), {st.name}, [nxt])
+            case s.Assign(target=s.Name(v)) if st.op == "":
+                return self.node(_reads(st.value), {v}, [nxt])
+            case s.Assign():
+                return self.node(_reads(st.target) | _reads(st.value), set(), [nxt])
+            case s.Yield():
+                k = self.node(_reads(st.value), set(), [nxt])
+                self.yields[id(st)] = k
+                return k
+            case s.Return():
+                return self.node(_reads(st.value), set(), [self.exit])
+            case s.Break():
+                return self.node(set(), set(), [brk])
+            case s.Continue():
+                return self.node(set(), set(), [cont])
+            case s.Label(name=n):
+                k = self.label(n)
+                self.nodes[k].succ = [nxt]
+                return k
+            case s.Instr(mnemonic="jmp", operands=(s.Name(target),)):
+                return self.node(set(), set(), [self.label(target)])
+            case s.If():
+                then = self.block(st.then, nxt, brk, cont)
+                orelse = self.block(st.orelse, nxt, brk, cont)
+                return self.node(_reads(st.cond), set(), [then, orelse])
+            case s.While():
+                head = self.node(_reads(st.cond), set(), [])
+                self.nodes[head].succ = [self.block(st.body, head, nxt, head), nxt]
+                return head
+            case s.For():
+                head = self.node(_reads(st.cond), set(), [])
+                step = self.stmt(st.step, head, nxt, head)
+                self.nodes[head].succ = [self.block(st.body, step, nxt, step), nxt]
+                return self.stmt(st.init, head, brk, cont)
+            case s.Match():
+                arms = [self.block(a.body, nxt, brk, cont) for a in st.arms]
+                return self.node(_reads(st.value), set(), [*arms, nxt])
+            case s.ComptimeFor():
+                head = self.node(set(), set(), [])
+                self.nodes[head].succ = [self.block(st.body, head, nxt, head), nxt]
+                return head
+            case s.CallStmt() | s.Instr() | s.OverflowMode() | s.BoundsMode() | s.ComptimeLet():
+                return self.node(_reads(st), set(), [nxt])
+        raise GeneratorError(f"{self.name} : {type(st).__name__.lower()} pas encore dans un générateur repris par next",
+                             getattr(st, "line", 0))  # fmt: skip
+
+
+def _reads(node: object) -> set[str]:
+    out: set[str] = set()
+    for n in _walk(node):
+        if isinstance(n, s.Name):
+            out.add(n.ident)
+        elif isinstance(n, (s.Index, s.Range)):
+            out.add(n.base)
+    return out
+
+
+def _size(kind: str) -> int:
+    from cpu_lang.exprs import ELEM_SIZE  # noqa: PLC0415
+
+    return ELEM_SIZE.get(kind, 8)
+
+
+@dataclass
+class _Machine:
+    """X__next and the frame X.frame of one generator."""
+
+    gen: s.Function
+    fields: tuple[tuple[str, str], ...]  # (variable, type), state last
+    entry: tuple[str, ...]  # what the start reads: the parameters set when the frame is made
+    function: s.Function
+    struct: s.Struct
+
+
+def _machine(g: s.Function, body: tuple[s.Stmt, ...], option: str) -> _Machine:
+    kinds = {p.name: p.kind for p in g.params}
+    for n in _walk(body):
+        if isinstance(n, s.VarDecl):
+            if kinds.get(n.name, n.kind) != n.kind:
+                raise GeneratorError(f"{g.name} : {n.name} déclarée deux fois, de deux types", n.line)
+            kinds[n.name] = n.kind
+    if STATE in kinds:
+        raise GeneratorError(f"{g.name} : '{STATE}' nomme le champ d'état de la frame ; renomme la variable", g.line)
+    live = _Liveness(body, set(kinds), g.name)
+    yields = [n for n in _walk(body) if isinstance(n, s.Yield)]
+    if len(yields) > 250:
+        raise GeneratorError(f"{g.name} : plus de 250 yield, l'état tient dans un u8", g.line)
+    saved = {id(y): live.live_out(live.yields[id(y)]) for y in yields}
+    entry = live.live_in[live.entry] & set(kinds)
+    kept = entry.union(*saved.values())
+    addressed = {n.target.ident for n in _walk(body) if isinstance(n, s.Ref) and isinstance(n.target, s.Name)}
+    for v in sorted(kept & addressed):
+        raise GeneratorError(f"{g.name} : &{v}, mais {v} traverse un yield : son adresse ne survit pas à la reprise",
+                             g.line)  # fmt: skip
+    for v in sorted(kept):
+        if kinds[v].startswith(("[", "slice<")):
+            raise GeneratorError(f"{g.name} : {v}: {kinds[v]} traverse un yield ; la frame ne garde que des scalaires",
+                                 g.line)  # fmt: skip
+    order = sorted(kept, key=lambda v: (-_size(kinds[v]), [p.name for p in g.params].count(v) == 0, v))
+    fields = (*((v, kinds[v]) for v in order), (STATE, "u8"))
+    written = {n.target.ident for n in _walk(body) if isinstance(n, s.Assign) and isinstance(n.target, s.Name)}
+    written |= {n.name for n in _walk(body) if isinstance(n, s.VarDecl)}
+
+    def at(field: str) -> s.Index:
+        return s.Index(FRAME, s.Imm(0), field)
+
+    def loads(names: set[str], line: int) -> list[s.Stmt]:
+        return [s.Assign(s.Name(v), "", at(v), line) for v in order if v in names]
+
+    def done(line: int) -> list[s.Stmt]:
+        return [s.Assign(at(STATE), "", s.Imm(len(yields) + 1), line), s.Return(s.Name("Option.None"), line)]
+
+    count = {"k": 0}
+
+    def lower(stmts: tuple[s.Stmt, ...]) -> tuple[s.Stmt, ...]:
+        out: list[s.Stmt] = []
+        for st in stmts:
+            if isinstance(st, s.VarDecl):
+                if st.init is not None:
+                    out.append(s.Assign(s.Name(st.name), "", st.init, st.line))
+            elif isinstance(st, s.Yield):
+                count["k"] += 1
+                k, keep = count["k"], saved[id(st)]
+                out += [s.Assign(at(v), "", s.Name(v), st.line) for v in order if v in keep and v in written]
+                out += [
+                    s.Assign(at(STATE), "", s.Imm(k), st.line),
+                    s.Return(s.FnCall("Option.Some", (st.value,)), st.line),
+                    s.Label(f"{g.name}.reprise{k}", st.line),
+                    *loads(keep, st.line),
+                ]
+            elif isinstance(st, s.Return):
+                out += done(st.line)
+            else:
+                out.append(_map_bodies(st, lower, _everywhere))
+        return tuple(out)
+
+    lowered = lower(body)
+    frame = f"{g.name}.frame"
+    end = g.body[-1].line if g.body else g.line
+    labels = (f"{g.name}.debut", *(f"{g.name}.reprise{k}" for k in range(1, len(yields) + 1)))
+    decls = [s.VarDecl(v, k, g.line) for v, k in kinds.items()]
+    head = [
+        *decls,
+        s.Goto(at(STATE), labels, g.line),
+        s.Return(s.Name("Option.None"), g.line),  # past the table: done
+        s.Label(labels[0], g.line),
+        *loads(entry, g.line),
+    ]
+    states = " · ".join(["0 début", *(f"{k} après le yield l.{y.line}" for k, y in enumerate(yields, 1)),
+                         f"{len(yields) + 1} fini"])  # fmt: skip
+    notes = (f"générateur {g.name} : machine à états, {len(yields)} point(s) de reprise ; {frame}.{STATE} : {states}",)
+    function = dataclasses.replace(
+        g,
+        name=f"{g.name}__next",
+        params=(s.Param(FRAME, f"ptr<{frame}>", g.line, mut=True),),
+        body=(*head, *lowered, *done(end)),
+        ret=option,
+        generator=False,
+        fused=notes,
+        inline=False,
+    )
+    lines = {id(y): y.line for y in yields}
+    why = {}
+    for v in order:
+        at_lines = sorted(lines[i] for i, keep in saved.items() if v in keep)
+        parts = (["paramètre, lu au début"] if v in entry else []) + (
+            [f"vivante au yield l.{', l.'.join(map(str, at_lines))}"] if at_lines else []
+        )
+        why[v] = " ; ".join(parts)
+    why[STATE] = states
+    dropped = sorted(set(kinds) - kept)
+    title = f"frame du générateur {g.name} (ligne {g.line})" + (
+        f" ; hors de la frame : {', '.join(dropped)}" if dropped else ""
+    )
+    struct = s.Struct(frame, fields, g.line, frame=(title, tuple(why.items())))
+    return _Machine(g, fields, tuple(v for v in order if v in entry), function, struct)
+
+
+def _rebuilt(node: object, f: Callable[[object], object | None]) -> object:
+    """node with f applied bottom-up wherever it returns something (None: keep)."""
+    if isinstance(node, tuple):
+        return tuple(_rebuilt(x, f) for x in node)
+    if dataclasses.is_dataclass(node) and not isinstance(node, type):
+        changes = {}
+        for fl in dataclasses.fields(node):
+            v = getattr(node, fl.name)
+            new = _rebuilt(v, f)
+            if new is not v:
+                changes[fl.name] = new
+        if changes:
+            node = dataclasses.replace(node, **changes)
+    out = f(node)
+    return node if out is None else out
+
+
+def _frame_of(kind: str) -> str | None:
+    """`range.frame`, `ptr<range.frame>`, `[range.frame; 4]`: range."""
+    m = re.fullmatch(r"(?:ptr<|\[)?(\w+)\.frame(?:>|; *\w+\])?", kind)
+    return m.group(1) if m else None
+
+
+@dataclass
+class _Callers:
+    machines: dict[str, _Machine]
+    gens: dict[str, s.Function]
+    has_next: bool  # the program defines its own `next`: left alone
+
+    def body(self, body: tuple[s.Stmt, ...], kinds: dict[str, str]) -> tuple[s.Stmt, ...]:
+        for n in _walk(body):
+            if isinstance(n, s.VarDecl):
+                kinds[n.name] = n.kind
+        out: list[s.Stmt] = []
+        for st in body:
+            out += self.stmt(st, kinds)
+        return tuple(out)
+
+    def create(self, v: str, x: str, call: s.FnCall, line: int) -> list[s.Stmt]:
+        """`range(0, n)` into the frame v: its state 0, the parameters the start reads."""
+        m = self.machines[x]
+        if len(call.args) != len(m.gen.params):
+            raise GeneratorError(f"{call} : {x} attend {len(m.gen.params)} arguments", line)
+        args = {p.name: a for p, a in zip(m.gen.params, call.args, strict=True)}
+        return [
+            s.Assign(s.Name(f"{v}.{STATE}"), "", s.Imm(0), line),
+            *(s.Assign(s.Name(f"{v}.{p}"), "", args[p], line) for p in m.entry),
+        ]
+
+    def stmt(self, st: s.Stmt, kinds: dict[str, str]) -> list[s.Stmt]:
+        line = getattr(st, "line", 0)
+        if isinstance(st, s.VarDecl) and (x := _frame_of(st.kind)) is not None and st.kind == f"{x}.frame":
+            if st.init is None:
+                return [st]
+            if not (isinstance(st.init, s.FnCall) and st.init.fn == x):
+                raise GeneratorError(
+                    f"var {st.name}: {st.kind} = {st.init} : une frame de générateur ne se copie pas ; "
+                    f"crée-la, {st.name} = {x}(...), et passe &{st.name}",
+                    line,
+                )
+            return [dataclasses.replace(st, init=None), *self.create(st.name, x, self.calls(st.init, kinds), line)]
+        if isinstance(st, s.Assign) and isinstance(st.target, s.Name) and st.target.ident in kinds:
+            kind = kinds[st.target.ident]
+            if (x := _frame_of(kind)) is not None and kind == f"{x}.frame":
+                if st.op == "" and isinstance(st.value, s.FnCall) and st.value.fn == x:
+                    return self.create(st.target.ident, x, self.calls(st.value, kinds), line)
+                raise GeneratorError(f"{st} : {st.target.ident} est une frame de générateur, elle ne se copie pas ; "
+                                     f"passe &{st.target.ident}", line)  # fmt: skip
+        st = _map_bodies(st, lambda b: self.body(b, kinds), _everywhere)
+        return [self.calls(st, kinds, line)]
+
+    def calls[T](self, node: T, kinds: dict[str, str], line: int = 0) -> T:
+        def visit(n: object) -> object | None:
+            if not (isinstance(n, s.FnCall) and n.fn == "next" and not self.has_next):
+                return None
+            if len(n.args) != 1:
+                raise GeneratorError(f"{n} : next prend l'adresse d'une frame, next(&g)", line)
+            x = self.target(n.args[0], kinds)
+            if x is None:
+                raise GeneratorError(f"{n} : next prend l'adresse d'une frame de générateur, next(&g)", line)
+            return dataclasses.replace(n, fn=f"{x}__next")
+
+        return _rebuilt(node, visit)  # type: ignore[return-value]
+
+    def target(self, arg: s.Expr, kinds: dict[str, str]) -> str | None:
+        match arg:
+            case s.Ref(s.Name(v)) if v in kinds and kinds[v].endswith(".frame"):
+                return _frame_of(kinds[v])
+            case s.Name(v) if v in kinds and kinds[v].startswith("ptr<"):
+                return _frame_of(kinds[v])
+            case s.Ref(s.Index(base)) if base in kinds:
+                return _frame_of(kinds[base])
+        return None
+
+
+def _frames(module: s.Module, gens: dict[str, s.Function]) -> set[str]:
+    """The generators a frame kind names (`range.frame`, `ptr<range.frame>`), anywhere."""
+    kinds = [p.kind for f in module.functions for p in f.params]
+    bodies = [f.body for f in module.functions] + [t.body for t in module.tests]
+    kinds += [n.kind for b in bodies for n in _walk(b) if isinstance(n, s.VarDecl)]
+    kinds += [k for st in module.structs for _, k in st.fields] + [g.kind for g in module.globals]
+    found = set()
+    for k in kinds:
+        for x in re.findall(r"(\w+)\.frame\b", k):
+            if x not in gens:
+                raise GeneratorError(f"{k} : {x} n'est pas un générateur (gen fn)", 0)
+            found.add(x)
+    return found
