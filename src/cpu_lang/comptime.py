@@ -68,9 +68,14 @@ def parameters(f: s.Function) -> dict[str, int]:
 def expand(module: s.Module) -> s.Module:
     """Expand every function, then add one function per schedule. Integer `const` are
     constants in every function; a function that uses a global array gets a pointer to it.
-    Slices first: their (pointer, length) parts are what the loops below see (slices.py)."""
-    from cpu_lang import slices  # noqa: PLC0415
+    Defers first, copied before the exits (defer.py); slices next: their (pointer, length) parts
+    are what the loops below see (slices.py)."""
+    from cpu_lang import defer, slices  # noqa: PLC0415
 
+    try:
+        module = defer.rewrite(module)  # first: no pass below sees a defer
+    except defer.DeferError as e:
+        raise ComptimeError(str(e), e.line) from None
     try:
         module = slices.rewrite(module)
     except slices.SliceError as e:

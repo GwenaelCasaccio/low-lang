@@ -128,6 +128,8 @@ block: "{" _NL stmt* "}"
      | "assert" "(" value ")" _NL -> assert_stmt   // assert(sum(a, n) == 10), assert(ok)
      | "break" _NL -> break_stmt
      | "continue" _NL -> continue_stmt
+     | "defer" block _NL -> defer_stmt     // defer { ... }: run at each exit of the block (defer.py)
+     | "defer" call_stmt -> defer_call     // defer free(p)
 
 // while (c) { ... }: tested first; for (init; c; step) { ... }
 while_stmt: expect* "while" "(" bcond ")" block _NL

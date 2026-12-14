@@ -460,12 +460,18 @@ class Break:
 
     line: int
 
+    def __str__(self) -> str:
+        return "break"
+
 
 @dataclass(frozen=True)
 class Continue:
     """Next iteration of the innermost loop (a jump to its test, or to its step)."""
 
     line: int
+
+    def __str__(self) -> str:
+        return "continue"
 
 
 @dataclass(frozen=True)
@@ -701,6 +707,18 @@ class Return:
 
 
 @dataclass(frozen=True)
+class Defer:
+    """`defer { ... }`, `defer f(x)`: the body runs at each exit of the enclosing block, the last
+    deferred first. Copied before each exit by defer.py, before anything else sees it."""
+
+    body: tuple[Stmt, ...]
+    line: int
+
+    def __str__(self) -> str:
+        return "defer"
+
+
+@dataclass(frozen=True)
 class Assert:
     """`assert(s == 10)`, `assert(sum_u64(t, 4) == 10)` in a `test` block: the test fails (at
     this line) if the comparison is false (`assert(ok)`: if ok is 0)."""
@@ -733,6 +751,7 @@ type Stmt = (
     | Vectorized
     | OverflowMode
     | BoundsMode
+    | Defer
 )
 
 
