@@ -52,7 +52,7 @@ def test_schedule_errors(line: str, message: str) -> None:
 
 
 def test_explore_compares_unrollings(examples: Path) -> None:
-    module = parser.parse((examples / "expr.cl").read_text(), expand=False)
+    module = parser.parse((examples / "expr.cl").read_text(), expand=False, base=examples)
     points = explore(module, "dot", {"U": [1, 4, 8, 16]}, GOLDEN_COVE, per="8*U")
     by_u = {p.values["U"]: p for p in points}
     assert by_u[1].cycles_per_element == pytest.approx(0.5, abs=0.01)  # FMA latency: 4 c for 8 floats

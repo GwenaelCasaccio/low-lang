@@ -54,7 +54,7 @@ def test_errors(src: str, message: str) -> None:
 
 
 def test_unrolled_dot_matches_hand_written(examples: Path) -> None:
-    program = compile_ok((examples / "expr.cl").read_text())
+    program = compile_ok((examples / "expr.cl").read_text(), base=examples)
     for name, cycles in (("dot", 4.0), ("dot8", 5.33)):
         f = program.function(name)
         assert f is not None
