@@ -189,3 +189,105 @@ def test_explore_refuses_a_number_for_a_choice() -> None:
     module = parser.parse(RUN.split("schedule", maxsplit=1)[0], expand=False)
     with pytest.raises(explore.ExploreError, match="'D' est un choix de run"):
         explore.explore(module, "run", explore.parse_grid(["D=1,2"]), GOLDEN_COVE)
+
+
+LAYOUT = """\
+struct Sample { value: u64, weight: u64, tag: u64 }
+
+fn weighted(p: ptr<Sample> layout(L), n: u64) -> u64 {
+    comptime L = aos
+    var s: u64 = 0
+    var i: u64 = 0
+    while (i < n) {
+        s += p[i].value * p[i].weight
+        p[i].tag = i
+        i += 1
+    }
+    return s
+}
+
+schedule weighted_soa = weighted(L = soa)
+"""
+
+
+def test_soa_one_pointer_per_field() -> None:
+    program = compile_ok(LAYOUT)
+    f = program.function("weighted_soa")
+    assert f is not None
+    assert list(f.params) == ["p_value", "p_weight", "p_tag", "n"]  # declaration order, then the others
+    asm = codegen.generate(program)
+    soa = asm[asm.index("weighted_soa:") :]
+    assert "[p_value + " in soa and "[p_weight + " in soa and "[p_tag + " in soa
+    aos = asm[asm.index("weighted:") : asm.index("weighted_soa:")]
+    assert "p_value" not in aos  # aos: as written
+
+
+@needs_cc
+def test_aos_and_soa_give_the_same_result(tmp_path: Path) -> None:
+    path = tmp_path / "layout.cl"
+    path.write_text(
+        LAYOUT
+        + """
+test "aos et soa" {
+    var p: [Sample; 3]
+    var v: [u64; 3]
+    var w: [u64; 3]
+    var t: [u64; 3]
+    p[0].value = 3
+    p[0].weight = 7
+    p[1].value = 11
+    p[1].weight = 2
+    p[2].value = 5
+    p[2].weight = 100
+    v[0] = 3
+    w[0] = 7
+    v[1] = 11
+    w[1] = 2
+    v[2] = 5
+    w[2] = 100
+    assert(weighted(p, 3) == 543)
+    assert(weighted_soa(v, w, t, 3) == 543)
+    assert(p[2].tag == 2)
+    assert(t[2] == 2)
+}
+"""
+    )
+    outcomes, diags, _ = testing.run(path)
+    assert not [d for d in diags if d.level is Level.ERROR], diags
+    assert [o.ok for o in outcomes] == [True], outcomes
+
+
+def test_soa_on_aarch64_too() -> None:
+    program, diags = sema.analyze(parser.parse(LAYOUT), target=AARCH64)
+    assert not [d for d in diags if d.level is Level.ERROR], diags
+    f = program.function("weighted_soa")
+    assert f is not None and list(f.params) == ["p_value", "p_weight", "p_tag", "n"]
+
+
+@pytest.mark.parametrize(
+    ("change", "message"),
+    [
+        (("layout(L)", "layout(heap)"), "p layout(heap) : 'heap' n'est ni un choix comptime de weighted"),
+        (("comptime L = aos", "comptime L = heap"), "'L' vaut heap, pas une disposition connue"),
+        (("p: ptr<Sample> layout(L)", "p: ptr<u64> layout(L)"), "p layout(soa) : un ptr<struct> attendu"),
+        (("        i += 1\n", "        p[0] = p[i]\n        i += 1\n"), "p n'est lu que champ par champ"),
+        (("fn weighted(", "@data(n = 8, p.offset = 8)\nfn weighted("), "@data(p.offset = ...)"),
+    ],
+)
+def test_wrong_layouts_are_refused(change: tuple[str, str], message: str) -> None:
+    with pytest.raises(parser.ParseError, match=message.replace("(", r"\(").replace(")", r"\)").replace(".", r"\.")):
+        parser.parse(LAYOUT.replace(*change))
+
+
+def test_a_whole_struct_is_refused_at_its_line() -> None:
+    source = LAYOUT.replace("        i += 1\n", "        q(p)\n        i += 1\n", 1)
+    with pytest.raises(parser.ParseError) as info:
+        parser.parse("fn q(x: ptr<Sample>) {\n}\n" + source)
+    assert info.value.line == 12  # q(p), not the loop
+
+
+def test_explore_compares_the_layouts() -> None:
+    module = parser.parse(LAYOUT.split("schedule", maxsplit=1)[0], expand=False)
+    points = explore.explore(module, "weighted", explore.parse_grid(["L=aos,soa"]), GOLDEN_COVE)
+    assert [p.values for p in points] == [{"L": "aos"}, {"L": "soa"}]
+    assert all(p.report is not None for p in points), [p.error for p in points]

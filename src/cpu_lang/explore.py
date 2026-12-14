@@ -11,11 +11,12 @@ elements per iteration are known for a generated loop (sum, max...), otherwise g
 from __future__ import annotations
 
 import ast
+import dataclasses
 import itertools
 import operator
 from dataclasses import dataclass
 
-from cpu_lang import comptime, planning, sema
+from cpu_lang import comptime, parser, planning, sema
 from cpu_lang import syntax as s
 from cpu_lang.ir import Level
 from cpu_lang.sim import analyze_loop
@@ -112,10 +113,10 @@ def explore(
         points.append(point)
         variant = f"{function}__" + "_".join(f"{n}{v}" for n, v in zip(names, combo, strict=True))
         sched = s.Schedule(variant, function, tuple(zip(names, combo, strict=True)), (), f.line)
-        try:
-            expanded = comptime.expand(s.Module(module.functions, [sched], module.target, module.uarch))
-        except comptime.ComptimeError as e:
-            point.error = str(e)
+        try:  # the whole module (its structs, enums, distinct types), with this schedule alone
+            expanded = parser.expand_module(dataclasses.replace(module, schedules=[sched]))
+        except parser.ParseError as e:
+            point.error = e.message
             continue
         program, diags = sema.analyze(expanded, avx512=ua.avx512)
         errors = [d for d in diags if d.level is Level.ERROR]

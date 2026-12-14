@@ -770,6 +770,9 @@ class Param:
     noalias: bool = False  # `dst: ptr<f32> noalias`: no other parameter reaches its memory
     copy: bool = False  # `v: Big copy`: a struct the callee writes, copied at its entry on purpose
     check: bool = False  # `i: index<0..64> check`: an unproven argument is tested at the call (ranged.py)
+    # `p: ptr<Sample> layout(L)`: aos (as written) or soa (a pointer per field), planning.py; before
+    # it, the name written (a comptime choice, or aos / soa)
+    layout: str | None = None
 
 
 @dataclass(frozen=True)

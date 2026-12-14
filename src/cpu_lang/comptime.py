@@ -98,7 +98,7 @@ def expand(module: s.Module) -> s.Module:
 
     def planned(f: s.Function, overrides: dict[str, int | str]) -> s.Function:
         try:
-            return planning.apply(f, overrides)
+            return planning.apply(f, overrides, {st.name: st for st in module.structs})
         except planning.PlanningError as e:
             raise ComptimeError(str(e), e.line) from None
 
