@@ -343,6 +343,11 @@ class _ToSyntax(Transformer[Token, s.Module]):
                 module.tests.append(item)
             elif isinstance(item, s.Distinct):
                 module.distincts.append(item)
+            elif isinstance(item, s.Interface):
+                module.interfaces.append(item)
+            elif isinstance(item, s.Impl):
+                functions = tuple(_resolve_label_tables(f) for f in item.functions)
+                module.impls.append(dataclasses.replace(item, functions=functions))
             else:
                 target, module.uarch = item
                 module.target = target or module.target  # `uarch golden_cove` alone: the ISA left open
@@ -913,11 +918,22 @@ class _ToSyntax(Transformer[Token, s.Module]):
         )  # fmt: skip
 
     def type_param(self, meta: Meta, ch: list[Token]) -> s.Param:
-        name, kind = ch
-        if str(kind) != "type":
-            raise ParseError(f"comptime {name}: {kind} : un paramètre comptime est un type (`comptime {name}: type`)",
-                             meta.line, meta.column)  # fmt: skip
-        return s.Param(str(name), "type", meta.line, generic=True)
+        name, kind = ch  # `comptime T: type`, or `comptime T: Shape` (an interface: checked by generics.py)
+        return s.Param(str(name), str(kind), meta.line, generic=True)
+
+    def interface_decl(self, meta: Meta, ch: list[Any]) -> s.Interface:
+        name, *methods = ch
+        return s.Interface(str(name), tuple(methods), meta.line)
+
+    def iface_fn(self, meta: Meta, ch: list[Any]) -> s.Method:
+        name, *rest = ch
+        ret = rest.pop() if rest and isinstance(rest[-1], _RetType) else None
+        params = tuple(p for p in rest if p is not None)
+        return s.Method(str(name), params, ret.kind if ret is not None else None, meta.line)
+
+    def impl_decl(self, meta: Meta, ch: list[Any]) -> s.Impl:
+        interface, kind, *functions = ch
+        return s.Impl(str(interface), str(kind), tuple(functions), meta.line)
 
     def param_layout(self, meta: Meta, ch: list[Token]) -> str:
         return str(ch[0])

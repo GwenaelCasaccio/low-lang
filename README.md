@@ -818,6 +818,41 @@ un type comme un autre (`bytes(P, n)`, `size_of(T)`). Une valeur à la place d'u
 nombre d'arguments faux, l'adresse d'un générique (`u64(sum)` : une instance en a une,
 `sum__u64`), un schedule sans type : des erreurs.
 
+### Interfaces statiques
+
+Une interface nomme des méthodes ; un `impl` les écrit pour un type. Un générique contraint par
+l'interface les appelle par `T.area(p, i)`, résolu à la compilation : dans l'instance pour
+`Circle`, `call Circle__area`, un appel direct. Aucune table de méthodes n'est générée.
+
+```
+interface Shape {
+    fn area(p: ptr<Self>, i: u64) -> f64
+}
+
+impl Shape for Circle {
+    fn area(p: ptr<Circle>, i: u64) -> f64 { ... }     // la fonction Circle__area
+}
+
+fn total(comptime T: Shape, p: ptr<T>, n: u64) -> f64 {
+    ...
+    @expect(indirect_calls_per_iter == 0)
+    while (i < n) {
+        var a: f64 = T.area(p, i)                       // call Circle__area dans total__Circle
+        ...
+}
+
+var x: f64 = total(Circle, c, n)
+var z: f64 = Circle.area(c, 0)                         // la méthode, directement
+```
+
+Chaque `impl` est vérifié contre son interface, `Self` remplacé par le type : une méthode
+manquante, en trop ou d'une autre signature (`area(ptr<Square>, u32) -> f64, l'interface veut
+area(ptr<Square>, u64) -> f64`) est une erreur. Une instance pour un type sans `impl` est
+refusée (`Square n'implémente pas Shape ; écris impl Shape for Square { ... }`), comme
+`T.area` quand `T` n'a pas d'interface (`comptime T: type`). La répartition dynamique ne
+passe que par un pointeur de fonction écrit comme tel (`h: fn(ptr<Circle>, u64) -> f64`) : là,
+`indirect_calls_per_iter` compte l'appel.
+
 ### `cpu-lang advise` : des réécritures proposées, jamais imposées
 
 Les passes d'un compilateur optimisant, en propositions : chaque réécriture est un diff du
@@ -4688,6 +4723,8 @@ src/cpu_lang/
   `p: ptr<S> layout(L)` (aos, soa : un pointeur par champ), `schedule` et `explore` (#56)
 - [x] Génériques par `comptime T: type` : une instance par jeu de types à l'appel (`sum__f32`),
   `schedule sum_f32 = sum(T = f32)`, identique à la version écrite à la main (#57)
+- [x] Interfaces statiques : `interface` + `impl`, `comptime T: Shape`, `T.area(p, i)` en appel
+  direct ; `indirect_calls_per_iter == 0` (#58)
 - [x] Variantes par jeu d'instructions ou par cœur (`fn f() for x86_64`, `schedule g = f() for gracemont`)
 - [ ] Choix de la variante à l'exécution (type de cœur), pour un programme épinglé
 - [x] `@inline` (fonctions typées et en registres), contrat `calls_per_iter`
