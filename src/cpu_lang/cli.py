@@ -625,7 +625,9 @@ def _measured_same_as(
     reps: int,
     trials: int,
 ) -> list[equivalence.Compared]:
-    """@same_as: each whole call measured, against its reference timed on the same CPU."""
+    """@same_as: each whole call measured, against its reference timed on the same CPU. The two
+    alternate, ROUNDS times, and each keeps its best: a drift of the machine (clock, the other
+    hyperthread) falls on both, not on the one measured second."""
     out: list[equivalence.Compared] = []
     for core in cores:
         own = programs[core.key]
@@ -633,13 +635,25 @@ def _measured_same_as(
         for r in wholes:
             if r.report.uarch.key != core.key or (ref := refs.get(r.function)) is None:
                 continue
+            fn = own.function(r.function)
+            assert fn is not None
+            mine, theirs = [r.cycles_per_call], []
             try:
-                with console.status(f"mesure de {ref.name}, la référence de {r.function}, sur le CPU {r.cpu}..."):
-                    theirs = bench_mod.measure_whole(own, ref, core, reps=reps, trials=trials, cpu=r.cpu)
+                for k in range(equivalence.ROUNDS):
+                    with console.status(f"{r.function} contre {ref.name}, CPU {r.cpu}, tour {k + 1}..."):
+                        theirs.append(
+                            bench_mod.measure_whole(own, ref, core, reps=reps, trials=trials, cpu=r.cpu).cycles_per_call
+                        )
+                        if k + 1 < equivalence.ROUNDS:
+                            mine.append(
+                                bench_mod.measure_whole(
+                                    own, fn, core, reps=reps, trials=trials, cpu=r.cpu
+                                ).cycles_per_call
+                            )
             except bench_mod.BenchError as e:
                 err.print(f"[bold red]erreur:[/] {ref.name}, la référence de {r.function} : {e}")
                 raise typer.Exit(1) from e
-            out.append(equivalence.measured(r.function, ref.name, core.name, r.cycles_per_call, theirs.cycles_per_call))
+            out.append(equivalence.measured(r.function, ref.name, core.name, min(mine), min(theirs)))
     return out
 
 

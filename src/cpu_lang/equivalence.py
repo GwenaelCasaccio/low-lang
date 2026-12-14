@@ -4,7 +4,7 @@ The admission test of a high-level construction (#53): the function that uses it
 written without it, on the same @data, give the same cycles. Simulated loop by loop on each core
 (`cpu-lang sim`): the simulator is deterministic, a gap is a difference of code. Measured per
 call (`cpu-lang bench`): the whole call, prologue and other loops included, within the noise
-of the measurement.
+of the measurement; the two measured in turn, ROUNDS times, each keeping its best.
 
 The reference runs on the @data of the function, given to its parameters in order (the same
 signature, sema.check_same_as), unless it has its own.
@@ -22,6 +22,7 @@ from cpu_lang.uarch import Uarch
 SIMULATED = 0.01  # relative gap allowed between two simulations (rounding of the window)
 MEASURED = 0.05  # ... between two measurements (noise of the TSC, of the clock)
 FLOOR = 0.05  # cycles: below, no gap counts
+ROUNDS = 3  # bench: the function and its reference measured in turn, each keeps its best
 
 
 @dataclasses.dataclass(frozen=True)
