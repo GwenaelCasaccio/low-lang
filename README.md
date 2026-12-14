@@ -1708,6 +1708,16 @@ soustraient à U vecteurs de compteurs, sommés une fois à la fin (`hsum`). Sim
 (NEON, 128 bits), un élément à la fois, `if (a[i] > lim) { k += 1 }`. L'idiome d'`advise`
 reconnaît aussi ces boucles, et les sommes d'entiers 64 bits (`sûre` : pas d'arrondi).
 
+**`max` / `min` d'entiers** (`m = max(i in 0..n, unroll = U) a[i]`, `m` du type des éléments :
+`u64`, `i64`, `u32`, `i32`). AVX2 n'a pas de `vpmaxuq`, et le modèle (uops.info) ne connaît pas
+`vpmaxud` : une comparaison et un mélange, la même forme pour toutes les largeurs, `vpcmpgtq` +
+`vblendvpd` (`vpcmpgtd` + `vblendvps` sur 32 bits, dont le bit haut de chaque voie est celui du
+masque). Non signés : les accumulateurs gardent le bit de signe inversé, rétabli une fois à la
+fin. Comme pour les flottants, le premier élément dans toutes les voies (au moins un élément) ;
+les voies passent par un petit tableau en pile, réduites une à une (`cmov`), puis le reste.
+Simulé, U = 4, cycles par élément, `u64` : Golden Cove 2,0 → 0,5, Gracemont 3,0 → 1,3
+(`vblendvpd` y coûte cher) ; `u32` : 0,21 et 0,5. aarch64 : un élément à la fois (`cmp` + `csel`).
+
 ### Élément par élément : `for`
 
 ```

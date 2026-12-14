@@ -1748,7 +1748,7 @@ class Lowerer:
                     raise self.fail("'%' : entiers seulement")
                 if t.name == "bool" and op not in ("&", "|", "^"):
                     raise self.fail(f"bool: seulement &, |, ^ (pas '{op}')")
-                if t.elem in INT_LANES and op not in ("+", "-", "&", "|", "^"):
+                if t.elem in INT_LANES and op not in ("", "+", "-", "&", "|", "^"):
                     raise self.fail(f"{t.name}: seuls +, -, &, |, ^ (vpaddd, vpsubd, vpand...), pas '{op}'")
                 if op in s.OVERFLOW:
                     raise self.fail(f"'{e}' rend deux valeurs : il s'écrit seul, `r, o = {e}`")
@@ -2985,6 +2985,9 @@ class Lowerer:
                     raise _LoweringError
             elif isinstance(stmt.target, s.Index) and (et := self.elem_type(stmt.target)).cls is RegClass.GPR:
                 t = et  # a[i] = ... on a ptr<u8>: the value is a u8 (stored with mov byte)
+                held = self._known_type(stmt.value.ident) if isinstance(stmt.value, s.Name) and not stmt.op else None
+                if held is not None and held.cls is RegClass.VEC and et.name in INT_LANE_ELEMS.get(held.elem or "", ()):
+                    t = held  # a[i] = v (i64x4) on a ptr<u64>: 4 elements at once (vmovdqu)
             else:
                 typed = [t for n in _leaves(stmt.value) if (t := self._known_type(n)) is not None]
                 t = typed[0] if typed else TYPES["u64"]

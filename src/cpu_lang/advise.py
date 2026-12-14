@@ -1482,17 +1482,18 @@ def _idiom(st: s.Stmt, i: str, kinds: dict[str, str]) -> tuple[str, str, str, st
         case s.Assign(target=s.Name(v), op="+", value=value) if (a := element(value, ("u64", "i64"))) is not None:
             return "sum", a, v, ""  # u64 / i64: in i64x4 lanes (vpaddq)
         case s.Assign(target=s.Name(v), op="", value=s.BinOp(op=("max" | "min") as op, lhs=s.Name(w), rhs=value)) if (
-            w == v and (a := element(value)) is not None
+            w == v and (a := element(value, ("u64", "i64", "u32", "i32"))) is not None
         ):
-            return op, a, v, ""
+            return op, a, v, ""  # integers: compare and blend in lanes (comptime._int_extreme)
     return None
 
 
 def idioms(module: s.Module, lines: list[str]) -> Iterator[Rewrite]:
-    """A loop over a float array written by hand that one of the language's reductions does:
-    count (`if (a[i] > c) { k += 1 }`), sum (`s += a[i]`), max / min (`m = max(m, a[i])`). The
-    reduction is generated vectorized (8 f32 or 4 f64 per turn, masks for a filter), on a slice
-    `slice(a, n)`. A sum adds in another order: the rounding changes (a hypothesis)."""
+    """A loop over an array written by hand that one of the language's reductions does: count
+    (`if (a[i] > c) { k += 1 }`), sum (`s += a[i]`), max / min (`m = max(m, a[i])`). The
+    reduction is generated vectorized (8 f32 or 4 f64 per turn, masks for a filter; integers:
+    4 u64 / i64 or 8 u32 / i32 in integer lanes, a sum of u64 / i64 only), on a slice
+    `slice(a, n)`. A float sum adds in another order: the rounding changes (a hypothesis)."""
     for f in _own_functions(module):
         kinds = _kinds(f)
         for block in _blocks(f.body):

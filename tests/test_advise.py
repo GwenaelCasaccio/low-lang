@@ -1407,6 +1407,17 @@ fn total(a: ptr<u64>, n: u64) -> u64 {
     return s
 }
 
+@data(n = 4096, a = uniform(0, 1000))
+fn highest(a: ptr<u32>, n: u64) -> u32 {
+    var m: u32 = 0
+    var i: u64 = 0
+    while (i < n) {
+        m = max(m, a[i])
+        i += 1
+    }
+    return m
+}
+
 test "entiers" {
     var a: [u64; 5]
     a[0] = 1
@@ -1416,6 +1427,11 @@ test "entiers" {
     a[4] = 18446744073709551615
     assert(over(a, 5, 500) == 3)
     assert(total(a, 5) == 1603)
+    var w: [u32; 3]
+    w[0] = 4
+    w[1] = 4000000000
+    w[2] = 9
+    assert(highest(w, 3) == 4000000000)
 }
 """
 
@@ -1430,6 +1446,8 @@ def test_a_reduction_over_integers_becomes_the_language_s(tmp_path: Path) -> Non
     assert "    count0 = count(x in xs0 if x > lim)\n" in over.rewrite.text
     assert over.ok and over.gain > 0.9, (over.checked, over.gain)  # 13.2 (mispredicts) -> 0.25
     assert total.rewrite.level == "sûre" and total.ok and total.gain > 0.5  # integers: no rounding
+    highest = found["highest"]  # u32: compare and blend, 8 per vector
+    assert "max0 = max(x in xs0) x" in highest.rewrite.text and highest.ok and highest.gain > 0.7, highest.gain
 
 
 VECTOR = """

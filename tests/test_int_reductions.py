@@ -251,3 +251,129 @@ def test_the_integer_counts_run_on_aarch64(tmp_path: Path) -> None:
     path.write_text(COUNTS)
     outcomes, diags, _ = testing.run(path, target="aarch64")
     assert not diags and outcomes and all(o.ok for o in outcomes), outcomes
+
+
+EXTREMES = """
+fn top64(a: ptr<u64>, n: u64) -> u64 {
+    var m: u64 = 0
+    m = max(i in 0..n, unroll = 4) a[i]
+    return m
+}
+
+fn low64(a: ptr<i64>, n: u64) -> i64 {
+    var m: i64 = 0
+    m = min(i in 0..n, unroll = 2) a[i]
+    return m
+}
+
+fn top32(a: ptr<i32>, n: u64) -> i32 {
+    var m: i32 = 0
+    m = max(i in 0..n, unroll = 2) a[i]
+    return m
+}
+
+fn low32(a: ptr<u32>, n: u64) -> u32 {
+    var m: u32 = 0
+    m = min(i in 0..n) a[i]
+    return m
+}
+
+fn ref_top64(a: ptr<u64>, n: u64) -> u64 {
+    var m: u64 = a[0]
+    var i: u64 = 1
+    while (i < n) {
+        m = max(m, a[i])
+        i += 1
+    }
+    return m
+}
+
+fn ref_low64(a: ptr<i64>, n: u64) -> i64 {
+    var m: i64 = a[0]
+    var i: u64 = 1
+    while (i < n) {
+        m = min(m, a[i])
+        i += 1
+    }
+    return m
+}
+
+fn ref_top32(a: ptr<i32>, n: u64) -> i32 {
+    var m: i32 = a[0]
+    var i: u64 = 1
+    while (i < n) {
+        m = max(m, a[i])
+        i += 1
+    }
+    return m
+}
+
+fn ref_low32(a: ptr<u32>, n: u64) -> u32 {
+    var m: u32 = a[0]
+    var i: u64 = 1
+    while (i < n) {
+        m = min(m, a[i])
+        i += 1
+    }
+    return m
+}
+
+global A: [u64; 70]
+global S: [i64; 70]
+global P: [i32; 70]
+global Q: [u32; 70]
+
+test "max et min entiers, n de 1 à 70" {
+    var j: u64 = 0
+    while (j < 70) {
+        A[j] = (j * 11400714819323198485) ^ (j << 7)
+        S[j] = i64(A[j])
+        P[j] = i32(u32(A[j] >> 17))
+        Q[j] = u32(A[j] >> 29)
+        j += 1
+    }
+    var n: u64 = 1
+    while (n <= 70) {
+        assert(top64(A, n) == ref_top64(A, n))
+        assert(low64(S, n) == ref_low64(S, n))
+        assert(top32(P, n) == ref_top32(P, n))
+        assert(low32(Q, n) == ref_low32(Q, n))
+        n += 1
+    }
+}
+"""
+
+
+def test_an_integer_max_compares_and_blends() -> None:
+    program, diags = sema.analyze(parser.parse(EXTREMES), target=X86_64)
+    assert not [d for d in diags if d.level is Level.ERROR], diags
+    text = codegen.generate(program, "m.cl")
+    top64 = text[text.index("top64:") : text.index("low64:")]
+    assert "vpcmpgtq" in top64 and "vblendvpd" in top64 and "vpxor" in top64  # unsigned: sign bits flipped
+    top32 = text[text.index("top32:") : text.index("low32:")]
+    assert "vpcmpgtd" in top32 and "vblendvps" in top32 and "vpxor" not in top32  # signed: as is
+
+
+def test_the_vector_max_is_faster_in_the_model() -> None:
+    src = "@data(n = 4096, a = uniform(0, 1000000))\n" + EXTREMES[EXTREMES.index("fn top64") :]
+    program, _ = sema.analyze(parser.parse(src), target=X86_64)
+    f = next(f for f in program.functions if f.name == "top64")
+    loop = f.loops()[0]
+    r = analyze_loop(f, loop, GOLDEN_COVE, 200, program=program)
+    assert r.cycles_per_iter / loop.elements < 0.75  # 16 per turn, 8 cycles; one by one (cmov): 2.0
+
+
+@needs_cc
+def test_the_integer_extremes_run_on_x86(tmp_path: Path) -> None:
+    path = tmp_path / "m.cl"
+    path.write_text(EXTREMES)
+    outcomes, diags, _ = testing.run(path)
+    assert not diags and outcomes and all(o.ok for o in outcomes), outcomes
+
+
+@needs_qemu
+def test_the_integer_extremes_run_on_aarch64(tmp_path: Path) -> None:
+    path = tmp_path / "m.cl"
+    path.write_text(EXTREMES)
+    outcomes, diags, _ = testing.run(path, target="aarch64")
+    assert not diags and outcomes and all(o.ok for o in outcomes), outcomes
