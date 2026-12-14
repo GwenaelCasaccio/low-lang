@@ -123,7 +123,7 @@ def test_std_mem_tests_pass_on_the_machine() -> None:
     from cpu_lang import testing
 
     outcomes, _, _ = testing.run(LIB / "std" / "mem.cl")
-    assert len(outcomes) == 2 and all(o.ok for o in outcomes), outcomes
+    assert len(outcomes) == 3 and all(o.ok for o in outcomes), outcomes  # alloc, copy, and one more
 
 
 @pytest.mark.skipif(shutil.which("cc") is None, reason="pas de compilateur C")

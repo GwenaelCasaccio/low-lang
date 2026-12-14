@@ -204,6 +204,7 @@ def test_hot_first_on_aarch64() -> None:
     errors = _compile(src.replace("@hot(hits, i, a, n)\n", ""), AARCH64)[1]
     assert any("'hits' en pile" in e for e in errors)  # the rare path's variables weigh more
     regvm = (EXAMPLES / "regvm.cl").read_text()  # the most used get the registers, @hot or not
+    regvm = "target aarch64\n" + regvm  # its imports (std.mem) have variants: the file names its machine
     assert not _compile(regvm.replace("@hot(pc, w, op, a, b, c, s, code)", "", 1), AARCH64)[1]
 
 
