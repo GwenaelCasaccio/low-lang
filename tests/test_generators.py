@@ -8,9 +8,10 @@ from pathlib import Path
 
 import pytest
 
-from cpu_lang import codegen, parser, sema, testing
+from cpu_lang import codegen, equivalence, parser, sema, testing
 from cpu_lang.ir import Level
 from cpu_lang.target import AARCH64
+from cpu_lang.uarch import GOLDEN_COVE, GRACEMONT, Uarch
 
 from .conftest import compile_ok
 
@@ -409,3 +410,18 @@ def test_what_next_refuses(source: str, message: str) -> None:
     with pytest.raises(parser.ParseError, match=re.escape(message)):
         parser.parse(source)
 
+
+@pytest.mark.parametrize("core", [GOLDEN_COVE, GRACEMONT], ids=lambda u: u.key)
+def test_the_example_fuses_at_the_cost_of_the_hand_written_loop(examples: Path, core: Uarch) -> None:
+    program = compile_ok((examples / "generators.cl").read_text())
+    ((fn, ref),) = equivalence.pairs(program)
+    assert (fn.name, ref.name) == ("total", "total_by_hand")
+    (row,) = equivalence.simulated(program, fn, ref, core)
+    assert row.ok and row.gap == 0, row
+
+
+@needs_cc
+def test_the_example_runs(examples: Path) -> None:
+    outcomes, diags, _ = testing.run(examples / "generators.cl")
+    assert not [d for d in diags if d.level is Level.ERROR], diags
+    assert [o.ok for o in outcomes] == [True], outcomes

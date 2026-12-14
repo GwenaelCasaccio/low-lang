@@ -1038,8 +1038,58 @@ total:
   - un générateur appelé comme une fonction (`var s: u64 = range(0, n)`) ;
   - `for (x in f(...))` quand `f` n'est pas un générateur.
 
-La frame gardée par l'appelant et `next(&g)`, qui rend un `Option<T>` par une machine à
-états, viendront ensuite.
+Un paramètre jamais modifié, appelé avec une constante (`above(a, n, 500)`), devient cette
+constante : `cmp v, 500`. `examples/generators.cl` le vérifie avec `@same_as` : la boucle
+fusionnée coûte ce que coûte la boucle écrite à la main, sur Golden Cove et sur Gracemont.
+
+**Reprendre plus tard : `next(&g)`.** Pour entrelacer deux générateurs, ou en garder un entre
+deux appels, l'appelant garde sa frame, une struct dans sa pile :
+
+```
+import std.option
+
+var g: range.frame = range(0, n)   // ne lance rien : g.state = 0, les paramètres lus au début
+var x: Option<u64> = next(&g)
+while (x.tag == Option.Some) {
+    s += x.Some
+    x = next(&g)
+}
+```
+
+`next(&g)` appelle `range__next`, une machine à états émise comme une fonction ordinaire :
+
+1. un `goto` sur `g.state`, par la table de sauts du `goto`, vers le début ou vers la reprise
+   après le k-ième `yield`, même au milieu d'une boucle ;
+2. à chaque `yield`, les variables vivantes après lui rangées dans la frame, l'état écrit, et
+   `Option.Some(e)` rendu en deux registres (#62) ;
+3. à la reprise, ces variables rechargées ;
+4. à la fin, l'état « fini », puis `Option.None` à chaque appel.
+
+L'assembleur l'annonce (`# générateur range : machine à états, 1 point(s) de reprise ;
+range.frame.state : 0 début · 1 après le yield l.6 · 2 fini`), et la frame est empruntée avec
+`mut` (#63).
+
+`layout` montre la frame avec la raison de chaque champ. La frame ne garde que ce qui traverse
+un `yield`, plus les paramètres lus au début du corps :
+
+```
+struct range.frame · 32 o · frame du générateur range (ligne 3)
+   0   a       u64   paramètre, lu au début
+   8   b       u64   paramètre, lu au début ; vivante au yield l.6
+  16   i       u64   vivante au yield l.6
+  24   state   u8    0 début · 1 après le yield l.6 · 2 fini
+```
+
+Une variable morte à chaque `yield` n'y est pas, et le titre le dit (`hors de la frame : t`).
+
+- **Créer et recréer.** `g = range(0, m)` recrée la frame : le générateur repart du début.
+- **Passer la frame.** Une fonction qui la reçoit la déclare `g: mut ptr<range.frame>` et
+  appelle `next(g)`.
+- **Refusé :**
+  - copier une frame (`var h: range.frame = g`) ;
+  - `next` sur autre chose qu'une frame ;
+  - `&x` sur une variable qui traverse un `yield` ;
+  - `next` sans `import std.option`.
 
 ### `cpu-lang advise` : des réécritures proposées, jamais imposées
 
@@ -4919,8 +4969,9 @@ src/cpu_lang/
   (`@branch(taken = 0.01)`), niches montrées par `layout` (#62)
 - [x] Emprunts légers : `dst: mut ptr<f32>`, `noalias` déduit et annoncé, double emprunt et emprunt
   non prouvé refusés à l'appel, rien ne s'échappe (#63)
-- [ ] Générateurs (#65) : `gen fn`, `yield`, `for (x in g(...))` fusionné sans frame (fait) ;
-  frame visible par `layout` et `next(&g)` (à venir)
+- [x] Générateurs sans pile (#65) : `gen fn`, `yield`, `for (x in g(...))` fusionné (le coût de la
+  boucle écrite à la main), `next(&g)` par une machine à états, frame chez l'appelant montrée par
+  `layout` (`docs/conception-coroutines.md`)
 - [x] Variantes par jeu d'instructions ou par cœur (`fn f() for x86_64`, `schedule g = f() for gracemont`)
 - [ ] Choix de la variante à l'exécution (type de cœur), pour un programme épinglé
 - [x] `@inline` (fonctions typées et en registres), contrat `calls_per_iter`
