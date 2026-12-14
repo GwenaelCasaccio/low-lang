@@ -135,7 +135,7 @@ def block(body: tuple[s.Stmt, ...], ind: str) -> list[str]:
 
 def function(f: s.Function) -> list[str]:
     """A function printed whole: its attributes, its head, its body."""
-    out: list[str] = []
+    out = [f"@same_as({f.same_as})"] if f.same_as else []
     if f.data or f.contents:
         out.append(f"@data({', '.join([*(f'{k} = {v}' for k, v in f.data), *(f'{k} = {v}' for k, v in f.contents)])})")
     out += ["@inline"] * f.inline + _expects(f.expects, "")

@@ -230,3 +230,9 @@ def test_cli(tmp_path: Path) -> None:
     assert res.exit_code == 0, res.output
     assert "── réécrit" in res.output and "identique à la couche précédente" in res.output
     assert CliRunner().invoke(app, ["expand", str(path), "-f", "nope"]).exit_code == 2
+
+
+def test_the_reference_of_a_function_is_kept(tmp_path: Path) -> None:
+    path = tmp_path / "c.cl"
+    path.write_text(SOURCE + "\n@same_as(gcd)\nfn gcd2(a: u64, b: u64) -> u64 {\n    return tail gcd2(b, a % b)\n}\n")
+    assert expand.Expansion(path).layers("gcd2")[2].lines[0] == "@same_as(gcd)"
