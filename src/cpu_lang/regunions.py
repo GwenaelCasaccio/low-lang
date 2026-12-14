@@ -50,9 +50,21 @@ class _Union:
     prefix: str  # the tag constants: Option (Option.None), Value (Value.Int)
     variants: dict[str, str | None]  # name -> type (None: a tag only)
     carriers: dict[str, str]  # "i" -> u64, "f" -> f64
+    niche: tuple[str, int] | None = None  # ("None", 0): no tag, the empty variant is that value
 
     def ret(self) -> str:
+        if self.niche is not None:  # one register
+            return next(iter(self.carriers.values()))
         return f"({', '.join(['u8', *self.carriers.values()])})"
+
+    def parts(self, var: str) -> list[str]:
+        """The variables `var` is made of: r.tag, r.i, r.f (a niche: r.i alone)."""
+        tag = [] if self.niche is not None else [f"{var}.tag"]
+        return [*tag, *(f"{var}.{c}" for c in self.carriers)]
+
+    def full(self) -> str:
+        """The variant with a value, of a niche union."""
+        return next(n for n, k in self.variants.items() if k is not None)
 
     def of(self, variant: str) -> str:
         kind = self.variants[variant]
@@ -61,6 +73,8 @@ class _Union:
 
 
 def _class(kind: str) -> str | None:
+    if kind.startswith("ptr<"):
+        return "i"  # ptr<Node>: Node laid out later (sema)
     t = type_of(kind)
     if t is None:
         return None
@@ -97,7 +111,7 @@ def _unions(module: s.Module) -> dict[str, _Union]:
             tag = tags.get(f"{prefix}#tag")
             names = [n for n, _ in tag.variants] if tag else list(payload)
             variants = {n: payload.get(n) for n in names}
-            out[st.name] = _Union(st.name, st.instance or st.name, prefix, variants, carriers)
+            out[st.name] = _Union(st.name, st.instance or st.name, prefix, variants, carriers, st.niche)
     return out
 
 
@@ -107,23 +121,24 @@ def rewrite(module: s.Module) -> s.Module:
         return module
     params = {f.name: f.params for f in (*module.functions, *module.externs)}
     rets = {f.name: f.ret for f in (*module.functions, *module.externs)}
+    structs = {st.name: dict(st.fields) for st in module.structs}
     functions = []
     for f in module.functions:
         env = {p.name: p.kind for p in f.params} | _decls(f.body)
-        fn = _Function(unions, params, rets, env, unions.get(f.ret or ""), f.name)
+        fn = _Function(unions, params, rets, env, unions.get(f.ret or ""), f.name, structs)
         new_params: list[s.Param] = []
         for p in f.params:
             u = unions.get(p.kind)
             if u is None:
                 new_params.append(p)
                 continue
-            new_params.append(dataclasses.replace(p, name=f"{p.name}.tag", kind="u8"))
-            new_params += [dataclasses.replace(p, name=f"{p.name}.{c}", kind=k) for c, k in u.carriers.items()]
+            kinds = ([] if u.niche is not None else ["u8"]) + list(u.carriers.values())
+            new_params += [dataclasses.replace(p, name=n, kind=k) for n, k in zip(u.parts(p.name), kinds, strict=True)]
         ret = unions[f.ret].ret() if f.ret in unions else f.ret
         functions.append(dataclasses.replace(f, params=tuple(new_params), body=fn.block(f.body), ret=ret))
     tests = []
     for t in module.tests:
-        fn = _Function(unions, params, rets, _decls(t.body), None, f"test {t.name}")
+        fn = _Function(unions, params, rets, _decls(t.body), None, f"test {t.name}", structs)
         tests.append(dataclasses.replace(t, body=fn.block(t.body)))
     return dataclasses.replace(module, functions=functions, tests=tests)
 
@@ -162,6 +177,7 @@ class _Function:
     env: dict[str, str]
     returns: _Union | None  # the union this function returns
     name: str
+    structs: dict[str, dict[str, str]]
     count: int = 0
 
     # --- what is a union here
@@ -169,13 +185,76 @@ class _Function:
     def var(self, name: str) -> _Union | None:
         return self.unions.get(self.env.get(name, ""))
 
+    def kind_at(self, e: s.Index) -> str:
+        """The type of p[i] (field None) or p[i].val (a field, through nested structs)."""
+        kind = self.env.get(e.base, "")
+        if kind.startswith("ptr<"):
+            kind = kind[4:-1]
+        elif kind.startswith("["):
+            kind = kind[1:].split(";")[0].strip()
+        else:
+            return ""
+        for step in e.field.split(".") if e.field else ():
+            kind = self.structs.get(kind, {}).get(step, "")
+        return kind
+
     def elem(self, e: object) -> _Union | None:
-        """p[i], p a pointer to (or an array of) a union in registers: that union."""
-        if isinstance(e, s.Index) and e.field is None:
-            kind = self.env.get(e.base, "")
-            inner = kind[4:-1] if kind.startswith("ptr<") else kind[1:].split(";")[0] if kind.startswith("[") else ""
-            return self.unions.get(inner.strip())
+        """p[i] or p[i].val in memory, a union in registers: that union."""
+        if isinstance(e, s.Index) and (e.field is None or not e.field.endswith(".tag")) and e.field != "tag":
+            return self.unions.get(self.kind_at(e))
         return None
+
+    @staticmethod
+    def at(e: s.Index, field: str) -> str:
+        """The field of p[i] (or of p[i].val) named `field`."""
+        return f"{e.field}.{field}" if e.field else field
+
+    def tag_owner(self, e: object) -> tuple[_Union, s.Expr] | None:
+        """`r.tag`, `p[i].tag`, `q[i].val.tag` of a niche union: (the union, its payload)."""
+        if isinstance(e, s.Name) and e.ident.endswith(".tag") and (u := self.var(e.ident[:-4])) is not None:
+            return (u, s.Name(e.ident[:-4] + "." + next(iter(u.carriers)))) if u.niche is not None else None
+        if isinstance(e, s.Index) and e.field is not None and (e.field == "tag" or e.field.endswith(".tag")):
+            path = e.field[:-4]
+            u = self.unions.get(self.kind_at(dataclasses.replace(e, field=path or None)))
+            if u is None or u.niche is None:
+                return None
+            payload = f"{path}.{u.full()}" if path else u.full()
+            return u, s.Index(e.base, self.expr(e.index, 0), payload)
+        return None
+
+    def tag_cond(self, u: _Union, tag: s.Expr, op: str, variant: str, line: int) -> s.Cond:
+        """`tag == U.variant` (or !=); on a niche, the payload against its spare value."""
+        if u.niche is None:
+            return s.Cond(tag, op, s.Name(f"{u.prefix}.{variant}"), line)
+        owner = self.tag_owner(tag)
+        assert owner is not None
+        empty, value = u.niche
+        return s.Cond(owner[1], op if variant == empty else {"==": "!=", "!=": "=="}[op], s.Imm(value), line)
+
+    def niche_match(self, st: s.Match, u: _Union, line: int) -> list[s.Stmt]:
+        """`match (o.tag)` on a niche: an if on the payload (the checks enums.py made, kept)."""
+        if st.misuse:
+            raise RegUnionError(st.misuse[0][1], st.misuse[0][0])
+        if st.missing and all(a.values for a in st.arms):
+            raise RegUnionError(f"match ({st.value}) sur {st.enum} : {', '.join(st.missing)} sans bras", st.line)
+        empty, _ = u.niche  # type: ignore[misc]
+
+        def names(arm: s.Arm) -> set[str]:
+            return (
+                {v.ident.split(".", 1)[1] for v in arm.values if isinstance(v, s.Name)}
+                if arm.values
+                else set(st.missing)
+            )
+
+        arm_empty = next((a for a in st.arms if empty in names(a)), None)
+        arm_full = next((a for a in st.arms if u.full() in names(a)), None)
+        then = self.block(arm_empty.body) if arm_empty else ()
+        orelse = self.block(arm_full.body) if arm_full else ()
+        if arm_empty is arm_full:
+            return list(then)
+        if not then:  # nothing to do on the empty variant: one test, on the other
+            return [s.If(self.tag_cond(u, st.value, "!=", empty, line), orelse, (), None, line)]
+        return [s.If(self.tag_cond(u, st.value, "==", empty, line), then, orelse, None, line)]
 
     def fresh(self) -> str:
         self.count += 1
@@ -206,12 +285,14 @@ class _Function:
         if isinstance(value, s.Name) and (q := self.var(value.ident)) is not None:
             if q.name != u.name:
                 raise RegUnionError(f"{value.ident} est un {q.shown}, pas un {u.shown}", line)
-            return [], [s.Name(f"{value.ident}.tag"), *(s.Name(f"{value.ident}.{c}") for c in u.carriers)]
+            return [], [s.Name(n) for n in u.parts(value.ident)]
         if isinstance(value, s.Name) and value.ident.startswith(f"{u.prefix}."):
             variant = value.ident.split(".", 1)[1]
             self.variant(u, variant, line)
             if u.variants[variant] is not None:
                 raise RegUnionError(f"{value.ident} porte une valeur : {value.ident}(x)", line)
+            if u.niche is not None:
+                return [], [s.Imm(u.niche[1])]
             return [], [value, *(self.zero(k) for k in u.carriers.values())]
         if isinstance(value, s.FnCall) and value.fn.startswith(f"{u.prefix}."):
             variant = value.fn.split(".", 1)[1]
@@ -223,7 +304,7 @@ class _Function:
             c = u.of(variant)
             arg = self.expr(value.args[0], line)
             carriers = [self.to_carrier(u, variant, arg) if k == c else self.zero(t) for k, t in u.carriers.items()]
-            return [], [s.Name(value.fn), *carriers]
+            return [], carriers if u.niche is not None else [s.Name(value.fn), *carriers]
         if isinstance(value, s.FnCall) and self.unions.get(self.rets.get(value.fn) or "") is not None:
             got = self.unions[self.rets[value.fn] or ""]
             if got.name != u.name:
@@ -237,9 +318,10 @@ class _Function:
             carriers = []
             for c, kind in u.carriers.items():
                 widest = self.widest(u, c)
-                read: s.Expr = s.Index(value.base, index, widest)
+                read: s.Expr = s.Index(value.base, index, self.at(value, widest))
                 carriers.append(read if u.variants[widest] == kind else s.Convert(kind, read))
-            return [], [s.Index(value.base, index, "tag"), *carriers]
+            tag = s.Index(value.base, index, self.at(value, "tag"))
+            return [], carriers if u.niche is not None else [tag, *carriers]
         raise RegUnionError(
             f"{value} : une valeur de {u.shown} est une variable, {u.prefix}.X, {u.prefix}.X(v), "
             f"un appel qui en rend une, ou un élément en mémoire",
@@ -255,20 +337,19 @@ class _Function:
             raise RegUnionError(f"{u.shown} n'a pas de variante {variant} ({', '.join(u.variants)})", line)
 
     def assign(self, u: _Union, var: str, value: s.Expr, line: int) -> list[s.Stmt]:
-        names = [s.Name(f"{var}.tag"), *(s.Name(f"{var}.{c}") for c in u.carriers)]
+        names = [s.Name(n) for n in u.parts(var)]
         got = self.parts(u, value, line)
         if got is None:
             call = self.expr(value, line)
-            return [s.Assign(s.Values(tuple(names)), "", call, line)]
+            target: s.Name | s.Values = names[0] if len(names) == 1 else s.Values(tuple(names))
+            return [s.Assign(target, "", call, line)]
         before, exprs = got
         return [*before, *(s.Assign(n, "", e, line) for n, e in zip(names, exprs, strict=True))]
 
     def decl(self, u: _Union, name: str, line: int) -> list[s.Stmt]:
         self.env[name] = u.name  # a temporary (try1): a variable of the union from now on
-        return [
-            s.VarDecl(f"{name}.tag", "u8", line),
-            *(s.VarDecl(f"{name}.{c}", k, line) for c, k in u.carriers.items()),
-        ]
+        kinds = ([] if u.niche is not None else ["u8"]) + list(u.carriers.values())
+        return [s.VarDecl(n, k, line) for n, k in zip(u.parts(name), kinds, strict=True)]
 
     # --- statements
 
@@ -280,6 +361,16 @@ class _Function:
 
     def stmt(self, st: s.Stmt) -> list[s.Stmt]:
         line = getattr(st, "line", 0)
+        if isinstance(st, s.Match) and (owner := self.tag_owner(st.value)) is not None:
+            return self.niche_match(st, owner[0], line)
+        if isinstance(st, s.Assign) and not st.op and (owner := self.tag_owner(st.target)) is not None:
+            nu, payload = owner
+            assert nu.niche is not None
+            if not (isinstance(st.value, s.Name) and st.value.ident.startswith(f"{nu.prefix}.")):
+                raise RegUnionError(f"{st.target} = {st.value} : une niche prend {nu.prefix}.X", line)
+            if st.value.ident == f"{nu.prefix}.{nu.niche[0]}":
+                return [s.Assign(payload, "", s.Imm(nu.niche[1]), line)]  # type: ignore[arg-type]
+            return []  # the other variant: its value, written next, says it
         if isinstance(st, s.VarDecl) and (u := self.unions.get(st.kind)) is not None:
             init = [] if st.init is None else self.assign(u, st.name, st.init, line)
             return [*self.decl(u, st.name, line), *init]
@@ -345,14 +436,15 @@ class _Function:
         index = self.expr(target.index, line)
         tmp = self.fresh()
         stmts = [*self.decl(u, tmp, line), *self.assign(u, tmp, value, line)]
-        stmts.append(s.Assign(s.Index(target.base, index, "tag"), "", s.Name(f"{tmp}.tag"), line))
+        if u.niche is None:
+            stmts.append(s.Assign(s.Index(target.base, index, self.at(target, "tag")), "", s.Name(f"{tmp}.tag"), line))
         for c, kind in u.carriers.items():
             widest = self.widest(u, c)
             v: s.Expr = s.Name(f"{tmp}.{c}")
             wkind = u.variants[widest]
             assert wkind is not None
             stored = v if wkind == kind else s.Convert(wkind, v)
-            stmts.append(s.Assign(s.Index(target.base, index, widest), "", stored, line))
+            stmts.append(s.Assign(s.Index(target.base, index, self.at(target, widest)), "", stored, line))
         return stmts
 
     def return_(self, value: s.Expr, line: int) -> list[s.Stmt]:
@@ -361,10 +453,11 @@ class _Function:
         got = self.parts(u, value, line)
         if got is None:  # return f(a): received, then returned
             tmp = self.fresh()
-            values = (s.Name(f"{tmp}.tag"), *(s.Name(f"{tmp}.{c}") for c in u.carriers))
-            return [*self.decl(u, tmp, line), *self.assign(u, tmp, value, line), s.Return(s.Values(values), line)]
+            decls = [*self.decl(u, tmp, line), *self.assign(u, tmp, value, line)]
+            return [*decls, *self.return_(s.Name(tmp), line)]
         before, exprs = got
-        return [*before, s.Return(s.Values(tuple(exprs)), line)]
+        returned: s.Expr = exprs[0] if len(exprs) == 1 else s.Values(tuple(exprs))
+        return [*before, s.Return(returned, line)]
 
     def try_(self, t: s.Try, line: int) -> tuple[list[s.Stmt], s.Expr | None]:
         """The call, the failure returned; then the success's value (None: it carries nothing)."""
@@ -391,13 +484,26 @@ class _Function:
                 )
             failure = s.FnCall(f"{mine.prefix}.{fail}", (self.read(callee, tmp, fail),))
         profile = t.profile or s.BranchProfile(taken=TRY_TAKEN)
-        cond = s.Cond(s.Name(f"{tmp}.tag"), "==", s.Name(f"{callee.prefix}.{fail}"), line)
+        cond = self.tag_cond(callee, s.Name(f"{tmp}.tag"), "==", fail, line)
         stmts.append(s.If(cond, tuple(self.return_(failure, line)), (), profile, line))
         return stmts, None if callee.variants[ok] is None else self.read(callee, tmp, ok)
 
     # --- expressions
 
     def expr(self, e: Any, line: int) -> Any:
+        if isinstance(e, (s.Cond, s.BinOp)) and e.op in {"==", "!="}:  # a condition, or assert(a == b)
+            for tag, other in ((e.lhs, e.rhs), (e.rhs, e.lhs)):
+                owner = self.tag_owner(tag)
+                if owner is not None and isinstance(other, s.Name) and other.ident.startswith(f"{owner[0].prefix}."):
+                    cond = self.tag_cond(owner[0], tag, e.op, other.ident.split(".", 1)[1], line)
+                    return cond if isinstance(e, s.Cond) else s.BinOp(cond.op, cond.lhs, cond.rhs)
+        if self.tag_owner(e) is not None:
+            u = self.tag_owner(e)[0]  # type: ignore[index]
+            raise RegUnionError(
+                f"{e} : {u.shown} n'a pas d'étiquette (niche : {u.niche[0]} = {u.niche[1]}) ; "  # type: ignore[index]
+                f"compare-la (== {u.prefix}.X), ou match",
+                line,
+            )
         if isinstance(e, s.Name) and (w := self.variant_name(e.ident)) is not None:
             u, var, variant = w
             return self.read(u, var, variant)

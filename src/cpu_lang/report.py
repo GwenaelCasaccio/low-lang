@@ -808,6 +808,7 @@ def print_layout(console: Console, program: Program) -> None:
     from cpu_lang import codegen  # noqa: PLC0415 (codegen imports exprs, like this module's callers)
     from cpu_lang.exprs import (  # noqa: PLC0415
         ELEM_SIZE,
+        NICHES,
         SHOWN,
         STRUCT_ALIGN,
         STRUCTS,
@@ -832,9 +833,10 @@ def print_layout(console: Console, program: Program) -> None:
         if holes.get(None):
             t.add_row(str(size - holes[None]), Text("(fin, alignement)", style="bold red"), "", str(holes[None]))
         per_line = 64 / size
+        niche = f"niche : {NICHES[name][0]} = {NICHES[name][1]}, pas d'étiquette · " if name in NICHES else ""
         title = (
-            f"{'union' if name in UNIONS else 'struct'} {SHOWN.get(name, name)} · {size} o · "
-            f"alignement {STRUCT_ALIGN[name]} · "
+            f"{'union' if name in UNIONS or name in NICHES else 'struct'} {SHOWN.get(name, name)} · {size} o · "
+            f"alignement {STRUCT_ALIGN[name]} · {niche}"
             f"bourrage {pad} o ({pad / size:.0%}) · "
             f"{per_line:g} par ligne de 64 o"
         )

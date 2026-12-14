@@ -887,6 +887,7 @@ class Struct:
     union: bool = False  # `union V { A: i64, B: f64 }`: fields[0] is the tag, the others share one place
     params: tuple[str, ...] = ()  # `union Option(comptime T: type)`: generic, never laid out (generics.py)
     instance: str | None = None  # `Option<u64>`: the generic union this one is an instance of
+    niche: tuple[str, int] | None = None  # Option<ptr<T>>: no tag; (None, 0): the empty variant is a value (enums.py)
 
 
 @dataclass(frozen=True)

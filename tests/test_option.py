@@ -260,3 +260,125 @@ def test_misuses_in_registers_are_refused(change: tuple[str, str], message: str)
     assert change[0] in TRY, change[0]
     with pytest.raises(parser.ParseError, match=re.escape(message)):
         parser.parse(TRY.replace(*change))
+
+
+NICHE = (
+    UNIONS
+    + """
+struct Node { val: u64, next: Option<ptr<Node>> }
+
+fn length(head: Option<ptr<Node>>) -> u64 {
+    var n: u64 = 0
+    var cur: Option<ptr<Node>> = head
+    while (cur.tag == Option.Some) {
+        var p: ptr<Node> = cur.Some
+        n += 1
+        cur = p[0].next
+    }
+    return n
+}
+
+fn first_error(e: ptr<Option<Fail>>, n: u64) -> Option<Fail> {
+    var i: u64 = 0
+    while (i < n) {
+        match (e[i].tag) {
+            Option.Some => { return e[i] }
+            Option.None => {
+            }
+        }
+        i += 1
+    }
+    return Option.None
+}
+"""
+)
+
+NICHE_BY_HAND = """\
+struct Node { val: u64, next: ptr<Node> }
+
+fn length(head: ptr<Node>) -> u64 {
+    var n: u64 = 0
+    var cur: ptr<Node> = head
+    while (cur != 0) {
+        var p: ptr<Node> = cur
+        n += 1
+        cur = p[0].next
+    }
+    return n
+}
+"""
+
+
+def test_a_niche_has_no_tag() -> None:
+    """Option<ptr<T>>: the pointer, None = 0; Option<Fail>: one byte, None = 2 (no variant has it)."""
+    compile_ok(NICHE)
+    assert exprs.NICHES == {"Option__ptr_Node": ("None", 0), "Option__Fail": ("None", 2)}
+    assert exprs.ELEM_SIZE["Option__ptr_Node"] == 8 and exprs.ELEM_SIZE["Option__Fail"] == 1
+    assert exprs.ELEM_SIZE["Node"] == 16 and exprs.STRUCTS["Node"]["next.Some"] == ("ptr<Node>", 8)
+    functions = {f.name: f for f in parser.parse(NICHE).functions}
+    assert [(p.name, p.kind) for p in functions["length"].params] == [("head.i", "ptr<Node>")]  # one register
+    assert functions["first_error"].ret == "u8"
+
+
+def test_a_niche_is_the_hand_written_pointer() -> None:
+    from cpu_lang import codegen
+
+    generic = codegen.generate(compile_ok(NICHE))
+    by_hand = codegen.generate(compile_ok(NICHE_BY_HAND))
+    assert _body(generic, "length") == _body(by_hand, "length")
+
+
+def test_a_niche_match_is_one_test() -> None:
+    from cpu_lang import codegen
+
+    asm = codegen.generate(compile_ok(NICHE))
+    body = asm[asm.index("\nfirst_error:\n") : asm.index(".size first_error")]
+    assert re.findall(r"^\s+(cmp [^#]*?)\s+#", body, re.MULTILINE) == [
+        "cmp rax, rsi",
+        "cmp byte ptr [rdi + rax], 2",
+        "cmp rax, rsi",
+    ]
+
+
+def test_niches_and_their_absence() -> None:
+    source = UNIONS + "struct S { a: Option<bool>, b: Option<u64>, c: Option<Fail> }\n"
+    compile_ok(source)
+    assert exprs.NICHES == {"Option__bool": ("None", 2), "Option__Fail": ("None", 2)}  # u64: every value used
+    assert exprs.ELEM_SIZE["Option__u64"] == 16
+
+
+@pytest.mark.skipif(shutil.which("cc") is None, reason="cc absent")
+def test_a_niche_at_run_time(tmp_path: Path) -> None:
+    from cpu_lang import testing
+    from cpu_lang.ir import Level
+
+    path = tmp_path / "niche.cl"
+    path.write_text(
+        NICHE
+        + """
+test "liste" {
+    var nodes: [Node; 3]
+    nodes[0].next = Option.Some(&nodes[1])
+    nodes[1].next = Option.Some(&nodes[2])
+    nodes[2].next = Option.None
+    assert(length(Option.Some(&nodes[0])) == 3)
+    assert(length(Option.None) == 0)
+    var e: [Option<Fail>; 3]
+    e[0] = Option.None
+    e[1] = Option.Some(Fail.Range)
+    e[2] = Option.Some(Fail.Empty)
+    var r: Option<Fail> = first_error(e, 3)
+    assert(r.tag == Option.Some)
+    assert(r.Some == Fail.Range)
+}
+"""
+    )
+    outcomes, diags, _ = testing.run(path)
+    assert not [d for d in diags if d.level is Level.ERROR], diags
+    assert [o.ok for o in outcomes] == [True], outcomes
+
+
+def test_a_niche_tag_is_only_compared() -> None:
+    wrong = NICHE.replace("        n += 1\n", "        n += u64(cur.tag)\n")
+    with pytest.raises(parser.ParseError, match=re.escape("Option<ptr<Node>> n'a pas d'étiquette (niche : None = 0)")):
+        parser.parse(wrong)

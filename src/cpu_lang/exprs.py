@@ -90,6 +90,8 @@ def register_structs(structs: list[s.Struct]) -> list[tuple[int, str]]:
     SUBSTRUCTS.clear()
     SHOWN.clear()
     SHOWN.update({st.name: st.instance for st in structs if st.instance})
+    NICHES.clear()
+    NICHES.update({st.name: st.niche for st in structs if st.niche is not None})
     names = {st.name for st in structs}
     for st in structs:  # known first: ptr<Node> in Node itself, or in a struct declared before
         ELEM_SIZE.setdefault(st.name, 8)
@@ -163,12 +165,20 @@ SUBSTRUCTS: dict[str, dict[str, tuple[str, int]]] = {}  # struct -> field holdin
 STRUCT_ALIGN: dict[str, int] = {}
 UNIONS: set[str] = set()  # tagged unions among STRUCTS: their variants share one offset
 SHOWN: dict[str, str] = {}  # Option__u64 -> Option<u64>: an instance of a generic union (generics.py)
+NICHES: dict[str, tuple[str, int]] = {}  # Option<ptr<T>>: no tag, ("None", 0) (enums.py, regunions.py)
 LAYOUT_METRICS = ("size", "padding", "align")
 
 
 def _register_union(st: s.Struct) -> list[tuple[int, str]]:
     """The tag at offset 0, then every variant at the first offset aligned for all of them;
     the size rounded to the largest alignment (like a C struct { tag; union { ... } })."""
+    if st.niche is not None:  # no tag: the payload alone, its spare value for the empty variant
+        (fname, kind), *_ = st.fields if st.fields[0][0] != "tag" else st.fields[1:]
+        type_of(kind)  # ptr<Node>: its size known from now on
+        STRUCTS[st.name] = {fname: (kind, 0)}
+        STRUCT_ALIGN[st.name] = ELEM_SIZE.get(kind, 8)
+        ELEM_SIZE[st.name] = ELEM_SIZE.get(kind, 8)
+        return _check_layout(st)  # laid out as a struct of one field (not in UNIONS: no tag)
     (_, tag_kind), *variants = st.fields
     errors: list[tuple[int, str]] = []
     align = 1
