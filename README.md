@@ -853,6 +853,38 @@ refusée (`Square n'implémente pas Shape ; écris impl Shape for Square { ... }
 passe que par un pointeur de fonction écrit comme tel (`h: fn(ptr<Circle>, u64) -> f64`) : là,
 `indirect_calls_per_iter` compte l'appel.
 
+### Closures passées en `comptime`
+
+Un paramètre `comptime f: fn(T) -> T` prend une fonction à la compilation : une closure, ou le
+nom d'une fonction. La closure n'est jamais appelée : chaque `f(e)` de l'instance devient une
+copie de son corps (`inline`), et sa fonction n'est pas émise.
+
+```
+fn map(comptime T: type, a: ptr<T>, n: u64, comptime f: fn(T) -> T) {
+    ...
+        var y: T = f(a[i])
+    ...
+}
+
+map(u64, a, n, |x| [k] x * k + 1)   // instance map__u64_closure1 : imul, aucun call
+map(u64, a, n, double)              // instance map__u64_double, partagée : call double
+```
+
+**Les captures sont écrites.** `[k]` dit ce que la closure copie de l'appelant ; une variable lue
+sans être listée (`lit k sans le capturer ; écris |x| [k] ...`), listée sans être lue, ou qui
+n'est pas une variable de l'appelant : des erreurs. Une variable globale ou une constante se lit
+sans capture. Une capture passe par valeur, paramètre de plus de l'instance (`f__k`) : des
+registres seulement, un tableau ou une struct est refusé (`plus que des registres`).
+
+**Une capture ne change jamais.** C'est une copie, et le corps d'une closure est une
+expression : aucune affectation ne s'y écrit (`|x| [k] k = x` ne se lit pas). Pour toucher
+l'état de l'appelant, capture un pointeur : l'écriture se voit alors, dans une fonction appelée.
+
+**Une closure ne s'échappe pas.** Dans l'instance, `f` s'appelle et rien d'autre : rangée dans une
+variable, passée ou rendue, c'est une erreur ; une closure passée ailleurs qu'à un
+`comptime f: fn(...)` aussi. Le nombre d'arguments et la signature d'une fonction nommée sont
+vérifiés contre `fn(...)`.
+
 ### `cpu-lang advise` : des réécritures proposées, jamais imposées
 
 Les passes d'un compilateur optimisant, en propositions : chaque réécriture est un diff du
@@ -4725,6 +4757,8 @@ src/cpu_lang/
   `schedule sum_f32 = sum(T = f32)`, identique à la version écrite à la main (#57)
 - [x] Interfaces statiques : `interface` + `impl`, `comptime T: Shape`, `T.area(p, i)` en appel
   direct ; `indirect_calls_per_iter == 0` (#58)
+- [x] Closures en `comptime f: fn(T) -> T` : `|x| [k] x * k` copiée sur place, captures écrites et
+  par valeur, registres seulement, jamais échappée (#59)
 - [x] Variantes par jeu d'instructions ou par cœur (`fn f() for x86_64`, `schedule g = f() for gracemont`)
 - [ ] Choix de la variante à l'exécution (type de cœur), pour un programme épinglé
 - [x] `@inline` (fonctions typées et en registres), contrat `calls_per_iter`

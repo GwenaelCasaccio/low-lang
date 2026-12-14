@@ -67,7 +67,8 @@ def inline(module: s.Module) -> tuple[s.Module, list[Diagnostic]]:
                 diags.append(d)
             body = f.body
             state.active.clear()
-        functions.append(dataclasses.replace(f, body=body))
+        if not f.closure:  # a closure (generics.py): copied in place of each call, nothing of its own
+            functions.append(dataclasses.replace(f, body=body))
     return dataclasses.replace(module, functions=functions), diags
 
 

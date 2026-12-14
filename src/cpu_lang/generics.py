@@ -15,12 +15,23 @@ bound by it, `fn total(comptime T: Shape, p: ptr<T>, n: u64)`, calls `T.area(p, 
 instance for Circle, `call Circle__area`, a direct call. An instance for a type without the
 impl is refused. Dynamic dispatch exists only as written: a function pointer.
 
+Closures (#59): `fn map(a: ptr<u64>, n: u64, comptime f: fn(u64) -> u64)` takes a function at
+compile time, a closure `map(a, n, |x| x * k)` or a function's name `map(a, n, double)`. A
+closure gets its own instance (map__closure1); each `f(e)` there is `inline map__closure1__f(e,
+f__k)`: the closure, a function of its own, always copied in place (inline.py), never called.
+The variables it reads from the caller are written, copied: `|x| [k] x * k`; one read and not
+listed, or listed and not read, is refused. They are passed by value, extra parameters of the
+instance: registers only (a scalar, a pointer), an array or a struct is refused. In the
+instance, f is only called: stored, passed on or returned, it would escape, refused. A
+function's name is called directly, its instance shared (map__double).
+
 Resolved first, before the distinct types and the enums: what follows sees only functions."""
 
 from __future__ import annotations
 
 import dataclasses
 import re
+from dataclasses import dataclass
 
 from cpu_lang import syntax as s
 
@@ -33,50 +44,177 @@ class GenericError(Exception):
         self.line = line
 
 
+@dataclass(frozen=True)
+class _Fn:
+    """What a `comptime f: fn(...)` gets: the function each f(e) becomes, its captures."""
+
+    callee: str
+    captures: tuple[tuple[str, str], ...] = ()  # (name in the caller, its type): extra parameters
+    shown: str = ""  # `|x| x * k`, or the function's name
+    closure: bool = False  # copied in place of each call (inline), not called
+
+
+def _fn_kind(kind: str) -> tuple[list[str], str | None] | None:
+    """`fn(u64,T)->T` -> (["u64", "T"], "T"); None if not a function type."""
+    m = re.fullmatch(r"fn\((.*?)\)(?:->(.+))?", kind)
+    if m is None:
+        return None
+    return ([k for k in m.group(1).split(",") if k], m.group(2))
+
+
+def _names(node: object) -> set[str]:
+    """The variables an expression reads (a, i of a[i], x)."""
+    if isinstance(node, s.Name):
+        return {node.ident}
+    found: set[str] = set()
+    if isinstance(node, (s.Index, s.Range)):
+        found.add(node.base)
+    if isinstance(node, tuple):
+        for x in node:
+            found |= _names(x)
+    elif dataclasses.is_dataclass(node) and not isinstance(node, type):
+        for fl in dataclasses.fields(node):
+            found |= _names(getattr(node, fl.name))
+    return found
+
+
+def _decls(node: object, into: dict[str, str]) -> dict[str, str]:
+    """The variables a body declares, with their types (the first declaration of a name)."""
+    if isinstance(node, s.VarDecl):
+        into.setdefault(node.name, node.kind)
+    if isinstance(node, tuple):
+        for x in node:
+            _decls(x, into)
+    elif dataclasses.is_dataclass(node) and not isinstance(node, type) and not isinstance(node, s.Closure):
+        for fl in dataclasses.fields(node):
+            _decls(getattr(node, fl.name), into)
+    return into
+
+
+def _has_closure(node: object) -> bool:
+    if isinstance(node, s.Closure):
+        return True
+    if isinstance(node, tuple):
+        return any(_has_closure(x) for x in node)
+    if dataclasses.is_dataclass(node) and not isinstance(node, type) and not isinstance(node, s.Expect):
+        return any(_has_closure(getattr(node, fl.name)) for fl in dataclasses.fields(node))
+    return False
+
+
 def instantiate(module: s.Module, builtin: frozenset[str]) -> s.Module:
     """`builtin`: the type names of the language (u64, f32, f32x8...)."""
     generic = {f.name: f for f in module.functions if any(p.generic for p in f.params)}
     if not generic and not module.impls and not module.interfaces:
+        if _has_closure((tuple(f.body for f in module.functions), tuple(t.body for t in module.tests))):
+            raise GenericError(_lost_closure(module), 0)
         return module
     types = builtin | {st.name for st in module.structs} | {e.name for e in module.enums}
     types |= {d.name for d in module.distincts}
+    scalars = builtin | {e.name for e in module.enums} | {d.name for d in module.distincts}
+    plain = {f.name: f for f in [*module.functions, *module.externs] if f.name not in generic}
     interfaces, methods, implemented = _impls(module, types)
+    plain |= {f.name: f for impl in module.impls for f in impl.functions}
     for gf in generic.values():
         for p in gf.params:
-            if p.generic and p.kind != "type" and p.kind not in interfaces:
+            if p.generic and p.kind != "type" and p.kind not in interfaces and _fn_kind(p.kind) is None:
                 raise GenericError(
-                    f"{gf.name} : comptime {p.name}: {p.kind} : ni `type` ni une interface"
+                    f"{gf.name} : comptime {p.name}: {p.kind} : ni `type` ni une interface ni `fn(...)`"
                     + (f" ({', '.join(interfaces)})" if interfaces else ""),
                     p.line,
                 )
     made: dict[str, s.Function] = {}  # name -> instance, in creation order
     pending: list[str] = []
     called: set[str] = set()  # instances a call names (the others: the base of a schedule only)
+    closures: list[s.Function] = []  # each closure, a function of its own (copied by inline.py)
+    scope: dict[str, str] = {}  # the variables of the body being rewritten, and their types
+    where = [""]  # the function or test being rewritten
 
-    def instance(name: str, args: list[str], line: int) -> str:
+    def instance(name: str, args: list[str], line: int, fns: dict[str, _Fn] | None = None) -> str:
         g = generic[name]
-        params = [p.name for p in g.params if p.generic]
+        params = [p.name for p in g.params if p.generic and _fn_kind(p.kind) is None]
         for t in args:
             if t not in types:
                 raise GenericError(f"{name}({', '.join(args)}, ...) : '{t}' n'est pas un type", line)
-        for p, t in zip((p for p in g.params if p.generic), args, strict=True):
+        fns = fns or {}
+        missing = [p.name for p in g.params if p.generic and _fn_kind(p.kind) is not None and p.name not in fns]
+        if missing:  # a schedule: no function to give
+            raise GenericError(f"{name} : {', '.join(missing)} est une fonction comptime, donnée à l'appel", line)
+        for p, t in zip((p for p in g.params if p.generic and _fn_kind(p.kind) is None), args, strict=True):
             if p.kind != "type" and (p.kind, t) not in implemented:
                 raise GenericError(
                     f"{name}({', '.join(args)}, ...) : {t} n'implémente pas {p.kind} "
                     f"(comptime {p.name}: {p.kind}) ; écris `impl {p.kind} for {t} {{ ... }}`",
                     line,
                 )
-        new = f"{name}__{'_'.join(args)}"
+        parts = [*args, *(fn.callee.rsplit("__", 1)[0].rsplit("__", 1)[-1] if fn.closure else fn.callee
+                           for fn in fns.values())]  # fmt: skip
+        new = f"{name}__{'_'.join(parts)}"
         if new not in made:
             if len(made) >= MAX_INSTANCES:
                 raise GenericError(f"{name} : plus de {MAX_INSTANCES} instances (une récursion sur les types ?)", line)
             mapping = dict(zip(params, args, strict=True))
             bounds = {p.name: interfaces.get(p.kind) for p in g.params if p.generic}
-            made[new] = _substituted(g, new, mapping, bounds)
+            made[new] = _substituted(g, new, mapping, bounds, fns)
             pending.append(new)
         return new
 
-    def body(stmts: tuple[s.Stmt, ...], line: int) -> tuple[s.Stmt, ...]:
+    def function_arg(call: s.FnCall, k: int, p: s.Param, sig: tuple[list[str], str | None], line: int) -> _Fn:
+        """The argument k of `call`, for `comptime p: fn(...)`: a closure or a function's name."""
+        a, (kinds, ret) = call.args[k], sig
+        want = f"fn({', '.join(kinds)})" + (f" -> {ret}" if ret else "")
+        if isinstance(a, s.Name) and a.ident in plain:
+            f = plain[a.ident]
+            got = f"fn({', '.join(q.kind for q in f.params)})" + (f" -> {f.ret}" if f.ret else "")
+            if got != want:
+                raise GenericError(f"{call}: {a.ident} est {got}, {p.name} veut {want}", line)
+            return _Fn(a.ident, shown=a.ident)
+        if not isinstance(a, s.Closure):
+            raise GenericError(
+                f"{call}: {p.name} est une fonction comptime : une closure (|x| ...) ou le nom d'une fonction", line
+            )
+        if len(a.params) != len(kinds):
+            raise GenericError(f"{call}: {a} prend {len(a.params)} argument(s), {p.name} est {want}", line)
+        if ret is None:
+            raise GenericError(f"{call}: {a} : une closure rend une valeur, {p.name} est {want} (sans résultat)", line)
+        read = sorted(c for c in _names(a.body) - set(a.params) if c in scope)  # globals: seen from anywhere
+        unlisted = [c for c in read if c not in a.captures]
+        if unlisted:
+            listed = ", ".join([*a.captures, *unlisted])
+            raise GenericError(
+                f"{call}: {a} lit {', '.join(unlisted)} sans le capturer ; "
+                f"écris |{', '.join(a.params)}| [{listed}] ...",
+                line,
+            )
+        for c in a.captures:
+            if c not in scope:
+                raise GenericError(f"{call}: {a} capture {c}, qui n'est pas une variable de {where[0]}", line)
+            if c not in read:
+                raise GenericError(f"{call}: {a} capture {c} sans le lire", line)
+        captures = []
+        for c in a.captures:
+            kind = scope[c]
+            if not (kind in scalars or kind.startswith(("ptr<", "index<", "fn("))):
+                raise GenericError(
+                    f"{call}: {a} capture {c}: {kind}, plus que des registres ; passe un pointeur ou un champ", line
+                )
+            captures.append((c, kind))
+        number = len(closures) + 1
+        callee = f"{call.fn}__closure{number}__{p.name}"
+        params = tuple(s.Param(x, t, a.line) for x, t in zip(a.params, kinds, strict=True))
+        params += tuple(s.Param(c, kind, a.line) for c, kind in captures)
+        body = rewrite(a.body, line)
+        assert not isinstance(body, (tuple, s.Closure)) and dataclasses.is_dataclass(body)
+        returned = s.Return(body, a.line)  # type: ignore[arg-type]
+        closures.append(s.Function(callee, params, (returned,), a.line, ret=ret, closure=True))
+        return _Fn(callee, tuple(captures), str(a), closure=True)
+
+    def body(
+        stmts: tuple[s.Stmt, ...], line: int, params: tuple[s.Param, ...] = (), name: str = ""
+    ) -> tuple[s.Stmt, ...]:
+        where[0] = name
+        scope.clear()
+        scope.update({p.name: p.kind for p in params})
+        _decls(stmts, scope)
         out = rewrite(stmts, line)
         assert isinstance(out, tuple)
         return out
@@ -90,15 +228,36 @@ def instantiate(module: s.Module, builtin: frozenset[str]) -> s.Module:
                 names = ", ".join(f"{p.name}: {p.kind}" for p in g.params)
                 raise GenericError(f"{node}: {node.fn} prend {len(g.params)} argument(s) ({names})", line)
             args = []
+            fns: dict[str, _Fn] = {}
             for k in positions:
-                a = node.args[k]
+                a, p = node.args[k], g.params[k]
+                if (sig := _fn_kind(p.kind)) is not None:
+                    continue
                 if not isinstance(a, s.Name):
                     raise GenericError(f"{node}: l'argument {k + 1} de {node.fn} est un type (comptime)", line)
                 args.append(a.ident)
+            mapping = dict(zip((p.name for k, p in enumerate(g.params) if k in positions and
+                                _fn_kind(p.kind) is None), args, strict=True))  # fmt: skip
+            for k in positions:
+                a, p = node.args[k], g.params[k]
+                if (sig := _fn_kind(p.kind)) is not None:
+                    fns[p.name] = function_arg(node, k, p, _typed(sig, mapping), line)
+            for k, a in enumerate(node.args):
+                if k not in positions and isinstance(a, s.Closure):
+                    raise GenericError(
+                        f"{node}: l'argument {k + 1} de {node.fn} n'est pas une fonction comptime : "
+                        f"une closure ne se passe qu'à un `comptime f: fn(...)`",
+                        line,
+                    )
             rest = tuple(rewrite(a, line) for k, a in enumerate(node.args) if k not in positions)
-            name = instance(node.fn, args, line)
+            rest += tuple(s.Name(c) for fn in fns.values() for c, _ in fn.captures)
+            name = instance(node.fn, args, line, fns)
             called.add(name)
             return dataclasses.replace(node, fn=name, args=rest)  # type: ignore[arg-type]
+        if isinstance(node, s.Closure):
+            raise GenericError(
+                f"{node} : une closure ne se passe qu'à un paramètre `comptime f: fn(...)` d'un générique", line
+            )
         if isinstance(node, s.FnCall) and node.fn in methods:  # Circle.area(p, i): the method, directly
             return dataclasses.replace(node, fn=methods[node.fn], args=rewrite(node.args, line))  # type: ignore[arg-type]
         if isinstance(node, s.Name) and node.ident in generic:
@@ -117,15 +276,15 @@ def instantiate(module: s.Module, builtin: frozenset[str]) -> s.Module:
     for f in [*module.functions, *impl_functions]:
         if f.name in generic:
             continue
-        functions.append(dataclasses.replace(f, body=body(f.body, f.line)))
-    tests = [dataclasses.replace(t, body=body(t.body, t.line)) for t in module.tests]
+        functions.append(dataclasses.replace(f, body=body(f.body, f.line, f.params, f.name)))
+    tests = [dataclasses.replace(t, body=body(t.body, t.line, name=f"test {t.name}")) for t in module.tests]
     schedules: list[s.Schedule] = []
     for sc in module.schedules:
         g = generic.get(sc.function)
         if g is None:
             schedules.append(sc)
             continue
-        params = [p.name for p in g.params if p.generic]
+        params = [p.name for p in g.params if p.generic and _fn_kind(p.kind) is None]
         given = dict(sc.args)
         missing = [p for p in params if p not in given]
         if missing:
@@ -138,11 +297,29 @@ def instantiate(module: s.Module, builtin: frozenset[str]) -> s.Module:
         schedules.append(dataclasses.replace(sc, function=name, args=rest))
     while pending:  # an instance may call other generics, now with concrete types
         name = pending.pop(0)
-        made[name] = dataclasses.replace(made[name], body=body(made[name].body, made[name].line))
+        made[name] = dataclasses.replace(
+            made[name], body=body(made[name].body, made[name].line, made[name].params, name)
+        )
     instances = [f if f.name in called else dataclasses.replace(f, base_only=True) for f in made.values()]
     return dataclasses.replace(
-        module, functions=[*functions, *instances], schedules=schedules, tests=tests, impls=[], interfaces=[]
+        module, functions=[*functions, *instances, *closures], schedules=schedules, tests=tests, impls=[],
+        interfaces=[]
+    )  # fmt: skip
+
+
+def _typed(sig: tuple[list[str], str | None], mapping: dict[str, str]) -> tuple[list[str], str | None]:
+    """`fn(T) -> T` with T = u64: (["u64"], "u64")."""
+    if not mapping:
+        return sig
+    words = re.compile(r"(?<![A-Za-z0-9_.])(" + "|".join(map(re.escape, mapping)) + r")(?![A-Za-z0-9_])")
+    kinds, ret = sig
+    return [words.sub(lambda m: mapping[m.group(1)], k) for k in kinds], (
+        words.sub(lambda m: mapping[m.group(1)], ret) if ret else None
     )
+
+
+def _lost_closure(module: s.Module) -> str:
+    return "une closure ne se passe qu'à un paramètre `comptime f: fn(...)` d'un générique (aucun ici)"
 
 
 def _impls(
@@ -201,16 +378,36 @@ def _impls(
 
 
 def _substituted(
-    g: s.Function, name: str, mapping: dict[str, str], bounds: dict[str, s.Interface | None]
+    g: s.Function,
+    name: str,
+    mapping: dict[str, str],
+    bounds: dict[str, s.Interface | None],
+    fns: dict[str, _Fn] | None = None,
 ) -> s.Function:
     """g with its type parameters written as `mapping` says, without them: the instance `name`.
-    `T.area(...)`, T bound by an interface: the type's method, Circle__area."""
+    `T.area(...)`, T bound by an interface: the type's method, Circle__area. `f(e)`, f a
+    comptime function: its function, the closure copied in place (`inline`), its captures
+    passed as the instance's extra parameters `f__k`."""
+    fns = fns or {}
     words = re.compile(r"(?<![A-Za-z0-9_.])(" + "|".join(map(re.escape, mapping)) + r")(?![A-Za-z0-9_])")
 
     def kind(text: str) -> str:
-        return words.sub(lambda m: mapping[m.group(1)], text)
+        return words.sub(lambda m: mapping[m.group(1)], text) if mapping else text
 
     def sub(node: object) -> object:
+        if isinstance(node, s.FnCall) and node.fn in fns:
+            fn = fns[node.fn]
+            arity = len(_fn_kind(next(p.kind for p in g.params if p.name == node.fn))[0])  # type: ignore[index]
+            if len(node.args) != arity:
+                raise GenericError(f"{node}: {node.fn} prend {arity} argument(s)", g.line)
+            args = (*sub(node.args), *(s.Name(f"{node.fn}__{c}") for c, _ in fn.captures))  # type: ignore[misc]
+            return s.FnCall(fn.callee, args, mode="inline" if fn.closure else node.mode)
+        if isinstance(node, s.Name) and node.ident in fns:
+            raise GenericError(
+                f"{g.name} : {node.ident} s'échappe ; une fonction comptime ne s'appelle que, "
+                f"{node.ident}(x) : ni rangée, ni passée, ni rendue",
+                g.line,
+            )
         if isinstance(node, s.FnCall) and "." in node.fn and node.fn.split(".", 1)[0] in mapping:
             param, method = node.fn.split(".", 1)
             bound = bounds.get(param)
@@ -239,7 +436,8 @@ def _substituted(
         return node
 
     params = tuple(dataclasses.replace(p, kind=kind(p.kind)) for p in g.params if not p.generic)
-    shown = ", ".join(f"{k} = {v}" for k, v in mapping.items())
+    params += tuple(s.Param(f"{f}__{c}", k, g.line) for f, fn in fns.items() for c, k in fn.captures)
+    shown = ", ".join([*(f"{k} = {v}" for k, v in mapping.items()), *(f"{k} = {fn.shown}" for k, fn in fns.items())])
     body = sub(g.body)
     assert isinstance(body, tuple)
     return dataclasses.replace(
