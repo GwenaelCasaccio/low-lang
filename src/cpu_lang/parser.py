@@ -912,6 +912,13 @@ class _ToSyntax(Transformer[Token, s.Module]):
             check is not None, layout,
         )  # fmt: skip
 
+    def type_param(self, meta: Meta, ch: list[Token]) -> s.Param:
+        name, kind = ch
+        if str(kind) != "type":
+            raise ParseError(f"comptime {name}: {kind} : un paramètre comptime est un type (`comptime {name}: type`)",
+                             meta.line, meta.column)  # fmt: skip
+        return s.Param(str(name), "type", meta.line, generic=True)
+
     def param_layout(self, meta: Meta, ch: list[Token]) -> str:
         return str(ch[0])
 
@@ -1272,14 +1279,15 @@ def select_variants(module: s.Module, machine: variants.Machine | None = None) -
 
 
 def expand_module(module: s.Module, machine: variants.Machine | None = None) -> s.Module:
-    from cpu_lang import distinct, enums  # noqa: PLC0415
+    from cpu_lang import distinct, enums, exprs, generics  # noqa: PLC0415
     from cpu_lang.comptime import ComptimeError, expand  # noqa: PLC0415  (comptime imports this module)
 
     module, _ = select_variants(module, machine)  # already done by the caller that shows the warnings
     try:
-        module = distinct.resolve(module)  # first: what follows sees only the base types
+        module = generics.instantiate(module, frozenset(exprs.TYPES))  # first: then only functions
+        module = distinct.resolve(module)  # what follows sees only the base types
         return expand(enums.resolve(module))  # before the folding: match arms still name their variants
-    except (ComptimeError, distinct.DistinctError) as e:
+    except (ComptimeError, distinct.DistinctError, generics.GenericError) as e:
         raise ParseError(str(e), e.line, 1) from None
 
 

@@ -773,6 +773,7 @@ class Param:
     # `p: ptr<Sample> layout(L)`: aos (as written) or soa (a pointer per field), planning.py; before
     # it, the name written (a comptime choice, or aos / soa)
     layout: str | None = None
+    generic: bool = False  # `comptime T: type`: a type given at the call, `sum(f32, a, n)` (generics.py)
 
 
 @dataclass(frozen=True)
@@ -796,6 +797,8 @@ class Function:
     same_as: str | None = None  # @same_as(dot_ref): its cost must be that of dot_ref (equivalence.py)
     sites: tuple[tuple[int, str, str], ...] = ()  # bounds(check): (line, a[i], rule or why kept), slices.py
     ranges: tuple[tuple[str, int, int], ...] = ()  # (k, lo, hi): k an index<lo..hi>, now a u64 (ranged.py)
+    instance: str | None = None  # `sum(T = f32)`: the generic and the types it is an instance of (generics.py)
+    base_only: bool = False  # an instance no call names, the base of a schedule: dropped once it is made
 
 
 @dataclass(frozen=True)
