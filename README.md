@@ -987,6 +987,59 @@ partagerait.
 `mut` porte seulement sur un pointeur ; une fonction `extern` n'en a pas, puisque rien ne
 vérifierait son corps. Sans `mut`, rien ne change ; un `noalias` écrit à la main reste une
 hypothèse.
+### Générateurs : `gen fn`, `yield`, `for (x in g(...))`
+
+Un générateur rend ses valeurs une à une par `yield`. Il n'y a ni async ni ordonnanceur : il
+tourne seulement dans la boucle qui le parcourt (conception complète :
+`docs/conception-coroutines.md`).
+
+```
+gen fn range(a: u64, b: u64) -> u64 {
+    var i: u64 = a
+    while (i < b) {
+        yield i
+        i += 1
+    }
+}
+
+fn total(n: u64) -> u64 {
+    var s: u64 = 0
+    for (x in range(0, n)) {
+        s += x
+    }
+    return s
+}
+```
+
+**La boucle est fusionnée.** Le corps du générateur est copié à la place de la boucle. Ses
+paramètres deviennent des variables (`range.1.a`), et chaque `yield e` devient le corps de la
+boucle, avec `x = e`. Quand `yield` rend une variable du générateur et que la boucle ne
+modifie pas `x`, `x` est cette variable : aucune copie. `total` donne alors exactement
+l'assembleur d'une boucle `while` écrite à la main. Il n'y a ni frame, ni état, ni appel, et
+le générateur lui-même n'est pas émis. L'assembleur le dit :
+
+```
+total:
+    # for (x in range(0, n)) : fusionné, aucune frame
+```
+
+- `break` sort du générateur entier ; `continue` reprend juste après le `yield` ; `return`
+  sort de la fonction qui contient la boucle.
+- Dans le générateur, un `return` seul le termine. Il rend ses valeurs par `yield`, donc
+  `return v` est refusé.
+- **Le coût se voit.** Le corps de la boucle est copié une fois par `yield` : `corps copié 2
+  fois (un par yield de pairs)`.
+- Un générateur peut en parcourir un autre (`for (x in range(0, n))` dans un `gen fn`), mais
+  pas lui-même. Les paramètres `comptime` marchent comme ailleurs : `iota(u32, n)` fusionne
+  l'instance `iota__u32`.
+- **Refusé :**
+  - un `yield` hors d'un `gen fn` ;
+  - un type rendu qui ne tient pas en registre (rends un pointeur) ;
+  - un générateur appelé comme une fonction (`var s: u64 = range(0, n)`) ;
+  - `for (x in f(...))` quand `f` n'est pas un générateur.
+
+La frame gardée par l'appelant et `next(&g)`, qui rend un `Option<T>` par une machine à
+états, viendront ensuite.
 
 ### `cpu-lang advise` : des réécritures proposées, jamais imposées
 
@@ -4866,6 +4919,8 @@ src/cpu_lang/
   (`@branch(taken = 0.01)`), niches montrées par `layout` (#62)
 - [x] Emprunts légers : `dst: mut ptr<f32>`, `noalias` déduit et annoncé, double emprunt et emprunt
   non prouvé refusés à l'appel, rien ne s'échappe (#63)
+- [ ] Générateurs (#65) : `gen fn`, `yield`, `for (x in g(...))` fusionné sans frame (fait) ;
+  frame visible par `layout` et `next(&g)` (à venir)
 - [x] Variantes par jeu d'instructions ou par cœur (`fn f() for x86_64`, `schedule g = f() for gracemont`)
 - [ ] Choix de la variante à l'exécution (type de cœur), pour un programme épinglé
 - [x] `@inline` (fonctions typées et en registres), contrat `calls_per_iter`

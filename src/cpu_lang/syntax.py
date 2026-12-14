@@ -485,6 +485,32 @@ class For:
 
 
 @dataclass(frozen=True)
+class Yield:
+    """`yield e` in a `gen fn`: e handed to the loop that runs the generator (generators.py)."""
+
+    value: Expr
+    line: int
+
+    def __str__(self) -> str:
+        return f"yield {self.value}"
+
+
+@dataclass(frozen=True)
+class GenFor:
+    """`for (x in range(0, n)) { ... }`: replaced by a copy of the generator's body, the loop's
+    body at each of its yields (generators.py). Nothing after the parse sees it."""
+
+    var: str
+    call: FnCall
+    body: tuple[Stmt, ...]
+    expects: tuple[Expect, ...]
+    line: int
+
+    def __str__(self) -> str:
+        return f"for ({self.var} in {self.call})"
+
+
+@dataclass(frozen=True)
 class Break:
     """Leaves the innermost loop (a jump after it)."""
 
@@ -777,6 +803,8 @@ type Stmt = (
     | For
     | Break
     | Continue
+    | Yield
+    | GenFor
     | Assert
     | Match
     | Goto
@@ -830,6 +858,8 @@ class Function:
     ranges: tuple[tuple[str, int, int], ...] = ()  # (k, lo, hi): k an index<lo..hi>, now a u64 (ranged.py)
     instance: str | None = None  # `sum(T = f32)`: the generic and the types it is an instance of (generics.py)
     closure: bool = False  # `|x| [k] x * k` (generics.py): only copied by inline.py, then dropped
+    fused: tuple[str, ...] = ()  # `for (x in range(0, n)) : fusionné, ...`: shown in the assembly
+    generator: bool = False  # `gen fn`: its body runs only inside a `for (x in g(...))` (generators.py)
     base_only: bool = False  # an instance no call names, the base of a schedule: dropped once it is made
 
 

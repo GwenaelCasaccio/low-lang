@@ -2027,8 +2027,10 @@ def lower(f: s.Function, signatures: dict[str, s.Function], globals_: dict[str, 
     if fn.trap_used:  # the overflow trap: SIGTRAP
         fn.place(f".L{f.name}_overflow")
         fn.emit("brk", ImmOp(1))
-    ir = IrFunction(f.name, body, f.line, source=f.source, module=f.module, ret=f.ret, instance=f.instance,
-                    borrows=tuple(p.name for p in f.params if p.mut))  # fmt: skip
+    ir = IrFunction(
+        f.name, body, f.line, source=f.source, module=f.module, ret=f.ret, instance=f.instance, fused=f.fused,
+        borrows=tuple(p.name for p in f.params if p.mut),
+    )  # fmt: skip
     ir.sites = f.sites
     ir.same_as = f.same_as
     ir.cold = [
@@ -2096,6 +2098,7 @@ def generate(
         if f.instance is not None:
             out.append(f"    // instance de {f.instance}")
         out += [f"    // {b} : noalias, déduit de mut (emprunt exclusif, vérifié à chaque appel)" for b in f.borrows]
+        out += [f"    // {note}" for note in f.fused]
         number = files.get(os.path.realpath(f.source) if f.source else debug or "")
         stubs: list[str] = []
         for k, (name, (where, align, line)) in enumerate(f.aligns.items() if check_align else []):

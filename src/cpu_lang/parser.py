@@ -404,7 +404,7 @@ class _ToSyntax(Transformer[Token, s.Module]):
             else:
                 ch[-1] = with_mode(ch[-1], ch[0].mode, meta.line)
             ch = ch[1:]
-        name, *params, body = ch
+        gen, name, *params, body = ch
         only = params.pop().names if params and isinstance(params[-1], _VariantFor) else ()
         ret = params.pop() if params and isinstance(params[-1], _RetType) else None
         if (line := _first_assert(body)) is not None:
@@ -414,6 +414,8 @@ class _ToSyntax(Transformer[Token, s.Module]):
             if e.metric != "in_register" and not looped:
                 raise ParseError(f"@expect({e}) avant fn : seulement in_register(...), ou un contrat de la boucle "
                                  "d'un return tail ; les autres se placent avant une boucle", e.line, 1)  # fmt: skip
+        if gen is not None and ret is None:
+            raise ParseError(f"gen fn {name} : écris le type de ce que rend yield, `-> u64`", meta.line, 1)
         values = tuple((k, v) for k, v in items if isinstance(v, int))
         contents = tuple((k, v) for k, v in items if isinstance(v, s.Distribution))
         return s.Function(
@@ -430,6 +432,7 @@ class _ToSyntax(Transformer[Token, s.Module]):
             inline=inline,
             align_loops=align_loops,
             same_as=same_as,
+            generator=gen is not None,
         )
 
     def variant_for(self, meta: Meta, ch: list[Token]) -> _VariantFor:
@@ -696,6 +699,15 @@ class _ToSyntax(Transformer[Token, s.Module]):
     def cfor_stmt(self, meta: Meta, ch: list[Any]) -> s.For:
         *expects, init, cond, step, body = ch
         return s.For(init, cond, step, body, (*expects, *_branch_expects(body)), meta.line)
+
+    def gen_for(self, meta: Meta, ch: list[Any]) -> s.GenFor:
+        k = next(i for i, c in enumerate(ch) if not isinstance(c, s.Expect))
+        expects, (var, fn, *args), body = ch[:k], ch[k:-1], ch[-1]
+        call = s.FnCall(str(fn), tuple(a for a in args if a is not None))
+        return s.GenFor(str(var), call, body, (*expects, *_branch_expects(body)), meta.line)
+
+    def yield_stmt(self, meta: Meta, ch: list[Any]) -> s.Yield:
+        return s.Yield(ch[0], meta.line)
 
     def break_stmt(self, meta: Meta, ch: list[Any]) -> s.Break:
         return s.Break(meta.line)
@@ -1353,7 +1365,7 @@ def select_variants(module: s.Module, machine: variants.Machine | None = None) -
 
 
 def expand_module(module: s.Module, machine: variants.Machine | None = None) -> s.Module:
-    from cpu_lang import borrows, distinct, enums, exprs, generics, regunions  # noqa: PLC0415
+    from cpu_lang import borrows, distinct, enums, exprs, generators, generics, regunions  # noqa: PLC0415
     from cpu_lang.comptime import ComptimeError, expand  # noqa: PLC0415  (comptime imports this module)
 
     module, _ = select_variants(module, machine)  # already done by the caller that shows the warnings
@@ -1361,15 +1373,13 @@ def expand_module(module: s.Module, machine: variants.Machine | None = None) -> 
         module = generics.instantiate(module, frozenset(exprs.TYPES))  # first: then only functions
         module = distinct.resolve(module)  # what follows sees only the base types
         module = enums.resolve(module)  # before the folding: match arms still name their variants
+        module = generators.fuse(module)  # for (x in range(0, n)): the generator's body copied in
         module = regunions.rewrite(module)  # Option, Result in registers: their tags still names
         return expand(borrows.check(module))  # mut: checked on the functions as written, noalias deduced
     except (
-        ComptimeError,
-        distinct.DistinctError,
-        generics.GenericError,
-        regunions.RegUnionError,
-        borrows.BorrowError,
-    ) as e:
+        ComptimeError, distinct.DistinctError, generics.GenericError, regunions.RegUnionError,
+        borrows.BorrowError, generators.GeneratorError,
+    ) as e:  # fmt: skip
         raise ParseError(str(e), e.line, 1) from None
 
 
