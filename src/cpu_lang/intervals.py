@@ -13,12 +13,19 @@ inside the body. An accumulator (`s += e`, e >= 0, once per turn) of a counted l
 `i += k` once per turn, n unchanged) is bounded instead by the number of turns: at most
 s0 + turns * max(e), which intervals alone cannot see (the relation between s and i).
 
+`for` loops are followed like the while they are. Under overflow(wrap) an operation whose
+exact result may leave its type wraps: its range is unknown (the exact range would be wrong),
+a mask after it bounds it again; an unsigned value unknown is anything in its type.
+A variable of type `index<lo..hi>` (ranged.py) holds lo..hi-1 wherever nothing narrower is
+known: every write to it is proven to stay there.
+
 Sound by construction, and conservative: a function with raw instructions is not analysed, a
 variable whose address is taken has its type's range everywhere, a loop with break or continue
 gives its variables their type's range. `ranges[id(stmt)]` is the environment before stmt."""
 
 from __future__ import annotations
 
+import re
 from collections.abc import Iterator
 
 from cpu_lang import syntax as s
@@ -28,10 +35,13 @@ Env = dict[str, Interval]
 
 INT_BITS = {"u8": 8, "u16": 16, "u32": 32, "u64": 64, "i8": 8, "i16": 16, "i32": 32, "i64": 64}
 PASSES = 3  # loop passes before widening
+INDEX = re.compile(r"index<(\d+)\.\.(\d+)>")  # index<0..64>, its bounds resolved (ranged.py)
 
 
 def type_range(kind: str | None) -> Interval | None:
     """The values of an integer type; None for anything else."""
+    if kind is not None and (m := INDEX.fullmatch(kind)):
+        return int(m.group(1)), int(m.group(2)) - 1
     if kind not in INT_BITS:
         return None
     bits = INT_BITS[kind]
@@ -104,12 +114,45 @@ class Ranges:
             self.block(f.body, env)
 
     # --- values -----------------------------------------------------------------------
+    def held(self, v: str, env: Env) -> Interval | None:
+        """What v holds: its range in env; an index<lo..hi> holds lo..hi-1 anyway."""
+        if v in env:
+            return env[v]
+        kind = self.kinds.get(v)
+        return type_range(kind) if kind is not None and INDEX.fullmatch(kind) else None
+
+    def value_at(self, e: s.Expr, st: object, mode: str | None = None) -> Interval | None:
+        """The range of e before statement st (None: unknown, or st not followed); `mode`: the
+        overflow mode to compute it in (default: st's)."""
+        env = self.ranges.get(id(st))
+        if env is None:
+            return None
+        saved, self.mode = self.mode, [mode or self.modes.get(id(st), "wrap")]
+        try:
+            return self.value(e, env)
+        finally:
+            self.mode = saved
+
+    def kind_of(self, e: object) -> str | None:
+        """The integer type an expression computes in (operands share one: no implicit mixing)."""
+        match e:
+            case s.Name(v):
+                kind = self.kinds.get(v)
+                return "u64" if kind is not None and INDEX.fullmatch(kind) else kind
+            case s.Convert(kind, _):
+                return kind
+            case s.Index(base, _, None):
+                return _element(self.kinds.get(base, ""))
+            case s.BinOp(_, lhs, rhs):
+                return self.kind_of(lhs) or self.kind_of(rhs)
+        return None
+
     def value(self, e: s.Expr, env: Env) -> Interval | None:
         match e:
             case s.Imm(v):
                 return v, v
             case s.Name(v):
-                return env.get(v) if v not in self.pinned else type_range(self.kinds.get(v))
+                return self.held(v, env) if v not in self.pinned else type_range(self.kinds.get(v))
             case s.Convert(kind, arg):
                 r, t = self.value(arg, env), type_range(kind)
                 return r if r is not None and t is not None and fits(r, kind) else t
@@ -117,7 +160,15 @@ class Ranges:
                 elem = _element(self.kinds.get(base, ""))
                 return type_range(elem)
             case s.BinOp(op, lhs, rhs):
-                return self.binop(op, self.value(lhs, env), self.value(rhs, env))
+                a, b = self.value(lhs, env), self.value(rhs, env)
+                if a is None and (unsigned := self.kind_of(e)) is not None and unsigned.startswith("u"):
+                    a = type_range(unsigned)  # unsigned, unknown: anything in its type (x % 64, x >> 58)
+                r = self.binop(op, a, b)
+                if r is not None and op in ("+", "-", "*", "<<") and self.mode[-1] == "wrap":
+                    held = self.kind_of(e)  # may wrap: the exact range is not what it holds
+                    if held is not None and type_range(held) is not None and not fits(r, held):
+                        return None
+                return r
         return None
 
     @staticmethod
@@ -195,12 +246,12 @@ class Ranges:
         if isinstance(x, s.BinOp) and x.op == "+" and isinstance(x.rhs, s.Imm) and self.mode[-1] == "check":
             shift = x.rhs.value  # x + c past its check: did not wrap
             x = x.lhs
-        if not isinstance(x, s.Name) or x.ident not in env or x.ident in self.pinned:
+        if not isinstance(x, s.Name) or x.ident in self.pinned or (held := self.held(x.ident, env)) is None:
             return env
         r = self.value(other, env)
         if r is None:
             return env
-        lo, hi = env[x.ident]
+        lo, hi = held
         match op:
             case "<":
                 hi = min(hi, r[1] - shift - 1)
@@ -263,7 +314,14 @@ class Ranges:
                 return self.loop(st, cond, body, env, test_first=True)
             case s.Loop(body, cond):
                 return self.loop(st, cond, body, env, test_first=False)
-        written = _assigned(st)  # anything else: what it writes is unknown
+            case s.For(init, cond, step, body):
+                after = self.stmt(init, env)
+                return self.loop(st, cond, (*body, step), after, test_first=True) if after is not None else None
+        return self.unknown(st, env)
+
+    def unknown(self, st: object, env: Env) -> Env:
+        """A statement not followed: what it writes is unknown, its inner ranges too."""
+        written = _assigned(st)
         if written:
             self.blank(st)
         return {v: r for v, r in env.items() if v not in written}
@@ -274,7 +332,13 @@ class Ranges:
             self.ranges.pop(id(n), None)
 
     def loop(
-        self, st: s.While | s.Loop, cond: object, body: tuple[s.Stmt, ...], env: Env, *, test_first: bool
+        self,
+        st: s.While | s.Loop | s.For,
+        cond: object,
+        body: tuple[s.Stmt, ...],
+        env: Env,
+        *,
+        test_first: bool,
     ) -> Env | None:
         written = _assigned(body)
         jumps = any(isinstance(n, (s.Break, s.Continue, s.Goto)) for n in _nodes(body))
@@ -325,7 +389,7 @@ class Ranges:
         return self.refine(head, cond, False)
 
     def accumulators(
-        self, st: s.While | s.Loop, cond: object, body: tuple[s.Stmt, ...], env: Env
+        self, st: s.While | s.Loop | s.For, cond: object, body: tuple[s.Stmt, ...], env: Env
     ) -> dict[str, tuple[Interval, Interval]]:
         """Variables of a counted loop that only grow, by `v += e` (e >= 0) once per turn: their
         range inside the body (before the turn's addition: at most turns - 1 done) and at its

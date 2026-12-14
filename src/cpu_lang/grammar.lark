@@ -90,6 +90,7 @@ kind: NAME                            // a type or a register
     | NAME "<" kind ">"  -> ptr_kind  // ptr<f32>: pointer to f32 elements; ptr<ptr<u8>>: to pointers
                                       // slice<f32>: a (ptr, len) pair, two registers (slices.py)
     | "[" kind ";" (INT | NAME) "]" -> array_kind  // [f32; 64]: an array (on the stack, or a global)
+    | NAME "<" (INT | NAME) DOTDOT (INT | NAME) ">" -> range_kind  // index<0..64>: a u64 in 0..63 (ranged.py)
 
 section: "{" _NL stmt* "}"  // the body of a lock: a block whose closing line is kept (the release)
 block: "{" _NL stmt* "}"

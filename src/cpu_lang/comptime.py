@@ -70,11 +70,15 @@ def expand(module: s.Module) -> s.Module:
     constants in every function; a function that uses a global array gets a pointer to it.
     Defers first, copied before the exits (defer.py); slices next: their (pointer, length) parts
     are what the loops below see (slices.py)."""
-    from cpu_lang import defer, slices  # noqa: PLC0415
+    from cpu_lang import defer, ranged, slices  # noqa: PLC0415
 
     try:
         module = defer.rewrite(module)  # first: no pass below sees a defer
     except defer.DeferError as e:
+        raise ComptimeError(str(e), e.line) from None
+    try:
+        module = ranged.rewrite(module)  # index<lo..hi> proven, then a u64 like any other
+    except ranged.RangeError as e:
         raise ComptimeError(str(e), e.line) from None
     try:
         module = slices.rewrite(module)

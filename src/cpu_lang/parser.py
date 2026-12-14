@@ -814,6 +814,13 @@ class _ToSyntax(Transformer[Token, s.Module]):
         kinds = [str(p) for p in params if p is not None]
         return f"fn({','.join(kinds)})" + (f"->{ret}" if ret is not None else "")
 
+    def range_kind(self, meta: Meta, ch: list[Any]) -> str:
+        base, lo, _, hi = ch
+        if str(base) != "index":
+            msg = f"'{base}<{lo}..{hi}>' : seul index<lo..hi> prend une plage"
+            raise ParseError(msg, meta.line, meta.column)
+        return f"index<{lo}..{hi}>"
+
     def ptr_kind(self, meta: Meta, ch: list[Any]) -> str:
         base, elem = ch
         if str(base) not in ("ptr", "slice"):
