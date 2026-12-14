@@ -132,7 +132,10 @@ def expand(module: s.Module) -> s.Module:
         body = _with_globals(_block(f.body, consts, numbers, _params(f)), module.globals, f)
         if sc.expects:
             body = _replace_expects(body, sc.expects)
-        functions.append(dataclasses.replace(f, name=sc.name, body=body, same_as=None))  # other constants: other costs
+        functions.append(  # other constants: other costs
+            dataclasses.replace(f, name=sc.name, body=body, same_as=None, base_only=False)
+        )
+    functions = [f for f in functions if not f.base_only]  # a generic's instance made for its schedules alone
     return dataclasses.replace(module, functions=functions, schedules=[])
 
 

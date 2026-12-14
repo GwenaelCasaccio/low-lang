@@ -205,6 +205,8 @@ def generate(
                 out.append(f"    .file {files[path]} {_quoted(path)}")
     for f in program.functions:
         out += ["", f"    .globl {f.name}", f"    .type {f.name}, @function", "    .p2align 6", f"{f.name}:"]
+        if f.instance is not None:
+            out.append(f"    # instance de {f.instance}")
         if debug is not None:
             out.append("    .cfi_startproc")
             # the callee does not preserve these (System V): in the caller's frame, gdb says

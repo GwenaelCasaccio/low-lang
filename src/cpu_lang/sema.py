@@ -1737,6 +1737,7 @@ def _x86(module: s.Module, diags: list[Diagnostic], avx512: bool) -> tuple[Progr
             p.name: t.pointee for p in f.params if (t := exprs.type_of(p.kind)) is not None and t.pointee is not None
         }
         ir.module = f.module
+        ir.instance = f.instance
         places = exprs.arg_locations(f.params)
         for p in f.params:
             where = p.pin or places.get(p.name)

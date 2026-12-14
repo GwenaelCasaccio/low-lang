@@ -789,6 +789,35 @@ $ cpu-lang explore soa.cl -f weighted --set L=aos,soa      // p[i].scale = p[i].
 Sur 4 Mi éléments, la boucle est limitée par la mémoire : en `aos`, chaque élément fait venir
 ses 32 octets, `tag` compris ; en `soa`, seulement les 24 des trois champs lus ou écrits.
 
+### Génériques par `comptime`
+
+Un paramètre `comptime T: type` rend une fonction générique. Elle n'est jamais compilée telle
+quelle : chaque appel nomme ses types, et reçoit l'**instance** où `T` est écrit à leur place,
+partout (déclarations, conversions `T(x)`, `size_of(T)`, résultat). Une instance par jeu de
+types, partagée par tous les appels qui le nomment ; aucune table de méthodes, rien ne se
+décide à l'exécution.
+
+```
+fn sum(comptime T: type, a: ptr<T>, n: u64) -> T {
+    var s: T = T(0)
+    ...
+}
+
+var x: u64 = sum(u64, a, n)       // call sum__u64
+var y: f64 = sum(f64, b, n)       // call sum__f64
+
+@expect(cycles_per_iter <= 5)
+schedule sum_f32 = sum(T = f32)   // une instance nommée, avec ses contrats
+```
+
+L'instance est une fonction comme une autre, visible comme un `schedule` : l'assembleur dit ce
+qu'elle est (`sum__f64:` puis `# instance de sum(T = f64)`), le rapport la simule à part.
+Elle se compile exactement comme la version écrite à la main (même assembleur, vérifié par les
+tests). Un générique peut en appeler un autre (`total(T, a, n)` dans `mean`) ; une struct est
+un type comme un autre (`bytes(P, n)`, `size_of(T)`). Une valeur à la place d'un type, un
+nombre d'arguments faux, l'adresse d'un générique (`u64(sum)` : une instance en a une,
+`sum__u64`), un schedule sans type : des erreurs.
+
 ### `cpu-lang advise` : des réécritures proposées, jamais imposées
 
 Les passes d'un compilateur optimisant, en propositions : chaque réécriture est un diff du
@@ -4657,6 +4686,8 @@ src/cpu_lang/
   boucle analysée sans eux ; contrats `*_cycles_per_iter` et `indirect_calls_per_iter` (#55)
 - [x] Choix de planification nommés : `comptime D = table`, `match lower(D)` (table, tree, chain),
   `p: ptr<S> layout(L)` (aos, soa : un pointeur par champ), `schedule` et `explore` (#56)
+- [x] Génériques par `comptime T: type` : une instance par jeu de types à l'appel (`sum__f32`),
+  `schedule sum_f32 = sum(T = f32)`, identique à la version écrite à la main (#57)
 - [x] Variantes par jeu d'instructions ou par cœur (`fn f() for x86_64`, `schedule g = f() for gracemont`)
 - [ ] Choix de la variante à l'exécution (type de cœur), pour un programme épinglé
 - [x] `@inline` (fonctions typées et en registres), contrat `calls_per_iter`
