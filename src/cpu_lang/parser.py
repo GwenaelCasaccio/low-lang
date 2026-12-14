@@ -551,6 +551,12 @@ class _ToSyntax(Transformer[Token, s.Module]):
     def section(self, meta: Meta, ch: list[s.Stmt | list[s.Stmt]]) -> tuple[tuple[s.Stmt, ...], int]:
         return self.block(meta, ch), meta.end_line
 
+    def defer_stmt(self, meta: Meta, ch: list[Any]) -> s.Defer:
+        return s.Defer(ch[0], meta.line)
+
+    def defer_call(self, meta: Meta, ch: list[Any]) -> s.Defer:
+        return s.Defer((ch[0],), meta.line)
+
     def overflow_block(self, meta: Meta, ch: list[Any]) -> list[s.Stmt]:
         mode, body = ch
         return [s.OverflowMode(_overflow_mode(mode, meta), meta.line), *body, s.OverflowMode("end", meta.line)]
@@ -1273,6 +1279,8 @@ def _not_in_section(body: tuple[s.Stmt, ...], in_loop: bool = False) -> str | No
                 return "un return (le verrou ne serait pas rendu)"
             case s.Goto():
                 return "un goto (le verrou ne serait pas rendu)"
+            case s.Defer():
+                return "un defer (il passerait après la libération du verrou)"
             case s.Break() | s.Continue() if not in_loop:
                 return "un break / continue (le verrou ne serait pas rendu)"
             case s.CallStmt():
