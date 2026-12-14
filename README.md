@@ -1198,6 +1198,37 @@ $ cpu-lang advise examples/advise.cl
     prise (`&x`), ni sous `@overflow(check)`, ni dans une fonction avec de l'assembleur ou des
     `goto`. Une initialisation constante morte (`var last: u64 = 0`) est laissée : elle ne
     coûte rien. L'exemple de `tests/test_advise.py` : 3,01 → 1,00 cycle par tour simulé ;
+  - **un prefetch** : dans `while (i < n) { …; i += 1 }`, une lecture `a[j]` après
+    `var j = idx[i]` (j non réécrit, ni `a` ni `idx` écrits par la boucle) vient d'une ligne
+    que les prefetchers matériels ne devinent pas. En tête du corps :
+
+    ```
+    if (64 < n - i) {
+        var suivant0: u64 = idx[i + 64]
+        prefetcht0 [a + suivant0*8]
+    }
+    ```
+
+    Le `prefetcht0` se retire aussitôt, son fill buffer attend la ligne, et `a[j]` la trouve
+    dans le L1 64 tours plus tard. La distance : la latence de la DRAM divisée par les cycles
+    simulés d'un tour, en puissance de 2 de 8 à 64. Le test `64 < n - i` ne lit jamais `idx`
+    au-delà de `n`, et ne déborde pas (`i < n`). Un prefetch ne fait jamais de faute, même
+    vers une adresse invalide. Pas de proposition si la boucle n'a pas cette forme : sans
+    borne, `idx[i + 64]` pourrait lire hors du tableau. Rien sur aarch64 (pas de
+    `prefetcht0`), ni pour un élément de structure (pas d'échelle de `lea`). `scattered`
+    (`examples/advise.cl`, 16 384 lectures au hasard dans 32 Mio, dix multiplications par
+    élément), par tour :
+
+    | | simulé | mesuré (`--method tsc`) |
+    |---|---|---|
+    | Golden Cove | 11,6 → 10,6 | 11,2 → 10,0 |
+    | Gracemont | 34,6 → 32,1 | 53,4 → 31,4 |
+
+    À 65 536 lectures : 13,6 → 10,0 et 69,0 → 31,6 mesurés.
+
+    Le modèle voit le sens du gain mais le sous-estime : il sous-estime la boucle sans
+    prefetch (#212 pour Gracemont). Sur une simple somme (`s += a[idx[i]]`), le gain mesuré
+    est faible (−4 % et −11 %), et la proposition n'en montre pas ;
 - **Le gain est celui du modèle** : la réécriture est compilée et ses boucles simulées à
   côté de celles du source tel qu'il est écrit. La table montre la boucle qu'elle change le
   plus. Un gain nul se montre aussi : lire `p[i].value` une fois ne change rien ici, les
@@ -4313,6 +4344,10 @@ src/cpu_lang/
 - [x] `advise` : fission d'une boucle qui déborde des registres (#172) ; mesurée sans gain,
   le modèle des spills sur Gracemont à recaler (#188)
 - [x] `advise` : un `while` élément par élément devient un `for` vectorisé (#16)
+- [x] `advise` : un `prefetcht0` 8 à 64 tours en avance devant une lecture `a[idx[i]]` (#32)
+- [x] Modèle mémoire : le harnais ne recopie plus un tampon que l'appel ne modifie pas, streamer
+  limité à 32 pages, parcours de table en nombre limité, prefetch logiciel retiré tout de
+  suite (#183)
 - [ ] prédicteur simulé : il n'apprend pas des données rejouées d'un appel à l'autre ; le
   vrai, si (`clipped` : 13,2 simulés, 3,35 mesurés) (#160)
 - [ ] `bench --method pmu` : le noyau ignore les `@data` (motif fixe, scalaires à 0) ; une

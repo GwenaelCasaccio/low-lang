@@ -115,11 +115,11 @@ def test_the_example_four_rewrites_checked() -> None:
     assert sorted(set(kinds)) == [
         "alignement", "chargement", "chaud/froid", "constante", "déroulage", "dévirtualisation", "fission",
         "froid", "fusion", "idiome", "inline", "invariant", "lecture invariante", "niche", "noalias", "plage",
-        "réduction de force", "sans branchement", "spécialisation", "sroa", "struct", "table", "tableaux",
-        "vectorisation", "version", "échange",
+        "prefetch", "réduction de force", "sans branchement", "spécialisation", "sroa", "struct", "table",
+        "tableaux", "vectorisation", "version", "échange",
     ]  # fmt: skip
-    assert kinds.count("déroulage") == 26  # scaled_sum, weighted, tens, stamps, spread, moments, axpy, two_passes,
-    # col_sum, checked_total, two_stats, copied
+    assert kinds.count("déroulage") == 28  # scaled_sum, weighted, tens, stamps, spread, moments, axpy, two_passes,
+    # col_sum, checked_total, two_stats, copied, scattered
     assert found[0].rewrite.kind == "idiome" and found[0].gain > 0.9  # above: count, 14.8 -> 0.12 per element
     assert found[1].rewrite.kind == "idiome" and found[1].gain > 0.9  # total_bits: popcount, 34 -> 1.0
     assert found[2].rewrite.kind == "table" and found[2].gain > 0.8  # costs: 26.4 -> 2.0
@@ -140,6 +140,8 @@ def test_the_example_four_rewrites_checked() -> None:
     (arrays,) = [a for a in found if a.rewrite.kind == "tableaux"]
     assert arrays.ok and arrays.checked == "✔ 1 test(s)" and arrays.gain > 0.1  # 2.31 -> 2.00, its test rewritten
     assert "    assert(weighted(p_value, p_weight, 2) == 600 + 37 + 44 + 24 + 1 + 8)\n" in arrays.rewrite.text
+    (prefetch,) = [a for a in found if a.rewrite.kind == "prefetch"]  # scattered: 11.6 -> 10.6 (measured 11.2 -> 10.0)
+    assert prefetch.rewrite.function == "scattered" and prefetch.ok and prefetch.gain > 0.05
     struct = next(a for a in found if a.rewrite.kind == "struct")
     assert "test" in struct.checked and "@data" not in struct.checked  # the layout changes what @data means
 
@@ -2080,6 +2082,45 @@ def test_ranges_that_do_not_suffice_are_left_alone() -> None:
     assert not any("i += 4" in t for t in proposed(loose))  # i < n: i + 4 may pass 2^64
     big = base.replace("a[i] & 255", "a[i] & 8589934591").replace("b[i] & 255", "b[i] & 8589934591")
     assert not any("x * y" in t for t in proposed(big))  # 2^33 * 2^33: beyond 64 bits
+
+
+GATHER = """
+@data(n = 64, m = 4096, idx = uniform(0, 4095))
+fn gather(a: ptr<u64>, idx: ptr<u64>, n: u64, m: u64) -> u64 {
+    var s: u64 = 0
+    var i: u64 = 0
+    while (i < n) {
+        var j: u64 = idx[i]
+        s += a[j]
+        i += 1
+    }
+    return s
+}
+"""
+
+
+def test_a_prefetch_is_proposed_only_where_idx_stays_within_n() -> None:
+    def proposed(src: str) -> list[advise.Rewrite]:
+        module = parser.parse(src, expand=False)
+        original = advise._compile(src, Path("g.cl"), GC, None)
+        return list(advise.prefetches(module, src.splitlines(), original, GC))
+
+    (rw,) = proposed(GATHER)
+    assert rw.kind == "prefetch" and rw.level == "sûre"
+    distance = int(rw.title.split(" itérations")[0].rsplit(" ", 1)[1])
+    assert 8 <= distance <= 64 and distance & (distance - 1) == 0  # latency / cycles per turn, a power of two
+    assert (
+        f"        if ({distance} < n - i) {{\n"
+        f"            var suivant0: u64 = idx[i + {distance}]\n"
+        "            prefetcht0 [a + suivant0*8]\n"
+        "        }\n"
+        "        var j: u64 = idx[i]\n"
+    ) in rw.text
+    # idx[i + D] read only while D < n - i: not when the loop is not `while (i < n) { ... i += 1 }`
+    assert not proposed(GATHER.replace("i += 1", "i += 2"))
+    assert not proposed(GATHER.replace("while (i < n)", "while (i != n)"))
+    assert not proposed(GATHER.replace("        s += a[j]\n", "        j += 1\n        s += a[j]\n"))  # j moved
+    assert not proposed("target aarch64\n" + GATHER)  # no prefetcht0
 
 
 DEVIRT_PARAMS = """
