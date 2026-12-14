@@ -9,6 +9,7 @@ instructions that change are those of the loop body.
 
 from __future__ import annotations
 
+import functools
 import os
 import shutil
 import subprocess
@@ -20,7 +21,7 @@ from pathlib import Path
 from cpu_lang import codegen
 from cpu_lang.ir import IrFunction, IrInstr, IrLoop, MemOp, Program, RegOp
 from cpu_lang.registers import any_reg_info, reg_info
-from cpu_lang.sim import LoopReport, analyze_loop
+from cpu_lang.sim import LoopReport, analyze_loop, interp
 from cpu_lang.target import TARGETS
 from cpu_lang.uarch.model import Uarch
 
@@ -377,7 +378,6 @@ def _iterations(program: Program, fn: IrFunction, loop: IrLoop) -> int:
 def _harness_args(fn: IrFunction) -> tuple[list[int], list[int], list[tuple[str, bytes, int]]]:
     """Per System V position: kind (0 value, 1 global, 2 buffer, 3 inside a buffer) and value; the buffers (name,
     contents, page offset). As `interp.setup` places them for the simulation."""
-    import struct  # noqa: PLC0415
 
     from cpu_lang.sim import interp  # noqa: PLC0415
 
@@ -409,24 +409,33 @@ def _harness_args(fn: IrFunction) -> tuple[list[int], list[int], list[tuple[str,
         elif name in by_name:
             b = by_name[name]
             elem = fn.elems.get(name) or _access_size(fn, fn.entry_regs.get(name, reg)) or 8
-            pointee = fn.pointees.get(name, "u64")
-            out = bytearray()
-            for k in range(b.length):
-                address = b.base + k * elem
-                if pointee in ("f32", "f64"):
-                    v = b.float_value(address, elem)
-                    out += struct.pack("<f" if elem == 4 else "<d", 0.0 if v is None else v)
-                else:
-                    raw = b.value(address, elem)
-                    out += (raw or 0).to_bytes(elem, "little")
+            floating = fn.pointees.get(name, "u64") in ("f32", "f64")
             kinds[pos], values[pos] = 2, len(buffers)
-            buffers.append((name, bytes(out), fn.data.get(f"{name}.offset", 0) % 4096))
+            buffers.append((name, _buffer_bytes(b, elem, floating), fn.data.get(f"{name}.offset", 0) % 4096))
     names = [b[0] for b in buffers]
     for pos, target, at in aliased:  # kind 3: buffer index (high 32 bits) and byte offset (low 32)
         if target not in names or not 0 <= at < 1 << 32:
             raise BenchError(f"{fn.name}: @data, '{target}' n'a pas de tampon (ou décalage négatif)")
         kinds[pos], values[pos] = 3, names.index(target) << 32 | at
     return kinds, values, buffers
+
+
+@functools.lru_cache(maxsize=64)
+def _buffer_bytes(b: interp.Buffer, elem: int, floating: bool) -> bytes:
+    """A buffer's contents as the simulation reads them, element after element: built once per
+    buffer (advise compiles a file once per rewrite; uniform() over 4 Mi elements takes seconds)."""
+    import struct  # noqa: PLC0415
+
+    out = bytearray()
+    for k in range(b.length):
+        address = b.base + k * elem
+        if floating:
+            v = b.float_value(address, elem)
+            out += struct.pack("<f" if elem == 4 else "<d", 0.0 if v is None else v)
+        else:
+            raw = b.value(address, elem)
+            out += (raw or 0).to_bytes(elem, "little")
+    return bytes(out)
 
 
 _ACCESS_BITS = {"byte": 8, "word": 16, "dword": 32, "qword": 64}

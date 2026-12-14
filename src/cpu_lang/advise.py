@@ -24,6 +24,8 @@ from __future__ import annotations
 import dataclasses
 import difflib
 import itertools
+import multiprocessing
+import os
 import re
 import shutil
 import subprocess
@@ -35,7 +37,7 @@ from pathlib import Path
 
 from cpu_lang import alias, bench, codegen, dataflow, effects, exprs, parser, reprint, sema, testing, variants
 from cpu_lang import syntax as s
-from cpu_lang.ir import LabelOp, Level, Program
+from cpu_lang.ir import IrFunction, LabelOp, Level, Program
 from cpu_lang.sim import analyze_loop, layout
 from cpu_lang.sim.analysis import spill_accesses
 from cpu_lang.target import TARGETS, select
@@ -3037,9 +3039,12 @@ class Compiled:
     taken: dict[tuple[str, int], float] = field(default_factory=dict)  # (function, if line) -> share true
 
 
-def _compile(text: str, path: Path, ua: Uarch, functions: set[str] | None) -> Compiled:
+def _compile(
+    text: str, path: Path, ua: Uarch, functions: set[str] | None, reference: Compiled | None = None
+) -> Compiled:
     """Parsed, analyzed, its loops simulated (those of `functions`, all if None), its assembly: all
-    of it now, before another version is parsed (the struct layouts are global)."""
+    of it now, before another version is parsed (the struct layouts are global). `reference`: the
+    original; a function whose code is the same there keeps its costs, not simulated again."""
     module = parser.parse(text, expand=False, base=path.parent)
     machine = select(module.target, None)
     module, _ = parser.select_variants(module, variants.Machine(machine.name, ua.key))
@@ -3050,9 +3055,13 @@ def _compile(text: str, path: Path, ua: Uarch, functions: set[str] | None) -> Co
     costs: dict[tuple[str, int], float] = {}
     misses: dict[tuple[str, int], float] = {}
     taken: dict[tuple[str, int], float] = {}
+    asm = codegen.generate(program)
+    same = _same_code(reference.asm, asm) if reference is not None else set()
     for fn in program.functions:
         if (fn.module is not None and functions is None) or (functions is not None and fn.name not in functions):
             continue  # a function of an imported module: only when named (a call that replaces a loop)
+        if reference is not None and fn.name in same and _reused(reference, fn, costs, misses, taken):
+            continue
         for loop in fn.loops():
             try:
                 r = analyze_loop(fn, loop, ua, SIMULATED, program=program)
@@ -3074,7 +3083,27 @@ def _compile(text: str, path: Path, ua: Uarch, functions: set[str] | None) -> Co
                 harness[fn.name] = bench._harness_args(fn)
             except Exception as e:
                 harness[fn.name] = str(e)
-    return Compiled(program, codegen.generate(program), costs, harness, misses, taken)
+    return Compiled(program, asm, costs, harness, misses, taken)
+
+
+def _reused(
+    reference: Compiled,
+    fn: IrFunction,
+    costs: dict[tuple[str, int], float],
+    misses: dict[tuple[str, int], float],
+    taken: dict[tuple[str, int], float],
+) -> bool:
+    """A function with the same code as in the reference: its costs taken from there, their lines
+    moved by the function's own shift (its loops must sit at the same places in it)."""
+    old = reference.program.function(fn.name)
+    if old is None:
+        return False
+    delta = fn.line - old.line
+    if [loop.line for loop in old.loops()] != [loop.line - delta for loop in fn.loops()]:
+        return False
+    for mine, theirs in ((costs, reference.costs), (misses, reference.misses), (taken, reference.taken)):
+        mine.update({(name, line + delta): v for (name, line), v in theirs.items() if name == fn.name})
+    return True
 
 
 def _outcomes(path: Path, text: str) -> list[tuple[str, bool]] | str:
@@ -3085,6 +3114,34 @@ def _outcomes(path: Path, text: str) -> list[tuple[str, bool]] | str:
     if any(d.level is Level.ERROR for d in diags):
         return "les tests ne compilent pas"
     return [(o.name, o.ok) for o in outcomes]
+
+
+_BLOCK = re.compile(r"^\s*\.globl (\S+)\n(?:.*\n)*?\s*\.size \1, \.-\1\n", re.MULTILINE)
+_COMMENT = re.compile(r"\s*(?:#|//) .*$", re.MULTILINE)
+
+
+def _same_code(old: str, new: str) -> set[str]:
+    """The functions whose code is the same in both assemblies, and that of every function they
+    name (calls, addresses), comments aside (they carry the source lines, shifted by a rewrite):
+    called on the same data, they give the same result. Empty when anything else differs (the
+    data sections, a global's contents)."""
+
+    def split(asm: str) -> tuple[dict[str, str], str]:
+        blocks = {m.group(1): _COMMENT.sub("", m.group(0)) for m in _BLOCK.finditer(asm)}
+        return blocks, _COMMENT.sub("", _BLOCK.sub("", asm))
+
+    (a, rest_a), (b, rest_b) = split(old), split(new)
+    if rest_a != rest_b:
+        return set()
+    changed = {name for name in a.keys() | b.keys() if a.get(name) != b.get(name)}
+    names = re.compile(r"\b(" + "|".join(map(re.escape, sorted(a, key=len, reverse=True))) + r")\b") if a else None
+    uses = {name: set(names.findall(block)) - {name} if names else set() for name, block in a.items()}
+    while True:  # a function naming a changed one changes too
+        more = {name for name, used in uses.items() if name not in changed and used & changed}
+        if not more:
+            break
+        changed |= more
+    return set(a) - changed
 
 
 def _differ(old: Compiled, new: Compiled, name: str, rounding: bool = False) -> str | None:
@@ -3451,31 +3508,56 @@ def evaluate(path: Path, ua: Uarch, *, kinds: set[str] | None = None) -> list[Ad
     ]
     found = [r for r in found if kinds is None or r.kind in kinds]
     tests = _outcomes(path, text) if module.tests else None
-    out: list[Advice] = []
-    for rw in found:
-        advice = Advice(rw)
-        out.append(advice)
-        if rw.explanation:
-            continue  # nothing compiled, nothing checked
-        try:
-            named = None if rw.function is None else {rw.function, rw.copy or rw.function}
-            if named is not None and rw.callee is not None:
-                named.add(rw.callee[0])
-            new = _compile(rw.text, path, ua, named)
-        except (AdviseError, parser.ParseError) as e:
-            advice.error = str(e)
-            continue
-        advice.before, advice.after = _best(original, new, rw)
-        if rw.callee is not None:
-            advice.before, advice.after = _called(original, new, rw, ua)
-        if rw.loop is not None and (cycles := new.costs.get(rw.loop)) is not None:
-            advice.created = LoopCost(*rw.loop, cycles)
-        if rw.diagnostic is not None:
-            advice.checked = "diagnostic, non vérifié"
-            continue
-        _check(advice, path, original, new, tests)
+    global _JOB  # noqa: PLW0603 (read by the forked workers: nothing to send them)
+    _JOB = (found, path, ua, original, tests)
+    workers = min(len(found), _workers())
+    if workers > 1:  # each rewrite compiled, simulated and checked alone: in parallel
+        with multiprocessing.get_context("fork").Pool(workers) as pool:
+            out = pool.map(_evaluate_one, range(len(found)), chunksize=1)
+    else:
+        out = [_evaluate_one(k) for k in range(len(found))]
+    _JOB = None
     out.sort(key=lambda a: (a.rewrite.explanation, a.error is not None, a.ok is False, -a.gain))
     return out
+
+
+type _Job = tuple[list[Rewrite], Path, Uarch, Compiled, list[tuple[str, bool]] | str | None]
+_JOB: _Job | None = None
+
+
+def _workers() -> int:
+    """Processes for the rewrites: CPU_LANG_JOBS, or the CPUs this process may run on."""
+    if (jobs := os.environ.get("CPU_LANG_JOBS")) is not None:
+        return max(1, int(jobs))
+    return len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else os.cpu_count() or 1
+
+
+def _evaluate_one(k: int) -> Advice:
+    """The k-th rewrite of the current evaluation, compiled, simulated and checked."""
+    assert _JOB is not None
+    found, path, ua, original, tests = _JOB
+    rw = found[k]
+    advice = Advice(rw)
+    if rw.explanation:
+        return advice  # nothing compiled, nothing checked
+    try:
+        named = None if rw.function is None else {rw.function, rw.copy or rw.function}
+        if named is not None and rw.callee is not None:
+            named.add(rw.callee[0])
+        new = _compile(rw.text, path, ua, named, original)
+    except (AdviseError, parser.ParseError) as e:
+        advice.error = str(e)
+        return advice
+    advice.before, advice.after = _best(original, new, rw)
+    if rw.callee is not None:
+        advice.before, advice.after = _called(original, new, rw, ua)
+    if rw.loop is not None and (cycles := new.costs.get(rw.loop)) is not None:
+        advice.created = LoopCost(*rw.loop, cycles)
+    if rw.diagnostic is not None:
+        advice.checked = "diagnostic, non vérifié"
+        return advice
+    _check(advice, path, original, new, tests)
+    return advice
 
 
 COPY_UNIT = {"x86_64": 4, "aarch64": 32}  # std.mem.copy_u8's first loop, costed per f32 (a `for`) / per turn (32 o)
@@ -3533,8 +3615,9 @@ def _check(
     if not advice.rewrite.layout:
         compared = 0
         gaps: list[str] = []
+        same = _same_code(old.asm, new.asm)
         for name in old.harness:
-            why = _differ(old, new, name, advice.rewrite.rounding)
+            why = None if name in same else _differ(old, new, name, advice.rewrite.rounding)
             if why is not None and why.startswith("≈"):
                 gaps.append(f"{name} {why}")
                 why = None
@@ -3543,7 +3626,10 @@ def _check(
                 return
             compared += why is None
         if compared:
-            done.append(f"{compared} fonction(s) sur leurs @data")
+            unchanged = len(same & old.harness.keys())
+            done.append(
+                f"{compared} fonction(s) sur leurs @data" + (f" ({unchanged} au même code)" if unchanged else "")
+            )
         if gaps:
             done.append("écart relatif " + ", ".join(gaps))
     advice.ok = bool(done) or None
