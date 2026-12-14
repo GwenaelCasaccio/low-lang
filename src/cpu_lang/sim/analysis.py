@@ -301,6 +301,7 @@ class LoopReport:
     footprint: icache.CodeFootprint | None = None
     decoded_windows: int = 0  # 64-byte windows needing more uop cache ways than the core has
     checks: tuple[str, ...] = ()  # bounds(check) in the loop's lines: each access, its rule or why kept
+    copies: tuple[str, ...] = ()  # whole struct copies in the loop: `l. 9 : @copy p[i] = q[i]  [struct Big : ...]`
     cold: icache.ColdPass | None = None  # first execution: code lines missed and front-end stall, once
     l1i_misses_per_iter: float = 0.0
     other_cores: list[Expect] = field(default_factory=list)  # contracts of another microarchitecture
@@ -944,6 +945,7 @@ def analyze_loop(
         l1i_misses_per_iter=fetch.misses / iterations if fetch is not None else 0.0,
         decoded_windows=len({window for window, _ in ways.values()}),
         checks=_checks(fn, loop),
+        copies=tuple(f"l. {i.line} : {i.origin or i.source}" for i in loop.instrs() if i.copy),
     )  # fmt: skip
 
     metrics = {
@@ -961,6 +963,8 @@ def analyze_loop(
             for i in li.instrs
             if i.branch is not None and i.branch.profile is not None and i.branch.profile.bounds
         ),
+        # whole structs copied per iteration (@expect(copies_per_iter == 0): none in the loop)
+        "copies_per_iter": sum(w for li, w in zip(body, weights, strict=True) for i in li.instrs if i.copy),
     }
     shape = vector_shape(loop)
     metrics["vector_bits"] = float(shape.bits)

@@ -16,6 +16,7 @@ METRICS = frozenset({
     "cycles_per_iter", "cycles_per_element", "uops_per_iter", "l1_misses_per_iter", "mispredicts_per_iter",
     "spills_per_iter", "footprint_kib", "calls_per_iter",
     "checks_per_iter",  # bounds checks executed per iteration (bounds(check), slices.py)
+    "copies_per_iter",  # whole structs copied per iteration (@copy, a parameter `v: Big copy`)
     "branches_per_iter",  # conditional branches executed per iteration, the loop's own included
     # renaming: partial writes merged with the old register, inputs read only for their upper
     # bits (vcvtsi2ss x, x, rax without vxorps), uops removed at rename (zero idioms, moves)
@@ -142,6 +143,7 @@ class IrInstr:
     # `return tail g(x)`: the jmp to g that replaces call + ret. The epilogue goes before it as
     # before a ret; g's ret returns to our caller (tailcall.py)
     tail: bool = False
+    copy: int = 0  # the first load of a whole struct copy: its size in bytes (copies_per_iter)
 
 
 @dataclass(frozen=True)
