@@ -1489,12 +1489,37 @@ def analyze(module: s.Module, *, avx512: bool = False, target: Target = X86_64) 
     return _x86(module, diags, avx512)
 
 
+def check_same_as(module: s.Module) -> list[tuple[int, str, s.Function]]:
+    """`@same_as(ref)`: ref is another function of the program, with the same parameters (kinds,
+    in order) and the same result, so that both run on the same @data (equivalence.py)."""
+    out: list[tuple[int, str, s.Function]] = []
+    by_name = {f.name: f for f in module.functions}
+
+    def sign(f: s.Function) -> str:
+        return f"{f.name}({', '.join(p.kind for p in f.params)})" + (f" -> {f.ret}" if f.ret else "")
+
+    for f in module.functions:
+        if f.same_as is None:
+            continue
+        ref = by_name.get(f.same_as)
+        where = f"@same_as({f.same_as})"
+        if f.same_as == f.name:
+            out.append((f.line, f"{where} : {f.name} se compare à une autre fonction, pas à elle-même", f))
+        elif ref is None:
+            out.append((f.line, f"{where} : pas de fonction '{f.same_as}'", f))
+        elif [p.kind for p in f.params] != [p.kind for p in ref.params] or f.ret != ref.ret:
+            out.append((f.line, f"{where} : {sign(f)} et {sign(ref)} n'ont pas la même signature "
+                                "(les mêmes @data pour les deux)", f))  # fmt: skip
+    return out
+
+
 def front(module: s.Module) -> tuple[s.Module, list[Diagnostic]]:
     """What every target shares: struct layouts, size_of, function pointers, structs by value,
     calls and divisions out of the conditions."""
     diags: list[Diagnostic] = [
         Diagnostic(Level.ERROR, line, msg) for line, msg in exprs.register_structs(module.structs)
     ]
+    diags += [Diagnostic(Level.ERROR, line, msg, file=f.source) for line, msg, f in check_same_as(module)]
     module, folded = exprs.fold_sizes(module)  # size_of(Node), align_of(Node): constants
     for line, msg, f in folded:
         diags.append(Diagnostic(Level.ERROR, line, msg, file=f.source))
@@ -1674,6 +1699,7 @@ def _x86(module: s.Module, diags: list[Diagnostic], avx512: bool) -> tuple[Progr
         body = _with_entry_moves(body, fn.alloc, fn, f.line, f.params)
         ir = IrFunction(f.name, body, f.line, dict(fn.names), params, dict(f.data), dict(f.contents), allocated)
         ir.loop_align = f.align_loops or 16  # codegen.LOOP_ALIGN_LOG2
+        ir.same_as = f.same_as
         ir.sites = f.sites
         ir.cold = [
             (b[0].name, b[-1].name) for b in fn.cold_blocks if isinstance(b[0], IrLabel) and isinstance(b[-1], IrLabel)

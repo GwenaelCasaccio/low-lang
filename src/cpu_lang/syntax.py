@@ -766,6 +766,7 @@ class Function:
     only: tuple[str, ...] = ()  # `fn f() for x86_64`: a variant, for these targets or cores (variants.py)
     inline: bool = False  # @inline: its calls are replaced by a copy of its body (inline.py)
     align_loops: int | None = None  # @align_loops(32): its loops start on that boundary (16 by default)
+    same_as: str | None = None  # @same_as(dot_ref): its cost must be that of dot_ref (equivalence.py)
     sites: tuple[tuple[int, str, str], ...] = ()  # bounds(check): (line, a[i], rule or why kept), slices.py
 
 

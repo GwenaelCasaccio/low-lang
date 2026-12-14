@@ -106,7 +106,7 @@ def expand(module: s.Module) -> s.Module:
         body = _with_globals(_block(f.body, consts, dict(sc.args), _params(f)), module.globals, f)
         if sc.expects:
             body = _replace_expects(body, sc.expects)
-        functions.append(dataclasses.replace(f, name=sc.name, body=body))
+        functions.append(dataclasses.replace(f, name=sc.name, body=body, same_as=None))  # other constants: other costs
     return dataclasses.replace(module, functions=functions, schedules=[])
 
 
