@@ -134,6 +134,9 @@ def simulate(
     mispredicted = mispredicted or set()
     fe = FrontEnd(stream, units(body, spans), ua, source, mispredicted, fetch=fetch, ways=ways)
     branch_at = [branch_uop(li) for li in body]
+    # software prefetches (prefetcht0, prfm): retired once their line is asked for, the fill
+    # buffer alone waits for it (in the ROB, a gather's prefetch held it as long as the miss)
+    software = [bool(li.instrs) and li.instrs[0].mnemonic.startswith(("prefetch", "prfm")) for li in body]
     idq: deque[int] = deque()  # stream positions waiting for rename
     idq_uops = 0
     waiting: int | None = None  # stream position of a mispredicted branch the front-end stopped after
@@ -228,6 +231,8 @@ def simulate(
                 fill_buffers.append(u.complete)
             if walk:
                 walkers.append(cycle + walk_cycles)
+            if software[u.inst.idx] and u.uop.kind is UopKind.LOAD:
+                u.complete = min(u.complete, cycle + l1_latency + (walk_cycles if walk else 0))
         scheduler = [u for u in scheduler if u.dispatch is None]
 
         # --- rename -----------------------------------------------------------

@@ -1811,6 +1811,12 @@ par élément quel que soit U (ports).
      3,34, pour 2,65 / 3,89 mesuré ;
    - chaque load reçoit dans le pipeline la latence du niveau qui l'a servi, avec 16 miss L1 en
      vol au maximum (fill buffers) ;
+   - un **prefetch logiciel** (`prefetcht0`, `prfm`) se retire dès que sa ligne est demandée ;
+     seul son fill buffer attend la ligne. Dans un gather au corps long (10 multiplications
+     par élément lu), le ROB ne tient que quelques itérations, et un `prefetcht0` 32
+     itérations en avance cache les défauts : depuis la DRAM, 39,0 → 20,2 cycles mesurés sur
+     Golden Cove (30,9 → 20,4 simulés), 108 → 34,7 sur Gracemont (65,8 → 43,0). Retenu dans
+     le ROB jusqu'à l'arrivée de sa ligne, il ne cachait rien (Gracemont : 63 → 61 simulés) ;
    - une **borne de bande passante** par niveau (octets par itération / octets par cycle). Le
      pipeline ne modélise pas le débit, donc le résultat annoncé est le maximum des deux. Une
      ligne modifiée qui quitte un niveau est réécrite dans le suivant, sur le même lien : une
