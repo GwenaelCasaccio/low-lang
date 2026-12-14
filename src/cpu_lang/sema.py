@@ -1490,13 +1490,38 @@ def analyze(module: s.Module, *, avx512: bool = False, target: Target = X86_64) 
 
 
 def check_same_as(module: s.Module) -> list[tuple[int, str, s.Function]]:
-    """`@same_as(ref)`: ref is another function of the program, with the same parameters (kinds,
-    in order) and the same result, so that both run on the same @data (equivalence.py)."""
+    """`@same_as(ref)`: ref is another function of the program that both run on the same @data
+    (equivalence.py): as many parameters, of the same types in order. A parameter written as a
+    register (`a: rdi`, a function written by hand) takes the place of the one facing it: the
+    register where the ABI passes it. The result: the same type, or none declared on the side
+    written in registers (it leaves it in rax)."""
     out: list[tuple[int, str, s.Function]] = []
     by_name = {f.name: f for f in module.functions}
 
     def sign(f: s.Function) -> str:
         return f"{f.name}({', '.join(p.kind for p in f.params)})" + (f" -> {f.ret}" if f.ret else "")
+
+    def by_hand(f: s.Function) -> bool:
+        return any(exprs.type_of(p.kind) is None for p in f.params)
+
+    def place(where: str | int | None) -> str | None:
+        info = reg_info(where) if isinstance(where, str) else None
+        return info.canonical if info is not None else None
+
+    def clash(f: s.Function, ref: s.Function) -> str | None:
+        if len(f.params) != len(ref.params):
+            return f"{len(f.params)} paramètre(s) contre {len(ref.params)}"
+        abi = (exprs.arg_locations(f.params), exprs.arg_locations(ref.params))
+        for p, q in zip(f.params, ref.params, strict=True):
+            typed = (exprs.type_of(p.kind) is not None, exprs.type_of(q.kind) is not None)
+            if typed == (True, True) and p.kind != q.kind:
+                return f"{p.name}: {p.kind} contre {q.name}: {q.kind}"
+            at = [abi[k].get(x.name) if typed[k] else x.kind for k, x in enumerate((p, q))]  # `a: rdi`: rdi
+            if typed != (True, True) and place(at[0]) != place(at[1]):
+                return f"{p.name} arrive dans {at[0]}, {q.name} dans {at[1]}"
+        if f.ret != ref.ret and not (f.ret is None and by_hand(f)) and not (ref.ret is None and by_hand(ref)):
+            return f"résultat {f.ret or 'aucun'} contre {ref.ret or 'aucun'}"
+        return None
 
     for f in module.functions:
         if f.same_as is None:
@@ -1507,9 +1532,8 @@ def check_same_as(module: s.Module) -> list[tuple[int, str, s.Function]]:
             out.append((f.line, f"{where} : {f.name} se compare à une autre fonction, pas à elle-même", f))
         elif ref is None:
             out.append((f.line, f"{where} : pas de fonction '{f.same_as}'", f))
-        elif [p.kind for p in f.params] != [p.kind for p in ref.params] or f.ret != ref.ret:
-            out.append((f.line, f"{where} : {sign(f)} et {sign(ref)} n'ont pas la même signature "
-                                "(les mêmes @data pour les deux)", f))  # fmt: skip
+        elif (why := clash(f, ref)) is not None:
+            out.append((f.line, f"{where} : {sign(f)} et {sign(ref)} ne prennent pas les mêmes @data ({why})", f))
     return out
 
 
