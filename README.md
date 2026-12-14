@@ -157,6 +157,7 @@ garde environ 47 tours en vol (512 uops dans le ROB) et 15 défauts ensemble, le
 | variable | `var acc: ymm0` : un nom = un registre physique, vérifié sans alias |
 | variable typée | `var acc: f32x8 = 0` (registre choisi par l'allocateur), `var i: i64 in rcx` (type + registre) ; paramètres `fn f(p: ptr, n: i64)` |
 | planification | `schedule dot8 = dot(U = 8)` : la fonction avec d'autres valeurs de ses constantes comptime de tête |
+| équivalence | `@same_as(dot_4acc)` avant fn : le coût de la version écrite à la main, simulé boucle par boucle et mesuré par appel |
 | répétition | `comptime U = 4`, `comptime for k in 0..U { var acc#k: f32x8 = 0 }` : copié à la compilation ; `acc#r#q` → `acc1_0`, `acc#r#0` → `acc1_0` (un nombre vaut pour lui-même) |
 | alignement des boucles | `@align_loops(32)` avant `fn` : chaque boucle de la fonction commence sur une frontière de 32 octets (16 par défaut ; 16, 32 ou 64), dans l'assembleur et dans la disposition simulée ; x86-64 |
 | pointeur typé | `a: ptr<f32>`, `a[i + 8]` → `[a + i*4 + 32]` ; `a: ptr<f32> align 32` (hypothèse vérifiée) ; `dst: ptr<f32> noalias` (aucun autre paramètre n'atteint sa mémoire) |
@@ -189,7 +190,8 @@ renvoie un vecteur 256 bits : avertissement).
 
 Le langage bas niveau reste le socle : chaque expression se traduit en instructions par
 des **règles fixes** (pas d'optimiseur), et le résultat est montré à côté de la source.
-`examples/expr.cl` réécrit `sum`, `dot_4acc` et `dot_8acc` ainsi, et obtient les mêmes cycles.
+`examples/expr.cl` réécrit `sum`, `dot_4acc` et `dot_8acc` ainsi, et obtient les mêmes cycles
+(vérifié par `@same_as(dot_4acc)`, voir [le critère d'admission](#critère-dadmission-du-haut-niveau--same_as)).
 
 ```
 fn dot(a: ptr, b: ptr, n: u64) {        // a → rdi, b → rsi, n → rdx (ABI System V)
@@ -594,6 +596,56 @@ fn dot(a: ptr, b: ptr, n: u64) {        // a → rdi, b → rsi, n → rdx (ABI 
   constante `0` existe (pas de diffusion implicite).
 - **Visibilité** : `cpu-lang asm` écrit l'expression en commentaire au-dessus de ses
   instructions ; la table des ports du rapport l'affiche en vert au-dessus d'elles.
+
+### Critère d'admission du haut niveau : `@same_as`
+
+Le haut niveau rend le code plus court, jamais moins visible : toute décision reste écrite,
+nommée par un paramètre, ou garantie par un contrat. Une construction n'entre dans le langage
+que si elle remplit quatre conditions :
+
+1. **Dépliage fixe et affichable.** Elle se traduit par des règles fixes en cpu-lang bas niveau,
+   puis en assembleur ; le dépliage se montre, ligne par ligne.
+2. **Aucun coût caché.** Pas d'allocation, d'appel, de copie ou de vérification que le texte ne
+   dit pas.
+3. **Propriété garantie par un contrat.** Ce qu'elle promet (aucune vérification dans la boucle,
+   aucun appel indirect...) s'écrit en `@expect` et se vérifie.
+4. **Sortie toujours possible.** On peut écrire la même chose à la main, en bas niveau, à côté.
+
+Et un test d'équivalence : la version haut niveau et la version écrite à la main donnent les
+mêmes cycles, simulés et mesurés. `@same_as(ref)` avant `fn` l'écrit dans le source :
+
+```
+import dot                                 // dot_4acc(a: rdi, b: rsi, n: rdx), écrit à la main
+
+@same_as(dot_4acc)
+fn dot(a: ptr, b: ptr, n: u64) { ... }     // comptime for : U accumulateurs
+```
+
+- **Les mêmes @data.** La référence est une autre fonction du programme (importée ou non), avec
+  autant de paramètres, des mêmes types dans l'ordre. Un paramètre écrit en registre (`a: rdi`,
+  la version à la main) doit être celui où l'ABI passe le paramètre d'en face. Le résultat : le
+  même type, ou aucun déclaré du côté écrit en registres. La référence tourne sur les `@data`
+  de la fonction, données à ses paramètres dans l'ordre (sauf si elle a les siennes).
+- **`cpu-lang sim`** simule la k-ième boucle de la fonction contre la k-ième de sa référence, sur
+  chaque cœur (`--uarch all`). Tolérance 1 % (au moins 0,05 cycle) : le simulateur est
+  déterministe, un écart est une différence de code. Une boucle qui n'existe que d'un côté échoue.
+- **`cpu-lang bench --method tsc`** chronomètre la référence sur le même CPU que la fonction, avec
+  les mêmes `@data`, et compare les appels entiers (prologue et autres boucles compris), à 5 %
+  près, le bruit de la mesure.
+- Un écart fait sortir `sim` et `bench` avec le code 1, comme un `@expect` qui échoue. Un
+  `schedule` n'hérite pas de la référence : d'autres constantes, d'autres coûts.
+
+```
+$ cpu-lang sim examples/expr.cl -f dot --uarch all
+  fonction   référence   cœur          coût                  cycles   réf.   écart
+  dot        dot_4acc    Golden Cove   boucle 1 (ligne 38)     4.00   4.00   +0.0%   ✔
+  dot        dot_4acc    Gracemont     boucle 1 (ligne 38)     8.00   8.00   +0.0%   ✔
+```
+
+Mesuré (i7-1260P, `@data(n = 65536)`), l'appel coûte +0,7 % sur Golden Cove et +4,5 % sur
+Gracemont. La différence est réelle et se répète d'une mesure à l'autre. Le code généré
+réutilise un seul registre `x` et alterne chargement et FMA ; la version à la main fait ses
+quatre chargements d'abord. Le simulateur ne voit pas d'écart sur Gracemont.
 
 ### Répétition à la compilation : `comptime`
 
@@ -4291,6 +4343,7 @@ src/cpu_lang/
 - [x] Couche haut niveau 1 : types, allocation visible, expressions
 - [x] Couche haut niveau 2 : `comptime for` (déroulage généré)
 - [x] Couche haut niveau 3 : `schedule` (paramètres de planification) et `explore`
+- [x] Critère d'admission du haut niveau, test d'équivalence `@same_as(ref)` (sim et bench) (#53)
 - [x] Variantes par jeu d'instructions ou par cœur (`fn f() for x86_64`, `schedule g = f() for gracemont`)
 - [ ] Choix de la variante à l'exécution (type de cœur), pour un programme épinglé
 - [x] `@inline` (fonctions typées et en registres), contrat `calls_per_iter`
