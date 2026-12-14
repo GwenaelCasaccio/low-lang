@@ -1991,6 +1991,7 @@ def lower(f: s.Function, signatures: dict[str, s.Function], globals_: dict[str, 
         fn.emit("brk", ImmOp(1))
     ir = IrFunction(f.name, body, f.line, source=f.source, module=f.module, ret=f.ret)
     ir.sites = f.sites
+    ir.same_as = f.same_as
     ir.cold = [
         (b[0].name, b[-1].name) for b in fn.cold_blocks if isinstance(b[0], IrLabel) and isinstance(b[-1], IrLabel)
     ]

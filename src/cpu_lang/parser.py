@@ -71,6 +71,11 @@ class _AlignAttr:
 
 
 @dataclass(frozen=True)
+class _SameAttr:
+    name: str
+
+
+@dataclass(frozen=True)
 class _VariantFor:
     names: tuple[str, ...]
 
@@ -369,10 +374,15 @@ class _ToSyntax(Transformer[Token, s.Module]):
         hot: tuple[str, ...] = ()
         inline = False
         align_loops: int | None = None
-        attrs = (_DataAttr, _OverflowAttr, _BoundsAttr, _HotAttr, _InlineAttr, _AlignAttr, s.Expect)
+        same_as: str | None = None
+        attrs = (_DataAttr, _OverflowAttr, _BoundsAttr, _HotAttr, _InlineAttr, _AlignAttr, _SameAttr, s.Expect)
         while ch and isinstance(ch[0], attrs):  # either order
             if isinstance(ch[0], _InlineAttr):
                 inline = True
+            elif isinstance(ch[0], _SameAttr):
+                if same_as is not None:
+                    raise ParseError(f"@same_as({ch[0].name}) : une seule référence par fonction", meta.line, 1)
+                same_as = ch[0].name
             elif isinstance(ch[0], _AlignAttr):
                 align_loops = ch[0].align
             elif isinstance(ch[0], _BoundsAttr):
@@ -411,6 +421,7 @@ class _ToSyntax(Transformer[Token, s.Module]):
             only=only,
             inline=inline,
             align_loops=align_loops,
+            same_as=same_as,
         )
 
     def variant_for(self, meta: Meta, ch: list[Token]) -> _VariantFor:
@@ -421,6 +432,9 @@ class _ToSyntax(Transformer[Token, s.Module]):
 
     def inline_attr(self, meta: Meta, ch: list[Token]) -> _InlineAttr:
         return _InlineAttr()
+
+    def same_attr(self, meta: Meta, ch: list[Token]) -> _SameAttr:
+        return _SameAttr(str(ch[0]))
 
     def align_attr(self, meta: Meta, ch: list[Token]) -> _AlignAttr:
         n = int(ch[0])
