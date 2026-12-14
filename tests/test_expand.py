@@ -236,3 +236,23 @@ def test_the_reference_of_a_function_is_kept(tmp_path: Path) -> None:
     path = tmp_path / "c.cl"
     path.write_text(SOURCE + "\n@same_as(gcd)\nfn gcd2(a: u64, b: u64) -> u64 {\n    return tail gcd2(b, a % b)\n}\n")
     assert expand.Expansion(path).layers("gcd2")[2].lines[0] == "@same_as(gcd)"
+
+
+def test_a_defer_is_copied_before_each_exit(tmp_path: Path) -> None:
+    path = tmp_path / "d.cl"
+    path.write_text(
+        "fn f(n: u64, s: ptr<u64>) -> u64 {\n    defer {\n        s[0] += 1\n    }\n"
+        "    if (n > 3) {\n        return n\n    }\n    return 0\n}\n"
+    )
+    written, unrolled, *_ = expand.Expansion(path).layers("f")
+    assert written.lines[1] == "    defer {"
+    assert unrolled.lines == _text("""
+        fn f(n: u64, s: ptr<u64>) -> u64 {
+            if (n > 3) {
+                s[0] += 1
+                return n
+            }
+            s[0] += 1
+            return 0
+        }
+    """)

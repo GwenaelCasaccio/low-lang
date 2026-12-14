@@ -1,7 +1,7 @@
 """`cpu-lang expand`: what a high-level function becomes, layer by layer (#54).
 
   source        the function as written
-  déplié        after comptime: comptime for, schedules, reductions, for over ranges and
+  déplié        after comptime: defer, comptime for, schedules, reductions, for over ranges and
                 iterators, slices, matches on enums (parser.expand_module)
   réécrit       after the rewrites every target shares: calls and divisions out of the
                 conditions, structs by value, function pointers, @inline, return tail
@@ -118,6 +118,8 @@ def render(st: s.Stmt, ind: str = "") -> list[str]:
         case s.OverflowMode(mode=mode) | s.BoundsMode(mode=mode):
             what = "overflow" if isinstance(st, s.OverflowMode) else "bounds"
             return [f"{ind}// fin de {what}(...)" if mode == "end" else f"{ind}// {what}({mode}) : à partir d'ici"]
+        case s.Defer(body=body):
+            return [f"{ind}defer {{", *block(body, ind + STEP), f"{ind}}}"]
         case s.Instr(profile=profile):
             return [*_profile(profile, ind), f"{ind}{st}"]
         case _:  # VarDecl, Assign, CallStmt, Return

@@ -156,7 +156,7 @@ def expand_cmd(
         str | None, typer.Option("--function", "-f", help="cette fonction (défaut : toutes celles du fichier)")
     ] = None,
 ) -> None:
-    """Le dépliage d'une fonction, couche par couche : source, déplié (comptime, itérateurs,
+    """Le dépliage d'une fonction, couche par couche : source, déplié (defer, comptime, itérateurs,
     tranches...), réécrit (appels, @inline, return tail...), bas niveau, assembleur."""
     try:
         expansion = expand.Expansion(file)
