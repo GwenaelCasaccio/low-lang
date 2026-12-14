@@ -1,7 +1,10 @@
 // cpu-lang grammar (LALR). Newlines terminate statements.
 
 start: _NL? (target_decl | import_decl | function | schedule | global_decl | struct_decl | union_decl | enum_decl
-            | extern_decl | test_decl)*
+            | extern_decl | test_decl | distinct_decl)*
+
+// type Meters = distinct f64 : the same bits, another type, never mixed implicitly (distinct.py)
+distinct_decl: "type" NAME "=" "distinct" NAME _NL
 
 // test "somme" { ... assert(s == 10) ... } : run on the machine by `cpu-lang test`
 test_decl: "test" STRING block _NL

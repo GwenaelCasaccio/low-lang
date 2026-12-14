@@ -341,6 +341,8 @@ class _ToSyntax(Transformer[Token, s.Module]):
                 module.imports.append((item.name, item.line, item.alias))
             elif isinstance(item, s.Test):
                 module.tests.append(item)
+            elif isinstance(item, s.Distinct):
+                module.distincts.append(item)
             else:
                 target, module.uarch = item
                 module.target = target or module.target  # `uarch golden_cove` alone: the ISA left open
@@ -709,6 +711,15 @@ class _ToSyntax(Transformer[Token, s.Module]):
         if len(set(names)) != len(names):
             raise ParseError(f"struct {name}: champ en double", meta.line, meta.column)
         return s.Struct(str(name), tuple(fields), meta.line, expects)
+
+    def distinct_decl(self, meta: Meta, ch: list[Token]) -> s.Distinct:
+        name, base = str(ch[0]), str(ch[1])
+        if base not in CONVERSIONS or base == "bool":
+            msg = f"type {name} = distinct {base} : la base est un entier ou un flottant (u8..i64, f32, f64)"
+            raise ParseError(msg, meta.line, 1)
+        if name in CONVERSIONS:
+            raise ParseError(f"type {name} : nom d'un type de base", meta.line, 1)
+        return s.Distinct(name, base, meta.line)
 
     def enum_decl(self, meta: Meta, ch: list[Any]) -> tuple[s.Enum, None]:
         name, base, *variants = ch
@@ -1254,13 +1265,14 @@ def select_variants(module: s.Module, machine: variants.Machine | None = None) -
 
 
 def expand_module(module: s.Module, machine: variants.Machine | None = None) -> s.Module:
-    from cpu_lang import enums  # noqa: PLC0415
+    from cpu_lang import distinct, enums  # noqa: PLC0415
     from cpu_lang.comptime import ComptimeError, expand  # noqa: PLC0415  (comptime imports this module)
 
     module, _ = select_variants(module, machine)  # already done by the caller that shows the warnings
     try:
+        module = distinct.resolve(module)  # first: what follows sees only the base types
         return expand(enums.resolve(module))  # before the folding: match arms still name their variants
-    except ComptimeError as e:
+    except (ComptimeError, distinct.DistinctError) as e:
         raise ParseError(str(e), e.line, 1) from None
 
 

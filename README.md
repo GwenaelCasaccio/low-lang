@@ -2196,6 +2196,43 @@ rapport le dit (ligne `vérifications` de la boucle).
 │                   t[k] (l. 12) : R4 : k: index<..64>, 64 <= t.len (64), aucune vérification
 ```
 
+### Types distincts : `type Meters = distinct f64`
+
+Un type distinct a les bits et les instructions de sa base, et un nom à lui : **il ne se mélange
+jamais implicitement**, ni avec sa base, ni avec un autre type distinct. Aucun coût : le même
+assembleur qu'avec `f64`.
+
+```
+type Meters = distinct f64
+type Feet = distinct f64
+
+fn total(a: ptr<Meters>, n: u64) -> Meters {
+    var s: Meters = 0.0                 // un littéral prend le type qu'il rencontre
+    var i: u64 = 0
+    while (i < n) {
+        s += a[i]
+        i += 1
+    }
+    return s
+}
+
+fn to_feet(m: Meters) -> Feet {
+    return Feet(f64(m) * 3.28084)       // Meters -> f64 -> Feet : écrit, sans instruction
+}
+```
+
+Partout où deux types se rencontrent, ils sont les mêmes, ou la conversion s'écrit : les deux
+côtés d'un opérateur (sauf le nombre d'un décalage), d'une comparaison, `x = e`, `x += e`,
+`var x: T = e`, `return e`, un argument face à son paramètre, dans les structs (`p[i].len`) et
+par les pointeurs (`ptr<Meters>`). L'erreur dit quoi écrire :
+``f : `m + x` mélange Meters et f64 : écris la conversion, Meters(x), ou f64(m)``.
+
+- `Meters(x)` fait d'un `f64` un `Meters`, `f64(m)` l'inverse : aucune instruction.
+- Entre deux types distincts, le chemin passe par la base, écrit : `Meters(f64(ft))`.
+- Une autre conversion (`u64(m)`, `f32(m)`) est la conversion ordinaire depuis la base.
+- La base est un entier ou un flottant (`u8`..`i64`, `f32`, `f64`) ; un type importé reste le
+  même type (`import units`).
+
 ### Aiguillage : `match`
 
 ```
@@ -4508,6 +4545,7 @@ src/cpu_lang/
 - [x] Entiers à plage `index<lo..hi>` : chaque écriture et chaque argument prouvés à la
   compilation, sans test ajouté ; les vérifications de débordement et de bornes qu'ils rendent
   inutiles retirées, dans le rapport (#61)
+- [x] Types distincts `type Meters = distinct f64` : jamais mélangés implicitement, sans coût (#61)
 - [x] Variantes par jeu d'instructions ou par cœur (`fn f() for x86_64`, `schedule g = f() for gracemont`)
 - [ ] Choix de la variante à l'exécution (type de cœur), pour un programme épinglé
 - [x] `@inline` (fonctions typées et en registres), contrat `calls_per_iter`
