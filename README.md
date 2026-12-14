@@ -2661,12 +2661,14 @@ l'adressage se voit :
   et un contrat le fixe : `@expect(useful_bytes_ratio >= 0.9)`.
 - les champs étroits se lisent comme les éléments étroits (`movzx` pour un `u8`).
 
-- **Copie d'une struct entière** : jamais silencieuse. `p[i] = q[j]` est une erreur qui en dit
-  le coût (`copie une struct Big entière : 56 octets, 3 load(s) et 3 store(s) (32 o + 16 o +
+- **Copie d'une struct entière** : jamais silencieuse, et comptée. `p[i] = q[j]` est une erreur
+  qui en dit le coût (`copie une struct Big entière : 56 octets, 3 load(s) et 3 store(s) (32 o + 16 o +
   8 o). Écris @copy sur la ligne d'avant pour l'accepter`). Avec `@copy` sur la ligne d'avant,
   la copie se fait par morceaux, le plus large d'abord (ymm 32 o, xmm 16 o, puis 8 / 4 / 2 / 1 o
   par un registre général, bourrage compris), et le rapport l'annonce :
   `# 19: @copy p[i] = q[i + 1]  [struct Big : 56 o en 3 morceau(x), 32 o + 16 o + 8 o]`.
+  Le rapport de la boucle liste les copies qu'elle fait (ligne `copies`), et
+  `@expect(copies_per_iter == 0)` garantit qu'elle n'en fait aucune (sur x86-64 et aarch64).
 - **Struct par valeur dans une fonction** : `var best: Item` réserve la struct dans le cadre
   de pile (un tableau d'un élément, `best[0]` dans l'assembleur) ; `best.price` se lit et
   s'écrit en place (`vmovsd xmm0, [rsp - 16]`), la struct n'est jamais chargée entière dans
@@ -2713,7 +2715,13 @@ L'appel est réécrit comme un compilateur le ferait, et le listing le montre :
 - **un paramètre struct passe par son adresse.** Un appelé qui ne fait que le lire le lit chez
   l'appelant : `dot` fait 4 accès `[a]`, `[a + 4]`, `[b]`, `[b + 4]`, aucune copie. Un appelé qui
   le modifie, ou prend son adresse, le copie d'abord dans son cadre (`[v_in]` → `[rsp - 8]`) :
-  la copie qu'une valeur impose, faite une fois, là où elle sert.
+  la copie qu'une valeur impose, faite une fois, là où elle sert. **Au-delà de 16 octets, cette
+  copie s'écrit** dans la déclaration, `fn f(v: Big copy)`, sinon c'est une erreur qui en dit le
+  coût (`f : v est modifié, donc recopié à l'entrée : struct Big, 32 octets, 1 load(s) et 1
+  store(s) (32 o). Écris `v: Big copy` pour l'accepter`). Jusqu'à 16 octets (un `xmm`, ou deux
+  registres), elle se fait sans un mot, et se compte comme les autres. `copy` sur un paramètre
+  que l'appelé ne fait que lire est refusé (il n'y a pas de copie), de même que sur un type
+  qui n'est pas une struct.
 - **un résultat struct est écrit là où l'appelant le veut**, par un premier paramètre caché
   `ret_out` (le `sret` de System V) : `var b: Vec2 = scaled(a, 3.0)` passe `&b`,
   `@copy p[i].pos = f(...)` passe `&p[i].pos`. Pas de temporaire ni de seconde copie, sauf si
@@ -4432,6 +4440,8 @@ src/cpu_lang/
 - [x] Variantes par jeu d'instructions ou par cœur (`fn f() for x86_64`, `schedule g = f() for gracemont`)
 - [ ] Choix de la variante à l'exécution (type de cœur), pour un programme épinglé
 - [x] `@inline` (fonctions typées et en registres), contrat `calls_per_iter`
+- [x] Copies explicites : un paramètre struct modifié de plus de 16 octets se déclare `copy`,
+  contrat `copies_per_iter` (#64)
 - [x] `inline f(x)` / `noinline f(x)` sur un seul appel ; `return` dans une boucle recopiée
 - [x] `cpu-lang profile` : cycles et IPC mesurés par boucle du source, à côté de la simulation
 - [x] `cpu-lang advise` : invariant, lecture répétée, ordre des champs, `@inline` ; gain simulé,

@@ -77,6 +77,8 @@ def _summary(r: LoopReport) -> Table:
         t.add_row("allocation", Text(", ".join(f"{v} → {reg}" for v, reg in r.allocation.items())))
     if r.checks:
         t.add_row("bornes", Text("\n".join(r.checks)))
+    if r.copies:
+        t.add_row("copies", Text("\n".join(r.copies)))
     measured = sum(1 for li in r.body if li.measured)
     style = "green" if measured == len(r.body) else "yellow"
     if r.uarch.isa == "aarch64":

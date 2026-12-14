@@ -2834,6 +2834,7 @@ class Lowerer:
             dst = self.index_mem(stmt.target.base, stmt.target.index, stmt.target.field, whole=True)
             srcm = self.index_mem(stmt.value.base, stmt.value.index, stmt.value.field, whole=True)
             vec = gpr = None
+            first = len(self.out)
             for offset, n in plan:
                 size_name = {32: "ymmword", 16: "xmmword"}.get(n) or SIZE_NAME[n]
                 if n >= 16:
@@ -2854,6 +2855,7 @@ class Lowerer:
             for r in (vec, gpr):
                 if r is not None:
                     self.fn.release(r)
+            self.out[first] = dataclasses.replace(self.out[first], copy=size)  # one copy (copies_per_iter)
         except _LoweringError:
             pass
         finally:

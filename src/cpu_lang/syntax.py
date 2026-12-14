@@ -765,6 +765,7 @@ class Param:
     pin: str | None = None
     align: int | None = None  # `a: ptr<f32> align 32`: hypothesis on the address, checked against @data
     noalias: bool = False  # `dst: ptr<f32> noalias`: no other parameter reaches its memory
+    copy: bool = False  # `v: Big copy`: a struct the callee writes, copied at its entry on purpose
 
 
 @dataclass(frozen=True)

@@ -1070,6 +1070,7 @@ class _Fn:
         dst = self.lea(target, None)
         plan = [(o + k, 16) for o, n in exprs.copy_plan(size) for k in range(0, n, 16)] if size >= 16 else []
         rest = [(o, n) for o, n in exprs.copy_plan(size) if n < 16]
+        first = len(self.out)
         for off, _ in plan:
             self.emit("ldp", RegOp(SCRATCH), RegOp(ADDRESS), MemOp(src.reg, None, disp=off))
             self.emit("stp", RegOp(SCRATCH), RegOp(ADDRESS), MemOp(dst.reg, None, disp=off))
@@ -1078,6 +1079,9 @@ class _Fn:
                                 2: ("ldrh", "strh", _w(SCRATCH)), 1: ("ldrb", "strb", _w(SCRATCH))}[n]  # fmt: skip
             self.emit(load, RegOp(reg), MemOp(src.reg, None, disp=off))
             self.emit(store, RegOp(reg), MemOp(dst.reg, None, disp=off))
+        head = self.out[first]
+        assert isinstance(head, IrInstr)
+        self.out[first] = dataclasses.replace(head, copy=size)  # one copy (copies_per_iter)
         self.release(src)
         self.release(dst)
 
