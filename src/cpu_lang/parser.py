@@ -600,11 +600,14 @@ class _ToSyntax(Transformer[Token, s.Module]):
         return _ColdAttr()
 
     def match_stmt(self, meta: Meta, ch: list[Any]) -> s.Match:
-        value, *arms = ch
+        lower, value, *arms = ch
         defaults = [a for a in arms if not a.values]
         if len(defaults) > 1 or (defaults and arms[-1].values):
             raise ParseError("match : un seul `else =>`, en dernier", meta.line, meta.column)
-        return s.Match(value, tuple(arms), meta.line)
+        return s.Match(value, tuple(arms), meta.line, lower=lower)
+
+    def match_lower(self, meta: Meta, ch: list[Token]) -> str:
+        return str(ch[0])
 
     def goto_named(self, meta: Meta, ch: list[Any]) -> s.Goto:
         value, table = ch
@@ -997,8 +1000,8 @@ class _ToSyntax(Transformer[Token, s.Module]):
         only = args.pop().names if args and isinstance(args[-1], _VariantFor) else ()
         return s.Schedule(str(name), str(function), tuple(a for a in args if a is not None), expects, meta.line, only)
 
-    def sched_arg(self, meta: Meta, ch: list[Token]) -> tuple[str, int]:
-        return str(ch[0]), _int(ch[1])
+    def sched_arg(self, meta: Meta, ch: list[Token]) -> tuple[str, int | str]:
+        return str(ch[0]), _int(ch[1]) if ch[1].type == "INT" else str(ch[1])
 
     def src_range(self, meta: Meta, ch: list[Any]) -> tuple[Any, Any]:
         return ch[0], ch[1]
@@ -1120,7 +1123,7 @@ class _ToSyntax(Transformer[Token, s.Module]):
         return s.ComptimeFor(str(var), lo, hi, body, meta.line)
 
     def comptime_let(self, meta: Meta, ch: list[Token]) -> s.ComptimeLet:
-        return s.ComptimeLet(str(ch[0]), _int(ch[1]), meta.line)
+        return s.ComptimeLet(str(ch[0]), _int(ch[1]) if ch[1].type == "INT" else str(ch[1]), meta.line)
 
     def bound_name(self, meta: Meta, ch: list[Token]) -> str:
         return str(ch[0])

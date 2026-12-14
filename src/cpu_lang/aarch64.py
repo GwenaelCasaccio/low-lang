@@ -1406,7 +1406,7 @@ class _Fn:
                         cases[v.value] = label
                 default = next((lb for arm, lb in zip(arms, targets, strict=True) if not arm.values), end)
                 start = len(self.out)
-                self.dispatch(value, cases, default, f"match ({value})")
+                self.dispatch(value, cases, default, f"match ({value})", lower=st.lower)
                 mark_dispatch(self.out, start)
                 shared = self.tables[-1] if self.out[-1].table is not None else None  # type: ignore[union-attr]
                 for k, (arm, label) in enumerate(zip(arms, targets, strict=True)):
@@ -1539,30 +1539,64 @@ class _Fn:
             assert isinstance(last, IrInstr)
             self.out[tests[-1]] = dataclasses.replace(last, loop_test=True)
         self.block(again(before))
-        self.dispatch(match.value, cases, default, f"match ({match.value}) ; copie après le bras {arm}", table=shared)
+        self.dispatch(match.value, cases, default, f"match ({match.value}) ; copie après le bras {arm}", table=shared,
+                      lower=match.lower)  # fmt: skip
 
     def dispatch(self, value: s.Expr, cases: dict[int, str], default: str, origin: str, *,
-                 handler: bool = False, table: JumpTable | None = None, base: str | None = None) -> None:  # fmt: skip
+                 handler: bool = False, table: JumpTable | None = None, base: str | None = None,
+                 lower: str | None = None) -> None:  # fmt: skip
         """To cases[v], else to default. Dense values (at least MIN_TABLE, the span at most
         twice their number): a table of 32-bit offsets and one indirect jump (br), as gcc
         builds it; otherwise cmp / b.eq for each value. `handler`: a goto in a loop, each
-        handler one iteration for the simulator; `table`: one already built (@threaded)."""
+        handler one iteration for the simulator; `table`: one already built (@threaded).
+        `lower`: `match lower(...)`, the form chosen (planning.py), as exprs.lower_match_dispatch."""
         self.origin = origin
         t = self.type_of(value) or U64
         v = self.value(value, t)
         lo, hi = (min(cases), max(cases)) if cases else (0, -1)
         span = hi - lo + 1
-        if base is None and (len(cases) < exprs.MIN_TABLE or span > 2 * len(cases)):
-            for k, label in sorted(cases.items()):
+        if lower == "table" and not (cases and span <= s.MAX_TABLE):
+            raise UnsupportedError(self.line, f"{origin} : lower(table), {span} entrées (au plus {s.MAX_TABLE})")
+        sparse = len(cases) < exprs.MIN_TABLE or span > 2 * len(cases)
+        if base is None and (lower in ("tree", "chain") or (lower is None and sparse)):
+            signed = t.signed
+
+            def compare(k: int) -> None:
                 if 0 <= k < 4096:
                     self.emit("cmp", RegOp(v.reg), ImmOp(k))
                 else:
                     c = self.value(s.Imm(k), t)
                     self.emit("cmp", RegOp(v.reg), RegOp(c.reg))
                     self.release(c)
-                self.emit("b.eq", LabelOp(label))
+
+            def chain(part: list[int]) -> None:
+                for k in part:
+                    compare(k)
+                    self.emit("b.eq", LabelOp(cases[k]))
+                self.emit("b", LabelOp(default))
+
+            def tree(part: list[int]) -> None:
+                if len(part) <= 3:
+                    chain(part)
+                    return
+                mid = len(part) // 2
+                right = self.label("matchright")
+                compare(part[mid])
+                self.emit("b.eq", LabelOp(cases[part[mid]]))
+                self.emit("b.gt" if signed else "b.hi", LabelOp(right))
+                tree(part[:mid])
+                self.out.append(IrLabel(right))
+                tree(part[mid + 1 :])
+
+            if lower == "tree":
+                self.origin = (
+                    f"{origin}  [lower(tree) : arbre de comparaisons, {len(cases)} valeur(s), "
+                    f"{exprs.tree_compares(len(cases))} comparaison(s) au plus]"
+                )
+                tree(sorted(cases))
+            else:
+                chain(sorted(cases))
             self.release(v)
-            self.emit("b", LabelOp(default))
             return
         entries = exprs.masked_entries(value)
         bounded = entries is not None and lo >= 0 and (hi < entries or (lo == 0 and entries <= span))

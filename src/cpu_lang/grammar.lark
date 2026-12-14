@@ -54,8 +54,9 @@ gval: gbor
       | "(" gbor ")"
 
 // A variant of a function with other values for its leading `comptime` constants.
+// A planning choice is a named value: `schedule f_tree = f(D = tree)` (planning.py)
 schedule: expect* "schedule" NAME "=" NAME "(" [sched_arg ("," sched_arg)*] ")" variant_for? _NL
-sched_arg: NAME "=" INT
+sched_arg: NAME "=" (INT | NAME)
 
 target_decl: "target" NAME ("uarch" NAME)? _NL
          | "uarch" NAME _NL -> uarch_decl   // the core simulated, the instruction set left open
@@ -213,7 +214,8 @@ label: NAME ":" _NL
 // Compile-time repetition: the block is copied for k = lo .. hi-1, `k` becomes a constant,
 // `acc#k` the name acc0, acc1...
 comptime_for: "comptime" "for" NAME "in" bound ".." bound block _NL
-comptime_let: "comptime" NAME "=" INT _NL
+// comptime D = table: a planning choice, used by `match lower(D)` (planning.py)
+comptime_let: "comptime" NAME "=" (INT | NAME) _NL
 ?bound: INT  -> pos_int
       | NAME -> bound_name                // target of a free jump: jne done / jmp again
 instr: NAME [operand ("," operand)*] _NL
@@ -262,7 +264,9 @@ goto_stmt: "goto" "(" expr ")" "[" NAME ("," NAME)* "]" _NL
          | "goto" "(" expr ")" NAME _NL -> goto_named
 
 // match (op) { 0 => { ... } 1, 2 => { ... } else => { ... } }: a jump table when the values are dense
-match_stmt: "match" "(" expr ")" "{" _NL match_arm+ "}" _NL
+// match lower(tree) (op) { ... }: the dispatch chosen (table, tree, chain), or a comptime choice
+match_stmt: "match" [match_lower] "(" expr ")" "{" _NL match_arm+ "}" _NL
+match_lower: "lower" "(" NAME ")"
 match_arm: expr ("," expr)* "=>" block _NL
          | "else" "=>" block _NL -> match_else
 

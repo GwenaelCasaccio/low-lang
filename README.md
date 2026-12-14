@@ -740,6 +740,36 @@ Sur Golden Cove, 6 accumulateurs suffisent : au-delà, les 3 ports de load limit
 Gracemont (`--uarch gracemont`), 4 suffisent. À coût égal, la variante qui utilise le moins
 de registres est retenue.
 
+**Choix nommés.** Une constante `comptime` peut valoir un nom : c'est un choix de
+planification, là où le compilateur déciderait seul. `match lower(D)` choisit l'aiguillage
+d'un `match` : `table` (une table de sauts, même pour des valeurs dispersées : les trous vont à
+`else`), `tree` (une recherche dichotomique, `cmp` / `je` sur la valeur du milieu puis `ja`
+vers la moitié haute, `jg` si la valeur est signée ; trois valeurs ou moins, une à une) ou
+`chain` (une comparaison par valeur). Sans `lower`, les valeurs décident comme avant : table si
+elles sont denses, comparaisons sinon. `match lower(tree) (op)` écrit le choix sur place.
+
+```
+fn run(ops: ptr<u64>, n: u64) -> u64 {
+    comptime D = table
+    ...
+        match lower(D) (op) { 0 => { ... } 1 => { ... } ... else => { ... } }
+}
+schedule run_tree = run(D = tree)
+```
+
+```
+$ cpu-lang explore plan.cl -f run --set D=table,tree,chain
+      D   c/itér.   goulot                    uops/itér.   registres
+  table     29.60   branchements (18.82)            7.88   6 gpr · 0 vec
+   tree     26.91   branchements (15.88)            9.66   5 gpr · 0 vec
+  chain     22.24   branchements (11.54)            11.2   5 gpr · 0 vec   ◀ meilleur
+```
+
+Sur 16 valeurs tirées au hasard, le saut indirect de la table se trompe presque à chaque tour ;
+la chaîne trouve les valeurs basses en premier, et ses sauts conditionnels se prédisent mieux.
+L'annotation le dit : `[lower(tree) : arbre de comparaisons, 9 valeur(s), 4 comparaison(s) au
+plus]`. Un choix donné à une constante entière, ou un entier à un choix, est une erreur.
+
 ### `cpu-lang advise` : des réécritures proposées, jamais imposées
 
 Les passes d'un compilateur optimisant, en propositions : chaque réécriture est un diff du
@@ -4606,6 +4636,8 @@ src/cpu_lang/
   prouvé sans test, dans le rapport et `checks_per_iter` (#219)
 - [x] Coût par construction : tests de bornes, de débordement, copies de structs, mesuré par la
   boucle analysée sans eux ; contrats `*_cycles_per_iter` et `indirect_calls_per_iter` (#55)
+- [x] Choix de planification nommés : `comptime D = table`, `match lower(D)` (table, tree, chain),
+  `schedule` et `explore --set D=table,tree,chain` (#56)
 - [x] Variantes par jeu d'instructions ou par cœur (`fn f() for x86_64`, `schedule g = f() for gracemont`)
 - [ ] Choix de la variante à l'exécution (type de cœur), pour un programme épinglé
 - [x] `@inline` (fonctions typées et en registres), contrat `calls_per_iter`

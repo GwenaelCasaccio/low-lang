@@ -595,6 +595,9 @@ class Match:
     total: int = 0  # number of variants
     missing: tuple[str, ...] = ()  # variants no arm names
     misuse: tuple[tuple[int, str], ...] = ()  # an arm reading another variant of a union: (line, message)
+    # `match lower(tree) (op)`: the dispatch chosen, LOWERINGS; None: by the values (dense: a table).
+    # Before planning.py, the name written (a comptime choice or one of LOWERINGS)
+    lower: str | None = None
 
 
 @dataclass(frozen=True)
@@ -623,7 +626,7 @@ class ComptimeFor:
 @dataclass(frozen=True)
 class ComptimeLet:
     name: str
-    value: int
+    value: int | str  # a str: a planning choice (`comptime D = tree`), planning.py
     line: int
 
 
@@ -798,7 +801,7 @@ class Schedule:
 
     name: str
     function: str
-    args: tuple[tuple[str, int], ...]
+    args: tuple[tuple[str, int | str], ...]  # a str: a planning choice (`D = tree`)
     expects: tuple[Expect, ...]
     line: int
     only: tuple[str, ...] = ()  # `schedule ... for golden_cove`: a variant (variants.py)
