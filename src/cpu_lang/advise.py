@@ -1481,6 +1481,10 @@ def _idiom(st: s.Stmt, i: str, kinds: dict[str, str]) -> tuple[str, str, str, st
             return "count", a, k, f"x {op} {rhs}"
         case s.Assign(target=s.Name(v), op="+", value=value) if (a := element(value, ("u64", "i64"))) is not None:
             return "sum", a, v, ""  # u64 / i64: in i64x4 lanes (vpaddq)
+        case s.Assign(target=s.Name(v), op="+", value=value) if (
+            kinds.get(v) in ("u64", "i64") and (a := element(value, ("u32", "i32"))) is not None
+        ):
+            return "sum", a, v, ""  # u32 / i32 into 64 bits: widened in i64x4 lanes (comptime._int32_sum)
         case s.Assign(target=s.Name(v), op="", value=s.BinOp(op=("max" | "min") as op, lhs=s.Name(w), rhs=value)) if (
             w == v and (a := element(value, ("u64", "i64", "u32", "i32"))) is not None
         ):
@@ -1521,7 +1525,8 @@ def idioms(module: s.Module, lines: list[str]) -> Iterator[Rewrite]:
                     continue
                 form, a, v, extra = found
                 elem = kinds[a][4:-1]
-                if form != "count" and kinds.get(v) != elem:
+                widened = form == "sum" and elem in ("u32", "i32") and kinds.get(v) in ("u64", "i64")
+                if form != "count" and kinds.get(v) != elem and not widened:
                     continue
                 if any(s.Name(i) in _nodes(st) for st in block[k + 1 :]):
                     continue  # i read after the loop
@@ -1531,7 +1536,7 @@ def idioms(module: s.Module, lines: list[str]) -> Iterator[Rewrite]:
                 taken: set[str] = set()
                 xs, r = _fresh(f, "xs", taken), _fresh(f, form, taken)
                 pad = _indent(lines[loop.line - 1])
-                kind = "u64" if form == "count" else elem
+                kind = "u64" if form == "count" else kinds[v] if widened else elem
                 zero = "0" if form == "count" or elem not in ("f32", "f64") else "0.0"
                 call = {
                     "count": f"count(x in {xs} if {extra})",

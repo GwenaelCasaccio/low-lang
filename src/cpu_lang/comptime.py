@@ -565,7 +565,73 @@ def _int_lanes(r: s.Reduction, decls: dict[str, str]) -> bool:
         return _int_compare(r.body, decls) is not None
     if r.kind in ("max", "min"):
         return _int_element(r.body, decls) is not None and _int_element(r.body, decls) == decls.get(r.target)
+    if r.kind == "sum" and decls.get(r.target) in ("u64", "i64") and _int_element(r.body, decls) in ("u32", "i32"):
+        return True
     return r.kind == "sum" and decls.get(r.target) in ("u64", "i64") and _int64_reads(r.body, decls)
+
+
+def _int32_sum(r: s.Reduction, env: Env, decls: dict[str, str], *, wide: bool) -> tuple[s.Stmt, ...]:
+    """`s = sum(i in 0..n) a[i]` over u32 / i32 elements into a u64 / i64: widened, each element
+    added as 64 bits (no wrap at 2^32). The model knows no vpmovzxdq: 8 elements are loaded as
+    one vector, their low halves taken by vpand (2^32 - 1 in each 64-bit lane), their high
+    halves by vpsrlq 32, both added to i64x4 accumulators (vpaddq). i32: each element's sign
+    bit is flipped first (vpxor), which adds 2^31 to it; that much per element is taken back at
+    the end. aarch64 (not wide), and the remaining elements: one by one (mov / movsxd, add)."""
+    kind = _int_element(r.body, decls)
+    assert kind in ("u32", "i32")
+    line = r.line
+    for key, _ in r.options:
+        if key not in REDUCTION_OPTIONS:
+            raise ComptimeError(f"sum: option inconnue '{key}' ({', '.join(sorted(REDUCTION_OPTIONS))})", line)
+    if r.var in decls:
+        raise ComptimeError(f"sum: l'indice '{r.var}' est déjà une variable", line)
+    unroll = _unroll(r.options, env, "sum", line)
+    tail = _tail_option(r.options, "scalar", "sum", line)
+    lo, hi = _operand(r.lo, env, line), _operand(r.hi, env, line)
+    target, i = s.Name(r.target), s.Name(r.var)
+    one = s.Assign(target, "+", r.body, line)
+    out: list[s.Stmt] = [s.VarDecl(r.var, "u64", line, init=lo), s.Assign(target, "", s.Imm(0), line)]
+    if not wide:
+        return (*out, _rest((one,), r.var, hi, ("sum", line)))
+    name, step = r.target, 8 * unroll
+    x, low, high = s.Name(f"{name}.x"), s.Name(f"{name}.lo"), s.Name(f"{name}.hi")
+    mask, flip = s.Name(f"{name}.mask"), s.Name(f"{name}.flip")
+    accs = [s.Name(f"{name}.{k}") for k in range(unroll)]
+    out += [s.VarDecl(f"{name}.ones", "u64", line, init=s.Imm((1 << 32) - 1)),
+            s.VarDecl(mask.ident, "i64x4", line, init=s.Call("splat", s.Name(f"{name}.ones")))]  # fmt: skip
+    if kind == "i32":
+        out += [s.VarDecl(f"{name}.sign", "u64", line, init=s.Imm(0x8000_0000_8000_0000)),
+                s.VarDecl(flip.ident, "i64x4", line, init=s.Call("splat", s.Name(f"{name}.sign")))]  # fmt: skip
+    out += [
+        s.VarDecl(x.ident, "i32x8", line),
+        s.VarDecl(low.ident, "i64x4", line),
+        s.VarDecl(high.ident, "i64x4", line),
+    ]
+    out += [s.VarDecl(a.ident, "i64x4", line, init=s.Imm(0)) for a in accs]
+    body: list[s.Stmt] = []
+    for k, acc in enumerate(accs):
+        body.append(s.Assign(x, "", _shift(r.body, r.var, 8 * k), line))
+        if kind == "i32":
+            body.append(s.Instr("vpxor", (x, x, flip), line))
+        body += [s.Instr("vpand", (low, x, mask), line), s.Instr("vpsrlq", (high, x, s.Imm(32)), line),
+                 s.Assign(acc, "+", low, line), s.Assign(acc, "+", high, line)]  # fmt: skip
+    body.append(s.Assign(i, "+", s.Imm(step), line))
+    main = _guarded(tuple(body), var=r.var, lo=lo, hi=hi, step=step, tail=tail, info=("sum", line))
+    out.extend(_with_expects(main, r.expects))
+    width = 1
+    while width < unroll:
+        out.extend(
+            s.Assign(accs[k], "+", accs[k + width], line) for k in range(0, unroll, 2 * width) if k + width < unroll
+        )
+        width *= 2
+    out.append(s.Assign(target, "", s.Call("hsum", accs[0]), line))
+    if kind == "i32":  # 2^31 per element of the main loop: (i - lo) << 31
+        extra = s.Name(f"{name}.bias")
+        out += [s.VarDecl(extra.ident, decls[r.target], line, init=i), s.Assign(extra, "-", lo, line),
+                s.Assign(extra, "<<", s.Imm(31), line), s.Assign(target, "-", extra, line)]  # fmt: skip
+    if tail == "scalar":
+        out.append(_rest((one,), r.var, hi, ("sum", line)))
+    return tuple(out)
 
 
 def _int_element(e: s.Expr, decls: dict[str, str]) -> str | None:
@@ -783,6 +849,8 @@ def reduction(r: s.Reduction, env: Env, decls: dict[str, str], *, wide: bool = T
         return _int_count(r, env, decls, wide=wide) if _int_compare(r.body, decls) else _count(r, env, decls)
     if what in ("max", "min") and _int_lanes(r, decls):
         return _int_extreme(r, env, decls, wide=wide)
+    if what == "sum" and _int_lanes(r, decls) and _int_element(r.body, decls) in ("u32", "i32"):
+        return _int32_sum(r, env, decls, wide=wide)
     for key, _ in r.options:
         if key not in REDUCTION_OPTIONS:
             raise ComptimeError(f"{what}: option inconnue '{key}' ({', '.join(sorted(REDUCTION_OPTIONS))})", line)

@@ -1537,11 +1537,12 @@ if (i < n) { do { s += a[i] * b[i] ; i += 1 } while (i < n) }   // reste, en sca
 - `i` compte les éléments. Le type du résultat décide de la forme :
   - `f32` / `f64` : accumulateurs vecteurs `s.0 … s.(U-1)` de 256 bits (8 floats, 4 doubles),
     puis `hsum`, puis le reste scalaire (`vfmadd231ss`) ;
-  - `u64` / `i64` : une somme d'éléments `u64` / `i64` (lus seuls, ou combinés par `+ - & | ^`)
+  - `u64` / `i64` : une somme d'éléments `u64` / `i64` (lus seuls, ou combinés par `+ - & | ^`,
+    ou d'éléments `u32` / `i32` élargis, voir `count` plus bas)
     se fait dans des voies `i64x4` sur x86-64 (`vpaddq`, 4 par vecteur, puis `hsum`) ; elle
     déborde exactement comme élément par élément. `std.reduce.sum_u64` (U = 4) : simulé
     0,33 → 0,10 cycle par élément sur Golden Cove, 0,55 → 0,25 sur Gracemont. Sur aarch64
-    (NEON, 128 bits) et pour toute autre forme (`max` d'entiers, éléments `u32`) :
+    (NEON, 128 bits) et pour toute autre forme :
     accumulateurs `s`, `s.1` … ; reste élément par élément ;
   - `f32x8` … : `s` garde une somme partielle par voie, sans `hsum` ni reste
     (`tail = none` : `n` doit être un multiple non nul du pas).
@@ -1717,6 +1718,13 @@ fin. Comme pour les flottants, le premier élément dans toutes les voies (au mo
 les voies passent par un petit tableau en pile, réduites une à une (`cmov`), puis le reste.
 Simulé, U = 4, cycles par élément, `u64` : Golden Cove 2,0 → 0,5, Gracemont 3,0 → 1,3
 (`vblendvpd` y coûte cher) ; `u32` : 0,21 et 0,5. aarch64 : un élément à la fois (`cmp` + `csel`).
+
+**Somme de `u32` / `i32` dans un `u64` / `i64`** : chaque élément ajouté sur 64 bits (pas de
+retour à zéro à 2³²). Le modèle ne connaît pas `vpmovzxdq` : 8 éléments chargés d'un coup, leurs
+moitiés basses prises par `vpand` (2³² − 1 dans chaque voie de 64 bits), les hautes par `vpsrlq`
+32, les deux ajoutées aux accumulateurs `i64x4`. `i32` : bit de signe inversé d'abord (+ 2³¹
+par élément), repris à la fin. Simulé, par élément : Golden Cove 1,0 → 0,17, Gracemont 1,63 →
+0,34. L'idiome d'`advise` la propose quand `s` est un `u64` / `i64`.
 
 ### Élément par élément : `for`
 

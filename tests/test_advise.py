@@ -1408,6 +1408,17 @@ fn total(a: ptr<u64>, n: u64) -> u64 {
 }
 
 @data(n = 4096, a = uniform(0, 1000))
+fn widened(a: ptr<u32>, n: u64) -> u64 {
+    var s: u64 = 0
+    var i: u64 = 0
+    while (i < n) {
+        s += a[i]
+        i += 1
+    }
+    return s
+}
+
+@data(n = 4096, a = uniform(0, 1000))
 fn highest(a: ptr<u32>, n: u64) -> u32 {
     var m: u32 = 0
     var i: u64 = 0
@@ -1432,6 +1443,7 @@ test "entiers" {
     w[1] = 4000000000
     w[2] = 9
     assert(highest(w, 3) == 4000000000)
+    assert(widened(w, 3) == 4000000013)
 }
 """
 
@@ -1446,6 +1458,8 @@ def test_a_reduction_over_integers_becomes_the_language_s(tmp_path: Path) -> Non
     assert "    count0 = count(x in xs0 if x > lim)\n" in over.rewrite.text
     assert over.ok and over.gain > 0.9, (over.checked, over.gain)  # 13.2 (mispredicts) -> 0.25
     assert total.rewrite.level == "sûre" and total.ok and total.gain > 0.5  # integers: no rounding
+    widened = found["widened"]  # u32 added as 64 bits: the accumulator keeps s's type
+    assert "    var sum0: u64 = 0\n" in widened.rewrite.text and widened.ok and widened.gain > 0.7, widened.gain
     highest = found["highest"]  # u32: compare and blend, 8 per vector
     assert "max0 = max(x in xs0) x" in highest.rewrite.text and highest.ok and highest.gain > 0.7, highest.gain
 
