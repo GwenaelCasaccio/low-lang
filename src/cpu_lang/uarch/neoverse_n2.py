@@ -183,6 +183,9 @@ NEOVERSE_N2 = Uarch(
         "dup.v:vr": Cost((_on(M0),), 3, _TRANSFER, busy=3),
         **{f"{m}.v": Cost(FP, 2) for m in ("cmeq", "fcmeq", "fcmgt", "fcmge", "mvn")},  # masks
         "shrn.v": Cost((_on(V1),), 2, "décalage à droite et rétrécissement : V1 seulement"),
+        # popcount(x): fmov d, x; cnt v.8b (bits set per byte); addv b, v.8b (the bytes added); fmov w, s
+        "cnt.v": Cost(FP, 2, "bits à 1 de chaque octet (modèle LLVM, non mesuré)"),
+        "addv.v": Cost((_on(V0, V1), _on(V0, V1)), 4, "somme des lanes : 2 uops (modèle LLVM, non mesuré)"),
         "fdiv.4s": Cost((_on(V0),), 10, _DIV, busy=10),
         "fdiv.2d": Cost((_on(V0),), 15, _DIV, busy=15),
     },

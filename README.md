@@ -945,13 +945,26 @@ $ cpu-lang advise examples/advise.cl
     additionne dans un autre ordre : l'arrondi change, c'est une hypothèse. Il faut que
     l'indice parte de 0, avance de 1, et ne soit pas lu après la boucle. Les réductions du
     langage ne prennent que des flottants (`count`, `max`) ; le reste attend le langage
-    (#168, #169, #170). Par élément, n = 65 536, mesuré avec
+    (#168, #170). Par élément, n = 65 536, mesuré avec
     `--method tsc` :
 
     | | Golden Cove simulé | mesuré | Gracemont simulé | mesuré |
     |---|---|---|---|---|
     | `count` (`above`) | 14,78 → 0,12 | 14,70 → 0,20 | 16,87 → 0,25 | 15,51 → 0,31 |
     | `max` | 4,00 → 0,50 | 3,97 → 0,50 | 3,00 → 0,38 | 2,99 → 0,37 |
+
+    Une boucle qui compte les bits d'un entier non signé, à la main, devient
+    `c += popcount(x)`. Deux formes, dans un ordre ou l'autre : bit à bit (`c += x & 1` et
+    `x >>= 1`), ou un tour par bit à 1 (`x &= x - 1` et `c += 1`). La boucle laisse `x` à 0 :
+    `x = 0` suit quand `x` est relu après. Un `x` signé (`x >>= 1` d'un négatif n'atteint
+    jamais 0), une boucle qui fait autre chose, un compteur plus étroit que `x`, et rien
+    n'est proposé. `total_bits` (`examples/advise.cl`, des nombres jusqu'à un million, une
+    vingtaine de bits), par élément, n = 16 384 :
+
+    | | simulé | mesuré |
+    |---|---|---|
+    | Golden Cove | 34,34 → 1,00 | 44,72 → 1,23 |
+    | Gracemont | 47,57 → 2,00 | 43,68 → 2,12 |
   - **une dévirtualisation** : `var h: fn(u64) -> u64 = &twice`, que rien ne réaffecte et
     dont la valeur ne sort pas de la fonction : ses appels `h(x)` deviennent `twice(x)`. Un
     appelé inconnu efface tous les registres caller-saved ; un appel direct ne coûte que
@@ -1990,6 +2003,19 @@ L'interpréteur suit les octets (`vpaddb`, `vpsubb`, `vpminub`, `vpmaxub`, `vpcm
 les autres instructions vectorielles laissent leur résultat inconnu, comme avant. Le produit
 128 bits s'écrit `h = mulhi(a, b)` (ci-dessous) : `mul` écrit `rdx:rax` sans les nommer, le
 langage le traite donc comme une division, qui réserve ces deux registres.
+
+### Bits à 1 : `popcount(x)`
+
+`popcount(x)` d'un entier de 32 ou 64 bits (`u32`, `u64`, `i32`, `i64`, une variable) : le
+nombre de ses bits à 1. Sur x86-64, c'est une instruction, `popcnt rax, rdi` (`popcnt eax, edi`
+sur 32 bits ; p1, 3 c sur Golden Cove). Le Neoverse N2 n'a pas de popcount scalaire (le `cnt`
+des registres généraux arrive avec Armv8.9). Le compilateur passe donc par un registre
+vecteur : `fmov d16, x9`, `cnt v16.8b, v16.8b` (les bits de chaque octet), `addv b16, v16.8b`
+(les huit octets additionnés), `fmov w9, s16`. Coûts du N2 : ceux du modèle LLVM, pas encore
+mesurés (`fmov` d'un registre général : M0, 3 c). Un entier plus étroit (`u8`) est refusé :
+`popcount(u64(x))` l'écrit. L'interpréteur du simulateur calcule le résultat sur les deux
+cibles : un branchement sur la parité de `popcount` est prédit comme sur la machine. Sur un
+masque (`f32x8`), `popcount(m)` compte toujours les voies (voir `count`).
 
 ### Produit haut : `mulhi(a, b)`
 

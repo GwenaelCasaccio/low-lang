@@ -121,16 +121,17 @@ def test_the_example_four_rewrites_checked() -> None:
     assert kinds.count("déroulage") == 24  # scaled_sum, weighted, tens, stamps, spread, moments, axpy, two_passes,
     # col_sum, checked_total, two_stats
     assert found[0].rewrite.kind == "idiome" and found[0].gain > 0.9  # above: count, 14.8 -> 0.12 per element
-    assert found[1].rewrite.kind == "table" and found[1].gain > 0.8  # costs: 26.4 -> 2.0
-    assert found[2].rewrite.kind == "sans branchement" and found[2].gain > 0.8  # clipped: 13.2 -> 1.49
+    assert found[1].rewrite.kind == "idiome" and found[1].gain > 0.9  # total_bits: popcount, 34 -> 1.0
+    assert found[2].rewrite.kind == "table" and found[2].gain > 0.8  # costs: 26.4 -> 2.0
+    assert found[3].rewrite.kind == "sans branchement" and found[3].gain > 0.8  # clipped: 13.2 -> 1.49
     # first_over: a search, @vectorize while, 1.50 -> 0.19 per element; axpy: 1.01 -> 0.13 per element
-    assert found[3].rewrite.kind == found[4].rewrite.kind == "vectorisation" and found[4].gain > 0.8
-    assert found[5].rewrite.kind == "constante" and found[5].gain > 0.8  # tens: div -> mul, 10 -> 1.67
-    assert found[6].rewrite.kind == "spécialisation" and found[6].gain > 0.7  # histo: bucket_10, 20 -> 3.75
-    assert found[7].rewrite.kind == "échange" and found[7].gain > 0.6  # col_sum: a column, 3.37 -> 1.00
+    assert found[4].rewrite.kind == found[5].rewrite.kind == "vectorisation" and found[5].gain > 0.8
+    assert found[6].rewrite.kind == "constante" and found[6].gain > 0.8  # tens: div -> mul, 10 -> 1.67
+    assert found[7].rewrite.kind == "spécialisation" and found[7].gain > 0.7  # histo: bucket_10, 20 -> 3.75
+    assert found[8].rewrite.kind == "échange" and found[8].gain > 0.6  # col_sum: a column, 3.37 -> 1.00
     # doubled: h -> twice, 3.0 -> 1.5; scaled_sum: the invariant, 2.0 -> 1.0 (the same gain)
-    assert {found[8].rewrite.kind, found[9].rewrite.kind} == {"dévirtualisation", "invariant"}
-    assert found[8].gain > 0.4 and found[9].gain > 0.4
+    assert {found[9].rewrite.kind, found[10].rewrite.kind} == {"dévirtualisation", "invariant"}
+    assert found[9].gain > 0.4 and found[10].gain > 0.4
     applied = [a for a in found if a.rewrite.diagnostic is None]
     assert all(a.ok for a in applied), [(a.rewrite.title, a.checked) for a in applied]
     (arrays,) = [a for a in found if a.rewrite.kind == "tableaux"]
@@ -1703,6 +1704,63 @@ def test_a_flag_read_as_a_number_keeps_its_field() -> None:
     full = NICHE.replace("enum Op: u8 { Add, Sub, Mul, Div }", "enum Op: u8 { Add, Sub, Mul, Div, " + ", ".join(
         f"V{k}" for k in range(4, 256)) + " }")  # fmt: skip
     assert not _found(full, "niches")  # 256 variants: no value left
+
+
+BITS = """
+@data(n = 1024, a = uniform(0, 1000000))
+fn total_bits(a: ptr<u64>, n: u64) -> u64 {
+    var c: u64 = 0
+    var i: u64 = 0
+    while (i < n) {
+        var x: u64 = a[i]
+        while (x != 0) {
+            c += x & 1
+            x >>= 1
+        }
+        i += 1
+    }
+    return c
+}
+
+fn sparse_bits(x: u32) -> u32 {
+    var c: u32 = 0
+    while (x != 0) {
+        x &= x - 1
+        c += 1
+    }
+    return c + x
+}
+
+test "bits" {
+    var a: [u64; 2]
+    a[0] = 255
+    a[1] = 5
+    assert(total_bits(a, 2) == 10)
+    assert(sparse_bits(4294967295) == 32)
+}
+"""
+
+
+@needs_cc
+def test_a_bit_counting_loop_becomes_popcount(tmp_path: Path) -> None:
+    path = tmp_path / "b.cl"
+    path.write_text(BITS)
+    found = {a.rewrite.function: a for a in advise.evaluate(path, GC, kinds={"idiome"})}
+    total, sparse = found["total_bits"], found["sparse_bits"]
+    assert "        var x: u64 = a[i]\n        c += popcount(x)\n        i += 1\n" in total.rewrite.text
+    assert total.ok and total.before is not None and total.gain > 0.9, (total.checked, total.gain)  # 34 -> 1
+    # x is a parameter, read after the loop: it gets the 0 the loop left in it
+    assert "    c += popcount(x)\n    x = 0\n    return c + x\n" in sparse.rewrite.text
+    assert sparse.ok, sparse.checked
+
+
+def test_a_loop_that_does_more_than_count_bits_is_left_alone() -> None:
+    more = BITS.replace("            x >>= 1\n", "            x >>= 1\n            c += 2\n")
+    assert [r.function for r in _found(more, "bit_counts")] == ["sparse_bits"]
+    signed = BITS.replace("fn sparse_bits(x: u32) -> u32 {", "fn sparse_bits(x: i32) -> u32 {")
+    assert [r.function for r in _found(signed, "bit_counts")] == ["total_bits"]  # x >>= 1 of a negative: never 0
+    narrow = BITS.replace("    var c: u64 = 0\n    var i", "    var c: u32 = 0\n    var i")
+    assert [r.function for r in _found(narrow, "bit_counts")] == ["sparse_bits"]  # popcount(u64) in a u32
 
 
 ALIGNS = """
