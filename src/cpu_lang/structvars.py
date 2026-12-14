@@ -21,9 +21,16 @@ type Error = tuple[int, str, s.Function]
 
 def by_value(module: s.Module) -> tuple[s.Module, list[Error]]:
     structs = {t.name for t in module.structs}
+    wrong: list[Error] = [
+        (p.line, f"{f.name} : {p.name}: {p.kind} copy : seulement sur une struct par valeur", f)
+        for f in module.functions
+        for p in f.params
+        if p.copy and p.kind not in structs
+    ]
     if not structs:
-        return module, []
+        return module, wrong
     module, errors = structcalls.rewrite(module, structs)  # by value across a call: pointers
+    errors = wrong + errors
     functions = [_function(f, structs, errors) for f in module.functions]
     return replace(module, functions=functions), errors
 

@@ -6,6 +6,8 @@ a compiler makes of it, written in the source so that the listing shows it:
 - a struct parameter is passed by address. A callee that only reads it reads the caller's
   struct in place (`v.x` -> `[v + 0]`), no copy. One that writes it, or takes its address,
   first copies it into its frame (`@copy v = v_in`): the copy the caller would have made.
+  Beyond COPY_LIMIT bytes that copy is written in the declaration, `v: Big copy`, or it is an
+  error that says its cost; `copy` on a parameter the callee only reads is refused.
 - a struct result is written where the caller wants it: a hidden first parameter `ret_out`
   (System V's `sret`), `return e` -> `@copy ret_out[0] = e`. `var m: Vec2 = mid(a, b)` and
   `@copy p[i] = mid(a, b)` pass `&m` / `&p[i]`: no temporary, no second copy (C's RVO).
@@ -22,11 +24,12 @@ from typing import Any
 
 from cpu_lang import syntax as s
 from cpu_lang.comptime import map_nodes
-from cpu_lang.exprs import walk
+from cpu_lang.exprs import ELEM_SIZE, copy_plan, walk
 
 type Error = tuple[int, str, s.Function]
 
 RET = "ret_out"
+COPY_LIMIT = 16  # bytes: a struct parameter written by the callee, copied beyond that only if `copy`
 BY_POINTER: dict[str, set[str]] = {}  # function -> its struct parameters read in place (structvars)
 
 
@@ -81,6 +84,7 @@ class _Fn:
             written = self._written()
             for j, kind in sig.params.items():
                 p = f.params[j]
+                self._check_copy(p, kind, p.name in written)
                 if p.name in written:  # the callee's own copy, in its frame
                     params[j] = replace(p, name=f"{p.name}_in", kind=f"ptr<{kind}>")
                     prologue += [
@@ -98,6 +102,20 @@ class _Fn:
         BY_POINTER[f.name] = self.by_pointer
         ret = None if sig is not None and sig.ret is not None else f.ret
         return replace(f, params=tuple(params), body=(*prologue, *body), ret=ret)
+
+    def _check_copy(self, p: s.Param, kind: str, written: bool) -> None:
+        """Beyond COPY_LIMIT bytes, the entry copy of a parameter the callee writes is written
+        in its declaration (`v: Big copy`); `copy` on one it only reads is refused (no copy)."""
+        size = ELEM_SIZE.get(kind, 0)
+        if written and size > COPY_LIMIT and not p.copy:
+            plan = copy_plan(size)
+            pieces = " + ".join(f"{n} o" for _, n in plan)
+            self.error(p.line, f"{self.f.name} : {p.name} est modifié, donc recopié à l'entrée : struct {kind}, "
+                               f"{size} octets, {len(plan)} load(s) et {len(plan)} store(s) ({pieces}). "
+                               f"Écris `{p.name}: {kind} copy` pour l'accepter")  # fmt: skip
+        elif p.copy and not written:
+            self.error(p.line, f"{self.f.name} : {p.name}: {kind} copy, mais {p.name} n'est jamais modifié : "
+                               "lu en place, sans copie ; retire copy")  # fmt: skip
 
     def _written(self) -> set[str]:
         """Struct parameters the callee writes, or whose address escapes: they get a copy."""
