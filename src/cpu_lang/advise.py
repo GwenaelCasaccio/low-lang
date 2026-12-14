@@ -37,6 +37,7 @@ from cpu_lang import alias, bench, codegen, dataflow, effects, exprs, parser, re
 from cpu_lang import syntax as s
 from cpu_lang.ir import LabelOp, Level, Program
 from cpu_lang.sim import analyze_loop, layout
+from cpu_lang.sim.analysis import spill_accesses
 from cpu_lang.target import TARGETS, select
 from cpu_lang.uarch import Uarch
 
@@ -72,6 +73,7 @@ class Rewrite:
     fused: tuple[int, int] | None = None  # two loops made one: (kept loop's line, merged loop's line)
     compared: int | None = None  # only this loop's cost tells the gain (the others change trip count)
     copy: str | None = None  # the loops' new cost is read in this function (a versioned copy)
+    split: tuple[int, int] | None = None  # one loop made two: their lines (compared to the loop before)
 
     @property
     def level(self) -> str:
@@ -1304,6 +1306,89 @@ def searches(module: s.Module, lines: list[str]) -> Iterator[Rewrite]:
                 )
                 yield Rewrite(
                     "vectorisation", title, f.name, text, inserted, removed=removed, assumption=hypothesis,
+                )  # fmt: skip
+
+
+def fissions(module: s.Module, lines: list[str], original: Compiled) -> Iterator[Rewrite]:
+    """A loop that spills (stack slots read or written each turn) and whose body splits into
+    independent groups: statements sharing no variable written in the loop, and no array that
+    one of them writes. Two loops over 0..n, the counter set back to 0 between them: each holds
+    fewer values at once, in registers. The opposite of the fusion; legal for the same reason
+    (everything at [i], nothing carried from one group to the other)."""
+    spilled = {
+        (fn.name, loop.line)
+        for fn in original.program.functions
+        for loop in fn.loops()
+        if loop.is_innermost and spill_accesses(loop) > 0
+    }
+    for f in _own_functions(module):
+        for block in _blocks(f.body):
+            for k in range(len(block)):
+                found = _counter_loop(block, k)
+                if found is None or (f.name, block[k].line) not in spilled:
+                    continue
+                i, _, step = found
+                loop = block[k]
+                assert isinstance(loop, s.While)
+                body = loop.body[:-1]
+                if len(body) < 2 or not _same_index(body, i) or not all(_alone(lines, st) for st in loop.body):
+                    continue
+                end = _braced(lines, loop.line)
+                if end is None or end != step.line + 1 or _code(lines[loop.line - 1]) != f"while ({loop.cond}) {{":
+                    continue
+                written = effects.written(loop) or set()
+                stored = {st.target.base for st in body if isinstance(st, s.Assign) and isinstance(st.target, s.Index)}
+
+                def links(st: s.Stmt, written: set[str] = written, stored: set[str] = stored, i: str = i) -> set[str]:
+                    names = {x.ident for x in _nodes(st) if isinstance(x, s.Name)} - {i}
+                    if isinstance(st, s.VarDecl):
+                        names.add(st.name)
+                    arrays = {x.base for x in _nodes(st) if isinstance(x, s.Index)}
+                    if isinstance(st, s.Assign) and isinstance(st.target, s.Index):
+                        arrays.add(st.target.base)
+                    return (names & written) | {f"[]{a}" for a in arrays & stored}
+
+                group = list(range(len(body)))  # union-find over the statements
+
+                def root(x: int, group: list[int] = group) -> int:
+                    while group[x] != x:
+                        x = group[x]
+                    return x
+
+                seen: dict[str, int] = {}
+                for j, st in enumerate(body):
+                    for key in links(st):
+                        if key in seen:
+                            group[root(j)] = root(seen[key])
+                        else:
+                            seen[key] = j
+                roots = list(dict.fromkeys(root(j) for j in range(len(body))))
+                if len(roots) < 2:
+                    continue
+                first: set[int] = set()
+                for r in roots:  # whole groups, in order, up to half of the statements
+                    if first and len([j for j in range(len(body)) if root(j) in first]) >= len(body) / 2:
+                        break
+                    first.add(r)
+                one = [st for j, st in enumerate(body) if root(j) in first]
+                two = [st for j, st in enumerate(body) if root(j) not in first]
+                pad = _indent(lines[loop.line - 1])
+                head, tail, close = lines[loop.line - 1], lines[step.line - 1], lines[end - 1]
+                new = [
+                    head, *(lines[st.line - 1] for st in one), tail, close,
+                    f"{pad}{i} = 0",
+                    head, *(lines[st.line - 1] for st in two), tail, close,
+                ]  # fmt: skip
+                changes = {loop.line: new, **{x: [] for x in range(loop.line + 1, end + 1)}}
+                text = _edit(lines, changes, {})
+                second = loop.line + len(one) + 4
+                title = (
+                    f"couper la boucle ligne {loop.line} en deux ({len(one)} et {len(two)} instruction(s)) : "
+                    f"elle déborde des registres"
+                )
+                yield Rewrite(
+                    "fission", title, f.name, text, [loop.line + 1] * 4, moved={loop.line: loop.line},
+                    split=(loop.line, second),
                 )  # fmt: skip
 
 
@@ -2874,6 +2959,7 @@ def evaluate(path: Path, ua: Uarch, *, kinds: set[str] | None = None) -> list[Ad
         *vectorizations(module, lines),
         *searches(module, lines),
         *fusions(module, lines),
+        *fissions(module, lines, original),
         *interchanges(module, lines),
         *versions(module, lines, path),
         *alignments(module, lines, original),
@@ -2919,6 +3005,8 @@ def _best(old: Compiled, new: Compiled, rw: Rewrite) -> tuple[LoopCost | None, f
             continue  # a tail call changes only the loops on the way to it: not the others
         if rw.unrolled is not None and (name, line) == rw.unrolled[:2]:
             after /= rw.unrolled[2]  # an iteration does `factor` elements: compared per element
+        if rw.split is not None and (name, line) == (rw.function, rw.split[0]):
+            after = sum(new.costs.get((name, k), 0.0) for k in rw.split)  # the two loops after, one before
         if rw.fused is not None and (name, line) == (rw.function, rw.fused[0]):
             cycles = cycles + old.costs.get((name, rw.fused[1]), 0.0)  # noqa: PLW2901 (two loops before, one after)
         if best[0] is None or abs(cycles - after) > abs(best[0].cycles - (best[1] or 0.0)):

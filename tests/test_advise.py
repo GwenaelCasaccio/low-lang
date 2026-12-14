@@ -113,13 +113,13 @@ def test_the_example_four_rewrites_checked() -> None:
     found = advise.evaluate(EXAMPLE, GC)
     kinds = [a.rewrite.kind for a in found]
     assert sorted(set(kinds)) == [
-        "alignement", "chargement", "chaud/froid", "constante", "déroulage", "dévirtualisation", "froid",
-        "fusion", "idiome", "inline", "invariant", "lecture invariante", "noalias", "plage", "réduction de force",
-        "sans branchement", "spécialisation", "sroa", "struct", "table", "tableaux", "vectorisation",
-        "version", "échange",
+        "alignement", "chargement", "chaud/froid", "constante", "déroulage", "dévirtualisation", "fission",
+        "froid", "fusion", "idiome", "inline", "invariant", "lecture invariante", "noalias", "plage",
+        "réduction de force", "sans branchement", "spécialisation", "sroa", "struct", "table", "tableaux",
+        "vectorisation", "version", "échange",
     ]  # fmt: skip
-    assert kinds.count("déroulage") == 22  # scaled_sum, weighted, tens, stamps, spread, moments, axpy, two_passes,
-    # col_sum, checked_total
+    assert kinds.count("déroulage") == 24  # scaled_sum, weighted, tens, stamps, spread, moments, axpy, two_passes,
+    # col_sum, checked_total, two_stats
     assert found[0].rewrite.kind == "idiome" and found[0].gain > 0.9  # above: count, 14.8 -> 0.12 per element
     assert found[1].rewrite.kind == "table" and found[1].gain > 0.8  # costs: 26.4 -> 2.0
     assert found[2].rewrite.kind == "sans branchement" and found[2].gain > 0.8  # clipped: 13.2 -> 1.49
@@ -1819,3 +1819,75 @@ def test_a_hand_written_search_becomes_a_vectorized_while(tmp_path: Path) -> Non
     assert byte.rewrite.level == "sûre"
     assert above.ok and above.gain > 0.8, (above.checked, above.gain)  # 1.50 -> 0.18 per element
     assert byte.ok and byte.gain > 0.9, (byte.checked, byte.gain)  # 1.00 -> 0.05 per element
+
+
+FISSION = """
+@data(n = 4096, a = uniform(0, 1000), b = uniform(0, 1000))
+fn two_stats(a: ptr<u64>, b: ptr<u64>, n: u64) -> u64 {
+    var s0: u64 = 0
+    var s1: u64 = 0
+    var s2: u64 = 0
+    var s3: u64 = 0
+    var s4: u64 = 0
+    var s5: u64 = 0
+    var s6: u64 = 0
+    var t0: u64 = 0
+    var t1: u64 = 0
+    var t2: u64 = 0
+    var t3: u64 = 0
+    var t4: u64 = 0
+    var t5: u64 = 0
+    var t6: u64 = 0
+    var i: u64 = 0
+    while (i < n) {
+        s0 += a[i]
+        s1 += a[i] * 3
+        s2 += a[i] ^ 5
+        s3 += a[i] >> 1
+        s4 += a[i] & 7
+        s5 += a[i] | 9
+        s6 += a[i] << 2
+        t0 += b[i]
+        t1 += b[i] * 5
+        t2 += b[i] ^ 3
+        t3 += b[i] >> 2
+        t4 += b[i] & 15
+        t5 += b[i] | 6
+        t6 += b[i] << 1
+        i += 1
+    }
+    return s0 ^ s1 ^ s2 ^ s3 ^ s4 ^ s5 ^ s6 ^ t0 ^ t1 ^ t2 ^ t3 ^ t4 ^ t5 ^ t6
+}
+
+@data(n = 4096, a = uniform(0, 1000), b = uniform(0, 1000))
+fn few(a: ptr<u64>, b: ptr<u64>, n: u64) -> u64 {
+    var s0: u64 = 0
+    var s1: u64 = 0
+    var t0: u64 = 0
+    var t1: u64 = 0
+    var i: u64 = 0
+    while (i < n) {
+        s0 += a[i]
+        s1 += a[i] * 3
+        t0 += b[i]
+        t1 += b[i] * 5
+        i += 1
+    }
+    return s0 ^ s1 ^ t0 ^ t1
+}
+"""
+
+
+@needs_cc
+def test_a_loop_that_spills_is_split_in_two(tmp_path: Path) -> None:
+    path = tmp_path / "f.cl"
+    path.write_text(FISSION)
+    (a,) = advise.evaluate(path, GC, kinds={"fission"})
+    # few: two independent groups too, but everything fits in registers: nothing to gain
+    rw = a.rewrite
+    assert rw.function == "two_stats" and rw.level == "sûre" and rw.split == (19, 30)
+    assert (
+        "        s6 += a[i] << 2\n        i += 1\n    }\n    i = 0\n    while (i < n) {\n        t0 += b[i]\n"
+        in rw.text
+    )
+    assert a.ok and a.gain > 0.02, (a.checked, a.gain)  # 8.67 -> 8.31 (measured: no gain, see the README)

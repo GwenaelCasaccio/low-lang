@@ -681,7 +681,7 @@ $ cpu-lang advise examples/advise.cl
   23   @inline sur clamp, appelée dans la boucle ligne 55      clamped_sum:55 16.77 → 14.96  +11%   ✔ ...                                        sûre
   24   lire p[0].scale, p[0].bias, p[0].shift une fois, ...    affine_sum:74   1.33 → 1.20   +10%   ✔ ...                                        sûre
    ...
-  56   struct Sample : champs du plus grand au plus petit ...  weighted:35     2.31 → 2.33    -1%   ✔ 1 test(s)                                  hypothèse
+  58   struct Sample : champs du plus grand au plus petit ...  weighted:35     2.31 → 2.33    -1%   ✔ 1 test(s)                                  hypothèse
 10. sortir scale * bias + 1 de la boucle ligne 23 (calculé une fois, avant)
 @@ -22,4 +22,5 @@
      var i: u64 = 0
@@ -861,8 +861,27 @@ $ cpu-lang advise examples/advise.cl
     | Golden Cove | 1,98 → 1,32 | 3,96 → 3,11 |
     | Gracemont | 4,00 → 1,97 | 4,60 → 2,61 |
 
-    La fission (couper une boucle pour libérer des registres) est le ticket
-    #172 ;
+    La fission est l'inverse, plus bas ;
+  - **une fission** : une boucle qui déborde des registres (des accès à la pile à chaque
+    tour, `spills_per_iter`) et dont le corps se coupe en groupes indépendants : des
+    instructions qui ne partagent aucune variable écrite dans la boucle, ni un tableau que
+    l'une d'elles écrit. Elle devient deux boucles sur `0..n`, le compteur remis à 0 entre
+    elles, et chacune tient moins de valeurs à la fois. C'est l'inverse de la fusion, et
+    c'est légal pour la même raison. Le gain compare la boucle d'avant aux deux boucles
+    d'après (`Rewrite.split`). `two_stats` (14 sommes, 12 accès à la pile par tour), mesuré
+    avec `--method tsc` en cycles pour toute la fonction :
+
+    | n | | simulé (par tour) | mesuré |
+    |---|---|---|---|
+    | 2048 (dans le L1) | Golden Cove | 8,67 → 8,31 | 21 739 → 21 280 (−2 %) |
+    | 2048 | Gracemont | 15,00 → 12,81 | 21 761 → 26 645 (+22 %) |
+    | 65 536 | Golden Cove | | 583 195 → 574 589 (−1,5 %) |
+    | 65 536 | Gracemont | | 691 092 → 785 934 (+14 %) |
+
+    La mesure ne confirme pas le gain. Un spill relu par le store buffer coûte peu, et la
+    seconde boucle relit le compteur. Sur Gracemont, le modèle surestime le coût des spills
+    et promet un gain que la machine ne donne pas (#188). La proposition reste,
+    jusqu'à ce que le modèle soit recalé : vérifier avec `bench` avant de l'appliquer ;
   - **une vectorisation** : un `while` sur des tableaux flottants dont le corps n'écrit que
     des éléments `[i]`, calculés à partir d'éléments `[i]` (`out[i] = a[i] * 2.0 + b[i]`),
     devient `for i in 0..n`. Le langage le génère vectorisé, 8 `f32` ou 4 `f64` par tour.
@@ -4151,8 +4170,9 @@ src/cpu_lang/
 - [x] `advise` : une copie `noalias` appelée après un test de chevauchement à l'exécution
   (*loop versioning*, #22)
 - [x] `advise` : échange de deux boucles imbriquées qui parcourent une colonne (#21)
-- [x] `advise` : fusion de deux boucles sur le même intervalle (#20) ; la fission reste à
-  faire (#172)
+- [x] `advise` : fusion de deux boucles sur le même intervalle (#20)
+- [x] `advise` : fission d'une boucle qui déborde des registres (#172) ; mesurée sans gain,
+  le modèle des spills sur Gracemont à recaler (#188)
 - [x] `advise` : un `while` élément par élément devient un `for` vectorisé (#16)
 - [ ] prédicteur simulé : il n'apprend pas des données rejouées d'un appel à l'autre ; le
   vrai, si (`clipped` : 13,2 simulés, 3,35 mesurés) (#160)

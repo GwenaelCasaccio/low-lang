@@ -338,6 +338,44 @@ fn first_over(a: ptr<f32>, n: u64, x: f32) -> u64 {
     return i
 }
 
+// 14 sommes à la fois : plus que de registres, certaines vivent dans la pile
+@data(n = 4096, a = uniform(0, 1000), b = uniform(0, 1000))
+fn two_stats(a: ptr<u64>, b: ptr<u64>, n: u64) -> u64 {
+    var s0: u64 = 0
+    var s1: u64 = 0
+    var s2: u64 = 0
+    var s3: u64 = 0
+    var s4: u64 = 0
+    var s5: u64 = 0
+    var s6: u64 = 0
+    var t0: u64 = 0
+    var t1: u64 = 0
+    var t2: u64 = 0
+    var t3: u64 = 0
+    var t4: u64 = 0
+    var t5: u64 = 0
+    var t6: u64 = 0
+    var i: u64 = 0
+    while (i < n) {
+        s0 += a[i]
+        s1 += a[i] * 3
+        s2 += a[i] ^ 5
+        s3 += a[i] >> 1
+        s4 += a[i] & 7
+        s5 += a[i] | 9
+        s6 += a[i] << 2
+        t0 += b[i]
+        t1 += b[i] * 5
+        t2 += b[i] ^ 3
+        t3 += b[i] >> 2
+        t4 += b[i] & 15
+        t5 += b[i] | 6
+        t6 += b[i] << 1
+        i += 1
+    }
+    return s0 ^ s1 ^ s2 ^ s3 ^ s4 ^ s5 ^ s6 ^ t0 ^ t1 ^ t2 ^ t3 ^ t4 ^ t5 ^ t6
+}
+
 test "les trois sommes" {
     var a: [u64; 4]
     a[0] = 1
@@ -392,4 +430,5 @@ test "les trois sommes" {
     assert(doubled_sum(a, 4) == 1216)
     var limit: f32 = 600.0
     assert(first_over(fs, 3, limit) == 1)
+    assert(two_stats(a, ub, 2) == 9957)
 }
