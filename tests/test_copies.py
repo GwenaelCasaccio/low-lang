@@ -5,7 +5,7 @@ from __future__ import annotations
 import pytest
 
 from cpu_lang import sema
-from cpu_lang.ir import Level
+from cpu_lang.ir import IrInstr, Level
 from cpu_lang.parser import parse
 from cpu_lang.sim import analyze_loop
 from cpu_lang.target import AARCH64
@@ -38,7 +38,7 @@ def test_a_big_one_must_say_so() -> None:
     program = compile_ok(STRUCTS + "fn f(v: Big copy) -> f64 {\n" + body)
     f = program.function("f")
     assert f is not None
-    (copy,) = [i for i in f.body if getattr(i, "copy", 0)]
+    (copy,) = [i for i in f.body if isinstance(i, IrInstr) and i.copy]
     assert copy.copy == 32 and (copy.origin or "").startswith("@copy v[0] = v_in[0]  [struct Big : 32 o")
 
 
