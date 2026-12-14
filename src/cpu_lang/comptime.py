@@ -369,6 +369,9 @@ def _block(
 
     for st in stmts:
         match st:
+            case s.Reduction() if _int_lanes(st, decls):  # x86: i64x4 lanes; NEON (128 bits): one by one
+                wide, narrow = reduction(st, env, decls), reduction(st, env, decls, wide=False)
+                out.extend(_generated((s.Vectorized(block(wide, env), block(narrow, env), st.line),), st.line))
             case s.Reduction():
                 out.extend(_generated(block(reduction(st, env, decls), env), st.line))
             case s.ForEach():
@@ -555,7 +558,12 @@ def _with_expects(stmts: list[s.Stmt], expects: tuple[s.Expect, ...]) -> list[s.
     return out
 
 
-def reduction(r: s.Reduction, env: Env, decls: dict[str, str]) -> tuple[s.Stmt, ...]:
+def _int_lanes(r: s.Reduction, decls: dict[str, str]) -> bool:
+    """A sum of u64 / i64 elements into a u64 / i64: generated in i64x4 lanes on x86."""
+    return r.kind == "sum" and decls.get(r.target) in ("u64", "i64") and _int64_reads(r.body, decls)
+
+
+def reduction(r: s.Reduction, env: Env, decls: dict[str, str], *, wide: bool = True) -> tuple[s.Stmt, ...]:
     """The statements of a reduction: index, accumulators, loops, combination.
 
     `i` counts elements. The result's type decides the shape:
@@ -597,9 +605,10 @@ def reduction(r: s.Reduction, env: Env, decls: dict[str, str]) -> tuple[s.Stmt, 
             line,
         )
     lo, hi = _operand(r.lo, env, line), _operand(r.hi, env, line)
-    if t.scalar:
-        acc_type = "f32x8" if t.elem == "f32" else "f64x4"
-        lanes = 8 if t.elem == "f32" else 4
+    lanes_int = wide and _int_lanes(r, decls)  # wide=False: the NEON form, one by one
+    if t.scalar or lanes_int:
+        acc_type = "i64x4" if lanes_int else "f32x8" if t.elem == "f32" else "f64x4"
+        lanes = 4 if lanes_int else 8 if t.elem == "f32" else 4
         accs = [f"{r.target}.{k}" for k in range(unroll)]
     else:
         acc_type = t.name
@@ -611,7 +620,8 @@ def reduction(r: s.Reduction, env: Env, decls: dict[str, str]) -> tuple[s.Stmt, 
     target = s.Name(r.target)
 
     out: list[s.Stmt] = [s.VarDecl(r.var, "u64", line, init=lo)]
-    extra = accs if t.scalar else accs[1:]  # a scalar result is written by the horizontal step
+    horizontal = t.scalar or lanes_int  # the result comes from the lanes of the accumulators
+    extra = accs if horizontal else accs[1:]  # a scalar result is written by the horizontal step
     if what == "sum":
         if not t.scalar:
             out.append(s.Assign(target, "", s.Imm(0), line))
@@ -633,11 +643,25 @@ def reduction(r: s.Reduction, env: Env, decls: dict[str, str]) -> tuple[s.Stmt, 
             if k + width < unroll
         )
         width *= 2
-    if t.scalar:
+    if horizontal:
         out.append(s.Assign(target, "", s.Call(f"h{what}", s.Name(accs[0])), line))
     if tail == "scalar" and step > 1:
         out.append(_rest((s.Assign(target, op, r.body, line),), r.var, hi, (what, line)))
     return tuple(out)
+
+
+def _int64_reads(e: s.Expr, decls: dict[str, str]) -> bool:
+    """Elements of u64 / i64 arrays, combined by + - & | ^ only: they add up in i64x4 lanes
+    (vpaddq, 4 per vector) as they would one by one (wrapping the same way)."""
+    from cpu_lang.exprs import type_of  # noqa: PLC0415
+
+    match e:
+        case s.Index(base, _, None):
+            pt = type_of(decls.get(base, ""))
+            return pt is not None and pt.pointee in ("u64", "i64")
+        case s.BinOp(op, lhs, rhs) if op in ("+", "-", "&", "|", "^"):
+            return _int64_reads(lhs, decls) and _int64_reads(rhs, decls)
+    return False
 
 
 def _bases(e: s.Expr) -> Iterator[str]:

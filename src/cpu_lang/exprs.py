@@ -1539,6 +1539,7 @@ KEEP_SIGNED = {"<": "ge", "<=": "g", ">": "le", ">=": "l", "==": "ne", "!=": "e"
 SETCC_SIGNED = {"<": "setl", "<=": "setle", ">": "setg", ">=": "setge", "==": "sete", "!=": "setne"}
 HORIZONTAL = {"hsum": "add", "hmax": "max", "hmin": "min"}  # across the lanes of a vector
 INT_LANES = {"i32": "f32", "i64": "f64"}  # integer lanes -> the floats whose comparison they hold
+INT_LANE_ELEMS = {"i32": ("u32", "i32"), "i64": ("u64", "i64")}  # integer lanes: the elements they load as is
 BUILTINS = (*HORIZONTAL, "splat", "popcount", "mask")
 VEC_BITWISE = {"&": "vandps", "|": "vorps", "^": "vxorps"}
 INT_BITWISE = {"&": "vpand", "|": "vpor", "^": "vpxor"}  # integer lanes (AVX2)
@@ -1810,7 +1811,8 @@ class Lowerer:
         t = self.type
         elem, _, _ = self.element(base, field)
         what = str(s.Index(base, index, field))
-        if t.cls is RegClass.VEC and t.elem != elem:
+        same_bits = INT_LANE_ELEMS.get(t.elem or "", ()) if t.cls is RegClass.VEC else ()
+        if t.cls is RegClass.VEC and t.elem != elem and elem not in same_bits:
             raise self.fail(f"types incompatibles: '{what}' est {elem}, l'expression est {t.name}")
         if t.cls is RegClass.GPR:
             if elem in ("f32", "f64"):

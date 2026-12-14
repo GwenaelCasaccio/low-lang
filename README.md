@@ -1537,7 +1537,12 @@ if (i < n) { do { s += a[i] * b[i] ; i += 1 } while (i < n) }   // reste, en sca
 - `i` compte les éléments. Le type du résultat décide de la forme :
   - `f32` / `f64` : accumulateurs vecteurs `s.0 … s.(U-1)` de 256 bits (8 floats, 4 doubles),
     puis `hsum`, puis le reste scalaire (`vfmadd231ss`) ;
-  - `u64` / `i64` : accumulateurs `s`, `s.1` … ; reste élément par élément ;
+  - `u64` / `i64` : une somme d'éléments `u64` / `i64` (lus seuls, ou combinés par `+ - & | ^`)
+    se fait dans des voies `i64x4` sur x86-64 (`vpaddq`, 4 par vecteur, puis `hsum`) ; elle
+    déborde exactement comme élément par élément. `std.reduce.sum_u64` (U = 4) : simulé
+    0,33 → 0,10 cycle par élément sur Golden Cove, 0,55 → 0,25 sur Gracemont. Sur aarch64
+    (NEON, 128 bits) et pour toute autre forme (`max` d'entiers, éléments `u32`) :
+    accumulateurs `s`, `s.1` … ; reste élément par élément ;
   - `f32x8` … : `s` garde une somme partielle par voie, sans `hsum` ni reste
     (`tail = none` : `n` doit être un multiple non nul du pas).
 - `unroll` = nombre d'accumulateurs indépendants : chacun est une chaîne de dépendance
