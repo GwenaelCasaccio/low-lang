@@ -1615,7 +1615,11 @@ def bit_counts(module: s.Module, lines: list[str]) -> Iterator[Rewrite]:
                 yield Rewrite("idiome", title, f.name, text, removed=[end + 1] * gone)
 
 
-COPIES = {"u8": ("copy_u8", 1), "u64": ("copy_u64", 8), "f32": ("copy_f32", 4)}  # std.mem
+COPIES = {  # std.mem: element -> the call (b, a, n), the element's size; f32: std.vec has a copy_f32 already
+    "u8": ("copy_u8", "copy_u8({b}, {a}, {n})", 1),
+    "u64": ("copy_u64", "copy_u64({b}, {a}, {n})", 8),
+    "f32": ("copy_u8", "copy_u8(ptr<u8>({b}), ptr<u8>({a}), {n} << 2)", 4),
+}
 
 
 def copies(module: s.Module, lines: list[str]) -> Iterator[Rewrite]:
@@ -1652,7 +1656,7 @@ def copies(module: s.Module, lines: list[str]) -> Iterator[Rewrite]:
                 elem = _elem_kind(kinds.get(dst.base, ""))
                 if elem not in COPIES or _elem_kind(kinds.get(src.base, "")) != elem or dst.base == src.base:
                     continue
-                name, size = COPIES[elem]
+                name, form, size = COPIES[elem]
                 if name in defined or any(s.Name(i) in _nodes(other) for other in block[k + 1 :]):
                     continue  # a function of that name already; i read after the loop
                 answer = alias.may_alias(f, module, dst.base, src.base)
@@ -1661,7 +1665,7 @@ def copies(module: s.Module, lines: list[str]) -> Iterator[Rewrite]:
                 end = _braced(lines, loop.line)
                 if end is None or _code(lines[loop.line - 1]) != f"while ({cond}) {{":
                     continue
-                call = f"{name}({dst.base}, {src.base}, {cond.rhs})"
+                call = form.format(b=dst.base, a=src.base, n=cond.rhs)
                 changes = {loop.line: [f"{_indent(lines[loop.line - 1])}{call}"]}
                 changes |= {j: [] for j in range(loop.line + 1, end + 1)}
                 added: dict[int, list[str]] = {}

@@ -18,7 +18,7 @@
 // pas leur code, une boucle qui les appelle n'est pas simulée.
 //
 // Copier n éléments, de src vers dst, écrit en cpu-lang (le simulateur voit chaque boucle) :
-//   copy_u8(dst, src, n)    copy_u64(dst, src, n)    copy_f32(dst, src, n)
+//   copy_u8(dst, src, n)    copy_u64(dst, src, n)    (copy_f32 : dans std.vec)
 // Les deux blocs ne doivent pas se chevaucher (comme memcpy ; memmove sinon). x86-64 : des
 // vecteurs ymm de 32 octets (vmovups : les bits tels quels), puis les derniers octets un à un.
 // aarch64 : deux registres q de 16 octets par tour, puis le reste. Les @data mesurent n = 4096 o.
@@ -115,10 +115,6 @@ fn copy_u64(dst: ptr<u64>, src: ptr<u64>, n: u64) {
     copy_u8(ptr<u8>(dst), ptr<u8>(src), n << 3)
 }
 
-fn copy_f32(dst: ptr<f32>, src: ptr<f32>, n: u64) {
-    copy_u8(ptr<u8>(dst), ptr<u8>(src), n << 2)
-}
-
 // --- tests : `cpu-lang test src/cpu_lang/lib/std/mem.cl` (exécutés sur la machine) ----------
 
 test "alloc_* : alignés sur 64 o, n éléments écrits puis relus" {
@@ -177,7 +173,7 @@ test "memset, memcmp sur un bloc d'octets" {
 global COPY_A: [u8; 200]
 global COPY_B: [u8; 201]
 
-test "copy_u8, copy_u64, copy_f32 : n de 0 à 200, rien écrit après n" {
+test "copy_u8, copy_u64 (et des f32 par copy_u8) : n de 0 à 200, rien écrit après n" {
     var k: u64 = 0
     while (k < 200) {
         COPY_A[k] = u8(k * 7 + 3)
@@ -223,7 +219,7 @@ test "copy_u8, copy_u64, copy_f32 : n de 0 à 200, rien écrit après n" {
         f = f * 3.0
         k += 1
     }
-    copy_f32(y, x, 19)
+    copy_u8(ptr<u8>(y), ptr<u8>(x), 19 << 2)
     var got: f32 = y[18]
     var want: f32 = x[18]
     assert(got == want)
