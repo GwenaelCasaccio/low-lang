@@ -804,6 +804,7 @@ class Param:
     # it, the name written (a comptime choice, or aos / soa)
     layout: str | None = None
     generic: bool = False  # `comptime T: type`: a type given at the call, `sum(f32, a, n)` (generics.py)
+    mut: bool = False  # `dst: mut ptr<f32>`: an exclusive borrow for the call (borrows.py): noalias, deduced
 
 
 @dataclass(frozen=True)
