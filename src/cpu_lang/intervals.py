@@ -9,9 +9,11 @@ learnt from an operation that may wrap.
 
 Loops: the body is run on the ranges at its head until they stop changing; after three passes,
 what still grows takes its type's whole range (widening), then the loop's test narrows it again
-inside the body. An accumulator (`s += e`, e >= 0, once per turn) of a counted loop (`i < n`,
-`i += k` once per turn, n unchanged) is bounded instead by the number of turns: at most
-s0 + turns * max(e), which intervals alone cannot see (the relation between s and i).
+inside the body. After a while loop its test is false at the head; after a do-while, at the
+end of the body (where the test reads the values). An accumulator (`s += e`, e >= 0, once per
+turn) of a counted loop (`i < n`, `i += k` once per turn, n unchanged) is bounded instead by
+the number of turns: at most s0 + turns * max(e), which intervals alone cannot see (the
+relation between s and i).
 
 `for` loops are followed like the while they are. Under overflow(wrap) an operation whose
 exact result may leave its type wraps: its range is unknown (the exact range would be wrong),
@@ -378,14 +380,17 @@ class Ranges:
             head = new
         head = new  # head was stable (this turn stays inside it): the turn narrows it, soundly
         self.record = record
-        if record:  # the stable pass, recorded
+        end: Env | None = None
+        if record or not test_first:  # the stable pass, recorded
             inside = self.refine(head, cond, True) if test_first else head
             if inside is not None:
                 inside = inside | {v: r[0] for v, r in bounds.items() if v in inside}
-            self.block(body, inside)
+            end = self.block(body, inside)
             self.mode[:] = mode
         if jumps:
             return {v: r for v, r in head.items() if v not in written}
+        if not test_first:  # do-while: the test reads the values at the end of the body
+            return self.refine(end, cond, False)
         return self.refine(head, cond, False)
 
     def accumulators(
