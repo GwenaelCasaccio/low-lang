@@ -161,6 +161,21 @@ class FnCall:
 
 
 @dataclass(frozen=True)
+class Closure:
+    """`|x| x * 2`: passed to a `comptime f: fn(u64) -> u64`, copied in place of each `f(e)` of the
+    instance (generics.py); never a value of its own."""
+
+    params: tuple[str, ...]
+    body: Expr
+    line: int
+    captures: tuple[str, ...] = ()  # `|x| [k] x * k`: the caller's variables it reads, copied
+
+    def __str__(self) -> str:
+        captures = f"[{', '.join(self.captures)}] " if self.captures else ""
+        return f"|{', '.join(self.params)}| {captures}{self.body}"
+
+
+@dataclass(frozen=True)
 class Convert:
     """`f32(i)`, `u8(x)`, `i64(f)`: explicit conversion (cvtsi2ss, movzx, cvttss2si...).
     `ptr<f32>(p)`: the same address seen as other elements (no instruction)."""
@@ -280,6 +295,7 @@ type Expr = (
     | Chained
     | Atomic
     | Range
+    | Closure  # only until generics.py
 )
 
 
@@ -798,6 +814,7 @@ class Function:
     sites: tuple[tuple[int, str, str], ...] = ()  # bounds(check): (line, a[i], rule or why kept), slices.py
     ranges: tuple[tuple[str, int, int], ...] = ()  # (k, lo, hi): k an index<lo..hi>, now a u64 (ranged.py)
     instance: str | None = None  # `sum(T = f32)`: the generic and the types it is an instance of (generics.py)
+    closure: bool = False  # `|x| [k] x * k` (generics.py): only copied by inline.py, then dropped
     base_only: bool = False  # an instance no call names, the base of a schedule: dropped once it is made
 
 

@@ -163,7 +163,7 @@ IMPL = """    fn area(p: ptr<Square>, i: u64) -> f64 {
          "impl Shape for Square : area(ptr<Square>, u32) -> f64, l'interface veut area(ptr<Square>, u64) -> f64"),
         (("impl Shape for Square", "impl Form for Square"), "impl Form for Square : interface inconnue 'Form'"),
         (("impl Shape for Square", "impl Shape for Triangle"), "'Triangle' n'est pas un type"),
-        (("comptime T: Shape", "comptime T: Form"), "comptime T: Form : ni `type` ni une interface (Shape)"),
+        (("comptime T: Shape", "comptime T: Form"), "comptime T: Form : ni `type` ni une interface ni `fn(...)` (Shape)"),
         (("comptime T: Shape", "comptime T: type"), "T.area(p, i): T n'a pas d'interface"),
         (("T.area(p, i)", "T.perimeter(p, i)"), "Shape n'a pas de méthode perimeter (area)"),
         (("impl Shape for Square {\n" + IMPL + "}\n", "impl Shape for Square {\n" + IMPL + "}\n" * 1

@@ -917,6 +917,18 @@ class _ToSyntax(Transformer[Token, s.Module]):
             check is not None, layout,
         )  # fmt: skip
 
+    def closure(self, meta: Meta, ch: list[Any]) -> s.Closure:
+        *names, captured, body = ch
+        if len(set(map(str, names))) != len(names):
+            raise ParseError(f"|{', '.join(map(str, names))}| : un paramètre nommé deux fois", meta.line, meta.column)
+        captures = tuple(c.strip() for c in str(captured).strip("[] \t").split(",")) if captured else ()
+        if len(set(captures)) != len(captures):
+            raise ParseError(f"[{', '.join(captures)}] : une capture nommée deux fois", meta.line, meta.column)
+        if set(captures) & set(map(str, names)):
+            raise ParseError(f"[{', '.join(captures)}] : un paramètre de la closure n'est pas capturé", meta.line,
+                             meta.column)  # fmt: skip
+        return s.Closure(tuple(str(n) for n in names), body, meta.line, captures)
+
     def type_param(self, meta: Meta, ch: list[Token]) -> s.Param:
         name, kind = ch  # `comptime T: type`, or `comptime T: Shape` (an interface: checked by generics.py)
         return s.Param(str(name), str(kind), meta.line, generic=True)
