@@ -5,7 +5,8 @@ Model (each simplification is stated):
     copied into every level above it (no strict inclusion/exclusion policy)
   - L1 "next line" prefetcher: an L1 miss on line L also brings L+1
   - L2 streamer: two consecutive line accesses in the same direction inside a
-    4 KiB page trigger the prefetch of the next `distance` lines into L2/L3;
+    4 KiB page (one of the 32 pages it follows, the most recently missed) trigger
+    the prefetch of the next `distance` lines into L2/L3;
     with `next_page` (Intel's next-page prefetcher) it goes on into the next page,
     otherwise it stops at the page's end and learns the stream again there
   - prefetched lines are assumed to arrive in time; their cost shows in the
@@ -133,6 +134,10 @@ class Hierarchy:
     specs: tuple[CacheSpec, ...]
     prefetch: bool = True
     l2_distance: int = 8
+    # pages the streamer follows at once (Intel: 32 streams). Unbounded, random reads in a 32 MiB
+    # table found two earlier misses in the same page long after, and prefetched 8 lines for
+    # each: 275 bytes per read from the L3 instead of 64
+    tracked: int = 32
     next_page: bool = False
     fills: list[int] = field(default_factory=list)  # lines filled into each level (demand + prefetch)
     # modified lines evicted from each level and written to the one below: on the same link as
@@ -224,10 +229,13 @@ class Hierarchy:
         if len(self._caches) < 2:
             return
         page = line // PAGE_LINES
-        st = self._streams.get(page)
-        if st is None:
+        st = self._streams.pop(page, None)
+        if st is None:  # a page not tracked: it takes the place of the least recently used one
+            if len(self._streams) >= self.tracked:
+                del self._streams[next(iter(self._streams))]
             self._streams[page] = _Stream(line)
             return
+        self._streams[page] = st  # most recently used
         step = line - st.last
         direction = (step > 0) - (step < 0)
         if direction and direction == st.direction:

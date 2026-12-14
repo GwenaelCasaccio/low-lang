@@ -82,6 +82,20 @@ def test_prefetcher_turns_streaming_misses_into_hits() -> None:
     assert miss_pf < miss / 4
 
 
+def test_random_reads_do_not_wake_the_streamer() -> None:
+    """Random reads over 8 192 pages: two misses in one page come far apart, the streamer follows
+    32 pages only and has forgotten the first. A line comes with its neighbour (L1 next line),
+    no more: unbounded, the streamer prefetched 8 lines for most of them (275 bytes per read)."""
+    import random  # noqa: PLC0415
+
+    h = Hierarchy(GOLDEN_COVE.caches, prefetch=True)
+    rng = random.Random(1)
+    reads = 20_000
+    for _ in range(reads):
+        h.access(rng.randrange(1 << 25) & ~7, 8)
+    assert h.fills[1] / reads < 2.2  # into the L2: the line and its neighbour
+
+
 def test_working_set_levels() -> None:
     fn, loop = _fn()
     small = profile(fn, loop, GOLDEN_COVE, {"n": 4096})  # 16 KiB: L1 after a previous call
