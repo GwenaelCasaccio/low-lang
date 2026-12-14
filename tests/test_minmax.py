@@ -111,14 +111,14 @@ def test_explore_compares_per_element() -> None:
 @pytest.mark.parametrize(
     ("body", "message"),
     [
-        ("    var t: u64\n    t = max(i in 0..n) q[i]", "max: résultat flottant seulement"),
+        ("    var t: u64\n    t = max(i in 0..n) q[i]", "max: résultat flottant"),  # u8: no lanes
         ("    var s: f32\n    s = prod(i in 0..n) a[i]", "réduction inconnue 'prod'"),
         ("    var s: f32\n    var v: f32x8 = 0\n    s = max(v)", "max\\(a, b\\)' prend deux arguments"),
     ],
 )
 def test_parse_errors(body: str, message: str) -> None:
     with pytest.raises(parser.ParseError, match=message):
-        parser.parse(f"fn f(a: ptr<f32>, q: ptr<u64>, n: u64) {{\n{body}\n}}")
+        parser.parse(f"fn f(a: ptr<f32>, q: ptr<u8>, n: u64) {{\n{body}\n}}")
 
 
 @pytest.mark.parametrize(

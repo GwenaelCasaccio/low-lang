@@ -563,7 +563,87 @@ def _int_lanes(r: s.Reduction, decls: dict[str, str]) -> bool:
     u64 / i64 elements into a u64 / i64 (i64x4), a count of a comparison of integer elements."""
     if r.kind == "count":
         return _int_compare(r.body, decls) is not None
+    if r.kind in ("max", "min"):
+        return _int_element(r.body, decls) is not None and _int_element(r.body, decls) == decls.get(r.target)
     return r.kind == "sum" and decls.get(r.target) in ("u64", "i64") and _int64_reads(r.body, decls)
+
+
+def _int_element(e: s.Expr, decls: dict[str, str]) -> str | None:
+    """The element type of `a[i]` read from an integer array that fits in integer lanes."""
+    from cpu_lang.exprs import type_of  # noqa: PLC0415
+
+    if isinstance(e, s.Index) and e.field is None and (pt := type_of(decls.get(e.base, ""))) is not None:
+        return pt.pointee if pt.pointee in INT_COUNT else None
+    return None
+
+
+def _int_extreme(r: s.Reduction, env: Env, decls: dict[str, str], *, wide: bool) -> tuple[s.Stmt, ...]:
+    """`m = max(i in 0..n) a[i]` over integer elements (m of the same type). AVX2 has no vpmaxuq,
+    and the model knows no vpmaxud: a compare and a blend, the same for every width, vpcmpgtq +
+    vblendvpd (i64x4) or vpcmpgtd + vblendvps (i32x8, whose top bit per lane is the mask's).
+    Unsigned elements are compared with their sign bit flipped (vpxor): the accumulators keep the
+    flipped form, flipped back once at the end. Like the float form: starts from the first
+    element in every lane; the lanes are stored to a small stack array and reduced one by one
+    (cmov), then the remaining elements one by one. aarch64 (not wide): one by one."""
+    kind = _int_element(r.body, decls)
+    assert kind is not None
+    line, what = r.line, r.kind
+    for key, _ in r.options:
+        if key not in REDUCTION_OPTIONS:
+            raise ComptimeError(f"{what}: option inconnue '{key}' ({', '.join(sorted(REDUCTION_OPTIONS))})", line)
+    if r.var in decls:
+        raise ComptimeError(f"{what}: l'indice '{r.var}' est déjà une variable", line)
+    unroll = _unroll(r.options, env, what, line)
+    tail = _tail_option(r.options, "scalar", what, line)
+    lo, hi = _operand(r.lo, env, line), _operand(r.hi, env, line)
+    target = s.Name(r.target)
+    out: list[s.Stmt] = [s.VarDecl(r.var, "u64", line, init=lo), s.Assign(target, "", r.body, line)]
+    one = s.Assign(target, what, r.body, line)
+    if not wide:
+        return (*out, _rest((one,), r.var, hi, (what, line)))
+    vtype, lanes, q, sign, _ = INT_COUNT[kind]
+    blend = "vblendvpd" if q == "q" else "vblendvps"
+    name, step = r.target, lanes * unroll
+    accs = [s.Name(f"{name}.{k}") for k in range(unroll)]
+    x, m, b = s.Name(f"{name}.x"), s.Name(f"{name}.m"), s.Name(f"{name}.b")
+    if sign:
+        out += [s.VarDecl(f"{name}.top", kind, line, init=s.Imm(sign)),
+                s.VarDecl(b.ident, vtype, line, init=s.Call("splat", s.Name(f"{name}.top")))]  # fmt: skip
+    out.append(s.VarDecl(accs[0].ident, vtype, line, init=s.Call("splat", target)))
+    if sign:
+        out.append(s.Instr("vpxor", (accs[0], accs[0], b), line))
+    out += [s.VarDecl(a.ident, vtype, line, init=accs[0]) for a in accs[1:]]
+    out += [s.VarDecl(x.ident, vtype, line), s.VarDecl(m.ident, vtype, line)]
+
+    def keep(acc: s.Name, other: s.Name) -> list[s.Stmt]:  # acc = max(acc, other), lane by lane
+        bigger, smaller = (other, acc) if what == "max" else (acc, other)
+        return [s.Instr(f"vpcmpgt{q}", (m, bigger, smaller), line), s.Instr(blend, (acc, acc, other, m), line)]
+
+    body: list[s.Stmt] = []
+    for k, acc in enumerate(accs):
+        body.append(s.Assign(x, "", _shift(r.body, r.var, k * lanes), line))
+        if sign:
+            body.append(s.Instr("vpxor", (x, x, b), line))
+        body += keep(acc, x)
+    body.append(s.Assign(s.Name(r.var), "+", s.Imm(step), line))
+    main = _guarded(tuple(body), var=r.var, lo=lo, hi=hi, step=step, tail=tail, info=(what, line))
+    out.extend(_with_expects(main, r.expects))
+    width = 1
+    while width < unroll:
+        for k in range(0, unroll, 2 * width):
+            if k + width < unroll:
+                out += keep(accs[k], accs[k + width])
+        width *= 2
+    if sign:
+        out.append(s.Instr("vpxor", (accs[0], accs[0], b), line))
+    lanes_of, ptr = f"{name}.lanes", s.Name(f"{name}.p")
+    out += [s.VarDecl(lanes_of, f"[{kind}; {lanes}]", line),
+            s.VarDecl(ptr.ident, f"ptr<{kind}>", line, init=s.Ref(s.Name(lanes_of))),
+            s.Assign(s.Index(ptr.ident, s.Imm(0)), "", accs[0], line)]  # fmt: skip
+    out += [s.Assign(target, what, s.Index(ptr.ident, s.Imm(k)), line) for k in range(lanes)]
+    if tail == "scalar":
+        out.append(_rest((one,), r.var, hi, (what, line)))
+    return tuple(out)
 
 
 INT_COUNT = {  # element: vector, lanes, compare suffix, sign bit to flip (unsigned), its type
@@ -701,6 +781,8 @@ def reduction(r: s.Reduction, env: Env, decls: dict[str, str], *, wide: bool = T
     line, what = r.line, r.kind
     if what == "count":
         return _int_count(r, env, decls, wide=wide) if _int_compare(r.body, decls) else _count(r, env, decls)
+    if what in ("max", "min") and _int_lanes(r, decls):
+        return _int_extreme(r, env, decls, wide=wide)
     for key, _ in r.options:
         if key not in REDUCTION_OPTIONS:
             raise ComptimeError(f"{what}: option inconnue '{key}' ({', '.join(sorted(REDUCTION_OPTIONS))})", line)
@@ -713,8 +795,8 @@ def reduction(r: s.Reduction, env: Env, decls: dict[str, str], *, wide: bool = T
         raise ComptimeError(f"{what}: l'indice '{r.var}' est déjà une variable", line)
     vector = t.elem is not None and not t.scalar
     if what != "sum" and t.elem not in ("f32", "f64"):
-        floats = "f32, f64, f32x8..."
-        raise ComptimeError(f"{what}: résultat flottant seulement ({floats}), '{r.target}' est {t.name}", line)
+        floats = "f32, f64, f32x8..., ou un entier lu d'un tableau du même type : u64, i64, u32, i32"
+        raise ComptimeError(f"{what}: résultat flottant ({floats}), '{r.target}' est {t.name}", line)
     tail = _tail_option(r.options, "none" if vector else "scalar", what, line)
     if vector and tail == "scalar":
         raise ComptimeError(
