@@ -19,6 +19,7 @@ if TYPE_CHECKING:
 
     from cpu_lang.advise import Advice
     from cpu_lang.calibrate import Estimate
+    from cpu_lang.equivalence import Compared
     from cpu_lang.explore import Point
     from cpu_lang.profile import Profile
     from cpu_lang.uarch.model import Uarch
@@ -664,6 +665,38 @@ def _print_ports(console: Console, r: WholeResult) -> None:
         gap = got - sim
         far = abs(gap) > max(0.1, 0.15 * max(sim, got))
         t.add_row(label, f"{sim:.2f}", Text(f"{got:.2f}", style="yellow" if far else "cyan"), f"{gap:+.2f}")
+    console.print(t)
+
+
+def print_same_as(console: Console, rows: list[Compared]) -> None:
+    """@same_as: each cost of a function beside the same cost of its hand-written reference."""
+    if not rows:
+        return
+    t = Table(box=box.SIMPLE_HEAD, padding=(0, 1), title="@same_as : même coût que la référence", title_style="bold")
+    for col, just in [
+        ("fonction", "left"),
+        ("référence", "left"),
+        ("cœur", "left"),
+        ("coût", "left"),
+        ("cycles", "right"),
+        ("réf.", "right"),
+        ("écart", "right"),
+        ("", "left"),
+    ]:
+        t.add_column(col, justify=just)  # type: ignore[arg-type]
+    for r in rows:
+        unit = "c / appel" if r.what == "appel" else "c / itér."
+        gap = r.gap
+        t.add_row(
+            Text(r.function, style="bold"),
+            r.ref,
+            r.core,
+            r.what,
+            f"{r.cycles:.2f}" if r.cycles is not None else "absente",
+            f"{r.ref_cycles:.2f}" if r.ref_cycles is not None else "absente",
+            f"{gap:+.1%}" if gap is not None else "",
+            Text("✔", style="green") if r.ok else Text(f"✘ ({unit}, tolérance {r.tolerance:.0%})", style="bold red"),
+        )
     console.print(t)
 
 

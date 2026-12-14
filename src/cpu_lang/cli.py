@@ -15,10 +15,10 @@ from rich.text import Text
 from cpu_lang import advise as advise_mod
 from cpu_lang import bench as bench_mod
 from cpu_lang import calibrate as calibrate_mod
-from cpu_lang import codegen, mca, parser, report, sema, variants
+from cpu_lang import codegen, equivalence, mca, parser, report, sema, variants
 from cpu_lang import profile as profile_mod
 from cpu_lang.ir import IrFunction, IrLoop, Level, Program
-from cpu_lang.report import print_bench, print_diagnostics, print_loop, print_whole
+from cpu_lang.report import print_bench, print_diagnostics, print_loop, print_same_as, print_whole
 from cpu_lang.sim import analyze_loop
 from cpu_lang.sim import predictor as predictors
 from cpu_lang.sim.frontend import Source
@@ -360,6 +360,27 @@ def sim(  # noqa: PLR0917 - typer maps parameters to CLI options
                         err.print(f"[yellow]comparaison impossible:[/] {e}")
                 print_loop(console, report, timeline_iters=timeline, mca=other)
                 failed |= report.failed
+    same: list[equivalence.Compared] = []
+    for core in cores:
+        compiled = programs[core.key]
+        for fn, ref in equivalence.pairs(compiled):
+            if fn.name != function and (function is not None or fn.module is not None):
+                continue
+            with console.status(f"{fn.name} contre {ref.name} ({core.key})..."):
+                same += equivalence.simulated(
+                    compiled,
+                    fn,
+                    ref,
+                    core,
+                    iterations=iterations,
+                    data=values,
+                    warm=not cold,
+                    prefetch=prefetch,
+                    predictor_kind=predictor,
+                    source=frontend,
+                )
+    print_same_as(console, same)
+    failed |= not all(r.ok for r in same)
     if not found:
         console.print("[yellow]aucune boucle à simuler[/]")
     if failed and strict:
