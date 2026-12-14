@@ -2815,6 +2815,20 @@ l'adressage se voit :
   `# 19: @copy p[i] = q[i + 1]  [struct Big : 56 o en 3 morceau(x), 32 o + 16 o + 8 o]`.
   Le rapport de la boucle liste les copies qu'elle fait (ligne `copies`), et
   `@expect(copies_per_iter == 0)` garantit qu'elle n'en fait aucune (sur x86-64 et aarch64).
+- **Coût par construction** : le haut niveau ne cache pas ce qu'il coûte. Le rapport d'une
+  boucle a une ligne `coût par construction`, une entrée par sorte de construction qu'elle
+  contient : tests de bornes (`bounds(check)`, `index<..> check`), tests de débordement
+  (`overflow(check)`) et copies de structs (`@copy`). Le coût est mesuré, pas estimé : la
+  boucle est analysée une seconde fois sans les instructions de la construction (la mémoire
+  comprise), et le coût est la différence, `tests de débordement (4 instr.) : 1.16 c/itér.`
+  sur 3 cycles. Une construction cachée derrière le goulot coûte 0 : des tests de bornes dans
+  une boucle limitée par la mémoire, `tests de bornes (2 instr.) : 0.00 c/itér.`. Chaque coût
+  est un contrat, nul sans la construction : `@expect(checks_cycles_per_iter <= 0.2)`,
+  `overflow_cycles_per_iter`, `copies_cycles_per_iter`.
+- **Appels indirects comptés** : `@expect(indirect_calls_per_iter == 0)` garantit que la
+  boucle n'appelle rien par un pointeur de fonction (`call rax`, `blr x9`) ni ne saute par la
+  table d'un `match` (`jmp r10`, `br x16`). Leur coût n'est pas mesuré : la fonction appelée
+  n'est pas simulée.
 - **Struct par valeur dans une fonction** : `var best: Item` réserve la struct dans le cadre
   de pile (un tableau d'un élément, `best[0]` dans l'assembleur) ; `best.price` se lit et
   s'écrit en place (`vmovsd xmm0, [rsp - 16]`), la struct n'est jamais chargée entière dans
@@ -4590,6 +4604,8 @@ src/cpu_lang/
 - [x] Types distincts `type Meters = distinct f64` : jamais mélangés implicitement, sans coût (#61)
 - [x] Appel discriminant `index<..> check` : un argument non prouvé testé à l'appel, un argument
   prouvé sans test, dans le rapport et `checks_per_iter` (#219)
+- [x] Coût par construction : tests de bornes, de débordement, copies de structs, mesuré par la
+  boucle analysée sans eux ; contrats `*_cycles_per_iter` et `indirect_calls_per_iter` (#55)
 - [x] Variantes par jeu d'instructions ou par cœur (`fn f() for x86_64`, `schedule g = f() for gracemont`)
 - [ ] Choix de la variante à l'exécution (type de cœur), pour un programme épinglé
 - [x] `@inline` (fonctions typées et en registres), contrat `calls_per_iter`

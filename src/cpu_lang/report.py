@@ -79,6 +79,9 @@ def _summary(r: LoopReport) -> Table:
         t.add_row("vérifications", Text("\n".join(r.checks)))  # bornes (slices.py), débordement (ranged.py)
     if r.copies:
         t.add_row("copies", Text("\n".join(r.copies)))
+    if r.costs:  # each construction: with it, then without it
+        lines = [f"{kind} ({n} instr.) : {cycles:.2f} c/itér." for kind, n, cycles in r.costs]
+        t.add_row("coût par construction", Text("\n".join(lines)))
     measured = sum(1 for li in r.body if li.measured)
     style = "green" if measured == len(r.body) else "yellow"
     if r.uarch.isa == "aarch64":

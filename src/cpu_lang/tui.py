@@ -158,7 +158,9 @@ class CpuLangApp(App[None]):
     @work(thread=True, exclusive=True)
     def run_analysis(self, target: Target, program: Program) -> None:
         ua = UARCHS[self.uarch_key or DEFAULT]
-        r = analyze_loop(target.fn, target.loop, ua, predictor_kind=self.predictor, source=self.source, program=program)
+        r = analyze_loop(
+            target.fn, target.loop, ua, predictor_kind=self.predictor, source=self.source, program=program, costs=True
+        )
         self.call_from_thread(self.show, r)
 
     def show(self, r: LoopReport) -> None:
