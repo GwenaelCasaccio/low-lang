@@ -1809,6 +1809,82 @@ def ranges(module: s.Module, lines: list[str], original: Compiled) -> Iterator[R
                 yield Rewrite("plage", title, f.name, text)
 
 
+def range_checks(module: s.Module, lines: list[str], original: Compiled) -> Iterator[Rewrite]:
+    """Under @overflow(check), an assignment whose + - * cannot leave its type, by the value
+    ranges of intervals.py (constants, types, masks, conversions, the tests of if and of loops,
+    the number of turns of a counted loop): a sum of bytes over a bounded loop, `i + 1` under
+    `i < n - 1`, a step of 4 under `i + 4 <= n`, a product of masked values. The statement in
+    `overflow(wrap) { }`: its checks go, proved. A parameter's @data value used as its upper
+    bound when that is what proves it (a hypothesis: `n <= 4096`). The loop counters of
+    `ranges` (#34) are left to it."""
+    from cpu_lang import intervals  # noqa: PLC0415
+
+    checked = {fn.name: _checked_lines(fn) for fn in original.program.functions}
+    counters = {(r.function, line) for r in ranges(module, lines, original) for line in _changed(r.text, lines)}
+    for f in _own_functions(module):
+        lines_checked = checked.get(f.name, set())
+        if not lines_checked:
+            continue
+        kinds = _kinds(f)
+        data = {p: v for p, v in f.data if type_range_of(kinds.get(p)) and v >= 0}
+        proofs: list[tuple[intervals.Ranges, dict[str, int] | None]] = [(intervals.Ranges(f, kinds), None)]
+        if data:
+            proofs.append((intervals.Ranges(f, kinds, data), data))
+        for st in _nodes(f.body):
+            if (
+                not isinstance(st, (s.Assign, s.VarDecl))
+                or st.line not in lines_checked
+                or (f.name, st.line) in counters
+            ):
+                continue
+            if isinstance(st, s.Assign) and not isinstance(st.target, s.Name):
+                continue
+            if not _alone(lines, st) or sum(1 for n in _nodes(f.body) if getattr(n, "line", None) == st.line) != 1:
+                continue
+            kind = st.kind if isinstance(st, s.VarDecl) else kinds.get(st.target.ident)  # type: ignore[union-attr]
+            value = st.init if isinstance(st, s.VarDecl) else (
+                st.value if not st.op else s.BinOp(st.op, st.target, st.value)
+            )  # fmt: skip
+            if value is None:
+                continue
+            for proof, assumed in proofs:  # noqa: B007  (assumed: the proof found, read after the loop)
+                env = proof.ranges.get(id(st))
+                if env is None or proof.modes.get(id(st)) != "check":
+                    continue
+                ops = list(proof.operations(value, env))
+                if ops and all(r is not None and intervals.fits(r, kind) for _, r in ops):
+                    break
+            else:
+                continue
+            pad = _indent(lines[st.line - 1])
+            code = _code(lines[st.line - 1])
+            if isinstance(st, s.VarDecl):  # a declaration stays visible after the block
+                new = [f"{pad}overflow(wrap) {{", f"{pad}    {code}", f"{pad}}}"]
+            else:
+                new = [f"{pad}overflow(wrap) {{ {code} }}"]
+            text = _edit(lines, {st.line: new}, {})
+            inserted = [st.line + 1] * (len(new) - 1)  # added after the line: before the next one
+            widest = max((r for _, r in ops if r is not None), key=lambda r: r[1])
+            title = f"ligne {st.line} : {code} reste dans {kind} (au plus {widest[1]}) : sans vérification"
+            used = {n.ident for n in _nodes(f.body) if isinstance(n, s.Name)}
+            hypothesis = None
+            if assumed is not None:
+                hypothesis = ", ".join(f"{p} <= {v}" for p, v in assumed.items() if p in used) + " (valeurs de @data)"
+            yield Rewrite("plage", title, f.name, text, inserted, assumption=hypothesis)
+
+
+def type_range_of(kind: str | None) -> bool:
+    from cpu_lang import intervals  # noqa: PLC0415
+
+    return intervals.type_range(kind) is not None
+
+
+def _changed(text: str, lines: list[str]) -> set[int]:
+    """Lines of `lines` a rewrite's text changes (same number of lines)."""
+    new = text.splitlines()
+    return {k + 1 for k, (a, b) in enumerate(zip(lines, new, strict=False)) if a != b}
+
+
 FETCH_BLOCK = 32  # bytes the front-end fetches per cycle (Gracemont: 32-byte windows)
 
 
@@ -3292,6 +3368,7 @@ def evaluate(path: Path, ua: Uarch, *, kinds: set[str] | None = None) -> list[Ad
         *versions(module, lines, path),
         *alignments(module, lines, original),
         *ranges(module, lines, original),
+        *range_checks(module, lines, original),
         *unswitches(module, lines),
         *dead_code(module, lines),
         *divisions(module, lines),

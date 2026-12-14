@@ -1988,6 +1988,100 @@ def test_a_counter_that_cannot_overflow_loses_its_check(tmp_path: Path) -> None:
     assert a.ok and a.gain > 0.3, (a.checked, a.gain)  # 1.50 -> 1.00 (measured 2.31 -> 1.47)
 
 
+RANGE_CASES = """
+@overflow(check)
+@data(n = 4096, a = uniform(0, 255))
+fn bytes(a: ptr<u8>, n: u64) -> u64 {
+    var s: u64 = 0
+    var i: u64 = 0
+    while (i < n) {
+        s += u64(a[i])
+        i += 1
+    }
+    return s
+}
+
+@overflow(check)
+@data(n = 4096, a = uniform(0, 1000))
+fn pairs(a: ptr<u64>, n: u64) -> u64 {
+    var d: u64 = 0
+    var i: u64 = 0
+    while (i < n - 1) {
+        var j: u64 = i + 1
+        d = d ^ a[j]
+        i += 1
+    }
+    return d
+}
+
+@overflow(check)
+@data(n = 4096, a = uniform(0, 1000))
+fn fours(a: ptr<u64>, n: u64) -> u64 {
+    var d: u64 = 0
+    var i: u64 = 0
+    while (i + 4 <= n) {
+        d = d ^ a[i] ^ a[i + 3]
+        i += 4
+    }
+    return d
+}
+
+@overflow(check)
+@data(n = 4096, a = uniform(0, 100000), b = uniform(0, 100000))
+fn masks(a: ptr<u64>, b: ptr<u64>, n: u64) -> u64 {
+    var d: u64 = 0
+    var i: u64 = 0
+    while (i < n) {
+        var x: u64 = a[i] & 255
+        var y: u64 = b[i] & 255
+        var p: u64 = x * y
+        d = d | p
+        i += 1
+    }
+    return d
+}
+"""
+
+
+@needs_cc
+def test_ranges_prove_sums_indices_steps_and_products(tmp_path: Path) -> None:
+    path = tmp_path / "r.cl"
+    path.write_text(RANGE_CASES)
+    found = {(a.rewrite.function, a.rewrite.title.split(" : ")[1] if " : " in a.rewrite.title else a.rewrite.title): a
+             for a in advise.evaluate(path, GC, kinds={"plage"})}  # fmt: skip
+    titles = {t for _, t in found}
+    assert {"s += u64(a[i]) reste dans u64 (au plus 1044480)", "var j: u64 = i + 1 reste dans u64 (au plus "
+            "18446744073709551614)", "i += 4 reste dans u64 (au plus 18446744073709551615)",
+            "var p: u64 = x * y reste dans u64 (au plus 65025)"} <= titles, titles  # fmt: skip
+    for a in found.values():
+        assert a.ok and a.gain >= 0, (a.rewrite.title, a.checked, a.gain)
+    (sum_,) = [a for (f, _), a in found.items() if f == "bytes" and "s +=" in a.rewrite.title]
+    assert sum_.rewrite.level == "hypothèse" and sum_.rewrite.assumption == "n <= 4096 (valeurs de @data)"
+    assert "        overflow(wrap) { s += u64(a[i]) }\n" in sum_.rewrite.text and sum_.gain > 0.2  # 255 * 4096
+    (pair,) = [a for (f, _), a in found.items() if f == "pairs" and "var j" in a.rewrite.title]
+    assert "        overflow(wrap) {\n            var j: u64 = i + 1\n        }\n" in pair.rewrite.text
+    assert pair.rewrite.level == "sûre"  # i < n - 1: i + 1 <= 2^64 - 2 whatever n
+
+
+def test_ranges_that_do_not_suffice_are_left_alone() -> None:
+    def proposed(src: str) -> list[str]:
+        lines = src.splitlines()
+        module = parser.parse(src, expand=False)
+        original = advise._compile(src, Path("r.cl"), GC, set())
+        return [r.title for r in advise.range_checks(module, lines, original) if r.assumption is None]  # proved
+
+    base = RANGE_CASES
+    assert not any("s += u64(a[i])" in t for t in proposed(base))  # n unbounded but for @data: a hypothesis only
+    two = base.replace("var j: u64 = i + 1", "var j: u64 = i + 2")
+    assert any("var j" in t for t in proposed(two))  # i < n - 1 <= 2^64 - 2: i + 2 <= 2^64 - 1 still fits
+    three = base.replace("var j: u64 = i + 1", "var j: u64 = i + 3")
+    assert not any("var j" in t for t in proposed(three))  # i + 3 may reach 2^64 (with n <= 4096: a hypothesis)
+    loose = base.replace("while (i + 4 <= n) {", "while (i < n) {")
+    assert not any("i += 4" in t for t in proposed(loose))  # i < n: i + 4 may pass 2^64
+    big = base.replace("a[i] & 255", "a[i] & 8589934591").replace("b[i] & 255", "b[i] & 8589934591")
+    assert not any("x * y" in t for t in proposed(big))  # 2^33 * 2^33: beyond 64 bits
+
+
 DEVIRT_PARAMS = """
 fn twice(x: u64) -> u64 {
     return x + x
