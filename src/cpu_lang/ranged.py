@@ -29,6 +29,7 @@ from collections.abc import Iterator
 from cpu_lang import intervals
 from cpu_lang import syntax as s
 
+type LoopStmt = s.While | s.For | s.Loop
 RANGE = re.compile(r"index<(\w+)\.\.(\w+)>")
 U64 = "u64"
 STMTS = typing.get_args(s.Stmt.__value__)
@@ -176,6 +177,13 @@ class _Proof:
         self.sigs = sigs
         self.harness = harness
         self.guards: dict[int, list[tuple[s.FnCall, int, s.Param]]] = {}  # id(st) -> calls to test
+        # id(loop) -> the tests hoisted before it: (comparisons, value reported, range, line)
+        self.before: dict[int, list[tuple[tuple[s.Cond, ...], s.Expr, tuple[int, int], int]]] = {}
+        self.loop_of: dict[int, LoopStmt] = {}  # id(st) -> the loop whose body holds st (top level)
+        for n in _nodes(f.body):
+            if isinstance(n, (s.While, s.For, s.Loop)):
+                for st in n.body:
+                    self.loop_of[id(st)] = n
         self.sites: list[tuple[int, str, str]] = []
         self.kinds = {p.name: p.kind for p in f.params}
         for n in _nodes(f.body):
@@ -214,7 +222,7 @@ class _Proof:
             if (why := self.unchecked(st, ranges)) is not None:
                 unchecked[id(st)] = why
                 self.sites.append((getattr(st, "line", 0), str(st), why))
-        if not unchecked and not self.guards and not self.sites:
+        if not unchecked and not self.guards and not self.before and not self.sites:
             return self.f
         body = _edited(self.f.body, lambda old, new: self.edit(old, new, unchecked))
         return dataclasses.replace(self.f, body=body, sites=(*self.f.sites, *self.sites))
@@ -223,6 +231,16 @@ class _Proof:
         """The statements that replace `old` (`new`: old with its inner blocks edited): the tests
         of its unproven `check` arguments first; in overflow(wrap) if its checks go."""
         line = getattr(old, "line", self.f.line)
+        if id(old) in self.before:  # a loop with tests before it
+            tests = tuple(x for conds, v, hb, at in self.before[id(old)] for x in self.guard(v, hb, at, conds))
+            match new:
+                case s.While(cond, body, expects, at, _, threaded):
+                    loop = s.Loop(body, cond, expects, at, threaded=threaded)
+                    return [s.If(cond, (*tests, loop), (), None, at)]
+                case s.For(init, cond, step, body, expects, at):
+                    loop = s.Loop(body, cond, expects, at, latch=(step,))
+                    return [init, s.If(cond, (*tests, loop), (), None, at)]
+            return [*tests, new]
         out: list[s.Stmt] = []
         swap: dict[int, s.FnCall] = {}
         for call, k, p in self.guards.get(id(old), []):
@@ -235,24 +253,81 @@ class _Proof:
                 arg = s.Name(temp)
                 base = swap.get(id(call), call)
                 swap[id(call)] = dataclasses.replace(base, args=(*base.args[:k], arg, *base.args[k + 1 :]))
-            out.append(self.guard(arg, b, line))
+            out += self.guard(arg, b, line)
         if swap:
             new = _replaced(new, swap)
         if id(old) in unchecked:
             return [*out, s.OverflowMode("wrap", line), new, s.OverflowMode("end", line)]
         return [*out, new]
 
-    def guard(self, arg: s.Expr, b: tuple[int, int], line: int) -> s.If:
-        """`@cold if (arg >= hi) { trap }` (and arg < lo when lo > 0): counted by checks_per_iter."""
+    def hoisted(
+        self, st: s.Stmt, arg: s.Expr, b: tuple[int, int]
+    ) -> tuple[LoopStmt, tuple[s.Cond, ...], s.Expr, str] | None:
+        """The test of a call moved before its loop, when it decides there the same thing:
+        - arg invariant (variables the body does not write, no memory, no call): `arg >= hi`;
+        - arg the loop's counter i, `while (i < n)` (or `<=`, or a for) whose step `i += 1` comes
+          after the call, n invariant: the values at the call go from i0 to n - 1, `n > hi`
+          (`n >= hi` for `<=`); in a do-while, entered without test, `i >= hi || n > hi`.
+        Only for a call on every turn (a statement of the body itself, a body without jumps); a
+        while or a for is then lowered here (`if (c) { tests ; do { ... } while (c) }`, as
+        comptime does): the tests run only if the loop does."""
+        loop = self.loop_of.get(id(st))
         lo, hi = b
-        cond: s.CondExpr = s.Cond(arg, ">=", s.Imm(hi), line)
-        if lo > 0:
-            cond = s.BoolOp("||", s.Cond(arg, "<", s.Imm(lo), line), cond)
+        if loop is None or lo > 0 or (isinstance(loop, s.While) and loop.vectorize):
+            return None
+        body = loop.body
+        if any(isinstance(n, (s.Break, s.Continue, s.Return, s.Goto, s.Label)) for n in _nodes(body)):
+            return None
+        step = loop.step if isinstance(loop, s.For) else None
+        written = intervals._assigned((*body, step) if step is not None else body)
+        line = getattr(st, "line", self.f.line)
+
+        def invariant(e: object) -> bool:
+            nodes = list(_nodes(e))
+            pure = not any(isinstance(n, (s.Index, s.Mem, s.FnCall, s.Call, s.Ref, s.Atomic)) for n in nodes)
+            return pure and not any(isinstance(n, s.Name) and n.ident in written for n in nodes)
+
+        if invariant(arg):
+            return loop, (s.Cond(arg, ">=", s.Imm(hi), line),), arg, f"{arg} ne change pas dans la boucle"
+        cond = loop.cond
+        if not (isinstance(arg, s.Name) and isinstance(cond, s.Cond) and cond.lhs == arg and cond.op in ("<", "<=")):
+            return None
+        i, n = arg.ident, cond.rhs
+        everything = (*body, step) if step is not None else body
+        writes = [
+            x for x in _nodes(everything) if isinstance(x, (s.Assign, s.VarDecl)) and i in intervals._assigned((x,))
+        ]
+        if step is None:
+            steps = [x for x in body if isinstance(x, s.Assign) and x.target == arg]
+            if len(steps) != 1 or body.index(steps[0]) < body.index(st):
+                return None
+            step = steps[0]
+        if len(writes) != 1 or not isinstance(step, s.Assign) or step.target != arg:
+            return None
+        if step.op != "+" or step.value != s.Imm(1) or not invariant(n):
+            return None
+        tests: tuple[s.Cond, ...] = (s.Cond(n, ">" if cond.op == "<" else ">=", s.Imm(hi), line),)
+        if isinstance(loop, s.Loop):  # do-while: the first turn is not tested
+            tests = (s.Cond(arg, ">=", s.Imm(hi), line), *tests)
+        return loop, tests, n, f"{i} va de {i} à {n} - 1"
+
+    def guard(
+        self, arg: s.Expr, b: tuple[int, int], line: int, tests: tuple[s.Cond, ...] | None = None
+    ) -> list[s.Stmt]:
+        """`@cold if (arg >= hi) { trap }` (and `arg < lo` when lo > 0), one per comparison (a
+        branch profile is on a simple comparison): counted by checks_per_iter. `tests`: the
+        comparisons themselves (hoisted before a loop); arg is what the harness reports."""
+        lo, hi = b
+        if tests is None:
+            tests = (s.Cond(arg, ">=", s.Imm(hi), line),)
+            if lo > 0:
+                tests = (s.Cond(arg, "<", s.Imm(lo), line), *tests)
         if self.harness:
             trap: s.Stmt = s.CallStmt(s.FnCall("cl_bounds", (s.Imm(line), arg, s.Imm(hi))), line)
         else:
             trap = s.Instr("ud2", (), line)
-        return s.If(cond, (trap,), (), s.BranchProfile(taken=0.0, bounds=True), line, cold=True)
+        profile = s.BranchProfile(taken=0.0, bounds=True)
+        return [s.If(test, (trap,), (), profile, line, cold=True) for test in tests]
 
     def unchecked(self, st: s.Stmt, ranges: intervals.Ranges) -> str | None:
         """Under overflow(check), `x = e` / `var x = e` whose + - * cannot leave their type, by
@@ -349,10 +424,16 @@ class _Proof:
                     raise RangeError(f"{self.f.name} : {n} : l'analyse des plages ne suit pas cette instruction", line)
                 arg = n.args[k]
                 problem = self.problem(arg, st, ranges, *b)
-                if problem and p.check:  # tested at the call, said in the report
-                    self.guards.setdefault(id(st), []).append((n, k, p))
+                if problem and p.check:  # tested at the call, or once before the loop; said in the report
                     found = ranges.value_at(arg, st)
                     what = f"{arg} non prouvé ({_show(found)})" if found is not None else f"{arg} non prouvé"
+                    if (hoisted := self.hoisted(st, arg, b)) is not None:
+                        loop, conds, shown, rule = hoisted
+                        self.before.setdefault(id(loop), []).append((conds, shown, b, line))
+                        rule = f"test avant la boucle ({rule}) : {what}, {p.name}: {p.kind} check"
+                        self.sites.append((line, str(n), rule))
+                        continue
+                    self.guards.setdefault(id(st), []).append((n, k, p))
                     self.sites.append((line, str(n), f"test à l'appel : {what}, {p.name}: {p.kind} check"))
                     continue
                 if p.check:

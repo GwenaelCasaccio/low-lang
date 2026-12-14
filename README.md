@@ -2196,7 +2196,22 @@ fn get(a: ptr<f32>, i: index<0..64> check) -> f32 {
 ```
 
 Le test compte dans `checks_per_iter` : `@expect(checks_per_iter == 0)` garantit qu'une boucle
-n'appelle que des versions sans test. Un argument qui n'est ni une variable ni une constante est
+n'appelle que des versions sans test.
+
+**Le test sort de la boucle** quand il y décide la même chose, pour un appel fait à chaque tour
+(une instruction du corps lui-même, dans un corps sans `break`, `continue`, `return` ni `goto`) :
+
+| argument | test, une fois avant la boucle |
+|---|---|
+| invariant : des variables que la boucle n'écrit pas, sans mémoire ni appel (`get(a, k)`) | `k >= 64` |
+| le compteur, `while (i < n)` (ou un `for`) dont le pas `i += 1` vient après l'appel, `n` invariant | `n > 64` (`n >= 64` pour `<=`) |
+| le même, dans un `do { } while (i < n)` (premier tour sans test) | `i >= 64`, puis `n > 64` |
+
+Un `while` ou un `for` est alors déplié ici comme le fait comptime, `if (i < n) { tests ; do {
+... } while (i < n) }` : les tests ne passent que si la boucle tourne. Le rapport le dit,
+`get(a, i) (l. 15) : test avant la boucle (i va de i à n - 1) : ...`, et la boucle n'a plus de
+test (`checks_per_iter == 0`). Sinon (`get(a, idx[i])`, un appel sous un `if`, un pas avant
+l'appel, une variable écrite dans la boucle), le test reste à l'appel. Un argument qui n'est ni une variable ni une constante est
 d'abord rangé dans une variable (évalué une fois). Sous `cpu-lang test`, le piège dit la ligne et
 la valeur. `check` sur un paramètre qui n'est pas un `index<..>` est refusé.
 
