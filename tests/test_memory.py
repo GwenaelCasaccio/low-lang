@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import random
 from pathlib import Path
 
 import pytest
@@ -9,7 +10,7 @@ from cpu_lang.sim import analyze_loop
 from cpu_lang.sim.cache import Hierarchy
 from cpu_lang.sim.interp import BUFFER_BASE, InterpError, affine_plan, trace
 from cpu_lang.sim.memory import profile
-from cpu_lang.uarch import GOLDEN_COVE
+from cpu_lang.uarch import GOLDEN_COVE, GRACEMONT
 from cpu_lang.uarch.model import CacheSpec
 
 from .conftest import compile_ok
@@ -86,8 +87,6 @@ def test_random_reads_do_not_wake_the_streamer() -> None:
     """Random reads over 8 192 pages: two misses in one page come far apart, the streamer follows
     32 pages only and has forgotten the first. A line comes with its neighbour (L1 next line),
     no more: unbounded, the streamer prefetched 8 lines for most of them (275 bytes per read)."""
-    import random  # noqa: PLC0415
-
     h = Hierarchy(GOLDEN_COVE.caches, prefetch=True)
     rng = random.Random(1)
     reads = 20_000
@@ -209,3 +208,36 @@ fn f(a: ptr<u64>, n: u64) -> u64 {
     return s
 }
 """
+
+
+HEAVY = (
+    """@data(n = 4096, m = 4194304, idx = uniform(0, 4194303))
+fn heavy(a: ptr<u64>, idx: ptr<u64>, n: u64, m: u64) -> u64 {
+    var s: u64 = 0
+    var i: u64 = 0
+    while (i < n) {
+PREFETCH        var j: u64 = idx[i]
+        var x: u64 = a[j]
+"""
+    + "        x = x * 3 + 1\n" * 10
+    + """        s += x
+        i += 1
+    }
+    return s
+}"""
+)
+
+
+@pytest.mark.parametrize("core", ["golden_cove", "gracemont"])
+def test_a_software_prefetch_hides_the_misses_of_a_long_body(core: str) -> None:
+    """Random reads from memory, 10 multiplications on each: the ROB holds a few iterations, the
+    misses hardly overlap. A prefetcht0 32 iterations ahead retires at once, its fill buffer
+    waits for the line (measured from DRAM: 39.0 -> 20.2 cycles on Golden Cove, 108 -> 34.7 on
+    Gracemont). Held in the ROB until its line came, it hid nothing."""
+    ua = GOLDEN_COVE if core == "golden_cove" else GRACEMONT
+    ahead = "        var k: u64 = idx[i + 32]\n        prefetcht0 [a + k*8]\n"
+    cycles = []
+    for prefetch in ("", ahead):
+        fn = compile_ok(HEAVY.replace("PREFETCH", prefetch)).functions[0]
+        cycles.append(analyze_loop(fn, fn.loops()[0], ua, warm=False).cycles_per_iter)
+    assert cycles[1] < 0.7 * cycles[0]
