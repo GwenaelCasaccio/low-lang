@@ -770,6 +770,25 @@ la chaîne trouve les valeurs basses en premier, et ses sauts conditionnels se p
 L'annotation le dit : `[lower(tree) : arbre de comparaisons, 9 valeur(s), 4 comparaison(s) au
 plus]`. Un choix donné à une constante entière, ou un entier à un choix, est une erreur.
 
+`p: ptr<Sample> layout(L)` choisit la disposition d'un tableau de structs : `aos` (les structs
+côte à côte, comme écrit) ou `soa` (un tableau par champ). En `soa`, le paramètre devient un
+pointeur par champ, dans l'ordre de la struct, `p_value: ptr<f64>, p_weight: ptr<f64>, ...`,
+et `p[i].value` se lit `p_value[i]` : la signature dit ce que l'appelant passe, rien n'est
+caché. Seuls les accès champ par champ le permettent : `p` lu en entier (`p[0] = p[i]`, passé à
+une fonction) est une erreur à sa ligne, comme un champ qui est lui-même une struct ou un
+`@data(p.offset = ...)` (lequel des tableaux ?). Un contenu `@data(p = uniform(...))` vaut pour
+chaque champ.
+
+```
+$ cpu-lang explore soa.cl -f weighted --set L=aos,soa      // p[i].scale = p[i].value * p[i].weight
+    L   c/itér.   goulot           uops/itér.   registres
+  aos      4.57   mémoire (4.57)            7   3 gpr · 1 vec
+  soa      3.43   mémoire (3.43)            6   2 gpr · 1 vec   ◀ meilleur
+```
+
+Sur 4 Mi éléments, la boucle est limitée par la mémoire : en `aos`, chaque élément fait venir
+ses 32 octets, `tag` compris ; en `soa`, seulement les 24 des trois champs lus ou écrits.
+
 ### `cpu-lang advise` : des réécritures proposées, jamais imposées
 
 Les passes d'un compilateur optimisant, en propositions : chaque réécriture est un diff du
@@ -4637,7 +4656,7 @@ src/cpu_lang/
 - [x] Coût par construction : tests de bornes, de débordement, copies de structs, mesuré par la
   boucle analysée sans eux ; contrats `*_cycles_per_iter` et `indirect_calls_per_iter` (#55)
 - [x] Choix de planification nommés : `comptime D = table`, `match lower(D)` (table, tree, chain),
-  `schedule` et `explore --set D=table,tree,chain` (#56)
+  `p: ptr<S> layout(L)` (aos, soa : un pointeur par champ), `schedule` et `explore` (#56)
 - [x] Variantes par jeu d'instructions ou par cœur (`fn f() for x86_64`, `schedule g = f() for gracemont`)
 - [ ] Choix de la variante à l'exécution (type de cœur), pour un programme épinglé
 - [x] `@inline` (fonctions typées et en registres), contrat `calls_per_iter`
