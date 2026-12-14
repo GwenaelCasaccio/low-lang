@@ -795,6 +795,27 @@ $ cpu-lang advise examples/advise.cl
     gain (2,31 → 2,33). Mesuré avec `--method tsc` à n = 131 072 (3 Mio → 2 Mio), Golden
     Cove 2,62 → 2,46 et Gracemont 3,87 → 3,62 ; un tableau par champ y fait mieux
     (9 octets) ;
+  - **la niche d'une énumération** : une structure qui garde un drapeau 0/1 (`used: u8`) à
+    côté d'un champ d'enum qui laisse des valeurs libres (`op: Op`, 4 variantes dans un
+    `u8`) perd le drapeau : « absent » s'écrit avec une valeur qu'aucune variante n'a
+    (`const OP_NONE = 4`). C'est la niche de Rust, où `Option<Op>` tient en un octet.
+    `x.used = 0` devient `x.op = OP_NONE`, `x.used == 1` devient `x.op != OP_NONE`, et
+    `x.used = 1` disparaît. `x.used == 1 && x.op == Op.Add` devient `x.op == Op.Add`, un
+    chargement et un test de moins : aucune variante ne vaut `OP_NONE`. Conditions : chaque
+    usage du drapeau est une écriture de 0 ou 1, ou un test contre 0 ou 1. Une écriture de 1
+    a, dans le même bloc, une écriture du champ d'enum, qui dit ce que la case contient. Le
+    drapeau lu comme un nombre (`c += u64(s[i].used)`), une enum de 256 valeurs, et rien
+    n'est proposé. La disposition change : c'est une hypothèse vérifiée par les tests.
+    `count_adds` (`examples/advise.cl`, 2 → 1 octet par case), mesuré avec `--method tsc`
+    sur `@data(s = const(1))` (`used = 1, op = Sub` avant, `op = Sub` après) :
+
+    | | simulé | mesuré |
+    |---|---|---|
+    | Golden Cove | 1,50 → 1,00 | 2,27 → 1,06 |
+    | Gracemont | 2,00 → 3,00 | 1,99 → 2,98 |
+
+    Sur Gracemont, la boucle raccourcie chevauche deux fenêtres de 32 octets. Le modèle
+    prévoit ce recul, et `@align_loops(32)` le rattrape (2,00 simulé, 1,99 mesuré) ;
   - **l'unswitching** : un `if` dont le test ne change d'aucun tour à l'autre (`mode == 1`,
     `mode` un paramètre que la boucle n'écrit pas ; ni lecture mémoire, ni appel, ni division)
     est testé une fois, avant, et la boucle est copiée dans chaque branche, sans lui. Les

@@ -376,6 +376,28 @@ fn two_stats(a: ptr<u64>, b: ptr<u64>, n: u64) -> u64 {
     return s0 ^ s1 ^ s2 ^ s3 ^ s4 ^ s5 ^ s6 ^ t0 ^ t1 ^ t2 ^ t3 ^ t4 ^ t5 ^ t6
 }
 
+// used dit si la case est prise, op ce qu'elle contient : Op n'a que 4 valeurs sur 256,
+// une valeur libre dirait « vide » (l'Option<Op> de Rust : 1 octet au lieu de 2)
+enum Op: u8 { Add, Sub, Mul, Div }
+
+struct Slot {
+    used: u8
+    op: Op
+}
+
+@data(n = 4096, s = const(1))   // used = 1, op = Sub : le même sens avant et après
+fn count_adds(s: ptr<Slot>, n: u64) -> u64 {
+    var c: u64 = 0
+    var i: u64 = 0
+    while (i < n) {
+        if (s[i].used == 1 && s[i].op == Op.Add) {
+            c += 1
+        }
+        i += 1
+    }
+    return c
+}
+
 test "les trois sommes" {
     var a: [u64; 4]
     a[0] = 1
@@ -431,4 +453,11 @@ test "les trois sommes" {
     var limit: f32 = 600.0
     assert(first_over(fs, 3, limit) == 1)
     assert(two_stats(a, ub, 2) == 9957)
+    var slots: [Slot; 3]
+    slots[0].used = 1
+    slots[0].op = Op.Add
+    slots[1].used = 0
+    slots[2].used = 1
+    slots[2].op = Op.Sub
+    assert(count_adds(slots, 3) == 1)
 }

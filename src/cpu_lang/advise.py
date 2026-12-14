@@ -2401,6 +2401,193 @@ def hot_colds(module: s.Module, lines: list[str]) -> Iterator[Rewrite]:
             yield Rewrite("chaud/froid", title, f.name, text, inserted, layout=True)
 
 
+FLAG_KINDS = {"u8", "u16", "u32", "u64", "i8", "i16", "i32", "i64"}
+
+
+def _spare(enum: s.Enum) -> int | None:
+    """A value the enum's type holds but none of its variants names: after the largest, or the
+    first hole below it."""
+    bits = 8 * exprs.ELEM_SIZE.get(enum.base, 8)
+    values = {v for _, v in enum.variants}
+    above = max(values, default=-1) + 1
+    if above < 2**bits:
+        return above
+    return next((v for v in range(2**bits) if v not in values), None)
+
+
+def _scopes(module: s.Module) -> Iterator[tuple[tuple[s.Stmt, ...], dict[str, str]]]:
+    """Each function and test body of the file, with the declared type of each name it sees."""
+    shared = {g.name: (f"[{g.kind}; {g.count}]" if g.count is not None else g.kind) for g in module.globals}
+    for f in _own_functions(module):
+        yield f.body, shared | _kinds(f)
+    for t in module.tests:
+        local = {n.name: n.kind for n in _nodes(t.body) if isinstance(n, s.VarDecl)}
+        yield t.body, shared | local
+
+
+def _flag_uses(module: s.Module, struct: str, flag: str, field_: str) -> int | None:
+    """How many times `flag` of a `struct` is written or tested in the file. None if one use is
+    neither `x.flag = 0|1` nor `x.flag ==|!= 0|1`, or if a write of 1 is not beside a write of
+    `x.field_` in the same block: that write gives the value that says the element is there."""
+
+    def element(e: object, kinds: dict[str, str]) -> object | None:
+        match e:
+            case s.Index(base, index, f) if f == flag and _elem_kind(kinds.get(base, "")) == struct:
+                return (base, index)
+            case s.Name(n) if n.count(".") == 1 and n.split(".")[1] == flag:
+                return n.split(".")[0] if kinds.get(n.split(".")[0]) == struct else None
+        return None
+
+    def written(st: object, kinds: dict[str, str], name: str) -> object | None:
+        if not isinstance(st, s.Assign) or st.op:
+            return None
+        match st.target:
+            case s.Index(base, index, f) if f == name and _elem_kind(kinds.get(base, "")) == struct:
+                return (base, index)
+            case s.Name(n) if n.count(".") == 1 and n.split(".")[1] == name:
+                return n.split(".")[0] if kinds.get(n.split(".")[0]) == struct else None
+        return None
+
+    count = 0
+    for body, kinds in _scopes(module):
+        uses = [n for n in _nodes(body) if element(n, kinds) is not None]
+        allowed: list[object] = []
+        for n in _nodes(body):
+            if isinstance(n, s.Assign) and written(n, kinds, flag) is not None:
+                if not isinstance(n.value, s.Imm) or n.value.value not in (0, 1):
+                    return None
+                allowed.append(n.target)
+            elif isinstance(n, s.Cond) and n.op in ("==", "!="):
+                for side, other in ((n.lhs, n.rhs), (n.rhs, n.lhs)):
+                    if element(side, kinds) is not None and isinstance(other, s.Imm) and other.value in (0, 1):
+                        allowed.append(side)
+        if len(allowed) != len(uses):
+            return None  # a use in an expression, an argument, a value other than 0 or 1
+        count += len(uses)
+        for block in _blocks(body):
+            for st in block:
+                who = written(st, kinds, flag)
+                if (
+                    isinstance(st, s.Assign)
+                    and who is not None
+                    and st.value == s.Imm(1)
+                    and not any(written(other, kinds, field_) == who for other in block)
+                ):
+                    return None
+    return count
+
+
+def _elem_kind(kind: str) -> str:
+    """The struct of `ptr<S>` or `[S; n]`; the kind itself otherwise."""
+    if kind.startswith("ptr<") and kind.endswith(">"):
+        return kind[4:-1]
+    if kind.startswith("[") and ";" in kind:
+        return kind[1:].split(";", maxsplit=1)[0].strip()
+    return kind
+
+
+def niches(module: s.Module, lines: list[str]) -> Iterator[Rewrite]:
+    """A struct with a 0/1 flag (`used: u8`) beside a field of an enum that leaves values free
+    (`op: Op`, 4 variants in a u8): the flag goes, and `op` takes a value no variant has to say
+    the element is absent (`const OP_NONE = 4`). Rust's niche: `Option<Op>` is one byte. Every
+    use of the flag must be a write of 0 or 1 or a test against 0 or 1; a write of 1 is beside a
+    write of the enum field, which then says the element is there. `x.used == 1 && x.op == Op.Add`
+    becomes `x.op == Op.Add`: one load and one test less. The layout changes (the tests check)."""
+    enums = {e.name: e for e in module.enums if "#" not in e.name}
+    taken = {g.name for g in module.globals} | {e.name for e in module.enums}
+    for st in module.structs:
+        if st.union:
+            continue
+        for field_, kind in st.fields:
+            enum = enums.get(kind)
+            spare = None if enum is None else _spare(enum)
+            if enum is None or spare is None:
+                continue
+            for flag, flag_kind in st.fields:
+                if flag_kind not in FLAG_KINDS:
+                    continue
+                uses = _flag_uses(module, st.name, flag, field_)
+                if not uses:
+                    continue
+                const = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", "_", enum.name).upper() + "_NONE"
+                if const in taken:
+                    continue
+                rw = _niche_rewrite(
+                    lines, st, flag=flag, field_=field_, enum=enum, spare=spare, const=const, count=uses
+                )
+                if rw is not None:
+                    yield rw
+
+
+def _niche_rewrite(
+    lines: list[str], st: s.Struct, *, flag: str, field_: str, enum: s.Enum, spare: int, const: str, count: int
+) -> Rewrite | None:
+    elem = r"(?<![\w.])(\w+(?:\[[^\[\]]*\])?)"
+    absent, present = f"{elem}\\.{flag}\\s*(?:==\\s*0|!=\\s*1)\\b", f"{elem}\\.{flag}\\s*(?:==\\s*1|!=\\s*0)\\b"
+    constant = rf"{re.escape(enum.prefix or enum.name)}\.\w+"
+    changes: dict[int, list[str]] = {}
+    removed: list[int] = []
+    found = 0
+    for k, line in enumerate(lines, start=1):
+        if k == st.line or not re.search(rf"\.{flag}\b", line):
+            continue
+        code = _code(line)
+        if m := re.fullmatch(rf"{elem}\.{flag}\s*=\s*([01])", code):
+            found += 1
+            if m.group(2) == "1":
+                changes[k] = []
+                removed.append(k + 1)
+            else:
+                changes[k] = [f"{_indent(line)}{m.group(1)}.{field_} = {const}"]
+            continue
+        new, n_absent = re.subn(absent, rf"\1.{field_} == {const}", line)
+        new, n_present = re.subn(present, rf"\1.{field_} != {const}", new)
+        # x.op != NONE && x.op == Op.Add: the second test says it alone (no variant is NONE)
+        new = re.sub(rf"{elem}\.{field_} != {const} && \1\.{field_} == ({constant})\b", rf"\1.{field_} == \2", new)
+        new = re.sub(rf"{elem}\.{field_} == ({constant}) && \1\.{field_} != {const}\b", rf"\1.{field_} == \2", new)
+        found += n_absent + n_present
+        if new != line:
+            changes[k] = [new]
+    if found != count:
+        return None  # a use written in a way the lines above do not recognize: left alone
+    decl = _without_field(lines, st, flag)
+    if decl is None:
+        return None
+    changes |= decl[0]
+    removed += decl[1]
+    close = decl[2]
+    note = f"const {const} = {spare}  // {st.name}.{flag} == 0 : une valeur qu'aucune variante de {enum.name} n'a"
+    changes[close] = [*changes.get(close, [lines[close - 1]]), "", note]
+    based = tuple((n, enum.base if k == enum.name else k) for n, k in st.fields)  # Op: its base type, u8
+    before, after = _layout(based), _layout(tuple(fk for fk in based if fk[0] != flag))
+    title = (
+        f"struct {st.name} : {flag} rangé dans les valeurs libres de {field_} "
+        f"({const} = {spare} : absent), {before} → {after} octets"
+    )
+    return Rewrite(
+        "niche", title, None, _edit(lines, changes, {}), [close + 1, close + 1], layout=True, removed=removed
+    )
+
+
+def _without_field(lines: list[str], st: s.Struct, name: str) -> tuple[dict[int, list[str]], list[int], int] | None:
+    """The struct declared without one field: (line changes, lines moved up, closing line)."""
+    head = lines[st.line - 1]
+    rest = tuple(fk for fk in st.fields if fk[0] != name)
+    if "}" in _code(head):  # one line: struct S { used: u8, op: Op }
+        start, end = head.index("{"), head.rindex("}")
+        if _code(head[start + 1 : end]).replace(" ", "") != ",".join(f"{n}:{k}" for n, k in st.fields):
+            return None
+        body = ", ".join(f"{n}: {k}" for n, k in rest)
+        return {st.line: [f"{head[: start + 1]} {body} {head[end:]}"]}, [], st.line
+    close = _braced(lines, st.line)
+    if close is None:
+        return None
+    at = [k for k in range(st.line + 1, close) if re.fullmatch(rf"{name}\s*:\s*\w+", _code(lines[k - 1]))]
+    if len(at) != 1:
+        return None
+    return {at[0]: []}, [at[0] + 1], close
+
+
 def inlines(module: s.Module, lines: list[str], program: Program) -> Iterator[Rewrite]:
     own = {f.name: f for f in _own_functions(module)}
     seen: set[str] = set()
@@ -2942,6 +3129,7 @@ def evaluate(path: Path, ua: Uarch, *, kinds: set[str] | None = None) -> list[Ad
         *unrolls(module, lines),
         *arrays(module, lines),
         *hot_colds(module, lines),
+        *niches(module, lines),
         *pure_calls(module, lines),
         *common_subexpressions(module, lines),
         *invariant_loads(module, lines),

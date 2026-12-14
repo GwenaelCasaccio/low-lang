@@ -114,7 +114,7 @@ def test_the_example_four_rewrites_checked() -> None:
     kinds = [a.rewrite.kind for a in found]
     assert sorted(set(kinds)) == [
         "alignement", "chargement", "chaud/froid", "constante", "déroulage", "dévirtualisation", "fission",
-        "froid", "fusion", "idiome", "inline", "invariant", "lecture invariante", "noalias", "plage",
+        "froid", "fusion", "idiome", "inline", "invariant", "lecture invariante", "niche", "noalias", "plage",
         "réduction de force", "sans branchement", "spécialisation", "sroa", "struct", "table", "tableaux",
         "vectorisation", "version", "échange",
     ]  # fmt: skip
@@ -1635,6 +1635,74 @@ def test_a_struct_is_split_in_hot_and_cold_fields(tmp_path: Path) -> None:
     assert "    var items_hot: [ItemHot; 2]\n    var items_cold: [ItemCold; 2]\n    items_cold[0].tag = 1\n" in rw.text
     assert "    assert(total(items_hot, 2) == 35)" in rw.text
     assert a.ok, a.checked  # the test passes on the split arrays
+
+
+NICHE = """
+enum Op: u8 { Add, Sub, Mul, Div }
+
+struct Slot {
+    used: u8
+    op: Op
+}
+
+@data(n = 4096)
+fn count_adds(s: ptr<Slot>, n: u64) -> u64 {
+    var c: u64 = 0
+    var i: u64 = 0
+    while (i < n) {
+        if (s[i].used == 1 && s[i].op == Op.Add) {
+            c += 1
+        }
+        i += 1
+    }
+    return c
+}
+
+fn taken(s: ptr<Slot>, i: u64) -> u64 {
+    if (s[i].used != 0) {
+        return 1
+    }
+    return 0
+}
+
+test "adds" {
+    var s: [Slot; 3]
+    s[0].used = 1
+    s[0].op = Op.Add
+    s[1].used = 0
+    s[2].used = 1
+    s[2].op = Op.Sub
+    assert(count_adds(s, 3) == 1)
+    assert(taken(s, 1) == 0)
+    assert(taken(s, 2) == 1)
+}
+"""
+
+
+@needs_cc
+def test_a_flag_goes_into_the_spare_values_of_an_enum(tmp_path: Path) -> None:
+    path = tmp_path / "n.cl"
+    path.write_text(NICHE)
+    (a,) = advise.evaluate(path, GC, kinds={"niche"})
+    rw = a.rewrite
+    assert rw.level == "hypothèse" and "2 → 1 octets" in rw.title and "OP_NONE = 4" in rw.title
+    assert "struct Slot {\n    op: Op\n}\n\nconst OP_NONE = 4  //" in rw.text
+    assert "        if (s[i].op == Op.Add) {\n" in rw.text  # the flag test said nothing more: gone
+    assert "    if (s[i].op != OP_NONE) {\n" in rw.text
+    assert "    s[0].op = Op.Add\n    s[1].op = OP_NONE\n    s[2].op = Op.Sub\n" in rw.text
+    assert a.ok and a.checked == "✔ 1 test(s)", a.checked
+    assert a.before is not None and a.before.function == "count_adds" and a.gain > 0.2  # 1.51 -> 1.00
+
+
+def test_a_flag_read_as_a_number_keeps_its_field() -> None:
+    counted = NICHE.replace("        if (s[i].used == 1 && s[i].op == Op.Add) {\n            c += 1\n        }\n",
+                            "        c += u64(s[i].used)\n")  # fmt: skip
+    assert not _found(counted, "niches")
+    alone = NICHE.replace("    s[2].op = Op.Sub\n", "")  # used = 1 with no op written: what would it hold?
+    assert not _found(alone, "niches")
+    full = NICHE.replace("enum Op: u8 { Add, Sub, Mul, Div }", "enum Op: u8 { Add, Sub, Mul, Div, " + ", ".join(
+        f"V{k}" for k in range(4, 256)) + " }")  # fmt: skip
+    assert not _found(full, "niches")  # 256 variants: no value left
 
 
 ALIGNS = """
