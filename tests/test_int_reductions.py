@@ -377,3 +377,81 @@ def test_the_integer_extremes_run_on_aarch64(tmp_path: Path) -> None:
     path.write_text(EXTREMES)
     outcomes, diags, _ = testing.run(path, target="aarch64")
     assert not diags and outcomes and all(o.ok for o in outcomes), outcomes
+
+
+WIDENED = """
+fn su(a: ptr<u32>, n: u64) -> u64 {
+    var s: u64 = 0
+    s = sum(i in 0..n, unroll = 2) a[i]
+    return s
+}
+
+fn sgn(a: ptr<i32>, n: u64) -> i64 {
+    var s: i64 = 0
+    s = sum(i in 0..n) a[i]
+    return s
+}
+
+fn ref_su(a: ptr<u32>, n: u64) -> u64 {
+    var s: u64 = 0
+    var i: u64 = 0
+    while (i < n) {
+        s += a[i]
+        i += 1
+    }
+    return s
+}
+
+fn ref_sgn(a: ptr<i32>, n: u64) -> i64 {
+    var s: i64 = 0
+    var i: u64 = 0
+    while (i < n) {
+        s += a[i]
+        i += 1
+    }
+    return s
+}
+
+global U: [u32; 70]
+global V: [i32; 70]
+
+test "sommes élargies, n de 0 à 70" {
+    var j: u64 = 0
+    while (j < 70) {
+        U[j] = u32((j * 11400714819323198485) >> 32)
+        V[j] = i32(U[j])
+        j += 1
+    }
+    var n: u64 = 0
+    while (n <= 70) {
+        assert(su(U, n) == ref_su(U, n))
+        assert(sgn(V, n) == ref_sgn(V, n))
+        n += 1
+    }
+}
+"""
+
+
+def test_a_sum_of_u32_is_widened_in_64_bit_lanes() -> None:
+    program, diags = sema.analyze(parser.parse(WIDENED), target=X86_64)
+    assert not [d for d in diags if d.level is Level.ERROR], diags
+    text = codegen.generate(program, "w.cl")
+    su = text[text.index("su:") : text.index("sgn:")]
+    assert "vpand" in su and "vpsrlq" in su and su.count("vpaddq") >= 4  # low and high halves, 2 accumulators
+    assert "vpxor" in text[text.index("sgn:") : text.index("ref_su:")]  # i32: + 2^31, taken back at the end
+
+
+@needs_cc
+def test_the_widened_sums_run_on_x86(tmp_path: Path) -> None:
+    path = tmp_path / "w.cl"
+    path.write_text(WIDENED)
+    outcomes, diags, _ = testing.run(path)
+    assert not diags and outcomes and all(o.ok for o in outcomes), outcomes
+
+
+@needs_qemu
+def test_the_widened_sums_run_on_aarch64(tmp_path: Path) -> None:
+    path = tmp_path / "w.cl"
+    path.write_text(WIDENED)
+    outcomes, diags, _ = testing.run(path, target="aarch64")
+    assert not diags and outcomes and all(o.ok for o in outcomes), outcomes
