@@ -1763,6 +1763,71 @@ def test_a_loop_that_does_more_than_count_bits_is_left_alone() -> None:
     assert [r.function for r in _found(narrow, "bit_counts")] == ["sparse_bits"]  # popcount(u64) in a u32
 
 
+COPIES = """
+global A: [u64; 4096]
+global B: [u64; 4096]
+
+@data(n = 4096)
+fn copy_globals(n: u64) {
+    var i: u64 = 0
+    while (i < n) {
+        B[i] = A[i]
+        i += 1
+    }
+}
+
+@data(n = 2048)
+fn copy_params(b: ptr<f32>, a: ptr<f32>, n: u64) {
+    var i: u64 = 0
+    while (i < n) {
+        b[i] = a[i]
+        i += 1
+    }
+}
+
+test "copies" {
+    A[0] = 5
+    A[2] = 7
+    copy_globals(3)
+    assert(B[2] == 7)
+    var x: [f32; 3]
+    var y: [f32; 3]
+    x[1] = 2.5
+    copy_params(y, x, 3)
+    var g: f32 = y[1]
+    assert(g == 2.5)
+}
+"""
+
+
+@needs_cc
+def test_a_copy_loop_becomes_a_call_to_std_mem(tmp_path: Path) -> None:
+    path = tmp_path / "c.cl"
+    path.write_text(COPIES)
+    found = {a.rewrite.function: a for a in advise.evaluate(path, GC, kinds={"idiome"})}
+    globals_, params = found["copy_globals"], found["copy_params"]
+    assert globals_.rewrite.text.startswith("import std.mem\n")
+    assert "    var i: u64 = 0\n    copy_u64(B, A, n)\n}\n" in globals_.rewrite.text
+    assert globals_.rewrite.level == "sûre"  # two distinct globals: they cannot overlap
+    assert params.rewrite.level == "hypothèse" and params.rewrite.assumption == "b et a ne se chevauchent pas"
+    for a in (globals_, params):
+        assert a.ok and a.before is not None and a.after is not None, a.checked
+        assert a.gain > 0.8, a.gain  # 1.0 -> 0.125 per u64, 0.0625 per f32 (Golden Cove)
+
+
+def test_a_copy_onto_itself_or_onto_its_data_is_left_alone() -> None:
+    same = COPIES.replace("        b[i] = a[i]\n", "        a[i] = a[i]\n")
+    assert [r.function for r in _found(same, "copies")] == ["copy_globals"]
+    inside = COPIES.replace("@data(n = 2048)\n", "@data(n = 2048, b = a, b.offset = 8)\n")
+    assert [r.function for r in _found(inside, "copies")] == ["copy_globals"]  # b inside a: certain
+    mixed = COPIES.replace("fn copy_params(b: ptr<f32>, a: ptr<f32>", "fn copy_params(b: ptr<f32>, a: ptr<u64>")
+    assert [r.function for r in _found(mixed, "copies")] == ["copy_globals"]  # not the same element
+    read = COPIES.replace(
+        "        i += 1\n    }\n}\n\n@data(n = 2048)", "        i += 1\n    }\n    A[0] = i\n}\n\n@data(n = 2048)"
+    )
+    assert [r.function for r in _found(read, "copies")] == ["copy_params"]  # i read after the loop
+
+
 ALIGNS = """
 @data(n = 16384, a = uniform(0, 255), b = uniform(0, 255))
 fn apart(a: ptr<u64>, b: ptr<u64> noalias, n: u64) {

@@ -74,6 +74,7 @@ class Rewrite:
     compared: int | None = None  # only this loop's cost tells the gain (the others change trip count)
     copy: str | None = None  # the loops' new cost is read in this function (a versioned copy)
     split: tuple[int, int] | None = None  # one loop made two: their lines (compared to the loop before)
+    callee: tuple[str, int] | None = None  # the loop became a call: (std function, bytes per element)
 
     @property
     def level(self) -> str:
@@ -1614,6 +1615,73 @@ def bit_counts(module: s.Module, lines: list[str]) -> Iterator[Rewrite]:
                 yield Rewrite("idiome", title, f.name, text, removed=[end + 1] * gone)
 
 
+COPIES = {"u8": ("copy_u8", 1), "u64": ("copy_u64", 8), "f32": ("copy_f32", 4)}  # std.mem
+
+
+def copies(module: s.Module, lines: list[str]) -> Iterator[Rewrite]:
+    """`while (i < n) { b[i] = a[i] ; i += 1 }` (i from 0, not read after) becomes
+    `copy_u64(b, a, n)` from std.mem: 32 bytes per vector (ymm on x86, two q registers on
+    aarch64) instead of one element per turn. Like memcpy, the two blocks must not overlap: the
+    same base or `@data(b = a)` (alias.py: certain) and nothing is proposed; when they may (two
+    parameters), it is a hypothesis; when they cannot, it is safe. `import std.mem` is added."""
+    defined = {f.name for f in module.functions if f.module is None}
+    imported = any(name == "std.mem" for name, _, _ in module.imports)
+    shared = {g.name: (f"[{g.kind}; {g.count}]" if g.count is not None else g.kind) for g in module.globals}
+    for f in _own_functions(module):
+        kinds = shared | _kinds(f)
+        for block in _blocks(f.body):
+            for k, loop in enumerate(block):
+                if not isinstance(loop, s.While) or k == 0 or len(loop.body) != 2:
+                    continue
+                first, (st, step) = block[k - 1], loop.body
+                if not (isinstance(first, s.VarDecl) and first.init == s.Imm(0) and first.kind == "u64"):
+                    continue
+                i = first.name
+                cond = loop.cond
+                if step != s.Assign(s.Name(i), "+", s.Imm(1), step.line) or not (
+                    isinstance(cond, s.Cond) and cond.lhs == s.Name(i) and cond.op == "<"
+                ):
+                    continue
+                if not (isinstance(cond.rhs, (s.Name, s.Imm)) and isinstance(st, s.Assign) and not st.op):
+                    continue
+                dst, src = st.target, st.value
+                if not (isinstance(dst, s.Index) and isinstance(src, s.Index)):
+                    continue
+                if dst.index != s.Name(i) or src.index != s.Name(i) or dst.field or src.field:
+                    continue
+                elem = _elem_kind(kinds.get(dst.base, ""))
+                if elem not in COPIES or _elem_kind(kinds.get(src.base, "")) != elem or dst.base == src.base:
+                    continue
+                name, size = COPIES[elem]
+                if name in defined or any(s.Name(i) in _nodes(other) for other in block[k + 1 :]):
+                    continue  # a function of that name already; i read after the loop
+                answer = alias.may_alias(f, module, dst.base, src.base)
+                if answer.kind == alias.CERTAIN:
+                    continue  # they overlap: memcpy's order is not the loop's
+                end = _braced(lines, loop.line)
+                if end is None or _code(lines[loop.line - 1]) != f"while ({cond}) {{":
+                    continue
+                call = f"{name}({dst.base}, {src.base}, {cond.rhs})"
+                changes = {loop.line: [f"{_indent(lines[loop.line - 1])}{call}"]}
+                changes |= {j: [] for j in range(loop.line + 1, end + 1)}
+                added: dict[int, list[str]] = {}
+                if not imported:  # before the first import, or after the target / uarch lines, or on top
+                    heads = [
+                        n for n, line in enumerate(lines, start=1) if re.match(r"(import|target|uarch)\b", _code(line))
+                    ]
+                    imports = [n for n in heads if _code(lines[n - 1]).startswith("import")]
+                    at = imports[0] if imports else (heads[-1] + 1 if heads else 1)
+                    added = {at: ["import std.mem"]}
+                title = f"la boucle ligne {loop.line} copie {dst.base} ← {src.base} : {call} (std.mem, par vecteurs)"
+                apart = f"{dst.base} et {src.base} ne se chevauchent pas"
+                assumption = None if answer.kind == alias.NON else apart
+                yield Rewrite(
+                    "idiome", title, f.name, _edit(lines, changes, added), list(added),
+                    removed=[end + 1] * (end - loop.line), compared=loop.line, callee=("copy_u8", size),
+                    assumption=assumption,
+                )  # fmt: skip
+
+
 RARE = 0.05  # an if true at most once in 20 turns: its block is the cold path
 
 
@@ -2895,8 +2963,8 @@ def _compile(text: str, path: Path, ua: Uarch, functions: set[str] | None) -> Co
     misses: dict[tuple[str, int], float] = {}
     taken: dict[tuple[str, int], float] = {}
     for fn in program.functions:
-        if fn.module is not None or (functions is not None and fn.name not in functions):
-            continue
+        if (fn.module is not None and functions is None) or (functions is not None and fn.name not in functions):
+            continue  # a function of an imported module: only when named (a call that replaces a loop)
         for loop in fn.loops():
             try:
                 r = analyze_loop(fn, loop, ua, SIMULATED, program=program)
@@ -3203,6 +3271,7 @@ def evaluate(path: Path, ua: Uarch, *, kinds: set[str] | None = None) -> list[Ad
         *devirtualized_params(module, lines),
         *idioms(module, lines),
         *bit_counts(module, lines),
+        *copies(module, lines),
         *vectorizations(module, lines),
         *searches(module, lines),
         *fusions(module, lines),
@@ -3224,11 +3293,16 @@ def evaluate(path: Path, ua: Uarch, *, kinds: set[str] | None = None) -> list[Ad
         if rw.explanation:
             continue  # nothing compiled, nothing checked
         try:
-            new = _compile(rw.text, path, ua, None if rw.function is None else {rw.function, rw.copy or rw.function})
+            named = None if rw.function is None else {rw.function, rw.copy or rw.function}
+            if named is not None and rw.callee is not None:
+                named.add(rw.callee[0])
+            new = _compile(rw.text, path, ua, named)
         except (AdviseError, parser.ParseError) as e:
             advice.error = str(e)
             continue
         advice.before, advice.after = _best(original, new, rw)
+        if rw.callee is not None:
+            advice.before, advice.after = _called(original, new, rw, ua)
         if rw.loop is not None and (cycles := new.costs.get(rw.loop)) is not None:
             advice.created = LoopCost(*rw.loop, cycles)
         if rw.diagnostic is not None:
@@ -3237,6 +3311,22 @@ def evaluate(path: Path, ua: Uarch, *, kinds: set[str] | None = None) -> list[Ad
         _check(advice, path, original, new, tests)
     out.sort(key=lambda a: (a.rewrite.explanation, a.error is not None, a.ok is False, -a.gain))
     return out
+
+
+COPY_UNIT = {"x86_64": 4, "aarch64": 32}  # std.mem.copy_u8's first loop, costed per f32 (a `for`) / per turn (32 o)
+
+
+def _called(old: Compiled, new: Compiled, rw: Rewrite, ua: Uarch) -> tuple[LoopCost | None, float | None]:
+    """A loop replaced by a call to a std function: the loop's cycles per element before, the
+    callee's main loop (its first) brought back to one element of the loop after."""
+    assert rw.callee is not None and rw.function is not None and rw.compared is not None
+    name, size = rw.callee
+    before = old.costs.get((rw.function, rw.compared))
+    lines = sorted(line for fn, line in new.costs if fn == name)
+    if before is None or not lines:
+        return None, None
+    after = new.costs[(name, lines[0])] * size / COPY_UNIT[ua.isa]
+    return LoopCost(rw.function, rw.compared, before), after
 
 
 def _best(old: Compiled, new: Compiled, rw: Rewrite) -> tuple[LoopCost | None, float | None]:

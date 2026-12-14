@@ -15,8 +15,13 @@
 // peut rendre NULL, comme en C : if (p == 0) { ... }.
 //
 // Ces fonctions sont celles de la libc (liées par `cpu-lang build`) : le simulateur ne voit
-// pas leur code, une boucle qui les appelle n'est pas simulée. Pour copier des tableaux de
-// f32 dans une boucle analysée : copy_f32 (std.vec).
+// pas leur code, une boucle qui les appelle n'est pas simulée.
+//
+// Copier n éléments, de src vers dst, écrit en cpu-lang (le simulateur voit chaque boucle) :
+//   copy_u8(dst, src, n)    copy_u64(dst, src, n)    copy_f32(dst, src, n)
+// Les deux blocs ne doivent pas se chevaucher (comme memcpy ; memmove sinon). x86-64 : des
+// vecteurs ymm de 32 octets (vmovups : les bits tels quels), puis les derniers octets un à un.
+// aarch64 : deux registres q de 16 octets par tour, puis le reste. Les @data mesurent n = 4096 o.
 
 extern fn malloc(n: u64) -> ptr<u8>
 extern fn calloc(count: u64, size: u64) -> ptr<u8>
@@ -74,6 +79,46 @@ fn alloc_f64(n: u64) -> ptr<f64> {
     return ptr<f64>(p)
 }
 
+@data(n = 4096)
+fn copy_u8(dst: ptr<u8>, src: ptr<u8>, n: u64) for x86_64 {
+    comptime U = 2
+    var d: ptr<f32> = ptr<f32>(dst)
+    var s: ptr<f32> = ptr<f32>(src)
+    var words: u64 = n >> 2
+    for i in 0..words, unroll = U {
+        d[i] = s[i]
+    }
+    var k: u64 = words << 2
+    while (k < n) {
+        dst[k] = src[k]
+        k += 1
+    }
+}
+
+@data(n = 4096)
+fn copy_u8(dst: ptr<u8>, src: ptr<u8>, n: u64) for aarch64 {
+    var i: u64 = 0
+    while (i + 32 <= n) {
+        var v: u8x16 = src[i]
+        var w: u8x16 = src[i + 16]
+        dst[i] = v
+        dst[i + 16] = w
+        i += 32
+    }
+    while (i < n) {
+        dst[i] = src[i]
+        i += 1
+    }
+}
+
+fn copy_u64(dst: ptr<u64>, src: ptr<u64>, n: u64) {
+    copy_u8(ptr<u8>(dst), ptr<u8>(src), n << 3)
+}
+
+fn copy_f32(dst: ptr<f32>, src: ptr<f32>, n: u64) {
+    copy_u8(ptr<u8>(dst), ptr<u8>(src), n << 2)
+}
+
 // --- tests : `cpu-lang test src/cpu_lang/lib/std/mem.cl` (exécutés sur la machine) ----------
 
 test "alloc_* : alignés sur 64 o, n éléments écrits puis relus" {
@@ -127,4 +172,63 @@ test "memset, memcmp sur un bloc d'octets" {
     assert(last == 7)
     free(p)
     free(q)
+}
+
+global COPY_A: [u8; 200]
+global COPY_B: [u8; 201]
+
+test "copy_u8, copy_u64, copy_f32 : n de 0 à 200, rien écrit après n" {
+    var k: u64 = 0
+    while (k < 200) {
+        COPY_A[k] = u8(k * 7 + 3)
+        k += 1
+    }
+    var n: u64 = 0
+    while (n <= 200) {
+        k = 0
+        while (k <= 200) {
+            COPY_B[k] = 0
+            k += 1
+        }
+        copy_u8(COPY_B, COPY_A, n)
+        k = 0
+        while (k < n) {
+            assert(COPY_B[k] == COPY_A[k])
+            k += 1
+        }
+        assert(COPY_B[n] == 0)
+        n += 1
+    }
+    var a: ptr<u64> = alloc_u64(37)
+    var b: ptr<u64> = alloc_u64(38)
+    k = 0
+    while (k < 37) {
+        a[k] = k * 1000003
+        k += 1
+    }
+    b[37] = 5
+    copy_u64(b, a, 37)
+    k = 0
+    while (k < 37) {
+        assert(b[k] == a[k])
+        k += 1
+    }
+    assert(b[37] == 5)
+    var x: ptr<f32> = alloc_f32(19)
+    var y: ptr<f32> = alloc_f32(19)
+    var f: f32 = 0.5
+    k = 0
+    while (k < 19) {
+        x[k] = f
+        f = f * 3.0
+        k += 1
+    }
+    copy_f32(y, x, 19)
+    var got: f32 = y[18]
+    var want: f32 = x[18]
+    assert(got == want)
+    free(ptr<u8>(a))
+    free(ptr<u8>(b))
+    free(ptr<u8>(x))
+    free(ptr<u8>(y))
 }
