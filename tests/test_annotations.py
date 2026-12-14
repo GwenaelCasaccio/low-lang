@@ -272,7 +272,8 @@ def test_the_out_of_order_window(target: Target, fused: float) -> None:
         (str(r.expect), r.actual) for rep in reports for r in rep.expects
     ]
     window = reports[1].expects[1].actual
-    assert window * 7 <= ua.rob_size  # no more iterations in flight than the ROB holds
+    entries = sum(max(1, li.fused_uops) for li in reports[1].body)  # ROB entries per iteration: 4 (x86), 6 (N2)
+    assert (window - 1) * entries <= ua.rob_size  # no more iterations than the ROB holds, one begun at its end
     from cpu_lang.sim.analysis import window_traits
 
     assert window_traits(reports[1].sim, reports[1].body, [1.0] * len(reports[1].body), 1.0)["fused_per_iter"] == fused
