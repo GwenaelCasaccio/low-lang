@@ -122,9 +122,9 @@ def _merge(into: s.Module, sub: s.Module, name: str, line: int, path: Path) -> N
     functions = {f.name for f in into.functions}
     for f in sub.functions:
         origin = f.module or name
-        if any(g.name == f.name and g.module == origin for g in into.functions):
+        if any(g.name == f.name and g.module == origin and g.only == f.only for g in into.functions):
             continue  # the same module reached twice (this file imports std.mem, and so does b)
-        if f.name in functions:
+        if f.name in functions and not any(g.name == f.name and g.module == origin for g in into.functions):
             raise clash("la fonction", f.name)
         into.functions.append(replace(f, module=origin, source=f.source or str(path)))
     externs = {f.name: f for f in into.externs}
