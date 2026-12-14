@@ -576,8 +576,38 @@ def bench(  # noqa: PLR0917 - typer maps parameters to CLI options
                     err.print(f"[bold red]erreur:[/] {e}")
                     raise typer.Exit(1) from e
                 err.print(f"[dim]{fn.name} : non mesurée ({e})[/]")
+    same = _measured_same_as(programs, cores, wholes, reps=reps or 20, trials=trials or 10)
     print_bench(console, results)
     print_whole(console, wholes)
+    print_same_as(console, same)
+    if not all(r.ok for r in same):
+        raise typer.Exit(1)
+
+
+def _measured_same_as(
+    programs: dict[str, Program],
+    cores: list[Uarch],
+    wholes: list[bench_mod.WholeResult],
+    *,
+    reps: int,
+    trials: int,
+) -> list[equivalence.Compared]:
+    """@same_as: each whole call measured, against its reference timed on the same CPU."""
+    out: list[equivalence.Compared] = []
+    for core in cores:
+        own = programs[core.key]
+        refs = {fn.name: ref for fn, ref in equivalence.pairs(own)}
+        for r in wholes:
+            if r.report.uarch.key != core.key or (ref := refs.get(r.function)) is None:
+                continue
+            try:
+                with console.status(f"mesure de {ref.name}, la référence de {r.function}, sur le CPU {r.cpu}..."):
+                    theirs = bench_mod.measure_whole(own, ref, core, reps=reps, trials=trials, cpu=r.cpu)
+            except bench_mod.BenchError as e:
+                err.print(f"[bold red]erreur:[/] {ref.name}, la référence de {r.function} : {e}")
+                raise typer.Exit(1) from e
+            out.append(equivalence.measured(r.function, ref.name, core.name, r.cycles_per_call, theirs.cycles_per_call))
+    return out
 
 
 @app.command()

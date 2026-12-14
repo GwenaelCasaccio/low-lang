@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import shutil
 from pathlib import Path
 
 import pytest
@@ -168,3 +169,18 @@ def test_sim_fails_when_a_function_costs_more_than_its_reference(tmp_path: Path)
     assert "@same_as" in res.output
     res = runner.invoke(app, ["sim", str(path), "-f", "slower", "-t", "0"])
     assert res.exit_code == 1 and "✘" in res.output
+
+
+@pytest.mark.serial  # measures the machine
+@pytest.mark.skipif(shutil.which("cc") is None, reason="cc absent")
+def test_bench_measures_the_reference_on_the_same_cpu(tmp_path: Path) -> None:
+    path = tmp_path / "sums.cl"
+    data = "@data(n = 20000, a = uniform(0, 255))\n"
+    source = SUMS.replace("m = 1000,", "m = 20000,")
+    path.write_text(source.replace("@same_as(ref)\nfn slower", data + "@same_as(ref)\nfn slower"))
+    runner = CliRunner()
+    res = runner.invoke(app, ["bench", str(path), "--method", "tsc", "-f", "same", "--uarch", "golden_cove"])
+    assert res.exit_code == 0, res.output
+    assert "@same_as" in res.output and "appel" in res.output
+    res = runner.invoke(app, ["bench", str(path), "--method", "tsc", "-f", "slower", "--uarch", "golden_cove"])
+    assert res.exit_code == 1 and "✘" in res.output  # 4 cycles a step against 1
