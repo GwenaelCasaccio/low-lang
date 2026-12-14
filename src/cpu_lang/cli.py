@@ -15,7 +15,7 @@ from rich.text import Text
 from cpu_lang import advise as advise_mod
 from cpu_lang import bench as bench_mod
 from cpu_lang import calibrate as calibrate_mod
-from cpu_lang import codegen, equivalence, mca, parser, report, sema, variants
+from cpu_lang import codegen, equivalence, expand, mca, parser, report, sema, variants
 from cpu_lang import profile as profile_mod
 from cpu_lang.ir import IrFunction, IrLoop, Level, Program
 from cpu_lang.report import print_bench, print_diagnostics, print_loop, print_same_as, print_whole
@@ -147,6 +147,39 @@ def asm(
     else:
         output.write_text(text)
         console.print(f"[green]✔[/] {output}")
+
+
+@app.command("expand")
+def expand_cmd(
+    file: FileArg,
+    function: Annotated[
+        str | None, typer.Option("--function", "-f", help="cette fonction (défaut : toutes celles du fichier)")
+    ] = None,
+) -> None:
+    """Le dépliage d'une fonction, couche par couche : source, déplié (comptime, itérateurs,
+    tranches...), réécrit (appels, @inline, return tail...), bas niveau, assembleur."""
+    try:
+        expansion = expand.Expansion(file)
+    except parser.ParseError as e:
+        err.print(f"[bold red]erreur:[/] {file}:{e}")
+        raise typer.Exit(1) from e
+    if any(d.level is Level.ERROR for d in expansion.diagnostics):
+        print_diagnostics(err, expansion.diagnostics, str(file))
+        raise typer.Exit(1)
+    names = expansion.names()
+    if function is not None:
+        if expansion.program.function(function) is None:
+            err.print(f"[bold red]erreur:[/] pas de fonction '{function}'")
+            raise typer.Exit(2)
+        names = [function]
+    for name in names:
+        console.rule(f"[bold]{name}")
+        for layer in expansion.layers(name):
+            console.print(Text(f"── {layer.name}", style="bold cyan"))
+            if layer.same:
+                console.print(Text("   identique à la couche précédente", style="dim"))
+                continue
+            console.print(Text("\n".join(layer.lines)), highlight=False)
 
 
 @app.command()
