@@ -9,6 +9,9 @@ and seen: `if (x < 64) { var i: index<0..64> = x ... }`.
   inside its type (no wrap, no trap). Nothing else may write i (no `&i`, no raw instructions).
 - a parameter `i: index<lo..hi>` holds lo..hi-1 in its function: each call proves its argument.
 - the bounds are integers or `const` names; lo >= 0, lo < hi.
+- `i: index<lo..hi> check`: a call that does not prove its argument tests it first, at the call
+  (`@cold if (x >= hi) { trap }`, counted by checks_per_iter); one that proves it calls without
+  a test. Each call says which, in the report.
 - refused: a function with such a parameter used by its address (its indirect calls would not
   be proven), a range on a result, a struct field, a global or an element (ptr<index<..>>).
   A caller in C is not checked: the range is this language's fact.
@@ -97,8 +100,9 @@ def rewrite(module: s.Module) -> s.Module:
     functions = [_resolved(f, resolve) for f in module.functions]
     tests = [_resolved(s.Function(f"test {t.name}", (), t.body, t.line), resolve) for t in module.tests]
     sigs = {f.name: f for f in functions}
-    functions = [_Proof(f, sigs).run() if not f.extern else f for f in functions]
-    tests = [_Proof(f, sigs).run() for f in tests]
+    harness = any(f.name == "cl_bounds" for f in module.externs)  # cpu-lang test: says where, and what
+    functions = [_Proof(f, sigs, harness).run() if not f.extern else f for f in functions]
+    tests = [_Proof(f, sigs, harness).run() for f in tests]
     return dataclasses.replace(
         module,
         functions=[_erased(f) for f in functions],
@@ -111,7 +115,7 @@ def _mentions(module: s.Module) -> bool:
     kinds += [g.kind for g in module.globals] + [k for st in module.structs for _, k in st.fields]
     kinds += [n.kind for f in module.functions for n in _nodes(f.body) if isinstance(n, s.VarDecl)]
     kinds += [n.kind for t in module.tests for n in _nodes(t.body) if isinstance(n, s.VarDecl)]
-    return any("index<" in k for k in kinds)
+    return any("index<" in k for k in kinds) or any(p.check for f in module.functions for p in f.params)
 
 
 def _resolved(f: s.Function, resolve: _Resolve) -> s.Function:
@@ -121,6 +125,8 @@ def _resolved(f: s.Function, resolve: _Resolve) -> s.Function:
         )
     params = tuple(dataclasses.replace(p, kind=resolve.kind(p.kind, p.line)) for p in f.params)
     for p in params:
+        if p.check and bound(p.kind) is None:
+            raise RangeError(f"{f.name} : {p.name}: {p.kind} check : seulement sur un index<lo..hi>", p.line)
         if (b := bound(p.kind)) is not None:
             for name, v in f.data:
                 if name == p.name and not b[0] <= v < b[1]:
@@ -165,9 +171,12 @@ def _is_stmt(x: object) -> bool:
 
 
 class _Proof:
-    def __init__(self, f: s.Function, sigs: dict[str, s.Function]) -> None:
+    def __init__(self, f: s.Function, sigs: dict[str, s.Function], harness: bool = False) -> None:
         self.f = f
         self.sigs = sigs
+        self.harness = harness
+        self.guards: dict[int, list[tuple[s.FnCall, int, s.Param]]] = {}  # id(st) -> calls to test
+        self.sites: list[tuple[int, str, str]] = []
         self.kinds = {p.name: p.kind for p in f.params}
         for n in _nodes(f.body):
             if isinstance(n, s.VarDecl):
@@ -204,14 +213,46 @@ class _Proof:
             self.arguments(st, ranges)
             if (why := self.unchecked(st, ranges)) is not None:
                 unchecked[id(st)] = why
-        if not unchecked:
+                self.sites.append((getattr(st, "line", 0), str(st), why))
+        if not unchecked and not self.guards and not self.sites:
             return self.f
-        sites = [
-            (getattr(st, "line", 0), str(st), unchecked[id(st)])
-            for st in _statements(self.f.body)
-            if id(st) in unchecked
-        ]
-        return dataclasses.replace(self.f, body=_wrapped(self.f.body, unchecked), sites=(*self.f.sites, *sites))
+        body = _edited(self.f.body, lambda old, new: self.edit(old, new, unchecked))
+        return dataclasses.replace(self.f, body=body, sites=(*self.f.sites, *self.sites))
+
+    def edit(self, old: s.Stmt, new: s.Stmt, unchecked: dict[int, str]) -> list[s.Stmt]:
+        """The statements that replace `old` (`new`: old with its inner blocks edited): the tests
+        of its unproven `check` arguments first; in overflow(wrap) if its checks go."""
+        line = getattr(old, "line", self.f.line)
+        out: list[s.Stmt] = []
+        swap: dict[int, s.FnCall] = {}
+        for call, k, p in self.guards.get(id(old), []):
+            b = bound(p.kind)
+            assert b is not None
+            arg = swap[id(call)].args[k] if id(call) in swap else call.args[k]
+            if not isinstance(arg, (s.Name, s.Imm)):  # evaluated once: in a variable, tested, passed
+                temp = f"ranged.a{line}_{len(out)}"
+                out.append(s.VarDecl(temp, U64, line, init=arg))
+                arg = s.Name(temp)
+                base = swap.get(id(call), call)
+                swap[id(call)] = dataclasses.replace(base, args=(*base.args[:k], arg, *base.args[k + 1 :]))
+            out.append(self.guard(arg, b, line))
+        if swap:
+            new = _replaced(new, swap)
+        if id(old) in unchecked:
+            return [*out, s.OverflowMode("wrap", line), new, s.OverflowMode("end", line)]
+        return [*out, new]
+
+    def guard(self, arg: s.Expr, b: tuple[int, int], line: int) -> s.If:
+        """`@cold if (arg >= hi) { trap }` (and arg < lo when lo > 0): counted by checks_per_iter."""
+        lo, hi = b
+        cond: s.CondExpr = s.Cond(arg, ">=", s.Imm(hi), line)
+        if lo > 0:
+            cond = s.BoolOp("||", s.Cond(arg, "<", s.Imm(lo), line), cond)
+        if self.harness:
+            trap: s.Stmt = s.CallStmt(s.FnCall("cl_bounds", (s.Imm(line), arg, s.Imm(hi))), line)
+        else:
+            trap = s.Instr("ud2", (), line)
+        return s.If(cond, (trap,), (), s.BranchProfile(taken=0.0, bounds=True), line, cold=True)
 
     def unchecked(self, st: s.Stmt, ranges: intervals.Ranges) -> str | None:
         """Under overflow(check), `x = e` / `var x = e` whose + - * cannot leave their type, by
@@ -308,6 +349,14 @@ class _Proof:
                     raise RangeError(f"{self.f.name} : {n} : l'analyse des plages ne suit pas cette instruction", line)
                 arg = n.args[k]
                 problem = self.problem(arg, st, ranges, *b)
+                if problem and p.check:  # tested at the call, said in the report
+                    self.guards.setdefault(id(st), []).append((n, k, p))
+                    found = ranges.value_at(arg, st)
+                    what = f"{arg} non prouvé ({_show(found)})" if found is not None else f"{arg} non prouvé"
+                    self.sites.append((line, str(n), f"test à l'appel : {what}, {p.name}: {p.kind} check"))
+                    continue
+                if p.check:
+                    self.sites.append((line, str(n), f"plage prouvée : {p.name}: {p.kind}, aucun test"))
                 if problem:
                     raise RangeError(
                         f"{self.f.name} : {n} : {p.name}: {p.kind} demande {b[0]} <= {arg} < {b[1]}, {problem}. "
@@ -316,28 +365,42 @@ class _Proof:
                     )
 
 
-def _wrapped(body: typing.Any, ids: dict[int, str]) -> typing.Any:
-    """body with each statement of ids inside overflow(wrap) { }."""
+def _edited(body: typing.Any, edit: typing.Callable[[typing.Any, typing.Any], list[typing.Any]]) -> typing.Any:
+    """body with each statement replaced by edit(old, new): new is old with its blocks edited."""
     if isinstance(body, tuple) and body and all(_is_stmt(x) for x in body):
         out: list[typing.Any] = []
         for x in body:
-            new = _wrapped(x, ids)
-            if id(x) in ids:
-                line = getattr(x, "line", 0)
-                out += [s.OverflowMode("wrap", line), new, s.OverflowMode("end", line)]
-            else:
-                out.append(new)
+            new = _edited(x, edit)
+            out += edit(x, new) if isinstance(x, STMTS) else [new]
         return tuple(out)
     if _is_stmt(body):
         changed = {}
         for fld in dataclasses.fields(typing.cast(typing.Any, body)):
             old = getattr(body, fld.name)
             if isinstance(old, tuple) or _is_stmt(old):
-                new = _wrapped(old, ids)
+                new = _edited(old, edit)
                 if new is not old:
                     changed[fld.name] = new
         return dataclasses.replace(body, **changed) if changed else body
     return body
+
+
+def _replaced(node: typing.Any, swap: dict[int, typing.Any]) -> typing.Any:
+    """node with each sub-node whose id is in swap replaced (its own expressions only)."""
+    if id(node) in swap:
+        return swap[id(node)]
+    if isinstance(node, tuple):
+        items = tuple(_replaced(x, swap) for x in node)
+        return items if any(a is not b for a, b in zip(items, node, strict=True)) else node
+    if dataclasses.is_dataclass(node) and not isinstance(node, type):
+        changed = {}
+        for fld in dataclasses.fields(node):
+            old = getattr(node, fld.name)
+            new = _replaced(old, swap)
+            if new is not old:
+                changed[fld.name] = new
+        return dataclasses.replace(node, **changed) if changed else node
+    return node
 
 
 def _hint(e: s.Expr, lo: int, hi: int) -> str:

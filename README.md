@@ -2179,6 +2179,27 @@ De même `k += 1` sans test (`la valeur va de 1..64`), ou `k = k - 1` (`la valeu
   (`ptr<index<..>>`), sans valeur initiale, ou une valeur de `@data` hors de la plage.
 - Un appelant écrit en C n'est pas vérifié : la plage est un fait de ce langage.
 
+**Appel discriminant : `index<..> check`.** Un paramètre déclaré `i: index<0..64> check` accepte
+aussi un argument non prouvé : l'appel le teste alors juste avant, chez l'appelant
+(`@cold if (x >= 64) { ud2 }`, un `cmp` + `jae` vers un piège), et l'appel qui le prouve n'a
+aucun test. Le choix se fait à la compilation, appel par appel, et se voit : dans
+`cpu-lang expand`, et dans la ligne `vérifications` du rapport de la boucle :
+
+```
+fn get(a: ptr<f32>, i: index<0..64> check) -> f32 {
+    return a[i]
+}
+...
+        s += get(a, idx[i])     // get(a, idx[i]) (l. 13) : test à l'appel : idx[i] non prouvé
+                                //   (0..18446744073709551615), i: index<0..64> check
+        s += get(a, i & 63)     // get(a, i & 63) (l. 14) : plage prouvée : i: index<0..64>, aucun test
+```
+
+Le test compte dans `checks_per_iter` : `@expect(checks_per_iter == 0)` garantit qu'une boucle
+n'appelle que des versions sans test. Un argument qui n'est ni une variable ni une constante est
+d'abord rangé dans une variable (évalué une fois). Sous `cpu-lang test`, le piège dit la ligne et
+la valeur. `check` sur un paramètre qui n'est pas un `index<..>` est refusé.
+
 Après la preuve, `index<lo..hi>` est un `u64` pour tout le reste du compilateur, mais ce qu'il
 savait sert encore : **les vérifications que la plage rend inutiles sont retirées**, et le
 rapport le dit (ligne `vérifications` de la boucle).
@@ -4546,6 +4567,8 @@ src/cpu_lang/
   compilation, sans test ajouté ; les vérifications de débordement et de bornes qu'ils rendent
   inutiles retirées, dans le rapport (#61)
 - [x] Types distincts `type Meters = distinct f64` : jamais mélangés implicitement, sans coût (#61)
+- [x] Appel discriminant `index<..> check` : un argument non prouvé testé à l'appel, un argument
+  prouvé sans test, dans le rapport et `checks_per_iter` (#219)
 - [x] Variantes par jeu d'instructions ou par cœur (`fn f() for x86_64`, `schedule g = f() for gracemont`)
 - [ ] Choix de la variante à l'exécution (type de cœur), pour un programme épinglé
 - [x] `@inline` (fonctions typées et en registres), contrat `calls_per_iter`

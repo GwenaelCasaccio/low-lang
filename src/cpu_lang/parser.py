@@ -902,10 +902,11 @@ class _ToSyntax(Transformer[Token, s.Module]):
         return s.BinOp(str(op), lhs, rhs)
 
     def param(self, meta: Meta, ch: list[Token | None]) -> s.Param:
-        name, kind, pin, align, noalias, copy = ch
+        name, kind, pin, align, noalias, copy, check = ch
         return s.Param(
             str(name), str(kind), meta.line, str(pin) if pin is not None else None,
             _int(align) if align is not None else None, noalias is not None, copy is not None,
+            check is not None,
         )  # fmt: skip
 
     def block(self, meta: Meta, ch: list[s.Stmt | list[s.Stmt]]) -> tuple[s.Stmt, ...]:

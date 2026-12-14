@@ -2,15 +2,20 @@
 
 from __future__ import annotations
 
+import shutil
+from pathlib import Path
+
 import pytest
 
-from cpu_lang import codegen
+from cpu_lang import codegen, testing
 from cpu_lang.ir import Level
 from cpu_lang.parser import ParseError
 from cpu_lang.sim import analyze_loop
 from cpu_lang.uarch import GOLDEN_COVE
 
 from .conftest import compile_ok, compile_source
+
+needs_cc = pytest.mark.skipif(shutil.which("cc") is None, reason="cc absent")
 
 HEAD = "const N = 64\n\nfn get(a: ptr<f32>, i: index<0..N>) -> f32 {\n    return a[i]\n}\n\n"
 
@@ -151,3 +156,69 @@ def test_a_range_wider_than_the_slice_keeps_its_check() -> None:
     assert f is not None
     report = analyze_loop(f, f.loops()[0], GOLDEN_COVE)
     assert any(c.startswith("t[k] (l. 12) : gardée") for c in report.checks), report.checks
+
+
+CHECKED = """
+const N = 64
+
+fn get(a: ptr<f32>, i: index<0..N> check) -> f32 {
+    return a[i]
+}
+
+@data(n = 1000)
+fn sum(a: ptr<f32>, idx: ptr<u64>, n: u64) -> f32 {
+    var s: f32 = 0.0
+    var i: u64 = 0
+    while (i < n) {
+        s += get(a, idx[i])
+        s += get(a, i & 63)
+        i += 1
+    }
+    return s
+}
+"""
+
+
+def test_a_check_parameter_tests_only_the_calls_that_do_not_prove_it() -> None:
+    f = compile_ok(CHECKED).function("sum")
+    assert f is not None
+    report = analyze_loop(f, f.loops()[0], GOLDEN_COVE)
+    assert report.checks == (
+        "get(a, idx[i]) (l. 13) : test à l'appel : idx[i] non prouvé (0..18446744073709551615), i: index<0..64> check",
+        "get(a, i & 63) (l. 14) : plage prouvée : i: index<0..64>, aucun test",
+    )
+    asm = codegen.functions_asm([f])
+    assert sum(1 for line in asm.splitlines() if line.split()[:1] == ["ud2"]) == 1
+
+
+def test_checks_per_iter_says_a_loop_calls_only_proven_versions() -> None:
+    source = CHECKED.replace("    while (i < n) {", "    @expect(checks_per_iter == 0)\n    while (i < n) {")
+    f = compile_ok(source).function("sum")
+    assert f is not None
+    (result,) = analyze_loop(f, f.loops()[0], GOLDEN_COVE).expects
+    assert not result.ok and result.actual == 1
+    proven = source.replace("        s += get(a, idx[i])\n", "")
+    f = compile_ok(proven).function("sum")
+    assert f is not None
+    (result,) = analyze_loop(f, f.loops()[0], GOLDEN_COVE).expects
+    assert result.ok
+
+
+def test_check_is_only_for_a_range() -> None:
+    assert any(
+        "n: u64 check : seulement sur un index<lo..hi>" in e
+        for e in _errors("fn f(n: u64 check) -> u64 {\n    return n\n}")
+    )
+
+
+@needs_cc
+def test_an_unproven_argument_out_of_range_traps(tmp_path: Path) -> None:
+    path = tmp_path / "c.cl"
+    path.write_text(
+        CHECKED + 'test "hors plage" {\n    var a: [f32; 64]\n    var k: [u64; 1]\n    k[0] = 64\n'
+        "    var x: f32 = sum(&a[0], &k[0], 1)\n}\n"
+    )
+    outcomes, diags, _ = testing.run(path)
+    assert not [d for d in diags if d.level is Level.ERROR], diags
+    (bad,) = outcomes
+    assert not bad.ok and "ligne 13 : indice 64" in bad.detail, bad
