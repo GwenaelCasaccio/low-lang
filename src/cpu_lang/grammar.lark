@@ -126,6 +126,7 @@ block: "{" _NL stmt* "}"
      | red_core -> reduction
      | assign
      | branch_attr instr -> profiled_instr   // @branch(taken = 10%) before a free jcc
+     | branch_attr (var_decl | assign | call_stmt) -> profiled_try  // @branch(taken = 0.2) then x = f(a)?
      | "@copy" _NL assign -> copy_stmt       // @copy then p[i] = q[j]: a whole struct, copied on purpose
      | "@vectorize" _NL while_stmt -> vectorized_while  // while (i < n && a[i] != x) { i += 1 }, by vectors
      | "@threaded" _NL while_stmt -> threaded_while     // a dispatch loop: each arm of its match jumps on its own
@@ -169,6 +170,7 @@ cfor_stmt: expect* "for" "(" simple ";" bcond ";" simple ")" block _NL
       | expr -> truth                     // if (b), if (f(x)): != 0
 
 call_stmt: NAME "(" [arg ("," arg)*] ")" _NL        // f(a, n): result ignored
+         | NAME "(" [arg ("," arg)*] ")" "?" _NL -> try_stmt  // check(x)?: the failure returned, the value dropped
          | CALL_MODE NAME "(" [expr ("," expr)*] ")" _NL -> mode_call_stmt
 // inline f(a) / noinline f(a): this call copied, or not, whatever @inline says; inline call f
 CALL_MODE.2: "inline" | "noinline"
@@ -211,6 +213,7 @@ MULOP: "*" | "/" | "%"
      | index
      | INDEX_OPEN [expr] ".." [expr] "]" -> range_index  // a[lo..hi], a[lo..], a[..hi], a[..]: a slice
      | NAME "(" [arg ("," arg)*] ")" -> call    // hsum(v), max(a, b), f(a, n): a function of the program
+     | NAME "(" [arg ("," arg)*] ")" "?" -> try_call  // parse(s)?: Ok's value, or Err returned (regunions.py)
      | CALL_MODE NAME "(" [expr ("," expr)*] ")" -> mode_call  // inline f(a): this call copied (inline.py)
      | PTR_CAST expr ")"            -> ptr_cast   // ptr<f32>(p): the same address, other elements
      | PTR_TYPE                     -> ptr_type   // size_of(ptr<f32>): a type as an argument

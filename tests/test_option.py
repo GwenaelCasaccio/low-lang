@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import re
+import shutil
+from pathlib import Path
 
 import pytest
 
@@ -92,11 +94,169 @@ def test_misuses_are_refused(change: tuple[str, str], message: str) -> None:
 
 
 def test_std_option_declares_them() -> None:
-    from pathlib import Path
-
     from cpu_lang import modules
 
     source = "import std.option\n\nfn f(a: ptr<Option<u32>>) -> u32 {\n    var x: u32 = a[0].Some\n    return x\n}\n"
     compile_ok(source)
     assert exprs.SHOWN == {"Option__u32": "Option<u32>"}
     assert (Path(modules.__file__).parent / "lib" / "std" / "option.cl").exists()
+
+
+TRY = (
+    UNIONS
+    + """
+fn digit(c: u64) -> Result<u64, Fail> {
+    if (c > 9) {
+        return Result.Err(Fail.Range)
+    }
+    return Result.Ok(c)
+}
+
+fn two(a: u64, b: u64) -> Result<u64, Fail> {
+    var x: u64 = digit(a)?
+    var y: u64 = digit(b)?
+    return Result.Ok(x * 10 + y)
+}
+
+fn find(a: ptr<u64>, n: u64, key: u64) -> Option<u64> {
+    var i: u64 = 0
+    while (i < n) {
+        if (a[i] == key) {
+            return Option.Some(i)
+        }
+        i += 1
+    }
+    return Option.None
+}
+
+fn after(a: ptr<u64>, n: u64, key: u64) -> Option<u64> {
+    var i: u64 = find(a, n, key)?
+    return Option.Some(i + 1)
+}
+"""
+)
+
+BY_HAND = """\
+fn digit(c: u64) -> (u8, u64) {
+    if (c > 9) {
+        return (1, u64(1))
+    }
+    return (0, c)
+}
+
+fn two(a: u64, b: u64) -> (u8, u64) {
+    var (t1: u8, v1: u64) = digit(a)
+    @branch(taken = 0.01)
+    if (t1 == 1) {
+        return (t1, v1)
+    }
+    var x: u64 = v1
+    var (t2: u8, v2: u64) = digit(b)
+    @branch(taken = 0.01)
+    if (t2 == 1) {
+        return (t2, v2)
+    }
+    var y: u64 = v2
+    return (0, x * 10 + y)
+}
+"""
+
+
+def _body(asm: str, name: str) -> list[str]:
+    start = asm.index(f"\n{name}:\n")
+    end = asm.index(f".size {name}, .-{name}", start)
+    lines = [re.sub(r"\s*#.*$", "", line).rstrip() for line in asm[start:end].splitlines()[2:]]
+    return [line for line in lines if line]
+
+
+def test_in_registers_and_the_question_mark_is_the_hand_written_code() -> None:
+    """The acceptance of #62: a Result is (tag, value) in rax:rdx, `?` the branch one writes."""
+    from cpu_lang import codegen
+
+    generic = codegen.generate(compile_ok(TRY))
+    by_hand = codegen.generate(compile_ok(BY_HAND))
+    for name in ("digit", "two"):
+        assert _body(generic, name) == _body(by_hand, name), name
+
+
+def test_a_union_in_registers_is_a_tag_and_a_carrier() -> None:
+    functions = {f.name: f for f in parser.parse(TRY).functions}
+    assert functions["two"].ret == "(u8, u64)" and functions["after"].ret == "(u8, u64)"  # rax, rdx
+    assert [(p.name, p.kind) for p in functions["digit"].params] == [("c", "u64")]
+
+
+def _ifs(node: object) -> list[object]:
+    import dataclasses
+
+    from cpu_lang import syntax as s
+
+    found: list[object] = []
+    if isinstance(node, s.If):
+        found.append(node)
+    if isinstance(node, tuple):
+        for x in node:
+            found += _ifs(x)
+    elif dataclasses.is_dataclass(node) and not isinstance(node, type):
+        for fl in dataclasses.fields(node):
+            found += _ifs(getattr(node, fl.name))
+    return found
+
+
+def test_the_question_mark_is_a_rare_branch_unless_written() -> None:
+    module = parser.parse(
+        TRY.replace("    var y: u64 = digit(b)?", "    @branch(taken = 0.25)\n    var y: u64 = digit(b)?")
+    )
+    two = next(f for f in module.functions if f.name == "two")
+    assert [i.profile.taken for i in _ifs(two.body)] == [0.01, 0.25]  # type: ignore[attr-defined]
+
+
+@pytest.mark.skipif(shutil.which("cc") is None, reason="cc absent")
+def test_the_results_at_run_time(tmp_path: Path) -> None:
+    from cpu_lang import testing
+    from cpu_lang.ir import Level
+
+    path = tmp_path / "try.cl"
+    path.write_text(
+        TRY
+        + """
+test "option et result" {
+    var r: Result<u64, Fail> = two(3, 4)
+    assert(r.tag == Result.Ok)
+    assert(r.Ok == 34)
+    r = two(3, 12)
+    assert(r.tag == Result.Err)
+    assert(r.Err == Fail.Range)
+    var a: [u64; 4]
+    a[0] = 5
+    a[1] = 7
+    a[2] = 9
+    a[3] = 11
+    var o: Option<u64> = after(a, 4, 9)
+    assert(o.tag == Option.Some)
+    assert(o.Some == 3)
+    o = after(a, 4, 8)
+    assert(o.tag == Option.None)
+}
+"""
+    )
+    outcomes, diags, _ = testing.run(path)
+    assert not [d for d in diags if d.level is Level.ERROR], diags
+    assert [o.ok for o in outcomes] == [True], outcomes
+
+
+@pytest.mark.parametrize(
+    ("change", "message"),
+    [
+        (("    var x: u64 = digit(a)?\n", "    var x: u64 = digit(a)? + 1\n"), "? s'écrit seul"),
+        (("    var i: u64 = find(a, n, key)?\n", "    var i: u64 = digit(key)?\n"),
+         "after rend Option<u64>, pas un Result : ? n'a rien où renvoyer l'échec"),
+        (("    return Result.Ok(x * 10 + y)\n", "    return Result.Some(x)\n"),
+         "Result<u64, Fail> n'a pas de variante Some"),
+        (("    return Option.None\n", "    return Option.Some\n"), "Option.Some porte une valeur : Option.Some(x)"),
+        (("    return Option.Some(i + 1)\n", "    return i\n"), "i : une valeur de Option<u64> est une variable"),
+    ],
+)  # fmt: skip
+def test_misuses_in_registers_are_refused(change: tuple[str, str], message: str) -> None:
+    assert change[0] in TRY, change[0]
+    with pytest.raises(parser.ParseError, match=re.escape(message)):
+        parser.parse(TRY.replace(*change))

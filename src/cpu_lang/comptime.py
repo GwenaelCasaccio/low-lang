@@ -361,7 +361,7 @@ def _expr(e: s.Expr, env: Env, line: int) -> s.Expr:
         return s.Chained(_expr(e.inner, env, line), _expr(e.index, env, line), e.field)
     if isinstance(e, (s.AddrOf, s.FloatLit)):
         return e
-    assert not isinstance(e, (s.StrLit, s.Range, s.Closure))  # replaced by _literals, slices.rewrite, generics
+    assert not isinstance(e, (s.StrLit, s.Range, s.Closure, s.Try))  # replaced by _literals, slices.rewrite, generics
     return _operand(e, env, line)
 
 

@@ -502,6 +502,29 @@ class _ToSyntax(Transformer[Token, s.Module]):
             raise ParseError(f"{mode} {mnemonic} : seulement devant un call ({mode} call f)", meta.line, meta.column)
         return dataclasses.replace(self.instr(meta, [mnemonic, *ops]), mode=str(mode))
 
+    def profiled_try(self, meta: Meta, ch: list[Any]) -> s.Stmt:
+        """`@branch(taken = 0.2)` before a line with `?`: the profile of its failure branch."""
+        profile, st = ch
+        value = getattr(st, "init", None) if isinstance(st, s.VarDecl) else getattr(st, "value", None)
+        if not isinstance(value, s.Try):
+            raise ParseError("@branch devant une ligne : seulement si elle finit par ? (x = f(a)?)", meta.line, 1)
+        if profile.expects or not profile.declared:
+            raise ParseError("@branch devant un ? : taken ou pattern, sans contrat", meta.line, 1)
+        field = "init" if isinstance(st, s.VarDecl) else "value"
+        out: s.Stmt = dataclasses.replace(st, **{field: dataclasses.replace(value, profile=profile)})
+        return out
+
+    def try_call(self, meta: Meta, ch: list[Any]) -> s.Try:
+        call = self.call(meta, ch)
+        if not isinstance(call, s.FnCall):
+            raise ParseError(
+                f"'{call}?' : ? suit l'appel d'une fonction qui rend Option ou Result", meta.line, meta.column
+            )
+        return s.Try(call, meta.line)
+
+    def try_stmt(self, meta: Meta, ch: list[Any]) -> s.Assign:
+        return s.Assign(s.Name("_"), "", self.try_call(meta, ch), meta.line)  # the value dropped (regunions.py)
+
     def call_stmt(self, meta: Meta, ch: list[Any]) -> s.CallStmt | s.Assign:
         call = self.call(meta, ch)
         if isinstance(call, s.Atomic) and call.fn == "atomic_load":
@@ -1330,15 +1353,16 @@ def select_variants(module: s.Module, machine: variants.Machine | None = None) -
 
 
 def expand_module(module: s.Module, machine: variants.Machine | None = None) -> s.Module:
-    from cpu_lang import distinct, enums, exprs, generics  # noqa: PLC0415
+    from cpu_lang import distinct, enums, exprs, generics, regunions  # noqa: PLC0415
     from cpu_lang.comptime import ComptimeError, expand  # noqa: PLC0415  (comptime imports this module)
 
     module, _ = select_variants(module, machine)  # already done by the caller that shows the warnings
     try:
         module = generics.instantiate(module, frozenset(exprs.TYPES))  # first: then only functions
         module = distinct.resolve(module)  # what follows sees only the base types
-        return expand(enums.resolve(module))  # before the folding: match arms still name their variants
-    except (ComptimeError, distinct.DistinctError, generics.GenericError) as e:
+        module = enums.resolve(module)  # before the folding: match arms still name their variants
+        return expand(regunions.rewrite(module))  # Option, Result in registers: their tags still names
+    except (ComptimeError, distinct.DistinctError, generics.GenericError, regunions.RegUnionError) as e:
         raise ParseError(str(e), e.line, 1) from None
 
 

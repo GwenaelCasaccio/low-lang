@@ -161,6 +161,19 @@ class FnCall:
 
 
 @dataclass(frozen=True)
+class Try:
+    """`parse(s)?`: the call's Ok (Some) value, or its Err (None) returned at once by a visible
+    branch, `@branch(taken = 0.01)` unless written (regunions.py); never past it."""
+
+    call: FnCall
+    line: int
+    profile: BranchProfile | None = None
+
+    def __str__(self) -> str:
+        return f"{self.call}?"
+
+
+@dataclass(frozen=True)
 class Closure:
     """`|x| x * 2`: passed to a `comptime f: fn(u64) -> u64`, copied in place of each `f(e)` of the
     instance (generics.py); never a value of its own."""
@@ -296,6 +309,7 @@ type Expr = (
     | Atomic
     | Range
     | Closure  # only until generics.py
+    | Try  # only until regunions.py
 )
 
 
