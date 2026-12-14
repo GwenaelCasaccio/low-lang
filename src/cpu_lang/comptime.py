@@ -559,8 +559,126 @@ def _with_expects(stmts: list[s.Stmt], expects: tuple[s.Expect, ...]) -> list[s.
 
 
 def _int_lanes(r: s.Reduction, decls: dict[str, str]) -> bool:
-    """A sum of u64 / i64 elements into a u64 / i64: generated in i64x4 lanes on x86."""
+    """Generated in integer lanes on x86, one by one on aarch64 (NEON has 128 bits): a sum of
+    u64 / i64 elements into a u64 / i64 (i64x4), a count of a comparison of integer elements."""
+    if r.kind == "count":
+        return _int_compare(r.body, decls) is not None
     return r.kind == "sum" and decls.get(r.target) in ("u64", "i64") and _int64_reads(r.body, decls)
+
+
+INT_COUNT = {  # element: vector, lanes, compare suffix, sign bit to flip (unsigned), its type
+    "u64": ("i64x4", 4, "q", 1 << 63, "u64"),
+    "i64": ("i64x4", 4, "q", 0, "u64"),
+    "u32": ("i32x8", 8, "d", 1 << 31, "u32"),
+    "i32": ("i32x8", 8, "d", 0, "u32"),
+}
+
+
+def _int_compare(e: s.Expr, decls: dict[str, str]) -> tuple[str, s.Index, str, s.Expr] | None:
+    """`a[i] > lim` (or `lim < a[i]`, `a[i] == b[i]`) over integer elements: (element type, the
+    element read, the comparison with it on the left, the other side: a scalar or an element of
+    the same type)."""
+    from cpu_lang.exprs import type_of  # noqa: PLC0415
+
+    def elem(x: s.Expr) -> str | None:
+        if isinstance(x, s.Index) and x.field is None and (pt := type_of(decls.get(x.base, ""))) is not None:
+            return pt.pointee if pt.pointee in INT_COUNT else None
+        return None
+
+    if not isinstance(e, s.BinOp) or e.op not in s.COMPARISONS:
+        return None
+    flip = {">": "<", "<": ">", ">=": "<=", "<=": ">=", "==": "==", "!=": "!="}
+    for side, other, op in ((e.lhs, e.rhs, e.op), (e.rhs, e.lhs, flip[e.op])):
+        kind = elem(side)
+        if kind is None or not isinstance(side, s.Index):
+            continue
+        if elem(other) == kind or isinstance(other, s.Imm):
+            return kind, side, op, other
+        ot = type_of(decls.get(other.ident, "")) if isinstance(other, s.Name) else None
+        if ot is not None and ot.cls.value == "gpr" and ot.pointee is None and ot.name != "bool":
+            return kind, side, op, other
+    return None
+
+
+def _int_count(r: s.Reduction, env: Env, decls: dict[str, str], *, wide: bool) -> tuple[s.Stmt, ...]:
+    """`k = count(i in 0..n) a[i] > lim` over integer elements. x86 (wide): the elements in
+    integer lanes (i64x4: 4 u64 / i64, i32x8: 8 u32 / i32), compared with vpcmpgtq / vpcmpeqq
+    (d for 32 bits), which are signed: for unsigned elements both sides get their sign bit
+    flipped first (vpxor), which keeps their order. `<` swaps the operands; `>=`, `<=` and `!=`
+    take the opposite comparison's mask, inverted (vpxor with all ones). The mask (-1 where
+    true) is subtracted from `unroll` vectors of counters, summed once at the end (hsum).
+    aarch64 (not wide), and the remaining elements: one by one, `if (a[i] > lim) { k += 1 }`."""
+    found = _int_compare(r.body, decls)
+    assert found is not None
+    kind, elem, op, other = found
+    line = r.line
+    for key, _ in r.options:
+        if key not in COUNT_OPTIONS - {"via"}:
+            raise ComptimeError(f"count: option inconnue '{key}' (unroll, tail)", line)
+    if r.var in decls:
+        raise ComptimeError(f"count: l'indice '{r.var}' est déjà une variable", line)
+    if decls.get(r.target) not in ("u64", "i64"):
+        raise ComptimeError(f"count: '{r.target}' doit être déclarée avant, en u64 ou i64", line)
+    unroll = _unroll(r.options, env, "count", line)
+    tail = _tail_option(r.options, "scalar", "count", line)
+    lo, hi = _operand(r.lo, env, line), _operand(r.hi, env, line)
+    target, i = s.Name(r.target), s.Name(r.var)
+    one_by_one = s.If(s.Cond(elem, op, other, line), (s.Assign(target, "+", s.Imm(1), line),), (), None, line)
+    out: list[s.Stmt] = [s.VarDecl(r.var, "u64", line, init=lo), s.Assign(target, "", s.Imm(0), line)]
+    if not wide:
+        return (*out, _rest((one_by_one,), r.var, hi, ("count", line)))
+    vtype, lanes, q, sign, stype = INT_COUNT[kind]
+    step = lanes * unroll
+    name = r.target
+    x, y, m = s.Name(f"{name}.x"), s.Name(f"{name}.y"), s.Name(f"{name}.m")
+    out += [s.VarDecl(x.ident, vtype, line), s.VarDecl(m.ident, vtype, line)]
+    if sign:
+        out += [s.VarDecl(f"{name}.top", stype, line, init=s.Imm(sign)),
+                s.VarDecl(f"{name}.b", vtype, line, init=s.Call("splat", s.Name(f"{name}.top")))]  # fmt: skip
+    if isinstance(other, s.Index):
+        out.append(s.VarDecl(y.ident, vtype, line))
+    else:  # a scalar: in every lane, its sign bit flipped once, before the loop
+        out += [s.VarDecl(f"{name}.s", stype, line, init=other),
+                s.VarDecl(y.ident, vtype, line, init=s.Call("splat", s.Name(f"{name}.s")))]  # fmt: skip
+        if sign:
+            out.append(s.Instr("vpxor", (y, y, s.Name(f"{name}.b")), line))
+    invert = op in (">=", "<=", "!=")
+    if invert:
+        ones = (1 << (64 if stype == "u64" else 32)) - 1
+        out += [s.VarDecl(f"{name}.ones", stype, line, init=s.Imm(ones)),
+                s.VarDecl(f"{name}.o", vtype, line, init=s.Call("splat", s.Name(f"{name}.ones")))]  # fmt: skip
+    counters = [f"{name}.v{k}" for k in range(unroll)]
+    out += [s.VarDecl(c, vtype, line, init=s.Imm(0)) for c in counters]
+    test = {">": ("gt", x, y), "<": ("gt", y, x), ">=": ("gt", y, x), "<=": ("gt", x, y),
+            "==": ("eq", x, y), "!=": ("eq", x, y)}[op]  # fmt: skip
+    body: list[s.Stmt] = []
+    for k, c in enumerate(counters):
+        body.append(s.Assign(x, "", _shift(elem, r.var, k * lanes), line))
+        if sign:
+            body.append(s.Instr("vpxor", (x, x, s.Name(f"{name}.b")), line))
+        if isinstance(other, s.Index):
+            body.append(s.Assign(y, "", _shift(other, r.var, k * lanes), line))
+            if sign:
+                body.append(s.Instr("vpxor", (y, y, s.Name(f"{name}.b")), line))
+        body.append(s.Instr(f"vpcmp{test[0]}{q}", (m, test[1], test[2]), line))
+        if invert:
+            body.append(s.Instr("vpxor", (m, m, s.Name(f"{name}.o")), line))
+        body.append(s.Assign(s.Name(c), "-", m, line))  # true lanes hold -1
+    body.append(s.Assign(i, "+", s.Imm(step), line))
+    main = _guarded(tuple(body), var=r.var, lo=lo, hi=hi, step=step, tail=tail, info=("count", line))
+    out.extend(_with_expects(main, r.expects))
+    width = 1
+    while width < unroll:
+        out.extend(
+            s.Assign(s.Name(counters[k]), "+", s.Name(counters[k + width]), line)
+            for k in range(0, unroll, 2 * width)
+            if k + width < unroll
+        )
+        width *= 2
+    out.append(s.Assign(target, "", s.Call("hsum", s.Name(counters[0])), line))
+    if tail == "scalar":
+        out.append(_rest((one_by_one,), r.var, hi, ("count", line)))
+    return tuple(out)
 
 
 def reduction(r: s.Reduction, env: Env, decls: dict[str, str], *, wide: bool = True) -> tuple[s.Stmt, ...]:
@@ -582,7 +700,7 @@ def reduction(r: s.Reduction, env: Env, decls: dict[str, str], *, wide: bool = T
 
     line, what = r.line, r.kind
     if what == "count":
-        return _count(r, env, decls)
+        return _int_count(r, env, decls, wide=wide) if _int_compare(r.body, decls) else _count(r, env, decls)
     for key, _ in r.options:
         if key not in REDUCTION_OPTIONS:
             raise ComptimeError(f"{what}: option inconnue '{key}' ({', '.join(sorted(REDUCTION_OPTIONS))})", line)
@@ -703,7 +821,9 @@ def _count(r: s.Reduction, env: Env, decls: dict[str, str]) -> tuple[s.Stmt, ...
     elems = {pt.pointee for b in _bases(r.body) if (pt := type_of(decls.get(b, ""))) is not None and pt.pointee}
     if len(elems) != 1 or not elems <= {"f32", "f64"}:
         found = ", ".join(sorted(e for e in elems if e)) or "aucun tableau typé"
-        raise ComptimeError(f"count: la comparaison lit des tableaux f32 ou f64, d'un seul type ({found})", line)
+        raise ComptimeError(
+            f"count: la comparaison lit des tableaux f32, f64 (ou u64, i64, u32, i32), d'un seul type ({found})", line
+        )
     (elem,) = elems
     lanes, vtype = (8, "f32x8") if elem == "f32" else (4, "f64x4")
     unroll = _unroll(r.options, env, "count", line)

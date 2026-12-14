@@ -118,20 +118,23 @@ def test_the_example_four_rewrites_checked() -> None:
         "réduction de force", "sans branchement", "spécialisation", "sroa", "struct", "table", "tableaux",
         "vectorisation", "version", "échange",
     ]  # fmt: skip
-    assert kinds.count("déroulage") == 24  # scaled_sum, weighted, tens, stamps, spread, moments, axpy, two_passes,
-    # col_sum, checked_total, two_stats
+    assert kinds.count("déroulage") == 26  # scaled_sum, weighted, tens, stamps, spread, moments, axpy, two_passes,
+    # col_sum, checked_total, two_stats, copied
     assert found[0].rewrite.kind == "idiome" and found[0].gain > 0.9  # above: count, 14.8 -> 0.12 per element
     assert found[1].rewrite.kind == "idiome" and found[1].gain > 0.9  # total_bits: popcount, 34 -> 1.0
     assert found[2].rewrite.kind == "table" and found[2].gain > 0.8  # costs: 26.4 -> 2.0
     assert found[3].rewrite.kind == "sans branchement" and found[3].gain > 0.8  # clipped: 13.2 -> 1.49
+    assert found[4].rewrite.function == "copied" and found[4].gain > 0.8  # copy_u64: 1.0 -> 0.125 per u64
     # first_over: a search, @vectorize while, 1.50 -> 0.19 per element; axpy: 1.01 -> 0.13 per element
-    assert found[4].rewrite.kind == found[5].rewrite.kind == "vectorisation" and found[5].gain > 0.8
-    assert found[6].rewrite.kind == "constante" and found[6].gain > 0.8  # tens: div -> mul, 10 -> 1.67
-    assert found[7].rewrite.kind == "spécialisation" and found[7].gain > 0.7  # histo: bucket_10, 20 -> 3.75
-    assert found[8].rewrite.kind == "échange" and found[8].gain > 0.6  # col_sum: a column, 3.37 -> 1.00
+    assert found[5].rewrite.kind == found[6].rewrite.kind == "vectorisation" and found[6].gain > 0.8
+    assert found[7].rewrite.kind == "constante" and found[7].gain > 0.8  # tens: div -> mul, 10 -> 1.67
+    # checked_total: a sum of u64 in i64x4 lanes (#168), 1.0 -> 0.17 per element
+    assert found[8].rewrite.function == "checked_total" and found[8].rewrite.kind == "idiome"
+    assert found[9].rewrite.kind == "spécialisation" and found[9].gain > 0.7  # histo: bucket_10, 20 -> 3.75
+    assert found[10].rewrite.kind == "échange" and found[10].gain > 0.6  # col_sum: a column, 3.37 -> 1.00
     # doubled: h -> twice, 3.0 -> 1.5; scaled_sum: the invariant, 2.0 -> 1.0 (the same gain)
-    assert {found[9].rewrite.kind, found[10].rewrite.kind} == {"dévirtualisation", "invariant"}
-    assert found[9].gain > 0.4 and found[10].gain > 0.4
+    assert {found[11].rewrite.kind, found[12].rewrite.kind} == {"dévirtualisation", "invariant"}
+    assert found[11].gain > 0.4 and found[12].gain > 0.4
     applied = [a for a in found if a.rewrite.diagnostic is None]
     assert all(a.ok for a in applied), [(a.rewrite.title, a.checked) for a in applied]
     (arrays,) = [a for a in found if a.rewrite.kind == "tableaux"]
@@ -1377,6 +1380,56 @@ def test_a_hand_written_reduction_becomes_the_language_s(tmp_path: Path) -> None
     assert hits.ok and hits.gain > 0.8 and hits.rewrite.level == "sûre"  # 8 per turn
     assert "    m = max(m, max0)\n" in found["top"].rewrite.text and found["top"].rewrite.level == "sûre"
     assert found["total"].rewrite.level == "hypothèse"  # another order of the additions: the rounding
+
+
+INT_IDIOMS = """
+@data(n = 4096, a = uniform(0, 1000), lim = 500)
+fn over(a: ptr<u64>, n: u64, lim: u64) -> u64 {
+    var k: u64 = 0
+    var i: u64 = 0
+    while (i < n) {
+        if (a[i] > lim) {
+            k += 1
+        }
+        i += 1
+    }
+    return k
+}
+
+@data(n = 4096, a = uniform(0, 1000))
+fn total(a: ptr<u64>, n: u64) -> u64 {
+    var s: u64 = 0
+    var i: u64 = 0
+    while (i < n) {
+        s += a[i]
+        i += 1
+    }
+    return s
+}
+
+test "entiers" {
+    var a: [u64; 5]
+    a[0] = 1
+    a[1] = 700
+    a[2] = 3
+    a[3] = 900
+    a[4] = 18446744073709551615
+    assert(over(a, 5, 500) == 3)
+    assert(total(a, 5) == 1603)
+}
+"""
+
+
+@needs_cc
+def test_a_reduction_over_integers_becomes_the_language_s(tmp_path: Path) -> None:
+    path = tmp_path / "n.cl"
+    path.write_text(INT_IDIOMS)
+    found = {a.rewrite.function: a for a in advise.evaluate(path, GC, kinds={"idiome"})}
+    over, total = found["over"], found["total"]
+    assert "    var xs0: slice<u64> = slice(a, n)\n" in over.rewrite.text
+    assert "    count0 = count(x in xs0 if x > lim)\n" in over.rewrite.text
+    assert over.ok and over.gain > 0.9, (over.checked, over.gain)  # 13.2 (mispredicts) -> 0.25
+    assert total.rewrite.level == "sûre" and total.ok and total.gain > 0.5  # integers: no rounding
 
 
 VECTOR = """

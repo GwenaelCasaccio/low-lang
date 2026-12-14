@@ -1461,10 +1461,11 @@ def _idiom(st: s.Stmt, i: str, kinds: dict[str, str]) -> tuple[str, str, str, st
     variable it updates, the filter or the min/max). count: `if (a[i] > c) { k += 1 }`;
     sum: `s += a[i]`; max / min: `m = max(m, a[i])`."""
 
-    def element(e: object) -> str | None:
+    def element(e: object, ints: tuple[str, ...] = ()) -> str | None:
+        """An element a[i] of a float array (or of one of these integer types)."""
         if isinstance(e, s.Index) and e.index == s.Name(i) and e.field is None:
             kind = kinds.get(e.base, "")
-            if kind in ("ptr<f32>", "ptr<f64>"):
+            if kind in ("ptr<f32>", "ptr<f64>", *(f"ptr<{k}>" for k in ints)):
                 return e.base
         return None
 
@@ -1472,14 +1473,14 @@ def _idiom(st: s.Stmt, i: str, kinds: dict[str, str]) -> tuple[str, str, str, st
         case s.If(
             cond=s.Cond(lhs=lhs, op=op, rhs=rhs), then=(s.Assign(target=s.Name(k), op="+", value=s.Imm(1)),), orelse=()
         ):
-            a = element(lhs)
+            a = element(lhs, ("u64", "i64", "u32", "i32"))  # integers: vpcmpgtq / vpcmpgtd (comptime._int_count)
             if a is None or op not in ("<", "<=", ">", ">=") or s.Name(i) in _nodes(rhs) or isinstance(rhs, s.Index):
                 return None
             if not (isinstance(rhs, (s.Imm, s.FloatLit)) or (isinstance(rhs, s.Name) and rhs.ident != k)):
                 return None
             return "count", a, k, f"x {op} {rhs}"
-        case s.Assign(target=s.Name(v), op="+", value=value) if (a := element(value)) is not None:
-            return "sum", a, v, ""
+        case s.Assign(target=s.Name(v), op="+", value=value) if (a := element(value, ("u64", "i64"))) is not None:
+            return "sum", a, v, ""  # u64 / i64: in i64x4 lanes (vpaddq)
         case s.Assign(target=s.Name(v), op="", value=s.BinOp(op=("max" | "min") as op, lhs=s.Name(w), rhs=value)) if (
             w == v and (a := element(value)) is not None
         ):
@@ -1530,7 +1531,7 @@ def idioms(module: s.Module, lines: list[str]) -> Iterator[Rewrite]:
                 xs, r = _fresh(f, "xs", taken), _fresh(f, form, taken)
                 pad = _indent(lines[loop.line - 1])
                 kind = "u64" if form == "count" else elem
-                zero = "0" if form == "count" else "0.0"
+                zero = "0" if form == "count" or elem not in ("f32", "f64") else "0.0"
                 call = {
                     "count": f"count(x in {xs} if {extra})",
                     "sum": f"sum(x in {xs}) x",
@@ -1549,10 +1550,11 @@ def idioms(module: s.Module, lines: list[str]) -> Iterator[Rewrite]:
                 grown = len(new) - (end - loop.line + 1)
                 inserted = [loop.line + 1] * grown if grown > 0 else []
                 removed = [end + 1] * -grown if grown < 0 else []
-                lanes = 8 if elem == "f32" else 4
+                lanes = 8 if elem in ("f32", "u32", "i32") else 4
                 title = f"la boucle ligne {loop.line} est un {form} : {call}, {lanes} éléments par tour"
                 yield Rewrite(
-                    "idiome", title, f.name, text, inserted, removed=removed, rounding=form == "sum",
+                    "idiome", title, f.name, text, inserted, removed=removed,
+                    rounding=form == "sum" and elem in ("f32", "f64"),
                     moved={loop.line: loop.line + 2},
                 )  # fmt: skip
 

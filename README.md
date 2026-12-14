@@ -1696,6 +1696,18 @@ la fois (`vcmpss`, bit de la voie 0). Types : `i32x8` / `i64x4` (voies entières
 seulement), `hsum` d'un `i32x8` vers un `u64` (`vextracti128`, `vpaddd`, `vpshufd`, `vmovd`),
 `popcount(m)` d'un masque. Avec des `f32`, la somme finale tient sur 32 bits (n < 2³²).
 
+**Tableaux d'entiers** (`u64`, `i64` : 4 par vecteur ; `u32`, `i32` : 8). La comparaison se
+fait dans les voies entières : `vpcmpgtq` / `vpcmpeqq` (`d` sur 32 bits), qui sont signées ;
+pour des éléments non signés, les deux côtés voient d'abord leur bit de signe inversé (`vpxor`,
+l'ordre est gardé). `<` échange les opérandes ; `>=`, `<=` et `!=` prennent le masque de la
+comparaison contraire, inversé. L'autre côté est un élément du même type ou un scalaire,
+recopié dans chaque voie avant la boucle (`splat` : `vmovq` + `vpbroadcastq`). Les masques se
+soustraient à U vecteurs de compteurs, sommés une fois à la fin (`hsum`). Simulé, Golden Cove,
+`count(x in xs if x > lim)` sur des `u64` : 0,25 cycle par élément (13,2 avec la boucle et son
+`if`, qui se trompe une fois sur deux sur des données aléatoires) ; Gracemont 0,63. Sur aarch64
+(NEON, 128 bits), un élément à la fois, `if (a[i] > lim) { k += 1 }`. L'idiome d'`advise`
+reconnaît aussi ces boucles, et les sommes d'entiers 64 bits (`sûre` : pas d'arrondi).
+
 ### Élément par élément : `for`
 
 ```
