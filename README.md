@@ -48,6 +48,7 @@ mise run sync     # dépendances (uv sync)
 ```sh
 uv run cpu-lang check examples/dot.cl          # vérifications (registres, ABI, lectures avant écriture)
 uv run cpu-lang asm   examples/dot.cl          # assembleur x86-64 (syntaxe Intel, GNU as)
+uv run cpu-lang expand examples/expr.cl -f dot # le dépliage, couche par couche, jusqu'à l'assembleur
 uv run cpu-lang build examples/dot.cl -o dot.o # fichier objet (GNU as), à lier avec du C
 uv run cpu-lang build examples/hello.cl -o hello && ./hello  # avec un main : exécutable (cc, libc)
 uv run cpu-lang layout examples/structs.cl     # disposition mémoire : structs, globales, piles
@@ -646,6 +647,38 @@ Mesuré (i7-1260P, `@data(n = 65536)`), l'appel coûte +0,7 % sur Golden Cove et
 Gracemont. La différence est réelle et se répète d'une mesure à l'autre. Le code généré
 réutilise un seul registre `x` et alterne chargement et FMA ; la version à la main fait ses
 quatre chargements d'abord. Le simulateur ne voit pas d'écart sur Gracemont.
+
+### Le dépliage, couche par couche : `cpu-lang expand`
+
+`cpu-lang expand fichier.cl -f f` montre ce que devient une fonction, d'une couche à la
+suivante (sans `-f` : chaque fonction du fichier, schedules compris) :
+
+| couche | ce qui a été fait |
+|---|---|
+| source | la fonction telle qu'écrite |
+| déplié | `comptime`, schedules, réductions, `for`, itérateurs, tranches, `match` sur une énumération |
+| réécrit | appels et divisions sortis des conditions, structs par valeur, pointeurs de fonction, `@inline`, `return tail` |
+| bas niveau | les instructions cpu-lang, avec les noms des variables, sous l'instruction source d'où elles viennent |
+| assembleur | les mêmes instructions, ligne pour ligne, registres alloués |
+
+Une couche égale à la précédente est signalée, pas réimprimée. Les couches du milieu sont du
+cpu-lang, imprimé tel que la passe suivante le voit, noms générés compris. Pour un appel dans
+une condition et un `@inline`, par exemple :
+
+```
+── source                                 ── réécrit
+if (big(a[i]) > 10) {                     var __c14_0: u64 = big(a[i])
+    s += sq(a[i])                         if (__c14_0 > 10) {
+}                                             var __c15_0: u64
+                                              var sq.1.x: u64 = a[i]
+                                              __c15_0 = sq.1.x * sq.1.x
+                                              s += __c15_0
+                                          }
+```
+
+Un `return tail gcd(b, a % b)` devient une boucle `do { ... } while (1 == 1)`. Une somme
+`sum(i in 0..n, unroll = 2)` devient ses deux boucles, `sum, principale` et `sum, reste`. Un
+`for x in a` sur une tranche devient sa boucle sur `a_ptr` et `a_len`.
 
 ### Répétition à la compilation : `comptime`
 
@@ -4344,6 +4377,7 @@ src/cpu_lang/
 - [x] Couche haut niveau 2 : `comptime for` (déroulage généré)
 - [x] Couche haut niveau 3 : `schedule` (paramètres de planification) et `explore`
 - [x] Critère d'admission du haut niveau, test d'équivalence `@same_as(ref)` (sim et bench) (#53)
+- [x] `cpu-lang expand` : le dépliage couche par couche, jusqu'à l'assembleur (#54)
 - [x] Variantes par jeu d'instructions ou par cœur (`fn f() for x86_64`, `schedule g = f() for gracemont`)
 - [ ] Choix de la variante à l'exécution (type de cœur), pour un programme épinglé
 - [x] `@inline` (fonctions typées et en registres), contrat `calls_per_iter`
