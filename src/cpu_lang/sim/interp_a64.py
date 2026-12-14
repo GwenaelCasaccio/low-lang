@@ -195,6 +195,12 @@ class A64Machine(_Machine):
             first = low[1][0] if low is not None else None
             self.write(ops[0], first if isinstance(first, int) else None)
             return
+        if m == "fmov" and isinstance(ops[0], RegOp) and isinstance(ops[1], RegOp) and ops[1].info.cls.value == "gpr":
+            raw = self.value(ops[1])  # fmov d16, x9: its bits in the low lane, the rest cleared (popcount)
+            self._float(instr)
+            width = ops[1].info.bits
+            self.vregs[ops[0].info.canonical] = (8, (None if raw is None else raw & ((1 << width) - 1), 0))
+            return
         if ops and isinstance(ops[0], RegOp) and ops[0].info.cls.value == "vec":
             self.vregs.pop(ops[0].info.canonical, None)  # a scalar write: the lanes are no longer followed
         if m.startswith("f") or m in {"scvtf", "ucvtf"}:
@@ -386,6 +392,14 @@ class A64Machine(_Machine):
             return size, (self.fregs.get(src.info.canonical),) * (16 // size)  # dup v.4s, v17.s[0]
         if m == "movi":
             return 8, (0, 0)
+        if m in {"cnt", "addv"} and isinstance(src, RegOp):  # popcount: bits per byte, then the 8 bytes added
+            got = _repack(self.vregs.get(src.info.canonical), 1)
+            bytes8 = [v for v in (got[1][:8] if got is not None else ()) if isinstance(v, int)]
+            if len(bytes8) != 8:
+                return None
+            if m == "cnt":
+                return 1, tuple(v.bit_count() for v in bytes8) + (0,) * 8
+            return 8, (sum(bytes8), 0)  # addv b16: one byte, the rest of the register cleared
         if m == "mov" and isinstance(src, RegOp):
             return self.vregs.get(src.info.canonical)
         if m in {"cmeq", "fcmeq", "fcmgt", "fcmge"} and size and isinstance(src, RegOp):

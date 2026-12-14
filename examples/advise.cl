@@ -398,6 +398,22 @@ fn count_adds(s: ptr<Slot>, n: u64) -> u64 {
     return c
 }
 
+// les bits de chaque a[i] comptés un par un : un tour par bit, un saut que le nombre de bits fait rater
+@data(n = 16384, a = uniform(0, 1000000))
+fn total_bits(a: ptr<u64>, n: u64) -> u64 {
+    var c: u64 = 0
+    var i: u64 = 0
+    while (i < n) {
+        var x: u64 = a[i]
+        while (x != 0) {
+            c += x & 1
+            x >>= 1
+        }
+        i += 1
+    }
+    return c
+}
+
 test "les trois sommes" {
     var a: [u64; 4]
     a[0] = 1
@@ -460,4 +476,5 @@ test "les trois sommes" {
     slots[2].used = 1
     slots[2].op = Op.Sub
     assert(count_adds(slots, 3) == 1)
+    assert(total_bits(a, 4) == 1 + 4 + 2 + 1)  // 1, 600 = 0b1001011000, 3, 4
 }

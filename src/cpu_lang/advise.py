@@ -1556,6 +1556,64 @@ def idioms(module: s.Module, lines: list[str]) -> Iterator[Rewrite]:
                 )  # fmt: skip
 
 
+def _bit_count(loop: s.While, kinds: dict[str, str]) -> tuple[str, str] | None:
+    """`while (x != 0)` that counts the bits of x into c, x unsigned: (x, c). Two statements, in
+    either order: `c += x & 1` and `x >>= 1` (bit by bit), or `x &= x - 1` and `c += 1`
+    (Kernighan: one turn per bit set)."""
+    cond = loop.cond
+    if not (isinstance(cond, s.Cond) and cond.op == "!=" and cond.rhs == s.Imm(0) and isinstance(cond.lhs, s.Name)):
+        return None
+    x = cond.lhs.ident
+    if kinds.get(x) not in ("u32", "u64") or len(loop.body) != 2:
+        return None
+    one, xx = s.Imm(1), s.Name(x)
+    count: str | None = None
+    steps = 0
+    for st in loop.body:
+        match st:
+            case s.Assign(target=s.Name(c), op="+", value=s.BinOp("&", a, b)) if c != x and {a, b} == {xx, one}:
+                count, steps = c, steps | 1
+            case s.Assign(target=s.Name(v), op=">>", value=s.Imm(1)) if v == x:
+                steps |= 2
+            case s.Assign(target=s.Name(v), op="&", value=s.BinOp("-", s.Name(w), s.Imm(1))) if v == w == x:
+                steps |= 4
+            case s.Assign(target=s.Name(c), op="+", value=s.Imm(1)) if c != x:
+                count, steps = c, steps | 8
+            case _:
+                return None
+    if count is None or steps not in (1 | 2, 4 | 8):
+        return None
+    if not (kinds.get(count) in ("u64", "i64") or kinds.get(count) == kinds[x]):
+        return None  # popcount(x) gives x's width: a narrower counter would need a conversion
+    return x, count
+
+
+def bit_counts(module: s.Module, lines: list[str]) -> Iterator[Rewrite]:
+    """A loop that counts the bits of an integer by hand becomes `c += popcount(x)`: one popcnt
+    (x86), or cnt + addv (aarch64), instead of a turn per bit and a branch that mispredicts when
+    the number of bits varies. x is 0 after the loop: `x = 0` follows when it is read again."""
+    for f in _own_functions(module):
+        kinds = _kinds(f)
+        for block in _blocks(f.body):
+            for k, loop in enumerate(block):
+                if not isinstance(loop, s.While) or (found := _bit_count(loop, kinds)) is None:
+                    continue
+                x, c = found
+                end = _braced(lines, loop.line)
+                if end is None or _code(lines[loop.line - 1]) != f"while ({loop.cond}) {{":
+                    continue
+                declared_here = any(isinstance(st, s.VarDecl) and st.name == x for st in block[:k])
+                read_after = any(s.Name(x) in _nodes(st) for st in block[k + 1 :])
+                pad = _indent(lines[loop.line - 1])
+                new = [f"{pad}{c} += popcount({x})"]
+                if read_after or not declared_here:
+                    new.append(f"{pad}{x} = 0")  # what the loop left in it
+                text = _edit(lines, {loop.line: new} | {j: [] for j in range(loop.line + 1, end + 1)}, {})
+                gone = end - loop.line + 1 - len(new)
+                title = f"la boucle ligne {loop.line} compte les bits de {x} : {c} += popcount({x})"
+                yield Rewrite("idiome", title, f.name, text, removed=[end + 1] * gone)
+
+
 RARE = 0.05  # an if true at most once in 20 turns: its block is the cold path
 
 
@@ -3144,6 +3202,7 @@ def evaluate(path: Path, ua: Uarch, *, kinds: set[str] | None = None) -> list[Ad
         *devirtualizations(module, lines),
         *devirtualized_params(module, lines),
         *idioms(module, lines),
+        *bit_counts(module, lines),
         *vectorizations(module, lines),
         *searches(module, lines),
         *fusions(module, lines),

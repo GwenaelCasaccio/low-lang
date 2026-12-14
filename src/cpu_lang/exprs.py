@@ -2121,10 +2121,18 @@ class Lowerer:
 
     def check_popcount(self, arg: s.Expr) -> None:
         if not isinstance(arg, s.Name):
-            raise self.fail("popcount: l'argument doit être une variable masque (f32x8, f64x4, f32, f64)")
+            raise self.fail(
+                "popcount: l'argument doit être une variable (un entier de 32 ou 64 bits, ou un masque f32x8, f64x4)"
+            )
         at = self.fn.var_type(arg.ident, self.line)
         if at is None:
             raise _LoweringError
+        if at.cls is RegClass.GPR and at.pointee is None and at.width in (32, 64):  # popcnt: the bits set
+            if self.type.cls is not RegClass.GPR:
+                raise self.fail(f"popcount({arg.ident}) est un entier, l'expression est {self.type.name}")
+            return
+        if at.cls is RegClass.GPR:
+            raise self.fail(f"popcount: '{arg.ident}' est {at.name} : un entier de 32 ou 64 bits (u32, u64, i32, i64)")
         if at.elem not in ("f32", "f64"):
             raise self.fail(f"popcount: '{arg.ident}' est {at.name}, un masque flottant est attendu")
         if self.type.cls is not RegClass.GPR:
@@ -2159,12 +2167,20 @@ class Lowerer:
         self.release(tmp)
 
     def popcount(self, e: s.Call, t: RegOp) -> None:
-        """Lanes set in a mask: vmovmskps (one bit per lane) then popcnt; a scalar: the bit of lane 0."""
+        """Bits set in an integer: popcnt (32 or 64 bits). Lanes set in a mask: vmovmskps (one bit
+        per lane) then popcnt; a scalar: the bit of lane 0."""
         if not isinstance(e.arg, s.Name):
             raise self.fail(f"popcount: '{e.arg}' est en mémoire (spill) : popcount lit un registre")
-        src = self.reg(e.arg)
         at = self.fn.var_type(e.arg.ident, self.line)
         assert at is not None
+        if at.cls is RegClass.GPR:
+            src = self.operand(e.arg)  # a register, or the variable's slot (popcnt reads memory too)
+            if isinstance(src, RegOp):
+                src = RegOp(sized(src.info.canonical, RegClass.GPR, at.width))
+            # popcnt r32 for 32 bits: writing 32 bits clears the upper half
+            self.raw("popcnt", RegOp(sized(t.info.canonical, RegClass.GPR, at.width)), src)
+            return
+        src = self.reg(e.arg)
         low = RegOp(sized(t.info.canonical, RegClass.GPR, 32))  # writing 32 bits clears the upper half
         self.emit("vmovmskpd" if at.elem == "f64" else "vmovmskps", low, src)
         if at.scalar:  # the other lanes are not part of the value

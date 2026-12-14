@@ -448,6 +448,8 @@ class _Fn:
                 return _Val(reg, dest is None)
             case s.Convert(kind, arg):
                 return self.convert(kind, arg, dest)
+            case s.Call("popcount", arg):
+                return self.popcount(arg, dest)
             case s.FnCall():
                 ret = self.call(e)
                 reg = dest or self.temp()
@@ -456,6 +458,26 @@ class _Fn:
                     self.normalize(reg, ret)
                 return _Val(reg, dest is None)
         raise _not_yet(self.line, f"l'expression '{e}'")
+
+    def popcount(self, arg: _Expr, dest: str | None) -> _Val:
+        """Bits set in an integer. The N2 has no scalar popcount (CSSC's cnt comes with Armv8.9):
+        fmov d16, x9 (into a vector register), cnt v16.8b (bits set in each byte), addv b16, v16.8b
+        (the eight bytes added; the rest of the register cleared), fmov w9, s16."""
+        at = self.type_of(arg) or U64
+        if _is_float(at) or _is_vec(at) or at.width not in (32, 64):
+            raise UnsupportedError(self.line, f"popcount({arg}) : un entier de 32 ou 64 bits")
+        a = self.value(arg, at)
+        self.release(a)
+        v = self.temp(TYPES["f64"])
+        self.emit(
+            "fmov", RegOp(("d" if at.width == 64 else "s") + v[1:]), RegOp(a.reg if at.width == 64 else _w(a.reg))
+        )
+        self.emit("cnt", RegOp(f"{v}.8b"), RegOp(f"{v}.8b"))
+        self.emit("addv", RegOp(f"b{v[1:]}"), RegOp(f"{v}.8b"))
+        out = dest or self.temp()
+        self.emit("fmov", RegOp(_w(out)), RegOp(f"s{v[1:]}"))
+        self.release(_Val(v, True))
+        return _Val(out, dest is None)
 
     def float_value(self, e: _Expr, t: Type, dest: str | None) -> _Val:
         match e:
