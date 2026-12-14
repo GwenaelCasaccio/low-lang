@@ -885,6 +885,67 @@ variable, passée ou rendue, c'est une erreur ; une closure passée ailleurs qu'
 `comptime f: fn(...)` aussi. Le nombre d'arguments et la signature d'une fonction nommée sont
 vérifiés contre `fn(...)`.
 
+### Option, Result et `?`
+
+`import std.option` déclare deux unions génériques, écrites en cpu-lang :
+
+```
+union Option(comptime T: type) { None, Some: T }        // None : une étiquette, rien d'autre
+union Result(comptime T: type, comptime E: type) { Ok: T, Err: E }
+```
+
+Une union générique n'est jamais disposée : chaque type écrit (`Option<u64>`, `Result<u64,
+Fail>`) crée son instance, une union comme une autre, que `cpu-lang layout` montre
+(`union Option<u64> · 16 o`). Les étiquettes (`Option.None`, `Result.Err`) sont celles du
+générique : `match (r.tag)` reste exhaustif, et un bras qui lit une autre variante que la
+sienne reste une erreur.
+
+**En registres.** Une variable, un paramètre ou un résultat de ce type n'est pas une struct
+dans le cadre : c'est l'étiquette `r.tag` et un porteur par classe de registre (entiers,
+flottants). `fn digit(c: u64) -> Result<u64, Fail>` rend `(étiquette, valeur)` dans rax:rdx,
+comme `-> (u8, u64)`, et se compile exactement comme cette version écrite à la main.
+`Result.Ok(c)`, `Result.Err(Fail.Range)` et `Option.None` construisent une valeur ; une
+variante se lit `r.Ok`, convertie quand deux variantes partagent un porteur (`r.Err` :
+`u8(r.i)`). Un élément en mémoire (`p[i]`, `q[i].val`) se lit et s'écrit en entier.
+
+**`?`** : `var x: u64 = digit(a)?` est un branchement écrit :
+
+```
+    call digit
+    cmp rax, 1                      # 13: cmp try1.tag, 1  (Result.Err)
+    jne .Ltwo_endif0
+    ...                             # 13: return (try1.tag, try1.i) : l'erreur, telle quelle
+    ret
+.Ltwo_endif0:
+    mov r9, rdx                     # 13: x = try1.i
+```
+
+Il porte `@branch(taken = 0.01)` : l'échec est rare, le simulateur prédit le succès. On le
+change en écrivant `@branch(taken = 0.25)` sur la ligne d'avant. La fonction rend sa propre
+union : un `Option` rend None, un `Result` repasse une erreur du même type. Dans une
+expression (`f(a)? + 1`), dans une fonction qui ne rend pas le même genre d'union, ou avec une
+erreur d'un autre type, c'est refusé ; `check(x)?` seul ignore la valeur.
+
+**Niches.** Une union de deux variantes, l'une vide et l'autre une valeur qui laisse un motif
+libre, n'a pas d'étiquette : la variante vide est ce motif, comme en Rust.
+
+| type | niche | taille |
+|---|---|---|
+| `Option<ptr<Node>>` | None = 0 | 8 o (un pointeur) |
+| `Option<Fail>` (2 variantes, u8) | None = 2 | 1 o |
+| `Option<bool>` | None = 2 | 1 o |
+| `Option<u64>` | aucune : toutes les valeurs servent | 16 o (étiquette, trou, valeur) |
+
+`struct Node { val: u64, next: Option<ptr<Node>> }` fait 16 octets ; `layout` le dit
+(`niche : None = 0, pas d'étiquette`). Une liste se parcourt par `while (cur.tag ==
+Option.Some)`, qui devient `cmp rdi, 0` : l'assembleur de la boucle écrite à la main avec un
+pointeur nul. L'étiquette d'une niche se compare (`==`, `!=`, `match`) ; la lire comme un
+nombre est une erreur. `Option.Some(x)` avec `x` égal à la niche est None : c'est ce que
+coûte la place gagnée.
+
+Une union qui mêle un pointeur et un entier, ou tient un vecteur, reste une struct en mémoire,
+passée par adresse.
+
 ### `cpu-lang advise` : des réécritures proposées, jamais imposées
 
 Les passes d'un compilateur optimisant, en propositions : chaque réécriture est un diff du
@@ -4759,6 +4820,8 @@ src/cpu_lang/
   direct ; `indirect_calls_per_iter == 0` (#58)
 - [x] Closures en `comptime f: fn(T) -> T` : `|x| [k] x * k` copiée sur place, captures écrites et
   par valeur, registres seulement, jamais échappée (#59)
+- [x] Option / Result (`std.option`, unions génériques) en registres, `?` en branchement visible
+  (`@branch(taken = 0.01)`), niches montrées par `layout` (#62)
 - [x] Variantes par jeu d'instructions ou par cœur (`fn f() for x86_64`, `schedule g = f() for gracemont`)
 - [ ] Choix de la variante à l'exécution (type de cœur), pour un programme épinglé
 - [x] `@inline` (fonctions typées et en registres), contrat `calls_per_iter`
