@@ -887,6 +887,36 @@ class Enum:
         return self.shown or self.name
 
 
+@dataclass(frozen=True)
+class Method:
+    """`fn area(p: ptr<Self>, i: u64) -> f64` in an interface: a signature, Self the implementing type."""
+
+    name: str
+    params: tuple[Param, ...]
+    ret: str | None
+    line: int
+
+
+@dataclass(frozen=True)
+class Interface:
+    """`interface Shape { fn area(p: ptr<Self>, i: u64) -> f64 }`: what `comptime T: Shape` may call,
+    `T.area(p, i)`, resolved at compile time (generics.py)."""
+
+    name: str
+    methods: tuple[Method, ...]
+    line: int
+
+
+@dataclass(frozen=True)
+class Impl:
+    """`impl Shape for Circle { fn area(...) { ... } }`: the methods of Circle, as Circle__area."""
+
+    interface: str
+    type: str
+    functions: tuple[Function, ...]
+    line: int
+
+
 @dataclass
 class Module:
     functions: list[Function] = field(default_factory=list)
@@ -900,6 +930,8 @@ class Module:
     imports: list[tuple[str, int, str | None]] = field(default_factory=list)  # (module, line, alias)
     tests: list[Test] = field(default_factory=list)  # `test "nom" { ... }`: run by `cpu-lang test`
     distincts: list[Distinct] = field(default_factory=list)  # `type Meters = distinct f64` (distinct.py)
+    interfaces: list[Interface] = field(default_factory=list)  # `interface Shape { ... }` (generics.py)
+    impls: list[Impl] = field(default_factory=list)  # `impl Shape for Circle { ... }` (generics.py)
 
 
 def misplaced_atomic(stmt: object) -> str | None:

@@ -1,7 +1,13 @@
 // cpu-lang grammar (LALR). Newlines terminate statements.
 
 start: _NL? (target_decl | import_decl | function | schedule | global_decl | struct_decl | union_decl | enum_decl
-            | extern_decl | test_decl | distinct_decl)*
+            | extern_decl | test_decl | distinct_decl | interface_decl | impl_decl)*
+
+// interface Shape { fn area(p: ptr<Self>, i: u64) -> f64 }: methods a type implements (generics.py)
+interface_decl: "interface" NAME "{" _NL iface_fn+ "}" _NL
+iface_fn: "fn" NAME "(" [param ("," param)*] ")" ret_type? _NL
+// impl Shape for Circle { fn area(p: ptr<Circle>, i: u64) -> f64 { ... } }: functions Circle__area
+impl_decl: "impl" NAME "for" NAME "{" _NL function+ "}" _NL
 
 // type Meters = distinct f64 : the same bits, another type, never mixed implicitly (distinct.py)
 distinct_decl: "type" NAME "=" "distinct" NAME _NL
@@ -87,7 +93,7 @@ data_item: NAME "=" INT                                -> data_value
 ?dist_arg: INT -> pos_int
          | "-" INT -> neg_int
 param: NAME ":" kind ["in" NAME] ["align" INT] [NOALIAS] [COPY] [CHECK] [param_layout]  // a: rdi | n: i64 in rsi | a: ptr<f32> align 32
-     | "comptime" NAME ":" NAME -> type_param  // comptime T: type: a generic, one instance per type (generics.py)
+     | "comptime" NAME ":" NAME -> type_param  // comptime T: type (or an interface, T: Shape): generics.py
 // p: ptr<Sample> layout(L): its structs side by side (aos) or one array per field (soa), planning.py
 param_layout: "layout" "(" NAME ")"
 NOALIAS: "noalias"  // dst: ptr<f32> noalias: no other parameter reaches its memory (checked against @data)
