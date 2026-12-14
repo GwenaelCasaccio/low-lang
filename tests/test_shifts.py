@@ -96,9 +96,10 @@ def test_the_interpreter_follows_shlx() -> None:
     assert run.iterations == 32
 
 
-def test_a_function_named_like_an_instruction() -> None:
-    _, diags = compile_source("fn shl(x: u64) -> u64 {\n    return x\n}\n")
-    assert any("un opérateur de l'assembleur" in d.message for d in diags if d.level is Level.ERROR)
+@pytest.mark.parametrize("name", ["shl", "ss", "fs"])  # an operator; a segment register (`.size ss` breaks)
+def test_a_function_named_like_an_instruction(name: str) -> None:
+    _, diags = compile_source(f"fn {name}(x: u64) -> u64 {{\n    return x\n}}\n")
+    assert any("ne s'assemble pas" in d.message for d in diags if d.level is Level.ERROR)
     _, diags = compile_source("fn rax(x: u64) -> u64 {\n    return x\n}\n")
     assert any("appel indirect par rax" in d.message for d in diags if d.level is Level.ERROR)
     assert compile_ok("fn mul(x: u64) -> u64 {\n    return x\n}\n").function("mul") is not None
