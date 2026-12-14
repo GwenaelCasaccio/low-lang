@@ -632,7 +632,10 @@ fn dot(a: ptr, b: ptr, n: u64) { ... }     // comptime for : U accumulateurs
   déterministe, un écart est une différence de code. Une boucle qui n'existe que d'un côté échoue.
 - **`cpu-lang bench --method tsc`** chronomètre la référence sur le même CPU que la fonction, avec
   les mêmes `@data`, et compare les appels entiers (prologue et autres boucles compris), à 5 %
-  près, le bruit de la mesure.
+  près, le bruit de la mesure. Les deux sont mesurées tour à tour, trois fois, et chacune garde
+  sa meilleure mesure : une dérive de la machine (horloge, l'autre hyperthread) tombe sur les
+  deux, pas sur celle mesurée en second (deux fonctions au code identique : jusqu'à 20 %
+  d'écart d'une mesure isolée à l'autre sur Golden Cove).
 - Un écart fait sortir `sim` et `bench` avec le code 1, comme un `@expect` qui échoue. Un
   `schedule` n'hérite pas de la référence : d'autres constantes, d'autres coûts.
 
