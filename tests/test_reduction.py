@@ -80,12 +80,12 @@ def test_errors(src: str, message: str) -> None:
 
 
 def test_declarative_dot_matches_hand_written(examples: Path) -> None:
-    program = compile_ok((examples / "expr.cl").read_text())
+    program = compile_ok((examples / "expr.cl").read_text(), base=examples)
     f = program.function("dot_sum")
     assert f is not None
     r = analyze_loop(f, f.loops()[0], GOLDEN_COVE, 100, program=program)
     assert r.cycles_per_iter == pytest.approx(4.0, abs=0.05)
-    module = parser.parse((examples / "expr.cl").read_text(), expand=False)
+    module = parser.parse((examples / "expr.cl").read_text(), expand=False, base=examples)
     points = {p.values["U"]: p for p in explore(module, "dot_sum", {"U": [1, 8]}, GOLDEN_COVE, per="8*U")}
     assert points[1].cycles_per_element == pytest.approx(0.5, abs=0.01)
     assert points[8].report is not None and points[8].report.bottleneck.kind == "ports"

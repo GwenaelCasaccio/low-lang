@@ -4,10 +4,10 @@ from pathlib import Path
 
 import pytest
 
-from cpu_lang import codegen
+from cpu_lang import codegen, equivalence
 from cpu_lang.ir import IrInstr, IrNode, Level
 from cpu_lang.sim import analyze_loop
-from cpu_lang.uarch import GOLDEN_COVE
+from cpu_lang.uarch import GOLDEN_COVE, GRACEMONT, Uarch
 
 from .conftest import compile_ok, compile_source
 
@@ -104,22 +104,21 @@ def test_errors(source: str, message: str) -> None:
     assert any(message in e for e in _errors(source)), _errors(source)
 
 
-def test_same_cycles_as_hand_written(examples: Path) -> None:
-    high = compile_ok((examples / "expr.cl").read_text())
-    low = compile_ok((examples / "dot.cl").read_text())
-    by_hand = low.function("dot_4acc")
-    generated = high.function("dot")
-    assert by_hand is not None and generated is not None
-    a = analyze_loop(by_hand, by_hand.loops()[0], GOLDEN_COVE, 100)
+@pytest.mark.parametrize("core", [GOLDEN_COVE, GRACEMONT], ids=lambda u: u.key)
+def test_same_cycles_as_hand_written(examples: Path, core: Uarch) -> None:
+    program = compile_ok((examples / "expr.cl").read_text(), base=examples)
+    ((generated, by_hand),) = equivalence.pairs(program)  # @same_as(dot_4acc), from examples/dot.cl
+    assert (generated.name, by_hand.name) == ("dot", "dot_4acc")
+    (row,) = equivalence.simulated(program, generated, by_hand, core, iterations=100)
+    assert row.ok, row
     b = analyze_loop(generated, generated.loops()[0], GOLDEN_COVE, 100)
-    assert b.cycles_per_iter == pytest.approx(a.cycles_per_iter, abs=0.05)
     assert b.allocation["x"] == "ymm0"  # declared first
     assert b.allocation["acc0"] == "ymm1"
 
 
 def test_register_latency_not_flags_latency(examples: Path) -> None:
     """xor h, k (1 c to the register, 2 to the flags) + imul (3) + add (1): a 5-cycle chain."""
-    program = compile_ok((examples / "expr.cl").read_text())
+    program = compile_ok((examples / "expr.cl").read_text(), base=examples)
     f = program.function("hash")
     assert f is not None
     r = analyze_loop(f, f.loops()[0], GOLDEN_COVE, 100)

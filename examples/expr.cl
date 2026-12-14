@@ -6,6 +6,8 @@
 
 target x86_64 uarch golden_cove
 
+import dot   // dot_4acc, écrit à la main : la référence de dot
+
 // Même boucle que examples/sum.cl, écrite avec des expressions.
 fn sum(p: ptr, n: u64) {
     var i: u64 = 0
@@ -23,6 +25,8 @@ fn sum(p: ptr, n: u64) {
 
 // Même calcul que dot_4acc (examples/dot.cl) : U accumulateurs, FMA.
 // `comptime for` recopie le corps U fois ; acc#k devient acc0, acc1...
+// @same_as(dot_4acc) : sim et bench le vérifient, mêmes cycles que la version à la main.
+@same_as(dot_4acc)
 fn dot(a: ptr, b: ptr, n: u64) {
     comptime U = 4
     var i: u64 = 0
