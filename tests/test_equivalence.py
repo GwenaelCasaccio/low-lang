@@ -49,9 +49,11 @@ def test_the_reference_is_kept_in_the_ir() -> None:
         ("@same_as(f)\nfn f(a: ptr<u64>, n: u64) -> u64 {\n    return 0\n}", "pas à elle-même"),
         (
             "@same_as(ref)\nfn f(a: ptr<u64>) -> u64 {\n    return 0\n}",
-            "f(ptr<u64>) -> u64 et ref(ptr<u64>, u64) -> u64 n'ont pas la même signature",
+            "f(ptr<u64>) -> u64 et ref(ptr<u64>, u64) -> u64 ne prennent pas les mêmes @data (1 paramètre(s) contre 2)",
         ),
-        ("@same_as(ref)\nfn f(a: ptr<u64>, n: u64) {\n    return\n}", "n'ont pas la même signature"),
+        ("@same_as(ref)\nfn f(a: ptr<u32>, n: u64) -> u64 {\n    return 0\n}", "a: ptr<u32> contre a: ptr<u64>"),
+        ("@same_as(ref)\nfn f(a: ptr<u64>, n: u64) {\n    return\n}", "résultat aucun contre u64"),
+        ("@same_as(ref)\nfn f(a: rdi, n: rdx) {\n    ret\n}", "n arrive dans rdx, n dans rsi"),
         ("@same_as(ref)\n@same_as(ref)\nfn f(a: ptr<u64>, n: u64) -> u64 {\n    return 0\n}", "une seule référence"),
     ],
 )
@@ -61,6 +63,12 @@ def test_errors(source: str, message: str) -> None:
     except ParseError as e:
         errors = [str(e)]
     assert any(message in e for e in errors), errors
+
+
+def test_a_reference_written_in_registers_takes_them_from_the_abi() -> None:
+    program = compile_ok(REF + "\n@same_as(ref)\nfn f(a: rdi, n: rsi) {\n    xor eax, eax\n    ret\n}")
+    f = program.function("f")
+    assert f is not None and f.same_as == "ref"  # no result declared: it leaves it in rax
 
 
 def test_a_schedule_does_not_inherit_the_reference() -> None:
