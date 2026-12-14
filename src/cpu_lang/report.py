@@ -76,7 +76,7 @@ def _summary(r: LoopReport) -> Table:
     if r.allocation:
         t.add_row("allocation", Text(", ".join(f"{v} → {reg}" for v, reg in r.allocation.items())))
     if r.checks:
-        t.add_row("bornes", Text("\n".join(r.checks)))
+        t.add_row("vérifications", Text("\n".join(r.checks)))  # bornes (slices.py), débordement (ranged.py)
     if r.copies:
         t.add_row("copies", Text("\n".join(r.copies)))
     measured = sum(1 for li in r.body if li.measured)

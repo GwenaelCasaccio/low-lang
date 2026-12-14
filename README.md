@@ -2179,7 +2179,22 @@ De même `k += 1` sans test (`la valeur va de 1..64`), ou `k = k - 1` (`la valeu
   (`ptr<index<..>>`), sans valeur initiale, ou une valeur de `@data` hors de la plage.
 - Un appelant écrit en C n'est pas vérifié : la plage est un fait de ce langage.
 
-Après la preuve, `index<lo..hi>` est un `u64` pour tout le reste du compilateur.
+Après la preuve, `index<lo..hi>` est un `u64` pour tout le reste du compilateur, mais ce qu'il
+savait sert encore : **les vérifications que la plage rend inutiles sont retirées**, et le
+rapport le dit (ligne `vérifications` de la boucle).
+
+- **Débordement** : sous `@overflow(check)`, `x = e` ou `var x = e` qui lit un `index<..>` et
+  dont chaque `+ - *` reste dans son type passe sans test (`overflow(wrap)` autour, visible
+  dans `cpu-lang expand`). `var j: u64 = k * 4 + 3` avec `k: index<0..64>` : plus de
+  `cmp` + `ja` avant le `imul`, plus de `jc` après l'`add`.
+- **Bornes** : sous `@bounds(check)`, `t[k]` avec `k: index<lo..hi>` et une tranche de longueur
+  constante au moins `hi` n'a pas de test (règle R4). Une tranche plus courte garde le sien.
+
+```
+│   vérifications   var j: u64 = k * 4 + 3 (l. 11) : débordement : aucune vérification
+│                   (k: index<0..64> ; au plus 255)
+│                   t[k] (l. 12) : R4 : k: index<..64>, 64 <= t.len (64), aucune vérification
+```
 
 ### Aiguillage : `match`
 
@@ -2873,11 +2888,12 @@ de chaque boucle dit pour chaque accès ce qui a été fait :
 | R1 | `while (i < a.len)` (ou `sum(i in 0..a.len)`), `a[i]` lu avant toute écriture de `i` dans le tour | rien |
 | R2 | `while (i < n)`, `a[i + k]` (k ≥ 0 constant, `n` inchangé dans la boucle) | un test avant la boucle : `n + k <= a.len` si elle tourne |
 | R3 | indice constant, longueur constante | rien, ou une erreur de compilation |
+| R4 | `a[k]`, `k: index<lo..hi>`, longueur constante au moins `hi` | rien |
 
 ```
-│   bornes   a[i] (l. 21) : R2 : un test avant la boucle (n <= a.len)
+│   vérifications   a[i] (l. 21) : R2 : un test avant la boucle (n <= a.len)
 │            a[i + 1] (l. 21) : R2 : un test avant la boucle (n + 1 <= a.len)
-│   bornes   a[i * 2] (l. 34) : gardée : indice non affine en i
+│   vérifications   a[i * 2] (l. 34) : gardée : indice non affine en i
 ```
 
 Sinon la vérification reste dans le tour, avec sa raison : indice non affine, après
@@ -4490,7 +4506,8 @@ src/cpu_lang/
 - [x] `cpu-lang expand` : le dépliage couche par couche, jusqu'à l'assembleur (#54)
 - [x] `defer` : le code de sortie recopié devant chaque sortie du bloc (#60)
 - [x] Entiers à plage `index<lo..hi>` : chaque écriture et chaque argument prouvés à la
-  compilation, sans test ajouté (#61)
+  compilation, sans test ajouté ; les vérifications de débordement et de bornes qu'ils rendent
+  inutiles retirées, dans le rapport (#61)
 - [x] Variantes par jeu d'instructions ou par cœur (`fn f() for x86_64`, `schedule g = f() for gracemont`)
 - [ ] Choix de la variante à l'exécution (type de cœur), pour un programme épinglé
 - [x] `@inline` (fonctions typées et en registres), contrat `calls_per_iter`

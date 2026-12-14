@@ -178,7 +178,7 @@ class _Fn:
         body = self.body()
         return replace(
             self.f, params=_params(self.f), ret=_ret(self.f), body=body, data=data, contents=contents,
-            sites=tuple(self.sites),
+            sites=(*self.f.sites, *self.sites),
         )  # fmt: skip
 
     def body(self) -> tuple[s.Stmt, ...]:
@@ -343,10 +343,22 @@ class _Fn:
                     raise self.error(line, f"{e} hors de la tranche : {e.base}.len vaut {length.value}")
                 self.site(line, e, f"R3 : {e.index.value} < {length.value}, vérifié à la compilation")
                 continue
+            if (rule := self.ranged(e, length)) is not None:
+                self.site(line, e, rule)
+                continue
             self.site(line, e, f"gardée : {self.kept.get(id(e), 'hors d’une boucle sur la tranche')}")
             index = self.expr(e.index, line)
             out.append(self.check(s.Cond(index, ">=", self.length(e.base), line), index, e.base, line))
         return out
+
+    def ranged(self, e: s.Index, length: s.Expr | None) -> str | None:
+        """R4: a[k], k an index<lo..hi> (ranged.py) and hi <= a.len, a constant."""
+        if not isinstance(e.index, s.Name) or not isinstance(length, s.Imm):
+            return None
+        for name, _, hi in self.f.ranges:
+            if name == e.index.ident and hi <= length.value:
+                return f"R4 : {name}: index<..{hi}>, {hi} <= {e.base}.len ({length.value}), aucune vérification"
+        return None
 
     def length(self, base: str) -> s.Expr:
         return self.constant.get(base, s.Name(len_name(base)))

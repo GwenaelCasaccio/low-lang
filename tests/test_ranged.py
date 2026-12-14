@@ -7,6 +7,8 @@ import pytest
 from cpu_lang import codegen
 from cpu_lang.ir import Level
 from cpu_lang.parser import ParseError
+from cpu_lang.sim import analyze_loop
+from cpu_lang.uarch import GOLDEN_COVE
 
 from .conftest import compile_ok, compile_source
 
@@ -105,3 +107,47 @@ def test_a_test_block_proves_its_calls_too() -> None:
     source = HEAD + 'test "get" {\n    var a: [f32; 4]\n    var x: f32 = get(&a[0], 100)\n}\n'
     with pytest.raises(ParseError, match=r"get\(.*\) : i: index<0..64> demande 0 <= 100 < 64, la valeur va de 100"):
         compile_source(source)
+
+
+LOOP = """
+@overflow(check)
+@bounds(check)
+@data(n = 1000)
+fn f(a: ptr<u64>, h: u64, n: u64) -> u64 {
+    var t: slice<u64> = slice(a, 64)
+    var s: u64 = 0
+    var i: u64 = 0
+    while (i < n) {
+        var k: index<0..64> = (h + i) & 63
+        var j: u64 = k * 4 + 3
+        s += t[k] + j
+        i += 1
+    }
+    return s
+}
+"""
+
+
+def _checks(asm: str) -> int:
+    return sum(1 for line in asm.splitlines() if line.split()[:1] in (["jc"], ["jo"], ["ja"], ["jae"]))
+
+
+def test_the_checks_a_range_makes_useless_go_and_the_report_says_so() -> None:
+    plain = LOOP.replace("index<0..64>", "u64")
+    asm = [codegen.functions_asm(list(compile_ok(src).functions)) for src in (LOOP, plain)]
+    # k * 4 + 3: two overflow checks (cmp + ja before imul, jc after add); t[k]: one bounds check
+    assert _checks(asm[1]) - _checks(asm[0]) == 3
+    f = compile_ok(LOOP).function("f")
+    assert f is not None
+    report = analyze_loop(f, f.loops()[0], GOLDEN_COVE)
+    assert report.checks == (
+        "var j: u64 = k * 4 + 3 (l. 11) : débordement : aucune vérification (k: index<0..64> ; au plus 255)",
+        "t[k] (l. 12) : R4 : k: index<..64>, 64 <= t.len (64), aucune vérification",
+    )
+
+
+def test_a_range_wider_than_the_slice_keeps_its_check() -> None:
+    f = compile_ok(LOOP.replace("slice(a, 64)", "slice(a, 32)")).function("f")
+    assert f is not None
+    report = analyze_loop(f, f.loops()[0], GOLDEN_COVE)
+    assert any(c.startswith("t[k] (l. 12) : gardée") for c in report.checks), report.checks

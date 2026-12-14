@@ -267,7 +267,8 @@ class ExpectResult:
 
 
 def _checks(fn: IrFunction, loop: IrLoop) -> tuple[str, ...]:
-    """The bounds sites (slices.py) whose line is in the loop: `a[i] (l. 8) : R1, ...`."""
+    """The check sites whose line is in the loop: bounds (slices.py, `a[i] (l. 8) : R1, ...`),
+    overflow checks the ranges removed (ranged.py)."""
     lines = [i.line for i in loop.instrs()]
     if not fn.sites or not lines:
         return ()
