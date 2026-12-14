@@ -3594,11 +3594,18 @@ Où vit chaque donnée, à l'octet près :
   (`.p2align`) et le simulateur la placent de la même façon (mêmes lignes coupées, même
   aliasing 4K).
 - **TLB de données** : chaque accès traduit sa page (DTLB de premier niveau, STLB, puis
-  parcours de la table des pages, ≈30 cycles ajoutés au load). Une colonne de matrice
+  parcours de la table des pages : 7 + 20 cycles ajoutés au load sur Golden Cove, 8 + 160
+  sur Gracemont). Un cœur ne mène que quelques parcours à la fois (2 sur Golden Cove, 4 sur
+  Gracemont) : un load qui doit parcourir la table attend qu'un des parcours en cours finisse.
+  Valeurs ajustées (`bench --method tsc`, i7-1260P) sur 65 536 lectures aléatoires de 4 Mio
+  de lignes réparties sur 8 192 pages, au-delà du STLB : dépendantes, 79,5 cycles chacune
+  sur Golden Cove (80,9 simulés) et 199 sur Gracemont (197) ; indépendantes, 9,88 (9,92) et
+  32,1 (30,6). Gracemont parcourait la table en 35 cycles et sans limite : 8,9 simulés pour
+  32,1 mesurés. Une colonne de matrice
   (un saut de 32 Kio par accès, 4096 pages pour 2048 entrées de STLB) parcourt la table à
   chaque accès ; `@data(page_kib = 2048)` simule des pages de 2 Mio, qui couvrent tout avec
-  64 pages. Métriques `dtlb_misses_per_iter`, `page_walks_per_iter`. Les pénalités sont des
-  approximations publiées, à calibrer (les compteurs `DTLB_LOAD_MISSES.*` demandent
+  64 pages. Métriques `dtlb_misses_per_iter`, `page_walks_per_iter`. Celles d'un défaut de DTLB
+  servi par le STLB restent des approximations publiées (les compteurs `DTLB_LOAD_MISSES.*` demandent
   `perf_event_paranoid ≤ 2`).
 - **plusieurs cœurs, une ligne** (`examples/cores.cl`) : `@data(threads = 4, counts.stride = 8)`
   fait exécuter la boucle par 4 cœurs au même rythme, le cœur t sur `counts + t*8` (un

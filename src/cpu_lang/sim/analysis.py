@@ -17,7 +17,7 @@ from cpu_lang.sim.frontend import Source, Way
 from cpu_lang.sim.interp import Execution, InterpError, execute
 from cpu_lang.sim.layout import Layout, LayoutError, code_layout
 from cpu_lang.sim.lower import PLAIN_STORES, LoweredInstr, Uop, UopKind, lower_body
-from cpu_lang.sim.pipeline import Forwards, LoadLatency, SimResult, simulate
+from cpu_lang.sim.pipeline import Forwards, LoadLatency, SimResult, Walks, simulate
 from cpu_lang.syntax import Expect
 from cpu_lang.uarch.model import Uarch
 
@@ -607,6 +607,13 @@ def _load_latency(
     return latency
 
 
+def _walks(body: list[LoweredInstr], instrs: list[IrInstr], prof: memory.MemoryProfile) -> Walks:
+    """Each dynamic load of the pipeline whose translation walks the page table."""
+    position = {id(instr): k for k, instr in enumerate(instrs)}
+    first_instr = [position[id(li.instrs[0])] for li in body]
+    return lambda it, idx: prof.walks(it, first_instr[idx])
+
+
 MAX_SAMPLED_INSTRS = 20_000  # instructions simulated in the pipeline (dynamic)
 MIN_SAMPLED = 8
 
@@ -906,6 +913,7 @@ def analyze_loop(
             forwards=fw,
             serial_cost=_serial_cost(body, instrs, ua, prof, held) if prof is not None and prof.contended else None,
             ways=ways,
+            walks=_walks(body, instrs, prof) if prof is not None and prof.walk_window else None,
         ), fetch
 
     between = entries.between if entries is not None else None

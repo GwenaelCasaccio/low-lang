@@ -61,6 +61,7 @@ class MemoryProfile:
     dtlb_misses: int = 0  # first-level DTLB misses (STLB hits or walks)
     page_walks: int = 0  # STLB misses
     extra_window: dict[tuple[int, int], int] = field(default_factory=dict)  # (iteration, idx) -> extra cycles
+    walk_window: set[tuple[int, int]] = field(default_factory=set)  # (iteration, idx) whose translation walked
     threads: int = 1  # cores running the same loop in lockstep (@data(threads = 4))
     siblings: bool = False  # @data(smt = 2): the threads are the two of one core (one L1, no transfer)
     shared: int = 0  # accesses of core 0 that waited for a line another core modified
@@ -137,6 +138,11 @@ class MemoryProfile:
     @property
     def page_walks_per_iter(self) -> float:
         return self.page_walks / max(1, self.iterations)
+
+    def walks(self, iteration: int, idx: int) -> bool:
+        """The load of the pipeline's `iteration` misses the STLB: it needs a page walker."""
+        span = max(1, min(self.iterations, len(self.window_iterations)))
+        return (self.window_start + (iteration + self.phase) % span, idx) in self.walk_window
 
     def extra(self, iteration: int, idx: int) -> int:
         span = max(1, min(self.iterations, len(self.window_iterations)))
@@ -249,6 +255,7 @@ def profile(
     shifted = [(b.base, b.base + BUFFER_STRIDE, (strides or {})[b.name]) for b in setup(fn, data)[1]
                if b.name in (strides or {})] if coherence is not None else []  # fmt: skip
     extra_window: dict[tuple[int, int], int] = {}
+    walked: set[tuple[int, int]] = set()
     page_set: set[int] = set()
     used: dict[int, int] = {}  # line -> bitmask of the bytes accessed
     last_it = -1
@@ -281,6 +288,8 @@ def profile(
         coherence_wait = False
         page_set.add(address // page)
         extra = tlb.translate(address) if tlb is not None else 0
+        if tlb is not None and extra > tlb.spec.stlb_latency:
+            walked.add((it, idx))
         if coherence is not None and address < STACK_FLOOR:
             shift = next((k for lo, hi, k in shifted if lo <= address < hi), 0)
             atomic = idx in atomics
@@ -358,6 +367,7 @@ def profile(
     keep = prof.window_iterations
     prof.window = {k: v for k, v in window.items() if k[0] in keep}
     prof.extra_window = {k: v for k, v in extra_window.items() if k[0] in keep}
+    prof.walk_window = {k for k in walked if k[0] in keep}
     prof.forwards = {k: v for k, v in forwards.items() if k[0] in keep}
     prof.contended_window = {k for k in contended_at if k[0] in keep}
     prof.reloaded_window = {k for k in reloaded_at if k[0] in keep}
