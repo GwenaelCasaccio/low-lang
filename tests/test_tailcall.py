@@ -467,3 +467,24 @@ def test_tail_calls_returning_unions_run(tmp_path: Path, target: list[str]) -> N
     res = runner.invoke(app, ["test", str(path), *target])
     assert res.exit_code == 0, res.output
     assert "1/1" in res.output
+
+
+def test_a_tail_call_reads_its_own_arguments_only() -> None:
+    """A float third argument: the jmp reads rdi, rsi, xmm0, not the rdx a call before it destroyed."""
+    source = """
+fn three(a: u64, b: u64, c: u64) -> u64 {
+    c = c / 3
+    return a / b + c
+}
+fn last(a: u64, b: u64, x: f64) -> u64 {
+    return a + b + u64(x)
+}
+fn f(a: u64, b: u64, x: f64) -> u64 {
+    if (three(a, b, 1) == 0) {
+        return 0
+    }
+    return tail last(a, b, x)
+}
+"""
+    _, errors = _compiled(source)
+    assert not errors

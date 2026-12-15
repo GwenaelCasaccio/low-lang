@@ -149,6 +149,7 @@ class IrInstr:
     # `return tail g(x)`: the jmp to g that replaces call + ret. The epilogue goes before it as
     # before a ret; g's ret returns to our caller (tailcall.py)
     tail: bool = False
+    args: tuple[str, ...] = ()  # tail: the registers of g's arguments
     copy: int = 0  # the first load of a whole struct copy: its size in bytes (copies_per_iter)
     reads: tuple[str, ...] = ()  # read without being named, by this one alone (syscall: its arguments)
 
