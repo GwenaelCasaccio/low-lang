@@ -253,3 +253,37 @@ cc (Ubuntu 15.2.0-16ubuntu1) 15.2.0 ; tailles : les @data du source.
 | `stable_sorted_u32` | 34 452 | 381 084 | 379 012 | 0.09 | <= 0.6 ✔ |
 | `qsort_random_u32` | 1 110 444 | 5 006 697 | 5 024 031 | 0.22 | <= 0.6 ✔ |
 <!-- fin sort · Gracemont -->
+
+<!-- search · Golden Cove -->
+### search · Golden Cove
+
+cc (Ubuntu 15.2.0-16ubuntu1) 15.2.0 ; tailles : les @data du source.
+
+| fonction | cpu-lang (cycles / appel) | C, gcc -O2 | C, gcc -O3 -ffast-math | rapport | contrat |
+|---|---:|---:|---:|---:|---|
+| `search_1k` | 150 608 | 274 427 | 297 452 | 0.55 | <= 0.8 ✔ |
+| `search_64k` | 379 024 | 1 238 994 | 1 318 380 | 0.31 | <= 0.8 ✔ |
+| `search_4m` | 2 100 469 | 3 508 735 | 3 596 366 | 0.60 | <= 0.9 ✔ |
+| `partition_u32` | 46 113 | 222 944 | 169 615 | 0.27 | <= 0.8 ✔ |
+| `unique_u32` | 40 734 | 59 549 | 26 780 | 1.52 | <= 1.9 ✔ |
+| `unique_random_u32` | 40 684 | 278 397 | 152 605 | 0.27 | <= 0.8 ✔ |
+| `reverse_u32` | 9 864 | 26 002 | 9 082 | 1.09 | <= 1.3 ✔ |
+| `rotate_u32` | 10 720 | 45 994 | 11 841 | 0.91 | <= 1.3 ✔ |
+<!-- fin search · Golden Cove -->
+
+<!-- search · Gracemont -->
+### search · Gracemont
+
+cc (Ubuntu 15.2.0-16ubuntu1) 15.2.0 ; tailles : les @data du source.
+
+| fonction | cpu-lang (cycles / appel) | C, gcc -O2 | C, gcc -O3 -ffast-math | rapport | contrat |
+|---|---:|---:|---:|---:|---|
+| `search_1k` | 158 327 | 236 567 | 334 899 | 0.67 | <= 0.8 ✔ |
+| `search_64k` | 661 119 | 1 406 485 | 1 434 974 | 0.47 | <= 0.8 ✔ |
+| `search_4m` | 3 470 594 | 4 191 017 | 4 183 396 | 0.83 | <= 0.9 ✔ |
+| `partition_u32` | 49 729 | 175 909 | 192 886 | 0.28 | <= 0.8 ✔ |
+| `unique_u32` | 43 544 | 49 632 | 33 861 | 1.29 | <= 1.9 ✔ |
+| `unique_random_u32` | 43 596 | 180 778 | 162 231 | 0.27 | <= 0.8 ✔ |
+| `reverse_u32` | 12 843 | 24 686 | 12 606 | 1.02 | <= 1.3 ✔ |
+| `rotate_u32` | 17 479 | 41 505 | 17 205 | 1.02 | <= 1.3 ✔ |
+<!-- fin search · Gracemont -->
