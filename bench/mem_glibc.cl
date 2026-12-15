@@ -15,7 +15,7 @@ import std.mem
 @data(n = 16, turns = 4096)
 @expect(golden_cove: vs_c <= 1.2)
 @expect(gracemont: vs_c <= 0.8)
-@expect(neoverse_n2: vs_c <= 2.1)  // un cadre de pile par petit appel : #298, #323
+@expect(neoverse_n2: vs_c <= 1.4)
 fn copy_16(dst: ptr<u8>, src: ptr<u8>, n: u64, turns: u64) {
     var k: u64 = 0
     @expect(golden_cove: cycles_per_iter <= 6)
@@ -30,7 +30,7 @@ fn copy_16(dst: ptr<u8>, src: ptr<u8>, n: u64, turns: u64) {
 @data(n = 16, turns = 4096, x = 7)
 @expect(golden_cove: vs_c <= 1.5)
 @expect(gracemont: vs_c <= 0.9)
-@expect(neoverse_n2: vs_c <= 3)  // un cadre de pile par petit appel : #298, #323
+@expect(neoverse_n2: vs_c <= 1.7)
 fn fill_16(dst: ptr<u8>, x: u8, n: u64, turns: u64) {
     var k: u64 = 0
     @expect(golden_cove: cycles_per_iter <= 7)
@@ -94,7 +94,7 @@ fn copy_256(dst: ptr<u8>, src: ptr<u8>, n: u64, turns: u64) {
 @data(n = 256, turns = 1024, x = 7)
 @expect(golden_cove: vs_c <= 1.5)
 @expect(gracemont: vs_c <= 1.3)
-@expect(neoverse_n2: vs_c <= 2)
+@expect(neoverse_n2: vs_c <= 1.7)
 fn fill_256(dst: ptr<u8>, x: u8, n: u64, turns: u64) {
     var k: u64 = 0
     @expect(golden_cove: cycles_per_iter <= 8)
