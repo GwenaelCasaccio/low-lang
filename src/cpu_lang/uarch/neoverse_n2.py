@@ -178,6 +178,8 @@ NEOVERSE_N2 = Uarch(
         **{f"{m}.v": Cost(FP, 2) for m in _NEON_2},
         "fmul.v": Cost(FP, 3),
         "fmla.v": Cost(FP, 4, "multiplication-addition fusionnée : lit son accumulateur"),
+        "mul.v": Cost((_on(V0),), 4, "produit entier : V0 seulement"),
+        "mla.v": Cost((_on(V0),), 4, "produit entier accumulé : V0 seulement"),
         "fmaxnmv.v": Cost(FP, 4, "réduction des 4 lanes"),
         "fminnmv.v": Cost(FP, 4, "réduction des 4 lanes"),
         "dup.v:vr": Cost((_on(M0),), 3, _TRANSFER, busy=3),
@@ -200,6 +202,8 @@ NEOVERSE_N2 = Uarch(
                 "umin",
                 "cmgt",
                 "cmhi",
+                "cmge",
+                "cmhs",
                 "bit",
                 "umov",
             )

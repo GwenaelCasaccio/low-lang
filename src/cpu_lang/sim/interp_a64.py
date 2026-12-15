@@ -424,6 +424,12 @@ class A64Machine(_Machine):
                 for a, b in zip(self.lanes(src, size, floats), self.lanes(other, size, floats), strict=True)
             )
             return size, out
+        if m == "mla" and isinstance(src, RegOp) and isinstance(ops[2], RegOp):
+            wrap = (1 << (8 * size)) - 1
+            return size, tuple(
+                (c + p * q) & wrap if isinstance(c, int) and isinstance(p, int) and isinstance(q, int) else None
+                for c, p, q in zip(*(self.lanes(o, size, False) for o in (dest, src, ops[2])), strict=True)
+            )
         if m == "bit" and isinstance(src, RegOp) and isinstance(ops[2], RegOp):  # dest where the mask is 0
             old, new, mask = (self.lanes(o, 1, False) for o in (dest, src, ops[2]))
             return 1, tuple(
@@ -518,7 +524,9 @@ _LANE_INT: dict[str, Callable[[int, int, int], int]] = {  # (a, b, bits of a lan
     "smax": lambda a, b, bits: max(a, b, key=lambda v: _sign_extend(v, bits)),
     "smin": lambda a, b, bits: min(a, b, key=lambda v: _sign_extend(v, bits)),
     "cmgt": lambda a, b, bits: -int(_sign_extend(a, bits) > _sign_extend(b, bits)),
-    "cmhi": lambda a, b, bits: -int(a > b),
+    "cmhi": lambda a, b, bits: -int(a > b), "cmhs": lambda a, b, bits: -int(a >= b),
+    "cmge": lambda a, b, bits: -int(_sign_extend(a, bits) >= _sign_extend(b, bits)),
+    "mul": lambda a, b, bits: a * b,
     "uaddw": lambda a, b, bits: a + b, "uaddw2": lambda a, b, bits: a + b,
     "saddw": lambda a, b, bits: a + _sign_extend(b, 32), "saddw2": lambda a, b, bits: a + _sign_extend(b, 32),
 }  # fmt: skip

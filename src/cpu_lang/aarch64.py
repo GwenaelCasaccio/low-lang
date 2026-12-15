@@ -99,10 +99,10 @@ _NARROW = {"16b": ("8h", "8b"), "4s": ("4s", "4h"), "2d": ("2d", "2s")}
 
 
 _RAW = frozenset({"cmeq", "fcmeq", "fcmgt", "fcmge", "mvn", "and", "orr", "shrn", "fmov", "rbit", "clz",
-                  "uaddw", "uaddw2", "saddw", "saddw2", "cmgt", "cmhi", "bit", "umov",
+                  "uaddw", "uaddw2", "saddw", "saddw2", "cmgt", "cmhi", "cmge", "cmhs", "bit", "umov",
                   *(f"{s_}{m}{v}" for s_ in "su" for m in ("max", "min") for v in ("", "v"))})  # fmt: skip
 _INT_LANES = ("i32", "i64")
-_VEC_INT = {"+": "add", "-": "sub", "&": "and", "|": "orr", "^": "eor"}  # lane by lane
+_VEC_INT = {"+": "add", "-": "sub", "*": "mul", "&": "and", "|": "orr", "^": "eor"}  # lane by lane
 
 
 def _lanes(reg: str, t: Type) -> str:
@@ -585,7 +585,7 @@ class _Fn:
                 reg = dest or self.temp(t)
                 self.emit("movi", RegOp(f"{reg}.2d"), ImmOp(0))
                 return _Val(reg, dest is None)
-            case s.BinOp("+", lhs, rhs) if t.elem in ("f32", "f64") and (_product(rhs) or _product(lhs)):  # fmla
+            case s.BinOp("+", lhs, rhs) if t.elem != "i64" and (_product(rhs) or _product(lhs)):  # fmla, mla
                 prod, add = (rhs, lhs) if _product(rhs) else (lhs, rhs)
                 assert isinstance(prod, s.BinOp)
                 return self.fma(prod, add, t, dest)
@@ -633,7 +633,7 @@ class _Fn:
         raise _not_yet(self.line, f"l'expression vectorielle '{e}'")
 
     def fma(self, prod: s.BinOp, add: _Expr, t: Type, dest: str | None) -> _Val:
-        """c + a * b: fmla, which adds to its destination (one rounding, like vfmadd231)."""
+        """c + a * b: fmla (mla: 32-bit integers), which adds to its destination (one rounding, like vfmadd231)."""
         a = self.value(prod.lhs, t)
         b = self.value(prod.rhs, t)
         if dest is not None and isinstance(add, s.Name) and self.homes.get(add.ident) == dest:
@@ -641,7 +641,12 @@ class _Fn:
         else:
             out = self.temp(t)
             self.value(add, t, dest=out)
-        self.emit("fmla", RegOp(_lanes(out, t)), RegOp(_lanes(a.reg, t)), RegOp(_lanes(b.reg, t)))
+        self.emit(
+            "fmla" if t.elem in ("f32", "f64") else "mla",
+            RegOp(_lanes(out, t)),
+            RegOp(_lanes(a.reg, t)),
+            RegOp(_lanes(b.reg, t)),
+        )
         self.release(a)
         self.release(b)
         if dest is not None and out != dest:

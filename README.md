@@ -2095,7 +2095,9 @@ if (i < n) { do { s += a[i] * b[i] ; i += 1 } while (i < n) }   // reste, en sca
   - `u32` / `i32` : de même avec des éléments `u32` / `i32`, dans des voies `i32x8`
     (`vpaddd`) ou `i32x4` (`add v.4s`, puis `addv`) ; la somme garde 32 bits. U = 4, par
     élément, `u32` : Golden Cove 0,42 → 0,05, Gracemont 0,55 → 0,12, Neoverse N2 0,90 → 0,15 ;
-  - toute autre forme entière (8 et 16 bits, un produit `a[i] * b[i]`) : accumulateurs `s`,
+    Un produit de 32 bits y reste (`vpmulld` ; `mla` sur NEON), U = 4, `a[i] * b[i]` : Golden
+    Cove 1,00 → 0,12, Gracemont 1,00 → 0,25, Neoverse N2 1,64 → 0,25 ;
+  - toute autre forme entière (8 et 16 bits, un produit de 64 bits) : accumulateurs `s`,
     `s.1` … dans des registres généraux, élément par élément ;
   - `f32x8` … : `s` garde une somme partielle par voie, sans `hsum` ni reste
     (`tail = none` : `n` doit être un multiple non nul du pas).
@@ -2258,8 +2260,10 @@ comparaison contraire, inversé. L'autre côté est un élément du même type o
 recopié dans chaque voie avant la boucle (`splat` : `vmovq` + `vpbroadcastq`). Les masques se
 soustraient à U vecteurs de compteurs, sommés une fois à la fin (`hsum`). Simulé, Golden Cove,
 `count(x in xs if x > lim)` sur des `u64` : 0,25 cycle par élément (13,2 avec la boucle et son
-`if`, qui se trompe une fois sur deux sur des données aléatoires) ; Gracemont 0,63. Sur aarch64
-(NEON, 128 bits), un élément à la fois, `if (a[i] > lim) { k += 1 }`. L'idiome d'`advise`
+`if`, qui se trompe une fois sur deux sur des données aléatoires) ; Gracemont 0,63. NEON
+(128 bits) compare dans les deux signes sans détour : `cmgt` / `cmge`, `cmhi` / `cmhs`, `cmeq`,
+et `fcmgt` / `fcmge` / `fcmeq` pour les flottants (`!=` : `mvn` en plus) ; Neoverse N2, U = 4 :
+0,50 cycle par élément sur 64 bits, 0,25 sur 32. L'idiome d'`advise`
 reconnaît aussi ces boucles, et les sommes d'entiers 64 bits (`sûre` : pas d'arrondi).
 
 **`max` / `min` d'entiers** (`m = max(i in 0..n, unroll = U) a[i]`, `m` du type des éléments :
