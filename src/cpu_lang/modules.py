@@ -160,7 +160,9 @@ def _merge(into: s.Module, sub: s.Module, name: str, line: int, path: Path) -> N
             raise clash("l'enum", e.name)
     # the data of the module's tests stays in the module
     used = set(used_names(sub.functions)) | {g.size for g in sub.globals if g.size}
-    test_only = set(used_names(sub.tests)) - used
+    # the tags of an enum or a union follow their type (`Option.Some(x)` is a call, not a name used)
+    types = {x.name for x in sub.structs} | {x.name for x in sub.enums}
+    test_only = {n for n in used_names(sub.tests) if n not in used and n.rpartition(".")[0] not in types}
     globals_ = {g.name for g in into.globals}
     for g in sub.globals:
         if g.name in test_only:

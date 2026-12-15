@@ -146,3 +146,16 @@ def test_an_imported_module_may_have_impls(tmp_path: Path) -> None:
         outcomes, diags, _ = testing.run(path)
         assert not [d for d in diags if d.level is Level.ERROR], diags
         assert [o.ok for o in outcomes] == [True], outcomes
+
+
+@needs_cc
+def test_a_tag_named_by_the_tests_of_a_module_is_exported(tmp_path: Path) -> None:
+    """std.mem's tests name Option.Some, its find only builds it: the tag was left out as test data."""
+    path = tmp_path / "main.cl"
+    path.write_text(
+        "import std.mem\nglobal A: [u8; 40]\n"
+        'test "t" {\n    A[9] = 4\n    var o: Option<u64> = find(u8, A, 40, 4)\n    assert(o.tag == Option.Some)\n}\n'
+    )
+    outcomes, diags, _ = testing.run(path)
+    assert not [d for d in diags if d.level is Level.ERROR], diags
+    assert [o.ok for o in outcomes] == [True], outcomes
