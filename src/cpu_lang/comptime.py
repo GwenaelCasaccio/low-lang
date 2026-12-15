@@ -1132,8 +1132,9 @@ def vectorized_while(w: s.While, env: Env, decls: dict[str, str]) -> tuple[s.Stm
             i.m = a[i] ; vcmpps i.m, i.m, i.k, <the lanes where a[i] OP x fails>
             vmovmskps i.b, i.m ; i += 8
         } while (i.b == 0 && i + 8 <= n)      (the exit in the test: one taken jump per vector)
+        if (the loop ran && i.b == 0 && i < n) { i = n - 8 ; the same test }   (the last elements)
         if (i.b != 0) { tzcnt i.b, i.b ; i -= 8 ; i += i.b }
-        while (i < n && a[i] OP x) { i += 1 }   (the last elements; and the one found, tested again)
+        while (i < n && a[i] OP x) { i += 1 }   (less than a vector; and the one found, again)
 
     Reads a whole vector only below n: nothing past the end. f32 / f64, and == / != on integers
     of 8, 32 and 64 bits (vpcmpeqb, vpcmpeqd, vpcmpeqq). @expect(...) applies to the vector loop."""
@@ -1208,7 +1209,7 @@ def vectorized_while(w: s.While, env: Env, decls: dict[str, str]) -> tuple[s.Stm
         s.VarDecl(f"{i}.k", vtype, line, init=None if other is not None else s.Call("splat", key)),
         s.VarDecl(f"{i}.m", vtype, line),
         s.VarDecl(f"{i}.b", "u32" if lanes == 32 else "u64", line, init=s.Imm(0)),  # 32 bits: xor edx, -1
-        s.If(fits, (main,), (), None, line),
+        s.If(fits, (main, _last_vector(body, i, bound, lanes, line)), (), None, line),
         s.If(s.Cond(bits, "!=", s.Imm(0), line), found, (), None, line),
         s.If(w.cond, (rest,), (), None, line),
     )
@@ -1217,6 +1218,16 @@ def vectorized_while(w: s.While, env: Env, decls: dict[str, str]) -> tuple[s.Stm
 # NEON: the lanes where `a[i] OP x` holds (the instruction, its operands swapped or not); the
 # exit lanes are the others (mvn), so a NaN exits as it does on x86 (unordered predicates)
 NEON_CONTINUE = {"<": ("fcmgt", True), "<=": ("fcmge", True), ">": ("fcmgt", False), ">=": ("fcmge", False)}
+
+
+def _last_vector(body: list[s.Stmt], i: str, bound: s.Expr, lanes: int, line: int) -> s.If:
+    """After the vector loop, nothing found: the last elements (fewer than a vector) by one more
+    vector, the one that ends at n. It tests again elements already passed, where nothing stops.
+    Only where the vector loop ran: n - lanes is not before the first index."""
+    idx, bits = s.Name(i), s.Name(f"{i}.b")
+    left = s.BoolOp("&&", s.Cond(bits, "==", s.Imm(0), line), s.Cond(idx, "<", bound, line))
+    back = (s.Assign(idx, "", bound, line), s.Assign(idx, "-", s.Imm(lanes), line))
+    return s.If(left, (*back, *body), (), None, line)
 
 
 def vectorized_neon(w: s.While, decls: dict[str, str]) -> tuple[s.Stmt, ...]:
@@ -1279,7 +1290,7 @@ def vectorized_neon(w: s.While, decls: dict[str, str]) -> tuple[s.Stmt, ...]:
         s.VarDecl(f"{i}.k", vtype, line, init=None if other is not None else s.Call("splat", key)),
         s.VarDecl(f"{i}.m", vtype, line),
         s.VarDecl(f"{i}.b", "u64", line, init=s.Imm(0)),
-        s.If(fits, (main,), (), None, line),
+        s.If(fits, (main, _last_vector(body, i, bound, lanes, line)), (), None, line),
         s.If(s.Cond(bits, "!=", s.Imm(0), line), found, (), None, line),
         s.If(w.cond, (rest,), (), None, line),
     )

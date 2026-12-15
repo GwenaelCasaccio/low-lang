@@ -4216,8 +4216,9 @@ while (i < n && a[i] <= x) {
 sortie (`a[i] <= x` sort sur `NLE_US` : un NaN arrête la recherche, comme en scalaire),
 `vmovmskps`, puis `tzcnt` pour retrouver le premier élément qui sort. La sortie est dans le
 test de boucle (`i.b == 0 && i + 8 <= n`), donc rien n'est pris tant que rien n'est trouvé : un
-seul saut pris par vecteur. Les derniers éléments (moins d'un vecteur) passent par la boucle
-scalaire d'origine, et rien n'est lu après `n`. Le rapport nomme les deux boucles
+seul saut pris par vecteur. Les derniers éléments passent par un vecteur de plus,
+celui qui finit à `n` (il reteste des éléments déjà vus) ; un tableau plus court qu'un vecteur,
+par la boucle scalaire d'origine. Rien n'est lu après `n`. Le rapport nomme les deux boucles
 (`@vectorize, 8 f32 par test`, `@vectorize, reste`). Sur Golden Cove : 1,5 c par vecteur de 8,
 contre 1 c par élément en scalaire. Formes acceptées : `while (i < n && a[i] OP x) { i += 1 }`
 sur f32 / f64 (les six comparaisons), `==` / `!=` sur i32 / u32 (`vpcmpeqd`, la clé
