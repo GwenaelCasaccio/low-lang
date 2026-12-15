@@ -20,6 +20,7 @@
 // octet par cycle).
 
 import std.arena
+import std.num
 
 // la longueur d'une chaîne terminée par 0 (un littéral, une chaîne C)
 @data(s = const(1))
@@ -77,17 +78,10 @@ fn str_find(s: slice<u8>, c: u8) -> u64 {
     return i
 }
 
-// un entier décimal en tête de s : sa valeur et le nombre d'octets lus (0 : pas de chiffre)
-// chaque chiffre : v * 10 + c, une chaîne de dépendances
-@data(s.len = 4096, s = const(55))
+// un entier décimal en tête de s : sa valeur et le nombre d'octets lus ; 0 : pas de chiffre, ou la
+// valeur dépasse un u64 (std.num)
 fn str_parse_u64(s: slice<u8>) -> (u64, u64) {
-    var v: u64 = 0
-    var i: u64 = 0
-    while (i < s.len && s[i] >= '0' && s[i] <= '9') {
-        v = v * 10 + (s[i] - '0')
-        i += 1
-    }
-    return (v, i)
+    return tail num_parse_u64(s)
 }
 
 // une copie de s dans l'arène, suivie d'un 0 (utilisable comme chaîne C) ; None : arène pleine
@@ -132,27 +126,10 @@ fn str_concat(ar: ptr<Arena>, a: slice<u8>, b: slice<u8>) -> Option<ptr<u8>> {
 // x en décimal, dans l'arène, suivi d'un 0 (sa longueur : str_len) ; None : arène pleine.
 // Pas une tranche : Option<slice<u8>> n'existe pas encore (une tranche dans une union).
 fn str_from_u64(ar: ptr<Arena>, x: u64) -> Option<ptr<u8>> {
-    var digits: u64 = 1
-    var rest: u64 = x
-    while (rest >= 10) {
-        rest = rest / 10
-        digits += 1
-    }
-    var o: Option<ptr<u8>> = arena_alloc(u8, ar, digits + 1)
-    if (o.tag == Option.None) {
-        return o
-    }
-    var out: ptr<u8> = o.Some
-    var k: u64 = digits
-    rest = x
-    while (k > 0) {
-        k -= 1
-        var q: u64 = rest / 10
-        out[k] = u8(rest - q * 10 + '0')
-        rest = q
-    }
-    out[digits] = 0
-    return Option.Some(out)
+    var text: [u8; 24]
+    var n: u64 = num_write_u64(&text[0], x)
+    var o: Option<ptr<u8>> = str_copy(ar, &text[0], n)
+    return o
 }
 
 fn str_print(s: slice<u8>) {
