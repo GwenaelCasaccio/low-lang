@@ -494,6 +494,64 @@ fn sort_by(comptime T: type, a: ptr<T>, n: u64, comptime less: fn(T, T) -> bool)
     _quick(T, a, n, bad, 0, less)
 }
 
+// La boucle de la fusion, jusqu'à la fin d'une des moitiés : rend où en sont les deux. Dans sa
+// propre fonction, sans appel : à côté de copy, ses variables débordaient en pile sur aarch64
+// (18 cycles par élément sur le Neoverse N2)
+fn _merge_both(comptime T: type, dst: ptr<T>, src: ptr<T>, mid: u64, n: u64, comptime less: fn(T, T) -> bool) -> (u64, u64) {
+    var i: u64 = 0
+    var j: u64 = mid
+    var k: u64 = 0
+    while (i < mid && j < n) {
+        var x: T = src[i]
+        var y: T = src[j]
+        var c: bool
+        c = less(y, x)
+        var right: u64 = u64(c)
+        var from: u64 = i + ((j - i) & (0 - right))
+        dst[k] = src[from]
+        j += right
+        i += 1
+        i -= right
+        k += 1
+    }
+    return (i, j)
+}
+
+// Deux moitiés de half éléments chacune, fusionnées par les deux bouts à la fois : les half plus
+// petits depuis le début, les half plus grands depuis la fin. Deux chaînes indépendantes, et aucune
+// ne peut sortir des moitiés en half pas : rien d'autre à tester que leur rencontre
+fn _merge_equal(comptime T: type, dst: ptr<T>, src: ptr<T>, half: u64, comptime less: fn(T, T) -> bool) {
+    var i: u64 = 0
+    var j: u64 = half
+    var p: u64 = half - 1
+    var q: u64 = half * 2 - 1
+    var low: ptr<T> = dst
+    var up: ptr<T> = &dst[q]
+    while (low < up) {
+        var x: T = src[i]
+        var y: T = src[j]
+        var c: bool
+        c = less(y, x)
+        var right: u64 = u64(c)
+        var from: u64 = i + ((j - i) & (0 - right))
+        low[0] = src[from]
+        low += 1
+        j += right
+        i += 1
+        i -= right
+        x = src[p]
+        y = src[q]
+        c = less(y, x)
+        right = u64(c)
+        from = q + ((p - q) & (0 - right))
+        up[0] = src[from]
+        up -= 1
+        p -= right
+        q -= 1
+        q += right
+    }
+}
+
 // Deux moitiés rangées de src (mid, puis n - mid éléments) vers dst. À égalité, la gauche d'abord
 fn _merge(comptime T: type, dst: ptr<T>, src: ptr<T>, mid: u64, n: u64, comptime less: fn(T, T) -> bool) {
     if (mid == n) {
@@ -506,20 +564,14 @@ fn _merge(comptime T: type, dst: ptr<T>, src: ptr<T>, mid: u64, n: u64, comptime
         copy(T, dst, src, n)
         return
     }
-    var i: u64 = 0
-    var j: u64 = mid
-    var k: u64 = 0
-    while (i < mid && j < n) {
-        var x: T = src[i]
-        var y: T = src[j]
-        var c: bool = less(y, x)
-        var right: u64 = u64(c)
-        var from: u64 = i + ((j - i) & (0 - right))
-        dst[k] = src[from]
-        j += right
-        i += 1 - right
-        k += 1
+    if (mid * 2 == n) {
+        _merge_equal(T, dst, src, mid, less)
+        return
     }
+    var i: u64
+    var j: u64
+    i, j = _merge_both(T, dst, src, mid, n, less)
+    var k: u64 = i + j - mid
     copy(T, &dst[k], &src[i], mid - i)
     k += mid - i
     copy(T, &dst[k], &src[j], n - j)
