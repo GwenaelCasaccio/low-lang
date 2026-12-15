@@ -633,10 +633,7 @@ def measure_whole(
     if counts[main] == 0:
         raise BenchError(f"{fn.name}: avec ces données (@data), aucune boucle ne s'exécute")
     pmu, cpus = performance_cores(ua.pmu_device)
-    if cpu is None:
-        cpu = cpus[min(2, len(cpus) - 1)]  # avoid the first CPU, which handles more interrupts
-    elif cpu not in cpus:
-        raise BenchError(f"le CPU {cpu} n'est pas un cœur {ua.name} (disponibles: {cpus})")
+    cpu = _cpu_of(ua, cpus, cpu)
     # the predictors learn: a window of a few hundred iterations overstates the mispredictions of
     # a long run (regvm, Collatz: 5.8 cycles simulated on 200 iterations, 4.0 on 10 000, 4.2 measured)
     simulate = simulate or min(counts[main], DEFAULT_SIMULATED)
@@ -680,19 +677,7 @@ def measure_whole(
     counted = None
     if len(counts_of_call) == 3 and counts_of_call[0] >= 0:
         counted = Counted(counts_of_call[0], counts_of_call[1], counts_of_call[2], ports, sources)
-    if rejected >= 10 * trials:
-        raise BenchError(
-            f"{fn.name}: l'horloge du cœur a changé pendant presque tous les essais ({rejected:.0f} refaits) : "
-            "la machine est trop chargée pour une mesure, ou le cœur change sans cesse de fréquence"
-        )
-    # MIN_TICKS is counted at the core's clock (the TSC); a slower counter (cntvct_el0, 1 GHz
-    # on aarch64) reaches the same duration in fewer ticks
-    min_ticks = MIN_TICKS * min(1.0, ticks / cycles) if cycles > 0 else MIN_TICKS
-    if ticks < max(SHORTEST * empty, min_ticks):
-        raise BenchError(
-            f"{fn.name}: un appel dure {ticks:.0f} ticks, trop peu pour le TSC (un appel vide en coûte {empty:.0f}) : "
-            f"augmente la taille dans @data ({counts[main]} itérations)"
-        )
+    _check_time(fn.name, cycles, ticks, empty, rejected, trials, f" ({counts[main]} itérations)")
     others = sum(counts) - counts[main]
     emulated = bool(TARGETS[fn.target].emulator)
     return WholeResult(
@@ -712,25 +697,65 @@ def measure_whole(
     )
 
 
-def measure_c(
+def _cpu_of(ua: Uarch, cpus: list[int], cpu: int | None) -> int:
+    if cpu is None:
+        return cpus[min(2, len(cpus) - 1)]  # avoid the first CPU, which handles more interrupts
+    if cpu not in cpus:
+        raise BenchError(f"le CPU {cpu} n'est pas un cœur {ua.name} (disponibles: {cpus})")
+    return cpu
+
+
+def _check_time(  # noqa: PLR0917  (the harness prints them in this order)
+    name: str, cycles: float, ticks: float, empty: float, rejected: float, trials: int, detail: str = ""
+) -> None:  # fmt: skip
+    """A BenchError where the harness's time means nothing: an unstable clock, a call too short."""
+    if rejected >= 10 * trials:
+        raise BenchError(
+            f"{name}: l'horloge du cœur a changé pendant presque tous les essais ({rejected:.0f} refaits) : "
+            "la machine est trop chargée pour une mesure, ou le cœur change sans cesse de fréquence"
+        )
+    # MIN_TICKS is counted at the core's clock (the TSC); a slower counter (cntvct_el0, 1 GHz
+    # on aarch64) reaches the same duration in fewer ticks
+    min_ticks = MIN_TICKS * min(1.0, ticks / cycles) if cycles > 0 else MIN_TICKS
+    if ticks < max(SHORTEST * empty, min_ticks):
+        raise BenchError(
+            f"{name}: un appel dure {ticks:.0f} ticks, trop peu pour le TSC (un appel vide en coûte {empty:.0f}) : "
+            f"augmente la taille dans @data{detail}"
+        )
+
+
+def measure_against(
     program: Program,
     fn: IrFunction,
+    ua: Uarch,
     reference: Path,
     *,
     reps: int = 20,
     trials: int = 10,
-    cpu: int,
-    fast: bool = False,
-) -> float:
-    """Cycles of a whole call of fn's C reference (same name, same signature, in `reference`),
-    with fn's @data, on CPU `cpu`, timed by the same harness as fn (bench --against)."""
+    rounds: int = 3,
+    cpu: int | None = None,
+) -> tuple[float, float, float]:
+    """Cycles of a whole call of fn with its @data: ours, then its C reference (same name, same
+    signature, in `reference`) at gcc -O2 and -O3 -ffast-math. One harness, one CPU of `ua`'s
+    type, in turn, the best of `rounds` (bench --against). Nothing is simulated."""
+    cpu = _cpu_of(ua, performance_cores(ua.pmu_device)[1], cpu)
+    env = {k: v for k, v in os.environ.items() if not k.startswith("CPULANG_PMU")}
+    pinned = [taskset, "-c", str(cpu)] if (taskset := shutil.which("taskset")) is not None else []
+    best = [float("inf")] * 3
     with tempfile.TemporaryDirectory(prefix="cpu-lang-against-") as tmp:
-        exe, data = build_whole(program, fn, Path(tmp), reference=reference, fast=fast)
-        cmd = [*TARGETS[fn.target].emulator, str(exe), str(data), str(reps), str(trials)]
-        if (taskset := shutil.which("taskset")) is not None:
-            cmd = [taskset, "-c", str(cpu), *cmd]
-        env = {k: v for k, v in os.environ.items() if not k.startswith("CPULANG_PMU")}
-        res = subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=1800, env=env)
-    if res.returncode != 0:
-        raise BenchError(f"{fn.name} en C : exécution échouée ({res.returncode}): {res.stderr.strip()}")
-    return float(res.stdout.split()[0])
+        built = []
+        for k, (source, fast) in enumerate(((None, False), (reference, False), (reference, True))):
+            folder = Path(tmp) / str(k)
+            folder.mkdir()
+            built.append(build_whole(program, fn, folder, reference=source, fast=fast))
+        for _ in range(rounds):
+            for k, (exe, data) in enumerate(built):
+                name = fn.name if k == 0 else f"{fn.name} en C"
+                cmd = [*pinned, *TARGETS[fn.target].emulator, str(exe), str(data), str(reps), str(trials)]
+                res = subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=1800, env=env)
+                if res.returncode != 0:
+                    raise BenchError(f"{name}: exécution échouée ({res.returncode}): {res.stderr.strip()}")
+                cycles, _, ticks, _, empty, rejected = (float(x) for x in res.stdout.split()[:6])
+                _check_time(name, cycles, ticks, empty, rejected, trials)
+                best[k] = min(best[k], cycles)
+    return best[0], best[1], best[2]
