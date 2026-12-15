@@ -94,6 +94,33 @@ def test_each_reduction_equals_the_loop_by_hand(t: str, target: str, tmp_path: P
     assert not diags and outcomes and all(o.ok for o in outcomes), (diags, outcomes)
 
 
+@pytest.mark.parametrize("target", ["x86_64", "aarch64"])
+def test_a_converted_element_is_shifted_by_the_unrolling(target: str, tmp_path: Path) -> None:
+    """sum(i in 0..n, unroll = 4) u64(a[i]): the four accumulators all read a[i]."""
+    tools = (AARCH64.cc, AARCH64.runner[0]) if target == "aarch64" else ("cc",)
+    if any(shutil.which(tool) is None for tool in tools):
+        pytest.skip(f"{tools} absent")
+    path = tmp_path / "c.cl"
+    path.write_text("""
+global A: [u8; 23]
+fn total(a: ptr<u8>, n: u64) -> u64 {
+    var s: u64 = 0
+    s = sum(i in 0..n, unroll = 4) u64(a[i])
+    return s
+}
+test "0 + 1 + ... + 22" {
+    var k: u64 = 0
+    while (k < 23) {
+        A[k] = u8(k)
+        k += 1
+    }
+    assert(total(&A[0], 23) == 253)
+}
+""")
+    outcomes, diags, _ = testing.run(path, target=target)
+    assert not diags and outcomes and all(o.ok for o in outcomes), (diags, outcomes)
+
+
 def _compiled(t: str, target: Target) -> tuple[Program, dict[str, IrFunction]]:
     program, diags = sema.analyze(parser.parse(_source(t)), target=target)
     assert not [d for d in diags if d.level is Level.ERROR], diags

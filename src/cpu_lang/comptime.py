@@ -504,6 +504,12 @@ def _shift(e: s.Expr, var: str, offset: int) -> s.Expr:
             return s.BinOp(op, _shift(lhs, var, offset), _shift(rhs, var, offset))
         case s.Index(_, index):
             return dataclasses.replace(e, index=_shift(index, var, offset))
+        case s.Convert(arg=arg) | s.Call(arg=arg):
+            return dataclasses.replace(e, arg=_shift(arg, var, offset))
+        case s.FnCall(args=args):
+            return dataclasses.replace(e, args=tuple(_shift(a, var, offset) for a in args))
+        case s.Ref(target=target):
+            return dataclasses.replace(e, target=_shift(target, var, offset))
     return e
 
 
