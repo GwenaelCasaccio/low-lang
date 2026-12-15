@@ -99,11 +99,11 @@ def test_x86_reads_the_flag_the_operation_writes(t: str, op: str, want: list[str
 @pytest.mark.parametrize(
     ("t", "op", "want"),
     [
-        ("u64", "add_overflow", ["adds x21, x19, x20", "cset w22, hs"]),
-        ("i64", "sub_overflow", ["subs x21, x19, x20", "cset w22, vs"]),
-        ("u32", "sub_overflow", ["subs w21, w19, w20", "cset w22, lo"]),  # lo: no carry, a borrow
-        ("u64", "mul_overflow", ["mul x21, x19, x20", "umulh x22, x19, x20", "cmp x22, #0", "cset w22, ne"]),
-        ("i32", "mul_overflow", ["smull x21, w19, w20", "sxtw x16, w21", "cmp x21, x16"]),
+        ("u64", "add_overflow", ["adds x6, x8, x7", "cset w5, hs"]),
+        ("i64", "sub_overflow", ["subs x6, x8, x7", "cset w5, vs"]),
+        ("u32", "sub_overflow", ["subs w6, w8, w7", "cset w5, lo"]),  # lo: no carry, a borrow
+        ("u64", "mul_overflow", ["mul x6, x8, x7", "umulh x5, x8, x7", "cmp x5, #0", "cset w5, ne"]),
+        ("i32", "mul_overflow", ["smull x6, w8, w7", "sxtw x16, w6", "cmp x6, x16"]),
     ],
 )
 def test_aarch64_sets_the_flags_on_purpose(t: str, op: str, want: list[str]) -> None:
