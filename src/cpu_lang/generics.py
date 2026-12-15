@@ -29,6 +29,8 @@ Generic unions (#62): `union Option(comptime T: type) { None, Some: T }` is neve
 type written `Option<u64>` (a parameter, a variable, a field, a result) gets the instance
 Option__u64, a union like any other, shown by `cpu-lang layout` as `union Option<u64>`. The
 tag constants (Option.None, Option.Some) are the generic's, shared by its instances.
+Generic structs (#271) are the same: `struct Vec(comptime T: type) { data: ptr<T>, len: u64 }`,
+`Vec<u64>` is Vec__u64, shown `struct Vec<u64>`. `Vec` written alone is refused.
 
 Resolved first, before the distinct types and the enums: what follows sees only functions."""
 
@@ -321,7 +323,7 @@ def _union_instances(module: s.Module, types: frozenset[str]) -> s.Module:
         if name not in generic:
             known = ", ".join(sorted(generic))
             raise GenericError(
-                f"'{name}<...>' : seuls ptr<T>, slice<T> et les unions génériques"
+                f"'{name}<...>' : seuls ptr<T>, slice<T> et les structs ou unions génériques"
                 + (f" ({known})" if known else "")
                 + " prennent des types",
                 line,
@@ -330,10 +332,11 @@ def _union_instances(module: s.Module, types: frozenset[str]) -> s.Module:
         return dataclasses.replace(module, generic_uses=[])
     made: dict[str, s.Struct] = {}
     head = re.compile(r"(?<![A-Za-z0-9_])(" + "|".join(map(re.escape, generic)) + r")<")
+    bare = re.compile(r"(?<![A-Za-z0-9_.])(" + "|".join(map(re.escape, generic)) + r")(?![A-Za-z0-9_<.])")
 
     def instance(name: str, args: list[str], line: int) -> str:
         g = generic[name]
-        shown = f"{name}<{', '.join(args)}>"
+        shown = f"{name}<{', '.join(made[a].instance or a if a in made else a for a in args)}>"
         if len(args) != len(g.params):
             raise GenericError(f"{shown} : {name} prend {len(g.params)} type(s) ({', '.join(g.params)})", line)
         for a in args:
@@ -354,6 +357,11 @@ def _union_instances(module: s.Module, types: frozenset[str]) -> s.Module:
 
     def kind(text: str, line: int) -> str:
         """`ptr<Option<u64>>` -> `ptr<Option__u64>`: the innermost first."""
+        if (m := bare.search(text)) is not None:
+            g = generic[m.group(1)]
+            raise GenericError(
+                f"'{text}' : {g.name} est générique, écris {g.name}<{', '.join(g.params)}> avec des types", line
+            )
         while (m := head.search(text)) is not None:
             depth, end = 1, m.end()
             while depth:
@@ -375,11 +383,17 @@ def _union_instances(module: s.Module, types: frozenset[str]) -> s.Module:
             return tuple(relabel(x, line) for x in node)
         if not dataclasses.is_dataclass(node) or isinstance(node, type):
             return node
+        if isinstance(node, s.Name) and "<" in node.ident:  # size_of(Vec<u64>), size_of(ptr<Option<u8>>)
+            return s.Name(kind(node.ident, line))
         line = getattr(node, "line", line) if isinstance(getattr(node, "line", None), int) else line
         changes: dict[str, object] = {}
         for fl in dataclasses.fields(node):
             v = getattr(node, fl.name)
-            if fl.name in {"kind", "ret", "base", "elem"} and isinstance(v, str) and "<" in v:
+            if (
+                fl.name in {"kind", "ret", "base", "elem"}
+                and isinstance(v, str)
+                and ("<" in v or (fl.name in {"kind", "ret"} and bare.search(v)))
+            ):
                 changes[fl.name] = kind(v, line)
             elif isinstance(v, (tuple, list)) or (dataclasses.is_dataclass(v) and not isinstance(v, type)):
                 new = relabel(tuple(v) if isinstance(v, list) else v, line)
