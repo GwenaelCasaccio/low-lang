@@ -40,6 +40,15 @@ def test_the_machine_agrees_with_the_evaluator(seed: int) -> None:
     assert not case.failures, (case.failures, case.source)
 
 
+@needs_cc
+@pytest.mark.parametrize("seed", [k for k in range(1, 20) if "select(" in fuzz.program(k, selects=True)[0]][:8])
+def test_programs_with_select_agree_too(seed: int) -> None:
+    case = fuzz.run_case(seed, selects=True)
+    assert "select(" in case.source
+    assert not case.errors, (case.errors, case.source)
+    assert not case.failures, (case.failures, case.source)
+
+
 MISSING_JMP = """fn f(p0: u64) -> u64 {
     if (p0 < 100) {
         if (p0 > 50) {

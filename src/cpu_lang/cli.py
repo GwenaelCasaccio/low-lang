@@ -316,7 +316,7 @@ def fuzz(
     wrong = refused = 0
     for k in range(seed, seed + count):
         with console.status(f"programme {k}..."):
-            case = fz.run_case(k, target)
+            case = fz.run_case(k, target, selects=True)
         if not case.failures and not case.errors:
             continue
         pressure = all("plus de registre" in e for e in case.errors) and not case.failures

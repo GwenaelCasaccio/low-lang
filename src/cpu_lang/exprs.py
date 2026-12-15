@@ -1810,6 +1810,14 @@ class Lowerer:
                     self.check_compare_int(lhs)
                     self.check(rhs)
                     return
+                if op == "select":  # on variables and constants (conditions.py)
+                    if t.cls is not RegClass.GPR:
+                        raise self.fail(f"'{e}': select choisit entre entiers ou pointeurs, ici {t.name}")
+                    assert isinstance(lhs, s.BinOp) and isinstance(rhs, s.BinOp)
+                    self.check_compare_int(lhs)
+                    self.check(rhs.lhs)
+                    self.check(rhs.rhs)
+                    return
                 if op == "mulhi" and (t.cls is not RegClass.GPR or t.width != 64 or t.signed):
                     raise self.fail(f"'{e}': mulhi prend deux u64 (les 64 bits hauts du produit), ici {t.name}")
                 if t.cls is RegClass.GPR and op in s.DIVLIKE:
@@ -2319,6 +2327,8 @@ class Lowerer:
                 return True
             case s.BinOp(op) if op in s.COMPARISONS:
                 return True  # 0 or 1
+            case s.BinOp("select", _, s.BinOp("pick", x, y)):
+                return self.canonical(x, ty) and self.canonical(y, ty)  # one of the two, whole
             case s.BinOp("&" | "|" | "^") if ty.name == "bool":
                 return True
         return False
@@ -2355,6 +2365,8 @@ class Lowerer:
                 self.setcc(e, t)
             case s.BinOp("keep"):
                 self.int_keep(e, t)
+            case s.BinOp("select"):
+                self.int_choose(e, t)
             case s.BinOp():
                 self.int_binop(e, t)
             case s.Mem() if e in self.narrow:
@@ -2670,6 +2682,46 @@ class Lowerer:
         self.emit("cmp", t, tmp)
         self.emit(f"cmov{cc}", t, tmp)
         self.release(tmp)
+
+    def int_choose(self, e: s.BinOp, t: RegOp) -> None:
+        """t = select(a op b, x, y): cmp a, b; mov t, y; cmov<cc> t, x. The cmp first: t may hold a
+        or b, and mov leaves the flags alone. t already x, or x a constant: the opposite condition
+        and the other value (cmov takes no immediate)."""
+        cond, pick = e.lhs, e.rhs
+        assert isinstance(cond, s.BinOp) and isinstance(pick, s.BinOp)
+        holds, fails = (SETCC_SIGNED, KEEP_SIGNED) if self.cmp_signed else (SETCC, KEEP)
+        lhs, op, rhs = cond.lhs, cond.op, cond.rhs
+        if isinstance(lhs, s.Imm):
+            lhs, rhs, op = rhs, lhs, {"<": ">", "<=": ">=", ">": "<", ">=": "<="}.get(op, op)
+        a, b = self.operand(lhs), self.operand(rhs)  # type: ignore[arg-type]
+        x, y = self.operand(pick.lhs), self.operand(pick.rhs)  # type: ignore[arg-type]
+        t64 = RegOp(sized(t.info.canonical, RegClass.GPR, 64))
+
+        def in_t(o: IrOperand) -> bool:
+            return isinstance(o, RegOp) and o.info.canonical == t.info.canonical
+
+        base, src, cc = y, x, holds[op].removeprefix("set")
+        if in_t(x) or (isinstance(x, ImmOp) and not in_t(y)):
+            base, src, cc = x, y, fails[op]
+        temps: list[RegOp] = []
+        if isinstance(a, MemOp) and isinstance(b, MemOp):  # two spilled variables: cmp takes one
+            temps.append(self.temp())
+            a64 = RegOp(sized(temps[-1].info.canonical, RegClass.GPR, 64))
+            self.raw("mov", a64, a)
+            a = a64
+        if isinstance(src, ImmOp):
+            temps.append(self.temp())
+            src64 = RegOp(sized(temps[-1].info.canonical, RegClass.GPR, 64))
+            self.raw("mov", src64, src)
+            src = src64
+        if isinstance(a, MemOp) and isinstance(b, ImmOp):
+            a = dataclasses.replace(a, size="qword")
+        self.raw("cmp", a, b)
+        if not in_t(base):
+            self.raw("mov", t64, base)
+        self.raw(f"cmov{cc}", t64, src)
+        for tmp in temps:
+            self.release(tmp)
 
     def int_keep(self, e: s.BinOp, t: RegOp) -> None:
         """t = keep(x > lim, x): x where the comparison holds, else 0. x is loaded once into t,

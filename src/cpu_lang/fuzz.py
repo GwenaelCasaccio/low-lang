@@ -22,7 +22,7 @@ MASK = (1 << 64) - 1
 
 # --- a tiny language: what the generator writes and the evaluator runs ---------------------
 
-type Expr = Const | Var | Bin | Call
+type Expr = Const | Var | Bin | Call | Select
 
 
 @dataclass(frozen=True)
@@ -56,6 +56,15 @@ class Cmp:
     op: str
     lhs: Expr
     rhs: Expr
+
+
+@dataclass(frozen=True)
+class Select:
+    """select(a < b, x, y): both values computed, then cmov / csel."""
+
+    cond: Cmp
+    then: Expr
+    orelse: Expr
 
 
 @dataclass(frozen=True)
@@ -132,6 +141,8 @@ class Evaluator:
                 return self.call(fn, [self.expr(a, env) for a in args])
             case Bin(op, lhs, rhs):
                 return _apply(op, self.expr(lhs, env), self.expr(rhs, env))
+            case Select(cond, then, orelse):
+                return self.expr(then if self.cond(cond, env) else orelse, env)
         raise AssertionError(e)
 
     def cond(self, c: Cond, env: dict[str, int]) -> bool:
@@ -204,6 +215,8 @@ def expr_text(e: Expr) -> str:
             return f"{fn}({', '.join(expr_text(a) for a in args)})"
         case Bin(op, lhs, rhs):
             return f"({expr_text(lhs)} {op} {expr_text(rhs)})"
+        case Select(cond, then, orelse):
+            return f"select({cond_text(cond)}, {expr_text(then)}, {expr_text(orelse)})"
     raise AssertionError(e)
 
 
@@ -278,6 +291,7 @@ class Generator:
     # shifts by a variable are drawn from their own stream: the main one, and so the programs of
     # the seeds kept by the regression tests, stay what they were
     shifts: random.Random = field(default_factory=lambda: random.Random(0))
+    selects: random.Random | None = None  # its own stream too; None: no select (the seeds kept by the tests)
 
     def fresh(self, prefix: str) -> str:
         self.count += 1
@@ -292,20 +306,31 @@ class Generator:
         return Const(self.rng.randrange(0, 1 << 64))  # beyond imm32: mov r, imm64
 
     def expr(self, scope: _Scope, depth: int, calls: bool) -> Expr:
+        e = self.plain(scope, depth, calls)
+        if not calls or self.selects is None or self.selects.random() >= 0.15:  # calls: not after && or ||
+            return e
+        own, self.rng = self.rng, self.selects  # the rest of the program is the same without it
+        op = self.rng.choice(["<", "<=", ">", ">=", "==", "!="])
+        cond = Cmp(op, self.plain(scope, 1, False), self.plain(scope, 1, False))
+        other = self.plain(scope, 1, False)
+        self.rng = own
+        return Select(cond, e, other)
+
+    def plain(self, scope: _Scope, depth: int, calls: bool) -> Expr:
         r = self.rng.random()
         if depth <= 0 or r < 0.3:
             return Var(self.rng.choice(scope.readable)) if scope.readable and r < 0.75 else self.constant()
         if calls and self.functions and r < 0.4:
             callee = self.rng.choice(self.functions)
-            return Call(callee.name, tuple(self.expr(scope, 1, False) for _ in callee.params))
+            return Call(callee.name, tuple(self.plain(scope, 1, False) for _ in callee.params))
         op = self.rng.choice(["+", "-", "*", "&", "|", "^", "<<", ">>"])
-        lhs = self.expr(scope, depth - 1, False)
+        lhs = self.plain(scope, depth - 1, False)
         if op in ("<<", ">>"):
             count = Const(self.rng.randrange(0, 64))
             if scope.readable and self.shifts.random() < 0.5:  # by a variable: shlx / shrx, modulo 64
                 return Bin(op, lhs, Var(self.shifts.choice(scope.readable)))
             return Bin(op, lhs, count)
-        return Bin(op, lhs, self.expr(scope, depth - 1, False))
+        return Bin(op, lhs, self.plain(scope, depth - 1, False))
 
     def division(self, scope: _Scope) -> Bin:
         """a / d, a % d: the language wants a division alone, on variables or constants."""
@@ -392,10 +417,14 @@ class Case:
     errors: list[str]  # compile errors (a valid program refused: also a bug)
 
 
-def program(seed: int, functions: int = 6, calls: int = 8) -> tuple[str, list[tuple[str, list[int], int]]]:
+def program(
+    seed: int, functions: int = 6, calls: int = 8, *, selects: bool = False
+) -> tuple[str, list[tuple[str, list[int], int]]]:
     """The source of a random program with its test, and the expected calls."""
     rng = random.Random(seed)
-    gen = Generator(rng, shifts=random.Random(seed ^ 0x5F1F7))
+    gen = Generator(
+        rng, shifts=random.Random(seed ^ 0x5F1F7), selects=random.Random(seed ^ 0x5E1EC7) if selects else None
+    )
     for _ in range(functions):
         gen.function()
     ev = Evaluator(gen.functions)
@@ -409,8 +438,8 @@ def program(seed: int, functions: int = 6, calls: int = 8) -> tuple[str, list[tu
     return f'{text}\n\ntest "fuzz {seed}" {{\n{body}\n}}\n', checks
 
 
-def run_case(seed: int, target: str | None = None) -> Case:
-    source, _ = program(seed)
+def run_case(seed: int, target: str | None = None, *, selects: bool = False) -> Case:
+    source, _ = program(seed, selects=selects)
     with tempfile.TemporaryDirectory() as tmp:
         path = Path(tmp) / f"fuzz{seed}.cl"
         path.write_text(source)

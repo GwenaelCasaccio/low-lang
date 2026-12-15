@@ -317,6 +317,8 @@ class _Fn:
                 g = self.globals.get(n)
                 return exprs.type_of(g.kind) if g is not None and g.count is None else None
             case s.BinOp(op, lhs, rhs):
+            case s.BinOp("select", _, pick):
+                return self.type_of(pick)
                 if op in s.COMPARISONS:
                     return TYPES["bool"]
                 return self.type_of(lhs) or self.type_of(rhs)
@@ -465,6 +467,14 @@ class _Fn:
                 self.emit("cset", RegOp(_w(reg)), LabelOp(cc))
                 return _Val(reg, dest is None)
             case s.BinOp("keep", s.BinOp() as cond, x):  # x where cond holds, else 0: cmp, csel with xzr
+            case s.BinOp("select", s.BinOp() as cond, s.BinOp() as pick):  # both values, cmp, csel
+                x, y = self.value(pick.lhs, t), self.value(pick.rhs, t)
+                cc = self.compare(s.Cond(cond.lhs, cond.op, cond.rhs, self.line))
+                self.release(x)
+                self.release(y)
+                reg = dest or self.temp()
+                self.emit("csel", RegOp(reg), RegOp(x.reg), RegOp(y.reg), LabelOp(cc))
+                return _Val(reg, dest is None)
                 out = self.value(x, t, dest)
                 cc = self.compare_loaded(cond, x, out.reg, t)
                 self.emit("csel", RegOp(out.reg), RegOp(out.reg), RegOp("xzr"), LabelOp(cc))

@@ -99,6 +99,8 @@ def _needs_statement(e: s.Expr, kinds: Kinds) -> bool:
             return True
         case s.Index(_, index, _):
             return not _addressable(index) or _needs_statement(index, kinds)
+        case s.BinOp("select"):
+            return True
         case s.BinOp(op, lhs, rhs):
             division = op in s.DIVLIKE and kinds.of(e) not in ("f32", "f64")
             return division or _needs_statement(lhs, kinds) or _needs_statement(rhs, kinds)
@@ -139,6 +141,8 @@ class _Hoister:
             case s.BinOp(op, lhs, rhs) if op in s.DIVLIKE and _needs_statement(e, self.kinds):
                 a, b = self.operand(lhs, kind, line, out), self.operand(rhs, kind, line, out)
                 return self.named(s.BinOp(op, a, b), kind, line, out)
+            case s.BinOp("select"):
+                return self.named(self.select(e, kind, line, out), kind, line, out)
             case s.BinOp(op, lhs, rhs):
                 return s.BinOp(op, self.split(lhs, kind, line, out), self.split(rhs, kind, line, out))
             case s.Convert(k, arg):
@@ -156,7 +160,9 @@ class _Hoister:
 
     def named(self, e: s.Expr, kind: str, line: int, out: list[tuple[str, str, s.Expr]]) -> s.Name:
         name = self.name(line)
-        out.append((name, self.kinds.of(e) or kind, e))
+        held = "bool" if isinstance(e, s.BinOp) and e.op in s.COMPARISONS else self.kinds.of(e) or kind
+        self.kinds.vars[name] = held
+        out.append((name, held, e))
         return s.Name(name)
 
     def cond(self, c: s.CondExpr, out: list[tuple[str, str, s.Expr]], first: list[bool]) -> s.CondExpr:
@@ -222,6 +228,10 @@ class _Hoister:
                         self.errors.append((line, msg))
                     return s.Imm(0)  # reported: nothing more to say about it
                 return self.named(call, "u64", line, out)
+            case s.BinOp("select", _, pick):
+                kind = self.kinds.of(pick) or "u64"
+                chosen = self.select(e, kind, line, out)
+                return chosen if top else self.named(chosen, kind, line, out)
             case s.BinOp(op, lhs, rhs):
                 new = s.BinOp(op, self.calls(lhs, line, out), self.calls(rhs, line, out))
                 checked_mul = (  # overflow(check): a u64 product of two variables is a mul (rdx:rax)
@@ -247,6 +257,30 @@ class _Hoister:
             case s.Ref(target):
                 return s.Ref(self.calls(target, line, out))
         return e
+
+    def select(self, e: s.BinOp, kind: str, line: int, out: list[tuple[str, str, s.Expr]]) -> s.BinOp:
+        """select(c, x, y) on variables and constants: the rest is computed before, both values."""
+        pick, test = e.rhs, self.calls(e.lhs, line, out)
+        assert isinstance(pick, s.BinOp) and isinstance(test, s.BinOp)
+        if isinstance(test.lhs, s.Imm) and isinstance(test.rhs, s.Imm):  # cmp wants a register
+            kind0 = "i64" if min(test.lhs.value, test.rhs.value) < 0 else "u64"
+            test = s.BinOp(test.op, self.named(test.lhs, kind0, line, out), test.rhs)
+        test = self.compared(test, "bool", line, out)
+        assert isinstance(test, s.BinOp)
+        kinds = {self.kinds.of_field(x) for x in (test.lhs, test.rhs)}
+        if kinds & {"f32", "f64"}:  # the flags of a float compare have a case of their own (NaN): setcc does it
+            test = s.BinOp("!=", self.named(test, "bool", line, out), s.Imm(0))
+        else:
+            sides = [
+                x if isinstance(x, s.Name) or (isinstance(x, s.Imm) and -(1 << 31) <= x.value < 1 << 31)
+                else self.named(x, self.kinds.of_field(x) or "u64", line, out)
+                for x in (test.lhs, test.rhs)
+            ]  # fmt: skip
+            test = s.BinOp(test.op, *sides)
+        held = self.kinds.of_field(pick.lhs) or self.kinds.of_field(pick.rhs) or kind
+        values = [self.calls(x, line, out) for x in (pick.lhs, pick.rhs)]
+        values = [x if isinstance(x, (s.Name, s.Imm)) else self.named(x, held, line, out) for x in values]
+        return s.BinOp("select", test, s.BinOp("pick", *values))
 
     def compared(self, e: s.Expr, kind: str | None, line: int, out: list[tuple[str, str, s.Expr]]) -> s.Expr:
         if kind != "bool" or not isinstance(e, s.BinOp) or e.op not in s.COMPARISONS:

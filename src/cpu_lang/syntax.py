@@ -94,7 +94,9 @@ FUNCTIONS = frozenset({"max", "min", "mulhi", *OVERFLOW})
 # keep(c, x): x where the comparison c holds, else 0; made by a filtered reduction on integers
 # (iterators.py), never written (a function of the program may be called keep): cmp + cmov from a
 # zeroed register (x86), csel with xzr (aarch64).
-INTERNAL = frozenset({"keep"})
+# select(c, x, y): x where the comparison c holds, else y: select(c, pick(x, y)), on integers and
+# pointers. Both are computed, then cmp + cmov (x86), csel (aarch64): never a jump.
+INTERNAL = frozenset({"keep", "select", "pick"})
 # Take rax and rdx (div, mul): computed alone, `q = a / b`, `h = mulhi(a, b)` (the high 64 bits of a * b).
 DIVLIKE = frozenset({"/", "%", "mulhi"})
 
@@ -135,6 +137,8 @@ class BinOp:
     rhs: Expr
 
     def __str__(self) -> str:
+        if self.op == "select" and isinstance(self.rhs, BinOp) and self.rhs.op == "pick":
+            return f"select({self.lhs}, {self.rhs.lhs}, {self.rhs.rhs})"
         if self.op in FUNCTIONS or self.op in INTERNAL:
             return f"{self.op}({self.lhs}, {self.rhs})"
 

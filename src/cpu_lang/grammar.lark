@@ -229,6 +229,7 @@ MULOP: "*" | "/" | "%"
      | "&" atom                     -> ref        // &x, &p[i], &p[i].f: an address
 // map(a, n, |x| x * 2): a closure, only as an argument (a comptime parameter's, generics.py)
 ?arg: expr
+    | expr CMPOP expr -> compare  // select(x < lim, x, lim): its first argument only
     | "|" NAME ("," NAME)* "|" [CAPTURES] value -> closure  // |x| [k] x * k: k copied, written
 CAPTURES.3: /\[\s*[A-Za-z_][A-Za-z0-9_]*(\s*,\s*[A-Za-z_][A-Za-z0-9_]*)*\s*\]/  // only after |x|: the contextual lexer
 // a[i + 8]: element i + 8 of a typed pointer (name and "[" without space, else a memory operand)
