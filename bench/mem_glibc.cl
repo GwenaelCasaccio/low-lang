@@ -20,7 +20,7 @@ fn copy_16(dst: ptr<u8>, src: ptr<u8>, n: u64, turns: u64) {
     var k: u64 = 0
     @expect(golden_cove: cycles_per_iter <= 7)
     @expect(gracemont: cycles_per_iter <= 7)
-    @expect(neoverse_n2: cycles_per_iter <= 8.5)
+    @expect(neoverse_n2: cycles_per_iter <= 7)
     while (k < turns) {
         copy_u8(dst, src, n)
         k += 1
@@ -77,11 +77,13 @@ fn find_16(a: ptr<u8>, x: u8, n: u64, turns: u64) -> u64 {
 }
 
 @data(n = 256, turns = 1024)
-@expect(vs_c <= 1.9)
+@expect(golden_cove: vs_c <= 1.4)
+@expect(gracemont: vs_c <= 1.4)
+@expect(neoverse_n2: vs_c <= 1.6)
 fn copy_256(dst: ptr<u8>, src: ptr<u8>, n: u64, turns: u64) {
     var k: u64 = 0
-    @expect(golden_cove: cycles_per_iter <= 10.5)
-    @expect(gracemont: cycles_per_iter <= 19.5)
+    @expect(golden_cove: cycles_per_iter <= 9.5)
+    @expect(gracemont: cycles_per_iter <= 15)
     @expect(neoverse_n2: cycles_per_iter <= 21)
     while (k < turns) {
         copy_u8(dst, src, n)
@@ -90,11 +92,13 @@ fn copy_256(dst: ptr<u8>, src: ptr<u8>, n: u64, turns: u64) {
 }
 
 @data(n = 256, turns = 1024, x = 7)
-@expect(vs_c <= 2.0)
+@expect(golden_cove: vs_c <= 1.5)
+@expect(gracemont: vs_c <= 1.3)
+@expect(neoverse_n2: vs_c <= 2)
 fn fill_256(dst: ptr<u8>, x: u8, n: u64, turns: u64) {
     var k: u64 = 0
-    @expect(golden_cove: cycles_per_iter <= 10.5)
-    @expect(gracemont: cycles_per_iter <= 16)
+    @expect(golden_cove: cycles_per_iter <= 9.5)
+    @expect(gracemont: cycles_per_iter <= 14)
     @expect(neoverse_n2: cycles_per_iter <= 20.5)
     while (k < turns) {
         fill(u8, dst, x, n)
