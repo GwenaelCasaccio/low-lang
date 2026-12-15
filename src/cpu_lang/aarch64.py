@@ -1142,7 +1142,7 @@ class _Fn:
             raise UnsupportedError(self.line, f"@copy {target} = {value} : tailles différentes")
         src = self.lea(value, None)
         dst = self.lea(target, None)
-        plan = [(o + k, 16) for o, n in exprs.copy_plan(size) for k in range(0, n, 16)] if size >= 16 else []
+        plan = [(o + k, 16) for o, n in exprs.copy_plan(size) for k in range(0, n, 16) if n >= 16]
         rest = [(o, n) for o, n in exprs.copy_plan(size) if n < 16]
         first = len(self.out)
         for off, _ in plan:

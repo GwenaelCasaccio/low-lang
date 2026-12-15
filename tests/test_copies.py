@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import shutil
+from pathlib import Path
+
 import pytest
 
-from cpu_lang import sema
+from cpu_lang import sema, testing
 from cpu_lang.ir import IrInstr, Level
 from cpu_lang.parser import parse
 from cpu_lang.sim import analyze_loop
@@ -99,3 +102,35 @@ def test_copies_per_iter_on_aarch64() -> None:
     assert f is not None
     report = analyze_loop(f, f.loops()[0], NEOVERSE_N2)
     assert report.copies == ("l. 10 : @copy p[i] = q[i]",)
+
+
+@pytest.mark.skipif(shutil.which("cc") is None, reason="cc absent")
+@pytest.mark.parametrize("target", ["x86_64", "aarch64"])
+def test_a_copy_writes_its_size_and_nothing_after(tmp_path: Path, target: str) -> None:
+    """aarch64 wrote 32 bytes for a struct of 24: the element after it was lost."""
+    parts = []
+    for words in range(1, 12):
+        name, n = f"W{words}", words * 4
+        fields = ", ".join(f"f{k}: u32" for k in range(words))
+        parts.append(f"""struct {name} {{ {fields} }}
+global A{words}: [{name}; 2]
+global B{words}: [{name}; 3]
+test "{n} octets" {{
+    var a: ptr<u8> = ptr<u8>(&A{words}[0])
+    var b: ptr<u8> = ptr<u8>(&B{words}[0])
+    for (var i: u64 = 0; i < {2 * n}; i += 1) {{ a[i] = u8(i + 1) }}
+    for (var j: u64 = 0; j < {3 * n}; j += 1) {{ b[j] = 200 }}
+    @copy
+    B{words}[1] = A{words}[1]
+    var bad: u64 = 0
+    for (var k: u64 = 0; k < {n}; k += 1) {{
+        if (b[k] != 200 || b[k + {2 * n}] != 200 || b[k + {n}] != a[k + {n}]) {{ bad += 1 }}
+    }}
+    assert(bad == 0)
+}}""")
+    path = tmp_path / "copies.cl"
+    path.write_text("\n".join(parts))
+    outcomes, diags, _ = testing.run(path, target=target)
+    assert not [d for d in diags if d.level is Level.ERROR], diags
+    assert len(outcomes) == 11
+    assert all(o.ok for o in outcomes), [o for o in outcomes if not o.ok]
