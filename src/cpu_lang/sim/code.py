@@ -87,6 +87,8 @@ def loop_code(fn: IrFunction, loop: IrLoop, program: Program | None = None) -> C
     originals = list(instrs)
     owner = [fn.name] * len(instrs)
     indirect = _indirect(instrs, program)
+    if any(i.mnemonic in isa.SYSCALLS for i in instrs) and not loop.has_branches:
+        raise CodeError("appel système : le noyau, dont le code n'est pas connu, la boucle n'est pas simulée")
     pending = [target(i) for i in instrs if i.mnemonic in isa.CALLS or i.tail] + list(indirect)
     seen: set[str] = set()
     while pending:

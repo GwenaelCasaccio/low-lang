@@ -3793,6 +3793,15 @@ un appel à du code que le compilateur ne voit pas reste lisible :
   registre vectoriel callee-saved. Une variable dont la dernière lecture est l'argument même
   de l'appel n'a pas à survivre : elle reste dans un registre caller-saved, hors des
   registres d'arguments (charger `rsi` ne doit pas écraser ce qu'on lira pour `rdx`).
+- **appel système** (#272) : `syscall(n, a1, ..., a6) -> i64` parle au noyau Linux sans la
+  libc. Le numéro et au plus six arguments vont dans les registres du noyau : `rax`, `rdi`,
+  `rsi`, `rdx`, `r10`, `r8`, `r9` sur x86-64 ; `x8`, `x0`-`x5` puis `svc #0` sur aarch64.
+  Ce n'est pas un `call` : rien n'est empilé, la pile n'a pas à être alignée, et seuls `rcx`
+  et `r11` (x86-64) sont perdus en plus du résultat. `fn write(fd, p, n) -> i64 { return
+  syscall(1, fd, p, n) }` donne `mov rax, 1`, `syscall`, `ret`. Le résultat est celui du
+  noyau : une erreur est un négatif (`-9` : EBADF). Le simulateur ne voit pas le noyau : une
+  boucle qui fait un appel système n'est pas simulée, et le rapport le dit. Une fonction du
+  programme nommée `syscall` reste la sienne.
 - **variadiques** (`printf(f: ptr<u8>, ...)`) : `al` = nombre de registres vectoriels passés
   (`mov eax, 1` / `xor eax, eax`), et un flottant y est un `f64` comme en C : passer un `f32`
   est une erreur qui demande `f64(x)`.
@@ -5226,6 +5235,7 @@ src/cpu_lang/
 - [x] `enum` (match exhaustif) et unions étiquetées (disposition, variante lue vérifiée par bras)
 - [x] Temporaires choisis selon la vivacité (registre d'une variable morte, paramètres sortis de leur registre ABI)
 - [x] Appels imbriqués et divisions entières dans les expressions (calculés d'abord, dans l'ordre)
+- [x] `syscall(n, ...)` : appel système Linux dans les registres du noyau, x86-64 et aarch64 (#272)
 - [x] Indices calculés (`a[idx[i]]`, `d[v[0].len]`) et appels rangés dans un champ ou un élément :
   d'abord dans leur variable, montrée par l'assembleur
 - [x] `match` : table de sauts (relative, comme gcc) ou comparaisons ; saut indirect prédit (ITTAGE simplifié)

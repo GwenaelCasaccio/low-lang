@@ -25,6 +25,8 @@ class Target:
     cc: str  # links an executable (with the libc)
     assembler: tuple[str, ...]  # assembles an object file
     runner: tuple[str, ...] = ()  # runs an executable of this target on this machine (an emulator)
+    syscall_regs: tuple[str, ...] = ()  # syscall(n, a1..a6): the number, then the arguments (Linux)
+    syscall_writes: frozenset[str] = frozenset()  # what the kernel changes, the result's register included
 
     def vec_reg(self, k: int) -> str:
         return f"{self.vec}{k}"
@@ -69,6 +71,8 @@ X86_64 = Target(
     vec="zmm",
     cc="cc",
     assembler=("as", "--64"),
+    syscall_regs=("rax", "rdi", "rsi", "rdx", "r10", "r8", "r9"),  # r10, not rcx: syscall writes rcx
+    syscall_writes=frozenset({"rax", "rcx", "r11"}),  # rcx: the return address, r11: the flags
 )
 
 # AAPCS64, Linux; selection and assembly in aarch64.py
@@ -87,6 +91,8 @@ AARCH64 = Target(
     cc="aarch64-linux-gnu-gcc",
     assembler=("aarch64-linux-gnu-as",),
     runner=("qemu-aarch64", "-L", "/usr/aarch64-linux-gnu"),
+    syscall_regs=("x8", "x0", "x1", "x2", "x3", "x4", "x5"),  # svc #0
+    syscall_writes=frozenset({"x0"}),
 )
 
 TARGETS = {X86_64.name: X86_64, AARCH64.name: AARCH64}

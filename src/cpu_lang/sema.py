@@ -385,6 +385,7 @@ class _Fn:
         if sem.reads_flags:
             reads.append(FLAGS)
         reads.extend(sem.implicit_reads)
+        reads.extend(instr.reads)
         for reg in reads:
             canonical = reg_info(reg).canonical if reg != FLAGS else FLAGS  # type: ignore[union-attr]
             if canonical not in self.defined:
@@ -1537,12 +1538,26 @@ def check_same_as(module: s.Module) -> list[tuple[int, str, s.Function]]:
     return out
 
 
+def _calls_named(name: str, node: object) -> bool:
+    """A call to `name` anywhere in node (a condition, an argument, a nested block)."""
+    if isinstance(node, s.FnCall) and node.fn == name and node.via is None:
+        return True
+    if isinstance(node, (tuple, list)):
+        return any(_calls_named(name, x) for x in node)
+    if dataclasses.is_dataclass(node) and not isinstance(node, type):
+        return any(_calls_named(name, getattr(node, f.name)) for f in dataclasses.fields(node))
+    return False
+
+
 def front(module: s.Module) -> tuple[s.Module, list[Diagnostic]]:
     """What every target shares: struct layouts, size_of, function pointers, structs by value,
     calls and divisions out of the conditions."""
     diags: list[Diagnostic] = [
         Diagnostic(Level.ERROR, line, msg) for line, msg in exprs.register_structs(module.structs)
     ]
+    declared = {f.name for f in [*module.functions, *module.externs]}
+    if "syscall" not in declared and _calls_named("syscall", (module.functions, module.tests)):
+        module = dataclasses.replace(module, externs=[*module.externs, exprs.SYSCALL])  # the builtin
     diags += [Diagnostic(Level.ERROR, line, msg, file=f.source) for line, msg, f in check_same_as(module)]
     diags += [Diagnostic(Level.ERROR, line, msg, file=f.source) for line, msg, f in enums.check_matches(module)]
     module, folded = exprs.fold_sizes(module)  # size_of(Node), align_of(Node): constants
@@ -1620,6 +1635,11 @@ def _x86(module: s.Module, diags: list[Diagnostic], avx512: bool) -> tuple[Progr
             if callee is None:
                 clobbered |= written(call.fn)
                 continue
+            if exprs.is_syscall(callee):  # the kernel keeps every register but these
+                regs = set(X86_64.syscall_writes) | {reg_info(r).canonical for r in X86_64.syscall_regs}  # type: ignore[union-attr]
+                call_writes[call.fn] = frozenset(regs)
+                clobbered |= regs
+                continue
             regs = set(written(call.fn)) | calls.RETURN_REGS  # extern: every caller-saved register
             regs |= {reg_info(r).canonical for r in exprs.results_of(callee.ret) or []}  # type: ignore[union-attr]
             for place in exprs.arg_locations(callee.params).values():
@@ -1634,6 +1654,7 @@ def _x86(module: s.Module, diags: list[Diagnostic], avx512: bool) -> tuple[Progr
             clobbered,
             # return tail g(x): no call from our frame (jmp after the epilogue), nothing lives after it
             strict=any(call.mode != "tail" for call in typed),
+            aligned=any(call.mode != "tail" and not exprs.is_syscall(signatures.get(call.fn)) for call in typed),
             outgoing=outgoing,
             call_writes=call_writes,
             noreturn=noreturn,

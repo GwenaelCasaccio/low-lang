@@ -56,6 +56,7 @@ def reads_writes(instr: IrInstr) -> tuple[set[str], set[str]]:
     if instr.mnemonic == "ret":
         reads |= RETURN_REGS
     reads.update(sem.implicit_reads)
+    reads.update(instr.reads)
     writes: set[str] = set(sem.implicit_writes)
     if sem.dest_written and instr.operands and isinstance(instr.operands[0], RegOp):
         writes.add(instr.operands[0].info.canonical)

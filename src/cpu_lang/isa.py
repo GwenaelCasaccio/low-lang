@@ -157,6 +157,9 @@ TABLE: dict[str, Semantics] = {
     "nop": _sem(arity=(0,), dest_written=False),
     "ret": _sem(arity=(0,), dest_written=False, branch=True),
     "call": _sem(arity=(1,), dest_written=False, branch=True),
+    # Linux: the number in rax, the arguments in rdi, rsi, rdx, r10, r8, r9 (IrInstr.reads: those
+    # the call passes); rcx (the return address) and r11 (the flags) lost
+    "syscall": _sem(arity=(0,), dest_written=False, implicit_reads=("rax",), implicit_writes=("rax", "rcx", "r11")),
     "push": _sem(arity=(1,), dest_written=False),
     "pop": _sem(arity=(1,)),
     "jmp": _sem(arity=(1,), dest_written=False, branch=True),
@@ -275,6 +278,7 @@ CBZ_A64 = frozenset({"cbz", "cbnz"})  # cbz x9, label: jumps when x9 == 0 (no fl
 BRANCHES = JCC | JCC_A64 | CBZ_A64  # conditional jumps, either instruction set
 JUMPS = frozenset({"jmp", "b"})  # unconditional, to a label
 CALLS = frozenset({"call", "bl", "blr"})
+SYSCALLS = frozenset({"syscall", "svc"})  # the kernel: its code is not known
 CONTROL = BRANCHES | JUMPS | CALLS | {"ret", "br"}  # br: aarch64's jump through a register (a match)
 
 UNKNOWN = Semantics(arity=(), dest_read=True, known=False)
