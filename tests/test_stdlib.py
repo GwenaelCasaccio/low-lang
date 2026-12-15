@@ -164,7 +164,7 @@ def test_a_binary_search_has_no_branch_on_the_elements(uarch: str, tmp_path: Pat
         "    var r: u64 = lower_bound(u32, a, n, x)\n    return r\n}\n"
     )
     target = "aarch64" if uarch == "neoverse_n2" else "x86_64"
-    args = ["sim", str(path), "-f", "partition_point__u32_closure1", "--target", target, "--uarch", uarch, "-t", "0"]
+    args = ["sim", str(path), "-f", "_point_near__u32_closure1", "--target", target, "--uarch", uarch, "-t", "0"]
     res = CliRunner().invoke(app, args)
     assert res.exit_code == 0, res.output
     assert "branches_per_iter == 1" in res.output and "✘" not in res.output

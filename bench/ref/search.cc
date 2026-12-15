@@ -5,21 +5,21 @@
 
 extern "C" {
 
-uint64_t search_1k(const uint32_t *a, uint64_t n, const uint32_t *keys) {
+uint64_t search_1k(const uint32_t *a, uint64_t n, const uint32_t *keys, uint64_t count) {
     uint64_t total = 0;
-    for (uint64_t i = 0; i < 4096; i++) total += std::lower_bound(a, a + n, keys[i]) - a;
+    for (uint64_t i = 0; i < count; i++) total += std::lower_bound(a, a + n, keys[i]) - a;
     return total;
 }
 
-uint64_t search_64k(const uint32_t *a, uint64_t n, const uint32_t *keys) {
+uint64_t search_64k(const uint32_t *a, uint64_t n, const uint32_t *keys, uint64_t count) {
     uint64_t total = 0;
-    for (uint64_t i = 0; i < 4096; i++) total += std::lower_bound(a, a + n, keys[i]) - a;
+    for (uint64_t i = 0; i < count; i++) total += std::lower_bound(a, a + n, keys[i]) - a;
     return total;
 }
 
-uint64_t search_4m(const uint32_t *a, uint64_t n, const uint32_t *keys) {
+uint64_t search_4m(const uint32_t *a, uint64_t n, const uint32_t *keys, uint64_t count) {
     uint64_t total = 0;
-    for (uint64_t i = 0; i < 4096; i++) total += std::lower_bound(a, a + n, keys[i]) - a;
+    for (uint64_t i = 0; i < count; i++) total += std::lower_bound(a, a + n, keys[i]) - a;
     return total;
 }
 

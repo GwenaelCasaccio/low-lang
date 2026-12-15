@@ -14,49 +14,67 @@ fn _soon(p: ptr<u8>) for aarch64 {
     prfm pldl1keep, [p]
 }
 
-// Combien d'éléments, depuis le début, vérifient before. Le tableau est partagé : before est vrai
-// pour les premiers, faux pour tous les autres. Rend n s'il est vrai partout
-fn partition_point(comptime T: type, a: ptr<T>, n: u64, comptime before: fn(T) -> bool) -> u64 {
-    if (n == 0) {
-        return 0
-    }
+// partition_point sur un tableau qui tient en L1 : n >= 1
+fn _point_near(comptime T: type, a: ptr<T>, n: u64, comptime before: fn(T) -> bool) -> u64 {
     var at: u64 = 0
     var left: u64 = n
-    // au-delà de 16 Kio, les deux milieux suivants possibles sont demandés d'avance
-    while (left * size_of(T) > 16384) {
+    var x: T
+    @expect(branches_per_iter == 1)  // le saut de la boucle, aucun sur les éléments
+    while (left > 1) {
         var half: u64 = left >> 1
         var mid: u64 = at + half
-        var next: u64 = at + ((left - half) >> 1)
+        x = a[mid - 1]
+        at = select(before(x), mid, at)
+        left -= half
+    }
+    x = a[at]
+    var c: bool
+    c = before(x)
+    return at + u64(c)
+}
+
+// Au-delà de 16 Kio : les deux milieux suivants possibles sont demandés d'avance, jusqu'à ce
+// qu'il reste quatre lignes de cache
+fn _point_far(comptime T: type, a: ptr<T>, n: u64, comptime before: fn(T) -> bool) -> u64 {
+    var at: u64 = 0
+    var left: u64 = n
+    @expect(branches_per_iter == 1)
+    while (left * size_of(T) > 256) {
+        var half: u64 = left >> 1
+        var mid: u64 = at + half
+        var next: u64 = at + ((left - half) >> 1) - 1  // ce que lira le tour suivant, ou half plus loin
         _soon(ptr<u8>(&a[next]))
         next += half
         _soon(ptr<u8>(&a[next]))
-        var y: T = a[mid - 1]
-        at = select(before(y), mid, at)
+        var x: T = a[mid - 1]
+        at = select(before(x), mid, at)
         left -= half
     }
-    @expect(branches_per_iter == 1)  // le saut de la boucle, aucun sur les éléments
-    while (left > 1) {
-        var half2: u64 = left >> 1
-        var mid2: u64 = at + half2
-        var z: T = a[mid2 - 1]
-        at = select(before(z), mid2, at)
-        left -= half2
+    var more: u64 = _point_near(T, &a[at], left, before)
+    return at + more
+}
+
+// Combien d'éléments, depuis le début, vérifient before. Le tableau est partagé : before est vrai
+// pour les premiers, faux pour tous les autres. Rend n s'il est vrai partout. Deux fonctions :
+// ensemble, la petite sauverait les registres de la grande (1,12 fois std::lower_bound sur le N2)
+fn partition_point(comptime T: type, a: ptr<T>, n: u64, comptime before: fn(T) -> bool) -> u64 {
+    if (n * size_of(T) > 16384) {
+        return tail _point_far(T, a, n, before)
     }
-    var last: T = a[at]
-    var c: bool = before(last)
-    return at + u64(c)
+    if (n == 0) {
+        return 0
+    }
+    return tail _point_near(T, a, n, before)
 }
 
 // a trié : l'indice du premier élément qui n'est pas plus petit que x, n s'il n'y en a pas
 fn lower_bound(comptime T: type, a: ptr<T>, n: u64, x: T) -> u64 {
-    var at: u64 = partition_point(T, a, n, |y| [x] y < x)
-    return at
+    return tail partition_point(T, a, n, |y| [x] y < x)
 }
 
 // a trié : l'indice du premier élément plus grand que x, n s'il n'y en a pas
 fn upper_bound(comptime T: type, a: ptr<T>, n: u64, x: T) -> u64 {
-    var at: u64 = partition_point(T, a, n, |y| [x] y <= x)
-    return at
+    return tail partition_point(T, a, n, |y| [x] y <= x)
 }
 
 // Les éléments qui vérifient first passent devant ; rend leur nombre. L'ordre n'est pas gardé
