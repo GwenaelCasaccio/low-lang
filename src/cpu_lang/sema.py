@@ -6,7 +6,20 @@ import dataclasses
 from collections.abc import Iterator
 from dataclasses import dataclass, field
 
-from cpu_lang import alignment, calls, conditions, enums, exprs, fnptrs, inline, isa, structvars, tailcall, views
+from cpu_lang import (
+    alignment,
+    calls,
+    conditions,
+    enums,
+    exprs,
+    fields,
+    fnptrs,
+    inline,
+    isa,
+    structvars,
+    tailcall,
+    views,
+)
 from cpu_lang import syntax as s
 from cpu_lang.comptime import local_names
 from cpu_lang.ir import (
@@ -1610,6 +1623,8 @@ def front(module: s.Module) -> tuple[s.Module, list[Diagnostic]]:
     diags.extend(inlined)
     module, tails = tailcall.tail_calls(module)  # return tail f(a): f itself, a loop
     diags.extend(tails)
+    if not any(d.level is Level.ERROR for d in diags):
+        module = fields.promote(module)  # v.len of a local struct, in a loop: a variable
     return module, diags
 
 

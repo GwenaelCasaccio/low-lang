@@ -364,6 +364,9 @@ class VarDecl:
     line: int
     pin: str | None = None
     init: Expr | None = None
+    by_value: bool = (
+        False  # `var it: Item`, a [Item; 1] by now (structvars.py): its fields may be variables (fields.py)
+    )
 
     def __str__(self) -> str:
         pin = f" in {self.pin}" if self.pin else ""
