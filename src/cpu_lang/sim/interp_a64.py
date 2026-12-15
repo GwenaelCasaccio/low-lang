@@ -150,6 +150,8 @@ class A64Machine(_Machine):
         mem = next((o for o in instr.operands if isinstance(o, MemOp)), None)
         if mem is not None and m in ATOMICS:  # read, then written
             return [(self.address(mem), 8, False), (self.address(mem), 8, True)]
+        if mem is not None and m == "prfm":
+            return [(self.address(mem), 8, False)]
         if mem is None or not (m.startswith(("ldr", "ldp", "str", "stp", *ORDERED_LOADS, *ORDERED_STORES))):
             return []
         size = _access(instr)
@@ -167,7 +169,7 @@ class A64Machine(_Machine):
     # --- execution ----------------------------------------------------------
     def execute(self, instr: IrInstr) -> None:
         m, ops = instr.mnemonic, instr.operands
-        if m in {"b", "bl", "blr", "br", "ret", "cbz", "cbnz", "dmb", "yield"} or m.startswith("b."):
+        if m in {"b", "bl", "blr", "br", "ret", "cbz", "cbnz", "dmb", "yield", "prfm"} or m.startswith("b."):
             return
         if m == "svc":  # a system call (before the loop): the kernel's result in x0, not known here
             self.write(RegOp("x0"), None)
@@ -436,6 +438,9 @@ class A64Machine(_Machine):
                 (p & ~k | q & k) if isinstance(p, int) and isinstance(q, int) and isinstance(k, int) else None
                 for p, q, k in zip(old, new, mask, strict=True)
             )
+        if m == "tbl" and isinstance(src, RegOp) and isinstance(ops[2], RegOp):
+            table, places = self.lanes(src, 1, False), self.lanes(ops[2], 1, False)
+            return 1, tuple((table[k] if k < 16 else 0) if isinstance(k, int) else None for k in places)
         if m == "mvn" and isinstance(src, RegOp):
             got = _repack(self.vregs.get(src.info.canonical), 1)
             return None if got is None else (1, tuple(~v & 0xFF if isinstance(v, int) else None for v in got[1]))

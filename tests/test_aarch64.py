@@ -511,3 +511,12 @@ def test_a_large_frame_takes_two_instructions() -> None:
     for imm in re.findall(r"^ +(?:add|sub) [^/\n]*#(\d+)", text, re.MULTILINE):
         assert int(imm) < 4096 or int(imm) % 4096 == 0, imm
     assert re.search(r"^ +sub sp, sp, #8192", text, re.MULTILINE)
+
+
+def test_a_prefetch_and_a_byte_table() -> None:
+    text = _asm(
+        "fn f(p: ptr<u8>, m: ptr<u8>) {\n    prfm pldl1keep, [p]\n    var t: u8x16 = m[0]\n    var v: u8x16 = p[0]\n"
+        "    tbl v, v, t\n    p[0] = v\n}\n"
+    )
+    assert re.search(r"prfm pldl1keep, \[x\d+\]", text)
+    assert re.search(r"tbl v\d+\.16b, \{v\d+\.16b\}, v\d+\.16b", text)

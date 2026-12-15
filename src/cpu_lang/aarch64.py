@@ -98,8 +98,9 @@ _ARRANGEMENT = {"f32": "4s", "i32": "4s", "i64": "2d", "f64": "2d", "u8": "16b"}
 _NARROW = {"16b": ("8h", "8b"), "4s": ("4s", "4h"), "2d": ("2d", "2s")}
 
 
+_PREFETCH = frozenset({"pldl1keep", "pldl2keep", "pldl1strm"})  # prfm: load, into L1 or L2, kept or passing
 _RAW = frozenset({"cmeq", "fcmeq", "fcmgt", "fcmge", "mvn", "and", "orr", "shrn", "fmov", "rbit", "clz",
-                  "uaddw", "uaddw2", "saddw", "saddw2", "cmgt", "cmhi", "cmge", "cmhs", "bit", "umov",
+                  "uaddw", "uaddw2", "saddw", "saddw2", "cmgt", "cmhi", "cmge", "cmhs", "bit", "umov", "tbl",
                   *(f"{s_}{m}{v}" for s_ in "su" for m in ("max", "min") for v in ("", "v"))})  # fmt: skip
 _INT_LANES = ("i32", "i64")
 _VEC_INT = {"+": "add", "-": "sub", "*": "mul", "&": "and", "|": "orr", "^": "eor"}  # lane by lane
@@ -316,9 +317,9 @@ class _Fn:
                     return self.types[n]
                 g = self.globals.get(n)
                 return exprs.type_of(g.kind) if g is not None and g.count is None else None
-            case s.BinOp(op, lhs, rhs):
             case s.BinOp("select", _, pick):
                 return self.type_of(pick)
+            case s.BinOp(op, lhs, rhs):
                 if op in s.COMPARISONS:
                     return TYPES["bool"]
                 return self.type_of(lhs) or self.type_of(rhs)
@@ -466,7 +467,6 @@ class _Fn:
                 cc = self.compare(s.Cond(lhs, op, rhs, self.line))
                 self.emit("cset", RegOp(_w(reg)), LabelOp(cc))
                 return _Val(reg, dest is None)
-            case s.BinOp("keep", s.BinOp() as cond, x):  # x where cond holds, else 0: cmp, csel with xzr
             case s.BinOp("select", s.BinOp() as cond, s.BinOp() as pick):  # both values, cmp, csel
                 x, y = self.value(pick.lhs, t), self.value(pick.rhs, t)
                 cc = self.compare(s.Cond(cond.lhs, cond.op, cond.rhs, self.line))
@@ -475,6 +475,7 @@ class _Fn:
                 reg = dest or self.temp()
                 self.emit("csel", RegOp(reg), RegOp(x.reg), RegOp(y.reg), LabelOp(cc))
                 return _Val(reg, dest is None)
+            case s.BinOp("keep", s.BinOp() as cond, x):  # x where cond holds, else 0: cmp, csel with xzr
                 out = self.value(x, t, dest)
                 cc = self.compare_loaded(cond, x, out.reg, t)
                 self.emit("csel", RegOp(out.reg), RegOp(out.reg), RegOp("xzr"), LabelOp(cc))
@@ -1568,6 +1569,14 @@ class _Fn:
                 self.emit("b", LabelOp(f".L{self.f.name}_{label}"))  # @inline: a return, to the end of the copy
             case s.Instr("ud2", ()):  # a bounds check's trap (slices.py): SIGTRAP
                 self.emit("brk", ImmOp(1))
+            case s.Instr("prfm", (s.Name(kind), s.Mem((s.MemTerm(str(ptr), 1, 0),), None, None))) if (
+                kind in _PREFETCH and isinstance(place := self.homes.get(ptr), str)
+            ):
+                self.emit("prfm", LabelOp(kind), MemOp(place, None))
+            case s.Instr("prfm"):
+                raise UnsupportedError(
+                    self.line, f"'{st}' : prfm pldl1keep, [p] (ou pldl2keep, pldl1strm), p une variable"
+                )
             case s.Instr(mnemonic, ops) if mnemonic in _RAW:
                 self.raw(mnemonic, ops)
             case _:
@@ -1600,6 +1609,10 @@ class _Fn:
         elif mnemonic == "bit":  # d's bits replaced by a's where the mask has ones
             (d, _), (a, _), (b, _) = reg(ops[0]), reg(ops[1]), reg(ops[2])
             self.emit("bit", RegOp(f"{d}.16b"), RegOp(f"{a}.16b"), RegOp(f"{b}.16b"))
+        elif mnemonic == "tbl":  # byte k of d: the byte of a that m[k] names (bytes reversed, classified)
+            d, a, m = (f"{reg(op)[0]}.16b" for op in ops)
+            text = f"tbl {d}, {{{a}}}, {m}"
+            self.out.append(IrInstr("tbl", (RegOp(d), RegOp(a), RegOp(m)), self.line, text, origin=self.origin))
         elif mnemonic == "umov":  # one lane into a general register
             (d, _), (a, _) = reg(ops[0]), reg(ops[1])
             assert isinstance(ops[2], s.Imm)

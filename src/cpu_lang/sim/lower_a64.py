@@ -135,6 +135,11 @@ def _lower_one(instr: IrInstr, ua: Uarch) -> LoweredInstr:
     m = instr.mnemonic
     if m in _ATOMIC_RESULT:
         return _atomic(instr, ua)
+    if m == "prfm":  # a load whose value nobody waits for (pipeline.py retires it at once)
+        mem = next(o for o in instr.operands if isinstance(o, MemOp))
+        address = [r for r in mem.address_regs if r != ZERO_REGISTER]
+        uop = Uop(UopKind.LOAD, ua.load_ports, ua.load_latency_gpr, address)
+        return LoweredInstr([instr], [uop], 1, ["préchargement : aucun registre écrit"], True, False)
     if m.startswith(("ldr", "ldp", "str", "stp", "ldar", "ldapr", "stlr")):
         return _memory(instr, ua)
     lanes = _lanes(instr)
