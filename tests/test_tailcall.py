@@ -401,3 +401,69 @@ def test_stack_arguments_run(tmp_path: Path, target: list[str]) -> None:
     res = runner.invoke(app, ["test", str(path), *target])
     assert res.exit_code == 0, res.output
     assert "1/1" in res.output  # two million jumps with eight arguments, x7 and x8 swapped: no stack
+
+
+UNIONS = """
+import std.option
+
+fn some(n: u64) -> Option<ptr<u8>> {
+    if (n == 0) {
+        return Option.None
+    }
+    return Option.Some(ptr<u8>(n))
+}
+
+fn some_tail(n: u64) -> Option<ptr<u8>> {
+    return tail some(n)
+}
+
+fn ok(n: u64) -> Result<u64, u8> {
+    if (n == 0) {
+        return Result.Err(u8(3))
+    }
+    return Result.Ok(n * 2)
+}
+
+fn ok_tail(n: u64) -> Result<u64, u8> {
+    return tail ok(n)
+}
+
+test "unions" {
+    var a: Option<ptr<u8>> = some_tail(5)
+    assert(a.tag == Option.Some)
+    assert(u64(a.Some) == 5)
+    var b: Option<ptr<u8>> = some_tail(0)
+    assert(b.tag == Option.None)
+    var c: Result<u64, u8> = ok_tail(4)
+    assert(c.tag == Result.Ok)
+    assert(c.Ok == 8)
+    var d: Result<u64, u8> = ok_tail(0)
+    assert(d.tag == Result.Err)
+    assert(d.Err == 3)
+}
+"""
+
+
+def test_a_tail_call_returning_a_union_is_a_jmp() -> None:
+    """Option (one register, a niche) and Result (tag and value, two registers): the callee's
+    results are already where ours go."""
+    for name, callee in (("some_tail", "some"), ("ok_tail", "ok")):
+        code = [line.split("#")[0].strip() for line in _asm(UNIONS, name).split("\n")[2:]]
+        assert [c for c in code if c] == [f"jmp {callee}"], code
+
+
+def test_a_tail_call_returning_other_results_is_refused() -> None:
+    source = UNIONS.replace("fn ok_tail(n: u64) -> Result<u64, u8> {\n    return tail ok(n)",
+                            "fn ok_tail(n: u64) -> (u64, u64) {\n    return tail ok(n)")  # fmt: skip
+    _, errors = _compiled(source.split("test ")[0])
+    assert any("ne rend pas les mêmes valeurs" in e for e in errors), errors
+
+
+@pytest.mark.skipif(shutil.which("cc") is None, reason="cc absent")
+@pytest.mark.parametrize("target", [[], ["--target", "aarch64"]])
+def test_tail_calls_returning_unions_run(tmp_path: Path, target: list[str]) -> None:
+    path = tmp_path / "unions.cl"
+    path.write_text(UNIONS)
+    res = runner.invoke(app, ["test", str(path), *target])
+    assert res.exit_code == 0, res.output
+    assert "1/1" in res.output

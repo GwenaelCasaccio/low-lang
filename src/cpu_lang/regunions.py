@@ -451,6 +451,8 @@ class _Function:
         u = self.returns
         assert u is not None
         got = self.parts(u, value, line)
+        if got is None and isinstance(value, s.FnCall) and value.mode == "tail":
+            return [s.Return(self.expr(value, line), line)]  # the same union, in the same registers: a jump
         if got is None:  # return f(a): received, then returned
             tmp = self.fresh()
             decls = [*self.decl(u, tmp, line), *self.assign(u, tmp, value, line)]

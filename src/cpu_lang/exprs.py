@@ -4016,6 +4016,15 @@ def lower_return(fn: _Fn, stmt: s.Return) -> list[IrInstr]:
     """`return e`: e in rax / xmm0, then ret (the epilogue is added before every ret)."""
     low = _lowerer(fn, stmt.line, str(stmt))
     result = fn.ret
+    if isinstance(stmt.value, s.FnCall) and stmt.value.mode == "tail" and fn.rets is not None:
+        # return tail g(x), both `-> (a, b)` alike: g's results are already where ours go
+        callee = fn.signatures.get(stmt.value.fn)
+        kinds = ret_kinds(callee.ret) if callee is not None else None
+        if kinds is None or [type_of(k) for k in kinds] != fn.rets:
+            fn.error(stmt.line, f"return tail {stmt.value.fn}(...) : {stmt.value.fn} ne rend pas les mêmes valeurs")
+            return []
+        out = lower_call(fn, stmt.value, stmt.line, str(stmt))
+        return _tail_jump(fn, stmt, out) if out and out[-1].mnemonic == "call" else out
     if isinstance(stmt.value, s.Values) or fn.rets is not None:
         if not isinstance(stmt.value, s.Values):
             what = "rien" if stmt.value is None else f"une seule valeur ({stmt.value})"
