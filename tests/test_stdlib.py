@@ -53,8 +53,7 @@ def test_every_std_loop_has_a_contract_for_each_core() -> None:
         assert len(functions) >= 4  # the named ones: sum__i16 is an instance made by a test
         for fn in functions:
             cores = {e.uarch for e in fn.loops()[0].expects} - {None, ""}  # unprefixed: both cores
-            expected = {*X86_CORES, "neoverse_n2"} if module == "reduce" else set(X86_CORES)  # vec: no NEON yet
-            assert cores == expected, (fn.name, cores)
+            assert cores == {*X86_CORES, "neoverse_n2"}, (fn.name, cores)
 
 
 def test_reduce_contracts_hold_on_the_n2() -> None:

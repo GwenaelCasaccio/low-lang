@@ -675,11 +675,12 @@ rapport est contre **le meilleur des deux**, la comparaison la plus dure.
 - `@expect(vs_c <= 1.05)` avant `fn`, ou `@expect(gracemont: vs_c <= 0.9)`, borne ce rapport :
   `bench --against` sort avec le code 1 s'il est dépassé. Un rapport passe mieux d'une machine à
   l'autre qu'un nombre de cycles : la CI native (Neoverse N2) le vérifie
-  pour `reduce`, `mem`, `str` et `alloc` (`vec` n'a pas encore de version NEON). Les seuils de la std
+  pour `reduce`, `vec`, `mem`, `str` et `alloc`. Les seuils de la std
   gardent une marge : d'une passe à l'autre, un même rapport bouge
   souvent de 10 à 25 % sur Golden Cove, et `sum_f32` y a donné 0,40 comme 0,59.
 - `bench/mem_glibc.cl` compare `std.mem` à `memcpy`, `memset`, `memcmp` et `memchr` de la glibc,
   pour 16 o, 256 o, 4 Kio et 1 Mio. Rien n'est simulé par `--against` : deux exécutions réelles.
+- `bench/vec_closures.cl` compare `map`, `zip` et `scan` à la même boucle en C.
 - `--markdown docs/std-contre-c.md` écrit le tableau du module, section par section (un module
   sur un cœur) ; `mise run std-contre-c` régénère le tout : [docs/std-contre-c.md](docs/std-contre-c.md).
 - `-d n=65536` change les `@data` pour la mesure seulement : un appel sur 4096 éléments dure
@@ -914,6 +915,8 @@ map(u64, a, n, double)              // instance map__u64_double, partagée : cal
 `p = |x| [lim] x > lim` est `count(i in 0..n) a[i] > lim`, en vecteurs, instruction pour
 instruction ; de même `find`, `any` et `all`. Le corps de la closure doit y être une comparaison.
 Sur 8 et 16 bits, `count` va un élément à la fois, sans branchement (`setcc`, puis une addition).
+Une affectation fait de même : `acc = f(acc, a[i])` avec `f = |acc, x| acc + x` est
+`acc = acc + a[i]`, un seul `add rax, [rdi + rcx*8]`, sauf si la closure lit deux fois l'élément.
 
 **Les captures sont écrites.** `[k]` dit ce que la closure copie de l'appelant ; une variable lue
 sans être listée (`lit k sans le capturer ; écris |x| [k] ...`), listée sans être lue, ou qui
@@ -4305,7 +4308,7 @@ coût par élément, pour le P-core et pour l'E-core**, vérifiés par
 | module | fonctions | Golden Cove | Gracemont |
 |---|---|---|---|
 | `std.reduce` | `sum(T, a, n)`, `dot`, `sum_overflow` (→ `(T, bool)`), `min`, `max` (→ `Option<T>`), `argmin`, `argmax` (→ `Option<u64>`), `count`, `any`, `all` (une closure : `count(f32, xs, \|x\| x > 1.5)`) ; `T` : `f32`, `f64`, entiers de 8 à 64 bits. Instances nommées, avec contrats : `sum_f32`, `sum_f64`, `sum_u64`, `sum_u32`, `dot_f32`, `max_f32`, `min_f32` | 0,06 à 0,34 c/élém. (instances nommées) | 0,12 à 0,7 |
-| `std.vec` | `add_f32`, `mul_f32`, `fma_f32`, `copy_f32`, `add_f64` | 0,06 à 0,375 | 0,16 à 0,75 |
+| `std.vec` | `map(T, dst, a, n, \|x\| ...)`, `zip(T, dst, a, b, n, \|x, y\| ...)`, `scan(T, dst, a, n, init, \|acc, x\| ...)` : `T` `f32`, `f64`, entiers de 8 à 64 bits ; `@inline`, la boucle écrite à la main. `add_f32`, `mul_f32`, `fma_f32`, `copy_f32`, `add_f64`, avec contrats | 0,06 à 0,875 c/élém. | 0,16 à 1,0 |
 | `std.mem` | `copy(T, dst, src, n)`, `move` (chevauchement permis), `fill(T, dst, x, n)`, `compare(T, a, b, n)` (-1, 0 ou 1), `find(T, a, n, x)` (→ `Option<u64>`) ; `copy_u8`, `copy_u64` : écrit dans le langage, sans la libc | `copy`, `fill` : 64 o/cycle simulés | 26 et 32 o/cycle simulés |
 | `std.libc` | `malloc`, `calloc`, `aligned_alloc`, `realloc`, `free`, `memcpy`, `memmove`, `memset`, `memcmp` ; `alloc_f32`, `alloc_f64`, `alloc_u64`, `alloc_u8` (alignés sur 64 o, jamais NULL) : la mémoire de la libc, importée par `std.array`, `std.map` et `std.file` | libc | libc |
 | `std.arena` | `Arena`, `arena_init(&ar, &h, octets)`, `arena_alloc(T, &ar, n)` (→ `Option<ptr<T>>`), `arena_bytes`, `arena_reset`, `arena_free` : allocation par incrément sur un tas de `std.alloc`, écrite dans le langage | ~12 instructions, sans appel | idem |

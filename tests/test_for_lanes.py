@@ -5,8 +5,10 @@ import shutil
 from pathlib import Path
 
 import pytest
+from typer.testing import CliRunner
 
 from cpu_lang import codegen, parser, testing
+from cpu_lang.cli import app
 from cpu_lang.ir import Level
 from cpu_lang.sema import analyze
 from cpu_lang.target import AARCH64
@@ -142,3 +144,24 @@ def test_a_second_declaration_is_refused_on_aarch64() -> None:
     src = "fn f(a: u64) -> u64 {\n    var x: u64 = a\n    var x: u64 = a + 1\n    return x\n}\n"
     _, diags = analyze(parser.parse(src), target=AARCH64)
     assert any("déjà déclarée" in d.message for d in diags)
+
+
+def test_a_closure_assigned_to_a_variable_leaves_no_copy() -> None:
+    """scan: acc = f(acc, a[i]) is acc = acc + a[i], one add from memory per element."""
+    src = (
+        "@inline\nfn scan(comptime T: type, c: ptr<T>, a: ptr<T>, n: u64, comptime f: fn(T, T) -> T) {\n"
+        "    var acc: T = 0\n    var i: u64 = 0\n    while (i < n) {\n        acc = f(acc, a[i])\n"
+        "        c[i] = acc\n        i += 1\n    }\n}\n"
+        "fn f(c: ptr<u64>, a: ptr<u64>, n: u64) {\n    scan(u64, c, a, n, |x, y| x + y)\n}\n"
+    )
+    assert len(_x86(src)) == 5  # add, mov, add, cmp, jb
+
+
+def test_zip_costs_the_loop_written_by_hand() -> None:
+    bench = Path(__file__).parent.parent / "bench" / "vec_closures.cl"
+    for target, cores in (("x86_64", ("golden_cove", "gracemont")), ("aarch64", ("neoverse_n2",))):
+        for core in cores:
+            args = ["sim", str(bench), "--target", target, "--uarch", core, "-t", "0"]
+            res = CliRunner().invoke(app, args, env={"COLUMNS": "200"})
+            assert res.exit_code == 0, res.output
+            assert res.output.count("+0.0%") == 4  # zip_add_f32, zip_add_f64: main loop and tail
