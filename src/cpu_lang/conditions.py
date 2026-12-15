@@ -16,6 +16,9 @@ in a variable first, then stored: the call is made before the address of the tar
 
 && and || only evaluate their second term when the first does not decide: a call there cannot
 be computed beforehand without changing the program (`i < n && f(a[i])`): an error says so.
+
+A comparison kept in a bool (`var b: bool = x + k < y`) has its computed sides in variables too:
+cmp takes registers, a constant or one 64-bit element.
 """
 
 from __future__ import annotations
@@ -107,6 +110,7 @@ def _needs_statement(e: s.Expr, kinds: Kinds) -> bool:
 @dataclasses.dataclass
 class _Hoister:
     kinds: Kinds
+    ret: str | None = None  # of the function
     line_count: dict[int, int] = dataclasses.field(default_factory=dict)
     errors: list[tuple[int, str]] = dataclasses.field(default_factory=list)
     modes: list[str] = dataclasses.field(default_factory=lambda: ["wrap"])  # overflow(check) regions
@@ -244,6 +248,24 @@ class _Hoister:
                 return s.Ref(self.calls(target, line, out))
         return e
 
+    def compared(self, e: s.Expr, kind: str | None, line: int, out: list[tuple[str, str, s.Expr]]) -> s.Expr:
+        if kind != "bool" or not isinstance(e, s.BinOp) or e.op not in s.COMPARISONS:
+            return e
+        element = isinstance(e.lhs, s.Index) and isinstance(e.rhs, s.Index)  # one memory operand only
+        sides: list[s.Expr] = []
+        for side, other in ((e.lhs, e.rhs), (e.rhs, e.lhs)):
+            held = self.kinds.of_field(side)
+            if held is None and not isinstance(other, (s.Imm, s.FloatLit)):
+                held = self.kinds.of_field(other)
+            simple = isinstance(side, (s.Name, s.Imm, s.Mem))
+            if isinstance(side, s.Index):
+                simple = held in ("u64", "i64") and not (element and side is e.lhs)
+            if isinstance(side, s.FloatLit):
+                simple = False
+                held = self.kinds.of_field(other) or "f64"
+            sides.append(side if simple else self.named(side, held or "u64", line, out))
+        return s.BinOp(e.op, sides[0], sides[1])
+
     def statement(self, st: s.Stmt, out: list[tuple[str, str, s.Expr]]) -> s.Stmt:
         match st:
             case s.Assign(target, op, s.FnCall() as call, line) if op or not isinstance(target, (s.Name, s.Values)):
@@ -255,15 +277,18 @@ class _Hoister:
             case s.Assign(target, op, value, line):
                 new_target = self.calls(target, line, out)
                 assert isinstance(new_target, (s.Name, s.Mem, s.Index, s.Masked, s.Values))
-                return s.Assign(new_target, op, self.calls(value, line, out, top=not op), line)
+                new = self.calls(value, line, out, top=not op)
+                kind = self.kinds.of_field(target) if isinstance(target, (s.Name, s.Index)) and not op else None
+                return s.Assign(new_target, op, self.compared(new, kind, line, out), line)
             case s.VarDecl(init=init, line=line) if init is not None:
-                return dataclasses.replace(st, init=self.calls(init, line, out, top=True))
+                new = self.calls(init, line, out, top=True)
+                return dataclasses.replace(st, init=self.compared(new, st.kind, line, out))
             case s.Return(value, line) if value is not None:
-                return s.Return(self.calls(value, line, out, top=True), line)
+                return s.Return(self.compared(self.calls(value, line, out, top=True), self.ret, line, out), line)
             case s.CallStmt(call, line):
-                new = self.calls(call, line, out, top=True)
-                assert isinstance(new, s.FnCall)
-                return s.CallStmt(new, line)
+                made = self.calls(call, line, out, top=True)
+                assert isinstance(made, s.FnCall)
+                return s.CallStmt(made, line)
             case s.Match(value, _, line) | s.Goto(value, _, line):
                 return dataclasses.replace(st, value=self.calls(value, line, out))
         return st
@@ -308,7 +333,7 @@ def hoist(module: s.Module) -> tuple[s.Module, list[tuple[int, str, s.Function]]
     functions: list[s.Function] = []
     errors: list[tuple[int, str, s.Function]] = []
     for f in module.functions:
-        h = _Hoister(Kinds(module, f.body, f.params))
+        h = _Hoister(Kinds(module, f.body, f.params), f.ret)
         functions.append(dataclasses.replace(f, body=h.block(f.body)))
         errors += [(line, msg, f) for line, msg in h.errors]
     return dataclasses.replace(module, functions=functions), errors

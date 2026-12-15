@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import shutil
 import subprocess
 from pathlib import Path
@@ -499,3 +500,14 @@ fn first_above(a: ptr<f32>, n: u64, x: f32) -> u64 {
         program, _ = sema.analyze(parser.parse(source), target=target)
         fn = program.functions[0]
         assert execute(fn, fn.loops()[0], dict(fn.data), 100_000).iterations == count, target.name
+
+
+def test_a_large_frame_takes_two_instructions() -> None:
+    """add and sub hold 12 bits, shifted by 12 or not: 8 KiB and a few bytes are two of them."""
+    text = _asm(
+        "fn f(i: u64) -> u64 {\n    var t: [u64; 600]\n    var u: [u64; 600]\n"
+        "    t[i] = i\n    u[i] = i\n    var r: u64 = t[i] + u[i]\n    return r\n}\n"
+    )
+    for imm in re.findall(r"^ +(?:add|sub) [^/\n]*#(\d+)", text, re.MULTILINE):
+        assert int(imm) < 4096 or int(imm) % 4096 == 0, imm
+    assert re.search(r"^ +sub sp, sp, #8192", text, re.MULTILINE)

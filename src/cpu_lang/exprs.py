@@ -1986,6 +1986,9 @@ class Lowerer:
         """b = x < y: cmp + setcc. Operands: variables or constants, or one 64-bit element
         (a[i] > lim: cmp qword ptr [...], reg, x86 takes one memory operand); signed if one is."""
         signed = False
+        kinds = [self.fn.var_type(o.ident, self.line) for o in (e.lhs, e.rhs) if isinstance(o, s.Name)]
+        if len(kinds) == 2 and kinds[0] is not None and kinds[0] == kinds[1] and kinds[0].scalar:
+            return  # two f32 or two f64: float_setcc
         memory = [o for o in (e.lhs, e.rhs) if isinstance(o, s.Index)]
         for o in (e.lhs, e.rhs):
             if isinstance(o, s.Index) and len(memory) == 1 and (et := self.elem_type(o)).cls is RegClass.GPR:
@@ -2445,6 +2448,11 @@ class Lowerer:
         """t = (a op b): cmp + setcc into the low byte; t zeroed first when the comparison
         does not read it (no movzx, no dependency on its old value)."""
         lhs, rhs, op = e.lhs, e.rhs, e.op
+        if isinstance(lhs, s.Name) and isinstance(rhs, s.Name):
+            held = self.fn.var_type(lhs.ident, self.line)
+            if held is not None and held.scalar:
+                self.float_setcc(lhs, op, rhs, held, t)
+                return
         if isinstance(lhs, s.Imm):
             lhs, rhs, op = rhs, lhs, {"<": ">", "<=": ">=", ">": "<", ">=": "<="}.get(op, op)
         if isinstance(lhs, s.Mem) and isinstance(rhs, s.Mem):
@@ -2462,6 +2470,25 @@ class Lowerer:
         self.raw((SETCC_SIGNED if self.cmp_signed else SETCC)[op], low)
         if not zero_first:
             self.raw("movzx", r32, low)
+
+    def float_setcc(self, lhs: s.Name, op: str, rhs: s.Name, held: Type, t: RegOp) -> None:
+        """t = (x op y), false with a NaN but for != (as in C). An order: vucomis then seta / setae,
+        whose flags say false when unordered (x < y: y > x). ==, !=: the mask of vcmp, its low bit."""
+        xmm = [RegOp(sized(self.reg(x).info.canonical, RegClass.VEC, 128)) for x in (lhs, rhs)]
+        suffix = "sd" if held.elem == "f64" else "ss"
+        c = t.info.canonical
+        r32 = RegOp(sized(c, RegClass.GPR, 32))
+        if op in ("==", "!="):
+            mask = self.temp_vec()
+            self.raw(f"vcmp{suffix}", mask, *xmm, ImmOp(0 if op == "==" else 4))
+            self.raw("vmovd", r32, mask)
+            self.raw("and", r32, ImmOp(1))
+            self.release(mask)
+            return
+        a, b = xmm if op in (">", ">=") else xmm[::-1]
+        self.raw("xor", r32, r32)
+        self.raw(f"vucomi{suffix}", a, b)
+        self.raw("seta" if op in (">", "<") else "setae", RegOp(sized(c, RegClass.GPR, 8)))
 
     def convert_int(self, kt: Type, arg: s.Expr, t: RegOp) -> None:
         """t = kt(arg): an integer narrowed or widened (movzx / movsx / mov r32, r32), or a

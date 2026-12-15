@@ -149,7 +149,7 @@ def test_on_aarch64_too() -> None:
         (("map(u64, a, n, double)\n    map", "map(u64, a, |x| x, double)\n    map"),
          "l'argument 3 de map n'est pas une fonction comptime"),
         (("        var y: T = f(a[i])\n", "        var g: fn(T) -> T = f\n        var y: T = g(a[i])\n"),
-         "map : f s'échappe ; une fonction comptime ne s'appelle que"),
+         "f s'échappe ; une fonction comptime s'appelle, f(x), ou se passe"),
         (("var y: T = f(a[i])", "var y: T = f(a[i], 1)"), "f prend 1 argument(s)"),
         (("comptime f: fn(T) -> T", "comptime f: fn(T)"), "une closure rend une valeur"),
     ],
@@ -185,3 +185,59 @@ def test_a_closure_goes_to_a_comptime_function_only() -> None:
         parser.parse(MAP + plain)
     with pytest.raises(parser.ParseError, match=re.escape("f est une fonction comptime, donnée à l'appel")):
         parser.parse(MAP + "schedule map_u64 = map(T = u64)\n")
+
+
+FORWARDED = """\
+fn _count(comptime T: type, a: ptr<T>, n: u64, comptime less: fn(T, T) -> bool) -> u64 {
+    var c: u64 = 0
+    var i: u64 = 1
+    while (i < n) {
+        var x: T = a[i - 1]
+        var y: T = a[i]
+        if (less(x, y)) {
+            c += 1
+        }
+        i += 1
+    }
+    return c
+}
+
+fn count(comptime T: type, a: ptr<T>, n: u64, comptime less: fn(T, T) -> bool) -> u64 {
+    if (n > 4) {
+        var left: u64 = count(T, a, 4, less)
+        return left
+    }
+    var all: u64 = _count(T, a, n, less)
+    return all
+}
+
+global A: [u64; 6] = [1, 5, 2, 9, 3, 4]
+global KEY: [u64; 10] = [9, 8, 7, 6, 5, 4, 3, 2, 1, 0]
+
+test "transmise, recursive" {
+    var r: u64 = count(u64, A, 6, |x, y| x < y)
+    assert(r == 2)
+}
+
+test "sa capture aussi, un pointeur" {
+    var key: ptr<u64> = KEY
+    var r: u64 = count(u64, A, 6, |x, y| [key] key[x] < key[y])
+    assert(r == 1)
+}
+"""
+
+
+@needs_cc
+def test_a_generic_passes_its_closure_on(tmp_path: Path) -> None:
+    """To another generic and to itself, captures included; a captured pointer is indexed."""
+    path = tmp_path / "forwarded.cl"
+    path.write_text(FORWARDED)
+    results = testing.run(path)[0]
+    assert len(results) == 2
+    assert all(r.ok for r in results), results
+
+
+def test_a_comparison_closure_in_an_if_is_a_compare_and_a_jump() -> None:
+    asm = codegen.generate(compile_ok(FORWARDED + "\nfn f(a: ptr<u64>, n: u64) -> u64 {\n"
+        "    var r: u64 = _count(u64, a, n, |x, y| x < y)\n    return r\n}\n"))  # fmt: skip
+    assert "set" not in "".join(line.split("#")[0] for line in _body(asm, "_count__u64_closure3"))
