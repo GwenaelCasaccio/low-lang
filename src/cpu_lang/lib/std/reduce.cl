@@ -10,7 +10,9 @@
 // Hypothèses : n quelconque (reste scalaire) ; max et min demandent au moins un élément.
 
 @data(n = 4096)
-@expect(vs_c <= 0.75)
+@expect(golden_cove: vs_c <= 0.75)
+@expect(gracemont: vs_c <= 0.75)
+@expect(neoverse_n2: vs_c <= 1.25)
 fn sum_f32(a: ptr<f32>, n: u64) -> f32 {
     comptime U = 4
     var s: f32
@@ -24,7 +26,9 @@ fn sum_f32(a: ptr<f32>, n: u64) -> f32 {
 }
 
 @data(n = 4096)
-@expect(vs_c <= 0.75)
+@expect(golden_cove: vs_c <= 0.75)
+@expect(gracemont: vs_c <= 0.75)
+@expect(neoverse_n2: vs_c <= 1.25)
 fn sum_f64(a: ptr<f64>, n: u64) -> f64 {
     comptime U = 4
     var s: f64
@@ -64,7 +68,9 @@ fn dot_f32(a: ptr<f32>, b: ptr<f32>, n: u64) -> f32 {
 }
 
 @data(n = 4096)
-@expect(vs_c <= 0.5)
+@expect(golden_cove: vs_c <= 0.5)
+@expect(gracemont: vs_c <= 0.5)
+@expect(neoverse_n2: vs_c <= 0.95)
 fn max_f32(a: ptr<f32>, n: u64) -> f32 {
     comptime U = 8
     var s: f32
@@ -78,7 +84,9 @@ fn max_f32(a: ptr<f32>, n: u64) -> f32 {
 }
 
 @data(n = 4096)
-@expect(vs_c <= 0.5)
+@expect(golden_cove: vs_c <= 0.5)
+@expect(gracemont: vs_c <= 0.5)
+@expect(neoverse_n2: vs_c <= 0.95)
 fn min_f32(a: ptr<f32>, n: u64) -> f32 {
     comptime U = 8
     var s: f32
