@@ -1950,6 +1950,27 @@ port 1 limite une fois l'appel parti), mais la machine mesure 2,45 et 2,42 : san
 elle encaisse mieux les deux sauts pris de l'appel que le modèle ne le croit. À vérifier
 avec `bench` avant de garder l'annotation.
 
+### Une adresse locale ne sort pas de sa fonction
+
+Un tableau local, une struct locale ou `&x` vivent dans le cadre, rendu au retour. Les renvoyer est
+une erreur, sur les deux cibles :
+
+```
+fn f(i: u64) -> ptr<u64> {
+    var t: [u64; 4]
+    t[0] = i
+    return &t[0]      // erreur : f renvoie une adresse locale (&t[0]) : t est dans son cadre
+}
+```
+
+Le compilateur suit l'adresse (`frames.py`) à travers une variable, une tranche, un `Option`, un
+champ d'une struct locale, et les appels : il sait de quels paramètres vient le résultat de chaque
+fonction, donc `return id(&t[0])` est refusé aussi. Un `return tail g(&t[0])` l'est pour la même
+raison. L'ordre des instructions n'est pas suivi : un pointeur qui reçoit une adresse locale quelque
+part la porte partout. Ce qui échappe encore : une adresse rangée en mémoire (dans une globale,
+à travers un pointeur), recalculée depuis une variable `u64`, ou rendue par une fonction externe ou
+un appel indirect.
+
 ### `return tail f(x)` : l'appel terminal, écrit et vérifié
 
 `return tail f(x)` dit que l'appel est le dernier acte de la fonction. Le compilateur le
@@ -2011,7 +2032,8 @@ sum_to:
   `return tail` hors des boucles font de la fonction une boucle.
 - **Refusé, avec la raison** :
   - un résultat d'un autre type, un autre nombre d'arguments ;
-  - une adresse locale en argument (`&x`, un tableau local). Dans la boucle, l'itération
+  - une adresse locale en argument (`&x`, un tableau local, un pointeur qui en vient) ;
+    `&p[i]` passe si `p` désigne autre chose que notre cadre. Dans la boucle, l'itération
     suivante réutiliserait cette mémoire ; vers une autre fonction, notre cadre a disparu
     avant le saut ;
   - vers elle-même : un paramètre fixé dans un registre (`x: rdi` : du code brut, avec son
@@ -3375,6 +3397,8 @@ L'appel est réécrit comme un compilateur le ferait, et le listing le montre :
   `ret_out` (le `sret` de System V) : `var b: Vec2 = scaled(a, 3.0)` passe `&b`,
   `@copy p[i].pos = f(...)` passe `&p[i].pos`. Pas de temporaire ni de seconde copie, sauf si
   la destination est aussi un argument (`c = add(c, a)` : un temporaire, puis la copie).
+  Dans la condition d'une boucle, `while (total(mk(i)) < 30)`, la struct est recalculée avant
+  chaque test.
 - un appel à résultat struct passé à un autre (`add(x, scaled(v, k))`) va d'abord dans une
   variable ; utilisé dans une expression (`1 + g(p)`), c'est une erreur : range-le d'abord.
 

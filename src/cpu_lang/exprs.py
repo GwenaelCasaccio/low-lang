@@ -4158,21 +4158,7 @@ def tail_refusal(fn: _Fn, call: s.FnCall) -> str | None:
         )
     if callee.variadic and needed:
         return "un argument variadique sur la pile, pas encore"
-    for a in call.args:
-        for n in _parts(a):
-            if isinstance(n, s.Ref) or (isinstance(n, s.Name) and n.ident in fn.arrays):
-                return f"une adresse locale en argument ({a}) : notre cadre disparaît avant le saut"
-    return None
-
-
-def _parts(node: object) -> Iterator[object]:
-    """The node and every node inside it."""
-    yield node
-    if dataclasses.is_dataclass(node) and not isinstance(node, type):
-        for f in dataclasses.fields(node):
-            v = getattr(node, f.name)
-            for x in v if isinstance(v, tuple) else (v,):
-                yield from _parts(x)
+    return None  # an address in our frame among the arguments: refused before (frames.py)
 
 
 def _tail_jump(fn: _Fn, stmt: s.Return, out: list[IrInstr]) -> list[IrInstr]:

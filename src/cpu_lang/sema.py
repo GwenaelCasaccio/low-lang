@@ -14,6 +14,7 @@ from cpu_lang import (
     exprs,
     fields,
     fnptrs,
+    frames,
     inline,
     isa,
     products,
@@ -1652,6 +1653,7 @@ def front(module: s.Module) -> tuple[s.Module, list[Diagnostic]]:
     module, hoisting = conditions.hoist(module)  # calls and divisions out of the conditions
     for line, msg, f in hoisting:
         diags.append(Diagnostic(Level.ERROR, line, msg, file=f.source))
+    diags += [Diagnostic(Level.ERROR, line, msg, file=f.source) for line, msg, f in frames.check(module)]
     module, inlined = inline.inline(module)  # @inline: the calls are statements of their own by now
     diags.extend(inlined)
     module, tails = tailcall.tail_calls(module)  # return tail f(a): f itself, a loop
