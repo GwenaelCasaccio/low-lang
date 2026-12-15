@@ -133,7 +133,7 @@ block: "{" _NL stmt* "}"
      | branch_attr instr -> profiled_instr   // @branch(taken = 10%) before a free jcc
      | branch_attr (var_decl | assign | call_stmt) -> profiled_try  // @branch(taken = 0.2) then x = f(a)?
      | "@copy" _NL assign -> copy_stmt       // @copy then p[i] = q[j]: a whole struct, copied on purpose
-     | "@vectorize" _NL while_stmt -> vectorized_while  // while (i < n && a[i] != x) { i += 1 }, by vectors
+     | "@vectorize" ["(" "unroll" "=" INT ")"] _NL while_stmt -> vectorized_while  // while (i < n && a[i] != x) { i += 1 }, by vectors
      | "@threaded" _NL while_stmt -> threaded_while     // a dispatch loop: each arm of its match jumps on its own
      | "overflow" "(" NAME ")" block _NL -> overflow_block  // overflow(check) { ... }: checked here
      | "bounds" "(" NAME ")" block _NL -> bounds_block  // bounds(check) { ... }, bounds(off) { ... }

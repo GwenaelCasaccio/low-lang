@@ -3543,7 +3543,7 @@ def _evaluate_one(k: int) -> Advice:
     try:
         named = None if rw.function is None else {rw.function, rw.copy or rw.function}
         if named is not None and rw.callee is not None:
-            named.add(rw.callee[0])
+            named |= {rw.callee[0], COPY_LONG}
         new = _compile(rw.text, path, ua, named, original)
     except (AdviseError, parser.ParseError) as e:
         advice.error = str(e)
@@ -3560,6 +3560,7 @@ def _evaluate_one(k: int) -> Advice:
     return advice
 
 
+COPY_LONG = "_copy_long"
 COPY_UNIT = {"x86_64": 64, "aarch64": 32}  # bytes per turn of std.mem.copy_u8's first loop
 
 
@@ -3569,6 +3570,8 @@ def _called(old: Compiled, new: Compiled, rw: Rewrite, ua: Uarch) -> tuple[LoopC
     assert rw.callee is not None and rw.function is not None and rw.compared is not None
     name, size = rw.callee
     before = old.costs.get((rw.function, rw.compared))
+    if not any(fn == name for fn, _ in new.costs):  # x86: its long path, where the loop is
+        name = COPY_LONG
     lines = sorted(line for fn, line in new.costs if fn == name)
     if before is None or not lines:
         return None, None

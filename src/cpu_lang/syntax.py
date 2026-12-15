@@ -470,6 +470,7 @@ class While:
     line: int
     vectorize: bool = False  # @vectorize: a search loop, 8 (f32) / 4 (f64) elements per test
     threaded: bool = False  # @threaded: ends with a match whose dispatch each arm repeats (threaded code)
+    unroll: int = 1  # @vectorize(unroll = 4): four vectors per test
 
 
 @dataclass(frozen=True)

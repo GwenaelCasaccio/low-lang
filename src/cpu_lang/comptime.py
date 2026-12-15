@@ -1197,19 +1197,32 @@ def vectorized_while(w: s.While, env: Env, decls: dict[str, str]) -> tuple[s.Stm
     fits = s.Cond(s.BinOp("+", idx, s.Imm(lanes)), "<=", bound, line)
     # the exit is in the loop test (not taken while nothing is found): one taken jump per vector
     go_on = s.BoolOp("&&", s.Cond(bits, "==", s.Imm(0), line), fits)
-    main = s.Loop(tuple(body), go_on, w.expects, line, f"@vectorize, {lanes} {elem} par test", lanes)
+    main = s.Loop(
+        tuple(body), go_on, () if w.unroll > 1 else w.expects, line, f"@vectorize, {lanes} {elem} par test", lanes
+    )
     found = (  # back to the vector that stopped the loop, then to its first exit lane
         s.Instr("tzcnt", (bits, bits), line),
         s.Assign(idx, "-", s.Imm(lanes), line),
         s.Assign(idx, "+", bits, line),
     )
     rest = s.Loop(w.body, w.cond, (), line, "@vectorize, reste", 1)
+    last = _last_vector(body, i, bound, lanes, line)
+    vectors: tuple[s.Stmt, ...] = (main, last)
+    if w.unroll > 1:
+        whole = s.Assign(bits, "^", s.Imm((1 << lanes) - 1), line)
+        equal = elem not in ("f32", "f64") and op == "=="  # the lanes marked go on: all of them, or exit
+        end = (s.Instr(movmsk, (bits, m), line), *((whole,) if equal else ()))
+        vectors = (*_wide(w, i, (base, other), (lanes, vtype), tuple(cmp), "vpand" if equal else "vpor", end),
+                   s.If(fits, (main,), (), None, line), last)  # fmt: skip
+    short: tuple[s.Stmt, ...] = ()
+    if lanes == 32:  # 16 to 31 bytes: one xmm, then the one that ends at n
+        short = _half_vector(i, (base, other), key, bound, flip=op == "==", line=line)
     return (
         *key_decl,
         s.VarDecl(f"{i}.k", vtype, line, init=None if other is not None else s.Call("splat", key)),
         s.VarDecl(f"{i}.m", vtype, line),
         s.VarDecl(f"{i}.b", "u32" if lanes == 32 else "u64", line, init=s.Imm(0)),  # 32 bits: xor edx, -1
-        s.If(fits, (main, _last_vector(body, i, bound, lanes, line)), (), None, line),
+        s.If(fits, vectors, short, None, line),
         s.If(s.Cond(bits, "!=", s.Imm(0), line), found, (), None, line),
         s.If(w.cond, (rest,), (), None, line),
     )
@@ -1228,6 +1241,69 @@ def _last_vector(body: list[s.Stmt], i: str, bound: s.Expr, lanes: int, line: in
     left = s.BoolOp("&&", s.Cond(bits, "==", s.Imm(0), line), s.Cond(idx, "<", bound, line))
     back = (s.Assign(idx, "", bound, line), s.Assign(idx, "-", s.Imm(lanes), line))
     return s.If(left, (*back, *body), (), None, line)
+
+
+def _wide(  # noqa: PLR0917
+    w: s.While, i: str, arrays: tuple[str, str | None], shape: tuple[int, str], compare: tuple[s.Stmt, ...],
+    merge: str, end: tuple[s.Stmt, ...],
+) -> tuple[s.Stmt, ...]:  # fmt: skip
+    """@vectorize(unroll = 4): four vectors compared per test, their masks merged into i.m (`or` of
+    the exit lanes, or `and` of the lanes that go on), one exit test (`end`: i.m into i.b). Stopped,
+    it goes back to the start of the four: the loop of one vector per test finds which."""
+    line, (lanes, vtype), (base, other) = w.line, shape, arrays
+    assert isinstance(w.cond, s.BoolOp) and isinstance(w.cond.lhs, s.Cond)
+    bound, step = w.cond.lhs.rhs, lanes * w.unroll
+    idx, m, bits = s.Name(i), s.Name(f"{i}.m"), s.Name(f"{i}.b")
+    decls: list[s.Stmt] = []
+    body: list[s.Stmt] = []
+    for v in range(w.unroll):
+        mask = m if v == 0 else s.Name(f"{i}.m{v}")
+        at: s.Expr = idx if v == 0 else s.BinOp("+", idx, s.Imm(v * lanes))
+        if v:
+            decls.append(s.VarDecl(mask.ident, vtype, line))
+        body.append(s.Assign(mask, "", s.Index(base, at, None), line))
+        if other is not None:
+            body.append(s.Assign(s.Name(f"{i}.k"), "", s.Index(other, at, None), line))
+        for st in compare:
+            assert isinstance(st, s.Instr)
+            body.append(s.Instr(st.mnemonic, tuple(mask if o == m else o for o in st.operands), line))
+        if v:
+            body.append(s.Instr(merge, (m, m, mask), line))
+    body += [*end, s.Assign(idx, "+", s.Imm(step), line)]
+    fits = s.Cond(s.BinOp("+", idx, s.Imm(step)), "<=", bound, line)
+    go_on = s.BoolOp("&&", s.Cond(bits, "==", s.Imm(0), line), fits)
+    loop = s.Loop(tuple(body), go_on, w.expects, line, f"@vectorize, {w.unroll} × {lanes} par test", step)
+    back = (s.Assign(idx, "-", s.Imm(step), line), s.Assign(bits, "", s.Imm(0), line))
+    return (*decls, s.If(fits, (loop, s.If(s.Cond(bits, "!=", s.Imm(0), line), back, (), None, line)), (), None, line))
+
+
+def _half_vector(
+    i: str, arrays: tuple[str, str | None], key: s.Expr, bound: s.Expr, *, flip: bool, line: int
+) -> tuple[s.Stmt, ...]:  # fmt: skip
+    """x86, bytes, fewer than 32: 16 per test (xmm), at i then at n - 16, when there are 16."""
+    base, other = arrays
+    idx, bits, m, k = s.Name(i), s.Name(f"{i}.b"), s.Name(f"{i}.hm"), s.Name(f"{i}.hk")
+    test: list[s.Stmt] = [s.Assign(m, "", s.Index(base, idx, None), line)]
+    if other is not None:
+        test.append(s.Assign(k, "", s.Index(other, idx, None), line))
+    test += [s.Instr("vpcmpeqb", (m, m, k), line), s.Instr("vpmovmskb", (bits, m), line)]
+    if flip:
+        test.append(s.Assign(bits, "^", s.Imm(0xFFFF), line))
+    test.append(s.Assign(idx, "+", s.Imm(16), line))
+    found = (
+        s.Instr("tzcnt", (bits, bits), line),
+        s.Assign(idx, "-", s.Imm(16), line),
+        s.Assign(idx, "+", bits, line),
+        s.Assign(bits, "", s.Imm(0), line),
+    )
+    inside = (
+        s.VarDecl(k.ident, "u8x16", line, init=None if other is not None else s.Call("splat", key)),
+        s.VarDecl(m.ident, "u8x16", line),
+        *test,
+        _last_vector(test, i, bound, 16, line),
+        s.If(s.Cond(bits, "!=", s.Imm(0), line), found, (), None, line),
+    )
+    return (s.If(s.Cond(s.BinOp("+", idx, s.Imm(16)), "<=", bound, line), inside, (), None, line),)
 
 
 def vectorized_neon(w: s.While, decls: dict[str, str]) -> tuple[s.Stmt, ...]:
@@ -1276,7 +1352,9 @@ def vectorized_neon(w: s.While, decls: dict[str, str]) -> tuple[s.Stmt, ...]:
     body.append(s.Assign(idx, "+", s.Imm(lanes), line))
     fits = s.Cond(s.BinOp("+", idx, s.Imm(lanes)), "<=", bound, line)
     go_on = s.BoolOp("&&", s.Cond(bits, "==", s.Imm(0), line), fits)
-    main = s.Loop(tuple(body), go_on, w.expects, line, f"@vectorize, {lanes} {elem} par test", lanes)
+    main = s.Loop(
+        tuple(body), go_on, () if w.unroll > 1 else w.expects, line, f"@vectorize, {lanes} {elem} par test", lanes
+    )
     found = (
         s.Instr("rbit", (bits, bits), line),
         s.Instr("clz", (bits, bits), line),
@@ -1285,12 +1363,21 @@ def vectorized_neon(w: s.While, decls: dict[str, str]) -> tuple[s.Stmt, ...]:
         s.Assign(idx, "+", bits, line),
     )
     rest = s.Loop(w.body, w.cond, (), line, "@vectorize, reste", 1)
+    last = _last_vector(body, i, bound, lanes, line)
+    vectors: tuple[s.Stmt, ...] = (main, last)
+    if w.unroll > 1:
+        at = next(n for n, st in enumerate(body) if isinstance(st, s.Instr))
+        stop = next(n for n, st in enumerate(body) if isinstance(st, s.Instr) and st.mnemonic in {"mvn", "shrn"})
+        turn = isinstance(flip := body[stop], s.Instr) and flip.mnemonic == "mvn"
+        end = tuple(st for st in body[stop:] if isinstance(st, s.Instr))
+        vectors = (*_wide(w, i, (base, other), (lanes, vtype), tuple(body[at:stop]), "and" if turn else "orr", end),
+                   s.If(fits, (main,), (), None, line), last)  # fmt: skip
     return (
         *key_decl,
         s.VarDecl(f"{i}.k", vtype, line, init=None if other is not None else s.Call("splat", key)),
         s.VarDecl(f"{i}.m", vtype, line),
         s.VarDecl(f"{i}.b", "u64", line, init=s.Imm(0)),
-        s.If(fits, (main, _last_vector(body, i, bound, lanes, line)), (), None, line),
+        s.If(fits, vectors, (), None, line),
         s.If(s.Cond(bits, "!=", s.Imm(0), line), found, (), None, line),
         s.If(w.cond, (rest,), (), None, line),
     )

@@ -154,3 +154,22 @@ def test_a_pointer_used_through_a_copy_has_its_buffer() -> None:
         assert fn is not None
         kinds, _, buffers = bench._harness_args(fn)
         assert len(buffers) == count and kinds[0] == 2, (name, kinds)
+
+
+GLIBC = STD.parents[3] / "bench" / "mem_glibc.cl"
+
+
+@pytest.mark.parametrize("target", ["x86_64", "aarch64"])
+@pytest.mark.parametrize("function", [f"{op}_{n}" for op in ("copy", "fill", "compare", "find") for n in (16, 256)])
+def test_small_blocks_keep_their_simulated_cost(target: str, function: str) -> None:
+    """#276: cycles per call of 16 and 256 bytes, on the cores of each target."""
+    cores = ["--uarch", "all"] if target == "x86_64" else []
+    result = CliRunner().invoke(app, ["sim", str(GLIBC), "-f", function, "--target", target, "-t", "0", *cores])
+    assert result.exit_code == 0, result.output
+    assert "cycles_per_iter" in result.output
+
+
+def test_the_glibc_bench_has_a_twin_for_each_function() -> None:
+    program, _ = _load(GLIBC, None, "x86_64")
+    mine = {f.name for f in program.functions if f.vs_c and f.module is None}
+    assert len(mine) == 16 and mine == against.c_functions(against.reference_for(GLIBC))

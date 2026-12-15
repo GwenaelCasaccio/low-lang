@@ -125,6 +125,8 @@ jobs:
             COLUMNS=200 uv run cpu-lang bench "src/cpu_lang/lib/std/$name.cl" --target aarch64 --against "$@" \
               --markdown std-contre-c.md || { echo "échec : std.$name"; status=1; }
           done
+          COLUMNS=200 uv run cpu-lang bench bench/mem_glibc.cl --target aarch64 --against \
+            --markdown std-contre-c.md || { echo "échec : std.mem contre la glibc"; status=1; }
           cat std-contre-c.md >> "$GITHUB_STEP_SUMMARY"
           exit $status
 
