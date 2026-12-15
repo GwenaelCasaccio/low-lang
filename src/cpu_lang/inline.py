@@ -11,6 +11,11 @@ Two forms, as the function is written:
 of an @inline function. A `return` the branches cannot absorb (in a loop, a match) becomes a
 jump to the end of the copy.
 
+`return tail f(x)`, f ending in `return tail g(y)`: the copy keeps its returns as they are, and
+the jump to g with them (a call in the middle of the caller would cost it a frame, and registers
+saved on every path). Written without `tail`, the caller may pass the address of a local: the call
+to g stays a call.
+
 Refused, with the reason: recursion (through other @inline functions too), a typed function
 that names a register or ends in `ret`, a register
 function that touches the stack pointer or has a `ret` before its end, an indirect jump table.
@@ -28,6 +33,8 @@ from dataclasses import dataclass, field, is_dataclass
 
 from cpu_lang import syntax as s
 from cpu_lang.ir import Diagnostic, Level
+
+MOST_IN_REGISTERS = 6  # integer arguments of System V (AAPCS64: 8)
 
 
 class InlineError(Exception):
@@ -126,6 +133,12 @@ def _statement(state: _State, caller: s.Function, st: s.Stmt) -> list[s.Stmt]:
             call.via is None and (f := _wanted(state, fn, call.mode, st.line)) is not None
         ):
             return _typed_copy(state, caller, f, call, st.line, None)
+        case s.Return(value=s.FnCall(fn, mode="tail") as call) if (
+            call.via is None
+            and (f := _wanted(state, fn, call.mode, st.line)) is not None
+            and _jumps_on(state, caller, f)
+        ):
+            return _typed_copy(state, caller, f, call, st.line, None, last=True)
     # a call elsewhere (x += f(a), return f(a), a[i] = f(a)): through a variable of its own
     before: list[s.Stmt] = []
 
@@ -159,6 +172,17 @@ def _statement(state: _State, caller: s.Function, st: s.Stmt) -> list[s.Stmt]:
             arms = tuple(dataclasses.replace(a, body=_inlined(state, caller, a.body)) for a in st.arms)
             return [dataclasses.replace(st, arms=arms)]
     return [st]
+
+
+def _jumps_on(state: _State, caller: s.Function, f: s.Function) -> bool:
+    """f ends in tail calls that its copy, the last act of the caller, can make too: the same
+    result, and no argument on the stack (the caller may have received less room than f)."""
+    tails = [
+        n.value
+        for n in _nodes(_own(state, f.name))
+        if isinstance(n, s.Return) and isinstance(n.value, s.FnCall) and n.value.mode == "tail"
+    ]
+    return bool(tails) and f.ret == caller.ret and all(len(call.args) <= MOST_IN_REGISTERS for call in tails)
 
 
 def _map_calls(st: s.Stmt, f: Callable[[s.FnCall], s.Expr]) -> s.Stmt:
@@ -220,8 +244,16 @@ def _raw_copy(state: _State, caller: s.Function, f: s.Function, line: int) -> li
 
 
 def _typed_copy(  # noqa: PLR0917
-    state: _State, caller: s.Function, f: s.Function, call: s.FnCall, line: int, sink: tuple[s.Expr, str] | None
+    state: _State,
+    caller: s.Function,
+    f: s.Function,
+    call: s.FnCall,
+    line: int,
+    sink: tuple[s.Expr, str] | None,
+    *,
+    last: bool = False,
 ) -> list[s.Stmt]:
+    """`last`: the copy is the last act of the caller, its returns are the caller's."""
     if any(_is_register(p.kind) for p in f.params):
         raise InlineError(f"@inline {f.name} : paramètres en registres, appelle-la par `call {f.name}`", line)
     if len(call.args) != len(f.params):
@@ -239,13 +271,20 @@ def _typed_copy(  # noqa: PLR0917
         if isinstance(st, s.Instr) and st.mnemonic == "ret":
             raise InlineError(f"@inline {f.name} : `ret` dans une fonction typée, écris `return`", st.line, f.source)
     unread: list[s.Stmt] = []
-    if sink is None and f.ret is not None and any(_acts(n) for n in _nodes(body) if isinstance(n, s.Return)):
+    if (
+        not last
+        and sink is None
+        and f.ret is not None
+        and any(_acts(n) for n in _nodes(body) if isinstance(n, s.Return))
+    ):
         unread, value = _results(state, caller, f, line)  # `return g(x) + 1`, the result ignored: g still runs
         sink = (value, "")
     tag = _fresh(state, caller, f.name)
     names = {n: f"{tag}.{n}" for n in _declared(body) | {p.name for p in f.params}}
     params = [s.VarDecl(names[p.name], p.kind, line, init=a) for p, a in zip(f.params, call.args, strict=True)]
     copied = _renamed(body, names)
+    if last:
+        return _closed([*params, *copied])
     try:
         tail = _tail(f, copied, sink)
     except _NeedJump:  # a return in a loop, a match, or nested before declarations: a jump to the end
