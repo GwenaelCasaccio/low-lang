@@ -16,6 +16,7 @@
 // x86-64 : des vecteurs ymm de 32 octets, deux par tour. aarch64 : deux registres q de 16 octets.
 // Les derniers octets passent par un vecteur qui recouvre les précédents, et les blocs plus
 // courts qu'un vecteur par deux accès qui se recouvrent : aucune boucle octet par octet.
+// copy jusqu'à 256 octets (128 sur aarch64) et fill jusqu'à 256 sur x86-64 n'ont pas de boucle.
 
 import std.option
 
@@ -62,8 +63,11 @@ fn _move_small(dst: ptr<u8>, src: ptr<u8>, n: u64) {
 @data(n = 4096)
 @expect(vs_c <= 1.25)
 fn copy_u8(dst: ptr<u8>, src: ptr<u8>, n: u64) for x86_64 {
-    if (n >= 32) {
-        return tail _copy_long(dst, src, n)  // à part : seul ce chemin se sert des ymm (vzeroupper)
+    if (n >= 32) {  // à part : seuls ces chemins se servent des ymm (vzeroupper)
+        if (n > 256) {
+            return tail _copy_long(dst, src, n)
+        }
+        return tail _copy_mid(dst, src, n)
     }
     if (n < 16) {
         return tail _move_small(dst, src, n)
@@ -76,6 +80,35 @@ fn copy_u8(dst: ptr<u8>, src: ptr<u8>, n: u64) for x86_64 {
     var b: f32x4 = shalf[0]
     d[0] = a
     dhalf[0] = b
+}
+
+// 32 à 256 octets, sans boucle : la moitié des vecteurs depuis le début, l'autre depuis la fin ;
+// ils se recouvrent au milieu. Tout est lu avant d'écrire.
+fn _copy_mid(dst: ptr<u8>, src: ptr<u8>, n: u64) for x86_64 {
+    var s: ptr<f32> = ptr<f32>(src)
+    var d: ptr<f32> = ptr<f32>(dst)
+    var sz: ptr<f32> = ptr<f32>(u64(src) + n - 128)  // sz[24] : les 32 derniers octets
+    var dz: ptr<f32> = ptr<f32>(u64(dst) + n - 128)
+    var a: f32x8 = s[0]
+    var z: f32x8 = sz[24]
+    if (n > 64) {
+        var b: f32x8 = s[8]
+        var y: f32x8 = sz[16]
+        if (n > 128) {
+            var c: f32x8 = s[16]
+            var e: f32x8 = s[24]
+            var x: f32x8 = sz[8]
+            var w: f32x8 = sz[0]
+            d[16] = c
+            d[24] = e
+            dz[8] = x
+            dz[0] = w
+        }
+        d[8] = b
+        dz[16] = y
+    }
+    d[0] = a
+    dz[24] = z
 }
 
 @data(n = 4096)
@@ -110,6 +143,15 @@ fn copy_u8(dst: ptr<u8>, src: ptr<u8>, n: u64) for aarch64 {
         return tail _move_small(dst, src, n)
     }
     var last: u8x16 = src[n - 16]
+    if (n <= 32) {
+        var first: u8x16 = src[0]
+        dst[0] = first
+        dst[n - 16] = last
+        return
+    }
+    if (n <= 128) {
+        return tail _copy_mid(dst, src, n)
+    }
     var end: u64 = ((n - 1) >> 5) << 5
     var src16: ptr<u8> = ptr<u8>(u64(src) + 16)  // prêts avant la boucle : elle ne calcule que i
     var dst16: ptr<u8> = ptr<u8>(u64(dst) + 16)
@@ -127,6 +169,30 @@ fn copy_u8(dst: ptr<u8>, src: ptr<u8>, n: u64) for aarch64 {
         dst[i] = x
     }
     dst[n - 16] = last
+}
+
+// 33 à 128 octets, sans boucle, tout lu avant d'écrire
+fn _copy_mid(dst: ptr<u8>, src: ptr<u8>, n: u64) for aarch64 {
+    var sz: ptr<u8> = ptr<u8>(u64(src) + n - 64)  // sz[48] : les 16 derniers octets
+    var dz: ptr<u8> = ptr<u8>(u64(dst) + n - 64)
+    var a: u8x16 = src[0]
+    var b: u8x16 = src[16]
+    var y: u8x16 = sz[32]
+    var z: u8x16 = sz[48]
+    if (n > 64) {
+        var c: u8x16 = src[32]
+        var e: u8x16 = src[48]
+        var x: u8x16 = sz[16]
+        var w: u8x16 = sz[0]
+        dst[32] = c
+        dst[48] = e
+        dz[16] = x
+        dz[0] = w
+    }
+    dst[0] = a
+    dst[16] = b
+    dz[32] = y
+    dz[48] = z
 }
 
 // Vers l'arrière, n >= 32 (x86-64) ou 16 (aarch64) : dst est après src et le chevauche
@@ -183,8 +249,8 @@ fn _move_back(dst: ptr<u8>, src: ptr<u8>, n: u64) for aarch64 {
 // n octets, les deux blocs peuvent se chevaucher (memmove)
 fn move_u8(dst: ptr<u8>, src: ptr<u8>, n: u64) {
     var ahead: u64 = u64(dst) - u64(src)  // dst avant src : un très grand nombre
-    if (ahead >= n || n < 32) {
-        return tail copy_u8(dst, src, n)  // moins de 32 octets : tout est lu avant d'écrire
+    if (ahead >= n || n <= 128) {
+        return tail copy_u8(dst, src, n)  // jusqu'à 128 octets, tout est lu avant d'écrire
     }
     return tail _move_back(dst, src, n)
 }
@@ -314,8 +380,11 @@ fn _fill_small(dst: ptr<u8>, p: u64, n: u64) {
 @data(n = 4096)
 @expect(vs_c <= 1.25)
 fn fill_bytes(dst: ptr<u8>, p: u64, n: u64) for x86_64 {
-    if (n >= 32) {
-        return tail _fill_long(dst, p, n)  // à part : seul ce chemin se sert des ymm (vzeroupper)
+    if (n >= 32) {  // à part : seuls ces chemins se servent des ymm (vzeroupper)
+        if (n > 256) {
+            return tail _fill_long(dst, p, n)
+        }
+        return tail _fill_mid(dst, p, n)
     }
     if (n < 16) {
         return tail _fill_small(dst, p, n)
@@ -326,6 +395,25 @@ fn fill_bytes(dst: ptr<u8>, p: u64, n: u64) for x86_64 {
     d[1] = p
     e[0] = p
     e[1] = p
+}
+
+// 32 à 256 octets, sans boucle : depuis le début et depuis la fin, comme _copy_mid
+fn _fill_mid(dst: ptr<u8>, p: u64, n: u64) for x86_64 {
+    var v: i64x4 = splat(p)
+    var d: ptr<u64> = ptr<u64>(dst)
+    var dz: ptr<u64> = ptr<u64>(u64(dst) + n - 128)
+    d[0] = v
+    dz[12] = v
+    if (n > 64) {
+        d[4] = v
+        dz[8] = v
+        if (n > 128) {
+            d[8] = v
+            d[12] = v
+            dz[4] = v
+            dz[0] = v
+        }
+    }
 }
 
 @data(n = 4096)
@@ -410,23 +498,23 @@ fn find(comptime T: type, a: ptr<T>, n: u64, x: T) -> Option<u64> {
 
 // --- tests : `cpu-lang test src/cpu_lang/lib/std/mem.cl` (exécutés sur la machine) ----------
 
-global COPY_A: [u8; 200]
-global COPY_B: [u8; 201]
+global COPY_A: [u8; 330]
+global COPY_B: [u8; 331]
 global COPY_U: [u64; 37]
 global COPY_V: [u64; 38]
 global COPY_X: [f32; 19]
 global COPY_Y: [f32; 19]
 
-test "copy_u8, copy_u64 (et des f32 par copy_u8) : n de 0 à 200, rien écrit après n" {
+test "copy_u8, copy_u64 (et des f32 par copy_u8) : n de 0 à 330, rien écrit après n" {
     var k: u64 = 0
-    while (k < 200) {
+    while (k < 330) {
         COPY_A[k] = u8(k * 7 + 3)
         k += 1
     }
     var n: u64 = 0
-    while (n <= 200) {
+    while (n <= 330) {
         k = 0
-        while (k <= 200) {
+        while (k <= 330) {
             COPY_B[k] = 0
             k += 1
         }
@@ -469,8 +557,8 @@ test "copy_u8, copy_u64 (et des f32 par copy_u8) : n de 0 à 200, rien écrit ap
     assert(got == want)
 }
 
-global AREA: [u8; 400]
-global WANT: [u8; 400]
+global AREA: [u8; 520]
+global WANT: [u8; 520]
 
 fn _numbered(p: ptr<u8>, n: u64) {
     var k: u64 = 0
@@ -480,15 +568,15 @@ fn _numbered(p: ptr<u8>, n: u64) {
     }
 }
 
-test "move : n de 0 à 200, dst avant et après src, tous les chevauchements proches" {
+test "move : n de 0 à 330, dst avant et après src, tous les chevauchements proches" {
     var n: u64 = 0
-    while (n <= 200) {
+    while (n <= 330) {
         var gap: u64 = 0
         while (gap <= 80) {
             var back: u64 = 0
             while (back < 2) {
-                _numbered(AREA, 400)
-                _numbered(WANT, 400)
+                _numbered(AREA, 520)
+                _numbered(WANT, 520)
                 var from: u64 = 10 + (1 - back) * gap
                 var to: u64 = 10 + back * gap
                 var k: u64 = 0
@@ -499,7 +587,7 @@ test "move : n de 0 à 200, dst avant et après src, tous les chevauchements pro
                 }
                 move(u8, &AREA[to], &AREA[from], n)
                 k = 0
-                while (k < 400) {
+                while (k < 520) {
                     assert(AREA[k] == WANT[k])
                     k += 1
                 }
@@ -511,19 +599,19 @@ test "move : n de 0 à 200, dst avant et après src, tous les chevauchements pro
     }
 }
 
-global F8: [u8; 220]
+global F8: [u8; 350]
 global F16: [u16; 110]
 global FF: [f32; 60]
 global FD: [f64; 60]
 
-test "fill : n de 0 à 200, rien écrit autour" {
+test "fill : n de 0 à 330, rien écrit autour" {
     var n: u64 = 0
     var k: u64 = 0
-    while (n <= 200) {
-        fill(u8, F8, 9, 220)
+    while (n <= 330) {
+        fill(u8, F8, 9, 350)
         fill(u8, &F8[5], 171, n)
         k = 0
-        while (k < 220) {
+        while (k < 350) {
             var want: u64 = 9
             if (k >= 5 && k < 5 + n) {
                 want = 171
