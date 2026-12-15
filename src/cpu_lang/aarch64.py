@@ -196,6 +196,7 @@ class _Fn:
     arg_homes: dict[str, str] = field(default_factory=dict)
     leaf_pool: list[str] = field(default_factory=list)
     spare: int = 0  # ... then this many of the temporaries (x15, x14), before a callee-saved register
+    declared: set[str] = field(default_factory=set)  # a second `var x` is an error
     modes: list[str] = field(default_factory=lambda: ["wrap"])  # @overflow(check), overflow(check) { }
     trap_used: bool = False  # a checked operation branches to the trap (brk) after the epilogue
     # @threaded: the loop's final match -> (its test, latch, statements before the match, exit)
@@ -1394,6 +1395,9 @@ class _Fn:
             case s.VarDecl(name, kind, line, pin, init):
                 if pin is not None:
                     raise _not_yet(line, f"`in {pin}` (un registre x86)")
+                if name in self.declared or name in {p.name for p in self.f.params}:
+                    raise UnsupportedError(line, f"variable '{name}' déjà déclarée")
+                self.declared.add(name)
                 self.declare(name, kind, line)
                 if init is not None:
                     self.store(name, init)

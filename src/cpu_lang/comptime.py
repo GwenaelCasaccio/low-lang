@@ -418,7 +418,11 @@ def _block(
             case s.Reduction():
                 out.extend(_generated(block(reduction(st, env, decls), env), st.line))
             case s.ForEach():
-                out.extend(_generated(block(elementwise(st, env, decls), env), st.line))
+                wide, narrow = elementwise(st, env, decls, wide=True), elementwise(st, env, decls, wide=False)
+                if wide == narrow:  # one by one: the same on every target
+                    out.extend(_generated(block(wide, env), st.line))
+                else:
+                    out.extend(_generated((s.Vectorized(block(wide, env), block(narrow, env), st.line),), st.line))
             case s.ComptimeLet(name, value, line) if isinstance(value, int):
                 if name in env:
                     raise ComptimeError(f"constante comptime '{name}' déjà définie", line)
@@ -1361,14 +1365,56 @@ FOR_OPTIONS = {"unroll", "tail"}
 COUNT_OPTIONS = {"unroll", "tail", "via"}
 
 
-def elementwise(f: s.ForEach, env: Env, decls: dict[str, str]) -> tuple[s.Stmt, ...]:
+def _once(e: s.Expr, elem: str, decls: dict[str, str]) -> bool:
+    """A value of `elem` that no iteration changes: constants and scalar variables, combined.
+    Computed before the loop even if it does not run: no integer division (it may trap)."""
+    match e:
+        case s.Imm():
+            return elem not in ("f32", "f64")
+        case s.FloatLit():
+            return elem in ("f32", "f64")
+        case s.Name(ident):
+            return decls.get(ident) == elem
+        case s.Convert(kind, s.Imm() | s.FloatLit()):
+            return kind == elem
+        case s.BinOp(op, lhs, rhs):
+            ops = ("+", "-", "*", "/") if elem in ("f32", "f64") else ("+", "-", "*", "&", "|", "^")
+            return op in ops and _once(lhs, elem, decls) and _once(rhs, elem, decls)
+    return False
+
+
+def _in_lanes(e: s.Expr, elem: str, decls: dict[str, str]) -> bool:
+    """The expression of a `for` has a vector instruction for each of its operations."""
+    from cpu_lang.exprs import type_of  # noqa: PLC0415
+
+    if _once(e, elem, decls):
+        return True
+    floats = elem in ("f32", "f64")
+    match e:
+        case s.Index(base, _, None):
+            pt = type_of(decls.get(base, ""))
+            return pt is None or pt.pointee == elem
+        case s.BinOp(op, lhs, rhs):
+            known = floats or op in ("+", "-", "&", "|", "^") or (op == "*" and elem in ("u32", "i32"))
+            return known and _in_lanes(lhs, elem, decls) and _in_lanes(rhs, elem, decls)
+        case s.Convert(kind, arg) if kind == elem and not floats:
+            return _in_lanes(arg, elem, decls)  # a lane already wraps at its width
+        case s.FnCall() | s.Convert():
+            return False
+    return floats
+
+
+def elementwise(f: s.ForEach, env: Env, decls: dict[str, str], *, wide: bool) -> tuple[s.Stmt, ...]:
     """`for i in 0..n, unroll = U { c[i] = a[i] * b[i] }`: each element computed independently.
 
     The body holds assignments to elements of typed pointers, all of the same element type:
-    f32 -> f32x8 (8 per vector), f64 -> f64x4, u64 / i64 -> one per iteration. Each statement goes
-    through a visible register, `i.v = a[i] * b[i] ; c[i] = i.v` (vmulps then vmovups), repeated
-    U times per iteration with offsets of 8 elements. The remaining elements (tail = scalar, the
-    default for floats) go through the same statements on scalars (vmulss, vmovss).
+    f32 -> f32x8 (8 per vector), f64 -> f64x4, u32 / i32 -> i32x8, u64 / i64 -> i64x4; half of
+    that on NEON (`wide` false). One per iteration for 8 and 16 bits, and where an operation has
+    no vector instruction (a 64-bit product, a call). What no iteration changes (`k`, `2.0`) is
+    computed once and copied into every lane before the loop (splat). Each statement goes through
+    a visible register, `i.v = a[i] * b[i] ; c[i] = i.v` (vmulps then vmovups), repeated U times
+    per iteration with offsets of one vector. The remaining elements (tail = scalar, the default
+    in lanes) go through the same statements on scalars (vmulss, vmovss).
     Hypothesis, not checked: the arrays written do not overlap the arrays read (no alias)."""
     from cpu_lang.exprs import ELEM_SIZE, type_of  # noqa: PLC0415
 
@@ -1389,19 +1435,50 @@ def elementwise(f: s.ForEach, env: Env, decls: dict[str, str]) -> tuple[s.Stmt, 
     if len(elems) != 1:
         raise ComptimeError(f"for: un seul type d'élément écrit ({', '.join(sorted(elems)) or 'aucun'})", line)
     (elem,) = elems
-    if elem in ("f32", "f64"):
-        lanes, vtype = (8, "f32x8") if elem == "f32" else (4, "f64x4")
-    elif ELEM_SIZE[elem] == 8 and elem in ("u64", "i64"):
-        lanes, vtype = 1, elem
-    else:
-        raise ComptimeError(f"for: éléments {elem} non pris en charge (f32, f64, u64, i64)", line)
+    if elem not in ELEM_SIZE:
+        raise ComptimeError(f"for: éléments {elem} non pris en charge (des nombres)", line)
+    values = [st.value for st in f.body if isinstance(st, s.Assign)]
+    lanes, vtype = 1, elem
+    if ELEM_SIZE[elem] >= 4 and all(_in_lanes(v, elem, decls) for v in values):
+        lanes = (32 if wide else 16) // ELEM_SIZE[elem]
+        vtype = f"{elem if elem[0] == 'f' else 'i' + elem[1:]}x{lanes}"
     unroll = _unroll(f.options, env, what, line)
-    tail = _tail_option(f.options, "scalar" if lanes > 1 else "none", what, line, (*TAILS, "mask"))
-    if tail == "mask" and lanes == 1:
+    tail = _tail_option(f.options, "scalar" if lanes * unroll > 1 else "none", what, line, (*TAILS, "mask"))
+    if tail == "mask" and (lanes == 1 or elem not in ("f32", "f64")):
         raise ComptimeError(f"for: tail = mask pour des vecteurs (f32, f64), ici {elem}", line)
+    if tail == "mask" and not wide:
+        tail = "scalar"  # NEON has no masked load or store
     lo, hi = _operand(f.lo, env, line), _operand(f.hi, env, line)
     step = lanes * unroll
     vec, one = f"{f.var}.v", f"{f.var}.e"
+
+    splats: dict[s.Expr, s.Name] = {}
+    before: list[s.Stmt] = []
+
+    def spread(e: s.Expr) -> s.Expr:
+        if wide and isinstance(e, s.FloatLit):
+            return e  # a whole vector in .rodata, read by the operation itself: vmulps ymm, ymm, [rip + .LC0]
+        if _once(e, elem, decls):
+            if e not in splats:
+                splats[e] = s.Name(f"{f.var}.k{len(splats)}")
+                held = e
+                if not isinstance(e, s.Name):
+                    held = s.Name(f"{splats[e].ident}s")
+                    before.append(s.VarDecl(held.ident, elem, line, init=e))
+                before.append(s.VarDecl(splats[e].ident, vtype, line, init=s.Call("splat", held)))
+            return splats[e]
+        match e:
+            case s.BinOp(op, lhs, rhs):
+                return s.BinOp(op, spread(lhs), spread(rhs))
+            case s.Convert(_, arg):
+                return spread(arg)
+            case s.Call(arg=arg):
+                return dataclasses.replace(e, arg=spread(arg))
+        return e
+
+    in_lanes = f.body
+    if lanes > 1:
+        in_lanes = tuple(dataclasses.replace(st, value=spread(st.value)) for st in f.body if isinstance(st, s.Assign))
 
     def through(st: s.Stmt, reg: str, offset: int) -> tuple[s.Stmt, ...]:
         assert isinstance(st, s.Assign)
@@ -1413,8 +1490,8 @@ def elementwise(f: s.ForEach, env: Env, decls: dict[str, str]) -> tuple[s.Stmt, 
             s.Assign(target, "", s.Name(reg), st.line),
         )
 
-    out: list[s.Stmt] = [s.VarDecl(f.var, "u64", line, init=lo), s.VarDecl(vec, vtype, line)]
-    body = [x for k in range(unroll) for st in f.body for x in through(st, vec, k * lanes)]
+    out: list[s.Stmt] = [s.VarDecl(f.var, "u64", line, init=lo), *before, s.VarDecl(vec, vtype, line)]
+    body = [x for k in range(unroll) for st in in_lanes for x in through(st, vec, k * lanes)]
     body.append(s.Assign(s.Name(f.var), "+", s.Imm(step), line))
     main = _guarded(tuple(body), var=f.var, lo=lo, hi=hi, step=step, tail=tail, info=(what, line))
     out.extend(_with_expects(main, f.expects))
@@ -1422,7 +1499,7 @@ def elementwise(f: s.ForEach, env: Env, decls: dict[str, str]) -> tuple[s.Stmt, 
         out.append(s.VarDecl(one, elem, line))
         out.append(_rest(tuple(x for st in f.body for x in through(st, one, 0)), f.var, hi, (what, line)))
     if tail == "mask":
-        out += _masked_rest(f, vec, vtype, lanes, hi)
+        out += _masked_rest(dataclasses.replace(f, body=in_lanes), vec, vtype, lanes, hi)
     return tuple(out)
 
 

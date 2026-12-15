@@ -105,19 +105,11 @@ def test_update_is_a_fused_multiply_add() -> None:
     assert main[8] == "vmovups ymm0, [rdx + rax*4 + 32]"  # second copy: c[i + 8], read once shifted
 
 
-def test_integers_one_per_iteration_without_tail() -> None:
-    (main,) = _loops(KERNELS, "twice")
-    assert main == [
-        "mov rcx, [rdi + rax*8]",
-        "add rcx, [rdi + rax*8]",
-        "mov [rsi + rax*8], rcx",
-        "mov rcx, [rdi + rax*8 + 8]",
-        "add rcx, [rdi + rax*8 + 8]",
-        "mov [rsi + rax*8 + 8], rcx",
-        "add rax, 2",
-        "cmp rax, rdx",
-        "jb .Ltwice_loop0",
-    ]
+def test_integers_in_lanes_with_a_scalar_tail() -> None:
+    main, tail = _loops(KERNELS, "twice")
+    assert sum(x.startswith("vpaddq ymm") for x in main) == 2
+    assert "add rax, 8" in main  # 2 vectors of 4
+    assert "add rax, 1" in tail or "inc rax" in tail
 
 
 def test_explore_per_element() -> None:
@@ -132,7 +124,6 @@ def test_explore_per_element() -> None:
         ("        s = a[i]", "le corps n'affecte que des éléments"),
         ("        x[i] = a[i]", "'x' n'est pas un pointeur typé"),
         ("        c[i] = a[i]\n        q[i] = q[i]", "un seul type d'élément écrit"),
-        ("        h[i] = h[i]", "éléments u16 non pris en charge"),
     ],
 )
 def test_errors(body: str, message: str) -> None:
