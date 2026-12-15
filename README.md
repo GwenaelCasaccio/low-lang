@@ -689,6 +689,7 @@ rapport est contre **le meilleur des deux**, la comparaison la plus dure.
 - `bench/vec_closures.cl` compare `map`, `zip` et `scan` à la même boucle en C.
 - `bench/search.cl` compare `std.search` à `std::lower_bound`, `std::partition`, `std::unique`,
   `std::reverse` et `std::rotate`.
+- `bench/array.cl` compare `Vec<T>` à `std::vector` : pousser, réserver, ajouter une tranche, vider.
 - `bench/sort.cl` compare `std.sort` à `std::sort`, `std::stable_sort` et `qsort`. Sa référence est
   en C++ : `ref/<module>.cc` est prise quand il n'y a pas de `ref/<module>.c`, avec des fonctions
   `extern "C"`.
@@ -4327,9 +4328,9 @@ coût par élément, pour le P-core et pour l'E-core**, vérifiés par
 | `std.search` | `lower_bound(T, a, n, x)`, `upper_bound`, `partition_point(T, a, n, \|x\| ...)` : dans un tableau trié, un indice, `n` si rien ne convient ; aucun saut ne dépend des éléments, au-delà de 16 Kio, les deux milieux suivants sont préchargés. `partition(T, a, n, \|x\| ...)` (ordre non gardé), `unique(T, a, n)` : rendent un nombre d'éléments, sans branchement. `reverse(T, a, n)`, `rotate(T, a, n, k)` : en vecteurs | [contre C++](docs/std-contre-c.md) | idem |
 | `std.sort` | `sort(T, a, n, tmp)` : radix, un octet par passe ; `T` : entiers de 8 à 64 bits, `f32`, `f64` (ordre total IEEE : -NaN, -inf, ..., -0.0, +0.0, ..., +inf, +NaN) ; `tmp` : `n` éléments donnés par l'appelant. `sort_by(T, a, n, \|x, y\| ...)` : pdqsort sur place, partition sans branchement. `stable_sort(T, a, n, tmp, \|x, y\| ...)` : fusion, les égaux gardent leur ordre | [contre C++](docs/std-contre-c.md) | idem |
 | `std.mem` | `copy(T, dst, src, n)`, `move` (chevauchement permis), `fill(T, dst, x, n)`, `compare(T, a, b, n)` (-1, 0 ou 1), `find(T, a, n, x)` (→ `Option<u64>`) ; `copy_u8`, `copy_u64` : écrit dans le langage, sans la libc | `copy`, `fill` : 64 o/cycle simulés | 26 et 32 o/cycle simulés |
-| `std.libc` | `malloc`, `calloc`, `aligned_alloc`, `realloc`, `free`, `memcpy`, `memmove`, `memset`, `memcmp` ; `alloc_f32`, `alloc_f64`, `alloc_u64`, `alloc_u8` (alignés sur 64 o, jamais NULL) : la mémoire de la libc, importée par `std.array`, `std.map` et `std.file` | libc | libc |
+| `std.libc` | `malloc`, `calloc`, `aligned_alloc`, `realloc`, `free`, `memcpy`, `memmove`, `memset`, `memcmp` ; `alloc_f32`, `alloc_f64`, `alloc_u64`, `alloc_u8` (alignés sur 64 o, jamais NULL) : la mémoire de la libc, importée par `std.map` et `std.file` | libc | libc |
 | `std.arena` | `Arena`, `arena_init(&ar, &h, octets)`, `arena_alloc(T, &ar, n)` (→ `Option<ptr<T>>`), `arena_bytes`, `arena_reset`, `arena_free` : allocation par incrément sur un tas de `std.alloc`, écrite dans le langage | ~12 instructions, sans appel | idem |
-| `std.array` | `Array`, `array_init`, `array_push`, `array_at`, `array_pop`, `array_*_u64`, `array_len`, `array_clear`, `array_free` : tableau qui grandit (capacité doublée par `realloc`), indices vérifiés | `array_push_u64` : 9 instructions sans registre sauvegardé ; `array_sum_u64` ≤ 1,5 c/élément | idem |
+| `std.array` | `Vec<T>` (`data`, `len`, `cap`), `vec_init(T, &v)`, `vec_push(T, &v, &h, x)` (→ `bool`), `vec_push_or_exit`, `vec_reserve(T, &v, &h, n)`, `vec_push_reserved(T, &v, x)`, `vec_grow(T, &v, &h, n)` (→ `Option<ptr<T>>`, n places à écrire), `vec_extend(T, &v, &h, xs)`, `vec_pop`, `vec_at(T, &v, i)` (→ `Option<T>`), `vec_ptr` (→ `Option<ptr<T>>`), `vec_slice` (→ `slice<T>`), `vec_truncate`, `vec_free(T, &v, &h)` : tableau qui grandit, sur un tas de `std.alloc` passé à l'appel, sans la libc | `vec_push` : 2 c simulés | 4 |
 | `std.map` | `Map`, `map_init`, `map_put`, `map_get` (→ `(trouvé, valeur)`), `map_del`, `map_len`, `map_free` : clés chaînes → `u64` | une case de 32 o par sondage ; `str_hash` ~4 c/octet de clé | idem |
 | `std.file` | `read_file`, `read_all` (→ `(octets, longueur)`, un 0 après), `Reader`, `reader_init`, `reader_line`, `reader_free` ; `open`, `read`, `close` | une ligne : `str_find` (32 octets par test), un `read` par tampon de 64 Kio | idem |
 | `std.pool` | `Pool`, `pool_init(&pl, &h)`, `pool_alloc(T, &pl)` (→ `Option<ptr<T>>`), `pool_free(T, &pl, p)`, `pool_live`, `pool_release` : objets d'un type, libérables un par un (liste libre), sur un tas de `std.alloc` | réutiliser : 1 lecture + 1 écriture ; libérer : 4 instructions | idem |
@@ -4406,14 +4407,15 @@ coût par élément, pour le P-core et pour l'E-core**, vérifiés par
   coûte environ un cycle par octet (une comparaison et un branchement par octet) ; `str_find`
   et `str_eq` sont vectorisées (`@vectorize`, 32 octets par test : moins de 2 et 2,5 cycles
   par vecteur sur Golden Cove).
-- **Tableau qui grandit** (`std.array`) : des éléments d'une taille (`size_of(Token)`) ;
-  `array_push` rend l'adresse de la nouvelle case, `array_push_u64` / `array_pop_u64` font une
-  pile de valeurs. Plein, il double par `realloc` (une adresse rendue n'est valable que
-  jusqu'au push suivant) ; `array_at` / `array_pop` vérifient l'indice, et un indice hors du
-  tableau arrête le programme avec un message. L'agrandissement est dans une fonction à part,
-  appelée en position terminale : le chemin rapide n'a rien à garder à travers l'appel, donc
-  aucun registre callee-saved à sauvegarder (`mov` / `cmp` / `jne` / `mov` / `mov` / `add` / `mov`).
-  Écrit avec `array_grow(a)` suivi de l'écriture, chaque push payait 3 `push` + 3 `pop`.
+- **Tableau qui grandit** (`std.array`, #281) : `Vec<T>`, 24 octets. Le tas est passé à chaque
+  appel qui peut allouer : on voit où. S'il refuse, `vec_push`, `vec_reserve` et `vec_extend`
+  rendent 0 et le tableau est intact ; `vec_push_or_exit` arrête le programme, écrit exprès.
+  Plein, il double : un bloc neuf, une copie, l'ancien rendu (une adresse ou une tranche n'est
+  valable que jusque-là ; `vec_extend` accepte une tranche du tableau lui-même). Le chemin rapide
+  est copié chez l'appelant (`@inline`) : une comparaison, l'élément, `len` ; agrandir est une
+  fonction à part, annoncée rare (`@branch(taken = 0.001)`). Chaque push relit le `len` écrit par
+  le précédent : pour remplir en boucle, `vec_grow` donne n cases d'un coup. Une struct se pousse
+  par valeur et se lit par `vec_ptr` (`Option` d'une struct n'existe pas encore).
 - **Table de hachage** (`std.map`) : clés chaînes (adresse + longueur), valeurs `u64`, ce
   qu'il faut à un interpréteur pour ses variables et ses symboles. Adressage ouvert, sondage
   linéaire : des cases contiguës de 32 o (deux par ligne de cache), la case de départ est
@@ -5383,7 +5385,7 @@ src/cpu_lang/
 - [x] Structs passées et renvoyées par valeur (par adresse, copie seulement si l'appelé écrit, `ret_out`)
 - [x] `std.str` : chaînes (adresse + longueur), hachage, comparaison, analyse, concaténation dans une arène
 - [x] `size_of` / `align_of` ; `std.arena` (allocation par incrément visible du simulateur)
-- [x] `std.array` : tableau qui grandit, indices vérifiés ; appels terminaux sans registre à garder
+- [x] `std.array` : `Vec<T>`, tableau qui grandit sur un tas explicite, mesuré contre `std::vector` (#281)
 - [x] `std.map` : table de hachage (adressage ouvert, suppression par recul)
 - [x] `std.pool` : libération individuelle par liste libre, au-dessus de l'arène (sur le tas de `std.alloc` depuis #273)
 - [x] gdb : variables et paramètres (DWARF tiré de l'allocation, plages de validité), structures, fichiers importés

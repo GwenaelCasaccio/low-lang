@@ -1,4 +1,4 @@
-"""std.array: a growable array, its fast path free of callee-saved registers."""
+"""std.array: Vec<T>, a growable array on an explicit heap."""
 
 from __future__ import annotations
 
@@ -23,61 +23,22 @@ X86_CORES = sorted(u.key for u in for_target("x86_64"))  # the x86 code of these
 
 needs_cc = pytest.mark.skipif(shutil.which("cc") is None, reason="cc absent")
 
-SRC = r"""
+OUT_OF_MEMORY = r"""
 import std.array
 
-struct Token {
-    kind: u8
-    start: u32
-    len: u32
-}
-
-test "tableau qui grandit" {
-    var st: Array
-    array_init(&st, 8, 2)
-    var i: u64 = 0
-    while (i < 1000) {
-        array_push_u64(&st, i * 3)
-        i += 1
-    }
-    assert(array_len(&st) == 1000)
-    assert(st.cap == 1024)
-    assert(array_get_u64(&st, 999) == 2997)
-    array_set_u64(&st, 0, 7)
-    assert(array_sum_u64(ptr<u64>(st.data), 1000) == 1498507)
-    assert(array_pop_u64(&st) == 2997)
-    assert(array_len(&st) == 999)
-    array_free(&st)
-
-    var toks: Array
-    array_init(&toks, size_of(Token), 1)
-    var k: u64 = 0
-    while (k < 100) {
-        var t: ptr<Token> = ptr<Token>(array_push(&toks))
-        t[0].kind = u8(k & 7)
-        t[0].start = u32(k * 10)
-        t[0].len = 2
-        k += 1
-    }
-    var u: ptr<Token> = ptr<Token>(array_at(&toks, 57))
-    assert(u[0].start == 570)
-    assert(u[0].kind == 1)
-    var last: ptr<Token> = ptr<Token>(array_pop(&toks))
-    assert(last[0].start == 990)
-    array_free(&toks)
-}
-"""
-
-OUT_OF_BOUNDS = r"""
-import std.array
-
+global MEM: [u64; 512]
 
 fn main() -> i32 {
-    var a: Array
-    array_init(&a, 8, 4)
-    array_push_u64(&a, 1)
-    var v: u64 = array_get_u64(&a, 5)
-    return i32(v)
+    var h: Heap
+    heap_init_in(&h, ptr<u8>(&MEM[0]), 4096)
+    var v: Vec<u64>
+    vec_init(u64, &v)
+    var i: u64 = 0
+    while (i < 10000) {
+        vec_push_or_exit(u64, &v, &h, i)
+        i += 1
+    }
+    return 0
 }
 """
 
@@ -108,24 +69,24 @@ test "appel terminal" {
 
 
 @needs_cc
-@pytest.mark.parametrize("src", [SRC, TAIL])
-def test_runs(tmp_path: Path, src: str) -> None:
+def test_runs(tmp_path: Path) -> None:
     path = tmp_path / "a.cl"
-    path.write_text(src)
-    outcomes, diags, _ = testing.run(path)
-    assert not [d for d in diags if d.level is Level.ERROR], diags
-    assert all(o.ok for o in outcomes), outcomes
+    path.write_text(TAIL)
+    for source in (path, LIB / "std" / "array.cl"):
+        outcomes, diags, _ = testing.run(source)
+        assert not [d for d in diags if d.level is Level.ERROR], diags
+        assert outcomes and all(o.ok for o in outcomes), outcomes
 
 
 @needs_cc
-def test_an_index_out_of_the_array_stops_the_program(tmp_path: Path) -> None:
-    src, exe = tmp_path / "oob.cl", tmp_path / "oob"
-    src.write_text(OUT_OF_BOUNDS)
+def test_push_or_exit_stops_the_program_when_the_heap_refuses(tmp_path: Path) -> None:
+    src, exe = tmp_path / "oom.cl", tmp_path / "oom"
+    src.write_text(OUT_OF_MEMORY)
     res = CliRunner().invoke(app, ["build", str(src), "-o", str(exe)])
     assert res.exit_code == 0, res.output
     run = subprocess.run([str(exe)], capture_output=True, text=True, check=False)
-    assert run.stderr == "std.array: indice hors du tableau\n"
-    assert run.returncode != 0
+    assert run.stderr == "std.array: mémoire refusée (plafond du tas ou noyau)\n"
+    assert run.returncode == 12
 
 
 def _lib() -> object:
@@ -133,14 +94,6 @@ def _lib() -> object:
     program, diags = analyze(parser.parse(path.read_text(), base=path.parent))
     assert not [d for d in diags if d.level is Level.ERROR], diags
     return program
-
-
-def test_push_saves_no_register() -> None:
-    program = _lib()
-    for name in ("array_push_u64", "array_push"):
-        f = program.function(name)  # type: ignore[attr-defined]
-        code = [i.mnemonic for i in f.code()[0]]
-        assert "push" not in code and "pop" not in code, (name, code)
 
 
 def test_a_tail_call_keeps_nothing_alive() -> None:
@@ -156,7 +109,7 @@ def test_contracts_hold(key: str) -> None:
     for fn in program.functions:  # type: ignore[attr-defined]
         for loop in fn.loops():
             if loop.expects:
-                report = analyze_loop(fn, loop, UARCHS[key])
+                report = analyze_loop(fn, loop, UARCHS[key], program=program)  # type: ignore[arg-type]
                 assert not [e for e in report.expects if not e.ok], (fn.name, report.expects)
                 checked += len(report.expects)
     assert checked >= 1

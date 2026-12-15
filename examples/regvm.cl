@@ -71,6 +71,7 @@ enum Op: u8 {
 const MEM_WORDS = 65536
 const STACK = 256          // profondeur d'appels
 const OUT_MAX = 4096       // valeurs affichées gardées
+const CODE_BYTES = 16777216  // le plafond du tas où le bytecode grandit
 
 // la forme des opérandes : 1 par registre, 2 par constante, en base 4 (r, r, k -> 1 + 4 + 32)
 const NONE = 0
@@ -126,7 +127,8 @@ struct Asm {
     count: u64          // adresse de l'instruction suivante
     err: u64
     errline: u64
-    code: ptr<Array>
+    code: ptr<Vec<u64>>
+    heap: ptr<Heap>     // où code grandit
     labels: ptr<Map>
     mnem: ptr<Map>
 }
@@ -311,8 +313,7 @@ fn _line(a: ptr<Asm>) {
         ins, slot = _place(ins, slot, k0, v0)
         ins, slot = _place(ins, slot, k1, v1)
         ins, slot = _place(ins, slot, k2, v2)
-        var code: ptr<Array> = a[0].code
-        array_push_u64(code, ins)
+        vec_push_or_exit(u64, a[0].code, a[0].heap, ins)
     }
     a[0].count += 1
 }
@@ -376,7 +377,7 @@ fn _mnemonics(m: ptr<Map>) {
 
 // le texte src (n octets) en bytecode, ajouté à code, suivi d'un halt : (erreur, ligne), (0, 0) si
 // le programme est correct
-fn assemble(src: ptr<u8>, n: u64, code: ptr<Array>) -> (u64, u64) {
+fn assemble(src: ptr<u8>, n: u64, code: ptr<Vec<u64>>, h: ptr<Heap>) -> (u64, u64) {
     var labels: Map
     var mnem: Map
     map_init(&labels, 64)
@@ -389,6 +390,7 @@ fn assemble(src: ptr<u8>, n: u64, code: ptr<Array>) -> (u64, u64) {
     ap[0].err = 0
     ap[0].errline = 0
     ap[0].code = code
+    ap[0].heap = h
     ap[0].labels = &labels
     ap[0].mnem = &mnem
     _pass(ap, 1)
@@ -396,7 +398,7 @@ fn assemble(src: ptr<u8>, n: u64, code: ptr<Array>) -> (u64, u64) {
         _pass(ap, 2)
     }
     var none: u64 = Op.Halt
-    array_push_u64(code, none)                     // tomber de la fin : s'arrêter
+    vec_push_or_exit(u64, code, h, none)                     // tomber de la fin : s'arrêter
     map_free(&labels)
     map_free(&mnem)
     return (ap[0].err, ap[0].errline)
@@ -775,9 +777,11 @@ fn main(argc: i32, argv: ptr<ptr<u8>>) -> i32 {
     if (u64(src) == 0) {
         return 1
     }
-    var code: Array
-    array_init(&code, 8, 64)
-    var (err: u64, line: u64) = assemble(src, n, &code)
+    var h: Heap
+    heap_init(&h, CODE_BYTES)
+    var code: Vec<u64>
+    vec_init(u64, &code)
+    var (err: u64, line: u64) = assemble(src, n, &code, &h)
     if (err != 0) {
         var msg: ptr<u8> = asm_message(err)
         printf("ligne %lu : %s\n", line, msg)
@@ -813,11 +817,13 @@ struct Outcome {
 // assemble et exécute src, le résultat dans r
 fn _exec(src: ptr<u8>, r: ptr<Outcome>) {
     var n: u64 = str_len(src)
-    var code: Array
-    array_init(&code, 8, 64)
-    var (err: u64, line: u64) = assemble(src, n, &code)
+    var h: Heap
+    heap_init(&h, CODE_BYTES)
+    var code: Vec<u64>
+    vec_init(u64, &code)
+    var (err: u64, line: u64) = assemble(src, n, &code, &h)
     if (err != 0) {
-        array_free(&code)
+        heap_release(&h)
         r[0].count = err | 9223372036854775808
         r[0].first = line
         r[0].last = 0
@@ -830,7 +836,7 @@ fn _exec(src: ptr<u8>, r: ptr<Outcome>) {
     var first: u64 = mem[MEM_WORDS]
     var last: u64 = mem[count - 1 + MEM_WORDS]
     free(ptr<u8>(mem))
-    array_free(&code)
+    heap_release(&h)
     r[0].count = count
     r[0].first = first
     r[0].last = last
@@ -846,14 +852,16 @@ test "somme de 1 à 1000" {
 
 test "le bytecode de SUM est celui de l'assembleur" {
     var src: ptr<u8> = "li r1, 1000\nadd r0, r0, r1\nsub r1, r1, 1\nbnez r1, 1\nprint r0\nhalt\n"
-    var code: Array
-    array_init(&code, 8, 8)
-    var (err: u64, line: u64) = assemble(src, str_len(src), &code)
+    var h: Heap
+    heap_init(&h, CODE_BYTES)
+    var code: Vec<u64>
+    vec_init(u64, &code)
+    var (err: u64, line: u64) = assemble(src, str_len(src), &code, &h)
     assert(err == 0)
     var k: u64 = 0
     while (k < 6) {
-        var got: u64 = array_get_u64(&code, k)
-        assert(got == SUM[k])
+        var got: Option<u64> = vec_at(u64, &code, k)
+        assert(got.Some == SUM[k])
         k += 1
     }
     var count: u64 = run(SUM, SUM_MEM)
@@ -862,16 +870,17 @@ test "le bytecode de SUM est celui de l'assembleur" {
 }
 
 test "le bytecode de COLLATZ est celui de l'assembleur" {
-    var code: Array
-    array_init(&code, 8, 8)
-    var (err: u64, line: u64) = assemble(COLLATZ_SRC, str_len(COLLATZ_SRC), &code)
+    var h: Heap
+    heap_init(&h, CODE_BYTES)
+    var code: Vec<u64>
+    vec_init(u64, &code)
+    var (err: u64, line: u64) = assemble(COLLATZ_SRC, str_len(COLLATZ_SRC), &code, &h)
     assert(err == 0)
-    var len: u64 = array_len(&code)
-    assert(len == 27)
+    assert(code.len == 27)
     var k: u64 = 0
     while (k < 27) {
-        var got: u64 = array_get_u64(&code, k)
-        assert(got == COLLATZ[k])
+        var got: Option<u64> = vec_at(u64, &code, k)
+        assert(got.Some == COLLATZ[k])
         k += 1
     }
     var count: u64 = run(COLLATZ, SUM_MEM)

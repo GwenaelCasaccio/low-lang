@@ -287,3 +287,33 @@ cc (Ubuntu 15.2.0-16ubuntu1) 15.2.0 ; tailles : les @data du source.
 | `reverse_u32` | 12 893 | 24 694 | 12 646 | 1.02 | <= 1.3 ✔ |
 | `rotate_u32` | 17 482 | 41 461 | 17 313 | 1.01 | <= 1.3 ✔ |
 <!-- fin search · Gracemont -->
+
+<!-- array · Golden Cove -->
+### array · Golden Cove
+
+cc (Ubuntu 15.2.0-16ubuntu1) 15.2.0 ; tailles : les @data du source.
+
+| fonction | cpu-lang (cycles / appel) | C, gcc -O2 | C, gcc -O3 -ffast-math | rapport | contrat |
+|---|---:|---:|---:|---:|---|
+| `push_u64` | 16 628 | 16 699 | 8 072 | 2.06 | <= 2.6 ✔ |
+| `push_f32` | 14 020 | 6 549 | 6 501 | 2.16 | <= 2.6 ✔ |
+| `reserved_u64` | 13 729 | 9 810 | 4 400 | 3.12 | <= 3.9 ✔ |
+| `grow_u64` | 23 962 | 25 482 | 15 306 | 1.57 | <= 1.9 ✔ |
+| `extend_u64` | 9 374 | 7 833 | 6 405 | 1.46 | <= 1.9 ✔ |
+| `pop_u64` | 26 234 | 20 830 | 9 220 | 2.85 | <= 3.3 ✔ |
+<!-- fin array · Golden Cove -->
+
+<!-- array · Gracemont -->
+### array · Gracemont
+
+cc (Ubuntu 15.2.0-16ubuntu1) 15.2.0 ; tailles : les @data du source.
+
+| fonction | cpu-lang (cycles / appel) | C, gcc -O2 | C, gcc -O3 -ffast-math | rapport | contrat |
+|---|---:|---:|---:|---:|---|
+| `push_u64` | 17 340 | 13 008 | 10 716 | 1.62 | <= 2.6 ✔ |
+| `push_f32` | 14 640 | 8 488 | 8 480 | 1.73 | <= 2.6 ✔ |
+| `reserved_u64` | 9 281 | 9 069 | 6 661 | 1.39 | <= 3.9 ✔ |
+| `grow_u64` | 37 788 | 51 218 | 42 200 | 0.90 | <= 1.9 ✔ |
+| `extend_u64` | 10 269 | 10 059 | 7 892 | 1.30 | <= 1.9 ✔ |
+| `pop_u64` | 30 119 | 19 102 | 13 547 | 2.22 | <= 3.3 ✔ |
+<!-- fin array · Gracemont -->
