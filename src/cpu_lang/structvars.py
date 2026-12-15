@@ -74,7 +74,7 @@ class _Rewriter:
                             f"'var {name}: {kind} = {init}' copie une struct {kind} ({ELEM_SIZE[kind]} o) : "
                             f"déclare `var {name}: {kind}`, puis `@copy` et `{name} = {init}` sur les lignes d'après",
                         )
-                    out.append(replace(st, kind=f"[{kind}; 1]", init=None))
+                    out.append(replace(st, kind=f"[{kind}; 1]", init=None, by_value=True))
                     continue
                 case s.Assign(target, op, value, line):
                     whole = self.whole(self.expr(target))
