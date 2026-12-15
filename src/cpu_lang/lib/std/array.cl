@@ -111,7 +111,7 @@ fn _vec_push_slow(comptime T: type, v: ptr<Vec<T>>, h: ptr<Heap>, x: T) -> bool 
 @inline
 fn vec_push(comptime T: type, v: ptr<Vec<T>>, h: ptr<Heap>, x: T) -> bool {
     var n: u64 = v[0].len
-    @branch(taken = 0.001)        // plein : de plus en plus rare, la capacité double
+    @cold                         // plein : de plus en plus rare, la capacité double
     if (n == v[0].cap) {
         return tail _vec_push_slow(T, v, h, x)
     }
@@ -142,8 +142,8 @@ fn vec_push_reserved(comptime T: type, v: ptr<Vec<T>>, x: T) {
 }
 
 // n places de plus à la fin, comptées dans len : l'adresse de la première, None si le tas refuse
-// (v intact). Leur contenu est à écrire. Pour remplir en boucle : len n'est écrit qu'une fois, là
-// où chaque vec_push relit celui que le précédent vient d'écrire (3 à 4 cycles par élément).
+// (v intact). Leur contenu est à écrire. Pour remplir en boucle un Vec reçu par adresse : len n'est
+// écrit qu'une fois, là où chaque vec_push relit celui du précédent.
 fn vec_grow(comptime T: type, v: ptr<Vec<T>>, h: ptr<Heap>, n: u64) -> Option<ptr<T>> {
     if (vec_reserve(T, v, h, n) == 0) {
         return Option.None
@@ -217,7 +217,7 @@ fn vec_truncate(comptime T: type, v: ptr<Vec<T>>, n: u64) {
 }
 
 // Le contrat du chemin rapide : v est posé sur un tableau global assez grand, il ne grandit pas.
-// Le goulot de vec_push : len, écrit puis relu au tour suivant.
+// v est locale : ses champs sont en registres pendant la boucle (#393).
 global _FILL: [u64; 2048]
 
 @data(n = 1000)
@@ -230,9 +230,9 @@ fn vec_fill(n: u64) -> u64 {
     v.cap = 2048
     var i: u64 = 0
     @expect(branches_per_iter == 2)       // len == cap ?, et le saut de la boucle
-    @expect(golden_cove: cycles_per_iter <= 2.2)
-    @expect(gracemont: cycles_per_iter <= 4.4)
-    @expect(neoverse_n2: cycles_per_iter <= 6.6)
+    @expect(golden_cove: cycles_per_iter <= 1.1)
+    @expect(gracemont: cycles_per_iter <= 2.2)
+    @expect(neoverse_n2: cycles_per_iter <= 1.6)
     while (i < n) {
         vec_push(u64, &v, &h, i)
         i += 1
