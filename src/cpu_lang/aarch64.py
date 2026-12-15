@@ -1613,9 +1613,9 @@ class _Fn:
         if mnemonic in {"rbit", "clz"}:
             (d, _), (a, _) = reg(ops[0]), reg(ops[1])
             self.emit(mnemonic, RegOp(d), RegOp(a))
-        elif mnemonic == "fmov":  # the low 64 bits of a vector into a general register
+        elif mnemonic == "fmov":  # the low 64 bits of a vector into a general register, or back
             (d, _), (a, _) = reg(ops[0]), reg(ops[1])
-            self.emit("fmov", RegOp(d), RegOp(f"d{a[1:]}"))
+            self.emit("fmov", *(RegOp(f"d{r[1:]}" if r.startswith("v") else r) for r in (d, a)))
         elif mnemonic == "shrn":
             (d, t), (a, _) = reg(ops[0]), reg(ops[1])
             assert isinstance(ops[2], s.Imm)
