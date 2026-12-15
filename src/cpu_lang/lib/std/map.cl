@@ -169,7 +169,7 @@ fn _map_find(comptime K: Hash, comptime V: type, m: ptr<Map<K, V>>, k: K, h: u64
         if (same) {
             return i
         }
-        hits = hits & (hits - 1)
+        hits &= hits - 1
     }
     var over: ptr<u8> = m[0].over
     var bits: u64 = over[base >> 4]
@@ -204,7 +204,7 @@ fn _map_find_next(comptime K: Hash, comptime V: type, m: ptr<Map<K, V>>, k: K, h
             if (same) {
                 return i
             }
-            hits = hits & (hits - 1)
+            hits &= hits - 1
         }
         var bits: u64 = over[at]
         var more: u64 = (bits >> (h & 7)) & 1
@@ -235,7 +235,7 @@ fn map_ptr(comptime K: Hash, comptime V: type, m: ptr<Map<K, V>>, k: K) -> Optio
         if (same) {
             return Option.Some(&slots[i].value)
         }
-        hits = hits & (hits - 1)
+        hits &= hits - 1
     }
     var over: ptr<u8> = m[0].over
     var bits: u64 = over[base >> 4]
@@ -274,7 +274,7 @@ fn map_get(comptime K: Hash, comptime V: type, m: ptr<Map<K, V>>, k: K) -> Optio
         if (same) {
             return Option.Some(slots[i].value)
         }
-        hits = hits & (hits - 1)
+        hits &= hits - 1
     }
     var over: ptr<u8> = m[0].over
     var bits: u64 = over[base >> 4]
@@ -520,8 +520,8 @@ fn map_hits(n: u64) -> u64 {
     _posed(&m)
     var s: u64 = 0
     var i: u64 = 0
-    @expect(golden_cove: cycles_per_iter <= 10.5)
-    @expect(gracemont: cycles_per_iter <= 18)
+    @expect(golden_cove: cycles_per_iter <= 9.5)
+    @expect(gracemont: cycles_per_iter <= 16)
     @expect(neoverse_n2: cycles_per_iter <= 16)
     while (i < n) {
         var o: Option<u64> = map_get(u64, u64, &m, (i & 31) * 7)
@@ -539,8 +539,8 @@ fn map_misses(n: u64) -> u64 {
     _posed(&m)
     var s: u64 = 0
     var i: u64 = 0
-    @expect(golden_cove: cycles_per_iter <= 14.5)
-    @expect(gracemont: cycles_per_iter <= 22)
+    @expect(golden_cove: cycles_per_iter <= 13.5)
+    @expect(gracemont: cycles_per_iter <= 20)
     @expect(neoverse_n2: cycles_per_iter <= 18.5)
     while (i < n) {
         var o: Option<u64> = map_get(u64, u64, &m, (i & 31) * 7 + 1)

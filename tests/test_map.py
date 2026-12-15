@@ -65,6 +65,7 @@ def test_a_lookup_of_an_integer_key_calls_nothing() -> None:
     code = re.sub(r"#.*", "", body)
     assert "call" not in code
     assert "jmp _map_get_next__u64_u64" in code
+    assert not re.search(r"\b(push|pop|rsp)\b", code)  # a leaf: no frame, nothing in memory
 
 
 NO_HASH = """
@@ -181,3 +182,58 @@ def test_a_return_in_an_inlined_loop_keeps_the_live_ranges() -> None:
     asm = codegen.generate(compile_ok(SEEK))
     body = re.sub(r"#.*", "", asm[asm.index("\nf:") : asm.index(".size f,")])
     assert "rsp" not in body and "push" not in body
+
+
+AT_THE_RETURN = """
+fn f(a: ptr<u64>, b: u64, c: u64, d: u64, e: u64) -> (u64, u64) {
+    var i: u64 = b * 3
+    var j: u64 = c * 5
+    var k: u64 = d ^ e
+    if (a[i] == j) {
+        return (a[k + 1] * 7, a[j + 2] + i)
+    }
+    return (a[b] + c + d + e + i + j + k, 0)
+}
+test "un return peut prendre le registre de toute variable qu'il ne lit pas" {
+    var t: [u64; 64]
+    for (var n: u64 = 0; n < 64; n += 1) { t[n] = n + 4 }
+    var p: ptr<u64> = &t[0]
+    var (x: u64, y: u64) = f(p, 2, 2, 12, 5)
+    assert(x == 98)
+    assert(y == 22)
+    var (z: u64, w: u64) = f(p, 2, 3, 12, 5)
+    assert(z == 56)
+    assert(w == 0)
+}
+fn mix(x: u64, a: ptr<u64>) -> u64 {
+    var h: u64 = x
+    h = h ^ (h >> 3)
+    h = h - (h & 5)
+    h = h + a[h & 7]
+    h |= h + 1
+    h &= h - 1
+    return h
+}
+test "x = x op (... x ...), sur place" {
+    var t: [u64; 8]
+    for (var n: u64 = 0; n < 8; n += 1) { t[n] = n * 10 }
+    var r: u64 = mix(100, &t[0])
+    assert(r == %d)
+}
+"""
+
+
+def _mix(h: int) -> int:
+    h ^= h >> 3
+    h -= h & 5
+    h += (h & 7) * 10
+    h |= h + 1
+    return h & (h - 1)
+
+
+@needs_cc
+@pytest.mark.parametrize("target", TARGETS)
+def test_registers_at_a_return_and_updates_in_place(tmp_path: Path, target: str) -> None:
+    path = tmp_path / "returns.cl"
+    path.write_text(AT_THE_RETURN % _mix(100))
+    _passes(path, target, 2)
