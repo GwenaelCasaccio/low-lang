@@ -56,8 +56,8 @@ fn width() -> u64 for aarch64 {
 
 
 def test_both_variants_of_a_module_reached_twice_are_kept(tmp_path: Path) -> None:
-    """std.mem's copy_u8 has an x86_64 and an aarch64 variant; std.file and std.map both import
-    std.mem: the second variant is not the first one met again."""
+    """A module with an x86_64 and an aarch64 variant of a function (std.mem's copy_u8), reached
+    by two imports: the second variant is not the first one met again."""
     base = _tree(tmp_path, {"w.cl": VARIANTS, "b.cl": "import w\nfn b() {\n}\n"})
     module = parser.parse("import w\nimport b\nfn f() {\n}\n", base=base, expand=False)
     assert sorted(f.only for f in module.functions if f.name == "width") == [("aarch64",), ("x86_64",)]
@@ -81,7 +81,7 @@ def test_import_errors(tmp_path: Path, files: dict[str, str], src: str, message:
 
 
 ALIASED = """import std.reduce as r
-import std.mem as mem
+import std.libc as mem
 
 global F: [f32; 4] = [1.0, 2.0, 3.0, 4.0]
 

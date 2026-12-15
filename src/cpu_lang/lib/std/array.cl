@@ -22,7 +22,7 @@
 // v devraient survivre à l'appel, dans des registres callee-saved sauvegardés à chaque push
 // (3 push + 3 pop, même quand rien ne grandit).
 
-import std.mem
+import std.libc
 
 struct Array {
     data: ptr<u8>

@@ -4243,7 +4243,8 @@ coût par élément, pour le P-core et pour l'E-core**, vérifiés par
 |---|---|---|---|
 | `std.reduce` | `sum_f32`, `sum_f64`, `sum_u64`, `dot_f32`, `max_f32`, `min_f32` | 0,06 à 0,34 c/élém. | 0,12 à 0,5 |
 | `std.vec` | `add_f32`, `mul_f32`, `fma_f32`, `copy_f32`, `add_f64` | 0,06 à 0,375 | 0,16 à 0,75 |
-| `std.mem` | `copy_u8`, `copy_u64` (copie sans chevauchement, écrite dans le langage) ; `alloc_f32`, `alloc_f64`, `alloc_u64`, `alloc_u8` (alignés sur 64 o) ; `malloc`, `calloc`, `aligned_alloc`, `free`, `memcpy`, `memmove`, `memset`, `memcmp` | copie de 8 Kio : 52 o/cycle simulés, 33 mesurés ; le reste : libc | copie : 24 o/c simulés, 19 mesurés |
+| `std.mem` | `copy_u8`, `copy_u64` (copie sans chevauchement) : écrit dans le langage, sans la libc | copie de 8 Kio : 52 o/cycle simulés, 33 mesurés | copie : 24 o/c simulés, 19 mesurés |
+| `std.libc` | `malloc`, `calloc`, `aligned_alloc`, `realloc`, `free`, `memcpy`, `memmove`, `memset`, `memcmp` ; `alloc_f32`, `alloc_f64`, `alloc_u64`, `alloc_u8` (alignés sur 64 o, jamais NULL) : la mémoire de la libc, importée par `std.array`, `std.map` et `std.file` | libc | libc |
 | `std.arena` | `Arena`, `arena_init(&ar, &h, octets)`, `arena_alloc(T, &ar, n)` (→ `Option<ptr<T>>`), `arena_bytes`, `arena_reset`, `arena_free` : allocation par incrément sur un tas de `std.alloc`, écrite dans le langage | ~12 instructions, sans appel | idem |
 | `std.array` | `Array`, `array_init`, `array_push`, `array_at`, `array_pop`, `array_*_u64`, `array_len`, `array_clear`, `array_free` : tableau qui grandit (capacité doublée par `realloc`), indices vérifiés | `array_push_u64` : 9 instructions sans registre sauvegardé ; `array_sum_u64` ≤ 1,5 c/élément | idem |
 | `std.map` | `Map`, `map_init`, `map_put`, `map_get` (→ `(trouvé, valeur)`), `map_del`, `map_len`, `map_free` : clés chaînes → `u64` | une case de 32 o par sondage ; `str_hash` ~4 c/octet de clé | idem |
@@ -5332,7 +5333,7 @@ src/cpu_lang/
 - [x] Structs : copie annotée (`@copy`), variable locale `var it: Item` dans le cadre ; pas de
   passage par valeur (erreur avec son coût)
 - [x] Modules (`import`)
-- [x] Bibliothèque standard : std.reduce, std.vec (avec contrats P/E), std.mem, std.io (libc)
+- [x] Bibliothèque standard : std.reduce, std.vec (avec contrats P/E), std.mem, std.libc et std.io (libc)
 - [x] Blocs de test (`test "nom" { assert(...) }`), exécutés sur la machine par `cpu-lang test`
 - [x] Une entrée manuelle qui occupe son port plusieurs cycles (`busy`, le diviseur) passe avant
   la mesure uops.info : les tables complètes (conversions, divisions mesurées) sont réimportées

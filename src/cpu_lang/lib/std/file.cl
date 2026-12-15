@@ -15,7 +15,7 @@
 // seulement quand le tampon est épuisé. La ligne rendue (sans son \n) est dans le tampon :
 // valable jusqu'à l'appel suivant (la copier dans une arène pour la garder, str_copy).
 
-import std.mem
+import std.libc
 import std.str
 
 extern fn open(path: ptr<u8>, flags: i32, ...) -> i32

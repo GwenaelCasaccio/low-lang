@@ -25,7 +25,7 @@
 // chemin qui agrandit une table sauve des registres autour de son appel.
 
 import std.file
-import std.mem
+import std.libc
 
 extern fn printf(fmt: ptr<u8>, ...) -> i32
 
