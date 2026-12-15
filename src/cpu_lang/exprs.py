@@ -1383,6 +1383,19 @@ def dead_end_calls(f: s.Function, noreturn: frozenset[str]) -> set[int]:
     return out
 
 
+def _written_whole(st: s.Instr, kinds: Mapping[str, str]) -> str | None:
+    """The variable that a written instruction sets without reading it (`tzcnt k, m`): like `k = ...`.
+    Not a u8 or a u16: an instruction may write the low bits of the register and keep the others."""
+    sem = isa.semantics(st.mnemonic)
+    if not (sem.known and sem.dest_written and not sem.dest_read and st.operands):
+        return None
+    first, *others = st.operands
+    if not isinstance(first, s.Name) or any(first.ident in _names(o) for o in others):
+        return None
+    t = type_of(kinds.get(first.ident, ""))
+    return first.ident if t is not None and (t.cls is RegClass.VEC or t.width >= 32) else None
+
+
 def live_ranges(f: s.Function, noreturn: frozenset[str] = frozenset()) -> LiveRanges | None:
     """Where each variable is live, on the statements in order (one position each). A range
     that touches a loop covers the whole loop (the value may come back by the back-edge),
@@ -1424,6 +1437,7 @@ def live_ranges(f: s.Function, noreturn: frozenset[str] = frozenset()) -> LiveRa
             touch(_names(target))
             touch(iter(read))
 
+    kinds = {p.name: p.kind for p in f.params} | {d.name: d.kind for d in walk(f.body) if isinstance(d, s.VarDecl)}
     positions: dict[int, int] = {}
     taken_at: dict[int, frozenset[str]] = {}
     cold_calls: list[tuple[int, str, int]] = []
@@ -1452,8 +1466,11 @@ def live_ranges(f: s.Function, noreturn: frozenset[str] = frozenset()) -> LiveRa
                 case s.Instr(mnemonic=m) if m == "jmp" or m.startswith("j"):
                     return False
                 case s.Instr(operands=ops):
-                    for o in ops:
+                    result = _written_whole(st, kinds)
+                    for o in ops[result is not None :]:
                         touch(_names(o))
+                    if result is not None:
+                        touch(iter([result]), write=True)
                 case s.VarDecl(name=name, init=None):
                     declared.setdefault(name, pos)  # no value yet: not live
                 case s.VarDecl(name=name, init=init):
@@ -2591,6 +2608,15 @@ class Lowerer:
         if tc in self.reads(rhs):
             if (e.op in s.COMMUTATIVE or e.op in SELECT) and tc not in self.reads(lhs):
                 lhs, rhs = rhs, lhs
+            elif (
+                isinstance(lhs, s.Name)
+                and self.int_simple(lhs)
+                and self.reg(lhs).info.canonical == tc
+                and e.op in ("+", "-", "&", "|", "^")
+            ):  # x = x op (... x ...): the right side aside (or read in place), then op on x itself
+                self.int_apply(e.op, t, rhs)
+                self.trap_on_overflow(e.op)
+                return
             else:  # the destination is read on the right: compute aside, then copy
                 tmp = self.temp()
                 self.int_binop(e, tmp)

@@ -101,6 +101,7 @@ class _Fn:
     threads: dict[int, tuple[s.Loop, _LoopLabels]] = field(default_factory=dict)  # id(final match) -> its loop
     pos: int | None = None  # position of the statement being lowered (live ranges); None: unknown
     lent: set[str] = field(default_factory=set)  # temporaries in the register of a dead variable
+    returned: set[str] | None = None  # at a return: the variables it reads
     spare: set[str] = field(default_factory=set)  # lendable now: the result of a call, while its arguments load
     loop_stack: list[_LoopLabels] = field(default_factory=list)  # enclosing loops: break / continue
     ret: exprs.Type | None = None  # `-> type`: type of the result
@@ -244,6 +245,8 @@ class _Fn:
                 continue
             span = self.alloc.spans.get(name)
             live = span is None or span[0] <= self.pos <= span[1]
+            if self.returned is not None:  # the function ends here: only what the return reads is live
+                live = name in self.returned
             held[info.canonical] = held.get(info.canonical, False) or live
         return {c for c, live in held.items() if not live} - self.alloc.named - self.live_temps
 
@@ -579,6 +582,7 @@ def _lower_block(fn: _Fn, stmts: tuple[s.Stmt, ...]) -> list[IrNode]:
         _tag_pos = fn.alloc.positions.get(id(stmt))
         # a loop's test runs at its end, not at its position: no position for it
         fn.pos = None if isinstance(stmt, s.Loop) else fn.alloc.positions.get(id(stmt))
+        fn.returned = set(exprs.names_of(stmt.value)) if isinstance(stmt, s.Return) else None
         if not isinstance(stmt, s.Loop):
             _focus(fn, stmt)
         if (misplaced := s.misplaced_atomic(stmt)) is not None:
