@@ -6,11 +6,11 @@
 //
 // std.reduce (sum, dot, max, min), std.vec (add, mul, fma, copy) : écrites avec sum/max/for,
 // leurs coûts par élément sont des contrats vérifiés sur Golden Cove et Gracemont.
-// std.mem et std.io : la libc (malloc, memset, printf...), opaque pour le simulateur.
+// std.libc et std.io : la libc (malloc, memset, printf...), opaque pour le simulateur.
 
 import std.reduce
 import std.vec
-import std.mem
+import std.libc
 import std.io
 
 const N = 1024

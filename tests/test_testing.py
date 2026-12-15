@@ -218,7 +218,7 @@ def test_float_comparisons_follow_c_on_nan(tmp_path: Path) -> None:
     assert [o.ok for o in outcomes] == [True, True], outcomes
 
 
-ALIGNED = """import std.mem
+ALIGNED = """import std.libc
 
 fn first(a: ptr<f32> align 32, n: u64) -> f32 {
     return a[n]

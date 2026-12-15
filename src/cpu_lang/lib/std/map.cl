@@ -18,7 +18,7 @@
 // identifiant pris dans le source, ou copié dans une arène par str_copy). Le hachage est
 // str_hash (FNV-1a) : ~4 cycles par octet de clé, une chaîne de dépendances.
 
-import std.mem
+import std.libc
 import std.str
 
 struct MapSlot {

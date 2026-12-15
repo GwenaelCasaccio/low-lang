@@ -122,7 +122,7 @@ def test_names_may_start_like_a_memory_size() -> None:
 def test_std_mem_tests_pass_on_the_machine() -> None:
     from cpu_lang import testing
 
-    outcomes, _, _ = testing.run(LIB / "std" / "mem.cl")
+    outcomes = [o for m in ("libc", "mem") for o in testing.run(LIB / "std" / f"{m}.cl")[0]]
     assert len(outcomes) == 3 and all(o.ok for o in outcomes), outcomes  # alloc, copy, and one more
 
 
@@ -132,11 +132,11 @@ def test_std_mem_tests_pass_on_the_machine() -> None:
     [
         ("0", None),  # a valid block anyway
         ("72057594037927937", "taille hors limite"),  # 2^56 + 1 elements: n * 4 would overflow
-        ("36028797018963968", "std.mem: alloc: "),  # 2^55 floats = 128 Pio: refused by the libc (perror)
+        ("36028797018963968", "std.libc: alloc: "),  # 2^55 floats = 128 Pio: refused by the libc (perror)
     ],
 )
 def test_alloc_never_returns_null(tmp_path: Path, n: str, message: str | None) -> None:
-    src = f"""import std.mem
+    src = f"""import std.libc
 import std.io
 
 fn main() -> i32 {{

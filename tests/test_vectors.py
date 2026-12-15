@@ -122,7 +122,7 @@ def test_vmovaps_faults_on_a_broken_hypothesis(tmp_path: Path) -> None:
     assert subprocess.run([str(exe), "1"], check=False).returncode == -signal.SIGSEGV
 
 
-MASKED = """import std.mem
+MASKED = """import std.libc
 
 fn axpy(a: ptr<f32>, b: ptr<f32>, c: ptr<f32>, n: u64) {
     for i in 0..n, unroll = 2, tail = mask {
@@ -179,7 +179,7 @@ def test_masked_tail_runs_and_stops_at_n(tmp_path: Path) -> None:
 
 
 def test_masked_tail_shape() -> None:
-    f = compile_ok(MASKED.split("test ", maxsplit=1)[0].replace("import std.mem", "")).function("axpy")
+    f = compile_ok(MASKED.split("test ", maxsplit=1)[0].replace("import std.libc", "")).function("axpy")
     assert f is not None
     _, rest = f.loops()
     assert rest.role == "for, reste masqué" and rest.elements == 8
