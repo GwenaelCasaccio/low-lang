@@ -144,3 +144,13 @@ def test_a_contract_nobody_measured_fails(tmp_path: Path) -> None:
     result = CliRunner().invoke(app, ["bench", str(tmp_path / "m.cl"), "--against", "--method", "tsc"])
     assert result.exit_code == 1, result.output
     assert "non vérifié" in result.output
+
+
+def test_a_pointer_used_through_a_copy_has_its_buffer() -> None:
+    """`var d: ptr<f32> = ptr<f32>(dst)`: the harness passed a null dst, and the call crashed."""
+    program, _ = _load(STD / "mem.cl", None, "x86_64")
+    for name, count in (("copy_u8", 2), ("fill_bytes", 1)):
+        fn = program.function(name)
+        assert fn is not None
+        kinds, _, buffers = bench._harness_args(fn)
+        assert len(buffers) == count and kinds[0] == 2, (name, kinds)

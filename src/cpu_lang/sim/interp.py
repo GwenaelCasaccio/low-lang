@@ -750,7 +750,8 @@ def _address_params(fn: IrFunction) -> set[str]:
 
 
 def setup(fn: IrFunction, data: dict[str, int]) -> tuple[dict[str, int], list[Buffer]]:
-    """Initial registers: buffers for parameters used as addresses, given values for the others."""
+    """Initial registers: buffers for the pointers (declared `ptr<T>`, even when only a copy of
+    it is read through, or used as addresses), given values for the others."""
     regs: dict[str, int] = {}
     buffers: list[Buffer] = []
     address_regs = _address_params(fn)
@@ -777,7 +778,7 @@ def setup(fn: IrFunction, data: dict[str, int]) -> tuple[dict[str, int], list[Bu
             aliases.append((name, info.canonical, dist.symbol))
         elif (dist := fn.contents.get(name)) is not None and dist.symbol is not None:
             regs[info.canonical] = placed[dist.symbol]  # @data(code = PROG): the address of the global
-        elif info.canonical in address_regs or name in fn.contents:
+        elif info.canonical in address_regs or name in fn.pointees or name in fn.contents:
             # 4 GiB apart: same bits 11..0, like large page-aligned allocations; `@data(a.offset = 64)`
             # moves one (4K aliasing between arrays depends on these offsets)
             base = BUFFER_BASE + len(buffers) * BUFFER_STRIDE + data.get(f"{name}.offset", 0)

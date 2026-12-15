@@ -57,7 +57,9 @@ def resolve(module: s.Module, base: Path | None, *, _seen: tuple[Path, ...] = ()
             sub = parser.parse(path.read_text(), expand=False, base=path.parent, _seen=(*_seen, path))
         except parser.ParseError as e:
             raise ModuleError(f"import {name} : {path}:{e.line}: {e.message}", line) from None
-        _, diags = sema.analyze(parser.expand_module(replace(sub)))
+        _, diags = sema.analyze(
+            parser.expand_module(replace(sub, impls=list(sub.impls)))
+        )  # its methods are renamed in place
         errors = [d for d in diags if d.level is Level.ERROR]
         if errors:
             raise ModuleError(f"import {name} : {path}:{errors[0].line}: {errors[0].message}", line)

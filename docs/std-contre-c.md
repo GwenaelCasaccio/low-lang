@@ -75,7 +75,8 @@ cc (Ubuntu 15.2.0-16ubuntu1) 15.2.0 ; tailles : n=65536.
 
 | fonction | cpu-lang (cycles / appel) | C, gcc -O2 | C, gcc -O3 -ffast-math | rapport | contrat |
 |---|---:|---:|---:|---:|---|
-| `copy_u8` | 4 684 | 43 444 | 5 300 | 0.88 | <= 1.25 ✔ |
+| `copy_u8` | 5 505 | 43 340 | 5 508 | 1.00 | <= 1.25 ✔ |
+| `fill_bytes` | 4 380 | 7 604 | 4 701 | 0.93 | <= 1.25 ✔ |
 <!-- fin std.mem · Golden Cove -->
 
 <!-- std.mem · Gracemont -->
@@ -85,7 +86,8 @@ cc (Ubuntu 15.2.0-16ubuntu1) 15.2.0 ; tailles : n=65536.
 
 | fonction | cpu-lang (cycles / appel) | C, gcc -O2 | C, gcc -O3 -ffast-math | rapport | contrat |
 |---|---:|---:|---:|---:|---|
-| `copy_u8` | 6 970 | 67 364 | 7 011 | 0.99 | <= 1.25 ✔ |
+| `copy_u8` | 7 081 | 67 307 | 7 042 | 1.01 | <= 1.25 ✔ |
+| `fill_bytes` | 6 363 | 6 380 | 5 756 | 1.11 | <= 1.25 ✔ |
 <!-- fin std.mem · Gracemont -->
 
 <!-- std.str · Golden Cove -->
