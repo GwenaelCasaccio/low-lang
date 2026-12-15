@@ -406,7 +406,23 @@ def _in_reductions(f: s.Function, closures: dict[str, s.Function]) -> s.Function
         ]
         return dataclasses.replace(st, body=map_nodes(tuple(body), s.FnCall, narrowed))
 
+    def stored(st: s.Assign) -> s.Assign:
+        """acc = f(acc, a[i]) as acc = acc + a[i]: no copy of the arguments. Not when the closure
+        reads an element twice (|x| x * x): the call's variable keeps it in a register."""
+        call = st.value
+        if st.op or not isinstance(st.target, (s.Name, s.Index)) or not isinstance(call, s.FnCall):
+            return st
+        c = closures.get(call.fn)
+        if c is None:
+            return st
+        reads: list[str] = []
+        map_nodes(c.body, s.Name, lambda n: reads.append(n.ident) or n)  # type: ignore[func-returns-value]
+        if any(isinstance(a, s.Index) and reads.count(p.name) > 1 for p, a in zip(c.params, call.args, strict=True)):
+            return st
+        return dataclasses.replace(st, value=written(call))  # type: ignore[arg-type]
+
     body = map_nodes(map_nodes(f.body, s.Reduction, reduction), s.ForEach, loop)
+    body = map_nodes(body, s.Assign, stored)
     return dataclasses.replace(f, body=body)
 
 
