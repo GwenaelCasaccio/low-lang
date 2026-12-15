@@ -1915,6 +1915,10 @@ fn clamp(x: u64, hi: u64) -> u64 {
 - **Une fonction en registres** (`fn f(x: rdi)`, finie par `ret`), appelée par `call f` : ses
   instructions remplacent le `call`, sans le `ret`. Les registres sont déjà ceux de l'ABI.
 - **Une `@inline` qui en appelle une autre** est recopiée avec sa copie à elle.
+- **`return tail f(x)`, quand `f` finit elle-même par `return tail g(y)`** : la copie garde le saut
+  (`jmp g`, #416). L'appelant reste une fonction feuille : ni cadre, ni registre sauvé sur ses
+  autres chemins. Sans `tail` dans l'appelant, `g` est appelée normalement : il a pu passer
+  l'adresse d'une de ses variables. De même si `g` prend plus de 6 arguments.
 - **Sur un seul appel** : `inline f(x)` (ou `inline call f`) recopie cet appel-là, d'une
   fonction quelconque ; `noinline f(x)` garde cet appel d'une fonction `@inline`. Une
   fonction récursive recopiée par `inline f(x)` l'est sur un niveau : son propre appel reste.

@@ -414,3 +414,105 @@ def test_a_tail_call_copied_is_a_call(tmp_path: Path, target: list[str]) -> None
     assert res.exit_code == 0, res.output
     assert "2/2" in res.output
     assert "sub rsp, " in _function(_asm(COPIED_TAIL), "push")
+
+
+LAST_ACT = """
+fn slow(x: u64, y: u64) -> (u64, u64) {
+    return (x * 3, y)
+}
+fn quick(x: u64, y: u64) -> (u64, u64) {
+    return (x + y, y)
+}
+@inline
+fn finish(x: u64, y: u64) -> (u64, u64) {
+    if (x == 7) {
+        return tail slow(x, y)
+    }
+    return tail quick(x, y)
+}
+@inline
+fn twice(x: u64, y: u64) -> (u64, u64) {
+    var z: u64 = x + 1
+    return tail finish(z, y)
+}
+fn last(x: u64, y: u64) -> (u64, u64) {
+    if (y == 0) {
+        return (0, 1)
+    }
+    return tail finish(x, y * 2)
+}
+fn chain(x: u64, y: u64) -> (u64, u64) {
+    return tail twice(x, y)
+}
+fn peek(p: ptr<u64>) -> u64 {
+    return p[0] + 1
+}
+@inline
+fn looked(p: ptr<u64>) -> u64 {
+    return tail peek(p)
+}
+fn local(x: u64) -> u64 {
+    var a: [u64; 2]
+    a[0] = x
+    return looked(&a[0])
+}
+fn seven(a: u64, b: u64, c: u64, d: u64, e: u64, f: u64, g: u64) -> u64 {
+    return a + g
+}
+@inline
+fn swapped(a: u64, b: u64, c: u64, d: u64, e: u64, f: u64, g: u64) -> u64 {
+    return tail seven(g, b, c, d, e, f, a)
+}
+fn fewer(x: u64) -> u64 {
+    return tail swapped(x, 2, 3, 4, 5, 6, 7)
+}
+fn down(n: u64, acc: u64) -> u64 {
+    if (n == 0) {
+        return acc
+    }
+    return tail step(n, acc)
+}
+@inline
+fn step(n: u64, acc: u64) -> u64 {
+    return tail down(n - 1, acc + n)
+}
+test "a" {
+    var (a: u64, b: u64) = last(7, 5)
+    assert(a == 21)
+    assert(b == 10)
+    a, b = last(1, 5)
+    assert(a == 11)
+    a, b = last(1, 0)
+    assert(b == 1)
+    a, b = chain(6, 5)
+    assert(a == 21)
+    var x: u64 = local(8)
+    assert(x == 9)
+    x = down(1000000, 0)
+    assert(x == 500000500000)
+    x = fewer(5)
+    assert(x == 12)
+}
+"""
+
+
+@pytest.mark.parametrize("target", [[], ["--target", "aarch64"]])
+def test_a_copy_that_ends_its_caller_keeps_the_jump(tmp_path: Path, target: list[str]) -> None:
+    """`return tail f(x)`, f @inline ending in `return tail g(y)`: jmp g, the caller stays a leaf (#416)."""
+    path = tmp_path / "last_act.cl"
+    path.write_text(LAST_ACT)
+    res = runner.invoke(app, ["test", str(path), *target])
+    assert res.exit_code == 0, res.output
+    res = runner.invoke(app, ["asm", str(path), *target])
+    assert res.exit_code == 0, res.output
+    call, jump = ("bl ", "b ") if target else ("call ", "jmp ")
+    saved = "stp " if target else "push "
+    for name in ("last", "chain"):
+        body = _function(res.output, name)
+        assert f"    {jump}slow" in body, body
+        assert f"    {jump}quick" in body, body
+        assert f"    {call}" not in body, body
+        assert f"    {saved}" not in body, body
+    # without `tail`, an address of the frame may be an argument; a 7th argument has no place: still calls
+    assert f"    {call}peek" in _function(res.output, "local")
+    assert f"    {call}seven" in _function(res.output, "fewer")
