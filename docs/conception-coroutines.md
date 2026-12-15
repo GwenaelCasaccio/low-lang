@@ -6,7 +6,8 @@ Le ticket demande la conception avant le code. Voici ce qui est décidé (2026-1
 - une frame **chez l'appelant**, de taille connue à la compilation, jamais sur le tas ;
 - deux façons de consommer un générateur : **`for (x in g)`, fusionné** sans frame, et
   **`next(&g)`**, qui rend un `Option<T>` et passe par une machine à états ;
-- la frame ne range que les **variables vivantes à travers un `yield`**.
+- la frame ne range que les **variables vivantes à travers un `yield`** (et les paramètres
+  que le début du corps lit).
 
 Le piège nommé par le ticket est un `async` avec un runtime caché. Ici, aucun code ne tourne
 sans être écrit à l'endroit où il tourne. Une coroutine reprend seulement quand son appelant
@@ -54,11 +55,19 @@ devient `x = e`, suivi du corps de la boucle :
 
 Il n'y a ni frame, ni état, ni appel : l'assembleur est celui d'une boucle `while` écrite à la
 main, et le simulateur, `advise` et `report` le voient comme tel. L'assembleur le dit
-(`# for x in range(0, n) : fusionné, aucune frame`).
+(`# for (x in range(0, n)) : fusionné, aucune frame`).
+
+Deux règles rendent la copie identique au code écrit à la main, instruction pour instruction
+(testé) :
+
+- quand `yield` rend une variable du générateur et que la boucle ne modifie pas `x`, `x` est
+  cette variable, sans copie ;
+- un paramètre jamais modifié, appelé avec une constante (`above(a, n, 500)`), devient cette
+  constante (`cmp v, 500`, pas un registre).
 
 **Coût visible.** Le corps de la boucle est copié une fois par `yield` du générateur. Un
 générateur à trois `yield` triple le corps. L'assembleur le dit (`corps copié 3 fois`), et
-au-delà d'une limite c'est un avertissement qui propose `next`.
+au-delà de quatre copies il rappelle que `next(&g)` garde un seul corps.
 
 ## Consommer un générateur, seconde façon : `next`, avec une frame
 
@@ -66,103 +75,116 @@ Quand on reprend un générateur plus tard (deux générateurs entrelacés, un g
 dans une struct ou rangé dans une globale), on garde sa frame :
 
 ```
-var g: range.frame = range(0, n)  // ne lance rien : range les paramètres utiles, état 0
+import std.option
+
+var g: range.frame = range(0, n)  // ne lance rien : range les paramètres lus au début, état 0
 var h: range.frame = range(5, m)
-while (true) {
-    var x: Option<u64> = next(&g)
-    match (x) { ... }
+var x: Option<u64> = next(&g)
+while (x.tag == Option.Some) {
+    ... x.Some ...
+    x = next(&g)
 }
 ```
 
-- **Créer** une frame, `range(0, n)`, n'exécute pas le corps : l'appel range les paramètres
-  et met l'état à 0. C'est une struct, et elle se pose où une struct se pose : la pile, une
-  globale, un champ.
+- **Créer** une frame, `range(0, n)`, n'exécute pas le corps : `g.state = 0`, puis un
+  rangement par paramètre que le début du corps lit. C'est une struct, posée dans la pile de
+  l'appelant. `g = range(0, m)` la recrée : le générateur repart du début.
 - **`next(&g)`** reprend le générateur. Il rend `Option.Some(v)` au prochain `yield`, et
   `Option.None` à la fin, puis à chaque appel suivant. Le résultat revient en deux registres,
-  comme tout `Option` (#62), et se lit avec `?` ou `match`.
+  comme tout `Option` (#62), et se lit avec `?`, `match (x.tag)` ou `x.tag == Option.Some`.
+  Le programme importe `std.option` et écrit `Option<u64>` quelque part : sans cela, l'erreur
+  le dit.
 - `next` emprunte la frame avec `mut` (#63) : `&g` doit être un emprunt exclusif prouvé.
+  Une fonction qui reçoit une frame la déclare `g: mut ptr<range.frame>` et appelle `next(g)`.
   Une frame suspendue ne se copie pas : la copier dupliquerait le générateur en silence.
   Écrire `var h: range.frame = g` est une erreur.
 
 ### La machine à états
 
-`next(&g)` appelle une fonction émise, `range__next(f: mut ptr<range.frame>) -> Option<u64>`.
+`next(&g)` appelle une fonction émise, `range__next(gen.frame: mut ptr<range.frame>) ->
+Option<u64>`, construite comme du source et compilée comme toute fonction :
 
-1. Elle commence par aiguiller sur `f[0].state` : 0 pour le début, k pour la reprise après le
-   k-ième `yield`, et une valeur finale pour un générateur fini. L'aiguillage est une suite de
-   comparaisons, ou une table de sauts au-delà de quatre états (`JumpTable`, déjà là pour
-   `match`). Son profil de branchement par défaut favorise l'état le plus fréquent, la reprise
-   dans la boucle ; `@branch` le change.
-2. Pour chaque `yield e`, elle range les variables vivantes dans la frame, écrit l'état k, et
-   rend `Some(e)`.
-3. Pour chaque reprise k, elle recharge ces variables et saute juste après le `yield`, même au
-   milieu d'une boucle.
+1. Elle commence par `goto (gen.frame[0].state) [range.debut, range.reprise1, ...]` : la table
+   de sauts du `goto` qui existe déjà (un saut indirect). Un état au-delà de la table, celui
+   d'un générateur fini, tombe sur `return Option.None`.
+2. Au début, elle recharge les paramètres que le corps lit. Pour chaque `yield e`, elle range
+   dans la frame les variables vivantes après lui (sauf un paramètre que le corps ne modifie
+   jamais : il est déjà dans la frame), écrit l'état k, et rend `Option.Some(e)`.
+3. Juste après, l'étiquette `range.repriseK` recharge ces variables. Le `goto` y saute, même
+   au milieu d'une boucle : l'IR n'a que des étiquettes et des sauts, une boucle y est un saut
+   en arrière comme un autre.
+4. Un `return`, ou la fin du corps, écrit l'état « fini » et rend `Option.None`.
 
-L'assembleur nomme chaque point de reprise :
+L'assembleur l'annonce et nomme chaque point de reprise :
 
 ```
 range__next:
-    # générateur range : 2 états de reprise, frame de 24 o (layout range.frame)
+    # générateur range : machine à états, 1 point(s) de reprise ; range.frame.state : 0 début · 1 après le yield l.6 · 2 fini
+    # gen.frame : noalias, déduit de mut (emprunt exclusif, vérifié à chaque appel)
     ...
-.Lrange_resume1:   # reprise 1 : après le yield de la ligne 4 ; recharge i, b
+.Lrange__next_range.reprise1:
+    mov rcx, [rdi + 8]       # b
+    mov rdx, [rdi + 16]      # i
 ```
 
-**Où se fait la traduction.** Le saut au milieu d'une boucle ne s'écrit pas en source :
-le langage n'a pas de `goto`. La machine à états se construit donc au niveau de l'IR (sema),
-avec les étiquettes (`IrLabel`) et les sauts qui existent déjà. Ensuite, x86-64, aarch64, le
-simulateur et `advise` ne voient qu'une fonction ordinaire. C'est la partie la plus risquée
-de l'implémentation.
+Il n'a pas fallu construire la machine à états dans l'IR, comme prévu au départ : le langage a
+déjà des étiquettes, `jmp` et `goto (e) [...]`. x86-64, aarch64, le simulateur et `advise`
+voient une fonction ordinaire.
 
 ## La frame : seulement ce qui traverse un `yield`
 
-Une variable est rangée dans la frame si elle est vivante juste après au moins un `yield`.
-Le calcul est une analyse de vivacité sur le corps du générateur, et un paramètre est une
-variable comme une autre. Les autres variables restent en registres et ne coûtent rien.
-`layout` montre la frame comme une struct :
+Une variable est rangée dans la frame si elle est vivante juste après au moins un `yield`, ou
+si le début du corps la lit. Le corps ne commence qu'au premier `next` : les paramètres qu'il
+lit attendent donc dans la frame. Le calcul est une analyse de vivacité sur le corps du
+générateur, instruction par instruction, à travers les boucles, `break`, `continue` et les
+sauts d'une fusion intérieure. Les autres variables restent en registres et ne coûtent rien.
+`layout` montre la frame comme une struct, avec la raison de chaque champ :
 
 ```
-range.frame : 24 o, alignée sur 8 (générateur range, ligne 1)
-   0  state  u8    0 début · 1 après le yield l.4 · 2 fini
-      (7 o de bourrage)
-   8  i      u64   vivante au yield l.4
-  16  b      u64   paramètre, vivant au yield l.4
-  a : paramètre, mort avant le premier yield, pas dans la frame
+struct range.frame · 32 o · alignement 8 · frame du générateur range (ligne 3) · bourrage 7 o
+   décalage   champ   type   octets   pourquoi dans la frame
+          0   a       u64         8   paramètre, lu au début
+          8   b       u64         8   paramètre, lu au début ; vivante au yield l.6
+         16   i       u64         8   vivante au yield l.6
+         24   state   u8          1   0 début · 1 après le yield l.6 · 2 fini
 ```
 
-Les champs sont ordonnés pour limiter le bourrage, comme dans une struct. `@expect(size <= 16)`
-s'écrit au-dessus du `gen fn` et se vérifie sur la frame, comme sur une struct. Une variable
-dont on prend l'adresse (`&x`) et qui traverse un `yield` est refusée : son adresse pointerait
-dans une frame qui peut être ailleurs à la reprise suivante.
+Une variable morte à chaque `yield` n'y est pas, et le titre le dit (`hors de la frame : t`).
+Les champs sont rangés du plus grand au plus petit, les paramètres d'abord, l'état à la fin.
+`a` et `i` ne vivent jamais en même temps et pourraient partager une place : ce n'est pas
+fait. Une variable dont on prend l'adresse (`&x`) et qui traverse un `yield` est refusée : son
+adresse ne survivrait pas à la reprise. Un tableau qui traverse un `yield` aussi : la frame ne
+garde que des scalaires.
 
 ## Ce qui est refusé
 
 | cas | message |
 |---|---|
-| `yield` hors d'un `gen fn`, dans une closure ou dans une fonction appelée | `yield : seulement dans le corps d'un gen fn (sans pile)` |
+| `yield` hors d'un `gen fn` | `yield 1 : seulement dans le corps d'un gen fn (sans pile), pas dans f` |
+| `gen fn` sans type rendu | `écris le type de ce que rend yield, -> u64` |
 | `return v` dans un générateur | `un générateur rend ses valeurs par yield ; return seul le termine` |
-| type rendu qui ne tient pas en registre | même message que `Option<T>` (#62) |
-| générateur récursif | `range s'appelle : un générateur sans pile n'a qu'une frame` |
-| copier une frame suspendue | `g est une frame de générateur : elle ne se copie pas ; passe &g` |
-| `&x` sur une variable vivante à travers un `yield` | `x traverse le yield l.4 : son adresse ne survit pas à la reprise` |
-| `for (x in g)` sur une frame déjà créée | `for fusionne un appel de générateur ; pour une frame, appelle next(&g)` |
+| type rendu qui ne tient pas en registre | `yield rend une valeur en registre ; rends un pointeur` |
+| générateur qui se parcourt lui-même | `g se fusionne dans lui-même ; un générateur n'est pas récursif` |
+| générateur appelé comme une fonction | `range est un générateur ; il se parcourt, for (x in range(0, n))` |
+| `for (x in f(...))`, `f` pas un générateur | `f n'est pas un générateur (gen fn)` |
+| copier une frame | `une frame de générateur ne se copie pas` |
+| `next(n)` sur autre chose qu'une frame | `next prend l'adresse d'une frame de générateur, next(&g)` |
+| `next` sans `std.option` | `next(&g) rend un Option<u64> ; import std.option` |
+| `&x` sur une variable qui traverse un `yield` | `&x, mais x traverse un yield : son adresse ne survit pas à la reprise` |
+| une variable nommée `state` dans un générateur repris par `next` | `'state' nomme le champ d'état de la frame` |
 
 ## Étapes de l'implémentation
 
-Une étape par commit, et l'assembleur des exemples reste inchangé à chaque étape.
+Les cinq étapes sont faites, et l'assembleur des exemples existants est resté inchangé à
+chacune :
 
-1. **Syntaxe.** `gen fn`, `yield e`, `for (x in g(...))`, `T.frame` et `next(&g)`, avec les
-   erreurs du tableau ci-dessus qui ne dépendent pas de la vivacité.
-2. **Fusion.** `for (x in range(...))` copie le corps, un passage de source à source comme
-   `inline` ; il gère `break`, `continue`, `return` et l'annonce dans l'assembleur. C'est le cas
-   le plus courant, et il suffit seul pour un premier exemple.
-3. **Frame.** La vivacité aux `yield` et la struct `range.frame` montrée par `layout`, avec
-   `@expect`. La création `range(0, n)` remplit la frame.
-4. **Machine à états.** `range__next` construite dans l'IR : aiguillage, rangements,
-   recharges et sauts de reprise, avec les commentaires dans l'assembleur. Puis `next(&g)` en
-   appel ordinaire, avec l'emprunt `mut` de #63.
-5. **Exemple et documentation.** `examples/generators.cl` montre une fusion et deux
-   générateurs entrelacés par `next`, mesurés par `report` et `bench`. Le README reçoit sa
-   section et sa ligne de liste.
+1. **Syntaxe.** `gen fn`, `yield e`, `for (x in g(...))`, `T.frame` et `next(&g)`.
+2. **Fusion.** `for (x in range(...))` copie le corps, de source à source (generators.py).
+3. **Frame.** La vivacité aux `yield`, et la struct `range.frame` montrée par `layout`.
+4. **Machine à états.** `range__next`, et `next(&g)` en appel ordinaire avec l'emprunt `mut`.
+5. **Exemple.** `examples/generators.cl` : `total` fusionné coûte ce que coûte
+   `total_by_hand` sur Golden Cove et Gracemont (`@same_as`, écart 0) ; `merge` entrelace deux
+   générateurs par `next`.
 
 ## Laissé de côté
 
@@ -171,6 +193,9 @@ Une étape par commit, et l'assembleur des exemples reste inchangé à chaque é
 - Une frame sur le tas, ou passée comme tampon brut : écartée, choix 2.
 - Un `yield` de struct par valeur. Il attendra que `Option<T>` accepte autre chose qu'un
   scalaire (#62).
-- La fusion d'un générateur dans un autre (`for (x in g)` dans un `gen fn`) : à l'étape 2,
-  elle marche si le générateur intérieur est fusionné ; le cas d'une frame dans une frame
-  attend un besoin réel.
+- Une frame dans une frame : un générateur repris par `next` qui en reprend un autre par
+  `next`. La fusion d'un générateur dans un autre marche, y compris dans un générateur repris
+  par `next`.
+- `@expect(size <= 16)` sur la frame : la frame se voit dans `layout`, mais aucun contrat ne
+  s'y écrit encore.
+- Une frame en globale ou dans un champ de struct : la création ne vise qu'une variable locale.

@@ -2097,8 +2097,8 @@ def generate(
         out += ["", f"    .globl {f.name}", f"    .type {f.name}, %function", "    .p2align 6", f"{f.name}:"]
         if f.instance is not None:
             out.append(f"    // instance de {f.instance}")
-        out += [f"    // {b} : noalias, déduit de mut (emprunt exclusif, vérifié à chaque appel)" for b in f.borrows]
         out += [f"    // {note}" for note in f.fused]
+        out += [f"    // {b} : noalias, déduit de mut (emprunt exclusif, vérifié à chaque appel)" for b in f.borrows]
         number = files.get(os.path.realpath(f.source) if f.source else debug or "")
         stubs: list[str] = []
         for k, (name, (where, align, line)) in enumerate(f.aligns.items() if check_align else []):

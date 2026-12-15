@@ -8,9 +8,10 @@ from pathlib import Path
 
 import pytest
 
-from cpu_lang import codegen, parser, sema, testing
-from cpu_lang.ir import IrInstr, Level
+from cpu_lang import codegen, equivalence, parser, sema, testing
+from cpu_lang.ir import Level
 from cpu_lang.target import AARCH64
+from cpu_lang.uarch import GOLDEN_COVE, GRACEMONT, Uarch
 
 from .conftest import compile_ok
 
@@ -46,9 +47,12 @@ def _total(gen: str, loop: str, body: str = "        s += x\n") -> str:
 
 
 def _texts(source: str, name: str = "total") -> list[str]:
-    program = compile_ok(source)
-    f = next(f for f in program.functions if f.name == name)
-    return [codegen.instr_text(i) for i in f.body if isinstance(i, IrInstr)]
+    """The function's assembly, comments and its own name taken out: what the CPU runs."""
+    asm = codegen.generate(compile_ok(source))
+    start = asm.index(f"\n{name}:\n")
+    end = asm.index(f".size {name}, .-{name}", start)
+    lines = [re.sub(r"\s*#.*$", "", line).rstrip() for line in asm[start:end].splitlines()[2:]]
+    return [line for line in lines if line and not line.lstrip().startswith(".loc")]
 
 
 def test_a_fused_loop_is_the_loop_written_by_hand() -> None:
@@ -225,3 +229,199 @@ def test_without_generators_nothing_changes() -> None:
     assert _texts(BY_HAND) == _texts(BY_HAND)
     asm = codegen.generate(compile_ok(BY_HAND))
     assert "fusionné" not in asm
+
+
+# --- frames and next(&g) (steps 3 and 4) ---------------------------------------------------------
+
+NEXT = (
+    "import std.option\n\n"
+    + RANGE
+    + """
+fn interleave(n: u64) -> u64 {
+    var g: range.frame = range(0, n)
+    var h: range.frame = range(100, 100 + n)
+    var s: u64 = 0
+    var x: Option<u64> = next(&g)
+    var y: Option<u64> = next(&h)
+    while (x.tag == Option.Some) {
+        s += x.Some * y.Some
+        x = next(&g)
+        y = next(&h)
+    }
+    return s
+}
+"""
+)
+
+
+def test_the_frame_keeps_what_crosses_a_yield() -> None:
+    module = parser.parse(NEXT)
+    frame = next(st for st in module.structs if st.name == "range.frame")
+    assert frame.fields == (("a", "u64"), ("b", "u64"), ("i", "u64"), ("state", "u8"))
+    assert frame.frame is not None
+    why = dict(frame.frame[1])
+    assert why["i"] == "vivante au yield l.6"
+    assert why["state"] == "0 début · 1 après le yield l.6 · 2 fini"
+    assert [f.name for f in module.functions] == ["interleave", "range__next"]
+
+
+def test_a_variable_dead_at_every_yield_stays_out_of_the_frame() -> None:
+    source = "import std.option\n\n" + SQUARES + "fn f() -> u64 {\n    var g: squares.frame = squares(4)\n" \
+        "    var x: Option<u64> = next(&g)\n    return x.Some\n}\n"  # fmt: skip
+    frame = next(st for st in parser.parse(source).structs if st.name == "squares.frame")
+    assert [name for name, _ in frame.fields] == ["n", "i", "state"]
+    assert frame.frame is not None and "hors de la frame : t" in frame.frame[0]
+
+
+SQUARES = """\
+gen fn squares(n: u64) -> u64 {
+    var i: u64 = 0
+    while (i < n) {
+        var t: u64 = i * i
+        yield t
+        i += 1
+    }
+}
+"""
+
+
+def test_next_is_a_state_machine_and_says_so() -> None:
+    asm = codegen.generate(compile_ok(NEXT))
+    note = "# générateur range : machine à états, 1 point(s) de reprise ; range.frame.state : 0 début · 1 après"
+    assert f"range__next:\n    {note} le yield l.6 · 2 fini\n    # gen.frame : noalias, déduit de mut" in asm
+    body = asm[asm.index("range__next:") :]
+    assert body.count("ret") >= 3  # the end, each yield, done
+    assert "interleave:\n" in asm and "call range__next" in asm
+    program, diags = sema.analyze(parser.parse(NEXT), target=AARCH64)
+    assert not [d for d in diags if d.level is Level.ERROR], diags
+    assert "bl range__next" in codegen.generate(program)
+
+
+@needs_cc
+def test_next_at_run_time(tmp_path: Path) -> None:
+    path = tmp_path / "next.cl"
+    path.write_text(
+        NEXT
+        + PAIRS
+        + EVENS
+        + UNTIL
+        + """
+fn drain_pairs(n: u64) -> u64 {
+    var g: pairs.frame = pairs(n)
+    var s: u64 = 0
+    var k: u64 = 1
+    var x: Option<u64> = next(&g)
+    while (x.tag == Option.Some) {
+        s += x.Some * k
+        k += 1
+        x = next(&g)
+    }
+    x = next(&g)
+    if (x.tag == Option.Some) {
+        s += 1000
+    }
+    return s
+}
+
+fn drain_evens(n: u64) -> u64 {
+    var g: evens.frame = evens(n)
+    var s: u64 = 0
+    var x: Option<u64> = next(&g)
+    while (x.tag == Option.Some) {
+        s += x.Some
+        x = next(&g)
+    }
+    return s
+}
+
+fn drain_until(a: ptr<u64>) -> u64 {
+    var g: until.frame = until(a, 0)
+    var s: u64 = 0
+    var x: Option<u64> = next(&g)
+    while (x.tag == Option.Some) {
+        s += x.Some
+        x = next(&g)
+    }
+    g = until(a, 9)
+    x = next(&g)
+    s += x.Some * 100
+    return s
+}
+
+fn first(g: mut ptr<range.frame>) -> u64 {
+    var x: Option<u64> = next(g)
+    return x.Some
+}
+
+fn by_pointer(n: u64) -> u64 {
+    var g: range.frame = range(5, n)
+    var a: u64 = first(&g)
+    var b: u64 = first(&g)
+    return a * 10 + b
+}
+
+test "next" {
+    assert(interleave(3) == 305)
+    assert(interleave(0) == 0)
+    assert(drain_pairs(2) == 20)
+    assert(drain_evens(7) == 12)
+    var a: [u64; 4]
+    a[0] = 3
+    a[1] = 4
+    a[2] = 0
+    a[3] = 9
+    assert(drain_until(a) == 307)
+    assert(by_pointer(9) == 56)
+}
+"""
+    )
+    outcomes, diags, _ = testing.run(path)
+    assert not [d for d in diags if d.level is Level.ERROR], diags
+    assert all(o.ok for o in outcomes), outcomes
+
+
+OPT = "    var r: Option<u64> = next(&g)\n"
+FRAME_USE = "fn f(n: u64) -> u64 {\n    var g: range.frame = range(0, n)\nBODY    return 0\n}\n"
+
+
+@pytest.mark.parametrize(
+    ("source", "message"),
+    [
+        ("import std.option\n" + RANGE + FRAME_USE.replace("BODY", "    next(&g)\n"),
+         "next(&g) rend un Option<u64> ; import std.option"),
+        ("import std.option\n" + RANGE + FRAME_USE.replace("BODY", OPT + "    var h: range.frame = g\n"),
+         "une frame de générateur ne se copie pas"),
+        ("import std.option\n" + RANGE + FRAME_USE.replace("BODY", OPT + "    var h: range.frame\n    h = g\n"),
+         "h est une frame de générateur, elle ne se copie pas"),
+        ("import std.option\n" + RANGE + FRAME_USE.replace("BODY", "    var x: Option<u64> = next(n)\n"),
+         "next prend l'adresse d'une frame de générateur, next(&g)"),
+        ("import std.option\n" + RANGE + FRAME_USE.replace("BODY", "    var x: Option<u64> = range(0, n)\n"),
+         "range est un générateur"),
+        ("import std.option\nfn f(p: ptr<total.frame>) {\n    return\n}\n", "total n'est pas un générateur"),
+        ("import std.option\ngen fn g(n: u64) -> u64 {\n    var i: u64 = n\n    var p: ptr<u64> = &i\n"
+         "    yield p[0]\n    yield i\n}\nfn f() {\n    var h: g.frame = g(1)\n    var x: Option<u64> = next(&h)\n}\n",
+         "&i, mais i traverse un yield"),
+        ("import std.option\ngen fn g(n: u64) -> u64 {\n    var state: u64 = n\n    yield state\n}\n"
+         "fn f() {\n    var h: g.frame = g(1)\n    var x: Option<u64> = next(&h)\n}\n",
+         "'state' nomme le champ d'état de la frame"),
+    ],
+)  # fmt: skip
+def test_what_next_refuses(source: str, message: str) -> None:
+    with pytest.raises(parser.ParseError, match=re.escape(message)):
+        parser.parse(source)
+
+
+@pytest.mark.parametrize("core", [GOLDEN_COVE, GRACEMONT], ids=lambda u: u.key)
+def test_the_example_fuses_at_the_cost_of_the_hand_written_loop(examples: Path, core: Uarch) -> None:
+    program = compile_ok((examples / "generators.cl").read_text())
+    ((fn, ref),) = equivalence.pairs(program)
+    assert (fn.name, ref.name) == ("total", "total_by_hand")
+    (row,) = equivalence.simulated(program, fn, ref, core)
+    assert row.ok and row.gap == 0, row
+
+
+@needs_cc
+def test_the_example_runs(examples: Path) -> None:
+    outcomes, diags, _ = testing.run(examples / "generators.cl")
+    assert not [d for d in diags if d.level is Level.ERROR], diags
+    assert [o.ok for o in outcomes] == [True], outcomes
