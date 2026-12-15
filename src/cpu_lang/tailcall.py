@@ -63,12 +63,15 @@ def _is_tail(r: s.Return, name: str) -> bool:
     return isinstance(r.value, s.FnCall) and r.value.mode == "tail" and r.value.fn == name and r.value.via is None
 
 
+FN_METRICS = ("in_register", "vs_c")  # contracts of the function, not of a loop
+
+
 def tail_calls(module: s.Module) -> tuple[s.Module, list[Diagnostic]]:
     diags: list[Diagnostic] = []
     functions: list[s.Function] = []
     for f in module.functions:
         if f.extern or not _outer(f):  # none, or only in loops: each a jmp to f (exprs, aarch64)
-            if not f.extern and (e := next((e for e in f.expects if e.metric != "in_register"), None)):
+            if not f.extern and (e := next((e for e in f.expects if e.metric not in FN_METRICS), None)):
                 why = "la fonction ne devient pas une boucle (aucun return tail vers elle-même hors des boucles)"
                 diags.append(Diagnostic(Level.ERROR, e.line, f"@expect({e}) avant fn : {why}", file=f.source))
             functions.append(f)
@@ -119,8 +122,8 @@ def _looped(f: s.Function) -> s.Function:
         body = body[:-1]  # the last act: the back-edge follows
     elif f.ret is None:
         body = (*body, s.Return(None, f.line))  # falling off the end leaves the function, not the loop
-    loop_expects = tuple(e for e in f.expects if e.metric != "in_register")  # @expect before fn: the loop's
-    kept = tuple(e for e in f.expects if e.metric == "in_register")
+    loop_expects = tuple(e for e in f.expects if e.metric not in FN_METRICS)  # @expect before fn: the loop's
+    kept = tuple(e for e in f.expects if e.metric in FN_METRICS)
     return dataclasses.replace(f, body=(s.Loop(body, s.ALWAYS, loop_expects, f.line),), expects=kept)
 
 

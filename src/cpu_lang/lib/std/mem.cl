@@ -80,6 +80,7 @@ fn alloc_f64(n: u64) -> ptr<f64> {
 }
 
 @data(n = 4096)
+@expect(vs_c <= 1.25)
 fn copy_u8(dst: ptr<u8>, src: ptr<u8>, n: u64) for x86_64 {
     comptime U = 2
     var d: ptr<f32> = ptr<f32>(dst)
@@ -96,6 +97,7 @@ fn copy_u8(dst: ptr<u8>, src: ptr<u8>, n: u64) for x86_64 {
 }
 
 @data(n = 4096)
+@expect(vs_c <= 1.25)
 fn copy_u8(dst: ptr<u8>, src: ptr<u8>, n: u64) for aarch64 {
     var i: u64 = 0
     while (i + 32 <= n) {

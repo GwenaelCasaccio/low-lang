@@ -652,6 +652,36 @@ Gracemont. La différence est réelle et se répète d'une mesure à l'autre. Le
 réutilise un seul registre `x` et alterne chargement et FMA ; la version à la main fait ses
 quatre chargements d'abord. Le simulateur ne voit pas d'écart sur Gracemont.
 
+### La std contre C : `bench --against` et `@expect(vs_c <= r)`
+
+Chaque module de la std peut avoir son équivalent C à côté de lui : `lib/std/ref/reduce.c`
+pour `reduce.cl`, une fonction C de même nom et de même signature par fonction (une tranche
+`slice<u8>` y est deux paramètres, adresse et longueur). `cpu-lang bench reduce.cl --against`
+mesure les deux par le même harnais, sur les mêmes `@data`, sur le même CPU, tour à tour, et
+garde le meilleur de 3 de chaque côté (#274) :
+
+```
+$ cpu-lang bench src/cpu_lang/lib/std/reduce.cl --against -d n=65536 --uarch all
+  fonction   cœur          cpu-lang    C -O2   C -O3 -ffast-math   rapport   contrat
+  sum_f32    Golden Cove      9 334  130 334              23 063      0.40   vs_c <= 0.75 ✔
+```
+
+Deux C, parce qu'ils ne disent pas la même chose. `gcc -O2 -march=native` est ce qu'un
+programmeur C obtient sans rien demander : gcc n'y a pas le droit de réordonner une somme de
+flottants ni un max (un NaN changerait le résultat), et reste scalaire. `gcc -O3 -ffast-math`
+lui en donne le droit, comme cpu-lang l'écrit dans son source (plusieurs accumulateurs). Le
+rapport est contre **le meilleur des deux**, la comparaison la plus dure.
+
+- `@expect(vs_c <= 1.05)` avant `fn`, ou `@expect(gracemont: vs_c <= 0.9)`, borne ce rapport :
+  `bench --against` sort avec le code 1 s'il est dépassé. Un rapport passe mieux d'une machine à
+  l'autre qu'un nombre de cycles : la CI native (Neoverse N2) le vérifie. Les seuils de la std
+  gardent une marge : d'une passe à l'autre, un même rapport bouge
+  souvent de 10 à 25 % sur Golden Cove, et `sum_f32` y a donné 0,40 comme 0,59.
+- `--markdown docs/std-contre-c.md` écrit le tableau du module, section par section (un module
+  sur un cœur) ; `mise run std-contre-c` régénère le tout : [docs/std-contre-c.md](docs/std-contre-c.md).
+- `-d n=65536` change les `@data` pour la mesure seulement : un appel sur 4096 éléments dure
+  moins de 2000 ticks, trop peu pour le TSC.
+
 ### Le dépliage, couche par couche : `cpu-lang expand`
 
 `cpu-lang expand fichier.cl -f f` montre ce que devient une fonction, d'une couche à la
@@ -5291,6 +5321,7 @@ src/cpu_lang/
 - [x] Liaison sans libc automatique quand aucun `extern fn` (`_start` ajouté en cpu-lang), `examples/cat.cl` (#272)
 - [x] `std.alloc` : allocateur sur `mmap`, tas explicite plafonné, `alloc` → `Option`, `dealloc` avec la taille (#273)
 - [x] `std.arena`, `std.pool` génériques sur le tas de `std.alloc`, l'échec rendu ; `std.str` suit (#273)
+- [x] La std contre C : `bench --against` (gcc -O2 et -O3 -ffast-math), contrat `@expect(vs_c <= r)`, `docs/std-contre-c.md` (#274)
 - [x] Contrat du chemin rapide de `std.alloc` sur les trois cœurs, banc contre glibc et jemalloc (`examples/alloc_vs_malloc.c`) (#273)
 - [x] Indices calculés (`a[idx[i]]`, `d[v[0].len]`) et appels rangés dans un champ ou un élément :
   d'abord dans leur variable, montrée par l'assembleur

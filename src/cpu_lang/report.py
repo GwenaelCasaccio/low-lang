@@ -18,6 +18,7 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from cpu_lang.advise import Advice
+    from cpu_lang.against import Against
     from cpu_lang.calibrate import Estimate
     from cpu_lang.equivalence import Compared
     from cpu_lang.explore import Point
@@ -701,6 +702,28 @@ def print_same_as(console: Console, rows: list[Compared]) -> None:
             f"{r.ref_cycles:.2f}" if r.ref_cycles is not None else "absente",
             f"{gap:+.1%}" if gap is not None else "",
             Text("✔", style="green") if r.ok else Text(f"✘ ({unit}, tolérance {r.tolerance:.0%})", style="bold red"),
+        )
+    console.print(t)
+
+
+def print_against(console: Console, rows: list[Against]) -> None:
+    """bench --against: each whole call beside its C reference, and its vs_c contracts."""
+    if not rows:
+        return
+    t = Table(box=box.SIMPLE_HEAD, padding=(0, 1), title="contre C : cycles par appel", title_style="bold")
+    for col, just in [("fonction", "left"), ("cœur", "left"), ("cpu-lang", "right"), ("C -O2", "right"),
+                      ("C -O3 -ffast-math", "right"), ("rapport", "right"), ("contrat", "left")]:  # fmt: skip
+        t.add_column(col, justify=just)  # type: ignore[arg-type]
+    for r in rows:
+        marks = [Text(f"vs_c {e.op} {e.value:g} ", style="green" if r.holds(e) else "bold red") for e in r.contracts]
+        t.add_row(
+            Text(r.function, style="bold"),
+            r.core,
+            f"{r.cycles:,.0f}",
+            f"{r.c_cycles:,.0f}",
+            f"{r.fast_cycles:,.0f}",
+            Text(f"{r.ratio:.2f}", style="green" if r.ratio <= 1 else ""),
+            Text.assemble(*marks, ("✔" if r.ok else "✘", "green" if r.ok else "bold red")) if marks else "",
         )
     console.print(t)
 

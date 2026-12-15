@@ -1151,6 +1151,8 @@ def _check_expect(fn: _Fn, e: s.Expect, loop: s.Loop) -> None:
         pass  # @branch(mispredict_rate <= 0.02): checked by the parser
     elif e.arg:
         fn.error(e.line, f"@expect({e}): seule carried(x) prend une variable")
+    elif e.metric == "vs_c":
+        fn.error(e.line, f"@expect({e}) : vs_c porte sur l'appel entier, il se place avant fn")
     elif e.metric not in METRICS:
         known = ", ".join(sorted(METRICS | {"bottleneck", "frontend"} | PROPERTIES))
         fn.error(e.line, f"métrique inconnue '{e.metric}' (connues: {known})")
@@ -1780,6 +1782,7 @@ def _x86(module: s.Module, diags: list[Diagnostic], avx512: bool) -> tuple[Progr
         ir = IrFunction(f.name, body, f.line, dict(fn.names), params, dict(f.data), dict(f.contents), allocated)
         ir.loop_align = f.align_loops or 16  # codegen.LOOP_ALIGN_LOG2
         ir.same_as = f.same_as
+        ir.vs_c = tuple(e for e in f.expects if e.metric == "vs_c")
         ir.sites = f.sites
         ir.cold = [
             (b[0].name, b[-1].name) for b in fn.cold_blocks if isinstance(b[0], IrLabel) and isinstance(b[-1], IrLabel)

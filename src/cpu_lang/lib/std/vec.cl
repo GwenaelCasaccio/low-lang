@@ -9,6 +9,7 @@
 // Hypothèse non vérifiée : le tableau écrit ne recouvre pas ceux qui sont lus.
 
 @data(n = 4096)
+@expect(vs_c <= 1.3)
 fn add_f32(a: ptr<f32>, b: ptr<f32>, c: ptr<f32>, n: u64) {
     comptime U = 2
     @expect(golden_cove: cycles_per_element <= 0.105)
@@ -20,6 +21,7 @@ fn add_f32(a: ptr<f32>, b: ptr<f32>, c: ptr<f32>, n: u64) {
 }
 
 @data(n = 4096)
+@expect(vs_c <= 1.3)
 fn mul_f32(a: ptr<f32>, b: ptr<f32>, c: ptr<f32>, n: u64) {
     comptime U = 2
     @expect(golden_cove: cycles_per_element <= 0.105)
@@ -32,6 +34,7 @@ fn mul_f32(a: ptr<f32>, b: ptr<f32>, c: ptr<f32>, n: u64) {
 
 // c[i] += a[i] * b[i] : un vfmadd231ps par vecteur
 @data(n = 4096)
+@expect(vs_c <= 1.3)
 fn fma_f32(a: ptr<f32>, b: ptr<f32>, c: ptr<f32>, n: u64) {
     comptime U = 2
     @expect(golden_cove: cycles_per_element <= 0.125)
@@ -43,6 +46,7 @@ fn fma_f32(a: ptr<f32>, b: ptr<f32>, c: ptr<f32>, n: u64) {
 }
 
 @data(n = 4096)
+@expect(vs_c <= 1.3)
 fn copy_f32(d: ptr<f32>, s: ptr<f32>, n: u64) {
     comptime U = 2
     @expect(golden_cove: cycles_per_element <= 0.0625)
@@ -56,6 +60,7 @@ fn copy_f32(d: ptr<f32>, s: ptr<f32>, n: u64) {
 // 3 tableaux de 4096 f64 = 96 Kio : plus que le L1 (48 Kio), le L2 fixe le rythme : par tour
 // de 8 éléments, 192 o lus du L2 et 64 o de lignes modifiées réécrites, à ~38 o/cycle
 @data(n = 4096)
+@expect(vs_c <= 1.3)
 fn add_f64(a: ptr<f64>, b: ptr<f64>, c: ptr<f64>, n: u64) {
     comptime U = 2
     @expect(golden_cove: cycles_per_element <= 0.875)  // mesuré : 0.98 à 1.0 (bench --method tsc)

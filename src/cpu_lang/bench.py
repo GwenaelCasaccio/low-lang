@@ -9,6 +9,7 @@ instructions that change are those of the loop body.
 
 from __future__ import annotations
 
+import dataclasses
 import functools
 import os
 import shutil
@@ -527,20 +528,48 @@ def _without_main(asm: str) -> str:
     return re.sub(r"(?m)(?<![\w.])main(?=\b(?![.\w]))", "cpulang_program_main", asm)
 
 
+C_FLAGS = {"x86_64": ("-march=native",), "aarch64": ("-mcpu=native",)}  # a C reference (gcc -O2), native
+C_FLAGS_CROSS = {"aarch64": ("-mcpu=neoverse-n2",)}  # ... cross-compiled, run in qemu
+FAST_MATH = ("-O3", "-ffast-math")  # the C reference allowed to reorder, as cpu-lang writes it
+
+
+def _cc(target: str) -> str | None:
+    machine = TARGETS[target]
+    if machine.native:
+        return shutil.which("cc") or shutil.which("gcc") or shutil.which("clang")
+    return shutil.which(machine.compiler)  # another target: cross-compiled, run in its emulator
+
+
+def c_compiler(target: str) -> str:
+    """The C compiler of the references, as it names itself."""
+    cc = _cc(target)
+    if cc is None:
+        return "compilateur C absent"
+    return subprocess.run([cc, "--version"], capture_output=True, text=True, check=False).stdout.split("\n")[0]
+
+
 def build_whole(
-    program: Program, fn: IrFunction, workdir: Path, *, text: str | None = None, flags: tuple[str, ...] = ()
+    program: Program,
+    fn: IrFunction,
+    workdir: Path,
+    *,
+    text: str | None = None,
+    flags: tuple[str, ...] = (),
+    reference: Path | None = None,
+    fast: bool = False,
 ) -> tuple[Path, Path]:
     """The harness around fn. `text`: the program's assembly (profile: with its line table and
-    loop labels), `flags`: for the C compiler (profile: -no-pie, -Wa,-L)."""
+    loop labels), `flags`: for the C compiler (profile: -no-pie, -Wa,-L). `reference`: a C file
+    defining a function of the same name and signature, measured instead (bench --against), on
+    the same arguments and buffers, compiled by gcc -O2 for this machine (`fast`: -O3 -ffast-math)."""
     kinds, values, buffers = _harness_args(fn)
+    if reference is not None and 1 in kinds:
+        raise BenchError(f"{fn.name}: un paramètre pointe sur une globale (@data), la référence C ne l'a pas")
     machine = TARGETS[fn.target]
-    if machine.native:
-        cc = shutil.which("cc") or shutil.which("gcc") or shutil.which("clang")
-    else:
-        cc = shutil.which(machine.compiler)  # another target: cross-compiled, run in its emulator
+    cc = _cc(fn.target)
     if cc is None:
         raise BenchError(f"aucun compilateur C trouvé ({'cc, gcc, clang' if machine.native else machine.compiler})")
-    restore = [0 if g.const else 1 for g in fn.globals.values()]
+    restore = [0 if g.const else 1 for g in fn.globals.values()] if reference is None else []
     harness = (
         files("cpu_lang")
         .joinpath("harness_tsc.c")
@@ -558,13 +587,19 @@ def build_whole(
         .replace("@BUF_STRIDE@", ", ".join(str(fn.data.get(f"{n}.stride", 0)) for n, _, _ in buffers) or "0")
     )
     (workdir / "harness.c").write_text(harness)
-    asm = codegen.generate(program) if text is None else text
-    (workdir / "kernel.s").write_text(_without_main(asm) + _globals_asm(fn))
+    sources = [str(workdir / "harness.c"), str(workdir / "kernel.s")]
+    if reference is None:
+        asm = codegen.generate(program) if text is None else text
+        (workdir / "kernel.s").write_text(_without_main(asm) + _globals_asm(fn))
+    else:  # the C function, and the two symbols the harness calls: no global, an empty call
+        (workdir / "kernel.s").write_text(_globals_asm(dataclasses.replace(fn, globals={})))
+        sources.append(str(reference))
+        flags = (C_FLAGS if machine.native else C_FLAGS_CROSS)[fn.target] + (FAST_MATH if fast else ()) + flags
     data = workdir / "data.bin"
     data.write_bytes(b"".join(b for _, b, _ in buffers))
     exe = workdir / "bench"
     res = subprocess.run(
-        [cc, "-O2", *flags, "-o", str(exe), str(workdir / "harness.c"), str(workdir / "kernel.s")],
+        [cc, "-O2", *flags, "-o", str(exe), *sources],
         capture_output=True,
         text=True,
         check=False,
@@ -675,3 +710,27 @@ def measure_whole(
         tuple(team[1:]),
         counted,
     )
+
+
+def measure_c(
+    program: Program,
+    fn: IrFunction,
+    reference: Path,
+    *,
+    reps: int = 20,
+    trials: int = 10,
+    cpu: int,
+    fast: bool = False,
+) -> float:
+    """Cycles of a whole call of fn's C reference (same name, same signature, in `reference`),
+    with fn's @data, on CPU `cpu`, timed by the same harness as fn (bench --against)."""
+    with tempfile.TemporaryDirectory(prefix="cpu-lang-against-") as tmp:
+        exe, data = build_whole(program, fn, Path(tmp), reference=reference, fast=fast)
+        cmd = [*TARGETS[fn.target].emulator, str(exe), str(data), str(reps), str(trials)]
+        if (taskset := shutil.which("taskset")) is not None:
+            cmd = [taskset, "-c", str(cpu), *cmd]
+        env = {k: v for k, v in os.environ.items() if not k.startswith("CPULANG_PMU")}
+        res = subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=1800, env=env)
+    if res.returncode != 0:
+        raise BenchError(f"{fn.name} en C : exécution échouée ({res.returncode}): {res.stderr.strip()}")
+    return float(res.stdout.split()[0])

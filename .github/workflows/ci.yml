@@ -112,6 +112,18 @@ jobs:
             grep -E "^ +[a-z_]+ +Neoverse|non mesurée" bench.txt
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
+      - name: La std contre C (gcc -O2 et -O3 -ffast-math, natifs), contrats vs_c
+        run: |
+          status=0
+          for m in "reduce -d n=65536" "vec -d n=65536" "mem -d n=65536" \
+                   "str -d a.len=65536 -d b.len=65536 -d s.len=65536" "alloc"; do
+            set -- $m
+            name=$1; shift
+            COLUMNS=200 uv run cpu-lang bench "src/cpu_lang/lib/std/$name.cl" --target aarch64 --against "$@" \
+              --markdown std-contre-c.md || { echo "échec : std.$name"; status=1; }
+          done
+          cat std-contre-c.md >> "$GITHUB_STEP_SUMMARY"
+          exit $status
 
   demo:
     name: démo (simulation des exemples)
