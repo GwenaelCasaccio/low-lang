@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from cpu_lang import codegen, exprs, parser, sema
+from cpu_lang import codegen, exprs, parser, sema, testing
 from cpu_lang.ir import Level
 from cpu_lang.target import AARCH64
 
@@ -166,3 +166,34 @@ test "deux instances" {
     outcomes, diags, _ = testing.run(path)
     assert not [d for d in diags if d.level is Level.ERROR], diags
     assert [o.ok for o in outcomes] == [True], outcomes
+
+
+COPIED = """\
+struct Wide { a: u64, b: u64, c: u64 }
+
+fn put(comptime T: type, d: ptr<T>, i: u64, x: T) {
+    @copy
+    d[i] = x
+}
+"""
+
+
+@needs_cc
+@pytest.mark.parametrize("target", ["x86_64", "aarch64"])
+def test_a_copy_of_t_is_a_plain_assignment_for_a_scalar(tmp_path: Path, target: str) -> None:
+    """`@copy d[i] = x` in a generic: the whole struct, or the one value."""
+    path = tmp_path / "copied.cl"
+    path.write_text(
+        COPIED + 'test "copie" {\n    var d: [u32; 4]\n    put(u32, &d[0], 2, 7)\n    assert(d[2] == 7)\n'
+        "    var w: [Wide; 2]\n    var x: Wide\n    x.a = 1\n    x.b = 2\n    x.c = 3\n    put(Wide, &w[0], 1, x)\n"
+        "    assert(w[1].a + w[1].c == 4)\n}\n"
+    )
+    outcomes, diags, _ = testing.run(path, target=target)
+    assert not [d for d in diags if d.level is Level.ERROR], diags
+    assert outcomes and all(o.ok for o in outcomes), outcomes
+
+
+def test_a_copy_of_a_scalar_is_still_refused_outside_a_generic() -> None:
+    source = "fn f(d: ptr<u64>, x: u64) {\n    @copy\n    d[0] = x\n}\n"
+    _, diags = sema.analyze(parser.parse(source))
+    assert any("copie d'une struct" in d.message for d in diags)

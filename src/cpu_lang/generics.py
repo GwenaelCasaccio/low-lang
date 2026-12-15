@@ -181,7 +181,7 @@ def instantiate(module: s.Module, builtin: frozenset[str]) -> s.Module:
                 raise GenericError(f"{name} : plus de {MAX_INSTANCES} instances (une récursion sur les types ?)", line)
             mapping = dict(zip(params, args, strict=True))
             bounds = {p.name: interfaces.get(p.kind) for p in g.params if p.generic}
-            made[new] = _substituted(g, new, mapping, bounds, fns)
+            made[new] = _substituted(g, new, mapping, bounds, fns, scalars=scalars)
             pending.append(new)
         return new
 
@@ -651,19 +651,33 @@ def _substituted(
     name: str,
     mapping: dict[str, str],
     bounds: dict[str, s.Interface | None],
-    fns: dict[str, _Fn] | None = None,
+    fns: dict[str, _Fn],
+    *,
+    scalars: frozenset[str] | set[str],
 ) -> s.Function:
     """g with its type parameters written as `mapping` says, without them: the instance `name`.
     `T.area(...)`, T bound by an interface: the type's method, Circle__area. `f(e)`, f a
     comptime function: its function, the closure copied in place (`inline`), its captures
-    passed as the instance's extra parameters `f__k`."""
-    fns = fns or {}
+    passed as the instance's extra parameters `f__k`. `@copy d[i] = x`, d a ptr<T>: a struct
+    copied on purpose, a plain assignment when T is one of `scalars`."""
     words = re.compile(r"(?<![A-Za-z0-9_.])(" + "|".join(map(re.escape, mapping)) + r")(?![A-Za-z0-9_])")
 
     def kind(text: str) -> str:
         return words.sub(lambda m: mapping[m.group(1)], text) if mapping else text
 
+    written = _decls(g.body, {p.name: p.kind for p in g.params})
+
+    def one_value(target: object) -> bool:
+        """d[i] of a ptr<T>, or a variable of type T, with T a scalar."""
+        if isinstance(target, s.Index) and target.field is None:
+            held = written.get(target.base, "").removeprefix("ptr<").removesuffix(">")
+        else:
+            held = written.get(target.ident, "") if isinstance(target, s.Name) else ""
+        return mapping.get(held) in scalars
+
     def sub(node: object) -> object:
+        if isinstance(node, s.Assign) and node.op == "copy" and one_value(node.target):
+            node = dataclasses.replace(node, op="")
         if isinstance(node, s.FnCall) and node.fn in fns:
             fn = fns[node.fn]
             arity = len(_fn_kind(next(p.kind for p in g.params if p.name == node.fn))[0])  # type: ignore[index]
