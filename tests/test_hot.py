@@ -90,7 +90,7 @@ def test_x86_no_vector_register_survives_a_call() -> None:
 
 
 def test_aarch64_names_the_variables_that_took_the_saved_registers() -> None:
-    errors = _compile(_pressure(16, "@expect(in_register(cold))"), AARCH64)[1]
+    errors = _compile(_pressure(18, "@expect(in_register(cold))"), AARCH64)[1]
     assert len(errors) == 1
     assert "'cold' en pile ([sp + " in errors[0]
     assert "x19 à x28" in errors[0] and "aux plus utilisées" in errors[0] and "v0" in errors[0]

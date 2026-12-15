@@ -117,3 +117,98 @@ fn sum(p: ptr<u8>, n: u64, m: u64) -> u64 {
 }
 """, "sum")  # fmt: skip
     assert not any(re.search(r"\[rdi \+ rsi", c) for c in code)
+
+
+# --- aarch64: a function that only calls at its end (#298, #319) ------------------------------
+
+
+def _body(tmp_path: Path, source: str, function: str) -> list[str]:
+    path = tmp_path / "v.cl"
+    path.write_text(source)
+    result = CliRunner().invoke(app, ["asm", str(path), "--target", "aarch64"])
+    assert result.exit_code == 0, result.output
+    found = re.search(rf"^{function}:\n(.*?)\.size", result.output, re.S | re.M)
+    assert found is not None, result.output
+    lines = [line.split("//")[0].strip() for line in found[1].splitlines()]
+    return [line for line in lines if line and not line.startswith(".")]
+
+
+SLOW = "fn slow(p: ptr<u8>, n: u64) {\n    p[n] = 1\n}\n"
+
+
+def test_a_tail_call_alone_has_no_frame_and_moves_nothing(tmp_path: Path) -> None:
+    source = SLOW + "fn f(p: ptr<u64>, n: u64) {\n    return tail slow(ptr<u8>(p), n)\n}\n"
+    assert _body(tmp_path, source, "f") == ["b slow", "ret"]
+
+
+def test_returns_are_direct_without_a_frame(tmp_path: Path) -> None:
+    source = "fn f(n: u64) -> u64 {\n    if (n > 5) {\n        return 1\n    }\n    return n\n}\n"
+    code = _body(tmp_path, source, "f")
+    assert not any(c.startswith("b ") for c in code) and code.count("ret") == 3
+
+
+def test_swapped_arguments_still_go_through_temporaries(tmp_path: Path) -> None:
+    path = tmp_path / "v.cl"
+    path.write_text("""
+fn digits(a: u64, b: u64, c: u64) -> u64 {
+    return a * 100 + b * 10 + c
+}
+fn turned(a: u64, b: u64, c: u64) -> u64 {
+    return tail digits(c, a, b)
+}
+fn kept(a: u64, b: u64, c: u64) -> u64 {
+    return tail digits(b, b, c)
+}
+fn both(a: u64, b: u64, c: u64) -> (u64, u64) {
+    return (c + a, a * 10 + b)
+}
+test "t" {
+    assert(turned(1, 2, 3) == 312)
+    assert(kept(1, 2, 3) == 223)
+    var x: u64 = 0
+    var y: u64 = 0
+    x, y = both(1, 2, 3)
+    assert(x == 4)
+    assert(y == 12)
+}
+""")
+    result = CliRunner().invoke(app, ["test", str(path), "--target", "aarch64"])
+    assert result.exit_code == 0, result.output
+
+
+def test_two_results_save_no_register(tmp_path: Path) -> None:
+    code = _body(tmp_path, "fn f(a: u64, b: u64) -> (u64, u64) {\n    return (b, a)\n}\n", "f")
+    assert not any(re.search(r"\bx(19|29)\b", c) for c in code), code
+
+
+def test_a_frame_stays_when_something_lives_in_it(tmp_path: Path) -> None:
+    source = "fn f(n: u64) -> u64 {\n    var a: [u64; 4]\n    a[n] = 5\n    return a[n]\n}\n"
+    assert any(c.startswith("stp x29, x30") for c in _body(tmp_path, source, "f"))
+
+
+@pytest.mark.parametrize(
+    ("value", "one"),
+    [(0x0101010101010101, True), (0x00FF00FF00FF00FF, True), (0xFFFF0000FFFF, True), (0x123456789ABC, False)],
+)
+def test_a_repeated_constant_is_one_instruction(tmp_path: Path, value: int, *, one: bool) -> None:
+    code = _body(tmp_path, f"fn f(n: u64) -> u64 {{\n    return n * {value}\n}}\n", "f")
+    assert any(c.startswith("orr") for c in code) == one
+    assert any(c.startswith("movk") for c in code) != one
+
+
+def test_a_write_inside_a_while_is_seen(tmp_path: Path) -> None:
+    """q = p, then p moves in the loop: q keeps its own register."""
+    source = """fn f(p: ptr<u64>, n: u64) -> u64 {
+    var q: ptr<u64> = p
+    while (n > 0) {
+        p += 1
+        n -= 1
+    }
+    return q[0] + p[0]
+}
+"""
+    path = tmp_path / "v.cl"
+    path.write_text(source + 'global G: [u64; 4] = [1, 2, 30, 4]\ntest "t" {\n    assert(f(G, 2) == 31)\n}\n')
+    for target in ("x86_64", "aarch64"):
+        result = CliRunner().invoke(app, ["test", str(path), "--target", target])
+        assert result.exit_code == 0, result.output
