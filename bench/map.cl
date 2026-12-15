@@ -81,7 +81,7 @@ fn miss_fresh(n: u64) -> u64 {
 
 // 1 700 clés pour 4 096 cases (42 %) : presque aucun groupe n'est plein
 @data(n = 8192, keep = 1)
-@expect(golden_cove: vs_c <= 1.3)
+@expect(golden_cove: vs_c <= 1.15)
 @expect(gracemont: vs_c <= 1)
 @expect(neoverse_n2: vs_c <= 1.5)
 fn miss_half(n: u64) -> u64 {
