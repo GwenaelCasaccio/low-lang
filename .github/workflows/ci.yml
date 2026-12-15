@@ -128,6 +128,8 @@ jobs:
             --markdown std-contre-c.md || { echo "échec : std.mem contre la glibc"; status=1; }
           COLUMNS=200 uv run cpu-lang bench bench/vec_closures.cl --target aarch64 --against -d n=65536 \
             --markdown std-contre-c.md || { echo "échec : map, zip, scan contre C"; status=1; }
+          COLUMNS=200 uv run cpu-lang bench bench/sort.cl --target aarch64 --against --reps 3 \
+            --markdown std-contre-c.md || { echo "échec : std.sort contre C++"; status=1; }
           cat std-contre-c.md >> "$GITHUB_STEP_SUMMARY"
           exit $status
 

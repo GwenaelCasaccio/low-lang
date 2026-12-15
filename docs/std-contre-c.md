@@ -215,3 +215,41 @@ cc (Ubuntu 15.2.0-16ubuntu1) 15.2.0 ; tailles : n=65536.
 | `scan_add_u64` | 89 415 | 89 506 | 89 382 | 1.00 | <= 1.3 ✔ |
 | `scan_add_f32` | 195 860 | 195 881 | 195 960 | 1.00 | <= 1.3 ✔ |
 <!-- fin vec_closures · Gracemont -->
+
+<!-- sort · Golden Cove -->
+### sort · Golden Cove
+
+cc (Ubuntu 15.2.0-16ubuntu1) 15.2.0 ; tailles : les @data du source.
+
+| fonction | cpu-lang (cycles / appel) | C, gcc -O2 | C, gcc -O3 -ffast-math | rapport | contrat |
+|---|---:|---:|---:|---:|---|
+| `sort_random_u32` | 382 724 | 2 630 108 | 2 635 705 | 0.15 | <= 0.5 ✔ |
+| `sort_random_u64` | 654 354 | 2 622 894 | 2 580 937 | 0.25 | <= 0.6 ✔ |
+| `sort_random_f32` | 368 555 | 2 826 440 | 2 830 814 | 0.13 | <= 0.5 ✔ |
+| `sort_sorted_u32` | 25 020 | 291 490 | 306 300 | 0.09 | <= 0.6 ✔ |
+| `sort_by_random_u32` | 1 076 518 | 2 653 926 | 2 618 016 | 0.41 | <= 0.8 ✔ |
+| `sort_by_few_u32` | 164 591 | 648 843 | 652 743 | 0.25 | <= 0.6 ✔ |
+| `sort_by_sorted_u32` | 24 993 | 285 189 | 282 184 | 0.09 | <= 0.6 ✔ |
+| `stable_random_u32` | 2 139 354 | 3 040 682 | 2 966 025 | 0.72 | <= 1 ✔ |
+| `stable_sorted_u32` | 25 049 | 301 432 | 300 661 | 0.08 | <= 0.6 ✔ |
+| `qsort_random_u32` | 1 015 075 | 4 518 716 | 4 507 116 | 0.23 | <= 0.6 ✔ |
+<!-- fin sort · Golden Cove -->
+
+<!-- sort · Gracemont -->
+### sort · Gracemont
+
+cc (Ubuntu 15.2.0-16ubuntu1) 15.2.0 ; tailles : les @data du source.
+
+| fonction | cpu-lang (cycles / appel) | C, gcc -O2 | C, gcc -O3 -ffast-math | rapport | contrat |
+|---|---:|---:|---:|---:|---|
+| `sort_random_u32` | 421 072 | 2 530 386 | 2 540 469 | 0.17 | <= 0.5 ✔ |
+| `sort_random_u64` | 655 956 | 2 583 475 | 2 574 396 | 0.25 | <= 0.6 ✔ |
+| `sort_random_f32` | 429 240 | 3 000 392 | 2 991 138 | 0.14 | <= 0.5 ✔ |
+| `sort_sorted_u32` | 34 376 | 404 883 | 404 952 | 0.08 | <= 0.6 ✔ |
+| `sort_by_random_u32` | 1 093 044 | 2 539 765 | 2 528 868 | 0.43 | <= 0.8 ✔ |
+| `sort_by_few_u32` | 182 382 | 724 651 | 725 438 | 0.25 | <= 0.6 ✔ |
+| `sort_by_sorted_u32` | 34 469 | 405 445 | 402 777 | 0.09 | <= 0.6 ✔ |
+| `stable_random_u32` | 2 006 257 | 3 112 541 | 3 072 607 | 0.65 | <= 1 ✔ |
+| `stable_sorted_u32` | 34 442 | 380 889 | 378 902 | 0.09 | <= 0.6 ✔ |
+| `qsort_random_u32` | 1 094 167 | 5 012 544 | 5 007 353 | 0.22 | <= 0.6 ✔ |
+<!-- fin sort · Gracemont -->
