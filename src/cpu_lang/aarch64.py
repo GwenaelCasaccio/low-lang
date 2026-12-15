@@ -647,6 +647,9 @@ class _Fn:
         b = self.value(prod.rhs, t)
         if dest is not None and isinstance(add, s.Name) and self.homes.get(add.ident) == dest:
             out = dest  # v = v + a * b: in place
+        elif dest is not None and dest not in (a.reg, b.reg):
+            out = dest  # v = c + a * b: c copied into v, not into a register that v then copies
+            self.value(add, t, dest=out)
         else:
             out = self.temp(t)
             self.value(add, t, dest=out)

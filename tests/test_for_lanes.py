@@ -165,3 +165,10 @@ def test_zip_costs_the_loop_written_by_hand() -> None:
             res = CliRunner().invoke(app, args, env={"COLUMNS": "200"})
             assert res.exit_code == 0, res.output
             assert res.output.count("+0.0%") == 4  # zip_add_f32, zip_add_f64: main loop and tail
+
+
+def test_a_fused_multiply_add_writes_its_variable_directly() -> None:
+    """a[i] * k + 1.0 on NEON: one copy of the addend per fmla (it adds to its destination), not two."""
+    body = _neon(_for("f32", "a[i] * k + 1.0"))
+    assert sum(i.startswith("fmla v") for i in body) == 2
+    assert sum(i.startswith("mov v") for i in body) == 2
