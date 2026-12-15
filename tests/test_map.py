@@ -36,7 +36,7 @@ def _passes(path: Path, target: str, count: int) -> None:
 @needs_cc
 @pytest.mark.parametrize("target", TARGETS)
 def test_library_tests(target: str) -> None:
-    _passes(MAP, target, 5)
+    _passes(MAP, target, 6)
 
 
 @pytest.mark.parametrize("core", ["golden_cove", "gracemont", "neoverse_n2"])

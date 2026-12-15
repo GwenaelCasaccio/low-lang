@@ -6,7 +6,7 @@
 // de clés quelconques (splitmix64, la même suite de chaque côté ; son calcul est compris dans
 // les deux temps) ; les recherches suivent un ordre mélangé. hit_* : clés présentes, miss_* :
 // absentes. small : 3 500 clés pour 4 096 cases (85 %), tout tient en L2 ; large : 400 000 clés
-// pour 524 288 cases (76 %), 8,5 Mio. fill : remplir une table vide, croissance comprise.
+// pour 524 288 cases (76 %), 8,5 Mio. miss_fresh : small, sans répéter les clés. fill : remplir une table vide, croissance comprise.
 // churn : retirer une clé, en ajouter une autre.
 
 import std.map
@@ -62,12 +62,21 @@ fn hit_small(n: u64) -> u64 {
 }
 
 @data(n = 8192, keep = 1)
-@expect(golden_cove: vs_c <= 1.6)   // un groupe sur trois est plein : il faut lire le suivant
-@expect(gracemont: vs_c <= 1.4)
-@expect(neoverse_n2: vs_c <= 2)
+@expect(golden_cove: vs_c <= 1.1)
+@expect(gracemont: vs_c <= 0.95)
+@expect(neoverse_n2: vs_c <= 1.4)
 fn miss_small(n: u64) -> u64 {
     var m: ptr<Map<u64, u64>> = _table(0, 3500, 3500)
     return _look(m, n, 2047, 1000000)
+}
+
+// La même table, des clés absentes qui ne se répètent pas pendant l'appel : le prédicteur de
+// branchements n'apprend pas leur suite, comme il apprend les 2 048 de miss_small.
+@data(n = 65536, keep = 1)
+@expect(vs_c <= 0.8)
+fn miss_fresh(n: u64) -> u64 {
+    var m: ptr<Map<u64, u64>> = _table(0, 3500, 3500)
+    return _look(m, n, 262143, 1000000)
 }
 
 // 1 700 clés pour 4 096 cases (42 %) : presque aucun groupe n'est plein
