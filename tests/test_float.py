@@ -1,0 +1,172 @@
+"""std.float (#286): a text to the nearest f64, checked bit by bit against Python."""
+
+from __future__ import annotations
+
+import random
+import re
+import shutil
+import struct
+from decimal import Decimal, localcontext
+from pathlib import Path
+
+import pytest
+
+from cpu_lang import testing
+from cpu_lang.ir import Level
+
+from .conftest import compile_ok, compile_source
+
+HELPER = """import std.float
+fn reads(text: slice<u8>, want: u64, used: u64) -> u64 {
+    var (x: f64, n: u64) = float_parse(text)
+    var v: [f64; 1]
+    v[0] = x
+    var b: ptr<u64> = ptr<u64>(&v[0])
+    if (b[0] == want && n == used) {
+        return 1
+    }
+    return 0
+}
+"""
+
+EDGES = [
+    "0",
+    "-0",
+    "1",
+    "-1.5",
+    "+.5",
+    "3.",
+    "1.2345678",
+    "1234567.",
+    "12345678.",
+    "1234567.8",
+    "6.02e23",
+    "1E-7",
+    "1e22",
+    "1e23",
+    "1e-22",
+    "0.1",
+    "0.30000000000000004",
+    "9007199254740993",
+    "9007199254740992",
+    "9007199254740991e22",
+    "1.7976931348623157e308",
+    "1.7976931348623158e308",
+    "1.7976931348623159e308",
+    "2e308",
+    "1e309",
+    "-1e400",
+    "5e-324",
+    "2.4703282292062327e-324",
+    "2.4703282292062328e-324",
+    "1e-400",
+    "2.2250738585072014e-308",
+    "2.2250738585072011e-308",
+    "0e999999999999999999999",
+    "1e-99999999999999999999999",
+    "1e99999999999999999999",
+    "00000000000000000000000000012.5",
+    "18446744073709551615",
+    "18446744073709551616",
+    "9999999999999999999",
+    "0.1234567890123456789",
+    "0.12345678901234567891",
+    "0.0123456789012345678912",
+    "1.2345678901234567891e-300",
+    "inf",
+    "-inf",
+    "+inf",
+    "nan",
+    "8.5e",
+    "1.5e+",
+    "2e-x",
+    "7e5x",
+    "1.2.3",
+    "12,5",
+    "0.5e3",
+    "1234567.5e3",
+    "1234567.e3",
+]
+NONE = ["-", "+", ".", "-.", ".e5", "e5", "x", "--1", " 1", "in", "-i", "na"]
+NUMBER = re.compile(r"[+-]?(inf|nan|(\d+\.?\d*|\.\d+)([eE][+-]?\d+)?)")
+
+
+def _float(bits: int) -> float:
+    return float(struct.unpack("<d", struct.pack("<Q", bits))[0])
+
+
+def _texts() -> list[str]:
+    rnd = random.Random(7)
+    out = [*EDGES, "1" + "0" * 400, "0." + "0" * 400 + "1", "1" + "0" * 30 + "e-30", "0" * 30, "0." + "0" * 40]
+    for _ in range(60):
+        bits = rnd.getrandbits(rnd.choice([40, 53, 62]))
+        out += [repr(_float(bits)), f"-{_float(bits):.16e}", repr(rnd.uniform(-1000, 1000))]
+        out += [f"{rnd.uniform(0, 1e6):.{rnd.randrange(25)}f}", f"{rnd.getrandbits(60)}e{rnd.randrange(-350, 300)}"]
+    with localcontext() as context:
+        context.prec = 1200
+        for _ in range(40):  # exactly between two f64, then just above and just below
+            bits = rnd.choice([rnd.getrandbits(62), rnd.getrandbits(20), rnd.randrange(1000, 1150) << 52 | 12345])
+            middle = str((Decimal(_float(bits)) + Decimal(_float(bits + 1))) / 2)
+            digits, _, power = middle.partition("E")
+            digits, power = digits if "." in digits else digits + ".0", f"e{power}" if power else ""
+            below = digits.rstrip("0")
+            out += [digits + power, f"{digits}0001{power}"]
+            if below[-1] != ".":
+                out.append(f"{below[:-1]}{int(below[-1]) - 1}99{power}")
+    return out
+
+
+@pytest.mark.skipif(shutil.which("cc") is None, reason="cc absent")
+@pytest.mark.parametrize("target", ["x86_64", "aarch64"])
+def test_against_python(tmp_path: Path, target: str) -> None:
+    cases = [(t, 0, 0) for t in NONE]
+    for text in _texts():
+        found = NUMBER.match(text)
+        assert found, text
+        cases.append((text, struct.unpack("<Q", struct.pack("<d", float(found[0])))[0], len(found[0])))
+    source = HELPER
+    for k in range(0, len(cases), 40):
+        calls = "".join(f'    ok = reads("{t}", {b}, {n})\n    assert(ok == 1)\n' for t, b, n in cases[k : k + 40])
+        source += f'test "{k}" {{\n    var ok: u64\n{calls}}}\n'
+    path = tmp_path / "float.cl"
+    path.write_text(source)
+    outcomes, diags, _ = testing.run(path, target=target)
+    assert not [d for d in diags if d.level is Level.ERROR], diags
+    assert len(outcomes) == (len(cases) + 39) // 40
+    assert all(o.ok for o in outcomes), [o for o in outcomes if not o.ok]
+
+
+def test_a_result_declared_after_the_variable_it_replaces() -> None:
+    """`j` takes the place of i, whose declaration comes first: j's goes up there (fields.py)."""
+    compile_ok("""
+import std.num
+fn mixed(t: u64) -> u64 {
+    var a: u64 = (t & 1095216660735) * 4294967296000100
+    return (a + t) >> 32
+}
+@inline
+fn last(p: ptr<u8>, n: u64, i: u64, w: u64) -> (u64, u64) {
+    var left: u64 = n - i
+    var skip: u64 = select(left < 8, 8 - left, 0)
+    var at: u64 = i - skip
+    var o: ptr<u64> = ptr<u64>(&p[at])
+    var t: u64 = ((o[0] >> skip) >> skip) ^ 48
+    var k: u64 = _num_leading_digits(t)
+    return (w + mixed(t), i)
+}
+fn f(p: ptr<u8>, n: u64, start: u64, after: u64, w: u64) -> u64 {
+    var i: u64 = start + 8
+    var (w2: u64, j: u64) = last(p, n, i, w)
+    return tail next(p, n, start, j, w2, after + j - start - 8)
+}
+fn next(p: ptr<u8>, n: u64, start: u64, i: u64, w: u64, after: u64) -> u64 {
+    return i + w
+}
+""")
+
+
+def test_a_wide_constant_is_not_an_undefined_register() -> None:
+    _, diags = compile_source(
+        "fn f(w: u64) -> u64 {\n    if (w - 1 < 9007199254740992) {\n        return 1\n    }\n    return 0\n}\n"
+    )
+    assert not diags
