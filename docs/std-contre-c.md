@@ -317,3 +317,35 @@ cc (Ubuntu 15.2.0-16ubuntu1) 15.2.0 ; tailles : les @data du source.
 | `extend_u64` | 10 260 | 10 154 | 7 803 | 1.31 | <= 1.9 ✔ |
 | `pop_u64` | 19 475 | 18 987 | 13 562 | 1.44 | <= 1.9 ✔ |
 <!-- fin array · Gracemont -->
+
+<!-- map · Golden Cove -->
+### map · Golden Cove
+
+cc (Ubuntu 15.2.0-16ubuntu1) 15.2.0 ; tailles : les @data du source.
+
+| fonction | cpu-lang (cycles / appel) | C, gcc -O2 | C, gcc -O3 -ffast-math | rapport | contrat |
+|---|---:|---:|---:|---:|---|
+| `hit_small` | 160 816 | 189 998 | 183 505 | 0.88 | <= 1.1 ✔ |
+| `miss_small` | 264 553 | 208 264 | 207 819 | 1.27 | <= 1.6 ✔ |
+| `miss_half` | 162 286 | 150 924 | 151 304 | 1.08 | <= 1.3 ✔ |
+| `hit_large` | 245 130 | 465 109 | 450 080 | 0.54 | <= 0.8 ✔ |
+| `miss_large` | 273 026 | 702 218 | 691 978 | 0.39 | <= 0.8 ✔ |
+| `fill_u64` | 102 379 | 281 413 | 309 377 | 0.36 | <= 0.6 ✔ |
+| `churn_u64` | 279 391 | 703 282 | 706 342 | 0.40 | <= 0.6 ✔ |
+<!-- fin map · Golden Cove -->
+
+<!-- map · Gracemont -->
+### map · Gracemont
+
+cc (Ubuntu 15.2.0-16ubuntu1) 15.2.0 ; tailles : les @data du source.
+
+| fonction | cpu-lang (cycles / appel) | C, gcc -O2 | C, gcc -O3 -ffast-math | rapport | contrat |
+|---|---:|---:|---:|---:|---|
+| `hit_small` | 226 885 | 330 931 | 330 512 | 0.69 | <= 0.9 ✔ |
+| `miss_small` | 408 678 | 347 583 | 348 856 | 1.18 | <= 1.4 ✔ |
+| `miss_half` | 193 409 | 259 812 | 259 312 | 0.75 | <= 1 ✔ |
+| `hit_large` | 363 082 | 936 874 | 933 136 | 0.39 | <= 0.8 ✔ |
+| `miss_large` | 395 833 | 997 531 | 998 178 | 0.40 | <= 0.8 ✔ |
+| `fill_u64` | 124 930 | 440 294 | 446 154 | 0.28 | <= 0.6 ✔ |
+| `churn_u64` | 388 064 | 1 132 575 | 1 129 053 | 0.34 | <= 0.6 ✔ |
+<!-- fin map · Gracemont -->

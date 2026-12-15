@@ -594,7 +594,9 @@ def build_whole(
     cc = _cc(fn.target)
     if cc is None:
         raise BenchError(f"aucun compilateur C trouvé ({'cc, gcc, clang' if machine.native else machine.compiler})")
-    restore = [0 if g.const else 1 for g in fn.globals.values()] if reference is None else []
+    # @data(keep = 1): the globals keep what a call wrote (a table filled by the first one)
+    kept = bool(fn.data.get("keep", 0))
+    restore = [0 if g.const or kept else 1 for g in fn.globals.values()] if reference is None else []
     harness = (
         files("cpu_lang")
         .joinpath("harness_tsc.c")

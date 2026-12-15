@@ -1,131 +1,183 @@
-"""std.map: string keys -> u64, open addressing, deletion by backward shift."""
+"""std.map (#282): Map<K, V>, control bytes compared by groups of 16, and what it asked of the compiler."""
 
 from __future__ import annotations
 
+import re
 import shutil
+import subprocess
 from pathlib import Path
 
 import pytest
+from typer.testing import CliRunner
 
-from cpu_lang import exprs, parser, testing
+from cpu_lang import codegen, parser, testing, variants
+from cpu_lang.cli import app
 from cpu_lang.ir import Level
 from cpu_lang.modules import LIB
 from cpu_lang.sema import analyze
+from cpu_lang.sim import analyze_loop
+from cpu_lang.target import AARCH64, X86_64
+from cpu_lang.uarch import UARCHS
+
+from .conftest import compile_ok
 
 needs_cc = pytest.mark.skipif(shutil.which("cc") is None, reason="cc absent")
+MAP = LIB / "std" / "map.cl"
+TARGETS = ["x86_64", "aarch64"]
 
-SRC = r"""
+
+def _passes(path: Path, target: str, count: int) -> None:
+    outcomes, diags, _ = testing.run(path, target=target)
+    assert not [d for d in diags if d.level is Level.ERROR], diags
+    assert len(outcomes) == count
+    assert all(o.ok for o in outcomes), [o for o in outcomes if not o.ok]
+
+
+@needs_cc
+@pytest.mark.parametrize("target", TARGETS)
+def test_library_tests(target: str) -> None:
+    _passes(MAP, target, 5)
+
+
+@pytest.mark.parametrize("core", ["golden_cove", "gracemont", "neoverse_n2"])
+def test_contracts(core: str) -> None:
+    """A lookup, found and absent: the model follows the real paths, and the bounds hold."""
+    target = AARCH64 if core == "neoverse_n2" else X86_64
+    module = parser.parse(MAP.read_text(), expand=False, base=MAP.parent)
+    module, _ = parser.select_variants(module, variants.Machine(target.name, core))
+    program, diags = analyze(parser.expand_module(module), target=target)
+    assert not [d for d in diags if d.level is Level.ERROR], diags
+    checked = 0
+    for name in ("map_hits", "map_misses"):
+        fn = program.function(name)
+        assert fn is not None
+        (loop,) = fn.loops()
+        report = analyze_loop(fn, loop, UARCHS[core], program=program)
+        assert all(e.ok for e in report.expects), report.expects
+        checked += len(report.expects)
+    assert checked == 2
+
+
+def test_a_lookup_of_an_integer_key_calls_nothing() -> None:
+    """The hash, the comparison and the first group are copied in map_get; the rest is a tail jump."""
+    asm = codegen.generate(compile_ok(MAP.read_text()))
+    body = asm[asm.index("\nmap_get__u64_u64:") : asm.index(".size map_get__u64_u64,")]
+    code = re.sub(r"#.*", "", body)
+    assert "call" not in code
+    assert "jmp _map_get_next__u64_u64" in code
+
+
+NO_HASH = """
 import std.map
-
-global KEYS: [u8; 8000]
-
-// la clé k : "k" suivi de ses chiffres, écrite dans KEYS à la place k * 8
-fn key_of(k: u64) -> ptr<u8> {
-    var p: ptr<u8> = KEYS
-    var at: u64 = k * 8
-    p += at
-    p[0] = 107
-    var x: u64 = k
-    var j: u64 = 1
-    while (j < 7) {
-        p[j] = u8(48 + x % 10)
-        x = x / 10
-        j += 1
-    }
-    return p
+struct P { x: u64 }
+fn f(m: ptr<Map<P, u64>>) {
+    map_init(P, u64, m)
 }
+"""
 
-test "table de hachage" {
-    var m: Map
-    map_init(&m, 4)
-    var k: u64 = 0
-    while (k < 1000) {
-        map_put(&m, key_of(k), 7, k * k)
-        k += 1
-    }
-    assert(map_len(&m) == 1000)
-    assert(m.cap == 2048)
-    var (f1: u64, v1: u64) = map_get(&m, key_of(321), 7)
-    assert(f1 == 1)
-    assert(v1 == 103041)
-    var (f2: u64, v2: u64) = map_get(&m, "absent", 6)
-    assert(f2 == 0)
-    map_put(&m, key_of(5), 7, 99)
-    var (f3: u64, v3: u64) = map_get(&m, key_of(5), 7)
-    assert(v3 == 99)
-    assert(map_len(&m) == 1000)
-    // supprimer une clé sur deux, puis vérifier toutes les autres
-    k = 0
-    while (k < 1000) {
-        assert(map_del(&m, key_of(k), 7) == 1)
-        k += 2
-    }
-    assert(map_len(&m) == 500)
-    assert(map_del(&m, key_of(0), 7) == 0)
-    k = 0
-    var bad: u64 = 0
-    while (k < 1000) {
-        var (f: u64, v: u64) = map_get(&m, key_of(k), 7)
-        if (k % 2 == 0) {
-            bad += f
-        } else {
-            if (f == 0 || (k != 5 && v != k * k)) {
-                bad += 1
-            }
-        }
-        k += 1
-    }
-    assert(bad == 0)
-    map_free(&m)
-}
 
-// presque pleine (760 clés pour 1024 cases, le seuil est 768) : de longues grappes, où une
-// suppression doit faire reculer les bonnes cases
-test "table presque pleine" {
-    var m: Map
-    map_init(&m, 1024)
-    var k: u64 = 0
-    while (k < 760) {
-        map_put(&m, key_of(k), 7, k + 1)
-        k += 1
+def test_a_key_without_hash_is_refused(tmp_path: Path) -> None:
+    path = tmp_path / "p.cl"
+    path.write_text(NO_HASH)
+    result = CliRunner().invoke(app, ["asm", str(path)])
+    assert result.exit_code != 0
+    assert "impl Hash for P" in " ".join(result.output.split())
+
+
+OUT_OF_MEMORY = """
+import std.map
+global MEM: [u64; 512]
+
+fn main() -> i32 {
+    var h: Heap
+    heap_init_in(&h, ptr<u8>(&MEM[0]), 4096)
+    var m: Map<u32, u32>
+    map_init(u32, u32, &m)
+    var i: u32 = 0
+    while (i < 10000) {
+        map_put_or_exit(u32, u32, &m, &h, i, i)
+        i += 1
     }
-    assert(m.cap == 1024)
-    k = 0
-    while (k < 760) {
-        assert(map_del(&m, key_of(k), 7) == 1)
-        k += 3
-    }
-    k = 0
-    var bad: u64 = 0
-    while (k < 760) {
-        var (f: u64, v: u64) = map_get(&m, key_of(k), 7)
-        if (k % 3 == 0) {
-            bad += f
-        } else {
-            if (v != k + 1) {
-                bad += 1
-            }
-        }
-        k += 1
-    }
-    assert(bad == 0)
-    assert(map_len(&m) == 506)
-    map_free(&m)
+    return 0
 }
 """
 
 
 @needs_cc
-def test_runs(tmp_path: Path) -> None:
-    path = tmp_path / "m.cl"
-    path.write_text(SRC)
-    outcomes, diags, _ = testing.run(path)
-    assert not [d for d in diags if d.level is Level.ERROR], diags
-    assert [o.ok for o in outcomes] == [True, True], outcomes
+def test_a_script_stops_when_memory_is_refused(tmp_path: Path) -> None:
+    path, exe = tmp_path / "oom.cl", tmp_path / "oom"
+    path.write_text(OUT_OF_MEMORY)
+    built = CliRunner().invoke(app, ["build", str(path), "-o", str(exe)])
+    assert built.exit_code == 0, built.output
+    run = subprocess.run([str(exe)], capture_output=True, text=True, timeout=20, check=False)
+    assert run.returncode == 12
+    assert run.stderr == "std.map: mémoire refusée (plafond du tas ou noyau)\n"
 
 
-def test_slots_are_32_bytes() -> None:
-    path = LIB / "std" / "map.cl"
-    _, diags = analyze(parser.parse(path.read_text(), base=path.parent))
-    assert not [d for d in diags if d.level is Level.ERROR], diags
-    assert exprs.ELEM_SIZE["MapSlot"] == 32  # two per cache line
+# --- what it asked of the compiler -----------------------------------------------------------
+
+SIZES = """
+import std.option
+struct Slot(comptime K: type, comptime V: type) { key: K, value: V }
+fn bytes(comptime K: type, comptime V: type) -> u64 {
+    return size_of(Slot<K, V>) + size_of(ptr<K>)
+}
+fn set(comptime K: type, comptime V: type, s: ptr<Slot<K, V>>, i: u64, k: K, v: V) {
+    @copy
+    s[i].key = k
+    @copy
+    s[i].value = v
+}
+struct Wide { a: u64, b: u64 }
+global A: [Slot<u64, Wide>; 2]
+test "size_of d'une struct générique, @copy d'un champ de type T" {
+    var small: u64 = bytes(u32, u32)
+    var wide: u64 = bytes(u64, Wide)
+    assert(small == 16)
+    assert(wide == 32)
+    var w: Wide
+    w.a = 5
+    w.b = 6
+    set(u64, Wide, &A[0], 1, 9, w)
+    assert(A[1].key == 9)
+    assert(A[1].value.b == 6)
+}
+"""
+
+
+@needs_cc
+@pytest.mark.parametrize("target", TARGETS)
+def test_generic_struct_as_a_type_argument(tmp_path: Path, target: str) -> None:
+    path = tmp_path / "sizes.cl"
+    path.write_text(SIZES)
+    _passes(path, target, 1)
+
+
+SEEK = """
+@inline
+fn seek(a: ptr<u64>, x: u64) -> u64 {
+    var i: u64 = 0
+    while (i < 8) {
+        if (a[i] == x) {
+            return i
+        }
+        i += 1
+    }
+    return 8
+}
+fn f(a: ptr<u64>, x: u64) -> u64 {
+    var p: u64 = seek(a, x)
+    var q: u64 = seek(a, p)
+    var r: u64 = seek(a, q)
+    var s: u64 = seek(a, r)
+    var t: u64 = seek(a, s)
+    return t
+}
+"""
+
+
+def test_a_return_in_an_inlined_loop_keeps_the_live_ranges() -> None:
+    """Its jump goes forward, like a break: the variables of one copy leave their registers to the next."""
+    asm = codegen.generate(compile_ok(SEEK))
+    body = re.sub(r"#.*", "", asm[asm.index("\nf:") : asm.index(".size f,")])
+    assert "rsp" not in body and "push" not in body
