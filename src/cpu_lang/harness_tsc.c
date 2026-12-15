@@ -43,11 +43,11 @@
 #include <time.h>
 #include <pthread.h>
 #include <sched.h>
+#include <linux/perf_event.h>  // every target: main names its events, even where nothing is counted
+#include <unistd.h>
 #if defined(__x86_64__)
-#include <linux/perf_event.h>
 #include <sys/ioctl.h>
 #include <sys/syscall.h>
-#include <unistd.h>
 #endif
 
 // --- generated -------------------------------------------------------------

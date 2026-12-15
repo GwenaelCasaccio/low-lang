@@ -661,6 +661,16 @@ def bench(  # noqa: PLR0917 - typer maps parameters to CLI options
                 err.print(f"[dim]{fn.name} : non mesurée ({e})[/]")
     same = _measured_same_as(programs, cores, wholes, reps=reps or 20, trials=trials or 10)
     versus = _measured_against(file, programs, wholes, reps=reps or 20, trials=trials or 10) if against else []
+    compared = {(r.function, r.key) for r in versus}
+    missing = [  # a contract nobody measured is not a contract that holds
+        f"{f.name} ({core.name})"
+        for core in cores
+        for f in programs[core.key].functions
+        if against
+        and any(f.name == c.name for c in chosen)
+        and against_mod.contracts_for(f.vs_c, core.key)
+        and (f.name, core.key) not in compared
+    ]
     print_bench(console, results)
     print_whole(console, wholes)
     print_same_as(console, same)
@@ -674,7 +684,9 @@ def bench(  # noqa: PLR0917 - typer maps parameters to CLI options
             section = against_mod.markdown(module, core_name, rows, conditions)
             against_mod.write_section(markdown, module, core_name, section)
         console.print(f"[green]✔[/] {markdown}")
-    if not all(r.ok for r in same) or not all(r.ok for r in versus):
+    if missing:
+        err.print(f"[bold red]erreur:[/] contrat vs_c non vérifié, appel non mesuré : {', '.join(missing)}")
+    if missing or not all(r.ok for r in same) or not all(r.ok for r in versus):
         raise typer.Exit(1)
 
 

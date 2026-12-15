@@ -674,7 +674,8 @@ rapport est contre **le meilleur des deux**, la comparaison la plus dure.
 
 - `@expect(vs_c <= 1.05)` avant `fn`, ou `@expect(gracemont: vs_c <= 0.9)`, borne ce rapport :
   `bench --against` sort avec le code 1 s'il est dépassé. Un rapport passe mieux d'une machine à
-  l'autre qu'un nombre de cycles : la CI native (Neoverse N2) le vérifie. Les seuils de la std
+  l'autre qu'un nombre de cycles : la CI native (Neoverse N2) le vérifie
+  pour `mem`, `str` et `alloc` (`reduce` et `vec` n'ont pas encore de version NEON). Les seuils de la std
   gardent une marge : d'une passe à l'autre, un même rapport bouge
   souvent de 10 à 25 % sur Golden Cove, et `sum_f32` y a donné 0,40 comme 0,59.
 - `--markdown docs/std-contre-c.md` écrit le tableau du module, section par section (un module

@@ -6,8 +6,10 @@ import shutil
 from pathlib import Path
 
 import pytest
+from typer.testing import CliRunner
 
-from cpu_lang import against, parser, sema
+from cpu_lang import against, bench, parser, sema
+from cpu_lang.cli import _load, app
 from cpu_lang.ir import Level
 from cpu_lang.modules import LIB
 from cpu_lang.parser import ParseError
@@ -116,3 +118,29 @@ def test_vs_c_misplaced(source: str, message: str) -> None:
         assert message in str(e)
         return
     assert any(message in d.message for d in diags), diags
+
+
+@pytest.mark.skipif(shutil.which("aarch64-linux-gnu-gcc") is None, reason="aarch64-linux-gnu-gcc absent")
+def test_the_harness_compiles_for_aarch64(tmp_path: Path) -> None:
+    """The counters' header was included on x86 only: nothing was measured on the N2 any more."""
+    program, _ = _load(STD / "mem.cl", None, "aarch64")
+    fn = program.function("copy_u8")
+    assert fn is not None
+    bench.build_whole(program, fn, tmp_path)
+    bench.build_whole(program, fn, tmp_path, reference=STD / "ref" / "mem.c")
+
+
+@pytest.mark.skipif(shutil.which("cc") is None, reason="cc absent")
+def test_a_contract_nobody_measured_fails(tmp_path: Path) -> None:
+    """A call too short for the TSC: its vs_c is not checked, which is not a success."""
+    (tmp_path / "ref").mkdir()
+    (tmp_path / "ref" / "m.c").write_text("unsigned long f(unsigned long n) { return n; }\n")
+    body = "    var s: u64 = 0\n    var i: u64 = 0\n    while (i < n) {\n        s += i\n        i += 1\n    }\n"
+    other = body.replace("s += i", "s += 3")
+    (tmp_path / "m.cl").write_text(
+        f"@data(n = 8)\n@expect(vs_c <= 100)\nfn f(n: u64) -> u64 {{\n{body}    return s\n}}\n"
+        f"@data(n = 8)\nfn g(n: u64) -> u64 {{\n{other}    return s\n}}\n"
+    )
+    result = CliRunner().invoke(app, ["bench", str(tmp_path / "m.cl"), "--against", "--method", "tsc"])
+    assert result.exit_code == 1, result.output
+    assert "non vérifié" in result.output
