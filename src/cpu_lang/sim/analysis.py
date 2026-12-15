@@ -1007,7 +1007,7 @@ def analyze_loop(
         bounds = [b for b in bounds if b.kind != "atomiques"]
         bounds.insert(3, _locked_bound(locked, instrs, ua, prof, plain, held))
     report = LoopReport(
-        fn.name, loop, ua, body, bounds, chain, sim, memory=prof, memory_error="; ".join(errors) or None,
+        fn.name, loop, ua, body, bounds, chain, sim, memory=prof, memory_error="; ".join(dict.fromkeys(errors)) or None,
         branches=stats, predictor=predictor_kind, weights=weights, layout=layout, layout_error=layout_error,
         source=source, delivery=delivery, taken=taken, code=code, footprint=foot, cold=cold,
         allocation=dict(fn.allocated), executed=len(run.paths) if run is not None else 0,

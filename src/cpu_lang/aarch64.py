@@ -1168,6 +1168,9 @@ class _Fn:
         for q, at in spilled:  # the vectors wait in the frame during the call
             self.emit("str", RegOp(q), _slot(at))
         kinds = [exprs.type_of(p.kind) for p in sig.params] if sig is not None else []
+        kernel = exprs.is_syscall(sig)
+        if kernel and len(c.args) > 1 + exprs.SYSCALL_ARGS:
+            raise _not_yet(self.line, f"syscall : le numéro et au plus {exprs.SYSCALL_ARGS} arguments")
         ints = floats = 0
         pending: list[tuple[str, _Val]] = []  # leaf: values that wait while their register is read
         for k, a in enumerate(c.args):
@@ -1182,7 +1185,7 @@ class _Fn:
             else:
                 if ints == len(AARCH64.arg_gpr):
                     raise _not_yet(self.line, "plus de 8 arguments entiers (la pile)")
-                dest = AARCH64.arg_gpr[ints]
+                dest = AARCH64.syscall_regs[ints] if kernel else AARCH64.arg_gpr[ints]  # syscall: x8, x0...
                 if self.leaf and self._still_read(c.args[k:], dest):  # a variable lives there (leaf)
                     v = self.value(a, t)
                     if not v.temp:
@@ -1197,7 +1200,11 @@ class _Fn:
         for dest, v in pending:  # every argument computed: their registers may be written
             self.emit("mov", RegOp(dest), RegOp(v.reg))
             self.release(v)
-        if tail:
+        if kernel:  # the number in x8, the arguments in x0-x5: read by svc, unnamed
+            note = f"{self.origin}  [appel système : le noyau, que le simulateur ne voit pas]"
+            reads = AARCH64.syscall_regs[: len(c.args)]
+            self.out.append(IrInstr("svc", (ImmOp(0),), self.line, "svc #0", origin=note, reads=reads))
+        elif tail:
             self.emit("b", LabelOp(c.fn, extern=sig is None or sig.extern))
             self.out[-1] = dataclasses.replace(self.out[-1], tail=True)  # type: ignore[arg-type]
         elif c.via is not None:  # through a variable: blr, the address in a register

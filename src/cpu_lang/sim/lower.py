@@ -137,6 +137,7 @@ def _lower_one(instr: IrInstr, ua: Uarch) -> LoweredInstr:
     if sem.reads_flags:
         reg_srcs.append(FLAGS)
     reg_srcs.extend(sem.implicit_reads)
+    reg_srcs.extend(instr.reads)
 
     # Accesses wider than the datapath are split (Gracemont: a ymm load is two 128-bit loads).
     width = max((r.info.bits for r in regs if r.info.cls is RegClass.VEC), default=0)

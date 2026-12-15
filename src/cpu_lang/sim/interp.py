@@ -1087,6 +1087,11 @@ def execute(
                 )
             returns.append(pc + 1)
             nxt = labels[callee]
+        elif m in isa.SYSCALLS:
+            raise InterpError(
+                f"ligne {instr.line}: appel système exécuté : le noyau, dont le code n'est pas connu, "
+                "la boucle n'est pas simulée"
+            )
         elif m == "ret":
             if not returns:
                 nxt = None  # return from the function: the loop ends

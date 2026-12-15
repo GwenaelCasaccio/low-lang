@@ -150,6 +150,7 @@ class IrInstr:
     # before a ret; g's ret returns to our caller (tailcall.py)
     tail: bool = False
     copy: int = 0  # the first load of a whole struct copy: its size in bytes (copies_per_iter)
+    reads: tuple[str, ...] = ()  # read without being named, by this one alone (syscall: its arguments)
 
 
 @dataclass(frozen=True)

@@ -644,6 +644,19 @@ def arg_locations(params: tuple[s.Param, ...]) -> dict[str, str | int]:
     return out
 
 
+# syscall(n, a1, ..., a6) -> i64: a Linux system call, declared by sema.front when a function
+# calls it and none is named so. Its arguments go in the kernel's registers (Target.syscall_regs),
+# and only Target.syscall_writes is lost: not a call, an instruction (syscall / svc #0).
+SYSCALL = s.Function(
+    "syscall", (s.Param("n", "u64", 0),), (), 0, ret="i64", extern=True, variadic=True, module="(builtin)"
+)
+SYSCALL_ARGS = 6
+
+
+def is_syscall(f: s.Function | None) -> bool:
+    return f is not None and f.extern and f.name == "syscall" and f.module == "(builtin)"
+
+
 def _variadic_params(low: Lowerer, call: s.FnCall, fixed: int, line: int) -> tuple[s.Param, ...]:
     """The arguments after the `...` of a variadic function, typed by themselves: a constant is
     an i64, a variable its type. Like C, a float goes as an f64 (no f32: write f64(x))."""
@@ -747,8 +760,11 @@ def allocate(
     noreturn: frozenset[str] = frozenset(),
     held: int = 1,
     free_params: bool = False,
+    aligned: bool | None = None,
 ) -> Allocation:
     """`clobbered`: registers that the functions f calls may write; used only when nothing else is free.
+    `aligned`: rsp 16-aligned at the calls (a frame); `strict` by default, False when the only
+    calls are system calls (the kernel does not use our stack).
     `strict` (f makes typed calls): a variable live across a call is not in a register that
     this call writes: its arguments, its result and what the callee writes (`call_writes`,
     by callee; `clobbered` for a callee it does not name). A parameter that arrives in one is
@@ -981,7 +997,9 @@ def allocate(
         saves_end = max(saves_end, offset)
     end = saves_end
     # a frame when spills cannot use the red zone, or for typed calls (rsp aligned, stack arguments)
-    frame = (bool(spilled or sizes) and (bool(callees(f)) or end > RED_ZONE)) or strict
+    frame = (bool(spilled or sizes) and (bool(callees(f)) or end > RED_ZONE)) or (
+        strict if aligned is None else aligned
+    )
     if frame:  # rsp 16-aligned at the calls: return address + pushes + frame = 0 mod 16
         total = outgoing + end
         out.frame = total + (8 - (total + 8 * len(out.saved)) % 16) % 16
@@ -3718,6 +3736,10 @@ def lower_call(
         at_least = "au moins " if callee.variadic else ""
         fn.error(line, f"{call.fn} attend {at_least}{len(callee.params)} argument(s), {len(call.args)} donné(s)")
         return []
+    kernel = is_syscall(callee)
+    if kernel and len(call.args) > 1 + SYSCALL_ARGS:
+        fn.error(line, f"syscall : le numéro et au plus {SYSCALL_ARGS} arguments, {len(call.args) - 1} donnés")
+        return []
     loaded: list[str] = []
     # the variable receiving the result is written by the call: while the arguments load, its
     # register may hold a temporary (unless an argument reads that variable)
@@ -3730,8 +3752,15 @@ def lower_call(
             fn.spare.add(spare)
     try:
         params = callee.params + _variadic_params(low, call, len(callee.params), line)
-        places = arg_locations(params)
-        if callee.variadic and any(isinstance(places[p.name], int) for p in params[len(callee.params) :]):
+        if kernel:  # the number, then the arguments: in the kernel's registers, none on the stack
+            places: dict[str, str | int] = {p.name: r for p, r in zip(params, X86_64.syscall_regs, strict=False)}
+        else:
+            places = arg_locations(params)
+        if (
+            callee.variadic
+            and not kernel
+            and any(isinstance(places[p.name], int) for p in params[len(callee.params) :])
+        ):
             raise low.fail(f"{call.fn}: trop d'arguments variadiques (au-delà des registres : non géré)")
         typed: list[tuple[s.Expr, Type, str | int]] = []
         for p, a in zip(params, call.args, strict=True):
@@ -3790,20 +3819,27 @@ def lower_call(
             slot = MemOp("rsp", None, 1, place + 8 * len(fn.alloc.saved) + fn.alloc.frame, "qword")
             low.emit("mov", slot, RegOp(sized(tmp.info.canonical, RegClass.GPR, 64)))
             low.release(tmp)
-        if callee.variadic:  # System V: al = number of vector registers used by a variadic call
-            vectors = sum(1 for _, t, place in typed if isinstance(place, str) and t.cls is RegClass.VEC)
-            if vectors:
-                low.emit("mov", RegOp("eax"), ImmOp(vectors))
-            else:
-                low.emit("xor", RegOp("eax"), RegOp("eax"))
-        results = results_of(callee.ret)
-        label = LabelOp(
-            call.fn, callee.extern, noreturn=callee.ret == NORETURN, results=tuple(results) if results else ()
-        )
-        if target_op is not None:
-            ir = IrInstr("call", (target_op,), line, f"call {call.fn}", origin=f"{origin}  [appel indirect]")
+        if kernel:
+            ir = IrInstr(
+                "syscall", (), line, "syscall",
+                origin=f"{origin}  [appel système : le noyau, que le simulateur ne voit pas ; rcx, r11 écrasés]",
+                reads=X86_64.syscall_regs[1 : len(call.args)],
+            )  # fmt: skip
         else:
-            ir = IrInstr("call", (label,), line, f"call {call.fn}", origin=origin)
+            if callee.variadic:  # System V: al = number of vector registers used by a variadic call
+                vectors = sum(1 for _, t, place in typed if isinstance(place, str) and t.cls is RegClass.VEC)
+                if vectors:
+                    low.emit("mov", RegOp("eax"), ImmOp(vectors))
+                else:
+                    low.emit("xor", RegOp("eax"), RegOp("eax"))
+            results = results_of(callee.ret)
+            label = LabelOp(
+                call.fn, callee.extern, noreturn=callee.ret == NORETURN, results=tuple(results) if results else ()
+            )
+            if target_op is not None:
+                ir = IrInstr("call", (target_op,), line, f"call {call.fn}", origin=f"{origin}  [appel indirect]")
+            else:
+                ir = IrInstr("call", (label,), line, f"call {call.fn}", origin=origin)
         fn.track(ir)
         low.out.append(ir)
     except _LoweringError:
