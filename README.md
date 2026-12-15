@@ -4223,7 +4223,8 @@ contre 1 c par élément en scalaire. Formes acceptées : `while (i < n && a[i] 
 sur f32 / f64 (les six comparaisons), `==` / `!=` sur i32 / u32 (`vpcmpeqd`, la clé
 diffusée par `vmovd` + `vpbroadcastd`), et `==` / `!=` sur u8 / i8 : **32 octets par test**
 (`vpcmpeqb`, `vpmovmskb`, la clé diffusée par `vpbroadcastb` ; une constante, `s[i] == 32`,
-passe d'abord par une variable). Pour `==`, le masque est inversé par un seul
+passe d'abord par une variable), et sur i64 / u64 (4 par test : `vpcmpeqq`, `vmovmskpd` ;
+2 sur NEON, `cmeq .2d`). Pour `==`, le masque est inversé par un seul
 `xor edx, 0xffffffff` (32 bits : la constante tient dans l'instruction). Simulé sur 4096
 octets : 128 itérations, 1,8 c par vecteur sur Golden Cove (`vpmovmskb` : 4 c de latence,
 p0) et 2,8 sur Gracemont (9 c), contre 1 et 1,2 c **par octet** en scalaire. Le simulateur
