@@ -178,11 +178,11 @@ cfor_stmt: expect* "for" "(" simple ";" bcond ";" simple ")" block _NL
 
 call_stmt: NAME "(" [arg ("," arg)*] ")" _NL        // f(a, n): result ignored
          | NAME "(" [arg ("," arg)*] ")" "?" _NL -> try_stmt  // check(x)?: the failure returned, the value dropped
-         | CALL_MODE NAME "(" [expr ("," expr)*] ")" _NL -> mode_call_stmt
+         | CALL_MODE NAME "(" [arg ("," arg)*] ")" _NL -> mode_call_stmt
 // inline f(a) / noinline f(a): this call copied, or not, whatever @inline says; inline call f
 CALL_MODE.2: "inline" | "noinline"
 return_stmt: "return" [expr] _NL
-           | "return" TAIL NAME "(" [expr ("," expr)*] ")" _NL -> tail_return
+           | "return" TAIL NAME "(" [arg ("," arg)*] ")" _NL -> tail_return
            | "return" "(" expr ("," expr)+ ")" _NL -> return_tuple   // return (q, r)
 // return tail f(a): the call is the function's last act, a jump (tailcall.py)
 TAIL.2: /tail(?=[ \t]+[A-Za-z_])/
@@ -221,7 +221,7 @@ MULOP: "*" | "/" | "%"
      | INDEX_OPEN [expr] ".." [expr] "]" -> range_index  // a[lo..hi], a[lo..], a[..hi], a[..]: a slice
      | NAME "(" [arg ("," arg)*] ")" -> call    // hsum(v), max(a, b), f(a, n): a function of the program
      | NAME "(" [arg ("," arg)*] ")" "?" -> try_call  // parse(s)?: Ok's value, or Err returned (regunions.py)
-     | CALL_MODE NAME "(" [expr ("," expr)*] ")" -> mode_call  // inline f(a): this call copied (inline.py)
+     | CALL_MODE NAME "(" [arg ("," arg)*] ")" -> mode_call  // inline f(a): this call copied (inline.py)
      | PTR_CAST expr ")"            -> ptr_cast   // ptr<f32>(p): the same address, other elements
      | PTR_TYPE                     -> ptr_type   // size_of(ptr<f32>): a type as an argument
      | GENERIC_TYPE                 -> ptr_type   // size_of(Vec<u64>): a generic struct or union, alone in ()
