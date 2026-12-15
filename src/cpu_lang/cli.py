@@ -634,6 +634,12 @@ def bench(  # noqa: PLR0917 - typer maps parameters to CLI options
             raise typer.Exit(2)
         defined = against_mod.c_functions(reference)
         chosen = [fn for fn in chosen if fn.name in defined or fn.vs_c]
+    for core in cores:
+        if (real := bench_mod.other_core(core)) is not None:
+            unchecked = (
+                "les contrats vs_c ne sont pas vérifiés" if against else "l'écart avec la simulation ne dit rien"
+            )
+            console.print(f"[yellow]⚠[/] cette machine a un {real}, pas un {core.name} : {unchecked}")
     results: list[bench_mod.BenchResult] = []
     wholes: list[bench_mod.WholeResult] = []
     for core in cores if not against else []:  # --against: two real runs compared, nothing simulated
@@ -675,6 +681,7 @@ def bench(  # noqa: PLR0917 - typer maps parameters to CLI options
         for f in programs[core.key].functions
         if against
         and any(f.name == c.name for c in chosen)
+        and bench_mod.other_core(core) is None
         and against_mod.contracts_for(f.vs_c, core.key)
         and (f.name, core.key) not in compared
     ]
@@ -738,6 +745,7 @@ def _measured_against(
     out: list[against_mod.Against] = []
     for core in cores:
         own = programs[core.key]  # its own variants
+        real = bench_mod.other_core(core)  # another Arm core: shown under its name, the contracts are not its own
         for fn in (f for f in own.functions if f.name in names):
             if fn.name not in defined:
                 err.print(f"[bold red]erreur:[/] {fn.name} : @expect(vs_c ...) mais rien de ce nom dans {reference}")
@@ -750,8 +758,8 @@ def _measured_against(
             except bench_mod.BenchError as e:
                 err.print(f"[dim]{fn.name} : non mesurée ({e})[/]")
                 continue
-            contracts = against_mod.contracts_for(fn.vs_c, core.key)
-            out.append(against_mod.Against(fn.name, core.name, core.key, mine, theirs, fast, contracts))
+            contracts = against_mod.contracts_for(fn.vs_c, core.key) if real is None else ()
+            out.append(against_mod.Against(fn.name, real or core.name, core.key, mine, theirs, fast, contracts))
     if out and TARGETS[cores[0].isa].emulator:
         console.print("[yellow]⚠[/] exécuté sous émulation (qemu) : ces rapports sont ceux de l'émulateur, pas du cœur")
     return out

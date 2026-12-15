@@ -693,6 +693,9 @@ rapport est contre **le meilleur des deux**, la comparaison la plus dure.
 - `bench/sort.cl` compare `std.sort` à `std::sort`, `std::stable_sort` et `qsort`. Sa référence est
   en C++ : `ref/<module>.cc` est prise quand il n'y a pas de `ref/<module>.c`, avec des fonctions
   `extern "C"`.
+- Sur aarch64, le cœur est lu dans `/proc/cpuinfo` (`CPU part`). Un autre cœur que le Neoverse N2
+  (les runners de GitHub ont parfois un V3) : les mesures portent son nom, et les contrats `vs_c`
+  ne sont pas vérifiés ; un avertissement le dit (#391).
 - `--markdown docs/std-contre-c.md` écrit le tableau du module, section par section (un module
   sur un cœur) ; `mise run std-contre-c` régénère le tout : [docs/std-contre-c.md](docs/std-contre-c.md).
 - `-d n=65536` change les `@data` pour la mesure seulement : un appel sur 4096 éléments dure

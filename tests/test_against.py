@@ -14,6 +14,7 @@ from cpu_lang.ir import Level
 from cpu_lang.modules import LIB
 from cpu_lang.parser import ParseError
 from cpu_lang.syntax import Expect
+from cpu_lang.uarch import UARCHS
 
 STD = LIB / "std"
 
@@ -173,3 +174,35 @@ def test_the_glibc_bench_has_a_twin_for_each_function() -> None:
     program, _ = _load(GLIBC, None, "x86_64")
     mine = {f.name for f in program.functions if f.vs_c and f.module is None}
     assert len(mine) == 16 and mine == against.c_functions(against.reference_for(GLIBC))
+
+
+@pytest.mark.parametrize(
+    ("parts", "real"),
+    [
+        (["0xd49", "0xd49"], None),
+        (["0xd84", "0xd84"], "Neoverse V3"),
+        (["0xabc"], "cœur Arm 0xabc"),
+        ([], None),
+    ],
+)
+def test_another_arm_core_is_recognized(parts: list[str], real: str | None) -> None:
+    """A GitHub arm runner is sometimes a Neoverse V3: the N2's contracts are not its own (#391)."""
+    cpuinfo = "".join(f"processor\t: {k}\nCPU part\t: {p}\n" for k, p in enumerate(parts))
+    assert bench.other_core(UARCHS["neoverse_n2"], cpuinfo) == real
+    assert bench.other_core(UARCHS["golden_cove"], cpuinfo) is None
+
+
+@pytest.mark.parametrize(("real", "code"), [(None, 1), ("Neoverse V3", 0)])
+def test_the_contracts_of_another_core_are_not_checked(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, real: str | None, code: int
+) -> None:
+    """A ratio of 2 against a contract of 1: refused on the N2, shown under its name on a V3."""
+    (tmp_path / "ref").mkdir()
+    (tmp_path / "ref" / "m.c").write_text("unsigned long f(unsigned long n) {\n    return n;\n}\n")
+    path = tmp_path / "m.cl"
+    path.write_text("@data(n = 8)\n@expect(vs_c <= 1)\nfn f(n: u64) -> u64 {\n    return n\n}\n")
+    monkeypatch.setattr(bench, "measure_against", lambda *_a, **_k: (200.0, 100.0, 100.0))
+    monkeypatch.setattr(bench, "other_core", lambda *_a: real)
+    res = CliRunner().invoke(app, ["bench", str(path), "--against", "--target", "aarch64"], env={"COLUMNS": "200"})
+    assert res.exit_code == code, res.output
+    assert ("Neoverse V3" in res.output) == (real is not None)

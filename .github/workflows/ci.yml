@@ -88,13 +88,17 @@ jobs:
 
   arm64:
     name: arm64 natif (Neoverse N2) · tests et mesure contre le simulateur
-    runs-on: ubuntu-24.04-arm  # Azure Cobalt 100 : des cœurs Neoverse N2
+    runs-on: ubuntu-24.04-arm  # Azure Cobalt 100 (Neoverse N2), parfois un Neoverse V3 : contrats non vérifiés (#391)
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v5
       - uses: jdx/mise-action@v3
       - name: CPU
-        run: lscpu | grep -E "Model name|Vendor ID|^CPU\(s\)|L1d|L2|L3" || true
+        run: |
+          lscpu | grep -E "Model name|Vendor ID|^CPU\(s\)|L1d|L2|L3" || true
+          echo "CORE=$(lscpu | sed -n 's/^Model name: *//p' | head -1)" >> "$GITHUB_ENV"
+          grep -q "CPU part.*0xd49" /proc/cpuinfo \
+            || echo "::warning::ce runner n'est pas un Neoverse N2 : mesures montrées, contrats vs_c non vérifiés"
       - run: uv sync --locked
       - name: Tests de vm.cl, regvm.cl, vec128.cl, search.cl (NEON), atomics.cl, locks.cl (LSE), hot.cl et luavm.cl, compilés et exécutés nativement
         run: |
@@ -107,7 +111,7 @@ jobs:
             COLUMNS=200 uv run cpu-lang bench "examples/$f.cl" --target aarch64 2>&1 | tee -a bench.txt
           done
           {
-            echo '### Neoverse N2 : simulé contre mesuré (cycles / itération)'
+            echo "### Neoverse N2 simulé contre $CORE mesuré (cycles / itération)"
             echo '```'
             grep -E "^ +[a-z_]+ +Neoverse|non mesurée" bench.txt
             echo '```'
