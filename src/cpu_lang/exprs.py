@@ -4643,6 +4643,7 @@ def _cond_with_registers(fn: _Fn, c: s.Cond) -> tuple[list[IrInstr], s.Cond, lis
             return None
         fn.types[tmp] = TYPES["u64"]
         load = IrInstr("mov", (RegOp(tmp), ImmOp(c.rhs.value)), c.line, f"mov {tmp}, {c.rhs.value}")
+        fn.track(load)
         return [*first[0], load], dataclasses.replace(first[1], rhs=s.Name(tmp)), [*first[2], tmp]
     instrs: list[IrInstr] = []
     temps: list[str] = []
