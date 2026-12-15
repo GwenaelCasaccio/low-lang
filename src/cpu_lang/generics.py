@@ -363,6 +363,9 @@ def instantiate(module: s.Module, builtin: frozenset[str]) -> s.Module:
     return _union_instances(done, types)
 
 
+NARROW = frozenset({"u8", "i8", "u16", "i16", "u32", "i32"})
+
+
 def _in_reductions(f: s.Function, closures: dict[str, s.Function]) -> s.Function:
     """In the body of a reduction, a closure's call replaced by its expression: the loop is
     generated from what it reads (`count(i in 0..n) p(a[i])`, p = |x| x > c: a[i] > c, in lanes).
@@ -388,7 +391,23 @@ def _in_reductions(f: s.Function, closures: dict[str, s.Function]) -> s.Function
             )
         return dataclasses.replace(r, body=body)
 
-    return dataclasses.replace(f, body=map_nodes(f.body, s.Reduction, reduction))
+    def narrowed(call: s.FnCall) -> object:
+        """Inside a larger expression, what f returns has the width of its type: f(x) >> 1."""
+        value = written(call)
+        ret = closures[call.fn].ret if call.fn in closures else None
+        return s.Convert(ret, value) if value is not call and ret in NARROW else value  # type: ignore[arg-type]
+
+    def loop(st: s.ForEach) -> s.ForEach:  # for i in 0..n { c[i] = f(a[i]) }: the same
+        body = [
+            dataclasses.replace(x, value=written(x.value))  # type: ignore[arg-type]
+            if isinstance(x, s.Assign) and not x.op and isinstance(x.value, s.FnCall)
+            else x
+            for x in st.body
+        ]
+        return dataclasses.replace(st, body=map_nodes(tuple(body), s.FnCall, narrowed))
+
+    body = map_nodes(map_nodes(f.body, s.Reduction, reduction), s.ForEach, loop)
+    return dataclasses.replace(f, body=body)
 
 
 def _union_instances(module: s.Module, types: frozenset[str]) -> s.Module:

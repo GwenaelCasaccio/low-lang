@@ -2313,11 +2313,21 @@ fn mul(a: ptr<f32>, b: ptr<f32>, c: ptr<f32>, n: u64) {
 Chaque instruction du corps passe par un registre visible, `i.v = a[i] * b[i] ; c[i] = i.v`
 (`vmovups`, `vmulps`, `vmovups` en mémoire), répétée U fois par itération avec 8 éléments de
 décalage ; le reste reprend le même corps en scalaire (`vmovss`, `vmulss`). Même garde et même
-reste que pour `sum` (`tail = scalar` par défaut pour les flottants, `tail = none` sinon).
+reste que pour `sum`. `tail = mask` (flottants, x86-64) finit sous masque ; NEON n'a pas d'accès
+masqué, et finit en scalaire.
 
-- Le corps n'affecte que des éléments de pointeurs typés, tous du même type : `f32` (8 par
-  vecteur), `f64` (4), `u64`/`i64` (1 par itération, sans reste). `c[i] += a[i] * b[i]` devient
-  un `vfmadd231ps` ; `max(a[i], b[i])` un `vmaxps`.
+- Le corps n'affecte que des éléments de pointeurs typés, tous du même type. Par vecteur, sur
+  x86-64 puis sur aarch64 (NEON, #347) : `f32`, `u32`, `i32` 8 et 4 éléments ; `f64`, `u64`,
+  `i64` 4 et 2. `c[i] += a[i] * b[i]` devient un `vfmadd231ps` ; `max(a[i], b[i])` un `vmaxps`.
+- Les entiers se vectorisent pour `+ - & | ^`, et `*` sur 32 bits. Le reste va un élément à la
+  fois : 8 et 16 bits, un produit de 64 bits, un décalage, l'appel d'une fonction. Dès que le pas
+  dépasse un élément, `tail = scalar` est le défaut : rien n'est écrit après `n`.
+- Ce qu'aucun tour ne change est calculé une fois, puis copié dans chaque voie avant la boucle :
+  dans `a[i] * (k + k) + k`, `k + k` et `k` (`splat`).
+- Une closure appelée dans le corps (`c[i] = f(a[i])`, `comptime f: fn(T) -> T`) y est recopiée,
+  comme dans une réduction : la même boucle vectorielle.
+- `c[i] = a[i] + b[i]`, U = 2, simulé : `u64` passe de 0,67 à 0,21 cycle par élément sur Golden
+  Cove et de 1,00 à 0,50 sur Gracemont ; `u32`, refusé avant, y est à 0,10 et 0,25.
 - Hypothèse non vérifiée : les tableaux écrits ne recouvrent pas ceux qui sont lus (pas d'alias).
 - Testé sur la machine pour n de 0 à 1024, en vérifiant aussi que rien n'est écrit après n.
 
