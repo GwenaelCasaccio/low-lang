@@ -98,7 +98,11 @@ _ARRANGEMENT = {"f32": "4s", "i32": "4s", "i64": "2d", "f64": "2d", "u8": "16b"}
 _NARROW = {"16b": ("8h", "8b"), "4s": ("4s", "4h"), "2d": ("2d", "2s")}
 
 
-_RAW = frozenset({"cmeq", "fcmeq", "fcmgt", "fcmge", "mvn", "and", "orr", "shrn", "fmov", "rbit", "clz"})
+_RAW = frozenset({"cmeq", "fcmeq", "fcmgt", "fcmge", "mvn", "and", "orr", "shrn", "fmov", "rbit", "clz",
+                  "uaddw", "uaddw2", "saddw", "saddw2", "cmgt", "cmhi", "bit", "umov",
+                  *(f"{s_}{m}{v}" for s_ in "su" for m in ("max", "min") for v in ("", "v"))})  # fmt: skip
+_INT_LANES = ("i32", "i64")
+_VEC_INT = {"+": "add", "-": "sub", "&": "and", "|": "orr", "^": "eor"}  # lane by lane
 
 
 def _lanes(reg: str, t: Type) -> str:
@@ -466,6 +470,8 @@ class _Fn:
                 return self.convert(kind, arg, dest)
             case s.Call("popcount", arg):
                 return self.popcount(arg, dest)
+            case s.Call("hsum", arg) if _is_vec(vt := self.type_of(arg)) and vt is not None and vt.elem in _INT_LANES:
+                return self.int_hsum(arg, vt, dest)
             case s.FnCall():
                 ret = self.call(e)
                 reg = dest or self.temp()
@@ -474,6 +480,19 @@ class _Fn:
                     self.normalize(reg, ret)
                 return _Val(reg, dest is None)
         raise _not_yet(self.line, f"l'expression '{e}'")
+
+    def int_hsum(self, arg: _Expr, vt: Type, dest: str | None) -> _Val:
+        """The integer lanes added, into a general register: addp d16, v31.2d or addv s16, v31.4s,
+        then fmov (w: the upper half cleared)."""
+        _check_vec(vt, self.line)
+        v = self.value(arg, vt)
+        self.release(v)
+        x, out = self.temp(vt), dest or self.temp()
+        wide = vt.elem == "i64"
+        self.emit("addp" if wide else "addv", RegOp(("d" if wide else "s") + x[1:]), RegOp(_lanes(v.reg, vt)))
+        self.emit("fmov", RegOp(out if wide else _w(out)), RegOp(("d" if wide else "s") + x[1:]))
+        self.release(_Val(x, True))
+        return _Val(out, dest is None)
 
     def popcount(self, arg: _Expr, dest: str | None) -> _Val:
         """Bits set in an integer. The N2 has no scalar popcount (CSSC's cnt comes with Armv8.9):
@@ -566,11 +585,11 @@ class _Fn:
                 reg = dest or self.temp(t)
                 self.emit("movi", RegOp(f"{reg}.2d"), ImmOp(0))
                 return _Val(reg, dest is None)
-            case s.BinOp("+", lhs, rhs) if _product(rhs) or _product(lhs):  # c + a * b: fmla
+            case s.BinOp("+", lhs, rhs) if t.elem in ("f32", "f64") and (_product(rhs) or _product(lhs)):  # fmla
                 prod, add = (rhs, lhs) if _product(rhs) else (lhs, rhs)
                 assert isinstance(prod, s.BinOp)
                 return self.fma(prod, add, t, dest)
-            case s.BinOp(op, lhs, rhs) if op in _FP_OPS:
+            case s.BinOp(op, lhs, rhs) if op in (_FP_OPS if t.elem in ("f32", "f64") else _VEC_INT):
                 if self.need(rhs) > self.need(lhs):
                     b = self.value(rhs, t)
                     a = self.value(lhs, t)
@@ -580,8 +599,12 @@ class _Fn:
                 self.release(a)
                 self.release(b)
                 out = dest or self.temp(t)
-                self.emit(_FP_OPS[op], RegOp(_lanes(out, t)), RegOp(_lanes(a.reg, t)), RegOp(_lanes(b.reg, t)))
+                m = _FP_OPS[op] if t.elem in ("f32", "f64") else _VEC_INT[op]
+                names = "16b" if m in ("and", "orr", "eor") else _ARRANGEMENT[t.elem or "f32"]
+                self.emit(m, RegOp(f"{out}.{names}"), RegOp(f"{a.reg}.{names}"), RegOp(f"{b.reg}.{names}"))
                 return _Val(out, dest is None)
+            case s.FloatLit():  # a constant in every lane
+                return self.vec_value(s.Call("splat", e), t, dest)
             case s.BinOp(op) if op in s.COMPARISONS:
                 raise _not_yet(self.line, f"le masque de comparaison '{e}' (fcmgt...)")
             case s.Index():
@@ -1535,6 +1558,24 @@ class _Fn:
             assert isinstance(ops[2], s.Imm)
             wide, narrow = _NARROW[_ARRANGEMENT[t.elem or "f32"]]
             self.emit("shrn", RegOp(f"{d}.{narrow}"), RegOp(f"{a}.{wide}"), ImmOp(ops[2].value))
+        elif mnemonic in {"uaddw", "saddw", "uaddw2", "saddw2"}:  # x's low (2: high) elements, widened
+            (d, _), (a, _), (b, _) = reg(ops[0]), reg(ops[1]), reg(ops[2])
+            half = "4s" if mnemonic.endswith("2") else "2s"
+            self.emit(mnemonic, RegOp(f"{d}.2d"), RegOp(f"{a}.2d"), RegOp(f"{b}.{half}"))
+        elif mnemonic == "bit":  # d's bits replaced by a's where the mask has ones
+            (d, _), (a, _), (b, _) = reg(ops[0]), reg(ops[1]), reg(ops[2])
+            self.emit("bit", RegOp(f"{d}.16b"), RegOp(f"{a}.16b"), RegOp(f"{b}.16b"))
+        elif mnemonic == "umov":  # one lane into a general register
+            (d, _), (a, _) = reg(ops[0]), reg(ops[1])
+            assert isinstance(ops[2], s.Imm)
+            self.emit("umov", RegOp(d), RegOp(f"{a}.d[{ops[2].value}]"))
+        elif mnemonic in {"smaxv", "uminv", "sminv", "umaxv"}:  # across the lanes, then out of the vector unit
+            (d, dt), (a, t) = reg(ops[0]), reg(ops[1])
+            x = self.temp(t)
+            self.emit(mnemonic, RegOp(f"s{x[1:]}"), RegOp(_lanes(a, t)))
+            self.emit("fmov", RegOp(_w(d)), RegOp(f"s{x[1:]}"))
+            self.normalize(d, dt)
+            self.release(_Val(x, True))
         elif mnemonic == "mvn":
             (d, _), (a, _) = reg(ops[0]), reg(ops[1])
             self.emit("mvn", RegOp(f"{d}.16b"), RegOp(f"{a}.16b"))

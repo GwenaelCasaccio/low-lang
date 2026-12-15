@@ -1,5 +1,5 @@
 """Reductions over integer arrays (#168): sum of u64 / i64 elements in i64x4 lanes on x86 (vpaddq,
-4 per vector), one by one on aarch64 (NEON has 128 bits); checked against the scalar loop on
+4 per vector), in i64x2 lanes on aarch64 (NEON, 128 bits); checked against the scalar loop on
 the machine (qemu for aarch64)."""
 
 from __future__ import annotations
@@ -87,9 +87,10 @@ def test_an_integer_sum_is_vectorized_on_x86() -> None:
     assert "vpsubq" in text[text.index("gaps:") :]
 
 
-def test_an_integer_sum_stays_scalar_on_aarch64() -> None:
-    text = aarch64.generate(_program(AARCH64), "s.cl")  # NEON: 128 bits, no i64x4
-    assert "add x" in text and ".2d" not in text
+def test_an_integer_sum_has_two_lanes_on_aarch64() -> None:
+    text = aarch64.generate(_program(AARCH64), "s.cl")
+    body = text[text.index("total:") : text.index("total_slice:")]
+    assert body.count(".2d, v") >= 4 and "addp d" in body  # 4 accumulators, then hsum
 
 
 def test_the_vector_sum_is_faster_in_the_model() -> None:
