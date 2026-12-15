@@ -169,6 +169,16 @@ def test_select_is_a_csel() -> None:
     assert not any(c.startswith("b.") for c in code)
 
 
+@needs_cc
+def test_two_constants_compare_unsigned(tmp_path: Path) -> None:
+    """Found by fuzzing (seed 2322): 1 - 3 is folded to -2, 2^64 - 2 for a comparison."""
+    path = tmp_path / "c.cl"
+    path.write_text("fn f() -> u64 {\n    return select(1 <= (1 - 3), 7, 9)\n}\n"
+                    'test "c" {\n    var r: u64 = f()\n    assert(r == 7)\n}\n')  # fmt: skip
+    outcomes, *_ = testing.run(path)
+    assert outcomes and all(o.ok for o in outcomes), outcomes
+
+
 def test_a_comparison_is_an_argument_of_select_only() -> None:
     with pytest.raises(ParseError, match="une comparaison en argument s'écrit dans select"):
         parser.parse("fn f(x: u64) -> u64 {\n    return g(x < 3)\n}\n")
