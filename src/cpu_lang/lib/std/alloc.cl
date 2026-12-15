@@ -1,0 +1,309 @@
+// std.alloc : un allocateur écrit dans le langage, sur mmap, sans la libc (#273).
+//
+//   import std.alloc
+//   var h: Heap
+//   heap_init(&h, 1 << 30)                          // un plafond : 1 Gio pour ce tas
+//   var o: Option<ptr<Node>> = alloc(Node, &h, 100) // None si le plafond ou le noyau refuse
+//   match (o.tag) { Option.Some => { ... } else => { ... } }
+//   var p: ptr<Node> = alloc_or_exit(Node, &h, 100) // un script : s'arrêter, écrit exprès
+//   dealloc(Node, &h, p, 100)                       // avec le nombre d'éléments, comme alloué
+//   heap_release(&h)                                // tout rendre au noyau
+//
+// Décisions (#273) : le tas est explicite (rien de global, un tas par thread sans verrou) ;
+// libérer redonne la taille (pas d'en-tête caché devant le bloc) ; l'échec est rendu, jamais un
+// arrêt caché : un module qui dépasse le plafond de son tas reçoit None, le reste continue.
+//
+// Classes de taille : 16 o de 16 à 256 (classes 1 à 16 ; 0 o : la classe 0, 16 o), 64 o de 320
+// à 4096 (17 à 76), puis 8, 16, 32 et 64 Kio (77 à 80). Une liste libre par classe : un bloc
+// libéré garde l'adresse du suivant dans ses 8 premiers octets. alloc reprend le dernier libéré
+// de sa classe (encore dans le cache), sinon découpe la tranche en cours (1 Mio, demandée à
+// mmap). Au-delà de 64 Kio, un bloc a son propre mmap, rendu par munmap. Un bloc est aligné sur
+// la plus grande puissance de 2 qui divise sa classe, au plus 64 : 16 pour les petits, 64 dès
+// 64 o. Le chemin rapide : la classe, une lecture de la tête, une lecture du suivant, une
+// écriture ; dealloc : la classe, une lecture, deux écritures.
+
+import std.sys
+import std.option
+
+const HEAP_CLASSES = 81
+const HEAP_SMALL = 65536            // au-delà : un mmap par bloc
+const HEAP_CHUNK = 1048576          // une tranche, découpée en blocs
+const HEAP_MAX_BYTES = 72057594037927936   // 2^56 : n * taille ne déborde pas
+
+struct Heap {
+    heads: ptr<u64>   // la tête de la liste libre de chaque classe (0 : vide), dans sa propre page
+    next: u64         // la prochaine adresse libre de la tranche en cours
+    end: u64          // la fin de la tranche
+    chunks: u64       // la dernière tranche (chacune garde l'adresse de la précédente)
+    mapped: u64       // octets demandés au noyau par ce tas
+    limit: u64        // son plafond
+}
+
+// Un tas vide, qui ne demandera pas plus de `limit` octets au noyau. 0 : la page de ses
+// listes libres refusée.
+fn heap_init(h: ptr<Heap>, limit: u64) -> bool {
+    var page: i64 = sys_mmap(ptr<u8>(0), 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0)
+    h[0].next = 0
+    h[0].end = 0
+    h[0].chunks = 0
+    h[0].limit = limit
+    if (page < 0) {
+        h[0].heads = ptr<u64>(0)
+        h[0].mapped = 0
+        return 0
+    }
+    h[0].heads = ptr<u64>(page)       // mmap rend des pages à zéro : toutes les listes vides
+    h[0].mapped = 4096
+    return 1
+}
+
+// La classe d'une taille en octets (jusqu'à HEAP_SMALL).
+@inline
+fn heap_class(bytes: u64) -> u64 {
+    if (bytes <= 256) {
+        return (bytes + 15) >> 4
+    }
+    if (bytes <= 4096) {
+        return ((bytes + 63) >> 6) + 12
+    }
+    var c: u64 = 77
+    var size: u64 = 8192
+    while (size < bytes) {
+        size = size << 1
+        c += 1
+    }
+    return c
+}
+
+fn heap_class_size(c: u64) -> u64 {
+    if (c == 0) {
+        return 16
+    }
+    if (c <= 16) {
+        return c << 4
+    }
+    if (c <= 76) {
+        return (c - 12) << 6
+    }
+    return 1 << (c - 64)
+}
+
+// Le chemin lent d'une petite classe : un bloc découpé dans la tranche, une tranche neuve si
+// elle est épuisée. 0 : le plafond ou le noyau refuse.
+fn _heap_carve(h: ptr<Heap>, c: u64) -> u64 {
+    var size: u64 = heap_class_size(c)
+    var align: u64 = size & (0 - size)
+    if (align > 64) {
+        align = 64
+    }
+    var at: u64 = h[0].next + align - 1
+    at = at & (0 - align)
+    if (at + size > h[0].end) {
+        if (h[0].mapped + HEAP_CHUNK > h[0].limit) {
+            return 0
+        }
+        var m: i64 = sys_mmap(ptr<u8>(0), HEAP_CHUNK, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0)
+        if (m < 0) {
+            return 0
+        }
+        h[0].mapped += HEAP_CHUNK
+        var chunk: ptr<u64> = ptr<u64>(m)
+        chunk[0] = h[0].chunks        // la tranche précédente, pour heap_release
+        h[0].chunks = u64(m)
+        h[0].end = u64(m) + HEAP_CHUNK
+        at = u64(m) + 64              // les 64 premiers octets : l'en-tête de la tranche
+    }
+    h[0].next = at + size
+    return at
+}
+
+// Un gros bloc : ses propres pages. 0 : le plafond ou le noyau refuse.
+fn _heap_map(h: ptr<Heap>, bytes: u64) -> u64 {
+    var size: u64 = (bytes + 4095) & (0 - 4096)
+    if (h[0].mapped + size > h[0].limit) {
+        return 0
+    }
+    var m: i64 = sys_mmap(ptr<u8>(0), size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0)
+    if (m < 0) {
+        return 0
+    }
+    h[0].mapped += size
+    return u64(m)
+}
+
+fn _heap_unmap(h: ptr<Heap>, p: u64, bytes: u64) {
+    var size: u64 = (bytes + 4095) & (0 - 4096)
+    sys_munmap(ptr<u8>(p), size)
+    h[0].mapped -= size
+}
+
+// Le chemin lent : n trop grand, un gros bloc, ou une classe dont la liste libre est vide.
+fn _alloc_slow(comptime T: type, h: ptr<Heap>, n: u64) -> Option<ptr<T>> {
+    if (n > HEAP_MAX_BYTES / size_of(T)) {
+        return Option.None
+    }
+    var bytes: u64 = n * size_of(T)
+    var p: u64 = 0
+    if (bytes > HEAP_SMALL) {
+        p = _heap_map(h, bytes)
+    } else {
+        p = _heap_carve(h, heap_class(bytes))
+    }
+    if (p == 0) {
+        return Option.None
+    }
+    return Option.Some(ptr<T>(p))
+}
+
+// n éléments de T, alignés (voir plus haut) ; leur contenu n'est pas remis à zéro, sauf la
+// première fois qu'une page sert (mmap). None : n trop grand, le plafond du tas ou le noyau.
+// Le chemin rapide reprend le dernier bloc libéré de la classe ; le reste part en appel terminal.
+fn alloc(comptime T: type, h: ptr<Heap>, n: u64) -> Option<ptr<T>> {
+    if (n > HEAP_SMALL / size_of(T)) {
+        return tail _alloc_slow(T, h, n)
+    }
+    var c: u64 = heap_class(n * size_of(T))
+    var heads: ptr<u64> = h[0].heads
+    var p: u64 = heads[c]
+    if (p == 0) {
+        return tail _alloc_slow(T, h, n)
+    }
+    var block: ptr<u64> = ptr<u64>(p)
+    heads[c] = block[0]           // le suivant devient la tête
+    return Option.Some(ptr<T>(p))
+}
+
+// Rendre un bloc à son tas, avec le nombre d'éléments donné à alloc.
+fn dealloc(comptime T: type, h: ptr<Heap>, p: ptr<T>, n: u64) {
+    if (n > HEAP_SMALL / size_of(T)) {
+        return tail _heap_unmap(h, u64(p), n * size_of(T))
+    }
+    var c: u64 = heap_class(n * size_of(T))
+    var heads: ptr<u64> = h[0].heads
+    var block: ptr<u64> = ptr<u64>(p)
+    block[0] = heads[c]
+    heads[c] = u64(p)
+}
+
+// Pour un script : s'arrêter si la mémoire manque, écrit exprès à l'appel.
+fn alloc_or_exit(comptime T: type, h: ptr<Heap>, n: u64) -> ptr<T> {
+    var o: Option<ptr<T>> = alloc(T, h, n)
+    if (o.tag == Option.None) {
+        sys_write(2, "std.alloc: mémoire refusée (plafond du tas ou noyau)\n", 55)
+        sys_exit_group(12)
+    }
+    return o.Some
+}
+
+// Tout rendre au noyau : les tranches et la page des listes. Les gros blocs (> 64 Kio) encore
+// alloués restent à libérer par dealloc.
+fn heap_release(h: ptr<Heap>) {
+    var c: u64 = h[0].chunks
+    while (c != 0) {
+        var chunk: ptr<u64> = ptr<u64>(c)
+        var prev: u64 = chunk[0]
+        sys_munmap(ptr<u8>(c), HEAP_CHUNK)
+        h[0].mapped -= HEAP_CHUNK
+        c = prev
+    }
+    sys_munmap(ptr<u8>(h[0].heads), 4096)
+    h[0].heads = ptr<u64>(0)
+    h[0].mapped = 0
+    h[0].chunks = 0
+    h[0].next = 0
+    h[0].end = 0
+}
+
+// --- tests (cpu-lang test src/cpu_lang/lib/std/alloc.cl) ---
+
+struct _Pair {
+    a: u64
+    b: u64
+}
+
+test "les classes couvrent chaque taille" {
+    var bytes: u64 = 0
+    while (bytes <= HEAP_SMALL) {
+        var c: u64 = heap_class(bytes)
+        assert(c < HEAP_CLASSES)
+        assert(heap_class_size(c) >= bytes)
+        if (c > 1) {
+            assert(heap_class_size(c - 1) < bytes)   // la plus petite classe qui tient
+        }
+        bytes += 1
+    }
+}
+
+test "un bloc libéré resservi en premier, aligné" {
+    var h: Heap
+    assert(heap_init(&h, 1 << 30))
+    var o: Option<ptr<_Pair>> = alloc(_Pair, &h, 1)
+    assert(o.tag == Option.Some)
+    var p: ptr<_Pair> = o.Some
+    assert((u64(p) & 15) == 0)
+    p[0].a = 7
+    var q: ptr<_Pair> = alloc_or_exit(_Pair, &h, 1)
+    assert(u64(q) != u64(p))
+    dealloc(_Pair, &h, p, 1)
+    var r: ptr<_Pair> = alloc_or_exit(_Pair, &h, 1)
+    assert(u64(r) == u64(p))
+    var w: ptr<u64> = alloc_or_exit(u64, &h, 100)      // 800 o : une classe de 64
+    assert((u64(w) & 63) == 0)
+    heap_release(&h)
+}
+
+test "mille blocs distincts, écrits puis relus" {
+    var h: Heap
+    assert(heap_init(&h, 1 << 30))
+    var table: ptr<u64> = alloc_or_exit(u64, &h, 1000)
+    var i: u64 = 0
+    while (i < 1000) {
+        var b: ptr<u64> = alloc_or_exit(u64, &h, i + 1)
+        var j: u64 = 0
+        while (j <= i) {
+            b[j] = i
+            j += 1
+        }
+        table[i] = u64(b)
+        i += 1
+    }
+    i = 0
+    while (i < 1000) {
+        var back: ptr<u64> = ptr<u64>(table[i])
+        assert(back[0] == i)
+        assert(back[i] == i)
+        dealloc(u64, &h, back, i + 1)
+        i += 1
+    }
+    heap_release(&h)
+}
+
+test "un gros bloc a ses pages, rendues par dealloc" {
+    var h: Heap
+    assert(heap_init(&h, 1 << 30))
+    var big: ptr<u8> = alloc_or_exit(u8, &h, 1000000)
+    big[999999] = 1
+    assert(h.mapped == 4096 + 1003520)
+    dealloc(u8, &h, big, 1000000)
+    assert(h.mapped == 4096)
+    heap_release(&h)
+}
+
+test "le plafond rend None, le tas reste utilisable" {
+    var h: Heap
+    assert(heap_init(&h, 1 << 21))                       // 2 Mio
+    var o: Option<ptr<u8>> = alloc(u8, &h, 3000000)
+    assert(o.tag == Option.None)
+    var huge: Option<ptr<u64>> = alloc(u64, &h, 72057594037927936)
+    assert(huge.tag == Option.None)
+    var small: Option<ptr<u8>> = alloc(u8, &h, 100)
+    assert(small.tag == Option.Some)
+    var n: u64 = 0
+    var last: Option<ptr<u8>> = alloc(u8, &h, 60000)
+    while (last.tag == Option.Some) {                    // une tranche de 1 Mio, puis None
+        n += 1
+        last = alloc(u8, &h, 60000)
+    }
+    assert(n == 15)    // (1 Mio - en-tête - 112 o) / 64 Kio ; une 2e tranche dépasserait 2 Mio
+    heap_release(&h)
+}
