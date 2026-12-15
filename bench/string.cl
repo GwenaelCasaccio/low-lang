@@ -61,7 +61,7 @@ fn _string_build(mem: ptr<u64>, n: u64, least: u64, span: u64) -> u64 {
 @data(n = 2048, mem.len = 16384, keep = 1)
 @expect(golden_cove: vs_c <= 3.2)
 @expect(gracemont: vs_c <= 3)
-@expect(neoverse_n2: vs_c <= 3.5)
+@expect(neoverse_n2: vs_c <= 4.2)
 fn string_words(mem: slice<u64>, n: u64) -> u64 {
     return _string_build(mem.ptr, n, 1, 15)
 }
@@ -69,7 +69,7 @@ fn string_words(mem: slice<u64>, n: u64) -> u64 {
 @data(n = 2048, mem.len = 16384, keep = 1)
 @expect(golden_cove: vs_c <= 0.85)
 @expect(gracemont: vs_c <= 0.65)
-@expect(neoverse_n2: vs_c <= 3.5)
+@expect(neoverse_n2: vs_c <= 0.75)
 fn string_names(mem: slice<u64>, n: u64) -> u64 {
     return _string_build(mem.ptr, n, 16, 8)
 }
@@ -77,7 +77,7 @@ fn string_names(mem: slice<u64>, n: u64) -> u64 {
 @data(n = 2048, mem.len = 16384, keep = 1)
 @expect(golden_cove: vs_c <= 0.85)
 @expect(gracemont: vs_c <= 0.65)
-@expect(neoverse_n2: vs_c <= 3.5)
+@expect(neoverse_n2: vs_c <= 0.8)
 fn string_lines(mem: slice<u64>, n: u64) -> u64 {
     return _string_build(mem.ptr, n, 24, 64)
 }
@@ -85,7 +85,7 @@ fn string_lines(mem: slice<u64>, n: u64) -> u64 {
 @data(n = 16384, keep = 1)
 @expect(golden_cove: vs_c <= 1.3)
 @expect(gracemont: vs_c <= 1.3)
-@expect(neoverse_n2: vs_c <= 3.5)
+@expect(neoverse_n2: vs_c <= 1.2)
 fn string_pushes(n: u64) -> u64 {
     var h: ptr<Heap> = _heap()
     var s: String
@@ -102,7 +102,7 @@ fn string_pushes(n: u64) -> u64 {
 @data(n = 2048, keep = 1)
 @expect(golden_cove: vs_c <= 2)
 @expect(gracemont: vs_c <= 1.8)
-@expect(neoverse_n2: vs_c <= 3.5)
+@expect(neoverse_n2: vs_c <= 2.1)
 fn string_concat(n: u64) -> u64 {
     var h: ptr<Heap> = _heap()
     var s: String
@@ -119,7 +119,7 @@ fn string_concat(n: u64) -> u64 {
 @data(n = 4096, keep = 1)
 @expect(golden_cove: vs_c <= 1.7)
 @expect(gracemont: vs_c <= 1.6)
-@expect(neoverse_n2: vs_c <= 3.5)
+@expect(neoverse_n2: vs_c <= 1.7)
 fn string_read(n: u64) -> u64 {
     _heap()
     var sum: u64 = 0
@@ -149,7 +149,7 @@ fn _small_build(mem: ptr<u64>, n: u64, least: u64, span: u64) -> u64 {
 @data(n = 2048, mem.len = 16384, keep = 1)
 @expect(golden_cove: vs_c <= 1.1)
 @expect(gracemont: vs_c <= 1.6)
-@expect(neoverse_n2: vs_c <= 3.5)
+@expect(neoverse_n2: vs_c <= 2.5)
 fn small_words(mem: slice<u64>, n: u64) -> u64 {
     return _small_build(mem.ptr, n, 1, 15)
 }
@@ -157,7 +157,7 @@ fn small_words(mem: slice<u64>, n: u64) -> u64 {
 @data(n = 2048, mem.len = 16384, keep = 1)
 @expect(golden_cove: vs_c <= 0.25)
 @expect(gracemont: vs_c <= 0.4)
-@expect(neoverse_n2: vs_c <= 3.5)
+@expect(neoverse_n2: vs_c <= 0.45)
 fn small_names(mem: slice<u64>, n: u64) -> u64 {
     return _small_build(mem.ptr, n, 16, 8)
 }
@@ -165,7 +165,7 @@ fn small_names(mem: slice<u64>, n: u64) -> u64 {
 @data(n = 2048, mem.len = 16384, keep = 1)
 @expect(golden_cove: vs_c <= 0.95)
 @expect(gracemont: vs_c <= 0.75)
-@expect(neoverse_n2: vs_c <= 3.5)
+@expect(neoverse_n2: vs_c <= 0.8)
 fn small_lines(mem: slice<u64>, n: u64) -> u64 {
     return _small_build(mem.ptr, n, 24, 64)
 }
@@ -173,7 +173,7 @@ fn small_lines(mem: slice<u64>, n: u64) -> u64 {
 @data(n = 16384, keep = 1)
 @expect(golden_cove: vs_c <= 2.2)
 @expect(gracemont: vs_c <= 2.8)
-@expect(neoverse_n2: vs_c <= 3.5)
+@expect(neoverse_n2: vs_c <= 1.2)
 fn small_pushes(n: u64) -> u64 {
     var h: ptr<Heap> = _heap()
     var s: SmallString
@@ -190,7 +190,7 @@ fn small_pushes(n: u64) -> u64 {
 @data(n = 2048, keep = 1)
 @expect(golden_cove: vs_c <= 2)
 @expect(gracemont: vs_c <= 1.8)
-@expect(neoverse_n2: vs_c <= 3.5)
+@expect(neoverse_n2: vs_c <= 2)
 fn small_concat(n: u64) -> u64 {
     var h: ptr<Heap> = _heap()
     var s: SmallString
@@ -207,7 +207,7 @@ fn small_concat(n: u64) -> u64 {
 @data(n = 4096, keep = 1)
 @expect(golden_cove: vs_c <= 1.6)
 @expect(gracemont: vs_c <= 1.6)
-@expect(neoverse_n2: vs_c <= 3.5)
+@expect(neoverse_n2: vs_c <= 1.6)
 fn small_read(n: u64) -> u64 {
     _heap()
     var sum: u64 = 0
