@@ -2,9 +2,10 @@
 
 A module is a .cl file. `import a.b` looks for a/b.cl next to the importing file, then in the
 library shipped with cpu-lang (cpu_lang/lib: the standard library, `std.*`). Its functions,
-externs, structs and globals join the program under their own names (one flat namespace, as in
-C): a name defined twice is an error. `import std.mem as mem` keeps them apart: its functions
-and globals are `mem.alloc_f32`, `mem.X` (also inside the module), only its externs (C
+schedules (`schedule sum_f32 = sum(T = f32)`), externs, structs and globals join the program
+under their own names (one flat namespace, as in C): a name defined twice is an error.
+`import std.mem as mem` keeps them apart: its functions and globals are `mem.alloc_f32`,
+`mem.X` (also inside the module), only its externs (C
 symbols: malloc) and structs stay global. Its tests are not imported, nor the globals only they
 use. Each module is checked on its own first, so that an error in it is reported in its own
 file. Imported functions are compiled and linked, but `sim` only
@@ -79,13 +80,16 @@ def _prefixed(sub: s.Module, alias: str) -> s.Module:
     from cpu_lang.comptime import local_names  # noqa: PLC0415
 
     names = {f.name: f"{alias}.{f.name}" for f in sub.functions}
-    names |= {g.name: f"{alias}.{g.name}" for g in sub.globals}
+    names |= {sc.name: f"{alias}.{sc.name}" for sc in sub.schedules}
+    types = {x.name for x in sub.structs} | {x.name for x in sub.enums}  # global, and the tags with them: Option.None
+    names |= {g.name: f"{alias}.{g.name}" for g in sub.globals if g.name.rpartition(".")[0] not in types}
     functions = [
         replace(_renamed(f, names, local_names(f)), name=names[f.name], module=f.module or alias) for f in sub.functions
     ]
-    globals_ = [replace(g, name=names[g.name]) for g in sub.globals]
+    globals_ = [replace(g, name=names.get(g.name, g.name)) for g in sub.globals]
     tests = [_renamed(t, names, frozenset()) for t in sub.tests]
-    return replace(sub, functions=functions, globals=globals_, tests=tests)
+    schedules = [replace(sc, name=names[sc.name], function=names.get(sc.function, sc.function)) for sc in sub.schedules]
+    return replace(sub, functions=functions, schedules=schedules, globals=globals_, tests=tests)
 
 
 def _renamed[T](node: T, names: dict[str, str], local: frozenset[str] | set[str]) -> T:
@@ -122,13 +126,22 @@ def _merge(into: s.Module, sub: s.Module, name: str, line: int, path: Path) -> N
         return ModuleError(f"import {name} : {kind} '{what}' est déjà défini(e)", line)
 
     functions = {f.name for f in into.functions}
+    schedules = {sc.name for sc in into.schedules}
     for f in sub.functions:
+        if f.name in schedules:
+            raise clash("la fonction", f.name)
         origin = f.module or name
         if any(g.name == f.name and g.module == origin and g.only == f.only for g in into.functions):
             continue  # the same module reached twice (this file imports std.mem, and so does b)
         if f.name in functions and not any(g.name == f.name and g.module == origin for g in into.functions):
             raise clash("la fonction", f.name)
         into.functions.append(replace(f, module=origin, source=f.source or str(path)))
+    for sc in sub.schedules:
+        if sc in into.schedules:
+            continue  # the same module reached twice
+        if sc.name in functions or sc.name in schedules:
+            raise clash("la fonction", sc.name)
+        into.schedules.append(sc)
     externs = {f.name: f for f in into.externs}
     for f in sub.externs:
         if f.name in functions:

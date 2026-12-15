@@ -42,7 +42,7 @@ def resolve(module: s.Module) -> s.Module:
         if any(st.name == d.name for st in module.structs) or any(e.name == d.name for e in module.enums):
             raise DistinctError(f"type {d.name} : déjà le nom d'une struct ou d'une enum", d.line)
     structs = {st.name: dict(st.fields) for st in module.structs}
-    sigs = {f.name: f for f in (*module.functions, *module.externs)}
+    sigs = module.signatures()
     globals_ = {g.name: (f"[{g.kind}; {g.count}]" if g.count is not None else g.kind) for g in module.globals}
     functions = [_Fn(bases, structs, sigs, globals_, f).function() for f in module.functions]
     tests = []

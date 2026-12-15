@@ -41,7 +41,7 @@ def _pointer(kind: str) -> bool:
 
 def check(module: s.Module) -> s.Module:
     """The module, its `mut` parameters marked noalias; BorrowError on the first violation."""
-    functions = {f.name: f for f in (*module.functions, *module.externs)}
+    functions = module.signatures()
     if not any(p.mut for f in functions.values() for p in f.params):
         return module
     for f in module.functions:

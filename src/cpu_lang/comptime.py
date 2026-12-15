@@ -130,10 +130,12 @@ def expand(module: s.Module) -> s.Module:
             bad = next(k for k, v in sc.args if isinstance(v, str) and k in params)
             raise ComptimeError(f"schedule {sc.name}: '{bad}' est une constante entière de {f.name}", sc.line)
         body = _with_globals(_block(f.body, consts, numbers, _params(f)), module.globals, f)
-        if sc.expects:
-            body = _replace_expects(body, sc.expects)
+        ratio = tuple(e for e in sc.expects if e.metric == "vs_c")  # of the whole call: the function's
+        if loops := tuple(e for e in sc.expects if e.metric != "vs_c"):
+            body = _replace_expects(body, loops)
+        expects = (*(e for e in f.expects if e.metric != "vs_c" or not ratio), *ratio)
         functions.append(  # other constants: other costs
-            dataclasses.replace(f, name=sc.name, body=body, same_as=None, base_only=False)
+            dataclasses.replace(f, name=sc.name, body=body, expects=expects, same_as=None, base_only=False)
         )
     functions = [f for f in functions if not f.base_only]  # a generic's instance made for its schedules alone
     return dataclasses.replace(module, functions=functions, schedules=[])
@@ -406,6 +408,7 @@ def _block(
         return _block(body, scope, None, decls, modes)
 
     for st in stmts:
+        st = _unwidened(st, decls) if isinstance(st, s.Reduction) else st  # noqa: PLW2901
         match st:
             case s.Reduction() if modes[-1] == "check" and _int_sum(st, decls):
                 out.extend(block(_checked_sum(st, env, decls), env))
@@ -606,6 +609,16 @@ def _with_expects(stmts: list[s.Stmt], expects: tuple[s.Expect, ...]) -> list[s.
             new, done = dataclasses.replace(st, then=(dataclasses.replace(st.then[0], expects=expects),)), True
         out.append(new)
     return out
+
+
+def _unwidened(r: s.Reduction, decls: dict[str, str]) -> s.Reduction:
+    """`s = sum(...) u64(a[i])`, s a u64 and a of u32: the sum of a[i], which widens by itself,
+    in lanes (_int32_sum). The same for i64 and i32."""
+    body = r.body
+    if r.kind != "sum" or not isinstance(body, s.Convert) or body.kind != decls.get(r.target):
+        return r
+    widens = (body.kind, _int_element(body.arg, decls)) in (("u64", "u32"), ("i64", "i32"))
+    return dataclasses.replace(r, body=body.arg) if widens else r
 
 
 def _int_sum(r: s.Reduction, decls: dict[str, str]) -> bool:
@@ -1220,6 +1233,33 @@ def _neon_count(
     return tuple(out)
 
 
+def _narrow_count(r: s.Reduction, env: Env, elem: str) -> tuple[s.Stmt, ...]:
+    """count over 8 or 16 bit elements: one by one, without a branch (setcc, cset, then an add)."""
+    line, target = r.line, s.Name(r.target)
+    _unroll(r.options, env, "count", line)
+    if _tail_option(r.options, "scalar", "count", line) == "none" or not isinstance(r.body, s.BinOp):
+        raise ComptimeError("count: sur 8 ou 16 bits, une comparaison et tail = scalar", line)
+    lo, hi = _operand(r.lo, env, line), _operand(r.hi, env, line)
+    one = s.Name(f"{r.target}.e")
+    out: list[s.Stmt] = [
+        s.VarDecl(r.var, "u64", line, init=lo),
+        s.Assign(target, "", s.Imm(0), line),
+        s.VarDecl(one.ident, "bool", line, init=s.Imm(0)),
+    ]
+    body: list[s.Stmt] = []
+    sides = [r.body.lhs, r.body.rhs]
+    for k, side in enumerate(sides):
+        if isinstance(side, s.Index):  # loaded first: the comparison is made on 64 bits
+            x = s.Name(f"{r.target}.{'xy'[k]}")
+            out.append(s.VarDecl(x.ident, elem, line, init=s.Imm(0)))
+            body.append(s.Assign(x, "", side, line))
+            sides[k] = x
+    body += [s.Assign(one, "", s.BinOp(r.body.op, *sides), line),
+             s.Assign(target, "+", s.Convert("u64", one), line)]  # fmt: skip
+    out += _with_expects([_rest(tuple(body), r.var, hi, ("count", line))], r.expects)
+    return tuple(out)
+
+
 def _count(r: s.Reduction, env: Env, decls: dict[str, str], *, wide: bool) -> tuple[s.Stmt, ...]:
     """`k = count(i in 0..n, unroll = U) a[i] > b[i]`: number of elements where the comparison holds.
 
@@ -1248,6 +1288,10 @@ def _count(r: s.Reduction, env: Env, decls: dict[str, str], *, wide: bool) -> tu
     if r.var in decls:
         raise ComptimeError(f"count: l'indice '{r.var}' est déjà une variable", line)
     elems = {pt.pointee for b in _bases(r.body) if (pt := type_of(decls.get(b, ""))) is not None and pt.pointee}
+    if len(elems) == 1 and elems <= {"u8", "i8", "u16", "i16"} and via == "lanes":
+        (narrow,) = elems
+        assert narrow is not None
+        return _narrow_count(r, env, narrow)
     if len(elems) != 1 or not elems <= {"f32", "f64"}:
         found = ", ".join(sorted(e for e in elems if e)) or "aucun tableau typé"
         raise ComptimeError(

@@ -335,6 +335,12 @@ class _Fn:
             return exprs.indirect_signature(c)
         return self.signatures.get(c.fn)
 
+    def one_result(self, c: s.FnCall) -> None:
+        """A call used as a value: a function with several results needs `a, b = f(x)`."""
+        sig = self.signature(c)
+        if sig is not None and exprs.ret_kinds(sig.ret) is not None:
+            raise UnsupportedError(self.line, f"{c.fn} renvoie {sig.ret} : reçois-les tous, `a, b = {c}`")
+
     def normalize(self, reg: str, t: Type) -> None:
         """Back to the width of t, extended to 64 bits: what a narrow value always is at rest."""
         if t.width == 64 or reg == "xzr":
@@ -473,6 +479,7 @@ class _Fn:
             case s.Call("hsum", arg) if _is_vec(vt := self.type_of(arg)) and vt is not None and vt.elem in _INT_LANES:
                 return self.int_hsum(arg, vt, dest)
             case s.FnCall():
+                self.one_result(e)
                 ret = self.call(e)
                 reg = dest or self.temp()
                 self.emit("mov", RegOp(reg), RegOp("x0"))
@@ -556,6 +563,7 @@ class _Fn:
             case s.Convert(kind, arg):
                 return self.convert(kind, arg, dest)
             case s.FnCall():
+                self.one_result(e)
                 self.call(e)
                 reg = dest or self.temp(t)
                 self.emit("fmov", RegOp(_view(reg, t)), RegOp(_view("v0", t)))

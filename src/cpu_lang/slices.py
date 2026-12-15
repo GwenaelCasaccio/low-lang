@@ -61,7 +61,7 @@ def len_name(name: str) -> str:
 
 def rewrite(module: s.Module) -> s.Module:
     """Every slice of the module as its two parts. Raises SliceError (the first error found)."""
-    sigs = {f.name: f for f in [*module.functions, *module.externs]}
+    sigs = module.signatures()
     if not _uses_slices(module):
         return module
     for st in module.structs:
@@ -461,6 +461,33 @@ class _Fn:
             self.site(line, e, f"R2 : un test avant la boucle ({bound} <= {e.base}.len)")
         return self.hoist(ks, lo, hi, line)
 
+    def fills_a_pair(self, callee: s.Function, args: tuple[Any, ...]) -> bool:
+        """sum(f32, xs), here sum__f32(xs): an instance of a generic called with fewer arguments
+        than it has parameters, a slice in the place of a pair `a: ptr<T>, n: u64` (generics.py
+        has checked which)."""
+        return callee.instance is not None and len(args) < len(callee.params) and any(
+            isinstance(a, (s.Range, s.StrLit)) or (isinstance(a, s.FnCall) and a.fn == "slice")
+            or (isinstance(a, s.Name) and a.ident in self.slices)
+            for a in args
+        )  # fmt: skip
+
+    def pairs(self, call: s.FnCall, callee: s.Function, line: int) -> s.FnCall:
+        """Each slice as the pointer and the length it is, where the parameters are `ptr<T>, u64`."""
+        params = callee.params
+        out: list[s.Expr] = []
+        for a in call.args:
+            k = len(out)
+            pair = k + 1 < len(params) and params[k].kind.startswith("ptr<") and params[k + 1].kind == "u64"
+            slice_ = isinstance(a, (s.Range, s.StrLit, s.Name)) and (
+                not isinstance(a, s.Name) or a.ident in self.slices
+            )
+            if pair and (slice_ or (isinstance(a, s.FnCall) and a.fn == "slice")):
+                p, n = self.value(a, line)
+                out += [self.expr(p, line), self.expr(n, line)]
+            else:
+                out.append(self.expr(a, line))
+        return replace(call, args=tuple(out))
+
     def receive(self, name: str, call: s.Expr, line: int) -> s.Assign:
         return s.Assign(s.Values((s.Name(ptr_name(name)), s.Name(len_name(name)))), "", self.expr(call, line), line)
 
@@ -536,6 +563,8 @@ class _Fn:
                     else:
                         out.append(self.expr(a, line))
                 return replace(e, args=tuple(out))
+            case s.FnCall(fn, args) if (callee := self.sigs.get(fn)) is not None and self.fills_a_pair(callee, args):
+                return self.pairs(e, callee, line)
             case s.FnCall("slice", _) if "slice" not in self.sigs:
                 raise self.error(line, f"{e} : une tranche, seulement dans var, =, return ou un argument slice<T>")
             case s.Range():

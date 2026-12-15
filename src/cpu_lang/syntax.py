@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import dataclasses
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 
 @dataclass(frozen=True)
@@ -1004,6 +1004,15 @@ class Module:
     interfaces: list[Interface] = field(default_factory=list)  # `interface Shape { ... }` (generics.py)
     impls: list[Impl] = field(default_factory=list)  # `impl Shape for Circle { ... }` (generics.py)
     generic_uses: list[tuple[str, int]] = field(default_factory=list)  # Option<u64>: (Option, line), generics.py
+
+    def signatures(self) -> dict[str, Function]:
+        """What a call may name: the functions, the externs, and the schedules, each with the
+        signature of the function it comes from (it becomes one itself in comptime.expand)."""
+        found = {f.name: f for f in (*self.functions, *self.externs)}
+        for sc in self.schedules:
+            if (base := found.get(sc.function)) is not None:
+                found.setdefault(sc.name, replace(base, name=sc.name))
+        return found
 
 
 def misplaced_atomic(stmt: object) -> str | None:
