@@ -225,6 +225,12 @@ fn dot(a: ptr, b: ptr, n: u64) {        // a → rdi, b → rsi, n → rdx (ABI 
   le `cmov` est sur la chaîne de dépendances : le simulateur le montre. `cmov` ne prend pas
   d'immédiat, une constante (`min(x, 100)`) passe par un registre. Les vecteurs d'entiers
   n'ont pas encore `min` / `max` (`vpminud`…).
+- **`select(c, x, y)`** : `x` si la comparaison `c` tient, sinon `y`, entre entiers ou pointeurs :
+  `at = select(y < x, mid, at)`. Toujours `cmp` et `cmov` (`csel` sur aarch64), jamais un saut :
+  **les deux valeurs sont calculées**. `c` est une comparaison ou un `bool` ; entre flottants, elle
+  passe par un `bool` (`setcc`). Une comparaison ne s'écrit en argument que là. À préférer à un `if`
+  quand le hasard décide (recherche binaire) ; un saut bien prédit coûte moins qu'un `cmov` sur la
+  chaîne de dépendances. Pas encore sur des flottants (`vblendv`, `fcsel`).
 - **`splat(x)`** : un scalaire `f32`/`f64` copié dans toutes les voies (`vbroadcastss ymm, xmm`,
   ou depuis la mémoire si `x` est en pile : le port de load diffuse).
 - **Allocation** : les paramètres typés prennent les registres System V dans l'ordre ; les
@@ -681,6 +687,8 @@ rapport est contre **le meilleur des deux**, la comparaison la plus dure.
 - `bench/mem_glibc.cl` compare `std.mem` à `memcpy`, `memset`, `memcmp` et `memchr` de la glibc,
   pour 16 o, 256 o, 4 Kio et 1 Mio. Rien n'est simulé par `--against` : deux exécutions réelles.
 - `bench/vec_closures.cl` compare `map`, `zip` et `scan` à la même boucle en C.
+- `bench/search.cl` compare `std.search` à `std::lower_bound`, `std::partition`, `std::unique`,
+  `std::reverse` et `std::rotate`.
 - `bench/sort.cl` compare `std.sort` à `std::sort`, `std::stable_sort` et `qsort`. Sa référence est
   en C++ : `ref/<module>.cc` est prise quand il n'y a pas de `ref/<module>.c`, avec des fonctions
   `extern "C"`.
@@ -2829,7 +2837,7 @@ deux cœurs, et l'interpréteur du simulateur les calcule : une boucle sur les b
 | champs de bits BMI1/2 | `andn`, `blsr`, `blsi`, `blsmsk`, `bzhi`, `pdep`, `pext` | `x & (x - 1)` en une instruction ; `pdep` / `pext` : 3 c sur p1 (les deux cœurs) |
 | balayages | `lzcnt`, `bsf`, `bsr`, `bt` | `lzcnt` : log2 ; `bsf` / `bsr` gardent la destination si la source est nulle, donc la lisent (une dépendance de plus que `tzcnt` / `lzcnt`) |
 | octets | `bswap`, `sbb` | ordre des octets (données big-endian), retenue |
-| mémoire | `prefetcht0/1/2`, `prefetchnta`, `pause` | précharger sans rien écrire ; `pause` dans une attente active |
+| mémoire | `prefetcht0/1/2`, `prefetchnta`, `pause` | précharger sans rien écrire (sur aarch64 : `prfm pldl1keep, [p]`) ; `pause` dans une attente active |
 | vecteurs d'octets | `vpcmpgtb`, `vpaddb`, `vpsubb`, `vpminub`, `vpmaxub`, `vpshufb`, `vpsadbw` | `vpminub` + `vpcmpeqb` : un octet nul ou un intervalle ; `vpshufb` : une table de 16 entrées par voie (p1/p5, 1 c ; 2 uops sur Gracemont) |
 | autres vecteurs | `vpandn`, `vandnps`, `vptest`, `vpcmpeqq`, `vpsll/srl d/q`, `vpsrad`, `vpblendvb`, `vblendvps/pd`, `vsqrtps/pd/ss/sd`, `vroundps/pd`, `vcvtdq2ps`, `vcvttps2dq`, `vinsertf128`, `vinserti128`, `vperm2f128`, `vpermps`, `vpermd` | `vptest` : 6 c de latence jusqu'aux drapeaux (10 sur Gracemont), plus lent qu'un `vpmovmskb` + `test` |
 
@@ -4316,6 +4324,7 @@ coût par élément, pour le P-core et pour l'E-core**, vérifiés par
 |---|---|---|---|
 | `std.reduce` | `sum(T, a, n)`, `dot`, `sum_overflow` (→ `(T, bool)`), `min`, `max` (→ `Option<T>`), `argmin`, `argmax` (→ `Option<u64>`), `count`, `any`, `all` (une closure : `count(f32, xs, \|x\| x > 1.5)`) ; `T` : `f32`, `f64`, entiers de 8 à 64 bits. Instances nommées, avec contrats : `sum_f32`, `sum_f64`, `sum_u64`, `sum_u32`, `dot_f32`, `max_f32`, `min_f32` | 0,06 à 0,34 c/élém. (instances nommées) | 0,12 à 0,7 |
 | `std.vec` | `map(T, dst, a, n, \|x\| ...)`, `zip(T, dst, a, b, n, \|x, y\| ...)`, `scan(T, dst, a, n, init, \|acc, x\| ...)` : `T` `f32`, `f64`, entiers de 8 à 64 bits ; `@inline`, la boucle écrite à la main. `add_f32`, `mul_f32`, `fma_f32`, `copy_f32`, `add_f64`, avec contrats | 0,06 à 0,875 c/élém. | 0,16 à 1,0 |
+| `std.search` | `lower_bound(T, a, n, x)`, `upper_bound`, `partition_point(T, a, n, \|x\| ...)` : dans un tableau trié, un indice, `n` si rien ne convient ; aucun saut ne dépend des éléments, les deux milieux suivants sont préchargés au-delà de 16 Kio. `partition(T, a, n, \|x\| ...)` (ordre non gardé), `unique(T, a, n)` : rendent un nombre d'éléments, sans branchement. `reverse(T, a, n)`, `rotate(T, a, n, k)` : en vecteurs | [contre C++](docs/std-contre-c.md) | idem |
 | `std.sort` | `sort(T, a, n, tmp)` : radix, un octet par passe ; `T` : entiers de 8 à 64 bits, `f32`, `f64` (ordre total IEEE : -NaN, -inf, ..., -0.0, +0.0, ..., +inf, +NaN) ; `tmp` : `n` éléments donnés par l'appelant. `sort_by(T, a, n, \|x, y\| ...)` : pdqsort sur place, partition sans branchement. `stable_sort(T, a, n, tmp, \|x, y\| ...)` : fusion, les égaux gardent leur ordre | [contre C++](docs/std-contre-c.md) | idem |
 | `std.mem` | `copy(T, dst, src, n)`, `move` (chevauchement permis), `fill(T, dst, x, n)`, `compare(T, a, b, n)` (-1, 0 ou 1), `find(T, a, n, x)` (→ `Option<u64>`) ; `copy_u8`, `copy_u64` : écrit dans le langage, sans la libc | `copy`, `fill` : 64 o/cycle simulés | 26 et 32 o/cycle simulés |
 | `std.libc` | `malloc`, `calloc`, `aligned_alloc`, `realloc`, `free`, `memcpy`, `memmove`, `memset`, `memcmp` ; `alloc_f32`, `alloc_f64`, `alloc_u64`, `alloc_u8` (alignés sur 64 o, jamais NULL) : la mémoire de la libc, importée par `std.array`, `std.map` et `std.file` | libc | libc |
