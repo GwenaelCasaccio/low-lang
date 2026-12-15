@@ -25,7 +25,7 @@ needs_qemu = pytest.mark.skipif(
 @pytest.mark.parametrize("target", [pytest.param("x86_64", marks=needs_cc), pytest.param("aarch64", marks=needs_qemu)])
 def test_std_alloc_tests_pass(target: str) -> None:
     outcomes, _, _ = testing.run(ALLOC, target=target)
-    assert len(outcomes) == 6 and all(o.ok for o in outcomes), outcomes
+    assert len(outcomes) == 7 and all(o.ok for o in outcomes), outcomes
 
 
 NODE = """\
@@ -119,3 +119,26 @@ def test_a_program_allocating_without_the_libc(tmp_path: Path, target: str) -> N
     runner = AARCH64.emulator if target == "aarch64" else ()
     assert subprocess.run([*runner, str(exe)], check=False).returncode == 7
     assert b"libc.so" not in exe.read_bytes()
+
+
+@pytest.mark.parametrize(
+    ("target", "key"), [("x86_64", "golden_cove"), ("x86_64", "gracemont"), ("aarch64", "neoverse_n2")]
+)
+def test_the_fast_path_contract_holds(target: str, key: str) -> None:
+    """heap_churn: a block taken then given back, n times; the heap on a global, no system call."""
+    from cpu_lang import variants
+    from cpu_lang.sim import analyze_loop
+    from cpu_lang.target import TARGETS
+    from cpu_lang.uarch import UARCHS
+
+    ua = UARCHS[key]
+    module = parser.parse(ALLOC.read_text(), expand=False, base=ALLOC.parent)
+    module, _ = parser.select_variants(module, variants.Machine(target, ua.key))
+    program, diags = sema.analyze(parser.expand_module(module), target=TARGETS[target])
+    assert not [d for d in diags if d.level is Level.ERROR], diags
+    fn = program.function("heap_churn")
+    assert fn is not None
+    (loop,) = fn.loops()
+    report = analyze_loop(fn, loop, ua, program=program)
+    mine = [e for e in report.expects if e.expect.uarch == key]
+    assert len(mine) == 1 and mine[0].ok, report.expects

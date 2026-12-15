@@ -4221,7 +4221,7 @@ coût par élément, pour le P-core et pour l'E-core**, vérifiés par
 | `std.str` | `str_len`, `str_eq`, `str_hash` (FNV-1a), `str_find`, `str_parse_u64`, `str_copy`, `str_concat`, `str_from_u64`, `str_print` : des `slice<u8>` | `str_hash` 4 c/octet (dépendances) ; `str_find` 2 c, `str_eq` 2,5 c / 32 octets | 6 ; `str_find` 3, `str_eq` 3,5 / 32 |
 | `std.io` | `printf`, `puts`, `putchar`, `print_u64`, `print_i64`, `print_f32`, `print_f64` | libc | libc |
 | `std.sys` | `sys_read`, `sys_write`, `sys_openat`, `sys_close`, `sys_mmap`, `sys_mprotect`, `sys_munmap`, `sys_clock_gettime`, `sys_getpid`, `sys_exit_group` ; `AT_FDCWD`, `O_*`, `PROT_*`, `MAP_*`, `CLOCK_MONOTONIC` : le noyau Linux sans la libc (#272), une variante par cible pour les numéros | un appel système (le simulateur ne voit pas le noyau) | idem |
-| `std.alloc` | `Heap`, `heap_init(&h, plafond)`, `alloc(T, &h, n)` (→ `Option<ptr<T>>`), `dealloc(T, &h, p, n)`, `alloc_or_exit`, `heap_release` : un allocateur écrit dans le langage, sur `mmap`, sans la libc (#273). Un tas explicite (un par thread, sans verrou) ; libérer redonne la taille (pas d'en-tête devant le bloc) ; 81 classes de taille, une liste libre chacune ; au-delà de 64 Kio, un `mmap` par bloc. Le plafond du tas atteint, `alloc` rend None : un module qui s'emballe n'arrête pas les autres | réutiliser un bloc de 16 à 256 o : 21 instructions, sans pile ni appel ; le reste : un saut terminal vers le chemin lent | idem |
+| `std.alloc` | `Heap`, `heap_init(&h, plafond)`, `heap_init_in(&h, mem, octets)`, `alloc(T, &h, n)` (→ `Option<ptr<T>>`), `dealloc(T, &h, p, n)`, `alloc_or_exit`, `heap_release` : un allocateur écrit dans le langage, sur `mmap`, sans la libc (#273). Un tas explicite (un par thread, sans verrou) ; libérer redonne la taille (pas d'en-tête devant le bloc) ; 81 classes de taille, une liste libre chacune ; au-delà de 64 Kio, un `mmap` par bloc. Le plafond du tas atteint, `alloc` rend None : un module qui s'emballe n'arrête pas les autres | réutiliser un bloc de 16 à 256 o : 19 instructions, sans pile ni appel ; un bloc pris puis rendu : 10 cycles (13 sur Gracemont, 11,6 sur N2), contre glibc 2,2× plus rapide ; le reste : un saut terminal vers le chemin lent | idem |
 
 - Le nombre d'accumulateurs de chaque réduction vient d'`explore` : 4 pour `sum_f32` (latence 2
   du `vaddps`, 2 ports), 6 pour `dot_f32` (latence 4 du FMA), 8 pour `max_f32`.
@@ -4250,6 +4250,27 @@ coût par élément, pour le P-core et pour l'E-core**, vérifiés par
   (alignement, n de 1 à 729 éléments écrits puis relus).
 - **`size_of(T)`, `align_of(T)`** : constantes, comme C dispose le type (une struct, une
   union, `u32`, `f32x8`, `ptr`, `ptr<Node>`) : `size_of(Node)` devient `16` dans l'instruction.
+  Une expression de constantes qui le contient est pliée : `HEAP_SMALL / size_of(T)` est `4096`
+  dans l'instance pour `Node`, pas une division à l'exécution (un `udiv` sur aarch64).
+- **Allocateur** (`std.alloc`, #273) : écrit dans le langage, sur `mmap`, sans libc. Le tas
+  est explicite (`var h: Heap`, `heap_init(&h, plafond)`), libérer redonne la taille
+  (`dealloc(Node, &h, p, n)`), et `alloc(Node, &h, n)` rend un `Option<ptr<Node>>` : None quand
+  le plafond du tas ou le noyau refuse, jamais un arrêt caché (`alloc_or_exit` pour un script).
+  Un bloc repris de sa liste libre : 19 instructions, sans pile ; le chemin lent est un saut
+  terminal (`jmp _alloc_slow__Node`). `heap_init_in(&h, mem, octets)` pose un tas sur une
+  mémoire fournie, sans appel système : c'est ainsi que `heap_churn` porte un contrat par cœur
+  (Golden Cove ≤ 10,5 cycles par paire alloc/dealloc, Gracemont ≤ 13,5, Neoverse N2 ≤ 12),
+  que `cpu-lang bench` confirme à 1 % près. Contre la libc, sur un même cœur
+  (`examples/alloc_vs_malloc.c`, le meilleur de chacun en alternance) :
+
+  | cœur | `std.alloc` | glibc | jemalloc |
+  |---|---|---|---|
+  | Golden Cove | 6,2 à 6,8 ticks TSC | 13,9 à 14,7 (2,2×) | 10,0 à 10,3 (1,5×) |
+  | Gracemont | 13,0 | 24,1 à 26,2 (1,85×) | 26,1 (1,95×) |
+
+  C'est son cas le plus favorable (une taille, LIFO), et ce qu'il ne paie pas est voulu : pas
+  d'en-tête à relire (la taille est redonnée), pas de tas de thread à trouver ni de verrou (le
+  tas est passé). Un tas ne se partage pas entre threads.
 - **Arène** (`std.arena`) : un bloc pris à un tas de `std.alloc` (`arena_init(&ar, &h,
   octets)`, sans libc), puis `arena_alloc(Node, &ar, n)` arrondit, compare et additionne, et
   rend un `Option<ptr<Node>>` : None quand l'arène est pleine, rien ne s'arrête tout seul (#273).
@@ -5270,6 +5291,7 @@ src/cpu_lang/
 - [x] Liaison sans libc automatique quand aucun `extern fn` (`_start` ajouté en cpu-lang), `examples/cat.cl` (#272)
 - [x] `std.alloc` : allocateur sur `mmap`, tas explicite plafonné, `alloc` → `Option`, `dealloc` avec la taille (#273)
 - [x] `std.arena`, `std.pool` génériques sur le tas de `std.alloc`, l'échec rendu ; `std.str` suit (#273)
+- [x] Contrat du chemin rapide de `std.alloc` sur les trois cœurs, banc contre glibc et jemalloc (`examples/alloc_vs_malloc.c`) (#273)
 - [x] Indices calculés (`a[idx[i]]`, `d[v[0].len]`) et appels rangés dans un champ ou un élément :
   d'abord dans leur variable, montrée par l'assembleur
 - [x] `match` : table de sauts (relative, comme gcc) ou comparaisons ; saut indirect prédit (ITTAGE simplifié)

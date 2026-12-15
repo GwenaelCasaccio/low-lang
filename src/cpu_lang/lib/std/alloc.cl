@@ -57,6 +57,33 @@ fn heap_init(h: ptr<Heap>, limit: u64) -> bool {
     return 1
 }
 
+// Un tas sur une mémoire fournie (un tableau global, un bloc d'un autre tas), sans appel
+// système : les têtes des listes au début, le reste découpé en blocs. Il ne demande rien au
+// noyau (plafond 0) : plein, alloc rend None. Les gros blocs (> 64 Kio) sont refusés.
+// false (0) : moins de 1 Kio, ou mem pas aligné sur 8.
+fn heap_init_in(h: ptr<Heap>, mem: ptr<u8>, bytes: u64) -> bool {
+    var at: u64 = u64(mem)
+    h[0].chunks = 0
+    h[0].mapped = 0
+    h[0].limit = 0
+    if (bytes < 1024 || (at & 7) != 0) {
+        h[0].heads = ptr<u64>(0)
+        h[0].next = 0
+        h[0].end = 0
+        return 0
+    }
+    var heads: ptr<u64> = ptr<u64>(mem)
+    var c: u64 = 0
+    while (c < HEAP_CLASSES) {
+        heads[c] = 0
+        c += 1
+    }
+    h[0].heads = heads
+    h[0].next = (at + 648 + 63) & (0 - 64)   // après les 81 têtes de 8 o, à la ligne suivante
+    h[0].end = at + bytes
+    return 1
+}
+
 // La classe d'une taille en octets (jusqu'à HEAP_SMALL).
 @inline
 fn heap_class(bytes: u64) -> u64 {
@@ -216,7 +243,9 @@ fn heap_release(h: ptr<Heap>) {
         h[0].mapped -= bytes
         c = prev
     }
-    sys_munmap(ptr<u8>(h[0].heads), 4096)
+    if (h[0].mapped != 0) {             // la page des listes (heap_init_in : rien de demandé)
+        sys_munmap(ptr<u8>(h[0].heads), 4096)
+    }
     h[0].heads = ptr<u64>(0)
     h[0].mapped = 0
     h[0].chunks = 0
@@ -224,12 +253,37 @@ fn heap_release(h: ptr<Heap>) {
     h[0].end = 0
 }
 
-// --- tests (cpu-lang test src/cpu_lang/lib/std/alloc.cl) ---
-
 struct _Pair {
     a: u64
     b: u64
 }
+
+// Le contrat du chemin rapide : un bloc de 16 o pris puis rendu, n fois (après le premier
+// tour, la liste libre de sa classe le rend à chaque fois). Le tas est posé sur un tableau
+// global, sans appel système, pour que le simulateur suive tout depuis l'entrée. Le goulot : la tête de la liste, écrite par
+// dealloc puis relue par alloc au tour suivant (deux passages par la mémoire).
+global _CHURN: [u64; 1024]
+
+@data(n = 1000)
+fn heap_churn(n: u64) -> u64 {
+    var h: Heap
+    heap_init_in(&h, ptr<u8>(&_CHURN[0]), 8192)
+    var i: u64 = 0
+    var s: u64 = 0
+    @expect(golden_cove: cycles_per_iter <= 10.5)
+    @expect(gracemont: cycles_per_iter <= 13.5)
+    @expect(neoverse_n2: cycles_per_iter <= 12)
+    while (i < n) {
+        var o: Option<ptr<_Pair>> = alloc(_Pair, &h, 1)
+        var p: ptr<_Pair> = o.Some
+        s += u64(p)
+        dealloc(_Pair, &h, p, 1)
+        i += 1
+    }
+    return s
+}
+
+// --- tests (cpu-lang test src/cpu_lang/lib/std/alloc.cl) ---
 
 test "les classes couvrent chaque taille" {
     var bytes: u64 = 0
@@ -307,6 +361,30 @@ test "un petit plafond : une tranche à sa mesure" {
     assert(h.mapped == 65536)
     heap_release(&h)
     assert(h.mapped == 0)
+}
+
+global _REGION: [u64; 1024]             // 8 Kio
+
+test "un tas sur une mémoire fournie, sans noyau" {
+    var h: Heap
+    assert(heap_init_in(&h, ptr<u8>(&_REGION[0]), 8192))
+    var a: ptr<_Pair> = alloc_or_exit(_Pair, &h, 1)
+    var first: u64 = (u64(&_REGION[0]) + 648 + 63) & (0 - 64)
+    assert(u64(a) == first)
+    var n: u64 = 1
+    var o: Option<ptr<_Pair>> = alloc(_Pair, &h, 1)
+    while (o.tag == Option.Some) {
+        n += 1
+        o = alloc(_Pair, &h, 1)
+    }
+    assert(n == (u64(&_REGION[0]) + 8192 - first) / 16)   // tout découpé, puis None : rien au noyau
+    dealloc(_Pair, &h, a, 1)
+    var b: ptr<_Pair> = alloc_or_exit(_Pair, &h, 1)
+    assert(u64(b) == u64(a))
+    var big: Option<ptr<u8>> = alloc(u8, &h, 100000)
+    assert(big.tag == Option.None)
+    assert(h.mapped == 0)
+    heap_release(&h)
 }
 
 test "le plafond rend None, le tas reste utilisable" {
