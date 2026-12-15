@@ -398,7 +398,7 @@ def _block(
 
     for st in stmts:
         match st:
-            case s.Reduction() if _int_lanes(st, decls):  # x86: i64x4 lanes; NEON (128 bits): one by one
+            case s.Reduction() if _int_lanes(st, decls) or _float_lanes(st, decls):  # 256 bits; NEON: 128
                 wide, narrow = reduction(st, env, decls), reduction(st, env, decls, wide=False)
                 out.extend(_generated((s.Vectorized(block(wide, env), block(narrow, env), st.line),), st.line))
             case s.Reduction():
@@ -587,16 +587,26 @@ def _with_expects(stmts: list[s.Stmt], expects: tuple[s.Expect, ...]) -> list[s.
     return out
 
 
+def _float_lanes(r: s.Reduction, decls: dict[str, str]) -> bool:
+    """sum, max, min into an f32 / f64: vector accumulators, of the width of the target."""
+    return r.kind != "count" and decls.get(r.target) in ("f32", "f64")
+
+
 def _int_lanes(r: s.Reduction, decls: dict[str, str]) -> bool:
-    """Generated in integer lanes on x86, one by one on aarch64 (NEON has 128 bits): a sum of
-    u64 / i64 elements into a u64 / i64 (i64x4), a count of a comparison of integer elements."""
+    """Generated in integer lanes: a sum of u64 / i64 elements into a u64 / i64 (i64x4, NEON:
+    i64x2), of u32 / i32 elements into a u32 / i32 (i32x8, i32x4) or a u64 / i64, a max or a min,
+    a count of a comparison of integer elements (one by one on aarch64)."""
     if r.kind == "count":
         return _int_compare(r.body, decls) is not None
     if r.kind in ("max", "min"):
         return _int_element(r.body, decls) is not None and _int_element(r.body, decls) == decls.get(r.target)
     if r.kind == "sum" and decls.get(r.target) in ("u64", "i64") and _int_element(r.body, decls) in ("u32", "i32"):
         return True
-    return r.kind == "sum" and decls.get(r.target) in ("u64", "i64") and _int64_reads(r.body, decls)
+    return (
+        r.kind == "sum"
+        and (kinds := SAME_LANES.get(decls.get(r.target, ""))) is not None
+        and (_lane_reads(r.body, decls, kinds))
+    )
 
 
 def _int32_sum(r: s.Reduction, env: Env, decls: dict[str, str], *, wide: bool) -> tuple[s.Stmt, ...]:
@@ -605,7 +615,7 @@ def _int32_sum(r: s.Reduction, env: Env, decls: dict[str, str], *, wide: bool) -
     one vector, their low halves taken by vpand (2^32 - 1 in each 64-bit lane), their high
     halves by vpsrlq 32, both added to i64x4 accumulators (vpaddq). i32: each element's sign
     bit is flipped first (vpxor), which adds 2^31 to it; that much per element is taken back at
-    the end. aarch64 (not wide), and the remaining elements: one by one (mov / movsxd, add)."""
+    the end. The remaining elements: one by one (mov / movsxd, add). NEON: _neon_long_sum."""
     kind = _int_element(r.body, decls)
     assert kind in ("u32", "i32")
     line = r.line
@@ -621,7 +631,7 @@ def _int32_sum(r: s.Reduction, env: Env, decls: dict[str, str], *, wide: bool) -
     one = s.Assign(target, "+", r.body, line)
     out: list[s.Stmt] = [s.VarDecl(r.var, "u64", line, init=lo), s.Assign(target, "", s.Imm(0), line)]
     if not wide:
-        return (*out, _rest((one,), r.var, hi, ("sum", line)))
+        return (*out, *_neon_long_sum(r, kind, unroll, (lo, hi, tail)))
     name, step = r.target, 8 * unroll
     x, low, high = s.Name(f"{name}.x"), s.Name(f"{name}.lo"), s.Name(f"{name}.hi")
     mask, flip = s.Name(f"{name}.mask"), s.Name(f"{name}.flip")
@@ -663,6 +673,83 @@ def _int32_sum(r: s.Reduction, env: Env, decls: dict[str, str], *, wide: bool) -
     return tuple(out)
 
 
+def _tree(accs: list[s.Name], merge: Callable[[s.Name, s.Name], list[s.Stmt]]) -> list[s.Stmt]:
+    """The accumulators combined two by two into the first: log2(unroll) dependent steps."""
+    out: list[s.Stmt] = []
+    width = 1
+    while width < len(accs):
+        for k in range(0, len(accs), 2 * width):
+            if k + width < len(accs):
+                out += merge(accs[k], accs[k + width])
+        width *= 2
+    return out
+
+
+def _neon_long_sum(r: s.Reduction, kind: str, unroll: int, bounds: tuple[s.Operand, s.Operand, str]) -> list[s.Stmt]:
+    """u32 / i32 elements into a u64 / i64: uaddw and uaddw2 (saddw) add the two low, then the
+    two high elements of a vector to 64-bit lanes."""
+    lo, hi, tail = bounds
+    line, target = r.line, s.Name(r.target)
+    x, accs = s.Name(f"{r.target}.x"), [s.Name(f"{r.target}.{k}") for k in range(unroll)]
+    add = "uaddw" if kind == "u32" else "saddw"
+    out: list[s.Stmt] = [s.VarDecl(x.ident, "i32x4", line)]
+    out += [s.VarDecl(a.ident, "i64x2", line, init=s.Imm(0)) for a in accs]
+    body: list[s.Stmt] = []
+    for k, acc in enumerate(accs):
+        body += [s.Assign(x, "", _shift(r.body, r.var, 4 * k), line),
+                 s.Instr(add, (acc, acc, x), line), s.Instr(f"{add}2", (acc, acc, x), line)]  # fmt: skip
+    body.append(s.Assign(s.Name(r.var), "+", s.Imm(4 * unroll), line))
+    main = _guarded(tuple(body), var=r.var, lo=lo, hi=hi, step=4 * unroll, tail=tail, info=("sum", line))
+    out += _with_expects(main, r.expects)
+    out += _tree(accs, lambda a, b: [s.Assign(a, "+", b, line)])
+    out.append(s.Assign(target, "", s.Call("hsum", accs[0]), line))
+    if tail == "scalar":
+        out.append(_rest((s.Assign(target, "+", r.body, line),), r.var, hi, ("sum", line)))
+    return out
+
+
+def _neon_extreme(r: s.Reduction, kind: str, unroll: int, bounds: tuple[s.Operand, s.Operand, str]) -> list[s.Stmt]:
+    """max / min of integer elements in NEON lanes: smax / umax (smin / umin) for 32 bits, then
+    smaxv across the lanes. 64 bits have neither: a compare (cmgt / cmhi), and `bit`, which takes
+    the new elements where its mask is set; then the two lanes one by one (csel)."""
+    lo, hi, tail = bounds
+    line, what, target = r.line, r.kind, s.Name(r.target)
+    signed, narrow = kind.startswith("i"), kind.endswith("32")
+    vtype, lanes = ("i32x4", 4) if narrow else ("i64x2", 2)
+    x, m = s.Name(f"{r.target}.x"), s.Name(f"{r.target}.m")
+    accs = [s.Name(f"{r.target}.{k}") for k in range(unroll)]
+    out: list[s.Stmt] = [s.VarDecl(accs[0].ident, vtype, line, init=s.Call("splat", target))]
+    out += [s.VarDecl(a.ident, vtype, line, init=accs[0]) for a in accs[1:]]
+    out += [s.VarDecl(x.ident, vtype, line)] + ([] if narrow else [s.VarDecl(m.ident, vtype, line)])
+    op = ("s" if signed else "u") + what
+
+    def keep(acc: s.Name, other: s.Name) -> list[s.Stmt]:
+        if narrow:
+            return [s.Instr(op, (acc, acc, other), line)]
+        bigger, smaller = (other, acc) if what == "max" else (acc, other)
+        return [
+            s.Instr("cmgt" if signed else "cmhi", (m, bigger, smaller), line),
+            s.Instr("bit", (acc, other, m), line),
+        ]
+
+    body: list[s.Stmt] = []
+    for k, acc in enumerate(accs):
+        body += [s.Assign(x, "", _shift(r.body, r.var, k * lanes), line), *keep(acc, x)]
+    body.append(s.Assign(s.Name(r.var), "+", s.Imm(lanes * unroll), line))
+    main = _guarded(tuple(body), var=r.var, lo=lo, hi=hi, step=lanes * unroll, tail=tail, info=(what, line))
+    out += _with_expects(main, r.expects)
+    out += _tree(accs, keep)
+    if narrow:
+        out.append(s.Instr(f"{op}v", (target, accs[0]), line))
+    else:
+        high = s.Name(f"{r.target}.h")
+        out += [s.VarDecl(high.ident, kind, line, init=s.Imm(0)), s.Instr("fmov", (target, accs[0]), line),
+                s.Instr("umov", (high, accs[0], s.Imm(1)), line), s.Assign(target, what, high, line)]  # fmt: skip
+    if tail == "scalar":
+        out.append(_rest((s.Assign(target, what, r.body, line),), r.var, hi, (what, line)))
+    return out
+
+
 def _int_element(e: s.Expr, decls: dict[str, str]) -> str | None:
     """The element type of `a[i]` read from an integer array that fits in integer lanes."""
     from cpu_lang.exprs import type_of  # noqa: PLC0415
@@ -672,6 +759,16 @@ def _int_element(e: s.Expr, decls: dict[str, str]) -> str | None:
     return None
 
 
+def _narrow_extreme(r: s.Reduction, decls: dict[str, str]) -> bool:
+    """max / min of 8 or 16 bit elements into their own type: accumulators in general registers."""
+    from cpu_lang.exprs import type_of  # noqa: PLC0415
+
+    if not isinstance(r.body, s.Index) or r.body.field is not None:
+        return False
+    pt = type_of(decls.get(r.body.base, ""))
+    return pt is not None and pt.pointee in ("u8", "i8", "u16", "i16") and pt.pointee == decls.get(r.target)
+
+
 def _int_extreme(r: s.Reduction, env: Env, decls: dict[str, str], *, wide: bool) -> tuple[s.Stmt, ...]:
     """`m = max(i in 0..n) a[i]` over integer elements (m of the same type). AVX2 has no vpmaxuq,
     and the model knows no vpmaxud: a compare and a blend, the same for every width, vpcmpgtq +
@@ -679,7 +776,7 @@ def _int_extreme(r: s.Reduction, env: Env, decls: dict[str, str], *, wide: bool)
     Unsigned elements are compared with their sign bit flipped (vpxor): the accumulators keep the
     flipped form, flipped back once at the end. Like the float form: starts from the first
     element in every lane; the lanes are stored to a small stack array and reduced one by one
-    (cmov), then the remaining elements one by one. aarch64 (not wide): one by one."""
+    (cmov), then the remaining elements one by one. NEON: _neon_extreme."""
     kind = _int_element(r.body, decls)
     assert kind is not None
     line, what = r.line, r.kind
@@ -695,7 +792,7 @@ def _int_extreme(r: s.Reduction, env: Env, decls: dict[str, str], *, wide: bool)
     out: list[s.Stmt] = [s.VarDecl(r.var, "u64", line, init=lo), s.Assign(target, "", r.body, line)]
     one = s.Assign(target, what, r.body, line)
     if not wide:
-        return (*out, _rest((one,), r.var, hi, (what, line)))
+        return (*out, *_neon_extreme(r, kind, unroll, (lo, hi, tail)))
     vtype, lanes, q, sign, _ = INT_COUNT[kind]
     blend = "vblendvpd" if q == "q" else "vblendvps"
     name, step = r.target, lanes * unroll
@@ -860,10 +957,12 @@ def reduction(r: s.Reduction, env: Env, decls: dict[str, str], *, wide: bool = T
     """The statements of a reduction: index, accumulators, loops, combination.
 
     `i` counts elements. The result's type decides the shape:
-      f32 / f64 (scalar): vector accumulators s.0 .. s.(U-1) (f32x8 / f64x4: 256 bits), combined
+      f32 / f64 (scalar): vector accumulators s.0 .. s.(U-1) (f32x8 / f64x4: 256 bits; NEON,
+                          `wide` false: f32x4 / f64x2), combined
                           as a tree, then reduced across lanes (hsum, hmax, hmin) into s;
       f32x8 ...  (vector): s holds one partial result per lane (no horizontal step, no tail);
-      u64 / i64          : accumulators s, s.1 .. s.(U-1) (sum only).
+      u64, i64, u32, i32 : the same with integer lanes when every operand is an element read as
+                          is (_int_lanes), else accumulators s, s.1 .. s.(U-1) (sum only).
     `unroll` is the number of independent accumulators (separate dependency chains). With
     `tail = scalar` (default when the result is not a vector) the main loop is guarded and runs
     while a whole step remains; the remaining elements go through a scalar loop, one by one.
@@ -878,7 +977,8 @@ def reduction(r: s.Reduction, env: Env, decls: dict[str, str], *, wide: bool = T
         return _int_count(r, env, decls, wide=wide) if _int_compare(r.body, decls) else _count(r, env, decls)
     if what in ("max", "min") and _int_lanes(r, decls):
         return _int_extreme(r, env, decls, wide=wide)
-    if what == "sum" and _int_lanes(r, decls) and _int_element(r.body, decls) in ("u32", "i32"):
+    widened = decls.get(r.target) in ("u64", "i64") and _int_element(r.body, decls) in ("u32", "i32")
+    if what == "sum" and widened:
         return _int32_sum(r, env, decls, wide=wide)
     for key, _ in r.options:
         if key not in REDUCTION_OPTIONS:
@@ -891,8 +991,8 @@ def reduction(r: s.Reduction, env: Env, decls: dict[str, str], *, wide: bool = T
     if r.var in decls:
         raise ComptimeError(f"{what}: l'indice '{r.var}' est déjà une variable", line)
     vector = t.elem is not None and not t.scalar
-    if what != "sum" and t.elem not in ("f32", "f64"):
-        floats = "f32, f64, f32x8..., ou un entier lu d'un tableau du même type : u64, i64, u32, i32"
+    if what != "sum" and t.elem not in ("f32", "f64") and not _narrow_extreme(r, decls):
+        floats = "f32, f64, f32x8..., ou un entier lu d'un tableau du même type"
         raise ComptimeError(f"{what}: résultat flottant ({floats}), '{r.target}' est {t.name}", line)
     tail = _tail_option(r.options, "none" if vector else "scalar", what, line)
     if vector and tail == "scalar":
@@ -902,10 +1002,11 @@ def reduction(r: s.Reduction, env: Env, decls: dict[str, str], *, wide: bool = T
             line,
         )
     lo, hi = _operand(r.lo, env, line), _operand(r.hi, env, line)
-    lanes_int = wide and _int_lanes(r, decls)  # wide=False: the NEON form, one by one
-    if t.scalar or lanes_int:
-        acc_type = "i64x4" if lanes_int else "f32x8" if t.elem == "f32" else "f64x4"
-        lanes = 4 if lanes_int else 8 if t.elem == "f32" else 4
+    lanes_int = _int_lanes(r, decls)
+    if t.scalar or lanes_int:  # wide=False: the NEON form, 128 bits
+        elem = t.elem if t.scalar else f"i{t.width}"
+        lanes = (32 if wide else 16) // (4 if elem in ("f32", "i32") else 8)
+        acc_type = f"{elem}x{lanes}"
         accs = [f"{r.target}.{k}" for k in range(unroll)]
     else:
         acc_type = t.name
@@ -940,24 +1041,31 @@ def reduction(r: s.Reduction, env: Env, decls: dict[str, str], *, wide: bool = T
             if k + width < unroll
         )
         width *= 2
-    if horizontal:
+    if horizontal and t.name == "i32":  # the lanes' sum is 32 bits: its sign extended
+        out += [s.VarDecl(f"{r.target}.h", "u32", line, init=s.Call("hsum", s.Name(accs[0]))),
+                s.Assign(target, "", s.Convert("i32", s.Name(f"{r.target}.h")), line)]  # fmt: skip
+    elif horizontal:
         out.append(s.Assign(target, "", s.Call(f"h{what}", s.Name(accs[0])), line))
     if tail == "scalar" and step > 1:
         out.append(_rest((s.Assign(target, op, r.body, line),), r.var, hi, (what, line)))
     return tuple(out)
 
 
-def _int64_reads(e: s.Expr, decls: dict[str, str]) -> bool:
-    """Elements of u64 / i64 arrays, combined by + - & | ^ only: they add up in i64x4 lanes
-    (vpaddq, 4 per vector) as they would one by one (wrapping the same way)."""
+# the elements that add up into a variable in lanes of their own width, wrapping like one by one
+SAME_LANES = {"u64": ("u64", "i64"), "i64": ("u64", "i64"), "u32": ("u32", "i32"), "i32": ("u32", "i32")}
+
+
+def _lane_reads(e: s.Expr, decls: dict[str, str], kinds: tuple[str, ...]) -> bool:
+    """Elements of arrays of `kinds`, combined by + - & | ^ only: they add up in integer lanes
+    (vpaddq, vpaddd; add v.2d, v.4s) as they would one by one (wrapping the same way)."""
     from cpu_lang.exprs import type_of  # noqa: PLC0415
 
     match e:
         case s.Index(base, _, None):
             pt = type_of(decls.get(base, ""))
-            return pt is not None and pt.pointee in ("u64", "i64")
+            return pt is not None and pt.pointee in kinds
         case s.BinOp(op, lhs, rhs) if op in ("+", "-", "&", "|", "^"):
-            return _int64_reads(lhs, decls) and _int64_reads(rhs, decls)
+            return _lane_reads(lhs, decls, kinds) and _lane_reads(rhs, decls, kinds)
     return False
 
 

@@ -184,6 +184,12 @@ class A64Machine(_Machine):
         if any(isinstance(o, RegOp) and "." in o.name for o in ops):  # NEON: fadd v16.4s, faddp s0, v0.2s
             dest = ops[0]
             assert isinstance(dest, RegOp)
+            if m == "umov":  # umov x9, v16.d[1]: one lane into a general register
+                src = ops[1]
+                assert isinstance(src, RegOp)
+                high = self.lanes(src, 8, False)[1]
+                self.write(dest, high if isinstance(high, int) else None)
+                return
             self.fregs[dest.info.canonical] = None
             lanes = self._neon(instr)
             if lanes is None:
@@ -395,6 +401,8 @@ class A64Machine(_Machine):
             return size, (self.fregs.get(src.info.canonical),) * (16 // size)  # dup v.4s, v17.s[0]
         if m == "movi":
             return 8, (0, 0)
+        if (m in _LANE_INT or m in _ACROSS) and isinstance(src, RegOp) and not src.name.endswith(".8b"):
+            return self._int_lanes(m, size, [o for o in ops if isinstance(o, RegOp)])
         if m in {"cnt", "addv"} and isinstance(src, RegOp):  # popcount: bits per byte, then the 8 bytes added
             got = _repack(self.vregs.get(src.info.canonical), 1)
             bytes8 = [v for v in (got[1][:8] if got is not None else ()) if isinstance(v, int)]
@@ -416,6 +424,12 @@ class A64Machine(_Machine):
                 for a, b in zip(self.lanes(src, size, floats), self.lanes(other, size, floats), strict=True)
             )
             return size, out
+        if m == "bit" and isinstance(src, RegOp) and isinstance(ops[2], RegOp):  # dest where the mask is 0
+            old, new, mask = (self.lanes(o, 1, False) for o in (dest, src, ops[2]))
+            return 1, tuple(
+                (p & ~k | q & k) if isinstance(p, int) and isinstance(q, int) and isinstance(k, int) else None
+                for p, q, k in zip(old, new, mask, strict=True)
+            )
         if m == "mvn" and isinstance(src, RegOp):
             got = _repack(self.vregs.get(src.info.canonical), 1)
             return None if got is None else (1, tuple(~v & 0xFF if isinstance(v, int) else None for v in got[1]))
@@ -435,6 +449,31 @@ class A64Machine(_Machine):
             low = tuple(None if v is None else (int(v) >> shift) & half for v in lanes)
             return wide // 2, low + (0,) * len(low)  # the upper 64 bits: zero
         return None
+
+    def _int_lanes(self, m: str, size: int, ops: list[RegOp]) -> _Vec | None:
+        """The integer reductions: a lane-by-lane operation, one that widens (uaddw), one across."""
+        op = _LANE_INT.get(m)
+        if m in _ACROSS:  # addv s16, v17.4s; addp d16, v17.2d: the rest of the register cleared
+            size = _LANE_SIZE[ops[1].name.split(".")[-1]]
+            lanes = [v for v in self.lanes(ops[1], size, False) if isinstance(v, int)]
+            if len(lanes) != 16 // size:
+                return None
+            total = lanes[0]
+            for v in lanes[1:]:
+                total = _ACROSS[m](total, v, 8 * size)
+            return size, (total & ((1 << (8 * size)) - 1),) + (0,) * (len(lanes) - 1)
+        assert op is not None
+        a = self.lanes(ops[1], size, False)
+        if m in _WIDENS:
+            half = self.lanes(ops[2], 4, False)
+            b = half[2:] if m.endswith("2") else half[:2]
+        else:
+            b = self.lanes(ops[2], size, False)
+        mask = (1 << (8 * size)) - 1
+        return size, tuple(
+            op(x, y, 8 * size) & mask if isinstance(x, int) and isinstance(y, int) else None
+            for x, y in zip(a, b, strict=True)
+        )
 
     def _float(self, instr: IrInstr) -> None:
         m, ops = instr.mnemonic, instr.operands
@@ -473,6 +512,19 @@ class A64Machine(_Machine):
 # a NEON register: (lane size, lanes); lane size 0: (address,) of a ldr q, read when used
 type _Vec = tuple[int, tuple[int | float | None, ...]]
 _LANE_SIZE = {"16b": 1, "8b": 1, "8h": 2, "4h": 2, "4s": 4, "2s": 4, "2d": 8}
+_LANE_INT: dict[str, Callable[[int, int, int], int]] = {  # (a, b, bits of a lane)
+    "add": lambda a, b, bits: a + b, "sub": lambda a, b, bits: a - b, "eor": lambda a, b, bits: a ^ b,
+    "umax": lambda a, b, bits: max(a, b), "umin": lambda a, b, bits: min(a, b),
+    "smax": lambda a, b, bits: max(a, b, key=lambda v: _sign_extend(v, bits)),
+    "smin": lambda a, b, bits: min(a, b, key=lambda v: _sign_extend(v, bits)),
+    "cmgt": lambda a, b, bits: -int(_sign_extend(a, bits) > _sign_extend(b, bits)),
+    "cmhi": lambda a, b, bits: -int(a > b),
+    "uaddw": lambda a, b, bits: a + b, "uaddw2": lambda a, b, bits: a + b,
+    "saddw": lambda a, b, bits: a + _sign_extend(b, 32), "saddw2": lambda a, b, bits: a + _sign_extend(b, 32),
+}  # fmt: skip
+_WIDENS = frozenset({"uaddw", "uaddw2", "saddw", "saddw2"})
+_ACROSS = {"addp": _LANE_INT["add"], "addv": _LANE_INT["add"],
+           **{f"{m}v": _LANE_INT[m] for m in ("smax", "umax", "smin", "umin")}}  # fmt: skip
 _COMPARE: dict[str, Callable[[float, float], bool]] = {
     "cmeq": lambda a, b: a == b, "cmgt": lambda a, b: a > b, "cmge": lambda a, b: a >= b,
 }  # fmt: skip

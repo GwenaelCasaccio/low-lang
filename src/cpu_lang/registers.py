@@ -94,6 +94,7 @@ def _build_a64() -> dict[str, RegInfo]:
             (".4h", 64),
             (".s[0]", 32),
             (".d[0]", 64),
+            (".d[1]", 64),
         ):
             regs[f"v{k}{lanes}"] = RegInfo(f"v{k}{lanes}", f"v{k}", RegClass.VEC, bits, False)
     return regs
