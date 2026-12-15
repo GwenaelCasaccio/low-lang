@@ -12,6 +12,8 @@ from __future__ import annotations
 import dataclasses
 import functools
 import os
+import platform
+import re
 import shutil
 import subprocess
 import tempfile
@@ -117,6 +119,29 @@ def performance_cores(device: str = "cpu_core") -> tuple[int, list[int]]:
     if core.is_dir():
         return int((core / "type").read_text()), _cpu_list((core / "cpus").read_text())
     return 0, sorted(os.sched_getaffinity(0))
+
+
+# The `CPU part` of /proc/cpuinfo (MIDR_EL1): the model each Arm core needs, and other cores met
+ARM_PARTS = {"neoverse_n2": 0xD49}
+ARM_NAMES = {0xD0C: "Neoverse N1", 0xD40: "Neoverse V1", 0xD49: "Neoverse N2", 0xD4F: "Neoverse V2",
+             0xD83: "Neoverse V3AE", 0xD84: "Neoverse V3", 0xD8E: "Neoverse N3"}  # fmt: skip
+
+
+def other_core(ua: Uarch, cpuinfo: str | None = None) -> str | None:
+    """The name of this machine's core when it runs aarch64 but is not the one `ua` models: its
+    figures are real, the contracts and the simulation are another core's. None: the right core,
+    or nothing to say (emulated, not aarch64, no `CPU part`)."""
+    wanted = ARM_PARTS.get(ua.key)
+    if wanted is None:
+        return None
+    if cpuinfo is None:
+        if platform.machine() != "aarch64":
+            return None
+        cpuinfo = Path("/proc/cpuinfo").read_text()
+    parts = {int(x, 16) for x in re.findall(r"^CPU part\s*:\s*(0x[0-9a-fA-F]+)", cpuinfo, re.MULTILINE)}
+    if not parts or parts == {wanted}:
+        return None
+    return " + ".join(ARM_NAMES.get(p, f"cœur Arm {p:#x}") for p in sorted(parts))
 
 
 # --- harness ------------------------------------------------------------------
