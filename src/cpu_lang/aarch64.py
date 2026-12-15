@@ -93,7 +93,7 @@ def _is_vec(t: Type | None) -> bool:
     return t is not None and t.cls is RegClass.VEC and not t.scalar
 
 
-_ARRANGEMENT = {"f32": "4s", "i32": "4s", "f64": "2d", "u8": "16b"}
+_ARRANGEMENT = {"f32": "4s", "i32": "4s", "i64": "2d", "f64": "2d", "u8": "16b"}
 # shrn: each lane halved (the mask of a search into 64 bits): (source, destination)
 _NARROW = {"16b": ("8h", "8b"), "4s": ("4s", "4h"), "2d": ("2d", "2s")}
 
@@ -579,7 +579,7 @@ class _Fn:
                 a = self.value(arg, at)
                 self.release(a)
                 out = dest or self.temp(t)
-                self.emit("dup", RegOp(_lanes(out, t)), RegOp(_w(a.reg)))
+                self.emit("dup", RegOp(_lanes(out, t)), RegOp(a.reg if t.elem == "i64" else _w(a.reg)))
                 return _Val(out, dest is None)
             case s.Call("splat", arg):  # one f32 into the four lanes: dup v16.4s, v17.s[0]
                 st = TYPES[t.elem or "f32"] if isinstance(arg, s.FloatLit) else self.type_of(arg)

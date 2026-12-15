@@ -287,3 +287,68 @@ def test_two_arrays_of_other_elements() -> None:
     )
     with pytest.raises(ParseError, match="'b' a les éléments de 'a' \\(u8\\), ici u32"):
         compile_source(src)
+
+
+WIDE = """
+fn first_is(a: ptr<u64>, n: u64, x: u64) -> u64 {
+    var i: u64 = 0
+    @vectorize
+    while (i < n && a[i] != x) {
+        i += 1
+    }
+    return i
+}
+
+fn same(a: ptr<i64>, b: ptr<i64>, n: u64) -> u64 {
+    var i: u64 = 0
+    @vectorize
+    while (i < n && a[i] == b[i]) {
+        i += 1
+    }
+    return i
+}
+
+fn zeros(a: ptr<u64>, n: u64) -> u64 {
+    var i: u64 = 0
+    @vectorize
+    while (i < n && a[i] == 0) {
+        i += 1
+    }
+    return i
+}
+
+global WA: [u64; 23]
+global WB: [u64; 23]
+
+test "u64, i64 : chaque position, les 64 bits comparés" {
+    var k: u64 = 0
+    assert(zeros(WA, 23) == 23)
+    while (k < 23) {
+        WA[k] = k + 1
+        WB[k] = k + 1
+        k += 1
+    }
+    k = 0
+    while (k < 23) {
+        assert(first_is(WA, 23, k + 1) == k)
+        assert(first_is(WA, k, k + 1) == k)
+        WB[k] = k + 1 + 4294967296
+        assert(first_is(WB, 23, k + 1) == 23)
+        assert(same(ptr<i64>(WA), ptr<i64>(WB), 23) == k)
+        WB[k] = k + 1
+        k += 1
+    }
+    assert(same(ptr<i64>(WA), ptr<i64>(WB), 23) == 23)
+}
+"""
+
+
+@pytest.mark.parametrize("target", ["x86_64", "aarch64"])
+def test_64_bit_elements_run(tmp_path: Path, target: str) -> None:
+    if target == "aarch64" and (shutil.which("qemu-aarch64") is None or shutil.which("aarch64-linux-gnu-gcc") is None):
+        pytest.skip("aarch64-linux-gnu-gcc ou qemu-aarch64 absent")
+    path = tmp_path / "wide.cl"
+    path.write_text(f"target {target}\n{WIDE}")
+    outcomes, diags, _ = testing.run(path)
+    assert not [d for d in diags if d.level is Level.ERROR], diags
+    assert outcomes and all(o.ok for o in outcomes), outcomes

@@ -571,7 +571,7 @@ def _compact(st: s.Reduction, it: s.Iter, n: s.Name, before: list[s.Stmt], slice
     return Unfolded((), stmts, var, n, (), report, requires, ((seq, var), (out, st.target)))
 
 
-VECTORS = ("f32x4", "f32x8", "f64x2", "f64x4", "i32x4", "i32x8", "i64x4", "u8x16", "u8x32")
+VECTORS = ("f32x4", "f32x8", "f64x2", "f64x4", "i32x4", "i32x8", "i64x2", "i64x4", "u8x16", "u8x32")
 
 
 def _find_last(st: s.Reduction, it: s.Iter, *, at: dict[str, s.Index], n: s.Name, var: str) -> Unfolded:

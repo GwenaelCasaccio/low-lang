@@ -1135,8 +1135,8 @@ def vectorized_while(w: s.While, env: Env, decls: dict[str, str]) -> tuple[s.Stm
         if (i.b != 0) { tzcnt i.b, i.b ; i -= 8 ; i += i.b }
         while (i < n && a[i] OP x) { i += 1 }   (the last elements; and the one found, tested again)
 
-    Reads a whole vector only below n: nothing past the end. f32 / f64, and == / != on i32 / u32
-    (vpcmpeqd). @expect(...) applies to the vector loop."""
+    Reads a whole vector only below n: nothing past the end. f32 / f64, and == / != on integers
+    of 8, 32 and 64 bits (vpcmpeqb, vpcmpeqd, vpcmpeqq). @expect(...) applies to the vector loop."""
     from cpu_lang.exprs import type_of  # noqa: PLC0415
 
     line = w.line
@@ -1161,12 +1161,17 @@ def vectorized_while(w: s.While, env: Env, decls: dict[str, str]) -> tuple[s.Stm
     elif elem in ("i32", "u32") and op in ("==", "!="):
         lanes, vtype, movmsk = 8, "i32x8", "vmovmskps"
         cmp = [s.Instr("vpcmpeqd", (s.Name(f"{i}.m"), s.Name(f"{i}.m"), s.Name(f"{i}.k")), line)]
+    elif elem in ("i64", "u64") and op in ("==", "!="):
+        lanes, vtype, movmsk = 4, "i64x4", "vmovmskpd"
+        cmp = [s.Instr("vpcmpeqq", (s.Name(f"{i}.m"), s.Name(f"{i}.m"), s.Name(f"{i}.k")), line)]
     elif elem in ("u8", "i8") and op in ("==", "!="):  # bytes: 32 per test, one bit each (vpmovmskb)
         lanes, vtype, movmsk = 32, "u8x32", "vpmovmskb"
         cmp = [s.Instr("vpcmpeqb", (s.Name(f"{i}.m"), s.Name(f"{i}.m"), s.Name(f"{i}.k")), line)]
     else:
         what = f"{elem} avec {op}" if elem else f"'{base}' (pas un pointeur typé)"
-        raise ComptimeError(f"@vectorize : éléments f32 / f64, ou i32 / u32 / u8 / i8 avec == / != (ici {what})", line)
+        raise ComptimeError(
+            f"@vectorize : éléments f32 / f64, ou i64 / u64 / i32 / u32 / u8 / i8 avec == / != (ici {what})", line
+        )
     key_decl: tuple[s.Stmt, ...] = ()
     other = None  # a[i] == b[i]: a second array, a vector of it per test instead of a broadcast key
     if isinstance(key, s.Index) and key.index == s.Name(i) and key.field is None:
@@ -1176,7 +1181,7 @@ def vectorized_while(w: s.While, env: Env, decls: dict[str, str]) -> tuple[s.Stm
             raise ComptimeError(f"@vectorize : '{key.base}' a les éléments de '{base}' ({elem}), ici {got}", line)
         other = key.base
     elif isinstance(key, s.Imm) and elem not in ("f32", "f64"):  # s[i] == 32: the constant in a variable
-        key_decl = (s.VarDecl(f"{i}.c", "u8" if lanes == 32 else "u32", line, init=key),)
+        key_decl = (s.VarDecl(f"{i}.c", {32: "u8", 8: "u32", 4: "u64"}[lanes], line, init=key),)
         key = s.Name(f"{i}.c")
     if isinstance(key, s.Imm) and elem in ("f32", "f64"):
         key = s.FloatLit(float(key.value))  # a[i] != 0 on floats: 0.0
@@ -1185,7 +1190,7 @@ def vectorized_while(w: s.While, env: Env, decls: dict[str, str]) -> tuple[s.Stm
     if other is not None:
         body.append(s.Assign(s.Name(f"{i}.k"), "", s.Index(other, idx, None), line))
     body += [*cmp, s.Instr(movmsk, (bits, m), line)]
-    if elem in ("i32", "u32", "u8", "i8") and op == "==":  # vpcmpeq marks the equal lanes: exit on the others
+    if elem not in ("f32", "f64") and op == "==":  # vpcmpeq marks the equal lanes: exit on the others
         body.append(s.Assign(bits, "^", s.Imm((1 << lanes) - 1), line))
     body.append(s.Assign(idx, "+", s.Imm(lanes), line))
     fits = s.Cond(s.BinOp("+", idx, s.Imm(lanes)), "<=", bound, line)
@@ -1215,7 +1220,7 @@ NEON_CONTINUE = {"<": ("fcmgt", True), "<=": ("fcmge", True), ">": ("fcmgt", Fal
 
 
 def vectorized_neon(w: s.While, decls: dict[str, str]) -> tuple[s.Stmt, ...]:
-    """The same search on aarch64, 128 bits per test (16 u8, 4 i32 / f32, 2 f64):
+    """The same search on aarch64, 128 bits per test (16 u8, 4 i32 / f32, 2 i64 / f64):
 
         i.m = a[i] ; cmeq i.m, i.m, i.k (fcmgt...) ; [mvn i.m, i.m]  : the exit lanes, all ones
         shrn i.m.8b, i.m.8h, #4 ; fmov i.b, d(i.m)                   : 4 bits per byte lane
@@ -1233,16 +1238,15 @@ def vectorized_neon(w: s.While, decls: dict[str, str]) -> tuple[s.Stmt, ...]:
             raise ComptimeError("@vectorize : forme inattendue", line)
     pt = type_of(decls.get(base, ""))
     elem = pt.pointee if pt is not None else ""
-    lanes, vtype = {"f32": (4, "f32x4"), "f64": (2, "f64x2"), "u8": (16, "u8x16"), "i8": (16, "u8x16")}.get(
-        elem or "", (4, "i32x4")
-    )
+    lanes, vtype = {"f32": (4, "f32x4"), "f64": (2, "f64x2"), "u8": (16, "u8x16"), "i8": (16, "u8x16"),
+                    "i64": (2, "i64x2"), "u64": (2, "i64x2")}.get(elem or "", (4, "i32x4"))  # fmt: skip
     idx, m, k, bits = s.Name(i), s.Name(f"{i}.m"), s.Name(f"{i}.k"), s.Name(f"{i}.b")
     key_decl: tuple[s.Stmt, ...] = ()
     other = None
     if isinstance(key, s.Index) and key.index == idx and key.field is None:
         other = key.base
     elif isinstance(key, s.Imm) and elem not in ("f32", "f64"):
-        key_decl = (s.VarDecl(f"{i}.c", "u8" if lanes == 16 else "u32", line, init=key),)
+        key_decl = (s.VarDecl(f"{i}.c", {16: "u8", 4: "u32", 2: "u64"}[lanes], line, init=key),)
         key = s.Name(f"{i}.c")
     if isinstance(key, s.Imm) and elem in ("f32", "f64"):
         key = s.FloatLit(float(key.value))

@@ -67,6 +67,7 @@ TYPES = {
         Type("i64x4", RegClass.VEC, 256, "i64"),
         # NEON (aarch64): 128 bits, the searches of @vectorize (cmeq)
         Type("i32x4", RegClass.VEC, 128, "i32"),
+        Type("i64x2", RegClass.VEC, 128, "i64"),
         Type("u8x16", RegClass.VEC, 128, "u8"),
     )
 }
