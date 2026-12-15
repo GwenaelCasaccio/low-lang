@@ -3212,7 +3212,8 @@ class Lowerer:
             self.type = t
             element = isinstance(stmt.target, s.Index)
             written = stmt.target.base if isinstance(stmt.target, s.Index) else str(stmt.target)
-            if written in self.fn.readonly and (element or written in self.fn.spills):  # not the pointer set at entry
+            entry = stmt.value == s.AddrOf(written)  # its address, set at the entry (in a register or in memory)
+            if written in self.fn.readonly and not entry and (element or written in self.fn.spills):
                 raise self.fail(f"'{written}' est une constante (.rodata) : on ne l'écrit pas")
             if (pair := self.u64_product(stmt, t)) is not None:  # checked: mul, rdx:rax, then jc
                 a, b = (self.fn.unspill(self.indexed(x)) for x in pair)
