@@ -262,9 +262,9 @@ class _Hoister:
         """select(c, x, y) on variables and constants: the rest is computed before, both values."""
         pick, test = e.rhs, self.calls(e.lhs, line, out)
         assert isinstance(pick, s.BinOp) and isinstance(test, s.BinOp)
-        if isinstance(test.lhs, s.Imm) and isinstance(test.rhs, s.Imm):  # cmp wants a register
-            kind0 = "i64" if min(test.lhs.value, test.rhs.value) < 0 else "u64"
-            test = s.BinOp(test.op, self.named(test.lhs, kind0, line, out), test.rhs)
+        if isinstance(test.lhs, s.Imm) and isinstance(test.rhs, s.Imm):
+            # cmp wants a register; unsigned like any comparison (1 - 3, folded to -2, is 2^64 - 2)
+            test = s.BinOp(test.op, self.named(test.lhs, "u64", line, out), test.rhs)
         test = self.compared(test, "bool", line, out)
         assert isinstance(test, s.BinOp)
         kinds = {self.kinds.of_field(x) for x in (test.lhs, test.rhs)}
