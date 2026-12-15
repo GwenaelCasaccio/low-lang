@@ -118,7 +118,7 @@ def _statement(state: _State, caller: s.Function, st: s.Stmt) -> list[s.Stmt]:
         ):
             decl = dataclasses.replace(st, init=None)
             return [decl, *_typed_copy(state, caller, f, call, st.line, (s.Name(st.name), ""))]
-        case s.Assign(target=s.Name() as t, op="", value=s.FnCall(fn) as call) if (
+        case s.Assign(target=(s.Name() | s.Values()) as t, op="", value=s.FnCall(fn) as call) if (
             call.via is None and (f := _wanted(state, fn, call.mode, st.line)) is not None
         ):
             return _typed_copy(state, caller, f, call, st.line, (t, ""))
@@ -135,10 +135,14 @@ def _statement(state: _State, caller: s.Function, st: s.Stmt) -> list[s.Stmt]:
             return call
         if f.ret is None:
             raise InlineError(f"{f.name} ne rend pas de valeur : son appel ne peut pas servir de valeur", st.line)
-        tmp = _fresh(state, caller, f"{f.name}.r")
-        before.append(s.VarDecl(tmp, f.ret, st.line))
-        before.extend(_typed_copy(state, caller, f, call, st.line, (s.Name(tmp), "")))
-        return s.Name(tmp)
+        if f.ret.startswith("(") and not isinstance(st, s.Return):  # `return f(a)`: the only such place left
+            raise InlineError(
+                f"{f.name} rend plusieurs résultats ({f.ret}) : reçois-les d'abord, `a, b = {call}`", st.line
+            )
+        decls, value = _results(state, caller, f, st.line)
+        before.extend(decls)
+        before.extend(_typed_copy(state, caller, f, call, st.line, (value, "")))
+        return value
 
     rebuilt = _map_calls(st, lift)
     if before:
@@ -164,6 +168,18 @@ def _map_calls(st: s.Stmt, f: Callable[[s.FnCall], s.Expr]) -> s.Stmt:
     from cpu_lang.comptime import map_nodes  # noqa: PLC0415  (comptime imports the parser)
 
     return map_nodes(st, s.FnCall, f)
+
+
+def _results(state: _State, caller: s.Function, f: s.Function, line: int) -> tuple[list[s.Stmt], s.Expr]:
+    """Variables that receive what f returns: one, or one per value of `-> (u64, u64)`."""
+    assert f.ret is not None
+    base = _fresh(state, caller, f"{f.name}.r")
+    if not f.ret.startswith("("):
+        return [s.VarDecl(base, f.ret, line)], s.Name(base)
+    kinds = [k.strip() for k in f.ret[1:-1].split(",")]
+    names = [f"{base}.{k}" for k in range(len(kinds))]
+    values = s.Values(tuple(s.Name(n) for n in names))
+    return [s.VarDecl(n, k, line) for n, k in zip(names, kinds, strict=True)], values
 
 
 def _fresh(state: _State, caller: s.Function, base: str) -> str:
@@ -208,8 +224,6 @@ def _typed_copy(  # noqa: PLR0917
 ) -> list[s.Stmt]:
     if any(_is_register(p.kind) for p in f.params):
         raise InlineError(f"@inline {f.name} : paramètres en registres, appelle-la par `call {f.name}`", line)
-    if f.ret is not None and f.ret.startswith("("):
-        raise InlineError(f"@inline {f.name} : plusieurs résultats ({f.ret}), pas encore recopiable", f.line, f.source)
     if len(call.args) != len(f.params):
         return [s.CallStmt(call, line)]  # reported by the analysis, as for any call
     body = _own(state, f.name)
@@ -224,6 +238,10 @@ def _typed_copy(  # noqa: PLR0917
             )
         if isinstance(st, s.Instr) and st.mnemonic == "ret":
             raise InlineError(f"@inline {f.name} : `ret` dans une fonction typée, écris `return`", st.line, f.source)
+    unread: list[s.Stmt] = []
+    if sink is None and f.ret is not None and any(_acts(n) for n in _nodes(body) if isinstance(n, s.Return)):
+        unread, value = _results(state, caller, f, line)  # `return g(x) + 1`, the result ignored: g still runs
+        sink = (value, "")
     tag = _fresh(state, caller, f.name)
     names = {n: f"{tag}.{n}" for n in _declared(body) | {p.name for p in f.params}}
     params = [s.VarDecl(names[p.name], p.kind, line, init=a) for p, a in zip(f.params, call.args, strict=True)]
@@ -232,7 +250,7 @@ def _typed_copy(  # noqa: PLR0917
         tail = _tail(f, copied, sink)
     except _NeedJump:  # a return in a loop, a match, or nested before declarations: a jump to the end
         tail = _jumps(f, copied, sink, f"{tag}.end")
-    return _closed([*params, *tail])
+    return _closed([*unread, *params, *tail])
 
 
 def _closed(copy: list[s.Stmt]) -> list[s.Stmt]:
@@ -243,6 +261,25 @@ def _closed(copy: list[s.Stmt]) -> list[s.Stmt]:
     return [*copy, *(s.OverflowMode("end", line) for _ in range(max(0, opened)))]
 
 
+def _acts(st: s.Return) -> bool:
+    """`return g(x) + 1`: more than a value to compute (a call alone becomes a statement of its own)."""
+    return not isinstance(st.value, s.FnCall) and any(isinstance(n, s.FnCall) for n in _nodes(st.value))
+
+
+def _received(st: s.Return, sink: tuple[s.Expr, str] | None) -> list[s.Stmt]:
+    """`return e` as `sink = e`. `return (q, r)`: one assignment each, in order (the values read
+    the copy's variables, never the caller's that receive them)."""
+    if sink is None:  # the result ignored: a returned call still runs
+        return [s.CallStmt(st.value, st.line)] if isinstance(st.value, s.FnCall) else []
+    if st.value is None:
+        return []
+    target, op = sink
+    if isinstance(target, s.Values) and isinstance(st.value, s.Values):
+        pairs = zip(target.items, st.value.items, strict=True)
+        return [s.Assign(t, op, v, st.line) for t, v in pairs]  # type: ignore[arg-type]
+    return [s.Assign(target, op, st.value, st.line)]  # type: ignore[arg-type]
+
+
 def _tail(f: s.Function, stmts: tuple[s.Stmt, ...], sink: tuple[s.Expr, str] | None) -> list[s.Stmt]:
     """Each `return e` replaced by `sink = e`; what follows a branch that returns goes in the
     branch that does not (if (c) { return a } ; rest  ->  if (c) { r = a } else { rest })."""
@@ -250,9 +287,7 @@ def _tail(f: s.Function, stmts: tuple[s.Stmt, ...], sink: tuple[s.Expr, str] | N
     for k, st in enumerate(stmts):
         rest = stmts[k + 1 :]
         if isinstance(st, s.Return):
-            if st.value is not None and sink is not None:
-                target, op = sink
-                out.append(s.Assign(target, op, st.value, st.line))  # type: ignore[arg-type]
+            out.extend(_received(st, sink))
             return out  # what follows a return never runs
         if isinstance(st, s.If) and _returns(st):
             if _always_returns(st.then):
@@ -279,8 +314,7 @@ def _jumps(f: s.Function, stmts: tuple[s.Stmt, ...], sink: tuple[s.Expr, str] | 
         for st in body:
             match st:
                 case s.Return():
-                    if st.value is not None and sink is not None:
-                        out.append(s.Assign(sink[0], sink[1], st.value, st.line))  # type: ignore[arg-type]
+                    out.extend(_received(st, sink))
                     out.append(s.Instr("jmp", (s.Name(end),), st.line))
                 case s.Loop():
                     out.append(dataclasses.replace(st, body=block(st.body), latch=block(st.latch)))
