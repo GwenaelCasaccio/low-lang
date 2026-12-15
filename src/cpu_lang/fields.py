@@ -612,7 +612,34 @@ def _merged(f: s.Function) -> s.Function:
             kinds[st.name] = st.kind
     total: collections.Counter[str] = collections.Counter()
     _tally(f.body, total)
-    return dataclasses.replace(f, body=block(f.body))
+    body = block(f.body)
+    left: collections.Counter[str] = collections.Counter()
+    _tally(body, left)
+    return dataclasses.replace(f, body=_declared_in(body, left.keys() | set(f.hot)))
+
+
+def _declared_in(stmts: tuple[s.Stmt, ...], used: set[str]) -> tuple[s.Stmt, ...]:
+    """stmts without the declarations of variables that nothing uses any more: each would take a
+    register or a slot of the frame."""
+    out: list[s.Stmt] = []
+    for st in stmts:
+        match st:
+            case s.VarDecl(name=n, init=None, pin=None) if n not in used:
+                continue
+            case s.If():
+                out.append(
+                    dataclasses.replace(st, then=_declared_in(st.then, used), orelse=_declared_in(st.orelse, used))
+                )
+            case s.Loop():
+                out.append(
+                    dataclasses.replace(st, body=_declared_in(st.body, used), latch=_declared_in(st.latch, used))
+                )
+            case s.Match():
+                arms = tuple(dataclasses.replace(a, body=_declared_in(a.body, used)) for a in st.arms)
+                out.append(dataclasses.replace(st, arms=arms))
+            case _:
+                out.append(st)
+    return tuple(out)
 
 
 _PLAIN = {"u64", "u32", "u16", "u8"}
