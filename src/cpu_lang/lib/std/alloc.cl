@@ -17,7 +17,7 @@
 // à 4096 (17 à 76), puis 8, 16, 32 et 64 Kio (77 à 80). Une liste libre par classe : un bloc
 // libéré garde l'adresse du suivant dans ses 8 premiers octets. alloc reprend le dernier libéré
 // de sa classe (encore dans le cache), sinon découpe la tranche en cours (1 Mio, demandée à
-// mmap). Au-delà de 64 Kio, un bloc a son propre mmap, rendu par munmap. Un bloc est aligné sur
+// mmap ; près du plafond, ce qui reste). Au-delà de 64 Kio, un bloc a son propre mmap, rendu par munmap. Un bloc est aligné sur
 // la plus grande puissance de 2 qui divise sa classe, au plus 64 : 16 pour les petits, 64 dès
 // 64 o. Le chemin rapide : la classe, une lecture de la tête, une lecture du suivant, une
 // écriture ; dealloc : la classe, une lecture, deux écritures.
@@ -99,18 +99,27 @@ fn _heap_carve(h: ptr<Heap>, c: u64) -> u64 {
     var at: u64 = h[0].next + align - 1
     at = at & (0 - align)
     if (at + size > h[0].end) {
-        if (h[0].mapped + HEAP_CHUNK > h[0].limit) {
-            return 0
+        var bytes: u64 = HEAP_CHUNK   // près du plafond : ce qui reste, en pages
+        if (h[0].mapped + bytes > h[0].limit) {
+            bytes = h[0].limit - h[0].mapped
+            if (h[0].mapped > h[0].limit) {
+                bytes = 0
+            }
+            bytes = bytes & (0 - 4096)
+            if (bytes < size + 64) {
+                return 0
+            }
         }
-        var m: i64 = sys_mmap(ptr<u8>(0), HEAP_CHUNK, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0)
+        var m: i64 = sys_mmap(ptr<u8>(0), bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0)
         if (m < 0) {
             return 0
         }
-        h[0].mapped += HEAP_CHUNK
+        h[0].mapped += bytes
         var chunk: ptr<u64> = ptr<u64>(m)
         chunk[0] = h[0].chunks        // la tranche précédente, pour heap_release
+        chunk[1] = bytes              // et sa taille
         h[0].chunks = u64(m)
-        h[0].end = u64(m) + HEAP_CHUNK
+        h[0].end = u64(m) + bytes
         at = u64(m) + 64              // les 64 premiers octets : l'en-tête de la tranche
     }
     h[0].next = at + size
@@ -202,8 +211,9 @@ fn heap_release(h: ptr<Heap>) {
     while (c != 0) {
         var chunk: ptr<u64> = ptr<u64>(c)
         var prev: u64 = chunk[0]
-        sys_munmap(ptr<u8>(c), HEAP_CHUNK)
-        h[0].mapped -= HEAP_CHUNK
+        var bytes: u64 = chunk[1]
+        sys_munmap(ptr<u8>(c), bytes)
+        h[0].mapped -= bytes
         c = prev
     }
     sys_munmap(ptr<u8>(h[0].heads), 4096)
@@ -289,6 +299,16 @@ test "un gros bloc a ses pages, rendues par dealloc" {
     heap_release(&h)
 }
 
+test "un petit plafond : une tranche à sa mesure" {
+    var h: Heap
+    assert(heap_init(&h, 1 << 16))                       // 64 Kio : la page des listes + 60 Kio
+    var o: Option<ptr<u64>> = alloc(u64, &h, 100)
+    assert(o.tag == Option.Some)
+    assert(h.mapped == 65536)
+    heap_release(&h)
+    assert(h.mapped == 0)
+}
+
 test "le plafond rend None, le tas reste utilisable" {
     var h: Heap
     assert(heap_init(&h, 1 << 21))                       // 2 Mio
@@ -304,6 +324,9 @@ test "le plafond rend None, le tas reste utilisable" {
         n += 1
         last = alloc(u8, &h, 60000)
     }
-    assert(n == 15)    // (1 Mio - en-tête - 112 o) / 64 Kio ; une 2e tranche dépasserait 2 Mio
+    // (1 Mio - en-tête - 112 o) / 64 Kio = 15, puis une 2e tranche de ce qui reste sous le
+    // plafond : 2 Mio - 4 Kio - 1 Mio = 1020 Kio, 15 blocs encore
+    assert(n == 30)
+    assert(h.mapped <= h.limit)
     heap_release(&h)
 }

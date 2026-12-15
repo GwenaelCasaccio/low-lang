@@ -25,7 +25,7 @@ needs_qemu = pytest.mark.skipif(
 @pytest.mark.parametrize("target", [pytest.param("x86_64", marks=needs_cc), pytest.param("aarch64", marks=needs_qemu)])
 def test_std_alloc_tests_pass(target: str) -> None:
     outcomes, _, _ = testing.run(ALLOC, target=target)
-    assert len(outcomes) == 5 and all(o.ok for o in outcomes), outcomes
+    assert len(outcomes) == 6 and all(o.ok for o in outcomes), outcomes
 
 
 NODE = """\
