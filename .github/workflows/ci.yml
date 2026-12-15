@@ -116,9 +116,9 @@ jobs:
           ! grep "compilation du harnais échouée" bench.txt
       - name: La std contre C (gcc -O2 et -O3 -ffast-math, natifs), contrats vs_c
         run: |
-          # reduce et vec : des vecteurs de 256 bits, pas de version NEON (#277, #278)
+          # vec : des vecteurs de 256 bits, pas de version NEON (#278)
           status=0
-          for m in "mem -d n=65536" \
+          for m in "reduce -d n=65536" "mem -d n=65536" \
                    "str -d a.len=65536 -d b.len=65536 -d s.len=65536" "alloc"; do
             set -- $m
             name=$1; shift

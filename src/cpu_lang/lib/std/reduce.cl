@@ -16,7 +16,9 @@ fn sum_f32(a: ptr<f32>, n: u64) -> f32 {
     var s: f32
     @expect(golden_cove: cycles_per_element <= 0.0625)
     @expect(gracemont: cycles_per_element <= 0.125)
-    @expect(vector_bits == 256)  // ymm : 8 f32 ou 4 f64 par instruction
+    @expect(neoverse_n2: cycles_per_element <= 0.16)  // NEON : 128 bits par instruction
+    @expect(golden_cove: vector_bits == 256)  // ymm : 8 f32 ou 4 f64 par instruction
+    @expect(gracemont: vector_bits == 256)
     s = sum(i in 0..n, unroll = U) a[i]
     return s
 }
@@ -28,7 +30,9 @@ fn sum_f64(a: ptr<f64>, n: u64) -> f64 {
     var s: f64
     @expect(golden_cove: cycles_per_element <= 0.125)
     @expect(gracemont: cycles_per_element <= 0.25)
-    @expect(vector_bits == 256)  // ymm : 8 f32 ou 4 f64 par instruction
+    @expect(neoverse_n2: cycles_per_element <= 0.31)  // NEON : 128 bits par instruction
+    @expect(golden_cove: vector_bits == 256)  // ymm : 8 f32 ou 4 f64 par instruction
+    @expect(gracemont: vector_bits == 256)
     s = sum(i in 0..n, unroll = U) a[i]
     return s
 }
@@ -40,6 +44,7 @@ fn sum_u64(a: ptr<u64>, n: u64) -> u64 {
     var s: u64
     @expect(golden_cove: cycles_per_element <= 0.34)
     @expect(gracemont: cycles_per_element <= 0.7)  // mesuré 0,67 (bench -u gracemont), simulé 0,52
+    @expect(neoverse_n2: cycles_per_element <= 0.31)  // NEON : 128 bits par instruction
     s = sum(i in 0..n, unroll = U) a[i]
     return s
 }
@@ -51,7 +56,9 @@ fn dot_f32(a: ptr<f32>, b: ptr<f32>, n: u64) -> f32 {
     var s: f32
     @expect(golden_cove: cycles_per_element <= 0.084)
     @expect(gracemont: cycles_per_element <= 0.25)
-    @expect(vector_bits == 256)  // ymm : 8 f32 ou 4 f64 par instruction
+    @expect(neoverse_n2: cycles_per_element <= 0.20)  // NEON : 128 bits par instruction
+    @expect(golden_cove: vector_bits == 256)  // ymm : 8 f32 ou 4 f64 par instruction
+    @expect(gracemont: vector_bits == 256)
     s = sum(i in 0..n, unroll = U) a[i] * b[i]
     return s
 }
@@ -63,7 +70,9 @@ fn max_f32(a: ptr<f32>, n: u64) -> f32 {
     var s: f32
     @expect(golden_cove: cycles_per_element <= 0.0625)
     @expect(gracemont: cycles_per_element <= 0.125)
-    @expect(vector_bits == 256)  // ymm : 8 f32 ou 4 f64 par instruction
+    @expect(neoverse_n2: cycles_per_element <= 0.13)  // NEON : 128 bits par instruction
+    @expect(golden_cove: vector_bits == 256)  // ymm : 8 f32 ou 4 f64 par instruction
+    @expect(gracemont: vector_bits == 256)
     s = max(i in 0..n, unroll = U) a[i]
     return s
 }
@@ -75,7 +84,9 @@ fn min_f32(a: ptr<f32>, n: u64) -> f32 {
     var s: f32
     @expect(golden_cove: cycles_per_element <= 0.0625)
     @expect(gracemont: cycles_per_element <= 0.125)
-    @expect(vector_bits == 256)  // ymm : 8 f32 ou 4 f64 par instruction
+    @expect(neoverse_n2: cycles_per_element <= 0.13)  // NEON : 128 bits par instruction
+    @expect(golden_cove: vector_bits == 256)  // ymm : 8 f32 ou 4 f64 par instruction
+    @expect(gracemont: vector_bits == 256)
     s = min(i in 0..n, unroll = U) a[i]
     return s
 }

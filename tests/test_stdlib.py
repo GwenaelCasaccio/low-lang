@@ -13,6 +13,7 @@ from cpu_lang.ir import IrFunction, IrInstr, Level
 from cpu_lang.modules import LIB
 from cpu_lang.sema import analyze
 from cpu_lang.sim import analyze_loop
+from cpu_lang.target import AARCH64
 from cpu_lang.uarch import UARCHS, for_target
 
 from .conftest import EXAMPLES, compile_ok
@@ -50,7 +51,21 @@ def test_every_std_loop_has_a_contract_for_each_core() -> None:
     for module in ("reduce", "vec"):
         for fn in _functions(LIB / "std" / f"{module}.cl"):
             cores = {e.uarch for e in fn.loops()[0].expects} - {None, ""}  # unprefixed: both cores
-            assert cores == set(X86_CORES), (fn.name, cores)
+            expected = {*X86_CORES, "neoverse_n2"} if module == "reduce" else set(X86_CORES)  # vec: no NEON yet
+            assert cores == expected, (fn.name, cores)
+
+
+def test_reduce_contracts_hold_on_the_n2() -> None:
+    source = (LIB / "std" / "reduce.cl").read_text()
+    program, diags = analyze(parser.parse(source), target=AARCH64)
+    assert not [d for d in diags if d.level is Level.ERROR], diags
+    checked = 0
+    for fn in (f for f in program.functions if f.loops()):
+        report = analyze_loop(fn, fn.loops()[0], UARCHS["neoverse_n2"], program=program)
+        failed = [f"{fn.name}: {e.expect}" for e in report.expects if not e.ok]
+        assert not failed, failed
+        checked += len(report.expects)
+    assert checked == 6
 
 
 def test_imported_functions_keep_their_module() -> None:
