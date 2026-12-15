@@ -241,3 +241,10 @@ def test_a_comparison_closure_in_an_if_is_a_compare_and_a_jump() -> None:
     asm = codegen.generate(compile_ok(FORWARDED + "\nfn f(a: ptr<u64>, n: u64) -> u64 {\n"
         "    var r: u64 = _count(u64, a, n, |x, y| x < y)\n    return r\n}\n"))  # fmt: skip
     assert "set" not in "".join(line.split("#")[0] for line in _body(asm, "_count__u64_closure3"))
+
+
+def test_a_tail_call_takes_a_closure() -> None:
+    asm = codegen.generate(compile_ok(FORWARDED + "\nfn f(a: ptr<u64>, n: u64) -> u64 {\n"
+        "    return tail _count(u64, a, n, |x, y| x < y)\n}\n"))  # fmt: skip
+    body = "\n".join(_body(asm, "f"))
+    assert re.search(r"jmp\s+_count__u64_closure", body) and "call" not in body
