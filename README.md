@@ -4244,7 +4244,7 @@ coût par élément, pour le P-core et pour l'E-core**, vérifiés par
 |---|---|---|---|
 | `std.reduce` | `sum_f32`, `sum_f64`, `sum_u64`, `dot_f32`, `max_f32`, `min_f32` | 0,06 à 0,34 c/élém. | 0,12 à 0,5 |
 | `std.vec` | `add_f32`, `mul_f32`, `fma_f32`, `copy_f32`, `add_f64` | 0,06 à 0,375 | 0,16 à 0,75 |
-| `std.mem` | `copy_u8`, `copy_u64` (copie sans chevauchement) : écrit dans le langage, sans la libc | copie de 8 Kio : 52 o/cycle simulés, 33 mesurés | copie : 24 o/c simulés, 19 mesurés |
+| `std.mem` | `copy(T, dst, src, n)`, `move` (chevauchement permis), `fill(T, dst, x, n)`, `compare(T, a, b, n)` (-1, 0 ou 1), `find(T, a, n, x)` (→ `Option<u64>`) ; `copy_u8`, `copy_u64` : écrit dans le langage, sans la libc | `copy`, `fill` : 64 o/cycle simulés | 26 et 32 o/cycle simulés |
 | `std.libc` | `malloc`, `calloc`, `aligned_alloc`, `realloc`, `free`, `memcpy`, `memmove`, `memset`, `memcmp` ; `alloc_f32`, `alloc_f64`, `alloc_u64`, `alloc_u8` (alignés sur 64 o, jamais NULL) : la mémoire de la libc, importée par `std.array`, `std.map` et `std.file` | libc | libc |
 | `std.arena` | `Arena`, `arena_init(&ar, &h, octets)`, `arena_alloc(T, &ar, n)` (→ `Option<ptr<T>>`), `arena_bytes`, `arena_reset`, `arena_free` : allocation par incrément sur un tas de `std.alloc`, écrite dans le langage | ~12 instructions, sans appel | idem |
 | `std.array` | `Array`, `array_init`, `array_push`, `array_at`, `array_pop`, `array_*_u64`, `array_len`, `array_clear`, `array_free` : tableau qui grandit (capacité doublée par `realloc`), indices vérifiés | `array_push_u64` : 9 instructions sans registre sauvegardé ; `array_sum_u64` ≤ 1,5 c/élément | idem |
@@ -4268,8 +4268,9 @@ coût par élément, pour le P-core et pour l'E-core**, vérifiés par
   l'adresse (`u64(a) & 63` : alignement).
 - **Copie** (`std.mem`) : `copy_u64(dst, src, n)` copie n éléments, comme `memcpy` (sans
   chevauchement), mais en cpu-lang : le simulateur voit sa boucle. x86-64 : deux `vmovups`
-  ymm par tour (les octets vus comme des `f32`, les bits copiés tels quels), puis les derniers
-  octets un à un. aarch64 : deux registres q (`u8x16`) par tour. `copy_u64` appelle
+  ymm par tour (les octets vus comme des `f32`, les bits copiés tels quels). aarch64 : deux
+  registres q (`u8x16`) par tour. Les derniers octets passent par un vecteur qui recouvre les
+  précédents, et un bloc plus court qu'un vecteur par deux accès qui se recouvrent (#276). `copy_u64` appelle
   `copy_u8` avec n · 8 octets ; des `f32` se copient par `copy_u8(ptr<u8>(b), ptr<u8>(a), n << 2)`
   (`std.vec` a déjà son `copy_f32`). Pour 1024 `u64` (8 Kio, dans le L1),
   `--method tsc`, appel compris : Golden Cove 726 → 247 cycles face à la boucle élément par

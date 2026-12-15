@@ -3560,7 +3560,7 @@ def _evaluate_one(k: int) -> Advice:
     return advice
 
 
-COPY_UNIT = {"x86_64": 4, "aarch64": 32}  # std.mem.copy_u8's first loop, costed per f32 (a `for`) / per turn (32 o)
+COPY_UNIT = {"x86_64": 64, "aarch64": 32}  # bytes per turn of std.mem.copy_u8's first loop
 
 
 def _called(old: Compiled, new: Compiled, rw: Rewrite, ua: Uarch) -> tuple[LoopCost | None, float | None]:

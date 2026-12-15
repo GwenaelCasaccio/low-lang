@@ -129,3 +129,20 @@ def test_aliased_module_renames_its_own_calls(tmp_path: Path) -> None:
 def test_alias_is_a_simple_name(tmp_path: Path) -> None:
     with pytest.raises(parser.ParseError, match="un nom simple après as"):
         parser.parse("import std.mem as a.b\n", base=tmp_path)
+
+
+@needs_cc
+def test_an_imported_module_may_have_impls(tmp_path: Path) -> None:
+    """Checking the module renamed its methods in place: the importer found `u8__twice`."""
+    module = (
+        "interface Twice {\n    fn twice(x: Self) -> u64\n}\n"
+        "impl Twice for u8 {\n    fn twice(x: u8) -> u64 {\n        return u64(x) * 2\n    }\n}\n"
+        "fn both(comptime T: Twice, x: T) -> u64 {\n    return T.twice(x)\n}\n"
+    )
+    _tree(tmp_path, {"tw.cl": module})
+    for head, call in (("import tw", "both"), ("import tw as w", "w.both")):
+        path = tmp_path / "main.cl"
+        path.write_text(f'{head}\ntest "t" {{\n    assert({call}(u8, 21) == 42)\n}}\n')
+        outcomes, diags, _ = testing.run(path)
+        assert not [d for d in diags if d.level is Level.ERROR], diags
+        assert [o.ok for o in outcomes] == [True], outcomes
