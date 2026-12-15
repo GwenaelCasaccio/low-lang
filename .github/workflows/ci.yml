@@ -142,6 +142,8 @@ jobs:
             --markdown std-contre-c.md || { echo "échec : Map<K, V> contre C++"; status=1; }
           COLUMNS=200 uv run cpu-lang bench bench/hash.cl --target aarch64 --against --reps 3 \
             --markdown std-contre-c.md || { echo "échec : std.hash contre C++"; status=1; }
+          COLUMNS=200 uv run cpu-lang bench bench/string.cl --target aarch64 --against --reps 3 \
+            --markdown std-contre-c.md || { echo "échec : std.string contre C++"; status=1; }
           cat std-contre-c.md >> "$GITHUB_STEP_SUMMARY"
           exit $status
 

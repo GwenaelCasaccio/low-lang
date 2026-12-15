@@ -690,6 +690,7 @@ rapport est contre **le meilleur des deux**, la comparaison la plus dure.
 - `bench/search.cl` compare `std.search` à `std::lower_bound`, `std::partition`, `std::unique`,
   `std::reverse` et `std::rotate`.
 - `bench/array.cl` compare `Vec<T>` à `std::vector` : pousser, réserver, ajouter une tranche, vider.
+- `bench/string.cl` compare `String` et `SmallString` à `std::string` : construire, concaténer, lire.
 - `bench/map.cl` compare `Map<u64, u64>` à `std::unordered_map`. `@data(keep = 1)` : les globales
   gardent leur valeur d'un appel mesuré à l'autre, ici la table remplie par le premier.
 - `bench/sort.cl` compare `std.sort` à `std::sort`, `std::stable_sort` et `qsort`. Sa référence est
@@ -4346,6 +4347,7 @@ coût par élément, pour le P-core et pour l'E-core**, vérifiés par
 | `std.libc` | `malloc`, `calloc`, `aligned_alloc`, `realloc`, `free`, `memcpy`, `memmove`, `memset`, `memcmp` ; `alloc_f32`, `alloc_f64`, `alloc_u64`, `alloc_u8` (alignés sur 64 o, jamais NULL) : la mémoire de la libc, importée par `std.file` | libc | libc |
 | `std.arena` | `Arena`, `arena_init(&ar, &h, octets)`, `arena_alloc(T, &ar, n)` (→ `Option<ptr<T>>`), `arena_bytes`, `arena_reset`, `arena_free` : allocation par incrément sur un tas de `std.alloc`, écrite dans le langage | ~12 instructions, sans appel | idem |
 | `std.array` | `Vec<T>` (`data`, `len`, `cap`), `vec_init(T, &v)`, `vec_push(T, &v, &h, x)` (→ `bool`), `vec_push_or_exit`, `vec_reserve(T, &v, &h, n)`, `vec_push_reserved(T, &v, x)`, `vec_grow(T, &v, &h, n)` (→ `Option<ptr<T>>`, n places à écrire), `vec_extend(T, &v, &h, xs)`, `vec_pop`, `vec_at(T, &v, i)` (→ `Option<T>`), `vec_ptr` (→ `Option<ptr<T>>`), `vec_slice` (→ `slice<T>`), `vec_truncate`, `vec_free(T, &v, &h)` : tableau qui grandit, sur un tas de `std.alloc` passé à l'appel, sans la libc | `vec_push` sur un `Vec` local : 1 c simulé | 2 |
+| `std.string` | `String` (toujours sur le tas) et `SmallString` (23 octets dans la struct), 24 octets chacune : `string_init`, `string_push(&s, &h, c)` (→ `bool`), `string_append(&s, &h, texte)`, `string_insert(&s, &h, i, texte)`, `string_write_u64`, `string_reserve`, `string_clear`, `string_as_slice` (→ `slice<u8>`, sans copie), `string_append_or_exit`, `string_free` ; `small_init`, `small_push`, `small_append`, `small_write_u64`, `small_clear`, `small_as_slice`, `small_on_heap`, `small_free` | un octet poussé : 2,7 c simulés | 6 c |
 | `std.hash` | `interface Hash { hash(k: Self) -> u64, eq(a: Self, b: Self) -> bool }` : les entiers, et `Str` (`ptr`, `len`) pour les chaînes ; `hash_bytes(s)` (wyhash) | `hash_bytes` : 48 octets en 6,2 c simulés | 48 octets en 5,2 c |
 | `std.map` | `Map<K, V>` (`K: Hash`), `map_init(K, V, &m)`, `map_put(K, V, &m, &h, k, v)` (→ `bool`), `map_put_or_exit`, `map_get(K, V, &m, k)` (→ `Option<V>`), `map_ptr` (→ `Option<ptr<V>>`), `map_has`, `map_ptr_or_put(K, V, &m, &h, k, first)` (une seule recherche, pour compter), `map_del` (→ `bool`), `map_reserve`, `map_clear`, `map_free`, `for (s in map_each(K, V, &m))` : table de hachage sur un tas de `std.alloc`, sans la libc | `map_get`, clé `u64`, en L1 : 8,5 c simulés (trouvée), 14,7 (absente) | 14,8 et 17,0 |
 | `std.file` | `read_file`, `read_all` (→ `(octets, longueur)`, un 0 après), `Reader`, `reader_init`, `reader_line`, `reader_free` ; `open`, `read`, `close` | une ligne : `str_find` (32 octets par test), un `read` par tampon de 64 Kio | idem |
@@ -4434,6 +4436,21 @@ coût par élément, pour le P-core et pour l'E-core**, vérifiés par
   Golden Cove. Un `Vec` reçu par adresse les relit à chaque push : `vec_grow` donne alors n cases
   d'un coup. Une struct se pousse par valeur et se lit par `vec_ptr` (`Option` d'une struct
   n'existe pas encore).
+- **Chaînes qui grandissent** (`std.string`, #291) : deux types plutôt qu'une optimisation cachée,
+  le coût se lit dans le nom. `String` est un `Vec<u8>` : une allocation dès le premier octet, puis
+  un accès direct. `SmallString` garde jusqu'à 23 octets dans la struct (`std::string` : 15 en 32
+  octets) ; chaque accès teste où est le texte, et une tranche d'un texte court pointe dans la
+  struct : elle ne suit pas une copie. Les deux rendent une `slice<u8>`, que prennent `std.str` et
+  `hash_bytes`. Ajouter à une chaîne un morceau d'elle-même est permis. Un million de chaînes
+  construites puis rendues, en ticks TSC par chaîne sur un P-core d'Alder Lake :
+
+  | longueur | `String` | `SmallString` | `std::string` |
+  |---|---:|---:|---:|
+  | 1 à 15 octets | 39 | 14 | 16 |
+  | 16 à 23 octets | 38 | 12 | 67 |
+
+  Pousser octet par octet dans une `SmallString` coûte presque deux fois le prix d'une `String` :
+  un appel et deux tests par octet. `bench/string.cl` mesure le reste.
 - **Table de hachage** (`std.map`, #282) : `Map<K, V>`, la disposition de SwissTable. Les cases
   {clé, valeur}, puis un octet de contrôle par case, dans un seul bloc : vide, ou prise avec 7
   bits du hachage. Les cases vont par groupes de 16, dont les octets se comparent en une
@@ -5419,6 +5436,7 @@ src/cpu_lang/
 - [x] `size_of` / `align_of` ; `std.arena` (allocation par incrément visible du simulateur)
 - [x] `std.array` : `Vec<T>`, tableau qui grandit sur un tas explicite, mesuré contre `std::vector` (#281)
 - [x] `std.map` : `Map<K, V>`, table de hachage à groupes SIMD, mesurée contre `std::unordered_map` (#282)
+- [x] `std.string` : `String` sur le tas et `SmallString` en place, mesurées contre `std::string` (#291)
 - [x] `std.hash` : wyhash pour les octets, mélange des entiers, qualité testée (#284)
 - [x] `std.pool` : libération individuelle par liste libre, au-dessus de l'arène (sur le tas de `std.alloc` depuis #273)
 - [x] gdb : variables et paramètres (DWARF tiré de l'allocation, plages de validité), structures, fichiers importés
