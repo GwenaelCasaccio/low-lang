@@ -24,6 +24,12 @@ uint64_t sum_u64(const uint64_t *a, uint64_t n) {
     return s;
 }
 
+uint32_t sum_u32(const uint32_t *a, uint64_t n) {
+    uint32_t s = 0;
+    for (uint64_t i = 0; i < n; i++) s += a[i];
+    return s;
+}
+
 float dot_f32(const float *a, const float *b, uint64_t n) {
     float s = 0;
     for (uint64_t i = 0; i < n; i++) s += a[i] * b[i];
