@@ -49,7 +49,9 @@ def test_std_contracts_hold_on_both_cores(module: str, key: str) -> None:
 
 def test_every_std_loop_has_a_contract_for_each_core() -> None:
     for module in ("reduce", "vec"):
-        for fn in _functions(LIB / "std" / f"{module}.cl"):
+        functions = [f for f in _functions(LIB / "std" / f"{module}.cl") if "__" not in f.name]
+        assert len(functions) >= 4  # the named ones: sum__i16 is an instance made by a test
+        for fn in functions:
             cores = {e.uarch for e in fn.loops()[0].expects} - {None, ""}  # unprefixed: both cores
             expected = {*X86_CORES, "neoverse_n2"} if module == "reduce" else set(X86_CORES)  # vec: no NEON yet
             assert cores == expected, (fn.name, cores)
@@ -65,7 +67,7 @@ def test_reduce_contracts_hold_on_the_n2() -> None:
         failed = [f"{fn.name}: {e.expect}" for e in report.expects if not e.ok]
         assert not failed, failed
         checked += len(report.expects)
-    assert checked == 6
+    assert checked == 7
 
 
 def test_imported_functions_keep_their_module() -> None:
@@ -99,7 +101,7 @@ def test_stdlib_example_runs(tmp_path: Path) -> None:
     res = CliRunner().invoke(app, ["build", str(EXAMPLES / "stdlib.cl"), "-o", str(exe)])
     assert res.exit_code == 0, res.output
     run = subprocess.run([str(exe)], capture_output=True, text=True, check=True)
-    assert run.stdout.split() == ["523776", "1047552", "1023", "525824", "7", "523776"]
+    assert run.stdout.split() == ["523776", "1047552", "1023", "23", "525824", "7", "523776"]
 
 
 def test_pointer_conversion_costs_no_instruction() -> None:

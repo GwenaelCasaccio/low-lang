@@ -95,7 +95,11 @@ test "espaces de noms" {
     assert(r.sum_f32(F, 4) == 10.0)
     var p: ptr<f32> = mem.alloc_f32(16)
     p[0] = 2.5
-    assert(r.max_f32(p, 1) == 2.5)
+    var m: Option<f32> = r.max_f32(p, 1)
+    assert(m.Some == 2.5)
+    m = r.max(f32, p, 1)
+    assert(m.Some == 2.5)
+    assert(r.sum(f32, F, 4) == 10.0)
     mem.free(ptr<u8>(p))
 }
 """

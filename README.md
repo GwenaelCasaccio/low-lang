@@ -844,6 +844,12 @@ var y: f64 = sum(f64, b, n)       // call sum__f64
 schedule sum_f32 = sum(T = f32)   // une instance nommée, avec ses contrats
 ```
 
+Une tranche prend la place d'une paire `a: ptr<T>, n: u64` : avec `xs: slice<f32>`,
+`sum(f32, xs)`, `sum(f32, xs[1..4])` ou `sum(f32, slice(p, n))` sont `sum(f32, xs.ptr, xs.len)`,
+le même code. Les éléments doivent être du type demandé (`xs est slice<u32>, a est ptr<f32>`).
+Un `@expect(vs_c <= r)` devant un `schedule` borne l'appel entier, comme devant `fn` ; un module
+importé apporte aussi ses schedules.
+
 L'instance est une fonction comme une autre, visible comme un `schedule` : l'assembleur dit ce
 qu'elle est (`sum__f64:` puis `# instance de sum(T = f64)`), le rapport la simule à part.
 Elle se compile exactement comme la version écrite à la main (même assembleur, vérifié par les
@@ -903,6 +909,11 @@ fn map(comptime T: type, a: ptr<T>, n: u64, comptime f: fn(T) -> T) {
 map(u64, a, n, |x| [k] x * k + 1)   // instance map__u64_closure1 : imul, aucun call
 map(u64, a, n, double)              // instance map__u64_double, partagée : call double
 ```
+
+**Dans une réduction, la closure devient sa comparaison.** `k = count(i in 0..n) p(a[i])` avec
+`p = |x| [lim] x > lim` est `count(i in 0..n) a[i] > lim`, en vecteurs, instruction pour
+instruction ; de même `find`, `any` et `all`. Le corps de la closure doit y être une comparaison.
+Sur 8 et 16 bits, `count` va un élément à la fois, sans branchement (`setcc`, puis une addition).
 
 **Les captures sont écrites.** `[k]` dit ce que la closure copie de l'appelant ; une variable lue
 sans être listée (`lit k sans le capturer ; écris |x| [k] ...`), listée sans être lue, ou qui
@@ -4283,7 +4294,7 @@ coût par élément, pour le P-core et pour l'E-core**, vérifiés par
 
 | module | fonctions | Golden Cove | Gracemont |
 |---|---|---|---|
-| `std.reduce` | `sum_f32`, `sum_f64`, `sum_u64`, `dot_f32`, `max_f32`, `min_f32` | 0,06 à 0,34 c/élém. | 0,12 à 0,5 |
+| `std.reduce` | `sum(T, a, n)`, `dot`, `sum_overflow` (→ `(T, bool)`), `min`, `max` (→ `Option<T>`), `argmin`, `argmax` (→ `Option<u64>`), `count`, `any`, `all` (une closure : `count(f32, xs, \|x\| x > 1.5)`) ; `T` : `f32`, `f64`, entiers de 8 à 64 bits. Instances nommées, avec contrats : `sum_f32`, `sum_f64`, `sum_u64`, `sum_u32`, `dot_f32`, `max_f32`, `min_f32` | 0,06 à 0,34 c/élém. (instances nommées) | 0,12 à 0,7 |
 | `std.vec` | `add_f32`, `mul_f32`, `fma_f32`, `copy_f32`, `add_f64` | 0,06 à 0,375 | 0,16 à 0,75 |
 | `std.mem` | `copy(T, dst, src, n)`, `move` (chevauchement permis), `fill(T, dst, x, n)`, `compare(T, a, b, n)` (-1, 0 ou 1), `find(T, a, n, x)` (→ `Option<u64>`) ; `copy_u8`, `copy_u64` : écrit dans le langage, sans la libc | `copy`, `fill` : 64 o/cycle simulés | 26 et 32 o/cycle simulés |
 | `std.libc` | `malloc`, `calloc`, `aligned_alloc`, `realloc`, `free`, `memcpy`, `memmove`, `memset`, `memcmp` ; `alloc_f32`, `alloc_f64`, `alloc_u64`, `alloc_u8` (alignés sur 64 o, jamais NULL) : la mémoire de la libc, importée par `std.array`, `std.map` et `std.file` | libc | libc |

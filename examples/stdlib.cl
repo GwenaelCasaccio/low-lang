@@ -4,10 +4,11 @@
 //   cpu-lang sim src/cpu_lang/lib/std/reduce.cl --uarch all -t 0    // les contrats de std.reduce
 //   cpu-lang sim examples/stdlib.cl -f dot_f32 -t 0                 // une fonction importée, ici
 //
-// std.reduce (sum, dot, max, min), std.vec (add, mul, fma, copy) : écrites avec sum/max/for,
+// std.reduce (sum, dot, max, min, count... pour tout type), std.vec (add, mul, fma, copy) : écrites avec sum/max/for,
 // leurs coûts par élément sont des contrats vérifiés sur Golden Cove et Gracemont.
 // std.libc et std.io : la libc (malloc, memset, printf...), opaque pour le simulateur.
 
+import std.option
 import std.reduce
 import std.vec
 import std.libc
@@ -29,8 +30,13 @@ fn main() -> i32 {
     print_f32(s)                     // 523776
     s = dot_f32(a, b, N)
     print_f32(s)                     // 1047552
-    s = max_f32(a, N)
-    print_f32(s)                     // 1023
+    var m: Option<f32> = max(f32, a, N)      // None si le tableau est vide
+    if (m.tag == Option.Some) {
+        print_f32(m.Some)            // 1023
+    }
+    var xs: slice<f32> = slice(a, N)
+    var k: u64 = count(f32, xs, |x| x > 1000.0)
+    print_u64(k)                     // 23
     add_f32(a, b, c, N)
     s = sum_f32(c, N)
     print_f32(s)                     // 525824
