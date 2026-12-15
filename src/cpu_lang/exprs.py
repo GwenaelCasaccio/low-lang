@@ -2455,9 +2455,17 @@ class Lowerer:
                 return
         if isinstance(lhs, s.Imm):
             lhs, rhs, op = rhs, lhs, {"<": ">", "<=": ">=", ">": "<", ">=": "<="}.get(op, op)
-        if isinstance(lhs, s.Mem) and isinstance(rhs, s.Mem):
-            raise self.fail(f"'{e}': deux opérandes en mémoire, x86 n'en compare qu'un")
         c = t.info.canonical
+        if isinstance(lhs, s.Mem) and isinstance(rhs, s.Mem):  # two spilled variables: one loaded in t
+            if c in self.reads(rhs):
+                raise self.fail(f"'{e}': deux opérandes en mémoire, x86 n'en compare qu'un")
+            r64 = RegOp(sized(c, RegClass.GPR, 64))
+            self.raw("mov", r64, self.operand(lhs))
+            self.raw("cmp", r64, self.operand(rhs))
+            low = RegOp(sized(c, RegClass.GPR, 8))
+            self.raw((SETCC_SIGNED if self.cmp_signed else SETCC)[op], low)
+            self.raw("movzx", RegOp(sized(c, RegClass.GPR, 32)), low)
+            return
         low, r32 = RegOp(sized(c, RegClass.GPR, 8)), RegOp(sized(c, RegClass.GPR, 32))
         a = self.operand(lhs)  # type: ignore[arg-type]
         b = self.operand(rhs)  # type: ignore[arg-type]
