@@ -595,6 +595,8 @@ def build_whole(
         (workdir / "kernel.s").write_text(_globals_asm(dataclasses.replace(fn, globals={})))
         sources.append(str(reference))
         flags = (C_FLAGS if machine.native else C_FLAGS_CROSS)[fn.target] + (FAST_MATH if fast else ()) + flags
+        if reference.suffix == ".cc":  # C++: cc compiles it by its extension, its library to link
+            sources.append("-lstdc++")
     data = workdir / "data.bin"
     data.write_bytes(b"".join(b for _, b, _ in buffers))
     exe = workdir / "bench"

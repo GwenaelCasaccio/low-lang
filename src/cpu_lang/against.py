@@ -26,8 +26,11 @@ ROUNDS = 3
 
 
 def reference_for(path: Path) -> Path:
-    """The C file of a module: `ref/<module>.c` beside it."""
-    return path.parent / "ref" / f"{path.stem}.c"
+    """The C file of a module: `ref/<module>.c` beside it, or else `ref/<module>.cc` (C++, its
+    functions extern "C": std::sort)."""
+    c = path.parent / "ref" / f"{path.stem}.c"
+    cpp = c.with_suffix(".cc")
+    return cpp if cpp.exists() and not c.exists() else c
 
 
 def c_functions(reference: Path) -> set[str]:
