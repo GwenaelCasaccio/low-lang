@@ -108,7 +108,7 @@ def test_errors(body: str, message: str) -> None:
 @pytest.mark.parametrize(
     ("body", "message"),
     [
-        ("    var v: i32x8 = 0\n    var w: i32x8 = 0\n    v = v * w", "seuls +, -, &, |, ^"),
+        ("    var v: i64x4 = 0\n    var w: i64x4 = 0\n    v = v * w", "seuls +, -, &, |, ^"),
         ("    var k: u64 = 0\n    var b: u8 = 0\n    k += popcount(b)", "popcount: 'b' est u8"),  # 32 or 64 bits
         ("    var x: f32\n    var v: i32x8 = 0\n    x = hsum(v)", "se somme (hsum) vers un entier"),
     ],

@@ -1823,8 +1823,10 @@ class Lowerer:
                     raise self.fail("'%' : entiers seulement")
                 if t.name == "bool" and op not in ("&", "|", "^"):
                     raise self.fail(f"bool: seulement &, |, ^ (pas '{op}')")
-                if t.elem in INT_LANES and op not in ("", "+", "-", "&", "|", "^"):
-                    raise self.fail(f"{t.name}: seuls +, -, &, |, ^ (vpaddd, vpsubd, vpand...), pas '{op}'")
+                if t.elem in INT_LANES and op not in ("", "+", "-", "&", "|", "^") and (op, t.elem) != ("*", "i32"):
+                    raise self.fail(
+                        f"{t.name}: seuls +, -, &, |, ^ (vpaddd, vpsubd, vpand...), et * en i32x8, pas '{op}'"
+                    )
                 if op in s.OVERFLOW:
                     raise self.fail(f"'{e}' rend deux valeurs : il s'écrit seul, `r, o = {e}`")
                 if op in s.FUNCTIONS and t.elem not in ("f32", "f64") and not (op in SELECT and t.cls is RegClass.GPR):
@@ -3002,7 +3004,7 @@ class Lowerer:
             return
         tc = t.info.canonical
         for prod, add in ((e.rhs, e.lhs), (e.lhs, e.rhs)):
-            if e.op == "+" and isinstance(prod, s.BinOp) and prod.op == "*":
+            if e.op == "+" and isinstance(prod, s.BinOp) and prod.op == "*" and self.type.elem not in INT_LANES:
                 self.fma(prod, add, t)
                 return
         lhs, rhs = e.lhs, e.rhs
@@ -3021,6 +3023,8 @@ class Lowerer:
             self.emit(f"vcmp{self.suffix}", t, a, b, ImmOp(s.COMPARISONS[e.op]))
         elif self.type.elem in INT_LANES and e.op in VEC_BITWISE:  # masks combined: count(x in a if ...)
             self.emit(INT_BITWISE[e.op], t, a, b)
+        elif self.type.elem == "i32" and e.op == "*":
+            self.emit("vpmulld", t, a, b)
         elif self.type.elem in INT_LANES:
             self.emit(("vpadd" if e.op == "+" else "vpsub") + ("q" if self.type.elem == "i64" else "d"), t, a, b)
         else:

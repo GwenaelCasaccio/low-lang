@@ -409,7 +409,7 @@ def _block(
         match st:
             case s.Reduction() if modes[-1] == "check" and _int_sum(st, decls):
                 out.extend(block(_checked_sum(st, env, decls), env))
-            case s.Reduction() if _int_lanes(st, decls) or _float_lanes(st, decls):  # 256 bits; NEON: 128
+            case s.Reduction() if st.kind == "count" or _int_lanes(st, decls) or _float_lanes(st, decls):  # or NEON
                 wide, narrow = reduction(st, env, decls), reduction(st, env, decls, wide=False)
                 out.extend(_generated((s.Vectorized(block(wide, env), block(narrow, env), st.line),), st.line))
             case s.Reduction():
@@ -948,7 +948,7 @@ def _int_count(r: s.Reduction, env: Env, decls: dict[str, str], *, wide: bool) -
     flipped first (vpxor), which keeps their order. `<` swaps the operands; `>=`, `<=` and `!=`
     take the opposite comparison's mask, inverted (vpxor with all ones). The mask (-1 where
     true) is subtracted from `unroll` vectors of counters, summed once at the end (hsum).
-    aarch64 (not wide), and the remaining elements: one by one, `if (a[i] > lim) { k += 1 }`."""
+    The remaining elements: one by one, `if (a[i] > lim) { k += 1 }`. NEON: _neon_count."""
     found = _int_compare(r.body, decls)
     assert found is not None
     kind, elem, op, other = found
@@ -967,7 +967,7 @@ def _int_count(r: s.Reduction, env: Env, decls: dict[str, str], *, wide: bool) -
     one_by_one = s.If(s.Cond(elem, op, other, line), (s.Assign(target, "+", s.Imm(1), line),), (), None, line)
     out: list[s.Stmt] = [s.VarDecl(r.var, "u64", line, init=lo), s.Assign(target, "", s.Imm(0), line)]
     if not wide:
-        return (*out, _rest((one_by_one,), r.var, hi, ("count", line)))
+        return _neon_count(r, kind, s.BinOp(op, elem, other), unroll, (lo, hi, tail))
     vtype, lanes, q, sign, stype = INT_COUNT[kind]
     step = lanes * unroll
     name = r.target
@@ -1048,7 +1048,7 @@ def reduction(
 
     line, what = r.line, r.kind
     if what == "count":
-        return _int_count(r, env, decls, wide=wide) if _int_compare(r.body, decls) else _count(r, env, decls)
+        return _int_count(r, env, decls, wide=wide) if _int_compare(r.body, decls) else _count(r, env, decls, wide=wide)
     if what in ("max", "min") and _int_lanes(r, decls):
         return _int_extreme(r, env, decls, wide=wide)
     widened = decls.get(r.target) in ("u64", "i64") and _int_element(r.body, decls) in ("u32", "i32")
@@ -1127,7 +1127,8 @@ SAME_LANES = {"u64": ("u64", "i64"), "i64": ("u64", "i64"), "u32": ("u32", "i32"
 
 
 def _lane_reads(e: s.Expr, decls: dict[str, str], kinds: tuple[str, ...]) -> bool:
-    """Elements of arrays of `kinds`, combined by + - & | ^ only: they add up in integer lanes
+    """Elements of arrays of `kinds`, combined by + - & | ^ (and * on 32 bits: vpmulld, mla; a
+    64-bit product has no instruction in AVX2 nor NEON) only: they add up in integer lanes
     (vpaddq, vpaddd; add v.2d, v.4s) as they would one by one (wrapping the same way)."""
     from cpu_lang.exprs import type_of  # noqa: PLC0415
 
@@ -1135,7 +1136,7 @@ def _lane_reads(e: s.Expr, decls: dict[str, str], kinds: tuple[str, ...]) -> boo
         case s.Index(base, _, None):
             pt = type_of(decls.get(base, ""))
             return pt is not None and pt.pointee in kinds
-        case s.BinOp(op, lhs, rhs) if op in ("+", "-", "&", "|", "^"):
+        case s.BinOp(op, lhs, rhs) if op in ("+", "-", "&", "|", "^") or (op == "*" and "u32" in kinds):
             return _lane_reads(lhs, decls, kinds) and _lane_reads(rhs, decls, kinds)
     return False
 
@@ -1149,7 +1150,77 @@ def _bases(e: s.Expr) -> Iterator[str]:
             yield from _bases(rhs)
 
 
-def _count(r: s.Reduction, env: Env, decls: dict[str, str]) -> tuple[s.Stmt, ...]:
+NEON_COUNT = {  # comparison: (instruction for signed, unsigned, floats, operands swapped)
+    ">": ("cmgt", "cmhi", "fcmgt", False), ">=": ("cmge", "cmhs", "fcmge", False),
+    "<": ("cmgt", "cmhi", "fcmgt", True), "<=": ("cmge", "cmhs", "fcmge", True),
+    "==": ("cmeq", "cmeq", "fcmeq", False), "!=": ("cmeq", "cmeq", "fcmeq", False),
+}  # fmt: skip
+
+
+def _neon_count(
+    r: s.Reduction, kind: str, test: s.Expr, unroll: int, bounds: tuple[s.Operand, s.Operand, str]
+) -> tuple[s.Stmt, ...]:
+    """count in NEON lanes: one compare whatever the sign (cmgt, cmhi, fcmgt; `!=`: cmeq then
+    mvn), its mask (-1 where true) subtracted from `unroll` vectors of counters, added up at the
+    end (addv, addp). A side that reads no array is copied into every lane before the loop.
+    `test`: a comparison, or several joined by & and | (the filters of an iterator)."""
+    lo, hi, tail = bounds
+    line, target, i = r.line, s.Name(r.target), s.Name(r.var)
+    bits = 32 if kind.endswith("32") else 64
+    lanes = 128 // bits
+    itype = f"i{bits}x{lanes}"
+    vtype = f"{kind}x{lanes}" if kind.startswith("f") else itype
+    counters = [s.Name(f"{r.target}.v{k}") for k in range(unroll)]
+    out: list[s.Stmt] = [s.VarDecl(r.var, "u64", line, init=lo)]
+    number = iter(range(MAX_COPIES))
+
+    def mask(e: s.Expr) -> tuple[s.Name, Callable[[int], list[s.Stmt]], s.CondExpr]:
+        """(the variable of e's mask, the statements that compute it at i + offset, e as a condition)."""
+        tag = f"{r.target}.{next(number)}"
+        m = s.Name(f"{tag}m")
+        out.append(s.VarDecl(m.ident, itype, line))
+        assert isinstance(e, s.BinOp)
+        if e.op in ("&", "|"):
+            (p, left, c), (q, right, d) = mask(e.lhs), mask(e.rhs)
+            join = s.Instr("and" if e.op == "&" else "orr", (m, p, q), line)
+            return m, lambda at: [*left(at), *right(at), join], s.BoolOp("&&" if e.op == "&" else "||", c, d)
+        signed, unsigned, floats, swapped = NEON_COUNT[e.op]
+        mnemonic = floats if kind.startswith("f") else signed if kind.startswith("i") else unsigned
+        x, y = s.Name(f"{tag}x"), s.Name(f"{tag}y")
+        loads: list[tuple[s.Name, s.Expr]] = []
+        for v, side in ((x, e.lhs), (y, e.rhs)):
+            if next(_bases(side), None) is not None:
+                out.append(s.VarDecl(v.ident, vtype, line))
+                loads.append((v, side))
+            else:
+                out.extend((s.VarDecl(f"{v.ident}s", kind, line, init=side),
+                            s.VarDecl(v.ident, vtype, line, init=s.Call("splat", s.Name(f"{v.ident}s")))))  # fmt: skip
+        compare: list[s.Stmt] = [s.Instr(mnemonic, (m, y, x) if swapped else (m, x, y), line)]
+        if e.op == "!=":
+            compare.append(s.Instr("mvn", (m, m), line))
+
+        def at(offset: int) -> list[s.Stmt]:
+            return [*(s.Assign(v, "", _shift(side, r.var, offset), line) for v, side in loads), *compare]
+
+        return m, at, s.Cond(e.lhs, e.op, e.rhs, line)
+
+    m, at, cond = mask(test)
+    out += [s.VarDecl(c.ident, itype, line, init=s.Imm(0)) for c in counters]
+    body: list[s.Stmt] = []
+    for k, c in enumerate(counters):
+        body += [*at(k * lanes), s.Assign(c, "-", m, line)]
+    body.append(s.Assign(i, "+", s.Imm(lanes * unroll), line))
+    main = _guarded(tuple(body), var=r.var, lo=lo, hi=hi, step=lanes * unroll, tail=tail, info=("count", line))
+    out += _with_expects(main, r.expects)
+    out += _tree(counters, lambda p, q: [s.Assign(p, "+", q, line)])
+    out.append(s.Assign(target, "", s.Call("hsum", counters[0]), line))
+    if tail == "scalar":
+        one = s.If(cond, (s.Assign(target, "+", s.Imm(1), line),), (), None, line)
+        out.append(_rest((one,), r.var, hi, ("count", line)))
+    return tuple(out)
+
+
+def _count(r: s.Reduction, env: Env, decls: dict[str, str], *, wide: bool) -> tuple[s.Stmt, ...]:
     """`k = count(i in 0..n, unroll = U) a[i] > b[i]`: number of elements where the comparison holds.
 
     vcmpps gives a mask: all ones (-1 as an integer) in the lanes where the comparison holds.
@@ -1187,12 +1258,24 @@ def _count(r: s.Reduction, env: Env, decls: dict[str, str]) -> tuple[s.Stmt, ...
     unroll = _unroll(r.options, env, "count", line)
     tail = _tail_option(r.options, "scalar", "count", line)
     lo, hi = _operand(r.lo, env, line), _operand(r.hi, env, line)
+    if not wide:  # via: the same counters, NEON has no movmskps
+        assert elem is not None
+        return _neon_count(r, elem, r.body, unroll, (lo, hi, tail))
     step = lanes * unroll
     mask, one = f"{r.var}.m", f"{r.var}.e"
     i = s.Name(r.var)
 
     target = s.Name(r.target)
     out: list[s.Stmt] = [s.VarDecl(r.var, "u64", line, init=lo)]
+    lanes_body = r.body
+    if isinstance(r.body, s.BinOp):  # a[i] > lim, lim an f32: in every lane, before the loop
+        sides = {"lhs": r.body.lhs, "rhs": r.body.rhs}
+        for tag, side in sides.items():
+            if isinstance(side, s.Name) and decls.get(side.ident) == elem:
+                v = f"{r.target}.{tag}"
+                out.append(s.VarDecl(v, vtype, line, init=s.Call("splat", side)))
+                sides[tag] = s.Name(v)
+        lanes_body = s.BinOp(r.body.op, sides["lhs"], sides["rhs"])
     body: list[s.Stmt] = []
     if via == "lanes":
         itype = "i32x8" if elem == "f32" else "i64x4"
@@ -1200,12 +1283,12 @@ def _count(r: s.Reduction, env: Env, decls: dict[str, str]) -> tuple[s.Stmt, ...
         out += [s.VarDecl(c, itype, line, init=s.Imm(0)) for c in counters]
         out.append(s.VarDecl(mask, itype, line))
         for k, c in enumerate(counters):
-            body.append(s.Assign(s.Name(mask), "", _shift(r.body, r.var, k * lanes), line))
+            body.append(s.Assign(s.Name(mask), "", _shift(lanes_body, r.var, k * lanes), line))
             body.append(s.Assign(s.Name(c), "-", s.Name(mask), line))  # true lanes hold -1
     else:
         out += [s.Assign(target, "", s.Imm(0), line), s.VarDecl(mask, vtype, line)]
         for k in range(unroll):
-            body.append(s.Assign(s.Name(mask), "", _shift(r.body, r.var, k * lanes), line))
+            body.append(s.Assign(s.Name(mask), "", _shift(lanes_body, r.var, k * lanes), line))
             body.append(s.Assign(target, "+", s.Call("popcount", s.Name(mask)), line))
     body.append(s.Assign(i, "+", s.Imm(step), line))
     main = _guarded(tuple(body), var=r.var, lo=lo, hi=hi, step=step, tail=tail, info=("count", line))
