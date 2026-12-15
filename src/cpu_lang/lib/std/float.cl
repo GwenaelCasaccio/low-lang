@@ -400,9 +400,7 @@ fn _float_digits(p: ptr<u8>, n: u64, i: u64, w: u64) -> (u64, u64) {
         if ((((t + 8536140394893047414) | t) & 9259542123273814144) != 0) {
             break
         }
-        t = t * 10 + (t >> 8)                                    // 4 paires, puis les 8 chiffres
-        t = (t & 1095216660735) * 4294967296000100 + ((t >> 16) & 1095216660735) * 42949672960001
-        w = w * 100000000 + (t >> 32)
+        w = w * 100000000 + _float_value8(t)
         i += 8
     }
     while (i < n) {
@@ -437,11 +435,9 @@ fn _float_bits(w: u64, q: i64) -> u64 {
     var at: u64 = u64(q + 342) * 2
     var p5: ptr<u64> = &_FLOAT_POW5[at]
     var high: u64 = mulhi(w, p5[0])
-    var low: u64 = w * p5[0]
     if ((high & 511) == 511) {
         var more: u64 = mulhi(w, p5[1])
-        low += more
-        if (low < more) {
+        if (w * p5[0] + more < more) {
             high += 1
         }
     }
@@ -456,9 +452,12 @@ fn _float_bits(w: u64, q: i64) -> u64 {
         m = m >> u64(1 - e)
         return (m + (m & 1)) >> 1                                // 2^52 : le plus petit normal
     }
-    if (low <= 1 && q >= -4 && q <= 23 && (m & 3) == 1) {
-        if ((m << shift) == high) {                              // le milieu exact : vers le pair
-            m -= 1
+    if (u64(q + 4) <= 27 && (m & 3) == 1) {                      // q de -4 à 23 : le milieu exact, vers le pair
+        if ((m << shift) == high) {
+            var rest: u64 = mulhi(w, p5[1])
+            if (w * p5[0] + rest <= 1) {
+                m -= 1
+            }
         }
     }
     m = (m + (m & 1)) >> 1
@@ -477,54 +476,116 @@ fn _float_bits(w: u64, q: i64) -> u64 {
 fn float_parse(s: slice<u8>) -> (f64, u64) {
     var p: ptr<u8> = s.ptr
     var n: u64 = s.len
+    if (n < 9) {
+        return tail _float_short(p, n)
+    }
+    var c: u8 = p[0]
+    var start: u64 = select(c == '-', 1, 0)
+    start = select(c == '+', 1, start)
+    return tail _float_head(p, n, start, _float_load(&p[start]) ^ _NUM_ZEROS)
+}
+
+// Au plus 8 octets
+fn _float_short(p: ptr<u8>, n: u64) -> (f64, u64) {
     if (n == 0) {
         return (0.0, 0)
     }
     var c: u8 = p[0]
-    var neg: u64 = select(c == '-', 1, 0)
-    var start: u64 = select(c == '+', 1, neg)
+    var start: u64 = select(c == '-', 1, 0)
+    start = select(c == '+', 1, start)
     if (start >= n) {
         return (0.0, 0)
     }
-    var t: u64 = _num_word(&p[start], n - start) ^ _NUM_ZEROS
-    var k: u64 = _num_leading_digits(t)
-    if (k == 8) {
-        return tail _float_whole(p, n, start, neg)
+    return tail _float_head(p, n, start, _num_word(&p[start], n - start) ^ _NUM_ZEROS)
+}
+
+// t : les 8 octets à partir de start, moins '0'
+fn _float_head(p: ptr<u8>, n: u64, start: u64, t: u64) -> (f64, u64) {
+    // Un bit par octet qui n'est pas un chiffre : le plus bas dit où finissent les chiffres ; si
+    // c'est un point, qui ne donne pas de retenue, le suivant dit où finissent les décimales.
+    var m: u64 = ((t + 8536140394893047414) | t) & 9259542123273814144
+    var k: u64 = _num_low_zero_bytes(m)
+    if (((t >> (k * 8)) & 255) != 30 || m == 0) {                // '.' ^ '0'
+        return tail _float_plain(p, n, start, k, t)
     }
-    var i: u64 = start + k
-    var after: u64 = 0                                           // chiffres après le point
-    var high: u64 = t >> (k * 8)
-    if ((high & 255) == 30) {                                    // '.' ^ '0'
-        var low: u64 = (1 << (k * 8)) - 1
-        var up: u64 = (t >> 8) | 18374686479671623680            // l'octet libéré n'est pas un chiffre
-        t = (t & low) | (up ^ (up & low))
-        var all: u64 = _num_leading_digits(t)
-        after = all - k
-        k = all
-        i = start + all + 1
+    var below: u64 = (m ^ (m - 1)) >> 8                          // les k premiers octets
+    m = m & (m - 1)
+    var end: u64 = _num_low_zero_bytes(m)                        // 8 s'il n'y en a pas d'autre
+    var up: u64 = t >> 8
+    t = up ^ ((t ^ up) & below)                                  // le point ôté
+    k += 1 - end                                                 // moins le nombre de décimales
+    if (end == 8) {
+        return tail _float_fraction(p, n, start, _float_value8(t << 8), i64(k))
+    }
+    if (end == 1) {
+        return (0.0, 0)                                          // un point seul
+    }
+    return tail _float_end(p, n, start + end, _float_value8(t << (72 - end * 8)), i64(k))
+}
+
+// 8 chiffres, un par octet, des zéros devant s'il y en a moins : leur valeur
+@inline
+fn _float_value8(t: u64) -> u64 {
+    t = t * 10 + (t >> 8)                                        // 4 paires, puis les 8 chiffres
+    return ((t & 1095216660735) * 4294967296000100 + ((t >> 16) & 1095216660735) * 42949672960001) >> 32
+}
+
+// k chiffres, sans point derrière, ou 8 et peut-être plus
+fn _float_plain(p: ptr<u8>, n: u64, start: u64, k: u64, t: u64) -> (f64, u64) {
+    if (k == 8) {
+        return tail _float_whole(p, n, start)
     }
     if (k == 0) {
         return tail _float_word(p, n, start)
     }
-    var w: u64 = _num_value(t, k)
-    if (i == start + 8 && i < n) {
-        return tail _float_fraction(p, n, start, after, w)
-    }
-    if (i < n && (p[i] | 32) == 'e') {
-        return tail _float_scaled(p, n, start, i, w, after)
-    }
-    return tail _float_make(w, 0 - i64(after), i, neg)
+    return tail _float_end(p, n, start + k, _num_value(t, k), 0)
 }
 
-// 7 chiffres et le point lus, after d'entre eux après le point : la suite des décimales
-fn _float_fraction(p: ptr<u8>, n: u64, start: u64, after: u64, w: u64) -> (f64, u64) {
+// Au plus 19 chiffres, qui finissent en i : w * 10^q, et l'exposant s'il y en a un
+fn _float_end(p: ptr<u8>, n: u64, i: u64, w: u64, q: i64) -> (f64, u64) {
+    if (i < n && (p[i] | 32) == 'e') {
+        return tail _float_power(p, n, i, w, q)
+    }
+    var c: u8 = p[0]
+    return tail _float_make(w, q, i, select(c == '-', 1, 0))
+}
+
+// Pareil, un 'e' en i. La longueur de l'exposant, 1 à 4 chiffres, ne décide d'aucune branche.
+fn _float_power(p: ptr<u8>, n: u64, i: u64, w: u64, q: i64) -> (f64, u64) {
+    i += 1
+    if (i >= n || n < 8) {
+        return tail _float_power_any(p, n, i, w, q)
+    }
+    var t: u64 = _num_next_word(p, n, i)
+    var neg: u64 = select((t & 255) == '-', 1, 0)
+    var signed: u64 = select((t & 255) == '+', 1, neg)
+    t = (t >> (signed * 8)) ^ _NUM_ZEROS
+    var k: u64 = _num_leading_digits(t)
+    if (k - 1 > 3) {
+        return tail _float_power_any(p, n, i, w, q)
+    }
+    t = (t << (32 - k * 8)) & 4294967295                         // 4 chiffres, des zéros devant
+    t = t * 10 + (t >> 8)
+    t = (t & 255) * 100 + ((t >> 16) & 255)
+    q += i64((t ^ (0 - neg)) + neg)
+    return tail _float_make(w, q, i + signed + k, select(p[0] == '-', 1, 0))
+}
+
+// Le cas général : i, juste après le 'e'
+fn _float_power_any(p: ptr<u8>, n: u64, i: u64, w: u64, q: i64) -> (f64, u64) {
+    var (x: i64, used: u64) = _float_exponent(p, n, i)
+    var c: u8 = p[0]
+    return tail _float_make(w, q + x, i - 1 + used, select(c == '-', 1, 0))
+}
+
+// 7 chiffres et le point lus : w * 10^q ; la suite des décimales
+fn _float_fraction(p: ptr<u8>, n: u64, start: u64, w: u64, q: i64) -> (f64, u64) {
     var i: u64 = start + 8
+    q += i64(i)
     if (i + 8 <= n) {
         var t: u64 = _float_load(&p[i]) ^ _NUM_ZEROS
         if ((((t + 8536140394893047414) | t) & 9259542123273814144) == 0) {
-            t = t * 10 + (t >> 8)
-            t = (t & 1095216660735) * 4294967296000100 + ((t >> 16) & 1095216660735) * 42949672960001
-            w = w * 100000000 + (t >> 32)
+            w = w * 100000000 + _float_value8(t)
             i += 8
         }
     }
@@ -534,17 +595,12 @@ fn _float_fraction(p: ptr<u8>, n: u64, start: u64, after: u64, w: u64) -> (f64, 
             break
         }
         if (i - start == 20) {                                   // 19 chiffres et le point
-            return tail _float_many(p, n, start, i, w, after + 12)
+            return tail _float_many(p, n, start, i, w, i - u64(q))
         }
         w = w * 10 + d
         i += 1
     }
-    after += i - start - 8
-    if (i < n && (p[i] | 32) == 'e') {
-        return tail _float_power(p, n, start, i, w, after)
-    }
-    var c: u8 = p[0]
-    return tail _float_make(w, 0 - i64(after), i, select(c == '-', 1, 0))
+    return tail _float_end(p, n, i, w, q - i64(i))
 }
 
 // Les 19 premiers chiffres, after d'entre eux après le point, valent w ; d'autres suivent à partir
@@ -578,7 +634,7 @@ fn _float_many(p: ptr<u8>, n: u64, start: u64, i: u64, w: u64, after: u64) -> (f
 }
 
 // Au moins 8 chiffres avant le point
-fn _float_whole(p: ptr<u8>, n: u64, start: u64, neg: u64) -> (f64, u64) {
+fn _float_whole(p: ptr<u8>, n: u64, start: u64) -> (f64, u64) {
     var (w: u64, i: u64) = _float_digits(p, n, start, 0)
     var after: u64 = 0
     if (i < n && p[i] == '.') {
@@ -587,34 +643,21 @@ fn _float_whole(p: ptr<u8>, n: u64, start: u64, neg: u64) -> (f64, u64) {
         after = j - i - 1
         i = j
     }
-    return tail _float_scaled(p, n, start, i, w, after)
-}
-
-// Les chiffres finissent en i, after après le point ; w leur valeur s'ils sont au plus 19
-fn _float_scaled(p: ptr<u8>, n: u64, start: u64, i: u64, w: u64, after: u64) -> (f64, u64) {
+    var q: i64 = 0 - i64(after)
+    if (i - start <= 19 + select(after != 0, 1, 0)) {
+        return tail _float_end(p, n, i, w, q)
+    }
     if (i < n && (p[i] | 32) == 'e') {
-        return tail _float_power(p, n, start, i, w, after)
+        var (x: i64, used: u64) = _float_exponent(p, n, i + 1)
+        q += x
+        i += used
     }
-    if (i - start > 19 + select(after != 0, 1, 0)) {
-        return tail _float_long(p, n, start, i, 0 - i64(after))
-    }
-    var c: u8 = p[0]
-    return tail _float_make(w, 0 - i64(after), i, select(c == '-', 1, 0))
-}
-
-// Pareil, un 'e' en i
-fn _float_power(p: ptr<u8>, n: u64, start: u64, i: u64, w: u64, after: u64) -> (f64, u64) {
-    var (x: i64, used: u64) = _float_exponent(p, n, i + 1)
-    if (i - start > 19 + select(after != 0, 1, 0)) {
-        return tail _float_long(p, n, start, i + used, x - i64(after))
-    }
-    var c: u8 = p[0]
-    return tail _float_make(w, x - i64(after), i + used, select(c == '-', 1, 0))
+    return tail _float_long(p, n, start, i, q)
 }
 
 // w * 10^q (w < 10^19, exact), négatif si neg vaut 1, et le nombre d'octets lus
 fn _float_make(w: u64, q: i64, used: u64, neg: u64) -> (f64, u64) {
-    if (w - 1 < 9007199254740992 && q >= -22 && q <= 22) {
+    if (w - 1 < 9007199254740992 && u64(q + 22) <= 44) {         // q de -22 à 22
         var v: f64 = f64(i64((w ^ (0 - neg)) + neg))
         if (q < 0) {
             return (v / _FLOAT_POW10[0 - q], used)

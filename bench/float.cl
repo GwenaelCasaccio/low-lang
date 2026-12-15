@@ -11,8 +11,8 @@ import std.num
 import std.float
 
 global _READY: [u64; 1]
-global _TEXT: [u8; 262144]           // 4 séries de 2048
-global _LENGTHS: [u64; 8192]
+global _TEXT: [u8; 1048576]           // 4 séries de 8192
+global _LENGTHS: [u64; 32768]
 
 fn _put(k: u64, whole: u64, part: u64, digits: u64, exp: u64) {
     var p: ptr<u8> = &_TEXT[k * 32]
@@ -42,13 +42,13 @@ fn _prepare() {
     }
     _READY[0] = 1
     var x: u64 = 1
-    for (var i: u64 = 0; i < 2048; i += 1) {
+    for (var i: u64 = 0; i < 8192; i += 1) {
         x = x * 6364136223846793005 + 1442695040888963407
         var r: u64 = x ^ (x >> 29)
         _put(i, r % 10000, (r >> 32) % 100, 2, 0)
-        _put(i + 2048, 0, r % 100000000000000000, 16 + (x >> 63), 0)
-        _put(i + 4096, 1 + r % 9, r % 10000000000000000, 16, 1 + (x >> 40) % 300)
-        _put(i + 6144, 1 + r % 9000000, r, 18, 0)
+        _put(i + 8192, 0, r % 100000000000000000, 16 + (x >> 63), 0)
+        _put(i + 16384, 1 + r % 9, r % 10000000000000000, 16, 1 + (x >> 40) % 300)
+        _put(i + 24576, 1 + r % 9000000, r, 18, 0)
     }
 }
 
@@ -64,39 +64,39 @@ fn _read(n: u64, from: u64) -> f64 {
     return sum
 }
 
-@data(n = 2048, keep = 1)
-@expect(golden_cove: vs_c <= 0.95)
-@expect(gracemont: vs_c <= 1.05)
+@data(n = 8192, keep = 1)
+@expect(golden_cove: vs_c <= 0.75)
+@expect(gracemont: vs_c <= 0.85)
 @expect(neoverse_n2: vs_c <= 3)
 fn money(n: u64) -> f64 {
     return _read(n, 0)
 }
 
-@data(n = 2048, keep = 1)
-@expect(golden_cove: vs_c <= 1.35)
-@expect(gracemont: vs_c <= 1.3)
+@data(n = 8192, keep = 1)
+@expect(golden_cove: vs_c <= 1.2)
+@expect(gracemont: vs_c <= 1.12)
 @expect(neoverse_n2: vs_c <= 3)
 fn unit(n: u64) -> f64 {
-    return _read(n, 2048)
+    return _read(n, 8192)
 }
 
-@data(n = 2048, keep = 1)
-@expect(golden_cove: vs_c <= 1.5)
-@expect(gracemont: vs_c <= 1.4)
+@data(n = 8192, keep = 1)
+@expect(golden_cove: vs_c <= 1.05)
+@expect(gracemont: vs_c <= 1.08)
 @expect(neoverse_n2: vs_c <= 3)
 fn wide(n: u64) -> f64 {
-    return _read(n, 4096)
+    return _read(n, 16384)
 }
 
-@data(n = 2048, keep = 1)
-@expect(golden_cove: vs_c <= 1.05)
-@expect(gracemont: vs_c <= 1)
+@data(n = 8192, keep = 1)
+@expect(golden_cove: vs_c <= 0.85)
+@expect(gracemont: vs_c <= 0.88)
 @expect(neoverse_n2: vs_c <= 3)
 fn many(n: u64) -> f64 {
-    return _read(n, 6144)
+    return _read(n, 24576)
 }
 
-@data(n = 2048, keep = 1)
+@data(n = 8192, keep = 1)
 @expect(golden_cove: vs_c <= 0.35)
 @expect(gracemont: vs_c <= 0.35)
 @expect(neoverse_n2: vs_c <= 3)
@@ -104,26 +104,26 @@ fn money_strtod(n: u64) -> f64 {
     return _read(n, 0)
 }
 
-@data(n = 2048, keep = 1)
+@data(n = 8192, keep = 1)
 @expect(golden_cove: vs_c <= 0.35)
 @expect(gracemont: vs_c <= 0.35)
 @expect(neoverse_n2: vs_c <= 3)
 fn unit_strtod(n: u64) -> f64 {
-    return _read(n, 2048)
+    return _read(n, 8192)
 }
 
-@data(n = 2048, keep = 1)
+@data(n = 8192, keep = 1)
 @expect(golden_cove: vs_c <= 0.35)
 @expect(gracemont: vs_c <= 0.35)
 @expect(neoverse_n2: vs_c <= 3)
 fn wide_strtod(n: u64) -> f64 {
-    return _read(n, 4096)
+    return _read(n, 16384)
 }
 
-@data(n = 2048, keep = 1)
+@data(n = 8192, keep = 1)
 @expect(golden_cove: vs_c <= 0.35)
 @expect(gracemont: vs_c <= 0.35)
 @expect(neoverse_n2: vs_c <= 3)
 fn many_strtod(n: u64) -> f64 {
-    return _read(n, 6144)
+    return _read(n, 24576)
 }
