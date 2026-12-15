@@ -280,6 +280,9 @@ def _replace_expects(stmts: tuple[s.Stmt, ...], expects: tuple[s.Expect, ...]) -
         elif isinstance(st, s.If):  # sum(...) expanded: its main loop under `if n >= step`
             then, orelse = _replace_expects(st.then, expects), _replace_expects(st.orelse, expects)
             out.append(dataclasses.replace(st, then=then, orelse=orelse))
+        elif isinstance(st, s.Vectorized):  # a reduction: one version per target, the same contracts
+            x86, neon = _replace_expects(st.x86, expects), _replace_expects(st.neon, expects)
+            out.append(dataclasses.replace(st, x86=x86, neon=neon))
         else:
             out.append(st)
     return tuple(out)

@@ -192,3 +192,25 @@ def test_the_interpreter_reduces_across_lanes() -> None:
     machine.vregs["v2"], machine.vregs["v3"] = (8, (1, 2)), (8, (M64, 0))  # bit: the new lane where the mask is set
     machine.execute(IrInstr("bit", tuple(RegOp(f"v{k}.16b") for k in (2, 1, 3)), 1, "bit"))
     assert machine.lanes(RegOp("v2.2d"), 8, False) == (M64, 2)
+
+
+@pytest.mark.parametrize("target", [X86_64, AARCH64], ids=["x86_64", "aarch64"])
+@pytest.mark.parametrize("t", ["f32", "u64", "i32"])
+def test_a_schedule_contract_reaches_the_main_loop(t: str, target: Target) -> None:
+    """The two versions of a reduction (x86, NEON) both take the contract of a schedule."""
+    source = f"""
+fn total(a: ptr<{t}>, n: u64) -> {t} {{
+    comptime U = 1
+    var s: {t} = {"0.0" if t == "f32" else "0"}
+    s = sum(i in 0..n, unroll = U) a[i]
+    return s
+}}
+
+@expect(cycles_per_element <= 1.0)
+schedule total_4 = total(U = 4)
+"""
+    program, diags = sema.analyze(parser.parse(source), target=target)
+    assert not [d for d in diags if d.level is Level.ERROR], diags
+    fn = program.function("total_4")
+    assert fn is not None
+    assert {loop.role: bool(loop.expects) for loop in fn.loops()} == {"sum, principale": True, "sum, reste": False}
