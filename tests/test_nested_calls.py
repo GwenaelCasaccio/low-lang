@@ -75,9 +75,63 @@ test "divisions dans les expressions" {
 }
 """
 
+INDICES = """
+struct V { data: ptr<u64>, len: u64 }
+
+global A: [u64; 4] = [10, 20, 30, 40]
+global IDX: [u64; 3] = [3, 0, 3]
+
+fn three(x: u64) -> u64 {
+    return x * 3
+}
+
+fn gather(a: ptr<u64>, idx: ptr<u64>, n: u64) -> u64 {
+    var s: u64 = 0
+    var i: u64 = 0
+    while (i < n) {
+        s += a[idx[i]]
+        i += 1
+    }
+    return s
+}
+
+fn put(v: ptr<V>, x: u64) {
+    var d: ptr<u64> = v[0].data
+    d[v[0].len] = x
+    v[0].len = three(v[0].len) - v[0].len * 2 + 1
+}
+
+fn count(v: ptr<V>, limit: u64) -> u64 {
+    var i: u64 = 0
+    while (v[0].data[v[0].len] > i && i < limit) {
+        i += 1
+        v[0].len = i % 2
+    }
+    return i
+}
+
+test "indices calculés et appels rangés dans un champ" {
+    assert(gather(A, IDX, 3) == 90)
+    var b: [u64; 4]
+    var v: V
+    var pb: ptr<u64> = &b[0]
+    v.data = pb
+    v.len = 0
+    put(&v, 7)
+    put(&v, 8)
+    assert(b[0] == 7)
+    assert(b[1] == 8)
+    assert(v.len == 2)
+    b[0] = 5
+    b[1] = 2
+    v.len = 0
+    assert(count(&v, 9) == 3)
+}
+"""
+
 
 @needs_cc
-@pytest.mark.parametrize("src", [NESTED, DIVISIONS])
+@pytest.mark.parametrize("src", [NESTED, DIVISIONS, INDICES])
 def test_nested_calls_run(tmp_path: Path, src: str) -> None:
     path = tmp_path / "n.cl"
     path.write_text(src)
@@ -107,3 +161,36 @@ def test_several_results_are_not_a_value() -> None:
     _, diags = compile_source(src)
     errors = [d.message for d in diags if d.level is Level.ERROR]
     assert len(errors) == 1 and "reçois les résultats, `a, b = d(a)`" in errors[0]
+
+
+def test_an_index_an_address_cannot_hold_is_computed_first() -> None:
+    """d[v[0].len] = x: the field read into its variable, then one store; v[0].len = f(...): the
+    call first, then the store. In a while condition, the index is read again at each test."""
+    program = compile_ok(INDICES.split("test ", maxsplit=1)[0])
+    put = program.function("put")
+    assert put is not None
+    origins = [re.sub(r"__c\d+_", "t", i.origin or "") for i in put.code()[0] if i.origin]
+    assert "t0 = v[0].len" in origins and "d[t0] = x" in origins
+    call = origins.index("var t0: u64 = three(v[0].len)")
+    after = [o for o in origins[call:] if o != origins[call]]
+    assert after[0].startswith("v[0].len = t0 - "), origins
+
+
+def test_on_aarch64_too() -> None:
+    from cpu_lang import codegen, parser, sema
+    from cpu_lang.target import AARCH64
+
+    program, diags = sema.analyze(parser.parse(INDICES.split("test ", maxsplit=1)[0]), target=AARCH64)
+    assert not [d for d in diags if d.level is Level.ERROR], diags
+    assert "\nput:\n" in codegen.generate(program)
+
+
+def test_an_index_after_and_is_not_read_beforehand() -> None:
+    """`i < n && a[idx[i]] > 0`: idx[i] read before the test could be past the end."""
+    src = (
+        "fn f(a: ptr<u64>, idx: ptr<u64>, n: u64) -> u64 {\n    var i: u64 = 0\n"
+        "    while (i < n && a[idx[i]] > 0) {\n        i += 1\n    }\n    return i\n}\n"
+    )
+    _, diags = compile_source(src)
+    errors = [d.message for d in diags if d.level is Level.ERROR]
+    assert len(errors) == 1 and "un appel, une division ou un indice calculé après && / ||" in errors[0], errors
