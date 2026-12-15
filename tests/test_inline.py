@@ -295,3 +295,65 @@ def test_inline_goes_before_a_call_only() -> None:
     source = "fn g(x: u64) -> u64 {\n    inline mov rax, x\n    return x\n}\n"
     with pytest.raises(parser.ParseError, match="seulement devant un call"):
         parser.parse(source)
+
+
+RESULTS = """
+fn bump(p: ptr<u64>) -> u64 {
+    p[0] += 1
+    return p[0]
+}
+
+@inline
+fn twice(p: ptr<u64>) -> u64 {
+    bump(p)
+    return bump(p)
+}
+
+@inline
+fn plus(p: ptr<u64>) -> u64 {
+    return bump(p) + 1
+}
+
+@inline
+fn order(a: u64, b: u64) -> (u64, u64) {
+    if (a <= b) {
+        return (a, b)
+    }
+    return (b, a)
+}
+
+fn forward(a: u64, b: u64) -> (u64, u64) {
+    return order(a, b)
+}
+
+test "un résultat ignoré garde les effets" {
+    var x: [u64; 1]
+    x[0] = 0
+    twice(&x[0])
+    assert(x[0] == 2)
+    plus(&x[0])
+    assert(x[0] == 3)
+}
+
+test "plusieurs résultats" {
+    var a: u64 = 9
+    var b: u64 = 4
+    a, b = order(a, b)
+    assert(a == 4)
+    assert(b == 9)
+    var (c: u64, d: u64) = forward(7, 2)
+    assert(c == 2)
+    assert(d == 7)
+}
+"""
+
+
+@pytest.mark.parametrize("target", [[], ["--target", "aarch64"]])
+def test_several_results_and_ignored_ones(tmp_path: Path, target: list[str]) -> None:
+    """`return g(x)` copied where the result is ignored: g still runs. `a, b = f(a, b)` copied too."""
+    path = tmp_path / "results.cl"
+    path.write_text(RESULTS)
+    res = runner.invoke(app, ["test", str(path), *target])
+    assert res.exit_code == 0, res.output
+    assert "2/2" in res.output
+    assert "    call order" not in _function(_asm(RESULTS), "forward")
