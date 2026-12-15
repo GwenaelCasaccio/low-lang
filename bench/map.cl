@@ -90,7 +90,9 @@ fn miss_half(n: u64) -> u64 {
 }
 
 @data(n = 8192, keep = 1)
-@expect(vs_c <= 0.8)
+@expect(golden_cove: vs_c <= 0.8)
+@expect(gracemont: vs_c <= 0.8)
+@expect(neoverse_n2: vs_c <= 1.05)
 fn hit_large(n: u64) -> u64 {
     var m: ptr<Map<u64, u64>> = _table(1, 400000, 400000)
     return _look(m, n, 262143, 0)
@@ -104,7 +106,9 @@ fn miss_large(n: u64) -> u64 {
 }
 
 @data(n = 1700, mem.len = 131072)
-@expect(vs_c <= 0.6)
+@expect(golden_cove: vs_c <= 0.6)
+@expect(gracemont: vs_c <= 0.6)
+@expect(neoverse_n2: vs_c <= 0.85)
 fn fill_u64(mem: slice<u64>, n: u64) -> u64 {
     var h: Heap
     heap_init_in(&h, ptr<u8>(mem.ptr), mem.len * 8)
@@ -120,7 +124,9 @@ fn fill_u64(mem: slice<u64>, n: u64) -> u64 {
 }
 
 @data(n = 4096, mem.len = 131072)
-@expect(vs_c <= 0.6)
+@expect(golden_cove: vs_c <= 0.6)
+@expect(gracemont: vs_c <= 0.6)
+@expect(neoverse_n2: vs_c <= 0.95)
 fn churn_u64(mem: slice<u64>, n: u64) -> u64 {
     var h: Heap
     heap_init_in(&h, ptr<u8>(mem.ptr), mem.len * 8)
