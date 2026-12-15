@@ -1057,6 +1057,7 @@ def allocate(
             out.spills[name] = out.entry_offset(name)
     for name, size in sizes.items():
         out.arrays[name] = outgoing + offsets[name] if frame else -(offsets[name] + size)
+    assert not saves or frame, f"{f.name}: cold saves without a frame"  # they would overwrite the return address
     for at, names in saves.items():  # strict (a typed call): always a frame
         out.cold_saves[at] = [(n, reg, outgoing + offsets[f"{at}:{n}"]) for n, reg in names]
     if not free_params and any(n in in_memory for n in f.hot) and set(out.registers) - set(f.hot):
