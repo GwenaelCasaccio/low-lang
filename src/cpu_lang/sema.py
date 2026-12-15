@@ -16,6 +16,7 @@ from cpu_lang import (
     fnptrs,
     inline,
     isa,
+    products,
     structvars,
     tailcall,
     views,
@@ -1819,6 +1820,7 @@ def _x86(module: s.Module, diags: list[Diagnostic], avx512: bool) -> tuple[Progr
                 fn.error(f.line, f"@data: {dist.kind} attend {DISTRIBUTIONS[dist.kind]} argument(s)")
         allocated = {v: r for v, r in fn.alloc.registers.items() if fn.names.get(v) == r}
         allocated |= {v: f"{fn.spills[v]} (pile)".split(" ", 1)[1] for v in fn.alloc.spills if v in fn.spills}
+        body = products.one_multiplication(body)
         if fn.alloc.frame:
             body = _with_frame(body, fn.alloc.frame, f.line)
         if fn.alloc.saved:
