@@ -7,15 +7,15 @@
 // reserved_* : la place réservée d'abord. grow_* : n places prises d'un coup, puis écrites (en C++,
 // resize). extend_* : par tranches de 16. pop_* : remplir, vider.
 //
-// gcc garde le std::vector, variable locale, dans des registres ; ici v est en mémoire, et chaque
-// vec_push relit le len écrit par le précédent (#393) : d'où push_*, reserved_* et pop_*.
+// v est une variable locale : ses champs sont dans des registres pendant la boucle (#393), comme
+// ceux du std::vector avec gcc -O3.
 
 import std.array
 
 @data(n = 4096, mem.len = 65536)
-@expect(golden_cove: vs_c <= 2.6)
-@expect(gracemont: vs_c <= 2.6)
-@expect(neoverse_n2: vs_c <= 3.2)
+@expect(golden_cove: vs_c <= 1.4)
+@expect(gracemont: vs_c <= 1.4)
+@expect(neoverse_n2: vs_c <= 1.9)
 fn push_u64(mem: slice<u64>, n: u64) -> u64 {
     var h: Heap
     heap_init_in(&h, ptr<u8>(mem.ptr), mem.len * 8)
@@ -32,9 +32,9 @@ fn push_u64(mem: slice<u64>, n: u64) -> u64 {
 }
 
 @data(n = 4096, mem.len = 65536)
-@expect(golden_cove: vs_c <= 2.6)
-@expect(gracemont: vs_c <= 2.6)
-@expect(neoverse_n2: vs_c <= 5)
+@expect(golden_cove: vs_c <= 1.4)
+@expect(gracemont: vs_c <= 1.4)
+@expect(neoverse_n2: vs_c <= 1.9)
 fn push_f32(mem: slice<u64>, n: u64) -> u64 {
     var h: Heap
     heap_init_in(&h, ptr<u8>(mem.ptr), mem.len * 8)
@@ -51,7 +51,7 @@ fn push_f32(mem: slice<u64>, n: u64) -> u64 {
 }
 
 @data(n = 4096, mem.len = 65536)
-@expect(vs_c <= 3.9)
+@expect(vs_c <= 1.7)
 fn reserved_u64(mem: slice<u64>, n: u64) -> u64 {
     var h: Heap
     heap_init_in(&h, ptr<u8>(mem.ptr), mem.len * 8)
@@ -95,7 +95,9 @@ fn grow_u64(mem: slice<u64>, n: u64) -> u64 {
 }
 
 @data(n = 4096, mem.len = 65536, xs = uniform(0, 1000000))
-@expect(vs_c <= 1.9)
+@expect(golden_cove: vs_c <= 2.4)   // 1,43 à 2,01 d'une passe à l'autre, à code égal
+@expect(gracemont: vs_c <= 1.9)
+@expect(neoverse_n2: vs_c <= 1.9)
 fn extend_u64(mem: slice<u64>, xs: ptr<u64>, n: u64) -> u64 {
     var h: Heap
     heap_init_in(&h, ptr<u8>(mem.ptr), mem.len * 8)
@@ -112,9 +114,9 @@ fn extend_u64(mem: slice<u64>, xs: ptr<u64>, n: u64) -> u64 {
 }
 
 @data(n = 4096, mem.len = 65536)
-@expect(golden_cove: vs_c <= 3.3)
-@expect(gracemont: vs_c <= 3.3)
-@expect(neoverse_n2: vs_c <= 4.2)
+@expect(golden_cove: vs_c <= 2.1)
+@expect(gracemont: vs_c <= 1.9)
+@expect(neoverse_n2: vs_c <= 2.6)
 fn pop_u64(mem: slice<u64>, n: u64) -> u64 {
     var h: Heap
     heap_init_in(&h, ptr<u8>(mem.ptr), mem.len * 8)

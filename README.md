@@ -710,7 +710,7 @@ suivante (sans `-f` : chaque fonction du fichier, schedules compris) :
 |---|---|
 | source | la fonction telle qu'écrite |
 | déplié | `defer`, `comptime`, schedules, réductions, `for`, itérateurs, tranches, `match` sur une énumération |
-| réécrit | appels et divisions sortis des conditions, structs par valeur, pointeurs de fonction, `@inline`, `return tail` |
+| réécrit | appels et divisions sortis des conditions, structs par valeur, pointeurs de fonction, `@inline`, `return tail`, champs d'une struct locale en variables |
 | bas niveau | les instructions cpu-lang, avec les noms des variables, sous l'instruction source d'où elles viennent |
 | assembleur | les mêmes instructions, ligne pour ligne, registres alloués |
 
@@ -3283,6 +3283,15 @@ l'adressage se voit :
   et un contrat le fixe : `@expect(useful_bytes_ratio >= 0.9)`.
 - les champs étroits se lisent comme les éléments étroits (`movzx` pour un `u8`).
 
+- **Champs d'une struct locale** (#393) : dans une fonction qui a une boucle, un champ `u64`,
+  `i64`, `f32`, `f64` ou pointeur de `var v: S` devient une variable, `v.len`, quand la boucle s'en
+  sert assez. Un appel qui reçoit `&v` est entouré de ses copies, visibles dans l'assembleur
+  (`# v[0].len = v.len` avant, `# v.len = v[0].len` après), seulement pour les champs modifiés ou
+  relus ; si elles coûtent plus qu'elles ne rapportent (un appel à chaque tour), le champ reste en
+  mémoire. `v` entière y reste si son adresse peut être gardée : passée à une fonction `extern` ou
+  par pointeur, rangée, rendue, convertie ; de même s'il y a un `@copy` de `v`, un atomique, des
+  instructions ou des sauts écrits à la main. Un tableau écrit `[S; 1]` reste en pile : `advise`
+  propose de le remplacer.
 - **Copie d'une struct entière** : jamais silencieuse, et comptée. `p[i] = q[j]` est une erreur
   qui en dit le coût (`copie une struct Big entière : 56 octets, 3 load(s) et 3 store(s) (32 o + 16 o +
   8 o). Écris @copy sur la ligne d'avant pour l'accepter`). Avec `@copy` sur la ligne d'avant,
@@ -4333,7 +4342,7 @@ coût par élément, pour le P-core et pour l'E-core**, vérifiés par
 | `std.mem` | `copy(T, dst, src, n)`, `move` (chevauchement permis), `fill(T, dst, x, n)`, `compare(T, a, b, n)` (-1, 0 ou 1), `find(T, a, n, x)` (→ `Option<u64>`) ; `copy_u8`, `copy_u64` : écrit dans le langage, sans la libc | `copy`, `fill` : 64 o/cycle simulés | 26 et 32 o/cycle simulés |
 | `std.libc` | `malloc`, `calloc`, `aligned_alloc`, `realloc`, `free`, `memcpy`, `memmove`, `memset`, `memcmp` ; `alloc_f32`, `alloc_f64`, `alloc_u64`, `alloc_u8` (alignés sur 64 o, jamais NULL) : la mémoire de la libc, importée par `std.map` et `std.file` | libc | libc |
 | `std.arena` | `Arena`, `arena_init(&ar, &h, octets)`, `arena_alloc(T, &ar, n)` (→ `Option<ptr<T>>`), `arena_bytes`, `arena_reset`, `arena_free` : allocation par incrément sur un tas de `std.alloc`, écrite dans le langage | ~12 instructions, sans appel | idem |
-| `std.array` | `Vec<T>` (`data`, `len`, `cap`), `vec_init(T, &v)`, `vec_push(T, &v, &h, x)` (→ `bool`), `vec_push_or_exit`, `vec_reserve(T, &v, &h, n)`, `vec_push_reserved(T, &v, x)`, `vec_grow(T, &v, &h, n)` (→ `Option<ptr<T>>`, n places à écrire), `vec_extend(T, &v, &h, xs)`, `vec_pop`, `vec_at(T, &v, i)` (→ `Option<T>`), `vec_ptr` (→ `Option<ptr<T>>`), `vec_slice` (→ `slice<T>`), `vec_truncate`, `vec_free(T, &v, &h)` : tableau qui grandit, sur un tas de `std.alloc` passé à l'appel, sans la libc | `vec_push` : 2 c simulés | 4 |
+| `std.array` | `Vec<T>` (`data`, `len`, `cap`), `vec_init(T, &v)`, `vec_push(T, &v, &h, x)` (→ `bool`), `vec_push_or_exit`, `vec_reserve(T, &v, &h, n)`, `vec_push_reserved(T, &v, x)`, `vec_grow(T, &v, &h, n)` (→ `Option<ptr<T>>`, n places à écrire), `vec_extend(T, &v, &h, xs)`, `vec_pop`, `vec_at(T, &v, i)` (→ `Option<T>`), `vec_ptr` (→ `Option<ptr<T>>`), `vec_slice` (→ `slice<T>`), `vec_truncate`, `vec_free(T, &v, &h)` : tableau qui grandit, sur un tas de `std.alloc` passé à l'appel, sans la libc | `vec_push` sur un `Vec` local : 1 c simulé | 2 |
 | `std.map` | `Map`, `map_init`, `map_put`, `map_get` (→ `(trouvé, valeur)`), `map_del`, `map_len`, `map_free` : clés chaînes → `u64` | une case de 32 o par sondage ; `str_hash` ~4 c/octet de clé | idem |
 | `std.file` | `read_file`, `read_all` (→ `(octets, longueur)`, un 0 après), `Reader`, `reader_init`, `reader_line`, `reader_free` ; `open`, `read`, `close` | une ligne : `str_find` (32 octets par test), un `read` par tampon de 64 Kio | idem |
 | `std.pool` | `Pool`, `pool_init(&pl, &h)`, `pool_alloc(T, &pl)` (→ `Option<ptr<T>>`), `pool_free(T, &pl, p)`, `pool_live`, `pool_release` : objets d'un type, libérables un par un (liste libre), sur un tas de `std.alloc` | réutiliser : 1 lecture + 1 écriture ; libérer : 4 instructions | idem |
@@ -4416,9 +4425,11 @@ coût par élément, pour le P-core et pour l'E-core**, vérifiés par
   Plein, il double : un bloc neuf, une copie, l'ancien rendu (une adresse ou une tranche n'est
   valable que jusque-là ; `vec_extend` accepte une tranche du tableau lui-même). Le chemin rapide
   est copié chez l'appelant (`@inline`) : une comparaison, l'élément, `len` ; agrandir est une
-  fonction à part, annoncée rare (`@branch(taken = 0.001)`). Chaque push relit le `len` écrit par
-  le précédent : pour remplir en boucle, `vec_grow` donne n cases d'un coup. Une struct se pousse
-  par valeur et se lit par `vec_ptr` (`Option` d'une struct n'existe pas encore).
+  fonction à part, appelée d'un bloc `@cold`. Dans une boucle, `len`, `cap` et `data` d'un `Vec`
+  local restent en registres (« Champs d'une struct locale ») : 1 cycle simulé par push sur
+  Golden Cove. Un `Vec` reçu par adresse les relit à chaque push : `vec_grow` donne alors n cases
+  d'un coup. Une struct se pousse par valeur et se lit par `vec_ptr` (`Option` d'une struct
+  n'existe pas encore).
 - **Table de hachage** (`std.map`) : clés chaînes (adresse + longueur), valeurs `u64`, ce
   qu'il faut à un interpréteur pour ses variables et ses symboles. Adressage ouvert, sondage
   linéaire : des cases contiguës de 32 o (deux par ligne de cache), la case de départ est
