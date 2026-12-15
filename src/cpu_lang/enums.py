@@ -66,7 +66,7 @@ def resolve(module: s.Module) -> s.Module:
     module = dataclasses.replace(module, structs=[_with_niche(st, enums) for st in module.structs])
     structs = {st.name: dict(st.fields) for st in module.structs}
     unions = {st.name: st.instance or st.name for st in module.structs if st.union}  # Option__u64: Option<u64>
-    rets = {f.name: f.ret for f in (*module.functions, *module.externs) if f.ret}
+    rets = {name: f.ret for name, f in module.signatures().items() if f.ret}
     global_kinds = {g.name: (f"[{g.kind}; {g.count}]" if g.count is not None else g.kind) for g in module.globals}
     functions = []
     for f in module.functions:

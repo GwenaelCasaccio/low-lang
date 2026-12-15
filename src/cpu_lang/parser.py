@@ -1022,7 +1022,7 @@ class _ToSyntax(Transformer[Token, s.Module]):
                 more = " (+ un ordre : relaxed, acquire, release, seq_cst)" if arity else ""
                 raise ParseError(f"'{name}' prend {arity} argument(s){more}", meta.line, meta.column)
             return s.Atomic(str(name), tuple(args), order)
-        if str(name) in s.FUNCTIONS:
+        if str(name) in s.FUNCTIONS and len(args) != 3:  # max(T, a, n): a function (std.reduce)
             if len(args) != 2:
                 raise ParseError(f"'{name}(a, b)' prend deux arguments", meta.line, meta.column)
             return s.BinOp(str(name), args[0], args[1])
@@ -1255,7 +1255,8 @@ class _ToSyntax(Transformer[Token, s.Module]):
         if not isinstance(target, s.Name):
             raise ParseError(f"{kind}: le résultat doit être une variable", meta.line, meta.column)
         tests = str(kind) in ("count", *SEARCHES)
-        if tests != (isinstance(body, s.BinOp) and body.op in s.COMPARISONS):
+        predicate = tests and isinstance(body, s.FnCall)  # p(x), p a closure: its comparison (generics.py checks)
+        if not predicate and tests != (isinstance(body, s.BinOp) and body.op in s.COMPARISONS):
             what = f"{kind} teste une comparaison (x == c, a[i] > b[i])" if tests else f"{kind}: pas de comparaison"
             raise ParseError(what, meta.line, meta.column)
         return s.Reduction(target.ident, var, lo, hi, tuple(opts), body, meta.line, kind=str(kind), source=it)

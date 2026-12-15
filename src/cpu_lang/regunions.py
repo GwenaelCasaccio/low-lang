@@ -119,8 +119,9 @@ def rewrite(module: s.Module) -> s.Module:
     unions = _unions(module)
     if not unions and not _has_try(module):
         return module
-    params = {f.name: f.params for f in (*module.functions, *module.externs)}
-    rets = {f.name: f.ret for f in (*module.functions, *module.externs)}
+    sigs = module.signatures()
+    params = {name: f.params for name, f in sigs.items()}
+    rets = {name: f.ret for name, f in sigs.items()}
     structs = {st.name: dict(st.fields) for st in module.structs}
     functions = []
     for f in module.functions:

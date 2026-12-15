@@ -95,7 +95,7 @@ def test_lanes_is_faster_on_golden_cove_only() -> None:
         ("    var k: u64\n    k = count(i in 0..n) a[i]", "count teste une comparaison"),
         ("    var s: f32\n    s = sum(i in 0..n) a[i] > a[i]", "sum: pas de comparaison"),
         ("    var s: f32\n    s = count(i in 0..n) a[i] > a[i]", "en u64 ou i64"),
-        ("    var k: u64\n    k = count(i in 0..n) q[i] > q[i]", "tableaux f32, f64"),  # u8: no compare in lanes
+        ("    var k: u64\n    k = count(i in 0..n, via = popcnt) q[i] > q[i]", "tableaux f32, f64"),  # u8: no lanes
         ("    var k: u64\n    k = count(i in 0..n) a[i] > d[i]", "d'un seul type"),
         ("    var k: u64\n    k = count(i in 0..n, via = simd) a[i] > a[i]", "via = simd"),
     ],

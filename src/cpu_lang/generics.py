@@ -115,6 +115,8 @@ def instantiate(module: s.Module, builtin: frozenset[str]) -> s.Module:
     if not generic and not module.impls and not module.interfaces and not module.generic_uses and not unions:
         if _has_closure((tuple(f.body for f in module.functions), tuple(t.body for t in module.tests))):
             raise GenericError(_lost_closure(module), 0)
+        for f in module.functions:
+            _in_reductions(f, {})
         return module
     types = builtin | {st.name for st in module.structs} | {e.name for e in module.enums}
     types |= {d.name for d in module.distincts}
@@ -166,9 +168,30 @@ def instantiate(module: s.Module, builtin: frozenset[str]) -> s.Module:
             pending.append(new)
         return new
 
-    def function_arg(call: s.FnCall, k: int, p: s.Param, sig: tuple[list[str], str | None], line: int) -> _Fn:
+    def is_slice(a: object) -> bool:
+        return (
+            isinstance(a, (s.Range, s.StrLit))
+            or (isinstance(a, s.FnCall) and a.fn == "slice")
+            or (isinstance(a, s.Name) and scope.get(a.ident, "").startswith("slice<"))
+        )
+
+    def aligned(call: s.FnCall, g: s.Function) -> list[s.Expr | None]:
+        """The argument of each parameter. A slice fills a pair `a: ptr<T>, n: u64` by itself: it is
+        a's, and n's is None (slices.py writes the pointer and the length in the instance's call)."""
+        if len(call.args) >= len(g.params):
+            return list(call.args)
+        out: list[s.Expr | None] = []
+        for a in call.args:
+            k = len(out)
+            out.append(a)
+            pair = k + 1 < len(g.params) and g.params[k].kind.startswith("ptr<") and g.params[k + 1].kind == "u64"
+            if pair and is_slice(a):
+                out.append(None)
+        return out
+
+    def function_arg(call: s.FnCall, a: s.Expr | None, p: s.Param, sig: tuple[list[str], str | None], line: int) -> _Fn:
         """The argument k of `call`, for `comptime p: fn(...)`: a closure or a function's name."""
-        a, (kinds, ret) = call.args[k], sig
+        kinds, ret = sig
         want = f"fn({', '.join(kinds)})" + (f" -> {ret}" if ret else "")
         if isinstance(a, s.Name) and a.ident in plain:
             f = plain[a.ident]
@@ -229,16 +252,19 @@ def instantiate(module: s.Module, builtin: frozenset[str]) -> s.Module:
 
     def rewrite(node: object, line: int) -> object:
         line = getattr(node, "line", line) if isinstance(getattr(node, "line", None), int) else line
+        if isinstance(node, s.BinOp) and node.op in ("max", "min") and node.op in generic and is_slice(node.rhs):
+            node = s.FnCall(node.op, (node.lhs, node.rhs))  # max(f32, xs): the parser saw the operator max(x, y)
         if isinstance(node, s.FnCall) and node.fn in generic:
             g = generic[node.fn]
             positions = [k for k, p in enumerate(g.params) if p.generic]
-            if len(node.args) != len(g.params):
+            given = aligned(node, g)
+            if len(given) != len(g.params):
                 names = ", ".join(f"{p.name}: {p.kind}" for p in g.params)
                 raise GenericError(f"{node}: {node.fn} prend {len(g.params)} argument(s) ({names})", line)
             args = []
             fns: dict[str, _Fn] = {}
             for k in positions:
-                a, p = node.args[k], g.params[k]
+                a, p = given[k], g.params[k]
                 if (sig := _fn_kind(p.kind)) is not None:
                     continue
                 if not isinstance(a, s.Name):
@@ -246,18 +272,24 @@ def instantiate(module: s.Module, builtin: frozenset[str]) -> s.Module:
                 args.append(a.ident)
             mapping = dict(zip((p.name for k, p in enumerate(g.params) if k in positions and
                                 _fn_kind(p.kind) is None), args, strict=True))  # fmt: skip
+            for k, a in enumerate(given):  # a slice in the place of ptr<T>, u64: of the same elements
+                held = scope.get(a.ident, "") if isinstance(a, s.Name) else ""
+                want = g.params[k].kind[4:-1]
+                want = mapping.get(want, want)
+                if held.startswith("slice<") and g.params[k].kind.startswith("ptr<") and held[6:-1] != want:
+                    raise GenericError(f"{node}: {a} est {held}, {g.params[k].name} est ptr<{want}>", line)
             for k in positions:
-                a, p = node.args[k], g.params[k]
+                a, p = given[k], g.params[k]
                 if (sig := _fn_kind(p.kind)) is not None:
-                    fns[p.name] = function_arg(node, k, p, _typed(sig, mapping), line)
-            for k, a in enumerate(node.args):
+                    fns[p.name] = function_arg(node, a, p, _typed(sig, mapping), line)
+            for k, a in enumerate(given):
                 if k not in positions and isinstance(a, s.Closure):
                     raise GenericError(
                         f"{node}: l'argument {k + 1} de {node.fn} n'est pas une fonction comptime : "
                         f"une closure ne se passe qu'à un `comptime f: fn(...)`",
                         line,
                     )
-            rest = tuple(rewrite(a, line) for k, a in enumerate(node.args) if k not in positions)
+            rest = tuple(rewrite(a, line) for k, a in enumerate(given) if k not in positions and a is not None)
             rest += tuple(s.Name(c) for fn in fns.values() for c, _ in fn.captures)
             name = instance(node.fn, args, line, fns)
             called.add(name)
@@ -309,11 +341,54 @@ def instantiate(module: s.Module, builtin: frozenset[str]) -> s.Module:
             made[name], body=body(made[name].body, made[name].line, made[name].params, name)
         )
     instances = [f if f.name in called else dataclasses.replace(f, base_only=True) for f in made.values()]
+    from cpu_lang.comptime import map_nodes  # noqa: PLC0415
+
+    inner = {f.name: f for f in closures}
+    functions = [_in_reductions(f, inner) for f in functions]
+    instances = [_in_reductions(f, inner) for f in instances]
+    used: set[str] = set()  # a closure only read by reductions: nothing calls it any more
+
+    def note(call: s.FnCall) -> s.FnCall:
+        used.add(call.fn)
+        return call
+
+    map_nodes(
+        (tuple(f.body for f in [*functions, *instances, *closures]), tuple(x.body for x in tests)), s.FnCall, note
+    )
+    closures = [f for f in closures if f.name in used]
     done = dataclasses.replace(
         module, functions=[*functions, *instances, *closures], schedules=schedules, tests=tests, impls=[],
         interfaces=[]
     )  # fmt: skip
     return _union_instances(done, types)
+
+
+def _in_reductions(f: s.Function, closures: dict[str, s.Function]) -> s.Function:
+    """In the body of a reduction, a closure's call replaced by its expression: the loop is
+    generated from what it reads (`count(i in 0..n) p(a[i])`, p = |x| x > c: a[i] > c, in lanes).
+    Its arguments are elements, variables or constants: reading one twice changes nothing."""
+    from cpu_lang.comptime import map_nodes  # noqa: PLC0415
+
+    def written(call: s.FnCall) -> object:
+        c = closures.get(call.fn)
+        if c is None or not all(isinstance(a, (s.Index, s.Name, s.Imm, s.FloatLit)) for a in call.args):
+            return call
+        (returned,) = c.body
+        assert isinstance(returned, s.Return)
+        given = dict(zip((p.name for p in c.params), call.args, strict=True))
+        return map_nodes(returned.value, s.Name, lambda n: given.get(n.ident, n))
+
+    def reduction(r: s.Reduction) -> s.Reduction:
+        body = map_nodes(r.body, s.FnCall, written)
+        if isinstance(body, s.FnCall) and r.kind in ("count", "find", "any", "all"):
+            raise GenericError(
+                f"{r.kind} teste une comparaison (x == c, a[i] > b[i]), ou une closure qui en est une "
+                f"(|x| x > 0) : {body} est un appel",
+                r.line,
+            )
+        return dataclasses.replace(r, body=body)
+
+    return dataclasses.replace(f, body=map_nodes(f.body, s.Reduction, reduction))
 
 
 def _union_instances(module: s.Module, types: frozenset[str]) -> s.Module:
