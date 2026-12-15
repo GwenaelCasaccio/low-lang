@@ -690,6 +690,8 @@ rapport est contre **le meilleur des deux**, la comparaison la plus dure.
 - `bench/search.cl` compare `std.search` à `std::lower_bound`, `std::partition`, `std::unique`,
   `std::reverse` et `std::rotate`.
 - `bench/array.cl` compare `Vec<T>` à `std::vector` : pousser, réserver, ajouter une tranche, vider.
+- `bench/map.cl` compare `Map<u64, u64>` à `std::unordered_map`. `@data(keep = 1)` : les globales
+  gardent leur valeur d'un appel mesuré à l'autre, ici la table remplie par le premier.
 - `bench/sort.cl` compare `std.sort` à `std::sort`, `std::stable_sort` et `qsort`. Sa référence est
   en C++ : `ref/<module>.cc` est prise quand il n'y a pas de `ref/<module>.c`, avec des fonctions
   `extern "C"`.
@@ -3953,19 +3955,19 @@ Ce que coûte un appel à du code que le compilateur ne voit pas reste lisible :
 - **infos de débogage** : `build` émet `.file` / `.loc` (table de lignes DWARF) : `gdb ./hello`,
   `break hello.cl:35`, `perf annotate` relie les instructions aux lignes du `.cl`
   (`asm` ne les émet pas, pour rester lisible). Une fonction importée garde les lignes de son
-  propre fichier (`.file 2 ".../std/map.cl"`) : `break map_get` ouvre `map.cl`, et `bt` passe
+  propre fichier (`.file 2 ".../std/map.cl"`) : `break map_get__Str_u64` (l'instance) ouvre `map.cl`, et `bt` passe
   d'un fichier à l'autre.
 - **les variables dans gdb** : `build` écrit aussi le DWARF des fonctions et des variables
   (`.debug_info`, comme gcc), tiré de l'allocation : chaque variable est là où le compilateur
   l'a mise, un registre ou une case du cadre (`[rsp + k]`), avec son type décrit en C.
 
   ```
-  (gdb) break map_get
-  Breakpoint 1, map_get (m=0x7fffffffd358, key=0x5555555e4068 "li   r15, ...", klen=2) at .../std/map.cl:135
+  (gdb) break map_get__Str_u64
+  Breakpoint 1, map_get__Str_u64 (m=0x7fffffffd0b0, k=0x7fffffffd000) at .../std/map.cl:253
   (gdb) print *m
-  $1 = {slots = 0x5555555f4a60, cap = 64, len = 24}
+  $1 = {ctrl = 0x7ffff7e99500 "\031Tg>C|M2h\200...", slots = 0x7ffff7e99200, mask = 1, len = 24, left = 4, cap = 32}
   (gdb) print m->slots[0]
-  $2 = {hash = 4997696071990056320, key = 0x55555555927b "jmp", klen = 3, value = 528}
+  $2 = {key = {ptr = 0x55555555c6b0 "mov", len = 3}, value = 1282}
   ```
 
   Une variable dans un registre n'y est valable que sur sa durée de vie telle que
@@ -4340,10 +4342,11 @@ coût par élément, pour le P-core et pour l'E-core**, vérifiés par
 | `std.search` | `lower_bound(T, a, n, x)`, `upper_bound`, `partition_point(T, a, n, \|x\| ...)` : dans un tableau trié, un indice, `n` si rien ne convient ; aucun saut ne dépend des éléments, au-delà de 16 Kio, les deux milieux suivants sont préchargés. `partition(T, a, n, \|x\| ...)` (ordre non gardé), `unique(T, a, n)` : rendent un nombre d'éléments, sans branchement. `reverse(T, a, n)`, `rotate(T, a, n, k)` : en vecteurs | [contre C++](docs/std-contre-c.md) | idem |
 | `std.sort` | `sort(T, a, n, tmp)` : radix, un octet par passe ; `T` : entiers de 8 à 64 bits, `f32`, `f64` (ordre total IEEE : -NaN, -inf, ..., -0.0, +0.0, ..., +inf, +NaN) ; `tmp` : `n` éléments donnés par l'appelant. `sort_by(T, a, n, \|x, y\| ...)` : pdqsort sur place, partition sans branchement. `stable_sort(T, a, n, tmp, \|x, y\| ...)` : fusion, les égaux gardent leur ordre | [contre C++](docs/std-contre-c.md) | idem |
 | `std.mem` | `copy(T, dst, src, n)`, `move` (chevauchement permis), `fill(T, dst, x, n)`, `compare(T, a, b, n)` (-1, 0 ou 1), `find(T, a, n, x)` (→ `Option<u64>`) ; `copy_u8`, `copy_u64` : écrit dans le langage, sans la libc | `copy`, `fill` : 64 o/cycle simulés | 26 et 32 o/cycle simulés |
-| `std.libc` | `malloc`, `calloc`, `aligned_alloc`, `realloc`, `free`, `memcpy`, `memmove`, `memset`, `memcmp` ; `alloc_f32`, `alloc_f64`, `alloc_u64`, `alloc_u8` (alignés sur 64 o, jamais NULL) : la mémoire de la libc, importée par `std.map` et `std.file` | libc | libc |
+| `std.libc` | `malloc`, `calloc`, `aligned_alloc`, `realloc`, `free`, `memcpy`, `memmove`, `memset`, `memcmp` ; `alloc_f32`, `alloc_f64`, `alloc_u64`, `alloc_u8` (alignés sur 64 o, jamais NULL) : la mémoire de la libc, importée par `std.file` | libc | libc |
 | `std.arena` | `Arena`, `arena_init(&ar, &h, octets)`, `arena_alloc(T, &ar, n)` (→ `Option<ptr<T>>`), `arena_bytes`, `arena_reset`, `arena_free` : allocation par incrément sur un tas de `std.alloc`, écrite dans le langage | ~12 instructions, sans appel | idem |
 | `std.array` | `Vec<T>` (`data`, `len`, `cap`), `vec_init(T, &v)`, `vec_push(T, &v, &h, x)` (→ `bool`), `vec_push_or_exit`, `vec_reserve(T, &v, &h, n)`, `vec_push_reserved(T, &v, x)`, `vec_grow(T, &v, &h, n)` (→ `Option<ptr<T>>`, n places à écrire), `vec_extend(T, &v, &h, xs)`, `vec_pop`, `vec_at(T, &v, i)` (→ `Option<T>`), `vec_ptr` (→ `Option<ptr<T>>`), `vec_slice` (→ `slice<T>`), `vec_truncate`, `vec_free(T, &v, &h)` : tableau qui grandit, sur un tas de `std.alloc` passé à l'appel, sans la libc | `vec_push` sur un `Vec` local : 1 c simulé | 2 |
-| `std.map` | `Map`, `map_init`, `map_put`, `map_get` (→ `(trouvé, valeur)`), `map_del`, `map_len`, `map_free` : clés chaînes → `u64` | une case de 32 o par sondage ; `str_hash` ~4 c/octet de clé | idem |
+| `std.hash` | `interface Hash { hash(k: Self) -> u64, eq(a: Self, b: Self) -> bool }` : les entiers, et `Str` (`ptr`, `len`) pour les chaînes | un entier : `imul`, `shr`, `xor` | idem |
+| `std.map` | `Map<K, V>` (`K: Hash`), `map_init(K, V, &m)`, `map_put(K, V, &m, &h, k, v)` (→ `bool`), `map_put_or_exit`, `map_get(K, V, &m, k)` (→ `Option<V>`), `map_ptr` (→ `Option<ptr<V>>`), `map_has`, `map_ptr_or_put(K, V, &m, &h, k, first)` (une seule recherche, pour compter), `map_del` (→ `bool`), `map_reserve`, `map_clear`, `map_free`, `for (s in map_each(K, V, &m))` : table de hachage sur un tas de `std.alloc`, sans la libc | `map_get`, clé `u64`, en L1 : 9,3 c simulés (trouvée), 13,2 (absente) | 14,3 et 16,8 |
 | `std.file` | `read_file`, `read_all` (→ `(octets, longueur)`, un 0 après), `Reader`, `reader_init`, `reader_line`, `reader_free` ; `open`, `read`, `close` | une ligne : `str_find` (32 octets par test), un `read` par tampon de 64 Kio | idem |
 | `std.pool` | `Pool`, `pool_init(&pl, &h)`, `pool_alloc(T, &pl)` (→ `Option<ptr<T>>`), `pool_free(T, &pl, p)`, `pool_live`, `pool_release` : objets d'un type, libérables un par un (liste libre), sur un tas de `std.alloc` | réutiliser : 1 lecture + 1 écriture ; libérer : 4 instructions | idem |
 | `std.str` | `str_len`, `str_eq`, `str_hash` (FNV-1a), `str_find`, `str_parse_u64`, `str_copy`, `str_concat`, `str_from_u64`, `str_print` : des `slice<u8>` | `str_hash` 4 c/octet (dépendances) ; `str_find` 2 c, `str_eq` 2,5 c / 32 octets | 6 ; `str_find` 3, `str_eq` 3,5 / 32 |
@@ -4430,15 +4433,17 @@ coût par élément, pour le P-core et pour l'E-core**, vérifiés par
   Golden Cove. Un `Vec` reçu par adresse les relit à chaque push : `vec_grow` donne alors n cases
   d'un coup. Une struct se pousse par valeur et se lit par `vec_ptr` (`Option` d'une struct
   n'existe pas encore).
-- **Table de hachage** (`std.map`) : clés chaînes (adresse + longueur), valeurs `u64`, ce
-  qu'il faut à un interpréteur pour ses variables et ses symboles. Adressage ouvert, sondage
-  linéaire : des cases contiguës de 32 o (deux par ligne de cache), la case de départ est
-  `h & (cap - 1)` (capacité en puissance de 2, pas de division). Chaque case garde le hachage
-  de sa clé : `str_eq` n'est appelée que si les hachages sont égaux. Remplie aux 3/4, la table
-  double. `map_del` fait reculer les cases suivantes de la grappe au lieu de laisser une case
-  « supprimée », qui allongerait les recherches suivantes (testé presque pleine : 760 clés
-  pour 1024 cases, une sur trois supprimée). Les clés ne sont pas copiées : elles doivent
-  vivre aussi longtemps que la table (dans le source, ou une arène).
+- **Table de hachage** (`std.map`, #282) : `Map<K, V>`, la disposition de SwissTable. Les cases
+  {clé, valeur}, puis un octet de contrôle par case, dans un seul bloc : vide, effacée, ou prise
+  avec 7 bits du hachage. Les cases vont par groupes de 16, dont les octets se comparent en une
+  instruction (`vpcmpeqb` + `vpmovmskb`, ou `cmeq` + `shrn`) : une clé absente ne lit presque
+  jamais une case. Pleine aux 7/8, la table double, ou se refait à la même taille si ce sont des
+  cases effacées qui l'encombrent. Une clé est un type qui a un `impl Hash` ; une `Str` n'est pas
+  copiée, ses octets doivent vivre aussi longtemps que la table. Un mauvais hachage ne rend rien
+  faux, seulement lent.
+  `bench/map.cl` la compare à `std::unordered_map` : deux à trois fois plus rapide pour remplir,
+  supprimer, et chercher dans une grande table ; plus lente pour une clé absente d'une petite
+  table remplie à 85 %, où un groupe sur trois est plein et fait lire le suivant.
 - **Fichiers et entrée** (`std.file`) : `read_file("prog.txt")` rend le fichier entier, suivi
   d'un 0, dans un bloc qui double par `realloc` (`(0, 0)` si le fichier ne s'ouvre pas, et
   `perror` dit pourquoi). `Reader` lit ligne par ligne (l'entrée standard pour une boucle
@@ -5400,7 +5405,7 @@ src/cpu_lang/
 - [x] `std.str` : chaînes (adresse + longueur), hachage, comparaison, analyse, concaténation dans une arène
 - [x] `size_of` / `align_of` ; `std.arena` (allocation par incrément visible du simulateur)
 - [x] `std.array` : `Vec<T>`, tableau qui grandit sur un tas explicite, mesuré contre `std::vector` (#281)
-- [x] `std.map` : table de hachage (adressage ouvert, suppression par recul)
+- [x] `std.map` : `Map<K, V>`, table de hachage à groupes SIMD, mesurée contre `std::unordered_map` (#282)
 - [x] `std.pool` : libération individuelle par liste libre, au-dessus de l'arène (sur le tas de `std.alloc` depuis #273)
 - [x] gdb : variables et paramètres (DWARF tiré de l'allocation, plages de validité), structures, fichiers importés
 - [x] Simulation des appels indirects (`call rax`) : adresses des fonctions, stores suivis

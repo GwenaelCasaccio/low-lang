@@ -129,8 +129,8 @@ struct Asm {
     errline: u64
     code: ptr<Vec<u64>>
     heap: ptr<Heap>     // où code grandit
-    labels: ptr<Map>
-    mnem: ptr<Map>
+    labels: ptr<Map<Str, u64>>
+    mnem: ptr<Map<Str, u64>>
 }
 
 fn _fail(a: ptr<Asm>, err: u64) {
@@ -235,10 +235,18 @@ fn _operand(a: ptr<Asm>) -> (u64, u64) {
         }
         return (I, v)
     }
-    var labels: ptr<Map> = a[0].labels
-    var (found: u64, addr: u64) = map_get(labels, w, k)                // une étiquette
-    if (found == 0 && a[0].pass == 2) {
-        _fail(a, E_LABEL)
+    var labels: ptr<Map<Str, u64>> = a[0].labels
+    var name: Str
+    name.ptr = w
+    name.len = k
+    var o: Option<u64> = map_get(Str, u64, labels, name)               // une étiquette
+    var addr: u64 = 0
+    if (o.tag == Option.Some) {
+        addr = o.Some
+    } else {
+        if (a[0].pass == 2) {
+            _fail(a, E_LABEL)
+        }
     }
     return (I, addr)
 }
@@ -265,27 +273,33 @@ fn _line(a: ptr<Asm>) {
     }
     var s: ptr<u8> = a[0].src
     var pos: u64 = a[0].pos
-    var labels: ptr<Map> = a[0].labels
+    var labels: ptr<Map<Str, u64>> = a[0].labels
     if (pos < a[0].n && s[pos] == ':') {                        // "nom:"
         a[0].pos = pos + 1
         if (a[0].pass == 1) {
-            var (twice: u64, old: u64) = map_get(labels, w, k)
-            if (twice != 0) {
+            var name: Str
+            name.ptr = w
+            name.len = k
+            if (map_has(Str, u64, labels, name) != 0) {
                 _fail(a, E_TWICE)
             }
-            map_put(labels, w, k, a[0].count)
+            map_put_or_exit(Str, u64, labels, a[0].heap, name, a[0].count)
         }
         w, k = _word(a)                                       // une instruction peut suivre
         if (k == 0) {
             return
         }
     }
-    var mnem: ptr<Map> = a[0].mnem
-    var (known: u64, forms: u64) = map_get(mnem, w, k)
-    if (known == 0) {
+    var mnem: ptr<Map<Str, u64>> = a[0].mnem
+    var verb: Str
+    verb.ptr = w
+    verb.len = k
+    var known: Option<u64> = map_get(Str, u64, mnem, verb)
+    if (known.tag == Option.None) {
         _fail(a, E_MNEMONIC)
         return
     }
+    var forms: u64 = known.Some
     var (k0: u64, v0: u64) = _operand(a)
     var (k1: u64, v1: u64) = _operand(a)
     var (k2: u64, v2: u64) = _operand(a)
@@ -339,50 +353,52 @@ fn _pass(a: ptr<Asm>, pass: u64) {
     }
 }
 
-fn _form(m: ptr<Map>, name: ptr<u8>, op: u64, shape: u64, op2: u64, shape2: u64) {
-    var n: u64 = str_len(name)
+fn _form(m: ptr<Map<Str, u64>>, h: ptr<Heap>, name: ptr<u8>, op: u64, shape: u64, op2: u64, shape2: u64) {
+    var key: Str
+    key.ptr = name
+    key.len = str_len(name)
     var forms: u64 = op | shape * 256
     if (shape2 != 0) {
         forms = forms | (op2 | shape2 * 256) * 65536
     }
-    map_put(m, name, n, forms)
+    map_put_or_exit(Str, u64, m, h, key, forms)
 }
 
-fn _mnemonics(m: ptr<Map>) {
-    _form(m, "halt", Op.Halt, NONE, 0, 0)
-    _form(m, "li", Op.Li, RI, 0, 0)
-    _form(m, "mov", Op.Mov, RR, 0, 0)
-    _form(m, "add", Op.Add, RRR, Op.AddI, RRI)
-    _form(m, "sub", Op.Sub, RRR, Op.SubI, RRI)
-    _form(m, "mul", Op.Mul, RRR, Op.MulI, RRI)
-    _form(m, "div", Op.DivU, RRR, 0, 0)
-    _form(m, "rem", Op.RemU, RRR, 0, 0)
-    _form(m, "and", Op.And, RRR, 0, 0)
-    _form(m, "or", Op.Or, RRR, 0, 0)
-    _form(m, "xor", Op.Xor, RRR, 0, 0)
-    _form(m, "shl", Op.Shl, RRR, Op.ShlI, RRI)
-    _form(m, "shr", Op.Shr, RRR, Op.ShrI, RRI)
-    _form(m, "jmp", Op.Jmp, I, 0, 0)
-    _form(m, "beq", Op.Beq, RRI, 0, 0)
-    _form(m, "bne", Op.Bne, RRI, 0, 0)
-    _form(m, "blt", Op.BltU, RRI, 0, 0)
-    _form(m, "beqz", Op.Beqz, RI, 0, 0)
-    _form(m, "bnez", Op.Bnez, RI, 0, 0)
-    _form(m, "load", Op.Load, RRI, 0, 0)
-    _form(m, "store", Op.Store, RRI, 0, 0)
-    _form(m, "call", Op.Call, I, 0, 0)
-    _form(m, "ret", Op.Ret, NONE, 0, 0)
-    _form(m, "print", Op.Print, R, 0, 0)
+fn _mnemonics(m: ptr<Map<Str, u64>>, h: ptr<Heap>) {
+    _form(m, h, "halt", Op.Halt, NONE, 0, 0)
+    _form(m, h, "li", Op.Li, RI, 0, 0)
+    _form(m, h, "mov", Op.Mov, RR, 0, 0)
+    _form(m, h, "add", Op.Add, RRR, Op.AddI, RRI)
+    _form(m, h, "sub", Op.Sub, RRR, Op.SubI, RRI)
+    _form(m, h, "mul", Op.Mul, RRR, Op.MulI, RRI)
+    _form(m, h, "div", Op.DivU, RRR, 0, 0)
+    _form(m, h, "rem", Op.RemU, RRR, 0, 0)
+    _form(m, h, "and", Op.And, RRR, 0, 0)
+    _form(m, h, "or", Op.Or, RRR, 0, 0)
+    _form(m, h, "xor", Op.Xor, RRR, 0, 0)
+    _form(m, h, "shl", Op.Shl, RRR, Op.ShlI, RRI)
+    _form(m, h, "shr", Op.Shr, RRR, Op.ShrI, RRI)
+    _form(m, h, "jmp", Op.Jmp, I, 0, 0)
+    _form(m, h, "beq", Op.Beq, RRI, 0, 0)
+    _form(m, h, "bne", Op.Bne, RRI, 0, 0)
+    _form(m, h, "blt", Op.BltU, RRI, 0, 0)
+    _form(m, h, "beqz", Op.Beqz, RI, 0, 0)
+    _form(m, h, "bnez", Op.Bnez, RI, 0, 0)
+    _form(m, h, "load", Op.Load, RRI, 0, 0)
+    _form(m, h, "store", Op.Store, RRI, 0, 0)
+    _form(m, h, "call", Op.Call, I, 0, 0)
+    _form(m, h, "ret", Op.Ret, NONE, 0, 0)
+    _form(m, h, "print", Op.Print, R, 0, 0)
 }
 
 // le texte src (n octets) en bytecode, ajouté à code, suivi d'un halt : (erreur, ligne), (0, 0) si
 // le programme est correct
 fn assemble(src: ptr<u8>, n: u64, code: ptr<Vec<u64>>, h: ptr<Heap>) -> (u64, u64) {
-    var labels: Map
-    var mnem: Map
-    map_init(&labels, 64)
-    map_init(&mnem, 64)
-    _mnemonics(&mnem)
+    var labels: Map<Str, u64>
+    var mnem: Map<Str, u64>
+    map_init(Str, u64, &labels)
+    map_init(Str, u64, &mnem)
+    _mnemonics(&mnem, h)
     var a: Asm
     var ap: ptr<Asm> = &a
     ap[0].src = src
@@ -399,8 +415,8 @@ fn assemble(src: ptr<u8>, n: u64, code: ptr<Vec<u64>>, h: ptr<Heap>) -> (u64, u6
     }
     var none: u64 = Op.Halt
     vec_push_or_exit(u64, code, h, none)                     // tomber de la fin : s'arrêter
-    map_free(&labels)
-    map_free(&mnem)
+    map_free(Str, u64, &labels, h)
+    map_free(Str, u64, &mnem, h)
     return (ap[0].err, ap[0].errline)
 }
 

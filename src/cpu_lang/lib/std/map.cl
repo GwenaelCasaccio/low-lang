@@ -1,177 +1,792 @@
-// std.map : une table de hachage, clés chaînes (adresse + longueur) -> valeurs u64.
+// std.map : Map<K, V>, une table de hachage.
 //
 //   import std.map
-//   var m: Map
-//   map_init(&m, 64)
-//   map_put(&m, "x", 1, 42)                     // ajoute ou remplace
-//   var (found: u64, v: u64) = map_get(&m, "x", 1)
-//   map_del(&m, "x", 1)
+//   var h: Heap
+//   heap_init(&h, 1 << 30)                            // std.alloc : un plafond de 1 Gio
+//   var m: Map<u64, u64>
+//   map_init(u64, u64, &m)                            // vide : rien d'alloué
+//   if (map_put(u64, u64, &m, &h, 7, 42) == 0) { ... } // ajoute ou remplace ; 0 : le tas refuse
+//   var v: Option<u64> = map_get(u64, u64, &m, 7)     // None : absente
+//   var gone: bool = map_del(u64, u64, &m, 7)         // 1 : elle y était
+//   for (s in map_each(u64, u64, &m)) { ... s[0].key, s[0].value ... }
+//   map_free(u64, u64, &m, &h)
 //
-// Adressage ouvert, sondage linéaire : les cases sont contiguës (32 o, deux par ligne de
-// cache), une recherche lit la case de départ puis les suivantes, que le préchargeur suit.
-// Capacité en puissance de 2 : la case de départ est h & (cap - 1), pas de division. Chaque
-// case garde le hachage de sa clé : str_eq n'est appelée que si les hachages sont égaux.
-// Remplie aux 3/4, la table double et tout est réinséré. Une suppression recule les cases
-// suivantes de la même grappe (pas de case « supprimée » qui allongerait les recherches).
+// Décisions (#282) : une clé dit son hachage et son égalité par l'interface Hash (std.hash : les
+// entiers, et Str pour les chaînes) ; le tas est passé à chaque appel qui peut allouer (toujours
+// le même pour une table, ce n'est pas vérifié) ; l'échec est rendu, jamais un arrêt caché.
 //
-// La table ne copie pas les clés : la chaîne doit vivre aussi longtemps que la table (un
-// identifiant pris dans le source, ou copié dans une arène par str_copy). Le hachage est
-// str_hash (FNV-1a) : ~4 cycles par octet de clé, une chaîne de dépendances.
+// Disposition (celle de SwissTable) : les cases {clé, valeur}, puis un octet de contrôle par case,
+// dans le même bloc. L'octet dit : vide (128), effacée (254), ou prise, avec 7 bits du hachage.
+// Les cases vont par groupes de 16, dont les octets se comparent en une instruction (SSE2 /
+// NEON) : une recherche lit un groupe, ne compare que les clés dont les 7 bits sont égaux (une
+// fausse sur 128), et s'arrête au premier groupe qui a une case vide. Une clé absente ne lit
+// donc, presque toujours, aucune case.
+//
+// Pleine aux 7/8, la table double (ou se refait à la même taille si ce sont des cases effacées
+// qui l'encombrent). Une adresse de case n'est valable que jusqu'au prochain appel qui prend le tas.
 
-import std.libc
-import std.str
+import std.alloc
+import std.hash
+import std.mem
+import std.option
+import std.sys
 
-struct MapSlot {
-    hash: u64      // 0 : case vide
-    key: ptr<u8>
-    klen: u64
-    value: u64
+struct MapSlot(comptime K: type, comptime V: type) {
+    key: K
+    value: V
 }
 
-struct Map {
-    slots: ptr<MapSlot>
-    cap: u64
+struct Map(comptime K: type, comptime V: type) {
+    ctrl: ptr<u8>                      // un octet par case
+    slots: ptr<MapSlot<K, V>>
+    mask: u64                          // nombre de groupes - 1, une puissance de 2 moins 1
     len: u64
+    left: u64                          // cases vides à prendre encore avant de refaire la table
+    cap: u64                           // 0 : rien d'alloué
 }
 
-fn _map_hash(key: ptr<u8>, klen: u64) -> u64 {
-    var h: u64 = str_hash(key, klen)
-    if (h == 0) {
-        h = 1                                  // 0 marque une case vide
-    }
-    return h
+const MAP_EMPTY = 128
+const MAP_DELETED = 254
+const MAP_NONE = 18446744073709551615
+
+// Le groupe d'une table vide : une recherche s'y arrête sans cas particulier
+global _MAP_NOTHING: [u8; 16] = [128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128]
+
+// --- un groupe de 16 octets -----------------------------------------------------------------
+// Un masque a un bit par case, tous les _map_lane bits : 1 sur x86 (pmovmskb), 4 sur aarch64
+// (shrn : NEON n'a pas de movemask).
+
+@inline
+fn _map_same(v: u8x16, w: u8x16) -> u64 for x86_64 {
+    var m: u64
+    var r: u8x16
+    vpcmpeqb r, v, w
+    vpmovmskb m, r
+    return m
 }
 
-fn _map_alloc(m: ptr<Map>, cap: u64) {
-    var raw: ptr<u8> = calloc(cap, size_of(MapSlot))
-    if (raw == 0) {
-        write(2, "std.map: plus de mémoire\n", 26)
-        abort()
-    }
-    m[0].slots = ptr<MapSlot>(raw)
-    m[0].cap = cap
+@inline
+fn _map_same(v: u8x16, w: u8x16) -> u64 for aarch64 {
+    var m: u64
+    var r: u8x16
+    cmeq r, v, w
+    shrn r, r, 4
+    fmov m, r
+    return m & 1229782938247303441      // 0x1111111111111111
+}
+
+// Les cases vides ou effacées : le bit du haut
+@inline
+fn _map_unused(v: u8x16) -> u64 for x86_64 {
+    var m: u64
+    vpmovmskb m, v
+    return m
+}
+
+@inline
+fn _map_unused(v: u8x16) -> u64 for aarch64 {
+    var m: u64
+    var c: u8 = 128
+    var w: u8x16 = splat(c)
+    var r: u8x16
+    cmhs r, v, w
+    shrn r, r, 4
+    fmov m, r
+    return m & 1229782938247303441
+}
+
+@inline
+fn _map_lane(m: u64) -> u64 for x86_64 {
+    var k: u64
+    tzcnt k, m
+    return k
+}
+
+@inline
+fn _map_lane(m: u64) -> u64 for aarch64 {
+    var k: u64
+    rbit k, m
+    clz k, k
+    return k >> 2
+}
+
+// --- créer, rendre --------------------------------------------------------------------------
+
+fn map_init(comptime K: Hash, comptime V: type, m: ptr<Map<K, V>>) {
+    m[0].ctrl = &_MAP_NOTHING[0]
+    m[0].slots = ptr<MapSlot<K, V>>(0)
+    m[0].mask = 0
     m[0].len = 0
-}
-
-// au moins `cap` cases, arrondi à une puissance de 2 (8 au moins)
-fn map_init(m: ptr<Map>, cap: u64) {
-    var c: u64 = 8
-    while (c < cap) {
-        c = c << 1
-    }
-    _map_alloc(m, c)
-}
-
-fn map_free(m: ptr<Map>) {
-    free(ptr<u8>(m[0].slots))
-    m[0].slots = 0
+    m[0].left = 0
     m[0].cap = 0
+}
+
+// Rendre le bloc au tas ; m redevient vide et peut resservir.
+fn map_free(comptime K: Hash, comptime V: type, m: ptr<Map<K, V>>, h: ptr<Heap>) {
+    var cap: u64 = m[0].cap
+    if (cap != 0) {
+        dealloc(u8, h, ptr<u8>(m[0].slots), cap * (size_of(MapSlot<K, V>) + 1))
+    }
+    map_init(K, V, m)
+}
+
+// Oublier toutes les clés ; le bloc reste.
+fn map_clear(comptime K: Hash, comptime V: type, m: ptr<Map<K, V>>) {
+    var cap: u64 = m[0].cap
+    if (cap != 0) {
+        fill(u8, m[0].ctrl, 128, cap)
+    }
     m[0].len = 0
+    m[0].left = cap - (cap >> 3)
 }
 
-fn map_len(m: ptr<Map>) -> u64 {
-    return m[0].len
+// --- chercher -------------------------------------------------------------------------------
+
+// La case de la clé, MAP_NONE si elle n'y est pas. Le premier groupe, copié chez l'appelant ;
+// s'il est plein sans avoir la clé, les suivants, dans une fonction à part.
+@inline
+fn _map_find(comptime K: Hash, comptime V: type, m: ptr<Map<K, V>>, k: K, h: u64) -> u64 {
+    var ctrl: ptr<u8> = m[0].ctrl
+    var slots: ptr<MapSlot<K, V>> = m[0].slots
+    var base: u64 = ((h >> 7) & m[0].mask) << 4
+    var v: u8x16 = ctrl[base]
+    var low: u8 = u8(h & 127)
+    var want: u8x16 = splat(low)
+    var hits: u64 = _map_same(v, want)
+    while (hits != 0) {
+        var lane: u64 = _map_lane(hits)
+        var i: u64 = lane + base
+        var same: bool = K.eq(slots[i].key, k)
+        @branch(taken = 0.99)
+        if (same) {
+            return i
+        }
+        hits = hits & (hits - 1)
+    }
+    var none: u8 = 128
+    var empty: u8x16 = splat(none)
+    var holes: u64 = _map_same(v, empty)
+    @cold
+    if (holes == 0) {
+        return _map_find_next(K, V, m, k, h)
+    }
+    return MAP_NONE
 }
 
-// la case de la clé, ou la case vide où elle irait
-fn _map_find(m: ptr<Map>, key: ptr<u8>, klen: u64, h: u64) -> u64 {
-    var slots: ptr<MapSlot> = m[0].slots
-    var mask: u64 = m[0].cap - 1
-    var i: u64 = h & mask
-    while (slots[i].hash != 0) {
-        if (slots[i].hash == h && slots[i].klen == klen) {
-            var same: bool = str_eq(slots[i].key, klen, key, klen)
+// Les groupes suivants : +1, +2, +3... un nombre de groupes en puissance de 2, chacun est vu une
+// fois. Il reste toujours une case vide quelque part : la boucle finit.
+fn _map_find_next(comptime K: Hash, comptime V: type, m: ptr<Map<K, V>>, k: K, h: u64) -> u64 {
+    var ctrl: ptr<u8> = m[0].ctrl
+    var slots: ptr<MapSlot<K, V>> = m[0].slots
+    var mask: u64 = m[0].mask
+    var at: u64 = (h >> 7) & mask
+    var low: u8 = u8(h & 127)
+    var want: u8x16 = splat(low)
+    var none: u8 = 128
+    var empty: u8x16 = splat(none)
+    var step: u64 = 0
+    while (1 == 1) {
+        step += 1
+        at = (at + step) & mask
+        var v: u8x16 = ctrl[at * 16]
+        var hits: u64 = _map_same(v, want)
+        while (hits != 0) {
+            var lane: u64 = _map_lane(hits)
+            var i: u64 = lane + at * 16
+            var same: bool = K.eq(slots[i].key, k)
             if (same) {
                 return i
             }
+            hits = hits & (hits - 1)
         }
-        i = (i + 1) & mask
-    }
-    return i
-}
-
-// la table doublée : chaque entrée réinsérée à sa nouvelle place
-fn _map_grow(m: ptr<Map>) {
-    var old: ptr<MapSlot> = m[0].slots
-    var n: u64 = m[0].cap
-    _map_alloc(m, n * 2)
-    var mask: u64 = n * 2 - 1
-    var slots: ptr<MapSlot> = m[0].slots
-    var k: u64 = 0
-    while (k < n) {
-        if (old[k].hash != 0) {
-            var i: u64 = old[k].hash & mask
-            while (slots[i].hash != 0) {
-                i = (i + 1) & mask
-            }
-            @copy
-            slots[i] = old[k]
-            m[0].len += 1
+        var holes: u64 = _map_same(v, empty)
+        if (holes != 0) {
+            return MAP_NONE
         }
-        k += 1
     }
-    free(ptr<u8>(old))
+    return MAP_NONE
 }
 
-// ajoute la clé, ou remplace sa valeur
-fn map_put(m: ptr<Map>, key: ptr<u8>, klen: u64, value: u64) {
-    if ((m[0].len + 1) * 4 > m[0].cap * 3) {
-        _map_grow(m)
+// map_ptr et map_get écrivent _map_find sur place : sans appel à revenir, rien à sauvegarder.
+
+// L'adresse de la valeur, None si la clé est absente. Pour lire une struct, ou changer sur place.
+fn map_ptr(comptime K: Hash, comptime V: type, m: ptr<Map<K, V>>, k: K) -> Option<ptr<V>> {
+    var h: u64 = K.hash(k)
+    var ctrl: ptr<u8> = m[0].ctrl
+    var slots: ptr<MapSlot<K, V>> = m[0].slots
+    var base: u64 = ((h >> 7) & m[0].mask) << 4
+    var v: u8x16 = ctrl[base]
+    var low: u8 = u8(h & 127)
+    var want: u8x16 = splat(low)
+    var hits: u64 = _map_same(v, want)
+    while (hits != 0) {
+        var lane: u64 = _map_lane(hits)
+        var i: u64 = lane + base
+        var same: bool = K.eq(slots[i].key, k)
+        @branch(taken = 0.99)
+        if (same) {
+            return Option.Some(&slots[i].value)
+        }
+        hits = hits & (hits - 1)
     }
-    var h: u64 = _map_hash(key, klen)
-    var i: u64 = _map_find(m, key, klen, h)
-    var slots: ptr<MapSlot> = m[0].slots
-    if (slots[i].hash == 0) {
-        slots[i].hash = h
-        slots[i].key = key
-        slots[i].klen = klen
-        m[0].len += 1
+    var none: u8 = 128
+    var empty: u8x16 = splat(none)
+    var holes: u64 = _map_same(v, empty)
+    @branch(taken = 0.05)
+    if (holes == 0) {                   // groupe plein : la clé est peut-être plus loin
+        return tail _map_ptr_next(K, V, m, k, h)
     }
-    slots[i].value = value
+    return Option.None
 }
 
-// (1, valeur) si la clé y est, (0, 0) sinon
-fn map_get(m: ptr<Map>, key: ptr<u8>, klen: u64) -> (u64, u64) {
-    var h: u64 = _map_hash(key, klen)
-    var i: u64 = _map_find(m, key, klen, h)
-    var slots: ptr<MapSlot> = m[0].slots
-    var found: u64 = 0
-    var value: u64 = 0
-    if (slots[i].hash != 0) {
-        found = 1
-        value = slots[i].value
+fn _map_ptr_next(comptime K: Hash, comptime V: type, m: ptr<Map<K, V>>, k: K, h: u64) -> Option<ptr<V>> {
+    var i: u64 = _map_find_next(K, V, m, k, h)
+    if (i == MAP_NONE) {
+        return Option.None
     }
-    return (found, value)
+    var slots: ptr<MapSlot<K, V>> = m[0].slots
+    return Option.Some(&slots[i].value)
 }
 
-// retire la clé (1 si elle y était) ; les cases suivantes de la grappe reculent
-fn map_del(m: ptr<Map>, key: ptr<u8>, klen: u64) -> u64 {
-    var h: u64 = _map_hash(key, klen)
-    var i: u64 = _map_find(m, key, klen, h)
-    var slots: ptr<MapSlot> = m[0].slots
-    if (slots[i].hash == 0) {
+// La valeur, None si la clé est absente. V y est un scalaire ; une struct : map_ptr.
+fn map_get(comptime K: Hash, comptime V: type, m: ptr<Map<K, V>>, k: K) -> Option<V> {
+    var h: u64 = K.hash(k)
+    var ctrl: ptr<u8> = m[0].ctrl
+    var slots: ptr<MapSlot<K, V>> = m[0].slots
+    var base: u64 = ((h >> 7) & m[0].mask) << 4
+    var v: u8x16 = ctrl[base]
+    var low: u8 = u8(h & 127)
+    var want: u8x16 = splat(low)
+    var hits: u64 = _map_same(v, want)
+    while (hits != 0) {
+        var lane: u64 = _map_lane(hits)
+        var i: u64 = lane + base
+        var same: bool = K.eq(slots[i].key, k)
+        @branch(taken = 0.99)
+        if (same) {
+            return Option.Some(slots[i].value)
+        }
+        hits = hits & (hits - 1)
+    }
+    var none: u8 = 128
+    var empty: u8x16 = splat(none)
+    var holes: u64 = _map_same(v, empty)
+    @branch(taken = 0.05)
+    if (holes == 0) {                   // groupe plein : la clé est peut-être plus loin
+        return tail _map_get_next(K, V, m, k, h)
+    }
+    return Option.None
+}
+
+fn _map_get_next(comptime K: Hash, comptime V: type, m: ptr<Map<K, V>>, k: K, h: u64) -> Option<V> {
+    var i: u64 = _map_find_next(K, V, m, k, h)
+    if (i == MAP_NONE) {
+        return Option.None
+    }
+    var slots: ptr<MapSlot<K, V>> = m[0].slots
+    return Option.Some(slots[i].value)
+}
+
+fn map_has(comptime K: Hash, comptime V: type, m: ptr<Map<K, V>>, k: K) -> bool {
+    var h: u64 = K.hash(k)
+    var i: u64 = _map_find(K, V, m, k, h)
+    var there: bool = i != MAP_NONE
+    return there
+}
+
+// --- ajouter --------------------------------------------------------------------------------
+
+// La première case libre (vide ou effacée) sur le chemin de h ; il y en a toujours une
+fn _map_hole(ctrl: ptr<u8>, mask: u64, h: u64) -> u64 {
+    var at: u64 = (h >> 7) & mask
+    var step: u64 = 0
+    var v: u8x16 = ctrl[at * 16]
+    var holes: u64 = _map_unused(v)
+    while (holes == 0) {
+        step += 1
+        at = (at + step) & mask
+        v = ctrl[at * 16]
+        holes = _map_unused(v)
+    }
+    var lane: u64 = _map_lane(holes)
+    return lane + at * 16
+}
+
+// Un bloc neuf de cap cases, chaque clé remise à sa place, l'ancien rendu. 0 : refusé, m intacte.
+fn _map_move(comptime K: Hash, comptime V: type, m: ptr<Map<K, V>>, h: ptr<Heap>, cap: u64) -> bool {
+    var each: u64 = size_of(MapSlot<K, V>) + 1
+    if (cap > HEAP_MAX_BYTES / each) {
         return 0
     }
-    var mask: u64 = m[0].cap - 1
-    var j: u64 = i
-    var going: u64 = 1
-    while (going != 0) {
-        j = (j + 1) & mask
-        if (slots[j].hash == 0) {
-            going = 0
+    var o: Option<ptr<u8>> = alloc(u8, h, cap * each)
+    if (o.tag == Option.None) {
+        return 0
+    }
+    var block: ptr<u8> = o.Some
+    var slots: ptr<MapSlot<K, V>> = ptr<MapSlot<K, V>>(block)
+    var ctrl: ptr<u8> = &block[cap * size_of(MapSlot<K, V>)]
+    fill(u8, ctrl, 128, cap)
+    var mask: u64 = (cap >> 4) - 1
+    var old: ptr<MapSlot<K, V>> = m[0].slots
+    var octl: ptr<u8> = m[0].ctrl
+    var n: u64 = m[0].cap
+    for (var j: u64 = 0; j < n; j += 1) {
+        if (octl[j] < 128) {
+            var x: u64 = K.hash(old[j].key)
+            var i: u64 = _map_hole(ctrl, mask, x)
+            ctrl[i] = u8(x & 127)
+            @copy
+            slots[i] = old[j]
+        }
+    }
+    if (n != 0) {
+        dealloc(u8, h, ptr<u8>(old), n * each)
+    }
+    m[0].ctrl = ctrl
+    m[0].slots = slots
+    m[0].mask = mask
+    m[0].left = cap - (cap >> 3) - m[0].len
+    m[0].cap = cap
+    return 1
+}
+
+// De la place pour more clés de plus, d'un seul coup. 0 : refusé, m intacte.
+fn map_reserve(comptime K: Hash, comptime V: type, m: ptr<Map<K, V>>, h: ptr<Heap>, more: u64) -> bool {
+    if (more <= m[0].left) {
+        return 1
+    }
+    if (more > HEAP_MAX_BYTES) {
+        return 0                       // len + more déborderait
+    }
+    var need: u64 = m[0].len + more
+    var cap: u64 = 16
+    while (cap - (cap >> 3) < need) {
+        cap = cap << 1
+    }
+    return _map_move(K, V, m, h, cap)
+}
+
+// Plus de case vide : le double, ou la même taille si la moitié des cases sont effacées
+fn _map_grow(comptime K: Hash, comptime V: type, m: ptr<Map<K, V>>, h: ptr<Heap>) -> bool {
+    var cap: u64 = m[0].cap
+    if (cap == 0) {
+        return _map_move(K, V, m, h, 16)
+    }
+    if (m[0].len * 16 > cap * 7) {
+        cap = cap * 2
+    }
+    return _map_move(K, V, m, h, cap)
+}
+
+// L'adresse de la valeur de k ; absente, k est ajoutée avec la valeur first. Une seule
+// recherche : pour compter, `o = map_ptr_or_put(...)` puis `o.Some` += 1. None : le tas refuse.
+fn map_ptr_or_put(comptime K: Hash, comptime V: type, m: ptr<Map<K, V>>, h: ptr<Heap>, k: K, first: V) -> Option<ptr<V>> {
+    var x: u64 = K.hash(k)
+    var i: u64 = _map_find(K, V, m, k, x)
+    var slots: ptr<MapSlot<K, V>> = m[0].slots
+    if (i != MAP_NONE) {
+        return Option.Some(&slots[i].value)
+    }
+    i = _map_hole(m[0].ctrl, m[0].mask, x)
+    var ctrl: ptr<u8> = m[0].ctrl
+    var was: u64 = ctrl[i]
+    @cold
+    if (was == 128 && m[0].left == 0) {  // de plus en plus rare, la capacité double
+        var grown: bool = _map_grow(K, V, m, h)
+        if (grown == 0) {
+            return Option.None
+        }
+        ctrl = m[0].ctrl
+        slots = m[0].slots
+        i = _map_hole(ctrl, m[0].mask, x)
+        was = 128
+    }
+    ctrl[i] = u8(x & 127)
+    if (was == 128) {
+        m[0].left -= 1
+    }
+    m[0].len += 1
+    @copy
+    slots[i].key = k
+    @copy
+    slots[i].value = first
+    return Option.Some(&slots[i].value)
+}
+
+// Ajoute la clé, ou remplace sa valeur. 0 : le tas refuse, m intacte.
+fn map_put(comptime K: Hash, comptime V: type, m: ptr<Map<K, V>>, h: ptr<Heap>, k: K, value: V) -> bool {
+    var o: Option<ptr<V>> = map_ptr_or_put(K, V, m, h, k, value)
+    if (o.tag == Option.None) {
+        return 0
+    }
+    var p: ptr<V> = o.Some
+    @copy
+    p[0] = value
+    return 1
+}
+
+// Pour un script : s'arrêter si la mémoire manque, écrit exprès à l'appel.
+fn map_put_or_exit(comptime K: Hash, comptime V: type, m: ptr<Map<K, V>>, h: ptr<Heap>, k: K, value: V) {
+    if (map_put(K, V, m, h, k, value) == 0) {
+        sys_write(2, "std.map: mémoire refusée (plafond du tas ou noyau)\n", 53)
+        sys_exit_group(12)
+    }
+}
+
+// --- retirer --------------------------------------------------------------------------------
+
+// Retire la clé : 1 si elle y était. Si son groupe a déjà une case vide, aucune recherche ne va
+// plus loin : la case redevient vide. Sinon elle est marquée effacée.
+fn map_del(comptime K: Hash, comptime V: type, m: ptr<Map<K, V>>, k: K) -> bool {
+    var x: u64 = K.hash(k)
+    var i: u64 = _map_find(K, V, m, k, x)
+    if (i == MAP_NONE) {
+        return 0
+    }
+    var ctrl: ptr<u8> = m[0].ctrl
+    var base: u64 = i & 18446744073709551600
+    var v: u8x16 = ctrl[base]
+    var none: u8 = 128
+    var empty: u8x16 = splat(none)
+    var holes: u64 = _map_same(v, empty)
+    if (holes != 0) {
+        ctrl[i] = 128
+        m[0].left += 1
+    } else {
+        ctrl[i] = 254
+    }
+    m[0].len -= 1
+    return 1
+}
+
+// --- parcourir ------------------------------------------------------------------------------
+
+// L'adresse de chaque case prise, dans l'ordre de la table (aucun ordre utile). La valeur peut
+// changer pendant le parcours ; ni ajout, ni map_free.
+gen fn map_each(comptime K: type, comptime V: type, m: ptr<Map<K, V>>) -> ptr<MapSlot<K, V>> {
+    var ctrl: ptr<u8> = m[0].ctrl
+    var slots: ptr<MapSlot<K, V>> = m[0].slots
+    var cap: u64 = m[0].cap
+    for (var i: u64 = 0; i < cap; i += 1) {
+        if (ctrl[i] < 128) {
+            yield &slots[i]
+        }
+    }
+}
+
+// --- le coût d'une recherche ------------------------------------------------------------------
+// Une table de 64 cases, les clés 0, 7, 14... 343 (78 %), écrite ici telle que map_put la range :
+// le simulateur en connaît chaque octet, donc suit les vrais chemins. Les 32 premières clés
+// tournent : les branchements s'apprennent.
+
+const _CTRL: [u8; 64] = [
+    0, 5, 11, 57, 23, 13, 115, 115, 17, 47, 53, 27, 105, 128, 128, 128,
+    1, 3, 4, 26, 121, 28, 48, 18, 31, 53, 104, 103, 128, 128, 128, 128,
+    2, 28, 6, 8, 26, 52, 14, 16, 108, 126, 22, 56, 128, 128, 128, 128,
+    14, 13, 7, 8, 54, 11, 21, 113, 114, 20, 43, 25, 42, 128, 128, 128
+]
+
+const _SLOTS: [u64; 128] = [
+    0, 0, 28, 4, 56, 8, 84, 12, 112, 16, 140, 20, 168, 24, 189, 27,
+    196, 28, 224, 32, 252, 36, 280, 40, 308, 44, 0, 0, 0, 0, 0, 0,
+    7, 1, 35, 5, 49, 7, 77, 11, 119, 17, 161, 23, 203, 29, 231, 33,
+    245, 35, 273, 39, 315, 45, 336, 48, 0, 0, 0, 0, 0, 0, 0, 0,
+    14, 2, 42, 6, 70, 10, 98, 14, 126, 18, 154, 22, 182, 26, 210, 30,
+    266, 38, 287, 41, 294, 42, 322, 46, 0, 0, 0, 0, 0, 0, 0, 0,
+    21, 3, 63, 9, 91, 13, 105, 15, 133, 19, 147, 21, 175, 25, 217, 31,
+    238, 34, 259, 37, 301, 43, 329, 47, 343, 49, 0, 0, 0, 0, 0, 0
+]
+
+fn _posed(m: ptr<Map<u64, u64>>) {
+    m[0].ctrl = ptr<u8>(&_CTRL[0])
+    m[0].slots = ptr<MapSlot<u64, u64>>(&_SLOTS[0])
+    m[0].mask = 3
+    m[0].len = 50
+    m[0].left = 6
+    m[0].cap = 64
+}
+
+@data(n = 1024)
+fn map_hits(n: u64) -> u64 {
+    var m: Map<u64, u64>
+    _posed(&m)
+    var s: u64 = 0
+    var i: u64 = 0
+    @expect(golden_cove: cycles_per_iter <= 10.5)
+    @expect(gracemont: cycles_per_iter <= 18)
+    @expect(neoverse_n2: cycles_per_iter <= 16)
+    while (i < n) {
+        var o: Option<u64> = map_get(u64, u64, &m, (i & 31) * 7)
+        if (o.tag == Option.Some) {
+            s += o.Some
+        }
+        i += 1
+    }
+    return s
+}
+
+@data(n = 1024)
+fn map_misses(n: u64) -> u64 {
+    var m: Map<u64, u64>
+    _posed(&m)
+    var s: u64 = 0
+    var i: u64 = 0
+    @expect(golden_cove: cycles_per_iter <= 14.5)
+    @expect(gracemont: cycles_per_iter <= 22)
+    @expect(neoverse_n2: cycles_per_iter <= 18.5)
+    while (i < n) {
+        var o: Option<u64> = map_get(u64, u64, &m, (i & 31) * 7 + 1)
+        if (o.tag == Option.Some) {
+            s += 1
+        }
+        i += 1
+    }
+    return s
+}
+
+// --- tests (cpu-lang test src/cpu_lang/lib/std/map.cl) ---
+
+struct _Cell {
+    x: i32
+    y: i32
+}
+
+impl Hash for _Cell {
+    fn hash(k: _Cell) -> u64 {
+        return 5                       // toutes dans le même groupe : le pire cas
+    }
+    fn eq(a: _Cell, b: _Cell) -> bool {
+        if (a.x == b.x && a.y == b.y) {
+            return 1
+        }
+        return 0
+    }
+}
+
+struct _Stats {
+    count: u64
+    sum: f64
+}
+
+test "clés et valeurs struct, toutes les clés au même hachage" {
+    var h: Heap
+    heap_init(&h, 1 << 22)
+    var m: Map<_Cell, _Stats>
+    map_init(_Cell, _Stats, &m)
+    var c: _Cell
+    var s: _Stats
+    for (var i: u64 = 0; i < 200; i += 1) {
+        c.x = i32(i)
+        c.y = 0 - i32(i)
+        s.count = i
+        s.sum = f64(i) * 0.5
+        map_put_or_exit(_Cell, _Stats, &m, &h, c, s)
+    }
+    assert(m.len == 200)
+    var bad: u64 = 0
+    for (var j: u64 = 0; j < 200; j += 2) {
+        c.x = i32(j)
+        c.y = 0 - i32(j)
+        if (map_del(_Cell, _Stats, &m, c) == 0) {
+            bad += 1
+        }
+    }
+    for (var q: u64 = 0; q < 200; q += 1) {
+        c.x = i32(q)
+        c.y = 0 - i32(q)
+        var o: Option<ptr<_Stats>> = map_ptr(_Cell, _Stats, &m, c)
+        if (q & 1 == 0) {
+            if (o.tag == Option.Some) {
+                bad += 1
+            }
         } else {
-            var home: u64 = slots[j].hash & mask
-            // j peut prendre la place i si sa case de départ n'est pas entre i (exclu) et j
-            var dist_home: u64 = (j - home) & mask
-            var dist_hole: u64 = (j - i) & mask
-            if (dist_home >= dist_hole) {
-                @copy
-                slots[i] = slots[j]
-                i = j
+            if (o.tag == Option.None) {
+                bad += 1
+            } else {
+                var p: ptr<_Stats> = o.Some
+                if (p[0].count != q) {
+                    bad += 1
+                }
             }
         }
     }
-    slots[i].hash = 0
-    m[0].len -= 1
-    return 1
+    assert(bad == 0)
+    map_free(_Cell, _Stats, &m, &h)
+    heap_release(&h)
+}
+
+test "clés chaînes : compter, vider, refaire" {
+    var h: Heap
+    heap_init(&h, 1 << 20)
+    var m: Map<Str, u32>
+    map_init(Str, u32, &m)
+    var text: ptr<u8> = "le chat et le chien et le rat"
+    var at: u64 = 0
+    for (var i: u64 = 0; i < 30; i += 1) {
+        if (i == 29 || text[i] == 32) {
+            var w: Str
+            w.ptr = &text[at]
+            w.len = i - at
+            var o: Option<ptr<u32>> = map_ptr_or_put(Str, u32, &m, &h, w, 0)
+            var n: ptr<u32> = o.Some
+            n[0] += 1
+            at = i + 1
+        }
+    }
+    assert(m.len == 5)
+    var k: Str
+    k.ptr = "le"
+    k.len = 2
+    var le: Option<u32> = map_get(Str, u32, &m, k)
+    assert(le.Some == 3)
+    k.ptr = "et"
+    var et: Option<u32> = map_get(Str, u32, &m, k)
+    assert(et.Some == 2)
+    map_clear(Str, u32, &m)
+    var gone: bool = map_has(Str, u32, &m, k)
+    assert(gone == 0)
+    assert(m.len == 0)
+    map_put_or_exit(Str, u32, &m, &h, k, 9)
+    var again: Option<u32> = map_get(Str, u32, &m, k)
+    assert(again.Some == 9)
+    map_free(Str, u32, &m, &h)
+    heap_release(&h)
+}
+
+global _AREA: [u64; 512]
+
+test "le tas refuse : rien n'est perdu ; la place réservée ne demande plus rien" {
+    var h: Heap
+    heap_init_in(&h, ptr<u8>(&_AREA[0]), 4096)
+    var m: Map<u64, u64>
+    map_init(u64, u64, &m)
+    var i: u64 = 0
+    var ok: bool = 1
+    while (ok == 1) {
+        ok = map_put(u64, u64, &m, &h, i, i * 3)
+        i += 1
+    }
+    assert(m.len == i - 1)
+    var bad: u64 = 0
+    for (var j: u64 = 0; j < i - 1; j += 1) {
+        var o: Option<u64> = map_get(u64, u64, &m, j)
+        if (o.tag == Option.None) {
+            bad += 1
+        } else {
+            if (o.Some != j * 3) {
+                bad += 1
+            }
+        }
+    }
+    assert(bad == 0)
+    var same: bool = map_put(u64, u64, &m, &h, 2, 7)   // remplacer ne prend pas de place
+    assert(same == 1)
+    var huge: bool = map_reserve(u64, u64, &m, &h, 1 << 60)
+    assert(huge == 0)
+    var r: Heap
+    heap_init(&r, 1 << 22)
+    var q: Map<u64, u64>
+    map_init(u64, u64, &q)
+    var got: bool = map_reserve(u64, u64, &q, &r, 1000)
+    assert(got == 1)
+    assert(q.cap == 2048)
+    var ctrl: ptr<u8> = q.ctrl
+    for (var z: u64 = 0; z < 1000; z += 1) {
+        map_put_or_exit(u64, u64, &q, &r, z << 40, z)
+    }
+    assert(u64(ctrl) == u64(q.ctrl))
+    heap_release(&r)
+}
+
+test "la table des contrats est celle que map_put range" {
+    var s: u64 = map_hits(64)
+    assert(s == 992)
+    var none: u64 = map_misses(64)
+    assert(none == 0)
+    var h: Heap
+    heap_init(&h, 1 << 20)
+    var m: Map<u64, u64>
+    map_init(u64, u64, &m)
+    map_reserve(u64, u64, &m, &h, 50)
+    for (var i: u64 = 0; i < 50; i += 1) {
+        map_put_or_exit(u64, u64, &m, &h, i * 7, i)
+    }
+    assert(m.cap == 64)
+    var ctrl: ptr<u8> = m.ctrl
+    var bad: u64 = 0
+    for (var j: u64 = 0; j < 64; j += 1) {
+        if (ctrl[j] != _CTRL[j]) {
+            bad += 1
+        }
+    }
+    assert(bad == 0)
+    heap_release(&h)
+}
+
+test "ajouter, remplacer, retirer, contre un tableau de référence" {
+    var h: Heap
+    heap_init(&h, 1 << 26)
+    var m: Map<u64, u64>
+    map_init(u64, u64, &m)
+    var none: Option<u64> = map_get(u64, u64, &m, 3)
+    assert(none.tag == Option.None)
+    var ref: [u64; 1024]
+    for (var i: u64 = 0; i < 1024; i += 1) {
+        ref[i] = 0
+    }
+    var x: u64 = 1
+    var bad: u64 = 0
+    var len: u64 = 0
+    for (var t: u64 = 0; t < 60000; t += 1) {
+        x = x * 6364136223846793005 + 1442695040888963407
+        var k: u64 = (x >> 33) & 1023
+        var what: u64 = (x >> 50) & 3
+        if (what < 2) {
+            if (ref[k] == 0) {
+                len += 1
+            }
+            ref[k] = t + 1
+            var ok: bool = map_put(u64, u64, &m, &h, k << 20, t + 1)
+            if (ok == 0) {
+                bad += 1
+            }
+        }
+        if (what == 2) {
+            var there: bool = ref[k] != 0
+            var gone: bool = map_del(u64, u64, &m, k << 20)
+            if (gone != there) {
+                bad += 1
+            }
+            if (ref[k] != 0) {
+                len -= 1
+            }
+            ref[k] = 0
+        }
+        if (what == 3) {
+            var v: Option<u64> = map_get(u64, u64, &m, k << 20)
+            var got: u64 = 0
+            if (v.tag == Option.Some) {
+                got = v.Some
+            }
+            if (got != ref[k]) {
+                bad += 1
+            }
+        }
+        if (m.len != len) {
+            bad += 1
+        }
+    }
+    assert(bad == 0)
+    assert(m.cap <= 2048)                  // les cases effacées sont reprises, la table ne gonfle pas
+    var seen: u64 = 0
+    for (s in map_each(u64, u64, &m)) {
+        seen += 1
+        if (ref[s[0].key >> 20] != s[0].value) {
+            bad += 1
+        }
+    }
+    assert(seen == len)
+    assert(bad == 0)
+    map_free(u64, u64, &m, &h)
+    heap_release(&h)
 }
