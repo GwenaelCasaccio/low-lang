@@ -28,7 +28,7 @@ import struct
 from collections.abc import Iterator
 from dataclasses import dataclass, field
 
-from cpu_lang import codegen, exprs, isa
+from cpu_lang import codegen, exprs, isa, views
 from cpu_lang import sema as sema_checks
 from cpu_lang import syntax as s
 from cpu_lang.exprs import ELEM_SIZE, STRUCTS, TYPES, Type
@@ -185,12 +185,13 @@ class _Fn:
     addressed: set[str] = field(default_factory=set)  # &x: lives in its slot in the frame
     # the scalars that may take a callee-saved register (None: all, in order of declaration)
     allowed: set[str] | None = None
-    # no call but `return tail g(x)` (nothing lives after one), one result at most: the argument
-    # registers hold variables, nothing to save and restore. A parameter stays where it arrives
-    # (x1, x2...: not the first, x0 is the result's), the others take what is left (x8, x7...)
+    # no call but `return tail g(x)` (nothing lives after one): the argument registers hold
+    # variables, nothing to save and restore. A parameter stays where it arrives (not in a
+    # register of the result: x0, and x1 for two), the others take what is left (x8, x7...)
     leaf: bool = False
     arg_homes: dict[str, str] = field(default_factory=dict)
     leaf_pool: list[str] = field(default_factory=list)
+    spare: int = 0  # ... then this many of the temporaries (x15, x14), before a callee-saved register
     modes: list[str] = field(default_factory=lambda: ["wrap"])  # @overflow(check), overflow(check) { }
     trap_used: bool = False  # a checked operation branches to the trap (brk) after the epilogue
     # @threaded: the loop's final match -> (its test, latch, statements before the match, exit)
@@ -275,13 +276,24 @@ class _Fn:
         names = {n for a in args for n in exprs._names(a)}
         return any(self.homes.get(n) == reg for n in names)
 
+    def _lives_in(self, a: s.Expr, reg: str) -> bool:
+        """An argument that is a variable (or a pointer seen as another type) living in reg."""
+        while isinstance(a, s.Convert) and a.kind.startswith("ptr<"):
+            a = a.arg
+        return isinstance(a, s.Name) and self.homes.get(a.ident) == reg
+
     def _copied(self, v: _Val) -> _Val:
         reg = self.temp()
         self.emit("mov", RegOp(reg), RegOp(v.reg))
         return _Val(reg, True)
 
     def _leaf_reg(self) -> str | None:
-        return self.leaf_pool.pop() if self.leaf_pool else None
+        if self.leaf_pool:
+            return self.leaf_pool.pop()
+        if self.spare > 0:
+            self.spare -= 1
+            return self.free.pop()
+        return None
 
     def slot(self, k: int) -> int:
         return 16 + 8 * (len(self.saved) + len(self.saved_fp)) + 8 * k
@@ -334,13 +346,17 @@ class _Fn:
 
     # --- constants ------------------------------------------------------------------------
     def constant(self, value: int, dest: str) -> None:
-        """movz, then a movk per other non-zero 16-bit chunk: up to 4 instructions."""
+        """movz, then a movk per other non-zero 16-bit chunk: up to 4 instructions; one orr for
+        a repeated pattern."""
         value &= MASK
         chunks = [(value >> (16 * k)) & 0xFFFF for k in range(4)]
         if value == 0:
             self.emit("mov", RegOp(dest), RegOp("xzr"))
             return
         first = next(k for k in range(4) if chunks[k])
+        if sum(c != 0 for c in chunks) > 1 and _logical(value):
+            self.emit("orr", RegOp(dest), RegOp("xzr"), ImmOp(value))
+            return
         self.emit("movz", RegOp(dest), ImmOp(chunks[first]), *_lsl(16 * first))
         for k in range(first + 1, 4):
             if chunks[k]:
@@ -986,6 +1002,8 @@ class _Fn:
             pointee = g.kind
         else:
             raise UnsupportedError(self.line, f"'{idx.base}' : ni pointeur typé, ni tableau")
+        if (view := exprs.view_elem(idx.field)) is not None:  # relative to another pointer, in bytes (views.py)
+            return view, 1, 0
         if idx.field is not None:  # w[0].first.vel: a path, laid out flat (a struct field too)
             where = STRUCTS.get(pointee, {}).get(idx.field) or exprs.SUBSTRUCTS.get(pointee, {}).get(idx.field)
             if where is None:
@@ -1186,6 +1204,9 @@ class _Fn:
                 if ints == len(AARCH64.arg_gpr):
                     raise _not_yet(self.line, "plus de 8 arguments entiers (la pile)")
                 dest = AARCH64.syscall_regs[ints] if kernel else AARCH64.arg_gpr[ints]  # syscall: x8, x0...
+                if self.leaf and self._lives_in(a, dest):  # return tail g(dst, ...), dst still where it arrived
+                    ints += 1
+                    continue
                 if self.leaf and self._still_read(c.args[k:], dest):  # a variable lives there (leaf)
                     v = self.value(a, t)
                     if not v.temp:
@@ -1712,6 +1733,15 @@ def _tail_epilogues(nodes: list[IrNode], epilogue: list[IrNode]) -> list[IrNode]
     return out
 
 
+def _direct_returns(nodes: list[IrNode], label: str) -> None:
+    """No epilogue to share: ret where the function returns, not a b to it (one taken branch less)."""
+    for k, n in enumerate(nodes):
+        if isinstance(n, IrLoop):
+            _direct_returns(n.body, label)
+        elif isinstance(n, IrInstr) and n.mnemonic == "b" and n.operands == (LabelOp(label),):
+            nodes[k] = dataclasses.replace(n, mnemonic="ret", operands=(), source="ret")
+
+
 def _all(node: object) -> Iterator[object]:
     yield node
     if isinstance(node, (tuple, list)):
@@ -1771,6 +1801,19 @@ def _fit(v: int, t: Type) -> int:
     if t.signed and v >> (t.width - 1):
         v -= 1 << t.width
     return v & MASK
+
+
+def _logical(value: int) -> bool:
+    """An immediate of orr / and: a run of ones, rotated, repeated every 2, 4... 64 bits
+    (0x0101010101010101: fill's byte)."""
+    if value in (0, MASK):
+        return False
+    size = 64
+    while size > 2 and value & ((1 << size // 2) - 1) == (value >> size // 2) & ((1 << size // 2) - 1):
+        size //= 2
+        value &= (1 << size) - 1
+    flips = value ^ ((value >> 1) | ((value & 1) << (size - 1)))  # bits that differ from the next one, in a circle
+    return flips.bit_count() == 2
 
 
 def _lsl(shift: int) -> tuple[ImmOp, ...]:
@@ -1944,7 +1987,8 @@ def _check_in_register(f: s.Function, fn: _Fn) -> list[tuple[int, str]]:
                 kind = "préservés"
                 if fn.leaf and not t.scalar:  # a leaf: the argument registers first
                     args = sorted(
-                        {h for n, h in fn.homes.items() if isinstance(h, str) and h in (*AARCH64.arg_gpr, "x8")}
+                        {h for h in fn.homes.values() if h in (*AARCH64.arg_gpr, "x8", *AARCH64.pool_gpr[-SPARE:])},
+                        key=lambda r: int(str(r)[1:]),
                     )
                     used, pool, kind = args + used, f"{', '.join(args)}, puis x19 à x28", "libres"
                 same = [n for n, h in fn.homes.items() if isinstance(h, str) and h in used]
@@ -1960,7 +2004,12 @@ def _check_in_register(f: s.Function, fn: _Fn) -> list[tuple[int, str]]:
     return out
 
 
-def lower(f: s.Function, signatures: dict[str, s.Function], globals_: dict[str, s.Global]) -> IrFunction:
+SPARE = 2  # temporaries (of 7) that a leaf may give to its variables
+
+
+def lower(
+    f: s.Function, signatures: dict[str, s.Function], globals_: dict[str, s.Global], *, spare: int = 0
+) -> IrFunction:
     fn = _Fn(f, signatures, globals_)
     for line, msg in sema_checks.check_noalias(f):
         raise UnsupportedError(line, msg)
@@ -1968,21 +2017,29 @@ def lower(f: s.Function, signatures: dict[str, s.Function], globals_: dict[str, 
         raise UnsupportedError(line, msg)
     for line, msg in sema_checks.check_publishes(f, tso=False):
         raise UnsupportedError(line, msg)
+    f, folded = views.fold(f, single=True)
+    f, same = views.aliases(f)
+    fn.f = f
     fn.addressed = {r.target.ident for r in _refs(f.body) if isinstance(r.target, s.Name)}
     for p in f.params:
         if p.pin is not None:
             raise _not_yet(p.line, f"le paramètre '{p.name}: {p.pin}' (un registre x86)")
     decls = [(p.name, p.kind, p.line) for p in f.params] + [(d.name, d.kind, d.line) for d in _walk(f.body)]
-    fn.leaf = not _calls_before_end(f.body) and exprs.ret_kinds(f.ret) is None
+    fn.leaf = not _calls_before_end(f.body)
     if fn.leaf:
         int_params = [p for p in f.params if (pt := exprs.type_of(p.kind)) is not None and not _is_float(pt)
                 and not _is_vec(pt)][: len(AARCH64.arg_gpr)]  # fmt: skip
         taken = {p.name: AARCH64.arg_gpr[k] for k, p in enumerate(int_params)}
-        fn.arg_homes = {n: r for n, r in taken.items() if r != "x0" and n not in fn.addressed}
-        fn.leaf_pool = [r for r in (*AARCH64.arg_gpr[1:], "x8") if r not in taken.values()]
-    fn.allowed = _register_choice(f, decls, fn.addressed, extra=len(fn.arg_homes) + len(fn.leaf_pool))
+        rets = exprs.ret_kinds(f.ret) or ([f.ret] if f.ret is not None else [])
+        results = _result_registers([exprs.type_of(k) or U64 for k in rets])
+        fn.arg_homes = {n: r for n, r in taken.items() if r not in results and n not in fn.addressed}
+        fn.spare = spare
+        fn.leaf_pool = [r for r in (*AARCH64.arg_gpr, "x8") if r not in taken.values() and r not in results]
+    fn.allowed = _register_choice(f, decls, fn.addressed, extra=len(fn.arg_homes) + len(fn.leaf_pool) + fn.spare)
     for name, kind, line in decls:
         fn.declare(name, kind, line)
+    for name, (root, kind) in same.items():  # the same value: the same register
+        fn.homes[name], fn.types[name] = fn.homes[root], exprs.type_of(kind) or PTR
     if f.ret is not None and exprs.type_of(f.ret) is None and exprs.ret_kinds(f.ret) is None:
         raise _not_yet(f.line, f"le résultat {f.ret}")
     if _is_vec(rt := exprs.type_of(f.ret or "")) and rt is not None:
@@ -1993,7 +2050,7 @@ def lower(f: s.Function, signatures: dict[str, s.Function], globals_: dict[str, 
         end = (end + align - 1) // align * align
         fn.array_at[name] = end
         end += size
-    if _has_call(f.body):  # a vector lives across a call: 16 bytes of the frame each, aligned
+    if _calls_before_end(f.body):  # a vector lives across a call: 16 bytes of the frame each, aligned
         for name, t in fn.types.items():
             if _is_vec(t) and isinstance(fn.homes.get(name), str):
                 end = (end + 15) // 16 * 16
@@ -2002,18 +2059,23 @@ def lower(f: s.Function, signatures: dict[str, s.Function], globals_: dict[str, 
     for line, msg in _check_in_register(f, fn):
         raise UnsupportedError(line, msg)
     frame = (end + 15) // 16 * 16
+    if fn.leaf and not f.entry and end == 16:  # nothing in the frame, x30 never written: no frame
+        frame = 0
     body = fn.out
     # the prologue: the frame record (x29, x30), then the callee-saved registers it uses
     fn.line, fn.origin = f.line, ""
     if f.entry:  # the kernel jumped here, sp on argc (then argv[], 0, envp[]): no caller, x30 null
         _entry_shim(fn, len(f.params))
         fn.origin = ""
-    if frame <= 504:
+    if frame == 0:
+        pass
+    elif frame <= 504:
         fn.emit("stp", RegOp("x29"), RegOp("x30"), MemOp("xsp", None, disp=-frame, size="!"))
     else:
         fn.emit("sub", RegOp("xsp"), RegOp("xsp"), ImmOp(frame))
         fn.emit("stp", RegOp("x29"), RegOp("x30"), MemOp("xsp", None))
-    fn.emit("mov", RegOp("x29"), RegOp("xsp"))
+    if frame:
+        fn.emit("mov", RegOp("x29"), RegOp("xsp"))
     saves = _pairs(fn.saved, "x", 16) + _pairs(fn.saved_fp, "d", 16 + 8 * len(fn.saved))
     for regs, at in saves:
         fn.emit("stp" if len(regs) == 2 else "str", *(RegOp(r) for r in regs), MemOp("xsp", None, disp=at))
@@ -2050,7 +2112,9 @@ def lower(f: s.Function, signatures: dict[str, s.Function], globals_: dict[str, 
     fn.line, fn.origin = f.line, ""
     for regs, at in saves:
         fn.emit("ldp" if len(regs) == 2 else "ldr", *(RegOp(r) for r in regs), MemOp("xsp", None, disp=at))
-    if frame <= 504:
+    if frame == 0:
+        pass
+    elif frame <= 504:
         fn.emit("ldp", RegOp("x29"), RegOp("x30"), MemOp("xsp", None), ImmOp(frame))
     else:
         fn.emit("ldp", RegOp("x29"), RegOp("x30"), MemOp("xsp", None))
@@ -2065,6 +2129,8 @@ def lower(f: s.Function, signatures: dict[str, s.Function], globals_: dict[str, 
         fn.out += block
     epilogue = fn.out[fn.out.index(IrLabel(f".L{f.name}_ret")) + 1 : -1 - sum(len(b) for b in fn.cold_blocks)]
     fn.out[:] = _tail_epilogues(fn.out, epilogue)  # in place: the list is the body of the IrFunction
+    if frame == 0:
+        _direct_returns(fn.out, f".L{f.name}_ret")
     if fn.trap_used:  # the overflow trap: SIGTRAP
         fn.place(f".L{f.name}_overflow")
         fn.emit("brk", ImmOp(1))
@@ -2072,6 +2138,7 @@ def lower(f: s.Function, signatures: dict[str, s.Function], globals_: dict[str, 
         f.name, body, f.line, source=f.source, module=f.module, ret=f.ret, instance=f.instance, fused=f.fused,
         borrows=tuple(p.name for p in f.params if p.mut),
     )  # fmt: skip
+    ir.folded = folded
     ir.sites = f.sites
     ir.same_as = f.same_as
     ir.vs_c = tuple(e for e in f.expects if e.metric == "vs_c")
@@ -2116,7 +2183,10 @@ def analyze(module: s.Module) -> tuple[Program, list[Diagnostic]]:
     functions: list[IrFunction] = []
     for f in module.functions:
         try:
-            functions.append(lower(f, signatures, globals_))
+            try:
+                functions.append(lower(f, signatures, globals_, spare=SPARE))
+            except UnsupportedError:  # a computation may need every temporary: without giving any
+                functions.append(lower(f, signatures, globals_))
         except UnsupportedError as e:
             diags.append(Diagnostic(Level.ERROR, e.line, str(e), file=f.source))
     externs = [f.name for f in module.externs if not exprs.is_syscall(f)]  # syscall: an instruction

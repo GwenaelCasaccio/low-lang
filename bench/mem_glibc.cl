@@ -20,7 +20,7 @@ fn copy_16(dst: ptr<u8>, src: ptr<u8>, n: u64, turns: u64) {
     var k: u64 = 0
     @expect(golden_cove: cycles_per_iter <= 6)
     @expect(gracemont: cycles_per_iter <= 6)
-    @expect(neoverse_n2: cycles_per_iter <= 7)
+    @expect(neoverse_n2: cycles_per_iter <= 6)
     while (k < turns) {
         copy_u8(dst, src, n)
         k += 1
@@ -35,7 +35,7 @@ fn fill_16(dst: ptr<u8>, x: u8, n: u64, turns: u64) {
     var k: u64 = 0
     @expect(golden_cove: cycles_per_iter <= 7)
     @expect(gracemont: cycles_per_iter <= 8)
-    @expect(neoverse_n2: cycles_per_iter <= 12)
+    @expect(neoverse_n2: cycles_per_iter <= 8)
     while (k < turns) {
         fill(u8, dst, x, n)
         k += 1
@@ -49,7 +49,7 @@ fn compare_16(a: ptr<u8>, b: ptr<u8>, n: u64, turns: u64) -> i64 {
     var k: u64 = 0
     @expect(golden_cove: cycles_per_iter <= 10.5)
     @expect(gracemont: cycles_per_iter <= 11.5)
-    @expect(neoverse_n2: cycles_per_iter <= 13)
+    @expect(neoverse_n2: cycles_per_iter <= 11.5)
     while (k < turns) {
         var r: i64 = compare(u8, a, b, n)
         total += r
@@ -65,7 +65,7 @@ fn find_16(a: ptr<u8>, x: u8, n: u64, turns: u64) -> u64 {
     var k: u64 = 0
     @expect(golden_cove: cycles_per_iter <= 11.5)
     @expect(gracemont: cycles_per_iter <= 11.5)
-    @expect(neoverse_n2: cycles_per_iter <= 14)
+    @expect(neoverse_n2: cycles_per_iter <= 11.5)
     while (k < turns) {
         var o: Option<u64> = find(u8, a, n, x)
         if (o.tag == Option.Some) {
@@ -84,7 +84,7 @@ fn copy_256(dst: ptr<u8>, src: ptr<u8>, n: u64, turns: u64) {
     var k: u64 = 0
     @expect(golden_cove: cycles_per_iter <= 8)
     @expect(gracemont: cycles_per_iter <= 12.5)
-    @expect(neoverse_n2: cycles_per_iter <= 21)
+    @expect(neoverse_n2: cycles_per_iter <= 19.5)
     while (k < turns) {
         copy_u8(dst, src, n)
         k += 1
@@ -99,7 +99,7 @@ fn fill_256(dst: ptr<u8>, x: u8, n: u64, turns: u64) {
     var k: u64 = 0
     @expect(golden_cove: cycles_per_iter <= 8)
     @expect(gracemont: cycles_per_iter <= 11.5)
-    @expect(neoverse_n2: cycles_per_iter <= 20.5)
+    @expect(neoverse_n2: cycles_per_iter <= 16.5)
     while (k < turns) {
         fill(u8, dst, x, n)
         k += 1
@@ -129,7 +129,7 @@ fn find_256(a: ptr<u8>, x: u8, n: u64, turns: u64) -> u64 {
     var k: u64 = 0
     @expect(golden_cove: cycles_per_iter <= 21)
     @expect(gracemont: cycles_per_iter <= 40)
-    @expect(neoverse_n2: cycles_per_iter <= 31)
+    @expect(neoverse_n2: cycles_per_iter <= 28.5)
     while (k < turns) {
         var o: Option<u64> = find(u8, a, n, x)
         if (o.tag == Option.Some) {

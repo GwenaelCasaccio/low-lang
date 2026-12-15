@@ -1,4 +1,4 @@
-"""Pointers that only name a place relative to another one, folded into the accesses (x86-64).
+"""Pointers that only name a place relative to another one, folded into the accesses.
 
     var e: ptr<f32> = ptr<f32>(u64(p) + n - 16)
     var b: f32x4 = e[0]                          // vmovups xmm, [p + n - 16]
@@ -11,7 +11,9 @@ written). With an index (n), only outside loops and without calls: in a loop an 
 registers costs more than one with a single register, and across a call n would need a second register."""
 
 import dataclasses
+from collections.abc import Iterator
 from dataclasses import dataclass
+from typing import Any
 
 from cpu_lang import exprs
 from cpu_lang import syntax as s
@@ -30,24 +32,70 @@ class _View:
         return self.root + index + (f" {'-' if self.disp < 0 else '+'} {abs(self.disp)}" if self.disp else "")
 
 
-def fold(f: s.Function) -> tuple[s.Function, dict[str, str]]:
-    """The function without these pointers, and what each one was: e -> "p + n - 16" (bytes)."""
+def fold(f: s.Function, *, single: bool = False) -> tuple[s.Function, dict[str, str]]:
+    """The function without these pointers, and what each one was: e -> "p + n - 16" (bytes).
+    `single`: aarch64, whose addresses hold a register and a constant, or two registers; then
+    only what costs less there (_cheap)."""
     folded: dict[str, str] = {}
-    if any(isinstance(st, (s.Instr, s.Label, s.Goto, s.OverflowMode)) for st in exprs.walk(f.body)):
+    if any(isinstance(st, (s.Instr, s.Label, s.Goto, s.OverflowMode)) for st in _statements(f.body)):
         return f, folded
     while True:  # a view of a view: one level at a time
-        views = _views(f)
+        views = _views(f, single=single)
         if not views:
             return f, folded
         folded |= {n: str(v) for n, v in views.items()}
         f = dataclasses.replace(f, body=_without(f.body, views))
 
 
-def _views(f: s.Function) -> dict[str, _View]:
+def aliases(f: s.Function) -> tuple[s.Function, dict[str, tuple[str, str]]]:
+    """`var d: ptr<u64> = ptr<u64>(dst)`, neither written again: the function without these
+    declarations, and d -> (dst, the type of d): one register for both (aarch64)."""
+    if any(isinstance(st, (s.Instr, s.Label, s.Goto)) for st in _statements(f.body)):
+        return f, {}
+    same = {n: v for n, v in _candidates(f)[0].items() if v.index is None and v.disp == 0}
+    if not same:
+        return f, {}
+    kinds = {st.name: st.kind for st in _statements(f.body) if isinstance(st, s.VarDecl)}
+    out: dict[str, tuple[str, str]] = {}
+    for name, v in same.items():
+        root = v.root
+        while root in same:
+            root = same[root].root
+        out[name] = (root, kinds[name])
+    return dataclasses.replace(f, body=_undeclared(f.body, set(same))), out
+
+
+def _statements(node: object) -> Iterator[object]:
+    """Every node, the bodies of while and for included (aarch64 keeps them; exprs.walk does not enter)."""
+    if isinstance(node, (tuple, list)):
+        for x in node:
+            yield from _statements(x)
+    elif dataclasses.is_dataclass(node) and not isinstance(node, type):
+        yield node
+        for fl in dataclasses.fields(node):
+            yield from _statements(getattr(node, fl.name))
+
+
+def _undeclared[T](node: T, names: set[str]) -> T:
+    if isinstance(node, tuple):
+        kept = [x for x in node if not (isinstance(x, s.VarDecl) and x.name in names)]
+        return tuple(_undeclared(x, names) for x in kept)  # type: ignore[return-value]
+    if not isinstance(node, (s.Loop, s.While, s.For, s.If, s.Match, s.Arm)):
+        return node
+    changed: dict[str, Any] = {}
+    for fl in dataclasses.fields(node):
+        old = getattr(node, fl.name)
+        if isinstance(old, tuple) and (new := _undeclared(old, names)) != old:
+            changed[fl.name] = new
+    return dataclasses.replace(node, **changed) if changed else node
+
+
+def _candidates(f: s.Function) -> tuple[dict[str, _View], set[str]]:
+    """The pointers relative to another one, when none of the names involved is written again."""
     kinds = {p.name: p.kind for p in f.params}
     writes = dict.fromkeys(kinds, 1)
     inits: dict[str, s.Expr] = {}
-    for st in exprs.walk(f.body):
+    for st in _statements(f.body):
         match st:
             case s.VarDecl(name=name, kind=kind, init=init):
                 writes[name] = writes.get(name, 0) + (1 if init is not None and name not in kinds else 2)
@@ -70,13 +118,30 @@ def _views(f: s.Function) -> dict[str, _View]:
         if view is None or not {view.root, *([view.index] if view.index else [])} <= fixed & top:
             continue
         found[name] = view
+    return found, fixed
+
+
+def _views(f: s.Function, *, single: bool) -> dict[str, _View]:
+    found, _ = _candidates(f)
     if not found:
         return found
     calls = any(c.mode != "tail" for c in exprs.fn_calls(f))
     uses = _Uses(found, calls=calls)
     uses.visit(f.body, loop=False)
     good = {n: v for n, v in found.items() if n not in uses.refused}
+    if single:
+        good = {n: v for n, v in good.items() if _cheap(v, uses.at.get(n, []))}
     return {n: v for n, v in good.items() if v.root not in good}  # its root first
+
+
+def _cheap(v: _View, at: list[s.Expr]) -> bool:
+    """On aarch64: p + 16 read at constant places, [p, #16]; p + n - 16 read once, sub then
+    [p, x9] instead of add, sub, [x9] (read more often, its own register is cheaper)."""
+    if not all(isinstance(k, s.Imm) for k in at):
+        return False
+    if v.index is None:
+        return 0 < v.disp < 4096 and v.disp % 16 == 0
+    return v.scale == 1 and len(at) == 1
 
 
 def _view(kind: str, init: s.Expr, kinds: dict[str, str]) -> _View | None:
@@ -157,6 +222,7 @@ class _Uses:
     def __init__(self, views: dict[str, _View], *, calls: bool) -> None:
         self.views, self.calls = views, calls
         self.refused: set[str] = set()
+        self.at: dict[str, list[s.Expr]] = {}  # the index of each access
 
     def visit(self, node: object, *, loop: bool) -> None:
         if isinstance(node, (tuple, list)):
@@ -168,11 +234,12 @@ class _Uses:
         match node:
             case s.Index(base=base) if base in self.views:
                 v = self.views[base]
+                self.at.setdefault(base, []).append(node.index)
                 if (v.index is not None and (loop or self.calls)) or _moved(node, v) is None:
                     self.refused.add(base)
                 self.visit(node.index, loop=loop)
                 return
-            case s.Loop():
+            case s.Loop() | s.While() | s.For():
                 loop = True
         for fl in dataclasses.fields(node):
             value = getattr(node, fl.name)

@@ -3606,11 +3606,13 @@ var q: ptr<i64> = &p[i].value      // d'un champ ; &p[i] : d'un élément ; &G :
   c'est une chaîne de latences (5 cycles par maillon en L1 sur Golden Cove, bien plus hors
   cache), que ni le réordonnancement ni le préchargement ne raccourcissent, celui des listes
   chaînées. Indexer un champ qui n'est pas un `ptr<T>` est une erreur.
-- **pointeur plié** (x86-64) : `var e: ptr<f32> = ptr<f32>(u64(p) + n - 16)` ne prend ni
+- **pointeur plié** (règles de x86-64) : `var e: ptr<f32> = ptr<f32>(u64(p) + n - 16)` ne prend ni
   instruction ni registre si `e`, `p` et `n` ne changent plus et si `e` ne sert qu'à des accès :
   `e[0]` s'écrit `[p + n - 16]`. L'assembleur le note `f32@p[n - 16]`, et `cpu-lang check` liste
   ces pointeurs. Avec un indice comme `n`, seulement hors des boucles et sans appel : dans une
   boucle, une adresse à deux registres coûte plus cher. Sous gdb, `e` n'a plus d'emplacement.
+  Sur aarch64, dont les adresses n'ont pas `base + indice + constante` : seulement si `e` n'est lu
+  ou écrit qu'une fois, ou pour `p + 16` à des places constantes.
 - **`&x`** sur une variable locale ou un paramètre : la variable vit **en mémoire**, à une
   place fixe du cadre, pour toute la fonction (`lea rdi, [rsp]`). Chaque lecture devient un
   chargement, chaque écriture un store, et l'annotation le dit : `['count' vit en mémoire :
@@ -3995,11 +3997,14 @@ ce que la machine fait autrement que le langage doit montrer :
 ```
 
 ABI AAPCS64 : arguments dans x0-x7, résultat dans x0, adresse de retour dans x30, sauvée
-avec x29 par `stp x29, x30, [sp, #-N]!`. Les variables vivent dans x19-x28 (callee-saved :
+avec x29 par `stp x29, x30, [sp, #-N]!` (sauf dans une feuille sans rien en pile : pas de
+cadre). Les variables vivent dans x19-x28 (callee-saved :
 elles traversent les appels sans rien faire), puis dans le cadre. Une fonction feuille (aucun
-appel, sauf un `return tail`, un seul résultat au plus) les met d'abord dans les registres
-d'arguments, sans rien sauver ni restaurer. Un paramètre reste où il arrive (x1, x2... ; x0
-est celui du résultat), les autres variables prennent x8, x7... Les arguments d'un
+appel, sauf un `return tail`) les met d'abord dans les registres d'arguments, sans rien sauver
+ni restaurer. Un paramètre reste où il arrive, sauf dans un registre du résultat (x0, et x1
+s'il y en a deux) ; les autres variables prennent x8, x7..., puis deux des temporaires (x15,
+x14). Un pointeur copié (`ptr<u64>(dst)`) partage le registre de l'original si aucun des deux
+ne change. Les arguments d'un
 `return tail` sont alors chargés comme une copie parallèle : une valeur dont le registre est
 encore lu par un argument suivant attend dans un temporaire. Sur le N2, rien ne ralentit et
 regvm passe de 180,4 à 175,4 cycles par itération simulés ; les calculs intermédiaires

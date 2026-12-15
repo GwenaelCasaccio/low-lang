@@ -129,7 +129,7 @@ def test_aarch64_x0_x1() -> None:
     assert not [d for d in diags if d.level is Level.ERROR], diags
     text = aarch64.generate(program)
     body = text.split("total:")[1].split("ret")[0]
-    assert "mov x8, x0" in body and "cmp x7, x1" in body, body  # a_ptr in x0, a_len in x1
+    assert "[x0, x8, lsl #2]" in body and "cmp x8, x1" in body, body  # a_ptr in x0, a_len in x1
 
 
 def test_an_extern_takes_the_two_parts() -> None:

@@ -273,7 +273,7 @@ fn heap_churn(n: u64) -> u64 {
     var s: u64 = 0
     @expect(golden_cove: cycles_per_iter <= 10.5)
     @expect(gracemont: cycles_per_iter <= 13.5)
-    @expect(neoverse_n2: cycles_per_iter <= 12)
+    @expect(neoverse_n2: cycles_per_iter <= 11)
     while (i < n) {
         var o: Option<ptr<_Pair>> = alloc(_Pair, &h, 1)
         var p: ptr<_Pair> = o.Some
