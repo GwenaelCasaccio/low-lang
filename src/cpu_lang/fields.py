@@ -578,15 +578,19 @@ def _merged(f: s.Function) -> s.Function:
         window = tuple(out[at:])
         if _mentions(window, t) + 1 != total[t] or _mentions(window, x):
             return None
+        if any(isinstance(st, s.VarDecl) and st.name == x and st.init is not None for st in window):
+            return None
         return None if any(isinstance(i, (s.Label, s.Instr)) and _jumps(i) for i in walk(window)) else at
 
     def renamed(window: list[s.Stmt], t: str, x: str, copy: s.Stmt) -> list[s.Stmt]:
-        first, rest = window[0], _substituted(tuple(window[1:]), t, x)
+        # x declared between t and the copy: its declaration goes up to t's
+        here = [st for st in window if isinstance(st, s.VarDecl) and st.name == x]
+        first, rest = window[0], _substituted(tuple(st for st in window[1:] if st not in here), t, x)
         assert isinstance(first, s.VarDecl)
         total[x] += total[t] - 1  # t's, but the copy's
         if not isinstance(copy, s.VarDecl):  # nor the copy's write of x, unless t's value becomes one
-            total[x] -= first.init is None
-        if isinstance(copy, s.VarDecl):
+            total[x] -= bool(here) or first.init is None
+        if here or isinstance(copy, s.VarDecl):
             return [dataclasses.replace(first, name=x), *rest]
         return [*([s.Assign(s.Name(x), "", first.init, first.line)] if first.init is not None else []), *rest]
 
