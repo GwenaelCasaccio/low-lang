@@ -2870,7 +2870,8 @@ masque (`f32x8`), `popcount(m)` compte toujours les voies (voir `count`).
 `h = mulhi(a, b)` : les 64 bits hauts du produit 128 bits de deux `u64` (`mov rax, a` /
 `mul b`, le résultat dans `rdx`). Comme `/` et `%`, il prend `rax` et `rdx` : seul sur sa
 ligne, ou sorti d'abord d'une expression (`x = (mulhi(a, b) ^ (a * b)) + 1`). Il sert aux
-hachages rapides ; `n / 10` s'écrit maintenant tel quel, le compilateur fait lui-même
+hachages rapides (`std.hash`) : après `mul`, `rax` tient déjà la moitié basse, et un `a * b` qui
+suit ne refait pas la multiplication. `n / 10` s'écrit maintenant tel quel, le compilateur fait lui-même
 `mulhi(n, 0xCCCCCCCCCCCCCCCD) >> 3` (sans `div`) (uops.info, Golden Cove : 3 à
 4 c de latence pour `mul r64`, 14 à 18 pour `div r64`, un par 10 cycles au mieux). L'interpréteur
 du simulateur le calcule.
@@ -3965,9 +3966,9 @@ Ce que coûte un appel à du code que le compilateur ne voit pas reste lisible :
   (gdb) break map_get__Str_u64
   Breakpoint 1, map_get__Str_u64 (m=0x7fffffffd0b0, k=0x7fffffffd000) at .../std/map.cl:261
   (gdb) print *m
-  $1 = {ctrl = 0x7ffff7e99500 "\031Tg>C|M2h\200...", slots = 0x7ffff7e99200, over = 0x7ffff7e99520 "", mask = 1, len = 24, left = 4, cap = 32}
+  $1 = {ctrl = 0x7ffff7e99500 "@+x}:\016WO<JSLX...", slots = 0x7ffff7e99200, over = 0x7ffff7e99520 "", mask = 1, len = 24, left = 4, cap = 32}
   (gdb) print m->slots[0]
-  $2 = {key = {ptr = 0x55555555c6b0 "mov", len = 3}, value = 1282}
+  $2 = {key = {ptr = 0x55555555c6a8 "halt", len = 4}, value = 0}
   ```
 
   Une variable dans un registre n'y est valable que sur sa durée de vie telle que
@@ -4345,8 +4346,8 @@ coût par élément, pour le P-core et pour l'E-core**, vérifiés par
 | `std.libc` | `malloc`, `calloc`, `aligned_alloc`, `realloc`, `free`, `memcpy`, `memmove`, `memset`, `memcmp` ; `alloc_f32`, `alloc_f64`, `alloc_u64`, `alloc_u8` (alignés sur 64 o, jamais NULL) : la mémoire de la libc, importée par `std.file` | libc | libc |
 | `std.arena` | `Arena`, `arena_init(&ar, &h, octets)`, `arena_alloc(T, &ar, n)` (→ `Option<ptr<T>>`), `arena_bytes`, `arena_reset`, `arena_free` : allocation par incrément sur un tas de `std.alloc`, écrite dans le langage | ~12 instructions, sans appel | idem |
 | `std.array` | `Vec<T>` (`data`, `len`, `cap`), `vec_init(T, &v)`, `vec_push(T, &v, &h, x)` (→ `bool`), `vec_push_or_exit`, `vec_reserve(T, &v, &h, n)`, `vec_push_reserved(T, &v, x)`, `vec_grow(T, &v, &h, n)` (→ `Option<ptr<T>>`, n places à écrire), `vec_extend(T, &v, &h, xs)`, `vec_pop`, `vec_at(T, &v, i)` (→ `Option<T>`), `vec_ptr` (→ `Option<ptr<T>>`), `vec_slice` (→ `slice<T>`), `vec_truncate`, `vec_free(T, &v, &h)` : tableau qui grandit, sur un tas de `std.alloc` passé à l'appel, sans la libc | `vec_push` sur un `Vec` local : 1 c simulé | 2 |
-| `std.hash` | `interface Hash { hash(k: Self) -> u64, eq(a: Self, b: Self) -> bool }` : les entiers, et `Str` (`ptr`, `len`) pour les chaînes | un entier : `imul`, `shr`, `xor` | idem |
-| `std.map` | `Map<K, V>` (`K: Hash`), `map_init(K, V, &m)`, `map_put(K, V, &m, &h, k, v)` (→ `bool`), `map_put_or_exit`, `map_get(K, V, &m, k)` (→ `Option<V>`), `map_ptr` (→ `Option<ptr<V>>`), `map_has`, `map_ptr_or_put(K, V, &m, &h, k, first)` (une seule recherche, pour compter), `map_del` (→ `bool`), `map_reserve`, `map_clear`, `map_free`, `for (s in map_each(K, V, &m))` : table de hachage sur un tas de `std.alloc`, sans la libc | `map_get`, clé `u64`, en L1 : 8,9 c simulés (trouvée), 12,7 (absente) | 14,2 et 16,7 |
+| `std.hash` | `interface Hash { hash(k: Self) -> u64, eq(a: Self, b: Self) -> bool }` : les entiers, et `Str` (`ptr`, `len`) pour les chaînes ; `hash_bytes(s)` (wyhash) | `hash_bytes` : 48 octets en 6,2 c simulés | 48 octets en 5,2 c |
+| `std.map` | `Map<K, V>` (`K: Hash`), `map_init(K, V, &m)`, `map_put(K, V, &m, &h, k, v)` (→ `bool`), `map_put_or_exit`, `map_get(K, V, &m, k)` (→ `Option<V>`), `map_ptr` (→ `Option<ptr<V>>`), `map_has`, `map_ptr_or_put(K, V, &m, &h, k, first)` (une seule recherche, pour compter), `map_del` (→ `bool`), `map_reserve`, `map_clear`, `map_free`, `for (s in map_each(K, V, &m))` : table de hachage sur un tas de `std.alloc`, sans la libc | `map_get`, clé `u64`, en L1 : 8,5 c simulés (trouvée), 14,7 (absente) | 14,8 et 17,0 |
 | `std.file` | `read_file`, `read_all` (→ `(octets, longueur)`, un 0 après), `Reader`, `reader_init`, `reader_line`, `reader_free` ; `open`, `read`, `close` | une ligne : `str_find` (32 octets par test), un `read` par tampon de 64 Kio | idem |
 | `std.pool` | `Pool`, `pool_init(&pl, &h)`, `pool_alloc(T, &pl)` (→ `Option<ptr<T>>`), `pool_free(T, &pl, p)`, `pool_live`, `pool_release` : objets d'un type, libérables un par un (liste libre), sur un tas de `std.alloc` | réutiliser : 1 lecture + 1 écriture ; libérer : 4 instructions | idem |
 | `std.str` | `str_len`, `str_eq`, `str_hash` (FNV-1a), `str_find`, `str_parse_u64`, `str_copy`, `str_concat`, `str_from_u64`, `str_print` : des `slice<u8>` | `str_hash` 4 c/octet (dépendances) ; `str_find` 2 c, `str_eq` 2,5 c / 32 octets | 6 ; `str_find` 3, `str_eq` 3,5 / 32 |
@@ -4447,6 +4448,15 @@ coût par élément, pour le P-core et pour l'E-core**, vérifiés par
   supprimer, et chercher dans une grande table ; devant aussi sur une petite table pleine à 85 %,
   clé présente ou absente ; à égalité sur Golden Cove pour une clé absente d'une petite table à
   moitié vide.
+- **Hachage** (`std.hash`, #284) : `hash_bytes` est wyhash (version finale 4, graine 0), vérifiée
+  contre un modèle en Python pour toutes les longueurs de 0 à 200. Jusqu'à 16 octets, des lectures
+  qui se recouvrent et deux produits, sans boucle ; à partir de 48, trois chaînes indépendantes.
+  Qualité testée : un bit de la clé change chaque bit du hachage une fois sur deux, au bruit près.
+  Un entier coûte une multiplication, avec un repli de la moitié haute pour 64 bits : sans lui,
+  des clés comme `i << 48` ou les bits d'un `f64` tombaient dans quelques groupes d'une `Map`. Ce
+  mélange est testé sur neuf familles de clés, il n'a pas l'avalanche de wyhash. La graine est
+  connue : rien de tout cela ne protège d'un adversaire qui choisit les clés. `str_hash` (FNV-1a)
+  reste dans `std.str`. `bench/hash.cl` mesure les clés courtes et `Map<Str, u64>`.
 - **Fichiers et entrée** (`std.file`) : `read_file("prog.txt")` rend le fichier entier, suivi
   d'un 0, dans un bloc qui double par `realloc` (`(0, 0)` si le fichier ne s'ouvre pas, et
   `perror` dit pourquoi). `Reader` lit ligne par ligne (l'entrée standard pour une boucle
@@ -5409,6 +5419,7 @@ src/cpu_lang/
 - [x] `size_of` / `align_of` ; `std.arena` (allocation par incrément visible du simulateur)
 - [x] `std.array` : `Vec<T>`, tableau qui grandit sur un tas explicite, mesuré contre `std::vector` (#281)
 - [x] `std.map` : `Map<K, V>`, table de hachage à groupes SIMD, mesurée contre `std::unordered_map` (#282)
+- [x] `std.hash` : wyhash pour les octets, mélange des entiers, qualité testée (#284)
 - [x] `std.pool` : libération individuelle par liste libre, au-dessus de l'arène (sur le tas de `std.alloc` depuis #273)
 - [x] gdb : variables et paramètres (DWARF tiré de l'allocation, plages de validité), structures, fichiers importés
 - [x] Simulation des appels indirects (`call rax`) : adresses des fonctions, stores suivis

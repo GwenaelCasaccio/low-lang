@@ -122,7 +122,7 @@ jobs:
         run: |
           status=0
           for m in "reduce -d n=65536" "vec -d n=65536" "mem -d n=65536" \
-                   "str -d a.len=65536 -d b.len=65536 -d s.len=65536" "alloc"; do
+                   "str -d a.len=65536 -d b.len=65536 -d s.len=65536" "alloc" "hash"; do
             set -- $m
             name=$1; shift
             COLUMNS=200 uv run cpu-lang bench "src/cpu_lang/lib/std/$name.cl" --target aarch64 --against "$@" \
@@ -140,6 +140,8 @@ jobs:
             --markdown std-contre-c.md || { echo "échec : Vec<T> contre C++"; status=1; }
           COLUMNS=200 uv run cpu-lang bench bench/map.cl --target aarch64 --against --reps 3 \
             --markdown std-contre-c.md || { echo "échec : Map<K, V> contre C++"; status=1; }
+          COLUMNS=200 uv run cpu-lang bench bench/hash.cl --target aarch64 --against --reps 3 \
+            --markdown std-contre-c.md || { echo "échec : std.hash contre C++"; status=1; }
           cat std-contre-c.md >> "$GITHUB_STEP_SUMMARY"
           exit $status
 
