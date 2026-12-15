@@ -135,6 +135,15 @@ def test_names_may_start_like_a_memory_size() -> None:
 
 
 @pytest.mark.skipif(shutil.which("cc") is None, reason="pas de compilateur C")
+def test_std_sort_tests_pass_on_the_machine() -> None:
+    """Ten types in order, floats in IEEE total order; sort_by and stable_sort on 8 shapes of array."""
+    from cpu_lang import testing
+
+    outcomes, *_ = testing.run(LIB / "std" / "sort.cl")
+    assert len(outcomes) == 13 and all(o.ok for o in outcomes), outcomes
+
+
+@pytest.mark.skipif(shutil.which("cc") is None, reason="pas de compilateur C")
 def test_std_mem_tests_pass_on_the_machine() -> None:
     from cpu_lang import testing
 
