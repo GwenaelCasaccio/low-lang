@@ -144,6 +144,33 @@ def test_std_sort_tests_pass_on_the_machine() -> None:
 
 
 @pytest.mark.skipif(shutil.which("cc") is None, reason="pas de compilateur C")
+def test_std_search_tests_pass_on_the_machine() -> None:
+    from cpu_lang import testing
+
+    outcomes, *_ = testing.run(LIB / "std" / "search.cl")
+    assert len(outcomes) == 7 and all(o.ok for o in outcomes), outcomes
+
+
+@pytest.mark.parametrize("uarch", ["golden_cove", "gracemont", "neoverse_n2"])
+def test_a_binary_search_has_no_branch_on_the_elements(uarch: str, tmp_path: Path) -> None:
+    """One jump per step, the loop's own: the contract in std.search, on each core."""
+    from typer.testing import CliRunner
+
+    from cpu_lang.cli import app
+
+    path = tmp_path / "one.cl"
+    path.write_text(
+        "import std.search\nfn one(a: ptr<u32>, n: u64, x: u32) -> u64 {\n"
+        "    var r: u64 = lower_bound(u32, a, n, x)\n    return r\n}\n"
+    )
+    target = "aarch64" if uarch == "neoverse_n2" else "x86_64"
+    args = ["sim", str(path), "-f", "partition_point__u32_closure1", "--target", target, "--uarch", uarch, "-t", "0"]
+    res = CliRunner().invoke(app, args)
+    assert res.exit_code == 0, res.output
+    assert "branches_per_iter == 1" in res.output and "✘" not in res.output
+
+
+@pytest.mark.skipif(shutil.which("cc") is None, reason="pas de compilateur C")
 def test_std_mem_tests_pass_on_the_machine() -> None:
     from cpu_lang import testing
 
