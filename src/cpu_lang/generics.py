@@ -466,9 +466,20 @@ def _in_reductions(f: s.Function, closures: dict[str, s.Function]) -> s.Function
             return dataclasses.replace(c, lhs=value.lhs, op=value.op, rhs=value.rhs)
         return c
 
+    def chosen(e: s.BinOp) -> s.BinOp:
+        """select(before(y), mid, at), before = |y| y < x: select(y < x, mid, at), a cmp and a cmov."""
+        if e.op != "select" or not isinstance(e.lhs, s.BinOp) or not isinstance(e.lhs.lhs, s.FnCall):
+            return e
+        call = e.lhs.lhs
+        if call.fn not in closures or e.lhs.op != "!=" or e.lhs.rhs != s.Imm(0) or not once(call):
+            return e
+        value = written(call)
+        return dataclasses.replace(e, lhs=value) if isinstance(value, s.BinOp) and value.op in s.COMPARISONS else e
+
     body = map_nodes(map_nodes(f.body, s.Reduction, reduction), s.ForEach, loop)
     body = map_nodes(body, s.Assign, stored)
     body = map_nodes(body, s.Cond, tested)
+    body = map_nodes(body, s.BinOp, chosen)
     return dataclasses.replace(f, body=body)
 
 

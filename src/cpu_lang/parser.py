@@ -1003,6 +1003,18 @@ class _ToSyntax(Transformer[Token, s.Module]):
         """A built-in (hsum(v), max(a, b)) or a call to a function of the program."""
         name, *args = ch
         args = [a for a in args if a is not None]
+        if str(name) == "select" and len(args) == 3 and not isinstance(args[0], s.Closure):
+            test = args.pop(0)  # a comparison, or a bool: b != 0
+            if not isinstance(test, s.BinOp) or test.op not in s.COMPARISONS:
+                test = s.BinOp("!=", test, s.Imm(0))
+            return s.BinOp("select", test, s.BinOp("pick", *args))
+        if (c := next((a for a in args if isinstance(a, s.BinOp) and a.op in s.COMPARISONS), None)) is not None:
+            raise ParseError(
+                f"{name}(... {c} ...) : une comparaison en argument s'écrit dans select(c, x, y) seulement ; "
+                f"ailleurs, la ranger avant (var b: bool = {c})",
+                meta.line,
+                meta.column,
+            )
         if str(name) in BUILTINS:
             if len(args) != 1:
                 raise ParseError(f"'{name}' prend un argument", meta.line, meta.column)
