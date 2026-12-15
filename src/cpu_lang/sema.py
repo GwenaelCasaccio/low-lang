@@ -1274,6 +1274,38 @@ def _with_saved(body: list[IrNode], saved: list[str], registers: dict[str, str],
     return [*(save("push", r) for r in saved), *walk(body)]
 
 
+def _as_entry(body: list[IrNode], params: int, line: int) -> list[IrNode]:
+    """@entry: the kernel jumped here, rsp on argc (then argv[], 0, envp[]). argc, argv, envp
+    into the registers of the first parameters, then `push 0`: the stack of a call (rsp + 8
+    aligned on 16, a null return address where gdb's backtrace stops). Nothing to return to:
+    each ret becomes ud2, a trap."""
+    shim = [
+        IrInstr("mov", (RegOp("rdi"), MemOp("rsp", None, 1, 0, "qword")), line, "mov rdi, qword [rsp]",
+                origin="@entry : argc, au sommet de la pile que le noyau a préparée"),
+        IrInstr("lea", (RegOp("rsi"), MemOp("rsp", None, 1, 8)), line, "lea rsi, [rsp + 8]",
+                origin="@entry : argv, les adresses des arguments, juste au-dessus"),
+        IrInstr("lea", (RegOp("rdx"), MemOp("rsp", "rdi", 8, 16)), line, "lea rdx, [rsp + rdi*8 + 16]",
+                origin="@entry : envp, après argv et son 0 final"),
+    ][:params]  # fmt: skip
+    shim.append(
+        IrInstr("push", (ImmOp(0),), line, "push 0",
+                origin="@entry : une adresse de retour nulle, la pile d'un appel (gdb s'arrête là)")
+    )  # fmt: skip
+
+    def walk(nodes: list[IrNode]) -> list[IrNode]:
+        out: list[IrNode] = []
+        for n in nodes:
+            if isinstance(n, IrLoop):
+                n.body = walk(n.body)
+            elif isinstance(n, IrInstr) and n.mnemonic == "ret":
+                why = "fin de @entry : personne où revenir ; un appel système exit doit venir avant"
+                n = IrInstr("ud2", (), n.line, "ud2", origin=why)  # noqa: PLW2901
+            out.append(n)
+        return out
+
+    return [*shim, *walk(body)]
+
+
 def _with_stack_args(body: list[IrNode], alloc: exprs.Allocation, line: int) -> list[IrNode]:
     """Parameters passed on the stack that live in a register: loaded after the prologue."""
     loads: list[IrNode] = []
@@ -1743,6 +1775,8 @@ def _x86(module: s.Module, diags: list[Diagnostic], avx512: bool) -> tuple[Progr
             body = _with_saved(body, fn.alloc.saved, fn.alloc.registers, f.line)
         body = _with_stack_args(body, fn.alloc, f.line)
         body = _with_entry_moves(body, fn.alloc, fn, f.line, f.params)
+        if f.entry:
+            body = _as_entry(body, len(f.params), f.line)
         ir = IrFunction(f.name, body, f.line, dict(fn.names), params, dict(f.data), dict(f.contents), allocated)
         ir.loop_align = f.align_loops or 16  # codegen.LOOP_ALIGN_LOG2
         ir.same_as = f.same_as

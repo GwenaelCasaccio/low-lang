@@ -1818,6 +1818,23 @@ def _refs(node: object) -> list[s.Ref]:
     return []
 
 
+def _entry_shim(fn: _Fn, params: int) -> None:
+    """@entry: argc, argv, envp into x0-x2 from the stack the kernel prepared; x30 null, the
+    return address where a backtrace stops."""
+    fn.origin = "@entry : argc, au sommet de la pile que le noyau a préparée"
+    fn.emit("ldr", RegOp("x0"), MemOp("xsp", None))
+    if params >= 2:
+        fn.origin = "@entry : argv, les adresses des arguments, juste au-dessus"
+        fn.emit("add", RegOp("x1"), RegOp("xsp"), ImmOp(8))
+    if params >= 3:
+        fn.origin = "@entry : envp, après argv et son 0 final"
+        fn.emit("add", RegOp("x2"), RegOp("xsp"), ImmOp(16))
+        fn.emit("add", RegOp("x2"), RegOp("x2"), RegOp("x0"), ImmOp(3))
+        fn.out[-1] = dataclasses.replace(fn.out[-1], source="add x2, x2, x0, lsl #3")  # type: ignore[arg-type]
+    fn.origin = "@entry : pas d'appelant, une adresse de retour nulle (la pile s'arrête là pour gdb)"
+    fn.emit("mov", RegOp("x30"), RegOp("xzr"))
+
+
 def _calls_before_end(node: object) -> bool:
     """A call after which the function goes on: any but `return tail g(x)`."""
     if isinstance(node, s.Return) and isinstance(node.value, s.FnCall) and node.value.mode == "tail":
@@ -1985,6 +2002,9 @@ def lower(f: s.Function, signatures: dict[str, s.Function], globals_: dict[str, 
     body = fn.out
     # the prologue: the frame record (x29, x30), then the callee-saved registers it uses
     fn.line, fn.origin = f.line, ""
+    if f.entry:  # the kernel jumped here, sp on argc (then argv[], 0, envp[]): no caller, x30 null
+        _entry_shim(fn, len(f.params))
+        fn.origin = ""
     if frame <= 504:
         fn.emit("stp", RegOp("x29"), RegOp("x30"), MemOp("xsp", None, disp=-frame, size="!"))
     else:
@@ -2032,7 +2052,12 @@ def lower(f: s.Function, signatures: dict[str, s.Function], globals_: dict[str, 
     else:
         fn.emit("ldp", RegOp("x29"), RegOp("x30"), MemOp("xsp", None))
         fn.emit("add", RegOp("xsp"), RegOp("xsp"), ImmOp(frame))
-    fn.emit("ret")
+    if f.entry:
+        fn.origin = "fin de @entry : personne où revenir ; un appel système exit doit venir avant"
+        fn.emit("brk", ImmOp(1))
+        fn.origin = ""
+    else:
+        fn.emit("ret")
     for block in fn.cold_blocks:  # @cold: after the function's code, off the lines of the hot path
         fn.out += block
     epilogue = fn.out[fn.out.index(IrLabel(f".L{f.name}_ret")) + 1 : -1 - sum(len(b) for b in fn.cold_blocks)]

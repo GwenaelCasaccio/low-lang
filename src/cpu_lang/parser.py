@@ -66,6 +66,10 @@ class _InlineAttr:
     pass
 
 
+class _EntryAttr:
+    pass
+
+
 @dataclass(frozen=True)
 class _AlignAttr:
     align: int
@@ -198,6 +202,32 @@ def _fold(e: _ConstExpr, known: dict[str, int]) -> int | None:
     except comptime.ComptimeError:
         return None
     return out.value if isinstance(out, s.Imm) else None
+
+
+ENTRY_PARAMS = (("argc", "u64"), ("argv", "ptr<ptr<u8>>"), ("envp", "ptr<ptr<u8>>"))
+
+
+def _check_entry(name: str, params: list[s.Param], ret: object, body: tuple[s.Stmt, ...], line: int) -> None:
+    """@entry: what the kernel leaves on the stack (argc, then argv, then envp), nothing to return to."""
+    want = ENTRY_PARAMS[: len(params)]
+    if len(params) > len(ENTRY_PARAMS) or [p.kind for p in params] != [k for _, k in want] or ret is not None:
+        shown = ", ".join(f"{n}: {k}" for n, k in ENTRY_PARAMS)
+        raise ParseError(f"@entry fn {name} : ({shown}) ou leurs premiers, sans résultat : ce que le noyau "
+                         "laisse sur la pile", line, 1)  # fmt: skip
+    if (st := _first_return(body)) is not None:
+        raise ParseError(f"@entry fn {name} : return n'a nulle part où revenir ; termine par un appel "
+                         "système exit (syscall(60, code) sur x86-64, syscall(93, code) sur aarch64)",
+                         st.line, 1)  # fmt: skip
+
+
+def _first_return(node: object) -> s.Return | None:
+    if isinstance(node, s.Return):
+        return node
+    if isinstance(node, (tuple, list)):
+        return next((r for x in node if (r := _first_return(x)) is not None), None)
+    if dataclasses.is_dataclass(node) and not isinstance(node, type):
+        return next((r for f in dataclasses.fields(node) if (r := _first_return(getattr(node, f.name)))), None)
+    return None
 
 
 def _balanced(kind: str, meta: Meta) -> None:
@@ -384,10 +414,23 @@ class _ToSyntax(Transformer[Token, s.Module]):
         inline = False
         align_loops: int | None = None
         same_as: str | None = None
-        attrs = (_DataAttr, _OverflowAttr, _BoundsAttr, _HotAttr, _InlineAttr, _AlignAttr, _SameAttr, s.Expect)
+        entry = False
+        attrs = (
+            _DataAttr,
+            _OverflowAttr,
+            _BoundsAttr,
+            _HotAttr,
+            _InlineAttr,
+            _AlignAttr,
+            _SameAttr,
+            _EntryAttr,
+            s.Expect,
+        )
         while ch and isinstance(ch[0], attrs):  # either order
             if isinstance(ch[0], _InlineAttr):
                 inline = True
+            elif isinstance(ch[0], _EntryAttr):
+                entry = True
             elif isinstance(ch[0], _SameAttr):
                 if same_as is not None:
                     raise ParseError(f"@same_as({ch[0].name}) : une seule référence par fonction", meta.line, 1)
@@ -417,6 +460,8 @@ class _ToSyntax(Transformer[Token, s.Module]):
                                  "d'un return tail ; les autres se placent avant une boucle", e.line, 1)  # fmt: skip
         if gen is not None and ret is None:
             raise ParseError(f"gen fn {name} : écris le type de ce que rend yield, `-> u64`", meta.line, 1)
+        if entry:
+            _check_entry(str(name), [p for p in params if p is not None], ret, body, meta.line)
         values = tuple((k, v) for k, v in items if isinstance(v, int))
         contents = tuple((k, v) for k, v in items if isinstance(v, s.Distribution))
         return s.Function(
@@ -434,6 +479,7 @@ class _ToSyntax(Transformer[Token, s.Module]):
             align_loops=align_loops,
             same_as=same_as,
             generator=gen is not None,
+            entry=entry,
         )
 
     def variant_for(self, meta: Meta, ch: list[Token]) -> _VariantFor:
@@ -444,6 +490,9 @@ class _ToSyntax(Transformer[Token, s.Module]):
 
     def inline_attr(self, meta: Meta, ch: list[Token]) -> _InlineAttr:
         return _InlineAttr()
+
+    def entry_attr(self, meta: Meta, ch: list[Token]) -> _EntryAttr:
+        return _EntryAttr()
 
     def same_attr(self, meta: Meta, ch: list[Token]) -> _SameAttr:
         return _SameAttr(str(ch[0]))

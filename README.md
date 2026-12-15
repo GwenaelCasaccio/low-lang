@@ -3802,6 +3802,15 @@ un appel à du code que le compilateur ne voit pas reste lisible :
   noyau : une erreur est un négatif (`-9` : EBADF). Le simulateur ne voit pas le noyau : une
   boucle qui fait un appel système n'est pas simulée, et le rapport le dit. Une fonction du
   programme nommée `syscall` reste la sienne.
+- **`@entry`** (#272) : là où le noyau lance le programme, sans la libc. `@entry fn
+  _start(argc: u64, argv: ptr<ptr<u8>>) { var code: i32 = main(argc) ; syscall(60, code) }` :
+  le corps est du langage ordinaire. Le compilateur met devant quelques instructions fixes et
+  annoncées, qui lisent ce que le noyau a laissé sur la pile : `mov rdi, qword ptr [rsp]`
+  (argc), `lea rsi, [rsp + 8]` (argv), puis `push 0`, une adresse de retour nulle qui donne à
+  la pile la forme d'un appel (aarch64 : `ldr x0, [sp]`, `add x1, sp, #8`, `mov x30, xzr`).
+  Il n'y a personne où revenir : `return` est refusé, et la fin de la fonction est un piège
+  (`ud2`, `brk #1`) ; un appel système exit doit venir avant. Les paramètres sont `argc`,
+  `argv`, `envp`, ou leurs premiers.
 - **variadiques** (`printf(f: ptr<u8>, ...)`) : `al` = nombre de registres vectoriels passés
   (`mov eax, 1` / `xor eax, eax`), et un flottant y est un `f64` comme en C : passer un `f32`
   est une erreur qui demande `f64(x)`.
@@ -4194,6 +4203,7 @@ coût par élément, pour le P-core et pour l'E-core**, vérifiés par
 | `std.pool` | `Pool`, `pool_init`, `pool_alloc`, `pool_free`, `pool_live` : objets d'une taille, libérables un par un (liste libre) | réutiliser : 1 lecture + 1 écriture ; libérer : 4 instructions | idem |
 | `std.str` | `str_len`, `str_eq`, `str_hash` (FNV-1a), `str_find`, `str_parse_u64`, `str_copy`, `str_concat`, `str_from_u64`, `str_print` : des `slice<u8>` | `str_hash` 4 c/octet (dépendances) ; `str_find` 2 c, `str_eq` 2,5 c / 32 octets | 6 ; `str_find` 3, `str_eq` 3,5 / 32 |
 | `std.io` | `printf`, `puts`, `putchar`, `print_u64`, `print_i64`, `print_f32`, `print_f64` | libc | libc |
+| `std.sys` | `sys_read`, `sys_write`, `sys_openat`, `sys_close`, `sys_mmap`, `sys_mprotect`, `sys_munmap`, `sys_clock_gettime`, `sys_getpid`, `sys_exit_group` ; `AT_FDCWD`, `O_*`, `PROT_*`, `MAP_*`, `CLOCK_MONOTONIC` : le noyau Linux sans la libc (#272), une variante par cible pour les numéros | un appel système (le simulateur ne voit pas le noyau) | idem |
 
 - Le nombre d'accumulateurs de chaque réduction vient d'`explore` : 4 pour `sum_f32` (latence 2
   du `vaddps`, 2 ports), 6 pour `dot_f32` (latence 4 du FMA), 8 pour `max_f32`.
@@ -5236,6 +5246,7 @@ src/cpu_lang/
 - [x] Temporaires choisis selon la vivacité (registre d'une variable morte, paramètres sortis de leur registre ABI)
 - [x] Appels imbriqués et divisions entières dans les expressions (calculés d'abord, dans l'ordre)
 - [x] `syscall(n, ...)` : appel système Linux dans les registres du noyau, x86-64 et aarch64 (#272)
+- [x] `std.sys` (appels système par cible) et `@entry` (le point d'entrée sans libc) (#272)
 - [x] Indices calculés (`a[idx[i]]`, `d[v[0].len]`) et appels rangés dans un champ ou un élément :
   d'abord dans leur variable, montrée par l'assembleur
 - [x] `match` : table de sauts (relative, comme gcc) ou comparaisons ; saut indirect prédit (ITTAGE simplifié)
