@@ -1844,6 +1844,6 @@ def _x86(module: s.Module, diags: list[Diagnostic], avx512: bool) -> tuple[Progr
     for ir in lowered.values():
         diags.extend(calls.check_calls(ir, written))
     diags.sort(key=lambda d: d.line)
-    externs = [f.name for f in module.externs]
+    externs = [f.name for f in module.externs if not exprs.is_syscall(f)]  # syscall: an instruction
     globals_ = [*module.globals, *pool.values()]
     return Program([lowered[f.name] for f in module.functions], globals_, externs, X86_64.name), diags

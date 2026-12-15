@@ -51,6 +51,7 @@ uv run cpu-lang asm   examples/dot.cl          # assembleur x86-64 (syntaxe Inte
 uv run cpu-lang expand examples/expr.cl -f dot # le dépliage, couche par couche, jusqu'à l'assembleur
 uv run cpu-lang build examples/dot.cl -o dot.o # fichier objet (GNU as), à lier avec du C
 uv run cpu-lang build examples/hello.cl -o hello && ./hello  # avec un main : exécutable (cc, libc)
+uv run cpu-lang build examples/cat.cl -o cat && ./cat README.md  # aucun extern fn : sans libc, statique
 uv run cpu-lang layout examples/structs.cl     # disposition mémoire : structs, globales, piles
 uv run cpu-lang sim   examples/dot.cl          # simulation + vérification des @expect
 uv run cpu-lang sim   examples/dot.cl -t 3 -f dot_4acc   # timeline sur 3 itérations, une seule fonction
@@ -3781,9 +3782,22 @@ littéral flottant est un `f64`, comme en C.
 
 ### Programmes autonomes : `main`, la libc, gdb
 
-`examples/hello.cl`. `cpu-lang build` produit un exécutable si le programme a un `main`
-(lié par `cc`, donc avec la libc), sinon un fichier objet (`--obj` le force). Ce que coûte
-un appel à du code que le compilateur ne voit pas reste lisible :
+`examples/hello.cl`. `cpu-lang build` produit un exécutable si le programme a un `main`,
+sinon un fichier objet (`--obj` le force). La libc n'est liée que si le programme s'en sert :
+
+- **avec la libc** : le programme ou ses imports déclarent un `extern fn` (`puts`, `malloc`) ;
+  il est lié par `cc`, et `build` dit pour qui (`✔ hello (exécutable, avec la libc : puts,
+  printf)`).
+- **sans libc** (#272) : aucun `extern fn` ; il est lié seul (`-nostdlib -static`), un binaire
+  statique de quelques Kio. Le noyau le lance à son `@entry` ; s'il n'en écrit pas, `build`
+  en ajoute un, écrit en cpu-lang (`nolibc.py`), qui appelle `main()` ou `main(argc, argv)`
+  puis passe son résultat à exit_group (`✔ cat (exécutable, sans libc : _start ajouté, @entry
+  vers main)`). `examples/cat.cl` copie un fichier par `std.sys` (`sys_openat`, `sys_read`,
+  `sys_write`, un tampon de `sys_mmap`), sur x86-64 comme sur aarch64 (sous qemu, sans
+  sysroot). Les harnais de `cpu-lang test`, `bench` et `@same_as` restent en C, avec la libc,
+  jusqu'à #294.
+
+Ce que coûte un appel à du code que le compilateur ne voit pas reste lisible :
 
 - **`extern fn puts(s: ptr<u8>) -> i32`** : `call puts@PLT`, un saut indirect par la PLT vers
   la libc chargée au lancement. Son code est inconnu : tous les registres caller-saved sont
@@ -5247,6 +5261,7 @@ src/cpu_lang/
 - [x] Appels imbriqués et divisions entières dans les expressions (calculés d'abord, dans l'ordre)
 - [x] `syscall(n, ...)` : appel système Linux dans les registres du noyau, x86-64 et aarch64 (#272)
 - [x] `std.sys` (appels système par cible) et `@entry` (le point d'entrée sans libc) (#272)
+- [x] Liaison sans libc automatique quand aucun `extern fn` (`_start` ajouté en cpu-lang), `examples/cat.cl` (#272)
 - [x] Indices calculés (`a[idx[i]]`, `d[v[0].len]`) et appels rangés dans un champ ou un élément :
   d'abord dans leur variable, montrée par l'assembleur
 - [x] `match` : table de sauts (relative, comme gcc) ou comparaisons ; saut indirect prédit (ITTAGE simplifié)
