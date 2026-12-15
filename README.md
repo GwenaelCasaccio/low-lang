@@ -1925,7 +1925,10 @@ sum_to:
   appel est terminal n'a plus de cadre à aligner pour lui. Le simulateur suit le saut dans
   `g`, depuis une boucle qui appelle la fonction. Une fonction externe passe par son entrée
   de PLT (`jmp labs@PLT`). Une fonction sans résultat peut finir par `return tail g(x)`, si
-  `g` n'en a pas non plus.
+  `g` n'en a pas non plus. Une fonction qui rend une union (`Option<ptr<T>>`, un registre ;
+  `Result<u64, u8>`, deux) ou plusieurs valeurs saute aussi vers `g` qui rend la même chose :
+  ses résultats sont déjà là où vont les nôtres (`jmp _alloc_slow__Node`, le chemin lent de
+  `std.alloc`).
 - **Des arguments sur la pile** (au-delà du 6e entier sur x86-64) vont là où notre appelant a
   mis les nôtres : `g` les trouve à `[rsp + 8]`, `[rsp + 16]`... une fois notre épilogue
   passé, comme si notre appelant l'avait appelée. C'est une copie parallèle :
