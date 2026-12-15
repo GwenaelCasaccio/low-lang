@@ -161,3 +161,42 @@ def test_sizes_are_constants(expr: str, value: int) -> None:
 def test_size_of_an_unknown_type() -> None:
     _, diags = compile_source("fn f() -> u64 {\n    var x: u64 = size_of(Nope)\n    return x\n}\n")
     assert any("size_of(Nope) : un type" in d.message for d in diags)
+
+
+@pytest.mark.parametrize(
+    ("expr", "value"),
+    [
+        ("65536 / size_of(S)", 4096),
+        ("(size_of(S) + 7) * 2", 46),
+        ("1 << size_of(u8)", 2),
+        ("size_of(S) - 1", None),  # not folded: a subtraction could go below zero
+    ],
+)
+def test_a_constant_expression_with_size_of_is_folded(expr: str, value: int | None) -> None:
+    decls = "struct S {\n    a: u8\n    b: f64\n}\n"
+    program, diags = compile_source(f"{decls}fn f() -> u64 {{\n    var x: u64 = {expr}\n    return x\n}}\n")
+    assert not [d for d in diags if d.level is Level.ERROR], diags
+    f = program.function("f")
+    assert f is not None
+    ops = [i.mnemonic for i in f.code()[0] if i.mnemonic != "ret"]
+    if value is None:
+        assert len(ops) > 1, ops
+    else:
+        assert _value(expr, decls) == value and ops == ["mov"], ops
+
+
+def test_no_division_left_on_aarch64() -> None:
+    """Generic code divides by size_of(T): on aarch64 a udiv on M0, ~10 cycles, if not folded."""
+    from cpu_lang import parser, sema
+    from cpu_lang.target import TARGETS
+
+    src = (
+        "struct S {\n    a: u8\n    b: f64\n}\n\nfn fits(comptime T: type, n: u64) -> u64 {\n"
+        "    if (n > 65536 / size_of(T)) {\n        return 0\n    }\n    return 1\n}\n\n"
+        "fn f(n: u64) -> u64 {\n    return fits(S, n)\n}\n"
+    )
+    program, diags = sema.analyze(parser.parse(src), target=TARGETS["aarch64"])
+    assert not [d for d in diags if d.level is Level.ERROR], diags
+    fn = program.function("fits__S")
+    assert fn is not None
+    assert not [i for i in fn.code()[0] if i.mnemonic.endswith("div")]
