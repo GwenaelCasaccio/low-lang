@@ -104,18 +104,6 @@ def _looped(f: s.Function) -> s.Function:
         raise TailError(
             f"return tail {f.name} : paramètre en registre ({pinned[0]}), écris la boucle à la main", f.line, f.source
         )
-    arrays = {n.name for n in _nodes(f.body) if isinstance(n, s.VarDecl) and n.kind.startswith("[")}
-    for r in _tails(f.body, f.name):
-        assert isinstance(r.value, s.FnCall)
-        local = next((n for n in _nodes(r.value.args) if isinstance(n, s.Ref)
-                      or (isinstance(n, s.Name) and n.ident in arrays)), None)  # fmt: skip
-        if local is not None:
-            raise TailError(
-                f"return tail {f.name} : une adresse locale en argument ({local}) ; dans la boucle, l'itération "
-                "suivante réutiliserait la même mémoire, la récursion en aurait eu une neuve",
-                r.line,
-                f.source,
-            )
     counter = [0]
     body = _block(f, f.body, counter)
     if body and isinstance(body[-1], s.Continue):

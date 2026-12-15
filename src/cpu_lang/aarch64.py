@@ -25,7 +25,6 @@ from __future__ import annotations
 import dataclasses
 import os
 import struct
-from collections.abc import Iterator
 from dataclasses import dataclass, field
 
 from cpu_lang import codegen, exprs, isa, views
@@ -1298,14 +1297,11 @@ class _Fn:
         """return tail g(x): the arguments, then b g; the epilogue goes before it (_tail_epilogues),
         g's ret returns to our caller."""
         sig = self.signature(c)
-        arrays = set(self.arrays)
         why = None
         if c.via is not None:
             why = "appel indirect, pas encore"
         elif sig is None:
             why = "fonction inconnue"
-        elif any(isinstance(n, s.Ref) or (isinstance(n, s.Name) and n.ident in arrays) for n in _all(c.args)):
-            why = "une adresse locale en argument : notre cadre disparaît avant le saut"
         if why is not None:
             raise UnsupportedError(self.line, f"return tail {c.fn}(...) : {why}")
         self.call(c, tail=True)
@@ -1852,16 +1848,6 @@ def _direct_returns(nodes: list[IrNode], label: str) -> None:
             _direct_returns(n.body, label)
         elif isinstance(n, IrInstr) and n.mnemonic == "b" and n.operands == (LabelOp(label),):
             nodes[k] = dataclasses.replace(n, mnemonic="ret", operands=(), source="ret")
-
-
-def _all(node: object) -> Iterator[object]:
-    yield node
-    if isinstance(node, (tuple, list)):
-        for x in node:
-            yield from _all(x)
-    elif dataclasses.is_dataclass(node) and not isinstance(node, type):
-        for f in dataclasses.fields(node):
-            yield from _all(getattr(node, f.name))
 
 
 def _text(nodes: list[IrNode], number: int | None) -> list[str]:
