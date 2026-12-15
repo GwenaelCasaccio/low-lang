@@ -2115,7 +2115,7 @@ def analyze(module: s.Module) -> tuple[Program, list[Diagnostic]]:
             functions.append(lower(f, signatures, globals_))
         except UnsupportedError as e:
             diags.append(Diagnostic(Level.ERROR, e.line, str(e), file=f.source))
-    externs = [f.name for f in module.externs]
+    externs = [f.name for f in module.externs if not exprs.is_syscall(f)]  # syscall: an instruction
     return Program(functions, list(module.globals), externs, AARCH64.name), diags
 
 

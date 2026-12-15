@@ -129,3 +129,105 @@ def test_a_program_without_the_libc_runs(tmp_path: Path, target: str, exit_nr: i
     runner = AARCH64.emulator if target == "aarch64" else ()
     done = subprocess.run([*runner, str(exe), "a", "b"], check=False)
     assert done.returncode == 44
+
+
+EXAMPLES = Path(__file__).parent.parent / "examples"
+
+
+def _main(source: str) -> object:
+    from cpu_lang import parser
+
+    return next(f for f in parser.parse(source).functions if f.name == "main")
+
+
+@pytest.mark.parametrize(
+    ("main", "call"),
+    [
+        ("fn main() -> i32 {\n    return 0\n}\n", "    var code: i32 = main()\n    syscall(231, code)\n"),
+        ("fn main(argc: i32, argv: ptr<ptr<u8>>) -> i32 {\n    return 0\n}\n",
+         "    var code: i32 = main(i32(argc), argv)\n    syscall(231, code)\n"),
+        ("fn main(argc: u64, argv: ptr<ptr<u8>>, envp: ptr<ptr<u8>>) -> u64 {\n    return 0\n}\n",
+         "    var code: u64 = main(argc, argv, envp)\n    syscall(231, code)\n"),
+        ("fn main() {\n}\n", "    main()\n    syscall(231, 0)\n"),
+    ],
+)  # fmt: skip
+def test_the_entry_added_calls_main_as_written(main: str, call: str) -> None:
+    from cpu_lang import nolibc
+
+    source = nolibc.entry_source(_main(main), "x86_64")  # type: ignore[arg-type]
+    assert "@entry\nfn _start(argc: u64, argv: ptr<ptr<u8>>, envp: ptr<ptr<u8>>) {\n" + call + "}\n" in source
+    assert "syscall(94, " in nolibc.entry_source(_main(main), "aarch64")  # type: ignore[arg-type]
+
+
+def test_a_main_the_entry_cannot_call_is_refused() -> None:
+    from cpu_lang import nolibc
+
+    with pytest.raises(nolibc.EntryError, match="sinon écris ton propre @entry fn _start"):
+        nolibc.entry_source(_main("fn main(x: f64) -> i32 {\n    return 0\n}\n"), "x86_64")  # type: ignore[arg-type]
+
+
+def test_what_decides_the_link() -> None:
+    from cpu_lang import nolibc, parser
+
+    def module(source: str) -> object:
+        return parser.parse(source)
+
+    assert nolibc.needs_entry(module("fn main() -> i32 {\n    return 0\n}\n"))  # type: ignore[arg-type]
+    with_libc = "extern fn puts(s: ptr<u8>) -> i32\n\nfn main() -> i32 {\n    return 0\n}\n"
+    assert nolibc.libc_users(module(with_libc)) == ["puts"]  # type: ignore[arg-type]
+    assert not nolibc.needs_entry(module(with_libc))  # type: ignore[arg-type]
+    own = ENTRY.replace("EXIT", "60")
+    assert not nolibc.needs_entry(module(own))  # type: ignore[arg-type]  # its own @entry
+
+
+@pytest.mark.parametrize("target", ["x86_64", pytest.param("aarch64", marks=needs_qemu)])
+def test_build_links_cat_without_the_libc(tmp_path: Path, target: str) -> None:
+    """examples/cat.cl: no extern fn, linked alone, copies a file exactly."""
+    import subprocess
+
+    from cpu_lang import cli
+
+    if shutil.which("cc") is None:
+        pytest.skip("cc absent")
+    exe = tmp_path / "cat"
+    cli.build(EXAMPLES / "cat.cl", exe, obj=False, debug=False, uarch=None, target=target, overflow_check=False)
+    assert cli._LIBC[EXAMPLES / "cat.cl"] == ([], True)
+    data = bytes(range(256)) * 600  # 150 Kio: more than one read of 64 Kio
+    (tmp_path / "in").write_bytes(data)
+    runner = AARCH64.emulator if target == "aarch64" else ()
+    done = subprocess.run([*runner, str(exe), str(tmp_path / "in")], capture_output=True, check=False)
+    assert done.returncode == 0 and done.stdout == data
+    missing = subprocess.run([*runner, str(exe), str(tmp_path / "absent")], capture_output=True, check=False)
+    assert missing.returncode == 1 and missing.stderr == b"cat : ouverture impossible\n"
+    assert b"libc.so" not in exe.read_bytes()
+
+
+@needs_cc
+def test_a_program_calling_the_libc_keeps_it(tmp_path: Path) -> None:
+    from cpu_lang import cli
+
+    cli.build(EXAMPLES / "hello.cl", tmp_path / "hello", obj=False, debug=False, uarch=None, target=None,
+              overflow_check=False)  # fmt: skip
+    users, added = cli._LIBC[EXAMPLES / "hello.cl"]
+    assert users and not added
+
+
+@pytest.mark.parametrize("target", ["x86_64", "aarch64"])
+def test_cat_s_loops_are_reported_not_crashed(target: str) -> None:
+    """System calls before a loop: their results are not known, the simulator says so."""
+    from cpu_lang import parser, sema, variants
+    from cpu_lang.ir import Level
+    from cpu_lang.sim.analysis import analyze_loop
+    from cpu_lang.target import TARGETS
+    from cpu_lang.uarch import UARCHS
+
+    path = EXAMPLES / "cat.cl"
+    ua = UARCHS["neoverse_n2" if target == "aarch64" else "golden_cove"]
+    module = parser.parse(path.read_text(), expand=False, base=path.parent)
+    module, _ = parser.select_variants(module, variants.Machine(target, ua.key))
+    program, diags = sema.analyze(parser.expand_module(module), target=TARGETS[target])
+    assert not [d for d in diags if d.level is Level.ERROR], diags
+    loops = [(fn, loop) for fn in program.functions for loop in fn.loops()]
+    assert loops
+    for fn, loop in loops:
+        analyze_loop(fn, loop, ua, program=program)

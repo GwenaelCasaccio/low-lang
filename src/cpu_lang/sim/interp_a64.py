@@ -169,6 +169,9 @@ class A64Machine(_Machine):
         m, ops = instr.mnemonic, instr.operands
         if m in {"b", "bl", "blr", "br", "ret", "cbz", "cbnz", "dmb", "yield"} or m.startswith("b."):
             return
+        if m == "svc":  # a system call (before the loop): the kernel's result in x0, not known here
+            self.write(RegOp("x0"), None)
+            return
         if m in ATOMICS:
             self._atomic(instr)
             return

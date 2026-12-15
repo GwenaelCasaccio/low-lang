@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import shutil
 import subprocess
 import tempfile
@@ -15,7 +16,7 @@ from rich.text import Text
 from cpu_lang import advise as advise_mod
 from cpu_lang import bench as bench_mod
 from cpu_lang import calibrate as calibrate_mod
-from cpu_lang import codegen, equivalence, expand, mca, parser, report, sema, variants
+from cpu_lang import codegen, equivalence, expand, mca, nolibc, parser, report, sema, variants
 from cpu_lang import profile as profile_mod
 from cpu_lang.ir import IrFunction, IrLoop, Level, Program
 from cpu_lang.report import print_bench, print_diagnostics, print_loop, print_same_as, print_whole
@@ -62,9 +63,13 @@ OverflowOpt = Annotated[
 _WITH_VARIANTS: set[Path] = set()  # files loaded by _load that have variants (`fn f() for x86_64`)
 
 
+_LIBC: dict[Path, tuple[list[str], bool]] = {}  # file -> (its extern fn, a _start added): build's link
+
+
 def _load(
-    path: Path, uarch_key: str | None, target: str | None = None, overflow_check: bool = False
+    path: Path, uarch_key: str | None, target: str | None = None, overflow_check: bool = False, *, entry: bool = False
 ) -> tuple[Program, Uarch]:
+    """`entry` (build): a program that calls no libc gets an @entry _start if it has none (nolibc.py)."""
     try:
         module = parser.parse(path.read_text(), expand=False, base=path.parent, overflow_check=overflow_check)
     except parser.ParseError as e:
@@ -90,6 +95,15 @@ def _load(
     try:  # the variants of this target and core (`fn f() for x86_64`), then comptime and schedules
         module, chosen = parser.select_variants(module, variants.Machine(machine.name, ua.key))
         module = parser.expand_module(module)
+        added = entry and nolibc.needs_entry(module)
+        if added:
+            main = next(f for f in module.functions if f.name == "main")
+            start = parser.parse(nolibc.entry_source(main, machine.name)).functions
+            module = dataclasses.replace(module, functions=[*module.functions, *start])
+        _LIBC[path] = (nolibc.libc_users(module), added)
+    except nolibc.EntryError as e:
+        err.print(f"[bold]{path}:[/] [bold red]erreur:[/] {e}")
+        raise typer.Exit(2) from e
     except parser.ParseError as e:
         err.print(f"[bold]{path}:{e.line}:{e.column}:[/] [bold red]erreur:[/] {e.args[0].split(': ', 1)[-1]}")
         raise typer.Exit(2) from e
@@ -202,11 +216,14 @@ def build(  # noqa: PLR0917 - typer maps parameters to CLI options
     target: TargetOpt = None,
     overflow_check: OverflowOpt = False,
 ) -> None:
-    """Assemble le programme : un exécutable s'il a un `main` (lié par cc, avec la libc),
-    sinon un fichier objet (.o) à lier avec du C."""
-    program, _ = _load(file, uarch, target, overflow_check)
+    """Assemble le programme : un exécutable s'il a un `main`, sinon un fichier objet (.o) à
+    lier avec du C. Avec un `extern fn`, l'exécutable est lié par cc, avec la libc ; sans,
+    il est lié seul (-nostdlib -static) et démarre à son @entry (ajouté s'il n'y en a pas)."""
+    program, _ = _load(file, uarch, target, overflow_check, entry=not obj)
     machine = TARGETS[program.target]
     executable = not obj and program.function("main") is not None
+    users, added = _LIBC.get(file, ([], False))
+    alone = executable and not users  # no extern fn: linked without the libc, started at its @entry
     name = machine.compiler if executable else machine.assemble[0]
     tool = shutil.which(name)
     if tool is None:
@@ -217,12 +234,20 @@ def build(  # noqa: PLR0917 - typer maps parameters to CLI options
     with tempfile.NamedTemporaryFile("w", suffix=".s") as tmp:
         tmp.write(text)
         tmp.flush()
-        cmd = [tool, *(() if executable else machine.assemble[1:]), "-o", str(out), tmp.name]
+        flags = ("-nostdlib", "-static") if alone else ()
+        cmd = [tool, *(flags if executable else machine.assemble[1:]), "-o", str(out), tmp.name]
         res = subprocess.run(cmd, capture_output=True, text=True, check=False)
     if res.returncode != 0:
         err.print(res.stderr.replace(tmp.name, file.with_suffix(".s").name))
         raise typer.Exit(1)
-    console.print(f"[green]✔[/] {out}" + (" (exécutable)" if executable else ""))
+    if not executable:
+        how = ""
+    elif alone:
+        how = " (exécutable, sans libc" + (" : _start ajouté, @entry vers main)" if added else ")")
+    else:
+        shown = ", ".join(users[:4]) + (", ..." if len(users) > 4 else "")
+        how = f" (exécutable, avec la libc : {shown})"
+    console.print(f"[green]✔[/] {out}{how}")
 
 
 @app.command("test")
