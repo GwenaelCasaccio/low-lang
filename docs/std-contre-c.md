@@ -401,3 +401,45 @@ cc (Ubuntu 15.2.0-16ubuntu1) 15.2.0 ; tailles : les @data du source.
 | `str_hit` | 902 242 | 1 248 010 | 1 253 400 | 0.72 | <= 0.9 ✔ |
 | `str_miss` | 452 930 | 1 084 763 | 1 080 677 | 0.42 | <= 0.6 ✔ |
 <!-- fin hash · Gracemont -->
+
+<!-- string · Golden Cove -->
+### string · Golden Cove
+
+cc (Ubuntu 15.2.0-16ubuntu1) 15.2.0 ; tailles : les @data du source.
+
+| fonction | cpu-lang (cycles / appel) | C, gcc -O2 | C, gcc -O3 -ffast-math | rapport | contrat |
+|---|---:|---:|---:|---:|---|
+| `string_words` | 141 805 | 52 944 | 53 113 | 2.68 | <= 3.2 ✔ |
+| `string_names` | 142 119 | 210 740 | 210 780 | 0.67 | <= 0.75 ✔ |
+| `string_lines` | 145 353 | 241 201 | 236 645 | 0.61 | <= 0.85 ✔ |
+| `string_pushes` | 54 857 | 50 578 | 50 211 | 1.09 | <= 1.3 ✔ |
+| `string_concat` | 115 618 | 87 880 | 73 649 | 1.57 | <= 2 ✔ |
+| `string_read` | 11 952 | 8 647 | 8 688 | 1.38 | <= 1.7 ✔ |
+| `small_words` | 45 385 | 54 640 | 53 778 | 0.84 | <= 1.1 ✔ |
+| `small_names` | 38 962 | 212 778 | 210 981 | 0.18 | <= 0.25 ✔ |
+| `small_lines` | 163 836 | 239 309 | 246 213 | 0.68 | <= 0.95 ✔ |
+| `small_pushes` | 91 066 | 51 918 | 51 341 | 1.77 | <= 2.2 ✔ |
+| `small_concat` | 115 368 | 76 188 | 78 677 | 1.51 | <= 2 ✔ |
+| `small_read` | 9 592 | 8 663 | 7 598 | 1.26 | <= 1.6 ✔ |
+<!-- fin string · Golden Cove -->
+
+<!-- string · Gracemont -->
+### string · Gracemont
+
+cc (Ubuntu 15.2.0-16ubuntu1) 15.2.0 ; tailles : les @data du source.
+
+| fonction | cpu-lang (cycles / appel) | C, gcc -O2 | C, gcc -O3 -ffast-math | rapport | contrat |
+|---|---:|---:|---:|---:|---|
+| `string_words` | 141 299 | 55 174 | 55 291 | 2.56 | <= 3 ✔ |
+| `string_names` | 131 766 | 266 329 | 266 324 | 0.49 | <= 0.65 ✔ |
+| `string_lines` | 146 114 | 319 305 | 313 272 | 0.47 | <= 0.65 ✔ |
+| `string_pushes` | 60 500 | 57 302 | 57 297 | 1.06 | <= 1.3 ✔ |
+| `string_concat` | 129 273 | 97 430 | 95 697 | 1.35 | <= 1.8 ✔ |
+| `string_read` | 14 140 | 10 805 | 10 784 | 1.31 | <= 1.6 ✔ |
+| `small_words` | 70 250 | 55 187 | 55 280 | 1.27 | <= 1.6 ✔ |
+| `small_names` | 71 830 | 266 353 | 266 400 | 0.27 | <= 0.4 ✔ |
+| `small_lines` | 166 466 | 321 812 | 318 890 | 0.52 | <= 0.75 ✔ |
+| `small_pushes` | 132 442 | 57 321 | 57 308 | 2.31 | <= 2.8 ✔ |
+| `small_concat` | 129 800 | 94 940 | 95 230 | 1.37 | <= 1.8 ✔ |
+| `small_read` | 13 619 | 10 795 | 10 807 | 1.26 | <= 1.6 ✔ |
+<!-- fin string · Gracemont -->
