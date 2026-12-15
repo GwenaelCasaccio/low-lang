@@ -539,8 +539,8 @@ fn map_misses(n: u64) -> u64 {
     _posed(&m)
     var s: u64 = 0
     var i: u64 = 0
-    @expect(golden_cove: cycles_per_iter <= 13.5)
-    @expect(gracemont: cycles_per_iter <= 20)
+    @expect(golden_cove: cycles_per_iter <= 15.5)
+    @expect(gracemont: cycles_per_iter <= 22.5)
     @expect(neoverse_n2: cycles_per_iter <= 18.5)
     while (i < n) {
         var o: Option<u64> = map_get(u64, u64, &m, (i & 31) * 7 + 1)

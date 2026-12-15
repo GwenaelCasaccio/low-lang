@@ -325,14 +325,14 @@ cc (Ubuntu 15.2.0-16ubuntu1) 15.2.0 ; tailles : les @data du source.
 
 | fonction | cpu-lang (cycles / appel) | C, gcc -O2 | C, gcc -O3 -ffast-math | rapport | contrat |
 |---|---:|---:|---:|---:|---|
-| `hit_small` | 152 978 | 194 949 | 189 844 | 0.81 | <= 1.1 ✔ |
-| `miss_small` | 160 337 | 199 302 | 201 441 | 0.80 | <= 1.1 ✔ |
-| `miss_fresh` | 2 048 362 | 4 386 276 | 4 375 114 | 0.47 | <= 0.8 ✔ |
-| `miss_half` | 147 674 | 152 411 | 153 652 | 0.97 | <= 1.3 ✔ |
-| `hit_large` | 207 032 | 444 448 | 470 926 | 0.47 | <= 0.8 ✔ |
-| `miss_large` | 203 174 | 691 062 | 703 835 | 0.29 | <= 0.8 ✔ |
-| `fill_u64` | 90 959 | 294 925 | 282 719 | 0.32 | <= 0.6 ✔ |
-| `churn_u64` | 254 484 | 689 744 | 677 706 | 0.38 | <= 0.6 ✔ |
+| `hit_small` | 162 494 | 187 204 | 186 218 | 0.87 | <= 1.1 ✔ |
+| `miss_small` | 155 064 | 207 385 | 205 935 | 0.75 | <= 1.1 ✔ |
+| `miss_fresh` | 1 849 182 | 4 389 516 | 4 373 306 | 0.42 | <= 0.8 ✔ |
+| `miss_half` | 153 214 | 150 788 | 150 913 | 1.02 | <= 1.15 ✔ |
+| `hit_large` | 248 828 | 479 294 | 470 526 | 0.53 | <= 0.8 ✔ |
+| `miss_large` | 207 334 | 703 798 | 702 492 | 0.30 | <= 0.8 ✔ |
+| `fill_u64` | 89 777 | 289 463 | 271 112 | 0.33 | <= 0.6 ✔ |
+| `churn_u64` | 251 153 | 698 591 | 680 020 | 0.37 | <= 0.6 ✔ |
 <!-- fin map · Golden Cove -->
 
 <!-- map · Gracemont -->
@@ -342,12 +342,62 @@ cc (Ubuntu 15.2.0-16ubuntu1) 15.2.0 ; tailles : les @data du source.
 
 | fonction | cpu-lang (cycles / appel) | C, gcc -O2 | C, gcc -O3 -ffast-math | rapport | contrat |
 |---|---:|---:|---:|---:|---|
-| `hit_small` | 201 553 | 329 977 | 333 035 | 0.61 | <= 0.9 ✔ |
-| `miss_small` | 240 884 | 346 649 | 345 478 | 0.70 | <= 0.95 ✔ |
-| `miss_fresh` | 2 593 012 | 6 679 069 | 6 736 669 | 0.39 | <= 0.8 ✔ |
-| `miss_half` | 191 066 | 258 272 | 258 938 | 0.74 | <= 1 ✔ |
-| `hit_large` | 339 853 | 929 044 | 940 138 | 0.37 | <= 0.8 ✔ |
-| `miss_large` | 269 669 | 996 165 | 1 020 018 | 0.27 | <= 0.8 ✔ |
-| `fill_u64` | 121 753 | 435 670 | 443 794 | 0.28 | <= 0.6 ✔ |
-| `churn_u64` | 353 304 | 1 138 939 | 1 124 154 | 0.31 | <= 0.6 ✔ |
+| `hit_small` | 226 622 | 328 937 | 331 490 | 0.69 | <= 0.9 ✔ |
+| `miss_small` | 258 618 | 348 911 | 346 656 | 0.75 | <= 0.95 ✔ |
+| `miss_fresh` | 2 482 504 | 6 666 940 | 6 736 466 | 0.37 | <= 0.8 ✔ |
+| `miss_half` | 205 361 | 257 370 | 261 275 | 0.80 | <= 1 ✔ |
+| `hit_large` | 362 284 | 933 689 | 926 437 | 0.39 | <= 0.8 ✔ |
+| `miss_large` | 287 659 | 1 003 684 | 1 010 612 | 0.29 | <= 0.8 ✔ |
+| `fill_u64` | 124 673 | 438 982 | 443 025 | 0.28 | <= 0.6 ✔ |
+| `churn_u64` | 349 185 | 1 141 858 | 1 127 867 | 0.31 | <= 0.6 ✔ |
 <!-- fin map · Gracemont -->
+
+<!-- std.hash · Golden Cove -->
+### std.hash · Golden Cove
+
+cc (Ubuntu 15.2.0-16ubuntu1) 15.2.0 ; tailles : les @data du source.
+
+| fonction | cpu-lang (cycles / appel) | C, gcc -O2 | C, gcc -O3 -ffast-math | rapport | contrat |
+|---|---:|---:|---:|---:|---|
+| `hash_bytes` | 9 408 | 9 128 | 9 369 | 1.03 | <= 1.2 ✔ |
+<!-- fin std.hash · Golden Cove -->
+
+<!-- std.hash · Gracemont -->
+### std.hash · Gracemont
+
+cc (Ubuntu 15.2.0-16ubuntu1) 15.2.0 ; tailles : les @data du source.
+
+| fonction | cpu-lang (cycles / appel) | C, gcc -O2 | C, gcc -O3 -ffast-math | rapport | contrat |
+|---|---:|---:|---:|---:|---|
+| `hash_bytes` | 12 955 | 13 441 | 11 935 | 1.09 | <= 1.2 ✔ |
+<!-- fin std.hash · Gracemont -->
+
+<!-- hash · Golden Cove -->
+### hash · Golden Cove
+
+cc (Ubuntu 15.2.0-16ubuntu1) 15.2.0 ; tailles : les @data du source.
+
+| fonction | cpu-lang (cycles / appel) | C, gcc -O2 | C, gcc -O3 -ffast-math | rapport | contrat |
+|---|---:|---:|---:|---:|---|
+| `hash_8` | 44 111 | 33 411 | 33 505 | 1.32 | <= 1.6 ✔ |
+| `hash_16` | 44 129 | 33 438 | 33 384 | 1.32 | <= 1.6 ✔ |
+| `hash_32` | 49 083 | 29 184 | 29 148 | 1.68 | <= 2 ✔ |
+| `hash_mixed` | 67 670 | 46 671 | 45 031 | 1.50 | <= 1.9 ✔ |
+| `str_hit` | 518 678 | 562 777 | 486 601 | 1.07 | <= 1.3 ✔ |
+| `str_miss` | 270 781 | 355 777 | 532 390 | 0.76 | <= 1 ✔ |
+<!-- fin hash · Golden Cove -->
+
+<!-- hash · Gracemont -->
+### hash · Gracemont
+
+cc (Ubuntu 15.2.0-16ubuntu1) 15.2.0 ; tailles : les @data du source.
+
+| fonction | cpu-lang (cycles / appel) | C, gcc -O2 | C, gcc -O3 -ffast-math | rapport | contrat |
+|---|---:|---:|---:|---:|---|
+| `hash_8` | 50 404 | 39 141 | 39 166 | 1.29 | <= 1.5 ✔ |
+| `hash_16` | 50 506 | 39 239 | 39 241 | 1.29 | <= 1.5 ✔ |
+| `hash_32` | 57 483 | 41 307 | 41 334 | 1.39 | <= 1.6 ✔ |
+| `hash_mixed` | 136 066 | 72 388 | 73 924 | 1.88 | <= 2.1 ✔ |
+| `str_hit` | 902 242 | 1 248 010 | 1 253 400 | 0.72 | <= 0.9 ✔ |
+| `str_miss` | 452 930 | 1 084 763 | 1 080 677 | 0.42 | <= 0.6 ✔ |
+<!-- fin hash · Gracemont -->
