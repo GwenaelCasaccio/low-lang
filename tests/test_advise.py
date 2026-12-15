@@ -130,13 +130,14 @@ def test_the_example_four_rewrites_checked() -> None:
     # first_over: a search, @vectorize while, 1.50 -> 0.19 per element; axpy: 1.01 -> 0.13 per element
     assert found[5].rewrite.kind == found[6].rewrite.kind == "vectorisation" and found[6].gain > 0.8
     assert found[7].rewrite.kind == "constante" and found[7].gain > 0.8  # tens: div -> mul, 10 -> 1.67
-    # checked_total: a sum of u64 in i64x4 lanes (#168), 1.0 -> 0.17 per element
-    assert found[8].rewrite.function == "checked_total" and found[8].rewrite.kind == "idiome"
-    assert found[9].rewrite.kind == "spécialisation" and found[9].gain > 0.7  # histo: bucket_10, 20 -> 3.75
-    assert found[10].rewrite.kind == "échange" and found[10].gain > 0.6  # col_sum: a column, 3.37 -> 1.00
+    assert found[8].rewrite.kind == "spécialisation" and found[8].gain > 0.7  # histo: bucket_10, 20 -> 3.75
+    assert found[9].rewrite.kind == "échange" and found[9].gain > 0.6  # col_sum: a column, 3.37 -> 1.00
     # doubled: h -> twice, 3.0 -> 1.5; scaled_sum: the invariant, 2.0 -> 1.0 (the same gain)
-    assert {found[11].rewrite.kind, found[12].rewrite.kind} == {"dévirtualisation", "invariant"}
-    assert found[11].gain > 0.4 and found[12].gain > 0.4
+    assert {found[10].rewrite.kind, found[11].rewrite.kind} == {"dévirtualisation", "invariant"}
+    assert found[10].gain > 0.4 and found[11].gain > 0.4
+    # checked_total: a sum under @overflow(check) stays checked (#338), 1.5 -> 1.0: no lanes for u64
+    (total,) = [a for a in found if a.rewrite.function == "checked_total" and a.rewrite.kind == "idiome"]
+    assert total.ok and "chaque addition vérifiée" in total.rewrite.title and 0.2 < total.gain < 0.5
     applied = [a for a in found if a.rewrite.diagnostic is None]
     assert all(a.ok for a in applied), [(a.rewrite.title, a.checked) for a in applied]
     (arrays,) = [a for a in found if a.rewrite.kind == "tableaux"]
