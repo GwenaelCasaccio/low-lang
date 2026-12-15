@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import re
 import shutil
 from pathlib import Path
 
 import pytest
 
-from cpu_lang import testing
+from cpu_lang import codegen, testing
+
+from .conftest import compile_ok
 
 needs_cc = pytest.mark.skipif(shutil.which("cc") is None, reason="cc absent")
 
@@ -71,3 +74,33 @@ def test_a_bool_holds_a_comparison(source: str, tmp_path: Path) -> None:
     results = testing.run(path)[0]
     assert results
     assert all(r.ok for r in results), results
+
+
+@needs_cc
+def test_two_spilled_variables_compare(tmp_path: Path) -> None:
+    """More live variables than registers: cmp takes one memory operand, the other is loaded
+    into the register of the result."""
+    n = 18
+    lines = [f"    var v{k}: u64 = a[{k}]" for k in range(n)]
+    lines += ["    var r: u64 = 0", "    var b: bool"]
+    for k in range(n - 1):
+        lines += [f"    b = v{k} < v{k + 1}", "    r = r * 2 + u64(b)"]
+    lines += [f"    r += v{k}" for k in range(n)]
+    values = [(k * 7) % 11 for k in range(n)]
+    want = 0
+    for k in range(n - 1):
+        want = want * 2 + (values[k] < values[k + 1])
+    want += sum(values)
+    source = (
+        f"global A: [u64; {n}] = [{', '.join(map(str, values))}]\n"
+        "fn f(a: ptr<u64>) -> u64 {\n" + "\n".join(lines) + "\n    return r\n}\n"
+        f'test "deux valeurs en pile" {{\n    var r: u64 = f(A)\n    assert(r == {want})\n}}\n'
+    )
+    asm = codegen.generate(compile_ok(source))
+    assert re.search(r"mov (\w+), (?:qword ptr )?\[rsp[^\n]*\n(?:\s*#[^\n]*\n)*\s*cmp \1, (?:qword ptr )?\[rsp", asm), (
+        asm
+    )
+    path = tmp_path / "s.cl"
+    path.write_text(source)
+    results = testing.run(path)[0]
+    assert results and all(r.ok for r in results), results
