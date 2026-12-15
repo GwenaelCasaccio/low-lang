@@ -632,7 +632,7 @@ def bench(  # noqa: PLR0917 - typer maps parameters to CLI options
         chosen = [fn for fn in chosen if fn.name in defined or fn.vs_c]
     results: list[bench_mod.BenchResult] = []
     wholes: list[bench_mod.WholeResult] = []
-    for core in cores:
+    for core in cores if not against else []:  # --against: two real runs compared, nothing simulated
         own = programs[core.key]  # its own variants
         for fn in (g for f in chosen if (g := own.function(f.name)) is not None):
             try:
@@ -660,7 +660,10 @@ def bench(  # noqa: PLR0917 - typer maps parameters to CLI options
                     raise typer.Exit(1) from e
                 err.print(f"[dim]{fn.name} : non mesurée ({e})[/]")
     same = _measured_same_as(programs, cores, wholes, reps=reps or 20, trials=trials or 10)
-    versus = _measured_against(file, programs, wholes, reps=reps or 20, trials=trials or 10) if against else []
+    versus: list[against_mod.Against] = []
+    if against:
+        names = [f.name for f in chosen]
+        versus = _measured_against(file, programs, cores, names, reps=reps or 20, trials=trials or 10, cpu=cpu)
     compared = {(r.function, r.key) for r in versus}
     missing = [  # a contract nobody measured is not a contract that holds
         f"{f.name} ({core.name})"
@@ -716,44 +719,37 @@ def _with_values(program: Program, values: dict[str, int]) -> Program:
 
 
 def _measured_against(
-    file: Path, programs: dict[str, Program], wholes: list[bench_mod.WholeResult], *, reps: int, trials: int
+    file: Path,
+    programs: dict[str, Program],
+    cores: list[Uarch],
+    names: list[str],
+    *,
+    reps: int,
+    trials: int,
+    cpu: int | None,
 ) -> list[against_mod.Against]:
-    """--against: each measured function beside its C reference (ref/<module>.c), on the same CPU,
-    in turn, ROUNDS times, each keeping its best."""
+    """--against: each function beside its C reference (ref/<module>.c), on a CPU of each core."""
     reference = against_mod.reference_for(file)
     defined = against_mod.c_functions(reference)
     out: list[against_mod.Against] = []
-    for r in wholes:
-        key = r.report.uarch.key
-        fn = programs[key].function(r.function)
-        assert fn is not None
-        if r.function not in defined:
-            if fn.vs_c:
-                err.print(f"[bold red]erreur:[/] {r.function} : @expect(vs_c ...) mais rien de ce nom dans {reference}")
+    for core in cores:
+        own = programs[core.key]  # its own variants
+        for fn in (f for f in own.functions if f.name in names):
+            if fn.name not in defined:
+                err.print(f"[bold red]erreur:[/] {fn.name} : @expect(vs_c ...) mais rien de ce nom dans {reference}")
                 raise typer.Exit(1)
-            continue
-        mine, theirs, fast = [r.cycles_per_call], list[float](), list[float]()
-        try:
-            for k in range(against_mod.ROUNDS):
-                with console.status(f"{r.function} contre C, CPU {r.cpu}, tour {k + 1}..."):
-                    for out_list, quick in ((theirs, False), (fast, True)):
-                        out_list.append(
-                            bench_mod.measure_c(
-                                programs[key], fn, reference, reps=reps, trials=trials, cpu=r.cpu, fast=quick
-                            )
-                        )
-                    if k + 1 < against_mod.ROUNDS:
-                        again = bench_mod.measure_whole(
-                            programs[key], fn, r.report.uarch, reps=reps, trials=trials, cpu=r.cpu
-                        )
-                        mine.append(again.cycles_per_call)
-        except bench_mod.BenchError as e:
-            err.print(f"[bold red]erreur:[/] {r.function} contre C : {e}")
-            raise typer.Exit(1) from e
-        contracts = against_mod.contracts_for(fn.vs_c, key)
-        out.append(
-            against_mod.Against(r.function, r.report.uarch.name, key, min(mine), min(theirs), min(fast), contracts)
-        )
+            try:
+                with console.status(f"{fn.name} contre C sur un cœur {core.name}..."):
+                    mine, theirs, fast = bench_mod.measure_against(
+                        own, fn, core, reference, reps=reps, trials=trials, rounds=against_mod.ROUNDS, cpu=cpu
+                    )
+            except bench_mod.BenchError as e:
+                err.print(f"[dim]{fn.name} : non mesurée ({e})[/]")
+                continue
+            contracts = against_mod.contracts_for(fn.vs_c, core.key)
+            out.append(against_mod.Against(fn.name, core.name, core.key, mine, theirs, fast, contracts))
+    if out and TARGETS[cores[0].isa].emulator:
+        console.print("[yellow]⚠[/] exécuté sous émulation (qemu) : ces rapports sont ceux de l'émulateur, pas du cœur")
     return out
 
 
