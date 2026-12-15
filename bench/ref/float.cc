@@ -3,8 +3,8 @@
 #include <cstdint>
 #include <cstdlib>
 
-static uint64_t lengths[8192];
-static char text[262144];
+static uint64_t lengths[32768];
+static char text[1048576];
 static bool ready;
 
 static void put(uint64_t k, uint64_t whole, uint64_t part, uint64_t digits, uint64_t exp) {
@@ -26,13 +26,13 @@ static void prepare() {
     if (ready) return;
     ready = true;
     uint64_t x = 1;
-    for (uint64_t i = 0; i < 2048; i++) {
+    for (uint64_t i = 0; i < 8192; i++) {
         x = x * 6364136223846793005u + 1442695040888963407u;
         uint64_t r = x ^ (x >> 29);
         put(i, r % 10000, (r >> 32) % 100, 2, 0);
-        put(i + 2048, 0, r % 100000000000000000u, 16 + (x >> 63), 0);
-        put(i + 4096, 1 + r % 9, r % 10000000000000000u, 16, 1 + (x >> 40) % 300);
-        put(i + 6144, 1 + r % 9000000, r, 18, 0);
+        put(i + 8192, 0, r % 100000000000000000u, 16 + (x >> 63), 0);
+        put(i + 16384, 1 + r % 9, r % 10000000000000000u, 16, 1 + (x >> 40) % 300);
+        put(i + 24576, 1 + r % 9000000, r, 18, 0);
     }
 }
 
@@ -58,12 +58,12 @@ static double read_strtod(uint64_t n, uint64_t from) {
 extern "C" {
 
 double money(uint64_t n) { return read(n, 0); }
-double unit(uint64_t n) { return read(n, 2048); }
-double wide(uint64_t n) { return read(n, 4096); }
-double many(uint64_t n) { return read(n, 6144); }
+double unit(uint64_t n) { return read(n, 8192); }
+double wide(uint64_t n) { return read(n, 16384); }
+double many(uint64_t n) { return read(n, 24576); }
 double money_strtod(uint64_t n) { return read_strtod(n, 0); }
-double unit_strtod(uint64_t n) { return read_strtod(n, 2048); }
-double wide_strtod(uint64_t n) { return read_strtod(n, 4096); }
-double many_strtod(uint64_t n) { return read_strtod(n, 6144); }
+double unit_strtod(uint64_t n) { return read_strtod(n, 8192); }
+double wide_strtod(uint64_t n) { return read_strtod(n, 16384); }
+double many_strtod(uint64_t n) { return read_strtod(n, 24576); }
 
 }

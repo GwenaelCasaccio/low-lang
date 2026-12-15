@@ -4479,8 +4479,9 @@ coût par élément, pour le P-core et pour l'E-core**, vérifiés par
   l'algorithme d'Eisel et Lemire (un produit par une puissance de 5 sur 128 bits) ; et, au-delà de
   19 chiffres, quand les premiers ne suffisent pas, une comparaison en grands entiers sur la pile.
   Comparé bit à bit à Python, milieux exacts entre deux flottants compris. `bench/float.cl` mesure
-  contre `strtod` (glibc) : 4 à 6 fois plus rapide ; et contre `std::from_chars` (libstdc++) :
-  de 0,8 à 1,3.
+  contre `strtod` (glibc) : 4 à 9 fois plus rapide ; et contre `std::from_chars` (libstdc++) :
+  de 0,6 à 1,06. Les longueurs (chiffres, exposant, signe) ne décident presque d'aucune branche :
+  le point est ôté dans le registre, et deux bornes se testent en une comparaison.
 - **Chaînes qui grandissent** (`std.string`, #291) : deux types plutôt qu'une optimisation cachée,
   le coût se lit dans le nom. `String` est un `Vec<u8>` : une allocation dès le premier octet, puis
   un accès direct. `SmallString` garde jusqu'à 23 octets dans la struct (`std::string` : 15 en 32
