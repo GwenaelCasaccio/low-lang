@@ -16,7 +16,7 @@ and can be shown next to the source line that produced them:
 from __future__ import annotations
 
 import dataclasses
-from collections.abc import Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
@@ -215,6 +215,30 @@ def size_and_align(kind: str) -> tuple[int, int] | None:
     return size, size
 
 
+_CONSTANT_OPS: dict[str, Callable[[int, int], int]] = {
+    "+": lambda a, b: a + b,
+    "*": lambda a, b: a * b,
+    "/": lambda a, b: a // b,
+    "%": lambda a, b: a % b,
+    "<<": lambda a, b: a << b if b < 64 else -1,
+    ">>": lambda a, b: a >> b,
+    "&": lambda a, b: a & b,
+    "|": lambda a, b: a | b,
+}
+
+
+def _fold_constant(e: s.BinOp) -> s.Expr:
+    """`HEAP_SMALL / size_of(T)` once size_of is a number: one constant, not a udiv at run time.
+    Only what every integer type computes alike: operands and result from 0 to 2^63."""
+    if not (isinstance(e.lhs, s.Imm) and isinstance(e.rhs, s.Imm) and e.op in _CONSTANT_OPS):
+        return e
+    a, b = e.lhs.value, e.rhs.value
+    if a < 0 or b < 0 or (b == 0 and e.op in ("/", "%")):
+        return e
+    r = _CONSTANT_OPS[e.op](a, b)
+    return s.Imm(r) if 0 <= r < 1 << 63 else e
+
+
 def fold_sizes(module: s.Module) -> tuple[s.Module, list[tuple[int, str, s.Function]]]:
     """`size_of(Node)`, `align_of(Node)`: constants, once the structs are laid out."""
     from typing import get_args  # noqa: PLC0415
@@ -240,7 +264,8 @@ def fold_sizes(module: s.Module) -> tuple[s.Module, list[tuple[int, str, s.Funct
 
         def statement(st: s.Stmt, f: s.Function = f) -> s.Stmt:
             line = getattr(st, "line", f.line)
-            return map_nodes(st, s.FnCall, lambda c: fold(c, line, f))
+            sized = map_nodes(st, s.FnCall, lambda c: fold(c, line, f))
+            return sized if sized is st else map_nodes(sized, s.BinOp, _fold_constant)
 
         body = map_nodes(f.body, stmts, statement)  # nested statements first, each with its own line
         functions.append(dataclasses.replace(f, body=body))
