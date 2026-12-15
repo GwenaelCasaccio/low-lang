@@ -16,6 +16,7 @@ and can be shown next to the source line that produced them:
 from __future__ import annotations
 
 import dataclasses
+import math
 from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
@@ -2059,12 +2060,12 @@ class Lowerer:
         if form is None:
             raise self.fail(f"'{what}': l'indice doit être de la forme i, i + k, k*i + c")
         names = {n: c for n, c in form[0].items() if c}
-        if len(names) > 1:
-            raise self.fail(f"'{what}': un seul indice variable (une adresse x86 a un seul index)")
         terms = [s.MemTerm(self.in_register(base, validate))]
         if base in self.fn.arrays:  # a local array: [rsp + i*4 + its displacement]
             terms = [s.MemTerm("rsp"), s.MemTerm(None, disp=self.fn.arrays[base])]
-        for n, c in names.items():
+        if len(names) > 1 and not validate:
+            terms.append(self.summed_index(names, stride))
+        for n, c in names.items() if len(names) == 1 else ():
             scale = c * stride
             if scale in (1, 2, 4, 8):
                 terms.append(s.MemTerm(self.in_register(n, validate), scale=scale))
@@ -2145,6 +2146,49 @@ class Lowerer:
             term = s.MemTerm(reg, scale=1)
         self.scaled[name, scale] = term
         return term
+
+    def summed_index(self, names: dict[str, int], stride: int) -> s.MemTerm:
+        """i + j, i - j, i + 2*j as an address term: an x86 address takes one index besides its
+        base, so the sum is computed aside (`lea t, [i + j]`, then `[a + t*4]`). The temporary
+        lives until the end of the statement: a[i + j] read then written adds once."""
+        key = " + ".join(f"{c}*{n}" for n, c in names.items())
+        if (key, stride) in self.scaled:
+            return self.scaled[key, stride]
+        unit = math.gcd(*names.values())
+        parts = sorted(((c // unit, n) for n, c in names.items()), key=lambda part: part[0] != 1)  # i before -j, 2*j
+        t = RegOp(self.index_temp(key))
+        sources = [(c, self.operand(self.fn.unspill(s.Name(n)))) for c, n in parts]
+        (c0, first), (c1, second), *rest = sources
+        if c0 == 1 and c1 in (1, 2, 4, 8) and isinstance(first, RegOp) and isinstance(second, RegOp):
+            self.raw("lea", t, MemOp(first.info.canonical, second.info.canonical, c1))
+        else:
+            self.raw("mov", t, first)
+            if c0 != 1:
+                self.raw("imul", t, ImmOp(c0))
+            rest = [(c1, second), *rest]
+        for c, src in rest:
+            if c in (1, -1):
+                self.raw("add" if c == 1 else "sub", t, src)
+            elif c in (2, 4, 8) and isinstance(src, RegOp):
+                self.raw("lea", t, MemOp(t.info.canonical, src.info.canonical, c))
+            else:
+                u = RegOp(self.index_temp(key))
+                self.raw("mov", u, src)
+                self.raw("imul", u, ImmOp(c))
+                self.raw("add", t, u)
+        scale = unit * stride
+        if scale not in (1, 2, 4, 8):
+            self.raw("imul", t, ImmOp(scale))
+            scale = 1
+        self.scaled[key, stride] = s.MemTerm(t.name, scale=scale)
+        return self.scaled[key, stride]
+
+    def index_temp(self, what: str) -> str:
+        reg = self.fn.temp(RegClass.GPR, 64)
+        if reg is None:
+            raise self.fail(f"'{self.origin}': plus de registre libre pour l'indice {what}")
+        self.index_temps.append(reg)
+        return reg
 
     def release_index_temps(self) -> None:
         for reg in self.index_temps:
