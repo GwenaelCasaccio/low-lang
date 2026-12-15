@@ -368,8 +368,7 @@ class A64Machine(_Machine):
                 else:
                     self.stack[at] = value
             else:
-                for q in self._overlapping(at, size):
-                    self.stack[q] = None
+                self.narrow_store(at, size, value)
         self._writeback(instr, mem)
 
     # --- NEON ---------------------------------------------------------------

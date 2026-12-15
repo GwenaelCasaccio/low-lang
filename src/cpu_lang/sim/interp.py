@@ -260,6 +260,26 @@ class _Machine:
         if size == 8 and described:
             self.stack.pop(address, None)  # unknown: the @data description stays the model
 
+    def _stored(self, op: RegOp | ImmOp | MemOp | LabelOp) -> int | None:
+        """The value a mov stores, None: unknown."""
+        if isinstance(op, RegOp) and op.info.cls is not RegClass.GPR:
+            return None
+        return self.read(op) if isinstance(op, (RegOp, ImmOp)) and self.known(op) else None
+
+    def narrow_store(self, address: int, size: int, value: int | None) -> None:
+        """Fewer than 8 bytes stored: they change in the qwords written there (the length of a short
+        string, in the last byte of its struct). An unknown value makes the qword unknown."""
+        for q in self._overlapping(address, size):
+            held = self.stack[q]
+            if held is None or value is None:
+                self.stack[q] = None
+                continue
+            whole = bytearray(held.to_bytes(8, "little"))
+            for k in range(size):
+                if 0 <= address + k - q < 8:
+                    whole[address + k - q] = (value >> (8 * k)) & 0xFF
+            self.stack[q] = int.from_bytes(whole, "little")
+
     def _overlapping(self, address: int, size: int) -> list[int]:
         return [q for q in range(address - 7, address + size) if q in self.stack]
 
@@ -423,8 +443,8 @@ class _Machine:
             if _access_size(instr, dest) == 8:
                 self._stack_store(instr, dest)
                 return
-            for q in self._overlapping(self.address(dest), _access_size(instr, dest)):
-                self.stack[q] = None  # a byte of a written qword changed: no longer known
+            stored = self._stored(ops[1]) if m == "mov" and len(ops) == 2 else None
+            self.narrow_store(self.address(dest), _access_size(instr, dest), stored)
         if not isinstance(dest, RegOp) or dest.info.cls is not RegClass.GPR:
             if sem.writes_flags:
                 self.flags = None
