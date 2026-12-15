@@ -181,7 +181,9 @@ def test_sim_fails_when_a_function_costs_more_than_its_reference(tmp_path: Path)
 
 @pytest.mark.serial  # measures the machine
 @pytest.mark.skipif(shutil.which("cc") is None, reason="cc absent")
-def test_bench_measures_the_reference_on_the_same_cpu(tmp_path: Path) -> None:
+def test_bench_measures_the_reference_on_the_same_cpu(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # a shared runner gave 7.8 % between two copies of one loop; slower takes 4 times as long
+    monkeypatch.setattr(equivalence, "MEASURED", 0.25)
     path = tmp_path / "sums.cl"
     data = "@data(n = 20000, a = uniform(0, 255))\n"
     source = SUMS.replace("m = 1000,", "m = 20000,")
