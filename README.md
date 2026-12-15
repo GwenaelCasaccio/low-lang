@@ -4213,11 +4213,11 @@ coût par élément, pour le P-core et pour l'E-core**, vérifiés par
 | `std.reduce` | `sum_f32`, `sum_f64`, `sum_u64`, `dot_f32`, `max_f32`, `min_f32` | 0,06 à 0,34 c/élém. | 0,12 à 0,5 |
 | `std.vec` | `add_f32`, `mul_f32`, `fma_f32`, `copy_f32`, `add_f64` | 0,06 à 0,375 | 0,16 à 0,75 |
 | `std.mem` | `copy_u8`, `copy_u64` (copie sans chevauchement, écrite dans le langage) ; `alloc_f32`, `alloc_f64`, `alloc_u64`, `alloc_u8` (alignés sur 64 o) ; `malloc`, `calloc`, `aligned_alloc`, `free`, `memcpy`, `memmove`, `memset`, `memcmp` | copie de 8 Kio : 52 o/cycle simulés, 33 mesurés ; le reste : libc | copie : 24 o/c simulés, 19 mesurés |
-| `std.arena` | `Arena`, `arena_init`, `arena_alloc`, `arena_reset`, `arena_free` : allocation par incrément, écrite dans le langage | ~12 instructions, sans appel | idem |
+| `std.arena` | `Arena`, `arena_init(&ar, &h, octets)`, `arena_alloc(T, &ar, n)` (→ `Option<ptr<T>>`), `arena_bytes`, `arena_reset`, `arena_free` : allocation par incrément sur un tas de `std.alloc`, écrite dans le langage | ~12 instructions, sans appel | idem |
 | `std.array` | `Array`, `array_init`, `array_push`, `array_at`, `array_pop`, `array_*_u64`, `array_len`, `array_clear`, `array_free` : tableau qui grandit (capacité doublée par `realloc`), indices vérifiés | `array_push_u64` : 9 instructions sans registre sauvegardé ; `array_sum_u64` ≤ 1,5 c/élément | idem |
 | `std.map` | `Map`, `map_init`, `map_put`, `map_get` (→ `(trouvé, valeur)`), `map_del`, `map_len`, `map_free` : clés chaînes → `u64` | une case de 32 o par sondage ; `str_hash` ~4 c/octet de clé | idem |
 | `std.file` | `read_file`, `read_all` (→ `(octets, longueur)`, un 0 après), `Reader`, `reader_init`, `reader_line`, `reader_free` ; `open`, `read`, `close` | une ligne : `str_find` (32 octets par test), un `read` par tampon de 64 Kio | idem |
-| `std.pool` | `Pool`, `pool_init`, `pool_alloc`, `pool_free`, `pool_live` : objets d'une taille, libérables un par un (liste libre) | réutiliser : 1 lecture + 1 écriture ; libérer : 4 instructions | idem |
+| `std.pool` | `Pool`, `pool_init(&pl, &h)`, `pool_alloc(T, &pl)` (→ `Option<ptr<T>>`), `pool_free(T, &pl, p)`, `pool_live`, `pool_release` : objets d'un type, libérables un par un (liste libre), sur un tas de `std.alloc` | réutiliser : 1 lecture + 1 écriture ; libérer : 4 instructions | idem |
 | `std.str` | `str_len`, `str_eq`, `str_hash` (FNV-1a), `str_find`, `str_parse_u64`, `str_copy`, `str_concat`, `str_from_u64`, `str_print` : des `slice<u8>` | `str_hash` 4 c/octet (dépendances) ; `str_find` 2 c, `str_eq` 2,5 c / 32 octets | 6 ; `str_find` 3, `str_eq` 3,5 / 32 |
 | `std.io` | `printf`, `puts`, `putchar`, `print_u64`, `print_i64`, `print_f32`, `print_f64` | libc | libc |
 | `std.sys` | `sys_read`, `sys_write`, `sys_openat`, `sys_close`, `sys_mmap`, `sys_mprotect`, `sys_munmap`, `sys_clock_gettime`, `sys_getpid`, `sys_exit_group` ; `AT_FDCWD`, `O_*`, `PROT_*`, `MAP_*`, `CLOCK_MONOTONIC` : le noyau Linux sans la libc (#272), une variante par cible pour les numéros | un appel système (le simulateur ne voit pas le noyau) | idem |
@@ -4250,16 +4250,17 @@ coût par élément, pour le P-core et pour l'E-core**, vérifiés par
   (alignement, n de 1 à 729 éléments écrits puis relus).
 - **`size_of(T)`, `align_of(T)`** : constantes, comme C dispose le type (une struct, une
   union, `u32`, `f32x8`, `ptr`, `ptr<Node>`) : `size_of(Node)` devient `16` dans l'instruction.
-- **Arène** (`std.arena`) : un seul `aligned_alloc`, puis
-  `ptr<Node>(arena_alloc(&ar, size_of(Node), align_of(Node)))` arrondit, compare et additionne.
-  Le chemin rapide fait une douzaine d'instructions, sans appel, que le simulateur suit, là où
-  le code de `malloc` lui est invisible. Les objets se suivent en mémoire dans l'ordre
+- **Arène** (`std.arena`) : un bloc pris à un tas de `std.alloc` (`arena_init(&ar, &h,
+  octets)`, sans libc), puis `arena_alloc(Node, &ar, n)` arrondit, compare et additionne, et
+  rend un `Option<ptr<Node>>` : None quand l'arène est pleine, rien ne s'arrête tout seul (#273).
+  Le chemin rapide fait une douzaine d'instructions, sans appel, que le simulateur suit. Les objets se suivent en mémoire dans l'ordre
   d'allocation : une liste construite d'un trait se parcourt comme un tableau, et le
   préchargeur le voit. `arena_reset` libère tout d'un coup ; pas de libération individuelle.
 - **Chaînes** (`std.str`) : une chaîne est une tranche `slice<u8>` (`str_eq(a, b)`,
   `str_find(s, ' ')`, `str_hash(s)`) ; les fonctions qui en fabriquent en rendent une
-  (`var s: slice<u8> = str_from_u64(&ar, x)`, rax:rdx) et écrivent dans une arène, avec un 0
-  final pour la libc. Une tranche passe dans les deux registres d'une adresse suivie d'une
+  et écrivent dans une arène, avec un 0 final pour la libc : `str_copy`, `str_concat` et
+  `str_from_u64(&ar, x)` rendent un `Option<ptr<u8>>`, None si l'arène est pleine
+  (`Option<slice<u8>>` n'existe pas encore : la longueur se relit par `str_len`). Une tranche passe dans les deux registres d'une adresse suivie d'une
   longueur : l'ancienne forme `str_eq(a, an, b, bn)` reste acceptée et donne le même
   assembleur (vérifié sur x86 et aarch64). Un littéral (`"bonjour"`) donne une tranche de
   longueur constante, ou un `ptr<u8>` terminé par 0 : `str_len` le mesure. Tout est écrit dans le langage, octet par octet, avec des contrats par cœur :
@@ -4295,12 +4296,13 @@ coût par élément, pour le P-core et pour l'E-core**, vérifiés par
 - **Appel terminal** : après `return f(x)`, ou `f(x)` suivi de `return`, la fonction ne relit
   rien ; aucune variable n'a donc à survivre à cet appel, même si elle est relue plus bas
   sur l'autre branche d'un `if`. C'est ce qui garde un chemin rapide sans sauvegarde de registres.
-- **Pool** (`std.pool`) : la libération un par un, que l'arène n'a pas. Des objets d'une
-  seule taille (`pool_init(&pl, &ar, size_of(Node), align_of(Node))`) ; un bloc libéré garde
-  dans ses 8 premiers octets l'adresse du libéré précédent, la liste libre ne coûte donc rien.
-  `pool_alloc` reprend le dernier libéré (encore dans le cache), sinon découpe l'arène ;
-  `pool_free` : `mov rax, [p + 8]` / `mov [b], rax` / `mov [p + 8], b` et le compteur d'objets
-  vivants. La mémoire revient au pool, pas au système (`arena_free` rend tout).
+- **Pool** (`std.pool`) : la libération un par un, d'objets d'un type, sans calculer de
+  classe. `pool_init(&pl, &h)` sur un tas de `std.alloc`, puis `pool_alloc(Node, &pl)` (un
+  `Option<ptr<Node>>`) et `pool_free(Node, &pl, n)`. Un bloc libéré garde dans ses 8 premiers
+  octets l'adresse du libéré précédent, la liste libre ne coûte donc rien. `pool_alloc` reprend
+  le dernier libéré (encore dans le cache), sinon demande un bloc au tas ; `pool_free` :
+  `mov rax, [p + 8]` / `mov [p + 8], x` / `mov [x], rax` et le compteur d'objets vivants.
+  `pool_release(Node, &pl)` rend les blocs libres au tas.
 - **Jamais NULL** : `alloc_*` s'arrête (`abort`, message sur stderr) si la mémoire manque
   (`perror` : la raison donnée par la libc) ou si `n × taille` déborderait 64 bits (au-delà
   de 2^56 éléments : sans ce contrôle, un bloc trop petit serait alloué). `n = 0` donne un
@@ -5246,7 +5248,7 @@ src/cpu_lang/
 - [x] `size_of` / `align_of` ; `std.arena` (allocation par incrément visible du simulateur)
 - [x] `std.array` : tableau qui grandit, indices vérifiés ; appels terminaux sans registre à garder
 - [x] `std.map` : table de hachage (adressage ouvert, suppression par recul)
-- [x] `std.pool` : libération individuelle par liste libre, au-dessus de l'arène
+- [x] `std.pool` : libération individuelle par liste libre, au-dessus de l'arène (sur le tas de `std.alloc` depuis #273)
 - [x] gdb : variables et paramètres (DWARF tiré de l'allocation, plages de validité), structures, fichiers importés
 - [x] Simulation des appels indirects (`call rax`) : adresses des fonctions, stores suivis
 - [x] Littéraux de caractères (`'a'`, `'\n'`, `'\x1b'`), partout où un entier est accepté
@@ -5267,6 +5269,7 @@ src/cpu_lang/
 - [x] `std.sys` (appels système par cible) et `@entry` (le point d'entrée sans libc) (#272)
 - [x] Liaison sans libc automatique quand aucun `extern fn` (`_start` ajouté en cpu-lang), `examples/cat.cl` (#272)
 - [x] `std.alloc` : allocateur sur `mmap`, tas explicite plafonné, `alloc` → `Option`, `dealloc` avec la taille (#273)
+- [x] `std.arena`, `std.pool` génériques sur le tas de `std.alloc`, l'échec rendu ; `std.str` suit (#273)
 - [x] Indices calculés (`a[idx[i]]`, `d[v[0].len]`) et appels rangés dans un champ ou un élément :
   d'abord dans leur variable, montrée par l'assembleur
 - [x] `match` : table de sauts (relative, comme gcc) ou comparaisons ; saut indirect prédit (ITTAGE simplifié)

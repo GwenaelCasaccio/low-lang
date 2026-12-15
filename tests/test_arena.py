@@ -9,10 +9,15 @@ import pytest
 
 from cpu_lang import testing
 from cpu_lang.ir import ImmOp, Level
+from cpu_lang.target import AARCH64
 
 from .conftest import compile_source
 
 needs_cc = pytest.mark.skipif(shutil.which("cc") is None, reason="cc absent")
+needs_qemu = pytest.mark.skipif(
+    shutil.which(AARCH64.cc) is None or shutil.which(AARCH64.runner[0]) is None,
+    reason="aarch64-linux-gnu-gcc ou qemu-aarch64 absent",
+)
 
 SRC = """
 import std.arena
@@ -27,13 +32,19 @@ struct Odd {
     b: f64
 }
 
-fn build_and_sum(n: u64) -> u64 {
+fn build_and_sum(h: ptr<Heap>, n: u64) -> u64 {
     var ar: Arena
-    arena_init(&ar, 1 << 16)
+    if (arena_init(&ar, h, 1 << 16) == 0) {
+        return 0
+    }
     var head: ptr<Node> = ptr<Node>(0)
     var i: u64 = 0
     while (i < n) {
-        var node: ptr<Node> = ptr<Node>(arena_alloc(&ar, size_of(Node), align_of(Node)))
+        var o: Option<ptr<Node>> = arena_alloc(Node, &ar, 1)
+        if (o.tag == Option.None) {
+            return 0
+        }
+        var node: ptr<Node> = o.Some
         node[0].value = i
         node[0].next = head
         head = node
@@ -49,14 +60,43 @@ fn build_and_sum(n: u64) -> u64 {
     return total
 }
 
-fn gap() -> u64 {
+fn gap(h: ptr<Heap>) -> u64 {
     var ar: Arena
-    arena_init(&ar, 4096)
-    var x: ptr<u8> = arena_alloc(&ar, 1, 1)
-    var y: ptr<u8> = arena_alloc(&ar, size_of(Odd), align_of(Odd))
-    var d: u64 = u64(y) - u64(x)
+    if (arena_init(&ar, h, 4096) == 0) {
+        return 0
+    }
+    var x: Option<ptr<u8>> = arena_alloc(u8, &ar, 1)
+    var y: Option<ptr<Odd>> = arena_alloc(Odd, &ar, 1)
+    var d: u64 = u64(y.Some) - u64(x.Some)
     arena_free(&ar)
     return d
+}
+
+// full: None, and the arena still answers what fits
+fn full(h: ptr<Heap>) -> u64 {
+    var ar: Arena
+    if (arena_init(&ar, h, 64) == 0) {
+        return 16
+    }
+    var a: Option<ptr<u64>> = arena_alloc(u64, &ar, 6)
+    var b: Option<ptr<u64>> = arena_alloc(u64, &ar, 3)
+    var c: Option<ptr<u64>> = arena_alloc(u64, &ar, 2)
+    var huge: Option<ptr<u64>> = arena_alloc(u64, &ar, 4611686018427387904)
+    var bad: u64 = 0
+    if (a.tag == Option.None) {
+        bad += 1
+    }
+    if (b.tag == Option.Some) {
+        bad += 2
+    }
+    if (c.tag == Option.None) {
+        bad += 4
+    }
+    if (huge.tag == Option.Some) {
+        bad += 8
+    }
+    arena_free(&ar)
+    return bad
 }
 
 test "arène" {
@@ -64,17 +104,26 @@ test "arène" {
     assert(align_of(Odd) == 8)
     assert(size_of(Odd) == 16)
     assert(size_of(f32x8) == 32)
-    assert(build_and_sum(1000) == 499500)
-    assert(gap() == 8)
+    var h: Heap
+    assert(heap_init(&h, 1 << 24))
+    assert(build_and_sum(&h, 1000) == 499500)
+    assert(gap(&h) == 8)
+    assert(full(&h) == 0)
+    var none: Arena
+    assert(arena_init(&none, &h, 1 << 25) == 0)  // above the heap's cap: an empty arena
+    var o: Option<ptr<u8>> = arena_alloc(u8, &none, 1)
+    assert(o.tag == Option.None)
+    heap_release(&h)
 }
 """
 
 
 @needs_cc
-def test_arena_runs(tmp_path: Path) -> None:
+@pytest.mark.parametrize("target", [None, pytest.param("aarch64", marks=needs_qemu)])
+def test_arena_runs(tmp_path: Path, target: str | None) -> None:
     path = tmp_path / "a.cl"
     path.write_text(SRC)
-    outcomes, diags, _ = testing.run(path)
+    outcomes, diags, _ = testing.run(path, target=target)
     assert not [d for d in diags if d.level is Level.ERROR], diags
     assert [o.ok for o in outcomes] == [True], outcomes
 
