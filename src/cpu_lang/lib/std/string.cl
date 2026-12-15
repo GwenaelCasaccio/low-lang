@@ -25,6 +25,7 @@
 import std.alloc
 import std.array
 import std.mem
+import std.num
 import std.option
 import std.str
 import std.sys
@@ -115,33 +116,23 @@ fn string_insert(s: ptr<String>, h: ptr<Heap>, at: u64, text: slice<u8>) -> bool
 
 // x en décimal, à la fin
 fn string_write_u64(s: ptr<String>, h: ptr<Heap>, x: u64) -> bool {
-    if (vec_reserve(u8, &s[0].bytes, h, 20) == 0) {  // 2^64 - 1 a 20 chiffres
+    if (vec_reserve(u8, &s[0].bytes, h, NUM_BYTES) == 0) {
         return 0
     }
-    var digits: u64 = _digits(x)
     var len: u64 = s[0].bytes.len
     var data: ptr<u8> = s[0].bytes.data
-    _write_digits(&data[len], digits, x)
-    s[0].bytes.len = len + digits
+    s[0].bytes.len = len + num_write_u64(&data[len], x)
     return 1
 }
 
-fn _digits(x: u64) -> u64 {
-    var n: u64 = 1
-    while (x >= 10) {
-        x = x / 10
-        n += 1
+fn string_write_i64(s: ptr<String>, h: ptr<Heap>, x: i64) -> bool {
+    if (vec_reserve(u8, &s[0].bytes, h, NUM_BYTES) == 0) {
+        return 0
     }
-    return n
-}
-
-fn _write_digits(out: ptr<u8>, digits: u64, x: u64) {
-    while (digits > 0) {
-        digits -= 1
-        var q: u64 = x / 10
-        out[digits] = u8(x - q * 10 + '0')
-        x = q
-    }
+    var len: u64 = s[0].bytes.len
+    var data: ptr<u8> = s[0].bytes.data
+    s[0].bytes.len = len + num_write_i64(&data[len], x)
+    return 1
 }
 
 // Pour un script : s'arrêter si la mémoire manque, écrit exprès à l'appel.
@@ -300,9 +291,15 @@ fn _small_move(s: ptr<SmallString>, h: ptr<Heap>, more: ptr<u8>, n: u64) -> bool
 // x en décimal, à la fin
 fn small_write_u64(s: ptr<SmallString>, h: ptr<Heap>, x: u64) -> bool {
     var text: [u8; 24]
-    var digits: u64 = _digits(x)
-    _write_digits(&text[0], digits, x)
-    var ok: bool = small_append(s, h, &text[0], digits)
+    var n: u64 = num_write_u64(&text[0], x)
+    var ok: bool = small_append(s, h, &text[0], n)
+    return ok
+}
+
+fn small_write_i64(s: ptr<SmallString>, h: ptr<Heap>, x: i64) -> bool {
+    var text: [u8; 24]
+    var n: u64 = num_write_i64(&text[0], x)
+    var ok: bool = small_append(s, h, &text[0], n)
     return ok
 }
 
@@ -455,9 +452,12 @@ test "SmallString : 23 octets dans la struct, 24 sur le tas, et copiée" {
     same = _small_is(&s, "0123456789abcdefghijklm0123456789abcdefghijklm")
     assert(same == 1)
     small_clear(&s)
-    ok = small_write_u64(&s, &h, 407)
+    ok = small_write_u64(&s, &h, 4)
     assert(ok == 1)
-    same = _small_is(&s, "407")
+    var minus: i64 = -7
+    ok = small_write_i64(&s, &h, minus)
+    assert(ok == 1)
+    same = _small_is(&s, "4-7")
     assert(same == 1)
     small_free(&s, &h)
     small_free(&t, &h)

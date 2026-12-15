@@ -443,3 +443,37 @@ cc (Ubuntu 15.2.0-16ubuntu1) 15.2.0 ; tailles : les @data du source.
 | `small_concat` | 129 800 | 94 940 | 95 230 | 1.37 | <= 1.8 ✔ |
 | `small_read` | 13 619 | 10 795 | 10 807 | 1.26 | <= 1.6 ✔ |
 <!-- fin string · Gracemont -->
+
+<!-- num · Golden Cove -->
+### num · Golden Cove
+
+cc (Ubuntu 15.2.0-16ubuntu1) 15.2.0 ; tailles : les @data du source.
+
+| fonction | cpu-lang (cycles / appel) | C, gcc -O2 | C, gcc -O3 -ffast-math | rapport | contrat |
+|---|---:|---:|---:|---:|---|
+| `write_short` | 29 170 | 40 789 | 30 010 | 0.97 | <= 1.2 ✔ |
+| `write_eight` | 29 067 | 56 062 | 43 906 | 0.66 | <= 0.85 ✔ |
+| `write_mixed` | 48 234 | 67 248 | 54 925 | 0.88 | <= 1.1 ✔ |
+| `write_long` | 80 877 | 126 710 | 113 187 | 0.71 | <= 0.9 ✔ |
+| `read_short` | 36 235 | 34 026 | 35 620 | 1.06 | <= 1.35 ✔ |
+| `read_eight` | 26 655 | 45 800 | 44 123 | 0.60 | <= 0.8 ✔ |
+| `read_mixed` | 55 470 | 90 559 | 93 809 | 0.61 | <= 0.95 ✔ |
+| `read_long` | 91 467 | 115 912 | 99 171 | 0.92 | <= 1 ✔ |
+<!-- fin num · Golden Cove -->
+
+<!-- num · Gracemont -->
+### num · Gracemont
+
+cc (Ubuntu 15.2.0-16ubuntu1) 15.2.0 ; tailles : les @data du source.
+
+| fonction | cpu-lang (cycles / appel) | C, gcc -O2 | C, gcc -O3 -ffast-math | rapport | contrat |
+|---|---:|---:|---:|---:|---|
+| `write_short` | 45 600 | 51 546 | 45 914 | 0.99 | <= 1.2 ✔ |
+| `write_eight` | 45 649 | 75 573 | 61 312 | 0.74 | <= 0.95 ✔ |
+| `write_mixed` | 76 155 | 97 945 | 83 877 | 0.91 | <= 1.15 ✔ |
+| `write_long` | 124 735 | 159 343 | 146 424 | 0.85 | <= 1.05 ✔ |
+| `read_short` | 45 409 | 35 346 | 35 272 | 1.29 | <= 1.5 ✔ |
+| `read_eight` | 30 693 | 48 054 | 48 038 | 0.64 | <= 1.35 ✔ |
+| `read_mixed` | 80 308 | 89 875 | 82 163 | 0.98 | <= 1.25 ✔ |
+| `read_long` | 119 394 | 118 152 | 119 583 | 1.01 | <= 1.25 ✔ |
+<!-- fin num · Gracemont -->
