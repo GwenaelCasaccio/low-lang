@@ -98,7 +98,7 @@ _ARRANGEMENT = {"f32": "4s", "i32": "4s", "i64": "2d", "f64": "2d", "u8": "16b"}
 _NARROW = {"16b": ("8h", "8b"), "4s": ("4s", "4h"), "2d": ("2d", "2s")}
 
 
-_RAW = frozenset({"cmeq", "fcmeq", "fcmgt", "fcmge", "mvn", "shrn", "fmov", "rbit", "clz"})
+_RAW = frozenset({"cmeq", "fcmeq", "fcmgt", "fcmge", "mvn", "and", "orr", "shrn", "fmov", "rbit", "clz"})
 
 
 def _lanes(reg: str, t: Type) -> str:
@@ -1517,6 +1517,9 @@ class _Fn:
         elif mnemonic == "mvn":
             (d, _), (a, _) = reg(ops[0]), reg(ops[1])
             self.emit("mvn", RegOp(f"{d}.16b"), RegOp(f"{a}.16b"))
+        elif mnemonic in {"and", "orr"}:  # the masks of several vectors merged
+            (d, _), (a, _), (b, _) = reg(ops[0]), reg(ops[1]), reg(ops[2])
+            self.emit(mnemonic, RegOp(f"{d}.16b"), RegOp(f"{a}.16b"), RegOp(f"{b}.16b"))
         else:
             (d, t), (a, _), (b, _) = reg(ops[0]), reg(ops[1]), reg(ops[2])
             self.emit(mnemonic, RegOp(_lanes(d, t)), RegOp(_lanes(a, t)), RegOp(_lanes(b, t)))

@@ -20,6 +20,7 @@ from cpu_lang import calibrate as calibrate_mod
 from cpu_lang import codegen, equivalence, expand, mca, nolibc, parser, report, sema, variants
 from cpu_lang import profile as profile_mod
 from cpu_lang.ir import IrFunction, IrLoop, Level, Program
+from cpu_lang.modules import LIB
 from cpu_lang.report import print_against, print_bench, print_diagnostics, print_loop, print_same_as, print_whole
 from cpu_lang.sim import analyze_loop
 from cpu_lang.sim import predictor as predictors
@@ -617,7 +618,7 @@ def bench(  # noqa: PLR0917 - typer maps parameters to CLI options
         if (
             fn.name == function
             if function is not None
-            else fn.module is None and fn.name != "main" and fn.loops() and (pmu or fn.data or fn.contents)
+            else fn.module is None and fn.name != "main" and (fn.loops() or against) and (pmu or fn.data or fn.contents)
         )
     ]
     if function is not None and not chosen:
@@ -679,7 +680,7 @@ def bench(  # noqa: PLR0917 - typer maps parameters to CLI options
     print_same_as(console, same)
     print_against(console, versus)
     if markdown is not None and versus:
-        module = f"std.{file.stem}"
+        module = f"std.{file.stem}" if file.resolve().is_relative_to(LIB) else file.stem
         sizes_used = ", ".join(data or []) or "les @data du source"
         conditions = f"{bench_mod.c_compiler(program.target)} ; tailles : {sizes_used}."
         for core_name in dict.fromkeys(r.core for r in versus):

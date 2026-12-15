@@ -678,6 +678,8 @@ rapport est contre **le meilleur des deux**, la comparaison la plus dure.
   pour `mem`, `str` et `alloc` (`reduce` et `vec` n'ont pas encore de version NEON). Les seuils de la std
   gardent une marge : d'une passe à l'autre, un même rapport bouge
   souvent de 10 à 25 % sur Golden Cove, et `sum_f32` y a donné 0,40 comme 0,59.
+- `bench/mem_glibc.cl` compare `std.mem` à `memcpy`, `memset`, `memcmp` et `memchr` de la glibc,
+  pour 16 o, 256 o, 4 Kio et 1 Mio. Rien n'est simulé par `--against` : deux exécutions réelles.
 - `--markdown docs/std-contre-c.md` écrit le tableau du module, section par section (un module
   sur un cœur) ; `mise run std-contre-c` régénère le tout : [docs/std-contre-c.md](docs/std-contre-c.md).
 - `-d n=65536` change les `@data` pour la mesure seulement : un appel sur 4096 éléments dure
@@ -4218,7 +4220,10 @@ sortie (`a[i] <= x` sort sur `NLE_US` : un NaN arrête la recherche, comme en sc
 test de boucle (`i.b == 0 && i + 8 <= n`), donc rien n'est pris tant que rien n'est trouvé : un
 seul saut pris par vecteur. Les derniers éléments passent par un vecteur de plus,
 celui qui finit à `n` (il reteste des éléments déjà vus) ; un tableau plus court qu'un vecteur,
-par la boucle scalaire d'origine. Rien n'est lu après `n`. Le rapport nomme les deux boucles
+par la boucle scalaire d'origine. Rien n'est lu après `n`. Pour des octets sur x86,
+16 à 31 éléments passent par un xmm. `@vectorize(unroll = 4)` teste quatre vecteurs à la fois
+(leurs masques réunis par `vpor` ou `vpand`, `orr` ou `and` sur NEON) : `find` et `compare` de
+`std.mem` s'en servent. Le rapport nomme les deux boucles
 (`@vectorize, 8 f32 par test`, `@vectorize, reste`). Sur Golden Cove : 1,5 c par vecteur de 8,
 contre 1 c par élément en scalaire. Formes acceptées : `while (i < n && a[i] OP x) { i += 1 }`
 sur f32 / f64 (les six comparaisons), `==` / `!=` sur i32 / u32 (`vpcmpeqd`, la clé

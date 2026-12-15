@@ -742,9 +742,12 @@ class _ToSyntax(Transformer[Token, s.Module]):
         return s.While(cond, body, (*expects, *_branch_expects(body)), meta.line)
 
     def vectorized_while(self, meta: Meta, ch: list[Any]) -> s.While:
-        loop = ch[0]
+        count, loop = ch
         assert isinstance(loop, s.While)
-        return dataclasses.replace(loop, vectorize=True)
+        unroll = 1 if count is None else int(count)
+        if unroll not in {1, 2, 4}:
+            raise ParseError(f"@vectorize(unroll = {unroll}) : 1, 2 ou 4 vecteurs par test", meta.line, meta.column)
+        return dataclasses.replace(loop, vectorize=True, unroll=unroll)
 
     def threaded_while(self, meta: Meta, ch: list[Any]) -> s.While:
         loop = ch[0]

@@ -62,25 +62,33 @@ fn _move_small(dst: ptr<u8>, src: ptr<u8>, n: u64) {
 @data(n = 4096)
 @expect(vs_c <= 1.25)
 fn copy_u8(dst: ptr<u8>, src: ptr<u8>, n: u64) for x86_64 {
+    if (n >= 32) {
+        return tail _copy_long(dst, src, n)  // à part : seul ce chemin se sert des ymm (vzeroupper)
+    }
     if (n < 16) {
         return tail _move_small(dst, src, n)
     }
     var s: ptr<f32> = ptr<f32>(src)
     var d: ptr<f32> = ptr<f32>(dst)
-    if (n < 32) {
-        var shalf: ptr<f32> = ptr<f32>(u64(src) + n - 16)
-        var dhalf: ptr<f32> = ptr<f32>(u64(dst) + n - 16)
-        var a: f32x4 = s[0]
-        var b: f32x4 = shalf[0]
-        d[0] = a
-        dhalf[0] = b
-        return
-    }
+    var shalf: ptr<f32> = ptr<f32>(u64(src) + n - 16)
+    var dhalf: ptr<f32> = ptr<f32>(u64(dst) + n - 16)
+    var a: f32x4 = s[0]
+    var b: f32x4 = shalf[0]
+    d[0] = a
+    dhalf[0] = b
+}
+
+@data(n = 4096)
+fn _copy_long(dst: ptr<u8>, src: ptr<u8>, n: u64) for x86_64 {
+    var s: ptr<f32> = ptr<f32>(src)
+    var d: ptr<f32> = ptr<f32>(dst)
     var sz: ptr<f32> = ptr<f32>(u64(src) + n - 32)
     var dz: ptr<f32> = ptr<f32>(u64(dst) + n - 32)
     var last: f32x8 = sz[0]
     var words: u64 = ((n - 1) >> 6) << 4  // il reste 1 à 64 octets après la boucle
     var i: u64 = 0
+    @expect(golden_cove: cycles_per_iter <= 1.2)
+    @expect(gracemont: cycles_per_iter <= 2.9)
     while (i < words) {
         var v: f32x8 = s[i]
         var w: f32x8 = s[i + 8]
@@ -106,6 +114,7 @@ fn copy_u8(dst: ptr<u8>, src: ptr<u8>, n: u64) for aarch64 {
     var src16: ptr<u8> = ptr<u8>(u64(src) + 16)  // prêts avant la boucle : elle ne calcule que i
     var dst16: ptr<u8> = ptr<u8>(u64(dst) + 16)
     var i: u64 = 0
+    @expect(neoverse_n2: cycles_per_iter <= 2.3)
     while (i < end) {
         var v: u8x16 = src[i]
         var w: u8x16 = src16[i]
@@ -131,6 +140,8 @@ fn _move_back(dst: ptr<u8>, src: ptr<u8>, n: u64) for x86_64 {
     var d: ptr<f32> = ptr<f32>(u64(dst) + odd)
     var i: u64 = n >> 2
     var blocks: u64 = (n - 1) >> 6
+    @expect(golden_cove: cycles_per_iter <= 1.4)
+    @expect(gracemont: cycles_per_iter <= 2.9)
     while (blocks > 0) {
         var v: f32x8 = s[i - 8]
         var w: f32x8 = s[i - 16]
@@ -154,6 +165,7 @@ fn _move_back(dst: ptr<u8>, src: ptr<u8>, n: u64) for aarch64 {
     var s32: ptr<u8> = ptr<u8>(u64(src) - 32)
     var d32: ptr<u8> = ptr<u8>(u64(dst) - 32)
     var i: u64 = n
+    @expect(neoverse_n2: cycles_per_iter <= 2.3)
     while (i > 32) {
         var v: u8x16 = s16[i]
         var w: u8x16 = s32[i]
@@ -197,54 +209,63 @@ interface Pattern {
 }
 
 impl Pattern for u8 {
+    @inline
     fn pattern(x: u8) -> u64 {
         return u64(x) * 72340172838076673
     }
 }
 
 impl Pattern for i8 {
+    @inline
     fn pattern(x: i8) -> u64 {
         return u64(u8(x)) * 72340172838076673
     }
 }
 
 impl Pattern for u16 {
+    @inline
     fn pattern(x: u16) -> u64 {
         return u64(x) * 281479271743489
     }
 }
 
 impl Pattern for i16 {
+    @inline
     fn pattern(x: i16) -> u64 {
         return u64(u16(x)) * 281479271743489
     }
 }
 
 impl Pattern for u32 {
+    @inline
     fn pattern(x: u32) -> u64 {
         return u64(x) * 4294967297
     }
 }
 
 impl Pattern for i32 {
+    @inline
     fn pattern(x: i32) -> u64 {
         return u64(u32(x)) * 4294967297
     }
 }
 
 impl Pattern for u64 {
+    @inline
     fn pattern(x: u64) -> u64 {
         return x
     }
 }
 
 impl Pattern for i64 {
+    @inline
     fn pattern(x: i64) -> u64 {
         return u64(x)
     }
 }
 
 impl Pattern for f32 {
+    @inline
     fn pattern(x: f32) -> u64 {
         var held: f32 = x
         var bits: ptr<u32> = ptr<u32>(&held)
@@ -253,6 +274,7 @@ impl Pattern for f32 {
 }
 
 impl Pattern for f64 {
+    @inline
     fn pattern(x: f64) -> u64 {
         var held: f64 = x
         var bits: ptr<u64> = ptr<u64>(&held)
@@ -292,22 +314,29 @@ fn _fill_small(dst: ptr<u8>, p: u64, n: u64) {
 @data(n = 4096)
 @expect(vs_c <= 1.25)
 fn fill_bytes(dst: ptr<u8>, p: u64, n: u64) for x86_64 {
+    if (n >= 32) {
+        return tail _fill_long(dst, p, n)  // à part : seul ce chemin se sert des ymm (vzeroupper)
+    }
     if (n < 16) {
         return tail _fill_small(dst, p, n)
     }
     var d: ptr<u64> = ptr<u64>(dst)
-    if (n < 32) {
-        var e: ptr<u64> = ptr<u64>(u64(dst) + n - 16)
-        d[0] = p
-        d[1] = p
-        e[0] = p
-        e[1] = p
-        return
-    }
+    var e: ptr<u64> = ptr<u64>(u64(dst) + n - 16)
+    d[0] = p
+    d[1] = p
+    e[0] = p
+    e[1] = p
+}
+
+@data(n = 4096)
+fn _fill_long(dst: ptr<u8>, p: u64, n: u64) for x86_64 {
+    var d: ptr<u64> = ptr<u64>(dst)
     var v: i64x4 = splat(p)
     var dz: ptr<u64> = ptr<u64>(u64(dst) + n - 32)
     var words: u64 = ((n - 1) >> 6) << 3
     var i: u64 = 0
+    @expect(golden_cove: cycles_per_iter <= 1.2)
+    @expect(gracemont: cycles_per_iter <= 2.3)
     while (i < words) {
         d[i] = v
         d[i + 4] = v
@@ -330,6 +359,7 @@ fn fill_bytes(dst: ptr<u8>, p: u64, n: u64) for aarch64 {
     var dz: ptr<u64> = ptr<u64>(u64(dst) + n - 16)
     var at: ptr<u64> = d
     var blocks: u64 = (n - 1) >> 5
+    @expect(neoverse_n2: cycles_per_iter <= 1.4)
     while (blocks > 0) {
         at[0] = v
         at[2] = v
@@ -344,7 +374,7 @@ fn fill_bytes(dst: ptr<u8>, p: u64, n: u64) for aarch64 {
 
 fn fill(comptime T: Pattern, dst: ptr<T>, x: T, n: u64) {
     var p: u64 = T.pattern(x)
-    fill_bytes(ptr<u8>(dst), p, n * size_of(T))
+    return tail fill_bytes(ptr<u8>(dst), p, n * size_of(T))
 }
 
 // --- comparer, chercher ---------------------------------------------------------------------
@@ -352,7 +382,7 @@ fn fill(comptime T: Pattern, dst: ptr<T>, x: T, n: u64) {
 // L'ordre de a et b au premier élément qui diffère : -1 (a avant b), 1, ou 0 s'ils sont égaux
 fn compare(comptime T: type, a: ptr<T>, b: ptr<T>, n: u64) -> i64 {
     var i: u64 = 0
-    @vectorize
+    @vectorize(unroll = 4)
     while (i < n && a[i] == b[i]) {
         i += 1
     }
@@ -368,7 +398,7 @@ fn compare(comptime T: type, a: ptr<T>, b: ptr<T>, n: u64) -> i64 {
 // L'indice du premier élément égal à x
 fn find(comptime T: type, a: ptr<T>, n: u64, x: T) -> Option<u64> {
     var i: u64 = 0
-    @vectorize
+    @vectorize(unroll = 4)
     while (i < n && a[i] != x) {
         i += 1
     }

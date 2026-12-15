@@ -419,6 +419,15 @@ class A64Machine(_Machine):
         if m == "mvn" and isinstance(src, RegOp):
             got = _repack(self.vregs.get(src.info.canonical), 1)
             return None if got is None else (1, tuple(~v & 0xFF if isinstance(v, int) else None for v in got[1]))
+        if m in {"and", "orr"} and isinstance(src, RegOp) and isinstance(ops[2], RegOp):
+            x, y = (_repack(self.vregs.get(o.info.canonical), 1) for o in (src, ops[2]))
+            if x is None or y is None:
+                return None
+            pairs = zip(x[1], y[1], strict=True)
+            return 1, tuple(
+                (p & q if m == "and" else p | q) if isinstance(p, int) and isinstance(q, int) else None
+                for p, q in pairs
+            )
         if m == "shrn" and isinstance(src, RegOp) and isinstance(ops[2], ImmOp):
             wide = _LANE_SIZE[src.name.split(".")[-1]]
             shift, half = ops[2].value, (1 << (4 * wide)) - 1

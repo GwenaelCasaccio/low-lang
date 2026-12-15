@@ -352,3 +352,76 @@ def test_64_bit_elements_run(tmp_path: Path, target: str) -> None:
     outcomes, diags, _ = testing.run(path)
     assert not [d for d in diags if d.level is Level.ERROR], diags
     assert outcomes and all(o.ok for o in outcomes), outcomes
+
+
+def _everywhere(elem: str, unroll: int) -> str:
+    """find and compare for every length up to 150 and every place of the only different element."""
+    kind = f"@vectorize(unroll = {unroll})" if unroll > 1 else "@vectorize"
+    one, two = ("1.0", "2.0") if elem[0] == "f" else ("1", "2")
+    return f"""
+fn first_is(a: ptr<{elem}>, n: u64, x: {elem}) -> u64 {{
+    var i: u64 = 0
+    {kind}
+    while (i < n && a[i] != x) {{
+        i += 1
+    }}
+    return i
+}}
+
+fn same(a: ptr<{elem}>, b: ptr<{elem}>, n: u64) -> u64 {{
+    var i: u64 = 0
+    {kind}
+    while (i < n && a[i] == b[i]) {{
+        i += 1
+    }}
+    return i
+}}
+
+global EA: [{elem}; 152]
+global EB: [{elem}; 152]
+
+test "partout" {{
+    var k: u64 = 0
+    while (k < 152) {{
+        EA[k] = {one}
+        EB[k] = {one}
+        k += 1
+    }}
+    var n: u64 = 0
+    while (n <= 150) {{
+        EB[n] = {two}
+        assert(first_is(EB, n, {two}) == n)
+        assert(same(EA, EB, n) == n)
+        EB[n] = {one}
+        k = 0
+        while (k < n) {{
+            EB[k] = {two}
+            EB[n] = {two}
+            assert(first_is(EB, n, {two}) == k)
+            assert(same(EA, EB, n) == k)
+            EB[k] = {one}
+            EB[n] = {one}
+            k += 1
+        }}
+        n += 1
+    }}
+}}
+"""
+
+
+@pytest.mark.parametrize("target", ["x86_64", "aarch64"])
+@pytest.mark.parametrize("elem", ["u8", "i8", "i32", "u64", "f32", "f64"])
+@pytest.mark.parametrize("unroll", [1, 4])
+def test_every_length_and_place(tmp_path: Path, target: str, elem: str, unroll: int) -> None:
+    if target == "aarch64" and (shutil.which("qemu-aarch64") is None or shutil.which("aarch64-linux-gnu-gcc") is None):
+        pytest.skip("aarch64-linux-gnu-gcc ou qemu-aarch64 absent")
+    path = tmp_path / "all.cl"
+    path.write_text(f"target {target}\n{_everywhere(elem, unroll)}")
+    outcomes, diags, _ = testing.run(path)
+    assert not [d for d in diags if d.level is Level.ERROR], diags
+    assert outcomes and all(o.ok for o in outcomes), outcomes
+
+
+def test_unroll_is_1_2_or_4() -> None:
+    with pytest.raises(ParseError, match="1, 2 ou 4 vecteurs par test"):
+        compile_source(_everywhere("u8", 3))

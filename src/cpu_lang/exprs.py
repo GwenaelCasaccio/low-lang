@@ -1599,7 +1599,11 @@ KEEP_SIGNED = {"<": "ge", "<=": "g", ">": "le", ">=": "l", "==": "ne", "!=": "e"
 SETCC_SIGNED = {"<": "setl", "<=": "setle", ">": "setg", ">=": "setge", "==": "sete", "!=": "setne"}
 HORIZONTAL = {"hsum": "add", "hmax": "max", "hmin": "min"}  # across the lanes of a vector
 INT_LANES = {"i32": "f32", "i64": "f64"}  # integer lanes -> the floats whose comparison they hold
-INT_LANE_ELEMS = {"i32": ("u32", "i32"), "i64": ("u64", "i64")}  # integer lanes: the elements they load as is
+INT_LANE_ELEMS = {
+    "i32": ("u32", "i32"),
+    "i64": ("u64", "i64"),
+    "u8": ("u8", "i8"),
+}  # integer lanes: the elements they load as is
 BUILTINS = (*HORIZONTAL, "splat", "popcount", "mask")
 VEC_BITWISE = {"&": "vandps", "|": "vorps", "^": "vxorps"}
 INT_BITWISE = {"&": "vpand", "|": "vpor", "^": "vpxor"}  # integer lanes (AVX2)
@@ -2162,8 +2166,8 @@ class Lowerer:
             return  # an i32 / u32 into i32x8: vmovd + vpbroadcastd
         if splat and at.cls is RegClass.GPR and at.width == 64 and at.pointee is None and t.elem == "i64":
             return  # a u64 / i64 into i64x4: vmovq + vpbroadcastq
-        if splat and at.cls is RegClass.GPR and at.width == 8 and t.elem == "u8" and t.bits == 256:
-            return  # a u8 / i8 into u8x32: vmovd + vpbroadcastb
+        if splat and at.cls is RegClass.GPR and at.width == 8 and t.elem == "u8":
+            return  # a u8 / i8 into u8x32, u8x16: vmovd + vpbroadcastb
         if splat:
             if not at.scalar:
                 raise self.fail(
