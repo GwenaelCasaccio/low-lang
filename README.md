@@ -885,6 +885,26 @@ variable, passée ou rendue, c'est une erreur ; une closure passée ailleurs qu'
 `comptime f: fn(...)` aussi. Le nombre d'arguments et la signature d'une fonction nommée sont
 vérifiés contre `fn(...)`.
 
+### Structs génériques
+
+Une struct prend des types comme une union (#271) :
+
+```
+struct Vec(comptime T: type) { data: ptr<T>, len: u64, cap: u64 }
+struct Pair(comptime A: type, comptime B: type) { a: A, b: B }
+
+fn push(comptime T: type, v: mut ptr<Vec<T>>, x: T) { ... }    // push(u64, &v, 3)
+```
+
+Elle n'est jamais disposée : chaque type écrit (`Vec<u64>`, `Pair<u8, f64>`, `Vec<Option<u64>>`)
+crée son instance, une struct comme une autre, montrée par `cpu-lang layout` sous son nom écrit
+(`struct Pair<u8, f64> · 16 o · bourrage 7 o`). Une fonction sur `ptr<Vec<u64>>` donne
+exactement le code de la même fonction sur une struct écrite à la main. Un type écrit dans une
+expression est un seul mot, juste avant `)` : `size_of(Vec<u64>)`, `ptr<Vec<f32>>(p)` ;
+`(a<b) && (b>c)` reste une comparaison. `Vec` seul est refusé (`Vec est générique, écris Vec<T>
+avec des types`), comme une instance qui se contient par valeur (`Vec<u64> -> Vec<u64> ; un
+ptr<Vec<u64>> brise le cycle`).
+
 ### Option, Result et `?`
 
 `import std.option` déclare deux unions génériques, écrites en cpu-lang :
@@ -4980,6 +5000,8 @@ src/cpu_lang/
   direct ; `indirect_calls_per_iter == 0` (#58)
 - [x] Closures en `comptime f: fn(T) -> T` : `|x| [k] x * k` copiée sur place, captures écrites et
   par valeur, registres seulement, jamais échappée (#59)
+- [x] Structs génériques : `struct Vec(comptime T: type)`, une instance par type écrit, montrée par
+  `layout` ; `size_of(Vec<u64>)`, `ptr<Vec<u64>>(p)` (#271)
 - [x] Option / Result (`std.option`, unions génériques) en registres, `?` en branchement visible
   (`@branch(taken = 0.01)`), niches montrées par `layout` (#62)
 - [x] Emprunts légers : `dst: mut ptr<f32>`, `noalias` déduit et annoncé, double emprunt et emprunt

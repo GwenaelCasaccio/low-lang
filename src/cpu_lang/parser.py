@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import dataclasses
+import re
 from collections.abc import Iterable
 from dataclasses import dataclass
 from functools import cache
@@ -753,11 +754,11 @@ class _ToSyntax(Transformer[Token, s.Module]):
 
     def struct_decl(self, meta: Meta, ch: list[Any]) -> s.Struct:
         expects = tuple(c for c in ch if isinstance(c, s.Expect))
-        name, *fields = [c for c in ch if not isinstance(c, s.Expect)]
+        name, params, *fields = [c for c in ch if not isinstance(c, s.Expect)]
         names = [f[0] for f in fields]
         if len(set(names)) != len(names):
             raise ParseError(f"struct {name}: champ en double", meta.line, meta.column)
-        return s.Struct(str(name), tuple(fields), meta.line, expects)
+        return s.Struct(str(name), tuple(fields), meta.line, expects, params=params or ())
 
     def distinct_decl(self, meta: Meta, ch: list[Token]) -> s.Distinct:
         name, base = str(ch[0]), str(ch[1])
@@ -808,7 +809,7 @@ class _ToSyntax(Transformer[Token, s.Module]):
         names, kinds = [str(n) for n in ch[::2]], [str(k) for k in ch[1::2]]
         for n, k in zip(names, kinds, strict=True):
             if k != "type":
-                raise ParseError(f"comptime {n}: {k} : le paramètre d'une union générique est un type",
+                raise ParseError(f"comptime {n}: {k} : le paramètre d'une struct ou d'une union générique est un type",
                                  meta.line, meta.column)  # fmt: skip
         return tuple(names)
 
@@ -927,12 +928,20 @@ class _ToSyntax(Transformer[Token, s.Module]):
 
     def ptr_type(self, meta: Meta, ch: list[Token]) -> s.Name:
         _balanced(str(ch[0]), meta)
+        self._uses_in(str(ch[0]), meta)
         return s.Name(str(ch[0]))  # only meaningful for size_of / align_of (exprs.fold_sizes)
 
     def ptr_cast(self, meta: Meta, ch: list[Any]) -> s.Convert:
         head, arg = ch
         _balanced(str(head)[:-1], meta)
+        self._uses_in(str(head)[:-1], meta)
         return s.Convert(str(head)[:-1], arg)  # `ptr<f32>(` -> ptr<f32>
+
+    def _uses_in(self, kind: str, meta: Meta) -> None:
+        """`ptr<Vec<u64>>`, one token: Vec is a generic use, checked by generics.py."""
+        for base in re.findall(r"([A-Za-z_][A-Za-z0-9_]*)<", kind):
+            if base not in ("ptr", "slice"):
+                self._generic_uses().append((base, meta.line))
 
     def call(self, meta: Meta, ch: list[Any]) -> s.Expr:
         """A built-in (hsum(v), max(a, b)) or a call to a function of the program."""

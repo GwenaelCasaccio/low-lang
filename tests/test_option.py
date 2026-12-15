@@ -80,11 +80,12 @@ def test_an_arm_reads_its_own_variant() -> None:
 @pytest.mark.parametrize(
     ("change", "message"),
     [
-        (("val: Option<u64>", "val: Maybe<u64>"), "'Maybe<...>' : seuls ptr<T>, slice<T> et les unions génériques"),
+        (("val: Option<u64>", "val: Maybe<u64>"),
+         "'Maybe<...>' : seuls ptr<T>, slice<T> et les structs ou unions génériques"),
         (("val: Option<u64>", "val: Option<u64, u8>"), "Option<u64, u8> : Option prend 1 type(s) (T)"),
         (("val: Option<u64>", "val: Option<Thing>"), "Option<Thing> : 'Thing' n'est pas un type"),
         (("union Option(comptime T: type)", "union Option(comptime T: u64)"),
-         "le paramètre d'une union générique est un type"),
+         "le paramètre d'une struct ou d'une union générique est un type"),
     ],
 )  # fmt: skip
 def test_misuses_are_refused(change: tuple[str, str], message: str) -> None:

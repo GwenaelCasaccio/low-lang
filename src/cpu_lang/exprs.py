@@ -146,10 +146,10 @@ def _by_dependency(structs: list[s.Struct], errors: list[tuple[int, str]]) -> li
         if state.get(st.name) == 2:
             return
         if state.get(st.name) == 1:
-            cycle = " -> ".join((*path[path.index(st.name) :], st.name))
-            errors.append(
-                (st.line, f"struct {st.name}: se contient par valeur ({cycle}) ; un ptr<{st.name}> brise le cycle")
-            )
+            shown = {n: by_name[n].instance or n for n in (*path, st.name) if n in by_name}
+            cycle = " -> ".join(shown[n] for n in (*path[path.index(st.name) :], st.name))
+            name = shown[st.name]
+            errors.append((st.line, f"struct {name}: se contient par valeur ({cycle}) ; un ptr<{name}> brise le cycle"))
             return
         state[st.name] = 1
         for _, kind in st.fields if not st.union else ():
