@@ -477,3 +477,37 @@ cc (Ubuntu 15.2.0-16ubuntu1) 15.2.0 ; tailles : les @data du source.
 | `read_mixed` | 80 308 | 89 875 | 82 163 | 0.98 | <= 1.25 ✔ |
 | `read_long` | 119 394 | 118 152 | 119 583 | 1.01 | <= 1.25 ✔ |
 <!-- fin num · Gracemont -->
+
+<!-- float · Golden Cove -->
+### float · Golden Cove
+
+cc (Ubuntu 15.2.0-16ubuntu1) 15.2.0 ; tailles : les @data du source.
+
+| fonction | cpu-lang (cycles / appel) | C, gcc -O2 | C, gcc -O3 -ffast-math | rapport | contrat |
+|---|---:|---:|---:|---:|---|
+| `money` | 87 901 | 109 691 | 108 525 | 0.81 | <= 0.95 ✔ |
+| `unit` | 150 176 | 129 069 | 128 663 | 1.17 | <= 1.35 ✔ |
+| `wide` | 194 335 | 152 823 | 150 333 | 1.29 | <= 1.5 ✔ |
+| `many` | 209 646 | 244 432 | 244 817 | 0.86 | <= 1.05 ✔ |
+| `money_strtod` | 85 558 | 380 451 | 385 199 | 0.22 | <= 0.35 ✔ |
+| `unit_strtod` | 145 706 | 614 215 | 602 739 | 0.24 | <= 0.3 ✔ |
+| `wide_strtod` | 199 616 | 1 214 257 | 1 193 191 | 0.17 | <= 0.35 ✔ |
+| `many_strtod` | 179 616 | 713 823 | 715 350 | 0.25 | <= 0.6 ✔ |
+<!-- fin float · Golden Cove -->
+
+<!-- float · Gracemont -->
+### float · Gracemont
+
+cc (Ubuntu 15.2.0-16ubuntu1) 15.2.0 ; tailles : les @data du source.
+
+| fonction | cpu-lang (cycles / appel) | C, gcc -O2 | C, gcc -O3 -ffast-math | rapport | contrat |
+|---|---:|---:|---:|---:|---|
+| `money` | 95 546 | 109 567 | 109 981 | 0.87 | <= 1.05 ✔ |
+| `unit` | 178 882 | 160 364 | 159 733 | 1.12 | <= 1.3 ✔ |
+| `wide` | 243 981 | 204 799 | 203 017 | 1.20 | <= 1.4 ✔ |
+| `many` | 242 342 | 288 356 | 288 137 | 0.84 | <= 1 ✔ |
+| `money_strtod` | 95 643 | 536 223 | 538 453 | 0.18 | <= 0.3 ✔ |
+| `unit_strtod` | 178 466 | 793 282 | 793 978 | 0.22 | <= 0.35 ✔ |
+| `wide_strtod` | 243 792 | 1 599 596 | 1 589 369 | 0.15 | <= 0.3 ✔ |
+| `many_strtod` | 242 888 | 933 142 | 931 827 | 0.26 | <= 0.5 ✔ |
+<!-- fin float · Gracemont -->
