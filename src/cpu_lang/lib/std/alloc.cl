@@ -265,6 +265,7 @@ struct _Pair {
 global _CHURN: [u64; 1024]
 
 @data(n = 1000)
+@expect(vs_c <= 0.75)
 fn heap_churn(n: u64) -> u64 {
     var h: Heap
     heap_init_in(&h, ptr<u8>(&_CHURN[0]), 8192)

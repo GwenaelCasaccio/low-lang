@@ -14,12 +14,13 @@ from rich.console import Console
 from rich.text import Text
 
 from cpu_lang import advise as advise_mod
+from cpu_lang import against as against_mod
 from cpu_lang import bench as bench_mod
 from cpu_lang import calibrate as calibrate_mod
 from cpu_lang import codegen, equivalence, expand, mca, nolibc, parser, report, sema, variants
 from cpu_lang import profile as profile_mod
 from cpu_lang.ir import IrFunction, IrLoop, Level, Program
-from cpu_lang.report import print_bench, print_diagnostics, print_loop, print_same_as, print_whole
+from cpu_lang.report import print_against, print_bench, print_diagnostics, print_loop, print_same_as, print_whole
 from cpu_lang.sim import analyze_loop
 from cpu_lang.sim import predictor as predictors
 from cpu_lang.sim.frontend import Source
@@ -572,10 +573,22 @@ def bench(  # noqa: PLR0917 - typer maps parameters to CLI options
     ] = None,
     target: TargetOpt = None,
     overflow_check: OverflowOpt = False,
+    against: Annotated[
+        bool,
+        typer.Option(help="chaque fonction contre son équivalent C : ref/<module>.c à côté du fichier, même nom"),
+    ] = False,
+    markdown: Annotated[
+        Path | None, typer.Option(help="--against : écrire le tableau du module dans ce fichier (sa section)")
+    ] = None,
+    data: Annotated[
+        list[str] | None,
+        typer.Option("--data", "-d", help="valeur d'un paramètre pour la mesure, ex. n=65536 (sinon : @data)"),
+    ] = None,
 ) -> None:
     """Mesure sur le CPU réel et compare avec le simulateur.
 
-    `--uarch all` : sur un cœur de chaque type (P-core Golden Cove, E-core Gracemont)."""
+    `--uarch all` : sur un cœur de chaque type (P-core Golden Cove, E-core Gracemont).
+    `--against` : chaque fonction contre son équivalent C, et ses contrats `@expect(vs_c <= r)`."""
     if method not in ("auto", "pmu", "tsc"):
         err.print(f"[bold red]erreur:[/] --method attend auto, pmu ou tsc (reçu '{method}')")
         raise typer.Exit(2)
@@ -594,6 +607,10 @@ def bench(  # noqa: PLR0917 - typer maps parameters to CLI options
         err.print("[bold red]erreur:[/] --sizes attend deux entiers, ex. 1024,4096")
         raise typer.Exit(2) from None
     pmu = method == "pmu" or (method == "auto" and bench_mod.pmu_available())
+    values = _data_values(data)
+    if values:  # the measurement's own sizes: an appel of 4096 elements is too short for the TSC
+        programs = {k: _with_values(p, values) for k, p in programs.items()}
+        program = _with_values(program, values)
     chosen = [
         fn
         for fn in program.functions
@@ -606,6 +623,13 @@ def bench(  # noqa: PLR0917 - typer maps parameters to CLI options
     if function is not None and not chosen:
         err.print(f"[bold red]erreur:[/] pas de fonction '{function}'")
         raise typer.Exit(2)
+    if against:  # only what has a C equivalent (or a contract against one: an error if it has none)
+        reference = against_mod.reference_for(file)
+        if not reference.exists():
+            err.print(f"[bold red]erreur:[/] --against : pas de référence C, {reference}")
+            raise typer.Exit(2)
+        defined = against_mod.c_functions(reference)
+        chosen = [fn for fn in chosen if fn.name in defined or fn.vs_c]
     results: list[bench_mod.BenchResult] = []
     wholes: list[bench_mod.WholeResult] = []
     for core in cores:
@@ -636,11 +660,101 @@ def bench(  # noqa: PLR0917 - typer maps parameters to CLI options
                     raise typer.Exit(1) from e
                 err.print(f"[dim]{fn.name} : non mesurée ({e})[/]")
     same = _measured_same_as(programs, cores, wholes, reps=reps or 20, trials=trials or 10)
+    versus = _measured_against(file, programs, wholes, reps=reps or 20, trials=trials or 10) if against else []
+    compared = {(r.function, r.key) for r in versus}
+    missing = [  # a contract nobody measured is not a contract that holds
+        f"{f.name} ({core.name})"
+        for core in cores
+        for f in programs[core.key].functions
+        if against
+        and any(f.name == c.name for c in chosen)
+        and against_mod.contracts_for(f.vs_c, core.key)
+        and (f.name, core.key) not in compared
+    ]
     print_bench(console, results)
     print_whole(console, wholes)
     print_same_as(console, same)
-    if not all(r.ok for r in same):
+    print_against(console, versus)
+    if markdown is not None and versus:
+        module = f"std.{file.stem}"
+        sizes_used = ", ".join(data or []) or "les @data du source"
+        conditions = f"{bench_mod.c_compiler(program.target)} ; tailles : {sizes_used}."
+        for core_name in dict.fromkeys(r.core for r in versus):
+            rows = [r for r in versus if r.core == core_name]
+            section = against_mod.markdown(module, core_name, rows, conditions)
+            against_mod.write_section(markdown, module, core_name, section)
+        console.print(f"[green]✔[/] {markdown}")
+    if missing:
+        err.print(f"[bold red]erreur:[/] contrat vs_c non vérifié, appel non mesuré : {', '.join(missing)}")
+    if missing or not all(r.ok for r in same) or not all(r.ok for r in versus):
         raise typer.Exit(1)
+
+
+def _data_values(items: list[str] | None) -> dict[str, int]:
+    """--data name=value, as many as given."""
+    values: dict[str, int] = {}
+    for item in items or []:
+        name, sep, raw = item.partition("=")
+        try:
+            values[name.strip()] = int(raw, 0)
+        except ValueError:
+            sep = ""
+        if not sep:
+            err.print(f"[bold red]erreur:[/] --data attend nom=valeur, reçu '{item}'")
+            raise typer.Exit(2)
+    return values
+
+
+def _with_values(program: Program, values: dict[str, int]) -> Program:
+    """Each function given these parameter values, where it has such a parameter."""
+    for fn in program.functions:
+        named = {(k.replace(".len", "_len") if k.endswith(".len") else k): v for k, v in values.items()}  # a slice
+        mine = {k: v for k, v in named.items() if k.split(".")[0] in fn.params}
+        if mine:
+            fn.data = {**fn.data, **mine}
+    return program
+
+
+def _measured_against(
+    file: Path, programs: dict[str, Program], wholes: list[bench_mod.WholeResult], *, reps: int, trials: int
+) -> list[against_mod.Against]:
+    """--against: each measured function beside its C reference (ref/<module>.c), on the same CPU,
+    in turn, ROUNDS times, each keeping its best."""
+    reference = against_mod.reference_for(file)
+    defined = against_mod.c_functions(reference)
+    out: list[against_mod.Against] = []
+    for r in wholes:
+        key = r.report.uarch.key
+        fn = programs[key].function(r.function)
+        assert fn is not None
+        if r.function not in defined:
+            if fn.vs_c:
+                err.print(f"[bold red]erreur:[/] {r.function} : @expect(vs_c ...) mais rien de ce nom dans {reference}")
+                raise typer.Exit(1)
+            continue
+        mine, theirs, fast = [r.cycles_per_call], list[float](), list[float]()
+        try:
+            for k in range(against_mod.ROUNDS):
+                with console.status(f"{r.function} contre C, CPU {r.cpu}, tour {k + 1}..."):
+                    for out_list, quick in ((theirs, False), (fast, True)):
+                        out_list.append(
+                            bench_mod.measure_c(
+                                programs[key], fn, reference, reps=reps, trials=trials, cpu=r.cpu, fast=quick
+                            )
+                        )
+                    if k + 1 < against_mod.ROUNDS:
+                        again = bench_mod.measure_whole(
+                            programs[key], fn, r.report.uarch, reps=reps, trials=trials, cpu=r.cpu
+                        )
+                        mine.append(again.cycles_per_call)
+        except bench_mod.BenchError as e:
+            err.print(f"[bold red]erreur:[/] {r.function} contre C : {e}")
+            raise typer.Exit(1) from e
+        contracts = against_mod.contracts_for(fn.vs_c, key)
+        out.append(
+            against_mod.Against(r.function, r.report.uarch.name, key, min(mine), min(theirs), min(fast), contracts)
+        )
+    return out
 
 
 def _measured_same_as(

@@ -2071,6 +2071,7 @@ def lower(f: s.Function, signatures: dict[str, s.Function], globals_: dict[str, 
     )  # fmt: skip
     ir.sites = f.sites
     ir.same_as = f.same_as
+    ir.vs_c = tuple(e for e in f.expects if e.metric == "vs_c")
     ir.cold = [
         (b[0].name, b[-1].name) for b in fn.cold_blocks if isinstance(b[0], IrLabel) and isinstance(b[-1], IrLabel)
     ]

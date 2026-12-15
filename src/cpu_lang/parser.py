@@ -115,6 +115,7 @@ def _parser() -> Lark:
     return Lark(grammar, parser="lalr", propagate_positions=True, maybe_placeholders=True)
 
 
+VS_C = "vs_c"  # @expect(vs_c <= 1.05) before fn: the call against its C reference (bench --against)
 BRANCH_METRICS = ("mispredict_rate", "true_rate")  # @branch(mispredict_rate <= 0.02): per execution
 SIZE_WORDS = frozenset({"byte", "word", "dword", "qword", "xmmword", "ymmword", "zmmword"})  # [rsp]: an access size
 
@@ -455,9 +456,12 @@ class _ToSyntax(Transformer[Token, s.Module]):
             raise ParseError('assert : seulement dans un bloc test (test "nom" { ... })', line, 1)
         looped = _tail_to(body, str(name))  # its loop: return tail to itself (tailcall.py)
         for e in expects:
-            if e.metric != "in_register" and not looped:
-                raise ParseError(f"@expect({e}) avant fn : seulement in_register(...), ou un contrat de la boucle "
-                                 "d'un return tail ; les autres se placent avant une boucle", e.line, 1)  # fmt: skip
+            if e.metric == VS_C and (e.op not in ("<=", "<") or e.word):
+                raise ParseError(f"@expect({e}) : vs_c, le rapport cpu-lang / C, se borne par <= ou < (vs_c <= 1.05)",
+                                 e.line, 1)  # fmt: skip
+            if e.metric not in ("in_register", VS_C) and not looped:
+                why = "seulement in_register(...), vs_c, ou un contrat de la boucle d'un return tail"
+                raise ParseError(f"@expect({e}) avant fn : {why} ; les autres se placent avant une boucle", e.line, 1)
         if gen is not None and ret is None:
             raise ParseError(f"gen fn {name} : écris le type de ce que rend yield, `-> u64`", meta.line, 1)
         if entry:

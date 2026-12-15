@@ -32,6 +32,7 @@ fn str_len(s: ptr<u8>) -> u64 {
 }
 
 @data(a.len = 4096, b.len = 4096, a = const(7), b = const(7))
+@expect(vs_c <= 1.25)
 fn str_eq(a: slice<u8>, b: slice<u8>) -> bool {
     var same: bool = 0
     if (a.len == b.len) {
@@ -49,6 +50,7 @@ fn str_eq(a: slice<u8>, b: slice<u8>) -> bool {
 
 // FNV-1a : h = (h ^ octet) * 1099511628211, depuis 14695981039346656037
 @data(s.len = 4096, s = uniform(0, 255))
+@expect(vs_c <= 1.1)
 fn str_hash(s: slice<u8>) -> u64 {
     var h: u64 = 14695981039346656037
     var i: u64 = 0
@@ -66,6 +68,7 @@ fn str_hash(s: slice<u8>) -> u64 {
 // l'indice du premier octet c, ou s.len s'il n'y en a pas ; 32 octets par test (vpcmpeqb +
 // vpmovmskb + tzcnt), les derniers (moins de 32) un par un
 @data(s.len = 4096, s = const(1), c = 0)
+@expect(vs_c <= 1.25)
 fn str_find(s: slice<u8>, c: u8) -> u64 {
     var i: u64
     @expect(golden_cove: cycles_per_iter <= 2.0)

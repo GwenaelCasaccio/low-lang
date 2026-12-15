@@ -112,6 +112,21 @@ jobs:
             grep -E "^ +[a-z_]+ +Neoverse|non mesurée" bench.txt
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
+          # une fonction peut ne pas se mesurer, le harnais doit compiler
+          ! grep "compilation du harnais échouée" bench.txt
+      - name: La std contre C (gcc -O2 et -O3 -ffast-math, natifs), contrats vs_c
+        run: |
+          # reduce et vec : des vecteurs de 256 bits, pas de version NEON (#277, #278)
+          status=0
+          for m in "mem -d n=65536" \
+                   "str -d a.len=65536 -d b.len=65536 -d s.len=65536" "alloc"; do
+            set -- $m
+            name=$1; shift
+            COLUMNS=200 uv run cpu-lang bench "src/cpu_lang/lib/std/$name.cl" --target aarch64 --against "$@" \
+              --markdown std-contre-c.md || { echo "échec : std.$name"; status=1; }
+          done
+          cat std-contre-c.md >> "$GITHUB_STEP_SUMMARY"
+          exit $status
 
   demo:
     name: démo (simulation des exemples)

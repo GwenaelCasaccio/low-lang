@@ -67,3 +67,13 @@ run = [
     "uv run cpu-lang explore examples/gemm.cl -f kernel --set MR=2,4,6,8 --set NR=2,3 --per MR*NR",
     "uv run cpu-lang sim examples/frontend.cl --no-strict -t 0 --uarch gracemont",
 ]
+
+[tasks.std-contre-c]
+description = "Mesure la std contre C sur les cœurs de la machine, et régénère docs/std-contre-c.md (#274)"
+run = [
+    "uv run cpu-lang bench src/cpu_lang/lib/std/reduce.cl --against --method tsc --uarch all -d n=65536 --markdown docs/std-contre-c.md",
+    "uv run cpu-lang bench src/cpu_lang/lib/std/vec.cl --against --method tsc --uarch all -d n=65536 --markdown docs/std-contre-c.md",
+    "uv run cpu-lang bench src/cpu_lang/lib/std/mem.cl --against --method tsc --uarch all -d n=65536 --markdown docs/std-contre-c.md",
+    "uv run cpu-lang bench src/cpu_lang/lib/std/str.cl --against --method tsc --uarch all -d a.len=65536 -d b.len=65536 -d s.len=65536 --markdown docs/std-contre-c.md",
+    "uv run cpu-lang bench src/cpu_lang/lib/std/alloc.cl --against --method tsc --uarch all --markdown docs/std-contre-c.md",
+]
