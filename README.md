@@ -3734,6 +3734,10 @@ var q: ptr<i64> = &p[i].value      // d'un champ ; &p[i] : d'un élément ; &G :
   `mov [d + __c15_0*8], x`). Dans la condition d'une boucle, il est relu à chaque test. Après
   `&&` ou `||`, c'est une erreur : `i < n && a[idx[i]] > 0` lirait `idx[i]` avant de savoir
   que `i < n`.
+- **somme d'indices** (`a[i + j]`, `a[i + j - 1]`, `a[i - j]`, #387) : une adresse x86 n'a qu'un
+  index en plus de sa base, donc la somme est calculée à l'adresse même (`lea t, [i + j]`, puis
+  `[a + t*4]`), une fois par instruction : `a[i + j] += 5` additionne une fois. Elle ne lit pas la
+  mémoire : elle est permise après `&&`.
 - **un appel rangé ailleurs que dans une variable** (`v[0].len = f(x)`, `w.data = alloc(n)`) :
   l'appel est fait d'abord, dans sa variable, puis le résultat est stocké.
 

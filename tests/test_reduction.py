@@ -196,7 +196,6 @@ int main(void) {
         ("    var s: f32x8 = 0\n    var i: u64 = 0\n    s += c[i]", "'c' n'est pas un pointeur typé"),
         ("    var s: f64x4 = 0\n    var i: u64 = 0\n    s += a[i]", "'a[i]' est f32, l'expression est f64x4"),
         ("    var t: u64 = 0\n    var i: u64 = 0\n    t += a[i]", "convertis avec u64(a[i])"),
-        ("    var t: u64 = 0\n    var i: u64 = 0\n    var j: u64 = 0\n    t += q[i + j]", "un seul indice variable"),
         ("    var s: f32\n    var v: f64x4 = 0\n    s = hsum(v)", "hsum(v) est un f64 scalaire"),
         ("    var s: f32\n    var v: f32x8 = 0\n    s = v", "'v' est f32x8, l'expression est f32"),
     ],
