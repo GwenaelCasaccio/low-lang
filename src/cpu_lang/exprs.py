@@ -905,6 +905,7 @@ def allocate(
     weight = usage(f)
     order = {d.name: k for k, (d, _) in enumerate(auto)}
     hints = _return_hints(f)  # rax / xmm0: a result of a call, or the value returned
+    raw = {n for st in walk(f.body) if isinstance(st, s.Instr) for o in st.operands for n in _names(o)}
     copies = _copies(f)  # `var a = ptr<f32>(raw)`: a may take the register of raw if raw dies there
 
     at_calls = set(live.calls) if live is not None else set()
@@ -961,7 +962,8 @@ def allocate(
             regs = [c for c in caller if c not in kept]
         got, failed = color(wanted, regs, taken[cls])
         if failed:  # the most used first (uses inside loops weigh more; at equal use, the first declared)
-            ranked = sorted(wanted, key=lambda n: (-weight.get(n, 0.0), order[n]))
+            # those that a written instruction names before all: it takes registers only
+            ranked = sorted(wanted, key=lambda n: (n not in raw, -weight.get(n, 0.0), order[n]))
             got, failed = color(ranked, regs, taken[cls])
 
         def to_callee(failed: list[str], cls: RegClass = cls) -> dict[str, str]:
@@ -1387,8 +1389,9 @@ def live_ranges(f: s.Function, noreturn: frozenset[str] = frozenset()) -> LiveRa
     unless the variable is not used before the loop and, in the loop, is first written by a
     statement that runs at every iteration (not under an if), and the loop has no break or
     continue of its own (they could skip that write): then each iteration starts it afresh.
-    None when the function has labels or jumps of its own: every variable is then live
-    everywhere."""
+    A `jmp` to a label further down (what @inline makes of a return in a loop) skips statements,
+    like a break out of every loop around it: the ranges, intervals of positions, still hold.
+    None when the function has any other jump: every variable is then live everywhere."""
     occurrences: dict[str, list[tuple[int, bool, tuple[int, ...]]]] = {}  # (position, pure write, path)
     for p in f.params:
         occurrences[p.name] = [(0, True, ())]
@@ -1399,11 +1402,14 @@ def live_ranges(f: s.Function, noreturn: frozenset[str] = frozenset()) -> LiveRa
     divs: list[int] = []
     dividing = {id(st) for st in int_divisions(f)}
     jumpy: set[int] = set()  # loops with their own break / continue
+    left: set[int] = set()  # loops that a jmp leaves: only what is read after them sees the skipped writes
     declared: dict[str, int] = {}
     pos = 1
     path: list[int] = []
     loop_ids: set[int] = set()
     ids = 0
+    ahead: set[str] = set()  # the labels jumped to, not met yet
+    placed: set[str] = set()
 
     def touch(names: Iterator[str], *, write: bool = False) -> None:
         for n in names:
@@ -1435,8 +1441,14 @@ def live_ranges(f: s.Function, noreturn: frozenset[str] = frozenset()) -> LiveRa
         for st in stmts:
             positions[id(st)] = pos
             match st:
-                case s.Label() | s.Goto():
+                case s.Label(name=name):
+                    placed.add(name)
+                    ahead.discard(name)
+                case s.Goto():
                     return False
+                case s.Instr("jmp", (s.Name(name),)) if name not in placed:
+                    ahead.add(name)
+                    left.update(k for k in path if k in loop_ids)
                 case s.Instr(mnemonic=m) if m == "jmp" or m.startswith("j"):
                     return False
                 case s.Instr(operands=ops):
@@ -1504,12 +1516,12 @@ def live_ranges(f: s.Function, noreturn: frozenset[str] = frozenset()) -> LiveRa
             pos += 1
         return True
 
-    if not visit(f.body):
+    if not visit(f.body) or ahead:  # ahead: a jump out of the function, or a register
         return None
 
     def fresh_each_iteration(occ: list[tuple[int, bool, tuple[int, ...]]], loop: int) -> bool:
         start, end = loops[loop]
-        if loop in jumpy or any(p < start for p, _, _ in occ):
+        if loop in jumpy or any(p < start or (p > end and loop in left) for p, _, _ in occ):
             return False
         inside = [o for o in occ if start <= o[0] <= end]
         if not inside:
@@ -2095,7 +2107,10 @@ class Lowerer:
             raise self.fail(f"'{self.origin}': plus de registre libre pour l'indice {name} × {scale}")
         self.index_temps.append(reg)
         t = RegOp(reg)
-        src = self.operand(s.Name(name))
+        src = self.operand(self.fn.unspill(s.Name(name)))
+        if not isinstance(src, RegOp):  # in memory (spill): loaded first, lea only reads registers
+            self.raw("mov", t, src)
+            src = t
         for k in (2, 4, 8, 3, 5, 9):
             rest = scale // k
             if scale % k == 0 and rest in (1, 2, 4, 8) and isinstance(src, RegOp):

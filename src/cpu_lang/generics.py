@@ -138,6 +138,7 @@ def instantiate(module: s.Module, builtin: frozenset[str]) -> s.Module:
     types = builtin | {st.name for st in module.structs} | {e.name for e in module.enums}
     types |= {d.name for d in module.distincts}
     scalars = builtin | {e.name for e in module.enums} | {d.name for d in module.distincts}
+    structs = {st.name: st for st in module.structs if st.params}
     plain = {f.name: f for f in [*module.functions, *module.externs] if f.name not in generic}
     interfaces, methods, implemented = _impls(module, types)
     plain |= {f.name: f for impl in module.impls for f in impl.functions}
@@ -181,7 +182,7 @@ def instantiate(module: s.Module, builtin: frozenset[str]) -> s.Module:
                 raise GenericError(f"{name} : plus de {MAX_INSTANCES} instances (une récursion sur les types ?)", line)
             mapping = dict(zip(params, args, strict=True))
             bounds = {p.name: interfaces.get(p.kind) for p in g.params if p.generic}
-            made[new] = _substituted(g, new, mapping, bounds, fns, scalars=scalars)
+            made[new] = _substituted(g, new, mapping, bounds, fns, scalars=scalars, structs=structs)
             pending.append(new)
         return new
 
@@ -654,12 +655,14 @@ def _substituted(
     fns: dict[str, _Fn],
     *,
     scalars: frozenset[str] | set[str],
+    structs: dict[str, s.Struct],
 ) -> s.Function:
     """g with its type parameters written as `mapping` says, without them: the instance `name`.
     `T.area(...)`, T bound by an interface: the type's method, Circle__area. `f(e)`, f a
     comptime function: its function, the closure copied in place (`inline`), its captures
     passed as the instance's extra parameters `f__k`. `@copy d[i] = x`, d a ptr<T>: a struct
-    copied on purpose, a plain assignment when T is one of `scalars`."""
+    copied on purpose, a plain assignment when T is one of `scalars` (`structs`: the generic ones,
+    for a field of type T)."""
     words = re.compile(r"(?<![A-Za-z0-9_.])(" + "|".join(map(re.escape, mapping)) + r")(?![A-Za-z0-9_])")
 
     def kind(text: str) -> str:
@@ -668,8 +671,14 @@ def _substituted(
     written = _decls(g.body, {p.name: p.kind for p in g.params})
 
     def one_value(target: object) -> bool:
-        """d[i] of a ptr<T>, or a variable of type T, with T a scalar."""
-        if isinstance(target, s.Index) and target.field is None:
+        """d[i] of a ptr<T>, d[i].key of a ptr<Slot<T, V>>, or a variable of type T, with T a scalar."""
+        if isinstance(target, s.Index) and target.field is not None:
+            held = written.get(target.base, "").removeprefix("ptr<").removesuffix(">")
+            st = structs.get(held.split("<", 1)[0])
+            args = held.partition("<")[2].removesuffix(">").split(", ")
+            fld = dict(st.fields).get(target.field, "") if st is not None else ""
+            held = dict(zip(st.params, args, strict=False)).get(fld, "") if st is not None else ""
+        elif isinstance(target, s.Index):
             held = written.get(target.base, "").removeprefix("ptr<").removesuffix(">")
         else:
             held = written.get(target.ident, "") if isinstance(target, s.Name) else ""
@@ -704,6 +713,8 @@ def _substituted(
             return dataclasses.replace(node, fn=f"{mapping[param]}__{method}", args=sub(node.args))  # type: ignore[arg-type]
         if isinstance(node, s.Name) and node.ident in mapping:
             return s.Name(mapping[node.ident])  # size_of(T), or a type passed on: sum(T, a, n)
+        if isinstance(node, s.Name) and "<" in node.ident:  # size_of(Slot<K, V>), size_of(ptr<T>)
+            return s.Name(kind(node.ident))
         if isinstance(node, s.FnCall) and node.fn in mapping:  # T(x): a conversion
             if len(node.args) != 1:
                 raise GenericError(f"{node}: {node.fn} est un type, une conversion prend un argument", g.line)

@@ -43,6 +43,36 @@ fn through(p: ptr<S>, x: u64) {
     q[0].b += 1
 }
 
+// copied in place, with an instruction (fields.py then removes the copies around it)
+@inline
+fn low(x: u64) -> u64 for x86_64 {
+    var k: u64
+    tzcnt k, x
+    return k
+}
+
+@inline
+fn low(x: u64) -> u64 for aarch64 {
+    var k: u64
+    rbit k, x
+    clz k, k
+    return k
+}
+
+// a return in a loop: the copy has a jump
+@inline
+fn seek(x: u64, y: u64) -> u64 {
+    var i: u64 = 0
+    while (i < 4) {
+        var bit: u64 = (x >> i) & 1
+        if (bit == 1) {
+            return i + y
+        }
+        i += 1
+    }
+    return x
+}
+
 fn one(p: ptr<u64>) {
     p[0] = p[0] * 2 + 1
 }
@@ -131,7 +161,8 @@ class _Program:
     def call(self) -> tuple[list[str], Run]:
         r, v = self.r, self.r.choice("vw")
         t, e1 = self.value()
-        kind = r.randrange(5)
+        kind = r.randrange(7)
+        t2, e2 = self.value()
         target = r.choice(["x", "y", f"{v}.a", f"{v}.b"])
 
         def bump(e: Env, x: int) -> int:
@@ -151,11 +182,16 @@ class _Program:
                 if x > 7:
                     bump(e, x)
                 e[v + "b"] = (e[v + "b"] + 1) & MASK
+            elif kind == 5:
+                e[target.replace(".", "")] = (x & -x).bit_length() - 1 if x else 64
+            elif kind == 6:
+                bit = next((i for i in range(4) if x >> i & 1), None)
+                e[target.replace(".", "")] = x if bit is None else (bit + e2(e)) & MASK
             else:
                 e[v + "b"] = (e[v + "b"] * 2 + 1) & MASK
 
         text = [f"bump(&{v}, {t})", f"{target} = bump(&{v}, {t})", f"{target} = look(&{v})", f"through(&{v}, {t})",
-                f"one(&{v}.b)"][kind]  # fmt: skip
+                f"one(&{v}.b)", f"{target} = low({t})", f"{target} = seek({t}, {t2})"][kind]  # fmt: skip
         return [text], run
 
     def block(self, depth: int, inside: bool) -> tuple[list[str], Run]:

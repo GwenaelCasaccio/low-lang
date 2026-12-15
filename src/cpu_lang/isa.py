@@ -270,6 +270,10 @@ CONDITIONS = [j[1:] for j in JCC]
 TABLE |= {f"set{c}": _sem(arity=(1,), reads_flags=True) for c in CONDITIONS}
 TABLE |= {f"cmov{c}": _sem(arity=(2,), dest_read=True, reads_flags=True) for c in CONDITIONS}
 
+# Written by hand, they write their first operand only and read the others (both targets): what
+# fields.py and the variables kept in memory need to know. Any other may write several.
+ONE_RESULT = frozenset({"vpcmpeqb", "vpmovmskb", "tzcnt", "cmeq", "cmhs", "shrn", "fmov", "rbit", "clz"})
+
 STACK = frozenset({"push", "pop", "call", "ret"})  # implicit rsp-relative memory access
 # aarch64: b.cc reads the flags (NZCV) of the last cmp / tst / fcmp
 A64_CONDITIONS = ("eq", "ne", "lo", "hs", "ls", "hi", "lt", "ge", "le", "gt", "mi", "pl", "vs", "vc")

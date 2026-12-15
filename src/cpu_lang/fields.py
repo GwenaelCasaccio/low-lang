@@ -27,11 +27,14 @@ v.data does not change: such copies would take the registers the fields have jus
 
 from __future__ import annotations
 
+import collections
 import dataclasses
+import re
 from collections.abc import Iterator
 from dataclasses import dataclass, field
 from typing import Any
 
+from cpu_lang import isa
 from cpu_lang import syntax as s
 from cpu_lang.exprs import STRUCTS, walk
 
@@ -42,6 +45,10 @@ _LEAVES = (s.Assign, s.VarDecl, s.CallStmt, s.Return, s.Break, s.Continue, s.Ove
 
 
 def promote(module: s.Module) -> s.Module:
+    module = dataclasses.replace(
+        module,
+        functions=[_merged(_without_copies(f)) if _copied_instructions(f) else f for f in module.functions],
+    )
     if not STRUCTS:
         return module
     candidates = [f for f in module.functions if _structs(f)]
@@ -466,6 +473,29 @@ class _Rewriter:
 # --- the copies left ---------------------------------------------------------------------------------
 
 
+def _copied_instructions(f: s.Function) -> bool:
+    """An @inline function with written instructions was copied here (`_map_same.1.m`): they take
+    registers only, so none to lose to the copies of its parameters. Jumps go forward only."""
+    placed: set[str] = set()
+    found = False
+    for st in walk(f.body):
+        match st:
+            case s.Goto() | s.LabelTable():
+                return False
+            case s.Label(name=name):
+                placed.add(name)
+            case s.Instr(mnemonic=m, operands=ops) if m.startswith("j"):
+                if m != "jmp" or not isinstance(ops[0], s.Name) or ops[0].ident in placed:
+                    return False
+            case s.Instr(operands=ops):
+                found = found or any(re.search(r"\.\d+\.", n) for n in _operands(ops))
+    return found
+
+
+def _operands(ops: tuple[s.Operand, ...]) -> set[str]:
+    return {o.ident for o in ops if isinstance(o, s.Name)}
+
+
 def _without_copies(f: s.Function) -> s.Function:
     """`var y: T = x`, y never written again and not read once x has changed: x in its place."""
     kinds = {p.name: p.kind for p in f.params}
@@ -475,7 +505,7 @@ def _without_copies(f: s.Function) -> s.Function:
         if isinstance(st, s.VarDecl):
             declared.append(st.name)
             kinds[st.name] = st.kind
-        elif isinstance(st, s.Assign):
+        elif isinstance(st, (s.Assign, s.Instr)):
             written |= _written(st)
     once = {n for n in declared if declared.count(n) == 1} - _addressed(f.body)
 
@@ -510,10 +540,113 @@ def _without_copies(f: s.Function) -> s.Function:
     return dataclasses.replace(f, body=block(f.body))
 
 
+def _merged(f: s.Function) -> s.Function:
+    """The other copies, of results: `var t ; tzcnt t, m ; x = t`, t used nowhere else: x in its
+    place. And a comparison read by the next if only: `c = a == b ; if (c != 0)`, `if (a == b)`."""
+
+    def block(stmts: tuple[s.Stmt, ...]) -> tuple[s.Stmt, ...]:
+        out: list[s.Stmt] = []
+        for given in stmts:
+            st = given
+            match st:
+                case s.If(cond=s.Cond(s.Imm(a), "==", s.Imm(b))) if a == b:  # while (1 == 1)
+                    out += block(st.then)
+                    continue
+                case s.If():
+                    st = dataclasses.replace(st, then=block(st.then), orelse=block(st.orelse))
+                case s.Loop():
+                    st = dataclasses.replace(st, body=block(st.body), latch=block(st.latch))
+                case s.Match():
+                    st = dataclasses.replace(
+                        st, arms=tuple(dataclasses.replace(a, body=block(a.body)) for a in st.arms)
+                    )
+                case s.Assign(target=s.Name(x), op="", value=s.Name(t)) | s.VarDecl(name=x, init=s.Name(t), pin=None):
+                    if (window := result_of(out, t, x)) is not None:
+                        out[window:] = renamed(out[window:], t, x, st)
+                        continue
+            if isinstance(st, s.If) and out and (cond := compared(out[-1], st)) is not None:
+                st = dataclasses.replace(st, cond=cond)
+                out.pop()
+            out.append(st)
+        return tuple(out)
+
+    def result_of(out: list[s.Stmt], t: str, x: str) -> int | None:
+        """Where t is declared in out, if all its uses are after that and x is not there."""
+        at = next((k for k, st in enumerate(out) if isinstance(st, s.VarDecl) and st.name == t), None)
+        if at is None or t in fixed or x in fixed or kinds.get(t) != kinds.get(x):
+            return None
+        window = tuple(out[at:])
+        if _mentions(window, t) + 1 != total[t] or _mentions(window, x):
+            return None
+        return None if any(isinstance(i, (s.Label, s.Instr)) and _jumps(i) for i in walk(window)) else at
+
+    def renamed(window: list[s.Stmt], t: str, x: str, copy: s.Stmt) -> list[s.Stmt]:
+        first, rest = window[0], _substituted(tuple(window[1:]), t, x)
+        assert isinstance(first, s.VarDecl)
+        total[x] += total[t] - 1  # t's, but the copy's
+        if not isinstance(copy, s.VarDecl):  # nor the copy's write of x, unless t's value becomes one
+            total[x] -= first.init is None
+        if isinstance(copy, s.VarDecl):
+            return [dataclasses.replace(first, name=x), *rest]
+        return [*([s.Assign(s.Name(x), "", first.init, first.line)] if first.init is not None else []), *rest]
+
+    def compared(before: s.Stmt, st: s.If) -> s.CondExpr | None:
+        uses = 1
+        if isinstance(before, s.Assign) and isinstance(before.target, s.Name) and not before.op:
+            before, uses = s.VarDecl(before.target.ident, "bool", before.line, init=before.value), 2
+        match before, st.cond:
+            case (
+                s.VarDecl(name=c, init=s.BinOp(op, s.Name() as a, s.Name() | s.Imm() as b), pin=None),
+                s.Cond(s.Name(read), "!=", s.Imm(0)),
+            ) if c == read and total[c] == uses and op in s.COMPARISONS:
+                signed = (kinds.get(a.ident) or "").startswith("i")
+                return None if c in fixed or signed or kinds.get(a.ident) not in _PLAIN else s.Cond(a, op, b, st.line)
+        return None
+
+    kinds = {p.name: p.kind for p in f.params}
+    fixed = _addressed(f.body)
+    for st in walk(f.body):
+        if isinstance(st, s.VarDecl):
+            if st.name in kinds:
+                fixed.add(st.name)
+            kinds[st.name] = st.kind
+    total: collections.Counter[str] = collections.Counter()
+    _tally(f.body, total)
+    return dataclasses.replace(f, body=block(f.body))
+
+
+_PLAIN = {"u64", "u32", "u16", "u8"}
+
+
+def _jumps(st: s.Stmt) -> bool:
+    return isinstance(st, s.Label) or (isinstance(st, s.Instr) and st.mnemonic.startswith("j"))
+
+
+def _tally(node: Any, into: collections.Counter[str]) -> None:
+    """How many times each name is read or written (a declaration without a value not counted)."""
+    match node:
+        case s.Name(ident):
+            into[ident] += 1
+        case s.Index(base=base) | s.Range(base=base):
+            into[base] += 1
+        case s.MemTerm(name=str(name)):
+            into[name] += 1
+    for c in _children(node):
+        _tally(c, into)
+
+
+def _mentions(node: Any, name: str) -> int:
+    into: collections.Counter[str] = collections.Counter()
+    _tally(node, into)
+    return into[name]
+
+
 def _written(st: s.Stmt) -> set[str]:
     """The variables a statement gives a value to."""
     if isinstance(st, s.VarDecl):
         return {st.name}
+    if isinstance(st, s.Instr):  # another one may write several (xchg): all of them
+        return _operands(st.operands[:1] if st.mnemonic in isa.ONE_RESULT else st.operands)
     if not isinstance(st, s.Assign):
         return set()
     items = st.target.items if isinstance(st.target, s.Values) else (st.target,)

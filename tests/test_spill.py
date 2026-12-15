@@ -119,7 +119,11 @@ def test_spilled_variable_in_a_hand_written_instruction() -> None:
         f"fn f(n: u64) {{\n    var i: u64 = 0\n{HOT_FILLERS}    var s: u64 = 0\n"
         f"    do {{\n{twice}        s += i\n        add s, 1\n        i += 1\n    }} while (i < n)\n    ret\n}}"
     )
-    assert any("'s' est en mémoire (spill)" in e for e in _errors(src)), _errors(src)
+    assert not _errors(src), _errors(src)  # s, named by an instruction, has a register before the others
+    every = src.replace(
+        "        add s, 1\n", "".join(f"        add f{k}, 1\n" for k in range(14)) + "        add s, 1\n"
+    )
+    assert any("est en mémoire (spill)" in e for e in _errors(every)), _errors(every)  # more than there are
 
 
 def test_callee_saved_before_memory() -> None:
