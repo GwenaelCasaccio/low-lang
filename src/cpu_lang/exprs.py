@@ -4096,17 +4096,12 @@ def lower_match_dispatch(
                 return []
             cases[case.value] = j
     default = next((labels[j] for j, arm in enumerate(stmt.arms) if not arm.values), end)
-    for line, msg in stmt.misuse if copy is None else ():
-        fn.error(line, msg)
     note = f" ; copie du dispatch après le bras {copy} (@threaded)" if copy is not None else ""
     if stmt.enum is not None:
         note += f" ; {stmt.enum} : {stmt.total - len(stmt.missing)}/{stmt.total} variantes"
-        if stmt.missing and default == end and copy is None:
-            fn.error(
-                stmt.line,
-                f"match ({stmt.value}) sur {stmt.enum} : {', '.join(stmt.missing)} sans bras ; "
-                "ajoute-les, ou un `else =>` si les ignorer est voulu",
-            )
+        # its arms checked for both targets before the lowering: enums.check_matches
+    if stmt.assume:
+        note += f" ; supposé dans {stmt.enum}" if stmt.enum is not None else " ; valeur supposée parmi les bras"
     temps: list[str] = []
 
     def temp() -> RegOp:
@@ -4165,6 +4160,10 @@ def lower_match_dispatch(
                 idx = temp()
                 low.emit("mov", idx, v)
                 low.emit("sub" if lo > 0 else "add", idx, ImmOp(abs(lo)))
+            if stmt.assume and not bounded:  # match assume: a value outside is impossible, written
+                bounded = True
+                note += " : sans borne"
+                low.origin = f"{what} ({stmt.value})  [table de sauts : {span} entrées, 1 saut indirect{note}]"
             if not bounded:
                 low.emit("cmp", idx, ImmOp(span - 1))
                 jump("ja", default, f"ja <match: hors table, {default.rsplit('_', 1)[-1]}>")
@@ -4202,7 +4201,11 @@ def lower_match_dispatch(
                     low.emit("cmp", v, wide)
 
             def chain(part: list[int]) -> None:
+                last = part[-1] if stmt.assume and default == end and part else None
                 for k in part:
+                    if k == last:  # match assume: the only value left, no compare
+                        jump("jmp", labels[cases[k]], f"jmp <match: {k}, supposé>")
+                        return
                     compare(k)
                     jump("je", labels[cases[k]], f"je <match: {k}>")
                 jump("jmp", default, "jmp <match: aucune valeur>")

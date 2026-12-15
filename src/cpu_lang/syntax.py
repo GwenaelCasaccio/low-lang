@@ -654,6 +654,7 @@ class Match:
     # `match lower(tree) (op)`: the dispatch chosen, LOWERINGS; None: by the values (dense: a table).
     # Before planning.py, the name written (a comptime choice or one of LOWERINGS)
     lower: str | None = None
+    assume: bool = False  # `match assume (op)`: op is one of the arms' values; no bound tested (#264)
 
 
 @dataclass(frozen=True)

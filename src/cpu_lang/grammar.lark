@@ -292,7 +292,10 @@ goto_stmt: "goto" "(" expr ")" "[" NAME ("," NAME)* "]" _NL
 
 // match (op) { 0 => { ... } 1, 2 => { ... } else => { ... } }: a jump table when the values are dense
 // match lower(tree) (op) { ... }: the dispatch chosen (table, tree, chain), or a comptime choice
-match_stmt: "match" [match_lower] "(" expr ")" "{" _NL match_arm+ "}" _NL
+match_stmt: "match" [ASSUME] [match_lower] "(" expr ")" "{" _NL match_arm+ "}" _NL
+// match assume (op) { ... }: op is one of the arms' values, a hypothesis written; no bound to test
+// (checked under cpu-lang test). On an enum, a match without else needs it, or an else (#264)
+ASSUME: "assume"
 match_lower: "lower" "(" NAME ")"
 match_arm: expr ("," expr)* "=>" block _NL
          | "else" "=>" block _NL -> match_else

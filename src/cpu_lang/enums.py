@@ -23,6 +23,41 @@ from cpu_lang import syntax as s
 STMTS = get_args(s.Stmt.__value__)
 
 
+def check_matches(module: s.Module) -> list[tuple[int, str, s.Function]]:
+    """The errors of the matches on enums, for both targets: a variant without an arm (without
+    `else`), an arm reading another variant of a union, and (#264) a match on an enum without
+    `else` nor `assume`: a value outside the enum (a byte read in memory, a computed value)
+    would take no arm, silently."""
+    out: list[tuple[int, str, s.Function]] = []
+    for f in module.functions:
+        for st in _matches(f.body):
+            if st.enum is None:
+                continue
+            default = any(not a.values for a in st.arms)
+            out += [(line, msg, f) for line, msg in st.misuse]
+            if st.missing and not default:
+                out.append((st.line, f"match ({st.value}) sur {st.enum} : {', '.join(st.missing)} sans bras ; "
+                                     "ajoute-les, ou un `else =>` si les ignorer est voulu", f))  # fmt: skip
+            elif not default and not st.assume and not st.enum.startswith("union "):
+                out.append((st.line, f"match ({st.value}) sur {st.enum} : une valeur hors de {st.enum} (lue en "
+                                     f"mémoire, calculée) ne prendrait aucun bras ; écris `else => {{ ... }}` pour "
+                                     f"elle, ou `match assume ({st.value})` si elle est impossible", f))  # fmt: skip
+    return out
+
+
+def _matches(node: object) -> list[s.Match]:
+    out: list[s.Match] = []
+    if isinstance(node, s.Match):
+        out.append(node)
+    if isinstance(node, tuple):
+        for x in node:
+            out += _matches(x)
+    elif dataclasses.is_dataclass(node) and not isinstance(node, type):
+        for fl in dataclasses.fields(node):
+            out += _matches(getattr(node, fl.name))
+    return out
+
+
 def resolve(module: s.Module) -> s.Module:
     """The module with its matches on enums annotated, and the enum types replaced by their base."""
     if not module.enums:

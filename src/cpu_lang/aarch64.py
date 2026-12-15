@@ -1406,7 +1406,8 @@ class _Fn:
                         cases[v.value] = label
                 default = next((lb for arm, lb in zip(arms, targets, strict=True) if not arm.values), end)
                 start = len(self.out)
-                self.dispatch(value, cases, default, f"match ({value})", lower=st.lower)
+                origin = f"match ({value})" + (" ; supposé parmi les bras, sans borne" if st.assume else "")
+                self.dispatch(value, cases, default, origin, lower=st.lower, assume=st.assume)
                 mark_dispatch(self.out, start)
                 shared = self.tables[-1] if self.out[-1].table is not None else None  # type: ignore[union-attr]
                 for k, (arm, label) in enumerate(zip(arms, targets, strict=True)):
@@ -1544,11 +1545,12 @@ class _Fn:
 
     def dispatch(self, value: s.Expr, cases: dict[int, str], default: str, origin: str, *,
                  handler: bool = False, table: JumpTable | None = None, base: str | None = None,
-                 lower: str | None = None) -> None:  # fmt: skip
-        """To cases[v], else to default. Dense values (at least MIN_TABLE, the span at most
-        twice their number): a table of 32-bit offsets and one indirect jump (br), as gcc
-        builds it; otherwise cmp / b.eq for each value. `handler`: a goto in a loop, each
-        handler one iteration for the simulator; `table`: one already built (@threaded).
+                 lower: str | None = None, assume: bool = False) -> None:  # fmt: skip
+        """To cases[v], else to default (`assume`: `match assume`, no other value comes, #264).
+        Dense values (at least MIN_TABLE, the span at most twice their number): a table of 32-bit
+        offsets and one indirect jump (br), as gcc builds it; otherwise cmp / b.eq for each value.
+        `handler`: a goto in a loop, each handler one iteration for the simulator; `table`: one
+        already built (@threaded).
         `lower`: `match lower(...)`, the form chosen (planning.py), as exprs.lower_match_dispatch."""
         self.origin = origin
         t = self.type_of(value) or U64
@@ -1571,6 +1573,9 @@ class _Fn:
 
             def chain(part: list[int]) -> None:
                 for k in part:
+                    if assume and k == part[-1]:  # the only value left: no compare
+                        self.emit("b", LabelOp(cases[k]))
+                        return
                     compare(k)
                     self.emit("b.eq", LabelOp(cases[k]))
                 self.emit("b", LabelOp(default))
@@ -1604,6 +1609,7 @@ class _Fn:
             assert entries is not None
             if hi < entries:
                 lo, span = 0, entries
+        bounded = bounded or assume  # match assume: a value outside is impossible, written
         idx = v
         if lo != 0:
             self.release(v)

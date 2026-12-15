@@ -3697,8 +3697,23 @@ struct Instr { op: Op, arg: u32 }                  // 8 o : op est un u8
 - **`match` exhaustif** : sur une valeur de type `Op`, les bras disent quelles variantes ils
   traitent. Sans `else`, une variante oubliée est une erreur (`match (code[pc].op) sur Op :
   Halt sans bras`). L'annotation de l'assembleur le dit :
-  `[table de sauts : 9 entrées, 1 saut indirect ; Op : 5/5 variantes]`. Une valeur hors de
-  l'enum passe toujours par le test de bornes et ne prend aucun bras.
+  `[table de sauts : 9 entrées, 1 saut indirect ; Op : 5/5 variantes]`. Ces contrôles sont
+  faits pour les deux cibles.
+- **une valeur hors de l'enum est décidée par écrit** (#264). `Op` est un type entier : un
+  octet lu en mémoire ou une valeur calculée peut valoir 9. Sans `else`, un `match` sur une
+  enum est une erreur, même si chaque variante a son bras (`une valeur hors de Op (lue en
+  mémoire, calculée) ne prendrait aucun bras ; écris else => { ... } pour elle, ou match assume
+  (code[pc].op) si elle est impossible`). Il y a deux réponses :
+  - `else => { ... }` traite cette valeur ;
+  - `match assume (code[pc].op) { ... }` écrit l'hypothèse qu'elle n'arrive pas, comme un
+    `noalias` écrit à la main. Le test de bornes disparaît : la table est indexée directement
+    (`supposé dans Op : sans borne`), et une chaîne de comparaisons saute au dernier bras sans
+    comparer (`jmp <match: 200, supposé>`). Sous `cpu-lang test`, le test revient et vérifie
+    l'hypothèse : `ligne 24 : match assume : la valeur 9 ne prend aucun bras`.
+
+  `assume` et `else` ensemble sont refusés : l'un dit qu'aucune autre valeur n'arrive, l'autre
+  la traite. L'étiquette d'une union n'est pas concernée : elle s'écrit avec sa variante.
+  `match assume` marche aussi sur un entier quelconque : la valeur est l'une de celles des bras.
 - **union** : une struct dont le champ `tag` (constantes `Value.Int`, `Value.Real`…) est
   suivi des variantes, toutes au même décalage, aligné pour la plus exigeante.
   `cpu-lang layout` la montre (`union Value · 16 o · bourrage 7 o` : 1 octet d'étiquette,
@@ -4972,6 +4987,8 @@ src/cpu_lang/
 - [x] Générateurs sans pile (#65) : `gen fn`, `yield`, `for (x in g(...))` fusionné (le coût de la
   boucle écrite à la main), `next(&g)` par une machine à états, frame chez l'appelant montrée par
   `layout` (`docs/conception-coroutines.md`)
+- [x] `match` sur une enum : sans `else`, une valeur hors de l'enum est une erreur ; `match assume`
+  retire le test de bornes (vérifié sous `cpu-lang test`) ; exhaustivité contrôlée sur aarch64 aussi (#264)
 - [x] Variantes par jeu d'instructions ou par cœur (`fn f() for x86_64`, `schedule g = f() for gracemont`)
 - [ ] Choix de la variante à l'exécution (type de cœur), pour un programme épinglé
 - [x] `@inline` (fonctions typées et en registres), contrat `calls_per_iter`

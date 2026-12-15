@@ -632,11 +632,14 @@ class _ToSyntax(Transformer[Token, s.Module]):
         return _ColdAttr()
 
     def match_stmt(self, meta: Meta, ch: list[Any]) -> s.Match:
-        lower, value, *arms = ch
+        assume, lower, value, *arms = ch
         defaults = [a for a in arms if not a.values]
         if len(defaults) > 1 or (defaults and arms[-1].values):
             raise ParseError("match : un seul `else =>`, en dernier", meta.line, meta.column)
-        return s.Match(value, tuple(arms), meta.line, lower=lower)
+        if assume is not None and defaults:
+            raise ParseError(f"match assume ({value}) : assume dit qu'aucune autre valeur n'arrive, else la traite ; "
+                             "l'un ou l'autre", meta.line, meta.column)  # fmt: skip
+        return s.Match(value, tuple(arms), meta.line, lower=lower, assume=assume is not None)
 
     def match_lower(self, meta: Meta, ch: list[Token]) -> str:
         return str(ch[0])

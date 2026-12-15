@@ -6,7 +6,7 @@ import dataclasses
 from collections.abc import Iterator
 from dataclasses import dataclass, field
 
-from cpu_lang import alignment, calls, conditions, exprs, fnptrs, inline, isa, structvars, tailcall
+from cpu_lang import alignment, calls, conditions, enums, exprs, fnptrs, inline, isa, structvars, tailcall
 from cpu_lang import syntax as s
 from cpu_lang.comptime import local_names
 from cpu_lang.ir import (
@@ -1544,6 +1544,7 @@ def front(module: s.Module) -> tuple[s.Module, list[Diagnostic]]:
         Diagnostic(Level.ERROR, line, msg) for line, msg in exprs.register_structs(module.structs)
     ]
     diags += [Diagnostic(Level.ERROR, line, msg, file=f.source) for line, msg, f in check_same_as(module)]
+    diags += [Diagnostic(Level.ERROR, line, msg, file=f.source) for line, msg, f in enums.check_matches(module)]
     module, folded = exprs.fold_sizes(module)  # size_of(Node), align_of(Node): constants
     for line, msg, f in folded:
         diags.append(Diagnostic(Level.ERROR, line, msg, file=f.source))

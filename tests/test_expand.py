@@ -85,6 +85,8 @@ fn run(op: Op, x: u64) -> u64 {
         Op.Sub => {
             return x - 1
         }
+        else => {
+        }
     }
     return 0
 }

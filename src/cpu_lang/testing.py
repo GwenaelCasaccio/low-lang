@@ -82,7 +82,7 @@ def _asserts(node: object) -> dict[int, str]:
 
 def with_tests(module: s.Module) -> tuple[s.Module, dict[int, str]]:
     """The module with one function per test (and without its `main`), and the asserts by line."""
-    functions = [f for f in module.functions if f.name != "main"]
+    functions = [_assumed(f) for f in module.functions if f.name != "main"]
     for k, t in enumerate(module.tests):
         body = (*_lower(t.body), s.Return(s.Imm(0), t.line))
         functions.append(s.Function(f"{PREFIX}{k}", (), body, t.line, ret="u64"))
@@ -95,6 +95,28 @@ def with_tests(module: s.Module) -> tuple[s.Module, dict[int, str]]:
     shapes = s.Function("cl_shape", shape, (), 0, ret="noreturn", extern=True)  # chunks, compact: a length
     externs = [*module.externs, bounds, lengths, shapes]
     return dataclasses.replace(module, functions=functions, externs=externs), _asserts(module.tests)
+
+
+def _assumed[T](node: T) -> T:
+    """`match assume (op)` checked: an `else` that stops at the harness, which says the line and the
+    value (cl_shape(line, 3, op, 0)). Outside cpu-lang test, the match has no bound at all."""
+    if isinstance(node, tuple):
+        return tuple(_assumed(x) for x in node)  # type: ignore[return-value]
+    if not dataclasses.is_dataclass(node) or isinstance(node, type):
+        return node
+    changes = {}
+    for fl in dataclasses.fields(node):
+        v = getattr(node, fl.name)
+        new = _assumed(v)
+        if new is not v:
+            changes[fl.name] = new
+    if changes:
+        node = dataclasses.replace(node, **changes)
+    if isinstance(node, s.Match) and node.assume:
+        call = s.FnCall("cl_shape", (s.Imm(node.line), s.Imm(3), node.value, s.Imm(0)))
+        trap = s.Arm((), (s.CallStmt(call, node.line),), node.line)
+        node = dataclasses.replace(node, arms=(*node.arms, trap), assume=False)
+    return node
 
 
 HARNESS = r"""
@@ -372,7 +394,9 @@ def _outcomes(
         else:
             event = next(events, ["@cl-line", "0"])
             line = int(event[1])
-            if event[0] == "@cl-shape" and event[2] == "1":
+            if event[0] == "@cl-shape" and event[2] == "3":
+                detail = f"ligne {line} : match assume : la valeur {event[3]} ne prend aucun bras"
+            elif event[0] == "@cl-shape" and event[2] == "1":
                 detail = f"ligne {line} : chunks : longueur {event[3]}, pas un multiple de {event[4]} (tail = none)"
             elif event[0] == "@cl-shape":
                 detail = f"ligne {line} : compact : {event[4]} places pour {event[3]} éléments, bounds(check)"
