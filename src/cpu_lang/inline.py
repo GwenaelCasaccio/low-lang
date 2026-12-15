@@ -269,6 +269,9 @@ def _acts(st: s.Return) -> bool:
 def _received(st: s.Return, sink: tuple[s.Expr, str] | None) -> list[s.Stmt]:
     """`return e` as `sink = e`. `return (q, r)`: one assignment each, in order (the values read
     the copy's variables, never the caller's that receive them)."""
+    if isinstance(st.value, s.FnCall) and st.value.mode == "tail":
+        # copied, it is a call like any other: still marked, the frame it needs would not be counted
+        st = dataclasses.replace(st, value=dataclasses.replace(st.value, mode=None))
     if sink is None:  # the result ignored: a returned call still runs
         return [s.CallStmt(st.value, st.line)] if isinstance(st.value, s.FnCall) else []
     if st.value is None:

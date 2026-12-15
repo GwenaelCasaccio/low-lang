@@ -357,3 +357,60 @@ def test_several_results_and_ignored_ones(tmp_path: Path, target: list[str]) -> 
     assert res.exit_code == 0, res.output
     assert "2/2" in res.output
     assert "    call order" not in _function(_asm(RESULTS), "forward")
+
+
+COPIED_TAIL = """
+import std.array
+
+fn triple(x: u64) -> u64 { return x * 3 }
+
+@inline
+fn rare(a: u64, b: u64) -> u64 {
+    @cold
+    if (a == b) {
+        return tail triple(a)
+    }
+    return a + b
+}
+
+fn kept(a: u64, b: u64, c: u64) -> u64 {
+    var r: u64 = rare(a, b)
+    return r + b * c
+}
+
+fn push(v: ptr<Vec<u64>>, h: ptr<Heap>, x: u64) -> bool {
+    var ok: bool = vec_push(u64, v, h, x)
+    return ok
+}
+
+test "rare" {
+    var x: u64 = kept(4, 4, 5)
+    assert(x == 32)
+    x = kept(4, 3, 5)
+    assert(x == 22)
+}
+
+test "push" {
+    var h: Heap
+    heap_init(&h, 1 << 20)
+    var v: Vec<u64>
+    vec_init(u64, &v)
+    for (var i: u64 = 0; i < 100; i += 1) {
+        var ok: bool = push(&v, &h, i)
+        assert(ok == 1)
+    }
+    assert(v.len == 100)
+    heap_release(&h)
+}
+"""
+
+
+@pytest.mark.parametrize("target", [[], ["--target", "aarch64"]])
+def test_a_tail_call_copied_is_a_call(tmp_path: Path, target: list[str]) -> None:
+    """Its registers were saved at [rsp] without a frame: over the return address."""
+    path = tmp_path / "copied_tail.cl"
+    path.write_text(COPIED_TAIL)
+    res = runner.invoke(app, ["test", str(path), *target])
+    assert res.exit_code == 0, res.output
+    assert "2/2" in res.output
+    assert "sub rsp, " in _function(_asm(COPIED_TAIL), "push")
