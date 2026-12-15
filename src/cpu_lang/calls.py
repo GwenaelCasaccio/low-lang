@@ -19,7 +19,6 @@ from cpu_lang.registers import reg_info
 from cpu_lang.target import X86_64
 
 RETURN_REGS = X86_64.return_regs
-ARG_READS = X86_64.arg_regs
 STACK_POINTER = X86_64.stack_pointer
 
 type Item = IrInstr | IrLabel
@@ -123,7 +122,7 @@ def check_calls(fn: IrFunction, writes: Callable[[str], set[str]]) -> list[Diagn
         if isinstance(i, IrInstr) and i.mnemonic == "call" and isinstance(i.operands[0], LabelOp):
             rw.append((set(), writes(i.operands[0].label)))
         elif isinstance(i, IrInstr) and i.tail:  # return tail g(x): g reads its arguments
-            rw.append((set(ARG_READS), set()))
+            rw.append((set(i.args), set()))
         elif isinstance(i, IrInstr):
             rw.append(reads_writes(i))
         else:

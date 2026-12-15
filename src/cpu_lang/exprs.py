@@ -4140,8 +4140,11 @@ def _tail_jump(fn: _Fn, stmt: s.Return, out: list[IrInstr]) -> list[IrInstr]:
         fn.error(stmt.line, f"return tail {call.fn}(...) : {why}")
         return out
     label = out[-1].operands[0]
+    callee = fn.signatures.get(call.fn)
+    places = arg_locations(callee.params).values() if callee is not None else ()
+    args = tuple(reg_info(r).canonical for r in places if isinstance(r, str))  # type: ignore[union-attr]
     jump = IrInstr("jmp", (label,), stmt.line, f"jmp {call.fn}", origin=f"{stmt}  [appel terminal : {call.fn} "
-                   "revient directement à notre appelant]", tail=True)  # fmt: skip
+                   "revient directement à notre appelant]", tail=True, args=args)  # fmt: skip
     fn.track(jump)
     return [*out[:-1], jump]
 
