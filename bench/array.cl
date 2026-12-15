@@ -8,12 +8,14 @@
 // resize). extend_* : par tranches de 16. pop_* : remplir, vider.
 //
 // gcc garde le std::vector, variable locale, dans des registres ; ici v est en mémoire, et chaque
-// vec_push relit le len écrit par le précédent : d'où push_* et reserved_*.
+// vec_push relit le len écrit par le précédent (#393) : d'où push_*, reserved_* et pop_*.
 
 import std.array
 
 @data(n = 4096, mem.len = 65536)
-@expect(vs_c <= 2.6)
+@expect(golden_cove: vs_c <= 2.6)
+@expect(gracemont: vs_c <= 2.6)
+@expect(neoverse_n2: vs_c <= 3.2)
 fn push_u64(mem: slice<u64>, n: u64) -> u64 {
     var h: Heap
     heap_init_in(&h, ptr<u8>(mem.ptr), mem.len * 8)
@@ -30,7 +32,9 @@ fn push_u64(mem: slice<u64>, n: u64) -> u64 {
 }
 
 @data(n = 4096, mem.len = 65536)
-@expect(vs_c <= 2.6)
+@expect(golden_cove: vs_c <= 2.6)
+@expect(gracemont: vs_c <= 2.6)
+@expect(neoverse_n2: vs_c <= 5)
 fn push_f32(mem: slice<u64>, n: u64) -> u64 {
     var h: Heap
     heap_init_in(&h, ptr<u8>(mem.ptr), mem.len * 8)
@@ -108,7 +112,9 @@ fn extend_u64(mem: slice<u64>, xs: ptr<u64>, n: u64) -> u64 {
 }
 
 @data(n = 4096, mem.len = 65536)
-@expect(vs_c <= 3.3)
+@expect(golden_cove: vs_c <= 3.3)
+@expect(gracemont: vs_c <= 3.3)
+@expect(neoverse_n2: vs_c <= 4.2)
 fn pop_u64(mem: slice<u64>, n: u64) -> u64 {
     var h: Heap
     heap_init_in(&h, ptr<u8>(mem.ptr), mem.len * 8)
