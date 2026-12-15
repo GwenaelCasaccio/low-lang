@@ -3606,6 +3606,11 @@ var q: ptr<i64> = &p[i].value      // d'un champ ; &p[i] : d'un élément ; &G :
   c'est une chaîne de latences (5 cycles par maillon en L1 sur Golden Cove, bien plus hors
   cache), que ni le réordonnancement ni le préchargement ne raccourcissent, celui des listes
   chaînées. Indexer un champ qui n'est pas un `ptr<T>` est une erreur.
+- **pointeur plié** (x86-64) : `var e: ptr<f32> = ptr<f32>(u64(p) + n - 16)` ne prend ni
+  instruction ni registre si `e`, `p` et `n` ne changent plus et si `e` ne sert qu'à des accès :
+  `e[0]` s'écrit `[p + n - 16]`. L'assembleur le note `f32@p[n - 16]`, et `cpu-lang check` liste
+  ces pointeurs. Avec un indice comme `n`, seulement hors des boucles et sans appel : dans une
+  boucle, une adresse à deux registres coûte plus cher. Sous gdb, `e` n'a plus d'emplacement.
 - **`&x`** sur une variable locale ou un paramètre : la variable vit **en mémoire**, à une
   place fixe du cadre, pour toute la fonction (`lea rdi, [rsp]`). Chaque lecture devient un
   chargement, chaque écriture un store, et l'annotation le dit : `['count' vit en mémoire :

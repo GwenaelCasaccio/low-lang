@@ -150,7 +150,7 @@ def test_no_spill_with_push() -> None:
 
 SPILLED_ADDRESS = (
     "fn f(n: u64, out: ptr<u64>) -> u64 {\n    var i: u64 = 0\n" + HOT_FILLERS + "    var s: u64 = 0\n"
-    "    var p: ptr<u64> = out\n    var k: u64 = 2\n"
+    "    var p: ptr<u64> = out\n    p += 1\n    p -= 1\n    var k: u64 = 2\n"  # written twice: not folded (views.py)
     "    do {\n" + HOT + "        s += i\n        i += 1\n    } while (i < n)\n"
     "    p[k] = s\n    p[k + 1] = p[k] + 1\n"
     + "".join(f"    s += f{j}\n" for j in range(14))
