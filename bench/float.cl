@@ -67,7 +67,7 @@ fn _read(n: u64, from: u64) -> f64 {
 @data(n = 8192, keep = 1)
 @expect(golden_cove: vs_c <= 0.75)
 @expect(gracemont: vs_c <= 0.85)
-@expect(neoverse_n2: vs_c <= 3)
+@expect(neoverse_n2: vs_c <= 1.2)
 fn money(n: u64) -> f64 {
     return _read(n, 0)
 }
@@ -75,7 +75,7 @@ fn money(n: u64) -> f64 {
 @data(n = 8192, keep = 1)
 @expect(golden_cove: vs_c <= 1.2)
 @expect(gracemont: vs_c <= 1.12)
-@expect(neoverse_n2: vs_c <= 3)
+@expect(neoverse_n2: vs_c <= 1.55)
 fn unit(n: u64) -> f64 {
     return _read(n, 8192)
 }
@@ -83,7 +83,7 @@ fn unit(n: u64) -> f64 {
 @data(n = 8192, keep = 1)
 @expect(golden_cove: vs_c <= 1.05)
 @expect(gracemont: vs_c <= 1.08)
-@expect(neoverse_n2: vs_c <= 3)
+@expect(neoverse_n2: vs_c <= 1.6)
 fn wide(n: u64) -> f64 {
     return _read(n, 16384)
 }
@@ -91,7 +91,7 @@ fn wide(n: u64) -> f64 {
 @data(n = 8192, keep = 1)
 @expect(golden_cove: vs_c <= 0.85)
 @expect(gracemont: vs_c <= 0.88)
-@expect(neoverse_n2: vs_c <= 3)
+@expect(neoverse_n2: vs_c <= 1)
 fn many(n: u64) -> f64 {
     return _read(n, 24576)
 }
@@ -99,7 +99,7 @@ fn many(n: u64) -> f64 {
 @data(n = 8192, keep = 1)
 @expect(golden_cove: vs_c <= 0.35)
 @expect(gracemont: vs_c <= 0.35)
-@expect(neoverse_n2: vs_c <= 3)
+@expect(neoverse_n2: vs_c <= 0.35)
 fn money_strtod(n: u64) -> f64 {
     return _read(n, 0)
 }
@@ -107,7 +107,7 @@ fn money_strtod(n: u64) -> f64 {
 @data(n = 8192, keep = 1)
 @expect(golden_cove: vs_c <= 0.35)
 @expect(gracemont: vs_c <= 0.35)
-@expect(neoverse_n2: vs_c <= 3)
+@expect(neoverse_n2: vs_c <= 0.35)
 fn unit_strtod(n: u64) -> f64 {
     return _read(n, 8192)
 }
@@ -115,7 +115,7 @@ fn unit_strtod(n: u64) -> f64 {
 @data(n = 8192, keep = 1)
 @expect(golden_cove: vs_c <= 0.35)
 @expect(gracemont: vs_c <= 0.35)
-@expect(neoverse_n2: vs_c <= 3)
+@expect(neoverse_n2: vs_c <= 0.35)
 fn wide_strtod(n: u64) -> f64 {
     return _read(n, 16384)
 }
@@ -123,7 +123,7 @@ fn wide_strtod(n: u64) -> f64 {
 @data(n = 8192, keep = 1)
 @expect(golden_cove: vs_c <= 0.35)
 @expect(gracemont: vs_c <= 0.35)
-@expect(neoverse_n2: vs_c <= 3)
+@expect(neoverse_n2: vs_c <= 0.35)
 fn many_strtod(n: u64) -> f64 {
     return _read(n, 24576)
 }
