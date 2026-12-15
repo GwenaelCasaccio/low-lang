@@ -87,7 +87,7 @@ def _addressable(index: s.Expr) -> bool:
     """i, i + k, k*i + c: what an address holds (exprs.index_mem)."""
     from cpu_lang import exprs  # noqa: PLC0415
 
-    return exprs._affine(index) is not None
+    return exprs.affine(index) is not None
 
 
 def _needs_statement(e: s.Expr, kinds: Kinds) -> bool:

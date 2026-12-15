@@ -230,7 +230,10 @@ _CONSTANT_OPS: dict[str, Callable[[int, int], int]] = {
 
 def _fold_constant(e: s.BinOp) -> s.Expr:
     """`HEAP_SMALL / size_of(T)` once size_of is a number: one constant, not a udiv at run time.
-    Only what every integer type computes alike: operands and result from 0 to 2^63."""
+    Only what every integer type computes alike: operands and result from 0 to 2^63.
+    `n * size_of(u8)`: n itself."""
+    if e.op == "*" and e.rhs == s.Imm(1):
+        return e.lhs
     if not (isinstance(e.lhs, s.Imm) and isinstance(e.rhs, s.Imm) and e.op in _CONSTANT_OPS):
         return e
     a, b = e.lhs.value, e.rhs.value
@@ -1162,7 +1165,7 @@ def _su(e: s.Expr | None) -> int:
     sides, one more when they are equal (the first is held while the second is computed)."""
     match e:
         case s.BinOp(_, lhs, rhs):
-            direct = isinstance(rhs, (s.Name, s.Mem, s.FloatLit)) or (isinstance(rhs, s.Imm) and _fits32(rhs.value))
+            direct = isinstance(rhs, (s.Name, s.Mem, s.FloatLit)) or (isinstance(rhs, s.Imm) and fits32(rhs.value))
             a, b = _su(lhs), 0 if direct else _su(rhs)  # an imm64 goes through a register (movabs)
             return max(a, b) if a != b else a + 1
         case s.Convert(_, arg) | s.Call(_, arg):
@@ -1295,7 +1298,7 @@ def int_divisions(f: s.Function) -> list[s.Assign | s.VarDecl]:
                 t = type_of(kinds.get(ident, ""))
                 integer = t is not None and t.cls is RegClass.GPR
             case s.Index(base, _, field):
-                pointee = kinds.get(base, "")[4:-1]
+                pointee = view_elem(field) or kinds.get(base, "")[4:-1]
                 if pointee in STRUCTS:
                     pointee = STRUCTS[pointee].get(field or "", ("f32", 0))[0]
                 integer = pointee in TYPES and TYPES[pointee].cls is RegClass.GPR
@@ -1313,8 +1316,8 @@ def _u64_product(st: s.Assign | s.VarDecl, kinds: dict[str, str]) -> bool:
     match st.target:
         case s.Name(ident):
             kind = kinds.get(ident, "")
-        case s.Index(base, _, None):
-            kind = kinds.get(base, "")[4:-1]
+        case s.Index(base, _, field) if field is None or field.startswith(VIEW):
+            kind = view_elem(field) or kinds.get(base, "")[4:-1]
         case _:
             return False
     if kind != "u64":
@@ -1632,7 +1635,15 @@ def _view32[O: IrOperand](op: O) -> O:
     return op
 
 
-def _affine(e: s.Expr) -> tuple[dict[str, int], int] | None:
+VIEW = "@"  # the field of an access of another type, its index in bytes: p[n - 16].@f32 (views.py)
+
+
+def view_elem(field: str | None) -> str | None:
+    """f32 for the field `@f32`, None for an ordinary one."""
+    return field.removeprefix(VIEW) if field is not None and field.startswith(VIEW) else None
+
+
+def affine(e: s.Expr) -> tuple[dict[str, int], int] | None:
     """e as sum(coef * name) + constant, None if it is not affine."""
     match e:
         case s.Name(ident):
@@ -1640,7 +1651,7 @@ def _affine(e: s.Expr) -> tuple[dict[str, int], int] | None:
         case s.Imm(v):
             return {}, v
         case s.BinOp("+" | "-" as op, lhs, rhs):
-            a, b = _affine(lhs), _affine(rhs)
+            a, b = affine(lhs), affine(rhs)
             if a is None or b is None:
                 return None
             sign = 1 if op == "+" else -1
@@ -1649,7 +1660,7 @@ def _affine(e: s.Expr) -> tuple[dict[str, int], int] | None:
                 names[n] = names.get(n, 0) + sign * c
             return names, a[1] + sign * b[1]
         case s.BinOp("*", lhs, rhs):
-            a, b = _affine(lhs), _affine(rhs)
+            a, b = affine(lhs), affine(rhs)
             if a is None or b is None or (a[0] and b[0]):
                 return None
             (k, (names, c)) = (a[1], b) if not a[0] else (b[1], a)
@@ -1657,7 +1668,7 @@ def _affine(e: s.Expr) -> tuple[dict[str, int], int] | None:
     return None
 
 
-def _fits32(v: int) -> bool:
+def fits32(v: int) -> bool:
     return -(1 << 31) <= v < (1 << 31)
 
 
@@ -1846,6 +1857,8 @@ class Lowerer:
             raise _LoweringError
         if bt.pointee is None:
             raise self.fail(f"'{base}[...]': '{base}' n'est pas un pointeur typé (déclare par ex. `{base}: ptr<f32>`)")
+        if (view := view_elem(field)) is not None:
+            return view, 1, 0
         stride = ELEM_SIZE[bt.pointee]
         if bt.pointee in STRUCTS:
             fields = STRUCTS[bt.pointee]
@@ -1998,7 +2011,7 @@ class Lowerer:
         `lea t, [i + i]` then `[p + t*8 + 4]` (x86 scales stop at 8)."""
         elem, stride, offset = self.element(base, field, whole=whole)
         size = ELEM_SIZE.get(elem, 8)  # a ptr<T> field: 8
-        form = _affine(index)
+        form = affine(index)
         what = str(s.Index(base, index, field))
         if form is None:
             raise self.fail(f"'{what}': l'indice doit être de la forme i, i + k, k*i + c")
@@ -2424,7 +2437,7 @@ class Lowerer:
             return False
         if isinstance(e, s.Imm) and self.type.width == 32 and 0 <= e.value < (1 << 32):
             return True  # a 32-bit operation: 0xffffffff is the imm32 -1, nothing to load
-        return isinstance(e, s.Name) or (isinstance(e, s.Imm) and _fits32(e.value))
+        return isinstance(e, s.Name) or (isinstance(e, s.Imm) and fits32(e.value))
 
     def setcc(self, e: s.BinOp, t: RegOp) -> None:
         """t = (a op b): cmp + setcc into the low byte; t zeroed first when the comparison
@@ -3108,7 +3121,7 @@ class Lowerer:
         if bt is None or bt.pointee is None:
             return TYPES["f32x8"]  # not a typed pointer: reported by check_index
         kind = STRUCTS[bt.pointee].get(e.field or "", ("u64", 0))[0] if bt.pointee in STRUCTS else bt.pointee
-        t = type_of(kind)
+        t = type_of(view_elem(e.field) or kind)
         return t if t is not None and t.cls is RegClass.GPR else TYPES["f32x8"]
 
     def divide(self, stmt: s.Assign, op: str, a: s.Expr, b: s.Expr) -> None:
@@ -3319,7 +3332,7 @@ class Lowerer:
             self.release(tmp)
             return
         qword = dataclasses.replace(mem, size=mem.size or "qword")
-        direct = isinstance(rhs, s.Name) or (isinstance(rhs, s.Imm) and _fits32(rhs.value))
+        direct = isinstance(rhs, s.Name) or (isinstance(rhs, s.Imm) and fits32(rhs.value))
         if direct and stmt.op in ("", "+", "-", "&", "|", "^"):
             target = qword if isinstance(rhs, s.Imm) else mem
             self.emit(INT_OPS[stmt.op] if stmt.op else "mov", target, self.operand(rhs))  # type: ignore[arg-type]
@@ -3481,7 +3494,7 @@ class Lowerer:
         mem = self.cell(cell)
         value = self.fn.unspill(v)
         if order != "seq_cst":
-            if isinstance(value, s.Imm) and _fits32(value.value):
+            if isinstance(value, s.Imm) and fits32(value.value):
                 self.raw("mov", mem, ImmOp(value.value))
             elif isinstance(value, s.Name):
                 self.raw("mov", mem, self.reg(value))
@@ -3501,7 +3514,7 @@ class Lowerer:
         mem = self.cell(cell)
         value = self.fn.unspill(v)
         if result is None:  # nothing comes back: lock add [m], v
-            if isinstance(value, s.Imm) and _fits32(value.value):
+            if isinstance(value, s.Imm) and fits32(value.value):
                 self.raw("lock add", mem, ImmOp(value.value))
             elif isinstance(value, s.Name):
                 self.raw("lock add", mem, self.reg(value))
@@ -3668,7 +3681,7 @@ def _tail_stack_args(
             raise low.fail(f"return tail {call.fn}(...) : un flottant sur la pile, pas encore")
         low.type = t
         slot = MemOp("rsp", None, 1, place + entry, "qword")
-        if free is not None and isinstance(a, s.Imm) and _fits32(a.value):
+        if free is not None and isinstance(a, s.Imm) and fits32(a.value):
             low.emit("mov", slot, ImmOp(a.value))
             continue
         if free is not None and isinstance(a, s.Name) and a.ident in fn.alloc.registers and a.ident not in fn.arrays:
@@ -3812,7 +3825,7 @@ def lower_call(
                 continue
             if isinstance(place, int):
                 slot = MemOp("rsp", None, 1, place - 8, "qword")  # [rsp + 8] at the entry is [rsp] at the call
-                if isinstance(a, s.Imm) and _fits32(a.value):
+                if isinstance(a, s.Imm) and fits32(a.value):
                     low.emit("mov", slot, ImmOp(a.value))
                     continue
                 if (
@@ -4268,7 +4281,7 @@ def lower_match_dispatch(
         else:
 
             def compare(k: int) -> None:
-                if _fits32(k):
+                if fits32(k):
                     low.emit("cmp", v, ImmOp(k))
                 else:
                     wide = temp()
@@ -4348,7 +4361,7 @@ def lower_cond_sides(fn: _Fn, c: s.Cond) -> tuple[list[IrInstr], s.Cond, list[st
     release). None after an error (reported)."""
     if isinstance(c.lhs, s.Imm) and not isinstance(c.rhs, s.Imm):  # 5 < x: cmp wants the constant second
         c = dataclasses.replace(c, lhs=c.rhs, rhs=c.lhs, op=MIRRORED[c.op])
-    wide = [x for x in (c.lhs, c.rhs) if isinstance(x, s.Imm) and not _fits32(x.value)]
+    wide = [x for x in (c.lhs, c.rhs) if isinstance(x, s.Imm) and not fits32(x.value)]
     if wide or isinstance(c.lhs, s.Imm):  # cmp takes a sign-extended imm32: a wider one goes to a register
         return _cond_with_registers(fn, c)
     if _trivial(c.lhs) and _trivial(c.rhs) and not (_float_operand(fn, c.lhs) or _float_operand(fn, c.rhs)):
@@ -4468,7 +4481,7 @@ def _cond_with_registers(fn: _Fn, c: s.Cond) -> tuple[list[IrInstr], s.Cond, lis
     temps: list[str] = []
     sides: list[s.Expr] = []
     for k, side in enumerate((c.lhs, c.rhs)):
-        if isinstance(side, s.Imm) and (not _fits32(side.value) or k == 0):
+        if isinstance(side, s.Imm) and (not fits32(side.value) or k == 0):
             tmp = fn.temp(RegClass.GPR, 64)
             if tmp is None:
                 fn.error(c.line, f"({c}): plus de registre libre pour la constante {side.value}")

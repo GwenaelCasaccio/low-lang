@@ -97,7 +97,7 @@ fn f(n: u64) -> f32 {
 }"""
     f = compile_ok(src).functions[0]
     texts = [codegen.instr_text(i) for i in f.body if isinstance(i, IrInstr)]
-    assert f.allocated["a"] == f.allocated["raw"] == "rax"  # the same register, no copy
+    assert f.allocated["raw"] == "rax" and f.folded == {"a": "raw"}  # no register of its own
     assert texts[texts.index("call malloc@PLT") + 1] == "vmovss xmm0, [rax + 12]"  # a[3] straight from rax
 
 

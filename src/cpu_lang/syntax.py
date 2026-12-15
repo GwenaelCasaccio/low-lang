@@ -64,6 +64,8 @@ class Index:
     field: str | None = None  # p[i].x: a field of a struct element
 
     def __str__(self) -> str:
+        if self.field is not None and self.field.startswith("@"):  # relative to another pointer (views.py)
+            return f"{self.field[1:]}@{self.base}[{self.index}]"
         return f"{self.base}[{self.index}]" + (f".{self.field}" if self.field else "")
 
 

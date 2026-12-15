@@ -6,7 +6,7 @@ import dataclasses
 from collections.abc import Iterator
 from dataclasses import dataclass, field
 
-from cpu_lang import alignment, calls, conditions, enums, exprs, fnptrs, inline, isa, structvars, tailcall
+from cpu_lang import alignment, calls, conditions, enums, exprs, fnptrs, inline, isa, structvars, tailcall, views
 from cpu_lang import syntax as s
 from cpu_lang.comptime import local_names
 from cpu_lang.ir import (
@@ -1659,7 +1659,8 @@ def _x86(module: s.Module, diags: list[Diagnostic], avx512: bool) -> tuple[Progr
     for f in module.functions:
         visit(f)
 
-    def lower_function(f: s.Function, held: int) -> IrFunction:
+    def lower_function(written_f: s.Function, held: int) -> IrFunction:
+        f, folded = views.fold(written_f)  # pointers that only name a place: in the addresses. The checks: as written
         clobbered = set().union(*(written(c) for c in exprs.callees(f) if c in by_name))
         typed = exprs.fn_calls(f)
         outgoing = 0
@@ -1752,13 +1753,13 @@ def _x86(module: s.Module, diags: list[Diagnostic], avx512: bool) -> tuple[Progr
             if name not in ("page_kib", "threads", "smt") and base not in params:
                 fn.error(f.line, f"@data: '{name}' n'est pas un paramètre de {f.name}")
         _check_alignment(fn, f)
-        for line, msg in check_noalias(f):
+        for line, msg in check_noalias(written_f):
             fn.error(line, msg)
         for line, msg in check_hot_count(f, HOT_LIMITS_X86) or check_in_register(f, fn.alloc):
             fn.error(line, msg)
-        for line, msg in check_own_lines(f, frozenset(g.name for g in module.globals)):
+        for line, msg in check_own_lines(written_f, frozenset(g.name for g in module.globals)):
             fn.error(line, msg)
-        for line, msg in check_publishes(f, tso=True):
+        for line, msg in check_publishes(written_f, tso=True):
             fn.error(line, msg)
         for _name, dist in f.contents:
             if dist.kind not in DISTRIBUTIONS:
@@ -1780,6 +1781,7 @@ def _x86(module: s.Module, diags: list[Diagnostic], avx512: bool) -> tuple[Progr
         if f.entry:
             body = _as_entry(body, len(f.params), f.line)
         ir = IrFunction(f.name, body, f.line, dict(fn.names), params, dict(f.data), dict(f.contents), allocated)
+        ir.folded = folded
         ir.loop_align = f.align_loops or 16  # codegen.LOOP_ALIGN_LOG2
         ir.same_as = f.same_as
         ir.vs_c = tuple(e for e in f.expects if e.metric == "vs_c")
@@ -1811,7 +1813,8 @@ def _x86(module: s.Module, diags: list[Diagnostic], avx512: bool) -> tuple[Progr
         ir.ret = f.ret if f.ret is not None and not f.ret.startswith("(") else None
         ir.spans = dict(fn.alloc.spans) if fn.alloc.positions else None  # None: not known (goto)
         ir.variables = [(p.name, p.kind, p.line, True) for p in f.params]
-        ir.variables += [(d.name, d.kind, d.line, False) for d in exprs.walk(f.body) if isinstance(d, s.VarDecl)]
+        declared = [d for d in exprs.walk(written_f.body) if isinstance(d, s.VarDecl)]
+        ir.variables += [(d.name, d.kind, d.line, False) for d in declared]
         ir.stack = _frame(f, fn)
         ir.tables = list(fn.tables)
         ir.globals = {g.name: g for g in module.globals if g.symbol}

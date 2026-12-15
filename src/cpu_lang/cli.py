@@ -145,6 +145,9 @@ def check(file: FileArg, uarch: UarchOpt = None, target: TargetOpt = None, overf
         if f.allocated:
             text = f"  {f.name}: " + ", ".join(f"{v} → {r}" for v, r in f.allocated.items())
             console.print(Text(text, style="dim"))
+        if f.folded:
+            text = f"  {f.name}, pliés dans les adresses : " + ", ".join(f"{v} = {at}" for v, at in f.folded.items())
+            console.print(Text(text, style="dim"))
 
 
 @app.command()

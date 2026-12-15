@@ -13,13 +13,13 @@
 import std.mem
 
 @data(n = 16, turns = 4096)
-@expect(golden_cove: vs_c <= 1.7)
-@expect(gracemont: vs_c <= 1.7)
+@expect(golden_cove: vs_c <= 1.2)
+@expect(gracemont: vs_c <= 0.8)
 @expect(neoverse_n2: vs_c <= 2.1)  // un cadre de pile par petit appel : #298, #323
 fn copy_16(dst: ptr<u8>, src: ptr<u8>, n: u64, turns: u64) {
     var k: u64 = 0
-    @expect(golden_cove: cycles_per_iter <= 7)
-    @expect(gracemont: cycles_per_iter <= 7)
+    @expect(golden_cove: cycles_per_iter <= 6)
+    @expect(gracemont: cycles_per_iter <= 6)
     @expect(neoverse_n2: cycles_per_iter <= 7)
     while (k < turns) {
         copy_u8(dst, src, n)
@@ -28,13 +28,13 @@ fn copy_16(dst: ptr<u8>, src: ptr<u8>, n: u64, turns: u64) {
 }
 
 @data(n = 16, turns = 4096, x = 7)
-@expect(golden_cove: vs_c <= 1.9)
-@expect(gracemont: vs_c <= 1.9)
+@expect(golden_cove: vs_c <= 1.5)
+@expect(gracemont: vs_c <= 0.9)
 @expect(neoverse_n2: vs_c <= 3)  // un cadre de pile par petit appel : #298, #323
 fn fill_16(dst: ptr<u8>, x: u8, n: u64, turns: u64) {
     var k: u64 = 0
-    @expect(golden_cove: cycles_per_iter <= 8.5)
-    @expect(gracemont: cycles_per_iter <= 9.5)
+    @expect(golden_cove: cycles_per_iter <= 7)
+    @expect(gracemont: cycles_per_iter <= 8)
     @expect(neoverse_n2: cycles_per_iter <= 12)
     while (k < turns) {
         fill(u8, dst, x, n)
@@ -82,8 +82,8 @@ fn find_16(a: ptr<u8>, x: u8, n: u64, turns: u64) -> u64 {
 @expect(neoverse_n2: vs_c <= 1.6)
 fn copy_256(dst: ptr<u8>, src: ptr<u8>, n: u64, turns: u64) {
     var k: u64 = 0
-    @expect(golden_cove: cycles_per_iter <= 9.5)
-    @expect(gracemont: cycles_per_iter <= 15)
+    @expect(golden_cove: cycles_per_iter <= 8)
+    @expect(gracemont: cycles_per_iter <= 12.5)
     @expect(neoverse_n2: cycles_per_iter <= 21)
     while (k < turns) {
         copy_u8(dst, src, n)
@@ -97,8 +97,8 @@ fn copy_256(dst: ptr<u8>, src: ptr<u8>, n: u64, turns: u64) {
 @expect(neoverse_n2: vs_c <= 2)
 fn fill_256(dst: ptr<u8>, x: u8, n: u64, turns: u64) {
     var k: u64 = 0
-    @expect(golden_cove: cycles_per_iter <= 9.5)
-    @expect(gracemont: cycles_per_iter <= 14)
+    @expect(golden_cove: cycles_per_iter <= 8)
+    @expect(gracemont: cycles_per_iter <= 11.5)
     @expect(neoverse_n2: cycles_per_iter <= 20.5)
     while (k < turns) {
         fill(u8, dst, x, n)
