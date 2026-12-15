@@ -1578,9 +1578,32 @@ class _Fn:
                     self.line, f"'{st}' : prfm pldl1keep, [p] (ou pldl2keep, pldl1strm), p une variable"
                 )
             case s.Instr(mnemonic, ops) if mnemonic in _RAW:
-                self.raw(mnemonic, ops)
+                self.raw_spilled(mnemonic, ops)
             case _:
                 raise _not_yet(self.line, f"l'instruction {type(st).__name__} ('{st}')")
+
+    def raw_spilled(self, mnemonic: str, ops: tuple[s.Operand, ...]) -> None:
+        """raw, the general registers among its operands that live in the frame loaded before (but
+        the first one, only written), and the first one stored after."""
+        waiting: dict[str, int] = {}  # variable -> its slot, a temporary standing for its home
+        for k, op in enumerate(ops):
+            if not isinstance(op, s.Name) or op.ident in waiting or op.ident in self.addressed:
+                continue
+            t, home = self.types.get(op.ident), self.homes.get(op.ident)
+            if t is None or not isinstance(home, int) or _is_float(t) or _is_vec(t):
+                continue
+            reg = self.temp(t)
+            if k or op in ops[1:]:
+                self.value(op, t, dest=reg)
+            waiting[op.ident], self.homes[op.ident] = home, reg
+        self.raw(mnemonic, ops)
+        for name, slot in waiting.items():
+            held = self.homes[name]
+            assert isinstance(held, str)
+            self.homes[name] = slot
+            if ops[0] == s.Name(name):
+                self.emit("str", RegOp(_view(held, self.types[name])), _slot(self.slot(slot)))
+            self.release(_Val(held, True))
 
     def raw(self, mnemonic: str, ops: tuple[s.Operand, ...]) -> None:
         """The instructions of a @vectorize search (comptime.vectorized_neon), on variables:

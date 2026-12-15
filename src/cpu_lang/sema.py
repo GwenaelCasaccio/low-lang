@@ -483,6 +483,34 @@ def _lower_jump(fn: _Fn, instr: s.Instr) -> IrInstr | None:
     return ir
 
 
+def _lower_spilled(fn: _Fn, instr: s.Instr) -> list[IrNode]:
+    """An instruction, its integer variables kept in memory loaded before into a temporary (but the
+    first, only written) and the first stored after: for those known to write nothing else."""
+    inside = {o.ident for o in instr.operands if isinstance(o, s.Name) and o.ident in fn.spills}
+    inside = {n for n in inside if (t := fn.types.get(n)) is not None and t.cls is RegClass.GPR and t.bits == 64}
+    if not inside or instr.mnemonic not in isa.ONE_RESULT:
+        ir = _lower_instr(fn, instr)
+        return [ir] if ir is not None else []
+    held: dict[str, str] = {}
+    for name in sorted(inside):
+        reg = fn.temp(RegClass.GPR, 64)
+        if reg is None:
+            fn.error(instr.line, f"'{instr}': {SHORTAGE} charger '{name}' (en mémoire)")
+            return []
+        held[name] = reg
+    moves = [s.Instr("mov", (s.Name(held[n]), fn.spills[n]), instr.line)
+             for n in sorted(inside) if s.Name(n) in instr.operands[1:]]  # fmt: skip
+    ops = tuple(s.Name(held[o.ident]) if isinstance(o, s.Name) and o.ident in held else o for o in instr.operands)
+    moves.append(dataclasses.replace(instr, operands=ops))
+    first = instr.operands[0]
+    if isinstance(first, s.Name) and first.ident in held:
+        moves.append(s.Instr("mov", (fn.spills[first.ident], s.Name(held[first.ident])), instr.line))
+    out: list[IrNode] = [ir for move in moves if (ir := _lower_instr(fn, move)) is not None]
+    for reg in held.values():
+        fn.release(reg)
+    return out
+
+
 def _focus(fn: _Fn, stmt: s.Stmt) -> None:
     match stmt:
         case s.Instr(operands=ops):
@@ -590,8 +618,7 @@ def _lower_block(fn: _Fn, stmts: tuple[s.Stmt, ...]) -> list[IrNode]:
             case s.Return():
                 out.extend(exprs.lower_return(fn, stmt))
             case s.Instr():
-                if (ir := _lower_instr(fn, stmt)) is not None:
-                    out.append(ir)
+                out.extend(_lower_spilled(fn, stmt))
             case s.Goto():
                 out.extend(_lower_goto(fn, stmt))
             case s.Label(name, line):
@@ -1118,7 +1145,8 @@ def check_noalias(f: s.Function) -> list[tuple[int, str]]:
         if p.noalias and (t is None or (t.name != "ptr" and t.pointee is None)):
             out.append((p.line, f"noalias : '{p.name}' n'est pas un pointeur (ptr, ptr<T>)"))
     length = max(
-        (v for k, v in data.items() if "." not in k and k not in ("page_kib", "threads", "smt")), default=1 << 16
+        (v for k, v in data.items() if "." not in k and k not in ("page_kib", "threads", "smt", "keep")),
+        default=1 << 16,
     )
     for name, dist in f.contents:
         if dist.kind != "global" or dist.symbol not in params:
@@ -1765,7 +1793,7 @@ def _x86(module: s.Module, diags: list[Diagnostic], avx512: bool) -> tuple[Progr
                              "(plusieurs cœurs à deux threads : pas encore)")  # fmt: skip
         for name, _ in (*f.data, *f.contents):
             base = name.removesuffix(".offset").removesuffix(".stride")
-            if name not in ("page_kib", "threads", "smt") and base not in params:
+            if name not in ("page_kib", "threads", "smt", "keep") and base not in params:
                 fn.error(f.line, f"@data: '{name}' n'est pas un paramètre de {f.name}")
         _check_alignment(fn, f)
         for line, msg in check_noalias(written_f):
