@@ -35,6 +35,7 @@ extern "C" {
 
 uint64_t hit_small(uint64_t n) { return look(table(0, 3500, 3500), n, 2047, 0); }
 uint64_t miss_small(uint64_t n) { return look(table(0, 3500, 3500), n, 2047, 1000000); }
+uint64_t miss_fresh(uint64_t n) { return look(table(0, 3500, 3500), n, 262143, 1000000); }
 uint64_t miss_half(uint64_t n) { return look(table(2, 1700, 3500), n, 2047, 1000000); }
 uint64_t hit_large(uint64_t n) { return look(table(1, 400000, 400000), n, 262143, 0); }
 uint64_t miss_large(uint64_t n) { return look(table(1, 400000, 400000), n, 262143, 1000000); }

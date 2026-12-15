@@ -16,14 +16,20 @@
 // le même pour une table, ce n'est pas vérifié) ; l'échec est rendu, jamais un arrêt caché.
 //
 // Disposition (celle de SwissTable) : les cases {clé, valeur}, puis un octet de contrôle par case,
-// dans le même bloc. L'octet dit : vide (128), effacée (254), ou prise, avec 7 bits du hachage.
-// Les cases vont par groupes de 16, dont les octets se comparent en une instruction (SSE2 /
-// NEON) : une recherche lit un groupe, ne compare que les clés dont les 7 bits sont égaux (une
-// fausse sur 128), et s'arrête au premier groupe qui a une case vide. Une clé absente ne lit
-// donc, presque toujours, aucune case.
+// puis un octet de débordement par groupe de 16 cases, dans le même bloc. L'octet de contrôle dit :
+// vide (128), ou prise, avec 7 bits du hachage. Ceux d'un groupe se comparent en une instruction
+// (SSE2 / NEON) : une recherche ne compare que les clés dont les 7 bits sont égaux (une fausse
+// sur 128).
 //
-// Pleine aux 7/8, la table double (ou se refait à la même taille si ce sont des cases effacées
-// qui l'encombrent). Une adresse de case n'est valable que jusqu'au prochain appel qui prend le tas.
+// Débordement : une clé qui trouve un groupe plein va au suivant, et allume dans l'octet du groupe
+// un bit parmi 8, choisi par son hachage. Une recherche ne va plus loin que si le bit de sa clé
+// est allumé. « Plein » ne suffit pas : à 85 %, une clé absente lirait un deuxième groupe 4 fois
+// sur 10, contre 1 sur 10 avec ce bit, et ce branchement serait mal prédit.
+//
+// Pleine aux 7/8, la table double. Retirer une clé vide sa case, mais les bits de débordement
+// restent : une case retirée d'un groupe qui a débordé n'est pas rendue à left, et la table finit
+// par se refaire à la même taille, bits éteints. Une adresse de case n'est valable que jusqu'au
+// prochain appel qui prend le tas.
 
 import std.alloc
 import std.hash
@@ -39,18 +45,18 @@ struct MapSlot(comptime K: type, comptime V: type) {
 struct Map(comptime K: type, comptime V: type) {
     ctrl: ptr<u8>                      // un octet par case
     slots: ptr<MapSlot<K, V>>
+    over: ptr<u8>                      // un octet de débordement par groupe
     mask: u64                          // nombre de groupes - 1, une puissance de 2 moins 1
     len: u64
-    left: u64                          // cases vides à prendre encore avant de refaire la table
+    left: u64                          // clés à ajouter encore avant de refaire la table
     cap: u64                           // 0 : rien d'alloué
 }
 
 const MAP_EMPTY = 128
-const MAP_DELETED = 254
 const MAP_NONE = 18446744073709551615
 
 // Le groupe d'une table vide : une recherche s'y arrête sans cas particulier
-global _MAP_NOTHING: [u8; 16] = [128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128]
+global _MAP_NOTHING: [u8; 17] = [128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 0]
 
 // --- un groupe de 16 octets -----------------------------------------------------------------
 // Un masque a un bit par case, tous les _map_lane bits : 1 sur x86 (pmovmskb), 4 sur aarch64
@@ -75,7 +81,7 @@ fn _map_same(v: u8x16, w: u8x16) -> u64 for aarch64 {
     return m & 1229782938247303441      // 0x1111111111111111
 }
 
-// Les cases vides ou effacées : le bit du haut
+// Les cases vides : le bit du haut
 @inline
 fn _map_unused(v: u8x16) -> u64 for x86_64 {
     var m: u64
@@ -114,6 +120,7 @@ fn _map_lane(m: u64) -> u64 for aarch64 {
 
 fn map_init(comptime K: Hash, comptime V: type, m: ptr<Map<K, V>>) {
     m[0].ctrl = &_MAP_NOTHING[0]
+    m[0].over = &_MAP_NOTHING[16]
     m[0].slots = ptr<MapSlot<K, V>>(0)
     m[0].mask = 0
     m[0].len = 0
@@ -125,7 +132,7 @@ fn map_init(comptime K: Hash, comptime V: type, m: ptr<Map<K, V>>) {
 fn map_free(comptime K: Hash, comptime V: type, m: ptr<Map<K, V>>, h: ptr<Heap>) {
     var cap: u64 = m[0].cap
     if (cap != 0) {
-        dealloc(u8, h, ptr<u8>(m[0].slots), cap * (size_of(MapSlot<K, V>) + 1))
+        dealloc(u8, h, ptr<u8>(m[0].slots), cap * (size_of(MapSlot<K, V>) + 1) + (cap >> 4))
     }
     map_init(K, V, m)
 }
@@ -135,6 +142,7 @@ fn map_clear(comptime K: Hash, comptime V: type, m: ptr<Map<K, V>>) {
     var cap: u64 = m[0].cap
     if (cap != 0) {
         fill(u8, m[0].ctrl, 128, cap)
+        fill(u8, m[0].over, 0, cap >> 4)
     }
     m[0].len = 0
     m[0].left = cap - (cap >> 3)
@@ -143,7 +151,7 @@ fn map_clear(comptime K: Hash, comptime V: type, m: ptr<Map<K, V>>) {
 // --- chercher -------------------------------------------------------------------------------
 
 // La case de la clé, MAP_NONE si elle n'y est pas. Le premier groupe, copié chez l'appelant ;
-// s'il est plein sans avoir la clé, les suivants, dans une fonction à part.
+// s'il a débordé, les suivants, dans une fonction à part.
 @inline
 fn _map_find(comptime K: Hash, comptime V: type, m: ptr<Map<K, V>>, k: K, h: u64) -> u64 {
     var ctrl: ptr<u8> = m[0].ctrl
@@ -163,18 +171,18 @@ fn _map_find(comptime K: Hash, comptime V: type, m: ptr<Map<K, V>>, k: K, h: u64
         }
         hits = hits & (hits - 1)
     }
-    var none: u8 = 128
-    var empty: u8x16 = splat(none)
-    var holes: u64 = _map_same(v, empty)
+    var over: ptr<u8> = m[0].over
+    var bits: u64 = over[base >> 4]
+    var more: u64 = (bits >> (h & 7)) & 1
     @cold
-    if (holes == 0) {
+    if (more != 0) {
         return _map_find_next(K, V, m, k, h)
     }
     return MAP_NONE
 }
 
 // Les groupes suivants : +1, +2, +3... un nombre de groupes en puissance de 2, chacun est vu une
-// fois. Il reste toujours une case vide quelque part : la boucle finit.
+// fois. Après bien des retraits, tous peuvent avoir débordé : la boucle s'arrête au dernier.
 fn _map_find_next(comptime K: Hash, comptime V: type, m: ptr<Map<K, V>>, k: K, h: u64) -> u64 {
     var ctrl: ptr<u8> = m[0].ctrl
     var slots: ptr<MapSlot<K, V>> = m[0].slots
@@ -182,10 +190,9 @@ fn _map_find_next(comptime K: Hash, comptime V: type, m: ptr<Map<K, V>>, k: K, h
     var at: u64 = (h >> 7) & mask
     var low: u8 = u8(h & 127)
     var want: u8x16 = splat(low)
-    var none: u8 = 128
-    var empty: u8x16 = splat(none)
+    var over: ptr<u8> = m[0].over
     var step: u64 = 0
-    while (1 == 1) {
+    while (step < mask) {
         step += 1
         at = (at + step) & mask
         var v: u8x16 = ctrl[at * 16]
@@ -199,8 +206,9 @@ fn _map_find_next(comptime K: Hash, comptime V: type, m: ptr<Map<K, V>>, k: K, h
             }
             hits = hits & (hits - 1)
         }
-        var holes: u64 = _map_same(v, empty)
-        if (holes != 0) {
+        var bits: u64 = over[at]
+        var more: u64 = (bits >> (h & 7)) & 1
+        if (more == 0) {
             return MAP_NONE
         }
     }
@@ -229,11 +237,11 @@ fn map_ptr(comptime K: Hash, comptime V: type, m: ptr<Map<K, V>>, k: K) -> Optio
         }
         hits = hits & (hits - 1)
     }
-    var none: u8 = 128
-    var empty: u8x16 = splat(none)
-    var holes: u64 = _map_same(v, empty)
+    var over: ptr<u8> = m[0].over
+    var bits: u64 = over[base >> 4]
+    var more: u64 = (bits >> (h & 7)) & 1
     @branch(taken = 0.05)
-    if (holes == 0) {                   // groupe plein : la clé est peut-être plus loin
+    if (more != 0) {                    // le groupe a débordé : la clé est peut-être plus loin
         return tail _map_ptr_next(K, V, m, k, h)
     }
     return Option.None
@@ -268,11 +276,11 @@ fn map_get(comptime K: Hash, comptime V: type, m: ptr<Map<K, V>>, k: K) -> Optio
         }
         hits = hits & (hits - 1)
     }
-    var none: u8 = 128
-    var empty: u8x16 = splat(none)
-    var holes: u64 = _map_same(v, empty)
+    var over: ptr<u8> = m[0].over
+    var bits: u64 = over[base >> 4]
+    var more: u64 = (bits >> (h & 7)) & 1
     @branch(taken = 0.05)
-    if (holes == 0) {                   // groupe plein : la clé est peut-être plus loin
+    if (more != 0) {                    // le groupe a débordé : la clé est peut-être plus loin
         return tail _map_get_next(K, V, m, k, h)
     }
     return Option.None
@@ -296,13 +304,17 @@ fn map_has(comptime K: Hash, comptime V: type, m: ptr<Map<K, V>>, k: K) -> bool 
 
 // --- ajouter --------------------------------------------------------------------------------
 
-// La première case libre (vide ou effacée) sur le chemin de h ; il y en a toujours une
-fn _map_hole(ctrl: ptr<u8>, mask: u64, h: u64) -> u64 {
+// La première case vide sur le chemin de h ; il y en a toujours une. Chaque groupe plein passé
+// retient qu'une clé comme h est allée plus loin.
+fn _map_hole(ctrl: ptr<u8>, over: ptr<u8>, mask: u64, h: u64) -> u64 {
     var at: u64 = (h >> 7) & mask
     var step: u64 = 0
     var v: u8x16 = ctrl[at * 16]
     var holes: u64 = _map_unused(v)
+    var bit: u64 = 1 << (h & 7)
     while (holes == 0) {
+        var had: u64 = over[at]
+        over[at] = u8(had | bit)
         step += 1
         at = (at + step) & mask
         v = ctrl[at * 16]
@@ -315,10 +327,10 @@ fn _map_hole(ctrl: ptr<u8>, mask: u64, h: u64) -> u64 {
 // Un bloc neuf de cap cases, chaque clé remise à sa place, l'ancien rendu. 0 : refusé, m intacte.
 fn _map_move(comptime K: Hash, comptime V: type, m: ptr<Map<K, V>>, h: ptr<Heap>, cap: u64) -> bool {
     var each: u64 = size_of(MapSlot<K, V>) + 1
-    if (cap > HEAP_MAX_BYTES / each) {
+    if (cap > HEAP_MAX_BYTES / (each + 1)) {
         return 0
     }
-    var o: Option<ptr<u8>> = alloc(u8, h, cap * each)
+    var o: Option<ptr<u8>> = alloc(u8, h, cap * each + (cap >> 4))
     if (o.tag == Option.None) {
         return 0
     }
@@ -326,6 +338,8 @@ fn _map_move(comptime K: Hash, comptime V: type, m: ptr<Map<K, V>>, h: ptr<Heap>
     var slots: ptr<MapSlot<K, V>> = ptr<MapSlot<K, V>>(block)
     var ctrl: ptr<u8> = &block[cap * size_of(MapSlot<K, V>)]
     fill(u8, ctrl, 128, cap)
+    var over: ptr<u8> = &ctrl[cap]
+    fill(u8, over, 0, cap >> 4)
     var mask: u64 = (cap >> 4) - 1
     var old: ptr<MapSlot<K, V>> = m[0].slots
     var octl: ptr<u8> = m[0].ctrl
@@ -333,16 +347,17 @@ fn _map_move(comptime K: Hash, comptime V: type, m: ptr<Map<K, V>>, h: ptr<Heap>
     for (var j: u64 = 0; j < n; j += 1) {
         if (octl[j] < 128) {
             var x: u64 = K.hash(old[j].key)
-            var i: u64 = _map_hole(ctrl, mask, x)
+            var i: u64 = _map_hole(ctrl, over, mask, x)
             ctrl[i] = u8(x & 127)
             @copy
             slots[i] = old[j]
         }
     }
     if (n != 0) {
-        dealloc(u8, h, ptr<u8>(old), n * each)
+        dealloc(u8, h, ptr<u8>(old), n * each + (n >> 4))
     }
     m[0].ctrl = ctrl
+    m[0].over = over
     m[0].slots = slots
     m[0].mask = mask
     m[0].left = cap - (cap >> 3) - m[0].len
@@ -366,7 +381,7 @@ fn map_reserve(comptime K: Hash, comptime V: type, m: ptr<Map<K, V>>, h: ptr<Hea
     return _map_move(K, V, m, h, cap)
 }
 
-// Plus de case vide : le double, ou la même taille si la moitié des cases sont effacées
+// Plus de place : le double, ou la même taille si la moitié est perdue par des retraits
 fn _map_grow(comptime K: Hash, comptime V: type, m: ptr<Map<K, V>>, h: ptr<Heap>) -> bool {
     var cap: u64 = m[0].cap
     if (cap == 0) {
@@ -387,24 +402,20 @@ fn map_ptr_or_put(comptime K: Hash, comptime V: type, m: ptr<Map<K, V>>, h: ptr<
     if (i != MAP_NONE) {
         return Option.Some(&slots[i].value)
     }
-    i = _map_hole(m[0].ctrl, m[0].mask, x)
+    i = _map_hole(m[0].ctrl, m[0].over, m[0].mask, x)
     var ctrl: ptr<u8> = m[0].ctrl
-    var was: u64 = ctrl[i]
     @cold
-    if (was == 128 && m[0].left == 0) {  // de plus en plus rare, la capacité double
+    if (m[0].left == 0) {               // de plus en plus rare, la capacité double
         var grown: bool = _map_grow(K, V, m, h)
         if (grown == 0) {
             return Option.None
         }
         ctrl = m[0].ctrl
         slots = m[0].slots
-        i = _map_hole(ctrl, m[0].mask, x)
-        was = 128
+        i = _map_hole(ctrl, m[0].over, m[0].mask, x)
     }
     ctrl[i] = u8(x & 127)
-    if (was == 128) {
-        m[0].left -= 1
-    }
+    m[0].left -= 1
     m[0].len += 1
     @copy
     slots[i].key = k
@@ -435,8 +446,7 @@ fn map_put_or_exit(comptime K: Hash, comptime V: type, m: ptr<Map<K, V>>, h: ptr
 
 // --- retirer --------------------------------------------------------------------------------
 
-// Retire la clé : 1 si elle y était. Si son groupe a déjà une case vide, aucune recherche ne va
-// plus loin : la case redevient vide. Sinon elle est marquée effacée.
+// Retire la clé : 1 si elle y était.
 fn map_del(comptime K: Hash, comptime V: type, m: ptr<Map<K, V>>, k: K) -> bool {
     var x: u64 = K.hash(k)
     var i: u64 = _map_find(K, V, m, k, x)
@@ -444,16 +454,11 @@ fn map_del(comptime K: Hash, comptime V: type, m: ptr<Map<K, V>>, k: K) -> bool 
         return 0
     }
     var ctrl: ptr<u8> = m[0].ctrl
-    var base: u64 = i & 18446744073709551600
-    var v: u8x16 = ctrl[base]
-    var none: u8 = 128
-    var empty: u8x16 = splat(none)
-    var holes: u64 = _map_same(v, empty)
-    if (holes != 0) {
-        ctrl[i] = 128
+    var over: ptr<u8> = m[0].over
+    var bits: u64 = over[i >> 4]
+    ctrl[i] = 128
+    if (bits == 0) {                    // sinon la place est perdue jusqu'à la prochaine table
         m[0].left += 1
-    } else {
-        ctrl[i] = 254
     }
     m[0].len -= 1
     return 1
@@ -479,6 +484,8 @@ gen fn map_each(comptime K: type, comptime V: type, m: ptr<Map<K, V>>) -> ptr<Ma
 // le simulateur en connaît chaque octet, donc suit les vrais chemins. Les 32 premières clés
 // tournent : les branchements s'apprennent.
 
+const _OVER: [u8; 4] = [0, 0, 0, 0]     // aucun groupe plein
+
 const _CTRL: [u8; 64] = [
     0, 5, 11, 57, 23, 13, 115, 115, 17, 47, 53, 27, 105, 128, 128, 128,
     1, 3, 4, 26, 121, 28, 48, 18, 31, 53, 104, 103, 128, 128, 128, 128,
@@ -499,6 +506,7 @@ const _SLOTS: [u64; 128] = [
 
 fn _posed(m: ptr<Map<u64, u64>>) {
     m[0].ctrl = ptr<u8>(&_CTRL[0])
+    m[0].over = ptr<u8>(&_OVER[0])
     m[0].slots = ptr<MapSlot<u64, u64>>(&_SLOTS[0])
     m[0].mask = 3
     m[0].len = 50
@@ -719,7 +727,53 @@ test "la table des contrats est celle que map_put range" {
             bad += 1
         }
     }
+    var over: ptr<u8> = m.over
+    for (var g: u64 = 0; g < 4; g += 1) {
+        if (over[g] != _OVER[g]) {
+            bad += 1
+        }
+    }
     assert(bad == 0)
+    heap_release(&h)
+}
+
+test "tous les groupes débordés : une recherche finit, la table se refait" {
+    var h: Heap
+    heap_init(&h, 1 << 22)
+    var m: Map<u64, u64>
+    map_init(u64, u64, &m)
+    for (var i: u64 = 0; i < 112; i += 1) {          // 128 cases, pleines aux 7/8
+        map_put_or_exit(u64, u64, &m, &h, i, i)
+    }
+    assert(m.cap == 128)
+    fill(u8, m.over, 255, 8)
+    var bad: u64 = 0
+    for (var j: u64 = 0; j < 500; j += 1) {
+        var there: bool = map_has(u64, u64, &m, j)
+        var want: bool = j < 112
+        if (there != want) {
+            bad += 1
+        }
+    }
+    for (var d: u64 = 0; d < 100; d += 1) {
+        if (map_del(u64, u64, &m, d) == 0) {
+            bad += 1
+        }
+    }
+    assert(m.len == 12)
+    assert(m.left == 0)                              // aucune place rendue
+    map_put_or_exit(u64, u64, &m, &h, 1000, 1)
+    assert(m.cap == 128)                             // refaite à la même taille
+    assert(m.left == 99)
+    for (var k: u64 = 0; k < 112; k += 1) {
+        var kept: bool = map_has(u64, u64, &m, k)
+        var due: bool = k >= 100
+        if (kept != due) {
+            bad += 1
+        }
+    }
+    assert(bad == 0)
+    map_free(u64, u64, &m, &h)
     heap_release(&h)
 }
 

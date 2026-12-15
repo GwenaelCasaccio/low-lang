@@ -3963,9 +3963,9 @@ Ce que coûte un appel à du code que le compilateur ne voit pas reste lisible :
 
   ```
   (gdb) break map_get__Str_u64
-  Breakpoint 1, map_get__Str_u64 (m=0x7fffffffd0b0, k=0x7fffffffd000) at .../std/map.cl:253
+  Breakpoint 1, map_get__Str_u64 (m=0x7fffffffd0b0, k=0x7fffffffd000) at .../std/map.cl:261
   (gdb) print *m
-  $1 = {ctrl = 0x7ffff7e99500 "\031Tg>C|M2h\200...", slots = 0x7ffff7e99200, mask = 1, len = 24, left = 4, cap = 32}
+  $1 = {ctrl = 0x7ffff7e99500 "\031Tg>C|M2h\200...", slots = 0x7ffff7e99200, over = 0x7ffff7e99520 "", mask = 1, len = 24, left = 4, cap = 32}
   (gdb) print m->slots[0]
   $2 = {key = {ptr = 0x55555555c6b0 "mov", len = 3}, value = 1282}
   ```
@@ -4346,7 +4346,7 @@ coût par élément, pour le P-core et pour l'E-core**, vérifiés par
 | `std.arena` | `Arena`, `arena_init(&ar, &h, octets)`, `arena_alloc(T, &ar, n)` (→ `Option<ptr<T>>`), `arena_bytes`, `arena_reset`, `arena_free` : allocation par incrément sur un tas de `std.alloc`, écrite dans le langage | ~12 instructions, sans appel | idem |
 | `std.array` | `Vec<T>` (`data`, `len`, `cap`), `vec_init(T, &v)`, `vec_push(T, &v, &h, x)` (→ `bool`), `vec_push_or_exit`, `vec_reserve(T, &v, &h, n)`, `vec_push_reserved(T, &v, x)`, `vec_grow(T, &v, &h, n)` (→ `Option<ptr<T>>`, n places à écrire), `vec_extend(T, &v, &h, xs)`, `vec_pop`, `vec_at(T, &v, i)` (→ `Option<T>`), `vec_ptr` (→ `Option<ptr<T>>`), `vec_slice` (→ `slice<T>`), `vec_truncate`, `vec_free(T, &v, &h)` : tableau qui grandit, sur un tas de `std.alloc` passé à l'appel, sans la libc | `vec_push` sur un `Vec` local : 1 c simulé | 2 |
 | `std.hash` | `interface Hash { hash(k: Self) -> u64, eq(a: Self, b: Self) -> bool }` : les entiers, et `Str` (`ptr`, `len`) pour les chaînes | un entier : `imul`, `shr`, `xor` | idem |
-| `std.map` | `Map<K, V>` (`K: Hash`), `map_init(K, V, &m)`, `map_put(K, V, &m, &h, k, v)` (→ `bool`), `map_put_or_exit`, `map_get(K, V, &m, k)` (→ `Option<V>`), `map_ptr` (→ `Option<ptr<V>>`), `map_has`, `map_ptr_or_put(K, V, &m, &h, k, first)` (une seule recherche, pour compter), `map_del` (→ `bool`), `map_reserve`, `map_clear`, `map_free`, `for (s in map_each(K, V, &m))` : table de hachage sur un tas de `std.alloc`, sans la libc | `map_get`, clé `u64`, en L1 : 9,3 c simulés (trouvée), 13,2 (absente) | 14,3 et 16,8 |
+| `std.map` | `Map<K, V>` (`K: Hash`), `map_init(K, V, &m)`, `map_put(K, V, &m, &h, k, v)` (→ `bool`), `map_put_or_exit`, `map_get(K, V, &m, k)` (→ `Option<V>`), `map_ptr` (→ `Option<ptr<V>>`), `map_has`, `map_ptr_or_put(K, V, &m, &h, k, first)` (une seule recherche, pour compter), `map_del` (→ `bool`), `map_reserve`, `map_clear`, `map_free`, `for (s in map_each(K, V, &m))` : table de hachage sur un tas de `std.alloc`, sans la libc | `map_get`, clé `u64`, en L1 : 9,3 c simulés (trouvée), 13,7 (absente) | 14,2 et 16,8 |
 | `std.file` | `read_file`, `read_all` (→ `(octets, longueur)`, un 0 après), `Reader`, `reader_init`, `reader_line`, `reader_free` ; `open`, `read`, `close` | une ligne : `str_find` (32 octets par test), un `read` par tampon de 64 Kio | idem |
 | `std.pool` | `Pool`, `pool_init(&pl, &h)`, `pool_alloc(T, &pl)` (→ `Option<ptr<T>>`), `pool_free(T, &pl, p)`, `pool_live`, `pool_release` : objets d'un type, libérables un par un (liste libre), sur un tas de `std.alloc` | réutiliser : 1 lecture + 1 écriture ; libérer : 4 instructions | idem |
 | `std.str` | `str_len`, `str_eq`, `str_hash` (FNV-1a), `str_find`, `str_parse_u64`, `str_copy`, `str_concat`, `str_from_u64`, `str_print` : des `slice<u8>` | `str_hash` 4 c/octet (dépendances) ; `str_find` 2 c, `str_eq` 2,5 c / 32 octets | 6 ; `str_find` 3, `str_eq` 3,5 / 32 |
@@ -4434,16 +4434,19 @@ coût par élément, pour le P-core et pour l'E-core**, vérifiés par
   d'un coup. Une struct se pousse par valeur et se lit par `vec_ptr` (`Option` d'une struct
   n'existe pas encore).
 - **Table de hachage** (`std.map`, #282) : `Map<K, V>`, la disposition de SwissTable. Les cases
-  {clé, valeur}, puis un octet de contrôle par case, dans un seul bloc : vide, effacée, ou prise
-  avec 7 bits du hachage. Les cases vont par groupes de 16, dont les octets se comparent en une
+  {clé, valeur}, puis un octet de contrôle par case, dans un seul bloc : vide, ou prise avec 7
+  bits du hachage. Les cases vont par groupes de 16, dont les octets se comparent en une
   instruction (`vpcmpeqb` + `vpmovmskb`, ou `cmeq` + `shrn`) : une clé absente ne lit presque
-  jamais une case. Pleine aux 7/8, la table double, ou se refait à la même taille si ce sont des
-  cases effacées qui l'encombrent. Une clé est un type qui a un `impl Hash` ; une `Str` n'est pas
-  copiée, ses octets doivent vivre aussi longtemps que la table. Un mauvais hachage ne rend rien
-  faux, seulement lent.
+  jamais une case. Un octet de débordement par groupe dit si une clé a dû aller plus loin : une
+  recherche ne suit que si le bit de sa clé (un parmi 8) est allumé, même quand le groupe est
+  plein. À 85 %, 12 clés absentes sur 100 lisent un deuxième groupe, au lieu de 41. Pleine aux
+  7/8, la table double, ou se refait à la même taille si des retraits ont perdu la place. Une clé
+  est un type qui a un `impl Hash` ; une `Str` n'est pas copiée, ses octets doivent vivre aussi
+  longtemps que la table. Un mauvais hachage ne rend rien faux, seulement lent.
   `bench/map.cl` la compare à `std::unordered_map` : deux à trois fois plus rapide pour remplir,
-  supprimer, et chercher dans une grande table ; plus lente pour une clé absente d'une petite
-  table remplie à 85 %, où un groupe sur trois est plein et fait lire le suivant.
+  supprimer, et chercher dans une grande table ; devant aussi sur une petite table pleine à 85 %,
+  clé présente ou absente ; 10 à 15 % derrière sur Golden Cove pour une clé absente d'une petite
+  table à moitié vide.
 - **Fichiers et entrée** (`std.file`) : `read_file("prog.txt")` rend le fichier entier, suivi
   d'un 0, dans un bloc qui double par `realloc` (`(0, 0)` si le fichier ne s'ouvre pas, et
   `perror` dit pourquoi). `Reader` lit ligne par ligne (l'entrée standard pour une boucle
