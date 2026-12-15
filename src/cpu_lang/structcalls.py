@@ -170,7 +170,15 @@ class _Fn:
                         args[j] = s.Name(tmp)
                 return replace(call, args=tuple(args)) if args != list(call.args) else call
 
+            if isinstance(st, (s.While, s.For)):  # not lowered to a Loop: no place to compute it again
+                out.append(st)
+                continue
             lifted = map_nodes(st, s.FnCall, lift)  # fills `before`
+            if before and isinstance(lifted, s.Loop):  # in the condition: computed before each test
+                decls = [d for d in before if isinstance(d, s.VarDecl)]
+                again = [s.Assign(s.Name(d.name), "", d.init, d.line) for d in decls if d.init is not None]
+                lifted = replace(lifted, latch=(*lifted.latch, *again))
+                before = [replace(d, init=None) for d in decls]
             out += [*before, lifted]
         return tuple(out)
 
@@ -214,7 +222,7 @@ class _Fn:
                     assert isinstance(value, s.FnCall)
                     return [self._call(value, s.Name(RET), line), s.Return(None, line)]
                 return [s.Assign(s.Index(RET, s.Imm(0), None), "copy", value, line), s.Return(None, line)]
-        for node in _nodes(st):
+        for node in _nodes(st, blocks=False):  # the blocks inside st: rewritten and checked already
             if isinstance(node, s.FnCall) and (r := self._sret(node)) is not None:
                 self.error(
                     getattr(st, "line", self.f.line),
@@ -242,14 +250,16 @@ def _blocks(node: Any, g: Callable[[Any], Any]) -> Any:
     return node
 
 
-def _nodes(node: Any) -> list[Any]:
+def _nodes(node: Any, *, blocks: bool = True) -> list[Any]:
+    """The node and every node inside it; blocks=False: not the statements of its blocks."""
     out: list[Any] = []
     stack = [node]
     while stack:
         n = stack.pop()
         out.append(n)
         if isinstance(n, tuple):
-            stack.extend(n)
+            if blocks or not n or not isinstance(n[0], _STMTS):
+                stack.extend(n)
         elif hasattr(n, "__dataclass_fields__") and not isinstance(n, type):
             stack.extend(getattr(n, k) for k in n.__dataclass_fields__)
     return out
