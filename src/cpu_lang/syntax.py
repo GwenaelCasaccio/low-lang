@@ -861,6 +861,7 @@ class Function:
     closure: bool = False  # `|x| [k] x * k` (generics.py): only copied by inline.py, then dropped
     fused: tuple[str, ...] = ()  # `for (x in range(0, n)) : fusionné, ...`: shown in the assembly
     generator: bool = False  # `gen fn`: its body runs only inside a `for (x in g(...))` (generators.py)
+    entry: bool = False  # @entry: the kernel jumps here (argc, argv on the stack), never returns (#272)
     base_only: bool = False  # an instance no call names, the base of a schedule: dropped once it is made
 
 

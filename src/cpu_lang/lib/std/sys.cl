@@ -1,0 +1,116 @@
+// std.sys : le noyau Linux sans la libc, par syscall(n, ...) (#272).
+//
+//   import std.sys
+//   var n: i64 = sys_write(1, "salut\n", 6)          // un négatif : l'erreur (-9 : EBADF)
+//   var fd: i64 = sys_openat(AT_FDCWD, "f.txt", O_RDONLY, 0)
+//   var p: i64 = sys_mmap(0, 1 << 20, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0)
+//   sys_exit_group(0)
+//
+// Chaque fonction est un appel système, rien d'autre : le numéro dans rax (x86-64) ou x8
+// (aarch64), les arguments dans les registres du noyau, puis syscall / svc #0. Pas de errno :
+// le résultat est celui du noyau, -errno en cas d'erreur. Les numéros diffèrent d'une cible à
+// l'autre : une variante par cible (x86-64 : arch/x86/entry/syscalls/syscall_64.tbl ;
+// aarch64 : include/uapi/asm-generic/unistd.h). Le simulateur ne voit pas le noyau.
+
+const AT_FDCWD = -100        // openat : un chemin relatif part du répertoire courant
+const O_RDONLY = 0
+const O_WRONLY = 1
+const O_RDWR = 2
+const O_CREAT = 64
+const O_TRUNC = 512
+const PROT_READ = 1
+const PROT_WRITE = 2
+const PROT_NONE = 0
+const MAP_PRIVATE = 2
+const MAP_ANONYMOUS = 32
+const CLOCK_MONOTONIC = 1
+
+// read : les octets lus, 0 en fin de fichier
+fn sys_read(fd: i32, buf: ptr<u8>, n: u64) -> i64 for x86_64 {
+    return syscall(0, fd, buf, n)
+}
+
+fn sys_read(fd: i32, buf: ptr<u8>, n: u64) -> i64 for aarch64 {
+    return syscall(63, fd, buf, n)
+}
+
+// write : les octets écrits (parfois moins que n)
+fn sys_write(fd: i32, buf: ptr<u8>, n: u64) -> i64 for x86_64 {
+    return syscall(1, fd, buf, n)
+}
+
+fn sys_write(fd: i32, buf: ptr<u8>, n: u64) -> i64 for aarch64 {
+    return syscall(64, fd, buf, n)
+}
+
+// openat : le descripteur
+fn sys_openat(dir: i32, path: ptr<u8>, flags: i32, mode: u32) -> i64 for x86_64 {
+    return syscall(257, dir, path, flags, mode)
+}
+
+fn sys_openat(dir: i32, path: ptr<u8>, flags: i32, mode: u32) -> i64 for aarch64 {
+    return syscall(56, dir, path, flags, mode)
+}
+
+// close : 0
+fn sys_close(fd: i32) -> i64 for x86_64 {
+    return syscall(3, fd)
+}
+
+fn sys_close(fd: i32) -> i64 for aarch64 {
+    return syscall(57, fd)
+}
+
+// mmap : l'adresse (un négatif : l'erreur)
+fn sys_mmap(addr: ptr<u8>, n: u64, prot: i32, flags: i32, fd: i32, off: u64) -> i64 for x86_64 {
+    return syscall(9, addr, n, prot, flags, fd, off)
+}
+
+fn sys_mmap(addr: ptr<u8>, n: u64, prot: i32, flags: i32, fd: i32, off: u64) -> i64 for aarch64 {
+    return syscall(222, addr, n, prot, flags, fd, off)
+}
+
+// mprotect : 0
+fn sys_mprotect(addr: ptr<u8>, n: u64, prot: i32) -> i64 for x86_64 {
+    return syscall(10, addr, n, prot)
+}
+
+fn sys_mprotect(addr: ptr<u8>, n: u64, prot: i32) -> i64 for aarch64 {
+    return syscall(226, addr, n, prot)
+}
+
+// munmap : 0
+fn sys_munmap(addr: ptr<u8>, n: u64) -> i64 for x86_64 {
+    return syscall(11, addr, n)
+}
+
+fn sys_munmap(addr: ptr<u8>, n: u64) -> i64 for aarch64 {
+    return syscall(215, addr, n)
+}
+
+// clock_gettime : 0 ; ts[0] secondes, ts[1] nanosecondes
+fn sys_clock_gettime(clock: i32, ts: ptr<i64>) -> i64 for x86_64 {
+    return syscall(228, clock, ts)
+}
+
+fn sys_clock_gettime(clock: i32, ts: ptr<i64>) -> i64 for aarch64 {
+    return syscall(113, clock, ts)
+}
+
+// getpid : le numéro du processus
+fn sys_getpid() -> i64 for x86_64 {
+    return syscall(39)
+}
+
+fn sys_getpid() -> i64 for aarch64 {
+    return syscall(172)
+}
+
+// exit_group : jamais : le processus s'arrête
+fn sys_exit_group(code: i32) -> i64 for x86_64 {
+    return syscall(231, code)
+}
+
+fn sys_exit_group(code: i32) -> i64 for aarch64 {
+    return syscall(94, code)
+}
