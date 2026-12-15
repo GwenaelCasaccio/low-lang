@@ -9,6 +9,11 @@ computed into a temporary at the test itself (exprs.lower_cond_sides).
 In a loop, the condition is tested again after each iteration: the variable is computed
 again at the end of the body (the latch, where `continue` goes).
 
+An index that an address cannot hold (`a[idx[i]]`, `d[v[0].len]`, `a[i * j]`) is computed first
+too, into its variable: an x86 or arm64 address takes one register times a constant. A call
+whose result goes elsewhere than into a variable (`v.data = alloc(n)`, `s += f(x)`) is received
+in a variable first, then stored: the call is made before the address of the target is read.
+
 && and || only evaluate their second term when the first does not decide: a call there cannot
 be computed beforehand without changing the program (`i < n && f(a[i])`): an error says so.
 """
@@ -78,10 +83,19 @@ class Kinds:
         return None
 
 
+def _addressable(index: s.Expr) -> bool:
+    """i, i + k, k*i + c: what an address holds (exprs.index_mem)."""
+    from cpu_lang import exprs  # noqa: PLC0415
+
+    return exprs._affine(index) is not None
+
+
 def _needs_statement(e: s.Expr, kinds: Kinds) -> bool:
     match e:
         case s.FnCall() | s.Chained():
             return True
+        case s.Index(_, index, _):
+            return not _addressable(index) or _needs_statement(index, kinds)
         case s.BinOp(op, lhs, rhs):
             division = op in s.DIVLIKE and kinds.of(e) not in ("f32", "f64")
             return division or _needs_statement(lhs, kinds) or _needs_statement(rhs, kinds)
@@ -125,6 +139,8 @@ class _Hoister:
                 return s.BinOp(op, self.split(lhs, kind, line, out), self.split(rhs, kind, line, out))
             case s.Convert(k, arg):
                 return s.Convert(k, self.split(arg, self.kinds.of(arg) or kind, line, out))
+            case s.Index():
+                return self.calls(e, line, out)
         return e
 
     def operand(self, e: s.Expr, kind: str, line: int, out: list[tuple[str, str, s.Expr]]) -> s.Expr:
@@ -146,8 +162,9 @@ class _Hoister:
                 new = dataclasses.replace(c, lhs=self.side(lhs, rhs, line, out), rhs=self.side(rhs, lhs, line, out))
                 if len(out) > before and not first[0] and not any(line == x[0] for x in self.errors):
                     self.errors.append(
-                        (line, f"({c}) : un appel ou une division après && / || n'est calculé que si le "
-                               "premier terme ne décide pas ; le calculer dans une variable avant (var t = ...)")
+                        (line, f"({c}) : un appel, une division ou un indice calculé après && / || n'est "
+                               "calculé que si le premier terme ne décide pas ; le calculer dans une variable "
+                               "avant (var t = ...)")
                     )  # fmt: skip
                 first[0] = False
                 return new
@@ -172,7 +189,16 @@ class _Hoister:
             return s.Index("__invalid", s.Imm(0))
         ptr = self.named(inner, kind, line, out)
         self.kinds.vars[ptr.ident] = kind
-        return s.Index(ptr.ident, self.calls(e.index, line, out), e.field)
+        return self.index(ptr.ident, e.index, e.field, line, out)
+
+    def index(
+        self, base: str, index: s.Expr, field: str | None, line: int, out: list[tuple[str, str, s.Expr]]
+    ) -> s.Index:
+        """a[idx[i]], d[v[0].len], a[i * j]: an index an address cannot hold, computed first, alone."""
+        new = self.calls(index, line, out)
+        if not _addressable(new):
+            new = self.named(new, self.kinds.of_field(new) or "u64", line, out)
+        return s.Index(base, new, field)
 
     # --- calls inside expressions -------------------------------------------------
     def calls(self, e: s.Expr, line: int, out: list[tuple[str, str, s.Expr]], *, top: bool = False) -> s.Expr:
@@ -211,7 +237,7 @@ class _Hoister:
             case s.Call(fn, arg):
                 return s.Call(fn, self.calls(arg, line, out))
             case s.Index(base, index, field):
-                return s.Index(base, self.calls(index, line, out), field)
+                return self.index(base, index, field, line, out)
             case s.Values(items):
                 return s.Values(tuple(self.calls(x, line, out) for x in items))
             case s.Ref(target):
@@ -220,6 +246,12 @@ class _Hoister:
 
     def statement(self, st: s.Stmt, out: list[tuple[str, str, s.Expr]]) -> s.Stmt:
         match st:
+            case s.Assign(target, op, s.FnCall() as call, line) if op or not isinstance(target, (s.Name, s.Values)):
+                # v.data = alloc(n), s += f(x): the call first, into a variable, then the store
+                value = self.calls(call, line, out)
+                new_target = self.calls(target, line, out)
+                assert isinstance(new_target, (s.Name, s.Mem, s.Index, s.Masked, s.Values))
+                return s.Assign(new_target, op, value, line)
             case s.Assign(target, op, value, line):
                 new_target = self.calls(target, line, out)
                 assert isinstance(new_target, (s.Name, s.Mem, s.Index, s.Masked, s.Values))

@@ -3579,6 +3579,14 @@ var q: ptr<i64> = &p[i].value      // d'un champ ; &p[i] : d'un élément ; &G :
   son adresse.
 - `&x` est de type `ptr<T>` (T, celui de x) : `var q: ptr<u32> = &p[0].value` sur un
   `i64` est une erreur. Une conversion explicite (`u64(&x)`) reste possible.
+- **indice calculé** : une adresse x86 ou arm64 prend un registre fois une constante (`i`,
+  `i + k`, `k*i + c`). Un autre indice (`a[idx[i]]`, `d[v[0].len]`, `a[i * j]`) est d'abord
+  calculé dans sa variable, et l'assembleur le montre (`# 15: __c15_0 = v[0].len` puis
+  `mov [d + __c15_0*8], x`). Dans la condition d'une boucle, il est relu à chaque test. Après
+  `&&` ou `||`, c'est une erreur : `i < n && a[idx[i]] > 0` lirait `idx[i]` avant de savoir
+  que `i < n`.
+- **un appel rangé ailleurs que dans une variable** (`v[0].len = f(x)`, `w.data = alloc(n)`) :
+  l'appel est fait d'abord, dans sa variable, puis le résultat est stocké.
 
 ### Une VM à bytecode : switch ou code threadé (`examples/vm.cl`)
 
@@ -5218,6 +5226,8 @@ src/cpu_lang/
 - [x] `enum` (match exhaustif) et unions étiquetées (disposition, variante lue vérifiée par bras)
 - [x] Temporaires choisis selon la vivacité (registre d'une variable morte, paramètres sortis de leur registre ABI)
 - [x] Appels imbriqués et divisions entières dans les expressions (calculés d'abord, dans l'ordre)
+- [x] Indices calculés (`a[idx[i]]`, `d[v[0].len]`) et appels rangés dans un champ ou un élément :
+  d'abord dans leur variable, montrée par l'assembleur
 - [x] `match` : table de sauts (relative, comme gcc) ou comparaisons ; saut indirect prédit (ITTAGE simplifié)
 - [x] Recherche vectorisée (`@vectorize while`) : vcmpps / vpcmpeqd + vmovmskps + tzcnt ;
   octets : vpcmpeqb + vpmovmskb, 32 par test (`str_find`) ; deux tableaux, `a[i] == b[i]` (`str_eq`)
