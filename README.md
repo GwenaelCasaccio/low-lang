@@ -2857,9 +2857,21 @@ piège en fin de fonction : `add` + `jo` (signé), `add` + `jc` (non signé) ; `
 `b.hs` / `b.lo` sur aarch64. Le piège est `ud2` (SIGILL ; `brk`, SIGTRAP, sur aarch64), et
 `cpu-lang test` l'annonce : `signal 4 (débordement, overflow(check) : ud2)`.
 `overflow(wrap) { }` revient au bouclage à l'intérieur. Les adresses ne sont pas vérifiées, ni
-les boucles déclaratives (`sum`, `count`, `for … unroll`, `@vectorize while`) : leur arithmétique
-est celle du compilateur (`i.last = n - 16` boucle exprès, gardé par `n >= 16`) et les vecteurs
-n'ont pas de flags. Un `u8`/`u16` (calculé en 32 bits, sans flag à sa largeur) est refusé.
+les boucles `for … unroll` et `@vectorize while`, ni l'indice d'une réduction (`i.last = n - 16`
+boucle exprès, gardé par `n >= 16`). Une `sum` d'entiers l'est : elle rend le total exact, ou
+s'arrête.
+
+- Éléments de 32 bits au plus, lus tels quels (`a[i]`) : ajoutés sur 64 bits, en vecteurs pour
+  `u32` / `i32`, puis un seul test que le total tient dans le type du résultat, quel que soit
+  l'ordre (hypothèse : moins de 2³¹ éléments). Aucun test si le type le garantit (`u32` dans un
+  `u64`). `u8` et `u16` sont donc acceptés ici.
+- Éléments de 64 bits, ou une expression (`a[i] * b[i]`) : dans des registres généraux, chaque
+  opération suivie de son saut. Avec des signes mélangés, une somme partielle peut s'arrêter
+  alors que le total tiendrait.
+
+Simulé, U = 4, cycles par élément (sans vérifier → en vérifiant) : `u32` 0,05 → 0,17 sur Golden
+Cove, 0,12 → 0,33 sur Gracemont, 0,15 → 0,25 sur Neoverse N2 ; `u64` 0,10 → 0,63, 0,25 → 0,63
+et 0,30 → 1,05. Hors d'une `sum`, un `u8`/`u16` (calculé en 32 bits, sans flag à sa largeur) est refusé.
 Un produit non signé ne laisse pas de flag utile à `imul`, il se vérifie autrement :
 
 - par une constante c : une borne testée avant, `cmp a, max / c` + `ja` (un uop fusionné), puis

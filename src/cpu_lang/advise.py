@@ -1559,7 +1559,10 @@ def idioms(module: s.Module, lines: list[str]) -> Iterator[Rewrite]:
                 inserted = [loop.line + 1] * grown if grown > 0 else []
                 removed = [end + 1] * -grown if grown < 0 else []
                 lanes = 8 if elem in ("f32", "u32", "i32") else 4
-                title = f"la boucle ligne {loop.line} est un {form} : {call}, {lanes} éléments par tour"
+                checked = any(isinstance(n, s.OverflowMode) and n.mode == "check" for n in _nodes(f.body))
+                one_by_one = checked and form == "sum" and elem in ("u64", "i64")  # comptime._checked_sum
+                speed = "chaque addition vérifiée" if one_by_one else f"{lanes} éléments par tour"
+                title = f"la boucle ligne {loop.line} est un {form} : {call}, {speed}"
                 yield Rewrite(
                     "idiome", title, f.name, text, inserted, removed=removed,
                     rounding=form == "sum" and elem in ("f32", "f64"),

@@ -388,19 +388,27 @@ def _bound(b: int | str, env: Env, line: int) -> int:
 
 
 def _block(
-    stmts: tuple[s.Stmt, ...], outer: Env, overrides: Env | None = None, decls: dict[str, str] | None = None
+    stmts: tuple[s.Stmt, ...],
+    outer: Env,
+    overrides: Env | None = None,
+    decls: dict[str, str] | None = None,
+    modes: list[str] | None = None,
 ) -> tuple[s.Stmt, ...]:
     """`overrides`: values given by a schedule to the leading comptime constants.
-    `decls`: variables declared so far (name -> type or register), shared by nested blocks."""
+    `decls`: variables declared so far (name -> type or register), shared by nested blocks.
+    `modes`: the overflow modes entered (overflow(check) { }), the current one last."""
     env = dict(outer)
     decls = {} if decls is None else decls
+    modes = ["wrap"] if modes is None else modes
     out: list[s.Stmt] = []
 
     def block(body: tuple[s.Stmt, ...], scope: Env) -> tuple[s.Stmt, ...]:
-        return _block(body, scope, None, decls)
+        return _block(body, scope, None, decls, modes)
 
     for st in stmts:
         match st:
+            case s.Reduction() if modes[-1] == "check" and _int_sum(st, decls):
+                out.extend(block(_checked_sum(st, env, decls), env))
             case s.Reduction() if _int_lanes(st, decls) or _float_lanes(st, decls):  # 256 bits; NEON: 128
                 wide, narrow = reduction(st, env, decls), reduction(st, env, decls, wide=False)
                 out.extend(_generated((s.Vectorized(block(wide, env), block(narrow, env), st.line),), st.line))
@@ -437,7 +445,11 @@ def _block(
                 out.append(s.Assign(new_target, op, _expr(value, env, line), line))
             case s.Label(name, line):
                 out.append(s.Label(_name(name, env, line), line))
-            case s.OverflowMode():
+            case s.OverflowMode(mode):
+                if mode != "end":
+                    modes.append(mode)
+                elif len(modes) > 1:
+                    modes.pop()
                 out.append(st)
             case s.Goto(value, labels, line):
                 names = tuple(_name(n, env, line) for n in labels)
@@ -546,7 +558,7 @@ def _masked_reads(e: s.Expr, mask: str) -> s.Expr:
 
 
 def _generated(stmts: tuple[s.Stmt, ...], line: int) -> tuple[s.Stmt, ...]:
-    """A declarative loop (sum, count, for, @vectorize while) is not overflow-checked: its
+    """A declarative loop (count, for, @vectorize while; sum: see _checked_sum) is not checked: its
     arithmetic is the compiler's (`i.last = n - 16` wraps on purpose, guarded by `n >= 16`), and
     vectors have no flags."""
     return (s.OverflowMode("wrap", line), *stmts, s.OverflowMode("end", line))
@@ -594,6 +606,54 @@ def _with_expects(stmts: list[s.Stmt], expects: tuple[s.Expect, ...]) -> list[s.
             new, done = dataclasses.replace(st, then=(dataclasses.replace(st.then[0], expects=expects),)), True
         out.append(new)
     return out
+
+
+def _int_sum(r: s.Reduction, decls: dict[str, str]) -> bool:
+    from cpu_lang.exprs import type_of  # noqa: PLC0415
+
+    t = type_of(decls.get(r.target, ""))
+    return r.kind == "sum" and t is not None and t.cls.value == "gpr" and t.pointee is None and t.name != "ptr"
+
+
+def _checked(stmts: list[s.Stmt], line: int) -> list[s.Stmt]:
+    return [s.OverflowMode("check", line), *stmts, s.OverflowMode("end", line)]
+
+
+def _checked_sum(r: s.Reduction, env: Env, decls: dict[str, str]) -> tuple[s.Stmt, ...]:
+    """An integer sum under overflow(check): stops rather than wrap.
+
+    Elements of at most 32 bits, read as they are: added on 64 bits (in the lanes of the target
+    for 32 bits), where 2^31 of them fit, then one test that the total fits the result's type:
+    exact, whatever the order. Other bodies (64-bit elements, a[i] * b[i]): accumulators in
+    general registers, each + (and those of the body) with its jump, like a loop by hand. The
+    partial sums are the accumulators': signed ones may leave the type though the total fits."""
+    from cpu_lang.exprs import type_of  # noqa: PLC0415
+
+    line, t = r.line, type_of(decls[r.target])
+    assert t is not None
+    pt = type_of(decls.get(r.body.base, "")) if isinstance(r.body, s.Index) and r.body.field is None else None
+    elem = type_of(pt.pointee) if pt is not None and pt.pointee is not None else None
+    if elem is None or elem.cls.value != "gpr" or elem.width > 32 or elem.name == "bool" or elem.pointee is not None:
+        return _generated(reduction(r, env, decls, checked=True), line)
+    wide = s.Name(f"{r.target}.w")
+    body = r.body if elem.width == 32 else s.Convert("i64" if elem.signed else "u64", r.body)
+    out: list[s.Stmt] = [
+        s.VarDecl(wide.ident, "i64" if elem.signed else "u64", line, init=s.Imm(0)),
+        dataclasses.replace(r, target=wide.ident, body=body),
+    ]
+    bits = t.width - t.signed
+    least = -(1 << bits) if t.signed else 0
+    tests: list[tuple[str, int]] = []
+    if bits < (63 if elem.signed else 64):
+        tests.append((">", (1 << bits) - 1))
+    if elem.signed and least > -(1 << 63):
+        tests.append(("<", least))
+    for op, limit in tests:
+        bound = s.Name(f"{r.target}.{'most' if op == '>' else 'least'}")
+        out += [s.VarDecl(bound.ident, "i64" if elem.signed else "u64", line, init=s.Imm(limit)),
+                s.If(s.Cond(wide, op, bound, line), (s.Instr("ud2", (), line),), (), None, line)]  # fmt: skip
+    out.append(s.Assign(s.Name(r.target), "", s.Convert(t.name, wide), line))
+    return _generated(tuple(out), line)
 
 
 def _float_lanes(r: s.Reduction, decls: dict[str, str]) -> bool:
@@ -962,7 +1022,9 @@ def _int_count(r: s.Reduction, env: Env, decls: dict[str, str], *, wide: bool) -
     return tuple(out)
 
 
-def reduction(r: s.Reduction, env: Env, decls: dict[str, str], *, wide: bool = True) -> tuple[s.Stmt, ...]:
+def reduction(
+    r: s.Reduction, env: Env, decls: dict[str, str], *, wide: bool = True, checked: bool = False
+) -> tuple[s.Stmt, ...]:
     """The statements of a reduction: index, accumulators, loops, combination.
 
     `i` counts elements. The result's type decides the shape:
@@ -978,7 +1040,10 @@ def reduction(r: s.Reduction, env: Env, decls: dict[str, str], *, wide: bool = T
 
     sum starts from 0. max and min have no neutral element that is a plain constant (-inf would
     need a load): they start from the first element, copied into every lane (splat), which counts
-    it twice, harmlessly. Hypothesis: at least one element (at least one step without a tail)."""
+    it twice, harmlessly. Hypothesis: at least one element (at least one step without a tail).
+
+    `checked` (an integer sum, see _checked_sum): in general registers, the additions of the
+    elements and of the accumulators under overflow(check), the index and its bounds not."""
     from cpu_lang.exprs import TYPE_NAMES, type_of  # noqa: PLC0415  (exprs imports sema-level modules)
 
     line, what = r.line, r.kind
@@ -987,7 +1052,7 @@ def reduction(r: s.Reduction, env: Env, decls: dict[str, str], *, wide: bool = T
     if what in ("max", "min") and _int_lanes(r, decls):
         return _int_extreme(r, env, decls, wide=wide)
     widened = decls.get(r.target) in ("u64", "i64") and _int_element(r.body, decls) in ("u32", "i32")
-    if what == "sum" and widened:
+    if what == "sum" and widened and not checked:
         return _int32_sum(r, env, decls, wide=wide)
     for key, _ in r.options:
         if key not in REDUCTION_OPTIONS:
@@ -1011,7 +1076,7 @@ def reduction(r: s.Reduction, env: Env, decls: dict[str, str], *, wide: bool = T
             line,
         )
     lo, hi = _operand(r.lo, env, line), _operand(r.hi, env, line)
-    lanes_int = _int_lanes(r, decls)
+    lanes_int = not checked and _int_lanes(r, decls)
     if t.scalar or lanes_int:  # wide=False: the NEON form, 128 bits
         elem = t.elem if t.scalar else f"i{t.width}"
         lanes = (32 if wide else 16) // (4 if elem in ("f32", "i32") else 8)
@@ -1039,24 +1104,21 @@ def reduction(r: s.Reduction, env: Env, decls: dict[str, str], *, wide: bool = T
         for k, a in enumerate(extra):  # the next ones are register copies (move elimination: no uop)
             out.append(s.VarDecl(a, acc_type, line, init=first if k == 0 else s.Name(extra[0])))
     body: list[s.Stmt] = [s.Assign(s.Name(a), op, _shift(r.body, r.var, k * lanes), line) for k, a in enumerate(accs)]
+    if checked:
+        body = _checked(body, line)
     body.append(s.Assign(i, "+", s.Imm(step), line))
     main = _guarded(tuple(body), var=r.var, lo=lo, hi=hi, step=step, tail=tail, info=(what, line))
     out.extend(_with_expects(main, r.expects))
-    width = 1  # combine the accumulators as a tree: log2(unroll) dependent operations
-    while width < unroll:
-        out.extend(
-            s.Assign(s.Name(accs[k]), op, s.Name(accs[k + width]), line)
-            for k in range(0, unroll, 2 * width)
-            if k + width < unroll
-        )
-        width *= 2
+    tree = _tree([s.Name(a) for a in accs], lambda a, b: [s.Assign(a, op, b, line)])
+    out.extend(_checked(tree, line) if checked and tree else tree)
     if horizontal and t.name == "i32":  # the lanes' sum is 32 bits: its sign extended
         out += [s.VarDecl(f"{r.target}.h", "u32", line, init=s.Call("hsum", s.Name(accs[0]))),
                 s.Assign(target, "", s.Convert("i32", s.Name(f"{r.target}.h")), line)]  # fmt: skip
     elif horizontal:
         out.append(s.Assign(target, "", s.Call(f"h{what}", s.Name(accs[0])), line))
     if tail == "scalar" and step > 1:
-        out.append(_rest((s.Assign(target, op, r.body, line),), r.var, hi, (what, line)))
+        one: list[s.Stmt] = [s.Assign(target, op, r.body, line)]
+        out.append(_rest(tuple(_checked(one, line) if checked else one), r.var, hi, (what, line)))
     return tuple(out)
 
 
