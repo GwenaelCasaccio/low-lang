@@ -61,6 +61,23 @@ class _Fn:
     closure: bool = False  # copied in place of each call (inline), not called
 
 
+@dataclass(frozen=True)
+class _Passed:
+    """`less` given by an instance to another generic's `comptime f: fn(...)`: the same function,
+    its captures read from the instance's own parameters (`less__k`)."""
+
+    name: str
+    fn: _Fn
+    signature: str
+
+    def __str__(self) -> str:
+        return self.name
+
+
+def _shown_fn(kinds: list[str], ret: str | None) -> str:
+    return f"fn({', '.join(kinds)})" + (f" -> {ret}" if ret else "")
+
+
 def _fn_kind(kind: str) -> tuple[list[str], str | None] | None:
     """`fn(u64,T)->T` -> (["u64", "T"], "T"); None if not a function type."""
     m = re.fullmatch(r"fn\((.*?)\)(?:->(.+))?", kind)
@@ -192,7 +209,11 @@ def instantiate(module: s.Module, builtin: frozenset[str]) -> s.Module:
     def function_arg(call: s.FnCall, a: s.Expr | None, p: s.Param, sig: tuple[list[str], str | None], line: int) -> _Fn:
         """The argument k of `call`, for `comptime p: fn(...)`: a closure or a function's name."""
         kinds, ret = sig
-        want = f"fn({', '.join(kinds)})" + (f" -> {ret}" if ret else "")
+        want = _shown_fn(kinds, ret)
+        if isinstance(a, _Passed):
+            if a.signature != want:
+                raise GenericError(f"{call}: {a} est {a.signature}, {p.name} veut {want}", line)
+            return a.fn
         if isinstance(a, s.Name) and a.ident in plain:
             f = plain[a.ident]
             got = f"fn({', '.join(q.kind for q in f.params)})" + (f" -> {f.ret}" if f.ret else "")
@@ -251,6 +272,12 @@ def instantiate(module: s.Module, builtin: frozenset[str]) -> s.Module:
         return out
 
     def rewrite(node: object, line: int) -> object:
+        if isinstance(node, _Passed):
+            raise GenericError(
+                f"{where[0]} : {node} s'échappe ; une fonction comptime s'appelle, {node}(x), ou se passe "
+                f"au `comptime f: fn(...)` d'un générique : ni rangée, ni rendue",
+                line,
+            )
         line = getattr(node, "line", line) if isinstance(getattr(node, "line", None), int) else line
         if isinstance(node, s.BinOp) and node.op in ("max", "min") and node.op in generic and is_slice(node.rhs):
             node = s.FnCall(node.op, (node.lhs, node.rhs))  # max(f32, xs): the parser saw the operator max(x, y)
@@ -379,7 +406,9 @@ def _in_reductions(f: s.Function, closures: dict[str, s.Function]) -> s.Function
         (returned,) = c.body
         assert isinstance(returned, s.Return)
         given = dict(zip((p.name for p in c.params), call.args, strict=True))
-        return map_nodes(returned.value, s.Name, lambda n: given.get(n.ident, n))
+        bases = {p: x.ident for p, x in given.items() if isinstance(x, s.Name)}  # k[x], k a pointer captured
+        value = map_nodes(returned.value, s.Index, lambda i: dataclasses.replace(i, base=bases.get(i.base, i.base)))
+        return map_nodes(value, s.Name, lambda n: given.get(n.ident, n))
 
     def reduction(r: s.Reduction) -> s.Reduction:
         body = map_nodes(r.body, s.FnCall, written)
@@ -406,23 +435,40 @@ def _in_reductions(f: s.Function, closures: dict[str, s.Function]) -> s.Function
         ]
         return dataclasses.replace(st, body=map_nodes(tuple(body), s.FnCall, narrowed))
 
+    def once(call: s.FnCall) -> bool:
+        """No element given to a parameter the closure reads twice (|x| x * x): the call's
+        variable keeps it in a register."""
+        c = closures[call.fn]
+        reads: list[str] = []
+        map_nodes(c.body, s.Name, lambda n: reads.append(n.ident) or n)  # type: ignore[func-returns-value]
+        return not any(
+            isinstance(a, s.Index) and reads.count(p.name) > 1 for p, a in zip(c.params, call.args, strict=True)
+        )
+
     def stored(st: s.Assign) -> s.Assign:
-        """acc = f(acc, a[i]) as acc = acc + a[i]: no copy of the arguments. Not when the closure
-        reads an element twice (|x| x * x): the call's variable keeps it in a register."""
+        """acc = f(acc, a[i]) as acc = acc + a[i]: no copy of the arguments."""
         call = st.value
         if st.op or not isinstance(st.target, (s.Name, s.Index)) or not isinstance(call, s.FnCall):
             return st
-        c = closures.get(call.fn)
-        if c is None:
-            return st
-        reads: list[str] = []
-        map_nodes(c.body, s.Name, lambda n: reads.append(n.ident) or n)  # type: ignore[func-returns-value]
-        if any(isinstance(a, s.Index) and reads.count(p.name) > 1 for p, a in zip(c.params, call.args, strict=True)):
+        if call.fn not in closures or not once(call):
             return st
         return dataclasses.replace(st, value=written(call))  # type: ignore[arg-type]
 
+    def tested(c: s.Cond) -> s.Cond:
+        """if (less(x, y)), less = |x, y| x < y: if (x < y), a cmp and a jump."""
+        call = c.lhs
+        if not isinstance(call, s.FnCall) or call.fn not in closures or c.op not in ("!=", "==") or not once(call):
+            return c
+        value = written(call)
+        if c.rhs not in (s.Imm(0), s.Imm(1)) or not isinstance(value, s.BinOp) or value.op not in s.COMPARISONS:
+            return c
+        if (c.op == "!=") == (c.rhs == s.Imm(0)):  # it holds
+            return dataclasses.replace(c, lhs=value.lhs, op=value.op, rhs=value.rhs)
+        return c
+
     body = map_nodes(map_nodes(f.body, s.Reduction, reduction), s.ForEach, loop)
     body = map_nodes(body, s.Assign, stored)
+    body = map_nodes(body, s.Cond, tested)
     return dataclasses.replace(f, body=body)
 
 
@@ -614,12 +660,12 @@ def _substituted(
                 raise GenericError(f"{node}: {node.fn} prend {arity} argument(s)", g.line)
             args = (*sub(node.args), *(s.Name(f"{node.fn}__{c}") for c, _ in fn.captures))  # type: ignore[misc]
             return s.FnCall(fn.callee, args, mode="inline" if fn.closure else node.mode)
-        if isinstance(node, s.Name) and node.ident in fns:
-            raise GenericError(
-                f"{g.name} : {node.ident} s'échappe ; une fonction comptime ne s'appelle que, "
-                f"{node.ident}(x) : ni rangée, ni passée, ni rendue",
-                g.line,
-            )
+        if isinstance(node, s.Name) and node.ident in fns:  # passed on, or an error (rewrite)
+            fn, f = fns[node.ident], node.ident
+            sig = _fn_kind(next(p.kind for p in g.params if p.name == f))
+            assert sig is not None
+            held = dataclasses.replace(fn, captures=tuple((f"{f}__{c}", k) for c, k in fn.captures))
+            return _Passed(f, held, _shown_fn(*_typed(sig, mapping)))
         if isinstance(node, s.FnCall) and "." in node.fn and node.fn.split(".", 1)[0] in mapping:
             param, method = node.fn.split(".", 1)
             bound = bounds.get(param)

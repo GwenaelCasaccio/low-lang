@@ -207,6 +207,11 @@ class _Fn:
 
     # --- output ---------------------------------------------------------------------------
     def emit(self, mnemonic: str, *ops: RegOp | ImmOp | MemOp | LabelOp) -> None:
+        if mnemonic in {"add", "sub"} and len(ops) == 3:
+            dst, src, last = ops  # 12 bits, or 12 bits shifted by 12: a large frame, an array far in it
+            if isinstance(last, ImmOp) and last.value > 4095 and last.value % 4096:
+                self.emit(mnemonic, dst, src, ImmOp(last.value // 4096 * 4096))
+                ops = (dst, dst, ImmOp(last.value % 4096))
         parts = [_operand(o) for o in ops]
         if mnemonic in {"movz", "movk"} and len(parts) == 3:  # movk x9, #43992, lsl #16
             parts[2] = f"lsl {parts[2]}"
