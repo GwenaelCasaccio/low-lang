@@ -31,7 +31,7 @@ struct Instr {
 
 fn step(code: ptr<Instr>, pc: u64) -> u64 {
     var r: u64 = 0
-    match (code[pc].op) {
+    match assume (code[pc].op) {
         Op.Push => { r = 1 }
         Op.Add, Op.Mul => { r = 2 }
         Op.Jump => { r = 3 }
@@ -107,7 +107,7 @@ enum Color { Red, Green, Blue }
 
 fn next(c: Color) -> Color {
     var n: Color = Color.Red
-    match (c) {
+    match assume (c) {
         Color.Red => { n = Color.Green }
         Color.Green => { n = Color.Blue }
         Color.Blue => { n = Color.Red }
