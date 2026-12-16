@@ -10,15 +10,21 @@ The rule is the same for ptr<u8>, where both agree, so that code over ptr<T> has
 array used as an address (`buf + 8`) is a typed pointer too. A `ptr` without a type has no
 elements: it counts in bytes everywhere, and `+` stays.
 
+A `ptr<A>` is not a `ptr<B>` (#479): given to a parameter, put in a variable or a field, returned,
+it needs `ptr<B>(p)`, the same address read otherwise. `slice<A>` and `slice<B>` too. Free: a `ptr`
+without a type, both ways, and `&x` given as a ptr<u8>, the bytes of x.
+
 Checked once, on the functions as written (parser.expand_module), before the passes that build
 additions of addresses of their own."""
 
 from __future__ import annotations
 
 import dataclasses
+import re
 
-from cpu_lang import slices
+from cpu_lang import exprs, slices
 from cpu_lang import syntax as s
+from cpu_lang.generics import _fn_kind as fn_kind
 
 
 class PointerError(Exception):
@@ -28,13 +34,18 @@ class PointerError(Exception):
 
 
 def check(module: s.Module) -> None:
-    """Raises PointerError at the first addition or subtraction on a typed pointer."""
+    """Raises PointerError at the first addition or subtraction on a typed pointer, or the first
+    pointer to another type than the one wanted."""
     structs = {st.name: dict(st.fields) for st in module.structs}
-    results = {f.name: f.ret for f in [*module.functions, *module.externs]}
+    signatures = {f.name: f for f in [*module.functions, *module.externs]}
+    results = {name: f.ret for name, f in signatures.items()}
+    shown = {st.name: st.instance for st in module.structs if st.instance}
     outside = {g.name: f"[{g.kind}]" if g.count is not None or g.size is not None else g.kind for g in module.globals}
-    for body, params in [*((f.body, f.params) for f in module.functions), *((t.body, ()) for t in module.tests)]:
-        kinds = outside | {p.name: p.kind for p in params} | _declared(body)
-        _Checker(structs, results, kinds).visit(body, 0)
+    for f in [*module.functions, *(s.Function(t.name, (), t.body, t.line) for t in module.tests)]:
+        kinds = outside | {p.name: p.kind for p in f.params} | _declared(f.body)
+        checker = _Checker(structs, results, kinds)
+        checker.visit(f.body, 0)
+        _Given(checker, signatures, f, shown).visit(f.body, f.line)
 
 
 def _parts(node: object) -> list[object]:
@@ -50,6 +61,91 @@ def _declared(node: object) -> dict[str, str]:
     for x in _parts(node):
         out |= _declared(x)
     return out
+
+
+def _address(kind: str | None) -> str | None:
+    """`ptr<T>` or `slice<T>`, an array as the pointer to its first element; None for the rest."""
+    if kind is None:
+        return None
+    if kind.startswith("["):
+        return f"ptr<{kind[1:-1].rpartition(';')[0].strip() or kind[1:-1]}>"
+    if kind.startswith("ptr<["):  # &a, a an array
+        return _address(kind[4:-1])
+    return kind if kind.startswith(("ptr<", "slice<")) and "?" not in kind else None
+
+
+@dataclasses.dataclass
+class _Given:
+    """A pointer where another type of pointer is wanted."""
+
+    types: _Checker
+    signatures: dict[str, s.Function]
+    f: s.Function
+    shown: dict[str, str]  # Ring__u64_4 -> Ring<u64, 4>
+
+    def visit(self, node: object, line: int) -> None:
+        at = getattr(node, "line", None)
+        line = at if isinstance(at, int) and at > 0 else line
+        match node:
+            case s.FnCall():
+                self.call(node, line)
+            case s.VarDecl(name, kind, init=init) if init is not None:
+                self.given(kind, init, f"{name} est un", line)
+            case s.Assign(s.Values(targets), "", s.FnCall(fn)) if fn in self.signatures:
+                for t, kind in zip(targets, exprs.ret_kinds(self.signatures[fn].ret) or [], strict=False):
+                    self.same(self.types.kind(t), kind, f"{fn} renvoie là un", str(t), line, hint=False)
+            case s.Assign(target, "", value) if not isinstance(target, s.Values):
+                self.given(self.types.kind(target), value, f"{target} est un", line)
+            case s.Return(s.Values(items)):
+                for e, kind in zip(items, exprs.ret_kinds(self.f.ret) or [], strict=False):
+                    self.given(kind, e, f"{self.f.name} renvoie là un", line)
+            case s.Return(value) if value is not None:
+                self.given(self.f.ret, value, f"{self.f.name} renvoie un", line)
+        for x in _parts(node):
+            self.visit(x, line)
+
+    def call(self, c: s.FnCall, line: int) -> None:
+        if c.fn in self.types.kinds:  # through a variable: fn(ptr<A>) -> u64
+            signature = fn_kind(self.types.kinds[c.fn])
+            wanted = [("", k) for k in signature[0]] if signature is not None else []
+        else:
+            f = self.signatures.get(c.fn)
+            wanted = [(p.name, p.kind) for p in f.params] if f is not None else []
+        args = list(c.args)
+        for name, kind in wanted:
+            if not args:
+                return
+            a = args.pop(0)
+            where = f"{c.fn}(... {name} ...) prend un" if name else f"{c.fn} prend un"
+            have = _address(self.types.kind(a))
+            pair = kind.startswith("slice<") and have is not None and have.startswith("ptr<")
+            if pair and not isinstance(a, s.StrLit):  # an address and a length, in two arguments
+                self.given(f"ptr<{kind[6:-1]}>", a, where, line)
+                args = args[1:]
+            elif pair:
+                self.given(f"ptr<{kind[6:-1]}>", a, where, line)
+                args = args[1:] if len(c.args) > len(wanted) else args
+            else:
+                self.given(kind, a, where, line)
+
+    def given(self, wanted: str | None, e: object, where: str, line: int) -> None:
+        have = self.types.kind(e)
+        if isinstance(e, s.Ref) and wanted == "ptr<u8>":
+            return
+        self.same(have, wanted, where, str(e), line)
+
+    def same(
+        self, have: str | None, wanted: str | None, where: str, what: str, line: int, *, hint: bool = True
+    ) -> None:
+        a, b = _address(have), _address(wanted)
+        if a is None or b is None or a == b or a.split("<")[0] != b.split("<")[0]:
+            return
+        a, b = self.name(a), self.name(b)
+        how = f" ; la même adresse lue autrement : {b}({what})" if hint and b.startswith("ptr<") else ""
+        raise PointerError(f"types incompatibles : {what} est un {a}, {where} {b}{how}", line)
+
+    def name(self, kind: str) -> str:
+        return re.sub(r"\w+", lambda m: self.shown.get(m.group(0)) or m.group(0), kind)
 
 
 @dataclasses.dataclass
