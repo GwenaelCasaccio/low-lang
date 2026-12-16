@@ -69,7 +69,13 @@ _LIBC: dict[Path, tuple[list[str], bool]] = {}  # file -> (its extern fn, a _sta
 
 
 def _load(
-    path: Path, uarch_key: str | None, target: str | None = None, overflow_check: bool = False, *, entry: bool = False
+    path: Path,
+    uarch_key: str | None,
+    target: str | None = None,
+    overflow_check: bool = False,
+    *,
+    entry: bool = False,
+    function: str | None = None,
 ) -> tuple[Program, Uarch]:
     """`entry` (build): a program that calls no libc gets an @entry _start if it has none (nolibc.py)."""
     try:
@@ -109,7 +115,8 @@ def _load(
     except parser.ParseError as e:
         err.print(f"[bold]{path}:{e.line}:{e.column}:[/] [bold red]erreur:[/] {e.args[0].split(': ', 1)[-1]}")
         raise typer.Exit(2) from e
-    program, diags = sema.analyze(module, avx512=ua.avx512, target=machine)
+    keep = frozenset({function} if function else ())  # -f may name an imported function
+    program, diags = sema.analyze(module, avx512=ua.avx512, target=machine, keep=keep)
     diags = [*chosen, *diags]
     print_diagnostics(err, diags, str(path))
     if any(d.level is Level.ERROR for d in diags):
@@ -118,12 +125,22 @@ def _load(
 
 
 def _per_core(
-    file: Path, cores: list[Uarch], ua: Uarch, program: Program, *, target: str | None, overflow_check: bool
+    file: Path,
+    cores: list[Uarch],
+    ua: Uarch,
+    program: Program,
+    *,
+    target: str | None,
+    overflow_check: bool,
+    function: str | None = None,
 ) -> dict[str, Program]:
     """The program each core compiles: one for all, unless the file has variants for some core
     (`schedule dot_best = dot(U = 6) for golden_cove`)."""
     if len(cores) > 1 and file in _WITH_VARIANTS:  # not parsed again: imports would redo the struct layouts
-        return {c.key: program if c is ua else _load(file, c.key, target, overflow_check)[0] for c in cores}
+        return {
+            c.key: program if c is ua else _load(file, c.key, target, overflow_check, function=function)[0]
+            for c in cores
+        }
     return {c.key: program for c in cores}
 
 
@@ -375,9 +392,9 @@ def sim(  # noqa: PLR0917 - typer maps parameters to CLI options
 
     `--uarch all` : chaque boucle sur chaque microarchitecture de la cible (contrats `@expect(gracemont: ...)`)."""
     every = uarch == "all"
-    program, ua = _load(file, None if every else uarch, target, overflow_check)
+    program, ua = _load(file, None if every else uarch, target, overflow_check, function=function)
     cores = for_target(program.target) if every else [ua]
-    programs = _per_core(file, cores, ua, program, target=target, overflow_check=overflow_check)
+    programs = _per_core(file, cores, ua, program, target=target, overflow_check=overflow_check, function=function)
     if predictor not in predictors.PREDICTORS:
         err.print(f"[bold red]erreur:[/] prédicteur inconnu '{predictor}' ({', '.join(predictors.PREDICTORS)})")
         raise typer.Exit(2)
@@ -534,12 +551,12 @@ def profile(  # noqa: PLR0917 - typer maps parameters to CLI options
         cpu-lang profile examples/luavm.cl fib.lbc
 
     Sans `-u`, un cœur de chaque type de la machine (P-core et E-core)."""
-    program, ua = _load(file, None if uarch in (None, "all") else uarch, None, overflow_check)
+    program, ua = _load(file, None if uarch in (None, "all") else uarch, None, overflow_check, function=function)
     if uarch in (None, "all"):
         cores = [c for c in for_target(program.target) if profile_mod.available(c)] or [ua]
     else:
         cores = [ua]
-    programs = _per_core(file, cores, ua, program, target=None, overflow_check=overflow_check)
+    programs = _per_core(file, cores, ua, program, target=None, overflow_check=overflow_check, function=function)
     for core in cores:
         try:
             with console.status(f"{file.name} sous perf ({core.name})..."):
@@ -597,9 +614,9 @@ def bench(  # noqa: PLR0917 - typer maps parameters to CLI options
         err.print(f"[bold red]erreur:[/] --method attend auto, pmu ou tsc (reçu '{method}')")
         raise typer.Exit(2)
     every = uarch == "all"
-    program, ua = _load(file, None if every else uarch, target, overflow_check)
+    program, ua = _load(file, None if every else uarch, target, overflow_check, function=function)
     cores = for_target(program.target) if every else [ua]
-    programs = _per_core(file, cores, ua, program, target=target, overflow_check=overflow_check)
+    programs = _per_core(file, cores, ua, program, target=target, overflow_check=overflow_check, function=function)
     if program.target != "x86_64":  # the PMU harness reads x86 counters (rdpmc)
         if method == "pmu":
             err.print(f"[bold red]erreur:[/] --method pmu : x86_64 seulement ({program.target} : tsc, cntvct_el0)")

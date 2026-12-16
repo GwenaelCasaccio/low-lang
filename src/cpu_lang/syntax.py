@@ -873,6 +873,7 @@ class Function:
     generator: bool = False  # `gen fn`: its body runs only inside a `for (x in g(...))` (generators.py)
     entry: bool = False  # @entry: the kernel jumps here (argc, argv on the stack), never returns (#272)
     base_only: bool = False  # an instance no call names, the base of a schedule: dropped once it is made
+    own: bool = False  # a schedule written in this file, even of an imported function: always compiled
 
 
 @dataclass(frozen=True)
@@ -885,6 +886,7 @@ class Schedule:
     expects: tuple[Expect, ...]
     line: int
     only: tuple[str, ...] = ()  # `schedule ... for golden_cove`: a variant (variants.py)
+    module: str | None = field(default=None, compare=False)  # the module it comes from (None: this file)
 
 
 @dataclass(frozen=True)
@@ -912,6 +914,7 @@ class Global:
     text: str | None = None  # a string (bytes then a 0)
     size: str | None = None  # `[u8; N]`: the constant giving count, resolved by comptime
     align: int | None = None  # `align 64`: address multiple of 64 (default: see exprs.global_alignment)
+    module: str | None = field(default=None, compare=False)  # `import std.mem`: where it comes from (None: this file)
 
     @property
     def symbol(self) -> bool:

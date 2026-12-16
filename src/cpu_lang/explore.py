@@ -118,7 +118,7 @@ def explore(
         except parser.ParseError as e:
             point.error = e.message
             continue
-        program, diags = sema.analyze(expanded, avx512=ua.avx512)
+        program, diags = sema.analyze(expanded, avx512=ua.avx512, keep=frozenset({variant}))
         errors = [d for d in diags if d.level is Level.ERROR]
         if errors:
             point.error = errors[0].message

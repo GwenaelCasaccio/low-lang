@@ -4,10 +4,13 @@ import shutil
 from pathlib import Path
 
 import pytest
+from typer.testing import CliRunner
 
 from cpu_lang import parser, testing
+from cpu_lang.cli import app
 from cpu_lang.ir import Level
 from cpu_lang.sema import analyze
+from cpu_lang.target import TARGETS
 
 needs_cc = pytest.mark.skipif(shutil.which("cc") is None, reason="cc absent")
 
@@ -163,3 +166,79 @@ def test_a_tag_named_by_the_tests_of_a_module_is_exported(tmp_path: Path) -> Non
     outcomes, diags, _ = testing.run(path)
     assert not [d for d in diags if d.level is Level.ERROR], diags
     assert [o.ok for o in outcomes] == [True], outcomes
+
+
+PARTS = """const TABLE: [u64; 2] = [5, 7]
+const OTHER: [u64; 2] = [1, 2]
+global seen: u64 = 0
+fn direct(i: u64) -> u64 {
+    return TABLE[i]
+}
+fn through(i: u64) -> u64 {
+    var x: u64 = direct(i)
+    return x + 1
+}
+fn pointed(x: u64) -> u64 {
+    return x * 2
+}
+fn unused(i: u64) -> u64 {
+    seen = i
+    return OTHER[i]
+}
+interface Weight {
+    fn weight(x: Self) -> u64
+}
+impl Weight for u64 {
+    fn weight(x: u64) -> u64 {
+        return x * 3
+    }
+}
+fn turns(p: ptr<u64>, n: u64) -> u64 {
+    comptime U = 1
+    var s: u64 = 0
+    for (var i: u64 = 0; i < n; i += 1) {
+        s += p[i]
+    }
+    return s
+}
+"""
+USES = """import parts
+const MINE: [u64; 2] = [3, 4]
+schedule turns_mine = turns(U = 2)
+fn f(i: u64) -> u64 {
+    var h: fn(u64) -> u64 = &pointed
+    var a: u64 = through(i)
+    var b: u64 = h(a)
+    return b
+}
+fn alone(x: u64) -> u64 {
+    return x
+}
+test "f" {
+    var x: u64 = f(1)
+    assert(x == 16)
+}
+"""
+
+
+@pytest.mark.parametrize("target", ["x86_64", "aarch64"])
+def test_only_what_the_file_reaches_is_compiled(tmp_path: Path, target: str) -> None:
+    """Calls, addresses and schedules lead to imported functions, these to globals (#419)."""
+    base = _tree(tmp_path, {"parts.cl": PARTS, "uses.cl": USES})
+    program, diags = analyze(parser.parse(USES, base=base), target=TARGETS[target])
+    assert not diags
+    assert {f.name for f in program.functions} == {"f", "alone", "through", "direct", "pointed", "turns_mine"}
+    assert {g.name for g in program.globals} == {"MINE", "TABLE"}
+    kept, _ = analyze(parser.parse(USES, base=base), target=TARGETS[target], keep=frozenset({"unused"}))
+    assert kept.function("unused") is not None
+    assert {g.name for g in kept.globals} == {"MINE", "TABLE", "OTHER", "seen"}
+    if shutil.which("cc") is not None:
+        outcomes, _, _ = testing.run(base / "uses.cl", target=target)
+        assert [o.ok for o in outcomes] == [True]
+
+
+def test_sim_names_an_imported_function(tmp_path: Path) -> None:
+    base = _tree(tmp_path, {"parts.cl": PARTS, "uses.cl": USES})
+    res = CliRunner().invoke(app, ["sim", str(base / "uses.cl"), "-f", "turns"])
+    assert res.exit_code == 0, res.output
+    assert "turns" in res.output

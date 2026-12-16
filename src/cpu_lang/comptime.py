@@ -135,7 +135,9 @@ def expand(module: s.Module) -> s.Module:
             body = _replace_expects(body, loops)
         expects = (*(e for e in f.expects if e.metric != "vs_c" or not ratio), *ratio)
         functions.append(  # other constants: other costs
-            dataclasses.replace(f, name=sc.name, body=body, expects=expects, same_as=None, base_only=False)
+            dataclasses.replace(
+                f, name=sc.name, body=body, expects=expects, same_as=None, base_only=False, own=sc.module is None
+            )
         )
     functions = [f for f in functions if not f.base_only]  # a generic's instance made for its schedules alone
     return dataclasses.replace(module, functions=functions, schedules=[])
