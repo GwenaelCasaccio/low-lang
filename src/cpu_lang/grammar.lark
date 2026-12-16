@@ -49,6 +49,7 @@ GKIND: "const" | "global"
 ?ginit: gval
       | "[" _NL? gval ("," _NL? gval)* ","? _NL? "]" -> ginit_list   // one per line allowed
       | STRING                   -> ginit_str
+      | "|" NAME "|" value       -> ginit_fill  // const T: [u32; 256] = |i| crc(i): each element from its index
 // a value: a constant expression, folded at the end of the file (1 | 2 << 8, Op.Push, N * 4 - 1)
 gval: gbor
 ?gbor: gbxor | gbor "|" gbxor       -> binop_or

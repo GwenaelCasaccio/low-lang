@@ -160,7 +160,7 @@ def test_random_functions_on_64_bits(seed: int) -> None:
         assert evaluate.Evaluator().call(name, list(args), 0) == want, (seed, name, args)
 
 
-@pytest.mark.parametrize("seed", range(60))
+@pytest.mark.parametrize("seed", [*range(60), 207, 423])  # 207, 423: a narrow shift, right operand of a wider one
 def test_random_functions_on_every_type(seed: int) -> None:
     source = fuzztypes.program(seed)
     module = _marked(re.sub(r"^global ", "const ", source, flags=re.M))

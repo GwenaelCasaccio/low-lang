@@ -13,7 +13,6 @@ other: the mark is a promise, checked where it is written (`check`)."""
 
 from __future__ import annotations
 
-import re
 from dataclasses import fields, is_dataclass
 from typing import Any
 
@@ -22,6 +21,8 @@ from cpu_lang import syntax as s
 
 MAX_STEPS = 2_000_000  # statements and operations: a few seconds
 MAX_DEPTH = 150
+MAX_TABLE = 1 << 20  # the elements of a table filled by |i| ...
+STEPS_PER_ELEMENT = 1000
 
 type Value = int | list[int | None]
 
@@ -57,7 +58,6 @@ class _Returned(Exception):  # noqa: N818
         self.value = value
 
 
-_INTEGER = re.compile(r"([ui])(8|16|32|64)")
 _ARITHMETIC = frozenset({"+", "-", "*", "/", "%", "<<", ">>", "&", "|", "^", "min", "max", "mulhi", "select"})
 _STATEMENTS = (
     s.VarDecl, s.Assign, s.If, s.While, s.For, s.Loop, s.Break, s.Continue, s.Return, s.Match, s.Arm,
@@ -75,24 +75,54 @@ def register(module: s.Module) -> None:
     CONSTANTS.clear()
     TABLES.clear()
     for g in module.globals:
-        if g.const and g.count is not None and g.values and all(isinstance(v, int) for v in g.values):
-            TABLES[g.name] = g.kind, _Const(v for v in g.values if isinstance(v, int))
-        elif g.const and g.count is None and g.size is None and g.values and isinstance(g.values[0], int):
+        register_table(g)
+        if g.const and g.count is None and g.size is None and g.values and isinstance(g.values[0], int):
             CONSTANTS[g.name] = g.values[0]
+
+
+def register_table(g: s.Global) -> None:
+    if g.const and g.count is not None and g.values and all(isinstance(v, int) for v in g.values):
+        TABLES[g.name] = g.kind, _Const(v for v in g.values if isinstance(v, int))
+
+
+def fill(name: str, elem: str, count: int, index: str, body: s.Expr, line: int) -> tuple[int, ...]:  # noqa: PLR0917
+    """The values of `const name: [elem; count] = |index| body`, the index a u64."""
+    if not _scalar(elem):
+        raise EvaluationError(f"|{index}| : une table d'entiers (ici {elem})", line)
+    if not 0 < count <= MAX_TABLE:
+        raise EvaluationError(f"|{index}| : {count} éléments (au plus {MAX_TABLE})", line)
+    f = s.Function(name, (s.Param(index, "u64", line),), (s.Return(body, line),), line, ret=elem)
+    _check(f, set(FUNCTIONS), f"|{index}| {body}")
+    run = Evaluator(MAX_STEPS + STEPS_PER_ELEMENT * count)
+    frame = _Frame(f)
+    frame.kinds[index] = "u64"
+    out = []
+    for k in range(count):
+        frame.values[index] = k
+        v = run.expr(body, elem, frame)
+        if wrap(elem, v) != v:
+            raise EvaluationError(f"élément {k} : {v} ne tient pas dans {elem} ({elem}(...) le tronque)", line)
+        out.append(v)
+    return tuple(out)
+
+
+_RANGES = {  # the type: its mask, and its sign bit (0: unsigned)
+    f"{sign}{bits}": ((1 << bits) - 1, 1 << (bits - 1) if sign == "i" else 0)
+    for sign in "ui"
+    for bits in (8, 16, 32, 64)
+}
 
 
 def wrap(kind: str, v: int) -> int:
     if kind == "bool":
         return int(v != 0)
-    m = _INTEGER.fullmatch(kind)
-    assert m is not None, kind
-    bits = int(m[2])
-    v &= (1 << bits) - 1
-    return v - (1 << bits) if m[1] == "i" and v >> (bits - 1) else v
+    mask, sign = _RANGES[kind]
+    v &= mask
+    return v - mask - 1 if v & sign else v
 
 
 def _scalar(kind: str) -> bool:
-    return kind == "bool" or _INTEGER.fullmatch(kind) is not None
+    return kind == "bool" or kind in _RANGES
 
 
 def _wider(a: str, b: str) -> str:
@@ -122,9 +152,9 @@ def check(module: s.Module) -> None:
             _check(f, marked)
 
 
-def _check(f: s.Function, marked: set[str]) -> None:
+def _check(f: s.Function, marked: set[str], shown_as: str = "") -> None:
     def refuse(why: str, line: int) -> EvaluationError:
-        return EvaluationError(f"@comptime fn {f.name} : {why}", line)
+        return EvaluationError(f"{shown_as or f'@comptime fn {f.name}'} : {why}", line)
 
     if f.only:
         raise refuse("une seule version, pas une par cible", f.line)
@@ -147,6 +177,8 @@ def _check(f: s.Function, marked: set[str]) -> None:
         match node:
             case s.FloatLit() | s.VarDecl(kind="f32" | "f64") | s.Convert(kind="f32" | "f64"):
                 raise refuse("pas de flottants : le code compilé peut fusionner a * b + c, et arrondir autrement", line)
+            case s.Convert(kind=kind) if not _scalar(kind):
+                raise refuse(f"{kind}(...) ; une conversion vers un entier ou un bool", line)
             case s.VarDecl(name=name) if "#" in name:
                 raise refuse(f"'{name}' : pas de nom fabriqué (#)", line)
             case s.VarDecl(kind=kind) if not _scalar(kind) and not (
@@ -186,9 +218,12 @@ class _Frame:
 
 
 class Evaluator:
-    def __init__(self) -> None:
+    def __init__(self, limit: int | None = None) -> None:
+        self.limit = MAX_STEPS if limit is None else limit
         self.steps = 0
         self.depth = 0
+        self.known_kinds: dict[int, str | None] = {}  # by the id of a node of the program: all outlive the run
+        self.compound: dict[int, s.BinOp] = {}  # x += e: x + e, made once
 
     def call(self, name: str, args: list[Value], line: int) -> int:
         f = FUNCTIONS[name]
@@ -218,13 +253,19 @@ class Evaluator:
 
     def tick(self, frame: _Frame) -> None:
         self.steps += 1
-        if self.steps > MAX_STEPS:
-            raise self.stop(frame, f"plus de {MAX_STEPS} pas")
+        if self.steps > self.limit:
+            raise self.stop(frame, f"plus de {self.limit} pas")
 
     # --- expressions
 
     def kind(self, e: s.Expr, frame: _Frame) -> str | None:
         """The type an expression is computed in; None: literals only, the type of what receives it."""
+        key = id(e)
+        if key not in self.known_kinds:
+            self.known_kinds[key] = self.find_kind(e, frame)
+        return self.known_kinds[key]
+
+    def find_kind(self, e: s.Expr, frame: _Frame) -> str | None:
         match e:
             case s.Name(n):
                 return frame.kinds.get(n)
@@ -292,7 +333,8 @@ class Evaluator:
             case s.BinOp(op=op, lhs=lhs, rhs=rhs):
                 kind = _wider(self.kind(e, frame) or want, want)
                 a = self.expr(lhs, kind, frame)
-                b = self.expr(rhs, self.kind(rhs, frame) or kind, frame)
+                counted = op in ("<<", ">>")  # the count of a shift, in its own type
+                b = self.expr(rhs, (counted and self.kind(rhs, frame)) or kind, frame)
                 return self.apply(op, kind, a, b, frame)
         raise self.stop(frame, f"'{e}' n'est pas évaluable")
 
@@ -398,7 +440,11 @@ class Evaluator:
                 if n not in frame.kinds or isinstance(frame.values.get(n), list):
                     raise self.stop(frame, f"{n} n'est pas une variable de la fonction")
                 kind = frame.kinds[n]
-                e = s.BinOp(op, s.Name(n), value) if op else value
+                e = value
+                if op:
+                    if id(st) not in self.compound:
+                        self.compound[id(st)] = s.BinOp(op, s.Name(n), value)
+                    e = self.compound[id(st)]
                 frame.values[n] = wrap(kind, self.expr(e, kind, frame))
             case s.Assign(target=s.Index() as at, op=op, value=value):
                 elem, cells, k = self.place(at, frame)

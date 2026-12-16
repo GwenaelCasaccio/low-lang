@@ -199,6 +199,27 @@ class _ConstExpr:
         return str(self.expr)
 
 
+class _ConstFill:
+    """`const T: [u32; 256] = |i| crc(i)`: the values, computed with the other consts (evaluate.fill)."""
+
+    __slots__ = ("body", "index", "line")
+
+    def __init__(self, index: str, body: s.Expr, line: int) -> None:
+        self.index, self.body, self.line = index, body, line
+
+    def __str__(self) -> str:
+        return f"|{self.index}| {self.body}"
+
+
+def _filled(g: s.Global, f: _ConstFill, known: dict[str, int]) -> s.Global:
+    from cpu_lang import comptime, evaluate  # noqa: PLC0415
+
+    count = g.count if g.size is None else comptime.size_text(g.size, known, g.line)
+    assert count is not None
+    values = evaluate.fill(g.name, g.kind, count, f.index, f.body, f.line)
+    return dataclasses.replace(g, values=values, count=count)
+
+
 def _fold(e: _ConstExpr, known: dict[str, int]) -> int | None:
     """Its value, or None while a name in it is not known yet."""
     from cpu_lang import comptime  # noqa: PLC0415
@@ -334,16 +355,30 @@ def _resolve_const_names(module: s.Module, *, imported: bool = False) -> None:
 
     evaluate.register(module)
     known = evaluate.CONSTANTS
-    calls = any(isinstance(v, _ConstExpr) and _calls(v.expr) for g in module.globals for v in g.values)
+    calls = any(
+        isinstance(v, _ConstFill) or (isinstance(v, _ConstExpr) and _calls(v.expr))
+        for g in module.globals
+        for v in g.values
+    )
     if calls and exprs.register_structs(module.structs):  # size_of(P), P the struct of a module not read yet
         exprs.register_structs([])
-    for _ in range(len(module.globals) + 1):  # a const may name another one, declared later
+    progress = True
+    while progress:  # a const may name another one, declared later
+        progress = False
         for g in module.globals:
             if g.const and g.count is None and g.values and isinstance(g.values[0], int):
                 known.setdefault(g.name, g.values[0])
         pending = False
         for k, g in enumerate(module.globals):
-            if not any(isinstance(v, (_ConstName, _ConstExpr)) for v in g.values):
+            if not any(isinstance(v, (_ConstName, _ConstExpr, _ConstFill)) for v in g.values):
+                continue
+            if isinstance(fill := g.values[0], _ConstFill):
+                try:
+                    module.globals[k] = _filled(g, fill, known)
+                    progress = True
+                    evaluate.register_table(module.globals[k])
+                except comptime.ComptimeError, evaluate.EvaluationError:
+                    pending = True
                 continue
             values = tuple(
                 known.get(v) if isinstance(v, _ConstName) else _fold(v, known) if isinstance(v, _ConstExpr) else v
@@ -351,11 +386,20 @@ def _resolve_const_names(module: s.Module, *, imported: bool = False) -> None:
             )
             if all(v is not None for v in values):
                 module.globals[k] = dataclasses.replace(g, values=values)
+                progress = True
+                evaluate.register_table(module.globals[k])
             else:
                 pending = True
         if not pending:
             return
-    g = next(g for g in module.globals if any(isinstance(v, (_ConstName, _ConstExpr)) for v in g.values))
+    g = next(g for g in module.globals if any(isinstance(v, (_ConstName, _ConstExpr, _ConstFill)) for v in g.values))
+    if isinstance(fill := g.values[0], _ConstFill):
+        if module.imports and not imported:
+            return
+        try:
+            _filled(g, fill, known)
+        except (comptime.ComptimeError, evaluate.EvaluationError) as e:
+            raise ParseError(f"'{g.name}': {e}", g.line, 1) from None
     bad = next(
         v
         for v in g.values
@@ -942,6 +986,9 @@ class _ToSyntax(Transformer[Token, s.Module]):
     def ginit_list(self, meta: Meta, ch: list[int | float]) -> tuple[int | float, ...]:
         return tuple(ch)
 
+    def ginit_fill(self, meta: Meta, ch: list[Any]) -> _ConstFill:
+        return _ConstFill(str(ch[0]), ch[1], meta.line)
+
     def ginit_str(self, meta: Meta, ch: list[Token]) -> str:
         raw = str(ch[0])[1:-1]
         return raw.encode("latin-1", "backslashreplace").decode("unicode_escape") if "\\" in raw else raw
@@ -983,12 +1030,14 @@ class _ToSyntax(Transformer[Token, s.Module]):
             for v in values:
                 if isinstance(v, float) and (why := s.too_big_for_f32(v)):
                     raise ParseError(f"'{name}': {why}", line, meta.column)
+        if isinstance(init, _ConstFill) and not kind.startswith("["):
+            raise ParseError(f"'{name}': {init} remplit un tableau ; ici {kind}", line, meta.column)
         if kind.startswith("["):
             elem, count = kind[1:-1].split("; ")
             if not count.isdigit():  # a constant: comptime gives the count
                 return s.Global(str(name), elem, len(values), values, const, line, size=count)
             n = int(count)
-            if values and len(values) != n:
+            if values and len(values) != n and not isinstance(init, _ConstFill):
                 raise ParseError(f"'{name}': {len(values)} valeur(s) pour {n} éléments", line, meta.column)
             return s.Global(str(name), elem, n, values, const, line)
         if const and init is None:

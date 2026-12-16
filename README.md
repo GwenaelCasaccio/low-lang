@@ -1019,6 +1019,21 @@ Ce qui n'a pas de résultat est une erreur, avec la ligne : une division par zé
 du tableau ou jamais écrit, un débordement sous `overflow(check)`, plus de 2 millions de pas ou de
 150 appels imbriqués.
 
+### Tables calculées
+
+Un tableau global se remplit par une closure de l'indice, évaluée à la compilation avec les mêmes
+règles. Les valeurs sont dans `.rodata` (`.data` pour un `global`), sans code au démarrage.
+
+```
+const CARRES: [u16; 8] = |i| i * i
+const CRC: [u32; 256] = |i| crc(i)             // crc : une @comptime fn
+const SUITE: [u64; N * 2] = |i| CARRES[i] + N  // une autre table, une const
+```
+
+L'indice est un `u64`. Une valeur qui ne tient pas dans le type est une erreur, avec l'élément :
+écris `u8(...)` pour la tronquer. Des entiers et des `bool`, au plus un million d'éléments. Compte
+environ 2 s de compilation pour 65 536 éléments simples, 15 s pour un CRC bit à bit sur autant.
+
 ### Closures passées en `comptime`
 
 Un paramètre `comptime f: fn(T) -> T` prend une fonction à la compilation : une closure, ou le
