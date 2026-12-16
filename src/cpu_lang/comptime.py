@@ -20,6 +20,7 @@ import re
 from collections.abc import Callable, Iterator
 from typing import Any, get_args
 
+from cpu_lang import evaluate
 from cpu_lang import syntax as s
 
 MAX_COPIES = 256
@@ -80,7 +81,11 @@ def constant(e: s.Expr, env: Env, line: int) -> int:
             case s.Name(ident):
                 raise ComptimeError(f"'{ident}' n'est pas une constante comptime", line)
             case s.FnCall(("size_of" | "align_of") as fn, (s.Name(kind),)):
-                return _size(fn, kind, line)
+                return size(fn, kind, line)
+            case s.FnCall(fn, args) if fn in evaluate.FUNCTIONS:
+                return run(fn, args, line)
+            case s.FnCall(fn) if fn in evaluate.OTHERS:
+                raise ComptimeError(f"'{e}' : {fn} n'est pas marquée @comptime", line)
             case s.BinOp(op, lhs, rhs) if op in _FOLD:
                 a, b = value(lhs), value(rhs)
                 if op in "/%" and b == 0:
@@ -92,14 +97,25 @@ def constant(e: s.Expr, env: Env, line: int) -> int:
                     raise ComptimeError(f"'{e}' = {v} : ne tient pas dans 64 bits", line)
                 return v
         raise ComptimeError(
-            f"'{e}' n'est pas calculable à la compilation (entiers, const, constantes comptime, size_of, align_of)",
+            f"'{e}' n'est pas calculable à la compilation (entiers, const, constantes comptime, size_of, align_of, "
+            "fonctions @comptime)",
             line,
         )
+
+    def run(fn: str, args: tuple[s.Expr, ...], line: int) -> int:
+        given: list[evaluate.Value] = [
+            evaluate.TABLES[a.ident][1] if isinstance(a, s.Name) and a.ident in evaluate.TABLES else value(a)
+            for a in args
+        ]
+        try:
+            return evaluate.Evaluator().call(fn, given, line)
+        except evaluate.EvaluationError as why:
+            raise ComptimeError(str(why), line) from None
 
     return value(e)
 
 
-def _size(fn: str, kind: str, line: int) -> int:
+def size(fn: str, kind: str, line: int) -> int:
     from cpu_lang import exprs  # noqa: PLC0415  (exprs imports this module)
 
     if fn in QUESTIONS:
@@ -202,7 +218,8 @@ def unsized(node: object, builtin: frozenset[str]) -> str | None:
     kinds: list[str] = []
 
     def note(call: s.FnCall) -> s.FnCall:
-        kinds.extend(a.ident for a in call.args if isinstance(a, s.Name))
+        if call.fn in (*QUESTIONS, "size_of", "align_of"):
+            kinds.extend(a.ident for a in call.args if isinstance(a, s.Name))
         return call
 
     map_nodes(node, s.FnCall, note)
@@ -264,13 +281,10 @@ def constant_names(text: str) -> set[str]:
     return set(_WORD.findall(_SIZE.sub("0", text)))
 
 
-def _size_text(text: str, env: Env, line: int) -> int:
+def size_text(text: str, env: Env, line: int) -> int:
     """`U * 2`, the size in an array's type, kept as text there (parser.array_kind)."""
 
-    def name(m: re.Match[str]) -> str:
-        return f"({constant(s.Name(m[0]), env, line)})"
-
-    sized = _SIZE.sub(lambda m: str(_size(m[1], m[2], line)), text)
+    sized = _SIZE.sub(lambda m: str(size(m[1], m[2], line)), text)
 
     def tree(n: ast.expr) -> s.Expr:
         match n:
@@ -280,10 +294,14 @@ def _size_text(text: str, env: Env, line: int) -> int:
                 return s.Imm(-v)
             case ast.BinOp(left, op, right) if type(op) in _AST_OPS:
                 return s.BinOp(_AST_OPS[type(op)], tree(left), tree(right))
+            case ast.Name() | ast.Attribute():  # N, Op.Count
+                return s.Name(ast.unparse(n))
+            case ast.Call(func=ast.Name(id=fn), args=args, keywords=[]):
+                return s.FnCall(fn, tuple(tree(a) for a in args))
         raise ComptimeError(f"taille '{text}' : une expression entière constante", line)
 
     try:
-        return constant(tree(ast.parse(_WORD.sub(name, sized), mode="eval").body), env, line)
+        return constant(tree(ast.parse(sized, mode="eval").body), env, line)
     except SyntaxError:
         raise ComptimeError(f"taille '{text}' : une expression entière constante", line) from None
 
@@ -295,7 +313,7 @@ def _array_kind(kind: str, env: Env, line: int) -> str:
     elem, _, size = kind[1:-1].rpartition("; ")
     if size.isdigit():
         return kind
-    n = _size_text(size, env, line)
+    n = size_text(size, env, line)
     if n <= 0:
         raise ComptimeError(f"'{kind}' : taille {size} = {n}", line)
     return f"[{elem}; {n}]"
@@ -536,7 +554,7 @@ def _sized(g: s.Global, consts: Env) -> s.Global:
     if g.size is None:
         return g
     try:
-        n = _size_text(g.size, consts, g.line)
+        n = size_text(g.size, consts, g.line)
     except ComptimeError as e:
         raise ComptimeError(f"'{g.name}' : {e} ; un entier ou une constante entière (const N = 8)", g.line) from None
     if n <= 0:

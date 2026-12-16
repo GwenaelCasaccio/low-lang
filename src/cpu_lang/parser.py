@@ -62,6 +62,11 @@ class _RetType:
 
 
 @dataclass(frozen=True)
+class _ComptimeAttr:
+    pass
+
+
+@dataclass(frozen=True)
 class _InlineAttr:
     pass
 
@@ -199,6 +204,8 @@ def _fold(e: _ConstExpr, known: dict[str, int]) -> int | None:
     from cpu_lang import comptime  # noqa: PLC0415
 
     try:
+        if _calls(e.expr):  # a @comptime function, size_of
+            return comptime.constant(e.expr, known, 0)
         out = comptime._expr(e.expr, known, 0)
     except comptime.ComptimeError:
         return None
@@ -316,8 +323,20 @@ def _fail_tables(f: s.Function) -> s.Function:
     raise ParseError(f"goto ({g.value}) {g.table} : pas de `labels {g.table} = [...]` dans {f.name}", g.line, 1)
 
 
-def _resolve_const_names(module: s.Module) -> None:
-    known: dict[str, int] = {}
+def _calls(e: s.Expr) -> bool:
+    return isinstance(e, s.FnCall) or (isinstance(e, s.BinOp) and (_calls(e.lhs) or _calls(e.rhs)))
+
+
+def _resolve_const_names(module: s.Module, *, imported: bool = False) -> None:
+    """The consts that name others, or call a @comptime function. `imported`: the modules are merged
+    in; before, a call the file cannot answer waits for them."""
+    from cpu_lang import comptime, evaluate, exprs  # noqa: PLC0415  (they import this module)
+
+    evaluate.register(module)
+    known = evaluate.CONSTANTS
+    calls = any(isinstance(v, _ConstExpr) and _calls(v.expr) for g in module.globals for v in g.values)
+    if calls and exprs.register_structs(module.structs):  # size_of(P), P the struct of a module not read yet
+        exprs.register_structs([])
     for _ in range(len(module.globals) + 1):  # a const may name another one, declared later
         for g in module.globals:
             if g.const and g.count is None and g.values and isinstance(g.values[0], int):
@@ -342,6 +361,13 @@ def _resolve_const_names(module: s.Module) -> None:
         for v in g.values
         if (isinstance(v, _ConstName) and v not in known) or (isinstance(v, _ConstExpr) and _fold(v, known) is None)
     )
+    if isinstance(bad, _ConstExpr) and _calls(bad.expr):
+        if module.imports and not imported:
+            return
+        try:
+            comptime.constant(bad.expr, known, g.line)
+        except comptime.ComptimeError as e:
+            raise ParseError(f"'{g.name}': {e}", g.line, 1) from None
     what = "une constante entière de ce fichier" if isinstance(bad, _ConstName) else "calculable à la compilation"
     raise ParseError(f"'{g.name}': '{bad}' n'est pas {what}", g.line, 1)
 
@@ -412,7 +438,7 @@ class _ToSyntax(Transformer[Token, s.Module]):
         items: tuple[tuple[str, int | s.Distribution], ...] = ()
         expects: list[s.Expect] = []
         hot: tuple[str, ...] = ()
-        inline = False
+        inline = comptime = False
         align_loops: int | None = None
         same_as: str | None = None
         entry = False
@@ -422,6 +448,7 @@ class _ToSyntax(Transformer[Token, s.Module]):
             _BoundsAttr,
             _HotAttr,
             _InlineAttr,
+            _ComptimeAttr,
             _AlignAttr,
             _SameAttr,
             _EntryAttr,
@@ -430,6 +457,8 @@ class _ToSyntax(Transformer[Token, s.Module]):
         while ch and isinstance(ch[0], attrs):  # either order
             if isinstance(ch[0], _InlineAttr):
                 inline = True
+            elif isinstance(ch[0], _ComptimeAttr):
+                comptime = True
             elif isinstance(ch[0], _EntryAttr):
                 entry = True
             elif isinstance(ch[0], _SameAttr):
@@ -480,6 +509,7 @@ class _ToSyntax(Transformer[Token, s.Module]):
             hot=hot,
             only=only,
             inline=inline,
+            comptime=comptime,
             align_loops=align_loops,
             same_as=same_as,
             generator=gen is not None,
@@ -494,6 +524,9 @@ class _ToSyntax(Transformer[Token, s.Module]):
 
     def inline_attr(self, meta: Meta, ch: list[Token]) -> _InlineAttr:
         return _InlineAttr()
+
+    def comptime_attr(self, meta: Meta, ch: list[Token]) -> _ComptimeAttr:
+        return _ComptimeAttr()
 
     def entry_attr(self, meta: Meta, ch: list[Token]) -> _EntryAttr:
         return _EntryAttr()
@@ -1435,6 +1468,7 @@ def parse(
             module = modules.resolve(module, base, _seen=_seen, _loaded=_loaded)
         except modules.ModuleError as e:
             raise ParseError(str(e), e.line, 1) from None
+        _resolve_const_names(module, imported=True)
     if not expand:
         return module
     return expand_module(module)
@@ -1466,11 +1500,25 @@ def select_variants(module: s.Module, machine: variants.Machine | None = None) -
 
 
 def expand_module(module: s.Module, machine: variants.Machine | None = None) -> s.Module:
-    from cpu_lang import borrows, distinct, enums, exprs, generators, generics, memunions, narrow, pointers, regunions  # noqa: PLC0415
+    from cpu_lang import (  # noqa: PLC0415  # noqa: PLC0415
+        borrows,
+        distinct,
+        enums,
+        evaluate,
+        exprs,
+        generators,
+        generics,
+        memunions,
+        narrow,
+        pointers,
+        regunions,
+    )
     from cpu_lang.comptime import ComptimeError, answered, decide, expand, settle  # noqa: PLC0415  (comptime imports this module)
 
     module, _ = select_variants(module, machine)  # already done by the caller that shows the warnings
+    evaluate.register(module)
     try:
+        evaluate.check(module)
         module = decide(module, frozenset(exprs.TYPES))  # comptime if: before any check of the branch not taken
         module = generics.instantiate(module, frozenset(exprs.TYPES))  # first: then only functions
         module = distinct.resolve(module)  # what follows sees only the base types
@@ -1485,7 +1533,7 @@ def expand_module(module: s.Module, machine: variants.Machine | None = None) -> 
     except (
         ComptimeError, distinct.DistinctError, generics.GenericError, regunions.RegUnionError,
         borrows.BorrowError, generators.GeneratorError, pointers.PointerError,
-        narrow.NarrowError,
+        narrow.NarrowError, evaluate.EvaluationError,
     ) as e:  # fmt: skip
         raise ParseError(str(e), e.line, 1) from None
 
