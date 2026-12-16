@@ -985,6 +985,40 @@ un paramètre `comptime` de la fonction qui appelle. Une constante de planificat
 et le `k` d'un `comptime for` n'ont pas encore leur valeur quand les instances sont créées : ils
 sont refusés, avec ce motif. Une variable aussi.
 
+### Fonctions à la compilation : `@comptime fn`
+
+Une fonction marquée `@comptime` est exécutée par le compilateur là où une constante est attendue :
+une `const`, les valeurs d'une table, une constante `comptime`, une borne, une taille, un
+`comptime if`, la valeur d'un paramètre `comptime k: u64`.
+
+```
+@comptime
+fn pgcd(a: u64, b: u64) -> u64 {
+    while (b != 0) {
+        var r: u64 = a
+        r %= b
+        a = b
+        b = r
+    }
+    return a
+}
+const G: u64 = pgcd(48, 36)                    // 12
+const T: [u32; 2] = [crc(1), crc(2)]
+global TAMPON: [u8; pgcd(N, 64) * 2]
+```
+
+Ailleurs, elle est appelée à l'exécution comme une autre. Les résultats sont ceux de la machine :
+chaque opération boucle dans son type, `/` et `%` arrondissent vers zéro.
+
+La marque est une promesse, vérifiée là où la fonction est écrite : des entiers et des `bool`,
+des tableaux locaux d'entiers, les tables `const` (passées par un `ptr`), et des appels à d'autres
+fonctions `@comptime`. Pas de flottants (le code compilé peut fusionner `a * b + c` et arrondir
+autrement), de struct, d'appel système, d'assembleur, ni de paramètre de type.
+
+Ce qui n'a pas de résultat est une erreur, avec la ligne : une division par zéro, un élément hors
+du tableau ou jamais écrit, un débordement sous `overflow(check)`, plus de 2 millions de pas ou de
+150 appels imbriqués.
+
 ### Closures passées en `comptime`
 
 Un paramètre `comptime f: fn(T) -> T` prend une fonction à la compilation : une closure, ou le
@@ -5430,6 +5464,7 @@ src/cpu_lang/
   calibrate.py                             # sondes : paramètres du modèle déduits des mesures
   exprs.py                                 # types, allocation, traduction des expressions
   calls.py                                 # registres écrits par un appel, valeurs écrasées
+  evaluate.py                              # les fonctions @comptime, exécutées à la compilation
   comptime.py                              # constantes, répétitions, planifications (schedule), réductions sum
   explore.py                               # comparaison de planifications
   report.py      cli.py                    # rendu terminal (Rich), CLI (Typer)
