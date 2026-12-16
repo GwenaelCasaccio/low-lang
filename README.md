@@ -4458,6 +4458,9 @@ coût par élément, pour le P-core et pour l'E-core**, vérifiés par
 | `std.string` | `String` (toujours sur le tas) et `SmallString` (23 octets dans la struct), 24 octets chacune : `string_init`, `string_push(&s, &h, c)` (→ `bool`), `string_append(&s, &h, texte)`, `string_insert(&s, &h, i, texte)`, `string_write_u64`, `string_write_i64`, `string_write_f64`, `string_write_f32`, `string_reserve`, `string_clear`, `string_as_slice` (→ `slice<u8>`, sans copie), `string_append_or_exit`, `string_free` ; `small_init`, `small_push`, `small_append`, `small_write_u64`, `small_write_i64`, `small_write_f64`, `small_write_f32`, `small_clear`, `small_as_slice`, `small_on_heap`, `small_free` | un octet poussé : 2,7 c simulés | 6 c |
 | `std.hash` | `interface Hash { hash(k: Self) -> u64, eq(a: Self, b: Self) -> bool }` : les entiers, et `Str` (`ptr`, `len`) pour les chaînes ; `hash_bytes(s)` (wyhash) | `hash_bytes` : 48 octets en 6,2 c simulés | 48 octets en 5,2 c |
 | `std.map` | `Map<K, V>` (`K: Hash`), `map_init(K, V, &m)`, `map_put(K, V, &m, &h, k, v)` (→ `bool`), `map_put_or_exit`, `map_get(K, V, &m, k)` (→ `Option<V>`), `map_ptr` (→ `Option<ptr<V>>`), `map_has`, `map_ptr_or_put(K, V, &m, &h, k, first)` (une seule recherche, pour compter), `map_del` (→ `bool`), `map_reserve`, `map_clear`, `map_free`, `for (s in map_each(K, V, &m))` : table de hachage sur un tas de `std.alloc`, sans la libc | `map_get`, clé `u64`, en L1 : 8,5 c simulés (trouvée), 14,7 (absente) | 14,8 et 17,0 |
+| `std.deque` | `Deque<T>`, une file à deux bouts (un anneau) : `deque_init(T, &d)`, `deque_push_back(T, &d, &h, x)` et `deque_push_front` (→ `bool`), `deque_pop_front(T, &d)` et `deque_pop_back` (→ `Option<T>`), `deque_at(T, &d, i)`, `deque_len`, `deque_reserve`, `deque_free` |
+| `std.queue` | File de priorité dans un `Vec<T>` : `queue_push(T, &q, &h, x, before)` (→ `bool`), `queue_pop(T, &q, before)` (→ `Option<T>`), `queue_make(T, a, n, before)` ; `before` est une closure, `\|a, b\| a.due < b.due` |
+| `std.bitset` | `Bitset` : `bitset_init(&b, &h, bits)`, `bitset_set`, `_clear`, `_flip`, `_has`, `bitset_next(&b, i)`, `bitset_count`, `bitset_and`, `_or`, `_xor`, `_minus` (sur place), `for (i in bitset_each(&b))` |
 | `std.file` | `file_map(chemin)`, `file_read(fd)` (→ `(octets, longueur)`, un 0 après ; une longueur négative est l'erreur du noyau), `file_unmap` : un fichier entier, sans la libc | `mmap` : rien n'est copié | idem |
 | `std.pool` | `Pool`, `pool_init(&pl, &h)`, `pool_alloc(T, &pl)` (→ `Option<ptr<T>>`), `pool_free(T, &pl, p)`, `pool_live`, `pool_release` : objets d'un type, libérables un par un (liste libre), sur un tas de `std.alloc` | réutiliser : 1 lecture + 1 écriture ; libérer : 4 instructions | idem |
 | `std.str` | `str_len`, `str_eq`, `str_hash` (FNV-1a), `str_find`, `str_parse_u64`, `str_copy`, `str_concat`, `str_from_u64`, `str_print` : des `slice<u8>` | `str_hash` 4 c/octet (dépendances) ; `str_find` 2 c, `str_eq` 2,5 c / 32 octets | 6 ; `str_find` 3, `str_eq` 3,5 / 32 |
@@ -4604,6 +4607,15 @@ coût par élément, pour le P-core et pour l'E-core**, vérifiés par
   supprimer, et chercher dans une grande table ; devant aussi sur une petite table pleine à 85 %,
   clé présente ou absente ; à égalité sur Golden Cove pour une clé absente d'une petite table à
   moitié vide.
+- **Conteneurs** (`std.deque`, `std.queue`, `std.bitset`, #283). `Deque<T>` est un anneau dont la
+  capacité est une puissance de deux : une place se calcule par un « et ». Plein, il double. Deux
+  compteurs, `head` et `tail`, et pas de longueur : un ajout derrière et un retrait devant n'écrivent
+  pas la même case, l'un n'attend pas l'autre. La file
+  de priorité est un tas binaire dans un `Vec<T>` ; retirer descend le trou jusqu'à une feuille en
+  choisissant l'enfant sans branchement, puis remonte le dernier élément, qui reste presque toujours
+  en bas. `Bitset` garde à 0 les bits du dernier mot au-delà de sa taille : compter et parcourir
+  n'ont pas de cas particulier. `bench/containers.cl` les mesure contre `std::deque`,
+  `std::priority_queue` et `std::bitset`.
 - **Hachage** (`std.hash`, #284) : `hash_bytes` est wyhash (version finale 4, graine 0), vérifiée
   contre un modèle en Python pour toutes les longueurs de 0 à 200. Jusqu'à 16 octets, des lectures
   qui se recouvrent et deux produits, sans boucle ; à partir de 48, trois chaînes indépendantes.
@@ -5578,6 +5590,7 @@ src/cpu_lang/
 - [x] `size_of` / `align_of` ; `std.arena` (allocation par incrément visible du simulateur)
 - [x] `std.array` : `Vec<T>`, tableau qui grandit sur un tas explicite, mesuré contre `std::vector` (#281)
 - [x] `std.map` : `Map<K, V>`, table de hachage à groupes SIMD, mesurée contre `std::unordered_map` (#282)
+- [x] `std.deque`, `std.queue`, `std.bitset` : file à deux bouts, file de priorité, ensemble de bits (#283)
 - [x] `std.num` : entiers en texte et retour, mesurés contre `std::to_chars` (#286)
 - [x] `std.float` : un `f64` lu dans un texte, exact, et écrit au plus court, mesuré contre `std::from_chars`, `std::to_chars`, `strtod` et `printf` (#286)
 - [x] `std.string` : `String` sur le tas et `SmallString` en place, mesurées contre `std::string` (#291)
