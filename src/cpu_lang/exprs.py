@@ -1852,7 +1852,7 @@ class Lowerer:
                 if op == "keep":  # made by iterators.py: an integer, a comparison then a value
                     if t.cls is not RegClass.GPR or not isinstance(lhs, s.BinOp) or lhs.op not in s.COMPARISONS:
                         raise self.fail(f"'{e}': keep(comparaison, entier)")
-                    self.check_compare_int(lhs)
+                    self.check_compare_int(lhs, loads=True)
                     self.check(rhs)
                     return
                 if op == "select":  # on variables and constants (conditions.py)
@@ -2035,9 +2035,10 @@ class Lowerer:
         finally:
             self.type = t
 
-    def check_compare_int(self, e: s.BinOp) -> None:
+    def check_compare_int(self, e: s.BinOp, *, loads: bool = False) -> None:
         """b = x < y: cmp + setcc. Operands: variables or constants, or one 64-bit element
-        (a[i] > lim: cmp qword ptr [...], reg, x86 takes one memory operand); signed if one is."""
+        (a[i] > lim: cmp qword ptr [...], reg, x86 takes one memory operand); signed if one is.
+        `loads`: a narrower element is loaded in a register first (int_keep)."""
         signed = False
         kinds = [self.fn.var_type(o.ident, self.line) for o in (e.lhs, e.rhs) if isinstance(o, s.Name)]
         if len(kinds) == 2 and kinds[0] is not None and kinds[0] == kinds[1] and kinds[0].scalar:
@@ -2045,7 +2046,7 @@ class Lowerer:
         memory = [o for o in (e.lhs, e.rhs) if isinstance(o, s.Index)]
         for o in (e.lhs, e.rhs):
             if isinstance(o, s.Index) and len(memory) == 1 and (et := self.elem_type(o)).cls is RegClass.GPR:
-                if et.width != 64:
+                if et.width != 64 and not loads:
                     raise self.fail(f"'{e}': un élément {et.name} se charge d'abord (cmp sur 64 bits seulement)")
                 self.index_mem(o.base, o.index, o.field, validate=True)
                 signed |= et.signed
@@ -2836,23 +2837,37 @@ class Lowerer:
             self.release(tmp)
             return
         signed = self.type.signed or any(  # checked before (check): signed if one side is
-            isinstance(o, s.Name) and (ot := self.fn.var_type(o.ident, self.line)) is not None and ot.signed
+            (isinstance(o, s.Name) and (ot := self.fn.var_type(o.ident, self.line)) is not None and ot.signed)
+            or (isinstance(o, s.Mem) and o in self.narrow and TYPES[self.narrow[o]].signed)
             for o in (cond.lhs, cond.rhs)
         )
-        self.gen_int(x, t)
         lhs, op, rhs = cond.lhs, cond.op, cond.rhs
+        loaded: list[RegOp] = []
+
+        def side(o: s.Expr) -> IrOperand:
+            if o == x:
+                return t
+            if not isinstance(o, s.Mem) or o not in self.narrow:
+                return self.operand(o)  # type: ignore[arg-type]
+            loaded.append(self.temp())  # a narrow element: extended to 64 bits, as the variables are
+            mnemonic, bits = ext_load(self.narrow[o])
+            self.raw(mnemonic, RegOp(sized(loaded[-1].info.canonical, RegClass.GPR, bits)), self.operand(o))
+            return loaded[-1]
+
+        self.gen_int(x, t)
         if isinstance(lhs, s.Imm):
             lhs, rhs, op = rhs, lhs, {"<": ">", "<=": ">=", ">": "<", ">=": "<="}.get(op, op)
-        a: IrOperand = t if lhs == x else self.operand(lhs)  # type: ignore[arg-type]
-        b: IrOperand = t if rhs == x else self.operand(rhs)  # type: ignore[arg-type]
+        a, b = side(lhs), side(rhs)
         if isinstance(a, MemOp) and isinstance(b, ImmOp):
             a = dataclasses.replace(a, size="qword")
         zero = self.temp()
         low = RegOp(sized(zero.info.canonical, RegClass.GPR, 32))
         self.raw("xor", low, low)
-        self.emit("cmp", a, b)
-        self.emit(f"cmov{(KEEP_SIGNED if signed else KEEP)[op]}", t, zero)
+        self.raw("cmp", a, b)  # whole: every value is held extended
+        self.raw(f"cmov{(KEEP_SIGNED if signed else KEEP)[op]}", t, zero)
         self.release(zero)
+        for tmp in loaded:
+            self.release(tmp)
 
     def int_apply(self, op: str, t: RegOp, rhs: s.Expr) -> None:
         """t = t op rhs (rhs as an operand, or computed aside)."""
