@@ -375,8 +375,9 @@ fn f(a: ptr<u64>, n: u64) -> u64 {
 
 def test_a_division_by_a_constant_is_explained() -> None:
     found = _found(DIVISIONS, "divisions")
-    assert [r.level for r in found] == ["explication", "explication"]  # t / 3, signed: not said
-    q, r = found
+    assert [r.level for r in found] == ["explication"] * 3
+    q, r, t = found
+    assert "t = t / 3" in t.title and "multiplication par l'inverse" in t.title  # signed
     assert "q = q / 7" in q.title and "multiplication par l'inverse" in q.title
     assert "r = q % 16" in r.title and "un masque (and 15)" in r.title
     assert q.text.strip() == DIVISIONS.strip()  # nothing changes

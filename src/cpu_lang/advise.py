@@ -3440,10 +3440,15 @@ def divisions(module: s.Module, lines: list[str]) -> Iterator[Rewrite]:
                         pass
                     case _:
                         continue
-                if not kinds.get(st.target.ident, "").startswith("u"):
-                    continue  # signed: idiv (no magic number for those, yet)
+                kind = kinds.get(st.target.ident, "")
+                if not kind.startswith(("u", "i")):
+                    continue
                 seen.add(st.line)
-                if d & (d - 1) == 0:
+                if kind.startswith("i") and d & (d - 1) == 0:
+                    k = d.bit_length() - 1
+                    how = f"un décalage (sar {k}) après avoir ajouté {d - 1} à un nombre négatif"
+                    how += ", puis une soustraction" if op == "%" else ""
+                elif d & (d - 1) == 0:
                     how = f"un décalage (shr {d.bit_length() - 1})" if op == "/" else f"un masque (and {d - 1})"
                 else:
                     how = "une multiplication par l'inverse (mul, shr)" + (

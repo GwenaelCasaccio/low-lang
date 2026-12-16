@@ -804,6 +804,8 @@ class _Fn:
                 return self.binop("<<", rhs, s.Imm(k), t, dest)
         if op in {"/", "%"} and isinstance(rhs, s.Imm) and not signed and 0 < rhs.value < 1 << t.width:
             return self.divide_by_constant(op, lhs, rhs.value, t, dest)
+        if op in {"/", "%"} and isinstance(rhs, s.Imm) and signed and rhs.value and abs(rhs.value) < 1 << 63:
+            return self.divide_signed_by_constant(op, lhs, rhs.value, t, dest)
         if (field := _bitfield(op, lhs, rhs, t)) is not None:  # (x >> k) & (2^n - 1): ubfx
             src, k, n = field
             a = self.value(src, t)
@@ -842,6 +844,8 @@ class _Fn:
                 self.emit("asr" if signed else "lsr", RegOp(out), ra, rb)
             case "/":
                 self.emit("sdiv" if signed else "udiv", RegOp(out), ra, rb)
+                if signed:  # the least i8, i16, i32 over -1
+                    self.normalize(out, t)
             case "%":  # a - (a / b) * b
                 self.emit("sdiv" if signed else "udiv", RegOp(SCRATCH), ra, rb)
                 self.emit("msub", RegOp(out), RegOp(SCRATCH), rb, ra)
@@ -915,6 +919,59 @@ class _Fn:
         if op == "%":  # a - q * d
             self.constant(d, ADDRESS)
             self.emit("msub", RegOp(out), q, RegOp(ADDRESS), ra)
+        return _Val(out, dest is None)
+
+    def divide_signed_by_constant(self, op: str, lhs: s.Expr, d: int, t: Type, dest: str | None) -> _Val:
+        """Signed a / d, a % d, truncated like sdiv, without it. By a power of two: asr, after
+        adding d - 1 to a negative a. Otherwise floor(a * m / 2^k), less the sign of a (-1 or 0)."""
+        a = self.value(lhs, t)
+        self.release(a)
+        out = dest or self.temp()  # may be a's register: a is read last by what writes out
+        ra, q, sign, size = RegOp(a.reg), RegOp(SCRATCH), RegOp(ADDRESS), abs(d)
+        if size == 1:
+            if op == "%":
+                self.emit("mov", RegOp(out), RegOp("xzr"))
+            elif d < 0:
+                self.emit("sub", RegOp(out), RegOp("xzr"), ra)
+                self.normalize(out, t)  # -(-128)
+            elif out != a.reg:
+                self.emit("mov", RegOp(out), ra)
+            return _Val(out, dest is None)
+        if size & (size - 1) == 0:
+            k = size.bit_length() - 1
+            if k > 1:
+                self.emit("asr", q, ra, ImmOp(63))
+            self.emit("lsr", q, q if k > 1 else ra, ImmOp(64 - k))
+            self.emit("add", q, ra, q)
+            if op == "%":  # a - (a rounded towards 0 to a multiple of d)
+                self.emit("lsr", q, q, ImmOp(k))
+                self.emit("lsl", q, q, ImmOp(k))
+                self.emit("sub", RegOp(out), ra, q)
+            else:
+                self.emit("asr", RegOp(out), q, ImmOp(k))
+                if d < 0:
+                    self.emit("sub", RegOp(out), RegOp("xzr"), RegOp(out))
+            return _Val(out, dest is None)
+        if t.width <= 32 and size < 1 << 31:
+            m, p = exprs.magic_divisor_signed(size, 32)
+            self.constant(m, SCRATCH)
+            self.emit("mul", q, ra, q)
+            p += 32
+        else:
+            m, p = exprs.magic_divisor_signed(size, 64)
+            self.constant(m, SCRATCH)
+            self.emit("smulh", q, ra, q)
+            if m >= 1 << 63:  # read as m - 2^64: one a too few
+                self.emit("add", q, q, ra)
+        if p:
+            self.emit("asr", q, q, ImmOp(p))
+        self.emit("asr", sign, ra, ImmOp(63))
+        if op == "/":
+            self.emit("sub", RegOp(out), *((q, sign) if d > 0 else (sign, q)))
+            return _Val(out, dest is None)
+        self.emit("sub", q, q, sign)
+        self.constant(size, ADDRESS)
+        self.emit("msub", RegOp(out), q, sign, ra)
         return _Val(out, dest is None)
 
     def checking(self, op: str, t: Type) -> bool:
