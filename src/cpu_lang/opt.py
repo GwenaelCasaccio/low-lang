@@ -22,6 +22,8 @@ The catalogue:
   Declared outside the scope, its fields are read when entering and those written stored when
   leaving. Refused when something else can reach v: its address given to a call that stays or kept,
   a whole copy, an array inside.
+- `licm`, `cse` (optmotion.py): what a loop computes the same way at each turn, before it; what is
+  computed twice, once. Refused when there is nothing to move.
 """
 
 from __future__ import annotations
@@ -33,8 +35,6 @@ import re
 import shutil
 import subprocess
 import tempfile
-from collections.abc import Callable, Iterator
-from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -42,37 +42,22 @@ from cpu_lang import fields, inline
 from cpu_lang import syntax as s
 from cpu_lang.exprs import ELEM_SIZE, STRUCTS, callees, walk
 from cpu_lang.ir import Diagnostic, Level
+from cpu_lang.optmotion import cse, fields_changed, licm
+from cpu_lang.optscope import (
+    Body,
+    Layout,
+    OptError,
+    Pass,
+    Scope,
+    by_hand,
+    declared,
+    inner,
+    leaves,
+    names_in,
+    nodes,
+    own,
+)
 from cpu_lang.target import X86_64, Target
-
-type Body = tuple[s.Stmt, ...]
-type Layout = dict[str, tuple[str, int]]  # field -> (type, offset), exprs.STRUCTS
-
-
-class OptError(Exception):
-    """A pass that cannot be applied, and why."""
-
-
-@dataclass
-class Scope:
-    """What a pass knows: the function, and what it does outside the scope."""
-
-    module: s.Module
-    f: s.Function
-    rest: Body  # the body of f without the scope
-    line: int
-    names: set[str]  # every name of the function: a new one is none of these
-    target: Target
-
-    def fresh(self, stem: str) -> str:
-        new, k = stem, 1
-        while new in self.names:
-            k += 1
-            new = f"{stem}.{k}"
-        self.names.add(new)
-        return new
-
-
-type Pass = Callable[[Scope, s.OptPass, Body], tuple[Body, str]]  # -> the scope rewritten, the effect
 
 
 def run(module: s.Module, target: Target = X86_64) -> tuple[s.Module, list[Diagnostic]]:
@@ -114,7 +99,7 @@ class _Runner:
     ) -> None:
         self.module, self.diags, self.report, self.target = module, diags, report, target
         self.f = dataclasses.replace(f, body=_distinct_marks(f.body))
-        self.names = _names(f)
+        self.names = names_in(f)
 
     def function(self) -> s.Function:
         while (found := _innermost(self.f.body)) is not None:
@@ -145,7 +130,7 @@ class _Runner:
                 message = f"@opt({p}) : {e}"
                 self.diags.append(Diagnostic(Level.ERROR, scope.line, message, file=self.f.source))
             return body
-        scope.names |= _names(after)
+        scope.names |= names_in(after)
         self.report.append(s.Applied(self.f.name, scope.line, str(inner), True, effect, after))
         return after
 
@@ -153,22 +138,11 @@ class _Runner:
 # --- scopes -----------------------------------------------------------------------------------------
 
 
-def _inner(st: s.Stmt) -> Iterator[Body]:
-    """The bodies of a statement."""
-    match st:
-        case s.Loop():
-            yield from (st.body, st.latch)
-        case s.If():
-            yield from (st.then, st.orelse)
-        case s.Match():
-            yield from (arm.body for arm in st.arms)
-
-
 def _innermost(stmts: Body) -> tuple[s.OptMode, Body] | None:
     """The first scope that contains no other one: its mark, its statements."""
     opened: int | None = None
     for k, st in enumerate(stmts):
-        for body in _inner(st):
+        for body in inner(st):
             if (found := _innermost(body)) is not None:
                 return found
         if isinstance(st, s.OptMode):
@@ -191,70 +165,18 @@ def _spliced(stmts: Body, mark: s.OptMode, new: Body) -> Body:
         if st is mark:
             end = next((e for e in range(k + 1, len(stmts)) if isinstance(stmts[e], s.OptMode)), len(stmts))
             return (*stmts[:k], *new, *stmts[end + 1 :])
-    return tuple(_each_body(st, lambda body: _spliced(body, mark, new)) for st in stmts)
+    return tuple(fields_changed(st, lambda body: _spliced(body, mark, new)) for st in stmts)
 
 
 def _distinct_marks(stmts: Body) -> Body:
     """Each mark an object of its own: an @inline body copied twice may share them."""
     return tuple(
-        dataclasses.replace(st) if isinstance(st, s.OptMode) else _each_body(st, _distinct_marks) for st in stmts
+        dataclasses.replace(st) if isinstance(st, s.OptMode) else fields_changed(st, _distinct_marks) for st in stmts
     )
 
 
 def _unmarked(stmts: Body) -> Body:
-    return tuple(_each_body(st, _unmarked) for st in stmts if not isinstance(st, s.OptMode))
-
-
-def _each_body(st: s.Stmt, change: Callable[[Body], Body]) -> s.Stmt:
-    match st:
-        case s.Loop():
-            return dataclasses.replace(st, body=change(st.body), latch=change(st.latch))
-        case s.If():
-            return dataclasses.replace(st, then=change(st.then), orelse=change(st.orelse))
-        case s.Match():
-            return dataclasses.replace(st, arms=tuple(dataclasses.replace(a, body=change(a.body)) for a in st.arms))
-    return st
-
-
-def _nodes(node: Any) -> Iterator[Any]:
-    yield node
-    for c in fields._children(node):
-        yield from _nodes(c)
-
-
-def _names(node: Any) -> set[str]:
-    out: set[str] = set()
-    for n in _nodes(node):
-        match n:
-            case s.Name(ident):
-                out.add(ident)
-            case s.VarDecl(name=name) | s.Param(name=name):
-                out.add(name)
-            case s.Index(base=base) | s.Range(base=base):
-                out.add(str(base))
-            case s.MemTerm(name=str(name)):
-                out.add(name)
-    return out
-
-
-def _by_hand(body: Body) -> None:
-    if (
-        st := next((st for st in walk(body) if isinstance(st, (s.Instr, s.Label, s.Goto, s.LabelTable))), None)
-    ) is None:
-        return
-    raise OptError(f"ligne {st.line}, `{st}` : une instruction ou un saut écrit à la main, que la passe ne suit pas")
-
-
-def _leaves(body: Body) -> int | None:
-    """The line of a break or continue of a loop outside the body: a way out of the scope."""
-    for st in body:
-        if isinstance(st, (s.Break, s.Continue)):
-            return st.line
-        if not isinstance(st, s.Loop):
-            for inside in _inner(st):
-                if (line := _leaves(inside)) is not None:
-                    return line
-    return None
+    return tuple(fields_changed(st, _unmarked) for st in stmts if not isinstance(st, s.OptMode))
 
 
 # --- inline -----------------------------------------------------------------------------------------
@@ -318,7 +240,7 @@ def _inline(scope: Scope, p: s.OptPass, body: Body) -> tuple[Body, str]:
 
 def _calls(body: Body) -> list[s.FnCall]:
     """The calls `inline` may copy: not those through a pointer, nor written noinline."""
-    return [n for n in _nodes(body) if isinstance(n, s.FnCall) and n.via is None and n.mode != "noinline"]
+    return [n for n in nodes(body) if isinstance(n, s.FnCall) and n.via is None and n.mode != "noinline"]
 
 
 def _asked(body: Body, names: set[str]) -> Body:
@@ -377,13 +299,13 @@ def _sroa(scope: Scope, p: s.OptPass, body: Body) -> tuple[Body, str]:
     structs = fields._structs(dataclasses.replace(scope.f, body=(*scope.rest, *body)))
     if v not in structs:
         raise OptError(f"{v} n'est pas une struct locale (var {v}: S)")
-    _by_hand(body)
+    by_hand(body)
     layout = STRUCTS[structs[v]]
     forwarded = fields._forwarded(body, {v: structs[v]})  # var p: ptr<S> = &v, what a copied body leaves
-    outside = _names(scope.rest)
-    if not (_declared(body) - _declared(forwarded)) & outside:
+    outside = names_in(scope.rest)
+    if not (declared(body) - declared(forwarded)) & outside:
         body = forwarded
-    born = v in _declared(body)
+    born = v in declared(body)
     if born and v in outside:
         raise OptError(f"{v}, déclarée dans la portée, sert aussi en dehors")
     used: dict[str, None] = {}
@@ -393,7 +315,7 @@ def _sroa(scope: Scope, p: s.OptPass, body: Body) -> tuple[Body, str]:
     _apart(v, used, layout)
     if not born:
         _unreached(scope, v, structs, body)
-        if v in outside and (line := _leaves(body)) is not None:
+        if v in outside and (line := leaves(body)) is not None:
             raise OptError(
                 f"ligne {line} : break ou continue sort de la portée, les champs de {v} n'y seraient pas rangés"
             )
@@ -406,21 +328,6 @@ def _sroa(scope: Scope, p: s.OptPass, body: Body) -> tuple[Body, str]:
         ends = bool(body) and isinstance(body[-1], s.Return)
         body = (*entry, *body, *(back if v in outside and not ends else ()))
     return body, f"{v} : {len(new)} champ(s) en variables ({', '.join(new.values())})"
-
-
-def _declared(body: Body) -> set[str]:
-    return {st.name for st in walk(body) if isinstance(st, s.VarDecl)}
-
-
-def _own(st: s.Stmt) -> Iterator[Any]:
-    """What a statement holds itself, without the statements inside it."""
-    match st:
-        case s.Loop(cond=cond) | s.If(cond=cond):
-            yield cond
-        case s.Match(value=value):
-            yield value
-        case _:
-            yield st
 
 
 def _only_fields(st: s.Stmt, v: str, layout: Layout, used: dict[str, None], written: set[str]) -> None:
@@ -453,7 +360,7 @@ def _only_fields(st: s.Stmt, v: str, layout: Layout, used: dict[str, None], writ
         for c in fields._children(n):
             visit(c)
 
-    for part in _own(st):
+    for part in own(st):
         visit(part)
 
 
@@ -479,7 +386,7 @@ def _unreached(scope: Scope, v: str, structs: dict[str, str], body: Body) -> Non
     rest = fields._forwarded(scope.rest, only)
     flow = fields._Flow(only, fields._lent(scope.module))
     flow.block(rest, [], 1.0)
-    if v in flow.refused or (_declared(scope.rest) - _declared(rest)) & _names(body):
+    if v in flow.refused or (declared(scope.rest) - declared(rest)) & names_in(body):
         raise OptError(f"hors de la portée, {v} est copiée en entier, ou son adresse est gardée : un autre pointeur "
                        "peut l'atteindre")  # fmt: skip
 
@@ -507,4 +414,4 @@ def _scalar(node: Any, v: str, new: dict[str, str], layout: Layout) -> Any:
     return node
 
 
-PASSES: dict[str, Pass] = {"inline": _inline, "sroa": _sroa}
+PASSES: dict[str, Pass] = {"inline": _inline, "sroa": _sroa, "licm": licm, "cse": cse}
