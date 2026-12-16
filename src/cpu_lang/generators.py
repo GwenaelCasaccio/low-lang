@@ -410,7 +410,7 @@ class _Liveness:
                 head = self.node(set(), set(), [])
                 self.nodes[head].succ = [self.block(st.body, head, nxt, head), nxt]
                 return head
-            case s.CallStmt() | s.Instr() | s.OverflowMode() | s.BoundsMode() | s.ComptimeLet():
+            case s.CallStmt() | s.Instr() | s.OverflowMode() | s.BoundsMode() | s.OptMode() | s.ComptimeLet():
                 return self.node(_reads(st), set(), [nxt])
         raise GeneratorError(f"{self.name} : {type(st).__name__.lower()} pas encore dans un générateur repris par next",
                              getattr(st, "line", 0))  # fmt: skip

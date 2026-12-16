@@ -64,7 +64,7 @@ class _Returned(Exception):  # noqa: N818
 _ARITHMETIC = frozenset({"+", "-", "*", "/", "%", "<<", ">>", "&", "|", "^", "min", "max", "mulhi", "select"})
 _STATEMENTS = (
     s.VarDecl, s.Assign, s.If, s.While, s.For, s.Loop, s.Break, s.Continue, s.Return, s.Match, s.Arm,
-    s.OverflowMode, s.BoundsMode, s.ComptimeLet,
+    s.OverflowMode, s.BoundsMode, s.OptMode, s.ComptimeLet,
 )  # fmt: skip
 _EXPRESSIONS = (s.Imm, s.Name, s.BinOp, s.Index, s.Convert, s.FnCall, s.Call, s.Cond, s.BoolOp, s.Not)
 _SIZES = ("size_of", "align_of", "min_of", "max_of", "is_signed", "is_float")
@@ -429,6 +429,8 @@ class Evaluator:
         for st in stmts:
             frame.line = getattr(st, "line", 0) or frame.line
             self.tick(frame)
+            if isinstance(st, s.OptMode):
+                continue
             if isinstance(st, s.OverflowMode):
                 if st.mode == "end":
                     modes.pop()

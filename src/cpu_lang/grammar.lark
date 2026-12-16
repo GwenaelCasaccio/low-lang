@@ -78,7 +78,7 @@ target_decl: "target" NAME ("uarch" NAME)? _NL
          | "uarch" NAME _NL -> uarch_decl   // the core simulated, the instruction set left open
 
 // the expects first share the prefix of struct_decl and schedule (LALR): after a @data, any order
-function: expect* ((data_attr | overflow_attr | bounds_attr | hot_attr | inline_attr | align_attr | same_attr | entry_attr | comptime_attr) (data_attr | overflow_attr | bounds_attr | hot_attr | inline_attr | align_attr | same_attr | entry_attr | comptime_attr | expect)*)? [GEN] "fn" NAME "(" [param ("," param)*] ")" ret_type? variant_for? block _NL
+function: expect* ((data_attr | overflow_attr | bounds_attr | hot_attr | inline_attr | align_attr | same_attr | entry_attr | comptime_attr | opt_attr) (data_attr | overflow_attr | bounds_attr | hot_attr | inline_attr | align_attr | same_attr | entry_attr | comptime_attr | opt_attr | expect)*)? [GEN] "fn" NAME "(" [param ("," param)*] ")" ret_type? variant_for? block _NL
 // fn crc(...) -> u32 for x86_64 { }: a variant, kept only when compiling for that instruction set or
 // core (schedule dot_best = dot(U = 6) for golden_cove too); a definition without `for`: the others
 variant_for: "for" NAME ("," NAME)*
@@ -88,6 +88,13 @@ hot_attr: "@hot" "(" NAME ("," NAME)* ")" _NL
 inline_attr: "@inline" _NL
 // @comptime fn gcd(a: u64, b: u64) -> u64: may be run by the compiler where a constant is expected (evaluate.py)
 comptime_attr: "@comptime" _NL
+// @opt(sroa(it), try(licm)): passes run on the function, on the loop that follows or on the block
+// opt(...) { }, in the order written; nothing else runs them (opt.py)
+opt_attr: "@opt" "(" opt_pass ("," opt_pass)* ")" _NL
+_OPT.2: /opt(?=[ \t]*\()/  // a variable may be called opt
+opt_pass: NAME ("(" opt_arg ("," opt_arg)* ")")?
+?opt_arg: opt_pass
+        | NAME CMPOP INT -> opt_limit           // inline(next, depth <= 3, bytes <= 512)
 // @entry fn _start(argc: u64, argv: ptr<ptr<u8>>): where the kernel starts the program, without the libc
 entry_attr: "@entry" _NL
 // @same_as(dot_ref): costs what dot_ref costs, loop by loop (sim) and per call (bench); equivalence.py
@@ -146,6 +153,8 @@ block: "{" _NL stmt* "}"
      | "@vectorize" ["(" "unroll" "=" INT ")"] _NL while_stmt -> vectorized_while  // while (i < n && a[i] != x) { i += 1 }, by vectors
      | "@threaded" _NL while_stmt -> threaded_while     // a dispatch loop: each arm of its match jumps on its own
      | "overflow" "(" NAME ")" block _NL -> overflow_block  // overflow(check) { ... }: checked here
+     | _OPT "(" opt_pass ("," opt_pass)* ")" block _NL -> opt_block  // opt(licm) { ... }
+     | opt_attr stmt -> opt_stmt  // @opt(licm) before a loop
      | "bounds" "(" NAME ")" block _NL -> bounds_block  // bounds(check) { ... }, bounds(off) { ... }
      | "lock" "(" lvalue ")" section _NL -> lock_stmt  // lock(m[0]) { ... }: a critical section
      | label

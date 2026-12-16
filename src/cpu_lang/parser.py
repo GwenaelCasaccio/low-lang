@@ -44,6 +44,11 @@ class _OverflowAttr:
 
 
 @dataclass(frozen=True)
+class _OptAttr:
+    passes: tuple[s.OptPass, ...]
+
+
+@dataclass(frozen=True)
 class _ColdAttr:
     pass
 
@@ -525,6 +530,7 @@ class _ToSyntax(Transformer[Token, s.Module]):
         items: tuple[tuple[str, int | s.Distribution], ...] = ()
         expects: list[s.Expect] = []
         hot: tuple[str, ...] = ()
+        passes: tuple[s.OptPass, ...] = ()
         inline = comptime = False
         align_loops: int | None = None
         same_as: str | None = None
@@ -539,6 +545,7 @@ class _ToSyntax(Transformer[Token, s.Module]):
             _AlignAttr,
             _SameAttr,
             _EntryAttr,
+            _OptAttr,
             s.Expect,
         )
         while ch and isinstance(ch[0], attrs):  # either order
@@ -560,11 +567,15 @@ class _ToSyntax(Transformer[Token, s.Module]):
                 hot += tuple(n for n in ch[0].names if n not in hot)
             elif isinstance(ch[0], s.Expect):
                 expects.append(ch[0])
+            elif isinstance(ch[0], _OptAttr):
+                passes += ch[0].passes
             elif isinstance(ch[0], _DataAttr):
                 items = ch[0].items
             else:
                 ch[-1] = with_mode(ch[-1], ch[0].mode, meta.line)
             ch = ch[1:]
+        if passes:
+            ch[-1] = _from_start(ch[-1], s.OptMode(passes, meta.line))
         gen, name, *params, body = ch
         only = params.pop().names if params and isinstance(params[-1], _VariantFor) else ()
         ret = params.pop() if params and isinstance(params[-1], _RetType) else None
@@ -768,6 +779,34 @@ class _ToSyntax(Transformer[Token, s.Module]):
     def overflow_block(self, meta: Meta, ch: list[Any]) -> list[s.Stmt]:
         mode, body = ch
         return [s.OverflowMode(_overflow_mode(mode, meta), meta.line), *body, s.OverflowMode("end", meta.line)]
+
+    def opt_attr(self, meta: Meta, ch: list[s.OptPass]) -> _OptAttr:
+        return _OptAttr(tuple(ch))
+
+    def opt_pass(self, meta: Meta, ch: list[Any]) -> s.OptPass:
+        name, *given = ch
+        args = tuple(
+            s.Name(a.name) if isinstance(a, s.OptPass) and not (a.args or a.limits) and name != "try" else a
+            for a in given
+            if isinstance(a, s.OptPass)
+        )
+        return s.OptPass(str(name), args, tuple(a for a in given if isinstance(a, tuple)))
+
+    def opt_limit(self, meta: Meta, ch: list[Token]) -> tuple[str, str, int]:
+        return str(ch[0]), str(ch[1]), _int(ch[2])
+
+    def opt_block(self, meta: Meta, ch: list[Any]) -> list[s.Stmt]:
+        *passes, body = ch
+        return [s.OptMode(tuple(passes), meta.line), *body, s.OptMode((), meta.line)]
+
+    def opt_stmt(self, meta: Meta, ch: list[Any]) -> list[s.Stmt]:
+        attr, st = ch
+        loops = (s.While, s.For, s.ForEach, s.GenFor, s.Loop, s.Reduction)
+        held = st if isinstance(st, list) else [st]  # @opt(a) then @opt(b): the marks of b and the loop
+        if not isinstance(held[0], (*loops, s.OptMode)):
+            raise ParseError("@opt(...) : avant une fonction ou une boucle ; pour un bloc, opt(...) { ... }",
+                             meta.line, meta.column)  # fmt: skip
+        return [s.OptMode(attr.passes, meta.line), *held, s.OptMode((), meta.line)]
 
     def data_attr(self, meta: Meta, ch: list[tuple[str, int | s.Distribution]]) -> _DataAttr:
         return _DataAttr(tuple(ch))
@@ -1632,10 +1671,14 @@ def parse(
 def with_mode(body: tuple[s.Stmt, ...], mode: str, line: int) -> tuple[s.Stmt, ...]:
     """The body in overflow `mode` from its start: after its leading comptime constants, which
     a schedule looks for there."""
+    return _from_start(body, s.OverflowMode(mode, line))
+
+
+def _from_start(body: tuple[s.Stmt, ...], mark: s.Stmt) -> tuple[s.Stmt, ...]:
     k = 0
     while k < len(body) and isinstance(body[k], s.ComptimeLet):
         k += 1
-    return (*body[:k], s.OverflowMode(mode, line), *body[k:])
+    return (*body[:k], mark, *body[k:])
 
 
 def checked(module: s.Module) -> s.Module:

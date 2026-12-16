@@ -319,7 +319,7 @@ def _leaves(branch: tuple[s.Stmt, ...]) -> bool:
 
 def _marks(rest: tuple[s.Stmt, ...]) -> list[s.Stmt]:
     """The ends of the modes entered before: they stay paired."""
-    return [x for x in rest if isinstance(x, (s.OverflowMode, s.BoundsMode))]
+    return [x for x in rest if isinstance(x, (s.OverflowMode, s.BoundsMode, s.OptMode))]
 
 
 def constant_names(text: str) -> set[str]:
@@ -879,6 +879,8 @@ def _block(
                     modes.append(mode)
                 elif len(modes) > 1:
                     modes.pop()
+                out.append(st)
+            case s.OptMode():
                 out.append(st)
             case s.Goto(value, labels, line):
                 names = tuple(_name(n, env, line) for n in labels)

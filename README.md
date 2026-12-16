@@ -2189,6 +2189,34 @@ port 1 limite une fois l'appel parti), mais la machine mesure 2,45 et 2,42 : san
 elle encaisse mieux les deux sauts pris de l'appel que le modèle ne le croit. À vérifier
 avec `bench` avant de garder l'annotation.
 
+### `@opt(...)` : des optimisations demandées, à l'endroit où elles agissent
+
+Le compilateur n'optimise pas en cachette : une passe ne tourne que si elle est nommée, dans la
+portée où elle est écrite, et dans l'ordre écrit. Un programme sans `@opt` garde exactement le
+même assembleur.
+
+```
+@opt(sroa(it))                  // avant une fonction ou une boucle
+while (it.i < it.n) { ... }
+
+opt(sroa(it), try(sroa(v))) {   // ou sur un bloc
+    ...
+}
+```
+
+Une passe impossible est une erreur, avec sa raison ; sous `try(...)`, le code reste comme il est
+et le rapport dit pourquoi. `cpu-lang asm fichier.cl --passes` affiche ce rapport : chaque passe,
+ce qu'elle a fait, et le code de la portée après elle. Les portées intérieures passent d'abord.
+
+| Passe | Effet | Refusée si |
+|---|---|---|
+| `sroa(v)` | la struct locale `v` devient une variable par champ | l'adresse de `v` est gardée ou donnée à un appel qui reste, `v` est copiée en entier, un champ tableau est lu |
+
+`sroa(v)` se combine avec `inline` : `t += inline step(&it)` ne laisse plus d'adresse. Si `v` est
+déclarée avant la portée, ses champs sont lus à l'entrée, et ceux que la portée écrit sont rangés
+à la sortie. Sans `sroa`, le compilateur garde déjà en registres les champs qu'une boucle utilise
+quand il l'estime rentable ; `sroa` l'exige, ou dit ce qui l'empêche.
+
 ### Une adresse locale ne sort pas de sa fonction
 
 Un tableau local, une struct locale ou `&x` vivent dans le cadre, rendu au retour. Les renvoyer est
