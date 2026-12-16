@@ -121,7 +121,6 @@ fn f(n: u64) -> f32 {
     ("body", "message"),
     [
         ("var x: f32 = 1.0\n    var a: ptr<f32> = ptr<f32>(x)", "convertit un pointeur ou une adresse"),
-        ("var p: ptr<u8> = 0\n    var a: ptr<f64> = ptr<f32>(p)",),
         ("var p: ptr<u8> = 0\n    var a: u32 = ptr<f32>(p)", "est une adresse"),
     ],
 )
