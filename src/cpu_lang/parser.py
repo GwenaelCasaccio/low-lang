@@ -763,6 +763,12 @@ class _ToSyntax(Transformer[Token, s.Module]):
         cond, then, *orelse = ch
         return s.If(cond, then, orelse[0] if orelse else (), None, meta.line, comptime=True)
 
+    def comptime_assert(self, meta: Meta, ch: list[Any]) -> s.If:
+        message = self.ginit_str(meta, [ch[1]])
+        if not message.strip():
+            raise ParseError('comptime assert(condition, "message") : un message vide', meta.line, meta.column)
+        return s.If(ch[0], (), (), None, meta.line, comptime=True, refusal=message)
+
     def comptime_else_if(self, meta: Meta, ch: list[Any]) -> tuple[s.Stmt, ...]:
         cond, then, orelse = ch
         return (s.If(cond, then, orelse if orelse is not None else (), None, meta.line, comptime=True),)

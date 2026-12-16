@@ -44,6 +44,7 @@ from cpu_lang import syntax as s
 from cpu_lang.comptime import (
     QUESTIONS,
     ComptimeError,
+    RefusedError,
     asked,
     constant,
     constants,
@@ -208,8 +209,12 @@ def instantiate(module: s.Module, builtin: frozenset[str]) -> s.Module:
                 raise GenericError(f"{name} : plus de {MAX_INSTANCES} instances (une récursion sur les types ?)", line)
             mapping = dict(zip(params, args, strict=True))
             bounds = {p.name: interfaces.get(p.kind) for p in g.params if p.generic}
+            try:
+                chosen = _chosen(g, mapping, values, (consts, builtin, names))
+            except RefusedError as e:
+                raise GenericError(f"{name}({', '.join([*args, '...'])}) : {e}", line) from None
             made[new] = _substituted(
-                _chosen(g, mapping, values, (consts, builtin, names)),
+                chosen,
                 new,
                 mapping,
                 bounds,

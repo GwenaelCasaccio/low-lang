@@ -42,6 +42,8 @@ def _profile(p: s.BranchProfile | None, ind: str) -> list[str]:
 def _if(st: s.If, ind: str) -> list[str]:
     out = [*_expects(st.expects, ind), *_profile(st.profile, ind)]
     out += [f"{ind}@cold"] if st.cold else []
+    if st.refusal is not None:
+        return [f'{ind}comptime assert({st.cond}, "{st.refusal}")']
     out += [f"{ind}{'comptime ' if st.comptime else ''}if ({st.cond}) {{", *block(st.then, ind + STEP)]
     orelse = st.orelse
     while orelse:

@@ -145,6 +145,7 @@ block: "{" _NL stmt* "}"
      | label
      | comptime_for
      | comptime_if
+     | "comptime" "assert" "(" bcond "," STRING ")" _NL -> comptime_assert  // refused at compile time, with the message
      | for_each
      | gen_for
      | "yield" expr _NL -> yield_stmt  // in a gen fn: hands one value to the loop that runs it

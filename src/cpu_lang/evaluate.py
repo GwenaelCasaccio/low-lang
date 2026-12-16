@@ -457,6 +457,9 @@ class Evaluator:
                         raise self.stop(frame, f"{at.base}[{k}] est lu avant d'avoir une valeur")
                     new = self.apply(op, elem, old, new, frame)
                 cells[k] = wrap(elem, new)
+            case s.If(cond=c, refusal=str(refusal)):
+                if not self.cond(c, frame):
+                    raise self.stop(frame, refusal)
             case s.If(cond=c, then=then, orelse=orelse):
                 self.block(then if self.cond(c, frame) else orelse, frame, modes)
             case s.While(cond=c, body=body):
