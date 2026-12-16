@@ -2826,6 +2826,12 @@ pour `u8`, `u16`, `u32`, `bool` ; signe pour `i8`, `i16`, `i32`. Chaque extensio
   à zéro la moitié haute. `u8`, `u16` et les signés demandent un `movzx`/`movsx` après chaque
   calcul (un `i32` : `movsxd`). Un paramètre étroit est étendu à l'entrée : System V laisse
   ses bits hauts indéfinis (le test sur la machine les remplit exprès).
+- **débordement lu ensuite : refusé** (#348). Avec `x: u8 = 200`, `(x + x) >> 1` vaut 72 si la
+  somme est ramenée à 8 bits avant le décalage, 200 sinon. Il faut dire lequel : `u8(x + x) >> 1`,
+  ou `u8((u64(x) + u64(x)) >> 1)`. La règle vaut pour `+ - * <<` dans un type de moins de 64 bits,
+  quand `>>`, `/`, `%`, `min`, `max`, une comparaison ou une conversion plus large lit le résultat.
+  Une expression rangée dans un type plus large y est calculée (`var y: u64 = x + x` : rien à dire),
+  et ce qui est prouvé tenir passe (`((x & 15) + 1) >> 1`, `i < n && i + 1 < n`).
 - **conversions** : élargir est gratuit (`u64(x)` d'un `u8` : aucune instruction), rétrécir
   s'écrit (`u8(x)` : `movzx`), et lire un entier plus large sans conversion est une erreur.
   `f32(i)` donne `vxorps` puis `vcvtsi2ss` : sans le `vxorps`, la conversion attendrait
