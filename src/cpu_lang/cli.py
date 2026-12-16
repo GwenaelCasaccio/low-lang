@@ -553,7 +553,14 @@ def profile(  # noqa: PLR0917 - typer maps parameters to CLI options
         cpu-lang profile examples/luavm.cl fib.lbc
 
     Sans `-u`, un cœur de chaque type de la machine (P-core et E-core)."""
-    program, ua = _load(file, None if uarch in (None, "all") else uarch, None, overflow_check, function=function)
+    program, ua = _load(
+        file,
+        None if uarch in (None, "all") else uarch,
+        None,
+        overflow_check,
+        entry=function is None,
+        function=function,
+    )
     if uarch in (None, "all"):
         cores = [c for c in for_target(program.target) if profile_mod.available(c)] or [ua]
     else:

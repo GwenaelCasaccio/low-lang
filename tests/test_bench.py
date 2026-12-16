@@ -34,10 +34,10 @@ def test_buffers_placed_like_the_simulation(tmp_path: Path) -> None:
     )
     fn = compile_ok(src).functions[0]
     assert bench._arg_kinds(fn, bench._single_loop(fn))[3] == [0, 36]
-    if shutil.which("cc") is None:
-        pytest.skip("pas de compilateur C")
-    bench.build_harness(compile_ok(src), fn, tmp_path)  # compiles
-    assert "BUF_OFFSET[] = {0, 36}" in (tmp_path / "harness.c").read_text()
+    call = bench._sized_call(fn, 1000)
+    assert [b.offset for b in call.buffers] == [0, 36]
+    assert call.kinds == [2, 2, 0, 0, 0, 0] and call.values == [0, 1, 1000, 0, 0, 0]
+    assert bench.build_harness(compile_ok(src), fn, tmp_path).exists()
 
 
 def test_parameter_must_be_a_sysv_argument_register() -> None:
