@@ -43,6 +43,8 @@ REFUSED = {
     "variable": ("a: ptr<A>) -> u64", "var b: ptr<B> = a\n    return b[0].y", "b est un ptr<B>"),
     "assigned": ("a: ptr<A>, b: ptr<B>)", "b = a", "b est un ptr<B>"),
     "field": ("a: ptr<A>, b: ptr<B>)", "b[0].n = a", "b[0].n est un ptr<B>"),
+    "address of a field": ("b: ptr<B>) -> u64", "var q: ptr<u32> = &b[0].z\n    return q[0]", "&b[0].z est un ptr<u64>"),
+    "converted to another": ("p: ptr<u8>)", "var a: ptr<f64> = ptr<f32>(p)", "lue autrement : ptr<f64>(p)"),
     "returned": ("a: ptr<A>) -> ptr<B>", "return a", "f renvoie un ptr<B>"),
     "one of two results": ("a: ptr<A>) -> (u64, ptr<B>)", "return (1, a)", "f renvoie là un ptr<B>"),
     "received": ("a: ptr<A>) -> u64", "var b: ptr<B>\n    var n: u64\n    b, n = two(a)\n    return n",

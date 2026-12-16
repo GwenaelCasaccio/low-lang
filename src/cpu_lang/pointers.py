@@ -64,14 +64,15 @@ def _declared(node: object) -> dict[str, str]:
 
 
 def _address(kind: str | None) -> str | None:
-    """`ptr<T>` or `slice<T>`, an array as the pointer to its first element; None for the rest."""
+    """`ptr<T>` or `slice<T>`, an array as the pointer to its first element; None for the rest (the
+    address of an `index<0..N>` is refused by ranged.py)."""
     if kind is None:
         return None
     if kind.startswith("["):
         return f"ptr<{kind[1:-1].rpartition(';')[0].strip() or kind[1:-1]}>"
     if kind.startswith("ptr<["):  # &a, a an array
         return _address(kind[4:-1])
-    return kind if kind.startswith(("ptr<", "slice<")) and "?" not in kind else None
+    return kind if kind.startswith(("ptr<", "slice<")) and "?" not in kind and "index<" not in kind else None
 
 
 @dataclasses.dataclass
@@ -93,7 +94,7 @@ class _Given:
                 self.given(kind, init, f"{name} est un", line)
             case s.Assign(s.Values(targets), "", s.FnCall(fn)) if fn in self.signatures:
                 for t, kind in zip(targets, exprs.ret_kinds(self.signatures[fn].ret) or [], strict=False):
-                    self.same(self.types.kind(t), kind, f"{fn} renvoie là un", str(t), line, hint=False)
+                    self.same(self.types.kind(t), kind, f"{fn} renvoie là un", str(t), line)
             case s.Assign(target, "", value) if not isinstance(target, s.Values):
                 self.given(self.types.kind(target), value, f"{target} est un", line)
             case s.Return(s.Values(items)):
@@ -132,16 +133,17 @@ class _Given:
         have = self.types.kind(e)
         if isinstance(e, s.Ref) and wanted == "ptr<u8>":
             return
-        self.same(have, wanted, where, str(e), line)
+        again = e.arg if isinstance(e, s.Convert) else e  # ptr<f32>(p): ptr<f64>(p) would do
+        self.same(have, wanted, where, str(e), line, hint=str(again))
 
     def same(
-        self, have: str | None, wanted: str | None, where: str, what: str, line: int, *, hint: bool = True
+        self, have: str | None, wanted: str | None, where: str, what: str, line: int, *, hint: str | None = None
     ) -> None:
         a, b = _address(have), _address(wanted)
         if a is None or b is None or a == b or a.split("<")[0] != b.split("<")[0]:
             return
         a, b = self.name(a), self.name(b)
-        how = f" ; la même adresse lue autrement : {b}({what})" if hint and b.startswith("ptr<") else ""
+        how = f" ; la même adresse lue autrement : {b}({hint})" if hint and b.startswith("ptr<") else ""
         raise PointerError(f"types incompatibles : {what} est un {a}, {where} {b}{how}", line)
 
     def name(self, kind: str) -> str:

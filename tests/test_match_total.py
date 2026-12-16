@@ -146,16 +146,16 @@ global GOOD: [u8; 4] = [0, 1, 2, 4]
 global BAD: [u8; 3] = [0, 9, 1]
 
 test "else prend la valeur hors de l'enum" {
-    assert(run_else(GOOD, 4) == 15)
-    assert(run_else(BAD, 3) == 103)
+    assert(run_else(ptr<Op>(GOOD), 4) == 15)
+    assert(run_else(ptr<Op>(BAD), 3) == 103)
 }
 
 test "assume, des valeurs de l'enum" {
-    assert(run(GOOD, 4) == 15)
+    assert(run(ptr<Op>(GOOD), 4) == 15)
 }
 
 test "assume, une valeur hors de l'enum" {
-    assert(run(BAD, 3) == 0)
+    assert(run(ptr<Op>(BAD), 3) == 0)
 }
 """
     )
