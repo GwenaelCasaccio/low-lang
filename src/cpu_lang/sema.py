@@ -462,6 +462,13 @@ def _lower_instr(fn: _Fn, instr: s.Instr) -> IrInstr | None:
     ops = [fn.resolve(o, instr.line) for o in instr.operands]
     if any(o is None for o in ops):
         return None
+    if m == "vmovd":  # 32 bits: with rax the assembler would read vmovq, and copy 64
+        ops = [
+            RegOp(exprs.sized(o.info.canonical, RegClass.GPR, 32))
+            if isinstance(o, RegOp) and o.info.cls is RegClass.GPR
+            else o
+            for o in ops
+        ]
     ir = IrInstr(m, tuple(o for o in ops if o is not None), instr.line, str(instr))  # as written
     fn.track(ir)
     return ir
@@ -488,6 +495,24 @@ def _lower_jump(fn: _Fn, instr: s.Instr) -> IrInstr | None:
     return ir
 
 
+def _view32(reg: str) -> str:
+    return exprs.sized(reg_info(reg).canonical, RegClass.GPR, 32)  # type: ignore[union-attr]
+
+
+def _signed_vmovd(fn: _Fn, instr: s.Instr) -> list[IrNode]:
+    """`vmovd y, x` with y an i32: its sign extended to 64 bits, as an i32 at rest always is."""
+    if instr.mnemonic != "vmovd" or not isinstance(y := instr.operands[0], s.Name):
+        return []
+    t = fn.types.get(y.ident)
+    if t is None or t.cls is not RegClass.GPR or not t.signed:
+        return []
+    to = fn.resolve(y, instr.line)
+    assert isinstance(to, RegOp)
+    ir = IrInstr("movsxd", (to, RegOp(_view32(to.info.name))), instr.line, str(instr))
+    fn.track(ir)
+    return [ir]
+
+
 def _lower_spilled(fn: _Fn, instr: s.Instr) -> list[IrNode]:
     """An instruction, its integer variables kept in memory loaded before into a temporary (but the
     first, only written) and the first stored after: for those known to write nothing else."""
@@ -495,7 +520,7 @@ def _lower_spilled(fn: _Fn, instr: s.Instr) -> list[IrNode]:
     inside = {n for n in inside if (t := fn.types.get(n)) is not None and t.cls is RegClass.GPR and t.bits == 64}
     if not inside or instr.mnemonic not in isa.ONE_RESULT:
         ir = _lower_instr(fn, instr)
-        return [ir] if ir is not None else []
+        return [ir, *_signed_vmovd(fn, instr)] if ir is not None else []
     held: dict[str, str] = {}
     for name in sorted(inside):
         reg = fn.temp(RegClass.GPR, 64)
@@ -508,6 +533,8 @@ def _lower_spilled(fn: _Fn, instr: s.Instr) -> list[IrNode]:
     ops = tuple(s.Name(held[o.ident]) if isinstance(o, s.Name) and o.ident in held else o for o in instr.operands)
     moves.append(dataclasses.replace(instr, operands=ops))
     first = instr.operands[0]
+    if instr.mnemonic == "vmovd" and isinstance(first, s.Name) and fn.types[first.ident].signed:
+        moves.append(s.Instr("movsxd", (ops[0], s.Name(_view32(held[first.ident]))), instr.line))
     if isinstance(first, s.Name) and first.ident in held:
         moves.append(s.Instr("mov", (fn.spills[first.ident], s.Name(held[first.ident])), instr.line))
     out: list[IrNode] = [ir for move in moves if (ir := _lower_instr(fn, move)) is not None]

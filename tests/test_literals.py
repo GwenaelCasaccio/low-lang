@@ -160,3 +160,52 @@ def test_a_literal_is_never_infinity(target: str) -> None:
         )
         assert [d.message for d in diags if message is None or message not in d.message] == []
         assert len(diags) == (message is not None)
+
+
+@pytest.mark.parametrize(("target", "move"), [("x86_64", "vmovd"), ("aarch64", "fmov")])
+def test_a_handwritten_move_of_32_bits(tmp_path: Path, target: str, move: str) -> None:
+    """`vmovd rax, xmm0` is read as vmovq: 64 bits copied, a u32 whose upper half is not 0 (#420)."""
+    if shutil.which(TARGETS[target].compiler) is None:
+        pytest.skip("pas de compilateur")
+    source = f"""fn bits(x: f32) -> u32 {{
+    var y: u32
+    {move} y, x
+    return y
+}}
+fn signed(x: f32) -> i64 {{
+    var y: i32
+    {move} y, x
+    return i64(y)
+}}
+fn back(y: u32) -> f32 {{
+    var x: f32
+    {move} x, y
+    return x
+}}
+"""
+    program, diags = sema.analyze(parser.parse(source), target=TARGETS[target])
+    assert not diags
+    ops = [
+        str(o)
+        for f in program.functions
+        for i in _flat(f.body)
+        if isinstance(i, IrInstr) and i.mnemonic == move
+        for o in i.operands
+    ]
+    assert ops and not [o for o in ops if o.startswith(("r", "x1", "x8", "x9", "d"))], ops
+    path = tmp_path / "move.cl"
+    path.write_text(
+        source
+        + """test "t" {
+    var b: u32 = bits(1.5)
+    assert(b == 1069547520)
+    var s: i64 = signed(-1.5)
+    assert(s == -1077936128)
+    var x: f32 = back(1069547520)
+    assert(x == 1.5)
+}
+"""
+    )
+    outcomes, found, _ = testing.run(path, target=target)
+    assert not found
+    assert [o.ok for o in outcomes] == [True], outcomes

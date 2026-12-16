@@ -272,7 +272,7 @@ TABLE |= {f"cmov{c}": _sem(arity=(2,), dest_read=True, reads_flags=True) for c i
 
 # Written by hand, they write their first operand only and read the others (both targets): what
 # fields.py and the variables kept in memory need to know. Any other may write several.
-ONE_RESULT = frozenset({"vpcmpeqb", "vpmovmskb", "tzcnt", "cmeq", "cmhs", "shrn", "fmov", "rbit", "clz"})
+ONE_RESULT = frozenset({"vpcmpeqb", "vpmovmskb", "vmovd", "tzcnt", "cmeq", "cmhs", "shrn", "fmov", "rbit", "clz"})
 
 STACK = frozenset({"push", "pop", "call", "ret"})  # implicit rsp-relative memory access
 # aarch64: b.cc reads the flags (NZCV) of the last cmp / tst / fcmp
