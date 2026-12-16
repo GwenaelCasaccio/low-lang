@@ -3972,8 +3972,10 @@ sinon un fichier objet (`--obj` le force). La libc n'est liée que si le program
   vers main)`). `examples/cat.cl` copie un fichier par `std.sys` (`sys_openat`, `sys_read`,
   `sys_write`, un tampon de `sys_mmap`), sur x86-64 comme sur aarch64 (sous qemu, sans
   sysroot). Le harnais de `cpu-lang test` est écrit en cpu-lang (`lib/harness/tests.cl`,
-  #294) : `as` et `ld` suffisent, `cc` ne sert que si le programme testé appelle la libc. Ceux de
-  `bench` (et de `@same_as`) et de `profile` sont encore en C.
+  #294) : `as` et `ld` suffisent, `cc` ne sert que si le programme testé appelle la libc. Celui de
+  `bench`, de `profile` et des comparaisons d'`advise` aussi (`lib/harness/bench.cl`, plus une
+  centaine de lignes d'assembleur par cible pour l'horloge et les registres d'arguments) : seul
+  `bench --against` demande un compilateur C, celui de la référence.
 
 Ce que coûte un appel à du code que le compilateur ne voit pas reste lisible :
 
@@ -4985,7 +4987,7 @@ Le simulateur est l'outil de tous les jours ; ces trois commandes servent à
 la latence et le nombre d'uops instruction par instruction. Un désaccord désigne
 une entrée suspecte dans l'un des deux modèles.
 
-**`bench`** : la mesure réelle. Un harnais C appelle la fonction en lisant les compteurs PMU
+**`bench`** : la mesure réelle. Un harnais écrit en cpu-lang appelle la fonction en lisant les compteurs PMU
 (`perf_event_open`, espace utilisateur), épinglé sur un P-core, pour deux tailles.
 La différence entre les deux annule le coût de l'appel, et le nombre exact
 d'itérations se déduit des instructions retirées. Le banc vérifie aussi les
@@ -5268,7 +5270,7 @@ src/cpu_lang/
                  frontend.py  layout.py           # front-end (DSB/MITE), disposition via `as`
                  icache.py                        # empreinte du code, L1i, uop cache, BTB
   mca.py                                   # comparaison avec llvm-mca
-  bench.py       harness.c                 # mesure PMU sur le CPU réel
+  bench.py       benchrun.py               # mesure sur le CPU réel (lib/harness/bench.cl)
   calibrate.py                             # sondes : paramètres du modèle déduits des mesures
   exprs.py                                 # types, allocation, traduction des expressions
   calls.py                                 # registres écrits par un appel, valeurs écrasées

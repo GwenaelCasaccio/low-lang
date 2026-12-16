@@ -15,13 +15,15 @@ import os
 import platform
 import re
 import shutil
+import struct
 import subprocess
 import tempfile
+from collections.abc import Sequence
 from dataclasses import dataclass
-from importlib.resources import files
 from pathlib import Path
+from typing import Any
 
-from cpu_lang import codegen, values
+from cpu_lang import benchrun, codegen, values
 from cpu_lang.ir import IrFunction, IrInstr, IrLoop, MemOp, Program, RegOp
 from cpu_lang.registers import any_reg_info, reg_info
 from cpu_lang.sim import LoopReport, analyze_loop, interp
@@ -190,42 +192,57 @@ def _arg_kinds(fn: IrFunction, loop: IrLoop) -> tuple[list[int], int, int, list[
 
 
 def build_harness(program: Program, fn: IrFunction, workdir: Path) -> Path:
-    loop = _single_loop(fn)
-    kinds, nbuf, scale, offsets = _arg_kinds(fn, loop)
-    cc = shutil.which("cc") or shutil.which("gcc") or shutil.which("clang")
-    if cc is None:
-        raise BenchError("aucun compilateur C trouvé (cc, gcc, clang)")
-    harness = files("cpu_lang").joinpath("harness.c").read_text()
-    harness = (
-        harness.replace("@FN@", fn.name)
-        .replace("@NBUF@", str(nbuf))
-        .replace("@BUF_SCALE@", str(max(scale, 8)))
-        .replace("@ARG_KIND@", ", ".join(map(str, kinds)))
-        .replace("@BUF_OFFSET@", ", ".join(map(str, offsets or [0])))
-    )
-    (workdir / "harness.c").write_text(harness)
-    (workdir / "kernel.s").write_text(codegen.generate(program))
     exe = workdir / "bench"
-    res = subprocess.run(
-        [cc, "-O2", "-pthread", "-o", str(exe), str(workdir / "harness.c"), str(workdir / "kernel.s"), "-lm"],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    if res.returncode != 0:
-        raise BenchError(f"compilation du harnais échouée:\n{res.stderr}")
+    asm, none = _without_main(codegen.generate(program)), _globals_asm(dataclasses.replace(fn, globals={}))
+    try:
+        benchrun.build(fn.target, asm, fn.name, none, exe, libc=bool(program.externs))
+    except benchrun.RunError as e:
+        raise BenchError(str(e)) from e
     return exe
 
 
-def _run(exe: Path, cpu: int, pmu: int, *, count: int, reps: int, trials: int) -> Counters:
-    cmd = [str(exe), str(pmu), str(count), str(reps), str(trials)]
-    if (taskset := shutil.which("taskset")) is not None:
-        cmd = [taskset, "-c", str(cpu), *cmd]
-    res = subprocess.run(cmd, capture_output=True, text=True, check=False)
-    if res.returncode != 0:
-        raise BenchError(f"exécution échouée ({res.returncode}): {res.stderr.strip()}")
-    cycles, instrs, brmiss, l1d = (float(x) for x in res.stdout.split())
-    return Counters(cycles, instrs, brmiss if brmiss >= 0 else None, l1d if l1d >= 0 else None)
+THIRDS = struct.pack("<7f", *(1.0 / (1 + i) for i in range(7)))  # what every buffer holds: 1, 1/2, ... 1/7
+HARDWARE, HW_CACHE = 0, 3  # perf_event_open: the types of event
+CYCLES, INSTRUCTIONS, BRANCH_MISSES = 0, 1, 5
+L1D_READ_MISSES = 1 << 16
+
+
+def _counting(pmu: int) -> list[tuple[int, int]]:
+    """Cycles, instructions, mispredictions; the PMU of the core's type in the high half (hybrid CPUs)."""
+    return [(HARDWARE, event | pmu << 32) for event in (CYCLES, INSTRUCTIONS, BRANCH_MISSES)]
+
+
+def _sized_call(fn: IrFunction, count: int) -> benchrun.Call:
+    """The arguments for one size: `count` for the loop's bound, floats in buffers with room for it."""
+    kinds, nbuf, scale, offsets = _arg_kinds(fn, _single_loop(fn))
+    total = (count * max(scale, 8) + 3 * 4096 + 4095) & ~4095
+    contents = (THIRDS * (total // len(THIRDS) + 1))[:total]
+    return benchrun.Call(
+        kinds=[2 if k >= 2 else 0 for k in kinds],
+        values=[k - 2 if k >= 2 else count if k == 1 else 0 for k in kinds],
+        buffers=[benchrun.Buffer(contents[offsets[b] :], offsets[b]) for b in range(nbuf)],
+    )
+
+
+def _pinned(cpus: Sequence[int]) -> list[str]:
+    return [taskset, "-c", ",".join(map(str, cpus))] if (taskset := shutil.which("taskset")) is not None else []
+
+
+def _run(exe: Path, fn: IrFunction, cpu: int, pmu: int, *, count: int, reps: int, trials: int) -> Counters:
+    """The trial with the fewest cycles, per call."""
+    group = benchrun.Group([*_counting(pmu), (HW_CACHE, L1D_READ_MISSES | pmu << 32)], reps)
+    work = benchrun.job(_sized_call(fn, count), benchrun.LOOP, reps, trials, groups=[group])
+    try:
+        found = benchrun.counted(benchrun.run(fn.target, exe, work, prefix=_pinned([cpu])))
+    except benchrun.RunError as e:
+        raise BenchError(str(e)) from e
+    cycles, instrs, brmiss, l1d = min(found, key=lambda v: v[0] or 0)
+    return Counters(
+        (cycles or 0) / reps,
+        (instrs or 0) / reps,
+        None if brmiss is None else brmiss / reps,
+        None if l1d is None else l1d / reps,
+    )
 
 
 def measure(
@@ -249,10 +266,10 @@ def measure(
     report = analyze_loop(fn, loop, ua)
     with tempfile.TemporaryDirectory(prefix="cpu-lang-bench-") as tmp:
         exe = build_harness(program, fn, Path(tmp))
-        _run(exe, cpu, pmu, count=sizes[0], reps=max(reps // 10, 1), trials=2)  # warm-up
+        _run(exe, fn, cpu, pmu, count=sizes[0], reps=max(reps // 10, 1), trials=2)  # warm-up
         runs = (
-            _run(exe, cpu, pmu, count=sizes[0], reps=reps, trials=trials),
-            _run(exe, cpu, pmu, count=sizes[1], reps=reps, trials=trials),
+            _run(exe, fn, cpu, pmu, count=sizes[0], reps=reps, trials=trials),
+            _run(exe, fn, cpu, pmu, count=sizes[1], reps=reps, trials=trials),
         )
     n_instrs = len(loop.instrs())
     if runs[1].instructions <= runs[0].instructions:
@@ -454,8 +471,6 @@ def _harness_args(fn: IrFunction) -> tuple[list[int], list[int], list[tuple[str,
 def _buffer_bytes(b: interp.Buffer, elem: int, floating: bool) -> bytes:
     """A buffer's contents as the simulation reads them, element after element: built once per
     buffer (advise compiles a file once per rewrite; uniform() over 4 Mi elements takes seconds)."""
-    import struct  # noqa: PLC0415
-
     out = bytearray()
     for k in range(b.length):
         address = b.base + k * elem
@@ -503,8 +518,6 @@ def _float_params(fn: IrFunction) -> list[str]:
 def _float_args(fn: IrFunction) -> list[int]:
     """The bits of the eight float arguments (xmm0-7 / v0-v7), passed by the harness as doubles:
     an f64 whole, an f32 in the low 32 bits (what the callee reads). @data(x = 2000): 2000.0."""
-    import struct  # noqa: PLC0415
-
     from cpu_lang.exprs import type_of  # noqa: PLC0415
 
     kinds = {name: kind for name, kind, _, param in fn.variables if param}
@@ -525,10 +538,10 @@ def _float_args(fn: IrFunction) -> list[int]:
 
 
 def _globals_asm(fn: IrFunction) -> str:
-    """cpulang_bench_globals(table): (address, bytes) of each global, local symbols of kernel.s."""
+    """cl_globals(table): (address, bytes) of each global, local symbols of kernel.s."""
     from cpu_lang.exprs import ELEM_SIZE  # noqa: PLC0415
 
-    lines = ["", "    .text", "    .globl cpulang_bench_globals", "cpulang_bench_globals:"]
+    lines = ["", "    .text", "    .globl cl_globals", "cl_globals:"]
     for k, g in enumerate(fn.globals.values()):
         size = len(g.text.encode()) + 1 if g.text is not None else ELEM_SIZE[g.kind] * (g.count or 1)
         if fn.target == "aarch64":
@@ -545,8 +558,7 @@ def _globals_asm(fn: IrFunction) -> str:
             f"    mov qword ptr [rdi + {16 * k + 8}], {size}",
         ]
     lines += ["    ret", "    .ltorg"] if fn.target == "aarch64" else ["    ret"]  # ltorg: the constants of ldr =
-    lines += ["    .globl cpulang_bench_empty", "cpulang_bench_empty:", "    ret", ""]
-    return "\n".join(lines)
+    return "\n".join([*lines, ""])
 
 
 def _without_main(asm: str) -> str:
@@ -577,71 +589,81 @@ def c_compiler(target: str) -> str:
     return subprocess.run([cc, "--version"], capture_output=True, text=True, check=False).stdout.split("\n")[0]
 
 
+@dataclass(frozen=True)
+class Whole:
+    """An executable that calls one function, and its arguments."""
+
+    exe: Path
+    target: str
+    call: benchrun.Call
+
+    def run(self, mode: int, reps: int, trials: int, **options: Any) -> bytes:
+        process = {k: options.pop(k) for k in ("prefix", "timeout") if k in options}
+        try:
+            return benchrun.run(
+                self.target, self.exe, benchrun.job(self.call, mode, reps, trials, **options), **process
+            )
+        except benchrun.RunError as e:
+            raise BenchError(str(e)) from e
+
+
+def _returns(kind: str | None) -> str:
+    if not kind:
+        return ""
+    return "float" if kind in ("f32", "f64") else "pointer" if kind.startswith("ptr") else "int"
+
+
 def build_whole(
     program: Program,
     fn: IrFunction,
     workdir: Path,
     *,
     text: str | None = None,
-    flags: tuple[str, ...] = (),
+    keep_labels: bool = False,
     reference: Path | None = None,
     fast: bool = False,
-) -> tuple[Path, Path]:
+) -> Whole:
     """The harness around fn. `text`: the program's assembly (profile: with its line table and
-    loop labels), `flags`: for the C compiler (profile: -no-pie, -Wa,-L). `reference`: a C file
-    defining a function of the same name and signature, measured instead (bench --against), on
-    the same arguments and buffers, compiled by gcc -O2 for this machine (`fast`: -O3 -ffast-math)."""
+    loop labels, `keep_labels`). `reference`: a C file defining a function of the same name and
+    signature, measured instead (bench --against), on the same arguments and buffers, compiled by
+    gcc -O2 for this machine (`fast`: -O3 -ffast-math): the only use of a C compiler here."""
     kinds, values, buffers = _harness_args(fn)
     if reference is not None and 1 in kinds:
         raise BenchError(f"{fn.name}: un paramètre pointe sur une globale (@data), la référence C ne l'a pas")
-    machine = TARGETS[fn.target]
-    cc = _cc(fn.target)
-    if cc is None:
-        raise BenchError(f"aucun compilateur C trouvé ({'cc, gcc, clang' if machine.native else machine.compiler})")
     # @data(keep = 1): the globals keep what a call wrote (a table filled by the first one)
     kept = bool(fn.data.get("keep", 0))
-    restore = [0 if g.const or kept else 1 for g in fn.globals.values()] if reference is None else []
-    harness = (
-        files("cpu_lang")
-        .joinpath("harness_tsc.c")
-        .read_text()
-        .replace("@FN@", fn.name)
-        .replace("@NBUF@", str(len(buffers)))
-        .replace("@NGLOBAL@", str(len(restore)))
-        .replace("@ARG_KIND@", ", ".join(map(str, kinds)))
-        .replace("@ARG_VALUE@", ", ".join(f"{v}ULL" for v in values))
-        .replace("@FARG_BITS@", ", ".join(f"{v}ULL" for v in _float_args(fn)))
-        .replace("@BUF_BYTES@", ", ".join(str(len(b)) for _, b, _ in buffers) or "0")
-        .replace("@BUF_OFFSET@", ", ".join(str(o) for _, _, o in buffers) or "0")
-        .replace("@RESTORE@", ", ".join(map(str, restore)) or "0")
-        .replace("@RET@", {"f32": "float", "f64": "double"}.get(fn.ret or "", "uint64_t"))
-        .replace("@RET_POINTER@", str(int((fn.ret or "").startswith("ptr"))))
-        .replace("@THREADS@", str(fn.data.get("threads", 1)))
-        .replace("@BUF_STRIDE@", ", ".join(str(fn.data.get(f"{n}.stride", 0)) for n, _, _ in buffers) or "0")
+    call = benchrun.Call(
+        kinds,
+        values,
+        _float_args(fn),
+        [benchrun.Buffer(contents, at, fn.data.get(f"{name}.stride", 0)) for name, contents, at in buffers],
+        [0 if g.const or kept else 1 for g in fn.globals.values()] if reference is None else [],
+        _returns(fn.ret),
     )
-    (workdir / "harness.c").write_text(harness)
-    sources = [str(workdir / "harness.c"), str(workdir / "kernel.s")]
-    if reference is None:
-        asm = codegen.generate(program) if text is None else text
-        (workdir / "kernel.s").write_text(_without_main(asm) + _globals_asm(fn))
-    else:  # the C function, and the two symbols the harness calls: no global, an empty call
-        (workdir / "kernel.s").write_text(_globals_asm(dataclasses.replace(fn, globals={})))
-        sources.append(str(reference))
-        flags = (C_FLAGS if machine.native else C_FLAGS_CROSS)[fn.target] + (FAST_MATH if fast else ()) + flags
-        if reference.suffix == ".cc":  # C++: cc compiles it by its extension, its library to link
-            sources.append("-lstdc++")
-    data = workdir / "data.bin"
-    data.write_bytes(b"".join(b for _, b, _ in buffers))
     exe = workdir / "bench"
-    res = subprocess.run(
-        [cc, "-O2", *flags, "-o", str(exe), *sources],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    if res.returncode != 0:
-        raise BenchError(f"compilation du harnais échouée:\n{res.stderr}")
-    return exe, data
+    asm, flags, sources = "", (), ()
+    if reference is None:
+        asm = _without_main(codegen.generate(program) if text is None else text)
+    else:
+        native = TARGETS[fn.target].native
+        flags = ("-O2", *(C_FLAGS if native else C_FLAGS_CROSS)[fn.target], *(FAST_MATH if fast else ()))
+        # C++: cc compiles it by its extension, its library to link
+        sources = (str(reference), *(("-lstdc++",) if reference.suffix == ".cc" else ()))
+    try:
+        benchrun.build(
+            fn.target,
+            asm,
+            fn.name,
+            _globals_asm(fn if reference is None else dataclasses.replace(fn, globals={})),
+            exe,
+            libc=reference is not None or bool(program.externs),
+            cc_flags=flags,
+            sources_of_c=sources,
+            keep_labels=keep_labels,
+        )
+    except benchrun.RunError as e:
+        raise BenchError(str(e)) from e
+    return Whole(exe, fn.target, call)
 
 
 def measure_whole(
@@ -683,36 +705,27 @@ def measure_whole(
         team = [cpu, *_other_cores(cpu, cpus, threads - 1)] if threads > 1 else [cpu]
     others_on_core = [c for c in siblings(cpu) if c not in team]
     with tempfile.TemporaryDirectory(prefix="cpu-lang-bench-") as tmp:
-        exe, data = build_whole(program, fn, Path(tmp))
-        cmd = [*TARGETS[fn.target].emulator, str(exe), str(data), str(reps), str(trials)]
-        cmd += [str(c) for c in team] if threads > 1 else []
-        if (taskset := shutil.which("taskset")) is not None:
-            cmd = [taskset, "-c", ",".join(map(str, team)), *cmd]
-        env = dict(os.environ)
-        env.pop("CPULANG_PMU", None)
-        env.pop("CPULANG_PMU_RAW", None)
-        if fn.target == "x86_64" and not TARGETS[fn.target].emulator and threads == 1 and pmu_available():
-            env["CPULANG_PMU"] = str(pmu)  # the harness counts around the calls (cycles, instructions, misses)
-            events = [hex(cfg) for _, cfg, _ in ua.pmu_port_events]  # per port: groups of 4 counters
-            groups = [",".join(events[k : k + 4]) for k in range(0, len(events), 4)]
+        built = build_whole(program, fn, Path(tmp))
+        groups = []
+        if fn.target == "x86_64" and TARGETS[fn.target].native and threads == 1 and pmu_available():
+            groups.append(benchrun.Group(_counting(pmu), reps * trials))  # around the calls
+            for k in range(0, len(ua.pmu_port_events), 4):  # per port: a core has few counters
+                some = [(pmu, config) for _, config, _ in ua.pmu_port_events[k : k + 4]]
+                groups.append(benchrun.Group(some, reps))
             if ua.pmu_source_events:  # a pass of its own: where the uops came from
-                groups.append(",".join(hex(cfg) for cfg in ua.pmu_source_events))
-            env["CPULANG_PMU_RAW"] = ";".join(groups)
+                groups.append(benchrun.Group([(pmu, config) for config in ua.pmu_source_events], reps))
         before = _cpu_times(others_on_core)
-        res = subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=1800, env=env)
+        report_of_run = built.run(benchrun.TIME, reps, trials, prefix=_pinned(team), cpus=team, groups=groups)
         busy = _busy(before, _cpu_times(others_on_core))
-    if res.returncode != 0:
-        raise BenchError(f"exécution échouée ({res.returncode}): {res.stderr.strip()}")
-    fields = [float(x) for x in res.stdout.split()]
-    cycles, ghz, ticks, _, empty, rejected = fields[:6]
-    counts_of_call = fields[6:9]
-    n_ports, n_sources = len(ua.pmu_port_events), len(ua.pmu_source_events or ())
-    raw = fields[9:] if len(fields) - 9 == n_ports + n_sources and min(fields[9:], default=0) >= 0 else []
-    ports, sources = tuple(raw[:n_ports]), tuple(raw[n_ports:])
+    run = benchrun.timed(report_of_run, groups)
     counted = None
-    if len(counts_of_call) == 3 and counts_of_call[0] >= 0:
-        counted = Counted(counts_of_call[0], counts_of_call[1], counts_of_call[2], ports, sources)
-    _check_time(fn.name, cycles, ticks, empty, rejected, trials, f" ({counts[main]} itérations)")
+    if run.counts and min(run.counts[0]) >= 0:
+        raw = [x for group in run.counts[1:] for x in group]
+        n_ports, n_sources = len(ua.pmu_port_events), len(ua.pmu_source_events or ())
+        raw = raw if len(raw) == n_ports + n_sources and min(raw, default=0) >= 0 else []
+        cycles, instructions, misses = run.counts[0]
+        counted = Counted(cycles, instructions, misses, tuple(raw[:n_ports]), tuple(raw[n_ports:]))
+    _check_time(fn.name, run, trials, f" ({counts[main]} itérations)")
     others = sum(counts) - counts[main]
     emulated = bool(TARGETS[fn.target].emulator)
     return WholeResult(
@@ -720,12 +733,12 @@ def measure_whole(
         report,
         counts[main],
         others,
-        cycles,
-        ghz,
+        run.cycles,
+        run.ghz,
         cpu,
         simulate,
         busy,
-        int(rejected),
+        run.rejected,
         emulated,
         tuple(team[1:]),
         counted,
@@ -740,13 +753,12 @@ def _cpu_of(ua: Uarch, cpus: list[int], cpu: int | None) -> int:
     return cpu
 
 
-def _check_time(  # noqa: PLR0917  (the harness prints them in this order)
-    name: str, cycles: float, ticks: float, empty: float, rejected: float, trials: int, detail: str = ""
-) -> None:  # fmt: skip
+def _check_time(name: str, run: benchrun.Timed, trials: int, detail: str = "") -> None:
     """A BenchError where the harness's time means nothing: an unstable clock, a call too short."""
+    cycles, ticks, empty, rejected = run.cycles, run.ticks, run.empty, run.rejected
     if rejected >= 10 * trials:
         raise BenchError(
-            f"{name}: l'horloge du cœur a changé pendant presque tous les essais ({rejected:.0f} refaits) : "
+            f"{name}: l'horloge du cœur a changé pendant presque tous les essais ({rejected} refaits) : "
             "la machine est trop chargée pour une mesure, ou le cœur change sans cesse de fréquence"
         )
     # MIN_TICKS is counted at the core's clock (the TSC); a slower counter (cntvct_el0, 1 GHz
@@ -754,25 +766,26 @@ def _check_time(  # noqa: PLR0917  (the harness prints them in this order)
     min_ticks = MIN_TICKS * min(1.0, ticks / cycles) if cycles > 0 else MIN_TICKS
     if ticks < max(SHORTEST * empty, min_ticks):
         raise BenchError(
-            f"{name}: un appel dure {ticks:.0f} ticks, trop peu pour le TSC (un appel vide en coûte {empty:.0f}) : "
+            f"{name}: un appel dure {ticks:.0f} ticks, trop peu pour le TSC (un appel vide en coûte {empty}) : "
             f"augmente la taille dans @data{detail}"
         )
 
 
-def _same_values(fn: IrFunction, built: list[tuple[Path, Path]], pinned: list[str], env: dict[str, str]) -> None:
+def _named(fn: IrFunction, k: int) -> str:
+    return fn.name if k == 0 else f"{fn.name} en C"
+
+
+def _same_values(fn: IrFunction, built: list[Whole], pinned: list[str]) -> None:
     """A ValuesDifferError unless our call gives what one of the two C gives (-ffast-math reorders a sum,
-    as we do: either will do)."""
+    as we do: either will do). Two calls: the first one may fill a table that the second finds."""
     outputs = []
-    for k, (exe, data) in enumerate(built):
-        out = exe.parent / "values.bin"
-        res = subprocess.run(
-            [*pinned, *TARGETS[fn.target].emulator, str(exe), str(data), "1", "1"],
-            capture_output=True, text=True, check=False, timeout=1800, env={**env, "CPULANG_VALUES": str(out)},
-        )  # fmt: skip
-        if res.returncode != 0:
-            name = fn.name if k == 0 else f"{fn.name} en C"
-            raise BenchError(f"{name}: exécution échouée ({res.returncode}): {res.stderr.strip()}")
-        outputs.append(out.read_bytes())
+    for k, one in enumerate(built):
+        try:
+            report = one.run(benchrun.VALUES, values.CALLS, 1, prefix=pinned)
+        except BenchError as e:
+            raise BenchError(f"{_named(fn, k)}: {e}") from e
+        results, buffers_after = benchrun.returned(report, one.call)
+        outputs.append(b"".join(results) + buffers_after)
     kinds = {n: fn.pointees.get(n, "") if fn.data.get(f"{n}.compare", 1) else "" for n in fn.params}
     buffers = [(name, kinds[name], len(content)) for name, content, _ in _harness_args(fn)[2]]
     ret = fn.ret if fn.data.get("compare", 1) else None
@@ -796,8 +809,7 @@ def measure_against(
     signature, in `reference`) at gcc -O2 and -O3 -ffast-math. One harness, one CPU of `ua`'s
     type, in turn, the best of `rounds` (bench --against). Nothing is simulated."""
     cpu = _cpu_of(ua, performance_cores(ua.pmu_device)[1], cpu)
-    env = {k: v for k, v in os.environ.items() if not k.startswith("CPULANG_PMU")}
-    pinned = [taskset, "-c", str(cpu)] if (taskset := shutil.which("taskset")) is not None else []
+    pinned = _pinned([cpu])
     best = [float("inf")] * 3
     with tempfile.TemporaryDirectory(prefix="cpu-lang-against-") as tmp:
         built = []
@@ -805,15 +817,13 @@ def measure_against(
             folder = Path(tmp) / str(k)
             folder.mkdir()
             built.append(build_whole(program, fn, folder, reference=source, fast=fast))
-        _same_values(fn, built, pinned, env)
+        _same_values(fn, built, pinned)
         for _ in range(rounds):
-            for k, (exe, data) in enumerate(built):
-                name = fn.name if k == 0 else f"{fn.name} en C"
-                cmd = [*pinned, *TARGETS[fn.target].emulator, str(exe), str(data), str(reps), str(trials)]
-                res = subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=1800, env=env)
-                if res.returncode != 0:
-                    raise BenchError(f"{name}: exécution échouée ({res.returncode}): {res.stderr.strip()}")
-                cycles, _, ticks, _, empty, rejected = (float(x) for x in res.stdout.split()[:6])
-                _check_time(name, cycles, ticks, empty, rejected, trials)
-                best[k] = min(best[k], cycles)
+            for k, one in enumerate(built):
+                try:
+                    run = benchrun.timed(one.run(benchrun.TIME, reps, trials, prefix=pinned, cpus=[cpu]))
+                except BenchError as e:
+                    raise BenchError(f"{_named(fn, k)}: {e}") from e
+                _check_time(_named(fn, k), run, trials)
+                best[k] = min(best[k], run.cycles)
     return best[0], best[1], best[2]

@@ -163,11 +163,11 @@ def run(
     asm += "".join(f"    .globl cl_fn_{k}\n    .set cl_fn_{k}, {r.function}\n" for k, r in enumerate(runs))
     try:
         calls = harness.assembled(
-            _calls(n, runs) + harness.glue(machine.name, libc=libc), machine.name, harness.ENGINE.parent, "calls.cl"
+            _calls(n, runs) + harness.glue(machine.name, libc=libc), machine.name, harness.FOLDER, "calls.cl"
         )
         with tempfile.TemporaryDirectory() as tmp:
             exe, report, contents = Path(tmp) / "tests", Path(tmp) / "report", Path(tmp) / "data.bin"
-            harness.link(machine, [asm, calls, harness.engine(machine.name)], exe, libc=libc)
+            harness.link(machine, [asm, calls, harness.engine(machine.name, "tests.cl")], exe, libc=libc)
             contents.write_bytes(data)
             argv = [*machine.emulator, str(exe), str(report), *([str(contents)] if runs else [])]
             proc = subprocess.run(argv, capture_output=True, text=True, errors="replace", check=False, timeout=600)

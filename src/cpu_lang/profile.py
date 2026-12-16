@@ -29,7 +29,7 @@ from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from cpu_lang import bench, codegen
+from cpu_lang import bench, benchrun, codegen, harness
 from cpu_lang.ir import IrFunction, IrInstr, IrLoop, Program
 from cpu_lang.registers import RegClass, any_reg_info
 from cpu_lang.sim import analyze_loop
@@ -119,13 +119,6 @@ class Built:
     args: list[str]
 
 
-def _cc() -> str:
-    cc = shutil.which("cc") or shutil.which("gcc") or shutil.which("clang")
-    if cc is None:
-        raise ProfileError("aucun compilateur C trouvé (cc, gcc, clang)")
-    return cc
-
-
 def build(program: Program, source: Path, workdir: Path, function: str | None, args: list[str]) -> Built:
     """The executable to sample: the program itself (its main), or the harness around `function`."""
     if not TARGETS[program.target].native:
@@ -134,12 +127,14 @@ def build(program: Program, source: Path, workdir: Path, function: str | None, a
     if function is None:
         if program.function("main") is None:
             raise ProfileError("pas de main : profile une fonction avec ses @data (-f f)")
-        (workdir / "program.s").write_text(text)
-        exe = workdir / "program"
-        cmd = [_cc(), "-no-pie", "-Wa,-L", "-o", str(exe), str(workdir / "program.s")]
-        res = subprocess.run(cmd, capture_output=True, text=True, check=False)
-        if res.returncode != 0:
-            raise ProfileError(f"édition de liens échouée :\n{res.stderr}")
+        exe, machine = workdir / "program", TARGETS[program.target]
+        libc = program.function("_start") is None  # nolibc.py adds it to a program that calls no libc
+        if (tool := harness.missing(machine, libc=libc)) is not None:
+            raise ProfileError(f"{tool} introuvable")
+        try:
+            harness.link(machine, [text], exe, libc=libc, keep_labels=True, entry="_start")
+        except harness.HarnessError as e:
+            raise ProfileError(f"édition de liens échouée :\n{e}") from e
         return Built(exe, args)
     fn = program.function(function)
     if fn is None:
@@ -147,10 +142,12 @@ def build(program: Program, source: Path, workdir: Path, function: str | None, a
     if not fn.data:
         raise ProfileError(f"{function} : sans @data, rien pour l'appeler (ou profile le programme par son main)")
     try:
-        exe, data = bench.build_whole(program, fn, workdir, text=text, flags=("-no-pie", "-Wa,-L"))
+        built = bench.build_whole(program, fn, workdir, text=text, keep_labels=True)
     except bench.BenchError as e:
         raise ProfileError(str(e)) from e
-    return Built(exe, [str(data), str(_calls(program, fn)), "1"])  # calls, one trial
+    job = workdir / "bench.job"
+    job.write_bytes(benchrun.job(built.call, benchrun.TIME, _calls(program, fn), 1))  # many calls, one trial
+    return Built(built.exe, [str(job), str(workdir / "bench.report")])
 
 
 def _calls(program: Program, fn: IrFunction) -> int:
