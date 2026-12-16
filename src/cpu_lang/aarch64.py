@@ -99,7 +99,7 @@ _NARROW = {"16b": ("8h", "8b"), "4s": ("4s", "4h"), "2d": ("2d", "2s")}
 
 
 _PREFETCH = frozenset({"pldl1keep", "pldl2keep", "pldl1strm"})  # prfm: load, into L1 or L2, kept or passing
-_RAW = frozenset({"cmeq", "fcmeq", "fcmgt", "fcmge", "mvn", "and", "orr", "shrn", "fmov", "rbit", "clz",
+_RAW = frozenset({"cmeq", "fcmeq", "fcmgt", "fcmge", "mvn", "and", "orr", "shrn", "ushr", "fmov", "rbit", "clz",
                   "uaddw", "uaddw2", "saddw", "saddw2", "cmgt", "cmhi", "cmge", "cmhs", "bit", "umov", "tbl",
                   *(f"{s_}{m}{v}" for s_ in "su" for m in ("max", "min") for v in ("", "v"))})  # fmt: skip
 _INT_LANES = ("i32", "i64")
@@ -1693,6 +1693,10 @@ class _Fn:
             assert isinstance(ops[2], s.Imm)
             wide, narrow = _NARROW[_ARRANGEMENT[t.elem or "f32"]]
             self.emit("shrn", RegOp(f"{d}.{narrow}"), RegOp(f"{a}.{wide}"), ImmOp(ops[2].value))
+        elif mnemonic == "ushr":  # each lane shifted right, zeros in (the high half of each byte)
+            (d, t), (a, _) = reg(ops[0]), reg(ops[1])
+            assert isinstance(ops[2], s.Imm)
+            self.emit("ushr", RegOp(_lanes(d, t)), RegOp(_lanes(a, t)), ImmOp(ops[2].value))
         elif mnemonic in {"uaddw", "saddw", "uaddw2", "saddw2"}:  # x's low (2: high) elements, widened
             (d, _), (a, _), (b, _) = reg(ops[0]), reg(ops[1]), reg(ops[2])
             half = "4s" if mnemonic.endswith("2") else "2s"
