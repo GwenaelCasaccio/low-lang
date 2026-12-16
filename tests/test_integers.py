@@ -199,3 +199,121 @@ fn {op}_{t}(a: {t}, b: {t}) -> ({t}, bool) {{
         for op in ("add", "sub", "mul")
     )
     _run(tmp_path, functions + "\n".join([*lines, "}\n"]), target)
+
+
+SIZES = """
+fn pick(comptime T: type, x: T) -> u64 {
+    if (size_of(T) == 8) {
+        return 64
+    }
+    if (size_of(T) == 1 || size_of(T) == 2) {
+        var small: u64 = u64(x) << (64 - 8 * size_of(T))
+        return small
+    } else {
+        for (var k: u64 = 0; k < 3; k += 1) {
+            if (!(size_of(T) < 4)) {
+                return 32
+            }
+        }
+    }
+    return 0
+}
+fn wide(x: u64) -> u64 {
+    return pick(u64, x)
+}
+fn narrow(x: u8) -> u64 {
+    return pick(u8, x)
+}
+test "une branche par type" {
+    var a: u64 = pick(u64, 1)
+    assert(a == 64)
+    var b: u64 = pick(u8, 3)
+    assert(b == 216172782113783808)
+    var c: u64 = pick(u32, 1)
+    assert(c == 32)
+}
+"""
+
+
+@both
+def test_a_size_decides_an_if_at_compile_time(tmp_path: Path, target: str) -> None:
+    program, diags = sema.analyze(parser.parse(SIZES), target=TARGETS[target])
+    assert not [d for d in diags if d.level is Level.ERROR]
+    by_name = {f.name: [i.mnemonic for i in f.code()[0]] for f in program.functions}
+    jumps = {"cmp", "jne", "je", "cbz", "cbnz", "b.ne", "b.eq"}
+    assert not jumps & set(by_name["pick__u64"]) and not jumps & set(by_name["pick__u8"])
+    _run(tmp_path, SIZES, target)
+
+
+WIDE = """
+import std.int
+fn all_{t}(a: {t}, b: {t}, op: u64, out: ptr<{t}>) -> bool {{
+    var c: Option<{t}> = Option.None
+    if (op == 0) {{
+        c = checked_add({t}, a, b)
+        out[0] = saturating_add({t}, a, b)
+        out[1] = wrapping_add({t}, a, b)
+    }}
+    if (op == 1) {{
+        c = checked_sub({t}, a, b)
+        out[0] = saturating_sub({t}, a, b)
+        out[1] = wrapping_sub({t}, a, b)
+    }}
+    if (op == 2) {{
+        c = checked_mul({t}, a, b)
+        out[0] = saturating_mul({t}, a, b)
+        out[1] = wrapping_mul({t}, a, b)
+    }}
+    var some: bool = c.tag == Option.Some
+    return some
+}}
+fn bits_{t}(a: {t}, out: ptr<{t}>) -> (u64, u64) {{
+    out[0] = bswap({t}, a)
+    out[1] = bit_reverse({t}, a)
+    out[2] = rotl({t}, a, 7)
+    out[3] = rotr({t}, a, 7)
+    return (clz({t}, a), ctz({t}, a))
+}}
+"""
+
+
+@both
+@pytest.mark.parametrize("t", ["u32", "i32", "u64", "i64"])
+def test_std_int_on_wide_integers(tmp_path: Path, t: str, target: str) -> None:
+    """Extremes, against Python: the module itself goes through every 8 and 16-bit value."""
+    bits, signed = int(t[1:]), t[0] == "i"
+    low, high = (-(1 << (bits - 1)), (1 << (bits - 1)) - 1) if signed else (0, (1 << bits) - 1)
+
+    def wrapped(v: int) -> int:
+        return (v - low) % (1 << bits) + low
+
+    values = sorted({low, 0, 1, wrapped(-1), high, 0x1234567 << (bits - 32) | 8})
+    lines = [f'test "{t}" {{', f"    var p: [{t}; 4]", "    var ok: bool", "    var n: u64", "    var m: u64"]
+    for a in values:
+        raw = a % (1 << bits)
+        text = f"{raw:0{bits}b}"
+        zeros = (raw & -raw).bit_length() - 1 if raw else bits
+        out = [
+            int.from_bytes(raw.to_bytes(bits // 8, "big"), "little"),
+            int(text[::-1], 2),
+            raw << 7 | raw >> (bits - 7),
+            raw >> 7 | raw << (bits - 7),
+        ]
+        lines += [f"    n, m = bits_{t}({a}, &p[0])", f"    assert(n == {bits - raw.bit_length()})"]
+        lines += [f"    assert(m == {zeros})", *(f"    assert(p[{k}] == {wrapped(v)})" for k, v in enumerate(out))]
+        for b in values:
+            for op, exact in enumerate((a + b, a - b, a * b)):
+                lines += [
+                    f"    ok = all_{t}({a}, {b}, {op}, &p[0])",
+                    f"    assert(ok == {int(low <= exact <= high)})",
+                    f"    assert(p[0] == {min(max(exact, low), high)})",
+                    f"    assert(p[1] == {wrapped(exact)})",
+                ]
+    _run(tmp_path, WIDE.format(t=t) + "\n".join([*lines, "}\n"]), target)
+
+
+@both
+def test_the_tests_of_std_int(target: str) -> None:
+    outcomes, *_ = testing.run(Path(testing.__file__).parent / "lib" / "std" / "int.cl", target=target)
+    assert len(outcomes) == 6
+    assert [(o.name, o.detail) for o in outcomes if not o.ok] == []

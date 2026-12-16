@@ -121,6 +121,7 @@ NEOVERSE_N2 = Uarch(
                 "sxtw",
                 "adrp",
                 "rbit",
+                "rev",
                 "clz",
             )
         },

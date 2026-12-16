@@ -100,7 +100,7 @@ _NARROW = {"16b": ("8h", "8b"), "4s": ("4s", "4h"), "2d": ("2d", "2s")}
 
 _PREFETCH = frozenset({"pldl1keep", "pldl2keep", "pldl1strm"})  # prfm: load, into L1 or L2, kept or passing
 _RAW = frozenset({"cmeq", "fcmeq", "fcmgt", "fcmge", "mvn", "and", "orr", "shrn", "ushr", "fmov", "rbit", "clz",
-                  "cnt", "udot", "uaddw", "uaddw2", "saddw", "saddw2", "cmgt", "cmhi", "cmge", "cmhs", "bit", "umov",
+                  "rev", "cnt", "udot", "uaddw", "uaddw2", "saddw", "saddw2", "cmgt", "cmhi", "cmge", "cmhs", "bit", "umov",
                   "tbl", *(f"{s_}{m}{v}" for s_ in "su" for m in ("max", "min") for v in ("", "v"))})  # fmt: skip
 _INT_LANES = ("i32", "i64")
 _VEC_INT = {"+": "add", "-": "sub", "*": "mul", "&": "and", "|": "orr", "^": "eor"}  # lane by lane
@@ -1740,7 +1740,7 @@ class _Fn:
                 raise _not_yet(self.line, f"{mnemonic} : '{op}' hors d'un registre")
             return home, self.types[op.ident]
 
-        if mnemonic in {"rbit", "clz"}:
+        if mnemonic in {"rbit", "clz", "rev"}:
             (d, _), (a, _) = reg(ops[0]), reg(ops[1])
             self.emit(mnemonic, RegOp(d), RegOp(a))
         elif mnemonic == "fmov":  # the low 64 bits of a vector into a general register, or back
