@@ -20,7 +20,7 @@ import re
 from collections.abc import Callable, Iterator
 from typing import Any, get_args
 
-from cpu_lang import evaluate
+from cpu_lang import evaluate, reals
 from cpu_lang import syntax as s
 
 MAX_COPIES = 256
@@ -86,6 +86,8 @@ def constant(e: s.Expr, env: Env, line: int) -> int:
                 return run(fn, args, line)
             case s.FnCall(fn) if fn in evaluate.OTHERS:
                 raise ComptimeError(f"'{e}' : {fn} n'est pas marquée @comptime", line)
+            case s.BinOp(op, lhs, rhs) if op in s.COMPARISONS:
+                return int(_TESTS[op](value(lhs), value(rhs)))
             case s.BinOp(op, lhs, rhs) if op in _FOLD:
                 a, b = value(lhs), value(rhs)
                 if op in "/%" and b == 0:
@@ -367,9 +369,11 @@ def settle(module: s.Module) -> s.Module:
     exprs.register_structs(module.structs)  # size_of(P); their errors are given by the analysis
 
     def let(st: s.ComptimeLet) -> s.ComptimeLet:
-        if isinstance(st.value, int) or (isinstance(st.value, str) and st.value not in consts):
+        unknown = isinstance(st.value, str) and st.value not in consts
+        if st.kind in reals.KINDS or isinstance(st.value, int) or unknown:
             return st
         e = s.Name(st.value) if isinstance(st.value, str) else st.value
+        assert not isinstance(e, int)
         try:
             return dataclasses.replace(st, value=constant(e, consts, st.line))
         except ComptimeError:
@@ -488,17 +492,26 @@ def expand(module: s.Module) -> s.Module:
         if sc.name in by_name or any(g.name == sc.name for g in functions):
             raise ComptimeError(f"schedule {sc.name}: ce nom est déjà pris", sc.line)
         params = parameters(f)
+        floats = {st.name for st in f.body if isinstance(st, s.ComptimeLet) and st.kind in reals.KINDS}
         chosen = planning.choices(originals[f.name])
-        unknown = [k for k, _ in sc.args if k not in params and k not in chosen]
+        unknown = [k for k, _ in sc.args if k not in params and k not in chosen and k not in floats]
         if unknown:
-            known = ", ".join([*params, *chosen]) or "aucun"
+            known = ", ".join([*params, *sorted(floats), *chosen]) or "aucun"
             raise ComptimeError(
                 f"schedule {sc.name}: '{unknown[0]}' n'est pas une constante comptime en tête de {f.name} "
                 f"(paramètres: {known})",
                 sc.line,
             )
-        f = planned(originals[f.name], dict(sc.args))
-        numbers = {k: v for k, v in sc.args if isinstance(v, int)}
+        given = {k: v for k, v in sc.args if k in floats}
+        if bad := next((k for k, v in given.items() if isinstance(v, str)), None):
+            raise ComptimeError(f"schedule {sc.name}: '{bad}' est une constante flottante de {f.name}", sc.line)
+        if bad := next((k for k, v in sc.args if isinstance(v, float) and k not in floats), None):
+            raise ComptimeError(f"schedule {sc.name}: '{bad}' n'est pas un flottant dans {f.name}", sc.line)
+        f = planned(originals[f.name], {k: v for k, v in sc.args if not isinstance(v, float) and k not in floats})
+        f = dataclasses.replace(f, body=tuple(
+            dataclasses.replace(st, value=s.FloatLit(float(given[st.name])))
+            if isinstance(st, s.ComptimeLet) and st.name in given else st for st in f.body))  # fmt: skip
+        numbers = {k: v for k, v in sc.args if isinstance(v, int) and k not in floats}
         if any(k in params for k, v in sc.args if isinstance(v, str)):
             bad = next(k for k, v in sc.args if isinstance(v, str) and k in params)
             raise ComptimeError(f"schedule {sc.name}: '{bad}' est une constante entière de {f.name}", sc.line)
@@ -713,6 +726,11 @@ def _expr(e: s.Expr, env: Env, line: int) -> s.Expr:
     if isinstance(e, s.Call):
         return s.Call(e.fn, _expr(e.arg, env, line))
     if isinstance(e, s.Convert):
+        if isinstance(e.arg, s.FloatLit) and e.arg.kind is not None and e.kind in reals.KINDS:  # f64(K), K an f32
+            try:
+                return s.FloatLit(reals.rounded(e.arg.value, e.kind), e.kind)
+            except reals.RealError as why:
+                raise ComptimeError(str(why), line) from None
         return s.Convert(e.kind, _expr(e.arg, env, line))
     if isinstance(e, s.FnCall):
         return dataclasses.replace(e, args=tuple(_expr(a, env, line) for a in e.args))
@@ -791,11 +809,20 @@ def _block(
                     out.extend(_generated(block(wide, env), st.line))
                 else:
                     out.extend(_generated((s.Vectorized(block(wide, env), block(narrow, env), st.line),), st.line))
-            case s.ComptimeLet(name, value, line) if not isinstance(value, str):
+            case s.ComptimeLet(name, value, line, kind) if kind in reals.KINDS:
+                assert kind is not None
+                rest = _real_constant(st, kind, env, stmts[at + 1 :])
+                out.extend(_block(rest, env, overrides, decls, modes))
+                break
+            case s.ComptimeLet(name, value, line, kind) if not isinstance(value, str):
                 if name in env:
                     raise ComptimeError(f"constante comptime '{name}' déjà définie", line)
+                if isinstance(value, s.FloatLit):
+                    why = "écris le type d'un flottant (f32, f64)" if kind is None else "un flottant"
+                    raise ComptimeError(f"comptime {name}{f': {kind}' if kind else ''} = {value} : {why}", line)
                 known = value if isinstance(value, int) else constant(value, env, line)
                 env[name] = overrides.get(name, known) if overrides else known
+                fits(name, kind, env[name], line)
             case s.ComptimeFor(var, lo, hi, body, line):
                 names = (var, *st.others)
                 if hidden := next((n for n in names if n in env), None):
@@ -823,7 +850,7 @@ def _block(
                 out.append(dataclasses.replace(st, operands=tuple(_operand(o, env, line) for o in ops)))
             case s.Assign(target, op, value, line):
                 new_target = _expr(target, env, line)
-                if isinstance(new_target, s.Imm):
+                if isinstance(new_target, (s.Imm, s.FloatLit)):
                     raise ComptimeError(f"on ne peut pas affecter la constante comptime '{target}'", line)
                 assert isinstance(new_target, (s.Name, s.Mem, s.Index, s.Masked, s.Values, s.Chained))
                 out.append(s.Assign(new_target, op, _expr(value, env, line), line))
@@ -883,6 +910,48 @@ def _block(
                 )
                 out.append(dataclasses.replace(st, value=_expr(value, env, line), arms=folded))
     return tuple(out)
+
+
+def limits_of(kind: str) -> tuple[int, int] | None:
+    """The values a `comptime k: u64` (an integer, a bool) may have; None: not a value's type."""
+    if kind == "bool":
+        return 0, 1
+    m = re.fullmatch(r"([ui])(8|16|32|64)", kind)
+    if m is None:
+        return None
+    bits = int(m[2])
+    return (0, (1 << bits) - 1) if m[1] == "u" else (-(1 << (bits - 1)), (1 << (bits - 1)) - 1)
+
+
+def _real_constant(st: s.ComptimeLet, kind: str, env: Env, rest: tuple[s.Stmt, ...]) -> tuple[s.Stmt, ...]:
+    """`comptime K: f32 = 2.5`: what follows, K replaced by the literal, which keeps its type."""
+    again: list[int] = []
+
+    def note(other: s.ComptimeLet) -> s.ComptimeLet:
+        if other.name == st.name:
+            again.append(other.line)
+        return other
+
+    map_nodes(rest, s.ComptimeLet, note)
+    if st.name in env or again:
+        raise ComptimeError(f"constante comptime '{st.name}' déjà définie", again[0] if again else st.line)
+    e = s.Imm(st.value) if isinstance(st.value, int) else s.Name(st.value) if isinstance(st.value, str) else st.value
+    try:
+        literal = s.FloatLit(reals.value(e, kind, env, st.line), kind)
+    except reals.RealError as why:
+        raise ComptimeError(f"comptime {st.name}: {kind} : {why}", st.line) from None
+    return map_nodes(rest, s.Name, lambda n: literal if n.ident == st.name else n)
+
+
+def fits(name: str, kind: str | None, v: int, line: int) -> None:
+    """`comptime K: u8 = 300`, `comptime B: bool = 2`."""
+    if kind is None:
+        return
+    if (limits := limits_of(kind)) is None:
+        raise ComptimeError(f"comptime {name}: {kind} : un entier, un bool, f32 ou f64", line)
+    lo, hi = limits
+    if not lo <= v <= hi:
+        raise ComptimeError(f"comptime {name}: {kind} = {v} : hors de {lo}..{hi}", line)
 
 
 def _params(f: s.Function) -> dict[str, str]:

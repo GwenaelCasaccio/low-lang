@@ -16,7 +16,7 @@ from __future__ import annotations
 from dataclasses import fields, is_dataclass
 from typing import Any
 
-from cpu_lang import comptime
+from cpu_lang import comptime, reals
 from cpu_lang import syntax as s
 
 MAX_STEPS = 2_000_000  # statements and operations: a few seconds
@@ -29,6 +29,9 @@ type Value = int | list[int | None]
 FUNCTIONS: dict[str, s.Function] = {}  # the @comptime functions of the program being compiled
 OTHERS: set[str] = set()  # the functions without the mark
 CONSTANTS: dict[str, int] = {}  # the integer consts known so far (Op.Push too)
+
+
+REALS: dict[str, tuple[str, float]] = {}  # the f32 and f64 consts: (type, value)
 
 
 class _Const(list[int | None]):
@@ -73,11 +76,14 @@ def register(module: s.Module) -> None:
     OTHERS.clear()
     OTHERS.update(f.name for f in module.functions if not f.comptime)
     CONSTANTS.clear()
+    REALS.clear()
     TABLES.clear()
     for g in module.globals:
         register_table(g)
         if g.const and g.count is None and g.size is None and g.values and isinstance(g.values[0], int):
             CONSTANTS[g.name] = g.values[0]
+        if g.const and g.count is None and g.size is None and g.kind in ("f32", "f64") and g.values:
+            REALS[g.name] = g.kind, reals.rounded(g.values[0], g.kind)
 
 
 def register_table(g: s.Global) -> None:
@@ -175,7 +181,12 @@ def _check(f: s.Function, marked: set[str], shown_as: str = "") -> None:
             return
         line = getattr(node, "line", 0) or line
         match node:
-            case s.FloatLit() | s.VarDecl(kind="f32" | "f64") | s.Convert(kind="f32" | "f64"):
+            case (
+                s.FloatLit()
+                | s.VarDecl(kind="f32" | "f64")
+                | s.ComptimeLet(kind="f32" | "f64")
+                | s.Convert(kind="f32" | "f64")
+            ):
                 raise refuse("pas de flottants : le code compilé peut fusionner a * b + c, et arrondir autrement", line)
             case s.Convert(kind=kind) if not _scalar(kind):
                 raise refuse(f"{kind}(...) ; une conversion vers un entier ou un bool", line)
@@ -435,7 +446,12 @@ class Evaluator:
             case s.ComptimeLet(name=name, value=value):
                 if isinstance(value, str):
                     value = s.Name(value)
-                frame.values[name] = value if isinstance(value, int) else self.expr(value, "i64", frame)
+                known = value if isinstance(value, int) else self.expr(value, "i64", frame)
+                try:
+                    comptime.fits(name, st.kind, known, frame.line)
+                except comptime.ComptimeError as why:
+                    raise self.stop(frame, str(why)) from None
+                frame.values[name] = known
             case s.Assign(target=s.Name(n), op=op, value=value):
                 if n not in frame.kinds or isinstance(frame.values.get(n), list):
                     raise self.stop(frame, f"{n} n'est pas une variable de la fonction")

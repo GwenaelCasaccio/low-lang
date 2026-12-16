@@ -788,6 +788,20 @@ Le calcul est exact : une division par zéro, un décalage de 64 ou un résultat
 dans 64 bits est une erreur, à sa ligne. `comptime U = N * 2` en tête de fonction, avec
 `const N`, reste un paramètre de planification qui vaut 8 ; `comptime V = U + 1` suit `U`.
 
+**Flottants et booléens.** Le type d'une constante flottante est toujours écrit ; il est permis
+aussi pour un entier (`comptime K: u8 = 3`, vérifié) et un booléen :
+
+```
+comptime K: f32 = 2.5
+comptime J: f32 = K * 0.1 + f32(PI) / f32(N)
+comptime B: bool = U > 2
+schedule g = f(K = -0.1)
+```
+
+Chaque opération est arrondie dans ce type, comme la machine, et `x * K` donne l'assembleur de
+`x * 2.5`. Une constante `f32` dans un calcul `f64` est une erreur : écris `f64(K)`. Les
+opérations sont `+ - * /` et les conversions ; un `comptime if` ne compare que des entiers.
+
 **Un pas, une liste.** `comptime for` avance aussi d'un pas constant, ou parcourt une liste de
 constantes ou de couples. Un réseau de tri s'écrit par ses comparateurs, pour le même assembleur
 que la version dépliée à la main :
@@ -5511,6 +5525,7 @@ src/cpu_lang/
   calibrate.py                             # sondes : paramètres du modèle déduits des mesures
   exprs.py                                 # types, allocation, traduction des expressions
   calls.py                                 # registres écrits par un appel, valeurs écrasées
+  reals.py                                 # les constantes comptime f32 et f64, arrondies comme la machine
   evaluate.py                              # les fonctions @comptime, exécutées à la compilation
   comptime.py                              # constantes, répétitions, planifications (schedule), réductions sum
   explore.py                               # comparaison de planifications

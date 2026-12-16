@@ -101,8 +101,8 @@ def render(st: s.Stmt, ind: str = "") -> list[str]:
                 names = f"({', '.join((var, *st.others))})" if st.others else var
                 over = f"{names} in [{', '.join(rows)}]"
             return [f"{ind}comptime for {over} {{", *block(body, ind + STEP), f"{ind}}}"]
-        case s.ComptimeLet(name=name, value=value):
-            return [f"{ind}comptime {name} = {value}"]
+        case s.ComptimeLet(name=name, value=value, kind=kind):
+            return [f"{ind}comptime {name}{f': {kind}' if kind else ''} = {value}"]
         case s.Reduction(expects=expects):
             return [*_expects(expects, ind), f"{ind}{st}"]
         case s.Match(value=value, arms=arms, enum=enum):

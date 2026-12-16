@@ -224,6 +224,7 @@ class FloatLit:
     or a whole vector: vmulps ymm, ymm, [rip + .LC0])."""
 
     value: float
+    kind: str | None = field(default=None, compare=False)  # a `comptime K: f32`: no other type takes it
 
     def __str__(self) -> str:
         return repr(self.value)
@@ -711,6 +712,7 @@ class ComptimeLet:
     # expression (`8 * size_of(T)`): its value, as soon as it is known (comptime.settle)
     value: int | str | Expr
     line: int
+    kind: str | None = None  # `comptime K: f32 = 2.5`, `comptime B: bool = U > 2`
 
 
 @dataclass(frozen=True)
@@ -899,7 +901,7 @@ class Schedule:
 
     name: str
     function: str
-    args: tuple[tuple[str, int | str], ...]  # a str: a planning choice (`D = tree`)
+    args: tuple[tuple[str, int | str | float], ...]  # a str: a planning choice (`D = tree`)
     expects: tuple[Expect, ...]
     line: int
     only: tuple[str, ...] = ()  # `schedule ... for golden_cove`: a variant (variants.py)

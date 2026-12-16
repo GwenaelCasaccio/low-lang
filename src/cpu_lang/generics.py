@@ -49,6 +49,7 @@ from cpu_lang.comptime import (
     constant,
     constants,
     decided,
+    limits_of,
     map_nodes,
     type_names,
     unsized,
@@ -96,17 +97,6 @@ def _fn_kind(kind: str) -> tuple[list[str], str | None] | None:
     if m is None:
         return None
     return ([k for k in m.group(1).split(",") if k], m.group(2))
-
-
-def _limits(kind: str) -> tuple[int, int] | None:
-    """The values a `comptime k: u64` (an integer, a bool) may have; None: not a value's type."""
-    if kind == "bool":
-        return 0, 1
-    m = re.fullmatch(r"([ui])(8|16|32|64)", kind)
-    if m is None:
-        return None
-    bits = int(m[2])
-    return (0, (1 << bits) - 1) if m[1] == "u" else (-(1 << (bits - 1)), (1 << (bits - 1)) - 1)
 
 
 def _names(node: object) -> set[str]:
@@ -167,7 +157,7 @@ def instantiate(module: s.Module, builtin: frozenset[str]) -> s.Module:
     plain |= {f.name: f for impl in module.impls for f in impl.functions}
     for gf in generic.values():
         for p in gf.params:
-            known = p.kind == "type" or p.kind in interfaces or _limits(p.kind) or _fn_kind(p.kind) is not None
+            known = p.kind == "type" or p.kind in interfaces or limits_of(p.kind) or _fn_kind(p.kind) is not None
             if p.generic and not known:
                 raise GenericError(
                     f"{gf.name} : comptime {p.name}: {p.kind} : ni `type`, ni un entier, ni une interface, ni `fn(...)`"
@@ -186,7 +176,7 @@ def instantiate(module: s.Module, builtin: frozenset[str]) -> s.Module:
         g = generic[name]
         params = [p.name for p in g.params if p.generic and _fn_kind(p.kind) is None]
         asked_for = [p.kind for p in g.params if p.generic and _fn_kind(p.kind) is None]
-        values = {n: int(a) for n, a, k in zip(params, args, asked_for, strict=True) if _limits(k) is not None}
+        values = {n: int(a) for n, a, k in zip(params, args, asked_for, strict=True) if limits_of(k) is not None}
         for n, t in zip(params, args, strict=True):
             if n not in values and t not in types:
                 raise GenericError(f"{name}({', '.join(args)}, ...) : '{t}' n'est pas un type", line)
@@ -229,7 +219,7 @@ def instantiate(module: s.Module, builtin: frozenset[str]) -> s.Module:
     def number(call: s.FnCall, a: s.Expr | None, p: s.Param, line: int) -> str:
         """The argument of `comptime k: u64`: a constant expression."""
         assert a is not None
-        limits = _limits(p.kind)
+        limits = limits_of(p.kind)
         assert limits is not None
         if (kind := unsized(a, builtin)) is not None:
             raise GenericError(f"{call}: {p.name} : la taille de {kind} n'est pas encore connue ici", line)
@@ -354,7 +344,7 @@ def instantiate(module: s.Module, builtin: frozenset[str]) -> s.Module:
                 a, p = given[k], g.params[k]
                 if (sig := _fn_kind(p.kind)) is not None:
                     continue
-                if _limits(p.kind) is not None:
+                if limits_of(p.kind) is not None:
                     args.append(number(node, a, p, line))
                     continue
                 if not isinstance(a, s.Name):
@@ -416,7 +406,7 @@ def instantiate(module: s.Module, builtin: frozenset[str]) -> s.Module:
             continue
         params = [p.name for p in g.params if p.generic and _fn_kind(p.kind) is None]
         given = dict(sc.args)
-        numbers = {p.name for p in g.params if p.generic and _limits(p.kind) is not None}
+        numbers = {p.name for p in g.params if p.generic and limits_of(p.kind) is not None}
         missing = [p for p in params if p not in given]
         if missing:
             what = "un nombre" if missing[0] in numbers else "un type"
@@ -425,7 +415,7 @@ def instantiate(module: s.Module, builtin: frozenset[str]) -> s.Module:
         for p in g.params:
             if p.name not in params:
                 continue
-            a, limits = given[p.name], _limits(p.kind)
+            a, limits = given[p.name], limits_of(p.kind)
             if limits is None and not isinstance(a, str):
                 raise GenericError(f"schedule {sc.name}: {p.name} : un type, pas un nombre ({a})", sc.line)
             if limits is not None and not (isinstance(a, int) and limits[0] <= a <= limits[1]):
@@ -847,9 +837,9 @@ def _substituted(
             if len(node.args) != 1:
                 raise GenericError(f"{node}: {node.fn} est un type, une conversion prend un argument", g.line)
             return s.Convert(mapping[node.fn], sub(node.args[0]))  # type: ignore[arg-type]
-        if isinstance(node, (s.VarDecl, s.Convert)):
+        if isinstance(node, (s.VarDecl, s.Convert)) or (isinstance(node, s.ComptimeLet) and node.kind is not None):
             changes = {fl.name: sub(getattr(node, fl.name)) for fl in dataclasses.fields(node) if fl.name != "kind"}
-            return dataclasses.replace(node, kind=kind(node.kind), **changes)  # type: ignore[arg-type]
+            return dataclasses.replace(node, kind=kind(node.kind or ""), **changes)  # type: ignore[arg-type]
         if isinstance(node, tuple):
             return tuple(sub(x) for x in node)
         if dataclasses.is_dataclass(node) and not isinstance(node, type):
