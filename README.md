@@ -4511,7 +4511,8 @@ coût par élément, pour le P-core et pour l'E-core**, vérifiés par
   `float_write_f32` (#420) : 0.1 en `f32` s'écrit `0.1`, pas `0.10000000149011612`. 64 bits de la
   puissance de 10 suffisent, sans chemin de repli. Les 2^32 valeurs ont été comparées à
   `std::to_chars` : aucune différence. De 0,48 à 0,57 fois son temps sur Golden Cove, de 0,64 à 0,73
-  sur Gracemont.
+  sur Gracemont ; de 1,09 à 1,22 sur Neoverse N2, plus lent : près de la moitié des instructions y vont à
+  la pile, faute de partager les registres (#399).
 - **Chaînes qui grandissent** (`std.string`, #291) : deux types plutôt qu'une optimisation cachée,
   le coût se lit dans le nom. `String` est un `Vec<u8>` : une allocation dès le premier octet, puis
   un accès direct. `SmallString` garde jusqu'à 23 octets dans la struct (`std::string` : 15 en 32

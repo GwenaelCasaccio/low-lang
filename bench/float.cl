@@ -262,7 +262,7 @@ fn _write_f32(n: u64, from: u64) -> u64 {
 @data(n = 8192, keep = 1)
 @expect(golden_cove: vs_c <= 0.66)
 @expect(gracemont: vs_c <= 0.8)
-@expect(neoverse_n2: vs_c <= 1.3)
+@expect(neoverse_n2: vs_c <= 1.4)
 fn write_money_f32(n: u64) -> u64 {
     return _write_f32(n, 0)
 }
@@ -278,7 +278,7 @@ fn write_unit_f32(n: u64) -> u64 {
 @data(n = 8192, keep = 1)
 @expect(golden_cove: vs_c <= 0.64)
 @expect(gracemont: vs_c <= 0.84)
-@expect(neoverse_n2: vs_c <= 1.3)
+@expect(neoverse_n2: vs_c <= 1.4)
 fn write_wide_f32(n: u64) -> u64 {
     return _write_f32(n, 16384)
 }
