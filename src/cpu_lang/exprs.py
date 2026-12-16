@@ -1959,6 +1959,9 @@ class Lowerer:
                 self.check_call(name, arg)
             case s.FnCall():
                 raise self.fail(f"'{e}': un appel doit être seul à droite de '=' ou après return")
+            case s.FloatLit(v) if e.kind is not None and t.elem in ("f32", "f64") and t.elem != e.kind:
+                raise self.fail(f"{v!r} est une constante comptime {e.kind}, l'expression est en {t.elem} : "
+                                f"écris {t.elem}(...)")  # fmt: skip
             case s.FloatLit(v) if t.cls is RegClass.GPR:
                 raise self.fail(f"{v!r} : littéral flottant dans une expression {t.name} (entière)")
             case s.FloatLit(v) if t.elem == "f32" and (why := s.too_big_for_f32(v)):

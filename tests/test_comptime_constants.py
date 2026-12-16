@@ -134,7 +134,7 @@ def test_nothing_is_left_at_run_time(target: str) -> None:
         ("comptime W = 18446744073709551615 + 1", "ne tient pas dans 64 bits"),
         ("comptime W = x * 2", "'x' n'est pas une constante comptime"),
         ("comptime W = size_of(Nope)", "size_of(Nope) : un type"),
-        ("comptime W = 2.5", "n'est pas calculable"),
+        ("comptime W = 2.5", "écris le type d'un flottant"),
         ("comptime for k in 0..x { }", "'x' n'est pas une constante comptime"),
         ("var a: [u8; x * 2]", "'x' n'est pas une constante comptime"),
         ("var a: [u8; 4 - 4]", "taille 4 - 4 = 0"),

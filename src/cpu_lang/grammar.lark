@@ -71,7 +71,8 @@ gval: gbor
 // A variant of a function with other values for its leading `comptime` constants.
 // A planning choice is a named value: `schedule f_tree = f(D = tree)` (planning.py)
 schedule: expect* "schedule" NAME "=" NAME "(" [sched_arg ("," sched_arg)*] ")" variant_for? _NL
-sched_arg: NAME "=" (INT | NAME)
+sched_arg: NAME "=" (INT | NAME | FLOAT)
+         | NAME "=" "-" FLOAT -> sched_neg
 
 target_decl: "target" NAME ("uarch" NAME)? _NL
          | "uarch" NAME _NL -> uarch_decl   // the core simulated, the instruction set left open
@@ -265,7 +266,8 @@ comptime_if: "comptime" "if" "(" bcond ")" block comptime_else? _NL
 ?comptime_else: "else" block -> else_part
               | "else" "if" "(" bcond ")" block [comptime_else] -> comptime_else_if
 // comptime W = 8 * size_of(T): a constant expression (comptime.constant)
-comptime_let: "comptime" NAME "=" expr _NL
+// comptime K: f32 = 2.5, comptime B: bool = U > 2: a float's type is always written (reals.py)
+comptime_let: "comptime" NAME [":" kind] "=" value _NL
 // target of a free jump: jne done / jmp again
 instr: NAME [operand ("," operand)*] _NL
      | CALL_MODE NAME [operand ("," operand)*] _NL -> mode_instr  // inline call f / noinline call f

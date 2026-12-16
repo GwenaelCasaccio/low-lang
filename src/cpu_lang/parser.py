@@ -344,6 +344,10 @@ def _fail_tables(f: s.Function) -> s.Function:
     raise ParseError(f"goto ({g.value}) {g.table} : pas de `labels {g.table} = [...]` dans {f.name}", g.line, 1)
 
 
+def _real(e: s.Expr) -> bool:
+    return isinstance(e, s.FloatLit) or (isinstance(e, s.BinOp) and (_real(e.lhs) or _real(e.rhs)))
+
+
 def _calls(e: s.Expr) -> bool:
     return isinstance(e, s.FnCall) or (isinstance(e, s.BinOp) and (_calls(e.lhs) or _calls(e.rhs)))
 
@@ -1284,8 +1288,13 @@ class _ToSyntax(Transformer[Token, s.Module]):
         only = args.pop().names if args and isinstance(args[-1], _VariantFor) else ()
         return s.Schedule(str(name), str(function), tuple(a for a in args if a is not None), expects, meta.line, only)
 
-    def sched_arg(self, meta: Meta, ch: list[Token]) -> tuple[str, int | str]:
+    def sched_arg(self, meta: Meta, ch: list[Token]) -> tuple[str, int | str | float]:
+        if ch[1].type == "FLOAT":
+            return str(ch[0]), self._finite(meta, ch[1])
         return str(ch[0]), _int(ch[1]) if ch[1].type == "INT" else str(ch[1])
+
+    def sched_neg(self, meta: Meta, ch: list[Token]) -> tuple[str, float]:
+        return str(ch[0]), -self._finite(meta, ch[1])
 
     def src_range(self, meta: Meta, ch: list[Any]) -> tuple[Any, Any]:
         return ch[0], ch[1]
@@ -1426,7 +1435,13 @@ class _ToSyntax(Transformer[Token, s.Module]):
         return tuple(ch)
 
     def comptime_let(self, meta: Meta, ch: list[Token]) -> s.ComptimeLet:
-        name, e = ch
+        name, kind, e = ch
+        if kind is None and _real(e):
+            raise ParseError(
+                f"comptime {name} = {e} : écris le type d'un flottant, comptime {name}: f32 ou f64 = {e}",
+                meta.line, meta.column)  # fmt: skip
+        if kind is not None:
+            return s.ComptimeLet(str(name), e.value if isinstance(e, s.Imm) else e, meta.line, str(kind))
         value = e.value if isinstance(e, s.Imm) else e.ident if isinstance(e, s.Name) else e
         return s.ComptimeLet(str(name), value, meta.line)
 
