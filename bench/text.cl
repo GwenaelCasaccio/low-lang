@@ -27,7 +27,7 @@ fn split_short(s: slice<u8>, c: u8) -> u64 {
 }
 
 @data(s.len = 65536, s = uniform(0, 255), c = 3)
-@expect(golden_cove: vs_c <= 2.0)   // memchr avance de 128 octets par tour
+@expect(golden_cove: vs_c <= 1.3)
 @expect(gracemont: vs_c <= 1.4)
 @expect(neoverse_n2: vs_c <= 2.0)
 fn split_long(s: slice<u8>, c: u8) -> u64 {
