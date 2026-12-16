@@ -4150,7 +4150,7 @@ Défauts trouvés et corrigés par les premiers programmes :
   8 bits, comme l'opérande d'une division dans une expression (`1 + (a * 8) / b`) ;
 - x86-64 : `return u64(p[k] >> 2)` avec `p: ptr<i8>` décalait en non signé ;
 - x86-64 : `v = f(t[3], u[6], …)` pouvait écraser l'adresse de `t` pendant le chargement des
-  arguments, quand elle partageait son registre avec `v` ;
+  arguments, quand elle partageait son registre avec `v`, ou était rechargée dans celui d'un autre argument ;
 - x86-64 : `b = x < 9223372036854775806` ne s'assemblait pas (`cmp` prend 32 bits), et une
   expression qui demande plus de 4 registres intermédiaires était refusée (jusqu'à 9 maintenant).
 

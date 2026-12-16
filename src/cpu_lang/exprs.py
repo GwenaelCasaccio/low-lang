@@ -2234,6 +2234,14 @@ class Lowerer:
         self.index_temps.append(reg)
         return reg
 
+    def overwritten(self, canonical: str) -> None:
+        """An argument goes into this register: a base or an index held there is loaded again if
+        another argument reads it."""
+        for reg in [r for r in self.index_temps if reg_info(r).canonical == canonical]:  # type: ignore[union-attr]
+            self.index_temps.remove(reg)
+            self.fn.release(reg)
+            self.scaled = {k: term for k, term in self.scaled.items() if term.name != reg}
+
     def release_index_temps(self) -> None:
         for reg in self.index_temps:
             self.fn.release(reg)
@@ -3963,6 +3971,7 @@ def _load_register_args(low: Lowerer, args: list[tuple[s.Expr, Type, str]], load
             tmp, d, t = item
             if not any(d.info.canonical in r for *_, r in pending):
                 low.type = t
+                low.overwritten(d.info.canonical)
                 low.emit("mov" if t.cls is RegClass.GPR else low.mov_reg, d, tmp)
                 low.release(tmp)
                 done(d)
@@ -3981,6 +3990,8 @@ def _load_register_args(low: Lowerer, args: list[tuple[s.Expr, Type, str]], load
         if k is not None:
             a, t, d, _ = pending.pop(k)
             low.type = t
+            if not isinstance(a, s.Index):  # a load alone reads its address, then writes d: mov rdx, [rdx + 8]
+                low.overwritten(d.info.canonical)
             mine = d.info.canonical not in fn.live_temps
             fn.live_temps.add(d.info.canonical)  # its destination: no temporary of its computation may take it
             try:
@@ -3988,6 +3999,7 @@ def _load_register_args(low: Lowerer, args: list[tuple[s.Expr, Type, str]], load
             finally:
                 if mine:
                     fn.live_temps.discard(d.info.canonical)
+            low.overwritten(d.info.canonical)
             done(d)
             continue
         a, t, d, _ = pending.pop(0)  # a cycle: this one through a temporary

@@ -53,10 +53,11 @@ def test_programs_are_reproducible_and_varied() -> None:
 
 
 @both
-@pytest.mark.parametrize("seed", [1, 2, 10, 36, 76, 154, 289, 370, 5120])
+@pytest.mark.parametrize("seed", [1, 2, 10, 36, 76, 154, 289, 370, 5120, 22591])
 def test_the_machine_agrees_on_every_type(seed: int, target: str) -> None:
     """Both kinds of functions; 76: an operand of select in its own type; 289: 8 temporaries; 370: a
-    converted expression checked twice; 5120: the register of the result lent while an argument read it."""
+    converted expression checked twice; 5120: the register of the result lent while an argument read it;
+    22591: the address of a table, read by two arguments, in the register of a third."""
     case = fuzz.run_case(seed, target, types=True)
     assert not case.errors, (case.errors, case.source)
     assert not case.failures, (case.failures, case.source)
