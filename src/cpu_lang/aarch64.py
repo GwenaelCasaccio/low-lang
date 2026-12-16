@@ -2533,7 +2533,11 @@ def _pairs(regs: list[str], view: str, start: int) -> list[tuple[list[str], int]
 def analyze(module: s.Module) -> tuple[Program, list[Diagnostic]]:
     from cpu_lang import sema  # noqa: PLC0415 - sema dispatches here
 
-    module, diags = sema.front(module)
+    module, diags = sema.front(module, AARCH64)
+    return lower_module(module, diags)
+
+
+def lower_module(module: s.Module, diags: list[Diagnostic]) -> tuple[Program, list[Diagnostic]]:
     globals_ = {g.name: g for g in module.globals}
     for g in module.globals:
         t = exprs.type_of(g.kind)

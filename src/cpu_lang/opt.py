@@ -14,6 +14,10 @@ their own, `v.x` of a local struct is `v[0].x`, the @inline functions copied.
 
 The catalogue:
 
+- `inline(f, depth <= 3, bytes <= 512)`: the calls to f in the scope replaced by copies of its body.
+  Without `depth`, f alone; with it, the calls the copies make too, down to the functions that
+  call none. `bytes` bounds the copied code, each function measured assembled. Refused: a
+  recursion, an extern, no such call, a budget exceeded.
 - `sroa(v)`: the local struct v becomes one variable per field (registers, as far as there are).
   Declared outside the scope, its fields are read when entering and those written stored when
   leaving. Refused when something else can reach v: its address given to a call that stays or kept,
@@ -22,16 +26,23 @@ The catalogue:
 
 from __future__ import annotations
 
+import collections
 import dataclasses
 import itertools
+import re
+import shutil
+import subprocess
+import tempfile
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
-from cpu_lang import fields
+from cpu_lang import fields, inline
 from cpu_lang import syntax as s
-from cpu_lang.exprs import ELEM_SIZE, STRUCTS, walk
+from cpu_lang.exprs import ELEM_SIZE, STRUCTS, callees, walk
 from cpu_lang.ir import Diagnostic, Level
+from cpu_lang.target import X86_64, Target
 
 type Body = tuple[s.Stmt, ...]
 type Layout = dict[str, tuple[str, int]]  # field -> (type, offset), exprs.STRUCTS
@@ -50,7 +61,7 @@ class Scope:
     rest: Body  # the body of f without the scope
     line: int
     names: set[str]  # every name of the function: a new one is none of these
-    in_loop: bool  # the scope is in a loop of the function: what follows it includes itself
+    target: Target
 
     def fresh(self, stem: str) -> str:
         new, k = stem, 1
@@ -64,32 +75,52 @@ class Scope:
 type Pass = Callable[[Scope, s.OptPass, Body], tuple[Body, str]]  # -> the scope rewritten, the effect
 
 
-def run(module: s.Module) -> tuple[s.Module, list[Diagnostic]]:
+def run(module: s.Module, target: Target = X86_64) -> tuple[s.Module, list[Diagnostic]]:
     """The scopes of every function rewritten; what each pass did in `module.applied`."""
     diags: list[Diagnostic] = []
     report: list[s.Applied] = []
     if not any(isinstance(n, s.OptMode) for f in module.functions for n in walk(f.body)):
         return module, diags
-    functions = []
-    for f in module.functions:
-        if any(isinstance(n, s.OptMode) for n in walk(f.body)):
-            functions.append(_Runner(module, f, diags, report).function())
-        else:
-            functions.append(f)
+    done = {f.name: f for f in module.functions}
+    for name in _callees_first(module):  # inline(f) copies f as its own passes leave it
+        if any(isinstance(n, s.OptMode) for n in walk(done[name].body)):
+            now = dataclasses.replace(module, functions=list(done.values()))
+            done[name] = _Runner(now, done[name], diags, report, target).function()
+    functions = [done[f.name] for f in module.functions]
     return dataclasses.replace(module, functions=functions, applied=tuple(report)), diags
 
 
+def _callees_first(module: s.Module) -> list[str]:
+    by_name = {f.name: f for f in module.functions}
+    order: dict[str, None] = {}
+    seen: set[str] = set()
+
+    def visit(name: str) -> None:
+        if name in seen or name not in by_name:
+            return
+        seen.add(name)
+        for callee in callees(by_name[name]):
+            visit(callee)
+        order[name] = None
+
+    for f in module.functions:
+        visit(f.name)
+    return list(order)
+
+
 class _Runner:
-    def __init__(self, module: s.Module, f: s.Function, diags: list[Diagnostic], report: list[s.Applied]) -> None:
-        self.module, self.diags, self.report = module, diags, report
+    def __init__(
+        self, module: s.Module, f: s.Function, diags: list[Diagnostic], report: list[s.Applied], target: Target
+    ) -> None:
+        self.module, self.diags, self.report, self.target = module, diags, report, target
         self.f = dataclasses.replace(f, body=_distinct_marks(f.body))
         self.names = _names(f)
 
     def function(self) -> s.Function:
-        while (found := _innermost(self.f.body, in_loop=False)) is not None:
-            mark, inside, in_loop = found
+        while (found := _innermost(self.f.body)) is not None:
+            mark, inside = found
             rest = _spliced(self.f.body, mark, ())
-            scope = Scope(self.module, self.f, _unmarked(rest), mark.line, self.names, in_loop)
+            scope = Scope(self.module, self.f, _unmarked(rest), mark.line, self.names, self.target)
             for p in mark.passes:
                 inside = self.one(scope, p, inside)
             self.f = dataclasses.replace(self.f, body=_spliced(self.f.body, mark, inside))
@@ -114,6 +145,7 @@ class _Runner:
                 message = f"@opt({p}) : {e}"
                 self.diags.append(Diagnostic(Level.ERROR, scope.line, message, file=self.f.source))
             return body
+        scope.names |= _names(after)
         self.report.append(s.Applied(self.f.name, scope.line, str(inner), True, effect, after))
         return after
 
@@ -121,26 +153,23 @@ class _Runner:
 # --- scopes -----------------------------------------------------------------------------------------
 
 
-def _inner(st: s.Stmt) -> Iterator[tuple[Body, bool]]:
-    """The bodies of a statement, and whether each is in a loop."""
+def _inner(st: s.Stmt) -> Iterator[Body]:
+    """The bodies of a statement."""
     match st:
         case s.Loop():
-            yield st.body, True
-            yield st.latch, True
+            yield from (st.body, st.latch)
         case s.If():
-            yield st.then, False
-            yield st.orelse, False
+            yield from (st.then, st.orelse)
         case s.Match():
-            for arm in st.arms:
-                yield arm.body, False
+            yield from (arm.body for arm in st.arms)
 
 
-def _innermost(stmts: Body, *, in_loop: bool) -> tuple[s.OptMode, Body, bool] | None:
+def _innermost(stmts: Body) -> tuple[s.OptMode, Body] | None:
     """The first scope that contains no other one: its mark, its statements."""
     opened: int | None = None
     for k, st in enumerate(stmts):
-        for body, loop in _inner(st):
-            if (found := _innermost(body, in_loop=in_loop or loop)) is not None:
+        for body in _inner(st):
+            if (found := _innermost(body)) is not None:
                 return found
         if isinstance(st, s.OptMode):
             if st.passes:
@@ -148,12 +177,12 @@ def _innermost(stmts: Body, *, in_loop: bool) -> tuple[s.OptMode, Body, bool] | 
             elif opened is not None:
                 mark = stmts[opened]
                 assert isinstance(mark, s.OptMode)
-                return mark, stmts[opened + 1 : k], in_loop
+                return mark, stmts[opened + 1 : k]
     if opened is None:
         return None
     mark = stmts[opened]
     assert isinstance(mark, s.OptMode)
-    return mark, stmts[opened + 1 :], in_loop  # @opt on a function: to its end
+    return mark, stmts[opened + 1 :]  # @opt on a function: to its end
 
 
 def _spliced(stmts: Body, mark: s.OptMode, new: Body) -> Body:
@@ -222,10 +251,120 @@ def _leaves(body: Body) -> int | None:
         if isinstance(st, (s.Break, s.Continue)):
             return st.line
         if not isinstance(st, s.Loop):
-            for inside, _ in _inner(st):
+            for inside in _inner(st):
                 if (line := _leaves(inside)) is not None:
                     return line
     return None
+
+
+# --- inline -----------------------------------------------------------------------------------------
+
+
+def _inline(scope: Scope, p: s.OptPass, body: Body) -> tuple[Body, str]:
+    wanted = [a.name for a in p.args if isinstance(a, s.OptPass) and not (a.args or a.limits)]
+    limits = {name: value for name, op, value in p.limits if op == "<="}
+    if not wanted or len(wanted) != len(p.args) or len(limits) != len(p.limits) or not {*limits} <= {"depth", "bytes"}:
+        raise OptError("inline(f, depth <= 3, bytes <= 512) : des fonctions, puis les limites, écrites avec <=")
+    by_name = {f.name: f for f in scope.module.functions}
+    chosen: set[str] = set()
+    for n in wanted:
+        found = {f.name for f in scope.module.functions if n in (f.name, (f.instance or "").split("(")[0])}
+        chosen |= found  # a generic: each of its instances
+        if not found:
+            extern = any(e.name == n for e in scope.module.externs)
+            raise OptError(
+                f"{n} : {'fonction externe, sans corps à recopier' if extern else 'pas une fonction du programme'}"
+            )
+    roots = [c.fn for c in _calls(body) if c.fn in chosen]
+    if not roots:
+        raise OptError(f"aucun appel à {', '.join(wanted)} dans la portée")
+    deep = limits.get("depth")
+    copies: collections.Counter[str] = collections.Counter()
+    longest: list[str] = []
+
+    def follow(name: str, path: list[str]) -> None:
+        nonlocal longest
+        if name in path:
+            raise OptError(f"{' → '.join([*path, name])} : récursif, son corps ne se recopie pas sans fin")
+        path = [*path, name]
+        longest = max(longest, path, key=len)
+        if deep is not None and len(path) > deep:
+            raise OptError(f"{' → '.join(path)} : profondeur {len(path)}, la limite est {deep}")
+        copies[name] += 1
+        if deep is not None:
+            for c in _calls(by_name[name].body):
+                if c.fn in by_name:
+                    follow(c.fn, path)
+
+    for name in roots:
+        follow(name, [])
+    effect = f"{', '.join(f'{n} recopiée {k} fois' for n, k in copies.items())}, profondeur {len(longest)}"
+    if "bytes" in limits:
+        sizes = _code_bytes(scope, set(copies))
+        total = sum(sizes[n] * k for n, k in copies.items())
+        effect += f", {total} octets"
+        if total > limits["bytes"]:
+            each = ", ".join(f"{n} {sizes[n]} x {k}" for n, k in copies.items())
+            raise OptError(f"{total} octets recopiés ({each}), la limite est {limits['bytes']}")
+    asked = set(by_name) if deep is not None else set()
+    targets = {n: dataclasses.replace(f, inline=False, body=_asked(f.body, asked)) for n, f in by_name.items()}
+    state = inline._State(scope.module, targets)
+    state.copies[scope.f.name] = max([0, *(int(k) for n in scope.names for k in re.findall(r"\.(\d+)(?=\.|$)", n))])
+    try:
+        return inline._inlined(state, scope.f, _asked(body, chosen)), effect
+    except inline.InlineError as e:
+        raise OptError(e.message) from None
+
+
+def _calls(body: Body) -> list[s.FnCall]:
+    """The calls `inline` may copy: not those through a pointer, nor written noinline."""
+    return [n for n in _nodes(body) if isinstance(n, s.FnCall) and n.via is None and n.mode != "noinline"]
+
+
+def _asked(body: Body, names: set[str]) -> Body:
+    """The calls to these functions written `inline f(x)`. Any other stays a call, even to an
+    @inline function: only those that inline.py has left are here."""
+    from cpu_lang.comptime import map_nodes  # noqa: PLC0415  (comptime imports the parser)
+
+    def one(c: s.FnCall) -> s.FnCall:
+        if c.fn in names and c.via is None and c.mode != "noinline":
+            return dataclasses.replace(c, mode=c.mode if c.mode == "tail" else "inline")
+        return c
+
+    return map_nodes(body, s.FnCall, one) if names else body
+
+
+def _code_bytes(scope: Scope, names: set[str]) -> dict[str, int]:
+    """The size of each function, assembled for the target, as `nm -S` gives it."""
+    from cpu_lang import aarch64, codegen, sema  # noqa: PLC0415  (they run this pass)
+
+    by_name = {f.name: f for f in scope.module.functions}
+    needed: set[str] = set()
+    todo = list(names)
+    while todo:
+        if (n := todo.pop()) in by_name and n not in needed:
+            needed.add(n)
+            todo += callees(by_name[n])
+    functions = [dataclasses.replace(f, body=_unmarked(f.body)) for f in scope.module.functions if f.name in needed]
+    module = fields.promote(dataclasses.replace(scope.module, functions=functions))
+    x86 = scope.target is X86_64
+    program, diags = sema._x86(module, [], avx512=False) if x86 else aarch64.lower_module(module, [])
+    if any(d.level is Level.ERROR for d in diags):
+        raise OptError("bytes : les fonctions à recopier ne compilent pas")
+    tool = scope.target.assemble[0]
+    if shutil.which(tool) is None:
+        raise OptError(f"bytes : {tool} est introuvable, la taille du code ne se mesure pas")
+    with tempfile.TemporaryDirectory() as folder:
+        source, made = Path(folder, "f.s"), Path(folder, "f.o")
+        source.write_text(codegen.generate(program, "f"))
+        done = subprocess.run([*scope.target.assemble, "-o", made, source], capture_output=True, text=True, check=False)
+        if done.returncode:
+            raise OptError(f"bytes : {tool} refuse les fonctions à recopier")
+        listed = subprocess.run(
+            [tool.removesuffix("as") + "nm", "-S", made], capture_output=True, text=True, check=True
+        )
+    rows = [line.split() for line in listed.stdout.splitlines()]
+    return {r[3]: int(r[1], 16) for r in rows if len(r) == 4 and r[3] in names}
 
 
 # --- sroa -------------------------------------------------------------------------------------------
@@ -368,4 +507,4 @@ def _scalar(node: Any, v: str, new: dict[str, str], layout: Layout) -> Any:
     return node
 
 
-PASSES: dict[str, Pass] = {"sroa": _sroa}
+PASSES: dict[str, Pass] = {"inline": _inline, "sroa": _sroa}

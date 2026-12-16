@@ -784,9 +784,11 @@ class _ToSyntax(Transformer[Token, s.Module]):
         return _OptAttr(tuple(ch))
 
     def opt_pass(self, meta: Meta, ch: list[Any]) -> s.OptPass:
-        name, *given = ch
+        name, *given = ch  # sroa(v): a variable, renamed with the others; inline(f), try(licm): a name
         args = tuple(
-            s.Name(a.name) if isinstance(a, s.OptPass) and not (a.args or a.limits) and name != "try" else a
+            s.Name(a.name)
+            if isinstance(a, s.OptPass) and not (a.args or a.limits) and name not in ("try", "inline")
+            else a
             for a in given
             if isinstance(a, s.OptPass)
         )

@@ -2210,9 +2210,12 @@ ce qu'elle a fait, et le code de la portée après elle. Les portées intérieur
 
 | Passe | Effet | Refusée si |
 |---|---|---|
+| `inline(f, depth <= 3, bytes <= 512)` | les appels à `f` de la portée remplacés par son corps ; avec `depth`, les appels que ce corps fait aussi | une limite est dépassée, la chaîne est récursive, `f` est externe ou n'est pas appelée dans la portée |
 | `sroa(v)` | la struct locale `v` devient une variable par champ | l'adresse de `v` est gardée ou donnée à un appel qui reste, `v` est copiée en entier, un champ tableau est lu |
 
-`sroa(v)` se combine avec `inline` : `t += inline step(&it)` ne laisse plus d'adresse. Si `v` est
+`bytes` compte la taille des fonctions recopiées, assemblées pour la cible, autant de fois qu'elles
+le sont. `sroa(v)` se combine avec `inline` : `@opt(inline(step), sroa(it))` recopie `step(&it)`, et
+plus rien ne prend l'adresse de `it`. Si `v` est
 déclarée avant la portée, ses champs sont lus à l'entrée, et ceux que la portée écrit sont rangés
 à la sortie. Sans `sroa`, le compilateur garde déjà en registres les champs qu'une boucle utilise
 quand il l'estime rentable ; `sroa` l'exige, ou dit ce qui l'empêche.
