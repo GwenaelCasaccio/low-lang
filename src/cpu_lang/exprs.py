@@ -3701,7 +3701,8 @@ class Lowerer:
         """r, o = add_overflow(a, b): the operation as `r = a + b` would do it (add, sub, imul;
         unsigned *: mul, rdx:rax), then the flag it leaves: seto (signed), setc (unsigned:
         the carry, the borrow, a high half that is not zero). The check is one instruction
-        after the operation, nothing more: the language only names the flag."""
+        after the operation, nothing more: the language only names the flag. 8 and 16 bits have
+        no flag here (computed wider): the result extended from its width, compared."""
         assert isinstance(stmt.target, s.Values) and isinstance(stmt.value, s.BinOp)
         e = stmt.value
         try:
@@ -3713,10 +3714,8 @@ class Lowerer:
             t, ot = self.fn.var_type(r.ident, self.line), self.fn.var_type(o.ident, self.line)
             if t is None or ot is None:
                 raise _LoweringError
-            if t.cls is not RegClass.GPR or t.pointee is not None or t.name in ("bool", "ptr") or t.width < 32:
-                raise self.fail(
-                    f"'{stmt}': {e.op} porte sur des entiers de 32 ou 64 bits (i32, u32, i64, u64), '{r}' est {t.name}"
-                )
+            if t.cls is not RegClass.GPR or t.pointee is not None or t.name in ("bool", "ptr"):
+                raise self.fail(f"'{stmt}': {e.op} porte sur des entiers, '{r}' est {t.name}")
             if ot.name != "bool":
                 raise self.fail(f"'{stmt}': '{o}' reçoit le débordement, un bool ; il est {ot.name}")
             for x in (e.lhs, e.rhs):
@@ -3740,6 +3739,22 @@ class Lowerer:
                     self.raw("xor", RegOp(sized(c, RegClass.GPR, 32)), RegOp(sized(c, RegClass.GPR, 32)))
                     self.fn.live_temps.add(c)  # no temporary of the operation in it
             try:
+                if t.width < 32:  # exact on 64 bits: overflowed when it is not its own low bits, extended
+                    exact = self.temp()
+                    self.int_binop(s.BinOp(op, a, b), exact)
+                    dest = self.reg(home) if isinstance(home, s.Name) else self.temp()
+                    low = RegOp(sized(exact.info.canonical, RegClass.GPR, t.width))
+                    if t.signed:
+                        self.raw("movsx", dest, low)
+                    else:
+                        self.raw("movzx", RegOp(sized(dest.info.canonical, RegClass.GPR, 32)), low)
+                    self.raw("cmp", dest, exact)
+                    self.release(exact)
+                    self.overflow_flag("setne", o, zeroed is not None)
+                    if not isinstance(home, s.Name):
+                        self.finish_reg(r, dest, normalize=False)
+                        self.release(dest)
+                    return self.out
                 if unsigned_mul:
                     self.unsigned_mul_overflow(r, a, b)
                     self.overflow_flag("setc", o, zeroed is not None)

@@ -1112,8 +1112,8 @@ class _Fn:
         t, ot = self.types.get(r.ident), self.types.get(o.ident)
         if t is None or ot is None:
             raise UnsupportedError(self.line, f"'{e}' : '{r}' et '{o}' sont des variables")
-        if _is_float(t) or _is_vec(t) or t.pointee is not None or t.name in ("bool", "ptr") or t.width < 32:
-            raise UnsupportedError(self.line, f"'{e}' : entiers de 32 ou 64 bits (i32, u32, i64, u64), pas {t.name}")
+        if _is_float(t) or _is_vec(t) or t.pointee is not None or t.name in ("bool", "ptr"):
+            raise UnsupportedError(self.line, f"'{e}' : porte sur des entiers, pas {t.name}")
         if ot.name != "bool":
             raise UnsupportedError(self.line, f"'{e}' : '{o}' reçoit le débordement, un bool ; il est {ot.name}")
         op = s.OVERFLOW[fn]
@@ -1127,7 +1127,13 @@ class _Fn:
         out = r_home if in_place and isinstance(r_home, str) else self.temp()
         flag = o_home if isinstance(o_home, str) else self.temp()
         ra, rb = RegOp(view(a.reg)), RegOp(view(b.reg))
-        if op != "*":
+        if t.width < 32:  # exact on 64 bits: overflowed when it is not its own low bits, extended
+            self.emit(_INT_OPS[op], RegOp(SCRATCH), ra, rb)
+            extend = ("s" if t.signed else "u") + {8: "xtb", 16: "xth"}[t.width]
+            self.emit(extend, RegOp(out if t.signed else _w(out)), RegOp(_w(SCRATCH)))
+            self.emit("cmp", RegOp(out), RegOp(SCRATCH))
+            self.emit("cset", RegOp(_w(flag)), LabelOp("ne"))
+        elif op != "*":
             self.emit("adds" if op == "+" else "subs", RegOp(view(out)), ra, rb)
             cc = "vs" if t.signed else "hs" if op == "+" else "lo"
             self.emit("cset", RegOp(_w(flag)), LabelOp(cc))

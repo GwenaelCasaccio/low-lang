@@ -138,3 +138,64 @@ def test_no_division_instruction_by_a_constant(t: str, target: str) -> None:
     assert not [d for d in diags if d.level is Level.ERROR]
     used = {i.mnemonic for f in program.functions for i in f.code()[0]}
     assert not [m for m in used if re.fullmatch(r"i?div|[us]div", m)]
+
+
+@both
+@pytest.mark.parametrize("t", ["u8", "i8"])
+def test_every_8_bit_overflow(tmp_path: Path, t: str, target: str) -> None:
+    """add, sub, mul_overflow on every pair, against the exact result on 64 bits."""
+    low, high = (0, 255) if t == "u8" else (-128, 127)
+    body = "".join(
+        f"""
+            var {op}: {t}
+            var {op}_o: bool
+            {op}, {op}_o = {op}_overflow(a, b)
+            var {op}_e: i64 = x {sign} y
+            var {op}_w: {t} = {t}({op}_e)
+            var {op}_n: bool = i64({op}_w) != {op}_e
+            assert({op} == {op}_w)
+            assert({op}_o == {op}_n)
+"""
+        for op, sign in (("add", "+"), ("sub", "-"), ("mul", "*"))
+    )
+    source = f"""
+test "toutes les paires" {{
+    for (var x: i64 = {low}; x <= {high}; x += 1) {{
+        for (var y: i64 = {low}; y <= {high}; y += 1) {{
+            var a: {t} = {t}(x)
+            var b: {t} = {t}(y)
+{body}
+        }}
+    }}
+}}
+"""
+    _run(tmp_path, source, target)
+
+
+@both
+@pytest.mark.parametrize("t", ["u16", "i16"])
+def test_16_bit_overflow(tmp_path: Path, t: str, target: str) -> None:
+    low, high = (0, 65535) if t == "u16" else (-32768, 32767)
+    values = sorted({low, low + 1, 0, 1, 2, 181, 255, 256, 257, high - 1, high, -(-low // 2), high // 2})
+    lines = ['test "extrêmes" {', f"    var r: {t}", "    var o: bool"]
+    for a in values:
+        for b in values:
+            for op, exact in (("add", a + b), ("sub", a - b), ("mul", a * b)):
+                wrapped = (exact - low) % 65536 + low
+                lines += [
+                    f"    r, o = {op}_{t}({a}, {b})",
+                    f"    assert(r == {wrapped})",
+                    f"    assert(o == {int(exact != wrapped)})",
+                ]
+    functions = "".join(
+        f"""
+fn {op}_{t}(a: {t}, b: {t}) -> ({t}, bool) {{
+    var r: {t}
+    var o: bool
+    r, o = {op}_overflow(a, b)
+    return (r, o)
+}}
+"""
+        for op in ("add", "sub", "mul")
+    )
+    _run(tmp_path, functions + "\n".join([*lines, "}\n"]), target)
