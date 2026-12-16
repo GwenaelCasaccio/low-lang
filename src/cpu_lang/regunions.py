@@ -123,9 +123,10 @@ def rewrite(module: s.Module) -> s.Module:
     params = {name: f.params for name, f in sigs.items()}
     rets = {name: f.ret for name, f in sigs.items()}
     structs = {st.name: dict(st.fields) for st in module.structs}
+    outside = _globals(module)
     functions = []
     for f in module.functions:
-        env = {p.name: p.kind for p in f.params} | _decls(f.body)
+        env = outside | {p.name: p.kind for p in f.params} | _decls(f.body)
         fn = _Function(unions, params, rets, env, unions.get(f.ret or ""), f.name, structs)
         new_params: list[s.Param] = []
         for p in f.params:
@@ -139,9 +140,14 @@ def rewrite(module: s.Module) -> s.Module:
         functions.append(dataclasses.replace(f, params=tuple(new_params), body=fn.block(f.body), ret=ret))
     tests = []
     for t in module.tests:
-        fn = _Function(unions, params, rets, _decls(t.body), None, f"test {t.name}", structs)
+        fn = _Function(unions, params, rets, outside | _decls(t.body), None, f"test {t.name}", structs)
         tests.append(dataclasses.replace(t, body=fn.block(t.body)))
     return dataclasses.replace(module, functions=functions, tests=tests)
+
+
+def _globals(module: s.Module) -> dict[str, str]:
+    """The global arrays, typed like local ones: `slots[i]` is an element."""
+    return {g.name: f"[{g.kind}; 1]" for g in module.globals if g.count is not None or g.size is not None}
 
 
 def _decls(node: object, into: dict[str, str] | None = None) -> dict[str, str]:

@@ -240,7 +240,7 @@ class _Checker:
                     continue  # nested statements: visited on their own
                 reads += _walk(v)
             for e in reads:
-                field = field_of(e)
+                field = (field_of(e) or "").split(".")[0]  # r.Some.a, of a struct: the variant Some
                 if field in variants and field not in allowed:
                     line = getattr(node, "line", arm.line)
                     msg = (f"union {self.unions[union]} : ce bras traite {shown}, et lit la variante {field} ({e}) : "

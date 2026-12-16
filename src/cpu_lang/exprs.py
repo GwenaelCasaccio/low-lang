@@ -101,7 +101,7 @@ def register_structs(structs: list[s.Struct]) -> list[tuple[int, str]]:
         ELEM_SIZE.setdefault(st.name, 8)
     for st in _by_dependency(structs, errors):
         if st.union:
-            errors += _register_union(st)
+            errors += _register_union(st, names)
             continue
         offset, align = 0, 1
         fields: dict[str, tuple[str, int]] = {}
@@ -154,7 +154,7 @@ def _by_dependency(structs: list[s.Struct], errors: list[tuple[int, str]]) -> li
             errors.append((st.line, f"struct {name}: se contient par valeur ({cycle}) ; un ptr<{name}> brise le cycle"))
             return
         state[st.name] = 1
-        for _, kind in st.fields if not st.union else ():
+        for _, kind in st.fields:
             if kind in by_name:
                 visit(by_name[kind], (*path, st.name))
         state[st.name] = 2
@@ -174,7 +174,7 @@ NICHES: dict[str, tuple[str, int]] = {}  # Option<ptr<T>>: no tag, ("None", 0) (
 LAYOUT_METRICS = ("size", "padding", "align")
 
 
-def _register_union(st: s.Struct) -> list[tuple[int, str]]:
+def _register_union(st: s.Struct, names: set[str]) -> list[tuple[int, str]]:
     """The tag at offset 0, then every variant at the first offset aligned for all of them;
     the size rounded to the largest alignment (like a C struct { tag; union { ... } })."""
     if st.niche is not None:  # no tag: the payload alone, its spare value for the empty variant
@@ -187,7 +187,13 @@ def _register_union(st: s.Struct) -> list[tuple[int, str]]:
     (_, tag_kind), *variants = st.fields
     errors: list[tuple[int, str]] = []
     align = 1
+    inner: dict[str, tuple[str, int]] = {}
     for fname, kind in variants:
+        if kind in STRUCTS:  # a struct by value (#392)
+            align = max(align, STRUCT_ALIGN[kind])
+            continue
+        if kind in names:  # a cycle, already reported
+            continue
         t = type_of(kind)
         if t is None or (t.cls is RegClass.VEC and not t.scalar):
             errors.append((st.line, f"union {st.name}: variante '{fname}' de type '{kind}' (entier, f32, f64, ptr<T>)"))
@@ -195,9 +201,17 @@ def _register_union(st: s.Struct) -> list[tuple[int, str]]:
         align = max(align, ELEM_SIZE.get(kind, 8))
     tag_size = ELEM_SIZE[tag_kind]
     at = -(-tag_size // align) * align
-    fields = {"tag": (tag_kind, 0)} | {f: (k, at) for f, k in variants if type_of(k) is not None}
-    largest = max((ELEM_SIZE.get(k, 8) for f, k in variants if f in fields), default=0)
+    fields = {"tag": (tag_kind, 0)}
+    for fname, kind in variants:
+        if kind in STRUCTS:
+            inner[fname] = (kind, at)
+            inner |= {f"{fname}.{k}": (sk, at + so) for k, (sk, so) in SUBSTRUCTS.get(kind, {}).items()}
+            fields |= {f"{fname}.{k}": (fk, at + fo) for k, (fk, fo) in STRUCTS[kind].items()}
+        elif type_of(kind) is not None:
+            fields[fname] = (kind, at)
+    largest = max((ELEM_SIZE.get(k, 8) for f, k in variants if f in fields or f in inner), default=0)
     STRUCTS[st.name] = fields
+    SUBSTRUCTS[st.name] = inner
     STRUCT_ALIGN[st.name] = max(align, tag_size)
     ELEM_SIZE[st.name] = -(-(at + largest) // STRUCT_ALIGN[st.name]) * STRUCT_ALIGN[st.name]
     UNIONS.add(st.name)
@@ -277,13 +291,21 @@ def fold_sizes(module: s.Module) -> tuple[s.Module, list[tuple[int, str, s.Funct
     return dataclasses.replace(module, functions=functions), errors
 
 
+def _variants(name: str) -> list[list[tuple[str, str, int]]]:
+    """The fields (name, type, offset) of each variant of a union; a struct has several (Some.a, Some.b)."""
+    groups: dict[str, list[tuple[str, str, int]]] = {}
+    for fname, (kind, at) in STRUCTS[name].items():
+        if fname != "tag":
+            groups.setdefault(fname.split(".")[0], []).append((fname, kind, at))
+    return list(groups.values())
+
+
 def struct_padding(name: str) -> int:
     """Bytes of a struct that no field uses (holes before fields, and at the end). A union:
     besides its tag, its largest variant (a smaller one leaves more unused, by its nature)."""
     if name in UNIONS:
-        (tag_kind, _), *variants = STRUCTS[name].values()
-        largest = max((ELEM_SIZE.get(k, 8) for k, _ in variants), default=0)
-        return ELEM_SIZE[name] - ELEM_SIZE[tag_kind] - largest
+        used = (sum(ELEM_SIZE.get(k, 8) for _, k, _ in v) for v in _variants(name))
+        return ELEM_SIZE[name] - ELEM_SIZE[STRUCTS[name]["tag"][0]] - max(used, default=0)
     return ELEM_SIZE[name] - sum(ELEM_SIZE.get(kind, 8) for kind, _ in STRUCTS[name].values())
 
 
@@ -311,12 +333,18 @@ def struct_holes(name: str) -> list[tuple[str | None, int]]:
     """(field, bytes of padding before it), then (None, padding at the end)."""
     out: list[tuple[str | None, int]] = []
     if name in UNIONS:
-        (_, (tag_kind, _)), *variants = STRUCTS[name].items()
+        end = ELEM_SIZE[STRUCTS[name]["tag"][0]]
+        variants = _variants(name)
         if not variants:
-            return [("tag", 0), (None, ELEM_SIZE[name] - ELEM_SIZE[tag_kind])]
-        first, (_, at) = variants[0]
-        largest = max(ELEM_SIZE.get(k, 8) for _, (k, _) in variants)
-        return [("tag", 0), (first, at - ELEM_SIZE[tag_kind]), (None, ELEM_SIZE[name] - at - largest)]
+            return [("tag", 0), (None, ELEM_SIZE[name] - end)]
+        out = [("tag", 0), (variants[0][0][0], variants[0][0][2] - end)]
+        largest = max(variants, key=lambda v: v[-1][2] + ELEM_SIZE.get(v[-1][1], 8))  # its own holes, if a struct
+        end = largest[0][2]
+        for fname, kind, at in largest:
+            if at > end:
+                out.append((fname, at - end))
+            end = at + ELEM_SIZE.get(kind, 8)
+        return [*out, (None, ELEM_SIZE[name] - end)]
     end = 0
     for fname, (kind, offset) in STRUCTS[name].items():
         out.append((fname, offset - end))

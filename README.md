@@ -1042,8 +1042,24 @@ pointeur nul. L'étiquette d'une niche se compare (`==`, `!=`, `match`) ; la lir
 nombre est une erreur. `Option.Some(x)` avec `x` égal à la niche est None : c'est ce que
 coûte la place gagnée.
 
-Une union qui mêle un pointeur et un entier, ou tient un vecteur, reste une struct en mémoire,
-passée par adresse.
+**D'une struct** (#392), `Option<Token>` reste en mémoire : l'étiquette, puis la struct. Une
+union qui mêle un pointeur et un entier (`Result<ptr<T>, Fail>`) aussi. Elle suit les règles des
+structs : passée par adresse, rendue là où l'appelant la veut, et jamais copiée sans le dire.
+
+```
+fn find(p: ptr<Token>, n: u64, k: u64) -> Option<Token> {
+    ...
+    return Option.Some(p[i])            // une copie, de p[i] à sa place finale chez l'appelant
+}
+var t: Token = find(p, n, k)?           // t est la valeur reçue : pas de copie
+r.Some.len                              // un champ, sur place
+@copy
+r = Option.Some(p[i])                   // 24 octets copiés : écrit, comme pour toute struct
+r = Option.None                         // l'étiquette seule
+```
+
+`vec_at(Token, &v, i)`, `vec_pop` et `map_get` rendent donc aussi des structs ; `vec_ptr` évite la
+copie quand l'adresse suffit.
 
 ### Emprunts légers : `mut`, et `noalias` déduit
 
@@ -4501,8 +4517,8 @@ coût par élément, pour le P-core et pour l'E-core**, vérifiés par
   fonction à part, appelée d'un bloc `@cold`. Dans une boucle, `len`, `cap` et `data` d'un `Vec`
   local restent en registres (« Champs d'une struct locale ») : 1 cycle simulé par push sur
   Golden Cove. Un `Vec` reçu par adresse les relit à chaque push : `vec_grow` donne alors n cases
-  d'un coup. Une struct se pousse par valeur et se lit par `vec_ptr` (`Option` d'une struct
-  n'existe pas encore).
+  d'un coup. Une struct se pousse par valeur et se lit sur place par `vec_ptr`, ou
+  en copie par `vec_at` et `vec_pop` (#392).
 - **Nombres et texte** (`std.num`, #286) : huit chiffres tiennent dans un registre, un par octet.
   Des multiplications les séparent ou les réunissent tous à la fois : ni boucle par chiffre, ni
   table de chiffres. Une valeur qui dépasse un `u64` rend 0 octet lu, au lieu de boucler modulo 2^64
