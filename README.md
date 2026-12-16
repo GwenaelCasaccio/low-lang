@@ -808,6 +808,22 @@ paramètre de planification ou d'un `comptime for`, ou de la taille d'une struct
 branches passent alors les premières vérifications (conversions, emprunts). Un `if` ordinaire sur une constante reste tel
 qu'il est écrit, sauf s'il compare un `size_of`.
 
+**Refuser une valeur : `comptime assert`.** Rien n'est émis ; si la condition est fausse, c'est une
+erreur de compilation avec le message, qui est obligatoire. Elle nomme la planification ou
+l'instance en cause, et `explore` signale la combinaison puis passe à la suivante :
+
+```
+fn f(a: ptr<u64>, n: u64) -> u64 {
+    comptime U = 4
+    comptime assert(U & (U - 1) == 0, "U : une puissance de deux")
+    ...
+}
+schedule f3 = f(U = 3)      // erreur : schedule f3 = f(...) : U : une puissance de deux (..., avec U = 3)
+```
+
+Place-la après les constantes `comptime` de tête : un `schedule` ne change que celles-là. Une
+fonction générique n'est vérifiée que pour les types avec lesquels elle est appelée.
+
 **Interroger un type.** Dans un `comptime if`, `T == f32` et `T != Op` comparent deux types.
 Partout, comme `size_of(T)` : `min_of(T)` et `max_of(T)`, les bornes d'un type entier ;
 `is_signed(T)` et `is_float(T)`, 1 ou 0, pour un type de nombre (un flottant est signé). Une

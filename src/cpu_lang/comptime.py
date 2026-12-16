@@ -171,6 +171,16 @@ def _answer(fn: str, kind: str) -> int | None:
     return (1 << bits) - 1 if fn == "max_of" else -(1 << bits) if integer[1] == "i" else 0
 
 
+class RefusedError(ComptimeError):
+    """A `comptime assert` whose condition is false."""
+
+
+def _refused(st: s.If, env: Env) -> RefusedError:
+    """`U : une puissance de deux (faux : U & (U - 1) == 0, avec U = 3)`."""
+    read = ", ".join(f"{n} = {env[n]}" for n in dict.fromkeys(used_names(st.cond)) if n in env)
+    return RefusedError(f"{st.refusal} (faux : {st.cond}{f', avec {read}' if read else ''})", st.line)
+
+
 def holds(c: s.CondExpr, env: Env, line: int, types: frozenset[str] = frozenset()) -> bool:
     """The condition of a `comptime if`. As at run time, the right of && and || is read only if
     the left does not decide. `T == f32`: the same type or not (`types`: their names)."""
@@ -204,7 +214,11 @@ def decide(module: s.Module, builtin: frozenset[str] | None = None) -> s.Module:
     functions = []
     for f in module.functions:
         body = asked(f.body, final=False) if not any(p.generic for p in f.params) else f.body
-        functions.append(dataclasses.replace(f, body=decided(body, consts, builtin, types)))
+        try:
+            body = decided(body, consts, builtin, types, sure=not any(p.generic for p in f.params))
+        except RefusedError as e:
+            raise RefusedError(f"{f.name} : {e}", e.line) from None
+        functions.append(dataclasses.replace(f, body=body))
     return dataclasses.replace(module, functions=functions)
 
 
@@ -227,15 +241,24 @@ def unsized(node: object, builtin: frozenset[str]) -> str | None:
 
 
 def decided(
-    body: tuple[s.Stmt, ...], consts: Env, builtin: frozenset[str] | None, types: frozenset[str]
+    body: tuple[s.Stmt, ...],
+    consts: Env,
+    builtin: frozenset[str] | None,
+    types: frozenset[str],
+    *,
+    sure: bool = True,
 ) -> tuple[s.Stmt, ...]:
+    """`sure`: the body is compiled; a false `comptime assert` is then an error. In a generic
+    function, or a branch not decided yet, it waits."""
     out: list[s.Stmt] = []
     for k, st in enumerate(body):
         if not isinstance(st, s.If) or not st.comptime:
             changed = {
-                fld.name: tuple(dataclasses.replace(a, body=decided(a.body, consts, builtin, types)) for a in old)
+                fld.name: tuple(
+                    dataclasses.replace(a, body=decided(a.body, consts, builtin, types, sure=sure)) for a in old
+                )
                 if fld.name == "arms"
-                else decided(old, consts, builtin, types)
+                else decided(old, consts, builtin, types, sure=sure)
                 for fld in dataclasses.fields(st)
                 if fld.name in _BLOCKS and isinstance(old := getattr(st, fld.name), tuple) and old
             }
@@ -248,11 +271,16 @@ def decided(
             )
         except ComptimeError:
             known = None
+        if known is False and st.refusal is not None:
+            if sure:
+                raise _refused(st, consts)
+            known = None
         if known is None:
-            then, orelse = decided(st.then, consts, builtin, types), decided(st.orelse, consts, builtin, types)
+            then = decided(st.then, consts, builtin, types, sure=False)
+            orelse = decided(st.orelse, consts, builtin, types, sure=False)
             out.append(dataclasses.replace(st, then=then, orelse=orelse))
             continue
-        branch = decided(st.then if known else st.orelse, consts, builtin, types)
+        branch = decided(st.then if known else st.orelse, consts, builtin, types, sure=sure)
         if any(isinstance(x, (s.ComptimeLet, s.Defer)) for x in branch):  # their scope: the branch
             out.append(dataclasses.replace(st, cond=s.Cond(s.Imm(1), "==", s.Imm(1), st.line), then=branch, orelse=()))
         else:
@@ -443,10 +471,15 @@ def expand(module: s.Module) -> s.Module:
             raise ComptimeError(str(e), e.line) from None
 
     module = dataclasses.replace(module, functions=[planned(f, {}) for f in module.functions])
-    functions = [
-        dataclasses.replace(f, body=_with_globals(_block(f.body, consts, None, _params(f)), module.globals, f))
-        for f in module.functions
-    ]
+
+    def unfolded(f: s.Function, numbers: dict[str, int] | None, sc: s.Schedule | None = None) -> tuple[s.Stmt, ...]:
+        try:
+            return _with_globals(_block(f.body, consts, numbers, _params(f)), module.globals, f)
+        except RefusedError as e:
+            where = f.name if sc is None else f"schedule {sc.name} = {f.name}(...)"
+            raise RefusedError(f"{where} : {e}", e.line if sc is None else sc.line) from None
+
+    functions = [dataclasses.replace(f, body=unfolded(f, None)) for f in module.functions]
     by_name = {f.name: f for f in module.functions}
     for sc in module.schedules:
         f = by_name.get(sc.function)
@@ -469,7 +502,7 @@ def expand(module: s.Module) -> s.Module:
         if any(k in params for k, v in sc.args if isinstance(v, str)):
             bad = next(k for k, v in sc.args if isinstance(v, str) and k in params)
             raise ComptimeError(f"schedule {sc.name}: '{bad}' est une constante entière de {f.name}", sc.line)
-        body = _with_globals(_block(f.body, consts, numbers, _params(f)), module.globals, f)
+        body = unfolded(f, numbers, sc)
         ratio = tuple(e for e in sc.expects if e.metric == "vs_c")  # of the whole call: the function's
         if loops := tuple(e for e in sc.expects if e.metric != "vs_c"):
             body = _replace_expects(body, loops)
@@ -820,7 +853,10 @@ def _block(
             case s.Break() | s.Continue():
                 out.append(st)
             case s.If(comptime=True):
-                branch = st.then if holds(st.cond, env, st.line) else st.orelse
+                known = holds(st.cond, env, st.line)
+                if not known and st.refusal is not None:
+                    raise _refused(st, env)
+                branch = st.then if known else st.orelse
                 out.extend(block(branch, env))
                 if _leaves(branch):
                     out += _marks(stmts[at + 1 :])

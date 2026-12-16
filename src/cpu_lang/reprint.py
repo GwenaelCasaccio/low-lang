@@ -28,6 +28,8 @@ def _indent(line: str) -> str:
 def render(st: s.Stmt, ind: str = "") -> list[str] | None:
     """The lines of a statement, at indentation ind; None when it is not printed back."""
     match st:
+        case s.If(refusal=str()):
+            return None
         case s.If(cond=cond, then=then, orelse=orelse, profile=None, expects=(), cold=False, comptime=comptime):
             head = render_block(then, ind + STEP)
             if head is None:
