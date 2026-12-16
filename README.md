@@ -1143,6 +1143,26 @@ expression est un seul mot, juste avant `)` : `size_of(Vec<u64>)`, `ptr<Vec<f32>
 avec des types`), comme une instance qui se contient par valeur (`Vec<u64> -> Vec<u64> ; un
 ptr<Vec<u64>> brise le cycle`).
 
+**Une taille en paramètre** (#465). `comptime N: u64`, ou un autre type entier, est une valeur :
+
+```
+struct Ring(comptime T: type, comptime N: u64) { head: u64, tail: u64, data: [T; N] }
+
+fn ring_push(comptime T: type, comptime N: u64, r: ptr<Ring<T, N>>, x: T) -> bool {
+    ...
+    r[0].data[r[0].tail & (N - 1)] = x      // N = 8 : and rcx, 7
+}
+var r: Ring<u64, 8>
+ring_push(u64, 8, &r, x)
+```
+
+Elle s'écrit `Ring<u64, 8>` ou `Ring<u64, SLOTS>`, `SLOTS` une `const` ; pas une expression. Deux
+écritures de la même valeur sont le même type. La taille d'un champ peut être calculée depuis elle
+(`[u8; N * 2 + 1]`), et une struct passer `N` à une autre (`struct Out(comptime N: u64) { x: In<N> }`).
+Une valeur hors de son type et un tableau de 0 élément sont des erreurs ; les autres règles (une
+puissance de deux) s'écrivent avec `comptime assert` dans les fonctions. Le type d'un pointeur passé à
+un appel n'est pas encore comparé à celui du paramètre (#479) : `N` doit être le même aux deux endroits.
+
 ### Option, Result et `?`
 
 `import std.option` déclare deux unions génériques, écrites en cpu-lang :

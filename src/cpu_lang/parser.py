@@ -948,7 +948,8 @@ class _ToSyntax(Transformer[Token, s.Module]):
         names = [f[0] for f in fields]
         if len(set(names)) != len(names):
             raise ParseError(f"struct {name}: champ en double", meta.line, meta.column)
-        return s.Struct(str(name), tuple(fields), meta.line, expects, params=params or ())
+        generic, numbers = params or ((), ())
+        return s.Struct(str(name), tuple(fields), meta.line, expects, params=generic, numbers=numbers)
 
     def distinct_decl(self, meta: Meta, ch: list[Token]) -> s.Distinct:
         name, base = str(ch[0]), str(ch[1])
@@ -992,16 +993,24 @@ class _ToSyntax(Transformer[Token, s.Module]):
         tag = s.Enum(
             f"{name}#tag", "u8", tuple((n, k) for k, n in enumerate(names)), meta.line, str(name), f"union {name}"
         )
-        st = s.Struct(str(name), (("tag", tag.name), *fields), meta.line, expects, union=True, params=params or ())
+        types, numbers = params or ((), ())
+        st = s.Struct(str(name), (("tag", tag.name), *fields), meta.line, expects, union=True, params=types,
+                      numbers=numbers)  # fmt: skip
         return tag, st
 
-    def union_params(self, meta: Meta, ch: list[Token]) -> tuple[str, ...]:
+    def type_number(self, meta: Meta, ch: list[Token]) -> str:
+        return str(_int(ch[0]))
+
+    def union_params(self, meta: Meta, ch: list[Token]) -> tuple[tuple[str, ...], tuple[tuple[str, str], ...]]:
         names, kinds = [str(n) for n in ch[::2]], [str(k) for k in ch[1::2]]
+        if len(set(names)) != len(names):
+            raise ParseError(f"({', '.join(names)}) : un paramètre nommé deux fois", meta.line, meta.column)
         for n, k in zip(names, kinds, strict=True):
-            if k != "type":
-                raise ParseError(f"comptime {n}: {k} : le paramètre d'une struct ou d'une union générique est un type",
+            if k != "type" and k not in ENUM_BASES:
+                raise ParseError(f"comptime {n}: {k} : le paramètre d'une struct ou d'une union générique est un type "
+                                 f"(comptime {n}: type) ou un entier (comptime {n}: u64)",
                                  meta.line, meta.column)  # fmt: skip
-        return tuple(names)
+        return tuple(names), tuple((n, k) for n, k in zip(names, kinds, strict=True) if k != "type")
 
     def ufield(self, meta: Meta, ch: list[Any]) -> tuple[str, str | None]:
         return str(ch[0]), str(ch[1]) if ch[1] is not None else None

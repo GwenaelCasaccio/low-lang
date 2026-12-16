@@ -117,11 +117,13 @@ COPY: "copy"  // v: Big copy: a struct the callee writes, copied at the entry on
 CHECK: "check"  // i: index<0..64> check: a call that does not prove i tests it first (ranged.py)
 kind: NAME                            // a type or a register
     | "fn" "(" [kind ("," kind)*] ")" ["->" kind] -> fn_kind  // fn(u64, u64) -> u64: a function's address
-    | NAME "<" kind ">"  -> ptr_kind  // ptr<f32>: pointer to f32 elements; ptr<ptr<u8>>: to pointers
-    | NAME "<" kind ("," kind)+ ">" -> generic_kind  // Result<u64, Err>: an instance of a generic union
+    | NAME "<" targ ">"  -> ptr_kind  // ptr<f32>: pointer to f32 elements; ptr<ptr<u8>>: to pointers
+    | NAME "<" targ ("," targ)+ ">" -> generic_kind  // Result<u64, Err>: an instance of a generic union
                                       // slice<f32>: a (ptr, len) pair, two registers (slices.py)
     | "[" kind ";" expr "]" -> array_kind  // [f32; 64], [f32; U * 2]: an array (on the stack, or a global)
     | NAME "<" (INT | NAME) DOTDOT (INT | NAME) ">" -> range_kind  // index<0..64>: a u64 in 0..63 (ranged.py)
+
+?targ: kind | INT -> type_number  // Ring<8>: the value of `struct Ring(comptime N: u64)`; Ring<N>, N a const
 
 section: "{" _NL stmt* "}"  // the body of a lock: a block whose closing line is kept (the release)
 block: "{" _NL stmt* "}"
