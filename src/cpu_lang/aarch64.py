@@ -339,7 +339,10 @@ class _Fn:
             case s.BinOp(op, lhs, rhs):
                 if op in s.COMPARISONS:
                     return TYPES["bool"]
-                return self.type_of(lhs) or self.type_of(rhs)
+                a, b = self.type_of(lhs), self.type_of(rhs)
+                if op in ("<<", ">>") or a is None or b is None or RegClass.VEC in (a.cls, b.cls):
+                    return a or b
+                return b if a.width < b.width else a  # u16 + u32: the widest, whatever the order
             case s.Index():
                 return self.element(e)[0]
             case s.Convert(kind):
