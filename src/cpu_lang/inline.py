@@ -60,8 +60,9 @@ def inline(module: s.Module) -> tuple[s.Module, list[Diagnostic]]:
     asked = any(f.inline for f in module.functions) or any(
         isinstance(n, (s.FnCall, s.Instr)) and n.mode == "inline" for f in module.functions for n in _nodes(f.body)
     )
-    if not asked:
-        return module, []
+    if not asked:  # a closure left alone: only a test called what it was given to (an import not reached)
+        kept = [f for f in module.functions if not f.closure]
+        return module if len(kept) == len(module.functions) else dataclasses.replace(module, functions=kept), []
     state = _State(module, {f.name: f for f in module.functions if not f.extern})
     diags: list[Diagnostic] = []
     functions: list[s.Function] = []
