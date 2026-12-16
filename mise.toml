@@ -78,6 +78,7 @@ run = [
     "uv run cpu-lang bench bench/search.cl --against --method tsc --uarch all --reps 3 --markdown docs/std-contre-c.md",
     "uv run cpu-lang bench bench/array.cl --against --method tsc --uarch all --reps 3 --markdown docs/std-contre-c.md",
     "uv run cpu-lang bench bench/map.cl --against --method tsc --uarch all --reps 3 --markdown docs/std-contre-c.md",
+    "uv run cpu-lang bench bench/containers.cl --against --method tsc --uarch all --reps 3 --markdown docs/std-contre-c.md",
     "uv run cpu-lang bench src/cpu_lang/lib/std/hash.cl --against --method tsc --uarch all --markdown docs/std-contre-c.md",
     "uv run cpu-lang bench bench/hash.cl --against --method tsc --uarch all --reps 3 --markdown docs/std-contre-c.md",
     "uv run cpu-lang bench bench/string.cl --against --method tsc --uarch all --reps 3 --markdown docs/std-contre-c.md",

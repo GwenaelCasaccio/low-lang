@@ -140,6 +140,8 @@ jobs:
             --markdown std-contre-c.md || { echo "échec : Vec<T> contre C++"; status=1; }
           COLUMNS=200 uv run cpu-lang bench bench/map.cl --target aarch64 --against --reps 3 \
             --markdown std-contre-c.md || { echo "échec : Map<K, V> contre C++"; status=1; }
+          COLUMNS=200 uv run cpu-lang bench bench/containers.cl --target aarch64 --against --reps 3 \
+            --markdown std-contre-c.md || { echo "échec : Deque, Bitset, file de priorité contre C++"; status=1; }
           COLUMNS=200 uv run cpu-lang bench bench/hash.cl --target aarch64 --against --reps 3 \
             --markdown std-contre-c.md || { echo "échec : std.hash contre C++"; status=1; }
           COLUMNS=200 uv run cpu-lang bench bench/string.cl --target aarch64 --against --reps 3 \
