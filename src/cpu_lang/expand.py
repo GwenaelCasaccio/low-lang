@@ -42,7 +42,7 @@ def _profile(p: s.BranchProfile | None, ind: str) -> list[str]:
 def _if(st: s.If, ind: str) -> list[str]:
     out = [*_expects(st.expects, ind), *_profile(st.profile, ind)]
     out += [f"{ind}@cold"] if st.cold else []
-    out += [f"{ind}if ({st.cond}) {{", *block(st.then, ind + STEP)]
+    out += [f"{ind}{'comptime ' if st.comptime else ''}if ({st.cond}) {{", *block(st.then, ind + STEP)]
     orelse = st.orelse
     while orelse:
         nested = orelse[0] if len(orelse) == 1 else None

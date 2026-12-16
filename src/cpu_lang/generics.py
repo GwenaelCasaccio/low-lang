@@ -41,6 +41,7 @@ import re
 from dataclasses import dataclass
 
 from cpu_lang import syntax as s
+from cpu_lang.comptime import constants, decided, map_nodes
 
 MAX_INSTANCES = 256  # generics calling generics: a bound on what one file creates
 
@@ -150,6 +151,7 @@ def instantiate(module: s.Module, builtin: frozenset[str]) -> s.Module:
                     + (f" ({', '.join(interfaces)})" if interfaces else ""),
                     p.line,
                 )
+    consts = constants(module)
     made: dict[str, s.Function] = {}  # name -> instance, in creation order
     pending: list[str] = []
     called: set[str] = set()  # instances a call names (the others: the base of a schedule only)
@@ -182,7 +184,9 @@ def instantiate(module: s.Module, builtin: frozenset[str]) -> s.Module:
                 raise GenericError(f"{name} : plus de {MAX_INSTANCES} instances (une récursion sur les types ?)", line)
             mapping = dict(zip(params, args, strict=True))
             bounds = {p.name: interfaces.get(p.kind) for p in g.params if p.generic}
-            made[new] = _substituted(g, new, mapping, bounds, fns, scalars=scalars, structs=structs)
+            made[new] = _substituted(
+                _chosen(g, mapping, consts, builtin), new, mapping, bounds, fns, scalars=scalars, structs=structs
+            )
             pending.append(new)
         return new
 
@@ -656,6 +660,17 @@ def _impls(
         renamed.append(dataclasses.replace(impl, functions=tuple(functions)))
     module.impls[:] = renamed
     return interfaces, methods, implemented
+
+
+def _chosen(g: s.Function, mapping: dict[str, str], consts: dict[str, int], builtin: frozenset[str]) -> s.Function:
+    """g with each `comptime if` its types decide: the branch not taken is not even instantiated."""
+
+    def typed(st: s.If) -> s.If:
+        if not st.comptime:
+            return st
+        return dataclasses.replace(st, cond=map_nodes(st.cond, s.Name, lambda n: s.Name(mapping.get(n.ident, n.ident))))
+
+    return dataclasses.replace(g, body=decided(map_nodes(g.body, s.If, typed), consts, builtin))
 
 
 def _substituted(

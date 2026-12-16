@@ -682,6 +682,14 @@ class _ToSyntax(Transformer[Token, s.Module]):
             cond, then, orelse[0] if orelse and orelse[0] is not None else (), profile, meta.line, expects, cold
         )
 
+    def comptime_if(self, meta: Meta, ch: list[Any]) -> s.If:
+        cond, then, *orelse = ch
+        return s.If(cond, then, orelse[0] if orelse else (), None, meta.line, comptime=True)
+
+    def comptime_else_if(self, meta: Meta, ch: list[Any]) -> tuple[s.Stmt, ...]:
+        cond, then, orelse = ch
+        return (s.If(cond, then, orelse if orelse is not None else (), None, meta.line, comptime=True),)
+
     def cold_attr(self, meta: Meta, ch: list[Any]) -> _ColdAttr:
         return _ColdAttr()
 
@@ -1459,10 +1467,11 @@ def select_variants(module: s.Module, machine: variants.Machine | None = None) -
 
 def expand_module(module: s.Module, machine: variants.Machine | None = None) -> s.Module:
     from cpu_lang import borrows, distinct, enums, exprs, generators, generics, memunions, narrow, pointers, regunions  # noqa: PLC0415
-    from cpu_lang.comptime import ComptimeError, expand, settle  # noqa: PLC0415  (comptime imports this module)
+    from cpu_lang.comptime import ComptimeError, decide, expand, settle  # noqa: PLC0415  (comptime imports this module)
 
     module, _ = select_variants(module, machine)  # already done by the caller that shows the warnings
     try:
+        module = decide(module, frozenset(exprs.TYPES))  # comptime if: before any check of the branch not taken
         module = generics.instantiate(module, frozenset(exprs.TYPES))  # first: then only functions
         module = distinct.resolve(module)  # what follows sees only the base types
         pointers.check(module)  # p + k: refused, in bytes or in elements

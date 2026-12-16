@@ -788,6 +788,26 @@ Le calcul est exact : une division par zéro, un décalage de 64 ou un résultat
 dans 64 bits est une erreur, à sa ligne. `comptime U = N * 2` en tête de fonction, avec
 `const N`, reste un paramètre de planification qui vaut 8 ; `comptime V = U + 1` suit `U`.
 
+**Choisir une branche : `comptime if`.** La condition est une expression constante, la branche
+prise est seule gardée, sans comparaison ni saut.
+
+```
+fn doubler(comptime T: type, x: T) -> T {
+    comptime if (size_of(T) == 1) {
+        return T(u64(x) * 2)
+    } else {                        // else if (...) continue le comptime if
+        return x + x
+    }
+}
+```
+
+La branche écartée n'est ni compilée ni vérifiée, et les fonctions génériques qu'elle appelle ne
+sont pas instanciées : elle peut contenir du code qui n'a de sens que pour un autre type. Elle
+doit seulement être bien écrite. Deux cas sont décidés plus tard : une condition qui dépend d'un
+paramètre de planification ou d'un `comptime for`, ou de la taille d'une struct. Les deux
+branches passent alors les premières vérifications (conversions, emprunts). Un `if` ordinaire sur une constante reste tel
+qu'il est écrit, sauf s'il compare un `size_of`.
+
 ### Planifications : `schedule` et `explore`
 
 Les constantes `comptime` en tête d'une fonction sont ses **paramètres de planification** :

@@ -273,6 +273,9 @@ class Retype:
             return [self.node(x) for x in n]
         if not dataclasses.is_dataclass(n) or isinstance(n, (type, s.Distribution, s.Reduction)):
             return n
+        if isinstance(n, s.FnCall) and n.fn in ("size_of", "align_of") and len(n.args) == 1:
+            arg = n.args[0]  # size_of(Op): the size of its base
+            return dataclasses.replace(n, args=(s.Name(self.kind(arg.ident)),)) if isinstance(arg, s.Name) else n
         changes: dict[str, Any] = {}
         for f in dataclasses.fields(n):
             v = getattr(n, f.name)
