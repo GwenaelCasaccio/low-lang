@@ -64,6 +64,8 @@ gval: gbor
       | "-" FLOAT                   -> neg_float
       | NAME                        -> name      // an integer const of this file (Op.Push)
       | NAME "(" [gbor ("," gbor)*] ")" -> call  // a @comptime function, run by the compiler; size_of(P)
+      | PTR_TYPE                    -> ptr_type  // size_of(ptr<u8>)
+      | GENERIC_TYPE                -> ptr_type
       | "(" gbor ")"
 
 // A variant of a function with other values for its leading `comptime` constants.
@@ -250,7 +252,13 @@ label: NAME ":" _NL
 
 // Compile-time repetition: the block is copied for k = lo .. hi-1, `k` becomes a constant,
 // `acc#k` the name acc0, acc1...
-comptime_for: "comptime" "for" NAME "in" bound ".." bound block _NL
+// 0..8 step 2; or over a list: for k in [1, 5, 9], for (i, j) in [(0, 1), (2, 3)]
+comptime_for: "comptime" "for" NAME "in" gbor ".." gbor [_STEP gbor] block _NL
+            | "comptime" "for" NAME "in" "[" _NL? gbor ("," _NL? gbor)* ","? _NL? "]" block _NL -> comptime_list
+            | "comptime" "for" cnames "in" "[" _NL? ctuple ("," _NL? ctuple)* ","? _NL? "]" block _NL -> comptime_list
+cnames: "(" NAME ("," NAME)+ ")"
+ctuple: "(" gbor ("," gbor)+ ")"
+_STEP: /step(?![A-Za-z0-9_#.])/  // not a reserved word: a variable may be named step
 // comptime D = table: a planning choice, used by `match lower(D)` (planning.py)
 // comptime if (size_of(T) == 8) { } else if (U > 4) { } else { }: decided here, the branch taken alone is kept
 comptime_if: "comptime" "if" "(" bcond ")" block comptime_else? _NL
@@ -258,7 +266,6 @@ comptime_if: "comptime" "if" "(" bcond ")" block comptime_else? _NL
               | "else" "if" "(" bcond ")" block [comptime_else] -> comptime_else_if
 // comptime W = 8 * size_of(T): a constant expression (comptime.constant)
 comptime_let: "comptime" NAME "=" expr _NL
-?bound: expr
 // target of a free jump: jne done / jmp again
 instr: NAME [operand ("," operand)*] _NL
      | CALL_MODE NAME [operand ("," operand)*] _NL -> mode_instr  // inline call f / noinline call f

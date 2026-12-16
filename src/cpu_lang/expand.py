@@ -95,7 +95,12 @@ def render(st: s.Stmt, ind: str = "") -> list[str]:
             head = f"for {source}" if source is not None else str(st)
             return [*_expects(expects, ind), f"{ind}{head} {{", *block(body, ind + STEP), f"{ind}}}"]
         case s.ComptimeFor(var=var, lo=lo, hi=hi, body=body):
-            return [f"{ind}comptime for {var} in {lo}..{hi} {{", *block(body, ind + STEP), f"{ind}}}"]
+            over = f"{var} in {lo}..{hi}" + (f" step {st.step}" if st.step != s.Imm(1) else "")
+            if st.items:
+                rows = [str(r[0]) if not st.others else f"({', '.join(map(str, r))})" for r in st.items]
+                names = f"({', '.join((var, *st.others))})" if st.others else var
+                over = f"{names} in [{', '.join(rows)}]"
+            return [f"{ind}comptime for {over} {{", *block(body, ind + STEP), f"{ind}}}"]
         case s.ComptimeLet(name=name, value=value):
             return [f"{ind}comptime {name} = {value}"]
         case s.Reduction(expects=expects):

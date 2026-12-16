@@ -392,7 +392,7 @@ def settle(module: s.Module) -> s.Module:
                 n: s.ComptimeLet | s.ComptimeFor, found: set[str] = found, numbers: frozenset[str] = frozenset(numbers)
             ) -> s.ComptimeLet | s.ComptimeFor:
                 if isinstance(n, s.ComptimeFor):
-                    found.add(n.var)
+                    found.update((n.var, *n.others))
                 elif not isinstance(n.value, str):
                     found.add(n.name)
                 elif n.value in numbers:
@@ -797,13 +797,23 @@ def _block(
                 known = value if isinstance(value, int) else constant(value, env, line)
                 env[name] = overrides.get(name, known) if overrides else known
             case s.ComptimeFor(var, lo, hi, body, line):
-                start, stop = constant(lo, env, line), constant(hi, env, line)
-                if var in env:
-                    raise ComptimeError(f"'{var}' masque une constante comptime", line)
-                if stop - start > MAX_COPIES:
-                    raise ComptimeError(f"comptime for: {stop - start} copies (au plus {MAX_COPIES})", line)
-                for value in range(start, stop):
-                    out.extend(block(body, env | {var: value}))
+                names = (var, *st.others)
+                if hidden := next((n for n in names if n in env), None):
+                    raise ComptimeError(f"'{hidden}' masque une constante comptime", line)
+                if st.items:
+                    rows = [tuple(constant(e, env, line) for e in item) for item in st.items]
+                    copies = len(rows)
+                else:
+                    by = constant(st.step, env, line)
+                    if by < 1:
+                        raise ComptimeError(f"comptime for: step {by} (au moins 1)", line)
+                    span = range(constant(lo, env, line), constant(hi, env, line), by)
+                    copies = max(0, -((span.start - span.stop) // by))
+                    rows = [(v,) for v in span[: MAX_COPIES + 1]]
+                if copies > MAX_COPIES:
+                    raise ComptimeError(f"comptime for: {copies} copies (au plus {MAX_COPIES})", line)
+                for row in rows:
+                    out.extend(block(body, env | dict(zip(names, row, strict=True))))
             case s.VarDecl(name=name, line=line, init=init):
                 new_init = _expr(init, env, line) if init is not None else None
                 kind = _array_kind(st.kind, env, line)  # [f32; U * 2]

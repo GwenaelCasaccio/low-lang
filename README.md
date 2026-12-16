@@ -788,6 +788,22 @@ Le calcul est exact : une division par zéro, un décalage de 64 ou un résultat
 dans 64 bits est une erreur, à sa ligne. `comptime U = N * 2` en tête de fonction, avec
 `const N`, reste un paramètre de planification qui vaut 8 ; `comptime V = U + 1` suit `U`.
 
+**Un pas, une liste.** `comptime for` avance aussi d'un pas constant, ou parcourt une liste de
+constantes ou de couples. Un réseau de tri s'écrit par ses comparateurs, pour le même assembleur
+que la version dépliée à la main :
+
+```
+comptime for k in 0..8 step 2 { ... }                  // 0, 2, 4, 6
+comptime for k in [1, N + 1, 9] { ... }
+comptime for (i, j) in [(0, 2), (1, 3), (0, 1), (2, 3), (1, 2)] {
+    lo = min(v#i, v#j)
+    v#j = max(v#i, v#j)
+    v#i = lo
+}
+```
+
+`step` n'est pas un mot réservé, et le pas vaut au moins 1.
+
 **Choisir une branche : `comptime if`.** La condition est une expression constante, la branche
 prise est seule gardée, sans comparaison ni saut.
 
