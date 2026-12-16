@@ -44,12 +44,12 @@ static void prepare() {
     }
 }
 
-static double read(uint64_t n, uint64_t from) {
+template <class T> static T read(uint64_t n, uint64_t from) {
     prepare();
-    double sum = 0;
+    T sum = 0;
     for (uint64_t i = 0; i < n; i++) {
         const char *p = text + (from + i) * 32;
-        double v = 0;
+        T v = 0;
         std::from_chars(p, p + lengths[from + i], v);
         sum += v;
     }
@@ -84,10 +84,12 @@ static uint64_t write_printf(uint64_t n, uint64_t from) {
 
 extern "C" {
 
-double money(uint64_t n) { return read(n, 0); }
-double unit(uint64_t n) { return read(n, 8192); }
-double wide(uint64_t n) { return read(n, 16384); }
-double many(uint64_t n) { return read(n, 24576); }
+double money(uint64_t n) { return read<double>(n, 0); }
+double unit(uint64_t n) { return read<double>(n, 8192); }
+double wide(uint64_t n) { return read<double>(n, 16384); }
+double many(uint64_t n) { return read<double>(n, 24576); }
+float money_f32(uint64_t n) { return read<float>(n, 0); }
+float unit_f32(uint64_t n) { return read<float>(n, 8192); }
 double money_strtod(uint64_t n) { return read_strtod(n, 0); }
 double unit_strtod(uint64_t n) { return read_strtod(n, 8192); }
 double wide_strtod(uint64_t n) { return read_strtod(n, 16384); }

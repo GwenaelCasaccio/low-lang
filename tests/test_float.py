@@ -7,6 +7,7 @@ import re
 import shutil
 import struct
 from decimal import Decimal, localcontext
+from fractions import Fraction
 from pathlib import Path
 
 import pytest
@@ -129,6 +130,89 @@ def test_against_python(tmp_path: Path, target: str) -> None:
         calls = "".join(f'    ok = reads("{t}", {b}, {n})\n    assert(ok == 1)\n' for t, b, n in cases[k : k + 40])
         source += f'test "{k}" {{\n    var ok: u64\n{calls}}}\n'
     path = tmp_path / "float.cl"
+    path.write_text(source)
+    outcomes, diags, _ = testing.run(path, target=target)
+    assert not [d for d in diags if d.level is Level.ERROR], diags
+    assert len(outcomes) == (len(cases) + 39) // 40
+    assert all(o.ok for o in outcomes), [o for o in outcomes if not o.ok]
+
+
+HELPER_F32 = """import std.float
+fn reads(text: slice<u8>, want: u32, used: u64) -> u64 {
+    var (x: f32, n: u64) = float_parse_f32(text)
+    var v: [f32; 1]
+    v[0] = x
+    var b: ptr<u32> = ptr<u32>(&v[0])
+    if (b[0] == want && n == used) {
+        return 1
+    }
+    return 0
+}
+"""
+
+
+def _quanta(bits: int) -> int:
+    """A positive f32 counted in 2^-149, the smallest one."""
+    e, m = bits >> 23, bits & 0x7FFFFF
+    return (m | 0x800000) << (e - 1) if e else m
+
+
+def _nearest_f32(value: Fraction) -> int:
+    """The bits of the f32 nearest to value >= 0, rounded once, ties to even."""
+    n = int(value * 2**149)
+    k = max(0, n.bit_length() - 24)
+    low = (k << 23) + (n >> k)
+    if low >= 0x7F800000:
+        return 0x7F800000
+    middle = Fraction(_quanta(low) + _quanta(low + 1), 2)
+    above = value * 2**149 > middle or (value * 2**149 == middle and low & 1)
+    return low + above
+
+
+def _texts_f32() -> list[str]:
+    rnd = random.Random(13)
+    out = [
+        "0",
+        "-0",
+        "0.1",
+        "16777217",
+        "16777219",
+        "1e39",
+        "-1e39",
+        "1e-46",
+        "7.1e-46",
+        "1e999",
+        "3.4028235e38",
+        "1.5x",
+    ]
+    edges = [0, 1, 0x7FFFFF, 0x800000, 0x7F7FFFFF]  # the last: half way to infinity
+    for bits in [*edges, *(rnd.randrange(0x7F7FFFFF) for _ in range(40)), *(rnd.getrandbits(20) for _ in range(20))]:
+        twice = _quanta(bits) + (_quanta(bits + 1) if bits != 0x7F7FFFFF else 2**277)
+        digits = str(twice * 5**150)  # the middle, exactly: digits * 10^-150
+        out += [f"{digits}e-150", f"-{digits}0001e-154", f"{int(digits) * 10**4 - 1}e-154"]
+        out.append(f"{digits[:1]}.{digits[1:]}e{len(digits) - 151}")
+    return out
+
+
+@pytest.mark.skipif(shutil.which("cc") is None, reason="cc absent")
+@pytest.mark.parametrize("target", ["x86_64", "aarch64"])
+def test_f32_is_rounded_once(tmp_path: Path, target: str) -> None:
+    """Between two f32, the nearest f64 is not enough (#413): exactly between, then just beside."""
+    cases, twice_rounded = [], 0
+    for text in _texts_f32():
+        found = NUMBER.match(text)
+        assert found, text
+        want = _nearest_f32(abs(Fraction(found[0])))
+        once = abs(float(found[0]))
+        twice_rounded += once < 3.4e38 and struct.unpack("<I", struct.pack("<f", once))[0] != want
+        cases.append((text, want | (text[0] == "-") << 31, len(found[0])))
+    assert twice_rounded > 20  # the texts do tell the two apart
+    cases += [("inf", 0x7F800000, 3), ("-inf", 0xFF800000, 4), ("nan", 0x7FC00000, 3), ("x", 0, 0)]
+    source = HELPER_F32
+    for k in range(0, len(cases), 40):
+        calls = "".join(f'    ok = reads("{t}", {b}, {n})\n    assert(ok == 1)\n' for t, b, n in cases[k : k + 40])
+        source += f'test "{k}" {{\n    var ok: u64\n{calls}}}\n'
+    path = tmp_path / "float32.cl"
     path.write_text(source)
     outcomes, diags, _ = testing.run(path, target=target)
     assert not [d for d in diags if d.level is Level.ERROR], diags

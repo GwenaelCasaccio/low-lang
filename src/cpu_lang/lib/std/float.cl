@@ -1,8 +1,9 @@
-// std.float : un f64 lu dans un texte, exact, ou écrit au plus court (#286).
+// std.float : un f64 (ou un f32, #413) lu dans un texte, exact ; un f64 écrit au plus court (#286).
 //
 //   import std.float
 //   var (x: f64, used: u64) = float_parse(s)           // "-12.5e3 m" : -12500.0, 7 octets lus
 //   if (used == 0) { ... }                             // pas de nombre au début de s
+//   var (y: f32, k: u64) = float_parse_f32(s)          // le f32 le plus proche, arrondi une fois
 //   var buf: [u8; 32]                                  // FLOAT_BYTES
 //   var n: u64 = float_write(&buf[0], 0.1)             // "0.1", 3 octets ; relu : le même f64
 //
@@ -496,6 +497,57 @@ fn float_parse(s: slice<u8>) -> (f64, u64) {
     return tail _float_head(p, n, start, _float_load(&p[start]) ^ _NUM_ZEROS)
 }
 
+// Pareil, le f32 le plus proche du nombre écrit. Passer par le f64 le plus proche arrondit deux fois :
+// cela ne change le résultat que si ce f64 est exactement au milieu de deux f32. Alors le texte,
+// comparé à ce milieu, dit de quel côté il est.
+fn float_parse_f32(s: slice<u8>) -> (f32, u64) {
+    var p: ptr<u8> = s.ptr
+    var (x: f64, used: u64) = float_parse(s)
+    var bits: u64 = _float_to_bits(x)
+    var e: u64 = (bits >> 52) & 2047
+    var drop: u64 = 29                                           // les bits que f32 n'a pas
+    if (e < 897) {                                               // un f32 sous-normal, ou zéro
+        if (e < 873) {
+            return (f32(x), used)                                // moins de la moitié du plus petit
+        }
+        drop = 926 - e
+    }
+    var m: u64 = (bits & 4503599627370495) + 4503599627370496
+    if ((m << (64 - drop)) == 9223372036854775808) {
+        x = _float_aside(p, used, bits)
+    }
+    return (f32(x), used)
+}
+
+// Le texte p, used octets lus, contre le f64 de ces bits, le plus proche de lui : ce f64 s'il est
+// exact, sinon son voisin du côté du texte.
+fn _float_aside(p: ptr<u8>, used: u64, bits: u64) -> f64 {
+    var c: u8 = p[0]
+    var start: u64 = select(c == '-', 1, 0)
+    start = select(c == '+', 1, start)
+    var end: u64 = start
+    var q: i64 = 0
+    var after: i64 = 0                                           // 1 après le point
+    while (end < used) {
+        if (p[end] == '.') {
+            after = 1
+        } else {
+            if (u64(p[end]) - 48 > 9) {
+                break
+            }
+            q -= after
+        }
+        end += 1
+    }
+    if (end < used) {
+        var (x: i64, more: u64) = _float_exponent(p, used, end + 1)
+        q += x
+    }
+    var m: u64 = (bits & 4503599627370495) + 4503599627370496
+    var side: u64 = _float_against(&p[start], end - start, q, m, i64((bits >> 52) & 2047) - 1075)
+    return _float_of_bits(bits + side - 1)
+}
+
 // Au plus 8 octets
 fn _float_short(p: ptr<u8>, n: u64) -> (f64, u64) {
     if (n == 0) {
@@ -824,10 +876,24 @@ fn _float_big_shift(a: ptr<u64>, len: u64, k: u64) -> u64 {
 
 // Les chiffres de p (un point permis), le dernier fois 10^q, contre le milieu entre le f64 de ces
 // bits et le suivant : 1 au-dessus, ou dessus quand le suivant est le pair ; sinon 0.
+fn _float_above(p: ptr<u8>, n: u64, q: i64, bits: u64) -> u64 {
+    var e: i64 = i64(bits >> 52)
+    var m: u64 = bits & 4503599627370495
+    if (e == 0) {
+        e = 1
+    } else {
+        m += 4503599627370496
+    }
+    var side: u64 = _float_against(p, n, q, m * 2 + 1, e - 1076)
+    return (side + (bits & 1)) >> 1
+}
+
+// Les chiffres de p (un point permis), le dernier fois 10^q, contre m * 2^e : 0 en dessous, 1 égal,
+// 2 au-dessus.
 //
 // Au-delà de 800 chiffres, les suivants ne peuvent que départager une égalité : un 1 les remplace.
 // Les deux côtés ont alors moins de 2800 bits, 44 mots.
-fn _float_above(p: ptr<u8>, n: u64, q: i64, bits: u64) -> u64 {
+fn _float_against(p: ptr<u8>, n: u64, q: i64, m: u64, e: i64) -> u64 {
     var a: [u64; 64]
     var b: [u64; 64]
     var la: u64 = 0
@@ -859,38 +925,31 @@ fn _float_above(p: ptr<u8>, n: u64, q: i64, bits: u64) -> u64 {
         la = _float_big_mul(&a[0], la, 10, 1)
         q -= 1
     }
-    var e: i64 = i64(bits >> 52)
-    var m: u64 = bits & 4503599627370495
-    if (e == 0) {
-        e = 1
-    } else {
-        m += 4503599627370496
-    }
-    b[0] = m * 2 + 1                                             // le milieu : b * 2^(e - 1076)
+    b[0] = m
     var lb: u64 = 1
     if (q >= 0) {
         la = _float_big_pow5(&a[0], la, u64(q))
     } else {
         lb = _float_big_pow5(&b[0], lb, u64(0 - q))
     }
-    var two: i64 = q - e + 1076                                  // a * 2^two contre b
+    var two: i64 = q - e                                         // a * 2^two contre b
     if (two >= 0) {
         la = _float_big_shift(&a[0], la, u64(two))
     } else {
         lb = _float_big_shift(&b[0], lb, u64(0 - two))
     }
     if (la != lb) {
-        return select(la > lb, 1, 0)
+        return select(la > lb, 2, 0)
     }
     while (la > 0) {
         la -= 1
         var x: u64 = a[la]
         var y: u64 = b[la]
         if (x != y) {
-            return select(x > y, 1, 0)
+            return select(x > y, 2, 0)
         }
     }
-    return bits & 1
+    return 1
 }
 
 // --- écrire ---------------------------------------------------------------------------------
