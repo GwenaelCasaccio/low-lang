@@ -348,6 +348,18 @@ def magic_divisor(d: int) -> tuple[int, int, bool]:
     return (1 << 64) * ((1 << s) - d) // d + 1, s, True
 
 
+def magic_divisor_32(d: int) -> tuple[int, int] | None:
+    """(m, p), m < 2^32, with n // d == (n * m) >> (32 + p) for every n < 2^32; None when m needs
+    33 bits. The product fits in 64 bits."""
+    for p in range(32):
+        m = -(-(1 << (32 + p)) // d)
+        if m >= 1 << 32:
+            return None
+        if m * d - (1 << (32 + p)) <= 1 << p:
+            return m, p
+    return None
+
+
 DIV_REGS = frozenset({"rax", "rdx"})  # div / idiv: dividend in rdx:rax, quotient in rax, remainder in rdx
 
 

@@ -2838,6 +2838,9 @@ pour `u8`, `u16`, `u32`, `bool` ; signe pour `i8`, `i16`, `i32`. Chaque extensio
   par un nombre magique, comme gcc : `x / 10` devient `mov rax, 0xCCCCCCCCCCCCCCCD` /
   `mul x` / `shr rdx, 3` ; quand l'inverse demande 65 bits (7, 641…), la correction
   `((x - t) >> 1) + t` ; le reste, `x - q * d`. Signée, la division garde `idiv`.
+  aarch64 fait de même (#412) : `umulh` puis `lsr`, sans `udiv` ; pour 32 bits ou moins, un `mul`
+  par un nombre de 32 bits quand il suffit, deux instructions de moins pour le construire. Le
+  reste prend un `msub`. Signée, ou par une variable : `sdiv`, `udiv`.
 - **le diviseur n'est pas pipeliné** : son uop occupe p0 plusieurs cycles (6 pour `div r32`,
   10 pour `div r64`, 4 pour `vdivss`, 5 pour `vdivps ymm`). `scale_div` divise chaque élément :
   4 c/itér. ; `scale_mul` multiplie par l'inverse calculé une fois : 1 c/itér. `digits`
