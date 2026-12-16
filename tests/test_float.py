@@ -242,3 +242,17 @@ def test_a_wide_constant_is_not_an_undefined_register() -> None:
         "fn f(w: u64) -> u64 {\n    if (w - 1 < 9007199254740992) {\n        return 1\n    }\n    return 0\n}\n"
     )
     assert not diags
+
+
+@pytest.mark.parametrize(
+    ("call", "table"), [("string_write_u64(s, h, 7)", False), ("string_write_f64(s, h, 0.1)", True)]
+)
+def test_the_table_comes_with_the_floats_only(call: str, table: bool) -> None:
+    """std.string imports std.float: its 10 KB are there when a float is written (#419)."""
+    program = compile_ok(f"""import std.string
+fn f(s: ptr<String>, h: ptr<Heap>) -> bool {{
+    var ok: bool = {call}
+    return ok
+}}
+""")
+    assert any(g.name == "_FLOAT_POW5" for g in program.globals) == table

@@ -5,6 +5,7 @@
 //   string_init(&s)
 //   if (string_append(&s, &h, "total : ") == 0) { ... } // 0 : le tas refuse, s est intacte
 //   string_write_u64(&s, &h, 42)
+//   string_write_f64(&s, &h, 0.1)                      // au plus court, se relit exactement
 //   var t: slice<u8> = string_as_slice(&s)             // sans copie : std.str, std.hash...
 //   string_free(&s, &h)
 //
@@ -24,6 +25,7 @@
 
 import std.alloc
 import std.array
+import std.float
 import std.mem
 import std.num
 import std.option
@@ -132,6 +134,17 @@ fn string_write_i64(s: ptr<String>, h: ptr<Heap>, x: i64) -> bool {
     var len: u64 = s[0].bytes.len
     var data: ptr<u8> = s[0].bytes.data
     s[0].bytes.len = len + num_write_i64(&data[len], x)
+    return 1
+}
+
+// x au plus court, à la fin : "0.1", "100.0", "1e22" (voir std.float)
+fn string_write_f64(s: ptr<String>, h: ptr<Heap>, x: f64) -> bool {
+    if (vec_reserve(u8, &s[0].bytes, h, FLOAT_BYTES) == 0) {
+        return 0
+    }
+    var len: u64 = s[0].bytes.len
+    var data: ptr<u8> = s[0].bytes.data
+    s[0].bytes.len = len + float_write(&data[len], x)
     return 1
 }
 
@@ -299,6 +312,13 @@ fn small_write_u64(s: ptr<SmallString>, h: ptr<Heap>, x: u64) -> bool {
 fn small_write_i64(s: ptr<SmallString>, h: ptr<Heap>, x: i64) -> bool {
     var text: [u8; 24]
     var n: u64 = num_write_i64(&text[0], x)
+    var ok: bool = small_append(s, h, &text[0], n)
+    return ok
+}
+
+fn small_write_f64(s: ptr<SmallString>, h: ptr<Heap>, x: f64) -> bool {
+    var text: [u8; 32]
+    var n: u64 = float_write(&text[0], x)
     var ok: bool = small_append(s, h, &text[0], n)
     return ok
 }
@@ -536,4 +556,37 @@ test "le tas refuse : la chaîne est intacte" {
     assert(ok == 0)
     var same: bool = _small_is(&w, "court")
     assert(same == 1)
+}
+
+test "Un flottant écrit à la fin, et relu" {
+    var h: Heap
+    heap_init(&h, 1 << 20)
+    var s: String
+    string_init(&s)
+    var w: SmallString
+    small_init(&w)
+    var ok: bool = string_append(&s, &h, "x = ")
+    ok = string_write_f64(&s, &h, 0.1)
+    assert(ok == 1)
+    var same: bool = _string_is(&s, "x = 0.1")
+    assert(same == 1)
+    ok = small_write_f64(&w, &h, 1234.5)
+    ok = small_append(&w, &h, " ")
+    ok = small_write_f64(&w, &h, 100.0)
+    same = _small_is(&w, "1234.5 100.0")
+    assert(same == 1)
+    var x: f64 = 1.0
+    for (var i: u64 = 0; i < 200; i += 1) {              // la chaîne grandit plusieurs fois
+        x = x / 3.0
+        var from: u64 = s.bytes.len
+        ok = string_write_f64(&s, &h, x)
+        assert(ok == 1)
+        var data: ptr<u8> = s.bytes.data
+        var (y: f64, used: u64) = float_parse(&data[from], s.bytes.len - from)
+        assert(y == x)
+        assert(used == s.bytes.len - from)
+    }
+    string_free(&s, &h)
+    small_free(&w, &h)
+    heap_release(&h)
 }

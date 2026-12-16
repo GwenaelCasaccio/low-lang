@@ -38,7 +38,7 @@ def _program(source: str, core: str) -> Program:
 def test_the_library_tests(target: str) -> None:
     outcomes, diags, _ = testing.run(STRING, target=target)
     assert not [d for d in diags if d.level is Level.ERROR], diags
-    assert len(outcomes) == 5
+    assert len(outcomes) == 6
     assert all(o.ok for o in outcomes), [o for o in outcomes if not o.ok]
 
 
