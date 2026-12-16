@@ -1096,7 +1096,10 @@ fn _float_digits9(out: ptr<u8>, neg: u64, d: u64, k: i64) -> u64 {
     var mid: u64 = _num_digits8(d - first * 100000000)
     var n: u64 = 9 - (_float_lead(mid) >> 3)                     // sans les 0 de la fin
     out = &out[neg]
-    return tail _float_place(out, neg, n, k + 8 - i64(less + short), first + 48, mid + _NUM_ZEROS, _NUM_ZEROS)
+    k += 8 - i64(less + short)
+    first += 48
+    mid += _NUM_ZEROS
+    return tail _float_place(out, neg, n, k, first, mid, _NUM_ZEROS)
 }
 
 fn _float_write_rare(out: ptr<u8>, mant: u64, exp: u64, neg: u64) -> u64 {
@@ -1194,7 +1197,10 @@ fn _float_layout(out: ptr<u8>, neg: u64, d: u64, e: i64) -> u64 {
     if (last == 0) {
         n = 9 - (_float_lead(mid) >> 3)
     }
-    return tail _float_place(out, neg, n, e, first + 48, mid + _NUM_ZEROS, last + _NUM_ZEROS)
+    mid += _NUM_ZEROS
+    last += _NUM_ZEROS
+    first += 48
+    return tail _float_place(out, neg, n, e, first, mid, last)
 }
 
 // Les n premiers des 17 chiffres first, mid et last, en texte, et le point
