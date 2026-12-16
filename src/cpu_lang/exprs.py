@@ -2057,7 +2057,7 @@ class Lowerer:
                     raise self.fail(f"'{e}': {what} lit rdx:rax et écrit rax, rdx)")
                 if t.cls is RegClass.VEC and op == "%":
                     raise self.fail("'%' : entiers seulement")
-                if t.name == "bool" and op not in ("&", "|", "^"):
+                if t.name == "bool" and op not in ("", "&", "|", "^"):  # "": p[i] = b
                     raise self.fail(f"bool: seulement &, |, ^ (pas '{op}')")
                 if t.elem in INT_LANES and op not in ("", "+", "-", "&", "|", "^") and (op, t.elem) != ("*", "i32"):
                     raise self.fail(
@@ -2101,7 +2101,8 @@ class Lowerer:
         if (inside := array_field(bt.pointee, field)) is not None:
             if inside[0] in STRUCTS and not whole:
                 inner = ", ".join(STRUCTS[inside[0]])
-                raise self.fail(f"'{base}.{field}' est une struct {inside[0]} : choisis un champ ({inner})")
+                shown = (field or "").replace(INSIDE, "[...]")
+                raise self.fail(f"'{base}[...].{shown}' est une struct {inside[0]} : choisis un champ ({inner})")
             return inside
         if bt.pointee in STRUCTS:
             fields = STRUCTS[bt.pointee]
