@@ -20,7 +20,7 @@ fn _each(p: ptr<u8>, n: u64, len: u64) -> u64 {
 @data(n = 4096, s.len = 32768, s = uniform(0, 255))
 @expect(golden_cove: vs_c <= 1.6)
 @expect(gracemont: vs_c <= 1.5)
-@expect(neoverse_n2: vs_c <= 2)
+@expect(neoverse_n2: vs_c <= 1.75)
 fn hash_8(s: slice<u8>, n: u64) -> u64 {
     return _each(s.ptr, n, 8)
 }
@@ -28,7 +28,7 @@ fn hash_8(s: slice<u8>, n: u64) -> u64 {
 @data(n = 4096, s.len = 32768, s = uniform(0, 255))
 @expect(golden_cove: vs_c <= 1.6)
 @expect(gracemont: vs_c <= 1.5)
-@expect(neoverse_n2: vs_c <= 2)
+@expect(neoverse_n2: vs_c <= 1.75)
 fn hash_16(s: slice<u8>, n: u64) -> u64 {
     return _each(s.ptr, n, 16)
 }
@@ -36,7 +36,7 @@ fn hash_16(s: slice<u8>, n: u64) -> u64 {
 @data(n = 4096, s.len = 32768, s = uniform(0, 255))
 @expect(golden_cove: vs_c <= 2)
 @expect(gracemont: vs_c <= 1.6)
-@expect(neoverse_n2: vs_c <= 2.2)
+@expect(neoverse_n2: vs_c <= 1.7)
 fn hash_32(s: slice<u8>, n: u64) -> u64 {
     return _each(s.ptr, n, 32)
 }
@@ -112,7 +112,7 @@ fn _look(m: ptr<Map<Str, u64>>, n: u64, from: u64) -> u64 {
 @data(n = 8192, keep = 1)
 @expect(golden_cove: vs_c <= 1.3)
 @expect(gracemont: vs_c <= 0.9)
-@expect(neoverse_n2: vs_c <= 1.5)
+@expect(neoverse_n2: vs_c <= 1.2)
 fn str_hit(n: u64) -> u64 {
     return _look(_words(), n, 0)
 }
@@ -120,7 +120,7 @@ fn str_hit(n: u64) -> u64 {
 @data(n = 8192, keep = 1)
 @expect(golden_cove: vs_c <= 1)
 @expect(gracemont: vs_c <= 0.6)
-@expect(neoverse_n2: vs_c <= 1.2)
+@expect(neoverse_n2: vs_c <= 0.91)
 fn str_miss(n: u64) -> u64 {
     return _look(_words(), n, 4096)
 }

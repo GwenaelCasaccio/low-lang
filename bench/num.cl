@@ -60,7 +60,7 @@ fn _read(n: u64, from: u64) -> u64 {
 @data(n = 2048, keep = 1)
 @expect(golden_cove: vs_c <= 1.2)
 @expect(gracemont: vs_c <= 1.2)
-@expect(neoverse_n2: vs_c <= 0.85)
+@expect(neoverse_n2: vs_c <= 0.81)
 fn write_short(n: u64) -> u64 {
     return _write(n, 0)
 }
@@ -68,7 +68,7 @@ fn write_short(n: u64) -> u64 {
 @data(n = 2048, keep = 1)
 @expect(golden_cove: vs_c <= 0.85)
 @expect(gracemont: vs_c <= 0.95)
-@expect(neoverse_n2: vs_c <= 0.85)
+@expect(neoverse_n2: vs_c <= 0.74)
 fn write_eight(n: u64) -> u64 {
     return _write(n, 2048)
 }
@@ -76,7 +76,7 @@ fn write_eight(n: u64) -> u64 {
 @data(n = 2048, keep = 1)
 @expect(golden_cove: vs_c <= 1.1)
 @expect(gracemont: vs_c <= 1.15)
-@expect(neoverse_n2: vs_c <= 1.5)
+@expect(neoverse_n2: vs_c <= 1.03)
 fn write_mixed(n: u64) -> u64 {
     return _write(n, 4096)
 }
@@ -84,7 +84,7 @@ fn write_mixed(n: u64) -> u64 {
 @data(n = 2048, keep = 1)
 @expect(golden_cove: vs_c <= 0.9)
 @expect(gracemont: vs_c <= 1.05)
-@expect(neoverse_n2: vs_c <= 1.8)
+@expect(neoverse_n2: vs_c <= 0.96)
 fn write_long(n: u64) -> u64 {
     return _write(n, 6144)
 }
@@ -92,7 +92,7 @@ fn write_long(n: u64) -> u64 {
 @data(n = 2048, keep = 1)
 @expect(golden_cove: vs_c <= 1.35)
 @expect(gracemont: vs_c <= 1.5)
-@expect(neoverse_n2: vs_c <= 1.75)
+@expect(neoverse_n2: vs_c <= 1.64)
 fn read_short(n: u64) -> u64 {
     return _read(n, 0)
 }
@@ -100,7 +100,7 @@ fn read_short(n: u64) -> u64 {
 @data(n = 2048, keep = 1)
 @expect(golden_cove: vs_c <= 0.8)
 @expect(gracemont: vs_c <= 1.35)
-@expect(neoverse_n2: vs_c <= 0.9)
+@expect(neoverse_n2: vs_c <= 0.81)
 fn read_eight(n: u64) -> u64 {
     return _read(n, 2048)
 }
@@ -108,7 +108,7 @@ fn read_eight(n: u64) -> u64 {
 @data(n = 2048, keep = 1)
 @expect(golden_cove: vs_c <= 0.95)
 @expect(gracemont: vs_c <= 1.25)
-@expect(neoverse_n2: vs_c <= 1.65)
+@expect(neoverse_n2: vs_c <= 1.45)
 fn read_mixed(n: u64) -> u64 {
     return _read(n, 4096)
 }
@@ -116,7 +116,7 @@ fn read_mixed(n: u64) -> u64 {
 @data(n = 2048, keep = 1)
 @expect(golden_cove: vs_c <= 1)
 @expect(gracemont: vs_c <= 1.25)
-@expect(neoverse_n2: vs_c <= 1.2)
+@expect(neoverse_n2: vs_c <= 1.05)
 fn read_long(n: u64) -> u64 {
     return _read(n, 6144)
 }
