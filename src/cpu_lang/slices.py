@@ -59,6 +59,12 @@ def len_name(name: str) -> str:
     return f"{name}_len"
 
 
+def split(name: str) -> tuple[str, str]:
+    """`a.len` -> (a, len), `a` -> (a, ''): a itself may hold dots (`words.1.a`, a fused generator)."""
+    base, dot, part = name.rpartition(".")
+    return (base, part) if dot and part in ("ptr", "len") else (name, "")
+
+
 def rewrite(module: s.Module) -> s.Module:
     """Every slice of the module as its two parts. Raises SliceError (the first error found)."""
     sigs = module.signatures()
@@ -410,7 +416,7 @@ class _Fn:
             start = cond.lhs
             if init is not None:
                 start = init.value if isinstance(init, s.Assign) and init.target == cond.lhs and not init.op else None
-            names = {n.ident.partition(".")[0] for n in _nodes(hi) if isinstance(n, s.Name)}
+            names = {split(n.ident)[0] for n in _nodes(hi) if isinstance(n, s.Name)}
             if any(_writes(body, n) for n in names):
                 why = f"{hi} change dans la boucle"
             before = _before_write(body, var)
@@ -498,8 +504,8 @@ class _Fn:
         return callee is not None and elem(callee.ret) is not None
 
     def part(self, name: str) -> tuple[str, str] | None:
-        base, _, part = name.partition(".")
-        return (base, part) if base in self.slices and part in ("ptr", "len") else None
+        base, part = split(name)
+        return (base, part) if part and base in self.slices else None
 
     # slice values: (pointer expression, length expression)
 
@@ -579,7 +585,7 @@ class _Fn:
             case s.Index(base, index, _):
                 b = self.part(base)
                 if base in self.slices or (b is not None and b[1] == "ptr"):
-                    return replace(e, base=ptr_name(base.partition(".")[0]), index=self.expr(index, line))
+                    return replace(e, base=ptr_name(base if b is None else b[0]), index=self.expr(index, line))
             case s.MemTerm(name=name) if name is not None and (part := self.part(name)) is not None:
                 base, which = part
                 if which == "len":

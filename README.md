@@ -1133,7 +1133,8 @@ total:
   l'instance `iota__u32`.
 - **Refusé :**
   - un `yield` hors d'un `gen fn` ;
-  - un type rendu qui ne tient pas en registre (rends un pointeur) ;
+  - un type rendu qui ne tient pas en registre (rends un pointeur) ; une tranche est acceptée,
+    sauf par `next(&g)` ;
   - un générateur appelé comme une fonction (`var s: u64 = range(0, n)`) ;
   - `for (x in f(...))` quand `f` n'est pas un générateur.
 

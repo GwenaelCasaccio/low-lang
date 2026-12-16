@@ -447,7 +447,7 @@ def _renamed[T](node: T, names: dict[str, str]) -> T:
             node = dataclasses.replace(node, name=names[n])
         case s.Label(name=n) if n in names:
             return dataclasses.replace(node, name=names[n])
-        case s.Index(base=b) if b in names:
+        case s.Index(base=b) | s.Range(base=b) if b in names:
             node = dataclasses.replace(node, base=names[b])
         case s.Masked(mask=m) if m in names:
             node = dataclasses.replace(node, mask=names[m])
