@@ -2258,6 +2258,10 @@ fonction appelée. `examples/nest.cl` (y = A · x, 64 lignes de 1024 floats) :
 `a += n` sur un pointeur typé, `n` variable, avance de `n` éléments en une instruction
 (`lea a, [a + n*4]`).
 
+`a + n`, `a - n` et `b - a` sont refusés sur un pointeur typé ou un tableau : des octets ou des
+éléments ? Le texte le dit, `&a[n]` (ou `&a[-1]`) pour des éléments, `ptr<f32>(u64(a) + n)` et
+`u64(b) - u64(a)` pour des octets. Un `ptr` sans type n'a pas d'éléments et compte en octets.
+
 ### GEMM complet : empaquetage et boucles de blocs
 
 `examples/gemm_blocked.cl` met le micro-noyau 6 × 2 dans un GEMM complet

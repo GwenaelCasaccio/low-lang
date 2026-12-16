@@ -135,7 +135,7 @@ BORROWER = SCALE + "\nfn read(p: ptr<f32>) -> f32 {\n    var x: f32 = p[0]\n    
         ("fn f(d: mut ptr<f32>) -> ptr<f32> {\n    return d\n}", "d est emprunté (mut) par f : il ne s'échappe pas"),
         ("fn f(d: mut ptr<f32>) {\n    var q: ptr<f32> = d\n    q[0] = 1.0\n}", "d est emprunté (mut) par f"),
         ("fn f(d: mut ptr<f32>) -> f32 {\n    var x: f32 = read(d)\n    return x\n}", "ni passé sans mut"),
-        ("fn f(d: mut ptr<f32>) {\n    d = d + 8\n}", "d est emprunté (mut) : il ne bouge pas ; indexe-le, d[i]"),
+        ("fn f(d: mut ptr<f32>) {\n    d += 8\n}", "d est emprunté (mut) : il ne bouge pas ; indexe-le, d[i]"),
         ("fn f(d: mut u64) {\n    d = 1\n}", "f : d: mut u64 : seul un pointeur s'emprunte"),
     ],
 )  # fmt: skip

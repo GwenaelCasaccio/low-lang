@@ -45,7 +45,7 @@ fn fill(p: ptr<u64>, n: u64, v: u64) {
         return
     }
     p[0] = v
-    return tail fill(p + 8, n - 1, v + 1)
+    return tail fill(&p[1], n - 1, v + 1)
 }
 
 test "les appels terminaux" {

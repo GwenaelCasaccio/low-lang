@@ -11,6 +11,7 @@ from typing import Annotated
 
 import typer
 from rich.console import Console
+from rich.markup import escape
 from rich.text import Text
 
 from cpu_lang import advise as advise_mod
@@ -81,12 +82,12 @@ def _load(
     try:
         module = parser.parse(path.read_text(), expand=False, base=path.parent, overflow_check=overflow_check)
     except parser.ParseError as e:
-        err.print(f"[bold]{path}:{e.line}:{e.column}:[/] [bold red]erreur:[/] {e.args[0].split(': ', 1)[-1]}")
+        err.print(f"[bold]{path}:{e.line}:{e.column}:[/] [bold red]erreur:[/] {escape(e.args[0].split(': ', 1)[-1])}")
         raise typer.Exit(2) from e
     try:
         machine = select(module.target, target)
     except TargetError as e:
-        err.print(f"[bold red]erreur:[/] {e}")
+        err.print(f"[bold red]erreur:[/] {escape(str(e))}")
         raise typer.Exit(2) from e
     written = module.uarch if module.uarch in UARCHS and UARCHS[module.uarch].isa == machine.name else None
     key = uarch_key or written or DEFAULTS[machine.name]  # `uarch golden_cove` in a file compiled for aarch64: N2
@@ -110,10 +111,10 @@ def _load(
             module = dataclasses.replace(module, functions=[*module.functions, *start])
         _LIBC[path] = (nolibc.libc_users(module), added)
     except nolibc.EntryError as e:
-        err.print(f"[bold]{path}:[/] [bold red]erreur:[/] {e}")
+        err.print(f"[bold]{path}:[/] [bold red]erreur:[/] {escape(str(e))}")
         raise typer.Exit(2) from e
     except parser.ParseError as e:
-        err.print(f"[bold]{path}:{e.line}:{e.column}:[/] [bold red]erreur:[/] {e.args[0].split(': ', 1)[-1]}")
+        err.print(f"[bold]{path}:{e.line}:{e.column}:[/] [bold red]erreur:[/] {escape(e.args[0].split(': ', 1)[-1])}")
         raise typer.Exit(2) from e
     keep = frozenset({function} if function else ())  # -f may name an imported function
     program, diags = sema.analyze(module, avx512=ua.avx512, target=machine, keep=keep)
@@ -197,7 +198,7 @@ def expand_cmd(
     try:
         expansion = expand.Expansion(file)
     except parser.ParseError as e:
-        err.print(f"[bold red]erreur:[/] {file}:{e}")
+        err.print(f"[bold red]erreur:[/] {file}:{escape(str(e))}")
         raise typer.Exit(1) from e
     if any(d.level is Level.ERROR for d in expansion.diagnostics):
         print_diagnostics(err, expansion.diagnostics, str(file))
@@ -294,7 +295,7 @@ def test_cmd(
                 file, uarch_avx512=ua.avx512, target=target, overflow_check=overflow_check, guard=not no_guard
             )
     except (testing.TestError, parser.ParseError) as e:
-        err.print(f"[bold red]erreur:[/] {e}")
+        err.print(f"[bold red]erreur:[/] {escape(str(e))}")
         raise typer.Exit(2) from e
     print_diagnostics(err, diags, str(file))
     if any(d.level is Level.ERROR for d in diags):
@@ -438,7 +439,7 @@ def sim(  # noqa: PLR0917 - typer maps parameters to CLI options
                     try:
                         other = mca.compare(loop, report.body, core)
                     except mca.McaError as e:
-                        err.print(f"[yellow]comparaison impossible:[/] {e}")
+                        err.print(f"[yellow]comparaison impossible:[/] {escape(str(e))}")
                 print_loop(console, report, timeline_iters=timeline, mca=other)
                 failed |= report.failed
     same: list[equivalence.Compared] = []
@@ -498,7 +499,7 @@ def advise(
         try:
             found = advise_mod.evaluate(file, ua, kinds=set(only) if only else None)
         except advise_mod.AdviseError as e:
-            err.print(f"[bold red]erreur:[/] {e}")
+            err.print(f"[bold red]erreur:[/] {escape(str(e))}")
             raise typer.Exit(1) from e
     if apply is not None:
         if apply > len(found):
@@ -564,10 +565,10 @@ def profile(  # noqa: PLR0917 - typer maps parameters to CLI options
                     programs[core.key], file, core, function=function, args=ctx.args, cpu=cpu, top=top
                 )
         except profile_mod.ProfileError as e:
-            err.print(f"[bold red]erreur:[/] {e}")
+            err.print(f"[bold red]erreur:[/] {escape(str(e))}")
             raise typer.Exit(1) from e
         except bench_mod.BenchError as e:
-            err.print(f"[bold red]erreur:[/] {e}")
+            err.print(f"[bold red]erreur:[/] {escape(str(e))}")
             raise typer.Exit(2) from e
         report.print_profile(console, prof, file, top=top)
 
@@ -683,9 +684,9 @@ def bench(  # noqa: PLR0917 - typer maps parameters to CLI options
                         )
             except bench_mod.BenchError as e:
                 if function is not None or method == "pmu":
-                    err.print(f"[bold red]erreur:[/] {e}")
+                    err.print(f"[bold red]erreur:[/] {escape(str(e))}")
                     raise typer.Exit(1) from e
-                err.print(f"[dim]{fn.name} : non mesurée ({e})[/]")
+                err.print(f"[dim]{fn.name} : non mesurée ({escape(str(e))})[/]")
     same = _measured_same_as(programs, cores, wholes, reps=reps or 20, trials=trials or 10)
     versus: list[against_mod.Against] = []
     wrong: list[str] = []  # --against: another result than C, so nothing to time
@@ -779,11 +780,14 @@ def _measured_against(
                         own, fn, core, reference, reps=reps, trials=trials, rounds=against_mod.ROUNDS, cpu=cpu
                     )
             except bench_mod.ValuesDifferError as e:
-                err.print(f"[bold red]erreur:[/] {fn.name} ne calcule pas ce que calcule C : {e}", highlight=False)
+                err.print(
+                    f"[bold red]erreur:[/] {fn.name} ne calcule pas ce que calcule C : {escape(str(e))}",
+                    highlight=False,
+                )
                 wrong.append(fn.name)
                 continue
             except bench_mod.BenchError as e:
-                err.print(f"[dim]{fn.name} : non mesurée ({e})[/]")
+                err.print(f"[dim]{fn.name} : non mesurée ({escape(str(e))})[/]")
                 continue
             contracts = against_mod.contracts_for(fn.vs_c, core.key) if real is None else ()
             out.append(against_mod.Against(fn.name, real or core.name, core.key, mine, theirs, fast, contracts))
@@ -826,7 +830,7 @@ def _measured_same_as(
                                 ).cycles_per_call
                             )
             except bench_mod.BenchError as e:
-                err.print(f"[bold red]erreur:[/] {ref.name}, la référence de {r.function} : {e}")
+                err.print(f"[bold red]erreur:[/] {ref.name}, la référence de {r.function} : {escape(str(e))}")
                 raise typer.Exit(1) from e
             out.append(equivalence.measured(r.function, ref.name, core.name, min(mine), min(theirs)))
     return out
@@ -869,7 +873,7 @@ def calibrate(
                 ua, measure, lambda p: status.update(f"mesure de la sonde {p.name} sur le CPU réel...")
             )
     except bench_mod.BenchError as e:
-        err.print(f"[bold red]erreur:[/] {e}")
+        err.print(f"[bold red]erreur:[/] {escape(str(e))}")
         raise typer.Exit(1) from e
     console.print(report.calibration_table(estimates, ua))
     console.print(
@@ -975,6 +979,6 @@ def explore(
     try:
         points = ex.explore(module, function, ex.parse_grid(sets), ua, per=per)
     except ex.ExploreError as e:
-        err.print(f"[bold red]erreur:[/] {e}")
+        err.print(f"[bold red]erreur:[/] {escape(str(e))}")
         raise typer.Exit(2) from e
     console.print(report.explore_table(function, points, ua))

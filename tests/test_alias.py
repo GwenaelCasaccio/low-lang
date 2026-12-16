@@ -12,7 +12,7 @@ global H: [u64; 64]
 
 fn f(a: ptr<u64>, b: ptr<u64>, c: ptr<u64> noalias, x: ptr<f32>, bytes: ptr<u8>, raw: ptr) {
     var loc: [u64; 8]
-    var p: ptr<u64> = a + 8
+    var p: ptr<u64> = &a[1]
     a[0] = b[0] + c[0] + G[0] + H[0] + loc[0] + p[0] + u64(x[0]) + u64(bytes[0])
 }
 
