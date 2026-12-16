@@ -51,6 +51,7 @@ from cpu_lang.comptime import (
     decided,
     limits_of,
     map_nodes,
+    size_text,
     type_names,
     unsized,
 )
@@ -569,6 +570,7 @@ def _union_instances(module: s.Module, types: frozenset[str]) -> s.Module:
             )
     if not generic:
         return dataclasses.replace(module, generic_uses=[])
+    consts = constants(module)
     made: dict[str, s.Struct] = {}
     head = re.compile(r"(?<![A-Za-z0-9_])(" + "|".join(map(re.escape, generic)) + r")<")
     bare = re.compile(r"(?<![A-Za-z0-9_.])(" + "|".join(map(re.escape, generic)) + r")(?![A-Za-z0-9_<.])")
@@ -577,8 +579,16 @@ def _union_instances(module: s.Module, types: frozenset[str]) -> s.Module:
         g = generic[name]
         shown = f"{name}<{', '.join(made[a].instance or a if a in made else a for a in args)}>"
         if len(args) != len(g.params):
-            raise GenericError(f"{shown} : {name} prend {len(g.params)} type(s) ({', '.join(g.params)})", line)
-        for a in args:
+            what = "type(s)" if not g.numbers else "paramètre(s)"
+            raise GenericError(f"{shown} : {name} prend {len(g.params)} {what} ({', '.join(g.params)})", line)
+        numbers = dict(g.numbers)
+        args = [
+            number(shown, p, numbers[p], a, line) if p in numbers else a for p, a in zip(g.params, args, strict=True)
+        ]
+        shown = f"{name}<{', '.join(made[a].instance or a if a in made else a for a in args)}>"
+        for p, a in zip(g.params, args, strict=True):
+            if p in numbers:
+                continue
             if re.fullmatch(r"\w+", a) and a not in types and a not in made:
                 raise GenericError(f"{shown} : '{a}' n'est pas un type", line)
         new = f"{name}__{'_'.join(re.sub(r'\W+', '_', a).strip('_') for a in args)}"
@@ -589,17 +599,44 @@ def _union_instances(module: s.Module, types: frozenset[str]) -> s.Module:
             mapping = dict(zip(g.params, args, strict=True))
             made[new] = g  # placeholder: a union that holds itself is caught by the layout
             fields = tuple(
-                (n, k if n == "tag" else kind(words.sub(lambda m: mapping[m.group(1)], k), line)) for n, k in g.fields
+                (n, k if n == "tag" else sized(kind(words.sub(lambda m: mapping[m.group(1)], k), line), shown, n, line))
+                for n, k in g.fields
             )
             made[new] = dataclasses.replace(g, name=new, fields=fields, params=(), instance=shown)
         return new
+
+    def number(shown: str, p: str, kind: str, a: str, line: int) -> str:
+        """`Ring<8>`, `Ring<N>`: the value of `comptime N: u64`."""
+        n = int(a) if a.isdigit() else consts.get(a)
+        if n is None:
+            raise GenericError(f"{shown} : {p} est un {kind} : un nombre ou une const ('{a}')", line)
+        limits = limits_of(kind)
+        assert limits is not None
+        if not limits[0] <= n <= limits[1]:
+            raise GenericError(f"{shown} : {p} = {n} ne tient pas dans {kind}", line)
+        return str(n)
+
+    def sized(k: str, shown: str, field: str, line: int) -> str:
+        """`[u64; 8 * 2]`, the field of an instance: its count."""
+        if not k.startswith("["):
+            return k
+        elem, _, count = k[1:-1].rpartition("; ")
+        try:
+            n = size_text(count, consts, line)
+        except ComptimeError as e:
+            raise GenericError(f"{shown} : champ '{field}' : {e}", line) from None
+        if n < 1:
+            raise GenericError(f"{shown} : champ '{field}' de {n} élément(s)", line)
+        return f"[{elem}; {n}]"
 
     def kind(text: str, line: int) -> str:
         """`ptr<Option<u64>>` -> `ptr<Option__u64>`: the innermost first."""
         if (m := bare.search(text)) is not None:
             g = generic[m.group(1)]
             raise GenericError(
-                f"'{text}' : {g.name} est générique, écris {g.name}<{', '.join(g.params)}> avec des types", line
+                f"'{text}' : {g.name} est générique, écris {g.name}<{', '.join(g.params)}> avec "
+                + ("des valeurs" if len(g.numbers) == len(g.params) else "des types"),
+                line,
             )
         while (m := head.search(text)) is not None:
             depth, end = 1, m.end()
