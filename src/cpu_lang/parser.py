@@ -1476,6 +1476,24 @@ class _ToSyntax(Transformer[Token, s.Module]):
                 f"pour {len(names)} noms", meta.line, meta.column)  # fmt: skip
         return s.ComptimeFor(names[0], s.Imm(0), s.Imm(len(rows)), body, meta.line, others=names[1:], items=rows)
 
+    def comptime_fields(self, meta: Meta, ch: list[Any]) -> s.ComptimeFor:
+        var, over, body = ch
+        if not isinstance(over, s.FnCall) or over.fn != "fields" or len(over.args) != 1:
+            raise ParseError(f"comptime for {var} in {over} : un intervalle (0..n), une liste ([1, 5]) ou fields(P)",
+                             meta.line, meta.column)  # fmt: skip
+        return s.ComptimeFor(str(var), s.Imm(0), s.Imm(0), body, meta.line, of=str(over.args[0]))
+
+    def field_kind(self, meta: Meta, ch: list[Token]) -> str:
+        return f"type_of({ch[0]})"
+
+    def field_place(self, meta: Meta, ch: list[Any]) -> s.FnCall:
+        name, *args = ch
+        args = [a for a in args if a is not None]
+        if str(name) != "field" or len(args) != 2:
+            raise ParseError(f"{name}({', '.join(map(str, args))}) : un appel n'est pas une place, on n'y écrit pas "
+                             "(sauf field(p, f), f un champ)", meta.line, meta.column)  # fmt: skip
+        return s.FnCall("field", tuple(args))
+
     def cnames(self, meta: Meta, ch: list[Token]) -> tuple[str, ...]:
         return tuple(str(t) for t in ch)
 
@@ -1643,6 +1661,7 @@ def expand_module(module: s.Module, machine: variants.Machine | None = None) -> 
         enums,
         evaluate,
         exprs,
+        fieldloops,
         generators,
         generics,
         memunions,
@@ -1656,6 +1675,7 @@ def expand_module(module: s.Module, machine: variants.Machine | None = None) -> 
     evaluate.register(module)
     try:
         evaluate.check(module)
+        module = fieldloops.expand(module)  # fields(P): before the comptime if, which may ask type_of(f)
         module = decide(module, frozenset(exprs.TYPES))  # comptime if: before any check of the branch not taken
         module = generics.instantiate(module, frozenset(exprs.TYPES))  # first: then only functions
         module = distinct.resolve(module)  # what follows sees only the base types

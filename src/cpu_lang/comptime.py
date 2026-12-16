@@ -82,6 +82,8 @@ def constant(e: s.Expr, env: Env, line: int) -> int:
                 raise ComptimeError(f"'{ident}' n'est pas une constante comptime", line)
             case s.FnCall(("size_of" | "align_of") as fn, (s.Name(kind),)):
                 return size(fn, kind, line)
+            case s.FnCall("offset_of", (s.Name(place),)):
+                return offset(place, line)
             case s.FnCall(fn, args) if fn in evaluate.FUNCTIONS:
                 return run(fn, args, line)
             case s.FnCall(fn) if fn in evaluate.OTHERS:
@@ -127,6 +129,16 @@ def size(fn: str, kind: str, line: int) -> int:
     if (known := exprs.size_and_align(kind)) is None:
         raise ComptimeError(f"{fn}({kind}) : un type (u32, f64, ptr<T>, une struct ou une union)", line)
     return known[0 if fn == "size_of" else 1]
+
+
+def offset(place: str, line: int) -> int:
+    """`offset_of(f)`, written P.x (fieldloops.py)."""
+    from cpu_lang import exprs  # noqa: PLC0415  (exprs imports this module)
+
+    struct, _, field = place.partition(".")
+    if (known := exprs.field_at(struct, field)) is None:
+        raise ComptimeError(f"offset_of({place}) : un champ de `comptime for f in fields(P)`", line)
+    return known[1]
 
 
 _TESTS: dict[str, Callable[[int, int], bool]] = {
@@ -212,12 +224,16 @@ def decide(module: s.Module, builtin: frozenset[str] | None = None) -> s.Module:
     """Each `comptime if` whose condition is known from the `const` and the types: its branch
     alone stays. The others (a planning constant, the k of a `comptime for`) wait for _block.
     `builtin`: the only types whose size is known yet, the structs not laid out."""
+    from cpu_lang import fieldloops  # noqa: PLC0415  (it imports this module)
+
     consts, types = constants(module), type_names(module, builtin or frozenset())
     functions = []
     for f in module.functions:
         body = asked(f.body, final=False) if not any(p.generic for p in f.params) else f.body
         try:
             body = decided(body, consts, builtin, types, sure=not any(p.generic for p in f.params))
+            if not any(p.generic for p in f.params):
+                fieldloops.refuse(body)
         except RefusedError as e:
             raise RefusedError(f"{f.name} : {e}", e.line) from None
         functions.append(dataclasses.replace(f, body=body))
@@ -234,7 +250,7 @@ def unsized(node: object, builtin: frozenset[str]) -> str | None:
     kinds: list[str] = []
 
     def note(call: s.FnCall) -> s.FnCall:
-        if call.fn in (*QUESTIONS, "size_of", "align_of"):
+        if call.fn in (*QUESTIONS, "size_of", "align_of", "offset_of"):
             kinds.extend(a.ident for a in call.args if isinstance(a, s.Name))
         return call
 
@@ -827,6 +843,8 @@ def _block(
                 names = (var, *st.others)
                 if hidden := next((n for n in names if n in env), None):
                     raise ComptimeError(f"'{hidden}' masque une constante comptime", line)
+                if st.of is not None:
+                    raise ComptimeError(f"comptime for {var} in fields({st.of}) : {st.of} n'est pas une struct", line)
                 if st.items:
                     rows = [tuple(constant(e, env, line) for e in item) for item in st.items]
                     copies = len(rows)

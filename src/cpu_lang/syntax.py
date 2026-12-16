@@ -705,6 +705,7 @@ class ComptimeFor:
     step: Expr = Imm(1)
     others: tuple[str, ...] = ()  # `(i, j) in [(0, 1), (2, 3)]`: j
     items: tuple[tuple[Expr, ...], ...] = ()  # over a list, lo and hi unused: a value per name
+    of: str | None = None  # `f in fields(P)`: P, lo and hi unused (fieldloops.py)
 
 
 @dataclass(frozen=True)

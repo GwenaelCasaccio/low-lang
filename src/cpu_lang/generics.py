@@ -40,6 +40,7 @@ import dataclasses
 import re
 from dataclasses import dataclass
 
+from cpu_lang import fieldloops
 from cpu_lang import syntax as s
 from cpu_lang.comptime import (
     QUESTIONS,
@@ -166,6 +167,7 @@ def instantiate(module: s.Module, builtin: frozenset[str]) -> s.Module:
                     p.line,
                 )
     consts, names = constants(module), type_names(module, builtin)
+    layouts, outside = fieldloops.Structs(module.structs), fieldloops.globals_of(module)
     made: dict[str, s.Function] = {}  # name -> instance, in creation order
     pending: list[str] = []
     called: set[str] = set()  # instances a call names (the others: the base of a schedule only)
@@ -200,8 +202,10 @@ def instantiate(module: s.Module, builtin: frozenset[str]) -> s.Module:
                 raise GenericError(f"{name} : plus de {MAX_INSTANCES} instances (une récursion sur les types ?)", line)
             mapping = dict(zip(params, args, strict=True))
             bounds = {p.name: interfaces.get(p.kind) for p in g.params if p.generic}
+            g = dataclasses.replace(g, body=fieldloops.body_of(g, outside, mapping, layouts))
             try:
                 chosen = _chosen(g, mapping, values, (consts, builtin, names))
+                fieldloops.refuse(chosen.body)
             except RefusedError as e:
                 raise GenericError(f"{name}({', '.join([*args, '...'])}) : {e}", line) from None
             made[new] = _substituted(
