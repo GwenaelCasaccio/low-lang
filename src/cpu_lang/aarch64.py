@@ -779,6 +779,8 @@ class _Fn:
                 return self.binop("<<", lhs, s.Imm(k), t, dest)
             if 0 < (k := exprs._log2(lhs)) < t.width:
                 return self.binop("<<", rhs, s.Imm(k), t, dest)
+        if op in {"/", "%"} and isinstance(rhs, s.Imm) and not signed and 0 < rhs.value < 1 << t.width:
+            return self.divide_by_constant(op, lhs, rhs.value, t, dest)
         if (field := _bitfield(op, lhs, rhs, t)) is not None:  # (x >> k) & (2^n - 1): ubfx
             src, k, n = field
             a = self.value(src, t)
@@ -850,6 +852,46 @@ class _Fn:
                 self.trap("ne")
             case _:
                 self.emit(_INT_OPS[op], RegOp(out), ra, rb)
+        return _Val(out, dest is None)
+
+    def divide_by_constant(self, op: str, lhs: s.Expr, d: int, t: Type, dest: str | None) -> _Val:
+        """Unsigned a / d, a % d, without udiv (up to 20 cycles on N2, one at a time). By a power of
+        two: lsr, and. Otherwise the high half of a product by a magic number (exprs.magic_divisor);
+        32 bits or less, a 64-bit product by a 32-bit number when one is exact: two instructions
+        fewer to build it."""
+        if d & (d - 1) == 0 and op == "%":
+            return self.binop("&", lhs, s.Imm(d - 1), t, dest)
+        a = self.value(lhs, t)
+        self.release(a)
+        out = dest or self.temp()  # may be a's register: a is read last by what writes out
+        ra, high = RegOp(a.reg), RegOp(SCRATCH)
+        if d & (d - 1) == 0:
+            self.emit("lsr", RegOp(out), ra, ImmOp(d.bit_length() - 1))
+            return _Val(out, dest is None)
+        q = high if op == "%" else RegOp(out)
+        short = exprs.magic_divisor_32(d) if t.width <= 32 else None
+        if short is not None:
+            m, p = short
+            self.constant(m, SCRATCH)
+            self.emit("mul", q, ra, high)
+            self.emit("lsr", q, q, ImmOp(32 + p))
+        else:
+            m, p, fixup = exprs.magic_divisor(d)
+            self.constant(m, SCRATCH)
+            if fixup:  # t = high(a * m), q = (((a - t) >> 1) + t) >> (p - 1)
+                half = RegOp(ADDRESS)
+                self.emit("umulh", high, ra, high)
+                self.emit("sub", half, ra, high)
+                self.emit("lsr", half, half, ImmOp(1))
+                self.emit("add", q, half, high)
+                p -= 1
+            else:
+                self.emit("umulh", q, ra, high)
+            if p:
+                self.emit("lsr", q, q, ImmOp(p))
+        if op == "%":  # a - q * d
+            self.constant(d, ADDRESS)
+            self.emit("msub", RegOp(out), q, RegOp(ADDRESS), ra)
         return _Val(out, dest is None)
 
     def checking(self, op: str, t: Type) -> bool:

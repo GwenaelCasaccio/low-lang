@@ -520,3 +520,35 @@ def test_a_prefetch_and_a_byte_table() -> None:
     )
     assert re.search(r"prfm pldl1keep, \[x\d+\]", text)
     assert re.search(r"tbl v\d+\.16b, \{v\d+\.16b\}, v\d+\.16b", text)
+
+
+BY = [1, 2, 3, 5, 6, 7, 8, 10, 11, 25, 100, 128, 641, 1000, 10000, 65535, 65536, 1000000007, 2**31, 2**32 - 1]
+BY += [2**32, 10**18, 2**63, 2**63 + 1, 2**64 - 1, 7 * 2**40 + 3]
+OF = [0, 1, 6, 7, 99, 255, 9999, 65535, 2**31, 2**32 - 1, 2**32, 12345678901234567, 2**63, 2**64 - 2, 2**64 - 1]
+
+
+@needs_qemu
+def test_no_udiv_by_a_constant(tmp_path: Path) -> None:
+    """umulh (or a 64-bit product of 32-bit numbers), lsr for a power of two: the values of Python,
+    the result in a register of its own or in the dividend's (#412)."""
+    source, calls = "", []
+    for k, d in enumerate(BY):
+        for bits in (8, 16, 32, 64):
+            if d >= 2**bits:
+                continue
+            t, f = f"u{bits}", f"d{k}_{bits}"
+            source += f"fn {f}(x: {t}, want: {t}, rest: {t}) -> u64 {{\n    var q: {t} = x / {d}\n"
+            source += f"    var r: {t} = x % {d}\n    if (q != want || r != rest) {{\n        return 0\n    }}\n"
+            source += f"    var y: {t} = x\n    y = y % {d}\n    x = x / {d}\n"
+            source += "    if (x != want || y != rest) {\n        return 0\n    }\n    return 1\n}\n"
+            calls += [f"    ok = {f}({x}, {x // d}, {x % d})\n    assert(ok == 1)\n" for x in OF if x < 2**bits]
+    for k in range(0, len(calls), 60):
+        source += f'test "{k}" {{\n    var ok: u64\n{"".join(calls[k : k + 60])}}}\n'
+    path = tmp_path / "by.cl"
+    path.write_text(source)
+    program, diags = sema.analyze(parser.parse(source), target=TARGETS["aarch64"])
+    assert not diags
+    assert not [i for f in program.functions for i in f.code()[0] if i.mnemonic in {"udiv", "sdiv"}]
+    outcomes, _, _ = testing.run(path, target="aarch64")
+    assert outcomes
+    assert all(o.ok for o in outcomes), [o for o in outcomes if not o.ok]
