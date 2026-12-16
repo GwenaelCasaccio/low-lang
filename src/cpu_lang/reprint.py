@@ -28,11 +28,11 @@ def _indent(line: str) -> str:
 def render(st: s.Stmt, ind: str = "") -> list[str] | None:
     """The lines of a statement, at indentation ind; None when it is not printed back."""
     match st:
-        case s.If(cond=cond, then=then, orelse=orelse, profile=None, expects=(), cold=False):
+        case s.If(cond=cond, then=then, orelse=orelse, profile=None, expects=(), cold=False, comptime=comptime):
             head = render_block(then, ind + STEP)
             if head is None:
                 return None
-            out = [f"{ind}if ({cond}) {{", *head]
+            out = [f"{ind}{'comptime ' if comptime else ''}if ({cond}) {{", *head]
             while orelse:
                 nested = orelse[0] if len(orelse) == 1 else None
                 if isinstance(nested, s.If) and nested.profile is None and not nested.expects and not nested.cold:

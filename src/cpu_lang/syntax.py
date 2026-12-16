@@ -646,6 +646,7 @@ class If:
     line: int
     expects: tuple[Expect, ...] = ()  # @expect(mispredict_rate <= 0.02) before the if
     cold: bool = False  # @cold: `then` is rare, placed after the function's code
+    comptime: bool = False  # `comptime if`: decided at compile time (comptime.decide), one branch kept
 
 
 @dataclass(frozen=True)

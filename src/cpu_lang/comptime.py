@@ -6,6 +6,7 @@ simulation, report) sees the unrolled code, with the line of each copied stateme
   comptime for k in 0..U { }     the block copied for k = 0 .. U-1
   acc#k                          the name acc0, acc1...
   k, U in an operand             a constant; k*32 in an address: a displacement
+  comptime if (U > 4) { } else { }   one branch kept, the other neither compiled nor checked
   2 * U + 1                      folded to a constant
 A constant, a bound and an array size take a constant expression: integers, integer `const`,
 comptime constants, size_of, align_of and the integer operators (`constant`).
@@ -106,6 +107,93 @@ def _size(fn: str, kind: str, line: int) -> int:
     return known[0 if fn == "size_of" else 1]
 
 
+_TESTS: dict[str, Callable[[int, int], bool]] = {
+    "==": lambda a, b: a == b, "!=": lambda a, b: a != b, "<": lambda a, b: a < b,
+    "<=": lambda a, b: a <= b, ">": lambda a, b: a > b, ">=": lambda a, b: a >= b,
+}  # fmt: skip
+
+
+def holds(c: s.CondExpr, env: Env, line: int) -> bool:
+    """The condition of a `comptime if`. As at run time, the right of && and || is read only if
+    the left does not decide."""
+    match c:
+        case s.Cond(lhs, op, rhs):
+            return _TESTS[op](constant(lhs, env, line), constant(rhs, env, line))
+        case s.BoolOp("&&", lhs, rhs):
+            return holds(lhs, env, line) and holds(rhs, env, line)
+        case s.BoolOp(_, lhs, rhs):
+            return holds(lhs, env, line) or holds(rhs, env, line)
+        case s.Not(inner):
+            return not holds(inner, env, line)
+    raise AssertionError(c)
+
+
+def decide(module: s.Module, builtin: frozenset[str] | None = None) -> s.Module:
+    """Each `comptime if` whose condition is known from the `const` and the types: its branch
+    alone stays. The others (a planning constant, the k of a `comptime for`) wait for _block.
+    `builtin`: the only types whose size is known yet, the structs not laid out."""
+    consts = constants(module)
+    functions = [dataclasses.replace(f, body=decided(f.body, consts, builtin)) for f in module.functions]
+    return dataclasses.replace(module, functions=functions)
+
+
+def decided(body: tuple[s.Stmt, ...], consts: Env, builtin: frozenset[str] | None = None) -> tuple[s.Stmt, ...]:
+    def waits(c: s.CondExpr) -> bool:
+        """It asks the size of a struct, an enum: not laid out yet."""
+        kinds: list[str] = []
+
+        def note(call: s.FnCall) -> s.FnCall:
+            kinds.extend(a.ident for a in call.args if isinstance(a, s.Name))
+            return call
+
+        map_nodes(c, s.FnCall, note)
+        return builtin is not None and any(k not in builtin and not k.startswith("ptr<") for k in kinds)
+
+    out: list[s.Stmt] = []
+    for k, st in enumerate(body):
+        if not isinstance(st, s.If) or not st.comptime:
+            changed = {
+                fld.name: tuple(dataclasses.replace(a, body=decided(a.body, consts, builtin)) for a in old)
+                if fld.name == "arms"
+                else decided(old, consts, builtin)
+                for fld in dataclasses.fields(st)
+                if fld.name in _BLOCKS and isinstance(old := getattr(st, fld.name), tuple) and old
+            }
+            same = all(getattr(st, n) == v for n, v in changed.items())
+            out.append(st if same else dataclasses.replace(st, **changed))  # type: ignore[arg-type]
+            continue
+        try:
+            known = None if waits(st.cond) else holds(st.cond, consts, st.line)
+        except ComptimeError:
+            known = None
+        if known is None:
+            then, orelse = decided(st.then, consts, builtin), decided(st.orelse, consts, builtin)
+            out.append(dataclasses.replace(st, then=then, orelse=orelse))
+            continue
+        branch = decided(st.then if known else st.orelse, consts, builtin)
+        if any(isinstance(x, (s.ComptimeLet, s.Defer)) for x in branch):  # their scope: the branch
+            out.append(dataclasses.replace(st, cond=s.Cond(s.Imm(1), "==", s.Imm(1), st.line), then=branch, orelse=()))
+        else:
+            out += branch
+        if _leaves(branch):
+            out += _marks(body[k + 1 :])
+            break
+    return tuple(out)
+
+
+_BLOCKS = frozenset({"body", "then", "orelse", "latch", "arms"})
+
+
+def _leaves(branch: tuple[s.Stmt, ...]) -> bool:
+    """What follows the `comptime if` is never reached: not compiled either."""
+    return bool(branch) and isinstance(branch[-1], (s.Return, s.Break, s.Continue))
+
+
+def _marks(rest: tuple[s.Stmt, ...]) -> list[s.Stmt]:
+    """The ends of the modes entered before: they stay paired."""
+    return [x for x in rest if isinstance(x, (s.OverflowMode, s.BoundsMode))]
+
+
 def constant_names(text: str) -> set[str]:
     """The constants an array size names: `N * size_of(T)` -> {N}."""
     return set(_WORD.findall(_SIZE.sub("0", text)))
@@ -148,7 +236,7 @@ def _array_kind(kind: str, env: Env, line: int) -> str:
     return f"[{elem}; {n}]"
 
 
-def _constants(module: s.Module) -> Env:
+def constants(module: s.Module) -> Env:
     """The integer `const` of the program."""
     return {
         g.name: g.values[0]
@@ -164,7 +252,7 @@ def settle(module: s.Module) -> s.Module:
     error is given there."""
     from cpu_lang import exprs  # noqa: PLC0415  (exprs imports this module)
 
-    consts = _constants(module)
+    consts = constants(module)
     exprs.register_structs(module.structs)  # size_of(P); their errors are given by the analysis
 
     def let(st: s.ComptimeLet) -> s.ComptimeLet:
@@ -216,7 +304,8 @@ def settle(module: s.Module) -> s.Module:
         dataclasses.replace(f, body=derived(map_nodes(map_nodes(f.body, s.ComptimeLet, let), s.VarDecl, var)))
         for f in module.functions
     ]
-    return dataclasses.replace(module, functions=functions, globals=[sized(g) for g in module.globals])
+    module = dataclasses.replace(module, functions=functions, globals=[sized(g) for g in module.globals])
+    return decide(module)
 
 
 def parameters(f: s.Function) -> dict[str, int]:
@@ -251,7 +340,7 @@ def expand(module: s.Module) -> s.Module:
     except slices.SliceError as e:
         raise ComptimeError(str(e), e.line) from None
     module = _literals(module)
-    consts = _constants(module)
+    consts = constants(module)
     module = dataclasses.replace(module, globals=[_sized(g, consts) for g in module.globals])
     originals = {f.name: f for f in module.functions}  # their planning choices still written
 
@@ -558,7 +647,7 @@ def _block(
     def block(body: tuple[s.Stmt, ...], scope: Env) -> tuple[s.Stmt, ...]:
         return _block(body, scope, None, decls, modes)
 
-    for st in stmts:
+    for at, st in enumerate(stmts):
         st = _unwidened(st, decls) if isinstance(st, s.Reduction) else st  # noqa: PLW2901
         match st:
             case s.Reduction() if modes[-1] == "check" and _int_sum(st, decls):
@@ -635,6 +724,12 @@ def _block(
                 out.extend(block((init, s.If(cond, (loop,), (), None, line)), env))
             case s.Break() | s.Continue():
                 out.append(st)
+            case s.If(comptime=True):
+                branch = st.then if holds(st.cond, env, st.line) else st.orelse
+                out.extend(block(branch, env))
+                if _leaves(branch):
+                    out += _marks(stmts[at + 1 :])
+                    break
             case s.If():
                 out.append(
                     dataclasses.replace(

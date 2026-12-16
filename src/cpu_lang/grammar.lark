@@ -140,6 +140,7 @@ block: "{" _NL stmt* "}"
      | "lock" "(" lvalue ")" section _NL -> lock_stmt  // lock(m[0]) { ... }: a critical section
      | label
      | comptime_for
+     | comptime_if
      | for_each
      | gen_for
      | "yield" expr _NL -> yield_stmt  // in a gen fn: hands one value to the loop that runs it
@@ -246,6 +247,10 @@ label: NAME ":" _NL
 // `acc#k` the name acc0, acc1...
 comptime_for: "comptime" "for" NAME "in" bound ".." bound block _NL
 // comptime D = table: a planning choice, used by `match lower(D)` (planning.py)
+// comptime if (size_of(T) == 8) { } else if (U > 4) { } else { }: decided here, the branch taken alone is kept
+comptime_if: "comptime" "if" "(" bcond ")" block comptime_else? _NL
+?comptime_else: "else" block -> else_part
+              | "else" "if" "(" bcond ")" block [comptime_else] -> comptime_else_if
 // comptime W = 8 * size_of(T): a constant expression (comptime.constant)
 comptime_let: "comptime" NAME "=" expr _NL
 ?bound: expr
