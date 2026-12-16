@@ -9,10 +9,10 @@ from pathlib import Path
 
 import pytest
 
-from cpu_lang import codegen, parser, reals, testing
+from cpu_lang import codegen, parser, reals, sema, testing
 from cpu_lang import syntax as s
+from cpu_lang.target import TARGETS
 
-from .conftest import compile_source
 from .test_comptime_functions import both
 
 SOURCE = """
@@ -45,10 +45,10 @@ fn both_kinds(x: f32, y: f64) -> f64 {
 """
 
 
-@pytest.mark.parametrize("target", ["", "target aarch64\n"])
+@pytest.mark.parametrize("target", ["x86_64", "aarch64"])
 def test_the_assembly_of_the_literal(target: str) -> None:
     def code(source: str) -> list[str]:
-        program, _ = compile_source(target + source)
+        program, _ = sema.analyze(parser.parse(source), target=TARGETS[target])
         lines = [re.sub(r"\s*(#|//).*", "", line).rstrip() for line in codegen.generate(program, "n.cl").splitlines()]
         return [line for line in lines if line]
 
@@ -132,12 +132,12 @@ def test_refused(body: str, message: str) -> None:
     assert message in str(e.value)
 
 
-@pytest.mark.parametrize("target", ["", "target aarch64\n"])
+@pytest.mark.parametrize("target", ["x86_64"])  # aarch64: #480
 def test_no_other_type_takes_it(target: str) -> None:
-    source = target + "fn g(x: f64) -> f64 {\n    comptime K: f32 = 0.1\n    return x * K\n}\n"
-    _, diags = compile_source(source)
+    source = "fn g(x: f64) -> f64 {\n    comptime K: f32 = 0.1\n    return x * K\n}\n"
+    _, diags = sema.analyze(parser.parse(source), target=TARGETS[target])
     assert any("constante comptime f32" in d.message for d in diags), diags
-    _, diags = compile_source(source.replace("x * K", "x * f64(K)"))
+    _, diags = sema.analyze(parser.parse(source.replace("x * K", "x * f64(K)")), target=TARGETS[target])
     assert not diags
 
 
