@@ -140,6 +140,13 @@ def _statement(state: _State, caller: s.Function, st: s.Stmt) -> list[s.Stmt]:
             and _jumps_on(state, caller, f)
         ):
             return _typed_copy(state, caller, f, call, st.line, None, last=True)
+        case s.Return(value=s.FnCall(fn) as call) if (
+            call.via is None
+            and (f := _wanted(state, fn, call.mode, st.line)) is not None
+            and f.ret == caller.ret
+            and _one_return(_own(state, f.name))
+        ):  # return f(a), f ending in `return e`: its value is returned as it is, no variable between
+            return _typed_copy(state, caller, f, call, st.line, None, last=True)
     # a call elsewhere (x += f(a), return f(a), a[i] = f(a)): through a variable of its own
     before: list[s.Stmt] = []
 
@@ -184,6 +191,14 @@ def _jumps_on(state: _State, caller: s.Function, f: s.Function) -> bool:
         if isinstance(n, s.Return) and isinstance(n.value, s.FnCall) and n.value.mode == "tail"
     ]
     return bool(tails) and f.ret == caller.ret and all(len(call.args) <= MOST_IN_REGISTERS for call in tails)
+
+
+def _one_return(body: tuple[s.Stmt, ...]) -> bool:
+    """The body has one return, its last statement, and it is not a tail call."""
+    found = [n for n in _nodes(body) if isinstance(n, s.Return)]
+    if len(found) != 1 or found[0] is not body[-1] or found[0].value is None:
+        return False
+    return not (isinstance(found[0].value, s.FnCall) and found[0].value.mode == "tail")
 
 
 def _map_calls(st: s.Stmt, f: Callable[[s.FnCall], s.Expr]) -> s.Stmt:
