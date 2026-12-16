@@ -390,6 +390,8 @@ class _Fn:
             self.constant(bits, SCRATCH)
             self.emit("fmov", RegOp(_view(dest, t)), RegOp(SCRATCH))
         else:
+            if why := s.too_big_for_f32(value):
+                raise UnsupportedError(self.line, why)
             bits = struct.unpack("<I", struct.pack("<f", value))[0]
             self.constant(bits, SCRATCH)
             self.emit("fmov", RegOp(_view(dest, t)), RegOp(_w(SCRATCH)))

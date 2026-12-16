@@ -3942,6 +3942,10 @@ rien (`vxorps`). Une chaîne `"texte"` est un tableau anonyme (`.Lstr0`, octets 
 on passe l'adresse ; deux chaînes égales partagent le tableau. Dans un appel variadique, un
 littéral flottant est un `f64`, comme en C.
 
+`1.5`, `1e22`, `1.5e-3`, `2E6` : un point, un exposant, ou les deux. `1e3` est un flottant, `1000` un
+entier, `0x1e3` un entier aussi (483). Un littéral trop grand pour son type (`1e999`, ou `1e39` en
+`f32`) est une erreur, pas l'infini.
+
 ### Programmes autonomes : `main`, la libc, gdb
 
 `examples/hello.cl`. `cpu-lang build` produit un exécutable si le programme a un `main`,
