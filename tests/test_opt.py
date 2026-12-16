@@ -11,6 +11,7 @@ from typer.testing import CliRunner
 from cpu_lang import codegen, opt, parser, sema, testing
 from cpu_lang.cli import app
 from cpu_lang.ir import Level, Program
+from cpu_lang.optscope import OptError
 from cpu_lang.target import TARGETS
 
 from .test_comptime_functions import both
@@ -373,5 +374,5 @@ def test_refused_with_the_reason(body: str, reason: str) -> None:
 
 
 def test_the_members_of_a_union_stay_together() -> None:
-    with pytest.raises(opt.OptError, match="partagent leur mémoire"):
+    with pytest.raises(OptError, match="partagent leur mémoire"):
         opt._apart("v", {"x": None, "y": None}, {"x": ("u64", 8), "y": ("u32", 12)})
