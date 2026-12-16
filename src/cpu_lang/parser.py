@@ -352,6 +352,41 @@ def _calls(e: s.Expr) -> bool:
     return isinstance(e, s.FnCall) or (isinstance(e, s.BinOp) and (_calls(e.lhs) or _calls(e.rhs)))
 
 
+def _integers(module: s.Module) -> dict[str, int]:
+    from cpu_lang import comptime  # noqa: PLC0415
+
+    return {n: v for n, v in comptime.constants(module).items() if isinstance(v, int)}
+
+
+def _size_fields(module: s.Module, known: dict[str, int], *, strict: bool = False) -> None:
+    """`struct R { data: [u64; N * 2] }`: its count, as soon as N is known. In a generic struct, the
+    names that are not its parameters. `strict`: an error, rather than waiting for the imports."""
+    from cpu_lang import comptime  # noqa: PLC0415
+
+    def sized(st: s.Struct, name: str, kind: str) -> str:
+        if not kind.startswith("["):
+            return kind
+        elem, _, count = kind[1:-1].rpartition("; ")
+        if count.isdigit():
+            return kind
+        if any(re.search(rf"\b{re.escape(p)}\b", count) for p in st.params):
+            words = comptime.constant_names(count) - set(st.params)
+            for n in sorted(words & set(known), key=len, reverse=True):
+                count = re.sub(rf"(?<![\w.]){re.escape(n)}(?![\w.])", str(known[n]), count)
+            return f"[{elem}; {count}]"
+        try:
+            return f"[{elem}; {comptime.size_text(count, known, st.line)}]"
+        except comptime.ComptimeError as e:
+            if strict:
+                raise ParseError(f"struct {st.name}: champ '{name}' : {e}", st.line, 1) from None
+            return kind
+
+    for k, st in enumerate(module.structs):
+        if any(kind.startswith("[") for _, kind in st.fields):
+            fields = tuple((n, sized(st, n, kind)) for n, kind in st.fields)
+            module.structs[k] = dataclasses.replace(st, fields=fields)
+
+
 def _resolve_const_names(module: s.Module, *, imported: bool = False) -> None:
     """The consts that name others, or call a @comptime function. `imported`: the modules are merged
     in; before, a call the file cannot answer waits for them."""
@@ -359,12 +394,15 @@ def _resolve_const_names(module: s.Module, *, imported: bool = False) -> None:
 
     evaluate.register(module)
     known = evaluate.CONSTANTS
+    _size_fields(module, known)
     calls = any(
         isinstance(v, _ConstFill) or (isinstance(v, _ConstExpr) and _calls(v.expr))
         for g in module.globals
         for v in g.values
     )
-    if calls and exprs.register_structs(module.structs):  # size_of(P), P the struct of a module not read yet
+    if calls and exprs.register_structs(
+        [st for st in module.structs if not st.params]
+    ):  # size_of(P), P the struct of a module not read yet
         exprs.register_structs([])
     progress = True
     while progress:  # a const may name another one, declared later
@@ -459,6 +497,7 @@ class _ToSyntax(Transformer[Token, s.Module]):
                 module.target = target or module.target  # `uarch golden_cove` alone: the ISA left open
         module.generic_uses = list(getattr(self, "generic_uses", []))
         _resolve_const_names(module)
+        _size_fields(module, _integers(module), strict=not module.imports)
         module.functions = [_resolve_label_tables(f) for f in module.functions]
         return module
 
@@ -1557,6 +1596,7 @@ def parse(
         except modules.ModuleError as e:
             raise ParseError(str(e), e.line, 1) from None
         _resolve_const_names(module, imported=True)
+        _size_fields(module, _integers(module), strict=True)
     if not expand:
         return module
     return expand_module(module)

@@ -36,7 +36,7 @@ from typing import Any
 
 from cpu_lang import isa
 from cpu_lang import syntax as s
-from cpu_lang.exprs import STRUCTS, walk
+from cpu_lang.exprs import INSIDE, STRUCTS, walk
 
 LOOP_WEIGHT = 8.0
 MAX_PROMOTED = 8  # per function: beyond, they would push each other out to the stack
@@ -335,6 +335,9 @@ class _Flow:
                 return
             case s.Atomic():
                 self.refused |= {v for v in self.structs if _named(node, v)}
+            case s.Index(base=base, index=index, field=str(path)) if base in self.structs and INSIDE in path:
+                self.scan(index, n)  # an element of an array inside: no other field
+                return
             case s.Index(base=base) if base in self.structs:
                 key = self.key(node)
                 if key is None:

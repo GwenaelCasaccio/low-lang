@@ -858,7 +858,7 @@ def print_layout(console: Console, program: Program) -> None:
             if holes.get(fname):
                 t.add_row(str(offset - holes[fname]), Text("(trou)", style="bold red"), "", str(holes[fname]), *extra)
             why = [frame[1].get(fname, "")] if frame is not None else []
-            t.add_row(str(offset), fname, kind, str(ELEM_SIZE.get(kind, 8)), *why)
+            t.add_row(str(offset), fname, Text(kind), str(ELEM_SIZE.get(kind, 8)), *why)
         if holes.get(None):
             t.add_row(str(size - holes[None]), Text("(fin, alignement)", style="bold red"), "", str(holes[None]),
                       *extra)  # fmt: skip

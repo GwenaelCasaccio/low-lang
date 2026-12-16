@@ -8,6 +8,7 @@ from dataclasses import dataclass, field
 
 from cpu_lang import (
     alignment,
+    arrayfields,
     calls,
     conditions,
     enums,
@@ -1118,7 +1119,7 @@ def check_own_lines(f: s.Function, globals_: frozenset[str] = frozenset()) -> li
                 t = exprs.type_of(params[name].kind)
                 pointee = t.pointee if t is not None and t.pointee else "u64"
                 size, start = exprs.ELEM_SIZE.get(pointee, 8), cell.index.value * exprs.ELEM_SIZE.get(pointee, 8)
-                if cell.field and (fld := exprs.STRUCTS.get(pointee, {}).get(cell.field)) is not None:
+                if cell.field and (fld := exprs.field_at(pointee, cell.field)) is not None:
                     start, size = start + fld[1], exprs.ELEM_SIZE.get(fld[0], 8)
                 if start < 0 or start + size > stride:
                     out.append((line, f"{where} : octets {start} à {start + size - 1}, au-delà de {name}.stride "
@@ -1687,6 +1688,9 @@ def front(module: s.Module) -> tuple[s.Module, list[Diagnostic]]:
     diags += [Diagnostic(Level.ERROR, line, msg, file=f.source) for line, msg, f in enums.check_matches(module)]
     module, folded = exprs.fold_sizes(module)  # size_of(Node), align_of(Node): constants
     for line, msg, f in folded:
+        diags.append(Diagnostic(Level.ERROR, line, msg, file=f.source))
+    module, arrays = arrayfields.rewrite(module)  # r[0].data[i]: one access
+    for line, msg, f in arrays:
         diags.append(Diagnostic(Level.ERROR, line, msg, file=f.source))
     module, addresses = fnptrs.rewrite(module)  # &f, h(x) through a variable of type fn(...)
     for line, msg, f in addresses:

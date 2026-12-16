@@ -66,6 +66,8 @@ class Index:
     def __str__(self) -> str:
         if self.field is not None and self.field.startswith("@"):  # relative to another pointer (views.py)
             return f"{self.field[1:]}@{self.base}[{self.index}]"
+        if self.field is not None and "[]" in self.field:  # an array held in a struct (arrayfields.py)
+            return f"{self.base}[0].{self.field.replace('[]', f'[{self.index}]', 1)}"
         return f"{self.base}[{self.index}]" + (f".{self.field}" if self.field else "")
 
 

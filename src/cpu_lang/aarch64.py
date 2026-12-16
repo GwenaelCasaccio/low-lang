@@ -1196,6 +1196,8 @@ class _Fn:
             raise UnsupportedError(self.line, f"'{idx.base}' : ni pointeur typé, ni tableau")
         if (view := exprs.view_elem(idx.field)) is not None:  # relative to another pointer, in bytes (views.py)
             return view, 1, 0
+        if (inside := exprs.array_field(pointee, idx.field)) is not None:  # r[i].data[]: an array in a struct
+            return inside
         if idx.field is not None:  # w[0].first.vel: a path, laid out flat (a struct field too)
             where = STRUCTS.get(pointee, {}).get(idx.field) or exprs.SUBSTRUCTS.get(pointee, {}).get(idx.field)
             if where is None:

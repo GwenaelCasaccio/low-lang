@@ -3608,6 +3608,29 @@ struct intérieure entière se copie avec `@copy`, vers une autre ou vers une va
 un seul `mov` de 8 octets aller et retour ; sans `@copy`, une erreur dit ce que la copie coûte.
 Ailleurs elle n'est pas une valeur (`z = p[0].pos` : choisis un champ) ; son adresse en est une.
 
+### Champs tableaux
+
+```
+struct Tampon { tete: u64, data: [u64; N * 2], pts: [Vec2; 4] }
+
+r[0].data[i] = v              // r: ptr<Tampon>   mov [r + i*8 + 8], v
+t.pts[i].y                    // var t: Tampon
+total(r[0].data, n)           // seul : un ptr<u64> vers le premier élément
+somme(t.data[..])             // t locale : la tranche de ses éléments
+```
+
+Le tableau est dans la struct, posé comme en C ; sa taille est une expression constante. Lire ou
+écrire un élément est un seul accès sur x86-64, sans instruction d'adresse en plus. Sur aarch64, qui
+n'additionne pas une base, un indice et un décalage dans une adresse, un `add` précède l'accès si
+l'indice est variable. Pour `p[i].data[j]`, deux indices variables, l'adresse `&p[i].data` est
+calculée d'abord.
+
+Les éléments sont des entiers, des flottants, des `ptr<T>`, des `enum`, des types distincts ou des
+structs ; pas de tableau de tableaux. Un indice constant hors du tableau est une erreur, un
+indice variable n'est pas vérifié. `r.data = ...` est refusé : écris les éléments un par un, ou
+copie la struct avec `@copy`. Une boucle `for i in` ou une réduction demande un pointeur :
+`var d: ptr<u64> = t.data`.
+
 ### Structs passées et renvoyées par valeur
 
 ```
@@ -3949,7 +3972,8 @@ var q: ptr<i64> = &p[i].value      // d'un champ ; &p[i] : d'un élément ; &G :
   `mov rcx, [rax + 8]`, `mov rax, [rcx]`). L'adresse d'un chargement vient du précédent :
   c'est une chaîne de latences (5 cycles par maillon en L1 sur Golden Cove, bien plus hors
   cache), que ni le réordonnancement ni le préchargement ne raccourcissent, celui des listes
-  chaînées. Indexer un champ qui n'est pas un `ptr<T>` est une erreur.
+  chaînées. Indexer un champ qui n'est ni un `ptr<T>` ni un
+  tableau est une erreur.
 - **pointeur plié** (règles de x86-64) : `var e: ptr<f32> = ptr<f32>(u64(p) + n - 16)` ne prend ni
   instruction ni registre si `e`, `p` et `n` ne changent plus et si `e` ne sert qu'à des accès :
   `e[0]` s'écrit `[p + n - 16]`. L'assembleur le note `f32@p[n - 16]`, et `cpu-lang check` liste

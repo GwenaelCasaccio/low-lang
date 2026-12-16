@@ -83,7 +83,7 @@ STRUCTS: dict[str, dict[str, tuple[str, int]]] = {}  # struct -> field -> (type,
 def register_structs(structs: list[s.Struct]) -> list[tuple[int, str]]:
     """Lay out the structs of a program like C: each field aligned on its size, the size
     rounded to the largest alignment. Their names become element types (ptr<P>, [P; 8])."""
-    for name in STRUCTS:
+    for name in [*STRUCTS, *(k for k in ELEM_SIZE if k.startswith("["))]:
         ELEM_SIZE.pop(name, None)
     STRUCTS.clear()
     STRUCT_ALIGN.clear()
@@ -118,6 +118,17 @@ def register_structs(structs: list[s.Struct]) -> list[tuple[int, str]]:
                 continue
             if kind in names:  # a struct of the program not laid out: a cycle, already reported
                 continue
+            if kind.startswith("["):
+                if (laid := _array_layout(kind, names)) is None:
+                    errors.append((st.line, f"struct {st.name}: champ '{fname}' de type '{kind}' : un tableau "
+                                   "d'entiers, de flottants, de ptr<T> ou structs, de taille constante"))  # fmt: skip
+                    continue
+                ELEM_SIZE[kind], falign = laid  # its size: the padding and the holes are then right
+                offset = -(-offset // falign) * falign
+                fields[fname] = (kind, offset)
+                offset += laid[0]
+                align = max(align, falign)
+                continue
             t = type_of(kind)
             if t is None or (t.cls is RegClass.VEC and not t.scalar):
                 errors.append(
@@ -137,6 +148,45 @@ def register_structs(structs: list[s.Struct]) -> list[tuple[int, str]]:
     return errors
 
 
+INSIDE = "[]"  # r[i] with the field `data[]`: the element i of the array r[0].data (arrayfields.py)
+
+
+def _array_layout(kind: str, names: set[str]) -> tuple[int, int] | None:
+    """(size, alignment) of `[u64; 4]` in a struct, like C; None: not a field."""
+    elem, _, count = kind[1:-1].rpartition("; ")
+    if not count.isdigit() or int(count) == 0 or elem.startswith("["):
+        return None
+    if elem in STRUCTS:
+        return ELEM_SIZE[elem] * int(count), STRUCT_ALIGN[elem]
+    t = type_of(elem)
+    if elem in names or t is None or (t.cls is RegClass.VEC and not t.scalar):
+        return None
+    size = ELEM_SIZE.get(elem, 8)
+    return size * int(count), size
+
+
+def array_field(struct: str, field: str | None) -> tuple[str, int, int] | None:
+    """`data[]`, `data[].x`: (its type, the size of an element, the offset of the first one)."""
+    if field is None or INSIDE not in field:
+        return None
+    path, _, rest = field.partition(INSIDE)
+    if (held := STRUCTS.get(struct, {}).get(path)) is None or not held[0].startswith("["):
+        return None
+    elem = held[0][1:-1].rpartition("; ")[0]
+    stride = ELEM_SIZE.get(elem, 8)
+    if not rest:
+        return elem, stride, held[1]
+    inner = field_at(elem, rest.removeprefix("."))
+    return (inner[0], stride, held[1] + inner[1]) if inner is not None else None
+
+
+def field_at(struct: str, field: str) -> tuple[str, int] | None:
+    """(type, offset) of a field, of a struct inside (pos), of an element of an array inside (data[])."""
+    if (found := array_field(struct, field)) is not None:
+        return found[0], found[2]
+    return STRUCTS.get(struct, {}).get(field) or SUBSTRUCTS.get(struct, {}).get(field)
+
+
 def _by_dependency(structs: list[s.Struct], errors: list[tuple[int, str]]) -> list[s.Struct]:
     """A struct after the structs it holds by value; a cycle (A holds B holds A) is an error:
     its size would be infinite (a pointer, ptr<A>, breaks it)."""
@@ -154,7 +204,8 @@ def _by_dependency(structs: list[s.Struct], errors: list[tuple[int, str]]) -> li
             errors.append((st.line, f"struct {name}: se contient par valeur ({cycle}) ; un ptr<{name}> brise le cycle"))
             return
         state[st.name] = 1
-        for _, kind in st.fields:
+        for _, held in st.fields:
+            kind = held[1:-1].rpartition("; ")[0] if held.startswith("[") else held
             if kind in by_name:
                 visit(by_name[kind], (*path, st.name))
         state[st.name] = 2
@@ -1452,7 +1503,7 @@ def _written_kind(e: s.Expr, kinds: dict[str, str]) -> str | None:
                 elem = kind[1 : kind.index(";")].strip()
             else:
                 return None
-            return STRUCTS[elem].get(field or "", (None, 0))[0] if elem in STRUCTS else elem
+            return (field_at(elem, field or "") or (None, 0))[0] if elem in STRUCTS else elem
     return None
 
 
@@ -2042,6 +2093,11 @@ class Lowerer:
         if (view := view_elem(field)) is not None:
             return view, 1, 0
         stride = ELEM_SIZE[bt.pointee]
+        if (inside := array_field(bt.pointee, field)) is not None:
+            if inside[0] in STRUCTS and not whole:
+                inner = ", ".join(STRUCTS[inside[0]])
+                raise self.fail(f"'{base}.{field}' est une struct {inside[0]} : choisis un champ ({inner})")
+            return inside
         if bt.pointee in STRUCTS:
             fields = STRUCTS[bt.pointee]
             if field is None and whole:
@@ -2633,7 +2689,8 @@ class Lowerer:
         """Type of what &x points to."""
         match e.target:
             case s.Index(base, _, field):
-                return self.element(base, field, whole=True)[0]
+                kind = self.element(base, field, whole=True)[0]
+                return kind[1:-1].rpartition("; ")[0] if kind.startswith("[") else kind  # &p[i].data: to its first
             case s.Name(ident) if ident in self.fn.arrays:
                 return (self.fn.var_type(ident, self.line) or TYPES["ptr"]).pointee or "u8"
             case s.Name(ident):
@@ -3230,8 +3287,8 @@ class Lowerer:
             return None
         if e.field is None:
             return bt.pointee
-        inner = SUBSTRUCTS.get(bt.pointee, {}).get(e.field)
-        return inner[0] if inner is not None else None
+        inner = field_at(bt.pointee, e.field)
+        return inner[0] if inner is not None and inner[0] in STRUCTS else None
 
     def struct_copy(self, stmt: s.Assign) -> list[IrInstr]:
         """`@copy p[i] = q[j]`: the struct copied by pieces, the widest first (ymm 32 bytes,
@@ -3471,7 +3528,7 @@ class Lowerer:
         bt = self.fn.var_type(e.base, self.line)
         if bt is None or bt.pointee is None:
             return TYPES["f32x8"]  # not a typed pointer: reported by check_index
-        kind = STRUCTS[bt.pointee].get(e.field or "", ("u64", 0))[0] if bt.pointee in STRUCTS else bt.pointee
+        kind = (field_at(bt.pointee, e.field or "") or ("u64", 0))[0] if bt.pointee in STRUCTS else bt.pointee
         t = type_of(view_elem(e.field) or kind)
         return t if t is not None and t.cls is RegClass.GPR else TYPES["f32x8"]
 
