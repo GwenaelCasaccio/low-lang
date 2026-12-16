@@ -120,16 +120,16 @@ fn _read_f32(n: u64, from: u64) -> f32 {
 }
 
 @data(n = 8192, keep = 1)
-@expect(golden_cove: vs_c <= 3)
-@expect(gracemont: vs_c <= 3)
+@expect(golden_cove: vs_c <= 0.95)
+@expect(gracemont: vs_c <= 1.12)
 @expect(neoverse_n2: vs_c <= 3)
 fn money_f32(n: u64) -> f32 {
     return _read_f32(n, 0)
 }
 
 @data(n = 8192, keep = 1)
-@expect(golden_cove: vs_c <= 3)
-@expect(gracemont: vs_c <= 3)
+@expect(golden_cove: vs_c <= 1.35)
+@expect(gracemont: vs_c <= 1.35)
 @expect(neoverse_n2: vs_c <= 3)
 fn unit_f32(n: u64) -> f32 {
     return _read_f32(n, 8192)
