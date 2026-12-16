@@ -197,20 +197,21 @@ def type_names(module: s.Module, builtin: frozenset[str]) -> frozenset[str]:
     return builtin | set(named)
 
 
+def unsized(node: object, builtin: frozenset[str]) -> str | None:
+    """A struct or an enum whose size is asked: not laid out yet, only `builtin` types are."""
+    kinds: list[str] = []
+
+    def note(call: s.FnCall) -> s.FnCall:
+        kinds.extend(a.ident for a in call.args if isinstance(a, s.Name))
+        return call
+
+    map_nodes(node, s.FnCall, note)
+    return next((k for k in kinds if k not in builtin and not k.startswith("ptr<")), None)
+
+
 def decided(
     body: tuple[s.Stmt, ...], consts: Env, builtin: frozenset[str] | None, types: frozenset[str]
 ) -> tuple[s.Stmt, ...]:
-    def waits(c: s.CondExpr) -> bool:
-        """It asks the size of a struct, an enum: not laid out yet."""
-        kinds: list[str] = []
-
-        def note(call: s.FnCall) -> s.FnCall:
-            kinds.extend(a.ident for a in call.args if isinstance(a, s.Name))
-            return call
-
-        map_nodes(c, s.FnCall, note)
-        return builtin is not None and any(k not in builtin and not k.startswith("ptr<") for k in kinds)
-
     out: list[s.Stmt] = []
     for k, st in enumerate(body):
         if not isinstance(st, s.If) or not st.comptime:
@@ -225,7 +226,9 @@ def decided(
             out.append(st if same else dataclasses.replace(st, **changed))  # type: ignore[arg-type]
             continue
         try:
-            known = None if waits(st.cond) else holds(st.cond, consts, st.line, types)
+            known = (
+                None if builtin is not None and unsized(st.cond, builtin) else holds(st.cond, consts, st.line, types)
+            )
         except ComptimeError:
             known = None
         if known is None:
@@ -532,7 +535,10 @@ def _sized(g: s.Global, consts: Env) -> s.Global:
     """`const T: [u8; N] = [...]`: N is an integer constant of the program."""
     if g.size is None:
         return g
-    n = _size_text(g.size, consts, g.line)
+    try:
+        n = _size_text(g.size, consts, g.line)
+    except ComptimeError as e:
+        raise ComptimeError(f"'{g.name}' : {e} ; un entier ou une constante entière (const N = 8)", g.line) from None
     if n <= 0:
         raise ComptimeError(f"'{g.name}': taille {g.size} = {n}", g.line)
     if g.values and len(g.values) != n:

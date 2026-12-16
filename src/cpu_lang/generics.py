@@ -41,7 +41,17 @@ import re
 from dataclasses import dataclass
 
 from cpu_lang import syntax as s
-from cpu_lang.comptime import QUESTIONS, asked, constants, decided, map_nodes, type_names
+from cpu_lang.comptime import (
+    QUESTIONS,
+    ComptimeError,
+    asked,
+    constant,
+    constants,
+    decided,
+    map_nodes,
+    type_names,
+    unsized,
+)
 
 MAX_INSTANCES = 256  # generics calling generics: a bound on what one file creates
 
@@ -85,6 +95,17 @@ def _fn_kind(kind: str) -> tuple[list[str], str | None] | None:
     if m is None:
         return None
     return ([k for k in m.group(1).split(",") if k], m.group(2))
+
+
+def _limits(kind: str) -> tuple[int, int] | None:
+    """The values a `comptime k: u64` (an integer, a bool) may have; None: not a value's type."""
+    if kind == "bool":
+        return 0, 1
+    m = re.fullmatch(r"([ui])(8|16|32|64)", kind)
+    if m is None:
+        return None
+    bits = int(m[2])
+    return (0, (1 << bits) - 1) if m[1] == "u" else (-(1 << (bits - 1)), (1 << (bits - 1)) - 1)
 
 
 def _names(node: object) -> set[str]:
@@ -145,9 +166,10 @@ def instantiate(module: s.Module, builtin: frozenset[str]) -> s.Module:
     plain |= {f.name: f for impl in module.impls for f in impl.functions}
     for gf in generic.values():
         for p in gf.params:
-            if p.generic and p.kind != "type" and p.kind not in interfaces and _fn_kind(p.kind) is None:
+            known = p.kind == "type" or p.kind in interfaces or _limits(p.kind) or _fn_kind(p.kind) is not None
+            if p.generic and not known:
                 raise GenericError(
-                    f"{gf.name} : comptime {p.name}: {p.kind} : ni `type` ni une interface ni `fn(...)`"
+                    f"{gf.name} : comptime {p.name}: {p.kind} : ni `type`, ni un entier, ni une interface, ni `fn(...)`"
                     + (f" ({', '.join(interfaces)})" if interfaces else ""),
                     p.line,
                 )
@@ -162,22 +184,24 @@ def instantiate(module: s.Module, builtin: frozenset[str]) -> s.Module:
     def instance(name: str, args: list[str], line: int, fns: dict[str, _Fn] | None = None) -> str:
         g = generic[name]
         params = [p.name for p in g.params if p.generic and _fn_kind(p.kind) is None]
-        for t in args:
-            if t not in types:
+        asked_for = [p.kind for p in g.params if p.generic and _fn_kind(p.kind) is None]
+        values = {n: int(a) for n, a, k in zip(params, args, asked_for, strict=True) if _limits(k) is not None}
+        for n, t in zip(params, args, strict=True):
+            if n not in values and t not in types:
                 raise GenericError(f"{name}({', '.join(args)}, ...) : '{t}' n'est pas un type", line)
         fns = fns or {}
         missing = [p.name for p in g.params if p.generic and _fn_kind(p.kind) is not None and p.name not in fns]
         if missing:  # a schedule: no function to give
             raise GenericError(f"{name} : {', '.join(missing)} est une fonction comptime, donnée à l'appel", line)
         for p, t in zip((p for p in g.params if p.generic and _fn_kind(p.kind) is None), args, strict=True):
-            if p.kind != "type" and (p.kind, t) not in implemented:
+            if p.kind != "type" and p.name not in values and (p.kind, t) not in implemented:
                 raise GenericError(
                     f"{name}({', '.join(args)}, ...) : {t} n'implémente pas {p.kind} "
                     f"(comptime {p.name}: {p.kind}) ; écris `impl {p.kind} for {t} {{ ... }}`",
                     line,
                 )
-        parts = [*args, *(fn.callee.rsplit("__", 1)[0].rsplit("__", 1)[-1] if fn.closure else fn.callee
-                           for fn in fns.values())]  # fmt: skip
+        parts = [a.replace("-", "m") for a in args]  # f(-3, x): f__m3
+        parts += [fn.callee.rsplit("__", 1)[0].rsplit("__", 1)[-1] if fn.closure else fn.callee for fn in fns.values()]
         new = f"{name}__{'_'.join(parts)}"
         if new not in made:
             if len(made) >= MAX_INSTANCES:
@@ -185,10 +209,36 @@ def instantiate(module: s.Module, builtin: frozenset[str]) -> s.Module:
             mapping = dict(zip(params, args, strict=True))
             bounds = {p.name: interfaces.get(p.kind) for p in g.params if p.generic}
             made[new] = _substituted(
-                _chosen(g, mapping, consts, builtin, names), new, mapping, bounds, fns, scalars=scalars, structs=structs
+                _chosen(g, mapping, values, (consts, builtin, names)),
+                new,
+                mapping,
+                bounds,
+                fns,
+                values=values,
+                scalars=scalars,
+                structs=structs,
             )
             pending.append(new)
         return new
+
+    def number(call: s.FnCall, a: s.Expr | None, p: s.Param, line: int) -> str:
+        """The argument of `comptime k: u64`: a constant expression."""
+        assert a is not None
+        limits = _limits(p.kind)
+        assert limits is not None
+        if (kind := unsized(a, builtin)) is not None:
+            raise GenericError(f"{call}: {p.name} : la taille de {kind} n'est pas encore connue ici", line)
+        try:
+            n = constant(a, consts, line)
+        except ComptimeError as e:
+            raise GenericError(
+                f"{call}: {p.name} est une valeur comptime : {e} ; un entier, une const, un paramètre comptime "
+                "de la fonction (une constante de planification ou le k d'un comptime for n'a pas encore sa valeur)",
+                line,
+            ) from None
+        if not limits[0] <= n <= limits[1]:
+            raise GenericError(f"{call}: {p.name} = {n} ne tient pas dans {p.kind}", line)
+        return str(n)
 
     def is_slice(a: object) -> bool:
         return (
@@ -299,6 +349,9 @@ def instantiate(module: s.Module, builtin: frozenset[str]) -> s.Module:
                 a, p = given[k], g.params[k]
                 if (sig := _fn_kind(p.kind)) is not None:
                     continue
+                if _limits(p.kind) is not None:
+                    args.append(number(node, a, p, line))
+                    continue
                 if not isinstance(a, s.Name):
                     raise GenericError(f"{node}: l'argument {k + 1} de {node.fn} est un type (comptime)", line)
                 args.append(a.ident)
@@ -358,12 +411,20 @@ def instantiate(module: s.Module, builtin: frozenset[str]) -> s.Module:
             continue
         params = [p.name for p in g.params if p.generic and _fn_kind(p.kind) is None]
         given = dict(sc.args)
+        numbers = {p.name for p in g.params if p.generic and _limits(p.kind) is not None}
         missing = [p for p in params if p not in given]
         if missing:
-            raise GenericError(f"schedule {sc.name}: {sc.function} attend un type pour {', '.join(missing)}", sc.line)
+            what = "un nombre" if missing[0] in numbers else "un type"
+            raise GenericError(f"schedule {sc.name}: {sc.function} attend {what} pour {', '.join(missing)}", sc.line)
         args = [given[p] for p in params]
-        if not all(isinstance(a, str) for a in args):
-            raise GenericError(f"schedule {sc.name}: {', '.join(params)} : des types, pas des nombres", sc.line)
+        for p in g.params:
+            if p.name not in params:
+                continue
+            a, limits = given[p.name], _limits(p.kind)
+            if limits is None and not isinstance(a, str):
+                raise GenericError(f"schedule {sc.name}: {p.name} : un type, pas un nombre ({a})", sc.line)
+            if limits is not None and not (isinstance(a, int) and limits[0] <= a <= limits[1]):
+                raise GenericError(f"schedule {sc.name}: {p.name} = {a} : un {p.kind}", sc.line)
         name = instance(sc.function, [str(a) for a in args], sc.line)
         rest = tuple((k, v) for k, v in sc.args if k not in params)
         schedules.append(dataclasses.replace(sc, function=name, args=rest))
@@ -663,13 +724,22 @@ def _impls(
 
 
 def _chosen(
-    g: s.Function, mapping: dict[str, str], consts: dict[str, int], builtin: frozenset[str], types: frozenset[str]
+    g: s.Function,
+    mapping: dict[str, str],
+    values: dict[str, int],
+    known: tuple[dict[str, int], frozenset[str], frozenset[str]],
 ) -> s.Function:
     """g with the questions on its types answered (max_of(T)), and each `comptime if` its types
-    decide: the branch not taken is not even instantiated."""
+    decide: the branch not taken is not even instantiated. `known`: the constants, the types whose
+    size is known, the names of types."""
+    consts, builtin, types = known
 
     def typed[N](node: N) -> N:
-        return map_nodes(node, s.Name, lambda n: s.Name(mapping.get(n.ident, n.ident)))
+        return map_nodes(
+            node,
+            s.Name,
+            lambda n: s.Imm(values[n.ident]) if n.ident in values else s.Name(mapping.get(n.ident, n.ident)),
+        )
 
     def condition(st: s.If) -> s.If:
         return dataclasses.replace(st, cond=typed(st.cond)) if st.comptime else st
@@ -677,7 +747,20 @@ def _chosen(
     def question(call: s.FnCall) -> s.FnCall:
         return dataclasses.replace(call, args=typed(call.args)) if call.fn in QUESTIONS else call
 
-    body = asked(map_nodes(map_nodes(g.body, s.If, condition), s.FnCall, question), final=False)
+    def folded(e: s.BinOp) -> s.Expr:
+        if not all(isinstance(x, (s.Imm, s.FnCall)) for x in (e.lhs, e.rhs)) or unsized(e, builtin) is not None:
+            return e
+        try:
+            n = constant(e, {}, 0)
+        except ComptimeError:
+            return e  # a call, a comparison; an error found later, with its line
+        return s.Imm(n) if n >= 0 else e
+
+    body = asked(
+        map_nodes(map_nodes(typed(g.body) if values else g.body, s.If, condition), s.FnCall, question), final=False
+    )
+    if values:  # x >> (64 - k): x >> 57
+        body = map_nodes(body, s.BinOp, folded)
     return dataclasses.replace(g, body=decided(body, consts, builtin, types))
 
 
@@ -688,10 +771,12 @@ def _substituted(
     bounds: dict[str, s.Interface | None],
     fns: dict[str, _Fn],
     *,
+    values: dict[str, int],
     scalars: frozenset[str] | set[str],
     structs: dict[str, s.Struct],
 ) -> s.Function:
     """g with its type parameters written as `mapping` says, without them: the instance `name`.
+    `values`: those that are numbers (`comptime k: u64`), constants in the body.
     `T.area(...)`, T bound by an interface: the type's method, Circle__area. `f(e)`, f a
     comptime function: its function, the closure copied in place (`inline`), its captures
     passed as the instance's extra parameters `f__k`. `@copy d[i] = x`, d a ptr<T>: a struct
@@ -745,6 +830,10 @@ def _substituted(
                 known = ", ".join(m.name for m in bound.methods)
                 raise GenericError(f"{node}: {bound.name} n'a pas de méthode {method} ({known})", g.line)
             return dataclasses.replace(node, fn=f"{mapping[param]}__{method}", args=sub(node.args))  # type: ignore[arg-type]
+        if isinstance(node, s.Name) and node.ident in values:
+            return s.Imm(values[node.ident])
+        if isinstance(node, s.ComptimeLet) and isinstance(node.value, str) and node.value in values:
+            return dataclasses.replace(node, value=values[node.value])
         if isinstance(node, s.Name) and node.ident in mapping:
             return s.Name(mapping[node.ident])  # size_of(T), or a type passed on: sum(T, a, n)
         if isinstance(node, s.Name) and "<" in node.ident:  # size_of(Slot<K, V>), size_of(ptr<T>)
@@ -768,6 +857,7 @@ def _substituted(
     shown = ", ".join([*(f"{k} = {v}" for k, v in mapping.items()), *(f"{k} = {fn.shown}" for k, fn in fns.items())])
     body = sub(g.body)
     assert isinstance(body, tuple)
+    body = (*(s.ComptimeLet(k, v, g.line) for k, v in values.items()), *body)  # acc#k
     return dataclasses.replace(
         g, name=name, params=params, body=body, ret=kind(g.ret) if g.ret else None, instance=f"{g.name}({shown})"
     )
