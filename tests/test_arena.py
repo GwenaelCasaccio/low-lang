@@ -169,7 +169,8 @@ def test_size_of_an_unknown_type() -> None:
         ("65536 / size_of(S)", 4096),
         ("(size_of(S) + 7) * 2", 46),
         ("1 << size_of(u8)", 2),
-        ("size_of(S) - 1", None),  # not folded: a subtraction could go below zero
+        ("size_of(S) - 1", 15),
+        ("8 - size_of(S)", None),  # not folded: below zero
     ],
 )
 def test_a_constant_expression_with_size_of_is_folded(expr: str, value: int | None) -> None:

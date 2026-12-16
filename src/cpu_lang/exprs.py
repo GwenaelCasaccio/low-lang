@@ -238,6 +238,7 @@ def size_and_align(kind: str) -> tuple[int, int] | None:
 
 _CONSTANT_OPS: dict[str, Callable[[int, int], int]] = {
     "+": lambda a, b: a + b,
+    "-": lambda a, b: a - b,
     "*": lambda a, b: a * b,
     "/": lambda a, b: a // b,
     "%": lambda a, b: a % b,
@@ -251,8 +252,8 @@ _CONSTANT_OPS: dict[str, Callable[[int, int], int]] = {
 def _fold_constant(e: s.BinOp) -> s.Expr:
     """`HEAP_SMALL / size_of(T)` once size_of is a number: one constant, not a udiv at run time.
     Only what every integer type computes alike: operands and result from 0 to 2^63.
-    `n * size_of(u8)`: n itself."""
-    if e.op == "*" and e.rhs == s.Imm(1):
+    `n * size_of(u8)`, `x << (64 - 8 * size_of(u64))`: n, x themselves."""
+    if (e.op == "*" and e.rhs == s.Imm(1)) or (e.op in ("<<", ">>", "-", "+") and e.rhs == s.Imm(0)):
         return e.lhs
     if not (isinstance(e.lhs, s.Imm) and isinstance(e.rhs, s.Imm) and e.op in _CONSTANT_OPS):
         return e
@@ -292,8 +293,61 @@ def fold_sizes(module: s.Module) -> tuple[s.Module, list[tuple[int, str, s.Funct
             return sized if sized is st else map_nodes(sized, s.BinOp, _fold_constant)
 
         body = map_nodes(f.body, stmts, statement)  # nested statements first, each with its own line
-        functions.append(dataclasses.replace(f, body=body))
+        functions.append(dataclasses.replace(f, body=_decided(body) if body is not f.body else body))
     return dataclasses.replace(module, functions=functions), errors
+
+
+_CONSTANT_TESTS: dict[str, Callable[[int, int], bool]] = {
+    "==": lambda a, b: a == b, "!=": lambda a, b: a != b, "<": lambda a, b: a < b,
+    "<=": lambda a, b: a <= b, ">": lambda a, b: a > b, ">=": lambda a, b: a >= b,
+}  # fmt: skip
+
+
+def _known_test(c: s.CondExpr) -> bool | None:
+    """`size_of(T) == 8 || ...`, size_of known: true or false, None when it is decided at run time."""
+    if isinstance(c, s.Cond):
+        if isinstance(c.lhs, s.Imm) and isinstance(c.rhs, s.Imm) and c.op in _CONSTANT_TESTS:
+            a, b = c.lhs.value, c.rhs.value
+            return _CONSTANT_TESTS[c.op](a, b) if a >= 0 and b >= 0 else None
+        return None
+    if isinstance(c, s.Not):
+        inner = _known_test(c.cond)
+        return None if inner is None else not inner
+    if isinstance(c, s.BoolOp):
+        left, right = _known_test(c.lhs), _known_test(c.rhs)
+        if left is None or right is None:
+            return left if left is (c.op == "||") else None  # the right side is not reached
+        return (left and right) if c.op == "&&" else (left or right)
+    return None
+
+
+_BLOCKS = frozenset({"body", "then", "orelse", "latch", "neon", "x86"})  # fields holding statements
+
+
+def _decided(body: tuple[s.Stmt, ...]) -> tuple[s.Stmt, ...]:
+    """An `if` decided by a size: the statements of its branch in its place, and nothing after a
+    `return` this brings. Each instance of a generic function keeps the code of its type only."""
+    out: list[s.Stmt] = []
+    for k, st in enumerate(body):
+        known = _known_test(st.cond) if isinstance(st, s.If) else None
+        if known is None or not isinstance(st, s.If):
+            changed = {
+                fld.name: _decided(old)
+                for fld in dataclasses.fields(st)
+                if isinstance(old := getattr(st, fld.name), tuple) and old and fld.name in _BLOCKS
+            }
+            if isinstance(st, s.Match):
+                arms = tuple(dataclasses.replace(a, body=_decided(a.body)) for a in st.arms)
+                out.append(dataclasses.replace(st, arms=arms))
+                continue
+            out.append(dataclasses.replace(st, **changed) if changed else st)  # type: ignore[arg-type]
+            continue
+        branch = _decided(st.then if known else st.orelse)
+        out += branch
+        if branch and isinstance(branch[-1], s.Return):
+            out += [x for x in body[k + 1 :] if isinstance(x, s.OverflowMode)]  # the marks stay paired
+            break
+    return tuple(out)
 
 
 def _variants(name: str) -> list[list[tuple[str, str, int]]]:

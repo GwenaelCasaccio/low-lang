@@ -116,7 +116,7 @@ def test_aarch64_sets_the_flags_on_purpose(t: str, op: str, want: list[str]) -> 
 @pytest.mark.parametrize(
     ("src", "msg"),
     [
-        ("fn f(a: u8, b: u8) -> u8 {\n    var (r: u8, o: bool) = add_overflow(a, b)\n    return r\n}", "32 ou 64 bits"),
+        ("fn f(a: f64, b: f64) -> f64 {\n    var (r: f64, o: bool) = add_overflow(a, b)\n    return r\n}", "entiers"),
         ("fn f(a: u64, b: u64) -> u64 {\n    var (r: u64, o: u64) = add_overflow(a, b)\n    return r\n}", "un bool"),
         ("fn f(a: u64, b: u64) -> u64 {\n    var r: u64 = add_overflow(a, b)\n    return r\n}", "rend deux valeurs"),
         (
