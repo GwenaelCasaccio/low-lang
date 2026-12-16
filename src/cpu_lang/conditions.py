@@ -41,6 +41,8 @@ def wider(kind: str | None, want: str | None) -> str | None:
 def _leaves(e: s.Expr) -> bool:
     """e may leave the type of what it reads: the type it is computed in changes its value."""
     match e:
+        case s.BinOp(">>", _, by) if not isinstance(by, s.Imm):
+            return True  # x >> n: how far n may go, and its own type, belong to the type around
         case s.BinOp(op, lhs, rhs) if op not in s.COMPARISONS:
             return op in ("+", "-", "*", "<<") or _leaves(lhs) or _leaves(rhs)
     return False
