@@ -197,10 +197,12 @@ class Closure:
 @dataclass(frozen=True)
 class Convert:
     """`f32(i)`, `u8(x)`, `i64(f)`: explicit conversion (cvtsi2ss, movzx, cvttss2si...).
-    `ptr<f32>(p)`: the same address seen as other elements (no instruction)."""
+    `ptr<f32>(p)`: the same address seen as other elements (no instruction).
+    `at` (exprs.indexed): the type arg is computed in, found while its names still tell it."""
 
     kind: str
     arg: Expr
+    at: object = None
 
     def __str__(self) -> str:
         return f"{self.kind}({self.arg})"

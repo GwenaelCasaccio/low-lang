@@ -1201,7 +1201,8 @@ def _shifted(mem: s.Mem, offset: int, size: str) -> s.Mem:
     return s.Mem(tuple(terms), size, mem.symbol)
 
 
-MAX_HELD = 4  # registers kept free for intermediate results, at most
+FIRST_HELD = 4  # registers kept free for intermediate results when a function runs out of them: at most
+MAX_HELD = 9  # and when that is not enough, one more at a time up to here
 
 
 def _su(e: s.Expr | None) -> int:
@@ -1845,8 +1846,8 @@ class Lowerer:
                 ):
                     raise self.fail(f"types incompatibles: '{ident}' est {other.name}, l'expression est {t.name}")
                 self.check_width(other, str(e))
-            case s.Convert(kind, arg):
-                self.check_convert(kind, arg)
+            case s.Convert(kind, arg, at):
+                self.check_convert(kind, arg, at if isinstance(at, Type) else None)
             case s.Imm(v) if t.cls is RegClass.GPR and t.width < 64:
                 lo = -(1 << (t.width - 1)) if t.signed else 0
                 hi = 1 if t.name == "bool" else (1 << (t.width - 1 if t.signed else t.width)) - 1
@@ -2024,7 +2025,7 @@ class Lowerer:
                 return a if a.width >= b.width else b
         return TYPES["u64"]
 
-    def check_convert(self, kind: str, arg: s.Expr) -> None:
+    def check_convert(self, kind: str, arg: s.Expr, at: Type | None = None) -> None:
         if kind.startswith("ptr<"):
             self.check_ptr_cast(kind, arg)
             return
@@ -2035,7 +2036,7 @@ class Lowerer:
             if kt.cls is not RegClass.GPR:
                 raise self.fail(f"'{kind}(...)' est un flottant, l'expression est {t.name}")
             self.check_width(kt, f"{kind}(...)")
-        at = self.source_type(arg)
+        at = at or self.source_type(arg)
         if at.cls is RegClass.VEC and not at.scalar:
             raise self.fail(f"'{kind}({arg})': conversion de vecteur non prise en charge")
         self.type = at
@@ -2263,9 +2264,9 @@ class Lowerer:
                 return s.Call(name, self.indexed(arg))
             case s.Convert(kind, arg) if kind.startswith("ptr<"):
                 return self.indexed(arg)  # the same value, seen as another pointer: no instruction
-            case s.Convert(kind, arg):
+            case s.Convert(kind, arg, known):
                 t = self.type
-                at = self.source_type(arg)
+                at = known if isinstance(known, Type) else self.source_type(arg)  # known: a second pass (_load)
                 if isinstance(arg, s.Name) and at.cls is RegClass.GPR is TYPES[kind].cls and widens(at, TYPES[kind]):
                     return arg  # already a valid value of the wider type: no instruction
                 self.type = at
@@ -2273,7 +2274,7 @@ class Lowerer:
                     inner = self.fn.unspill(self.indexed(arg))
                     if isinstance(inner, s.Mem):
                         self.mem_types[inner] = at  # a spilled f32: still converted as an f32
-                    return s.Convert(kind, inner)
+                    return s.Convert(kind, inner, at)
                 finally:
                     self.type = t
         return e
@@ -2449,8 +2450,10 @@ class Lowerer:
                 return True  # 0 or 1
             case s.BinOp("select", _, s.BinOp("pick", x, y)):
                 return self.canonical(x, ty) and self.canonical(y, ty)  # one of the two, whole
-            case s.BinOp("&" | "|" | "^") if ty.name == "bool":
-                return True
+            case s.BinOp("&" | "|" | "^", x, y):  # of two extended values: extended
+                return ty.name == "bool" or (
+                    (ty.width < 32 or ty.signed) and self.canonical(x, ty) and self.canonical(y, ty)
+                )
         return False
 
     def normalize(self, ty: Type, t: RegOp, *, force: bool = False) -> None:
@@ -2504,8 +2507,8 @@ class Lowerer:
                 )
             case s.Ref(target):
                 self.gen_ref(target, RegOp(sized(t.info.canonical, RegClass.GPR, 64)))
-            case s.Convert(kind, arg):
-                self.convert_int(TYPES[kind], arg, t)
+            case s.Convert(kind, arg, at):
+                self.convert_int(TYPES[kind], arg, t, at if isinstance(at, Type) else None)
             case s.Imm(0):
                 low = RegOp(sized(t.info.canonical, RegClass.GPR, 32))
                 self.emit("xor", low, low)  # zero idiom: no dependency, no execution port
@@ -2630,11 +2633,12 @@ class Lowerer:
         self.raw(f"vucomi{suffix}", a, b)
         self.raw("seta" if op in (">", "<") else "setae", RegOp(sized(c, RegClass.GPR, 8)))
 
-    def convert_int(self, kt: Type, arg: s.Expr, t: RegOp) -> None:
+    def convert_int(self, kt: Type, arg: s.Expr, t: RegOp, at: Type | None = None) -> None:
         """t = kt(arg): an integer narrowed or widened (movzx / movsx / mov r32, r32), or a
-        float truncated toward zero (vcvttss2si, like C)."""
+        float truncated toward zero (vcvttss2si, like C). `at`: the type of arg as written;
+        arg itself may have lost it (i16(x) of an i8 is x, a variable in memory its slot)."""
         outer, w32 = self.type, self.w32
-        at = self.source_type(arg)
+        at = at or self.source_type(arg)
         self.type, self.w32 = at, False
         try:
             if at.cls is RegClass.VEC:
@@ -2658,11 +2662,11 @@ class Lowerer:
         finally:
             self.type, self.w32 = outer, w32
 
-    def convert_float(self, kt: Type, arg: s.Expr, t: RegOp) -> None:
+    def convert_float(self, kt: Type, arg: s.Expr, t: RegOp, at: Type | None = None) -> None:
         """t = f32(arg): from an integer, vxorps (breaks the dependency on t's old value) then
         vcvtsi2ss; from the other float precision, vcvtsd2ss / vcvtss2sd."""
         outer = self.type
-        at = self.source_type(arg)
+        at = at or self.source_type(arg)
         x = RegOp(sized(t.info.canonical, RegClass.VEC, 128))
         try:
             if at.cls is RegClass.GPR and isinstance(arg, s.Name):  # already 64-bit: converted in place
@@ -3101,8 +3105,8 @@ class Lowerer:
                 self.emit(f"vmaskmov{self.suffix}", t, self.reg(s.Name(mask)), self.operand(mem))
             case s.Call():
                 self.horizontal(e, t)
-            case s.Convert(kind, arg):
-                self.convert_float(TYPES[kind], arg, t)
+            case s.Convert(kind, arg, at):
+                self.convert_float(TYPES[kind], arg, t, at if isinstance(at, Type) else None)
 
     def struct_of(self, e: s.Expr) -> str | None:
         """p[i] of a ptr<Struct> or an array of structs, or p[i].pos, a struct held inside
@@ -4020,12 +4024,14 @@ def lower_call(
         return []
     loaded: list[str] = []
     # the variable receiving the result is written by the call: while the arguments load, its
-    # register may hold a temporary (unless an argument reads that variable)
+    # register may hold a temporary (unless an argument reads that variable, or another one that
+    # ends here in the same register)
     spare = None
     if isinstance(target, s.Name) and target.ident not in {n for a in call.args for n in _names(a)}:
         reg = fn.names.get(target.ident)
         info = reg_info(reg) if reg is not None else None
-        if info is not None and info.cls is RegClass.GPR and target.ident in fn.alloc.registers:
+        shared = info is not None and any(info.canonical in low.reads(a) for a in call.args)
+        if info is not None and not shared and info.cls is RegClass.GPR and target.ident in fn.alloc.registers:
             spare = info.canonical
             fn.spare.add(spare)
     try:

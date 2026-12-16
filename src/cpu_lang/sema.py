@@ -129,8 +129,8 @@ class _Fn:
                 return s.BinOp(op, self.unspill(lhs), self.unspill(rhs))  # type: ignore[return-value]
             case s.Call(name, arg):
                 return s.Call(name, self.unspill(arg))  # type: ignore[return-value]
-            case s.Convert(kind, arg):
-                return s.Convert(kind, self.unspill(arg))  # type: ignore[return-value]
+            case s.Convert(kind, arg, at):
+                return s.Convert(kind, self.unspill(arg), at)  # type: ignore[return-value]
         return e
 
     def label(self, name: str) -> str:
@@ -1584,7 +1584,9 @@ SHORTAGE = "plus de registre libre pour"  # a temporary missing (exprs, sema)
 # with GNU as; mul, add, div... are fine as symbols)
 SEGMENTS = frozenset({"cs", "ds", "es", "fs", "gs", "ss"})  # `ss:` a prefix: `.size ss, ...` is not a constant
 GAS_OPERATORS = frozenset(
-    {"shl", "shr", "and", "or", "xor", "not", "mod", "eq", "ne", "lt", "le", "gt", "ge", "flat", "rip", "st"} | SEGMENTS
+    {"shl", "shr", "and", "or", "xor", "not", "mod", "eq", "ne", "lt", "le", "gt", "ge", "flat", "rip", "st"}
+    | {"offset", "short", "near", "far"}
+    | SEGMENTS
 )
 
 
@@ -1909,7 +1911,7 @@ def _x86(module: s.Module, diags: list[Diagnostic], avx512: bool) -> tuple[Progr
     for f in order:
         first_diag = len(diags)
         ir = lower_function(f, 1)
-        held = min(max(2, exprs.temp_need(f)), exprs.MAX_HELD)  # the estimate can exceed the cap
+        held = min(max(2, exprs.temp_need(f)), exprs.FIRST_HELD)  # the estimate can exceed the cap
         while any(SHORTAGE in d.message for d in diags[first_diag:]) and held <= exprs.MAX_HELD:
             # computations ran out of temporaries: again, with as many registers kept free
             # as the expressions need (more spills, but it compiles; rare, by design). The

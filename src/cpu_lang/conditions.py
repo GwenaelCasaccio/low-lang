@@ -28,6 +28,22 @@ import dataclasses
 import re
 
 from cpu_lang import syntax as s
+from cpu_lang.intervals import INT_BITS
+
+HIGH = range((1 << 64) - (1 << 31), 1 << 64)  # cmp takes them too: a negative imm32, sign-extended
+
+
+def wider(kind: str | None, want: str | None) -> str | None:
+    """`kind`, or the type around it when that is a wider integer."""
+    return want if 0 < INT_BITS.get(kind or "", 0) < INT_BITS.get(want or "", 0) else kind or want
+
+
+def _leaves(e: s.Expr) -> bool:
+    """e may leave the type of what it reads: the type it is computed in changes its value."""
+    match e:
+        case s.BinOp(op, lhs, rhs) if op not in s.COMPARISONS:
+            return op in ("+", "-", "*", "<<") or _leaves(lhs) or _leaves(rhs)
+    return False
 
 
 class Kinds:
@@ -38,6 +54,7 @@ class Kinds:
         self.vars: dict[str, str] = {g.name: g.kind for g in module.globals}
         self.arrays = {g.name for g in module.globals if g.count is not None}
         self.vars |= {p.name: p.kind for p in params}
+        self.takes = {f.name: tuple(p.kind for p in f.params) for f in (*module.functions, *module.externs)}
         self.rets = {f.name: f.ret for f in (*module.functions, *module.externs) if f.ret}
         stack: list[object] = [body]
         while stack:
@@ -78,13 +95,18 @@ class Kinds:
                 return self.rets.get(fn)
             case s.Index(base, _, None):
                 kind = self.vars.get(base, "")
+                if kind.startswith("[") and ";" in kind:  # a local array
+                    return kind[1:].split(";")[0].strip()
                 return kind[4:-1] if kind.startswith("ptr<") else kind if base in self.arrays else None
             case s.Convert(kind, _):
                 return kind
             case s.FloatLit():
                 return "f64"
             case s.BinOp(op, lhs, rhs) if op not in s.COMPARISONS:
-                return self.of(lhs) or self.of(rhs)
+                a, b = self.of(lhs), self.of(rhs)
+                if op not in ("<<", ">>") and 0 < INT_BITS.get(a or "", 0) < INT_BITS.get(b or "", 0):
+                    return b  # i8 + i64: the widest, whatever the order
+                return a or b
         return None
 
 
@@ -137,8 +159,8 @@ class _Hoister:
         match e:
             case s.Chained():
                 return self.chain(e, line, out)
-            case s.FnCall(_, args):  # its own arguments first (g(f(x)))
-                inner = dataclasses.replace(e, args=tuple(self.calls(a, line, out) for a in args))
+            case s.FnCall(fn, args):  # its own arguments first (g(f(x)))
+                inner = dataclasses.replace(e, args=self.passed(fn, args, line, out))
                 return self.named(inner, kind, line, out)
             case s.BinOp(op, lhs, rhs) if op in s.DIVLIKE and _needs_statement(e, self.kinds):
                 a, b = self.operand(lhs, kind, line, out), self.operand(rhs, kind, line, out)
@@ -158,11 +180,16 @@ class _Hoister:
         if isinstance(e, (s.Name, s.Imm)):
             return e
         x = self.split(e, kind, line, out)
-        return x if isinstance(x, s.Name) else self.named(x, kind, line, out)
+        return x if isinstance(x, s.Name) else self.named(x, kind, line, out, least=kind if _leaves(x) else None)
 
-    def named(self, e: s.Expr, kind: str, line: int, out: list[tuple[str, str, s.Expr]]) -> s.Name:
+    def named(
+        self, e: s.Expr, kind: str, line: int, out: list[tuple[str, str, s.Expr]], *, least: str | None = None
+    ) -> s.Name:
+        """e in a variable of its own type (`kind` when unknown), or of `least` when it is wider."""
         name = self.name(line)
         held = "bool" if isinstance(e, s.BinOp) and e.op in s.COMPARISONS else self.kinds.of(e) or kind
+        if least is not None and held != "bool":
+            held = wider(held, least) or kind
         self.kinds.vars[name] = held
         out.append((name, held, e))
         return s.Name(name)
@@ -231,14 +258,18 @@ class _Hoister:
         return s.Index(base, new, field)
 
     # --- calls inside expressions -------------------------------------------------
-    def calls(self, e: s.Expr, line: int, out: list[tuple[str, str, s.Expr]], *, top: bool = False) -> s.Expr:
+    def calls(
+        self, e: s.Expr, line: int, out: list[tuple[str, str, s.Expr]], *, top: bool = False, want: str | None = None
+    ) -> s.Expr:
         """e with every call that is not the whole of it (`top`) computed first into a variable,
-        inner calls first, left to right: `x = g(f(a)) + 1` gives `t0 = f(a)`, `t1 = g(t0)`."""
+        inner calls first, left to right: `x = g(f(a)) + 1` gives `t0 = f(a)`, `t1 = g(t0)`.
+        `want`: the type e is computed in, when it is stored, passed or returned as one: `(a << 4) / b`
+        of two i8 stored to an i32 keeps the 12 bits of a << 4."""
         match e:
             case s.Chained():
                 return self.chain(e, line, out)
             case s.FnCall(fn, args):
-                call = dataclasses.replace(e, args=tuple(self.calls(a, line, out) for a in args))
+                call = dataclasses.replace(e, args=self.passed(fn, args, line, out))
                 if top:
                     return call
                 ret = self.kinds.of(call)
@@ -249,11 +280,12 @@ class _Hoister:
                     return s.Imm(0)  # reported: nothing more to say about it
                 return self.named(call, "u64", line, out)
             case s.BinOp("select", _, pick):
-                kind = self.kinds.of(pick) or "u64"
+                kind = wider(self.kinds.of(pick), want) or "u64"
                 chosen = self.select(e, kind, line, out)
                 return chosen if top else self.named(chosen, kind, line, out)
             case s.BinOp(op, lhs, rhs):
-                new = s.BinOp(op, self.calls(lhs, line, out), self.calls(rhs, line, out))
+                inner = None if op in s.COMPARISONS else want
+                new = s.BinOp(op, self.calls(lhs, line, out, want=inner), self.calls(rhs, line, out, want=inner))
                 checked_mul = (  # overflow(check): a u64 product of two variables is a mul (rdx:rax)
                     op == "*"
                     and self.modes[-1] == "check"
@@ -263,8 +295,10 @@ class _Hoister:
                 if (op in s.DIVLIKE or checked_mul) and not top and self.kinds.of(e) not in ("f32", "f64"):
                     # an integer division inside an expression: alone first (div: rdx:rax)
                     kind = self.kinds.of(e) or "u64"
+                    if _leaves(lhs) or _leaves(rhs):
+                        kind = wider(kind, want) or kind
                     a, b = self.operand(new.lhs, kind, line, out), self.operand(new.rhs, kind, line, out)
-                    return self.named(s.BinOp(op, a, b), kind, line, out)
+                    return self.named(s.BinOp(op, a, b), kind, line, out, least=kind)
                 return new
             case s.Convert(kind, arg):
                 return s.Convert(kind, self.calls(arg, line, out))
@@ -277,6 +311,13 @@ class _Hoister:
             case s.Ref(target):
                 return s.Ref(self.calls(target, line, out))
         return e
+
+    def passed(
+        self, fn: str, args: tuple[s.Expr, ...], line: int, out: list[tuple[str, str, s.Expr]]
+    ) -> tuple[s.Expr, ...]:
+        """The arguments of a call, each computed in the type of its parameter."""
+        kinds = self.kinds.takes.get(fn, ())
+        return tuple(self.calls(a, line, out, want=kinds[k] if k < len(kinds) else None) for k, a in enumerate(args))
 
     def select(self, e: s.BinOp, kind: str, line: int, out: list[tuple[str, str, s.Expr]]) -> s.BinOp:
         """select(c, x, y) on variables and constants: the rest is computed before, both values."""
@@ -298,13 +339,16 @@ class _Hoister:
             ]  # fmt: skip
             test = s.BinOp(test.op, *sides)
         held = self.kinds.of_field(pick.lhs) or self.kinds.of_field(pick.rhs) or kind
-        values = [self.calls(x, line, out) for x in (pick.lhs, pick.rhs)]
-        values = [x if isinstance(x, (s.Name, s.Imm)) else self.named(x, held, line, out) for x in values]
+        held = wider(held, kind) or kind  # select(c, x, y + z) with x: i8, stored to an i16
+        values = [self.calls(x, line, out, want=held) for x in (pick.lhs, pick.rhs)]
+        values = [x if isinstance(x, (s.Name, s.Imm)) else self.named(x, held, line, out, least=held) for x in values]
         return s.BinOp("select", test, s.BinOp("pick", *values))
 
     def compared(self, e: s.Expr, kind: str | None, line: int, out: list[tuple[str, str, s.Expr]]) -> s.Expr:
         if kind != "bool" or not isinstance(e, s.BinOp) or e.op not in s.COMPARISONS:
             return e
+        from cpu_lang import exprs  # noqa: PLC0415
+
         element = isinstance(e.lhs, s.Index) and isinstance(e.rhs, s.Index)  # one memory operand only
         sides: list[s.Expr] = []
         for side, other in ((e.lhs, e.rhs), (e.rhs, e.lhs)):
@@ -312,6 +356,10 @@ class _Hoister:
             if held is None and not isinstance(other, (s.Imm, s.FloatLit)):
                 held = self.kinds.of_field(other)
             simple = isinstance(side, (s.Name, s.Imm, s.Mem))
+            if (
+                isinstance(side, s.Imm) and not exprs.fits32(side.value) and side.value not in HIGH
+            ):  # cmp takes an imm32
+                simple, held = False, self.kinds.of_field(other)
             if isinstance(side, s.Index):
                 simple = held in ("u64", "i64") and not (element and side is e.lhs)
             if isinstance(side, s.FloatLit):
@@ -331,14 +379,17 @@ class _Hoister:
             case s.Assign(target, op, value, line):
                 new_target = self.calls(target, line, out)
                 assert isinstance(new_target, (s.Name, s.Mem, s.Index, s.Masked, s.Values))
-                new = self.calls(value, line, out, top=not op)
-                kind = self.kinds.of_field(target) if isinstance(target, (s.Name, s.Index)) and not op else None
+                held = self.kinds.of_field(target) if isinstance(target, (s.Name, s.Index)) else None
+                new = self.calls(value, line, out, top=not op, want=held)
+                kind = held if not op else None
                 return s.Assign(new_target, op, self.compared(new, kind, line, out), line)
             case s.VarDecl(init=init, line=line) if init is not None:
-                new = self.calls(init, line, out, top=True)
+                new = self.calls(init, line, out, top=True, want=st.kind)
                 return dataclasses.replace(st, init=self.compared(new, st.kind, line, out))
             case s.Return(value, line) if value is not None:
-                return s.Return(self.compared(self.calls(value, line, out, top=True), self.ret, line, out), line)
+                return s.Return(
+                    self.compared(self.calls(value, line, out, top=True, want=self.ret), self.ret, line, out), line
+                )
             case s.CallStmt(call, line):
                 made = self.calls(call, line, out, top=True)
                 assert isinstance(made, s.FnCall)
