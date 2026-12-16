@@ -7,9 +7,9 @@ from pathlib import Path
 
 import pytest
 
-from cpu_lang import codegen, parser, testing
+from cpu_lang import codegen, parser, sema, testing
+from cpu_lang.target import TARGETS
 
-from .conftest import compile_source
 from .test_comptime_functions import both
 
 NETWORK = [
@@ -31,10 +31,10 @@ BY_LIST = _sort8(f"    comptime for (i, j) in [{', '.join(map(str, NETWORK))}] {
 BY_HAND = _sort8("".join(re.sub(r"v#i", f"v{i}", re.sub(r"v#j", f"v{j}", STEP)) for i, j in NETWORK))
 
 
-@pytest.mark.parametrize("target", ["", "target aarch64\n"])
+@pytest.mark.parametrize("target", ["x86_64", "aarch64"])
 def test_a_network_written_as_its_comparators(target: str) -> None:
     def code(source: str) -> list[str]:
-        program, _ = compile_source(target + source)
+        program, _ = sema.analyze(parser.parse(source), target=TARGETS[target])
         lines = [re.sub(r"\s*(#|//).*", "", line).rstrip() for line in codegen.generate(program, "n.cl").splitlines()]
         return [line for line in lines if line]
 
