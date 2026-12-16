@@ -67,7 +67,7 @@ def test_a_cycle_goes_through_one_variable() -> None:
 def test_a_function_without_result_leaves_at_its_end() -> None:
     source = (
         "fn fill(p: ptr<u64>, n: u64) {\n    if (n == 0) {\n        return\n    }\n"
-        "    p[0] = n\n    return tail fill(p + 8, n - 1)\n}\n"
+        "    p[0] = n\n    return tail fill(&p[1], n - 1)\n}\n"
     )
     asm = _asm(source, "fill")
     assert asm.count("    ret ") == 1 and "jmp .Lfill_loop0" in asm
@@ -216,7 +216,7 @@ fn find_run(p: ptr<u64>, n: u64, v: u64) -> u64 {
     var i: u64 = 0
     while (i < n) {
         if (p[i] == v) {
-            return tail find_run(p + 8, n - 1, v + 1)
+            return tail find_run(&p[1], n - 1, v + 1)
         }
         i = i + 1
     }
