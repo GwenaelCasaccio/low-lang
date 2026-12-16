@@ -1658,8 +1658,13 @@ class _Fn:
             (d, _), (a, _) = reg(ops[0]), reg(ops[1])
             self.emit(mnemonic, RegOp(d), RegOp(a))
         elif mnemonic == "fmov":  # the low 64 bits of a vector into a general register, or back
-            (d, _), (a, _) = reg(ops[0]), reg(ops[1])
-            self.emit("fmov", *(RegOp(f"d{r[1:]}" if r.startswith("v") else r) for r in (d, a)))
+            (d, dt), (a, at) = reg(ops[0]), reg(ops[1])
+            if any(t.name == "f32" or (t.cls is RegClass.GPR and t.width == 32) for t in (dt, at)):  # 32 bits
+                self.emit("fmov", *(RegOp(f"s{r[1:]}" if r.startswith("v") else _w(r)) for r in (d, a)))
+                if dt.cls is RegClass.GPR and dt.signed:  # else the 32-bit write cleared the upper half
+                    self.normalize(d, dt)
+            else:
+                self.emit("fmov", *(RegOp(f"d{r[1:]}" if r.startswith("v") else r) for r in (d, a)))
         elif mnemonic == "shrn":
             (d, t), (a, _) = reg(ops[0]), reg(ops[1])
             assert isinstance(ops[2], s.Imm)
