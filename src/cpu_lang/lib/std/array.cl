@@ -23,7 +23,7 @@
 // part. Après vec_reserve, vec_push_reserved n'a plus de test.
 //
 // Une struct se donne par valeur et se copie (vec_push) ; pour la lire ou la changer sur place,
-// vec_ptr. vec_at et vec_pop rendent une valeur : T y est un scalaire.
+// vec_ptr. vec_at et vec_pop rendent une valeur : une struct y est copiée.
 
 import std.alloc
 import std.mem

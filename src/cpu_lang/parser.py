@@ -1459,7 +1459,7 @@ def select_variants(module: s.Module, machine: variants.Machine | None = None) -
 
 
 def expand_module(module: s.Module, machine: variants.Machine | None = None) -> s.Module:
-    from cpu_lang import borrows, distinct, enums, exprs, generators, generics, narrow, pointers, regunions  # noqa: PLC0415
+    from cpu_lang import borrows, distinct, enums, exprs, generators, generics, memunions, narrow, pointers, regunions  # noqa: PLC0415
     from cpu_lang.comptime import ComptimeError, expand  # noqa: PLC0415  (comptime imports this module)
 
     module, _ = select_variants(module, machine)  # already done by the caller that shows the warnings
@@ -1470,6 +1470,7 @@ def expand_module(module: s.Module, machine: variants.Machine | None = None) -> 
         narrow.check(module)  # (x + x) >> 1 in u8: refused when the bits lost are read
         module = enums.resolve(module)  # before the folding: match arms still name their variants
         module = generators.fuse(module)  # for (x in range(0, n)): the generator's body copied in
+        module = memunions.rewrite(module)  # Option of a struct: its values, written field by field
         module = regunions.rewrite(module)  # Option, Result in registers: their tags still names
         return expand(borrows.check(module))  # mut: checked on the functions as written, noalias deduced
     except (

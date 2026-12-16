@@ -24,7 +24,7 @@ from typing import Any
 
 from cpu_lang import syntax as s
 from cpu_lang.comptime import map_nodes
-from cpu_lang.exprs import ELEM_SIZE, copy_plan, walk
+from cpu_lang.exprs import ELEM_SIZE, SHOWN, copy_plan, walk
 
 type Error = tuple[int, str, s.Function]
 
@@ -110,9 +110,10 @@ class _Fn:
         if written and size > COPY_LIMIT and not p.copy:
             plan = copy_plan(size)
             pieces = " + ".join(f"{n} o" for _, n in plan)
-            self.error(p.line, f"{self.f.name} : {p.name} est modifié, donc recopié à l'entrée : struct {kind}, "
+            shown = SHOWN.get(kind, kind)  # Option<Token>, not Option__Token
+            self.error(p.line, f"{self.f.name} : {p.name} est modifié, donc recopié à l'entrée : struct {shown}, "
                                f"{size} octets, {len(plan)} load(s) et {len(plan)} store(s) ({pieces}). "
-                               f"Écris `{p.name}: {kind} copy` pour l'accepter")  # fmt: skip
+                               f"Écris `{p.name}: {shown} copy` pour l'accepter")  # fmt: skip
         elif p.copy and not written:
             self.error(p.line, f"{self.f.name} : {p.name}: {kind} copy, mais {p.name} n'est jamais modifié : "
                                "lu en place, sans copie ; retire copy")  # fmt: skip
@@ -129,7 +130,7 @@ class _Fn:
                 case s.Instr(operands=ops):
                     out |= {r for o in ops if (r := _root(o))}
         for node in _nodes(self.f.body):
-            if isinstance(node, (s.Ref, s.Convert)):
+            if isinstance(node, s.Ref) or (isinstance(node, s.Convert) and node.kind.startswith("ptr<")):
                 out.add(_root(node.target if isinstance(node, s.Ref) else node.arg) or "")
         return out
 
@@ -218,6 +219,8 @@ class _Fn:
                 if value is None:
                     self.error(line, f"return : {self.f.name} renvoie une struct {sig.ret}")
                     return [st]
+                if value == s.Name(RET):  # written field by field already (memunions.py)
+                    return [s.Return(None, line)]
                 if self._sret(value):
                     assert isinstance(value, s.FnCall)
                     return [self._call(value, s.Name(RET), line), s.Return(None, line)]
