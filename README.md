@@ -4605,8 +4605,8 @@ test "somme u64" {
 
 `cpu-lang test fichier.cl` exécute les tests **sur la machine** : chaque bloc devient une
 fonction `cl_test_k() -> u64` (`assert(c)` : `if (!(c)) { return <ligne> }`), assemblée comme
-par `build` et appelée par un petit lanceur C, un processus fils par test (un plantage n'échoue
-que son test) :
+par `build` et appelée par un harnais lui aussi écrit en cpu-lang, un processus fils par test
+(un plantage n'échoue que son test) :
 
 ```
 ✔ double  (tt.cl:11)
