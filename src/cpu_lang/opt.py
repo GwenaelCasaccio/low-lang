@@ -24,6 +24,7 @@ The catalogue:
   a whole copy, an array inside.
 - `licm`, `cse` (optmotion.py): what a loop computes the same way at each turn, before it; what is
   computed twice, once. Refused when there is nothing to move.
+- `if_convert`, `fuse`, `fission` (optloops.py): an if as a selection, two loops as one, one as several.
 """
 
 from __future__ import annotations
@@ -42,6 +43,7 @@ from cpu_lang import fields, inline
 from cpu_lang import syntax as s
 from cpu_lang.exprs import ELEM_SIZE, STRUCTS, callees, walk
 from cpu_lang.ir import Diagnostic, Level
+from cpu_lang.optloops import fission, fuse, if_convert
 from cpu_lang.optmotion import cse, fields_changed, licm
 from cpu_lang.optscope import (
     Body,
@@ -414,4 +416,12 @@ def _scalar(node: Any, v: str, new: dict[str, str], layout: Layout) -> Any:
     return node
 
 
-PASSES: dict[str, Pass] = {"inline": _inline, "sroa": _sroa, "licm": licm, "cse": cse}
+PASSES: dict[str, Pass] = {
+    "inline": _inline,
+    "sroa": _sroa,
+    "licm": licm,
+    "cse": cse,
+    "if_convert": if_convert,
+    "fuse": fuse,
+    "fission": fission,
+}

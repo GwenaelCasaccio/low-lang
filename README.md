@@ -2214,6 +2214,9 @@ ce qu'elle a fait, et le code de la portée après elle. Les portées intérieur
 | `sroa(v)` | la struct locale `v` devient une variable par champ | l'adresse de `v` est gardée ou donnée à un appel qui reste, `v` est copiée en entier, un champ tableau est lu |
 | `licm` | ce qu'une boucle recalcule à l'identique à chaque tour est calculé avant elle | rien ne peut sortir |
 | `cse` | ce qu'un bloc calcule deux fois, sans que rien ne le change entre les deux, est calculé une fois | rien n'est répété |
+| `if_convert` | les `if` de la portée deviennent des sélections (`cmov`, `csel`) : les deux valeurs sont calculées, le test choisit | un bras fait plus qu'affecter des entiers ou des pointeurs, ou calcule ce qui peut planter (division, lecture que le test ne fait pas) |
+| `fuse` | des boucles à la suite sur les mêmes tours n'en font plus qu'une | l'une utilise une variable de l'autre, ou un élément écrit à un autre tour |
+| `fission` | une boucle en plusieurs, une par groupe d'instructions sans rien en commun | tout se tient |
 
 `bytes` compte la taille des fonctions recopiées, assemblées pour la cible, autant de fois qu'elles
 le sont. `sroa(v)` se combine avec `inline` : `@opt(inline(step), sroa(it))` recopie `step(&it)`, et
@@ -2227,6 +2230,17 @@ ne peut pas l'atteindre : deux objets distincts, ou deux paramètres dont l'un e
 d'éléments différents ne suffisent pas, `ptr<u32>(p)` étant la même mémoire. `licm` ne lit avant la
 boucle que ce que le premier tour lit toujours, ne sort jamais une division, et laisse en place le
 produit flottant d'une somme : `c + a * b` n'a qu'un arrondi sur x86-64.
+
+`if_convert` vaut pour un branchement que le processeur devine mal ; bien deviné, il coûte moins que la
+sélection, qui attend toujours ses deux valeurs. Pour `fuse` et `fission`, la portée contient aussi
+la mise à zéro du compteur :
+
+```
+opt(fuse) {
+    for (i = 0; i < n; i += 1) { b[i] = a[i] * 2 }
+    for (i = 0; i < n; i += 1) { t += b[i] }
+}
+```
 
 ### Une adresse locale ne sort pas de sa fonction
 
