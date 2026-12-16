@@ -4500,7 +4500,7 @@ coût par élément, pour le P-core et pour l'E-core**, vérifiés par
   comparaisons sur 64 bits ; trop près d'une égalité, le calcul exact reprend. Les chiffres sont
   faits huit par huit, les zéros de la fin comptés dans le registre, le point inséré de même.
   Plusieurs millions de valeurs comparées à Python sur x86-64. Contre `std::to_chars` : de 0,37 à
-  0,62 sur Golden Cove, de 0,38 à 0,68 sur Gracemont, de 0,48 à 1,20 sur Neoverse N2 ; contre `printf("%.17g")`, 5 à 25 fois plus
+  0,62 sur Golden Cove, de 0,38 à 0,68 sur Gracemont, de 0,47 à 1,00 sur Neoverse N2 ; contre `printf("%.17g")`, 5 à 25 fois plus
   rapide.
 - **Chaînes qui grandissent** (`std.string`, #291) : deux types plutôt qu'une optimisation cachée,
   le coût se lit dans le nom. `String` est un `Vec<u8>` : une allocation dès le premier octet, puis
