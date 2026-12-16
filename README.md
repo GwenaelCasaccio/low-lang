@@ -963,6 +963,28 @@ refusée (`Square n'implémente pas Shape ; écris impl Shape for Square { ... }
 passe que par un pointeur de fonction écrit comme tel (`h: fn(ptr<Circle>, u64) -> f64`) : là,
 `indirect_calls_per_iter` compte l'appel.
 
+### Valeurs en paramètre : `comptime k: u64`
+
+Un paramètre `comptime` d'un type entier, ou `bool` (0 ou 1), est un nombre connu à la compilation.
+Chaque valeur a son instance, `decale(3, x)` appelle `decale__3` ; `k` est une constante dans le
+corps : dans une instruction (`shl rax, 3`), une borne, une taille, un `comptime if`.
+
+```
+fn puissance(comptime n: u64, x: u64) -> u64 {
+    comptime if (n == 0) {
+        return 1
+    } else {
+        return x * puissance(n - 1, x)     // puissance__5, puissance__4... : la récursion s'arrête
+    }
+}
+schedule decale5 = decale(k = 5)
+```
+
+L'argument est une expression constante : des entiers, des `const`, `size_of` d'un type simple,
+un paramètre `comptime` de la fonction qui appelle. Une constante de planification (`comptime U = 4`)
+et le `k` d'un `comptime for` n'ont pas encore leur valeur quand les instances sont créées : ils
+sont refusés, avec ce motif. Une variable aussi.
+
 ### Closures passées en `comptime`
 
 Un paramètre `comptime f: fn(T) -> T` prend une fonction à la compilation : une closure, ou le

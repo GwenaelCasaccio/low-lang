@@ -174,9 +174,9 @@ def test_a_generic_calls_another_and_a_struct_is_a_type() -> None:
             GENERIC + "fn h() -> u64 {\n    var g: u64 = u64(sum)\n    return g\n}\n",
             "sum est générique : pas d'adresse",
         ),
-        (GENERIC.replace("comptime T: type", "comptime T: u64"), "comptime T: u64 : ni `type` ni une interface"),
+        (GENERIC.replace("comptime T: type", "comptime T: f64"), "comptime T: f64 : ni `type`, ni un entier"),
         (GENERIC + "schedule s2 = sum(U = 3)\n", "schedule s2: sum attend un type pour T"),
-        (GENERIC + "schedule s3 = sum(T = 3)\n", "des types, pas des nombres"),
+        (GENERIC + "schedule s3 = sum(T = 3)\n", "T : un type, pas un nombre (3)"),
     ],
 )
 def test_misuses_are_refused(source: str, message: str) -> None:
