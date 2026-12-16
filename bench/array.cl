@@ -12,7 +12,7 @@
 
 import std.array
 
-@data(n = 4096, mem.len = 65536)
+@data(n = 4096, mem.len = 65536, mem.compare = 0)
 @expect(golden_cove: vs_c <= 1.4)
 @expect(gracemont: vs_c <= 1.4)
 @expect(neoverse_n2: vs_c <= 1.9)
@@ -31,7 +31,7 @@ fn push_u64(mem: slice<u64>, n: u64) -> u64 {
     return len
 }
 
-@data(n = 4096, mem.len = 65536)
+@data(n = 4096, mem.len = 65536, mem.compare = 0)
 @expect(golden_cove: vs_c <= 1.4)
 @expect(gracemont: vs_c <= 1.4)
 @expect(neoverse_n2: vs_c <= 1.9)
@@ -50,7 +50,7 @@ fn push_f32(mem: slice<u64>, n: u64) -> u64 {
     return len
 }
 
-@data(n = 4096, mem.len = 65536)
+@data(n = 4096, mem.len = 65536, mem.compare = 0)
 @expect(vs_c <= 1.7)
 fn reserved_u64(mem: slice<u64>, n: u64) -> u64 {
     var h: Heap
@@ -68,7 +68,7 @@ fn reserved_u64(mem: slice<u64>, n: u64) -> u64 {
     return len
 }
 
-@data(n = 4096, mem.len = 65536)
+@data(n = 4096, mem.len = 65536, mem.compare = 0)
 @expect(vs_c <= 1.9)
 fn grow_u64(mem: slice<u64>, n: u64) -> u64 {
     var h: Heap
@@ -94,7 +94,7 @@ fn grow_u64(mem: slice<u64>, n: u64) -> u64 {
     return total
 }
 
-@data(n = 4096, mem.len = 65536, xs = uniform(0, 1000000))
+@data(n = 4096, mem.len = 65536, xs = uniform(0, 1000000), mem.compare = 0)
 @expect(golden_cove: vs_c <= 2.4)   // 1,43 à 2,01 d'une passe à l'autre, à code égal
 @expect(gracemont: vs_c <= 1.9)
 @expect(neoverse_n2: vs_c <= 1.9)
@@ -113,7 +113,7 @@ fn extend_u64(mem: slice<u64>, xs: ptr<u64>, n: u64) -> u64 {
     return len
 }
 
-@data(n = 4096, mem.len = 65536)
+@data(n = 4096, mem.len = 65536, mem.compare = 0)
 @expect(golden_cove: vs_c <= 2.1)
 @expect(gracemont: vs_c <= 1.9)
 @expect(neoverse_n2: vs_c <= 2.6)

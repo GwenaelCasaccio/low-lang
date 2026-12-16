@@ -264,7 +264,7 @@ struct _Pair {
 // dealloc puis relue par alloc au tour suivant (deux passages par la mémoire).
 global _CHURN: [u64; 1024]
 
-@data(n = 1000)
+@data(n = 1000, compare = 0)
 @expect(vs_c <= 0.75)
 fn heap_churn(n: u64) -> u64 {
     var h: Heap

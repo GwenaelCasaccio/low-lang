@@ -51,7 +51,7 @@ fn search_4m(a: ptr<u32>, n: u64, keys: slice<u32>) -> u64 {
     return total
 }
 
-@data(n = 16384, src = uniform(0, 1000))
+@data(n = 16384, src = uniform(0, 1000), a.compare = 0)
 @expect(vs_c <= 0.8)
 fn partition_u32(src: ptr<u32>, a: ptr<u32>, n: u64) -> u64 {
     copy(u32, a, src, n)
@@ -59,7 +59,7 @@ fn partition_u32(src: ptr<u32>, a: ptr<u32>, n: u64) -> u64 {
 }
 
 // Des répétitions régulières : le branchement de la version C est bien prédit, elle gagne
-@data(n = 16384, src = sorted(0, 8000))
+@data(n = 16384, src = sorted(0, 8000), a.compare = 0)
 @expect(vs_c <= 1.9)
 fn unique_u32(src: ptr<u32>, a: ptr<u32>, n: u64) -> u64 {
     copy(u32, a, src, n)

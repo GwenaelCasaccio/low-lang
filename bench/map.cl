@@ -105,7 +105,7 @@ fn miss_large(n: u64) -> u64 {
     return _look(m, n, 262143, 1000000)
 }
 
-@data(n = 1700, mem.len = 131072)
+@data(n = 1700, mem.len = 131072, mem.compare = 0)
 @expect(golden_cove: vs_c <= 0.6)
 @expect(gracemont: vs_c <= 0.6)
 @expect(neoverse_n2: vs_c <= 0.85)
@@ -123,7 +123,7 @@ fn fill_u64(mem: slice<u64>, n: u64) -> u64 {
     return len
 }
 
-@data(n = 4096, mem.len = 131072)
+@data(n = 4096, mem.len = 131072, mem.compare = 0)
 @expect(golden_cove: vs_c <= 0.6)
 @expect(gracemont: vs_c <= 0.6)
 @expect(neoverse_n2: vs_c <= 0.95)

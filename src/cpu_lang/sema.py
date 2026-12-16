@@ -56,6 +56,9 @@ INVERSE_JUMP = {"<": "jae", "<=": "ja", ">": "jbe", ">=": "jb", "==": "jne", "!=
 COND_JUMP_SIGNED = {"<": "jl", "<=": "jle", ">": "jg", ">=": "jge", "==": "je", "!=": "jne"}
 INVERSE_JUMP_SIGNED = {"<": "jge", "<=": "jg", ">": "jle", ">=": "jl", "==": "jne", "!=": "je"}
 
+# @data keys that are no parameter. compare = 0: bench --against does not compare the returned value
+DATA_OPTIONS = ("page_kib", "threads", "smt", "keep", "compare")
+
 
 def _jump(c: s.Cond, *, inverse: bool) -> str:
     if c.signed:
@@ -1178,7 +1181,7 @@ def check_noalias(f: s.Function) -> list[tuple[int, str]]:
         if p.noalias and (t is None or (t.name != "ptr" and t.pointee is None)):
             out.append((p.line, f"noalias : '{p.name}' n'est pas un pointeur (ptr, ptr<T>)"))
     length = max(
-        (v for k, v in data.items() if "." not in k and k not in ("page_kib", "threads", "smt", "keep")),
+        (v for k, v in data.items() if "." not in k and k not in DATA_OPTIONS),
         default=1 << 16,
     )
     for name, dist in f.contents:
@@ -1830,8 +1833,8 @@ def _x86(module: s.Module, diags: list[Diagnostic], avx512: bool) -> tuple[Progr
             fn.error(f.line, f"@data(smt = {smt}) : smt = 2 avec threads = 2, les deux threads d'un même cœur "
                              "(plusieurs cœurs à deux threads : pas encore)")  # fmt: skip
         for name, _ in (*f.data, *f.contents):
-            base = name.removesuffix(".offset").removesuffix(".stride")
-            if name not in ("page_kib", "threads", "smt", "keep") and base not in params:
+            base = name.removesuffix(".offset").removesuffix(".stride").removesuffix(".compare")
+            if name not in DATA_OPTIONS and base not in params:
                 fn.error(f.line, f"@data: '{name}' n'est pas un paramètre de {f.name}")
         _check_alignment(fn, f)
         for line, msg in check_noalias(written_f):
