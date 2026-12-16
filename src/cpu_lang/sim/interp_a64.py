@@ -263,6 +263,9 @@ class A64Machine(_Machine):
                 result = None if vals[0] is None else _sign_extend(vals[0], width)
             case "rbit":
                 result = None if vals[0] is None else int(f"{vals[0] & ((1 << bits) - 1):0{bits}b}"[::-1], 2)
+            case "rev":  # the bytes in the other order
+                raw = None if vals[0] is None else vals[0] & ((1 << bits) - 1)
+                result = None if raw is None else int.from_bytes(raw.to_bytes(bits // 8, "little"), "big")
             case "clz":
                 result = None if vals[0] is None else bits - (vals[0] & ((1 << bits) - 1)).bit_length()
             case "madd" | "msub":
