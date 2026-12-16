@@ -4135,6 +4135,25 @@ Les temporaires suivent maintenant la vivacité au point courant :
 Depuis, 1200 programmes aléatoires sur 1200 (graines 0, 1000, 2000, 3000) sont identiques à
 l'évaluation Python, sans refus.
 
+Chaque graine donne aussi un second programme, sur les **entiers de toute largeur** (#386,
+`fuzztypes.py`) : `i8` à `i64`, `u8` à `u64`, `bool`, conversions, comparaisons signées,
+`min` / `max`, `select`, tableaux locaux, variables en pile. L'évaluateur ramène chaque opération
+à son type. Là où un débordement serait lu ensuite (#348), la conversion est écrite une fois sur
+deux ; sinon le compilateur doit la réclamer, ou avoir prouvé que rien ne déborde.
+
+Défauts trouvés et corrigés par les premiers programmes :
+
+- x86-64 : `i16(i16(a) + i16(a))` avec `a: i8` était ramené à 8 bits. La conversion intérieure
+  ne coûte rien, elle était retirée, et le type de la somme relu sur ce qui restait ;
+- les deux cibles : `u32(a + b)` avec `a: u16`, `b: u32` prenait le type du premier opérande ;
+- les deux cibles : `select(c, x, a << 8)` rangé dans un `i32` avec `a: i8` calculait `a << 8` sur
+  8 bits, comme l'opérande d'une division dans une expression (`1 + (a * 8) / b`) ;
+- x86-64 : `return u64(p[k] >> 2)` avec `p: ptr<i8>` décalait en non signé ;
+- x86-64 : `v = f(t[3], u[6], …)` pouvait écraser l'adresse de `t` pendant le chargement des
+  arguments, quand elle partageait son registre avec `v` ;
+- x86-64 : `b = x < 9223372036854775806` ne s'assemblait pas (`cmp` prend 32 bits), et une
+  expression qui demande plus de 4 registres intermédiaires était refusée (jusqu'à 9 maintenant).
+
 ### Une deuxième cible : aarch64
 
 ```

@@ -5,7 +5,8 @@ shifts, divisions, if / while with && || !, calls between functions, many live v
 more than 6 arguments), computes what each call must return with a small Python evaluator,
 then compiles them with `test` blocks (`assert(f2(5, 9) == 1234)`) and runs them on the core.
 A difference is a compiler bug (allocation, call, condition...): the program is kept, with
-its seed, to be replayed.
+its seed, to be replayed. Each seed gives a second program, on integers of every width and
+sign: fuzztypes.py.
 """
 
 from __future__ import annotations
@@ -16,7 +17,7 @@ from collections.abc import Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from cpu_lang import testing
+from cpu_lang import fuzztypes, testing
 
 MASK = (1 << 64) - 1
 
@@ -438,8 +439,9 @@ def program(
     return f'{text}\n\ntest "fuzz {seed}" {{\n{body}\n}}\n', checks
 
 
-def run_case(seed: int, target: str | None = None, *, selects: bool = False) -> Case:
-    source, _ = program(seed, selects=selects)
+def run_case(seed: int, target: str | None = None, *, selects: bool = False, types: bool = False) -> Case:
+    """`types`: the program of fuzztypes.py (every width and sign) for this seed, not the u64 one."""
+    source = fuzztypes.program(seed) if types else program(seed, selects=selects)[0]
     with tempfile.TemporaryDirectory() as tmp:
         path = Path(tmp) / f"fuzz{seed}.cl"
         path.write_text(source)
