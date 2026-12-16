@@ -1381,6 +1381,7 @@ def parse(
     base: Path | None = None,
     overflow_check: bool = False,
     _seen: tuple[Path, ...] = (),
+    _loaded: dict[Path, s.Module] | None = None,
 ) -> s.Module:
     """Source -> syntax tree; with `expand`, comptime and schedules are expanded (see comptime.py).
 
@@ -1412,7 +1413,7 @@ def parse(
         from cpu_lang import modules  # noqa: PLC0415  (modules imports this module)
 
         try:
-            module = modules.resolve(module, base, _seen=_seen)
+            module = modules.resolve(module, base, _seen=_seen, _loaded=_loaded)
         except modules.ModuleError as e:
             raise ParseError(str(e), e.line, 1) from None
     if not expand:
