@@ -182,7 +182,7 @@ fn reverse(comptime T: type, a: ptr<T>, n: u64) {
     var lo: ptr<T> = a
     var hi: ptr<T> = &a[n - 1]
     if (n * size_of(T) >= 64) {
-        if (size_of(T) == 1 || size_of(T) == 2 || size_of(T) == 4 || size_of(T) == 8) {
+        comptime if (size_of(T) == 1 || size_of(T) == 2 || size_of(T) == 4 || size_of(T) == 8) {
             var below: u64 = size_of(T) - 1
             var row: u64 = popcount(below) * 32  // la ligne de cette taille
             var done: u64 = _reverse_blocks(ptr<u8>(a), n * size_of(T), &_REVERSED[row])

@@ -19,178 +19,41 @@
 
 import std.option
 
-interface Integer {                                // où saturer, une fois le débordement connu
-    fn past_add(a: Self, b: Self) -> Self
-    fn past_sub(a: Self, b: Self) -> Self
-    fn past_mul(a: Self, b: Self) -> Self
-}
-
-impl Integer for u8 {
-    @inline
-    fn past_add(a: u8, b: u8) -> u8 {
-        var m: u8 = 255
-        return m
-    }
-    @inline
-    fn past_sub(a: u8, b: u8) -> u8 {
-        return 0
-    }
-    @inline
-    fn past_mul(a: u8, b: u8) -> u8 {
-        var m: u8 = 255
-        return m
-    }
-}
-
-impl Integer for u16 {
-    @inline
-    fn past_add(a: u16, b: u16) -> u16 {
-        var m: u16 = 65535
-        return m
-    }
-    @inline
-    fn past_sub(a: u16, b: u16) -> u16 {
-        return 0
-    }
-    @inline
-    fn past_mul(a: u16, b: u16) -> u16 {
-        var m: u16 = 65535
-        return m
-    }
-}
-
-impl Integer for u32 {
-    @inline
-    fn past_add(a: u32, b: u32) -> u32 {
-        var m: u32 = 4294967295
-        return m
-    }
-    @inline
-    fn past_sub(a: u32, b: u32) -> u32 {
-        return 0
-    }
-    @inline
-    fn past_mul(a: u32, b: u32) -> u32 {
-        var m: u32 = 4294967295
-        return m
-    }
-}
-
-impl Integer for u64 {
-    @inline
-    fn past_add(a: u64, b: u64) -> u64 {
-        var m: u64 = 18446744073709551615
-        return m
-    }
-    @inline
-    fn past_sub(a: u64, b: u64) -> u64 {
-        return 0
-    }
-    @inline
-    fn past_mul(a: u64, b: u64) -> u64 {
-        var m: u64 = 18446744073709551615
-        return m
-    }
-}
-
-impl Integer for i8 {
-    @inline
-    fn past_add(a: i8, b: i8) -> i8 {
-        var m: i8 = 127
-        var l: i8 = -128
+// La borne du côté où a + b, a - b, a * b sont sortis, une fois le débordement connu. Non signé,
+// une somme et un produit sortent par le haut, une différence par le bas ; signé : le signe de b,
+// ou celui du produit, le dit
+@inline
+fn _past_add(comptime T: type, a: T, b: T) -> T {
+    var m: T = max_of(T)
+    comptime if (is_signed(T)) {
+        var l: T = min_of(T)
         var low: bool = b < 0
         return select(low, l, m)
     }
-    @inline
-    fn past_sub(a: i8, b: i8) -> i8 {
-        var m: i8 = 127
-        var l: i8 = -128
+    return m
+}
+
+@inline
+fn _past_sub(comptime T: type, a: T, b: T) -> T {
+    comptime if (is_signed(T)) {
+        var m: T = max_of(T)
+        var l: T = min_of(T)
         var low: bool = b < 0
         return select(low, m, l)
     }
-    @inline
-    fn past_mul(a: i8, b: i8) -> i8 {
-        var m: i8 = 127
-        var l: i8 = -128
-        var signs: i8 = a ^ b
-        var low: bool = signs < 0
-        return select(low, l, m)
-    }
+    return 0
 }
 
-impl Integer for i16 {
-    @inline
-    fn past_add(a: i16, b: i16) -> i16 {
-        var m: i16 = 32767
-        var l: i16 = -32768
-        var low: bool = b < 0
-        return select(low, l, m)
-    }
-    @inline
-    fn past_sub(a: i16, b: i16) -> i16 {
-        var m: i16 = 32767
-        var l: i16 = -32768
-        var low: bool = b < 0
-        return select(low, m, l)
-    }
-    @inline
-    fn past_mul(a: i16, b: i16) -> i16 {
-        var m: i16 = 32767
-        var l: i16 = -32768
-        var signs: i16 = a ^ b
+@inline
+fn _past_mul(comptime T: type, a: T, b: T) -> T {
+    var m: T = max_of(T)
+    comptime if (is_signed(T)) {
+        var l: T = min_of(T)
+        var signs: T = a ^ b
         var low: bool = signs < 0
         return select(low, l, m)
     }
-}
-
-impl Integer for i32 {
-    @inline
-    fn past_add(a: i32, b: i32) -> i32 {
-        var m: i32 = 2147483647
-        var l: i32 = -2147483648
-        var low: bool = b < 0
-        return select(low, l, m)
-    }
-    @inline
-    fn past_sub(a: i32, b: i32) -> i32 {
-        var m: i32 = 2147483647
-        var l: i32 = -2147483648
-        var low: bool = b < 0
-        return select(low, m, l)
-    }
-    @inline
-    fn past_mul(a: i32, b: i32) -> i32 {
-        var m: i32 = 2147483647
-        var l: i32 = -2147483648
-        var signs: i32 = a ^ b
-        var low: bool = signs < 0
-        return select(low, l, m)
-    }
-}
-
-impl Integer for i64 {
-    @inline
-    fn past_add(a: i64, b: i64) -> i64 {
-        var m: i64 = 9223372036854775807
-        var l: i64 = -9223372036854775808
-        var low: bool = b < 0
-        return select(low, l, m)
-    }
-    @inline
-    fn past_sub(a: i64, b: i64) -> i64 {
-        var m: i64 = 9223372036854775807
-        var l: i64 = -9223372036854775808
-        var low: bool = b < 0
-        return select(low, m, l)
-    }
-    @inline
-    fn past_mul(a: i64, b: i64) -> i64 {
-        var m: i64 = 9223372036854775807
-        var l: i64 = -9223372036854775808
-        var signs: i64 = a ^ b
-        var low: bool = signs < 0
-        return select(low, l, m)
-    }
+    return m
 }
 
 // --- vérifié, saturé, bouclé ----------------------------------------------------------------
@@ -229,29 +92,29 @@ fn checked_mul(comptime T: type, a: T, b: T) -> Option<T> {
 }
 
 @inline
-fn saturating_add(comptime T: Integer, a: T, b: T) -> T {
+fn saturating_add(comptime T: type, a: T, b: T) -> T {
     var r: T
     var o: bool
     r, o = add_overflow(a, b)
-    var edge: T = T.past_add(a, b)
+    var edge: T = _past_add(T, a, b)
     return select(o, edge, r)
 }
 
 @inline
-fn saturating_sub(comptime T: Integer, a: T, b: T) -> T {
+fn saturating_sub(comptime T: type, a: T, b: T) -> T {
     var r: T
     var o: bool
     r, o = sub_overflow(a, b)
-    var edge: T = T.past_sub(a, b)
+    var edge: T = _past_sub(T, a, b)
     return select(o, edge, r)
 }
 
 @inline
-fn saturating_mul(comptime T: Integer, a: T, b: T) -> T {
+fn saturating_mul(comptime T: type, a: T, b: T) -> T {
     var r: T
     var o: bool
     r, o = mul_overflow(a, b)
-    var edge: T = T.past_mul(a, b)
+    var edge: T = _past_mul(T, a, b)
     return select(o, edge, r)
 }
 
@@ -340,7 +203,7 @@ fn _int_bits(x: u64) -> u64 for aarch64 {
 // Sous 64 bits, un bit est mis juste après ceux de x : le compte s'y arrête si x est nul
 @inline
 fn clz(comptime T: type, x: T) -> u64 {
-    if (size_of(T) == 8) {
+    comptime if (size_of(T) == 8) {
         return _int_lzcnt(u64(x))
     }
     var one: u64 = 1
@@ -350,7 +213,7 @@ fn clz(comptime T: type, x: T) -> u64 {
 
 @inline
 fn ctz(comptime T: type, x: T) -> u64 {
-    if (size_of(T) == 8) {
+    comptime if (size_of(T) == 8) {
         return _int_tzcnt(u64(x))
     }
     var one: u64 = 1
@@ -367,11 +230,11 @@ fn _int_raw(comptime T: type, x: T) -> u64 {
 // Un compte littéral : une instruction sur 32 et 64 bits (rorx, ror)
 @inline
 fn rotl(comptime T: type, x: T, k: u64) -> T {
-    if (size_of(T) == 8) {
+    comptime if (size_of(T) == 8) {
         var y: u64 = u64(x)
         return T((y << (k & 63)) | (y >> ((64 - (k & 63)) & 63)))
     }
-    if (size_of(T) == 4) {
+    comptime if (size_of(T) == 4) {
         var z: u32 = u32(x)
         var turned: u32 = (z << (u32(k) & 31)) | (z >> ((32 - (u32(k) & 31)) & 31))
         return T(turned)
@@ -383,11 +246,11 @@ fn rotl(comptime T: type, x: T, k: u64) -> T {
 
 @inline
 fn rotr(comptime T: type, x: T, k: u64) -> T {
-    if (size_of(T) == 8) {
+    comptime if (size_of(T) == 8) {
         var y: u64 = u64(x)
         return T((y >> (k & 63)) | (y << ((64 - (k & 63)) & 63)))
     }
-    if (size_of(T) == 4) {
+    comptime if (size_of(T) == 4) {
         var z: u32 = u32(x)
         var turned: u32 = (z >> (u32(k) & 31)) | (z << ((32 - (u32(k) & 31)) & 31))
         return T(turned)

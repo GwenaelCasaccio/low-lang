@@ -808,6 +808,13 @@ paramètre de planification ou d'un `comptime for`, ou de la taille d'une struct
 branches passent alors les premières vérifications (conversions, emprunts). Un `if` ordinaire sur une constante reste tel
 qu'il est écrit, sauf s'il compare un `size_of`.
 
+**Interroger un type.** Dans un `comptime if`, `T == f32` et `T != Op` comparent deux types.
+Partout, comme `size_of(T)` : `min_of(T)` et `max_of(T)`, les bornes d'un type entier ;
+`is_signed(T)` et `is_float(T)`, 1 ou 0, pour un type de nombre (un flottant est signé). Une
+énumération et un type distinct répondent comme leur type de base, mais `T == Op` n'est vrai que
+pour `Op`. Une question sans réponse (`max_of(f32)`, `is_signed` d'une struct) est une erreur.
+`std.int` s'en sert pour saturer, sans une fonction par type.
+
 ### Planifications : `schedule` et `explore`
 
 Les constantes `comptime` en tête d'une fonction sont ses **paramètres de planification** :
