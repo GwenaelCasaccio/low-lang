@@ -1343,34 +1343,44 @@ def int_divisions(f: s.Function) -> list[s.Assign | s.VarDecl]:
         )  # mul_overflow: unsigned, `mul` (rdx:rax)
         if not divides:
             continue
-        match st.target:
-            case s.Name(ident):
-                t = type_of(kinds.get(ident, ""))
-                integer = t is not None and t.cls is RegClass.GPR
-            case s.Index(base, _, field):
-                pointee = view_elem(field) or kinds.get(base, "")[4:-1]
-                if pointee in STRUCTS:
-                    pointee = STRUCTS[pointee].get(field or "", ("f32", 0))[0]
-                integer = pointee in TYPES and TYPES[pointee].cls is RegClass.GPR
-            case _:
-                integer = True
+        kind = _written_kind(st.target, kinds)
+        if kind is None:  # a global: the operands say whether it is a float division
+            sides = (st.value.lhs, st.value.rhs) if isinstance(st.value, s.BinOp) and not st.op else (st.value,)
+            floats = any(isinstance(x, s.FloatLit) or _written_kind(x, kinds) in ("f32", "f64") for x in sides)
+            integer = not floats
+        else:
+            t = type_of(kind)
+            integer = t is not None and t.cls is RegClass.GPR
         if integer:
             out.append(st)
     return out
+
+
+def _written_kind(e: s.Expr, kinds: dict[str, str]) -> str | None:
+    """Type of a variable, of an element (of a pointer or of a local array) or of a struct field.
+    None: not known from the function alone (a global)."""
+    match e:
+        case s.Name(ident):
+            return kinds.get(ident)
+        case s.Index(base, _, field):
+            if (seen := view_elem(field)) is not None:
+                return seen
+            kind = kinds.get(base, "")
+            if kind.startswith("ptr<"):
+                elem = kind[4:-1]
+            elif kind.startswith("[") and ";" in kind:
+                elem = kind[1 : kind.index(";")].strip()
+            else:
+                return None
+            return STRUCTS[elem].get(field or "", (None, 0))[0] if elem in STRUCTS else elem
+    return None
 
 
 def _u64_product(st: s.Assign | s.VarDecl, kinds: dict[str, str]) -> bool:
     """`x = a * b` / `x *= b` with x a u64 (variable or element) and no constant operand."""
     if isinstance(st, s.VarDecl):
         st = s.Assign(s.Name(st.name), "", st.init if st.init is not None else s.Imm(0), st.line)
-    match st.target:
-        case s.Name(ident):
-            kind = kinds.get(ident, "")
-        case s.Index(base, _, field) if field is None or field.startswith(VIEW):
-            kind = view_elem(field) or kinds.get(base, "")[4:-1]
-        case _:
-            return False
-    if kind != "u64":
+    if _written_kind(st.target, kinds) not in ("u64", None):  # None: a global, perhaps a u64
         return False
     if st.op == "*":
         operands: tuple[s.Expr, ...] = (st.value,)
