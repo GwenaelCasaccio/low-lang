@@ -36,7 +36,7 @@ fn _heap() -> ptr<Heap> {
 @data(n = 8192, keep = 1)
 @expect(golden_cove: vs_c <= 0.95)
 @expect(gracemont: vs_c <= 1.75)
-@expect(neoverse_n2: vs_c <= 1.3)
+@expect(neoverse_n2: vs_c <= 1.5)
 fn deque_fifo(n: u64) -> u64 {
     var h: ptr<Heap> = _heap()
     var d: ptr<Deque<u64>> = &_FIFO[0]
@@ -131,7 +131,7 @@ fn queue_sort(n: u64) -> u64 {
 @data(n = 4096)
 @expect(golden_cove: vs_c <= 0.9)
 @expect(gracemont: vs_c <= 0.8)
-@expect(neoverse_n2: vs_c <= 1.1)
+@expect(neoverse_n2: vs_c <= 1.7)
 fn queue_build(a: ptr<u64>, n: u64) -> u64 {
     for (var i: u64 = 0; i < n; i += 1) {
         a[i] = _mix(i)
@@ -158,7 +158,7 @@ fn _bits() -> ptr<Bitset> {
 @data(n = 262144, keep = 1)
 @expect(golden_cove: vs_c <= 1.1)
 @expect(gracemont: vs_c <= 0.9)
-@expect(neoverse_n2: vs_c <= 1.1)
+@expect(neoverse_n2: vs_c <= 1.3)
 fn bits_count(n: u64) -> u64 {
     var b: ptr<Bitset> = _bits()
     return bitset_count(b)

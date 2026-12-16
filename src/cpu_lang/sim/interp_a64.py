@@ -404,6 +404,18 @@ class A64Machine(_Machine):
             return 8, (0, 0)
         if (m in _LANE_INT or m in _ACROSS) and isinstance(src, RegOp) and not src.name.endswith(".8b"):
             return self._int_lanes(m, size, [o for o in ops if isinstance(o, RegOp)])
+        if m == "cnt" and isinstance(src, RegOp) and src.name.endswith(".16b"):
+            return 1, tuple(v.bit_count() if isinstance(v, int) else None for v in self.lanes(src, 1, False))
+        if m == "udot" and isinstance(src, RegOp) and isinstance(ops[2], RegOp):
+            p, q = self.lanes(src, 1, False), self.lanes(ops[2], 1, False)
+            sums: list[int | float | None] = []
+            for k, c in enumerate(self.lanes(dest, 4, False)):
+                known = [v for v in (*p[4 * k : 4 * k + 4], *q[4 * k : 4 * k + 4]) if isinstance(v, int)]
+                full = len(known) == 8 and isinstance(c, int)
+                sums.append(
+                    (int(c or 0) + sum(known[j] * known[j + 4] for j in range(4))) & 0xFFFFFFFF if full else None
+                )
+            return 4, tuple(sums)
         if m in {"cnt", "addv"} and isinstance(src, RegOp):  # popcount: bits per byte, then the 8 bytes added
             got = _repack(self.vregs.get(src.info.canonical), 1)
             bytes8 = [v for v in (got[1][:8] if got is not None else ()) if isinstance(v, int)]
