@@ -38,11 +38,19 @@ def find(name: str, base: Path | None) -> Path | None:
     return None
 
 
-def resolve(module: s.Module, base: Path | None, *, _seen: tuple[Path, ...] = ()) -> s.Module:
-    """`module` with its imports (and theirs) merged in. Not expanded yet."""
+def resolve(
+    module: s.Module,
+    base: Path | None,
+    *,
+    _seen: tuple[Path, ...] = (),
+    _loaded: dict[Path, s.Module] | None = None,
+) -> s.Module:
+    """`module` with its imports (and theirs) merged in. Not expanded yet. `_loaded`: the modules
+    already read and checked for this program; std.mem, reached by five paths, is checked once."""
     from cpu_lang import parser, sema  # noqa: PLC0415  (parser calls this module)
     from cpu_lang.ir import Level  # noqa: PLC0415
 
+    loaded = {} if _loaded is None else _loaded
     done: set[tuple[Path, str | None]] = set()
     for name, line, alias in module.imports:
         path = find(name, base)
@@ -54,16 +62,21 @@ def resolve(module: s.Module, base: Path | None, *, _seen: tuple[Path, ...] = ()
         if (path, alias) in done:
             continue
         done.add((path, alias))
-        try:
-            sub = parser.parse(path.read_text(), expand=False, base=path.parent, _seen=(*_seen, path))
-        except parser.ParseError as e:
-            raise ModuleError(f"import {name} : {path}:{e.line}: {e.message}", line) from None
-        _, diags = sema.analyze(
-            parser.expand_module(replace(sub, impls=list(sub.impls)))
-        )  # its methods are renamed in place
-        errors = [d for d in diags if d.level is Level.ERROR]
-        if errors:
-            raise ModuleError(f"import {name} : {path}:{errors[0].line}: {errors[0].message}", line)
+        if path not in loaded:
+            try:
+                sub = parser.parse(
+                    path.read_text(), expand=False, base=path.parent, _seen=(*_seen, path), _loaded=loaded
+                )
+            except parser.ParseError as e:
+                raise ModuleError(f"import {name} : {path}:{e.line}: {e.message}", line) from None
+            _, diags = sema.analyze(
+                parser.expand_module(replace(sub, impls=list(sub.impls)))
+            )  # its methods are renamed in place
+            errors = [d for d in diags if d.level is Level.ERROR]
+            if errors:
+                raise ModuleError(f"import {name} : {path}:{errors[0].line}: {errors[0].message}", line)
+            loaded[path] = sub
+        sub = loaded[path]
         if alias is not None:
             sub = _prefixed(sub, alias)
             # mem.free(p): an extern of the module is its C symbol, reached through the alias too
