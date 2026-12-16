@@ -28,11 +28,12 @@
 // encode (std.array). Les mnémoniques sont aussi dans une table de hachage : nom -> formes.
 
 import std.file
+import std.io
+import std.libc
 import std.map
 import std.array
 import std.str
 
-extern fn printf(fmt: ptr<u8>, ...) -> i32
 
 uarch golden_cove        // le cœur simulé ; l'ISA reste libre : cpu-lang test examples/regvm.cl --target aarch64
 
@@ -783,16 +784,18 @@ fn run(code: ptr<u64>, mem: ptr<u64>) -> u64 {
 
 fn main(argc: i32, argv: ptr<ptr<u8>>) -> i32 {
     var src: ptr<u8> = 0
-    var n: u64 = 0
+    var size: i64 = 0
     if (argc >= 2) {
         var path: ptr<u8> = argv[1]
-        src, n = read_file(path)
+        src, size = file_map(path)
     } else {
-        src, n = read_all(0)
+        src, size = file_read(0)
     }
-    if (u64(src) == 0) {
+    if (size < 0) {
+        eprint("regvm : lecture impossible\n")
         return 1
     }
+    var n: u64 = u64(size)
     var h: Heap
     heap_init(&h, CODE_BYTES)
     var code: Vec<u64>

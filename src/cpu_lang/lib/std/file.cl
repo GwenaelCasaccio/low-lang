@@ -1,156 +1,89 @@
-// std.file : lire un fichier entier, ou une entrée ligne par ligne (POSIX, par la libc).
+// std.file : un fichier entier en mémoire, sans la libc (#287).
 //
 //   import std.file
-//   var (src: ptr<u8>, n: u64) = read_file("prog.txt")   // src == 0 : le fichier ne s'ouvre pas
-//   ...
-//   free(src)
+//   var (src: ptr<u8>, n: i64) = file_map("prog.txt")     // n < 0 : l'erreur du noyau (-2 : absent)
+//   ...                                                     // src[n] == 0
+//   file_unmap(src, n)
+//   var (all: ptr<u8>, m: i64) = file_read(0)             // l'entrée standard, jusqu'à la fin
 //
-//   var r: Reader
-//   reader_init(&r, 0)                                    // 0 : l'entrée standard
-//   var (line: ptr<u8>, len: u64) = reader_line(&r)       // line == 0 : fin de l'entrée
-//
-// read_file / read_all lisent par blocs de 64 Kio dans un bloc qui double (realloc), et
-// ajoutent un 0 final (la libc, un parseur qui s'arrête au 0). Reader garde un tampon : une
-// ligne est cherchée par str_find (vectorisée : 32 octets par test), un appel système read
-// seulement quand le tampon est épuisé. La ligne rendue (sans son \n) est dans le tampon :
-// valable jusqu'à l'appel suivant (la copier dans une arène pour la garder, str_copy).
+// file_map : le noyau place les pages du fichier à la lecture, rien n'est copié. Écrire dans ces
+// pages est permis et ne change pas le fichier. S'il est raccourci par un autre programme pendant
+// ce temps, lire au-delà de sa nouvelle fin arrête le programme (SIGBUS). Ce qui ne se mappe pas
+// (un tube, /proc) est lu par file_read, dans un bloc qui double.
+// Les deux ajoutent un 0 après le dernier octet. Ligne par ligne : std.io, Reader.
 
-import std.libc
-import std.str
+import std.sys
 
-extern fn open(path: ptr<u8>, flags: i32, ...) -> i32
-extern fn read(fd: i32, buf: ptr<u8>, n: u64) -> i64
-extern fn close(fd: i32) -> i32
+const _FILE_FIRST = 65536
 
-const CHUNK = 65536
-
-// tout ce que fd contient jusqu'à la fin : (octets, longueur), un 0 après ; (0, 0) si read échoue
-fn read_all(fd: i32) -> (ptr<u8>, u64) {
-    var cap: u64 = CHUNK
-    var buf: ptr<u8> = malloc(cap)
-    if (buf == 0) {
-        write(2, "std.file: plus de mémoire\n", 27)
-        abort()
+// jusqu'à la fin de fd : (octets, longueur) ; (0, erreur) si la lecture échoue
+fn file_read(fd: i32) -> (ptr<u8>, i64) {
+    var none: ptr<u8> = 0
+    var cap: u64 = _FILE_FIRST
+    var at: i64 = sys_mmap(none, cap, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0)
+    if (at < 0) {
+        return (none, at)
     }
     var n: u64 = 0
-    var going: u64 = 1
-    var failed: u64 = 0
-    while (going != 0) {
-        if (cap - n < 4096) {                      // toujours de la place pour un bloc et le 0
-            cap = cap * 2
-            var p: ptr<u8> = realloc(buf, cap)
-            if (p == 0) {
-                write(2, "std.file: plus de mémoire\n", 27)
-                abort()
+    while (1 == 1) {
+        if (n + 1 == cap) {                        // toujours la place du 0
+            var moved: i64 = sys_mremap(ptr<u8>(at), cap, cap * 2, MREMAP_MAYMOVE)
+            if (moved < 0) {
+                sys_munmap(ptr<u8>(at), cap)
+                return (none, moved)
             }
-            buf = p
+            at = moved
+            cap = cap * 2
         }
-        var at: ptr<u8> = buf
-        at += n
-        var got: i64 = read(fd, at, cap - n - 1)
+        var buf: ptr<u8> = ptr<u8>(at)
+        var got: i64 = sys_read(fd, &buf[n], cap - n - 1)
+        if (got == 0) {
+            break
+        }
         if (got > 0) {
             n += u64(got)
         } else {
-            going = 0
-            if (got < 0) {
-                failed = 1
+            if (got != -4) {                       // EINTR : un signal, à refaire
+                sys_munmap(buf, cap)
+                return (none, got)
             }
         }
     }
-    buf[n] = 0
-    if (failed != 0) {
-        free(buf)
-        var none: ptr<u8> = 0
-        return (none, 0)
-    }
-    return (buf, n)
+    sys_mremap(ptr<u8>(at), cap, n + 1, 0)         // le reste est rendu : file_unmap ne connaît que n
+    return (ptr<u8>(at), i64(n))
 }
 
-// le fichier entier ; (0, 0) s'il ne s'ouvre pas (perror dit pourquoi : chemin, droits)
-fn read_file(path: ptr<u8>) -> (ptr<u8>, u64) {
-    var fd: i32 = open(path, 0)                    // O_RDONLY
-    if (fd < 0) {
-        perror(path)
-        var none: ptr<u8> = 0
-        return (none, 0)
-    }
-    var (buf: ptr<u8>, n: u64) = read_all(fd)
-    close(fd)
-    return (buf, n)
-}
-
-struct Reader {
-    buf: ptr<u8>
-    cap: u64
-    len: u64      // octets lus dans buf
-    pos: u64      // début de la ligne suivante
-    eof: u64
-    fd: i32
-}
-
-fn reader_init(r: ptr<Reader>, fd: i32) {
-    var p: ptr<u8> = malloc(CHUNK)
-    if (p == 0) {
-        write(2, "std.file: plus de mémoire\n", 27)
-        abort()
-    }
-    r[0].buf = p
-    r[0].cap = CHUNK
-    r[0].len = 0
-    r[0].pos = 0
-    r[0].eof = 0
-    r[0].fd = fd
-}
-
-fn reader_free(r: ptr<Reader>) {
-    free(r[0].buf)
-    r[0].buf = 0
-}
-
-// la ligne suivante (sans son \n) : (adresse, longueur) ; (0, 0) à la fin de l'entrée
-fn reader_line(r: ptr<Reader>) -> (ptr<u8>, u64) {
+fn file_map(path: ptr<u8>) -> (ptr<u8>, i64) {
     var none: ptr<u8> = 0
-    while (1 == 1) {
-        var avail: u64 = r[0].len - r[0].pos
-        var start: ptr<u8> = r[0].buf
-        var pos: u64 = r[0].pos
-        start += pos
-        var k: u64 = str_find(start, avail, '\n')
-        if (k < avail) {                           // une ligne entière dans le tampon
-            r[0].pos = pos + k + 1
-            return (start, k)
-        }
-        if (r[0].eof != 0) {
-            if (avail == 0) {
-                return (none, 0)
+    var opened: i64 = sys_openat(AT_FDCWD, path, O_RDONLY, 0)
+    if (opened < 0) {
+        return (none, opened)
+    }
+    var fd: i32 = i32(opened)
+    var n: i64 = sys_lseek(fd, 0, SEEK_END)
+    if (n > 0) {
+        // n + 1 octets à zéro, le fichier par-dessus : le 0 final existe même si n remplit sa page
+        var size: u64 = u64(n)
+        var at: i64 = sys_mmap(none, size + 1, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0)
+        if (at > 0) {
+            var p: ptr<u8> = ptr<u8>(at)
+            var over: i64 = sys_mmap(p, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_FIXED, fd, 0)
+            if (over == at) {
+                sys_close(fd)
+                return (p, n)
             }
-            r[0].pos = r[0].len                    // la dernière ligne, sans \n
-            return (start, avail)
-        }
-        if (pos != 0) {                            // le début de ligne en tête du tampon
-            memmove(r[0].buf, start, avail)
-            r[0].len = avail
-            r[0].pos = 0
-        }
-        if (r[0].len == r[0].cap) {                // une ligne plus longue que le tampon
-            var cap: u64 = r[0].cap * 2
-            var p: ptr<u8> = realloc(r[0].buf, cap)
-            if (p == 0) {
-                write(2, "std.file: plus de mémoire\n", 27)
-                abort()
-            }
-            r[0].buf = p
-            r[0].cap = cap
-        }
-        var at: ptr<u8> = r[0].buf
-        var len: u64 = r[0].len
-        at += len
-        var got: i64 = read(r[0].fd, at, r[0].cap - len)
-        if (got > 0) {
-            r[0].len = len + u64(got)
-        } else {
-            r[0].eof = 1
+            sys_munmap(p, size + 1)
         }
     }
-    return (none, 0)
+    sys_lseek(fd, 0, SEEK_SET)
+    var (buf: ptr<u8>, len: i64) = file_read(fd)
+    sys_close(fd)
+    return (buf, len)
+}
+
+// p et n rendus par file_map ou file_read
+fn file_unmap(p: ptr<u8>, n: i64) {
+    if (n >= 0) {
+        sys_munmap(p, u64(n) + 1)
+    }
 }

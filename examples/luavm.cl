@@ -26,8 +26,8 @@
 
 import std.file
 import std.libc
+import std.libc
 
-extern fn printf(fmt: ptr<u8>, ...) -> i32
 
 uarch golden_cove
 
@@ -797,11 +797,12 @@ fn main(argc: i32, argv: ptr<ptr<u8>>) -> i32 {
         return 2
     }
     var path: ptr<u8> = argv[1]
-    var (src: ptr<u8>, n: u64) = read_file(path)
-    if (u64(src) == 0) {
+    var (src: ptr<u8>, size: i64) = file_map(path)
+    if (size < 0) {
         printf("luavm : %s ne s'ouvre pas\n", path)
         return 2
     }
+    var n: u64 = u64(size)
     var head: ptr<u32> = ptr<u32>(src)
     var nk: u64 = u64(head[0])
     var nf: u64 = u64(head[1])

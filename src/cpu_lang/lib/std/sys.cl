@@ -22,7 +22,11 @@ const PROT_READ = 1
 const PROT_WRITE = 2
 const PROT_NONE = 0
 const MAP_PRIVATE = 2
+const MAP_FIXED = 16
 const MAP_ANONYMOUS = 32
+const MREMAP_MAYMOVE = 1
+const SEEK_SET = 0
+const SEEK_END = 2
 const CLOCK_MONOTONIC = 1
 
 // read : les octets lus, 0 en fin de fichier
@@ -61,6 +65,15 @@ fn sys_close(fd: i32) -> i64 for aarch64 {
     return syscall(57, fd)
 }
 
+// lseek : la nouvelle position (-29, ESPIPE : un tube)
+fn sys_lseek(fd: i32, off: i64, whence: i32) -> i64 for x86_64 {
+    return syscall(8, fd, off, whence)
+}
+
+fn sys_lseek(fd: i32, off: i64, whence: i32) -> i64 for aarch64 {
+    return syscall(62, fd, off, whence)
+}
+
 // mmap : l'adresse (un négatif : l'erreur)
 fn sys_mmap(addr: ptr<u8>, n: u64, prot: i32, flags: i32, fd: i32, off: u64) -> i64 for x86_64 {
     return syscall(9, addr, n, prot, flags, fd, off)
@@ -77,6 +90,15 @@ fn sys_mprotect(addr: ptr<u8>, n: u64, prot: i32) -> i64 for x86_64 {
 
 fn sys_mprotect(addr: ptr<u8>, n: u64, prot: i32) -> i64 for aarch64 {
     return syscall(226, addr, n, prot)
+}
+
+// mremap : l'adresse du bloc agrandi ou réduit (MREMAP_MAYMOVE : il peut changer de place)
+fn sys_mremap(addr: ptr<u8>, old: u64, n: u64, flags: i32) -> i64 for x86_64 {
+    return syscall(25, addr, old, n, flags)
+}
+
+fn sys_mremap(addr: ptr<u8>, old: u64, n: u64, flags: i32) -> i64 for aarch64 {
+    return syscall(216, addr, old, n, flags)
 }
 
 // munmap : 0
