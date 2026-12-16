@@ -3051,7 +3051,8 @@ def _compile(
     module = parser.parse(text, expand=False, base=path.parent)
     machine = select(module.target, None)
     module, _ = parser.select_variants(module, variants.Machine(machine.name, ua.key))
-    program, diags = sema.analyze(parser.expand_module(module), avx512=ua.avx512, target=machine)
+    keep = frozenset(functions or ())
+    program, diags = sema.analyze(parser.expand_module(module), avx512=ua.avx512, target=machine, keep=keep)
     errors = [d for d in diags if d.level is Level.ERROR]
     if errors:
         raise AdviseError(f"ligne {errors[0].line} : {errors[0].message}")

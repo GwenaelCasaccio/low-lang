@@ -4038,8 +4038,11 @@ Un module est un fichier `.cl`. Ses fonctions, `extern`, structs et globales rej
 programme sous leur propre nom (un seul espace de noms, comme en C) : un nom défini deux fois
 est une erreur, un module atteint par deux chemins n'est fusionné qu'une fois, un import
 circulaire est signalé. Chaque module est d'abord vérifié seul, et une erreur est signalée
-dans son propre fichier (`import bad : bad.cl:2: nom inconnu 'y'`). Les fonctions importées
-sont compilées et liées ; `sim` n'analyse que les boucles du fichier donné, sauf `-f nom`.
+dans son propre fichier (`import bad : bad.cl:2: nom inconnu 'y'`). Des fonctions et
+globales importées, seules celles que le fichier atteint sont compilées (un appel, `&f`, un nom, de
+proche en proche ; #419) : `import std.string` sans s'en servir ne coûte rien. Ce que le fichier
+définit lui-même reste toujours, ses `schedule` compris. Pour offrir une fonction importée à du C,
+écris une fonction qui l'appelle. `sim` n'analyse que les boucles du fichier donné, sauf `-f nom`.
 
 `import std.reduce as r` garde les noms à part : les fonctions et globales du module
 deviennent `r.sum_f32`, `r.X` (dans le module aussi : ses propres appels suivent, une variable

@@ -8,8 +8,8 @@ under their own names (one flat namespace, as in C): a name defined twice is an 
 `mem.X` (also inside the module), only its externs (C
 symbols: malloc) and structs stay global. Its tests are not imported, nor the globals only they
 use. Each module is checked on its own first, so that an error in it is reported in its own
-file. Imported functions are compiled and linked, but `sim` only
-analyzes the loops of the file it is given (`-f` names an imported one).
+file. Of the imported functions and globals, only those the file reaches are compiled (`reached`);
+`sim` only analyzes the loops of the file it is given (`-f` names an imported one).
 """
 
 from __future__ import annotations
@@ -141,7 +141,7 @@ def _merge(into: s.Module, sub: s.Module, name: str, line: int, path: Path) -> N
             continue  # the same module reached twice
         if sc.name in functions or sc.name in schedules:
             raise clash("la fonction", sc.name)
-        into.schedules.append(sc)
+        into.schedules.append(replace(sc, module=sc.module or name))
     externs = {f.name: f for f in into.externs}
     for f in sub.externs:
         if f.name in functions:
@@ -157,7 +157,11 @@ def _merge(into: s.Module, sub: s.Module, name: str, line: int, path: Path) -> N
             into.structs.append(t)
         elif t not in into.structs:
             raise clash("la struct", t.name)
-    for attr in ("interfaces", "impls", "generic_uses"):  # declarations: appended, their clashes found by generics.py
+    for impl in sub.impls:  # its methods, functions of the module like the others
+        methods = tuple(replace(f, module=f.module or name, source=f.source or str(path)) for f in impl.functions)
+        if (impl := replace(impl, functions=methods)) not in into.impls:
+            into.impls.append(impl)
+    for attr in ("interfaces", "generic_uses"):  # declarations: appended, their clashes found by generics.py
         getattr(into, attr).extend(x for x in getattr(sub, attr) if x not in getattr(into, attr))
     distincts = {d.name for d in into.distincts}
     for d in sub.distincts:
@@ -181,6 +185,52 @@ def _merge(into: s.Module, sub: s.Module, name: str, line: int, path: Path) -> N
         if g.name in test_only:
             continue
         if g.name not in globals_:
-            into.globals.append(g)
+            into.globals.append(replace(g, module=g.module or name))
         elif g not in into.globals:
             raise clash("la globale", g.name)
+
+
+def reached(module: s.Module, keep: frozenset[str] = frozenset()) -> s.Module:
+    """The expanded module without the imported functions and globals that nothing written in the
+    file leads to: calls, addresses, names. `keep`: imported functions wanted all the same
+    (`sim -f sum_f32`). What the file itself defines always stays."""
+    by_name = {f.name: f for f in module.functions}
+    todo = [f for f in module.functions if f.module is None or f.own or f.name in keep]
+    seen = {f.name for f in todo}
+    names: set[str] = set()
+    while todo:
+        f = todo.pop()
+        new = _mentioned(f) - names
+        names |= new
+        for n in new - seen:
+            if n in by_name:
+                seen.add(n)
+                todo.append(by_name[n])
+    return replace(
+        module,
+        functions=[f for f in module.functions if f.name in seen],
+        globals=[g for g in module.globals if g.module is None or not g.symbol or g.name in names],
+    )
+
+
+def _mentioned(f: s.Function) -> set[str]:
+    """The functions and globals f may name. More at worst (a field named like a function)."""
+    from cpu_lang.comptime import local_names  # noqa: PLC0415
+
+    called: set[str] = set()
+    words: set[str] = set()
+
+    def walk(node: object) -> None:
+        if isinstance(node, str):
+            words.add(node)
+        elif isinstance(node, (tuple, list)):
+            for x in node:
+                walk(x)
+        elif is_dataclass(node) and not isinstance(node, type):
+            if isinstance(node, s.FnCall):
+                called.add(node.fn)
+            for x in fields(node):
+                walk(getattr(node, x.name))
+
+    walk((f.body, f.same_as, f.expects))
+    return (words - local_names(f)) | called

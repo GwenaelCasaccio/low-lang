@@ -195,7 +195,7 @@ class Expansion:
         self.unrolled = {f.name: f for f in expanded.functions}
         rewritten, _ = sema.front(comptime.select_isa(expanded, neon=False))
         self.rewritten = {f.name: f for f in rewritten.functions}
-        self.program, self.diagnostics = sema.analyze(expanded)
+        self.program, self.diagnostics = sema.analyze(expanded, keep=frozenset(self.unrolled))
 
     def names(self) -> list[str]:
         """The functions of the file (not those it imports), schedules included."""
