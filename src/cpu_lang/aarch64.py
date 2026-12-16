@@ -100,8 +100,8 @@ _NARROW = {"16b": ("8h", "8b"), "4s": ("4s", "4h"), "2d": ("2d", "2s")}
 
 _PREFETCH = frozenset({"pldl1keep", "pldl2keep", "pldl1strm"})  # prfm: load, into L1 or L2, kept or passing
 _RAW = frozenset({"cmeq", "fcmeq", "fcmgt", "fcmge", "mvn", "and", "orr", "shrn", "ushr", "fmov", "rbit", "clz",
-                  "rev", "cnt", "udot", "uaddw", "uaddw2", "saddw", "saddw2", "cmgt", "cmhi", "cmge", "cmhs", "bit", "umov",
-                  "tbl", *(f"{s_}{m}{v}" for s_ in "su" for m in ("max", "min") for v in ("", "v"))})  # fmt: skip
+                  "rev", "cnt", "udot", "uaddw", "uaddw2", "saddw", "saddw2", "cmgt", "cmhi", "cmge", "cmhs", "bit",
+                  "umov", "tbl", *(f"{s_}{m}{v}" for s_ in "su" for m in ("max", "min") for v in ("", "v"))})  # fmt: skip
 _INT_LANES = ("i32", "i64")
 _VEC_INT = {"+": "add", "-": "sub", "*": "mul", "&": "and", "|": "orr", "^": "eor"}  # lane by lane
 
