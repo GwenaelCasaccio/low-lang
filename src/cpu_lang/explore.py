@@ -90,6 +90,8 @@ def explore(
     f = next((g for g in module.functions if g.name == function), None)
     if f is None:
         raise ExploreError(f"fonction inconnue '{function}'")
+    settled = comptime.settle(module)  # comptime U = N * 2: a number, which the grid can change
+    f = next(g for g in settled.functions if g.name == function)
     params = comptime.parameters(f)
     choices = planning.choices(f)
     unknown = [k for k in grid if k not in params and k not in choices]

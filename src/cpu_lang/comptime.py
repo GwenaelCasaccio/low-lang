@@ -7,11 +7,15 @@ simulation, report) sees the unrolled code, with the line of each copied stateme
   acc#k                          the name acc0, acc1...
   k, U in an operand             a constant; k*32 in an address: a displacement
   2 * U + 1                      folded to a constant
+A constant, a bound and an array size take a constant expression: integers, integer `const`,
+comptime constants, size_of, align_of and the integer operators (`constant`).
 """
 
 from __future__ import annotations
 
+import ast
 import dataclasses
+import re
 from collections.abc import Callable, Iterator
 from typing import Any
 
@@ -55,6 +59,166 @@ class ComptimeError(Exception):
 type Env = dict[str, int]
 
 
+_AST_OPS = {
+    ast.Add: "+", ast.Sub: "-", ast.Mult: "*", ast.Div: "/", ast.Mod: "%", ast.LShift: "<<",
+    ast.RShift: ">>", ast.BitAnd: "&", ast.BitOr: "|", ast.BitXor: "^",
+}  # fmt: skip
+_SIZE = re.compile(r"\b(size_of|align_of)\(([^()]*)\)")
+_WORD = re.compile(r"[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z0-9_]+)*")
+
+
+def constant(e: s.Expr, env: Env, line: int) -> int:
+    """The value of a constant expression, exact: an error rather than a value that wraps."""
+
+    def value(e: s.Expr) -> int:
+        match e:
+            case s.Imm(v):
+                return v
+            case s.Name(ident) if ident in env:
+                return env[ident]
+            case s.Name(ident):
+                raise ComptimeError(f"'{ident}' n'est pas une constante comptime", line)
+            case s.FnCall(("size_of" | "align_of") as fn, (s.Name(kind),)):
+                return _size(fn, kind, line)
+            case s.BinOp(op, lhs, rhs) if op in _FOLD:
+                a, b = value(lhs), value(rhs)
+                if op in "/%" and b == 0:
+                    raise ComptimeError(f"'{e}' : division par zéro à la compilation", line)
+                if op in ("<<", ">>") and not 0 <= b < 64:
+                    raise ComptimeError(f"'{e}' : décalage de {b} (entre 0 et 63)", line)
+                v = a << b if op == "<<" else _FOLD[op](a, b)
+                if not -(1 << 63) <= v < 1 << 64:
+                    raise ComptimeError(f"'{e}' = {v} : ne tient pas dans 64 bits", line)
+                return v
+        raise ComptimeError(
+            f"'{e}' n'est pas calculable à la compilation (entiers, const, constantes comptime, size_of, align_of)",
+            line,
+        )
+
+    return value(e)
+
+
+def _size(fn: str, kind: str, line: int) -> int:
+    from cpu_lang import exprs  # noqa: PLC0415  (exprs imports this module)
+
+    if (known := exprs.size_and_align(kind)) is None:
+        raise ComptimeError(f"{fn}({kind}) : un type (u32, f64, ptr<T>, une struct ou une union)", line)
+    return known[0 if fn == "size_of" else 1]
+
+
+def constant_names(text: str) -> set[str]:
+    """The constants an array size names: `N * size_of(T)` -> {N}."""
+    return set(_WORD.findall(_SIZE.sub("0", text)))
+
+
+def _size_text(text: str, env: Env, line: int) -> int:
+    """`U * 2`, the size in an array's type, kept as text there (parser.array_kind)."""
+
+    def name(m: re.Match[str]) -> str:
+        return f"({constant(s.Name(m[0]), env, line)})"
+
+    sized = _SIZE.sub(lambda m: str(_size(m[1], m[2], line)), text)
+
+    def tree(n: ast.expr) -> s.Expr:
+        match n:
+            case ast.Constant(value=int() as v):
+                return s.Imm(v)
+            case ast.UnaryOp(op=ast.USub(), operand=ast.Constant(value=int() as v)):
+                return s.Imm(-v)
+            case ast.BinOp(left, op, right) if type(op) in _AST_OPS:
+                return s.BinOp(_AST_OPS[type(op)], tree(left), tree(right))
+        raise ComptimeError(f"taille '{text}' : une expression entière constante", line)
+
+    try:
+        return constant(tree(ast.parse(_WORD.sub(name, sized), mode="eval").body), env, line)
+    except SyntaxError:
+        raise ComptimeError(f"taille '{text}' : une expression entière constante", line) from None
+
+
+def _array_kind(kind: str, env: Env, line: int) -> str:
+    """`[f32; U * 2]` -> `[f32; 8]`."""
+    if not kind.startswith("["):
+        return kind
+    elem, _, size = kind[1:-1].rpartition("; ")
+    if size.isdigit():
+        return kind
+    n = _size_text(size, env, line)
+    if n <= 0:
+        raise ComptimeError(f"'{kind}' : taille {size} = {n}", line)
+    return f"[{elem}; {n}]"
+
+
+def _constants(module: s.Module) -> Env:
+    """The integer `const` of the program."""
+    return {
+        g.name: g.values[0]
+        for g in module.globals
+        if not g.symbol and g.size is None and g.values and isinstance(g.values[0], int)
+    }
+
+
+def settle(module: s.Module) -> s.Module:
+    """What depends only on the `const` and the types, computed: `comptime U = N * 2` is then
+    the number 8, which a schedule can change like any other, `[u8; N * 2]` an array of 8.
+    What names a comptime constant waits for it (_block); what cannot be computed too, and the
+    error is given there."""
+    from cpu_lang import exprs  # noqa: PLC0415  (exprs imports this module)
+
+    consts = _constants(module)
+    exprs.register_structs(module.structs)  # size_of(P); their errors are given by the analysis
+
+    def let(st: s.ComptimeLet) -> s.ComptimeLet:
+        if isinstance(st.value, int) or (isinstance(st.value, str) and st.value not in consts):
+            return st
+        e = s.Name(st.value) if isinstance(st.value, str) else st.value
+        try:
+            return dataclasses.replace(st, value=constant(e, consts, st.line))
+        except ComptimeError:
+            return st
+
+    def var(st: s.VarDecl) -> s.VarDecl:
+        try:
+            kind = _array_kind(st.kind, consts, st.line)
+        except ComptimeError:
+            return st
+        return st if kind == st.kind else dataclasses.replace(st, kind=kind)
+
+    def derived(body: tuple[s.Stmt, ...]) -> tuple[s.Stmt, ...]:
+        """`comptime V = U`, U a number (or the k of a `comptime for`): not a choice named U."""
+        numbers: set[str] = set()
+        while True:
+            found = set(numbers)
+
+            def note(
+                n: s.ComptimeLet | s.ComptimeFor, found: set[str] = found, numbers: frozenset[str] = frozenset(numbers)
+            ) -> s.ComptimeLet | s.ComptimeFor:
+                if isinstance(n, s.ComptimeFor):
+                    found.add(n.var)
+                elif not isinstance(n.value, str):
+                    found.add(n.name)
+                elif n.value in numbers:
+                    found.add(n.name)
+                    return dataclasses.replace(n, value=s.Name(n.value))
+                return n
+
+            body = map_nodes(body, (s.ComptimeLet, s.ComptimeFor), note)
+            if found == numbers:
+                return body
+            numbers |= found
+
+    def sized(g: s.Global) -> s.Global:
+        try:
+            return _sized(g, consts)
+        except ComptimeError:
+            return g
+
+    functions = [
+        dataclasses.replace(f, body=derived(map_nodes(map_nodes(f.body, s.ComptimeLet, let), s.VarDecl, var)))
+        for f in module.functions
+    ]
+    return dataclasses.replace(module, functions=functions, globals=[sized(g) for g in module.globals])
+
+
 def parameters(f: s.Function) -> dict[str, int]:
     """The leading integer `comptime` constants of a function: what a schedule can change (with
     its planning choices, planning.choices)."""
@@ -87,12 +251,7 @@ def expand(module: s.Module) -> s.Module:
     except slices.SliceError as e:
         raise ComptimeError(str(e), e.line) from None
     module = _literals(module)
-    consts: Env = {}
-    for g in module.globals:
-        if not g.symbol and g.size is None:
-            value = g.values[0]
-            assert isinstance(value, int)
-            consts[g.name] = value
+    consts = _constants(module)
     module = dataclasses.replace(module, globals=[_sized(g, consts) for g in module.globals])
     originals = {f.name: f for f in module.functions}  # their planning choices still written
 
@@ -213,9 +372,7 @@ def _sized(g: s.Global, consts: Env) -> s.Global:
     """`const T: [u8; N] = [...]`: N is an integer constant of the program."""
     if g.size is None:
         return g
-    if g.size not in consts:
-        raise ComptimeError(f"'{g.name}': taille '{g.size}' : un entier ou une constante entière (const N = 8)", g.line)
-    n = consts[g.size]
+    n = _size_text(g.size, consts, g.line)
     if n <= 0:
         raise ComptimeError(f"'{g.name}': taille {g.size} = {n}", g.line)
     if g.values and len(g.values) != n:
@@ -383,14 +540,6 @@ def _cond(c: s.CondExpr, env: Env) -> s.CondExpr:
     raise AssertionError(c)
 
 
-def _bound(b: int | str, env: Env, line: int) -> int:
-    if isinstance(b, int):
-        return b
-    if b not in env:
-        raise ComptimeError(f"'{b}' n'est pas une constante comptime", line)
-    return env[b]
-
-
 def _block(
     stmts: tuple[s.Stmt, ...],
     outer: Env,
@@ -425,12 +574,13 @@ def _block(
                     out.extend(_generated(block(wide, env), st.line))
                 else:
                     out.extend(_generated((s.Vectorized(block(wide, env), block(narrow, env), st.line),), st.line))
-            case s.ComptimeLet(name, value, line) if isinstance(value, int):
+            case s.ComptimeLet(name, value, line) if not isinstance(value, str):
                 if name in env:
                     raise ComptimeError(f"constante comptime '{name}' déjà définie", line)
-                env[name] = overrides.get(name, value) if overrides else value
+                known = value if isinstance(value, int) else constant(value, env, line)
+                env[name] = overrides.get(name, known) if overrides else known
             case s.ComptimeFor(var, lo, hi, body, line):
-                start, stop = _bound(lo, env, line), _bound(hi, env, line)
+                start, stop = constant(lo, env, line), constant(hi, env, line)
                 if var in env:
                     raise ComptimeError(f"'{var}' masque une constante comptime", line)
                 if stop - start > MAX_COPIES:
@@ -439,9 +589,7 @@ def _block(
                     out.extend(block(body, env | {var: value}))
             case s.VarDecl(name=name, line=line, init=init):
                 new_init = _expr(init, env, line) if init is not None else None
-                kind = st.kind
-                if kind.startswith("[") and (count := kind[1:-1].split("; ")[-1]) in env:  # [f32; N]
-                    kind = kind.replace(f"; {count}]", f"; {env[count]}]")
+                kind = _array_kind(st.kind, env, line)  # [f32; U * 2]
                 out.append(dataclasses.replace(st, name=_name(name, env, line), init=new_init, kind=kind))
                 decls[_name(name, env, line)] = st.kind
             case s.Instr(operands=ops, line=line):

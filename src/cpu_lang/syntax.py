@@ -693,8 +693,8 @@ class Distribution:
 @dataclass(frozen=True)
 class ComptimeFor:
     var: str
-    lo: int | str  # a constant or the name of a `comptime` constant
-    hi: int | str
+    lo: Expr  # constant expressions (comptime.constant)
+    hi: Expr
     body: tuple[Stmt, ...]
     line: int
 
@@ -702,7 +702,9 @@ class ComptimeFor:
 @dataclass(frozen=True)
 class ComptimeLet:
     name: str
-    value: int | str  # a str: a planning choice (`comptime D = tree`), planning.py
+    # a str: a name, a planning choice (`comptime D = tree`, planning.py) or a constant; an
+    # expression (`8 * size_of(T)`): its value, as soon as it is known (comptime.settle)
+    value: int | str | Expr
     line: int
 
 
@@ -921,7 +923,7 @@ class Global:
     const: bool
     line: int
     text: str | None = None  # a string (bytes then a 0)
-    size: str | None = None  # `[u8; N]`: the constant giving count, resolved by comptime
+    size: str | None = None  # `[u8; N * 2]`: the expression giving count, computed by comptime
     align: int | None = None  # `align 64`: address multiple of 64 (default: see exprs.global_alignment)
     module: str | None = field(default=None, compare=False)  # `import std.mem`: where it comes from (None: this file)
 
