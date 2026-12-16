@@ -53,11 +53,12 @@ def test_programs_are_reproducible_and_varied() -> None:
 
 
 @both
-@pytest.mark.parametrize("seed", [1, 2, 10, 36, 76, 154, 289, 370, 5120, 22591])
+@pytest.mark.parametrize("seed", [1, 2, 10, 36, 76, 154, 289, 370, 5120, 22591, 41677])
 def test_the_machine_agrees_on_every_type(seed: int, target: str) -> None:
     """Both kinds of functions; 76: an operand of select in its own type; 289: 8 temporaries; 370: a
     converted expression checked twice; 5120: the register of the result lent while an argument read it;
-    22591: the address of a table, read by two arguments, in the register of a third."""
+    22591: the address of a table, read by two arguments, in the register of a third;
+    41677: the operand of a division, shifted by an i64, kept in an i16."""
     case = fuzz.run_case(seed, target, types=True)
     assert not case.errors, (case.errors, case.source)
     assert not case.failures, (case.failures, case.source)
@@ -160,7 +161,15 @@ fn far_away(x: u8) -> u16 {
     return u16((i16(x) ^ i16(x)) - (0 - 2090))
 }
 
+fn shifted(c: u16, d: i64) -> i64 {
+    return d ^ ((c >> (d & 63)) / d)
+}
+
 test "un opérande calculé à part garde le type de la destination" {
+    var f: i64 = shifted(50000, 3)
+    assert(f == 2080)
+    var g: i64 = shifted(50000, 33)
+    assert(g == 33)
     var a: i32 = chosen(100, 1)
     assert(a == 25600)
     var b: i32 = divided(100, 2)
