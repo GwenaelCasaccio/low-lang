@@ -27,15 +27,13 @@ import itertools
 import multiprocessing
 import os
 import re
-import shutil
-import subprocess
+import struct
 import tempfile
 from collections.abc import Iterator
 from dataclasses import dataclass, field
-from importlib.resources import files
 from pathlib import Path
 
-from cpu_lang import alias, bench, codegen, dataflow, effects, exprs, parser, reprint, sema, testing, variants
+from cpu_lang import alias, bench, benchrun, codegen, dataflow, effects, exprs, parser, reprint, sema, testing, variants
 from cpu_lang import syntax as s
 from cpu_lang.ir import IrFunction, LabelOp, Level, Program
 from cpu_lang.sim import analyze_loop, layout
@@ -3156,57 +3154,48 @@ def _differ(old: Compiled, new: Compiled, name: str, rounding: bool = False) -> 
         return None if a is None else f"non comparée ({a if isinstance(a, str) else b})"
     fn = old.program.function(name)
     assert fn is not None
-    kinds, values, buffers = a
+    kinds, _, buffers = a
     if 1 in kinds or fn.data.get("threads", 1) > 1:
         return "non comparée (une globale en argument, ou plusieurs threads)"
-    cc = shutil.which("cc")
-    if cc is None or shutil.which("objcopy") is None or not TARGETS[fn.target].native:
-        return "non comparée (cc, objcopy, ou une autre cible)"
-    ret = {"f64": "double", "f32": "float"}.get(fn.ret or "", "uint64_t" if fn.ret else "void")
-    width = exprs.ELEM_SIZE.get(fn.ret or "", 8) * 8 if fn.ret and ret == "uint64_t" else 64
+    if not TARGETS[fn.target].native:
+        return "non comparée (une autre cible)"
+    reports = []
     with tempfile.TemporaryDirectory(prefix="cpu-lang-advise-") as tmp:
-        work = Path(tmp)
         for tag, compiled in (("a", old), ("b", new)):
-            asm = work / f"{tag}.s"
-            asm.write_text(bench._without_main(compiled.asm))
-            obj = work / f"{tag}.o"
-            res = subprocess.run([cc, "-c", "-o", str(obj), str(asm)], capture_output=True, text=True, check=False)
-            if res.returncode != 0:
-                return f"non comparée (assemblage : {res.stderr.strip()[:200]})"
-            nm = subprocess.run(["nm", "--defined-only", "-g", str(obj)], capture_output=True, text=True, check=True)
-            names = [line.split()[-1] for line in nm.stdout.splitlines() if line.strip()]
-            (work / f"{tag}.map").write_text("".join(f"{n} {tag}_{n}\n" for n in names))
-            subprocess.run(["objcopy", f"--redefine-syms={work / f'{tag}.map'}", str(obj)], check=True)
-        harness = (
-            files("cpu_lang")
-            .joinpath("harness_diff.c")
-            .read_text()
-            .replace("@FN@", name)
-            .replace("@RET@", "uint64_t" if ret == "void" else ret)
-            .replace("@VOID@", "1" if ret == "void" else "0")
-            .replace("@WIDTH@", str(width))
-            .replace("@TOLERANCE@", str(TOLERANCE.get(fn.ret or "", 0.0) if rounding else 0.0))
-            .replace("@NBUF@", str(len(buffers)))
-            .replace("@ARG_KIND@", ", ".join(map(str, kinds)))
-            .replace("@ARG_VALUE@", ", ".join(f"{v}ULL" for v in values))
-            .replace("@FARG_BITS@", ", ".join(f"{v}ULL" for v in bench._float_args(fn)))
-            .replace("@BUF_BYTES@", ", ".join(str(len(buf)) for _, buf, _ in buffers) or "0")
-            .replace("@BUF_OFFSET@", ", ".join(str(o) for _, _, o in buffers) or "0")
-        )
-        (work / "diff.c").write_text(harness)
-        (work / "data.bin").write_bytes(b"".join(buf for _, buf, _ in buffers))
-        exe = work / "diff"
-        cmd = [cc, "-O1", "-o", str(exe), str(work / "diff.c"), str(work / "a.o"), str(work / "b.o")]
-        res = subprocess.run(cmd, capture_output=True, text=True, check=False)
-        if res.returncode != 0:
-            return f"non comparée (édition de liens : {res.stderr.strip()[:200]})"
-        run = subprocess.run(
-            [str(exe), str(work / "data.bin")], capture_output=True, text=True, check=False, timeout=120
-        )
-    if run.returncode != 0 or not run.stdout.startswith("ok"):
-        return run.stdout.strip() or f"plantage ({run.returncode})"
-    gap = run.stdout.split()[1:]
-    return f"≈ {gap[0]}" if gap else None
+            mine = compiled.program.function(name)
+            assert mine is not None
+            (work := Path(tmp) / tag).mkdir()
+            try:
+                whole = bench.build_whole(compiled.program, mine, work, text=compiled.asm)
+            except bench.BenchError as e:
+                return f"non comparée ({str(e)[:200]})"
+            try:
+                reports.append(benchrun.returned(whole.run(benchrun.VALUES, 1, 1, timeout=120), whole.call))
+            except bench.BenchError as e:
+                return f"plantage ({e})"
+    (ours, buffers_a), (theirs, buffers_b) = reports
+    gap = 0.0
+    if fn.ret:
+        tolerance = TOLERANCE.get(fn.ret, 0.0) if rounding else 0.0
+        size = exprs.ELEM_SIZE.get(fn.ret, 8)
+        x, y = ours[0][:size], theirs[0][:size]
+        if x != y and tolerance > 0.0:  # a float sum cut in parts rounds otherwise
+            kind = "<f" if fn.ret == "f32" else "<d"
+            u, v = struct.unpack(kind, x)[0], struct.unpack(kind, y)[0]
+            gap = abs(u - v) / (abs(u) if abs(u) > 1e-300 else 1.0)
+            if not gap <= tolerance:
+                return f"résultat {u:.17g}, réécrit {v:.17g} (écart relatif {gap:.1e})"
+        elif x != y:
+            return f"résultat {int.from_bytes(x, 'little')}, réécrit {int.from_bytes(y, 'little')}"
+    if buffers_a != buffers_b:
+        at = next(k for k, (u, v) in enumerate(zip(buffers_a, buffers_b, strict=True)) if u != v)
+        u, v = buffers_a[at], buffers_b[at]
+        which = 0
+        while at >= len(buffers[which][1]):
+            at -= len(buffers[which][1])
+            which += 1
+        return f"tampon {which}, octet {at} : {u}, réécrit {v}"
+    return f"≈ {gap:.1e}" if gap > 0.0 else None
 
 
 def _invariant_cond(c: object, kinds: dict[str, str], written: set[str]) -> bool:
