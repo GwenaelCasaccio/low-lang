@@ -144,6 +144,8 @@ jobs:
             --markdown std-contre-c.md || { echo "échec : std.hash contre C++"; status=1; }
           COLUMNS=200 uv run cpu-lang bench bench/string.cl --target aarch64 --against --reps 3 \
             --markdown std-contre-c.md || { echo "échec : std.string contre C++"; status=1; }
+          COLUMNS=200 uv run cpu-lang bench bench/text.cl --target aarch64 --against --reps 3 \
+            --markdown std-contre-c.md || { echo "échec : std.text, std.utf8 contre la glibc"; status=1; }
           COLUMNS=200 uv run cpu-lang bench bench/num.cl --target aarch64 --against --reps 3 \
             --markdown std-contre-c.md || { echo "échec : std.num contre C++"; status=1; }
           COLUMNS=200 uv run cpu-lang bench bench/float.cl --target aarch64 --against --reps 3 \

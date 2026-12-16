@@ -126,6 +126,24 @@ fn _text_mask(s: slice<u8>, at: u64, c: u8) -> u64 {
     return out
 }
 
+// Le premier bloc, depuis at, où c est présent : sa place et son masque ; 0 : il n'y en a plus
+fn _text_next(s: slice<u8>, from: u64, c: u8) -> (u64, u64) {
+    var at: u64 = from
+    var m: u64 = 0
+    var step: u64 = _text_block()
+    while (at + step <= s.len) {
+        m = _text_same(&s.ptr[at], c)
+        if (m != 0) {
+            return (at, m)
+        }
+        at += step
+    }
+    if (at < s.len) {
+        m = _text_mask(s, at, c)
+    }
+    return (at, m)
+}
+
 // --- comparer, rogner -----------------------------------------------------------------------
 
 // n octets égaux ; n >= 1
@@ -257,16 +275,10 @@ gen fn text_split(s: slice<u8>, c: u8) -> slice<u8> {
     var block: u64 = 0
     var m: u64 = 0
     var more: bool = 1
-    if (s.len > 0) {
-        m = _text_mask(s, 0, c)
-    }
+    block, m = _text_next(s, 0, c)
     while (more) {
-        while (m == 0) {
-            block += _text_block()
-            if (block >= s.len) {
-                break
-            }
-            m = _text_mask(s, block, c)
+        if (m == 0) {
+            block, m = _text_next(s, block + _text_block(), c)
         }
         var end: u64 = s.len
         more = m != 0
