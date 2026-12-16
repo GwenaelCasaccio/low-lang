@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import random
 import re
 import shutil
@@ -285,6 +286,49 @@ def test_the_shortest_text(tmp_path: Path, target: str) -> None:
         calls = "".join(f'    ok = writes({b}, "{t}")\n    assert(ok == 1)\n' for b, t in cases[k : k + 40])
         source += f'test "{k}" {{\n    var ok: u64\n{calls}}}\n'
     path = tmp_path / "write.cl"
+    path.write_text(source)
+    outcomes, diags, _ = testing.run(path, target=target)
+    assert not [d for d in diags if d.level is Level.ERROR], diags
+    assert len(outcomes) == (len(cases) + 39) // 40
+    assert all(o.ok for o in outcomes), [o for o in outcomes if not o.ok]
+
+
+def _single(bits: int) -> float:
+    return float(struct.unpack("<f", struct.pack("<I", bits))[0])
+
+
+def _shortest_f32(bits: int) -> str:
+    """The fewest digits that name this f32, and the nearest of those, written as repr does. At a power
+    of 2 the nearest text may lie outside the (lopsided) interval, and its neighbour inside."""
+    x = _single(bits)
+    if math.isnan(x) or math.isinf(x) or x == 0:
+        return repr(x)
+    for n in range(9):
+        digits, exp = f"{abs(x):.{n}e}".split("e")
+        near = int(digits.replace(".", ""))
+        texts = [f"{near + d}e{int(exp) - n}" for d in (0, 1, -1)]
+        good = [s for s in texts if _nearest_f32(Fraction(s)) == bits & 0x7FFFFFFF]
+        if good:
+            best = min(good, key=lambda s: abs(Fraction(s) - Fraction(abs(x))))
+            return _shortest(math.copysign(float(best), x))
+    raise AssertionError(bits)
+
+
+@pytest.mark.skipif(shutil.which("cc") is None, reason="cc absent")
+@pytest.mark.parametrize("target", ["x86_64", "aarch64"])
+def test_the_shortest_text_of_an_f32(tmp_path: Path, target: str) -> None:
+    """Every f32 was compared to std::to_chars once (#420); here the edges and a few hundred."""
+    rnd = random.Random(12)
+    values = [0.0, 0.1, 0.3, 1234.5, 100.0, 16777216.0, 1e-4, 9.5e-5, 1e15, 1e16, 1e22, 3.4028234e38, float("inf")]
+    bits = [struct.unpack("<I", struct.pack("<f", v))[0] for v in values] + [1, 2, 3, 0x7FFFFF, 0x7FC00000]
+    bits += [e << 23 for e in range(1, 255, 5)] + [(e << 23) - 1 for e in range(2, 256, 5)]
+    bits += [rnd.randrange(1, 0x7F800000) for _ in range(150)] + [rnd.randrange(1, 1 << 23) for _ in range(20)]
+    cases = [(b, _shortest_f32(b)) for b in bits] + [(b | 1 << 31, _shortest_f32(b | 1 << 31)) for b in bits[:16]]
+    source = WRITER.replace("ptr<f64> = ptr<f64>", "ptr<f32> = ptr<f32>").replace("float_write(", "float_write_f32(")
+    for k in range(0, len(cases), 40):
+        calls = "".join(f'    ok = writes({b}, "{t}")\n    assert(ok == 1)\n' for b, t in cases[k : k + 40])
+        source += f'test "{k}" {{\n    var ok: u64\n{calls}}}\n'
+    path = tmp_path / "write32.cl"
     path.write_text(source)
     outcomes, diags, _ = testing.run(path, target=target)
     assert not [d for d in diags if d.level is Level.ERROR], diags

@@ -10,7 +10,8 @@
 //
 // write_ : n f64 écrits au plus court, l'un après l'autre. money : deux décimales. unit : 53 bits au
 // hasard entre 0 et 1. wide : tous les exposants. whole : des entiers de 1 à 6 chiffres. Le suffixe
-// _printf : contre snprintf("%.17g"), qui se relit aussi, sans être au plus court.
+// _printf : contre snprintf("%.17g"), qui se relit aussi, sans être au plus court. Le suffixe _f32 :
+// les mêmes séries en f32.
 
 import std.num
 import std.float
@@ -19,6 +20,7 @@ global _READY: [u64; 1]
 global _TEXT: [u8; 1048576]           // 4 séries de 8192
 global _LENGTHS: [u64; 32768]
 global _VALUES: [f64; 32768]          // à écrire, 4 séries
+global _SINGLES: [f32; 24576]         // 3 séries
 
 fn _put(k: u64, whole: u64, part: u64, digits: u64, exp: u64) {
     var p: ptr<u8> = &_TEXT[k * 32]
@@ -60,6 +62,10 @@ fn _prepare() {
         var bits: ptr<u64> = ptr<u64>(&_VALUES[i + 16384])
         bits[0] = (x & 9227875636482146303) | ((1 + (r >> 20) % 2046) << 52)
         _VALUES[i + 24576] = f64(i64(r % 1000000))
+        _SINGLES[i] = f32(_VALUES[i])
+        _SINGLES[i + 8192] = f32(_VALUES[i + 8192])
+        var single: ptr<u32> = ptr<u32>(&_SINGLES[i + 16384])
+        single[0] = u32((x & 2155872255) | ((1 + (r >> 20) % 254) << 23))
     }
 }
 
@@ -240,4 +246,39 @@ fn write_whole(n: u64) -> u64 {
 @expect(neoverse_n2: vs_c <= 0.25)
 fn write_whole_printf(n: u64) -> u64 {
     return _write(n, 24576)
+}
+
+fn _write_f32(n: u64, from: u64) -> u64 {
+    _prepare()
+    var v: ptr<f32> = &_SINGLES[from]
+    var text: [u8; 32]
+    var sum: u64 = 0
+    for (var i: u64 = 0; i < n; i += 1) {
+        sum += float_write_f32(&text[0], v[i])
+    }
+    return sum
+}
+
+@data(n = 8192, keep = 1)
+@expect(golden_cove: vs_c <= 0.66)
+@expect(gracemont: vs_c <= 0.8)
+@expect(neoverse_n2: vs_c <= 1.3)
+fn write_money_f32(n: u64) -> u64 {
+    return _write_f32(n, 0)
+}
+
+@data(n = 8192, keep = 1)
+@expect(golden_cove: vs_c <= 0.56)
+@expect(gracemont: vs_c <= 0.74)
+@expect(neoverse_n2: vs_c <= 1.3)
+fn write_unit_f32(n: u64) -> u64 {
+    return _write_f32(n, 8192)
+}
+
+@data(n = 8192, keep = 1)
+@expect(golden_cove: vs_c <= 0.64)
+@expect(gracemont: vs_c <= 0.84)
+@expect(neoverse_n2: vs_c <= 1.3)
+fn write_wide_f32(n: u64) -> u64 {
+    return _write_f32(n, 16384)
 }

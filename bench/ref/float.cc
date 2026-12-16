@@ -8,6 +8,7 @@
 static uint64_t lengths[32768];
 static char text[1048576];
 static double values[32768];
+static float singles[24576];
 static bool ready;
 
 static void put(uint64_t k, uint64_t whole, uint64_t part, uint64_t digits, uint64_t exp) {
@@ -41,6 +42,10 @@ static void prepare() {
         uint64_t bits = (x & 0x800fffffffffffffu) | ((1 + (r >> 20) % 2046) << 52);
         memcpy(&values[i + 16384], &bits, 8);
         values[i + 24576] = double(int64_t(r % 1000000));
+        singles[i] = float(values[i]);
+        singles[i + 8192] = float(values[i + 8192]);
+        uint32_t single = uint32_t((x & 0x807fffffu) | ((1 + (r >> 20) % 254) << 23));
+        memcpy(&singles[i + 16384], &single, 4);
     }
 }
 
@@ -63,12 +68,12 @@ static double read_strtod(uint64_t n, uint64_t from) {
     return sum;
 }
 
-static uint64_t write(uint64_t n, uint64_t from) {
+template <class T> static uint64_t write(uint64_t n, const T *from) {
     prepare();
     char out[32];
     uint64_t sum = 0;
     for (uint64_t i = 0; i < n; i++) {
-        sum += std::to_chars(out, out + 32, values[from + i]).ptr - out;
+        sum += std::to_chars(out, out + 32, from[i]).ptr - out;
         asm volatile("" : : "r"(out) : "memory");
     }
     return sum;
@@ -94,13 +99,16 @@ double money_strtod(uint64_t n) { return read_strtod(n, 0); }
 double unit_strtod(uint64_t n) { return read_strtod(n, 8192); }
 double wide_strtod(uint64_t n) { return read_strtod(n, 16384); }
 double many_strtod(uint64_t n) { return read_strtod(n, 24576); }
-uint64_t write_money(uint64_t n) { return write(n, 0); }
+uint64_t write_money(uint64_t n) { return write(n, values); }
 uint64_t write_money_printf(uint64_t n) { return write_printf(n, 0); }
-uint64_t write_unit(uint64_t n) { return write(n, 8192); }
+uint64_t write_unit(uint64_t n) { return write(n, values + 8192); }
 uint64_t write_unit_printf(uint64_t n) { return write_printf(n, 8192); }
-uint64_t write_wide(uint64_t n) { return write(n, 16384); }
+uint64_t write_wide(uint64_t n) { return write(n, values + 16384); }
 uint64_t write_wide_printf(uint64_t n) { return write_printf(n, 16384); }
-uint64_t write_whole(uint64_t n) { return write(n, 24576); }
+uint64_t write_whole(uint64_t n) { return write(n, values + 24576); }
 uint64_t write_whole_printf(uint64_t n) { return write_printf(n, 24576); }
+uint64_t write_money_f32(uint64_t n) { return write(n, singles); }
+uint64_t write_unit_f32(uint64_t n) { return write(n, singles + 8192); }
+uint64_t write_wide_f32(uint64_t n) { return write(n, singles + 16384); }
 
 }
