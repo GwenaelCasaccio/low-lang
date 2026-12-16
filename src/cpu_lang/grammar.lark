@@ -120,6 +120,7 @@ kind: NAME                            // a type or a register
     | NAME "<" targ ">"  -> ptr_kind  // ptr<f32>: pointer to f32 elements; ptr<ptr<u8>>: to pointers
     | NAME "<" targ ("," targ)+ ">" -> generic_kind  // Result<u64, Err>: an instance of a generic union
                                       // slice<f32>: a (ptr, len) pair, two registers (slices.py)
+    | "type_of" "(" NAME ")" -> field_kind  // var x: type_of(f), f a field of `comptime for f in fields(P)`
     | "[" kind ";" expr "]" -> array_kind  // [f32; 64], [f32; U * 2]: an array (on the stack, or a global)
     | NAME "<" (INT | NAME) DOTDOT (INT | NAME) ">" -> range_kind  // index<0..64>: a u64 in 0..63 (ranged.py)
 
@@ -205,6 +206,9 @@ assign: lvalue "=" value _NL          -> assign
       | NAME ("," NAME)+ "=" value _NL -> multi_assign   // q, r = divmod(a, b)
       | "var" "(" NAME ":" kind ("," NAME ":" kind)+ ")" "=" value _NL -> var_tuple  // var (q: u64, r: u64) = f(x)
       | lvalue AUGOP expr _NL         -> aug_assign
+      | field_place "=" value _NL     -> assign
+      | field_place AUGOP expr _NL    -> aug_assign
+field_place: NAME "(" [arg ("," arg)*] ")"  // field(p, f) = x: f a field of a struct (fieldloops.py)
 ?lvalue: NAME -> name
        | mem
        | index
@@ -258,6 +262,7 @@ label: NAME ":" _NL
 // 0..8 step 2; or over a list: for k in [1, 5, 9], for (i, j) in [(0, 1), (2, 3)]
 comptime_for: "comptime" "for" NAME "in" gbor ".." gbor [_STEP gbor] block _NL
             | "comptime" "for" NAME "in" "[" _NL? gbor ("," _NL? gbor)* ","? _NL? "]" block _NL -> comptime_list
+            | "comptime" "for" NAME "in" gbor block _NL -> comptime_fields  // for f in fields(P): once per field (fieldloops.py)
             | "comptime" "for" cnames "in" "[" _NL? ctuple ("," _NL? ctuple)* ","? _NL? "]" block _NL -> comptime_list
 cnames: "(" NAME ("," NAME)+ ")"
 ctuple: "(" gbor ("," gbor)+ ")"

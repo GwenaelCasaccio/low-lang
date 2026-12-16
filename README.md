@@ -838,6 +838,32 @@ paramètre de planification ou d'un `comptime for`, ou de la taille d'une struct
 branches passent alors les premières vérifications (conversions, emprunts). Un `if` ordinaire sur une constante reste tel
 qu'il est écrit, sauf s'il compare un `size_of`.
 
+**Parcourir les champs d'une struct.** Le corps est copié une fois par champ, dans l'ordre de la
+struct :
+
+```
+fn same(comptime T: type, a: ptr<T>, b: ptr<T>) -> bool {
+    comptime for f in fields(T) {
+        if (field(a, f) != field(b, f)) {       // a[0].x != b[0].x, puis a[0].y...
+            return 0
+        }
+    }
+    return 1
+}
+```
+
+- `field(p, f)` : le champ, lu ou écrit (`field(p, f) = 0`, `&field(p, f)`) ; `p` est un `ptr<T>` ou
+  une struct tenue par valeur ;
+- `type_of(f)` : son type, pour `var x#f: type_of(f)`, `comptime if (type_of(f) == f32)` ou un
+  argument (`hash_of(type_of(f), field(k, f))`) ;
+- `offset_of(f)` : son décalage ; `name_of(f)` : son nom, une chaîne.
+
+Les octets de remplissage ne sont dans aucun champ : ils ne sont pas lus. Un champ qui est une struct
+est donné entier (`&field(p, f)`, ou un parcours de `fields(type_of(f))`), un champ tableau est un
+pointeur vers son premier élément. Un `type_of(f)` de tableau n'est pas un type à passer. Une union n'a
+pas de `fields`. `std.hash` s'en sert pour faire d'une struct une clé de `Map` : `fields_hash`,
+`fields_eq`.
+
 **Refuser une valeur : `comptime assert`.** Rien n'est émis ; si la condition est fausse, c'est une
 erreur de compilation avec le message, qui est obligatoire. Elle nomme la planification ou
 l'instance en cause, et `explore` signale la combinaison puis passe à la suivante :
@@ -4690,7 +4716,7 @@ coût par élément, pour le P-core et pour l'E-core**, vérifiés par
 | `std.num` | `num_write_u64(out, x)`, `num_write_i64` (→ nombre d'octets ; 24 inscriptibles à `out`), `num_parse_u64(s)` (→ `(valeur, octets lus)`, 0 lu : pas de chiffre ou trop grand), `num_parse_i64` : 8 chiffres à la fois dans un registre, sans libc | [contre C++](docs/std-contre-c.md) | idem |
 | `std.float` | `float_parse(s)` (→ `(f64, octets lus)`, 0 lu : pas de nombre) : le `f64` le plus proche, exact, sans libc ; `inf` et `nan` compris. `float_parse_f32(s)` : le `f32` le plus proche, arrondi une seule fois. `float_write(out, x)` (→ nombre d'octets ; 32 inscriptibles à `out`) : le texte le plus court qui se relit exactement ; `float_write_f32(out, x)` : celui d'un `f32`. Une table de 10 Ko, présente dès qu'on appelle l'une d'elles | [contre C++](docs/std-contre-c.md) | idem |
 | `std.string` | `String` (toujours sur le tas) et `SmallString` (23 octets dans la struct), 24 octets chacune : `string_init`, `string_push(&s, &h, c)` (→ `bool`), `string_append(&s, &h, texte)`, `string_insert(&s, &h, i, texte)`, `string_write_u64`, `string_write_i64`, `string_write_f64`, `string_write_f32`, `string_reserve`, `string_clear`, `string_as_slice` (→ `slice<u8>`, sans copie), `string_append_or_exit`, `string_free` ; `small_init`, `small_push`, `small_append`, `small_write_u64`, `small_write_i64`, `small_write_f64`, `small_write_f32`, `small_clear`, `small_as_slice`, `small_on_heap`, `small_free` | un octet poussé : 2,7 c simulés | 6 c |
-| `std.hash` | `interface Hash { hash(k: Self) -> u64, eq(a: Self, b: Self) -> bool }` : les entiers, et `Str` (`ptr`, `len`) pour les chaînes ; `hash_bytes(s)` (wyhash) | `hash_bytes` : 48 octets en 6,2 c simulés | 48 octets en 5,2 c |
+| `std.hash` | `interface Hash { hash(k: Self) -> u64, eq(a: Self, b: Self) -> bool }` : les entiers, et `Str` (`ptr`, `len`) pour les chaînes ; `fields_hash`, `fields_eq` : une struct comme clé, champ par champ ; `hash_bytes(s)` (wyhash) | `hash_bytes` : 48 octets en 6,2 c simulés | 48 octets en 5,2 c |
 | `std.map` | `Map<K, V>` (`K: Hash`), `map_init(K, V, &m)`, `map_put(K, V, &m, &h, k, v)` (→ `bool`), `map_put_or_exit`, `map_get(K, V, &m, k)` (→ `Option<V>`), `map_ptr` (→ `Option<ptr<V>>`), `map_has`, `map_ptr_or_put(K, V, &m, &h, k, first)` (une seule recherche, pour compter), `map_del` (→ `bool`), `map_reserve`, `map_clear`, `map_free`, `for (s in map_each(K, V, &m))` : table de hachage sur un tas de `std.alloc`, sans la libc | `map_get`, clé `u64`, en L1 : 8,5 c simulés (trouvée), 14,7 (absente) | 14,8 et 17,0 |
 | `std.deque` | `Deque<T>`, une file à deux bouts (un anneau) : `deque_init(T, &d)`, `deque_push_back(T, &d, &h, x)` et `deque_push_front` (→ `bool`), `deque_pop_front(T, &d)` et `deque_pop_back` (→ `Option<T>`), `deque_at(T, &d, i)`, `deque_len`, `deque_reserve`, `deque_free` |
 | `std.queue` | File de priorité dans un `Vec<T>` : `queue_push(T, &q, &h, x, before)` (→ `bool`), `queue_pop(T, &q, before)` (→ `Option<T>`), `queue_make(T, a, n, before)` ; `before` est une closure, `\|a, b\| a.due < b.due` |

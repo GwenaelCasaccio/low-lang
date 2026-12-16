@@ -339,9 +339,14 @@ def fold_sizes(module: s.Module) -> tuple[s.Module, list[tuple[int, str, s.Funct
     errors: list[tuple[int, str, s.Function]] = []
 
     def fold(call: s.FnCall, line: int, f: s.Function) -> s.Expr:
-        if call.fn not in ("size_of", "align_of"):
+        if call.fn not in ("size_of", "align_of", "offset_of"):
             return call
         arg = call.args[0] if len(call.args) == 1 else None
+        if call.fn == "offset_of":  # P.x, a field of `comptime for f in fields(P)`
+            struct, _, field = arg.ident.partition(".") if isinstance(arg, s.Name) else ("", "", "")
+            if (at := field_at(struct, field)) is None:
+                errors.append((line, f"{call} : un champ de `comptime for f in fields(P)`", f))
+            return s.Imm(at[1] if at is not None else 0)
         known = size_and_align(arg.ident) if isinstance(arg, s.Name) else None
         if known is None:
             shown = ", ".join(map(str, call.args))

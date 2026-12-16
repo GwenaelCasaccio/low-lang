@@ -266,3 +266,41 @@ impl Hash for Str {
         return str_eq(a.ptr, a.len, b.ptr, b.len)
     }
 }
+
+// Une struct comme clé, champ par champ, dans l'ordre de ses champs ; les octets de remplissage ne
+// sont pas lus. Chaque champ a son impl Hash, une struct contenue aussi.
+//
+//   impl Hash for Point {
+//       fn hash(k: Point) -> u64 { return fields_hash(Point, k) }
+//       fn eq(a: Point, b: Point) -> bool { return fields_eq(Point, a, b) }
+//   }
+@inline
+fn fields_hash(comptime T: type, k: T) -> u64 {
+    var h: u64 = 0
+    comptime for f in fields(T) {
+        h = (h ^ hash_of(type_of(f), field(k, f))) * HASH_ODD
+        h = h ^ (h >> 32)
+    }
+    return h
+}
+
+@inline
+fn fields_eq(comptime T: type, a: T, b: T) -> bool {
+    comptime for f in fields(T) {
+        if (!eq_of(type_of(f), field(a, f), field(b, f))) {
+            return 0
+        }
+    }
+    return 1
+}
+
+// Les méthodes d'un type donné en paramètre : hash_of(type_of(f), x)
+@inline
+fn hash_of(comptime T: Hash, x: T) -> u64 {
+    return T.hash(x)
+}
+
+@inline
+fn eq_of(comptime T: Hash, a: T, b: T) -> bool {
+    return T.eq(a, b)
+}
