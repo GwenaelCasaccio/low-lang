@@ -394,6 +394,17 @@ def instantiate(module: s.Module, builtin: frozenset[str]) -> s.Module:
 NARROW = frozenset({"u8", "i8", "u16", "i16", "u32", "i32"})
 
 
+def _argument(n: s.Name, given: dict[str, s.Expr]) -> s.Expr:
+    """x, a parameter of the closure, or x.due, a field of a struct it takes: read in the argument."""
+    x, _, path = n.ident.partition(".")
+    arg = given.get(x)
+    if arg is None or not path:
+        return n if arg is None else arg
+    if isinstance(arg, s.Index):
+        return dataclasses.replace(arg, field=f"{arg.field}.{path}" if arg.field else path)
+    return s.Name(f"{arg.ident}.{path}") if isinstance(arg, s.Name) else n
+
+
 def _in_reductions(f: s.Function, closures: dict[str, s.Function]) -> s.Function:
     """In the body of a reduction, a closure's call replaced by its expression: the loop is
     generated from what it reads (`count(i in 0..n) p(a[i])`, p = |x| x > c: a[i] > c, in lanes).
@@ -409,7 +420,7 @@ def _in_reductions(f: s.Function, closures: dict[str, s.Function]) -> s.Function
         given = dict(zip((p.name for p in c.params), call.args, strict=True))
         bases = {p: x.ident for p, x in given.items() if isinstance(x, s.Name)}  # k[x], k a pointer captured
         value = map_nodes(returned.value, s.Index, lambda i: dataclasses.replace(i, base=bases.get(i.base, i.base)))
-        return map_nodes(value, s.Name, lambda n: given.get(n.ident, n))
+        return map_nodes(value, s.Name, lambda n: _argument(n, given))
 
     def reduction(r: s.Reduction) -> s.Reduction:
         body = map_nodes(r.body, s.FnCall, written)
