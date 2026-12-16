@@ -68,7 +68,7 @@ fn write_short(n: u64) -> u64 {
 @data(n = 2048, keep = 1)
 @expect(golden_cove: vs_c <= 0.85)
 @expect(gracemont: vs_c <= 0.95)
-@expect(neoverse_n2: vs_c <= 0.9)
+@expect(neoverse_n2: vs_c <= 0.85)
 fn write_eight(n: u64) -> u64 {
     return _write(n, 2048)
 }
@@ -76,7 +76,7 @@ fn write_eight(n: u64) -> u64 {
 @data(n = 2048, keep = 1)
 @expect(golden_cove: vs_c <= 1.1)
 @expect(gracemont: vs_c <= 1.15)
-@expect(neoverse_n2: vs_c <= 1.65)
+@expect(neoverse_n2: vs_c <= 1.5)
 fn write_mixed(n: u64) -> u64 {
     return _write(n, 4096)
 }
@@ -84,7 +84,7 @@ fn write_mixed(n: u64) -> u64 {
 @data(n = 2048, keep = 1)
 @expect(golden_cove: vs_c <= 0.9)
 @expect(gracemont: vs_c <= 1.05)
-@expect(neoverse_n2: vs_c <= 2)
+@expect(neoverse_n2: vs_c <= 1.8)
 fn write_long(n: u64) -> u64 {
     return _write(n, 6144)
 }
