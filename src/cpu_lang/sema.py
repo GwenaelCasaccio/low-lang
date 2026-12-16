@@ -455,6 +455,9 @@ def _check_shape(fn: _Fn, instr: s.Instr) -> None:
         fn.error(instr.line, f"'{instr.mnemonic}' attend {expected} opérande(s), {len(instr.operands)} donné(s)")
 
 
+_BY_CL = frozenset({"shl", "shr", "sar", "rol", "ror"})  # shlx, shrx, sarx: any register
+
+
 def _lower_instr(fn: _Fn, instr: s.Instr) -> IrInstr | None:
     _check_shape(fn, instr)
     m = instr.mnemonic
@@ -464,6 +467,11 @@ def _lower_instr(fn: _Fn, instr: s.Instr) -> IrInstr | None:
         return _lower_jump(fn, instr)
     ops = [fn.resolve(o, instr.line) for o in instr.operands]
     if any(o is None for o in ops):
+        return None
+    count = ops[1] if m in _BY_CL and len(ops) == 2 else None
+    if isinstance(count, MemOp) or (isinstance(count, RegOp) and count.info.name != "cl"):
+        by = {"shl": "x << k", "shr": "x >> k", "sar": "x >> k"}.get(m, f"rot{m[2]}(u64, x, k) (std.int)")
+        fn.error(instr.line, f"'{m}' ne compte que par une constante ou par cl : écris {by}")
         return None
     if m == "vmovd":  # 32 bits: with rax the assembler would read vmovq, and copy 64
         ops = [

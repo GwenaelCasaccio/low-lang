@@ -14,6 +14,8 @@ from cpu_lang.exprs import magic_divisor_signed
 from cpu_lang.ir import Level
 from cpu_lang.target import AARCH64, TARGETS
 
+from .conftest import compile_source
+
 needs_qemu = pytest.mark.skipif(
     any(shutil.which(t) is None for t in (AARCH64.assemble[0], AARCH64.linker, *AARCH64.emulator[:1])),
     reason="outils aarch64 absents",
@@ -317,3 +319,79 @@ def test_the_tests_of_std_int(target: str) -> None:
     outcomes, *_ = testing.run(Path(testing.__file__).parent / "lib" / "std" / "int.cl", target=target)
     assert len(outcomes) == 6
     assert [(o.name, o.detail) for o in outcomes if not o.ok] == []
+
+
+ROTATIONS = """
+import std.int
+fn left64(x: u64) -> u64 {
+    return rotl(u64, x, 7)
+}
+fn right64(x: u64) -> u64 {
+    return rotr(u64, x, 7)
+}
+fn left32(x: u32) -> u32 {
+    return rotl(u32, x, 7)
+}
+fn right32(x: i32) -> i32 {
+    return rotr(i32, x, 7)
+}
+fn written(x: u64) -> u64 {
+    return (x >> 60) | (x << 4)
+}
+fn by(x: u64, k: u64) -> u64 {
+    return rotl(u64, x, k)
+}
+@inline
+fn moved(x: u64, k: u64) -> u64 {
+    var y: u64 = x << k
+    k += 1
+    return y + (x << k)
+}
+fn not_a_constant(x: u64) -> u64 {
+    return moved(x, 1)
+}
+test "rotations" {
+    var x: u64 = 1311768467463790320
+    var a: u64 = left64(x)
+    assert(a == 1885667171979196425)
+    var b: u64 = right64(x)
+    assert(b == 16151149255647918525)
+    var c: u32 = left32(2596069104)
+    assert(c == 1584363597)
+    var d: i32 = right32(-1698898192)
+    assert(d == -516589123)
+    var e: u64 = written(x)
+    assert(e == 2541551405711093505)
+    for (var k: u64 = 0; k < 130; k += 1) {
+        var g: u64 = by(x, k)
+        var h: u64 = rotr(u64, g, k)
+        assert(h == x)
+    }
+    var m: u64 = not_a_constant(3)
+    assert(m == 18)
+}
+"""
+
+
+@both
+def test_a_rotation_by_a_literal_is_one_instruction(tmp_path: Path, target: str) -> None:
+    program, diags = sema.analyze(parser.parse(ROTATIONS, base=tmp_path), target=TARGETS[target])
+    assert not [d for d in diags if d.level is Level.ERROR]
+    code = {f.name: [i.mnemonic for i in f.code()[0]] for f in program.functions}
+    turn = "rorx" if target == "x86_64" else "ror"
+    for name in ("left64", "right64", "left32", "right32", "written"):
+        assert code[name].count(turn) == 1, (name, code[name])
+        assert not {"shl", "shr", "shlx", "shrx", "lsl", "lsr", "or", "orr"} & set(code[name]), (name, code[name])
+    _run(tmp_path, ROTATIONS, target)
+
+
+@pytest.mark.parametrize(
+    ("op", "advice"), [("rol", "rotl(u64, x, k)"), ("ror", "rotr(u64, x, k)"), ("shl", "x << k"), ("sar", "x >> k")]
+)
+def test_an_x86_count_is_a_constant_or_cl(op: str, advice: str) -> None:
+    body = "fn f(x: u64, k: u64) -> u64 {{\n    var r: u64 = x\n    {} r, {}\n    return r\n}}\n"
+    errors = [d.message for d in compile_source(body.format(op, "k"))[1] if d.level is Level.ERROR]
+    assert len(errors) == 1 and advice in errors[0]
+    assert not [d for d in compile_source(body.format(op, "5"))[1] if d.level is Level.ERROR]
+    raw = f"fn g(x: rdi, c: rcx) {{\n    mov rax, x\n    {op} rax, cl\n    ret\n}}\n"
+    assert not [d for d in compile_source(raw)[1] if d.level is Level.ERROR]

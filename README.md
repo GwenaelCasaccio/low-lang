@@ -2940,6 +2940,30 @@ mesurés (`fmov` d'un registre général : M0, 3 c). Un entier plus étroit (`u8
 cibles : un branchement sur la parité de `popcount` est prédit comme sur la machine. Sur un
 masque (`f32x8`), `popcount(m)` compte toujours les voies (voir `count`).
 
+### Entiers : `std.int`
+
+| fonction | rend | code |
+|---|---|---|
+| `checked_add(T, a, b)`, `checked_sub`, `checked_mul` | `Option<T>`, `None` si le résultat ne tient pas | l'opération, son flag, un test |
+| `saturating_add(T, a, b)`, `_sub`, `_mul` | la borne de `T` la plus proche | l'opération, son flag, `cmov` / `csel` (aucun saut) |
+| `wrapping_add(T, a, b)`, `_sub`, `_mul` | le résultat bouclé, même sous `overflow(check)` | l'opération |
+| `clz(T, x)`, `ctz(T, x)` | zéros en tête, en queue ; la largeur de `T` si `x` est nul | `lzcnt`, `tzcnt` ; `clz`, `rbit` + `clz` |
+| `rotl(T, x, k)`, `rotr(T, x, k)` | la rotation, `k` modulo la largeur | `k` littéral, 32 et 64 bits : `rorx`, `ror` |
+| `bswap(T, x)` | les octets dans l'autre ordre | `bswap`, `rev` (puis un décalage sous 64 bits) |
+| `bit_reverse(T, x)` | les bits dans l'autre ordre | `rbit` ; x86 : `bswap` et trois échanges par masques |
+
+`T` est un entier de 8 à 64 bits, signé ou non. x86-64 n'a pas d'instruction pour `bit_reverse`.
+Une rotation d'un compte variable, ou sur 8 et 16 bits, est faite de deux décalages. Sous
+64 bits, `clz` et `ctz` ajoutent un bit juste après ceux de `x`, qui arrête le compte à zéro.
+
+Le compilateur reconnaît la rotation écrite à la main, `(x << 7) | (x >> 57)`, pour un `u32` ou
+un `u64`. Une fonction `@inline` appelée avec un compte littéral la donne aussi : ce littéral est
+écrit dans les décalages de la copie. Écrits directement, `shl`, `shr`, `sar`, `rol` et `ror` de
+x86 ne comptent que par une constante ou par `cl` : une autre variable est refusée.
+
+Un `if (size_of(T) == 8)` est décidé à la compilation : chaque instance d'une fonction générique
+ne garde que la branche de son type.
+
 ### Produit haut : `mulhi(a, b)`
 
 `h = mulhi(a, b)` : les 64 bits hauts du produit 128 bits de deux `u64` (`mov rax, a` /
@@ -2957,7 +2981,9 @@ du simulateur le calcule.
 n'est ajouté là où on n'en demande pas. Le débordement se demande :
 `var (r: i64, o: bool) = add_overflow(a, b)` rend le résultat (bouclé, le même que `a + b`) et
 un `bool`, lu dans les flags que l'opération écrit de toute façon. Signé ou non selon le type
-de `r` (32 ou 64 bits) ; `a` et `b` sont des variables ou des constantes.
+de `r` ; `a` et `b` sont des variables ou des constantes. Sur 8 et 16 bits, les flags de la
+machine ne disent rien à cette largeur : l'opération est faite exactement sur 64 bits, ramenée
+au type, et comparée (`cmp` + `setne`, `cset ne`).
 
 | | x86 | aarch64 |
 |---|---|---|
@@ -4470,6 +4496,7 @@ coût par élément, pour le P-core et pour l'E-core**, vérifiés par
 | `std.pool` | `Pool`, `pool_init(&pl, &h)`, `pool_alloc(T, &pl)` (→ `Option<ptr<T>>`), `pool_free(T, &pl, p)`, `pool_live`, `pool_release` : objets d'un type, libérables un par un (liste libre), sur un tas de `std.alloc` | réutiliser : 1 lecture + 1 écriture ; libérer : 4 instructions | idem |
 | `std.str` | `str_len`, `str_eq`, `str_hash` (FNV-1a), `str_find`, `str_parse_u64`, `str_copy`, `str_concat`, `str_from_u64`, `str_print` : des `slice<u8>` | `str_hash` 4 c/octet (dépendances) ; `str_find` 2 c, `str_eq` 2,5 c / 32 octets | 6 ; `str_find` 3, `str_eq` 3,5 / 32 |
 | `std.text` | `text_find(s, quoi)` (une sous-chaîne), `text_starts_with`, `text_ends_with`, `text_trim` ; les générateurs `text_split(s, c)` et `text_lines(s)`. Rien n'est copié : les morceaux sont des tranches de `s` (#285) | 32 octets par bloc | 32 octets par bloc |
+| `std.int` | `checked_*`, `saturating_*`, `wrapping_*` (`add`, `sub`, `mul`), `clz`, `ctz`, `rotl`, `rotr`, `bswap`, `bit_reverse`, pour tout entier de 8 à 64 bits (#288) | scalaire | scalaire |
 | `std.utf8` | `utf8_valid(s)` (Keiser et Lemire), `utf8_count(s)` : les caractères | 6,7 c / 32 octets non ASCII | 13,5 c |
 | `std.io` | `print`, `eprint`, `print_u64`, `print_i64`, `print_f64`, `print_f32` (un appel système, tout de suite) ; `Writer` sur un tampon donné : `writer_init(&w, fd, tampon)`, `write_str`, `write_byte`, `write_u64`, `write_i64`, `write_f64`, `write_f32`, `writer_flush` (→ `bool`) ; `Reader` : `reader_init(&r, fd, tampon)`, `for (line in reader_lines(&r))`, `reader_line` : sans la libc | un appel système par tampon plein ou vide | idem |
 | `std.sys` | `sys_read`, `sys_write`, `sys_openat`, `sys_close`, `sys_lseek`, `sys_mmap`, `sys_mremap`, `sys_mprotect`, `sys_munmap`, `sys_clock_gettime`, `sys_getpid`, `sys_exit_group` ; `AT_FDCWD`, `O_*`, `PROT_*`, `MAP_*`, `CLOCK_MONOTONIC` : le noyau Linux sans la libc (#272), une variante par cible pour les numéros | un appel système (le simulateur ne voit pas le noyau) | idem |

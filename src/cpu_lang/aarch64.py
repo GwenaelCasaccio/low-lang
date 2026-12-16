@@ -813,6 +813,14 @@ class _Fn:
             out = dest or self.temp()
             self.emit("ubfx", RegOp(out), RegOp(a.reg), ImmOp(k), ImmOp(n))
             return _Val(out, dest is None)
+        turned = exprs.rotation(s.BinOp(op, lhs, rhs), t)
+        if turned is not None and self.types.get(turned[0].ident) == t:
+            a = self.value(turned[0], t)
+            self.release(a)
+            out = dest or self.temp()
+            width = _w if t.width == 32 else (lambda r: r)  # a w register: the upper half cleared
+            self.emit("ror", RegOp(width(out)), RegOp(width(a.reg)), ImmOp(turned[1]))
+            return _Val(out, dest is None)
         if _small(op, rhs) and isinstance(rhs, s.Imm):  # add x9, x19, #1 / lsl x9, x19, #3
             a = self.value(lhs, t)
             self.release(a)

@@ -249,7 +249,21 @@ _CONSTANT_OPS: dict[str, Callable[[int, int], int]] = {
 }
 
 
-def _fold_constant(e: s.BinOp) -> s.Expr:
+def rotation(e: s.BinOp, t: Type) -> tuple[s.Name, int] | None:
+    """(x, k) for `(x << a) | (x >> b)` (or the other way round), a + b the width of an unsigned
+    32 or 64-bit type: x rotated right by k = b, one instruction (rorx, ror)."""
+    if e.op != "|" or t.signed or t.cls is not RegClass.GPR or t.width not in (32, 64) or t.pointee is not None:
+        return None
+    left, right = e.lhs, e.rhs
+    if isinstance(left, s.BinOp) and left.op == ">>":
+        left, right = right, left
+    match left, right:
+        case s.BinOp("<<", s.Name(x), s.Imm(a)), s.BinOp(">>", s.Name(y), s.Imm(b)):
+            return (s.Name(x), b) if x == y and a > 0 and b > 0 and a + b == t.width else None
+    return None
+
+
+def fold_constant(e: s.BinOp) -> s.Expr:
     """`HEAP_SMALL / size_of(T)` once size_of is a number: one constant, not a udiv at run time.
     Only what every integer type computes alike: operands and result from 0 to 2^63.
     `n * size_of(u8)`, `x << (64 - 8 * size_of(u64))`: n, x themselves."""
@@ -290,7 +304,7 @@ def fold_sizes(module: s.Module) -> tuple[s.Module, list[tuple[int, str, s.Funct
         def statement(st: s.Stmt, f: s.Function = f) -> s.Stmt:
             line = getattr(st, "line", f.line)
             sized = map_nodes(st, s.FnCall, lambda c: fold(c, line, f))
-            return sized if sized is st else map_nodes(sized, s.BinOp, _fold_constant)
+            return sized if sized is st else map_nodes(sized, s.BinOp, fold_constant)
 
         body = map_nodes(f.body, stmts, statement)  # nested statements first, each with its own line
         functions.append(dataclasses.replace(f, body=_decided(body) if body is not f.body else body))
@@ -2814,6 +2828,12 @@ class Lowerer:
             return
         if self.bitfield(e, t):
             return
+        if (turned := rotation(e, self.type)) is not None and self.fn.var_type(turned[0].ident, self.line) == self.type:
+            src, bits = self.operand(turned[0]), self.type.width
+            if isinstance(src, RegOp):
+                to, of = (RegOp(sized(r.info.canonical, RegClass.GPR, bits)) for r in (t, src))
+                self.emit("rorx", to, of, ImmOp(turned[1]))  # 32 bits: the upper half cleared
+                return
         if e.op in SELECT:
             self.int_select(e.op, lhs, rhs, t)
             return
