@@ -607,6 +607,14 @@ class _Fn:
                 return e, s.Imm(len(text.encode()))
         raise self.error(line, f"'{e}' n'est pas une tranche (a[lo..hi], slice(p, n), une variable slice<T>)")
 
+    def inside(self, name: str) -> str:
+        """The type of `r.pos.data`, r a struct held by value; "" when it is not one."""
+        root, *path = name.split(".")
+        kind = self.kinds.get(root, "")
+        for part in path:
+            kind = self.structs.get(kind, {}).get(part, "")
+        return kind if path else ""
+
     def range(self, base: str, lo: Any, hi: Any, line: int) -> tuple[s.Expr, s.Expr]:
         if base in self.slices:
             ptr: str = ptr_name(base)
@@ -618,6 +626,8 @@ class _Fn:
         elif base in self.arrays:
             count = self.arrays[base][1]
             ptr, end = base, (_number(str(count)) if count is not None else None)
+        elif (m := _ARRAY.fullmatch(self.inside(base))) is not None:  # r.data[..], an array in a struct
+            ptr, end = base, _number(m.group(2))
         else:
             what = f"de type {self.kinds[base]}" if base in self.kinds else "inconnu"
             raise self.error(line, f"{base}[..] : '{base}' {what}, ni tranche, ni ptr<T>, ni tableau")

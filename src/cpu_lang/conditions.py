@@ -80,7 +80,7 @@ class Kinds:
                 elem = kind[1:].split(";")[0].strip()
             else:
                 elem = kind if e.base in self.arrays else ""
-            return exprs.STRUCTS.get(elem, {}).get(e.field, (None, 0))[0]
+            return (exprs.field_at(elem, e.field) or (None, 0))[0]
         return self.of(e)
 
     def of(self, e: s.Expr) -> str | None:
@@ -239,7 +239,11 @@ class _Hoister:
         `var __c12_0: ptr<Node> = p[i].next` then `__c12_0[j].x` (one dependent load per link)."""
         first: s.Expr = self.chain(e.inner, line, out) if isinstance(e.inner, s.Chained) else e.inner
         inner = self.calls(first, line, out)
-        kind = self.kinds.of_field(inner)
+        place = inner.target if isinstance(inner, s.Ref) else inner  # p[i].data, an array: its address
+        kind = self.kinds.of_field(place)
+        if kind is not None and kind.startswith("["):
+            kind = f"ptr<{kind[1:-1].rpartition('; ')[0]}>"
+            inner = s.Ref(place)
         if kind is None or not kind.startswith("ptr<"):
             if not any(line == x[0] for x in self.errors):
                 self.errors.append(

@@ -82,11 +82,17 @@ class _Checker:
                 if part == "ptr" and (elem := slices.elem(self.kinds.get(base))) is not None:
                     return f"ptr<{elem}>"
                 if name not in self.kinds and "." in name:  # v.data, v a local struct
-                    base, _, part = name.rpartition(".")
-                    return self.structs.get(self.kinds.get(base, ""), {}).get(part)
+                    base, *path = name.split(".")
+                    kind = self.kinds.get(base)
+                    for part in path:
+                        kind = self.structs.get(kind or "", {}).get(part)
+                    return kind
                 return self.kinds.get(name)
             case s.Index(base, _, field):
                 elem = self.pointee(s.Name(base))
+                return elem if field is None else self.structs.get(elem or "", {}).get(field)
+            case s.Chained(inner, _, field):  # r[0].data[i], p[i].next[j].x
+                elem = self.pointee(inner)
                 return elem if field is None else self.structs.get(elem or "", {}).get(field)
             case s.Ref(target):
                 return f"ptr<{self.kind(target) or '?'}>"

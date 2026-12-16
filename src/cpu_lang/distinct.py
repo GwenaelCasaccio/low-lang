@@ -172,9 +172,15 @@ class _Fn:
                 return dataclasses.replace(e, args=tuple(new_args)), g.ret if g is not None else None
             case s.Index(base, index, field):
                 new_index = self.expr(index)[0] if index is not None else None
-                elem = _elem(self.kinds.get(base))
+                elem = _elem(self.name_kind(base))
                 t = self.structs.get(elem or "", {}).get(field) if field is not None else elem
                 return (dataclasses.replace(e, index=new_index) if new_index is not index else e), t
+            case s.Chained(inner, index, field):  # r[0].data[i], p[i].next[j].x
+                new_inner, held = self.expr(inner)
+                new_index = self.expr(index)[0]
+                elem = _elem(held)
+                t = self.structs.get(elem or "", {}).get(field) if field is not None else elem
+                return dataclasses.replace(e, inner=new_inner, index=new_index), t
             case s.Call(fn, arg):
                 new, t = self.expr(arg)
                 return dataclasses.replace(e, arg=new), t
@@ -195,8 +201,11 @@ class _Fn:
         if n in self.kinds:
             return self.kinds[n]
         if "." in n:  # v.f, v a struct variable
-            var, field = n.split(".", 1)
-            return self.structs.get(self.kinds.get(var, ""), {}).get(field)
+            var, *path = n.split(".")
+            kind = self.kinds.get(var)
+            for part in path:
+                kind = self.structs.get(kind or "", {}).get(part)
+            return kind
         return None
 
     def agree(
