@@ -1058,6 +1058,10 @@ r = Option.Some(p[i])                   // 24 octets copiés : écrit, comme pou
 r = Option.None                         // l'étiquette seule
 ```
 
+**D'une tranche** (#296), `Option<slice<u8>>` tient dans deux registres, l'adresse et la longueur,
+sans étiquette : `None` est l'adresse 0. `o.Some` est une tranche : `o.Some.len`, `o.Some[i]`,
+`o.Some[1..]`. `Result<slice<u8>, Fail>` est en mémoire.
+
 `vec_at(Token, &v, i)`, `vec_pop` et `map_get` rendent donc aussi des structs ; `vec_ptr` évite la
 copie quand l'adresse suffit.
 
@@ -3495,7 +3499,9 @@ donc un `extern fn` la reçoit comme C l'attend.
 - `@data(a.len = …)`, `@data(a = uniform(0, 9))` décrivent ses deux parties.
 - un appel peut encore donner la tranche en deux arguments, `f(p, n)` pour
   `f(a: slice<u8>)`, quand leur nombre le dit : mêmes registres, mêmes appelants.
-- aucune conversion implicite entre tranche et pointeur ; pas encore de tranche dans une struct.
+- aucune conversion implicite entre tranche et pointeur ; une tranche dans une
+  struct ou une union (#296) y occupe 16 octets, l'adresse puis la longueur : `t = p[i].texte` la
+  lit, `p[i].texte = s[1..]` l'écrit, `p[i].texte.len` et `p[i].texte[j]` se lisent sur place.
 
 **Page protégée.** `cpu-lang test` appelle aussi une fois chaque fonction à tranches qui a un
 `@data`, chaque tranche placée pour finir exactement contre une page `mprotect(PROT_NONE)` :
@@ -4498,8 +4504,7 @@ coût par élément, pour le P-core et pour l'E-core**, vérifiés par
 - **Chaînes** (`std.str`) : une chaîne est une tranche `slice<u8>` (`str_eq(a, b)`,
   `str_find(s, ' ')`, `str_hash(s)`) ; les fonctions qui en fabriquent en rendent une
   et écrivent dans une arène, avec un 0 final pour la libc : `str_copy`, `str_concat` et
-  `str_from_u64(&ar, x)` rendent un `Option<ptr<u8>>`, None si l'arène est pleine
-  (`Option<slice<u8>>` n'existe pas encore : la longueur se relit par `str_len`). Une tranche passe dans les deux registres d'une adresse suivie d'une
+  `str_from_u64(&ar, x)` rendent un `Option<slice<u8>>`, None si l'arène est pleine. Une tranche passe dans les deux registres d'une adresse suivie d'une
   longueur : l'ancienne forme `str_eq(a, an, b, bn)` reste acceptée et donne le même
   assembleur (vérifié sur x86 et aarch64). Un littéral (`"bonjour"`) donne une tranche de
   longueur constante, ou un `ptr<u8>` terminé par 0 : `str_len` le mesure. Tout est écrit dans le langage, octet par octet, avec des contrats par cœur :

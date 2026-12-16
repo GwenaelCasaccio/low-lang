@@ -179,6 +179,11 @@ def _register_union(st: s.Struct, names: set[str]) -> list[tuple[int, str]]:
     the size rounded to the largest alignment (like a C struct { tag; union { ... } })."""
     if st.niche is not None:  # no tag: the payload alone, its spare value for the empty variant
         (fname, kind), *_ = st.fields if st.fields[0][0] != "tag" else st.fields[1:]
+        if kind in STRUCTS:  # Option<slice<T>>: the address and the length (slices.py)
+            STRUCTS[st.name] = {f"{fname}.{k}": (fk, at) for k, (fk, at) in STRUCTS[kind].items()}
+            SUBSTRUCTS[st.name] = {fname: (kind, 0)}
+            STRUCT_ALIGN[st.name], ELEM_SIZE[st.name] = STRUCT_ALIGN[kind], ELEM_SIZE[kind]
+            return _check_layout(st)
         type_of(kind)  # ptr<Node>: its size known from now on
         STRUCTS[st.name] = {fname: (kind, 0)}
         STRUCT_ALIGN[st.name] = ELEM_SIZE.get(kind, 8)

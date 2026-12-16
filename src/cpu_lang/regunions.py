@@ -8,6 +8,8 @@ share it, as they share one place in memory. Returned, it is a multiple result, 
 rax then rdx, xmm0, like `-> (u64, u64)`; passed, two or three arguments. Nothing goes through
 memory. A union whose variants mix a pointer and an integer (no conversion between them), or
 hold a vector, stays a struct (structvars.py, structcalls.py).
+`Option<slice<T>>` is one slice variable, `o.Some`, whose address is 0 for None: slices.py splits
+it into two registers; a slice beside another value (`Result<slice<T>, E>`) is in memory.
 
 Values: `r = q` (the same union), `r = Option.None`, `r = Result.Ok(x)` (a constructor, the
 generic's tag), `r = f(a)` (a call that returns the union: `r.tag, r.i = f(a)`), `r = p[i]` and
@@ -69,10 +71,12 @@ class _Union:
     def of(self, variant: str) -> str:
         kind = self.variants[variant]
         assert kind is not None
-        return _class(kind)  # type: ignore[return-value]
+        return variant if kind.startswith("slice<") else _class(kind)  # type: ignore[return-value]
 
 
 def _class(kind: str) -> str | None:
+    if kind.startswith("slice<"):
+        return "slice"
     if kind.startswith("ptr<"):
         return "i"  # ptr<Node>: Node laid out later (sema)
     t = type_of(kind)
@@ -91,11 +95,11 @@ def _unions(module: s.Module) -> dict[str, _Union]:
             continue
         payload = dict(st.fields[1:])
         classes: dict[str, list[str]] = {}
-        if any(_class(k) is None for k in payload.values()):
-            continue  # a vector, a struct: in memory
+        if any(_class(k) is None or (k.startswith("slice<") and st.niche is None) for k in payload.values()):
+            continue  # a vector, a struct, a slice beside something else: in memory
         for k in payload.values():
             classes.setdefault(_class(k), []).append(k)  # type: ignore[arg-type]
-        carriers = {}
+        carriers = {n: k for n, k in payload.items() if k.startswith("slice<")}  # o.Some, a slice variable
         for c in ("i", "f"):
             kinds = classes.get(c, [])
             if not kinds:
@@ -219,13 +223,17 @@ class _Function:
     def tag_owner(self, e: object) -> tuple[_Union, s.Expr] | None:
         """`r.tag`, `p[i].tag`, `q[i].val.tag` of a niche union: (the union, its payload)."""
         if isinstance(e, s.Name) and e.ident.endswith(".tag") and (u := self.var(e.ident[:-4])) is not None:
-            return (u, s.Name(e.ident[:-4] + "." + next(iter(u.carriers)))) if u.niche is not None else None
+            carrier, kind = next(iter(u.carriers.items()))
+            address = ".ptr" if kind.startswith("slice<") else ""
+            return (u, s.Name(f"{e.ident[:-4]}.{carrier}{address}")) if u.niche is not None else None
         if isinstance(e, s.Index) and e.field is not None and (e.field == "tag" or e.field.endswith(".tag")):
             path = e.field[:-4]
             u = self.unions.get(self.kind_at(dataclasses.replace(e, field=path or None)))
             if u is None or u.niche is None:
                 return None
             payload = f"{path}.{u.full()}" if path else u.full()
+            if (u.variants[u.full()] or "").startswith("slice<"):
+                payload += ".ptr"
             return u, s.Index(e.base, self.expr(e.index, 0), payload)
         return None
 
@@ -298,6 +306,8 @@ class _Function:
             self.variant(u, variant, line)
             if u.variants[variant] is not None:
                 raise RegUnionError(f"{value.ident} porte une valeur : {value.ident}(x)", line)
+            if u.niche is not None and next(iter(u.carriers.values())).startswith("slice<"):
+                return [], [s.FnCall("slice", (s.Imm(0), s.Imm(0)))]
             if u.niche is not None:
                 return [], [s.Imm(u.niche[1])]
             return [], [value, *(self.zero(k) for k in u.carriers.values())]
@@ -336,7 +346,7 @@ class _Function:
         )
 
     def widest(self, u: _Union, c: str) -> str:
-        of = [(n, k) for n, k in u.variants.items() if k is not None and _class(k) == c]
+        of = [(n, k) for n, k in u.variants.items() if k is not None and u.of(n) == c]
         return max(of, key=lambda nk: ELEM_SIZE.get(nk[1], 8))[0]
 
     def variant(self, u: _Union, variant: str, line: int) -> None:
@@ -432,7 +442,7 @@ class _Function:
             return None
         var, variant = ident.split(".", 1)
         u = self.var(var)
-        if u is None or variant == "tag" or variant in u.carriers:
+        if u is None or variant == "tag" or variant.split(".")[0] in u.carriers:
             return None
         self.variant(u, variant, 0)
         if u.variants[variant] is None:
