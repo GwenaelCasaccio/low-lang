@@ -3971,8 +3971,9 @@ sinon un fichier objet (`--obj` le force). La libc n'est liée que si le program
   puis passe son résultat à exit_group (`✔ cat (exécutable, sans libc : _start ajouté, @entry
   vers main)`). `examples/cat.cl` copie un fichier par `std.sys` (`sys_openat`, `sys_read`,
   `sys_write`, un tampon de `sys_mmap`), sur x86-64 comme sur aarch64 (sous qemu, sans
-  sysroot). Les harnais de `cpu-lang test`, `bench` et `@same_as` restent en C, avec la libc,
-  jusqu'à #294.
+  sysroot). Le harnais de `cpu-lang test` est écrit en cpu-lang (`lib/harness/tests.cl`,
+  #294) : `as` et `ld` suffisent, `cc` ne sert que si le programme testé appelle la libc. Ceux de
+  `bench` (et de `@same_as`) et de `profile` sont encore en C.
 
 Ce que coûte un appel à du code que le compilateur ne voit pas reste lisible :
 

@@ -283,9 +283,10 @@ def test_cmd(
         bool, typer.Option("--no-guard", help="sans les appels sur @data dont les tranches touchent une page protégée")
     ] = False,
 ) -> None:
-    """Exécute les blocs `test "nom" { ... assert(...) ... }` sur la machine (code assemblé, lié par
-    cc ; une autre cible tourne dans son émulateur, qemu-aarch64). Chaque fonction à tranches avec
-    @data est aussi appelée une fois, chaque tranche finissant contre une page protégée."""
+    """Exécute les blocs `test "nom" { ... assert(...) ... }` sur la machine (as et ld ; cc
+    seulement si le programme appelle la libc ; une autre cible tourne dans qemu-aarch64).
+    Chaque fonction à tranches avec @data est aussi appelée une fois, chaque tranche finissant
+    contre une page protégée."""
     from cpu_lang import testing  # noqa: PLC0415
 
     _, ua = _load(file, uarch, target, overflow_check)  # the program as written must compile

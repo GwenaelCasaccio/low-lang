@@ -46,6 +46,11 @@ class Target:
         return ("as",) if self.native and self.name != "x86_64" else self.assembler
 
     @property
+    def linker(self) -> str:
+        """Links objects without the libc: the ld that comes with the assembler."""
+        return self.assemble[0].removesuffix("as") + "ld"
+
+    @property
     def emulator(self) -> tuple[str, ...]:
         """Runs an executable of the target here: nothing on a machine of the target."""
         return () if self.native else self.runner
