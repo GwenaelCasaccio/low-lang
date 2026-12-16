@@ -250,6 +250,9 @@ class _Checker:
         return out
 
 
+_OF_A_TYPE = ("size_of", "align_of", "min_of", "max_of", "is_signed", "is_float")
+
+
 @dataclasses.dataclass
 class Retype:
     """Every named type (an enum, a distinct type) replaced by its base type, in every kind of
@@ -273,7 +276,7 @@ class Retype:
             return [self.node(x) for x in n]
         if not dataclasses.is_dataclass(n) or isinstance(n, (type, s.Distribution, s.Reduction)):
             return n
-        if isinstance(n, s.FnCall) and n.fn in ("size_of", "align_of") and len(n.args) == 1:
+        if isinstance(n, s.FnCall) and n.fn in _OF_A_TYPE and len(n.args) == 1:
             arg = n.args[0]  # size_of(Op): the size of its base
             return dataclasses.replace(n, args=(s.Name(self.kind(arg.ident)),)) if isinstance(arg, s.Name) else n
         changes: dict[str, Any] = {}

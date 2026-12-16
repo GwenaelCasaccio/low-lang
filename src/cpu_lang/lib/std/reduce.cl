@@ -117,7 +117,7 @@ fn sum_overflow(comptime T: type, a: ptr<T>, n: u64) -> (T, bool) {
     var neg: bool = below < zero
     var s: T = 0
     var o: bool = 0
-    if (size_of(T) < 8) {
+    comptime if (size_of(T) < 8) {
         if (neg == 1) {
             var w: i64 = 0
             w = sum(i in 0..n, unroll = U) i64(a[i])

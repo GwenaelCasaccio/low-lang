@@ -18,7 +18,7 @@ import ast
 import dataclasses
 import re
 from collections.abc import Callable, Iterator
-from typing import Any
+from typing import Any, get_args
 
 from cpu_lang import syntax as s
 
@@ -64,7 +64,7 @@ _AST_OPS = {
     ast.Add: "+", ast.Sub: "-", ast.Mult: "*", ast.Div: "/", ast.Mod: "%", ast.LShift: "<<",
     ast.RShift: ">>", ast.BitAnd: "&", ast.BitOr: "|", ast.BitXor: "^",
 }  # fmt: skip
-_SIZE = re.compile(r"\b(size_of|align_of)\(([^()]*)\)")
+_SIZE = re.compile(r"\b(size_of|align_of|min_of|max_of|is_signed|is_float)\(([^()]*)\)")
 _WORD = re.compile(r"[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z0-9_]+)*")
 
 
@@ -102,6 +102,10 @@ def constant(e: s.Expr, env: Env, line: int) -> int:
 def _size(fn: str, kind: str, line: int) -> int:
     from cpu_lang import exprs  # noqa: PLC0415  (exprs imports this module)
 
+    if fn in QUESTIONS:
+        if (n := _answer(fn, kind)) is None:
+            raise ComptimeError(f"{fn}({kind}) : {_WANTED[fn]}", line)
+        return n
     if (known := exprs.size_and_align(kind)) is None:
         raise ComptimeError(f"{fn}({kind}) : un type (u32, f64, ptr<T>, une struct ou une union)", line)
     return known[0 if fn == "size_of" else 1]
@@ -113,18 +117,66 @@ _TESTS: dict[str, Callable[[int, int], bool]] = {
 }  # fmt: skip
 
 
-def holds(c: s.CondExpr, env: Env, line: int) -> bool:
+_NUMBER = "un type de nombre (u32, f64...)"
+_WANTED = {"min_of": "un type entier", "max_of": "un type entier", "is_signed": _NUMBER, "is_float": _NUMBER}
+QUESTIONS = tuple(_WANTED)  # of a type, like size_of
+
+
+def asked(body: tuple[s.Stmt, ...], *, final: bool) -> tuple[s.Stmt, ...]:
+    """`max_of(u8)`, `is_signed(i32)`: their number. `final`: a type still without an answer (a
+    struct, the bounds of a float) is an error; before, it may be an enum, its base not written yet."""
+
+    def statement(st: s.Stmt) -> s.Stmt:
+        line = getattr(st, "line", 0)
+        return map_nodes(st, s.FnCall, lambda c: answer(c, line))
+
+    def answer(call: s.FnCall, line: int) -> s.Expr:
+        if call.fn not in QUESTIONS:
+            return call
+        kind = call.args[0].ident if len(call.args) == 1 and isinstance(call.args[0], s.Name) else None
+        if kind is not None and (known := _answer(call.fn, kind)) is not None:
+            return s.Imm(known)
+        if final:
+            raise ComptimeError(f"{call} : {_WANTED[call.fn]}", line)
+        return call
+
+    return map_nodes(body, get_args(s.Stmt.__value__), statement)
+
+
+def _answer(fn: str, kind: str) -> int | None:
+    integer = re.fullmatch(r"([ui])(8|16|32|64)", kind)
+    if fn in ("is_signed", "is_float"):
+        if integer is None and kind not in ("f32", "f64"):
+            return None
+        return int(integer is None or (fn == "is_signed" and integer[1] == "i"))
+    if integer is None:
+        return None
+    bits = int(integer[2]) - (integer[1] == "i")
+    return (1 << bits) - 1 if fn == "max_of" else -(1 << bits) if integer[1] == "i" else 0
+
+
+def holds(c: s.CondExpr, env: Env, line: int, types: frozenset[str] = frozenset()) -> bool:
     """The condition of a `comptime if`. As at run time, the right of && and || is read only if
-    the left does not decide."""
+    the left does not decide. `T == f32`: the same type or not (`types`: their names)."""
+
+    from cpu_lang import exprs  # noqa: PLC0415  (exprs imports this module)
+
+    def is_type(e: s.Expr) -> bool:
+        return isinstance(e, s.Name) and (e.ident in types or e.ident in exprs.TYPES or e.ident.startswith("ptr<"))
+
     match c:
+        case s.Cond(s.Name(a) as lhs, ("==" | "!=") as op, s.Name(b) as rhs) if is_type(lhs) and is_type(rhs):
+            return (a == b) == (op == "==")
+        case s.Cond(lhs, _, rhs) if is_type(lhs) or is_type(rhs):
+            raise ComptimeError(f"'{c}' : un type se compare à un type, par == ou !=", line)
         case s.Cond(lhs, op, rhs):
             return _TESTS[op](constant(lhs, env, line), constant(rhs, env, line))
         case s.BoolOp("&&", lhs, rhs):
-            return holds(lhs, env, line) and holds(rhs, env, line)
+            return holds(lhs, env, line, types) and holds(rhs, env, line, types)
         case s.BoolOp(_, lhs, rhs):
-            return holds(lhs, env, line) or holds(rhs, env, line)
+            return holds(lhs, env, line, types) or holds(rhs, env, line, types)
         case s.Not(inner):
-            return not holds(inner, env, line)
+            return not holds(inner, env, line, types)
     raise AssertionError(c)
 
 
@@ -132,12 +184,22 @@ def decide(module: s.Module, builtin: frozenset[str] | None = None) -> s.Module:
     """Each `comptime if` whose condition is known from the `const` and the types: its branch
     alone stays. The others (a planning constant, the k of a `comptime for`) wait for _block.
     `builtin`: the only types whose size is known yet, the structs not laid out."""
-    consts = constants(module)
-    functions = [dataclasses.replace(f, body=decided(f.body, consts, builtin)) for f in module.functions]
+    consts, types = constants(module), type_names(module, builtin or frozenset())
+    functions = []
+    for f in module.functions:
+        body = asked(f.body, final=False) if not any(p.generic for p in f.params) else f.body
+        functions.append(dataclasses.replace(f, body=decided(body, consts, builtin, types)))
     return dataclasses.replace(module, functions=functions)
 
 
-def decided(body: tuple[s.Stmt, ...], consts: Env, builtin: frozenset[str] | None = None) -> tuple[s.Stmt, ...]:
+def type_names(module: s.Module, builtin: frozenset[str]) -> frozenset[str]:
+    named = [st.name for st in module.structs] + [e.name for e in module.enums] + [d.name for d in module.distincts]
+    return builtin | set(named)
+
+
+def decided(
+    body: tuple[s.Stmt, ...], consts: Env, builtin: frozenset[str] | None, types: frozenset[str]
+) -> tuple[s.Stmt, ...]:
     def waits(c: s.CondExpr) -> bool:
         """It asks the size of a struct, an enum: not laid out yet."""
         kinds: list[str] = []
@@ -153,9 +215,9 @@ def decided(body: tuple[s.Stmt, ...], consts: Env, builtin: frozenset[str] | Non
     for k, st in enumerate(body):
         if not isinstance(st, s.If) or not st.comptime:
             changed = {
-                fld.name: tuple(dataclasses.replace(a, body=decided(a.body, consts, builtin)) for a in old)
+                fld.name: tuple(dataclasses.replace(a, body=decided(a.body, consts, builtin, types)) for a in old)
                 if fld.name == "arms"
-                else decided(old, consts, builtin)
+                else decided(old, consts, builtin, types)
                 for fld in dataclasses.fields(st)
                 if fld.name in _BLOCKS and isinstance(old := getattr(st, fld.name), tuple) and old
             }
@@ -163,14 +225,14 @@ def decided(body: tuple[s.Stmt, ...], consts: Env, builtin: frozenset[str] | Non
             out.append(st if same else dataclasses.replace(st, **changed))  # type: ignore[arg-type]
             continue
         try:
-            known = None if waits(st.cond) else holds(st.cond, consts, st.line)
+            known = None if waits(st.cond) else holds(st.cond, consts, st.line, types)
         except ComptimeError:
             known = None
         if known is None:
-            then, orelse = decided(st.then, consts, builtin), decided(st.orelse, consts, builtin)
+            then, orelse = decided(st.then, consts, builtin, types), decided(st.orelse, consts, builtin, types)
             out.append(dataclasses.replace(st, then=then, orelse=orelse))
             continue
-        branch = decided(st.then if known else st.orelse, consts, builtin)
+        branch = decided(st.then if known else st.orelse, consts, builtin, types)
         if any(isinstance(x, (s.ComptimeLet, s.Defer)) for x in branch):  # their scope: the branch
             out.append(dataclasses.replace(st, cond=s.Cond(s.Imm(1), "==", s.Imm(1), st.line), then=branch, orelse=()))
         else:
@@ -306,6 +368,15 @@ def settle(module: s.Module) -> s.Module:
     ]
     module = dataclasses.replace(module, functions=functions, globals=[sized(g) for g in module.globals])
     return decide(module)
+
+
+def answered(module: s.Module) -> s.Module:
+    """The questions on an enum or a distinct type, known by its base now; the others: errors."""
+    own = {f.name for f in module.functions}
+    if own & set(QUESTIONS):
+        raise ComptimeError(f"fn {min(own & set(QUESTIONS))} : ce nom est une question du langage sur un type", 0)
+    functions = [dataclasses.replace(f, body=asked(f.body, final=True)) for f in module.functions]
+    return dataclasses.replace(module, functions=functions)
 
 
 def parameters(f: s.Function) -> dict[str, int]:

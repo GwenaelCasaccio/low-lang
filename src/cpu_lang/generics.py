@@ -41,7 +41,7 @@ import re
 from dataclasses import dataclass
 
 from cpu_lang import syntax as s
-from cpu_lang.comptime import constants, decided, map_nodes
+from cpu_lang.comptime import QUESTIONS, asked, constants, decided, map_nodes, type_names
 
 MAX_INSTANCES = 256  # generics calling generics: a bound on what one file creates
 
@@ -151,7 +151,7 @@ def instantiate(module: s.Module, builtin: frozenset[str]) -> s.Module:
                     + (f" ({', '.join(interfaces)})" if interfaces else ""),
                     p.line,
                 )
-    consts = constants(module)
+    consts, names = constants(module), type_names(module, builtin)
     made: dict[str, s.Function] = {}  # name -> instance, in creation order
     pending: list[str] = []
     called: set[str] = set()  # instances a call names (the others: the base of a schedule only)
@@ -185,7 +185,7 @@ def instantiate(module: s.Module, builtin: frozenset[str]) -> s.Module:
             mapping = dict(zip(params, args, strict=True))
             bounds = {p.name: interfaces.get(p.kind) for p in g.params if p.generic}
             made[new] = _substituted(
-                _chosen(g, mapping, consts, builtin), new, mapping, bounds, fns, scalars=scalars, structs=structs
+                _chosen(g, mapping, consts, builtin, names), new, mapping, bounds, fns, scalars=scalars, structs=structs
             )
             pending.append(new)
         return new
@@ -662,15 +662,23 @@ def _impls(
     return interfaces, methods, implemented
 
 
-def _chosen(g: s.Function, mapping: dict[str, str], consts: dict[str, int], builtin: frozenset[str]) -> s.Function:
-    """g with each `comptime if` its types decide: the branch not taken is not even instantiated."""
+def _chosen(
+    g: s.Function, mapping: dict[str, str], consts: dict[str, int], builtin: frozenset[str], types: frozenset[str]
+) -> s.Function:
+    """g with the questions on its types answered (max_of(T)), and each `comptime if` its types
+    decide: the branch not taken is not even instantiated."""
 
-    def typed(st: s.If) -> s.If:
-        if not st.comptime:
-            return st
-        return dataclasses.replace(st, cond=map_nodes(st.cond, s.Name, lambda n: s.Name(mapping.get(n.ident, n.ident))))
+    def typed[N](node: N) -> N:
+        return map_nodes(node, s.Name, lambda n: s.Name(mapping.get(n.ident, n.ident)))
 
-    return dataclasses.replace(g, body=decided(map_nodes(g.body, s.If, typed), consts, builtin))
+    def condition(st: s.If) -> s.If:
+        return dataclasses.replace(st, cond=typed(st.cond)) if st.comptime else st
+
+    def question(call: s.FnCall) -> s.FnCall:
+        return dataclasses.replace(call, args=typed(call.args)) if call.fn in QUESTIONS else call
+
+    body = asked(map_nodes(map_nodes(g.body, s.If, condition), s.FnCall, question), final=False)
+    return dataclasses.replace(g, body=decided(body, consts, builtin, types))
 
 
 def _substituted(

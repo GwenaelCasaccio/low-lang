@@ -1467,7 +1467,7 @@ def select_variants(module: s.Module, machine: variants.Machine | None = None) -
 
 def expand_module(module: s.Module, machine: variants.Machine | None = None) -> s.Module:
     from cpu_lang import borrows, distinct, enums, exprs, generators, generics, memunions, narrow, pointers, regunions  # noqa: PLC0415
-    from cpu_lang.comptime import ComptimeError, decide, expand, settle  # noqa: PLC0415  (comptime imports this module)
+    from cpu_lang.comptime import ComptimeError, answered, decide, expand, settle  # noqa: PLC0415  (comptime imports this module)
 
     module, _ = select_variants(module, machine)  # already done by the caller that shows the warnings
     try:
@@ -1477,7 +1477,7 @@ def expand_module(module: s.Module, machine: variants.Machine | None = None) -> 
         pointers.check(module)  # p + k: refused, in bytes or in elements
         narrow.check(module)  # (x + x) >> 1 in u8: refused when the bits lost are read
         module = enums.resolve(module)  # before the folding: match arms still name their variants
-        module = settle(module)  # comptime W = 8 * size_of(T), [u8; N * 2]: known from here on
+        module = settle(answered(module))  # comptime W = 8 * size_of(T), [u8; N * 2]: known from here on
         module = generators.fuse(module)  # for (x in range(0, n)): the generator's body copied in
         module = memunions.rewrite(module)  # Option of a struct: its values, written field by field
         module = regunions.rewrite(module)  # Option, Result in registers: their tags still names
