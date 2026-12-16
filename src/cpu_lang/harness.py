@@ -9,15 +9,17 @@ libc's fork and empties its buffers before a process ends."""
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import functools
 import re
 import shutil
 import subprocess
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
 from pathlib import Path
+from typing import Any
 
-from cpu_lang import codegen, parser, sema, variants
+from cpu_lang import codegen, exprs, parser, sema, structcalls, variants
 from cpu_lang.target import TARGETS, Target
 
 FOLDER = Path(__file__).parent / "lib" / "harness"
@@ -36,6 +38,24 @@ def local_symbols(asm: str) -> str:
     return re.sub(r"^ *\.globl (?!cl_|main$).*\n", "", asm, flags=re.MULTILINE)
 
 
+@contextlib.contextmanager
+def _another_program() -> Iterator[None]:
+    """The layouts of the program being compiled are tables of exprs.py, filled again by each
+    analysis: kept aside while a module of the harness is compiled."""
+    tables: list[Any] = [
+        exprs.ELEM_SIZE, exprs.STRUCTS, exprs.SUBSTRUCTS, exprs.STRUCT_ALIGN, exprs.UNIONS,
+        exprs.SHOWN, exprs.FRAMES, exprs.NICHES, structcalls.BY_POINTER,
+    ]  # fmt: skip
+    saved = [t.copy() for t in tables]
+    try:
+        yield
+    finally:
+        for t, was in zip(tables, saved, strict=True):
+            t.clear()
+            t.update(was)
+
+
+@_another_program()
 def assembled(source: str, target: str, base: Path, name: str) -> str:
     """The assembly of a module of the harness; its errors are errors of cpu-lang itself."""
     module = parser.parse(source, expand=False, base=base)
