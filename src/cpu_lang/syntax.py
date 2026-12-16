@@ -227,6 +227,13 @@ class FloatLit:
         return repr(self.value)
 
 
+def too_big_for_f32(value: float) -> str | None:
+    """Why value is no f32 literal: half way to 2^128 or beyond, it would round to infinity."""
+    if abs(value) < 2.0**128 - 2.0**103:
+        return None
+    return f"{value!r} : trop grand pour un f32 (au plus 3.4028235e38)"
+
+
 @dataclass(frozen=True)
 class StrLit:
     """`"bonjour"` in an expression: an anonymous array in .rodata (bytes then 0), its address."""

@@ -896,7 +896,7 @@ class _ToSyntax(Transformer[Token, s.Module]):
         return _ConstExpr(ch[0])  # type: ignore[return-value]
 
     def neg_float(self, meta: Meta, ch: list[Token]) -> s.FloatLit:
-        return s.FloatLit(-float(ch[0]))
+        return s.FloatLit(-self._finite(meta, ch[0]))
 
     def ginit_list(self, meta: Meta, ch: list[int | float]) -> tuple[int | float, ...]:
         return tuple(ch)
@@ -906,7 +906,15 @@ class _ToSyntax(Transformer[Token, s.Module]):
         return raw.encode("latin-1", "backslashreplace").decode("unicode_escape") if "\\" in raw else raw
 
     def float_lit(self, meta: Meta, ch: list[Token]) -> s.FloatLit:
-        return s.FloatLit(float(ch[0]))
+        return s.FloatLit(self._finite(meta, ch[0]))
+
+    def _finite(self, meta: Meta, token: Token) -> float:
+        value = float(token)
+        if abs(value) == float("inf"):
+            raise ParseError(
+                f"{token} : trop grand pour un f64 (au plus 1.7976931348623157e308)", meta.line, meta.column
+            )
+        return value
 
     def str_lit(self, meta: Meta, ch: list[Token]) -> s.StrLit:
         return s.StrLit(self.ginit_str(meta, ch))
@@ -930,6 +938,10 @@ class _ToSyntax(Transformer[Token, s.Module]):
             if init is None or isinstance(init, tuple):
                 raise ParseError(f"'{name}': précise le type (`{gkind} {name}: [u32; 4] = [...]`)", line, meta.column)
             kind = "f64" if isinstance(init, float) else "u64"
+        if kind == "f32" or kind.startswith("[f32;"):
+            for v in values:
+                if isinstance(v, float) and (why := s.too_big_for_f32(v)):
+                    raise ParseError(f"'{name}': {why}", line, meta.column)
         if kind.startswith("["):
             elem, count = kind[1:-1].split("; ")
             if not count.isdigit():  # a constant: comptime gives the count

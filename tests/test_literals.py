@@ -1,17 +1,19 @@
 from __future__ import annotations
 
 import shutil
+import struct
 import subprocess
 from pathlib import Path
 
 import pytest
 from typer.testing import CliRunner
 
-from cpu_lang import codegen, parser
+from cpu_lang import codegen, parser, sema, testing
 from cpu_lang import syntax as s
 from cpu_lang.cli import app
 from cpu_lang.ir import IrFunction, IrInstr, IrLabel, IrLoop, IrNode, Level
 from cpu_lang.sim import analyze_loop
+from cpu_lang.target import TARGETS
 from cpu_lang.uarch import GOLDEN_COVE
 
 from .conftest import EXAMPLES, compile_ok, compile_source
@@ -116,3 +118,45 @@ def test_vector_constant_on_this_machine(tmp_path: Path) -> None:
     exe = tmp_path / "t"
     subprocess.run(["cc", "-O1", "-o", str(exe), str(tmp_path / "main.c"), str(tmp_path / "k.s")], check=True)
     assert subprocess.run([str(exe)], capture_output=True, text=True, check=False).returncode == 0
+
+
+EXPONENTS = ["1e22", "2E6", "1e+3", "1.5e-3", "-1e-5", "1e0", "0e5", "1.7976931348623157e308", "5e-324"]
+
+
+@pytest.mark.parametrize("target", ["x86_64", "aarch64"])
+def test_an_exponent_with_or_without_a_point(tmp_path: Path, target: str) -> None:
+    """In an expression and in a table: the bits Python reads (#414)."""
+    if shutil.which(TARGETS[target].compiler) is None:
+        pytest.skip("pas de compilateur")
+    source = f"const T: [f64; {len(EXPONENTS)}] = [{', '.join(EXPONENTS)}]\n"
+    source += "fn bits(x: f64) -> u64 {\n    var v: [f64; 1]\n    v[0] = x\n    var b: ptr<u64> = ptr<u64>(&v[0])\n"
+    source += (
+        "    return b[0]\n}\nfn hexa() -> u64 {\n    return 0x1e3\n}\nfn less(x: f64) -> f64 {\n    return x-1e3\n}\n"
+    )
+    source += 'test "t" {\n    var b: u64\n    var x: f64\n'
+    for k, text in enumerate(EXPONENTS):
+        want = struct.unpack("<Q", struct.pack("<d", float(text)))[0]
+        source += (
+            f"    x = {text}\n    b = bits(x)\n    assert(b == {want})\n    b = bits(T[{k}])\n    assert(b == {want})\n"
+        )
+    source += "    b = hexa()\n    assert(b == 483)\n    x = less(1500.0)\n    assert(x == 5e2)\n}\n"
+    path = tmp_path / "exp.cl"
+    path.write_text(source)
+    outcomes, diags, _ = testing.run(path, target=target)
+    assert not diags
+    assert [o.ok for o in outcomes] == [True], outcomes
+
+
+@pytest.mark.parametrize("target", ["x86_64", "aarch64"])
+def test_a_literal_is_never_infinity(target: str) -> None:
+    for text in ("1e999", "1.0e999", "-1e309"):
+        with pytest.raises(parser.ParseError, match="trop grand pour un f64"):
+            parser.parse(f"fn f() -> f64 {{\n    return {text}\n}}\n")
+    with pytest.raises(parser.ParseError, match="trop grand pour un f32"):
+        parser.parse("const T: [f32; 2] = [1.0, 1e39]\n")
+    for text, message in (("1e39", "trop grand pour un f32"), ("3.4028235e38", None), ("1e-60", None)):
+        _, diags = sema.analyze(
+            parser.parse(f"fn f(x: f32) -> f32 {{\n    return x * {text}\n}}\n"), target=TARGETS[target]
+        )
+        assert [d.message for d in diags if message is None or message not in d.message] == []
+        assert len(diags) == (message is not None)

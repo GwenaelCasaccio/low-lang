@@ -1825,6 +1825,8 @@ class Lowerer:
                 raise self.fail(f"'{e}': un appel doit être seul à droite de '=' ou après return")
             case s.FloatLit(v) if t.cls is RegClass.GPR:
                 raise self.fail(f"{v!r} : littéral flottant dans une expression {t.name} (entière)")
+            case s.FloatLit(v) if t.elem == "f32" and (why := s.too_big_for_f32(v)):
+                raise self.fail(why)
             case s.FloatLit() if t.elem not in ("f32", "f64"):
                 raise self.fail(f"'{e}' : type d'élément inconnu pour {t.name}")
             case s.Imm(v) if t.cls is RegClass.VEC and v != 0 and not t.scalar:
