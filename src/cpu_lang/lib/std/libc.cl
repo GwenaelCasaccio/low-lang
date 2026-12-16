@@ -28,6 +28,9 @@ extern fn realloc(p: ptr<u8>, n: u64) -> ptr<u8>   // peut déplacer le bloc (NU
 extern fn memcpy(dst: ptr<u8>, src: ptr<u8>, n: u64) -> ptr<u8>
 extern fn memmove(dst: ptr<u8>, src: ptr<u8>, n: u64) -> ptr<u8>
 extern fn memset(dst: ptr<u8>, value: i32, n: u64) -> ptr<u8>
+extern fn printf(fmt: ptr<u8>, ...) -> i32         // sans la libc : print, Writer (std.io)
+extern fn puts(s: ptr<u8>) -> i32
+extern fn putchar(c: i32) -> i32
 extern fn memcmp(a: ptr<u8>, b: ptr<u8>, n: u64) -> i32
 extern fn abort() -> noreturn
 extern fn perror(s: ptr<u8>)

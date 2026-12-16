@@ -6,7 +6,7 @@
 //
 // std.reduce (sum, dot, max, min, count... pour tout type), std.vec (add, mul, fma, copy) : écrites avec sum/max/for,
 // leurs coûts par élément sont des contrats vérifiés sur Golden Cove et Gracemont.
-// std.libc et std.io : la libc (malloc, memset, printf...), opaque pour le simulateur.
+// std.libc : la libc (malloc, memset, printf...), opaque pour le simulateur. std.io : écrire sans elle.
 
 import std.option
 import std.reduce
@@ -27,19 +27,19 @@ fn main() -> i32 {
         i += 1
     }
     var s: f32 = sum_f32(a, N)
-    print_f32(s)                     // 523776
+    print_f32(s)                     // 523776.0
     s = dot_f32(a, b, N)
-    print_f32(s)                     // 1047552
+    print_f32(s)                     // 1047552.0
     var m: Option<f32> = max(f32, a, N)      // None si le tableau est vide
     if (m.tag == Option.Some) {
-        print_f32(m.Some)            // 1023
+        print_f32(m.Some)            // 1023.0
     }
     var xs: slice<f32> = slice(a, N)
     var k: u64 = count(f32, xs, |x| x > 1000.0)
     print_u64(k)                     // 23
     add_f32(a, b, c, N)
     s = sum_f32(c, N)
-    print_f32(s)                     // 525824
+    print_f32(s)                     // 525824.0
 
     var p: ptr<u8> = malloc(64)
     memset(p, 7, 64)
@@ -50,7 +50,7 @@ fn main() -> i32 {
     var d: ptr<f32> = alloc_f32(N)      // aligned_alloc(64, ...) : une ligne de cache
     copy_f32(d, a, N)
     s = sum_f32(d, N)
-    print_f32(s)                        // 523776
+    print_f32(s)                        // 523776.0
     free(ptr<u8>(d))                    // ptr<T>(p) : même adresse, aucune instruction
     return 0
 }

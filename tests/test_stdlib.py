@@ -100,7 +100,7 @@ def test_stdlib_example_runs(tmp_path: Path) -> None:
     res = CliRunner().invoke(app, ["build", str(EXAMPLES / "stdlib.cl"), "-o", str(exe)])
     assert res.exit_code == 0, res.output
     run = subprocess.run([str(exe)], capture_output=True, text=True, check=True)
-    assert run.stdout.split() == ["523776", "1047552", "1023", "23", "525824", "7", "523776"]
+    assert run.stdout.split() == ["523776.0", "1047552.0", "1023.0", "23", "525824.0", "7", "523776.0"]
 
 
 def test_pointer_conversion_costs_no_instruction() -> None:

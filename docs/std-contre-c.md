@@ -537,3 +537,29 @@ cc (Ubuntu 15.2.0-16ubuntu1) 15.2.0 ; tailles : les @data du source.
 | `write_unit_f32` | 754 534 | 1 185 050 | 1 181 804 | 0.64 | <= 0.74 ✔ |
 | `write_wide_f32` | 979 699 | 1 349 866 | 1 348 460 | 0.73 | <= 0.84 ✔ |
 <!-- fin float · Gracemont -->
+
+<!-- io · Golden Cove -->
+### io · Golden Cove
+
+cc (Ubuntu 15.2.0-16ubuntu1) 15.2.0 ; tailles : les @data du source.
+
+| fonction | cpu-lang (cycles / appel) | C, gcc -O2 | C, gcc -O3 -ffast-math | rapport | contrat |
+|---|---:|---:|---:|---:|---|
+| `ints_fwrite` | 551 851 | 1 091 615 | 1 105 127 | 0.51 | <= 0.8 ✔ |
+| `ints_printf` | 545 948 | 3 619 668 | 3 597 825 | 0.15 | <= 0.35 ✔ |
+| `floats_printf` | 1 600 532 | 18 743 079 | 18 238 398 | 0.09 | <= 0.25 ✔ |
+| `lines_getline` | 873 073 | 1 493 448 | 1 506 674 | 0.58 | <= 0.85 ✔ |
+<!-- fin io · Golden Cove -->
+
+<!-- io · Gracemont -->
+### io · Gracemont
+
+cc (Ubuntu 15.2.0-16ubuntu1) 15.2.0 ; tailles : les @data du source.
+
+| fonction | cpu-lang (cycles / appel) | C, gcc -O2 | C, gcc -O3 -ffast-math | rapport | contrat |
+|---|---:|---:|---:|---:|---|
+| `ints_fwrite` | 1 033 806 | 1 863 569 | 1 868 049 | 0.55 | <= 0.8 ✔ |
+| `ints_printf` | 1 063 102 | 4 709 126 | 4 688 889 | 0.23 | <= 0.35 ✔ |
+| `floats_printf` | 2 765 218 | 22 103 922 | 21 956 262 | 0.13 | <= 0.25 ✔ |
+| `lines_getline` | 1 018 695 | 1 767 861 | 1 765 112 | 0.58 | <= 0.85 ✔ |
+<!-- fin io · Gracemont -->

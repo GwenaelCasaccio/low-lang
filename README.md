@@ -4396,7 +4396,7 @@ coût par élément, pour le P-core et pour l'E-core**, vérifiés par
 | `std.search` | `lower_bound(T, a, n, x)`, `upper_bound`, `partition_point(T, a, n, \|x\| ...)` : dans un tableau trié, un indice, `n` si rien ne convient ; aucun saut ne dépend des éléments, au-delà de 16 Kio, les deux milieux suivants sont préchargés. `partition(T, a, n, \|x\| ...)` (ordre non gardé), `unique(T, a, n)` : rendent un nombre d'éléments, sans branchement. `reverse(T, a, n)`, `rotate(T, a, n, k)` : en vecteurs | [contre C++](docs/std-contre-c.md) | idem |
 | `std.sort` | `sort(T, a, n, tmp)` : radix, un octet par passe ; `T` : entiers de 8 à 64 bits, `f32`, `f64` (ordre total IEEE : -NaN, -inf, ..., -0.0, +0.0, ..., +inf, +NaN) ; `tmp` : `n` éléments donnés par l'appelant. `sort_by(T, a, n, \|x, y\| ...)` : pdqsort sur place, partition sans branchement. `stable_sort(T, a, n, tmp, \|x, y\| ...)` : fusion, les égaux gardent leur ordre | [contre C++](docs/std-contre-c.md) | idem |
 | `std.mem` | `copy(T, dst, src, n)`, `move` (chevauchement permis), `fill(T, dst, x, n)`, `compare(T, a, b, n)` (-1, 0 ou 1), `find(T, a, n, x)` (→ `Option<u64>`) ; `copy_u8`, `copy_u64` : écrit dans le langage, sans la libc | `copy`, `fill` : 64 o/cycle simulés | 26 et 32 o/cycle simulés |
-| `std.libc` | `malloc`, `calloc`, `aligned_alloc`, `realloc`, `free`, `memcpy`, `memmove`, `memset`, `memcmp` ; `alloc_f32`, `alloc_f64`, `alloc_u64`, `alloc_u8` (alignés sur 64 o, jamais NULL) : la mémoire de la libc, importée par `std.file` | libc | libc |
+| `std.libc` | `malloc`, `calloc`, `aligned_alloc`, `realloc`, `free`, `memcpy`, `memmove`, `memset`, `memcmp` ; `alloc_f32`, `alloc_f64`, `alloc_u64`, `alloc_u8` (alignés sur 64 o, jamais NULL) ; `printf`, `puts`, `putchar` : la libc | libc | libc |
 | `std.arena` | `Arena`, `arena_init(&ar, &h, octets)`, `arena_alloc(T, &ar, n)` (→ `Option<ptr<T>>`), `arena_bytes`, `arena_reset`, `arena_free` : allocation par incrément sur un tas de `std.alloc`, écrite dans le langage | ~12 instructions, sans appel | idem |
 | `std.array` | `Vec<T>` (`data`, `len`, `cap`), `vec_init(T, &v)`, `vec_push(T, &v, &h, x)` (→ `bool`), `vec_push_or_exit`, `vec_reserve(T, &v, &h, n)`, `vec_push_reserved(T, &v, x)`, `vec_grow(T, &v, &h, n)` (→ `Option<ptr<T>>`, n places à écrire), `vec_extend(T, &v, &h, xs)`, `vec_pop`, `vec_at(T, &v, i)` (→ `Option<T>`), `vec_ptr` (→ `Option<ptr<T>>`), `vec_slice` (→ `slice<T>`), `vec_truncate`, `vec_free(T, &v, &h)` : tableau qui grandit, sur un tas de `std.alloc` passé à l'appel, sans la libc | `vec_push` sur un `Vec` local : 1 c simulé | 2 |
 | `std.num` | `num_write_u64(out, x)`, `num_write_i64` (→ nombre d'octets ; 24 inscriptibles à `out`), `num_parse_u64(s)` (→ `(valeur, octets lus)`, 0 lu : pas de chiffre ou trop grand), `num_parse_i64` : 8 chiffres à la fois dans un registre, sans libc | [contre C++](docs/std-contre-c.md) | idem |
@@ -4404,11 +4404,11 @@ coût par élément, pour le P-core et pour l'E-core**, vérifiés par
 | `std.string` | `String` (toujours sur le tas) et `SmallString` (23 octets dans la struct), 24 octets chacune : `string_init`, `string_push(&s, &h, c)` (→ `bool`), `string_append(&s, &h, texte)`, `string_insert(&s, &h, i, texte)`, `string_write_u64`, `string_write_i64`, `string_write_f64`, `string_write_f32`, `string_reserve`, `string_clear`, `string_as_slice` (→ `slice<u8>`, sans copie), `string_append_or_exit`, `string_free` ; `small_init`, `small_push`, `small_append`, `small_write_u64`, `small_write_i64`, `small_write_f64`, `small_write_f32`, `small_clear`, `small_as_slice`, `small_on_heap`, `small_free` | un octet poussé : 2,7 c simulés | 6 c |
 | `std.hash` | `interface Hash { hash(k: Self) -> u64, eq(a: Self, b: Self) -> bool }` : les entiers, et `Str` (`ptr`, `len`) pour les chaînes ; `hash_bytes(s)` (wyhash) | `hash_bytes` : 48 octets en 6,2 c simulés | 48 octets en 5,2 c |
 | `std.map` | `Map<K, V>` (`K: Hash`), `map_init(K, V, &m)`, `map_put(K, V, &m, &h, k, v)` (→ `bool`), `map_put_or_exit`, `map_get(K, V, &m, k)` (→ `Option<V>`), `map_ptr` (→ `Option<ptr<V>>`), `map_has`, `map_ptr_or_put(K, V, &m, &h, k, first)` (une seule recherche, pour compter), `map_del` (→ `bool`), `map_reserve`, `map_clear`, `map_free`, `for (s in map_each(K, V, &m))` : table de hachage sur un tas de `std.alloc`, sans la libc | `map_get`, clé `u64`, en L1 : 8,5 c simulés (trouvée), 14,7 (absente) | 14,8 et 17,0 |
-| `std.file` | `read_file`, `read_all` (→ `(octets, longueur)`, un 0 après), `Reader`, `reader_init`, `reader_line`, `reader_free` ; `open`, `read`, `close` | une ligne : `str_find` (32 octets par test), un `read` par tampon de 64 Kio | idem |
+| `std.file` | `file_map(chemin)`, `file_read(fd)` (→ `(octets, longueur)`, un 0 après ; une longueur négative est l'erreur du noyau), `file_unmap` : un fichier entier, sans la libc | `mmap` : rien n'est copié | idem |
 | `std.pool` | `Pool`, `pool_init(&pl, &h)`, `pool_alloc(T, &pl)` (→ `Option<ptr<T>>`), `pool_free(T, &pl, p)`, `pool_live`, `pool_release` : objets d'un type, libérables un par un (liste libre), sur un tas de `std.alloc` | réutiliser : 1 lecture + 1 écriture ; libérer : 4 instructions | idem |
 | `std.str` | `str_len`, `str_eq`, `str_hash` (FNV-1a), `str_find`, `str_parse_u64`, `str_copy`, `str_concat`, `str_from_u64`, `str_print` : des `slice<u8>` | `str_hash` 4 c/octet (dépendances) ; `str_find` 2 c, `str_eq` 2,5 c / 32 octets | 6 ; `str_find` 3, `str_eq` 3,5 / 32 |
-| `std.io` | `printf`, `puts`, `putchar`, `print_u64`, `print_i64`, `print_f32`, `print_f64` | libc | libc |
-| `std.sys` | `sys_read`, `sys_write`, `sys_openat`, `sys_close`, `sys_mmap`, `sys_mprotect`, `sys_munmap`, `sys_clock_gettime`, `sys_getpid`, `sys_exit_group` ; `AT_FDCWD`, `O_*`, `PROT_*`, `MAP_*`, `CLOCK_MONOTONIC` : le noyau Linux sans la libc (#272), une variante par cible pour les numéros | un appel système (le simulateur ne voit pas le noyau) | idem |
+| `std.io` | `print`, `eprint`, `print_u64`, `print_i64`, `print_f64`, `print_f32` (un appel système, tout de suite) ; `Writer` sur un tampon donné : `writer_init(&w, fd, tampon)`, `write_str`, `write_byte`, `write_u64`, `write_i64`, `write_f64`, `write_f32`, `writer_flush` (→ `bool`) ; `Reader` : `reader_init(&r, fd, tampon)`, `for (line in reader_lines(&r))`, `reader_line` : sans la libc | un appel système par tampon plein ou vide | idem |
+| `std.sys` | `sys_read`, `sys_write`, `sys_openat`, `sys_close`, `sys_lseek`, `sys_mmap`, `sys_mremap`, `sys_mprotect`, `sys_munmap`, `sys_clock_gettime`, `sys_getpid`, `sys_exit_group` ; `AT_FDCWD`, `O_*`, `PROT_*`, `MAP_*`, `CLOCK_MONOTONIC` : le noyau Linux sans la libc (#272), une variante par cible pour les numéros | un appel système (le simulateur ne voit pas le noyau) | idem |
 | `std.alloc` | `Heap`, `heap_init(&h, plafond)`, `heap_init_in(&h, mem, octets)`, `alloc(T, &h, n)` (→ `Option<ptr<T>>`), `dealloc(T, &h, p, n)`, `alloc_or_exit`, `heap_release` : un allocateur écrit dans le langage, sur `mmap`, sans la libc (#273). Un tas explicite (un par thread, sans verrou) ; libérer redonne la taille (pas d'en-tête devant le bloc) ; 81 classes de taille, une liste libre chacune ; au-delà de 64 Kio, un `mmap` par bloc. Le plafond du tas atteint, `alloc` rend None : un module qui s'emballe n'arrête pas les autres | réutiliser un bloc de 16 à 256 o : 19 instructions, sans pile ni appel ; un bloc pris puis rendu : 10 cycles (13 sur Gracemont, 11,6 sur N2), contre glibc 2,2× plus rapide ; le reste : un saut terminal vers le chemin lent | idem |
 
 - Le nombre d'accumulateurs de chaque réduction vient d'`explore` : 4 pour `sum_f32` (latence 2
@@ -4558,13 +4558,16 @@ coût par élément, pour le P-core et pour l'E-core**, vérifiés par
   mélange est testé sur neuf familles de clés, il n'a pas l'avalanche de wyhash. La graine est
   connue : rien de tout cela ne protège d'un adversaire qui choisit les clés. `str_hash` (FNV-1a)
   reste dans `std.str`. `bench/hash.cl` mesure les clés courtes et `Map<Str, u64>`.
-- **Fichiers et entrée** (`std.file`) : `read_file("prog.txt")` rend le fichier entier, suivi
-  d'un 0, dans un bloc qui double par `realloc` (`(0, 0)` si le fichier ne s'ouvre pas, et
-  `perror` dit pourquoi). `Reader` lit ligne par ligne (l'entrée standard pour une boucle
-  d'interprétation) : le saut de ligne est cherché par `str_find`, vectorisée, et l'appel
-  système `read` n'a lieu que lorsque le tampon est épuisé. Une ligne plus longue que le
-  tampon le fait doubler ; la ligne rendue vit dans le tampon jusqu'à l'appel suivant.
-  Testé avec un exécutable `wc -l` (200 000 lignes, une ligne de 200 000 octets, une entrée vide).
+- **Écrire et lire** (`std.io`, `std.file`, #287), sans la libc. `print` fait un appel système tout
+  de suite : rien n'est perdu si le programme plante, mais une boucle de `print` est lente. Pour un
+  gros volume, un `Writer` remplit un tampon que l'appelant fournit (local, global ou pris sur un
+  tas) et ne le vide que plein. Chaque `write_*` rend un `bool` : 0 si le noyau a refusé, `w.error`
+  dit pourquoi, et ce qui attendait reste dans le tampon. `writer_flush` envoie la fin : sans lui,
+  elle est perdue. `Reader` rend les lignes une à une, des tranches du tampon valables jusqu'à la
+  suivante : le saut de ligne est cherché par `str_find`, vectorisée. Une ligne qui ne tient pas dans
+  le tampon arrête la lecture avec `READER_TOO_LONG`, jamais coupée en silence. `file_map` place un
+  fichier entier en mémoire sans le copier ; un tube ou `/proc` est lu dans un bloc qui double.
+  `bench/io.cl` les mesure contre `fwrite`, `printf` et `getline` de la glibc.
 - **Appel terminal** : après `return f(x)`, ou `f(x)` suivi de `return`, la fonction ne relit
   rien ; aucune variable n'a donc à survivre à cet appel, même si elle est relue plus bas
   sur l'autre branche d'un `if`. C'est ce qui garde un chemin rapide sans sauvegarde de registres.
@@ -5513,7 +5516,7 @@ src/cpu_lang/
   de ligne ; le banc épingle les deux hyperthreads d'un cœur
 - [ ] Un cœur seul sur 8 Mio (sous-estimé de moitié), le débit des liens du N2, plusieurs cœurs à
   deux threads
-- [x] `std.file` : fichiers entiers, lecture ligne par ligne (entrée standard)
+- [x] `std.io`, `std.file` sans libc : `print`, `Writer`, `Reader`, fichiers entiers par `mmap`, mesurés contre la glibc (#287)
 - [x] Pointeurs de fonction (`fn(...) -> T`, `&f`, appels indirects, tables de fonctions)
 - [x] Structs passées et renvoyées par valeur (par adresse, copie seulement si l'appelé écrit, `ret_out`)
 - [x] `std.str` : chaînes (adresse + longueur), hachage, comparaison, analyse, concaténation dans une arène
