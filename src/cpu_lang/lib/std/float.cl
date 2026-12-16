@@ -1,8 +1,10 @@
-// std.float : un f64 lu dans un texte, exact (#286).
+// std.float : un f64 lu dans un texte, exact, ou écrit au plus court (#286).
 //
 //   import std.float
 //   var (x: f64, used: u64) = float_parse(s)           // "-12.5e3 m" : -12500.0, 7 octets lus
 //   if (used == 0) { ... }                             // pas de nombre au début de s
+//   var buf: [u8; 32]                                  // FLOAT_BYTES
+//   var n: u64 = float_write(&buf[0], 0.1)             // "0.1", 3 octets ; relu : le même f64
 //
 // Formes lues : "12", "-1.5", "+.5", "3.", "6.02e23", "1E-7", "inf", "nan", chacune avec un signe permis. Un
 // 'e' sans chiffres derrière n'est pas lu. Trop grand : l'infini ; trop petit : zéro, le signe gardé.
@@ -18,6 +20,7 @@
 
 import std.num
 
+const FLOAT_BYTES = 32
 const _FLOAT_INF = 9218868437227405312
 
 const _FLOAT_POW10: [f64; 23] = [
@@ -28,8 +31,8 @@ const _FLOAT_POW10: [f64; 23] = [
     1000000000000000000000.0, 10000000000000000000000.0
 ]
 
-// 5^q pour q de -342 à 308, les 128 bits hauts : le mot fort, puis le faible
-const _FLOAT_POW5: [u64; 1302] = [
+// 5^q pour q de -342 à 324, les 128 bits hauts : le mot fort, puis le faible. Lire s'arrête à 308.
+const _FLOAT_POW5: [u64; 1334] = [
     17218479456385750618, 1242899115359157055, 10761549660241094136, 5388497965526861063,
     13451937075301367670, 6735622456908576329, 16814921344126709587, 17642900107990496220,
     10509325840079193492, 8720969558280366185, 13136657300098991865, 10901211947850457732,
@@ -355,7 +358,15 @@ const _FLOAT_POW5: [u64; 1302] = [
     10759796952395615435, 1096485900831157192, 13449746190494519293, 15205665431321110202,
     16812182738118149117, 5172023733869224041, 10507614211323843198, 5538357842881958977,
     13134517764154803997, 16146319340457224530, 16418147205193504997, 6347841120289366950,
-    10261342003245940623, 6273243709394548296
+    10261342003245940623, 6273243709394548296, 12826677504057425779, 3229868618315797466,
+    16033346880071782223, 17872393828176910545, 10020841800044863889, 18087775170251650946,
+    12526052250056079862, 8774660907532399971, 15657565312570099828, 1744954097560724156,
+    9785978320356312392, 10313968347830228405, 12232472900445390490, 12892460434787785506,
+    15290591125556738113, 6892203506629956075, 9556619453472961320, 15836842237712192307,
+    11945774316841201651, 1349308723430688768, 14932217896051502063, 15521693959570524672,
+    9332636185032188789, 16618587752372659776, 11665795231290235987, 6938176635183661008,
+    14582244039112794984, 4061034775552188356, 18227805048890993730, 5076293469440235445,
+    11392378155556871081, 7784369436827535057
 ]
 
 @inline
@@ -880,4 +891,245 @@ fn _float_above(p: ptr<u8>, n: u64, q: i64, bits: u64) -> u64 {
         }
     }
     return bits & 1
+}
+
+// --- écrire ---------------------------------------------------------------------------------
+
+// x au plus court à out, n octets rendus : le moins de chiffres qui se relisent exactement en x, et
+// parmi eux le plus proche de x. FLOAT_BYTES (32) octets doivent être inscriptibles à out, quel que
+// soit x ; 24 au plus sont rendus, ce qui suit est écrasé. Aucun 0 final.
+//
+// De 0.0001 à moins de 10^16 : "0.25", "1234.5", "100.0" ; au-delà : "1e22", "1.5e-7". Et "0.0",
+// "-0.0", "inf", "-inf", "nan".
+fn float_write(out: ptr<u8>, x: f64) -> u64 {
+    var bits: u64 = _float_to_bits(x)
+    var neg: u64 = bits >> 63
+    out[0] = '-'                                                 // écrasé si x n'est pas négatif
+    var mant: u64 = bits & 4503599627370495
+    var exp: u64 = (bits >> 52) & 2047
+    if (exp - 1 >= 2046) {                                       // 0, sous-normal, inf ou nan
+        return tail _float_write_rare(out, mant, exp, neg)
+    }
+    if (exp - 1023 <= 52) {
+        if ((mant << (exp - 1011)) == 0) {                       // un entier, au plus 2^53
+            return tail _float_write_whole(out, neg, (mant + 4503599627370496) >> (1075 - exp))
+        }
+    }
+    if (mant == 0) {                                             // une puissance de 2
+        return tail _float_write_exact(out, neg, 4503599627370496, i64(exp) - 1075, 1)
+    }
+    // Comme _float_shortest, mais en 60 bits après la virgule ; trop près d'une égalité : lui
+    var c: u64 = mant + 4503599627370496
+    var q: i64 = i64(exp) - 1075
+    var k: i64 = (q * 1262611) >> 22
+    var p: i64 = 0 - k
+    var h: u64 = u64(q + ((p * 1741647) >> 19) + 1)              // de 1 à 4
+    var pow: ptr<u64> = &_FLOAT_POW5[u64(p + 342) * 2]
+    var high: u64 = pow[0]
+    var cp: u64 = c << h
+    var part: u64 = high * cp
+    var s: u64 = mulhi(high, cp)                                 // x = s,part * 10^k
+    var carry: u64 = mulhi(pow[1], cp)
+    part += carry
+    s += select(part < carry, 1, 0)
+    var tens: u64 = (s / 10) * 10
+    var past: u64 = ((s - tens) << 60) + (part >> 4)             // de tens à x
+    var left: u64 = 11529215046068469760 - past                  // de x à tens + 10
+    var half: u64 = high >> (5 - h)                              // ce qui se relit en x, de chaque côté
+    if (past - half + 2 <= 4 || left - half + 2 <= 4 || part - 9223372036854775806 <= 4) {
+        return tail _float_write_exact(out, neg, c, q, 0)
+    }
+    var d: u64 = s + (part >> 63)
+    d = select(left < half, tens + 10, d)
+    d = select(past < half, tens, d)
+    return tail _float_digits17(out, neg, d, k)
+}
+
+fn _float_write_whole(out: ptr<u8>, neg: u64, x: u64) -> u64 {
+    var n: u64 = num_write_u64(&out[neg], x) + neg
+    out[n] = '.'
+    out[n + 1] = '0'
+    return n + 2
+}
+
+// 16 ou 17 chiffres
+fn _float_digits17(out: ptr<u8>, neg: u64, d: u64, k: i64) -> u64 {
+    var less: u64 = select(d < 10000000000000000, 1, 0)
+    d = select(less != 0, d * 10, d)                             // 16 : un 0 de plus
+    return tail _float_layout(out, neg, d, k + 16 - i64(less))
+}
+
+fn _float_write_exact(out: ptr<u8>, neg: u64, c: u64, q: i64, edge: u64) -> u64 {
+    var (d: u64, k: i64) = _float_shortest(c, q, edge)
+    return tail _float_digits17(out, neg, d, k)
+}
+
+fn _float_write_rare(out: ptr<u8>, mant: u64, exp: u64, neg: u64) -> u64 {
+    if (exp != 0) {
+        if (mant != 0) {
+            out[0] = 'n'                                         // sans signe
+            out[1] = 'a'
+            out[2] = 'n'
+            return 3
+        }
+        out[neg] = 'i'
+        out[neg + 1] = 'n'
+        out[neg + 2] = 'f'
+        return neg + 3
+    }
+    if (mant == 0) {
+        out[neg] = '0'
+        out[neg + 1] = '.'
+        out[neg + 2] = '0'
+        return neg + 3
+    }
+    var (d: u64, k: i64) = _float_shortest(mant, -1074, 0)
+    while (d < 10000000000000000) {
+        d = d * 10
+        k -= 1
+    }
+    return tail _float_layout(out, neg, d, k + 16)
+}
+
+// c * 2^q au plus court : d * 10^k. Pour un normal, d a 16 ou 17 chiffres, des 0 à la fin compris.
+// edge vaut 1 pour une puissance de 2 : le voisin du dessous est deux fois plus près.
+//
+// L'algorithme est Schubfach (Raffaello Giulietti, « The Schubfach way to render doubles ») : 10^k
+// est la plus grande puissance qui tient dans l'intervalle des nombres qui se relisent en x. Il
+// contient alors un ou deux multiples de 10^k voisins de x, et au plus un de 10^(k+1). Tout est
+// compté en quarts de 10^k ; le dernier bit d'un produit dit « il y avait un reste ».
+fn _float_shortest(c: u64, q: i64, edge: u64) -> (u64, i64) {
+    var odd: u64 = c & 1                                         // impair : les bornes se relisent ailleurs
+    var k: i64 = (q * 1262611 - i64(edge * 524031)) >> 22
+    var p: i64 = 0 - k
+    var h: u64 = u64(q + ((p * 1741647) >> 19) + 1)
+    var pow: ptr<u64> = &_FLOAT_POW5[u64(p + 342) * 2]
+    var high: u64 = pow[0]
+    var low: u64 = pow[1] + select(u64(p + 27) > 82, 1, 0)       // arrondi au-dessus, sans retenue
+    // le produit, sur 3 mots
+    var cp: u64 = c << (h + 2)
+    var p0: u64 = low * cp
+    var p1: u64 = high * cp
+    var p2: u64 = mulhi(high, cp)
+    var carry: u64 = mulhi(low, cp)
+    p1 += carry
+    p2 += select(p1 < carry, 1, 0)
+    // un demi-intervalle : 2 quarts de 2^q
+    var up: u64 = h + 1
+    var d2: u64 = (high >> 1) >> (63 - up)
+    var d1: u64 = (high << up) | ((low >> 1) >> (63 - up))
+    var d0: u64 = low << up
+    var a0: u64 = p0 + d0
+    var a1: u64 = p1 + d1
+    var a2: u64 = p2 + d2 + select(a1 < d1, 1, 0)
+    var c0: u64 = select(a0 < d0, 1, 0)
+    a1 += c0
+    a2 += select(a1 < c0, 1, 0)
+    if (edge != 0) {
+        d0 = (d0 >> 1) | (d1 << 63)
+        d1 = (d1 >> 1) | (d2 << 63)
+        d2 = d2 >> 1
+    }
+    var b1: u64 = p1 - d1
+    var b2: u64 = p2 - d2 - select(p1 < d1, 1, 0)
+    var e0: u64 = select(p0 < d0, 1, 0)
+    b2 -= select(b1 < e0, 1, 0)
+    b1 -= e0
+    var v: u64 = p2 | select(p1 > 1, 1, 0)
+    var lower: u64 = (b2 | select(b1 > 1, 1, 0)) + odd
+    var upper: u64 = (a2 | select(a1 > 1, 1, 0)) - odd
+    var s: u64 = v >> 2
+    var tens: u64 = (s / 10) * 10
+    var next: u64 = select(tens * 4 + 40 <= upper, 10, 0)        // le multiple de 10 du dessus
+    // le plus proche de x ; (v & 7) = 3, 6 ou 7 : au-dessus du milieu, ou au milieu et s impair
+    var near: u64 = s + (((200 >> (v & 7)) & 1) | select(lower > s * 4, 1, 0))
+    var d: u64 = select(lower <= tens * 4, tens, near)
+    d = select(next != 0, tens + next, d)
+    return (d, k)
+}
+
+// Les 17 chiffres de d, le point après le premier, fois 10^e
+fn _float_layout(out: ptr<u8>, neg: u64, d: u64, e: i64) -> u64 {
+    out = &out[neg]
+    var top: u64 = d / 100000000
+    var last: u64 = _num_digits8(d - top * 100000000)
+    var first: u64 = top / 100000000
+    var mid: u64 = _num_digits8(top - first * 100000000)
+    var n: u64 = 17 - (_float_lead(last) >> 3)                   // sans les 0 de la fin
+    if (last == 0) {
+        n = 9 - (_float_lead(mid) >> 3)
+    }
+    mid += _NUM_ZEROS
+    last += _NUM_ZEROS
+    first += 48
+    if (u64(e) < 7) {                                            // le point dans les 8 premiers octets
+        var w: u64 = first | (mid << 8)
+        var keep: u64 = (u64(256) << (u64(e) * 8)) - 1
+        var o: ptr<u64> = ptr<u64>(out)
+        var before: u64 = w & keep
+        o[0] = before | ((w ^ before) << 8) | ((keep + 1) * 46)
+        o[1] = (mid >> 48) | (last << 16)
+        o[2] = last >> 48
+        return neg + 1 + select(n > u64(e) + 2, n, u64(e) + 2)
+    }
+    out[0] = u8(first)
+    return tail _float_layout_far(out, neg, n, e, mid, last)
+}
+
+// Les chiffres sont prêts, un par octet : le premier à out, 8 dans mid, 8 dans last
+fn _float_layout_far(out: ptr<u8>, neg: u64, n: u64, e: i64, mid: u64, last: u64) -> u64 {
+    var o: ptr<u64> = ptr<u64>(&out[1])
+    if (u64(e) < 16) {                                           // 8 à 16 chiffres avant le point
+        o[0] = mid
+        if (e == 7) {
+            out[8] = '.'
+            out[9] = u8(mid >> 56)
+            o = ptr<u64>(&out[10])
+            o[0] = last
+        } else {
+            var keep: u64 = (u64(1) << (u64(e - 8) * 8)) - 1
+            var before: u64 = last & keep
+            o = ptr<u64>(&out[9])
+            o[0] = before | ((last ^ before) << 8) | ((keep + 1) * 46)
+            o[1] = last >> 56
+        }
+        return neg + 1 + select(n > u64(e) + 2, n, u64(e) + 2)
+    }
+    if (u64(e + 4) < 4) {                                        // 0.0001 et plus
+        var first: u8 = out[0]
+        var whole: u64 = u64(1 - e)
+        o = ptr<u64>(out)
+        o[0] = _NUM_ZEROS - 512                                  // "0.000000"
+        out = &out[whole]
+        out[0] = first
+        o = ptr<u64>(&out[1])
+        o[0] = mid
+        o[1] = last
+        return neg + whole + n
+    }
+    out[1] = '.'
+    o = ptr<u64>(&out[2])
+    o[0] = mid
+    o[1] = last
+    var at: u64 = select(n == 1, 1, n + 1)
+    out[at] = 'e'
+    out[at + 1] = '-'                                            // écrasé si e est positif
+    at += 1 + (u64(e) >> 63)
+    var size: u64 = select(e < 0, u64(0 - e), u64(e))
+    var len: u64 = _num_write_head(&out[at], size)
+    return neg + at + len
+}
+
+@inline
+fn _float_to_bits(x: f64) -> u64 for x86_64 {
+    var y: u64
+    vmovq y, x
+    return y
+}
+
+@inline
+fn _float_to_bits(x: f64) -> u64 for aarch64 {
+    var y: u64
+    fmov y, x
+    return y
 }

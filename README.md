@@ -690,7 +690,8 @@ rapport est contre **le meilleur des deux**, la comparaison la plus dure.
 - `bench/search.cl` compare `std.search` à `std::lower_bound`, `std::partition`, `std::unique`,
   `std::reverse` et `std::rotate`.
 - `bench/array.cl` compare `Vec<T>` à `std::vector` : pousser, réserver, ajouter une tranche, vider.
-- `bench/float.cl` compare `std.float` à `std::from_chars` et à `strtod`.
+- `bench/float.cl` compare `std.float` à `std::from_chars` et à `strtod` pour lire, à `std::to_chars` et
+  à `snprintf("%.17g")` (suffixe `_printf`) pour écrire.
 - `bench/num.cl` compare `std.num` à `std::to_chars` et `std::from_chars`.
 - `bench/string.cl` compare `String` et `SmallString` à `std::string` : construire, concaténer, lire.
 - `bench/map.cl` compare `Map<u64, u64>` à `std::unordered_map`. `@data(keep = 1)` : les globales
@@ -4382,7 +4383,7 @@ coût par élément, pour le P-core et pour l'E-core**, vérifiés par
 | `std.arena` | `Arena`, `arena_init(&ar, &h, octets)`, `arena_alloc(T, &ar, n)` (→ `Option<ptr<T>>`), `arena_bytes`, `arena_reset`, `arena_free` : allocation par incrément sur un tas de `std.alloc`, écrite dans le langage | ~12 instructions, sans appel | idem |
 | `std.array` | `Vec<T>` (`data`, `len`, `cap`), `vec_init(T, &v)`, `vec_push(T, &v, &h, x)` (→ `bool`), `vec_push_or_exit`, `vec_reserve(T, &v, &h, n)`, `vec_push_reserved(T, &v, x)`, `vec_grow(T, &v, &h, n)` (→ `Option<ptr<T>>`, n places à écrire), `vec_extend(T, &v, &h, xs)`, `vec_pop`, `vec_at(T, &v, i)` (→ `Option<T>`), `vec_ptr` (→ `Option<ptr<T>>`), `vec_slice` (→ `slice<T>`), `vec_truncate`, `vec_free(T, &v, &h)` : tableau qui grandit, sur un tas de `std.alloc` passé à l'appel, sans la libc | `vec_push` sur un `Vec` local : 1 c simulé | 2 |
 | `std.num` | `num_write_u64(out, x)`, `num_write_i64` (→ nombre d'octets ; 24 inscriptibles à `out`), `num_parse_u64(s)` (→ `(valeur, octets lus)`, 0 lu : pas de chiffre ou trop grand), `num_parse_i64` : 8 chiffres à la fois dans un registre, sans libc | [contre C++](docs/std-contre-c.md) | idem |
-| `std.float` | `float_parse(s)` (→ `(f64, octets lus)`, 0 lu : pas de nombre) : le `f64` le plus proche, exact, sans libc ; `inf` et `nan` compris. Une table de 10 Ko, présente dès l'import | [contre C++](docs/std-contre-c.md) | idem |
+| `std.float` | `float_parse(s)` (→ `(f64, octets lus)`, 0 lu : pas de nombre) : le `f64` le plus proche, exact, sans libc ; `inf` et `nan` compris. `float_write(out, x)` (→ nombre d'octets ; 32 inscriptibles à `out`) : le texte le plus court qui se relit exactement. Une table de 10 Ko, présente dès l'import | [contre C++](docs/std-contre-c.md) | idem |
 | `std.string` | `String` (toujours sur le tas) et `SmallString` (23 octets dans la struct), 24 octets chacune : `string_init`, `string_push(&s, &h, c)` (→ `bool`), `string_append(&s, &h, texte)`, `string_insert(&s, &h, i, texte)`, `string_write_u64`, `string_write_i64`, `string_reserve`, `string_clear`, `string_as_slice` (→ `slice<u8>`, sans copie), `string_append_or_exit`, `string_free` ; `small_init`, `small_push`, `small_append`, `small_write_u64`, `small_write_i64`, `small_clear`, `small_as_slice`, `small_on_heap`, `small_free` | un octet poussé : 2,7 c simulés | 6 c |
 | `std.hash` | `interface Hash { hash(k: Self) -> u64, eq(a: Self, b: Self) -> bool }` : les entiers, et `Str` (`ptr`, `len`) pour les chaînes ; `hash_bytes(s)` (wyhash) | `hash_bytes` : 48 octets en 6,2 c simulés | 48 octets en 5,2 c |
 | `std.map` | `Map<K, V>` (`K: Hash`), `map_init(K, V, &m)`, `map_put(K, V, &m, &h, k, v)` (→ `bool`), `map_put_or_exit`, `map_get(K, V, &m, k)` (→ `Option<V>`), `map_ptr` (→ `Option<ptr<V>>`), `map_has`, `map_ptr_or_put(K, V, &m, &h, k, first)` (une seule recherche, pour compter), `map_del` (→ `bool`), `map_reserve`, `map_clear`, `map_free`, `for (s in map_each(K, V, &m))` : table de hachage sur un tas de `std.alloc`, sans la libc | `map_get`, clé `u64`, en L1 : 8,5 c simulés (trouvée), 14,7 (absente) | 14,8 et 17,0 |
@@ -4486,6 +4487,15 @@ coût par élément, pour le P-core et pour l'E-core**, vérifiés par
   contre `strtod` (glibc) : 4 à 9 fois plus rapide ; et contre `std::from_chars` (libstdc++) :
   de 0,6 à 1,06. Les longueurs (chiffres, exposant, signe) ne décident presque d'aucune branche :
   le point est ôté dans le registre, et deux bornes se testent en une comparaison.
+- **Écrire un flottant** (`std.float`, #286) : `float_write` écrit le moins de chiffres qui se relisent
+  exactement, et parmi eux le plus proche du nombre : `0.1`, `1234.5`, `100.0`, `1e22`, `1.5e-7` (la
+  notation à exposant en dessous de 0.0001 et à partir de 10^16, comme Python). L'algorithme est
+  Schubfach, avec la table de la lecture : un produit par une puissance de 10 sur 128 bits, puis des
+  comparaisons sur 64 bits ; trop près d'une égalité, le calcul exact reprend. Les chiffres sont
+  faits huit par huit, les zéros de la fin comptés dans le registre, le point inséré de même.
+  Plusieurs millions de valeurs comparées à Python sur x86-64. Contre `std::to_chars` : de 0,37 à
+  0,62 sur Golden Cove, de 0,38 à 0,68 sur Gracemont ; contre `printf("%.17g")`, 6 à 25 fois plus
+  rapide.
 - **Chaînes qui grandissent** (`std.string`, #291) : deux types plutôt qu'une optimisation cachée,
   le coût se lit dans le nom. `String` est un `Vec<u8>` : une allocation dès le premier octet, puis
   un accès direct. `SmallString` garde jusqu'à 23 octets dans la struct (`std::string` : 15 en 32
@@ -5487,7 +5497,7 @@ src/cpu_lang/
 - [x] `std.array` : `Vec<T>`, tableau qui grandit sur un tas explicite, mesuré contre `std::vector` (#281)
 - [x] `std.map` : `Map<K, V>`, table de hachage à groupes SIMD, mesurée contre `std::unordered_map` (#282)
 - [x] `std.num` : entiers en texte et retour, mesurés contre `std::to_chars` (#286)
-- [x] `std.float` : un `f64` lu dans un texte, exact, mesuré contre `std::from_chars` et `strtod` (#286, écriture à faire)
+- [x] `std.float` : un `f64` lu dans un texte, exact, et écrit au plus court, mesuré contre `std::from_chars`, `std::to_chars`, `strtod` et `printf` (#286)
 - [x] `std.string` : `String` sur le tas et `SmallString` en place, mesurées contre `std::string` (#291)
 - [x] `std.hash` : wyhash pour les octets, mélange des entiers, qualité testée (#284)
 - [x] `std.pool` : libération individuelle par liste libre, au-dessus de l'arène (sur le tas de `std.alloc` depuis #273)
