@@ -5,7 +5,7 @@
 //   string_init(&s)
 //   if (string_append(&s, &h, "total : ") == 0) { ... } // 0 : le tas refuse, s est intacte
 //   string_write_u64(&s, &h, 42)
-//   string_write_f64(&s, &h, 0.1)                      // au plus court, se relit exactement
+//   string_write_f64(&s, &h, 0.1)                      // au plus court, se relit exactement ; _f32 aussi
 //   var t: slice<u8> = string_as_slice(&s)             // sans copie : std.str, std.hash...
 //   string_free(&s, &h)
 //
@@ -145,6 +145,16 @@ fn string_write_f64(s: ptr<String>, h: ptr<Heap>, x: f64) -> bool {
     var len: u64 = s[0].bytes.len
     var data: ptr<u8> = s[0].bytes.data
     s[0].bytes.len = len + float_write(&data[len], x)
+    return 1
+}
+
+fn string_write_f32(s: ptr<String>, h: ptr<Heap>, x: f32) -> bool {
+    if (vec_reserve(u8, &s[0].bytes, h, FLOAT_BYTES) == 0) {
+        return 0
+    }
+    var len: u64 = s[0].bytes.len
+    var data: ptr<u8> = s[0].bytes.data
+    s[0].bytes.len = len + float_write_f32(&data[len], x)
     return 1
 }
 
@@ -319,6 +329,13 @@ fn small_write_i64(s: ptr<SmallString>, h: ptr<Heap>, x: i64) -> bool {
 fn small_write_f64(s: ptr<SmallString>, h: ptr<Heap>, x: f64) -> bool {
     var text: [u8; 32]
     var n: u64 = float_write(&text[0], x)
+    var ok: bool = small_append(s, h, &text[0], n)
+    return ok
+}
+
+fn small_write_f32(s: ptr<SmallString>, h: ptr<Heap>, x: f32) -> bool {
+    var text: [u8; 32]
+    var n: u64 = float_write_f32(&text[0], x)
     var ok: bool = small_append(s, h, &text[0], n)
     return ok
 }
@@ -574,6 +591,14 @@ test "Un flottant écrit à la fin, et relu" {
     ok = small_append(&w, &h, " ")
     ok = small_write_f64(&w, &h, 100.0)
     same = _small_is(&w, "1234.5 100.0")
+    assert(same == 1)
+    ok = string_append(&s, &h, " ")
+    ok = string_write_f32(&s, &h, 0.1)                   // en f64 : 0.10000000149011612
+    same = _string_is(&s, "x = 0.1 0.1")
+    assert(same == 1)
+    ok = small_append(&w, &h, " ")
+    ok = small_write_f32(&w, &h, 2.5)
+    same = _small_is(&w, "1234.5 100.0 2.5")
     assert(same == 1)
     var x: f64 = 1.0
     for (var i: u64 = 0; i < 200; i += 1) {              // la chaîne grandit plusieurs fois
