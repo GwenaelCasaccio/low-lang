@@ -118,7 +118,7 @@ def _error(source: str) -> str:
          "'ptr<Vec>' : Vec est générique, écris Vec<T> avec des types"),
         (("fn total(v: ptr<Vec<u64>>)", "fn total(v: ptr<Vec<u64, u8>>)"), "Vec<u64, u8> : Vec prend 1 type(s) (T)"),
         (("fn total(v: ptr<Vec<u64>>)", "fn total(v: ptr<Vec<Thing>>)"), "Vec<Thing> : 'Thing' n'est pas un type"),
-        (("struct Vec(comptime T: type)", "struct Vec(comptime T: u64)"),
+        (("struct Vec(comptime T: type)", "struct Vec(comptime T: f32)"),
          "le paramètre d'une struct ou d'une union générique est un type"),
         (("    data: ptr<T>\n", "    data: ptr<T>\n    next: Vec<T>\n"),
          "struct Vec<u64>: se contient par valeur (Vec<u64> -> Vec<u64>) ; un ptr<Vec<u64>> brise le cycle"),

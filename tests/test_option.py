@@ -84,7 +84,7 @@ def test_an_arm_reads_its_own_variant() -> None:
          "'Maybe<...>' : seuls ptr<T>, slice<T> et les structs ou unions génériques"),
         (("val: Option<u64>", "val: Option<u64, u8>"), "Option<u64, u8> : Option prend 1 type(s) (T)"),
         (("val: Option<u64>", "val: Option<Thing>"), "Option<Thing> : 'Thing' n'est pas un type"),
-        (("union Option(comptime T: type)", "union Option(comptime T: u64)"),
+        (("union Option(comptime T: type)", "union Option(comptime T: f32)"),
          "le paramètre d'une struct ou d'une union générique est un type"),
     ],
 )  # fmt: skip
