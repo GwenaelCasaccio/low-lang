@@ -381,7 +381,7 @@ def instantiate(module: s.Module, builtin: frozenset[str]) -> s.Module:
             )
         if isinstance(node, s.FnCall) and node.fn in methods:  # Circle.area(p, i): the method, directly
             return dataclasses.replace(node, fn=methods[node.fn], args=rewrite(node.args, line))  # type: ignore[arg-type]
-        if isinstance(node, s.Name) and node.ident in generic:
+        if isinstance(node, s.Name) and node.ident in generic and node.ident not in scope:
             raise GenericError(
                 f"{node.ident} est générique : pas d'adresse ; une instance en a une ({node.ident}__u64...)", line
             )
