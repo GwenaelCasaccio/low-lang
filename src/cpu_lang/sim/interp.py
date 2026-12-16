@@ -775,7 +775,11 @@ def setup(fn: IrFunction, data: dict[str, int]) -> tuple[dict[str, int], list[Bu
     regs: dict[str, int] = {}
     buffers: list[Buffer] = []
     address_regs = _address_params(fn)
-    data = {k: v for k, v in data.items() if k not in ("page_kib", "threads", "smt") and not k.endswith(".stride")}
+    data = {
+        k: v
+        for k, v in data.items()
+        if k not in ("page_kib", "threads", "smt", "compare") and not k.endswith((".stride", ".compare"))
+    }
     length = max(data.values(), default=1 << 16)
     pairs = slice_pairs(fn.params)  # a slice: its buffer holds exactly a.len elements
     for size in pairs.values():

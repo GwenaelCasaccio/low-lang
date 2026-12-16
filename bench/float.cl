@@ -184,7 +184,7 @@ fn _write(n: u64, from: u64) -> u64 {
     return sum
 }
 
-@data(n = 8192, keep = 1)
+@data(n = 8192, keep = 1, compare = 0)
 @expect(golden_cove: vs_c <= 0.6)
 @expect(gracemont: vs_c <= 0.68)
 @expect(neoverse_n2: vs_c <= 0.8)
@@ -192,7 +192,7 @@ fn write_money(n: u64) -> u64 {
     return _write(n, 0)
 }
 
-@data(n = 2048, keep = 1)
+@data(n = 2048, keep = 1, compare = 0)
 @expect(golden_cove: vs_c <= 0.2)
 @expect(gracemont: vs_c <= 0.25)
 @expect(neoverse_n2: vs_c <= 0.25)
@@ -200,7 +200,7 @@ fn write_money_printf(n: u64) -> u64 {
     return _write(n, 0)
 }
 
-@data(n = 8192, keep = 1)
+@data(n = 8192, keep = 1, compare = 0)
 @expect(golden_cove: vs_c <= 0.65)
 @expect(gracemont: vs_c <= 0.76)
 @expect(neoverse_n2: vs_c <= 0.95)
@@ -208,7 +208,7 @@ fn write_unit(n: u64) -> u64 {
     return _write(n, 8192)
 }
 
-@data(n = 2048, keep = 1)
+@data(n = 2048, keep = 1, compare = 0)
 @expect(golden_cove: vs_c <= 0.2)
 @expect(gracemont: vs_c <= 0.25)
 @expect(neoverse_n2: vs_c <= 0.25)
@@ -216,7 +216,7 @@ fn write_unit_printf(n: u64) -> u64 {
     return _write(n, 8192)
 }
 
-@data(n = 8192, keep = 1)
+@data(n = 8192, keep = 1, compare = 0)
 @expect(golden_cove: vs_c <= 0.75)
 @expect(gracemont: vs_c <= 0.82)
 @expect(neoverse_n2: vs_c <= 1.2)
@@ -224,7 +224,7 @@ fn write_wide(n: u64) -> u64 {
     return _write(n, 16384)
 }
 
-@data(n = 2048, keep = 1)
+@data(n = 2048, keep = 1, compare = 0)
 @expect(golden_cove: vs_c <= 0.2)
 @expect(gracemont: vs_c <= 0.25)
 @expect(neoverse_n2: vs_c <= 0.25)
@@ -232,7 +232,7 @@ fn write_wide_printf(n: u64) -> u64 {
     return _write(n, 16384)
 }
 
-@data(n = 8192, keep = 1)
+@data(n = 8192, keep = 1, compare = 0)
 @expect(golden_cove: vs_c <= 0.45)
 @expect(gracemont: vs_c <= 0.47)
 @expect(neoverse_n2: vs_c <= 0.6)
@@ -240,7 +240,7 @@ fn write_whole(n: u64) -> u64 {
     return _write(n, 24576)
 }
 
-@data(n = 2048, keep = 1)
+@data(n = 2048, keep = 1, compare = 0)
 @expect(golden_cove: vs_c <= 0.2)
 @expect(gracemont: vs_c <= 0.25)
 @expect(neoverse_n2: vs_c <= 0.25)

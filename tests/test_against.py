@@ -135,7 +135,7 @@ def test_the_harness_compiles_for_aarch64(tmp_path: Path) -> None:
 def test_a_contract_nobody_measured_fails(tmp_path: Path) -> None:
     """A call too short for the TSC: its vs_c is not checked, which is not a success."""
     (tmp_path / "ref").mkdir()
-    (tmp_path / "ref" / "m.c").write_text("unsigned long f(unsigned long n) { return n; }\n")
+    (tmp_path / "ref" / "m.c").write_text("unsigned long f(unsigned long n) { return n * (n - 1) / 2; }\n")
     body = "    var s: u64 = 0\n    var i: u64 = 0\n    while (i < n) {\n        s += i\n        i += 1\n    }\n"
     other = body.replace("s += i", "s += 3")
     (tmp_path / "m.cl").write_text(

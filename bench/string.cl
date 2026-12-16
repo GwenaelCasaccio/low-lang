@@ -58,7 +58,7 @@ fn _string_build(mem: ptr<u64>, n: u64, least: u64, span: u64) -> u64 {
     return sum
 }
 
-@data(n = 2048, mem.len = 16384, keep = 1)
+@data(n = 2048, mem.len = 16384, keep = 1, mem.compare = 0)
 @expect(golden_cove: vs_c <= 3.2)
 @expect(gracemont: vs_c <= 3)
 @expect(neoverse_n2: vs_c <= 4.2)
@@ -66,7 +66,7 @@ fn string_words(mem: slice<u64>, n: u64) -> u64 {
     return _string_build(mem.ptr, n, 1, 15)
 }
 
-@data(n = 2048, mem.len = 16384, keep = 1)
+@data(n = 2048, mem.len = 16384, keep = 1, mem.compare = 0)
 @expect(golden_cove: vs_c <= 0.85)
 @expect(gracemont: vs_c <= 0.65)
 @expect(neoverse_n2: vs_c <= 0.75)
@@ -74,7 +74,7 @@ fn string_names(mem: slice<u64>, n: u64) -> u64 {
     return _string_build(mem.ptr, n, 16, 8)
 }
 
-@data(n = 2048, mem.len = 16384, keep = 1)
+@data(n = 2048, mem.len = 16384, keep = 1, mem.compare = 0)
 @expect(golden_cove: vs_c <= 0.85)
 @expect(gracemont: vs_c <= 0.65)
 @expect(neoverse_n2: vs_c <= 0.8)
@@ -146,7 +146,7 @@ fn _small_build(mem: ptr<u64>, n: u64, least: u64, span: u64) -> u64 {
     return sum
 }
 
-@data(n = 2048, mem.len = 16384, keep = 1)
+@data(n = 2048, mem.len = 16384, keep = 1, mem.compare = 0)
 @expect(golden_cove: vs_c <= 1.1)
 @expect(gracemont: vs_c <= 1.6)
 @expect(neoverse_n2: vs_c <= 2.5)
@@ -154,7 +154,7 @@ fn small_words(mem: slice<u64>, n: u64) -> u64 {
     return _small_build(mem.ptr, n, 1, 15)
 }
 
-@data(n = 2048, mem.len = 16384, keep = 1)
+@data(n = 2048, mem.len = 16384, keep = 1, mem.compare = 0)
 @expect(golden_cove: vs_c <= 0.25)
 @expect(gracemont: vs_c <= 0.4)
 @expect(neoverse_n2: vs_c <= 0.45)
@@ -162,7 +162,7 @@ fn small_names(mem: slice<u64>, n: u64) -> u64 {
     return _small_build(mem.ptr, n, 16, 8)
 }
 
-@data(n = 2048, mem.len = 16384, keep = 1)
+@data(n = 2048, mem.len = 16384, keep = 1, mem.compare = 0)
 @expect(golden_cove: vs_c <= 0.95)
 @expect(gracemont: vs_c <= 0.75)
 @expect(neoverse_n2: vs_c <= 0.8)

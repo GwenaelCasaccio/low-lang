@@ -688,9 +688,10 @@ def bench(  # noqa: PLR0917 - typer maps parameters to CLI options
                 err.print(f"[dim]{fn.name} : non mesurée ({e})[/]")
     same = _measured_same_as(programs, cores, wholes, reps=reps or 20, trials=trials or 10)
     versus: list[against_mod.Against] = []
+    wrong: list[str] = []  # --against: another result than C, so nothing to time
     if against:
         names = [f.name for f in chosen]
-        versus = _measured_against(file, programs, cores, names, reps=reps or 20, trials=trials or 10, cpu=cpu)
+        versus = _measured_against(file, programs, cores, names, wrong, reps=reps or 20, trials=trials or 10, cpu=cpu)
     compared = {(r.function, r.key) for r in versus}
     missing = [  # a contract nobody measured is not a contract that holds
         f"{f.name} ({core.name})"
@@ -701,6 +702,7 @@ def bench(  # noqa: PLR0917 - typer maps parameters to CLI options
         and bench_mod.other_core(core) is None
         and against_mod.contracts_for(f.vs_c, core.key)
         and (f.name, core.key) not in compared
+        and f.name not in wrong
     ]
     print_bench(console, results)
     print_whole(console, wholes)
@@ -717,7 +719,7 @@ def bench(  # noqa: PLR0917 - typer maps parameters to CLI options
         console.print(f"[green]✔[/] {markdown}")
     if missing:
         err.print(f"[bold red]erreur:[/] contrat vs_c non vérifié, appel non mesuré : {', '.join(missing)}")
-    if missing or not all(r.ok for r in same) or not all(r.ok for r in versus):
+    if wrong or missing or not all(r.ok for r in same) or not all(r.ok for r in versus):
         raise typer.Exit(1)
 
 
@@ -751,12 +753,14 @@ def _measured_against(
     programs: dict[str, Program],
     cores: list[Uarch],
     names: list[str],
+    wrong: list[str],
     *,
     reps: int,
     trials: int,
     cpu: int | None,
 ) -> list[against_mod.Against]:
-    """--against: each function beside its C reference (ref/<module>.c), on a CPU of each core."""
+    """--against: each function beside its C reference (ref/<module>.c), on a CPU of each core.
+    `wrong` gets the functions that do not give what C gives."""
     reference = against_mod.reference_for(file)
     defined = against_mod.c_functions(reference)
     out: list[against_mod.Against] = []
@@ -767,11 +771,17 @@ def _measured_against(
             if fn.name not in defined:
                 err.print(f"[bold red]erreur:[/] {fn.name} : @expect(vs_c ...) mais rien de ce nom dans {reference}")
                 raise typer.Exit(1)
+            if fn.name in wrong:
+                continue  # said for the first core
             try:
                 with console.status(f"{fn.name} contre C sur un cœur {core.name}..."):
                     mine, theirs, fast = bench_mod.measure_against(
                         own, fn, core, reference, reps=reps, trials=trials, rounds=against_mod.ROUNDS, cpu=cpu
                     )
+            except bench_mod.ValuesDifferError as e:
+                err.print(f"[bold red]erreur:[/] {fn.name} ne calcule pas ce que calcule C : {e}", highlight=False)
+                wrong.append(fn.name)
+                continue
             except bench_mod.BenchError as e:
                 err.print(f"[dim]{fn.name} : non mesurée ({e})[/]")
                 continue

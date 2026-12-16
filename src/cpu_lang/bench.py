@@ -21,7 +21,7 @@ from dataclasses import dataclass
 from importlib.resources import files
 from pathlib import Path
 
-from cpu_lang import codegen
+from cpu_lang import codegen, values
 from cpu_lang.ir import IrFunction, IrInstr, IrLoop, MemOp, Program, RegOp
 from cpu_lang.registers import any_reg_info, reg_info
 from cpu_lang.sim import LoopReport, analyze_loop, interp
@@ -34,6 +34,10 @@ PARANOID = Path("/proc/sys/kernel/perf_event_paranoid")
 
 class BenchError(Exception):
     pass
+
+
+class ValuesDifferError(BenchError):
+    """bench --against: the two versions do not compute the same thing, their times say nothing."""
 
 
 @dataclass(frozen=True)
@@ -610,6 +614,8 @@ def build_whole(
         .replace("@BUF_BYTES@", ", ".join(str(len(b)) for _, b, _ in buffers) or "0")
         .replace("@BUF_OFFSET@", ", ".join(str(o) for _, _, o in buffers) or "0")
         .replace("@RESTORE@", ", ".join(map(str, restore)) or "0")
+        .replace("@RET@", {"f32": "float", "f64": "double"}.get(fn.ret or "", "uint64_t"))
+        .replace("@RET_POINTER@", str(int((fn.ret or "").startswith("ptr"))))
         .replace("@THREADS@", str(fn.data.get("threads", 1)))
         .replace("@BUF_STRIDE@", ", ".join(str(fn.data.get(f"{n}.stride", 0)) for n, _, _ in buffers) or "0")
     )
@@ -753,6 +759,28 @@ def _check_time(  # noqa: PLR0917  (the harness prints them in this order)
         )
 
 
+def _same_values(fn: IrFunction, built: list[tuple[Path, Path]], pinned: list[str], env: dict[str, str]) -> None:
+    """A ValuesDifferError unless our call gives what one of the two C gives (-ffast-math reorders a sum,
+    as we do: either will do)."""
+    outputs = []
+    for k, (exe, data) in enumerate(built):
+        out = exe.parent / "values.bin"
+        res = subprocess.run(
+            [*pinned, *TARGETS[fn.target].emulator, str(exe), str(data), "1", "1"],
+            capture_output=True, text=True, check=False, timeout=1800, env={**env, "CPULANG_VALUES": str(out)},
+        )  # fmt: skip
+        if res.returncode != 0:
+            name = fn.name if k == 0 else f"{fn.name} en C"
+            raise BenchError(f"{name}: exécution échouée ({res.returncode}): {res.stderr.strip()}")
+        outputs.append(out.read_bytes())
+    kinds = {n: fn.pointees.get(n, "") if fn.data.get(f"{n}.compare", 1) else "" for n in fn.params}
+    buffers = [(name, kinds[name], len(content)) for name, content, _ in _harness_args(fn)[2]]
+    ret = fn.ret if fn.data.get("compare", 1) else None
+    found = [values.difference(ret, buffers, outputs[0], theirs) for theirs in outputs[1:]]
+    if all(found):
+        raise ValuesDifferError(f"{found[0]}")
+
+
 def measure_against(
     program: Program,
     fn: IrFunction,
@@ -777,6 +805,7 @@ def measure_against(
             folder = Path(tmp) / str(k)
             folder.mkdir()
             built.append(build_whole(program, fn, folder, reference=source, fast=fast))
+        _same_values(fn, built, pinned, env)
         for _ in range(rounds):
             for k, (exe, data) in enumerate(built):
                 name = fn.name if k == 0 else f"{fn.name} en C"

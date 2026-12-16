@@ -31,6 +31,10 @@
 // CPULANG_PMU_RAW="cfg,cfg;cfg,...": raw events of that PMU, by groups; a group is counted in a
 // pass of its own (a core has few counters: 4 to 8 per thread).
 //
+// With CPULANG_VALUES=<file>, nothing is timed: two calls (the first one may fill a table that the
+// second finds, @data(keep = 1)), what each returned, then the buffers, written to that file. `bench
+// --against` compares them with the C reference's: a wrong version can be fast.
+//
 // Per trial: the fastest call (in ticks), times the trial's clock ratio. Across trials: the median,
 // not the minimum: the clock ratio varies by a few percent from one window to the next, and the
 // minimum would pick the trial whose ratio came out low (2.8 cycles for a 3-cycle imul chain).
@@ -62,6 +66,8 @@ static const size_t BUF_OFFSET[] = {@BUF_OFFSET@};    // bytes after a page boun
 static const int RESTORE[] = {@RESTORE@};             // per global: 1 if writable (.data, .bss), 0 (.rodata)
 #define THREADS @THREADS@                              // cores running the function together
 static const size_t BUF_STRIDE[] = {@BUF_STRIDE@};    // bytes between two threads' views of a buffer
+typedef @RET@ ret_t;                                   // what FN returns: its register, or unused
+#define RET_POINTER @RET_POINTER@                      // 1: an address, compared by where it points
 // ---------------------------------------------------------------------------
 
 // six integers and eight doubles: System V and AAPCS64 count them apart, so each lands in its register
@@ -317,6 +323,33 @@ int main(int argc, char **argv) {
 
     double fargs[8];
     memcpy(fargs, FARG_BITS, sizeof fargs);  // the bits as they are (an f32 in the low half of a double)
+
+    const char *values = getenv("CPULANG_VALUES");
+    if (values) {
+        FILE *o = fopen(values, "wb");
+        if (!o) { perror(values); return 1; }
+        ret_t (*returns)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, double, double, double, double,
+                         double, double, double, double) = (__typeof__(returns))FN;
+        for (int call = 0; call < 2; call++) {
+            for (int g = 0; g < NGLOBAL; g++)
+                if (RESTORE[g]) memcpy((void *)table[2 * g], saved[g], table[2 * g + 1]);
+            refresh(bufs, images);
+            ret_t v = returns(args[0], args[1], args[2], args[3], args[4], args[5], fargs[0], fargs[1], fargs[2],
+                              fargs[3], fargs[4], fargs[5], fargs[6], fargs[7]);
+            uint64_t bits = 0;
+            memcpy(&bits, &v, sizeof v);
+            if (RET_POINTER && bits != 0) {  // buffer k and the offset in it; elsewhere: not comparable
+                uint64_t at = UINT64_MAX;
+                for (int k = 0; k < NBUF; k++)
+                    if (bits - (uint64_t)bufs[k] <= BUF_BYTES[k])
+                        at = (uint64_t)(k + 1) << 48 | (bits - (uint64_t)bufs[k]);
+                bits = at;
+            }
+            fwrite(&bits, sizeof bits, 1, o);
+        }
+        for (int k = 0; k < NBUF; k++) fwrite(bufs[k], 1, BUF_BYTES[k], o);
+        return fclose(o) != 0;
+    }
 
     // the cost of timing an empty call, subtracted
     uint64_t empty = UINT64_MAX;

@@ -8,21 +8,21 @@
 import std.mem
 import std.sort
 
-@data(n = 16384, src = uniform(0, 4294967295))
+@data(n = 16384, src = uniform(0, 4294967295), tmp.compare = 0)
 @expect(vs_c <= 0.5)
 fn sort_random_u32(src: ptr<u32>, a: ptr<u32>, tmp: ptr<u32>, n: u64) {
     copy(u32, a, src, n)
     sort(u32, a, n, tmp)
 }
 
-@data(n = 16384, src = uniform(0, 1000000000000))
+@data(n = 16384, src = uniform(0, 1000000000000), tmp.compare = 0)
 @expect(vs_c <= 0.6)
 fn sort_random_u64(src: ptr<u64>, a: ptr<u64>, tmp: ptr<u64>, n: u64) {
     copy(u64, a, src, n)
     sort(u64, a, n, tmp)
 }
 
-@data(n = 16384, src = uniform(-1000000, 1000000))
+@data(n = 16384, src = uniform(-1000000, 1000000), tmp.compare = 0)
 @expect(vs_c <= 0.5)
 fn sort_random_f32(src: ptr<f32>, a: ptr<f32>, tmp: ptr<f32>, n: u64) {
     copy(f32, a, src, n)
@@ -57,7 +57,7 @@ fn sort_by_sorted_u32(src: ptr<u32>, a: ptr<u32>, tmp: ptr<u32>, n: u64) {
     sort_by(u32, a, n, |x, y| x < y)
 }
 
-@data(n = 16384, src = uniform(0, 4294967295))
+@data(n = 16384, src = uniform(0, 4294967295), tmp.compare = 0)
 @expect(vs_c <= 1.0)
 fn stable_random_u32(src: ptr<u32>, a: ptr<u32>, tmp: ptr<u32>, n: u64) {
     copy(u32, a, src, n)

@@ -684,6 +684,12 @@ rapport est contre **le meilleur des deux**, la comparaison la plus dure.
   pour `reduce`, `vec`, `mem`, `str` et `alloc`. Les seuils de la std
   gardent une marge : d'une passe à l'autre, un même rapport bouge
   souvent de 10 à 25 % sur Golden Cove, et `sum_f32` y a donné 0,40 comme 0,59.
+- Une version fausse peut être rapide : avant de chronométrer, deux appels de chaque côté, et la valeur
+  rendue comme les tampons doivent être les mêmes (#395). Sinon la fonction n'est pas mesurée, l'erreur
+  dit ce qui diffère, et le code de sortie est 1. Entiers : égaux. Flottants : à 0,1 % près en `f32`,
+  à un milliardième en `f64`, car une somme faite dans un autre ordre diffère un peu. Ce qui ne se compare pas s'écrit
+  dans `@data` : `compare = 0` pour la valeur rendue (une adresse), `tmp.compare = 0` pour un tampon
+  (de la mémoire de travail). Les structs, et les fonctions à plusieurs résultats, ne sont pas comparées.
 - `bench/mem_glibc.cl` compare `std.mem` à `memcpy`, `memset`, `memcmp` et `memchr` de la glibc,
   pour 16 o, 256 o, 4 Kio et 1 Mio. Rien n'est simulé par `--against` : deux exécutions réelles.
 - `bench/vec_closures.cl` compare `map`, `zip` et `scan` à la même boucle en C.
