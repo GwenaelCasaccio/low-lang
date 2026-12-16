@@ -209,6 +209,7 @@ class _Fn:
     # base + index * size kept in a register (a q access cannot scale by 4): (base, index, size) ->
     # register, reused by a[i + 4]... until base or index is written, a label, a call
     addresses: dict[tuple[str, str, int], str] = field(default_factory=dict)
+    warnings: list[tuple[int, str]] = field(default_factory=list)
 
     # --- output ---------------------------------------------------------------------------
     def emit(self, mnemonic: str, *ops: RegOp | ImmOp | MemOp | LabelOp) -> None:
@@ -433,10 +434,42 @@ class _Fn:
                 return 1 + self.need(index)
         return 1
 
+    def check(self, e: _Expr, t: Type) -> None:
+        """What e reads has the kind of register of t, the same float, an integer no wider: no
+        conversion is implied (exprs.check on x86, the same refusals). The parts of an operation are
+        checked as they are computed."""
+        if isinstance(e, s.FloatLit):
+            if e.kind is not None and t.elem in ("f32", "f64") and t.elem != e.kind:
+                raise self.fail(f"{e.value!r} est une constante comptime {e.kind}, l'expression est en {t.elem} : "
+                                f"écris {t.elem}(...)")  # fmt: skip
+            if t.cls is RegClass.GPR:
+                raise self.fail(f"{e.value!r} : littéral flottant dans une expression {t.name} (entière)")
+            return
+        if not isinstance(e, (s.Name, s.Index, s.Convert, s.FnCall, s.Ref, s.AddrOf)):
+            return
+        if isinstance(e, s.Index) and _is_vec(t):
+            return  # a[i] as a vector: lanes_of
+        src = self.type_of(e)
+        if src is None:
+            return
+        if src.cls is not t.cls or (t.cls is RegClass.VEC and (src.elem, src.bits) != (t.elem, t.bits)):
+            hint = "" if _is_vec(src) or _is_vec(t) else f" ; convertis avec {t.name}({e})"
+            raise self.fail(f"types incompatibles : '{e}' est {src.name}, l'expression est {t.name}{hint}")
+        if t.cls is not RegClass.GPR:
+            return
+        if t.name == "bool" and src.name != "bool":
+            raise self.fail(f"'{e}' est {src.name}, l'expression est bool : compare (b = {e} != 0)")
+        if src.width > t.width:
+            raise self.fail(f"'{e}' est {src.name}, plus large que {t.name} : conversion explicite {t.name}({e})")
+
+    def fail(self, msg: str) -> UnsupportedError:
+        return UnsupportedError(self.line, msg)
+
     def value(self, e: _Expr, t: Type | None = None, dest: str | None = None) -> _Val:
         """The register holding e, computed as type t (the destination's); `dest`: computed
         there (a variable's own register, an argument register)."""
         t = t or self.type_of(e) or U64
+        self.check(e, t)
         if _is_vec(t):
             return self.vec_value(e, t, dest)
         if _is_float(t):
@@ -756,6 +789,9 @@ class _Fn:
 
     def convert(self, kind: str, arg: s.Expr, dest: str | None) -> _Val:
         to, src = exprs.type_of(kind), self.type_of(arg) or U64
+        address = src.pointee is not None or src.name in ("u64", "i64", "ptr")
+        if kind.startswith("ptr<") and not address:
+            raise self.fail(f"'{kind}({arg})' : convertit un pointeur ou une adresse u64, pas un {src.name}")
         if to is None or (to.cls is RegClass.VEC and not to.scalar):
             raise _not_yet(self.line, f"la conversion {kind}")
         if _is_float(to) and _is_float(src):
@@ -792,6 +828,8 @@ class _Fn:
         if isinstance(rhs, s.FnCall) or (isinstance(lhs, s.FnCall) and not _plain(rhs)):
             raise _not_yet(self.line, "un appel au milieu d'une expression")
         signed = t.signed
+        if t.name == "bool" and op not in ("&", "|", "^"):
+            raise self.fail(f"bool: seulement &, |, ^ (pas '{op}')")
         # a narrow integer shifts like on x86 (computed in 32 bits): the count modulo 32
         narrow = op in {"<<", ">>"} and t.width < 64
         view = _w if narrow else (lambda r: r)
@@ -1179,6 +1217,8 @@ class _Fn:
     def element(self, idx: s.Index) -> tuple[Type, int, int]:
         """(type of what is read or written, size of an element, offset of the field)."""
         kind, size, offset = self.place_of(idx)
+        if kind in STRUCTS:
+            raise self.fail(f"'{idx}' est une struct {kind} : choisis un champ ({', '.join(STRUCTS[kind])})")
         t = exprs.type_of(kind)
         if t is None or (t.cls is RegClass.VEC and not t.scalar):
             raise _not_yet(self.line, f"un élément {kind or '?'} ('{idx}')")
@@ -1459,7 +1499,7 @@ class _Fn:
         if isinstance(rhs, s.Imm) and 0 <= rhs.value < 4096:
             self.emit("cmp", RegOp(reg), ImmOp(rhs.value))
         else:
-            b = self.value(rhs, t)
+            b = self.value(rhs, other if other is not None and other.cls is t.cls else t)
             self.emit("cmp", RegOp(reg), RegOp(b.reg))
             self.release(b)
         return (_CC_SIGNED if signed else _CC)[op]
@@ -1467,7 +1507,8 @@ class _Fn:
     def compare(self, c: s.Cond) -> str:
         """cmp / fcmp of the two sides; the condition code that holds when c is true."""
         lhs, op, rhs = c.lhs, c.op, c.rhs
-        t = self.type_of(lhs) or self.type_of(rhs) or U64
+        left, right = self.type_of(lhs), self.type_of(rhs)
+        t = left or right or U64
         if _is_float(t):
             a = self.value(lhs, t)
             b = self.value(rhs, t)
@@ -1475,7 +1516,10 @@ class _Fn:
             self.release(a)
             self.release(b)
             return _CC_FLOAT[op]
-        signed = c.signed or t.signed
+        signs = {x.signed for x in (left, right) if x is not None}
+        if len(signs) == 2:
+            self.warnings.append((self.line, f"comparaison entre entiers signé et non signé ({c}): signée"))
+        signed = c.signed or True in signs  # one side signed: a signed comparison, as on x86
         a = self.value(lhs, t)
         if isinstance(rhs, s.Imm) and 0 <= rhs.value < 4096:
             if a.reg == "xzr":  # register 31 is sp in `cmp #imm`: 0 needs a real register
@@ -1484,7 +1528,9 @@ class _Fn:
             self.emit("cmp", RegOp(a.reg), ImmOp(rhs.value))
             self.release(a)
         else:
-            b = self.value(rhs, t)
+            b = self.value(
+                rhs, right if right is not None and right.cls is t.cls else t
+            )  # u8 < u16: each held extended to 64 bits
             self.emit("cmp", RegOp(a.reg), RegOp(b.reg))
             self.release(a)
             self.release(b)
@@ -1564,6 +1610,9 @@ class _Fn:
                 if isinstance(value, s.Imm):
                     self.store(n, s.BinOp(op, s.Name(n), s.Imm(value.value * size)))
                 elif isinstance(value, s.Name) and op == "+":
+                    by = self.type_of(value)
+                    if by is not None and (by.cls is not RegClass.GPR or by.pointee is not None or by.name == "ptr"):
+                        raise self.fail(f"'{st}': '{value}' doit être un entier (nombre d'éléments)")
                     self.store(n, s.BinOp("+", s.Name(n), s.BinOp("*", value, s.Imm(size))))
                 else:
                     raise UnsupportedError(
@@ -1586,6 +1635,10 @@ class _Fn:
                 kinds = exprs.ret_kinds(sig.ret if sig is not None else None)
                 if kinds is None or len(kinds) != len(items):
                     raise UnsupportedError(self.line, f"'{c}' ne rend pas {len(items)} résultats")
+                for item, kind in zip(items, kinds, strict=True):
+                    have = self.type_of(item)
+                    if have is not None and have != exprs.type_of(kind):
+                        raise self.fail(f"'{item}' est {have.name}, {c.fn} renvoie là un {kind}")
                 self.call(c)
                 regs = _result_registers([exprs.type_of(k) or U64 for k in kinds])
                 held = []  # out of x0, x1... first: storing one may need them
@@ -2312,8 +2365,10 @@ def lower(
     *,
     spare: int = 0,
     share: bool = True,
+    warnings: list[tuple[int, str]] | None = None,
 ) -> IrFunction:
-    fn = _Fn(f, signatures, globals_)
+    """`warnings`: receives (line, message)."""
+    fn = _Fn(f, signatures, globals_, warnings=warnings if warnings is not None else [])
     for line, msg in sema_checks.check_noalias(f):
         raise UnsupportedError(line, msg)
     for line, msg in sema_checks.check_own_lines(f, frozenset(globals_)):
@@ -2490,7 +2545,9 @@ def analyze(module: s.Module) -> tuple[Program, list[Diagnostic]]:
         # a computation may need every temporary: without giving any; then each variable its own register
         for spare, share in ((SPARE, True), (0, True), (SPARE, False), (0, False)):
             try:
-                functions.append(lower(f, signatures, globals_, spare=spare, share=share))
+                warnings: list[tuple[int, str]] = []
+                functions.append(lower(f, signatures, globals_, spare=spare, share=share, warnings=warnings))
+                diags += [Diagnostic(Level.WARNING, n, m, file=f.source) for n, m in dict.fromkeys(warnings)]
                 break
             except UnsupportedError as e:
                 refused = e

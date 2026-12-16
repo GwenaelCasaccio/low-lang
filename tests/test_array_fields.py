@@ -197,8 +197,6 @@ def test_a_field_stays_in_a_register_beside_an_array() -> None:
 )
 @pytest.mark.parametrize("target", ["x86_64", "aarch64"])
 def test_refused(target: str, source: str, message: str) -> None:
-    if target == "aarch64" and "-> u64" in source and "a[1]" in source:
-        pytest.skip("#480: aarch64 does not compare these types yet")
     try:
         _, diags = sema.analyze(parser.parse(source), target=TARGETS[target])
         said = " ".join(d.message for d in diags)

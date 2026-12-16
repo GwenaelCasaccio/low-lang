@@ -132,7 +132,7 @@ def test_refused(body: str, message: str) -> None:
     assert message in str(e.value)
 
 
-@pytest.mark.parametrize("target", ["x86_64"])  # aarch64: #480
+@pytest.mark.parametrize("target", ["x86_64", "aarch64"])
 def test_no_other_type_takes_it(target: str) -> None:
     source = "fn g(x: f64) -> f64 {\n    comptime K: f32 = 0.1\n    return x * K\n}\n"
     _, diags = sema.analyze(parser.parse(source), target=TARGETS[target])
