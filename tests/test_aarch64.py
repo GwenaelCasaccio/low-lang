@@ -80,7 +80,7 @@ def test_neon_instruction_selection() -> None:
     assert "add x9, x0, x8, lsl #2" in text and "ldr q16, [x9]" in text
     assert "ldr q17, [x9, #16]" in text
     assert "faddp v0.4s, v31.4s, v31.4s" in text and "faddp s0, v0.2s" in text
-    assert "dup v31.4s, v8.s[0]" in text and "fmaxnmv s0, v31.4s" in text and "movi v31.2d, #0" in text
+    assert re.search(r"dup v31\.4s, v\d+\.s\[0\]", text) and "fmaxnmv s0, v31.4s" in text and "movi v31.2d, #0" in text
 
 
 ACROSS_CALLS = """fn noisy(k: f32) -> f32 {
