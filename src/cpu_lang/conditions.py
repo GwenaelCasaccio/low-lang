@@ -15,7 +15,8 @@ whose result goes elsewhere than into a variable (`v.data = alloc(n)`, `s += f(x
 in a variable first, then stored: the call is made before the address of the target is read.
 
 && and || only evaluate their second term when the first does not decide: a call there cannot
-be computed beforehand without changing the program (`i < n && f(a[i])`): an error says so.
+be computed beforehand without changing the program (`i < n && f(a[i])`): an error says so. An
+unsigned division by a power of two is a shift there (`n / 8`: `n >> 3`).
 
 A comparison kept in a bool (`var b: bool = x + k < y`) has its computed sides in variables too:
 cmp takes registers, a constant or one 64-bit element.
@@ -24,6 +25,7 @@ cmp takes registers, a constant or one 64-bit element.
 from __future__ import annotations
 
 import dataclasses
+import re
 
 from cpu_lang import syntax as s
 
@@ -165,9 +167,27 @@ class _Hoister:
         out.append((name, held, e))
         return s.Name(name)
 
+    def shifted(self, e: s.Expr) -> s.Expr:
+        """After && or ||, where a division cannot be computed beforehand: an unsigned one by a
+        power of two is a shift, `n / 8` -> `n >> 3`, `n % 8` -> `n & 7`, and stays in the test."""
+        match e:
+            case s.BinOp(op, lhs, rhs):
+                a, b = self.shifted(lhs), self.shifted(rhs)
+                if op in ("/", "%") and isinstance(b, s.Imm) and b.value > 0 and b.value.bit_count() == 1:
+                    kind = self.kinds.of(lhs)
+                    if kind is not None and re.fullmatch(r"u(8|16|32|64)", kind):
+                        by = s.Imm(b.value.bit_length() - 1) if op == "/" else s.Imm(b.value - 1)
+                        return s.BinOp(">>" if op == "/" else "&", a, by)
+                return dataclasses.replace(e, lhs=a, rhs=b)
+            case s.Convert(_, arg):
+                return dataclasses.replace(e, arg=self.shifted(arg))
+        return e
+
     def cond(self, c: s.CondExpr, out: list[tuple[str, str, s.Expr]], first: list[bool]) -> s.CondExpr:
         match c:
             case s.Cond(lhs, op, rhs, line):
+                if not first[0]:
+                    lhs, rhs = self.shifted(lhs), self.shifted(rhs)
                 before = len(out)
                 new = dataclasses.replace(c, lhs=self.side(lhs, rhs, line, out), rhs=self.side(rhs, lhs, line, out))
                 if len(out) > before and not first[0] and not any(line == x[0] for x in self.errors):
