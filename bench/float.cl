@@ -5,7 +5,8 @@
 // n nombres lus l'un après l'autre, 32 octets par nombre, préparés par le premier appel.
 // money : "1234.56". unit : 16 ou 17 chiffres entre 0 et 1, comme un f64 tiré au hasard et écrit
 // au plus court. wide : 17 chiffres et un exposant de -300 à 300. many : 25 chiffres.
-// Le suffixe _strtod : le même travail, contre strtod.
+// Le suffixe _strtod : le même travail, contre strtod. Le suffixe _f32 : lus en f32, contre
+// std::from_chars sur un float.
 //
 // write_ : n f64 écrits au plus court, l'un après l'autre. money : deux décimales. unit : 53 bits au
 // hasard entre 0 et 1. wide : tous les exposants. whole : des entiers de 1 à 6 chiffres. Le suffixe
@@ -104,6 +105,34 @@ fn wide(n: u64) -> f64 {
 @expect(neoverse_n2: vs_c <= 1)
 fn many(n: u64) -> f64 {
     return _read(n, 24576)
+}
+
+fn _read_f32(n: u64, from: u64) -> f32 {
+    _prepare()
+    var text: ptr<u8> = &_TEXT[from * 32]
+    var len: ptr<u64> = &_LENGTHS[from]
+    var sum: f32 = 0.0
+    for (var i: u64 = 0; i < n; i += 1) {
+        var (x: f32, used: u64) = float_parse_f32(&text[i * 32], len[i])
+        sum += x
+    }
+    return sum
+}
+
+@data(n = 8192, keep = 1)
+@expect(golden_cove: vs_c <= 3)
+@expect(gracemont: vs_c <= 3)
+@expect(neoverse_n2: vs_c <= 3)
+fn money_f32(n: u64) -> f32 {
+    return _read_f32(n, 0)
+}
+
+@data(n = 8192, keep = 1)
+@expect(golden_cove: vs_c <= 3)
+@expect(gracemont: vs_c <= 3)
+@expect(neoverse_n2: vs_c <= 3)
+fn unit_f32(n: u64) -> f32 {
+    return _read_f32(n, 8192)
 }
 
 @data(n = 8192, keep = 1)
