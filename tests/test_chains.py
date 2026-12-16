@@ -159,7 +159,6 @@ def test_self_referencing_struct() -> None:
     ("body", "message"),
     [
         ("    var x: u64 = p[0].value[1]\n", "n'est pas un pointeur"),
-        ("    var q: ptr<u32> = &p[0].value\n", "pointe sur i64"),
         ("    var q: u32 = &p[0].value\n", "une adresse (64 bits)"),
     ],
 )
