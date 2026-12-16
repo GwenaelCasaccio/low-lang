@@ -364,17 +364,37 @@ fn _int_raw(comptime T: type, x: T) -> u64 {
     return (u64(x) << (64 - 8 * size_of(T))) >> (64 - 8 * size_of(T))
 }
 
+// Un compte littéral : une instruction sur 32 et 64 bits (rorx, ror)
 @inline
 fn rotl(comptime T: type, x: T, k: u64) -> T {
-    var y: u64 = _int_raw(T, x)
-    var left: u64 = k & (8 * size_of(T) - 1)
-    var right: u64 = (0 - k) & (8 * size_of(T) - 1)
-    return T((y << left) | (y >> right))
+    if (size_of(T) == 8) {
+        var y: u64 = u64(x)
+        return T((y << (k & 63)) | (y >> ((64 - (k & 63)) & 63)))
+    }
+    if (size_of(T) == 4) {
+        var z: u32 = u32(x)
+        var turned: u32 = (z << (u32(k) & 31)) | (z >> ((32 - (u32(k) & 31)) & 31))
+        return T(turned)
+    }
+    var raw: u64 = _int_raw(T, x)
+    var by: u64 = k & (8 * size_of(T) - 1)
+    return T((raw << by) | (raw >> (8 * size_of(T) - by)))
 }
 
 @inline
 fn rotr(comptime T: type, x: T, k: u64) -> T {
-    return rotl(T, x, 0 - k)
+    if (size_of(T) == 8) {
+        var y: u64 = u64(x)
+        return T((y >> (k & 63)) | (y << ((64 - (k & 63)) & 63)))
+    }
+    if (size_of(T) == 4) {
+        var z: u32 = u32(x)
+        var turned: u32 = (z >> (u32(k) & 31)) | (z << ((32 - (u32(k) & 31)) & 31))
+        return T(turned)
+    }
+    var raw: u64 = _int_raw(T, x)
+    var by: u64 = k & (8 * size_of(T) - 1)
+    return T((raw >> by) | (raw << (8 * size_of(T) - by)))
 }
 
 @inline

@@ -280,9 +280,14 @@ def _typed_copy(  # noqa: PLR0917
     ):
         unread, value = _results(state, caller, f, line)  # `return g(x) + 1`, the result ignored: g still runs
         sink = (value, "")
+    body, gone = _constant_counts(body, f.params, call.args)
     tag = _fresh(state, caller, f.name)
     names = {n: f"{tag}.{n}" for n in _declared(body) | {p.name for p in f.params}}
-    params = [s.VarDecl(names[p.name], p.kind, line, init=a) for p, a in zip(f.params, call.args, strict=True)]
+    params = [
+        s.VarDecl(names[p.name], p.kind, line, init=a)
+        for p, a in zip(f.params, call.args, strict=True)
+        if p.name not in gone
+    ]
     copied = _renamed(body, names)
     if last:
         return _closed([*params, *copied])
@@ -291,6 +296,53 @@ def _typed_copy(  # noqa: PLR0917
     except _NeedJump:  # a return in a loop, a match, or nested before declarations: a jump to the end
         tail = _jumps(f, copied, sink, f"{tag}.end")
     return _closed([*unread, *params, *tail])
+
+
+_INTEGERS = frozenset({"u8", "u16", "u32", "u64", "i8", "i16", "i32", "i64"})
+
+
+def _constant_counts(
+    body: tuple[s.Stmt, ...], params: tuple[s.Param, ...], args: tuple[s.Expr, ...]
+) -> tuple[tuple[s.Stmt, ...], set[str]]:
+    """rotl(u64, x, 7): the 7 written in the shift counts of the copy (`y << (k & 63)` is y << 7),
+    which a rotation needs to be one instruction. Also the parameters nothing reads any more."""
+    from cpu_lang.comptime import map_nodes  # noqa: PLC0415  (comptime imports the parser)
+    from cpu_lang.exprs import fold_constant  # noqa: PLC0415
+
+    given = {  # a count below 64 fits in every integer type: nothing the analysis would have refused
+        p.name: a
+        for p, a in zip(params, args, strict=True)
+        if isinstance(a, s.Imm) and 0 <= a.value < 64 and p.kind in _INTEGERS
+    }
+    for st in _nodes(body):  # assigned, written by an instruction, its address taken: a variable
+        if isinstance(st, s.Ref) and isinstance(st.target, s.Name):
+            given.pop(st.target.ident, None)
+        elif isinstance(st, s.AddrOf):
+            given.pop(st.symbol, None)
+        elif isinstance(st, (s.Assign, s.Instr)):
+            written = [st.target] if isinstance(st, s.Assign) else list(st.operands)
+            for target in written:
+                for x in target.items if isinstance(target, s.Values) else (target,):
+                    if isinstance(x, s.Name):
+                        given.pop(x.ident, None)
+    if not given:
+        return body, set()
+
+    def count(e: s.BinOp) -> s.BinOp:
+        if e.op not in ("<<", ">>"):
+            return e
+        known = map_nodes(e.rhs, s.Name, lambda n: given.get(n.ident, n))
+        if known is e.rhs:
+            return e
+        known = map_nodes(known, s.Convert, lambda c: c.arg if isinstance(c.arg, s.Imm) and c.kind in _INTEGERS else c)
+        known = map_nodes(known, s.BinOp, fold_constant)
+        return dataclasses.replace(e, rhs=known) if isinstance(known, s.Imm) and known.value < 64 else e
+
+    new = map_nodes(body, s.BinOp, count)
+    if new is body:
+        return body, set()
+    left = set().union(*(_names(st) for st in new))
+    return new, set(given) - left
 
 
 def _closed(copy: list[s.Stmt]) -> list[s.Stmt]:
