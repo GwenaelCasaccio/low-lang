@@ -178,7 +178,7 @@ garde environ 47 tours en vol (512 uops dans le ROB) et 15 défauts ensemble, le
 | littéraux | `x * 0.5` (constante en .rodata : `dword`/`qword`, ou le vecteur entier, plié dans l'instruction), `x = 0.0` (vxorps), `puts("texte")` (tableau anonyme, son adresse) |
 | programme | `extern fn puts(s: ptr<u8>) -> i32`, `extern fn printf(f: ptr<u8>, ...) -> i32` (libc) ; `fn main() -> i32` ; `cpu-lang build` → exécutable, lignes du `.cl` pour gdb |
 | struct | `struct P { x: f32, y: f32 }` (disposition C) ; `p: ptr<P>`, `p[i].x`, `p += 1` (avance de `sizeof(P)`) ; `var ps: [P; 8]` |
-| division | `q = a / b`, `r = a % b`, `x /= n` : `div`/`idiv` (rdx:rax), par 2^k non signé : `shr`/`and`, par une autre constante non signée : `mul` par l'inverse ; flottants : `vdivss`/`vdivps` |
+| division | `q = a / b`, `r = a % b`, `x /= n` : `div`/`idiv` (rdx:rax) ; par une constante, signée ou non, jamais : par 2^k `shr`/`and` (signé : `sar` corrigé), sinon une multiplication par l'inverse ; flottants : `vdivss`/`vdivps` |
 | contrôle | `while (c) { ... }`, `for (i = 0; i < n; i += 1) { ... }`, `break`, `continue` ; blocs d'une ligne : `if (x > K) { x = K }` |
 | données | `@data(n = 1000000, a = uniform(0, 255))` avant `fn` : valeurs des paramètres et contenu des tableaux (`uniform`, `sorted`, `const`, `ramp`) ; `@data(code = PROG)` : le paramètre pointe sur un tableau global initialisé |
 | commentaire | `// ...` |
@@ -2874,10 +2874,15 @@ pour `u8`, `u16`, `u32`, `bool` ; signe pour `i8`, `i16`, `i32`. Chaque extensio
   `shr`/`and`, comme un compilateur. Par une autre constante non signée, une multiplication
   par un nombre magique, comme gcc : `x / 10` devient `mov rax, 0xCCCCCCCCCCCCCCCD` /
   `mul x` / `shr rdx, 3` ; quand l'inverse demande 65 bits (7, 641…), la correction
-  `((x - t) >> 1) + t` ; le reste, `x - q * d`. Signée, la division garde `idiv`.
+  `((x - t) >> 1) + t` ; le reste, `x - q * d`.
+  Signée, par une constante (#288) : `imul` par un nombre de 32 bits puis `sar` et le signe en moins
+  (le quotient est tronqué vers 0, pas arrondi en bas) ; sur 64 bits, `mul` donne la moitié haute
+  non signée, dont on ôte le nombre magique si `x` est négatif. Par 2^k, `sar` après avoir ajouté
+  2^k − 1 à un `x` négatif. Le plus petit `i64` divisé par `-1` boucle ; `idiv` s'arrêtait (SIGFPE).
   aarch64 fait de même (#412) : `umulh` puis `lsr`, sans `udiv` ; pour 32 bits ou moins, un `mul`
   par un nombre de 32 bits quand il suffit, deux instructions de moins pour le construire. Le
-  reste prend un `msub`. Signée, ou par une variable : `sdiv`, `udiv`.
+  reste prend un `msub`. Signée : `smulh` (32 bits ou moins : `mul`), `asr`. Par une variable :
+  `sdiv`, `udiv`.
 - **le diviseur n'est pas pipeliné** : son uop occupe p0 plusieurs cycles (6 pour `div r32`,
   10 pour `div r64`, 4 pour `vdivss`, 5 pour `vdivps ymm`). `scale_div` divise chaque élément :
   4 c/itér. ; `scale_mul` multiplie par l'inverse calculé une fois : 1 c/itér. `digits`

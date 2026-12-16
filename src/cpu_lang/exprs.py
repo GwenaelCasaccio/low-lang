@@ -393,6 +393,18 @@ def magic_divisor_32(d: int) -> tuple[int, int] | None:
     return None
 
 
+def magic_divisor_signed(d: int, width: int) -> tuple[int, int]:
+    """(m, p), 0 < m < 2^width, for a signed division by d >= 3, not a power of two, -2^(width-1)
+    <= n < 2^(width-1): floor(n * m / 2^(width+p)) is n / d rounded down, one less than the
+    truncated quotient when n < 0 (Granlund and Montgomery: 2^(width+p) < m * d <= 2^(width+p) +
+    2^(p+1)). Half the range of the unsigned case: m always fits."""
+    for p in range(width):
+        m = (1 << (width + p)) // d + 1
+        if m * d - (1 << (width + p)) <= 1 << (p + 1):
+            return m, p
+    raise ValueError(d)
+
+
 DIV_REGS = frozenset({"rax", "rdx"})  # div / idiv: dividend in rdx:rax, quotient in rax, remainder in rdx
 
 
@@ -3420,6 +3432,9 @@ class Lowerer:
             if isinstance(b, s.Imm) and op != "mulhi" and not t.signed and 0 < b.value < 1 << 64:
                 self.divide_by_constant(stmt, op, a, b.value, temps)
                 return
+            if isinstance(b, s.Imm) and t.signed and -(1 << 63) <= b.value < 1 << 63:
+                self.divide_signed_by_constant(stmt, op, a, b.value, temps)
+                return
             self.w32 = t.width <= 32
             rax, rdx = RegOp("rax"), RegOp("rdx")
             self.gen_int(a, rax)
@@ -3486,6 +3501,83 @@ class Lowerer:
             self.raw("mov", other, ImmOp(d))
             self.raw("imul", q, other)
         self.raw("sub", n, q)  # the remainder: a - q * d
+        self.finish_reg(stmt.target, n, normalize=False)
+
+    def divide_signed_by_constant(self, stmt: s.Assign, op: str, a: s.Expr, d: int, temps: list[RegOp]) -> None:
+        """Signed a / d, a % d by a constant, truncated like idiv. By a power of two: sar, after
+        adding d - 1 to a negative a (its sign, shifted). Otherwise floor(a * m / 2^k), plus one
+        when a < 0: imul on 32 bits or less; on 64 bits the signed high half is the unsigned one
+        (mul) less m when a < 0. Never a trap: the least i64 / -1 wraps (idiv: SIGFPE)."""
+        n, size = self.temp(), abs(d)
+        temps.append(n)
+        self.gen_int(a, n)  # sign-extended to 64 bits
+        rax, rdx = RegOp("rax"), RegOp("rdx")
+        if size & (size - 1) == 0:
+            k = size.bit_length() - 1
+            if op == "%" and k == 0:
+                self.raw("xor", RegOp("eax"), RegOp("eax"))
+                self.finish_reg(stmt.target, rax, normalize=False)
+                return
+            if k:
+                self.raw("mov", rax, n)
+                if k > 1:
+                    self.raw("sar", rax, ImmOp(63))
+                self.raw("shr", rax, ImmOp(64 - k))
+                self.raw("add", rax, n)
+            if op == "%":  # a - (a rounded towards 0 to a multiple of d)
+                if k < 32:
+                    self.raw("and", rax, ImmOp(-size))
+                else:
+                    self.raw("shr", rax, ImmOp(k))
+                    self.raw("shl", rax, ImmOp(k))
+                self.raw("sub", n, rax)
+                self.finish_reg(stmt.target, n, normalize=False)
+                return
+            q = rax if k else n
+            if k:
+                self.raw("sar", q, ImmOp(k))
+            if d < 0:
+                self.raw("neg", q)
+            self.finish_reg(stmt.target, q, normalize=d == -1 and self.type.width < 64)
+            return
+        if self.type.width <= 32 and size < 1 << 31:
+            m, p = magic_divisor_signed(size, 32)
+            if m < 1 << 31:
+                self.raw("imul", rax, n, ImmOp(m))
+            else:
+                self.raw("mov", rax, ImmOp(m))
+                self.raw("imul", rax, n)
+            self.raw("sar", rax, ImmOp(32 + p))
+            q, sign = rax, rdx
+        else:
+            m, p = magic_divisor_signed(size, 64)
+            less = self.temp()
+            temps.append(less)
+            self.raw("mov", rax, ImmOp(m))
+            self.raw("mov", less, n)
+            self.raw("sar", less, ImmOp(63))
+            self.raw("and", less, rax)
+            self.raw("mul", n)  # rdx:rax = m * a, a read as unsigned
+            self.raw("sub", rdx, less)
+            if p:
+                self.raw("sar", rdx, ImmOp(p))
+            q, sign = rdx, rax
+        self.raw("mov", sign, n)
+        self.raw("sar", sign, ImmOp(63))
+        if op == "/" and d < 0:  # -(q - sign)
+            self.raw("sub", sign, q)
+            self.finish_reg(stmt.target, sign, normalize=False)
+            return
+        self.raw("sub", q, sign)
+        if op == "/":
+            self.finish_reg(stmt.target, q, normalize=False)
+            return
+        if size < 1 << 31:
+            self.raw("imul", q, q, ImmOp(size))
+        else:
+            self.raw("mov", sign, ImmOp(size))
+            self.raw("imul", q, sign)
+        self.raw("sub", n, q)
         self.finish_reg(stmt.target, n, normalize=False)
 
     def finish(self, target: s.Expr, value: s.Expr) -> None:
