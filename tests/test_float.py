@@ -1,4 +1,4 @@
-"""std.float (#286): a text to the nearest f64, checked bit by bit against Python."""
+"""std.float (#286): a text to the nearest f64 and back, shortest, checked against Python."""
 
 from __future__ import annotations
 
@@ -129,6 +129,78 @@ def test_against_python(tmp_path: Path, target: str) -> None:
         calls = "".join(f'    ok = reads("{t}", {b}, {n})\n    assert(ok == 1)\n' for t, b, n in cases[k : k + 40])
         source += f'test "{k}" {{\n    var ok: u64\n{calls}}}\n'
     path = tmp_path / "float.cl"
+    path.write_text(source)
+    outcomes, diags, _ = testing.run(path, target=target)
+    assert not [d for d in diags if d.level is Level.ERROR], diags
+    assert len(outcomes) == (len(cases) + 39) // 40
+    assert all(o.ok for o in outcomes), [o for o in outcomes if not o.ok]
+
+
+WRITER = """import std.float
+fn writes(bits: u64, want: slice<u8>) -> u64 {
+    var v: [u64; 1]
+    v[0] = bits
+    var x: ptr<f64> = ptr<f64>(&v[0])
+    var out: [u8; 48]
+    for (var i: u64 = 0; i < 48; i += 1) {
+        out[i] = 35
+    }
+    var n: u64 = float_write(&out[8], x[0])
+    if (n != want.len) {
+        return 0
+    }
+    for (var j: u64 = 0; j < n; j += 1) {
+        if (out[8 + j] != want[j]) {
+            return 0
+        }
+    }
+    for (var k: u64 = 0; k < 8; k += 1) {
+        if (out[k] != 35 || out[40 + k] != 35) {
+            return 0
+        }
+    }
+    return 1
+}
+"""
+
+
+def _shortest(x: float) -> str:
+    """repr, the exponent without its + and its zeros: 1e-05 -> 1e-5."""
+    return re.sub(r"e([+-])0*(\d+)", lambda m: "e" + m[1].replace("+", "") + m[2], repr(x))
+
+
+def _bits() -> list[int]:
+    rnd = random.Random(11)
+    values = [10.0**q for q in range(-8, 24)] + [12345678901234567 * 10.0**q for q in range(-24, 4)]
+    values += [
+        float("inf"),
+        float("nan"),
+        0.0,
+        0.1,
+        0.3,
+        9007199254740993.0,
+        1e23,
+        5e-324,
+        1e-323,
+        2.2250738585072014e-308,
+    ]
+    values += [round(rnd.uniform(0, 1e5), rnd.randrange(6)) for _ in range(80)] + [rnd.random() for _ in range(80)]
+    bits = [struct.unpack("<Q", struct.pack("<d", v))[0] for v in values]
+    bits += [e << 52 for e in range(1, 2047, 37)] + [(e << 52) - 1 for e in range(1, 2048, 37)]  # edges of a power of 2
+    bits += [*range(1, 12), *(rnd.getrandbits(rnd.randrange(4, 52)) for _ in range(30))]  # subnormal
+    bits += [rnd.randrange(1, 2047) << 52 | rnd.getrandbits(52) for _ in range(150)]
+    return [b | (k & 1) << 63 for k, b in enumerate(bits)]
+
+
+@pytest.mark.skipif(shutil.which("cc") is None, reason="cc absent")
+@pytest.mark.parametrize("target", ["x86_64", "aarch64"])
+def test_the_shortest_text(tmp_path: Path, target: str) -> None:
+    cases = [(b, _shortest(_float(b))) for b in _bits()]
+    source = WRITER
+    for k in range(0, len(cases), 40):
+        calls = "".join(f'    ok = writes({b}, "{t}")\n    assert(ok == 1)\n' for b, t in cases[k : k + 40])
+        source += f'test "{k}" {{\n    var ok: u64\n{calls}}}\n'
+    path = tmp_path / "write.cl"
     path.write_text(source)
     outcomes, diags, _ = testing.run(path, target=target)
     assert not [d for d in diags if d.level is Level.ERROR], diags
