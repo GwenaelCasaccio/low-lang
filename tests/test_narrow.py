@@ -184,3 +184,15 @@ test "filtre" {{
 def test_a_filtered_sum_of_any_width(tmp_path: Path, kind: str, target: str) -> None:
     for body in ("x", "x * 3"):
         _passes(tmp_path, _filtered(kind, body), target)
+
+
+@pytest.mark.parametrize("access", ["p[0].tag", "p[0].next[0].tag", "p[k].tag"])
+def test_a_narrow_field_read_through_a_pointer(access: str) -> None:
+    """No narrow type in the function itself: the field alone is one."""
+    source = (
+        "struct S { tag: u8, next: ptr<S> }\n"
+        f"fn f(p: ptr<S>, k: u64) -> u8 {{\n    return ({access} + {access}) >> 1\n}}\n"
+    )
+    with pytest.raises(parser.ParseError, match="lit les bits perdus"):
+        parser.parse(source)
+    parser.parse(source.replace(f"({access} + {access})", f"u8({access} + {access})"))

@@ -38,6 +38,9 @@ def _width(kind: str | None) -> int:
     return intervals.INT_BITS.get(kind or "", 0)
 
 
+NARROW = ("u8", "u16", "u32", "i8", "i16", "i32")
+
+
 def _narrow(kind: str | None) -> bool:
     return 0 < _width(kind) < 64
 
@@ -52,7 +55,8 @@ def check(module: s.Module) -> None:
     outside = {g.name: f"[{g.kind}]" if g.count is not None or g.size is not None else g.kind for g in module.globals}
     for f in [*module.functions, *(s.Function(t.name, (), t.body, t.line) for t in module.tests)]:
         kinds = outside | {p.name: p.kind for p in f.params} | _declared(f.body)
-        if any(_narrow(k) or any(n in k for n in ("u8", "u16", "u32", "i8", "i16", "i32")) for k in kinds.values()):
+        # a struct may hold a narrow field: (p[0].tag + p[0].tag) >> 1
+        if structs or any(_narrow(k) or any(n in k for n in NARROW) for k in kinds.values()):
             _Function(f, kinds, _Checker(structs, results, kinds), signatures).block(f.body)
 
 
