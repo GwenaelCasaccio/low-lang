@@ -1186,8 +1186,8 @@ Elle s'écrit `Ring<u64, 8>` ou `Ring<u64, SLOTS>`, `SLOTS` une `const` ; pas un
 écritures de la même valeur sont le même type. La taille d'un champ peut être calculée depuis elle
 (`[u8; N * 2 + 1]`), et une struct passer `N` à une autre (`struct Out(comptime N: u64) { x: In<N> }`).
 Une valeur hors de son type et un tableau de 0 élément sont des erreurs ; les autres règles (une
-puissance de deux) s'écrivent avec `comptime assert` dans les fonctions. Le type d'un pointeur passé à
-un appel n'est pas encore comparé à celui du paramètre (#479) : `N` doit être le même aux deux endroits.
+puissance de deux) s'écrivent avec `comptime assert` dans les fonctions. Un `ptr<Ring<u64, 4>>`
+passé pour un `ptr<Ring<u64, 8>>` est refusé.
 
 ### Option, Result et `?`
 
