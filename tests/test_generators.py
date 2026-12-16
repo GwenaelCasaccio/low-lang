@@ -425,3 +425,101 @@ def test_the_example_runs(examples: Path) -> None:
     outcomes, diags, _ = testing.run(examples / "generators.cl")
     assert not [d for d in diags if d.level is Level.ERROR], diags
     assert [o.ok for o in outcomes] == [True], outcomes
+
+
+WORDS = """import std.str
+
+gen fn words(s: slice<u8>) -> slice<u8> {
+    var at: u64 = 0
+    while (at < s.len) {
+        var k: u64 = str_find(s[at..], ' ')
+        yield s[at..at + k]
+        at += k + 1
+    }
+}
+
+gen fn ends(a: slice<u8>) -> slice<u8> {
+    yield a[..1]
+    var last: slice<u8> = a[a.len - 1..]
+    yield last
+}
+
+fn lengths(s: slice<u8>) -> u64 {
+    var t: u64 = 0
+    for (w in words(s)) {
+        if (w.len == 0) {
+            continue
+        }
+        t = t * 10 + w.len
+        w = w[1..]
+        t += u64(w.ptr) - u64(w.ptr)
+    }
+    return t
+}
+
+fn both(s: slice<u8>) -> u64 {
+    var t: u64 = 0
+    for (e in ends(s)) {
+        var again: slice<u8> = e[..]
+        t = t * 256 + again[0] + again.len
+    }
+    return t
+}
+
+test "tranches" {
+    assert(lengths("un deux  trois") == 245)
+    assert(lengths("") == 0)
+    assert(both("abc") == 98 * 256 + 100)
+}
+"""
+
+
+@needs_cc
+@pytest.mark.parametrize(
+    "target",
+    [
+        "x86_64",
+        pytest.param("aarch64", marks=pytest.mark.skipif(shutil.which(AARCH64.cc) is None, reason="cc aarch64")),
+    ],
+)
+def test_slices_taken_and_yielded(tmp_path: Path, target: str) -> None:
+    path = tmp_path / "words.cl"
+    path.write_text(WORDS)
+    outcomes, diags, _ = testing.run(path, target=target)
+    assert not [d for d in diags if d.level is Level.ERROR], diags
+    assert [o.ok for o in outcomes] == [True], outcomes
+
+
+def test_next_does_not_give_a_slice() -> None:
+    source = (
+        "import std.option\ngen fn g(a: slice<u8>) -> slice<u8> {\n    yield a\n}\n"
+        "fn f(a: slice<u8>) {\n    var h: g.frame = g(a)\n    var x: Option<u64> = next(&h)\n}\n"
+    )
+    with pytest.raises(parser.ParseError, match=re.escape("next(&g) ne rend pas encore une tranche")):
+        parser.parse(source)
+
+
+def test_a_bound_changed_in_a_fused_loop_keeps_its_check() -> None:
+    """`each.1.hi` is one variable: read as `each`, its write in the loop was not seen."""
+    program = compile_ok("""@bounds(check)
+gen fn each(a: slice<u64>, n: u64) -> u64 {
+    var hi: u64 = n
+    for (var i: u64 = 0; i < hi; i += 1) {
+        yield a[i]
+        hi += 1
+    }
+}
+@bounds(check)
+fn f(a: slice<u64>, n: u64) -> u64 {
+    var t: u64 = 0
+    for (x in each(a, n)) {
+        t += x
+        if (t > 100) {
+            break
+        }
+    }
+    return t
+}
+""")
+    asm = codegen.generate(program)
+    assert asm.index(".Lf_loop0:") < asm.index("cmp each.1.i, each.1.a_len")

@@ -27,9 +27,11 @@ import re
 from collections.abc import Callable
 from dataclasses import dataclass, field
 
+from cpu_lang import slices
 from cpu_lang import syntax as s
 from cpu_lang.inline import _declared, _renamed
 
+PARTS = ("ptr", "len")  # of a slice: `a.len` is one name, renamed with a
 MAX_COPIES = 4  # a generator with more yields copies the loop's body more: a warning past this
 
 
@@ -114,6 +116,8 @@ class _Fuser:
         k = self.copies[name] = self.copies.get(name, 0) + 1
         tag = f"{name}.{k}"
         names = {n: f"{tag}.{n}" for n in _declared(g.body) | {p.name for p in g.params}}
+        kinds = {n.name: n.kind for n in _walk(g.body) if isinstance(n, s.VarDecl)} | {p.name: p.kind for p in g.params}
+        names |= {f"{n}.{part}": f"{names[n]}.{part}" for n in kinds if slices.elem(kinds[n]) for part in PARTS}
         var, end = f"{tag}.{loop.var}", f"{tag}.fin"
         yields = [n for n in _walk(g.body) if isinstance(n, s.Yield)]
         state = {"yield": 0, "end": False, "var": False}
@@ -147,6 +151,11 @@ class _Fuser:
                     n = state["yield"]
                     after = f"{tag}.suite{n}"
                     own = {d: f"{d}.{n}" for d in _declared(loop.body)} if len(yields) > 1 else {}
+                    if own:
+                        declared_slices = [
+                            d.name for d in _walk(loop.body) if isinstance(d, s.VarDecl) and slices.elem(d.kind)
+                        ]
+                        own |= {f"{d}.{part}": f"{own[d]}.{part}" for d in declared_slices for part in PARTS}
                     used: set[str] = set()
                     value = st.value
                     if isinstance(value, s.Name) and value.ident in names.values() and not written:
@@ -154,7 +163,8 @@ class _Fuser:
                     else:
                         x, set_x = var, [s.Assign(s.Name(var), "", value, st.line)]
                         state["var"] = True
-                    copy = leave(_renamed(loop.body, {loop.var: x, **own}), after, used)
+                    parts = {f"{loop.var}.{part}": f"{x}.{part}" for part in PARTS if slices.elem(g.ret)}
+                    copy = leave(_renamed(loop.body, {loop.var: x, **parts, **own}), after, used)
                     state["end"] = state["end"] or end in used
                     out += [*set_x, *copy]
                     if after in used:
@@ -212,7 +222,7 @@ def fuse(module: s.Module) -> s.Module:
     structs = frozenset(st.name for st in module.structs)
     for g in gens.values():
         kind = g.ret or ""
-        if kind.startswith(("[", "slice<")) or kind in structs:
+        if kind.startswith("[") or kind in structs:
             raise GeneratorError(
                 f"gen fn {g.name} -> {kind} : yield rend une valeur en registre ; rends un pointeur", g.line
             )
@@ -243,6 +253,10 @@ def fuse(module: s.Module) -> s.Module:
     machines: dict[str, _Machine] = {}
     for x in sorted(framed):
         g = gens[x]
+        if slices.elem(g.ret):
+            raise GeneratorError(
+                f"gen fn {x} -> {g.ret} : next(&g) ne rend pas encore une tranche ; parcours-le par for", g.line
+            )
         option = "Option__" + re.sub(r"\W+", "_", g.ret or "").strip("_")
         if option not in structs:
             raise GeneratorError(
