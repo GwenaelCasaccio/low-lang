@@ -92,7 +92,7 @@ fn money(n: u64) -> f64 {
 @data(n = 8192, keep = 1)
 @expect(golden_cove: vs_c <= 1.2)
 @expect(gracemont: vs_c <= 1.12)
-@expect(neoverse_n2: vs_c <= 1.55)
+@expect(neoverse_n2: vs_c <= 1.45)
 fn unit(n: u64) -> f64 {
     return _read(n, 8192)
 }
@@ -100,7 +100,7 @@ fn unit(n: u64) -> f64 {
 @data(n = 8192, keep = 1)
 @expect(golden_cove: vs_c <= 1.05)
 @expect(gracemont: vs_c <= 1.08)
-@expect(neoverse_n2: vs_c <= 1.6)
+@expect(neoverse_n2: vs_c <= 1.46)
 fn wide(n: u64) -> f64 {
     return _read(n, 16384)
 }
@@ -108,7 +108,7 @@ fn wide(n: u64) -> f64 {
 @data(n = 8192, keep = 1)
 @expect(golden_cove: vs_c <= 0.85)
 @expect(gracemont: vs_c <= 0.88)
-@expect(neoverse_n2: vs_c <= 1)
+@expect(neoverse_n2: vs_c <= 0.88)
 fn many(n: u64) -> f64 {
     return _read(n, 24576)
 }
@@ -136,7 +136,7 @@ fn money_f32(n: u64) -> f32 {
 @data(n = 8192, keep = 1)
 @expect(golden_cove: vs_c <= 1.35)
 @expect(gracemont: vs_c <= 1.35)
-@expect(neoverse_n2: vs_c <= 1.8)
+@expect(neoverse_n2: vs_c <= 1.7)
 fn unit_f32(n: u64) -> f32 {
     return _read_f32(n, 8192)
 }
@@ -187,7 +187,7 @@ fn _write(n: u64, from: u64) -> u64 {
 @data(n = 8192, keep = 1, compare = 0)
 @expect(golden_cove: vs_c <= 0.6)
 @expect(gracemont: vs_c <= 0.68)
-@expect(neoverse_n2: vs_c <= 0.8)
+@expect(neoverse_n2: vs_c <= 0.62)
 fn write_money(n: u64) -> u64 {
     return _write(n, 0)
 }
@@ -203,7 +203,7 @@ fn write_money_printf(n: u64) -> u64 {
 @data(n = 8192, keep = 1, compare = 0)
 @expect(golden_cove: vs_c <= 0.65)
 @expect(gracemont: vs_c <= 0.76)
-@expect(neoverse_n2: vs_c <= 0.95)
+@expect(neoverse_n2: vs_c <= 0.68)
 fn write_unit(n: u64) -> u64 {
     return _write(n, 8192)
 }
@@ -219,7 +219,7 @@ fn write_unit_printf(n: u64) -> u64 {
 @data(n = 8192, keep = 1, compare = 0)
 @expect(golden_cove: vs_c <= 0.75)
 @expect(gracemont: vs_c <= 0.82)
-@expect(neoverse_n2: vs_c <= 1.2)
+@expect(neoverse_n2: vs_c <= 0.9)
 fn write_wide(n: u64) -> u64 {
     return _write(n, 16384)
 }
@@ -235,7 +235,7 @@ fn write_wide_printf(n: u64) -> u64 {
 @data(n = 8192, keep = 1, compare = 0)
 @expect(golden_cove: vs_c <= 0.45)
 @expect(gracemont: vs_c <= 0.47)
-@expect(neoverse_n2: vs_c <= 0.6)
+@expect(neoverse_n2: vs_c <= 0.49)
 fn write_whole(n: u64) -> u64 {
     return _write(n, 24576)
 }

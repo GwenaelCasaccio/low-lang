@@ -55,7 +55,7 @@ fn _look(m: ptr<Map<u64, u64>>, n: u64, mask: u64, from: u64) -> u64 {
 @data(n = 8192, keep = 1)
 @expect(golden_cove: vs_c <= 1.1)
 @expect(gracemont: vs_c <= 0.9)
-@expect(neoverse_n2: vs_c <= 1.2)
+@expect(neoverse_n2: vs_c <= 1.09)
 fn hit_small(n: u64) -> u64 {
     var m: ptr<Map<u64, u64>> = _table(0, 3500, 3500)
     return _look(m, n, 2047, 0)
@@ -64,7 +64,7 @@ fn hit_small(n: u64) -> u64 {
 @data(n = 8192, keep = 1)
 @expect(golden_cove: vs_c <= 1.1)
 @expect(gracemont: vs_c <= 0.95)
-@expect(neoverse_n2: vs_c <= 1.4)
+@expect(neoverse_n2: vs_c <= 1.08)
 fn miss_small(n: u64) -> u64 {
     var m: ptr<Map<u64, u64>> = _table(0, 3500, 3500)
     return _look(m, n, 2047, 1000000)
@@ -83,7 +83,7 @@ fn miss_fresh(n: u64) -> u64 {
 @data(n = 8192, keep = 1)
 @expect(golden_cove: vs_c <= 1.15)
 @expect(gracemont: vs_c <= 1)
-@expect(neoverse_n2: vs_c <= 1.5)
+@expect(neoverse_n2: vs_c <= 1.1)
 fn miss_half(n: u64) -> u64 {
     var m: ptr<Map<u64, u64>> = _table(2, 1700, 3500)
     return _look(m, n, 2047, 1000000)
@@ -108,7 +108,7 @@ fn miss_large(n: u64) -> u64 {
 @data(n = 1700, mem.len = 131072, mem.compare = 0)
 @expect(golden_cove: vs_c <= 0.6)
 @expect(gracemont: vs_c <= 0.6)
-@expect(neoverse_n2: vs_c <= 0.85)
+@expect(neoverse_n2: vs_c <= 0.57)
 fn fill_u64(mem: slice<u64>, n: u64) -> u64 {
     var h: Heap
     heap_init_in(&h, ptr<u8>(mem.ptr), mem.len * 8)
@@ -126,7 +126,7 @@ fn fill_u64(mem: slice<u64>, n: u64) -> u64 {
 @data(n = 4096, mem.len = 131072, mem.compare = 0)
 @expect(golden_cove: vs_c <= 0.6)
 @expect(gracemont: vs_c <= 0.6)
-@expect(neoverse_n2: vs_c <= 0.95)
+@expect(neoverse_n2: vs_c <= 0.51)
 fn churn_u64(mem: slice<u64>, n: u64) -> u64 {
     var h: Heap
     heap_init_in(&h, ptr<u8>(mem.ptr), mem.len * 8)
