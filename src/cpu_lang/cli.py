@@ -329,13 +329,14 @@ def fuzz(
     """Test différentiel : programmes aléatoires évalués en Python puis exécutés sur la machine.
 
     Un résultat différent est un défaut du compilateur ; un programme refusé aussi (sauf
-    manque de registres, signalé à part)."""
+    manque de registres, signalé à part). Une graine donne deux programmes : l'un en u64,
+    l'autre sur les entiers de 8 à 64 bits, signés ou non."""
     from cpu_lang import fuzz as fz  # noqa: PLC0415
 
     wrong = refused = 0
-    for k in range(seed, seed + count):
+    for k, types in ((k, types) for k in range(seed, seed + count) for types in (False, True)):
         with console.status(f"programme {k}..."):
-            case = fz.run_case(k, target, selects=True)
+            case = fz.run_case(k, target, selects=True, types=types)
         if not case.failures and not case.errors:
             continue
         pressure = all("plus de registre" in e for e in case.errors) and not case.failures
@@ -344,17 +345,21 @@ def fuzz(
         else:
             refused += 1
         style = "yellow" if pressure else "bold red"
-        console.print(Text(f"graine {k} : ", style=style) + Text("; ".join([*case.failures, *case.errors][:3])))
+        console.print(
+            Text(f"graine {k}{' (types)' if types else ''} : ", style=style)
+            + Text("; ".join([*case.failures, *case.errors][:3]))
+        )
         again = f"cpu-lang fuzz --seed {k} --count 1 --keep fuzz-cas" + (f" --target {target}" if target else "")
         console.print(Text(f"  reproduire : {again}", style="dim"))
         if keep is not None:
             keep.mkdir(parents=True, exist_ok=True)
-            (keep / f"fuzz{k}.cl").write_text(case.source)
-    ok = count - wrong - refused
+            (keep / f"fuzz{k}{'t' if types else ''}.cl").write_text(case.source)
+    total = 2 * count
+    ok = total - wrong - refused
     style = "bold red" if wrong else "bold green"
     console.print(
         Text(
-            f"{ok}/{count} identiques à l'évaluation Python · {wrong} résultat(s) faux · {refused} refusé(s)",
+            f"{ok}/{total} identiques à l'évaluation Python · {wrong} résultat(s) faux · {refused} refusé(s)",
             style=style,
         )
     )
