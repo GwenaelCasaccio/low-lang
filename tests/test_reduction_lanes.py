@@ -221,6 +221,17 @@ def test_the_interpreter_reduces_across_lanes() -> None:
     assert machine.lanes(RegOp("v2.2d"), 8, False) == (M64, 2)
 
 
+def test_the_interpreter_counts_the_bits_of_a_vector() -> None:
+    """cnt, then udot with ones: the bytes added by 4 to the lanes of the accumulator (std.bitset)."""
+    machine = A64Machine([])
+    machine.vregs["v1"] = (8, (M64, 0x0103))
+    machine.execute(IrInstr("cnt", (RegOp("v1.16b"), RegOp("v1.16b")), 1, "cnt"))
+    assert machine.vregs["v1"] == (1, (8,) * 8 + (2, 1) + (0,) * 6)
+    machine.vregs["v0"], machine.vregs["v2"] = (4, (1, 2, 3, M32)), (1, (1,) * 16)
+    machine.execute(IrInstr("udot", (RegOp("v0.4s"), RegOp("v1.16b"), RegOp("v2.16b")), 1, "udot"))
+    assert machine.vregs["v0"] == (4, (33, 34, 6, M32))
+
+
 @pytest.mark.parametrize("target", [X86_64, AARCH64], ids=["x86_64", "aarch64"])
 @pytest.mark.parametrize("t", ["f32", "u64", "i32"])
 def test_a_schedule_contract_reaches_the_main_loop(t: str, target: Target) -> None:

@@ -100,8 +100,8 @@ _NARROW = {"16b": ("8h", "8b"), "4s": ("4s", "4h"), "2d": ("2d", "2s")}
 
 _PREFETCH = frozenset({"pldl1keep", "pldl2keep", "pldl1strm"})  # prfm: load, into L1 or L2, kept or passing
 _RAW = frozenset({"cmeq", "fcmeq", "fcmgt", "fcmge", "mvn", "and", "orr", "shrn", "ushr", "fmov", "rbit", "clz",
-                  "uaddw", "uaddw2", "saddw", "saddw2", "cmgt", "cmhi", "cmge", "cmhs", "bit", "umov", "tbl",
-                  *(f"{s_}{m}{v}" for s_ in "su" for m in ("max", "min") for v in ("", "v"))})  # fmt: skip
+                  "cnt", "udot", "uaddw", "uaddw2", "saddw", "saddw2", "cmgt", "cmhi", "cmge", "cmhs", "bit", "umov",
+                  "tbl", *(f"{s_}{m}{v}" for s_ in "su" for m in ("max", "min") for v in ("", "v"))})  # fmt: skip
 _INT_LANES = ("i32", "i64")
 _VEC_INT = {"+": "add", "-": "sub", "*": "mul", "&": "and", "|": "orr", "^": "eor"}  # lane by lane
 
@@ -1697,6 +1697,12 @@ class _Fn:
             (d, t), (a, _) = reg(ops[0]), reg(ops[1])
             assert isinstance(ops[2], s.Imm)
             self.emit("ushr", RegOp(_lanes(d, t)), RegOp(_lanes(a, t)), ImmOp(ops[2].value))
+        elif mnemonic == "cnt":  # the bits set in each byte
+            (d, _), (a, _) = reg(ops[0]), reg(ops[1])
+            self.emit("cnt", RegOp(f"{d}.16b"), RegOp(f"{a}.16b"))
+        elif mnemonic == "udot":  # each 32-bit lane of d plus the products of its 4 bytes
+            (d, _), (a, _), (b, _) = reg(ops[0]), reg(ops[1]), reg(ops[2])
+            self.emit("udot", RegOp(f"{d}.4s"), RegOp(f"{a}.16b"), RegOp(f"{b}.16b"))
         elif mnemonic in {"uaddw", "saddw", "uaddw2", "saddw2"}:  # x's low (2: high) elements, widened
             (d, _), (a, _), (b, _) = reg(ops[0]), reg(ops[1]), reg(ops[2])
             half = "4s" if mnemonic.endswith("2") else "2s"
@@ -2460,6 +2466,8 @@ def generate(
     firsts = {line.split()[0] for line in out if line.strip()}
     if "ldapr" in firsts:
         out.insert(2, "    .arch_extension rcpc  // ldapr: ARMv8.3 acquire load (the N2 has it)")
+    if "udot" in firsts:
+        out.insert(2, "    .arch_extension dotprod  // udot: ARMv8.2 (the N2 has it)")
     if firsts & LSE:
         out.insert(2, "    .arch_extension lse  // ldaddal, casal: ARMv8.1 atomics (the N2 has them)")
     out += [line.replace("@object", "%object") for line in codegen.data_sections(program.globals)]

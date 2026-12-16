@@ -24,13 +24,15 @@ from cpu_lang.uarch.model import Cost, Uarch
 _COMPARES = frozenset({"cmp", "tst", "fcmp"})  # write only the flags
 _SETS_FLAGS = frozenset({"adds", "subs"})  # a result and the flags
 _READS_FLAGS = frozenset({"cset", "csel"}) | isa.JCC_A64
-_READS_DEST = frozenset({"movk", "fmla", "mla", "bit"})  # movk inserts 16 bits; fmla adds to it; bit keeps some bits
+_READS_DEST = frozenset(
+    {"movk", "fmla", "mla", "udot", "bit"}
+)  # movk inserts 16 bits; fmla adds to it; bit keeps some bits
 _NO_DEST = _COMPARES | isa.JCC_A64 | isa.CBZ_A64 | {"b", "br", "ret", "bl", "blr"}
 _LINK = "x30"
 # Arm's N2 Software Optimization Guide: "FP multiply-accumulate: latency 4 (2)", the accumulator
 # forwarded late from one fmla to the next. LLVM's model leaves it out (llvm-mca: 4 cycles per
 # fmla in a chain); the N2 of the CI runs one every 2.
-_LATE_ACCUMULATOR = {"fmla": 2}
+_LATE_ACCUMULATOR = {"fmla": 2, "udot": 2}
 
 
 def _reg(op: RegOp) -> str | None:

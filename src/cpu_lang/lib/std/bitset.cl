@@ -116,7 +116,7 @@ fn bitset_next(b: ptr<Bitset>, i: u64) -> u64 {
 // --- tout l'ensemble ------------------------------------------------------------------------
 
 @data(n = 1024, w = uniform(0, 1000000))
-fn _bitset_count(w: ptr<u64>, n: u64) -> u64 {
+fn _bitset_count(w: ptr<u64>, n: u64) -> u64 for x86_64 {
     var total: u64 = 0
     var i: u64 = 0
     while (i + 4 <= n) {
@@ -129,6 +129,48 @@ fn _bitset_count(w: ptr<u64>, n: u64) -> u64 {
         total += popcount(c)
         total += popcount(d)
         i += 4
+    }
+    while (i < n) {
+        var x: u64 = w[i]
+        total += popcount(x)
+        i += 1
+    }
+    return total
+}
+
+// cnt compte les bits de chaque octet, udot avec des 1 les ajoute par 4 dans 4 lanes de 32 bits. Par morceaux de
+// 2^20 mots : les lanes ne débordent pas
+@data(n = 1024, w = uniform(0, 1000000))
+fn _bitset_count(w: ptr<u64>, n: u64) -> u64 for aarch64 {
+    var p: ptr<u8> = ptr<u8>(w)
+    var ones: u8x16 = splat(1)
+    var total: u64 = 0
+    var i: u64 = 0
+    while (i + 4 <= n) {
+        var end: u64 = i + 1048576
+        if (end > n) {
+            end = n
+        }
+        var s: i32x4 = splat(0)
+        var t: i32x4 = splat(0)
+        var k: u64 = 8 * i
+        var last: u64 = 8 * end - 32
+        while (k <= last) {
+            var a: u8x16 = p[k]
+            var b: u8x16 = p[k + 16]
+            cnt a, a
+            cnt b, b
+            udot s, a, ones
+            udot t, b, ones
+            k += 32
+        }
+        i = k >> 3
+        s = s + t
+        var lo: u64
+        var hi: u64
+        umov lo, s, 0
+        umov hi, s, 1
+        total += (lo & 4294967295) + (lo >> 32) + (hi & 4294967295) + (hi >> 32)
     }
     while (i < n) {
         var x: u64 = w[i]
