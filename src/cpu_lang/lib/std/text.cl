@@ -75,36 +75,6 @@ fn _text_same(p: ptr<u8>, c: u8) -> u64 for aarch64 {
     return m & 1229782938247303441      // 0x1111111111111111
 }
 
-// Les octets k où p[k] == first et q[k] == last
-@inline
-fn _text_both(p: ptr<u8>, q: ptr<u8>, first: u8, last: u8) -> u64 for x86_64 {
-    var v: u8x32 = p[0]
-    var w: u8x32 = q[0]
-    var f: u8x32 = splat(first)
-    var l: u8x32 = splat(last)
-    var m: u64
-    vpcmpeqb v, v, f
-    vpcmpeqb w, w, l
-    vpand v, v, w
-    vpmovmskb m, v
-    return m
-}
-
-@inline
-fn _text_both(p: ptr<u8>, q: ptr<u8>, first: u8, last: u8) -> u64 for aarch64 {
-    var v: u8x16 = p[0]
-    var w: u8x16 = q[0]
-    var f: u8x16 = splat(first)
-    var l: u8x16 = splat(last)
-    var m: u64
-    cmeq v, v, f
-    cmeq w, w, l
-    and v, v, w
-    shrn v, v, 4
-    fmov m, v
-    return m & 1229782938247303441
-}
-
 // Le masque des octets égaux à c dans s[at..at + bloc], at < s.len. Près de la fin, le bloc qui
 // finit à s.len, décalé ; un texte plus court qu'un bloc est lu octet par octet
 fn _text_mask(s: slice<u8>, at: u64, c: u8) -> u64 {
@@ -228,6 +198,50 @@ fn text_trim(s: slice<u8>) -> slice<u8> {
 
 // --- chercher une sous-chaîne ---------------------------------------------------------------
 
+// Le premier bloc entier, depuis from, où un octet k a p[k] == first et ends[k] == last : sa place et
+// son masque ; 0 : il n'y en a plus. À part de text_find, sans appel : tout tient dans des registres
+fn _text_candidates(p: ptr<u8>, ends: ptr<u8>, from: u64, places: u64, first: u8, last: u8) -> (u64, u64) for x86_64 {
+    var at: u64 = from
+    var f: u8x32 = splat(first)
+    var l: u8x32 = splat(last)
+    while (at + 32 <= places) {
+        var v: u8x32 = p[at]
+        var w: u8x32 = ends[at]
+        var m: u64
+        vpcmpeqb v, v, f
+        vpcmpeqb w, w, l
+        vpand v, v, w
+        vpmovmskb m, v
+        if (m != 0) {
+            return (at, m)
+        }
+        at += 32
+    }
+    return (at, 0)
+}
+
+fn _text_candidates(p: ptr<u8>, ends: ptr<u8>, from: u64, places: u64, first: u8, last: u8) -> (u64, u64) for aarch64 {
+    var at: u64 = from
+    var f: u8x16 = splat(first)
+    var l: u8x16 = splat(last)
+    while (at + 16 <= places) {
+        var v: u8x16 = p[at]
+        var w: u8x16 = ends[at]
+        var m: u64
+        cmeq v, v, f
+        cmeq w, w, l
+        and v, v, w
+        shrn v, v, 4
+        fmov m, v
+        m = m & 1229782938247303441
+        if (m != 0) {
+            return (at, m)
+        }
+        at += 16
+    }
+    return (at, 0)
+}
+
 // Le premier et le dernier octet de what comparés par bloc ; là où les deux sont égaux, le reste.
 // Au pire (« aaaa » dans « aaaaaaab ») : s.len * what.len octets comparés.
 @data(s.len = 4096, what.len = 8, s = uniform(97, 122), what = const(65))
@@ -244,7 +258,11 @@ fn text_find(s: slice<u8>, what: slice<u8>) -> u64 {
     var places: u64 = s.len - what.len + 1         // les débuts possibles
     var at: u64 = 0
     while (at + _text_block() <= places) {
-        var m: u64 = _text_both(&s.ptr[at], &ends[at], first, last)
+        var m: u64
+        at, m = _text_candidates(s.ptr, ends, at, places, first, last)
+        if (m == 0) {
+            break
+        }
         while (m != 0) {
             var k: u64 = at + _text_first(m)
             var same: bool = _text_equal(&s.ptr[k], what.ptr, what.len)
