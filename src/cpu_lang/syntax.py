@@ -589,6 +589,31 @@ class BoundsMode:
 
 
 @dataclass(frozen=True)
+class OptPass:
+    """`sroa(it)`, `inline(next, depth <= 3)`, `try(licm)`: a pass named in @opt(...), opt.py."""
+
+    name: str
+    args: tuple[Name | OptPass, ...] = ()  # names: renamed with the variables of a copied body
+    limits: tuple[tuple[str, str, int], ...] = ()  # (depth, <=, 3)
+
+    def __str__(self) -> str:
+        inside = [*(str(a) for a in self.args), *(f"{n} {op} {v}" for n, op, v in self.limits)]
+        return f"{self.name}({', '.join(inside)})" if inside else self.name
+
+
+@dataclass(frozen=True)
+class OptMode:
+    """`@opt(...)` on a function or a loop, `opt(...) { }`: from here to the matching end (or to the
+    end of the function) these passes run, in this order. No passes: the end. Consumed by opt.py."""
+
+    passes: tuple[OptPass, ...]
+    line: int
+
+    def __str__(self) -> str:
+        return f"opt({', '.join(map(str, self.passes))})"
+
+
+@dataclass(frozen=True)
 class OverflowMode:
     """`@overflow(check)` on a function, `overflow(check) { ... }` around statements: from here
     each integer + - * jumps to a trap when it overflows (jo / jc, b.vs / b.hs / b.lo). `mode`:
@@ -843,6 +868,7 @@ type Stmt = (
     | LabelTable
     | Vectorized
     | OverflowMode
+    | OptMode
     | BoundsMode
     | Defer
 )
@@ -1021,6 +1047,18 @@ class Impl:
     line: int
 
 
+@dataclass(frozen=True)
+class Applied:
+    """A pass of @opt(...) in the report of `asm --passes`: where, what it did, or why not (`try`)."""
+
+    function: str
+    line: int
+    what: str
+    done: bool
+    effect: str
+    after: tuple[Stmt, ...]  # the scope once the pass has run
+
+
 @dataclass
 class Module:
     functions: list[Function] = field(default_factory=list)
@@ -1037,6 +1075,7 @@ class Module:
     interfaces: list[Interface] = field(default_factory=list)  # `interface Shape { ... }` (generics.py)
     impls: list[Impl] = field(default_factory=list)  # `impl Shape for Circle { ... }` (generics.py)
     generic_uses: list[tuple[str, int]] = field(default_factory=list)  # Option<u64>: (Option, line), generics.py
+    applied: tuple[Applied, ...] = ()  # what the passes of @opt(...) did (opt.py)
 
     def signatures(self) -> dict[str, Function]:
         """What a call may name: the functions, the externs, and the schedules, each with the

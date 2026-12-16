@@ -415,7 +415,7 @@ def _decided(body: tuple[s.Stmt, ...]) -> tuple[s.Stmt, ...]:
         branch = _decided(st.then if known else st.orelse)
         out += branch
         if branch and isinstance(branch[-1], s.Return):
-            out += [x for x in body[k + 1 :] if isinstance(x, s.OverflowMode)]  # the marks stay paired
+            out += [x for x in body[k + 1 :] if isinstance(x, (s.OverflowMode, s.OptMode))]  # the marks stay paired
             break
     return tuple(out)
 

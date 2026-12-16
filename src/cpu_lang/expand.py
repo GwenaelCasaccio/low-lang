@@ -22,7 +22,7 @@ from pathlib import Path
 
 from cpu_lang import codegen, comptime, parser, sema
 from cpu_lang import syntax as s
-from cpu_lang.ir import IrFunction, IrInstr, IrLabel, IrLoop, IrNode
+from cpu_lang.ir import IrFunction, IrInstr, IrLabel, IrLoop, IrNode, Program
 
 STEP = "    "
 
@@ -125,6 +125,8 @@ def render(st: s.Stmt, ind: str = "") -> list[str]:
         case s.OverflowMode(mode=mode) | s.BoundsMode(mode=mode):
             what = "overflow" if isinstance(st, s.OverflowMode) else "bounds"
             return [f"{ind}// fin de {what}(...)" if mode == "end" else f"{ind}// {what}({mode}) : à partir d'ici"]
+        case s.OptMode(passes=passes):
+            return [f"{ind}// {st} : à partir d'ici" if passes else f"{ind}// fin de opt(...)"]
         case s.Defer(body=body):
             return [f"{ind}defer {{", *block(body, ind + STEP), f"{ind}}}"]
         case s.Instr(profile=profile):
@@ -152,6 +154,17 @@ def function(f: s.Function) -> list[str]:
     params = ", ".join(f"{p.name}: {p.kind}" + (f" in {p.pin}" if p.pin else "") for p in f.params)
     ret = f" -> {f.ret}" if f.ret else ""
     return [*out, f"fn {f.name}({params}){ret} {{", *block(f.body, STEP), "}"]
+
+
+def passes(program: Program) -> list[str]:
+    """The report of @opt(...): each pass in the order it ran, then the statements of its scope."""
+    out: list[str] = []
+    for k, a in enumerate(program.applied, 1):
+        out.append(
+            f"// {k}. {a.function}, ligne {a.line} : {a.what} : {a.effect if a.done else 'essayée, ' + a.effect}"
+        )
+        out += [*block(a.after, STEP), ""] if a.done else ["//    le code ne change pas", ""]
+    return out or ["// aucun @opt(...)"]
 
 
 def _source(lines: list[str], f: s.Function) -> list[str]:

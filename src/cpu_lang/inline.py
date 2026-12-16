@@ -365,6 +365,8 @@ def _closed(copy: list[s.Stmt]) -> list[s.Stmt]:
     left before the caller goes on: it keeps its own mode."""
     opened = sum(1 if st.mode != "end" else -1 for st in copy if isinstance(st, s.OverflowMode))
     line = copy[-1].line if copy else 0
+    scopes = sum(1 if st.passes else -1 for st in copy if isinstance(st, s.OptMode))  # @opt on f: its copy only
+    copy = [*copy, *(s.OptMode((), line) for _ in range(max(0, scopes)))]
     return [*copy, *(s.OverflowMode("end", line) for _ in range(max(0, opened)))]
 
 

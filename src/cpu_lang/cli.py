@@ -169,15 +169,22 @@ def check(file: FileArg, uarch: UarchOpt = None, target: TargetOpt = None, overf
 
 
 @app.command()
-def asm(
+def asm(  # noqa: PLR0917 - les options de la commande
     file: FileArg,
     output: Annotated[Path | None, typer.Option("--output", "-o", help="fichier .s (stdout par défaut)")] = None,
     uarch: UarchOpt = None,
     target: TargetOpt = None,
     overflow_check: OverflowOpt = False,
+    passes: Annotated[
+        bool,
+        typer.Option("--passes", help="à la place : ce que chaque passe de @opt(...) a fait, et son résultat"),
+    ] = False,
 ) -> None:
     """Génère l'assembleur (x86-64 : syntaxe Intel, GNU as)."""
     program, _ = _load(file, uarch, target, overflow_check)
+    if passes:
+        print("\n".join(expand.passes(program)))
+        return
     text = codegen.generate(program, file.name)
     if output is None:
         print(text, end="")

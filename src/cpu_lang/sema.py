@@ -18,6 +18,7 @@ from cpu_lang import (
     frames,
     inline,
     isa,
+    opt,
     products,
     structvars,
     tailcall,
@@ -1411,7 +1412,7 @@ def _with_stack_args(body: list[IrNode], alloc: exprs.Allocation, line: int) -> 
 
 def _ends(stmts: tuple[s.Stmt, ...]) -> bool:
     """The last statement leaves the function (return, ret, jmp)."""
-    while stmts and isinstance(stmts[-1], s.OverflowMode):  # the end of an overflow(check) { } block
+    while stmts and isinstance(stmts[-1], (s.OverflowMode, s.OptMode)):  # the end of an overflow(check) { } block
         stmts = stmts[:-1]
     if not stmts:
         return False
@@ -1706,6 +1707,8 @@ def front(module: s.Module) -> tuple[s.Module, list[Diagnostic]]:
     diags.extend(inlined)
     module, tails = tailcall.tail_calls(module)  # return tail f(a): f itself, a loop
     diags.extend(tails)
+    module, refused = opt.run(module)  # @opt(...): the passes named, in their order; nothing without it
+    diags.extend(refused)
     if not any(d.level is Level.ERROR for d in diags):
         module = fields.promote(module)  # v.len of a local struct, in a loop: a variable
     return module, diags
@@ -1951,4 +1954,4 @@ def _x86(module: s.Module, diags: list[Diagnostic], avx512: bool) -> tuple[Progr
     diags.sort(key=lambda d: d.line)
     externs = [f.name for f in module.externs if not exprs.is_syscall(f)]  # syscall: an instruction
     globals_ = [*module.globals, *pool.values()]
-    return Program([lowered[f.name] for f in module.functions], globals_, externs, X86_64.name), diags
+    return Program([lowered[f.name] for f in module.functions], globals_, externs, X86_64.name, module.applied), diags

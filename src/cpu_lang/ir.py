@@ -9,7 +9,7 @@ from enum import StrEnum
 
 from cpu_lang import isa
 from cpu_lang.registers import RegInfo, any_reg_info
-from cpu_lang.syntax import BranchProfile, Distribution, Expect, Global
+from cpu_lang.syntax import Applied, BranchProfile, Distribution, Expect, Global
 
 # @expect metrics. Numeric ones are compared to a number; `bottleneck` to the name of a bound.
 METRICS = frozenset({
@@ -345,6 +345,7 @@ class Program:
     globals: list[Global] = field(default_factory=list)
     externs: list[str] = field(default_factory=list)  # functions defined elsewhere (libc)
     target: str = "x86_64"
+    applied: tuple[Applied, ...] = ()  # the passes of @opt(...), for `asm --passes`
 
     def function(self, name: str) -> IrFunction | None:
         return next((f for f in self.functions if f.name == name), None)

@@ -2554,7 +2554,7 @@ def analyze(module: s.Module) -> tuple[Program, list[Diagnostic]]:
         else:
             diags.append(Diagnostic(Level.ERROR, refused.line, str(refused), file=f.source))
     externs = [f.name for f in module.externs if not exprs.is_syscall(f)]  # syscall: an instruction
-    return Program(functions, list(module.globals), externs, AARCH64.name), diags
+    return Program(functions, list(module.globals), externs, AARCH64.name, module.applied), diags
 
 
 def generate(
