@@ -257,3 +257,40 @@ def test_the_median_trial_and_the_counts_per_call() -> None:
     run = benchrun.timed(report.encode(), [benchrun.Group([(0, 0), (0, 1), (0, 5)], 10)])
     assert (run.cycles, run.ghz, run.ticks, run.empty, run.rejected) == (200.0, 4.0, 100.0, 30, 1)
     assert run.counts == ((100.0, 39.0, -1.0),)
+
+
+WITH_STRUCT = """struct Pair {
+    a: u64
+    b: u32
+}
+global pairs: [Pair; 4]
+
+@data(n = 100)
+fn add(n: u64) -> u64 {
+    for (var i: u64 = 0; i < n; i += 1) {
+        pairs[1].a += i
+    }
+    return pairs[1].a
+}
+
+@data(n = 10)
+fn again(n: u64) -> u64 {
+    for (var i: u64 = 0; i < n; i += 1) {
+        pairs[2].a += i
+    }
+    return pairs[2].a
+}
+"""
+
+
+def test_the_engine_leaves_the_structs_of_the_program(tmp_path: Path) -> None:
+    """Compiled between two functions of the program, the engine emptied the table of its structs."""
+    harness.engine.cache_clear()
+    harness.bench_engine.cache_clear()
+    program, _ = sema.analyze(parser.parse(WITH_STRUCT))
+    for name, total in (("add", 4950), ("again", 45)):
+        fn = program.function(name)
+        assert fn is not None
+        whole = bench.build_whole(program, fn, tmp_path)
+        results, _ = benchrun.returned(whole.run(benchrun.VALUES, 2, 1), whole.call)
+        assert results == [struct.pack("<Q", total)] * 2
