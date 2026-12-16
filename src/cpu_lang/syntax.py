@@ -699,6 +699,9 @@ class ComptimeFor:
     hi: Expr
     body: tuple[Stmt, ...]
     line: int
+    step: Expr = Imm(1)
+    others: tuple[str, ...] = ()  # `(i, j) in [(0, 1), (2, 3)]`: j
+    items: tuple[tuple[Expr, ...], ...] = ()  # over a list, lo and hi unused: a value per name
 
 
 @dataclass(frozen=True)

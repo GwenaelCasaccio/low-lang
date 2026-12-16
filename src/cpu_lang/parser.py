@@ -1404,8 +1404,26 @@ class _ToSyntax(Transformer[Token, s.Module]):
         return s.ForEach(var, lo, hi, tuple(opts), body, line, tuple(ch[:k]), source=it)
 
     def comptime_for(self, meta: Meta, ch: list[Any]) -> s.ComptimeFor:
-        var, lo, hi, body = ch
-        return s.ComptimeFor(str(var), lo, hi, body, meta.line)
+        var, lo, hi, step, body = ch
+        return s.ComptimeFor(str(var), lo, hi, body, meta.line, step if step is not None else s.Imm(1))
+
+    def comptime_list(self, meta: Meta, ch: list[Any]) -> s.ComptimeFor:
+        head, *items, body = ch
+        names = head if isinstance(head, tuple) else (str(head),)
+        if len(set(names)) != len(names):
+            raise ParseError(f"comptime for ({', '.join(names)}) : un nom répété", meta.line, meta.column)
+        rows = tuple(item if isinstance(item, tuple) else (item,) for item in items)
+        if bad := next((r for r in rows if len(r) != len(names)), None):
+            raise ParseError(
+                f"comptime for ({', '.join(names)}) : ({', '.join(map(str, bad))}) a {len(bad)} valeurs, "
+                f"pour {len(names)} noms", meta.line, meta.column)  # fmt: skip
+        return s.ComptimeFor(names[0], s.Imm(0), s.Imm(len(rows)), body, meta.line, others=names[1:], items=rows)
+
+    def cnames(self, meta: Meta, ch: list[Token]) -> tuple[str, ...]:
+        return tuple(str(t) for t in ch)
+
+    def ctuple(self, meta: Meta, ch: list[s.Expr]) -> tuple[s.Expr, ...]:
+        return tuple(ch)
 
     def comptime_let(self, meta: Meta, ch: list[Token]) -> s.ComptimeLet:
         name, e = ch
