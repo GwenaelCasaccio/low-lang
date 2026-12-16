@@ -28,7 +28,7 @@ const _NUM_POW10: [u64; 9] = [1, 10, 100, 1000, 10000, 100000, 1000000, 10000000
 // x < 10^8 : ses 8 chiffres, un par octet, le plus fort dans l'octet bas (le premier en mémoire)
 @inline
 fn _num_digits8(x: u64) -> u64 {
-    var high: u64 = x / 10000
+    var high: u64 = (x * 109951163) >> 40                        // x / 10000, exact jusqu'à 10^8
     var y: u64 = high + ((x - high * 10000) << 32)               // 4 chiffres et 4 chiffres
     var h: u64 = ((y * 10486) >> 20) & 545460846719              // / 100 dans chaque moitié
     var z: u64 = h + ((y - h * 100) << 16)                       // 2, 2, 2 et 2
