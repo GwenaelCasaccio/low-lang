@@ -1676,7 +1676,7 @@ def _calls_named(name: str, node: object) -> bool:
     return False
 
 
-def front(module: s.Module) -> tuple[s.Module, list[Diagnostic]]:
+def front(module: s.Module, target: Target = X86_64) -> tuple[s.Module, list[Diagnostic]]:
     """What every target shares: struct layouts, size_of, function pointers, structs by value,
     calls and divisions out of the conditions."""
     diags: list[Diagnostic] = [
@@ -1707,7 +1707,7 @@ def front(module: s.Module) -> tuple[s.Module, list[Diagnostic]]:
     diags.extend(inlined)
     module, tails = tailcall.tail_calls(module)  # return tail f(a): f itself, a loop
     diags.extend(tails)
-    module, refused = opt.run(module)  # @opt(...): the passes named, in their order; nothing without it
+    module, refused = opt.run(module, target)  # @opt(...): the passes named, in their order; nothing without it
     diags.extend(refused)
     if not any(d.level is Level.ERROR for d in diags):
         module = fields.promote(module)  # v.len of a local struct, in a loop: a variable

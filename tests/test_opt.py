@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import shutil
 from pathlib import Path
 
 import pytest
@@ -151,6 +152,115 @@ test "deux copies" {
     )
     check(tmp_path, source, "x86_64")
     assert [a.function for a in build(source)[0].applied].count("twice") == 2
+
+
+# --- inline -----------------------------------------------------------------------------------------
+
+CHAIN = """
+extern fn puts(text: ptr<u8>) -> i32
+fn low(x: u64) -> u64 {
+    return x & 15
+}
+fn mid(x: u64) -> u64 {
+    if (x > 100) {
+        return 1
+    }
+    return low(x) * 3
+}
+fn top(x: u64) -> u64 {
+    return mid(x + 1) + low(x)
+}
+fn fact(x: u64) -> u64 {
+    if (x < 2) {
+        return 1
+    }
+    return x * fact(x - 1)
+}
+{opt}
+fn f(n: u64) -> u64 {
+    var t: u64 = 0
+    while (n > 0) {
+        t += {call}(n)
+        n -= 1
+    }
+    return t
+}
+"""
+
+
+def chain(passes: str, call: str = "top") -> str:
+    return CHAIN.replace("{opt}", f"@opt({passes})" if passes else "").replace("{call}", call)
+
+
+def calls_in_f(source: str) -> int:
+    return asm(source).split("\nf:")[1].count("call ")
+
+
+@both
+def test_a_chain_of_three_levels(tmp_path: Path, target: str) -> None:
+    source = chain("inline(top, depth <= 3)")
+    by_hand = chain("").split("fn f(")[1].replace("fn f(", "fn g(")
+    check(tmp_path, f'{source}\nfn g({by_hand}\ntest "pareil" {{\n    assert(f(200) == g(200))\n}}\n', target)
+    assert calls_in_f(source) == 0
+
+
+def test_without_depth_the_function_alone() -> None:
+    assert calls_in_f(chain("inline(top)")) == 2  # mid and low, which top calls
+
+
+def test_the_same_code_as_a_call_written_inline() -> None:
+    assert asm(chain("inline(mid)", "mid")) == asm(chain("", "inline mid"))
+
+
+def test_a_generic_by_its_name() -> None:
+    source = """
+fn twice(comptime T: type, x: T) -> T {
+    return x + x
+}
+@opt(inline(twice))
+fn f(n: u64, m: u32) -> u64 {
+    return twice(u64, n) + u64(twice(u32, m))
+}
+"""
+    assert "call" not in asm(source).split("\nf:")[1]
+
+
+@pytest.mark.parametrize("target", ["x86_64", "aarch64"])
+def test_the_bytes_copied_are_those_of_the_code(target: str) -> None:
+    if shutil.which(TARGETS[target].assemble[0]) is None:
+        pytest.skip("pas d'assembleur pour cette cible")
+    program, errors = build(chain("inline(low, bytes <= 4096)", "low"), target)
+    assert not errors
+    size = {"x86_64": 8, "aarch64": 16}[target]  # mov, and, ret ; mov, ubfx, ret, ret
+    assert f"low recopiée 1 fois, profondeur 1, {size} octets" in program.applied[0].effect
+    _, errors = build(chain("inline(top, depth <= 3, bytes <= 20)"), target)
+    assert "la limite est 20" in errors[0] and "low " in errors[0]
+
+
+@pytest.mark.parametrize(
+    ("passes", "call", "reason"),
+    [
+        ("inline(top, depth <= 2)", "top", "top → mid → low : profondeur 3, la limite est 2"),
+        ("inline(fact, depth <= 9)", "fact", "fact → fact : récursif"),
+        ("inline(puts)", "top", "puts : fonction externe"),
+        ("inline(tpo)", "top", "tpo : pas une fonction du programme"),
+        ("inline(mid)", "top", "aucun appel à mid dans la portée"),
+        ("inline(top, depth < 3)", "top", "écrites avec <="),
+        ("inline(top, deep <= 3)", "top", "écrites avec <="),
+        ("inline(top)", "noinline top", "aucun appel à top dans la portée"),
+    ],
+)
+def test_inline_refused(passes: str, call: str, reason: str) -> None:
+    _, errors = build(chain(passes, call))
+    assert reason in errors[0]
+
+
+def test_inline_then_sroa(tmp_path: Path) -> None:
+    source = HEAD + TOTAL.replace("inline start", "start").replace("inline step", "step")
+    text = asm(source.replace("{opt}", "@opt(inline(start, step), sroa(it))")).split("total:")[1]
+    assert "call" not in text and "[rsp" not in text
+    _, errors = build(source.replace("{opt}", "@opt(sroa(it), inline(start, step))"))
+    assert "donnée à start" in errors[0]  # the order written
 
 
 # --- sroa -------------------------------------------------------------------------------------------
