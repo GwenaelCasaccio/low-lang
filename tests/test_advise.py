@@ -8,9 +8,10 @@ from pathlib import Path
 import pytest
 from typer.testing import CliRunner
 
-from cpu_lang import advise, codegen, parser
+from cpu_lang import advise, codegen, parser, testing
 from cpu_lang import syntax as s
 from cpu_lang.cli import app
+from cpu_lang.ir import Level
 from cpu_lang.uarch import UARCHS
 
 from .conftest import compile_ok
@@ -1668,11 +1669,35 @@ def test_a_noalias_copy_is_called_after_a_run_time_overlap_test(tmp_path: Path) 
     rw = a.rewrite
     assert rw.function == "rescale" and rw.copy == "rescale_apart" and rw.level == "sûre"
     # a do-while touches out[0] even at n = 0: the copy only from n > 0
-    assert "    if (n > 0 && (out + n <= a || a + n <= out) && (out + n <= k || k + 3 <= out)) {\n" in rw.text
+    assert "    if (n > 0 && (&out[n] <= a || &a[n] <= out) && (&out[n] <= k || &k[3] <= out)) {\n" in rw.text
     assert "        rescale_apart(a, k, out, n)\n        return\n    }\n" in rw.text
     assert "fn rescale_apart(a: ptr<u64>, k: ptr<u64>, out: ptr<u64> noalias, n: u64) {" in rw.text
     assert a.before is not None and a.before.function == "rescale"
     assert a.ok and a.gain > 0.1, (a.checked, a.gain)  # k[0], k[1], k[2] read once, in the copy: 1.32 -> 1.17
+    # out[2] is k[0], changed in the loop: the copy, which reads k once, must not be called. Counted
+    # in bytes (out + 8 <= k), the test found them apart.
+    path.write_text(
+        rw.text
+        + """
+test "se chevauchent" {
+    var a: [u64; 8]
+    var m: [u64; 8]
+    for (var i: u64 = 0; i < 8; i += 1) {
+        a[i] = 10 + i
+        m[i] = 0
+    }
+    m[2] = 3
+    m[3] = 1
+    rescale(a, &m[2], m, 8)
+    assert(m[0] == 31)
+    assert(m[2] == 37)
+    assert(m[3] == 13 * 37 + 1)
+}
+"""
+    )
+    outcomes, diags, _ = testing.run(path)
+    assert not [d for d in diags if d.level is Level.ERROR], diags
+    assert [o.ok for o in outcomes] == [True], outcomes
 
 
 HOT_COLD = """

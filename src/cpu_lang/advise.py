@@ -1158,7 +1158,7 @@ def _fn_line(lines: list[str], f: s.Function) -> int | None:
 def versions(module: s.Module, lines: list[str], path: Path) -> Iterator[Rewrite]:
     """Loop versioning (LLVM's): what `noalias` would let through, without the hypothesis. A
     copy of the function with the noalias and what it unlocks (`f_apart`), called when a test
-    at run time finds the buffers apart (`out + n <= k || k + 3 <= out`, each pointer against
+    at run time finds the buffers apart (`&out[n] <= k || &k[3] <= out`, each pointer against
     the others, over the elements the loops touch); the original body otherwise. One test per
     call; the gain is the copy's loop."""
     for rw in noaliases(module, lines, path):
@@ -1191,7 +1191,7 @@ def versions(module: s.Module, lines: list[str], path: Path) -> Iterator[Rewrite
         copy = new_lines[new_header - 1 : end]
         copy[0] = copy[0].replace(f"fn {f.name}(", f"fn {name}(", 1)
         tests = [
-            f"{target} + {extents[target]} <= {q} || {q} + {extents[q]} <= {target}"
+            f"&{target}[{extents[target]}] <= {q} || &{q}[{extents[q]}] <= {target}"
             for q in sorted(extents)
             if q != target
         ]

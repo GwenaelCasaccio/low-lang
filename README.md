@@ -1400,7 +1400,7 @@ $ cpu-lang advise examples/advise.cl
     l'hypothèse. La fonction reçoit une copie, `rescale_apart`, avec le `noalias` et la
     réécriture qu'il permet. L'original l'appelle quand un test à l'exécution montre que
     les tampons ne se chevauchent pas : chaque pointeur écrit contre les autres, sur les
-    éléments que les boucles touchent (`out + n <= k || k + 3 <= out`). Sinon, c'est le
+    éléments que les boucles touchent (`&out[n] <= k || &k[3] <= out`). Sinon, c'est le
     corps d'origine qui tourne. Un `do … while` touche `out[0]` même à n = 0 : la copie
     n'est alors appelée que si `n > 0`. Il n'y a qu'un test par appel. L'étendue de chaque
     accès doit s'écrire avec les paramètres : `p[3]`, `p[i]` avec `i < n`, `p[i + 1]`. Un
