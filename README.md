@@ -773,6 +773,21 @@ et retrouvent les cycles de `dot_4acc` et `dot_8acc` écrits à la main (4,00 et
 Une constante `comptime` est remplacée partout où un nom est attendu ; `acc#k` fabrique un nom ;
 les opérations entre constantes sont calculées ; au plus 256 copies par `comptime for`.
 
+Une constante, une borne et une taille de tableau prennent une **expression constante** : des
+entiers, les `const` entières, les constantes `comptime` déjà données, `size_of`, `align_of`, et
+`+ - * / % << >> & | ^`.
+
+```
+comptime W = 8 * size_of(T)             // T d'une fonction générique : connu dans chaque instance
+comptime for k in 0..W / 16 { ... }
+var bloc: [u64; U * 2]
+global TAMPON: [u8; N * size_of(P)]
+```
+
+Le calcul est exact : une division par zéro, un décalage de 64 ou un résultat qui ne tient pas
+dans 64 bits est une erreur, à sa ligne. `comptime U = N * 2` en tête de fonction, avec
+`const N`, reste un paramètre de planification qui vaut 8 ; `comptime V = U + 1` suit `U`.
+
 ### Planifications : `schedule` et `explore`
 
 Les constantes `comptime` en tête d'une fonction sont ses **paramètres de planification** :

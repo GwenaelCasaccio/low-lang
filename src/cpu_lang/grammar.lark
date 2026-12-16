@@ -113,7 +113,7 @@ kind: NAME                            // a type or a register
     | NAME "<" kind ">"  -> ptr_kind  // ptr<f32>: pointer to f32 elements; ptr<ptr<u8>>: to pointers
     | NAME "<" kind ("," kind)+ ">" -> generic_kind  // Result<u64, Err>: an instance of a generic union
                                       // slice<f32>: a (ptr, len) pair, two registers (slices.py)
-    | "[" kind ";" (INT | NAME) "]" -> array_kind  // [f32; 64]: an array (on the stack, or a global)
+    | "[" kind ";" expr "]" -> array_kind  // [f32; 64], [f32; U * 2]: an array (on the stack, or a global)
     | NAME "<" (INT | NAME) DOTDOT (INT | NAME) ">" -> range_kind  // index<0..64>: a u64 in 0..63 (ranged.py)
 
 section: "{" _NL stmt* "}"  // the body of a lock: a block whose closing line is kept (the release)
@@ -246,9 +246,10 @@ label: NAME ":" _NL
 // `acc#k` the name acc0, acc1...
 comptime_for: "comptime" "for" NAME "in" bound ".." bound block _NL
 // comptime D = table: a planning choice, used by `match lower(D)` (planning.py)
-comptime_let: "comptime" NAME "=" (INT | NAME) _NL
-?bound: INT  -> pos_int
-      | NAME -> bound_name                // target of a free jump: jne done / jmp again
+// comptime W = 8 * size_of(T): a constant expression (comptime.constant)
+comptime_let: "comptime" NAME "=" expr _NL
+?bound: expr
+// target of a free jump: jne done / jmp again
 instr: NAME [operand ("," operand)*] _NL
      | CALL_MODE NAME [operand ("," operand)*] _NL -> mode_instr  // inline call f / noinline call f
 

@@ -19,7 +19,7 @@ from dataclasses import fields, is_dataclass, replace
 from pathlib import Path
 
 from cpu_lang import syntax as s
-from cpu_lang.comptime import used_names
+from cpu_lang.comptime import constant_names, used_names
 
 LIB = Path(__file__).parent / "lib"
 
@@ -189,7 +189,8 @@ def _merge(into: s.Module, sub: s.Module, name: str, line: int, path: Path) -> N
         elif e not in into.enums:
             raise clash("l'enum", e.name)
     # the data of the module's tests stays in the module
-    used = set(used_names(sub.functions)) | {g.size for g in sub.globals if g.size}
+    used = set(used_names(sub.functions)) | {n for g in sub.globals if g.size for n in constant_names(g.size)}
+    used |= {n for k in _array_kinds(sub.functions) for n in constant_names(k)}  # var t: [u8; N * 2]
     # the tags of an enum or a union follow their type (`Option.Some(x)` is a call, not a name used)
     types = {x.name for x in sub.structs} | {x.name for x in sub.enums}
     test_only = {n for n in used_names(sub.tests) if n not in used and n.rpartition(".")[0] not in types}
@@ -224,6 +225,21 @@ def reached(module: s.Module, keep: frozenset[str] = frozenset()) -> s.Module:
         functions=[f for f in module.functions if f.name in seen],
         globals=[g for g in module.globals if g.module is None or not g.symbol or g.name in names],
     )
+
+
+def _array_kinds(node: object) -> set[str]:
+    """The array sizes written in a piece of syntax: `var t: [u8; N * 2]` -> {"N * 2"}."""
+    found: set[str] = set()
+    todo = [node]
+    while todo:
+        x = todo.pop()
+        if isinstance(x, (tuple, list)):
+            todo.extend(x)
+        elif is_dataclass(x) and not isinstance(x, type):
+            if isinstance(x, s.VarDecl) and x.kind.startswith("["):
+                found.add(x.kind[1:-1].rpartition("; ")[2])
+            todo.extend(getattr(x, f.name) for f in fields(x))
+    return found
 
 
 def _mentioned(f: s.Function) -> set[str]:

@@ -882,7 +882,7 @@ class _ToSyntax(Transformer[Token, s.Module]):
 
     def array_kind(self, meta: Meta, ch: list[Any]) -> str:
         elem, count = ch
-        return f"[{elem}; {count}]"
+        return f"[{elem}; {count}]"  # a constant expression as written: comptime computes it
 
     def gval(self, meta: Meta, ch: list[s.Expr]) -> int | float:
         """A literal stays a number; a name or an expression is resolved by _resolve_const_names."""
@@ -1312,10 +1312,9 @@ class _ToSyntax(Transformer[Token, s.Module]):
         return s.ComptimeFor(str(var), lo, hi, body, meta.line)
 
     def comptime_let(self, meta: Meta, ch: list[Token]) -> s.ComptimeLet:
-        return s.ComptimeLet(str(ch[0]), _int(ch[1]) if ch[1].type == "INT" else str(ch[1]), meta.line)
-
-    def bound_name(self, meta: Meta, ch: list[Token]) -> str:
-        return str(ch[0])
+        name, e = ch
+        value = e.value if isinstance(e, s.Imm) else e.ident if isinstance(e, s.Name) else e
+        return s.ComptimeLet(str(name), value, meta.line)
 
     def label(self, meta: Meta, ch: list[Token]) -> s.Label:
         return s.Label(str(ch[0]), meta.line)
@@ -1460,7 +1459,7 @@ def select_variants(module: s.Module, machine: variants.Machine | None = None) -
 
 def expand_module(module: s.Module, machine: variants.Machine | None = None) -> s.Module:
     from cpu_lang import borrows, distinct, enums, exprs, generators, generics, memunions, narrow, pointers, regunions  # noqa: PLC0415
-    from cpu_lang.comptime import ComptimeError, expand  # noqa: PLC0415  (comptime imports this module)
+    from cpu_lang.comptime import ComptimeError, expand, settle  # noqa: PLC0415  (comptime imports this module)
 
     module, _ = select_variants(module, machine)  # already done by the caller that shows the warnings
     try:
@@ -1469,6 +1468,7 @@ def expand_module(module: s.Module, machine: variants.Machine | None = None) -> 
         pointers.check(module)  # p + k: refused, in bytes or in elements
         narrow.check(module)  # (x + x) >> 1 in u8: refused when the bits lost are read
         module = enums.resolve(module)  # before the folding: match arms still name their variants
+        module = settle(module)  # comptime W = 8 * size_of(T), [u8; N * 2]: known from here on
         module = generators.fuse(module)  # for (x in range(0, n)): the generator's body copied in
         module = memunions.rewrite(module)  # Option of a struct: its values, written field by field
         module = regunions.rewrite(module)  # Option, Result in registers: their tags still names

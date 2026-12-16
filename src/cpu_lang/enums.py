@@ -259,7 +259,9 @@ class Retype:
 
     def __post_init__(self) -> None:
         names = sorted(self.bases, key=len, reverse=True)
-        self.pattern = re.compile(r"(?<![\w.#])(" + "|".join(re.escape(n) for n in names) + r")(?![\w#])")
+        self.pattern = re.compile(
+            r"(?<![\w.#])(" + "|".join(re.escape(n) for n in names) + r")(?![\w#]|\.\w)"
+        )  # [u8; Op.Count]: the constant, not the type
 
     def kind(self, k: str) -> str:
         return self.pattern.sub(lambda m: self.bases[m.group(1)], k)
