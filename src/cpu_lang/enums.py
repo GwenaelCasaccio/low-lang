@@ -116,7 +116,7 @@ def _with_niche(st: s.Struct, enums: dict[str, s.Enum]) -> s.Struct:
         return st
     kind = payload[0][1]
     empty = next(n for n, _ in tag.variants if n != payload[0][0])
-    if kind.startswith("ptr<"):
+    if kind.startswith(("ptr<", "slice<")):  # a slice: its address
         return dataclasses.replace(st, niche=(empty, 0))
     if kind == "bool":
         return dataclasses.replace(st, niche=(empty, 2))

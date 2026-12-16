@@ -42,20 +42,19 @@ fn check_all() -> u64 {
     if (str_find(digits, 70, 120) != 70) { bad += 8192 }
     var (v: u64, used: u64) = str_parse_u64("4096 + x", 8)
     if (v != 4096 || used != 4) { bad += 128 }
-    var oc: Option<ptr<u8>> = str_concat(&ar, "bon", 3, "jour", 4)
-    var c: ptr<u8> = oc.Some
-    if (!str_eq(c, str_len(c), hello, 7)) { bad += 256 }
-    var od: Option<ptr<u8>> = str_from_u64(&ar, 1234509)
-    var d: ptr<u8> = od.Some
-    var dn: u64 = str_len(d)
-    if (!str_eq(d, dn, "1234509", 7)) { bad += 512 }
-    var oz: Option<ptr<u8>> = str_from_u64(&ar, 0)
-    var z: ptr<u8> = oz.Some
-    var zn: u64 = str_len(z)
-    if (!str_eq(z, zn, "0", 1)) { bad += 1024 }
+    var oc: Option<slice<u8>> = str_concat(&ar, "bon", 3, "jour", 4)
+    var c: slice<u8> = oc.Some
+    if (str_len(c.ptr) != c.len) { bad += 256 }
+    if (!str_eq(c.ptr, c.len, hello, 7)) { bad += 256 }
+    var od: Option<slice<u8>> = str_from_u64(&ar, 1234509)
+    var d: slice<u8> = od.Some
+    if (!str_eq(d.ptr, d.len, "1234509", 7)) { bad += 512 }
+    var oz: Option<slice<u8>> = str_from_u64(&ar, 0)
+    var z: slice<u8> = oz.Some
+    if (!str_eq(z.ptr, z.len, "0", 1)) { bad += 1024 }
     var full: Arena
     arena_init(&full, &h, 4)
-    var of: Option<ptr<u8>> = str_concat(&full, "bon", 3, "jour", 4)
+    var of: Option<slice<u8>> = str_concat(&full, "bon", 3, "jour", 4)
     if (of.tag == Option.Some) { bad += 16384 }
     arena_free(&ar)
     heap_release(&h)
@@ -121,11 +120,10 @@ fn check_slices() -> u64 {
     if (str_hash("a") != 12638187200555641996) { bad += 16 }
     var (v: u64, used: u64) = str_parse_u64("4096 + x")
     if (v != 4096 || used != 4) { bad += 32 }
-    var oc: Option<ptr<u8>> = str_concat(&ar, hello[..3], "soir")
-    var c: ptr<u8> = oc.Some
-    if (!str_eq(slice(c, str_len(c)), "bonsoir")) { bad += 64 }
-    var od: Option<ptr<u8>> = str_from_u64(&ar, 1234509)
-    var d: slice<u8> = slice(od.Some, str_len(od.Some))
+    var oc: Option<slice<u8>> = str_concat(&ar, hello[..3], "soir")
+    if (!str_eq(oc.Some, "bonsoir")) { bad += 64 }
+    var od: Option<slice<u8>> = str_from_u64(&ar, 1234509)
+    var d: slice<u8> = od.Some
     if (!str_eq(d, "1234509")) { bad += 128 }
     if (!str_eq(d.ptr, d.len, "1234509", 7)) { bad += 256 }   // the old form: (pointer, length) pairs
     return bad

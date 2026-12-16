@@ -16,6 +16,11 @@ and `a_len: u64`, in two consecutive registers (rdi:rsi, x0:x1): the platform's 
   number of arguments says so: the same registers, so a function moved to slices keeps its
   callers (std.str).
 
+In memory, a slice is the struct `{ ptr, len }`, 16 bytes: a field of a struct, the variant of a
+union (`Result<slice<u8>, Fail>`). `s = p[i].name` reads the two words, `p[i].name = s` writes
+them, `p[i].name.len` is one of them. `Option<slice<T>>` in registers is a slice, whose address is
+0 for None (regunions.py).
+
 No conversion is implicit: a slice where a pointer is expected (or the reverse) is an error.
 
 `@bounds(check)` on a function, `bounds(check) { }` / `bounds(off) { }` on a block: each `a[i]`
@@ -70,28 +75,50 @@ def rewrite(module: s.Module) -> s.Module:
     sigs = module.signatures()
     if not _uses_slices(module):
         return module
-    for st in module.structs:
-        for name, kind in st.fields:
-            if elem(kind) is not None:
-                msg = f"struct {st.name}: champ '{name}: {kind}' : une tranche dans une struct, pas encore"
-                raise SliceError(msg, st.line)
+    structs = {st.name: dict(st.fields) for st in module.structs}
     arrays = {g.name: (g.kind, g.count if g.count is not None else g.size) for g in module.globals if g.count or g.size}
     arrays[iterators.PERMUTATIONS] = ("i32", 2048)
-    functions = [_Fn(f, sigs, arrays).function() for f in module.functions]
+    functions = [_Fn(f, sigs, arrays, structs).function() for f in module.functions]
     externs = [replace(f, params=_params(f), ret=_ret(f)) for f in module.externs]
-    tests = [replace(t, body=_Fn(_as_function(t), sigs, arrays).body()) for t in module.tests]
+    tests = [replace(t, body=_Fn(_as_function(t), sigs, arrays, structs).body()) for t in module.tests]
     globals_ = list(module.globals)
     table = iterators.PERMUTATIONS
     used = any(isinstance(n, s.Index) and n.base == table for n in _nodes(functions))
     if used and all(g.name != table for g in globals_):  # compact(..., via = permute): 8 KiB of .rodata
         globals_.append(s.Global(table, "i32", 2048, iterators.permutation_table(), True, 0, align=32))
-    return replace(module, functions=functions, externs=externs, tests=tests, globals=globals_)
+    return replace(
+        module, functions=functions, externs=externs, tests=tests, globals=globals_, structs=_laid_out(module.structs)
+    )
+
+
+def in_memory(e: str) -> str:
+    """The struct a slice of `e` is in memory: slice__u8."""
+    return "slice__" + re.sub(r"\W+", "_", e).strip("_")
+
+
+def _laid_out(structs: list[s.Struct]) -> list[s.Struct]:
+    """The fields that are slices, as structs { ptr, len }, declared once per element type."""
+    made: dict[str, s.Struct] = {}
+    out: list[s.Struct] = []
+    for st in structs:
+        fields_: list[tuple[str, str]] = []
+        for name, kind in st.fields:
+            if (e := elem(kind)) is None or st.params:
+                fields_.append((name, kind))
+                continue
+            parts = (("ptr", f"ptr<{e}>"), ("len", U64))
+            made.setdefault(in_memory(e), s.Struct(in_memory(e), parts, st.line, instance=kind))
+            fields_.append((name, in_memory(e)))
+        out.append(replace(st, fields=tuple(fields_)))
+    return [*made.values(), *out]
 
 
 def _uses_slices(module: s.Module) -> bool:
     for f in [*module.functions, *module.externs]:
         if elem(f.ret) or any(elem(p.kind) for p in f.params):
             return True
+    if any(elem(kind) for st in module.structs if not st.params for _, kind in st.fields):
+        return True
     return any(
         isinstance(n, (s.Range, s.BoundsMode))
         or (isinstance(n, s.VarDecl) and elem(n.kind))
@@ -145,6 +172,7 @@ class _Fn:
     f: s.Function
     sigs: dict[str, s.Function]
     arrays: dict[str, tuple[str, int | str | None]]
+    structs: dict[str, dict[str, str]]
     slices: dict[str, str] = field(default_factory=dict)  # name -> element type
     kinds: dict[str, str] = field(default_factory=dict)  # every declared name -> its type
     constant: dict[str, s.Expr] = field(default_factory=dict)  # local slice -> its constant length
@@ -152,11 +180,14 @@ class _Fn:
     proven: dict[int, str] = field(default_factory=dict)  # id(a[i]) -> the rule that removes its check
     kept: dict[int, str] = field(default_factory=dict)  # id(a[i]) -> why its check stays
     sites: list[tuple[int, str, str]] = field(default_factory=list)  # (line, access, what was done)
+    fields: int = 0  # slices written to memory so far: their temporaries
     by_iter: dict[tuple[str, str], str] = field(default_factory=dict)  # (slice, index) of an iterator -> rule
 
     def __post_init__(self) -> None:
         for p in self.f.params:
             self.kinds[p.name] = p.kind
+        if self.f.ret in self.structs:
+            self.kinds["ret_out"] = f"ptr<{self.f.ret}>"  # return Result.Ok(s[1..]), written there (memunions.py)
         for n in _nodes(self.f.body):
             if isinstance(n, s.VarDecl):
                 self.kinds[n.name] = n.kind
@@ -189,7 +220,8 @@ class _Fn:
 
     def body(self) -> tuple[s.Stmt, ...]:
         kinds = (s.Range, s.FnCall, s.BoundsMode, s.Iter)
-        if not self.slices and not any(isinstance(n, kinds) for n in _nodes(self.f.body)):
+        held = any(elem(k) for fields_ in self.structs.values() for k in fields_.values())
+        if not self.slices and not held and not any(isinstance(n, kinds) for n in _nodes(self.f.body)):
             return self.f.body
         return self.block(self.f.body)
 
@@ -285,6 +317,8 @@ class _Fn:
                     s.Assign(s.Name(ptr_name(name)), "", self.expr(p, line), line),
                     s.Assign(s.Name(len_name(name)), "", self.expr(n, line), line),
                 ]
+            case s.Assign((s.Name() | s.Index()) as place, op, value, _) if self.field(place) is not None:
+                return self.write(place, op, value, line)
             case s.Assign(s.Name(target), _, _, _) if self.part(target) is not None:
                 if target.endswith(".len"):
                     raise self.error(line, f"{target} : la longueur d'une tranche se lit seulement (a = a[..n])")
@@ -503,6 +537,54 @@ class _Fn:
         callee = self.sigs.get(e.fn)
         return callee is not None and elem(callee.ret) is not None
 
+    # a slice in memory: the field of a struct
+
+    def field(self, e: Any) -> str | None:
+        """The element type of `v.name`, `p[i].name`, a field that is a slice."""
+        match e:
+            case s.Name(ident) if "." in ident and ident not in self.slices:
+                base, *steps = ident.split(".")
+                kind = self.kinds.get(base, "")
+            case s.Index(base, _, path) if path:
+                steps = path.split(".")
+                kind = self.kinds.get(base, "") or f"ptr<{self.arrays.get(base, ('',))[0]}>"
+                if base in self.slices:
+                    kind = self.slices[base]
+                elif kind.startswith("ptr<"):
+                    kind = kind[4:-1]
+                elif kind.startswith("["):
+                    kind = kind[1:].split(";")[0].strip()
+            case _:
+                return None
+        for step in steps:
+            kind = self.structs.get(kind, {}).get(step, "")
+        return elem(kind)
+
+    @staticmethod
+    def word(place: s.Name | s.Index, which: str) -> s.Name | s.Index:
+        if isinstance(place, s.Name):
+            return s.Name(f"{place.ident}.{which}")
+        return replace(place, field=f"{place.field}.{which}")
+
+    def write(self, place: s.Name | s.Index, op: str, value: Any, line: int) -> list[s.Stmt]:
+        """p[i].name = a slice: its two words, read before the first is written (p[i].name = p[i].name[1..])."""
+        if op not in ("", "copy"):
+            raise self.error(line, f"{place} {op}= ... : une tranche se remplace entière")
+        self.fields += 1
+        held = f"__s{self.fields}"
+        ptr, length = s.Name(ptr_name(held)), s.Name(len_name(held))
+        out: list[s.Stmt] = [
+            s.VarDecl(ptr.ident, f"ptr<{self.field(place)}>", line),
+            s.VarDecl(length.ident, U64, line),
+        ]
+        if self.returns_slice(value):
+            out.append(s.Assign(s.Values((ptr, length)), "", self.expr(value, line), line))
+        else:
+            p, n = (self.expr(x, line) for x in self.value(value, line))
+            out = [replace(out[0], init=p), replace(out[1], init=n)]
+        where = self.expr(self.word(place, "ptr"), line), self.expr(self.word(place, "len"), line)
+        return [*out, s.Assign(where[0], "", ptr, line), s.Assign(where[1], "", length, line)]
+
     def part(self, name: str) -> tuple[str, str] | None:
         base, part = split(name)
         return (base, part) if part and base in self.slices else None
@@ -513,6 +595,8 @@ class _Fn:
         match e:
             case s.Name(name) if name in self.slices:
                 return s.Name(ptr_name(name)), self.constant.get(name, s.Name(len_name(name)))
+            case s.Name() | s.Index() if self.field(e) is not None:
+                return self.word(e, "ptr"), self.word(e, "len")
             case s.Range(base, lo, hi):
                 return self.range(base, lo, hi, line)
             case s.FnCall("slice", args):
@@ -577,11 +661,24 @@ class _Fn:
                 raise self.error(line, f"{e} : une tranche, seulement dans var, =, return ou un argument slice<T>")
             case s.Name(name) if name in self.slices:
                 raise self.error(line, f"'{name}' est une tranche : {name}.ptr, {name}.len ou {name}[i]")
+            case s.Name() | s.Index() if self.field(e) is not None:
+                raise self.error(
+                    line, f"'{e}' est une tranche : {e}.ptr, {e}.len, ou var t: slice<{self.field(e)}> = {e}"
+                )
+            case s.Chained(inner=inner) if (of := self.field(inner)) is not None:
+                if self.modes[-1] == "check":
+                    raise self.error(line, f"bounds(check) : {e} : range d'abord {inner} dans une variable slice<{of}>")
+                return replace(e, inner=self.expr(self.word(inner, "ptr"), line), index=self.expr(e.index, line))  # type: ignore[arg-type]
             case s.Name(name) if (part := self.part(name)) is not None:
                 base, which = part
                 if which == "len":
                     return self.constant.get(base, s.Name(len_name(base)))
                 return s.Name(ptr_name(base))
+            case s.Index(base, index, path) if (of := self.field(s.Name(base))) is not None:  # v.text[i]
+                inner = s.Name(base)
+                if self.modes[-1] == "check":
+                    raise self.error(line, f"bounds(check) : {e} : range d'abord {inner} dans une variable slice<{of}>")
+                return s.Chained(self.expr(self.word(inner, "ptr"), line), self.expr(index, line), path)
             case s.Index(base, index, _):
                 b = self.part(base)
                 if base in self.slices or (b is not None and b[1] == "ptr"):

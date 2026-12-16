@@ -6,8 +6,8 @@
 //   var h: u64 = str_hash(s)                       // FNV-1a 64 bits : table de symboles
 //   var (v: u64, used: u64) = str_parse_u64(s)     // "4096 + x" : 4096, 4 octets lus
 //   var k: u64 = str_find(s, 32)                   // premier espace, s.len si absent
-//   var c: Option<ptr<u8>> = str_concat(&ar, a, b) // dans une arène (std.arena), un 0 final ;
-//                                                  // None : l'arène est pleine
+//   var c: slice<u8> = str_concat(&ar, a, b)?      // dans une arène (std.arena) ; None : elle est
+//                                                  // pleine. Un 0 suit : c.ptr est une chaîne C
 //   str_print("salut\n")
 //
 // Une tranche passe dans deux registres, comme une adresse suivie d'une longueur : les appels
@@ -85,10 +85,10 @@ fn str_parse_u64(s: slice<u8>) -> (u64, u64) {
 }
 
 // une copie de s dans l'arène, suivie d'un 0 (utilisable comme chaîne C) ; None : arène pleine
-fn str_copy(ar: ptr<Arena>, s: slice<u8>) -> Option<ptr<u8>> {
+fn str_copy(ar: ptr<Arena>, s: slice<u8>) -> Option<slice<u8>> {
     var o: Option<ptr<u8>> = arena_alloc(u8, ar, s.len + 1)
     if (o.tag == Option.None) {
-        return o
+        return Option.None
     }
     var out: ptr<u8> = o.Some
     var i: u64 = 0
@@ -97,14 +97,14 @@ fn str_copy(ar: ptr<Arena>, s: slice<u8>) -> Option<ptr<u8>> {
         i += 1
     }
     out[s.len] = 0
-    return Option.Some(out)
+    return Option.Some(slice(out, s.len))
 }
 
 // a puis b, dans l'arène, suivis d'un 0 ; longueur a.len + b.len ; None : arène pleine
-fn str_concat(ar: ptr<Arena>, a: slice<u8>, b: slice<u8>) -> Option<ptr<u8>> {
+fn str_concat(ar: ptr<Arena>, a: slice<u8>, b: slice<u8>) -> Option<slice<u8>> {
     var o: Option<ptr<u8>> = arena_alloc(u8, ar, a.len + b.len + 1)
     if (o.tag == Option.None) {
-        return o
+        return Option.None
     }
     var out: ptr<u8> = o.Some
     var i: u64 = 0
@@ -120,15 +120,14 @@ fn str_concat(ar: ptr<Arena>, a: slice<u8>, b: slice<u8>) -> Option<ptr<u8>> {
         j += 1
     }
     tail[b.len] = 0
-    return Option.Some(out)
+    return Option.Some(slice(out, a.len + b.len))
 }
 
-// x en décimal, dans l'arène, suivi d'un 0 (sa longueur : str_len) ; None : arène pleine.
-// Pas une tranche : Option<slice<u8>> n'existe pas encore (une tranche dans une union).
-fn str_from_u64(ar: ptr<Arena>, x: u64) -> Option<ptr<u8>> {
+// x en décimal, dans l'arène, suivi d'un 0 ; None : arène pleine
+fn str_from_u64(ar: ptr<Arena>, x: u64) -> Option<slice<u8>> {
     var text: [u8; 24]
     var n: u64 = num_write_u64(&text[0], x)
-    var o: Option<ptr<u8>> = str_copy(ar, &text[0], n)
+    var o: Option<slice<u8>> = str_copy(ar, &text[0], n)
     return o
 }
 
