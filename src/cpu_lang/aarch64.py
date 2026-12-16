@@ -31,6 +31,7 @@ from cpu_lang import codegen, exprs, isa, views
 from cpu_lang import sema as sema_checks
 from cpu_lang import syntax as s
 from cpu_lang.exprs import ELEM_SIZE, STRUCTS, TYPES, Type
+from cpu_lang.homes import FP_KEPT, Homes, Pools, assign
 from cpu_lang.ir import (
     BranchInfo,
     Diagnostic,
@@ -193,6 +194,9 @@ class _Fn:
     # variables, nothing to save and restore. A parameter stays where it arrives (not in a
     # register of the result: x0, and x1 for two), the others take what is left (x8, x7...)
     leaf: bool = False
+    shared: Homes | None = None  # the registers chosen from the live ranges (homes.py)
+    live: exprs.LiveRanges | None = None
+    at: int | None = None  # the position of the statement being lowered, in `live`
     arg_homes: dict[str, str] = field(default_factory=dict)
     leaf_pool: list[str] = field(default_factory=list)
     spare: int = 0  # ... then this many of the temporaries (x15, x14), before a callee-saved register
@@ -254,6 +258,14 @@ class _Fn:
             self.types[name] = Type(f"ptr<{elem}>", RegClass.GPR, 64, pointee=elem)
             return
         t = exprs.type_of(kind)
+        if self.shared is not None and t is not None:  # chosen for the whole function
+            self.types[name] = t
+            if (reg := self.shared.regs.get(name)) is not None:
+                self.homes[name] = reg
+            else:
+                self.homes[name] = self.slots
+                self.slots += 1
+            return
         if reg_info(kind) is not None:
             raise UnsupportedError(line, f"'{name}: {kind}' nomme un registre x86 : propre à x86_64")
         if t is None:
@@ -280,6 +292,12 @@ class _Fn:
         else:
             self.homes[name] = self.slots
             self.slots += 1
+
+    def _across(self, name: str) -> bool:
+        """The vector `name` lives across the call being lowered."""
+        if self.shared is None or self.at is None:
+            return True
+        return self.at in self.shared.across.get(name, ())
 
     def _still_read(self, args: tuple[s.Expr, ...], reg: str) -> bool:
         """An argument still to compute reads the variable living in reg."""
@@ -1281,7 +1299,7 @@ class _Fn:
         self.forget_addresses()
         sig = self.signature(c)
         spilled = [(f"q{reg[1:]}", self.vec_spill[n]) for n, reg in self.homes.items()
-                   if n in self.vec_spill and isinstance(reg, str) and not tail]  # fmt: skip
+                   if n in self.vec_spill and isinstance(reg, str) and not tail and self._across(n)]  # fmt: skip
         for q, at in spilled:  # the vectors wait in the frame during the call
             self.emit("str", RegOp(q), _slot(at))
         kinds = [exprs.type_of(p.kind) for p in sig.params] if sig is not None else []
@@ -1303,10 +1321,11 @@ class _Fn:
                 if ints == len(AARCH64.arg_gpr):
                     raise _not_yet(self.line, "plus de 8 arguments entiers (la pile)")
                 dest = AARCH64.syscall_regs[ints] if kernel else AARCH64.arg_gpr[ints]  # syscall: x8, x0...
-                if self.leaf and self._lives_in(a, dest):  # return tail g(dst, ...), dst still where it arrived
+                low = self.leaf or self.shared is not None  # variables may live in the argument registers
+                if low and self._lives_in(a, dest):  # return tail g(dst, ...), dst still where it arrived
                     ints += 1
                     continue
-                if self.leaf and self._still_read(c.args[k:], dest):  # a variable lives there (leaf)
+                if low and self._still_read(c.args[k:], dest):  # a variable lives there
                     v = self.value(a, t)
                     if not v.temp:
                         v = self._copied(v)
@@ -1438,6 +1457,7 @@ class _Fn:
 
     def statement(self, st: s.Stmt) -> None:
         self.line = getattr(st, "line", self.line)
+        self.at = self.live.positions.get(id(st)) if self.live is not None else None
         match st:  # kept addresses survive only straight-line assignments of other variables
             case s.Assign(s.Name(n)):
                 self.forget_addresses({n})
@@ -2154,8 +2174,57 @@ def _check_in_register(f: s.Function, fn: _Fn) -> list[tuple[int, str]]:
 SPARE = 2  # temporaries (of 7) that a leaf may give to its variables
 
 
+def _share(
+    f: s.Function, fn: _Fn, decls: list[tuple[str, str, int]], same: dict[str, tuple[str, str]], spare: int
+) -> None:
+    """fn.shared: the registers of the variables, from their live ranges. Not done (each variable
+    then keeps its own) when f has jumps that give no ranges, or a type to refuse (`declare` says it)."""
+    live = exprs.live_ranges(f)
+    kinds: dict[str, Type] = {}
+    for name, kind, line in decls:
+        if kind.startswith("["):
+            continue
+        t = exprs.type_of(kind)
+        if t is None or reg_info(kind) is not None:
+            return
+        if _is_vec(t):
+            _check_vec(t, line)
+            if name in fn.addressed:
+                return
+        kinds[name] = t
+    if live is None:
+        return
+    ints = [p.name for p in f.params if p.name in kinds and kinds[p.name].cls is RegClass.GPR]
+    arrives = dict(zip(ints, AARCH64.arg_gpr, strict=False))
+    if fn.leaf:
+        low = [*reversed(fn.leaf_pool), *fn.arg_homes.values()]
+    else:
+        low = ["x8", *(r for r in reversed(AARCH64.arg_gpr) if r not in {"x0", "x1"})]
+        if any(
+            isinstance(x, s.FnCall) and exprs.is_syscall(fn.signatures.get(x.fn)) for x in views._statements(f.body)
+        ):
+            low = [*low[1:], "x8"]  # the number of the system call goes there
+    lent = reversed(AARCH64.pool_gpr[len(AARCH64.pool_gpr) - spare :])  # x15, x14: temporaries otherwise
+    pools = Pools((*low, *lent), AARCH64.saved_gpr, tuple(reversed(FP_TEMPS[FP_KEPT:])), FP_SAVED, arrives)
+    found = assign(f, {n: t for n, t in kinds.items() if n not in fn.addressed}, live, same, pools)
+    if found.missing:
+        line = next(at for name, _, at in decls if name == found.missing[0])
+        raise UnsupportedError(line, f"'{found.missing[0]}' : plus de registre v libre")
+    fn.shared, fn.live = found, live
+    used = set(found.regs.values())
+    fn.free = [r for r in fn.free if r not in used]
+    fn.free_fp = [r for r in fn.free_fp if r not in used]
+    fn.saved = [r for r in AARCH64.saved_gpr if r in used]
+    fn.saved_fp = [r for r in FP_SAVED if r in used]
+
+
 def lower(
-    f: s.Function, signatures: dict[str, s.Function], globals_: dict[str, s.Global], *, spare: int = 0
+    f: s.Function,
+    signatures: dict[str, s.Function],
+    globals_: dict[str, s.Global],
+    *,
+    spare: int = 0,
+    share: bool = True,
 ) -> IrFunction:
     fn = _Fn(f, signatures, globals_)
     for line, msg in sema_checks.check_noalias(f):
@@ -2182,6 +2251,8 @@ def lower(
         fn.arg_homes = {n: r for n, r in taken.items() if r not in results and n not in fn.addressed}
         fn.spare = spare
         fn.leaf_pool = [r for r in (*AARCH64.arg_gpr, "x8") if r not in taken.values() and r not in results]
+    if share:
+        _share(f, fn, decls, same, spare)
     fn.allowed = _register_choice(f, decls, fn.addressed, extra=len(fn.arg_homes) + len(fn.leaf_pool) + fn.spare)
     for name, kind, line in decls:
         fn.declare(name, kind, line)
@@ -2199,7 +2270,7 @@ def lower(
         end += size
     if _calls_before_end(f.body):  # a vector lives across a call: 16 bytes of the frame each, aligned
         for name, t in fn.types.items():
-            if _is_vec(t) and isinstance(fn.homes.get(name), str):
+            if _is_vec(t) and isinstance(fn.homes.get(name), str) and (fn.shared is None or fn.shared.across.get(name)):
                 end = (end + 15) // 16 * 16
                 fn.vec_spill[name] = end
                 end += 16
@@ -2329,13 +2400,15 @@ def analyze(module: s.Module) -> tuple[Program, list[Diagnostic]]:
     signatures = {f.name: f for f in [*module.externs, *module.functions]}
     functions: list[IrFunction] = []
     for f in module.functions:
-        try:
+        # a computation may need every temporary: without giving any; then each variable its own register
+        for spare, share in ((SPARE, True), (0, True), (SPARE, False), (0, False)):
             try:
-                functions.append(lower(f, signatures, globals_, spare=SPARE))
-            except UnsupportedError:  # a computation may need every temporary: without giving any
-                functions.append(lower(f, signatures, globals_))
-        except UnsupportedError as e:
-            diags.append(Diagnostic(Level.ERROR, e.line, str(e), file=f.source))
+                functions.append(lower(f, signatures, globals_, spare=spare, share=share))
+                break
+            except UnsupportedError as e:
+                refused = e
+        else:
+            diags.append(Diagnostic(Level.ERROR, refused.line, str(refused), file=f.source))
     externs = [f.name for f in module.externs if not exprs.is_syscall(f)]  # syscall: an instruction
     return Program(functions, list(module.globals), externs, AARCH64.name), diags
 

@@ -291,10 +291,10 @@ fn dot(a: ptr, b: ptr, n: u64) {        // a → rdi, b → rsi, n → rdx (ABI 
   Les autres raisons possibles : plus de registre libre (les variables qui passent avant sont
   nommées, avec leur registre), les registres préservés pris par d'autres variables vivantes à
   travers un appel, ou une adresse prise (`&x`). Sur aarch64, les variables entières et les
-  flottants scalaires prennent x19 à x28 et d8 à d15 (une fonction feuille, d'abord les registres
-  d'arguments). Quand ils ne suffisent pas, ces registres
+  flottants scalaires prennent x19 à x28 et d8 à d15 pour traverser un appel, sinon d'abord les registres
+  d'arguments et v16 à v31. Quand ils ne suffisent pas, ces registres
   vont aux variables les plus utilisées, comme sur x86, et les autres vont en pile. Un vecteur y
-  est sauvé en pile autour de chaque appel. Le contrat a d'abord trouvé ce défaut dans la
+  est sauvé en pile autour des appels qu'il traverse. Le contrat a d'abord trouvé ce défaut dans la
   fonction `run` de `examples/regvm.cl` : sur aarch64, `w` et `op`, les plus chauds de
   l'interpréteur, étaient en pile, parce que les registres allaient aux dix premières variables
   déclarées.
@@ -4124,14 +4124,14 @@ ce que la machine fait autrement que le langage doit montrer :
 
 ABI AAPCS64 : arguments dans x0-x7, résultat dans x0, adresse de retour dans x30, sauvée
 avec x29 par `stp x29, x30, [sp, #-N]!` (sauf dans une feuille sans rien en pile : pas de
-cadre). Les variables vivent dans x19-x28 (callee-saved :
-elles traversent les appels sans rien faire), puis dans le cadre. Une fonction feuille (aucun
-appel, sauf un `return tail`) les met d'abord dans les registres d'arguments, sans rien sauver
-ni restaurer. Un paramètre reste où il arrive, sauf dans un registre du résultat (x0, et x1
-s'il y en a deux) ; les autres variables prennent x8, x7..., puis deux des temporaires (x15,
-x14). Un pointeur copié (`ptr<u64>(dst)`) partage le registre de l'original si aucun des deux
+cadre). Deux variables qui ne vivent jamais en même temps partagent un registre (#399,
+`homes.py`), d'après les mêmes durées de vie que sur x86. Une variable qui vit à travers un appel va dans
+x19-x28 (d8-d15 pour un flottant), que l'appelé préserve. Les autres vont d'abord dans ce que
+personne ne sauve : x8, x7... x2, puis deux des temporaires (x15, x14), et v31, v30... pour un
+flottant. Sans place, les moins utilisées vont dans le cadre. Un paramètre reste où il arrive, sauf
+dans un registre du résultat (x0, x1). Une fonction qui contient un `goto` garde un registre par variable. Un pointeur copié (`ptr<u64>(dst)`) partage le registre de l'original si aucun des deux
 ne change. Les arguments d'un
-`return tail` sont alors chargés comme une copie parallèle : une valeur dont le registre est
+appel sont alors chargés comme une copie parallèle : une valeur dont le registre est
 encore lu par un argument suivant attend dans un temporaire. Sur le N2, rien ne ralentit et
 regvm passe de 180,4 à 175,4 cycles par itération simulés ; les calculs intermédiaires
 dans x9-x15, le côté le plus exigeant d'une expression d'abord ; un argument est calculé
@@ -4192,8 +4192,8 @@ montre ce qui diffère :
 
 Le 256 bits de x86 (`f32x8`) est refusé sur aarch64 plutôt que découpé en deux registres en
 silence : la largeur de la machine reste visible. Un vecteur vit dans v16-v31, qu'un appel
-ne préserve pas (de v8-v15, seule la moitié basse l'est) : dans une fonction qui fait des
-appels, chaque vecteur a 16 octets dans le cadre, et y attend pendant l'appel (`str q31,
+ne préserve pas (de v8-v15, seule la moitié basse l'est) : un vecteur qui
+vit à travers un appel a 16 octets dans le cadre, et y attend pendant l'appel (`str q31,
 [x29, #64]` avant le `bl`, `ldr q31` après : deux accès mémoire par vecteur et par appel,
 visibles dans le simulateur).
 

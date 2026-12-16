@@ -75,7 +75,8 @@ def test_on_aarch64() -> None:
     start = asm.index("\nwrite:\n")
     body = [x.split("//")[0].strip() for x in asm[start : asm.index(".size write", start)].splitlines()]
     k = body.index("svc #0")
-    assert body[k - 4] == "movz x8, #1" and [x.split(",")[0] for x in body[k - 3 : k]] == ["mov x0", "mov x1", "mov x2"]
+    assert body[k - 3] == "movz x8, #1" and [x.split(",")[0] for x in body[k - 2 : k]] == ["mov x0", "mov x1"]
+    assert not [x for x in body if x.startswith("mov x2,")]  # n is there since the entry
     assert "[appel système : le noyau, que le simulateur ne voit pas]" in asm
 
 
