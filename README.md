@@ -2460,7 +2460,7 @@ programme, ou une lecture que la fonction ne faisait pas. S'il en trouve, c'est 
 valeurs :
 
 ```
-@opt(if_convert) : la passe change le programme : le résultat change avec a = 0x0, b = 0x0, n = 1, k = 0
+@opt(if_convert) : la passe change le programme : le résultat change avec a = 0xffffffffffffffe8, b = 0x0, n = 3, k = 0
 ```
 
 La même option existe pour `cpu-lang test`. Ce que la preuve ne couvre pas :
