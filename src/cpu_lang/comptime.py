@@ -202,7 +202,11 @@ def holds(c: s.CondExpr, env: Env, line: int, types: frozenset[str] = frozenset(
     from cpu_lang import exprs  # noqa: PLC0415  (exprs imports this module)
 
     def is_type(e: s.Expr) -> bool:
-        return isinstance(e, s.Name) and (e.ident in types or e.ident in exprs.TYPES or e.ident.startswith("ptr<"))
+        if not isinstance(e, s.Name):
+            return False
+        n = e.ident
+        generic = "<" in n and n.split("<", 1)[0] in types  # Option<u64>, Vec<T>: an instance
+        return n in types or n in exprs.TYPES or n.startswith(("ptr<", "slice<")) or generic
 
     match c:
         case s.Cond(s.Name(a) as lhs, ("==" | "!=") as op, s.Name(b) as rhs) if is_type(lhs) and is_type(rhs):
