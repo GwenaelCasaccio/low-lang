@@ -135,3 +135,22 @@ def explore(
         if point.per is None and loops[0].elements:
             point.per = loops[0].elements
     return points
+
+
+def best(points: list[Point]) -> Point | None:
+    """The cheapest, per element when that is known; the first of them: at equal cost, fewer registers."""
+    per = any(p.per for p in points)
+
+    def cost(p: Point) -> float:
+        if p.report is None:
+            return float("inf")
+        return p.cycles_per_element if per and p.cycles_per_element is not None else p.report.cycles_per_iter
+
+    found = min(points, key=cost, default=None)
+    return found if found is not None and found.report is not None else None
+
+
+def schedule_line(function: str, point: Point) -> str:
+    """`schedule kernel_MR6_NR2 = kernel(MR = 6, NR = 2)`: the point as a line of the file."""
+    name = "_".join([function, *(f"{n}{v}" for n, v in point.values.items())])
+    return f"schedule {name} = {function}({', '.join(f'{n} = {v}' for n, v in point.values.items())})"

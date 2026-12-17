@@ -24,8 +24,11 @@ passes took is in the report only."""
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
+import functools
 import math
+from collections.abc import Iterator
 from typing import TYPE_CHECKING
 
 from cpu_lang import syntax as s
@@ -57,9 +60,9 @@ def require(scope: Scope, p: s.OptPass, body: Body) -> tuple[Body, str]:
         key = c.uarch or scope.module.uarch or DEFAULTS[scope.target.name]
         if key not in UARCHS or UARCHS[key].isa != scope.target.name:
             raise OptError(f"{c} : cœur inconnu pour {scope.target.name}, '{key}'")
-        before = _simulated(scope, c, scope.written, UARCHS[key])
+        before = _as_written(scope, c, UARCHS[key])
         after = _simulated(scope, c, body, UARCHS[key])
-        text, held = _compared(c, before, after)
+        text, held = _compared(c, before, after, scope.costs)
         said.append(text)
         if not held:
             broken.append(text)
@@ -86,6 +89,7 @@ class _Loops:
             return sum(values)
         return min(values) if metric in GAINS else max(values)
 
+    @functools.cached_property
     def turns(self) -> int | None:
         """The turns of the first loop, when @data let the interpreter run all of them."""
         from cpu_lang.sim.interp import InterpError, execute  # noqa: PLC0415
@@ -98,6 +102,32 @@ class _Loops:
         except InterpError:
             return None
         return None if run.truncated else run.iterations
+
+
+_KEPT: dict[tuple[str, int, str, str], _Loops] = {}  # the scopes as written, during a search
+_searching = False
+
+
+@contextlib.contextmanager
+def same_source() -> Iterator[None]:
+    """Until the end: the file changes by its @opt lines only (exploreopt.py), a scope without
+    its passes is simulated once."""
+    global _searching  # noqa: PLW0603
+    _searching = True
+    try:
+        yield
+    finally:
+        _searching = False
+        _KEPT.clear()
+
+
+def _as_written(scope: Scope, c: s.Expect, ua: Uarch) -> _Loops:
+    if not _searching:
+        return _simulated(scope, c, scope.written, ua)
+    key = (scope.f.name, scope.line, str(c), ua.key)
+    if key not in _KEPT:
+        _KEPT[key] = _simulated(scope, c, scope.written, ua)
+    return _KEPT[key]
 
 
 def _simulated(scope: Scope, c: s.Expect, body: Body, ua: Uarch) -> _Loops:
@@ -136,7 +166,7 @@ def _marked(body: Body, c: s.Expect) -> tuple[Body, int]:
     return visit(body, inside=False), count
 
 
-def _compared(c: s.Expect, before: _Loops, after: _Loops) -> tuple[str, bool]:
+def _compared(c: s.Expect, before: _Loops, after: _Loops, costs: list[tuple[float, float]]) -> tuple[str, bool]:
     from cpu_lang.sim.analysis import _check  # noqa: PLC0415
 
     if c.metric == "carried" and (bad := next((r for r in after.results if r.word), None)) is not None:
@@ -146,10 +176,12 @@ def _compared(c: s.Expect, before: _Loops, after: _Loops) -> tuple[str, bool]:
     old, new = before.value(c.metric), after.value(c.metric)
     turns = ""
     if c.metric.endswith("_per_iter"):
-        a, b = before.turns(), after.turns()
+        a, b = before.turns, after.turns
         if a and b and a != b:  # a turn is no longer the same work
             new *= b / a
             turns = f" par tour d'origine ({b} tours au lieu de {a})"
+    if c.metric == "cycles_per_iter":
+        costs.append((new, old))
     text = f"{c} : {new:.2f}{turns}, sans les passes {old:.2f}"
     if c.op:
         return text, _check(new, c.op, c.value)

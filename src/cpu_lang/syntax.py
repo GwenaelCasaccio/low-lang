@@ -1089,6 +1089,7 @@ class Applied:
     done: bool
     effect: str
     after: tuple[Stmt, ...]  # the scope once the pass has run
+    cost: tuple[float, float] | None = None  # require(cycles_per_iter): with the passes, without them
     seconds: float = 0.0  # to run it: in the report only, never a condition
 
 

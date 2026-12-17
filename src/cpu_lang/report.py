@@ -11,6 +11,7 @@ from rich.table import Table
 from rich.text import Text
 
 from cpu_lang.bench import BenchResult, WholeResult
+from cpu_lang.explore import best
 from cpu_lang.ir import Diagnostic, Level, Program
 from cpu_lang.mca import McaResult
 
@@ -22,6 +23,7 @@ if TYPE_CHECKING:
     from cpu_lang.calibrate import Estimate
     from cpu_lang.equivalence import Compared
     from cpu_lang.explore import Point
+    from cpu_lang.exploreopt import Explored
     from cpu_lang.profile import Profile
     from cpu_lang.uarch.model import Uarch
 from cpu_lang.sim.analysis import USEFUL_HINT, LoopReport
@@ -762,12 +764,7 @@ def explore_table(function: str, points: list[Point], ua: Uarch) -> Table:
     t.add_column("registres", justify="right", style="dim")
     t.add_column("")
 
-    def cost(p: Point) -> float:
-        if p.report is None:
-            return float("inf")
-        return p.cycles_per_element if per and p.cycles_per_element is not None else p.report.cycles_per_iter
-
-    best = min(points, key=cost, default=None)  # first of the cheapest: at equal cost, fewer registers
+    cheapest = best(points)
     for p in points:
         values = [str(v) for v in p.values.values()]
         r = p.report
@@ -780,8 +777,23 @@ def explore_table(function: str, points: list[Point], ua: Uarch) -> Table:
         if per:
             row += [f"{p.per:g}" if p.per else "", f"{p.cycles_per_element:.3f}" if p.cycles_per_element else ""]
         row += [f"{b.kind} ({b.cycles:.2f})", f"{r.fused_uops:.3g}", f"{r.gpr_used} gpr · {r.vec_used} vec"]
-        mark = Text("◀ meilleur", style="bold green") if p is best and best.report is not None else Text("")
-        t.add_row(*row, mark, style="green" if p is best else "")
+        mark = Text("◀ meilleur", style="bold green") if p is cheapest else Text("")
+        t.add_row(*row, mark, style="green" if p is cheapest else "")
+    return t
+
+
+def passes_table(function: str, e: Explored, ua: Uarch, rows: int = 6) -> Table:
+    """The cheapest plans of one loop, beside the loop as written."""
+    title = f"passes de {function}, boucle ligne {e.loop} · {ua.name}"
+    t = Table(box=box.SIMPLE_HEAD, title=title, title_style="bold")
+    t.add_column("plan")
+    t.add_column("c/tour", justify="right")
+    t.add_column("")
+    t.add_row("sans passe", f"{e.written:.2f}", "" if e.best else Text("◀ rien de mieux", style="bold green"))
+    for p in e.plans[:rows]:
+        chosen = p is e.best
+        mark = Text("◀ meilleur", style="bold green") if chosen else ""
+        t.add_row(Text(str(p)), f"{p.cycles:.2f}", mark, style="green" if chosen else "")
     return t
 
 
