@@ -87,6 +87,8 @@ def _build_a64() -> dict[str, RegInfo]:
         for lanes, bits in (
             (".4s", 128),
             (".2d", 128),
+            (".1q", 128),  # pmull: one product of 128 bits, of two .1d
+            (".1d", 64),
             (".16b", 128),
             (".2s", 64),
             (".8h", 128),

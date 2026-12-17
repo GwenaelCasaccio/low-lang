@@ -29,6 +29,7 @@ from cpu_lang.sim.interp import (
     _signed,
     carry_overflow,
 )
+from cpu_lang.sim.vector import carryless
 
 TABLES_BASE = 0x30_0000  # jump tables: before the globals
 _CC = {"eq": "e", "ne": "ne", "lo": "b", "hs": "ae", "ls": "be", "hi": "a", "lt": "l", "ge": "ge", "le": "le",
@@ -456,6 +457,16 @@ class A64Machine(_Machine):
         if m == "tbl" and isinstance(src, RegOp) and isinstance(ops[2], RegOp):
             table, places = self.lanes(src, 1, False), self.lanes(ops[2], 1, False)
             return 1, tuple((table[k] if k < 16 else 0) if isinstance(k, int) else None for k in places)
+        if m == "ext" and isinstance(src, RegOp) and isinstance(ops[2], RegOp) and isinstance(ops[3], ImmOp):
+            at = ops[3].value
+            return 1, (*self.lanes(src, 1, False), *self.lanes(ops[2], 1, False))[at : at + 16]
+        if m == "pmull" and isinstance(src, RegOp) and isinstance(ops[2], RegOp):
+            pair = [self.lanes(o, 8, False)[0] for o in (src, ops[2])]
+            known = [x & MASK for x in pair if isinstance(x, int)]
+            if len(known) != 2:
+                return 8, (None, None)
+            r = carryless(*known)
+            return 8, (r & MASK, r >> 64)
         if m == "mvn" and isinstance(src, RegOp):
             got = _repack(self.vregs.get(src.info.canonical), 1)
             return None if got is None else (1, tuple(~v & 0xFF if isinstance(v, int) else None for v in got[1]))

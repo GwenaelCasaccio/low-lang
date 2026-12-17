@@ -101,7 +101,7 @@ _NARROW = {"16b": ("8h", "8b"), "4s": ("4s", "4h"), "2d": ("2d", "2s")}
 _PREFETCH = frozenset({"pldl1keep", "pldl2keep", "pldl1strm"})  # prfm: load, into L1 or L2, kept or passing
 _RAW = frozenset({"cmeq", "fcmeq", "fcmgt", "fcmge", "mvn", "and", "orr", "shrn", "ushr", "fmov", "rbit", "clz",
                   "rev", "cnt", "udot", "uaddw", "uaddw2", "saddw", "saddw2", "cmgt", "cmhi", "cmge", "cmhs", "bit",
-                  "umov", "tbl",
+                  "umov", "tbl", "ext", "pmull",
                   *(f"{s_}{m}{v}" for s_ in "su" for m in ("max", "min") for v in ("", "v"))})  # fmt: skip
 _INT_LANES = ("i32", "i64")
 # v > lim, a mask of float lanes: (instruction, operands swapped). != is fcmeq, then mvn
@@ -1928,6 +1928,14 @@ class _Fn:
             d, a, m = (f"{reg(op)[0]}.16b" for op in ops)
             text = f"tbl {d}, {{{a}}}, {m}"
             self.out.append(IrInstr("tbl", (RegOp(d), RegOp(a), RegOp(m)), self.line, text, origin=self.origin))
+        elif mnemonic == "ext":  # 16 bytes of a then b, from byte n on (x86: vpalignr d, b, a, n)
+            (d, _), (a, _), (b, _) = reg(ops[0]), reg(ops[1]), reg(ops[2])
+            if len(ops) != 4 or not isinstance(ops[3], s.Imm) or not 0 <= ops[3].value < 16:
+                raise self.fail("ext d, a, b, n : n, une constante de 0 à 15")
+            self.emit("ext", *(RegOp(f"{r}.16b") for r in (d, a, b)), ImmOp(ops[3].value))
+        elif mnemonic == "pmull":  # the low qwords, multiplied without carries (x86: vpclmulqdq d, a, b, 0)
+            (d, _), (a, _), (b, _) = reg(ops[0]), reg(ops[1]), reg(ops[2])
+            self.emit("pmull", RegOp(f"{d}.1q"), RegOp(f"{a}.1d"), RegOp(f"{b}.1d"))
         elif mnemonic == "umov":  # one lane into a general register
             (d, _), (a, _) = reg(ops[0]), reg(ops[1])
             assert isinstance(ops[2], s.Imm)
@@ -2694,6 +2702,8 @@ def generate(
         out.insert(2, "    .arch_extension rcpc  // ldapr: ARMv8.3 acquire load (the N2 has it)")
     if "udot" in firsts:
         out.insert(2, "    .arch_extension dotprod  // udot: ARMv8.2 (the N2 has it)")
+    if "pmull" in firsts:
+        out.insert(2, "    .arch_extension aes  // pmull on 64 bits: optional in ARMv8.0 (the N2 has it)")
     if firsts & LSE:
         out.insert(2, "    .arch_extension lse  // ldaddal, casal: ARMv8.1 atomics (the N2 has them)")
     out += [line.replace("@object", "%object") for line in codegen.data_sections(program.globals)]

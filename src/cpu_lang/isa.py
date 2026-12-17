@@ -193,7 +193,7 @@ TABLE: dict[str, Semantics] = {
     "vpcmpgtd": _AVX3,
     "vpcmpeqd": _sem(arity=(3,), ones_idiom=True),  # lane > lane (signed): all ones / zeros (masks of tail = mask)
     "vpcmpgtq": _AVX3,
-    "vpcmpeqb": _AVX3,  # byte == byte: 0xff / 0x00 (32 lanes in a ymm)
+    "vpcmpeqb": _sem(arity=(3,), ones_idiom=True),  # byte == byte: 0xff / 0x00 (32 lanes in a ymm)
     "vpcmpgtb": _AVX3,  # byte > byte (signed)
     "vpcmpeqq": _AVX3,
     "vpaddb": _AVX3,
@@ -203,6 +203,8 @@ TABLE: dict[str, Semantics] = {
     "vpandn": _AVX3,  # ~a & b
     "vandnps": _AVX3,
     "vpshufb": _AVX3,  # a byte table lookup per lane (16 entries): classification, nibble counts
+    "vpalignr": _sem(arity=(4,)),  # per 128-bit lane, a above b, shifted right by an immediate: 16 bytes of both
+    "vpclmulqdq": _sem(arity=(4,)),  # product without carries of two qwords (the immediate picks them): prefix xor
     "vpsadbw": _AVX3,  # sums of |a - b| over 8 bytes: byte sums (with b = 0)
     **{f"vp{op}{t}": _AVX3 for op in ("sll", "srl") for t in ("d", "q")},  # by an immediate (or xmm)
     "vpsrad": _AVX3,

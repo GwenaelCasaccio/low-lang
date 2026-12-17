@@ -1408,6 +1408,12 @@
    {"form": "VPADDQ (YMM, YMM, M256)", "operands": ["v256", "v256", "m256"], "operand_idx": [1, 2, 3], "flags_idx": [], "ports": "", "uops": 2, "slots": null, "throughput": 1.0, "latency": [{"from": 2, "to": 1, "reg": 1}, {"from": 3, "to": 1, "mem": 8, "upper_bound": ["mem", "addr"], "addr": 11}]},
    {"form": "VPADDQ (YMM, YMM, YMM)", "operands": ["v256", "v256", "v256"], "operand_idx": [1, 2, 3], "flags_idx": [], "ports": "", "uops": 2, "slots": null, "throughput": 0.67, "latency": [{"from": 2, "to": 1, "reg": 1}, {"from": 3, "to": 1, "reg": 1}]}
   ],
+  "vpalignr": [
+   {"form": "VPALIGNR (XMM, XMM, M128, I8)", "operands": ["v128", "v128", "m128", "i8"], "operand_idx": [1, 2, 3, 4], "flags_idx": [], "ports": "", "uops": 1, "slots": null, "throughput": 0.5, "latency": [{"from": 2, "to": 1, "reg": 1}, {"from": 3, "to": 1, "mem": 8, "upper_bound": ["mem", "addr"], "addr": 11}]},
+   {"form": "VPALIGNR (XMM, XMM, XMM, I8)", "operands": ["v128", "v128", "v128", "i8"], "operand_idx": [1, 2, 3, 4], "flags_idx": [], "ports": "", "uops": 1, "slots": null, "throughput": 0.33, "latency": [{"from": 2, "to": 1, "reg": 1}, {"from": 3, "to": 1, "reg": 1}]},
+   {"form": "VPALIGNR (YMM, YMM, M256, I8)", "operands": ["v256", "v256", "m256", "i8"], "operand_idx": [1, 2, 3, 4], "flags_idx": [], "ports": "", "uops": 2, "slots": null, "throughput": 1.0, "latency": [{"from": 2, "to": 1, "reg": 1}, {"from": 3, "to": 1, "mem": 9, "upper_bound": ["mem", "addr"], "addr": 11}]},
+   {"form": "VPALIGNR (YMM, YMM, YMM, I8)", "operands": ["v256", "v256", "v256", "i8"], "operand_idx": [1, 2, 3, 4], "flags_idx": [], "ports": "", "uops": 2, "slots": null, "throughput": 0.67, "latency": [{"from": 2, "to": 1, "reg": 1}, {"from": 3, "to": 1, "reg": 1}]}
+  ],
   "vpand": [
    {"form": "VPAND (XMM, XMM, M128)", "operands": ["v128", "v128", "m128"], "operand_idx": [1, 2, 3], "flags_idx": [], "ports": "", "uops": 1, "slots": null, "throughput": 0.5, "latency": [{"from": 2, "to": 1, "reg": 1}, {"from": 3, "to": 1, "mem": 8, "upper_bound": ["mem", "addr"], "addr": 11}]},
    {"form": "VPAND (XMM, XMM, XMM)", "operands": ["v128", "v128", "v128"], "operand_idx": [1, 2, 3], "flags_idx": [], "ports": "", "uops": 1, "slots": null, "throughput": 0.33, "latency": [{"from": 2, "to": 1, "reg": 1}, {"from": 3, "to": 1, "reg": 1}]},
@@ -1443,6 +1449,12 @@
    {"form": "VPBROADCASTQ (XMM, XMM)", "operands": ["v128", "v64"], "operand_idx": [1, 2], "flags_idx": [], "ports": "", "uops": 1, "slots": null, "throughput": 0.33, "latency": [{"from": 2, "to": 1, "reg": 1}]},
    {"form": "VPBROADCASTQ (YMM, M64)", "operands": ["v256", "m64"], "operand_idx": [1, 2], "flags_idx": [], "ports": "", "uops": 2, "slots": null, "throughput": 0.5, "latency": [{"from": 2, "to": 1, "mem": 7, "upper_bound": ["mem", "addr"], "addr": 9}]},
    {"form": "VPBROADCASTQ (YMM, XMM)", "operands": ["v256", "v64"], "operand_idx": [1, 2], "flags_idx": [], "ports": "", "uops": 2, "slots": null, "throughput": 0.67, "latency": [{"from": 2, "to": 1, "reg": 1}]}
+  ],
+  "vpclmulqdq": [
+   {"form": "VPCLMULQDQ (XMM, XMM, M128, I8)", "operands": ["v128", "v128", "m128", "i8"], "operand_idx": [1, 2, 3, 4], "flags_idx": [], "ports": "", "uops": 1, "slots": null, "throughput": 1.0, "latency": [{"from": 2, "to": 1, "reg": 4}, {"from": 3, "to": 1, "mem": 11, "upper_bound": ["mem", "addr"], "addr": 14}]},
+   {"form": "VPCLMULQDQ (XMM, XMM, XMM, I8)", "operands": ["v128", "v128", "v128", "i8"], "operand_idx": [1, 2, 3, 4], "flags_idx": [], "ports": "", "uops": 1, "slots": null, "throughput": 1.0, "latency": [{"from": 2, "to": 1, "reg": 4}, {"from": 3, "to": 1, "reg": 4}]},
+   {"form": "VPCLMULQDQ (YMM, YMM, M256, I8)", "operands": ["v256", "v256", "m256", "i8"], "operand_idx": [1, 2, 3, 4], "flags_idx": [], "ports": "", "uops": 2, "slots": null, "throughput": 2.0, "latency": [{"from": 2, "to": 1, "reg": 4}, {"from": 3, "to": 1, "mem": 12, "upper_bound": ["mem", "addr"], "addr": 14}]},
+   {"form": "VPCLMULQDQ (YMM, YMM, YMM, I8)", "operands": ["v256", "v256", "v256", "i8"], "operand_idx": [1, 2, 3, 4], "flags_idx": [], "ports": "", "uops": 2, "slots": null, "throughput": 2.0, "latency": [{"from": 2, "to": 1, "reg": 4}, {"from": 3, "to": 1, "reg": 4}]}
   ],
   "vpcmpeqb": [
    {"form": "VPCMPEQB (XMM, XMM, M128)", "operands": ["v128", "v128", "m128"], "operand_idx": [1, 2, 3], "flags_idx": [], "ports": "", "uops": 1, "slots": null, "throughput": 0.5, "latency": [{"from": 2, "to": 1, "reg": 1}, {"from": 3, "to": 1, "mem": 8, "upper_bound": ["mem", "addr"], "addr": 11}]},

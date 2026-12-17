@@ -380,6 +380,7 @@ class _Machine:
     def set_float(self, reg: str, value: float) -> None:
         """A float parameter given by @data: in the first lane of its register."""
         self.vec.regs[reg] = (value,)
+        self.vec.sizes.pop(reg, None)  # read as the instruction wants it: f32 or f64
 
     # --- what the execution loop asks ------------------------------------------
     def accesses_of(self, instr: IrInstr) -> list[tuple[int, int, bool]]:
