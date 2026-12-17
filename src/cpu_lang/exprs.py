@@ -3970,6 +3970,18 @@ class Lowerer:
             raise self.fail(f"'{stmt}': un pointeur typé avance d'une constante ou d'une variable (+= n)")
         return s.Assign(stmt.target, stmt.op, s.Imm(stmt.value.value * ELEM_SIZE[elem]), stmt.line)
 
+    def held_low(self, value: s.Expr) -> RegOp | None:
+        """The register whose low bits are the narrow value to store: an integer variable, or its
+        conversion to a type at least as wide as the element, u32(x): the store cuts it by itself."""
+        if isinstance(value, s.Convert) and TYPES[value.kind].cls is RegClass.GPR:
+            if TYPES[value.kind].width < self.type.width:
+                return None
+            value = value.arg
+        if not isinstance(value, s.Name) or value.ident in self.fn.arrays or value.ident in self.fn.spills:
+            return None
+        t = self.fn.types.get(value.ident)
+        return self.reg(value) if t is not None and t.cls is RegClass.GPR else None
+
     def store(self, stmt: s.Assign, value: s.Expr) -> None:
         # Index, Masked: replaced in assign(); Values: sema; Chained: conditions.py
         assert not isinstance(stmt.target, (s.Index, s.Masked, s.Values, s.Chained))
@@ -3990,6 +4002,9 @@ class Lowerer:
             element = stmt.target in self.narrow
             if element and isinstance(rhs, s.Imm) and not stmt.op:
                 self.raw("mov", mem, ImmOp(rhs.value & ((1 << self.type.width) - 1)))
+                return
+            if element and (held := self.held_low(value)) is not None:
+                self.raw("mov", mem, RegOp(sized(held.info.canonical, RegClass.GPR, self.type.width)))
                 return
             tmp = self.temp()
             self.gen_typed(value, tmp)
