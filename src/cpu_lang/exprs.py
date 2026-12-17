@@ -1682,8 +1682,8 @@ def live_ranges(f: s.Function, noreturn: frozenset[str] = frozenset()) -> LiveRa
     that touches a loop covers the whole loop (the value may come back by the back-edge),
     unless the variable is not used before the loop and, in the loop, is first written by a
     statement that runs at every iteration, or each time its other uses do (the same branch of
-    an if, of a match), and the loop has no break or continue of its own (they could skip that
-    write): then each iteration starts it afresh.
+    an if, of a match), and, when the loop has a break or a continue of its own (they could skip
+    that write), it is not read after the loop: then each iteration starts it afresh.
     A `jmp` to a label further down (what @inline makes of a return in a loop) skips statements,
     like a break out of every loop around it: the ranges, intervals of positions, still hold.
     None when the function has any other jump: every variable is then live everywhere."""
@@ -1827,7 +1827,9 @@ def live_ranges(f: s.Function, noreturn: frozenset[str] = frozenset()) -> LiveRa
 
     def fresh_each_iteration(occ: list[tuple[int, bool, tuple[int, ...]]], loop: int) -> bool:
         start, end = loops[loop]
-        if loop in jumpy or any(p < start or (p > end and loop in left) for p, _, _ in occ):
+        # a break or a continue (like a jmp out) may skip the write: only a value read after the loop
+        # can then come from an earlier iteration
+        if any(p < start or (p > end and (loop in left or loop in jumpy)) for p, _, _ in occ):
             return False
         inside = [o for o in occ if start <= o[0] <= end]
         if not inside:
