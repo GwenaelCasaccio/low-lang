@@ -33,6 +33,7 @@ The catalogue:
 from __future__ import annotations
 
 import collections
+import contextlib
 import dataclasses
 import itertools
 import re
@@ -423,10 +424,13 @@ def _flatten(scope: Scope, p: s.OptPass, body: Body) -> tuple[Body, str]:
     if len(p.args) != 1 or not isinstance(p.args[0], s.Name) or p.limits:
         raise OptError("le nom d'un itérateur, une struct locale, flatten(it)")
     v = p.args[0].ident
-    body, copied = optflat.expand(scope, v, body)
+    body, copied, others = optflat.expand(scope, v, body)
     if not copied:
         raise OptError(f"aucune boucle while (var x = next(&{v})) dans la portée, ni if (var x = next(&{v}))")
     body, held = _sroa(scope, p, body)
+    for name in others:  # a result, a struct of a copy: in memory when something else needs its address
+        with contextlib.suppress(OptError):
+            body, _ = _sroa(scope, dataclasses.replace(p, args=(s.Name(name),)), body)
     shown = ", ".join(f"{n} recopiée {k} fois" for n, k in collections.Counter(copied).items())
     return optflat.tidy(scope, body), f"{shown} ; {held}"
 

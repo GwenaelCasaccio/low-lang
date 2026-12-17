@@ -2310,16 +2310,19 @@ toute sa profondeur :
 while (var x = next(&it)) { t ^= x }
 ```
 
-Fusion de deux tableaux triés, en cycles par tour sur Golden Cove :
+Une struct rendue (`Option<Token>`) se fond aussi : ses champs deviennent des variables. Cycles par
+élément, mesurés sur Golden Cove avec les compteurs du processeur :
 
-| Version | Simulé | Mesuré |
-|---|---|---|
-| un appel par tour | 5,52 | 4,00 |
-| `@opt(flatten(it))` | 1,99 | 1,75 |
-| trois boucles écrites à la main | 2,00 | 1,50 |
+| | un appel par tour | `@opt(flatten(it))` | à la main |
+|---|---|---|---|
+| Lexeur, 4 Ko | 23,1 | 11,7 | 10,1 |
+| Lexeur, 1 Mo | 56,7 | 47,3 | 48,3 |
+| Fusion, 2 × 2048 valeurs | 6,0 à 6,9 | 3,6 | 6,9 |
+| Fusion, 2 × 131072 valeurs | 20,3 | 16,0 | 15,1 |
 
-Un `@cold` dans `next`, devant le cas « l'autre tableau est fini », vaut ici un cycle par tour simulé. Un
-itérateur qui rend une struct en mémoire (`Option<Token>`) est encore refusé.
+Sur les entrées longues, la mauvaise prédiction des branchements domine (1,5 par jeton, 0,5 par valeur) :
+fondre l'itérateur ne l'enlève pas. Les entrées courtes, rejouées, sont apprises par le prédicteur. Un
+`@cold` dans `next`, devant le cas « l'autre tableau est fini », vaut un cycle par tour simulé.
 
 ### Une adresse locale ne sort pas de sa fonction
 
