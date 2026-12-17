@@ -27,7 +27,7 @@ import os
 import struct
 from dataclasses import dataclass, field
 
-from cpu_lang import codegen, exprs, isa, views
+from cpu_lang import boolflags, codegen, exprs, isa, views
 from cpu_lang import sema as sema_checks
 from cpu_lang import syntax as s
 from cpu_lang.exprs import ELEM_SIZE, STRUCTS, TYPES, Type
@@ -2553,6 +2553,7 @@ def lower(
     fn.out[:] = _tail_epilogues(fn.out, epilogue)  # in place: the list is the body of the IrFunction
     if frame == 0:
         _direct_returns(fn.out, f".L{f.name}_ret")
+    boolflags.reuse(fn.out, a64=True)
     if fn.trap_used:  # the overflow trap: SIGTRAP
         fn.place(f".L{f.name}_overflow")
         fn.emit("brk", ImmOp(1))
