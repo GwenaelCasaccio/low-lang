@@ -10,6 +10,8 @@ a diff of the source, applied with `--apply N`. Among them:
   - `tail` on a `return f(x)` that can be a tail call (tailcall.py): to the function itself, the
     recursion becomes a loop (no loop before to compare with: the loop's cost is shown); to
     another function, a jmp instead of call + ret (the gain: that of the loops calling it).
+  - one line above a loop, `@opt(licm, strength_reduce)`: the passes of opt.py that apply to it, the
+    loop left as it is written.
 
 Each rewrite is compiled and its loops simulated beside those of the source as written: the gain
 is that of the model. Then it is checked on the machine: the file's tests, and each function
@@ -2122,6 +2124,45 @@ def strength_reductions(module: s.Module, lines: list[str]) -> Iterator[Rewrite]
                 yield tested
 
 
+NAMED = ("licm", "cse", "strength_reduce", "lftr")  # the passes of @opt that do what is proposed here
+
+
+def named_passes(module: s.Module, lines: list[str], path: Path, ua: Uarch, original: Compiled) -> Iterator[Rewrite]:
+    """The same gains without rewriting the loop: one line above it, `@opt(licm, strength_reduce)`.
+    The passes are tried on each nest of loops; those that apply are named. `if_convert` is
+    proposed where the simulated predictor misses, as if_conversions does."""
+    for f in _own_functions(module):
+        if any(isinstance(n, s.OptMode) for n in _nodes(f.body)):
+            continue  # its passes are chosen already
+        inside = {id(x) for loop in _loops(f.body) for x in _loops(loop.body)}
+        for loop in _loops(f.body):
+            if id(loop) in inside:
+                continue
+            missed = max(original.misses.get((f.name, x.line), 0.0) for x in (loop, *_loops(loop.body)))
+            for tried in (NAMED, ("if_convert",) if missed >= MISSED else ()):
+                above = _indent(lines[loop.line - 1]) + "@opt({})"
+                wanted = above.format(", ".join(f"try({p})" for p in tried))
+                said = _applied(_edit(lines, {}, {loop.line: [wanted]}), path, ua, f.name) if tried else {}
+                if not said:
+                    continue
+                text = _edit(lines, {}, {loop.line: [above.format(", ".join(said))]})
+                what = re.sub(r" \(boucle ligne \d+\)", "", " ; ".join(said.values()))
+                title = f"@opt({', '.join(said)}) au-dessus de la boucle ligne {loop.line} : {what}"
+                yield Rewrite("annotation", title, f.name, text, [loop.line])
+
+
+def _applied(text: str, path: Path, ua: Uarch, function: str) -> dict[str, str]:
+    """pass -> what it did, for the passes of @opt that could be applied to a function."""
+    try:
+        module = parser.parse(text, expand=False, base=path.parent)
+        machine = select(module.target, None)
+        module, _ = parser.select_variants(module, variants.Machine(machine.name, ua.key))
+        program, _ = sema.analyze(parser.expand_module(module), avx512=ua.avx512, target=machine)
+    except parser.ParseError:
+        return {}
+    return {a.what: a.effect for a in program.applied if a.done and a.function == function}
+
+
 def _computations(e: object, kinds: dict[str, str]) -> list[s.Expr]:
     """The pure computations inside e, the operations within them included (`a * b` in
     `a * b + 1`): candidates to be shared."""
@@ -3503,6 +3544,7 @@ def evaluate(path: Path, ua: Uarch, *, kinds: set[str] | None = None) -> list[Ad
         *dead_code(module, lines),
         *divisions(module, lines),
         *prefetches(module, lines, original, ua),
+        *named_passes(module, lines, path, ua, original),
     ]
     found = [r for r in found if kinds is None or r.kind in kinds]
     tests = _outcomes(path, text) if module.tests else None

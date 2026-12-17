@@ -1519,6 +1519,10 @@ $ cpu-lang advise examples/advise.cl
 ```
 
 - **Les réécritures** :
+  - **une annotation** : une seule ligne au-dessus de la boucle, qui reste écrite comme elle est. advise essaie
+    les passes de `@opt` (`licm`, `cse`, `strength_reduce`, `lftr`, et `if_convert` là où le prédicteur simulé
+    se trompe) et nomme celles qui s'appliquent : `@opt(licm, cse, strength_reduce)`. Rien n'est proposé
+    dans une fonction qui a déjà un `@opt` ;
   - **un invariant de boucle** : un calcul dont aucune variable ne change dans la boucle est
     fait une fois, avant elle. Seulement `+ - * & | ^ << >> min max` et les conversions : une
     division pourrait faire planter le programme avant une boucle qui ne tourne jamais.
