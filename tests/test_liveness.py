@@ -95,3 +95,40 @@ def _slot(text: str) -> MemOp:
     """'[rsp - 8] (pile)' -> its memory operand."""
     disp = int(text.split("rsp", 1)[1].split("]", 1)[0].replace(" ", "") or 0)
     return MemOp("rsp", None, 1, disp, "qword")
+
+
+BRANCH = """    var i: u64 = 0
+    while (i < n) {
+        if (p[i] != 0) {
+            var t: u64 = p[i]
+            t += 1
+            r += t
+        } else {
+            %s
+        }
+        i += 1
+    }
+    return r
+"""
+
+
+def test_a_variable_of_one_branch_lives_only_there() -> None:
+    """Written first each time its branch runs: it does not hold a register around the loop."""
+    f = parser.parse("fn f(p: ptr<u64>, n: u64) -> u64 {\n    var r: u64 = 0\n" + BRANCH % "r += 2" + "}\n").functions[
+        0
+    ]
+    lr = live_ranges(f)
+    assert lr is not None
+    (lo, hi), (start, end) = lr.ranges["t"], lr.ranges["i"]
+    assert hi - lo == 2 and start < lo and hi < end
+
+
+def test_a_variable_read_by_the_other_branch_comes_back() -> None:
+    """The else may read what an earlier turn wrote: live around the loop."""
+    body = BRANCH.replace("var t: u64 = p[i]", "t = p[i]") % "r += t"
+    f = parser.parse(
+        "fn f(p: ptr<u64>, n: u64) -> u64 {\n    var r: u64 = 0\n    var t: u64\n" + body + "}\n"
+    ).functions[0]
+    lr = live_ranges(f)
+    assert lr is not None
+    assert lr.ranges["t"][1] - lr.ranges["t"][0] > 6

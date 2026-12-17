@@ -1680,8 +1680,9 @@ def live_ranges(f: s.Function, noreturn: frozenset[str] = frozenset()) -> LiveRa
     """Where each variable is live, on the statements in order (one position each). A range
     that touches a loop covers the whole loop (the value may come back by the back-edge),
     unless the variable is not used before the loop and, in the loop, is first written by a
-    statement that runs at every iteration (not under an if), and the loop has no break or
-    continue of its own (they could skip that write): then each iteration starts it afresh.
+    statement that runs at every iteration, or each time its other uses do (the same branch of
+    an if, of a match), and the loop has no break or continue of its own (they could skip that
+    write): then each iteration starts it afresh.
     A `jmp` to a label further down (what @inline makes of a return in a loop) skips statements,
     like a break out of every loop around it: the ranges, intervals of positions, still hold.
     None when the function has any other jump: every variable is then live everywhere."""
@@ -1802,16 +1803,20 @@ def live_ranges(f: s.Function, noreturn: frozenset[str] = frozenset()) -> LiveRa
                     if not visit(then):
                         return False
                     cold -= is_cold
+                    ids += 1
+                    path[-1] = ids  # the else is another place: what one branch writes, it does not see
                     if not visit(orelse):
                         return False
                     path.pop()
                 case s.Match(value=value, arms=arms):  # like an if with several branches
                     touch(_names(value))
-                    ids += 1
-                    path.append(ids)
+                    path.append(0)
                     pos += 1
-                    if not all(visit(a.body) for a in arms):
-                        return False
+                    for a in arms:
+                        ids += 1
+                        path[-1] = ids
+                        if not visit(a.body):
+                            return False
                     path.pop()
             pos += 1
         return True
@@ -1829,8 +1834,12 @@ def live_ranges(f: s.Function, noreturn: frozenset[str] = frozenset()) -> LiveRa
         p0, write, where = min(inside)
         if not write or any(p == p0 and not w for p, w, _ in inside):
             return False
-        below = where[where.index(loop) + 1 :] if loop in where else ()
-        return all(k in loops for k in below)  # reached through do-while bodies only (no if)
+        if loop not in where:
+            return True
+        # under an if: only when every other use is in the same branch, so after the same write
+        # (do-while bodies run at least once: no condition)
+        branch = max((k for k in range(where.index(loop) + 1, len(where)) if where[k] not in loops), default=-1) + 1
+        return all(at[:branch] == where[:branch] for _, _, at in inside)
 
     ranges: dict[str, tuple[int, int]] = {}
     for n, at in declared.items():
