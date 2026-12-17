@@ -108,9 +108,11 @@ class MemoryProfile:
     def false_sharing_per_iter(self) -> float:
         return self.false_shared / max(1, self.iterations)
 
-    # store -> load through memory at computed addresses: (iteration, load idx) -> (iteration of
-    # the store, store idx, the store covers every byte of the load: forwarded, else a stall)
-    forwards: dict[tuple[int, int], tuple[int, int, bool]] = field(default_factory=dict)
+    # store -> load through memory at computed addresses: (iteration, load idx, rank) -> (iteration
+    # of the store, store idx, its rank, the store covers every byte of the load: forwarded, else a
+    # stall). The rank counts the executions of an instruction in one iteration: an inner loop runs
+    # it many times, each reads what another store wrote
+    forwards: dict[tuple[int, int, int], tuple[int, int, int, bool]] = field(default_factory=dict)
     forwarded: int = 0  # loads served by an older store in flight (whole run)
     forward_fails: int = 0  # loads partly covered by an older store: no forwarding
 
@@ -122,14 +124,15 @@ class MemoryProfile:
     def forward_fails_per_iter(self) -> float:
         return self.forward_fails / max(1, self.iterations)
 
-    def forward_of(self, iteration: int, idx: int) -> tuple[int, int, bool] | None:
-        """The store a load of the pipeline's `iteration` waits for, in pipeline iterations."""
+    def forward_of(self, iteration: int, idx: int, rank: int = 0) -> tuple[int, int, int, bool] | None:
+        """The store the load idx waits for, the `rank`-th time the pipeline's `iteration` runs it:
+        (its iteration, in pipeline iterations, its idx, its rank, it covers the load)."""
         span = max(1, min(self.iterations, len(self.window_iterations)))
         it = self.window_start + (iteration + self.phase) % span
-        hit = self.forwards.get((it, idx))
+        hit = self.forwards.get((it, idx, rank))
         if hit is None:
             return None
-        return iteration - (it - hit[0]), hit[1], hit[2]
+        return iteration - (it - hit[0]), *hit[1:]
 
     @property
     def dtlb_misses_per_iter(self) -> float:
@@ -189,14 +192,26 @@ def max_iterations_for(loop: IrLoop) -> int:
 
 def _accesses(
     fn: IrFunction, loop: IrLoop, data: dict[str, int], max_iterations: int, run: Execution | None
-) -> tuple[list[tuple[int, int, int, int, bool]] | AffinePlan, int, bool]:
+) -> tuple[list[tuple[int, int, int, int, bool]] | AffinePlan, int, bool, Execution | None]:
+    """The accesses, the bytes they touch, whether they stop before the loop's end, and the
+    execution they come from (None: affine addresses, each instruction once per iteration)."""
     plan = affine_plan(fn, loop, data, max_iterations) if run is None else None
     if plan is not None:
-        return plan, plan.footprint_estimate(), plan.truncated
+        return plan, plan.footprint_estimate(), plan.truncated, None
     if run is None:
         run = execute(fn, loop, data, max_iterations)
     acc = run.accesses
-    return acc, len({a[2] // LINE for a in acc}) * LINE, run.truncated
+    return acc, len({a[2] // LINE for a in acc}) * LINE, run.truncated, run
+
+
+def _per_execution(run: Execution) -> dict[tuple[int, bool], int]:
+    """(idx, store) -> accesses one execution of the instruction makes: 1, or the lanes of a gather."""
+    runs: Counter[int] = Counter()
+    for path, times in Counter(run.paths).items():
+        for idx in path:
+            runs[idx] += times
+    made = Counter((a[1], a[4]) for a in run.accesses)
+    return {key: max(1, round(n / max(1, runs[key[0]]))) for key, n in made.items()}
 
 
 def profile(
@@ -219,7 +234,7 @@ def profile(
     hierarchy = Hierarchy(caches, prefetch=prefetch, next_page=ua.next_page_prefetch)
     tlb = Tlb(ua.dtlb, page) if ua.dtlb is not None else None
     names = [s.name for s in ua.caches] + ["DRAM"]
-    source, estimate, truncated = _accesses(fn, loop, data, max_iterations, run)
+    source, estimate, truncated, executed = _accesses(fn, loop, data, max_iterations, run)
 
     def stream() -> Iterator[tuple[int, int, int, int, bool]]:
         return source.accesses() if isinstance(source, AffinePlan) else iter(source)
@@ -263,8 +278,9 @@ def profile(
     per_instr: dict[int, Counter[int]] = {}
     window: dict[tuple[int, int], int] = {}
     access = hierarchy.access
-    # accesses a store stays in flight: the ROB's instructions, at the loop's share of memory
-    # instructions (counted in accesses, not iterations: an iteration of an outer loop is long)
+    # accesses a store stays in flight: the ROB's instructions, at the share of memory accesses
+    # (counted in accesses, not iterations: an iteration of an outer loop is long) among the
+    # instructions executed: those of the inner loop weigh more than the rest of the code
     code = loop.instrs()
     locked = {k for k, i in enumerate(code) if is_locked(i)}
     atomics = {k for k, i in enumerate(code) if is_atomic(i)}
@@ -275,15 +291,23 @@ def profile(
     section_lines: set[int] = set()
     with_memory = sum(1 for i in code if i.mnemonic != "lea" and any(isinstance(o, MemOp) for o in i.operands))
     in_flight = max(1, ua.rob_size * max(1, with_memory) // max(1, len(code)))
+    if executed is not None and (total := sum(map(len, executed.paths))):
+        in_flight = max(1, ua.rob_size * len(executed.accesses) // total)
+    per_execution = _per_execution(executed) if executed is not None else {}
+    ranks: Counter[tuple[int, bool]] = Counter()  # (idx, store) -> its accesses so far in this iteration
     recent: dict[int, deque[tuple[int, int, int, int]]] = {}  # line of the 4 KiB page -> (seq, idx, addr, size)
-    written: dict[int, deque[tuple[int, int, int, int, int]]] = {}  # line -> (seq, it, idx, addr, size) in flight
-    forwards: dict[tuple[int, int], tuple[int, int, bool]] = {}
+    written: _Written = {}
+    forwards: dict[tuple[int, int, int], tuple[int, int, int, bool]] = {}
     contended_at: set[tuple[int, int]] = set()
     raced_at: set[tuple[int, int]] = set()
     loaded: set[tuple[int, int]] = set()  # (iteration, line) a plain load read
     reloaded_at: set[tuple[int, int]] = set()
     for seq, (it, idx, address, size, store) in enumerate(stream()):
+        if it != last_it:
+            ranks.clear()
         last_it = it
+        rank = ranks[(idx, store)] // per_execution.get((idx, store), 1) if per_execution else 0
+        ranks[(idx, store)] += 1
         level = access(address, size, store)
         coherence_wait = False
         page_set.add(address // page)
@@ -336,18 +360,17 @@ def profile(
             for key in {(address % PAGE) // LINE, ((address + size - 1) % PAGE) // LINE}:
                 recent.setdefault(key, deque()).append((seq, idx, address, size))
             for key in {address // LINE, (address + size - 1) // LINE}:
-                written.setdefault(key, deque()).append((seq, it, idx, address, size))
+                written.setdefault(key, deque()).append((seq, it, idx, rank, address, size))
             continue
         if written:
             src = _forwarding(written, seq, address, size, in_flight)
             if src is not None:
-                s_it, s_idx, full = src
-                if full:
+                if src[3]:
                     prof.forwarded += 1
                 else:
                     prof.forward_fails += 1
-                forwards[(it, idx)] = (s_it, s_idx, full)
-                coherence_wait = coherence_wait and not full  # served by its own store buffer
+                forwards[(it, idx, rank)] = src
+                coherence_wait = coherence_wait and not src[3]  # served by its own store buffer
         if coherence_wait and not siblings:
             extra += ua.coherence_latency  # the line comes back from the core that modified it
         per_instr.setdefault(idx, Counter())[level] += 1
@@ -414,26 +437,30 @@ def shared_bound(ua: Uarch, prof: MemoryProfile) -> tuple[float, str]:
     return best, label
 
 
+# line -> the stores in flight that wrote it: (seq, iteration, idx, rank, address, size)
+type _Written = dict[int, deque[tuple[int, int, int, int, int, int]]]
+
+
 def _forwarding(
-    written: dict[int, deque[tuple[int, int, int, int, int]]], seq: int, address: int, size: int, in_flight: int
-) -> tuple[int, int, bool] | None:
+    written: _Written, seq: int, address: int, size: int, in_flight: int
+) -> tuple[int, int, int, bool] | None:
     """The youngest store still in flight that wrote some byte of the load: (its iteration, its
-    idx, it covers the whole load). A store that covers it forwards its data (the load waits
+    idx, its rank, it covers the whole load). A store that covers it forwards its data (the load waits
     for the store data, not for the cache); a partial overlap cannot be forwarded."""
-    best: tuple[int, int, int, bool] | None = None
+    best: tuple[int, int, int, int, bool] | None = None
     for key in {address // LINE, (address + size - 1) // LINE}:
         queue = written.get(key)
         if not queue:
             continue
         while queue and queue[0][0] < seq - in_flight:
             queue.popleft()
-        for s_seq, s_it, s_idx, s_addr, s_size in reversed(queue):
+        for s_seq, s_it, s_idx, s_rank, s_addr, s_size in reversed(queue):
             if s_addr < address + size and address < s_addr + s_size:
                 if best is None or s_seq > best[0]:
                     full = s_addr <= address and address + size <= s_addr + s_size
-                    best = (s_seq, s_it, s_idx, full)
+                    best = (s_seq, s_it, s_idx, s_rank, full)
                 break
-    return (best[1], best[2], best[3]) if best is not None else None
+    return best[1:] if best is not None else None
 
 
 def _aliased(
