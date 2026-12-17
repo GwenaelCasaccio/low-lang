@@ -1895,7 +1895,7 @@ def _x86(module: s.Module, diags: list[Diagnostic], avx512: bool) -> tuple[Progr
         allocated = {v: r for v, r in fn.alloc.registers.items() if fn.names.get(v) == r}
         allocated |= {v: f"{fn.spills[v]} (pile)".split(" ", 1)[1] for v in fn.alloc.spills if v in fn.spills}
         body = products.one_multiplication(body)
-        unmade = boolflags.reuse(body, fn.alloc.saved)
+        unmade = boolflags.reuse(f, body, signatures, fn.alloc.saved)
         if fn.alloc.frame:
             body = _with_frame(body, fn.alloc.frame, f.line)
         if fn.alloc.saved:
