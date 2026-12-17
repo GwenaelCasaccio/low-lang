@@ -44,6 +44,12 @@ class _OverflowAttr:
 
 
 @dataclass(frozen=True)
+class _Budget:
+    limits: tuple[s.Limit, ...]
+    line: int
+
+
+@dataclass(frozen=True)
 class _OptAttr:
     passes: tuple[s.OptPass, ...]
 
@@ -490,6 +496,10 @@ class _ToSyntax(Transformer[Token, s.Module]):
                 module.imports.append((item.name, item.line, item.alias))
             elif isinstance(item, s.Test):
                 module.tests.append(item)
+            elif isinstance(item, _Budget):
+                if module.budget:
+                    raise ParseError("@opt_budget : un seul par fichier", item.line, 1)
+                module.budget = item.limits
             elif isinstance(item, s.Distinct):
                 module.distincts.append(item)
             elif isinstance(item, s.Interface):
@@ -790,6 +800,29 @@ class _ToSyntax(Transformer[Token, s.Module]):
             s.Name(a.name) if variable and not (a.args or a.limits) else a for a in given if isinstance(a, s.OptPass)
         )
         return s.OptPass(str(name), args, tuple(a for a in given if isinstance(a, tuple)))
+
+    def opt_require(self, meta: Meta, ch: list[s.Expect]) -> s.OptPass:
+        return s.OptPass("require", contracts=tuple(ch))
+
+    def contract(self, meta: Meta, ch: list[Token | None]) -> s.Expect:
+        core, metric, arg, *rest = ch
+        op, value = rest if len(rest) == 2 else (None, None)
+        e = s.Expect(str(metric), str(op or ""), 0.0, meta.line, uarch=str(core or ""), arg=str(arg or ""))
+        if value is None:  # no worse than without the passes
+            return e
+        if value.type == "NAME":
+            return dataclasses.replace(e, word=str(value))
+        return dataclasses.replace(e, value=float(value))
+
+    def opt_most(self, meta: Meta, ch: list[Token]) -> s.Limit:
+        name, op, size = (str(c) for c in ch)
+        if name not in ("code_bytes", "statements") or op not in ("<", "<="):
+            raise ParseError(f"@opt_budget({name} {op} {size}) : code_bytes ou statements, avec <= ou <",
+                             meta.line, meta.column)  # fmt: skip
+        return s.Limit(name, op, int(size.strip("+%")), size.startswith("+"), meta.line)
+
+    def opt_budget(self, meta: Meta, ch: list[s.Limit]) -> _Budget:
+        return _Budget(tuple(ch), meta.line)
 
     def opt_limit(self, meta: Meta, ch: list[Token]) -> tuple[str, str, int]:
         return str(ch[0]), str(ch[1]), _int(ch[2])

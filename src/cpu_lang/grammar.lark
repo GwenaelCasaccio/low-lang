@@ -1,7 +1,7 @@
 // cpu-lang grammar (LALR). Newlines terminate statements.
 
 start: _NL? (target_decl | import_decl | function | schedule | global_decl | struct_decl | union_decl | enum_decl
-            | extern_decl | test_decl | distinct_decl | interface_decl | impl_decl)*
+            | extern_decl | test_decl | distinct_decl | interface_decl | impl_decl | opt_budget)*
 
 // interface Shape { fn area(p: ptr<Self>, i: u64) -> f64 }: methods a type implements (generics.py)
 // interface Iterator(comptime T: type) { fn next(it: mut ptr<Self>) -> Option<T> }: impl Iterator<u64> for Merge
@@ -95,6 +95,13 @@ comptime_attr: "@comptime" _NL
 opt_attr: "@opt" "(" opt_pass ("," opt_pass)* ")" _NL
 _OPT.2: /opt(?=[ \t]*\()/  // a variable may be called opt
 opt_pass: NAME ("(" opt_arg ("," opt_arg)* ")")?
+        | _REQUIRE "(" contract ("," contract)* ")" -> opt_require  // require(cycles_per_iter <= 2.5), optrequire.py
+_REQUIRE.2: /require(?=[ \t]*\()/
+contract: [NAME ":"] NAME ["(" NAME ")"] [CMPOP (NUMBER | NAME)]
+// @opt_budget(code_bytes <= +10%, statements <= 400), once: what the passes of the module may add
+opt_budget: "@opt_budget" "(" opt_most ("," opt_most)* ")" _NL
+opt_most: NAME CMPOP OPT_SIZE
+OPT_SIZE.2: /\+[0-9]+%|[0-9]+/
 ?opt_arg: opt_pass
         | NAME CMPOP INT -> opt_limit           // inline(next, depth <= 3, bytes <= 512)
 // @entry fn _start(argc: u64, argv: ptr<ptr<u8>>): where the kernel starts the program, without the libc

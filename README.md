@@ -2339,6 +2339,7 @@ ce qu'elle a fait, et le code de la portée après elle. Les portées intérieur
 | `if_convert` | les `if` de la portée deviennent des sélections (`cmov`, `csel`) : les deux valeurs sont calculées, le test choisit | un bras fait plus qu'affecter des entiers ou des pointeurs, ou calcule ce qui peut planter (division, lecture que le test ne fait pas) |
 | `fuse` | des boucles à la suite sur les mêmes tours n'en font plus qu'une | l'une utilise une variable de l'autre, ou un élément écrit à un autre tour |
 | `fission` | une boucle en plusieurs, une par groupe d'instructions sans rien en commun | tout se tient |
+| `require(cycles_per_iter <= 2)` | ne change rien : simule la portée telle que les passes d'avant la laissent, et vérifie le contrat | le contrat n'est pas tenu |
 
 `bytes` compte la taille des fonctions recopiées, assemblées pour la cible, autant de fois qu'elles
 le sont. `sroa(v)` se combine avec `inline` : `@opt(inline(step), sroa(it))` recopie `step(&it)`, et
@@ -2413,6 +2414,37 @@ Une struct rendue (`Option<Token>`) se fond aussi : ses champs deviennent des va
 Sur les entrées longues, la mauvaise prédiction des branchements domine (1,5 par jeton, 0,5 par valeur) :
 fondre l'itérateur ne l'enlève pas. Les entrées courtes, rejouées, sont apprises par le prédicteur. Un
 `@cold` dans `next`, devant le cas « l'autre tableau est fini », vaut un cycle par tour simulé.
+
+#### Ce que le plan promet : `require` et `@opt_budget`
+
+```
+@opt(licm, require(cycles_per_iter <= 1.5, spills_per_iter))
+while (i < n) { ... }
+```
+
+`require` prend les contrats de `@expect` et les vérifie à la compilation. Avec une borne, le contrat doit
+tenir ; sans borne, `require(spills_per_iter)`, la valeur ne doit pas être pire que sans les passes. Un
+contrat qui ne tient pas est une erreur, avec les deux valeurs :
+
+```
+@opt(require(spills_per_iter)) : spills_per_iter : 8.00, sans les passes 0.00
+```
+
+`try(require(...))` ramène la portée au code écrit, sans aucune de ses passes, et le rapport dit pourquoi.
+
+- Le cœur simulé est celui du fichier (`target x86_64 uarch gracemont`), ou celui que le contrat
+  nomme : `require(gracemont: cycles_per_iter <= 4)`.
+- Seules comptent les boucles extérieures de la portée. Un coût par tour est la somme de ces boucles :
+  celles que `fuse` réunit, ou que `fission` sépare, se comparent donc telles quelles.
+- Une passe peut changer ce qu'est un tour : deux boucles imbriquées n'en font plus qu'une. Si `@data`
+  permet de compter les tours, le coût est ramené à un tour d'origine, et le rapport le dit.
+- Chaque contrat simule la boucle deux fois : c'est autant de temps de compilation.
+
+`@opt_budget(code_bytes <= +10%, statements <= 400)`, une fois dans le fichier, borne ce que toutes
+les passes ajoutent : `code_bytes` la taille du code assemblé, `statements` le nombre d'instructions du
+source après les passes ; `+10%` par rapport au même fichier sans ses passes, ou un maximum. Les deux
+se comptent, et donnent donc le même résultat sur toutes les machines. Le temps des passes n'est qu'affiché,
+à la fin du rapport de `--passes`. Le budget d'un fichier importé ne compte pas.
 
 ### Une adresse locale ne sort pas de sa fonction
 

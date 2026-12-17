@@ -160,10 +160,20 @@ def passes(program: Program) -> list[str]:
     """The report of @opt(...): each pass in the order it ran, then the statements of its scope."""
     out: list[str] = []
     for k, a in enumerate(program.applied, 1):
-        out.append(
-            f"// {k}. {a.function}, ligne {a.line} : {a.what} : {a.effect if a.done else 'essayée, ' + a.effect}"
-        )
-        out += [*block(a.after, STEP), ""] if a.done else ["//    le code ne change pas", ""]
+        effect = a.effect.removeprefix(a.what.removeprefix("require(").removesuffix(")") + " : ")
+        if a.what == "opt_budget":
+            out += [f"// {k}. @opt_budget, ligne {a.line} : {a.effect}", ""]
+            continue
+        out.append(f"// {k}. {a.function}, ligne {a.line} : {a.what} : {effect if a.done else 'essayée, ' + effect}")
+        if a.done and a.what.startswith("require("):  # it changes nothing
+            out.append("")
+        elif a.done:
+            out += [*block(a.after, STEP), ""]
+        else:
+            back = "la portée revient au code écrit" if a.what.startswith("require(") else "le code ne change pas"
+            out += [f"//    {back}", ""]
+    if out:
+        out.append(f"// passes : {1000 * sum(a.seconds for a in program.applied):.0f} ms")
     return out or ["// aucun @opt(...)"]
 
 
