@@ -8,7 +8,8 @@ start: _NL? (target_decl | import_decl | function | schedule | global_decl | str
 interface_decl: "interface" NAME [union_params] "{" _NL iface_fn+ "}" _NL
 iface_fn: "fn" NAME "(" [param ("," param)*] ")" ret_type? _NL
 // impl Shape for Circle { fn area(p: ptr<Circle>, i: u64) -> f64 { ... } }: functions Circle__area
-impl_decl: "impl" kind "for" NAME "{" _NL function+ "}" _NL
+// impl(comptime T: type) Iterator<T> for Vec<T> { ... }: one for every Vec, instantiated when called
+impl_decl: "impl" ["(" param ("," param)* ")"] kind "for" kind "{" _NL function+ "}" _NL
 
 // type Meters = distinct f64 : the same bits, another type, never mixed implicitly (distinct.py)
 distinct_decl: "type" NAME "=" "distinct" NAME _NL
@@ -267,7 +268,7 @@ link: "[" expr "]" ["." NAME]                 // p[i].next[j].x: through a point
 INDEX_OPEN.1: /[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z0-9_]+)*\[/
 PTR_CAST.2: /(?:ptr<)+[A-Za-z0-9_]+(?:<[A-Za-z0-9_<>]+(?:, [A-Za-z0-9_<>]+)*)?>+\(/  // one token: `n < 5` stays a comparison
 PTR_TYPE.2: /(?:ptr<)+[A-Za-z0-9_]+(?:<[A-Za-z0-9_<>]+(?:, [A-Za-z0-9_<>]+)*)?>+(?![>(])/  // the type alone (size_of, align_of)
-GENERIC_TYPE.2: /[A-Za-z_][A-Za-z0-9_]*<[A-Za-z0-9_<>]+(?:, [A-Za-z0-9_<>]+)*>(?=\))/  // Vec<u64>, right before ")"
+GENERIC_TYPE.2: /[A-Za-z_][A-Za-z0-9_]*<[A-Za-z0-9_<>]+(?:, [A-Za-z0-9_<>]+)*>(?=[,)])/  // Vec<u64>, right before ")" or ","
 SHIFTOP.2: "<<" | ">>"  // before CMPOP: `k >> 7` is not `k > > 7`
 label: NAME ":" _NL
 

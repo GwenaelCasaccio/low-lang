@@ -1063,8 +1063,31 @@ while (var x = next(&it)) {          // call Merge__next
 - **Dans un générique** : `fn count(comptime T: type, comptime I: Iterator<T>, it: mut ptr<I>)`
   appelle `I.next(it)` ou `next(it)`, un appel direct dans chaque instance.
 - **Refusé** : une fonction qui ne rend pas un `Option` (une erreur de `Result` se lit avec
-  `match`, ou se renvoie avec `?`), et `impl` pour une struct générique (une instance n'a pas
-  encore de méthodes).
+  `match`, ou se renvoie avec `?`).
+
+**Pour une struct générique**, un seul `impl` vaut pour toutes ses instances. Ses paramètres
+viennent du type (`I`), ou de l'interface d'un type déjà trouvé (`I: Iterator<T>` donne `T`) ;
+un paramètre qui ne se déduit pas est refusé :
+
+```
+struct Take(comptime I: type) { inner: I, left: u64 }
+
+impl(comptime T: type, comptime I: Iterator<T>) Iterator<T> for Take<I> {
+    fn next(it: mut ptr<Take<I>>) -> Option<T> {
+        if (it[0].left == 0) {
+            return Option.None
+        }
+        it[0].left -= 1
+        return next(&it[0].inner)
+    }
+}
+
+var it: Take<Merge>
+while (var x = next(&it)) { ... }       // call Take__next__u64_Merge
+```
+
+Seules les méthodes appelées sont compilées, une fois par type. `impl Size for Box<u64>`, pour une
+seule instance, s'écrit aussi.
 
 `examples/iterators.cl` a la fusion et un lexeur avec `peek` ; le `Reader` de `std.io` est un
 `Iterator<slice<u8>>`.

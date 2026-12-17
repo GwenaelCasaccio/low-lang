@@ -1297,8 +1297,12 @@ class _ToSyntax(Transformer[Token, s.Module]):
         return s.Method(str(name), params, ret.kind if ret is not None else None, meta.line)
 
     def impl_decl(self, meta: Meta, ch: list[Any]) -> s.Impl:
-        interface, kind, *functions = ch
-        return s.Impl(str(interface), str(kind), tuple(functions), meta.line)
+        given = tuple(c for c in ch if isinstance(c, s.Param))
+        interface, kind, *functions = [c for c in ch if c is not None and not isinstance(c, s.Param)]
+        if (plain := next((x for x in given if not x.generic), None)) is not None:
+            raise ParseError(f"impl({plain.name}: {plain.kind}) : seulement des paramètres comptime "
+                             f"(comptime T: type)", meta.line, meta.column)  # fmt: skip
+        return s.Impl(str(interface), str(kind), tuple(functions), meta.line, given)
 
     def param_layout(self, meta: Meta, ch: list[Token]) -> str:
         return str(ch[0])

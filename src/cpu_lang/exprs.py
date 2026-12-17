@@ -3826,7 +3826,8 @@ class Lowerer:
             self.release(tmp)
             return
         qword = dataclasses.replace(mem, size=mem.size or "qword")
-        direct = isinstance(rhs, s.Name) or (isinstance(rhs, s.Imm) and fits32(rhs.value))
+        named = isinstance(rhs, s.Name) and rhs.ident not in self.fn.arrays  # a local array: its address, by lea
+        direct = named or (isinstance(rhs, s.Imm) and fits32(rhs.value))
         if direct and stmt.op in ("", "+", "-", "&", "|", "^"):
             target = qword if isinstance(rhs, s.Imm) else mem
             self.emit(INT_OPS[stmt.op] if stmt.op else "mov", target, self.operand(rhs))  # type: ignore[arg-type]
