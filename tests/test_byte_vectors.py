@@ -97,6 +97,15 @@ def test_neon_ext_and_pmull() -> None:
     assert m.lanes(RegOp("v3.2d"), 8, False) == (want & (1 << 64) - 1, want >> 64)
 
 
+def test_neon_addp_adds_neighbours() -> None:
+    a, b = bytes(range(200, 216)), bytes(range(16))
+    m = interp_a64.A64Machine([])
+    m.vregs["v0"], m.vregs["v1"] = (1, tuple(a)), (1, tuple(b))
+    m.execute(IrInstr("addp", (RegOp("v2.16b"), RegOp("v0.16b"), RegOp("v1.16b")), 1, "addp"))
+    row = a + b
+    assert m.lanes(RegOp("v2.16b"), 1, False) == tuple((row[k] + row[k + 1]) & 255 for k in range(0, 32, 2))
+
+
 def test_carryless_by_ones_is_the_prefix_xor() -> None:
     rng = random.Random(1)
     for _ in range(50):
