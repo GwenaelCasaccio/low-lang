@@ -2,10 +2,11 @@ from __future__ import annotations
 
 import pytest
 
-from cpu_lang import parser
+from cpu_lang import parser, sema
 from cpu_lang.ir import Level
 from cpu_lang.sim import analyze_loop
 from cpu_lang.sim.analysis import spill_accesses
+from cpu_lang.target import TARGETS
 from cpu_lang.uarch import GOLDEN_COVE, GRACEMONT
 from cpu_lang.uarch.model import Uarch
 
@@ -120,3 +121,23 @@ def test_contract_for_another_core_is_reported() -> None:
 def test_unknown_core() -> None:
     _, diags = compile_source(_mul("zen4: cycles_per_iter <= 2"))
     assert any("microarchitecture inconnue 'zen4'" in d.message for d in diags if d.level is Level.ERROR)
+
+
+def test_spills_are_counted_on_aarch64() -> None:
+    """[x29, #k], not the local arrays, which are in the same frame."""
+    many = [f"v{k}" for k in range(40)]
+    source = (
+        "fn f(a: ptr<u64>, n: u64) -> u64 {\n    var t: [u64; 4]\n    var i: u64 = 0\n"
+        + "".join(f"    var {v}: u64 = a[{k}]\n" for k, v in enumerate(many))
+        + "    while (i < n) {\n        t[1] = t[1] + i\n        i += 1\n%s    }\n    return t[1] + "
+        + " + ".join(many)
+        + "\n}\n"
+    )
+    counted = []
+    for inside in ("", "".join(f"        {v} += i\n" for v in many)):
+        program, diags = sema.analyze(parser.parse(source % inside), target=TARGETS["aarch64"])
+        assert not [d for d in diags if d.level is Level.ERROR]
+        f = program.functions[0]
+        counted.append(spill_accesses(f.loops()[0], f.frame_arrays))
+    assert counted[0] == 0
+    assert counted[1] >= 20
