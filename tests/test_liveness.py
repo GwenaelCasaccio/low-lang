@@ -132,3 +132,16 @@ def test_a_variable_read_by_the_other_branch_comes_back() -> None:
     lr = live_ranges(f)
     assert lr is not None
     assert lr.ranges["t"][1] - lr.ranges["t"][0] > 6
+
+
+def test_a_neon_instruction_restarts_its_destination() -> None:
+    """cmeq writes t whole: t is free between two turns. bit keeps a part of it: it is not."""
+    head = "fn f(p: ptr<u8>, n: u64) {\n    var i: u64 = 0\n    while (i < n) {\n        var v: u8x16 = p[i]\n"
+    tail = "        fmov m, t\n        i += m\n    }\n}\n"
+    spans = {}
+    for name, line in (("cmeq", "cmeq t, v, v"), ("bit", "bit t, v, v")):
+        source = f"{head}        var t: u8x16\n        var m: u64\n        {line}\n{tail}"
+        lr = live_ranges(parser.parse(source).functions[0])
+        assert lr is not None
+        spans[name] = lr.ranges["t"][1] - lr.ranges["t"][0]
+    assert spans["cmeq"] == 1 and spans["bit"] > 5
