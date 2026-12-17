@@ -1,7 +1,9 @@
-// std.json : l'étage 1 d'un parseur JSON, les positions où commence chaque élément (#429).
+// std.json : l'étage 1 d'un parseur JSON, les positions où commence chaque élément (#429),
+// et la vérification de l'UTF-8 (#430).
 
 import std.mem
 import std.option
+import std.utf8
 
 struct JsonState {
     escaped: u64      // 1 : le premier octet du bloc suit une barre oblique inverse
@@ -9,6 +11,7 @@ struct JsonState {
     edge: u64         // 1 : l'octet d'avant n'est pas dans un nombre, true, false ou null
     bits: u64         // les positions du dernier bloc lu, pas encore écrites
     control: u64      // non nul : un caractère de contrôle dans une chaîne
+    wrong: u64        // non nul : le texte n'est pas de l'UTF-8
 }
 
 // Pourquoi un texte n'est pas du JSON
@@ -16,6 +19,7 @@ enum JsonError: u8 {
     Empty              // rien que des blancs
     UnclosedString     // la dernière chaîne n'a pas de guillemet fermant
     ControlCharacter   // un octet sous 32 dans une chaîne : il s'écrit \n, \t, \u0000
+    InvalidUtf8        // un octet qui n'est pas de l'UTF-8, ou un caractère coupé
 }
 
 // Deux fois chaque table de 16 (vpshufb ymm) ; puis le poids de chaque octet dans un masque (aarch64)
@@ -26,6 +30,95 @@ global _JSON_TABLES: [u8; 80] align 32 = [
     0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 58, 123, 44, 125, 0, 0,
     1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128
 ]
+
+// Ce que la vérification de l'UTF-8 compare (std.utf8) : 15, 224, 240 et 128, 32 fois chacun
+@comptime
+fn _json_limit(i: u64) -> u64 {
+    if (i < 32) {
+        return 15
+    }
+    if (i < 64) {
+        return 224
+    }
+    if (i < 96) {
+        return 240
+    }
+    return 128
+}
+
+global _JSON_LIMITS: [u8; 128] align 32 = |i| _json_limit(i)
+
+// Les octets d'un vecteur lu en p : 0 s'ils sont justes à la suite des trois d'avant. La méthode de std.utf8 ;
+// les tables sont relues à chaque fois : les registres restent à la boucle, qui ne voit souvent que
+// de l'ASCII
+@inline
+fn _json_utf8(p: ptr<u8>) -> u64 for x86_64 {
+    var a: u8x32 = p[0 - 1]
+    var b: u8x32 = _JSON_LIMITS[0]
+    var x: u8x32 = a
+    var y: u8x32 = _UTF8_TABLES[0]
+    vpsrld x, x, 4
+    vpand x, x, b
+    vpshufb x, y, x
+    y = _UTF8_TABLES[32]
+    vpand a, a, b
+    vpshufb a, y, a
+    vpand x, x, a
+    y = _UTF8_TABLES[64]
+    a = p[0]
+    vpsrld a, a, 4
+    vpand a, a, b
+    vpshufb a, y, a
+    vpand x, x, a
+    a = p[0 - 2]
+    y = _JSON_LIMITS[32]
+    vpmaxub y, a, y          // 224 ou plus deux places avant : cet octet est une suite
+    vpcmpeqb a, y, a
+    b = p[0 - 3]
+    y = _JSON_LIMITS[64]
+    vpmaxub y, b, y          // 240 ou plus trois places avant : aussi
+    vpcmpeqb y, y, b
+    vpor a, a, y
+    y = _JSON_LIMITS[96]
+    vpand a, a, y
+    vpcmpeqb x, x, a
+    var m: u64
+    vpmovmskb m, x
+    return m ^ 4294967295
+}
+
+@inline
+fn _json_utf8(p: ptr<u8>) -> u64 for aarch64 {
+    var a: u8x16 = p[0 - 1]
+    var b: u8x16 = _JSON_LIMITS[0]
+    var x: u8x16 = a
+    var y: u8x16 = _UTF8_TABLES[0]
+    ushr x, x, 4
+    tbl x, y, x
+    y = _UTF8_TABLES[32]
+    and a, a, b
+    tbl a, y, a
+    and x, x, a
+    y = _UTF8_TABLES[64]
+    a = p[0]
+    ushr a, a, 4
+    tbl a, y, a
+    and x, x, a
+    a = p[0 - 2]
+    y = _JSON_LIMITS[32]
+    cmhs a, a, y             // 224 ou plus deux places avant : cet octet est une suite
+    b = p[0 - 3]
+    y = _JSON_LIMITS[64]
+    cmhs b, b, y             // 240 ou plus trois places avant : aussi
+    orr a, a, b
+    y = _JSON_LIMITS[96]
+    and a, a, y
+    cmeq x, x, a
+    shrn x, x, 4
+    var m: u64
+    fmov m, x
+    return m ^ 18446744073709551615
+}
 
 // Les positions des bits à 1, plus base, à partir de out ; l'adresse d'après
 @inline
@@ -160,6 +253,18 @@ fn _json_blocks(p: ptr<u8>, i0: u64, n: u64, out: ptr<u32>, st: ptr<JsonState>) 
         var lo: u64
         var hi: u64
 
+        // l'UTF-8 ne se vérifie que si un octet du bloc, ou des trois d'avant, n'est pas de l'ASCII
+        t0 = p[i + 61]
+        vpor t0, t0, v0
+        vpor t0, t0, v1
+        vpmovmskb lo, t0
+        if (lo != 0) {
+            var bad: u64 = _json_utf8(&p[i + 64]) | _json_utf8(&p[i + 96])
+            if (bad != 0) {
+                st[0].wrong = bad
+            }
+        }
+
         // les caractères échappés : après un nombre impair de barres obliques inverses
         comptime for b in 0..2 { vpcmpeqb t#b, v#b, bars }
         var bar: u64
@@ -273,6 +378,24 @@ fn _json_blocks(p: ptr<u8>, i0: u64, n: u64, out: ptr<u32>, st: ptr<JsonState>) 
         }
         out = _json_write(bits, i, out)
 
+        // l'UTF-8 ne se vérifie que si un octet du bloc, ou des trois d'avant, n'est pas de l'ASCII
+        t0 = p[i + 61]
+        orr t1, v0, v1
+        orr t2, v2, v3
+        orr t0, t0, t1
+        orr t0, t0, t2
+        ushr t0, t0, 7
+        var some: u64
+        addp t0, t0, t0
+        fmov some, t0
+        if (some != 0) {
+            var bad: u64 = _json_utf8(&p[i + 64]) | _json_utf8(&p[i + 80])
+            bad = bad | _json_utf8(&p[i + 96]) | _json_utf8(&p[i + 112])
+            if (bad != 0) {
+                st[0].wrong = bad
+            }
+        }
+
         comptime for b in 0..4 { cmeq t#b, v#b, bars }
         comptime for b in 0..4 { and t#b, t#b, weights }
         addp t0, t0, t1
@@ -363,7 +486,7 @@ fn _json_blocks(p: ptr<u8>, i0: u64, n: u64, out: ptr<u32>, st: ptr<JsonState>) 
 
 /// écrit dans out la position de chaque signe { } [ ] : , et du premier octet de chaque chaîne (son
 /// guillemet), nombre, true, false ou null ; rend leur nombre. out : s.len + 16 places.
-/// Le reste n'est pas vérifié : ni l'ordre des éléments, ni l'UTF-8, ni ce que sont les nombres.
+/// L'UTF-8 est vérifié. Le reste ne l'est pas : ni l'ordre des éléments, ni ce que sont les nombres.
 fn json_index(s: slice<u8>, out: ptr<u32>) -> Result<u64, JsonError> {
     var st: JsonState
     st.escaped = 0
@@ -371,17 +494,26 @@ fn json_index(s: slice<u8>, out: ptr<u32>) -> Result<u64, JsonError> {
     st.edge = 1
     st.bits = 0
     st.control = 0
+    st.wrong = 0
+    // Le premier bloc et le dernier passent par un tampon d'espaces : rien n'est lu hors du texte.
+    // Le dernier est là même vide : il voit un caractère coupé par la fin
+    var room: [u8; 96]
     var whole: u64 = s.len & (0 - 64)
-    var end: ptr<u32> = ptr<u32>(_json_blocks(s.ptr, 0 - 64, whole - 64, out, &st))
-    var last: u64 = whole - 64
-    if (whole < s.len) {
-        var room: [u8; 64]
-        fill(u8, &room[0], 32, 64)
-        copy_u8(&room[0], &s.ptr[whole], s.len - whole)
-        end = ptr<u32>(_json_blocks(ptr<u8>(u64(&room[0]) - whole), whole - 64, whole, end, &st))
-        last = whole
+    var end: ptr<u32> = out
+    fill(u8, &room[0], 32, 96)
+    if (whole != 0) {
+        copy_u8(&room[32], s.ptr, 64)
+        end = ptr<u32>(_json_blocks(&room[32], 0 - 64, 0, end, &st))
+        end = ptr<u32>(_json_blocks(s.ptr, 0, whole - 64, end, &st))
+        fill(u8, &room[32], 32, 64)
+        copy_u8(&room[29], &s.ptr[whole - 3], 3)
     }
-    end = _json_write(st.bits, last, end)
+    copy_u8(&room[32], &s.ptr[whole], s.len - whole)
+    end = ptr<u32>(_json_blocks(ptr<u8>(u64(&room[32]) - whole), whole - 64, whole, end, &st))
+    end = _json_write(st.bits, whole, end)
+    if (st.wrong != 0) {
+        return Result.Err(JsonError.InvalidUtf8)
+    }
     if (st.inside != 0) {
         return Result.Err(JsonError.UnclosedString)
     }
@@ -396,9 +528,58 @@ fn json_index(s: slice<u8>, out: ptr<u32>) -> Result<u64, JsonError> {
 
 // --- tests -----------------------------------------------------------------------------------
 
+// Le texte est de l'UTF-8 : chaque caractère est décodé, et sa valeur regardée
+fn _json_naive_utf8(s: slice<u8>) -> bool {
+    var i: u64 = 0
+    while (i < s.len) {
+        var c: u64 = u64(s[i])
+        var more: u64 = 0          // les octets de suite attendus
+        var least: u64 = 0         // la plus petite valeur qui a droit à cette longueur
+        if (c >= 240) {
+            more = 3
+            least = 65536
+            c = c & 15
+        } else if (c >= 224) {
+            more = 2
+            least = 2048
+            c = c & 15
+        } else if (c >= 192) {
+            more = 1
+            least = 128
+            c = c & 31
+        } else if (c >= 128) {
+            return 0
+        }
+        if (i + more >= s.len) {
+            return 0
+        }
+        var k: u64 = 0
+        while (k < more) {
+            k += 1
+            var d: u64 = u64(s[i + k])
+            if (d < 128 || d >= 192) {
+                return 0
+            }
+            c = c * 64 + (d & 63)
+        }
+        if (c < least || c > 1114111 || (c >= 55296 && c < 57344)) {
+            return 0
+        }
+        if (more == 3 && s[i] >= 248) {
+            return 0
+        }
+        i += more + 1
+    }
+    return 1
+}
+
 // La définition, octet par octet. Une barre oblique inverse échappe l'octet suivant, même hors d'une
 // chaîne (où elle n'a rien à faire : l'étage 2 la refuse)
 fn _json_naive(s: slice<u8>, out: ptr<u32>) -> Result<u64, JsonError> {
+    var good: bool = _json_naive_utf8(s)
+    if (!good) {
+        return Result.Err(JsonError.InvalidUtf8)
+    }
     var inside: bool = 0
     var escapes: bool = 0      // l'octet d'avant échappe celui-ci
     var ready: bool = 1         // l'octet d'avant n'est pas dans un nombre ou un mot
@@ -478,10 +659,15 @@ fn _json_same(s: slice<u8>) -> bool {
     return 1
 }
 
-// Des textes au hasard de 0 à 519 octets, faits de ces 16 octets ; le nombre de différences
+// Des textes au hasard de 0 à 519 octets, faits de ces 16 octets ; 200 y devient un caractère de 2, 3
+// ou 4 octets. spoil : un octet est ensuite changé. Le nombre de différences
 const _JSON_LETTERS: [u8; 16] = [34, 92, 123, 125, 91, 44, 58, 32, 10, 97, 49, 200, 34, 92, 32, 98]
+// é, U+07FF, €, U+D7FF, U+10348 et U+10FFFF, 4 places chacun
+const _JSON_WIDE: [u8; 24] = [195, 169, 0, 0, 223, 191, 0, 0, 226, 130, 172, 0, 237, 159, 191, 0,
+                              240, 144, 141, 136, 244, 143, 191, 191]
+const _JSON_WIDTH: [u8; 6] = [2, 2, 3, 3, 4, 4]
 
-fn _json_check(some: u64, seed: u64) -> u64 {
+fn _json_check(some: u64, seed: u64, spoil: bool) -> u64 {
     var text: [u8; 528]
     var bad: u64 = 0
     var x: u64 = seed
@@ -494,10 +680,26 @@ fn _json_check(some: u64, seed: u64) -> u64 {
             if ((x >> 40 & 255) >= some) {      // surtout des lettres : peu d'erreurs, de longues chaînes
                 k = 9
             }
+            var width: u64 = 1
             text[i] = _JSON_LETTERS[k]
-            i += 1
+            if (k == 11) {
+                var w: u64 = x >> 32 & 255
+                w = w % 6
+                width = u64(_JSON_WIDTH[w])
+                var m: u64 = 0
+                while (m < width) {
+                    text[i + m] = _JSON_WIDE[w * 4 + m]
+                    m += 1
+                }
+            }
+            i += width
         }
-        var same: bool = _json_same(slice(&text[0], n))
+        if (spoil && i != 0) {
+            var at: u64 = x >> 33
+            at = at % i
+            text[at] = u8(x >> 25)
+        }
+        var same: bool = _json_same(slice(&text[0], i))
         if (same == 0) {
             bad += 1
         }
@@ -539,13 +741,24 @@ test "les erreurs" {
     assert(n == 101)
     n = _json_text("[\"a\tc\"]")
     assert(n == 102)
+    n = _json_text("\"é€\"")
+    assert(n == 1001)
 }
 
 test "comme la définition, sur des textes au hasard" {
-    var bad: u64 = _json_check(256, 1)
+    var bad: u64 = _json_check(256, 1, 0)
     assert(bad == 0)
-    bad = _json_check(40, 2)
+    bad = _json_check(40, 2, 0)
     assert(bad == 0)
-    bad = _json_check(8, 3)
+    bad = _json_check(8, 3, 0)
+    assert(bad == 0)
+}
+
+test "un octet changé donne la même erreur que la définition" {
+    var bad: u64 = _json_check(256, 4, 1)
+    assert(bad == 0)
+    bad = _json_check(40, 5, 1)
+    assert(bad == 0)
+    bad = _json_check(8, 6, 1)
     assert(bad == 0)
 }
