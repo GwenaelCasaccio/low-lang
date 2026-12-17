@@ -11,7 +11,7 @@ Model (deliberately simple, every simplification is a stated hypothesis):
 
 from __future__ import annotations
 
-from collections import deque
+from collections import Counter, deque
 from collections.abc import Callable
 from dataclasses import dataclass, field
 
@@ -24,7 +24,9 @@ type Walks = Callable[[int, int], bool]  # (iteration, body index) -> its transl
 type SerialCost = Callable[[int, int, int], int]  # (iteration, body index, serial) -> cycles held
 # load -> (iteration, idx, whole, renamed) of its store; renamed: the core passes the value at
 # rename (memory renaming), the load adds no latency
-type Forwards = Callable[[int, int], tuple[int, int, bool, bool] | None]
+# (iteration, idx, rank) of a load -> (iteration, idx, rank) of the store, whole, renamed; the
+# rank: how many times the iteration has already run the instruction (an inner loop)
+type Forwards = Callable[[int, int, int], tuple[int, int, int, bool, bool] | None]
 
 
 @dataclass(eq=False)
@@ -124,7 +126,7 @@ def simulate(
     `mispredicted`: (iteration, position in its path) of the branches the predictor got wrong.
     `source`, `spans`: front-end source and byte span of each body entry (for legacy decode).
     `measure_from`: first iteration of the measurement (default: the second half).
-    `forwards`: for a load (iteration, idx), the older store (iteration, idx, whole) whose bytes
+    `forwards`: for a load (iteration, idx, rank), the older store (the same, whole) whose bytes
     it reads through memory: the load waits for that store's data (forwarding), longer if the
     store covers it only in part.
     `walks`: the loads whose translation misses the STLB; each holds one of the core's page
@@ -142,7 +144,9 @@ def simulate(
     waiting: int | None = None  # stream position of a mispredicted branch the front-end stopped after
     redirect: _UopState | None = None
     rat: dict[str, _UopState] = {}
-    store_data: dict[tuple[int, int], _UopState] = {}  # (iteration, idx) -> last store-data uop
+    store_data: dict[tuple[int, int, int], _UopState] = {}  # (iteration, idx, rank) -> its store-data uop
+    ranks: Counter[int] = Counter()  # idx -> its executions renamed in the iteration
+    renaming = -1  # the iteration being renamed
     rob: deque[_InstState] = deque()
     rob_uops = 0
     scheduler: list[_UopState] = []
@@ -252,6 +256,11 @@ def simulate(
             idq_uops -= need
             slots -= need
             inst = _InstState(it, idx, li, cycle)
+            if it != renaming:
+                renaming = it
+                ranks.clear()
+            rank = ranks[idx]
+            ranks[idx] += 1
             for k, uop in enumerate(li.uops):
                 deps = [rat[r] for r in uop.reg_srcs if r in rat]
                 advances = [_advance(uop, r, rat[r]) for r in uop.reg_srcs if r in rat]
@@ -260,17 +269,17 @@ def simulate(
                 latency = uop.latency
                 if uop.kind is UopKind.LOAD and load_latency is not None:
                     latency = load_latency(it, idx)
-                if uop.kind is UopKind.LOAD and forwards is not None and (src := forwards(it, idx)) is not None:
-                    older = store_data.get((src[0], src[1]))
+                if uop.kind is UopKind.LOAD and forwards is not None and (src := forwards(it, idx, rank)) is not None:
+                    older = store_data.get(src[:3])
                     if older is not None:
-                        if src[3]:  # memory renaming: the load reads the register the store wrote
+                        if src[4]:  # memory renaming: the load reads the register the store wrote
                             deps += older.deps
                             latency = 0
                         else:
                             deps.append(older)  # the value comes from the store, through memory
-                        if not src[2] and any(u.serial for u in older.inst.li.uops):
+                        if not src[3] and any(u.serial for u in older.inst.li.uops):
                             latency += ua.locked_reload  # a locked write: read back once written
-                        elif not src[2]:
+                        elif not src[3]:
                             latency += ua.forward_fail_penalty  # partial: waits for the store to commit
                 ports = uop.ports
                 if uop.folded and not fold_executed:  # one folded add per cycle executes, 1 cycle
@@ -295,7 +304,7 @@ def simulate(
                 for w in uop.writes:
                     rat[w] = state
                 if uop.kind is UopKind.STORE_DATA:
-                    store_data[(it, idx)] = state
+                    store_data[(it, idx, rank)] = state
             rob.append(inst)
             rob_uops += need
             if pos == waiting:

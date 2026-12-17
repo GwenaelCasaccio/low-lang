@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import dataclasses
 import math
+from collections import Counter
 from collections.abc import Callable
 from dataclasses import dataclass, field
 
@@ -94,11 +95,14 @@ def dependency_bound(
     index: dict[Key, int] = {}
     last: dict[int, int] = {}  # iteration -> latest finish
     snaps: dict[int, dict[str, int]] = {}  # iteration -> when each register's value is ready
-    stored: dict[tuple[int, int], tuple[int, Key]] = {}  # (iteration, body index) -> its store's data ready
-    renamed: dict[tuple[int, int], tuple[int, Key]] = {}  # the same, when the stored register is ready
+    stored: dict[tuple[int, int, int], tuple[int, Key]] = {}  # (iteration, body index, rank) -> its data ready
+    renamed: dict[tuple[int, int, int], tuple[int, Key]] = {}  # the same, when the stored register is ready
     for it in range(iterations):
+        ranks: Counter[int] = Counter()  # body index -> its executions so far in this iteration
         for seq, idx in enumerate(paths[it % len(paths)] if paths else full):
             li = body[idx]
+            rank = ranks[idx]
+            ranks[idx] += 1
             done: list[tuple[int, Key | None]] = []
             for u in li.uops:
                 start, src = 0, None
@@ -112,16 +116,16 @@ def dependency_bound(
                     if done[j][0] > start or (done[j][0] == start and src is None):
                         start, src = done[j]
                 latency = u.latency
-                if u.kind is UopKind.LOAD and forwards is not None and (hit := forwards(it, idx)) is not None:
-                    data = stored.get((hit[0], hit[1]))
-                    if data is not None and hit[3]:  # memory renaming: the stored register, at once
-                        data, latency = renamed.get((hit[0], hit[1]), data), 0
+                if u.kind is UopKind.LOAD and forwards is not None and (hit := forwards(it, idx, rank)) is not None:
+                    data = stored.get(hit[:3])
+                    if data is not None and hit[4]:  # memory renaming: the stored register, at once
+                        data, latency = renamed.get(hit[:3], data), 0
                     if data is not None and data[0] > start:
                         start, src = data
                 done.append((start + latency, src))
                 if u.kind is UopKind.STORE_DATA:
-                    stored[(it, idx)] = (start + u.latency, (it, seq))
-                    renamed[(it, idx)] = (start, src if src is not None else (it, seq))
+                    stored[(it, idx, rank)] = (start + u.latency, (it, seq))
+                    renamed[(it, idx, rank)] = (start, src if src is not None else (it, seq))
                 for wr in u.writes:
                     ready[wr] = (start + u.latency, (it, seq))
             end, src = max(done, default=(0, None), key=lambda d: d[0])
@@ -217,10 +221,16 @@ def variable_key(fn: IrFunction, name: str) -> str | None:
     return info.canonical if info is not None else None
 
 
-def carried_variables(fn: IrFunction, body: list[LoweredInstr], forwards: Forwards | None = None) -> list[str]:
+def carried_variables(
+    fn: IrFunction,
+    body: list[LoweredInstr],
+    forwards: Forwards | None = None,
+    paths: list[tuple[int, ...]] | None = None,
+) -> list[str]:
     """What one iteration hands to the next: the registers (and frame slots) read before being
     written in the body, and written in it. Named by their variable, else by the register;
-    "memoire" when a load reads what an earlier iteration stored (`forwards`)."""
+    "memoire" when a load reads what an earlier iteration stored (`forwards`), any of the times the
+    iteration runs it (`paths`: an inner loop)."""
     written: set[str] = set()
     read_first: list[str] = []
     for li in body:
@@ -232,10 +242,13 @@ def carried_variables(fn: IrFunction, body: list[LoweredInstr], forwards: Forwar
     names = {variable_key(fn, v): v for v in [*fn.allocated, *fn.names]}
     carried = {names.get(r, r) for r in read_first if r in written and r != FLAGS}
     loads = [k for k, li in enumerate(body) if any(u.kind is UopKind.LOAD for u in li.uops)]
-    if forwards is not None and any(
-        (hit := forwards(it, k)) is not None and hit[0] < it for it in range(2, 10) for k in loads
-    ):
-        carried.add("memoire")
+    if forwards is not None:
+        for it in range(2, 10):
+            runs = Counter(paths[it % len(paths)]) if paths else Counter(loads)
+            hits = (forwards(it, k, rank) for k in loads for rank in range(runs[k]))
+            if any(hit is not None and hit[0] < it for hit in hits):
+                carried.add("memoire")
+                break
     return sorted(carried)
 
 
@@ -529,22 +542,22 @@ def _forwards(
     to_body = {position[id(i)]: k for k, li in enumerate(body) for i in li.instrs}
     slots = [_slot(li) for li in body] if renaming else []
 
-    def forwards(it: int, idx: int) -> tuple[int, int, bool, bool] | None:
-        hit = prof.forward_of(it, first_instr[idx])
+    def forwards(it: int, idx: int, rank: int) -> tuple[int, int, int, bool, bool] | None:
+        hit = prof.forward_of(it, first_instr[idx], rank)
         if hit is None or hit[0] < 0 or hit[1] not in to_body:
             return None
         store = to_body[hit[1]]
         renamed = (
             renaming
-            and hit[2]
+            and hit[3]
             and slots[idx] is not None
             and slots[idx] == slots[store]
             and body[store].instrs[-1].mnemonic in PLAIN_STORES  # a register as it is (not add [m], r)
         )
         locked = any(u.serial for u in body[store].uops) and not any(u.serial for u in body[idx].uops)
         if locked:  # a locked write is not forwarded to a plain load: written first
-            return hit[0], store, False, False
-        return hit[0], store, hit[2], renamed
+            return hit[0], store, hit[2], False, False
+        return hit[0], store, hit[2], hit[3], renamed
 
     return forwards
 
@@ -1134,7 +1147,7 @@ def analyze_loop(
         elif not e.op:  # @expect(own_lines): proved at compile time from @data
             report.expects.append(ExpectResult(e, 0.0, True, word="vérifié à la compilation"))
         elif e.metric == "carries":
-            carried = carried_variables(fn, body, fw)
+            carried = carried_variables(fn, body, fw, paths)
             declared = set(e.word.split(","))
             report.expects.append(ExpectResult(e, 0.0, set(carried) == declared, word=", ".join(carried) or "rien"))
         elif e.metric == "dispatch_instrs":  # the longest way from a handler to the next
