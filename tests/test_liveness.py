@@ -145,3 +145,17 @@ def test_a_neon_instruction_restarts_its_destination() -> None:
         assert lr is not None
         spans[name] = lr.ranges["t"][1] - lr.ranges["t"][0]
     assert spans["cmeq"] == 1 and spans["bit"] > 5
+
+
+def test_a_break_or_continue_keeps_only_values_read_after_the_loop() -> None:
+    """t, written first in each iteration and not read after the loop, starts afresh even if a
+    continue or a break skips its write; u, read after the loop, may come from an earlier one."""
+    body = (
+        "    var i: u64 = 0\n    var t: u64\n    var u: u64 = 0\n"
+        "    while (i < n) {\n        i += 1\n        if (i == 5) {\n            continue\n        }\n"
+        "        t = i * 2\n        u = t\n        i += t\n        if (t > 100) {\n            break\n        }\n"
+        "    }\n    i += u\n"
+    )
+    r = _ranges(body)
+    assert r["t"][1] - r["t"][0] <= 3
+    assert r["u"][0] < r["t"][0] and r["u"][1] > r["t"][1]  # the whole loop, then after it
