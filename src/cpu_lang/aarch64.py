@@ -104,6 +104,9 @@ _RAW = frozenset({"cmeq", "fcmeq", "fcmgt", "fcmge", "mvn", "and", "orr", "shrn"
                   "umov", "tbl",
                   *(f"{s_}{m}{v}" for s_ in "su" for m in ("max", "min") for v in ("", "v"))})  # fmt: skip
 _INT_LANES = ("i32", "i64")
+# v > lim, a mask of float lanes: (instruction, operands swapped). != is fcmeq, then mvn
+_FP_MASKS = {">": ("fcmgt", False), ">=": ("fcmge", False), "<": ("fcmgt", True), "<=": ("fcmge", True),
+             "==": ("fcmeq", False), "!=": ("fcmeq", False)}  # fmt: skip
 _VEC_INT = {"+": "add", "-": "sub", "*": "mul", "&": "and", "|": "orr", "^": "eor"}  # lane by lane
 
 
@@ -670,7 +673,9 @@ class _Fn:
                 prod, add = (rhs, lhs) if _product(rhs) else (lhs, rhs)
                 assert isinstance(prod, s.BinOp)
                 return self.fma(prod, add, t, dest)
-            case s.BinOp(op, lhs, rhs) if op in (_FP_OPS if t.elem in ("f32", "f64") else _VEC_INT):
+            case s.BinOp(op, lhs, rhs) if op in (
+                (*_FP_OPS, "&", "|", "^") if t.elem in ("f32", "f64") else _VEC_INT
+            ):  # & | ^: of masks
                 if self.need(rhs) > self.need(lhs):
                     b = self.value(rhs, t)
                     a = self.value(lhs, t)
@@ -680,14 +685,34 @@ class _Fn:
                 self.release(a)
                 self.release(b)
                 out = dest or self.temp(t)
-                m = _FP_OPS[op] if t.elem in ("f32", "f64") else _VEC_INT[op]
+                m = _FP_OPS[op] if t.elem in ("f32", "f64") and op in _FP_OPS else _VEC_INT[op]
                 names = "16b" if m in ("and", "orr", "eor") else _ARRANGEMENT[t.elem or "f32"]
                 self.emit(m, RegOp(f"{out}.{names}"), RegOp(f"{a.reg}.{names}"), RegOp(f"{b.reg}.{names}"))
                 return _Val(out, dest is None)
             case s.FloatLit():  # a constant in every lane
                 return self.vec_value(s.Call("splat", e), t, dest)
+            case s.BinOp(op, lhs, rhs) if op in _FP_MASKS and t.elem in ("f32", "f64"):  # v > lim: a mask
+                m, swapped = _FP_MASKS[op]
+                a, b = self.value(lhs, t), self.value(rhs, t)
+                self.release(a)
+                self.release(b)
+                out = dest or self.temp(t)
+                first, second = (b, a) if swapped else (a, b)
+                self.emit(m, *(RegOp(_lanes(r, t)) for r in (out, first.reg, second.reg)))
+                if op == "!=":
+                    self.emit("mvn", RegOp(f"{out}.16b"), RegOp(f"{out}.16b"))
+                return _Val(out, dest is None)
             case s.BinOp(op) if op in s.COMPARISONS:
-                raise _not_yet(self.line, f"le masque de comparaison '{e}' (fcmgt...)")
+                raise _not_yet(self.line, f"le masque de comparaison '{e}'")
+            case s.Call("mask", arg) if t.elem in exprs.MASKED_LANES:
+                return self.lane_mask(arg, t, dest)
+            case s.Masked(read, mask):
+                lanes = 2 if t.elem in ("f64", "i64") else 4
+                raise UnsupportedError(
+                    self.line,
+                    f"masked({read}, {mask}) : NEON n'a pas de lecture sous masque, les 16 octets seraient lus ; "
+                    f"copie les derniers éléments dans un tableau local de {lanes} {t.elem}, et lis-le entier",
+                )
             case s.Index():
                 reg = dest or self.temp(t)
                 self.load_vec(e, reg, t)
@@ -712,6 +737,33 @@ class _Fn:
                 self.emit("dup", RegOp(_lanes(out, t)), RegOp(lane))
                 return _Val(out, dest is None)
         raise _not_yet(self.line, f"l'expression vectorielle '{e}'")
+
+    def lane_mask(self, arg: _Expr, t: Type, dest: str | None) -> _Val:
+        """mask(4): every lane on. mask(n): lanes 0 .. n-1 on, n > 0, n > 1...: cmhi of n in every
+        lane and of the lanes' numbers, 16 (32) bits each in a register, then widened (uxtl)."""
+        count = 128 // exprs.MASKED_LANES[t.elem or "f32"]
+        out = dest or self.temp(t)
+        if isinstance(arg, s.Imm):
+            if arg.value != count:
+                raise UnsupportedError(
+                    self.line, f"mask({arg}) : une constante vaut toutes les voies ; sinon une variable entière"
+                )
+            self.emit("movi", RegOp(f"{out}.16b"), ImmOp(255))
+            return _Val(out, dest is None)
+        at = self.type_of(arg)
+        if not isinstance(arg, s.Name) or at is None or at.cls is not RegClass.GPR:
+            raise UnsupportedError(self.line, f"mask({arg}) : un entier (variable) vers un vecteur f32x4 / f64x2")
+        self.constant(0x0003000200010000 if count == 4 else 0x0000000100000000, SCRATCH)
+        numbers = self.temp(t)
+        self.emit("fmov", RegOp(f"d{numbers[1:]}"), RegOp(SCRATCH))
+        full, half = ("4s", "4h") if count == 4 else ("2d", "2s")
+        self.emit("uxtl", RegOp(f"{numbers}.{full}"), RegOp(f"{numbers}.{half}"))
+        n = self.value(arg, at)
+        self.emit("dup", RegOp(f"{out}.{full}"), RegOp(_w(n.reg) if count == 4 else n.reg))
+        self.release(n)
+        self.emit("cmhi", *(RegOp(f"{r}.{full}") for r in (out, out, numbers)))
+        self.release(_Val(numbers, True))
+        return _Val(out, dest is None)
 
     def fma(self, prod: s.BinOp, add: _Expr, t: Type, dest: str | None) -> _Val:
         """c + a * b: fmla (mla: 32-bit integers), which adds to its destination (one rounding, like vfmadd231)."""
@@ -774,6 +826,12 @@ class _Fn:
 
     def lanes_of(self, idx: s.Index, t: Type) -> None:
         elem = self.element(idx)[0]
+        if _is_vec(elem):
+            if elem.name != t.name:
+                raise UnsupportedError(
+                    self.line, f"types incompatibles: '{idx}' est {elem.name}, l'expression est {t.name}"
+                )
+            return
         same = elem.name == t.elem or (not elem.scalar and ELEM_SIZE.get(elem.name) == ELEM_SIZE.get(t.elem or ""))
         if not same:  # i8 in u8x16, u32 in i32x4: the same bytes
             raise UnsupportedError(self.line, f"'{idx}' : des {elem.name}, pas des lanes de {t.name}")
@@ -1220,8 +1278,10 @@ class _Fn:
         if kind in STRUCTS:
             raise self.fail(f"'{idx}' est une struct {kind} : choisis un champ ({', '.join(STRUCTS[kind])})")
         t = exprs.type_of(kind)
-        if t is None or (t.cls is RegClass.VEC and not t.scalar):
+        if t is None:
             raise _not_yet(self.line, f"un élément {kind or '?'} ('{idx}')")
+        if _is_vec(t):  # a field that holds a vector: read and written whole
+            _check_vec(t, self.line)
         return t, size, offset
 
     def place_of(self, idx: s.Index) -> tuple[str, int, int]:
@@ -1353,7 +1413,8 @@ class _Fn:
             self.release(v)
 
     def store_index(self, idx: s.Index, e: _Expr) -> None:
-        vt = self.type_of(e)
+        held_vec = self.element(idx)[0] if idx.field is not None else None
+        vt = held_vec if _is_vec(held_vec) else self.type_of(e)
         if _is_vec(vt) and vt is not None:  # a[i] = v: 16 bytes from a[i] on (str q16)
             _check_vec(vt, self.line)
             self.lanes_of(idx, vt)

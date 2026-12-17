@@ -78,7 +78,8 @@ def test_errors() -> None:
     head = "struct P { x: f32, y: f32 }\n"
     assert any("choisis un champ" in e for e in _errors(head + "fn f(p: ptr<P>) -> f32 {\n    return p[0]\n}"))
     assert any("pas de champ 'z'" in e for e in _errors(head + "fn f(p: ptr<P>) -> f32 {\n    return p[0].z\n}"))
-    assert any("champ 'v'" in e for e in _errors("struct Q { v: f32x8 }\nfn f() {\n}"))
+    assert any("champ 'v'" in e for e in _errors("struct Q { v: f32x5 }\nfn f() {\n}"))
+    assert _errors("struct Q { v: f32x8 }\nfn f() {\n}") == []  # a vector field (#360)
 
 
 def test_aos_moves_four_times_the_bytes() -> None:

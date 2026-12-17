@@ -207,6 +207,7 @@ NEOVERSE_N2 = Uarch(
                 "cmhs",
                 "bit",
                 "umov",
+                "uxtl",
             )
         },
         **{

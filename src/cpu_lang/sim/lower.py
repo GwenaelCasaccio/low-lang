@@ -124,10 +124,13 @@ def _lower_one(instr: IrInstr, ua: Uarch) -> LoweredInstr:
         notes = ["zero idiom: éliminé au renommage, aucune dépendance"]
         return LoweredInstr([instr], [Uop(UopKind.ELIMINATED, frozenset(), 0, writes=zeroed)], 1, notes, True, True)
 
+    ones = sem.ones_idiom and len(regs) == len(ops) and len({r.info.canonical for r in regs[-2:]}) == 1
+    if ones:
+        notes.append("toutes les voies à 1 : aucune dépendance, mais un µop s'exécute")
     reg_srcs: list[str] = []
     mem_src: MemOp | None = None
     for i, op in enumerate(ops):
-        if isinstance(op, RegOp) and (i > 0 or sem.dest_read or op.info.merges or not sem.dest_written):
+        if isinstance(op, RegOp) and not ones and (i > 0 or sem.dest_read or op.info.merges or not sem.dest_written):
             reg_srcs.append(op.info.canonical)
         elif isinstance(op, MemOp):
             if sem.address_only:

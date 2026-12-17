@@ -57,7 +57,11 @@ def reads_writes(instr: IrInstr) -> tuple[set[str], set[str]]:
     """Canonical registers read and fully or partly written (flags excluded)."""
     sem = isa.semantics(instr.mnemonic)
     regs = [o for o in instr.operands if isinstance(o, RegOp)]
-    zero = sem.zero_idiom and len(regs) == len(instr.operands) >= 2 and len({r.info.canonical for r in regs[-2:]}) == 1
+    zero = (
+        (sem.zero_idiom or sem.ones_idiom)
+        and len(regs) == len(instr.operands) >= 2
+        and len({r.info.canonical for r in regs[-2:]}) == 1
+    )
     reads: set[str] = set()
     for k, op in enumerate(instr.operands):
         if isinstance(op, MemOp):

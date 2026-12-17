@@ -130,7 +130,7 @@ def _needs_statement(e: s.Expr, kinds: Kinds) -> bool:
         case s.BinOp(op, lhs, rhs):
             division = op in s.DIVLIKE and kinds.of(e) not in ("f32", "f64")
             return division or _needs_statement(lhs, kinds) or _needs_statement(rhs, kinds)
-        case s.Convert(_, arg):
+        case s.Convert(_, arg) | s.Masked(arg, _):
             return _needs_statement(arg, kinds)
     return False
 
@@ -173,6 +173,8 @@ class _Hoister:
                 return s.BinOp(op, self.split(lhs, kind, line, out), self.split(rhs, kind, line, out))
             case s.Convert(k, arg):
                 return s.Convert(k, self.split(arg, self.kinds.of(arg) or kind, line, out))
+            case s.Masked(read, mask):  # masked(it[0].p[i], on)
+                return s.Masked(self.split(read, kind, line, out), mask)  # type: ignore[arg-type]
             case s.Index():
                 return self.calls(e, line, out)
         return e
@@ -312,6 +314,8 @@ class _Hoister:
                 return s.Call(fn, self.calls(arg, line, out))
             case s.Index(base, index, field):
                 return self.index(base, index, field, line, out)
+            case s.Masked(read, mask):  # masked(it[0].p[i], on): its address first
+                return s.Masked(self.calls(read, line, out), mask)  # type: ignore[arg-type]
             case s.Values(items):
                 return s.Values(tuple(self.calls(x, line, out) for x in items))
             case s.Ref(target):

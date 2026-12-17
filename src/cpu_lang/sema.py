@@ -399,7 +399,9 @@ class _Fn:
         sem = isa.semantics(instr.mnemonic)
         regs = [o for o in instr.operands if isinstance(o, RegOp)]
         zero = (
-            sem.zero_idiom and len(regs) == len(instr.operands) >= 2 and len({r.info.canonical for r in regs[-2:]}) == 1
+            (sem.zero_idiom or sem.ones_idiom)
+            and len(regs) == len(instr.operands) >= 2
+            and len({r.info.canonical for r in regs[-2:]}) == 1
         )
         reads: list[str] = []
         for i, op in enumerate(instr.operands):

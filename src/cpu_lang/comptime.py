@@ -737,7 +737,7 @@ def _expr(e: s.Expr, env: Env, line: int) -> s.Expr:
         return s.Index(_name(e.base, env, line), _expr(e.index, env, line), e.field)
     if isinstance(e, s.Masked):
         value = _expr(e.value, env, line)
-        assert isinstance(value, (s.Index, s.Mem))
+        assert isinstance(value, (s.Index, s.Mem, s.Chained))
         return s.Masked(value, e.mask)
     if isinstance(e, s.Call):
         return s.Call(e.fn, _expr(e.arg, env, line))
