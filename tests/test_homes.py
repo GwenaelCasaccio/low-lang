@@ -186,3 +186,27 @@ def test_the_check_sees_a_lost_register() -> None:
 def test_no_register_destroyed_by_a_call_is_read(name: str) -> None:
     program, _ = _load(ROOT / name, None, "aarch64")
     assert {f.name: lost for f in program.functions if (lost := _lost_reads(_code(f)))} == {}
+
+
+def _many_vectors(count: int, head: str, tail: str) -> str:
+    """`count` vectors live at once, then added."""
+    loads = "".join(f"    var v{k}: u8x16 = p[{16 * k}]\n" for k in range(count))
+    adds = "".join(f"    orr v0, v0, v{k}\n" for k in range(1, count))
+    return f"{head} {{\n{loads}{adds}{tail}}}\n"
+
+
+def test_a_leaf_without_floats_gives_v0_to_v7_to_its_vectors() -> None:
+    """v19-v31 hold 13 vectors; a byte loop that keeps its constants needs more."""
+    head, tail = "fn f(p: ptr<u8>) -> u64", "    var r: u64\n    fmov r, v0\n    return r\n"
+    f = _compiled(_many_vectors(20, head, tail))["f"]
+    lines = _code(f)
+    loaded = {x.split()[1].rstrip(",").replace("q", "v") for x in lines if x.startswith("ldr q")}
+    assert len(loaded) == 20 and not loaded & {f"v{k}" for k in range(8, 16)}
+    assert not _lost_reads(lines)
+
+
+@pytest.mark.parametrize("head", ["fn f(p: ptr<u8>, x: f32) -> u64", "fn f(p: ptr<u8>) -> f32"])
+def test_v0_to_v7_stay_to_the_floats_given_or_returned(head: str) -> None:
+    tail = "    var r: f32 = 1.0\n    return r\n" if head.endswith("f32") else "    return 0\n"
+    _, diags = sema.analyze(parser.parse(_many_vectors(14, head, tail)), target=AARCH64)
+    assert any("plus de registre v libre" in d.message for d in diags)

@@ -101,7 +101,7 @@ _NARROW = {"16b": ("8h", "8b"), "4s": ("4s", "4h"), "2d": ("2d", "2s")}
 _PREFETCH = frozenset({"pldl1keep", "pldl2keep", "pldl1strm"})  # prfm: load, into L1 or L2, kept or passing
 _RAW = frozenset({"cmeq", "fcmeq", "fcmgt", "fcmge", "mvn", "and", "orr", "shrn", "ushr", "fmov", "rbit", "clz",
                   "rev", "cnt", "udot", "uaddw", "uaddw2", "saddw", "saddw2", "cmgt", "cmhi", "cmge", "cmhs", "bit",
-                  "umov", "tbl", "ext", "pmull",
+                  "umov", "tbl", "ext", "pmull", "addp",
                   *(f"{s_}{m}{v}" for s_ in "su" for m in ("max", "min") for v in ("", "v"))})  # fmt: skip
 _INT_LANES = ("i32", "i64")
 # v > lim, a mask of float lanes: (instruction, operands swapped). != is fcmeq, then mvn
@@ -2440,7 +2440,14 @@ def _share(
         ):
             low = [*low[1:], "x8"]  # the number of the system call goes there
     lent = reversed(AARCH64.pool_gpr[len(AARCH64.pool_gpr) - spare :])  # x15, x14: temporaries otherwise
-    pools = Pools((*low, *lent), AARCH64.saved_gpr, tuple(reversed(FP_TEMPS[FP_KEPT:])), FP_SAVED, arrives)
+    more: tuple[str, ...] = ()
+    given = [kinds[p.name] for p in f.params if p.name in kinds]
+    given += [exprs.type_of(r) or U64 for r in exprs.ret_kinds(f.ret) or ([f.ret] if f.ret else [])]
+    if not any(t.cls is RegClass.VEC for t in given) and not any(
+        isinstance(x, s.FnCall) for x in views._statements(f.body)
+    ):  # no float argument, result or call, a tail call included: v0-v7 serve nothing else
+        more = tuple(f"v{k}" for k in range(7, -1, -1))
+    pools = Pools((*low, *lent), AARCH64.saved_gpr, tuple(reversed(FP_TEMPS[FP_KEPT:])), FP_SAVED, arrives, more)
     found = assign(f, {n: t for n, t in kinds.items() if n not in fn.addressed}, live, same, pools)
     if found.missing:
         line = next(at for name, _, at in decls if name == found.missing[0])

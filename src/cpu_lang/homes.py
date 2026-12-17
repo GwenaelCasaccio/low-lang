@@ -38,6 +38,7 @@ class Pools:
     floats: tuple[str, ...]  # v31, v30...
     saved_floats: tuple[str, ...]  # v8...
     arrives: dict[str, str]  # integer parameter -> its argument register
+    vectors: tuple[str, ...] = ()  # v7, v6... : for whole vectors, once `floats` is used up
 
 
 def spans(live: LiveRanges, same: dict[str, tuple[str, str]]) -> dict[str, Span]:
@@ -107,7 +108,7 @@ def assign(
         t = kinds[n]
         if t.cls is RegClass.VEC:
             if not t.scalar:
-                return pools.floats
+                return (*pools.floats, *pools.vectors)
             return pools.saved_floats if across[n] else (*pools.floats, *pools.saved_floats)
         saved = sorted(pools.saved, key=lambda r: r not in taken.values())
         if across[n]:

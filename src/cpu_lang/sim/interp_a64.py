@@ -407,6 +407,13 @@ class A64Machine(_Machine):
             return size, (self.fregs.get(src.info.canonical),) * (16 // size)  # dup v.4s, v17.s[0]
         if m == "movi":
             return 8, (0, 0)
+        if m == "addp" and len(ops) == 3 and size and isinstance(src, RegOp) and isinstance(ops[2], RegOp):
+            row = (*self.lanes(src, size, False), *self.lanes(ops[2], size, False))  # neighbours added
+            wrap = (1 << (8 * size)) - 1
+            return size, tuple(
+                (int(p) + int(q)) & wrap if p is not None and q is not None else None
+                for p, q in zip(row[::2], row[1::2], strict=True)
+            )
         if (m in _LANE_INT or m in _ACROSS) and isinstance(src, RegOp) and not src.name.endswith(".8b"):
             return self._int_lanes(m, size, [o for o in ops if isinstance(o, RegOp)])
         if m == "cnt" and isinstance(src, RegOp) and src.name.endswith(".16b"):
