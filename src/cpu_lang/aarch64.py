@@ -2570,6 +2570,9 @@ def lower(
     ir.allocated = {v: (_lanes(h, fn.types[v]) if _is_vec(fn.types[v]) else _view(h, fn.types[v]))
                     if isinstance(h, str) else f"[x29, #{fn.slot(h)}]" for v, h in fn.homes.items()}  # fmt: skip
     ir.allocated |= {a: f"[x29, #{at}]" for a, at in fn.array_at.items()}
+    ir.frame_arrays = tuple(
+        range(at, at + ELEM_SIZE[e] * n) for a, at in fn.array_at.items() for e, n in [fn.arrays[a]]
+    )
     # like x86: a parameter is named by the register it lives in, entry_regs gives the ABI one
     # (the simulator places a buffer in x21 and copies it to x2, where the caller puts it)
     ir.params = {n: home if isinstance(home := fn.homes[n], str) else src for n, src in params.items()}

@@ -482,13 +482,16 @@ def vector_shape(loop: IrLoop) -> VectorShape:
     return VectorShape(bits, packed, scalar, legacy)
 
 
-def spill_accesses(loop: IrLoop) -> int:
-    """Instructions of the loop body that read or write a stack slot ([rsp + k]): spilled variables."""
-    return sum(
-        1
-        for i in loop.instrs()
-        if i.mnemonic not in isa.STACK and any(isinstance(o, MemOp) and o.base == "rsp" for o in i.operands)
-    )
+def spill_accesses(loop: IrLoop, arrays: tuple[range, ...] = ()) -> int:
+    """Instructions of the loop body that read or write a stack slot: spilled variables. [rsp + k]
+    on x86-64; [x29, #k] on aarch64, where the local arrays (their offsets in `arrays`) are too."""
+
+    def slot(o: object) -> bool:
+        if not isinstance(o, MemOp):
+            return False
+        return o.base == "rsp" or (o.base == "x29" and not any(o.disp in a for a in arrays))
+
+    return sum(1 for i in loop.instrs() if i.mnemonic not in isa.STACK and any(slot(o) for o in i.operands))
 
 
 def _check(value: float, op: str, target: float) -> bool:
@@ -1030,7 +1033,7 @@ def analyze_loop(
     metrics = {
         "cycles_per_iter": report.cycles_per_iter,
         "uops_per_iter": float(report.fused_uops),
-        "spills_per_iter": float(spill_accesses(loop)),
+        "spills_per_iter": float(spill_accesses(loop, fn.frame_arrays)),
         # calls executed per iteration (@expect(calls_per_iter == 0): the @inline took them all)
         "calls_per_iter": sum(
             w for li, w in zip(body, weights, strict=True) for i in li.instrs if i.mnemonic == "call"

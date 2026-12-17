@@ -284,6 +284,7 @@ class IrFunction:
     spans: dict[str, tuple[int, int]] | None = None  # live range of each variable in statement positions
     globals: dict[str, Global] = field(default_factory=dict)  # globals of the program (for the interpreter)
     stack: Frame | None = None  # spills and local arrays (cpu-lang layout)
+    frame_arrays: tuple[range, ...] = ()  # aarch64: the offsets from x29 of the local arrays
     module: str | None = None  # `import std.mem`: the module it comes from (None: the file itself)
     instance: str | None = None  # `sum(T = f32)`: an instance of a generic (generics.py)
     borrows: tuple[str, ...] = ()  # `dst: mut ptr<f32>`: noalias deduced from the borrow (borrows.py)
