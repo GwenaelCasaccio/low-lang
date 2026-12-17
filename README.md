@@ -5924,6 +5924,7 @@ sudo sysctl --system
 ## Développement
 
 ```sh
+mise run test-concerned  # les tests des fichiers modifiés depuis origin/master (règles : tests/concerned.toml)
 mise run check      # lint + mypy strict + tests (en parallèle, puis ceux qui mesurent la machine, seuls)
 mise run fmt        # formatage ruff
 mise run demo       # simule les exemples

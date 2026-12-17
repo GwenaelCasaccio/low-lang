@@ -7,6 +7,8 @@ import pytest
 from cpu_lang import parser, sema
 from cpu_lang.ir import Diagnostic, Level, Program
 
+from .concerned import changed_files, concerned
+
 EXAMPLES = Path(__file__).parent.parent / "examples"
 
 
@@ -35,6 +37,34 @@ def part_of(items: list[str], part: int, parts: int) -> set[str]:
 
 def pytest_addoption(parser: pytest.Parser) -> None:
     parser.addoption("--part", metavar="K/N", help="only the K-th of N parts of the tests (1/4 ... 4/4)")
+    parser.addoption(
+        "--concerned",
+        nargs="?",
+        const="origin/master",
+        metavar="BASE",
+        help="only the tests of the files changed since BASE (origin/master), by the rules of concerned.toml",
+    )
+
+
+def pytest_report_header(config: pytest.Config) -> list[str]:
+    base = config.getoption("--concerned")
+    if not base:
+        return []
+    choice = concerned(changed_files(base))
+    if choice.whole:
+        return [f"concerned: tous les tests, {choice.whole} n'a pas de règle plus étroite"]
+    return [f"concerned: {len(choice.tests)} fichier(s) de tests depuis {base}"]
+
+
+def pytest_ignore_collect(collection_path: Path, config: pytest.Config) -> bool | None:
+    """--concerned: the other test files are not even imported."""
+    base = config.getoption("--concerned")
+    if not base or not collection_path.name.startswith("test_"):
+        return None
+    if not hasattr(config, "_concerned"):
+        config._concerned = concerned(changed_files(base))  # type: ignore[attr-defined]
+    choice = config._concerned  # type: ignore[attr-defined]
+    return True if choice.whole is None and collection_path.name not in choice.tests else None
 
 
 # last: the parts are made of what -m and -k kept
