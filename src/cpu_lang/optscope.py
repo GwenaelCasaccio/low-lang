@@ -82,6 +82,19 @@ def by_hand(body: Body) -> None:
     raise OptError(f"ligne {st.line}, `{st}` : une instruction ou un saut écrit à la main, que la passe ne suit pas")
 
 
+def jumps_inside(body: Body) -> None:
+    """by_hand, but a jump to a label of the body is followed: what the copy of a function with
+    several returns leaves (inline.py). Enough for a pass that changes no order."""
+    labels = {st.name for st in walk(body) if isinstance(st, s.Label)}
+    kept = [
+        st
+        for st in walk(body)
+        if not isinstance(st, s.Label)
+        and not (isinstance(st, s.Instr) and st.mnemonic == "jmp" and st.operands[0] in {s.Name(n) for n in labels})
+    ]
+    by_hand(tuple(st for st in kept if isinstance(st, (s.Instr, s.Goto, s.LabelTable))))
+
+
 def leaves(body: Body) -> int | None:
     """The line of a break or continue of a loop outside the body: a way out of the scope."""
     for st in body:

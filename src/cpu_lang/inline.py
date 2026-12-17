@@ -406,7 +406,7 @@ def _tail(f: s.Function, stmts: tuple[s.Stmt, ...], sink: tuple[s.Expr, str] | N
                 then, orelse = _tail(f, st.then, sink), _tail(f, (*st.orelse, *rest), sink)
             elif _always_returns(st.orelse):
                 then, orelse = _tail(f, (*st.then, *rest), sink), _tail(f, st.orelse, sink)
-            elif any(isinstance(x, s.VarDecl) for x in rest):
+            elif _declared(rest):
                 raise _NeedJump  # the rest in both branches would declare its variables twice
             else:  # the rest in both branches
                 then, orelse = _tail(f, (*st.then, *rest), sink), _tail(f, (*st.orelse, *rest), sink)

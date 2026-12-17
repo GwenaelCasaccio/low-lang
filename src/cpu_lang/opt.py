@@ -51,9 +51,9 @@ from cpu_lang.optscope import (
     OptError,
     Pass,
     Scope,
-    by_hand,
     declared,
     inner,
+    jumps_inside,
     leaves,
     names_in,
     nodes,
@@ -301,7 +301,7 @@ def _sroa(scope: Scope, p: s.OptPass, body: Body) -> tuple[Body, str]:
     structs = fields._structs(dataclasses.replace(scope.f, body=(*scope.rest, *body)))
     if v not in structs:
         raise OptError(f"{v} n'est pas une struct locale (var {v}: S)")
-    by_hand(body)
+    jumps_inside(body)
     layout = STRUCTS[structs[v]]
     forwarded = fields._forwarded(body, {v: structs[v]})  # var p: ptr<S> = &v, what a copied body leaves
     outside = names_in(scope.rest)
