@@ -2446,6 +2446,35 @@ source après les passes ; `+10%` par rapport au même fichier sans ses passes, 
 se comptent, et donnent donc le même résultat sur toutes les machines. Le temps des passes n'est qu'affiché,
 à la fin du rapport de `--passes`. Le budget d'un fichier importé ne compte pas.
 
+#### Prouver les passes : `--validate`
+
+```
+$ cpu-lang asm gemm.cl --validate -o gemm.s
+✔ gemm, licm : prouvée pour toutes les entrées, jusqu'à 3 tours par boucle (384 ms)
+✔ gemm, cse : prouvée pour toutes les entrées, jusqu'à 3 tours par boucle (401 ms)
+```
+
+Après chaque passe, la fonction d'avant et celle d'après sont exécutées sur des symboles : paramètres et mémoire
+quelconques. z3 cherche alors des valeurs qui les distinguent : un résultat, un octet écrit, un arrêt du
+programme, ou une lecture que la fonction ne faisait pas. S'il en trouve, c'est une erreur, avec ces
+valeurs :
+
+```
+@opt(if_convert) : la passe change le programme : le résultat change avec a = 0x0, b = 0x0, n = 1, k = 0
+```
+
+La même option existe pour `cpu-lang test`. Ce que la preuve ne couvre pas :
+
+- **Les tours au-delà de la borne**, 3 par boucle, réglable par `--turns`. Une boucle au nombre de tours
+  constant est suivie en entier, jusqu'à 100 tours, si rien dans son corps ne dépend des données.
+- **L'arithmétique flottante** : prouvé veut dire les mêmes opérations sur les mêmes opérandes.
+- **Le passage à l'assembleur** : la preuve porte sur les instructions du source.
+- **Ce qu'elle ne sait pas suivre** (opérations atomiques, instructions écrites à la main,
+  `overflow(check)`) ou ne conclut pas en 30 s : la passe est marquée `?`, non vérifiée, avec la raison. Ce
+  n'est pas une erreur.
+
+z3 est une dépendance facultative : `uv sync --extra preuve`. Une compilation ordinaire ne valide rien.
+
 #### Chercher les passes : `explore --opt`
 
 ```
@@ -5888,6 +5917,7 @@ src/cpu_lang/
   evaluate.py                              # les fonctions @comptime, exécutées à la compilation
   comptime.py                              # constantes, répétitions, planifications (schedule), réductions sum
   explore.py                               # comparaison de planifications
+  optproof.py                              # validation des passes @opt par z3 (--validate)
   report.py      cli.py                    # rendu terminal (Rich), CLI (Typer)
   tui.py                                   # vue interactive (Textual)
 ```

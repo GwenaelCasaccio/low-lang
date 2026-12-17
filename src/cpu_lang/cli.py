@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import shutil
 import subprocess
@@ -18,7 +19,7 @@ from cpu_lang import advise as advise_mod
 from cpu_lang import against as against_mod
 from cpu_lang import bench as bench_mod
 from cpu_lang import calibrate as calibrate_mod
-from cpu_lang import codegen, equivalence, expand, mca, nolibc, parser, report, sema, variants
+from cpu_lang import codegen, equivalence, expand, mca, nolibc, optproof, parser, report, sema, variants
 from cpu_lang import profile as profile_mod
 from cpu_lang.ir import IrFunction, IrLoop, Level, Program
 from cpu_lang.modules import LIB
@@ -67,6 +68,32 @@ _WITH_VARIANTS: set[Path] = set()  # files loaded by _load that have variants (`
 
 
 _LIBC: dict[Path, tuple[list[str], bool]] = {}  # file -> (its extern fn, a _start added): build's link
+
+
+ValidateOpt = Annotated[
+    bool, typer.Option("--validate", help="prouve avec z3 que chaque passe de @opt(...) garde les mêmes résultats")
+]
+TurnsOpt = Annotated[int, typer.Option("--turns", min=1, max=16, help="--validate : tours suivis par boucle")]
+
+
+def _validation(wanted: bool, turns: int) -> contextlib.AbstractContextManager[None]:
+    if not wanted:
+        return contextlib.nullcontext()
+    if not optproof.available():
+        err.print("[bold red]erreur:[/] --validate a besoin de z3 : uv sync --extra preuve (ou pip install z3-solver)")
+        raise typer.Exit(2)
+    return optproof.validated(turns)
+
+
+def _print_proofs(program: Program) -> None:
+    """One line for each pass; a pass that changes the program is an error already (opt.py)."""
+    checked = [a for a in program.applied if a.proof]
+    for a in checked:
+        proved = not a.proof.startswith("non vérifiée")
+        mark = Text("✔ ", style="green") if proved else Text("? ", style="yellow")
+        err.print(Text.assemble(mark, (f"{a.function}, {a.what}", "bold"), f" : {a.proof}"))
+    if not checked:
+        err.print("aucune passe de @opt(...) à valider")
 
 
 def _load(
@@ -179,9 +206,14 @@ def asm(  # noqa: PLR0917 - les options de la commande
         bool,
         typer.Option("--passes", help="à la place : ce que chaque passe de @opt(...) a fait, et son résultat"),
     ] = False,
+    validate: ValidateOpt = False,
+    turns: TurnsOpt = optproof.TURNS,
 ) -> None:
     """Génère l'assembleur (x86-64 : syntaxe Intel, GNU as)."""
-    program, _ = _load(file, uarch, target, overflow_check)
+    with _validation(validate, turns):
+        program, _ = _load(file, uarch, target, overflow_check)
+    if validate:
+        _print_proofs(program)
     if passes:
         print("\n".join(expand.passes(program)))
         return
@@ -281,7 +313,7 @@ def build(  # noqa: PLR0917 - typer maps parameters to CLI options
 
 
 @app.command("test")
-def test_cmd(
+def test_cmd(  # noqa: PLR0917 - les options de la commande
     file: FileArg,
     uarch: UarchOpt = None,
     target: TargetOpt = None,
@@ -289,6 +321,8 @@ def test_cmd(
     no_guard: Annotated[
         bool, typer.Option("--no-guard", help="sans les appels sur @data dont les tranches touchent une page protégée")
     ] = False,
+    validate: ValidateOpt = False,
+    turns: TurnsOpt = optproof.TURNS,
 ) -> None:
     """Exécute les blocs `test "nom" { ... assert(...) ... }` sur la machine (as et ld ; cc
     seulement si le programme appelle la libc ; une autre cible tourne dans qemu-aarch64).
@@ -296,7 +330,10 @@ def test_cmd(
     contre une page protégée."""
     from cpu_lang import testing  # noqa: PLC0415
 
-    _, ua = _load(file, uarch, target, overflow_check)  # the program as written must compile
+    with _validation(validate, turns):
+        program, ua = _load(file, uarch, target, overflow_check)  # the program as written must compile
+    if validate:
+        _print_proofs(program)
     try:
         with console.status("compilation et exécution des tests..."):
             outcomes, diags, output = testing.run(
