@@ -130,12 +130,12 @@ def register_structs(structs: list[s.Struct]) -> list[tuple[int, str]]:
                 align = max(align, falign)
                 continue
             t = type_of(kind)
-            if t is None or (t.cls is RegClass.VEC and not t.scalar):
+            if t is None:
                 errors.append(
                     (st.line, f"struct {st.name}: champ '{fname}' de type '{kind}' (entier, f32, f64, ptr<T>, struct)")
                 )
                 continue
-            size = ELEM_SIZE.get(kind, 8)
+            size = _held(kind)
             offset = -(-offset // size) * size
             fields[fname] = (kind, offset)
             offset += size
@@ -146,6 +146,17 @@ def register_structs(structs: list[s.Struct]) -> list[tuple[int, str]]:
         STRUCT_ALIGN[st.name] = align
         errors += _check_layout(st)
     return errors
+
+
+def _held(kind: str) -> int:
+    """The bytes a value takes in a struct: a vector, all its lanes (and its alignment is its size)."""
+    t = _vector(kind)
+    return t.bits // 8 if t is not None else ELEM_SIZE.get(kind, 8)
+
+
+def _vector(kind: str) -> Type | None:
+    t = type_of(kind)
+    return t if t is not None and t.cls is RegClass.VEC and not t.scalar else None
 
 
 INSIDE = "[]"  # r[i] with the field `data[]`: the element i of the array r[0].data (arrayfields.py)
@@ -251,10 +262,10 @@ def _register_union(st: s.Struct, names: set[str]) -> list[tuple[int, str]]:
         if kind in names:  # a cycle, already reported
             continue
         t = type_of(kind)
-        if t is None or (t.cls is RegClass.VEC and not t.scalar):
+        if t is None:
             errors.append((st.line, f"union {st.name}: variante '{fname}' de type '{kind}' (entier, f32, f64, ptr<T>)"))
             continue
-        align = max(align, ELEM_SIZE.get(kind, 8))
+        align = max(align, _held(kind))
     tag_size = ELEM_SIZE[tag_kind]
     at = -(-tag_size // align) * align
     fields = {"tag": (tag_kind, 0)}
@@ -265,7 +276,7 @@ def _register_union(st: s.Struct, names: set[str]) -> list[tuple[int, str]]:
             fields |= {f"{fname}.{k}": (fk, at + fo) for k, (fk, fo) in STRUCTS[kind].items()}
         elif type_of(kind) is not None:
             fields[fname] = (kind, at)
-    largest = max((ELEM_SIZE.get(k, 8) for f, k in variants if f in fields or f in inner), default=0)
+    largest = max((_held(k) for f, k in variants if f in fields or f in inner), default=0)
     STRUCTS[st.name] = fields
     SUBSTRUCTS[st.name] = inner
     STRUCT_ALIGN[st.name] = max(align, tag_size)
@@ -1837,6 +1848,7 @@ KEEP = {"<": "ae", "<=": "a", ">": "be", ">=": "b", "==": "ne", "!=": "e"}
 KEEP_SIGNED = {"<": "ge", "<=": "g", ">": "le", ">=": "l", "==": "ne", "!=": "e"}
 SETCC_SIGNED = {"<": "setl", "<=": "setle", ">": "setg", ">=": "setge", "==": "sete", "!=": "setne"}
 HORIZONTAL = {"hsum": "add", "hmax": "max", "hmin": "min"}  # across the lanes of a vector
+MASKED_LANES = {"f32": 32, "i32": 32, "f64": 64, "i64": 64}  # lanes a mask selects (vmaskmovps, vmaskmovpd)
 INT_LANES = {"i32": "f32", "i64": "f64"}  # integer lanes -> the floats whose comparison they hold
 INT_LANE_ELEMS = {
     "i32": ("u32", "i32"),
@@ -2136,15 +2148,24 @@ class Lowerer:
             if field not in fields:
                 raise self.fail(f"struct {bt.pointee} : pas de champ '{field}' ({', '.join(fields)})")
             kind, offset = fields[field]
-            return kind, stride, offset
+            lanes = _vector(kind)
+            return (lanes.elem or kind) if lanes is not None else kind, stride, offset
         if field is not None:
             raise self.fail(f"'{base}' pointe des {bt.pointee} : pas de champ '.{field}'")
         return bt.pointee, stride, 0
+
+    def vector_field(self, base: str, field: str | None) -> Type | None:
+        """The type of p[i].v, a field that holds a vector: read and written whole."""
+        bt = self.fn.var_type(base, self.line)
+        held = field_at(bt.pointee or "", field) if bt is not None and field is not None else None
+        return _vector(held[0]) if held is not None else None
 
     def check_index(self, base: str, index: s.Expr, field: str | None = None) -> None:
         t = self.type
         elem, _, _ = self.element(base, field)
         what = str(s.Index(base, index, field))
+        if (held := self.vector_field(base, field)) is not None and held.name != t.name:
+            raise self.fail(f"types incompatibles: '{what}' est {held.name}, l'expression est {t.name}")
         same_bits = INT_LANE_ELEMS.get(t.elem or "", ()) if t.cls is RegClass.VEC else ()
         if t.cls is RegClass.VEC and t.elem != elem and elem not in same_bits:
             raise self.fail(f"types incompatibles: '{what}' est {elem}, l'expression est {t.name}")
@@ -2466,14 +2487,23 @@ class Lowerer:
             raise _LoweringError
         if mt.cls is not RegClass.VEC or mt.scalar or mt.bits != self.type.bits:
             raise self.fail(f"masque '{mask}' : {mt.name}, un vecteur de la largeur de {self.type.name} est attendu")
+        lane = MASKED_LANES.get(self.type.elem or "")
+        if lane is None or lane != MASKED_LANES.get(mt.elem or ""):
+            raise self.fail(f"masque '{mask}' : {mt.name}, des voies de 32 ou 64 bits comme {self.type.name}")
 
     def check_call(self, name: str, arg: s.Expr) -> None:
         if name not in BUILTINS:
             raise self.fail(f"fonction intégrée inconnue '{name}' (disponible: {', '.join(BUILTINS)})")
+        if name == "mask" and isinstance(arg, s.Imm):  # mask(8): every lane on
+            t = self.type
+            count = t.bits // (64 if t.elem in ("f64", "i64") else 32)
+            if t.elem not in MASKED_LANES or t.scalar or arg.value != count:
+                raise self.fail(f"mask({arg}) : une constante vaut toutes les voies ; sinon une variable entière")
+            return
         if name == "mask":  # mask(n): lanes 0 .. n-1 on (n below the lane count)
             at = self.fn.var_type(arg.ident, self.line) if isinstance(arg, s.Name) else None
-            if at is None or at.cls is not RegClass.GPR or self.type.cls is not RegClass.VEC or self.type.scalar:
-                raise self.fail(f"mask({arg}) : un entier (variable) vers un vecteur f32x8 / f64x4")
+            if at is None or at.cls is not RegClass.GPR or self.type.elem not in MASKED_LANES or self.type.scalar:
+                raise self.fail(f"mask({arg}) : un entier (variable) vers un vecteur f32x8, f64x4, i32x8 ou i64x4")
             return
         splat = name == "splat"
         if splat and isinstance(arg, s.Index):  # splat(a[k]): broadcast by the load port
@@ -3300,6 +3330,8 @@ class Lowerer:
                 self.emit(self.mov_mem_at(e), t, self.operand(e))
             case s.Call("splat"):
                 self.splat(e, t)
+            case s.Call("mask", s.Imm()):
+                self.emit("vpcmpeqd", t, t, t)  # equal to itself: every bit set, whatever it held
             case s.Call("mask", s.Name() as n):
                 self.lane_mask(n, t)
             case s.Masked(s.Mem() as mem, mask):  # a[i] already replaced by its address (indexed)
@@ -3308,6 +3340,8 @@ class Lowerer:
                 self.horizontal(e, t)
             case s.Convert(kind, arg, at):
                 self.convert_float(TYPES[kind], arg, t, at if isinstance(at, Type) else None)
+            case _:
+                raise self.fail(f"'{e}' : pas de forme vecteur")  # never a register left as it was
 
     def struct_of(self, e: s.Expr) -> str | None:
         """p[i] of a ptr<Struct> or an array of structs, or p[i].pos, a struct held inside
@@ -3501,6 +3535,11 @@ class Lowerer:
                 t = self.fn.var_type(stmt.target.ident, self.line)
                 if t is None:
                     raise _LoweringError
+            elif (
+                isinstance(stmt.target, s.Index)
+                and (whole := self.vector_field(stmt.target.base, stmt.target.field)) is not None
+            ):
+                t = whole  # p[i].v = ...: every lane
             elif isinstance(stmt.target, s.Index) and (et := self.elem_type(stmt.target)).cls is RegClass.GPR:
                 t = et  # a[i] = ... on a ptr<u8>: the value is a u8 (stored with mov byte)
                 held = self._known_type(stmt.value.ident) if isinstance(stmt.value, s.Name) and not stmt.op else None

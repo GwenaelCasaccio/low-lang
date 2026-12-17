@@ -64,6 +64,9 @@ from cpu_lang.comptime import (
 MAX_INSTANCES = 256  # generics calling generics: a bound on what one file creates
 
 
+ADVANCE = ("next", "next_chunk")  # called without the type: next(&it) is Merge.next(&it), it a Merge
+
+
 class GenericError(Exception):
     def __init__(self, message: str, line: int) -> None:
         super().__init__(message)
@@ -419,7 +422,7 @@ def instantiate(module: s.Module, builtin: frozenset[str]) -> s.Module:
         if isinstance(node, s.FnCall) and (
             (owner := node.fn.rpartition("."))[0] in types
             or "<" in owner[0]
-            or (node.fn == "next" and "next" not in plain and "next" not in generic and len(node.args) == 1)
+            or (node.fn in ADVANCE and node.fn not in plain and node.fn not in generic and len(node.args) == 1)
         ):  # next(&it): the method next of the type of it ; Take<Upto>.next(it): T.next(it) in an instance
             kind = owner[0] or _pointed(node.args[0], scope, layouts)
             if (found := method(kind, owner[2])) is not None:

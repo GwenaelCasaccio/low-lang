@@ -17,6 +17,7 @@ class Semantics:
     writes_flags: bool = False
     reads_flags: bool = False
     zero_idiom: bool = False  # `xor r, r` style: result independent of the inputs
+    ones_idiom: bool = False  # `vpcmpeqd r, r, r`: every bit set whatever r held, but a uop executes
     fuses_with_jcc: bool = False  # macro-fusion candidate (cmp/test/add/sub/and/inc/dec)
     address_only: bool = False  # memory operand is an address, not an access (lea)
     branch: bool = False
@@ -190,7 +191,7 @@ TABLE: dict[str, Semantics] = {
     "vpor": _AVX3,
     "vpaddd": _AVX3,
     "vpcmpgtd": _AVX3,
-    "vpcmpeqd": _AVX3,  # lane > lane (signed): all ones / zeros (masks of tail = mask)
+    "vpcmpeqd": _sem(arity=(3,), ones_idiom=True),  # lane > lane (signed): all ones / zeros (masks of tail = mask)
     "vpcmpgtq": _AVX3,
     "vpcmpeqb": _AVX3,  # byte == byte: 0xff / 0x00 (32 lanes in a ymm)
     "vpcmpgtb": _AVX3,  # byte > byte (signed)

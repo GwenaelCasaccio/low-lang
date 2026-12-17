@@ -1092,6 +1092,43 @@ seule instance, s'écrit aussi.
 `examples/iterators.cl` a la fusion et un lexeur avec `peek` ; le `Reader` de `std.io` est un
 `Iterator<slice<u8>>`.
 
+#### Par vecteurs : `next_chunk`
+
+Un itérateur peut rendre plusieurs valeurs à la fois. `next_chunk` (`interface ChunkIterator<V>` de
+`std.iter`) rend un vecteur `v` et un masque `on` : les voies qui tiennent une valeur. Toutes, sauf à
+la fin ; un seul corps de boucle suffit donc :
+
+```
+impl ChunkIterator<f32x8> for Floats {
+    fn next_chunk(it: mut ptr<Floats>) -> Option<Chunk<f32x8>> { ... }
+}
+
+@opt(flatten(it))
+while (var c = next_chunk(&it)) { acc = acc + (c.v & c.on) }
+```
+
+Ce que tient une voie vide ne compte pas, `c.v & c.on` y met 0. Pour écrire l'itérateur :
+
+- `mask(n)` allume les voies 0 à n - 1 (`n` une variable entière), `mask(8)` toutes les voies ; des voies
+  de 32 ou 64 bits, flottantes ou entières ;
+- `masked(a[i], on)` lit les seules voies de `on` (`vmaskmovps`) : rien après la fin du tableau. Le
+  masque est une variable. NEON n'a pas cette lecture : sur aarch64 c'est une erreur, les derniers
+  éléments passent par un tableau local de 4 `f32`, lu entier ;
+- une struct peut avoir des champs vecteurs, lus et écrits entiers ;
+- la fin du tableau dans un bloc `@cold` : sinon le tour ordinaire saute par-dessus.
+
+`examples/next_chunk.cl`, cycles par tour de 8 `f32` (Golden Cove, tableau de 12000 valeurs) :
+
+| | simulé | mesuré |
+|---|---|---|
+| un appel par tour | 9,3 | |
+| `@opt(flatten(it))`, sans `@cold` | 3,0 | 2,4 |
+| `@opt(flatten(it))`, la fin en `@cold` | 2,0 | 2,4 |
+| `chunks<8>`, interne | 2,0 | 2,4 |
+
+Sans `@cold`, le simulateur compte deux sauts pris par tour, un par cycle au plus ; le processeur
+rejoue une boucle si courte depuis son tampon (LSD) et ne les paie pas.
+
 ### Valeurs en paramètre : `comptime k: u64`
 
 Un paramètre `comptime` d'un type entier, ou `bool` (0 ou 1), est un nombre connu à la compilation.
@@ -4889,7 +4926,7 @@ coût par élément, pour le P-core et pour l'E-core**, vérifiés par
 | `std.map` | `Map<K, V>` (`K: Hash`), `map_init(K, V, &m)`, `map_put(K, V, &m, &h, k, v)` (→ `bool`), `map_put_or_exit`, `map_get(K, V, &m, k)` (→ `Option<V>`), `map_ptr` (→ `Option<ptr<V>>`), `map_has`, `map_ptr_or_put(K, V, &m, &h, k, first)` (une seule recherche, pour compter), `map_del` (→ `bool`), `map_reserve`, `map_clear`, `map_free`, `for (s in map_each(K, V, &m))` : table de hachage sur un tas de `std.alloc`, sans la libc | `map_get`, clé `u64`, en L1 : 8,5 c simulés (trouvée), 14,7 (absente) | 14,8 et 17,0 |
 | `std.deque` | `Deque<T>`, une file à deux bouts (un anneau) : `deque_init(T, &d)`, `deque_push_back(T, &d, &h, x)` et `deque_push_front` (→ `bool`), `deque_pop_front(T, &d)` et `deque_pop_back` (→ `Option<T>`), `deque_at(T, &d, i)`, `deque_len`, `deque_reserve`, `deque_free` |
 | `std.queue` | File de priorité dans un `Vec<T>` : `queue_push(T, &q, &h, x, before)` (→ `bool`), `queue_pop(T, &q, before)` (→ `Option<T>`), `queue_make(T, a, n, before)` ; `before` est une closure, `\|a, b\| a.due < b.due` |
-| `std.iter` | `interface Iterator(comptime T: type)` : `next(&it) -> Option<T>` |
+| `std.iter` | `interface Iterator(comptime T: type)` : `next(&it) -> Option<T>` ; `interface ChunkIterator(comptime V: type)` : `next_chunk(&it) -> Option<Chunk<V>>`, un vecteur et ses voies valides |
 | `std.bitset` | `Bitset` : `bitset_init(&b, &h, bits)`, `bitset_set`, `_clear`, `_flip`, `_has`, `bitset_next(&b, i)`, `bitset_count`, `bitset_and`, `_or`, `_xor`, `_minus` (sur place), `for (i in bitset_each(&b))` |
 | `std.file` | `file_map(chemin)`, `file_read(fd)` (→ `(octets, longueur)`, un 0 après ; une longueur négative est l'erreur du noyau), `file_unmap` : un fichier entier, sans la libc | `mmap` : rien n'est copié | idem |
 | `std.pool` | `Pool`, `pool_init(&pl, &h)`, `pool_alloc(T, &pl)` (→ `Option<ptr<T>>`), `pool_free(T, &pl, p)`, `pool_live`, `pool_release` : objets d'un type, libérables un par un (liste libre), sur un tas de `std.alloc` | réutiliser : 1 lecture + 1 écriture ; libérer : 4 instructions | idem |

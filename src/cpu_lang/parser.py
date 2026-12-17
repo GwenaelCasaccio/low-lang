@@ -25,7 +25,7 @@ REDUCTIONS = ("sum", "max", "min", "count")
 SEARCHES = ("find", "any", "all")
 ITERATOR_ONLY = (*SEARCHES, "fold", "compact")
 CONVERSIONS = frozenset({"u8", "u16", "u32", "u64", "i8", "i16", "i32", "i64", "bool", "f32", "f64"})
-BUILTINS = ("hsum", "hmax", "hmin", "splat", "popcount")  # one argument, fixed instructions (exprs.py)
+BUILTINS = ("hsum", "hmax", "hmin", "splat", "popcount", "mask")  # one argument, fixed instructions (exprs.py)
 
 
 @dataclass(frozen=True)
@@ -1219,6 +1219,10 @@ class _ToSyntax(Transformer[Token, s.Module]):
             if not isinstance(test, s.BinOp) or test.op not in s.COMPARISONS:
                 test = s.BinOp("!=", test, s.Imm(0))
             return s.BinOp("select", test, s.BinOp("pick", *args))
+        if str(name) == "masked" and len(args) == 2 and isinstance(args[0], (s.Index, s.Chained)):
+            if not isinstance(args[1], s.Name):
+                raise ParseError(f"masked(a[i], on) : on est une variable, pas {args[1]}", meta.line, meta.column)
+            return s.Masked(args[0], args[1].ident)
         if (c := next((a for a in args if isinstance(a, s.BinOp) and a.op in s.COMPARISONS), None)) is not None:
             raise ParseError(
                 f"{name}(... {c} ...) : une comparaison en argument s'écrit dans select(c, x, y) seulement ; "
