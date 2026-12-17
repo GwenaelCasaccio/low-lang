@@ -1206,6 +1206,7 @@ def allocate(
         if not d.kind.startswith("["):
             continue
         elem, count = d.kind[1:-1].split("; ")
+        type_of(f"ptr<{elem}>")  # [ptr<Node>; 64]: the first use of ptr<Node> as an element
         if elem not in ELEM_SIZE or not count.isdigit():
             continue
         size = ELEM_SIZE[elem] * int(count)

@@ -426,6 +426,21 @@ def _reads(node: object) -> set[str]:
     return out
 
 
+def _in_frame(body: tuple[s.Stmt, ...], arrays: frozenset[str]) -> tuple[s.Stmt, ...]:
+    """`stack[top]` of an array kept in the frame: `gen.frame[0].stack[top]`, in place. Its address
+    (passed to a function, &stack[k]) holds from one next to the other: a frame is never copied."""
+
+    def visit(n: object) -> object | None:
+        match n:
+            case s.Index(base, index, field) if base in arrays:
+                return s.Chained(s.Index(FRAME, s.Imm(0), base), index, field)
+            case s.Name(v) if v in arrays:
+                return s.Ref(s.Chained(s.Index(FRAME, s.Imm(0), v), s.Imm(0)))
+        return None
+
+    return _rebuilt(body, visit)  # type: ignore[return-value]
+
+
 def _size(kind: str) -> int:
     from cpu_lang.exprs import ELEM_SIZE  # noqa: PLC0415
 
@@ -437,7 +452,7 @@ class _Machine:
     """X__next and the frame X.frame of one generator."""
 
     gen: s.Function
-    fields: tuple[tuple[str, str], ...]  # (variable, type), state last
+    fields: tuple[tuple[str, str], ...]  # (variable, type), the state, then the arrays
     entry: tuple[str, ...]  # what the start reads: the parameters set when the frame is made
     function: s.Function
     struct: s.Struct
@@ -464,11 +479,19 @@ def _machine(g: s.Function, body: tuple[s.Stmt, ...], option: str) -> _Machine:
         raise GeneratorError(f"{g.name} : &{v}, mais {v} traverse un yield : son adresse ne survit pas à la reprise",
                              g.line)  # fmt: skip
     for v in sorted(kept):
-        if kinds[v].startswith(("[", "slice<")):
-            raise GeneratorError(f"{g.name} : {v}: {kinds[v]} traverse un yield ; la frame ne garde que des scalaires",
-                                 g.line)  # fmt: skip
-    order = sorted(kept, key=lambda v: (-_size(kinds[v]), [p.name for p in g.params].count(v) == 0, v))
-    fields = (*((v, kinds[v]) for v in order), (STATE, "u8"))
+        if kinds[v].startswith("slice<"):
+            raise GeneratorError(f"{g.name} : {v}: {kinds[v]} traverse un yield ; la frame garde des scalaires et "
+                                 "des tableaux, pas une tranche", g.line)  # fmt: skip
+    arrays = sorted(v for v in kept if kinds[v].startswith("["))
+    if arrays:  # in the frame all along: read and written there, never copied
+        body = _in_frame(body, frozenset(arrays))
+        saved = {
+            id(y): saved[i] for y, i in zip((n for n in _walk(body) if isinstance(n, s.Yield)), saved, strict=True)
+        }
+        yields = [n for n in _walk(body) if isinstance(n, s.Yield)]
+    order = sorted(kept - set(arrays), key=lambda v: (-_size(kinds[v]), [p.name for p in g.params].count(v) == 0, v))
+    # the arrays last: the scalars and the state stay at short offsets
+    fields = (*((v, kinds[v]) for v in order), (STATE, "u8"), *((v, kinds[v]) for v in arrays))
     written = {n.target.ident for n in _walk(body) if isinstance(n, s.Assign) and isinstance(n.target, s.Name)}
     written |= {n.name for n in _walk(body) if isinstance(n, s.VarDecl)}
 
@@ -487,7 +510,7 @@ def _machine(g: s.Function, body: tuple[s.Stmt, ...], option: str) -> _Machine:
         out: list[s.Stmt] = []
         for st in stmts:
             if isinstance(st, s.VarDecl):
-                if st.init is not None:
+                if st.init is not None and st.name not in arrays:
                     out.append(s.Assign(s.Name(st.name), "", st.init, st.line))
             elif isinstance(st, s.Yield):
                 count["k"] += 1
@@ -509,7 +532,7 @@ def _machine(g: s.Function, body: tuple[s.Stmt, ...], option: str) -> _Machine:
     frame = f"{g.name}.frame"
     end = g.body[-1].line if g.body else g.line
     labels = (f"{g.name}.debut", *(f"{g.name}.reprise{k}" for k in range(1, len(yields) + 1)))
-    decls = [s.VarDecl(v, k, g.line) for v, k in kinds.items()]
+    decls = [s.VarDecl(v, k, g.line) for v, k in kinds.items() if v not in arrays]
     head = [
         *decls,
         s.Goto(at(STATE), labels, g.line),
@@ -532,7 +555,7 @@ def _machine(g: s.Function, body: tuple[s.Stmt, ...], option: str) -> _Machine:
     )
     lines = {id(y): y.line for y in yields}
     why = {}
-    for v in order:
+    for v in [*order, *arrays]:
         at_lines = sorted(lines[i] for i, keep in saved.items() if v in keep)
         parts = (["paramètre, lu au début"] if v in entry else []) + (
             [f"vivante au yield l.{', l.'.join(map(str, at_lines))}"] if at_lines else []

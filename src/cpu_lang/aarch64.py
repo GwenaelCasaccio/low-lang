@@ -257,6 +257,7 @@ class _Fn:
             return
         if kind.startswith("[") and kind.endswith("]") and "; " in kind:  # a local array, in the frame
             elem, count = kind[1:-1].split("; ")
+            exprs.type_of(f"ptr<{elem}>")  # [ptr<Node>; 64]: the first use of ptr<Node> as an element
             if elem not in ELEM_SIZE or not count.isdigit():
                 raise _not_yet(line, f"le tableau local {kind}")
             self.arrays[name] = (elem, int(count))
