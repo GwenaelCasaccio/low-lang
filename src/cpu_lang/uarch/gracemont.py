@@ -94,6 +94,7 @@ GRACEMONT = Uarch(
     stack_sync_latency=1,
     mispredict_penalty=10,  # calibrated as on Golden Cove: 16.0 cycles measured, matched at 10
     memory_renaming=True,  # measured: the same probe at 4.96 cycles, the imul alone at 4.98
+    memory_renaming_in_place=True,  # add [rsi], r10 repeated: 1.15 cycles (7.1 on Golden Cove)
     macro_fusion=False,
     datapath_bits=128,
     pmu_device="cpu_atom",

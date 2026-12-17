@@ -17,7 +17,7 @@ from cpu_lang.sim.dispatch import dispatch_paths
 from cpu_lang.sim.frontend import Source, Way
 from cpu_lang.sim.interp import Execution, InterpError, execute
 from cpu_lang.sim.layout import Layout, LayoutError, code_layout
-from cpu_lang.sim.lower import PLAIN_STORES, LoweredInstr, Uop, UopKind, lower_body
+from cpu_lang.sim.lower import LoweredInstr, Uop, UopKind, lower_body
 from cpu_lang.sim.pipeline import Forwards, LoadLatency, SimResult, Walks, simulate
 from cpu_lang.syntax import Expect
 from cpu_lang.uarch.model import Uarch
@@ -108,7 +108,7 @@ def dependency_bound(
                 start, src = 0, None
                 for r in u.reg_srcs:
                     at, key = ready.get(r, (0, None))
-                    if r in u.late and key is not None and u.reads_late(body[index.get(key, idx)].instrs[-1].mnemonic):
+                    if r in u.late and key is not None and u.reads_late(body[index.get(key, idx)]):
                         at = max(0, at - u.late[r])  # read late: the producer may finish later
                     if r in ready and at > start:
                         start, src = at, key
@@ -548,11 +548,7 @@ def _forwards(
             return None
         store = to_body[hit[1]]
         renamed = (
-            renaming
-            and hit[3]
-            and slots[idx] is not None
-            and slots[idx] == slots[store]
-            and body[store].instrs[-1].mnemonic in PLAIN_STORES  # a register as it is (not add [m], r)
+            renaming and hit[3] and slots[idx] is not None and slots[idx] == slots[store] and body[store].renamed_store
         )
         locked = any(u.serial for u in body[store].uops) and not any(u.serial for u in body[idx].uops)
         if locked:  # a locked write is not forwarded to a plain load: written first

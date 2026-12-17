@@ -3876,17 +3876,24 @@ comme au banc, et le conseil le signale.
   des octets tous égaux, chaque incrément attend le précédent par la mémoire, 7 c/itér. ;
   avec 16 cases aléatoires, les chaînes se recouvrent (≈1 c/itér.). Un store qui ne couvre
   qu'une partie du load (écrire un octet, relire 8) ne transfère pas : le load attend
-  l'écriture (≈+12 cycles, approximatif). Métriques `store_forwards_per_iter`,
+  l'écriture (≈+12 cycles, approximatif). Dans une boucle intérieure, chaque exécution du load
+  est reliée à son propre store, et la fenêtre compte les instructions exécutées : une GEMM
+  naïve (n = 24) analysée à la boucle extérieure est simulée à 1397 cycles, 1495 mesurés. Métriques `store_forwards_per_iter`,
   `forward_fails_per_iter`.
 - **renommage mémoire** (Golden Cove, Gracemont) : `mov [rsp - 8], rdx` puis
   `mov rdx, [rsp - 8]` ne coûte aucune latence, le cœur passe le registre au renommage. Mesuré
   (`bench --method tsc`) : avec un `imul` derrière, 2,8 à 3,0 cycles par tour sur Golden Cove,
   comme l'`imul` seul (4,96 contre 4,98 sur Gracemont) ; le simulateur en comptait 9. La règle
   modélisée suit les mesures : un `mov` d'un registre entier, relu à la même base +
-  déplacement, sans index. Un `add [rsp - 8], rax` répété attend le transfert (7,96 cycles
-  mesurés, 7 simulés), `[rdi + r8*8]` aussi (5,97 ; 6), et les vecteurs (`vmovups` d'un
-  `xmm` : 7,96 ; 8). Un spill entier écrit par `mov` et relu ne coûte donc presque rien sur ces
-  cœurs ; un spill vectoriel ou modifié en place, si. Paramètre `memory_renaming` du modèle.
+  déplacement, sans index. Une opération en place sans registre source l'est aussi
+  (`add qword [rsp - 8], 1`, `inc`, `neg`, `shl` d'un immédiat) : répétée, 1,0 cycle par tour
+  mesuré et simulé (1,15 sur Gracemont). Avec un registre (`add [rsp - 8], rax`), Golden Cove
+  attend le transfert (7,0 à 8,0 cycles mesurés, 7 simulés), pas Gracemont (1,15). Attendent
+  aussi `[rdi + r8*8]` (5,97 ; 6) et les vecteurs (`vmovups` d'un `xmm` : 7,96 ; 8). Un spill
+  entier ne coûte donc presque rien sur ces cœurs, sauf
+  modifié en place par un registre sur Golden Cove ; un spill vectoriel, si. Non modélisé :
+  `add r, 1` puis `mov [m], r` puis `add qword [m], 1` (7,6 mesurés, 1,4 simulé). Paramètres
+  `memory_renaming` et `memory_renaming_in_place` du modèle.
 
 ### Structures
 

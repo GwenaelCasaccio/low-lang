@@ -12,8 +12,7 @@
 // @expect(in_register(...))). Sans @hot, l'allocation ne change pas.
 //
 // Mesuré sur un i7-1260P (cpu-lang bench examples/hot.cl --uarch all), en cycles par tour :
-//   quiet       4,05 sur le P-core, 5,01 sur l'E-core (simulé 8 : le simulateur surestime
-//               le transfert store→load d'une variable en pile)
+//   quiet       3,33 sur le P-core, 4,98 sur l'E-core (simulé 3,33 et 4,99)
 //   quiet_hot   1,22 sur le P-core, 2,12 sur l'E-core (simulé 2)
 //   quiet_cold  1,25 sur le P-core, 2,11 sur l'E-core (simulé 1 et 1,2)
 // Sur aarch64, les variables @hot prennent x19 à x28 avant les autres.
