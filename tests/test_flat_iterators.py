@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import random
+import re
 from pathlib import Path
 
 import pytest
@@ -302,7 +303,8 @@ def test_flatten_without_a_loop() -> None:
 def random_iterator(seed: int) -> str:
     """A next of random tests, writes and returns, read by a loop: flattened beside called."""
     rng = random.Random(seed)
-    fields = ("i", "j", "k")
+    fields: tuple[str, ...] = ("i", "j", "k")
+    cursor = seed % 2 == 1
 
     def value(names: tuple[str, ...]) -> str:
         return rng.choice([*names, *(f"it[0].{f}" for f in fields), str(rng.randint(0, 9))])
@@ -328,11 +330,17 @@ def random_iterator(seed: int) -> str:
                 if rng.random() < 0.4:
                     out[-1:] = ["} else {", *block(names, depth + 1), "}"]
             elif depth:
+                if cursor and rng.random() < 0.8:
+                    out.append("it[0].i = p")
                 out.append(f"return {rng.choice(('Option.None', f'Option.Some({value(names)})'))}")
                 break
         return out
 
-    lines = "\n".join(block((), 0))
+    if cursor:  # i only read and written through p, as a lexer does
+        fields = ("j", "k")
+    lines = "\n".join(block(("p",) if cursor else (), 0))
+    if cursor:
+        lines = "var p: u64 = it[0].i\n" + lines + ("\nit[0].i = p" if rng.random() < 0.8 else "")
     last = f"return Option.Some({value(())})" if rng.random() < 0.7 else "return Option.None"
     reads = "\n".join(
         rng.choice(("t = t * 3 + x", "x += 1\nt ^= x", "if ((x & 3) == 1) {\ncontinue\n}", "it.j += x",
@@ -351,7 +359,7 @@ var t: u64 = 0
 while (var x = next(&it)) {{
 {reads}
 }}
-return t * 31 + it.i * 7 + it.j * 5 + it.k
+return t * 31 + {"0" if cursor else "it.i"} * 7 + it.j * 5 + it.k
 """
     sig = "(a: ptr<u64>, i: u64, j: u64) -> u64"
     return f"""
@@ -390,3 +398,74 @@ i += 1
 @both
 def test_random_iterators(tmp_path: Path, target: str) -> None:
     check(tmp_path, "import std.iter\n" + "".join(random_iterator(seed) for seed in range(25)), target)
+
+
+# --- a struct returned, in memory -------------------------------------------------------------------
+
+
+TOKENS = """
+%s
+fn %s(text: slice<u8>) -> u64 {
+    var lx: Lexer = lexer(text)
+    var t: u64 = 0
+    while (var k = next(&lx)) {
+        if (k.kind == Kind.Sign) {
+            continue
+        }
+        t = t * 3 + k.value + k.start
+    }
+    return t * 10 + lx.pos
+}
+"""
+
+
+def lexer_source() -> str:
+    text = EXAMPLE.read_text()
+    return "import std.iter\n" + text[text.index("enum Kind") : text.index("// le jeton suivant")]
+
+
+@both
+def test_the_lexer(tmp_path: Path, target: str) -> None:
+    source = lexer_source() + TOKENS % ("@opt(flatten(lx))", "joined") + TOKENS % ("", "called")
+    text = asm(source, target).split("\njoined:")[1].split(".size joined")[0]
+    assert "Lexer" not in re.sub(r"\.L\S+", "", re.sub(r"(#|//).*", "", text))
+    assert "[rsp" not in text and "[sp" not in text
+    check(tmp_path, source + """
+test "pareil" {
+    assert(joined("12 + ab*(345 - c) ") == called("12 + ab*(345 - c) "))
+    assert(joined("") == called(""))
+    assert(joined("   ") == called("   "))
+    assert(joined("7") == called("7"))
+}
+""", target)  # fmt: skip
+
+
+def random_struct_iterator(seed: int) -> str:
+    """The random iterator, its value in a struct: built in a local, copied or not before its return."""
+    text = random_iterator(seed).replace(f"It{seed}", f"St{seed}")
+    rng = random.Random(seed)
+    text = text.replace("Iterator<u64>", "Iterator<Pair>").replace("Option<u64>", "Option<Pair>")
+    count = iter(range(1000))
+
+    def built(m: re.Match[str]) -> str:
+        n = next(count)
+        second = rng.choice(("it[0].i", "it[0].k", "7"))
+        before, after = rng.sample([f"p{n}.a = {m[1]}", f"p{n}.b = {second}"], 2)
+        change = rng.choice(("", "it[0].k += 1\n", f"p{n}.a += p{n}.b\n"))
+        return f"var p{n}: Pair\n{before}\n{after}\n{change}return Option.Some(p{n})"
+
+    head, loops = text.split("@opt(", 1)
+    head = re.sub(r"return Option\.Some\((.*)\)", built, head)
+    loops = re.sub(r"\bx \+= 1\n", "", loops)
+    halves = []
+    for half in loops.split("fn call_"):  # the same fields read in both
+        pick = random.Random(seed)
+        halves.append(re.sub(r"\bx\b(?! = next)", lambda _, r=pick: r.choice(("x.a", "x.b")), half))  # type: ignore[misc]
+    loops = "fn call_".join(halves)
+    return head + "@opt(" + loops
+
+
+@both
+def test_random_iterators_of_structs(tmp_path: Path, target: str) -> None:
+    pair = "import std.iter\nstruct Pair { a: u64, b: u64 }\n"
+    check(tmp_path, pair + "".join(random_struct_iterator(seed) for seed in range(25)), target)

@@ -12,7 +12,12 @@ variable per field (sroa, in opt.py), and the copies that leaves are removed (`t
 - `i = it.i`, i only read while it.i keeps its value: it.i;
 - `it.i = i + 1 ; x = a[i]`: the other order, so that the line above applies;
 - `if (c) { ... jmp on } ; break ; on:`: if (!c) { break } ; ... ;
-- the value returned computed in x directly."""
+- the value returned computed in x directly.
+
+A struct (`Option<Token>`) is returned through the address `ret_out`: the local struct behind it is
+followed as `it` is, `return Option.Some(t)` is t built in the result itself, and what remains of a
+whole copy is written field by field. The calls that only receive `it` (`it = lexer(text)`) are
+copied too."""
 
 from __future__ import annotations
 
@@ -22,20 +27,26 @@ from typing import Any
 
 from cpu_lang import inline
 from cpu_lang import syntax as s
-from cpu_lang.exprs import walk
+from cpu_lang.exprs import STRUCTS, walk
 from cpu_lang.optmotion import fields_changed
 from cpu_lang.optscope import Body, OptError, Scope, declared, names_in, nodes, own
+from cpu_lang.structcalls import RET
 
 ALWAYS = s.Cond(s.Imm(1), "==", s.Imm(1), 0)
 
 type Stmts = list[s.Stmt]
+type Place = tuple[str, str]  # (it, "inner"): &it[0].inner ; (it, ""): &it
 type Exit = Callable[[tuple[s.Expr, ...], int, bool], Stmts]  # (values, line, in a loop of the copy) -> what follows
 
 
-def expand(scope: Scope, v: str, body: Body) -> tuple[Body, list[str]]:
-    """The body with each `next` on v copied in, and the functions copied."""
+def expand(scope: Scope, v: str, body: Body) -> tuple[Body, list[str], list[str]]:
+    """The body with each `next` on v copied in, the functions copied, and the local structs they
+    leave (results, variables of the copies)."""
+    before = set(scope.names)
     flat = _Flat(scope, v, body)
-    return tuple(flat.block(body, None, inside=False)), flat.copied
+    new = tuple(flat.block(body, None, inside=False))
+    held = [st.name for st in walk(new) if isinstance(st, s.VarDecl) and flat.struct(st.name) and st.name != v]
+    return new, flat.copied, [n for n in dict.fromkeys(held) if n in flat.results_held or n not in before]
 
 
 class _Flat:
@@ -47,6 +58,13 @@ class _Flat:
         self.outside = names_in(scope.rest)
         self.whole = body  # the scope, or the body of the function being copied
         self.path: tuple[str, ...] = ()  # the functions being copied
+        self.out: Place | None = None  # where the function being copied writes its result
+        self.results_held: set[str] = set()
+
+    def struct(self, name: str) -> str | None:
+        """The struct a local variable holds by value."""
+        kind = self.kinds.get(name, "")
+        return kind[1:-4] if kind.endswith("; 1]") and kind[1:-4] in STRUCTS else None
 
     # --- the statements
 
@@ -78,8 +96,29 @@ class _Flat:
                 out += self.returned(dataclasses.replace(following, value=st.value), leave, inside=inside)
                 k += 2
                 continue
+            if isinstance(st, s.CallStmt) and self.reaches(st.call):
+                last = isinstance(following, s.Return) and following.value is None
+                if isinstance(following, s.If) and (made := self.tested_struct(st, following, leave, inside=inside)):
+                    out += made
+                    k += 2
+                    continue
+                if leave is not None and last and self.out is not None and self.place(st.call.args[0]) == self.out:
+                    out += self.copy(st.call, st.line, _deeper(leave, inside=inside))  # return next(&it[0].inner)
+                    k += 2
+                    continue
+                out += self.statement(st)
+                k += 1
+                continue
             k += 1
             if isinstance(st, s.Return) and leave is not None:
+                if st.value is None and self.out is not None:
+                    tag = _field(self.out, "tag")
+                    value: s.Expr = tag
+                    if out and isinstance(x := out[-1], s.Assign) and x.target == tag and not x.op:
+                        value = x.value
+                        out.pop()
+                    out += leave((value,), st.line, inside)
+                    continue
                 out += self.returned(st, leave, inside=inside)
             else:
                 deeper = inside or isinstance(st, s.Loop)
@@ -90,7 +129,7 @@ class _Flat:
         value = st.value
         if isinstance(value, s.FnCall):
             if self.reaches(value):  # `return next(&it[0].inner)`: its returns are ours
-                return self.copy(value, st.line, lambda vals, line, deep: leave(vals, line, inside or deep))
+                return self.copy(value, st.line, _deeper(leave, inside=inside))
             kinds = self.results(value.fn)
             held = tuple(s.Name(self.scope.fresh(f"{value.fn}.r")) for _ in kinds)
             target = s.Values(held) if len(held) > 1 else held[0]
@@ -100,8 +139,28 @@ class _Flat:
                 *leave(held, st.line, inside),
             ]
         if value is None:
-            raise OptError(f"ligne {st.line} : `return` sans valeur dans {self.path[-1]}")
+            return leave((), st.line, inside)
         return leave(value.items if isinstance(value, s.Values) else (value,), st.line, inside)
+
+    def statement(self, st: s.CallStmt) -> Stmts:
+        """A call that gives no result to test, `it = lexer(text)`: its returns go just after it."""
+        end = self.scope.fresh(f"{st.call.fn}.fin")
+        tag: list[s.Stmt] = []
+
+        def outcome(values: tuple[s.Expr, ...], line: int, _: bool) -> Stmts:
+            out = self.place(st.call.args[0]) if st.call.args else None
+            written = out is not None and values and isinstance(values[0], s.Imm) and self.union(out)
+            assert out is not None or not written
+            stored = [s.Assign(_field(out, "tag"), "", values[0], line)] if written and out is not None else tag
+            return [*stored, _jump(end, line)]
+
+        copy: Body = tuple(self.copy(st.call, st.line, outcome))
+        at = self.place(st.call.args[0]) if st.call.args else None
+        return [*(self.built_in(copy, at[0], end) if at and not at[1] else self.by_field(copy)), s.Label(end, st.line)]
+
+    def union(self, place: Place) -> bool:
+        kind = self.struct(place[0]) or ""
+        return f"{place[1]}.tag".lstrip(".") in STRUCTS.get(kind, {})
 
     def results(self, fn: str) -> list[str]:
         ret = self.scope.module.signatures()[fn].ret or ""
@@ -129,7 +188,6 @@ class _Flat:
         on, off, end = f"{tag}.valeur", f"{tag}.rien", f"{tag}.fin"
         self.scope.names |= {on, off, end}
         at = targets.index(cond.lhs)
-        simple = loop is not None
 
         def outcome(values: tuple[s.Expr, ...], line: int, deep: bool) -> Stmts:
             value = values[at]
@@ -141,7 +199,7 @@ class _Flat:
                 for n, e in zip(names, values, strict=True)
                 if known is None or n not in free or (known and n in used)
             ]
-            nothing: s.Stmt = s.Break(line) if simple and not deep else _jump(off, line)
+            nothing: s.Stmt = s.Break(line) if loop is not None and not deep else _jump(off, line)
             if known is None:
                 return [*wanted, s.If(cond, (_jump(on, line),), (), None, line), nothing]
             return [*wanted, _jump(on, line) if known else nothing]
@@ -149,31 +207,106 @@ class _Flat:
         copy = self.copy(got.value, got.line, outcome)
         for n in names:
             copy = _computed_in(copy, n, self.kinds.get(n), on, self.kinds)
+        return self.joined(copy, test, loop, (on, off, end, got.line), leave, inside=inside)
+
+    def tested_struct(self, got: s.CallStmt, test: s.If, leave: Exit | None, *, inside: bool) -> Stmts | None:
+        """The same, the result a struct: `next(&o, &it)`, then o.tag."""
+        o = self.place(got.call.args[0])
+        cond = test.cond
+        if o is None or o[1] or o[0] == self.v or not isinstance(cond, s.Cond) or not isinstance(cond.rhs, s.Imm):
+            return None
+        tag = _field(o, "tag")
+        if cond.lhs != tag or cond.op not in ("==", "!="):
+            return None
+        loop = test.then[0] if len(test.then) == 1 and not test.orelse else None
+        if not (isinstance(loop, s.Loop) and loop.cond == cond and loop.latch == (got,)):
+            loop = None
+        name = self.scope.fresh(got.call.fn)
+        on, off, end = f"{name}.valeur", f"{name}.rien", f"{name}.fin"
+        self.scope.names |= {on, off, end}
+        self.results_held.add(o[0])
+        tests = [n for n in nodes([got, test]) if n == tag]
+        free = o[0] not in self.outside and len(tests) == sum(n == tag for n in nodes(self.whole))
+
+        def outcome(values: tuple[s.Expr, ...], line: int, deep: bool) -> Stmts:
+            nothing: s.Stmt = s.Break(line) if loop is not None and not deep else _jump(off, line)
+            value = values[0]
+            if isinstance(value, s.Imm) and isinstance(cond.rhs, s.Imm):
+                known = (value.value == cond.rhs.value) == (cond.op == "==")
+                stored = [] if free else [s.Assign(tag, "", value, line)]
+                return [*stored, _jump(on, line) if known else nothing]
+            return [s.If(cond, (_jump(on, line),), (), None, line), nothing]
+
+        copy = list(self.built_in(tuple(self.copy(got.call, got.line, outcome)), o[0], on))
+        return self.joined(copy, test, loop, (on, off, end, got.line), leave, inside=inside)
+
+    def built_in(self, copy: Body, o: str, on: str) -> Body:
+        """`var t: Token ; ... ; @copy o.Some = t ; jmp on`: t is o.Some from the start."""
+        sets = [st for st in walk(copy) if isinstance(st, s.Assign) and _in(st.target, o)]
+        held = [st for st in sets if st.op == "copy" and isinstance(st.value, s.Index) and st.value.field is None]
+        mine = declared(copy)
+        if _mentions(copy, o) == len(sets) and all(_then_jumps(copy, st, on) for st in sets):
+            for st in held:
+                t, target = st.value.base, st.target  # type: ignore[union-attr]
+                assert isinstance(target, s.Index)
+                whole = STRUCTS.get(self.struct(t) or "")
+                if t in mine and whole and not any(n == s.Ref(s.Name(t)) for n in nodes(copy)):
+                    new = _seen_through(_dropped(copy, t), {t: (o, target.field or "")})
+                    copy = _without_self_copy(new)
+                    break
+        return self.by_field(copy)
+
+    def by_field(self, body: Body) -> Body:
+        """What is left of `@copy a = b`, a a local struct: one assignment per field."""
+        out: Stmts = []
+        for st in body:
+            match st:
+                case s.Assign(s.Index(a, s.Imm(0), into), "copy", s.Index(b, index, of), line) if (
+                    held := STRUCTS.get(self.struct(a) or "")
+                ) is not None and not any(isinstance(n, s.FnCall) for n in nodes(index)):
+                    start = f"{into}." if into else ""
+                    names = [n.removeprefix(start) for n in held if n.startswith(start)]
+                    if names and not any(held[start + n][0].startswith("[") for n in names):
+                        of_ = f"{of}." if of else ""
+                        out += [
+                            s.Assign(s.Index(a, s.Imm(0), start + n), "", s.Index(b, index, of_ + n), line)
+                            for n in names
+                        ]
+                        continue
+            out.append(fields_changed(st, self.by_field))
+        return tuple(out)
+
+    def joined(
+        self, copy: Stmts, test: s.If, loop: s.Loop | None, labels: tuple[str, str, str, int],
+        leave: Exit | None, *, inside: bool,
+    ) -> Stmts:  # fmt: skip
+        """The copy, then what the test chose: the body of the loop, or the two branches."""
+        on, off, end, line = labels
         if loop is not None:
             inner = self.block(loop.body, leave, inside=True)
-            body = (*copy, s.Label(on, got.line), *inner)
+            body = (*copy, s.Label(on, line), *inner)
             whole = dataclasses.replace(loop, body=body, latch=(), cond=dataclasses.replace(ALWAYS, line=loop.line))
-            return [whole, s.Label(off, got.line)]
+            return [whole, s.Label(off, line)]
         then = self.block(test.then, leave, inside=inside)
         orelse = self.block(test.orelse, leave, inside=inside)
         if not orelse:
-            return [*copy, s.Label(on, got.line), *then, s.Label(off, got.line)]
-        skip = [] if _ends(tuple(then)) else [_jump(end, got.line)]
-        return [*copy, s.Label(on, got.line), *then, *skip, s.Label(off, got.line), *orelse, s.Label(end, got.line)]
+            return [*copy, s.Label(on, line), *then, s.Label(off, line)]
+        skip = [] if _ends(tuple(then)) else [_jump(end, line)]
+        return [*copy, s.Label(on, line), *then, *skip, s.Label(off, line), *orelse, s.Label(end, line)]
 
     # --- the copy of a function
 
-    def root(self, e: Any) -> str | None:
-        """`&it`: "" ; `&it[0].inner`: "inner". None: not an address in v."""
+    def place(self, e: Any) -> Place | None:
+        """The address of a local struct, or of a part of it."""
         match e:
-            case s.Ref(s.Name(name)) if name == self.v:
-                return ""
-            case s.Ref(s.Index(base, s.Imm(0), path)) if base == self.v:
-                return path or ""
+            case s.Ref(s.Name(name)) if self.struct(name):
+                return name, ""
+            case s.Ref(s.Index(base, s.Imm(0), path)) if self.struct(base):
+                return base, path or ""
         return None
 
     def reaches(self, call: s.FnCall) -> bool:
-        return call.via is None and any(self.root(a) is not None for a in call.args)
+        return call.via is None and any((at := self.place(a)) is not None and at[0] == self.v for a in call.args)
 
     def copy(self, call: s.FnCall, line: int, leave: Exit) -> Stmts:
         f = self.functions.get(call.fn)
@@ -181,8 +314,8 @@ class _Flat:
             raise OptError(f"{call.fn} : fonction externe, sans corps à recopier")
         if f.name in self.path:
             raise OptError(f"{' → '.join([*self.path, f.name])} : récursif, son corps ne se recopie pas sans fin")
-        if call.mode == "noinline" or f.ret is None or any(p.name in inline._REGISTERS for p in f.params):
-            raise OptError(f"{call.fn} : ne se recopie pas (noinline, sans résultat, ou écrite en registres)")
+        if call.mode == "noinline" or any(p.name in inline._REGISTERS for p in f.params):
+            raise OptError(f"{call.fn} : ne se recopie pas (noinline, ou écrite en registres)")
         body = tuple(st for st in f.body if not isinstance(st, s.OptMode))
         for st in walk(body):
             if isinstance(st, (s.Instr, s.Goto, s.LabelTable)) and not _own_jump(st, body):
@@ -191,22 +324,23 @@ class _Flat:
         names = {n: f"{tag}.{n}" for n in inline._declared(body) | {p.name for p in f.params}}
         body = inline._renamed(body, names)
         before: Stmts = []
-        views: dict[str, str] = {}
+        views: dict[str, Place] = {}
         for p, a in zip(f.params, call.args, strict=True):
-            if (prefix := self.root(a)) is not None:
+            if (at := self.place(a)) is not None:
                 if any(isinstance(st, s.Assign) and st.target == s.Name(names[p.name]) for st in walk(body)):
-                    raise OptError(f"{f.name} change son paramètre {p.name}, qui ne désigne plus {self.v}")
-                views[names[p.name]] = prefix
+                    raise OptError(f"{f.name} change son paramètre {p.name}, qui ne désigne plus {at[0]}")
+                views[names[p.name]] = at
             else:
                 before.append(s.VarDecl(names[p.name], p.kind, line, init=a))
-        body = _seen_through(body, views, self.v)
+        body = _seen_through(body, views)
         self.scope.names |= names_in(body) | set(names.values())
         self.kinds |= {st.name: st.kind for st in walk((*before, *body)) if isinstance(st, s.VarDecl)}
         self.copied.append(f.name)
-        held = self.path, self.whole
+        held = self.path, self.whole, self.out
         self.path, self.whole = (*self.path, f.name), body
+        self.out = self.place(call.args[0]) if f.params and f.params[0].name == RET else None
         out = self.block(body, leave, inside=False)
-        self.path, self.whole = held
+        self.path, self.whole, self.out = held
         return inline._closed([*before, *out])
 
 
@@ -233,26 +367,47 @@ def _jump(label: str, line: int) -> s.Instr:
     return s.Instr("jmp", (s.Name(label),), line)
 
 
-def _seen_through(node: Any, views: dict[str, str], v: str) -> Any:
+def _deeper(leave: Exit, *, inside: bool) -> Exit:
+    return lambda values, line, deep: leave(values, line, inside or deep)
+
+
+def _field(place: Place, name: str) -> s.Index:
+    base, path = place
+    return s.Index(base, s.Imm(0), f"{path}.{name}" if path else name)
+
+
+def _in(e: Any, base: str) -> bool:
+    return isinstance(e, s.Index) and e.base == base
+
+
+def _without_self_copy(body: Body) -> Body:
+    return tuple(
+        fields_changed(st, _without_self_copy)
+        for st in body
+        if not (isinstance(st, s.Assign) and st.op in ("", "copy") and st.target == st.value)
+    )
+
+
+def _seen_through(node: Any, views: dict[str, Place]) -> Any:
     """p[0].x, p the address of v.inner: v[0].inner.x ; p itself: &v[0].inner."""
     if not views:
         return node
     if isinstance(node, tuple):
-        return tuple(_seen_through(x, views, v) for x in node)
+        return tuple(_seen_through(x, views) for x in node)
     if isinstance(node, s.Name) and node.ident in views:
-        path = views[node.ident]
+        v, path = views[node.ident]
         return s.Ref(s.Index(v, s.Imm(0), path) if path else s.Name(v))
     if not dataclasses.is_dataclass(node) or isinstance(node, type):
         return node
     if isinstance(node, s.Index) and node.base in views:
-        if node.index != s.Imm(0) or node.field is None:
+        v, path = views[node.base]
+        if node.index != s.Imm(0):
             raise OptError(f"{node} : pas un champ de {v}")
-        path = views[node.base]
-        return s.Index(v, s.Imm(0), f"{path}.{node.field}" if path else node.field)
+        return s.Index(v, s.Imm(0), ".".join(x for x in (path, node.field) if x) or None)
     changes = {}
     for fl in dataclasses.fields(node):
         old = getattr(node, fl.name)
-        new = _seen_through(old, views, v)
+        new = _seen_through(old, views)
         if new is not old and new != old:
             changes[fl.name] = new
     return dataclasses.replace(node, **changes) if changes else node
@@ -319,6 +474,9 @@ def tidy(scope: Scope, body: Body) -> Body:
     while (found := _copy_of(body, before, kinds)) is not None:
         x, y = found
         body = inline._renamed(_dropped(body, x), {x: y})
+    while (found := _round_trip(body, body, before, kinds, names_in(scope.rest))) is not None:
+        x, y = found
+        body = _without_self_copy(inline._renamed(_dropped(body, x), {x: y}))
     body = _stepped(body)
     left = names_in([st for st in _flat(body) if not isinstance(st, s.VarDecl)]) | names_in(scope.rest)
     left |= {n for st in walk(body) if isinstance(st, s.VarDecl) and st.init is not None for n in names_in(st)}
@@ -518,6 +676,97 @@ def _clean(stmts: Body, x: str, y: str, *, dirty: bool = False) -> tuple[bool, b
         if y in _written(st):
             dirty = changed = True
     return True, dirty
+
+
+def _round_trip(
+    stmts: Body, body: Body, before: set[str], kinds: dict[str, str], outside: set[str]
+) -> tuple[str, str] | None:
+    """(x, y): a loop that starts from `var x = y`, changes x and ends by `y = x`. x can be y itself
+    when each turn stores x before the next one reads y, and nothing reads y once the loop is left."""
+    for st in stmts:
+        if isinstance(st, s.Loop) and not st.latch:
+            for k, d in enumerate(st.body):
+                if not (isinstance(d, s.VarDecl) and isinstance(d.init, s.Name) and d.name not in before):
+                    continue
+                x, y = d.name, d.init.ident
+                rest = st.body[k + 1 :]
+                stores = sum(_stores(n, x, y) for n in walk(rest))
+                refs = {n.target.ident for n in nodes(body) if isinstance(n, s.Ref) and isinstance(n.target, s.Name)}
+                inits = sum(isinstance(n, s.Assign) and n.target == s.Name(y) for n in _until(body, st))
+                if (
+                    kinds.get(x) is not None
+                    and kinds.get(x) == kinds.get(y)
+                    and not {x, y} & (refs | outside)
+                    and _mentions(rest, x) == _mentions(body, x)
+                    and _mentions(body, y) == stores + 1 + inits  # y is read by `var x = y` alone
+                    and _Stale(x, y).turn(rest)
+                ):
+                    return x, y
+        for inner in _bodies(st):
+            if (found := _round_trip(inner, body, before, kinds, outside)) is not None:
+                return found
+    return None
+
+
+def _until(body: Body, loop: s.Stmt) -> list[s.Stmt]:
+    """The statements of the body before the loop, all run before it, when it is one of them."""
+    for k, st in enumerate(body):
+        if st is loop:
+            return list(body[:k])
+    return []
+
+
+def _stores(st: s.Stmt, x: str, y: str) -> bool:
+    return isinstance(st, s.Assign) and not st.op and st.target == s.Name(y) and st.value == s.Name(x)
+
+
+class _Stale:
+    """Whether a turn may end with x changed since the last `y = x`."""
+
+    def __init__(self, x: str, y: str) -> None:
+        self.x, self.y = x, y
+        self.arriving: dict[str, bool] = {}  # label -> stale at one of the jumps to it
+        self.seen: set[str] = set()
+        self.fine = True
+
+    def turn(self, stmts: Body) -> bool:
+        return not self.after(stmts, stale=False) and self.fine
+
+    def after(self, stmts: Body, *, stale: bool) -> bool:
+        """Stale at the end of the statements. A path that leaves them counts no more."""
+        live = True
+        for st in stmts:
+            match st:
+                case s.Label(name=name):
+                    stale = (live and stale) or self.arriving.get(name, False)
+                    live = True
+                    self.seen.add(name)
+                case s.Continue():
+                    self.fine &= not (live and stale)
+                    live = False
+                case s.Break() | s.Return():
+                    live = False
+                case s.Instr(mnemonic="jmp", operands=(s.Name(to),)):
+                    self.fine &= to not in self.seen  # backwards: not followed
+                    self.arriving[to] = self.arriving.get(to, False) or (live and stale)
+                    live = False
+                case s.Loop():  # its break and continue are its own
+                    writes = any(self.x in _written(n) or _stores(n, self.x, self.y) for n in walk((st,)))
+                    self.fine &= not any(isinstance(n, (s.Instr, s.Label)) for n in walk((st,))) or not writes
+                    stale = stale or writes
+                case s.If(then=then, orelse=orelse):
+                    ends = [self.after(b, stale=stale) for b in (then, orelse) if not _ends(b)]
+                    for b in (then, orelse):
+                        if _ends(b):
+                            self.after(b, stale=stale)
+                    stale, live = any(ends), live and bool(ends)
+                case s.Match():
+                    self.fine &= not any(self.x in _written(n) for n in walk((st,)))
+                case _ if _stores(st, self.x, self.y):
+                    stale = False
+                case _ if self.x in _written(st):
+                    stale = True
+        return live and stale
 
 
 def _dropped(body: Body, name: str) -> Body:
