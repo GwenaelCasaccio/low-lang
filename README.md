@@ -1035,6 +1035,40 @@ refusée (`Square n'implémente pas Shape ; écris impl Shape for Square { ... }
 passe que par un pointeur de fonction écrit comme tel (`h: fn(ptr<Circle>, u64) -> f64`) : là,
 `indirect_calls_per_iter` compte l'appel.
 
+### Itérateurs externes : `while (var x = next(&it))`
+
+Un `gen fn` parcourt une suite d'un bout à l'autre. Quand c'est le lecteur qui décide d'avancer
+(fusion de deux suites triées, lexeur, `peek`), une struct garde la position et `next` rend un
+`Option<T>`. `std.iter` n'a que l'interface :
+
+```
+import std.iter      // interface Iterator(comptime T: type) { fn next(it: mut ptr<Self>) -> Option<T> }
+
+impl Iterator<u64> for Merge {
+    fn next(it: mut ptr<Merge>) -> Option<u64> { ... }
+}
+
+while (var x = next(&it)) {          // call Merge__next
+    t += x
+}
+```
+
+- **`while (var x = f(...))` et `if (var x = f(...))`** marchent pour toute fonction qui rend un
+  `Option<T>` (`next(&g)` d'un générateur, `map_get`...). Le bloc tourne quand il y a une valeur ;
+  `x` n'existe que dans le bloc.
+- **C'est la boucle écrite à la main**, instruction pour instruction :
+  `for (o = next(&it); o.tag == Option.Some; o = next(&it))`. L'appel y est donc écrit deux fois,
+  avant la boucle et à sa fin, où va `continue`. Si le bloc ne fait que lire `x`, `x` est le
+  registre rendu par l'appel ; une struct n'est pas copiée non plus.
+- **Dans un générique** : `fn count(comptime T: type, comptime I: Iterator<T>, it: mut ptr<I>)`
+  appelle `I.next(it)` ou `next(it)`, un appel direct dans chaque instance.
+- **Refusé** : une fonction qui ne rend pas un `Option` (une erreur de `Result` se lit avec
+  `match`, ou se renvoie avec `?`), et `impl` pour une struct générique (une instance n'a pas
+  encore de méthodes).
+
+`examples/iterators.cl` a la fusion et un lexeur avec `peek` ; le `Reader` de `std.io` est un
+`Iterator<slice<u8>>`.
+
 ### Valeurs en paramètre : `comptime k: u64`
 
 Un paramètre `comptime` d'un type entier, ou `bool` (0 ou 1), est un nombre connu à la compilation.
@@ -4775,6 +4809,7 @@ coût par élément, pour le P-core et pour l'E-core**, vérifiés par
 | `std.map` | `Map<K, V>` (`K: Hash`), `map_init(K, V, &m)`, `map_put(K, V, &m, &h, k, v)` (→ `bool`), `map_put_or_exit`, `map_get(K, V, &m, k)` (→ `Option<V>`), `map_ptr` (→ `Option<ptr<V>>`), `map_has`, `map_ptr_or_put(K, V, &m, &h, k, first)` (une seule recherche, pour compter), `map_del` (→ `bool`), `map_reserve`, `map_clear`, `map_free`, `for (s in map_each(K, V, &m))` : table de hachage sur un tas de `std.alloc`, sans la libc | `map_get`, clé `u64`, en L1 : 8,5 c simulés (trouvée), 14,7 (absente) | 14,8 et 17,0 |
 | `std.deque` | `Deque<T>`, une file à deux bouts (un anneau) : `deque_init(T, &d)`, `deque_push_back(T, &d, &h, x)` et `deque_push_front` (→ `bool`), `deque_pop_front(T, &d)` et `deque_pop_back` (→ `Option<T>`), `deque_at(T, &d, i)`, `deque_len`, `deque_reserve`, `deque_free` |
 | `std.queue` | File de priorité dans un `Vec<T>` : `queue_push(T, &q, &h, x, before)` (→ `bool`), `queue_pop(T, &q, before)` (→ `Option<T>`), `queue_make(T, a, n, before)` ; `before` est une closure, `\|a, b\| a.due < b.due` |
+| `std.iter` | `interface Iterator(comptime T: type)` : `next(&it) -> Option<T>` |
 | `std.bitset` | `Bitset` : `bitset_init(&b, &h, bits)`, `bitset_set`, `_clear`, `_flip`, `_has`, `bitset_next(&b, i)`, `bitset_count`, `bitset_and`, `_or`, `_xor`, `_minus` (sur place), `for (i in bitset_each(&b))` |
 | `std.file` | `file_map(chemin)`, `file_read(fd)` (→ `(octets, longueur)`, un 0 après ; une longueur négative est l'erreur du noyau), `file_unmap` : un fichier entier, sans la libc | `mmap` : rien n'est copié | idem |
 | `std.pool` | `Pool`, `pool_init(&pl, &h)`, `pool_alloc(T, &pl)` (→ `Option<ptr<T>>`), `pool_free(T, &pl, p)`, `pool_live`, `pool_release` : objets d'un type, libérables un par un (liste libre), sur un tas de `std.alloc` | réutiliser : 1 lecture + 1 écriture ; libérer : 4 instructions | idem |

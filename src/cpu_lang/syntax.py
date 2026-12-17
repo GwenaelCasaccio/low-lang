@@ -456,6 +456,19 @@ def is_always(c: object) -> bool:
 
 
 @dataclass(frozen=True)
+class Bind:
+    """`while (var x = next(&it))`, `if (var x = ...)`: the test of a While or an If, gone once the
+    result's type is known (bindings.py)."""
+
+    name: str
+    call: FnCall
+    line: int
+
+    def __str__(self) -> str:
+        return f"(var {self.name} = {self.call})"
+
+
+@dataclass(frozen=True)
 class Loop:
     body: tuple[Stmt, ...]
     cond: CondExpr
@@ -1035,6 +1048,7 @@ class Interface:
     name: str
     methods: tuple[Method, ...]
     line: int
+    params: tuple[str, ...] = ()  # `interface Iterator(comptime T: type)`, named `Iterator<u64>`
 
 
 @dataclass(frozen=True)

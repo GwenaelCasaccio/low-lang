@@ -13,7 +13,9 @@ Static interfaces (#58): `interface Shape { fn area(p: ptr<Self>, i: u64) -> f64
 Circle__area, its signature checked against the interface's with Self = Circle). A generic
 bound by it, `fn total(comptime T: Shape, p: ptr<T>, n: u64)`, calls `T.area(p, i)`: in the
 instance for Circle, `call Circle__area`, a direct call. An instance for a type without the
-impl is refused. Dynamic dispatch exists only as written: a function pointer.
+impl is refused. Dynamic dispatch exists only as written: a function pointer. An interface may
+take types (#358): `interface Iterator(comptime T: type)`, `impl Iterator<u64> for Merge`, a bound
+`comptime I: Iterator<T>`. `next(&it)`, it of a type that has a method next, is that method.
 
 Closures (#59): `fn map(a: ptr<u64>, n: u64, comptime f: fn(u64) -> u64)` takes a function at
 compile time, a closure `map(a, n, |x| x * k)` or a function's name `map(a, n, double)`. A
@@ -40,7 +42,7 @@ import dataclasses
 import re
 from dataclasses import dataclass
 
-from cpu_lang import fieldloops
+from cpu_lang import bindings, fieldloops
 from cpu_lang import syntax as s
 from cpu_lang.comptime import (
     QUESTIONS,
@@ -149,7 +151,7 @@ def instantiate(module: s.Module, builtin: frozenset[str]) -> s.Module:
             raise GenericError(_lost_closure(module), 0)
         for f in module.functions:
             _in_reductions(f, {})
-        return module
+        return bindings.expand(module)
     types = builtin | {st.name for st in module.structs} | {e.name for e in module.enums}
     types |= {d.name for d in module.distincts}
     scalars = builtin | {e.name for e in module.enums} | {d.name for d in module.distincts}
@@ -159,7 +161,12 @@ def instantiate(module: s.Module, builtin: frozenset[str]) -> s.Module:
     plain |= {f.name: f for impl in module.impls for f in impl.functions}
     for gf in generic.values():
         for p in gf.params:
-            known = p.kind == "type" or p.kind in interfaces or limits_of(p.kind) or _fn_kind(p.kind) is not None
+            known = (
+                p.kind == "type"
+                or _interface(p.kind, interfaces, p.line) is not None
+                or limits_of(p.kind)
+                or _fn_kind(p.kind) is not None
+            )
             if p.generic and not known:
                 raise GenericError(
                     f"{gf.name} : comptime {p.name}: {p.kind} : ni `type`, ni un entier, ni une interface, ni `fn(...)`"
@@ -188,10 +195,11 @@ def instantiate(module: s.Module, builtin: frozenset[str]) -> s.Module:
         if missing:  # a schedule: no function to give
             raise GenericError(f"{name} : {', '.join(missing)} est une fonction comptime, donnée à l'appel", line)
         for p, t in zip((p for p in g.params if p.generic and _fn_kind(p.kind) is None), args, strict=True):
-            if p.kind != "type" and p.name not in values and (p.kind, t) not in implemented:
+            bound = _typed(([p.kind], None), dict(zip(params, args, strict=True)))[0][0]  # Iterator<T>, T a type given
+            if p.kind != "type" and p.name not in values and (bound, t) not in implemented:
                 raise GenericError(
-                    f"{name}({', '.join(args)}, ...) : {t} n'implémente pas {p.kind} "
-                    f"(comptime {p.name}: {p.kind}) ; écris `impl {p.kind} for {t} {{ ... }}`",
+                    f"{name}({', '.join(args)}, ...) : {t} n'implémente pas {bound} "
+                    f"(comptime {p.name}: {p.kind}) ; écris `impl {bound} for {t} {{ ... }}`",
                     line,
                 )
         parts = [a.replace("-", "m") for a in args]  # f(-3, x): f__m3
@@ -201,7 +209,7 @@ def instantiate(module: s.Module, builtin: frozenset[str]) -> s.Module:
             if len(made) >= MAX_INSTANCES:
                 raise GenericError(f"{name} : plus de {MAX_INSTANCES} instances (une récursion sur les types ?)", line)
             mapping = dict(zip(params, args, strict=True))
-            bounds = {p.name: interfaces.get(p.kind) for p in g.params if p.generic}
+            bounds = {p.name: _interface(p.kind, interfaces, p.line) for p in g.params if p.generic}
             g = dataclasses.replace(g, body=fieldloops.body_of(g, outside, mapping, layouts))
             try:
                 chosen = _chosen(g, mapping, values, (consts, builtin, names))
@@ -385,12 +393,22 @@ def instantiate(module: s.Module, builtin: frozenset[str]) -> s.Module:
             )
         if isinstance(node, s.FnCall) and node.fn in methods:  # Circle.area(p, i): the method, directly
             return dataclasses.replace(node, fn=methods[node.fn], args=rewrite(node.args, line))  # type: ignore[arg-type]
+        if isinstance(node, s.FnCall) and node.fn == "next" and "next" not in plain and len(node.args) == 1:
+            method = methods.get(f"{_pointed(node.args[0], scope)}.next")  # next(&it): Merge.next
+            if method is not None:
+                return dataclasses.replace(node, fn=method, args=rewrite(node.args, line))  # type: ignore[arg-type]
         if isinstance(node, s.Name) and node.ident in generic and node.ident not in scope:
             raise GenericError(
                 f"{node.ident} est générique : pas d'adresse ; une instance en a une ({node.ident}__u64...)", line
             )
         if isinstance(node, tuple):
             return tuple(rewrite(x, line) for x in node)
+        if isinstance(node, s.Bind):  # x has a type from here on: a closure of the block may capture it
+            bound = dataclasses.replace(node, call=rewrite(node.call, line))  # type: ignore[arg-type]
+            rets: dict[str, str | None] = {fn: f.ret for fn, f in (plain | made).items()}
+            if (payload := bindings.payload(bindings.result(bound.call, rets, scope))) is not None:
+                scope.setdefault(node.name, payload)
+            return bound
         if dataclasses.is_dataclass(node) and not isinstance(node, type):
             changes = {fl.name: rewrite(getattr(node, fl.name), line) for fl in dataclasses.fields(node)}
             return dataclasses.replace(node, **changes)
@@ -451,9 +469,9 @@ def instantiate(module: s.Module, builtin: frozenset[str]) -> s.Module:
     closures = [f for f in closures if f.name in used]
     done = dataclasses.replace(
         module, functions=[*functions, *instances, *closures], schedules=schedules, tests=tests, impls=[],
-        interfaces=[]
+        interfaces=[], generic_uses=[(n, k) for n, k in module.generic_uses if n not in interfaces],
     )  # fmt: skip
-    return _union_instances(done, types)
+    return _union_instances(bindings.expand(done), types)
 
 
 NARROW = frozenset({"u8", "i8", "u16", "i16", "u32", "i32"})
@@ -558,6 +576,59 @@ def _in_reductions(f: s.Function, closures: dict[str, s.Function]) -> s.Function
     body = map_nodes(body, s.Cond, tested)
     body = map_nodes(body, s.BinOp, chosen)
     return dataclasses.replace(f, body=body)
+
+
+def _pointed(arg: s.Expr, scope: dict[str, str]) -> str:
+    """The type `arg` points to: Merge for `&it` (it: Merge), `&its[i]`, or `it` (it: ptr<Merge>)."""
+    match arg:
+        case s.Ref(s.Name(v)):
+            return scope.get(v, "")
+        case s.Ref(s.Index(v, _, None)):
+            kind = scope.get(v, "")
+            return kind[4:-1] if kind.startswith("ptr<") else kind[1:-1].rpartition("; ")[0]
+        case s.Name(v) if scope.get(v, "").startswith("ptr<"):
+            return scope[v][4:-1]
+    return ""
+
+
+def _interface(kind: str, interfaces: dict[str, s.Interface], line: int) -> s.Interface | None:
+    """`Shape`, or `Iterator<u64>`: the interface, T written u64 in its signatures. None: not one."""
+    name, opened, rest = kind.partition("<")
+    if (i := interfaces.get(name)) is None:
+        return None
+    args = _split(rest[:-1]) if opened else []
+    if len(args) != len(i.params):
+        wanted = f"{name}<{', '.join(i.params)}>" if i.params else name
+        raise GenericError(f"{kind} : l'interface {name} s'écrit {wanted}", line)
+    if not args:
+        return i
+    words = re.compile(r"(?<![A-Za-z0-9_.])(" + "|".join(map(re.escape, i.params)) + r")(?![A-Za-z0-9_])")
+    mapping = dict(zip(i.params, args, strict=True))
+
+    def typed(text: str) -> str:
+        return words.sub(lambda m: mapping[m.group(1)], text)
+
+    methods = tuple(
+        dataclasses.replace(
+            m,
+            params=tuple(dataclasses.replace(p, kind=typed(p.kind)) for p in m.params),
+            ret=typed(m.ret) if m.ret else None,
+        )
+        for m in i.methods
+    )
+    return dataclasses.replace(i, name=kind, methods=methods, params=())
+
+
+def _split(text: str) -> list[str]:
+    """`u64, Map<K, V>`: its two types."""
+    out, depth = [""], 0
+    for c in text:
+        depth += {"<": 1, ">": -1}.get(c, 0)
+        if c == "," and depth == 0:
+            out.append("")
+        else:
+            out[-1] += c
+    return [x.strip() for x in out]
 
 
 def _union_instances(module: s.Module, types: frozenset[str]) -> s.Module:
@@ -723,7 +794,7 @@ def _impls(
     renamed: list[s.Impl] = []
     for impl in module.impls:
         where = f"impl {impl.interface} for {impl.type}"
-        iface = interfaces.get(impl.interface)
+        iface = _interface(impl.interface, interfaces, impl.line)
         if iface is None:
             raise GenericError(f"{where} : interface inconnue '{impl.interface}'", impl.line)
         if impl.type not in types:
@@ -744,9 +815,11 @@ def _impls(
             f = given[name]
             expected = [self_type.sub(impl.type, p.kind) for p in m.params]
             ret = self_type.sub(impl.type, m.ret) if m.ret else None
-            if [p.kind for p in f.params] != expected or f.ret != ret:
+            expected = ["mut " * p.mut + k for p, k in zip(m.params, expected, strict=True)]
+            has = ["mut " * p.mut + p.kind for p in f.params]
+            if has != expected or f.ret != ret:
                 sig = f"({', '.join(expected)})" + (f" -> {ret}" if ret else "")
-                got = f"({', '.join(p.kind for p in f.params)})" + (f" -> {f.ret}" if f.ret else "")
+                got = f"({', '.join(has)})" + (f" -> {f.ret}" if f.ret else "")
                 raise GenericError(f"{where} : {name}{got}, l'interface veut {name}{sig}", f.line)
             full = f"{impl.type}__{name}"
             if f"{impl.type}.{name}" in methods:
