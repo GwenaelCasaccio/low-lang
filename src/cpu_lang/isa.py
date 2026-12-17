@@ -293,5 +293,18 @@ CONTROL = BRANCHES | JUMPS | CALLS | {"ret", "br"}  # br: aarch64's jump through
 UNKNOWN = Semantics(arity=(), dest_read=True, known=False)
 
 
+# aarch64, instructions written in a program (aarch64._RAW): they set their first operand without reading
+# it. Not `bit` nor `udot`, which read it; `and` has three operands here, two on x86.
+WRITES_FIRST = frozenset({"cmeq", "cmgt", "cmge", "cmhi", "cmhs", "fcmeq", "fcmgt", "fcmge", "mvn", "and", "orr",
+                          "shrn", "ushr", "fmov", "umov", "rbit", "clz", "rev", "cnt", "tbl", "ext", "pmull", "addp",
+                          "uaddw", "uaddw2", "saddw", "saddw2",
+                          *(f"{s}{m}{v}" for s in "su" for m in ("max", "min") for v in ("", "v"))})  # fmt: skip
+
+
+def writes_first(mnemonic: str, operands: int) -> bool:
+    """Whether this aarch64 instruction sets its first operand whole, whatever it held."""
+    return mnemonic in WRITES_FIRST and (mnemonic != "and" or operands == 3)
+
+
 def semantics(mnemonic: str) -> Semantics:
     return TABLE.get(mnemonic, UNKNOWN)

@@ -1667,7 +1667,8 @@ def _written_whole(st: s.Instr, kinds: Mapping[str, str]) -> str | None:
     """The variable that a written instruction sets without reading it (`tzcnt k, m`): like `k = ...`.
     Not a u8 or a u16: an instruction may write the low bits of the register and keep the others."""
     sem = isa.semantics(st.mnemonic)
-    if not (sem.known and sem.dest_written and not sem.dest_read and st.operands):
+    whole = sem.known and sem.dest_written and not sem.dest_read
+    if not (whole or isa.writes_first(st.mnemonic, len(st.operands))) or not st.operands:
         return None
     first, *others = st.operands
     if not isinstance(first, s.Name) or any(first.ident in _names(o) for o in others):
