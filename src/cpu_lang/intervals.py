@@ -314,8 +314,8 @@ class Ranges:
                 return None
             case s.While(cond, body):
                 return self.loop(st, cond, body, env, test_first=True)
-            case s.Loop(body, cond):
-                return self.loop(st, cond, body, env, test_first=False)
+            case s.Loop(body, cond):  # the latch: the step of a for, once lowered
+                return self.loop(st, cond, (*body, *st.latch), env, test_first=False)
             case s.For(init, cond, step, body):
                 after = self.stmt(init, env)
                 return self.loop(st, cond, (*body, step), after, test_first=True) if after is not None else None

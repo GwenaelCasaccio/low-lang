@@ -2272,6 +2272,8 @@ ce qu'elle a fait, et le code de la portée après elle. Les portées intérieur
 | `flatten(it)` | un itérateur externe fondu dans la boucle qui le lit : `next` recopié une fois, `it` en variables | là où `sroa` l'est, ou si `next` ne se recopie pas (récursif, externe, instructions écrites à la main) |
 | `licm` | ce qu'une boucle recalcule à l'identique à chaque tour est calculé avant elle | rien ne peut sortir |
 | `cse` | ce qu'un bloc calcule deux fois, sans que rien ne le change entre les deux, est calculé une fois | rien n'est répété |
+| `strength_reduce` | `i * k`, avec `i` le compteur d'une boucle, devient une variable qui avance par addition | aucun produit de ce genre, ou sous `overflow(check)` |
+| `lftr` | après `strength_reduce` : la boucle se teste sur ce produit, et `i` disparaît | `i` sert à autre chose, ou rien ne prouve que `n * k` tient dans son type |
 | `if_convert` | les `if` de la portée deviennent des sélections (`cmov`, `csel`) : les deux valeurs sont calculées, le test choisit | un bras fait plus qu'affecter des entiers ou des pointeurs, ou calcule ce qui peut planter (division, lecture que le test ne fait pas) |
 | `fuse` | des boucles à la suite sur les mêmes tours n'en font plus qu'une | l'une utilise une variable de l'autre, ou un élément écrit à un autre tour |
 | `fission` | une boucle en plusieurs, une par groupe d'instructions sans rien en commun | tout se tient |
@@ -2299,6 +2301,11 @@ opt(fuse) {
     for (i = 0; i < n; i += 1) { t += b[i] }
 }
 ```
+
+`@opt(strength_reduce, lftr)` sur `t ^= u64(a[(i * 24) & 4095]) + i * 100`, mesuré sur Golden Cove : 2,00
+cycles par tour sans, 1,77 avec `strength_reduce`, 1,35 avec les deux. `lftr` a besoin d'une borne sur `n`
+(une constante, un `u32` converti, un `if (n > 1000000) { return 0 }` avant la boucle) : si `n * 24`
+débordait, la boucle s'arrêterait trop tôt.
 
 **`flatten(it)`** enlève ce que coûte un itérateur externe : l'appel, la struct en mémoire et le test de
 `Option`. Chaque `return Option.Some(x)` de `next` va droit au corps de la boucle, et chaque

@@ -29,6 +29,7 @@ class Scope:
     line: int
     names: set[str]  # every name of the function: a new one is none of these
     target: Target
+    placed: Callable[[Body], Body]  # the body of f in its order, the scope given
 
     def fresh(self, stem: str) -> str:
         new, k = stem, 1
