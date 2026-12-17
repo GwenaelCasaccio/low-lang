@@ -244,3 +244,19 @@ def test_a_variable_hides_a_generic_function() -> None:
         "    return u64.eq(same(u64, k), 3)\n}\n"
     )
     assert not diags
+
+
+def test_a_generic_instance_or_a_slice_is_a_type_to_compare() -> None:
+    """type_of(f) == Option<u64>, == slice<u8>: decided, so the other branch (here a recursion
+    that only a struct accepts) is not instantiated."""
+    _, diags = compile_source(
+        "import std.option\nstruct U {\n    id: u64\n}\nstruct T {\n    a: Option<u64>\n    b: slice<u8>\n    u: U\n}\n"
+        "fn walk(comptime X: type, p: ptr<X>) -> u64 {\n    var k: u64 = 0\n    comptime for f in fields(X) {\n"
+        "        comptime if (type_of(f) == Option<u64>) {\n            k += 1\n"
+        "        } else if (type_of(f) == slice<u8>) {\n            k += 2\n"
+        "        } else if (type_of(f) == u64) {\n            k += 4\n        } else {\n"
+        "            var w#f: u64 = walk(type_of(f), &field(p, f))\n"
+        "            k += w#f\n        }\n    }\n    return k\n}\n"
+        "fn f(t: ptr<T>) -> u64 {\n    return walk(T, t)\n}\n"
+    )
+    assert not diags
