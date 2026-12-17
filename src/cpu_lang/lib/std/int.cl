@@ -95,8 +95,8 @@ fn checked_mul(comptime T: type, a: T, b: T) -> Option<T> {
 fn saturating_add(comptime T: type, a: T, b: T) -> T {
     var r: T
     var o: bool
-    r, o = add_overflow(a, b)
     var edge: T = _past_add(T, a, b)
+    r, o = add_overflow(a, b)
     return select(o, edge, r)
 }
 
@@ -104,8 +104,8 @@ fn saturating_add(comptime T: type, a: T, b: T) -> T {
 fn saturating_sub(comptime T: type, a: T, b: T) -> T {
     var r: T
     var o: bool
-    r, o = sub_overflow(a, b)
     var edge: T = _past_sub(T, a, b)
+    r, o = sub_overflow(a, b)
     return select(o, edge, r)
 }
 
@@ -113,8 +113,8 @@ fn saturating_sub(comptime T: type, a: T, b: T) -> T {
 fn saturating_mul(comptime T: type, a: T, b: T) -> T {
     var r: T
     var o: bool
-    r, o = mul_overflow(a, b)
     var edge: T = _past_mul(T, a, b)
+    r, o = mul_overflow(a, b)
     return select(o, edge, r)
 }
 

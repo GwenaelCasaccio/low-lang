@@ -3508,6 +3508,14 @@ de `r` ; `a` et `b` sont des variables ou des constantes. Sur 8 et 16 bits, les 
 machine ne disent rien à cette largeur : l'opération est faite exactement sur 64 bits, ramenée
 au type, et comparée (`cmp` + `setne`, `cset ne`).
 
+Le `bool` lu aussitôt ne passe pas par un registre : `if (o)` ou `select(o, x, r)` juste après
+prend le flag lui-même (`add` + `jc`, `adds` + `csel hs`), sans `setcc` ni second `cmp`. De même
+pour `var neg: bool = b < 0` puis `select(neg, l, m)` : `cmp` + `cmovl`. Il faut que rien n'écrive
+les flags entre les deux : sur x86, une addition suffit à garder le `bool`, sur aarch64 non
+(`boolflags.py`). Lu une autre fois plus loin, le `bool` est fait aussi, mais le saut lit encore le
+flag. Le débogueur ne montre pas un `bool` resté dans les flags. Ni une égalité entre flottants sur
+x86 (un masque, `vcmpsd`), ni une instruction écrite à la main ne changent.
+
 | | x86 | aarch64 |
 |---|---|---|
 | `add` / `sub`, signé | `add` + `seto` | `adds` + `cset vs` |

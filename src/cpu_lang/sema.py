@@ -9,6 +9,7 @@ from dataclasses import dataclass, field
 from cpu_lang import (
     alignment,
     arrayfields,
+    boolflags,
     calls,
     conditions,
     enums,
@@ -1562,6 +1563,11 @@ def _canon(op: IrOperand) -> str | None:
     return info.canonical if isinstance(op, RegOp) and (info := reg_info(op.name)) is not None else None
 
 
+def _where(allocated: dict[str, str], name: str) -> str | None:
+    info = reg_info(allocated.get(name, ""))
+    return info.canonical if info is not None else None
+
+
 def _parallel(moves: list[IrInstr], line: int) -> list[IrInstr]:
     """The entry copies happen at once: `p3: rcx -> r9` must wait until `p5: r9 -> r15` has
     read r9. A copy goes first when no copy still to do reads its destination; a cycle
@@ -1878,6 +1884,7 @@ def _x86(module: s.Module, diags: list[Diagnostic], avx512: bool) -> tuple[Progr
         allocated = {v: r for v, r in fn.alloc.registers.items() if fn.names.get(v) == r}
         allocated |= {v: f"{fn.spills[v]} (pile)".split(" ", 1)[1] for v in fn.alloc.spills if v in fn.spills}
         body = products.one_multiplication(body)
+        unmade = boolflags.reuse(body, fn.alloc.saved)
         if fn.alloc.frame:
             body = _with_frame(body, fn.alloc.frame, f.line)
         if fn.alloc.saved:
@@ -1918,6 +1925,11 @@ def _x86(module: s.Module, diags: list[Diagnostic], avx512: bool) -> tuple[Progr
         ir.source = f.source
         ir.ret = f.ret if f.ret is not None and not f.ret.startswith("(") else None
         ir.spans = dict(fn.alloc.spans) if fn.alloc.positions else None  # None: not known (goto)
+        if ir.spans is not None:  # a bool left in the flags is in no register: the debugger says so
+            for i in unmade:
+                reg = _canon(i.operands[0])
+                for v in [v for v, (lo, _) in ir.spans.items() if lo == i.pos and _where(allocated, v) == reg]:
+                    del ir.spans[v]
         ir.variables = [(p.name, p.kind, p.line, True) for p in f.params]
         declared = [d for d in exprs.walk(written_f.body) if isinstance(d, s.VarDecl)]
         ir.variables += [(d.name, d.kind, d.line, False) for d in declared]
