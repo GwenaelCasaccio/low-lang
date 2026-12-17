@@ -3654,6 +3654,8 @@ l'adressage se voit :
   par pointeur, rangée, rendue, convertie ; de même s'il y a un `@copy` de `v`, un atomique, des
   instructions ou des sauts écrits à la main. Un tableau écrit `[S; 1]` reste en pile : `advise`
   propose de le remplacer.
+- **Champ pointeur d'une struct locale** (#484) : `it.p[i]` lit l'élément `i` à travers le pointeur
+  `it.p`, comme `it[0].p[i]` ; `it.p[i].x`, `it.p[i] = v` et `&it.p[i]` aussi.
 - **Copie d'une struct entière** : jamais silencieuse, et comptée. `p[i] = q[j]` est une erreur
   qui en dit le coût (`copie une struct Big entière : 56 octets, 3 load(s) et 3 store(s) (32 o + 16 o +
   8 o). Écris @copy sur la ligne d'avant pour l'accepter`). Avec `@copy` sur la ligne d'avant,
