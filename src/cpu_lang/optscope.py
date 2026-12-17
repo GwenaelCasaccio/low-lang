@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Iterator
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 from cpu_lang import fields
@@ -31,6 +31,7 @@ class Scope:
     target: Target
     placed: Callable[[Body], Body]  # the body of f in its order, the scope given
     written: Body  # the scope before its first pass
+    costs: list[tuple[float, float]] = field(default_factory=list)  # what require measured: now, as written
 
     def fresh(self, stem: str) -> str:
         new, k = stem, 1

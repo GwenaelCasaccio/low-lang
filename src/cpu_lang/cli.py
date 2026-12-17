@@ -981,24 +981,73 @@ def tui(file: FileArg, uarch: UarchOpt = None) -> None:
 
 
 @app.command()
-def explore(
+def explore(  # noqa: PLR0917 - typer maps parameters to CLI options
     file: FileArg,
     function: Annotated[str, typer.Option("--function", "-f", help="fonction à planifier")],
-    sets: Annotated[list[str], typer.Option("--set", help="constante comptime et valeurs: U=1,2,4,8")],
+    sets: Annotated[list[str] | None, typer.Option("--set", help="constante comptime et valeurs: U=1,2,4,8")] = None,
     per: Annotated[
         str | None, typer.Option(help='éléments traités par itération, formule des constantes: "8*U"')
     ] = None,
+    passes: Annotated[
+        bool, typer.Option("--opt", help="cherche les passes de @opt(...) pour chaque boucle de la fonction")
+    ] = False,
+    apply: Annotated[
+        bool, typer.Option("--apply", "-a", help="écrit le meilleur dans le fichier : un schedule, ou les @opt(...)")
+    ] = False,
     uarch: UarchOpt = None,
 ) -> None:
-    """Compare des planifications: une fonction, plusieurs valeurs de ses constantes comptime."""
+    """Compare des planifications (--set) ou des passes (--opt) d'une fonction, et écrit la meilleure (--apply)."""
     from cpu_lang import explore as ex  # noqa: PLC0415
 
+    if passes == bool(sets):
+        err.print("[bold red]erreur:[/] --set NOM=valeurs ou --opt, l'un des deux")
+        raise typer.Exit(2)
     _, ua = _load(file, uarch)  # checks the file as written
+    if passes:
+        _explore_passes(file, function, ua, apply=apply)
+        return
     module = parser.parse(file.read_text(), expand=False, base=file.parent)
     module, _ = parser.select_variants(module, variants.Machine(ua.isa, ua.key))  # warnings shown by _load
     try:
-        points = ex.explore(module, function, ex.parse_grid(sets), ua, per=per)
+        points = ex.explore(module, function, ex.parse_grid(sets or []), ua, per=per)
     except ex.ExploreError as e:
         err.print(f"[bold red]erreur:[/] {escape(str(e))}")
         raise typer.Exit(2) from e
     console.print(report.explore_table(function, points, ua))
+    if not apply:
+        return
+    if (chosen := ex.best(points)) is None:
+        err.print("[bold red]erreur:[/] aucune planification ne compile : rien à écrire")
+        raise typer.Exit(1)
+    line = ex.schedule_line(function, chosen)
+    if line in file.read_text().splitlines():
+        console.print(Text(f"déjà dans {file} : {line}"))
+        return
+    file.write_text(file.read_text().rstrip("\n") + f"\n\n{line}\n")
+    console.print(Text(f"écrit dans {file} : {line}", style="bold"))
+
+
+def _explore_passes(file: Path, function: str, ua: Uarch, *, apply: bool) -> None:
+    from cpu_lang import exploreopt as ex  # noqa: PLC0415
+
+    text = file.read_text()
+    try:
+        with console.status(f"passes de {function}...") as status:
+            found = ex.explore(
+                text, file, function, ua, lambda p: status.update(Text(f"{p} : {p.cycles:.2f} cycles par tour"))
+            )
+    except ex.ExploreOptError as e:
+        err.print(f"[bold red]erreur:[/] {escape(str(e))}")
+        raise typer.Exit(2) from e
+    for loop in found:
+        console.print(report.passes_table(function, loop, ua))
+    chosen = [loop for loop in found if loop.best is not None]
+    if not apply or not chosen:
+        return
+    new = ex.annotated(text, found)
+    if not ex.reproduced(new, file, function, ua, found):
+        err.print("[bold red]erreur:[/] le fichier annoté ne redonne pas les boucles simulées : rien n'est écrit")
+        raise typer.Exit(1)
+    file.write_text(new)
+    for loop in chosen:
+        console.print(Text(f"écrit dans {file}, au-dessus de la boucle ligne {loop.loop} : {loop.best}", style="bold"))

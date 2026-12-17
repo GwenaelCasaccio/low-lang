@@ -2446,6 +2446,35 @@ source après les passes ; `+10%` par rapport au même fichier sans ses passes, 
 se comptent, et donnent donc le même résultat sur toutes les machines. Le temps des passes n'est qu'affiché,
 à la fin du rapport de `--passes`. Le budget d'un fichier importé ne compte pas.
 
+#### Chercher les passes : `explore --opt`
+
+```
+$ cpu-lang explore gemm.cl -f gemm --opt --apply
+  plan                                 c/tour
+  sans passe                          2304.00
+  @opt(licm)                          1397.00   ◀ meilleur
+  @opt(strength_reduce, licm)         1397.00
+  @opt(strength_reduce)               1484.83
+  ...
+écrit dans gemm.cl, au-dessus de la boucle ligne 4 : @opt(licm)
+```
+
+La commande essaie des suites de passes sur chaque boucle extérieure de la fonction et les simule sur
+le cœur du fichier. Elle allonge les trois plans les moins chers, une passe à la fois, puis retire du
+meilleur celles dont il se passe. Sans `--apply`, elle ne fait que montrer. Avec, elle écrit la ligne au-dessus de la
+boucle : les compilations suivantes lancent ces passes-là et ne cherchent rien. Avant d'écrire, elle
+recompile le fichier annoté et vérifie qu'il redonne les boucles simulées.
+
+Une fonction qui a déjà un `@opt` est refusée. Le temps dépend surtout des tours de `@data` :
+3 s pour un itérateur filtré, une minute pour trois boucles imbriquées de 24 tours.
+
+`explore --set ... --apply` écrit de même le meilleur point d'une grille, sous la forme d'un `schedule` :
+
+```
+$ cpu-lang explore examples/gemm.cl -f kernel --set MR=2,4,6,8 --set NR=2,3 --per "MR*NR" --apply
+écrit dans examples/gemm.cl : schedule kernel_MR4_NR2 = kernel(MR = 4, NR = 2)
+```
+
 ### Une adresse locale ne sort pas de sa fonction
 
 Un tableau local, une struct locale ou `&x` vivent dans le cadre, rendu au retour. Les renvoyer est

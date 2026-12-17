@@ -167,9 +167,9 @@ class _Runner:
                 self.diags.append(Diagnostic(Level.ERROR, scope.line, message, file=self.f.source))
             return body
         scope.names |= names_in(after)
-        self.report.append(
-            s.Applied(self.f.name, scope.line, str(inner), True, effect, after, time.perf_counter() - start)
-        )
+        cost = scope.costs[-1] if scope.costs and inner.name == "require" else None
+        spent = time.perf_counter() - start
+        self.report.append(s.Applied(self.f.name, scope.line, str(inner), True, effect, after, cost, spent))
         return after
 
 
