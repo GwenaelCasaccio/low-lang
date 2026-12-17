@@ -19,13 +19,14 @@ from cpu_lang.sim.frontend import Fetch, FrontEnd, Source, Span, Way, branch_uop
 from cpu_lang.sim.lower import LoweredInstr, Uop, UopKind
 from cpu_lang.uarch.model import Uarch
 
-type LoadLatency = Callable[[int, int], int]  # (iteration, body index) -> load-to-use latency
-type Walks = Callable[[int, int], bool]  # (iteration, body index) -> its translation walks the page table
-type SerialCost = Callable[[int, int, int], int]  # (iteration, body index, serial) -> cycles held
+# an execution: (iteration, body index, rank), the rank counting the times the iteration already ran
+# the instruction (an inner loop)
+type LoadLatency = Callable[[int, int, int], int]  # an execution -> load-to-use latency
+type Walks = Callable[[int, int, int], bool]  # an execution -> its translation walks the page table
+type SerialCost = Callable[[int, int, int, int], int]  # an execution, serial -> cycles held
 # load -> (iteration, idx, whole, renamed) of its store; renamed: the core passes the value at
 # rename (memory renaming), the load adds no latency
-# (iteration, idx, rank) of a load -> (iteration, idx, rank) of the store, whole, renamed; the
-# rank: how many times the iteration has already run the instruction (an inner loop)
+# the execution of a load -> that of the store, whole, renamed
 type Forwards = Callable[[int, int, int], tuple[int, int, int, bool, bool] | None]
 
 
@@ -57,6 +58,7 @@ class _InstState:
     idx: int
     li: LoweredInstr
     rename: int
+    rank: int = 0
     uops: list[_UopState] = field(default_factory=list)
     retire: int | None = None
 
@@ -214,7 +216,7 @@ def simulate(
                 continue  # every fill buffer is busy: the L1 miss waits
             walk = (
                 tlb is not None and walks is not None and u.uop.kind is UopKind.LOAD and not u.uop.secondary
-                and walks(u.inst.it, u.inst.idx)
+                and walks(u.inst.it, u.inst.idx, u.inst.rank)
             )  # fmt: skip
             if walk:
                 walkers = [c for c in walkers if c > cycle]
@@ -254,12 +256,12 @@ def simulate(
             idq.popleft()
             idq_uops -= need
             slots -= need
-            inst = _InstState(it, idx, li, cycle)
             if it != renaming:
                 renaming = it
                 ranks.clear()
             rank = ranks[idx]
             ranks[idx] += 1
+            inst = _InstState(it, idx, li, cycle, rank)
             for k, uop in enumerate(li.uops):
                 deps = [rat[r] for r in uop.reg_srcs if r in rat]
                 advances = [_advance(uop, r, rat[r]) for r in uop.reg_srcs if r in rat]
@@ -267,7 +269,7 @@ def simulate(
                 advances += [0] * len(uop.uop_srcs)
                 latency = uop.latency
                 if uop.kind is UopKind.LOAD and load_latency is not None:
-                    latency = load_latency(it, idx)
+                    latency = load_latency(it, idx, rank)
                 if uop.kind is UopKind.LOAD and forwards is not None and (src := forwards(it, idx, rank)) is not None:
                     older = store_data.get(src[:3])
                     if older is not None:
@@ -290,7 +292,7 @@ def simulate(
                     ports = frozenset({min(ports, key=lambda p: (queued[p], p))})
                 for p in ports if len(ports) == 1 else ():
                     queued[p] += 1
-                serial = uop.serial if not uop.serial or serial_cost is None else serial_cost(it, idx, uop.serial)
+                serial = uop.serial if not uop.serial or serial_cost is None else serial_cost(it, idx, rank, uop.serial)
                 state = _UopState(uop, inst, deps, latency, ports=ports,
                                   advances=advances if any(advances) else [], serial=serial)  # fmt: skip
                 inst.uops.append(state)
