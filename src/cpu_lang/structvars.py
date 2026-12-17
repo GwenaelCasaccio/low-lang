@@ -97,6 +97,9 @@ class _Rewriter:
             case s.Name(ident) if "." in ident and ident.split(".", 1)[0] in self.held:
                 base, field = ident.split(".", 1)
                 return s.Index(base, s.Imm(0), field)
+            case s.Index(base, index, field) if "." in base and base.split(".", 1)[0] in self.held:
+                struct, path = base.split(".", 1)  # it.p[i], p a pointer: it[0].p[i] (an array: arrayfields.py)
+                return s.Chained(s.Index(struct, s.Imm(0), path), self.expr(index), field)
             case tuple() if node and isinstance(node[0], _STMTS):
                 return self.block(node)
             case tuple():
