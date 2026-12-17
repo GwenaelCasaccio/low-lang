@@ -318,6 +318,11 @@ class _Flat:
             raise OptError(f"{call.fn} : ne se recopie pas (noinline, ou écrite en registres)")
         body = tuple(st for st in f.body if not isinstance(st, s.OptMode))
         for st in walk(body):
+            if isinstance(st, s.Goto) and (kind := f.params[0].kind if f.params else "").endswith(".frame>"):
+                raise OptError(
+                    f"{kind[4:-7]} est un générateur : il se fond quand sa frame est créée dans le même bloc que la "
+                    "boucle, avant elle, et ne sert qu'à elle, while (var x = next(&g)) { ... }"
+                )
             if isinstance(st, (s.Instr, s.Goto, s.LabelTable)) and not _own_jump(st, body):
                 raise OptError(f"{f.name}, ligne {st.line}, `{st}` : une instruction écrite à la main")
         tag = self.scope.fresh(f.name)

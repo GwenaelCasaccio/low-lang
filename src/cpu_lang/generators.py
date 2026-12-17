@@ -238,6 +238,12 @@ def fuse(module: s.Module) -> s.Module:
                     f"{st} : seulement dans le corps d'un gen fn (sans pile), pas dans {owner}", st.line
                 )
         _no_plain_call(body, gens)
+    module = dataclasses.replace(
+        module,
+        functions=[
+            f if f.generator else dataclasses.replace(f, body=_flattened(f.body, gens)) for f in module.functions
+        ],
+    )
     fuser = _Fuser(gens, structs)
     functions = []
     for f in module.functions:
@@ -276,6 +282,117 @@ def fuse(module: s.Module) -> s.Module:
         tests=tests,
         structs=[*module.structs, *(m.struct for m in machines.values())],
     )
+
+
+def _flattened(body: tuple[s.Stmt, ...], gens: dict[str, s.Function]) -> tuple[s.Stmt, ...]:
+    """`@opt(flatten(g))`, g the frame of a generator that one loop reads from its first value on:
+
+        var g: range.frame = range(0, n)          for (x in range(0, n)) { ... }
+        while (var x = next(&g)) { ... }
+
+    the same values in the same order, so the loop on the right, fused. The frame made in the block
+    of the loop, before it, and named nowhere else: otherwise left as it is, optflat.py says why."""
+    asked = [
+        a.ident
+        for m in _walk(body)
+        if isinstance(m, s.OptMode)
+        for p in _walk(m)
+        if isinstance(p, s.OptPass) and p.name == "flatten" and len(p.args) == 1 and not p.limits
+        for a in p.args
+        if isinstance(a, s.Name)
+    ]
+    for g in dict.fromkeys(asked):
+        new = _read_by_one_loop(body, g, gens)
+        if new is None:
+            continue
+        body, x = new
+        made = f"{x} fondu dans la boucle, aucune frame"
+
+        def done(n: object, g: str = g, made: str = made) -> object | None:
+            mine = isinstance(n, s.OptPass) and n.name == "flatten" and n.args == (s.Name(g),)
+            return dataclasses.replace(n, made=made) if mine else None  # type: ignore[type-var]
+
+        body = _rebuilt(body, done)  # type: ignore[assignment]
+    return body
+
+
+def _read_by_one_loop(
+    body: tuple[s.Stmt, ...], g: str, gens: dict[str, s.Function]
+) -> tuple[tuple[s.Stmt, ...], str] | None:
+    """The body with the loop that reads g written `for (x in gen(...))`, and the generator's name."""
+
+    def mentions(node: object, v: str) -> int:
+        if isinstance(node, tuple):
+            return sum(mentions(x, v) for x in node)
+        if isinstance(node, s.OptMode) or not dataclasses.is_dataclass(node):
+            return 0
+        here = {getattr(node, part, None) for part in ("ident", "base")}
+        mine = any(isinstance(n, str) and (n == v or n.startswith(f"{v}.")) for n in here)
+        return mine + sum(mentions(getattr(node, fl.name), v) for fl in dataclasses.fields(node))
+
+    found: list[str] = []
+
+    def block(stmts: tuple[s.Stmt, ...]) -> tuple[s.Stmt, ...]:
+        made = next((k for k, st in enumerate(stmts) if isinstance(st, s.VarDecl) and st.name == g), None)
+        if made is None:
+            return tuple(_map_bodies(st, block, _everywhere) for st in stmts)
+        frame = stmts[made]
+        assert isinstance(frame, s.VarDecl)
+        call = frame.init
+        if not (isinstance(call, s.FnCall) and call.fn in gens and frame.kind == f"{call.fn}.frame"):
+            return stmts
+        for k in range(made + 1, len(stmts)):
+            loop = stmts[k]
+            if not (isinstance(loop, s.For) and isinstance(got := loop.init, s.Assign) and loop.step == got):
+                continue
+            o = got.target
+            if got.value != s.FnCall("next", (s.Ref(s.Name(g)),)) or not isinstance(o, s.Name) or loop.expects:
+                continue
+            option = next((j for j in range(made + 1, k) if getattr(stmts[j], "name", None) == o.ident), None)
+            value = s.Name(f"{o.ident}.Some")
+            uses = sum(n == value for n in _walk(loop.body))
+            tested = isinstance(c := loop.cond, s.Cond) and c.lhs == s.Name(f"{o.ident}.tag") and c.op == "=="
+            if (
+                option is None
+                or not tested
+                or mentions(body, g) != 2  # the call before the loop, and the one at its end
+                or mentions(loop.body, o.ident) != uses
+                or mentions(body, o.ident) != uses + 3  # and the two results, the test
+            ):
+                return stmts
+            params = gens[call.fn].params
+            if len(params) != len(call.args):
+                return stmts
+            between = stmts[made + 1 : k]
+            before, args = [], []
+            for p, a in zip(params, call.args, strict=True):
+                if isinstance(a, s.Imm) or (isinstance(a, s.Name) and not _changed(between, a.ident)):
+                    args.append(a)
+                else:  # computed where the frame was made
+                    args.append(s.Name(f"{g}.{p.name}"))
+                    before.append(s.VarDecl(f"{g}.{p.name}", p.kind, frame.line, init=a))
+            x = o.ident.partition("__o")[0]
+            if mentions(loop.body, x):  # another x, read in the loop
+                x = f"{o.ident}.x"
+            names = {value.ident: x}
+            new = s.GenFor(x, dataclasses.replace(call, args=tuple(args)), _renamed(loop.body, names), (), loop.line)
+            found.append(call.fn)
+            kept = tuple(st for j, st in enumerate(stmts[made + 1 : k], made + 1) if j != option)
+            return (*stmts[:made], *before, *kept, new, *stmts[k + 1 :])
+        return stmts
+
+    new = block(body)
+    return (new, found[0]) if found else None
+
+
+def _changed(stmts: tuple[s.Stmt, ...], v: str) -> bool:
+    """v may change: assigned, its address taken, or a statement written by hand."""
+    for n in _walk(stmts):
+        if isinstance(n, s.Assign) and v in _reads(n.target) and not isinstance(n.target, s.Index):
+            return True
+        if n == s.Ref(s.Name(v)) or isinstance(n, s.Instr):
+            return True
+    return False
 
 
 def _no_plain_call(body: tuple[s.Stmt, ...], gens: dict[str, s.Function]) -> None:

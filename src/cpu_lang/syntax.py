@@ -608,6 +608,7 @@ class OptPass:
     name: str
     args: tuple[Name | OptPass, ...] = ()  # names: renamed with the variables of a copied body
     limits: tuple[tuple[str, str, int], ...] = ()  # (depth, <=, 3)
+    made: str = ""  # already done, and what it did: flatten(g) of a generator (generators.py)
 
     def __str__(self) -> str:
         inside = [*(str(a) for a in self.args), *(f"{n} {op} {v}" for n, op, v in self.limits)]

@@ -133,7 +133,7 @@ class _Runner:
             if inner.name not in PASSES:
                 attempt = False  # a name unknown is a mistake, tried or not
                 raise OptError(f"passe inconnue '{inner.name}' ; les passes : {', '.join(PASSES)}")
-            after, effect = PASSES[inner.name](scope, inner, body)
+            after, effect = (body, inner.made) if inner.made else PASSES[inner.name](scope, inner, body)
         except OptError as e:
             if attempt:
                 self.report.append(s.Applied(self.f.name, scope.line, str(inner), False, str(e), body))
