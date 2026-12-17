@@ -1,9 +1,10 @@
 """Front-end: how instructions reach the uop queue (IDQ) in front of rename.
 
 Three sources:
-  lsd  : the loop stream detector. A loop without inner jmp or indirect call whose uops
-         (its callees' included) fit in the IDQ is replayed from it (inner conditional
-         branches and direct calls too, `lsd_taken_per_cycle` taken ones per cycle):
+  lsd  : the loop stream detector. A loop without indirect jump or call whose uops (its
+         callees' included) fit in the IDQ, and whose code fits the uop cache's ways
+         (below), is replayed from it, inner branches and direct calls too:
+         `lsd_taken_per_cycle` of them taken per cycle, `lsd_jumps_per_cycle` with the jmps;
          `issue_width` uops/cycle, across the back-edge (the loop is unrolled in the
          queue), no uop cache, no decoders, no instruction fetch.
          The back-edge still executes on a branch port (1 taken branch per cycle).
@@ -58,6 +59,7 @@ class Unit:
     # jmp, call, ret, br: taken even when the target is the next instruction (a `jmp g` at the end
     # of f, g right after it: still a taken branch for the front-end)
     always: bool = False
+    jump: bool = False  # a jmp to a label: no port needed, no return address
 
 
 def units(body: list[LoweredInstr], spans: list[Span] | None) -> list[Unit]:
@@ -68,6 +70,7 @@ def units(body: list[LoweredInstr], spans: list[Span] | None) -> list[Unit]:
             any(i.mnemonic in isa.CONTROL for i in li.instrs),
             spans[k] if spans else None,
             any(i.mnemonic in isa.CONTROL and i.mnemonic not in isa.BRANCHES for i in li.instrs),
+            any(i.mnemonic in isa.JUMPS and i.table is None for i in li.instrs),
         )
         for k, li in enumerate(body)
     ]
@@ -229,7 +232,7 @@ class FrontEnd:
 
     def _lsd(self, room: int) -> list[int]:
         out: list[int] = []
-        uops = inner = 0
+        uops = inner = taken = 0
         turned = False
         while self.pos < len(self.stream):
             need = self.unit[self.stream[self.pos][1]].uops
@@ -250,9 +253,11 @@ class FrontEnd:
             self.pos += 1
             if self.stop[self.pos - 1]:
                 break
-            if self.taken[self.pos - 1] and not back_edge and self.ua.lsd_taken_per_cycle:
-                inner += 1  # a call, a ret, a jcc taken inside the turn
-                if inner >= self.ua.lsd_taken_per_cycle:
+            if self.taken[self.pos - 1] and self.ua.lsd_taken_per_cycle:
+                taken += 1
+                if not back_edge and not self.unit[self.stream[self.pos - 1][1]].jump:
+                    inner += 1  # a call, a ret, a jcc taken inside the turn
+                if inner >= self.ua.lsd_taken_per_cycle or taken >= self.ua.lsd_jumps_per_cycle:
                     break
         return out
 

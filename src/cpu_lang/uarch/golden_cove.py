@@ -124,6 +124,9 @@ GOLDEN_COVE = Uarch(
     # back-edge besides: a call to a leaf, 3 taken branches and 6 uops, 1.01 cycles per turn; each
     # call level more, its call and its ret, 1 cycle more (2.02, 3.02 ...); 8 inner jcc taken 4.05
     lsd_taken_per_cycle=2,
+    # jmps, one per 64-byte window, all from the LSD: 2, 4, 6, 8, 12 and 16 in a turn, 1.00, 1.73,
+    # 2.33, 3.00, 4.51 and 6.00 cycles: 3 taken per cycle, the back-edge among them
+    lsd_jumps_per_cycle=3,
     # the same chains with `sub rsp, 8` / `add rsp, 8` around each call: no slower than without
     # (2.02, 3.02 ... cycles per iteration both ways): no sync cost measured (stack_sync_latency 0)
     # calibrated (calibrate's mispredict probe, bench --method tsc, i7-1260P): a xorshift bit, 50 %

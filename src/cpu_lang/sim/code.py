@@ -34,6 +34,7 @@ class Code:
     owner: list[str]  # function of each instruction
     originals: list[IrInstr] = dataclasses.field(default_factory=list)  # instruction in the source program
     indirect: tuple[str, ...] = ()  # possible callees of an indirect call: the functions whose address is taken
+    callees_at: int = 0  # where the callees start: after the loop and its @cold blocks
 
     def is_back_edge(self, instr: IrInstr) -> bool:
         return (instr.mnemonic in isa.BRANCHES or instr.mnemonic in isa.JUMPS) and target(instr) == self.loop_label
@@ -86,6 +87,7 @@ def loop_code(fn: IrFunction, loop: IrLoop, program: Program | None = None) -> C
     instrs, labels = _with_cold(fn, instrs, labels)
     originals = list(instrs)
     owner = [fn.name] * len(instrs)
+    callees_at = len(instrs)
     indirect = _indirect(instrs, program)
     if any(i.mnemonic in isa.SYSCALLS for i in instrs) and not loop.has_branches:
         raise CodeError("appel système : le noyau, dont le code n'est pas connu, la boucle n'est pas simulée")
@@ -118,7 +120,7 @@ def loop_code(fn: IrFunction, loop: IrLoop, program: Program | None = None) -> C
         if not indirect and (indirect := _indirect(body, program)):
             pending += list(indirect)
         pending += [target(i) for i in body if i.mnemonic in isa.CALLS or i.tail]  # return tail g(x): g
-    return Code(instrs, labels, loop.label, size, owner, originals, indirect)
+    return Code(instrs, labels, loop.label, size, owner, originals, indirect, callees_at)
 
 
 def _with_cold(fn: IrFunction, instrs: list[IrInstr], labels: dict[str, int]) -> tuple[list[IrInstr], dict[str, int]]:

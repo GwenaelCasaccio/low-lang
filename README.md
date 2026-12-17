@@ -1123,19 +1123,19 @@ Ce que tient une voie vide ne compte pas, `c.v & c.on` y met 0. Pour écrire l'i
   masque est une variable. NEON n'a pas cette lecture : sur aarch64 c'est une erreur, les derniers
   éléments passent par un tableau local de 4 `f32`, lu entier ;
 - une struct peut avoir des champs vecteurs, lus et écrits entiers ;
-- la fin du tableau dans un bloc `@cold` : sinon le tour ordinaire saute par-dessus.
+- la fin du tableau dans un bloc `@cold` : le tour ordinaire continue tout droit.
 
 `examples/next_chunk.cl`, cycles par tour de 8 `f32` (Golden Cove, tableau de 12000 valeurs) :
 
 | | simulé | mesuré |
 |---|---|---|
 | un appel par tour | 9,3 | |
-| `@opt(flatten(it))`, sans `@cold` | 3,0 | 2,4 |
+| `@opt(flatten(it))`, sans `@cold` | 2,0 | 2,4 |
 | `@opt(flatten(it))`, la fin en `@cold` | 2,0 | 2,4 |
 | `chunks<8>`, interne | 2,0 | 2,4 |
 
-Sans `@cold`, le simulateur compte deux sauts pris par tour, un par cycle au plus ; le processeur
-rejoue une boucle si courte depuis son tampon (LSD) et ne les paie pas.
+Le processeur rejoue ces boucles depuis son tampon (LSD, 95 à 98 % des uops) : les deux sauts pris par
+tour sans `@cold` ne coûtent rien. Aux compteurs, 2,05 cycles ; 2,4 est le temps de l'appel entier.
 
 ### Valeurs en paramètre : `comptime k: u64`
 
@@ -5477,10 +5477,10 @@ Un déroulage trop généreux, une fonction appelée qui grossit, un `comptime f
 le contrat échoue (`sim` sort en 1) au lieu de laisser le front-end ralentir en silence.
 Le passage à froid (premier appel), lui, est un coût unique affiché à part.
 
-**LSD (loop stream detector).** Sur Golden Cove, une boucle sans `jmp` interne ni appel
+**LSD (loop stream detector).** Sur Golden Cove, une boucle sans saut ni appel indirect
 dont les uops tiennent dans l'IDQ (144) est rejouée depuis cette file : jusqu'à 6 uops par
 cycle, à travers le saut arrière, sans uop cache, sans décodeurs, sans lecture du L1i. Les
-branchements conditionnels internes ne l'en empêchent pas (mesuré, `lsd.uops` contre
+sauts internes ne l'en empêchent pas (mesuré, `lsd.uops` contre
 `uops_issued.any`, trois `add` et la boucle) :
 
 | saut interne                    | cycles | uops émises | LSD  |
@@ -5492,11 +5492,24 @@ branchements conditionnels internes ne l'en empêchent pas (mesuré, `lsd.uops` 
 | un `jmp`                        |   1,30 |        5,07 | 4,29 |
 | cinq `jmp` (vers l'instruction suivante) | 12,0 |  9,11 | 0    |
 
-`search.cl` `first_above` sort aussi du LSD (7,9 uops sur 8,3 par itération). Le modèle rejoue
-maintenant les boucles à branchements conditionnels internes ; un `jmp` interne garde l'uop
-cache. Douze `add r, imm32` (7 octets, 4 par fenêtre de 32 o) coûtent 4,0 c/itér. par les
+`search.cl` `first_above` sort aussi du LSD (7,9 uops sur 8,3 par itération). Douze `add r, imm32` (7 octets, 4 par fenêtre de 32 o) coûtent 4,0 c/itér. par les
 décodeurs et 2,9 rejoués par le LSD (mesuré 2,86 à 2,92 : l'`add rax, 1` replié s'exécute aussi).
 Gracemont n'a pas de LSD dans le modèle.
+
+**Les `jmp` dans le LSD.** Ce qui arrête le rejeu n'est pas le `jmp`, c'est une fenêtre de 64
+octets qui demande plus de voies que l'uop cache n'en a (cinq ; un saut pris finit une voie).
+Un `add` et un `jmp` vers l'instruction suivante, répétés dans une fenêtre : 90 à 96 % rejoués
+jusqu'à quatre `jmp` (1,9 cycle), rien à partir de cinq (12 cycles). Espacés, les `jmp` sont
+suivis à trois par cycle, saut arrière compris (les `jcc`, `call` et `ret` à deux) :
+
+| `jmp` par tour | 2 | 4 | 6 | 8 |
+|---|---:|---:|---:|---:|
+| mesuré | 1,01 | 1,67 | 2,34 | 3,00 |
+| simulé | 1,00 | 1,67 | 2,34 | 3,00 |
+
+Un `if` / `else` dont le `else` est sauté passe de 2,0 cycles simulés à 1,17 (mesuré 1,17 à
+1,20). Trois de suite : 2,83, mesuré 3,0. Cinq de suite : 3,0, mesuré 4,0, non expliqué. Au-delà
+des cinq voies, le modèle surestime : 19 cycles pour cinq `jmp` serrés, 8 à 12 mesurés.
 
 **Les appels dans le LSD.** Golden Cove rejoue aussi une boucle qui appelle une fonction, avec
 le corps de cette fonction : `lsd.uops` égal aux uops émises, pour une chaîne de 1 à 5 appels

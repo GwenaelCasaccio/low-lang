@@ -897,19 +897,23 @@ def analyze_loop(
             order = [i for p in (paths or [tuple(range(len(body)))]) for i in p]
             fetch_factory = icache.make_fetch(ua, lines, order)
     loop_uops = sum(max(1, li.fused_uops) for li in body)
-    # inner conditional branches are replayed too, taken or not (measured on Golden Cove: lsd.uops
-    # equal to the uops issued); an inner jmp only in part. A ret leaves the loop, like its exit
-    # (return tail: `if (n == 0) { return acc }` in the loop; measured 0.99 cycle per iteration
-    # with its two taken branches, the LSD's rate). A direct call is replayed with its callee
-    # (lsd.uops equal to the uops issued, 5 levels deep), when the callee is straight-line code
-    # of the program: no branch, no jmp, no call through a register or to the libc. Not a
-    # recursion: is_even / is_odd, called with i & 7 (the path changes every turn), 0 % from the LSD
+    # inner branches are replayed too, taken or not, a jmp as well (measured on Golden Cove: lsd.uops
+    # equal to the uops issued), unless a 64-byte window needs more ways than the uop cache has:
+    # 4 jmps in one, 96 % from the LSD, 1.9 cycles; 5, none, 12 cycles (dsb_overflow). A ret
+    # leaves the loop, like its exit (return tail: `if (n == 0) { return acc }` in the loop;
+    # measured 0.99 cycle per iteration with its two taken branches, the LSD's rate). A direct call
+    # is replayed with its callee (lsd.uops equal to the uops issued, 5 levels deep), when the
+    # callee is straight-line code of the program: no branch, no jmp, no call through a register or
+    # to the libc. Not a recursion: is_even / is_odd, called with i & 7 (the path changes every
+    # turn), 0 % from the LSD. A @cold block, out of the loop, does not count: hardly ever run
     inner = [i for i in loop.instrs() if i.mnemonic in isa.CONTROL and not loop.is_back_edge(i)]
-    in_callees = [i for i in instrs[code.loop_size :] if i.mnemonic in isa.CONTROL]
-    straight = all(i.mnemonic in {"call", "ret"} for i in in_callees) and fn.name not in code.callees
+    in_callees = [i for i in instrs[code.callees_at :] if i.mnemonic in isa.CONTROL]
+    recursive = fn.name in code.owner[code.callees_at :]
+    straight = all(i.mnemonic in {"call", "ret"} for i in in_callees) and not recursive
     inner += in_callees
     replayable = straight and all(
         i.mnemonic in isa.BRANCHES
+        or (i.mnemonic in isa.JUMPS and i.table is None)
         or i.mnemonic == "ret"
         or (
             i.mnemonic == "call"
@@ -920,7 +924,10 @@ def analyze_loop(
         )
         for i in inner
     )
-    lsd_ok = bool(ua.lsd_uops) and replayable and loop_uops <= ua.lsd_uops
+    taken = frontend.taken_per_iter(body, paths)
+    # windows needing more uop cache ways than the core has: from the decoders, never from the LSD
+    ways = frontend.dsb_overflow(body, spans, weights, taken, ua)
+    lsd_ok = bool(ua.lsd_uops) and replayable and loop_uops <= ua.lsd_uops and not ways
     if source is Source.LSD and not lsd_ok:
         source = Source.AUTO  # not a loop the LSD can replay
     if source in {Source.AUTO, Source.LSD} and lsd_ok:
@@ -929,9 +936,8 @@ def analyze_loop(
         source = Source.MITE  # no uop cache on this core
     elif source is Source.AUTO:
         source = Source.MITE if foot is not None and not foot.fits_dsb else Source.DSB
-    taken = frontend.taken_per_iter(body, paths)
-    # windows needing more uop cache ways than the core has: from the decoders
-    ways = frontend.dsb_overflow(body, spans, weights, taken, ua) if source is Source.DSB else {}
+    if source is not Source.DSB:
+        ways = {}
     delivery = frontend.delivery_cycles(
         body, ua, source, spans, paths, iterations, fetch_factory() if fetch_factory else None, ways
     )
