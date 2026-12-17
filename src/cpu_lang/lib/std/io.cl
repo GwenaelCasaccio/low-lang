@@ -25,6 +25,7 @@
 // Jamais de ligne coupée en silence. Un fichier entier, sans limite de longueur : std.file.
 
 import std.float
+import std.iter
 import std.mem
 import std.num
 import std.str
@@ -266,7 +267,7 @@ fn reader_init(r: ptr<Reader>, fd: i32, buf: slice<u8>) {
 }
 
 // la ligne suivante, sans son \n ; line.ptr == 0 : il n'y en a plus, ou r.error
-fn reader_line(r: ptr<Reader>) -> slice<u8> {
+fn reader_line(r: mut ptr<Reader>) -> slice<u8> {
     var pos: u64 = r[0].pos
     var buf: ptr<u8> = r[0].buf
     var left: u64 = r[0].len - pos
@@ -280,7 +281,7 @@ fn reader_line(r: ptr<Reader>) -> slice<u8> {
 }
 
 // pas de \n dans ce qui est lu : le début de ligne passe en tête du tampon, et on lit la suite
-fn _reader_more(r: ptr<Reader>) -> slice<u8> {
+fn _reader_more(r: mut ptr<Reader>) -> slice<u8> {
     var none: ptr<u8> = 0
     var buf: ptr<u8> = r[0].buf
     var pos: u64 = r[0].pos
@@ -326,5 +327,16 @@ gen fn reader_lines(r: ptr<Reader>) -> slice<u8> {
     while (u64(line.ptr) != 0) {
         yield line
         line = reader_line(r)
+    }
+}
+
+// while (var line = next(&r)) : la même lecture, avancée par l'appelant
+impl Iterator<slice<u8>> for Reader {
+    fn next(r: mut ptr<Reader>) -> Option<slice<u8>> {
+        var line: slice<u8> = reader_line(r)
+        if (u64(line.ptr) == 0) {
+            return Option.None
+        }
+        return Option.Some(line)
     }
 }

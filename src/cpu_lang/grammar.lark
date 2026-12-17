@@ -4,10 +4,11 @@ start: _NL? (target_decl | import_decl | function | schedule | global_decl | str
             | extern_decl | test_decl | distinct_decl | interface_decl | impl_decl)*
 
 // interface Shape { fn area(p: ptr<Self>, i: u64) -> f64 }: methods a type implements (generics.py)
-interface_decl: "interface" NAME "{" _NL iface_fn+ "}" _NL
+// interface Iterator(comptime T: type) { fn next(it: mut ptr<Self>) -> Option<T> }: impl Iterator<u64> for Merge
+interface_decl: "interface" NAME [union_params] "{" _NL iface_fn+ "}" _NL
 iface_fn: "fn" NAME "(" [param ("," param)*] ")" ret_type? _NL
 // impl Shape for Circle { fn area(p: ptr<Circle>, i: u64) -> f64 { ... } }: functions Circle__area
-impl_decl: "impl" NAME "for" NAME "{" _NL function+ "}" _NL
+impl_decl: "impl" kind "for" NAME "{" _NL function+ "}" _NL
 
 // type Meters = distinct f64 : the same bits, another type, never mixed implicitly (distinct.py)
 distinct_decl: "type" NAME "=" "distinct" NAME _NL
@@ -182,11 +183,15 @@ block: "{" _NL stmt* "}"
      | "defer" call_stmt -> defer_call     // defer free(p)
 
 // while (c) { ... }: tested first; for (init; c; step) { ... }
-while_stmt: expect* "while" "(" bcond ")" block _NL
+while_stmt: expect* "while" "(" _test ")" block _NL
 cfor_stmt: expect* "for" "(" simple ";" bcond ";" simple ")" block _NL
 ?simple: lvalue "=" expr                     -> assign
        | lvalue AUGOP expr                   -> aug_assign
        | "var" NAME ":" kind ["in" NAME] "=" expr -> var_decl
+
+// while (var x = next(&it)), if (var x = find(a, k)): the value of an Option, when there is one (bindings.py)
+_test: bcond | bind
+bind: "var" NAME "=" expr
 
 // conditions: comparisons joined by && and ||, ! inverts
 ?bcond: c_or
@@ -345,10 +350,10 @@ match_arm: expr ("," expr)* "=>" block _NL
 // if (cond) { ... } else { ... }  ->  cmp + jcc (inverse) + jmp
 // @branch(taken = 30%, mispredict_rate <= 0.02): a profile and/or contracts on this branch
 // @cold: the then block is rare: placed after the function's code, its calls alone save registers
-if_stmt: (branch_attr | cold_attr)* "if" "(" bcond ")" block else_part? _NL
+if_stmt: (branch_attr | cold_attr)* "if" "(" _test ")" block else_part? _NL
 cold_attr: "@cold" _NL
 else_part: "else" block
-         | "else" "if" "(" bcond ")" block [else_part] -> else_if
+         | "else" "if" "(" _test ")" block [else_part] -> else_if
 branch_attr: "@branch" "(" branch_item ("," branch_item)* ")" _NL
 branch_item: NAME "=" NUMBER PERCENT? -> branch_number
            | NAME CMPOP NUMBER        -> branch_contract

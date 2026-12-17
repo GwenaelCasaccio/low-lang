@@ -909,6 +909,13 @@ class _ToSyntax(Transformer[Token, s.Module]):
     def c_not(self, meta: Meta, ch: list[Any]) -> s.Not:
         return s.Not(ch[0])
 
+    def bind(self, meta: Meta, ch: list[Any]) -> s.Bind:
+        name, call = ch
+        if not isinstance(call, s.FnCall):
+            raise ParseError(f"(var {name} = {call}) : l'appel d'une fonction qui rend un Option<T>",
+                             meta.line, meta.column)  # fmt: skip
+        return s.Bind(str(name), call, meta.line)
+
     def while_stmt(self, meta: Meta, ch: list[Any]) -> s.While:
         *expects, cond, body = ch
         return s.While(cond, body, (*expects, *_branch_expects(body)), meta.line)
@@ -919,6 +926,7 @@ class _ToSyntax(Transformer[Token, s.Module]):
         unroll = 1 if count is None else int(count)
         if unroll not in {1, 2, 4}:
             raise ParseError(f"@vectorize(unroll = {unroll}) : 1, 2 ou 4 vecteurs par test", meta.line, meta.column)
+        self.no_bind("@vectorize", loop)
         return dataclasses.replace(loop, vectorize=True, unroll=unroll)
 
     def threaded_while(self, meta: Meta, ch: list[Any]) -> s.While:
@@ -926,7 +934,12 @@ class _ToSyntax(Transformer[Token, s.Module]):
         assert isinstance(loop, s.While)
         if not loop.body or not isinstance(loop.body[-1], s.Match):
             raise ParseError("@threaded : la boucle doit se terminer par un match (le dispatch répliqué)", meta.line, 1)
+        self.no_bind("@threaded", loop)
         return dataclasses.replace(loop, threaded=True)
+
+    def no_bind(self, attr: str, loop: s.While) -> None:
+        if isinstance(loop.cond, s.Bind):
+            raise ParseError(f"{attr} : pas devant while {loop.cond}", loop.line, 1)
 
     def cfor_stmt(self, meta: Meta, ch: list[Any]) -> s.For:
         *expects, init, cond, step, body = ch
@@ -1270,8 +1283,12 @@ class _ToSyntax(Transformer[Token, s.Module]):
         return s.Param(str(name), str(kind), meta.line, generic=True)
 
     def interface_decl(self, meta: Meta, ch: list[Any]) -> s.Interface:
-        name, *methods = ch
-        return s.Interface(str(name), tuple(methods), meta.line)
+        name, given, *methods = ch
+        params, numbers = given if given is not None else ((), ())
+        if numbers:
+            raise ParseError(f"interface {name} : comptime {numbers[0][0]}: {numbers[0][1]} : le paramètre d'une "
+                             "interface est un type", meta.line, meta.column)  # fmt: skip
+        return s.Interface(str(name), tuple(methods), meta.line, params)
 
     def iface_fn(self, meta: Meta, ch: list[Any]) -> s.Method:
         name, *rest = ch
@@ -1698,6 +1715,7 @@ def select_variants(module: s.Module, machine: variants.Machine | None = None) -
 
 def expand_module(module: s.Module, machine: variants.Machine | None = None) -> s.Module:
     from cpu_lang import (  # noqa: PLC0415  # noqa: PLC0415
+        bindings,
         borrows,
         distinct,
         enums,
@@ -1731,7 +1749,7 @@ def expand_module(module: s.Module, machine: variants.Machine | None = None) -> 
         return expand(borrows.check(module))  # mut: checked on the functions as written, noalias deduced
     except (
         ComptimeError, distinct.DistinctError, generics.GenericError, regunions.RegUnionError,
-        borrows.BorrowError, generators.GeneratorError, pointers.PointerError,
+        borrows.BorrowError, bindings.BindingError, generators.GeneratorError, pointers.PointerError,
         narrow.NarrowError, evaluate.EvaluationError,
     ) as e:  # fmt: skip
         raise ParseError(str(e), e.line, 1) from None

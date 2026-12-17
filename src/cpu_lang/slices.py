@@ -342,6 +342,8 @@ class _Fn:
                 changed[fld.name] = self.block(old)
             elif isinstance(old, tuple) and old and all(isinstance(a, s.Arm) for a in old):
                 changed[fld.name] = tuple(replace(a, body=self.block(a.body)) for a in old)
+            elif isinstance(old, s.Assign) and isinstance(st, s.For) and self.returns_slice(old.value):
+                (changed[fld.name],) = self.rewritten(old, line)  # for (line = f(a); ...; line = f(a))
             elif fld.name not in ("line", "expects") and (is_dataclass(old) or isinstance(old, tuple)):
                 changed[fld.name] = self.expr(old, getattr(st, "line", line))
         return replace(st, **changed) if changed else st
