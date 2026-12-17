@@ -40,6 +40,7 @@ _ALU: dict[str, Callable[[int, int, int], int]] = {
     "orr": lambda a, b, bits: a | b, "eor": lambda a, b, bits: a ^ b, "mul": lambda a, b, bits: a * b,
     "lsl": lambda a, b, bits: a << (b % bits), "lsr": lambda a, b, bits: a >> (b % bits),
     "asr": lambda a, b, bits: _sign_extend(a, bits) >> (b % bits),
+    "ror": lambda a, b, bits: a >> (b % bits) | a << (bits - b % bits) & (1 << bits) - 1,
     "udiv": lambda a, b, bits: a // b if b else 0,
     "sdiv": lambda a, b, bits: _sdiv(_sign_extend(a, bits), _sign_extend(b, bits)),
     "umulh": lambda a, b, bits: (a * b) >> 64,
@@ -281,7 +282,7 @@ class A64Machine(_Machine):
                     if m in {"adds", "subs"}:
                         self.flags = None
                 else:
-                    width = bits if m in {"lsl", "lsr", "asr", "udiv", "sdiv"} else 64
+                    width = bits if m in {"lsl", "lsr", "asr", "ror", "udiv", "sdiv"} else 64
                     mask = (1 << width) - 1
                     result = _ALU[m](a & mask, b & mask, width)
                     if m in {"adds", "subs"}:  # NZCV at the width of the destination

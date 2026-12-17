@@ -38,6 +38,7 @@ JUMP = (4, 5)
 VECTOR = (12, 13, 14)
 _DIV = "diviseur non pipeliné: occupe son port plusieurs cycles (table manuelle, approximation)"
 _DIV_MEASURED = "diviseur non pipeliné: occupe son port plusieurs cycles (mesuré, petits opérandes)"
+_ROTATE = "rotation par cl : une par cycle (mesuré) ; 2 cycles depuis le compte, non modélisés"
 _LOCK = "verrouillé: attend que tout ce qui précède soit fini (store buffer vidé), seul pendant 18 cycles (mesuré)"
 _FENCE = "barrière: attend que tout ce qui précède soit fini, seule pendant 16 cycles (mesuré)"
 
@@ -114,6 +115,9 @@ GRACEMONT = Uarch(
         "mov:rr": Cost((frozenset(ALU),), 1),
         "lea": Cost((frozenset(ALU),), 1),
         "jmp": Cost((frozenset(JUMP),), 1),
+        # by cl, measured on an i7-1260P: one per cycle, chained or not (so one port)
+        "rol:rr": Cost((frozenset({ALU[0]}),), 1, _ROTATE),
+        "ror:rr": Cost((frozenset({ALU[0]}),), 1, _ROTATE),
         "vmovss:mv": Cost((), 0, "store pur"),
         "vmovsd:mv": Cost((), 0, "store pur"),
         # division: the divider is not pipelined, its uop holds the port `busy` cycles. Measured

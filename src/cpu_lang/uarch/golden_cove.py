@@ -23,6 +23,7 @@ from cpu_lang.uarch.model import CacheSpec, Cost, TlbSpec, Uarch, ports
 ALU = ports("0156B")
 NONE: tuple[frozenset[int], ...] = ()
 _DIV = "diviseur non pipeliné: occupe p0 plusieurs cycles (table manuelle, approximation)"
+_ROTATE = "rotation par cl : une par cycle (mesuré) ; 2 cycles depuis le compte, non modélisés"
 _LOCK = "verrouillé: attend que tout ce qui précède soit fini (store buffer vidé), seul pendant 18 cycles (mesuré)"
 _FENCE = "barrière: attend que tout ce qui précède soit fini, seule pendant 39 cycles (mesuré)"
 
@@ -161,6 +162,10 @@ GOLDEN_COVE = Uarch(
         "shl": Cost(ports("06"), 1),
         "shr": Cost(ports("06"), 1),
         "sar": Cost(ports("06"), 1),
+        # by cl (uops.info's table here has the immediate forms only): measured on an i7-1260P, one
+        # per cycle in a chain as side by side, 2 micro-operations; 2 cycles from the count
+        "rol:rr": Cost((*ports("06"), *ports("06")), 1, _ROTATE),
+        "ror:rr": Cost((*ports("06"), *ports("06")), 1, _ROTATE),
         "nop": Cost(NONE, 0),
         "ret": Cost(ports("6"), 1),
         "jmp": Cost(ports("6"), 1),
