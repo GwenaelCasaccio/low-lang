@@ -29,6 +29,7 @@ The catalogue:
   computed twice, once. Refused when there is nothing to move.
 - `strength_reduce`, `lftr` (optinduct.py): `i * k`, i the counter of a loop, stepped by an addition;
   then the loop tested on that product, and i gone, when n * k is proved to stay in its type.
+- `require(cycles_per_iter <= 2.5)` (optrequire.py): the plan so far, simulated; not a change.
 - `if_convert`, `fuse`, `fission` (optloops.py): an if as a selection, two loops as one, one as several.
 """
 
@@ -42,6 +43,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+import time
 from functools import partial
 from pathlib import Path
 from typing import Any
@@ -53,6 +55,7 @@ from cpu_lang.ir import Diagnostic, Level
 from cpu_lang.optinduct import lftr, strength_reduce
 from cpu_lang.optloops import fission, fuse, if_convert
 from cpu_lang.optmotion import cse, fields_changed, licm
+from cpu_lang.optrequire import compiled, over_budget, require, statements
 from cpu_lang.optscope import (
     Body,
     Layout,
@@ -74,15 +77,34 @@ def run(module: s.Module, target: Target = X86_64) -> tuple[s.Module, list[Diagn
     """The scopes of every function rewritten; what each pass did in `module.applied`."""
     diags: list[Diagnostic] = []
     report: list[s.Applied] = []
-    if not any(isinstance(n, s.OptMode) for f in module.functions for n in walk(f.body)):
+    if not module.budget and not any(isinstance(n, s.OptMode) for f in module.functions for n in walk(f.body)):
         return module, diags
     done = {f.name: f for f in module.functions}
     for name in _callees_first(module):  # inline(f) copies f as its own passes leave it
         if any(isinstance(n, s.OptMode) for n in walk(done[name].body)):
             now = dataclasses.replace(module, functions=list(done.values()))
             done[name] = _Runner(now, done[name], diags, report, target).function()
-    functions = [done[f.name] for f in module.functions]
-    return dataclasses.replace(module, functions=functions, applied=tuple(report)), diags
+    after = dataclasses.replace(module, functions=[done[f.name] for f in module.functions], applied=tuple(report))
+    if module.budget and not any(d.level is Level.ERROR for d in diags):
+        _budget(module, after, target, diags)
+    return after, diags
+
+
+def _budget(module: s.Module, after: s.Module, target: Target, diags: list[Diagnostic]) -> None:
+    """@opt_budget: the module without its passes, then with them."""
+    line = module.budget[0].line
+    sizes = {"statements": (statements(module), statements(after))}
+    try:
+        if any(limit.name == "code_bytes" for limit in module.budget):
+            names = {f.name for f in module.functions}
+            before, now = (sum(_code_bytes(m, target, names).values()) for m in (module, after))
+            sizes["code_bytes"] = before, now
+        for text, held in over_budget(module.budget, sizes):
+            after.applied += (s.Applied("module", line, "opt_budget", held, text, ()),)
+            if not held:
+                diags.append(Diagnostic(Level.ERROR, line, f"@opt_budget({text})"))
+    except OptError as e:
+        diags.append(Diagnostic(Level.ERROR, line, f"@opt_budget : {e}"))
 
 
 def _callees_first(module: s.Module) -> list[str]:
@@ -116,7 +138,7 @@ class _Runner:
             mark, inside = found
             rest = _spliced(self.f.body, mark, ())
             placed = partial(_spliced, self.f.body, mark)
-            scope = Scope(self.module, self.f, _unmarked(rest), mark.line, self.names, self.target, placed)
+            scope = Scope(self.module, self.f, _unmarked(rest), mark.line, self.names, self.target, placed, inside)
             for p in mark.passes:
                 inside = self.one(scope, p, inside)
             self.f = dataclasses.replace(self.f, body=_spliced(self.f.body, mark, inside))
@@ -133,16 +155,21 @@ class _Runner:
             if inner.name not in PASSES:
                 attempt = False  # a name unknown is a mistake, tried or not
                 raise OptError(f"passe inconnue '{inner.name}' ; les passes : {', '.join(PASSES)}")
+            start = time.perf_counter()
             after, effect = (body, inner.made) if inner.made else PASSES[inner.name](scope, inner, body)
         except OptError as e:
             if attempt:
                 self.report.append(s.Applied(self.f.name, scope.line, str(inner), False, str(e), body))
+                if inner.name == "require":
+                    return scope.written  # the plan does not keep its promise: none of it
             else:
                 message = f"@opt({p}) : {e}"
                 self.diags.append(Diagnostic(Level.ERROR, scope.line, message, file=self.f.source))
             return body
         scope.names |= names_in(after)
-        self.report.append(s.Applied(self.f.name, scope.line, str(inner), True, effect, after))
+        self.report.append(
+            s.Applied(self.f.name, scope.line, str(inner), True, effect, after, time.perf_counter() - start)
+        )
         return after
 
 
@@ -233,7 +260,7 @@ def _inline(scope: Scope, p: s.OptPass, body: Body) -> tuple[Body, str]:
         follow(name, [])
     effect = f"{', '.join(f'{n} recopiée {k} fois' for n, k in copies.items())}, profondeur {len(longest)}"
     if "bytes" in limits:
-        sizes = _code_bytes(scope, set(copies))
+        sizes = _code_bytes(scope.module, scope.target, set(copies))
         total = sum(sizes[n] * k for n, k in copies.items())
         effect += f", {total} octets"
         if total > limits["bytes"]:
@@ -267,30 +294,18 @@ def _asked(body: Body, names: set[str]) -> Body:
     return map_nodes(body, s.FnCall, one) if names else body
 
 
-def _code_bytes(scope: Scope, names: set[str]) -> dict[str, int]:
+def _code_bytes(module: s.Module, target: Target, names: set[str]) -> dict[str, int]:
     """The size of each function, assembled for the target, as `nm -S` gives it."""
-    from cpu_lang import aarch64, codegen, sema  # noqa: PLC0415  (they run this pass)
+    from cpu_lang import codegen  # noqa: PLC0415  (it runs this pass)
 
-    by_name = {f.name: f for f in scope.module.functions}
-    needed: set[str] = set()
-    todo = list(names)
-    while todo:
-        if (n := todo.pop()) in by_name and n not in needed:
-            needed.add(n)
-            todo += callees(by_name[n])
-    functions = [dataclasses.replace(f, body=_unmarked(f.body)) for f in scope.module.functions if f.name in needed]
-    module = fields.promote(dataclasses.replace(scope.module, functions=functions))
-    x86 = scope.target is X86_64
-    program, diags = sema._x86(module, [], avx512=False) if x86 else aarch64.lower_module(module, [])
-    if any(d.level is Level.ERROR for d in diags):
-        raise OptError("bytes : les fonctions à recopier ne compilent pas")
-    tool = scope.target.assemble[0]
+    program = compiled(module, target, names, None)
+    tool = target.assemble[0]
     if shutil.which(tool) is None:
         raise OptError(f"bytes : {tool} est introuvable, la taille du code ne se mesure pas")
     with tempfile.TemporaryDirectory() as folder:
         source, made = Path(folder, "f.s"), Path(folder, "f.o")
         source.write_text(codegen.generate(program, "f"))
-        done = subprocess.run([*scope.target.assemble, "-o", made, source], capture_output=True, text=True, check=False)
+        done = subprocess.run([*target.assemble, "-o", made, source], capture_output=True, text=True, check=False)
         if done.returncode:
             raise OptError(f"bytes : {tool} refuse les fonctions à recopier")
         listed = subprocess.run(
@@ -451,4 +466,5 @@ PASSES: dict[str, Pass] = {
     "if_convert": if_convert,
     "fuse": fuse,
     "fission": fission,
+    "require": require,
 }

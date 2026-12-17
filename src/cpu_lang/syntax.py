@@ -608,11 +608,27 @@ class OptPass:
     name: str
     args: tuple[Name | OptPass, ...] = ()  # names: renamed with the variables of a copied body
     limits: tuple[tuple[str, str, int], ...] = ()  # (depth, <=, 3)
+    contracts: tuple[Expect, ...] = ()  # require(cycles_per_iter <= 2.5), optrequire.py
     made: str = ""  # already done, and what it did: flatten(g) of a generator (generators.py)
 
     def __str__(self) -> str:
         inside = [*(str(a) for a in self.args), *(f"{n} {op} {v}" for n, op, v in self.limits)]
+        inside += [str(c) for c in self.contracts]
         return f"{self.name}({', '.join(inside)})" if inside else self.name
+
+
+@dataclass(frozen=True)
+class Limit:
+    """`code_bytes <= +10%`, `statements <= 400`: a limit of @opt_budget(...), optrequire.py."""
+
+    name: str
+    op: str
+    value: int
+    relative: bool
+    line: int
+
+    def __str__(self) -> str:
+        return f"{self.name} {self.op} " + (f"+{self.value}%" if self.relative else str(self.value))
 
 
 @dataclass(frozen=True)
@@ -1073,6 +1089,7 @@ class Applied:
     done: bool
     effect: str
     after: tuple[Stmt, ...]  # the scope once the pass has run
+    seconds: float = 0.0  # to run it: in the report only, never a condition
 
 
 @dataclass
@@ -1091,6 +1108,7 @@ class Module:
     interfaces: list[Interface] = field(default_factory=list)  # `interface Shape { ... }` (generics.py)
     impls: list[Impl] = field(default_factory=list)  # `impl Shape for Circle { ... }` (generics.py)
     generic_uses: list[tuple[str, int]] = field(default_factory=list)  # Option<u64>: (Option, line), generics.py
+    budget: tuple[Limit, ...] = ()  # @opt_budget(...): what the passes of the module may add
     applied: tuple[Applied, ...] = ()  # what the passes of @opt(...) did (opt.py)
 
     def signatures(self) -> dict[str, Function]:
