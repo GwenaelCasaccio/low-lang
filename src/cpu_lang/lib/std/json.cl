@@ -29,6 +29,7 @@ enum JsonError: u8 {
     BigInteger         // un entier qui ne tient pas dans 64 bits
     BadWord            // ni true, ni false, ni null
     NoMemory           // le tas a refusé
+    Schema             // json_object : une clé du schéma manque, ou une valeur n'a pas son type
 }
 
 // Deux fois chaque table de 16 (vpshufb ymm) ; puis le poids de chaque octet dans un masque (aarch64)
@@ -1126,7 +1127,7 @@ fn json_init(d: ptr<JsonDoc>) {
 fn json_free(d: ptr<JsonDoc>, h: ptr<Heap>) {
     if (d[0].room != 0) {
         dealloc(u64, h, d[0].tape, d[0].room + 8)
-        dealloc(u8, h, d[0].text, d[0].room * 2 + 128)
+        dealloc(u8, h, d[0].text, d[0].room * 2 + 320)
         dealloc(u32, h, d[0].marks, d[0].room + 16)
     }
     d[0].room = 0
@@ -1140,7 +1141,7 @@ fn json_reserve(d: ptr<JsonDoc>, h: ptr<Heap>, n: u64) -> bool {
     }
     json_free(d, h)
     var a: Option<ptr<u64>> = alloc(u64, h, n + 8)
-    var b: Option<ptr<u8>> = alloc(u8, h, n * 2 + 128)
+    var b: Option<ptr<u8>> = alloc(u8, h, n * 2 + 320)
     var c: Option<ptr<u32>> = alloc(u32, h, n + 16)
     if (a.tag == Option.Some && b.tag == Option.Some && c.tag == Option.Some) {
         d[0].tape = a.Some
@@ -1153,7 +1154,7 @@ fn json_reserve(d: ptr<JsonDoc>, h: ptr<Heap>, n: u64) -> bool {
         dealloc(u64, h, a.Some, n + 8)
     }
     if (b.tag == Option.Some) {
-        dealloc(u8, h, b.Some, n * 2 + 128)
+        dealloc(u8, h, b.Some, n * 2 + 320)
     }
     if (c.tag == Option.Some) {
         dealloc(u32, h, c.Some, n + 16)
@@ -1207,6 +1208,444 @@ fn json_parse(d: ptr<JsonDoc>, h: ptr<Heap>, s: slice<u8>) -> Result<u64, JsonEr
     }
     var n: u64 = json_index(s, d[0].marks)?
     return tail json_build(d, s, n)
+}
+
+// --- lecture selon un schéma (#433) -----------------------------------------------------------
+// Sans bande : un curseur avance sur les positions de l'étage 1 (UTF-8 et chaînes vérifiés partout)
+// et lit les valeurs qu'on lui demande. json_object(T, ...) est fait à la compilation pour la struct
+// T : chaque champ nomme une clé, dans l'ordre du document ; les autres clés sont sautées. Une valeur
+// sautée n'est vérifiée que par ses crochets, comme dans l'interface On-Demand de simdjson.
+
+/// une chaîne lue, sans ses échappements (dans d.text)
+struct JsonStr {
+    at: ptr<u8>
+    len: u64
+}
+
+/// un curseur (json_open) ; err : 0, ou l'erreur plus 1
+struct JsonCursor {
+    p: ptr<u8>
+    len: u64
+    marks: ptr<u32>
+    k: u64             // la position suivante
+    edge: u64          // à partir de là, un élément se lit dans far
+    near: u64          // les positions d'avant celle-ci se lisent dans le texte même
+    far: ptr<u8>
+    last: u64
+    hop: u64
+    out: ptr<u8>       // la suite de d.text, pour les chaînes
+    after: u64         // 1 : une valeur vient d'être lue, une virgule ou une fin doit suivre
+    err: u64
+}
+
+/// prépare la lecture de s par c : l'étage 1 ; le curseur est sur la première valeur
+fn json_open(c: ptr<JsonCursor>, d: ptr<JsonDoc>, h: ptr<Heap>, s: slice<u8>) -> Result<u64, JsonError> {
+    var ok: bool = json_reserve(d, h, s.len)
+    if (!ok) {
+        return Result.Err(JsonError.NoMemory)
+    }
+    var marks: ptr<u32> = d[0].marks
+    var n: u64 = json_index(s, marks)?
+    marks[n] = u32(s.len)                        // après la dernière : la fin, lue comme un espace
+    var first: u8 = s[marks[0]]
+    var last: u8 = s[marks[n - 1]]
+    if ((first == '{' && last != '}') || (first == '[' && last != ']')) {
+        return Result.Err(JsonError.Structure)
+    }
+    var ending: ptr<u8> = d[0].text              // 160 octets : les 64 derniers du texte, puis des espaces
+    var kept: u64 = min(s.len, 64)
+    fill(u8, ending, 32, 160)
+    copy_u8(ending, &s.ptr[s.len - kept], kept)
+    c[0].p = s.ptr
+    c[0].len = s.len
+    c[0].marks = marks
+    c[0].k = 0
+    c[0].edge = s.len - kept
+    var near: u64 = n
+    while (near != 0 && u64(marks[near - 1]) >= s.len - kept) {
+        near -= 1
+    }
+    c[0].near = near
+    c[0].far = ptr<u8>(u64(ending) - (s.len - kept))
+    c[0].last = select(s.len < 64, 0, u64(s.ptr) + s.len - 64)
+    c[0].hop = u64(c[0].far) - u64(s.ptr)
+    c[0].out = &ending[160]
+    c[0].after = 0
+    c[0].err = 0
+    return Result.Ok(n)
+}
+
+/// l'erreur du curseur, s'il en a une
+fn json_error(c: ptr<JsonCursor>) -> Result<u64, JsonError> {
+    if (c[0].err == 0) {
+        return Result.Ok(0)
+    }
+    var e: JsonError = u8(c[0].err - 1)
+    return Result.Err(e)
+}
+
+// La première erreur reste ; rend faux
+fn _json_fail(c: ptr<JsonCursor>, e: JsonError) -> bool {
+    if (c[0].err == 0) {
+        c[0].err = 1 + u64(e)
+    }
+    return 0
+}
+
+// Où se lit l'élément de la position pos
+@inline
+fn _json_from(c: ptr<JsonCursor>, pos: u64) -> ptr<u8> {
+    var b: ptr<u8> = c[0].p
+    if (pos >= c[0].edge) {
+        b = c[0].far
+    }
+    return b
+}
+
+@inline
+fn _json_head(c: ptr<JsonCursor>) -> u8 {
+    var pos: u64 = u64(c[0].marks[c[0].k])
+    var b: ptr<u8> = _json_from(c, pos)
+    return b[pos]
+}
+
+@comptime
+fn _json_nest_of(c: u64) -> u64 {
+    if (c == '{' || c == '[') {
+        return 1
+    }
+    if (c == '}' || c == ']') {
+        return 2
+    }
+    return 0
+}
+
+// 1 : un signe qui ouvre ; 2 : un signe qui ferme
+const _JSON_NEST: [u8; 256] = |i| _json_nest_of(i)
+
+/// passe la valeur sous le curseur
+fn json_skip(c: ptr<JsonCursor>) -> bool {
+    var marks: ptr<u32> = c[0].marks
+    var k: u64 = c[0].k
+    var sign: u8 = _json_head(c)
+    k += 1
+    if (sign == '{' || sign == '[') {
+        var depth: u64 = 1
+        var p: ptr<u8> = c[0].p
+        var near: u64 = c[0].near
+        while (k < near) {                       // le texte même : une table, pas de branche par signe
+            var d: u64 = u64(_JSON_NEST[p[marks[k]]])
+            k += 1
+            depth = depth + d - (d >> 1) * 3     // +1, -1 ou 0
+            if (depth == 0) {
+                break
+            }
+        }
+        while (depth != 0) {                     // la fin du texte, dans sa copie
+            var pos: u64 = u64(marks[k])
+            if (pos >= c[0].len) {
+                return _json_fail(c, JsonError.Structure)
+            }
+            var b: ptr<u8> = _json_from(c, pos)
+            var e: u64 = u64(_JSON_NEST[b[pos]])
+            k += 1
+            depth = depth + e - (e >> 1) * 3
+        }
+    } else if (sign == '}' || sign == ']' || sign == ',' || sign == ':') {
+        return _json_fail(c, JsonError.Structure)
+    }
+    c[0].k = k
+    c[0].after = 1
+    return 1
+}
+
+// La clé en p[pos] (son guillemet) est-elle name ? Écrite sans échappement
+@inline
+fn _json_key_is(c: ptr<JsonCursor>, pos: u64, name: slice<u8>) -> bool {
+    var b: ptr<u8> = _json_from(c, pos)
+    var q: ptr<u8> = &b[pos + 1]
+    var i: u64 = 0
+    while (i < name.len) {
+        if (q[i] != name[i]) {
+            return 0
+        }
+        i += 1
+    }
+    var end: bool = q[i] == '"'
+    return end
+}
+
+/// dans un objet : passe les clés jusqu'à name, le curseur sur sa valeur ; faux si l'objet finit avant
+/// (le curseur reste sur sa fin)
+fn json_find(c: ptr<JsonCursor>, name: slice<u8>) -> bool {
+    var marks: ptr<u32> = c[0].marks
+    var k: u64 = c[0].k
+    var after: u64 = c[0].after
+    while (1) {
+        var pos: u64 = u64(marks[k])
+        var b: ptr<u8> = _json_from(c, pos)
+        var sign: u8 = b[pos]
+        if (sign == '}') {
+            c[0].k = k
+            c[0].after = after
+            return 0
+        }
+        if (after != 0) {
+            if (sign != ',') {
+                return _json_fail(c, JsonError.Structure)
+            }
+            k += 1
+            pos = u64(marks[k])
+            b = _json_from(c, pos)
+            sign = b[pos]
+        }
+        if (sign != '"') {
+            return _json_fail(c, JsonError.Structure)
+        }
+        var same: bool = _json_key_is(c, pos, name)
+        pos = u64(marks[k + 1])
+        b = _json_from(c, pos)
+        if (b[pos] != ':') {
+            return _json_fail(c, JsonError.Structure)
+        }
+        k += 2
+        if (same) {
+            c[0].k = k
+            c[0].after = 0
+            return 1
+        }
+        pos = u64(marks[k])
+        b = _json_from(c, pos)
+        sign = b[pos]
+        if (sign == '{' || sign == '[') {
+            c[0].k = k
+            var skipped: bool = json_skip(c)
+            if (!skipped) {
+                return 0
+            }
+            k = c[0].k
+        } else {                                 // une valeur simple : sa seule position
+            if (sign == '}' || sign == ']' || sign == ',' || sign == ':') {
+                return _json_fail(c, JsonError.Structure)
+            }
+            k += 1
+        }
+        after = 1
+    }
+    return 0
+}
+
+/// entre dans l'objet sous le curseur
+fn json_enter(c: ptr<JsonCursor>) -> bool {
+    if (_json_head(c) != '{') {
+        return _json_fail(c, JsonError.Schema)
+    }
+    c[0].k += 1
+    c[0].after = 0
+    return 1
+}
+
+/// passe le reste de l'objet, sa fin comprise
+fn json_leave(c: ptr<JsonCursor>) -> bool {
+    var none: slice<u8> = "\""                     // aucune clé ne s'écrit ainsi sans échappement
+    var found: bool = json_find(c, none)
+    if (c[0].err != 0) {
+        return 0
+    }
+    c[0].k += 1
+    c[0].after = 1
+    return 1
+}
+
+/// entre dans le tableau sous le curseur ; json_next avant chaque élément
+fn json_array(c: ptr<JsonCursor>) -> bool {
+    if (_json_head(c) != '[') {
+        return _json_fail(c, JsonError.Schema)
+    }
+    c[0].k += 1
+    c[0].after = 0
+    return 1
+}
+
+/// le curseur sur l'élément suivant du tableau ; faux à sa fin (passée) ou après une erreur
+fn json_next(c: ptr<JsonCursor>) -> bool {
+    if (c[0].err != 0) {
+        return 0
+    }
+    var sign: u8 = _json_head(c)
+    if (sign == ']') {
+        c[0].k += 1
+        c[0].after = 1
+        return 0
+    }
+    if (c[0].after != 0) {
+        if (sign != ',') {
+            return _json_fail(c, JsonError.Structure)
+        }
+        c[0].k += 1
+        c[0].after = 0
+    }
+    return 1
+}
+
+// Le nombre, le mot ou la chaîne sous le curseur : son genre ('l', 'u', 'd', 't', 'f', 'n', '"'), sa
+// valeur dans slot ; 0 après une erreur. Une chaîne n'est pas lue
+fn _json_scalar(c: ptr<JsonCursor>, slot: ptr<u64>) -> u64 {
+    var pos: u64 = u64(c[0].marks[c[0].k])
+    var b: ptr<u8> = _json_from(c, pos)
+    var sign: u64 = u64(b[pos])
+    var kind: u64 = sign
+    if (sign - 48 <= 9 || sign == '-') {
+        var bad: u64 = _json_number(&b[pos], c[0].len + 64 - pos, slot)
+        if (bad != 0) {
+            var e: JsonError = u8(bad - 1)
+            return u64(_json_fail(c, e))
+        }
+        kind = slot[0] >> 56
+    } else if (sign == 't' || sign == 'f' || sign == 'n') {
+        kind = _json_word(&b[pos])
+        if (kind == 0) {
+            return u64(_json_fail(c, JsonError.BadWord))
+        }
+    } else if (sign != '"') {
+        return u64(_json_fail(c, JsonError.Schema))
+    }
+    if (kind != '"') {
+        c[0].k += 1
+        c[0].after = 1
+    }
+    return kind
+}
+
+/// un entier positif
+fn json_u64(c: ptr<JsonCursor>) -> u64 {
+    var slot: [u64; 2]
+    var kind: u64 = _json_scalar(c, &slot[0])
+    if (kind == 'u' || (kind == 'l' && i64(slot[1]) >= 0)) {
+        return slot[1]
+    }
+    var failed: bool = _json_fail(c, JsonError.Schema)
+    return 0
+}
+
+/// un entier positif, ou null
+fn json_u64_or_null(c: ptr<JsonCursor>) -> Option<u64> {
+    var slot: [u64; 2]
+    var kind: u64 = _json_scalar(c, &slot[0])
+    if (kind == 'n') {
+        return Option.None
+    }
+    if (kind == 'u' || (kind == 'l' && i64(slot[1]) >= 0)) {
+        return Option.Some(slot[1])
+    }
+    var failed: bool = _json_fail(c, JsonError.Schema)
+    return Option.None
+}
+
+/// un entier
+fn json_i64(c: ptr<JsonCursor>) -> i64 {
+    var slot: [u64; 2]
+    var kind: u64 = _json_scalar(c, &slot[0])
+    if (kind == 'l') {
+        return i64(slot[1])
+    }
+    var failed: bool = _json_fail(c, JsonError.Schema)
+    return 0
+}
+
+/// un nombre
+fn json_f64(c: ptr<JsonCursor>) -> f64 {
+    var slot: [u64; 2]
+    var kind: u64 = _json_scalar(c, &slot[0])
+    if (kind == 'd') {
+        return _float_of_bits(slot[1])
+    }
+    if (kind == 'l') {
+        return f64(i64(slot[1]))
+    }
+    if (kind == 'u') {
+        return f64(slot[1])
+    }
+    var failed: bool = _json_fail(c, JsonError.Schema)
+    return 0.0
+}
+
+/// true ou false
+fn json_bool(c: ptr<JsonCursor>) -> bool {
+    var slot: [u64; 2]
+    var kind: u64 = _json_scalar(c, &slot[0])
+    if (kind == 't') {
+        return 1
+    }
+    if (kind != 'f') {
+        var failed: bool = _json_fail(c, JsonError.Schema)
+    }
+    return 0
+}
+
+/// une chaîne
+fn json_text(c: ptr<JsonCursor>) -> JsonStr {
+    var r: JsonStr
+    r.at = c[0].out
+    r.len = 0
+    var pos: u64 = u64(c[0].marks[c[0].k])
+    var b: ptr<u8> = _json_from(c, pos)
+    if (b[pos] != '"') {
+        var failed: bool = _json_fail(c, JsonError.Schema)
+        return r
+    }
+    var src: ptr<u8> = &c[0].p[pos + 1]
+    var out: ptr<u8> = c[0].out
+    var then: u64 = _json_quick(src, out, c[0].last)
+    if (then == 0) {
+        then = _json_put(src, out, c[0].last, c[0].hop)
+        if (then == 0) {
+            var bad: bool = _json_fail(c, JsonError.BadString)
+            return r
+        }
+    }
+    var size: ptr<u32> = ptr<u32>(out)
+    r.at = &out[4]
+    r.len = u64(size[0])
+    c[0].out = ptr<u8>(then)
+    c[0].k += 1
+    c[0].after = 1
+    return r
+}
+
+/// l'objet sous le curseur, dans out : chaque champ de T nomme une clé, dans l'ordre du document ; les
+/// autres clés sont passées. Un champ est un u64, un i64, un f64, un bool, une JsonStr, un Option<u64>
+/// (null : None) ou une struct, un objet lu de même. Faux si le document ne suit pas le schéma
+fn json_object(comptime T: type, c: ptr<JsonCursor>, out: ptr<T>) -> bool {
+    var entered: bool = json_enter(c)
+    if (!entered) {
+        return 0
+    }
+    comptime for f in fields(T) {
+        var found#f: bool = json_find(c, name_of(f))
+        if (found#f == 0) {
+            return _json_fail(c, JsonError.Schema)
+        }
+        comptime if (type_of(f) == u64) {
+            field(out, f) = json_u64(c)
+        } else if (type_of(f) == i64) {
+            field(out, f) = json_i64(c)
+        } else if (type_of(f) == f64) {
+            field(out, f) = json_f64(c)
+        } else if (type_of(f) == bool) {
+            field(out, f) = json_bool(c)
+        } else if (type_of(f) == JsonStr) {
+            field(out, f) = json_text(c)
+        } else if (type_of(f) == Option<u64>) {
+            field(out, f) = json_u64_or_null(c)
+        } else {
+            var inner#f: bool = json_object(type_of(f), c, &field(out, f))
+        }
+        if (c[0].err != 0) {
+            return 0
+        }
+    }
+    return json_leave(c)
 }
 
 // --- tests -----------------------------------------------------------------------------------
@@ -1676,4 +2115,95 @@ test "les erreurs de l'étage 2" {
 test "comme simdjson, sur des documents au hasard" {
     var sum: u64 = _json_random_sum(1, 2000)
     assert(sum == 14376617735923705846)
+}
+
+// --- tests de la lecture selon un schéma ----------------------------------------------------------
+
+struct _JsonUser {
+    id: u64
+    screen_name: JsonStr
+}
+
+struct _JsonTweet {
+    id: u64
+    text: JsonStr
+    in_reply_to_status_id: Option<u64>
+    user: _JsonUser
+    score: f64
+    ok: bool
+}
+
+// Les tweets du tableau "statuses" de s : une somme de ce qui est lu, ou l'erreur (100 + son numéro)
+fn _json_tweets(s: slice<u8>) -> u64 {
+    var h: Heap
+    var made: bool = heap_init(&h, 1 << 24)
+    var d: JsonDoc
+    json_init(&d)
+    var c: JsonCursor
+    var r: Result<u64, JsonError> = json_open(&c, &d, &h, s)
+    var sum: u64 = 0
+    if (r.tag == Result.Ok) {
+        var a: bool = json_enter(&c)
+        var b: bool = json_find(&c, "statuses")
+        if (!b) {
+            var e: bool = _json_fail(&c, JsonError.Schema)
+        }
+        var g: bool = json_array(&c)
+        while (json_next(&c)) {
+            var t: _JsonTweet
+            var read: bool = json_object(_JsonTweet, &c, &t)
+            if (read) {
+                sum = sum * 31 + t.id * 1000 + t.user.id * 100 + t.text.len * 10 + t.user.screen_name.len
+                sum = sum * 31 + u64(t.text.at[0]) + u64(t.score * 4.0) + u64(t.ok)
+                if (t.in_reply_to_status_id.tag == Option.Some) {
+                    sum = sum * 31 + t.in_reply_to_status_id.Some
+                }
+            }
+        }
+        r = json_error(&c)
+    }
+    json_free(&d, &h)
+    if (r.tag != Result.Ok) {
+        return 100 + u64(r.Err)
+    }
+    return sum
+}
+
+test "un schéma : les clés voulues, dans l'ordre, les autres passées" {
+    var s: slice<u8> = "{\"meta\": [1, {\"statuses\": 2}], \"statuses\": [{\"id\": 5, \"text\": \"a\\nb\", \"extra\": [1, {\"x\": [2]}], \"in_reply_to_status_id\": null, \"user\": {\"id\": 7, \"screen_name\": \"bob\", \"more\": true}, \"score\": 2.5, \"ok\": true, \"tail\": {}}, {\"id\": 18446744073709551615, \"text\": \"\\u00e9\", \"in_reply_to_status_id\": 9, \"user\": {\"name\": \"x\", \"id\": 1, \"screen_name\": \"\"}, \"score\": 1, \"ok\": false}], \"after\": null}"
+    var sum: u64 = _json_tweets(s)
+    var want: u64 = 5 * 1000 + 7 * 100 + 3 * 10 + 3
+    want = want * 31 + 97 + 10 + 1
+    want = want * 31 + 18446744073709551615 * 1000 + 100 + 2 * 10 + 0
+    want = want * 31 + 195 + 4 + 0
+    want = want * 31 + 9
+    assert(sum == want)
+}
+
+test "un document qui ne suit pas le schéma est refusé" {
+    var n: u64 = _json_tweets("{\"statuses\": [{\"id\": 5, \"text\": \"a\"}]}")
+    assert(n == 111)                                          // Schema : in_reply_to_status_id manque
+    n = _json_tweets("{\"statuses\": [{\"id\": -5}]}")
+    assert(n == 111)                                          // un entier négatif pour un u64
+    n = _json_tweets("{\"statuses\": [{\"text\": \"a\", \"id\": 5}]}")
+    assert(n == 111)                                          // l'ordre du schéma
+    n = _json_tweets("{\"statuses\": 3}")
+    assert(n == 111)
+    n = _json_tweets("{\"other\": []}")
+    assert(n == 111)
+    n = _json_tweets("{\"statuses\": [{\"id\" 5}]}")
+    assert(n == 104)                                          // Structure
+    n = _json_tweets("{\"statuses\": [{\"id\": 05}]}")
+    assert(n == 107)                                          // BadNumber
+    n = _json_tweets("{\"statuses\": [] \"x\": 1}")
+    assert(n == 0)                                            // la suite n'est pas lue, comme On-Demand
+}
+
+test "un long document : les valeurs passées se lisent dans le texte, la fin dans sa copie" {
+    var s: slice<u8> = "{\"skip\": [[1, 2, [3, {\"a\": [4, 5, 6]}]], {\"b\": {\"c\": [7, 8, 9, 10, 11, 12, 13, 14]}}, \"0123456789abcdefghijklmnopqrstuvwxyz\"], \"statuses\": [{\"id\": 5, \"text\": \"t\", \"x\": {\"deep\": [[[[1]]]], \"more\": [1, 2, 3, 4, 5, 6, 7, 8]}, \"in_reply_to_status_id\": 1, \"user\": {\"id\": 2, \"screen_name\": \"abcdefghijklmnopqrstuvwxyz\"}, \"score\": 0, \"ok\": false, \"rest\": [{\"z\": [1, [2, [3]]]}]}]}"
+    var sum: u64 = _json_tweets(s)
+    var want: u64 = 5 * 1000 + 2 * 100 + 1 * 10 + 26
+    want = want * 31 + 116 + 0 + 0
+    want = want * 31 + 1
+    assert(sum == want)
 }
