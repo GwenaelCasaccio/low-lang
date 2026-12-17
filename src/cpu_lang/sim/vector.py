@@ -6,11 +6,15 @@ single precision), an int (i32 lanes, vpcmpeqd masks), or None (unknown). A comp
 hardware does. The lane width comes from the instruction (ps: 4 bytes, pd: 8 bytes), not from
 the register: a copy (vmovaps) carries the tuple as it is.
 
+The size of the lanes held is kept beside them (`sizes`): an integer instruction that reads them at
+another size (vpsrld on bytes, vmovq of the result of vpclmulqdq) goes through their bytes.
+
 What is followed: loads (buffers described by @data, globals, floats spilled to the stack),
 broadcasts, + - * / min max sqrt fma, conversions, comparisons (vcmpps, vpcmpeqd, vpcmpgtd,
-vpcmpeqb on 32 byte lanes, loaded from a buffer of bytes), vmovmskps, vpmovmskb, and
-vucomiss / vcomiss, whose flags then decide the branches. Anything else makes its result unknown;
-a branch on an unknown value still needs @branch(...).
+vpcmpeqb), integer logic and shifts by an immediate, vpshufb, vpalignr, vpclmulqdq, the moves of
+128-bit halves, vmovmskps, vpmovmskb, and vucomiss / vcomiss, whose flags then decide the
+branches. Anything else makes its result unknown; a branch on an unknown value still needs
+@branch(...).
 """
 
 from __future__ import annotations
@@ -104,10 +108,56 @@ BYTE_OPS: dict[str, Callable[[int, int], int]] = {  # on 32 byte lanes, unsigned
 }
 
 
+SHIFTS = ("vpsrl", "vpsll", "vpsra")
+LOGIC: dict[str, Callable[[int, int], int]] = {
+    "vpand": lambda a, b: a & b,
+    "vpandn": lambda a, b: ~a & b,
+    "vpor": lambda a, b: a | b,
+    "vpxor": lambda a, b: a ^ b,
+}
+# integer instructions, and the copies: lanes read at another size stay integers
+_INTEGER = ("vp", "vmov", "vinsert", "vextract")
+
+type Bytes = tuple[int | None, ...]
+
+
+def _split(lane: Lane, size: int) -> Bytes:
+    """The bytes of a lane, the lowest first."""
+    if lane is None:
+        return (None,) * size
+    whole = (1 << (8 * size)) - 1
+    bits = whole if lane is TRUE else to_bits(lane, size) if size in (4, 8) else int(lane) & whole
+    return tuple(bits.to_bytes(size, "little"))
+
+
+def _join(part: Bytes) -> int | None:
+    """The integer lane made of these bytes (signed)."""
+    known = [b for b in part if b is not None]
+    return _int_lane(int.from_bytes(bytes(known), "little"), len(part)) if len(known) == len(part) else None
+
+
+def _lane_shuffle(table: Bytes, places: Bytes) -> Bytes:
+    """vpshufb on 128 bits: byte k of the result is table[places[k] & 15], 0 when its top bit is set."""
+    return tuple(None if p is None else 0 if p & 0x80 else table[p & 15] for p in places)
+
+
+def carryless(a: int, b: int) -> int:
+    """The product of two 64-bit polynomials over GF(2) (pclmulqdq, pmull): xor instead of +."""
+    r = 0
+    while b:
+        low = b & -b
+        r ^= a * low
+        b ^= low
+    return r
+
+
 class VectorUnit:
     def __init__(self, machine: _Machine) -> None:
         self.m = machine
         self.regs: dict[str, tuple[Lane, ...]] = {}  # canonical (zmm0) -> lanes
+        self.sizes: dict[str, int] = {}  # ... -> the bytes of each of these lanes
+        self.out = 4  # the size of the lanes of the result being computed
+        self.integer = False  # the instruction being run works on integers
         self.memory: dict[int, tuple[int, float | int]] = {}  # address -> (size, value) stored from a vector
 
     @staticmethod
@@ -118,6 +168,8 @@ class VectorUnit:
     def lanes(self, op: RegOp | MemOp | ImmOp, size: int, count: int) -> tuple[Lane, ...]:
         if isinstance(op, RegOp):
             held = self.regs.get(op.info.canonical, ())
+            if held and self.sizes.get(op.info.canonical, size) != size:
+                return self._resized(op, size, count)
             return tuple(held[k] if k < len(held) else None for k in range(count))
         if isinstance(op, MemOp):
             base = self.m.address(op)
@@ -142,32 +194,50 @@ class VectorUnit:
     def _buffer(self, address: int) -> Buffer | None:
         return next((b for b in self.m.buffers if b.contains(address)), None)
 
+    def _resized(self, op: RegOp, size: int, count: int) -> tuple[Lane, ...]:
+        """The lanes of a register written with others of another size."""
+        raw = self._bytes(op, 8 * size * count)
+        lanes = tuple(_join(raw[k * size : (k + 1) * size]) for k in range(count))
+        if self.integer or size not in (4, 8):
+            return lanes
+        return tuple(None if v is None else v if v in (0, -1) else from_bits(v, size) for v in lanes)
+
     def _byte(self, op: MemOp) -> int | None:
         address = self.m.address(op)
         b = self._buffer(address)
         return b.value(address, 1) if b is not None else None
 
-    def _bytes(self, op: RegOp | MemOp, bits: int) -> tuple[Lane, ...]:
-        """A register as 32 byte lanes (vpcmpeqb, vpmovmskb): what a byte load or a byte
-        broadcast left there; other lanes (floats, dwords) are not split: unknown."""
+    def _bytes(self, op: RegOp | MemOp | ImmOp, bits: int) -> Bytes:
+        """The bytes of a register or of memory, the lowest first."""
         n = bits // 8
+        if isinstance(op, ImmOp):
+            return (None,) * n
         if isinstance(op, MemOp):
             base = self.m.address(op)
             b = self._buffer(base)
-            return tuple(b.value(base + k, 1) if b is not None else None for k in range(n))
+            if b is not None:
+                return tuple(b.value(base + k, 1) for k in range(n))
+            return tuple(x for k in range(0, n, 4) for x in _split(self.load(base + k, 4), 4))  # a spilled vector
         held = self.regs.get(op.info.canonical, ())
-        if len(held) == n and all(v is None or isinstance(v, int) for v in held):
-            return held
-        return (None,) * n
+        size = self.sizes.get(op.info.canonical)
+        if not held or size is None:
+            return (None,) * n
+        raw = tuple(x for v in held for x in _split(v, size))
+        return (*raw, *(0,) * (n - len(raw)))[:n]  # a write to xmm0 clears the rest of ymm0
 
     def set(self, dest: RegOp, lanes: tuple[Lane, ...]) -> None:
         self.regs[dest.info.canonical] = lanes
+        if self.out:
+            self.sizes[dest.info.canonical] = self.out
+        else:
+            self.sizes.pop(dest.info.canonical, None)
 
     # --- execution ---------------------------------------------------------------
     def execute(self, instr: IrInstr) -> None:
         m, ops = instr.mnemonic, instr.operands
         dest = ops[0] if ops else None
         size, scalar = _elem(m)
+        self.out, self.integer = size, m.startswith(_INTEGER)
         width = max((o.info.bits for o in ops if isinstance(o, RegOp) and o.info.cls is RegClass.VEC), default=128)
         count = 1 if scalar else max(1, width // (8 * size))
         if isinstance(dest, MemOp):  # a store: kept for a later load (a spilled float)
@@ -238,14 +308,16 @@ class VectorUnit:
     ) -> tuple[Lane, ...]:
         srcs = ops[1:]
         if m in ("vxorps", "vxorpd", "vpxor") and len(srcs) == 2 and srcs[0] == srcs[1] and isinstance(srcs[0], RegOp):
-            return (0.0,) * max(count, dest.info.bits // 32)  # zero idiom
+            return (0.0,) * count  # zero idiom
         if m in ("vmovss", "vmovsd") and len(srcs) == 1:  # load: the element, zeros above
             return (self.lanes(srcs[0], size, 1)[0], *(0.0,) * (16 // size - 1))
         if m.startswith(("vmovup", "vmovap", "vmovdq")) and len(srcs) == 1:
             if isinstance(srcs[0], RegOp):
+                self.out = self.sizes.get(srcs[0].info.canonical, 0)  # 0: a parameter, its size not known yet
                 return self.regs.get(srcs[0].info.canonical, ())
             if (b := self._buffer(self.m.address(srcs[0]))) is not None and b.elem == 1:  # bytes: 32 lanes
                 base = self.m.address(srcs[0])
+                self.out = 1
                 return tuple(b.value(base + k, 1) for k in range(dest.info.bits // 8))
             return self.lanes(
                 srcs[0],
@@ -253,8 +325,8 @@ class VectorUnit:
                 dest.info.bits // (8 * (4 if m.startswith("vmovdq") else size)),
             )
         if m == "vpbroadcastb":  # the low byte of an integer lane (vmovd), or a byte in memory
-            v = self.lanes(srcs[0], 4, 1)[0] if isinstance(srcs[0], RegOp) else self._byte(srcs[0])
-            return (None if not isinstance(v, int) else v & 0xFF,) * (dest.info.bits // 8)
+            low = self._bytes(srcs[0], 8)[0] if isinstance(srcs[0], RegOp) else self._byte(srcs[0])
+            return (low,) * (dest.info.bits // 8)
         if m in ("vbroadcastss", "vbroadcastsd", "vpbroadcastd", "vpbroadcastq"):
             v = self.lanes(srcs[0], size, 1)[0]
             return (v,) * (dest.info.bits // (8 * size))
@@ -272,7 +344,7 @@ class VectorUnit:
             upper = self.lanes(srcs[0], size, 16 // size)[1:]
             return (None if v is None else _round(v, size), *upper)
         if m in ("vcvtss2sd", "vcvtsd2ss"):
-            out = 8 if m == "vcvtss2sd" else 4
+            out = self.out = 8 if m == "vcvtss2sd" else 4
             v = self.lanes(srcs[-1], 4 if out == 8 else 8, 1)[0]
             return (None if v is None else _round(v, out), *self.lanes(srcs[0], out, 16 // out)[1:])
         if m.startswith(("vpcmpeq", "vpcmpgt")):
@@ -286,7 +358,9 @@ class VectorUnit:
         if m.startswith("vcmp"):
             pred = srcs[2].value & 15 if isinstance(srcs[2], ImmOp) else None
             return self._merge(self._float_compare(pred, srcs, size, count), srcs[0], size, scalar)
-        if m in ("vandps", "vandpd", "vorps", "vorpd", "vandnps", "vandnpd", "vpand", "vpandn", "vpor"):
+        if (done := self._integer(m, srcs, dest.info.bits)) is not None:
+            return done
+        if m in ("vandps", "vandpd", "vorps", "vorpd", "vandnps", "vandnpd"):
             return self._logic(m, srcs, size, count)
         if m.startswith("vsqrt"):
             roots = tuple(
@@ -300,8 +374,67 @@ class VectorUnit:
             return self._merge(self._fma(m, dest, srcs, size, count), dest, size, scalar)
         return ()  # not followed: every lane unknown
 
+    def _integer(self, m: str, srcs: tuple, bits: int) -> tuple[Lane, ...] | None:  # type: ignore[type-arg]
+        """Logic, shifts, and the instructions that move bytes; None: another instruction."""
+        if m in LOGIC:
+            x, y = self._bytes(srcs[0], bits), self._bytes(srcs[1], bits)
+            dwords = [v for s in srcs for v in self.lanes(s, 4, bits // 32)]
+            if m != "vpxor" and all(_is_mask(v) for v in dwords):  # masks stay masks
+                return self._logic(m, srcs, 4, bits // 32)
+            self.out = 1
+            return tuple(None if p is None or q is None else LOGIC[m](p, q) & 0xFF for p, q in zip(x, y, strict=True))
+        if m.startswith(SHIFTS) and isinstance(srcs[1], ImmOp) and m[-1] in "dq":
+            size = self.out = 8 if m.endswith("q") else 4
+            by, wide = srcs[1].value, 8 * size
+            out: list[Lane] = []
+            for k in range(bits // wide):
+                v = _join(self._bytes(srcs[0], bits)[k * size : (k + 1) * size])
+                if v is None:
+                    out.append(None)
+                elif m.startswith("vpsra"):
+                    out.append(v >> min(by, wide - 1))
+                else:
+                    u = v & ((1 << wide) - 1)
+                    out.append(_int_lane(0 if by >= wide else u << by if "sll" in m else u >> by, size))
+            return tuple(out)
+        pieces: list[Bytes] = []  # of 128 bits
+        if m in ("vpshufb", "vpalignr", "vpclmulqdq"):
+            x, y = self._bytes(srcs[0], bits), self._bytes(srcs[1], bits)
+            by = srcs[2].value if len(srcs) > 2 else 0
+            for k in range(0, bits // 8, 16):
+                a, b = x[k : k + 16], y[k : k + 16]
+                if m == "vpshufb":
+                    pieces.append(_lane_shuffle(a, b))
+                elif m == "vpalignr":
+                    pieces.append((*b, *a, *(0,) * 32)[min(by, 32) : min(by, 32) + 16])
+                else:
+                    p, q = (_join(v[8 * at : 8 * at + 8]) for v, at in ((a, by & 1), (b, by >> 4 & 1)))
+                    known = p is not None and q is not None
+                    whole = (1 << 64) - 1
+                    r = carryless(int(p or 0) & whole, int(q or 0) & whole)
+                    pieces.append(tuple(r.to_bytes(16, "little")) if known else (None,) * 16)
+        elif m in ("vperm2f128", "vperm2i128"):
+            four = [self._bytes(s, 256)[k : k + 16] for s in srcs[:2] for k in (0, 16)]
+            by = srcs[2].value
+            pieces = [(0,) * 16 if c & 8 else four[c & 3] for c in (by & 15, by >> 4)]
+        elif m in ("vinsertf128", "vinserti128"):
+            x = self._bytes(srcs[0], 256)
+            pieces = [x[:16], x[16:]]
+            pieces[srcs[2].value & 1] = self._bytes(srcs[1], 128)
+        elif m in ("vextractf128", "vextracti128"):
+            at = 16 * (srcs[1].value & 1)
+            pieces = [self._bytes(srcs[0], 256)[at : at + 16]]
+        else:
+            return None
+        self.out = 1
+        return tuple(v for piece in pieces for v in piece)
+
     def _int_compare(self, m: str, srcs: tuple, dest: RegOp) -> tuple[Lane, ...]:  # type: ignore[type-arg]
-        n = 8 if m.endswith("q") else 1 if m.endswith("b") else 4
+        n = self.out = 8 if m.endswith("q") else 1 if m.endswith("b") else 4
+        if srcs[0] == srcs[1] and isinstance(srcs[0], RegOp):  # every bit set, whatever it held
+            return (-1 if "eq" in m else 0,) * (dest.info.bits // (8 * n))
+        a: tuple[Lane, ...]
+        b: tuple[Lane, ...]
         if n == 1:
             a, b = self._bytes(srcs[0], dest.info.bits), self._bytes(srcs[1], dest.info.bits)
         else:

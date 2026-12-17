@@ -218,6 +218,8 @@ NEOVERSE_N2 = Uarch(
         "ushr.v": Cost((_on(V1),), 2, "décalage à droite de chaque lane : V1 seulement (guide d'Arm)"),
         "shrn.v": Cost((_on(V1),), 2, "décalage à droite et rétrécissement : V1 seulement"),
         # popcount(x): fmov d, x; cnt v.8b (bits set per byte); addv b, v.8b (the bytes added); fmov w, s
+        "ext.v": Cost(FP, 2, "octets de deux registres à la suite"),
+        "pmull.v": Cost((_on(V0),), 2, "produit sans retenue : V0 seulement (guide d'Arm, LLVM)"),
         "tbl.v": Cost(FP, 2, "table d'un registre (guide d'Arm)"),
         "udot.v": Cost(FP, 3, "4 produits d'octets ajoutés à chaque lane : lit son accumulateur (guide d'Arm)"),
         "cnt.v": Cost(FP, 2, "bits à 1 de chaque octet (modèle LLVM, non mesuré)"),

@@ -3451,10 +3451,16 @@ deux cœurs, et l'interpréteur du simulateur les calcule : une boucle sur les b
 | octets | `bswap`, `sbb` | ordre des octets (données big-endian), retenue |
 | mémoire | `prefetcht0/1/2`, `prefetchnta`, `pause` | précharger sans rien écrire (sur aarch64 : `prfm pldl1keep, [p]`) ; `pause` dans une attente active |
 | vecteurs d'octets | `vpcmpgtb`, `vpaddb`, `vpsubb`, `vpminub`, `vpmaxub`, `vpshufb`, `vpsadbw` | `vpminub` + `vpcmpeqb` : un octet nul ou un intervalle ; `vpshufb` : une table de 16 entrées par voie (p1/p5, 1 c ; 2 uops sur Gracemont) |
+| octets de deux vecteurs | `vpalignr` ; `ext` (aarch64) | `vpalignr d, b, a, 15` : le dernier octet de `a` puis les 15 premiers de `b`, donc l'octet d'avant pour chaque position (p5, 1 c), par voie de 128 bits ; `ext d, a, b, 15` sur NEON (2 c), où l'ordre des sources est l'inverse |
+| produit sans retenue | `vpclmulqdq` ; `pmull` (aarch64) | `xor` à la place de `+` ; par un facteur dont tous les bits valent 1, le bit k du résultat est le `xor` des bits 0 à k : un masque de guillemets devient un masque « dans la chaîne » (3 c sur p5, 4 c sur Gracemont, 2 c sur V0 du N2) |
 | autres vecteurs | `vpandn`, `vandnps`, `vptest`, `vpcmpeqq`, `vpsll/srl d/q`, `vpsrad`, `vpblendvb`, `vblendvps/pd`, `vsqrtps/pd/ss/sd`, `vroundps/pd`, `vcvtdq2ps`, `vcvttps2dq`, `vinsertf128`, `vinserti128`, `vperm2f128`, `vpermps`, `vpermd` | `vptest` : 6 c de latence jusqu'aux drapeaux (10 sur Gracemont), plus lent qu'un `vpmovmskb` + `test` |
 
-L'interpréteur suit les octets (`vpaddb`, `vpsubb`, `vpminub`, `vpmaxub`, `vpcmpgtb`, `vptest`) ;
-les autres instructions vectorielles laissent leur résultat inconnu, comme avant. Le produit
+L'interpréteur calcule les opérations sur les octets (`vpaddb`, `vpsubb`, `vpminub`, `vpmaxub`,
+`vpcmpgtb`, `vptest`, `vpshufb`, `vpalignr`, `vpclmulqdq`), la logique (`vpand`, `vpandn`, `vpor`,
+`vpxor`), les décalages par une constante (`vpsrld`, `vpsllq`...) et les échanges de moitiés
+(`vperm2f128`, `vinserti128`, `vextracti128`) ; un registre écrit par octets se relit par mots
+de 64 bits, et l'inverse. Un test compare ces résultats à ceux du processeur, sur des registres
+tirés au hasard. Les autres instructions vectorielles laissent leur résultat inconnu. Le produit
 128 bits s'écrit `h = mulhi(a, b)` (ci-dessous) : `mul` écrit `rdx:rax` sans les nommer, le
 langage le traite donc comme une division, qui réserve ces deux registres.
 
