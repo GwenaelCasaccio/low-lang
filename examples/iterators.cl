@@ -25,6 +25,7 @@ impl Iterator<u64> for Merge {
         var j: u64 = it[0].j
         if (i < it[0].n) {
             var x: u64 = it[0].a[i]
+            @cold
             if (j == it[0].m) {
                 it[0].i = i + 1
                 return Option.Some(x)

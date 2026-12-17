@@ -22,6 +22,9 @@ The catalogue:
   Declared outside the scope, its fields are read when entering and those written stored when
   leaving. Refused when something else can reach v: its address given to a call that stays or kept,
   a whole copy, an array inside.
+- `flatten(it)` (optflat.py): the loops that read the iterator it, `while (var x = next(&it))`, with
+  the body of next copied in, each of its returns going straight to the body of the loop or out of
+  it; then sroa(it). Refused where sroa is, and when next cannot be copied.
 - `licm`, `cse` (optmotion.py): what a loop computes the same way at each turn, before it; what is
   computed twice, once. Refused when there is nothing to move.
 - `if_convert`, `fuse`, `fission` (optloops.py): an if as a selection, two loops as one, one as several.
@@ -39,7 +42,7 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
-from cpu_lang import fields, inline
+from cpu_lang import fields, inline, optflat
 from cpu_lang import syntax as s
 from cpu_lang.exprs import ELEM_SIZE, STRUCTS, callees, walk
 from cpu_lang.ir import Diagnostic, Level
@@ -416,7 +419,20 @@ def _scalar(node: Any, v: str, new: dict[str, str], layout: Layout) -> Any:
     return node
 
 
+def _flatten(scope: Scope, p: s.OptPass, body: Body) -> tuple[Body, str]:
+    if len(p.args) != 1 or not isinstance(p.args[0], s.Name) or p.limits:
+        raise OptError("le nom d'un itérateur, une struct locale, flatten(it)")
+    v = p.args[0].ident
+    body, copied = optflat.expand(scope, v, body)
+    if not copied:
+        raise OptError(f"aucune boucle while (var x = next(&{v})) dans la portée, ni if (var x = next(&{v}))")
+    body, held = _sroa(scope, p, body)
+    shown = ", ".join(f"{n} recopiée {k} fois" for n, k in collections.Counter(copied).items())
+    return optflat.tidy(scope, body), f"{shown} ; {held}"
+
+
 PASSES: dict[str, Pass] = {
+    "flatten": _flatten,
     "inline": _inline,
     "sroa": _sroa,
     "licm": licm,
