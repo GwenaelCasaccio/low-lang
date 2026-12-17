@@ -165,6 +165,8 @@ def passes(program: Program) -> list[str]:
             out += [f"// {k}. @opt_budget, ligne {a.line} : {a.effect}", ""]
             continue
         out.append(f"// {k}. {a.function}, ligne {a.line} : {a.what} : {effect if a.done else 'essayée, ' + effect}")
+        if a.proof:
+            out.append(f"//    {a.proof}")
         if a.done and a.what.startswith("require("):  # it changes nothing
             out.append("")
         elif a.done:

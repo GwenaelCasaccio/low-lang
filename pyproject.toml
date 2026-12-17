@@ -16,6 +16,9 @@ dependencies = [
     "typer>=0.29.3",
 ]
 
+[project.optional-dependencies]
+preuve = ["z3-solver>=4.15"]  # asm --validate, test --validate: optproof.py
+
 [project.scripts]
 cpu-lang = "cpu_lang:main"
 
@@ -29,6 +32,7 @@ dev = [
     "pytest>=9.2.0",
     "pytest-xdist>=3.9.0",
     "ruff>=0.17.6",
+    "z3-solver>=4.15",
 ]
 
 [tool.ruff]
@@ -48,6 +52,7 @@ ignore = [
 [tool.mypy]
 strict = true
 python_version = "3.14"
+
 files = ["src", "tests"]
 
 [tool.pytest.ini_options]

@@ -1090,6 +1090,7 @@ class Applied:
     effect: str
     after: tuple[Stmt, ...]  # the scope once the pass has run
     cost: tuple[float, float] | None = None  # require(cycles_per_iter): with the passes, without them
+    proof: str = ""  # --validate: proved, or why it was not checked (optproof.py)
     seconds: float = 0.0  # to run it: in the report only, never a condition
 
 

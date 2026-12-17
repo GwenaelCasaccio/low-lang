@@ -48,7 +48,7 @@ from functools import partial
 from pathlib import Path
 from typing import Any
 
-from cpu_lang import fields, inline, optflat
+from cpu_lang import fields, inline, optflat, optproof
 from cpu_lang import syntax as s
 from cpu_lang.exprs import ELEM_SIZE, STRUCTS, callees, walk
 from cpu_lang.ir import Diagnostic, Level
@@ -166,10 +166,19 @@ class _Runner:
                 message = f"@opt({p}) : {e}"
                 self.diags.append(Diagnostic(Level.ERROR, scope.line, message, file=self.f.source))
             return body
+        proof = ""
+        if optproof.wanted() and after != body:
+            checked = optproof.check(scope, body, after)
+            proof = checked.said if checked.holds else f"non vérifiée : {checked.said}"
+            if checked.holds is False:
+                message = f"@opt({p}) : la passe change le programme : {checked.said}"
+                self.diags.append(Diagnostic(Level.ERROR, scope.line, message, file=self.f.source))
+        elif optproof.wanted() and inner.made:
+            proof = "non vérifiée : fondue avant les passes, avec la boucle for"
         scope.names |= names_in(after)
         cost = scope.costs[-1] if scope.costs and inner.name == "require" else None
         spent = time.perf_counter() - start
-        self.report.append(s.Applied(self.f.name, scope.line, str(inner), True, effect, after, cost, spent))
+        self.report.append(s.Applied(self.f.name, scope.line, str(inner), True, effect, after, cost, proof, spent))
         return after
 
 

@@ -34,6 +34,11 @@ jobs:
         run: mise run typecheck
       - name: Tests (dont les exécutables compilés et lancés)
         run: mise run test
+      - name: Validation des passes @opt des exemples (z3)
+        run: |
+          for f in $(grep -lE '(@opt|\bopt)\(' examples/*.cl); do
+            uv run cpu-lang asm "$f" --validate -o /dev/null
+          done
 
   fuzz:
     name: fuzz, graines ${{ matrix.seed }}${{ github.run_number }} à +299 (compilé contre l'évaluation Python)
