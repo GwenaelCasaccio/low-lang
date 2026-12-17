@@ -10,6 +10,7 @@
 #include <sys/syscall.h>
 #include <unistd.h>
 #include <sched.h>
+#include <time.h>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -39,14 +40,22 @@ static int counter(uint32_t type, uint64_t config) {
   return int(syscall(SYS_perf_event_open, &a, 0, -1, -1, 0));
 }
 static int fd_cycles = -1, fd_instr = -1;
-// le meilleur (cycles, instructions) de reps passes de f
+static uint64_t now_ns() {
+  timespec t;
+  clock_gettime(CLOCK_MONOTONIC_RAW, &t);
+  return uint64_t(t.tv_sec) * 1000000000ull + uint64_t(t.tv_nsec);
+}
+// le meilleur (cycles, instructions) de reps passes de f ; sans compteurs (perf fermé, comme sur les
+// runners de GitHub) : des nanosecondes, et 0 instruction
 static std::pair<double, double> best(int reps, const std::function<void()> &f) {
   double c = 1e300, n = 0;
   for (int i = 0; i < reps; i++) {
-    uint64_t a0, a1, b0, b1;
-    if (read(fd_cycles, &a0, 8) != 8 || read(fd_instr, &a1, 8) != 8) exit(2);
+    uint64_t a0 = 0, a1 = 0, b0 = 0, b1 = 0;
+    if (fd_cycles < 0) a0 = now_ns();
+    else if (read(fd_cycles, &a0, 8) != 8 || read(fd_instr, &a1, 8) != 8) exit(2);
     f();
-    if (read(fd_cycles, &b0, 8) != 8 || read(fd_instr, &b1, 8) != 8) exit(2);
+    if (fd_cycles < 0) b0 = now_ns();
+    else if (read(fd_cycles, &b0, 8) != 8 || read(fd_instr, &b1, 8) != 8) exit(2);
     if (double(b0 - a0) < c) { c = double(b0 - a0); n = double(b1 - a1); }
   }
   return {c, n};
@@ -121,9 +130,10 @@ int main(int argc, char **argv) {
   }
   fd_cycles = counter(0, pmu | 0); fd_instr = counter(0, pmu | 1);
   if (fd_cycles < 0) { fd_cycles = counter(0, 0); fd_instr = counter(0, 1); }
-  if (fd_cycles < 0) { perror("perf_event_open"); return 1; }
+  const char *unit = "c";
+  if (fd_cycles < 0) { fprintf(stderr, "compteurs fermés : des nanosecondes\n"); unit = "ns"; }
   if (!schema_setup(1ull << 32)) return 1;
-  printf("| fichier | cpu-lang c/64 o | instr/64 o | simdjson c/64 o | instr/64 o | rapport |\n|---|---:|---:|---:|---:|---:|\n");
+  printf("| fichier | cpu-lang %s/64 o | instr/64 o | simdjson %s/64 o | instr/64 o | rapport |\n|---|---:|---:|---:|---:|---:|\n", unit, unit);
   double logs = 0; int files = 0;
   for (int k = 4; k < argc; k++) {
     std::ifstream f(argv[k], std::ios::binary); std::stringstream b; b << f.rdbuf(); std::string text = b.str();

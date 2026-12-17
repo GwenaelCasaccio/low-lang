@@ -1,0 +1,31 @@
+name: json contre simdjson
+
+# Le tableau de docs/json-contre-simdjson.md sur Neoverse N2 (#434) : bench/json/run.sh sur le runner
+# arm64 natif, quand std.json ou son banc changent, ou à la main.
+on:
+  pull_request:
+    paths:
+      - src/cpu_lang/lib/std/json.cl
+      - bench/json/**
+      - .github/workflows/json-bench.yml
+  workflow_dispatch:
+
+jobs:
+  n2:
+    name: arm64 natif (Neoverse N2) · std.json contre simdjson
+    runs-on: ubuntu-24.04-arm  # Azure Cobalt 100 (Neoverse N2), parfois un Neoverse V3 (#391)
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+      - uses: jdx/mise-action@v3
+      - name: CPU
+        run: |
+          lscpu | grep -E "Model name|Vendor ID|^CPU\(s\)|L1d|L2|L3" || true
+          grep -q "CPU part.*0xd49" /proc/cpuinfo \
+            || echo "::warning::ce runner n'est pas un Neoverse N2 : le tableau ne vaut pas pour le N2"
+      - run: uv sync --locked
+      - name: Le tableau
+        run: |
+          bench/json/run.sh "$RUNNER_TEMP/json" | tee table.md
+          cat table.md >> "$GITHUB_STEP_SUMMARY"
+          ! grep -q DIFFÉRENT table.md

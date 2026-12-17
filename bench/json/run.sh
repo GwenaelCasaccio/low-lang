@@ -6,16 +6,18 @@
 # Télécharge simdjson 5.4.1 (amalgame de sa version publiée) et son corpus (simdjson-data, commit
 # fixé), vérifie leurs sommes SHA-256, compile simdjson (g++ -O3 -march=native) et le banc, puis
 # mesure sur un P-core et un E-core (Alder Lake : cpu_core et cpu_atom), ou sur le cœur 0 ailleurs.
-# DOSSIER : où garder les téléchargements (défaut : ~/.cache/cpu-lang-json). Rien d'autre ne doit
+# DOSSIER : où garder les téléchargements (défaut : ~/.cache/cpu-lang-json). CPU_LANG : la commande
+# du compilateur (défaut : uv run cpu-lang). Rien d'autre ne doit
 # tourner : la mesure épingle un cœur, et un frère SMT chargé double les cycles.
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 root=$(cd "$here/../.." && pwd)
 dir=${1:-$HOME/.cache/cpu-lang-json}
+mkdir -p "$dir/corpus"
+dir=$(cd "$dir" && pwd)
 release=https://github.com/simdjson/simdjson/releases/download/v5.4.1
 data=https://raw.githubusercontent.com/simdjson/simdjson-data/4197c425e857f0ec38e89822fdd0bd9ea21f4daf/jsonexamples
 files="apache_builds canada citm_catalog github_events gsoc-2018 instruments marine_ik mesh mesh.pretty numbers random semanticscholar-corpus tree-pretty twitter twitterescaped update-center"
-mkdir -p "$dir/corpus"
 cd "$dir"
 for f in simdjson.h simdjson.cpp; do [ -f "$f" ] || curl -sSfL -o "$f" "$release/$f"; done
 for f in $files; do [ -f "corpus/$f.json" ] || curl -sSfL -o "corpus/$f.json" "$data/$f.json"; done
@@ -25,7 +27,7 @@ cxx=${CXX:-g++}
 flags="-O3 -std=c++17 -march=native"
 [ -f simdjson.o ] || $cxx $flags -c simdjson.cpp -o simdjson.o
 target=x86_64; [ "$(uname -m)" = aarch64 ] && target=aarch64
-(cd "$root" && uv run cpu-lang asm bench/json/schema.cl --target $target -o "$dir/schema.s" > /dev/null)
+(cd "$root" && ${CPU_LANG:-uv run cpu-lang} asm bench/json/schema.cl --target $target -o "$dir/schema.s" > /dev/null)
 cc -c schema.s -o schema.o
 $cxx $flags -I. "$here/harness.cc" schema.o simdjson.o -o harness
 
