@@ -16,7 +16,7 @@ concurrency:
 
 jobs:
   check:
-    name: lint · types · tests
+    name: lint · types · tests qui mesurent
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -32,13 +32,30 @@ jobs:
         run: mise run lint
       - name: Typage (mypy strict)
         run: mise run typecheck
-      - name: Tests (dont les exécutables compilés et lancés)
-        run: mise run test
+      - name: Tests qui mesurent la machine, seuls
+        run: uv run pytest -m serial -q
       - name: Validation des passes @opt des exemples (z3)
         run: |
           for f in $(grep -lE '(@opt|\bopt)\(' examples/*.cl); do
             uv run cpu-lang asm "$f" --validate -o /dev/null
           done
+
+  tests:
+    name: tests, part ${{ matrix.part }} sur 4
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false  # une part en échec ne cache pas les autres
+      matrix:
+        part: [1, 2, 3, 4]
+    steps:
+      - uses: actions/checkout@v5
+      - uses: jdx/mise-action@v3
+      - run: uv sync --locked
+      - name: gdb, compilateur croisé aarch64 et qemu (tests du débogage, d'aarch64)
+        run: sudo apt-get update -q && sudo apt-get install -y --no-install-recommends gdb gcc-aarch64-linux-gnu libc6-dev-arm64-cross qemu-user
+      - name: Tests (dont les exécutables compilés et lancés), un sur quatre
+        run: uv run pytest -n auto -m 'not serial' -q -p no:cacheprovider --part ${{ matrix.part }}/4
 
   fuzz:
     name: fuzz, graines ${{ matrix.seed }}${{ github.run_number }} à +299 (compilé contre l'évaluation Python)
@@ -123,42 +140,55 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
           # une fonction peut ne pas se mesurer, le harnais doit compiler
           ! grep "compilation du harnais échouée" bench.txt
+
+  arm64-std:
+    name: arm64 natif (Neoverse N2) · la std contre C, part ${{ matrix.part }} sur 2
+    runs-on: ubuntu-24.04-arm  # Azure Cobalt 100 (Neoverse N2), parfois un Neoverse V3 : contrats non vérifiés (#391)
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [1, 2]
+    steps:
+      - uses: actions/checkout@v5
+      - uses: jdx/mise-action@v3
+      - name: CPU
+        run: |
+          lscpu | grep -E "Model name|Vendor ID|^CPU\(s\)|L1d|L2|L3" || true
+          grep -q "CPU part.*0xd49" /proc/cpuinfo \
+            || echo "::warning::ce runner n'est pas un Neoverse N2 : mesures montrées, contrats vs_c non vérifiés"
+      - run: uv sync --locked
       - name: La std contre C (gcc -O2 et -O3 -ffast-math, natifs), contrats vs_c
         run: |
-          status=0
-          for m in "reduce -d n=65536" "vec -d n=65536" "mem -d n=131072" \
-                   "str -d a.len=65536 -d b.len=65536 -d s.len=65536" "alloc" "hash"; do
-            set -- $m
-            name=$1; shift
-            COLUMNS=200 uv run cpu-lang bench "src/cpu_lang/lib/std/$name.cl" --target aarch64 --against "$@" \
-              --markdown std-contre-c.md || { echo "échec : std.$name"; status=1; }
-          done
-          COLUMNS=200 uv run cpu-lang bench bench/mem_glibc.cl --target aarch64 --against \
-            --markdown std-contre-c.md || { echo "échec : std.mem contre la glibc"; status=1; }
-          COLUMNS=200 uv run cpu-lang bench bench/vec_closures.cl --target aarch64 --against -d n=65536 \
-            --markdown std-contre-c.md || { echo "échec : map, zip, scan contre C"; status=1; }
-          COLUMNS=200 uv run cpu-lang bench bench/sort.cl --target aarch64 --against --reps 3 \
-            --markdown std-contre-c.md || { echo "échec : std.sort contre C++"; status=1; }
-          COLUMNS=200 uv run cpu-lang bench bench/search.cl --target aarch64 --against --reps 3 \
-            --markdown std-contre-c.md || { echo "échec : std.search contre C++"; status=1; }
-          COLUMNS=200 uv run cpu-lang bench bench/array.cl --target aarch64 --against --reps 3 \
-            --markdown std-contre-c.md || { echo "échec : Vec<T> contre C++"; status=1; }
-          COLUMNS=200 uv run cpu-lang bench bench/map.cl --target aarch64 --against --reps 3 \
-            --markdown std-contre-c.md || { echo "échec : Map<K, V> contre C++"; status=1; }
-          COLUMNS=200 uv run cpu-lang bench bench/containers.cl --target aarch64 --against --reps 3 \
-            --markdown std-contre-c.md || { echo "échec : Deque, Bitset, file de priorité contre C++"; status=1; }
-          COLUMNS=200 uv run cpu-lang bench bench/hash.cl --target aarch64 --against --reps 3 \
-            --markdown std-contre-c.md || { echo "échec : std.hash contre C++"; status=1; }
-          COLUMNS=200 uv run cpu-lang bench bench/string.cl --target aarch64 --against --reps 3 \
-            --markdown std-contre-c.md || { echo "échec : std.string contre C++"; status=1; }
-          COLUMNS=200 uv run cpu-lang bench bench/text.cl --target aarch64 --against --reps 3 \
-            --markdown std-contre-c.md || { echo "échec : std.text, std.utf8 contre la glibc"; status=1; }
-          COLUMNS=200 uv run cpu-lang bench bench/num.cl --target aarch64 --against --reps 3 \
-            --markdown std-contre-c.md || { echo "échec : std.num contre C++"; status=1; }
-          COLUMNS=200 uv run cpu-lang bench bench/float.cl --target aarch64 --against --reps 3 \
-            --markdown std-contre-c.md || { echo "échec : std.float contre C++"; status=1; }
-          COLUMNS=200 uv run cpu-lang bench bench/io.cl --target aarch64 --against --reps 3 \
-            --markdown std-contre-c.md || { echo "échec : std.io contre la glibc"; status=1; }
+          status=0 k=0
+          while read -r file options; do
+            k=$((k + 1))
+            [ $((k % 2 + 1)) -eq ${{ matrix.part }} ] || continue
+            echo "== $file"
+            # shellcheck disable=SC2086  # les options sont plusieurs mots
+            COLUMNS=200 uv run cpu-lang bench "$file" --target aarch64 --against $options \
+              --markdown std-contre-c.md < /dev/null || { echo "échec : $file contre C"; status=1; }
+          done <<'FIN'
+          src/cpu_lang/lib/std/reduce.cl -d n=65536
+          src/cpu_lang/lib/std/vec.cl -d n=65536
+          src/cpu_lang/lib/std/mem.cl -d n=131072
+          src/cpu_lang/lib/std/str.cl -d a.len=65536 -d b.len=65536 -d s.len=65536
+          src/cpu_lang/lib/std/alloc.cl
+          src/cpu_lang/lib/std/hash.cl
+          bench/mem_glibc.cl
+          bench/vec_closures.cl -d n=65536
+          bench/sort.cl --reps 3
+          bench/search.cl --reps 3
+          bench/array.cl --reps 3
+          bench/map.cl --reps 3
+          bench/containers.cl --reps 3
+          bench/hash.cl --reps 3
+          bench/string.cl --reps 3
+          bench/text.cl --reps 3
+          bench/num.cl --reps 3
+          bench/float.cl --reps 3
+          bench/io.cl --reps 3
+          FIN
           cat std-contre-c.md >> "$GITHUB_STEP_SUMMARY"
           exit $status
 
