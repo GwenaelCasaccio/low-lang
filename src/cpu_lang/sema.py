@@ -129,6 +129,8 @@ class _Fn:
                 return self.spills[ident]
             case s.BinOp(op, lhs, rhs):
                 return s.BinOp(op, self.unspill(lhs), self.unspill(rhs))  # type: ignore[return-value]
+            case s.Call(name) if name in exprs.HORIZONTAL:
+                return e  # hsum(v): v loaded there, whole (exprs.lanes_of)
             case s.Call(name, arg):
                 return s.Call(name, self.unspill(arg))  # type: ignore[return-value]
             case s.Convert(kind, arg, at):

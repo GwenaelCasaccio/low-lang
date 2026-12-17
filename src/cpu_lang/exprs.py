@@ -17,11 +17,11 @@ from __future__ import annotations
 
 import dataclasses
 import math
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping, Set
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
-from cpu_lang import isa
+from cpu_lang import calls, isa
 from cpu_lang import syntax as s
 from cpu_lang.ir import ImmOp, IrInstr, IrLabel, IrNode, IrOperand, JumpTable, LabelOp, MemOp, RegOp
 from cpu_lang.registers import REGISTERS, RegClass, RegInfo, reg_info
@@ -1003,17 +1003,24 @@ def allocate(
         lo, hi = span(name)
         return live is None or any(lo < c < hi for c in live.calls)
 
+    typed = {p.name: type_of(p.kind) for p in f.params} | {d.name: type_of(d.kind) for d in decls}
+    wide = frozenset(n for n, t in typed.items() if t is not None and t.cls is RegClass.VEC and t.bits > 128)
+
+    def lost(name: str, writes: Set[str]) -> set[str]:
+        """The registers where `name` does not survive a call: all of a vector, vzeroupper included."""
+        return calls.lost_wide(writes) if name in wide else set(writes)
+
     def crossed(name: str) -> set[str]:
         """Registers written by the calls that `name` lives across."""
         if not calling:
             return set()
         if live is None or call_writes is None:
-            return set(clobbered)
+            return lost(name, clobbered)
         lo, hi = span(name)
         out: set[str] = set()
         for c, callee in zip(live.calls, live.callees, strict=True):
             if lo < c < hi:
-                out |= call_writes.get(callee, clobbered)
+                out |= lost(name, call_writes.get(callee, clobbered))
         return out
 
     def calls_across(name: str) -> list[str]:
@@ -1197,7 +1204,7 @@ def allocate(
         end = start + size
     saves = _cold_saves(
         f, live, held={n: r for c in taken.values() for n, r in c} | callee, kinds=kinds,
-        call_writes=call_writes, clobbered=clobbered,
+        call_writes=call_writes, clobbered=clobbered, wide=wide,
     )  # fmt: skip
     saves_end = end
     for at, names in saves.items():  # the slots: after the arrays, shared by the cold calls
@@ -1260,6 +1267,7 @@ def _cold_saves(
     kinds: Mapping[str, RegClass],
     call_writes: Mapping[str, frozenset[str]] | None,
     clobbered: set[str] | frozenset[str],
+    wide: frozenset[str],
 ) -> dict[int, list[tuple[str, str]]]:
     """For each call in a @cold block: the variables live across it (before and after) in a
     register it writes, except the one it assigns. Statement id -> [(variable, register)].
@@ -1282,7 +1290,12 @@ def _cold_saves(
                 assigned = set(_names(target))
         # live before and after it; without live ranges, all of them
         across = set(held) if live is None else {n for n, (lo, hi) in live.ranges.items() if lo < at < hi}
-        names = [(n, reg) for n, reg in held.items() if reg in writes and n in across and n not in assigned]
+        halves = calls.lost_wide(writes)
+        names = [
+            (n, reg)
+            for n, reg in held.items()
+            if reg in (halves if n in wide else writes) and n in across and n not in assigned
+        ]
         if names:
             out[sid] = sorted(names, key=lambda x: (kinds.get(x[0]) is not RegClass.GPR, x[1]))
     return out
@@ -1305,12 +1318,12 @@ def _why_in_memory(
     ahead = sorted(rivals, key=lambda m: -weight.get(m, 0.0))
     shown = ", ".join(f"{m} ({held[m]})" for m in ahead[:8]) + (" ..." if len(ahead) > 8 else "")
     if across:
-        calls = ", ".join(across)
+        shown_calls = ", ".join(across)
         if cls is RegClass.VEC:
-            return f"vivante à travers l'appel à {calls} : aucun registre vecteur ne survit à un appel (System V)"
+            return f"vivante à travers l'appel à {shown_calls} : aucun registre vecteur ne survit à un appel (System V)"
         taken = [m for m in ahead if m in callee]
         return (
-            f"vivante à travers l'appel à {calls} : seuls les {len(SAVED_GPR)} registres préservés "
+            f"vivante à travers l'appel à {shown_calls} : seuls les {len(SAVED_GPR)} registres préservés "
             f"({', '.join(SAVED_GPR)}) y survivent, pris par " + (", ".join(f"{m} ({callee[m]})" for m in taken) or "?")
         )
     if weight.get(name, 0.0) < LOOP_WEIGHT:
@@ -2526,9 +2539,8 @@ class Lowerer:
 
         i32x8: vextracti128 + vpaddd: 4 lanes; vpshufd (swap halves) + vpaddd: 2; vpshufd + vpaddd: 1;
         vmovd (32 bits, zero-extended). i64x4: vextracti128 + vpaddq; vpshufd + vpaddq; vmovq."""
-        if not isinstance(e.arg, s.Name):
-            raise self.fail(f"hsum: '{e.arg}' est en mémoire (spill) : hsum lit un registre")
-        acc = self.reg(e.arg)
+        assert isinstance(e.arg, s.Name)  # check_call
+        acc = self.lanes_of(e.arg)
         at = self.fn.var_type(e.arg.ident, self.line)
         assert at is not None
         q = at.elem == "i64"
@@ -2548,6 +2560,19 @@ class Lowerer:
         else:
             self.emit("vmovd", RegOp(sized(t.info.canonical, RegClass.GPR, 32)), tmp)
         self.release(tmp)
+        if e.arg.ident in self.fn.spills:
+            self.release(acc)
+
+    def lanes_of(self, v: s.Name) -> RegOp:
+        """The register of a vector whose lanes are added: one that lives in memory (live across a
+        call, its address taken) is loaded first, to release after."""
+        slot = self.fn.spills.get(v.ident)
+        at = self.fn.var_type(v.ident, self.line)
+        if slot is None or at is None:
+            return self.reg(v)
+        wide = RegOp(sized(self.temp_vec().info.canonical, RegClass.VEC, at.bits))
+        self.emit("vmovups", wide, self.operand(slot))
+        return wide
 
     def popcount(self, e: s.Call, t: RegOp) -> None:
         """Bits set in an integer: popcnt (32 or 64 bits). Lanes set in a mask: vmovmskps (one bit
@@ -3214,10 +3239,9 @@ class Lowerer:
 
         f32x8: vextractf128 (high half) + vaddps: 4 lanes; vmovhlps + vaddps: 2; vmovshdup + vaddss: 1.
         f64x4: vextractf128 + vaddpd: 2; vunpckhpd + vaddsd: 1.  (vmaxps ... for hmax.)"""
-        if not isinstance(e.arg, s.Name):
-            raise self.fail(f"{e.fn}: '{e.arg}' est en mémoire (spill) : {e.fn} lit un registre")
+        assert isinstance(e.arg, s.Name)  # check_call
         op = HORIZONTAL[e.fn]
-        acc = self.reg(e.arg)
+        acc = self.lanes_of(e.arg)
         x = RegOp(sized(acc.info.canonical, RegClass.VEC, 128))
         f64 = self.type.elem == "f64"
         packed, single = (f"v{op}pd", f"v{op}sd") if f64 else (f"v{op}ps", f"v{op}ss")
@@ -3236,6 +3260,8 @@ class Lowerer:
             self.emit("vmovshdup", tmp, t)
             self.emit(single, t, t, tmp)
         self.release(tmp)
+        if e.arg.ident in self.fn.spills:
+            self.release(acc)
 
     def splat(self, e: s.Call, t: RegOp) -> None:
         """A scalar copied into every lane: vbroadcastss / vbroadcastsd (from a register or memory)."""
