@@ -2269,6 +2269,7 @@ ce qu'elle a fait, et le code de la portée après elle. Les portées intérieur
 |---|---|---|
 | `inline(f, depth <= 3, bytes <= 512)` | les appels à `f` de la portée remplacés par son corps ; avec `depth`, les appels que ce corps fait aussi | une limite est dépassée, la chaîne est récursive, `f` est externe ou n'est pas appelée dans la portée |
 | `sroa(v)` | la struct locale `v` devient une variable par champ | l'adresse de `v` est gardée ou donnée à un appel qui reste, `v` est copiée en entier, un champ tableau est lu |
+| `flatten(it)` | un itérateur externe fondu dans la boucle qui le lit : `next` recopié une fois, `it` en variables | là où `sroa` l'est, ou si `next` ne se recopie pas (récursif, externe, instructions écrites à la main) |
 | `licm` | ce qu'une boucle recalcule à l'identique à chaque tour est calculé avant elle | rien ne peut sortir |
 | `cse` | ce qu'un bloc calcule deux fois, sans que rien ne le change entre les deux, est calculé une fois | rien n'est répété |
 | `if_convert` | les `if` de la portée deviennent des sélections (`cmov`, `csel`) : les deux valeurs sont calculées, le test choisit | un bras fait plus qu'affecter des entiers ou des pointeurs, ou calcule ce qui peut planter (division, lecture que le test ne fait pas) |
@@ -2298,6 +2299,27 @@ opt(fuse) {
     for (i = 0; i < n; i += 1) { t += b[i] }
 }
 ```
+
+**`flatten(it)`** enlève ce que coûte un itérateur externe : l'appel, la struct en mémoire et le test de
+`Option`. Chaque `return Option.Some(x)` de `next` va droit au corps de la boucle, et chaque
+`return Option.None` à la sortie. Une chaîne (`Take<Odd<Items<u64>>>`) se fond de la même façon, sur
+toute sa profondeur :
+
+```
+@opt(flatten(it))
+while (var x = next(&it)) { t ^= x }
+```
+
+Fusion de deux tableaux triés, en cycles par tour sur Golden Cove :
+
+| Version | Simulé | Mesuré |
+|---|---|---|
+| un appel par tour | 5,52 | 4,00 |
+| `@opt(flatten(it))` | 1,99 | 1,75 |
+| trois boucles écrites à la main | 2,00 | 1,50 |
+
+Un `@cold` dans `next`, devant le cas « l'autre tableau est fini », vaut ici un cycle par tour simulé. Un
+itérateur qui rend une struct en mémoire (`Option<Token>`) est encore refusé.
 
 ### Une adresse locale ne sort pas de sa fonction
 
