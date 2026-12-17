@@ -16,6 +16,10 @@ run = [
     "uv run pytest -m serial -q",
 ]
 
+[tasks.test-concerned]
+description = "Seulement les tests des fichiers modifiés depuis origin/master (règles : tests/concerned.toml)"
+run = "uv run pytest --concerned origin/master -n 4 -m 'not serial' -q"
+
 [tasks.lint]
 description = "Lint + vérification du formatage"
 run = ["uv run ruff check", "uv run ruff format --check"]
