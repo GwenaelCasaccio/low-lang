@@ -31,6 +31,9 @@ def is_atomic(instr: IrInstr) -> bool:
     return instr.atomic or is_locked(instr)
 
 
+type Run = tuple[int, int, int]  # one execution of an instruction: (iteration, idx, rank)
+
+
 @dataclass
 class MemoryProfile:
     data: dict[str, int]
@@ -41,7 +44,9 @@ class MemoryProfile:
     truncated: bool
     footprint: int  # bytes touched by one call
     per_instr: dict[int, Counter[int]] = field(default_factory=dict)  # instr idx -> level -> demand loads
-    window: dict[tuple[int, int], int] = field(default_factory=dict)  # (iteration, idx) -> level, for the pipeline
+    # an execution: (iteration, idx, rank), the rank counting the times the iteration already ran the
+    # instruction (an inner loop: one load hits, the next one misses)
+    window: dict[Run, int] = field(default_factory=dict)  # its level, for the pipeline
     window_start: int = 0
     # the pipeline's iteration k reads the window at (k + phase) % its length: chosen so that the
     # iterations it measures meet the memory latency of the whole run (choose_phase)
@@ -60,23 +65,23 @@ class MemoryProfile:
     pages: int = 0  # distinct pages touched by one call
     dtlb_misses: int = 0  # first-level DTLB misses (STLB hits or walks)
     page_walks: int = 0  # STLB misses
-    extra_window: dict[tuple[int, int], int] = field(default_factory=dict)  # (iteration, idx) -> extra cycles
-    walk_window: set[tuple[int, int]] = field(default_factory=set)  # (iteration, idx) whose translation walked
+    extra_window: dict[Run, int] = field(default_factory=dict)  # its extra cycles
+    walk_window: set[Run] = field(default_factory=set)  # those whose translation walked
     threads: int = 1  # cores running the same loop in lockstep (@data(threads = 4))
     siblings: bool = False  # @data(smt = 2): the threads are the two of one core (one L1, no transfer)
     shared: int = 0  # accesses of core 0 that waited for a line another core modified
     false_shared: int = 0  # ... whose bytes no other core touched (false sharing)
     shared_stores: int = 0  # stores that had to take their line back from another core (RFO)
     # locked operations (lock add, ldaddal...) whose line another core modified: idx -> count, and
-    # (iteration, idx) of those in the pipeline's window
+    # the executions of those in the pipeline's window
     contended: Counter[int] = field(default_factory=Counter)
     locked_runs: Counter[int] = field(default_factory=Counter)  # idx -> executions of the operation
-    contended_window: set[tuple[int, int]] = field(default_factory=set)
+    contended_window: set[Run] = field(default_factory=set)
     # ... of those, the ones whose cell a plain load of the same iteration read first (the cas
     # loop: old = c[0], then cas): the line came twice, a shared copy for the load, then for the
-    # operation. idx -> count, and (iteration, idx) in the window
+    # operation. idx -> count, and the executions in the window
     reloaded: Counter[int] = field(default_factory=Counter)
-    reloaded_window: set[tuple[int, int]] = field(default_factory=set)
+    reloaded_window: set[Run] = field(default_factory=set)
     # data races: idx -> executions of core 0 that touched bytes another core also touches, at
     # least one of the two with a plain store (not an atomic operation)
     races: Counter[int] = field(default_factory=Counter)
@@ -92,13 +97,13 @@ class MemoryProfile:
     def contended_per_iter(self) -> float:
         return sum(self.contended.values()) / max(1, self.iterations)
 
-    def is_contended(self, iteration: int, idx: int) -> bool:
+    def is_contended(self, iteration: int, idx: int, rank: int = 0) -> bool:
         span = max(1, min(self.iterations, len(self.window_iterations)))
-        return (self.window_start + (iteration + self.phase) % span, idx) in self.contended_window
+        return (self.window_start + (iteration + self.phase) % span, idx, rank) in self.contended_window
 
-    def is_reloaded(self, iteration: int, idx: int) -> bool:
+    def is_reloaded(self, iteration: int, idx: int, rank: int = 0) -> bool:
         span = max(1, min(self.iterations, len(self.window_iterations)))
-        return (self.window_start + (iteration + self.phase) % span, idx) in self.reloaded_window
+        return (self.window_start + (iteration + self.phase) % span, idx, rank) in self.reloaded_window
 
     @property
     def sharing_per_iter(self) -> float:
@@ -112,7 +117,7 @@ class MemoryProfile:
     # of the store, store idx, its rank, the store covers every byte of the load: forwarded, else a
     # stall). The rank counts the executions of an instruction in one iteration: an inner loop runs
     # it many times, each reads what another store wrote
-    forwards: dict[tuple[int, int, int], tuple[int, int, int, bool]] = field(default_factory=dict)
+    forwards: dict[Run, tuple[int, int, int, bool]] = field(default_factory=dict)
     forwarded: int = 0  # loads served by an older store in flight (whole run)
     forward_fails: int = 0  # loads partly covered by an older store: no forwarding
 
@@ -142,14 +147,14 @@ class MemoryProfile:
     def page_walks_per_iter(self) -> float:
         return self.page_walks / max(1, self.iterations)
 
-    def walks(self, iteration: int, idx: int) -> bool:
+    def walks(self, iteration: int, idx: int, rank: int = 0) -> bool:
         """The load of the pipeline's `iteration` misses the STLB: it needs a page walker."""
         span = max(1, min(self.iterations, len(self.window_iterations)))
-        return (self.window_start + (iteration + self.phase) % span, idx) in self.walk_window
+        return (self.window_start + (iteration + self.phase) % span, idx, rank) in self.walk_window
 
-    def extra(self, iteration: int, idx: int) -> int:
+    def extra(self, iteration: int, idx: int, rank: int = 0) -> int:
         span = max(1, min(self.iterations, len(self.window_iterations)))
-        return self.extra_window.get((self.window_start + (iteration + self.phase) % span, idx), 0)
+        return self.extra_window.get((self.window_start + (iteration + self.phase) % span, idx, rank), 0)
 
     @property
     def useful_ratio(self) -> float:
@@ -168,10 +173,10 @@ class MemoryProfile:
     def aliasing_per_iter(self) -> float:
         return sum(self.aliasing.values()) / max(1, self.iterations)
 
-    def level_of(self, iteration: int, idx: int) -> int:
+    def level_of(self, iteration: int, idx: int, rank: int = 0) -> int:
         span = max(1, min(self.iterations, len(self.window_iterations)))
         it = self.window_start + (iteration + self.phase) % span
-        return self.window.get((it, idx), 0)
+        return self.window.get((it, idx, rank), 0)
 
     @property
     def window_iterations(self) -> range:
@@ -269,14 +274,14 @@ def profile(
     # core t runs the same accesses; in a buffer with a stride, t * stride bytes further
     shifted = [(b.base, b.base + BUFFER_STRIDE, (strides or {})[b.name]) for b in setup(fn, data)[1]
                if b.name in (strides or {})] if coherence is not None else []  # fmt: skip
-    extra_window: dict[tuple[int, int], int] = {}
-    walked: set[tuple[int, int]] = set()
+    extra_window: dict[Run, int] = {}
+    walked: set[Run] = set()
     page_set: set[int] = set()
     used: dict[int, int] = {}  # line -> bitmask of the bytes accessed
     last_it = -1
     stores = 0
     per_instr: dict[int, Counter[int]] = {}
-    window: dict[tuple[int, int], int] = {}
+    window: dict[Run, int] = {}
     access = hierarchy.access
     # accesses a store stays in flight: the ROB's instructions, at the share of memory accesses
     # (counted in accesses, not iterations: an iteration of an outer loop is long) among the
@@ -297,11 +302,11 @@ def profile(
     ranks: Counter[tuple[int, bool]] = Counter()  # (idx, store) -> its accesses so far in this iteration
     recent: dict[int, deque[tuple[int, int, int, int]]] = {}  # line of the 4 KiB page -> (seq, idx, addr, size)
     written: _Written = {}
-    forwards: dict[tuple[int, int, int], tuple[int, int, int, bool]] = {}
-    contended_at: set[tuple[int, int]] = set()
-    raced_at: set[tuple[int, int]] = set()
+    forwards: dict[Run, tuple[int, int, int, bool]] = {}
+    contended_at: set[Run] = set()
+    raced_at: set[Run] = set()
     loaded: set[tuple[int, int]] = set()  # (iteration, line) a plain load read
-    reloaded_at: set[tuple[int, int]] = set()
+    reloaded_at: set[Run] = set()
     for seq, (it, idx, address, size, store) in enumerate(stream()):
         if it != last_it:
             ranks.clear()
@@ -313,7 +318,7 @@ def profile(
         page_set.add(address // page)
         extra = tlb.translate(address) if tlb is not None else 0
         if tlb is not None and extra > tlb.spec.stlb_latency:
-            walked.add((it, idx))
+            walked.add((it, idx, rank))
         if coherence is not None and address < STACK_FLOOR:
             shift = next((k for lo, hi, k in shifted if lo <= address < hi), 0)
             atomic = idx in atomics
@@ -325,19 +330,19 @@ def profile(
                 lock_lines.add(address // LINE)
             elif protected:
                 section_lines.add(address // LINE)
-            if not protected and (it, idx) not in raced_at and coherence.races(0, address, size, store, atomic):
-                raced_at.add((it, idx))
+            if not protected and (it, idx, rank) not in raced_at and coherence.races(0, address, size, store, atomic):
+                raced_at.add((it, idx, rank))
                 prof.races[idx] += 1
             if idx in locked and not store:  # the read of the operation: one per execution
                 prof.locked_runs[idx] += 1
             if not store and idx not in atomics:  # in lockstep the others read it first: core 0 never waits
                 loaded.add((it, address // LINE))
             if waited and idx in locked:  # the line comes to this core, then the operation: serialized
-                if (it, idx) not in contended_at:
-                    contended_at.add((it, idx))
+                if (it, idx, rank) not in contended_at:
+                    contended_at.add((it, idx, rank))
                     prof.contended[idx] += 1
                     if (it, address // LINE) in loaded:
-                        reloaded_at.add((it, idx))
+                        reloaded_at.add((it, idx, rank))
                         prof.reloaded[idx] += 1
                 waited = False
             if waited:
@@ -374,9 +379,9 @@ def profile(
         if coherence_wait and not siblings:
             extra += ua.coherence_latency  # the line comes back from the core that modified it
         per_instr.setdefault(idx, Counter())[level] += 1
-        window[(it, idx)] = level
+        window[(it, idx, rank)] = level
         if extra:
-            extra_window[(it, idx)] = extra
+            extra_window[(it, idx, rank)] = extra
         if recent:
             hit = _aliased(recent, seq, address, size, in_flight)
             if hit is not None:
@@ -516,10 +521,10 @@ def phases(ua: Uarch, prof: MemoryProfile, iterations: int, start: int) -> Phase
     span = max(1, min(prof.iterations, len(prof.window_iterations)))
     hit = load_latency(ua, 0, False)
     excess: dict[int, int] = {}
-    for (it, _), level in prof.window.items():
+    for (it, _, _), level in prof.window.items():
         if level:
             excess[it] = excess.get(it, 0) + load_latency(ua, level, False) - hit
-    for (it, _), extra in prof.extra_window.items():
+    for (it, _, _), extra in prof.extra_window.items():
         excess[it] = excess.get(it, 0) + extra
     measured = iterations - start
     if not excess or measured <= 0 or not prof.iterations:

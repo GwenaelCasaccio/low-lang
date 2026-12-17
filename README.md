@@ -2793,7 +2793,10 @@ fonction appelée. `examples/nest.cl` (y = A · x, 64 lignes de 1024 floats) :
   quelques loads retrouvent la position du store `y[r]` encore en vol ;
 - boucle interne seule : l'interpréteur exécute la fonction depuis son début (sauts et boucles
   précédentes compris) jusqu'à la première entrée dans la boucle ; une boucle de reste démarre
-  donc avec l'indice laissé par la boucle principale.
+  donc avec l'indice laissé par la boucle principale ;
+- chaque exécution d'une instruction de la boucle interne a son propre niveau de cache : sur 16
+  lectures en chaîne par ligne dont une seule va en L2, 138,9 cycles simulés, 140 mesurés
+  (Golden Cove).
 
 `a += n` sur un pointeur typé, `n` variable, avance de `n` éléments en une instruction
 (`lea a, [a + n*4]`).

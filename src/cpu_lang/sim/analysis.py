@@ -5,7 +5,6 @@ from __future__ import annotations
 import dataclasses
 import math
 from collections import Counter
-from collections.abc import Callable
 from dataclasses import dataclass, field
 
 from cpu_lang import isa
@@ -18,7 +17,7 @@ from cpu_lang.sim.frontend import Source, Way
 from cpu_lang.sim.interp import Execution, InterpError, execute
 from cpu_lang.sim.layout import Layout, LayoutError, code_layout
 from cpu_lang.sim.lower import LoweredInstr, Uop, UopKind, lower_body
-from cpu_lang.sim.pipeline import Forwards, LoadLatency, SimResult, Walks, simulate
+from cpu_lang.sim.pipeline import Forwards, LoadLatency, SerialCost, SimResult, Walks, simulate
 from cpu_lang.syntax import Expect
 from cpu_lang.uarch.model import Uarch
 
@@ -598,17 +597,19 @@ def attempts(ua: Uarch, threads: int) -> float:
 
 def _serial_cost(
     body: list[LoweredInstr], instrs: list[IrInstr], ua: Uarch, prof: memory.MemoryProfile, held: float = 0.0
-) -> Callable[[int, int, int], int]:
+) -> SerialCost:
     position = {id(instr): k for k, instr in enumerate(instrs)}
     first_instr = [position[id(li.instrs[0])] for li in body]
     is_cas = [li.instrs[0].mnemonic in CAS for li in body]
     takes = [li.instrs[0].section == "acquire" for li in body]
 
-    def cost(it: int, idx: int, serial: int) -> int:
+    def cost(it: int, idx: int, rank: int, serial: int) -> int:
         k = first_instr[idx]
-        if not prof.is_contended(it, k):
+        if not prof.is_contended(it, k, rank):
             return serial
-        return _contended(serial, ua, prof, cas=is_cas[idx], reload=prof.is_reloaded(it, k), lock=takes[idx], held=held)
+        return _contended(
+            serial, ua, prof, cas=is_cas[idx], reload=prof.is_reloaded(it, k, rank), lock=takes[idx], held=held
+        )
 
     return cost
 
@@ -679,9 +680,9 @@ def _load_latency(
     first_instr = [position[id(li.instrs[0])] for li in body]
     vector = [any(isinstance(o, RegOp) and o.info.cls is RegClass.VEC for o in li.instrs[0].operands) for li in body]
 
-    def latency(it: int, idx: int) -> int:
+    def latency(it: int, idx: int, rank: int) -> int:
         k = first_instr[idx]
-        return memory.load_latency(ua, prof.level_of(it, k), vector[idx]) + prof.extra(it, k)
+        return memory.load_latency(ua, prof.level_of(it, k, rank), vector[idx]) + prof.extra(it, k, rank)
 
     return latency
 
@@ -690,7 +691,7 @@ def _walks(body: list[LoweredInstr], instrs: list[IrInstr], prof: memory.MemoryP
     """Each dynamic load of the pipeline whose translation walks the page table."""
     position = {id(instr): k for k, instr in enumerate(instrs)}
     first_instr = [position[id(li.instrs[0])] for li in body]
-    return lambda it, idx: prof.walks(it, first_instr[idx])
+    return lambda it, idx, rank: prof.walks(it, first_instr[idx], rank)
 
 
 MAX_SAMPLED_INSTRS = 20_000  # instructions simulated in the pipeline (dynamic)
