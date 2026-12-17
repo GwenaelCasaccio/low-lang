@@ -8,6 +8,7 @@ address (structcalls.py).
 
 from __future__ import annotations
 
+import typing
 from collections.abc import Callable
 from dataclasses import dataclass, fields, is_dataclass, replace
 from typing import Any
@@ -51,10 +52,7 @@ def _function(f: s.Function, structs: set[str], errors: list[Error]) -> s.Functi
     return replace(f, body=_Rewriter(held, error).block(f.body))
 
 
-_STMTS = (
-    s.VarDecl, s.Instr, s.Assign, s.Label, s.Loop, s.If, s.ComptimeFor, s.ComptimeLet, s.Reduction,
-    s.ForEach, s.CallStmt, s.Return, s.While, s.For, s.Break, s.Continue, s.Assert, s.Match, s.Goto,
-)  # fmt: skip
+_STMTS: tuple[type, ...] = typing.get_args(s.Stmt.__value__)  # every kind of statement
 
 
 @dataclass
