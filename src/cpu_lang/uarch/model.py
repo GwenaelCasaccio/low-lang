@@ -147,6 +147,7 @@ class Uarch:
     # stack engine's offset folded back into rsp first (0: no cost measured)
     stack_sync_latency: int = 0
     lsd_taken_per_cycle: int = 0  # taken branches inside a turn the LSD follows per cycle (0: no limit)
+    lsd_jumps_per_cycle: int = 0  # ... with the jmps and the back-edge (they take no branch port)
     taken_branch_ports: frozenset[int] = frozenset()  # ports able to execute a taken branch (empty: any)
     mispredict_penalty: int = 15  # cycles from the resolution of a mispredicted branch to renaming the right path
     decode_clusters: int = 1  # independent decoder clusters (Gracemont: 2 x 3), switching at taken branches
