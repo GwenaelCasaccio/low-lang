@@ -1,4 +1,4 @@
-"""std.json (#429): its own tests, on both targets: against the definition, byte by byte."""
+"""std.json (#429, #430): its own tests, on both targets: against the definition, byte by byte."""
 
 from __future__ import annotations
 
@@ -21,4 +21,4 @@ needs_qemu = pytest.mark.skipif(
 def test_the_library_tests_pass(target: str) -> None:
     outcomes, diags, _ = testing.run(LIB / "std" / "json.cl", target=target)
     assert not [d for d in diags if d.level is Level.ERROR], diags
-    assert len(outcomes) == 3 and all(o.ok for o in outcomes), outcomes
+    assert len(outcomes) == 4 and all(o.ok for o in outcomes), outcomes
