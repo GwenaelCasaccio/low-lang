@@ -1461,6 +1461,24 @@ Un paramètre jamais modifié, appelé avec une constante (`above(a, n, 500)`), 
 constante : `cmp v, 500`. `examples/generators.cl` le vérifie avec `@same_as` : la boucle
 fusionnée coûte ce que coûte la boucle écrite à la main, sur Golden Cove et sur Gracemont.
 
+**Une pile dans le générateur** (#362). Un tableau de taille fixe traverse un `yield` : avec `next`, c'est
+un champ de la frame, lu et écrit sur place. Un parcours infixe d'arbre garde ainsi sa pile :
+
+```
+gen fn infix(root: ptr<Node>) -> u64 {
+    var stack: [ptr<Node>; 64]      // la hauteur de l'arbre, au plus : à garantir par l'appelant
+    ...
+    yield n[0].key
+```
+
+Cycles par nœud, arbre binaire aléatoire, mesurés sur Golden Cove avec les compteurs du processeur :
+
+| nœuds | `for (x in infix(root))` | `next(&g)` | à la main |
+|---|---|---|---|
+| 255 | 5,6 à 5,7 | 10,1 | 5,7 à 5,8 |
+| 4095 | 5,5 à 5,6 | 10,7 à 11,0 | 5,5 |
+| 262144 | 48 | 55 | 48 à 49 |
+
 **Reprendre plus tard : `next(&g)`.** Pour entrelacer deux générateurs, ou en garder un entre
 deux appels, l'appelant garde sa frame, une struct dans sa pile :
 

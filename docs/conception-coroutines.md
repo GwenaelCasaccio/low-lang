@@ -153,8 +153,9 @@ Une variable morte à chaque `yield` n'y est pas, et le titre le dit (`hors de l
 Les champs sont rangés du plus grand au plus petit, les paramètres d'abord, l'état à la fin.
 `a` et `i` ne vivent jamais en même temps et pourraient partager une place : ce n'est pas
 fait. Une variable dont on prend l'adresse (`&x`) et qui traverse un `yield` est refusée : son
-adresse ne survivrait pas à la reprise. Un tableau qui traverse un `yield` aussi : la frame ne
-garde que des scalaires.
+adresse ne survivrait pas à la reprise. Un tableau de taille fixe qui traverse un `yield` est un
+champ de la frame (#362), après l'état : il est lu et écrit sur place, jamais copié, et son adresse
+tient d'un `next` à l'autre. Une tranche est refusée.
 
 ## Ce qui est refusé
 
