@@ -144,15 +144,19 @@ def _made(lines: list[str]) -> list[str]:
     return [x for x in lines if re.match(r"set|cset", x)]
 
 
-@BOTH
-def test_the_results_do_not_change(tmp_path: Path, target: str) -> None:
+def _run(tmp_path: Path, source: str, target: str) -> None:
     machine = TARGETS[target]
     if shutil.which(machine.compiler) is None or not (machine.native or shutil.which(machine.emulator[0])):
         pytest.skip(f"pas de compilateur {target}")
     path = tmp_path / "b.cl"
-    path.write_text(SOURCE)
+    path.write_text(source)
     outcomes, *_ = testing.run(path, target=target)
     assert outcomes and all(o.ok for o in outcomes), outcomes
+
+
+@BOTH
+def test_the_results_do_not_change(tmp_path: Path, target: str) -> None:
+    _run(tmp_path, SOURCE, target)
 
 
 @BOTH
@@ -169,6 +173,88 @@ def test_the_reader_takes_the_condition() -> None:
     assert any(x.startswith("jge ") for x in x86["neg_if"])
     assert any(x.startswith("b.ge ") for x in arm["neg_if"])  # x86's opposite is jl, not this one's b.lt
     assert any(x.endswith(", hs") for x in arm["carry"])
+
+
+AFTER = """\
+import std.int
+
+fn other(a: u64) -> u64 {
+    return a * 3
+}
+fn four(a: u64, b: u64, c: u64, d: u64) -> u64 {
+    return a + b * 3 + c * 5 + d * 7
+}
+fn then_call(a: u64, b: u64) -> u64 {
+    var lt: bool = a < b
+    var r: u64 = select(lt, a, b)
+    return other(r) + 1
+}
+fn in_a_loop(a: u64, n: u64) -> u64 {
+    var s: u64 = 0
+    var i: u64 = 0
+    while (i < n) {
+        var lt: bool = s < a
+        if (lt) {
+            s += other(i)
+        }
+        i += 1
+    }
+    return s
+}
+fn then_tail(a: u64, b: u64) -> u64 {
+    var lt: bool = a < b
+    var r: u64 = select(lt, a, b)
+    return tail other(r)
+}
+fn result(a: u64, b: u64) -> u64 {
+    var lt: bool = a < b
+    return select(lt, a, b) + 1
+}
+fn uses_result(a: u64, b: u64, c: u64) -> u64 {
+    var lt: bool = a < b
+    c = select(lt, c, b)
+    return result(a, b) + c
+}
+fn passed(a: u64, b: u64) -> u64 {
+    var lt: bool = a < b
+    var r: u64 = select(lt, a, b)
+    return four(r, a, b, u64(lt))
+}
+
+test "calls" {
+    assert(then_call(4, 5) == 13)
+    assert(then_call(5, 4) == 13)
+    assert(in_a_loop(5, 4) == 9)
+    assert(then_tail(7, 6) == 18)
+    assert(uses_result(1, 2, 10) == 12)
+    assert(uses_result(2, 1, 10) == 3)
+    assert(passed(2, 3) == 2 + 6 + 15 + 7)
+    assert(passed(3, 2) == 2 + 9 + 10)
+}
+"""
+
+
+@BOTH
+@pytest.mark.parametrize("name", ["then_call", "in_a_loop", "then_tail", "uses_result"])
+def test_a_call_later_does_not_keep_the_bool(name: str, target: str) -> None:
+    assert not _made(_asm(AFTER, target)[name]), _asm(AFTER, target)[name]
+
+
+@BOTH
+def test_a_bool_passed_to_a_call_is_kept(tmp_path: Path, target: str) -> None:
+    assert len(_made(_asm(AFTER, target)["passed"])) == 1
+    _run(tmp_path, AFTER, target)
+
+
+@BOTH
+def test_the_library_has_no_useless_bool(target: str) -> None:
+    """std.int: a function with one result does not return its bool in the second register."""
+    source = "import std.int\nfn f(a: i8, b: i8) -> i8 {\n    return saturating_add(i8, a, b)\n}\n"
+    for name, lines in _asm(source, target).items():
+        for k, line in enumerate(lines):
+            if m := re.match(r"set\w+ (\w+)|cset (\w+)", line):
+                reg = (m[1] or m[2]).removesuffix("l").removesuffix("b").lstrip("wx")
+                assert any(reg in x for x in lines[k + 1 :]), (name, lines)
 
 
 @BOTH

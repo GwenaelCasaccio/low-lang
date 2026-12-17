@@ -2578,7 +2578,7 @@ def lower(
     fn.out[:] = _tail_epilogues(fn.out, epilogue)  # in place: the list is the body of the IrFunction
     if frame == 0:
         _direct_returns(fn.out, f".L{f.name}_ret")
-    boolflags.reuse(fn.out, a64=True)
+    boolflags.reuse(f, fn.out, signatures, a64=True)
     if fn.trap_used:  # the overflow trap: SIGTRAP
         fn.place(f".L{f.name}_overflow")
         fn.emit("brk", ImmOp(1))

@@ -5,19 +5,22 @@
 those of the first still hold: `cmp b, 0 ; cmovl`. The second comparison goes; the bool too, when
 nothing else reads it. The same for the bool of add_overflow (`add ; jc`).
 
-Only generated instructions change, never one written in the source. What is not known (an
-instruction, a label out of the function) counts as reading everything: the code stays.
+Only generated instructions change, never one written in the source. A call reads the registers of
+its arguments; what is not known (an x86 instruction without a model, a jump out of the function)
+reads every register: the bool stays, unless it is written again before.
 """
 
 from __future__ import annotations
 
 import dataclasses
 from collections.abc import Iterable, Iterator
+from itertools import pairwise
 
-from cpu_lang import calls, isa
+from cpu_lang import calls, exprs, isa
+from cpu_lang import syntax as s
 from cpu_lang.ir import ImmOp, IrInstr, IrLabel, IrLoop, IrNode, LabelOp, MemOp, RegOp
-from cpu_lang.registers import FLAGS, RegClass
-from cpu_lang.target import AARCH64, X86_64
+from cpu_lang.registers import A64_REGISTERS, FLAGS, REGISTERS, RegClass, reg_info
+from cpu_lang.target import AARCH64, X86_64, Target
 
 _PAIRS = [("o", "no"), ("b", "ae"), ("e", "ne"), ("be", "a"), ("s", "ns"), ("p", "np"), ("l", "ge"), ("le", "g")]
 _PAIRS_A64 = [("eq", "ne"), ("hs", "lo"), ("mi", "pl"), ("vs", "vc"), ("hi", "ls"), ("ge", "lt"), ("gt", "le")]
@@ -81,8 +84,9 @@ _A64_RESULT = frozenset(
 _A64_LOADS = frozenset({"ldr", "ldrb", "ldrh", "ldrsb", "ldrsh", "ldrsw"})
 _A64_PLAIN = frozenset({"str", "strb", "strh", "stp", "ldp", "movk", "prfm"}) | _A64_LOADS  # no flags
 
-# `ALL`: every register and the flags (the reader is not known)
-ALL = "*"
+# every register and the flags: what a reader that is not known may read
+_EVERY = frozenset({i.canonical for i in (*REGISTERS.values(), *A64_REGISTERS.values())} | {FLAGS})
+_OUT = ""  # a jump to a place not known (no label has this name)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -93,12 +97,61 @@ class _Effect:
     flags: bool  # the flags may be written
 
 
-_UNKNOWN = _Effect(frozenset({ALL}), frozenset(), frozenset({ALL}), flags=True)
+_UNKNOWN = _Effect(_EVERY, frozenset(), _EVERY, flags=True)
 
 
-def _effect(i: IrInstr, results: frozenset[str], *, a64: bool) -> _Effect:
+def _integers(params: Iterable[s.Param]) -> int | None:
+    """How many of them arrive in integer registers; None when one names its register itself."""
+    kinds = [exprs.type_of(p.kind) if p.pin is None else None for p in params]
+    return None if None in kinds else sum(1 for t in kinds if t is not None and t.cls is RegClass.GPR)
+
+
+def _passed(i: IrInstr, signatures: dict[str, s.Function], target: Target) -> frozenset[str]:
+    """The argument registers a call reads: those of its signature, all of them when it is not known,
+    variadic, or when the call is written by hand."""
+    to = i.operands[0] if i.operands else None
+    callee = signatures.get(to.label) if isinstance(to, LabelOp) else None
+    if callee is None or callee.variadic or not i.origin or (n := _integers(callee.params)) is None:
+        return target.arg_regs
+    return frozenset(target.arg_gpr[:n])
+
+
+def _given(i: IrInstr, signatures: dict[str, s.Function], target: Target) -> frozenset[str]:
+    """The integer registers a call writes its result in, when its signature says so."""
+    to = i.operands[0] if i.operands else None
+    callee = signatures.get(to.label) if isinstance(to, LabelOp) and i.mnemonic in isa.CALLS else None
+    if callee is None or callee.ret is None:
+        return frozenset()
+    kinds = [exprs.type_of(k) for k in exprs.ret_kinds(callee.ret) or [callee.ret]]
+    n = sum(1 for t in kinds if t is not None and t.cls is RegClass.GPR)
+    return frozenset((("x0", "x1") if target is AARCH64 else ("rax", "rdx"))[:n])
+
+
+def _results(f: s.Function, target: Target) -> frozenset[str]:
+    """The registers f returns its result in, for its caller; both of a pair when instructions written
+    by hand may leave one there."""
+    first, second = ("x0", "x1") if target is AARCH64 else ("rax", "rdx")
+    if any(isinstance(st, s.Instr) for st in exprs.walk(f.body)):
+        return frozenset({first, second})
+    if f.ret is None:
+        return frozenset()
+    t = exprs.type_of(f.ret)
+    if t is None:  # (u64, bool), or a struct
+        return frozenset({first, second})
+    return frozenset({first} if t.cls is RegClass.GPR else ())
+
+
+def _effect(i: IrInstr, results: frozenset[str], signatures: dict[str, s.Function], *, a64: bool) -> _Effect:
     if i.tail or i.mnemonic in isa.CALLS or i.mnemonic in isa.SYSCALLS:
-        return _UNKNOWN
+        # its arguments, the address of an indirect call. It writes its result; what else it
+        # writes is left aside: a variable may stay in a register it is known not to write
+        target = AARCH64 if a64 else X86_64
+        passed = target.syscall_regs if i.mnemonic in isa.SYSCALLS else _passed(i, signatures, target)
+        named = {o.info.canonical for o in i.operands if isinstance(o, RegOp)}
+        named |= {r for o in i.operands if isinstance(o, MemOp) for r in _address(o)}
+        given = _given(i, signatures, target)
+        after = results if i.tail else frozenset()  # it returns to our caller
+        return _Effect(frozenset({*passed, *named, *after}), frozenset({FLAGS}) | given, _EVERY, flags=True)
     if i.mnemonic == "ret":
         return _Effect(results, frozenset(), frozenset(), flags=False)
     return _effect_a64(i) if a64 else _effect_x86(i)
@@ -106,7 +159,7 @@ def _effect(i: IrInstr, results: frozenset[str], *, a64: bool) -> _Effect:
 
 def _effect_x86(i: IrInstr) -> _Effect:
     sem = isa.semantics(i.mnemonic)
-    if not sem.known or i.reads:
+    if not sem.known:
         return _UNKNOWN
     reads, writes = calls.reads_writes(i)
     if sem.reads_flags:
@@ -115,6 +168,10 @@ def _effect_x86(i: IrInstr) -> _Effect:
     if i.mnemonic in _X86_FLAGS:
         kills.add(FLAGS)
     return _Effect(frozenset(reads), frozenset(kills), frozenset(writes), flags=sem.writes_flags)
+
+
+def _address(mem: MemOp) -> set[str]:
+    return {info.canonical for r in mem.address_regs if (info := reg_info(r) or A64_REGISTERS.get(r)) is not None}
 
 
 def _effect_a64(i: IrInstr) -> _Effect:
@@ -128,7 +185,10 @@ def _effect_a64(i: IrInstr) -> _Effect:
             frozenset(reads | ({FLAGS} if m in isa.JCC_A64 else set())), frozenset(), frozenset(), flags=False
         )
     if m not in _A64_RESULT and m not in _A64_PLAIN and m not in _A64_FLAGS:
-        return _UNKNOWN
+        # no model, but aarch64 names every register an instruction uses: all read, maybe the flags too
+        named = {o.info.canonical for o in i.operands if isinstance(o, RegOp)}
+        named |= {r for o in i.operands if isinstance(o, MemOp) for r in _address(o)}
+        return _Effect(frozenset(named | {FLAGS}), frozenset(), frozenset(named), flags=True)
     results = 2 if m == "ldp" else int(m in _A64_RESULT or m in _A64_LOADS)
     for k, o in enumerate(i.operands):
         if isinstance(o, MemOp):
@@ -150,19 +210,22 @@ def _effect_a64(i: IrInstr) -> _Effect:
 class _Live:
     """What is read later, after each instruction of the function (by identity)."""
 
-    def __init__(self, nodes: list[IrNode], results: frozenset[str], *, a64: bool) -> None:
+    def __init__(
+        self, nodes: list[IrNode], results: frozenset[str], signatures: dict[str, s.Function], *, a64: bool
+    ) -> None:
         self.items = calls.flatten(nodes)
-        self.effects = {id(i): _effect(i, results, a64=a64) for i in self.items if isinstance(i, IrInstr)}
+        self.effects = {id(i): _effect(i, results, signatures, a64=a64) for i in self.items if isinstance(i, IrInstr)}
         self.after: dict[int, frozenset[str]] = {}
         succ, lost = self._successors()
         n = len(self.items)
         before: list[frozenset[str]] = [frozenset()] * (n + 1)
-        before[n] = frozenset({ALL})  # running past the end: not known
+        self._extended()
+        before[n] = _EVERY  # running past the end: not known
         changed = True
         while changed:
             changed = False
             for k in range(n - 1, -1, -1):
-                out = frozenset[str]().union(*(before[j] for j in succ[k])) | ({ALL} if lost[k] else frozenset())
+                out = frozenset[str]().union(*(before[j] for j in succ[k])) | (_EVERY if lost[k] else frozenset())
                 i = self.items[k]
                 if isinstance(i, IrInstr):
                     self.after[id(i)] = out
@@ -170,6 +233,17 @@ class _Live:
                     out = (out - e.kills) | e.reads
                 if out != before[k]:
                     before[k], changed = out, True
+
+    def _extended(self) -> None:
+        """setl al then movzx eax, al: al written keeps the rest of rax, which the movzx drops; the
+        two together read nothing of the old rax."""
+        for i, n in pairwise(self.items):
+            if not (isinstance(i, IrInstr) and isinstance(n, IrInstr) and i.mnemonic.startswith("set")):
+                continue
+            reg = _gpr(i.operands[0])
+            if reg is not None and n.mnemonic == "movzx" and {_gpr(o) for o in n.operands} == {reg}:
+                e = self.effects[id(i)]
+                self.effects[id(i)] = dataclasses.replace(e, reads=e.reads - {reg}, kills=e.kills | {reg})
 
     def _successors(self) -> tuple[list[list[int]], list[bool]]:
         """For each item the next ones, and whether it may also go where this does not see."""
@@ -182,28 +256,30 @@ class _Live:
             if isinstance(i, IrInstr):
                 if i.table is not None:
                     to, falls = list(i.table.targets), False
+                elif i.tail:
+                    falls = False
                 elif i.mnemonic in isa.JUMPS or i.mnemonic in isa.BRANCHES:
-                    to = [o.label for o in i.operands if isinstance(o, LabelOp)] or [ALL]
+                    to = [o.label for o in i.operands if isinstance(o, LabelOp)] or [_OUT]
                     falls = i.mnemonic in isa.BRANCHES
                 elif i.mnemonic in ("ret", "ud2", "brk"):
                     falls = False
                 elif i.mnemonic == "br":
-                    to, falls = [ALL], False
+                    to, falls = [_OUT], False
             succ.append([labels[t] for t in to if t in labels] + ([k + 1] if falls else []))
             lost.append(any(t not in labels for t in to))
         return succ, lost
 
     def dead(self, what: str, after: IrInstr) -> bool:
-        return not {what, ALL} & self.after[id(after)]
+        return what not in self.after[id(after)]
 
     def keeps_flags(self, i: IrInstr) -> bool:
         return not self.effects[id(i)].flags
 
     def reads(self, what: str, i: IrInstr) -> bool:
-        return bool({what, ALL} & self.effects[id(i)].reads)
+        return what in self.effects[id(i)].reads
 
     def writes(self, what: str, i: IrInstr) -> bool:
-        return bool({what, ALL} & self.effects[id(i)].writes)
+        return what in self.effects[id(i)].writes
 
 
 def _made(i: IrNode) -> bool:
@@ -394,15 +470,21 @@ def _candidate(nodes: list[IrNode]) -> bool:
     )
 
 
-def reuse(nodes: list[IrNode], saved: Iterable[str] = (), *, a64: bool = False) -> list[IrInstr]:
-    """The body of a function, changed in place. `saved`: the registers its epilogue, not there yet,
+def reuse(
+    f: s.Function,
+    nodes: list[IrNode],
+    signatures: dict[str, s.Function],
+    saved: Iterable[str] = (),
+    *,
+    a64: bool = False,
+) -> list[IrInstr]:
+    """The body of f, changed in place. `saved`: the registers its epilogue, not there yet,
     gives back to the caller. Returns the setcc / cset removed: their variable is nowhere."""
     if not any(_candidate(b) for b in _lists(nodes)):
         return []
     target = AARCH64 if a64 else X86_64
-    second = {"x1"} if a64 else {"rdx"}  # a struct in two registers
-    results = frozenset(target.return_regs | second) | (frozenset(target.callee_saved) - frozenset(saved))
-    live = _Live(nodes, results, a64=a64)
+    results = _results(f, target) | (frozenset(target.callee_saved) - frozenset(saved))
+    live = _Live(nodes, results, signatures, a64=a64)
     gone: list[IrInstr] = []
     for body in list(_lists(nodes)):
         if _candidate(body):
