@@ -83,3 +83,27 @@ def test_sroa_keeps_the_pointer_in_a_register() -> None:
 def test_a_field_that_is_not_a_pointer() -> None:
     _, errors = build(f"{HEAD}fn f() -> u64 {{\nvar it: It\nit.i = 1\nreturn it.i[0]\n}}\n")
     assert "n'est pas un pointeur" in errors[0]
+
+
+@pytest.mark.parametrize(("above", "start", "end"), [("", "overflow(check) {", "}"), ("@opt(try(licm))", "", "")])
+def test_a_struct_result_after_an_annotation(above: str, start: str, end: str) -> None:
+    """The body starts with a mark, not a plain statement: it is a body all the same."""
+    source = """
+struct Pair { a: u64, b: u64 , c: u64 }
+fn pair(a: u64) -> Pair {
+    var p: Pair
+    p.a = a
+    p.b = 2
+    p.c = 3
+    return p
+}
+%s
+fn f(a: u64) -> u64 {
+    %s
+    var p: Pair = pair(a)
+    return p.a + p.c
+    %s
+}
+"""
+    _, errors = build(source % (above, start, end))
+    assert not errors

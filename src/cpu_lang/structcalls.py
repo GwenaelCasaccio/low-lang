@@ -18,6 +18,7 @@ registers): an `extern fn` (module.externs, not rewritten) with a struct by valu
 
 from __future__ import annotations
 
+import typing
 from collections.abc import Callable
 from dataclasses import dataclass, field, fields, is_dataclass, replace
 from typing import Any
@@ -268,7 +269,4 @@ def _nodes(node: Any, *, blocks: bool = True) -> list[Any]:
     return out
 
 
-_STMTS = (
-    s.VarDecl, s.Instr, s.Assign, s.Label, s.Loop, s.If, s.ComptimeFor, s.ComptimeLet, s.Reduction,
-    s.ForEach, s.CallStmt, s.Return, s.While, s.For, s.Break, s.Continue, s.Assert, s.Match, s.Goto,
-)  # fmt: skip
+_STMTS: tuple[type, ...] = typing.get_args(s.Stmt.__value__)  # every kind of statement
