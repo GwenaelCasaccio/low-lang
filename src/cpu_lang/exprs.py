@@ -325,6 +325,50 @@ def rotation(e: s.BinOp, t: Type) -> tuple[s.Name, int] | None:
     return None
 
 
+def turning(e: s.Expr, width: int) -> tuple[s.Name, s.Name, str] | None:
+    """(x, k, "rol" or "ror") for `(x << (k & 63)) | (x >> ((64 - k) & 63))` (either way round, 31 and
+    32 on 32 bits): x rotated by k modulo its width, what rol and rorv compute."""
+    if not (isinstance(e, s.BinOp) and e.op == "|"):
+        return None
+
+    def count(c: s.Expr) -> s.Name | None:
+        """k, of `k` or `u32(k)`: its low bits are those of k."""
+        while isinstance(c, s.Convert) and (t := type_of(c.kind)) is not None and t.cls is RegClass.GPR:
+            c = c.arg
+        return c if isinstance(c, s.Name) else None
+
+    def masked(c: s.Expr) -> s.Expr | None:
+        return c.lhs if isinstance(c, s.BinOp) and c.op == "&" and c.rhs == s.Imm(width - 1) else None
+
+    for main, other in ((e.lhs, e.rhs), (e.rhs, e.lhs)):
+        match main, other:
+            case (
+                s.BinOp("<<" | ">>" as op, s.Name(a), by),
+                s.BinOp("<<" | ">>" as back, s.Name(b), rest),
+            ) if a == b and op != back:
+                k, left = masked(by), masked(rest)
+                if k is None or not (isinstance(left, s.BinOp) and left.op == "-" and left.lhs == s.Imm(width)):
+                    continue
+                inner = masked(left.rhs)
+                n = count(k)
+                if n is not None and n == count(left.rhs if inner is None else inner):
+                    return s.Name(a), n, "rol" if op == "<<" else "ror"
+    return None
+
+
+def _counts(node: object) -> Iterator[str]:
+    """The counts of the rotations by a variable in an expression."""
+    if isinstance(node, s.BinOp) and (found := turning(node, 64) or turning(node, 32)) is not None:
+        yield found[1].ident
+        return
+    if isinstance(node, tuple):
+        for item in node:
+            yield from _counts(item)
+    elif dataclasses.is_dataclass(node) and not isinstance(node, (Type, type)):
+        for field in dataclasses.fields(node):
+            yield from _counts(getattr(node, field.name))
+
+
 def fold_constant(e: s.BinOp) -> s.Expr:
     """`HEAP_SMALL / size_of(T)` once size_of is a number: one constant, not a udiv at run time.
     Only what every integer type computes alike: operands and result from 0 to 2^63.
@@ -540,6 +584,7 @@ def magic_divisor_signed(d: int, width: int) -> tuple[int, int]:
     raise ValueError(d)
 
 
+COUNT_REG = "rcx"  # rol r, cl: the only register that can hold the count of a rotation
 DIV_REGS = frozenset({"rax", "rdx"})  # div / idiv: dividend in rdx:rax, quotient in rax, remainder in rdx
 
 
@@ -1055,6 +1100,15 @@ def allocate(
         lo, hi = span(name)
         return frozenset().union(*(live.taken_at.get(d, DIV_REGS) for d in live.divs if lo <= d <= hi))
 
+    def off_count(name: str) -> bool:
+        """Live at a rotation by another variable: better not in rcx, where rol wants the count."""
+        if live is None or not live.turns:
+            return False
+        lo, hi = span(name)
+        return any(lo <= at <= hi and by != {name} for at, by in live.turns)
+
+    counting = {n for _, by in live.turns for n in by} if live is not None else set()
+
     places = arg_locations(f.params)  # System V: the n-th integer argument is in ABI_GPR[n]
     taken: dict[RegClass, list[tuple[str, str]]] = {RegClass.GPR: [], RegClass.VEC: []}  # (variable, register)
     for p in f.params:
@@ -1072,6 +1126,7 @@ def allocate(
         if (
             (crosses_call(p.name) and canonical in crossed(p.name))
             or canonical in at_div(p.name)
+            or (canonical == COUNT_REG and off_count(p.name))
             or p.name in addressed
         ):
             out.entry_moves[p.name] = abi  # a call or a div would overwrite it: copied elsewhere at the entry
@@ -1134,6 +1189,10 @@ def allocate(
             used = {r for _, r in holders}
             ok = [c for c in regs if c not in forbid]
             hint = hints.get(n, {}).get(cls)
+            if cls is RegClass.GPR and off_count(n):
+                ok = [c for c in ok if c != COUNT_REG] or ok
+            elif cls is RegClass.GPR and n in counting:
+                hint = COUNT_REG
             if n in copies:
                 hint = next((r for other, r in holders if other == copies[n]), hint)
             reg = (hint if hint in ok else None) or next((c for c in ok if c not in used), None) or next(iter(ok), None)
@@ -1475,6 +1534,8 @@ class LiveRanges:
     # typed calls in a @cold block: (position, callee, statement id). Not in `calls`: a variable
     # may live across one in a register it writes; that call alone saves and restores it
     cold_calls: list[tuple[int, str, int]] = dataclasses.field(default_factory=list)
+    # rotations by a variable (rol r, cl): their position, and the variables that count
+    turns: list[tuple[int, frozenset[str]]] = dataclasses.field(default_factory=list)
 
 
 def int_divisions(f: s.Function) -> list[s.Assign | s.VarDecl]:
@@ -1661,6 +1722,7 @@ def live_ranges(f: s.Function, noreturn: frozenset[str] = frozenset()) -> LiveRa
     taken_at: dict[int, frozenset[str]] = {}
     cold_calls: list[tuple[int, str, int]] = []
     cold = 0  # depth of @cold blocks around the statement
+    turns: list[tuple[int, frozenset[str]]] = []
 
     def call_at(callee: str, st: s.Stmt) -> None:
         if cold:
@@ -1673,6 +1735,8 @@ def live_ranges(f: s.Function, noreturn: frozenset[str] = frozenset()) -> LiveRa
         nonlocal pos, ids, cold
         for st in stmts:
             positions[id(st)] = pos
+            if isinstance(st, (s.VarDecl, s.Assign, s.Return)) and (by := frozenset(_counts(st))):
+                turns.append((pos, by))
             match st:
                 case s.Label(name=name):
                     placed.add(name)
@@ -1781,7 +1845,7 @@ def live_ranges(f: s.Function, noreturn: frozenset[str] = frozenset()) -> LiveRa
                     lo, hi = min(lo, start), max(hi, end)
                     changed = True
         ranges[n] = (lo, hi)
-    return LiveRanges(ranges, calls, callees, divs, positions, taken_at, cold_calls)
+    return LiveRanges(ranges, calls, callees, divs, positions, taken_at, cold_calls, turns)
 
 
 def usage(f: s.Function) -> dict[str, float]:
@@ -2919,7 +2983,51 @@ class Lowerer:
         finally:
             self.type = outer
 
+    def turn(self, e: s.BinOp, t: RegOp) -> bool:
+        """A rotation by a variable: rol t, cl. Two micro-operations on the P-core, one on the E-core,
+        one rotation per cycle on both (measured), against nine instructions and 3.5 cycles for the
+        two shifts. Not when rcx holds something else (False: the two shifts)."""
+        ty = self.type
+        if ty.signed or ty.cls is not RegClass.GPR or ty.pointee is not None or self.checks("-"):
+            return False
+        if ty.width not in (32, 64) or (found := turning(e, ty.width)) is None:
+            return False
+        x, k, way = found
+        kt = self.fn.var_type(k.ident, self.line)
+        if self.fn.var_type(x.ident, self.line) != ty or kt is None or kt.cls is not RegClass.GPR:
+            return False
+        src, by = self.operand(x), self.operand(k)
+        if not (isinstance(src, RegOp) and isinstance(by, RegOp)):
+            return False
+
+        def view(r: str, bits: int = ty.width) -> RegOp:
+            return RegOp(sized(r, RegClass.GPR, bits))
+
+        tc, kc = t.info.canonical, by.info.canonical
+        taken = False
+        if COUNT_REG not in (tc, kc):
+            if not self.fn.take(COUNT_REG):
+                return False
+            taken = True
+        out = self.temp() if tc == COUNT_REG else t  # the count is there: rotated elsewhere
+        to = out.info.canonical
+        if to == kc:  # k = rotl(x, k): the count read first
+            self.raw("mov", view(COUNT_REG, 32), view(kc, 32))
+        if to != src.info.canonical:
+            self.raw("mov", view(to), view(src.info.canonical))
+        if COUNT_REG != kc != to:
+            self.raw("mov", view(COUNT_REG, 32), view(kc, 32))
+        self.raw(way, view(to), view(COUNT_REG, 8))
+        if taken:
+            self.fn.release(COUNT_REG)
+        if to != tc:
+            self.raw("mov", view(tc), view(to))
+            self.release(out)
+        return True
+
     def int_binop(self, e: s.BinOp, t: RegOp) -> None:
+        if self.turn(e, t):
+            return
         lhs, rhs = e.lhs, e.rhs
         tc = t.info.canonical
         if tc in self.reads(rhs):

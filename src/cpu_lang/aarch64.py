@@ -883,6 +883,29 @@ class _Fn:
             self.normalize(v.reg, to)
         return v
 
+    def turn(self, e: s.BinOp, t: Type, dest: str | None) -> _Val | None:
+        """A rotation by a variable: ror x9, x0, x1 (rorv); to the left, by the opposite count."""
+        if t.signed or t.cls is not RegClass.GPR or t.pointee is not None or self.checking("-", t):
+            return None
+        if t.width not in (32, 64) or (found := exprs.turning(e, t.width)) is None:
+            return None
+        x, k, way = found
+        kt = self.types.get(k.ident)
+        if self.types.get(x.ident) != t or kt is None or kt.cls is not RegClass.GPR:
+            return None
+        view = _w if t.width == 32 else (lambda r: r)
+        a, by = self.value(x, t), self.value(k, kt)
+        count = by.reg
+        if way == "rol":  # only the low bits of the count are read: -k is 64 - k
+            count = self.temp()
+            self.emit("sub", RegOp(view(count)), RegOp(view("xzr")), RegOp(view(by.reg)))
+            self.release(_Val(count, True))
+        self.release(a)
+        self.release(by)
+        out = dest or self.temp()
+        self.emit("ror", RegOp(view(out)), RegOp(view(a.reg)), RegOp(view(count)))
+        return _Val(out, dest is None)
+
     def binop(self, op: str, lhs: s.Expr, rhs: s.Expr, t: Type, dest: str | None) -> _Val:
         if isinstance(rhs, s.FnCall) or (isinstance(lhs, s.FnCall) and not _plain(rhs)):
             raise _not_yet(self.line, "un appel au milieu d'une expression")
@@ -919,6 +942,8 @@ class _Fn:
             width = _w if t.width == 32 else (lambda r: r)  # a w register: the upper half cleared
             self.emit("ror", RegOp(width(out)), RegOp(width(a.reg)), ImmOp(turned[1]))
             return _Val(out, dest is None)
+        if (turn := self.turn(s.BinOp(op, lhs, rhs), t, dest)) is not None:
+            return turn
         if _small(op, rhs) and isinstance(rhs, s.Imm):  # add x9, x19, #1 / lsl x9, x19, #3
             a = self.value(lhs, t)
             self.release(a)

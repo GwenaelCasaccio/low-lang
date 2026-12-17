@@ -109,6 +109,7 @@ NEOVERSE_N2 = Uarch(
                 "lsl",
                 "lsr",
                 "asr",
+                "ror",
                 "cmp",
                 "tst",
                 "cset",

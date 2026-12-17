@@ -231,6 +231,14 @@ fn dot(a: ptr, b: ptr, n: u64) {        // a → rdi, b → rsi, n → rdx (ABI 
   passe par un `bool` (`setcc`). Une comparaison ne s'écrit en argument que là. À préférer à un `if`
   quand le hasard décide (recherche binaire) ; un saut bien prédit coûte moins qu'un `cmov` sur la
   chaîne de dépendances. Pas encore sur des flottants (`vblendv`, `fcsel`).
+- **Rotation** : `rotl(T, x, k)`, `rotr(T, x, k)` (`std.int`), ou écrite
+  `(x << (k & 63)) | (x >> ((64 - k) & 63))` (31 et 32 sur un `u32`), est une instruction. Compte
+  constant : `rorx`, `ror`. Compte variable : `rol r, cl` sur x86, `ror` par un registre (`rorv`) sur
+  aarch64, après l'opposé du compte vers la gauche. `cl` est le seul registre possible : l'allocateur
+  en écarte les autres variables vivantes à cet endroit ; s'il est pris quand même, deux décalages.
+  Mesuré sur un i7-1260P, en chaîne : 1,07 cycle par rotation sur le P-core (2 micro-opérations) et
+  1,06 sur l'E-core, contre 3,5 et 2,1 pour les deux décalages et leurs masques. Sous
+  `overflow(check)`, l'expression écrite à la main reste telle quelle (`64 - k` y est vérifié).
 - **`splat(x)`** : un scalaire `f32`/`f64` copié dans toutes les voies (`vbroadcastss ymm, xmm`,
   ou depuis la mémoire si `x` est en pile : le port de load diffuse).
 - **Allocation** : les paramètres typés prennent les registres System V dans l'ordre ; les

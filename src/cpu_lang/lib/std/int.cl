@@ -15,7 +15,8 @@
 // Les bits à 1 : popcount(x), une instruction du langage.
 //
 // x86-64 n'a pas d'instruction pour bit_reverse : bswap, puis trois échanges par masques (bits,
-// paires, quartets). aarch64 : rbit. Une rotation d'un compte variable est faite de deux décalages.
+// paires, quartets). aarch64 : rbit. Une rotation de 32 ou 64 bits est une instruction, d'un compte
+// variable aussi (rol r, cl ; ror) ; de 8 ou 16 bits, deux décalages.
 
 import std.option
 

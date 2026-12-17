@@ -244,6 +244,17 @@ class _Fn:
         self.live_temps.add(free)
         return exprs.sized(free, cls, bits)
 
+    def take(self, reg: str) -> bool:
+        """This very register for an intermediate result, if nothing live is in it (given back by release)."""
+        if reg in self.live_temps or reg in self.alloc.reserved:
+            return False
+        if reg in self.owner:
+            if reg not in self._dead_here() | self.spare:
+                return False
+            self.lent.add(reg)
+        self.live_temps.add(reg)
+        return True
+
     def _dead_here(self) -> set[str]:
         """Registers of variables, none of which is live at the current statement."""
         if self.pos is None:
