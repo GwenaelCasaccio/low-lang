@@ -1,6 +1,8 @@
 // std.json : l'étage 1 d'un parseur JSON, les positions où commence chaque élément (#429),
 // et la vérification de l'UTF-8 (#430).
 
+import std.alloc
+import std.float
 import std.mem
 import std.option
 import std.utf8
@@ -20,6 +22,13 @@ enum JsonError: u8 {
     UnclosedString     // la dernière chaîne n'a pas de guillemet fermant
     ControlCharacter   // un octet sous 32 dans une chaîne : il s'écrit \n, \t, \u0000
     InvalidUtf8        // un octet qui n'est pas de l'UTF-8, ou un caractère coupé
+    Structure          // un signe manque ou n'est pas à sa place, ou le texte continue après la fin
+    TooDeep            // plus de 1023 tableaux et objets l'un dans l'autre
+    BadString          // un échappement qui n'existe pas, ou un demi-codet seul
+    BadNumber          // 01, 1., .5, +1, 1e400...
+    BigInteger         // un entier qui ne tient pas dans 64 bits
+    BadWord            // ni true, ni false, ni null
+    NoMemory           // le tas a refusé
 }
 
 // Deux fois chaque table de 16 (vpshufb ymm) ; puis le poids de chaque octet dans un masque (aarch64)
@@ -487,6 +496,20 @@ fn _json_blocks(p: ptr<u8>, i0: u64, n: u64, out: ptr<u32>, st: ptr<JsonState>) 
 /// écrit dans out la position de chaque signe { } [ ] : , et du premier octet de chaque chaîne (son
 /// guillemet), nombre, true, false ou null ; rend leur nombre. out : s.len + 16 places.
 /// L'UTF-8 est vérifié. Le reste ne l'est pas : ni l'ordre des éléments, ni ce que sont les nombres.
+// La longueur de s sans un caractère coupé à la fin, comme trim_partial_utf8 de simdjson
+fn _json_whole(s: slice<u8>) -> u64 {
+    var n: u64 = s.len
+    var k: u64 = 1
+    while (k <= 3 && k <= n) {
+        var c: u64 = u64(s[n - k])
+        if (c >= 256 - (128 >> k)) {                 // 192, 224, 240 : un début de k + 1 octets ou plus
+            return n - k
+        }
+        k += 1
+    }
+    return n
+}
+
 fn json_index(s: slice<u8>, out: ptr<u32>) -> Result<u64, JsonError> {
     var st: JsonState
     st.escaped = 0
@@ -511,19 +534,615 @@ fn json_index(s: slice<u8>, out: ptr<u32>) -> Result<u64, JsonError> {
     copy_u8(&room[32], &s.ptr[whole], s.len - whole)
     end = ptr<u32>(_json_blocks(ptr<u8>(u64(&room[32]) - whole), whole - 64, whole, end, &st))
     end = _json_write(st.bits, whole, end)
+    // l'ordre de simdjson : un caractère de contrôle, puis l'UTF-8, puis la chaîne pas fermée
+    if (st.control != 0) {
+        return Result.Err(JsonError.ControlCharacter)
+    }
     if (st.wrong != 0) {
-        return Result.Err(JsonError.InvalidUtf8)
+        var good: bool = 0
+        if (st.inside != 0) {                        // pas fermée : un caractère coupé à la fin ne compte pas
+            var kept: u64 = _json_whole(s)
+            good = utf8_valid(slice(s.ptr, kept))
+        }
+        if (!good) {
+            return Result.Err(JsonError.InvalidUtf8)
+        }
     }
     if (st.inside != 0) {
         return Result.Err(JsonError.UnclosedString)
-    }
-    if (st.control != 0) {
-        return Result.Err(JsonError.ControlCharacter)
     }
     if (u64(end) == u64(out)) {
         return Result.Err(JsonError.Empty)
     }
     return Result.Ok((u64(end) - u64(out)) >> 2)
+}
+
+// --- l'étage 2 : la bande ---------------------------------------------------------------------
+// Un mot de 64 bits par élément, son genre dans l'octet du haut, au format de simdjson :
+//   r        début : la longueur de la bande ; fin : 0
+//   { [      la place d'après le } ou le ] (32 bits), et le nombre d'éléments (24 bits, plafonné)
+//   } ]      la place du { ou du [
+//   "        où commence la chaîne dans text : sa longueur (u32), ses octets, un 0
+//   l u d    i64, u64, f64 : la valeur est le mot suivant
+//   t f n    true, false, null
+
+struct JsonDoc {
+    tape: ptr<u64>
+    text: ptr<u8>
+    marks: ptr<u32>
+    room: u64          // le plus long texte que ces trois tableaux acceptent
+    len: u64           // les mots écrits dans tape
+}
+
+@comptime
+fn _json_escape_of(c: u64) -> u64 {
+    if (c == '"' || c == 92 || c == '/') {
+        return c
+    }
+    if (c == 'b') {
+        return 8
+    }
+    if (c == 'f') {
+        return 12
+    }
+    if (c == 'n') {
+        return 10
+    }
+    if (c == 'r') {
+        return 13
+    }
+    if (c == 't') {
+        return 9
+    }
+    return 0
+}
+
+@comptime
+fn _json_hex_of(c: u64) -> u64 {
+    if (c >= '0' && c <= '9') {
+        return c - '0'
+    }
+    if (c >= 'a' && c <= 'f') {
+        return c - 'a' + 10
+    }
+    if (c >= 'A' && c <= 'F') {
+        return c - 'A' + 10
+    }
+    return 255
+}
+
+// 1 : cet octet peut suivre un nombre ou un mot
+@comptime
+fn _json_ends_of(c: u64) -> u64 {
+    if (c == ' ' || c == 9 || c == 10 || c == 13) {
+        return 1
+    }
+    if (c == ',' || c == ':' || c == '[' || c == ']' || c == '{' || c == '}') {
+        return 1
+    }
+    return 0
+}
+
+const _JSON_ESCAPE: [u8; 256] = |i| _json_escape_of(i)
+const _JSON_HEX: [u8; 256] = |i| _json_hex_of(i)
+const _JSON_ENDS: [u8; 256] = |i| _json_ends_of(i)
+
+@inline
+fn _json_step() -> u64 for x86_64 {
+    return 32
+}
+
+@inline
+fn _json_step() -> u64 for aarch64 {
+    return 16
+}
+
+// La place du premier bit d'un masque de _json_special
+@inline
+fn _json_first(m: u64) -> u64 for x86_64 {
+    var k: u64
+    tzcnt k, m
+    return k
+}
+
+@inline
+fn _json_first(m: u64) -> u64 for aarch64 {
+    var k: u64
+    rbit k, m
+    clz k, k
+    return k >> 2
+}
+
+// Copie un vecteur de src vers dst ; ses guillemets et ses barres obliques inverses
+@inline
+fn _json_special(src: ptr<u8>, dst: ptr<u8>) -> (u64, u64) for x86_64 {
+    var c: u8 = 34
+    var quotes: u8x32 = splat(c)
+    c = 92
+    var bars: u8x32 = splat(c)
+    var v: u8x32 = src[0]
+    dst[0] = v
+    vpcmpeqb quotes, quotes, v
+    vpcmpeqb bars, bars, v
+    var q: u64
+    var b: u64
+    vpmovmskb q, quotes
+    vpmovmskb b, bars
+    return (q, b)
+}
+
+@inline
+fn _json_special(src: ptr<u8>, dst: ptr<u8>) -> (u64, u64) for aarch64 {
+    var c: u8 = 34
+    var quotes: u8x16 = splat(c)
+    c = 92
+    var bars: u8x16 = splat(c)
+    var v: u8x16 = src[0]
+    dst[0] = v
+    cmeq quotes, quotes, v
+    cmeq bars, bars, v
+    shrn quotes, quotes, 4
+    shrn bars, bars, 4
+    var q: u64
+    var b: u64
+    fmov q, quotes
+    fmov b, bars
+    return (q, b)
+}
+
+// Quatre chiffres hexadécimaux ; 65536 ou plus si l'un n'en est pas un
+fn _json_hex4(p: ptr<u8>) -> u64 {
+    var a: u64 = u64(_JSON_HEX[p[0]])
+    var b: u64 = u64(_JSON_HEX[p[1]])
+    var c: u64 = u64(_JSON_HEX[p[2]])
+    var d: u64 = u64(_JSON_HEX[p[3]])
+    if ((a | b | c | d) > 15) {
+        return 65536
+    }
+    return (a << 12) | (b << 8) | (c << 4) | d
+}
+
+// \uXXXX en src, ou deux de suite pour un caractère au-delà de U+FFFF : les octets lus (6 ou 12) et
+// écrits ; 0 lu : refusé
+fn _json_unicode(src: ptr<u8>, dst: ptr<u8>) -> (u64, u64) {
+    var c: u64 = _json_hex4(&src[2])
+    if (c >= 65536) {
+        return (0, 0)
+    }
+    if (c >= 55296 && c < 57344) {
+        if (c >= 56320 || src[6] != 92 || src[7] != 'u') {
+            return (0, 0)
+        }
+        var low: u64 = _json_hex4(&src[8])
+        if (low < 56320 || low >= 57344) {
+            return (0, 0)
+        }
+        c = ((c - 55296) << 10) + (low - 56320) + 65536
+        dst[0] = u8(240 | (c >> 18))
+        dst[1] = u8(128 | (c >> 12 & 63))
+        dst[2] = u8(128 | (c >> 6 & 63))
+        dst[3] = u8(128 | (c & 63))
+        return (12, 4)
+    }
+    if (c < 128) {
+        dst[0] = u8(c)
+        return (6, 1)
+    }
+    if (c < 2048) {
+        dst[0] = u8(192 | (c >> 6))
+        dst[1] = u8(128 | (c & 63))
+        return (6, 2)
+    }
+    dst[0] = u8(224 | (c >> 12))
+    dst[1] = u8(128 | (c >> 6 & 63))
+    dst[2] = u8(128 | (c & 63))
+    return (6, 3)
+}
+
+// La chaîne dont le contenu commence en src, sans échappements en dst ; l'adresse d'après son dernier
+// octet, 0 si un échappement est refusé. L'étage 1 a vu son guillemet fermant. Au-delà de last, le
+// texte se lit hop octets plus loin, dans une copie suivie d'espaces
+fn _json_string(src: ptr<u8>, dst: ptr<u8>, last: u64, hop: u64) -> u64 {
+    while (1) {
+        if (u64(src) > last) {
+            src = ptr<u8>(u64(src) + hop)
+            last = 0 - 1
+        }
+        var (q: u64, b: u64) = _json_special(src, dst)
+        if (((q - 1) & b) == 0 && q != 0) {          // un guillemet, aucune barre avant lui
+            return u64(dst) + _json_first(q)
+        }
+        if (b == 0) {
+            src = &src[_json_step()]
+            dst = &dst[_json_step()]
+        } else {
+            var k: u64 = _json_first(b)
+            src = &src[k]
+            dst = &dst[k]
+            if (src[1] == 'u') {
+                var (read: u64, wrote: u64) = _json_unicode(src, dst)
+                if (read == 0) {
+                    return 0
+                }
+                src = &src[read]
+                dst = &dst[wrote]
+            } else {
+                var c: u8 = _JSON_ESCAPE[src[1]]
+                if (c == 0) {
+                    return 0
+                }
+                dst[0] = c
+                src = &src[2]
+                dst = &dst[1]
+            }
+        }
+    }
+    return 0
+}
+
+// Le nombre en p, suivi d'un octet qui n'est pas un chiffre ; n octets se lisent. Deux mots écrits en
+// tape ; 0, ou l'erreur (plus 1)
+fn _json_number(p: ptr<u8>, n: u64, tape: ptr<u64>) -> u64 {
+    var neg: u64 = select(p[0] == '-', 1, 0)
+    var i: u64 = neg
+    var w: u64 = 0
+    var d: u64 = u64(p[i]) - 48
+    while (d <= 9) {
+        w = w * 10 + d
+        i += 1
+        d = u64(p[i]) - 48
+    }
+    var digits: u64 = i - neg
+    if (digits == 0 || (p[neg] == '0' && digits != 1)) {
+        return 1 + u64(JsonError.BadNumber)
+    }
+    if (p[i] == '.' || (p[i] | 32) == 'e') {
+        return tail _json_real(p, n, tape, i, w, neg)
+    }
+    if (digits >= 19) {
+        // 20 chiffres tiennent s'ils commencent par 1 et n'ont pas débordé ; 19 toujours, sauf le signe
+        if (digits > 20 || (digits == 20 && (neg != 0 || p[0] != '1' || w <= 9223372036854775807))) {
+            return 1 + u64(JsonError.BigInteger)
+        }
+        if (neg != 0 && w > 9223372036854775808) {
+            return 1 + u64(JsonError.BigInteger)
+        }
+    }
+    var kind: u64 = 7782220156096217088              // 'l'
+    if (neg == 0 && w > 9223372036854775807) {
+        kind = 8430738502437568512                   // 'u'
+    }
+    tape[0] = kind
+    tape[1] = (w ^ (0 - neg)) + neg
+    if (_JSON_ENDS[p[i]] == 0) {
+        return 1 + u64(JsonError.BadNumber)
+    }
+    return 0
+}
+
+// Un point ou un e en i ; les chiffres d'avant valent w
+fn _json_real(p: ptr<u8>, n: u64, tape: ptr<u64>, i: u64, w: u64, neg: u64) -> u64 {
+    var q: i64 = 0
+    var digits: u64 = i - neg
+    var d: u64
+    if (p[i] == '.') {
+        i += 1
+        var first: u64 = i
+        if (i + 8 <= n) {
+            var t: u64 = _float_load(&p[i]) ^ 3472328296227680304
+            if ((((t + 8536140394893047414) | t) & 9259542123273814144) == 0) {
+                w = w * 100000000 + _float_value8(t)
+                i += 8
+            }
+        }
+        d = u64(p[i]) - 48
+        while (d <= 9) {
+            w = w * 10 + d
+            i += 1
+            d = u64(p[i]) - 48
+        }
+        if (i == first) {
+            return 1 + u64(JsonError.BadNumber)
+        }
+        digits += i - first
+        q = i64(first) - i64(i)
+    }
+    if ((p[i] | 32) == 'e') {
+        i += 1
+        var minus: u64 = select(p[i] == '-', 1, 0)
+        if (p[i] == '-' || p[i] == '+') {
+            i += 1
+        }
+        var from: u64 = i
+        var x: u64 = 0
+        d = u64(p[i]) - 48
+        while (d <= 9) {
+            if (x < 100000000000000000) {            // au-delà, l'infini ou zéro de toute façon
+                x = x * 10 + d
+            }
+            i += 1
+            d = u64(p[i]) - 48
+        }
+        if (i == from) {
+            return 1 + u64(JsonError.BadNumber)
+        }
+        q += i64((x ^ (0 - minus)) + minus)
+    }
+    if (_JSON_ENDS[p[i]] == 0) {
+        return 1 + u64(JsonError.BadNumber)
+    }
+    var bits: u64
+    if (digits > 19) {
+        var (v: f64, used: u64) = float_parse(slice(p, i))
+        bits = _float_to_bits(v)
+    } else {
+        var (u: f64, same: u64) = _float_make(w, q, i, neg)
+        bits = _float_to_bits(u)
+    }
+    if ((bits << 1) == 18437736874454810624) {       // l'infini
+        return 1 + u64(JsonError.BadNumber)
+    }
+    tape[0] = 7205759403792793600                    // 'd'
+    tape[1] = bits
+    return 0
+}
+
+// true, false ou null en p : son genre, 0 si c'est autre chose
+fn _json_word(p: ptr<u8>) -> u64 {
+    var o: ptr<u32> = ptr<u32>(p)
+    var w: u32 = o[0]
+    var four: u8 = _JSON_ENDS[p[4]]
+    var five: u8 = _JSON_ENDS[p[5]]
+    if (w == 1702195828 && four != 0) {
+        return 't'
+    }
+    if (w == 1819047278 && four != 0) {
+        return 'n'
+    }
+    if (w == 1936482662 && p[4] == 'e' && five != 0) {
+        return 'f'
+    }
+    return 0
+}
+
+// La chaîne qui commence en src (après son guillemet), au bout de text : sa longueur, ses octets, un 0.
+// La place d'après, 0 si un échappement est refusé
+fn _json_put(src: ptr<u8>, out: ptr<u8>, last: u64, hop: u64) -> u64 {
+    var end: u64 = _json_string(src, &out[4], last, hop)
+    if (end == 0) {
+        return 0
+    }
+    var size: ptr<u32> = ptr<u32>(out)
+    size[0] = u32(end - u64(out) - 4)
+    var zero: ptr<u8> = ptr<u8>(end)
+    zero[0] = 0
+    return end + 1
+}
+
+// La bande du texte p[0..n], dont les n_marks positions sont dans marks. far[pos] : le même texte pour
+// ses 64 derniers octets, suivis d'espaces ; un élément qui commence là s'y lit. Rend la longueur de la
+// bande, ou 2^63 plus l'erreur
+fn _json_tape(p: ptr<u8>, n: u64, n_marks: u64, doc: ptr<JsonDoc>, far: ptr<u8>) -> u64 {
+    var open: [u64; 1024]          // par niveau ouvert : la place de son { ou [, plus 2^63 pour un tableau
+    var counts: [u64; 1024]
+    var tape: ptr<u64> = doc[0].tape
+    var marks: ptr<u32> = doc[0].marks
+    var text: ptr<u8> = doc[0].text
+    var out: ptr<u8> = text
+    var edge: u64 = select(n < 64, 0, n - 64)        // à partir de là, un élément se lit dans far
+    var last: u64 = select(n < 64, 0, u64(p) + n - 64)
+    var hop: u64 = u64(far) - u64(p)
+    var at: u64 = 1
+    var depth: u64 = 0
+    var k: u64 = 0
+    var count: u64 = 0
+    var array: u64 = 0                               // 2^63 : le niveau ouvert est un tableau
+    marks[n_marks] = u32(n)                          // après le dernier élément : un espace
+    while (1) {
+        var pos: u64 = u64(marks[k])
+        k += 1
+        var b: ptr<u8> = p
+        if (array == 0 && depth != 0) {              // dans un objet : une clé et ses deux-points
+            if (pos >= edge) {
+                b = far
+            }
+            if (b[pos] != '"') {
+                return 9223372036854775808 + u64(JsonError.Structure)
+            }
+            tape[at] = 2449958197289549824 | (u64(out) - u64(text))
+            at += 1
+            var more: u64 = _json_put(&p[pos + 1], out, last, hop)
+            if (more == 0) {
+                return 9223372036854775808 + u64(JsonError.BadString)
+            }
+            out = ptr<u8>(more)
+            pos = u64(marks[k])
+            if (pos >= edge) {
+                b = far
+            }
+            if (b[pos] != ':') {
+                return 9223372036854775808 + u64(JsonError.Structure)
+            }
+            pos = u64(marks[k + 1])
+            k += 2
+        }
+        if (pos >= edge) {
+            b = far
+        }
+        var c: u64 = u64(b[pos])
+        if (c == '"') {
+            tape[at] = 2449958197289549824 | (u64(out) - u64(text))
+            at += 1
+            var then: u64 = _json_put(&p[pos + 1], out, last, hop)
+            if (then == 0) {
+                return 9223372036854775808 + u64(JsonError.BadString)
+            }
+            out = ptr<u8>(then)
+        } else if (c == '{' || c == '[') {
+            var next: u64 = u64(marks[k])
+            if (next >= edge) {
+                b = far
+            }
+            if (u64(b[next]) == c + 2) {
+                tape[at] = (c << 56) | (at + 2)
+                tape[at + 1] = ((c + 2) << 56) | at
+                at += 2
+                k += 1
+            } else {
+                open[depth] = at | array
+                counts[depth] = count
+                depth += 1
+                if (depth >= 1024) {
+                    return 9223372036854775808 + u64(JsonError.TooDeep)
+                }
+                at += 1
+                count = 1
+                array = select(c == '[', 9223372036854775808, 0)
+                continue
+            }
+        } else if (c - 48 <= 9 || c == '-' || (c < 48 && depth != 0)) {
+            // dans un tableau ou un objet, simdjson lit comme un nombre tout ce qui est sous '0' (+1, .5, ,)
+            var bad: u64 = _json_number(&b[pos], n - pos, &tape[at])
+            if (bad != 0) {
+                return 9223372036854775807 + bad
+            }
+            at += 2
+        } else {
+            var atom: u64 = _json_word(&b[pos])
+            if (atom == 0) {
+                if (c == 't' || c == 'f' || c == 'n') {
+                    return 9223372036854775808 + u64(JsonError.BadWord)
+                }
+                return 9223372036854775808 + u64(JsonError.Structure)
+            }
+            tape[at] = atom << 56
+            at += 1
+        }
+        while (depth != 0) {                         // une virgule, ou la fin d'un ou de plusieurs niveaux
+            pos = u64(marks[k])
+            k += 1
+            b = p
+            if (pos >= edge) {
+                b = far
+            }
+            c = u64(b[pos])
+            if (c == ',') {
+                count += 1
+                break
+            }
+            if (c != select(array != 0, 93, 125)) {
+                return 9223372036854775808 + u64(JsonError.Structure)
+            }
+            depth -= 1
+            var start: u64 = open[depth]
+            array = start & 9223372036854775808
+            start = start ^ array
+            tape[at] = (c << 56) | start
+            at += 1
+            tape[start] = ((c - 2) << 56) | (min(count, 16777215) << 32) | at
+            count = counts[depth]
+        }
+        if (depth == 0) {
+            break
+        }
+    }
+    if (k != n_marks) {
+        return 9223372036854775808 + u64(JsonError.Structure)
+    }
+    tape[at] = 8214565720323784704                   // 'r'
+    tape[0] = 8214565720323784704 | (at + 1)
+    return at + 1
+}
+
+fn json_init(d: ptr<JsonDoc>) {
+    d[0].room = 0
+    d[0].len = 0
+}
+
+fn json_free(d: ptr<JsonDoc>, h: ptr<Heap>) {
+    if (d[0].room != 0) {
+        dealloc(u64, h, d[0].tape, d[0].room + 8)
+        dealloc(u8, h, d[0].text, d[0].room * 2 + 128)
+        dealloc(u32, h, d[0].marks, d[0].room + 16)
+    }
+    d[0].room = 0
+    d[0].len = 0
+}
+
+/// place pour un texte de n octets au plus ; faux si le tas refuse
+fn json_reserve(d: ptr<JsonDoc>, h: ptr<Heap>, n: u64) -> bool {
+    if (n <= d[0].room) {
+        return 1
+    }
+    json_free(d, h)
+    var a: Option<ptr<u64>> = alloc(u64, h, n + 8)
+    var b: Option<ptr<u8>> = alloc(u8, h, n * 2 + 128)
+    var c: Option<ptr<u32>> = alloc(u32, h, n + 16)
+    if (a.tag == Option.Some && b.tag == Option.Some && c.tag == Option.Some) {
+        d[0].tape = a.Some
+        d[0].text = b.Some
+        d[0].marks = c.Some
+        d[0].room = n
+        return 1
+    }
+    if (a.tag == Option.Some) {
+        dealloc(u64, h, a.Some, n + 8)
+    }
+    if (b.tag == Option.Some) {
+        dealloc(u8, h, b.Some, n * 2 + 128)
+    }
+    if (c.tag == Option.Some) {
+        dealloc(u32, h, c.Some, n + 16)
+    }
+    return 0
+}
+
+/// lit s, dont les positions sont faites (json_index dans d.marks) : écrit la bande et les chaînes
+fn json_build(d: ptr<JsonDoc>, s: slice<u8>, n_marks: u64) -> Result<u64, JsonError> {
+    var ending: [u8; 160]
+    var kept: u64 = min(s.len, 64)
+    fill(u8, &ending[0], 32, 160)
+    copy_u8(&ending[0], &s.ptr[s.len - kept], kept)
+    var far: ptr<u8> = ptr<u8>(u64(&ending[0]) - (s.len - kept))
+    var marks: ptr<u32> = d[0].marks
+    var first: u8 = s[marks[0]]
+    var last: u8 = s[marks[n_marks - 1]]
+    if ((first == '{' && last != '}') || (first == '[' && last != ']')) {
+        return Result.Err(JsonError.Structure)
+    }
+    var r: u64
+    var digit: u64 = u64(first) - 48
+    if ((digit <= 9 || first == '-') && (n_marks > 1 || s.len > 64)) {
+        // un nombre à la racine se lit, comme dans simdjson, jusqu'à la position suivante : dans une
+        // copie suivie d'espaces. Seul, rien ne le termine
+        var end: u64 = s.len
+        if (n_marks > 1) {
+            end = u64(marks[1])
+        }
+        var copied: ptr<u8> = &d[0].text[0]
+        copy_u8(copied, s.ptr, end)
+        fill(u8, &copied[end], 32, 64)
+        r = _json_tape(copied, end + 64, n_marks, d, far)
+    } else {
+        r = _json_tape(s.ptr, s.len, n_marks, d, far)
+    }
+    if (r >= 9223372036854775808) {
+        var e: JsonError = u8(r - 9223372036854775808)
+        return Result.Err(e)
+    }
+    d[0].len = r
+    return Result.Ok(r)
+}
+
+/// lit le texte s en entier : la bande dans d.tape, les chaînes dans d.text ; rend la longueur de la
+/// bande, ou ce qui ne va pas. d se réutilise d'un texte à l'autre
+fn json_parse(d: ptr<JsonDoc>, h: ptr<Heap>, s: slice<u8>) -> Result<u64, JsonError> {
+    var ok: bool = json_reserve(d, h, s.len)
+    if (!ok) {
+        return Result.Err(JsonError.NoMemory)
+    }
+    var n: u64 = json_index(s, d[0].marks)?
+    return tail json_build(d, s, n)
 }
 
 // --- tests -----------------------------------------------------------------------------------
@@ -576,10 +1195,6 @@ fn _json_naive_utf8(s: slice<u8>) -> bool {
 // La définition, octet par octet. Une barre oblique inverse échappe l'octet suivant, même hors d'une
 // chaîne (où elle n'a rien à faire : l'étage 2 la refuse)
 fn _json_naive(s: slice<u8>, out: ptr<u32>) -> Result<u64, JsonError> {
-    var good: bool = _json_naive_utf8(s)
-    if (!good) {
-        return Result.Err(JsonError.InvalidUtf8)
-    }
     var inside: bool = 0
     var escapes: bool = 0      // l'octet d'avant échappe celui-ci
     var ready: bool = 1         // l'octet d'avant n'est pas dans un nombre ou un mot
@@ -619,11 +1234,19 @@ fn _json_naive(s: slice<u8>, out: ptr<u32>) -> Result<u64, JsonError> {
         }
         i += 1
     }
-    if (inside) {
-        return Result.Err(JsonError.UnclosedString)
-    }
     if (control) {
         return Result.Err(JsonError.ControlCharacter)
+    }
+    var good: bool = _json_naive_utf8(s)
+    if (!good && inside) {
+        var kept: u64 = _json_whole(s)
+        good = _json_naive_utf8(slice(s.ptr, kept))
+    }
+    if (!good) {
+        return Result.Err(JsonError.InvalidUtf8)
+    }
+    if (inside) {
+        return Result.Err(JsonError.UnclosedString)
     }
     if (n == 0) {
         return Result.Err(JsonError.Empty)
@@ -761,4 +1384,232 @@ test "un octet changé donne la même erreur que la définition" {
     assert(bad == 0)
     bad = _json_check(8, 6, 1)
     assert(bad == 0)
+}
+
+// --- tests de l'étage 2 ---------------------------------------------------------------------------
+
+// Des morceaux de JSON : les 6 signes, 30 bonnes valeurs, puis 14 mauvaises
+const _JSON_PIECES: [u8; 504] = [123, 125, 91, 93, 44, 58, 34, 97, 34, 34, 92, 110, 34, 34, 92, 117, 48, 48, 101, 57,
+    34, 34, 92, 117, 100, 56, 51, 100, 92, 117, 100, 101, 48, 48, 34, 48, 45, 48, 49, 46,
+    53, 45, 49, 50, 101, 45, 51, 49, 56, 52, 52, 54, 55, 52, 52, 48, 55, 51, 55, 48,
+    57, 53, 53, 49, 54, 49, 53, 45, 57, 50, 50, 51, 51, 55, 50, 48, 51, 54, 56, 53,
+    52, 55, 55, 53, 56, 48, 56, 116, 114, 117, 101, 102, 97, 108, 115, 101, 110, 117, 108, 108,
+    34, 195, 169, 226, 130, 172, 34, 49, 69, 43, 50, 48, 46, 49, 101, 49, 34, 97, 98, 99,
+    100, 101, 102, 103, 104, 105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119,
+    120, 121, 122, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 65, 66, 67, 68, 69, 70, 71,
+    72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 34,
+    49, 101, 45, 52, 48, 48, 50, 46, 50, 50, 53, 48, 55, 51, 56, 53, 56, 53, 48, 55,
+    50, 48, 49, 49, 101, 45, 51, 48, 56, 57, 48, 48, 55, 49, 57, 57, 50, 53, 52, 55,
+    52, 48, 57, 57, 51, 34, 116, 97, 98, 92, 116, 104, 101, 114, 101, 32, 92, 34, 113, 117,
+    111, 116, 101, 100, 92, 34, 32, 97, 110, 100, 32, 92, 92, 32, 115, 108, 97, 115, 104, 32,
+    92, 47, 32, 101, 110, 100, 34, 123, 34, 107, 34, 58, 91, 49, 44, 50, 44, 123, 34, 122,
+    34, 58, 110, 117, 108, 108, 125, 93, 125, 51, 46, 49, 52, 49, 53, 57, 50, 54, 53, 51,
+    53, 56, 57, 55, 57, 51, 50, 51, 56, 52, 54, 50, 54, 52, 51, 51, 56, 51, 50, 55,
+    57, 45, 49, 46, 55, 57, 55, 54, 57, 51, 49, 51, 52, 56, 54, 50, 51, 49, 53, 55,
+    101, 51, 48, 56, 34, 92, 117, 48, 48, 48, 48, 92, 117, 48, 48, 49, 102, 92, 117, 50,
+    48, 97, 99, 34, 123, 125, 91, 93, 123, 34, 97, 34, 32, 58, 32, 34, 98, 34, 44, 32,
+    34, 99, 34, 58, 91, 32, 93, 125, 52, 50, 57, 52, 57, 54, 55, 50, 57, 54, 45, 49,
+    34, 92, 117, 100, 56, 51, 100, 34, 34, 92, 120, 34, 49, 101, 52, 48, 48, 49, 56, 52,
+    52, 54, 55, 52, 52, 48, 55, 51, 55, 48, 57, 53, 53, 49, 54, 49, 54, 45, 57, 50,
+    50, 51, 51, 55, 50, 48, 51, 54, 56, 53, 52, 55, 55, 53, 56, 48, 57, 48, 49, 49,
+    46, 45, 46, 53, 116, 114, 117, 110, 117, 108, 108, 108, 32, 10, 49, 50, 51, 52, 53, 54,
+    55, 56, 57, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 48, 49, 50, 51, 52, 53, 54,
+    55, 56, 57, 48]
+const _JSON_STARTS: [u16; 51] = [0, 1, 2, 3, 4, 5, 6, 9, 13, 21, 35, 36, 38, 41, 47, 67, 87, 91, 96, 100,
+    107, 111, 116, 180, 186, 209, 225, 267, 289, 321, 344, 364, 366, 368, 388, 398, 400, 408, 412, 417,
+    437, 457, 459, 461, 462, 464, 467, 472, 473, 474, 504]
+
+@inline
+fn _json_next(x: u64) -> u64 {
+    return x * 6364136223846793005 + 1442695040888963407
+}
+
+// Un document au hasard dans text : sa longueur, et l'état du hasard. Le banc contre simdjson fait la
+// même suite (jb/rnd.h)
+fn _json_random(text: ptr<u8>, x0: u64) -> (u64, u64) {
+    var x: u64 = _json_next(x0)
+    var count: u64 = x >> 58
+    var list: u64 = (x >> 40) & 3
+    var all: u64 = 50
+    var good: u64 = 30
+    var others: u64 = 44
+    var n: u64 = 0
+    if (list != 0) {
+        text[0] = '['
+        n = 1
+    }
+    var j: u64 = 0
+    while (j < count) {
+        x = _json_next(x)
+        var q: u64 = x >> 33
+        var at: u64 = q % all
+        if (list != 0) {
+            if (((x >> 30) & 7) != 0) {
+                at = 6 + q % good
+            } else {
+                at = 6 + q % others
+            }
+            if (j != 0) {
+                text[n] = ','
+                n += 1
+            }
+        }
+        var k: u64 = u64(_JSON_STARTS[at])
+        var stop: u64 = u64(_JSON_STARTS[at + 1])
+        while (k < stop) {
+            text[n] = _JSON_PIECES[k]
+            n += 1
+            k += 1
+        }
+        j += 1
+    }
+    if (list != 0) {
+        text[n] = ']'
+        n += 1
+    }
+    x = _json_next(x)
+    if ((x >> 62) == 0 && n != 0) {
+        var spot: u64 = x >> 20
+        spot = spot % n
+        text[spot] = u8(x >> 8)
+    }
+    return (n, x)
+}
+
+@inline
+fn _json_fold(h: u64, w: u64) -> u64 {
+    return (h ^ w) * 1099511628211
+}
+
+// La bande et les chaînes de d, ou l'erreur, en un nombre
+fn _json_sum(d: ptr<JsonDoc>, r: Result<u64, JsonError>) -> u64 {
+    if (r.tag != Result.Ok) {
+        return 100 + u64(r.Err)
+    }
+    var tape: ptr<u64> = d[0].tape
+    var text: ptr<u8> = d[0].text
+    var h: u64 = 14695981039346656037
+    var n: u64 = r.Ok
+    var i: u64 = 0
+    while (i < n) {
+        var w: u64 = tape[i]
+        var k: u64 = w >> 56
+        h = _json_fold(h, w)
+        if (k == 'l' || k == 'u' || k == 'd') {
+            i += 1
+            h = _json_fold(h, tape[i])
+        } else if (k == '"') {
+            var off: u64 = w & 72057594037927935
+            var size: ptr<u32> = ptr<u32>(&text[off])
+            var b: u64 = 0
+            var len: u64 = u64(size[0])
+            while (b < len) {
+                h = _json_fold(h, u64(text[off + 4 + b]))
+                b += 1
+            }
+        }
+        i += 1
+    }
+    return h
+}
+
+// La somme de count documents au hasard
+fn _json_random_sum(seed: u64, count: u64) -> u64 {
+    var text: [u8; 4096]
+    var h: Heap
+    var ok: bool = heap_init(&h, 1 << 26)
+    var d: JsonDoc
+    json_init(&d)
+    var x: u64 = seed
+    var total: u64 = 0
+    var k: u64 = 0
+    while (k < count) {
+        var (n: u64, y: u64) = _json_random(&text[0], x)
+        x = y
+        var r: Result<u64, JsonError> = json_parse(&d, &h, slice(&text[0], n))
+        var one: u64 = _json_sum(&d, r)
+        total = _json_fold(total, one)
+        k += 1
+    }
+    json_free(&d, &h)
+    return total
+}
+
+// Le mot k de la bande de s, ou l'erreur (100 + son numéro)
+fn _json_word_of(s: slice<u8>, k: u64) -> u64 {
+    var h: Heap
+    var ok: bool = heap_init(&h, 1 << 24)
+    var d: JsonDoc
+    json_init(&d)
+    var r: Result<u64, JsonError> = json_parse(&d, &h, s)
+    var w: u64 = 0
+    if (r.tag == Result.Ok) {
+        w = d.tape[k]
+    } else {
+        w = 100 + u64(r.Err)
+    }
+    json_free(&d, &h)
+    return w
+}
+
+test "la bande d'un petit texte" {
+    var s: slice<u8> = "{\"a\":[1,-2.5,\"x\\n\",true,null]}"
+    var w: u64 = _json_word_of(s, 0)
+    assert(w == (114 << 56) | 14)
+    w = _json_word_of(s, 1)
+    assert(w == (123 << 56) | (1 << 32) | 13)
+    w = _json_word_of(s, 2)
+    assert(w == 34 << 56)
+    w = _json_word_of(s, 3)
+    assert(w == (91 << 56) | (5 << 32) | 12)
+    w = _json_word_of(s, 4)
+    assert(w == 108 << 56)
+    w = _json_word_of(s, 5)
+    assert(w == 1)
+    w = _json_word_of(s, 7)
+    assert(w == 13836183955189006336)            // -2.5
+    w = _json_word_of(s, 8)
+    assert(w == (34 << 56) | 6)
+    w = _json_word_of(s, 9)
+    assert(w == 116 << 56)
+    w = _json_word_of(s, 11)
+    assert(w == (93 << 56) | 3)
+    w = _json_word_of(s, 12)
+    assert(w == (125 << 56) | 1)
+    w = _json_word_of(s, 13)
+    assert(w == 114 << 56)
+}
+
+test "les erreurs de l'étage 2" {
+    var w: u64 = _json_word_of("[1,]", 0)
+    assert(w == 104)
+    w = _json_word_of("{\"a\" 1}", 0)
+    assert(w == 104)
+    w = _json_word_of("[1] 2", 0)
+    assert(w == 104)
+    w = _json_word_of("[\"\\q\"]", 0)
+    assert(w == 106)
+    w = _json_word_of("[\"\\ud800\"]", 0)
+    assert(w == 106)
+    w = _json_word_of("[01]", 0)
+    assert(w == 107)
+    w = _json_word_of("[+1]", 0)
+    assert(w == 107)
+    w = _json_word_of("1e400", 0)
+    assert(w == 107)
+    w = _json_word_of("18446744073709551616", 0)
+    assert(w == 108)
+    w = _json_word_of("-9223372036854775809", 0)
+    assert(w == 108)
+    w = _json_word_of("[tru]", 0)
+    assert(w == 109)
+    w = _json_word_of("-0", 1)
+    assert(w == 108 << 56)
+    w = _json_word_of("18446744073709551615", 1)
+    assert(w == 117 << 56)
+}
+
+test "comme simdjson, sur des documents au hasard" {
+    var sum: u64 = _json_random_sum(1, 2000)
+    assert(sum == 14376617735923705846)
 }
