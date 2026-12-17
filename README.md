@@ -2306,6 +2306,27 @@ opt(fuse) {
 }
 ```
 
+`fission` vaut quand chaque moitié tient dans un cache que les deux ensemble débordent. Deux tables lues au
+hasard, sur Golden Cove (L2 de 1,25 Mio) :
+
+```
+@opt(fission)
+for (var i: u64 = 0; i < n; i += 1) {
+    s += a[(i * 11400714819323198485 >> 20) & mask]
+    t ^= b[(i * 14029467366897019727 >> 20) & mask]
+}
+```
+
+| Tables | une boucle | deux boucles |
+|---|---|---|
+| 2 × 8 Kio, mesuré | 2,8 | 3,0 |
+| 2 × 512 Kio, mesuré | 4,1 | 3,3 |
+| 2 × 1 Mio, mesuré | 7,8 | 4,5 |
+| 2 × 1 Mio, simulé | 6,0 | 4,8 |
+
+En cycles par tour, les deux boucles additionnées. Quand tout tient déjà en cache, la deuxième boucle ne fait
+que coûter.
+
 `@opt(strength_reduce, lftr)` sur `t ^= u64(a[(i * 24) & 4095]) + i * 100`, mesuré sur Golden Cove : 2,00
 cycles par tour sans, 1,77 avec `strength_reduce`, 1,35 avec les deux. `lftr` a besoin d'une borne sur `n`
 (une constante, un `u32` converti, un `if (n > 1000000) { return 0 }` avant la boucle) : si `n * 24`
