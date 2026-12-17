@@ -101,8 +101,7 @@ def _advance(uop: Uop, reg: str, producer: _UopState) -> int:
     """Cycles by which `reg` may come late (a late-forwarded accumulator), 0 for most sources."""
     if reg not in uop.late:
         return 0
-    instrs = producer.inst.li.instrs
-    return uop.late[reg] if uop.reads_late(instrs[-1].mnemonic if instrs else "") else 0
+    return uop.late[reg] if uop.reads_late(producer.inst.li) else 0
 
 
 def simulate(

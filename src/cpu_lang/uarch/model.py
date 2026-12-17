@@ -109,6 +109,7 @@ class Uarch:
     # memory renaming: a load that reads a whole older store at the same base + displacement (no
     # index: [rsp - 8], [rdi + 16]) gets the stored register's value at rename, no load latency
     memory_renaming: bool = False
+    memory_renaming_in_place: bool = False  # ... also after add [m], r (after add [m], 1: both cores)
     dtlb: TlbSpec | None = None
     # front-end
     l1i: CacheSpec | None = None  # instruction cache (backed by caches[1:])

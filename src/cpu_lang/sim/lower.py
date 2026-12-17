@@ -37,14 +37,17 @@ class Uop:
     serial: int = 0  # a locked operation: after every older one, alone for that many cycles
     # sources read late (LLVM's ReadAdvance): register -> cycles after the start, when written by
     # an instruction of mnemonic `late_after` (fmla -> fmla: the accumulator forwarded late; several
-    # mnemonics separated by "|")
+    # mnemonics separated by "|"), or by a store that memory renaming hides (RENAMED)
     late: dict[str, int] = field(default_factory=dict)
     late_after: str = ""
     folded: bool = False  # add reg, imm folded at rename: may still execute (imm_fold_ports)
 
-    def reads_late(self, producer: str) -> bool:
-        """Whether the late sources apply when written by an instruction of mnemonic `producer`."""
-        return not self.late_after or producer in self.late_after.split("|")
+    def reads_late(self, producer: LoweredInstr | None) -> bool:
+        """Whether the late sources apply when written by `producer`."""
+        if self.late_after == RENAMED:
+            return producer is not None and producer.renamed_store
+        mnemonic = producer.instrs[-1].mnemonic if producer is not None and producer.instrs else ""
+        return not self.late_after or mnemonic in self.late_after.split("|")
 
 
 @dataclass
@@ -55,6 +58,7 @@ class LoweredInstr:
     notes: list[str] = field(default_factory=list)
     modeled: bool = True
     measured: bool = False  # cost from uops.info measurements
+    renamed_store: bool = False  # what it stores reaches a later load at rename (memory renaming)
 
     @property
     def line(self) -> int:
@@ -154,7 +158,7 @@ def _lower_one(instr: IrInstr, ua: Uarch) -> LoweredInstr:
         # latency and the store's data uop (1 cycle) hidden
         vector = any(r.info.cls is RegClass.VEC for r in regs)
         late = {slot: lat + 1} if slot and ua.memory_renaming and not vector else {}
-        after = "|".join(sorted(PLAIN_STORES)) if late else ""
+        after = RENAMED if late else ""
         uops.extend(
             Uop(
                 UopKind.LOAD,
@@ -169,8 +173,8 @@ def _lower_one(instr: IrInstr, ua: Uarch) -> LoweredInstr:
         )
         if slot and late:
             notes.append(
-                "relit la pile: si le store précédent y a mis un registre (mov), sa valeur vient au renommage "
-                "(renommage mémoire) ; sinon, transfert store→load"
+                "relit la pile: si le store précédent y a mis un registre (mov), ou l'a modifiée en place avec "
+                "un immédiat, sa valeur vient au renommage (renommage mémoire) ; sinon, transfert store→load"
             )
         elif slot:
             notes.append("relit la pile: attend le store précédent au même endroit (transfert store→load)")
@@ -234,14 +238,28 @@ def _lower_one(instr: IrInstr, ua: Uarch) -> LoweredInstr:
     stores = pieces if store is not None else 0
     fused = cost.slots if cost.slots is not None else max(1, exec_count + stores, pieces if mem_src else 1)
     measured = cost.source == "uops.info"
-    return LoweredInstr([instr], uops, fused, notes, modeled, measured)
+    return LoweredInstr([instr], uops, fused, notes, modeled, measured, _renamed_store(instr, ua))
 
 
-# stores whose data is an integer register as it is: memory renaming passes that register to a
-# later load of the same slot. Measured (bench --method tsc), Golden Cove and Gracemont: mov [rsp - 8],
-# rdx then mov rdx, [rsp - 8]: no latency; add [rsp - 8], rax repeated: 8 cycles per iteration on
-# Golden Cove (forwarding); vmovups [rsp - 64], xmm1 / ymm1 then the load: 6 to 7 cycles (forwarding)
-PLAIN_STORES = frozenset({"mov"})
+RENAMED = "renamed store"  # Uop.late_after: any store with LoweredInstr.renamed_store
+IN_PLACE = frozenset({"add", "sub", "and", "or", "xor", "inc", "dec", "neg", "not", "shl", "shr", "sar"})
+
+
+def _renamed_store(instr: IrInstr, ua: Uarch) -> bool:
+    """Memory renaming passes what this instruction stores to a later load of the same slot.
+
+    Measured on Golden Cove and Gracemont (i7-1260P): mov [rsp - 8], rdx then mov rdx, [rsp - 8]:
+    no latency; add qword [rsp - 8], 1 repeated: 1 cycle per iteration (inc, neg, not, shl by an
+    immediate too); add [rsp - 8], rax repeated: 7 on Golden Cove (forwarding), 1 on Gracemont;
+    vmovups [rsp - 64], xmm1 / ymm1 then the load: 6 to 7 cycles (forwarding)."""
+    if not ua.memory_renaming or not instr.operands or not isinstance(instr.operands[0], MemOp):
+        return False
+    sources = [o for o in instr.operands[1:] if isinstance(o, RegOp)]
+    if any(r.info.cls is RegClass.VEC for r in sources):
+        return False
+    if instr.mnemonic == "mov":
+        return True
+    return instr.mnemonic in IN_PLACE and (not sources or ua.memory_renaming_in_place)
 
 
 def _slot(mem: MemOp | None) -> str | None:
