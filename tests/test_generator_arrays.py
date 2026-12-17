@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
+
 from .conftest import compile_source
 from .test_comptime_functions import both
 from .test_opt import asm, check
@@ -147,4 +149,110 @@ fn f(n: ptr<Node>) -> u64 {
 }
 """
     _, diags = compile_source(source)
+    assert diags == []
+
+
+# --- @opt(flatten(g)): a generator read by next
+
+PAIRS = """
+import std.option
+gen fn pairs(a: u64, b: u64) -> u64 {
+    var i: u64 = a
+    while (i < b) {
+        yield i
+        if (i == 5) {
+            return
+        }
+        yield i * 10
+        i += 1
+    }
+}
+"""
+
+READ = """
+%s
+fn %s(n: u64) -> u64 {
+    var x: u64 = 1000
+    var from: u64 = n / 10
+    var g: pairs.frame = pairs(from, n + 1)
+    from += 7
+    var t: u64 = from
+    while (var y = next(&g)) {
+        if (y == 20) {
+            continue
+        }
+        if (y > 70) {
+            break
+        }
+        t = t * 3 + y + x
+    }
+    return t
+}
+"""
+
+
+@both
+def test_flattened_the_same_result(tmp_path: Path, target: str) -> None:
+    """Two yields, break, continue, a return of the generator, an argument that changes after."""
+    test = """
+test "pareil" {
+    var n: u64 = 0
+    while (n < 120) {
+        assert(fondu(n) == called(n))
+        n += 1
+    }
+}
+"""
+    check(tmp_path, PAIRS + READ % ("@opt(flatten(g))", "fondu") + READ % ("", "called") + test, target)
+
+
+def _named(text: str, name: str) -> str:
+    code = text.split(f"\n{name}:")[1].split(f".size {name}", maxsplit=1)[0]
+    return "\n".join(line.split("#")[0].rstrip() for line in code.replace(name, "F").splitlines())
+
+
+def test_flattened_is_the_for_loop() -> None:
+    """Same assembly as `for (x in infix(root))`: no frame, no state, no call."""
+    flat = TREE.replace("fn machine(", "@opt(flatten(g))\nfn machine(")
+    text = asm(flat)
+    assert _named(text, "machine") == _named(text, "fused")
+    assert "infix__next" not in text
+
+
+@pytest.mark.parametrize("change", [
+    ("    return t\n", "    while (var z = next(&g)) {\n        t += z\n    }\n    return t\n"),  # read again after
+    ("    var t: u64 = from\n", "    var t: u64 = from\n    var first: Option<u64> = next(&g)\n"),  # and before
+])  # fmt: skip
+def test_a_frame_that_serves_elsewhere_is_refused(change: tuple[str, str]) -> None:
+    source = PAIRS + (READ % ("@opt(flatten(g))", "fondu")).replace(*change)
+    _, diags = compile_source("target x86_64 uarch golden_cove\n" + source)
+    assert any("pairs est un générateur : il se fond quand sa frame est créée" in d.message for d in diags)
+
+
+def test_a_loop_run_again_resumes() -> None:
+    """The frame made before an outer loop: the second turn goes on, it does not start again."""
+    source = (
+        PAIRS
+        + """
+@opt(flatten(g))
+fn f(n: u64) -> u64 {
+    var g: pairs.frame = pairs(0, n)
+    var t: u64 = 0
+    var k: u64 = 0
+    while (k < 3) {
+        while (var x = next(&g)) {
+            t += x
+            if (x > 10) {
+                break
+            }
+        }
+        k += 1
+    }
+    return t
+}
+"""
+    )
+    _, diags = compile_source("target x86_64 uarch golden_cove\n" + source)
+    assert any("est un générateur" in d.message for d in diags)
+    _, diags = compile_source("target x86_64 uarch golden_cove\n" + source.replace("flatten(g)", "try(flatten(g))"))
     assert diags == []

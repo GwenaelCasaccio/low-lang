@@ -1471,6 +1471,9 @@ gen fn infix(root: ptr<Node>) -> u64 {
     yield n[0].key
 ```
 
+`@opt(flatten(g))` sur `while (var x = next(&g))` donne le même assembleur que le `for`, si la frame est
+créée dans le même bloc, avant la boucle, et ne sert qu'à elle. Sinon c'est une erreur, qui dit pourquoi.
+
 Cycles par nœud, arbre binaire aléatoire, mesurés sur Golden Cove avec les compteurs du processeur :
 
 | nœuds | `for (x in infix(root))` | `next(&g)` | à la main |
@@ -2328,7 +2331,7 @@ ce qu'elle a fait, et le code de la portée après elle. Les portées intérieur
 |---|---|---|
 | `inline(f, depth <= 3, bytes <= 512)` | les appels à `f` de la portée remplacés par son corps ; avec `depth`, les appels que ce corps fait aussi | une limite est dépassée, la chaîne est récursive, `f` est externe ou n'est pas appelée dans la portée |
 | `sroa(v)` | la struct locale `v` devient une variable par champ | l'adresse de `v` est gardée ou donnée à un appel qui reste, `v` est copiée en entier, un champ tableau est lu |
-| `flatten(it)` | un itérateur externe fondu dans la boucle qui le lit : `next` recopié une fois, `it` en variables | là où `sroa` l'est, ou si `next` ne se recopie pas (récursif, externe, instructions écrites à la main) |
+| `flatten(it)` | un itérateur externe fondu dans la boucle qui le lit : `next` recopié une fois, `it` en variables | là où `sroa` l'est, ou si `next` ne se recopie pas (récursif, externe, instructions écrites à la main, générateur dont la frame sert ailleurs) |
 | `licm` | ce qu'une boucle recalcule à l'identique à chaque tour est calculé avant elle | rien ne peut sortir |
 | `cse` | ce qu'un bloc calcule deux fois, sans que rien ne le change entre les deux, est calculé une fois | rien n'est répété |
 | `strength_reduce` | `i * k`, avec `i` le compteur d'une boucle, devient une variable qui avance par addition | aucun produit de ce genre, ou sous `overflow(check)` |
