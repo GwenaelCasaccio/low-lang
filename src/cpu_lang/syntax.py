@@ -1059,6 +1059,7 @@ class Impl:
     type: str
     functions: tuple[Function, ...]
     line: int
+    params: tuple[Param, ...] = ()  # `impl(comptime T: type) Iterator<T> for Vec<T>`
 
 
 @dataclass(frozen=True)

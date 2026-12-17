@@ -51,6 +51,9 @@ def result(call: s.FnCall, rets: Mapping[str, str | None], kinds: Mapping[str, s
 
 
 def expand(module: s.Module) -> s.Module:
+    bodies = [f.body for f in module.functions] + [t.body for t in module.tests]
+    if not any(isinstance(n, s.Bind) for body in bodies for n in _walk(body)):
+        return module
     rets = {name: f.ret for name, f in module.signatures().items()}
     memory = {st.name for st in module.structs}
     outside = {g.name: g.kind for g in module.globals if g.kind}

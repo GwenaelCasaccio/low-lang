@@ -70,6 +70,11 @@ def pointee(kind: str | None) -> str | None:
     return kind[1:-1].rpartition(";")[0].strip() if kind.startswith("[") else None
 
 
+def kind_of(e: object, kinds: dict[str, str], structs: Structs) -> str | None:
+    """The type of p, v.pos, p[i].pos, the variables typed by `kinds`; None when it is not known here."""
+    return _Body(kinds, {}, structs).kind(e)
+
+
 class _Body:
     def __init__(self, kinds: dict[str, str], mapping: dict[str, str], structs: Structs) -> None:
         self.kinds, self.mapping, self.structs = kinds, mapping, structs
@@ -216,7 +221,9 @@ def expand(module: s.Module) -> s.Module:
         for f in module.functions
     ]  # fmt: skip
     impls = [
-        dataclasses.replace(
+        i
+        if i.params
+        else dataclasses.replace(
             i, functions=tuple(dataclasses.replace(f, body=body_of(f, outside, {}, structs)) for f in i.functions)
         )
         for i in module.impls
