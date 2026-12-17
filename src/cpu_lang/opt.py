@@ -27,6 +27,8 @@ The catalogue:
   it; then sroa(it). Refused where sroa is, and when next cannot be copied.
 - `licm`, `cse` (optmotion.py): what a loop computes the same way at each turn, before it; what is
   computed twice, once. Refused when there is nothing to move.
+- `strength_reduce`, `lftr` (optinduct.py): `i * k`, i the counter of a loop, stepped by an addition;
+  then the loop tested on that product, and i gone, when n * k is proved to stay in its type.
 - `if_convert`, `fuse`, `fission` (optloops.py): an if as a selection, two loops as one, one as several.
 """
 
@@ -40,6 +42,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -47,6 +50,7 @@ from cpu_lang import fields, inline, optflat
 from cpu_lang import syntax as s
 from cpu_lang.exprs import ELEM_SIZE, STRUCTS, callees, walk
 from cpu_lang.ir import Diagnostic, Level
+from cpu_lang.optinduct import lftr, strength_reduce
 from cpu_lang.optloops import fission, fuse, if_convert
 from cpu_lang.optmotion import cse, fields_changed, licm
 from cpu_lang.optscope import (
@@ -111,7 +115,8 @@ class _Runner:
         while (found := _innermost(self.f.body)) is not None:
             mark, inside = found
             rest = _spliced(self.f.body, mark, ())
-            scope = Scope(self.module, self.f, _unmarked(rest), mark.line, self.names, self.target)
+            placed = partial(_spliced, self.f.body, mark)
+            scope = Scope(self.module, self.f, _unmarked(rest), mark.line, self.names, self.target, placed)
             for p in mark.passes:
                 inside = self.one(scope, p, inside)
             self.f = dataclasses.replace(self.f, body=_spliced(self.f.body, mark, inside))
@@ -441,6 +446,8 @@ PASSES: dict[str, Pass] = {
     "sroa": _sroa,
     "licm": licm,
     "cse": cse,
+    "strength_reduce": strength_reduce,
+    "lftr": lftr,
     "if_convert": if_convert,
     "fuse": fuse,
     "fission": fission,

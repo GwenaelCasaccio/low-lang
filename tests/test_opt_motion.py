@@ -180,7 +180,7 @@ test "au bit près" {
 @pytest.mark.parametrize("seed", range(3))
 def test_random_programs(seed: int, monkeypatch: pytest.MonkeyPatch) -> None:
     def put(text: str) -> str:
-        return re.sub(r"(?m)^(fn )", r"@opt(try(licm), try(cse))\n\1", text)
+        return re.sub(r"(?m)^(fn )", r"@opt(try(licm), try(cse), try(strength_reduce), try(lftr))\n\1", text)
 
     plain, typed = fuzz.program, fuzztypes.program
     monkeypatch.setattr(fuzz, "program", lambda *a, **k: (put(plain(*a, **k)[0]), *plain(*a, **k)[1:]))
