@@ -56,7 +56,7 @@ class BenchResult:
     report: LoopReport
     sizes: tuple[int, int]
     runs: tuple[Counters, Counters]
-    instrs_per_iter: int
+    instrs_per_iter: float  # executed: not the else a jump skips
     cpu: int
     per_count: float | None = None  # known loop iterations per unit of the size parameter
 
@@ -271,10 +271,9 @@ def measure(
             _run(exe, fn, cpu, pmu, count=sizes[0], reps=reps, trials=trials),
             _run(exe, fn, cpu, pmu, count=sizes[1], reps=reps, trials=trials),
         )
-    n_instrs = len(loop.instrs())
     if runs[1].instructions <= runs[0].instructions:
         raise BenchError("le nombre d'instructions ne croît pas avec la taille: paramètre de taille mal identifié ?")
-    return BenchResult(fn.name, report, sizes, runs, n_instrs, cpu, per_count)
+    return BenchResult(fn.name, report, sizes, runs, report.instructions, cpu, per_count)
 
 
 # --- a whole function with its @data, timed by the TSC (no PMU access needed) ---------------
