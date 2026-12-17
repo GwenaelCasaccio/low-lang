@@ -113,7 +113,11 @@ def test_a_struct_without_padding_is_left_alone() -> None:
 
 @needs_cc
 def test_the_example_four_rewrites_checked() -> None:
-    found = advise.evaluate(EXAMPLE, GC)
+    everything = advise.evaluate(EXAMPLE, GC)
+    named = [a for a in everything if a.rewrite.kind == "annotation"]  # @opt(...) above a loop
+    assert all(a.ok and not a.error for a in named)
+    assert any("if_convert" in a.rewrite.title and a.gain > 0.8 for a in named)  # clipped, as rewritten below
+    found = [a for a in everything if a.rewrite.kind != "annotation"]
     kinds = [a.rewrite.kind for a in found]
     assert sorted(set(kinds)) == [
         "alignement", "chargement", "chaud/froid", "constante", "déroulage", "dévirtualisation", "fission",
@@ -2359,3 +2363,30 @@ def test_same_code_skips_only_what_cannot_differ() -> None:
     assert advise._same_code(asm, shifted) == {"leaf", "caller", "other"}  # its comments carry the lines
     changed = codegen.generate(compile_ok(SAME_CODE.replace("x * 3", "x * 5")))
     assert advise._same_code(asm, changed) == {"other"}  # leaf changed, and caller calls it
+
+
+NAMED = """
+target x86_64 uarch golden_cove
+@data(m = 1000, k = 5, q = 9, a = uniform(0, 100))
+fn f(a: ptr<u64>, m: u32, k: u64, q: u64) -> u64 {
+    var t: u64 = 0
+    for (var i: u64 = 0; i < u64(m); i += 1) {
+        t ^= a[(i * 24) & 255] + (k * q + 3)
+    }
+    return t
+}
+"""
+
+
+@needs_cc
+def test_the_passes_that_apply_are_named(tmp_path: Path) -> None:
+    path = tmp_path / "t.cl"
+    path.write_text(NAMED)
+    (advice,) = advise.evaluate(path, GC, kinds={"annotation"})
+    assert "    @opt(licm, cse, strength_reduce)\n    for (var i" in advice.rewrite.text
+    assert advice.ok and advice.gain > 0.3 and advice.rewrite.level == advise.SAFE
+    done = NAMED.replace("    for (", "    @opt(licm)\n    for (")
+    path.write_text(done)  # its passes are chosen already
+    assert not advise.evaluate(path, GC, kinds={"annotation"})
+    path.write_text(NAMED.replace("(i * 24) & 255", "i & 255").replace("k * q + 3", "k").replace("u64(m)", "q"))
+    assert not advise.evaluate(path, GC, kinds={"annotation"})
