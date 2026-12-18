@@ -4915,7 +4915,16 @@ def lower_return(fn: _Fn, stmt: s.Return) -> list[IrInstr]:
                 low.emit("mov" if result.cls is RegClass.GPR else low.mov_reg, dest, tmp)
                 low.release(tmp)
             else:
-                _load(low, value, result, dest)
+                # the result is built in rax / xmm0 itself: no temporary may borrow it meanwhile (the
+                # register of a variable dead here is lent: f3 of fuzz seed 2648, i8 max into rax)
+                busy = dest.info.canonical not in fn.live_temps
+                if busy:
+                    fn.live_temps.add(dest.info.canonical)
+                try:
+                    _load(low, value, result, dest)
+                finally:
+                    if busy:
+                        fn.live_temps.discard(dest.info.canonical)
         except _LoweringError:
             return []
         finally:
