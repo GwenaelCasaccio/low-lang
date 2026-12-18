@@ -2280,8 +2280,23 @@ bloc par appel de la fonction. Sur le banc DOM de `bench/json`, la mantisse rest
 moyenne géométrique 158,7 cycles par 64 octets sur l'E-core (168,8 sans profil, 161,9 avant la
 vivacité exacte), 99,1 sur le P-core (100,1 et 99,4).
 
+Le profil sert aussi à deux autres choses :
+
+- **Placement des blocs rares.** Le bloc d'un `if` qui s'exécute au plus une fois sur 64 est placé
+  comme sous `@cold`, après la fonction : le chemin qui tourne va tout droit, sans sauter
+  par-dessus à chaque passage. Sur std.json, 74 blocs sont placés ainsi (12 étaient écrits
+  `@cold`). Moyenne géométrique du banc DOM : 156,5 sur l'E-core et 95,0 sur le P-core (158,6 et
+  99,5 avec les seuls poids).
+- **Branchements que le simulateur ne peut pas suivre.** Chaque condition simple porte la part
+  des fois où elle a été vraie (`(pgo : 40%)` dans le rapport). Le simulateur s'en sert seulement
+  là où ses données ne décident pas le branchement (un tableau dont le contenu n'est pas décrit) :
+  ailleurs, il suit les valeurs, et donc le vrai motif du branchement. Un `@branch(...)` écrit
+  garde la priorité.
+
 Chaque fonction du profil porte une empreinte de son corps : si le source a changé depuis, la
-construction s'arrête et demande de refaire le profil (ou de retirer le fichier). Un profil n'est
+construction s'arrête et demande de refaire le profil (ou de retirer le fichier). L'empreinte ne
+lit pas les champs laissés à leur valeur par défaut : un champ ajouté à la syntaxe du compilateur
+ne rend pas les profils périmés. Un profil n'est
 jamais appliqué à un code qu'il n'a pas mesuré. Avec `--overflow-check`, le profil du fichier
 n'est pas lu (le corps des fonctions change) ; ceux des modules importés le sont.
 
@@ -6198,7 +6213,7 @@ src/cpu_lang/
   contrat `copies_per_iter` (#64)
 - [x] `inline f(x)` / `noinline f(x)` sur un seul appel ; `return` dans une boucle recopiée
 - [x] `cpu-lang profile` : cycles et IPC mesurés par boucle du source, à côté de la simulation
-- [x] `cpu-lang pgo` : passages comptés par bloc, `X.profile` à côté du source, poids de l'allocateur tirés du profil (#550)
+- [x] `cpu-lang pgo` : passages comptés par bloc, `X.profile` à côté du source, poids de l'allocateur tirés du profil (#550), blocs rares placés hors du chemin, parts mesurées pour le simulateur
 - [x] `cpu-lang advise` : invariant, lecture répétée, ordre des champs, `@inline` ; gain simulé,
   vérifiées sur la machine, `--apply N`
 - [x] `advise` : le déroulage (×2, ×4, sommes entières coupées en parties)

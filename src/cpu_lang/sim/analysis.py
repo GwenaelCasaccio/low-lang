@@ -1381,13 +1381,13 @@ def _branch_stats(code: Code, run: Execution, misses: list[bool]) -> list[Branch
             text_extra = f"  [{len(entries[idx])} cible(s) ; colonne : part de la plus fréquente]"
         else:
             text_extra = ""
-        profiled = info is not None and info.profile is not None
+        profiled = info is not None and info.profile is not None and not info.profile.measured
         source = "boucle" if kind == "boucle" else ("profil" if profiled else "données")
         text = instr.source
         if code.owner[idx] != code.owner[0]:
             text = f"{code.owner[idx]}: {text}"
         if info is not None and info.profile is not None:
-            text += f"  @branch({info.profile})"
+            text += f"  ({info.profile})" if info.profile.measured else f"  @branch({info.profile})"
         text += text_extra
         out.append(BranchStat(instr.line, text, kind, source, execs / n, true_share, n_miss / execs))
     return out

@@ -62,9 +62,26 @@ class PgoError(Exception):
 
 
 def digest(f: s.Function) -> str:
-    """The function as the back end sees it: parameters, result and body (no file names)."""
-    text = repr((f.params, f.ret, f.body))
+    """The function as the back end sees it: parameters, result and body (no file names). A
+    field left at its default is not written: a field added to the syntax keeps the profiles."""
+    text = _canon((f.params, f.ret, f.body))
     return hashlib.sha256(text.encode()).hexdigest()[:16]
+
+
+def _canon(node: object) -> str:
+    if isinstance(node, (tuple, list)):
+        return "(" + ",".join(_canon(x) for x in node) + ")"
+    if dataclasses.is_dataclass(node) and not isinstance(node, type):
+        parts = []
+        for fl in dataclasses.fields(node):
+            value = getattr(node, fl.name)
+            if fl.default is not dataclasses.MISSING and value == fl.default:
+                continue
+            if fl.default_factory is not dataclasses.MISSING and value == fl.default_factory():
+                continue
+            parts.append(f"{fl.name}={_canon(value)}")
+        return f"{type(node).__name__}({','.join(parts)})"
+    return repr(node)
 
 
 def blocks(body: tuple[s.Stmt, ...]) -> Iterator[tuple[int, s.Stmt, str]]:
@@ -269,6 +286,62 @@ def write_profiles(
     return sorted(by_file)
 
 
+# --- what a profile changes besides the weights --------------------------------------------
+
+RARE = 1 / 64  # a then run at most this share of the times its if is: @cold (its weight under @cold)
+
+
+def annotate(body: tuple[s.Stmt, ...], counts: tuple[float, ...]) -> tuple[s.Stmt, ...]:
+    """The ifs, with what the profile says (blocks numbered as `blocks` numbers them):
+    - a then that (almost) never runs is placed as under @cold, after the function: the path
+      that runs goes straight on, without jumping over it at each pass;
+    - a simple condition gets the share of times it held, as a measured @branch(taken): the
+      simulator uses it only where its data cannot decide the branch (sim/interp.py)."""
+    k = 0
+
+    def visit(stmts: tuple[s.Stmt, ...], reach: float) -> tuple[s.Stmt, ...]:
+        nonlocal k
+        out: list[s.Stmt] = []
+        for st in stmts:
+            new = st
+            match st:
+                case s.If(cond=cond, then=then, orelse=orelse, profile=profile, cold=cold):
+                    k += 1
+                    runs = counts[k]
+                    then = visit(then, runs)
+                    total = reach
+                    if orelse:
+                        k += 1
+                        total = runs + counts[k]
+                        orelse = visit(orelse, counts[k])
+                    changes: dict[str, object] = {"then": then, "orelse": orelse}
+                    if total > 0 and not cold and runs <= total * RARE and not _exits(st):
+                        changes["cold"] = True
+                    if total > 0 and profile is None and isinstance(cond, s.Cond):
+                        changes["profile"] = s.BranchProfile(taken=min(1.0, runs / total), measured=True)
+                    new = dataclasses.replace(st, **changes)  # type: ignore[arg-type]
+                case s.Match(arms=arms):
+                    done = []
+                    for a in arms:
+                        k += 1
+                        done.append(dataclasses.replace(a, body=visit(a.body, counts[k])))
+                    new = dataclasses.replace(st, arms=tuple(done))
+                case s.Loop(body=inner, latch=latch):
+                    k += 1
+                    new = dataclasses.replace(st, body=visit(inner, counts[k]), latch=visit(latch, counts[k]))
+                case _:
+                    pass
+            out.append(new)
+        return tuple(out)
+
+    return visit(body, counts[0] if counts else 0.0)
+
+
+def _exits(st: s.If) -> bool:
+    """`if (c) { break }`, `{ continue }`: one conditional jump already, nothing to move away."""
+    return not st.orelse and len(st.then) == 1 and isinstance(st.then[0], (s.Break, s.Continue))
+
+
 # --- reading a profile --------------------------------------------------------------------
 
 
@@ -312,5 +385,6 @@ def apply(module: s.Module, target: str) -> tuple[s.Module, list[tuple[int, str,
             functions.append(f)
             continue
         calls = float(counts[0]) or 1.0
-        functions.append(dataclasses.replace(f, counts=tuple(float(c) / calls for c in counts)))
+        per_call = tuple(float(c) / calls for c in counts)
+        functions.append(dataclasses.replace(f, counts=per_call, body=annotate(f.body, per_call)))
     return dataclasses.replace(module, functions=functions), errors
