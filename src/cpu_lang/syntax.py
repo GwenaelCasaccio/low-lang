@@ -452,8 +452,22 @@ type CondExpr = Cond | BoolOp | Not
 ALWAYS = Cond(Imm(1), "==", Imm(1), -1)
 
 
+_CONSTANT_TESTS = {
+    "==": lambda a, b: a == b,
+    "!=": lambda a, b: a != b,
+    "<": lambda a, b: a < b,
+    "<=": lambda a, b: a <= b,
+    ">": lambda a, b: a > b,
+    ">=": lambda a, b: a >= b,
+}
+
+
 def is_always(c: object) -> bool:
-    return isinstance(c, Cond) and c.lhs == Imm(1) and c.op == "==" and c.rhs == Imm(1)
+    """A comparison of two constants that holds: `1 == 1`, and `while (1)`, which is `1 != 0`."""
+    if not (isinstance(c, Cond) and isinstance(c.lhs, Imm) and isinstance(c.rhs, Imm)):
+        return False
+    test = _CONSTANT_TESTS.get(c.op)
+    return test is not None and bool(test(c.lhs.value, c.rhs.value))
 
 
 @dataclass(frozen=True)

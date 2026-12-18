@@ -1188,16 +1188,16 @@ fn _json_word(p: ptr<u8>) -> u64 {
     var w: u32 = o[0]
     var four: u8 = _JSON_ENDS[p[4]]
     var five: u8 = _JSON_ENDS[p[5]]
+    var e: u8 = p[4]
+    var kind: u64 = 0                                // un seul return (voir _json_quick)
     if (w == 1702195828 && four != 0) {
-        return 't'
+        kind = 't'
+    } else if (w == 1819047278 && four != 0) {
+        kind = 'n'
+    } else if (w == 1936482662 && e == 'e' && five != 0) {
+        kind = 'f'
     }
-    if (w == 1819047278 && four != 0) {
-        return 'n'
-    }
-    if (w == 1936482662 && p[4] == 'e' && five != 0) {
-        return 'f'
-    }
-    return 0
+    return kind
 }
 
 // La chaîne qui commence en src (après son guillemet), au bout de text : sa longueur, ses octets, un 0.
@@ -1218,18 +1218,20 @@ fn _json_put(src: ptr<u8>, out: ptr<u8>, last: u64, hop: u64) -> u64 {
 // de text (longueur, octets, 0) : la place d'après ; 0 sinon, et _json_put la prend
 @inline
 fn _json_quick(src: ptr<u8>, out: ptr<u8>, last: u64) -> u64 {
-    if (u64(src) > last) {
-        return 0
+    // un seul return : mis en ligne dans la boucle de _json_tape, son résultat y est écrit à chaque
+    // passage, et ne vit pas d'un tour à l'autre (exprs.live_ranges)
+    var next: u64 = 0
+    if (u64(src) <= last) {
+        var (q: u64, b: u64) = _json_special(src, &out[4])
+        if (((q - 1) & b) == 0 && q != 0) {
+            var len: u64 = _json_first(q)
+            var size: ptr<u32> = ptr<u32>(out)
+            size[0] = u32(len)
+            out[4 + len] = 0
+            next = u64(&out[5 + len])
+        }
     }
-    var (q: u64, b: u64) = _json_special(src, &out[4])
-    if (((q - 1) & b) != 0 || q == 0) {
-        return 0
-    }
-    var len: u64 = _json_first(q)
-    var size: ptr<u32> = ptr<u32>(out)
-    size[0] = u32(len)
-    out[4 + len] = 0
-    return u64(out) + 5 + len
+    return next
 }
 
 // La bande du texte p[0..n], dont les n_marks positions sont dans doc.marks. far[pos] : le même texte
@@ -1244,6 +1246,7 @@ fn _json_tape(p: ptr<u8>, n: u64, n_marks: u64, doc: ptr<JsonDoc>, far: ptr<u8>)
     var marks: ptr<u32> = doc[0].marks
     var text: ptr<u8> = doc[0].text
     var out: ptr<u8> = text
+    var tag: u64 = 2449958197289549824 - u64(text)   // + out : 34 << 56 et la place de la chaîne
     var edge: u64 = select(n < 64, 0, n - 64)        // à partir de là, un élément se lit dans far
     var last: u64 = select(n < 64, 0, u64(p) + n - 64)
     var hop: u64 = u64(far) - u64(p)
@@ -1251,13 +1254,13 @@ fn _json_tape(p: ptr<u8>, n: u64, n_marks: u64, doc: ptr<JsonDoc>, far: ptr<u8>)
     var m: ptr<u32> = marks                          // la position suivante
     var depth: u64 = 0
     var count: u64 = 0
-    var array: u64 = 0                               // 2^63 : le niveau ouvert est un tableau
+    var array: u64 = 9223372036854775808            // 2^63 : le niveau ouvert est un tableau, ou le niveau 0
     marks[n_marks] = u32(n)                          // après le dernier élément : un espace
     while (1) {
         var pos: u64 = u64(m[0])
         m = &m[1]
         var b: ptr<u8> = p
-        if (array == 0 && depth != 0) {              // dans un objet : une clé et ses deux-points
+        if (array == 0) {                            // dans un objet : une clé et ses deux-points
             if (pos >= edge) {
                 b = far
             }
@@ -1265,7 +1268,7 @@ fn _json_tape(p: ptr<u8>, n: u64, n_marks: u64, doc: ptr<JsonDoc>, far: ptr<u8>)
             if (b[pos] != '"') {
                 return 9223372036854775808 + u64(JsonError.Structure)
             }
-            w[0] = 2449958197289549824 | (u64(out) - u64(text))
+            w[0] = u64(out) + tag                  // 34 << 56 | (out - text)
             w = &w[1]
             var key: u64 = _json_quick(&p[pos + 1], out, last)
             @cold
@@ -1292,7 +1295,7 @@ fn _json_tape(p: ptr<u8>, n: u64, n_marks: u64, doc: ptr<JsonDoc>, far: ptr<u8>)
         }
         var c: u64 = u64(b[pos])
         if (c == '"') {
-            w[0] = 2449958197289549824 | (u64(out) - u64(text))
+            w[0] = u64(out) + tag                  // 34 << 56 | (out - text)
             w = &w[1]
             var then: u64 = _json_quick(&p[pos + 1], out, last)
             @cold
