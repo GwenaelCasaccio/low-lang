@@ -80,6 +80,9 @@ GRACEMONT = Uarch(
     line_transfer=25,  # lock add on one cell, 2 E-cores of a cluster: 82 cycles, 4: 176 (i7-1260P)
     spawn_cycles=58_000,  # a scope of one spawn: 87 000 cycles, of two: 145 000 (i7-1260P, E-cores)
     join_cycles=29_000,
+    futex_wait_cycles=948,  # examples/wait.cl: wait_passes, wake_alone (i7-1260P, E-core)
+    futex_wake_cycles=680,
+    wake_latency=6_570,  # ball: 7 250 cycles per pass, the wake included
     cas_retry=0.1,  # cas loop: 2 E-cores 150 to 165 cycles (152 simulated), 4: 323 to 367 (359)
     lock_herd=0.37,  # lock(m[0]) { c[0] += 1 }: 2 E-cores 95 to 131 cycles (88), 4: 352 to 430 (371)
     l1i=CacheSpec("L1i", 64 * 1024, 8, 0, 32.0),

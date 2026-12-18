@@ -3880,6 +3880,27 @@ fn count(n: u64, out: ptr<u64>) {
   (« … et 64 pour ses arguments, 160 pour ses tls var »).
 - **Limites** : les threads du banc (`@data(threads = N)`) partagent le bloc du thread principal.
 
+### Dormir et réveiller : `wait` / `wake`
+
+`wait(&c[0], v)` dort tant que `c[0]` vaut `v`, et rend tout de suite si la cellule a déjà
+changé. `wake(&c[0], n)` réveille au plus `n` threads qui dorment sur la cellule et rend combien
+(#194). C'est le futex du noyau (`FUTEX_WAIT_PRIVATE`, `FUTEX_WAKE_PRIVATE`), qui compare le
+demi-mot bas de la cellule (32 bits). `wait` peut rendre sans réveil : relis la cellule et attends
+de nouveau (`examples/wait.cl`).
+
+Le prix est un appel système à chaque fois, mesuré sur un i7-1260P (en cycles) :
+
+| | P-core | E-core |
+|---|---:|---:|
+| `wake` sans personne à réveiller | 376 | 680 |
+| `wait` sur une valeur qui n'y est plus | 550 | 948 |
+| passage de la balle (`ball`) : wake, puis l'autre thread repart | 5 500 | 7 250 |
+
+La co-simulation (`sim -f ball`) fait dormir le thread jusqu'au `wake` sur sa cellule. Il repart
+`wake_latency` cycles après, une valeur tirée de `ball` ; les deux autres coûts ont été mesurés à
+part. Avec n = 200 : −3 % sur P-core, −1 % sur E-core. Un thread qui dort sans personne pour le
+réveiller arrête la simulation (« un wake perdu ? »).
+
 ### Plusieurs codes à la fois : `sim` sur un `scope`
 
 `cpu-lang sim examples/mpmd.cl -f pc` simule `pc` **et** les threads de son `scope` ensemble

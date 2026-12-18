@@ -141,6 +141,7 @@ fn sys_exit_group(code: i32) -> i64 for aarch64 {
 // (FUTEX_WAKE : au plus val threads) ; timeout : 0, sans limite
 const FUTEX_WAIT = 0
 const FUTEX_WAKE = 1
+const FUTEX_PRIVATE = 128                  // entre les threads d'un processus : sans table partagée
 
 fn sys_futex(addr: ptr<u32>, op: i32, val: u32, timeout: ptr<i64>) -> i64 for x86_64 {
     return syscall(202, addr, op, val, timeout)

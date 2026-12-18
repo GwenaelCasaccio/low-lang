@@ -480,7 +480,13 @@ def print_bench(console: Console, results: list[BenchResult]) -> None:
 SIBLING_BUSY = 0.10  # above: the other hyperthread of the core shared it enough to inflate the cycles
 
 
-SPAN_CHARS = {"run": ("█", "green"), "line": ("▓", "yellow"), "join": ("·", "dim"), "os": ("▒", "magenta")}
+SPAN_CHARS = {
+    "run": ("█", "green"),
+    "line": ("▓", "yellow"),
+    "join": ("·", "dim"),
+    "os": ("▒", "magenta"),
+    "sleep": ("~", "blue"),
+}
 
 
 def _lane(run: ThreadRun, total: float, width: int) -> Text:
@@ -514,6 +520,8 @@ def print_mpmd(console: Console, report: MpmdReport, width: int = 64) -> None:
         ("lignes reçues", "right"),
         ("attente lignes", "right"),
         ("verrouillées", "right"),
+        ("futex", "right"),
+        ("dort", "right"),
     ]:
         t.add_column(col, justify=just)  # type: ignore[arg-type]
     for k, r in enumerate(report.threads):
@@ -527,13 +535,19 @@ def print_mpmd(console: Console, report: MpmdReport, width: int = 64) -> None:
             str(r.transfers),
             f"{r.waited / max(r.end - r.start, 1.0):.0%}",
             str(r.locked),
+            str(r.futex),
+            f"{r.slept / max(r.end - r.start, 1.0):.0%}",
         )
     lanes = Text()
     for k, r in enumerate(report.threads):
         lanes.append(f"{k:>3} ")
         lanes.append_text(_lane(r, total, width))
         lanes.append(f"  {r.function}\n")
-    legend = Text("█ calcule  ▓ attend une ligne d'un autre cœur  ▒ noyau (spawn, join)  · attend ses threads", "dim")
+    legend = Text(
+        "█ calcule  ▓ attend une ligne d'un autre cœur  ▒ noyau (spawn, join, futex)  ~ dort (wait)  "
+        "· attend ses threads",
+        "dim",
+    )
     title = f"{report.function} · {len(report.threads)} threads simulés ensemble · {report.cycles:,.0f} cycles".replace(
         ",", " "
     )
