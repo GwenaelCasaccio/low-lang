@@ -90,6 +90,10 @@ GRACEMONT = Uarch(
     btb_entries=5 * 1024,
     decode_width=3,  # per cluster
     decode_clusters=2,
+    # a branch the fast predictor gets wrong and the TAGE right: delivery stops 2 cycles. Measured
+    # (i7-1260P, a cmp [m], 0 / jne over one add, well predicted): 2.09 cycles always taken or never,
+    # 2.59 alternating; the sw series (a[i] == 0 one time in 100 to 2) -1 to -9% with 2, -12 to -17% with 1
+    override_penalty=2,
     fetch_bytes=32,
     idq_size=64,
     taken_per_cycle=1,

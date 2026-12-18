@@ -338,22 +338,34 @@ class FrontEnd:
             self._ready = [False] * n
             # the window holding each entry's end: at most 15 bytes an instruction, the rest of a
             # span is the alignment padding after it (a ret before the next function)
+            fb = self.ua.fetch_bytes
             window = [
                 None
                 if (span := self.unit[idx].span) is None
-                else (min(span[1], span[0] + 15 * self.unit[idx].instrs) - 1) // self.ua.fetch_bytes
+                else (min(span[1], span[0] + 15 * self.unit[idx].instrs) - 1) // fb
                 for _, idx in self.stream
             ]
             cut = [self.taken[k] or self.stop[k] for k in range(n)]
-            self._starts = [0] + [
+            starts = [0] + [
                 k + 1
                 for k in range(n)
                 if cut[k] or (k + 1 < n and window[k] is not None and window[k + 1] != window[k])
             ]
-            block, self._block = 0, []  # the block of each chunk
-            for j, start in enumerate(self._starts):
+            # a block entered by a taken branch on an instruction across a window boundary
+            # fetches the window of its first bytes too, with nothing to decode in it: an empty
+            # chunk, a cycle of the predictor. Measured on an i7-1260P E-core: two blocks per
+            # iteration, 2.06 cycles; 3.06 when the second starts at +30 of a 32-byte window
+            # with a 4-byte instruction (sw: the block after a skipped `add`)
+            self._starts, self._block, block = [], [], 0  # the block of each chunk
+            for j, start in enumerate(starts):
+                entered = j == 0 or cut[start - 1]
                 if j and start > 0 and cut[start - 1]:
                     block += 1
+                span = self.unit[self.stream[start][1]].span if start < n else None
+                if entered and span is not None and span[0] // fb != window[start]:
+                    self._starts.append(start)  # the empty chunk: ends where the next one starts
+                    self._block.append(block)
+                self._starts.append(start)
                 self._block.append(block)
             self._queues: list[list[tuple[int, int, int]]] = [[] for _ in range(self.ua.decode_clusters)]
             self._next_block = 0  # the next chunk to hand out

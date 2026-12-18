@@ -115,3 +115,43 @@ def test_a_loop_across_two_fetch_windows() -> None:
     assert fn is not None
     r = analyze_loop(fn, fn.loops()[0], GRACEMONT, program=program)
     assert r.cycles_per_iter == pytest.approx(2.0, abs=0.05)
+
+
+SKIP = """
+@data(n = 4096, a = uniform(LO, HI))
+fn sw(a: ptr<u64>, n: u64) -> u64 {
+    var hits: u64 = 0
+    var v: u64 = 0
+    var i: u64 = 0
+    do {
+        hits += a[i]
+        if (a[i] == 0) {
+            v += hits
+        }
+        i += 1
+    } while (i < n)
+    return hits + v
+}
+"""
+
+
+@pytest.mark.parametrize(
+    ("lo", "hi", "measured"),
+    [(1, 9, 3.08), (0, 1, 3.71), (0, 3, 3.63)],
+)
+def test_a_block_entered_across_a_fetch_window(lo: int, hi: int, measured: float) -> None:
+    # the jne skips `add v, hits` and lands at +30 on `add i, 1` (4 bytes), across the 32-byte
+    # boundary: that block fetches two windows. Never zero: 3.08 cycles per iteration on an
+    # i7-1260P E-core (2.09 simulated before). Zero one time in 2 or 4: the fast predictor's
+    # guesses the TAGE corrects stop delivery 2 cycles (3.71, 3.63; 2.59, 2.92 simulated before)
+    from cpu_lang.sim import analyze_loop
+    from cpu_lang.uarch import GRACEMONT
+
+    from .conftest import compile_ok
+
+    program = compile_ok(SKIP.replace("LO", str(lo)).replace("HI", str(hi)))
+    fn = program.function("sw")
+    assert fn is not None
+    # called again and again on the same data, as the bench does: the predictor learns the pattern
+    r = analyze_loop(fn, fn.loops()[0], GRACEMONT, program=program, repeated=True)
+    assert r.cycles_per_iter == pytest.approx(measured, rel=0.1)
