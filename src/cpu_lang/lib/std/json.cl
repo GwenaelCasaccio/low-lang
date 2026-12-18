@@ -636,10 +636,8 @@ fn _json_ends_of(c: u64) -> u64 {
 }
 
 const _JSON_ESCAPE: [u8; 256] = |i| _json_escape_of(i)
-const _JSON_HEX12: [u32; 256] = |i| _json_hex_at(i, 12)
-const _JSON_HEX8: [u32; 256] = |i| _json_hex_at(i, 8)
-const _JSON_HEX4: [u32; 256] = |i| _json_hex_at(i, 4)
-const _JSON_HEX0: [u32; 256] = |i| _json_hex_at(i, 0)
+// Quatre tables à la suite (une seule adresse de base) : l'octet i du chiffre de rang j (12, 8, 4, 0)
+const _JSON_HEX: [u32; 1024] = |i| _json_hex_at(i & 255, 12 - 4 * (i >> 8))
 const _JSON_ENDS: [u8; 256] = |i| _json_ends_of(i)
 
 @inline
@@ -716,10 +714,10 @@ fn _json_special(src: ptr<u8>, dst: ptr<u8>) -> (u64, u64) for aarch64 {
 // comme simdjson : quatre lectures et trois OR)
 @inline
 fn _json_hex4(p: ptr<u8>) -> u64 {
-    var h: u64 = u64(_JSON_HEX12[p[0]])
-    h |= u64(_JSON_HEX8[p[1]])
-    h |= u64(_JSON_HEX4[p[2]])
-    h |= u64(_JSON_HEX0[p[3]])
+    var h: u64 = u64(_JSON_HEX[p[0]])
+    h |= u64(_JSON_HEX[256 + u64(p[1])])
+    h |= u64(_JSON_HEX[512 + u64(p[2])])
+    h |= u64(_JSON_HEX[768 + u64(p[3])])
     return h
 }
 
@@ -740,24 +738,21 @@ fn _json_unicode(src: ptr<u8>, dst: ptr<u8>) -> (u64, u64) {
             return (0, 0)
         }
         c = ((c - 55296) << 10) + (low - 56320) + 65536
-        dst[0] = u8(240 | (c >> 18))
-        dst[1] = u8(128 | (c >> 12 & 63))
-        dst[2] = u8(128 | (c >> 6 & 63))
-        dst[3] = u8(128 | (c & 63))
+        var w4: ptr<u32> = ptr<u32>(dst)
+        w4[0] = u32(2155905264 | (c >> 18) | (c >> 12 & 63) << 8 | (c >> 6 & 63) << 16 | (c & 63) << 24)
         return (12, 4)
     }
     if (c < 128) {
         dst[0] = u8(c)
         return (6, 1)
     }
+    // un seul mot écrit : 32 octets au moins suivent dst (la copie par vecteurs les écrit déjà)
+    var w: ptr<u32> = ptr<u32>(dst)
     if (c < 2048) {
-        dst[0] = u8(192 | (c >> 6))
-        dst[1] = u8(128 | (c & 63))
+        w[0] = u32(32960 | (c >> 6) | (c & 63) << 8)
         return (6, 2)
     }
-    dst[0] = u8(224 | (c >> 12))
-    dst[1] = u8(128 | (c >> 6 & 63))
-    dst[2] = u8(128 | (c & 63))
+    w[0] = u32(8421600 | (c >> 12) | (c >> 6 & 63) << 8 | (c & 63) << 16)
     return (6, 3)
 }
 
