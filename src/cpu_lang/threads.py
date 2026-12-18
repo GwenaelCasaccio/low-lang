@@ -166,6 +166,19 @@ def _first[T](node: object, cls: type[T]) -> T | None:
     return None
 
 
+def tls_entries(module: s.Module) -> s.Module:
+    """With a `tls var`, each @entry starts by setting up the main thread's block (cl_tls_init, #192);
+    with the libc, the libc does it (and the program has no @entry)."""
+    if not any(g.tls for g in module.globals):
+        return module
+    start = s.CallStmt(s.FnCall("cl_tls_init", ()), 0)
+    functions = [
+        dataclasses.replace(f, body=(dataclasses.replace(start, line=f.line), *f.body)) if f.entry else f
+        for f in module.functions
+    ]
+    return dataclasses.replace(module, functions=functions)
+
+
 def rewrite(module: s.Module) -> s.Module:
     """Each scope and spawn of the functions and tests as calls to std.thread."""
     if _first((module.functions, module.tests), (s.Scope, s.Spawn)) is None:  # type: ignore[arg-type]

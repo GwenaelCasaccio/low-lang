@@ -934,6 +934,12 @@ CL_CLONE3 = s.Function(
 )
 
 
+# cl_tls_init: the main thread's block for the `tls var` (#192), called first by each @entry
+# (threads.tls_entries) and by the harness's; its code: codegen.spawn_code (a weak, empty one in
+# a module that has no `tls var`)
+CL_TLS_INIT = s.Function("cl_tls_init", (), (), 0, extern=True, module="(builtin)")
+
+
 def is_builtin(f: s.Function | None) -> bool:
     """syscall, cl_clone3: given by the compiler, not by the libc."""
     return f is not None and f.extern and f.module == "(builtin)"
@@ -2816,6 +2822,10 @@ class Lowerer:
                     RegOp(sized(t.info.canonical, RegClass.GPR, 64)),
                     MemOp("rsp", None, 1, self.fn.arrays[ident]),
                 )
+            case s.AddrOf(symbol, tls=True):  # this thread's copy: fs:0 holds the block's address (#192)
+                r64 = RegOp(sized(t.info.canonical, RegClass.GPR, 64))
+                self.raw("mov", r64, MemOp(None, None, 1, 0, "qword", segment="fs"))
+                self.raw("lea", r64, MemOp(r64.name, None, 1, 0, None, f"{symbol}@tpoff"))
             case s.AddrOf(symbol):
                 self.raw(
                     "lea", RegOp(sized(t.info.canonical, RegClass.GPR, 64)), MemOp("rip", None, 1, 0, None, symbol)

@@ -17,7 +17,10 @@ from cpu_lang import syntax as s
 from cpu_lang.ir import Diagnostic, ImmOp, IrFunction, IrInstr, IrLoop, IrNode, LabelOp, Level, MemOp, RegOp
 
 TOP = 64  # the words thread_make lays at the top: the function, six arguments, one empty word
-OWN = {"cl_clone3": {"x86_64": 8, "aarch64": 0}}  # the compiler's own code: its return address
+OWN = {
+    "cl_clone3": {"x86_64": 8, "aarch64": 0},
+    "cl_tls_init": {"x86_64": 8, "aarch64": 0},
+}  # the compiler's own code: its return address
 
 
 # what a thread costs, created then joined (examples/threads.cl, spawn_cost): the threshold below
@@ -139,8 +142,11 @@ def _pinned(functions: list[IrFunction], spawns: tuple[s.SpawnSite, ...]) -> lis
     return diags
 
 
-def check(functions: list[IrFunction], spawns: tuple[s.SpawnSite, ...], consts: dict[str, int]) -> list[Diagnostic]:
-    """Each spawn against what its function needs; the size found noted at the top of __spawn_f."""
+def check(
+    functions: list[IrFunction], spawns: tuple[s.SpawnSite, ...], consts: dict[str, int], tls: int = 0
+) -> list[Diagnostic]:
+    """Each spawn against what its function needs, plus its `tls var` block (tls bytes, taken at the
+    bottom of its stack: codegen.tls_block); the size found noted at the top of __spawn_f."""
     diags: list[Diagnostic] = []
     if not spawns:
         return diags
@@ -164,17 +170,16 @@ def check(functions: list[IrFunction], spawns: tuple[s.SpawnSite, ...], consts: 
             diags.append(Diagnostic(Level.WARNING, site.line, f"spawn {site.function} : la pile ne se calcule pas "
                                     f"({need}) : stack = {site.stack} non vérifié", file=site.source))  # fmt: skip
             continue
-        note = (
-            f"pile : {site.function} (et __spawn_{site.function}) prend au plus {need} octets, et {TOP} pour ses "
-            "arguments"
-        )
+        args = f"{TOP} pour ses arguments" + (f", {tls} pour ses tls var" if tls else "")
+        note = f"pile : {site.function} (et __spawn_{site.function}) prend au plus {need} octets, et {args}"
         if note not in wrapper.fused:
             wrapper.fused = (*wrapper.fused, note)
+        least = need + TOP + tls
         if given is None:
-            why = f"spawn {site.function} : stack = {site.stack} n'est pas une constante : {need + TOP} octets au moins"
+            why = f"spawn {site.function} : stack = {site.stack} n'est pas une constante : {least} octets au moins"
             diags.append(Diagnostic(Level.WARNING, site.line, f"{why}, non vérifié", file=site.source))
-        elif given < need + TOP:
+        elif given < least:
             diags.append(Diagnostic(Level.ERROR, site.line, f"spawn {site.function} : stack = {given}, il en faut "
-                                    f"{need + TOP} ({need} pour {site.function} et ce qu'il appelle, {TOP} pour ses "
-                                    "arguments)", file=site.source))  # fmt: skip
+                                    f"{least} ({need} pour {site.function} et ce qu'il appelle, {args})",
+                                    file=site.source))  # fmt: skip
     return diags

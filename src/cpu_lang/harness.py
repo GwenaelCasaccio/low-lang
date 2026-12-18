@@ -102,6 +102,7 @@ fn cl_flush() {{
 }}
 @entry
 fn {ENTRY}(argc: u64, argv: ptr<ptr<u8>>) {{
+    cl_tls_init()
     var code: i32 = cl_main(i32(argc), argv)
     sys_exit_group(code)
 }}
@@ -139,6 +140,7 @@ fn cl_spawn(entry: u64, arg: u64) -> i64 {{
 }}
 @entry
 fn {ENTRY}(argc: u64, argv: ptr<ptr<u8>>) {{
+    cl_tls_init()
     var code: i32 = cl_bench(i32(argc), argv)
     sys_exit_group(code)
 }}

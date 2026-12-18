@@ -1,6 +1,6 @@
 // cpu-lang grammar (LALR). Newlines terminate statements.
 
-start: _NL? (target_decl | import_decl | function | schedule | global_decl | struct_decl | union_decl | enum_decl
+start: _NL? (target_decl | import_decl | function | schedule | global_decl | tls_decl | struct_decl | union_decl | enum_decl
             | extern_decl | test_decl | distinct_decl | interface_decl | impl_decl | opt_budget)*
 
 // interface Shape { fn area(p: ptr<Self>, i: u64) -> f64 }: methods a type implements (generics.py)
@@ -48,6 +48,7 @@ ufield: NAME [":" kind]
 // const N = 64 ; const T: [u8; 4] = [1, 2, 3, 4] ; const MSG = "salut" ; global hits: u64 = 0
 global_decl: GKIND NAME [":" kind] ["align" INT] ["=" ginit] _NL   // align 64: on a cache line
 GKIND: "const" | "global"
+tls_decl: "tls" "var" NAME ":" kind ["align" INT] _NL  // tls var hits: u64: one per thread, zeros (#192)
 ?ginit: gval
       | "[" _NL? gval ("," _NL? gval)* ","? _NL? "]" -> ginit_list   // one per line allowed
       | STRING                   -> ginit_str
