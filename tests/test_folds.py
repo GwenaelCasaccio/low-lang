@@ -111,3 +111,41 @@ def test_folded_code_runs(tmp_path: Path) -> None:
     exe = tmp_path / "t"
     subprocess.run(["cc", "-O1", "-o", str(exe), str(tmp_path / "main.c"), str(tmp_path / "k.s")], check=True)
     assert subprocess.run([str(exe)], check=False).returncode == 0
+
+
+INLINED = """
+@inline
+fn pick(c: ptr<u64>, i: u64) -> u64 {
+    var b: ptr<u64> = c
+    if (i >= c[1]) {
+        b = &c[8]
+    }
+    return b[i]
+}
+
+fn f(c: ptr<u64>, n: u64) -> u64 {
+    var s: u64 = 0
+    var i: u64 = 0
+    while (i < n) {
+        s += pick(c, i)
+        i += 1
+    }
+    return s
+}
+"""
+
+
+def test_an_inlined_parameter_shares_the_register_of_its_argument() -> None:
+    # pick.1.c = c and pick.1.i = i, neither written while the copy lives: no mov (exprs.allocate,
+    # same_value); b = c is written again in the if: a real copy
+    f = compile_ok(INLINED).function("f")
+    assert f is not None
+
+    def flat(nodes: list[IrNode]) -> list[IrInstr]:
+        return [
+            i for n in nodes for i in (flat(n.body) if isinstance(n, IrLoop) else [n] if isinstance(n, IrInstr) else [])
+        ]
+
+    sources = [i.source for i in flat(f.body)]
+    assert not any(x.startswith(("mov pick.1.c,", "mov pick.1.i,")) for x in sources)
+    assert any(x.startswith("mov pick.1.b,") for x in sources)
