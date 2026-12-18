@@ -47,3 +47,14 @@ for c in $cores; do
     echo; echo "Document entier : bande de cpu-lang contre DOM de simdjson"; echo; ./harness "$cpu" "$atom" dom $corpus
     echo; echo "Lecture selon un schéma contre On-Demand"; echo; ./harness "$cpu" "$atom" schema corpus/twitter.json corpus/citm_catalog.json
 done
+# JSON Lines : un thread par cœur physique (le premier processeur de chacun), 1, 2, 4 puis tous
+phys=$(lscpu -p=CPU,CORE | grep -v '^#' | awk -F, '!seen[$2]++ {print $1}' | paste -sd,)
+count=$(echo "$phys" | tr ',' '\n' | wc -l)
+echo; echo "### JSON Lines (cpu-lang : un thread par cœur physique ; simdjson parse_many : un thread)"; echo
+head=1
+for t in $(printf '1\n2\n4\n%s\n' "$count" | sort -nu); do
+    [ "$t" -gt "$count" ] && continue
+    list=$(echo "$phys" | cut -d, -f1-"$t")
+    if [ $head = 1 ]; then ./harness "$list" 0 lines corpus/twitter.json corpus/canada.json; head=0
+    else ./harness "$list" 0 lines corpus/twitter.json corpus/canada.json | tail -n +3; fi
+done

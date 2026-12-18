@@ -2,9 +2,13 @@
 // (On-Demand). Cycles par 64 octets de texte, le meilleur de plusieurs passes, sur un cœur épinglé.
 //
 //   harness CPU ATOM stage1|dom|schema FICHIER...
+//   harness CPUS ATOM lines FICHIER...
 //
 // CPU : le cœur où tourner ; ATOM : 1 si c'est un E-core (les compteurs y ont un autre type PMU).
 // Chaque mesure vérifie d'abord que les deux côtés lisent la même chose ; sinon la ligne le dit.
+// lines : JSON Lines, un thread par cœur de la liste CPUS (0,2,4,6) contre parse_many de simdjson
+// (un thread) ; le texte est fait des "statuses" du fichier (sinon du fichier entier), un par ligne,
+// répétés jusqu'à 32 Mo. Des Go/s, en temps réel.
 #include "simdjson.h"
 #include <linux/perf_event.h>
 #include <sys/syscall.h>
@@ -31,6 +35,8 @@ extern "C" uint64_t tweets_sum(void *, uint64_t);
 extern "C" uint64_t performances_sum(void *, uint64_t);
 extern "C" uint64_t tweet_size();
 extern "C" uint64_t performance_size();
+extern "C" bool lines_setup(uint64_t);
+extern "C" uint64_t lines(const uint8_t *, uint64_t, uint64_t, uint64_t *);
 
 using namespace simdjson;
 
@@ -117,9 +123,51 @@ static uint64_t sum_perfs(const std::vector<SPerf> &v) {
   return h;
 }
 
+// JSON Lines : chaque fichier en lignes (ses "statuses", sinon lui-même, minifiés), sur les cœurs cpus
+static int run_lines(const std::vector<int> &cpus, int argc, char **argv) {
+  if (!lines_setup(1ull << 32)) return 1;
+  printf("| fichier | threads | cpu-lang Go/s | simdjson parse_many Go/s | rapport |\n|---|---:|---:|---:|---:|\n");
+  for (int k = 4; k < argc; k++) {
+    std::ifstream f(argv[k], std::ios::binary); std::stringstream b; b << f.rdbuf(); std::string whole = b.str();
+    dom::parser one; dom::element root; if (one.parse(whole).get(root)) return 1;
+    std::string unit;
+    dom::array statuses;
+    if (!root["statuses"].get(statuses)) for (dom::element e : statuses) { unit += minify(e); unit += '\n'; }
+    else { unit = minify(root); unit += '\n'; }
+    std::string text; while (text.size() < (32u << 20)) text += unit;
+    padded_string ps(text);
+    const uint8_t *q = (const uint8_t *)text.data(); size_t n = text.size();
+    uint64_t words = 0, count = lines(q, n, cpus.size(), &words);
+    size_t batch = std::max<size_t>(1u << 20, 2 * unit.size());       // un document tient dans un lot
+    dom::parser pa; dom::document_stream stream; if (pa.parse_many(ps, batch).get(stream)) return 1;
+    uint64_t theirs_count = 0, theirs_words = 0;
+    for (auto d : stream) { if (d.error()) return 1; theirs_count++; theirs_words += pa.doc.tape[0] & 0xFFFFFFFFFFFFFFull; }
+    bool same = count == theirs_count && words == theirs_words;
+    auto wall = [&](const std::function<void()> &g) {
+      uint64_t lo = ~0ull;
+      for (int i = 0; i < 20; i++) { uint64_t a = now_ns(); g(); uint64_t z = now_ns(); lo = std::min(lo, z - a); }
+      return double(n) / double(lo);                      // octets par ns : Go/s
+    };
+    double mine = wall([&] { uint64_t w; lines(q, n, cpus.size(), &w); });
+    double theirs = wall([&] { dom::document_stream s2; if (!pa.parse_many(ps, batch).get(s2)) for (auto d : s2) (void)d; });
+    const char *name = strrchr(argv[k], '/'); name = name ? name + 1 : argv[k];
+    printf("| %s (%zu docs) | %zu | %.2f | %.2f | %.2f%s |\n", name, size_t(count), cpus.size(), mine, theirs,
+           theirs / mine, same ? "" : " (DIFFÉRENT)");
+    fflush(stdout);
+  }
+  return 0;
+}
+
 int main(int argc, char **argv) {
-  if (argc < 5) { fprintf(stderr, "harness CPU ATOM stage1|dom|schema FICHIER...\n"); return 1; }
-  int cpu = atoi(argv[1]); bool atom = atoi(argv[2]); std::string mode = argv[3];
+  if (argc < 5) { fprintf(stderr, "harness CPU ATOM stage1|dom|schema FICHIER... ; harness CPUS ATOM lines FICHIER...\n"); return 1; }
+  std::string mode = argv[3];
+  if (mode == "lines") {
+    std::vector<int> cpus; cpu_set_t all; CPU_ZERO(&all);
+    for (char *c = strtok(argv[1], ","); c; c = strtok(nullptr, ",")) { cpus.push_back(atoi(c)); CPU_SET(cpus.back(), &all); }
+    sched_setaffinity(0, sizeof all, &all);
+    return run_lines(cpus, argc, argv);
+  }
+  int cpu = atoi(argv[1]); bool atom = atoi(argv[2]);
   cpu_set_t set; CPU_ZERO(&set); CPU_SET(cpu, &set); sched_setaffinity(0, sizeof set, &set);
   // un processeur hybride a un PMU par sorte de cœur (cpu_core, cpu_atom) : son numéro dans les bits hauts
   uint64_t pmu = 0;
