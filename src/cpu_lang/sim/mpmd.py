@@ -1,0 +1,284 @@
+"""Programs of several codes (MPMD, #193): a function whose `scope` spawns threads running other
+functions (a producer and a consumer, a pool), simulated together.
+
+Co-simulation: each thread has its own interpreter (registers, stack) over one shared memory, and
+its own clock. The thread whose clock is the earliest runs its next instruction, so the threads
+meet in memory in the order of their clocks; a store is seen by the others from then on. An
+instruction costs 1 / issue width of its core (the hot loop at full width: an optimistic bound),
+plus what the cores make it wait for: a load of a line another core modified waits for the
+transfer (`coherence_latency`), a locked operation or a fence for its own cost. A thread that waits
+for another (an atomic index read in a loop) really runs that loop: its turns are counted.
+
+std.thread is not interpreted (mmap, clone3, futex): thread_make, thread_pin, thread_start and
+thread_join_all are done here; a spawn costs its core's spawn_cycles to the thread that makes it
+(the new thread starts then), a join join_cycles once the last of its threads ended (measured).
+The thread k runs on its own core, of the kind its `pin` asks for (#191), its default core
+otherwise.
+
+Hypotheses (as for one loop): loads hit the L1 unless the line is on another core; no store
+buffer: a store is seen at once, its RFO costs nothing to the writer."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+
+from cpu_lang import isa
+from cpu_lang.ir import IrFunction, IrInstr, LabelOp, Program, RegOp
+from cpu_lang.sim.cache import Coherence
+from cpu_lang.sim.code import is_indirect_call
+from cpu_lang.sim.interp import MASK, STACK_TOP, InterpError, _label, _Machine, setup
+from cpu_lang.sim.memory import STACK_FLOOR, is_locked
+from cpu_lang.uarch.model import Uarch
+
+STD = ("thread_make", "thread_start", "thread_pin", "thread_join_all")
+SPAWN_BASE = 0x7E00_0000_0000  # the blocks thread_make gives (the real ones: mmap)
+BLOCK = 0x1000
+THREAD_STACK = 1 << 24  # each thread's stack, below the one before (all above STACK_FLOOR)
+FENCES = frozenset({"mfence", "dmb"})
+MAX_STEPS = 4_000_000
+ARGS = {"x86_64": ("rdi", "rsi", "rdx", "rcx", "r8", "r9"), "aarch64": ("x0", "x1", "x2", "x3", "x4", "x5")}
+RESULT = {"x86_64": "rax", "aarch64": "x0"}
+SP = {"x86_64": "rsp", "aarch64": "xsp"}
+
+
+class MpmdError(Exception):
+    pass
+
+
+@dataclass
+class ThreadRun:
+    """What one thread did: its function, its core, when it ran, what it waited for."""
+
+    function: str
+    core: str  # the microarchitecture's name
+    start: float
+    end: float = 0.0
+    instructions: int = 0
+    transfers: int = 0  # loads of a line another core had modified
+    waited: float = 0.0  # cycles of those transfers
+    locked: int = 0  # locked operations and fences
+    joined: float = 0.0  # cycles waiting in thread_join_all for its threads
+    # (from, to, what): "run", "line" (waiting for a transfer), "join" (for its threads), "os"
+    # (the kernel: mmap, clone3, futex, munmap); consecutive ones merged
+    spans: list[tuple[float, float, str]] = field(default_factory=list)
+
+    def mark(self, start: float, end: float, what: str) -> None:
+        if end <= start:
+            return
+        if self.spans and self.spans[-1][2] == what and abs(self.spans[-1][1] - start) < 1e-9:
+            self.spans[-1] = (self.spans[-1][0], end, what)
+        else:
+            self.spans.append((start, end, what))
+
+
+@dataclass
+class MpmdReport:
+    function: str
+    threads: list[ThreadRun]  # the calling thread first, then in the order they were spawned
+    steps: int
+    memory: dict[int, int | None] = field(default_factory=dict, repr=False)  # qwords written, at the end
+
+    @property
+    def cycles(self) -> float:
+        return self.threads[0].end
+
+
+class _Thread:
+    def __init__(self, sim: _Sim, machine: _Machine, name: str, clock: float, ua: Uarch) -> None:
+        self.sim, self.machine, self.ua = sim, machine, ua
+        fn = sim.program.function(name)
+        if fn is None:
+            raise MpmdError(f"'{name}' n'est pas une fonction du programme")
+        self.instrs, self.labels = fn.code()
+        self.pc = self.labels[name]
+        self.frames: list[tuple[list[IrInstr], dict[str, int], int]] = []
+        self.clock = clock
+        self.core = len(sim.threads)
+        self.children: list[_Thread] = []
+        self.done = False
+        self.run = ThreadRun(name.removeprefix("__spawn_"), ua.name, clock)
+        self.cost = 1.0 / ua.issue_width
+
+    @property
+    def blocked(self) -> bool:
+        return any(not c.done for c in self.children) and self._joining()
+
+    def _joining(self) -> bool:
+        instr = self.instrs[self.pc]
+        return instr.mnemonic in isa.CALLS and not is_indirect_call(instr) and _label(instr) == "thread_join_all"
+
+    def step(self) -> None:
+        instr = self.instrs[self.pc]
+        m = instr.mnemonic
+        self.run.instructions += 1
+        before, cost, waited = self.clock, self.cost, 0.0
+        nxt = self.pc + 1
+        if instr.table is not None:
+            nxt = self.labels[self.machine.table_target(instr)]
+        elif m in isa.BRANCHES or m in isa.JUMPS:
+            label = instr.operands[0]
+            assert isinstance(label, LabelOp)
+            taken = True if m in isa.JUMPS else self.machine.taken(instr)
+            if taken is None:
+                raise MpmdError(f"{self.run.function}, ligne {instr.line} : condition inconnue pour « {instr.source} »")
+            if taken:
+                if label.label not in self.labels:
+                    raise MpmdError(f"{self.run.function}, ligne {instr.line} : saut hors de la fonction")
+                nxt = self.labels[label.label]
+        elif m == "ret":
+            if not self.frames:
+                self.finish()
+                return
+            self.machine.ret()
+            self.instrs, self.labels, nxt = self.frames.pop()
+        elif m in isa.CALLS:
+            name = self.machine.callee(instr) if is_indirect_call(instr) else _label(instr)
+            if name in STD:  # the kernel's work (mmap, clone3, futex): its own spans
+                self.sim.std(self, name)
+                self.pc = nxt
+                return
+            else:
+                callee = self.sim.program.function(name)
+                if callee is None or name in self.sim.program.externs:
+                    raise MpmdError(f"{self.run.function}, ligne {instr.line} : appel de '{name}' (externe) exécuté")
+                if len(self.frames) >= 10_000:
+                    raise MpmdError(f"{self.run.function} : récursion de plus de 10000 appels")
+                self.machine.call()
+                self.frames.append((self.instrs, self.labels, self.pc + 1))
+                self.instrs, self.labels = callee.code()
+                nxt = self.labels[name]
+        elif m in isa.SYSCALLS:
+            raise MpmdError(
+                f"{self.run.function}, ligne {instr.line} : appel système exécuté (le noyau n'est pas simulé)"
+            )
+        else:
+            atomic = instr.atomic or is_locked(instr)
+            for address, size, store in self.machine.accesses_of(instr):
+                if address >= STACK_FLOOR:
+                    continue  # its own stack
+                got, _ = self.sim.coherence.access(self.core, address, size, store, atomic)
+                if got and not store:  # the line comes from the core that wrote it
+                    waited += self.ua.coherence_latency
+                    self.run.transfers += 1
+            if is_locked(instr) or m in FENCES:
+                self.run.locked += 1
+                found = self.ua.cost(m, "m", 64)
+                cost += found.latency if found is not None else 20
+            self.machine.execute(instr)
+        self.clock = before + cost + waited
+        self.run.waited += waited
+        self.run.mark(before, before + cost, "run")
+        self.run.mark(before + cost, self.clock, "line")
+        self.pc = nxt
+
+    def finish(self) -> None:
+        self.done = True
+        self.run.end = self.clock
+
+
+class _Sim:
+    def __init__(self, program: Program, uas: dict[int, Uarch], default: Uarch) -> None:
+        self.program, self.uas, self.default = program, uas, default
+        self.coherence = Coherence()
+        self.threads: list[_Thread] = []
+        self.blocks: dict[int, tuple[str, int]] = {}  # thread_make's block -> (function, pin kind)
+
+    def std(self, t: _Thread, name: str) -> None:
+        """A call into std.thread, done here: the kernel's time added to the thread's clock."""
+        target = self.program.target
+        regs = ARGS[target]
+        m = t.machine
+        arg = [m.regs.get(r, 0) if r not in m.unknown else None for r in regs]
+        if name == "thread_make":
+            entry = m.functions.get(arg[2] or 0)
+            if entry is None:
+                raise MpmdError("spawn : la fonction lancée n'est pas connue")
+            block = SPAWN_BASE + BLOCK * len(self.blocks)
+            self.blocks[block] = (entry, 0)
+            m.write(RegOp(RESULT[target]), block)
+        elif name == "thread_pin":
+            entry, _ = self.blocks[arg[0] or 0]
+            self.blocks[arg[0] or 0] = (entry, (arg[1] or 0) & 0xFF)
+        elif name == "thread_start":
+            entry, kind = self.blocks[arg[0] or 0]
+            words = [m.load((arg[0] or 0) + 8 * k, 8) for k in range(6)]
+            ua = self.uas.get(kind, self.default)
+            t.run.mark(t.clock, t.clock + t.ua.spawn_cycles, "os")
+            t.clock += t.ua.spawn_cycles
+            t.children.append(self.spawn(t, entry, words, t.clock, ua))
+            m.write(RegOp(RESULT[target]), arg[0] or 0)
+        else:  # thread_join_all: called once all of them ended (_Thread.blocked)
+            ended = max((c.run.end for c in t.children), default=t.clock)
+            wait = max(0.0, ended - t.clock)
+            t.run.joined += wait
+            t.run.mark(t.clock, t.clock + wait, "join")
+            t.run.mark(t.clock + wait, t.clock + wait + t.ua.join_cycles, "os")
+            t.clock += wait + t.ua.join_cycles
+            t.children = []
+
+    def spawn(self, parent: _Thread, entry: str, words: list[int | None], clock: float, ua: Uarch) -> _Thread:
+        target = self.program.target
+        machine = type(parent.machine)(parent.machine.buffers)
+        machine.stack = parent.machine.stack  # one memory
+        machine.symbols = parent.machine.symbols
+        machine.functions = parent.machine.functions
+        machine.tables = parent.machine.tables
+        top = STACK_TOP - THREAD_STACK * len(self.threads)
+        if top - THREAD_STACK < STACK_FLOOR:
+            raise MpmdError("trop de threads pour la simulation")
+        machine.regs[SP[target]] = top + (8 if target == "aarch64" else 0)
+        for reg, value in zip(ARGS[target], words, strict=True):
+            if value is None:
+                machine.unknown.add(reg)
+            else:
+                machine.regs[reg] = value & MASK
+        child = _Thread(self, machine, entry, clock, ua)
+        self.threads.append(child)
+        return child
+
+
+def spawns(fn: IrFunction) -> bool:
+    """The function starts threads (a scope with spawn): simulated with them (simulate)."""
+    return any(i.mnemonic in isa.CALLS and _target(i) == "thread_start" for i in fn.code()[0])
+
+
+def _target(instr: IrInstr) -> str | None:
+    op = instr.operands[0] if instr.operands else None
+    return op.label if isinstance(op, LabelOp) else None
+
+
+def simulate(
+    program: Program, fn: IrFunction, data: dict[str, int], default: Uarch, uas: dict[int, Uarch] | None = None
+) -> MpmdReport:
+    """fn and the threads it spawns, together, from its entry to its return. uas: the core of a
+    thread pinned to a kind (1: P-core, 2: E-core), the default one otherwise."""
+    regs, buffers = setup(fn, data)
+    if fn.target == "aarch64":
+        from cpu_lang.sim.interp_a64 import A64Machine  # noqa: PLC0415 - it builds on _Machine
+
+        machine: _Machine = A64Machine(buffers)
+    else:
+        machine = _Machine(buffers)
+    machine.place_functions([f.name for f in program.functions])
+    for reg, value in regs.items():
+        if reg.startswith(("zmm", "v")):
+            machine.set_float(reg, float(value))
+        else:
+            machine.regs[reg] = value
+    sim = _Sim(program, uas or {}, default)
+    main = _Thread(sim, machine, fn.name, 0.0, default)
+    sim.threads.append(main)
+    steps = 0
+    try:
+        while not main.done:
+            ready = [t for t in sim.threads if not t.done and not t.blocked]
+            if not ready:
+                raise MpmdError("tous les threads attendent : aucun ne peut avancer")
+            t = min(ready, key=lambda r: r.clock)
+            t.step()
+            steps += 1
+            if steps > MAX_STEPS:
+                raise MpmdError(f"plus de {MAX_STEPS} instructions simulées : réduis @data")
+    except InterpError as e:
+        raise MpmdError(str(e)) from e
+    return MpmdReport(fn.name, [t.run for t in sim.threads], steps, machine.stack)

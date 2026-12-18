@@ -26,7 +26,7 @@ from typing import Any
 from cpu_lang import benchrun, codegen, values
 from cpu_lang.ir import IrFunction, IrInstr, IrLoop, MemOp, Program, RegOp
 from cpu_lang.registers import any_reg_info, reg_info
-from cpu_lang.sim import LoopReport, analyze_loop, interp
+from cpu_lang.sim import LoopReport, analyze_loop, interp, mpmd
 from cpu_lang.target import TARGETS
 from cpu_lang.uarch.model import Uarch
 
@@ -742,6 +742,55 @@ def measure_whole(
         tuple(team[1:]),
         counted,
     )
+
+
+@dataclass(frozen=True)
+class MpmdResult:
+    """A function that spawns threads (#193): whole calls measured, threads included, against the
+    co-simulation of the same call (sim/mpmd.py)."""
+
+    function: str
+    report: mpmd.MpmdReport
+    cycles_per_call: float
+    ghz: float
+    cpu: int
+    team: tuple[int, ...]  # the CPUs the process may run on: one core per thread
+    emulated: bool = False
+
+    @property
+    def error(self) -> float:
+        return (self.report.cycles - self.cycles_per_call) / self.cycles_per_call
+
+
+def mpmd_cores(ua: Uarch) -> dict[int, Uarch]:
+    """The core of a thread pinned to a kind (1: pcore, 2: ecore), for the co-simulation."""
+    from cpu_lang.uarch import UARCHS  # noqa: PLC0415 - the table imports the models
+
+    if ua.isa != "x86_64":
+        return {1: ua}
+    return {1: UARCHS["golden_cove"], 2: UARCHS["gracemont"]}
+
+
+def measure_mpmd(
+    program: Program, fn: IrFunction, ua: Uarch, *, reps: int = 20, trials: int = 10, cpu: int | None = None
+) -> MpmdResult:
+    """Time whole calls of fn, which spawns threads, with its @data: the process may run on one
+    core of `ua`'s type per thread (a thread pinned elsewhere goes there), and compare with the
+    co-simulation of the call."""
+    try:
+        report = mpmd.simulate(program, fn, dict(fn.data), ua, mpmd_cores(ua))
+    except mpmd.MpmdError as e:
+        raise BenchError(f"{fn.name}: {e}") from e
+    _, cpus = performance_cores(ua.pmu_device)
+    cpu = _cpu_of(ua, cpus, cpu)
+    team = [cpu, *_other_cores(cpu, cpus, len(report.threads) - 1)]
+    with tempfile.TemporaryDirectory(prefix="cpu-lang-bench-") as tmp:
+        built = build_whole(program, fn, Path(tmp))
+        # the CPUs for its threads (taskset), not `cpus`: the harness would call fn on each of them
+        out = built.run(benchrun.TIME, reps, trials, prefix=_pinned(team), cpus=[cpu])
+    run = benchrun.timed(out, [])
+    _check_time(fn.name, run, trials)
+    return MpmdResult(fn.name, report, run.cycles, run.ghz, cpu, tuple(team), bool(TARGETS[fn.target].emulator))
 
 
 def _cpu_of(ua: Uarch, cpus: list[int], cpu: int | None) -> int:

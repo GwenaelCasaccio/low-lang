@@ -10,7 +10,7 @@ from rich.panel import Panel
 from rich.table import Table
 from rich.text import Text
 
-from cpu_lang.bench import BenchResult, WholeResult
+from cpu_lang.bench import BenchResult, MpmdResult, WholeResult
 from cpu_lang.explore import best
 from cpu_lang.ir import Diagnostic, Level, Program
 from cpu_lang.mca import McaResult
@@ -28,6 +28,7 @@ if TYPE_CHECKING:
     from cpu_lang.uarch.model import Uarch
 from cpu_lang.sim.analysis import USEFUL_HINT, LoopReport
 from cpu_lang.sim.frontend import Source
+from cpu_lang.sim.mpmd import MpmdReport, ThreadRun
 from cpu_lang.sim.pipeline import InstRecord
 
 TIMELINE_LEGEND = "D renommage · = attente opérandes/port · e exécution · - attente retrait · R retrait"
@@ -477,6 +478,90 @@ def print_bench(console: Console, results: list[BenchResult]) -> None:
 
 
 SIBLING_BUSY = 0.10  # above: the other hyperthread of the core shared it enough to inflate the cycles
+
+
+SPAN_CHARS = {"run": ("█", "green"), "line": ("▓", "yellow"), "join": ("·", "dim"), "os": ("▒", "magenta")}
+
+
+def _lane(run: ThreadRun, total: float, width: int) -> Text:
+    """One thread's time, in `width` columns over [0, total]: in each, what it did most."""
+    out = Text()
+    for col in range(width):
+        lo, hi = total * col / width, total * (col + 1) / width
+        share: dict[str, float] = {}
+        for a, b, what in run.spans:
+            if b > lo and a < hi:
+                share[what] = share.get(what, 0.0) + min(b, hi) - max(a, lo)
+        if not share:
+            out.append(" ")
+            continue
+        char, style = SPAN_CHARS[max(share, key=lambda k: share[k])]
+        out.append(char, style=style)
+    return out
+
+
+def print_mpmd(console: Console, report: MpmdReport, width: int = 64) -> None:
+    """The threads of a call simulated together (#193): one line and one timeline per core."""
+    total = max(report.cycles, 1.0)
+    t = Table(box=box.SIMPLE_HEAD, padding=(0, 1))
+    for col, just in [
+        ("cœur", "right"),
+        ("fonction", "left"),
+        ("modèle", "left"),
+        ("de", "right"),
+        ("à", "right"),
+        ("instructions", "right"),
+        ("lignes reçues", "right"),
+        ("attente lignes", "right"),
+        ("verrouillées", "right"),
+    ]:
+        t.add_column(col, justify=just)  # type: ignore[arg-type]
+    for k, r in enumerate(report.threads):
+        t.add_row(
+            str(k),
+            Text(r.function, style="bold"),
+            r.core,
+            f"{r.start:,.0f}".replace(",", " "),
+            f"{r.end:,.0f}".replace(",", " "),
+            f"{r.instructions:,}".replace(",", " "),
+            str(r.transfers),
+            f"{r.waited / max(r.end - r.start, 1.0):.0%}",
+            str(r.locked),
+        )
+    lanes = Text()
+    for k, r in enumerate(report.threads):
+        lanes.append(f"{k:>3} ")
+        lanes.append_text(_lane(r, total, width))
+        lanes.append(f"  {r.function}\n")
+    legend = Text("█ calcule  ▓ attend une ligne d'un autre cœur  ▒ noyau (spawn, join)  · attend ses threads", "dim")
+    title = f"{report.function} · {len(report.threads)} threads simulés ensemble · {report.cycles:,.0f} cycles".replace(
+        ",", " "
+    )
+    console.print(Panel(Group(t, lanes, legend), title=title, title_align="left"))
+
+
+def print_mpmd_bench(console: Console, results: list[MpmdResult]) -> None:
+    """Whole calls of functions that spawn threads, against their co-simulation."""
+    if not results:
+        return
+    t = Table(box=box.SIMPLE_HEAD, padding=(0, 1), title="simulé vs mesuré (cycles par appel, threads compris)")
+    for col, just in [("fonction", "left"), ("cœurs", "left"), ("simulé", "right"), ("mesuré", "right"),
+                      ("écart", "right"), ("horloge", "right")]:  # fmt: skip
+        t.add_column(col, justify=just)  # type: ignore[arg-type]
+    for r in results:
+        err = r.error
+        style = "green" if abs(err) <= 0.10 else ("yellow" if abs(err) <= 0.25 else "bold red")
+        t.add_row(
+            Text(r.function, style="bold"),
+            f"CPU {', '.join(map(str, r.team))}",
+            f"{r.report.cycles:,.0f}".replace(",", " "),
+            Text(f"{r.cycles_per_call:,.0f}".replace(",", " "), style="bold cyan"),
+            Text(f"{err:+.0%}", style=style),
+            f"{r.ghz:.2f} GHz",
+        )
+    console.print(t)
+    if any(r.emulated for r in results):
+        console.print(Text("⚠ exécuté sous émulation (qemu) : ces temps sont ceux de l'émulateur", style="yellow"))
 
 
 def print_whole(console: Console, results: list[WholeResult]) -> None:

@@ -100,6 +100,10 @@ class Uarch:
     # the losers' cas take the line from the winner: 1 + lock_herd x (N-1)(N-2)/2 passes of the
     # line per acquisition (none with one waiting core)
     lock_herd: float = 0.0
+    # spawn (std.thread, #190): mmap, clone3, the thread's start, to the one that spawns; join: the
+    # scope's end once its threads ended (futex, munmap). Not measured: about 11 µs in all
+    spawn_cycles: int = 30_000
+    join_cycles: int = 10_000
     forward_fail_penalty: int = 12  # a load partly covered by an older store waits for it to commit (approx.)
     # a load of the cell a locked operation just wrote: not forwarded, waits this much more
     locked_reload: int = 0

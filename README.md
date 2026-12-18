@@ -3880,6 +3880,28 @@ fn count(n: u64, out: ptr<u64>) {
   (« … et 64 pour ses arguments, 160 pour ses tls var »).
 - **Limites** : les threads du banc (`@data(threads = N)`) partagent le bloc du thread principal.
 
+### Plusieurs codes à la fois : `sim` sur un `scope`
+
+`cpu-lang sim examples/mpmd.cl -f pc` simule `pc` **et** les threads de son `scope` ensemble
+(#193) : un producteur et un consommateur, chacun sur son cœur (le modèle de son `pin`), avec une
+seule mémoire.
+
+- **Co-simulation** : chaque thread a son interpréteur et son horloge. Celui qui est en retard
+  avance d'une instruction ; les threads se rencontrent en mémoire dans l'ordre de leurs
+  horloges. Une instruction coûte 1 / largeur du cœur. Un load d'une ligne qu'un autre cœur a
+  modifiée attend `coherence_latency`, et une opération verrouillée ou un fence attend son coût.
+  Une attente active (un index relu en boucle) tourne vraiment.
+- **std.thread n'est pas interprété** (mmap, clone3, futex) : un spawn coûte `spawn_cycles` au
+  thread qui le fait, et un join `join_cycles`. Mesuré sur un i7-1260P : 38 000 et 18 000 cycles
+  sur les P-cores, 58 000 et 29 000 sur les E-cores.
+- **L'affichage** : une ligne et une timeline par cœur (█ calcule, ▓ attend une ligne, ▒ noyau,
+  · attend ses threads), les lignes reçues, la part du temps à les attendre.
+- **`cpu-lang bench`** mesure l'appel entier, threads compris, sur un cœur de ce type par
+  thread (taskset), et le compare au total simulé.
+- **L'écart publié** (#518, en tête de `examples/mpmd.cl`) : producteur / consommateur +82 %
+  (P-cores) et +171 % (E-cores), ping-pong −27 % et −48 %. Le RFO de celui qui écrit, le
+  recouvrement des transferts et une latence par couple de cœurs manquent au modèle.
+
 ### Ce que les cœurs partagent : L3, DRAM, SMT
 
 `examples/scaling.cl`. Chaque cœur lit son propre tampon (`a.stride`) : pas de ligne commune,

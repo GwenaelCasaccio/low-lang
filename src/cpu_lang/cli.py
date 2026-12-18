@@ -23,8 +23,17 @@ from cpu_lang import codegen, equivalence, expand, mca, nolibc, optproof, parser
 from cpu_lang import profile as profile_mod
 from cpu_lang.ir import IrFunction, IrLoop, Level, Program
 from cpu_lang.modules import LIB
-from cpu_lang.report import print_against, print_bench, print_diagnostics, print_loop, print_same_as, print_whole
-from cpu_lang.sim import analyze_loop
+from cpu_lang.report import (
+    print_against,
+    print_bench,
+    print_diagnostics,
+    print_loop,
+    print_mpmd,
+    print_mpmd_bench,
+    print_same_as,
+    print_whole,
+)
+from cpu_lang.sim import analyze_loop, mpmd
 from cpu_lang.sim import predictor as predictors
 from cpu_lang.sim.frontend import Source
 from cpu_lang.target import TARGETS, TargetError, select
@@ -483,6 +492,21 @@ def sim(  # noqa: PLR0917 - typer maps parameters to CLI options
     for fn in program.functions:
         if fn.name != function and (function is not None or fn.module is not None):
             continue  # imported functions: analyzed in their own file, or by name (-f)
+        if mpmd.spawns(fn):  # its threads, simulated with it (#193)
+            found = True
+            for core in cores:
+                whole = programs[core.key]
+                cfn = whole.function(fn.name) or fn
+                data_of = {**cfn.data, **{k: v for k, v in values.items() if k.removesuffix(".offset") in cfn.params}}
+                try:
+                    with console.status(f"simulation de {fn.name} et de ses threads ({core.key})..."):
+                        together = mpmd.simulate(whole, cfn, data_of, core, bench_mod.mpmd_cores(core))
+                except mpmd.MpmdError as e:
+                    err.print(f"[bold red]erreur:[/] {fn.name} : {escape(str(e))}")
+                    failed = True
+                    continue
+                print_mpmd(console, together)
+            continue
         for k in range(len(fn.loops())):
             found = True
             for core in every_core:
@@ -717,7 +741,10 @@ def bench(  # noqa: PLR0917 - typer maps parameters to CLI options
         if (
             fn.name == function
             if function is not None
-            else fn.module is None and fn.name != "main" and (fn.loops() or against) and (pmu or fn.data or fn.contents)
+            else fn.module is None
+            and fn.name != "main"
+            and (fn.loops() or against or mpmd.spawns(fn))
+            and (pmu or fn.data or fn.contents)
         )
     ]
     if function is not None and not chosen:
@@ -738,6 +765,7 @@ def bench(  # noqa: PLR0917 - typer maps parameters to CLI options
             console.print(f"[yellow]⚠[/] cette machine a un {real}, pas un {core.name} : {unchecked}")
     results: list[bench_mod.BenchResult] = []
     wholes: list[bench_mod.WholeResult] = []
+    together: list[bench_mod.MpmdResult] = []  # functions that spawn threads (#193)
     every_core = _with_pinned(program, cores, programs, explicit=uarch is not None)
     for core in every_core if not against else []:  # --against: two real runs compared, nothing simulated
         own = programs[core.key]  # its own variants
@@ -747,6 +775,11 @@ def bench(  # noqa: PLR0917 - typer maps parameters to CLI options
             try:
                 with console.status(f"mesure de {fn.name} sur un cœur {core.name}..."):
                     kernel = None
+                    if mpmd.spawns(fn):
+                        together.append(
+                            bench_mod.measure_mpmd(own, fn, core, reps=reps or 20, trials=trials or 10, cpu=cpu)
+                        )
+                        continue
                     if pmu and (method == "pmu" or bench_mod.pmu_reproduces(fn)):
                         try:
                             kernel = bench_mod.measure(
@@ -788,6 +821,7 @@ def bench(  # noqa: PLR0917 - typer maps parameters to CLI options
     ]
     print_bench(console, results)
     print_whole(console, wholes)
+    print_mpmd_bench(console, together)
     print_same_as(console, same)
     print_against(console, versus)
     if markdown is not None and versus:
