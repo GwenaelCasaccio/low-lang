@@ -588,14 +588,17 @@ class BranchProfile:
     pattern: str | None = None
     expects: tuple[Expect, ...] = ()  # @branch(mispredict_rate <= 0.02): contracts on the branch
     bounds: bool = False  # a bounds check (slices.py): never taken while the indices stay in bounds
+    measured: bool = False  # `taken` counted by cpu-lang pgo (pgo.py): only where the data do not decide
 
     def __str__(self) -> str:
+        if self.measured:
+            return f"pgo : {self.taken:.0%}"
         return f'pattern = "{self.pattern}"' if self.pattern else f"taken = {self.taken:.0%}"
 
     @property
     def declared(self) -> bool:
         """A behaviour is declared (taken or pattern), not only contracts."""
-        return self.taken is not None or self.pattern is not None
+        return (self.taken is not None or self.pattern is not None) and not self.measured
 
 
 @dataclass(frozen=True)

@@ -125,3 +125,49 @@ def test_std_json_profile_gives_the_mantissa_a_register() -> None:
     tape = program.function("_json_tape")
     assert tape is not None
     assert not tape.allocated["_json_short_real.3.v"].endswith("(pile)")
+
+
+def test_a_then_that_never_runs_is_placed_as_cold(tmp_path: Path) -> None:
+    """quiet_hot's shape: the rare path in the loop. Profiled, it goes after the function: the
+    loop no longer jumps over it at each turn."""
+    src = tmp_path / "t.cl"
+    src.write_text(PROGRAM.replace("if (i % 3 == 0) { s += i }", "if (i == 777) { s += i * 3 }"))
+    asm = tmp_path / "t.s"
+    assert runner.invoke(app, ["asm", str(src), "-o", str(asm)]).exit_code == 0
+    assert "froid si" not in asm.read_text()
+    assert runner.invoke(app, ["pgo", str(src)]).exit_code == 0
+    assert runner.invoke(app, ["asm", str(src), "-o", str(asm)]).exit_code == 0
+    assert "froid si (i == 777)" in asm.read_text()
+
+
+SCAN = """@data(n = 100)
+fn scan(a: ptr<u64>, n: u64) -> u64 {
+    var hits: u64 = 0
+    var i: u64 = 0
+    do {
+        if (a[i] > 5) { hits += 1 }
+        i += 1
+    } while (i < n)
+    return hits
+}
+global BUF: [u64; 100]
+fn main() -> i32 {
+    for (var k: u64 = 0; k < 100; k += 1) {
+        BUF[k] = k % 10
+    }
+    return i32(scan(&BUF[0], 100) & 1)
+}
+"""
+
+
+def test_the_simulator_takes_the_measured_share_where_its_data_say_nothing(tmp_path: Path) -> None:
+    src = tmp_path / "t.cl"
+    src.write_text(SCAN)
+    res = runner.invoke(app, ["sim", str(src), "-f", "scan", "-t", "0"])
+    assert "valeur mémoire inconnue" in " ".join(res.output.split())  # a static estimate only
+    assert runner.invoke(app, ["pgo", str(src)]).exit_code == 0
+    res = runner.invoke(app, ["sim", str(src), "-f", "scan", "-t", "0"])
+    assert res.exit_code == 0, res.output
+    text = " ".join(res.output.split())
+    assert "valeur mémoire inconnue" not in text
+    assert "pgo : 40%" in text  # a[i] > 5: 6, 7, 8, 9 of each ten

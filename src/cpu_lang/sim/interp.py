@@ -1054,6 +1054,7 @@ def execute(
             else:
                 forced = free_running and code.is_back_edge(instr)
                 described = instr.branch is not None and instr.branch.profile is not None
+                described = described and not instr.branch.profile.measured  # type: ignore[union-attr]
                 if forced and it >= NATURAL_END and not described and machine.taken(instr) is False:
                     forced = False  # the data known, the loop ends here (a VM halts): not past its end
                 taken = _outcome(machine, instr, pc, draw, forced)
@@ -1152,12 +1153,15 @@ def _label(instr: IrInstr) -> str:
 
 def _outcome(machine: _Machine, instr: IrInstr, idx: int, draw: _ProfileDraw, always_taken: bool) -> bool:
     info = instr.branch
-    if info is not None and info.profile is not None:
+    if info is not None and info.profile is not None and not info.profile.measured:
         cond = draw.condition(idx, info.profile)
         return cond if info.jumps_when_true else not cond
     if always_taken:
         return True
     taken = machine.taken(instr)
+    if taken is None and info is not None and info.profile is not None:  # counted by cpu-lang pgo
+        cond = draw.condition(idx, info.profile)
+        return cond if info.jumps_when_true else not cond
     if taken is None:
         raise InterpError(
             f"ligne {instr.line}: l'issue du branchement dépend d'une valeur mémoire inconnue. "
