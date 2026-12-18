@@ -81,7 +81,8 @@ def test_kernel_keeps_its_floor_and_outer_variables_spill(gemm: IrFunction) -> N
     kernel = gemm.loops()[-1]
     assert spill_accesses(kernel) == 0
     assert analyze_loop(gemm, kernel, GOLDEN_COVE).cycles_per_iter == pytest.approx(6.0, abs=0.05)
-    assert sum(r.endswith("(pile)") for r in gemm.allocated.values()) == 8  # step, col, r share registers
+    # step, col, r share registers; ai and ci too, since exact liveness (#529)
+    assert sum(r.endswith("(pile)") for r in gemm.allocated.values()) == 6
 
 
 @pytest.mark.skipif(shutil.which("cc") is None, reason="pas de compilateur C")
