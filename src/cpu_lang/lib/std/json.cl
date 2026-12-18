@@ -1703,18 +1703,18 @@ fn _json_head(c: ptr<JsonCursor>) -> u8 {
 }
 
 @comptime
-fn _json_nest_of(c: u64) -> u64 {
+fn _json_nest_of(c: u64) -> i64 {
     if (c == '{' || c == '[') {
         return 1
     }
     if (c == '}' || c == ']') {
-        return 2
+        return -1
     }
     return 0
 }
 
-// 1 : un signe qui ouvre ; 2 : un signe qui ferme
-const _JSON_NEST: [u8; 256] = |i| _json_nest_of(i)
+// ce qu'un signe change à la profondeur : +1 s'il ouvre, -1 s'il ferme
+const _JSON_NEST: [i8; 256] = |i| _json_nest_of(i)
 
 /// passe la valeur sous le curseur
 fn json_skip(c: ptr<JsonCursor>) -> bool {
@@ -1727,9 +1727,9 @@ fn json_skip(c: ptr<JsonCursor>) -> bool {
         var p: ptr<u8> = c[0].p
         var near: u64 = c[0].near
         while (k < near) {                       // le texte même : une table, pas de branche par signe
-            var d: u64 = u64(_JSON_NEST[p[marks[k]]])
+            var d: i64 = i64(_JSON_NEST[p[marks[k]]])
             k += 1
-            depth = depth + d - (d >> 1) * 3     // +1, -1 ou 0
+            depth += u64(d)                      // +1, -1 ou 0 (modulo 2^64)
             if (depth == 0) {
                 break
             }
@@ -1740,9 +1740,9 @@ fn json_skip(c: ptr<JsonCursor>) -> bool {
                 return _json_fail(c, JsonError.Structure)
             }
             var b: ptr<u8> = _json_from(c, pos)
-            var e: u64 = u64(_JSON_NEST[b[pos]])
+            var e: i64 = i64(_JSON_NEST[b[pos]])
             k += 1
-            depth = depth + e - (e >> 1) * 3
+            depth += u64(e)
         }
     } else if (sign == '}' || sign == ']' || sign == ',' || sign == ':') {
         return _json_fail(c, JsonError.Structure)

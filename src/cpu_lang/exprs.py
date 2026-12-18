@@ -1181,6 +1181,25 @@ def allocate(
     hints = _return_hints(f)  # rax / xmm0: a result of a call, or the value returned
     raw = {n for st in walk(f.body) if isinstance(st, s.Instr) for o in st.operands for n in _names(o)}
     copies = _copies(f)  # `var a = ptr<f32>(raw)`: a may take the register of raw if raw dies there
+    sources = _copy_sources(f)  # a -> each b of a copy a = b (an inlined function's result: one per call)
+    declared = {p.name: p.kind for p in f.params} | {d.name: d.kind for d in decls}
+    writes = _write_positions(f, live) if live is not None else {}
+
+    def same_value(a: str, b: str) -> bool:
+        """One is a copy of the other, written there only, and the other is not written while the
+        copy lives: both hold the same value, one register (the parameters an inlined function
+        receives: `_json_from.1.c = c`)."""
+        assert live is not None
+        for x, y in ((a, b), (b, a)):
+            kx, ky = declared.get(x, ""), declared.get(y, "")
+            if copies.get(x) != y or not (kx == ky or (kx.startswith("ptr<") and ky.startswith("ptr<"))):
+                continue
+            if len(writes.get(x, ())) != 1 or x not in live.ranges:
+                continue
+            lo, hi = live.ranges[x]
+            if writes[x][0] == lo and not any(lo <= w <= hi for w in writes.get(y, ())):
+                return True
+        return False
 
     at_calls = set(live.calls) if live is not None else set()
     # (position, temporaries) of the statements that need more than one: where the registers kept
@@ -1206,6 +1225,8 @@ def allocate(
         before being read)."""
         if live is None:
             return True
+        if same_value(a, b):
+            return False
         meets = live.meet(a, b)
         if len(meets) != 1 or meets[0][0] != meets[0][1]:
             return bool(meets)
@@ -1216,7 +1237,7 @@ def allocate(
         # `t = g(..., r)` with r dead after: r is read before the call, t written after it
         if at in at_calls and then in hints:
             return False
-        return copies.get(then) != first  # the copy reads the source, then writes the same register
+        return first not in sources.get(then, ())  # the copy reads the source, then writes the same register
 
     regional: list[str] = []  # kept free only where needed (hungry): kept[1:], in order
 
@@ -1241,8 +1262,10 @@ def allocate(
                 ok = [c for c in ok if c != COUNT_REG] or ok
             elif cls is RegClass.GPR and n in counting:
                 hint = COUNT_REG
-            if n in copies:
-                hint = next((r for other, r in holders if other == copies[n]), hint)
+            if n in sources:
+                hint = next((r for other, r in holders if other in sources[n] and not overlap(other, n)), hint)
+            else:  # the source of a copy placed already: the same register, if they may share it
+                hint = next((r for other, r in holders if n in sources.get(other, ()) and r in regs), hint)
             reg = (hint if hint in ok else None) or next((c for c in ok if c not in used), None) or next(iter(ok), None)
             if reg is None:
                 failed.append(n)
@@ -1293,6 +1316,15 @@ def allocate(
             got, failed = color(sorted(wanted, key=lambda n: (n not in f.hot, -weight.get(n, 0.0), order[n])),
                                 regs, taken[cls])  # fmt: skip
             got_saved = to_callee(sorted(failed, key=lambda n: (n not in f.hot, n not in raw)))
+        if live is not None:  # a copy of a variable put in a callee-saved register: that register
+            for x in list(got):
+                y = copies.get(x, "")
+                src = got_saved.get(y)
+                if src is None or not same_value(x, y):
+                    continue
+                others = [o for o, r in [*taken[cls], *got.items(), *got_saved.items()] if r == src and o not in (x, y)]
+                if not any(overlap(o, x) for o in others):
+                    got[x] = src
         chosen.update(got)
         taken[cls] += [(n, r) for n, r in got.items()]
         callee.update(got_saved)
@@ -1577,8 +1609,26 @@ def _return_hints(f: s.Function) -> dict[str, dict[RegClass, str]]:
     return {n: {RegClass.GPR: "rax", RegClass.VEC: "zmm0"} for n in names} | pairs
 
 
+def _copy_sources(f: s.Function) -> dict[str, set[str]]:
+    """`var a: T = b`, `a = b`, `var a = ptr<f32>(b)`: a -> every b copied into a (the same value,
+    maybe another type; an inlined function's result: one b per call)."""
+    out: dict[str, set[str]] = {}
+    for st in walk(f.body):
+        match st:
+            case s.VarDecl(name=n, init=s.Name(src)) | s.Assign(target=s.Name(n), op="", value=s.Name(src)):
+                pass
+            case s.VarDecl(name=n, init=s.Convert(kind, s.Name(src))) if kind.startswith("ptr<"):
+                pass
+            case s.Assign(target=s.Name(n), op="", value=s.Convert(kind, s.Name(src))) if kind.startswith("ptr<"):
+                pass
+            case _:
+                continue
+        out.setdefault(n, set()).add(src)
+    return out
+
+
 def _copies(f: s.Function) -> dict[str, str]:
-    """`var a: T = b`, `a = b`, `var a = ptr<f32>(b)`: a -> b (the same value, maybe another type)."""
+    """a -> b of the last copy a = b (see _copy_sources)."""
     out: dict[str, str] = {}
     for st in walk(f.body):
         match st:
@@ -1589,6 +1639,55 @@ def _copies(f: s.Function) -> dict[str, str]:
             case s.Assign(target=s.Name(n), op="", value=s.Convert(kind, s.Name(src))) if kind.startswith("ptr<"):
                 out[n] = src
     return out
+
+
+_READ_ONLY = (s.If, s.While, s.Loop, s.Match, s.Arm, s.Return, s.Break, s.Continue, s.Goto, s.Label, s.CallStmt)
+
+
+def _write_positions(f: s.Function, live: LiveRanges) -> dict[str, list[int]]:
+    """Where each variable is written, by statement position. A statement that is not a
+    declaration, an assignment or a control statement writes, for all we know, every name it holds."""
+    out: dict[str, list[int]] = {}
+    stack: list[object] = [f.body]
+    while stack:
+        node = stack.pop()
+        if isinstance(node, (tuple, list)):
+            stack.extend(node)
+            continue
+        if not dataclasses.is_dataclass(node) or isinstance(node, type):
+            continue
+        at = live.positions.get(id(node))
+        if at is not None and not isinstance(node, _READ_ONLY):
+            match node:
+                case s.VarDecl(name=name):
+                    names = [name]
+                case s.Assign(target=s.Name(name)):
+                    names = [name]
+                case s.Assign(target=s.Values(items)):
+                    names = [x.ident for x in items if isinstance(x, s.Name)]
+                case s.Assign():
+                    names = []
+                case _:
+                    names = _all_names(node)
+            for name in names:
+                out.setdefault(name, []).append(at)
+        stack.extend(getattr(node, fl.name) for fl in dataclasses.fields(node))
+    return out
+
+
+def _all_names(node: object) -> list[str]:
+    """Every string a node holds (names among them)."""
+    found: list[str] = []
+    stack: list[object] = [node]
+    while stack:
+        x = stack.pop()
+        if isinstance(x, str):
+            found.append(x)
+        elif isinstance(x, (tuple, list)):
+            stack.extend(x)
+        elif dataclasses.is_dataclass(x) and not isinstance(x, type):
+            stack.extend(getattr(x, fl.name) for fl in dataclasses.fields(x))
+    return found
 
 
 LOOP_WEIGHT = 8.0  # usage() of one occurrence inside a loop
