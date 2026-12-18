@@ -114,6 +114,7 @@ def simulate(
     *,
     paths: list[tuple[int, ...]] | None = None,
     mispredicted: set[tuple[int, int]] | None = None,
+    overrides: set[tuple[int, int]] | None = None,
     source: Source = Source.DSB,
     spans: list[Span] | None = None,
     measure_from: int | None = None,
@@ -125,6 +126,7 @@ def simulate(
 ) -> SimResult:
     """`paths`: body indices executed in each iteration (default: the whole body).
     `mispredicted`: (iteration, position in its path) of the branches the predictor got wrong.
+    `overrides`: the same, of those only the slow predictor got right (UArch.override_penalty).
     `source`, `spans`: front-end source and byte span of each body entry (for legacy decode).
     `measure_from`: first iteration of the measurement (default: the second half).
     `forwards`: for a load (iteration, idx, rank), the older store (the same, whole) whose bytes
@@ -135,7 +137,7 @@ def simulate(
     full = tuple(range(len(body)))
     stream = [(it, idx) for it in range(iterations) for idx in (paths[it] if paths else full)]
     mispredicted = mispredicted or set()
-    fe = FrontEnd(stream, units(body, spans), ua, source, mispredicted, fetch=fetch, ways=ways)
+    fe = FrontEnd(stream, units(body, spans), ua, source, mispredicted, fetch=fetch, ways=ways, overrides=overrides)
     branch_at = [branch_uop(li) for li in body]
     # software prefetches (prefetcht0, prfm): retired once their line is asked for, the fill
     # buffer alone waits for it (in the ROB, a gather's prefetch held it as long as the miss)

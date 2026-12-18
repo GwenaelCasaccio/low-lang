@@ -75,17 +75,48 @@ def mispredictions(
     return out
 
 
+def overridden(
+    outcomes: list[tuple[int, int, bool]], misses: list[bool], indirect: set[int], passes: int = 1
+) -> list[bool]:
+    """One flag per outcome: predicted right, but not by a 2-bit counter per branch (the fast
+    predictor that steers the fetch first): the slow predictor turned the fetch back. With
+    passes, the counters warmed by the previous ones, as `mispredictions` does."""
+    n = len(outcomes)
+    counters: dict[int, int] = {}
+    out: list[bool] = []
+    for k, (_, idx, taken) in enumerate(outcomes * passes):
+        c = counters.get(idx, 2)
+        if k >= n * (passes - 1):
+            j = k - n * (passes - 1)
+            out.append(j not in indirect and not misses[j] and (c >= 2) != taken)
+        counters[idx] = min(3, c + 1) if taken else max(0, c - 1)
+    return out
+
+
+# the share of its mispredictions a branch keeps, repeated, whose rarer side comes in the share q
+# of its runs: min(1, a * q ** -b). Measured on Golden Cove (cpu-lang bench, 4096 elements read
+# again and again, #555): q = 1, 10, 25, 50 %, 0.009, 0.022, 0.010, 0.006 mispredictions per pass
+RARE_KEPT = (0.0033, 1.8)
+
+
 def _remembered(
     once: list[tuple[int, int, bool]], misses: list[bool], indirect: set[int], memory: int, falloff: float
 ) -> list[bool]:
     """The mispredictions left once the call has been repeated many times: a conditional branch
     run m times per call keeps the share 1 - min(1, (memory / m) ** falloff) of its own, spread
-    evenly over the call (the first of each stretch kept)."""
+    evenly over the call (the first of each stretch kept). A rare side is learned less: the
+    history before it is nearly always the same (RARE_KEPT)."""
     runs: dict[int, int] = {}
-    for k, (_, idx, _) in enumerate(once):
+    taken: dict[int, int] = {}
+    for k, (_, idx, t) in enumerate(once):
         if k not in indirect:
             runs[idx] = runs.get(idx, 0) + 1
-    kept = {idx: 1 - min(1.0, (memory / m) ** falloff) for idx, m in runs.items()}
+            taken[idx] = taken.get(idx, 0) + t
+    kept = {}
+    for idx, m in runs.items():
+        q = min(taken[idx], m - taken[idx]) / m  # the share of its rarer side
+        rare = min(1.0, RARE_KEPT[0] * q ** -RARE_KEPT[1]) if q > 0 else 1.0
+        kept[idx] = 1 - min(1.0, (memory / m) ** falloff) * (1 - rare)
     out = list(misses)
     acc: dict[int, float] = {}
     for k, (_, idx, _) in enumerate(once):
