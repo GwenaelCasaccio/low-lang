@@ -34,11 +34,12 @@ Les trois mesures :
   contrats de `std.json` le tiennent.
 - Le document entier coûte 1,40 × simdjson DOM sur Golden Cove et 1,46 × sur Gracemont. Le pire était
   `twitterescaped` (2,06 ×) : ses chaînes sont presque toutes des échappements `\uXXXX`. Les
-  échappements qui se suivent se décodent maintenant l'un après l'autre, sans reclasser un bloc, avec
-  et une suite de cinq `\uXXXX` de trois octets se décode d'un coup par vecteurs (les chiffres placés
-  par `pshufb` / `tbl` là où sortent leurs octets UTF-8, les décalages faits par table) : 1,28 ×
-  (1,14 × sur Gracemont), sous la moyenne. Le pire est maintenant `numbers` (1,55 ×, 1,66 × sur Gracemont). Les fichiers de nombres (`canada`, `numbers`, `mesh`, `marine_ik`) passent leur temps dans la
-  lecture des réels (`_json_real`, l'arrondi exact de `std.float`).
+  échappements qui se suivent se décodent maintenant sans reclasser un bloc, et cinq `\uXXXX` de trois
+  octets d'un coup, par vecteurs : les chiffres placés par `pshufb` / `tbl` là où sortent leurs octets
+  UTF-8, les décalages faits par table. Il est à 1,28 × (1,14 × sur Gracemont), sous la moyenne. Le
+  pire est maintenant `numbers` (1,56 ×, 1,66 × sur Gracemont) : les fichiers de nombres (`canada`,
+  `numbers`, `mesh`, `marine_ik`) passent leur temps dans la lecture des réels (`_json_real`,
+  l'arrondi exact de `std.float`).
 - La lecture selon un schéma est à 1,15 à 1,36 × On-Demand sur Golden Cove, 1,25 à 1,37 × sur
   Gracemont ; l'étage 1 en est une bonne part (On-Demand le fait aussi, sur tout le texte).
 
