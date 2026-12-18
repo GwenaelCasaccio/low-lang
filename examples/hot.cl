@@ -13,8 +13,11 @@
 //
 // Mesuré sur un i7-1260P (cpu-lang bench examples/hot.cl --uarch all), en cycles par tour :
 //   quiet       3,33 sur le P-core, 4,98 sur l'E-core (simulé 3,33 et 4,99)
-//   quiet_hot   1,22 sur le P-core, 2,12 sur l'E-core (simulé 2)
-//   quiet_cold  1,25 sur le P-core, 2,11 sur l'E-core (simulé 1 et 1,2)
+//   quiet_hot   1,01 sur le P-core, 3,00 sur l'E-core (simulé 2 et 3)
+//   quiet_cold  1,01 sur le P-core, 2,01 sur l'E-core (simulé 1 et 2)
+// Sur l'E-core, quiet_hot fait deux sauts pris par tour (par-dessus le chemin rare, puis le
+// retour de la boucle) : chaque grappe de décodeurs s'arrête à un saut pris. @cold met le chemin
+// rare après la fonction : un seul saut pris par tour.
 // Sur aarch64, les variables @hot prennent x19 à x28 avant les autres. Ces dix registres
 // suffisent ici même sans @hot : v0, lue comme argument de labs puis remplacée par son résultat,
 // ne vit pas à travers l'appel. Il faut une variable de plus au chemin rare pour évincer hits.
@@ -73,7 +76,7 @@ fn quiet_hot(a: ptr<u64>, n: u64) -> u64 {
     var hits: u64 = 0
     var i: u64 = 0
     @expect(in_register(hits, i))
-    @expect(cycles_per_iter <= 2.5)
+    @expect(cycles_per_iter <= 3)
     do {
         hits += a[i]                    // le chemin de chaque tour
         if (a[i] == 7777) {             // le chemin rare : jamais avec ces données
