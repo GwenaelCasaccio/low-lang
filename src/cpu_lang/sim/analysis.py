@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import dataclasses
+import itertools
 import math
 from collections import Counter
 from dataclasses import dataclass, field
@@ -812,6 +813,7 @@ def analyze_loop(
     paths: list[tuple[int, ...]] | None = None
     measure_from: int | None = None
     mispredicted: set[tuple[int, int]] = set()
+    overrides: set[tuple[int, int]] = set()  # predicted right by the slow predictor only
     stats: list[BranchStat] = []
     if run is not None and run.paths:
         n = len(run.paths)
@@ -852,16 +854,25 @@ def analyze_loop(
             memory=ua.repeat_memory if repeated else 0,
             falloff=ua.repeat_falloff,
         )
+        turned = (
+            predictor.overridden(list(run.branches), misses, set(run.targets or ()), 2 if repeated else 1)
+            if ua.override_penalty and predictor_kind == "tage"
+            else [False] * len(misses)
+        )
         by_it: dict[int, list[int]] = {}  # iteration -> occurrence numbers (among its jumps) mispredicted
+        slow_it: dict[int, list[int]] = {}  # ... predicted right by the slow predictor only
         seen: dict[int, int] = {}
-        for (it, _, _), miss in zip(run.branches, misses, strict=True):
+        for (it, _, _), miss, late in zip(run.branches, misses, turned, strict=True):
             n = seen.get(it, 0)
             seen[it] = n + 1
             if miss:
                 by_it.setdefault(it, []).append(n)
+            if late:
+                slow_it.setdefault(it, []).append(n)
         for k, it in enumerate(window):
             jumps = converted[it][1]
             mispredicted.update((k, jumps[n]) for n in by_it.get(it, []) if n < len(jumps))
+            overrides.update((k, jumps[n]) for n in slow_it.get(it, []) if n < len(jumps))
         stats = _branch_stats(code, run, misses)
     elif paths is None and code.loop_size < len(instrs) and (static := _straight_path(code)) is not None:
         # not executed (no @data, or the interpreter could not follow): a straight-line loop
@@ -934,6 +945,7 @@ def analyze_loop(
     # windows needing more uop cache ways than the core has: from the decoders, never from the LSD
     ways = frontend.dsb_overflow(body, spans, weights, taken, ua)
     lsd_ok = bool(ua.lsd_uops) and replayable and loop_uops <= ua.lsd_uops and not ways
+    asked = source  # Source.LSD asked for: the LSD throughout, path changes or not
     if source is Source.LSD and not lsd_ok:
         source = Source.AUTO  # not a loop the LSD can replay
     if source in {Source.AUTO, Source.LSD} and lsd_ok:
@@ -942,6 +954,16 @@ def analyze_loop(
         source = Source.MITE  # no uop cache on this core
     elif source is Source.AUTO:
         source = Source.MITE if foot is not None and not foot.fits_dsb else Source.DSB
+    # a path that changes from turn to turn: the LSD serves only part of them (UArch.lsd_relock)
+    lsd_share = 1.0
+    other_source = Source.MITE if foot is not None and not foot.fits_dsb else Source.DSB
+    dsb_ways = ways
+    if source is Source.LSD and asked is not Source.LSD and ua.lsd_relock and run is not None and len(run.paths) > 1:
+        changed = sum(a != b for a, b in itertools.pairwise(run.paths)) / (len(run.paths) - 1)
+        lsd_share = math.exp(-ua.lsd_relock * changed)
+        if lsd_share < 0.5:  # mostly from the uop cache: that is the source reported
+            source, lsd_share = other_source, 1 - lsd_share
+            other_source = Source.LSD
     if source is not Source.DSB:
         ways = {}
     delivery = frontend.delivery_cycles(
@@ -992,7 +1014,7 @@ def analyze_loop(
         entries = memory.phases(ua, prof, iterations, start)
     latency = _load_latency(body, instrs, ua, prof) if prof is not None else None
 
-    def run_pipeline(held: float = 0.0) -> tuple[SimResult, icache.CodeFetch | None]:
+    def run_pipeline(held: float = 0.0, source: Source = source) -> tuple[SimResult, icache.CodeFetch | None]:
         fetch = fetch_factory() if fetch_factory else None
         return simulate(
             body,
@@ -1001,13 +1023,14 @@ def analyze_loop(
             latency,
             paths=paths,
             mispredicted=mispredicted,
+            overrides=overrides,
             source=source,
             spans=spans,
             measure_from=measure_from,
             fetch=fetch,
             forwards=fw,
             serial_cost=_serial_cost(body, instrs, ua, prof, held) if prof is not None and prof.contended else None,
-            ways=ways,
+            ways=dsb_ways if source is Source.DSB else {},
             walks=_walks(body, instrs, prof) if prof is not None and prof.walk_window else None,
         ), fetch
 
@@ -1025,6 +1048,10 @@ def analyze_loop(
         prof.phase = entries.low
         sim, fetch = run_pipeline()
         cpi = sim.cycles_per_iter + (burst.cycles_per_iter - sim.cycles_per_iter) * between
+        sim = dataclasses.replace(sim, cycles_per_iter=cpi)
+    if lsd_share < 1:  # the turns the main source does not serve: from the other one
+        rest, _ = run_pipeline(source=other_source)
+        cpi = lsd_share * sim.cycles_per_iter + (1 - lsd_share) * rest.cycles_per_iter
         sim = dataclasses.replace(sim, cycles_per_iter=cpi)
     held = _held(sim, body)
     if held and prof is not None and prof.threads > 1 and prof.contended:  # each waits for the others' sections

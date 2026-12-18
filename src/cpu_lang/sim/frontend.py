@@ -172,6 +172,7 @@ class FrontEnd:
         *,
         fetch: Fetch | None = None,
         ways: dict[int, Way] | None = None,
+        overrides: set[tuple[int, int]] | None = None,
     ) -> None:
         """`stop_after`: (iteration, position in that iteration's path) of mispredicted branches: the
         cycle ends after them (a branch may run several times per iteration: a loop in a callee).
@@ -192,6 +193,9 @@ class FrontEnd:
             j = occurrence[-1][1] + 1 if k and stream[k - 1][0] == it else 0
             occurrence.append((it, j))
         self.stop = [o in stop_after for o in occurrence]
+        overrides = overrides or set()
+        # the fast predictor's guess turned back: delivery stops after it, `override_penalty` cycles
+        self.late = [o in overrides for o in occurrence] if overrides else []
         self.pos = 0
         self.fetch = fetch
         self.checked = -1  # last position whose code line was looked up
@@ -217,6 +221,17 @@ class FrontEnd:
             return []
         if self.source is Source.LSD:
             return self._lsd(room)
+        out = self._fetch(room)
+        if self.late:
+            for k, p in enumerate(out):
+                if self.late[p]:
+                    out = out[: k + 1]
+                    self.pos = p + 1
+                    self.stall_left = self.ua.override_penalty
+                    break
+        return out
+
+    def _fetch(self, room: int) -> list[int]:
         if self.source is Source.DSB and self.on_decoders:
             out = self._mite(room)
             for p in out:  # what the decoders deliver fills the uop cache

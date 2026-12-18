@@ -105,6 +105,11 @@ GOLDEN_COVE = Uarch(
     # at 16 384, 0.47 at 65 536; taken 10 %: 0.002, 0.044, 0.076, 0.136
     repeat_memory=8192,
     repeat_falloff=2.0,
+    # measured (lsd.uops, idq.dsb_uops, #555): a branch over a random array read again and again,
+    # its path rare in 1, 3, 10, 25 % of the turns (so changing in 2, 5.8, 18, 37.5 %): 77, 46,
+    # 14, 0 % of the uops from the LSD, the rest from the uop cache
+    lsd_relock=13.0,
+    override_penalty=2,
     imm_fold_limit=1023,
     imm_fold_ports=frozenset({0, 1, 5, 6, 11}),
     # uops_dispatched.port_* (event 0xb2): some counters cover several ports

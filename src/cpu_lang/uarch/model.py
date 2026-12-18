@@ -152,6 +152,14 @@ class Uarch:
     # `repeat_falloff` of them. 0: only what the TAGE model learns
     repeat_memory: int = 0
     repeat_falloff: float = 1.0
+    # cycles the front-end loses on a branch its fast predictor (one counter per branch) gets
+    # wrong and the slow one (TAGE) right: the fetch already gone the other way is turned back
+    # (0: none modeled)
+    override_penalty: int = 0
+    # the LSD replays one path: a turn whose path differs from the previous one leaves it, and
+    # it locks again some turns later. Share of turns it serves: exp(-lsd_relock * share of turns
+    # whose path changed), the others from the uop cache (0: always the LSD when it can)
+    lsd_relock: float = 0.0
     imm_fold_ports: frozenset[int] = frozenset()
     decode_width: int = 4  # legacy decoders: instructions/cycle
     fetch_bytes: int = 16  # legacy decode: bytes fetched per cycle (aligned window)
