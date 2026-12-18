@@ -314,8 +314,7 @@ SPAWN_CODE = {
 
 def spawn_code(target: str, out: list[str]) -> list[str]:
     """cl_clone3's code, when a function calls it."""
-    if not any(line.split()[:2] in (["call", "cl_clone3"], ["bl", "cl_clone3"], ["jmp", "cl_clone3"], ["b", "cl_clone3"])
-               for line in out):  # fmt: skip
+    if not any(line.split()[:2] in [[op, "cl_clone3"] for op in ("call", "bl", "jmp", "b")] for line in out):
         return []
     kind = "@function" if target == "x86_64" else "%function"
     head = ["", "    .globl cl_clone3", f"    .type cl_clone3, {kind}", "    .p2align 4", "cl_clone3:"]
