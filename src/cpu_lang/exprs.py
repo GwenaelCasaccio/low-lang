@@ -1371,13 +1371,27 @@ def allocate(
     assert not saves or frame, f"{f.name}: cold saves without a frame"  # they would overwrite the return address
     for at, names in saves.items():  # strict (a typed call): always a frame
         out.cold_saves[at] = [(n, reg, outgoing + offsets[f"{at}:{n}"]) for n, reg in names]
-    if not free_params and any(n in in_memory for n in f.hot) and set(out.registers) - set(f.hot):
+    if free_params:
+        return out
+    if any(n in in_memory for n in f.hot) and set(out.registers) - set(f.hot):
         # a @hot variable left in memory while a parameter holds a register (all of them, when
         # f has no live ranges: labels, goto): the parameters leave their ABI registers
         again = allocate(f, clobbered, strict=strict, outgoing=outgoing, call_writes=call_writes,
-                         noreturn=noreturn, held=held, free_params=True)  # fmt: skip
+                         noreturn=noreturn, held=held, free_params=True, aligned=aligned, hungry=hungry)  # fmt: skip
         if not any(n in again.why for n in f.hot):
             return again
+    elif out.why and live is not None:
+        # a variable in memory used more than a parameter that keeps its register all along (n in
+        # _json_tape, read twice, against c, the current byte): the parameters leave their ABI
+        # registers if less use is left in memory then
+        use = usage(f)
+        in_regs = [use.get(p.name, 0.0) for p in f.params if p.name in out.registers]
+        if in_regs and max(use.get(n, 0.0) for n in out.why) > min(in_regs):
+            again = allocate(f, clobbered, strict=strict, outgoing=outgoing, call_writes=call_writes,
+                             noreturn=noreturn, held=held, free_params=True, aligned=aligned,
+                             hungry=hungry)  # fmt: skip
+            if sum(use.get(n, 0.0) for n in again.why) < sum(use.get(n, 0.0) for n in out.why):
+                return again
     return out
 
 
