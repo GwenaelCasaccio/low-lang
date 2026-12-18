@@ -928,7 +928,9 @@ def _block(
                 out.extend(_generated((s.Vectorized(x86, neon, st.line),), st.line))
             case s.While(cond, body, expects, line):  # tested first: if (c) { do { ... } while (c) }
                 loop = s.Loop(body, cond, expects, line, threaded=st.threaded)
-                out.extend(block((s.If(cond, (loop,), (), None, line),), env))
+                # while (1): nothing to test first (the if written by the user stays, #466)
+                first: tuple[s.Stmt, ...] = (loop,) if s.is_always(cond) else (s.If(cond, (loop,), (), None, line),)
+                out.extend(block(first, env))
             case s.For(init, cond, step, body, expects, line):  # init ; while (c) { body ; step }
                 loop = s.Loop(body, cond, expects, line, latch=(step,))
                 out.extend(block((init, s.If(cond, (loop,), (), None, line)), env))

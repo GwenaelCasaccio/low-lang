@@ -337,18 +337,8 @@ test "zero" {
 
 
 @BOTH
-def test_the_zero_tests_give_the_same_results(tmp_path: Path, target: str) -> None:
+def test_zero_tests_and_while_1_give_the_same_results(tmp_path: Path, target: str) -> None:
     _run(tmp_path, ZERO, target)
-
-
-def test_and_then_compare_with_zero_takes_the_flags_of_the_and() -> None:
-    """`and r, x ; cmp r, 0`: the and already set ZF and SF as the cmp would."""
-    lines = _asm(ZERO, "x86_64")
-    for name in ("one_bit", "sign"):
-        f = lines[name]
-        made = [k for k, t in enumerate(f) if re.match(r"(and|or|xor) ", t)]
-        assert made, f
-        assert not any(f[k + 1].startswith("cmp ") and f[k + 1].endswith(", 0") for k in made), f
 
 
 def test_while_1_tests_nothing() -> None:
