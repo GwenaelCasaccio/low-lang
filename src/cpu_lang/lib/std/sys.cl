@@ -158,3 +158,30 @@ fn sys_gettid() -> i64 for x86_64 {
 fn sys_gettid() -> i64 for aarch64 {
     return syscall(178)
 }
+
+// sched_setaffinity, sched_getaffinity : les processeurs où tid peut tourner (0 : le thread qui
+// appelle), un bit par processeur dans mask, n octets
+fn sys_sched_setaffinity(tid: i64, n: u64, mask: ptr<u64>) -> i64 for x86_64 {
+    return syscall(203, tid, n, mask)
+}
+
+fn sys_sched_setaffinity(tid: i64, n: u64, mask: ptr<u64>) -> i64 for aarch64 {
+    return syscall(122, tid, n, mask)
+}
+
+fn sys_sched_getaffinity(tid: i64, n: u64, mask: ptr<u64>) -> i64 for x86_64 {
+    return syscall(204, tid, n, mask)
+}
+
+fn sys_sched_getaffinity(tid: i64, n: u64, mask: ptr<u64>) -> i64 for aarch64 {
+    return syscall(123, tid, n, mask)
+}
+
+// getcpu : le processeur où tourne le thread qui appelle (dans *cpu)
+fn sys_getcpu(cpu: ptr<u32>, node: ptr<u32>) -> i64 for x86_64 {
+    return syscall(309, cpu, node, 0)
+}
+
+fn sys_getcpu(cpu: ptr<u32>, node: ptr<u32>) -> i64 for aarch64 {
+    return syscall(168, cpu, node, 0)
+}

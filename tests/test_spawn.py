@@ -105,7 +105,6 @@ def test_the_clone3_code_and_the_stack_are_written_in_the_assembly(target: str) 
     [
         ("spawn(stack = 16384) work(3, &r[0])", "spawn hors d'un scope"),
         ("scope {\n        spawn work(3, &r[0])\n    }", None),  # a parse error: spawn takes its options
-        ("scope {\n        spawn(pin = 2) work(3, &r[0])\n    }", "option inconnue 'pin'"),
         ("scope {\n        spawn(stack = 16384, size = 2) work(3, &r[0])\n    }", "option inconnue 'size'"),
         ("scope {\n        spawn(stack = 16384) gone(3)\n    }", "'gone' n'est pas une fonction"),
         ("scope {\n        spawn(stack = 16384) value(3)\n    }", "un thread ne rend rien"),
@@ -124,8 +123,8 @@ def test_the_stack_size_is_written_by_the_programmer() -> None:
     source = WORK + "fn two(r: ptr<u64>) {\n    scope {\n        spawn() work(3, &r[0])\n    }\n}\n"
     with pytest.raises(ParseError):
         parser.parse(source, base=EXAMPLES)
-    source = WORK + "fn two(r: ptr<u64>) {\n    scope {\n        spawn(pin = 1) work(3, &r[0])\n    }\n}\n"
-    with pytest.raises(ParseError, match="option inconnue"):
+    source = WORK + "fn two(r: ptr<u64>) {\n    scope {\n        spawn(pin = pcore(1)) work(3, &r[0])\n    }\n}\n"
+    with pytest.raises(ParseError, match="écris la taille de la pile"):
         parser.parse(source, base=EXAMPLES)
 
 
@@ -172,3 +171,99 @@ def test_a_thread_too_short_to_pay_for_itself_is_said() -> None:
     found = _diags(source)
     short = [(line, m) for level, line, m in found if level is Level.WARNING and "ni boucle ni appel" in m]
     assert [line for line, _ in short] == [17], found
+
+
+WHERE = """
+import std.sys
+import std.thread
+
+fn where(out: ptr<u64>) {
+    var cpu: [u32; 2]
+    var got: i64 = sys_getcpu(&cpu[0], &cpu[1])
+    var spin: u64 = 0
+    for (var i: u64 = 0; i < 1000; i += 1) {
+        spin += i
+    }
+    out[0] = u64(cpu[0])
+}
+
+fn main() -> i32 {
+    var r: [u64; 1]
+    scope {
+        spawn(stack = 16384, pin = PIN) where(&r[0])
+    }
+    return i32(r[0])
+}
+"""
+
+
+def _cpus(path: str) -> list[int]:
+    out: list[int] = []
+    for part in Path(path).read_text().strip().split(","):
+        lo, _, hi = part.partition("-")
+        out += range(int(lo), int(hi or lo) + 1)
+    return out
+
+
+def _run_where(tmp_path: Path, pin: str) -> int:
+    import subprocess
+
+    from cpu_lang import cli
+
+    src, exe = tmp_path / "where.cl", tmp_path / "where"
+    src.write_text(WHERE.replace("PIN", pin))
+    cli.build(src, exe, obj=False, debug=False, uarch=None, target="x86_64", overflow_check=False)
+    return subprocess.run([str(exe)], check=False).returncode
+
+
+@pytest.mark.skipif(not Path("/sys/devices/cpu_atom/cpus").exists(), reason="pas d'E-core sur cette machine")
+def test_a_thread_pinned_to_an_e_core_runs_there(tmp_path: Path) -> None:
+    assert _run_where(tmp_path, "ecore(*)") in _cpus("/sys/devices/cpu_atom/cpus")
+    assert _run_where(tmp_path, "ecore(1)") == _cpus("/sys/devices/cpu_atom/cpus")[1]
+
+
+@pytest.mark.skipif(shutil.which("cc") is None, reason="cc absent")
+def test_a_thread_pinned_to_the_second_p_core_runs_there(tmp_path: Path) -> None:
+    hybrid = Path("/sys/devices/cpu_core/cpus")
+    cpus = _cpus(str(hybrid) if hybrid.exists() else "/sys/devices/system/cpu/online")
+    if len(cpus) < 2:
+        pytest.skip("un seul processeur")
+    assert _run_where(tmp_path, "pcore(1)") == cpus[1]
+
+
+def test_a_pinned_function_is_simulated_on_its_core() -> None:
+    from cpu_lang import cli
+    from cpu_lang.uarch import GOLDEN_COVE, GRACEMONT
+
+    source = WORK + (
+        "fn two(r: ptr<u64>) {\n    scope {\n        spawn(stack = 16384, pin = ecore(*)) work(3, &r[0])\n    }\n}\n"
+    )
+    program, diags = sema.analyze(parser.parse(source, base=EXAMPLES))
+    assert not [d for d in diags if d.level is Level.ERROR], diags
+    work = program.function("work")
+    assert work is not None and work.core == "gracemont"
+    programs = {GOLDEN_COVE.key: program}
+    cores = cli._with_pinned(program, [GOLDEN_COVE], programs, explicit=False)
+    assert [c.key for c in cores] == ["golden_cove", "gracemont"]
+    assert not cli._runs_on(work, GOLDEN_COVE, [GOLDEN_COVE], explicit=False)
+    assert cli._runs_on(work, GRACEMONT, [GOLDEN_COVE], explicit=False)
+    assert cli._runs_on(work, GOLDEN_COVE, [GOLDEN_COVE], explicit=True)  # --uarch golden_cove: as asked
+
+
+def test_aarch64_has_no_e_core_to_pin_to() -> None:
+    source = WORK + (
+        "fn two(r: ptr<u64>) {\n    scope {\n        spawn(stack = 16384, pin = ecore(*)) work(3, &r[0])\n    }\n}\n"
+    )
+    found = _diags(source, "aarch64")
+    assert any(level is Level.ERROR and "n'a qu'une sorte de cœur" in m for level, _, m in found), found
+
+
+@pytest.mark.parametrize("pin", ["3", "cpu(2)", "pcore(1, 2)"])
+def test_what_pin_refuses(pin: str) -> None:
+    source = (
+        WORK
+        + "fn two(r: ptr<u64>) {\n    scope {\n"
+        + f"        spawn(stack = 16384, pin = {pin}) work(3, &r[0])\n    }}\n}}\n"
+    )
+    with pytest.raises(ParseError, match="écris pin = pcore"):
+        parser.parse(source, base=EXAMPLES)

@@ -72,6 +72,8 @@ def concerned(changed: list[str]) -> Choice:
             if inside.removesuffix(".py") not in known:
                 choice.whole = path
             patterns = known.get(inside.removesuffix(".py"), [])
+        elif path.startswith(SRC) and inside in known:  # another file of the compiler: grammar.lark
+            patterns = known[inside]
         elif path.startswith(SRC) and not patterns:
             choice.whole = path
         for pattern in patterns:

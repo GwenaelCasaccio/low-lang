@@ -119,6 +119,26 @@ def needs(functions: list[IrFunction]) -> dict[str, int | str]:
     return found
 
 
+PINNED = {"pcore": "golden_cove", "ecore": "gracemont"}  # x86-64, Alder Lake: the model of each kind
+
+
+def _pinned(functions: list[IrFunction], spawns: tuple[s.SpawnSite, ...]) -> list[Diagnostic]:
+    """A function every spawn pins to one kind of core: simulated and measured on that core (#191)."""
+    diags: list[Diagnostic] = []
+    target = functions[0].target if functions else "x86_64"
+    kinds: dict[str, set[str | None]] = {}
+    for site in spawns:
+        if site.pin == "ecore" and target != "x86_64":
+            why = f"spawn {site.function} : pin = ecore, mais {target} n'a qu'une sorte de cœur"
+            diags.append(Diagnostic(Level.ERROR, site.line, f"{why} ; écris pcore(i) ou pcore(*)", file=site.source))
+        kinds.setdefault(site.function, set()).add(site.pin)
+    for f in functions:
+        pins = kinds.get(f.name, set())
+        if target == "x86_64" and len(pins) == 1 and (pin := next(iter(pins))) is not None:
+            f.core = PINNED[pin]
+    return diags
+
+
 def check(functions: list[IrFunction], spawns: tuple[s.SpawnSite, ...], consts: dict[str, int]) -> list[Diagnostic]:
     """Each spawn against what its function needs; the size found noted at the top of __spawn_f."""
     diags: list[Diagnostic] = []
@@ -126,6 +146,7 @@ def check(functions: list[IrFunction], spawns: tuple[s.SpawnSite, ...], consts: 
         return diags
     found = needs(functions)
     by_name = {f.name: f for f in functions}
+    diags += _pinned(functions, spawns)
     for site in spawns:
         wrapper = by_name.get(f"__spawn_{site.function}")
         if wrapper is None:
