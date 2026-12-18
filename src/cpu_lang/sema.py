@@ -11,6 +11,7 @@ from cpu_lang import (
     arrayfields,
     boolflags,
     calls,
+    comptime,
     conditions,
     enums,
     exprs,
@@ -21,6 +22,7 @@ from cpu_lang import (
     isa,
     opt,
     products,
+    stacks,
     structvars,
     tailcall,
     views,
@@ -1706,6 +1708,8 @@ def front(module: s.Module, target: Target = X86_64) -> tuple[s.Module, list[Dia
     declared = {f.name for f in [*module.functions, *module.externs]}
     if "syscall" not in declared and _calls_named("syscall", (module.functions, module.tests)):
         module = dataclasses.replace(module, externs=[*module.externs, exprs.SYSCALL])  # the builtin
+    if "cl_spawn" not in declared and _calls_named("cl_spawn", (module.functions, module.tests)):
+        module = dataclasses.replace(module, externs=[*module.externs, exprs.CL_SPAWN])  # std.thread
     diags += [Diagnostic(Level.ERROR, line, msg, file=f.source) for line, msg, f in check_same_as(module)]
     diags += [Diagnostic(Level.ERROR, line, msg, file=f.source) for line, msg, f in enums.check_matches(module)]
     module, folded = exprs.fold_sizes(module)  # size_of(Node), align_of(Node): constants
@@ -1979,6 +1983,8 @@ def _x86(module: s.Module, diags: list[Diagnostic], avx512: bool) -> tuple[Progr
     for ir in lowered.values():
         diags.extend(calls.check_calls(ir, written))
     diags.sort(key=lambda d: d.line)
-    externs = [f.name for f in module.externs if not exprs.is_syscall(f)]  # syscall: an instruction
+    externs = [f.name for f in module.externs if not exprs.is_builtin(f)]  # syscall, cl_spawn: ours
+    functions = [lowered[f.name] for f in module.functions]
+    diags += stacks.check(functions, module.spawns, comptime.constants(module))
     globals_ = [*module.globals, *pool.values()]
     return Program([lowered[f.name] for f in module.functions], globals_, externs, X86_64.name, module.applied), diags

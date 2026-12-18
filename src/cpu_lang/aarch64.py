@@ -27,7 +27,7 @@ import os
 import struct
 from dataclasses import dataclass, field
 
-from cpu_lang import boolflags, codegen, exprs, isa, views
+from cpu_lang import boolflags, codegen, comptime, exprs, isa, stacks, views
 from cpu_lang import sema as sema_checks
 from cpu_lang import syntax as s
 from cpu_lang.exprs import ELEM_SIZE, STRUCTS, TYPES, Type
@@ -2663,7 +2663,8 @@ def lower_module(module: s.Module, diags: list[Diagnostic]) -> tuple[Program, li
                 refused = e
         else:
             diags.append(Diagnostic(Level.ERROR, refused.line, str(refused), file=f.source))
-    externs = [f.name for f in module.externs if not exprs.is_syscall(f)]  # syscall: an instruction
+    externs = [f.name for f in module.externs if not exprs.is_builtin(f)]  # syscall, cl_spawn: ours
+    diags += stacks.check(functions, module.spawns, comptime.constants(module))
     return Program(functions, list(module.globals), externs, AARCH64.name, module.applied), diags
 
 
@@ -2713,6 +2714,7 @@ def generate(
         out.insert(2, "    .arch_extension aes  // pmull on 64 bits: optional in ARMv8.0 (the N2 has it)")
     if firsts & LSE:
         out.insert(2, "    .arch_extension lse  // ldaddal, casal: ARMv8.1 atomics (the N2 has them)")
+    out += codegen.spawn_code("aarch64", out)
     out += [line.replace("@object", "%object") for line in codegen.data_sections(program.globals)]
     out += ["", '    .section .note.GNU-stack,"",%progbits', ""]
     return "\n".join(out)

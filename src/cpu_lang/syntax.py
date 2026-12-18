@@ -853,6 +853,43 @@ class Return:
 
 
 @dataclass(frozen=True)
+class Scope:
+    """`scope { ... }`: every thread spawned inside is joined at each exit of the block (#190).
+    Rewritten by threads.py, before the defers: no other pass sees it."""
+
+    body: tuple[Stmt, ...]
+    line: int
+    end: int
+
+    def __str__(self) -> str:
+        return "scope"
+
+
+@dataclass(frozen=True)
+class Spawn:
+    """`spawn(stack = 65536) f(a, &x)`: f runs in a thread of its own, joined at the end of the
+    enclosing scope (threads.py)."""
+
+    call: FnCall
+    options: tuple[tuple[str, Expr], ...]
+    line: int
+
+    def __str__(self) -> str:
+        shown = ", ".join(f"{k} = {v}" for k, v in self.options)
+        return f"spawn({shown}) {self.call}"
+
+
+@dataclass(frozen=True)
+class SpawnSite:
+    """A spawn, once threads.py wrote it as calls: what stacks.check needs."""
+
+    line: int
+    function: str
+    stack: Expr
+    source: str | None = None
+
+
+@dataclass(frozen=True)
 class Defer:
     """`defer { ... }`, `defer f(x)`: the body runs at each exit of the enclosing block, the last
     deferred first. Copied before each exit by defer.py, before anything else sees it."""
@@ -901,6 +938,8 @@ type Stmt = (
     | OptMode
     | BoundsMode
     | Defer
+    | Scope
+    | Spawn
 )
 
 
@@ -1112,6 +1151,7 @@ class Module:
     generic_uses: list[tuple[str, int]] = field(default_factory=list)  # Option<u64>: (Option, line), generics.py
     budget: tuple[Limit, ...] = ()  # @opt_budget(...): what the passes of the module may add
     applied: tuple[Applied, ...] = ()  # what the passes of @opt(...) did (opt.py)
+    spawns: tuple[SpawnSite, ...] = ()  # spawn(stack = N) f(...): checked against f's stack (stacks.py)
 
     def signatures(self) -> dict[str, Function]:
         """What a call may name: the functions, the externs, and the schedules, each with the
