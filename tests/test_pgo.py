@@ -171,3 +171,71 @@ def test_the_simulator_takes_the_measured_share_where_its_data_say_nothing(tmp_p
     text = " ".join(res.output.split())
     assert "valeur mémoire inconnue" not in text
     assert "pgo : 40%" in text  # a[i] > 5: 6, 7, 8, 9 of each ten
+
+
+def test_a_rare_else_is_turned_into_a_cold_then(tmp_path: Path) -> None:
+    """The rare side is the else: the test turned around, the else placed after the function."""
+    src = tmp_path / "t.cl"
+    src.write_text(PROGRAM.replace("if (i % 3 == 0) { s += i } else { s += 1 }",
+                                   "if (i != 777) { s += i } else { s += i * 3 }"))  # fmt: skip
+    asm = tmp_path / "t.s"
+    assert runner.invoke(app, ["pgo", str(src)]).exit_code == 0
+    assert runner.invoke(app, ["asm", str(src), "-o", str(asm)]).exit_code == 0
+    assert "froid si (i == 777)" in asm.read_text()
+
+
+ARMS = """fn work(n: u64) -> u64 {
+    var s: u64 = 0
+    for (var i: u64 = 0; i < n; i += 1) {
+        var c: u64 = i % 4
+        match (c) {
+            1 => { s += 5 }
+            3 => { s += i }
+            70000 => { s += 9 }
+            else => { s += 1 }
+        }
+    }
+    return s
+}
+fn main() -> i32 {
+    return i32(work(100) & 1)
+}
+"""
+
+
+def test_the_compares_of_a_match_test_the_arms_that_run_most_first(tmp_path: Path) -> None:
+    """Sparse values, compared one by one: 3 runs, 1 and 70000 never (in order without a profile).
+    Profiled, 3 is compared first, and the arms that never ran go after the function."""
+    src = tmp_path / "t.cl"
+    src.write_text(ARMS.replace("i % 4", "(i % 2) * 3"))
+    asm = tmp_path / "t.s"
+    assert runner.invoke(app, ["asm", str(src), "-o", str(asm)]).exit_code == 0
+    text = asm.read_text()
+    assert text.index("je <match: 1>") < text.index("je <match: 3>")
+    assert runner.invoke(app, ["pgo", str(src)]).exit_code == 0
+    assert runner.invoke(app, ["asm", str(src), "-o", str(asm)]).exit_code == 0
+    text = asm.read_text()
+    assert "les plus fréquentes d'abord (profil)" in text
+    assert text.index("je <match: 3>") < text.index("je <match: 1>")
+    assert text.count("retour du bras rare") == 2
+
+
+@needs_qemu
+def test_aarch64_orders_the_compares_and_places_the_rare_arms_too(tmp_path: Path) -> None:
+    src = tmp_path / "t.cl"
+    src.write_text(ARMS.replace("i % 4", "(i % 2) * 3"))
+    asm = tmp_path / "t.s"
+    assert runner.invoke(app, ["asm", str(src), "--target", "aarch64", "-o", str(asm)]).exit_code == 0
+    before = asm.read_text()
+    assert runner.invoke(app, ["pgo", str(src), "--target", "aarch64"]).exit_code == 0
+    assert runner.invoke(app, ["asm", str(src), "--target", "aarch64", "-o", str(asm)]).exit_code == 0
+    after = asm.read_text()
+
+    def compared(text: str) -> list[str]:
+        return [ln.split()[2] for ln in text.splitlines() if ln.strip().startswith("cmp") and "match (c)" in ln]
+
+    assert compared(before)[:2] == ["#1", "#3"]
+    assert compared(after)[:2] == ["#3", "#1"]  # the arm that runs, compared first
+    work = after.split("work:", 1)[1].split("main:", 1)[0]
+    ret = work.index("    ret")
+    assert work.index("// 6: s += 5") > ret and work.index("// 8: s += 9") > ret  # after the function

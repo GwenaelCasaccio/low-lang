@@ -56,7 +56,9 @@ Les quatre mesures :
     profil de `std.json` (`src/cpu_lang/lib/std/json.profile`, fait sur ce corpus) dit quelles
     variables de `_json_tape` restent en registre, et place hors du chemin les 74 blocs qui ne
     s'exécutent presque jamais. De 1,13 à 1,09 × sur Golden Cove, de 1,22 à 1,19 × sur Gracemont ;
-    sur Golden Cove, `github_events` passe de 1,28 à 1,19 × et `twitter` de 1,22 à 1,12 ×.
+    sur Golden Cove, `github_events` passe de 1,28 à 1,19 × et `twitter` de 1,22 à 1,12 ×. Le
+    gain ne vient pas d'un profil appris sur les fichiers mesurés : fait sur la moitié du corpus,
+    le profil donne le même gain sur l'autre moitié (README, `cpu-lang pgo`).
   - Le pire est maintenant `apache_builds` et `github_events` (1,23 et 1,19 × sur Golden Cove, 1,39
     et 1,35 × sur Gracemont ; `apache_builds` y passe de 117,4 à 113,0 cycles, mais simdjson a été
     mesuré à 81,3 au lieu de 93,7 cette fois) : des objets aux clés

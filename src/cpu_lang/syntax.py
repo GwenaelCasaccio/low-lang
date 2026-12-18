@@ -733,6 +733,8 @@ class Arm:
     values: tuple[Expr, ...]
     body: tuple[Stmt, ...]
     line: int
+    runs: float | None = None  # its runs per call, from X.profile (pgo.py): the compares, most run first
+    cold: bool = False  # (almost) never run (pgo.py): placed after the function, like a @cold block
 
 
 @dataclass(frozen=True)
