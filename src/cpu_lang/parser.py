@@ -907,6 +907,20 @@ class _ToSyntax(Transformer[Token, s.Module]):
     def cold_attr(self, meta: Meta, ch: list[Any]) -> _ColdAttr:
         return _ColdAttr()
 
+    def regs_attr(self, meta: Meta, ch: list[Token]) -> tuple[s.Name, ...]:
+        return tuple(s.Name(str(t)) for t in ch)
+
+    def regs_stmt(self, meta: Meta, ch: list[Any]) -> s.Stmt:
+        names, st = ch
+        ok = isinstance(st, (s.Loop, s.For)) or (isinstance(st, s.If) and not st.comptime)
+        ok = ok or (isinstance(st, s.While) and not st.vectorize and not isinstance(st.cond, s.Bind))
+        if not ok:
+            raise ParseError("@regs(...) : devant un if, un while, un for ou un do", meta.line, meta.column)
+        if len({n.ident for n in names}) < len(names):
+            raise ParseError("@regs(...) : une variable nommée deux fois", meta.line, meta.column)
+        new: s.Stmt = dataclasses.replace(st, regs=names)
+        return new
+
     def match_stmt(self, meta: Meta, ch: list[Any]) -> s.Match:
         assume, lower, value, *arms = ch
         defaults = [a for a in arms if not a.values]

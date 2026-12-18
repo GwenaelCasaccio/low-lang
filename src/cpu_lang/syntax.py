@@ -493,6 +493,7 @@ class Loop:
     elements: int = 0  # generated loops: elements handled per iteration (cost per element)
     latch: tuple[Stmt, ...] = ()  # `for (...; ...; i += 1)`: run before the test; `continue` comes here
     threaded: bool = False  # @threaded: the final match's dispatch copied at the end of each arm
+    regs: tuple[Name, ...] = ()  # @regs(v, d): in registers in this loop (regsplit.py)
 
 
 @dataclass(frozen=True)
@@ -520,6 +521,7 @@ class While:
     vectorize: bool = False  # @vectorize: a search loop, 8 (f32) / 4 (f64) elements per test
     threaded: bool = False  # @threaded: ends with a match whose dispatch each arm repeats (threaded code)
     unroll: int = 1  # @vectorize(unroll = 4): four vectors per test
+    regs: tuple[Name, ...] = ()  # @regs(v, d): carried to the loop it becomes
 
 
 @dataclass(frozen=True)
@@ -532,6 +534,7 @@ class For:
     body: tuple[Stmt, ...]
     expects: tuple[Expect, ...]
     line: int
+    regs: tuple[Name, ...] = ()  # @regs(v, d): carried to the loop it becomes
 
 
 @dataclass(frozen=True)
@@ -721,6 +724,7 @@ class If:
     cold: bool = False  # @cold: `then` is rare, placed after the function's code
     comptime: bool = False  # `comptime if`: decided at compile time (comptime.decide), one branch kept
     refusal: str | None = None  # `comptime assert(cond, "message")`: a comptime if, empty; false, an error
+    regs: tuple[Name, ...] = ()  # @regs(v, d): in registers in this if (regsplit.py)
 
 
 @dataclass(frozen=True)
@@ -979,6 +983,17 @@ class Param:
 
 
 @dataclass(frozen=True)
+class RegsVersion:
+    """@regs(v, d) on a block (#530): `name`, the block's copy of `shown`, has a register there
+    (checked like @hot)."""
+
+    line: int
+    label: str  # "@regs(v, d)": how the messages start
+    name: str
+    shown: str
+
+
+@dataclass(frozen=True)
 class Function:
     name: str
     params: tuple[Param, ...]
@@ -993,6 +1008,7 @@ class Function:
     source: str | None = None  # ... and its file, for the diagnostics
     expects: tuple[Expect, ...] = ()  # @expect(in_register(pc)) before fn: checked at compile time
     hot: tuple[str, ...] = ()  # @hot(pc, op): never evicted, callee-saved registers first (checked)
+    regs: tuple[RegsVersion, ...] = ()  # @regs blocks, by now copies of their variables (regsplit.py)
     only: tuple[str, ...] = ()  # `fn f() for x86_64`: a variant, for these targets or cores (variants.py)
     inline: bool = False  # @inline: its calls are replaced by a copy of its body (inline.py)
     align_loops: int | None = None  # @align_loops(32): its loops start on that boundary (16 by default)

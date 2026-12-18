@@ -927,12 +927,12 @@ def _block(
                 neon = block(vectorized_neon(st, decls), env)
                 out.extend(_generated((s.Vectorized(x86, neon, st.line),), st.line))
             case s.While(cond, body, expects, line):  # tested first: if (c) { do { ... } while (c) }
-                loop = s.Loop(body, cond, expects, line, threaded=st.threaded)
+                loop = s.Loop(body, cond, expects, line, threaded=st.threaded, regs=st.regs)
                 # while (1): nothing to test first (the if written by the user stays, #466)
                 first: tuple[s.Stmt, ...] = (loop,) if s.is_always(cond) else (s.If(cond, (loop,), (), None, line),)
                 out.extend(block(first, env))
             case s.For(init, cond, step, body, expects, line):  # init ; while (c) { body ; step }
-                loop = s.Loop(body, cond, expects, line, latch=(step,))
+                loop = s.Loop(body, cond, expects, line, latch=(step,), regs=st.regs)
                 out.extend(block((init, s.If(cond, (loop,), (), None, line)), env))
             case s.Break() | s.Continue():
                 out.append(st)

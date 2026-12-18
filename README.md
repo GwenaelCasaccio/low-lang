@@ -327,6 +327,15 @@ fn dot(a: ptr, b: ptr, n: u64) {        // a → rdi, b → rsi, n → rdx (ABI 
   Il ne change rien sur x86, où tout tenait déjà. Sur aarch64, le dispatch ne passe plus par la
   pile : 8,03 cycles simulés par instruction interprétée avant, 6,06 après. Le choix des
   registres par usage obtient le même résultat sans `@hot`.
+- **`@regs(v, f, d)`** devant un `if`, un `while`, un `for` ou un `do` : ces variables ont un
+  registre dans ce bloc, et ce registre sert à d'autres variables ailleurs. `@hot` vaut pour
+  toute la fonction ; `@regs` pour un bloc. Chaque variable nommée reçoit une copie à elle pour
+  le bloc (`v.regs1`) : `var v.regs1 = v` avant lui, `v = v.regs1` après lui et avant chaque
+  `break`, `continue` ou saut qui en sort. Ces copies passent d'abord pour les registres, comme
+  `@hot`, et une copie sans registre est une erreur qui dit pourquoi. Quand les registres
+  suffisent, la copie prend le registre de la variable et le bloc ne coûte rien : le code est
+  le même que sans `@regs` (`tests/test_regs.py`). Une fonction `@inline` peut porter `@regs`
+  dans son corps : chaque copie de la fonction a son bloc.
 - **`@cold`** devant un `if` : le bloc `then` est rare. Le compilateur en tire trois choses :
   - le bloc est placé après le code de la fonction, et le chemin de chaque tour continue tout
     droit (`je .L…_cold0`, non pris) ;
