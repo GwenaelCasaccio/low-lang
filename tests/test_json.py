@@ -23,7 +23,7 @@ needs_qemu = pytest.mark.skipif(
 def test_the_library_tests_pass(target: str) -> None:
     outcomes, diags, _ = testing.run(LIB / "std" / "json.cl", target=target)
     assert not [d for d in diags if d.level is Level.ERROR], diags
-    assert len(outcomes) == 15 and all(o.ok for o in outcomes), outcomes
+    assert len(outcomes) == 16 and all(o.ok for o in outcomes), outcomes
 
 
 @pytest.mark.parametrize("target", ["x86_64", pytest.param("aarch64", marks=needs_qemu)])

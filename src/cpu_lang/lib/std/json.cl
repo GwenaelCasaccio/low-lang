@@ -1309,28 +1309,35 @@ fn _json_tape(p: ptr<u8>, n: u64, n_marks: u64, doc: ptr<JsonDoc>, far: ptr<u8>)
         } else if (c - 48 <= 9 || c == '-' || (c < 48 && depth != 0)) {
             // dans un tableau ou un objet, simdjson lit comme un nombre tout ce qui est sous '0' (+1, .5, ,)
             // Ici, un entier de 1 à 18 chiffres sans zéro de tête ; le reste dans _json_number
-            var neg: u64 = select(c == '-', 1, 0)
-            var q: ptr<u8> = &b[pos + neg]
-            var first: u8 = q[0]
+            // peu de variables : le chemin des entiers n'a que les registres que laissent les @hot.
+            // pos avance au premier chiffre, le signe se relit dans c
+            pos += select(c == '-', 1, 0)
             var v: u64 = 0
             var i: u64 = 0
-            var d: u64 = u64(first) - 48
+            var d: u64 = u64(b[pos]) - 48
             while (d <= 9) {
                 v = v * 10 + d
                 i += 1
-                d = u64(q[i]) - 48
+                d = u64(b[pos + i]) - 48
             }
-            var ends: u8 = _JSON_ENDS[q[i]]
-            var lead: u64 = select(first == '0', i, 1)   // un zéro de tête : seulement 0
-            ends = select(i - 1 < 18, ends, 0)       // 19 chiffres et plus : _json_number
-            ends = select(lead == 1, ends, 0)
             w[0] = 7782220156096217088               // 'l'
-            w[1] = (v ^ (0 - neg)) + neg
-            if (q[i] == '.' && i - 1 < 18 && lead == 1) {
-                ends = _json_short_real(&q[i], 19 - i, v, neg, w)
+            w[1] = select(c == '-', 0 - v, v)
+            // de 1 à 18 chiffres (i - 1 < 18 ; sans chiffre, i - 1 = 2^64 - 1) ; un zéro de tête
+            // seulement seul (0) : sinon (i - 1) << 5 dépasse 18
+            var span: u64 = i - 1
+            if (b[pos] == '0') {
+                span = span << 5
+            }
+            var ends: u64 = 0                        // 0 : _json_number relit l'élément
+            if (span < 18) {
+                ends = u64(_JSON_ENDS[b[pos + i]])
+                if (b[pos + i] == '.') {
+                    ends = _json_short_real(&b[pos + i], 19 - i, v, select(c == '-', 1, 0), w)
+                }
             }
             @cold
             if (ends == 0) {
+                pos -= select(c == '-', 1, 0)
                 var bad: u64 = _json_number(&b[pos], n - pos, w)
                 if (bad != 0) {
                     return 9223372036854775807 + bad
@@ -2578,6 +2585,32 @@ test "les erreurs de l'étage 2" {
     assert(w == 108 << 56)
     w = _json_word_of("18446744073709551615", 1)
     assert(w == 117 << 56)
+}
+
+test "les entiers du chemin court : signe, zéro de tête, 18 et 19 chiffres" {
+    // [ v ] : 'r', '[', 'l', la valeur, ']'
+    var w: u64 = _json_word_of("[0]", 3)
+    assert(w == 0)
+    w = _json_word_of("[-7]", 3)
+    assert(w == 0 - 7)
+    w = _json_word_of("[123456789012345678]", 3)
+    assert(w == 123456789012345678)
+    w = _json_word_of("[-123456789012345678]", 3)
+    assert(w == 0 - 123456789012345678)
+    w = _json_word_of("[1234567890123456789]", 3)
+    assert(w == 1234567890123456789)
+    w = _json_word_of("{\"a\":-0}", 4)
+    assert(w == 0)
+    w = _json_word_of("[0,10,-0,9]", 9)
+    assert(w == 9)
+    w = _json_word_of("[-]", 0)
+    assert(w == 107)
+    w = _json_word_of("[-01]", 0)
+    assert(w == 107)
+    w = _json_word_of("[00]", 0)
+    assert(w == 107)
+    w = _json_word_of("[1a]", 0)
+    assert(w == 107)
 }
 
 test "comme simdjson, sur des documents au hasard" {
