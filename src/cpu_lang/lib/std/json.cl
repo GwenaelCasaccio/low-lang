@@ -721,6 +721,227 @@ fn _json_hex4(p: ptr<u8>) -> u64 {
     return h
 }
 
+// Cinq \uXXXX de suite (30 octets), tous de trois octets en UTF-8 (de U+1000 à U+FFFF, sauf
+// U+D000..U+DFFF) : décodés d'un coup, 15 octets écrits (16 : un de trop, que la suite recouvre).
+// Les chiffres sont placés là où sortent leurs octets (pshufb / tbl de deux vecteurs), puis lus ; un
+// octet UTF-8 se fait de deux chiffres décalés (par table) : E0 | n0, 80 | n1 << 2 | n2 >> 2,
+// 80 | (n2 & 3) << 4 | n3. Sinon (un autre échappement, un chiffre faux, un caractère court ou un
+// demi-codet), rien n'est écrit et le chemin d'un échappement à la fois le lit.
+// 32 octets se lisent en src : le bloc qui y a mené en avait 64 devant lui.
+global _JSON_U5: [u8; 368] align 16 = [
+    2, 3, 4, 8, 9, 10, 14, 15, 128, 128, 128, 128, 128, 128, 128, 128,  // chiffres d0 d1 d2, de A
+    128, 128, 128, 128, 128, 128, 128, 128, 0, 4, 5, 6, 10, 11, 12, 128,  // de B
+    128, 4, 5, 128, 10, 11, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128,  // chiffres d2 d3, de A
+    128, 128, 128, 128, 128, 128, 128, 0, 1, 128, 6, 7, 128, 12, 13, 128,  // de B
+    0, 4, 8, 12, 16, 20, 24, 28, 32, 36, 40, 44, 48, 52, 56, 60,  // n << 2
+    0, 16, 32, 48, 0, 16, 32, 48, 0, 16, 32, 48, 0, 16, 32, 48,  // (n & 3) << 4
+    0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3,  // n >> 2
+    224, 128, 128, 224, 128, 128, 224, 128, 128, 224, 128, 128, 224, 128, 128, 0,  // E0 80 80
+    255, 0, 0, 255, 0, 0, 255, 0, 0, 255, 0, 0, 255, 0, 0, 0,  // 1er octet
+    0, 255, 0, 0, 255, 0, 0, 255, 0, 0, 255, 0, 0, 255, 0, 0,  // 2e
+    0, 0, 255, 0, 0, 255, 0, 0, 255, 0, 0, 255, 0, 0, 255, 0,  // 3e
+    92, 117, 92, 117, 0, 0, 92, 117, 92, 117, 0, 0, 92, 117, 0, 0,   // \u de A (0, 6, 12) et de B (2, 8)
+    48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48,  // '0'
+    32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32,  // 32
+    97, 97, 97, 97, 97, 97, 97, 97, 97, 97, 97, 97, 97, 97, 97, 97,  // 'a'
+    9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9,  // 9
+    5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5,  // 5
+    10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10,  // 10
+    13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13,  // 13
+    0, 0, 255, 255, 255, 255, 0, 0, 255, 255, 255, 255, 0, 0, 255, 255,  // A : sans importance hors des \u
+    255, 255, 0, 0, 255, 255, 255, 255, 0, 0, 255, 255, 255, 255, 255, 255,  // B : de même
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255,  // d0 d1 d2 : l'octet 15
+    255, 0, 0, 255, 0, 0, 255, 0, 0, 255, 0, 0, 255, 0, 0, 255    /// d2 d3 : les 1ers octets et le 15e
+]
+
+@inline
+fn _json_unicode5(src: ptr<u8>, dst: ptr<u8>) -> u64 for x86_64 {
+    var a0: u8x16 = src[0]
+    var b0: u8x16 = src[16]
+    var x: u8x16 = _JSON_U5[0]
+    var y: u8x16 = _JSON_U5[16]
+    vpshufb x, a0, x
+    vpshufb y, b0, y
+    vpor x, x, y                      // les chiffres d0 d1 d2 de chaque caractère
+    var z: u8x16 = _JSON_U5[32]
+    var w: u8x16 = _JSON_U5[48]
+    vpshufb z, a0, z
+    vpshufb w, b0, w
+    vpor z, z, w                      // d2 d3
+    var k: u8x16 = _JSON_U5[176]
+    var all: u8x16
+    vpcmpeqb a0, a0, k                // les \u à leur place
+    vpcmpeqb b0, b0, k
+    k = _JSON_U5[304]
+    vpor a0, a0, k
+    k = _JSON_U5[320]
+    vpor b0, b0, k
+    vpand all, a0, b0
+    var zero: u8x16 = _JSON_U5[192]
+    var low: u8x16 = _JSON_U5[208]
+    var a: u8x16 = _JSON_U5[224]
+    var nine: u8x16 = _JSON_U5[240]
+    var five: u8x16 = _JSON_U5[256]
+    var ten: u8x16 = _JSON_U5[272]
+    var n0: u8x16
+    var n1: u8x16
+    var l: u8x16
+    var e: u8x16
+    var f: u8x16
+    vpsubb n0, x, zero                // un chiffre : n0 <= 9 ; une lettre : (x | 32) - 'a' <= 5
+    vpor l, x, low
+    vpsubb l, l, a
+    vpminub e, n0, nine
+    vpcmpeqb e, e, n0
+    vpminub f, l, five
+    vpcmpeqb f, f, l
+    vpor e, e, f
+    k = _JSON_U5[336]
+    vpor e, e, k
+    vpand all, all, e
+    vpaddb l, l, ten
+    vpminub n0, n0, l                 // la valeur : la plus petite des deux lectures
+    vpsubb n1, z, zero
+    vpor l, z, low
+    vpsubb l, l, a
+    vpminub e, n1, nine
+    vpcmpeqb e, e, n1
+    vpminub f, l, five
+    vpcmpeqb f, f, l
+    vpor e, e, f
+    k = _JSON_U5[352]
+    vpor e, e, k
+    vpand all, all, e
+    vpaddb l, l, ten
+    vpminub n1, n1, l
+    k = _JSON_U5[288]
+    vpcmpeqb e, n0, k                 // n0 == 13 : un demi-codet ; n0 == 0 : moins de trois octets
+    vpsubb f, ten, ten
+    vpcmpeqb f, n0, f
+    vpor e, e, f
+    var m0: u8x16 = _JSON_U5[128]
+    vpand e, e, m0
+    vpandn all, e, all
+    var m: u64
+    vpmovmskb m, all
+    if (m != 65535) {
+        return 0
+    }
+    var r: u8x16 = _JSON_U5[64]
+    vpshufb r, r, n0
+    var m1: u8x16 = _JSON_U5[144]
+    vpand r, r, m1                     // n1 << 2, au 2e octet
+    var s: u8x16 = _JSON_U5[96]
+    vpshufb s, s, n1
+    vpand s, s, m1                     // n2 >> 2, au 2e octet
+    vpor r, r, s
+    var m2: u8x16 = _JSON_U5[160]
+    s = _JSON_U5[80]
+    vpshufb s, s, n0
+    vpand s, s, m2                     // (n2 & 3) << 4, au 3e octet
+    vpor r, r, s
+    vpand n1, n1, m2                   // n3, au 3e octet
+    vpor r, r, n1
+    vpand n0, n0, m0                   // n0, au 1er octet
+    vpor r, r, n0
+    k = _JSON_U5[112]
+    vpor r, r, k
+    dst[0] = r
+    return 1
+}
+
+@inline
+fn _json_unicode5(src: ptr<u8>, dst: ptr<u8>) -> u64 for aarch64 {
+    var a0: u8x16 = src[0]
+    var b0: u8x16 = src[16]
+    var x: u8x16 = _JSON_U5[0]
+    var y: u8x16 = _JSON_U5[16]
+    tbl x, a0, x
+    tbl y, b0, y
+    orr x, x, y                       // les chiffres d0 d1 d2 de chaque caractère
+    var z: u8x16 = _JSON_U5[32]
+    var w: u8x16 = _JSON_U5[48]
+    tbl z, a0, z
+    tbl w, b0, w
+    orr z, z, w                       // d2 d3
+    var k: u8x16 = _JSON_U5[176]
+    var all: u8x16
+    cmeq a0, a0, k                    // les \u à leur place
+    cmeq b0, b0, k
+    k = _JSON_U5[304]
+    orr a0, a0, k
+    k = _JSON_U5[320]
+    orr b0, b0, k
+    and all, a0, b0
+    var zero: u8x16 = _JSON_U5[192]
+    var low: u8x16 = _JSON_U5[208]
+    var a: u8x16 = _JSON_U5[224]
+    var nine: u8x16 = _JSON_U5[240]
+    var five: u8x16 = _JSON_U5[256]
+    var ten: u8x16 = _JSON_U5[272]
+    var n0: u8x16 = x - zero          // un chiffre : n0 <= 9 ; une lettre : (x | 32) - 'a' <= 5
+    var n1: u8x16 = z - zero
+    var l: u8x16
+    var e: u8x16
+    var f: u8x16
+    orr l, x, low
+    l = l - a
+    cmhs e, nine, n0
+    cmhs f, five, l
+    orr e, e, f
+    k = _JSON_U5[336]
+    orr e, e, k
+    and all, all, e
+    l = l + ten
+    umin n0, n0, l                    // la valeur : la plus petite des deux lectures
+    orr l, z, low
+    l = l - a
+    cmhs e, nine, n1
+    cmhs f, five, l
+    orr e, e, f
+    k = _JSON_U5[352]
+    orr e, e, k
+    and all, all, e
+    l = l + ten
+    umin n1, n1, l
+    k = _JSON_U5[288]
+    cmeq e, n0, k                     // n0 == 13 : un demi-codet ; n0 == 0 : moins de trois octets
+    f = ten - ten
+    cmeq f, n0, f
+    orr e, e, f
+    var m0: u8x16 = _JSON_U5[128]
+    and e, e, m0
+    mvn e, e
+    and all, all, e
+    shrn all, all, 4
+    var m: u64
+    fmov m, all
+    if (m != 18446744073709551615) {
+        return 0
+    }
+    var r: u8x16 = _JSON_U5[64]
+    tbl r, r, n0
+    var m1: u8x16 = _JSON_U5[144]
+    and r, r, m1                       // n1 << 2, au 2e octet
+    var s: u8x16 = _JSON_U5[96]
+    tbl s, s, n1
+    and s, s, m1                       // n2 >> 2, au 2e octet
+    orr r, r, s
+    var m2: u8x16 = _JSON_U5[160]
+    s = _JSON_U5[80]
+    tbl s, s, n0
+    and s, s, m2                       // (n2 & 3) << 4, au 3e octet
+    orr r, r, s
+    and n1, n1, m2                     // n3, au 3e octet
+    orr r, r, n1
+    and n0, n0, m0                     // n0, au 1er octet
+    orr r, r, n0
+    k = _JSON_U5[112]
+    orr r, r, k
+    dst[0] = r
+    return 1
+}
+
 // \uXXXX en src, ou deux de suite pour un caractère au-delà de U+FFFF : les octets lus (6 ou 12) et
 // écrits ; 0 lu : refusé
 @inline
@@ -780,7 +1001,14 @@ fn _json_string(src: ptr<u8>, dst: ptr<u8>, last: u64, hop: u64) -> u64 {
             // bloc à chaque fois ; avant last, les 12 octets d'un échappement se lisent sans risque
             var again: u64 = 1
             while (again != 0) {
-                if (src[1] == 'u') {
+                var five: u64 = 0
+                if (src[1] == 'u' && src[24] == 92) {   // cinq de suite peut-être : d'un coup
+                    five = _json_unicode5(src, dst)
+                }
+                if (five != 0) {
+                    src = &src[30]
+                    dst = &dst[15]
+                } else if (src[1] == 'u') {
                     var (read: u64, wrote: u64) = _json_unicode(src, dst)
                     if (read == 0) {
                         return 0
@@ -2155,6 +2383,45 @@ test "des échappements à la suite" {
     text[242] = '"'
     text[243] = ']'
     assert(_json_text_is(slice(&text[0], 244), 2, &e[0], 80))
+}
+
+const _JSON_RUN12: [u8; 36] = [227, 129, 130, 227, 130, 162, 228, 184, 128, 239, 191, 189, 225, 128, 128, 236, 191, 191, 238, 128, 128, 234, 175, 141, 227, 129, 130, 227, 130, 162, 228, 184, 128, 226, 130, 172]
+const _JSON_RUNPAIR: [u8; 19] = [227, 129, 130, 227, 129, 130, 227, 129, 130, 227, 129, 130, 240, 159, 152, 128, 227, 129, 130]
+const _JSON_RUNSHORT: [u8; 18] = [227, 129, 130, 227, 129, 130, 195, 169, 227, 129, 130, 227, 129, 130, 227, 129, 130, 65]
+const _JSON_RUN0800: [u8; 18] = [227, 129, 130, 224, 160, 128, 227, 129, 130, 227, 129, 130, 227, 129, 130, 227, 129, 130]
+const _JSON_RUNNL: [u8; 18] = [227, 129, 130, 227, 129, 130, 227, 129, 130, 227, 129, 130, 10, 97, 98, 227, 129, 130]
+
+test "cinq \\uXXXX et plus d'un coup, et ce qui les arrête" {
+    assert(_json_text_is("[\"\\u3042\\u30A2\\u4e00\\uFFFD\\u1000\\uCFFF\\uE000\\uABCD\\u3042\\u30a2\\u4E00\\u20AC\"]", 2, _JSON_RUN12, 36))
+    assert(_json_text_is("[\"\\u3042\\u3042\\u3042\\u3042\\ud83d\\ude00\\u3042\"]", 2, _JSON_RUNPAIR, 19))
+    assert(_json_text_is("[\"\\u3042\\u3042\\u00e9\\u3042\\u3042\\u3042\\u0041\"]", 2, _JSON_RUNSHORT, 18))
+    assert(_json_text_is("[\"\\u3042\\u0800\\u3042\\u3042\\u3042\\u3042\"]", 2, _JSON_RUN0800, 18))
+    assert(_json_text_is("[\"\\u3042\\u3042\\u3042\\u3042\\nab\\u3042\"]", 2, _JSON_RUNNL, 18))
+    var w: u64 = _json_word_of("[\"\\u3042\\u3042\\u3042\\u30G2\\u3042\"]", 0)
+    assert(w == 106)
+    w = _json_word_of("[\"\\u3042\\u3042\\u3042\\u3042\\udc00\\u3042\"]", 0)
+    assert(w == 106)
+    // cinquante あ au bout d'un long texte : les derniers se lisent dans la copie, après last
+    var text: [u8; 320]
+    var e: [u8; 150]
+    text[0] = '['
+    text[1] = '"'
+    var i: u64 = 0
+    while (i < 50) {
+        text[2 + 6 * i] = 92
+        text[3 + 6 * i] = 'u'
+        text[4 + 6 * i] = '3'
+        text[5 + 6 * i] = '0'
+        text[6 + 6 * i] = '4'
+        text[7 + 6 * i] = '2'
+        e[3 * i] = 227
+        e[3 * i + 1] = 129
+        e[3 * i + 2] = 130
+        i += 1
+    }
+    text[302] = '"'
+    text[303] = ']'
+    assert(_json_text_is(slice(&text[0], 304), 2, &e[0], 150))
 }
 
 test "les erreurs de l'étage 2" {
