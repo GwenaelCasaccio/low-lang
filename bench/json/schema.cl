@@ -6,6 +6,7 @@
 import std.alloc
 import std.json
 import std.option
+import std.thread
 
 struct TweetUser {
     id: u64
@@ -177,4 +178,66 @@ fn performance_size() -> u64 {
 /// json_build, pour que le banc compare aussi le document entier (DOM) : rien ici ne l'appelle sinon
 fn bench_build(d: ptr<JsonDoc>, s: slice<u8>, n: u64) -> Result<u64, JsonError> {
     return tail json_build(d, s, n)
+}
+
+// --- JSON Lines lu par plusieurs threads ----------------------------------------------------------
+
+global _LINE_HEAPS: [Heap; 16]
+global _LINE_DOCS: [JsonDoc; 16]
+
+/// les tas et les documents des lectures de JSON Lines, un par thread ; faux si un tas refuse
+fn lines_setup(limit: u64) -> bool {
+    var ok: bool = limit != 0
+    for (var t: u64 = 0; t < 16; t += 1) {
+        var made: bool = heap_init(&_LINE_HEAPS[t], limit)
+        if (!made) {
+            ok = made
+        }
+        json_init(&_LINE_DOCS[t])
+    }
+    return ok
+}
+
+// La part [from, to) de p : out[0] le nombre de documents (2^63 plus la ligne d'une erreur), out[1]
+// la somme des longueurs de leurs bandes
+fn _lines_part(p: ptr<u8>, from: u64, to: u64, d: ptr<JsonDoc>, h: ptr<Heap>, out: ptr<u64>) {
+    var it: JsonLines
+    json_lines_init(&it, slice(&p[from], to - from))
+    var count: u64 = 0
+    var words: u64 = 0
+    var r: Result<u64, JsonError> = json_next_line(&it, d, h)
+    while (r.tag == Result.Ok && r.Ok != 0) {
+        count += 1
+        words += d[0].len
+        r = json_next_line(&it, d, h)
+    }
+    if (r.tag != Result.Ok) {
+        count = 9223372036854775808 + it.line
+    }
+    out[0] = count
+    out[1] = words
+}
+
+/// les documents de s, un par ligne, lus par threads threads (de 1 à 16) : leur nombre, ou 2^63 plus
+/// la ligne (dans sa part) d'une erreur ; words reçoit la somme des longueurs de leurs bandes
+fn lines(s: slice<u8>, threads: u64, words: ptr<u64>) -> u64 {
+    var cuts: [u64; 17]
+    var out: [u64; 32]
+    var k: u64 = json_split_lines(s, min(max(threads, 1), 16), &cuts[0])
+    scope {
+        for (var t: u64 = 0; t < k; t += 1) {
+            spawn(stack = 65536) _lines_part(s.ptr, cuts[t], cuts[t + 1], &_LINE_DOCS[t], &_LINE_HEAPS[t], &out[2 * t])
+        }
+    }
+    var count: u64 = 0
+    var sum: u64 = 0
+    for (var u: u64 = 0; u < k; u += 1) {
+        if (out[2 * u] >= 9223372036854775808) {
+            return out[2 * u]
+        }
+        count += out[2 * u]
+        sum += out[2 * u + 1]
+    }
+    words[0] = sum
+    return count
 }

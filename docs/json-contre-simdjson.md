@@ -18,7 +18,7 @@ selon la taille), en cycles et instructions utilisateur sur un cœur épinglé (
 PMU de la sorte de cœur) ; sans compteurs (runners de GitHub), en nanosecondes. Unités : par 64
 octets de texte. Le rapport est cpu-lang / simdjson : sous 1, cpu-lang va plus vite.
 
-Les trois mesures :
+Les quatre mesures :
 
 - **étage 1** : `json_index` contre `stage1` de simdjson : positions des signes et des débuts de
   valeurs, UTF-8 vérifié ;
@@ -26,6 +26,8 @@ Les trois mesures :
   `dom::parser::parse` ;
 - **schéma** (#433) : `tweets` (les champs du banc `partial_tweets` de simdjson, sur `twitter.json`)
   et `performances` (sur `citm_catalog.json`) contre leurs équivalents On-Demand.
+- **JSON Lines** : `json_split_lines` et `json_next_line`, un thread par cœur, contre `parse_many`
+  (voir plus bas) ; en Go/s, en temps réel.
 
 ## Ce qu'on en retient
 
@@ -51,6 +53,35 @@ tout le corpus (1,17 à 1,55 × simdjson, contre 0,93 à 1,34 × pour le noyau A
 instructions par 64 octets au lieu de 143, et ses 16 registres xmm forcent à recharger les constantes
 de classement. Le noyau AVX2 reste donc celui des deux cœurs ; simdjson fait le même choix (`haswell`
 sur les deux).
+
+### JSON Lines en parallèle
+
+Un texte d'un document par ligne se lit par plusieurs threads (#189) sans rien partager.
+`json_split_lines` le coupe en parts de tailles proches aux fins de ligne. Chaque thread lit les
+documents de sa part avec `json_next_line`, dans son `JsonDoc` et son `Heap`, donnés par
+l'appelant. L'appelant écrit le `scope { spawn ... }`, et le compilateur vérifie la pile de chaque
+thread (pas d'appel par pointeur). `bench/json/run.sh` le mesure :
+
+- le texte : les `statuses` de `twitter` (une ligne chacun), ou `canada` entier, répétés jusqu'à 32 Mo ;
+- côté cpu-lang : un thread par cœur physique ;
+- côté simdjson : `parse_many`, sur un thread ;
+- en temps réel (Go/s), le meilleur de 20 passes, création et attente des threads comprises.
+
+| fichier | threads | cpu-lang Go/s | simdjson parse_many Go/s | rapport |
+|---|---:|---:|---:|---:|
+| twitter.json (7200 docs) | 1 | 2.14 | 2.91 | 1.36 |
+| canada.json (17 docs) | 1 | 0.85 | 1.13 | 1.33 |
+| twitter.json (7200 docs) | 2 | 4.05 | 2.75 | 0.68 |
+| canada.json (17 docs) | 2 | 1.52 | 1.10 | 0.72 |
+| twitter.json (7200 docs) | 4 | 7.05 | 2.74 | 0.39 |
+| canada.json (17 docs) | 4 | 2.45 | 1.12 | 0.46 |
+| twitter.json (7200 docs) | 12 | 10.93 | 2.90 | 0.27 |
+| canada.json (17 docs) | 12 | 2.75 | 1.14 | 0.41 |
+
+Avec un thread, le rapport est celui du document entier. Avec deux threads, cpu-lang passe devant.
+Avec quatre P-cores, il est 2,6 fois plus rapide que simdjson sur un cœur (7 Go/s). Sur les 12 cœurs
+physiques (4 P et 8 E), `twitter` monte à 11 Go/s. `canada` gagne peu au-delà de 4 : ses 17 documents
+de 2 Mo, coupés en 12 parts, laissent les threads des E-cores finir les derniers.
 
 ### Limites
 

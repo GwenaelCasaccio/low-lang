@@ -1458,6 +1458,87 @@ fn json_parse(d: ptr<JsonDoc>, h: ptr<Heap>, s: slice<u8>) -> Result<u64, JsonEr
     return tail json_build(d, s, n)
 }
 
+// --- JSON Lines : un document par ligne, lu par plusieurs threads ---------------------------------
+// json_split_lines coupe le texte en parts aux fins de ligne, une par thread ; chaque thread lit les
+// documents de la sienne avec json_next_line, dans son JsonDoc et son Heap (rien n'est partagé) :
+//
+//   fn work(p: ptr<u8>, from: u64, to: u64, d: ptr<JsonDoc>, h: ptr<Heap>, out: ptr<u64>) {
+//       var it: JsonLines
+//       json_lines_init(&it, slice(&p[from], to - from))
+//       var r: Result<u64, JsonError> = json_next_line(&it, d, h)
+//       while (r.tag == Result.Ok && r.Ok != 0) {
+//           ...                                   // le document de la ligne r.Ok est dans d
+//           r = json_next_line(&it, d, h)
+//       }
+//   }
+//
+//   var k: u64 = json_split_lines(s, 4, &cuts[0])            // cuts : k + 1 positions
+//   scope {
+//       for (var t: u64 = 0; t < k; t += 1) {
+//           spawn(stack = 65536) work(s.ptr, cuts[t], cuts[t + 1], &docs[t], &heaps[t], &out[t])
+//       }
+//   }
+
+struct JsonLines {
+    at: ptr<u8>        // le texte pas encore lu
+    left: u64          // ses octets
+    line: u64          // la dernière ligne lue, comptée à partir de 1 dans la part
+}
+
+/// s en n parts au plus (n >= 1), de tailles proches, coupées juste après un '\n' : la part t va de
+/// cuts[t] à cuts[t + 1] ; rend k, le nombre de parts (cuts reçoit k + 1 positions, de 0 à s.len).
+/// Une ligne n'est jamais coupée ; une part n'est jamais vide (k = 0 si s est vide).
+fn json_split_lines(s: slice<u8>, n: u64, cuts: ptr<u64>) -> u64 {
+    var k: u64 = 0
+    var from: u64 = 0
+    cuts[0] = 0
+    while (from < s.len) {
+        var to: u64 = s.len
+        if (k + 1 < n) {
+            var aim: u64 = max((k + 1) * s.len / n, from)
+            var rest: slice<u8> = slice(&s.ptr[aim], s.len - aim)
+            var at: u64
+            at = find(x in rest) x == '\n'
+            to = min(aim + at + 1, s.len)
+        }
+        k += 1
+        cuts[k] = to
+        from = to
+    }
+    return k
+}
+
+/// it lira les lignes de s
+fn json_lines_init(it: ptr<JsonLines>, s: slice<u8>) {
+    it[0].at = s.ptr
+    it[0].left = s.len
+    it[0].line = 0
+}
+
+/// le document de la ligne suivante dans d (les lignes vides sont passées) : Ok(son numéro) ; Ok(0)
+/// quand il n'y en a plus. Une erreur : it[0].line est sa ligne.
+fn json_next_line(it: ptr<JsonLines>, d: ptr<JsonDoc>, h: ptr<Heap>) -> Result<u64, JsonError> {
+    var rest: slice<u8> = slice(it[0].at, it[0].left)
+    while (rest.len != 0) {
+        var at: u64
+        at = find(x in rest) x == '\n'
+        var line: slice<u8> = slice(rest.ptr, at)
+        var next: u64 = min(at + 1, rest.len)
+        rest = slice(&rest.ptr[next], rest.len - next)
+        it[0].at = rest.ptr
+        it[0].left = rest.len
+        it[0].line += 1
+        if (at != 0) {
+            var r: Result<u64, JsonError> = json_parse(d, h, line)
+            if (r.tag != Result.Ok) {
+                return Result.Err(r.Err)
+            }
+            return Result.Ok(it[0].line)
+        }
+    }
+    return Result.Ok(0)
+}
+
 // --- lecture selon un schéma (#433) -----------------------------------------------------------
 // Sans bande : un curseur avance sur les positions de l'étage 1 (UTF-8 et chaînes vérifiés partout)
 // et lit les valeurs qu'on lui demande. json_object(T, ...) est fait à la compilation pour la struct
@@ -2456,6 +2537,63 @@ test "les erreurs de l'étage 2" {
 test "comme simdjson, sur des documents au hasard" {
     var sum: u64 = _json_random_sum(1, 2000)
     assert(sum == 14376617735923705846)
+}
+
+test "JSON Lines : les parts coupées aux fins de ligne" {
+    var cuts: [u64; 9]
+    var s: slice<u8> = "[1]\n[22]\n[333]\n[4444]\n"              // 4, 5, 6 et 7 octets
+    var k: u64 = json_split_lines(s, 2, &cuts[0])
+    assert(k == 2)
+    assert(cuts[0] == 0)
+    assert(cuts[1] == 15)
+    assert(cuts[2] == 22)
+    k = json_split_lines(s, 8, &cuts[0])                         // plus de parts que de lignes
+    assert(k == 4)
+    assert(cuts[1] == 4)
+    assert(cuts[2] == 9)
+    assert(cuts[3] == 15)
+    assert(cuts[4] == 22)
+    k = json_split_lines(s, 1, &cuts[0])
+    assert(k == 1)
+    assert(cuts[1] == 22)
+    var last: slice<u8> = "[1]\n[2]"                             // sans '\n' au bout
+    k = json_split_lines(last, 2, &cuts[0])
+    assert(k == 2)
+    assert(cuts[1] == 4)
+    assert(cuts[2] == 7)
+    var none: slice<u8> = ""
+    k = json_split_lines(none, 4, &cuts[0])
+    assert(k == 0)
+    assert(cuts[0] == 0)
+}
+
+test "JSON Lines : les documents l'un après l'autre, les lignes vides passées, l'erreur et sa ligne" {
+    var h: Heap
+    var made: bool = heap_init(&h, 1 << 24)
+    var d: JsonDoc
+    json_init(&d)
+    var it: JsonLines
+    json_lines_init(&it, "[1,2]\n\n{\"a\":3}\r\n[x]\n[4]")
+    var r: Result<u64, JsonError> = json_next_line(&it, &d, &h)
+    assert(r.tag == Result.Ok)
+    assert(r.Ok == 1)
+    var one: u64 = d.tape[3]
+    var two: u64 = d.tape[5]
+    assert(one == 1)
+    assert(two == 2)
+    r = json_next_line(&it, &d, &h)
+    assert(r.tag == Result.Ok)
+    assert(r.Ok == 3)
+    r = json_next_line(&it, &d, &h)
+    assert(r.tag == Result.Err)
+    assert(it.line == 4)
+    r = json_next_line(&it, &d, &h)
+    assert(r.tag == Result.Ok)
+    assert(r.Ok == 5)
+    r = json_next_line(&it, &d, &h)
+    assert(r.tag == Result.Ok)
+    assert(r.Ok == 0)
+    json_free(&d, &h)
 }
 
 // --- tests de la lecture selon un schéma ----------------------------------------------------------
