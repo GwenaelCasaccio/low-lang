@@ -75,19 +75,19 @@ thread (pas d'appel par pointeur). `bench/json/run.sh` le mesure :
 
 | fichier | threads | cpu-lang Go/s | simdjson parse_many Go/s | rapport |
 |---|---:|---:|---:|---:|
-| twitter.json (7200 docs) | 1 | 2.14 | 2.91 | 1.36 |
-| canada.json (17 docs) | 1 | 0.85 | 1.13 | 1.33 |
-| twitter.json (7200 docs) | 2 | 4.05 | 2.75 | 0.68 |
-| canada.json (17 docs) | 2 | 1.52 | 1.10 | 0.72 |
-| twitter.json (7200 docs) | 4 | 7.05 | 2.74 | 0.39 |
-| canada.json (17 docs) | 4 | 2.45 | 1.12 | 0.46 |
-| twitter.json (7200 docs) | 12 | 10.93 | 2.90 | 0.27 |
-| canada.json (17 docs) | 12 | 2.75 | 1.14 | 0.41 |
+| twitter.json (7200 docs) | 1 | 2.50 | 3.19 | 1.27 |
+| canada.json (17 docs) | 1 | 1.10 | 1.19 | 1.08 |
+| twitter.json (7200 docs) | 2 | 4.61 | 3.18 | 0.69 |
+| canada.json (17 docs) | 2 | 1.97 | 1.19 | 0.60 |
+| twitter.json (7200 docs) | 4 | 7.97 | 3.20 | 0.40 |
+| canada.json (17 docs) | 4 | 3.09 | 1.16 | 0.37 |
+| twitter.json (7200 docs) | 12 | 11.97 | 3.05 | 0.25 |
+| canada.json (17 docs) | 12 | 3.48 | 1.13 | 0.33 |
 
-Avec un thread, le rapport est celui du document entier. Avec deux threads, cpu-lang passe devant.
-Avec quatre P-cores, il est 2,6 fois plus rapide que simdjson sur un cœur (7 Go/s). Sur les 12 cœurs
-physiques (4 P et 8 E), `twitter` monte à 11 Go/s. `canada` gagne peu au-delà de 4 : ses 17 documents
-de 2 Mo, coupés en 12 parts, laissent les threads des E-cores finir les derniers.
+Avec un thread, le rapport est proche de celui du document entier. Avec deux threads, cpu-lang
+passe devant. Avec quatre P-cores, il est 2,5 fois plus rapide que simdjson sur un cœur (8 Go/s). Sur
+les 12 cœurs physiques (4 P et 8 E), `twitter` monte à 12 Go/s. `canada` gagne peu au-delà de 4 : ses
+17 documents de 2 Mo, coupés en 12 parts, laissent les threads des E-cores finir les derniers.
 
 ### Limites
 
