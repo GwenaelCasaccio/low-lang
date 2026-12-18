@@ -13,7 +13,7 @@
 //
 // Mesuré sur un i7-1260P (cpu-lang bench examples/hot.cl --uarch all), en cycles par tour :
 //   quiet       3,33 sur le P-core, 4,98 sur l'E-core (simulé 3,33 et 4,99)
-//   quiet_hot   1,01 sur le P-core, 3,00 sur l'E-core (simulé 2 et 3)
+//   quiet_hot   1,01 sur le P-core, 3,00 sur l'E-core (simulé 1 et 3)
 //   quiet_cold  1,01 sur le P-core, 2,01 sur l'E-core (simulé 1 et 2)
 // Sur l'E-core, quiet_hot fait deux sauts pris par tour (par-dessus le chemin rare, puis le
 // retour de la boucle) : chaque grappe de décodeurs s'arrête à un saut pris. @cold met le chemin

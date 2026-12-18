@@ -143,3 +143,16 @@ def test_a_cold_block_is_not_a_call(examples: Path) -> None:
     assert f is not None
     r = analyze_loop(f, f.loops()[0], GOLDEN_COVE, 100, program=program)
     assert r.source is Source.LSD
+
+
+def test_a_call_never_run_does_not_keep_the_loop_from_the_lsd(examples: Path) -> None:
+    """hot.cl, quiet_hot: labs (the libc) on a path its @data never takes. Measured on Golden
+    Cove: 99 % from the LSD, 1.01 cycles per iteration with two taken branches (#552)."""
+    path = examples / "hot.cl"
+    program, diags = sema.analyze(parser.expand_module(parser.parse(path.read_text(), expand=False, base=examples)))
+    assert not [d for d in diags if d.level is Level.ERROR]
+    f = program.function("quiet_hot")
+    assert f is not None
+    r = analyze_loop(f, f.loops()[0], GOLDEN_COVE, 100, program=program)
+    assert r.source is Source.LSD
+    assert r.cycles_per_iter == pytest.approx(1.01, abs=0.1)

@@ -191,7 +191,7 @@ def test_hot_takes_the_registers_from_the_rare_path(target: object) -> None:
 
 @pytest.mark.parametrize(
     ("name", "ua_measured"),
-    [("quiet", (3.33, 4.98)), ("quiet_hot", (1.22, 2.12))],  # i7-1260P: P-core, E-core
+    [("quiet", (3.33, 4.98)), ("quiet_hot", (1.01, 3.00))],  # i7-1260P: P-core, E-core
 )
 def test_hot_example_cycles(name: str, ua_measured: tuple[float, float]) -> None:
     from cpu_lang.uarch import GRACEMONT
@@ -200,7 +200,7 @@ def test_hot_example_cycles(name: str, ua_measured: tuple[float, float]) -> None
     for ua, measured in zip((GOLDEN_COVE, GRACEMONT), ua_measured, strict=True):
         r = analyze_loop(f, f.loops()[0], ua, 200, program=program)  # type: ignore[arg-type, attr-defined]
         assert r.memory_error is None  # the extern call is on a path never taken: simulated
-        assert measured * 0.9 <= r.cycles_per_iter <= measured * (1.1 if name == "quiet" else 1.7)
+        assert measured * 0.9 <= r.cycles_per_iter <= measured * 1.1
 
 
 def test_without_hot_the_allocation_is_unchanged() -> None:
