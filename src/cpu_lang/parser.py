@@ -1172,6 +1172,13 @@ class _ToSyntax(Transformer[Token, s.Module]):
             raise ParseError(f"'{name}': align {align} : une puissance de 2, au plus 4096", line, meta.column)
         return dataclasses.replace(self._global(meta, gkind, name, kind, init), align=align)
 
+    def tls_decl(self, meta: Meta, ch: list[Any]) -> s.Global:
+        """`tls var hits: u64`, `tls var buf: [u8; 64]`: one per thread, in .tbss, zeros at the start
+        of each thread (#192)."""
+        name, kind, align_tok = ch
+        g = self.global_decl(meta, [Token("GKIND", "global"), name, kind, align_tok, None])
+        return dataclasses.replace(g, tls=True)
+
     def _global(self, meta: Meta, gkind: Token, name: Token, kind: str | None, init: Any) -> s.Global:
         const = str(gkind) == "const"
         line = meta.line

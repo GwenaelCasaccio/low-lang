@@ -79,7 +79,8 @@ class MemOp:
     scale: int = 1
     disp: int = 0
     size: str | None = None
-    symbol: str | None = None  # [rip + symbol + disp]: a global
+    symbol: str | None = None  # [rip + symbol + disp]: a global; [base + x@tpoff]: a tls var (#192)
+    segment: str | None = None  # fs:[0]: the thread pointer (x86, #192)
 
     @property
     def address_regs(self) -> tuple[str, ...]:

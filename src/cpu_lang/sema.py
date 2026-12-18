@@ -11,6 +11,7 @@ from cpu_lang import (
     arrayfields,
     boolflags,
     calls,
+    codegen,
     comptime,
     conditions,
     enums,
@@ -25,6 +26,7 @@ from cpu_lang import (
     stacks,
     structvars,
     tailcall,
+    threads,
     views,
 )
 from cpu_lang import syntax as s
@@ -617,7 +619,7 @@ def constant_addresses(f: s.Function) -> dict[str, str]:
         if dataclasses.is_dataclass(node) and not isinstance(node, type):
             stack.extend(getattr(node, fl.name) for fl in dataclasses.fields(node))
         match node:
-            case s.VarDecl(name, init=s.AddrOf(symbol)):
+            case s.VarDecl(name, init=s.AddrOf(symbol, tls=False)):
                 found[name] = symbol
             case s.VarDecl(name):
                 written.add(name)
@@ -1505,6 +1507,8 @@ def _declare_globals(fn: _Fn, globals_: list[s.Global]) -> None:
     for g in globals_:
         if g.name in fn.functions:
             fn.error(g.line, f"'{g.name}': une fonction porte déjà ce nom")
+        if g.tls:  # a pointer of the same name (comptime._with_tls)
+            continue
         if g.const and g.count is not None:
             fn.readonly.add(g.name)
         if not g.symbol or g.count is not None:
@@ -1705,11 +1709,14 @@ def front(module: s.Module, target: Target = X86_64) -> tuple[s.Module, list[Dia
     diags: list[Diagnostic] = [
         Diagnostic(Level.ERROR, line, msg) for line, msg in exprs.register_structs(module.structs)
     ]
+    module = threads.tls_entries(module)  # tls var: each @entry sets up the main thread's block (#192)
     declared = {f.name for f in [*module.functions, *module.externs]}
     if "syscall" not in declared and _calls_named("syscall", (module.functions, module.tests)):
         module = dataclasses.replace(module, externs=[*module.externs, exprs.SYSCALL])  # the builtin
     if "cl_clone3" not in declared and _calls_named("cl_clone3", (module.functions, module.tests)):
         module = dataclasses.replace(module, externs=[*module.externs, exprs.CL_CLONE3])  # std.thread
+    if "cl_tls_init" not in declared and _calls_named("cl_tls_init", (module.functions, module.tests)):
+        module = dataclasses.replace(module, externs=[*module.externs, exprs.CL_TLS_INIT])  # @entry
     diags += [Diagnostic(Level.ERROR, line, msg, file=f.source) for line, msg, f in check_same_as(module)]
     diags += [Diagnostic(Level.ERROR, line, msg, file=f.source) for line, msg, f in enums.check_matches(module)]
     module, folded = exprs.fold_sizes(module)  # size_of(Node), align_of(Node): constants
@@ -1985,6 +1992,7 @@ def _x86(module: s.Module, diags: list[Diagnostic], avx512: bool) -> tuple[Progr
     diags.sort(key=lambda d: d.line)
     externs = [f.name for f in module.externs if not exprs.is_builtin(f)]  # syscall, cl_clone3: ours
     functions = [lowered[f.name] for f in module.functions]
-    diags += stacks.check(functions, module.spawns, comptime.constants(module))
+    block = codegen.tls_block(module.globals, "x86_64")  # the tls var: at the bottom of each thread's stack
+    diags += stacks.check(functions, module.spawns, comptime.constants(module), block.room if block else 0)
     globals_ = [*module.globals, *pool.values()]
     return Program([lowered[f.name] for f in module.functions], globals_, externs, X86_64.name, module.applied), diags

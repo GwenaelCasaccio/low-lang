@@ -517,6 +517,12 @@ class _Fn:
                 reg = dest or self.temp()
                 self.emit("add", RegOp(reg), RegOp("x29"), ImmOp(self.slot(self.homes[n])))  # type: ignore[arg-type]
                 return _Val(reg, dest is None)
+            case s.AddrOf(symbol, tls=True):  # this thread's copy: tpidr_el0 + its offset (#192)
+                reg = dest or self.temp()
+                self.emit("mrs", RegOp(reg), LabelOp("tpidr_el0"))
+                self.emit("add", RegOp(reg), RegOp(reg), LabelOp(f":tprel_hi12:{symbol}, lsl #12"))
+                self.emit("add", RegOp(reg), RegOp(reg), LabelOp(f":tprel_lo12_nc:{symbol}"))
+                return _Val(reg, dest is None)
             case s.AddrOf(symbol):  # adrp: the 4 KiB page of the symbol, :lo12: its place in it
                 reg = dest or self.temp()
                 self.emit("adrp", RegOp(reg), LabelOp(symbol))
@@ -2664,7 +2670,8 @@ def lower_module(module: s.Module, diags: list[Diagnostic]) -> tuple[Program, li
         else:
             diags.append(Diagnostic(Level.ERROR, refused.line, str(refused), file=f.source))
     externs = [f.name for f in module.externs if not exprs.is_builtin(f)]  # syscall, cl_clone3: ours
-    diags += stacks.check(functions, module.spawns, comptime.constants(module))
+    block = codegen.tls_block(module.globals, "aarch64")  # the tls var: at the bottom of each thread's stack
+    diags += stacks.check(functions, module.spawns, comptime.constants(module), block.room if block else 0)
     return Program(functions, list(module.globals), externs, AARCH64.name, module.applied), diags
 
 
@@ -2714,7 +2721,10 @@ def generate(
         out.insert(2, "    .arch_extension aes  // pmull on 64 bits: optional in ARMv8.0 (the N2 has it)")
     if firsts & LSE:
         out.insert(2, "    .arch_extension lse  // ldaddal, casal: ARMv8.1 atomics (the N2 has them)")
-    out += codegen.spawn_code("aarch64", out)
-    out += [line.replace("@object", "%object") for line in codegen.data_sections(program.globals)]
+    out += codegen.spawn_code("aarch64", out, program.globals)
+    out += [
+        line.replace("@object", "%object").replace("@tls_object", "%tls_object").replace("@nobits", "%nobits")
+        for line in codegen.data_sections(program.globals)
+    ]
     out += ["", '    .section .note.GNU-stack,"",%progbits', ""]
     return "\n".join(out)

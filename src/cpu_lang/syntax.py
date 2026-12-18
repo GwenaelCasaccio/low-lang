@@ -215,6 +215,7 @@ class AddrOf:
     """Address of a global (`lea r, [rip + table]`): how a function reaches a global array."""
 
     symbol: str
+    tls: bool = False  # a `tls var`: the thread's own copy, from fs / tpidr_el0 (#192)
 
     def __str__(self) -> str:
         return f"&{self.symbol}"
@@ -1033,6 +1034,7 @@ class Global:
     size: str | None = None  # `[u8; N * 2]`: the expression giving count, computed by comptime
     align: int | None = None  # `align 64`: address multiple of 64 (default: see exprs.global_alignment)
     module: str | None = field(default=None, compare=False)  # `import std.mem`: where it comes from (None: this file)
+    tls: bool = False  # `tls var x: u64`: one per thread, in .tbss (#192)
 
     @property
     def symbol(self) -> bool:

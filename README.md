@@ -3854,6 +3854,32 @@ lui survit, et rien de ce qu'il écrit ne se lit avant. `cpu-lang expand` montre
   ou `malloc`, n'existerait pas dans le thread) ; une fonction qui rend une valeur ; plus de six
   arguments, ou un `f32` ; une option inconnue.
 
+### Une copie par thread : `tls var`
+
+```
+tls var hits: u64
+tls var seen: [u64; 4]
+
+fn count(n: u64, out: ptr<u64>) {
+    for (var i: u64 = 0; i < n; i += 1) {
+        hits += 1            // la copie de ce thread
+    }
+    out[0] = hits
+}
+```
+
+- **Où elle vit** : dans `.tbss`, toujours à zéro au départ d'un thread (pas de valeur initiale).
+  Son adresse vient du pointeur de thread : `mov rax, qword ptr fs:[0]` puis
+  `lea rax, [rax + hits@tpoff]` sur x86, `mrs` de `tpidr_el0` puis deux `add` (`:tprel_hi12:`,
+  `:tprel_lo12_nc:`) sur aarch64. C'est le TLS ELF standard, en « local exec ».
+- **Le thread principal** : sans la libc, chaque `@entry` (le `_start` ajouté par `build` compris)
+  commence par `cl_tls_init`, qui donne au thread principal un bloc pris dans `.bss` (`arch_prctl`
+  sur x86, `msr tpidr_el0` sur aarch64). Avec la libc, c'est la libc qui le fait.
+- **Chaque `spawn`** : le bloc du thread est pris en bas de sa pile, et clone3 reçoit
+  `CLONE_SETTLS`. `stack = N` le compte : le compilateur ajoute sa taille à ce qu'il exige
+  (« … et 64 pour ses arguments, 160 pour ses tls var »).
+- **Limites** : les threads du banc (`@data(threads = N)`) partagent le bloc du thread principal.
+
 ### Ce que les cœurs partagent : L3, DRAM, SMT
 
 `examples/scaling.cl`. Chaque cœur lit son propre tampon (`a.stride`) : pas de ligne commune,

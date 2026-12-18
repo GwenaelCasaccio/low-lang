@@ -596,6 +596,8 @@ def _with_globals(body: tuple[s.Stmt, ...], globals_: list[s.Global], f: s.Funct
     A parameter or a variable of the same name hides the global (as in C)."""
     hidden = local_names(f)
     globals_ = [g for g in globals_ if g.name not in hidden]
+    body = _with_tls(body, [g for g in globals_ if g.tls])
+    globals_ = [g for g in globals_ if not g.tls]
     arrays = {g.name for g in globals_ if g.count is not None}
     body = map_nodes(body, s.FnCall, lambda c: _addresses(c, arrays))
     scalars = {g.name for g in globals_ if g.count is None and g.symbol}
@@ -616,6 +618,21 @@ def _with_globals(body: tuple[s.Stmt, ...], globals_: list[s.Global], f: s.Funct
         for g in globals_
         if g.count is not None and g.name in used and not g.name.startswith(".L")  # literals: AddrOf only
     )
+    return ptrs + body
+
+
+def _with_tls(body: tuple[s.Stmt, ...], tls: list[s.Global]) -> tuple[s.Stmt, ...]:
+    """A `tls var` the function uses: a pointer of the same name to this thread's copy, set at the
+    entry (`fs:0` + x@tpoff, `tpidr_el0` + :tprel:x ; #192); `x` is then `x[0]`."""
+    used = set(used_names(body))
+    tls = [g for g in tls if g.name in used]
+    if not tls:
+        return body
+    scalars = {g.name for g in tls if g.count is None}
+
+    body = map_nodes(body, s.Name, lambda n: s.Index(n.ident, s.Imm(0)) if n.ident in scalars else n)  # &x: &x[0]
+    first = next((st.line for st in body if hasattr(st, "line")), 0)
+    ptrs = tuple(s.VarDecl(g.name, f"ptr<{g.kind}>", first, init=s.AddrOf(g.name, tls=True)) for g in tls)
     return ptrs + body
 
 

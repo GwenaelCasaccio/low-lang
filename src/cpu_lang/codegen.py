@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 from collections.abc import Callable
+from dataclasses import dataclass
 
 from cpu_lang import dwarf
 from cpu_lang.exprs import ELEM_SIZE, global_alignment
@@ -13,6 +14,10 @@ from cpu_lang.syntax import Global
 
 def _mem(m: MemOp) -> str:
     parts: list[str] = []
+    if m.segment is not None:  # fs:[0]: where the thread's block starts (#192)
+        return f"{m.size + ' ptr ' if m.size else ''}{m.segment}:[{m.disp}]"
+    if m.symbol is not None and m.base not in (None, "rip"):  # [rax + x@tpoff]
+        return f"{m.size + ' ptr ' if m.size else ''}[{m.base} + {m.symbol}]"
     if m.symbol is not None:
         disp = f" {'-' if m.disp < 0 else '+'} {abs(m.disp)}" if m.disp else ""
         prefix = f"{m.size} ptr " if m.size else ""
@@ -228,7 +233,7 @@ def generate(
             out.append("    .cfi_endproc")
         out += jump_tables(f)
         out.append(f"    .size {f.name}, .-{f.name}")
-    out += spawn_code("x86_64", out)
+    out += spawn_code("x86_64", out, program.globals)
     out += data_sections(program.globals)
     if debug is not None and program.functions:
         out += dwarf.sections(program, files, debug, plans)  # functions and variables: gdb `print acc`
@@ -312,13 +317,120 @@ SPAWN_CODE = {
 }
 
 
-def spawn_code(target: str, out: list[str]) -> list[str]:
-    """cl_clone3's code, when a function calls it."""
-    if not any(line.split()[:2] in [[op, "cl_clone3"] for op in ("call", "bl", "jmp", "b")] for line in out):
-        return []
+def _calls(name: str, out: list[str]) -> bool:
+    return any(line.split()[:2] in [[op, name] for op in ("call", "bl", "jmp", "b")] for line in out)
+
+
+@dataclass(frozen=True)
+class TlsBlock:
+    """A thread's block for the `tls var` (#192), at the bottom of its room: on x86 (variant II)
+    the variables end at the thread pointer, which holds its own address (fs:0); on aarch64
+    (variant I) the thread pointer is the bottom, 16 reserved bytes, then the variables."""
+
+    tp: int  # the thread pointer, from the bottom of the room
+    room: int  # bytes: a multiple of the alignment and of 16
+    align: int
+
+
+def tls_block(globals_: list[Global], target: str) -> TlsBlock | None:
+    """Enough room for the .tbss the linker lays out (each variable at its alignment, the whole
+    rounded up to the largest one), None without `tls var`."""
+    tls = [g for g in globals_ if g.tls]
+    if not tls:
+        return None
+    align = max(16, *(global_alignment(g) for g in tls))
+    data = sum(ELEM_SIZE[g.kind] * (g.count or 1) + global_alignment(g) for g in tls)
+    data = -(-data // align) * align
+    if target == "x86_64":
+        return TlsBlock(data, data + max(align, 64), align)
+    return TlsBlock(0, max(align, 16) + data, align)
+
+
+def _movabs(reg: str, value: int) -> list[str]:
+    """aarch64: a constant of up to 64 bits in reg (movz, then movk)."""
+    out = [f"    movz {reg}, #{value & 0xFFFF}"]
+    out += [f"    movk {reg}, #{(value >> s) & 0xFFFF}, lsl #{s}" for s in (16, 32, 48) if value >> s]
+    return out
+
+
+def _tls_spawn(target: str, b: TlsBlock) -> list[str]:
+    """The trampoline's prologue when the program has `tls var`: the thread's block taken at the
+    bottom of its stack (std.thread counts it in: stacks.py), clone_args.tls and CLONE_SETTLS."""
+    if target == "x86_64":
+        return [
+            "    # bloc tls (#192) : en bas de la pile, le pointeur de thread pointe sur lui-même (fs:0)",
+            "    mov rax, [rdi + 40]",
+            f"    lea rcx, [rax + {b.tp}]",
+            "    mov [rcx], rcx",
+            "    mov [rdi + 56], rcx",
+            f"    add qword ptr [rdi + 40], {b.room}",
+            f"    sub qword ptr [rdi + 48], {b.room}",
+            f"    or qword ptr [rdi], {CLONE_SETTLS}",
+        ]
+    return [
+        "    // bloc tls (#192) : en bas de la pile, tpidr_el0 sur son début",
+        "    ldr x10, [x0, #40]",
+        "    str x10, [x0, #56]",
+        *_movabs("x11", b.room),
+        "    add x10, x10, x11",
+        "    str x10, [x0, #40]",
+        "    ldr x12, [x0, #48]",
+        "    sub x12, x12, x11",
+        "    str x12, [x0, #48]",
+        "    ldr x12, [x0]",
+        f"    orr x12, x12, #{CLONE_SETTLS}",
+        "    str x12, [x0]",
+    ]
+
+
+CLONE_SETTLS = 0x80000
+ARCH_SET_FS = 0x1002
+
+
+def _tls_init(target: str, b: TlsBlock) -> list[str]:
+    """cl_tls_init: the main thread's block (.bss), called first by an @entry (#192)."""
+    kind = "@function" if target == "x86_64" else "%function"
+    head = [
+        "",
+        "    .text",
+        "    .globl cl_tls_init",
+        f"    .type cl_tls_init, {kind}",
+        "    .p2align 4",
+        "cl_tls_init:",
+    ]
+    if target == "x86_64":
+        body = [
+            f"    lea rsi, [rip + .Lcl_tls_main + {b.tp}]",
+            "    mov [rsi], rsi                               # fs:0 : son adresse",
+            f"    mov edi, {ARCH_SET_FS}                            # arch_prctl(ARCH_SET_FS)",
+            "    mov eax, 158",
+            "    syscall",
+            "    ret",
+        ]
+    else:
+        body = [
+            "    adrp x0, .Lcl_tls_main",
+            "    add x0, x0, :lo12:.Lcl_tls_main",
+            "    msr tpidr_el0, x0",
+            "    ret",
+        ]
+    data = ["    .bss", f"    .p2align {b.align.bit_length() - 1}", ".Lcl_tls_main:", f"    .zero {b.room}"]
+    return [*head, *body, "    .size cl_tls_init, .-cl_tls_init", *data]
+
+
+def spawn_code(target: str, out: list[str], globals_: list[Global] | None = None) -> list[str]:
+    """cl_clone3's code, when a function calls it; cl_tls_init, when the program has `tls var`."""
+    b = tls_block(globals_ or [], target)
+    init = _tls_init(target, b) if b is not None else []
+    if b is None and _calls("cl_tls_init", out):  # the harness's entry: the program may have none
+        kind = "@function" if target == "x86_64" else "%function"
+        init = ["", "    .text", "    .weak cl_tls_init", f"    .type cl_tls_init, {kind}", "cl_tls_init:", "    ret"]
+    if not _calls("cl_clone3", out):
+        return init
     kind = "@function" if target == "x86_64" else "%function"
     head = ["", "    .globl cl_clone3", f"    .type cl_clone3, {kind}", "    .p2align 4", "cl_clone3:"]
-    return [*head, *SPAWN_CODE[target], "    .size cl_clone3, .-cl_clone3"]
+    tls = _tls_spawn(target, b) if b is not None else []
+    return [*head, *tls, *SPAWN_CODE[target], "    .size cl_clone3, .-cl_clone3", *init]
 
 
 def jump_tables(f: IrFunction) -> list[str]:
@@ -373,7 +485,7 @@ def data_sections(globals_: list[Global]) -> list[str]:
         (".data", lambda g: not g.const and any(g.values)),
         (".bss", lambda g: not g.const and not any(g.values)),
     ):
-        chosen = [g for g in globals_ if g.symbol and pick(g)]
+        chosen = [g for g in globals_ if g.symbol and not g.tls and pick(g)]
         if not chosen:
             continue
         out += ["", f"    {section}"]
@@ -403,6 +515,20 @@ def data_sections(globals_: list[Global]) -> list[str]:
                 else:
                     out.append(f"    {_DIRECTIVE[size]} {', '.join(str(int(v)) for v in values)}")
             out.append(f"    .size {g.name}, {total}")
+    tls = [g for g in globals_ if g.tls]
+    if tls:  # one copy per thread (#192): zeros, laid out by the linker at each thread pointer
+        out += ["", '    .section .tbss,"awT",@nobits']
+        for g in tls:
+            total = ELEM_SIZE[g.kind] * (g.count or 1)
+            align = global_alignment(g)
+            out += [
+                f"    .globl {g.name}",
+                f"    .p2align {align.bit_length() - 1}",
+                f"    .type {g.name}, @tls_object",
+                f"{g.name}:",
+                f"    .zero {total}",
+                f"    .size {g.name}, {total}",
+            ]
     return out
 
 
