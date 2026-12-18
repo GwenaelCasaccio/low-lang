@@ -22,6 +22,7 @@ from cpu_lang import (
     inline,
     isa,
     opt,
+    pgo,
     products,
     stacks,
     structvars,
@@ -1636,6 +1637,9 @@ def analyze(
     from cpu_lang.comptime import select_isa  # noqa: PLC0415  (comptime imports the parser)
     from cpu_lang.modules import reached  # noqa: PLC0415
 
+    plan = pgo.INSTRUMENT.get()
+    if plan is not None and any(f.name == "main" for f in module.functions):  # cpu-lang pgo
+        module = pgo.wrap_main(module, target.name, plan.output)  # main writes the counters when it returns
     module = reached(select_isa(module, neon=target is not X86_64), keep)
     if target is not X86_64:
         from cpu_lang import aarch64  # noqa: PLC0415 - it uses front()
@@ -1744,6 +1748,12 @@ def front(module: s.Module, target: Target = X86_64) -> tuple[s.Module, list[Dia
     diags.extend(refused)
     if not any(d.level is Level.ERROR for d in diags):
         module = fields.promote(module)  # v.len of a local struct, in a loop: a variable
+    plan = pgo.INSTRUMENT.get()
+    if plan is not None and any(f.name == pgo.WRAPPED for f in module.functions):  # cpu-lang pgo
+        module = pgo.instrument(module, plan)  # a counter in each block
+    elif plan is None:  # X.profile next to the source: the runs of each block, for the allocator
+        module, stale = pgo.apply(module, target.name)
+        diags += [Diagnostic(Level.ERROR, line, msg, file=f.source) for line, msg, f in stale]
     return module, diags
 
 

@@ -1007,6 +1007,7 @@ class Function:
     entry: bool = False  # @entry: the kernel jumps here (argc, argv on the stack), never returns (#272)
     base_only: bool = False  # an instance no call names, the base of a schedule: dropped once it is made
     own: bool = False  # a schedule written in this file, even of an imported function: always compiled
+    counts: tuple[float, ...] = ()  # runs of each block per call, from X.profile (pgo.py, #550)
 
 
 @dataclass(frozen=True)
@@ -1169,6 +1170,7 @@ class Module:
     budget: tuple[Limit, ...] = ()  # @opt_budget(...): what the passes of the module may add
     applied: tuple[Applied, ...] = ()  # what the passes of @opt(...) did (opt.py)
     spawns: tuple[SpawnSite, ...] = ()  # spawn(stack = N) f(...): checked against f's stack (stacks.py)
+    path: str | None = None  # the file it was read from, when known: its X.profile (pgo.py)
 
     def signatures(self) -> dict[str, Function]:
         """What a call may name: the functions, the externs, and the schedules, each with the
