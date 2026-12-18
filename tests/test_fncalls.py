@@ -318,8 +318,9 @@ def _chain(depth: int) -> str:
     return "\n".join(out)
 
 
-@pytest.mark.parametrize(("depth", "golden_cove", "gracemont"), [(0, 1.5, 4.0), (2, 3.5, 8.0), (4, 5.5, 16.0)])
+@pytest.mark.parametrize(("depth", "golden_cove", "gracemont"), [(0, 1.35, 4.0), (2, 3.5, 8.0), (4, 5.5, 16.0)])
 def test_nested_calls_per_core(depth: int, golden_cove: float, gracemont: float) -> None:
+    # depth 0: s lives in rax, where the result arrives (dead before the call: exact liveness)
     # measured (perf stat, i7-1260P, the other hyperthread idle): Golden Cove 1.36, 4.02, 6.02, all
     # from the LSD; Gracemont 4.01, 8.02, 16.0: each `sub rsp, 8` / `add rsp, 8` after a call or
     # a ret waits for the stack engine's sync, 4 cycles per level on the chain through rsp

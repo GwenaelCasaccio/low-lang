@@ -159,3 +159,58 @@ def test_a_break_or_continue_keeps_only_values_read_after_the_loop() -> None:
     r = _ranges(body)
     assert r["t"][1] - r["t"][0] <= 3
     assert r["u"][0] < r["t"][0] and r["u"][1] > r["t"][1]  # the whole loop, then after it
+
+
+# --- exact liveness (#529): a variable is live where a read follows, by the flow -------------
+
+
+def _live(source: str, fn: str = "f") -> object:
+    f = next(f for f in parser.parse(source).functions if f.name == fn)
+    lr = live_ranges(f)
+    assert lr is not None
+    return lr
+
+
+def test_a_value_given_again_leaves_a_hole() -> None:
+    """t, read for the last time, then given another value two statements later: dead between
+    them. A call there leaves it alone (no preserved register needed for it)."""
+    source = (
+        "fn g(x: u64) -> u64 {\n    return x + 1\n}\n"
+        "fn f(n: u64) -> u64 {\n    var t: u64 = n + 1\n    var u: u64 = t * 2\n"
+        "    var w: u64 = g(u)\n    t = w + u\n    return t\n}\n"
+    )
+    lr = _live(source)
+    (first, second) = lr.pieces("t")  # type: ignore[attr-defined]
+    (call,) = lr.calls  # type: ignore[attr-defined]
+    assert first[1] < call < second[0]
+    assert not lr.across("t", call)  # type: ignore[attr-defined]
+    assert lr.across("u", call)  # type: ignore[attr-defined]
+
+
+def test_a_value_written_on_every_path_starts_afresh() -> None:
+    """Written by both branches of an if before its read: not carried from one turn to the next."""
+    body = (
+        "    var i: u64 = 0\n    var s: u64 = 0\n    var t: u64 = 0\n"
+        "    do {\n        if (i > 3) {\n            t = i\n        } else {\n            t = 2\n        }\n"
+        "        s += t\n        i += 1\n    } while (i < n)\n    n = s\n"
+    )
+    lr = _live(f"fn f(n: u64) {{\n{body}}}")
+    test = lr.ranges["i"][1]  # type: ignore[attr-defined]
+    assert not lr.live_at("t", test)  # type: ignore[attr-defined]  (the old rule: the whole loop)
+    assert lr.live_at("s", test)  # type: ignore[attr-defined]
+
+
+def test_the_result_of_an_inline_function_with_two_returns() -> None:
+    """#529: each return writes the result; together they cover every path. It lives from there
+    to its read in the turn, not through the whole loop."""
+    source = (
+        "@inline\nfn pick(x: u64) -> u64 {\n    if (x > 10) {\n        return x - 10\n    }\n    return x + 1\n}\n"
+        "fn f(a: ptr<u64>, n: u64) -> u64 {\n    var s: u64 = 0\n    var i: u64 = 0\n    while (i < n) {\n"
+        "        var c: u64 = pick(a[i])\n        s += c * 3\n        i += 1\n    }\n    return s\n}\n"
+    )
+    f = compile_ok(source).function("f")
+    assert f is not None and f.spans is not None and f.segments is not None
+    lo, hi = f.spans["c"]
+    assert f.spans["pick.1.x"][0] < lo  # given its value after the argument
+    assert hi < f.spans["i"][1]  # read before i += 1: not live at the loop's test
+    assert f.segments["c"] == ((lo, hi),)

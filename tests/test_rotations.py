@@ -206,7 +206,8 @@ def test_the_simulator_follows_them() -> None:
 
     source = "@data(n = 1024, k = 7)\n" + SOURCE[SOURCE.index("fn mix") :]
     # with two shifts: 3.16 (3.42 measured), 8.35, 5.0
-    expected = {"golden_cove": 2.0, "gracemont": 7.0, "neoverse_n2": 4.0}  # 2.00 measured on Golden Cove
+    # measured (i7-1260P): 2.00 on Golden Cove, 1.97 on Gracemont (the model is pessimistic there)
+    expected = {"golden_cove": 2.0, "gracemont": 5.0, "neoverse_n2": 3.0}  # N2: h kept in place (no mov)
     for key, uarch in UARCHS.items():
         program, _ = sema.analyze(parser.parse("import std.int\n" + source), target=TARGETS[uarch.isa])
         fn = next(f for f in program.functions if f.name == "mix")

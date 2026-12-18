@@ -15,7 +15,9 @@
 //   quiet       3,33 sur le P-core, 4,98 sur l'E-core (simulé 3,33 et 4,99)
 //   quiet_hot   1,22 sur le P-core, 2,12 sur l'E-core (simulé 2)
 //   quiet_cold  1,25 sur le P-core, 2,11 sur l'E-core (simulé 1 et 1,2)
-// Sur aarch64, les variables @hot prennent x19 à x28 avant les autres.
+// Sur aarch64, les variables @hot prennent x19 à x28 avant les autres. Ces dix registres
+// suffisent ici même sans @hot : v0, lue comme argument de labs puis remplacée par son résultat,
+// ne vit pas à travers l'appel. Il faut une variable de plus au chemin rare pour évincer hits.
 //
 // @cold, devant le if, dit l'inverse : ce bloc est rare. Il est placé après le code de la
 // fonction (le chemin de chaque tour continue tout droit), ses occurrences pèsent 64 fois

@@ -1,8 +1,8 @@
 """aarch64: which register each variable lives in, shared between those never live together (#399).
 
-A variable keeps one register from its first to its last position (`exprs.live_ranges`); another
-whose range does not meet that one may take the same. Which registers it may take depends on the
-calls it lives across (AAPCS64):
+A variable keeps one register wherever it is live (`exprs.live_ranges`, exactly: with holes
+where it is written again before being read); another never live at the same time may take the
+same. Which registers it may take depends on the calls it lives across (AAPCS64):
 
 - across a call: x19-x28, v8-v15 for a scalar float (their low 64 bits survive);
 - not across one: the argument registers too, and x8, saved by nobody; v16-v31 for a float. An
@@ -41,15 +41,25 @@ class Pools:
     vectors: tuple[str, ...] = ()  # v7, v6... : for whole vectors, once `floats` is used up
 
 
-def spans(live: LiveRanges, same: dict[str, tuple[str, str]]) -> dict[str, Span]:
-    """The ranges, a variable's covering those of the names that stand for it (views.aliases)."""
-    out = dict(live.ranges)
+def spans(live: LiveRanges, same: dict[str, tuple[str, str]]) -> dict[str, tuple[Span, ...]]:
+    """Where each variable is live (runs of positions, exactly: `LiveRanges.segments`), a
+    variable's covering those of the names that stand for it (views.aliases)."""
+    out = {n: live.pieces(n) for n in live.ranges}
     for name, (root, _) in same.items():
         if name in live.ranges:
-            lo, hi = live.ranges[name]
-            at = out.get(root, (lo, hi))
-            out[root] = (min(at[0], lo), max(at[1], hi))
+            out[root] = _union((*out.get(root, ()), *live.pieces(name)))
     return out
+
+
+def _union(pieces: Iterable[Span]) -> tuple[Span, ...]:
+    """Runs merged where they meet or overlap."""
+    out: list[Span] = []
+    for lo, hi in sorted(pieces):
+        if out and lo <= out[-1][1] + 1:
+            out[-1] = (out[-1][0], max(out[-1][1], hi))
+        else:
+            out.append((lo, hi))
+    return tuple(out)
 
 
 def _needed_after(f: s.Function) -> dict[int, set[str]]:
@@ -91,17 +101,36 @@ def assign(
             root = same[n][0] if n in same else n
             late.setdefault(root, set()).add(live.positions.get(sid, -1))
 
-    def span(n: str) -> Span:
-        return ranges.get(n, (0, 0))
+    def pieces(n: str) -> tuple[Span, ...]:
+        return ranges.get(n, ((0, 0),))
 
-    across = {n: [c for c in calls if span(n)[0] < c < span(n)[1] or c in late.get(n, ())] for n in kinds}
+    group: dict[str, list[str]] = {}  # a variable and the names that stand for it
+    for name, (root, _) in same.items():
+        group.setdefault(root, [root]).append(name)
+
+    def standing(n: str) -> list[str]:
+        return group.get(n, [n])
+
+    # by the flow, not the order of the positions: live into the call and needed after it
+    across = {
+        n: [c for c in calls if any(live.across(m, c) for m in standing(n)) or c in late.get(n, ())] for n in kinds
+    }
     copies = {a: same[b][0] if b in same else b for a, b in exprs._copies(f).items()}
 
     def meet(a: str, b: str) -> bool:
-        (lo1, hi1), (lo2, hi2) = span(a), span(b)
-        if (hi1 == lo2 and copies.get(b) == a) or (hi2 == lo1 and copies.get(a) == b):
-            return False  # `var b = a`, a dead after it: the same register, and no copy
-        return lo1 <= hi2 and lo2 <= hi1
+        """Live somewhere at once (a variable has holes where it is written again before a read)."""
+        both = [(max(lo1, lo2), min(hi1, hi2)) for lo1, hi1 in pieces(a) for lo2, hi2 in pieces(b)]
+        both = [(lo, hi) for lo, hi in both if lo <= hi]
+        if len(both) == 1 and both[0][0] == both[0][1]:
+            at = both[0][0]
+            # read for the last time there / given its value there (by the flow)
+            ends = {n for n in (a, b) if not any(live.live_at(m, at) and not live.ends_at(m, at) for m in standing(n))}
+            starts = {
+                n for n in (a, b) if not any(live.live_at(m, at) and not live.starts_at(m, at) for m in standing(n))
+            }
+            if (a in ends and b in starts and copies.get(b) == a) or (b in ends and a in starts and copies.get(a) == b):
+                return False  # `var b = a`, a dead after it: the same register, and no copy
+        return bool(both)
 
     def choices(n: str) -> Iterable[str]:
         """The registers it may take, the cheapest first: one already saved before a new one."""

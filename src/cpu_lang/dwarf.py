@@ -112,29 +112,31 @@ def plan(fn: IrFunction) -> Plan:
         if span is None:
             ranges[name] = []
             continue
-        lo, hi = span
         info = reg_info(fn.names[name]) if name in fn.names else None  # None: in memory, kept across calls
-        if info is None:  # a slot of its own in the frame, never reused: its last value stays there
-            hi = max((p for p in at if p is not None), default=hi)
         caller_saved = info is not None and (info.canonical in CALLER_SAVED or info.canonical.startswith("zmm"))
+        where = (fn.segments or {}).get(name) or (span,)  # exactly: holes where its register serves another
         valid = [False] * len(instrs)
-        for k, p in enumerate(at):
-            if p is None:
-                continue
-            if name in params:
-                valid[k] = p <= hi
-            else:
-                valid[k] = lo < p <= hi  # at lo: the statement that gives it its value
-        if name not in params and any(at[k] == lo for k in range(len(instrs))):
-            # its definition: valid after the last instruction of the defining statement
-            last = max(k for k in range(len(instrs)) if at[k] == lo)
-            for k in range(last + 1, len(instrs)):
-                if at[k] is not None and at[k] == lo:
-                    valid[k] = True
-        if caller_saved:  # its last statement: until a call there overwrites the register
-            calls = [k for k in range(len(instrs)) if at[k] == hi and instrs[k].mnemonic == "call"]
-            for k in (k for k in range(len(instrs)) if at[k] == hi and calls and k > calls[0]):
-                valid[k] = False  # the call itself: still there (the caller's frame: .cfi_undefined)
+        for n, (lo, end) in enumerate(where):
+            hi = end
+            if info is None and n == len(where) - 1:  # a slot of its own in the frame: its last value stays
+                hi = max((p for p in at if p is not None), default=end)
+            for k, p in enumerate(at):
+                if p is None:
+                    continue
+                if name in params and n == 0:
+                    valid[k] = valid[k] or p <= hi
+                elif lo < p <= hi:
+                    valid[k] = True  # at lo: the statement that gives it its value
+            if not (name in params and n == 0) and any(at[k] == lo for k in range(len(instrs))):
+                # its definition: valid after the last instruction of the defining statement
+                last = max(k for k in range(len(instrs)) if at[k] == lo)
+                for k in range(last + 1, len(instrs)):
+                    if at[k] is not None and at[k] == lo:
+                        valid[k] = True
+            if caller_saved:  # its last statement: until a call there overwrites the register
+                calls = [k for k in range(len(instrs)) if at[k] == hi and instrs[k].mnemonic == "call"]
+                for k in (k for k in range(len(instrs)) if at[k] == hi and calls and k > calls[0]):
+                    valid[k] = False  # the call itself: still there (the caller's frame: .cfi_undefined)
         pieces: list[tuple[str, str]] = []
         k = 0
         while k < len(instrs):
