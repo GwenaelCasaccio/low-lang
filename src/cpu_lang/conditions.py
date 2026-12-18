@@ -262,7 +262,20 @@ class _Hoister:
         """a[idx[i]], d[v[0].len], a[i * j]: an index an address cannot hold, computed first, alone."""
         new = self.calls(index, line, out)
         if not _addressable(new):
-            new = self.named(new, self.kinds.of_field(new) or "u64", line, out)
+            kind = self.kinds.of_field(new) or "u64"
+            # k + e, e + k, e - k: e alone in a variable, k stays for the displacement (#520):
+            # T[256 + u64(p[1])] -> [T + __c*4 + 1024], not mov 256 / add / [T + __c*4]
+            rest, k = new, 0
+            while True:
+                match rest:
+                    case s.BinOp("+", s.Imm(c), e) | s.BinOp("+", e, s.Imm(c)) if not _addressable(e):
+                        rest, k = e, k + c
+                    case s.BinOp("-", e, s.Imm(c)) if not _addressable(e):
+                        rest, k = e, k - c
+                    case _:
+                        break
+            held = self.named(rest, kind, line, out)
+            new = held if k == 0 else s.BinOp("+" if k > 0 else "-", held, s.Imm(abs(k)))
         return s.Index(base, new, field)
 
     # --- calls inside expressions -------------------------------------------------

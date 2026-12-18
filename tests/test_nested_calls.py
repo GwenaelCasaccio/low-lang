@@ -194,3 +194,55 @@ def test_an_index_after_and_is_not_read_beforehand() -> None:
     _, diags = compile_source(src)
     errors = [d.message for d in diags if d.level is Level.ERROR]
     assert len(errors) == 1 and "un appel, une division ou un indice calculé après && / ||" in errors[0], errors
+
+
+DISPLACED = """\
+const T: [u32; 1024] = |i| i
+fn f(p: ptr<u8>) -> u64 {
+    return u64(T[256 + u64(p[1])])
+}
+fn h(p: ptr<u8>, a: ptr<u64>) -> u64 {
+    return a[u64(p[0]) * u64(p[1]) - 2]
+}
+test "la constante d'un indice calculé" {
+    var b: [u8; 2]
+    b[0] = 3
+    b[1] = 7
+    assert(f(&b[0]) == 263)
+    var a: [u64; 32]
+    a[19] = 42
+    assert(h(&b[0], &a[0]) == 42)
+}
+"""
+
+
+def test_the_constant_of_a_computed_index_goes_to_the_displacement() -> None:
+    """T[256 + u64(p[1])]: only u64(p[1]) in a variable, the 256 in the address (#520)."""
+    from cpu_lang import codegen
+
+    asm = codegen.generate(compile_ok(DISPLACED.split("test ", maxsplit=1)[0]))
+    assert "dword ptr [rax + rcx*4 + 1024]" in asm, asm
+    assert "*8 - 16]" in asm, asm
+    assert "256" not in asm.split("\nf:\n")[1].split("ret")[0].split("#")[0]
+
+
+@needs_cc
+@pytest.mark.parametrize(
+    "target",
+    [
+        None,
+        pytest.param(
+            "aarch64",
+            marks=pytest.mark.skipif(
+                shutil.which("qemu-aarch64") is None or shutil.which("aarch64-linux-gnu-gcc") is None,
+                reason="qemu-aarch64 ou aarch64-linux-gnu-gcc absent",
+            ),
+        ),
+    ],
+)
+def test_a_displaced_index_runs(tmp_path: Path, target: str | None) -> None:
+    path = tmp_path / "d.cl"
+    path.write_text(DISPLACED)
+    outcomes, diags, _ = testing.run(path, target=target)
+    assert not [d for d in diags if d.level is Level.ERROR], diags
+    assert [o.ok for o in outcomes] == [True], outcomes
