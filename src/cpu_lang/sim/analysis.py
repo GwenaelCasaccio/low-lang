@@ -905,9 +905,13 @@ def analyze_loop(
     # is replayed with its callee (lsd.uops equal to the uops issued, 5 levels deep), when the
     # callee is straight-line code of the program: no branch, no jmp, no call through a register or
     # to the libc. Not a recursion: is_even / is_odd, called with i & 7 (the path changes every
-    # turn), 0 % from the LSD. A @cold block, out of the loop, does not count: hardly ever run
-    inner = [i for i in loop.instrs() if i.mnemonic in isa.CONTROL and not loop.is_back_edge(i)]
-    in_callees = [i for i in instrs[code.callees_at :] if i.mnemonic in isa.CONTROL]
+    # turn), 0 % from the LSD. A @cold block, out of the loop, does not count: hardly ever run.
+    # Neither does a branch, a jmp or a call that the iterations simulated never run: the LSD
+    # replays the uops issued (examples/hot.cl, quiet_hot: a call to labs on a path never taken
+    # with its @data, 99 % from the LSD, 1.01 cycles per iteration with two taken branches, #552)
+    idle = {id(x) for li, w in zip(body, weights, strict=True) if w <= 0 for x in li.instrs} if weights else set()
+    inner = [i for i in loop.instrs() if i.mnemonic in isa.CONTROL and not loop.is_back_edge(i) and id(i) not in idle]
+    in_callees = [i for i in instrs[code.callees_at :] if i.mnemonic in isa.CONTROL and id(i) not in idle]
     recursive = fn.name in code.owner[code.callees_at :]
     straight = all(i.mnemonic in {"call", "ret"} for i in in_callees) and not recursive
     inner += in_callees
