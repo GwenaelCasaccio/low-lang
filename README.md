@@ -3839,6 +3839,14 @@ lui survit, et rien de ce qu'il écrit ne se lit avant. `cpu-lang expand` montre
   arguments au plus (des entiers ou des pointeurs), appelle `f`, puis sort (`exit`, lui seul).
 - **L'attente** : le noyau écrit 0 dans l'identifiant du thread qui sort et réveille qui l'attend
   (`CLONE_CHILD_CLEARTID`, futex) : aucune attente active. Puis `munmap` rend la pile.
+- **L'épinglage** (#191) : `spawn(stack = N, pin = ecore(*)) f(...)` ; aussi `pcore(*)`,
+  `pcore(i)`, `ecore(i)` : le i-ème processeur logique de cette sorte (avec l'hyperthreading, deux
+  par P-core). Les listes sont lues dans `/sys/devices/cpu_core/cpus` et `cpu_atom/cpus` ; ailleurs,
+  chaque processeur en ligne est un P-core, et `ecore` arrête le programme (code 72). Le parent
+  prend l'affinité voulue, clone, puis reprend la sienne : le thread naît sur son cœur et n'en sort
+  pas. Une fonction que chaque `spawn` épingle sur des E-cores est simulée (`sim`) et mesurée
+  (`bench`) avec le modèle Gracemont, sauf `--uarch` donné. Sur aarch64 (une seule sorte de cœur),
+  `ecore` est refusé.
 - **Le coût** : environ 11 µs pour créer puis attendre un thread sur un P-core (i7-1260P,
   `./threads`). Un `spawn` dont la fonction n'a ni boucle ni appel le signale : elle coûte moins
   que son thread.

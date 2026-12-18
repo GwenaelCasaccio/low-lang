@@ -193,6 +193,7 @@ block: "{" _NL stmt* "}"
      | "defer" call_stmt -> defer_call     // defer free(p)
 
 spawn_opt: NAME "=" expr  // stack = 65536 (#190), pin = pcore(2) (#191)
+         | NAME "=" NAME "(" "*" ")" -> spawn_any  // pin = ecore(*): any core of that kind
 
 // while (c) { ... }: tested first; for (init; c; step) { ... }
 while_stmt: expect* "while" "(" _test ")" block _NL

@@ -6,7 +6,8 @@
 #
 # Sans règle à écrire : un fichier de tests modifié se lance lui-même ; un .cl (std, exemple, banc)
 # lance les tests qui le nomment, ou qui nomment un .cl qui l'importe.
-# Un module sans règle fait échouer tests/test_concerned.py.
+# Un module sans règle fait échouer tests/test_concerned.py. Un autre fichier du compilateur
+# (grammar.lark) a sa règle sous son nom ; sans règle, il lance tout.
 
 [listes]
 socle = [
@@ -82,6 +83,7 @@ simulateur = [
 "optrequire" = ["opt_require"]
 "optscope" = ["opt*", "flat_iterators"]
 "parser" = ["@socle", "parser", "reserved", "comptime", "modules", "chars"]
+"grammar.lark" = ["@socle", "parser", "reserved", "comptime", "modules", "chars", "reprint", "expand"]
 "planning" = ["planning"]
 "pointers" = ["pointers", "pointer_types", "tailcall", "chains", "borrows", "alias"]
 "products" = ["mulhi", "hash"]

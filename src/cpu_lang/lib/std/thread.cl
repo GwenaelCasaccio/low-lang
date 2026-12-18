@@ -20,6 +20,8 @@
 // Le bloc de contrôle d'un thread, en haut de sa zone (mots de 8 octets) :
 //   [0] le thread suivant de la liste (0 : le dernier)   [1] son identifiant (32 bits, puis 0)
 //   [2] la taille de la zone   [3] son adresse   [4..14] struct clone_args (88 octets)
+//   [15] l'épinglage demandé (#191) : 0 aucun ; sinon la sorte (1 : P-core, 2 : E-core) et, au-dessus
+//   de 8 bits, le rang du processeur plus 1 (0 : tous ceux de la sorte)
 // et juste sous le bloc, le sommet de la pile du thread : f, puis ses six arguments.
 
 import std.sys
@@ -65,14 +67,144 @@ fn thread_make(head: ptr<u64>, stack: u64, f: fn(u64, u64, u64, u64, u64, u64)) 
     block[12] = 0
     block[13] = 0
     block[14] = 0
+    block[15] = 0
     return top
 }
 
+// --- l'épinglage (#191) -----------------------------------------------------------------------
+//
+// spawn(stack = N, pin = pcore(2)) : le thread naît sur le 3e processeur logique de type P (avec
+// l'hyperthreading, deux par cœur) ; pin = ecore(*) : sur n'importe quel E-core. Les listes sont lues
+// une fois, dans /sys/devices/cpu_core/cpus et cpu_atom/cpus (Alder Lake) ; ailleurs, chaque
+// processeur en ligne compte comme un P-core et il n'y a pas d'E-core. Le parent prend l'affinité
+// voulue, clone (le thread en hérite : il ne tourne jamais ailleurs), puis reprend la sienne.
+
+const PIN_P = 1
+const PIN_E = 2
+const CPU_WORDS = 16                       // 1024 processeurs : le masque que le noyau attend
+global _CPUS: [u64; 33]                    // [0] lu ? puis les masques P [1..17), E [17..33)
+
+// la liste "0-3,8-11" du fichier path dans mask (un littéral : .asciz, terminé par 0) ; faux s'il n'existe pas
+fn _cpu_list(path: ptr<u8>, mask: ptr<u64>) -> bool {
+    var fd: i64 = sys_openat(AT_FDCWD, path, O_RDONLY, 0)
+    if (fd < 0) {
+        return 0
+    }
+    var text: [u8; 256]
+    var n: i64 = sys_read(i32(fd), &text[0], 255)
+    var closed: i64 = sys_close(i32(fd))
+    if (n <= 0) {
+        return 0
+    }
+    var first: u64 = 0
+    var value: u64 = 0
+    var range: bool = 0
+    for (var i: u64 = 0; i <= u64(n); i += 1) {
+        var c: u64 = 10
+        if (i < u64(n)) {
+            c = u64(text[i])
+        }
+        if (c >= 48 && c <= 57) {
+            value = value * 10 + c - 48
+        } else if (c == 45) {
+            first = value
+            value = 0
+            range = 1
+        } else {
+            if (!range) {
+                first = value
+            }
+            for (var k: u64 = first; k <= value && k < 64 * CPU_WORDS; k += 1) {
+                mask[k >> 6] |= u64(1) << (k & 63)
+            }
+            value = 0
+            range = 0
+            if (c == 10) {
+                break
+            }
+        }
+    }
+    return 1
+}
+
+fn _thread_topology() {
+    if (_CPUS[0] != 0) {
+        return
+    }
+    var hybrid: bool = _cpu_list("/sys/devices/cpu_core/cpus", &_CPUS[1])
+    if (hybrid) {
+        var atoms: bool = _cpu_list("/sys/devices/cpu_atom/cpus", &_CPUS[17])
+    } else {
+        var online: bool = _cpu_list("/sys/devices/system/cpu/online", &_CPUS[1])
+    }
+    _CPUS[0] = 1
+}
+
+/// le thread préparé par thread_make naîtra sur un processeur de la sorte kind (PIN_P, PIN_E) : le
+/// rang-ième (en partant de 0), ou n'importe lequel si rang vaut 2^64 - 1
+fn thread_pin(top: ptr<u64>, kind: u64, rank: u64) {
+    var block: ptr<u64> = ptr<u64>(u64(top) + 8 * THREAD_TOP)
+    block[15] = kind | ((rank + 1) << 8)
+}
+
+// le masque de la demande pin dans mask ; faux si la machine n'a aucun processeur de cette sorte
+fn _pin_mask(pin: u64, mask: ptr<u64>) -> bool {
+    _thread_topology()
+    var from: u64 = 1
+    if ((pin & 255) == PIN_E) {
+        from = 17
+    }
+    var rank: u64 = pin >> 8                 // 0 : tous
+    var seen: u64 = 0
+    var found: bool = 0
+    for (var w: u64 = 0; w < CPU_WORDS; w += 1) {
+        var bits: u64 = _CPUS[from + w]
+        mask[w] = 0
+        if (rank == 0) {
+            mask[w] = bits
+            if (bits != 0) {
+                found = 1
+            }
+        } else {
+            while (bits != 0) {
+                var low: u64 = bits & (0 - bits)
+                seen += 1
+                if (seen == rank) {
+                    mask[w] = low
+                    found = 1
+                }
+                bits = bits ^ low
+            }
+        }
+    }
+    return found
+}
+
 /// lance le thread que thread_make a préparé (ses arguments posés) ; rend la nouvelle tête de la
-/// liste : son bloc de contrôle. Si clone3 échoue, le programme s'arrête (code 71).
+/// liste : son bloc de contrôle. Si clone3 échoue, le programme s'arrête (code 71) ; s'il n'y a pas
+/// de processeur où l'épingler, ou si le noyau refuse l'affinité : code 72.
 fn thread_start(top: ptr<u64>) -> ptr<u64> {
     var block: ptr<u64> = ptr<u64>(u64(top) + 8 * THREAD_TOP)
-    var r: i64 = cl_spawn(&block[4])
+    var pin: u64 = block[15]
+    var mine: [u64; 16]
+    var r: i64 = 0
+    if (pin != 0) {                        // le parent prend l'affinité voulue, le thread en hérite
+        var wanted: [u64; 16]
+        var any: bool = _pin_mask(pin, &wanted[0])
+        if (!any) {
+            var said: i64 = sys_write(2, "spawn : aucun processeur de cette sorte sur cette machine (pin)\n", 64)
+            var gone3: i64 = sys_exit_group(72)
+        }
+        var got: i64 = sys_sched_getaffinity(0, 8 * CPU_WORDS, &mine[0])
+        var set: i64 = sys_sched_setaffinity(0, 8 * CPU_WORDS, &wanted[0])
+        if (set < 0) {
+            var gone4: i64 = sys_exit_group(72)
+        }
+        r = cl_spawn(&block[4])
+        var back: i64 = sys_sched_setaffinity(0, 8 * CPU_WORDS, &mine[0])
+    } else {
+        r = cl_spawn(&block[4])
+    }
     if (r < 0) {
         var gone: i64 = sys_exit_group(71)
     }

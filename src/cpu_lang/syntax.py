@@ -887,6 +887,7 @@ class SpawnSite:
     function: str
     stack: Expr
     source: str | None = None
+    pin: str | None = None  # pin = pcore(...) / ecore(...): "pcore", "ecore" (#191)
 
 
 @dataclass(frozen=True)

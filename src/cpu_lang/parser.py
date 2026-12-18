@@ -786,6 +786,9 @@ class _ToSyntax(Transformer[Token, s.Module]):
     def spawn_opt(self, meta: Meta, ch: list[Any]) -> tuple[str, s.Expr]:
         return str(ch[0]), ch[1]
 
+    def spawn_any(self, meta: Meta, ch: list[Any]) -> tuple[str, s.Expr]:
+        return str(ch[0]), s.FnCall(str(ch[1]), ())
+
     def spawn_stmt(self, meta: Meta, ch: list[Any]) -> s.Spawn:
         *options, call = ch
         if not isinstance(call, s.CallStmt) or call.call.mode is not None:

@@ -304,6 +304,7 @@ class IrFunction:
     # simulator follows a loop's jump into one as part of the loop (it jumps back)
     cold: list[tuple[str, str]] = field(default_factory=list)
     same_as: str | None = None  # @same_as(dot_ref): the function whose cost it must have (equivalence.py)
+    core: str | None = None  # spawn(pin = ecore(...)) of every thread running it: that core's model (#191)
     vs_c: tuple[Expect, ...] = ()  # @expect(vs_c <= 1.05) before fn: its call against its C reference (against.py)
 
     def loops(self) -> list[IrLoop]:

@@ -172,6 +172,24 @@ def _per_core(
     return {c.key: program for c in cores}
 
 
+def _with_pinned(program: Program, cores: list[Uarch], programs: dict[str, Program], explicit: bool) -> list[Uarch]:
+    """The cores to go through: those asked, and, when none was named, the cores the threads of the
+    program are pinned to (spawn(pin = ecore(*)) : Gracemont, #191)."""
+    out = list(cores)
+    for fn in program.functions if not explicit else []:
+        if fn.core is not None and all(c.key != fn.core for c in out) and UARCHS[fn.core].isa == program.target:
+            out.append(UARCHS[fn.core])
+            programs.setdefault(fn.core, program)
+    return out
+
+
+def _runs_on(fn: IrFunction, core: Uarch, cores: list[Uarch], explicit: bool) -> bool:
+    """A pinned function on its own core only, unless a core was named; the others on those asked."""
+    if explicit or fn.core is None:
+        return any(c.key == core.key for c in cores)
+    return core.key == fn.core
+
+
 def _same_loop(program: Program, fn: IrFunction, k: int) -> tuple[IrFunction, IrLoop] | None:
     """The k-th loop of `fn` in another core's program (its own variant), if it has one."""
     other = program.function(fn.name)
@@ -446,6 +464,7 @@ def sim(  # noqa: PLR0917 - typer maps parameters to CLI options
     program, ua = _load(file, None if every else uarch, target, overflow_check, function=function)
     cores = for_target(program.target) if every else [ua]
     programs = _per_core(file, cores, ua, program, target=target, overflow_check=overflow_check, function=function)
+    every_core = _with_pinned(program, cores, programs, explicit=uarch is not None)
     if predictor not in predictors.PREDICTORS:
         err.print(f"[bold red]erreur:[/] prédicteur inconnu '{predictor}' ({', '.join(predictors.PREDICTORS)})")
         raise typer.Exit(2)
@@ -466,7 +485,9 @@ def sim(  # noqa: PLR0917 - typer maps parameters to CLI options
             continue  # imported functions: analyzed in their own file, or by name (-f)
         for k in range(len(fn.loops())):
             found = True
-            for core in cores:
+            for core in every_core:
+                if not _runs_on(fn, core, cores, explicit=uarch is not None):
+                    continue  # pinned to another core (spawn(pin = ...))
                 if (own := _same_loop(programs[core.key], fn, k)) is None:
                     continue  # this core's variant of the function has fewer loops
                 cfn, loop = own
@@ -717,9 +738,12 @@ def bench(  # noqa: PLR0917 - typer maps parameters to CLI options
             console.print(f"[yellow]⚠[/] cette machine a un {real}, pas un {core.name} : {unchecked}")
     results: list[bench_mod.BenchResult] = []
     wholes: list[bench_mod.WholeResult] = []
-    for core in cores if not against else []:  # --against: two real runs compared, nothing simulated
+    every_core = _with_pinned(program, cores, programs, explicit=uarch is not None)
+    for core in every_core if not against else []:  # --against: two real runs compared, nothing simulated
         own = programs[core.key]  # its own variants
         for fn in (g for f in chosen if (g := own.function(f.name)) is not None):
+            if not _runs_on(fn, core, cores, explicit=uarch is not None):
+                continue  # pinned to another core (spawn(pin = ...))
             try:
                 with console.status(f"mesure de {fn.name} sur un cœur {core.name}..."):
                     kernel = None

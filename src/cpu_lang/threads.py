@@ -22,6 +22,11 @@ or malloc, would not exist in the thread); f returning a value (a thread hands i
 pointers); more than six arguments, or one that is not an integer or a pointer; a missing
 `stack = N` (no size is chosen for the programmer); another option; no `import std.thread`.
 
+`pin = pcore(i)`, `pcore(*)`, `ecore(i)`, `ecore(*)` (#191): `thread_pin(spawn4.t, kind, i)` before
+thread_start, which clones with that affinity: the thread is born there. stacks.check refuses
+ecore on aarch64 (one kind of core) and marks the function: simulated and measured on the core
+it is pinned to.
+
 Done first in comptime.expand, before the defers.
 """
 
@@ -35,6 +40,7 @@ from cpu_lang.comptime import map_nodes
 ARGS = 6  # the arguments the thread's code takes from its stack (codegen.SPAWN_CODE)
 INTEGERS = ("u8", "u16", "u32", "u64", "i8", "i16", "i32", "i64")
 NEEDED = ("thread_make", "thread_start", "thread_join_all")
+PINS = {"pcore": 1, "ecore": 2}  # std.thread: PIN_P, PIN_E
 
 
 class ThreadError(Exception):
@@ -77,9 +83,12 @@ class _Rewriter:
         if missing:
             raise ThreadError("spawn : écris `import std.thread` (thread_make, thread_start, thread_join_all)", line)
         options = dict(sp.options)
-        unknown = [k for k in options if k != "stack"]
+        unknown = [k for k in options if k not in ("stack", "pin")]
         if unknown:
-            raise ThreadError(f"spawn : option inconnue '{unknown[0]}' (stack = N)", line)
+            raise ThreadError(f"spawn : option inconnue '{unknown[0]}' (stack = N, pin = pcore(i))", line)
+        pin = options.get("pin")
+        if pin is not None and (not isinstance(pin, s.FnCall) or pin.fn not in PINS or len(pin.args) > 1):
+            raise ThreadError(f"spawn : pin = {pin} ; écris pin = pcore(i), pcore(*), ecore(i) ou ecore(*)", line)
         if "stack" not in options:
             raise ThreadError("spawn : écris la taille de la pile, spawn(stack = 65536) f(...) : aucune n'est choisie "
                               "à ta place", line)  # fmt: skip
@@ -99,7 +108,9 @@ class _Rewriter:
             raise ThreadError(f"spawn {f.name} : {len(f.params)} argument(s) attendu(s), {len(sp.call.args)} donné(s)",
                               line)  # fmt: skip
         self.wrappers.setdefault(f.name, _wrapper(f))
-        self.sites.append(s.SpawnSite(line, f.name, options["stack"], self.source))
+        self.sites.append(
+            s.SpawnSite(line, f.name, options["stack"], self.source, pin.fn if isinstance(pin, s.FnCall) else None)
+        )
         t = f"spawn{line}.t"
         out: list[s.Stmt] = []
         words: list[s.Expr] = []
@@ -115,6 +126,9 @@ class _Rewriter:
         for k in range(ARGS):
             word = words[k] if k < len(words) else s.Imm(0)
             out.append(s.Assign(s.Index(t, s.Imm(k)), "", word, line))
+        if isinstance(pin, s.FnCall):  # the rank, or every core of the kind (2^64 - 1)
+            rank = pin.args[0] if pin.args else s.Imm(18446744073709551615)
+            out.append(s.CallStmt(s.FnCall("thread_pin", (s.Name(t), s.Imm(PINS[pin.fn]), rank)), line))
         out.append(s.Assign(s.Name(head), "", s.FnCall("thread_start", (s.Name(t),)), line))
         return _block(tuple(out), line)
 
