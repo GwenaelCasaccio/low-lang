@@ -835,6 +835,7 @@ class Allocation:
     # for the temporaries (sema._Fn.temp): where each variable is live, the position of each
     # statement, and the registers named in the code (never lent)
     spans: dict[str, tuple[int, int]] = dataclasses.field(default_factory=dict)
+    segments: dict[str, tuple[tuple[int, int], ...]] = dataclasses.field(default_factory=dict)  # exact
     positions: dict[int, int] = dataclasses.field(default_factory=dict)
     named: frozenset[str] = frozenset()
     addressed: frozenset[str] = frozenset()  # variables whose address is taken (&x): in memory
@@ -1073,17 +1074,13 @@ def allocate(
     calling = strict and only_cold is None  # a call on the way of every iteration: registers must survive it
     out.named = frozenset(reserved)
     if live is not None:
-        out.spans, out.positions = live.ranges, live.positions
-
-    def span(name: str) -> tuple[int, int]:
-        return live.ranges.get(name, (0, 0)) if live is not None else (0, _FOREVER)
+        out.spans, out.positions, out.segments = live.ranges, live.positions, live.segments
 
     def crosses_call(name: str) -> bool:
         """Live at a typed call: its register must survive the call."""
         if not calling:
             return False
-        lo, hi = span(name)
-        return live is None or any(lo < c < hi for c in live.calls)
+        return live is None or any(live.across(name, c) for c in live.calls)
 
     typed = {p.name: type_of(p.kind) for p in f.params} | {d.name: type_of(d.kind) for d in decls}
     wide = frozenset(n for n, t in typed.items() if t is not None and t.cls is RegClass.VEC and t.bits > 128)
@@ -1098,10 +1095,9 @@ def allocate(
             return set()
         if live is None or call_writes is None:
             return lost(name, clobbered)
-        lo, hi = span(name)
         out: set[str] = set()
         for c, callee in zip(live.calls, live.callees, strict=True):
-            if lo < c < hi:
+            if live.across(name, c):
                 out |= lost(name, call_writes.get(callee, clobbered))
         return out
 
@@ -1111,8 +1107,7 @@ def allocate(
             return []
         if live is None:
             return sorted(callees(f))
-        lo, hi = span(name)
-        return sorted({g for c, g in zip(live.calls, live.callees, strict=True) if lo < c < hi})
+        return sorted({g for c, g in zip(live.calls, live.callees, strict=True) if live.across(name, c)})
 
     has_div = bool(int_divisions(f))
 
@@ -1123,15 +1118,13 @@ def allocate(
             return frozenset()
         if live is None:
             return DIV_REGS
-        lo, hi = span(name)
-        return frozenset().union(*(live.taken_at.get(d, DIV_REGS) for d in live.divs if lo <= d <= hi))
+        return frozenset().union(*(live.taken_at.get(d, DIV_REGS) for d in live.divs if live.live_at(name, d)))
 
     def off_count(name: str) -> bool:
         """Live at a rotation by another variable: better not in rcx, where rol wants the count."""
         if live is None or not live.turns:
             return False
-        lo, hi = span(name)
-        return any(lo <= at <= hi and by != {name} for at, by in live.turns)
+        return any(live.live_at(name, at) and by != {name} for at, by in live.turns)
 
     counting = {n for _, by in live.turns for n in by} if live is not None else set()
 
@@ -1204,17 +1197,26 @@ def allocate(
 
     def needs_free(name: str) -> int:
         """The most temporaries needed at once while `name` is live (regional mode)."""
-        lo, hi = span(name)
-        return max((k for at, k in greedy if lo <= at <= hi), default=1)
+        if live is None:
+            return max((k for _, k in greedy), default=1)
+        return max((k for at, k in greedy if live.live_at(name, at)), default=1)
 
     def overlap(a: str, b: str) -> bool:
-        (lo1, hi1), (lo2, hi2) = span(a), span(b)
+        """Both live somewhere at once (exactly: a variable has holes where it is written again
+        before being read)."""
+        if live is None:
+            return True
+        meets = live.meet(a, b)
+        if len(meets) != 1 or meets[0][0] != meets[0][1]:
+            return bool(meets)
+        at = meets[0][0]  # one position only: where one ends and the other begins?
+        first, then = (a, b) if live.ends_at(a, at) and live.starts_at(b, at) else (b, a)
+        if not (live.ends_at(first, at) and live.starts_at(then, at)):
+            return True
         # `t = g(..., r)` with r dead after: r is read before the call, t written after it
-        if (hi1 == lo2 and lo2 in at_calls and b in hints) or (hi2 == lo1 and lo1 in at_calls and a in hints):
+        if at in at_calls and then in hints:
             return False
-        if (hi1 == lo2 and copies.get(b) == a) or (hi2 == lo1 and copies.get(a) == b):
-            return False  # the copy reads the source, then writes the same register
-        return lo1 <= hi2 and lo2 <= hi1
+        return copies.get(then) != first  # the copy reads the source, then writes the same register
 
     regional: list[str] = []  # kept free only where needed (hungry): kept[1:], in order
 
@@ -1425,7 +1427,7 @@ def _cold_saves(
             case s.Assign(target=target):
                 assigned = set(_names(target))
         # live before and after it; without live ranges, all of them
-        across = set(held) if live is None else {n for n, (lo, hi) in live.ranges.items() if lo < at < hi}
+        across = set(held) if live is None else {n for n in live.ranges if live.across(n, at)}
         halves = calls.lost_wide(writes)
         names = [
             (n, reg)
@@ -1605,6 +1607,66 @@ class LiveRanges:
     cold_calls: list[tuple[int, str, int]] = dataclasses.field(default_factory=list)
     # rotations by a variable (rol r, cl): their position, and the variables that count
     turns: list[tuple[int, frozenset[str]]] = dataclasses.field(default_factory=list)
+    # where each variable is really live: runs of positions, in order, disjoint (`ranges` is their
+    # hull). A variable carried by a loop covers it; one written again on every path before its
+    # next read has a hole there, where its register may hold another
+    segments: dict[str, tuple[tuple[int, int], ...]] = dataclasses.field(default_factory=dict)
+    flow: Flow | None = None  # by position: what comes in live, goes out live, takes a register
+
+    def pieces(self, name: str) -> tuple[tuple[int, int], ...]:
+        got = self.segments.get(name)
+        if got is not None:
+            return got
+        hull = self.ranges.get(name)
+        return (hull,) if hull is not None else ()
+
+    def live_at(self, name: str, at: int) -> bool:
+        """Live at this position (read, written or carried through it)."""
+        if self.flow is not None and at in self.flow.taken:
+            return bool(self.flow.taken[at] & self.flow.bits.get(name, 0))
+        return any(lo <= at <= hi for lo, hi in self.pieces(name))
+
+    def across(self, name: str, at: int) -> bool:
+        """Live before and after this position (by the flow, not the order of the positions):
+        what it does (a call) must leave it alone."""
+        if self.flow is not None and at in self.flow.taken:
+            b = self.flow.bits.get(name, 0)
+            return bool(self.flow.came[at] & self.flow.goes[at] & b)
+        return any(lo < at < hi for lo, hi in self.pieces(name))
+
+    def meet(self, a: str, b: str) -> list[tuple[int, int]]:
+        """Where a and b are both live: runs of positions (empty: they may share a register)."""
+        out: list[tuple[int, int]] = []
+        for lo1, hi1 in self.pieces(a):
+            for lo2, hi2 in self.pieces(b):
+                lo, hi = max(lo1, lo2), min(hi1, hi2)
+                if lo <= hi:
+                    out.append((lo, hi))
+        return out
+
+    def ends_at(self, name: str, at: int) -> bool:
+        """Read there for the last time: live at `at`, not after it."""
+        if self.flow is not None and at in self.flow.taken:
+            b = self.flow.bits.get(name, 0)
+            return bool(self.flow.taken[at] & b) and not self.flow.goes[at] & b
+        return any(hi == at for _, hi in self.pieces(name))
+
+    def starts_at(self, name: str, at: int) -> bool:
+        """Given its value there: live at `at`, not coming in live."""
+        if self.flow is not None and at in self.flow.taken:
+            b = self.flow.bits.get(name, 0)
+            return bool(self.flow.taken[at] & b) and not self.flow.came[at] & b
+        return any(lo == at for lo, _ in self.pieces(name))
+
+
+@dataclasses.dataclass
+class Flow:
+    """The exact liveness at each position, as bit sets (`bits`: a variable's bit)."""
+
+    bits: dict[str, int]
+    came: dict[int, int]  # live when the statement starts (and holding a value)
+    goes: dict[int, int]  # live when it is done
+    taken: dict[int, int]  # in a register there: came, read or written
 
 
 def int_divisions(f: s.Function) -> list[s.Assign | s.VarDecl]:
@@ -1774,6 +1836,8 @@ def live_ranges(f: s.Function, noreturn: frozenset[str] = frozenset()) -> LiveRa
     ids = 0
     ahead: set[str] = set()  # the labels jumped to, not met yet
     placed: set[str] = set()
+    label_at: dict[str, int] = {}
+    loop_end: dict[int, int] = {}  # id(loop) -> the position of its test
 
     def touch(names: Iterator[str], *, write: bool = False) -> None:
         for n in names:
@@ -1784,6 +1848,13 @@ def live_ranges(f: s.Function, noreturn: frozenset[str] = frozenset()) -> LiveRa
         if isinstance(target, s.Name) and not op and target.ident not in read:
             touch(iter(read))
             touch(iter([target.ident]), write=True)
+        elif (
+            isinstance(target, s.Values)
+            and not op
+            and all(isinstance(x, s.Name) and x.ident not in read for x in target.items if x is not None)
+        ):  # q, r = divmod(a, b): both written
+            touch(iter(read))
+            touch((x.ident for x in target.items if isinstance(x, s.Name)), write=True)
         else:
             touch(_names(target))
             touch(iter(read))
@@ -1812,6 +1883,7 @@ def live_ranges(f: s.Function, noreturn: frozenset[str] = frozenset()) -> LiveRa
                 case s.Label(name=name):
                     placed.add(name)
                     ahead.discard(name)
+                    label_at[name] = pos
                 case s.Goto():
                     return False
                 case s.Instr("jmp", (s.Name(name),)) if name not in placed:
@@ -1864,6 +1936,7 @@ def live_ranges(f: s.Function, noreturn: frozenset[str] = frozenset()) -> LiveRa
                     touch(cond_names(c))
                     path.pop()
                     loops[me] = (start, pos)
+                    loop_end[id(st)] = pos
                 case s.If(cond=c, then=then, orelse=orelse, cold=is_cold):
                     touch(cond_names(c))
                     ids += 1
@@ -1926,7 +1999,144 @@ def live_ranges(f: s.Function, noreturn: frozenset[str] = frozenset()) -> LiveRa
                     lo, hi = min(lo, start), max(hi, end)
                     changed = True
         ranges[n] = (lo, hi)
-    return LiveRanges(ranges, calls, callees, divs, positions, taken_at, cold_calls, turns)
+    segments, flow = _exact(f.body, positions, (loop_end, label_at), occurrences)
+    for n, pieces in segments.items():  # the hull of where it is really live (within the range above)
+        ranges[n] = (pieces[0][0], pieces[-1][1])
+    return LiveRanges(ranges, calls, callees, divs, positions, taken_at, cold_calls, turns, segments, flow)
+
+
+def _exact(
+    body: tuple[s.Stmt, ...],
+    positions: dict[int, int],
+    marks: tuple[dict[int, int], dict[str, int]],
+    occurrences: dict[str, list[tuple[int, bool, tuple[int, ...]]]],
+) -> tuple[dict[str, tuple[tuple[int, int], ...]], Flow]:
+    """Where each variable is live, exactly: the flow between the positions (an if goes to both
+    branches, a loop's test back to its start and on, break / continue / jmp to their targets, a
+    return nowhere), then the classic backward dataflow (live in = read, or live out and not
+    written). A variable occupies its register where it is live in, or written. `marks`: the
+    position of each loop's test (by loop id), of each label."""
+    loop_end, label_at = marks
+    succ: dict[int, list[int]] = {}
+    out_of_body = -1
+
+    def edge(a: int, b: int) -> None:
+        if b != out_of_body:
+            succ.setdefault(a, []).append(b)
+
+    def flow(stmts: tuple[s.Stmt, ...], nxt: int, brk: int, cont: int) -> int:
+        """Edges of `stmts`, whose end goes to `nxt`; the position where they start."""
+        for st in reversed(stmts):
+            nxt = one(st, nxt, brk, cont)
+        return nxt
+
+    def one(st: s.Stmt, nxt: int, brk: int, cont: int) -> int:
+        at = positions[id(st)]
+        match st:
+            case s.Return():
+                pass
+            case s.Break():
+                edge(at, brk)
+            case s.Continue():
+                edge(at, cont)
+            case s.Instr("jmp", (s.Name(name),)) if name in label_at:
+                edge(at, label_at[name])
+            case s.If(then=then, orelse=orelse):
+                edge(at, flow(then, nxt, brk, cont))
+                edge(at, flow(orelse, nxt, brk, cont))
+            case s.Match(arms=arms):
+                for a in arms:
+                    edge(at, flow(a.body, nxt, brk, cont))
+                if all(a.values for a in arms):  # no else: a value of no arm goes on
+                    edge(at, nxt)
+            case s.Loop(body=inner, latch=latch):
+                test = loop_end[id(st)]
+                latch_at = flow(latch, test, nxt, test)
+                body_at = flow(inner, latch_at, nxt, latch_at)
+                edge(at, body_at)
+                edge(test, at)  # the back-edge: to the loop's label, then its body
+                edge(test, nxt)
+            case _:
+                edge(at, nxt)
+        return at
+
+    edge(0, flow(body, out_of_body, out_of_body, out_of_body))  # the parameters, written at 0
+    bit = {n: 1 << k for k, n in enumerate(occurrences)}
+    use: dict[int, int] = {}
+    defs: dict[int, int] = {}
+    for n, occ in occurrences.items():
+        for at, write, _ in occ:
+            table = defs if write else use
+            table[at] = table.get(at, 0) | bit[n]
+    nodes = sorted({0, *positions.values(), *loop_end.values()})
+    pred: dict[int, list[int]] = {}
+    for a, bs in succ.items():
+        for b in bs:
+            pred.setdefault(b, []).append(a)
+    live_in = dict.fromkeys(nodes, 0)
+    pending = list(nodes)  # popped from the end: backward
+    waiting = set(pending)
+    while pending:
+        at = pending.pop()
+        waiting.discard(at)
+        after = 0
+        for b in succ.get(at, ()):
+            after |= live_in.get(b, 0)
+        now = use.get(at, 0) | (after & ~defs.get(at, 0))
+        if now != live_in[at]:
+            live_in[at] = now
+            for a in pred.get(at, ()):
+                if a not in waiting:
+                    waiting.add(a)
+                    pending.append(a)
+    # forward: what may hold a value (written, or read: a partial write keeps the rest). Where a
+    # variable holds none yet on any path, it is not live, whatever is read later
+    held = dict.fromkeys(nodes, 0)
+    pending = list(reversed(nodes))  # popped from the end: forward
+    waiting = set(pending)
+    while pending:
+        at = pending.pop()
+        waiting.discard(at)
+        came = 0
+        for a in pred.get(at, ()):
+            came |= held[a] | defs.get(a, 0) | use.get(a, 0)
+        if came != held[at]:
+            held[at] = came
+            for b in succ.get(at, ()):
+                if b not in waiting:
+                    waiting.add(b)
+                    pending.append(b)
+    names = {b: n for n, b in bit.items()}
+    arriving = {at: live_in[at] & held[at] for at in nodes}
+    leaving: dict[int, int] = {}
+    for at in nodes:
+        after = 0
+        for b in succ.get(at, ()):
+            after |= arriving.get(b, 0)
+        leaving[at] = after
+    taken = {at: arriving[at] | use.get(at, 0) | defs.get(at, 0) for at in nodes}
+    opened: dict[str, int] = {}
+    found: dict[str, list[tuple[int, int]]] = {}
+    before = 0
+    previous = 0
+    for at in nodes:
+        here = taken[at]
+        for b in _bits(before & ~here):  # ended at the previous node
+            n = names[b]
+            found.setdefault(n, []).append((opened.pop(n), previous))
+        for b in _bits(here & ~before):
+            opened[names[b]] = at
+        before, previous = here, at
+    for n, lo in opened.items():
+        found.setdefault(n, []).append((lo, previous))
+    return {n: tuple(p) for n, p in found.items()}, Flow(bit, arriving, leaving, taken)
+
+
+def _bits(x: int) -> Iterator[int]:
+    while x:
+        low = x & -x
+        yield low
+        x ^= low
 
 
 def usage(f: s.Function) -> dict[str, float]:

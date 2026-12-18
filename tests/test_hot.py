@@ -21,6 +21,20 @@ def _compile(src: str, target: object = X86_64) -> tuple[Program, list[str]]:
     return program, [d.message for d in diags if d.level is Level.ERROR]
 
 
+def _hot_example(target: object = X86_64) -> str:
+    """examples/hot.cl. On aarch64 (x19 to x28: 10 registers kept across a call), v0 is not live
+    across labs (read as its argument, then given its result): quiet_hot's rare path takes one
+    more variable (v8) to keep the pressure that evicts hits without @hot."""
+    src = (EXAMPLES / "hot.cl").read_text()
+    if target is not AARCH64:
+        return src
+    head, tail = src.split("fn quiet_hot(", 1)
+    tail = tail.replace("    var hits: u64 = 0\n", "    var v8: u64 = a[8]\n    var hits: u64 = 0\n", 1)
+    tail = tail.replace("            v0 = u64(labs", "            v8 = v8 + v7 + v0\n            v0 = u64(labs", 1)
+    tail = tail.replace("+ v6 + v7\n", "+ v6 + v7 + v8\n", 1)
+    return head + "fn quiet_hot(" + tail
+
+
 def _pressure(n: int, expect: str) -> str:
     """n variables used in a loop, each read by its neighbour: more than the registers."""
     decl = "\n".join(f"    var v{k}: u64 = a[{k}]" for k in range(n))
@@ -169,7 +183,7 @@ def test_hot_is_parsed_with_data_and_expects_in_any_order() -> None:
 
 @pytest.mark.parametrize("target", TARGETS)
 def test_hot_takes_the_registers_from_the_rare_path(target: object) -> None:
-    src = (EXAMPLES / "hot.cl").read_text()
+    src = _hot_example(target)
     _, errors = _compile(src.replace("@hot(hits, i, a, n)\n", ""), target)  # quiet_hot without @hot
     assert any("'hits' " in e and "en pile" in e for e in errors), errors  # its @expect(in_register) fails
     assert not _compile(src, target)[1]
@@ -198,7 +212,7 @@ def test_without_hot_the_allocation_is_unchanged() -> None:
 
 
 def test_hot_first_on_aarch64() -> None:
-    src = (EXAMPLES / "hot.cl").read_text()
+    src = _hot_example(AARCH64)
     assert not _compile(src, AARCH64)[1]  # quiet_hot: hits, i, a, n in x19-x28
     errors = _compile(src.replace("@hot(hits, i, a, n)\n", ""), AARCH64)[1]
     assert any("'hits' en pile" in e for e in errors)  # the rare path's variables weigh more
@@ -331,7 +345,7 @@ def test_cold_example_cycles(name: str, measured: tuple[float, float]) -> None:
 
 
 def test_aarch64_gives_the_saved_registers_to_the_most_used() -> None:
-    src = (EXAMPLES / "hot.cl").read_text()
+    src = _hot_example(AARCH64)
     _, errors = _compile(src.replace("@hot(hits, i, a, n)\n", ""), AARCH64)
     assert any("'hits'" in e for e in errors)  # quiet_hot's contract: the rare path's v0..v7 weigh more
     f = parser.parse(COLD).functions[0]

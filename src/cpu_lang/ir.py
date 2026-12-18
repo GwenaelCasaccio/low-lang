@@ -283,6 +283,7 @@ class IrFunction:
     variables: list[tuple[str, str, int, bool]] = field(default_factory=list)
     ret: str | None = None  # type of the result (`-> u64`), None: none or several
     spans: dict[str, tuple[int, int]] | None = None  # live range of each variable in statement positions
+    segments: dict[str, tuple[tuple[int, int], ...]] | None = None  # ... exactly: runs, with holes
     globals: dict[str, Global] = field(default_factory=dict)  # globals of the program (for the interpreter)
     stack: Frame | None = None  # spills and local arrays (cpu-lang layout)
     frame_arrays: tuple[range, ...] = ()  # aarch64: the offsets from x29 of the local arrays

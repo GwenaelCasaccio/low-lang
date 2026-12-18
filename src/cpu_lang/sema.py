@@ -269,7 +269,8 @@ class _Fn:
             if info is None:
                 continue
             span = self.alloc.spans.get(name)
-            live = span is None or span[0] <= self.pos <= span[1]
+            pieces = self.alloc.segments.get(name) or ((span,) if span is not None else None)
+            live = pieces is None or any(lo <= self.pos <= hi for lo, hi in pieces)
             if self.returned is not None:  # the function ends here: only what the return reads is live
                 live = name in self.returned
             held[info.canonical] = held.get(info.canonical, False) or live
@@ -1953,6 +1954,7 @@ def _x86(module: s.Module, diags: list[Diagnostic], avx512: bool) -> tuple[Progr
                 reg = _canon(i.operands[0])
                 for v in [v for v, (lo, _) in ir.spans.items() if lo == i.pos and _where(allocated, v) == reg]:
                     del ir.spans[v]
+            ir.segments = {v: p for v, p in fn.alloc.segments.items() if v in ir.spans}
         ir.variables = [(p.name, p.kind, p.line, True) for p in f.params]
         declared = [d for d in exprs.walk(written_f.body) if isinstance(d, s.VarDecl)]
         ir.variables += [(d.name, d.kind, d.line, False) for d in declared]
