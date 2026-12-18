@@ -65,7 +65,8 @@ def test_pointer_advance_through_a_temporary_when_spilled() -> None:
     texts = _texts(compile_ok(src).functions[0]) + [
         codegen.instr_text(i) for lp in compile_ok(src).functions[0].loops() for i in lp.body if isinstance(i, IrInstr)
     ]
-    assert "mov r11, qword ptr [rsp + 56]" in texts  # k in the caller's slot
+    # k arrives in the caller's slot (7th argument), read from there (into a register or r11)
+    assert any(t.startswith("mov ") and t.endswith(", qword ptr [rsp + 56]") for t in texts)
     assert any(t.startswith("add qword ptr [rsp - ") and t.endswith("], r11") for t in texts)  # ai += k
 
 

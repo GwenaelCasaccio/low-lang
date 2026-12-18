@@ -1143,6 +1143,44 @@ fn _json_real(p: ptr<u8>, n: u64, tape: ptr<u64>, i: u64, w: u64, neg: u64) -> u
     return 0
 }
 
+// Un point en dot, après les chiffres d'un entier v (sans zéro de tête) : la plupart des réels de
+// JSON (0.696468466152, -65.613616999999977) se lisent ici, sans appel. Au plus room chiffres après
+// le point (19 en tout), pas d'exposant : une seule division, exacte (Clinger), sous 2^53 ; au-delà,
+// l'arrondi exact. dot a 64 octets lisibles (l'élément commence avant edge, ou dans far). Le réel dans
+// w[0..2] et l'octet d'après dans _JSON_ENDS ; 0 : à _json_number, qui récrit w
+@inline
+fn _json_short_real(dot: ptr<u8>, room: u64, v: u64, neg: u64, w: ptr<u64>) -> u8 {
+    var f: u64 = 1
+    var t: u64 = _float_load(&dot[1]) ^ 3472328296227680304
+    if ((((t + 8536140394893047414) | t) & 9259542123273814144) == 0) {
+        v = v * 100000000 + _float_value8(t)
+        f = 9
+    }
+    var d: u64 = u64(dot[f]) - 48
+    while (d <= 9) {
+        v = v * 10 + d
+        f += 1
+        d = u64(dot[f]) - 48
+    }
+    if (f == 1 || f - 1 > room) {                    // f - 1 chiffres après le point
+        return 0
+    }
+    w[0] = 7205759403792793600                       // 'd'
+    var y: f64 = f64(i64(v)) / _FLOAT_POW10[f - 1]
+    var bits: u64 = _float_to_bits(y)
+    @cold
+    if (v >= 9007199254740992) {                     // 17 chiffres et plus : l'arrondi exact
+        bits = _json_exact(v, 1 - i64(f))
+    }
+    w[1] = bits | (neg << 63)
+    return _JSON_ENDS[dot[f]]
+}
+
+// v * 10^q, v au moins 2^53 et q de -19 à 0 : le f64 le plus proche, par std.float (Eisel-Lemire)
+fn _json_exact(v: u64, q: i64) -> u64 {
+    return _float_bits(v, q)
+}
+
 // true, false ou null en p : son genre, 0 si c'est autre chose
 @inline
 fn _json_word(p: ptr<u8>) -> u64 {
@@ -1281,10 +1319,15 @@ fn _json_tape(p: ptr<u8>, n: u64, n_marks: u64, doc: ptr<JsonDoc>, far: ptr<u8>)
             }
             var ends: u8 = _JSON_ENDS[q[i]]
             var lead: u64 = select(first == '0', i, 1)   // un zéro de tête : seulement 0
+            ends = select(i - 1 < 18, ends, 0)       // 19 chiffres et plus : _json_number
+            ends = select(lead == 1, ends, 0)
             w[0] = 7782220156096217088               // 'l'
             w[1] = (v ^ (0 - neg)) + neg
+            if (q[i] == '.' && i - 1 < 18 && lead == 1) {
+                ends = _json_short_real(&q[i], 19 - i, v, neg, w)
+            }
             @cold
-            if (ends == 0 || i - 1 >= 18 || lead != 1) {
+            if (ends == 0) {
                 var bad: u64 = _json_number(&b[pos], n - pos, w)
                 if (bad != 0) {
                     return 9223372036854775807 + bad
@@ -2537,6 +2580,41 @@ test "les erreurs de l'étage 2" {
 test "comme simdjson, sur des documents au hasard" {
     var sum: u64 = _json_random_sum(1, 2000)
     assert(sum == 14376617735923705846)
+}
+
+// Un tableau de réels séparés par une virgule : chacun dans la bande, bit pour bit comme float_parse
+fn _json_reals_agree(s: slice<u8>) -> bool {
+    var h: Heap
+    var made: bool = heap_init(&h, 1 << 24)
+    var d: JsonDoc
+    json_init(&d)
+    var r: Result<u64, JsonError> = json_parse(&d, &h, s)
+    var same: bool = r.tag == Result.Ok
+    var k: u64 = 2                                   // 'r', '[', puis deux mots par réel
+    var at: u64 = 1
+    while (same && at < s.len) {
+        var (x: f64, got: u64) = float_parse(slice(&s.ptr[at], s.len - at))
+        var kind: u64 = d.tape[k] >> 56
+        var bits: u64 = _float_to_bits(x)
+        var value: u64 = d.tape[k + 1]
+        if (got == 0 || kind != 'd' || value != bits) {
+            same = r.tag != Result.Ok
+        }
+        k += 2
+        at += got + 1
+    }
+    json_free(&d, &h)
+    return same
+}
+
+test "les réels du chemin court de la bande, et ceux à ses bords" {
+    // 7, 8 et 12 chiffres après le point ; 16 chiffres sous 2^53, puis 2^53 ; 17 et 19 chiffres
+    // (l'arrondi exact) ; 20 chiffres et les exposants (_json_number)
+    assert(_json_reals_agree("[0.5,-0.0,1.0,0.1234567,0.12345678,0.696468466152,123.456]"))
+    assert(_json_reals_agree("[900719925474099.1,900719925474099.2,-900719925474099.3]"))
+    assert(_json_reals_agree("[-65.613616999999977,0.30000000000000004,123456789012345678.9]"))
+    assert(_json_reals_agree("[0.1234567890123456789,-1.7976931348623157,9.999999999999999]"))
+    assert(_json_reals_agree("[1234567890123456789.5,0.12345678901234567891,2.5e3,-1.5E-7,0.0e0]"))
 }
 
 test "JSON Lines : les parts coupées aux fins de ligne" {

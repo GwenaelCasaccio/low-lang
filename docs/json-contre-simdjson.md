@@ -31,18 +31,24 @@ Les quatre mesures :
 
 ## Ce qu'on en retient
 
-- L'étage 1 est au niveau de simdjson sur Golden Cove (1,07 × en moyenne, de 0,96 à 1,25 ×), un peu
-  derrière sur Gracemont (1,14 ×). Il exécute environ 12 % d'instructions de plus que simdjson : les
+- L'étage 1 est au niveau de simdjson sur Golden Cove (1,03 × en moyenne, de 0,93 à 1,13 ×), un peu
+  derrière sur Gracemont (1,15 ×). Il exécute environ 12 % d'instructions de plus que simdjson : les
   contrats de `std.json` le tiennent.
-- Le document entier coûte 1,40 × simdjson DOM sur Golden Cove et 1,46 × sur Gracemont. Le pire était
-  `twitterescaped` (2,06 ×) : ses chaînes sont presque toutes des échappements `\uXXXX`. Les
-  échappements qui se suivent se décodent maintenant sans reclasser un bloc, et cinq `\uXXXX` de trois
-  octets d'un coup, par vecteurs : les chiffres placés par `pshufb` / `tbl` là où sortent leurs octets
-  UTF-8, les décalages faits par table. Il est à 1,28 × (1,14 × sur Gracemont), sous la moyenne. Le
-  pire est maintenant `numbers` (1,56 ×, 1,66 × sur Gracemont) : les fichiers de nombres (`canada`,
-  `numbers`, `mesh`, `marine_ik`) passent leur temps dans la lecture des réels (`_json_real`,
-  l'arrondi exact de `std.float`).
-- La lecture selon un schéma est à 1,15 à 1,36 × On-Demand sur Golden Cove, 1,25 à 1,37 × sur
+- Le document entier coûte 1,22 × simdjson DOM sur Golden Cove et 1,30 × sur Gracemont (1,40 et
+  1,46 × avant les trois changements qui suivent).
+  - `_json_tape` est une seule grande boucle où vivent une trentaine de variables. Les registres
+    gardés libres pour les calculs ne le sont plus que là où une instruction en a besoin, et un
+    paramètre peu lu (`n`) laisse son registre à une variable lue à chaque élément (`c`) : 207 accès
+    à la pile au lieu de 140 sans les réels.
+  - Les réels courts (au plus 19 chiffres, sans exposant) se lisent dans la bande, sans appel :
+    8 chiffres d'un coup, puis la division exacte sous 2^53, ou l'arrondi exact de `std.float`
+    au-delà. `numbers` passe de 1,56 à 1,14 ×, `canada` de 1,40 à 1,18 ×, `mesh` de 1,48 à 1,11 ×.
+  - `twitterescaped` (2,06 × au départ : ses chaînes sont presque toutes des échappements `\uXXXX`)
+    est à 1,17 × : les échappements qui se suivent se décodent sans reclasser un bloc, et cinq
+    `\uXXXX` de trois octets d'un coup, par vecteurs.
+  - Le pire est maintenant `github_events` et `twitter` (1,34 à 1,35 ×), puis `update-center`
+    (1,33 ×) : des objets aux clés nombreuses, où l'étage 2 passe son temps dans les chaînes courtes.
+- La lecture selon un schéma est à 1,14 à 1,32 × On-Demand sur Golden Cove, 1,27 à 1,38 × sur
   Gracemont ; l'étage 1 en est une bonne part (On-Demand le fait aussi, sur tout le texte).
 
 ### Un noyau 128 bits pour Gracemont ? (#432)
@@ -96,7 +102,7 @@ de 2 Mo, coupés en 12 parts, laissent les threads des E-cores finir les dernier
 
 ## Alder Lake (i7-1260P), le 2026-12-18
 
-g++ 15.2.0 (Ubuntu), cpu-lang 27e5b69.
+g++ 15.2.0 (Ubuntu), cpu-lang 6ac406d.
 
 ### P-core (cpu 0)
 
@@ -104,53 +110,53 @@ g++ 15.2.0 (Ubuntu), cpu-lang 27e5b69.
 
 | fichier | cpu-lang c/64 o | instr/64 o | simdjson c/64 o | instr/64 o | rapport |
 |---|---:|---:|---:|---:|---:|
-| apache_builds.json | 29.7 | 131 | 25.8 | 114 | 1.15 |
-| canada.json | 33.3 | 140 | 32.1 | 128 | 1.04 |
-| citm_catalog.json | 24.8 | 127 | 24.9 | 111 | 0.99 |
-| github_events.json | 25.2 | 124 | 23.8 | 107 | 1.06 |
-| gsoc-2018.json | 27.5 | 98 | 24.6 | 89 | 1.12 |
-| instruments.json | 31.4 | 133 | 27.3 | 122 | 1.15 |
-| marine_ik.json | 38.5 | 167 | 38.5 | 149 | 1.00 |
-| mesh.json | 35.0 | 164 | 35.6 | 147 | 0.98 |
-| mesh.pretty.json | 25.1 | 130 | 25.4 | 115 | 0.99 |
-| numbers.json | 32.6 | 134 | 28.1 | 122 | 1.16 |
-| random.json | 44.0 | 201 | 41.9 | 179 | 1.05 |
-| semanticscholar-corpus.json | 40.0 | 127 | 36.7 | 112 | 1.09 |
-| tree-pretty.json | 28.1 | 132 | 27.9 | 120 | 1.01 |
-| twitter.json | 31.4 | 144 | 30.0 | 128 | 1.05 |
-| twitterescaped.json | 29.7 | 133 | 26.1 | 117 | 1.14 |
-| update-center.json | 32.3 | 134 | 27.1 | 119 | 1.19 |
-| moyenne géométrique | | | | | 1.07 |
+| apache_builds.json | 28.6 | 127 | 25.7 | 114 | 1.11 |
+| canada.json | 32.1 | 136 | 32.0 | 128 | 1.00 |
+| citm_catalog.json | 24.1 | 123 | 25.8 | 111 | 0.93 |
+| github_events.json | 24.5 | 119 | 23.8 | 107 | 1.03 |
+| gsoc-2018.json | 26.1 | 94 | 24.6 | 89 | 1.06 |
+| instruments.json | 28.7 | 129 | 27.4 | 122 | 1.05 |
+| marine_ik.json | 37.1 | 163 | 38.4 | 149 | 0.97 |
+| mesh.json | 34.1 | 160 | 35.6 | 147 | 0.96 |
+| mesh.pretty.json | 24.6 | 126 | 25.4 | 115 | 0.97 |
+| numbers.json | 31.4 | 130 | 27.9 | 122 | 1.13 |
+| random.json | 44.5 | 196 | 41.7 | 179 | 1.07 |
+| semanticscholar-corpus.json | 40.1 | 123 | 37.3 | 112 | 1.08 |
+| tree-pretty.json | 27.2 | 128 | 27.8 | 120 | 0.98 |
+| twitter.json | 29.6 | 139 | 29.6 | 128 | 1.00 |
+| twitterescaped.json | 27.4 | 128 | 26.3 | 117 | 1.04 |
+| update-center.json | 30.3 | 130 | 27.1 | 119 | 1.12 |
+| moyenne géométrique | | | | | 1.03 |
 
 Document entier : bande de cpu-lang contre DOM de simdjson
 
 | fichier | cpu-lang c/64 o | instr/64 o | simdjson c/64 o | instr/64 o | rapport |
 |---|---:|---:|---:|---:|---:|
-| apache_builds.json | 80.4 | 408 | 55.3 | 268 | 1.45 |
-| canada.json | 269.2 | 1495 | 192.0 | 962 | 1.40 |
-| citm_catalog.json | 77.0 | 362 | 55.9 | 272 | 1.38 |
-| github_events.json | 72.0 | 354 | 47.6 | 233 | 1.51 |
-| gsoc-2018.json | 61.8 | 212 | 47.4 | 151 | 1.30 |
-| instruments.json | 88.3 | 451 | 67.7 | 345 | 1.30 |
-| marine_ik.json | 270.2 | 1320 | 193.3 | 854 | 1.40 |
-| mesh.json | 287.2 | 1492 | 193.6 | 1009 | 1.48 |
-| mesh.pretty.json | 163.4 | 815 | 117.0 | 559 | 1.40 |
-| numbers.json | 265.4 | 1392 | 169.9 | 831 | 1.56 |
-| random.json | 127.1 | 627 | 94.1 | 451 | 1.35 |
-| semanticscholar-corpus.json | 103.0 | 390 | 75.6 | 254 | 1.36 |
-| tree-pretty.json | 86.7 | 430 | 63.3 | 318 | 1.37 |
-| twitter.json | 82.7 | 381 | 56.8 | 266 | 1.46 |
-| twitterescaped.json | 112.0 | 490 | 87.2 | 413 | 1.28 |
-| update-center.json | 105.6 | 449 | 73.4 | 299 | 1.44 |
-| moyenne géométrique | | | | | 1.40 |
+| apache_builds.json | 71.5 | 370 | 54.7 | 268 | 1.31 |
+| canada.json | 227.4 | 1271 | 192.5 | 962 | 1.18 |
+| citm_catalog.json | 64.5 | 326 | 55.2 | 272 | 1.17 |
+| github_events.json | 64.9 | 326 | 48.2 | 233 | 1.35 |
+| gsoc-2018.json | 58.2 | 199 | 46.6 | 151 | 1.25 |
+| instruments.json | 80.8 | 420 | 68.7 | 345 | 1.18 |
+| marine_ik.json | 220.0 | 1090 | 193.6 | 854 | 1.14 |
+| mesh.json | 215.6 | 1213 | 193.6 | 1009 | 1.11 |
+| mesh.pretty.json | 135.8 | 714 | 116.6 | 559 | 1.16 |
+| numbers.json | 196.6 | 1043 | 172.7 | 831 | 1.14 |
+| random.json | 113.4 | 564 | 92.7 | 451 | 1.22 |
+| semanticscholar-corpus.json | 97.5 | 359 | 78.4 | 254 | 1.24 |
+| tree-pretty.json | 77.8 | 390 | 63.3 | 318 | 1.23 |
+| twitter.json | 76.8 | 348 | 57.2 | 266 | 1.34 |
+| twitterescaped.json | 102.4 | 452 | 87.2 | 413 | 1.17 |
+| update-center.json | 97.4 | 401 | 73.0 | 299 | 1.33 |
+| moyenne géométrique | | | | | 1.22 |
 
 Lecture selon un schéma contre On-Demand
 
 | fichier | cpu-lang c/64 o | instr/64 o | simdjson c/64 o | instr/64 o | rapport |
 |---|---:|---:|---:|---:|---:|
-| twitter.json | 57.1 | 259 | 41.5 | 186 | 1.38 |
-| citm_catalog.json | 39.7 | 203 | 34.2 | 162 | 1.16 |
-| moyenne géométrique | | | | | 1.26 |
+| twitter.json | 55.7 | 255 | 42.0 | 186 | 1.32 |
+| citm_catalog.json | 39.3 | 199 | 34.4 | 162 | 1.14 |
+| moyenne géométrique | | | | | 1.23 |
 
 ### E-core (cpu 8)
 
@@ -158,50 +164,50 @@ Lecture selon un schéma contre On-Demand
 
 | fichier | cpu-lang c/64 o | instr/64 o | simdjson c/64 o | instr/64 o | rapport |
 |---|---:|---:|---:|---:|---:|
-| apache_builds.json | 54.3 | 131 | 40.8 | 114 | 1.33 |
-| canada.json | 56.9 | 140 | 51.1 | 128 | 1.11 |
-| citm_catalog.json | 47.2 | 127 | 39.8 | 111 | 1.19 |
-| github_events.json | 48.7 | 124 | 36.8 | 107 | 1.32 |
-| gsoc-2018.json | 42.9 | 98 | 36.4 | 89 | 1.18 |
-| instruments.json | 55.0 | 133 | 45.4 | 122 | 1.21 |
-| marine_ik.json | 65.8 | 167 | 69.0 | 149 | 0.95 |
-| mesh.json | 62.9 | 164 | 65.3 | 147 | 0.96 |
-| mesh.pretty.json | 48.9 | 130 | 42.5 | 115 | 1.15 |
-| numbers.json | 54.8 | 134 | 45.7 | 122 | 1.20 |
-| random.json | 81.3 | 201 | 73.6 | 179 | 1.10 |
-| semanticscholar-corpus.json | 57.6 | 127 | 52.8 | 112 | 1.09 |
-| tree-pretty.json | 52.5 | 132 | 44.6 | 120 | 1.18 |
-| twitter.json | 56.3 | 144 | 49.6 | 128 | 1.13 |
-| twitterescaped.json | 49.3 | 133 | 45.0 | 117 | 1.10 |
-| update-center.json | 58.6 | 134 | 51.4 | 119 | 1.14 |
-| moyenne géométrique | | | | | 1.14 |
+| apache_builds.json | 54.7 | 127 | 41.0 | 114 | 1.33 |
+| canada.json | 57.7 | 136 | 51.4 | 128 | 1.12 |
+| citm_catalog.json | 48.7 | 123 | 39.7 | 111 | 1.23 |
+| github_events.json | 48.4 | 119 | 36.7 | 107 | 1.32 |
+| gsoc-2018.json | 40.7 | 94 | 36.0 | 89 | 1.13 |
+| instruments.json | 55.1 | 129 | 45.9 | 122 | 1.20 |
+| marine_ik.json | 66.5 | 163 | 68.8 | 149 | 0.97 |
+| mesh.json | 63.7 | 160 | 65.4 | 147 | 0.97 |
+| mesh.pretty.json | 49.8 | 126 | 42.6 | 115 | 1.17 |
+| numbers.json | 55.6 | 130 | 46.0 | 122 | 1.21 |
+| random.json | 80.8 | 196 | 73.5 | 179 | 1.10 |
+| semanticscholar-corpus.json | 57.4 | 123 | 52.8 | 112 | 1.09 |
+| tree-pretty.json | 53.3 | 128 | 44.2 | 120 | 1.21 |
+| twitter.json | 57.1 | 139 | 49.7 | 128 | 1.15 |
+| twitterescaped.json | 50.2 | 128 | 45.3 | 117 | 1.11 |
+| update-center.json | 59.0 | 130 | 51.6 | 119 | 1.14 |
+| moyenne géométrique | | | | | 1.15 |
 
 Document entier : bande de cpu-lang contre DOM de simdjson
 
 | fichier | cpu-lang c/64 o | instr/64 o | simdjson c/64 o | instr/64 o | rapport |
 |---|---:|---:|---:|---:|---:|
-| apache_builds.json | 132.0 | 408 | 81.7 | 268 | 1.62 |
-| canada.json | 444.4 | 1495 | 272.2 | 962 | 1.63 |
-| citm_catalog.json | 128.3 | 362 | 82.1 | 272 | 1.56 |
-| github_events.json | 122.6 | 354 | 75.6 | 233 | 1.62 |
-| gsoc-2018.json | 89.0 | 212 | 65.2 | 151 | 1.37 |
-| instruments.json | 147.7 | 451 | 104.0 | 345 | 1.42 |
-| marine_ik.json | 413.9 | 1320 | 287.6 | 854 | 1.44 |
-| mesh.json | 458.9 | 1492 | 326.1 | 1009 | 1.41 |
-| mesh.pretty.json | 274.6 | 815 | 179.6 | 559 | 1.53 |
-| numbers.json | 401.4 | 1392 | 242.3 | 831 | 1.66 |
-| random.json | 202.0 | 627 | 146.3 | 451 | 1.38 |
-| semanticscholar-corpus.json | 147.6 | 390 | 110.0 | 254 | 1.34 |
-| tree-pretty.json | 145.9 | 430 | 98.3 | 318 | 1.48 |
-| twitter.json | 133.8 | 381 | 93.4 | 266 | 1.43 |
-| twitterescaped.json | 161.7 | 490 | 141.3 | 413 | 1.14 |
-| update-center.json | 160.2 | 449 | 110.6 | 299 | 1.45 |
-| moyenne géométrique | | | | | 1.46 |
+| apache_builds.json | 123.0 | 370 | 81.3 | 268 | 1.51 |
+| canada.json | 378.2 | 1271 | 271.5 | 962 | 1.39 |
+| citm_catalog.json | 107.8 | 326 | 81.9 | 272 | 1.32 |
+| github_events.json | 114.7 | 326 | 76.6 | 233 | 1.50 |
+| gsoc-2018.json | 83.6 | 199 | 64.6 | 151 | 1.29 |
+| instruments.json | 138.0 | 420 | 103.6 | 345 | 1.33 |
+| marine_ik.json | 340.7 | 1090 | 287.3 | 854 | 1.19 |
+| mesh.json | 368.8 | 1213 | 325.5 | 1009 | 1.13 |
+| mesh.pretty.json | 229.2 | 714 | 179.2 | 559 | 1.28 |
+| numbers.json | 317.0 | 1043 | 242.7 | 831 | 1.31 |
+| random.json | 184.1 | 564 | 146.8 | 451 | 1.25 |
+| semanticscholar-corpus.json | 141.1 | 359 | 110.3 | 254 | 1.28 |
+| tree-pretty.json | 130.0 | 390 | 99.3 | 318 | 1.31 |
+| twitter.json | 121.7 | 348 | 93.2 | 266 | 1.31 |
+| twitterescaped.json | 151.0 | 452 | 140.9 | 413 | 1.07 |
+| update-center.json | 145.5 | 401 | 109.6 | 299 | 1.33 |
+| moyenne géométrique | | | | | 1.30 |
 
 Lecture selon un schéma contre On-Demand
 
 | fichier | cpu-lang c/64 o | instr/64 o | simdjson c/64 o | instr/64 o | rapport |
 |---|---:|---:|---:|---:|---:|
-| twitter.json | 88.0 | 259 | 64.4 | 186 | 1.37 |
-| citm_catalog.json | 66.3 | 203 | 53.2 | 162 | 1.25 |
-| moyenne géométrique | | | | | 1.31 |
+| twitter.json | 89.3 | 255 | 64.7 | 186 | 1.38 |
+| citm_catalog.json | 67.4 | 199 | 53.2 | 162 | 1.27 |
+| moyenne géométrique | | | | | 1.32 |

@@ -1049,6 +1049,7 @@ def allocate(
     held: int = 1,
     free_params: bool = False,
     aligned: bool | None = None,
+    hungry: Mapping[int, int] | None = None,
 ) -> Allocation:
     """`clobbered`: registers that the functions f calls may write; used only when nothing else is free.
     `aligned`: rsp 16-aligned at the calls (a frame); `strict` by default, False when the only
@@ -1056,7 +1057,11 @@ def allocate(
     `strict` (f makes typed calls): a variable live across a call is not in a register that
     this call writes: its arguments, its result and what the callee writes (`call_writes`,
     by callee; `clobbered` for a callee it does not name). A parameter that arrives in one is
-    copied at the entry. `outgoing`: bytes at the bottom of the frame for the stack arguments."""
+    copied at the entry. `outgoing`: bytes at the bottom of the frame for the stack arguments.
+    `hungry`: when given, the registers kept free beyond the first are kept only where they are
+    needed: the k-th one is refused to a variable live at a statement that needs more than k
+    temporaries (its estimate, or the need recorded for its line: line -> registers). A big
+    function with one greedy expression keeps its registers elsewhere."""
     decls = [st for st in walk(f.body) if isinstance(st, s.VarDecl)]
     variables = {p.name for p in f.params} | {d.name for d in decls}
     reserved = named_registers(f, variables)
@@ -1185,6 +1190,22 @@ def allocate(
     copies = _copies(f)  # `var a = ptr<f32>(raw)`: a may take the register of raw if raw dies there
 
     at_calls = set(live.calls) if live is not None else set()
+    # (position, temporaries) of the statements that need more than one: where the registers kept
+    # free beyond the first must stay free
+    greedy: list[tuple[int, int]] = []
+    if hungry is not None and live is not None:
+        for st in walk(f.body):
+            at = live.positions.get(id(st))
+            if at is None:
+                continue
+            k = max(statement_need(st), hungry.get(getattr(st, "line", -1), 0))
+            if k > 1:
+                greedy.append((at, k))
+
+    def needs_free(name: str) -> int:
+        """The most temporaries needed at once while `name` is live (regional mode)."""
+        lo, hi = span(name)
+        return max((k for at, k in greedy if lo <= at <= hi), default=1)
 
     def overlap(a: str, b: str) -> bool:
         (lo1, hi1), (lo2, hi2) = span(a), span(b)
@@ -1195,6 +1216,8 @@ def allocate(
             return False  # the copy reads the source, then writes the same register
         return lo1 <= hi2 and lo2 <= hi1
 
+    regional: list[str] = []  # kept free only where needed (hungry): kept[1:], in order
+
     def color(names: list[str], regs: list[str], busy: list[tuple[str, str]]) -> tuple[dict[str, str], list[str]]:
         """Each name gets a register that no overlapping variable holds; a register never
         used yet first (variables share one only when they must)."""
@@ -1203,6 +1226,8 @@ def allocate(
         holders = list(busy)
         for n in names:
             forbid = {r for other, r in holders if overlap(other, n)}
+            if regional:  # the k-th kept register: refused where more than k temporaries are needed
+                forbid |= set(regional[: needs_free(n) - 1])
             if crosses_call(n):
                 forbid |= crossed(n)
             if cls is RegClass.GPR:
@@ -1237,9 +1262,14 @@ def allocate(
         need = max(1, min(MAX_HELD, held)) if cls is RegClass.GPR else 1
         # pressure: one register stays free for computations; more when a first attempt ran
         # out of temporaries (sema retries with held > 1)
+        regional.clear()
         if len(wanted) > free or (cls is RegClass.GPR and held > 1 and len(wanted) + need > free):
             kept = [c for c in reversed(caller) if c not in params_regs][:need]
             regs = [c for c in caller if c not in kept]
+            if cls is RegClass.GPR and greedy and len(kept) > 1:
+                # the first stays free everywhere; the others, only where a statement needs them
+                regional.extend(kept[1:])
+                regs = [c for c in caller if c != kept[0]]
         got, failed = color(wanted, regs, taken[cls])
         if failed:  # the most used first (uses inside loops weigh more; at equal use, the first declared)
             # those that a written instruction names before all: it takes registers only
@@ -1341,13 +1371,27 @@ def allocate(
     assert not saves or frame, f"{f.name}: cold saves without a frame"  # they would overwrite the return address
     for at, names in saves.items():  # strict (a typed call): always a frame
         out.cold_saves[at] = [(n, reg, outgoing + offsets[f"{at}:{n}"]) for n, reg in names]
-    if not free_params and any(n in in_memory for n in f.hot) and set(out.registers) - set(f.hot):
+    if free_params:
+        return out
+    if any(n in in_memory for n in f.hot) and set(out.registers) - set(f.hot):
         # a @hot variable left in memory while a parameter holds a register (all of them, when
         # f has no live ranges: labels, goto): the parameters leave their ABI registers
         again = allocate(f, clobbered, strict=strict, outgoing=outgoing, call_writes=call_writes,
-                         noreturn=noreturn, held=held, free_params=True)  # fmt: skip
+                         noreturn=noreturn, held=held, free_params=True, aligned=aligned, hungry=hungry)  # fmt: skip
         if not any(n in again.why for n in f.hot):
             return again
+    elif out.why and live is not None:
+        # a variable in memory used more than a parameter that keeps its register all along (n in
+        # _json_tape, read twice, against c, the current byte): the parameters leave their ABI
+        # registers if less use is left in memory then
+        use = usage(f)
+        in_regs = [use.get(p.name, 0.0) for p in f.params if p.name in out.registers]
+        if in_regs and max(use.get(n, 0.0) for n in out.why) > min(in_regs):
+            again = allocate(f, clobbered, strict=strict, outgoing=outgoing, call_writes=call_writes,
+                             noreturn=noreturn, held=held, free_params=True, aligned=aligned,
+                             hungry=hungry)  # fmt: skip
+            if sum(use.get(n, 0.0) for n in again.why) < sum(use.get(n, 0.0) for n in out.why):
+                return again
     return out
 
 
@@ -1484,26 +1528,30 @@ def _cond_need(c: s.CondExpr) -> int:
 
 def temp_need(f: s.Function) -> int:
     """Temporaries the statements of f may need at once (an estimate, by expression shape)."""
+    return max((statement_need(st) for st in walk(f.body)), default=0)
+
+
+def statement_need(st: s.Stmt) -> int:
+    """Temporaries one statement may need at once (an estimate, by expression shape)."""
     need = 0
-    for st in walk(f.body):
-        call = getattr(st, "init", None) or getattr(st, "value", None) or getattr(st, "call", None)
-        if isinstance(call, s.FnCall) and call.args:
-            # arguments computed in their registers, each held once loaded: an argument that
-            # needs a temporary (a 64-bit constant) needs one besides its own register
-            need = max(need, 1 + max(_su(a) for a in call.args))
-        match st:
-            # the Lowerer computes the sides of an operation aside before combining them: one
-            # more than Sethi-Ullman for a statement (and for x op= e, e itself aside)
-            case s.Assign(_, op, value) if isinstance(value, s.BinOp):
-                need = max(need, _su(value) + (2 if op else 1))
-            case s.Assign(_, op, value) if op:
-                need = max(need, 1)
-            case s.VarDecl(init=init) if isinstance(init, s.BinOp):
-                need = max(need, _su(init) + 1)
-            case s.If(cond=c) | s.Loop(cond=c):
-                need = max(need, _cond_need(c))
-            case s.Return(value) if isinstance(value, s.BinOp):
-                need = max(need, _su(value))
+    call = getattr(st, "init", None) or getattr(st, "value", None) or getattr(st, "call", None)
+    if isinstance(call, s.FnCall) and call.args:
+        # arguments computed in their registers, each held once loaded: an argument that
+        # needs a temporary (a 64-bit constant) needs one besides its own register
+        need = max(need, 1 + max(_su(a) for a in call.args))
+    match st:
+        # the Lowerer computes the sides of an operation aside before combining them: one
+        # more than Sethi-Ullman for a statement (and for x op= e, e itself aside)
+        case s.Assign(_, op, value) if isinstance(value, s.BinOp):
+            need = max(need, _su(value) + (2 if op else 1))
+        case s.Assign(_, op, value) if op:
+            need = max(need, 1)
+        case s.VarDecl(init=init) if isinstance(init, s.BinOp):
+            need = max(need, _su(init) + 1)
+        case s.If(cond=c) | s.Loop(cond=c):
+            need = max(need, _cond_need(c))
+        case s.Return(value) if isinstance(value, s.BinOp):
+            need = max(need, _su(value))
     return need
 
 
@@ -4867,7 +4915,16 @@ def lower_return(fn: _Fn, stmt: s.Return) -> list[IrInstr]:
                 low.emit("mov" if result.cls is RegClass.GPR else low.mov_reg, dest, tmp)
                 low.release(tmp)
             else:
-                _load(low, value, result, dest)
+                # the result is built in rax / xmm0 itself: no temporary may borrow it meanwhile (the
+                # register of a variable dead here is lent: f3 of fuzz seed 2648, i8 max into rax)
+                busy = dest.info.canonical not in fn.live_temps
+                if busy:
+                    fn.live_temps.add(dest.info.canonical)
+                try:
+                    _load(low, value, result, dest)
+                finally:
+                    if busy:
+                        fn.live_temps.discard(dest.info.canonical)
         except _LoweringError:
             return []
         finally:

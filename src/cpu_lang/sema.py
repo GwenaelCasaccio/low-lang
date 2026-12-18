@@ -1792,7 +1792,7 @@ def _x86(module: s.Module, diags: list[Diagnostic], avx512: bool) -> tuple[Progr
     for f in module.functions:
         visit(f)
 
-    def lower_function(written_f: s.Function, held: int) -> IrFunction:
+    def lower_function(written_f: s.Function, held: int, hungry: dict[int, int] | None = None) -> IrFunction:
         f, folded = views.fold(written_f)  # pointers that only name a place: in the addresses. The checks: as written
         clobbered = set().union(*(written(c) for c in exprs.callees(f) if c in by_name))
         typed = exprs.fn_calls(f)
@@ -1827,6 +1827,7 @@ def _x86(module: s.Module, diags: list[Diagnostic], avx512: bool) -> tuple[Progr
             call_writes=call_writes,
             noreturn=noreturn,
             held=held,
+            hungry=hungry,
         )
         fn = _Fn(f.name, avx512, diags, functions=names, alloc=alloc, signatures=signatures, pool=pool)
         if f.ret == exprs.NORETURN:
@@ -1965,14 +1966,26 @@ def _x86(module: s.Module, diags: list[Diagnostic], avx512: bool) -> tuple[Progr
         first_diag = len(diags)
         ir = lower_function(f, 1)
         held = min(max(2, exprs.temp_need(f)), exprs.FIRST_HELD)  # the estimate can exceed the cap
+        hungry: dict[int, int] = {}  # line -> registers its statement ran short of
+        regional = True
         while any(SHORTAGE in d.message for d in diags[first_diag:]) and held <= exprs.MAX_HELD:
             # computations ran out of temporaries: again, with as many registers kept free
             # as the expressions need (more spills, but it compiles; rare, by design). The
             # estimate goes by the shape of the expressions; a spilled variable can need one
-            # more (a shift count, the target of *=): then one more register, up to MAX_HELD
+            # more (a shift count, the target of *=): then one more register, up to MAX_HELD.
+            # Kept free only around the statements that need them (regional); if that still
+            # falls short at the last count, once more kept free everywhere
+            if held > min(max(2, exprs.temp_need(f)), exprs.FIRST_HELD) and regional:
+                # the lines short of temporaries with registers kept regionally (not those of the
+                # first attempt: its spills alone make every line short)
+                for d in diags[first_diag:]:
+                    if SHORTAGE in d.message:
+                        hungry[d.line] = max(hungry.get(d.line, 0), held)
             del diags[first_diag:]
-            ir = lower_function(f, held)
+            ir = lower_function(f, held, hungry if regional else None)
             held += 1
+            if held > exprs.MAX_HELD and regional and any(SHORTAGE in d.message for d in diags[first_diag:]):
+                regional, held = False, min(max(2, exprs.temp_need(f)), exprs.FIRST_HELD)
         writes[f.name] = calls.written_by(ir, written)
         lowered[f.name] = ir
         if f.source is not None:  # imported: its lines are those of its own file
