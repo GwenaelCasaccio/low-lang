@@ -3,7 +3,7 @@ from __future__ import annotations
 import pytest
 
 from cpu_lang import codegen, parser
-from cpu_lang.exprs import live_ranges
+from cpu_lang.exprs import LiveRanges, live_ranges
 from cpu_lang.ir import IrInstr, MemOp
 from cpu_lang.sim import interp
 
@@ -164,7 +164,7 @@ def test_a_break_or_continue_keeps_only_values_read_after_the_loop() -> None:
 # --- exact liveness (#529): a variable is live where a read follows, by the flow -------------
 
 
-def _live(source: str, fn: str = "f") -> object:
+def _live(source: str, fn: str = "f") -> LiveRanges:
     f = next(f for f in parser.parse(source).functions if f.name == fn)
     lr = live_ranges(f)
     assert lr is not None
@@ -180,11 +180,11 @@ def test_a_value_given_again_leaves_a_hole() -> None:
         "    var w: u64 = g(u)\n    t = w + u\n    return t\n}\n"
     )
     lr = _live(source)
-    (first, second) = lr.pieces("t")  # type: ignore[attr-defined]
-    (call,) = lr.calls  # type: ignore[attr-defined]
+    (first, second) = lr.pieces("t")
+    (call,) = lr.calls
     assert first[1] < call < second[0]
-    assert not lr.across("t", call)  # type: ignore[attr-defined]
-    assert lr.across("u", call)  # type: ignore[attr-defined]
+    assert not lr.across("t", call)
+    assert lr.across("u", call)
 
 
 def test_a_value_written_on_every_path_starts_afresh() -> None:
@@ -195,9 +195,9 @@ def test_a_value_written_on_every_path_starts_afresh() -> None:
         "        s += t\n        i += 1\n    } while (i < n)\n    n = s\n"
     )
     lr = _live(f"fn f(n: u64) {{\n{body}}}")
-    test = lr.ranges["i"][1]  # type: ignore[attr-defined]
-    assert not lr.live_at("t", test)  # type: ignore[attr-defined]  (the old rule: the whole loop)
-    assert lr.live_at("s", test)  # type: ignore[attr-defined]
+    test = lr.ranges["i"][1]
+    assert not lr.live_at("t", test)  # the old rule: the whole loop
+    assert lr.live_at("s", test)
 
 
 def test_the_result_of_an_inline_function_with_two_returns() -> None:
