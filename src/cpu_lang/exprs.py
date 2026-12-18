@@ -1281,7 +1281,9 @@ def allocate(
         def to_callee(failed: list[str], cls: RegClass = cls) -> dict[str, str]:
             """The others: a callee-saved register if used in a loop (a push and a pop per call,
             instead of memory accesses at each iteration), or @hot; else memory."""
-            eligible = [n for n in failed if calling or weight.get(n, 0.0) >= LOOP_WEIGHT or n in f.hot]
+            # (a name of a written instruction needs a register, however little it weighs: a
+            # profile gives 0 to a path that never ran, #550)
+            eligible = [n for n in failed if calling or weight.get(n, 0.0) >= LOOP_WEIGHT or n in f.hot or n in raw]
             if cls is not RegClass.GPR or _no_spill(f) or not eligible:
                 return {}
             return color(eligible, [c for c in SAVED_GPR if c not in reserved], [])[0]
@@ -1290,7 +1292,7 @@ def allocate(
         if any(n in f.hot and n not in got_saved for n in failed):  # a @hot one left in memory: hot first
             got, failed = color(sorted(wanted, key=lambda n: (n not in f.hot, -weight.get(n, 0.0), order[n])),
                                 regs, taken[cls])  # fmt: skip
-            got_saved = to_callee(sorted(failed, key=lambda n: n not in f.hot))
+            got_saved = to_callee(sorted(failed, key=lambda n: (n not in f.hot, n not in raw)))
         chosen.update(got)
         taken[cls] += [(n, r) for n, r in got.items()]
         callee.update(got_saved)
@@ -5350,6 +5352,10 @@ def lower_match_dispatch(
                 tree(values)
             else:
                 why = "lower(chain)" if lower == "chain" else "valeurs dispersées"
+                runs = [arm.runs for arm in stmt.arms]
+                if what == "match" and any(r is not None for r in runs):  # pgo.py: the most run first
+                    values = sorted(values, key=lambda k: -(runs[cases[k]] or 0.0))
+                    why += ", les plus fréquentes d'abord (profil)"
                 low.origin = f"match ({stmt.value})  [{len(values)} comparaison(s) : {why}{note}]"
                 chain(values)
             if places:

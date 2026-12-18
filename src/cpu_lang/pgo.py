@@ -288,53 +288,93 @@ def write_profiles(
 
 # --- what a profile changes besides the weights --------------------------------------------
 
+NEGATED = {"<": ">=", "<=": ">", ">": "<=", ">=": "<", "==": "!=", "!=": "=="}  # as sema.normalize reads `!`
 RARE = 1 / 64  # a then run at most this share of the times its if is: @cold (its weight under @cold)
 
 
-def annotate(body: tuple[s.Stmt, ...], counts: tuple[float, ...]) -> tuple[s.Stmt, ...]:
-    """The ifs, with what the profile says (blocks numbered as `blocks` numbers them):
+def annotate(body: tuple[s.Stmt, ...], counts: tuple[float, ...]) -> tuple[tuple[s.Stmt, ...], tuple[float, ...]]:
+    """The ifs and matches, with what the profile says, and the counts in the order of the new
+    body (`blocks` numbers it again: a turned-around if swaps its two sides):
     - a then that (almost) never runs is placed as under @cold, after the function: the path
-      that runs goes straight on, without jumping over it at each pass;
+      that runs goes straight on, without jumping over it at each pass; a rare else, the same,
+      the test turned around (the opposite comparison, as `!(a < b)` is read);
+    - an arm of a match (almost) never run, after the function too; the compares of a match
+      without table test the arms that run most first;
     - a simple condition gets the share of times it held, as a measured @branch(taken): the
       simulator uses it only where its data cannot decide the branch (sim/interp.py)."""
     k = 0
 
-    def visit(stmts: tuple[s.Stmt, ...], reach: float) -> tuple[s.Stmt, ...]:
+    def visit(stmts: tuple[s.Stmt, ...], reach: float) -> tuple[tuple[s.Stmt, ...], list[float]]:
         nonlocal k
         out: list[s.Stmt] = []
+        order: list[float] = []
         for st in stmts:
             new = st
             match st:
                 case s.If(cond=cond, then=then, orelse=orelse, profile=profile, cold=cold):
                     k += 1
                     runs = counts[k]
-                    then = visit(then, runs)
+                    then, inside = visit(then, runs)
+                    sides = [runs, *inside]
                     total = reach
                     if orelse:
                         k += 1
-                        total = runs + counts[k]
-                        orelse = visit(orelse, counts[k])
+                        other = counts[k]
+                        total = runs + other
+                        orelse, inside = visit(orelse, other)
+                        sides += [other, *inside]
                     changes: dict[str, object] = {"then": then, "orelse": orelse}
+                    share = min(1.0, runs / total) if total > 0 else None
                     if total > 0 and not cold and runs <= total * RARE and not _exits(st):
                         changes["cold"] = True
-                    if total > 0 and profile is None and isinstance(cond, s.Cond):
-                        changes["profile"] = s.BranchProfile(taken=min(1.0, runs / total), measured=True)
+                    elif (
+                        orelse
+                        and total > 0
+                        and not cold
+                        and runs > total * RARE
+                        and total - runs <= total * RARE
+                        and isinstance(cond, s.Cond)
+                        and profile is None
+                    ):  # the else is the rare side: the opposite test, the else placed as @cold
+                        changes = {"cond": dataclasses.replace(cond, op=NEGATED[cond.op]), "then": orelse,
+                                   "orelse": then, "cold": True}  # fmt: skip
+                        share = 1 - share if share is not None else None
+                        then_part = 1 + len(_inner(then))
+                        sides = sides[then_part:] + sides[:then_part]
+                    if share is not None and profile is None and isinstance(cond, s.Cond):
+                        changes["profile"] = s.BranchProfile(taken=share, measured=True)
                     new = dataclasses.replace(st, **changes)  # type: ignore[arg-type]
+                    order += sides
                 case s.Match(arms=arms):
                     done = []
                     for a in arms:
                         k += 1
-                        done.append(dataclasses.replace(a, body=visit(a.body, counts[k])))
+                        runs = counts[k]
+                        rare = reach > 0 and runs <= reach * RARE
+                        body_, inside = visit(a.body, runs)
+                        done.append(dataclasses.replace(a, body=body_, runs=runs, cold=rare))
+                        order += [runs, *inside]
                     new = dataclasses.replace(st, arms=tuple(done))
                 case s.Loop(body=inner, latch=latch):
                     k += 1
-                    new = dataclasses.replace(st, body=visit(inner, counts[k]), latch=visit(latch, counts[k]))
+                    runs = counts[k]
+                    inner, inside = visit(inner, runs)
+                    latch, after = visit(latch, runs)
+                    new = dataclasses.replace(st, body=inner, latch=latch)
+                    order += [runs, *inside, *after]
                 case _:
                     pass
             out.append(new)
-        return tuple(out)
+        return tuple(out), order
 
-    return visit(body, counts[0] if counts else 0.0)
+    if not counts:
+        return body, counts
+    done, order = visit(body, counts[0])
+    return done, (counts[0], *order)
+
+
+def _inner(body: tuple[s.Stmt, ...]) -> list[int]:
+    return [k for k, _, _ in blocks(body)]
 
 
 def _exits(st: s.If) -> bool:
@@ -386,5 +426,6 @@ def apply(module: s.Module, target: str) -> tuple[s.Module, list[tuple[int, str,
             continue
         calls = float(counts[0]) or 1.0
         per_call = tuple(float(c) / calls for c in counts)
-        functions.append(dataclasses.replace(f, counts=per_call, body=annotate(f.body, per_call)))
+        body, per_call = annotate(f.body, per_call)
+        functions.append(dataclasses.replace(f, counts=per_call, body=body))
     return dataclasses.replace(module, functions=functions), errors

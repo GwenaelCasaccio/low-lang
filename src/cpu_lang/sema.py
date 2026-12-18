@@ -870,7 +870,16 @@ def _lower_match(fn: _Fn, stmt: s.Match) -> list[IrNode]:
     out: list[IrNode] = list(exprs.lower_match_dispatch(fn, stmt, labels, end, f"{base}_table"))
     mark_dispatch(out)
     thread = fn.threads.pop(id(stmt), None)
+    away = {j for j, arm in enumerate(stmt.arms) if arm.cold and thread is None}  # rare (pgo.py): after the function
+    inline = [j for j in range(len(stmt.arms)) if j not in away]
     for j, (arm, label) in enumerate(zip(stmt.arms, labels, strict=True)):
+        if j in away:
+            block: list[IrNode] = [IrLabel(label), *_lower_block(fn, arm.body)]
+            if not (isinstance(block[-1], IrInstr) and block[-1].mnemonic in {"jmp", "ret"}):
+                block.append(IrInstr("jmp", (LabelOp(end),), arm.line, "jmp <retour du bras rare>"))
+            block.append(IrLabel(f"{label}_end"))
+            fn.cold_blocks.append(block)
+            continue
         out.append(IrLabel(label))
         body = _lower_block(fn, arm.body)
         out += body
@@ -880,7 +889,7 @@ def _lower_match(fn: _Fn, stmt: s.Match) -> list[IrNode]:
             mark_dispatch(tail)
             out += tail
             continue
-        final = j == len(stmt.arms) - 1  # the last arm falls through to the end
+        final = j == (inline[-1] if inline else -1)  # the last arm on the way falls through to the end
         if not final and not (isinstance(last, IrInstr) and last.mnemonic in {"jmp", "ret"}):
             out.append(IrInstr("jmp", (LabelOp(end),), arm.line, "jmp <fin du match>", dispatch_part=True))
     out.append(IrLabel(end))

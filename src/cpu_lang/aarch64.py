@@ -1777,10 +1777,24 @@ class _Fn:
                 default = next((lb for arm, lb in zip(arms, targets, strict=True) if not arm.values), end)
                 start = len(self.out)
                 origin = f"match ({value})" + (" ; supposé parmi les bras, sans borne" if st.assume else "")
-                self.dispatch(value, cases, default, origin, lower=st.lower, assume=st.assume)
+                rank = {v.value: arm.runs for arm in arms for v in arm.values if isinstance(v, s.Imm)}
+                self.dispatch(value, cases, default, origin, lower=st.lower, assume=st.assume,
+                              rank=rank if any(r is not None for r in rank.values()) else None)  # fmt: skip
                 mark_dispatch(self.out, start)
                 shared = self.tables[-1] if self.out[-1].table is not None else None  # type: ignore[union-attr]
                 for k, (arm, label) in enumerate(zip(arms, targets, strict=True)):
+                    if arm.cold and id(st) not in self.threads:  # rare (pgo.py): after the function
+                        hot, self.out = self.out, []
+                        self.place(label)
+                        self.block(arm.body)
+                        last = self.out[-1] if self.out else None
+                        if not (isinstance(last, IrInstr) and last.mnemonic in {"b", "ret"}):
+                            self.emit("b", LabelOp(end))
+                        self.place(f"{label}_end")
+                        self.cold_blocks.append(self.out)
+                        self.out = hot
+                        self.forget_addresses()
+                        continue
                     self.place(label)
                     self.block(arm.body)
                     start = len(self.out)
@@ -1994,7 +2008,8 @@ class _Fn:
 
     def dispatch(self, value: s.Expr, cases: dict[int, str], default: str, origin: str, *,
                  handler: bool = False, table: JumpTable | None = None, base: str | None = None,
-                 lower: str | None = None, assume: bool = False) -> None:  # fmt: skip
+                 lower: str | None = None, assume: bool = False,
+                 rank: dict[int, float | None] | None = None) -> None:  # fmt: skip
         """To cases[v], else to default (`assume`: `match assume`, no other value comes, #264).
         Dense values (at least MIN_TABLE, the span at most twice their number): a table of 32-bit
         offsets and one indirect jump (br), as gcc builds it; otherwise cmp / b.eq for each value.
@@ -2048,8 +2063,8 @@ class _Fn:
                     f"{exprs.tree_compares(len(cases))} comparaison(s) au plus]"
                 )
                 tree(sorted(cases))
-            else:
-                chain(sorted(cases))
+            else:  # pgo.py: the values of the arms run most first
+                chain(sorted(cases, key=lambda k: -(rank.get(k) or 0.0)) if rank else sorted(cases))
             self.release(v)
             return
         entries = exprs.masked_entries(value)

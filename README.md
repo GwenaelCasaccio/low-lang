@@ -2286,7 +2286,12 @@ Le profil sert aussi à deux autres choses :
   comme sous `@cold`, après la fonction : le chemin qui tourne va tout droit, sans sauter
   par-dessus à chaque passage. Sur std.json, 74 blocs sont placés ainsi (12 étaient écrits
   `@cold`). Moyenne géométrique du banc DOM : 156,5 sur l'E-core et 95,0 sur le P-core (158,6 et
-  99,5 avec les seuls poids).
+  99,5 avec les seuls poids). Quand c'est le `else` qui est rare, la comparaison est retournée
+  (comme `!(a < b)` se lit) et l'`else` part après la fonction. Le bras d'un `match` qui ne
+  s'exécute presque jamais aussi.
+- **Ordre des comparaisons d'un `match`.** Sans table de sauts (valeurs dispersées,
+  `lower(chain)`), les valeurs sont comparées une à une : avec un profil, celles des bras qui
+  s'exécutent le plus d'abord (`les plus fréquentes d'abord (profil)` dans l'assembleur).
 - **Branchements que le simulateur ne peut pas suivre.** Chaque condition simple porte la part
   des fois où elle a été vraie (`(pgo : 40%)` dans le rapport). Le simulateur s'en sert seulement
   là où ses données ne décident pas le branchement (un tableau dont le contenu n'est pas décrit) :
@@ -2299,6 +2304,18 @@ lit pas les champs laissés à leur valeur par défaut : un champ ajouté à la 
 ne rend pas les profils périmés. Un profil n'est
 jamais appliqué à un code qu'il n'a pas mesuré. Avec `--overflow-check`, le profil du fichier
 n'est pas lu (le corps des fonctions change) ; ceux des modules importés le sont.
+
+`mise run json-profile` (`bench/json/pgo.sh`) refait celui de std.json sur les deux cibles, à
+partir du corpus du banc : à lancer après toute modification de `json.cl`.
+
+**Le profil vaut ce que vaut l'entrée qui l'a fait.** Pour std.json, il se généralise : fait sur
+une moitié du corpus, il donne sur l'autre moitié le même gain que fait sur tout le corpus (de
++3,4 à +6,2 % sur l'E-core, de +4,4 à +5,4 % sur le P-core, contre +3,4 à +6,2 % et +4,5 à +5,2 %
+quand la moitié mesurée a servi). Pour un interpréteur, non : le profil de `examples/luavm.cl`
+dépend du programme Lua lu. Appris sur `fib` ou `loop`, il accélère `loop` de 17 à 18 % sur
+l'E-core ; appris sur `sieve`, il ralentit `loop` de 11 % sur le P-core (600 millions
+d'instructions de plus : `tags` et `x`, lus à chaque instruction Lua de `loop`, passent en pile).
+Aucun profil n'est livré pour `luavm`.
 
 ### `@inline` : recopier une fonction à la place de ses appels
 

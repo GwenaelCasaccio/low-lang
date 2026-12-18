@@ -72,6 +72,10 @@ run = [
     "uv run cpu-lang sim examples/frontend.cl --no-strict -t 0 --uarch gracemont",
 ]
 
+[tasks.json-profile]
+description = "Refait le profil de std.json (src/cpu_lang/lib/std/json.profile) sur les deux cibles, après toute modification de std.json"
+run = "bash bench/json/pgo.sh"
+
 [tasks.std-contre-c]
 description = "Mesure la std contre C sur les cœurs de la machine, et régénère docs/std-contre-c.md (#274)"
 run = [
