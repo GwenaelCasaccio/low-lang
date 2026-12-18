@@ -612,6 +612,17 @@ fn _json_hex_of(c: u64) -> u64 {
     return 255
 }
 
+// Le chiffre hexadécimal c, décalé de s bits ; pas un chiffre : 4294901760 (des bits au-dessus de
+// 65535, que le OR des quatre garde)
+@comptime
+fn _json_hex_at(c: u64, s: u64) -> u64 {
+    var h: u64 = _json_hex_of(c)
+    if (h > 15) {
+        return 4294901760
+    }
+    return h << s
+}
+
 // 1 : cet octet peut suivre un nombre ou un mot
 @comptime
 fn _json_ends_of(c: u64) -> u64 {
@@ -625,7 +636,10 @@ fn _json_ends_of(c: u64) -> u64 {
 }
 
 const _JSON_ESCAPE: [u8; 256] = |i| _json_escape_of(i)
-const _JSON_HEX: [u8; 256] = |i| _json_hex_of(i)
+const _JSON_HEX12: [u32; 256] = |i| _json_hex_at(i, 12)
+const _JSON_HEX8: [u32; 256] = |i| _json_hex_at(i, 8)
+const _JSON_HEX4: [u32; 256] = |i| _json_hex_at(i, 4)
+const _JSON_HEX0: [u32; 256] = |i| _json_hex_at(i, 0)
 const _JSON_ENDS: [u8; 256] = |i| _json_ends_of(i)
 
 @inline
@@ -698,20 +712,20 @@ fn _json_special(src: ptr<u8>, dst: ptr<u8>) -> (u64, u64) for aarch64 {
     return (q, b)
 }
 
-// Quatre chiffres hexadécimaux ; 65536 ou plus si l'un n'en est pas un
+// Quatre chiffres hexadécimaux ; 65536 ou plus si l'un n'en est pas un (des tables déjà décalées,
+// comme simdjson : quatre lectures et trois OR)
+@inline
 fn _json_hex4(p: ptr<u8>) -> u64 {
-    var a: u64 = u64(_JSON_HEX[p[0]])
-    var b: u64 = u64(_JSON_HEX[p[1]])
-    var c: u64 = u64(_JSON_HEX[p[2]])
-    var d: u64 = u64(_JSON_HEX[p[3]])
-    if ((a | b | c | d) > 15) {
-        return 65536
-    }
-    return (a << 12) | (b << 8) | (c << 4) | d
+    var h: u64 = u64(_JSON_HEX12[p[0]])
+    h |= u64(_JSON_HEX8[p[1]])
+    h |= u64(_JSON_HEX4[p[2]])
+    h |= u64(_JSON_HEX0[p[3]])
+    return h
 }
 
 // \uXXXX en src, ou deux de suite pour un caractère au-delà de U+FFFF : les octets lus (6 ou 12) et
 // écrits ; 0 lu : refusé
+@inline
 fn _json_unicode(src: ptr<u8>, dst: ptr<u8>) -> (u64, u64) {
     var c: u64 = _json_hex4(&src[2])
     if (c >= 65536) {
@@ -767,21 +781,32 @@ fn _json_string(src: ptr<u8>, dst: ptr<u8>, last: u64, hop: u64) -> u64 {
             var k: u64 = _json_first(b)
             src = &src[k]
             dst = &dst[k]
-            if (src[1] == 'u') {
-                var (read: u64, wrote: u64) = _json_unicode(src, dst)
-                if (read == 0) {
-                    return 0
+            // les échappements qui se suivent (\u3010\u30a2...) : l'un après l'autre, sans classer un
+            // bloc à chaque fois ; avant last, les 12 octets d'un échappement se lisent sans risque
+            var again: u64 = 1
+            while (again != 0) {
+                if (src[1] == 'u') {
+                    var (read: u64, wrote: u64) = _json_unicode(src, dst)
+                    if (read == 0) {
+                        return 0
+                    }
+                    src = &src[read]
+                    dst = &dst[wrote]
+                } else {
+                    var c: u8 = _JSON_ESCAPE[src[1]]
+                    if (c == 0) {
+                        return 0
+                    }
+                    dst[0] = c
+                    src = &src[2]
+                    dst = &dst[1]
                 }
-                src = &src[read]
-                dst = &dst[wrote]
-            } else {
-                var c: u8 = _JSON_ESCAPE[src[1]]
-                if (c == 0) {
-                    return 0
+                again = 0
+                if (u64(src) <= last) {
+                    if (src[0] == 92) {
+                        again = 1
+                    }
                 }
-                dst[0] = c
-                src = &src[2]
-                dst = &dst[1]
             }
         }
     }
@@ -2081,6 +2106,60 @@ test "la bande d'un petit texte" {
     assert(w == (125 << 56) | 1)
     w = _json_word_of(s, 13)
     assert(w == 114 << 56)
+}
+
+// La chaîne du mot k de la bande de s a-t-elle les n octets de want ?
+fn _json_text_is(s: slice<u8>, k: u64, want: ptr<u8>, n: u64) -> bool {
+    var h: Heap
+    var ok: bool = heap_init(&h, 1 << 24)
+    var d: JsonDoc
+    json_init(&d)
+    var r: Result<u64, JsonError> = json_parse(&d, &h, s)
+    var same: bool = r.tag == Result.Ok
+    if (same) {
+        var at: u64 = d.tape[k] & 4294967295
+        var size: ptr<u32> = ptr<u32>(u64(d.text) + at)
+        same = u64(size[0]) == n
+        var i: u64 = 0
+        while (same && i < n) {
+            same = d.text[at + 4 + i] == want[i]
+            i += 1
+        }
+    }
+    json_free(&d, &h)
+    return same
+}
+
+const _JSON_RUN: [u8; 7] = [195, 169, 10, 227, 128, 144, 92]          // é \n 【 \\
+const _JSON_PAIR: [u8; 7] = [195, 169, 240, 159, 152, 128, 65]        // é, une paire, A
+
+test "des échappements à la suite" {
+    assert(_json_text_is("[\"\\u00e9\\n\\u3010\\\\\"]", 2, _JSON_RUN, 7))
+    assert(_json_text_is("[\"\\u00e9\\ud83d\\ude00\\u0041\"]", 2, _JSON_PAIR, 7))
+    var w: u64 = _json_word_of("[\"\\u00e9\\q\"]", 0)               // refusé après un bon
+    assert(w == 106)
+    w = _json_word_of("[\"\\u00e9\\u12G4\"]", 0)
+    assert(w == 106)
+    // quarante é au bout d'un long texte : les derniers se lisent dans la copie, après last
+    var text: [u8; 300]
+    var e: [u8; 80]
+    text[0] = '['
+    text[1] = '"'
+    var i: u64 = 0
+    while (i < 40) {
+        text[2 + 6 * i] = 92
+        text[3 + 6 * i] = 'u'
+        text[4 + 6 * i] = '0'
+        text[5 + 6 * i] = '0'
+        text[6 + 6 * i] = 'e'
+        text[7 + 6 * i] = '9'
+        e[2 * i] = 195
+        e[2 * i + 1] = 169
+        i += 1
+    }
+    text[242] = '"'
+    text[243] = ']'
+    assert(_json_text_is(slice(&text[0], 244), 2, &e[0], 80))
 }
 
 test "les erreurs de l'étage 2" {
