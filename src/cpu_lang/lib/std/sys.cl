@@ -136,3 +136,25 @@ fn sys_exit_group(code: i32) -> i64 for x86_64 {
 fn sys_exit_group(code: i32) -> i64 for aarch64 {
     return syscall(94, code)
 }
+
+// futex : attendre que *addr change (FUTEX_WAIT : seulement s'il vaut encore val), réveiller
+// (FUTEX_WAKE : au plus val threads) ; timeout : 0, sans limite
+const FUTEX_WAIT = 0
+const FUTEX_WAKE = 1
+
+fn sys_futex(addr: ptr<u32>, op: i32, val: u32, timeout: ptr<i64>) -> i64 for x86_64 {
+    return syscall(202, addr, op, val, timeout)
+}
+
+fn sys_futex(addr: ptr<u32>, op: i32, val: u32, timeout: ptr<i64>) -> i64 for aarch64 {
+    return syscall(98, addr, op, val, timeout)
+}
+
+// gettid : l'identifiant du thread qui appelle
+fn sys_gettid() -> i64 for x86_64 {
+    return syscall(186)
+}
+
+fn sys_gettid() -> i64 for aarch64 {
+    return syscall(178)
+}

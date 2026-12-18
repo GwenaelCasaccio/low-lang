@@ -82,6 +82,9 @@ def _asserts(node: object) -> dict[int, str]:
     return found
 
 
+HARNESS = "(harness)"  # the functions the test harness gives (tests.cl), not the libc's
+
+
 def with_tests(module: s.Module) -> tuple[s.Module, dict[int, str]]:
     """The module with one function per test (and without its `main`), and the asserts by line."""
     functions = [_assumed(f) for f in module.functions if f.name != "main"]
@@ -90,11 +93,15 @@ def with_tests(module: s.Module) -> tuple[s.Module, dict[int, str]]:
         functions.append(s.Function(f"{PREFIX}{k}", (), body, t.line, ret="u64"))
     # bounds(check): the harness says which line, which index, which length (slices.py)
     params = tuple(s.Param(n, "u64", 0) for n in ("line", "index", "length"))
-    bounds = s.Function("cl_bounds", params, (), 0, ret="noreturn", extern=True)
+    bounds = s.Function("cl_bounds", params, (), 0, ret="noreturn", extern=True, module=HARNESS)
     pair = tuple(s.Param(n, "u64", 0) for n in ("line", "first", "other"))
-    lengths = s.Function("cl_lengths", pair, (), 0, ret="noreturn", extern=True)  # zip(a, b): a.len != b.len
+    lengths = s.Function(
+        "cl_lengths", pair, (), 0, ret="noreturn", extern=True, module=HARNESS
+    )  # zip(a, b): a.len != b.len
     shape = tuple(s.Param(n, "u64", 0) for n in ("line", "what", "a", "b"))
-    shapes = s.Function("cl_shape", shape, (), 0, ret="noreturn", extern=True)  # chunks, compact: a length
+    shapes = s.Function(
+        "cl_shape", shape, (), 0, ret="noreturn", extern=True, module=HARNESS
+    )  # chunks, compact: a length
     externs = [*module.externs, bounds, lengths, shapes]
     return dataclasses.replace(module, functions=functions, externs=externs), _asserts(module.tests)
 

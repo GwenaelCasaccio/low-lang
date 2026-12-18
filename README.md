@@ -3811,6 +3811,41 @@ le signale, sans coût simulé. Une donnée sur la ligne voisine (`apart`, `m[8]
 plus lente que dans un autre tampon (`by_2`) : le préchargeur d'Intel apparie les lignes par
 128 o, ce qui n'est pas simulé.
 
+### Threads : `scope { spawn(stack = N) f(...) }`
+
+`examples/threads.cl` (#190). Un programme sans libc crée ses threads lui-même :
+
+```
+scope {
+    spawn(stack = 16384) partial(a, q, &parts[0])      f tourne dans un thread à lui
+    spawn(stack = 16384) partial(&a[q], q, &parts[1])
+}                                                       ici, les deux threads sont finis
+return parts[0] + parts[1]
+```
+
+`spawn` ne rend rien et `f` non plus : ses résultats passent par des pointeurs. À la fin du
+`scope`, et à chaque sortie (`return`, `break`), chaque thread du scope est attendu : aucun ne
+lui survit, et rien de ce qu'il écrit ne se lit avant. `cpu-lang expand` montre ce que deviennent
+`scope` et `spawn` : des appels à `std.thread` (`import std.thread`) et un `defer`.
+
+- **La pile** : `stack = N` est obligatoire, aucune taille n'est choisie à ta place. `mmap` donne
+  N octets (arrondis à la page) sous une page de garde : un débordement s'arrête là (SIGSEGV),
+  sans écraser autre chose. Le compilateur calcule la pile de `f` et de ce qu'il appelle (adresse
+  de retour, registres sauvegardés, cadre, zone rouge), l'écrit en tête de `__spawn_f` dans
+  l'assembleur, et refuse un N trop petit. Une récursion ou un appel par pointeur : un
+  avertissement dit que N n'est pas vérifié.
+- **La création** : `clone3` (ou `clone`, si le noyau ou qemu-user répond ENOSYS), dont le
+  compilateur écrit le code (`cl_spawn`) : le thread repart sur sa pile, y prend `f` et ses six
+  arguments au plus (des entiers ou des pointeurs), appelle `f`, puis sort (`exit`, lui seul).
+- **L'attente** : le noyau écrit 0 dans l'identifiant du thread qui sort et réveille qui l'attend
+  (`CLONE_CHILD_CLEARTID`, futex) : aucune attente active. Puis `munmap` rend la pile.
+- **Le coût** : environ 11 µs pour créer puis attendre un thread sur un P-core (i7-1260P,
+  `./threads`). Un `spawn` dont la fonction n'a ni boucle ni appel le signale : elle coûte moins
+  que son thread.
+- **Refusé** : un `spawn` hors d'un `scope` ; un programme qui appelle la libc (son état, `errno`
+  ou `malloc`, n'existerait pas dans le thread) ; une fonction qui rend une valeur ; plus de six
+  arguments, ou un `f32` ; une option inconnue.
+
 ### Ce que les cœurs partagent : L3, DRAM, SMT
 
 `examples/scaling.cl`. Chaque cœur lit son propre tampon (`a.stride`) : pas de ligne commune,

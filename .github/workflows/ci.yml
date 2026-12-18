@@ -122,9 +122,9 @@ jobs:
           grep -q "CPU part.*0xd49" /proc/cpuinfo \
             || echo "::warning::ce runner n'est pas un Neoverse N2 : mesures montrées, contrats vs_c non vérifiés"
       - run: uv sync --locked
-      - name: Tests de vm.cl, regvm.cl, vec128.cl, search.cl (NEON), atomics.cl, locks.cl (LSE), hot.cl et luavm.cl, compilés et exécutés nativement
+      - name: Tests de vm.cl, regvm.cl, vec128.cl, search.cl (NEON), atomics.cl, locks.cl (LSE), hot.cl, luavm.cl et threads.cl (clone3), compilés et exécutés nativement
         run: |
-          for f in vm regvm vec128 search atomics locks hot luavm; do
+          for f in vm regvm vec128 search atomics locks hot luavm threads; do
             uv run cpu-lang test "examples/$f.cl" --target aarch64
           done
       - name: Mesure (cntvct_el0) contre le simulateur du N2

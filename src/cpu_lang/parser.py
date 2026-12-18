@@ -780,6 +780,18 @@ class _ToSyntax(Transformer[Token, s.Module]):
     def section(self, meta: Meta, ch: list[s.Stmt | list[s.Stmt]]) -> tuple[tuple[s.Stmt, ...], int]:
         return self.block(meta, ch), meta.end_line
 
+    def scope_stmt(self, meta: Meta, ch: list[Any]) -> s.Scope:
+        return s.Scope(ch[0], meta.line, meta.end_line)
+
+    def spawn_opt(self, meta: Meta, ch: list[Any]) -> tuple[str, s.Expr]:
+        return str(ch[0]), ch[1]
+
+    def spawn_stmt(self, meta: Meta, ch: list[Any]) -> s.Spawn:
+        *options, call = ch
+        if not isinstance(call, s.CallStmt) or call.call.mode is not None:
+            raise ParseError("spawn : suivi d'un appel, spawn(stack = 65536) f(a, &x)", meta.line, meta.column)
+        return s.Spawn(call.call, tuple(options), meta.line)
+
     def defer_stmt(self, meta: Meta, ch: list[Any]) -> s.Defer:
         return s.Defer(ch[0], meta.line)
 

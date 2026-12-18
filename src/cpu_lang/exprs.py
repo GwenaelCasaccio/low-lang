@@ -924,6 +924,19 @@ def is_syscall(f: s.Function | None) -> bool:
     return f is not None and f.extern and f.name == "syscall" and f.module == "(builtin)"
 
 
+# cl_spawn(args) -> i64: clone3 (#190), declared by sema.front when a function calls it (std.thread
+# does). Its code is written by the compiler after the functions (codegen.spawn_code): the child
+# returns from the system call on its own stack, takes the function and its six arguments from
+# there, calls it, then exits; the parent gets the thread's id, or -errno. A call like another,
+# to a function of the program, not of the libc.
+CL_SPAWN = s.Function("cl_spawn", (s.Param("args", "ptr<u64>", 0),), (), 0, ret="i64", extern=True, module="(builtin)")
+
+
+def is_builtin(f: s.Function | None) -> bool:
+    """syscall, cl_spawn: given by the compiler, not by the libc."""
+    return f is not None and f.extern and f.module == "(builtin)"
+
+
 def _variadic_params(low: Lowerer, call: s.FnCall, fixed: int, line: int) -> tuple[s.Param, ...]:
     """The arguments after the `...` of a variadic function, typed by themselves: a constant is
     an i64, a variable its type. Like C, a float goes as an f64 (no f32: write f64(x))."""
@@ -4594,7 +4607,10 @@ def lower_call(
                     low.emit("xor", RegOp("eax"), RegOp("eax"))
             results = results_of(callee.ret)
             label = LabelOp(
-                call.fn, callee.extern, noreturn=callee.ret == NORETURN, results=tuple(results) if results else ()
+                call.fn,
+                callee.extern and not is_builtin(callee),
+                noreturn=callee.ret == NORETURN,
+                results=tuple(results) if results else (),
             )
             if target_op is not None:
                 ir = IrInstr("call", (target_op,), line, f"call {call.fn}", origin=f"{origin}  [appel indirect]")
