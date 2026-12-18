@@ -146,6 +146,12 @@ class Uarch:
     # global history lengths (conditional outcomes) of the TAGE model's tagged tables; () the
     # predictor's default (5, 15, 44, 130). The longest bounds the period of a pattern it learns
     tage_histories: tuple[int, ...] = ()
+    # a call repeated with the same data (bench, profile): the outcomes of a branch run up to
+    # `repeat_memory` times per call are learned whole, whatever their pattern (a random array:
+    # the real predictors keep far more than the TAGE model); beyond, the share (memory / m) **
+    # `repeat_falloff` of them. 0: only what the TAGE model learns
+    repeat_memory: int = 0
+    repeat_falloff: float = 1.0
     imm_fold_ports: frozenset[int] = frozenset()
     decode_width: int = 4  # legacy decoders: instructions/cycle
     fetch_bytes: int = 16  # legacy decode: bytes fetched per cycle (aligned window)
