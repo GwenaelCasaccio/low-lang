@@ -2368,7 +2368,8 @@ def _register_choice(
         return None
     allowed: set[str] = set()
     for fp, names in classes.items():
-        ranked = sorted(names, key=lambda n: (n not in f.hot, -weight.get(n, 0.0), order[n]))
+        first = {*f.hot, *(v.name for v in f.regs)}  # @hot, the copies of a @regs block
+        ranked = sorted(names, key=lambda n: (n not in first, -weight.get(n, 0.0), order[n]))
         allowed |= set(ranked[: len(FP_SAVED) if fp else gprs])
     return allowed
 
@@ -2404,9 +2405,9 @@ def _check_in_register(f: s.Function, fn: _Fn) -> list[tuple[int, str]]:
                     f"les {len(used)} registres {kind} ({pool}) vont aux plus utilisées (une occurrence pèse "
                     f"8^profondeur de boucle, @hot d'abord) : {', '.join(same)}"
                 )
-            out.append((c.line, f"{label} : '{name}' en pile ([sp + {fn.slot(home)}]) : {why}"))
+            out.append((c.line, f"{label} : '{c.written}' en pile ([sp + {fn.slot(home)}]) : {why}"))
         elif name in fn.vec_spill:
-            out.append((c.line, f"{label} : '{name}' sauvée en pile autour de chaque appel "
+            out.append((c.line, f"{label} : '{c.written}' sauvée en pile autour de chaque appel "
                                 f"([sp + {fn.vec_spill[name]}]) : aucun registre v ne survit entier à un appel "
                                 "(AAPCS64 : seules les moitiés basses de v8 à v15)"))  # fmt: skip
     return out

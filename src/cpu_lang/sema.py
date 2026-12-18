@@ -23,6 +23,7 @@ from cpu_lang import (
     isa,
     opt,
     products,
+    regsplit,
     stacks,
     structvars,
     tailcall,
@@ -814,6 +815,17 @@ def _cond_jumps(
     return out
 
 
+def _no_move(fn: _Fn, st: s.Stmt) -> bool:
+    """`a = b` with a and b in the same register: nothing to do."""
+    if not (isinstance(st, s.Assign) and st.op == "" and isinstance(st.target, s.Name)):
+        return False
+    if not isinstance(st.value, s.Name):
+        return False
+    a, b = fn.alloc.registers.get(st.target.ident), fn.alloc.registers.get(st.value.ident)
+    info_a, info_b = (reg_info(a) if a else None), (reg_info(b) if b else None)
+    return info_a is not None and info_b is not None and info_a.canonical == info_b.canonical
+
+
 def _lower_if(fn: _Fn, stmt: s.If) -> list[IrNode]:
     """if (a op b) { then } else { orelse }  ->  cmp a, b ; j!op else ; then ; jmp end ; else: orelse ; end:"""
     k = fn.if_count
@@ -822,10 +834,11 @@ def _lower_if(fn: _Fn, stmt: s.If) -> list[IrNode]:
     c = normalize(stmt.cond)
     if stmt.profile is not None and not isinstance(c, s.Cond):
         fn.error(stmt.line, "@branch s'applique à une comparaison simple (pas à && / ||)")
-    if not stmt.orelse and len(stmt.then) == 1 and isinstance(stmt.then[0], (s.Break, s.Continue)) and fn.loop_stack:
+    alone = [st for st in stmt.then if not _no_move(fn, st)]  # the copies back of a @regs block, coalesced
+    if not stmt.orelse and len(alone) == 1 and isinstance(alone[0], (s.Break, s.Continue)) and fn.loop_stack:
         # if (c) { break }: one conditional jump to the exit (or to the test), not a jump over a jmp
         exits = fn.loop_stack[-1]
-        if isinstance(stmt.then[0], s.Break):
+        if isinstance(alone[0], s.Break):
             exits.end_used = True
             target, word = exits.end, "break"
         else:
@@ -1021,6 +1034,11 @@ class RegisterClaim:
     line: int
     label: str  # "@expect(in_register(pc, op))" or "@hot(pc, op)": how the messages start
     name: str
+    shown: str = ""  # a @regs block: the variable as written (`name` is its copy for the block)
+
+    @property
+    def written(self) -> str:
+        return self.shown or self.name
 
 
 def in_register_names(f: s.Function) -> tuple[list[RegisterClaim], list[tuple[int, str]]]:
@@ -1043,6 +1061,7 @@ def in_register_names(f: s.Function) -> tuple[list[RegisterClaim], list[tuple[in
                 errors.append((line, f"{label} : '{name}' est un tableau : il vit en mémoire"))
             else:
                 claims.append(RegisterClaim(line, label, name))
+    claims += [RegisterClaim(v.line, v.label, v.name, v.shown) for v in f.regs]  # checked by regsplit.py
     return claims, errors
 
 
@@ -1090,9 +1109,9 @@ def check_in_register(f: s.Function, alloc: exprs.Allocation) -> list[tuple[int,
             d = alloc.spills[c.name]
             where = f"[rsp {'+' if d >= 0 else '-'} {abs(d)}]"
             why = alloc.why.get(c.name, "")
-            out.append((c.line, f"{c.label} : '{c.name}' évincée en pile ({where})" + (f" : {why}" if why else "")))
+            out.append((c.line, f"{c.label} : '{c.written}' évincée en pile ({where})" + (f" : {why}" if why else "")))
         elif c.name not in alloc.entry_moves:
-            out.append((c.line, f"{c.label} : '{c.name}' n'a pas de registre (type sans registre)"))
+            out.append((c.line, f"{c.label} : '{c.written}' n'a pas de registre (type sans registre)"))
     return out
 
 
@@ -1744,6 +1763,8 @@ def front(module: s.Module, target: Target = X86_64) -> tuple[s.Module, list[Dia
     diags.extend(refused)
     if not any(d.level is Level.ERROR for d in diags):
         module = fields.promote(module)  # v.len of a local struct, in a loop: a variable
+        module, split = regsplit.split(module)  # @regs(v, d): copies of their own in the block
+        diags += [Diagnostic(Level.ERROR, line, msg, file=f.source) for line, msg, f in split]
     return module, diags
 
 
