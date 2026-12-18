@@ -2420,7 +2420,7 @@ def _share(
 ) -> None:
     """fn.shared: the registers of the variables, from their live ranges. Not done (each variable
     then keeps its own) when f has jumps that give no ranges, or a type to refuse (`declare` says it)."""
-    live = exprs.live_ranges(f)
+    live = exprs.live_ranges(f, alias={n: root for n, (root, _) in same.items()})
     kinds: dict[str, Type] = {}
     for name, kind, line in decls:
         if kind.startswith("["):

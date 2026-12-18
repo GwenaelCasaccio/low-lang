@@ -1808,7 +1808,9 @@ def _written_whole(st: s.Instr, kinds: Mapping[str, str]) -> str | None:
     return first.ident if t is not None and (t.cls is RegClass.VEC or t.width >= 32) else None
 
 
-def live_ranges(f: s.Function, noreturn: frozenset[str] = frozenset()) -> LiveRanges | None:
+def live_ranges(
+    f: s.Function, noreturn: frozenset[str] = frozenset(), alias: Mapping[str, str] | None = None
+) -> LiveRanges | None:
     """Where each variable is live, on the statements in order (one position each). A range
     that touches a loop covers the whole loop (the value may come back by the back-edge),
     unless the variable is not used before the loop and, in the loop, is first written by a
@@ -1817,8 +1819,11 @@ def live_ranges(f: s.Function, noreturn: frozenset[str] = frozenset()) -> LiveRa
     that write), it is not read after the loop: then each iteration starts it afresh.
     A `jmp` to a label further down (what @inline makes of a return in a loop) skips statements,
     like a break out of every loop around it: the ranges, intervals of positions, still hold.
-    None when the function has any other jump: every variable is then live everywhere."""
+    None when the function has any other jump: every variable is then live everywhere.
+    `alias` (views.aliases, aarch64): a name -> the variable it stands for, declared nowhere; a
+    read of the name is a read of that variable, which stays live until then."""
     occurrences: dict[str, list[tuple[int, bool, tuple[int, ...]]]] = {}  # (position, pure write, path)
+    alias = alias or {}
     for p in f.params:
         occurrences[p.name] = [(0, True, ())]
     loops: dict[int, tuple[int, int]] = {}  # construct id -> (start, end); ifs have no entry
@@ -1842,6 +1847,8 @@ def live_ranges(f: s.Function, noreturn: frozenset[str] = frozenset()) -> LiveRa
     def touch(names: Iterator[str], *, write: bool = False) -> None:
         for n in names:
             occurrences.setdefault(n, []).append((pos, write, tuple(path)))
+            if n in alias:
+                occurrences.setdefault(alias[n], []).append((pos, False, tuple(path)))
 
     def assign(target: s.Expr, op: str, value: s.Expr) -> None:
         read = set(_names(value))
