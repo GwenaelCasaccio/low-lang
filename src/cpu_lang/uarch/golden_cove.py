@@ -100,6 +100,11 @@ GOLDEN_COVE = Uarch(
     # a branch taken once every P turns of a loop (2 branches per turn): learned up to P = 24,
     # missed once per period from P = 32 (branch-misses); lengths searched to give the same bounds
     tage_histories=(4, 10, 22, 46),
+    # measured (branch-misses, #555): one branch over a random array of n bytes, the array read
+    # again and again; taken 50 %: 0.0004 mispredictions per pass at n = 4096, 0.010 at 8192, 0.37
+    # at 16 384, 0.47 at 65 536; taken 10 %: 0.002, 0.044, 0.076, 0.136
+    repeat_memory=8192,
+    repeat_falloff=2.0,
     imm_fold_limit=1023,
     imm_fold_ports=frozenset({0, 1, 5, 6, 11}),
     # uops_dispatched.port_* (event 0xb2): some counters cover several ports

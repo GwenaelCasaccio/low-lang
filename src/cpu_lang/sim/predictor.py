@@ -29,18 +29,22 @@ def mispredictions(
     *,
     histories: tuple[int, ...] | None = None,
     passes: int = 1,
+    memory: int = 0,
+    falloff: float = 1.0,
 ) -> list[bool]:
     """One flag per outcome (iteration, branch index, taken): True when the prediction was wrong.
     `targets`: outcomes that are indirect jumps (a match), by position -> the entry taken; their
     target is predicted by Indirect (the conditional predictor does not see them). `histories`:
     the global history lengths of TAGE's tagged tables (the core's, default Tage.HISTORIES).
     `passes`: the outcomes seen that many times, the last pass counted (a call repeated with the
-    same data: the predictor learned it during the previous ones)."""
+    same data: the predictor learned it during the previous ones). `memory`, `falloff`: with
+    passes, what the real predictor learns beyond the model, by conditional branch (UArch.repeat_memory)."""
     if passes > 1:
         once = list(outcomes)
         n = len(once)
         again = {k + p * n: v for p in range(passes) for k, v in (targets or {}).items()}
-        return mispredictions(kind, once * passes, history_bits, again, histories=histories)[-n:] if n else []
+        last = mispredictions(kind, once * passes, history_bits, again, histories=histories)[-n:] if n else []
+        return _remembered(once, last, set(targets or ()), memory, falloff) if memory else last
     if kind not in PREDICTORS:
         raise ValueError(f"prédicteur inconnu '{kind}' ({', '.join(PREDICTORS)})")
     targets = targets or {}
@@ -68,6 +72,28 @@ def mispredictions(
         out.append(predicted != taken)
         table[slot] = min(3, table[slot] + 1) if taken else max(0, table[slot] - 1)
         history = ((history << 1) | int(taken)) & mask
+    return out
+
+
+def _remembered(
+    once: list[tuple[int, int, bool]], misses: list[bool], indirect: set[int], memory: int, falloff: float
+) -> list[bool]:
+    """The mispredictions left once the call has been repeated many times: a conditional branch
+    run m times per call keeps the share 1 - min(1, (memory / m) ** falloff) of its own, spread
+    evenly over the call (the first of each stretch kept)."""
+    runs: dict[int, int] = {}
+    for k, (_, idx, _) in enumerate(once):
+        if k not in indirect:
+            runs[idx] = runs.get(idx, 0) + 1
+    kept = {idx: 1 - min(1.0, (memory / m) ** falloff) for idx, m in runs.items()}
+    out = list(misses)
+    acc: dict[int, float] = {}
+    for k, (_, idx, _) in enumerate(once):
+        if not out[k] or k in indirect:
+            continue
+        before = acc.get(idx, 0.0)
+        acc[idx] = before + kept[idx]
+        out[k] = int(acc[idx]) > int(before)
     return out
 
 

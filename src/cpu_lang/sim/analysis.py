@@ -849,6 +849,8 @@ def analyze_loop(
             targets=run.targets,
             histories=ua.tage_histories or None,
             passes=2 if repeated else 1,
+            memory=ua.repeat_memory if repeated else 0,
+            falloff=ua.repeat_falloff,
         )
         by_it: dict[int, list[int]] = {}  # iteration -> occurrence numbers (among its jumps) mispredicted
         seen: dict[int, int] = {}

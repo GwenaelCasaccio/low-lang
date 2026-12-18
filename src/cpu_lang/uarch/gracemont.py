@@ -112,6 +112,10 @@ GRACEMONT = Uarch(
     next_page_prefetch=True,
     # the same loop: learned up to P = 44, missed from P = 48 (lengths searched to give the same bounds)
     tage_histories=(5, 15, 36, 88),
+    # the same measure as Golden Cove's (#555); taken 50 %: 0.004 at n = 4096, 0.039 at 8192, 0.26 at
+    # 16 384, 0.46 at 65 536; taken 10 %: 0.018, 0.029, 0.044, 0.082 (it forgets more slowly)
+    repeat_memory=8192,
+    repeat_falloff=1.0,
     port_names=NAMES,
     port_classes={"alu": ALU, "branch": JUMP, "vector": VECTOR},
     sources=("uops.info (ADL-E)", "Intel, optimization manual (E-core)", "Chips and Cheese, Gracemont"),
