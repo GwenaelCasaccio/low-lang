@@ -1,0 +1,122 @@
+"""Threads running different codes, simulated together (MPMD, #193): sim/mpmd.py."""
+
+from __future__ import annotations
+
+import pytest
+from rich.console import Console
+
+from cpu_lang import parser, sema
+from cpu_lang.bench import mpmd_cores
+from cpu_lang.ir import Level, Program
+from cpu_lang.report import print_mpmd
+from cpu_lang.sim import mpmd
+from cpu_lang.sim.interp import setup
+from cpu_lang.target import AARCH64, X86_64
+from cpu_lang.uarch import UARCHS
+
+from .conftest import EXAMPLES
+
+GOLDEN_COVE, NEOVERSE_N2 = UARCHS["golden_cove"], UARCHS["neoverse_n2"]
+
+
+def _program(source: str, target: str = "x86_64") -> Program:
+    program, diags = sema.analyze(parser.parse(source, base=EXAMPLES), target=X86_64 if target == "x86_64" else AARCH64)
+    assert not [d for d in diags if d.level is Level.ERROR], diags
+    return program
+
+
+def _example(target: str = "x86_64") -> Program:
+    return _program((EXAMPLES / "mpmd.cl").read_text(), target)
+
+
+@pytest.mark.parametrize(("target", "ua"), [("x86_64", GOLDEN_COVE), ("aarch64", NEOVERSE_N2)])
+def test_the_consumer_gets_what_the_producer_wrote(target: str, ua: object) -> None:
+    program = _example(target)
+    fn = program.function("pc")
+    assert fn is not None and mpmd.spawns(fn)
+    data = {"n": 300}
+    r = mpmd.simulate(program, fn, data, ua, mpmd_cores(ua))  # type: ignore[arg-type]
+    regs, _ = setup(fn, data)
+    out = regs["rcx" if target == "x86_64" else "x3"]  # the 4th argument
+    assert r.memory[out] == 3 * sum(range(300))
+    assert [t.function for t in r.threads] == ["pc", "produce", "consume"]
+    assert all(t.end > t.start for t in r.threads)
+    assert r.threads[2].transfers >= 300  # head, at least once per element
+    assert r.cycles >= max(t.end for t in r.threads[1:])  # the scope waits for its threads
+
+
+def test_a_ping_pong_passes_the_line_at_each_turn() -> None:
+    program = _example()
+    fn = program.function("pp")
+    assert fn is not None
+    r = mpmd.simulate(program, fn, {"n": 200}, GOLDEN_COVE, mpmd_cores(GOLDEN_COVE))
+    regs, _ = setup(fn, {"n": 200})
+    assert r.memory[regs["rdi"]] == 2 * 200 - 1
+    assert r.threads[1].transfers >= 199 and r.threads[2].transfers >= 199
+
+
+def test_a_thread_pinned_to_an_e_core_runs_on_its_model() -> None:
+    source = """
+import std.thread
+
+fn work(n: u64, out: ptr<u64>) {
+    var s: u64 = 0
+    for (var i: u64 = 0; i < n; i += 1) {
+        s += i
+    }
+    out[0] = s
+}
+
+@data(n = 100)
+fn two(out: ptr<u64>, n: u64) {
+    scope {
+        spawn(stack = 16384, pin = ecore(*)) work(n, &out[0])
+        spawn(stack = 16384) work(n, &out[8])
+    }
+}
+"""
+    program = _program(source)
+    fn = program.function("two")
+    assert fn is not None
+    r = mpmd.simulate(program, fn, {"n": 100}, GOLDEN_COVE, mpmd_cores(GOLDEN_COVE))
+    assert [t.core for t in r.threads] == ["Golden Cove", "Gracemont", "Golden Cove"]
+    spawn = GOLDEN_COVE.spawn_cycles
+    assert r.threads[1].start == pytest.approx(spawn, abs=100)
+    assert r.threads[2].start == pytest.approx(2 * spawn, abs=200)
+
+
+def test_a_thread_that_waits_forever_is_reported(monkeypatch: pytest.MonkeyPatch) -> None:
+    program = _example()
+    fn = program.function("pc")
+    assert fn is not None
+    monkeypatch.setattr(mpmd, "MAX_STEPS", 20_000)
+    with pytest.raises(mpmd.MpmdError, match="instructions simulées"):
+        mpmd.simulate(program, fn, {"n": 5000}, GOLDEN_COVE, {})
+
+
+def test_the_timeline_shows_each_core() -> None:
+    program = _example()
+    fn = program.function("pc")
+    assert fn is not None
+    r = mpmd.simulate(program, fn, {"n": 100}, GOLDEN_COVE, mpmd_cores(GOLDEN_COVE))
+    console = Console(record=True, width=140)
+    print_mpmd(console, r)
+    text = console.export_text()
+    assert "3 threads simulés ensemble" in text and "produce" in text and "consume" in text
+    assert "▓" in text and "▒" in text  # waiting for a line, the kernel
+
+
+@pytest.mark.parametrize(
+    ("name", "measured", "published"),
+    [
+        # i7-1260P, P-cores, cpu-lang bench examples/mpmd.cl: the gap of #518, published in the example
+        ("pc", 250_000, 0.82),
+        ("pp", 688_000, -0.27),
+    ],
+)
+def test_the_published_gap_holds(name: str, measured: float, published: float) -> None:
+    program = _example()
+    fn = program.function(name)
+    assert fn is not None
+    r = mpmd.simulate(program, fn, dict(fn.data), GOLDEN_COVE, mpmd_cores(GOLDEN_COVE))
+    assert (r.cycles - measured) / measured == pytest.approx(published, abs=0.05)
