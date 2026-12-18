@@ -199,3 +199,55 @@ def test_on_the_machine(tmp_path: Path, target: str) -> None:
     outcomes, diags, _ = testing.run(path, target=target)
     assert not [d for d in diags if "inconnue" in d.message or "avant d'avoir reçu" in d.message]
     assert [o.ok for o in outcomes] == [True, True], outcomes
+
+
+ARITHMETIC = """\
+fn mix(p: ptr<u8>, q: ptr<u8>) {
+    var x: u8x16 = p[0]
+    var c: u8x16 = p[16]
+    var d: u8x16 = x - c
+    var e: u8x16 = d | c
+    var g: u8x16 = e & x
+    var h: u8x16 = g + c
+    var k: u8x16 = h ^ x
+    q[0] = k
+}
+
+test "octets : +, -, &, |, ^ par octet" {
+    var t: [u8; 48]
+    var p: ptr<u8> = ptr<u8>(&t)
+    var i: u64 = 0
+    while (i < 32) {
+        p[i] = u8(i * 37 + 11)
+        i += 1
+    }
+    mix(p, &p[32])
+    i = 0
+    while (i < 16) {
+        var x: u64 = u64(p[i])
+        var c: u64 = u64(p[16 + i])
+        var d: u64 = (x - c) & 255
+        var want: u64 = ((((d | c) & x) + c) & 255) ^ x
+        assert(u64(p[32 + i]) == want)
+        i += 1
+    }
+}
+"""
+
+
+@pytest.mark.parametrize("target", [pytest.param("x86_64", marks=native_x86), pytest.param("aarch64", marks=needs_a64)])
+def test_byte_arithmetic_is_per_byte(tmp_path: Path, target: str) -> None:
+    """x - c on u8x16 is vpsubb, not vsubps (the float form computed something else)."""
+    path = tmp_path / "a.cl"
+    path.write_text(ARITHMETIC)
+    outcomes, diags, _ = testing.run(path, target=target)
+    assert not [d for d in diags if d.level.name == "ERROR"], diags
+    assert [o.ok for o in outcomes] == [True], outcomes
+
+
+def test_bytes_are_not_multiplied_on_x86() -> None:
+    from .conftest import compile_source
+
+    src = "fn g(p: ptr<u8>) {\n    var x: u8x16 = p[0]\n    var d: u8x16 = x * x\n    p[0] = d\n}\n"
+    _, diags = compile_source(src)
+    assert any("pas '*'" in d.message for d in diags), diags

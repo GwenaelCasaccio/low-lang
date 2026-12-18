@@ -2182,6 +2182,8 @@ class Lowerer:
                     raise self.fail("'%' : entiers seulement")
                 if t.name == "bool" and op not in ("", "&", "|", "^"):  # "": p[i] = b
                     raise self.fail(f"bool: seulement &, |, ^ (pas '{op}')")
+                if t.elem == "u8" and t.cls is RegClass.VEC and op not in ("", "+", "-", "&", "|", "^"):
+                    raise self.fail(f"{t.name}: seuls +, -, &, |, ^ (vpaddb, vpsubb, vpand...), pas '{op}'")
                 if t.elem in INT_LANES and op not in ("", "+", "-", "&", "|", "^") and (op, t.elem) != ("*", "i32"):
                     raise self.fail(
                         f"{t.name}: seuls +, -, &, |, ^ (vpaddd, vpsubd, vpand...), et * en i32x8, pas '{op}'"
@@ -3636,6 +3638,8 @@ class Lowerer:
         b = self.vec_source(rhs, memory=True, temps=temps)
         if e.op in s.COMPARISONS:
             self.emit(f"vcmp{self.suffix}", t, a, b, ImmOp(s.COMPARISONS[e.op]))
+        elif self.type.elem == "u8":  # bytes: integer forms (vsubps would subtract floats)
+            self.emit(INT_BITWISE.get(e.op) or ("vpaddb" if e.op == "+" else "vpsubb"), t, a, b)
         elif self.type.elem in INT_LANES and e.op in VEC_BITWISE:  # masks combined: count(x in a if ...)
             self.emit(INT_BITWISE[e.op], t, a, b)
         elif self.type.elem == "i32" and e.op == "*":
