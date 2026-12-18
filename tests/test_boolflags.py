@@ -296,3 +296,63 @@ def test_the_opposites_are_per_target() -> None:
     assert boolflags.OPPOSITE["ge"] == "l" and boolflags.OPPOSITE_A64["ge"] == "lt"
     for table in (boolflags.OPPOSITE, boolflags.OPPOSITE_A64):
         assert all(table[table[c]] == c for c in table)
+
+
+ZERO = """\
+fn one_bit(q: u64, b: u64) -> u64 {
+    if (((q - 1) & b) == 0 && q != 0) {
+        return 1
+    }
+    return 2
+}
+fn sign(a: i64, b: i64) -> u64 {
+    if ((a ^ b) < 0) {
+        return 1
+    }
+    return 2
+}
+fn spin(n: u64) -> u64 {
+    var k: u64 = 0
+    while (1) {
+        k = k + 3
+        if (k >= n) {
+            break
+        }
+    }
+    return k
+}
+
+test "zero" {
+    assert(one_bit(4, 3) == 2)
+    assert(one_bit(4, 4) == 1)
+    assert(one_bit(0, 0) == 2)
+    assert(one_bit(0, 1) == 2)
+    assert(sign(-1, 1) == 1)
+    assert(sign(-1, -1) == 2)
+    assert(sign(1, 1) == 2)
+    assert(spin(7) == 9)
+    assert(spin(0) == 3)
+}
+"""
+
+
+@BOTH
+def test_the_zero_tests_give_the_same_results(tmp_path: Path, target: str) -> None:
+    _run(tmp_path, ZERO, target)
+
+
+def test_and_then_compare_with_zero_takes_the_flags_of_the_and() -> None:
+    """`and r, x ; cmp r, 0`: the and already set ZF and SF as the cmp would."""
+    lines = _asm(ZERO, "x86_64")
+    for name in ("one_bit", "sign"):
+        f = lines[name]
+        made = [k for k, t in enumerate(f) if re.match(r"(and|or|xor) ", t)]
+        assert made, f
+        assert not any(f[k + 1].startswith("cmp ") and f[k + 1].endswith(", 0") for k in made), f
+
+
+def test_while_1_tests_nothing() -> None:
+    """`while (1)` is `1 != 0`: no `mov r, 1 ; cmp r, 0` at the entry nor at the back-edge."""
+    for target in ("x86_64", "aarch64"):
+        f = _asm(ZERO, target)["spin"]
+        assert not any(re.fullmatch(r"mov \w+, (#)?1", t) for t in f), (target, f)

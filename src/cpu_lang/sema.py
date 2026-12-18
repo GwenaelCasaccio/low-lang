@@ -821,6 +821,8 @@ def _lower_if(fn: _Fn, stmt: s.If) -> list[IrNode]:
     c = normalize(stmt.cond)
     if stmt.profile is not None and not isinstance(c, s.Cond):
         fn.error(stmt.line, "@branch s'applique à une comparaison simple (pas à && / ||)")
+    if s.is_always(c) and not stmt.cold and stmt.profile is None:  # `while (1)`'s guard: no test
+        return _lower_block(fn, stmt.then)
     if not stmt.orelse and len(stmt.then) == 1 and isinstance(stmt.then[0], (s.Break, s.Continue)) and fn.loop_stack:
         # if (c) { break }: one conditional jump to the exit (or to the test), not a jump over a jmp
         exits = fn.loop_stack[-1]
@@ -1908,6 +1910,7 @@ def _x86(module: s.Module, diags: list[Diagnostic], avx512: bool) -> tuple[Progr
         allocated |= {v: f"{fn.spills[v]} (pile)".split(" ", 1)[1] for v in fn.alloc.spills if v in fn.spills}
         body = products.one_multiplication(body)
         unmade = boolflags.reuse(f, body, signatures, fn.alloc.saved)
+        boolflags.drop_zero_compares(body)
         if fn.alloc.frame:
             body = _with_frame(body, fn.alloc.frame, f.line)
         if fn.alloc.saved:
