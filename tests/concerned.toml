@@ -23,7 +23,7 @@ simulateur = [
 
 [modules]
 "__init__" = ["@socle"]
-"aarch64" = ["@socle", "harness", "spawn", "tls", "homes", "popcount", "bitfield", "rotations", "boolflags", "for_lanes", "count_lanes", "mulhi", "atomics", "int_reductions", "syscall", "slices", "copies", "mixed_types", "text"]
+"aarch64" = ["@socle", "json", "harness", "spawn", "tls", "homes", "popcount", "bitfield", "rotations", "boolflags", "for_lanes", "count_lanes", "mulhi", "atomics", "int_reductions", "syscall", "slices", "copies", "mixed_types", "text"]
 "advise" = ["advise", "reprint"]
 "against" = ["against", "against_values"]
 "alias" = ["alias", "advise"]
@@ -63,7 +63,7 @@ simulateur = [
 "generators" = ["generators", "generator_arrays"]
 "generics" = ["generic*", "comptime_values", "comptime_types", "struct_sizes", "interfaces", "closures"]
 "harness" = ["harness", "testing", "tls"]
-"homes" = ["homes", "aarch64", "syscall", "slices", "text", "hot"]
+"homes" = ["homes", "aarch64", "syscall", "slices", "text", "hot", "json"]
 "inline" = ["inline", "closures", "tailcall"]
 "intervals" = ["intervals*", "advise", "ranged"]
 "ir" = ["@socle"]

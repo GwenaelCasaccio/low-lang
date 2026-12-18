@@ -214,3 +214,19 @@ def test_the_result_of_an_inline_function_with_two_returns() -> None:
     assert f.spans["pick.1.x"][0] < lo  # given its value after the argument
     assert hi < f.spans["i"][1]  # read before i += 1: not live at the loop's test
     assert f.segments["c"] == ((lo, hi),)
+
+
+def test_a_name_standing_for_a_variable_keeps_it_live() -> None:
+    """views.aliases (aarch64): `var d = ptr<u8>(text)` loses its declaration, d and text share a
+    register; text stays live until d's last read (examples/json_lines.cl: a loop counter took it)."""
+    body = (
+        "    var text: u64 = n\n    var t: u64 = 0\n"
+        "    do {\n        t += 1\n    } while (t < 8)\n    var r: u64 = d + t\n"
+    )
+    f = parser.parse(f"fn f(n: u64) {{\n{body}}}").functions[0]
+    alone = live_ranges(f)
+    shared = live_ranges(f, alias={"d": "text"})
+    assert alone is not None and shared is not None
+    loop = alone.ranges["t"]
+    assert not alone.meet("text", "t")  # dead after its copy... as far as its own name goes
+    assert shared.meet("text", "t") and shared.ranges["text"][1] >= loop[1]
