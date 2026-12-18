@@ -680,12 +680,12 @@ global _JSON_SPECIALS: [u8; 64] align 32 = |i| _json_special_of(i)
 
 @inline
 fn _json_special(src: ptr<u8>, dst: ptr<u8>) -> (u64, u64) for x86_64 {
-    var quotes: u8x32 = _JSON_SPECIALS[0]
-    var bars: u8x32 = _JSON_SPECIALS[32]
     var v: u8x32 = src[0]
     dst[0] = v
-    vpcmpeqb quotes, quotes, v
-    vpcmpeqb bars, bars, v
+    var quotes: u8x32
+    var bars: u8x32
+    vpcmpeqb quotes, v, [_JSON_SPECIALS]          // les constantes lues par la comparaison même
+    vpcmpeqb bars, v, [_JSON_SPECIALS + 32]
     var q: u64
     var b: u64
     vpmovmskb q, quotes

@@ -131,9 +131,11 @@ def test_the_example_four_rewrites_checked() -> None:
     assert found[1].rewrite.kind == "idiome" and found[1].gain > 0.9  # total_bits: popcount, 34 -> 1.0
     assert found[2].rewrite.kind == "table" and found[2].gain > 0.8  # costs: 26.4 -> 2.0
     assert found[3].rewrite.kind == "sans branchement" and found[3].gain > 0.8  # clipped: 13.2 -> 1.49
-    assert found[4].rewrite.function == "copied" and found[4].gain > 0.8  # copy_u64: 1.0 -> 0.125 per u64
-    # first_over: a search, @vectorize while, 1.50 -> 0.19 per element; axpy: 1.01 -> 0.13 per element
-    assert found[5].rewrite.kind == found[6].rewrite.kind == "vectorisation" and found[6].gain > 0.8
+    # copied: copy_u64, 1.0 -> 0.125 per u64; first_over: a search, @vectorize while, 1.50 -> 0.19 per
+    # element (the same gain, either first); axpy: 1.01 -> 0.13 per element
+    pair = {found[4].rewrite.function: found[4], found[5].rewrite.function: found[5]}
+    assert set(pair) == {"copied", "first_over"} and pair["copied"].gain > 0.8
+    assert pair["first_over"].rewrite.kind == found[6].rewrite.kind == "vectorisation" and found[6].gain > 0.8
     assert found[7].rewrite.kind == "constante" and found[7].gain > 0.8  # tens: div -> mul, 10 -> 1.67
     assert found[8].rewrite.kind == "spécialisation" and found[8].gain > 0.7  # histo: bucket_10, 20 -> 3.75
     assert found[9].rewrite.kind == "échange" and found[9].gain > 0.6  # col_sum: a column, 3.37 -> 1.00

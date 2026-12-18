@@ -91,7 +91,7 @@ fn g() -> f32 {
         return "\n".join(codegen.instr_text(i) for i in f.body if isinstance(i, IrInstr))
 
     assert "rip + a" not in texts(first)  # the parameter, not the global
-    assert "[rip + a]" in texts(g)
+    assert "[rip + a + 4]" in texts(g)  # a[1] read in place: no lea of the global (views.globals_at)
 
 
 @pytest.mark.skipif(shutil.which("cc") is None, reason="pas de compilateur C")
