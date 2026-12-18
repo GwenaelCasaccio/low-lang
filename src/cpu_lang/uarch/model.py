@@ -104,6 +104,11 @@ class Uarch:
     # scope's end once its threads ended (futex, munmap). Not measured: about 11 µs in all
     spawn_cycles: int = 30_000
     join_cycles: int = 10_000
+    # wait / wake (std.thread, #194), futex: a wait that returns at once (the cell changed), a wake
+    # with nobody asleep, and from a wake to the thread it woke running again (not measured here)
+    futex_wait_cycles: int = 600
+    futex_wake_cycles: int = 400
+    wake_latency: int = 6_000
     forward_fail_penalty: int = 12  # a load partly covered by an older store waits for it to commit (approx.)
     # a load of the cell a locked operation just wrote: not forwarded, waits this much more
     locked_reload: int = 0

@@ -234,3 +234,29 @@ fn thread_join_all(head: ptr<u64>) {
         p = next
     }
 }
+
+// --- wait / wake (#194) : dormir sur une cellule, la réveiller --------------------------------
+//
+// wait(&c[0], v) : dort tant que c[0] vaut v ; rend tout de suite s'il vaut déjà autre chose.
+// wake(&c[0], n) : réveille au plus n threads qui dorment sur c[0], rend combien. C'est le futex
+// du noyau (FUTEX_WAIT_PRIVATE, FUTEX_WAKE_PRIVATE) : il compare le demi-mot bas de la cellule,
+// 32 bits. wait peut rendre sans réveil (un signal) : relis la cellule et attends de nouveau.
+// Le prix : un appel système à chaque fois, même sans personne à réveiller (voir le README).
+
+fn wait(p: ptr<u64>, expected: u64) {
+    var half: ptr<u32> = ptr<u32>(u64(p))
+    var none: ptr<i64> = 0
+    var low: u32 = u32(expected & 4294967295)
+    var got: i64 = sys_futex(half, FUTEX_WAIT | FUTEX_PRIVATE, low, none)
+}
+
+fn wake(p: ptr<u64>, n: u64) -> u64 {
+    var half: ptr<u32> = ptr<u32>(u64(p))
+    var none: ptr<i64> = 0
+    var count: u32 = u32(n & 4294967295)
+    var got: i64 = sys_futex(half, FUTEX_WAKE | FUTEX_PRIVATE, count, none)
+    if (got < 0) {
+        return 0
+    }
+    return u64(got)
+}

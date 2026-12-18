@@ -30,7 +30,7 @@ from cpu_lang.sim.interp import MASK, STACK_TOP, InterpError, _label, _Machine, 
 from cpu_lang.sim.memory import STACK_FLOOR, is_locked
 from cpu_lang.uarch.model import Uarch
 
-STD = ("thread_make", "thread_start", "thread_pin", "thread_join_all")
+STD = ("thread_make", "thread_start", "thread_pin", "thread_join_all", "wait", "wake")
 SPAWN_BASE = 0x7E00_0000_0000  # the blocks thread_make gives (the real ones: mmap)
 BLOCK = 0x1000
 THREAD_STACK = 1 << 24  # each thread's stack, below the one before (all above STACK_FLOOR)
@@ -58,8 +58,10 @@ class ThreadRun:
     waited: float = 0.0  # cycles of those transfers
     locked: int = 0  # locked operations and fences
     joined: float = 0.0  # cycles waiting in thread_join_all for its threads
+    futex: int = 0  # wait and wake calls (system calls)
+    slept: float = 0.0  # cycles asleep in wait, until a wake
     # (from, to, what): "run", "line" (waiting for a transfer), "join" (for its threads), "os"
-    # (the kernel: mmap, clone3, futex, munmap); consecutive ones merged
+    # (the kernel: mmap, clone3, futex, munmap), "sleep" (in wait); consecutive ones merged
     spans: list[tuple[float, float, str]] = field(default_factory=list)
 
     def mark(self, start: float, end: float, what: str) -> None:
@@ -96,6 +98,7 @@ class _Thread:
         self.core = len(sim.threads)
         self.children: list[_Thread] = []
         self.done = False
+        self.asleep: int | None = None  # the cell it waits on (wait), until a wake
         self.run = ThreadRun(name.removeprefix("__spawn_"), ua.name, clock)
         self.cost = 1.0 / ua.issue_width
 
@@ -196,6 +199,8 @@ class _Sim:
             block = SPAWN_BASE + BLOCK * len(self.blocks)
             self.blocks[block] = (entry, 0)
             m.write(RegOp(RESULT[target]), block)
+        elif name in ("wait", "wake"):
+            self.futex(t, name, arg[0] or 0, arg[1])
         elif name == "thread_pin":
             entry, _ = self.blocks[arg[0] or 0]
             self.blocks[arg[0] or 0] = (entry, (arg[1] or 0) & 0xFF)
@@ -215,6 +220,29 @@ class _Sim:
             t.run.mark(t.clock + wait, t.clock + wait + t.ua.join_cycles, "os")
             t.clock += wait + t.ua.join_cycles
             t.children = []
+
+    def futex(self, t: _Thread, name: str, cell: int, value: int | None) -> None:
+        """wait(cell, v): asleep if the cell's low 32 bits are still v (the kernel compares them),
+        else back at once; wake(cell, n): the n first asleep on the cell run again wake_latency
+        after it, their count in the result."""
+        t.run.futex += 1
+        if name == "wait":
+            t.run.mark(t.clock, t.clock + t.ua.futex_wait_cycles, "os")
+            t.clock += t.ua.futex_wait_cycles
+            now = t.machine.load(cell, 4)
+            if now is not None and value is not None and now == value & 0xFFFFFFFF:
+                t.asleep = cell
+            return
+        t.run.mark(t.clock, t.clock + t.ua.futex_wake_cycles, "os")
+        t.clock += t.ua.futex_wake_cycles
+        sleepers = [s for s in self.threads if s.asleep == cell]
+        woken = sleepers[: value or 0]
+        for s in woken:
+            back = max(s.clock, t.clock + s.ua.wake_latency)
+            s.run.slept += back - s.clock
+            s.run.mark(s.clock, back, "sleep")
+            s.clock, s.asleep = back, None
+        t.machine.write(RegOp(RESULT[self.program.target]), len(woken))
 
     def spawn(self, parent: _Thread, entry: str, words: list[int | None], clock: float, ua: Uarch) -> _Thread:
         target = self.program.target
@@ -271,9 +299,9 @@ def simulate(
     steps = 0
     try:
         while not main.done:
-            ready = [t for t in sim.threads if not t.done and not t.blocked]
+            ready = [t for t in sim.threads if not t.done and not t.blocked and t.asleep is None]
             if not ready:
-                raise MpmdError("tous les threads attendent : aucun ne peut avancer")
+                raise MpmdError("tous les threads attendent ou dorment (un wake perdu ?) : aucun ne peut avancer")
             t = min(ready, key=lambda r: r.clock)
             t.step()
             steps += 1
