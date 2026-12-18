@@ -117,29 +117,20 @@ def assign(
     }
     copies = {a: same[b][0] if b in same else b for a, b in exprs._copies(f).items()}
 
-    def rooted(n: str) -> str:
-        return same[n][0] if n in same else n
-
-    copy_here = {at: (rooted(dst), rooted(src)) for at, (dst, src) in live.copy_at(f).items()}
-
     def meet(a: str, b: str) -> bool:
         """Live somewhere at once (a variable has holes where it is written again before a read)."""
         both = [(max(lo1, lo2), min(hi1, hi2)) for lo1, hi1 in pieces(a) for lo2, hi2 in pieces(b)]
         both = [(lo, hi) for lo, hi in both if lo <= hi]
-        if both and all(lo == hi for lo, hi in both):
-            return not all(copy_point(a, b, at, len(both) == 1) for at, _ in both)
+        if len(both) == 1 and both[0][0] == both[0][1]:
+            at = both[0][0]
+            # read for the last time there / given its value there (by the flow)
+            ends = {n for n in (a, b) if not any(live.live_at(m, at) and not live.ends_at(m, at) for m in standing(n))}
+            starts = {
+                n for n in (a, b) if not any(live.live_at(m, at) and not live.starts_at(m, at) for m in standing(n))
+            }
+            if (a in ends and b in starts and copies.get(b) == a) or (b in ends and a in starts and copies.get(a) == b):
+                return False  # `var b = a`, a dead after it: the same register, and no copy
         return bool(both)
-
-    def copy_point(a: str, b: str, at: int, alone: bool) -> bool:
-        """One read for the last time at `at`, the other given its value there, by a copy of the
-        one into the other: `var b = a` (`alone`: their only meeting), or a copy at that position
-        (at the edges of a @regs block: one in, one back)."""
-        ends = {n for n in (a, b) if not any(live.live_at(m, at) and not live.ends_at(m, at) for m in standing(n))}
-        starts = {n for n in (a, b) if not any(live.live_at(m, at) and not live.starts_at(m, at) for m in standing(n))}
-        return any(
-            src in ends and dst in starts and (copy_here.get(at) == (dst, src) or (alone and copies.get(dst) == src))
-            for src, dst in ((a, b), (b, a))
-        )
 
     def choices(n: str) -> Iterable[str]:
         """The registers it may take, the cheapest first: one already saved before a new one."""
@@ -183,8 +174,7 @@ def assign(
         weight = exprs.usage(f)
         order = {n: k for k, n in enumerate(wanted)}
         vectors = [n for n in wanted if kinds[n].cls is RegClass.VEC and not kinds[n].scalar]
-        first = {*f.hot, *(v.name for v in f.regs)}  # @hot, the copies of a @regs block
-        rest = sorted(wanted[len(vectors) :], key=lambda n: (n not in first, -weight.get(n, 0.0), order[n]))
+        rest = sorted(wanted[len(vectors) :], key=lambda n: (n not in f.hot, -weight.get(n, 0.0), order[n]))
         failed = color([*vectors, *rest])
     missing = [n for n in failed if kinds[n].cls is RegClass.VEC and not kinds[n].scalar]
     return Homes(dict(taken), across, missing)
