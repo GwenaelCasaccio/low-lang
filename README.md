@@ -3901,6 +3901,20 @@ La co-simulation (`sim -f ball`) fait dormir le thread jusqu'au `wake` sur sa ce
 part. Avec n = 200 : −3 % sur P-core, −1 % sur E-core. Un thread qui dort sans personne pour le
 réveiller arrête la simulation (« un wake perdu ? »).
 
+### Tourner, puis dormir : `lock(m[i]) @spin(N) { … }`
+
+`lock(m[i]) @spin(N)` tente N fois de prendre le verrou, chaque fois après un `pause` et un load
+qui doit lire 0. Ensuite il s'endort sur le futex (#195). La cellule vaut 0 (libre), 1 (pris) ou
+2 (pris, avec quelqu'un qui dort) ; c'est le mutex 3 de *Futexes are tricky* (U. Drepper). La
+sortie est un `atomic_add` de −1, suivi d'un `wake(&m[i], 1)` seulement si la cellule valait 2.
+N est écrit dans le source : aucune heuristique de bibliothèque ne le choisit. Il faut
+`import std.thread` (`wait`, `wake`).
+
+Trois threads × 5000 prises d'une section courte (`examples/spinlock.cl`, i7-1260P) : tourner
+(`@spin(100)`) coûte 2,3 M cycles et dormir tout de suite (`@spin(0)`) 2,25 M sur les P-cores.
+La co-simulation voit bien le premier (+15 %, +5 % sur les E-cores) mais pas le convoi du second
+(−77 %) : le thread réveillé remet la cellule à 2, et chaque sortie refait un `wake` (#518).
+
 ### Plusieurs codes à la fois : `sim` sur un `scope`
 
 `cpu-lang sim examples/mpmd.cl -f pc` simule `pc` **et** les threads de son `scope` ensemble

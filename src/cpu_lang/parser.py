@@ -758,13 +758,15 @@ class _ToSyntax(Transformer[Token, s.Module]):
         pause() for a relaxed load to read 0, then try again: test and test-and-set), the body,
         give it back (a release store of 0). The waiting core reads its own copy of the line
         instead of taking it from the holder at each try."""
-        cell, (body, end) = ch
+        cell, spins, (body, end) = ch
         if not isinstance(cell, s.Index):
             raise ParseError(f"lock({cell}) : le verrou est un élément en mémoire, lock(m[i]) (m: ptr<u64>)",
                              meta.line, meta.column)  # fmt: skip
         if (why := _not_in_section(body)) is not None:
             raise ParseError(f"lock({cell}) : {why} dans la section critique", meta.line, meta.column)
         line = meta.line
+        if spins is not None:
+            return _futex_lock(cell, spins, body, line, end, col=meta.column)
         ok, v = s.Name(f"lock{line}.ok"), s.Name(f"lock{line}.v")
         take = s.Assign(ok, "", s.Atomic("cas", (cell, s.Imm(0), s.Imm(1)), "acquire", "acquire"), line)
         spin = s.Loop(
@@ -1828,6 +1830,66 @@ def _first_line(c: object) -> int:
         case s.BoolOp(_, lhs, _):
             return _first_line(lhs)
     return 0
+
+
+def _futex_lock(
+    cell: s.Index, spins: s.Expr, body: tuple[s.Stmt, ...], line: int, end: int, *, col: int
+) -> list[s.Stmt]:
+    """lock(m[i]) @spin(N) { body } (#195): 0 free, 1 taken, 2 taken with someone asleep. A cas
+    from 0 to 1; else N tries, each after a pause and a relaxed load that reads 0; else the cell
+    set to 2 (a cas loop: there is no exchange) and wait(&m[i], 2) until it was 0. The release:
+    atomic_add of -1; if it was 2, the cell to 0 and wake(&m[i], 1) (U. Drepper, Futexes are
+    tricky, mutex 3). N is written: no heuristic chooses it."""
+    if not isinstance(spins, (s.Imm, s.Name)) or (isinstance(spins, s.Imm) and spins.value < 0):
+        raise ParseError(f"lock({cell}) @spin({spins}) : un entier, ou une constante", line, col)
+    n = f"lock{line}"
+    ok, v, k, c = (s.Name(f"{n}.{x}") for x in ("ok", "v", "k", "c"))
+
+    def cas(expected: s.Expr, new: s.Expr, role: str = "") -> s.Atomic:
+        return s.Atomic("cas", (cell, expected, new), "acquire", role)
+
+    load = s.Atomic("atomic_load", (cell,), "relaxed")
+    pause = s.Assign(s.Values(()), "", s.Atomic("pause", ()), line)
+    retry = s.If(s.Cond(v, "==", s.Imm(0), line), (s.Assign(ok, "", cas(s.Imm(0), s.Imm(1)), line),), (), None, line)
+    spin = s.Loop(
+        (pause, s.Assign(v, "", load, line), retry, s.Assign(k, "+", s.Imm(1), line)),
+        s.BoolOp("&&", s.Cond(ok, "==", s.Imm(0), line), s.Cond(k, "<", spins, line)),
+        (), line, role="attente du verrou",
+    )  # fmt: skip
+    # c = the cell before it was set to 2 (an exchange, by cas): 0 means taken
+    swapped = s.Name(f"{n}.s")
+    exchange = (
+        s.Assign(swapped, "", s.Imm(0), line),
+        s.Loop(
+            (s.Assign(c, "", load, line), s.Assign(swapped, "", cas(c, s.Imm(2)), line)),
+            s.Cond(swapped, "==", s.Imm(0), line), (), line, role="le verrou marqué disputé",
+        ),
+    )  # fmt: skip
+    sleep = s.Loop(
+        (s.CallStmt(s.FnCall("wait", (s.Ref(cell), s.Imm(2))), line), *exchange),
+        s.Cond(c, "!=", s.Imm(0), line), (), line, role="dort sur le verrou",
+    )  # fmt: skip
+    # s.Loop is a do-while: each one behind its own test
+    slow = s.If(
+        s.BoolOp("&&", s.Cond(ok, "==", s.Imm(0), line), s.Cond(s.Imm(0), "<", spins, line)),
+        (s.Assign(k, "", s.Imm(0), line), spin), (), None, line,
+    )  # fmt: skip
+    sleeping = s.If(s.Cond(c, "!=", s.Imm(0), line), (sleep,), (), None, line)
+    asleep = s.If(s.Cond(ok, "==", s.Imm(0), line), (*exchange, sleeping), (), None, line)
+    # ok to 0 first: sete writes its low byte only, the rest would be read across wait and wake
+    take = (s.Assign(ok, "", s.Imm(0), line), s.Assign(ok, "", cas(s.Imm(0), s.Imm(1), "acquire"), line))
+    old = s.Name(f"{n}.old")
+    give = s.Assign(old, "", s.Atomic("atomic_add", (cell, s.Imm((1 << 64) - 1)), "release", "release"), end)
+    woken = s.Name(f"{n}.w")
+    wake = s.If(
+        s.Cond(old, "!=", s.Imm(1), end),
+        (s.Assign(s.Values(()), "", s.Atomic("atomic_store", (cell, s.Imm(0)), "release"), end),
+         s.Assign(woken, "", s.FnCall("wake", (s.Ref(cell), s.Imm(1))), end)),
+        (), None, end,
+    )  # fmt: skip
+    kinds = ((ok, "bool"), (v, "u64"), (k, "u64"), (c, "u64"), (swapped, "bool"), (old, "u64"), (woken, "u64"))
+    decls = [s.VarDecl(x.ident, kind, line) for x, kind in kinds]
+    return [*decls, *take, slow, asleep, *body, give, wake]
 
 
 def _not_in_section(body: tuple[s.Stmt, ...], in_loop: bool = False) -> str | None:

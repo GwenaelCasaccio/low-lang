@@ -179,8 +179,25 @@ def tls_entries(module: s.Module) -> s.Module:
     return dataclasses.replace(module, functions=functions)
 
 
+def _sleep_call(node: object, defined: set[str]) -> int | None:
+    """The line of the first call to wait or wake (lock @spin included) that the program does not
+    define, None without."""
+    if isinstance(node, (tuple, list)):
+        return next((x for n in node if (x := _sleep_call(n, defined)) is not None), None)
+    if isinstance(node, (s.CallStmt, s.Assign)) and isinstance(call := getattr(node, "call", None) or getattr(
+            node, "value", None), s.FnCall) and call.fn in {"wait", "wake"} - defined:  # fmt: skip
+        return node.line
+    if dataclasses.is_dataclass(node) and not isinstance(node, type):
+        found = (_sleep_call(getattr(node, fld.name), defined) for fld in dataclasses.fields(node))
+        return next((x for x in found if x is not None), None)
+    return None
+
+
 def rewrite(module: s.Module) -> s.Module:
     """Each scope and spawn of the functions and tests as calls to std.thread."""
+    names = {f.name for f in module.functions}
+    if (line := _sleep_call((module.functions, module.tests), names)) is not None:
+        raise ThreadError("wait / wake (et lock @spin) : écris `import std.thread`", line)
     if _first((module.functions, module.tests), (s.Scope, s.Spawn)) is None:  # type: ignore[arg-type]
         return module
     r = _Rewriter(module)
