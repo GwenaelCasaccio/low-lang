@@ -1234,6 +1234,19 @@ fn _json_quick(src: ptr<u8>, out: ptr<u8>, last: u64) -> u64 {
     return next
 }
 
+// La fin de la bande : toutes les positions lues (m à end), le 'r' final, et au début sa longueur
+@inline
+// (un seul return : mis en ligne dans la boucle, voir _json_quick)
+fn _json_tape_done(m: ptr<u32>, end: ptr<u32>, w: ptr<u64>, tape: ptr<u64>) -> u64 {
+    var len: u64 = 9223372036854775808 + u64(JsonError.Structure)
+    if (u64(m) == u64(end)) {
+        w[0] = 8214565720323784704                   // 'r'
+        len = ((u64(w) - u64(tape)) >> 3) + 1
+        tape[0] = 8214565720323784704 | len
+    }
+    return len
+}
+
 // La bande du texte p[0..n], dont les n_marks positions sont dans doc.marks. far[pos] : le même texte
 // pour ses 64 derniers octets, suivis d'espaces ; un élément qui commence là s'y lit. Rend la longueur
 // de la bande, ou 2^63 plus l'erreur. Le chemin de chaque élément n'appelle rien : les chaînes longues
@@ -1380,7 +1393,11 @@ fn _json_tape(p: ptr<u8>, n: u64, n_marks: u64, doc: ptr<JsonDoc>, far: ptr<u8>)
             w[0] = atom << 56
             w = &w[1]
         }
-        while (depth != 0) {                         // une virgule, ou la fin d'un ou de plusieurs niveaux
+        @cold
+        if (depth == 0) {                            // un document fait d'une seule valeur
+            return _json_tape_done(m, &marks[n_marks], w, tape)
+        }
+        while (1) {                                  // une virgule, ou la fin d'un ou de plusieurs niveaux
             pos = u64(m[0])
             m = &m[1]
             b = p
@@ -1405,19 +1422,13 @@ fn _json_tape(p: ptr<u8>, n: u64, n_marks: u64, doc: ptr<JsonDoc>, far: ptr<u8>)
             var after: u64 = (u64(w) - u64(tape)) >> 3
             tape[start] = ((c - 2) << 56) | (min(count, 16777215) << 32) | after
             count = counts[depth]
-        }
-        if (depth == 0) {
-            break
+            @cold
+            if (depth == 0) {                        // la fin rendue ici : après une virgule, pas de
+                return _json_tape_done(m, &marks[n_marks], w, tape)   // second test de depth
+            }
         }
     }
-    @cold
-    if (u64(m) != u64(&marks[n_marks])) {
-        return 9223372036854775808 + u64(JsonError.Structure)
-    }
-    w[0] = 8214565720323784704                       // 'r'
-    var len: u64 = ((u64(w) - u64(tape)) >> 3) + 1
-    tape[0] = 8214565720323784704 | len
-    return len
+    return _json_tape_done(m, &marks[n_marks], w, tape)
 }
 
 fn json_init(d: ptr<JsonDoc>) {
