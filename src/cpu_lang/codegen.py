@@ -236,7 +236,7 @@ def generate(
     return "\n".join(out)
 
 
-# cl_spawn (exprs.CL_SPAWN): clone3 (clone if the kernel, or qemu-user, says ENOSYS), then in the
+# cl_clone3 (exprs.CL_CLONE3): clone3 (clone if the kernel, or qemu-user, says ENOSYS), then in the
 # thread, on its own stack, the function and its six arguments laid there by std.thread
 # (thread_make), the call, and exit (the thread alone: the kernel then writes 0 to its id and wakes
 # whoever waits on it, futex)
@@ -248,7 +248,7 @@ SPAWN_CODE = {
         "    mov eax, 435",
         "    syscall",
         "    cmp rax, -38                                 # ENOSYS (qemu-user) : clone, les mêmes champs",
-        "    jne .Lcl_spawn_cloned",
+        "    jne .Lcl_clone3_cloned",
         "    mov r8, rdi",
         "    mov rdi, [r8]",
         "    mov rsi, [r8 + 40]",
@@ -258,9 +258,9 @@ SPAWN_CODE = {
         "    mov r8, [r8 + 56]",
         "    mov eax, 56",
         "    syscall",
-        ".Lcl_spawn_cloned:",
+        ".Lcl_clone3_cloned:",
         "    test rax, rax",
-        "    jnz .Lcl_spawn_parent",
+        "    jnz .Lcl_clone3_parent",
         "    pop rdi",
         "    pop rsi",
         "    pop rdx",
@@ -273,7 +273,7 @@ SPAWN_CODE = {
         "    mov eax, 60                                  # exit : ce thread seul",
         "    xor edi, edi",
         "    syscall",
-        ".Lcl_spawn_parent:",
+        ".Lcl_clone3_parent:",
         "    ret",
     ],
     "aarch64": [
@@ -284,7 +284,7 @@ SPAWN_CODE = {
         "    mov x8, #435",
         "    svc #0",
         "    cmn x0, #38                                  // ENOSYS (qemu-user) : clone, les mêmes champs",
-        "    b.ne .Lcl_spawn_cloned",
+        "    b.ne .Lcl_clone3_cloned",
         "    ldr x0, [x9]",
         "    ldp x1, x10, [x9, #40]",
         "    add x1, x1, x10",
@@ -293,8 +293,8 @@ SPAWN_CODE = {
         "    ldr x4, [x9, #16]",
         "    mov x8, #220",
         "    svc #0",
-        ".Lcl_spawn_cloned:",
-        "    cbnz x0, .Lcl_spawn_parent",
+        ".Lcl_clone3_cloned:",
+        "    cbnz x0, .Lcl_clone3_parent",
         "    ldp x0, x1, [sp]",
         "    ldp x2, x3, [sp, #16]",
         "    ldp x4, x5, [sp, #32]",
@@ -306,20 +306,20 @@ SPAWN_CODE = {
         "    mov x0, #0",
         "    mov x8, #93                                  // exit : ce thread seul",
         "    svc #0",
-        ".Lcl_spawn_parent:",
+        ".Lcl_clone3_parent:",
         "    ret",
     ],
 }
 
 
 def spawn_code(target: str, out: list[str]) -> list[str]:
-    """cl_spawn's code, when a function calls it."""
-    if not any(line.split()[:2] in (["call", "cl_spawn"], ["bl", "cl_spawn"], ["jmp", "cl_spawn"], ["b", "cl_spawn"])
+    """cl_clone3's code, when a function calls it."""
+    if not any(line.split()[:2] in (["call", "cl_clone3"], ["bl", "cl_clone3"], ["jmp", "cl_clone3"], ["b", "cl_clone3"])
                for line in out):  # fmt: skip
         return []
     kind = "@function" if target == "x86_64" else "%function"
-    head = ["", "    .globl cl_spawn", f"    .type cl_spawn, {kind}", "    .p2align 4", "cl_spawn:"]
-    return [*head, *SPAWN_CODE[target], "    .size cl_spawn, .-cl_spawn"]
+    head = ["", "    .globl cl_clone3", f"    .type cl_clone3, {kind}", "    .p2align 4", "cl_clone3:"]
+    return [*head, *SPAWN_CODE[target], "    .size cl_clone3, .-cl_clone3"]
 
 
 def jump_tables(f: IrFunction) -> list[str]:

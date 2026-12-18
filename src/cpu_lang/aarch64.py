@@ -2663,7 +2663,7 @@ def lower_module(module: s.Module, diags: list[Diagnostic]) -> tuple[Program, li
                 refused = e
         else:
             diags.append(Diagnostic(Level.ERROR, refused.line, str(refused), file=f.source))
-    externs = [f.name for f in module.externs if not exprs.is_builtin(f)]  # syscall, cl_spawn: ours
+    externs = [f.name for f in module.externs if not exprs.is_builtin(f)]  # syscall, cl_clone3: ours
     diags += stacks.check(functions, module.spawns, comptime.constants(module))
     return Program(functions, list(module.globals), externs, AARCH64.name, module.applied), diags
 

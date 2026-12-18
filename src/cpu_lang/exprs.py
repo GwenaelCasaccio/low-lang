@@ -924,16 +924,18 @@ def is_syscall(f: s.Function | None) -> bool:
     return f is not None and f.extern and f.name == "syscall" and f.module == "(builtin)"
 
 
-# cl_spawn(args) -> i64: clone3 (#190), declared by sema.front when a function calls it (std.thread
+# cl_clone3(args) -> i64: clone3 (#190), declared by sema.front when a function calls it (std.thread
 # does). Its code is written by the compiler after the functions (codegen.spawn_code): the child
 # returns from the system call on its own stack, takes the function and its six arguments from
 # there, calls it, then exits; the parent gets the thread's id, or -errno. A call like another,
 # to a function of the program, not of the libc.
-CL_SPAWN = s.Function("cl_spawn", (s.Param("args", "ptr<u64>", 0),), (), 0, ret="i64", extern=True, module="(builtin)")
+CL_CLONE3 = s.Function(
+    "cl_clone3", (s.Param("args", "ptr<u64>", 0),), (), 0, ret="i64", extern=True, module="(builtin)"
+)
 
 
 def is_builtin(f: s.Function | None) -> bool:
-    """syscall, cl_spawn: given by the compiler, not by the libc."""
+    """syscall, cl_clone3: given by the compiler, not by the libc."""
     return f is not None and f.extern and f.module == "(builtin)"
 
 
