@@ -1070,8 +1070,6 @@ def allocate(
     addressed = address_taken(f)
     out.addressed = frozenset(addressed)
     live = live_ranges(f, noreturn)
-    first = {*f.hot, *(v.name for v in f.regs)}  # @hot, and the copies of a @regs block: before the others
-    copy_at = live.copy_at(f) if live is not None else {}
     only_cold = cold_calls(f) if live is None and strict else None
     calling = strict and only_cold is None  # a call on the way of every iteration: registers must survive it
     out.named = frozenset(reserved)
@@ -1152,7 +1150,7 @@ def allocate(
         ):
             out.entry_moves[p.name] = abi  # a call or a div would overwrite it: copied elsewhere at the entry
             continue
-        if free_params and p.name not in first:  # a @hot variable needs its register: placed like a variable
+        if free_params and p.name not in f.hot:  # a @hot variable needs its register: placed like a variable
             out.entry_moves[p.name] = abi
             continue
         out.registers[p.name] = abi
@@ -1209,21 +1207,16 @@ def allocate(
         if live is None:
             return True
         meets = live.meet(a, b)
-        for lo, hi in meets:
-            if lo != hi:
-                return True
-            at = lo  # one position only: where one ends and the other begins?
-            first, then = (a, b) if live.ends_at(a, at) and live.starts_at(b, at) else (b, a)
-            if not (live.ends_at(first, at) and live.starts_at(then, at)):
-                return True
-            # `t = g(..., r)` with r dead after: r is read before the call, t written after it
-            if at in at_calls and then in hints:
-                continue
-            # the copy reads the source, then writes the same register (at the edges of a @regs
-            # block: one copy in, one back)
-            if copy_at.get(at) != (then, first) and (len(meets) > 1 or copies.get(then) != first):
-                return True
-        return False
+        if len(meets) != 1 or meets[0][0] != meets[0][1]:
+            return bool(meets)
+        at = meets[0][0]  # one position only: where one ends and the other begins?
+        first, then = (a, b) if live.ends_at(a, at) and live.starts_at(b, at) else (b, a)
+        if not (live.ends_at(first, at) and live.starts_at(then, at)):
+            return True
+        # `t = g(..., r)` with r dead after: r is read before the call, t written after it
+        if at in at_calls and then in hints:
+            return False
+        return copies.get(then) != first  # the copy reads the source, then writes the same register
 
     regional: list[str] = []  # kept free only where needed (hungry): kept[1:], in order
 
@@ -1288,16 +1281,16 @@ def allocate(
         def to_callee(failed: list[str], cls: RegClass = cls) -> dict[str, str]:
             """The others: a callee-saved register if used in a loop (a push and a pop per call,
             instead of memory accesses at each iteration), or @hot; else memory."""
-            eligible = [n for n in failed if calling or weight.get(n, 0.0) >= LOOP_WEIGHT or n in first]
+            eligible = [n for n in failed if calling or weight.get(n, 0.0) >= LOOP_WEIGHT or n in f.hot]
             if cls is not RegClass.GPR or _no_spill(f) or not eligible:
                 return {}
             return color(eligible, [c for c in SAVED_GPR if c not in reserved], [])[0]
 
         got_saved = to_callee(failed)
-        if any(n in first and n not in got_saved for n in failed):  # a @hot one left in memory: hot first
-            got, failed = color(sorted(wanted, key=lambda n: (n not in first, -weight.get(n, 0.0), order[n])),
+        if any(n in f.hot and n not in got_saved for n in failed):  # a @hot one left in memory: hot first
+            got, failed = color(sorted(wanted, key=lambda n: (n not in f.hot, -weight.get(n, 0.0), order[n])),
                                 regs, taken[cls])  # fmt: skip
-            got_saved = to_callee(sorted(failed, key=lambda n: n not in first))
+            got_saved = to_callee(sorted(failed, key=lambda n: n not in f.hot))
         chosen.update(got)
         taken[cls] += [(n, r) for n, r in got.items()]
         callee.update(got_saved)
@@ -1382,12 +1375,12 @@ def allocate(
         out.cold_saves[at] = [(n, reg, outgoing + offsets[f"{at}:{n}"]) for n, reg in names]
     if free_params:
         return out
-    if any(n in in_memory for n in first) and set(out.registers) - first:
+    if any(n in in_memory for n in f.hot) and set(out.registers) - set(f.hot):
         # a @hot variable left in memory while a parameter holds a register (all of them, when
         # f has no live ranges: labels, goto): the parameters leave their ABI registers
         again = allocate(f, clobbered, strict=strict, outgoing=outgoing, call_writes=call_writes,
                          noreturn=noreturn, held=held, free_params=True, aligned=aligned, hungry=hungry)  # fmt: skip
-        if not any(n in again.why for n in first):
+        if not any(n in again.why for n in f.hot):
             return again
     elif out.why and live is not None:
         # a variable in memory used more than a parameter that keeps its register all along (n in
@@ -1627,16 +1620,6 @@ class LiveRanges:
         hull = self.ranges.get(name)
         return (hull,) if hull is not None else ()
 
-    def copy_at(self, f: s.Function) -> dict[int, tuple[str, str]]:
-        """The plain copies `a = b` / `var a = b`, by position: (a, b)."""
-        out: dict[int, tuple[str, str]] = {}
-        for st in walk(f.body):
-            match st:
-                case s.VarDecl(name=n, init=s.Name(src)) | s.Assign(target=s.Name(n), op="", value=s.Name(src)):
-                    if id(st) in self.positions:
-                        out[self.positions[id(st)]] = (n, src)
-        return out
-
     def live_at(self, name: str, at: int) -> bool:
         """Live at this position (read, written or carried through it)."""
         if self.flow is not None and at in self.flow.taken:
@@ -1684,11 +1667,6 @@ class Flow:
     came: dict[int, int]  # live when the statement starts (and holding a value)
     goes: dict[int, int]  # live when it is done
     taken: dict[int, int]  # in a register there: came, read or written
-    succ: dict[int, list[int]] = dataclasses.field(default_factory=dict)  # where each position goes next
-    ends: dict[int, int] = dataclasses.field(default_factory=dict)  # loop (by id) -> the position of its test
-
-    def names(self, bits: int) -> set[str]:
-        return {n for n, b in self.bits.items() if bits & b}
 
 
 def int_divisions(f: s.Function) -> list[s.Assign | s.VarDecl]:
@@ -2151,7 +2129,7 @@ def _exact(
         before, previous = here, at
     for n, lo in opened.items():
         found.setdefault(n, []).append((lo, previous))
-    return {n: tuple(p) for n, p in found.items()}, Flow(bit, arriving, leaving, taken, succ, loop_end)
+    return {n: tuple(p) for n, p in found.items()}, Flow(bit, arriving, leaving, taken)
 
 
 def _bits(x: int) -> Iterator[int]:

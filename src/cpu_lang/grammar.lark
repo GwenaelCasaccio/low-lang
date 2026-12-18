@@ -165,7 +165,6 @@ block: "{" _NL stmt* "}"
      | "overflow" "(" NAME ")" block _NL -> overflow_block  // overflow(check) { ... }: checked here
      | _OPT "(" opt_pass ("," opt_pass)* ")" block _NL -> opt_block  // opt(licm) { ... }
      | opt_attr stmt -> opt_stmt  // @opt(licm) before a loop
-     | regs_attr stmt -> regs_stmt  // @regs(v, d) before an if or a loop: in registers there (regsplit.py)
      | "bounds" "(" NAME ")" block _NL -> bounds_block  // bounds(check) { ... }, bounds(off) { ... }
      | "lock" "(" lvalue ")" ["@spin" "(" expr ")"] section _NL -> lock_stmt  // lock(m[0]) { ... }: a critical section
      | "scope" block _NL -> scope_stmt    // scope { spawn(...) f(x) }: its threads joined at each exit (threads.py)
@@ -367,7 +366,6 @@ match_arm: expr ("," expr)* "=>" block _NL
 // @cold: the then block is rare: placed after the function's code, its calls alone save registers
 if_stmt: (branch_attr | cold_attr)* "if" "(" _test ")" block else_part? _NL
 cold_attr: "@cold" _NL
-regs_attr: "@regs" "(" NAME ("," NAME)* ")" _NL
 else_part: "else" block
          | "else" "if" "(" _test ")" block [else_part] -> else_if
 branch_attr: "@branch" "(" branch_item ("," branch_item)* ")" _NL
