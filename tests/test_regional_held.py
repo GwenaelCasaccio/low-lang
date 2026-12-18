@@ -34,7 +34,7 @@ def test_the_integer_loop_of_the_json_tape_keeps_its_registers(monkeypatch: pyte
     """_json_tape (std.json) runs short of temporaries in a few statements: before, 6 registers were
     kept free in all of it, and `v = v * 10 + d` read and wrote the stack at each digit."""
     alloc = _json_tape(monkeypatch)
-    for name in ("d", "i", "q"):
+    for name in ("d", "i", "v"):  # the digit, the count, the value (q, the start, is used less)
         assert name in alloc.registers and name not in alloc.spills, (name, alloc.why.get(name))
 
 
