@@ -2148,15 +2148,22 @@ def _bits(x: int) -> Iterator[int]:
 
 def usage(f: s.Function) -> dict[str, float]:
     """How much each name is used: an occurrence weighs 8 ** (loop depth); in a @cold block,
-    64 times less (as if two loops further out)."""
+    64 times less (as if two loops further out). With a profile (f.counts, pgo.py): the runs of
+    its block per call of the function, the blocks numbered as pgo.blocks numbers them."""
     out: dict[str, float] = {}
+    counts = f.counts
+    block = 0
 
     def count(names: Iterator[str], w: float) -> None:
         for n in names:
             out[n] = out.get(n, 0.0) + w
 
-    def visit(stmts: tuple[s.Stmt, ...], depth: int, scale: float = 1.0) -> None:
-        w = 8.0**depth * scale
+    def weight(depth: int, scale: float, here: int) -> float:
+        return counts[here] if counts else 8.0**depth * scale
+
+    def visit(stmts: tuple[s.Stmt, ...], depth: int, scale: float, here: int) -> None:
+        nonlocal block
+        w = weight(depth, scale, here)
         for st in stmts:
             match st:
                 case s.Instr(operands=ops):
@@ -2172,21 +2179,27 @@ def usage(f: s.Function) -> dict[str, float]:
                 case s.Return(value):
                     count(_names(value), w)
                 case s.Loop(body=body, cond=c, latch=latch):
-                    visit(body, depth + 1, scale)
-                    visit(latch, depth + 1, scale)
-                    count(cond_names(c), 8.0 ** (depth + 1) * scale)
+                    block += 1
+                    inner = block
+                    visit(body, depth + 1, scale, inner)
+                    visit(latch, depth + 1, scale, inner)
+                    count(cond_names(c), weight(depth + 1, scale, inner))
                 case s.If(cond=c, then=then, orelse=orelse, cold=cold):
                     count(cond_names(c), w)
-                    visit(then, depth, scale / 64 if cold else scale)
-                    visit(orelse, depth, scale)
+                    block += 1
+                    visit(then, depth, scale / 64 if cold else scale, block)
+                    if orelse:
+                        block += 1
+                        visit(orelse, depth, scale, block)
                 case s.Goto(value=value, base=base):
                     count(iter([*_names(value), *([base] if base else [])]), w)
                 case s.Match(value=value, arms=arms):
                     count(_names(value), w)
                     for a in arms:
-                        visit(a.body, depth, scale)
+                        block += 1
+                        visit(a.body, depth, scale, block)
 
-    visit(f.body, 0)
+    visit(f.body, 0, 1.0, 0)
     return out
 
 

@@ -62,6 +62,7 @@ uv run cpu-lang tui   examples/branch.cl       # vue interactive (Textual)
 uv run cpu-lang explore examples/expr.cl -f dot --set U=1,2,4,8 --per "8*U"  # compare des planifications
 uv run cpu-lang bench examples/dot.cl          # mesure sur le CPU réel (compteurs PMU, ou TSC sans droits)
 uv run cpu-lang profile examples/luavm.cl fib.lbc   # le programme réel sous perf, ses cycles par boucle
+uv run cpu-lang pgo prog.cl ARGS...           # compte les passages de chaque bloc : prog.profile, lu ensuite
 uv run cpu-lang advise examples/advise.cl      # réécritures proposées, gain simulé, vérifiées ; --apply N
 uv run cpu-lang uarch info vfmadd231ps         # coûts mesurés d'une instruction, toutes formes
 uv run cpu-lang uarch import-uops              # régénère les données depuis uops.info
@@ -2250,6 +2251,39 @@ Gracemont (CPU 10) : 1697 M cycles mesurés, IPC 4.01, ...
     échantillon d'instructions tombe parfois quelques instructions plus loin que celle qui
     l'a provoqué (skid) ;
   - x86-64 seulement (perf échantillonne la machine elle-même).
+
+### `cpu-lang pgo` : le poids des variables tiré d'un profil
+
+Quand les registres manquent, l'allocateur garde ceux des variables les plus utilisées. Sans
+profil, une occurrence pèse 8 par boucle qui l'entoure (64 fois moins dans un bloc `@cold`) : les
+branches d'un `if` ou les bras d'un `match` pèsent autant que le chemin qui s'exécute. Dans
+`_json_tape` (std.json), l'octet courant `c` est lu dans chacun des bras de l'aiguillage ; il
+pesait plus que la mantisse d'un nombre, lue à chaque chiffre, qui finissait en pile (#550).
+
+`cpu-lang pgo` compte les passages réels :
+
+```
+$ cpu-lang pgo bench/json/pgo.cl -m std.json corpus/*.json
+✔ src/cpu_lang/lib/std/json.profile (x86_64)
+```
+
+Le programme est construit avec un compteur à l'entrée de chaque fonction et de chaque bloc
+(chaque côté d'un `if`, chaque bras d'un `match`, chaque corps de boucle), placés sur la fonction
+telle que le back end la voit (fonctions `@inline` comprises). Il est lancé avec les arguments
+donnés (sous qemu pour `--target aarch64`) ; son `main` écrit les compteurs quand il rend la main
+(un programme qui sort par `exit` n'écrit rien). Les comptes vont à côté du source de chaque
+fonction : `json.cl` → `json.profile`, une section par cible. Seul le fichier donné est profilé,
+sauf les modules nommés par `-m` : le profil d'une bibliothèque ne s'écrit que sur demande.
+
+Les constructions suivantes le lisent seules : une occurrence pèse le nombre de passages de son
+bloc par appel de la fonction. Sur le banc DOM de `bench/json`, la mantisse reste en registre ;
+moyenne géométrique 158,7 cycles par 64 octets sur l'E-core (168,8 sans profil, 161,9 avant la
+vivacité exacte), 99,1 sur le P-core (100,1 et 99,4).
+
+Chaque fonction du profil porte une empreinte de son corps : si le source a changé depuis, la
+construction s'arrête et demande de refaire le profil (ou de retirer le fichier). Un profil n'est
+jamais appliqué à un code qu'il n'a pas mesuré. Avec `--overflow-check`, le profil du fichier
+n'est pas lu (le corps des fonctions change) ; ceux des modules importés le sont.
 
 ### `@inline` : recopier une fonction à la place de ses appels
 
@@ -6164,6 +6198,7 @@ src/cpu_lang/
   contrat `copies_per_iter` (#64)
 - [x] `inline f(x)` / `noinline f(x)` sur un seul appel ; `return` dans une boucle recopiée
 - [x] `cpu-lang profile` : cycles et IPC mesurés par boucle du source, à côté de la simulation
+- [x] `cpu-lang pgo` : passages comptés par bloc, `X.profile` à côté du source, poids de l'allocateur tirés du profil (#550)
 - [x] `cpu-lang advise` : invariant, lecture répétée, ordre des champs, `@inline` ; gain simulé,
   vérifiées sur la machine, `--apply N`
 - [x] `advise` : le déroulage (×2, ×4, sommes entières coupées en parties)

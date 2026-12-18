@@ -66,7 +66,7 @@ def concerned(changed: list[str]) -> Choice:
             choice.tests.add("test_concerned.py")
         elif path in EVERYTHING:
             choice.whole = path
-        elif p.suffix == ".cl":
+        elif p.suffix in {".cl", ".profile"}:  # json.profile: the weights of std.json (pgo.py)
             choice.tests |= program_tests(p.stem)
         elif path.startswith(SRC) and p.suffix == ".py":
             if inside.removesuffix(".py") not in known:

@@ -19,7 +19,7 @@ from cpu_lang import advise as advise_mod
 from cpu_lang import against as against_mod
 from cpu_lang import bench as bench_mod
 from cpu_lang import calibrate as calibrate_mod
-from cpu_lang import codegen, equivalence, expand, mca, nolibc, optproof, parser, report, sema, variants
+from cpu_lang import codegen, equivalence, expand, mca, nolibc, optproof, parser, pgo, report, sema, variants
 from cpu_lang import profile as profile_mod
 from cpu_lang.ir import IrFunction, IrLoop, Level, Program
 from cpu_lang.modules import LIB
@@ -117,6 +117,8 @@ def _load(
     """`entry` (build): a program that calls no libc gets an @entry _start if it has none (nolibc.py)."""
     try:
         module = parser.parse(path.read_text(), expand=False, base=path.parent, overflow_check=overflow_check)
+        if not overflow_check:  # its X.profile (pgo.py): measured on the functions as written
+            module = dataclasses.replace(module, path=str(path))
     except parser.ParseError as e:
         err.print(f"[bold]{path}:{e.line}:{e.column}:[/] [bold red]erreur:[/] {escape(e.args[0].split(': ', 1)[-1])}")
         raise typer.Exit(2) from e
@@ -627,6 +629,57 @@ def advise(
         console.print(f"[green]✔[/] {file} : {chosen.rewrite.title}")
         return
     report.print_advice(console, found, file, ua)
+
+
+@app.command("pgo", context_settings={"allow_extra_args": True, "ignore_unknown_options": True})
+def pgo_cmd(
+    ctx: typer.Context,
+    file: FileArg,
+    module: Annotated[
+        list[str] | None,
+        typer.Option("--module", "-m", help="les modules dont écrire le profil (std.json) ; sinon le fichier seul"),
+    ] = None,
+    target: TargetOpt = None,
+    overflow_check: OverflowOpt = False,
+) -> None:
+    """Compte combien de fois chaque bloc s'exécute (#550) : le programme est construit avec un
+    compteur par bloc, lancé avec les arguments donnés après le fichier, et les comptes vont à
+    côté du source de chaque fonction (json.cl -> json.profile). Les constructions suivantes
+    pèsent les variables d'après eux, pour choisir celles qui restent en registre :
+
+        cpu-lang pgo bench/json/pgo.cl -m std.json CORPUS/*.json
+
+    Si le source d'une fonction change ensuite, la construction s'arrête : refais le profil."""
+    with tempfile.TemporaryDirectory() as tmp:
+        plan = pgo.Instrument(Path(tmp) / "counts")
+        token = pgo.INSTRUMENT.set(plan)
+        try:
+            try:
+                build(file, output=Path(tmp) / "prog", debug=False, target=target, overflow_check=overflow_check)
+            except pgo.PgoError as e:
+                err.print(f"[bold red]erreur:[/] {escape(str(e))}")
+                raise typer.Exit(2) from e
+        finally:
+            pgo.INSTRUMENT.reset(token)
+        if not plan.functions:
+            err.print("[bold red]erreur:[/] cpu-lang pgo : le programme n'a pas de main")
+            raise typer.Exit(2)
+        machine = select(None, target)
+        if machine.emulator and shutil.which(machine.emulator[0]) is None:
+            err.print(f"[bold red]erreur:[/] {machine.emulator[0]} introuvable pour lancer le programme")
+            raise typer.Exit(2)
+        cmd = [*machine.emulator, str(Path(tmp) / "prog"), *ctx.args]
+        res = subprocess.run(cmd, check=False)
+        if res.returncode != 0:
+            err.print(f"[yellow]le programme rend {res.returncode}[/] : les comptes sont gardés")
+        raw = (Path(tmp) / "counts").read_bytes() if (Path(tmp) / "counts").exists() else b""
+        if not raw:
+            err.print("[bold red]erreur:[/] aucun compte écrit (le programme sort-il de main par un return ?)")
+            raise typer.Exit(1)
+        counts = [int.from_bytes(raw[k : k + 8], "little") for k in range(0, len(raw), 8)]
+        written = pgo.write_profiles(plan, file, machine.name, counts, frozenset(module or ()))
+    for where in written:
+        console.print(f"[green]✔[/] {where} ({machine.name})")
 
 
 @app.command(context_settings={"allow_extra_args": True, "ignore_unknown_options": True})
