@@ -17,7 +17,7 @@ from cpu_lang import syntax as s
 from cpu_lang.ir import Diagnostic, ImmOp, IrFunction, IrInstr, IrLoop, IrNode, LabelOp, Level, MemOp, RegOp
 
 TOP = 64  # the words thread_make lays at the top: the function, six arguments, one empty word
-OWN = {"cl_spawn": {"x86_64": 8, "aarch64": 0}}  # the compiler's own code: its return address
+OWN = {"cl_clone3": {"x86_64": 8, "aarch64": 0}}  # the compiler's own code: its return address
 
 
 # what a thread costs, created then joined (examples/threads.cl, spawn_cost): the threshold below

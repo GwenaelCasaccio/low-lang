@@ -23,7 +23,7 @@ simulateur = [
 
 [modules]
 "__init__" = ["@socle"]
-"aarch64" = ["@socle", "homes", "popcount", "bitfield", "rotations", "boolflags", "for_lanes", "count_lanes", "mulhi", "atomics", "int_reductions", "syscall", "slices", "copies", "mixed_types", "text"]
+"aarch64" = ["@socle", "harness", "spawn", "homes", "popcount", "bitfield", "rotations", "boolflags", "for_lanes", "count_lanes", "mulhi", "atomics", "int_reductions", "syscall", "slices", "copies", "mixed_types", "text"]
 "advise" = ["advise", "reprint"]
 "against" = ["against", "against_values"]
 "alias" = ["alias", "advise"]
@@ -37,7 +37,7 @@ simulateur = [
 "calibrate" = ["calibrate"]
 "calls" = ["calls", "fncalls", "nested_calls", "liveness", "spill"]
 "cli" = ["cli"]
-"codegen" = ["@socle", "debug"]
+"codegen" = ["@socle", "debug", "harness", "spawn"]  # the harness is compiled too
 "comptime" = ["comptime*", "for_lanes", "generics", "reduction*", "vectorize_while", "gemm*", "schedule", "const_exprs", "count", "int_reductions", "checked_sum", "minmax"]
 "conditions" = ["conditions", "nested_calls", "cond_spill", "bool_comparisons", "select", "fuzz_types"]
 "dataflow" = ["dataflow", "advise"]

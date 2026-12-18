@@ -7,7 +7,7 @@
 //
 // spawn(stack = N) f(x, y) : une pile de N octets (arrondis à la page) sous une page de garde,
 // par mmap (thread_make) ; au sommet, la fonction et ses arguments (six au plus, des entiers ou des
-// pointeurs) ; puis clone3 (thread_start), dont le compilateur écrit le code (cl_spawn) : le thread prend ses arguments sur sa
+// pointeurs) ; puis clone3 (thread_start), dont le compilateur écrit le code (cl_clone3) : le thread prend ses arguments sur sa
 // pile, appelle f, puis sort (exit, le thread seul). f ne rend rien : ses résultats passent par
 // des pointeurs. Chaque thread est mis en tête de la liste de son scope.
 //
@@ -200,10 +200,10 @@ fn thread_start(top: ptr<u64>) -> ptr<u64> {
         if (set < 0) {
             var gone4: i64 = sys_exit_group(72)
         }
-        r = cl_spawn(&block[4])
+        r = cl_clone3(&block[4])
         var back: i64 = sys_sched_setaffinity(0, 8 * CPU_WORDS, &mine[0])
     } else {
-        r = cl_spawn(&block[4])
+        r = cl_clone3(&block[4])
     }
     if (r < 0) {
         var gone: i64 = sys_exit_group(71)

@@ -3835,7 +3835,7 @@ lui survit, et rien de ce qu'il écrit ne se lit avant. `cpu-lang expand` montre
   l'assembleur, et refuse un N trop petit. Une récursion ou un appel par pointeur : un
   avertissement dit que N n'est pas vérifié.
 - **La création** : `clone3` (ou `clone`, si le noyau ou qemu-user répond ENOSYS), dont le
-  compilateur écrit le code (`cl_spawn`) : le thread repart sur sa pile, y prend `f` et ses six
+  compilateur écrit le code (`cl_clone3`) : le thread repart sur sa pile, y prend `f` et ses six
   arguments au plus (des entiers ou des pointeurs), appelle `f`, puis sort (`exit`, lui seul).
 - **L'attente** : le noyau écrit 0 dans l'identifiant du thread qui sort et réveille qui l'attend
   (`CLONE_CHILD_CLEARTID`, futex) : aucune attente active. Puis `munmap` rend la pile.

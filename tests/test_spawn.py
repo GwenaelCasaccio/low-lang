@@ -96,7 +96,7 @@ def test_the_clone3_code_and_the_stack_are_written_in_the_assembly(target: str) 
     program, diags = sema.analyze(parser.parse(source, base=EXAMPLES), target=machine)
     assert not [d for d in diags if d.level is Level.ERROR], diags
     asm = codegen.generate(program)
-    assert "cl_spawn:" in asm and ("syscall" in asm if target == "x86_64" else "svc #0" in asm)
+    assert "cl_clone3:" in asm and ("syscall" in asm if target == "x86_64" else "svc #0" in asm)
     assert "pile : work (et __spawn_work) prend au plus" in asm
 
 
