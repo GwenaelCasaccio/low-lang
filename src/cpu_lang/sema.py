@@ -18,6 +18,7 @@ from cpu_lang import (
     exprs,
     fields,
     fnptrs,
+    folds,
     frames,
     inline,
     isa,
@@ -228,6 +229,8 @@ class _Fn:
             self.types[name] = t
 
     def var_type(self, name: str, line: int) -> exprs.Type | None:
+        if name.startswith("&"):  # a global array read at a constant place (views.globals_at)
+            return exprs.type_of("ptr<u8>")
         if name in self.types and (name in self.names or name in self.spills or name in self.arrays):
             return self.types[name]
         reg = self.resolve_reg(name, line)
@@ -1812,8 +1815,11 @@ def _x86(module: s.Module, diags: list[Diagnostic], avx512: bool) -> tuple[Progr
     for f in module.functions:
         visit(f)
 
+    arrays = {g.name for g in module.globals if g.count is not None and g.symbol and not g.tls}
+
     def lower_function(written_f: s.Function, held: int, hungry: dict[int, int] | None = None) -> IrFunction:
         f, folded = views.fold(written_f)  # pointers that only name a place: in the addresses. The checks: as written
+        f = views.globals_at(f, arrays)
         clobbered = set().union(*(written(c) for c in exprs.callees(f) if c in by_name))
         typed = exprs.fn_calls(f)
         outgoing = 0
@@ -1927,6 +1933,7 @@ def _x86(module: s.Module, diags: list[Diagnostic], avx512: bool) -> tuple[Progr
         allocated = {v: r for v, r in fn.alloc.registers.items() if fn.names.get(v) == r}
         allocated |= {v: f"{fn.spills[v]} (pile)".split(" ", 1)[1] for v in fn.alloc.spills if v in fn.spills}
         body = products.one_multiplication(body)
+        body = folds.fold_copies(body)
         unmade = boolflags.reuse(f, body, signatures, fn.alloc.saved)
         if fn.alloc.frame:
             body = _with_frame(body, fn.alloc.frame, f.line)

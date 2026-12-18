@@ -47,6 +47,69 @@ def fold(f: s.Function, *, single: bool = False) -> tuple[s.Function, dict[str, 
         f = dataclasses.replace(f, body=_without(f.body, views))
 
 
+GLOBAL = "&"  # the root of a view on a global array: G[k] read at [rip + G + k bytes]
+
+
+def globals_at(f: s.Function, arrays: set[str]) -> s.Function:
+    """`var X: ptr<T> = &G` (comptime gives one to each global array a function reads, inlining
+    one per inlined function), X never written again and read only at constant indexes: X[k]
+    becomes `&G[bytes].@T`, read at [rip + G + bytes]; X, its lea and its register are gone.
+    std.json: `vpcmpeqb` against 2 constant vectors per string, 3 instructions less each time."""
+    writes: dict[str, int] = {p.name: 2 for p in f.params}
+    found: dict[str, _View] = {}
+    for st in _statements(f.body):
+        match st:
+            case s.VarDecl(name=name, kind=kind, init=s.AddrOf(symbol, tls=False)) if (
+                symbol in arrays and st.pin is None
+            ):
+                writes[name] = writes.get(name, 0) + 1
+                if (elem := _scalar(kind)) is not None:
+                    found[name] = _View(GLOBAL + symbol, elem, None, 1, 0)
+            case s.VarDecl(name=name):
+                writes[name] = writes.get(name, 0) + 1
+            case s.Assign(target=s.Name(name)):
+                writes[name] = writes.get(name, 0) + 2
+            case s.Assign(target=s.Values(items)):
+                for item in items:
+                    if isinstance(item, s.Name):
+                        writes[item.ident] = writes.get(item.ident, 0) + 2
+    addressed = exprs.address_taken(f)
+    found = {n: v for n, v in found.items() if writes[n] == 1 and n not in addressed}
+    if not found:
+        return f
+    f = dataclasses.replace(f, body=_placed(f.body, {n: v.root[1:] for n, v in found.items()}))
+    uses = _Uses(found, calls=False)
+    uses.visit(f.body, loop=False)
+    good = {
+        n: v
+        for n, v in found.items()
+        if n not in uses.refused
+        and all((form := exprs.affine(k)) is not None and not any(form[0].values()) for k in uses.at.get(n, []))
+    }
+    return dataclasses.replace(f, body=_without(f.body, good)) if good else f
+
+
+def _placed[T](node: T, symbols: dict[str, str]) -> T:
+    """`[X + 32]` written in an instruction, X the address of G: `[rip + G + 32]`."""
+    if isinstance(node, tuple):
+        return tuple(_placed(x, symbols) for x in node)  # type: ignore[return-value]
+    if isinstance(node, s.Mem) and node.symbol is None:
+        named = [t for t in node.terms if t.name is not None]
+        if len(named) == 1 and named[0].name in symbols and named[0].scale == 1:
+            rest = tuple(t for t in node.terms if t.name is None)
+            return s.Mem(rest, node.size, symbols[named[0].name])  # type: ignore[return-value]
+        return node
+    if not dataclasses.is_dataclass(node) or isinstance(node, type):
+        return node
+    changed = {}
+    for fl in dataclasses.fields(node):
+        old = getattr(node, fl.name)
+        new = _placed(old, symbols)
+        if new is not old and new != old:
+            changed[fl.name] = new
+    return dataclasses.replace(node, **changed) if changed else node
+
+
 def aliases(f: s.Function) -> tuple[s.Function, dict[str, tuple[str, str]]]:
     """`var d: ptr<u64> = ptr<u64>(dst)`, neither written again: the function without these
     declarations, and d -> (dst, the type of d): one register for both (aarch64)."""
@@ -244,7 +307,9 @@ class _Uses:
         for fl in dataclasses.fields(node):
             value = getattr(node, fl.name)
             if isinstance(value, str):  # a name elsewhere: an argument, a mask, the variable of a call
-                if value in self.views and not (isinstance(node, s.VarDecl) and fl.name == "name"):
+                declared = isinstance(node, s.VarDecl) and fl.name == "name"
+                symbol = isinstance(node, (s.AddrOf, s.Mem)) and fl.name == "symbol"  # a global, not the variable
+                if value in self.views and not declared and not symbol:
                     self.refused.add(value)
             else:
                 self.visit(value, loop=loop)

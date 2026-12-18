@@ -38,7 +38,7 @@ class Mem:
     symbol: str | None = None  # a global: [rip + symbol + disp]
 
     def __str__(self) -> str:
-        parts: list[str] = []
+        parts: list[str] = [self.symbol] if self.symbol else []
         for t in self.terms:
             if t.name is None:
                 text = str(abs(t.disp))

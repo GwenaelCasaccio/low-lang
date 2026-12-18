@@ -115,18 +115,17 @@ def test_scalar_result_main_loop_hsum_and_tail() -> None:
     assert (main.title, tail.title) == ("boucle ligne 5 (sum, principale)", "boucle ligne 5 (sum, reste)")
     texts = [codegen.instr_text(i) for i in f.body if isinstance(i, IrInstr)]
     # guard: the main loop runs only if a whole step (2 x 8 floats) remains
-    assert texts[:7] == [
+    assert texts[:6] == [
         "xor eax, eax",
         "vxorps ymm1, ymm1, ymm1",
         "vxorps ymm2, ymm2, ymm2",
-        "mov rcx, rdx",
-        "sub rcx, 16",
+        "lea rcx, [rdx - 16]",  # mov + sub folded (folds.py)
         "cmp rdx, 16",
         "jb .Ldot_endif0",
     ]
     assert [codegen.instr_text(i) for i in main.instrs()][-3:] == ["add rax, 16", "cmp rax, rcx", "jbe .Ldot_loop0"]
     # accumulators combined, then summed across lanes into s (xmm0): a fixed, visible sequence
-    assert texts[7:15] == [
+    assert texts[6:14] == [
         "vaddps ymm1, ymm1, ymm2",
         "vextractf128 xmm0, ymm1, 1",
         "vaddps xmm0, xmm0, xmm1",

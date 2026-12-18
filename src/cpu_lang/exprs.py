@@ -2678,6 +2678,14 @@ class Lowerer:
         if form is None:
             raise self.fail(f"'{what}': l'indice doit être de la forme i, i + k, k*i + c")
         names = {n: c for n, c in form[0].items() if c}
+        if base.startswith("&"):  # a global array at a constant place (views.globals_at): [rip + G + k]
+            disp = form[1] * stride + offset
+            place = (s.MemTerm(None, disp=disp),) if disp else ()
+            if self.type.cls is RegClass.GPR and size < 8:
+                mem = s.Mem(place, SIZE_NAME[size], base[1:])
+                self.narrow[mem] = elem
+                return mem
+            return s.Mem(place, None, base[1:])
         terms = [s.MemTerm(self.in_register(base, validate))]
         if base in self.fn.arrays:  # a local array: [rsp + i*4 + its displacement]
             terms = [s.MemTerm("rsp"), s.MemTerm(None, disp=self.fn.arrays[base])]
@@ -3165,7 +3173,7 @@ class Lowerer:
                     mem = self.index_mem(base, index, field, whole=True)
                 finally:
                     self.type = outer
-                self.raw("lea", t, self.operand(s.Mem(mem.terms)))
+                self.raw("lea", t, self.operand(s.Mem(mem.terms, None, mem.symbol)))
             case s.Name(ident) if ident in self.fn.arrays:
                 self.raw("lea", t, MemOp("rsp", None, 1, self.fn.arrays[ident]))
             case s.Name(ident) if ident in self.fn.spills:
@@ -3986,7 +3994,9 @@ class Lowerer:
                     t = vector  # a[i] = v (f32x8): 8 elements at once
             self.type = t
             element = isinstance(stmt.target, s.Index)
-            written = stmt.target.base if isinstance(stmt.target, s.Index) else str(stmt.target)
+            written = (
+                stmt.target.base.removeprefix("&") if isinstance(stmt.target, s.Index) else str(stmt.target)
+            )  # &G: G in place
             entry = stmt.value == s.AddrOf(written)  # its address, set at the entry (in a register or in memory)
             if written in self.fn.readonly and not entry and (element or written in self.fn.spills):
                 raise self.fail(f"'{written}' est une constante (.rodata) : on ne l'écrit pas")
