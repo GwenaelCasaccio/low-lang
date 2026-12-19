@@ -25,6 +25,8 @@ from __future__ import annotations
 
 from cpu_lang.uarch.model import CacheSpec, Cost, TlbSpec, Uarch
 
+NONE: tuple[frozenset[int], ...] = ()  # eliminated at rename: no port
+
 NAMES = (
     "alu0", "alu1", "alu2", "alu3",
     "jmp0", "jmp1",
@@ -125,7 +127,9 @@ GRACEMONT = Uarch(
     sources=("uops.info (ADL-E)", "Intel, optimization manual (E-core)", "Chips and Cheese, Gracemont"),
     costs={
         # fallback only, for forms uops.info does not cover
-        "mov:rr": Cost((frozenset(ALU),), 1),
+        # move elimination (#542), measured on an i7-1260P E-core: add + 2 chained mov r, r cost
+        # the add alone (1.00 cycle), + 4 mov 1.50, + 6 mov 1.80: eliminated, not always
+        "mov:rr": Cost(NONE, 0, "move elimination (pas toujours réussie)"),
         "lea": Cost((frozenset(ALU),), 1),
         "jmp": Cost((frozenset(JUMP),), 1),
         # by cl, measured on an i7-1260P: one per cycle, chained or not (so one port)
