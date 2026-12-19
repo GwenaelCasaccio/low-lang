@@ -119,3 +119,70 @@ test "lock protège la section" {
     assert(m[8] == 2)
     assert(m[0] == 0)
 }
+
+// --- verrous équitables (#196) : servis dans l'ordre d'arrivée --------------------------------
+//
+// lock(m[0]) @ticket : m[0] le prochain ticket (lock xadd), m[1] celui qui est servi ; chacun
+// attend que m[1] vaille son ticket, la sortie y écrit le suivant. Équitable, mais chaque sortie
+// envoie la ligne à tous ceux qui attendent.
+// lock(q[0]) @mcs(node) : q[0] le dernier arrivé ; chacun s'y inscrit par un échange (xchg) puis
+// attend sur son maillon, sa ligne à lui (node.stride = 64) ; la sortie ne touche que la ligne du
+// suivant. Le simulateur facture une prise N × (opération + 2 transferts), plus les sections des
+// N − 1 autres : linéaire, là où le test and test-and-set est quadratique.
+
+@data(n = 4096, threads = 4, m = uniform(0, 0))
+fn by_4_ticket(m: ptr<u64>, c: ptr<u64>, n: u64) {
+    var i: u64 = 0
+    @expect(races_per_iter == 0)
+    do {
+        lock(m[0]) @ticket {
+            c[0] += 1
+        }
+        i += 1
+    } while (i < n)
+}
+
+@data(n = 4096, threads = 4, q = uniform(0, 0), node.stride = 64)
+fn by_4_mcs(q: ptr<u64>, node: ptr<u64>, c: ptr<u64>, n: u64) {
+    var i: u64 = 0
+    @expect(races_per_iter == 0)
+    do {
+        lock(q[0]) @mcs(node) {
+            c[0] += 1
+        }
+        i += 1
+    } while (i < n)
+}
+
+@data(n = 4096, threads = 8, m = uniform(0, 0))
+fn by_8(m: ptr<u64>, c: ptr<u64>, n: u64) {
+    var i: u64 = 0
+    do {
+        lock(m[0]) {
+            c[0] += 1
+        }
+        i += 1
+    } while (i < n)
+}
+
+@data(n = 4096, threads = 8, m = uniform(0, 0))
+fn by_8_ticket(m: ptr<u64>, c: ptr<u64>, n: u64) {
+    var i: u64 = 0
+    do {
+        lock(m[0]) @ticket {
+            c[0] += 1
+        }
+        i += 1
+    } while (i < n)
+}
+
+@data(n = 4096, threads = 8, q = uniform(0, 0), node.stride = 64)
+fn by_8_mcs(q: ptr<u64>, node: ptr<u64>, c: ptr<u64>, n: u64) {
+    var i: u64 = 0
+    do {
+        lock(q[0]) @mcs(node) {
+            c[0] += 1
+        }
+        i += 1
+    } while (i < n)
+}

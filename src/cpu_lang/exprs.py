@@ -4583,6 +4583,8 @@ class Lowerer:
                     raise self.fail(f"'{stmt}': '{result}' reçoit {what} ; il est {rt.name}")
             if e.fn == "atomic_add":
                 self.atomic_add(cell, args[0], result)
+            elif e.fn == "atomic_swap":
+                self.atomic_swap(cell, args[0], result)
             elif e.fn == "atomic_load":
                 assert result is not None
                 self.atomic_load(cell, result)
@@ -4660,6 +4662,21 @@ class Lowerer:
         self.raw("lock xadd", mem, dest)  # dest: the value before the addition
         if not in_place:
             self.finish_reg(result, dest, normalize=False)
+            self.release(dest)
+
+    def atomic_swap(self, cell: s.Index, v: s.Expr, result: s.Name | None) -> None:
+        """old = atomic_swap(c[i], v): xchg [m], r, locked even without the prefix (written lock
+        xchg, as atomic_store seq_cst): r = old, [m] = v. A full barrier whatever the order."""
+        mem = self.cell(cell)
+        value = self.fn.unspill(v)
+        home = self.fn.unspill(result) if result is not None else None
+        in_place = isinstance(home, s.Name) and self.reg(home).info.canonical not in self.reads(cell)
+        dest = self.reg(home) if in_place and isinstance(home, s.Name) else self.temp()
+        self.gen_int(value, dest)
+        self.raw("lock xchg", mem, dest)
+        if not in_place:
+            if result is not None:
+                self.finish_reg(result, dest, normalize=False)
             self.release(dest)
 
     def cas(self, cell: s.Index, expected: s.Expr, new: s.Expr, result: s.Name | None) -> None:

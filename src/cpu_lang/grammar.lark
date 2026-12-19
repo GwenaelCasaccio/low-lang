@@ -144,6 +144,9 @@ kind: NAME                            // a type or a register
 ?targ: kind | INT -> type_number  // Ring<8>: the value of `struct Ring(comptime N: u64)`; Ring<N>, N a const
 
 section: "{" _NL stmt* "}"  // the body of a lock: a block whose closing line is kept (the release)
+lock_kind: "@spin" "(" expr ")" -> lock_spin   // tourne N fois, puis dort sur un futex (#195)
+         | "@ticket" -> lock_ticket            // équitable : un ticket, servi dans l'ordre (#196)
+         | "@mcs" "(" expr ")" -> lock_mcs     // chacun attend sur son maillon, sa ligne (#196)
 block: "{" _NL stmt* "}"
      | "{" inline_stmt "}"       // one-line block: if (c) { add x, 1 }, if (x > K) { x = K }
 ?inline_stmt: NAME [operand ("," operand)*] -> inline_instr
@@ -166,7 +169,7 @@ block: "{" _NL stmt* "}"
      | _OPT "(" opt_pass ("," opt_pass)* ")" block _NL -> opt_block  // opt(licm) { ... }
      | opt_attr stmt -> opt_stmt  // @opt(licm) before a loop
      | "bounds" "(" NAME ")" block _NL -> bounds_block  // bounds(check) { ... }, bounds(off) { ... }
-     | "lock" "(" lvalue ")" ["@spin" "(" expr ")"] section _NL -> lock_stmt  // lock(m[0]) { ... }: a critical section
+     | "lock" "(" lvalue ")" [lock_kind] section _NL -> lock_stmt  // lock(m[0]) { ... }: a critical section
      | "scope" block _NL -> scope_stmt    // scope { spawn(...) f(x) }: its threads joined at each exit (threads.py)
      | "spawn" "(" spawn_opt ("," spawn_opt)* ")" call_stmt -> spawn_stmt  // spawn(stack = 65536) f(a, &x)
      | label

@@ -3692,6 +3692,7 @@ entier ou pas du tout. Chaque opération est seule sur sa ligne, comme une divis
 | `atomic_add(c[i], v)` | `lock add [m], v` | `ldaddal v, xzr, [m]` |
 | `old = atomic_add(c[i], v)` | `lock xadd [m], r` (r : l'ancienne valeur) | `ldaddal v, old, [m]` |
 | `ok = cas(c[i], attendu, neuf)` | `lock cmpxchg [m], r` (attendu dans rax) + `sete` | `casal` + `cmp` + `cset` |
+| `old = atomic_swap(c[i], v)` (#196) | `xchg [m], r` (verrouillé sans préfixe ; r : l'ancienne valeur) | `swpal v, old, [m]` |
 | `fence()` | `mfence` | `dmb ish` |
 
 L'élément est un `u64` ou un `i64` ; les opérandes sont des variables ou des constantes. L'ordre
@@ -3806,6 +3807,7 @@ affaiblit l'ordre, qui est seq_cst par défaut : `atomic_store(c[i], v, release)
 | `atomic_store`, relaxed / release / seq_cst | `mov` / `mov` / `lock xchg` | `str` / `stlr` / `stlr` |
 | `atomic_add`, relaxed / acquire / release / seq_cst | `lock add` (tous) | `ldadd` / `ldadda` / `ldaddl` / `ldaddal` |
 | `cas`, idem | `lock cmpxchg` (tous) | `cas` / `casa` / `casl` / `casal` |
+| `atomic_swap`, idem | `xchg` (tous) | `swp` / `swpa` / `swpl` / `swpal` |
 
 Sur x86, chaque store garde son ordre et chaque load acquiert : release et acquire sont un `mov`
 simple. `publish_release` et la même boucle avec un store simple ont le même code, et la même
@@ -3978,8 +3980,58 @@ N est écrit dans le source : aucune heuristique de bibliothèque ne le choisit.
 
 Trois threads × 5000 prises d'une section courte (`examples/spinlock.cl`, i7-1260P) : tourner
 (`@spin(100)`) coûte 2,3 M cycles et dormir tout de suite (`@spin(0)`) 2,25 M sur les P-cores.
-La co-simulation voit bien le premier (+15 %, +5 % sur les E-cores) mais pas le convoi du second
-(−77 %) : le thread réveillé remet la cellule à 2, et chaque sortie refait un `wake` (#518).
+La co-simulation donne −50 % et −9 % sur les P-cores, +4 % et −71 % sur les E-cores (#518). Depuis
+#196, un `pause` y coûte ses cycles mesurés (165 sur le P-core, 62 sur l'E-core) : 100 tours
+laissent au thread qui tient le verrou le temps de le reprendre, et la co-simulation fait dormir
+les autres plus tôt que la machine.
+
+### Verrous équitables : `lock(m[i]) @ticket { … }`, `lock(q[i]) @mcs(node) { … }`
+
+`examples/fair_locks.cl` (#196). Le verrou simple (test and test-and-set) n'est pas équitable :
+celui qui vient de le rendre le reprend souvent, et à chaque sortie les cœurs en attente se ruent
+sur la ligne. Deux verrous servent dans l'ordre d'arrivée.
+
+```
+lock(m[0]) @ticket {     deux mots : m[0] le prochain ticket, m[1] celui qui est servi
+    c[0] += 1            prendre : my = atomic_add(m[0], 1) (lock xadd, ldadd), puis pause()
+}                        jusqu'à ce qu'un load acquire de m[1] lise my
+                         rendre : atomic_store(m[1], my + 1, release)
+
+lock(q[0]) @mcs(node) {  q[0] : le dernier arrivé (0 : libre) ; node : un ptr<u64> écrit par
+    c[0] += 1            le programme, sa ligne à lui ; node[0] le suivant, node[1] 1 s'il attend
+}                        prendre : prev = atomic_swap(q[0], node) ; s'il y en avait un,
+                         prev[0] = node, puis pause() jusqu'à node[1] == 0 (sur sa propre ligne)
+                         rendre : node[0] nul ? un cas de q[0] de node à 0 ; s'il échoue,
+                         attendre node[0] ; puis suivant[1] = 0 (la seule ligne du suivant)
+```
+
+Le maillon est écrit par le programme : un par thread, sur sa ligne (`&nodes[8 * k]`, ou
+`node.stride = 64` dans `@data(threads = N)`). Un `@ticket` envoie la ligne servie à tous ceux
+qui attendent à chaque sortie ; un `@mcs` ne touche que la ligne du suivant.
+
+Mesuré (i7-1260P, `cpu-lang bench examples/fair_locks.cl`, cycles par prise, N threads qui
+ajoutent 1 au même compteur, partis ensemble ; machine pas tout à fait au repos) :
+
+| E-cores | 2 | 4 | 8 |
+|---|---|---|---|
+| test and test-and-set | 109 | 164 | 394 |
+| `@ticket` | 271 | 540 | 597 |
+| `@mcs` | 402 | 425 | 407 |
+
+| P-cores | 2 | 4 |
+|---|---|---|
+| test and test-and-set | 99 | 242 |
+| `@ticket` | 200 | 480 |
+| `@mcs` | 518 | 426 |
+
+Le coût d'une prise MCS ne dépend pas de N : le temps total croît comme N, là où le verrou simple
+triple de 4 à 8 cœurs. Pour une section courte et peu de cœurs, le verrou simple reste le plus
+rapide, parce qu'il est injuste : il garde la ligne sur le même cœur.
+
+Le simulateur d'une boucle `@data(threads = N)` facture une prise `@ticket` ou `@mcs`
+N × (opération + 2 transferts), plus les sections des N − 1 autres : linéaire. Il surestime encore
+MCS (1 349 cycles simulés à 4 E-cores). La co-simulation d'un `scope` voit le verrou simple
+presque sans dispute (50 cycles par prise, 394 mesurés à 8 cœurs) : #518.
 
 ### Plusieurs codes à la fois : `sim` sur un `scope`
 

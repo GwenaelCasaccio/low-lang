@@ -765,8 +765,13 @@ class _ToSyntax(Transformer[Token, s.Module]):
         if (why := _not_in_section(body)) is not None:
             raise ParseError(f"lock({cell}) : {why} dans la section critique", meta.line, meta.column)
         line = meta.line
-        if spins is not None:
-            return _futex_lock(cell, spins, body, line, end, col=meta.column)
+        match spins:
+            case ("ticket", _):
+                return _ticket_lock(cell, body, line, end)
+            case ("mcs", node):
+                return _mcs_lock(cell, node, body, line, end, col=meta.column)
+            case ("spin", n):
+                return _futex_lock(cell, n, body, line, end, col=meta.column)
         ok, v = s.Name(f"lock{line}.ok"), s.Name(f"lock{line}.v")
         take = s.Assign(ok, "", s.Atomic("cas", (cell, s.Imm(0), s.Imm(1)), "acquire", "acquire"), line)
         spin = s.Loop(
@@ -778,6 +783,15 @@ class _ToSyntax(Transformer[Token, s.Module]):
         acquire = s.Loop((take, wait), s.Cond(ok, "==", s.Imm(0), line), (), line, role="prise du verrou")
         release = s.Assign(s.Values(()), "", s.Atomic("atomic_store", (cell, s.Imm(0)), "release", "release"), end)
         return [s.VarDecl(ok.ident, "bool", line), s.VarDecl(v.ident, "u64", line), acquire, *body, release]
+
+    def lock_spin(self, meta: Meta, ch: list[Any]) -> tuple[str, s.Expr]:
+        return "spin", ch[0]
+
+    def lock_ticket(self, meta: Meta, ch: list[Any]) -> tuple[str, None]:
+        return "ticket", None
+
+    def lock_mcs(self, meta: Meta, ch: list[Any]) -> tuple[str, s.Expr]:
+        return "mcs", ch[0]
 
     def section(self, meta: Meta, ch: list[s.Stmt | list[s.Stmt]]) -> tuple[tuple[s.Stmt, ...], int]:
         return self.block(meta, ch), meta.end_line
@@ -1890,6 +1904,82 @@ def _futex_lock(
     kinds = ((ok, "bool"), (v, "u64"), (k, "u64"), (c, "u64"), (swapped, "bool"), (old, "u64"), (woken, "u64"))
     decls = [s.VarDecl(x.ident, kind, line) for x, kind in kinds]
     return [*decls, *take, slow, asleep, *body, give, wake]
+
+
+def _store(cell: s.Index, v: s.Expr, order: str, line: int, role: str = "") -> s.Assign:
+    return s.Assign(s.Values(()), "", s.Atomic("atomic_store", (cell, v), order, role), line)
+
+
+def _spin_until(v: s.Name, load: s.Atomic, cond: s.CondExpr, line: int, role: str) -> s.If:
+    """while (cond) { pause() ; v = load }: s.Loop is a do-while, so behind its own test."""
+    pause = s.Assign(s.Values(()), "", s.Atomic("pause", ()), line)
+    return s.If(cond, (s.Loop((pause, s.Assign(v, "", load, line)), cond, (), line, role=role),), (), None, line)
+
+
+def _ticket_lock(cell: s.Index, body: tuple[s.Stmt, ...], line: int, end: int) -> list[s.Stmt]:
+    """lock(m[i]) @ticket { body } (#196): two words, m[i] the next ticket, m[i + 1] the one served.
+    my = atomic_add(m[i], 1) (lock xadd, ldadd), then wait with pause() until an acquire load of
+    m[i + 1] reads my ; the release: atomic_store(m[i + 1], my + 1, release). Fair: served in the
+    order of the tickets. Each release sends the line to every waiter (they all read it)."""
+    n = f"lock{line}"
+    my, cur, nxt = (s.Name(f"{n}.{x}") for x in ("my", "cur", "next"))
+    served = dataclasses.replace(cell, index=s.BinOp("+", cell.index, s.Imm(1)))
+    load = s.Atomic("atomic_load", (served,), "acquire")
+    take = s.Assign(my, "", s.Atomic("atomic_add", (cell, s.Imm(1)), "relaxed", "acquire"), line)
+    wait = _spin_until(cur, load, s.Cond(cur, "!=", my, line), line, "attente de son ticket")
+    give = (s.Assign(nxt, "", s.BinOp("+", my, s.Imm(1)), end), _store(served, nxt, "release", end, "release"))
+    decls = [s.VarDecl(x.ident, "u64", line) for x in (my, cur, nxt)]
+    return [*decls, take, s.Assign(cur, "", load, line), wait, *body, *give]
+
+
+def _mcs_lock(cell: s.Index, node: s.Expr, body: tuple[s.Stmt, ...], line: int, end: int, *, col: int) -> list[s.Stmt]:
+    """lock(q[i]) @mcs(node) { body } (#196, J. Mellor-Crummey et M. Scott): q[i] holds the last
+    waiting node (0: free) ; node, a ptr<u64> the program gives (its own line), node[0] the next
+    one, node[1] 1 while it waits. node set, then prev = atomic_swap(q[i], node) ; if there was
+    one, prev[0] = node and wait until node[1] reads 0, on its own line. The release: if node[0]
+    is 0, a cas of q[i] from node to 0 ; if that fails, someone is linking itself: wait for
+    node[0] ; then next[1] = 0, the line of the next one only."""
+    if not isinstance(node, s.Name):
+        raise ParseError(f"lock({cell}) @mcs({node}) : le maillon est une variable, un ptr<u64>", line, col)
+    n = f"lock{line}"
+    me, prev, w, nxt, ok = (s.Name(f"{n}.{x}") for x in ("me", "prev", "w", "next", "ok"))
+    pp, np = s.Name(f"{n}.pp"), s.Name(f"{n}.np")
+    link, flag = s.Index(node.ident, s.Imm(0)), s.Index(node.ident, s.Imm(1))
+    wait = _spin_until(w, s.Atomic("atomic_load", (flag,), "acquire"), s.Cond(w, "!=", s.Imm(0), line), line,
+                       "attente sur son maillon")  # fmt: skip
+    queued = s.If(
+        s.Cond(prev, "!=", s.Imm(0), line),
+        (s.Assign(pp, "", s.Convert("ptr<u64>", prev), line),
+         _store(s.Index(pp.ident, s.Imm(0)), me, "release", line),
+         s.Assign(w, "", s.Atomic("atomic_load", (flag,), "acquire"), line), wait),
+        (), None, line,
+    )  # fmt: skip
+    take = (
+        _store(link, s.Imm(0), "relaxed", line),
+        _store(flag, s.Imm(1), "relaxed", line),
+        s.Assign(me, "", s.Convert("u64", node), line),
+        s.Assign(prev, "", s.Atomic("atomic_swap", (cell, me), "seq_cst", "acquire"), line),
+        queued,
+    )
+    linking = _spin_until(nxt, s.Atomic("atomic_load", (link,), "acquire"), s.Cond(nxt, "==", s.Imm(0), end), end,
+                          "attente du suivant")  # fmt: skip
+    alone = s.If(
+        s.Cond(nxt, "==", s.Imm(0), end),
+        (s.Assign(ok, "", s.Imm(0), end),
+         s.Assign(ok, "", s.Atomic("cas", (cell, me, s.Imm(0)), "release", "release"), end),
+         s.If(s.Cond(ok, "==", s.Imm(0), end), (linking,), (), None, end)),
+        (), None, end,
+    )  # fmt: skip
+    hand = s.If(
+        s.Cond(nxt, "!=", s.Imm(0), end),
+        (s.Assign(np, "", s.Convert("ptr<u64>", nxt), end),
+         _store(s.Index(np.ident, s.Imm(1)), s.Imm(0), "release", end)),
+        (), None, end,
+    )  # fmt: skip
+    give = (s.Assign(nxt, "", s.Atomic("atomic_load", (link,), "acquire"), end), alone, hand)
+    kinds = ((me, "u64"), (prev, "u64"), (w, "u64"), (nxt, "u64"), (ok, "bool"), (pp, "ptr<u64>"), (np, "ptr<u64>"))
+    decls = [s.VarDecl(x.ident, kind, line) for x, kind in kinds]
+    return [*decls, *take, *body, *give]
 
 
 def _not_in_section(body: tuple[s.Stmt, ...], in_loop: bool = False) -> str | None:

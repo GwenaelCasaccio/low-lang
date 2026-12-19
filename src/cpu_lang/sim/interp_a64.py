@@ -71,7 +71,9 @@ def _f32(x: float) -> float:
 
 
 # LSE: a load and a store, locked together (a, l: acquire, release)
-ATOMICS = frozenset({"ldadd", "ldadda", "ldaddl", "ldaddal", "cas", "casa", "casl", "casal"})
+ATOMICS = frozenset(
+    {"ldadd", "ldadda", "ldaddl", "ldaddal", "cas", "casa", "casl", "casal", "swp", "swpa", "swpl", "swpal"}
+)
 ORDERED_LOADS = ("ldar", "ldapr")  # atomic_load: acquire loads, read like ldr
 ORDERED_STORES = ("stlr",)  # atomic_store: a release store, written like str
 
@@ -331,8 +333,8 @@ class A64Machine(_Machine):
         self._writeback(instr, mem)
 
     def _atomic(self, instr: IrInstr) -> None:
-        """ldaddal xs, xt, [xn]: xt = old, [xn] = old + xs ; casal xs, xt, [xn]: if [xn] == xs
-        then [xn] = xt ; xs = old either way."""
+        """ldaddal xs, xt, [xn]: xt = old, [xn] = old + xs ; swpal: xt = old, [xn] = xs ;
+        casal xs, xt, [xn]: if [xn] == xs then [xn] = xt ; xs = old either way."""
         a, b, mem = instr.operands
         assert isinstance(a, RegOp) and isinstance(b, RegOp) and isinstance(mem, MemOp)
         address = self.address(mem)
@@ -340,6 +342,9 @@ class A64Machine(_Machine):
         x, y = self.value(a), self.value(b)
         if instr.mnemonic.startswith("ldadd"):
             new = None if old is None or x is None else (old + x) & MASK
+            self.write(b, old)
+        elif instr.mnemonic.startswith("swp"):  # swpal xs, xt, [xn]: xt = old, [xn] = xs
+            new = x
             self.write(b, old)
         else:
             same = None if old is None or x is None else old == x
