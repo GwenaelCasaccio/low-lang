@@ -729,6 +729,62 @@ def profile(  # noqa: PLR0917 - typer maps parameters to CLI options
 
 
 @app.command()
+def scale(  # noqa: PLR0917 - typer maps parameters to CLI options
+    file: FileArg,
+    uarch: UarchOpt = None,
+    function: Annotated[str | None, typer.Option("--function", "-f", help="cette fonction seulement")] = None,
+    measure: Annotated[bool, typer.Option(help="mesurer aussi sur la machine (bench, threads compris)")] = False,
+    reps: Annotated[int, typer.Option(min=1, help="--measure : appels par mesure")] = 5,
+    trials: Annotated[int, typer.Option(min=1, help="--measure : mesures, on garde la meilleure")] = 10,
+) -> None:
+    """Le speedup d'un appel selon son nombre de threads, @data(t = scaling(1, 2, 4, 8)) (#203) :
+    co-simulé (et mesuré), Amdahl et USL ajustés, les contrats @expect(scaling(8) >= 6) vérifiés."""
+    from rich.table import Table  # noqa: PLC0415
+
+    from cpu_lang import scaling  # noqa: PLC0415
+
+    program, ua = _load(file, uarch, function=function)
+    chosen = [f for f in program.functions if f.scaled is not None and function in (None, f.name)]
+    if not chosen:
+        err.print("[bold red]erreur:[/] aucune fonction avec @data(t = scaling(...))")
+        raise typer.Exit(2)
+    failed = False
+    for fn in chosen:
+        try:
+            points = scaling.simulate(program, fn, ua)
+            runs = {"simulé": {n: p.cycles for n, p in points.items()}}
+            if measure:
+                runs["mesuré"] = scaling.measure(program, fn, ua, reps=reps, trials=trials)
+        except (scaling.ScalingError, bench_mod.BenchError) as problem:
+            err.print(f"[bold red]erreur:[/] {escape(str(problem))}")
+            raise typer.Exit(2) from problem
+        assert fn.scaled is not None
+        table = Table(title=f"{fn.name} · {ua.name} · {fn.scaled[0]} threads", title_justify="left")
+        table.add_column("threads", justify="right")
+        for kind in runs:
+            table.add_column(f"cycles {kind}", justify="right")
+            table.add_column(f"speedup {kind}", justify="right")
+        for n in fn.scaled[1]:
+            row = [str(n)]
+            for cycles in runs.values():
+                row += [f"{cycles[n]:,.0f}".replace(",", " "), f"{scaling.speedup(cycles, n):.2f}"]
+            table.add_row(*row)
+        console.print(table)
+        for kind, cycles in runs.items():
+            f = scaling.fit(cycles)
+            why = scaling.cause(f, points) if kind == "simulé" else f.cause()
+            console.print(f"  {kind} : Amdahl σ = {f.amdahl:.3f} ; USL σ = {f.sigma:.3f}, κ = {f.kappa:.4f} ; {why}")
+            for e in (e for e in fn.scaling if scaling.applies(e, ua)):
+                ok = scaling.holds(e, cycles)
+                failed |= not ok
+                mark = "[green]✔[/]" if ok else "[bold red]✘[/]"
+                sp = scaling.speedup(cycles, int(e.arg))
+                console.print(f"  {mark} {kind} : @expect({e}) : {sp:.2f}")
+    if failed:
+        raise typer.Exit(1)
+
+
+@app.command()
 def bench(  # noqa: PLR0917 - typer maps parameters to CLI options
     file: FileArg,
     uarch: UarchOpt = None,

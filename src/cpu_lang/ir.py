@@ -310,6 +310,8 @@ class IrFunction:
     same_as: str | None = None  # @same_as(dot_ref): the function whose cost it must have (equivalence.py)
     core: str | None = None  # spawn(pin = ecore(...)) of every thread running it: that core's model (#191)
     vs_c: tuple[Expect, ...] = ()  # @expect(vs_c <= 1.05) before fn: its call against its C reference (against.py)
+    scaling: tuple[Expect, ...] = ()  # @expect(scaling(8) >= 6) before fn: its speedup at 8 threads (scaling.py)
+    scaled: tuple[str, tuple[int, ...]] | None = None  # @data(t = scaling(1, 2, 4, 8)): the parameter, its values
 
     def loops(self) -> list[IrLoop]:
         found: list[IrLoop] = []

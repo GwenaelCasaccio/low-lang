@@ -1654,6 +1654,17 @@ GAS_OPERATORS = frozenset(
 )
 
 
+def _scaling(f: s.Function, fn: _Fn, ir: IrFunction) -> tuple[tuple[s.Expect, ...], tuple[str, tuple[int, ...]] | None]:
+    """@expect(scaling(8) >= 6) (#203): N among the values of @data(t = scaling(...))."""
+    contracts = tuple(e for e in f.expects if e.metric == "scaling")
+    for e in contracts:
+        if f.scaled is None:
+            fn.error(e.line, f"@expect({e}) : écris le paramètre du nombre de threads, @data(t = scaling(1, 2, 4, 8))")
+        elif int(e.arg) not in f.scaled[1]:
+            fn.error(e.line, f"@expect({e}) : {e.arg} n'est pas dans scaling{f.scaled[1]}")
+    return contracts, f.scaled
+
+
 def analyze(
     module: s.Module, *, avx512: bool = False, target: Target = X86_64, keep: frozenset[str] = frozenset()
 ) -> tuple[Program, list[Diagnostic]]:
@@ -1961,6 +1972,7 @@ def _x86(module: s.Module, diags: list[Diagnostic], avx512: bool) -> tuple[Progr
         ir.loop_align = f.align_loops or 16  # codegen.LOOP_ALIGN_LOG2
         ir.same_as = f.same_as
         ir.vs_c = tuple(e for e in f.expects if e.metric == "vs_c")
+        ir.scaling, ir.scaled = _scaling(f, fn, ir)
         ir.sites = f.sites
         ir.cold = [
             (b[0].name, b[-1].name) for b in fn.cold_blocks if isinstance(b[0], IrLabel) and isinstance(b[-1], IrLabel)
