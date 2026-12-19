@@ -4100,8 +4100,32 @@ adresse multiple de 64.
 
 `examples/chan.cl`, 20 000 messages : entre deux P-cores, 1,53 M cycles avec B = 1, 0,46 M avec
 B = 64 ; deux E-cores d'un même groupe partagent leur L2, et B n'y change rien (≈ 285 000). La
-co-simulation ne voit pas encore l'effet du lot (#518) ; le contrat `transfers_per_msg` attend
-des contrats sur un `scope` (#596).
+co-simulation ne voit pas encore l'effet du lot (#518).
+
+#### Un contrat sur un scope : `@expect(transfers_per_msg <= x, per = n)`
+
+#596. Écrit juste avant `scope { ... }`, le contrat porte sur la co-simulation de la fonction,
+lancée avec ses @data.
+
+- **Les métriques** : `transfers`, les lignes que les threads du scope ont reçues d'un autre
+  cœur (le total), ou `transfers_per_msg`, ce total divisé par `per`. `per` est un nombre, ou un
+  paramètre que @data donne : n messages, n passages.
+- **La vérification** : `cpu-lang sim` et `cpu-lang test` vérifient le contrat, et `test` échoue
+  s'il ne tient pas. Chaque scope a ses contrats ; `@expect(gracemont: ...)` ne vaut que sur ce
+  cœur.
+- **La mesure** : `cpu-lang bench` affiche en regard les chargements dont la ligne venait modifiée
+  d'un autre cœur, comptés par perf (HITM), pour comparer seulement. Ils sont comptés autour de
+  `--reps` appels, tous les scopes de l'appel ensemble.
+
+| `examples/chan.cl`, lignes par message | co-simulation | mesuré, 2 P-cores (HITM) |
+|---|---|---|
+| B = 1 | 0,243 | 0,462 |
+| B = 64 | 0,141 | 0,136 |
+
+Avec B = 64, la mesure recoupe la co-simulation. Avec B = 1, la machine reçoit deux fois plus de
+lignes : c'est l'effet du lot que la co-simulation ne voit pas (#518). Deux E-cores d'un même
+module partagent leur L2 : une ligne qui passe de l'un à l'autre ne passe pas par le L3, et perf
+ne la compte pas (0,017).
 
 ### Plusieurs producteurs : `std.mpmc`
 

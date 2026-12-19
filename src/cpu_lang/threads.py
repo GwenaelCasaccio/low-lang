@@ -70,6 +70,7 @@ class _Rewriter:
         self.wrappers: dict[str, s.Function] = {}
         self.sites: list[s.SpawnSite] = []
         self.source: str | None = None
+        self.contracts: list[tuple[int, s.Expect]] = []  # the function's scope contracts (#596)
 
     def spawn(self, sp: s.Spawn, head: str) -> s.Stmt:
         line = sp.line
@@ -134,6 +135,7 @@ class _Rewriter:
 
     def scope(self, sc: s.Scope) -> s.Stmt:
         head = f"scope{sc.line}.threads"
+        self.contracts += [(sc.end, e) for e in sc.expects]  # the join is on sc.end: the co-simulation's key
         body = map_nodes(sc.body, s.Spawn, lambda sp: self.spawn(sp, head))
         join = s.Defer((s.CallStmt(s.FnCall("thread_join_all", (s.Name(head),)), sc.end),), sc.line)
         return _block((s.VarDecl(head, "ptr<u64>", sc.line, init=s.Imm(0)), join, *body), sc.line)
@@ -203,8 +205,9 @@ def rewrite(module: s.Module) -> s.Module:
     r = _Rewriter(module)
     functions = []
     for f in module.functions:
-        r.source = f.source
-        functions.append(dataclasses.replace(f, body=r.body(f.body)))
+        r.source, r.contracts = f.source, []
+        body = r.body(f.body)
+        functions.append(dataclasses.replace(f, body=body, scopes=(*f.scopes, *r.contracts)))
     r.source = None
     tests = [dataclasses.replace(t, body=r.body(t.body)) for t in module.tests]
     return dataclasses.replace(

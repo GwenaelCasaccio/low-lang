@@ -312,6 +312,8 @@ class IrFunction:
     vs_c: tuple[Expect, ...] = ()  # @expect(vs_c <= 1.05) before fn: its call against its C reference (against.py)
     scaling: tuple[Expect, ...] = ()  # @expect(scaling(8) >= 6) before fn: its speedup at 8 threads (scaling.py)
     scaled: tuple[str, tuple[int, ...]] | None = None  # @data(t = scaling(1, 2, 4, 8)): the parameter, its values
+    # @expect(transfers_per_msg <= 0.2, per = n) before a scope (#596): (its last line, the contract)
+    scopes: tuple[tuple[int, Expect], ...] = ()
 
     def loops(self) -> list[IrLoop]:
         found: list[IrLoop] = []

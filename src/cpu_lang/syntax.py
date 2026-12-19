@@ -400,6 +400,7 @@ class Expect:
     uarch: str = ""  # @expect(gracemont: ...): checked on this microarchitecture only
     arg: str = ""  # carried(acc): the variable the metric is about
     at: int = 0  # written before an `if`: the line of its condition (the branch it is about)
+    per: str = ""  # before a scope, `per = n`: what the scope's total is divided by (#596)
 
     def __str__(self) -> str:
         core = f"{self.uarch}: " if self.uarch else ""
@@ -412,7 +413,8 @@ class Expect:
             return "publishes({} before {})".format(*self.word.split(","))
         if not self.op:  # @expect(own_lines): a property
             return f"{core}{metric}"
-        return f"{core}{metric} {self.op} {self.word or f'{self.value:g}'}"
+        per = f", per = {self.per}" if self.per else ""
+        return f"{core}{metric} {self.op} {self.word or f'{self.value:g}'}{per}"
 
 
 @dataclass(frozen=True)
@@ -884,6 +886,7 @@ class Scope:
     body: tuple[Stmt, ...]
     line: int
     end: int
+    expects: tuple[Expect, ...] = ()  # @expect(transfers_per_msg <= 0.2, per = n) before it (#596)
 
     def __str__(self) -> str:
         return "scope"
@@ -1018,6 +1021,8 @@ class Function:
     hot: tuple[str, ...] = ()  # @hot(pc, op): never evicted, callee-saved registers first (checked)
     only: tuple[str, ...] = ()  # `fn f() for x86_64`: a variant, for these targets or cores (variants.py)
     scaled: tuple[str, tuple[int, ...]] | None = None  # @data(t = scaling(1, 2, 4, 8)) (#203, scaling.py)
+    # the contracts written before its scopes (#596): (the scope's last line, the contract), threads.py
+    scopes: tuple[tuple[int, Expect], ...] = ()
     inline: bool = False  # @inline: its calls are replaced by a copy of its body (inline.py)
     align_loops: int | None = None  # @align_loops(32): its loops start on that boundary (16 by default)
     same_as: str | None = None  # @same_as(dot_ref): its cost must be that of dot_ref (equivalence.py)

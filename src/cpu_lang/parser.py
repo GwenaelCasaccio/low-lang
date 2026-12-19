@@ -847,7 +847,17 @@ class _ToSyntax(Transformer[Token, s.Module]):
         return _barrier(cell, n, meta.line)
 
     def scope_stmt(self, meta: Meta, ch: list[Any]) -> s.Scope:
-        return s.Scope(ch[0], meta.line, meta.end_line)
+        """`@expect(transfers_per_msg <= 0.2, per = n)` before it (#596): checked on the co-simulation."""
+        expects = tuple(c for c in ch if isinstance(c, s.Expect))
+        for e in expects:
+            if e.metric not in SCOPE_METRICS:
+                raise ParseError(f"@expect({e}) devant un scope : {', '.join(SCOPE_METRICS)}", e.line, 1)
+            if e.op not in ("<=", "<") or e.word or e.arg:
+                raise ParseError(f"@expect({e}) devant un scope : une borne haute, {e.metric} <= x", e.line, 1)
+            if e.metric.endswith("_per_msg") and not e.per:
+                raise ParseError(f"@expect({e}) : divisé par quoi ? écris per = n (n messages, n passages)", e.line, 1)
+        line = expects[-1].line + 1 if expects else meta.line
+        return s.Scope(ch[-1], line, meta.end_line, expects)
 
     def spawn_opt(self, meta: Meta, ch: list[Any]) -> tuple[str, s.Expr]:
         return str(ch[0]), ch[1]
@@ -1493,12 +1503,13 @@ class _ToSyntax(Transformer[Token, s.Module]):
         return s.Loop(body, cond, (*expects, *_branch_expects(body)), meta.line)
 
     def expect(self, meta: Meta, ch: list[Token]) -> s.Expect:
-        core, metric, arg, op, value = ch
+        core, metric, arg, op, value, per = ch
         uarch = str(core) if core is not None else ""
         of = str(arg) if arg is not None else ""
+        by = str(per) if per is not None else ""
         if value.type == "NAME":
-            return s.Expect(str(metric), str(op), 0.0, meta.line, word=str(value), uarch=uarch, arg=of)
-        return s.Expect(str(metric), str(op), float(value), meta.line, uarch=uarch, arg=of)
+            return s.Expect(str(metric), str(op), 0.0, meta.line, word=str(value), uarch=uarch, arg=of, per=by)
+        return s.Expect(str(metric), str(op), float(value), meta.line, uarch=uarch, arg=of, per=by)
 
     def expect_flag(self, meta: Meta, ch: list[Token]) -> s.Expect:
         """@expect(own_lines): a property, without a comparison (op "")."""
@@ -2151,6 +2162,10 @@ def _rw_write(cell: s.Index, body: tuple[s.Stmt, ...], line: int, end: int) -> l
     give = _store(cell, s.Imm(0), "release", end, "release")
     kinds = ((v, "u64"), (w, "u64"), (nv, "u64"), (ok, "bool"))
     return [*(s.VarDecl(x.ident, k, line) for x, k in kinds), *take, *body, give]
+
+
+# before a scope (#596): the lines its threads received, all of them (a total), or divided by `per`
+SCOPE_METRICS = ("transfers", "transfers_per_msg")
 
 
 def _barrier(cell: s.Index, n: s.Expr, line: int) -> list[s.Stmt]:

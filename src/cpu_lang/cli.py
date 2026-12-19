@@ -341,6 +341,27 @@ def build(  # noqa: PLR0917 - typer maps parameters to CLI options
     console.print(f"[green]✔[/] {out}{how}")
 
 
+def _print_scope_checks(checks: list[mpmd.ScopeCheck], ua: Uarch, name: str = "") -> bool:
+    """The contracts before the scopes (#596), on ua's co-simulation; True if one fails."""
+    failed = False
+    for c in checks:
+        e = c.contract
+        where = f"{name}, " if name else ""
+        if c.value is None:
+            line = Text.assemble(
+                Text("✘ ", style="bold red"), f"{where}ligne {e.line} : @expect({e}) : scope jamais atteint"
+            )
+            failed = True
+        else:
+            mark = Text("✔ ", style="green") if c.ok else Text("✘ ", style="bold red")
+            got = f"{c.value:.3f}".rstrip("0").rstrip(".") if e.per else f"{c.value:.0f}"
+            line = Text.assemble(mark, f"{where}ligne {e.line} : @expect({e}) ({ua.key}) : {got}",
+                                 (f"  ({c.received} lignes reçues)" if e.per else "", "dim"))  # fmt: skip
+            failed |= not c.ok
+        console.print(line)
+    return failed
+
+
 @app.command("test")
 def test_cmd(  # noqa: PLR0917 - les options de la commande
     file: FileArg,
@@ -388,8 +409,28 @@ def test_cmd(  # noqa: PLR0917 - les options de la commande
     failed = sum(not o.ok for o in outcomes)
     style = "bold red" if failed else "bold green"
     console.print(Text(f"{len(outcomes) - failed}/{len(outcomes)} tests réussis", style=style))
+    if _check_scope_contracts(program, ua):
+        failed += 1
     if failed:
         raise typer.Exit(1)
+
+
+def _check_scope_contracts(program: Program, ua: Uarch) -> bool:
+    """cpu-lang test: the contracts before the scopes (#596), each function of the file that has
+    some co-simulated with its @data on ua; True if one fails."""
+    from cpu_lang import bench as bench_mod  # noqa: PLC0415
+
+    failed = False
+    for fn in (f for f in program.functions if f.scopes and f.module is None):
+        try:
+            with console.status(f"co-simulation de {fn.name} (contrats des scopes)..."):
+                together = mpmd.simulate(program, fn, dict(fn.data), ua, bench_mod.mpmd_cores(ua))
+        except mpmd.MpmdError as e:
+            err.print(f"[bold red]erreur:[/] {fn.name} : {escape(str(e))}")
+            failed = True
+            continue
+        failed |= _print_scope_checks(mpmd.check_scopes(fn, together, ua), ua, fn.name)
+    return failed
 
 
 @app.command()
@@ -508,6 +549,7 @@ def sim(  # noqa: PLR0917 - typer maps parameters to CLI options
                     failed = True
                     continue
                 print_mpmd(console, together)
+                failed |= _print_scope_checks(mpmd.check_scopes(cfn, together, core, data_of), core)
             continue
         for k in range(len(fn.loops())):
             found = True
