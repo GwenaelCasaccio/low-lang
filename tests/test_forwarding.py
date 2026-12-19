@@ -152,13 +152,12 @@ fn gemm(a: ptr<f32>, b: ptr<f32>, c: ptr<f32> noalias, n: u64) {{
 def test_each_run_of_an_inner_loop_has_its_own_store(passes: str) -> None:
     """c[i * n + j], written one turn of p earlier: 23 of the 24 turns read an older store. With one
     pair kept for the whole outer turn, every load waited for the store just before it: 5437 cycles.
-    Measured on Golden Cove: 1495 (licm), 1497 (licm, cse). With (licm, cse) the inner loop has one
-    copy less since `i` stays in a register: simulated 1318, measured the same 1497 (#515: 15 % until
-    the model knows what holds the loop to 2.6 cycles per iteration)."""
+    Measured on Golden Cove: 1398 (licm), 1218 (licm, cse); 1495 and 1497 before an inlined copy
+    shared the register of its source (exprs.allocate, same_value), the inner loop a copy shorter."""
     fn = compile_ok(GEMM.format(passes=passes)).functions[0]
     r = analyze_loop(fn, fn.loops()[0], GOLDEN_COVE)
     assert r.memory is not None and r.memory.forwarded_per_iter == pytest.approx(23 * 24, rel=0.01)
-    assert r.cycles_per_iter == pytest.approx(1496, rel=0.1 if passes == "licm" else 0.15)
+    assert r.cycles_per_iter == pytest.approx(1398 if passes == "licm" else 1218, rel=0.1)
 
 
 TWICE = """@data(n = 200)
