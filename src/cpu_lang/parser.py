@@ -247,6 +247,18 @@ def _fold(e: _ConstExpr, known: dict[str, int]) -> int | None:
 ENTRY_PARAMS = (("argc", "u64"), ("argv", "ptr<ptr<u8>>"), ("envp", "ptr<ptr<u8>>"))
 
 
+def _scaled(items: Any, line: int) -> tuple[str, tuple[int, ...]] | None:
+    """@data(t = scaling(1, 2, 4, 8)) (#203): the parameter that sets the number of threads."""
+    named = [(k, v) for k, v in items if isinstance(v, s.Distribution) and v.kind == "scaling"]
+    if not named:
+        return None
+    name, dist = named[0]
+    values = tuple(int(v) for v in dist.args if isinstance(v, (int, float)))
+    if len(named) > 1 or not values or values[0] != 1 or list(values) != sorted(set(values)):
+        raise ParseError(f"@data({name} = scaling(...)) : des nombres de threads croissants, à partir de 1", line, 1)
+    return name, values
+
+
 def _check_entry(name: str, params: list[s.Param], ret: object, body: tuple[s.Stmt, ...], line: int) -> None:
     """@entry: what the kernel leaves on the stack (argc, then argv, then envp), nothing to return to."""
     want = ENTRY_PARAMS[: len(params)]
@@ -596,13 +608,19 @@ class _ToSyntax(Transformer[Token, s.Module]):
             if e.metric == VS_C and (e.op not in ("<=", "<") or e.word):
                 raise ParseError(f"@expect({e}) : vs_c, le rapport cpu-lang / C, se borne par <= ou < (vs_c <= 1.05)",
                                  e.line, 1)  # fmt: skip
-            if e.metric not in ("in_register", VS_C) and not looped:
-                why = "seulement in_register(...), vs_c, ou un contrat de la boucle d'un return tail"
+            if e.metric == "scaling" and not (e.arg.isdigit() and int(e.arg) >= 2 and e.op in (">=", ">")):
+                raise ParseError(f"@expect({e}) : le speedup à N threads se borne par en dessous, "
+                                 "@expect(scaling(8) >= 6)", e.line, 1)  # fmt: skip
+            if e.metric not in ("in_register", VS_C, "scaling") and not looped:
+                why = "seulement in_register(...), vs_c, scaling(N), ou un contrat de la boucle d'un return tail"
                 raise ParseError(f"@expect({e}) avant fn : {why} ; les autres se placent avant une boucle", e.line, 1)
         if gen is not None and ret is None:
             raise ParseError(f"gen fn {name} : écris le type de ce que rend yield, `-> u64`", meta.line, 1)
         if entry:
             _check_entry(str(name), [p for p in params if p is not None], ret, body, meta.line)
+        scaled = _scaled(items, meta.line)
+        if scaled is not None:  # simulated by default with its largest number of threads
+            items = tuple((k, scaled[1][-1] if k == scaled[0] else v) for k, v in items)
         values = tuple((k, v) for k, v in items if isinstance(v, int))
         contents = tuple((k, v) for k, v in items if isinstance(v, s.Distribution))
         return s.Function(
@@ -622,6 +640,7 @@ class _ToSyntax(Transformer[Token, s.Module]):
             same_as=same_as,
             generator=gen is not None,
             entry=entry,
+            scaled=scaled,
         )
 
     def variant_for(self, meta: Meta, ch: list[Token]) -> _VariantFor:

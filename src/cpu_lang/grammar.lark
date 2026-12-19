@@ -349,7 +349,7 @@ for_each: expect* "for" iter_binds "in" iter_src iter_filter? ("," red_opt)* blo
 // (checked at compile time, for the target: x86 keeps the stores in order, aarch64 does not)
 // in_register(pc, base): each variable stays in a register, in the whole function: not in
 // memory, not saved around a call (checked at compile time; before a loop or before `fn`)
-expect: "@expect" "(" [NAME ":"] NAME ["(" NAME ")"] CMPOP (NUMBER | NAME) ")" _NL
+expect: "@expect" "(" [NAME ":"] NAME ["(" (NAME | INT) ")"] CMPOP (NUMBER | NAME) ")" _NL  // scaling(8) >= 6 (#203)
       | "@expect" "(" NAME ")" _NL -> expect_flag
       | "@expect" "(" "publishes" "(" NAME "before" NAME ")" ")" _NL -> expect_publishes
       | "@expect" "(" "in_register" "(" NAME ("," NAME)* ")" ")" _NL -> expect_in_register

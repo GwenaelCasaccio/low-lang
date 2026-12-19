@@ -4145,6 +4145,24 @@ début de son bloc ; `i` n'y sert que d'indice, `p[i]`. Le résultat du thread t
 d'un tableau de l'appelant, à 64 octets de la case t − 1 : jamais deux dans une ligne, où que le
 tableau commence. L'appelant combine en arbre, (p0 + p1) + (p2 + p3) : pour un même T, le résultat
 flottant est le même d'une exécution à l'autre (le test le refait 20 fois).
+### Monter en charge : `@expect(scaling(N) >= S)`
+
+`examples/scaling.cl` (#203). La fonction reçoit son nombre de threads en paramètre
+(`parallel(threads = t)`) ; `@data(t = scaling(1, 2, 4, 8))` le nomme avec ses valeurs (la plus grande
+sert aux autres simulations). `cpu-lang scale FICHIER` co-simule l'appel pour chaque valeur (un
+processus par valeur), `--measure` le mesure aussi ; speedup S(N) = T(1) / T(N), puis deux lois
+ajustées sur les points :
+
+```
+Amdahl   S(N) = N / (1 + σ (N − 1))                σ : la part qui ne se parallélise pas
+USL      S(N) = N / (1 + σ (N − 1) + κ N (N − 1))  κ : le prix des lignes qui passent d'un cœur à l'autre
+```
+
+Le diagnostic lit la co-simulation au plus grand N : les spawns (le moment où part le dernier thread)
+ou les lignes attendues. `@expect(scaling(4) >= 1.5)` avant `fn` borne le speedup à 4 threads, pour
+le simulé et le mesuré (`@expect(gracemont: scaling(4) >= 2.5)` : sur ce cœur seulement). Chaque
+spawn coûte ≈ 38 000 cycles, l'un après l'autre : à 4 E-cores, `spread` va 2,9 fois plus vite mesuré,
+1,6 fois simulé (la co-simulation ne compte pas la latence des chaînes, #607).
 
 ### Plusieurs codes à la fois : `sim` sur un `scope`
 
