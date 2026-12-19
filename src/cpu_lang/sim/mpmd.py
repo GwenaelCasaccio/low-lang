@@ -179,7 +179,7 @@ class _Thread:
             atomic = instr.atomic or is_locked(instr)
             fetched = False
             for address, size, store in self.machine.accesses_of(instr):
-                if address >= STACK_FLOOR:
+                if self._own(address):
                     continue  # its own stack
                 got, _ = self.sim.coherence.access(self.core, address, size, store, atomic)
                 line = address // LINE
@@ -219,13 +219,24 @@ class _Thread:
         self.run.mark(before + cost, self.clock, "line")
         self.pc = nxt
 
+    def _own(self, address: int) -> bool:
+        """#610: an address of its own stack, out of the coherence. Thread k's stack is below the
+        calling thread's (k = 0, from STACK_TOP down, its stack arguments above): another thread's
+        stack is memory like any other (a structure the caller shares with its threads)."""
+        if address < STACK_FLOOR:
+            return False
+        top = STACK_TOP - THREAD_STACK * self.core
+        if self.core == 0:
+            return address >= top - THREAD_STACK
+        return top - THREAD_STACK <= address < top + 8  # aarch64: sp starts 8 above top
+
     def _asks(self, instr: IrInstr) -> bool:
         """instr needs a line another core holds: a load of a line modified there, a locked
         operation on a line others have a copy of (the same test as Coherence.access)."""
         locked = is_locked(instr)
         c = self.sim.coherence
         for address, _, store in self.machine.accesses_of(instr):
-            if address >= STACK_FLOOR or (store and not locked):
+            if self._own(address) or (store and not locked):
                 continue
             line = address // LINE
             owner = c.modified.get(line)

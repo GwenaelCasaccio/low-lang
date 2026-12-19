@@ -120,3 +120,35 @@ def test_the_published_gap_holds(name: str, measured: float, published: float) -
     assert fn is not None
     r = mpmd.simulate(program, fn, dict(fn.data), GOLDEN_COVE, mpmd_cores(GOLDEN_COVE))
     assert (r.cycles - measured) / measured == pytest.approx(published, abs=0.05)
+
+
+SHARED_ON_STACK = """import std.thread
+
+fn bump(c: ptr<u64>, n: u64) {
+    for (var i: u64 = 0; i < n; i += 1) {
+        atomic_add(c[0], 1)
+    }
+}
+
+@data(n = 5000)
+fn both(n: u64) -> u64 {
+    var c: [u64; 8]                       // on the calling thread's stack, shared by the two
+    c[0] = 0
+    scope {
+        spawn(stack = 16384) bump(&c[0], n)
+        spawn(stack = 16384) bump(&c[0], n)
+    }
+    return c[0]
+}
+"""
+
+
+@pytest.mark.parametrize(("target", "ua"), [("x86_64", GOLDEN_COVE), ("aarch64", NEOVERSE_N2)])
+def test_a_counter_on_the_callers_stack_moves_between_cores(target: str, ua: object) -> None:
+    """#610: only a thread's own stack is out of the coherence; the caller's array its threads
+    share is memory like any other."""
+    program = _program(SHARED_ON_STACK, target)
+    fn = program.function("both")
+    assert fn is not None
+    r = mpmd.simulate(program, fn, {"n": 5000}, ua, mpmd_cores(ua))  # type: ignore[arg-type]
+    assert sum(t.transfers for t in r.threads[1:]) > 1000, [t.transfers for t in r.threads]
