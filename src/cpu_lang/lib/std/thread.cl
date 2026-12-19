@@ -76,8 +76,10 @@ fn thread_make(head: ptr<u64>, stack: u64, f: fn(u64, u64, u64, u64, u64, u64)) 
 // spawn(stack = N, pin = pcore(2)) : le thread naît sur le 3e processeur logique de type P (avec
 // l'hyperthreading, deux par cœur) ; pin = ecore(*) : sur n'importe quel E-core. Les listes sont lues
 // une fois, dans /sys/devices/cpu_core/cpus et cpu_atom/cpus (Alder Lake) ; ailleurs, chaque
-// processeur en ligne compte comme un P-core et il n'y a pas d'E-core. Le parent prend l'affinité
-// voulue, clone (le thread en hérite : il ne tourne jamais ailleurs), puis reprend la sienne.
+// processeur en ligne compte comme un P-core et il n'y a pas d'E-core. Une fois le thread créé, le
+// parent lui donne l'affinité voulue (sched_setaffinity sur son identifiant) : il peut faire ses
+// premières instructions là où le noyau l'a mis. Avant #205, le parent prenait lui-même l'affinité
+// pour le clone, puis reprenait la sienne : deux migrations, ≈ 750 000 cycles vers un E-core.
 
 const PIN_P = 1
 const PIN_E = 2
@@ -186,27 +188,21 @@ fn _pin_mask(pin: u64, mask: ptr<u64>) -> bool {
 fn thread_start(top: ptr<u64>) -> ptr<u64> {
     var block: ptr<u64> = ptr<u64>(u64(top) + 8 * THREAD_TOP)
     var pin: u64 = block[15]
-    var mine: [u64; 16]
-    var r: i64 = 0
-    if (pin != 0) {                        // le parent prend l'affinité voulue, le thread en hérite
+    var r: i64 = cl_clone3(&block[4])
+    if (r < 0) {
+        var gone: i64 = sys_exit_group(71)
+    }
+    if (pin != 0) {                        // le thread, une fois créé, sur les processeurs voulus (#205)
         var wanted: [u64; 16]
         var any: bool = _pin_mask(pin, &wanted[0])
         if (!any) {
             var said: i64 = sys_write(2, "spawn : aucun processeur de cette sorte sur cette machine (pin)\n", 64)
             var gone3: i64 = sys_exit_group(72)
         }
-        var got: i64 = sys_sched_getaffinity(0, 8 * CPU_WORDS, &mine[0])
-        var set: i64 = sys_sched_setaffinity(0, 8 * CPU_WORDS, &wanted[0])
-        if (set < 0) {
+        var set: i64 = sys_sched_setaffinity(r, 8 * CPU_WORDS, &wanted[0])
+        if (set < 0 && set != -3) {        // -3 (ESRCH) : il a déjà fini
             var gone4: i64 = sys_exit_group(72)
         }
-        r = cl_clone3(&block[4])
-        var back: i64 = sys_sched_setaffinity(0, 8 * CPU_WORDS, &mine[0])
-    } else {
-        r = cl_clone3(&block[4])
-    }
-    if (r < 0) {
-        var gone: i64 = sys_exit_group(71)
     }
     return block
 }

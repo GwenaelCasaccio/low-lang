@@ -137,8 +137,8 @@ def _pinned(functions: list[IrFunction], spawns: tuple[s.SpawnSite, ...]) -> lis
         kinds.setdefault(site.function, set()).add(site.pin)
     for f in functions:
         pins = kinds.get(f.name, set())
-        if target == "x86_64" and len(pins) == 1 and (pin := next(iter(pins))) is not None:
-            f.core = PINNED[pin]
+        if target == "x86_64" and len(pins) == 1 and (pin := next(iter(pins))) in PINNED:
+            f.core = PINNED[pin]  # pin = auto: placement.py decides
     return diags
 
 
