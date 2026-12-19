@@ -81,7 +81,7 @@ target_decl: "target" NAME ("uarch" NAME)? _NL
          | "uarch" NAME _NL -> uarch_decl   // the core simulated, the instruction set left open
 
 // the expects first share the prefix of struct_decl and schedule (LALR): after a @data, any order
-function: expect* ((data_attr | overflow_attr | bounds_attr | hot_attr | inline_attr | align_attr | same_attr | entry_attr | comptime_attr | opt_attr) (data_attr | overflow_attr | bounds_attr | hot_attr | inline_attr | align_attr | same_attr | entry_attr | comptime_attr | opt_attr | expect)*)? [GEN] "fn" NAME "(" [param ("," param)*] ")" ret_type? variant_for? block _NL
+function: expect* ((data_attr | overflow_attr | bounds_attr | hot_attr | inline_attr | align_attr | same_attr | entry_attr | comptime_attr | opt_attr) (data_attr | overflow_attr | bounds_attr | hot_attr | inline_attr | align_attr | same_attr | entry_attr | comptime_attr | opt_attr | expect)*)? [GEN | ASYNC] "fn" NAME "(" [param ("," param)*] ")" ret_type? variant_for? block _NL
 // fn crc(...) -> u32 for x86_64 { }: a variant, kept only when compiling for that instruction set or
 // core (schedule dot_best = dot(U = 6) for golden_cove too); a definition without `for`: the others
 variant_for: "for" NAME ("," NAME)*
@@ -128,6 +128,8 @@ param: NAME ":" [MUT] kind ["in" NAME] ["align" INT] [NOALIAS] [COPY] [CHECK] [p
 // p: ptr<Sample> layout(L): its structs side by side (aos) or one array per field (soa), planning.py
 param_layout: "layout" "(" NAME ")"
 GEN: "gen"  // gen fn range(a: u64, b: u64) -> u64 { ... yield i ... }: a generator (generators.py)
+ASYNC: "async"  // async fn f(c: ptr<u64>) -> u64 { ... await until(c[0] != 0) ... }: run by poll(&t) (asyncs.py)
+AWAIT_UNTIL.2: "until"
 NOALIAS: "noalias"  // dst: ptr<f32> noalias: no other parameter reaches its memory (checked against @data)
 MUT: "mut"  // dst: mut ptr<f32>: an exclusive borrow for the call, noalias deduced and checked (borrows.py)
 COPY: "copy"  // v: Big copy: a struct the callee writes, copied at the entry on purpose (structcalls.py)
@@ -185,6 +187,10 @@ block: "{" _NL stmt* "}"
      | for_each
      | gen_for
      | "yield" expr _NL -> yield_stmt  // in a gen fn: hands one value to the loop that runs it
+     | "await" AWAIT_UNTIL "(" bcond ")" _NL -> await_until  // in an async fn: pending until c holds (asyncs.py)
+     | "await" NAME "(" [arg ("," arg)*] ")" _NL -> await_call  // await g(x): g, an async fn, run to its end
+     | "var" NAME ":" kind "=" "await" NAME "(" [arg ("," arg)*] ")" _NL -> await_decl  // var y: u64 = await g(x)
+     | lvalue "=" "await" NAME "(" [arg ("," arg)*] ")" _NL -> await_assign  // y = await g(x)
      | comptime_let
      | loop
      | if_stmt
@@ -288,7 +294,7 @@ CAPTURES.3: /\[\s*[A-Za-z_][A-Za-z0-9_]*(\s*,\s*[A-Za-z_][A-Za-z0-9_]*)*\s*\]/  
 index: INDEX_OPEN expr "]" ["." NAME] link*  // p[i].x: a field of a struct element
 link: "[" expr "]" ["." NAME]                 // p[i].next[j].x: through a pointer field
 INDEX_OPEN.1: /[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z0-9_]+)*(#[A-Za-z0-9_]+)*\[/  // b#k[i]: a comptime name too
-PTR_CAST.2: /(?:ptr<)+(?:fn\([A-Za-z0-9_<>, ]*\)(?: ?-> ?[A-Za-z0-9_<>]+)?|[A-Za-z0-9_]+(?:<[A-Za-z0-9_<>]+(?:, [A-Za-z0-9_<>]+)*)?)>+\(/  // one token: `n < 5` stays a comparison; ptr<fn(u64, ptr<W>)>(p) too (#204)
+PTR_CAST.2: /(?:ptr<)+(?:fn\([A-Za-z0-9_<>, ]*\)(?: ?-> ?[A-Za-z0-9_<>]+)?|[A-Za-z0-9_]+(?:\.frame)?(?:<[A-Za-z0-9_<>]+(?:, [A-Za-z0-9_<>]+)*)?)>+\(/  // one token: `n < 5` stays a comparison; ptr<fn(u64, ptr<W>)>(p) too (#204), ptr<g.frame>(p) (#206)
 PTR_TYPE.2: /(?:ptr<)+[A-Za-z0-9_]+(?:<[A-Za-z0-9_<>]+(?:, [A-Za-z0-9_<>]+)*)?>+(?![>(])/  // the type alone (size_of, align_of)
 GENERIC_TYPE.2: /[A-Za-z_][A-Za-z0-9_]*<[A-Za-z0-9_<>]+(?:, [A-Za-z0-9_<>]+)*>(?=[,)])/  // Vec<u64>, right before ")" or ","
 SHIFTOP.2: "<<" | ">>"  // before CMPOP: `k >> 7` is not `k > > 7`
