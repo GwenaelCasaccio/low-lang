@@ -115,9 +115,9 @@ def _memory(instr: IrInstr, ua: Uarch) -> LoweredInstr:
 
 
 # LSE atomics: the operand that receives the old value (ldaddal xs, xt, [xn]: xt ; casal: xs)
-_ATOMIC_RESULT = dict.fromkeys(("ldadd", "ldadda", "ldaddl", "ldaddal"), 1) | dict.fromkeys(
-    ("cas", "casa", "casl", "casal"), 0
-)
+_ATOMIC_RESULT = dict.fromkeys(
+    ("ldadd", "ldadda", "ldaddl", "ldaddal", "swp", "swpa", "swpl", "swpal"), 1
+) | dict.fromkeys(("cas", "casa", "casl", "casal"), 0)
 
 
 def _atomic(instr: IrInstr, ua: Uarch) -> LoweredInstr:

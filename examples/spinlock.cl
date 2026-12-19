@@ -3,17 +3,19 @@
 // la sortie rend 0 et ne réveille (wake) que s'il y avait 2. N est écrit : aucune heuristique ne
 // le choisit à ta place.
 //
-// Trois threads × 5000 prises (i7-1260P, cycles par appel, médianes ; écart du modèle : #518) :
+// Trois threads × 5000 prises (i7-1260P, cycles par appel, médianes ; écart du modèle : #518 ;
+// un pause coûte ses cycles mesurés depuis #196) :
 //
 //                              simulé      mesuré    écart
-//   three, @spin(100), P      2 670 004   2 320 000   +15 %
-//   three, @spin(100), E      2 678 245   2 550 000    +5 %
-//   three_sleep, @spin(0), P    520 856   2 250 000   −77 %
-//   three_sleep, @spin(0), E    606 359   2 120 000   −71 %
+//   three, @spin(100), P      1 158 509   2 320 000   −50 %
+//   three, @spin(100), E      2 651 634   2 550 000    +4 %
+//   three_sleep, @spin(0), P  2 046 281   2 250 000    −9 %
+//   three_sleep, @spin(0), E    616 882   2 120 000   −71 %
 //
 // Tourner gagne ici : la section est courte, le verrou revient vite. Dormir tout de suite coûte
 // un appel système à chaque passage disputé, et le thread réveillé remet la cellule à 2, ce qui
-// fait refaire un wake à la sortie suivante (un convoi) : la simulation ne le voit pas encore.
+// fait refaire un wake à la sortie suivante (un convoi). Sur le P-core, 100 pause durent 16 500
+// cycles : la co-simulation fait dormir les threads plus tôt que la machine.
 
 import std.thread
 

@@ -17,7 +17,9 @@ PAGE = 4096  # 4K aliasing: a load is checked against older stores on address bi
 
 
 # LSE atomics: like x86's lock (a, l: acquire, release)
-LOCKED_A64 = frozenset({"ldadd", "ldadda", "ldaddl", "ldaddal", "cas", "casa", "casl", "casal"})
+LOCKED_A64 = frozenset(
+    {"ldadd", "ldadda", "ldaddl", "ldaddal", "cas", "casa", "casl", "casal", "swp", "swpa", "swpl", "swpal"}
+)
 STACK_FLOOR = STACK_TOP - (1 << 32)  # above: the stack, each core has its own
 
 

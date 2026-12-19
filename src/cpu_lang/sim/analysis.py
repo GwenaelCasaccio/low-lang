@@ -575,12 +575,16 @@ def _contended(
     (line_transfer), then the operation; the N cores take turns, each waits N times that.
     `reload`: a plain load of the cell came first (old = c[0], then cas): the line came twice.
     `cas`: a cas that another core's beat fails and is tried again, attempts() times.
-    `lock`: the cas that takes a lock(m[i]) { }: the line passes herd() times per acquisition,
-    and the core also waits for the N - 1 others' sections (`held` cycles each)."""
+    `lock`: the operation that takes a lock(m[i]) { }: the core waits for the N - 1 others'
+    sections (`held` cycles each). The cas of lock(m[i]) { } (test and test-and-set): the line
+    passes herd() times per acquisition. The xadd of @ticket, the exchange of @mcs (#196): one
+    pass for the take, one for the handoff (the next one's line, or the ticket served): linear."""
     threads = prof.threads if prof is not None else 1
     transfer = 0 if prof is not None and prof.siblings else ua.line_transfer  # one core: one L1
-    if lock:
+    if lock and cas:
         return round(threads * (serial + transfer) * herd(ua, threads) + (threads - 1) * held)
+    if lock:
+        return round(threads * (serial + 2 * transfer) + (threads - 1) * held)
     attempt = serial + transfer * (2 if reload else 1)
     return round(threads * attempt * (attempts(ua, threads) if cas else 1.0))
 

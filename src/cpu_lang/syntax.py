@@ -108,14 +108,15 @@ DIVLIKE = frozenset({"/", "%", "mulhi"})
 #   ok = cas(c[i], expected, new)                    : lock cmpxchg + sete ; casal + cmp + cset
 #   x = atomic_load(c[i])                            : mov ; ldar
 #   atomic_store(c[i], v)                            : lock xchg ; stlr
+#   old = atomic_swap(c[i], v)                       : xchg (lock implicite) ; swpal
 #   fence()                                          : mfence ; dmb ish
 #   pause()                                          : pause ; yield (in a spin-wait loop)
 # A last argument gives a weaker order: atomic_store(c[i], v, release), atomic_load(c[i], acquire),
 # atomic_add(c[i], 1, relaxed) (ldadd), cas(c[i], e, n, acquire) (casa)...
-ATOMICS = {"atomic_add": 2, "cas": 3, "fence": 0, "atomic_load": 1, "atomic_store": 2, "pause": 0}
+ATOMICS = {"atomic_add": 2, "cas": 3, "fence": 0, "atomic_load": 1, "atomic_store": 2, "pause": 0, "atomic_swap": 2}
 ORDERS = ("relaxed", "acquire", "release", "seq_cst")
 ORDERS_OF = {  # the orders each operation takes (a load does not release, a store does not acquire)
-    "atomic_add": ORDERS, "cas": ORDERS, "fence": ("seq_cst",), "pause": ("seq_cst",),
+    "atomic_add": ORDERS, "cas": ORDERS, "atomic_swap": ORDERS, "fence": ("seq_cst",), "pause": ("seq_cst",),
     "atomic_load": ("relaxed", "acquire", "seq_cst"), "atomic_store": ("relaxed", "release", "seq_cst"),
 }  # fmt: skip
 

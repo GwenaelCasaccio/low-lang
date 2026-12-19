@@ -5,8 +5,9 @@ Co-simulation: each thread has its own interpreter (registers, stack) over one s
 its own clock. The thread whose clock is the earliest runs its next instruction, so the threads
 meet in memory in the order of their clocks; a store is seen by the others from then on. An
 instruction costs 1 / issue width of its core (the hot loop at full width: an optimistic bound),
-plus what the cores make it wait for: a load of a line another core modified waits for the
-transfer (`coherence_latency`), a locked operation or a fence for its own cost. A thread that waits
+plus what the cores make it wait for (a pause its measured stall, #196): a load of a line another
+core modified waits for the transfer (`coherence_latency`), a locked operation or a fence for its
+own cost. A thread that waits
 for another (an atomic index read in a loop) really runs that loop: its turns are counted.
 
 std.thread is not interpreted (mmap, clone3, futex): thread_make, thread_pin, thread_start and
@@ -16,7 +17,8 @@ The thread k runs on its own core, of the kind its `pin` asks for (#191), its de
 otherwise.
 
 Hypotheses (as for one loop): loads hit the L1 unless the line is on another core; no store
-buffer: a store is seen at once, its RFO costs nothing to the writer."""
+buffer: a store is seen at once, its RFO costs nothing to the writer, unless it is locked (lock
+cmpxchg, swpal...: the operation waits for the line)."""
 
 from __future__ import annotations
 
@@ -35,6 +37,7 @@ SPAWN_BASE = 0x7E00_0000_0000  # the blocks thread_make gives (the real ones: mm
 BLOCK = 0x1000
 THREAD_STACK = 1 << 24  # each thread's stack, below the one before (all above STACK_FLOOR)
 FENCES = frozenset({"mfence", "dmb"})
+PAUSES = frozenset({"pause", "yield"})  # a spin-wait: its measured stall
 MAX_STEPS = 4_000_000
 ARGS = {"x86_64": ("rdi", "rsi", "rdx", "rcx", "r8", "r9"), "aarch64": ("x0", "x1", "x2", "x3", "x4", "x5")}
 RESULT = {"x86_64": "rax", "aarch64": "x0"}
@@ -156,17 +159,24 @@ class _Thread:
             )
         else:
             atomic = instr.atomic or is_locked(instr)
+            fetched = False
             for address, size, store in self.machine.accesses_of(instr):
                 if address >= STACK_FLOOR:
                     continue  # its own stack
                 got, _ = self.sim.coherence.access(self.core, address, size, store, atomic)
-                if got and not store:  # the line comes from the core that wrote it
+                # the line comes from the core that wrote it ; a locked operation also waits for
+                # the other copies to be invalidated (its RFO: it cannot finish without the line,
+                # where a plain store leaves that to the store buffer). Once per instruction (#196)
+                if got and not fetched and (not store or is_locked(instr)):
+                    fetched = True
                     waited += self.ua.coherence_latency
                     self.run.transfers += 1
             if is_locked(instr) or m in FENCES:
                 self.run.locked += 1
                 found = self.ua.cost(m, "m", 64)
                 cost += found.latency if found is not None else 20
+            elif m in PAUSES and (found := self.ua.cost(m, "")) is not None:
+                cost = max(cost, float(found.serial))  # nothing starts after it (165 cycles on a P-core)
             self.machine.execute(instr)
         self.clock = before + cost + waited
         self.run.waited += waited

@@ -43,16 +43,21 @@ def test_the_spins_are_written() -> None:
         parser.parse("fn f(m: ptr<u64>) {\n    lock(m[0]) @spin(1 + 2) {\n        m[1] = 1\n    }\n}\n")
 
 
-@pytest.mark.parametrize(("name", "sleeps"), [("three", False), ("three_sleep", True)])
-def test_the_simulation_counts_the_sleeps(name: str, sleeps: bool) -> None:
+def test_the_simulation_counts_the_sleeps() -> None:
+    """Spinning first sleeps far less than sleeping at once. A pause costs its measured 165 cycles
+    (#196): 100 of them leave the holder time to take the lock back, so a few do sleep."""
     program, diags = sema.analyze(parser.parse((EXAMPLES / "spinlock.cl").read_text(), base=EXAMPLES), target=X86_64)
     assert not [d for d in diags if d.level is Level.ERROR], diags
-    fn = program.function(name)
-    assert fn is not None
-    r = mpmd.simulate(program, fn, {"n": 2000}, GOLDEN_COVE, mpmd_cores(GOLDEN_COVE))
-    workers = r.threads[1:]
-    assert all(t.locked > 2000 for t in workers)
-    assert any(t.futex > 0 for t in workers) == sleeps
+    sleeps = {}
+    for name in ("three", "three_sleep"):
+        fn = program.function(name)
+        assert fn is not None
+        r = mpmd.simulate(program, fn, {"n": 2000}, GOLDEN_COVE, mpmd_cores(GOLDEN_COVE))
+        workers = r.threads[1:]
+        assert all(t.locked > 2000 for t in workers)
+        sleeps[name] = sum(t.futex for t in workers)
+    assert sleeps["three_sleep"] > 0
+    assert sleeps["three"] * 10 < sleeps["three_sleep"]
 
 
 def test_without_std_thread_the_error_says_so() -> None:

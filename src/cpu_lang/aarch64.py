@@ -1205,7 +1205,7 @@ class _Fn:
         home = self.homes.get(result.ident) if result is not None else None
         out = home if isinstance(home, str) and home not in taken else None
         mnemonic = ORDERED[e.fn][e.order]
-        if e.fn == "atomic_add":
+        if e.fn in ("atomic_add", "atomic_swap"):  # ldaddal / swpal xs, xt, [xn]: xt = old
             dest = ZERO_REGISTER if result is None else out or self.temp()
             self.emit(mnemonic, RegOp(vals[0].reg), RegOp(dest), MemOp(addr.reg, None))
             self.marked(e.role)
@@ -2346,10 +2346,15 @@ def _walk(stmts: tuple[s.Stmt, ...]) -> list[s.VarDecl]:
 ORDERED = {
     "atomic_add": {"relaxed": "ldadd", "acquire": "ldadda", "release": "ldaddl", "seq_cst": "ldaddal"},
     "cas": {"relaxed": "cas", "acquire": "casa", "release": "casl", "seq_cst": "casal"},
+    "atomic_swap": {"relaxed": "swp", "acquire": "swpa", "release": "swpl", "seq_cst": "swpal"},
     "atomic_load": {"relaxed": "ldr", "acquire": "ldapr", "seq_cst": "ldar"},
     "atomic_store": {"relaxed": "str", "release": "stlr", "seq_cst": "stlr"},
 }
-LSE = frozenset(ORDERED["atomic_add"].values()) | frozenset(ORDERED["cas"].values())
+LSE = (
+    frozenset(ORDERED["atomic_add"].values())
+    | frozenset(ORDERED["cas"].values())
+    | frozenset(ORDERED["atomic_swap"].values())
+)
 
 
 def _labels(node: object) -> set[str]:
@@ -2735,7 +2740,7 @@ def generate(
     if "pmull" in firsts:
         out.insert(2, "    .arch_extension aes  // pmull on 64 bits: optional in ARMv8.0 (the N2 has it)")
     if firsts & LSE:
-        out.insert(2, "    .arch_extension lse  // ldaddal, casal: ARMv8.1 atomics (the N2 has them)")
+        out.insert(2, "    .arch_extension lse  // ldaddal, casal, swpal: ARMv8.1 atomics (the N2 has them)")
     out += codegen.spawn_code("aarch64", out, program.globals)
     out += [
         line.replace("@object", "%object").replace("@tls_object", "%tls_object").replace("@nobits", "%nobits")

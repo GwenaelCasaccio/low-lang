@@ -783,7 +783,7 @@ def measure_mpmd(
         raise BenchError(f"{fn.name}: {e}") from e
     _, cpus = performance_cores(ua.pmu_device)
     cpu = _cpu_of(ua, cpus, cpu)
-    team = [cpu, *_other_cores(cpu, cpus, len(report.threads) - 1)]
+    team = _team(cpu, cpus, len(report.threads) - 1)
     with tempfile.TemporaryDirectory(prefix="cpu-lang-bench-") as tmp:
         built = build_whole(program, fn, Path(tmp))
         # the CPUs for its threads (taskset), not `cpus`: the harness would call fn on each of them
@@ -791,6 +791,18 @@ def measure_mpmd(
     run = benchrun.timed(out, [])
     _check_time(fn.name, run, trials)
     return MpmdResult(fn.name, report, run.cycles, run.ghz, cpu, tuple(team), bool(TARGETS[fn.target].emulator))
+
+
+def _team(cpu: int, cpus: list[int], spawned: int) -> list[int]:
+    """The CPUs of a call that spawns threads: one core each, the calling thread's first. Short of
+    cores, the calling thread shares its core with the first thread: it only spawns, then sleeps
+    in the join (#196: 8 threads on the 8 E-cores of an i7-1260P)."""
+    try:
+        return [cpu, *_other_cores(cpu, cpus, spawned)]
+    except BenchError:
+        if spawned < 2:
+            raise
+        return [cpu, *_other_cores(cpu, cpus, spawned - 1)]
 
 
 def _cpu_of(ua: Uarch, cpus: list[int], cpu: int | None) -> int:
