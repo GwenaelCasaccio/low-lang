@@ -2,9 +2,10 @@
 //
 // Le compilateur simule la boucle de chaque thread sur un P-core et sur un E-core. crunch, une
 // chaîne de multiplications, prend 2,8 fois plus de temps sur un E-core ; stream, une somme sur
-// 4 Mio, 1,7 fois. Placés ensemble, crunch va sur un P-core ; stream finit sur un E-core avant
-// crunch : il y va, et laisse un P-core libre. swapped fait l'inverse, both_p met les deux sur des
-// P-cores. `cpu-lang asm` montre le choix en tête de __spawn_crunch et __spawn_stream.
+// 4 Mio, 1,7 fois. pair_auto : un E-core démarre ≈ 100 µs plus tard, stream y finirait après
+// crunch : les deux vont sur des P-cores (pair_swapped fait l'inverse, à la main). five_auto :
+// cinq threads, quatre P-cores : les quatre crunch les prennent, stream, qui perd le moins, va sur
+// un E-core. `cpu-lang asm` montre le choix en tête de chaque __spawn_….
 
 import std.thread
 
