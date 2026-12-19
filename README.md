@@ -4144,6 +4144,62 @@ Le tri gagne ×1,59 à 4 threads. La somme est trop courte : chaque thread coût
 tri à un thread y est cinq fois trop rapide ; elle ne compte pas les lignes du `Work`, posé sur la
 pile de celui qui appelle (#610).
 
+### Attendre sans thread : `async fn`, `await`, `poll(&t)` et `std.task`
+
+`examples/async.cl` (#206). Un `async fn` est une machine à états, celle des générateurs (#65),
+reprise par `poll(&t)` :
+
+```
+async fn ready(c: ptr<u64>, k: u64) -> u64 {
+    await until(c[0] >= k)                // rend la main tant que la condition est fausse
+    return c[0]
+}
+
+@expect(frame_bytes <= 64)                // la taille de la frame, vérifiée à la compilation
+async fn sum_ready(c: ptr<u64>, n: u64) -> u64 {
+    var s: u64 = 0
+    for (var k: u64 = 0; k < n; k += 1) {
+        var v: u64 = await ready(c, k + 1)  // la frame de ready est un champ de celle-ci
+        s += v
+    }
+    return s
+}
+
+var t: sum_ready.frame = sum_ready(c, n)  // ne lance rien : l'état 0 et les paramètres
+var r: Option<u64> = poll(&t)             // Option.None : pas fini ; Some(v) : fini
+```
+
+- **`await until(c)`** devient `while (!(c)) { yield }`. La condition est testée d'abord, et rien
+  n'est rangé quand elle tient déjà ; une reprise la teste de nouveau.
+- **`await g(x)`** et `y = await g(x)` : la frame de g est un champ de la frame de l'appelant
+  (`await1`). Elle y est créée (l'état 0 et les paramètres que g lit au début), puis
+  `g__poll(&frame.await1)` est appelé jusqu'à `Some`. Entre deux appels, la main revient à celui
+  qui fait `poll`.
+- **Chaque point d'attente** range dans la frame les variables vivantes après lui, puis l'état,
+  et rend `Option.None`. `return v` rend `Option.Some(v)`. Un `async fn` sans valeur se reprend
+  par `poll(&t) -> bool` (vrai : fini).
+- **Aucune allocation** : les frames contiennent les frames, toutes les tailles sont connues.
+  `cpu-lang layout` montre chaque champ et pourquoi il est là ; `cpu-lang asm` nomme les points
+  de reprise en tête de `X__poll`.
+- **Refusé** : `await` hors d'un `async fn` ; appeler un `async fn` sans créer sa frame ; un
+  `async fn` qui s'attend lui-même (sa frame contiendrait la sienne) ; un `yield` ; un résultat
+  struct ou tableau ; une frame copiée.
+
+`std.task` fait tourner plusieurs `async fn` sans valeur sur un seul thread. Le tableau des
+tâches est donné par l'appelant : `task_init(&ts)`, `task_add(&ts, &t)` (le compilateur passe
+`X__task`, `X__poll` derrière un pointeur de fonction, et l'adresse de la frame), puis
+`task_run(&ts)`, qui reprend chacune à son tour jusqu'à la fin de toutes et rend le nombre de
+reprises.
+
+Le coût d'une reprise, en cycles :
+
+| | Golden Cove simulé | mesuré | Gracemont simulé | mesuré |
+|---|---:|---:|---:|---:|
+| `drive` : `poll`, deux `goto` (sum_ready, puis ready) | 31,2 | 15,0 | 19,0 | 19,9 |
+| `pingpong` : `task_run`, un appel indirect par tâche | 21,0 | 29,9 | 26,0 | 31,9 |
+
+Sur un P-core, `drive` tourne depuis le LSD ; le modèle le croit borné par les décodeurs (#616).
+
 ### Couper une boucle : `parallel(threads = T, split = S, id = t) for`
 
 `examples/parallel.cl` (#201). Une boucle `for (var i: u64 = lo; i < hi; i += 1)` coupée entre T

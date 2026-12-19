@@ -539,6 +539,22 @@ class For:
 
 
 @dataclass(frozen=True)
+class Await:
+    """In an `async fn` (asyncs.py): `await g(x)` and `y = await g(x)` run the async fn g, its
+    frame inside this one, until it is done; `await until(c)` until c holds. Each one is a point
+    where poll(&t) gives the hand back (pending), and resumes."""
+
+    call: FnCall | None  # await g(x)
+    cond: CondExpr | None  # await until(c)
+    into: str | None  # y = await g(x): the variable that receives g's value
+    line: int
+
+    def __str__(self) -> str:
+        what = f"until({self.cond})" if self.cond is not None else str(self.call)
+        return f"{self.into} = await {what}" if self.into else f"await {what}"
+
+
+@dataclass(frozen=True)
 class Yield:
     """`yield e` in a `gen fn`: e handed to the loop that runs the generator (generators.py)."""
 
@@ -967,6 +983,7 @@ type Stmt = (
     | Break
     | Continue
     | Yield
+    | Await
     | GenFor
     | Assert
     | Match
@@ -1027,6 +1044,7 @@ class Function:
     closure: bool = False  # `|x| [k] x * k` (generics.py): only copied by inline.py, then dropped
     fused: tuple[str, ...] = ()  # `for (x in range(0, n)) : fusionné, ...`: shown in the assembly
     generator: bool = False  # `gen fn`: its body runs only inside a `for (x in g(...))` (generators.py)
+    asynchronous: bool = False  # `async fn`: run by poll(&t), a state machine with a frame (asyncs.py)
     comptime: bool = False  # @comptime: the compiler may run it, where a constant is expected (evaluate.py)
     entry: bool = False  # @entry: the kernel jumps here (argc, argv on the stack), never returns (#272)
     base_only: bool = False  # an instance no call names, the base of a schedule: dropped once it is made

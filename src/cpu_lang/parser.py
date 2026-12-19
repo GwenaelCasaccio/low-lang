@@ -131,6 +131,7 @@ def _parser() -> Lark:
     return Lark(grammar, parser="lalr", propagate_positions=True, maybe_placeholders=True)
 
 
+FRAME_BYTES = "frame_bytes"  # @expect(frame_bytes <= 64) before an async fn: the size of its frame (asyncs.py)
 VS_C = "vs_c"  # @expect(vs_c <= 1.05) before fn: the call against its C reference (bench --against)
 BRANCH_METRICS = ("mispredict_rate", "true_rate")  # @branch(mispredict_rate <= 0.02): per execution
 SIZE_WORDS = frozenset({"byte", "word", "dword", "qword", "xmmword", "ymmword", "zmmword"})  # [rsp]: an access size
@@ -284,7 +285,7 @@ def _first_return(node: object) -> s.Return | None:
 
 def _balanced(kind: str, meta: Meta) -> None:
     """ptr<ptr<u8>>: as many `>` as `ptr<` (one token, the regex cannot count them)."""
-    if kind.count("<") != kind.count(">"):
+    if kind.count("<") != kind.replace("->", "").count(">"):  # fn(u64) -> bool: not a closing one
         raise ParseError(f"'{kind}' : autant de '>' que de 'ptr<'", meta.line, meta.column)
 
 
@@ -611,10 +612,13 @@ class _ToSyntax(Transformer[Token, s.Module]):
             if e.metric == "scaling" and not (e.arg.isdigit() and int(e.arg) >= 2 and e.op in (">=", ">")):
                 raise ParseError(f"@expect({e}) : le speedup à N threads se borne par en dessous, "
                                  "@expect(scaling(8) >= 6)", e.line, 1)  # fmt: skip
-            if e.metric not in ("in_register", VS_C, "scaling") and not looped:
+            if e.metric == FRAME_BYTES and not (gen is not None and str(gen) == "async"):
+                raise ParseError(f"@expect({e}) : frame_bytes borne la frame d'un async fn", e.line, 1)
+            if e.metric not in ("in_register", VS_C, "scaling", FRAME_BYTES) and not looped:
                 why = "seulement in_register(...), vs_c, scaling(N), ou un contrat de la boucle d'un return tail"
                 raise ParseError(f"@expect({e}) avant fn : {why} ; les autres se placent avant une boucle", e.line, 1)
-        if gen is not None and ret is None:
+        asynchronous = gen is not None and str(gen) == "async"
+        if gen is not None and not asynchronous and ret is None:
             raise ParseError(f"gen fn {name} : écris le type de ce que rend yield, `-> u64`", meta.line, 1)
         if entry:
             _check_entry(str(name), [p for p in params if p is not None], ret, body, meta.line)
@@ -638,7 +642,8 @@ class _ToSyntax(Transformer[Token, s.Module]):
             comptime=comptime,
             align_loops=align_loops,
             same_as=same_as,
-            generator=gen is not None,
+            generator=gen is not None and not asynchronous,
+            asynchronous=asynchronous,
             entry=entry,
             scaled=scaled,
         )
@@ -1071,6 +1076,31 @@ class _ToSyntax(Transformer[Token, s.Module]):
 
     def yield_stmt(self, meta: Meta, ch: list[Any]) -> s.Yield:
         return s.Yield(ch[0], meta.line)
+
+    def await_until(self, meta: Meta, ch: list[Any]) -> s.Await:
+        return s.Await(None, ch[1], None, meta.line)
+
+    def _await_of(self, meta: Meta, ch: list[Any]) -> s.FnCall:
+        call = self.call(meta, ch)
+        if not isinstance(call, s.FnCall):
+            raise ParseError(f"await {call} : await attend un async fn, ou until(c)", meta.line, meta.column)
+        return call
+
+    def await_call(self, meta: Meta, ch: list[Any]) -> s.Await:
+        return s.Await(self._await_of(meta, ch), None, None, meta.line)
+
+    def await_decl(self, meta: Meta, ch: list[Any]) -> list[s.Stmt]:
+        name, kind, *rest = ch
+        return [
+            s.VarDecl(str(name), str(kind), meta.line),
+            s.Await(self._await_of(meta, rest), None, str(name), meta.line),
+        ]
+
+    def await_assign(self, meta: Meta, ch: list[Any]) -> s.Await:
+        target, *rest = ch
+        if not isinstance(target, s.Name):
+            raise ParseError(f"{target} = await ... : le résultat va dans une variable", meta.line, meta.column)
+        return s.Await(self._await_of(meta, rest), None, target.ident, meta.line)
 
     def break_stmt(self, meta: Meta, ch: list[Any]) -> s.Break:
         return s.Break(meta.line)
@@ -1851,6 +1881,7 @@ def select_variants(module: s.Module, machine: variants.Machine | None = None) -
 
 def expand_module(module: s.Module, machine: variants.Machine | None = None) -> s.Module:
     from cpu_lang import (  # noqa: PLC0415  # noqa: PLC0415
+        asyncs,
         bindings,
         borrows,
         distinct,
@@ -1880,6 +1911,7 @@ def expand_module(module: s.Module, machine: variants.Machine | None = None) -> 
         module = enums.resolve(module)  # before the folding: match arms still name their variants
         module = settle(answered(module))  # comptime W = 8 * size_of(T), [u8; N * 2]: known from here on
         module = generators.fuse(module)  # for (x in range(0, n)): the generator's body copied in
+        module = asyncs.lower(module)  # async fn: X__poll, a state machine, and its frame (#206)
         module = memunions.rewrite(module)  # Option of a struct: its values, written field by field
         module = regunions.rewrite(module)  # Option, Result in registers: their tags still names
         return expand(borrows.check(module))  # mut: checked on the functions as written, noalias deduced

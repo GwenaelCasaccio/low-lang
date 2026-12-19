@@ -543,16 +543,16 @@ def _reads(node: object) -> set[str]:
     return out
 
 
-def _in_frame(body: tuple[s.Stmt, ...], arrays: frozenset[str]) -> tuple[s.Stmt, ...]:
+def _in_frame(body: tuple[s.Stmt, ...], arrays: frozenset[str], frame: str = FRAME) -> tuple[s.Stmt, ...]:
     """`stack[top]` of an array kept in the frame: `gen.frame[0].stack[top]`, in place. Its address
     (passed to a function, &stack[k]) holds from one next to the other: a frame is never copied."""
 
     def visit(n: object) -> object | None:
         match n:
             case s.Index(base, index, field) if base in arrays:
-                return s.Chained(s.Index(FRAME, s.Imm(0), base), index, field)
+                return s.Chained(s.Index(frame, s.Imm(0), base), index, field)
             case s.Name(v) if v in arrays:
-                return s.Ref(s.Chained(s.Index(FRAME, s.Imm(0), v), s.Imm(0)))
+                return s.Ref(s.Chained(s.Index(frame, s.Imm(0), v), s.Imm(0)))
         return None
 
     return _rebuilt(body, visit)  # type: ignore[return-value]
@@ -562,6 +562,32 @@ def _size(kind: str) -> int:
     from cpu_lang.exprs import ELEM_SIZE  # noqa: PLC0415
 
     return ELEM_SIZE.get(kind, 8)
+
+
+@dataclass(frozen=True)
+class Kind:
+    """What a resumable function is: a generator resumed by next (Option.Some(v) at each yield,
+    Option.None at the end) or an async fn polled by poll (asyncs.py: pending at each await, its
+    value at the end)."""
+
+    suffix: str  # range__next, read__poll
+    frame: str  # the parameter: the frame it resumes
+    suspend: Callable[[s.Yield], s.Expr]  # what it returns where it stops
+    finish: Callable[[s.Expr | None], s.Expr]  # at a return (its value) or the end (None)
+    past: s.Expr  # past the table: done already
+    what: str  # "générateur", "async"
+    point: str  # "yield", "await"
+
+
+GENERATOR = Kind(
+    "__next",
+    FRAME,
+    lambda y: s.FnCall("Option.Some", (y.value,)),
+    lambda _: s.Name("Option.None"),
+    s.Name("Option.None"),
+    "générateur",
+    "yield",
+)
 
 
 @dataclass
@@ -575,7 +601,14 @@ class _Machine:
     struct: s.Struct
 
 
-def _machine(g: s.Function, body: tuple[s.Stmt, ...], option: str) -> _Machine:
+def _machine(
+    g: s.Function,
+    body: tuple[s.Stmt, ...],
+    option: str,
+    kind: Kind = GENERATOR,
+    extra: tuple[tuple[str, str, str], ...] = (),
+) -> _Machine:
+    """`extra`: fields of the frame the body reaches itself, after the others: (name, type, why)."""
     kinds = {p.name: p.kind for p in g.params}
     for n in _walk(body):
         if isinstance(n, s.VarDecl):
@@ -587,39 +620,40 @@ def _machine(g: s.Function, body: tuple[s.Stmt, ...], option: str) -> _Machine:
     live = _Liveness(body, set(kinds), g.name)
     yields = [n for n in _walk(body) if isinstance(n, s.Yield)]
     if len(yields) > 250:
-        raise GeneratorError(f"{g.name} : plus de 250 yield, l'état tient dans un u8", g.line)
+        raise GeneratorError(f"{g.name} : plus de 250 {kind.point}, l'état tient dans un u8", g.line)
     saved = {id(y): live.live_out(live.yields[id(y)]) for y in yields}
     entry = live.live_in[live.entry] & set(kinds)
     kept = entry.union(*saved.values())
     addressed = {n.target.ident for n in _walk(body) if isinstance(n, s.Ref) and isinstance(n.target, s.Name)}
     for v in sorted(kept & addressed):
-        raise GeneratorError(f"{g.name} : &{v}, mais {v} traverse un yield : son adresse ne survit pas à la reprise",
-                             g.line)  # fmt: skip
+        raise GeneratorError(f"{g.name} : &{v}, mais {v} traverse un {kind.point} : son adresse ne survit pas à "
+                             "la reprise", g.line)  # fmt: skip
     for v in sorted(kept):
         if kinds[v].startswith("slice<"):
-            raise GeneratorError(f"{g.name} : {v}: {kinds[v]} traverse un yield ; la frame garde des scalaires et "
-                                 "des tableaux, pas une tranche", g.line)  # fmt: skip
+            raise GeneratorError(f"{g.name} : {v}: {kinds[v]} traverse un {kind.point} ; la frame garde des "
+                                 "scalaires et des tableaux, pas une tranche", g.line)  # fmt: skip
     arrays = sorted(v for v in kept if kinds[v].startswith("["))
     if arrays:  # in the frame all along: read and written there, never copied
-        body = _in_frame(body, frozenset(arrays))
+        body = _in_frame(body, frozenset(arrays), kind.frame)
         saved = {
             id(y): saved[i] for y, i in zip((n for n in _walk(body) if isinstance(n, s.Yield)), saved, strict=True)
         }
         yields = [n for n in _walk(body) if isinstance(n, s.Yield)]
     order = sorted(kept - set(arrays), key=lambda v: (-_size(kinds[v]), [p.name for p in g.params].count(v) == 0, v))
     # the arrays last: the scalars and the state stay at short offsets
-    fields = (*((v, kinds[v]) for v in order), (STATE, "u8"), *((v, kinds[v]) for v in arrays))
+    fields = (*((v, kinds[v]) for v in order), (STATE, "u8"), *((v, kinds[v]) for v in arrays),
+              *((v, k) for v, k, _ in extra))  # fmt: skip
     written = {n.target.ident for n in _walk(body) if isinstance(n, s.Assign) and isinstance(n.target, s.Name)}
     written |= {n.name for n in _walk(body) if isinstance(n, s.VarDecl)}
 
     def at(field: str) -> s.Index:
-        return s.Index(FRAME, s.Imm(0), field)
+        return s.Index(kind.frame, s.Imm(0), field)
 
     def loads(names: set[str], line: int) -> list[s.Stmt]:
         return [s.Assign(s.Name(v), "", at(v), line) for v in order if v in names]
 
-    def done(line: int) -> list[s.Stmt]:
-        return [s.Assign(at(STATE), "", s.Imm(len(yields) + 1), line), s.Return(s.Name("Option.None"), line)]
+    def done(line: int, value: s.Expr | None = None) -> list[s.Stmt]:
+        return [s.Assign(at(STATE), "", s.Imm(len(yields) + 1), line), s.Return(kind.finish(value), line)]
 
     count = {"k": 0}
 
@@ -635,12 +669,15 @@ def _machine(g: s.Function, body: tuple[s.Stmt, ...], option: str) -> _Machine:
                 out += [s.Assign(at(v), "", s.Name(v), st.line) for v in order if v in keep and v in written]
                 out += [
                     s.Assign(at(STATE), "", s.Imm(k), st.line),
-                    s.Return(s.FnCall("Option.Some", (st.value,)), st.line),
+                    s.Return(kind.suspend(st), st.line),
                     s.Label(f"{g.name}.reprise{k}", st.line),
                     *loads(keep, st.line),
                 ]
             elif isinstance(st, s.Return):
-                out += done(st.line)
+                out += done(st.line, st.value)
+            elif isinstance(st, s.For) and isinstance(st.init, s.VarDecl) and st.init.init is not None:
+                head = s.Assign(s.Name(st.init.name), "", st.init.init, st.line)  # declared at the top
+                out.append(_map_bodies(dataclasses.replace(st, init=head), lower, _everywhere))
             else:
                 out.append(_map_bodies(st, lower, _everywhere))
         return tuple(out)
@@ -653,20 +690,22 @@ def _machine(g: s.Function, body: tuple[s.Stmt, ...], option: str) -> _Machine:
     head = [
         *decls,
         s.Goto(at(STATE), labels, g.line),
-        s.Return(s.Name("Option.None"), g.line),  # past the table: done
+        s.Return(kind.past, g.line),  # past the table: done
         s.Label(labels[0], g.line),
         *loads(entry, g.line),
     ]
-    states = " · ".join(["0 début", *(f"{k} après le yield l.{y.line}" for k, y in enumerate(yields, 1)),
+    states = " · ".join(["0 début", *(f"{k} après le {kind.point} l.{y.line}" for k, y in enumerate(yields, 1)),
                          f"{len(yields) + 1} fini"])  # fmt: skip
-    notes = (f"générateur {g.name} : machine à états, {len(yields)} point(s) de reprise ; {frame}.{STATE} : {states}",)
+    notes = (f"{kind.what} {g.name} : machine à états, {len(yields)} point(s) de reprise ; {frame}.{STATE} : {states}",)
     function = dataclasses.replace(
         g,
-        name=f"{g.name}__next",
-        params=(s.Param(FRAME, f"ptr<{frame}>", g.line, mut=True),),
+        name=f"{g.name}{kind.suffix}",
+        params=(s.Param(kind.frame, f"ptr<{frame}>", g.line, mut=True),),
         body=(*head, *lowered, *done(end)),
         ret=option,
         generator=False,
+        asynchronous=False,
+        expects=(),
         fused=notes,
         inline=False,
     )
@@ -675,12 +714,13 @@ def _machine(g: s.Function, body: tuple[s.Stmt, ...], option: str) -> _Machine:
     for v in [*order, *arrays]:
         at_lines = sorted(lines[i] for i, keep in saved.items() if v in keep)
         parts = (["paramètre, lu au début"] if v in entry else []) + (
-            [f"vivante au yield l.{', l.'.join(map(str, at_lines))}"] if at_lines else []
+            [f"vivante au {kind.point} l.{', l.'.join(map(str, at_lines))}"] if at_lines else []
         )
         why[v] = " ; ".join(parts)
     why[STATE] = states
+    why |= {v: w for v, _, w in extra}
     dropped = sorted(set(kinds) - kept)
-    title = f"frame du générateur {g.name} (ligne {g.line})" + (
+    title = f"frame {'du générateur' if kind is GENERATOR else 'de l’async fn'} {g.name} (ligne {g.line})" + (
         f" ; hors de la frame : {', '.join(dropped)}" if dropped else ""
     )
     struct = s.Struct(frame, fields, g.line, frame=(title, tuple(why.items())))
@@ -714,7 +754,10 @@ def _frame_of(kind: str) -> str | None:
 class _Callers:
     machines: dict[str, _Machine]
     gens: dict[str, s.Function]
-    has_next: bool  # the program defines its own `next`: left alone
+    has_next: bool  # the program defines its own `next` (or `poll`): left alone
+    verb: str = "next"
+    suffix: str = "__next"
+    what: str = "de générateur"
 
     def body(self, body: tuple[s.Stmt, ...], kinds: dict[str, str]) -> tuple[s.Stmt, ...]:
         for n in _walk(body):
@@ -741,33 +784,37 @@ class _Callers:
         if isinstance(st, s.VarDecl) and (x := _frame_of(st.kind)) is not None and st.kind == f"{x}.frame":
             if st.init is None:
                 return [st]
+            if x not in self.machines:
+                return [st]
             if not (isinstance(st.init, s.FnCall) and st.init.fn == x):
                 raise GeneratorError(
-                    f"var {st.name}: {st.kind} = {st.init} : une frame de générateur ne se copie pas ; "
+                    f"var {st.name}: {st.kind} = {st.init} : une frame {self.what} ne se copie pas ; "
                     f"crée-la, {st.name} = {x}(...), et passe &{st.name}",
                     line,
                 )
             return [dataclasses.replace(st, init=None), *self.create(st.name, x, self.calls(st.init, kinds), line)]
         if isinstance(st, s.Assign) and isinstance(st.target, s.Name) and st.target.ident in kinds:
             kind = kinds[st.target.ident]
-            if (x := _frame_of(kind)) is not None and kind == f"{x}.frame":
+            if (x := _frame_of(kind)) is not None and kind == f"{x}.frame" and x in self.machines:
                 if st.op == "" and isinstance(st.value, s.FnCall) and st.value.fn == x:
                     return self.create(st.target.ident, x, self.calls(st.value, kinds), line)
-                raise GeneratorError(f"{st} : {st.target.ident} est une frame de générateur, elle ne se copie pas ; "
+                raise GeneratorError(f"{st} : {st.target.ident} est une frame {self.what}, elle ne se copie pas ; "
                                      f"passe &{st.target.ident}", line)  # fmt: skip
         st = _map_bodies(st, lambda b: self.body(b, kinds), _everywhere)
         return [self.calls(st, kinds, line)]
 
     def calls[T](self, node: T, kinds: dict[str, str], line: int = 0) -> T:
         def visit(n: object) -> object | None:
-            if not (isinstance(n, s.FnCall) and n.fn == "next" and not self.has_next):
+            if not (isinstance(n, s.FnCall) and n.fn == self.verb and not self.has_next):
                 return None
             if len(n.args) != 1:
-                raise GeneratorError(f"{n} : next prend l'adresse d'une frame, next(&g)", line)
+                raise GeneratorError(f"{n} : {self.verb} prend l'adresse d'une frame, {self.verb}(&g)", line)
             x = self.target(n.args[0], kinds)
-            if x is None:
-                raise GeneratorError(f"{n} : next prend l'adresse d'une frame de générateur, next(&g)", line)
-            return dataclasses.replace(n, fn=f"{x}__next")
+            if x is None or x not in self.machines:
+                raise GeneratorError(
+                    f"{n} : {self.verb} prend l'adresse d'une frame {self.what}, {self.verb}(&g)", line
+                )
+            return dataclasses.replace(n, fn=f"{x}{self.suffix}")
 
         return _rebuilt(node, visit)  # type: ignore[return-value]
 
@@ -783,7 +830,9 @@ class _Callers:
 
 
 def _frames(module: s.Module, gens: dict[str, s.Function]) -> set[str]:
-    """The generators a frame kind names (`range.frame`, `ptr<range.frame>`), anywhere."""
+    """The generators a frame kind names (`range.frame`, `ptr<range.frame>`), anywhere; an async
+    fn's frame (asyncs.py) is left to it."""
+    others = {f.name for f in module.functions if f.asynchronous}
     kinds = [p.kind for f in module.functions for p in f.params]
     bodies = [f.body for f in module.functions] + [t.body for t in module.tests]
     kinds += [n.kind for b in bodies for n in _walk(b) if isinstance(n, s.VarDecl)]
@@ -791,7 +840,9 @@ def _frames(module: s.Module, gens: dict[str, s.Function]) -> set[str]:
     found = set()
     for k in kinds:
         for x in re.findall(r"(\w+)\.frame\b", k):
+            if x in others:
+                continue
             if x not in gens:
-                raise GeneratorError(f"{k} : {x} n'est pas un générateur (gen fn)", 0)
+                raise GeneratorError(f"{k} : {x} n'est pas un générateur (gen fn) ni un async fn", 0)
             found.add(x)
     return found

@@ -521,6 +521,8 @@ def _renamed[T](node: T, names: dict[str, str]) -> T:
             node = dataclasses.replace(node, base=names[b])
         case s.Masked(mask=m) if m in names:
             node = dataclasses.replace(node, mask=names[m])
+        case s.FnCall(fn=n) if n in names:  # f(x), f a local of fn type (it hides a function of that name)
+            node = dataclasses.replace(node, fn=names[n])
         case tuple():
             return tuple(_renamed(x, names) for x in node)  # type: ignore[return-value]
         case list():
