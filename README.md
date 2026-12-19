@@ -3912,11 +3912,34 @@ lui survit, et rien de ce qu'il écrit ne se lit avant. `cpu-lang expand` montre
 - **L'épinglage** (#191) : `spawn(stack = N, pin = ecore(*)) f(...)` ; aussi `pcore(*)`,
   `pcore(i)`, `ecore(i)` : le i-ème processeur logique de cette sorte (avec l'hyperthreading, deux
   par P-core). Les listes sont lues dans `/sys/devices/cpu_core/cpus` et `cpu_atom/cpus` ; ailleurs,
-  chaque processeur en ligne est un P-core, et `ecore` arrête le programme (code 72). Le parent
-  prend l'affinité voulue, clone, puis reprend la sienne : le thread naît sur son cœur et n'en sort
-  pas. Une fonction que chaque `spawn` épingle sur des E-cores est simulée (`sim`) et mesurée
-  (`bench`) avec le modèle Gracemont, sauf `--uarch` donné. Sur aarch64 (une seule sorte de cœur),
-  `ecore` est refusé.
+  chaque processeur en ligne est un P-core, et `ecore` arrête le programme (code 72). Une fois le
+  thread créé, le parent lui donne l'affinité voulue (`sched_setaffinity` sur son identifiant) :
+  ses premières instructions peuvent tourner ailleurs. Avant #205, le parent prenait lui-même
+  l'affinité le temps du `clone` : deux migrations, ≈ 750 000 cycles pour un thread sur un E-core.
+  Une fonction que chaque `spawn` épingle sur des E-cores est simulée (`sim`) et mesurée (`bench`)
+  avec le modèle Gracemont, sauf `--uarch` donné. Sur aarch64 (une seule sorte de cœur), `ecore`
+  est refusé.
+- **Le placement choisi** (#205) : `spawn(stack = N, pin = auto) f(...)`. À la compilation, la
+  boucle de f est simulée avec son `@data` sur Golden Cove et sur Gracemont : son temps sur
+  chacun (cycles par itération × itérations, aux fréquences turbo de l'i7-1260P). Un E-core seul
+  lit aussi la mémoire moins vite : ce qui compte, c'est ce qu'un thread y perd, pas sa borne. Les
+  threads `auto` d'une même fonction sont placés ensemble : ceux qu'un E-core ralentit le plus
+  prennent les P-cores (quatre au plus), les autres vont sur des E-cores, chacun démarrant
+  ≈ 100 µs plus tard (mesuré). `cpu-lang asm` écrit le choix et ses deux temps en tête de
+  `__spawn_f` ; `sim` et `bench` font tourner f sur le cœur choisi. Sur aarch64, rien n'est épinglé.
+
+  `examples/placement.cl`, cycles par appel (le thread qui lance sur un P-core) :
+
+  | | simulé | mesuré |
+  |---|---:|---:|
+  | crunch et stream, `auto` (deux P-cores) | 181 394 | 0,92 à 1,05 M |
+  | les mêmes, crunch sur un E-core et stream sur un P-core | 196 008 | 1,53 M |
+
+  Avec cinq threads (`five_auto` : quatre crunch sur les P-cores, stream sur un E-core), la mesure
+  ne tranche pas encore : 1,46 à 1,96 M contre 1,47 à 1,64 M tout sur les E-cores, avec un P-core
+  pris par un autre programme pendant la mesure. La co-simulation compte chaque instruction au
+  débit, sans la latence des chaînes (#607), et le modèle surestime le flux DRAM d'un E-core
+  (#613).
 - **Le coût** : environ 11 µs pour créer puis attendre un thread sur un P-core (i7-1260P,
   `./threads`). Un `spawn` dont la fonction n'a ni boucle ni appel le signale : elle coûte moins
   que son thread.
