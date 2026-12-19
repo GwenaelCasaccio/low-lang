@@ -102,22 +102,30 @@ cl_chain:
     vzeroupper
     ret
 
-# cl_thread(stack top, entry, arg) -> tid, or -errno: clone(VM, FS, FILES, SIGHAND, THREAD, SYSVSEM)
+# cl_thread(stack top, entry, arg, tls) -> tid, or -errno: clone(VM, FS, FILES, SIGHAND, THREAD,
+# SYSVSEM), plus SETTLS when tls != 0 (le bloc des tls var du thread, #517). syscall écrase rcx et
+# r11 : entry et arg passent par la pile du thread.
     .globl cl_thread
 cl_thread:
-    mov r8, rsi
-    mov r9, rdx
-    mov rsi, rdi
+    mov [rdi - 8], rsi
+    mov [rdi - 16], rdx
+    lea rsi, [rdi - 16]
+    mov r8, rcx
     mov edi, 0x50f00
+    test r8, r8
+    jz 1f
+    or edi, 0x80000
+1:
     xor edx, edx
     xor r10d, r10d
     mov eax, 56
     syscall
     test rax, rax
     jnz 2f
+    pop rdi
+    pop rax
     xor ebp, ebp
-    mov rdi, r9
-    call r8
+    call rax
     mov eax, 60
     xor edi, edi
     syscall

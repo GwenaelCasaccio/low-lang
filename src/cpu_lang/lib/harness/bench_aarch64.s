@@ -77,7 +77,8 @@ cl_chain:
     sub x0, x0, x3
     ret
 
-// cl_thread(stack top, entry, arg) -> tid, or -errno: clone(VM, FS, FILES, SIGHAND, THREAD, SYSVSEM)
+// cl_thread(stack top, entry, arg, tls) -> tid, or -errno: clone(VM, FS, FILES, SIGHAND, THREAD,
+// SYSVSEM), plus SETTLS when tls != 0 (le bloc des tls var du thread, #517) ; x3 : tls
     .globl cl_thread
 cl_thread:
     mov x9, x1
@@ -85,8 +86,10 @@ cl_thread:
     mov x1, x0
     mov x0, #0x0f00
     movk x0, #0x5, lsl #16
+    cbz x3, 1f
+    orr x0, x0, #0x80000
+1:
     mov x2, #0
-    mov x3, #0
     mov x4, #0
     mov x8, #220
     svc #0
