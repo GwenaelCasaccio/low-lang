@@ -10,7 +10,7 @@ from cpu_lang import parser, sema, testing
 from cpu_lang.bench import mpmd_cores
 from cpu_lang.ir import Level
 from cpu_lang.parser import ParseError
-from cpu_lang.sim import mpmd
+from cpu_lang.sim import cache, mpmd
 from cpu_lang.target import AARCH64, X86_64
 from cpu_lang.uarch import UARCHS
 
@@ -43,21 +43,34 @@ def test_the_spins_are_written() -> None:
         parser.parse("fn f(m: ptr<u64>) {\n    lock(m[0]) @spin(1 + 2) {\n        m[1] = 1\n    }\n}\n")
 
 
-def test_the_simulation_counts_the_sleeps() -> None:
-    """Spinning first sleeps far less than sleeping at once. A pause costs its measured 165 cycles
-    (#196): 100 of them leave the holder time to take the lock back, so a few do sleep."""
+def test_the_holder_takes_the_lock_back(monkeypatch: pytest.MonkeyPatch) -> None:
+    """#594: a request for the lock's line reaches its holder half a transfer later; meanwhile
+    the holder, which just released it, takes it back. The data of the section (c[0]) changes
+    core only when the lock changes thread: rarely (3 to 10 % of the acquisitions measured)."""
     program, diags = sema.analyze(parser.parse((EXAMPLES / "spinlock.cl").read_text(), base=EXAMPLES), target=X86_64)
     assert not [d for d in diags if d.level is Level.ERROR], diags
-    sleeps = {}
+    moves: dict[int, int] = {}
+    access = cache.Coherence.access
+
+    def counted(  # noqa: PLR0917 - the signature of Coherence.access
+        self: cache.Coherence, core: int, address: int, size: int, store: bool, atomic: bool = False
+    ) -> tuple[bool, bool]:
+        got = access(self, core, address, size, store, atomic)
+        if got[0]:
+            moves[address // 64] = moves.get(address // 64, 0) + 1
+        return got
+
+    monkeypatch.setattr(cache.Coherence, "access", counted)
     for name in ("three", "three_sleep"):
         fn = program.function(name)
         assert fn is not None
-        r = mpmd.simulate(program, fn, {"n": 2000}, GOLDEN_COVE, mpmd_cores(GOLDEN_COVE))
+        moves.clear()
+        r = mpmd.simulate(program, fn, {"n": 5000}, GOLDEN_COVE, mpmd_cores(GOLDEN_COVE))
         workers = r.threads[1:]
-        assert all(t.locked > 2000 for t in workers)
-        sleeps[name] = sum(t.futex for t in workers)
-    assert sleeps["three_sleep"] > 0
-    assert sleeps["three"] * 10 < sleeps["three_sleep"]
+        assert all(t.locked > 5000 for t in workers)
+        lock_line, data_line = sorted(moves.values(), reverse=True)[:2]
+        assert data_line < 0.1 * 15_000, moves  # the lock seldom changes thread
+        assert lock_line > 15_000  # the waiting threads read the lock's line again at each release
 
 
 def test_without_std_thread_the_error_says_so() -> None:

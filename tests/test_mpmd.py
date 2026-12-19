@@ -110,7 +110,7 @@ def test_the_timeline_shows_each_core() -> None:
     ("name", "measured", "published"),
     [
         # i7-1260P, P-cores, cpu-lang bench examples/mpmd.cl: the gap of #518, published in the example
-        ("pc", 250_000, 0.82),
+        ("pc", 250_000, 0.47),  # +82 % before #594 (a request reaches the holder half a transfer later)
         ("pp", 688_000, -0.27),
     ],
 )

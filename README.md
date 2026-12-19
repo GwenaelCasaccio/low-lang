@@ -4087,8 +4087,48 @@ N)`, le cœur simulé arrive le dernier, et la boucle ne descend pas sous ce co�
 | E-cores | 634 | 664 |
 | P-cores | 737 | 866 |
 
-La co-simulation d'un `scope` laisse encore les arrivées se recouvrir (−70 % à 4 E-cores, #594).
+La co-simulation d'un `scope` fait payer la chaîne depuis #594, avec un écart de −35 % à 4 E-cores
+et de −18 % à 8 E-cores, contre −70 % et −74 % avant. Voir « Une ligne disputée » ci-dessous.
 Un i7-1260P n'a pas 16 cœurs d'un même type : la mesure s'arrête à 8 E-cores.
+### Une ligne disputée : ce que la co-simulation fait payer
+
+#594. Quand plusieurs cœurs se disputent une ligne (un verrou, le compteur d'une barrière), la
+co-simulation d'un `scope` suit trois règles.
+
+- **Une demande arrive en retard.** La demande d'une ligne qu'un autre cœur détient atteint ce
+  cœur un demi-transfert plus tard. L'accès se fait alors avec la mémoire de ce moment-là : le
+  thread qui vient de rendre le verrou a eu le temps de le reprendre, la ligne encore dans son
+  cache.
+- **Une demande à la fois.** La ligne sert une demande à la fois, et une opération verrouillée la
+  garde jusqu'à sa fin. Les arrivées à une barrière forment ainsi une chaîne.
+- **Une copie invalidée se relit.** Une copie invalidée par l'écriture d'un autre cœur se relit en
+  passant par la ligne : ceux qui attendent font la queue entre deux arrivées.
+
+`bench/coherence/pingpong.c` mesure ce que le modèle approche. Sur un i7-1260P, un transfert
+(la moitié d'un aller simple) coûte :
+
+| paire | un transfert |
+|---|---|
+| deux P-cores | ≈ 80 cycles |
+| deux E-cores d'un même module (L2 partagée) | ≈ 105 cycles |
+| deux E-cores de deux modules | ≈ 67 cycles |
+| un P-core et un E-core | ≈ 75 cycles (P) |
+
+Le modèle compte 100 cycles partout.
+
+Sur un verrou à `pause` tenu par trois threads, 3 à 10 % des prises seulement changent de thread.
+
+| co-simulé contre mesuré | avant | après |
+|---|---|---|
+| `barrier.cl` meet_2 / 4 / 8, E-cores | +15 / −54 / −74 % | −20 / −35 / −18 % |
+| `barrier.cl` meet_2 / 4, P-cores | +105 / −48 % | +46 / −25 % |
+| `spinlock.cl` three, P / E | −50 / +4 % | +0 / +12 % |
+| `spinlock.cl` three_sleep, P / E | −9 / −71 % | +20 / +24 % |
+
+Il reste deux écarts connus :
+- La co-simulation fait changer le verrou de thread trop rarement (moins de 1 % des prises, #621).
+- Elle ignore la topologie : deux E-cores d'un module ou de deux modules coûtent la même chose (#622).
+
 ### Un producteur, un consommateur : `std.chan`
 
 `Chan<T, N, B>` (#199) : un anneau de N cases (une puissance de 2) entre un producteur et un
