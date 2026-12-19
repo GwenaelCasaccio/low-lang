@@ -469,8 +469,12 @@ def expand(module: s.Module) -> s.Module:
     constants in every function; a function that uses a global array gets a pointer to it.
     Defers first, copied before the exits (defer.py); slices next: their (pointer, length) parts
     are what the loops below see (slices.py)."""
-    from cpu_lang import defer, planning, ranged, slices, threads  # noqa: PLC0415
+    from cpu_lang import defer, parallel, planning, ranged, slices, threads  # noqa: PLC0415
 
+    try:
+        module = parallel.rewrite(module)  # parallel for: a scope of spawns, one function per loop
+    except parallel.ParallelError as e:
+        raise ComptimeError(str(e), e.line) from None
     try:
         module = threads.rewrite(module)  # scope, spawn: calls to std.thread and a defer
     except threads.ThreadError as e:
