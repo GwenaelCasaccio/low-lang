@@ -904,6 +904,20 @@ class Spawn:
 
 
 @dataclass(frozen=True)
+class Parallel:
+    """`parallel(threads = 8, split = dynamic(4096), id = t) for (...) { }`: the loop cut between
+    threads (#201). Rewritten by parallel.py into a scope and spawns, before threads.py."""
+
+    options: tuple[tuple[str, Expr], ...]
+    loop: For
+    line: int
+
+    def __str__(self) -> str:
+        shown = ", ".join(f"{k} = {v}" for k, v in self.options)
+        return f"parallel({shown}) for"
+
+
+@dataclass(frozen=True)
 class SpawnSite:
     """A spawn, once threads.py wrote it as calls: what stacks.check needs."""
 

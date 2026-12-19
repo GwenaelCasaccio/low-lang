@@ -4113,6 +4113,30 @@ consommateurs se disputent chacun leur position, sur deux lignes à part.
 un consommateur, 449 à 4, 561 à 7. La co-simulation ne fait pas payer les cas qui échouent et va à
 l'inverse (#592) ; le contrat `contended_per_msg` attend des contrats sur un `scope` (#596).
 
+### Couper une boucle : `parallel(threads = T, split = S, id = t) for`
+
+`examples/parallel.cl` (#201). Une boucle `for (var i: u64 = lo; i < hi; i += 1)` coupée entre T
+threads, écrite en un `scope` et des `spawn` (`cpu-lang expand` le montre) : le corps devient une
+fonction `__parL_f(t, args)`, qui relit lo, hi, T et chaque variable de la fonction que le corps
+lit (entiers et pointeurs). `stack = N` change la pile des threads (65536 sinon).
+
+| split | les itérations du thread | atomiques par itération |
+|---|---|---|
+| `static` | un bloc de ⌈(hi − lo) / T⌉ | 0 |
+| `dynamic(C)` | des blocs de C, pris par `atomic_add` sur un compteur seul sur sa ligne | 1 / C |
+| `guided(C)` | des blocs de (ce qui reste) / 2T, au moins C, pris par un cas | ≈ log |
+
+Le corps est vérifié (#91). Une écriture en mémoire par un pointeur de la fonction va dans la case
+de l'itération, `p[i]` ; un pointeur écrit n'est lu qu'en `p[i]`. Une variable de la fonction n'est
+pas affectée (chaque thread a sa copie), et un appel ne reçoit pas un de ses pointeurs. Une écriture
+entre la prise et la remise d'un `lock` est libre, une atomique aussi. Deux pointeurs vers la même
+mémoire ne sont pas vus. `id = t` nomme le numéro du thread (0 à T − 1).
+
+Sur 4 E-cores, un triangle (l'itération i coûte i tours) : 768 000 cycles en `static`, 489 000 en
+`dynamic(16)`, 483 000 en `guided(4)`. Des itérations égales et peu chères : `static` 339 000,
+`dynamic(16)` 618 000 (les cœurs se disputent le compteur, ce que la co-simulation ne fait pas
+payer : #592).
+
 ### Plusieurs codes à la fois : `sim` sur un `scope`
 
 `cpu-lang sim examples/mpmd.cl -f pc` simule `pc` **et** les threads de son `scope` ensemble

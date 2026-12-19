@@ -836,6 +836,10 @@ class _ToSyntax(Transformer[Token, s.Module]):
     def spawn_any(self, meta: Meta, ch: list[Any]) -> tuple[str, s.Expr]:
         return str(ch[0]), s.FnCall(str(ch[1]), ())
 
+    def parallel_stmt(self, meta: Meta, ch: list[Any]) -> s.Parallel:
+        *options, loop = ch
+        return s.Parallel(tuple(options), loop, meta.line)
+
     def spawn_stmt(self, meta: Meta, ch: list[Any]) -> s.Spawn:
         *options, call = ch
         if not isinstance(call, s.CallStmt) or call.call.mode is not None:

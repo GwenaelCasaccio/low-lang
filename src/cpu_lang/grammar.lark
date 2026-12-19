@@ -176,6 +176,7 @@ block: "{" _NL stmt* "}"
      | "barrier" "(" lvalue "," expr ")" _NL -> barrier_stmt  // barrier(b[0], n): the n threads meet here (#198)
      | "scope" block _NL -> scope_stmt    // scope { spawn(...) f(x) }: its threads joined at each exit (threads.py)
      | "spawn" "(" spawn_opt ("," spawn_opt)* ")" call_stmt -> spawn_stmt  // spawn(stack = 65536) f(a, &x)
+     | "parallel" "(" spawn_opt ("," spawn_opt)* ")" cfor_stmt -> parallel_stmt  // parallel(threads = 8) for (...) { } (#201)
      | label
      | comptime_for
      | comptime_if
