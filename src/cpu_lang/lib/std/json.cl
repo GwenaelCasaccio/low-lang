@@ -1222,14 +1222,22 @@ fn _json_quick(src: ptr<u8>, out: ptr<u8>, last: u64) -> u64 {
     // passage, et ne vit pas d'un tour à l'autre (exprs.live_ranges)
     var next: u64 = 0
     if (u64(src) <= last) {
-        var (q: u64, b: u64) = _json_special(src, &out[4])
-        if (((q - 1) & b) == 0 && q != 0) {
-            var len: u64 = _json_first(q)
-            var size: ptr<u32> = ptr<u32>(out)
-            size[0] = u32(len)
-            out[4 + len] = 0
-            next = u64(&out[5 + len])
-        }
+        next = _json_short(src, out)
+    }
+    return next
+}
+
+// _json_quick quand src est avant last, déjà vu
+@inline
+fn _json_short(src: ptr<u8>, out: ptr<u8>) -> u64 {
+    var next: u64 = 0
+    var (q: u64, b: u64) = _json_special(src, &out[4])
+    if (((q - 1) & b) == 0 && q != 0) {
+        var len: u64 = _json_first(q)
+        var size: ptr<u32> = ptr<u32>(out)
+        size[0] = u32(len)
+        out[4 + len] = 0
+        next = u64(&out[5 + len])
     }
     return next
 }
@@ -1251,7 +1259,7 @@ fn _json_tape_done(m: ptr<u32>, end: ptr<u32>, w: ptr<u64>, tape: ptr<u64>) -> u
 // pour ses 64 derniers octets, suivis d'espaces ; un élément qui commence là s'y lit. Rend la longueur
 // de la bande, ou 2^63 plus l'erreur. Le chemin de chaque élément n'appelle rien : les chaînes longues
 // ou échappées, les nombres qui ne sont pas de petits entiers et les erreurs sont dans des blocs @cold
-@hot(p, m, w, out, depth, array, pos, b)
+@hot(p, m, w, out, depth, array, pos0)   // pos#tail, b#tail : une par copie de la boucle (b0 est p)
 fn _json_tape(p: ptr<u8>, n: u64, n_marks: u64, doc: ptr<JsonDoc>, far: ptr<u8>) -> u64 {
     var open: [u64; 1024]          // par niveau ouvert : la place de son { ou [, plus 2^63 pour un tableau
     var counts: [u64; 1024]
@@ -1269,162 +1277,196 @@ fn _json_tape(p: ptr<u8>, n: u64, n_marks: u64, doc: ptr<JsonDoc>, far: ptr<u8>)
     var count: u64 = 0
     var array: u64 = 9223372036854775808            // 2^63 : le niveau ouvert est un tableau, ou le niveau 0
     marks[n_marks] = u32(n)                          // après le dernier élément : un espace
-    while (1) {
-        var pos: u64 = u64(m[0])
-        m = &m[1]
-        var b: ptr<u8> = p
-        if (array == 0) {                            // dans un objet : une clé et ses deux-points
-            if (pos >= edge) {
-                b = far
-            }
-            @cold
-            if (b[pos] != '"') {
-                return 9223372036854775808 + u64(JsonError.Structure)
-            }
-            w[0] = u64(out) + tag                  // 34 << 56 | (out - text)
-            w = &w[1]
-            var key: u64 = _json_quick(&p[pos + 1], out, last)
-            @cold
-            if (key == 0) {
-                key = _json_put(&p[pos + 1], out, last, hop)
-                if (key == 0) {
-                    return 9223372036854775808 + u64(JsonError.BadString)
+    marks[n_marks + 1] = u32(n)                      // m[3] lu en tête de la boucle principale
+    marks[n_marks + 2] = u32(n)
+    marks[n_marks + 3] = u32(n)
+    // deux copies de la boucle : la principale (tail = 0) lit tout dans p, ses quatre positions
+    // suivantes avant edge, sans autre test ; la fin (tail = 1, les 64 derniers octets) dans far
+    comptime for tail in 0..2 {
+        while (1) {
+            comptime if (tail == 0) {                    // les quatre positions suivantes avant edge : tout se lit dans p
+                if (u64(m[3]) >= edge) {
+                    break
                 }
             }
-            out = ptr<u8>(key)
-            pos = u64(m[0])
-            if (pos >= edge) {
-                b = far
-            }
-            @cold
-            if (b[pos] != ':') {
-                return 9223372036854775808 + u64(JsonError.Structure)
-            }
-            pos = u64(m[1])
-            m = &m[2]
-        }
-        if (pos >= edge) {
-            b = far
-        }
-        var c: u64 = u64(b[pos])
-        if (c == '"') {
-            w[0] = u64(out) + tag                  // 34 << 56 | (out - text)
-            w = &w[1]
-            var then: u64 = _json_quick(&p[pos + 1], out, last)
-            @cold
-            if (then == 0) {
-                then = _json_put(&p[pos + 1], out, last, hop)
-                if (then == 0) {
-                    return 9223372036854775808 + u64(JsonError.BadString)
-                }
-            }
-            out = ptr<u8>(then)
-        } else if (c - 48 <= 9 || c == '-' || (c < 48 && depth != 0)) {
-            // dans un tableau ou un objet, simdjson lit comme un nombre tout ce qui est sous '0' (+1, .5, ,)
-            // Ici, un entier de 1 à 18 chiffres sans zéro de tête ; le reste dans _json_number
-            // peu de variables : le chemin des entiers n'a que les registres que laissent les @hot.
-            // pos avance au premier chiffre, le signe se relit dans c
-            pos += select(c == '-', 1, 0)
-            var v: u64 = 0
-            var i: u64 = 0
-            var d: u64 = u64(b[pos]) - 48
-            while (d <= 9) {
-                v = v * 10 + d
-                i += 1
-                d = u64(b[pos + i]) - 48
-            }
-            w[0] = 7782220156096217088               // 'l'
-            w[1] = select(c == '-', 0 - v, v)
-            // de 1 à 18 chiffres (i - 1 < 18 ; sans chiffre, i - 1 = 2^64 - 1) ; un zéro de tête
-            // seulement seul (0) : sinon (i - 1) << 5 dépasse 18
-            var span: u64 = i - 1
-            if (b[pos] == '0') {
-                span = span << 5
-            }
-            var ends: u64 = 0                        // 0 : _json_number relit l'élément
-            if (span < 18) {
-                ends = u64(_JSON_ENDS[b[pos + i]])
-                if (b[pos + i] == '.') {
-                    ends = _json_short_real(&b[pos + i], 19 - i, v, select(c == '-', 1, 0), w)
-                }
-            }
-            @cold
-            if (ends == 0) {
-                pos -= select(c == '-', 1, 0)
-                var bad: u64 = _json_number(&b[pos], n - pos, w)
-                if (bad != 0) {
-                    return 9223372036854775807 + bad
-                }
-            }
-            w = &w[2]
-        } else if (c == '{' || c == '[') {
-            var next: u64 = u64(m[0])
-            if (next >= edge) {
-                b = far
-            }
-            var at: u64 = (u64(w) - u64(tape)) >> 3
-            if (u64(b[next]) == c + 2) {
-                w[0] = (c << 56) | (at + 2)
-                w[1] = ((c + 2) << 56) | at
-                w = &w[2]
-                m = &m[1]
-            } else {
-                open[depth] = at | array
-                counts[depth] = count
-                depth += 1
-                @cold
-                if (depth >= 1024) {
-                    return 9223372036854775808 + u64(JsonError.TooDeep)
-                }
-                w = &w[1]
-                count = 1
-                array = select(c == '[', 9223372036854775808, 0)
-                continue
-            }
-        } else {
-            var atom: u64 = _json_word(&b[pos])
-            @cold
-            if (atom == 0) {
-                if (c == 't' || c == 'f' || c == 'n') {
-                    return 9223372036854775808 + u64(JsonError.BadWord)
-                }
-                return 9223372036854775808 + u64(JsonError.Structure)
-            }
-            w[0] = atom << 56
-            w = &w[1]
-        }
-        @cold
-        if (depth == 0) {                            // un document fait d'une seule valeur
-            return _json_tape_done(m, &marks[n_marks], w, tape)
-        }
-        while (1) {                                  // une virgule, ou la fin d'un ou de plusieurs niveaux
-            pos = u64(m[0])
+            var pos#tail: u64 = u64(m[0])
             m = &m[1]
-            b = p
-            if (pos >= edge) {
-                b = far
+            var b#tail: ptr<u8> = p                           // ici p (une copie, son registre), ou far à la fin
+            if (array == 0) {                            // dans un objet : une clé et ses deux-points
+                comptime if (tail == 1) {
+                    if (pos#tail >= edge) {
+                        b#tail = far
+                    }
+                }
+                @cold
+                if (b#tail[pos#tail] != '"') {
+                    return 9223372036854775808 + u64(JsonError.Structure)
+                }
+                w[0] = u64(out) + tag                  // 34 << 56 | (out - text)
+                w = &w[1]
+                comptime if (tail == 0) {
+                    var key#tail: u64 = _json_short(&p[pos#tail + 1], out)
+                } else {
+                    var key#tail: u64 = _json_quick(&p[pos#tail + 1], out, last)
+                }
+                @cold
+                if (key#tail == 0) {
+                    key#tail = _json_put(&p[pos#tail + 1], out, last, hop)
+                    if (key#tail == 0) {
+                        return 9223372036854775808 + u64(JsonError.BadString)
+                    }
+                }
+                out = ptr<u8>(key#tail)
+                pos#tail = u64(m[0])
+                comptime if (tail == 1) {
+                    if (pos#tail >= edge) {
+                        b#tail = far
+                    }
+                }
+                @cold
+                if (b#tail[pos#tail] != ':') {
+                    return 9223372036854775808 + u64(JsonError.Structure)
+                }
+                pos#tail = u64(m[1])
+                m = &m[2]
             }
-            c = u64(b[pos])
-            if (c == ',') {
-                count += 1
-                break
+            comptime if (tail == 1) {
+                if (pos#tail >= edge) {
+                    b#tail = far
+                }
+            }
+            var c#tail: u64 = u64(b#tail[pos#tail])
+            if (c#tail == '"') {
+                w[0] = u64(out) + tag                  // 34 << 56 | (out - text)
+                w = &w[1]
+                comptime if (tail == 0) {
+                    var then#tail: u64 = _json_short(&p[pos#tail + 1], out)
+                } else {
+                    var then#tail: u64 = _json_quick(&p[pos#tail + 1], out, last)
+                }
+                @cold
+                if (then#tail == 0) {
+                    then#tail = _json_put(&p[pos#tail + 1], out, last, hop)
+                    if (then#tail == 0) {
+                        return 9223372036854775808 + u64(JsonError.BadString)
+                    }
+                }
+                out = ptr<u8>(then#tail)
+            } else if (c#tail - 48 <= 9 || c#tail == '-' || (c#tail < 48 && depth != 0)) {
+                // dans un tableau ou un objet, simdjson lit comme un nombre tout ce qui est sous '0' (+1, .5, ,)
+                // Ici, un entier de 1 à 18 chiffres sans zéro de tête ; le reste dans _json_number
+                // peu de variables : le chemin des entiers n'a que les registres que laissent les @hot.
+                // pos avance au premier chiffre, le signe se relit dans c
+                comptime if (tail == 0) {
+                    pos#tail += select(c#tail == '-', 1, 0)
+                    var v#tail: u64 = 0
+                    var i#tail: u64 = 0
+                    var d#tail: u64 = u64(b#tail[pos#tail]) - 48
+                    while (d#tail <= 9) {
+                        v#tail = v#tail * 10 + d#tail
+                        i#tail += 1
+                        d#tail = u64(b#tail[pos#tail + i#tail]) - 48
+                    }
+                    w[0] = 7782220156096217088               // 'l'
+                    w[1] = select(c#tail == '-', 0 - v#tail, v#tail)
+                    // de 1 à 18 chiffres (i - 1 < 18 ; sans chiffre, i - 1 = 2^64 - 1) ; un zéro de tête
+                    // seulement seul (0) : sinon (i - 1) << 5 dépasse 18
+                    var span#tail: u64 = i#tail - 1
+                    if (b#tail[pos#tail] == '0') {
+                        span#tail = span#tail << 5
+                    }
+                    var ends#tail: u64 = 0                        // 0 : _json_number relit l'élément
+                    if (span#tail < 18) {
+                        ends#tail = u64(_JSON_ENDS[b#tail[pos#tail + i#tail]])
+                        if (b#tail[pos#tail + i#tail] == '.') {
+                            ends#tail = _json_short_real(&b#tail[pos#tail + i#tail], 19 - i#tail, v#tail, select(c#tail == '-', 1, 0), w)
+                        }
+                    }
+                } else {                                     // la fin du texte : tout dans _json_number
+                    pos#tail += select(c#tail == '-', 1, 0)
+                    var ends#tail: u64 = 0
+                }
+                @cold
+                if (ends#tail == 0) {
+                    pos#tail -= select(c#tail == '-', 1, 0)
+                    var bad#tail: u64 = _json_number(&b#tail[pos#tail], n - pos#tail, w)
+                    if (bad#tail != 0) {
+                        return 9223372036854775807 + bad#tail
+                    }
+                }
+                w = &w[2]
+            } else if (c#tail == '{' || c#tail == '[') {
+                var next#tail: u64 = u64(m[0])
+                comptime if (tail == 1) {
+                    if (next#tail >= edge) {
+                        b#tail = far
+                    }
+                }
+                var at#tail: u64 = (u64(w) - u64(tape)) >> 3
+                if (u64(b#tail[next#tail]) == c#tail + 2) {
+                    w[0] = (c#tail << 56) | (at#tail + 2)
+                    w[1] = ((c#tail + 2) << 56) | at#tail
+                    w = &w[2]
+                    m = &m[1]
+                } else {
+                    open[depth] = at#tail | array
+                    counts[depth] = count
+                    depth += 1
+                    @cold
+                    if (depth >= 1024) {
+                        return 9223372036854775808 + u64(JsonError.TooDeep)
+                    }
+                    w = &w[1]
+                    count = 1
+                    array = select(c#tail == '[', 9223372036854775808, 0)
+                    continue
+                }
+            } else {
+                var atom#tail: u64 = _json_word(&b#tail[pos#tail])
+                @cold
+                if (atom#tail == 0) {
+                    if (c#tail == 't' || c#tail == 'f' || c#tail == 'n') {
+                        return 9223372036854775808 + u64(JsonError.BadWord)
+                    }
+                    return 9223372036854775808 + u64(JsonError.Structure)
+                }
+                w[0] = atom#tail << 56
+                w = &w[1]
             }
             @cold
-            if (c != select(array != 0, 93, 125)) {
-                return 9223372036854775808 + u64(JsonError.Structure)
+            if (depth == 0) {                            // un document fait d'une seule valeur
+                return _json_tape_done(m, &marks[n_marks], w, tape)
             }
-            depth -= 1
-            var start: u64 = open[depth]
-            array = start & 9223372036854775808
-            start = start ^ array
-            w[0] = (c << 56) | start
-            w = &w[1]
-            var after: u64 = (u64(w) - u64(tape)) >> 3
-            tape[start] = ((c - 2) << 56) | (min(count, 16777215) << 32) | after
-            count = counts[depth]
-            @cold
-            if (depth == 0) {                        // la fin rendue ici : après une virgule, pas de
-                return _json_tape_done(m, &marks[n_marks], w, tape)   // second test de depth
+            while (1) {                                  // une virgule, ou la fin d'un ou de plusieurs niveaux
+                pos#tail = u64(m[0])
+                m = &m[1]
+                var e#tail: ptr<u8> = p                       // la position peut passer edge, même dans la boucle principale
+                if (pos#tail >= edge) {
+                    e#tail = far
+                }
+                c#tail = u64(e#tail[pos#tail])
+                if (c#tail == ',') {
+                    count += 1
+                    break
+                }
+                @cold
+                if (c#tail != select(array != 0, 93, 125)) {
+                    return 9223372036854775808 + u64(JsonError.Structure)
+                }
+                depth -= 1
+                var start#tail: u64 = open[depth]
+                array = start#tail & 9223372036854775808
+                start#tail = start#tail ^ array
+                w[0] = (c#tail << 56) | start#tail
+                w = &w[1]
+                var after#tail: u64 = (u64(w) - u64(tape)) >> 3
+                var head#tail: u64 = ((c#tail - 2) << 56) | after#tail   // en deux : moins de temporaires
+                tape[start#tail] = head#tail | (min(count, 16777215) << 32)
+                count = counts[depth]
+                @cold
+                if (depth == 0) {                        // la fin rendue ici : après une virgule, pas de
+                    return _json_tape_done(m, &marks[n_marks], w, tape)   // second test de depth
+                }
             }
         }
     }

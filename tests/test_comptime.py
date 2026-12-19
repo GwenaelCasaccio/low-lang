@@ -64,3 +64,17 @@ def test_unrolled_dot_matches_hand_written(examples: Path) -> None:
         )
         r = analyze_loop(f, loop, GOLDEN_COVE, 100)
         assert r.cycles_per_iter == pytest.approx(cycles, abs=0.05)
+
+
+def test_a_made_name_is_indexed() -> None:
+    """`b#k[i#k]`: a pointer made by comptime, read at an index (the two copies of the loop of
+    std.json _json_tape, #560)."""
+    body = (
+        parser.parse(
+            "fn f(b0: ptr<u8>) -> u64 {\n    var i0: u64 = 1\n    comptime for k in 0..1 {\n"
+            "        var y#k: u64 = u64(b#k[i#k])\n        return y#k\n    }\n    return 0\n}"
+        )
+        .functions[0]
+        .body
+    )
+    assert [str(st) for st in body if isinstance(st, s.VarDecl)] == ["var i0: u64 = 1", "var y0: u64 = u64(b0[i0])"]

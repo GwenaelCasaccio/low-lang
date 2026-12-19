@@ -756,6 +756,19 @@ def _label(fn: _Fn, what: str) -> str:
     return f".L{fn.name}_{what}{k}"
 
 
+def _flags_set(before: list[IrNode], cmp: IrNode) -> bool:
+    """`if ((q - 1) & b == 0)`: `and t, b ; cmp t, 0`. The and has set the flags the cmp would set (a
+    logical operation clears CF and OF, sets ZF, SF and PF from its result): no cmp."""
+    if not isinstance(cmp, IrInstr) or cmp.mnemonic != "cmp" or not before or not isinstance(before[-1], IrInstr):
+        return False
+    logic, (r, zero) = before[-1], (*cmp.operands, None)[:2]
+    if logic.mnemonic not in ("and", "or", "xor") or len(logic.operands) != 2 or logic.origin is None:
+        return False
+    full = isinstance(r, RegOp) and r.info.cls is RegClass.GPR and r.info.bits == 64
+    same = full and isinstance(logic.operands[0], RegOp) and logic.operands[0].info.canonical == r.info.canonical  # type: ignore[union-attr]
+    return same and logic.operands[0].info.bits == 64 and isinstance(zero, ImmOp) and zero.value == 0  # type: ignore[union-attr]
+
+
 def _cond_jumps(
     fn: _Fn,
     c: s.CondExpr,
@@ -781,7 +794,7 @@ def _cond_jumps(
             if floating and tc.op in ("<", "<="):  # b > a: ja / jae are false on NaN, as in C
                 tc = dataclasses.replace(tc, lhs=tc.rhs, rhs=tc.lhs, op={"<": ">", "<=": ">="}[tc.op])
             for instr in fn.compare(tc):
-                if (cmp := _lower_instr(fn, instr)) is not None:
+                if (cmp := _lower_instr(fn, instr)) is not None and not _flags_set(out, cmp):
                     out.append(cmp)
             for tmp in temps:  # read by the cmp: free again
                 fn.release(tmp)
