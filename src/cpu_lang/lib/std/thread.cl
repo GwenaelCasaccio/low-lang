@@ -76,12 +76,16 @@ fn thread_make(head: ptr<u64>, stack: u64, f: fn(u64, u64, u64, u64, u64, u64)) 
 // spawn(stack = N, pin = pcore(2)) : le thread naît sur le 3e processeur logique de type P (avec
 // l'hyperthreading, deux par cœur) ; pin = ecore(*) : sur n'importe quel E-core. Les listes sont lues
 // une fois, dans /sys/devices/cpu_core/cpus et cpu_atom/cpus (Alder Lake) ; ailleurs, chaque
-// processeur en ligne compte comme un P-core et il n'y a pas d'E-core. Le parent prend l'affinité
-// voulue, clone (le thread en hérite : il ne tourne jamais ailleurs), puis reprend la sienne.
+// processeur en ligne compte comme un P-core et il n'y a pas d'E-core. Le parent écrit le masque
+// dans le bloc (PIN_MASK) et son adresse sous la pile du thread (top[7]) ; le thread, avant
+// d'appeler sa fonction, se le donne (sched_setaffinity(0), cl_clone3) : une seule migration, la
+// sienne. Avant #205, le parent prenait lui-même l'affinité pour le clone, puis reprenait la
+// sienne : deux migrations, ≈ 750 000 cycles vers un E-core.
 
 const PIN_P = 1
 const PIN_E = 2
 const CPU_WORDS = 16                       // 1024 processeurs : le masque que le noyau attend
+const PIN_MASK = 16                        // le masque du thread, dans son bloc (mots 16 à 31)
 global _CPUS: [u64; 33]                    // [0] lu ? puis les masques P [1..17), E [17..33)
 
 // la liste "0-3,8-11" du fichier path dans mask (un littéral : .asciz, terminé par 0) ; faux s'il n'existe pas
@@ -186,25 +190,16 @@ fn _pin_mask(pin: u64, mask: ptr<u64>) -> bool {
 fn thread_start(top: ptr<u64>) -> ptr<u64> {
     var block: ptr<u64> = ptr<u64>(u64(top) + 8 * THREAD_TOP)
     var pin: u64 = block[15]
-    var mine: [u64; 16]
-    var r: i64 = 0
-    if (pin != 0) {                        // le parent prend l'affinité voulue, le thread en hérite
-        var wanted: [u64; 16]
-        var any: bool = _pin_mask(pin, &wanted[0])
+    if (pin != 0) {                        // le masque dans le bloc : le thread le prend en naissant (#205)
+        var mask: ptr<u64> = ptr<u64>(u64(block) + 8 * PIN_MASK)
+        var any: bool = _pin_mask(pin, mask)
         if (!any) {
             var said: i64 = sys_write(2, "spawn : aucun processeur de cette sorte sur cette machine (pin)\n", 64)
             var gone3: i64 = sys_exit_group(72)
         }
-        var got: i64 = sys_sched_getaffinity(0, 8 * CPU_WORDS, &mine[0])
-        var set: i64 = sys_sched_setaffinity(0, 8 * CPU_WORDS, &wanted[0])
-        if (set < 0) {
-            var gone4: i64 = sys_exit_group(72)
-        }
-        r = cl_clone3(&block[4])
-        var back: i64 = sys_sched_setaffinity(0, 8 * CPU_WORDS, &mine[0])
-    } else {
-        r = cl_clone3(&block[4])
+        top[7] = u64(mask)
     }
+    var r: i64 = cl_clone3(&block[4])
     if (r < 0) {
         var gone: i64 = sys_exit_group(71)
     }

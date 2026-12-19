@@ -941,7 +941,8 @@ class SpawnSite:
     function: str
     stack: Expr
     source: str | None = None
-    pin: str | None = None  # pin = pcore(...) / ecore(...): "pcore", "ecore" (#191)
+    pin: str | None = None  # pin = pcore(...) / ecore(...): "pcore", "ecore" (#191) ; pin = auto: "auto" (#205)
+    caller: str | None = None  # the function the spawn is in: its pin = auto threads are placed together
 
 
 @dataclass(frozen=True)
