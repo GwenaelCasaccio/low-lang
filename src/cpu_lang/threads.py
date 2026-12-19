@@ -25,7 +25,8 @@ pointers); more than six arguments, or one that is not an integer or a pointer; 
 `pin = pcore(i)`, `pcore(*)`, `ecore(i)`, `ecore(*)` (#191): `thread_pin(spawn4.t, kind, i)` before
 thread_start, which clones with that affinity: the thread is born there. stacks.check refuses
 ecore on aarch64 (one kind of core) and marks the function: simulated and measured on the core
-it is pinned to.
+it is pinned to. `pin = auto` (#205): `thread_pin(spawn4.t, __pin4_f, *)`, the global `__pin4_f` (one per
+spawn) filled once f is compiled, from its loop simulated on both cores (placement.py).
 
 Done first in comptime.expand, before the defers.
 """
@@ -63,6 +64,11 @@ def _wrapper(f: s.Function) -> s.Function:
     return s.Function(_wrapper_name(f.name), params, body, f.line, module=f.module, source=f.source)
 
 
+def pin_global(line: int, function: str) -> str:
+    """The global a `spawn(pin = auto) f(...)` at this line reads its kind of core from (#205)."""
+    return f"__pin{line}_{function}"
+
+
 class _Rewriter:
     def __init__(self, module: s.Module) -> None:
         self.functions = {f.name: f for f in module.functions}
@@ -70,6 +76,8 @@ class _Rewriter:
         self.wrappers: dict[str, s.Function] = {}
         self.sites: list[s.SpawnSite] = []
         self.source: str | None = None
+        self.autos: dict[str, s.Global] = {}  # pin = auto: the globals the kinds are written in (#205)
+        self.caller: str | None = None  # the function being rewritten
 
     def spawn(self, sp: s.Spawn, head: str) -> s.Stmt:
         line = sp.line
@@ -87,8 +95,9 @@ class _Rewriter:
         if unknown:
             raise ThreadError(f"spawn : option inconnue '{unknown[0]}' (stack = N, pin = pcore(i))", line)
         pin = options.get("pin")
-        if pin is not None and (not isinstance(pin, s.FnCall) or pin.fn not in PINS or len(pin.args) > 1):
-            raise ThreadError(f"spawn : pin = {pin} ; écris pin = pcore(i), pcore(*), ecore(i) ou ecore(*)", line)
+        auto = isinstance(pin, s.Name) and pin.ident == "auto"
+        if pin is not None and not auto and (not isinstance(pin, s.FnCall) or pin.fn not in PINS or len(pin.args) > 1):
+            raise ThreadError(f"spawn : pin = {pin} ; écris pin = pcore(i), pcore(*), ecore(i), ecore(*) ou auto", line)
         if "stack" not in options:
             raise ThreadError("spawn : écris la taille de la pile, spawn(stack = 65536) f(...) : aucune n'est choisie "
                               "à ta place", line)  # fmt: skip
@@ -108,9 +117,11 @@ class _Rewriter:
             raise ThreadError(f"spawn {f.name} : {len(f.params)} argument(s) attendu(s), {len(sp.call.args)} donné(s)",
                               line)  # fmt: skip
         self.wrappers.setdefault(f.name, _wrapper(f))
-        self.sites.append(
-            s.SpawnSite(line, f.name, options["stack"], self.source, pin.fn if isinstance(pin, s.FnCall) else None)
-        )
+        kind = pin.fn if isinstance(pin, s.FnCall) else "auto" if auto else None
+        self.sites.append(s.SpawnSite(line, f.name, options["stack"], self.source, kind, self.caller))
+        if auto:  # one global per spawn: the same f may go elsewhere in another function
+            name = pin_global(line, f.name)
+            self.autos.setdefault(name, s.Global(name, "u64", None, (), False, line))
         t = f"spawn{line}.t"
         out: list[s.Stmt] = []
         words: list[s.Expr] = []
@@ -129,6 +140,9 @@ class _Rewriter:
         if isinstance(pin, s.FnCall):  # the rank, or every core of the kind (2^64 - 1)
             rank = pin.args[0] if pin.args else s.Imm(18446744073709551615)
             out.append(s.CallStmt(s.FnCall("thread_pin", (s.Name(t), s.Imm(PINS[pin.fn]), rank)), line))
+        elif auto:  # the kind placement.py writes in __pin_f (0: anywhere, 1: P-core, 2: E-core)
+            every = s.Imm(18446744073709551615)
+            out.append(s.CallStmt(s.FnCall("thread_pin", (s.Name(t), s.Name(pin_global(line, f.name)), every)), line))
         out.append(s.Assign(s.Name(head), "", s.FnCall("thread_start", (s.Name(t),)), line))
         return _block(tuple(out), line)
 
@@ -203,10 +217,14 @@ def rewrite(module: s.Module) -> s.Module:
     r = _Rewriter(module)
     functions = []
     for f in module.functions:
-        r.source = f.source
+        r.source, r.caller = f.source, f.name
         functions.append(dataclasses.replace(f, body=r.body(f.body)))
-    r.source = None
+    r.source, r.caller = None, None
     tests = [dataclasses.replace(t, body=r.body(t.body)) for t in module.tests]
     return dataclasses.replace(
-        module, functions=[*functions, *r.wrappers.values()], tests=tests, spawns=(*module.spawns, *r.sites)
+        module,
+        functions=[*functions, *r.wrappers.values()],
+        tests=tests,
+        spawns=(*module.spawns, *r.sites),
+        globals=[*module.globals, *r.autos.values()],
     )
