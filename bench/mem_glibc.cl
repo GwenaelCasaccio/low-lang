@@ -64,7 +64,10 @@ fn find_16(a: ptr<u8>, x: u8, n: u64, turns: u64) -> u64 {
     var total: u64 = 0
     var k: u64 = 0
     @expect(golden_cove: cycles_per_iter <= 11.5)
-    @expect(gracemont: cycles_per_iter <= 11.5)
+    // Gracemont : 9 sauts pris par appel, un bloc décodé par cycle ; 11 cycles quand aucune cible
+    // n'est à cheval sur deux fenêtres de 32 o, 12 mesurés (et simulés, #555) depuis que .Lfind__u8_end0
+    // l'est (les lea de folds.py ont raccourci le code devant lui)
+    @expect(gracemont: cycles_per_iter <= 12.5)
     @expect(neoverse_n2: cycles_per_iter <= 11.5)
     while (k < turns) {
         var o: Option<u64> = find(u8, a, n, x)
