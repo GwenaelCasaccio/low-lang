@@ -258,6 +258,10 @@ def lookup(ua: Uarch, instr: IrInstr, shape: str) -> Cost | None:
         # a unit that is not pipelined (the divider), or an instruction that waits for the older
         # ones and holds the next (pause, lock): uops.info gives neither
         return manual
+    if manual is not None and shape == "rr" and not manual.ports and manual.latency == 0:
+        # a register move eliminated at rename, measured (#542: uops.info's ADL-E entry counts a
+        # uop, which its latency test cannot tell from an elimination)
+        return manual
     v = match(ua, instr)
     if v is None and instr.mnemonic in GPR32_ONLY:  # vmovmskps rcx, ymm: encoded as the r32 form
         narrow = tuple(RegOp(_r32(o.info.canonical)) if isinstance(o, RegOp) and o.info.bits == 64 else o for o in ops)
