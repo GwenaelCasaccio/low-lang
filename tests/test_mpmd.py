@@ -16,7 +16,7 @@ from cpu_lang.uarch import UARCHS
 
 from .conftest import EXAMPLES
 
-GOLDEN_COVE, NEOVERSE_N2 = UARCHS["golden_cove"], UARCHS["neoverse_n2"]
+GOLDEN_COVE, GRACEMONT, NEOVERSE_N2 = UARCHS["golden_cove"], UARCHS["gracemont"], UARCHS["neoverse_n2"]
 
 
 def _program(source: str, target: str = "x86_64") -> Program:
@@ -152,3 +152,37 @@ def test_a_counter_on_the_callers_stack_moves_between_cores(target: str, ua: obj
     assert fn is not None
     r = mpmd.simulate(program, fn, {"n": 5000}, ua, mpmd_cores(ua))  # type: ignore[arg-type]
     assert sum(t.transfers for t in r.threads[1:]) > 1000, [t.transfers for t in r.threads]
+
+
+CHAIN = """import std.thread
+
+fn chain(a: ptr<u64>, n: u64) {
+    for (var i: u64 = 0; i < n; i += 1) {
+        var x: u64 = i
+        for (var k: u64 = 0; k < 96; k += 1) {
+            x = x * 6364136223846793005 + 1442695040888963407
+        }
+        a[i] = x
+    }
+}
+
+@data(n = 256)
+fn one(a: ptr<u64>, n: u64) {
+    scope {
+        spawn(stack = 16384) chain(a, n)
+    }
+}
+"""
+
+
+@pytest.mark.parametrize(("ua", "per_step"), [(GOLDEN_COVE, 3.1), (GRACEMONT, 5.6)])
+def test_a_thread_pays_the_latency_of_its_chains(ua: object, per_step: float) -> None:
+    """#607: x = x * a + b, imul then add, 96 times per element (examples/scaling.cl spread, t = 1,
+    measured on an i7-1260P, the spawn taken out: 3.1 cycles per step on Golden Cove, 5.6 on
+    Gracemont). The chains of two elements overlap as far as the ROB lets them."""
+    program = _program(CHAIN)
+    fn = program.function("one")
+    assert fn is not None
+    cycles = [mpmd.simulate(program, fn, {"n": n}, ua, {}).cycles for n in (256, 512)]  # type: ignore[arg-type]
+    steps = 256 * 96
+    assert (cycles[1] - cycles[0]) / steps == pytest.approx(per_step, rel=0.15)

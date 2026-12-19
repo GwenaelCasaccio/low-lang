@@ -29,12 +29,14 @@ from cpu_lang.ir import IrFunction, IrInstr, LabelOp, Program, RegOp
 from cpu_lang.sim.cache import LINE, Coherence
 from cpu_lang.sim.code import is_indirect_call
 from cpu_lang.sim.interp import MASK, STACK_TOP, TLS_BASE, TLS_STRIDE, InterpError, _label, _Machine, setup
+from cpu_lang.sim.lower import LoweredInstr, lower_body
 from cpu_lang.sim.memory import STACK_FLOOR, is_locked
 from cpu_lang.uarch.model import Uarch
 
 STD = ("thread_make", "thread_start", "thread_pin", "thread_join_all", "wait", "wake")
 SPAWN_BASE = 0x7E00_0000_0000  # the blocks thread_make gives (the real ones: mmap)
 BLOCK = 0x1000
+_LOWERED: dict[tuple[int, str], list[LoweredInstr]] = {}  # #607: an instruction's uops, by core
 THREAD_STACK = 1 << 24  # each thread's stack, below the one before (all above STACK_FLOOR)
 FENCES = frozenset({"mfence", "dmb"})
 PAUSES = frozenset({"pause", "yield"})  # a spin-wait: its measured stall
@@ -105,6 +107,11 @@ class _Thread:
         self.run = ThreadRun(name.removeprefix("__spawn_"), ua.name, clock)
         self.cost = 1.0 / ua.issue_width
         self.asked = False  # #594: its request for a line is on its way to the core holding it
+        # #607: when each register's value is ready (the latency of the chains), and how far the
+        # front of the thread may run ahead of its oldest unfinished instruction (the ROB)
+        self.ready: dict[str, float] = {}
+        self.window = ua.rob_size / ua.issue_width
+        self.horizon = clock  # the latest result computed
 
     @property
     def blocked(self) -> bool:
@@ -204,6 +211,7 @@ class _Thread:
                     end = start + rest
                     self.sim.line_free[line] = end  # the line serves one request at a time
                     waited += end - before
+            cost = max(cost, self._dataflow(instr, before + waited) - self.window - before - waited)
             if is_locked(instr) or m in FENCES:
                 self.run.locked += 1
                 found = self.ua.cost(m, "m", 64)
@@ -249,9 +257,30 @@ class _Thread:
                 return True  # its copy was invalidated, or others have one
         return False
 
+    def _dataflow(self, instr: IrInstr, start: float) -> float:
+        """#607: instr's uops start once their registers are ready (their producers' latency),
+        from `start` at the earliest; the registers it writes are ready at their uop's end.
+        Returns its last end: the thread cannot be more than its ROB ahead of it."""
+        key = (id(instr), self.ua.key)
+        lowered = _LOWERED.get(key)
+        if lowered is None:
+            lowered = _LOWERED[key] = lower_body([instr], self.ua)
+        last = start
+        for li in lowered:
+            ends: list[float] = []
+            for u in li.uops:
+                at = max([start, *(self.ready.get(r, 0.0) for r in u.reg_srcs), *(ends[j] for j in u.uop_srcs)])
+                ends.append(at + u.latency)
+                for w in u.writes:
+                    self.ready[w] = ends[-1]
+            last = max([last, *ends])
+        self.horizon = max(self.horizon, last)
+        return last
+
     def finish(self) -> None:
         self.done = True
-        self.run.end = self.clock
+        self.run.end = max(self.clock, self.horizon)
+        self.clock = self.run.end
 
 
 class _Sim:

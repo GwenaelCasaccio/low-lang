@@ -8,18 +8,19 @@
 // cpu-lang scale examples/scaling.cl --measure (i7-1260P), cycles par appel :
 //
 //   spread, E-cores   t = 1      2          4        speedup à 4
-//     simulé          644 072    423 548    400 291   1,61   le dernier thread part à 58 % de l'appel
+//     simulé        2 250 607  1 227 055    802 185   2,81
 //     mesuré        2 268 344  1 209 462    781 244   2,90   USL σ = 0,007, κ = 0,030
 //   spread, P-cores
-//     simulé          520 227    326 123    286 076   1,82
+//     simulé        1 292 437    712 481    479 410   2,70
 //     mesuré        1 275 823    708 671    753 638   1,69
 //   tally, E-cores
-//     simulé          191 874    197 548    287 341   0,67
+//     simulé          191 881    197 756    287 549   0,67
 //     mesuré          237 504    299 762    318 774   0,75
 //
-// Chaque spawn coûte ≈ 38 000 cycles, l'un après l'autre. La co-simulation compte les instructions au
-// débit, sans la latence de la chaîne imul + add (#607) : à un thread, 644 072 cycles simulés pour
-// 2 268 344 mesurés, et un speedup simulé trop petit.
+// Chaque spawn coûte ≈ 38 000 cycles, l'un après l'autre. Depuis #607, la co-simulation fait
+// attendre chaque instruction que ses opérandes soient prêts : la chaîne imul + add de spread
+// compte sa latence (644 072 cycles simulés avant, à un thread). Mesurés, 4 P-cores ne vont pas
+// plus vite que 2 : la co-simulation ne l'explique pas.
 
 import std.thread
 
