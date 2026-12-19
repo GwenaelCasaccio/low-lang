@@ -3912,11 +3912,34 @@ lui survit, et rien de ce qu'il écrit ne se lit avant. `cpu-lang expand` montre
 - **L'épinglage** (#191) : `spawn(stack = N, pin = ecore(*)) f(...)` ; aussi `pcore(*)`,
   `pcore(i)`, `ecore(i)` : le i-ème processeur logique de cette sorte (avec l'hyperthreading, deux
   par P-core). Les listes sont lues dans `/sys/devices/cpu_core/cpus` et `cpu_atom/cpus` ; ailleurs,
-  chaque processeur en ligne est un P-core, et `ecore` arrête le programme (code 72). Le parent
-  prend l'affinité voulue, clone, puis reprend la sienne : le thread naît sur son cœur et n'en sort
-  pas. Une fonction que chaque `spawn` épingle sur des E-cores est simulée (`sim`) et mesurée
-  (`bench`) avec le modèle Gracemont, sauf `--uarch` donné. Sur aarch64 (une seule sorte de cœur),
-  `ecore` est refusé.
+  chaque processeur en ligne est un P-core, et `ecore` arrête le programme (code 72). Le thread,
+  avant d'appeler sa fonction, se donne l'affinité voulue (`sched_setaffinity(0)`, le masque
+  préparé par le parent) : il naît sur son cœur, et lui seul migre. Avant #205, le parent prenait
+  lui-même l'affinité le temps du `clone` : deux migrations, ≈ 750 000 cycles vers un E-core.
+  Une fonction que chaque `spawn` épingle sur des E-cores est simulée (`sim`) et mesurée (`bench`)
+  avec le modèle Gracemont, sauf `--uarch` donné. Sur aarch64 (une seule sorte de cœur), `ecore`
+  est refusé.
+- **Le placement choisi** (#205) : `spawn(stack = N, pin = auto) f(...)`. À la compilation, la
+  boucle de f est simulée avec son `@data` sur Golden Cove et sur Gracemont : son temps sur
+  chacun (cycles par itération × itérations, aux fréquences turbo de l'i7-1260P). Un E-core seul
+  lit aussi la mémoire moins vite : ce qui compte, c'est ce qu'un thread y perd, pas sa borne. Les
+  threads `auto` d'une même fonction sont placés ensemble : ceux qu'un E-core ralentit le plus
+  prennent les P-cores (quatre au plus), les autres vont sur des E-cores, chacun démarrant
+  ≈ 100 µs plus tard (mesuré). `cpu-lang asm` écrit le choix et ses deux temps en tête de
+  `__spawn_f` ; `sim` et `bench` font tourner f sur le cœur choisi. Sur aarch64, rien n'est épinglé.
+
+  `examples/placement.cl`, cycles par appel (le thread qui lance sur un P-core) :
+
+  | | simulé | mesuré |
+  |---|---:|---:|
+  | crunch et stream, `auto` (deux P-cores) | 181 394 | 0,92 à 1,21 M |
+  | les mêmes, crunch sur un E-core et stream sur un P-core | 196 008 | 1,53 à 2,10 M |
+
+  Avec cinq threads (`five_auto` : quatre crunch sur les P-cores, stream sur un E-core), la mesure
+  ne tranche pas encore : 1,46 à 1,96 M contre 1,47 à 1,64 M tout sur les E-cores, avec un P-core
+  pris par un autre programme pendant la mesure. La co-simulation compte chaque instruction au
+  débit, sans la latence des chaînes (#607), et le modèle surestime le flux DRAM d'un E-core
+  (#613).
 - **Le coût** : environ 11 µs pour créer puis attendre un thread sur un P-core (i7-1260P,
   `./threads`). Un `spawn` dont la fonction n'a ni boucle ni appel le signale : elle coûte moins
   que son thread.
@@ -4089,6 +4112,26 @@ N)`, le cœur simulé arrive le dernier, et la boucle ne descend pas sous ce co�
 
 La co-simulation d'un `scope` laisse encore les arrivées se recouvrir (−70 % à 4 E-cores, #594).
 Un i7-1260P n'a pas 16 cœurs d'un même type : la mesure s'arrête à 8 E-cores.
+### Une barrière en arbre : `barrier(b[i], n) @tree(k, id)`
+
+#599. À 8 threads et plus, la ligne de la barrière plate reçoit les n arrivées l'une après
+l'autre. En arbre, les threads (id de 0 à n − 1) forment des groupes de k, chaque groupe avec
+son compteur sur sa propre ligne, et le dernier arrivé d'un groupe monte d'un niveau. Le dernier
+arrivé à la racine avance la génération, b[i + 1], que tous attendent. Une ligne ne reçoit plus
+que k arrivées, et la chaîne a log_k(n) étages. C'est `barrier_tree` de std.thread.
+
+La place : b[i], b[i + 1], puis une ligne de 8 mots par nœud, à partir de b[i + 8]. Il y a
+⌈n/k⌉ + ⌈n/k²⌉ + … + 1 nœuds : 64 mots pour n = 8 et k = 2, 32 pour k = 4.
+
+| 8 E-cores, 2000 passages | simulé | mesuré |
+|---|---|---|
+| `barrier(b[0], 8)` | 1 167 332 | 4 501 062 |
+| `@tree(2, id)` | 1 422 650 | 3 036 837 (×1,48) |
+| `@tree(4, id)` | 1 188 212 | 3 058 520 (×1,47) |
+
+La co-simulation ne voit pas le gain, car elle laisse les arrivées de la barrière plate se
+recouvrir (#594).
+
 ### Un producteur, un consommateur : `std.chan`
 
 `Chan<T, N, B>` (#199) : un anneau de N cases (une puissance de 2) entre un producteur et un
@@ -4174,6 +4217,62 @@ d'ordre que le test sur la machine ne voit pas. 12 ordonnancements sur 200 le tr
 premier, graine 3, se rejoue avec `--schedules 1 --seed 3`. Les ordonnancements ne voient que
 les entrelacements, pas les réordonnancements du processeur : la co-simulation n'a pas de tampon
 d'écriture, donc un `release` oublié dont seul ce tampon montrerait l'effet passe.
+
+### Attendre sans thread : `async fn`, `await`, `poll(&t)` et `std.task`
+
+`examples/async.cl` (#206). Un `async fn` est une machine à états, celle des générateurs (#65),
+reprise par `poll(&t)` :
+
+```
+async fn ready(c: ptr<u64>, k: u64) -> u64 {
+    await until(c[0] >= k)                // rend la main tant que la condition est fausse
+    return c[0]
+}
+
+@expect(frame_bytes <= 64)                // la taille de la frame, vérifiée à la compilation
+async fn sum_ready(c: ptr<u64>, n: u64) -> u64 {
+    var s: u64 = 0
+    for (var k: u64 = 0; k < n; k += 1) {
+        var v: u64 = await ready(c, k + 1)  // la frame de ready est un champ de celle-ci
+        s += v
+    }
+    return s
+}
+
+var t: sum_ready.frame = sum_ready(c, n)  // ne lance rien : l'état 0 et les paramètres
+var r: Option<u64> = poll(&t)             // Option.None : pas fini ; Some(v) : fini
+```
+
+- **`await until(c)`** devient `while (!(c)) { yield }`. La condition est testée d'abord, et rien
+  n'est rangé quand elle tient déjà ; une reprise la teste de nouveau.
+- **`await g(x)`** et `y = await g(x)` : la frame de g est un champ de la frame de l'appelant
+  (`await1`). Elle y est créée (l'état 0 et les paramètres que g lit au début), puis
+  `g__poll(&frame.await1)` est appelé jusqu'à `Some`. Entre deux appels, la main revient à celui
+  qui fait `poll`.
+- **Chaque point d'attente** range dans la frame les variables vivantes après lui, puis l'état,
+  et rend `Option.None`. `return v` rend `Option.Some(v)`. Un `async fn` sans valeur se reprend
+  par `poll(&t) -> bool` (vrai : fini).
+- **Aucune allocation** : les frames contiennent les frames, toutes les tailles sont connues.
+  `cpu-lang layout` montre chaque champ et pourquoi il est là ; `cpu-lang asm` nomme les points
+  de reprise en tête de `X__poll`.
+- **Refusé** : `await` hors d'un `async fn` ; appeler un `async fn` sans créer sa frame ; un
+  `async fn` qui s'attend lui-même (sa frame contiendrait la sienne) ; un `yield` ; un résultat
+  struct ou tableau ; une frame copiée.
+
+`std.task` fait tourner plusieurs `async fn` sans valeur sur un seul thread. Le tableau des
+tâches est donné par l'appelant : `task_init(&ts)`, `task_add(&ts, &t)` (le compilateur passe
+`X__task`, `X__poll` derrière un pointeur de fonction, et l'adresse de la frame), puis
+`task_run(&ts)`, qui reprend chacune à son tour jusqu'à la fin de toutes et rend le nombre de
+reprises.
+
+Le coût d'une reprise, en cycles :
+
+| | Golden Cove simulé | mesuré | Gracemont simulé | mesuré |
+|---|---:|---:|---:|---:|
+| `drive` : `poll`, deux `goto` (sum_ready, puis ready) | 31,2 | 15,0 | 19,0 | 19,9 |
+| `pingpong` : `task_run`, un appel indirect par tâche | 21,0 | 29,9 | 26,0 | 31,9 |
+
+Sur un P-core, `drive` tourne depuis le LSD ; le modèle le croit borné par les décodeurs (#616).
 
 ### Couper une boucle : `parallel(threads = T, split = S, id = t) for`
 

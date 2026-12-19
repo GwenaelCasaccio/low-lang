@@ -496,6 +496,8 @@ def struct_padding(name: str) -> int:
 def _check_layout(st: s.Struct) -> list[tuple[int, str]]:
     """@expect(padding == 0), @expect(size <= 16), @expect(align == 8) before a struct."""
     values = {"size": ELEM_SIZE[st.name], "padding": struct_padding(st.name), "align": STRUCT_ALIGN[st.name]}
+    if st.frame is not None:  # @expect(frame_bytes <= 64) before an async fn (asyncs.py, #206)
+        values["frame_bytes"] = values["size"]
     out: list[tuple[int, str]] = []
     for e in st.expects:
         if e.metric not in values or e.word:
