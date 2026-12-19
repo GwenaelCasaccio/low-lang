@@ -341,6 +341,8 @@ class A64Machine(_Machine):
         old = self.load(address, 8)
         x, y = self.value(a), self.value(b)
         if instr.mnemonic.startswith("ldadd"):
+            if instr.section == "barrier" and old is not None and x is not None and self.lockstep > 1:
+                old += (self.lockstep - 1) * x  # @data(threads = N): the others came first (#198)
             new = None if old is None or x is None else (old + x) & MASK
             self.write(b, old)
         elif instr.mnemonic.startswith("swp"):  # swpal xs, xt, [xn]: xt = old, [xn] = xs

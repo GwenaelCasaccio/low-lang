@@ -677,6 +677,25 @@ def _held(sim: SimResult, body: list[LoweredInstr]) -> float | None:
     return sum(spans) / len(spans) if spans else None
 
 
+def _barrier_cycles(body: list[LoweredInstr], ua: Uarch, prof: memory.MemoryProfile | None) -> float | None:
+    """barrier(b[i], n) in the loop: a chain of latencies. The N arrivals take turns on the
+    counter's line (the atomic_add, then the whole transfer to the next one: coherence_latency,
+    not line_transfer, which is fitted on the throughput of overlapping atomics), then the
+    generation goes to the waiters (one transfer, read together), who see it at their next turn
+    (a pause): N × (operation + transfer) + transfer + pause. i7-1260P, 4 cores: 634 simulated,
+    664 measured on the E-cores; 737 and 866 on the P-cores (examples/barrier.cl). None without."""
+    adds = [li for li in body if any(i.section == "barrier" for i in li.instrs)]
+    if not adds:
+        return None
+    threads = prof.threads if prof is not None else 1
+    serial = max(u.serial for u in adds[0].uops)
+    if threads < 2:
+        return float(serial)
+    transfer = 0 if prof is not None and prof.siblings else ua.coherence_latency
+    pause = ua.cost("pause", "") or ua.cost("yield", "")
+    return float(threads * (serial + transfer) + transfer + (pause.serial if pause is not None else 0))
+
+
 def _load_latency(
     body: list[LoweredInstr], instrs: list[IrInstr], ua: Uarch, prof: memory.MemoryProfile
 ) -> LoadLatency:
@@ -786,7 +805,7 @@ def analyze_loop(
     if loop.has_branches and not errors:
         try:
             run = execute(
-                fn, loop, values,
+                fn, loop, {**values, "threads": threads} if values else values,  # threads: the lockstep (barrier)
                 memory.max_iterations_for(loop) if values else iterations * 2,
                 free_running=not values, accesses=bool(values and ua.caches), program=program,
             )  # fmt: skip
@@ -1062,6 +1081,17 @@ def analyze_loop(
         sim, fetch = run_pipeline(held)
         bounds = [b for b in bounds if b.kind != "atomiques"]
         bounds.insert(3, _locked_bound(locked, instrs, ua, prof, plain, held))
+    passing = _barrier_cycles(body, ua, prof)
+    if passing is not None and passing > sim.cycles_per_iter:  # each turn waits for the N cores (#198)
+        sim = dataclasses.replace(sim, cycles_per_iter=passing)
+        bounds.insert(
+            0,
+            Bound(
+                "atomiques",
+                passing,
+                f"barrier : {prof.threads if prof else 1} arrivées l'une après l'autre, puis la génération",
+            ),
+        )
     report = LoopReport(
         fn.name, loop, ua, body, bounds, chain, sim, memory=prof, memory_error="; ".join(dict.fromkeys(errors)) or None,
         branches=stats, predictor=predictor_kind, weights=weights, layout=layout, layout_error=layout_error,
@@ -1135,6 +1165,8 @@ def analyze_loop(
     metrics.update(window_traits(report.sim, body, weights, report.cycles_per_iter))
     if held is not None:
         metrics["held"] = held
+    if passing is not None:
+        metrics["barrier_cycles"] = passing
     metrics["scaling"] = 1.0
     if threads > 1 and any(e.metric == "scaling" and e.uarch in ("", ua.key) for e in loop.expects):
         # the same loop on one core alone: what N cores reach together, against it

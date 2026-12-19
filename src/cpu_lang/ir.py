@@ -39,6 +39,8 @@ METRICS = frozenset({
     # lock(m[i]) { }: cycles from taking the lock to giving it back (simulated), lines holding
     # both a lock and data of its section
     "held", "lock_shared_lines",
+    # barrier(b[i], n): cycles from the first arrival to the last one leaving (#198), simulated
+    "barrier_cycles",
     # N cores: the throughput they reach together against one core alone (N = perfect)
     "scaling",
     "vector_bits", "packed_ops_per_iter", "scalar_fp_per_iter",
