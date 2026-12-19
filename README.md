@@ -4089,6 +4089,26 @@ N)`, le cœur simulé arrive le dernier, et la boucle ne descend pas sous ce co�
 
 La co-simulation d'un `scope` laisse encore les arrivées se recouvrir (−70 % à 4 E-cores, #594).
 Un i7-1260P n'a pas 16 cœurs d'un même type : la mesure s'arrête à 8 E-cores.
+### Une barrière en arbre : `barrier(b[i], n) @tree(k, id)`
+
+#599. À 8 threads et plus, la ligne de la barrière plate reçoit les n arrivées l'une après
+l'autre. En arbre, les threads (id de 0 à n − 1) forment des groupes de k, chaque groupe avec
+son compteur sur sa propre ligne, et le dernier arrivé d'un groupe monte d'un niveau. Le dernier
+arrivé à la racine avance la génération, b[i + 1], que tous attendent. Une ligne ne reçoit plus
+que k arrivées, et la chaîne a log_k(n) étages. C'est `barrier_tree` de std.thread.
+
+La place : b[i], b[i + 1], puis une ligne de 8 mots par nœud, à partir de b[i + 8]. Il y a
+⌈n/k⌉ + ⌈n/k²⌉ + … + 1 nœuds : 64 mots pour n = 8 et k = 2, 32 pour k = 4.
+
+| 8 E-cores, 2000 passages | simulé | mesuré |
+|---|---|---|
+| `barrier(b[0], 8)` | 1 167 332 | 4 501 062 |
+| `@tree(2, id)` | 1 422 650 | 3 036 837 (×1,48) |
+| `@tree(4, id)` | 1 188 212 | 3 058 520 (×1,47) |
+
+La co-simulation ne voit pas le gain, car elle laisse les arrivées de la barrière plate se
+recouvrir (#594).
+
 ### Un producteur, un consommateur : `std.chan`
 
 `Chan<T, N, B>` (#199) : un anneau de N cases (une puissance de 2) entre un producteur et un

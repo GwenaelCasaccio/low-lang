@@ -846,6 +846,21 @@ class _ToSyntax(Transformer[Token, s.Module]):
             raise ParseError(f"barrier({cell}, {n}) : n est une variable ou une constante", meta.line, meta.column)
         return _barrier(cell, n, meta.line)
 
+    def barrier_tree(self, meta: Meta, ch: list[Any]) -> s.Stmt:
+        """barrier(b[i], n) @tree(k, id) (#599): std.thread's barrier_tree(&b[i], n, k, id)."""
+        cell, n, k, me = ch
+        if not isinstance(cell, s.Index):
+            raise ParseError(f"barrier({cell}, ...) : la barrière est un élément en mémoire, barrier(b[i], n)",
+                             meta.line, meta.column)  # fmt: skip
+        for what, x in (("n", n), ("k", k), ("id", me)):
+            if not isinstance(x, (s.Name, s.Imm)):
+                raise ParseError(
+                    f"barrier(...) @tree : {what} est une variable ou une constante", meta.line, meta.column
+                )
+        if isinstance(k, s.Imm) and k.value < 2:
+            raise ParseError("barrier(...) @tree(k, id) : des groupes de 2 au moins", meta.line, meta.column)
+        return s.CallStmt(s.FnCall("barrier_tree", (s.Ref(cell), n, k, me)), meta.line)
+
     def scope_stmt(self, meta: Meta, ch: list[Any]) -> s.Scope:
         return s.Scope(ch[0], meta.line, meta.end_line)
 
