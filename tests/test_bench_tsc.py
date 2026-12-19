@@ -253,6 +253,44 @@ def test_threads_run_together_on_cores_of_their_own() -> None:
     assert r.iterations == 20_000 and r.cycles_per_iter > 1
 
 
+TLS = r"""
+tls var hits: u64
+
+@data(n = 200000, threads = 4)
+fn count(a: ptr<u64>, n: u64) -> u64 {
+    var i: u64 = 0
+    while (i < n) {
+        hits += a[i & 7]
+        i += 1
+    }
+    return hits
+}
+"""
+
+
+@needs_cc
+@alder_lake
+def test_each_bench_thread_has_its_own_tls_block() -> None:
+    """#517: with one block shared by the four threads, hits's line went from core to core
+    (11 cycles per iteration on the E-cores instead of 1.7)."""
+    program = compile_ok(TLS)
+    fn = program.function("count")
+    assert fn is not None
+    r = bench.measure_whole(program, fn, UARCHS["gracemont"], reps=3, trials=5, simulate=200)
+    assert len(r.with_cpus) == 3
+    assert r.cycles_per_iter < 4, r.cycles_per_iter
+
+
+def test_a_program_without_tls_gives_no_block() -> None:
+    """The harness calls cl_tls_thread; without tls var it is a weak stub returning 0."""
+    from cpu_lang import codegen, harness
+
+    text = harness.bench_engine("x86_64", libc=False)[2]
+    assert "call cl_tls_thread" in text and ".weak cl_tls_thread" in text
+    with_tls = codegen.generate(compile_ok(TLS), "t.cl")
+    assert ".globl cl_tls_thread" in with_tls
+
+
 def test_the_other_cores_are_not_hyperthreads(monkeypatch: pytest.MonkeyPatch) -> None:
     pairs = {0: [1], 1: [0], 2: [3], 3: [2], 4: [5], 5: [4]}
     monkeypatch.setattr(bench, "siblings", lambda c: pairs[c])

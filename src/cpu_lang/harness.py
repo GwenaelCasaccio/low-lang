@@ -127,7 +127,8 @@ fn main(argc: i32, argv: ptr<ptr<u8>>) -> i32 {
 """
     return f"""import std.sys
 extern fn cl_bench(argc: i32, argv: ptr<ptr<u8>>) -> i32
-extern fn cl_thread(stack: u64, entry: u64, arg: u64) -> i64
+extern fn cl_thread(stack: u64, entry: u64, arg: u64, tls: u64) -> i64
+extern fn cl_tls_thread(bottom: u64) -> u64
 const STACK = 8388608
 fn cl_spawn(entry: u64, arg: u64) -> i64 {{
     var none: ptr<u8> = 0
@@ -135,7 +136,9 @@ fn cl_spawn(entry: u64, arg: u64) -> i64 {{
     if (at < 0) {{
         return at
     }}
-    var got: i64 = cl_thread(u64(at) + STACK, entry, arg)
+    // le bloc des tls var du thread en bas de sa pile (#517) ; 0 sans tls var
+    var tls: u64 = cl_tls_thread(u64(at))
+    var got: i64 = cl_thread(u64(at) + STACK, entry, arg, tls)
     return got
 }}
 @entry

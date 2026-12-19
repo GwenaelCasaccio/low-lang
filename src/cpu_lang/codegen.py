@@ -318,7 +318,8 @@ SPAWN_CODE = {
 
 
 def _calls(name: str, out: list[str]) -> bool:
-    return any(line.split()[:2] in [[op, name] for op in ("call", "bl", "jmp", "b")] for line in out)
+    calls = [[op, target] for op in ("call", "bl", "jmp", "b") for target in (name, f"{name}@PLT")]
+    return any(line.split()[:2] in calls for line in out)
 
 
 @dataclass(frozen=True)
@@ -418,13 +419,52 @@ def _tls_init(target: str, b: TlsBlock) -> list[str]:
     return [*head, *body, "    .size cl_tls_init, .-cl_tls_init", *data]
 
 
+def _tls_thread(target: str, b: TlsBlock) -> list[str]:
+    """cl_tls_thread(bottom) -> thread pointer: a thread's block laid at `bottom` (16-aligned, at
+    least `b.room` bytes), for the harness's threads (@data(threads = N), #517)."""
+    kind = "@function" if target == "x86_64" else "%function"
+    head = [
+        "",
+        "    .text",
+        "    .globl cl_tls_thread",
+        f"    .type cl_tls_thread, {kind}",
+        "    .p2align 4",
+        "cl_tls_thread:",
+    ]
+    if target == "x86_64":
+        mask = -b.align
+        body = [
+            f"    add rdi, {b.align - 1}",
+            f"    and rdi, {mask}",
+            f"    lea rax, [rdi + {b.tp}]",
+            "    mov [rax], rax                               # fs:0 : son adresse",
+            "    ret",
+        ]
+    else:
+        body = [f"    add x0, x0, #{b.align - 1}", f"    and x0, x0, #{-b.align}", "    ret"]
+    return [*head, *body, "    .size cl_tls_thread, .-cl_tls_thread"]
+
+
+TLS_THREAD_ROOM = 1 << 20  # what the harness keeps at the bottom of a thread's stack for its block
+
+
+def _weak(name: str, target: str, body: list[str]) -> list[str]:
+    kind = "@function" if target == "x86_64" else "%function"
+    return ["", "    .text", f"    .weak {name}", f"    .type {name}, {kind}", f"{name}:", *body]
+
+
 def spawn_code(target: str, out: list[str], globals_: list[Global] | None = None) -> list[str]:
-    """cl_clone3's code, when a function calls it; cl_tls_init, when the program has `tls var`."""
+    """cl_clone3's code, when a function calls it; cl_tls_init and cl_tls_thread, when the program
+    has `tls var` (weak stubs where the harness calls them and the program has none)."""
     b = tls_block(globals_ or [], target)
-    init = _tls_init(target, b) if b is not None else []
+    init = [*_tls_init(target, b), *_tls_thread(target, b)] if b is not None else []
+    if b is not None and b.room + b.align > TLS_THREAD_ROOM:
+        raise ValueError(f"tls var : {b.room} octets, plus que les {TLS_THREAD_ROOM} d'un thread du banc")
     if b is None and _calls("cl_tls_init", out):  # the harness's entry: the program may have none
-        kind = "@function" if target == "x86_64" else "%function"
-        init = ["", "    .text", "    .weak cl_tls_init", f"    .type cl_tls_init, {kind}", "cl_tls_init:", "    ret"]
+        init = _weak("cl_tls_init", target, ["    ret"])
+    if b is None and _calls("cl_tls_thread", out):  # 0 : no block, the thread keeps the main one's
+        zero = ["    xor eax, eax", "    ret"] if target == "x86_64" else ["    mov x0, #0", "    ret"]
+        init += _weak("cl_tls_thread", target, zero)
     if not _calls("cl_clone3", out):
         return init
     kind = "@function" if target == "x86_64" else "%function"
