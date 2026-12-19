@@ -143,3 +143,14 @@ def test_literals_take_the_type_of_the_expression(tmp_path: Path) -> None:
     assert [o.ok for o in outcomes] == [True], outcomes
     f = compile_ok(LITERALS.split("test ", maxsplit=1)[0]).function("affine")
     assert f is not None and "vfmadd231ss" in [i.mnemonic for i in f.code()[0]]  # 3 and 1 as .float
+
+
+def test_a_logical_result_is_tested_by_its_own_flags() -> None:
+    """`((q - 1) & b) == 0`: the and sets ZF (and clears CF, OF) as `cmp t, 0` would: no cmp."""
+    src = "fn f(q: u64, b: u64) -> u64 {\n    if (((q - 1) & b) == 0 && q != 0) {\n        return 1\n    }\n"
+    f = compile_ok(src + "    return 2\n}\n").function("f")
+    assert f is not None
+    texts = [n.source for n in f.body if isinstance(n, IrInstr)]
+    k = next(i for i, t in enumerate(texts) if t.startswith("and "))
+    assert texts[k + 1].startswith("jne"), texts
+    assert "cmp q, 0" in texts  # a plain name is still compared

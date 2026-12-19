@@ -278,7 +278,7 @@ CAPTURES.3: /\[\s*[A-Za-z_][A-Za-z0-9_]*(\s*,\s*[A-Za-z_][A-Za-z0-9_]*)*\s*\]/  
 // a[i + 8]: element i + 8 of a typed pointer (name and "[" without space, else a memory operand)
 index: INDEX_OPEN expr "]" ["." NAME] link*  // p[i].x: a field of a struct element
 link: "[" expr "]" ["." NAME]                 // p[i].next[j].x: through a pointer field
-INDEX_OPEN.1: /[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z0-9_]+)*\[/
+INDEX_OPEN.1: /[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z0-9_]+)*(#[A-Za-z0-9_]+)*\[/  // b#k[i]: a comptime name too
 PTR_CAST.2: /(?:ptr<)+[A-Za-z0-9_]+(?:<[A-Za-z0-9_<>]+(?:, [A-Za-z0-9_<>]+)*)?>+\(/  // one token: `n < 5` stays a comparison
 PTR_TYPE.2: /(?:ptr<)+[A-Za-z0-9_]+(?:<[A-Za-z0-9_<>]+(?:, [A-Za-z0-9_<>]+)*)?>+(?![>(])/  // the type alone (size_of, align_of)
 GENERIC_TYPE.2: /[A-Za-z_][A-Za-z0-9_]*<[A-Za-z0-9_<>]+(?:, [A-Za-z0-9_<>]+)*>(?=[,)])/  // Vec<u64>, right before ")" or ","

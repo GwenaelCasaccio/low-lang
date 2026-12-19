@@ -34,15 +34,15 @@ def test_the_integer_loop_of_the_json_tape_keeps_its_registers(monkeypatch: pyte
     """_json_tape (std.json) runs short of temporaries in a few statements: before, 6 registers were
     kept free in all of it, and `v = v * 10 + d` read and wrote the stack at each digit."""
     alloc = _json_tape(monkeypatch)
-    for name in ("d", "i", "v"):  # the digit, the count, the value (q, the start, is used less)
+    for name in ("d0", "i0", "v0"):  # the digit, the count, the value, in the main copy of the loop
         assert name in alloc.registers and name not in alloc.spills, (name, alloc.why.get(name))
 
 
 def test_a_parameter_read_twice_leaves_its_register_to_the_current_byte(monkeypatch: pytest.MonkeyPatch) -> None:
     """n, the length, is read at the start and in the rare paths; c, the byte of each element, at
-    every turn: c takes a register, n is copied at the entry."""
+    every turn: c takes a register (c0, that of the main copy of the loop), n is copied at the entry."""
     alloc = _json_tape(monkeypatch)
-    assert "c" in alloc.registers and "c" not in alloc.spills, alloc.why.get("c")
+    assert "c0" in alloc.registers and "c0" not in alloc.spills, alloc.why.get("c0")
     assert "n" not in alloc.registers or alloc.registers["n"] != "rsi"
 
 
