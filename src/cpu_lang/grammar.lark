@@ -147,6 +147,9 @@ section: "{" _NL stmt* "}"  // the body of a lock: a block whose closing line is
 lock_kind: "@spin" "(" expr ")" -> lock_spin   // tourne N fois, puis dort sur un futex (#195)
          | "@ticket" -> lock_ticket            // équitable : un ticket, servi dans l'ordre (#196)
          | "@mcs" "(" expr ")" -> lock_mcs     // chacun attend sur son maillon, sa ligne (#196)
+         | "@seq" "(" NAME ")" -> lock_seq     // seqlock : @seq(write) l'écrivain, @seq(read) un lecteur refait (#197)
+         | "@read" -> lock_read                // lecteurs-écrivain : plusieurs lecteurs à la fois (#197)
+         | "@write" -> lock_write              // ... un écrivain seul, prioritaire sur les nouveaux lecteurs
 block: "{" _NL stmt* "}"
      | "{" inline_stmt "}"       // one-line block: if (c) { add x, 1 }, if (x > K) { x = K }
 ?inline_stmt: NAME [operand ("," operand)*] -> inline_instr

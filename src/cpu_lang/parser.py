@@ -772,6 +772,19 @@ class _ToSyntax(Transformer[Token, s.Module]):
                 return _mcs_lock(cell, node, body, line, end, col=meta.column)
             case ("spin", n):
                 return _futex_lock(cell, n, body, line, end, col=meta.column)
+            case ("seq", "write"):
+                return _seq_write(cell, body, line, end)
+            case ("seq", "read"):
+                if (why := _writes_memory(body)) is not None:
+                    raise ParseError(f"lock({cell}) @seq(read) : {why} (un lecteur n'écrit pas, il peut être refait)",
+                                     meta.line, meta.column)  # fmt: skip
+                return _seq_read(cell, body, line)
+            case ("seq", other):
+                raise ParseError(f"lock({cell}) @seq({other}) : @seq(write) ou @seq(read)", meta.line, meta.column)
+            case ("read", _):
+                return _rw_read(cell, body, line, end)
+            case ("write", _):
+                return _rw_write(cell, body, line, end)
         ok, v = s.Name(f"lock{line}.ok"), s.Name(f"lock{line}.v")
         take = s.Assign(ok, "", s.Atomic("cas", (cell, s.Imm(0), s.Imm(1)), "acquire", "acquire"), line)
         spin = s.Loop(
@@ -792,6 +805,15 @@ class _ToSyntax(Transformer[Token, s.Module]):
 
     def lock_mcs(self, meta: Meta, ch: list[Any]) -> tuple[str, s.Expr]:
         return "mcs", ch[0]
+
+    def lock_seq(self, meta: Meta, ch: list[Token]) -> tuple[str, str]:
+        return "seq", str(ch[0])
+
+    def lock_read(self, meta: Meta, ch: list[Any]) -> tuple[str, None]:
+        return "read", None
+
+    def lock_write(self, meta: Meta, ch: list[Any]) -> tuple[str, None]:
+        return "write", None
 
     def section(self, meta: Meta, ch: list[s.Stmt | list[s.Stmt]]) -> tuple[tuple[s.Stmt, ...], int]:
         return self.block(meta, ch), meta.end_line
@@ -1980,6 +2002,139 @@ def _mcs_lock(cell: s.Index, node: s.Expr, body: tuple[s.Stmt, ...], line: int, 
     kinds = ((me, "u64"), (prev, "u64"), (w, "u64"), (nxt, "u64"), (ok, "bool"), (pp, "ptr<u64>"), (np, "ptr<u64>"))
     decls = [s.VarDecl(x.ident, kind, line) for x, kind in kinds]
     return [*decls, *take, *body, *give]
+
+
+def _pause(line: int) -> s.Assign:
+    return s.Assign(s.Values(()), "", s.Atomic("pause", ()), line)
+
+
+def _seq_write(cell: s.Index, body: tuple[s.Stmt, ...], line: int, end: int) -> list[s.Stmt]:
+    """lock(s[i]) @seq(write) { body } (#197): s[i] even while nobody writes. Wait for it to be
+    even, then a cas from v to v + 1 ; fence(release) (dmb ish on Arm: the acquire of casa holds
+    its read, not its write, before the body's stores; nothing on x86) ; the body ;
+    atomic_store(s[i], v + 2, release) (they stay before it). The cas also keeps writers apart."""
+    n = f"lock{line}"
+    v, odd, nv, ok = (s.Name(f"{n}.{x}") for x in ("v", "odd", "nv", "ok"))
+    load = s.Atomic("atomic_load", (cell,), "relaxed")
+    wait = s.If(
+        s.Cond(odd, "!=", s.Imm(0), line),
+        (s.Loop((_pause(line), s.Assign(v, "", load, line), s.Assign(odd, "", s.BinOp("&", v, s.Imm(1)), line)),
+                s.Cond(odd, "!=", s.Imm(0), line), (), line, role="attente d'un écrivain"),),
+        (), None, line,
+    )  # fmt: skip
+    take = s.Loop(
+        (s.Assign(v, "", load, line), s.Assign(odd, "", s.BinOp("&", v, s.Imm(1)), line), wait,
+         s.Assign(nv, "", s.BinOp("+", v, s.Imm(1)), line),
+         s.Assign(ok, "", s.Imm(0), line),
+         s.Assign(ok, "", s.Atomic("cas", (cell, v, nv), "acquire", "acquire"), line)),
+        s.Cond(ok, "==", s.Imm(0), line), (), line, role="prise du seqlock",
+    )  # fmt: skip
+    give = (s.Assign(nv, "", s.BinOp("+", v, s.Imm(2)), end), _store(cell, nv, "release", end, "release"))
+    kinds = ((v, "u64"), (odd, "u64"), (nv, "u64"), (ok, "bool"))
+    odd_first = s.Assign(s.Values(()), "", s.Atomic("fence", (), "release"), line)
+    return [*(s.VarDecl(x.ident, k, line) for x, k in kinds), take, odd_first, *body, *give]
+
+
+def _seq_read(cell: s.Index, body: tuple[s.Stmt, ...], line: int) -> list[s.Stmt]:
+    """lock(s[i]) @seq(read) { body } (#197): the reader writes nothing. v1 = an acquire load of
+    s[i], until it is even ; the body (its loads stay after v1) ; fence(acquire) (dmb ishld on
+    Arm: the body's loads stay before what follows ; nothing on x86, whose loads keep their
+    order) ; v2 = s[i] ; all again if v2 != v1 (a writer came in between)."""
+    n = f"lock{line}"
+    v1, v2, odd = (s.Name(f"{n}.{x}") for x in ("v1", "v2", "odd"))
+    first = s.Atomic("atomic_load", (cell,), "acquire")
+    even = s.Loop(
+        (s.Assign(v1, "", first, line), s.Assign(odd, "", s.BinOp("&", v1, s.Imm(1)), line),
+         s.If(s.Cond(odd, "!=", s.Imm(0), line), (_pause(line),), (), None, line)),
+        s.Cond(odd, "!=", s.Imm(0), line), (), line, role="attente d'un écrivain",
+    )  # fmt: skip
+    check = (
+        s.Assign(s.Values(()), "", s.Atomic("fence", (), "acquire"), line),
+        s.Assign(v2, "", s.Atomic("atomic_load", (cell,), "relaxed"), line),
+    )
+    retry = s.Loop((even, *body, *check), s.Cond(v2, "!=", v1, line), (), line, role="lecture du seqlock")
+    return [*(s.VarDecl(x.ident, "u64", line) for x in (v1, v2, odd)), retry]
+
+
+RW_WRITER = 2  # lock(m[i]) @write: bit 1, an writer waits or holds ; the readers count by 4
+
+
+def _rw_read(cell: s.Index, body: tuple[s.Stmt, ...], line: int, end: int) -> list[s.Stmt]:
+    """lock(m[i]) @read { body } (#197): m[i] = 4 × readers + 2 when a writer waits or holds.
+    Wait until bit 1 is clear (a waiting writer goes first), then a cas from v to v + 4 (acquire) ;
+    the release: atomic_add(m[i], -4, release)."""
+    n = f"lock{line}"
+    v, w, nv, ok = (s.Name(f"{n}.{x}") for x in ("v", "w", "nv", "ok"))
+    load = s.Atomic("atomic_load", (cell,), "relaxed")
+    wait = s.If(
+        s.Cond(w, "!=", s.Imm(0), line),
+        (s.Loop((_pause(line), s.Assign(v, "", load, line), s.Assign(w, "", s.BinOp("&", v, s.Imm(RW_WRITER)), line)),
+                s.Cond(w, "!=", s.Imm(0), line), (), line, role="attente de l'écrivain"),),
+        (), None, line,
+    )  # fmt: skip
+    take = s.Loop(
+        (s.Assign(v, "", load, line), s.Assign(w, "", s.BinOp("&", v, s.Imm(RW_WRITER)), line), wait,
+         s.Assign(nv, "", s.BinOp("+", v, s.Imm(4)), line),
+         s.Assign(ok, "", s.Imm(0), line),
+         s.Assign(ok, "", s.Atomic("cas", (cell, v, nv), "acquire", "acquire"), line)),
+        s.Cond(ok, "==", s.Imm(0), line), (), line, role="prise en lecture",
+    )  # fmt: skip
+    give = s.Assign(s.Values(()), "", s.Atomic("atomic_add", (cell, s.Imm((1 << 64) - 4)), "release", "release"), end)
+    kinds = ((v, "u64"), (w, "u64"), (nv, "u64"), (ok, "bool"))
+    return [*(s.VarDecl(x.ident, k, line) for x, k in kinds), take, *body, give]
+
+
+def _rw_write(cell: s.Index, body: tuple[s.Stmt, ...], line: int, end: int) -> list[s.Stmt]:
+    """lock(m[i]) @write { body } (#197): set bit 1 (a cas from v to v + 2 once no other writer has
+    it): new readers wait from then on ; then wait for the readers to leave, until an acquire load
+    reads 2 (theirs are release: their reads are over). The release: atomic_store(m[i], 0,
+    release): with bit 1 set, nobody else changed it."""
+    n = f"lock{line}"
+    v, w, nv, ok = (s.Name(f"{n}.{x}") for x in ("v", "w", "nv", "ok"))
+    load = s.Atomic("atomic_load", (cell,), "relaxed")
+    wait = s.If(
+        s.Cond(w, "!=", s.Imm(0), line),
+        (s.Loop((_pause(line), s.Assign(v, "", load, line), s.Assign(w, "", s.BinOp("&", v, s.Imm(RW_WRITER)), line)),
+                s.Cond(w, "!=", s.Imm(0), line), (), line, role="attente d'un autre écrivain"),),
+        (), None, line,
+    )  # fmt: skip
+    claim = s.Loop(
+        (s.Assign(v, "", load, line), s.Assign(w, "", s.BinOp("&", v, s.Imm(RW_WRITER)), line), wait,
+         s.Assign(nv, "", s.BinOp("+", v, s.Imm(RW_WRITER)), line),
+         s.Assign(ok, "", s.Imm(0), line),
+         s.Assign(ok, "", s.Atomic("cas", (cell, v, nv), "relaxed"), line)),
+        s.Cond(ok, "==", s.Imm(0), line), (), line, role="l'écrivain s'annonce",
+    )  # fmt: skip
+    drained = s.Atomic("atomic_load", (cell,), "acquire", "acquire")
+    readers = s.If(
+        s.Cond(v, "!=", s.Imm(RW_WRITER), line),
+        (s.Loop((_pause(line), s.Assign(v, "", s.Atomic("atomic_load", (cell,), "acquire"), line)),
+                s.Cond(v, "!=", s.Imm(RW_WRITER), line), (), line, role="attente des lecteurs"),),
+        (), None, line,
+    )  # fmt: skip
+    take = (claim, s.Assign(v, "", drained, line), readers)
+    give = _store(cell, s.Imm(0), "release", end, "release")
+    kinds = ((v, "u64"), (w, "u64"), (nv, "u64"), (ok, "bool"))
+    return [*(s.VarDecl(x.ident, k, line) for x, k in kinds), *take, *body, give]
+
+
+def _writes_memory(body: tuple[s.Stmt, ...]) -> str | None:
+    """What a seqlock reader must not hold: a store to memory or an atomic (it may run twice, and
+    a writer may be changing what it reads)."""
+    for node in (n for st in body for n in [st, *_nodes(st)]):
+        if isinstance(node, s.Assign):
+            if isinstance(node.value, s.Atomic):
+                return f"une opération atomique ({node.value.fn})"
+            targets = node.target.items if isinstance(node.target, s.Values) else (node.target,)
+            if any(not isinstance(t, s.Name) for t in targets):
+                return f"une écriture en mémoire ('{node.target}')"
+    for st in body:
+        inner = [getattr(st, a) for a in ("then", "orelse", "body") if isinstance(getattr(st, a, None), tuple)]
+        inner += [arm.body for arm in getattr(st, "arms", ())]
+        for block in inner:
+            if (why := _writes_memory(block)) is not None:
+                return why
+    return None
 
 
 def _not_in_section(body: tuple[s.Stmt, ...], in_loop: bool = False) -> str | None:

@@ -1154,7 +1154,9 @@ class _Fn:
         if e.fn == "fence":
             if result is not None:
                 raise UnsupportedError(self.line, "fence() ne rend rien")
-            self.emit("dmb", LabelOp("ish"))
+            self.emit(
+                "dmb", LabelOp("ishld" if e.order == "acquire" else "ish")
+            )  # ishld: loads before loads and stores
             return
         if e.fn == "pause":  # a spin-wait loop: a hint to the core
             if result is not None:

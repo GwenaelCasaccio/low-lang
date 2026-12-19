@@ -3694,6 +3694,8 @@ entier ou pas du tout. Chaque opération est seule sur sa ligne, comme une divis
 | `ok = cas(c[i], attendu, neuf)` | `lock cmpxchg [m], r` (attendu dans rax) + `sete` | `casal` + `cmp` + `cset` |
 | `old = atomic_swap(c[i], v)` (#196) | `xchg [m], r` (verrouillé sans préfixe ; r : l'ancienne valeur) | `swpal v, old, [m]` |
 | `fence()` | `mfence` | `dmb ish` |
+| `fence(acquire)` (#197) | rien (x86 garde l'ordre des loads) | `dmb ishld` |
+| `fence(release)` (#197) | rien (x86 garde l'ordre des stores) | `dmb ish` |
 
 L'élément est un `u64` ou un `i64` ; les opérandes sont des variables ou des constantes. L'ordre
 est le plus strict (seq_cst) : le `lock` de x86 est une barrière complète, `ldaddal` et `casal`
@@ -4032,6 +4034,41 @@ Le simulateur d'une boucle `@data(threads = N)` facture une prise `@ticket` ou `
 N × (opération + 2 transferts), plus les sections des N − 1 autres : linéaire. Il surestime encore
 MCS (1 349 cycles simulés à 4 E-cores). La co-simulation d'un `scope` voit le verrou simple
 presque sans dispute (50 cycles par prise, 394 mesurés à 8 cœurs) : #518.
+
+### Lecture majoritaire : `lock(s[i]) @seq(write | read)`, `lock(m[i]) @write | @read`
+
+`examples/seqlock.cl` (#197). Un écrivain rare, des lecteurs nombreux.
+
+```
+lock(s[0]) @seq(write) {   s[0] pair tant que personne n'écrit ; prendre : attendre qu'il soit
+    d[0] = x               pair, cas de v à v + 1 ; fence(release) (dmb ish sur Arm : l'acquire
+    d[1] = x               de casa tient sa lecture, pas son écriture, avant les stores qui
+}                          suivent) ; rendre : atomic_store(s[0], v + 2, release)
+
+lock(s[0]) @seq(read) {    le lecteur n'écrit rien : v1 = load acquire de s[0] jusqu'à ce qu'il
+    a = d[0]               soit pair ; le bloc ; fence(acquire) (dmb ishld sur Arm, rien sur
+    b = d[1]               x86) ; v2 = s[0] ; tout est refait si v2 != v1
+}
+```
+
+Le bloc d'un lecteur peut être refait : le compilateur y refuse un store en mémoire, une atomique
+et un appel. `lock(m[0]) @read { }` / `@write { }` : un mot, 4 × lecteurs + 2 quand un écrivain
+attend ou tient le verrou. Un lecteur attend que ce bit soit nul, puis fait un cas de v à v + 4 ;
+l'écrivain pose le bit (les nouveaux lecteurs attendent : il passe avant eux), puis attend que les
+lecteurs sortent (le mot vaut 2).
+
+Un écrivain (312 écritures, 8 `pause` entre deux) et trois lecteurs (20 000 lectures chacun),
+i7-1260P, cycles par appel :
+
+| | E-cores simulé / mesuré | P-cores simulé / mesuré |
+|---|---|---|
+| `seq_3` (seqlock) | 442 007 / 569 759 (−22 %) | 593 580 / 631 907 (−6 %) |
+| `rw_3` (lecteurs-écrivain) | 13,4 M / 9,9 M (+35 %) | 13,1 M / 9,9 M (+32 %) |
+
+Une lecture coûte ≈ 28 cycles avec le seqlock (les lecteurs n'écrivent jamais : la ligne reste
+partagée), ≈ 500 avec le verrou lecteurs-écrivain (chaque lecteur prend la ligne du compteur).
+Le test de l'exemple, lancé nativement sur le N2 par la CI, est le test d'ordre mémoire : une
+barrière manquante y laisserait voir une paire à moitié écrite.
 
 ### Plusieurs codes à la fois : `sim` sur un `scope`
 
