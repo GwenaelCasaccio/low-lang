@@ -1325,9 +1325,12 @@ class _ToSyntax(Transformer[Token, s.Module]):
 
     def ptr_cast(self, meta: Meta, ch: list[Any]) -> s.Convert:
         head, arg = ch
-        _balanced(str(head)[:-1], meta)
-        self._uses_in(str(head)[:-1], meta)
-        return s.Convert(str(head)[:-1], arg)  # `ptr<f32>(` -> ptr<f32>
+        kind = str(head)[:-1]  # `ptr<f32>(` -> ptr<f32>
+        if "fn(" in kind:  # written as fn_kind writes it: `ptr<fn(u64,ptr<W>)>`
+            kind = kind.replace(", ", ",").replace(" -> ", "->")
+        _balanced(kind, meta)
+        self._uses_in(kind, meta)
+        return s.Convert(kind, arg)
 
     def _uses_in(self, kind: str, meta: Meta) -> None:
         """`ptr<Vec<u64>>`, one token: Vec is a generic use, checked by generics.py."""
