@@ -23,6 +23,7 @@ cmpxchg, swpal...: the operation waits for the line)."""
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from typing import Protocol
 
 from cpu_lang import isa
 from cpu_lang.ir import IrFunction, IrInstr, LabelOp, Program, RegOp
@@ -46,6 +47,16 @@ SP = {"x86_64": "rsp", "aarch64": "xsp"}
 
 class MpmdError(Exception):
     pass
+
+
+class Scheduler(Protocol):
+    """Which ready thread runs next, instead of the earliest clock (pct.py, #208). Threads are
+    numbered in the order they were made (0: the calling one)."""
+
+    def pick(self, ready: list[int], step: int) -> int: ...
+
+    def spun(self, thread: int) -> None:
+        """The thread ran a pause (a spin-wait): let the others run."""
 
 
 @dataclass
@@ -82,6 +93,7 @@ class MpmdReport:
     threads: list[ThreadRun]  # the calling thread first, then in the order they were spawned
     steps: int
     memory: dict[int, int | None] = field(default_factory=dict, repr=False)  # qwords written, at the end
+    result: int | None = None  # what the function returned (rax / x0), None: unknown
 
     @property
     def cycles(self) -> float:
@@ -181,6 +193,8 @@ class _Thread:
                 cost += found.latency if found is not None else 20
             elif m in PAUSES and (found := self.ua.cost(m, "")) is not None:
                 cost = max(cost, float(found.serial))  # nothing starts after it (165 cycles on a P-core)
+            if m in PAUSES and self.sim.schedule is not None:
+                self.sim.schedule.spun(self.sim.threads.index(self))
             self.machine.execute(instr)
         self.clock = before + cost + waited
         self.run.waited += waited
@@ -199,6 +213,7 @@ class _Sim:
         self.coherence = Coherence()
         self.threads: list[_Thread] = []
         self.blocks: dict[int, tuple[str, int]] = {}  # thread_make's block -> (function, pin kind)
+        self.schedule: Scheduler | None = None
 
     def std(self, t: _Thread, name: str) -> None:
         """A call into std.thread, done here: the kernel's time added to the thread's clock."""
@@ -304,11 +319,18 @@ def _target(instr: IrInstr) -> str | None:
     return op.label if isinstance(op, LabelOp) else None
 
 
-def simulate(
-    program: Program, fn: IrFunction, data: dict[str, int], default: Uarch, uas: dict[int, Uarch] | None = None
+def simulate(  # noqa: PLR0917 - the five of before, then the two of #208
+    program: Program,
+    fn: IrFunction,
+    data: dict[str, int],
+    default: Uarch,
+    uas: dict[int, Uarch] | None = None,
+    schedule: Scheduler | None = None,
+    max_steps: int | None = None,
 ) -> MpmdReport:
     """fn and the threads it spawns, together, from its entry to its return. uas: the core of a
-    thread pinned to a kind (1: P-core, 2: E-core), the default one otherwise."""
+    thread pinned to a kind (1: P-core, 2: E-core), the default one otherwise. schedule: who runs
+    next (pct.py), else the earliest clock."""
     regs, buffers = setup(fn, data)
     if fn.target == "aarch64":
         from cpu_lang.sim.interp_a64 import A64Machine  # noqa: PLC0415 - it builds on _Machine
@@ -323,6 +345,8 @@ def simulate(
         else:
             machine.regs[reg] = value
     sim = _Sim(program, uas or {}, default)
+    sim.schedule = schedule
+    limit = MAX_STEPS if max_steps is None else max_steps
     main = _Thread(sim, machine, fn.name, 0.0, default)
     sim.threads.append(main)
     steps = 0
@@ -331,11 +355,16 @@ def simulate(
             ready = [t for t in sim.threads if not t.done and not t.blocked and t.asleep is None]
             if not ready:
                 raise MpmdError("tous les threads attendent ou dorment (un wake perdu ?) : aucun ne peut avancer")
-            t = min(ready, key=lambda r: r.clock)
+            if schedule is None:
+                t = min(ready, key=lambda r: r.clock)
+            else:
+                t = sim.threads[schedule.pick([sim.threads.index(r) for r in ready], steps)]
             t.step()
             steps += 1
-            if steps > MAX_STEPS:
-                raise MpmdError(f"plus de {MAX_STEPS} instructions simulées : réduis @data")
+            if steps > limit:
+                raise MpmdError(f"plus de {limit} instructions simulées : réduis @data")
     except InterpError as e:
         raise MpmdError(str(e)) from e
-    return MpmdReport(fn.name, [t.run for t in sim.threads], steps, machine.stack)
+    reg = RESULT[program.target]
+    result = None if reg in machine.unknown else machine.regs.get(reg)
+    return MpmdReport(fn.name, [t.run for t in sim.threads], steps, machine.stack, result)
