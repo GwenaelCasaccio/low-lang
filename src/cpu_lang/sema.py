@@ -24,6 +24,7 @@ from cpu_lang import (
     isa,
     opt,
     pgo,
+    placement,
     products,
     stacks,
     structvars,
@@ -2079,5 +2080,5 @@ def _x86(module: s.Module, diags: list[Diagnostic], avx512: bool) -> tuple[Progr
     functions = [lowered[f.name] for f in module.functions]
     block = codegen.tls_block(module.globals, "x86_64")  # the tls var: at the bottom of each thread's stack
     diags += stacks.check(functions, module.spawns, comptime.constants(module), block.room if block else 0)
-    globals_ = [*module.globals, *pool.values()]
+    globals_ = placement.decide(functions, module.spawns, [*module.globals, *pool.values()], X86_64.name)
     return Program([lowered[f.name] for f in module.functions], globals_, externs, X86_64.name, module.applied), diags

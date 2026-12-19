@@ -189,8 +189,8 @@ chacune :
 
 ## Laissé de côté
 
-- `async` et `await`, un ordonnanceur, et la reprise avec une valeur envoyée
-  (`resume(g, v)`) : écartés, choix 1.
+- La reprise avec une valeur envoyée (`resume(g, v)`) : écartée, choix 1. `async fn`, `await`
+  et un ordonnanceur (`std.task`) sont venus avec #206, sur la même machine à états (README).
 - Une frame sur le tas, ou passée comme tampon brut : écartée, choix 2.
 - Un `yield` de struct par valeur. Il attendra que `Option<T>` accepte autre chose qu'un
   scalaire (#62).

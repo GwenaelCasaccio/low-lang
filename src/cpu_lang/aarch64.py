@@ -27,7 +27,7 @@ import os
 import struct
 from dataclasses import dataclass, field
 
-from cpu_lang import boolflags, codegen, comptime, exprs, isa, stacks, views
+from cpu_lang import boolflags, codegen, comptime, exprs, isa, placement, stacks, views
 from cpu_lang import sema as sema_checks
 from cpu_lang import syntax as s
 from cpu_lang.exprs import ELEM_SIZE, STRUCTS, TYPES, Type
@@ -2695,7 +2695,8 @@ def lower_module(module: s.Module, diags: list[Diagnostic]) -> tuple[Program, li
     externs = [f.name for f in module.externs if not exprs.is_builtin(f)]  # syscall, cl_clone3: ours
     block = codegen.tls_block(module.globals, "aarch64")  # the tls var: at the bottom of each thread's stack
     diags += stacks.check(functions, module.spawns, comptime.constants(module), block.room if block else 0)
-    return Program(functions, list(module.globals), externs, AARCH64.name, module.applied), diags
+    placed = placement.decide(functions, module.spawns, list(module.globals), AARCH64.name)
+    return Program(functions, placed, externs, AARCH64.name, module.applied), diags
 
 
 def generate(
