@@ -3912,10 +3912,10 @@ lui survit, et rien de ce qu'il écrit ne se lit avant. `cpu-lang expand` montre
 - **L'épinglage** (#191) : `spawn(stack = N, pin = ecore(*)) f(...)` ; aussi `pcore(*)`,
   `pcore(i)`, `ecore(i)` : le i-ème processeur logique de cette sorte (avec l'hyperthreading, deux
   par P-core). Les listes sont lues dans `/sys/devices/cpu_core/cpus` et `cpu_atom/cpus` ; ailleurs,
-  chaque processeur en ligne est un P-core, et `ecore` arrête le programme (code 72). Une fois le
-  thread créé, le parent lui donne l'affinité voulue (`sched_setaffinity` sur son identifiant) :
-  ses premières instructions peuvent tourner ailleurs. Avant #205, le parent prenait lui-même
-  l'affinité le temps du `clone` : deux migrations, ≈ 750 000 cycles pour un thread sur un E-core.
+  chaque processeur en ligne est un P-core, et `ecore` arrête le programme (code 72). Le thread,
+  avant d'appeler sa fonction, se donne l'affinité voulue (`sched_setaffinity(0)`, le masque
+  préparé par le parent) : il naît sur son cœur, et lui seul migre. Avant #205, le parent prenait
+  lui-même l'affinité le temps du `clone` : deux migrations, ≈ 750 000 cycles vers un E-core.
   Une fonction que chaque `spawn` épingle sur des E-cores est simulée (`sim`) et mesurée (`bench`)
   avec le modèle Gracemont, sauf `--uarch` donné. Sur aarch64 (une seule sorte de cœur), `ecore`
   est refusé.
@@ -3932,8 +3932,8 @@ lui survit, et rien de ce qu'il écrit ne se lit avant. `cpu-lang expand` montre
 
   | | simulé | mesuré |
   |---|---:|---:|
-  | crunch et stream, `auto` (deux P-cores) | 181 394 | 0,92 à 1,05 M |
-  | les mêmes, crunch sur un E-core et stream sur un P-core | 196 008 | 1,53 M |
+  | crunch et stream, `auto` (deux P-cores) | 181 394 | 0,92 à 1,21 M |
+  | les mêmes, crunch sur un E-core et stream sur un P-core | 196 008 | 1,53 à 2,10 M |
 
   Avec cinq threads (`five_auto` : quatre crunch sur les P-cores, stream sur un E-core), la mesure
   ne tranche pas encore : 1,46 à 1,96 M contre 1,47 à 1,64 M tout sur les E-cores, avec un P-core
