@@ -4187,6 +4187,37 @@ Le tri gagne ×1,59 à 4 threads. La somme est trop courte : chaque thread coût
 tri à un thread y est cinq fois trop rapide ; elle ne compte pas les lignes du `Work`, posé sur la
 pile de celui qui appelle (#610).
 
+### Explorer les ordonnancements : `cpu-lang test --schedules N`
+
+#208. Chaque test qui lance des threads (un `scope` avec `spawn`) tourne aussi dans la
+co-simulation, ses threads entrelacés instruction par instruction sur une seule mémoire, sous N
+ordonnancements PCT (Burckhardt et al., ASPLOS 2010).
+
+- **Les priorités** : chaque thread reçoit une priorité au hasard, d ou plus, et le thread prêt
+  de plus haute priorité avance.
+- **Les points de changement** : d − 1 points sont tirés parmi les k pas d'une exécution. Au
+  j-ième, le thread qui allait avancer tombe à la priorité d − j, sous tous les autres.
+- **La garantie** : un bogue qui demande d − 1 contraintes d'ordre entre n threads est trouvé par
+  un ordonnancement avec une probabilité d'au moins 1 / (n k^(d−1)).
+- **Le rejeu** : l'ordonnancement i a la graine S + i, et la co-simulation est déterministe :
+  `--schedules 1 --seed X` le rejoue exactement.
+- **L'attente active** : un thread qui exécute `pause` passe sous les autres, comme celui qui
+  avance 20 000 pas de suite alors qu'un autre pourrait avancer. Sans cela, une haute priorité
+  qui tourne en attendant une basse ne finirait pas.
+- **Un échec**, c'est un `assert` faux, tous les threads qui attendent (un `wake` perdu), ou trop
+  de pas.
+
+```
+cpu-lang test examples/pct.cl --schedules 200
+✔ pct : un producteur, un consommateur, 20 valeurs dans l'ordre  200 ordonnancement(s) PCT (d = 3, graines 1 à 200) : aucun ne le casse
+```
+
+Dans l'anneau SPSC de `examples/pct.cl`, publier la queue avant d'écrire la case est un bogue
+d'ordre que le test sur la machine ne voit pas. 12 ordonnancements sur 200 le trouvent ; le
+premier, graine 3, se rejoue avec `--schedules 1 --seed 3`. Les ordonnancements ne voient que
+les entrelacements, pas les réordonnancements du processeur : la co-simulation n'a pas de tampon
+d'écriture, donc un `release` oublié dont seul ce tampon montrerait l'effet passe.
+
 ### Attendre sans thread : `async fn`, `await`, `poll(&t)` et `std.task`
 
 `examples/async.cl` (#206). Un `async fn` est une machine à états, celle des générateurs (#65),

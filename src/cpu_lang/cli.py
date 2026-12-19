@@ -352,11 +352,17 @@ def test_cmd(  # noqa: PLR0917 - les options de la commande
     ] = False,
     validate: ValidateOpt = False,
     turns: TurnsOpt = optproof.TURNS,
+    schedules: Annotated[
+        int, typer.Option("--schedules", help="chaque test qui lance des threads, aussi sous N ordonnancements PCT")
+    ] = 0,
+    seed: Annotated[int, typer.Option("--seed", help="la graine du premier ordonnancement (les suivants : +1)")] = 1,
+    depth: Annotated[int, typer.Option("--depth", help="d de PCT : les bogues de d − 1 contraintes d'ordre")] = 3,
 ) -> None:
     """Exécute les blocs `test "nom" { ... assert(...) ... }` sur la machine (as et ld ; cc
     seulement si le programme appelle la libc ; une autre cible tourne dans qemu-aarch64).
     Chaque fonction à tranches avec @data est aussi appelée une fois, chaque tranche finissant
-    contre une page protégée."""
+    contre une page protégée. Avec --schedules N, chaque test qui lance des threads tourne aussi
+    dans la co-simulation sous N ordonnancements PCT (#208) ; --seed X --schedules 1 en rejoue un."""
     from cpu_lang import testing  # noqa: PLC0415
 
     with _validation(validate, turns):
@@ -388,8 +394,43 @@ def test_cmd(  # noqa: PLR0917 - les options de la commande
     failed = sum(not o.ok for o in outcomes)
     style = "bold red" if failed else "bold green"
     console.print(Text(f"{len(outcomes) - failed}/{len(outcomes)} tests réussis", style=style))
+    if schedules > 0 and _explore(file, schedules, seed, depth, target):
+        failed += 1
     if failed:
         raise typer.Exit(1)
+
+
+def _explore(file: Path, schedules: int, seed: int, depth: int, target: str | None) -> bool:
+    """--schedules (#208): the tests that start threads, under PCT schedules; True if one failed."""
+    from cpu_lang import pct, testing  # noqa: PLC0415
+
+    if depth < 1:
+        err.print("[bold red]erreur:[/] --depth : 1 au moins")
+        raise typer.Exit(2)
+    try:
+        with console.status(f"{schedules} ordonnancement(s) PCT par test qui lance des threads..."):
+            explored, failures = pct.explore(file, schedules, seed, depth=depth, target=target)
+    except (testing.TestError, parser.ParseError) as e:
+        err.print(f"[bold red]erreur:[/] {escape(str(e))}")
+        raise typer.Exit(2) from e
+    for x in explored:
+        mine = [f for f in failures if f.line == x.line]
+        if x.schedules == 0:
+            console.print(Text.assemble(("  ", ""), (x.test, "dim"),
+                                        (" : aucun thread, rien à entrelacer", "dim")))  # fmt: skip
+            continue
+        if not mine:
+            seeds = f"graines {seed} à {seed + schedules - 1}" if schedules > 1 else f"graine {seed}"
+            said = f"  {schedules} ordonnancement(s) PCT (d = {depth}, {seeds}) : aucun ne le casse"
+            console.print(Text.assemble(Text("✔ ", style="green"), (x.test, "bold"), said))
+            continue
+        first = mine[0]
+        console.print(Text.assemble(Text("✘ ", style="bold red"), (x.test, "bold"),
+                                    f"  {len(mine)}/{schedules} ordonnancement(s) PCT le cassent ; le premier, graine "
+                                    f"{first.seed} : {first.why}", style=""))  # fmt: skip
+        console.print(Text(f"  rejoue-le : cpu-lang test {file} --schedules 1 --seed {first.seed} --depth {depth}",
+                           style="dim"))  # fmt: skip
+    return bool(failures)
 
 
 @app.command()
