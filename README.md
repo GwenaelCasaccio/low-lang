@@ -4102,6 +4102,16 @@ adresse multiple de 64.
 B = 64 ; deux E-cores d'un même groupe partagent leur L2, et B n'y change rien (≈ 285 000). La
 co-simulation ne voit pas encore l'effet du lot (#518) ; le contrat `transfers_per_msg` attend
 des contrats sur un `scope` (#596).
+### Plusieurs producteurs : `std.mpmc`
+
+`Mpmc<T, N>` (#200) : la file bornée de Vyukov, N cases (une puissance de 2), chacune avec son
+numéro de séquence. `mpmc_send(T, N, &q, x) -> bool` (0 : pleine), `mpmc_recv(T, N, &q) ->
+Option<T>` (None : vide) ; avec un seul consommateur, `mpsc_recv` lit sans cas. Producteurs et
+consommateurs se disputent chacun leur position, sur deux lignes à part.
+
+`examples/mpmc.cl`, ≈ 20 000 messages sur les E-cores : 224 cycles par message à 2 producteurs et
+un consommateur, 449 à 4, 561 à 7. La co-simulation ne fait pas payer les cas qui échouent et va à
+l'inverse (#592) ; le contrat `contended_per_msg` attend des contrats sur un `scope` (#596).
 
 ### Plusieurs codes à la fois : `sim` sur un `scope`
 
