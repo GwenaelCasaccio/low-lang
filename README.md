@@ -4137,6 +4137,15 @@ Sur 4 E-cores, un triangle (l'itération i coûte i tours) : 768 000 cycles en `
 `dynamic(16)` 618 000 (les cœurs se disputent le compteur, ce que la co-simulation ne fait pas
 payer : #592).
 
+### Réduire en parallèle : `s = sum(i in lo..hi, threads = T) a[i] * a[i]`
+
+`examples/reduce.cl` (#202). L'option `threads = T` (2 à 64) de `sum`, `max`, `min`, `count` : T blocs
+égaux, chacun réduit par la boucle habituelle (vectorisée) avec les pointeurs du thread pris au
+début de son bloc ; `i` n'y sert que d'indice, `p[i]`. Le résultat du thread t va dans la case t
+d'un tableau de l'appelant, à 64 octets de la case t − 1 : jamais deux dans une ligne, où que le
+tableau commence. L'appelant combine en arbre, (p0 + p1) + (p2 + p3) : pour un même T, le résultat
+flottant est le même d'une exécution à l'autre (le test le refait 20 fois).
+
 ### Plusieurs codes à la fois : `sim` sur un `scope`
 
 `cpu-lang sim examples/mpmd.cl -f pc` simule `pc` **et** les threads de son `scope` ensemble
