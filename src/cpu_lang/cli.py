@@ -494,7 +494,7 @@ def sim(  # noqa: PLR0917 - typer maps parameters to CLI options
     for fn in program.functions:
         if fn.name != function and (function is not None or fn.module is not None):
             continue  # imported functions: analyzed in their own file, or by name (-f)
-        if mpmd.spawns(fn):  # its threads, simulated with it (#193)
+        if mpmd.spawns(fn, program):  # its threads, simulated with it (#193)
             found = True
             for core in cores:
                 whole = programs[core.key]
@@ -796,7 +796,7 @@ def bench(  # noqa: PLR0917 - typer maps parameters to CLI options
             if function is not None
             else fn.module is None
             and fn.name != "main"
-            and (fn.loops() or against or mpmd.spawns(fn))
+            and (fn.loops() or against or mpmd.spawns(fn, program))
             and (pmu or fn.data or fn.contents)
         )
     ]
@@ -828,7 +828,7 @@ def bench(  # noqa: PLR0917 - typer maps parameters to CLI options
             try:
                 with console.status(f"mesure de {fn.name} sur un cœur {core.name}..."):
                     kernel = None
-                    if mpmd.spawns(fn):
+                    if mpmd.spawns(fn, own):
                         together.append(
                             bench_mod.measure_mpmd(own, fn, core, reps=reps or 20, trials=trials or 10, cpu=cpu)
                         )

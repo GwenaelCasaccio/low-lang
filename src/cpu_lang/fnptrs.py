@@ -55,9 +55,10 @@ def rewrite(module: s.Module) -> tuple[s.Module, list[Error]]:
                 case s.Assign(s.Index(base, _, None), "", value, line) if kinds.get(base, "").startswith("fn("):
                     check(line, kinds[base], value)
 
-        def call(c: s.FnCall, kinds: dict[str, str] = kinds) -> s.FnCall:
+        def call(c: s.FnCall, kinds: dict[str, str] = kinds, local: set[str] = local) -> s.FnCall:
             kind = kinds.get(c.fn, "")
-            return replace(c, via=kind) if kind.startswith("fn(") and c.fn not in funcs else c
+            # a parameter or a variable hides a function of the same name (std.work's f, #204)
+            return replace(c, via=kind) if kind.startswith("fn(") and (c.fn in local or c.fn not in funcs) else c
 
         def ref(r: s.Ref, local: set[str] = local, error=error, f: s.Function = f) -> s.Expr:  # type: ignore[no-untyped-def]
             if isinstance(r.target, s.Name) and r.target.ident not in local:

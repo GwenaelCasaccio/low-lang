@@ -38,6 +38,9 @@ FUNCTIONS_BASE = 0x40_1000_0000  # &f: the address of a function (64 bytes apart
 FUNCTION_STRIDE = 64
 BUFFER_STRIDE = 0x1_0000_0000  # 4 GiB apart: buffers never overlap or alias in the caches by accident
 STACK_TOP = 0x7FFF_0000_0000 - 8  # rsp at the function entry (return address just pushed)
+TLS_BASE = 0x7D00_0000_0000  # the thread pointer (fs:0, tpidr_el0): its tls block, one per thread
+TLS_STRIDE = 1 << 24  # between two threads' blocks (sim/mpmd.py)
+TLS_VAR = 0x1000  # between two tls var of a block
 
 _CONDITIONS: dict[str, Callable[[int, int, int, int], bool]] = {
     "b": lambda ua, ub, sa, sb: ua < ub, "nae": lambda ua, ub, sa, sb: ua < ub, "c": lambda ua, ub, sa, sb: ua < ub,
@@ -188,6 +191,8 @@ class _Machine:
         self.functions: dict[int, str] = {}  # address -> function (&f, then call rax)
         self.regs["rsp"] = STACK_TOP
         self.symbols = {b.name: b.base for b in buffers if b.table is not None}  # globals
+        self.tp = TLS_BASE  # this thread's pointer: fs:0 holds it (x86), tpidr_el0 (aarch64)
+        self.tls: dict[str, int] = {}  # each tls var's offset in a block, shared by the threads (#204)
         self.tables: list[str] = []  # jump tables (.rodata, .data.rel.ro), in the order first read
         self.vec = VectorUnit(self)  # float and vector values
 
@@ -208,8 +213,19 @@ class _Machine:
             return value & ((1 << op.info.bits) - 1) if op.info.bits < 64 else value
         raise InterpError("opérande non lisible")
 
+    def tls_offset(self, name: str) -> int:
+        """The offset of the tls var `name` from the thread pointer: its own 4 KiB."""
+        return self.tls.setdefault(name, TLS_VAR * (len(self.tls) + 1))
+
     def address(self, mem: MemOp) -> int:
         addr = mem.disp
+        if mem.segment == "fs":  # fs:[0]: the thread pointer's own word, which holds it (load)
+            return (self.tp + addr) & MASK
+        if mem.symbol is not None and mem.symbol.endswith("@tpoff") and mem.base is not None:
+            base = RegOp(mem.base)  # [rax + x@tpoff]: this thread's copy of x
+            if not self.known(base):
+                raise InterpError(f"le pointeur de thread dans {base.info.canonical} n'est pas connu")
+            return (self.read(base) + self.tls_offset(mem.symbol.removesuffix("@tpoff")) + addr) & MASK
         if mem.symbol is not None:
             if mem.symbol not in self.symbols and mem.symbol.startswith(".L"):  # a jump table: its own place
                 self.symbols[mem.symbol] = TABLES_BASE + TABLE_STRIDE * len(self.tables)
@@ -289,6 +305,8 @@ class _Machine:
     def load(self, address: int, size: int) -> int | None:
         if size == 8 and address in self.stack:  # pushed, spilled, a stack argument, or stored
             return self.stack[address]
+        if size == 8 and address == self.tp:  # fs:[0]: the thread pointer (#192)
+            return self.tp
         if self.stack and (written := self._overlapping(address, size)):  # part of a written qword
             if len(written) != 1 or written[0] > address or written[0] + 8 < address + size:
                 return None
