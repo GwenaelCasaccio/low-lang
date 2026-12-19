@@ -287,7 +287,18 @@ class _Machine:
 
     def narrow_store(self, address: int, size: int, value: int | None) -> None:
         """Fewer than 8 bytes stored: they change in the qwords written there (the length of a short
-        string, in the last byte of its struct). An unknown value makes the qword unknown."""
+        string, in the last byte of its struct). An unknown value makes the qword unknown. A qword
+        never written whole is first laid there (#609): from its buffer (@data), or 0 on the stack
+        (never written: any value would do), else the bytes would be lost."""
+        if not self._overlapping(address, size):
+            for q in range(address & ~7, address + size, 8):
+                buffer = next((b for b in self.buffers if b.contains(q)), None)
+                if buffer is None:
+                    self.stack[q] = 0
+                elif buffer.contains(q + 7):
+                    self.stack[q] = buffer.value(q, 8)
+                else:
+                    self.stack[q] = None
         for q in self._overlapping(address, size):
             held = self.stack[q]
             if held is None or value is None:

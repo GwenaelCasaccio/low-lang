@@ -24,6 +24,8 @@
 // avant). Un transfert y coûte 100 cycles partout ; un banc de ping-pong en mesure ≈ 80 entre
 // deux P-cores, ≈ 105 entre deux E-cores d'un module, ≈ 67 entre deux modules. 16 cœurs d'un
 // même type n'existent pas sur un i7-1260P (8 E-cores, 4 P-cores).
+//
+// tree2_8, tree4_8 : la barrière en arbre (#599), barrier(b[0], n) @tree(k, id), à 8 threads.
 
 import std.thread
 
@@ -106,6 +108,60 @@ fn meet_16(b: ptr<u64>, n: u64) {
         spawn(stack = 16384) meet(b, 16, n)
         spawn(stack = 16384) meet(b, 16, n)
     }
+}
+
+// rounds passages de la barrière en arbre (#599) : des groupes de k, id le numéro du thread
+fn meet_tree(b: ptr<u64>, n: u64, k: u64, id: u64, rounds: u64) {
+    for (var r: u64 = 0; r < rounds; r += 1) {
+        barrier(b[0], n) @tree(k, id)
+    }
+}
+
+// 8 threads en paires : 4 + 2 + 1 nœuds, chacun sur sa ligne (b : 64 mots)
+@data(n = 2000)
+fn tree2_8(b: ptr<u64>, n: u64) {
+    for (var w: u64 = 0; w < 64; w += 1) {
+        b[w] = 0
+    }
+    scope {
+        spawn(stack = 16384) meet_tree(b, 8, 2, 0, n)
+        spawn(stack = 16384) meet_tree(b, 8, 2, 1, n)
+        spawn(stack = 16384) meet_tree(b, 8, 2, 2, n)
+        spawn(stack = 16384) meet_tree(b, 8, 2, 3, n)
+        spawn(stack = 16384) meet_tree(b, 8, 2, 4, n)
+        spawn(stack = 16384) meet_tree(b, 8, 2, 5, n)
+        spawn(stack = 16384) meet_tree(b, 8, 2, 6, n)
+        spawn(stack = 16384) meet_tree(b, 8, 2, 7, n)
+    }
+}
+
+// 8 threads en groupes de 4 : 2 + 1 nœuds (b : 32 mots)
+@data(n = 2000)
+fn tree4_8(b: ptr<u64>, n: u64) {
+    for (var w: u64 = 0; w < 32; w += 1) {
+        b[w] = 0
+    }
+    scope {
+        spawn(stack = 16384) meet_tree(b, 8, 4, 0, n)
+        spawn(stack = 16384) meet_tree(b, 8, 4, 1, n)
+        spawn(stack = 16384) meet_tree(b, 8, 4, 2, n)
+        spawn(stack = 16384) meet_tree(b, 8, 4, 3, n)
+        spawn(stack = 16384) meet_tree(b, 8, 4, 4, n)
+        spawn(stack = 16384) meet_tree(b, 8, 4, 5, n)
+        spawn(stack = 16384) meet_tree(b, 8, 4, 6, n)
+        spawn(stack = 16384) meet_tree(b, 8, 4, 7, n)
+    }
+}
+
+test "barrière en arbre : huit threads, 1000 passages, en paires puis en groupes de 4" {
+    var b: [u64; 64]
+    tree2_8(&b[0], 1000)
+    assert(b[1] == 1000)
+    for (var w: u64 = 8; w < 64; w += 8) {
+        assert(b[w] == 0)
+    }
+    tree4_8(&b[0], 1000)
+    assert(b[1] == 1000)
 }
 
 test "huit threads, 1000 passages : la génération avance de 1000" {

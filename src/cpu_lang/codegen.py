@@ -244,7 +244,7 @@ def generate(
 # cl_clone3 (exprs.CL_CLONE3): clone3 (clone if the kernel, or qemu-user, says ENOSYS), then in the
 # thread, on its own stack, the function and its six arguments laid there by std.thread
 # (thread_make), the call, and exit (the thread alone: the kernel then writes 0 to its id and wakes
-# whoever waits on it, futex)
+# whoever waits on it, futex); pinned (#205), it first gives itself the mask std.thread laid
 SPAWN_CODE = {
     "x86_64": [
         "    # clone3 (#190) : rdi = struct clone_args, rsi = sa taille ; le thread repart d'ici sur sa",
@@ -266,6 +266,14 @@ SPAWN_CODE = {
         ".Lcl_clone3_cloned:",
         "    test rax, rax",
         "    jnz .Lcl_clone3_parent",
+        "    mov rdx, [rsp + 56]                          # pin (#205) : le masque, ou 0",
+        "    test rdx, rdx",
+        "    jz .Lcl_clone3_go",
+        "    xor edi, edi                                 # sched_setaffinity(lui-même) : il migre ici",
+        "    mov esi, 128",
+        "    mov eax, 203",
+        "    syscall",
+        ".Lcl_clone3_go:",
         "    pop rdi",
         "    pop rsi",
         "    pop rdx",
@@ -300,6 +308,12 @@ SPAWN_CODE = {
         "    svc #0",
         ".Lcl_clone3_cloned:",
         "    cbnz x0, .Lcl_clone3_parent",
+        "    ldr x2, [sp, #56]                            // pin (#205) : le masque, ou 0",
+        "    cbz x2, .Lcl_clone3_go",
+        "    mov x1, #128                                 // sched_setaffinity(lui-même) : il migre ici",
+        "    mov x8, #122",
+        "    svc #0",
+        ".Lcl_clone3_go:",
         "    ldp x0, x1, [sp]",
         "    ldp x2, x3, [sp, #16]",
         "    ldp x4, x5, [sp, #32]",
