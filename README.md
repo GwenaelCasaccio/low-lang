@@ -4070,6 +4070,26 @@ partagée), ≈ 500 avec le verrou lecteurs-écrivain (chaque lecteur prend la l
 Le test de l'exemple, lancé nativement sur le N2 par la CI, est le test d'ordre mémoire : une
 barrière manquante y laisserait voir une paire à moitié écrite.
 
+### Se retrouver : `barrier(b[i], n)`
+
+`examples/barrier.cl` (#198). Les n threads attendent ici que tous soient arrivés. Deux mots :
+b[i] compte les arrivées, b[i + 1] est la génération (sense-reversing, sans état propre à chaque
+thread). Chacun lit la génération, puis `atomic_add(b[i], 1)` ; le dernier remet b[i] à 0 et
+avance la génération (release), les autres attendent avec `pause()` qu'elle change.
+
+Le contrat `@expect(barrier_cycles <= X)` donne le coût d'un passage, simulé comme une chaîne de
+latences : N × (opération + transfert entier de la ligne) + transfert + un `pause` (ceux qui
+attendent voient la génération changer à leur tour suivant). Dans une boucle `@data(threads =
+N)`, le cœur simulé arrive le dernier, et la boucle ne descend pas sous ce coût.
+
+| 4 cœurs, un passage | simulé | mesuré |
+|---|---|---|
+| E-cores | 634 | 664 |
+| P-cores | 737 | 866 |
+
+La co-simulation d'un `scope` laisse encore les arrivées se recouvrir (−70 % à 4 E-cores, #594).
+Un i7-1260P n'a pas 16 cœurs d'un même type : la mesure s'arrête à 8 E-cores.
+
 ### Plusieurs codes à la fois : `sim` sur un `scope`
 
 `cpu-lang sim examples/mpmd.cl -f pc` simule `pc` **et** les threads de son `scope` ensemble

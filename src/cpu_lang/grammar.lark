@@ -173,6 +173,7 @@ block: "{" _NL stmt* "}"
      | opt_attr stmt -> opt_stmt  // @opt(licm) before a loop
      | "bounds" "(" NAME ")" block _NL -> bounds_block  // bounds(check) { ... }, bounds(off) { ... }
      | "lock" "(" lvalue ")" [lock_kind] section _NL -> lock_stmt  // lock(m[0]) { ... }: a critical section
+     | "barrier" "(" lvalue "," expr ")" _NL -> barrier_stmt  // barrier(b[0], n): the n threads meet here (#198)
      | "scope" block _NL -> scope_stmt    // scope { spawn(...) f(x) }: its threads joined at each exit (threads.py)
      | "spawn" "(" spawn_opt ("," spawn_opt)* ")" call_stmt -> spawn_stmt  // spawn(stack = 65536) f(a, &x)
      | label

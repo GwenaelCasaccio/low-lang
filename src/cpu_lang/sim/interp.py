@@ -179,6 +179,9 @@ class _Machine:
         # flags above give the rest (ZF, SF); valid while those flags are the current ones
         self.carry: tuple[object, bool, bool] | None = None
         self.buffers = buffers
+        # @data(threads = N): the N cores run the loop together. At a barrier(b[i], n) they arrive
+        # at once, this one (core 0) last: its atomic_add adds N and sees N - 1 more (#198)
+        self.lockstep = 1
         # qwords written: pushed (return addresses: None), spilled, or stored at a known address
         # (PRIMS[0] = &add): a later load reads them back
         self.stack: dict[int, int | None] = {}
@@ -576,6 +579,8 @@ class _Machine:
         src = self.read(reg) if self.known(reg) else None
         rax = RegOp("rax")
         if instr.mnemonic == "lock xadd":
+            if instr.section == "barrier" and old is not None and src is not None and self.lockstep > 1:
+                old += (self.lockstep - 1) * src  # @data(threads = N): the others came first
             new = None if old is None or src is None else (old + src) & MASK
             self.write(reg, old)
             self.flags = None if new is None else ("res", new, 0)
@@ -893,6 +898,7 @@ def _start(fn: IrFunction, loop: IrLoop, data: dict[str, int], program: Program 
         machine: _Machine = A64Machine(buffers)
     else:
         machine = _Machine(buffers)
+    machine.lockstep = max(1, data.get("threads", 1))
     machine.place_functions([f.name for f in program.functions] if program is not None else [fn.name])
     for reg, value in regs.items():
         if reg.startswith(("zmm", "v")):  # a float parameter, @data(x = 100): 100.0 (zmm0, v0)

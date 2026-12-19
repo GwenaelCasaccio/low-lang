@@ -818,6 +818,15 @@ class _ToSyntax(Transformer[Token, s.Module]):
     def section(self, meta: Meta, ch: list[s.Stmt | list[s.Stmt]]) -> tuple[tuple[s.Stmt, ...], int]:
         return self.block(meta, ch), meta.end_line
 
+    def barrier_stmt(self, meta: Meta, ch: list[Any]) -> list[s.Stmt]:
+        cell, n = ch
+        if not isinstance(cell, s.Index):
+            raise ParseError(f"barrier({cell}, ...) : la barrière est un élément en mémoire, barrier(b[i], n)",
+                             meta.line, meta.column)  # fmt: skip
+        if not isinstance(n, (s.Name, s.Imm)):
+            raise ParseError(f"barrier({cell}, {n}) : n est une variable ou une constante", meta.line, meta.column)
+        return _barrier(cell, n, meta.line)
+
     def scope_stmt(self, meta: Meta, ch: list[Any]) -> s.Scope:
         return s.Scope(ch[0], meta.line, meta.end_line)
 
@@ -2116,6 +2125,37 @@ def _rw_write(cell: s.Index, body: tuple[s.Stmt, ...], line: int, end: int) -> l
     give = _store(cell, s.Imm(0), "release", end, "release")
     kinds = ((v, "u64"), (w, "u64"), (nv, "u64"), (ok, "bool"))
     return [*(s.VarDecl(x.ident, k, line) for x, k in kinds), *take, *body, give]
+
+
+def _barrier(cell: s.Index, n: s.Expr, line: int) -> list[s.Stmt]:
+    """barrier(b[i], n) (#198), sense-reversing: b[i] counts the arrivals, b[i + 1] is the
+    generation. g = an acquire load of b[i + 1] (it cannot change before this thread arrives) ;
+    k = atomic_add(b[i], 1) ; the last one (k == n - 1) puts b[i] back to 0, then b[i + 1] to
+    g + 1 (release) ; the others wait with pause() for b[i + 1] to change. The line passes once
+    per arrival, then once to each waiter: ≈ N transfers."""
+    name = f"barrier{line}"
+    g, k, last, cur = (s.Name(f"{name}.{x}") for x in ("g", "k", "last", "cur"))
+    gen = dataclasses.replace(cell, index=s.BinOp("+", cell.index, s.Imm(1)))
+    load = s.Atomic("atomic_load", (gen,), "acquire")
+    wait = s.If(
+        s.Cond(cur, "==", g, line),
+        (s.Loop((_pause(line), s.Assign(cur, "", load, line)), s.Cond(cur, "==", g, line), (), line,
+                role="attente de la barrière"),),
+        (), None, line,
+    )  # fmt: skip
+    flip = (
+        _store(cell, s.Imm(0), "relaxed", line),
+        s.Assign(cur, "", s.BinOp("+", g, s.Imm(1)), line),
+        _store(gen, cur, "release", line),
+    )
+    arrive = s.If(s.Cond(k, "==", last, line), flip, (s.Assign(cur, "", load, line), wait), None, line)
+    return [
+        *(s.VarDecl(x.ident, "u64", line) for x in (g, k, last, cur)),
+        s.Assign(g, "", load, line),
+        s.Assign(last, "", s.BinOp("-", n, s.Imm(1)), line),
+        s.Assign(k, "", s.Atomic("atomic_add", (cell, s.Imm(1)), "seq_cst", "barrier"), line),
+        arrive,
+    ]
 
 
 def _writes_memory(body: tuple[s.Stmt, ...]) -> str | None:
