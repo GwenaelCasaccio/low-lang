@@ -28,7 +28,7 @@ from cpu_lang import isa
 from cpu_lang.ir import IrFunction, IrInstr, LabelOp, Program, RegOp
 from cpu_lang.sim.cache import Coherence
 from cpu_lang.sim.code import is_indirect_call
-from cpu_lang.sim.interp import MASK, STACK_TOP, InterpError, _label, _Machine, setup
+from cpu_lang.sim.interp import MASK, STACK_TOP, TLS_BASE, TLS_STRIDE, InterpError, _label, _Machine, setup
 from cpu_lang.sim.memory import STACK_FLOOR, is_locked
 from cpu_lang.uarch.model import Uarch
 
@@ -129,7 +129,11 @@ class _Thread:
                 raise MpmdError(f"{self.run.function}, ligne {instr.line} : condition inconnue pour « {instr.source} »")
             if taken:
                 if label.label not in self.labels:
-                    raise MpmdError(f"{self.run.function}, ligne {instr.line} : saut hors de la fonction")
+                    callee = self.sim.program.function(label.label) if m in isa.JUMPS else None
+                    if callee is None:
+                        raise MpmdError(f"{self.run.function}, ligne {instr.line} : saut hors de la fonction")
+                    # a tail call (`return tail f(x)`): f returns to our caller, no frame of its own
+                    self.instrs, self.labels = callee.code()
                 nxt = self.labels[label.label]
         elif m == "ret":
             if not self.frames:
@@ -261,6 +265,8 @@ class _Sim:
         machine.symbols = parent.machine.symbols
         machine.functions = parent.machine.functions
         machine.tables = parent.machine.tables
+        machine.tls = parent.machine.tls  # the same offsets, its own block
+        machine.tp = TLS_BASE + TLS_STRIDE * len(self.threads)
         top = STACK_TOP - THREAD_STACK * len(self.threads)
         if top - THREAD_STACK < STACK_FLOOR:
             raise MpmdError("trop de threads pour la simulation")
@@ -275,9 +281,22 @@ class _Sim:
         return child
 
 
-def spawns(fn: IrFunction) -> bool:
-    """The function starts threads (a scope with spawn): simulated with them (simulate)."""
-    return any(i.mnemonic in isa.CALLS and _target(i) == "thread_start" for i in fn.code()[0])
+def spawns(fn: IrFunction, program: Program | None = None) -> bool:
+    """The function starts threads (a scope with spawn): simulated with them (simulate). With the
+    program, also through the functions it calls (a pool of std.work, #204)."""
+    todo, seen = [fn], {fn.name}
+    while todo:
+        f = todo.pop()
+        for i in f.code()[0]:
+            if i.mnemonic not in isa.CALLS or (name := _target(i)) is None:
+                continue
+            if name == "thread_start":
+                return True
+            callee = program.function(name) if program is not None and name not in seen else None
+            if callee is not None:
+                seen.add(name)
+                todo.append(callee)
+    return False
 
 
 def _target(instr: IrInstr) -> str | None:

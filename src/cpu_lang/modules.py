@@ -258,6 +258,8 @@ def _mentioned(f: s.Function) -> set[str]:
         elif is_dataclass(node) and not isinstance(node, type):
             if isinstance(node, s.FnCall):
                 called.add(node.fn)
+            if isinstance(node, s.AddrOf):  # a tls var read becomes a local of its name, `x = &x` (#204)
+                called.add(node.symbol)
             for x in fields(node):
                 walk(getattr(node, x.name))
 

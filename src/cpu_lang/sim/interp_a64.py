@@ -103,6 +103,10 @@ class A64Machine(_Machine):
                 return v & MASK
             case LabelOp(label) if label.startswith(":lo12:"):  # add x9, x9, :lo12:sym
                 return self.symbol(label.removeprefix(":lo12:")) & 0xFFF
+            case LabelOp(label) if label.startswith(":tprel_hi12:"):  # a tls var's offset, high part (#204)
+                return self.tls_offset(label.removeprefix(":tprel_hi12:").partition(",")[0]) & ~0xFFF
+            case LabelOp(label) if label.startswith(":tprel_lo12_nc:"):
+                return self.tls_offset(label.removeprefix(":tprel_lo12_nc:")) & 0xFFF
             case LabelOp():  # lsl #3, a condition, a symbol for adrp: read by the instruction itself
                 return None
             case RegOp() if op.info.canonical == ZERO_REGISTER:
@@ -177,6 +181,10 @@ class A64Machine(_Machine):
             return
         if m == "svc":  # a system call (before the loop): the kernel's result in x0, not known here
             self.write(RegOp("x0"), None)
+            return
+        if m == "mrs" and isinstance(ops[1], LabelOp) and ops[1].label == "tpidr_el0":  # the thread pointer
+            assert isinstance(ops[0], RegOp)
+            self.write(ops[0], self.tp)
             return
         if m in ATOMICS:
             self._atomic(instr)

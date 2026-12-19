@@ -4102,6 +4102,7 @@ adresse multiple de 64.
 B = 64 ; deux E-cores d'un même groupe partagent leur L2, et B n'y change rien (≈ 285 000). La
 co-simulation ne voit pas encore l'effet du lot (#518) ; le contrat `transfers_per_msg` attend
 des contrats sur un `scope` (#596).
+
 ### Plusieurs producteurs : `std.mpmc`
 
 `Mpmc<T, N>` (#200) : la file bornée de Vyukov, N cases (une puissance de 2), chacune avec son
@@ -4112,6 +4113,36 @@ consommateurs se disputent chacun leur position, sur deux lignes à part.
 `examples/mpmc.cl`, ≈ 20 000 messages sur les E-cores : 224 cycles par message à 2 producteurs et
 un consommateur, 449 à 4, 561 à 7. La co-simulation ne fait pas payer les cas qui échouent et va à
 l'inverse (#592) ; le contrat `contended_per_msg` attend des contrats sur un `scope` (#596).
+
+### Un pool et le vol de travail : `std.work`
+
+`Work` (#204), écrit en cpu-lang : `work_start(&w, &heap, n_p, PIN_P, n_e, PIN_E)` lance n_p
+threads sur des P-cores et n_e sur des E-cores (0 au lieu de PIN_P / PIN_E : où le noyau veut),
+plus celui qui appelle. Une tâche est une fonction `fn(arg: u64, w: ptr<Work>)` et son argument :
+`work_spawn(&w, &f, arg)` la pousse en bas de la deque de Chase-Lev du thread qui l'appelle (sans
+cas, sauf pour reprendre la dernière tâche), un thread sans travail la vole en haut d'une autre
+(un cas) ; `work_wait(&w)` fait travailler aussi celui qui appelle jusqu'à la fin de tout ;
+`work_stop` arrête les threads. Chaque thread a son bloc du tas (2048 tâches, 32 Kio), son haut,
+son bas et ses compteurs sur des lignes à part ; un thread sans travail dort sur un futex après 64
+tours, et work_spawn le réveille. Le pool compte les tâches, les vols et les cas tentés
+(`work_tasks`, `work_steals`, `work_cas`) : `steals_per_task` et `cas_per_steal` en découlent, et
+les tests les bornent en attendant des contrats sur un `scope` (#596).
+
+`examples/work.cl` (fork/join récursif), E-cores, cycles par appel, threads compris :
+
+| | simulé | mesuré |
+|---|---:|---:|
+| tri rapide de 8192 u64, 1 thread | 216 919 | 1 083 777 |
+| tri rapide, 4 threads | 407 173 | 681 959 |
+| somme coupée en 512 tâches, 1 thread | 167 006 | 219 967 |
+| somme, 2 threads | 169 743 | 257 917 |
+| somme, 4 threads | 252 325 | 366 188 |
+
+Le tri gagne ×1,59 à 4 threads. La somme est trop courte : chaque thread coûte son spawn
+(≈ 58 000 cycles simulés, l'un après l'autre). Sur 50 000 clés, 0,01 à 0,03 vol par tâche et 1,0
+à 1,2 cas par vol. La co-simulation compte chaque instruction au débit, sans latence (#607) : le
+tri à un thread y est cinq fois trop rapide ; elle ne compte pas les lignes du `Work`, posé sur la
+pile de celui qui appelle (#610).
 
 ### Couper une boucle : `parallel(threads = T, split = S, id = t) for`
 
