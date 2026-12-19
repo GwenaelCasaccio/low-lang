@@ -4033,6 +4033,20 @@ N × (opération + 2 transferts), plus les sections des N − 1 autres : linéai
 MCS (1 349 cycles simulés à 4 E-cores). La co-simulation d'un `scope` voit le verrou simple
 presque sans dispute (50 cycles par prise, 394 mesurés à 8 cœurs) : #518.
 
+### Un producteur, un consommateur : `std.chan`
+
+`Chan<T, N, B>` (#199) : un anneau de N cases (une puissance de 2) entre un producteur et un
+consommateur, dans std, écrit en cpu-lang. `chan_send(T, N, B, &c, x) -> bool` (0 : plein),
+`chan_recv(T, N, B, &c) -> Option<T>` (None : rien de publié), `chan_flush` publie ce qui reste.
+Quatre lignes de 64 octets avant les cases : ce que chacun écrit seul, et les deux positions
+publiées (release / acquire), écrites une fois tous les B messages. L'anneau commence à une
+adresse multiple de 64.
+
+`examples/chan.cl`, 20 000 messages : entre deux P-cores, 1,53 M cycles avec B = 1, 0,46 M avec
+B = 64 ; deux E-cores d'un même groupe partagent leur L2, et B n'y change rien (≈ 285 000). La
+co-simulation ne voit pas encore l'effet du lot (#518) ; le contrat `transfers_per_msg` attend
+des contrats sur un `scope` (#596).
+
 ### Plusieurs codes à la fois : `sim` sur un `scope`
 
 `cpu-lang sim examples/mpmd.cl -f pc` simule `pc` **et** les threads de son `scope` ensemble
