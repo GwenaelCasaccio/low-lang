@@ -104,3 +104,29 @@ def test_the_thread_number_is_named(tmp_path: Path) -> None:
     outcomes, diags, _ = testing.run(path, target="x86_64")
     assert not [d for d in diags if d.level is Level.ERROR], diags
     assert outcomes and all(o.ok for o in outcomes), outcomes
+
+
+@pytest.mark.parametrize("target", ["x86_64", pytest.param("aarch64", marks=needs_qemu)])
+def test_a_threaded_sum_is_the_same_each_run(target: str) -> None:
+    """#202: twenty runs of sum(..., threads = 4) over floats give the same bits; max too."""
+    outcomes, diags, _ = testing.run(EXAMPLES / "reduce.cl", target=target)
+    assert not [d for d in diags if d.level is Level.ERROR], diags
+    assert len(outcomes) == 2 and all(o.ok for o in outcomes), outcomes
+
+
+def test_each_thread_writes_its_result_on_its_own_line() -> None:
+    """No line moves between the worker threads (co-simulation): slot t is 64 bytes from slot t - 1."""
+    program, _ = sema.analyze(parser.parse((EXAMPLES / "reduce.cl").read_text(), base=EXAMPLES), target=X86_64)
+    fn = program.function("squares_4")
+    assert fn is not None
+    r = mpmd.simulate(program, fn, {"n": 4096}, GRACEMONT, mpmd_cores(GRACEMONT))
+    assert len(r.threads) == 5
+    assert all(t.transfers == 0 for t in r.threads[1:])
+
+
+def test_a_threaded_reduction_is_over_a_range_with_i_as_index() -> None:
+    head = "import std.thread\n\nfn g(a: ptr<u64>, n: u64) -> u64 {\n    var s: u64 = 0\n"
+    with pytest.raises(ParseError, match="seulement en indice"):
+        parser.parse(head + "    s = sum(i in 0..n, threads = 2) a[i] * i\n    return s\n}\n")
+    with pytest.raises(ParseError, match="entre 2 et 64"):
+        parser.parse(head + "    s = sum(i in 0..n, threads = 99) a[i]\n    return s\n}\n")
