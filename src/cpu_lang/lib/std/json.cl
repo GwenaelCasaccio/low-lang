@@ -130,7 +130,11 @@ fn _json_utf8(p: ptr<u8>) -> u64 for aarch64 {
     return m ^ 18446744073709551615
 }
 
-// Les positions des bits à 1, plus base, à partir de out ; l'adresse d'après
+// Les positions des bits à 1, plus base, à partir de out ; l'adresse d'après. Six écrites sans test,
+// puis deux par deux : un bloc de 64 o a souvent de 4 à 10 signes (apache : 25 % en ont 4, de 11 à 13 %
+// chacun de 6 à 10), et un seul seuil (8 d'abord, puis 4 par 4) se trompait au moins une fois sur cinq.
+// Des tests rapprochés se prédisent l'un l'autre : sur Gracemont, 939 000 sauts mal prédits sur apache
+// → 600 000, l'étape 1 à 1,10 de simdjson au lieu de 1,15 (Golden Cove : 1,04 → 1,01)
 @inline
 fn _json_write(bits0: u64, base: u64, out: ptr<u32>) -> ptr<u32> for x86_64 {
     if (bits0 == 0) {
@@ -140,53 +144,98 @@ fn _json_write(bits0: u64, base: u64, out: ptr<u32>) -> ptr<u32> for x86_64 {
     var bits: u64 = bits0
     var z: u64
     var y: u64
-    comptime for j in 0..8 {
+    comptime for j in 0..6 {
         tzcnt z, bits
         lea y, [bits - 1]
         and bits, y
         z = z + base
         out[j] = u32(z)
     }
-    if (count > 8) {
-        comptime for j in 8..12 {
+    if (count > 6) {
+        comptime for j in 6..8 {
             tzcnt z, bits
             lea y, [bits - 1]
             and bits, y
             z = z + base
             out[j] = u32(z)
         }
-        if (count > 12) {
-            comptime for j in 12..16 {
+        if (count > 8) {
+            comptime for j in 8..10 {
                 tzcnt z, bits
                 lea y, [bits - 1]
                 and bits, y
                 z = z + base
                 out[j] = u32(z)
             }
-            if (count > 16) {
-                comptime for j in 16..20 {
+            if (count > 10) {
+                comptime for j in 10..12 {
                     tzcnt z, bits
                     lea y, [bits - 1]
                     and bits, y
                     z = z + base
                     out[j] = u32(z)
                 }
-                if (count > 20) {
-                    comptime for j in 20..24 {
+                if (count > 12) {
+                    comptime for j in 12..14 {
                         tzcnt z, bits
                         lea y, [bits - 1]
                         and bits, y
                         z = z + base
                         out[j] = u32(z)
                     }
-                    var j: u64 = 24
-                    while (j < count) {
-                        tzcnt z, bits
-                        lea y, [bits - 1]
-                        and bits, y
-                        z = z + base
-                        out[j] = u32(z)
-                        j += 1
+                    if (count > 14) {
+                        comptime for j in 14..16 {
+                            tzcnt z, bits
+                            lea y, [bits - 1]
+                            and bits, y
+                            z = z + base
+                            out[j] = u32(z)
+                        }
+                        if (count > 16) {
+                            comptime for j in 16..18 {
+                                tzcnt z, bits
+                                lea y, [bits - 1]
+                                and bits, y
+                                z = z + base
+                                out[j] = u32(z)
+                            }
+                            if (count > 18) {
+                                comptime for j in 18..20 {
+                                    tzcnt z, bits
+                                    lea y, [bits - 1]
+                                    and bits, y
+                                    z = z + base
+                                    out[j] = u32(z)
+                                }
+                                if (count > 20) {
+                                    comptime for j in 20..22 {
+                                        tzcnt z, bits
+                                        lea y, [bits - 1]
+                                        and bits, y
+                                        z = z + base
+                                        out[j] = u32(z)
+                                    }
+                                    if (count > 22) {
+                                        comptime for j in 22..24 {
+                                            tzcnt z, bits
+                                            lea y, [bits - 1]
+                                            and bits, y
+                                            z = z + base
+                                            out[j] = u32(z)
+                                        }
+                                        var j: u64 = 24
+                                        while (j < count) {
+                                            tzcnt z, bits
+                                            lea y, [bits - 1]
+                                            and bits, y
+                                            z = z + base
+                                            out[j] = u32(z)
+                                            j += 1
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }

@@ -21,7 +21,7 @@
     0,
     120833
    ],
-   "hash": "c8cff55f415b71ab"
+   "hash": "e5a31471f0d6abae"
   },
   "_json_number": {
    "counts": [
@@ -36,14 +36,14 @@
     0,
     0
    ],
-   "hash": "2d688ec7d867343e"
+   "hash": "ccb6a8f549452d02"
   },
   "_json_put": {
    "counts": [
     120943,
     0
    ],
-   "hash": "9dae93a174476acb"
+   "hash": "3f9637969fb1c644"
   },
   "_json_real": {
    "counts": [
@@ -65,7 +65,7 @@
     645,
     0
    ],
-   "hash": "fae8de3fb942ba4f"
+   "hash": "cd875f92fe76d982"
   },
   "_json_string": {
    "counts": [
@@ -101,7 +101,7 @@
     31818,
     14148
    ],
-   "hash": "7e710adcabdb89b9"
+   "hash": "a40828403e904d35"
   },
   "_json_tape": {
    "counts": [
@@ -198,7 +198,7 @@
     16,
     0
    ],
-   "hash": "b859a85e7396742f"
+   "hash": "5d2af5eb01115e04"
   },
   "json_build": {
    "counts": [
@@ -209,14 +209,14 @@
     16,
     0
    ],
-   "hash": "347f969957830409"
+   "hash": "64c39b4fa9010f95"
   },
   "json_free": {
    "counts": [
     4,
     3
    ],
-   "hash": "499fc171ae6d1f8b"
+   "hash": "976c63f7dc89e73e"
   },
   "json_index": {
    "counts": [
@@ -234,13 +234,13 @@
     0,
     0
    ],
-   "hash": "98b3cdf6eedf4b27"
+   "hash": "abd0f47d7219288a"
   },
   "json_init": {
    "counts": [
     1
    ],
-   "hash": "730b50a1d862dc0c"
+   "hash": "b5583fa20610445e"
   },
   "json_parse": {
    "counts": [
@@ -248,7 +248,7 @@
     0,
     0
    ],
-   "hash": "3788cc2e858d0319"
+   "hash": "21e36dd171d7bfdb"
   },
   "json_reserve": {
    "counts": [
@@ -259,7 +259,7 @@
     0,
     0
    ],
-   "hash": "bbd75285faf0a9f2"
+   "hash": "28f32ded7914a310"
   }
  },
  "version": 1,
@@ -285,7 +285,7 @@
     0,
     120833
    ],
-   "hash": "3f1f84b90e4e3ac8"
+   "hash": "7b81eb4549c5ab53"
   },
   "_json_number": {
    "counts": [
@@ -300,14 +300,14 @@
     0,
     0
    ],
-   "hash": "2d688ec7d867343e"
+   "hash": "ccb6a8f549452d02"
   },
   "_json_put": {
    "counts": [
     81548,
     0
    ],
-   "hash": "9dae93a174476acb"
+   "hash": "3f9637969fb1c644"
   },
   "_json_real": {
    "counts": [
@@ -329,7 +329,7 @@
     645,
     0
    ],
-   "hash": "c7f26eae69d1d627"
+   "hash": "6a40dc3b839be392"
   },
   "_json_string": {
    "counts": [
@@ -365,7 +365,7 @@
     31818,
     14148
    ],
-   "hash": "5844a67b1a507f98"
+   "hash": "abd16c8b7ffb25c0"
   },
   "_json_tape": {
    "counts": [
@@ -462,7 +462,7 @@
     16,
     0
    ],
-   "hash": "4ef9fe84147afef7"
+   "hash": "22294e273e7049db"
   },
   "json_build": {
    "counts": [
@@ -473,14 +473,14 @@
     16,
     0
    ],
-   "hash": "347f969957830409"
+   "hash": "64c39b4fa9010f95"
   },
   "json_free": {
    "counts": [
     4,
     3
    ],
-   "hash": "499fc171ae6d1f8b"
+   "hash": "976c63f7dc89e73e"
   },
   "json_index": {
    "counts": [
@@ -488,7 +488,12 @@
     16,
     0,
     16,
+    6,
     5,
+    2,
+    0,
+    0,
+    0,
     0,
     0,
     0,
@@ -501,13 +506,13 @@
     0,
     0
    ],
-   "hash": "4b2d2ccb62a249d8"
+   "hash": "091c8eaab0d841ca"
   },
   "json_init": {
    "counts": [
     1
    ],
-   "hash": "730b50a1d862dc0c"
+   "hash": "b5583fa20610445e"
   },
   "json_parse": {
    "counts": [
@@ -515,7 +520,7 @@
     0,
     0
    ],
-   "hash": "3788cc2e858d0319"
+   "hash": "21e36dd171d7bfdb"
   },
   "json_reserve": {
    "counts": [
@@ -526,7 +531,7 @@
     0,
     0
    ],
-   "hash": "bbd75285faf0a9f2"
+   "hash": "28f32ded7914a310"
   }
  }
 }
