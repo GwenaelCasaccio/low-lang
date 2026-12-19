@@ -271,7 +271,10 @@ fn heap_churn(n: u64) -> u64 {
     heap_init_in(&h, ptr<u8>(&_CHURN[0]), 8192)
     var i: u64 = 0
     var s: u64 = 0
-    @expect(golden_cove: cycles_per_iter <= 10.5)
+    // Golden Cove : 12 simulés depuis que block partage le registre de p dans dealloc (plus de
+    // mov r11, rsi) : le simulateur suit alors [block] écrit par dealloc et relu par alloc au tour
+    // suivant, que la copie lui cachait (10 avant). Mesuré, rien n'a changé
+    @expect(golden_cove: cycles_per_iter <= 12.5)
     @expect(gracemont: cycles_per_iter <= 13.5)
     @expect(neoverse_n2: cycles_per_iter <= 11)
     while (i < n) {
