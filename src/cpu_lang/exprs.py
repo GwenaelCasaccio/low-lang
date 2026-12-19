@@ -4551,7 +4551,8 @@ class Lowerer:
             if e.fn == "fence":
                 if result is not None:
                     raise self.fail(f"'{stmt}': fence() ne rend rien")
-                self.raw("mfence")
+                if e.order == "seq_cst":  # fence(acquire / release): x86 keeps that order, nothing to emit
+                    self.raw("mfence")
                 return self.out
             if e.fn == "pause":  # a spin-wait loop: lets the other hyperthread run, saves power
                 if result is not None:
