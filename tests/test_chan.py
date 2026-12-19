@@ -46,6 +46,6 @@ def test_the_positions_are_published_once_a_batch() -> None:
 
 
 def test_n_is_a_power_of_two() -> None:
-    src = "import std.chan\n\ntest \"t\" {\n    var c: Chan<u64, 12, 4>\n    chan_init(u64, 12, 4, &c)\n}\n"
+    src = 'import std.chan\n\ntest "t" {\n    var c: Chan<u64, 12, 4>\n    chan_init(u64, 12, 4, &c)\n}\n'
     with pytest.raises(ParseError, match="N est une puissance de 2"):
         sema.analyze(parser.parse(src, base=STD.parent), target=X86_64)
