@@ -13,8 +13,8 @@ receives a local address anywhere holds it everywhere.
 A local address stored where it outlives the frame is an error too (#80): in a global, or through
 a pointer that may point out of the frame (a parameter, memory of the heap, a pointer of unknown
 origin). Stored in a local variable, a local array or struct, or through a pointer into the frame,
-it stays in it. Turned into an integer first (`u64(&x)`, how a spawn gives its arguments, joined
-before the return), it is not followed.
+it stays in it; `u64(&x)` is the same address. The one exception is the block a spawn's arguments
+are written into (threads.py): its scope joins the thread before the frame goes.
 
 Not followed: an address loaded back from memory, one computed from a u64 variable, the results of
 extern functions and of indirect calls."""
@@ -22,12 +22,15 @@ extern functions and of indirect calls."""
 from __future__ import annotations
 
 import dataclasses
+import re
 from dataclasses import dataclass, field
 from typing import Any
 
 from cpu_lang import exprs
 from cpu_lang import syntax as s
 from cpu_lang.structcalls import RET
+
+_SPAWN_BLOCK = re.compile(r"spawn\d+\.t")  # the block threads.py fills with a spawn's arguments
 
 type Origins = frozenset[str]  # "t": the local t of this function ; "@p": what its parameter p points to
 type Summary = dict[int, frozenset[int]]  # result k -> the parameters it may come from (OUT: ret_out)
@@ -159,8 +162,8 @@ class _Body:
             if not isinstance(st, s.Assign) or st.op or isinstance(st.target, s.Values):
                 continue
             value = st.value
-            if isinstance(value, s.Convert) and not _pointer(value.kind):
-                continue  # u64(&x): an integer, written so (a thread's argument, joined before the return)
+            if isinstance(st.target, s.Index) and _SPAWN_BLOCK.fullmatch(st.target.base):
+                continue  # a thread's arguments (threads.py): its scope joins it before the frame goes
             name = _local(self._result(value, 0) if isinstance(value, s.FnCall) else self.origins(value))
             if name is None:
                 continue

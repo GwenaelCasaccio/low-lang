@@ -329,6 +329,7 @@ def _stores(body: str, target: str) -> list[str]:
         ("r[0].p = w.p", "que pointe le paramètre r"),
         ("r[0] = w", "que pointe le paramètre r"),
         ("var m: ptr<ptr<u64>> = ptr<ptr<u64>>(i) ; m[0] = &t[2]", "que pointe m (hors du cadre)"),
+        ("var n: ptr<u64> = ptr<u64>(out) ; n[0] = u64(&t[1])", "que pointe le paramètre out"),
     ],
 )
 def test_a_local_address_is_not_stored_where_it_outlives_the_frame(body: str, where: str, target: str) -> None:
