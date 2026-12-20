@@ -355,9 +355,17 @@ class _Hoister:
         """select(c, x, y) on variables and constants: the rest is computed before, both values."""
         pick, test = e.rhs, self.calls(e.lhs, line, out)
         assert isinstance(pick, s.BinOp) and isinstance(test, s.BinOp)
-        lanes = self.kinds.of_field(pick.lhs) or self.kinds.of_field(pick.rhs) or kind
+        literal = (s.Imm, s.FloatLit)
+        values = [self.kinds.of_field(x) for x in (pick.lhs, pick.rhs) if not isinstance(x, literal)]
+        lanes = next((k for k in values if k), kind)  # a constant has no type of its own: 104.0 is an f32 here
+        known = [self.kinds.of_field(x) for x in (test.lhs, test.rhs) if not isinstance(x, literal)]
+        if test.op in s.COMPARISONS and any(k in ("f32", "f64") for k in known):  # x < 1.5, x: f32
+            other = next(k for k in known if k in ("f32", "f64"))
+            test = s.BinOp(
+                test.op,
+                *(self.held(x, other, line, out) if isinstance(x, literal) else x for x in (test.lhs, test.rhs)),
+            )
         if re.fullmatch(s.FLOAT_LANES, lanes) and test.op in s.COMPARISONS:  # #381: vblendv, fcsel, bit
-            known = [self.kinds.of_field(x) for x in (test.lhs, test.rhs) if not isinstance(x, (s.Imm, s.FloatLit))]
             compared = next((k for k in known if k), lanes.replace("i64", "f64").replace("i32", "f32"))
             sides: list[s.Expr] = [  # a constant takes the type of the other side (x < 0.0, x: f64x4)
                 x if isinstance(x, s.Name) else self.held(x, compared, line, out) for x in (test.lhs, test.rhs)
