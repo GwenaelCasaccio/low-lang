@@ -7,7 +7,7 @@ exactly: a register for the whole function (`DW_OP_reg`), or a slot of the frame
 (`[rsp + k]` after the prologue: `DW_OP_breg7`). Described as C, so that gdb evaluates
 `print m->slots[i].value` or `print buf[3]`.
 
-Limits (said in the README): a register shared by two variables whose lives do not overlap
+Limits (said in docs/reference-fr.md): a register shared by two variables whose lives do not overlap
 shows the value of the one that is live; in the prologue (before the copies and the pushes)
 a variable is not yet in its place; vectors (f32x8...) are not described.
 """

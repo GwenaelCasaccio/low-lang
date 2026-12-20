@@ -574,12 +574,17 @@ class A64Machine(_Machine):
             case _ if m in _FLOAT:
                 a, b = self.fvalue(ops[1]), self.fvalue(ops[2])
                 result = None if a is None or b is None else _FLOAT[m](a, b)
+            case "fcsel":  # #381
+                label = ops[3]
+                assert isinstance(label, LabelOp)
+                held = self.cond(label.label)
+                result = None if held is None else self.fvalue(ops[1] if held else ops[2])
             case "fsqrt" | "frintm" | "frintp" | "frintn" | "frintz":  # #631
                 f = self.fvalue(ops[1])
                 result = None if f is None else _UNARY[m](f) if math.isfinite(f) else f
             case "fmadd":  # #631: a * b + c, one rounding
-                a, b, c = (self.fvalue(o) for o in ops[1:4])
-                result = None if a is None or b is None or c is None else math.fma(a, b, c)
+                a, b, z = (self.fvalue(o) for o in ops[1:4])
+                result = None if a is None or b is None or z is None else math.fma(a, b, z)
             case _:
                 raise InterpError(f"ligne {instr.line}: « {instr.source} » non suivi par l'interpréteur aarch64")
         if result is not None and single:
