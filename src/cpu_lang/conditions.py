@@ -309,6 +309,9 @@ class _Hoister:
                         self.errors.append((line, msg))
                     return s.Imm(0)  # reported: nothing more to say about it
                 return self.named(call, "u64", line, out)
+            case s.BinOp("select", _, s.BinOp(lhs=s.Imm() | s.FloatLit(), rhs=s.Imm() | s.FloatLit())) if want:
+                chosen = self.select(e, want, line, out)  # two constants: the type they are wanted in
+                return chosen if top else self.named(chosen, want, line, out)
             case s.BinOp("select", _, pick):
                 kind = wider(self.kinds.of(pick), want) or "u64"
                 chosen = self.select(e, kind, line, out)
