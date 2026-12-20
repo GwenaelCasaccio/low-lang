@@ -31,6 +31,10 @@
 // MAP_NORESERVE ne compte pas ; une limite RLIMIT_AS trop basse), sstack_alloc rend None et
 // sstack_alloc_or_exit le dit sur stderr.
 //
+// Sûreté (#372) : ce qui vient de la seconde pile ne survit pas à son bloc. Ni en mémoire, ni
+// dans une globale, ni dans une variable d'un bloc extérieur, ni rendu au-delà, vérifié à la
+// compilation. Une fonction qui prend sans ouvrir de bloc le déclare : -> slice<u8 in sstack>.
+//
 // Limite : la seconde pile d'un thread fini n'est pas rendue au noyau.
 
 import std.sys
@@ -96,7 +100,7 @@ fn sstack_bytes(n: u64, comptime align: u64) -> u64 {
 
 // n éléments de T, alignés sur align_of(T). None : la seconde pile est pleine.
 @inline
-fn sstack_alloc(comptime T: type, n: u64) -> Option<ptr<T>> {
+fn sstack_alloc(comptime T: type, n: u64) -> Option<ptr<T in sstack>> {
     comptime if (size_of(T) > 1) {
         if (n > SSTACK_BYTES / size_of(T)) {                  // n * size_of(T) ne déborde pas
             return Option.None
@@ -119,8 +123,8 @@ fn _sstack_full() {
 }
 
 @inline
-fn sstack_alloc_or_exit(comptime T: type, n: u64) -> ptr<T> {
-    var o: Option<ptr<T>> = sstack_alloc(T, n)
+fn sstack_alloc_or_exit(comptime T: type, n: u64) -> ptr<T in sstack> {
+    var o: Option<ptr<T in sstack>> = sstack_alloc(T, n)
     @cold
     if (o.tag == Option.None) {
         _sstack_full()
@@ -180,7 +184,7 @@ fn sstack_used() -> u64 {
 }
 
 // Le texte en majuscules (ASCII), pris sur la seconde pile : à libérer par le bloc de l'appelant.
-fn _upper(t: slice<u8>) -> slice<u8> {
+fn _upper(t: slice<u8>) -> slice<u8 in sstack> {
     var p: ptr<u8> = sstack_alloc_or_exit(u8, t.len)
     for (var i: u64 = 0; i < t.len; i += 1) {
         var c: u8 = t[i]
