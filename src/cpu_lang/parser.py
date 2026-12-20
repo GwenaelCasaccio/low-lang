@@ -1930,6 +1930,7 @@ def expand_module(module: s.Module, machine: variants.Machine | None = None) -> 
         fieldloops,
         generators,
         generics,
+        inits,
         memunions,
         narrow,
         pointers,
@@ -1951,6 +1952,7 @@ def expand_module(module: s.Module, machine: variants.Machine | None = None) -> 
         module = generics.instantiate(module, frozenset(exprs.TYPES))  # first: then only functions
         module = distinct.resolve(module)  # what follows sees only the base types
         pointers.check(module)  # p + k: refused, in bytes or in elements
+        inits.check(module)  # a local array or struct read before written: refused (#81)
         narrow.check(module)  # (x + x) >> 1 in u8: refused when the bits lost are read
         module = enums.resolve(module)  # before the folding: match arms still name their variants
         module = settle(answered(module))  # comptime W = 8 * size_of(T), [u8; N * 2]: known from here on
@@ -1962,7 +1964,7 @@ def expand_module(module: s.Module, machine: variants.Machine | None = None) -> 
     except (
         ComptimeError, distinct.DistinctError, generics.GenericError, regunions.RegUnionError,
         borrows.BorrowError, bindings.BindingError, generators.GeneratorError, pointers.PointerError,
-        narrow.NarrowError, evaluate.EvaluationError,
+        narrow.NarrowError, evaluate.EvaluationError, inits.InitError,
     ) as e:  # fmt: skip
         raise ParseError(str(e), e.line, 1) from None
 

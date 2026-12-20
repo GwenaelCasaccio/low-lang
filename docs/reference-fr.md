@@ -2621,6 +2621,42 @@ part la porte partout. Ce qui échappe encore : une adresse rangée en mémoire 
 à travers un pointeur), recalculée depuis une variable `u64`, ou rendue par une fonction externe ou
 un appel indirect.
 
+### Un tableau ou une struct locale est écrit avant d'être lu
+
+Une struct ou un tableau local vaut ce qu'il restait sur la pile tant que rien n'y est rangé. Le
+lire d'abord est une erreur, à la compilation, sans instruction en plus (`inits.py`, #81) :
+
+```
+struct P {
+    x: u64
+    y: u64
+}
+
+fn f(n: u64) -> u64 {
+    var p: P
+    if (n > 3) {
+        p.x = n
+    }
+    return p.x    // erreur : p.x est lu sans avoir été écrit sur tous les chemins avant
+}
+```
+
+- **Une struct** : chaque champ est écrit sur tous les chemins avant d'être lu. `p.x = 1` écrit
+  x, `p.q.a = 1` écrit q, `p = q` et `var p: P = f()` les écrivent tous. Un `if` sans `else`, une
+  boucle qui peut ne pas tourner, un bras de `match` : ce qu'un chemin n'écrit pas n'est pas écrit
+  après eux.
+- **Un tableau** : une lecture de `t[i]` demande qu'un élément ait été écrit sur un chemin avant
+  elle (les indices ne sont pas suivis : `t[0] = 1` puis `t[3]` passe), ou plus loin dans la même
+  boucle (pour le tour suivant). Un champ écrit à travers un élément (`p.data[i] = v`) suit la
+  même règle.
+- **L'adresse donnée** (`&p`, `&t[2]`, `p` ou `t` passés entiers, une tranche `t[0..n]`) vaut
+  écriture : l'appelé peut la remplir. Une étiquette aussi (un `goto` peut venir de partout), et
+  une instruction d'assembleur qui nomme la variable.
+
+Une union (`Option`, `Result`) n'est pas suivie : ses variantes partagent une place. Un scalaire
+lu avant d'être écrit reste l'avertissement des registres (`'x' est lu avant d'avoir reçu une
+valeur`).
+
 ### `return tail f(x)` : l'appel terminal, écrit et vérifié
 
 `return tail f(x)` dit que l'appel est le dernier acte de la fonction. Le compilateur le

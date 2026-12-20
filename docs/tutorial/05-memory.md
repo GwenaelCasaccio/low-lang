@@ -873,4 +873,72 @@ This is a cheap check, not a full proof. An address stored into memory (a global
 pointer), rebuilt from a `u64`, or returned by an external function or an indirect call is
 not followed.
 
+## A local array or struct is written before it is read
+
+A local array or struct holds whatever was on the stack until something is stored in it.
+Reading it first is an error, checked at compile time, with no instruction added:
+
+```cl-error
+struct P {
+    x: u64
+    y: u64
+}
+
+fn f(n: u64) -> u64 {
+    var p: P
+    if (n > 3) {
+        p.x = n
+    }
+    return p.x
+}
+```
+
+```text
+erreur: p.x est lu sans avoir été écrit sur tous les chemins avant (var p: P, ligne 7)
+```
+
+("p.x is read without having been written on every path before.") A field must be written on
+**every** path: an `if` without `else`, a loop that may not run, one arm of a `match` are not
+enough. Write it on both sides, or before:
+
+```cl
+struct P {
+    x: u64
+    y: u64
+}
+
+fn f(n: u64) -> u64 {
+    var p: P
+    p.x = 1
+    if (n > 3) {
+        p.x = n
+    }
+    p.y = p.x * 2
+    return p.y
+}
+```
+
+An array is looser, since indices are not followed: some element must be written on some path
+before the read, or later in the same loop (for the next turn). A loop that fills it is enough:
+
+```cl
+fn squares(k: u64) -> u64 {
+    var t: [u64; 8]
+    for (var i: u64 = 0; i < 8; i += 1) {
+        t[i] = i * i
+    }
+    return t[k & 7]
+}
+```
+
+```cl-error
+fn f(k: u64) -> u64 {
+    var t: [u64; 8]
+    return t[k & 7]
+}
+```
+
+Giving the address away (`&p`, `fill(t, 8)`, a slice `t[0..n]`) counts as a write: the callee
+may fill it. A field written through an element (`p.data[i] = v`) follows the array rule.
+
 Next: [6. Types for safety](06-types-for-safety.md)
