@@ -25,7 +25,8 @@ REDUCTIONS = ("sum", "max", "min", "count")
 SEARCHES = ("find", "any", "all")
 ITERATOR_ONLY = (*SEARCHES, "fold", "compact")
 CONVERSIONS = frozenset({"u8", "u16", "u32", "u64", "i8", "i16", "i32", "i64", "bool", "f32", "f64"})
-BUILTINS = ("hsum", "hmax", "hmin", "splat", "popcount", "mask")  # one argument, fixed instructions (exprs.py)
+# one argument, fixed instructions (exprs.py); sqrt ... trunc: #631
+BUILTINS = ("hsum", "hmax", "hmin", "splat", "popcount", "mask", *sorted(s.FLOAT_UNARY))
 
 
 @dataclass(frozen=True)
@@ -1416,6 +1417,8 @@ class _ToSyntax(Transformer[Token, s.Module]):
                 meta.line,
                 meta.column,
             )
+        if str(name) == "fma" and len(args) == 3:  # #631: a * b + c, one rounding, on both targets
+            return s.BinOp("fma", s.BinOp("*", args[0], args[1]), args[2])
         if str(name) in BUILTINS:
             if len(args) != 1:
                 raise ParseError(f"'{name}' prend un argument", meta.line, meta.column)
