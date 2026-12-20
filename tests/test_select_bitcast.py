@@ -63,8 +63,7 @@ fn twice(a: ptr<f64>, n: u64) for aarch64 {
         var z: f64x2 = splat(0.0)
         var w: f64x2 = select(v < z, z, v)
         var k: i64x2 = bitcast(w)
-        var one: i64x2 = splat(4503599627370496)
-        var q: i64x2 = k + one
+        var q: i64x2 = k + 4503599627370496       // dup de la constante
         var u: f64x2 = bitcast(q)
         a[i] = u
     }
