@@ -24,6 +24,7 @@ const PROT_NONE = 0
 const MAP_PRIVATE = 2
 const MAP_FIXED = 16
 const MAP_ANONYMOUS = 32
+const MAP_NORESERVE = 16384        // x86-64 et aarch64 : des adresses, la RAM vient page par page
 const MREMAP_MAYMOVE = 1
 const SEEK_SET = 0
 const SEEK_END = 2

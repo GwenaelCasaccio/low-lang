@@ -30,6 +30,7 @@ from __future__ import annotations
 import dataclasses
 from collections.abc import Callable
 from dataclasses import dataclass, field, is_dataclass
+from typing import get_args
 
 from cpu_lang import syntax as s
 from cpu_lang.ir import Diagnostic, Level
@@ -534,8 +535,13 @@ def _renamed[T](node: T, names: dict[str, str]) -> T:
             new = _renamed(value, names)
             if new is not value:
                 changes[fld.name] = new
-        return dataclasses.replace(node, **changes) if changes else node
+        # a statement is a new object in each copy even when nothing in it is renamed: the passes
+        # after key what they learn per statement by its id (the saves around a @cold call...)
+        return dataclasses.replace(node, **changes) if changes or isinstance(node, _STATEMENTS) else node
     return node
+
+
+_STATEMENTS = get_args(s.Stmt.__value__)
 
 
 def _is_register(kind: str) -> bool:

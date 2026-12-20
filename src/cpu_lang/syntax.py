@@ -428,6 +428,16 @@ class Cond:
     def __str__(self) -> str:
         return f"{'signed ' if self.signed else ''}{self.lhs} {self.op} {self.rhs}"
 
+    @property
+    def always(self) -> bool:
+        """`1 == 1`: the block of its own of a scope, a sstack, a comptime if (threads._block)."""
+        return (
+            isinstance(self.lhs, Imm)
+            and isinstance(self.rhs, Imm)
+            and self.op == "=="
+            and self.lhs.value == self.rhs.value
+        )
+
 
 @dataclass(frozen=True)
 class BoolOp:
@@ -909,6 +919,20 @@ class Scope:
 
 
 @dataclass(frozen=True)
+class SStack:
+    """`sstack { ... }`: the top of the thread's second stack marked at the entry, taken back at
+    each exit of the block (#370). Rewritten by sstacks.py into a mark and a defer, before the
+    defers: no other pass sees it."""
+
+    body: tuple[Stmt, ...]
+    line: int
+    end: int
+
+    def __str__(self) -> str:
+        return "sstack"
+
+
+@dataclass(frozen=True)
 class Spawn:
     """`spawn(stack = 65536) f(a, &x)`: f runs in a thread of its own, joined at the end of the
     enclosing scope (threads.py)."""
@@ -999,6 +1023,7 @@ type Stmt = (
     | BoundsMode
     | Defer
     | Scope
+    | SStack
     | Spawn
 )
 

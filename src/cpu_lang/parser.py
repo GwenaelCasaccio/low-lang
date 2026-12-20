@@ -866,6 +866,9 @@ class _ToSyntax(Transformer[Token, s.Module]):
             raise ParseError("barrier(...) @tree(k, id) : des groupes de 2 au moins", meta.line, meta.column)
         return s.CallStmt(s.FnCall("barrier_tree", (s.Ref(cell), n, k, me)), meta.line)
 
+    def sstack_stmt(self, meta: Meta, ch: list[Any]) -> s.SStack:
+        return s.SStack(ch[0], meta.line, meta.end_line)
+
     def scope_stmt(self, meta: Meta, ch: list[Any]) -> s.Scope:
         """`@expect(transfers_per_msg <= 0.2, per = n)` before it (#596): checked on the co-simulation."""
         expects = tuple(c for c in ch if isinstance(c, s.Expect))

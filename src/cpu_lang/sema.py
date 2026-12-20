@@ -837,6 +837,8 @@ def _lower_if(fn: _Fn, stmt: s.If) -> list[IrNode]:
     k = fn.if_count
     fn.if_count += 1
     else_label, end_label = f".L{fn.name}_else{k}", f".L{fn.name}_endif{k}"
+    if isinstance(stmt.cond, s.Cond) and stmt.cond.always and not stmt.orelse and not stmt.cold:
+        return [*_lower_block(fn, stmt.then), IrLabel(end_label)]  # a block of its own: no test
     c = normalize(stmt.cond)
     if stmt.profile is not None and not isinstance(c, s.Cond):
         fn.error(stmt.line, "@branch s'applique à une comparaison simple (pas à && / ||)")
