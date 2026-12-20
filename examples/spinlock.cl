@@ -3,19 +3,21 @@
 // la sortie rend 0 et ne réveille (wake) que s'il y avait 2. N est écrit : aucune heuristique ne
 // le choisit à ta place.
 //
-// Trois threads × 5000 prises (i7-1260P, cycles par appel, médianes ; écart du modèle : #518 ;
-// un pause coûte ses cycles mesurés depuis #196) :
+// Trois threads × 5000 prises (i7-1260P, cycles par appel, médianes ; un pause coûte ses cycles
+// mesurés depuis #196 ; une demande de ligne atteint son détenteur un demi-transfert plus tard
+// depuis #594) :
 //
-//                              simulé      mesuré    écart
-//   three, @spin(100), P      1 158 509   2 320 000   −50 %
-//   three, @spin(100), E      2 651 634   2 550 000    +4 %
-//   three_sleep, @spin(0), P  2 046 281   2 250 000    −9 %
-//   three_sleep, @spin(0), E    616 882   2 120 000   −71 %
+//                              simulé      mesuré    écart   (avant #594)
+//   three, @spin(100), P      2 322 167   2 320 025    +0 %    −50 %
+//   three, @spin(100), E      3 140 560   2 806 454   +12 %     +4 %
+//   three_sleep, @spin(0), P  2 529 183   2 109 710   +20 %     −9 %
+//   three_sleep, @spin(0), E  2 664 922   2 148 056   +24 %    −71 %
 //
-// Tourner gagne ici : la section est courte, le verrou revient vite. Dormir tout de suite coûte
-// un appel système à chaque passage disputé, et le thread réveillé remet la cellule à 2, ce qui
-// fait refaire un wake à la sortie suivante (un convoi). Sur le P-core, 100 pause durent 16 500
-// cycles : la co-simulation fait dormir les threads plus tôt que la machine.
+// Le thread qui rend le verrou le reprend presque toujours, la ligne encore dans son cache : sur
+// la machine, 3 à 10 % des prises seulement changent de thread (bench/coherence/pingpong.c),
+// et dormir tout de suite ne coûte guère plus que tourner. La co-simulation le reprend plus
+// souvent encore (moins de 1 % de changements) ; ce qui coûte, c'est la ligne du verrou que
+// ceux qui attendent relisent à chaque sortie.
 
 import std.thread
 

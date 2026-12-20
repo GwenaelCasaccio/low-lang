@@ -13,14 +13,17 @@
 //                                 simulé      mesuré    écart
 //   pass_4, un passage, E-cores      634         664      −5 %
 //   pass_4, un passage, P-cores      737         866     −15 %
-//   meet_2, 2000 passages, E     724 710     646 047     +12 %
-//   meet_4, 2000 passages, E     890 166   3 001 060     −70 %
-//   meet_8, 2000 passages, E   1 167 332   4 424 053     −74 %
-//   meet_2, 2000 passages, P     916 941     567 558     +62 %
-//   meet_4, 2000 passages, P     900 927   1 793 870     −50 %
+//   meet_2, 2000 passages, E     502 707     631 141     −20 %
+//   meet_4, 2000 passages, E   1 264 890   1 946 238     −35 %
+//   meet_8, 2000 passages, E   3 662 867   4 468 693     −18 %
+//   meet_2, 2000 passages, P     651 441     446 215     +46 %
+//   meet_4, 2000 passages, P   1 298 570   1 735 935     −25 %
 //
-// La co-simulation (meet_N) ne fait pas encore payer la chaîne : elle laisse les arrivées se
-// recouvrir (#594). 16 cœurs d'un même type n'existent pas sur un i7-1260P (8 E-cores, 4 P-cores).
+// La co-simulation (meet_N) fait payer la chaîne depuis #594 : la ligne sert une demande à la
+// fois, et ceux qui attendent relisent leur copie invalidée à chaque arrivée (−70 % à 4 E-cores
+// avant). Un transfert y coûte 100 cycles partout ; un banc de ping-pong en mesure ≈ 80 entre
+// deux P-cores, ≈ 105 entre deux E-cores d'un module, ≈ 67 entre deux modules. 16 cœurs d'un
+// même type n'existent pas sur un i7-1260P (8 E-cores, 4 P-cores).
 //
 // tree2_8, tree4_8 : la barrière en arbre (#599), barrier(b[0], n) @tree(k, id), à 8 threads.
 

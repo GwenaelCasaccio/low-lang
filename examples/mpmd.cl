@@ -11,8 +11,8 @@
 // par appel, threads compris :
 //
 //                       simulé      mesuré     écart
-//   pc  (P-cores)        454 511    250 000   +82 %
-//   pc  (E-cores)        506 413    187 000   +171 %
+//   pc  (P-cores)        368 576    250 000   +47 %
+//   pc  (E-cores)        420 311    187 000   +125 %
 //   pp  (P-cores)        499 675    688 000   −27 %
 //   pp  (E-cores)        551 011  1 058 000   −48 %
 //

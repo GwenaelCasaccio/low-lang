@@ -68,9 +68,9 @@ def test_the_tree_barrier_refuses(args: str, message: str) -> None:
         parser.parse(source)
 
 
-def test_the_tree_barrier_runs_in_the_co_simulation() -> None:
-    """Measured, the tree is 1.48x faster at 8 E-cores; the co-simulation, which lets the flat
-    barrier's arrivals overlap (#594), sees them about equal: the tree must not cost more."""
+def test_the_tree_barrier_is_cheaper_in_the_co_simulation() -> None:
+    """Measured, the tree is 1.48x faster at 8 E-cores. Since #594 the co-simulation makes the
+    flat barrier's arrivals a chain on its one line, and sees the gain (about 2x)."""
     from cpu_lang.bench import mpmd_cores
     from cpu_lang.sim import mpmd
 
@@ -80,5 +80,5 @@ def test_the_tree_barrier_runs_in_the_co_simulation() -> None:
     for name in ("meet_8", "tree4_8"):
         fn = program.function(name)
         assert fn is not None
-        cycles[name] = mpmd.simulate(program, fn, {"n": 100}, GRACEMONT, mpmd_cores(GRACEMONT)).cycles
-    assert cycles["tree4_8"] < 1.2 * cycles["meet_8"], cycles
+        cycles[name] = mpmd.simulate(program, fn, {"n": 200}, GRACEMONT, mpmd_cores(GRACEMONT)).cycles
+    assert cycles["tree4_8"] < 0.8 * cycles["meet_8"], cycles

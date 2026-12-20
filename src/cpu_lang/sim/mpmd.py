@@ -27,7 +27,7 @@ from typing import Protocol
 
 from cpu_lang import isa
 from cpu_lang.ir import IrFunction, IrInstr, LabelOp, Program, RegOp
-from cpu_lang.sim.cache import Coherence
+from cpu_lang.sim.cache import LINE, Coherence
 from cpu_lang.sim.code import is_indirect_call
 from cpu_lang.sim.interp import MASK, STACK_TOP, TLS_BASE, TLS_STRIDE, InterpError, _label, _Machine, setup
 from cpu_lang.sim.memory import STACK_FLOOR, is_locked
@@ -119,6 +119,7 @@ class _Thread:
         self.asleep: int | None = None  # the cell it waits on (wait), until a wake
         self.run = ThreadRun(name.removeprefix("__spawn_"), ua.name, clock)
         self.cost = 1.0 / ua.issue_width
+        self.asked = False  # #594: its request for a line is on its way to the core holding it
 
     @property
     def blocked(self) -> bool:
@@ -133,6 +134,7 @@ class _Thread:
         m = instr.mnemonic
         self.run.instructions += 1
         before, cost, waited = self.clock, self.cost, 0.0
+        held: list[int] = []  # the lines a locked operation holds until it ends (#594)
         nxt = self.pc + 1
         if instr.table is not None:
             nxt = self.labels[self.machine.table_target(instr)]
@@ -177,19 +179,48 @@ class _Thread:
                 f"{self.run.function}, ligne {instr.line} : appel système exécuté (le noyau n'est pas simulé)"
             )
         else:
+            # #594: a line held by another core is read (or taken) when the request reaches that
+            # core, half a transfer later, not when it leaves: meanwhile the holder goes on (it
+            # takes back the lock it just released, the line still in its cache)
+            if not self.asked and self._asks(instr):
+                self.asked = True
+                self.clock += self.ua.coherence_latency / 2
+                self.run.mark(before, self.clock, "line")
+                self.run.waited += self.ua.coherence_latency / 2
+                self.run.instructions -= 1
+                return
+            half = self.asked
+            self.asked = False
             atomic = instr.atomic or is_locked(instr)
             fetched = False
+            counted = False
             for address, size, store in self.machine.accesses_of(instr):
                 if address >= STACK_FLOOR:
                     continue  # its own stack
                 got, _ = self.sim.coherence.access(self.core, address, size, store, atomic)
+                line = address // LINE
+                copies = self.sim.copies.setdefault(line, {self.core})
+                # a copy invalidated by another core's store is fetched again: the spinning
+                # readers of a barrier queue on the line, behind and before the next arrival
+                again = self.core not in copies if not store else copies != {self.core}
+                if store:
+                    copies.clear()
+                copies.add(self.core)
+                if store and is_locked(instr):
+                    held.append(line)
                 # the line comes from the core that wrote it ; a locked operation also waits for
                 # the other copies to be invalidated (its RFO: it cannot finish without the line,
                 # where a plain store leaves that to the store buffer). Once per instruction (#196)
-                if got and not fetched and (not store or is_locked(instr)):
+                if got and not counted and (not store or is_locked(instr)):
+                    counted = True
+                    self.run.transfers += 1  # a line modified by another core (HITM), as master counts it
+                if (got or again) and not fetched and (not store or is_locked(instr)):
                     fetched = True
-                    waited += self.ua.coherence_latency
-                    self.run.transfers += 1
+                    rest = self.ua.coherence_latency / 2 if half else self.ua.coherence_latency
+                    start = max(before, self.sim.line_free.get(line, 0.0))
+                    end = start + rest
+                    self.sim.line_free[line] = end  # the line serves one request at a time
+                    waited += end - before
             if is_locked(instr) or m in FENCES:
                 self.run.locked += 1
                 found = self.ua.cost(m, "m", 64)
@@ -200,10 +231,31 @@ class _Thread:
                 self.sim.schedule.spun(self.sim.threads.index(self))
             self.machine.execute(instr)
         self.clock = before + cost + waited
+        for line in held:
+            self.sim.line_free[line] = max(self.sim.line_free.get(line, 0.0), self.clock)
         self.run.waited += waited
         self.run.mark(before, before + cost, "run")
         self.run.mark(before + cost, self.clock, "line")
         self.pc = nxt
+
+    def _asks(self, instr: IrInstr) -> bool:
+        """instr needs a line another core holds: a load of a line modified there, a locked
+        operation on a line others have a copy of (the same test as Coherence.access)."""
+        locked = is_locked(instr)
+        c = self.sim.coherence
+        for address, _, store in self.machine.accesses_of(instr):
+            if address >= STACK_FLOOR or (store and not locked):
+                continue
+            line = address // LINE
+            owner = c.modified.get(line)
+            if owner is not None and owner != self.core:
+                return True
+            if store and c.sharers.get(line, set()) - {self.core}:
+                return True
+            copies = self.sim.copies.get(line)
+            if copies is not None and (self.core not in copies if not store else copies != {self.core}):
+                return True  # its copy was invalidated, or others have one
+        return False
 
     def finish(self) -> None:
         self.done = True
@@ -216,6 +268,10 @@ class _Sim:
         self.coherence = Coherence()
         self.threads: list[_Thread] = []
         self.blocks: dict[int, tuple[str, int]] = {}  # thread_make's block -> (function, pin kind)
+        # #594: line -> when it can serve the next request (one at a time: a transfer, or a
+        # locked operation until it ends); line -> the cores holding a valid copy
+        self.line_free: dict[int, float] = {}
+        self.copies: dict[int, set[int]] = {}
         self.scopes: dict[int, int] = {}  # join line -> lines received by the threads it joined (#596)
         self.schedule: Scheduler | None = None
 
