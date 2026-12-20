@@ -3560,7 +3560,47 @@ vecteur : `fmov d16, x9`, `cnt v16.8b, v16.8b` (les bits de chaque octet), `addv
 mesurés (`fmov` d'un registre général : M0, 3 c). Un entier plus étroit (`u8`) est refusé :
 `popcount(u64(x))` l'écrit. L'interpréteur du simulateur calcule le résultat sur les deux
 cibles : un branchement sur la parité de `popcount` est prédit comme sur la machine. Sur un
-masque (`f32x8`), `popcount(m)` compte toujours les voies (voir `count`).
+masque (`f32x8`), `popcount(m)` compte toujours les voies (voir `count`). Sur aarch64, un masque
+(`f32x4`, `f64x2`) se compte par `addv` / `addp` (chaque voie vaut 0 ou -1), `fmov`, puis
+`sub x, xzr, x` : pas de `movemask` sur NEON.
+
+### Mathématiques : `std.math`
+
+| fonction | précision | en voies |
+|---|---|---|
+| `exp(T, x)`, `exp_all(T, dst, a, n)` | au plus 1 ULP (f32 : mesuré sur les 2³² valeurs) | `f32x8` / `f64x4` (aarch64 : `f32x4` / `f64x2`) |
+| `log(T, x)`, `log_all` | au plus 1 ULP (f32 : les 2³² valeurs) | idem |
+| `sin(T, x)`, `cos(T, x)`, `sin_all`, `cos_all` | au plus 1 ULP sur tous les f64, grands arguments compris | f64 ; f32 un par un, calculé en f64 |
+| `tanh(T, x)`, `tanh_all` | au plus 1 ULP | f64 ; f32 calculé en f64 |
+| `exp_fast(T, x)`, `exp_fast_all` | au plus 3 ULP, x dans [-708, 709] ([-87, 88] en f32) ; NaN non défini | comme `exp` |
+
+`T` est `f32` ou `f64`. Rien n'appelle la libm : un seul noyau générique par fonction, écrit sur
+`V` (`f64`, `f64x4`, `f64x2`...) avec `fma`, `select` et `bitcast`.
+- **exp** : `x = k ln 2 + r`. k sort des bits bas de `fma(x, 1/ln 2, 1,5·2⁵²)`. ln 2 est coupé en deux (Cody et Waite) et r garde son reste. Polynôme de Taylor de degré 13 (7 en f32). `1 + r` est ajouté sans perte (Fast2Sum), puis k est mis dans l'exposant par une addition entière.
+- **log** : à la fdlibm, `x = 2^k m` avec m dans [√2/2, √2), s = f / (2 + f), puis la série d'atanh.
+- **sin, cos** : `x = n π/2 + r`, r gardé en deux flottants.
+  - Jusqu'à 2²⁰ : π/2 en trois parties, n·P2 retranché sans perte.
+  - Au-delà : les bits de 2/π (Payne et Hanek, 4 mots de 64 bits), sur un chemin `@cold`.
+  - n mod 4 choisit entre le sinus et le cosinus, et le signe, par les bits.
+- **tanh** : Taylor sous 1/4 ; au-dessus, `1 - 2 / (e^2|x| + 1)` en deux flottants.
+
+Les boucles `_all` testent un vecteur entier d'un coup. Exemple pour exp en f32 : `|x| > 87` ou
+NaN, en deux comparaisons, un `|` de masques et `popcount`. Si une voie sort, le vecteur passe un
+par un, sur un chemin `@cold`. Les voies ordinaires n'ont donc ni bornes, ni retouche des
+sous-normaux, ni `select` des cas spéciaux. Les tests (`tests/test_math.py`) comparent chaque
+résultat à la valeur exacte (`decimal`), un par un et en voies, sur les deux cibles.
+
+Contre la glibc (cycles pour 4096 valeurs, Golden Cove ; `bench src/cpu_lang/lib/std/math.cl
+--against`) : 3 à 6 fois moins que la boucle à -O2, un appel `exp` / `log` par valeur. Face à
+-O3 -ffast-math, gcc appelle les versions vectorielles de libmvec (moins précises : jusqu'à
+4 ULP). Rapports :
+- `exp_fast` : 0,8 à 1 ;
+- `log` : 1 à 1,1 ;
+- `exp` : 1,3 à 1,6 ;
+- `tanh` : 1,4 ;
+- `sin`, `cos` : 2,4, qui calculent les deux polynômes pour chaque voie.
+
+Gracemont reste à 2,5 à 4,5 fois libmvec : ses opérations 256 bits sont coupées en deux.
 
 ### Entiers : `std.int`
 

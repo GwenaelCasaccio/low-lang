@@ -23,7 +23,7 @@ simulateur = [
 
 [modules]
 "__init__" = ["@socle"]
-"aarch64" = ["@socle", "json", "harness", "spawn", "tls", "homes", "popcount", "bitfield", "rotations", "boolflags", "for_lanes", "count_lanes", "mulhi", "atomics", "int_reductions", "syscall", "slices", "copies", "mixed_types", "text", "fair_locks", "seqlock", "scope_contracts", "placement", "float_builtins", "select_bitcast", "vector_shifts"]
+"aarch64" = ["@socle", "json", "harness", "spawn", "tls", "homes", "popcount", "bitfield", "rotations", "boolflags", "for_lanes", "count_lanes", "mulhi", "atomics", "int_reductions", "syscall", "slices", "copies", "mixed_types", "text", "fair_locks", "seqlock", "scope_contracts", "placement", "float_builtins", "select_bitcast", "vector_shifts", "mask_popcount"]
 "advise" = ["advise", "reprint"]
 "against" = ["against", "against_values"]
 "alias" = ["alias", "advise"]

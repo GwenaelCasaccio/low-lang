@@ -598,6 +598,20 @@ class _Fn:
         fmov d16, x9 (into a vector register), cnt v16.8b (bits set in each byte), addv b16, v16.8b
         (the eight bytes added; the rest of the register cleared), fmov w9, s16."""
         at = self.type_of(arg) or U64
+        if _is_vec(at) and at.elem in ("f32", "f64") and not at.scalar:
+            # a mask (lanes of 0 or -1): the lanes added as integers give minus the count
+            lanes = TYPES["i64x2" if at.elem == "f64" else "i32x4"]
+            m = self.value(arg, at)
+            self.release(m)
+            x, reg = self.temp(lanes), dest or self.temp()
+            wide = at.elem == "f64"
+            self.emit("addp" if wide else "addv", RegOp(("d" if wide else "s") + x[1:]), RegOp(_lanes(m.reg, lanes)))
+            self.emit("fmov", RegOp(reg if wide else _w(reg)), RegOp(("d" if wide else "s") + x[1:]))
+            self.release(_Val(x, True))
+            self.emit(
+                "sub", RegOp(reg if wide else _w(reg)), RegOp("xzr" if wide else "wzr"), RegOp(reg if wide else _w(reg))
+            )
+            return _Val(reg, dest is None)
         if _is_float(at) or _is_vec(at) or at.width not in (32, 64):
             raise UnsupportedError(self.line, f"popcount({arg}) : un entier de 32 ou 64 bits")
         a = self.value(arg, at)
