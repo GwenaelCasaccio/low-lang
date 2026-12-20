@@ -576,6 +576,26 @@ def print_mpmd_bench(console: Console, results: list[MpmdResult]) -> None:
     console.print(t)
     if any(r.emulated for r in results):
         console.print(Text("⚠ exécuté sous émulation (qemu) : ces temps sont ceux de l'émulateur", style="yellow"))
+    _print_scope_lines(console, results)
+
+
+def _print_scope_lines(console: Console, results: list[MpmdResult]) -> None:
+    """#596: the contracts before the scopes, simulated, next to the HITM loads perf counted (all
+    the scopes of the call together; for comparison, never a failure)."""
+    for r in results:
+        if r.fn is None or not r.fn.scopes:
+            continue
+        for end, e in r.fn.scopes:
+            by = (int(e.per) if e.per.isdigit() else r.fn.data.get(e.per, 0)) if e.per else 1
+            received = r.report.scopes.get(end)
+            simulated = (
+                "jamais atteint" if received is None or not by else f"{received / by:.3f}".rstrip("0").rstrip(".")
+            )
+            measured = "non compté" if r.hitm is None or not by else f"{r.hitm / by:.3f}".rstrip("0").rstrip(".")
+            console.print(Text.assemble(
+                (f"{r.function}", "bold"), f", ligne {e.line} : {e.metric}  simulé {simulated}  ·  mesuré ",
+                (measured, "bold cyan"), (" (perf, chargements HITM ; tous les scopes de l'appel)", "dim"),
+            ))  # fmt: skip
 
 
 def print_whole(console: Console, results: list[WholeResult]) -> None:

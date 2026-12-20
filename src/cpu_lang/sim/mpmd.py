@@ -31,6 +31,7 @@ from cpu_lang.sim.cache import Coherence
 from cpu_lang.sim.code import is_indirect_call
 from cpu_lang.sim.interp import MASK, STACK_TOP, TLS_BASE, TLS_STRIDE, InterpError, _label, _Machine, setup
 from cpu_lang.sim.memory import STACK_FLOOR, is_locked
+from cpu_lang.syntax import Expect
 from cpu_lang.uarch.model import Uarch
 
 STD = ("thread_make", "thread_start", "thread_pin", "thread_join_all", "wait", "wake")
@@ -93,6 +94,8 @@ class MpmdReport:
     threads: list[ThreadRun]  # the calling thread first, then in the order they were spawned
     steps: int
     memory: dict[int, int | None] = field(default_factory=dict, repr=False)  # qwords written, at the end
+    # each scope (#596), by the line of its join (its closing brace): the lines its threads received
+    scopes: dict[int, int] = field(default_factory=dict)
     result: int | None = None  # what the function returned (rax / x0), None: unknown
 
     @property
@@ -156,7 +159,7 @@ class _Thread:
         elif m in isa.CALLS:
             name = self.machine.callee(instr) if is_indirect_call(instr) else _label(instr)
             if name in STD:  # the kernel's work (mmap, clone3, futex): its own spans
-                self.sim.std(self, name)
+                self.sim.std(self, name, instr.line)
                 self.pc = nxt
                 return
             else:
@@ -213,9 +216,10 @@ class _Sim:
         self.coherence = Coherence()
         self.threads: list[_Thread] = []
         self.blocks: dict[int, tuple[str, int]] = {}  # thread_make's block -> (function, pin kind)
+        self.scopes: dict[int, int] = {}  # join line -> lines received by the threads it joined (#596)
         self.schedule: Scheduler | None = None
 
-    def std(self, t: _Thread, name: str) -> None:
+    def std(self, t: _Thread, name: str, line: int = 0) -> None:
         """A call into std.thread, done here: the kernel's time added to the thread's clock."""
         target = self.program.target
         regs = ARGS[target]
@@ -242,6 +246,7 @@ class _Sim:
             t.children.append(self.spawn(t, entry, words, t.clock, ua))
             m.write(RegOp(RESULT[target]), arg[0] or 0)
         else:  # thread_join_all: called once all of them ended (_Thread.blocked)
+            self.scopes[line] = self.scopes.get(line, 0) + sum(c.run.transfers for c in t.children)
             ended = max((c.run.end for c in t.children), default=t.clock)
             wait = max(0.0, ended - t.clock)
             t.run.joined += wait
@@ -367,4 +372,39 @@ def simulate(  # noqa: PLR0917 - the five of before, then the two of #208
         raise MpmdError(str(e)) from e
     reg = RESULT[program.target]
     result = None if reg in machine.unknown else machine.regs.get(reg)
-    return MpmdReport(fn.name, [t.run for t in sim.threads], steps, machine.stack, result)
+    return MpmdReport(fn.name, [t.run for t in sim.threads], steps, machine.stack, sim.scopes, result)
+
+
+@dataclass(frozen=True)
+class ScopeCheck:
+    """A contract written before a scope (#596), against the co-simulation."""
+
+    contract: Expect
+    value: float | None  # None: the scope was not reached
+    received: int  # lines its threads received, in all
+
+    @property
+    def ok(self) -> bool:
+        if self.value is None:
+            return False
+        e = self.contract
+        return self.value <= e.value if e.op == "<=" else self.value < e.value
+
+
+def check_scopes(fn: IrFunction, report: MpmdReport, ua: Uarch, data: dict[str, int] | None = None) -> list[ScopeCheck]:
+    """fn's scope contracts that apply on ua: the lines received by the threads of each scope,
+    in all or divided by `per` (a number, or the parameter's value in the run: data, else @data)."""
+    values = {**fn.data, **(data or {})}
+    out = []
+    for end, e in fn.scopes:
+        if e.uarch and e.uarch != ua.key:
+            continue
+        if end not in report.scopes:
+            out.append(ScopeCheck(e, None, 0))
+            continue
+        received = report.scopes[end]
+        by = 1
+        if e.per:
+            by = int(e.per) if e.per.isdigit() else values.get(e.per, 0)
+        out.append(ScopeCheck(e, received / by if by else None, received))
+    return out
