@@ -165,7 +165,7 @@ class _Rewriter:
 
 def _block(stmts: tuple[s.Stmt, ...], line: int) -> s.Stmt:
     """A block of its own: an `if` always taken (folded by the compiler)."""
-    return s.If(s.Cond(s.Imm(1), "==", s.Imm(1), line), stmts, (), None, line)
+    return s.If(s.Cond(s.Imm(1), "==", s.Imm(1), line), stmts, (), None, line, block=True)
 
 
 def _first[T](node: object, cls: type[T]) -> T | None:

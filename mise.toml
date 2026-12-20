@@ -94,6 +94,7 @@ run = [
     "uv run cpu-lang bench bench/text.cl --against --method tsc --uarch all --reps 3 --markdown docs/std-contre-c.md",
     "uv run cpu-lang bench bench/num.cl --against --method tsc --uarch all --reps 3 --markdown docs/std-contre-c.md",
     "uv run cpu-lang bench bench/float.cl --against --method tsc --uarch all --reps 3 --markdown docs/std-contre-c.md",
+    "uv run cpu-lang bench bench/sstack.cl --against --method tsc --uarch all --reps 3 --markdown docs/std-contre-c.md",
     "uv run cpu-lang bench src/cpu_lang/lib/std/mem.cl --against --method tsc --uarch all -d n=65536 --markdown docs/std-contre-c.md",
     "uv run cpu-lang bench bench/mem_glibc.cl --against --uarch all --markdown docs/std-contre-c.md",
     "uv run cpu-lang bench src/cpu_lang/lib/std/str.cl --against --method tsc --uarch all -d a.len=65536 -d b.len=65536 -d s.len=65536 --markdown docs/std-contre-c.md",
