@@ -158,11 +158,13 @@ def test_writing_past_the_end_falls_into_the_guard(target: str, tmp_path: Path) 
         """import std.sstack
 
 test "un octet de trop" {
-    var p: ptr<u8> = sstack_alloc_or_exit(u8, 1)
-    var rest: u64 = SSTACK_BYTES - sstack_used()
-    var q: ptr<u8> = sstack_alloc_or_exit(u8, rest)
-    q[rest - 1] = 1
-    q[rest] = 1                                               // la garde
+    sstack {
+        var p: ptr<u8> = sstack_alloc_or_exit(u8, 1)
+        var rest: u64 = SSTACK_BYTES - sstack_used()
+        var q: ptr<u8> = sstack_alloc_or_exit(u8, rest)
+        q[rest - 1] = 1
+        q[rest] = 1                                           // la garde
+    }
 }
 """
     )
@@ -178,7 +180,8 @@ def test_a_refused_reservation_says_why(tmp_path: Path) -> None:
     src, exe = tmp_path / "refused.cl", tmp_path / "refused"
     src.write_text(
         "import std.sstack\n\nfn main() -> i32 {\n"
-        "    var p: ptr<u64> = sstack_alloc_or_exit(u64, 10)\n    p[0] = 1\n    return 0\n}\n"
+        "    sstack {\n        var p: ptr<u64> = sstack_alloc_or_exit(u64, 10)\n        p[0] = 1\n    }\n"
+        "    return 0\n}\n"
     )
     cli.build(src, exe, obj=False, debug=False, uarch=None, target="x86_64", overflow_check=False)
     assert subprocess.run([str(exe)], capture_output=True, check=False).returncode == 0
@@ -188,3 +191,85 @@ def test_a_refused_reservation_says_why(tmp_path: Path) -> None:
 
     run = subprocess.run([str(exe)], capture_output=True, text=True, check=False, preexec_fn=limit)
     assert run.returncode == 12 and "reservation de 32 Gio" in run.stderr, (run.returncode, run.stderr)
+
+
+ESCAPES = {
+    "global": (
+        "global G: [ptr<u8>; 1]\n\nfn f() {\n    sstack {\n        var p: ptr<u8> = sstack_alloc_or_exit(u8, 8)\n"
+        "        G[0] = p\n    }\n}\n",
+        6,
+        "rangé en mémoire",
+    ),
+    "memory": (
+        "fn f(q: ptr<ptr<u8>>) {\n    sstack {\n        var p: ptr<u8> = sstack_alloc_or_exit(u8, 8)\n"
+        "        q[0] = p\n    }\n}\n",
+        4,
+        "rangé en mémoire",
+    ),
+    "outer variable": (
+        "fn f() -> u8 {\n    var keep: ptr<u8> = ptr<u8>(0)\n    sstack {\n"
+        "        var p: ptr<u8> = sstack_alloc_or_exit(u8, 8)\n        keep = p\n    }\n    return keep[0]\n}\n",
+        5,
+        "déclaré hors du bloc",
+    ),
+    "returned undeclared": (
+        "fn f(n: u64) -> slice<u8> {\n    var p: ptr<u8> = sstack_alloc_or_exit(u8, n)\n    return slice(p, n)\n}\n",
+        2,
+        "hors d'un bloc sstack",
+    ),
+    "returned from its block": (
+        "fn f(n: u64) -> slice<u8 in sstack> {\n    sstack {\n        var p: ptr<u8> = sstack_alloc_or_exit(u8, n)\n"
+        "        return slice(p, n)\n    }\n    return slice(ptr<u8>(0), 0)\n}\n",
+        4,
+        "libéré à la sortie du bloc",
+    ),
+    "through a sub-slice": (
+        "fn head(s: slice<u8>) -> slice<u8> {\n    return slice(s.ptr, 1)\n}\n\n"
+        "fn f(q: ptr<slice<u8>>) {\n    sstack {\n        var p: ptr<u8> = sstack_alloc_or_exit(u8, 8)\n"
+        "        var h: slice<u8> = head(slice(p, 8))\n        q[0] = h\n    }\n}\n",
+        9,
+        "rangé en mémoire",
+    ),
+}
+
+
+@pytest.mark.parametrize("case", list(ESCAPES))
+def test_what_comes_from_the_second_stack_does_not_escape(case: str) -> None:
+    source, line, words = ESCAPES[case]
+    with pytest.raises(ParseError, match=words) as e:
+        compile_source("import std.sstack\n\n" + source)
+    assert e.value.line == line + 2, e.value
+
+
+def test_declared_in_the_result_the_caller_takes_it_in_its_block() -> None:
+    source = """import std.sstack
+
+fn twice(t: slice<u8>) -> slice<u8 in sstack> {
+    var p: ptr<u8> = sstack_alloc_or_exit(u8, t.len * 2)
+    for (var i: u64 = 0; i < t.len; i += 1) {
+        p[i] = t[i]
+        p[i + t.len] = t[i]
+    }
+    return slice(p, t.len * 2)
+}
+
+fn count(t: slice<u8>) -> u64 {
+    var n: u64 = 0
+    sstack {
+        var keep: [ptr<u8>; 2]
+        var d: slice<u8> = twice(t)
+        keep[0] = d.ptr                                           // a local array of the same block
+        n = d.len + u64(keep[0][0])
+    }
+    return n
+}
+"""
+    _, diags = compile_source(source)
+    assert not [d for d in diags if d.level is Level.ERROR], diags
+    rets = {f.name: f.ret for f in parser.parse(source).functions}
+    assert "sstack" not in (rets["twice"] or "")  # erased: the same code as a slice<u8>
+
+
+def test_a_type_in_another_place_is_refused() -> None:
+    with pytest.raises(ParseError, match=r"seuls ptr<T in sstack> et slice<T in sstack>"):
+        compile_source("import std.sstack\n\nfn f(p: ptr<u8 in heap>) {\n}\n")

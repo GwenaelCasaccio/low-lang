@@ -5817,6 +5817,28 @@ coût par élément, pour le P-core et pour l'E-core**, vérifiés par
   - **Le chemin rapide** : une lecture du sommet et de la fin, une comparaison, une écriture,
     sans appel. Le chemin lent (réserver) est `@cold`.
 
+  **Sûreté** (#372) : ce qui vient de la seconde pile ne survit pas à son bloc, vérifié à la
+  compilation, sans aucun coût à l'exécution.
+  - **Provenance** : une variable locale prend celle de ce qu'elle reçoit, sans annotation.
+  - **Bornes de fonction** : une fonction qui prend sur la seconde pile hors d'un bloc le dit
+    dans son résultat, `-> slice<u8 in sstack>` (ou `ptr<T in sstack>`), et son appelant le
+    prend dans son bloc.
+  - **Refusé** (une erreur chacun) :
+    - le ranger en mémoire ou dans une globale ;
+    - le garder dans une variable déclarée hors du bloc ;
+    - le rendre sans `in sstack` dans le résultat, ou depuis le bloc qui le libère ;
+    - le prendre hors d'un bloc sans le déclarer.
+  - **Fonctions qui rendent un pointeur** : leur résultat peut être un de leurs arguments (une
+    sous-tranche). Il hérite donc de leur provenance.
+  - **Après la vérification**, `in sstack` est effacé des types : le code est celui d'un
+    `ptr<T>`.
+  - **Non suivi** :
+    - une adresse convertie en entier (`u64(p)`), puis reconvertie ;
+    - ce que fait la fonction appelée de son paramètre (même limite que les tableaux locaux,
+      #80) ;
+    - `sstack_mark` / `sstack_release` écrits à la main : la fonction gère alors son sommet
+      elle-même.
+
   `bench/sstack.cl`, cycles par requête : prendre un tampon de 8 à 64 octets, y écrire et le
   rendre, 4096 fois.
 
@@ -5827,7 +5849,6 @@ coût par élément, pour le P-core et pour l'E-core**, vérifiés par
 
   Limites :
   - la seconde pile d'un thread fini n'est pas rendue au noyau ;
-  - rien n'empêche encore un pointeur de survivre à son bloc (#372) ;
   - le simulateur n'interprète pas `mmap` et repasse par le chemin lent à chaque tour (#638).
 - **Chaînes** (`std.str`) : une chaîne est une tranche `slice<u8>` (`str_eq(a, b)`,
   `str_find(s, ' ')`, `str_hash(s)`) ; les fonctions qui en fabriquent en rendent une

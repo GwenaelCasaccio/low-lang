@@ -1355,6 +1355,13 @@ class _ToSyntax(Transformer[Token, s.Module]):
             self._generic_uses().append((str(base), meta.line))
         return f"{base}<{elem}>"
 
+    def sstack_kind(self, meta: Meta, ch: list[Any]) -> str:
+        base, elem, where = ch
+        if str(base) not in ("ptr", "slice") or str(where) != "sstack":
+            msg = f"'{base}<{elem} in {where}>' : seuls ptr<T in sstack> et slice<T in sstack> (#372)"
+            raise ParseError(msg, meta.line, meta.column)
+        return f"{base}<{elem} in sstack>"
+
     def _generic_uses(self) -> list[tuple[str, int]]:
         if not hasattr(self, "generic_uses"):
             self.generic_uses: list[tuple[str, int]] = []
@@ -1927,10 +1934,15 @@ def expand_module(module: s.Module, machine: variants.Machine | None = None) -> 
         narrow,
         pointers,
         regunions,
+        sstacks,
     )
     from cpu_lang.comptime import ComptimeError, answered, decide, expand, settle  # noqa: PLC0415  (comptime imports this module)
 
     module, _ = select_variants(module, machine)  # already done by the caller that shows the warnings
+    try:
+        module = sstacks.check(module)  # ptr<T in sstack>: checked as written, then erased (#372)
+    except sstacks.SStackError as e:
+        raise ParseError(str(e), e.line, 1) from None
     evaluate.register(module)
     try:
         evaluate.check(module)
