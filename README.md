@@ -226,6 +226,13 @@ fn dot(a: ptr, b: ptr, n: u64) {        // a → rdi, b → rsi, n → rdx (ABI 
   le `cmov` est sur la chaîne de dépendances : le simulateur le montre. `cmov` ne prend pas
   d'immédiat, une constante (`min(x, 100)`) passe par un registre. Les vecteurs d'entiers
   n'ont pas encore `min` / `max` (`vpminud`…).
+- **`sqrt(x)`, `floor(x)`, `ceil(x)`, `round(x)`, `trunc(x)`, `fma(a, b, c)`** (#631) : sur un
+  `f32`, un `f64` ou un vecteur de flottants, une instruction chacune. `vsqrtsd` / `vsqrtps`,
+  `vroundsd` / `vroundps` (mode 9, 10, 8, 11), `vfmadd231` ; `fsqrt`, `frintm`, `frintp`, `frintn`,
+  `frintz`, `fmadd` / `fmla` sur aarch64. `round` va au plus proche, à égalité vers le pair (2,5 → 2,
+  comme `roundeven` en C, pas `round`). `fma(a, b, c)` vaut `a * b + c` en un seul arrondi sur les
+  deux cibles ; écrit `a * b + c`, x86-64 fusionne aussi mais pas aarch64 (#632).
+
 - **Décalages en voies** (#628) : `v << k` et `v >> k` sur `i64x4`, `i32x8` (`i64x2`, `i32x4` sur
   aarch64), `k` une constante : `vpsllq` / `vpsrlq` (`vpslld` / `vpsrld`), `shl` / `ushr` sur NEON.
   `>>` fait entrer des zéros dans chaque voie, comme sur un `u64`, même pour un type `i` : AVX2 n'a

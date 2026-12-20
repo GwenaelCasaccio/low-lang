@@ -2334,7 +2334,7 @@ INT_LANE_ELEMS = {
     "i64": ("u64", "i64"),
     "u8": ("u8", "i8"),
 }  # integer lanes: the elements they load as is
-BUILTINS = (*HORIZONTAL, "splat", "popcount", "mask")
+BUILTINS = (*HORIZONTAL, "splat", "popcount", "mask", *sorted(s.FLOAT_UNARY))
 VEC_BITWISE = {"&": "vandps", "|": "vorps", "^": "vxorps"}
 INT_BITWISE = {"&": "vpand", "|": "vpor", "^": "vpxor"}  # integer lanes (AVX2)
 
@@ -2549,6 +2549,12 @@ class Lowerer:
                     self.check_compare_int(lhs)
                     self.check(rhs.lhs)
                     self.check(rhs.rhs)
+                    return
+                if op == "fma":  # #631: fma(a, b, c), parsed as fma(a * b, c)
+                    if t.elem not in ("f32", "f64"):
+                        raise self.fail(f"fma(a, b, c) : des flottants, l'expression est {t.name}")
+                    self.check(lhs)
+                    self.check(rhs)
                     return
                 if op == "mulhi" and (t.cls is not RegClass.GPR or t.width != 64 or t.signed):
                     raise self.fail(f"'{e}': mulhi prend deux u64 (les 64 bits hauts du produit), ici {t.name}")
@@ -3009,6 +3015,13 @@ class Lowerer:
             return
         if name == "popcount":
             self.check_popcount(arg)
+            return
+        if name in s.FLOAT_UNARY:  # #631: the argument has the expression's type
+            if self.type.elem not in ("f32", "f64"):
+                raise self.fail(
+                    f"{name}(x) : un flottant ou un vecteur de flottants, l'expression est {self.type.name}"
+                )
+            self.check(arg)
             return
         if not isinstance(arg, s.Name):
             raise self.fail(f"{name}: l'argument doit être une variable {'scalaire' if splat else 'vecteur'}")
@@ -3878,6 +3891,8 @@ class Lowerer:
                 self.emit("vpcmpeqd", t, t, t)  # equal to itself: every bit set, whatever it held
             case s.Call("mask", s.Name() as n):
                 self.lane_mask(n, t)
+            case s.Call(fn, arg) if fn in s.FLOAT_UNARY:  # #631
+                self.float_unary(fn, arg, t)
             case s.Masked(s.Mem() as mem, mask):  # a[i] already replaced by its address (indexed)
                 self.emit(f"vmaskmov{self.suffix}", t, self.reg(s.Name(mask)), self.operand(mem))
             case s.Call():
@@ -3886,6 +3901,20 @@ class Lowerer:
                 self.convert_float(TYPES[kind], arg, t, at if isinstance(at, Type) else None)
             case _:
                 raise self.fail(f"'{e}' : pas de forme vecteur")  # never a register left as it was
+
+    def float_unary(self, fn: str, arg: s.Expr, t: RegOp) -> None:
+        """sqrt(x): vsqrtps / vsqrtsd ; floor, ceil, round, trunc: vroundps / vroundsd and the mode as
+        immediate. The scalar forms take their upper lanes from a second source: the argument itself."""
+        temps: list[RegOp] = []
+        src = self.vec_source(arg, memory=not self.type.scalar, temps=temps)
+        mode = () if fn == "sqrt" else (ImmOp(s.ROUNDINGS[fn]),)
+        name = "vsqrt" if fn == "sqrt" else "vround"
+        if self.type.scalar:
+            self.emit(name + self.suffix, t, src, src, *mode)
+        else:
+            self.emit(name + self.suffix, t, src, *mode)
+        for tmp in temps:
+            self.release(tmp)
 
     def struct_of(self, e: s.Expr) -> str | None:
         """p[i] of a ptr<Struct> or an array of structs, or p[i].pos, a struct held inside
@@ -4016,6 +4045,10 @@ class Lowerer:
                 self.type = mask
             return
         tc = t.info.canonical
+        if e.op == "fma":  # #631: what a * b + c already is on x86 (vfmadd231)
+            assert isinstance(e.lhs, s.BinOp)
+            self.fma(e.lhs, e.rhs, t)
+            return
         for prod, add in ((e.rhs, e.lhs), (e.lhs, e.rhs)):
             if e.op == "+" and isinstance(prod, s.BinOp) and prod.op == "*" and self.type.elem not in INT_LANES:
                 self.fma(prod, add, t)
