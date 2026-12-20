@@ -368,6 +368,14 @@ class VectorUnit:
                 for x in self.lanes(srcs[-1], size, count)
             )
             return self._merge(roots, srcs[0], size, scalar)
+        if m.startswith("vround") and isinstance(srcs[-1], ImmOp):  # #631: floor 9, ceil 10, nearest 8, trunc 11
+            ways: dict[int, Callable[[float], int]] = {1: math.floor, 2: math.ceil, 3: math.trunc, 0: round}
+            how = ways[srcs[-1].value & 3]
+            whole = tuple(
+                None if x is None else (x if not math.isfinite(x) else _round(math.copysign(how(x), x), size))
+                for x in self.lanes(srcs[-2], size, count)
+            )
+            return self._merge(whole, srcs[0], size, scalar)
         if m[1:4] in ARITH and len(srcs) == 2:
             return self._merge(self._arith(ARITH[m[1:4]], srcs, size, count), srcs[0], size, scalar)
         if m.startswith(("vfmadd", "vfmsub", "vfnmadd", "vfnmsub")):
