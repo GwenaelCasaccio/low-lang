@@ -63,7 +63,7 @@ def _is_tail(r: s.Return, name: str) -> bool:
     return isinstance(r.value, s.FnCall) and r.value.mode == "tail" and r.value.fn == name and r.value.via is None
 
 
-FN_METRICS = ("in_register", "vs_c", "scaling")  # contracts of the function, not of a loop
+FN_METRICS = ("in_register", "vs_c", "scaling", "leaks", "use_after_free")  # contracts of the function, not of a loop
 
 
 def tail_calls(module: s.Module) -> tuple[s.Module, list[Diagnostic]]:

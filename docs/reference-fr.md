@@ -5846,6 +5846,34 @@ coût par élément, pour le P-core et pour l'E-core**, vérifiés par
   Le chemin rapide fait une douzaine d'instructions, sans appel, que le simulateur suit. Les objets se suivent en mémoire dans l'ordre
   d'allocation : une liste construite d'un trait se parcourt comme un tableau, et le
   préchargeur le voit. `arena_reset` libère tout d'un coup ; pas de libération individuelle.
+- **Fuites et utilisations après libération, dans le simulateur** (#86) : deux contrats avant
+  `fn`, `@expect(leaks == 0)` et `@expect(use_after_free == 0)`. `cpu-lang sim` (et `cpu-lang
+  test`, pour les fonctions du fichier) exécute la fonction une fois, de son entrée à son
+  `return`, avec ses `@data`, appels suivis (`sim/allocs.py`). Les allocateurs ne sont pas
+  exécutés mais modélisés à l'appel (leur chemin lent appelle `mmap`, #638) : `alloc` et
+  `alloc_or_exit` rendent un bloc neuf de `n * size_of(T)` octets, `dealloc` le libère,
+  `heap_release(&h)` libère les blocs de h sauf les gros (> 64 Kio, comme `std.alloc`) ;
+  `pool_alloc` / `pool_free` ; `malloc`, `calloc` et `free` de la libc. `std.arena` tourne tel
+  qu'écrit, et ce que rendent `arena_alloc` et `arena_bytes` est suivi : `arena_reset` ou
+  `arena_free` le libère. Une lecture ou une écriture dans un bloc libéré (et pas redonné
+  depuis) est une utilisation après libération, une double libération aussi ; un bloc encore
+  alloué au retour est une fuite. Le rapport donne la ligne de l'accès, ou celle de
+  l'allocation :
+
+  ```
+  @expect(leaks == 0)
+  @data(n = 10)
+  fn churn(n: u64) -> u64 {
+      var h: Heap
+      heap_init(&h, 1 << 20)
+      ...
+          var p: ptr<Node> = alloc_or_exit(Node, &h, 1)   // jamais rendu par dealloc
+  }
+  // ✘ churn, ligne 8 : @expect(leaks == 0) : 10  (alloué ligne 17 (16 o), ...)
+  ```
+
+  Une seule exécution : un chemin que ces `@data` ne prennent pas n'est pas vérifié. Un appel
+  système exécuté (hors des allocateurs modélisés) arrête la vérification, avec la ligne.
 - **Seconde pile** (`std.sstack`, #370) : une pile par thread pour les données seulement, comme
   la *secondary stack* d'Ada / GNAT. `sstack { … }` marque son sommet à l'entrée et le remet à
   chaque sortie du bloc : sa fin, un `return`, un `break` (une marque prise, puis un `defer`

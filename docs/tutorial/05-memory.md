@@ -725,6 +725,47 @@ The second `build_list` stops when the arena is full, after exactly 4096 bytes: 
 `std.pool` (objects of one type, freed one by one) and `std.array`'s `Vec<T>` are built on
 the same heaps (chapter 12).
 
+### Leaks and use after free, checked by the simulator
+
+Two contracts go before `fn`: `@expect(leaks == 0)` and `@expect(use_after_free == 0)`.
+`cpu-lang sim` (and `cpu-lang test`) runs the function once with its `@data`, from entry to
+return, and follows every block. The allocators are modelled at the call, not run: `alloc`,
+`alloc_or_exit`, `dealloc`, `heap_release`, `pool_alloc`, `pool_free`, and the libc's
+`malloc`, `calloc` and `free`. An arena runs as written, and `arena_reset` frees what it
+handed out.
+
+```cl
+import std.arena
+
+struct Item { value: u64, next: u64 }
+
+@expect(leaks == 0)
+@expect(use_after_free == 0)
+@data(n = 8)
+fn total(n: u64) -> u64 {
+    var h: Heap
+    heap_init(&h, 1 << 20)
+    var ar: Arena
+    arena_init(&ar, &h, 4096)
+    var s: u64 = 0
+    var i: u64 = 0
+    while (i < n) {
+        var o: Option<ptr<Item>> = arena_alloc(Item, &ar, 1)
+        var it: ptr<Item> = o.Some
+        it[0].value = i
+        s += it[0].value
+        i += 1
+    }
+    arena_free(&ar)
+    return s
+}
+```
+
+Remove `arena_free(&ar)` and `cpu-lang sim` reports one leak, with the line of the
+allocation (the arena's block, taken in `arena_init`). Read `it[0].value` after
+`arena_reset(&ar)` and it reports a use after free, with the line of the read. It is one
+run: a path these `@data` do not take is not checked.
+
 ## `mut` borrows: deduced `noalias`
 
 When a function writes through one pointer and reads through another, the compiler must

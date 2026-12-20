@@ -33,6 +33,7 @@ from cpu_lang import syntax as s
 from cpu_lang.exprs import ELEM_SIZE, STRUCTS, TYPES, Type
 from cpu_lang.homes import FP_KEPT, Homes, Pools, assign
 from cpu_lang.ir import (
+    MEMORY_METRICS,
     BranchInfo,
     Diagnostic,
     ImmOp,
@@ -2720,6 +2721,7 @@ def lower(
     ir.same_as = f.same_as
     ir.vs_c = tuple(e for e in f.expects if e.metric == "vs_c")
     ir.scopes = f.scopes  # #596: checked like on x86 (sema.analyze runs first)
+    ir.memory = tuple(e for e in f.expects if e.metric in MEMORY_METRICS)  # #86
     ir.cold = [
         (b[0].name, b[-1].name) for b in fn.cold_blocks if isinstance(b[0], IrLabel) and isinstance(b[-1], IrLabel)
     ]

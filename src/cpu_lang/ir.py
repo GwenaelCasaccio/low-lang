@@ -49,6 +49,8 @@ METRICS = frozenset({
     # an interpreter: the instructions from the end of a handler to the jump to the next one
     "dispatch_instrs",
 })  # fmt: skip
+# before fn (#86): blocks still allocated at its return, accesses to a freed block (sim/allocs.py)
+MEMORY_METRICS = ("leaks", "use_after_free")
 CODE_METRICS = frozenset({"code_lines", "code_uops", "branch_sites", "l1i_misses_per_iter"})
 FRONTENDS = ("lsd", "dsb", "mite")  # @expect(frontend == lsd): where the uops come from
 BOTTLENECKS = {  # name in @expect (ASCII) -> bound of the report
@@ -314,6 +316,7 @@ class IrFunction:
     scaled: tuple[str, tuple[int, ...]] | None = None  # @data(t = scaling(1, 2, 4, 8)): the parameter, its values
     # @expect(transfers_per_msg <= 0.2, per = n) before a scope (#596): (its last line, the contract)
     scopes: tuple[tuple[int, Expect], ...] = ()
+    memory: tuple[Expect, ...] = ()  # @expect(leaks == 0), @expect(use_after_free == 0) before fn (#86)
 
     def loops(self) -> list[IrLoop]:
         found: list[IrLoop] = []
