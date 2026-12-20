@@ -78,6 +78,7 @@ class _Rewriter:
         self.source: str | None = None
         self.autos: dict[str, s.Global] = {}  # pin = auto: the globals the kinds are written in (#205)
         self.caller: str | None = None  # the function being rewritten
+        self.contracts: list[tuple[int, s.Expect]] = []  # the function's scope contracts (#596)
 
     def spawn(self, sp: s.Spawn, head: str) -> s.Stmt:
         line = sp.line
@@ -148,6 +149,7 @@ class _Rewriter:
 
     def scope(self, sc: s.Scope) -> s.Stmt:
         head = f"scope{sc.line}.threads"
+        self.contracts += [(sc.end, e) for e in sc.expects]  # the join is on sc.end: the co-simulation's key
         body = map_nodes(sc.body, s.Spawn, lambda sp: self.spawn(sp, head))
         join = s.Defer((s.CallStmt(s.FnCall("thread_join_all", (s.Name(head),)), sc.end),), sc.line)
         return _block((s.VarDecl(head, "ptr<u64>", sc.line, init=s.Imm(0)), join, *body), sc.line)
@@ -217,8 +219,9 @@ def rewrite(module: s.Module) -> s.Module:
     r = _Rewriter(module)
     functions = []
     for f in module.functions:
-        r.source, r.caller = f.source, f.name
-        functions.append(dataclasses.replace(f, body=r.body(f.body)))
+        r.source, r.caller, r.contracts = f.source, f.name, []
+        body = r.body(f.body)
+        functions.append(dataclasses.replace(f, body=body, scopes=(*f.scopes, *r.contracts)))
     r.source, r.caller = None, None
     tests = [dataclasses.replace(t, body=r.body(t.body)) for t in module.tests]
     return dataclasses.replace(

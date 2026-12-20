@@ -2633,6 +2633,7 @@ def lower(
     ir.sites = f.sites
     ir.same_as = f.same_as
     ir.vs_c = tuple(e for e in f.expects if e.metric == "vs_c")
+    ir.scopes = f.scopes  # #596: checked like on x86 (sema.analyze runs first)
     ir.cold = [
         (b[0].name, b[-1].name) for b in fn.cold_blocks if isinstance(b[0], IrLabel) and isinstance(b[-1], IrLabel)
     ]

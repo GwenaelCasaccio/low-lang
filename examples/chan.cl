@@ -13,8 +13,9 @@
 //
 // Entre deux P-cores, publier par lots divise le temps par 3,3 (≈ 72 cycles par message avec
 // B = 1, ≈ 19 avec B = 16). Deux E-cores d'un même groupe partagent leur L2 : la ligne y passe
-// pour presque rien, B ne change rien. La co-simulation ne voit pas encore l'effet du lot (#518),
-// et le contrat transfers_per_msg attend des contrats sur un scope (#596).
+// pour presque rien, B ne change rien. La co-simulation ne voit pas encore l'effet du lot (#518).
+// Le contrat @expect(transfers_per_msg <= x, per = n) devant chaque scope (#596) borne les lignes
+// reçues par message : cpu-lang sim et cpu-lang test le vérifient sur la co-simulation.
 
 import std.chan
 import std.thread
@@ -49,6 +50,7 @@ fn consume_1(c: ptr<Chan<u64, 1024, 1>>, n: u64, out: ptr<u64>) {
 fn pipe_1(buf: ptr<u64>, out: ptr<u64>, n: u64) {
     var c: ptr<Chan<u64, 1024, 1>> = ptr<Chan<u64, 1024, 1>>(buf)
     chan_init(u64, 1024, 1, c)
+    @expect(transfers_per_msg <= 0.25, per = n)  // 0,24 simulé
     scope {
         spawn(stack = 16384) produce_1(c, n)
         spawn(stack = 16384) consume_1(c, n, out)
@@ -85,6 +87,7 @@ fn consume_4(c: ptr<Chan<u64, 1024, 4>>, n: u64, out: ptr<u64>) {
 fn pipe_4(buf: ptr<u64>, out: ptr<u64>, n: u64) {
     var c: ptr<Chan<u64, 1024, 4>> = ptr<Chan<u64, 1024, 4>>(buf)
     chan_init(u64, 1024, 4, c)
+    @expect(transfers_per_msg <= 0.25, per = n)  // 0,24 simulé
     scope {
         spawn(stack = 16384) produce_4(c, n)
         spawn(stack = 16384) consume_4(c, n, out)
@@ -121,6 +124,7 @@ fn consume_16(c: ptr<Chan<u64, 1024, 16>>, n: u64, out: ptr<u64>) {
 fn pipe_16(buf: ptr<u64>, out: ptr<u64>, n: u64) {
     var c: ptr<Chan<u64, 1024, 16>> = ptr<Chan<u64, 1024, 16>>(buf)
     chan_init(u64, 1024, 16, c)
+    @expect(transfers_per_msg <= 0.2, per = n)  // 0,19 simulé
     scope {
         spawn(stack = 16384) produce_16(c, n)
         spawn(stack = 16384) consume_16(c, n, out)
@@ -157,6 +161,7 @@ fn consume_64(c: ptr<Chan<u64, 1024, 64>>, n: u64, out: ptr<u64>) {
 fn pipe_64(buf: ptr<u64>, out: ptr<u64>, n: u64) {
     var c: ptr<Chan<u64, 1024, 64>> = ptr<Chan<u64, 1024, 64>>(buf)
     chan_init(u64, 1024, 64, c)
+    @expect(transfers_per_msg <= 0.15, per = n)  // 0,14 simulé
     scope {
         spawn(stack = 16384) produce_64(c, n)
         spawn(stack = 16384) consume_64(c, n, out)

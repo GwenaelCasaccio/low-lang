@@ -4184,8 +4184,32 @@ adresse multiple de 64.
 
 `examples/chan.cl`, 20 000 messages : entre deux P-cores, 1,53 M cycles avec B = 1, 0,46 M avec
 B = 64 ; deux E-cores d'un même groupe partagent leur L2, et B n'y change rien (≈ 285 000). La
-co-simulation ne voit pas encore l'effet du lot (#518) ; le contrat `transfers_per_msg` attend
-des contrats sur un `scope` (#596).
+co-simulation ne voit pas encore l'effet du lot (#518).
+
+#### Un contrat sur un scope : `@expect(transfers_per_msg <= x, per = n)`
+
+#596. Écrit juste avant `scope { ... }`, le contrat porte sur la co-simulation de la fonction,
+lancée avec ses @data.
+
+- **Les métriques** : `transfers`, les lignes que les threads du scope ont reçues d'un autre
+  cœur (le total), ou `transfers_per_msg`, ce total divisé par `per`. `per` est un nombre, ou un
+  paramètre que @data donne : n messages, n passages.
+- **La vérification** : `cpu-lang sim` et `cpu-lang test` vérifient le contrat, et `test` échoue
+  s'il ne tient pas. Chaque scope a ses contrats ; `@expect(gracemont: ...)` ne vaut que sur ce
+  cœur.
+- **La mesure** : `cpu-lang bench` affiche en regard les chargements dont la ligne venait modifiée
+  d'un autre cœur, comptés par perf (HITM), pour comparer seulement. Ils sont comptés autour de
+  `--reps` appels, tous les scopes de l'appel ensemble.
+
+| `examples/chan.cl`, lignes par message | co-simulation | mesuré, 2 P-cores (HITM) |
+|---|---|---|
+| B = 1 | 0,243 | 0,462 |
+| B = 64 | 0,141 | 0,136 |
+
+Avec B = 64, la mesure recoupe la co-simulation. Avec B = 1, la machine reçoit deux fois plus de
+lignes : c'est l'effet du lot que la co-simulation ne voit pas (#518). Deux E-cores d'un même
+module partagent leur L2 : une ligne qui passe de l'un à l'autre ne passe pas par le L3, et perf
+ne la compte pas (0,017).
 
 ### Plusieurs producteurs : `std.mpmc`
 
@@ -4227,6 +4251,37 @@ Le tri gagne ×1,59 à 4 threads. La somme est trop courte : chaque thread coût
 à 1,2 cas par vol. La co-simulation compte chaque instruction au débit, sans latence (#607) : le
 tri à un thread y est cinq fois trop rapide ; elle ne compte pas les lignes du `Work`, posé sur la
 pile de celui qui appelle (#610).
+
+### Explorer les ordonnancements : `cpu-lang test --schedules N`
+
+#208. Chaque test qui lance des threads (un `scope` avec `spawn`) tourne aussi dans la
+co-simulation, ses threads entrelacés instruction par instruction sur une seule mémoire, sous N
+ordonnancements PCT (Burckhardt et al., ASPLOS 2010).
+
+- **Les priorités** : chaque thread reçoit une priorité au hasard, d ou plus, et le thread prêt
+  de plus haute priorité avance.
+- **Les points de changement** : d − 1 points sont tirés parmi les k pas d'une exécution. Au
+  j-ième, le thread qui allait avancer tombe à la priorité d − j, sous tous les autres.
+- **La garantie** : un bogue qui demande d − 1 contraintes d'ordre entre n threads est trouvé par
+  un ordonnancement avec une probabilité d'au moins 1 / (n k^(d−1)).
+- **Le rejeu** : l'ordonnancement i a la graine S + i, et la co-simulation est déterministe :
+  `--schedules 1 --seed X` le rejoue exactement.
+- **L'attente active** : un thread qui exécute `pause` passe sous les autres, comme celui qui
+  avance 20 000 pas de suite alors qu'un autre pourrait avancer. Sans cela, une haute priorité
+  qui tourne en attendant une basse ne finirait pas.
+- **Un échec**, c'est un `assert` faux, tous les threads qui attendent (un `wake` perdu), ou trop
+  de pas.
+
+```
+cpu-lang test examples/pct.cl --schedules 200
+✔ pct : un producteur, un consommateur, 20 valeurs dans l'ordre  200 ordonnancement(s) PCT (d = 3, graines 1 à 200) : aucun ne le casse
+```
+
+Dans l'anneau SPSC de `examples/pct.cl`, publier la queue avant d'écrire la case est un bogue
+d'ordre que le test sur la machine ne voit pas. 12 ordonnancements sur 200 le trouvent ; le
+premier, graine 3, se rejoue avec `--schedules 1 --seed 3`. Les ordonnancements ne voient que
+les entrelacements, pas les réordonnancements du processeur : la co-simulation n'a pas de tampon
+d'écriture, donc un `release` oublié dont seul ce tampon montrerait l'effet passe.
 
 ### Attendre sans thread : `async fn`, `await`, `poll(&t)` et `std.task`
 
