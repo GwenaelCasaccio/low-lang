@@ -1436,6 +1436,54 @@ partagerait.
 `mut` porte seulement sur un pointeur ; une fonction `extern` n'en a pas, puisque rien ne
 vérifierait son corps. Sans `mut`, rien ne change ; un `noalias` écrit à la main reste une
 hypothèse.
+### Propriété linéaire : `own<T>` (#77)
+
+`own<T>` est un pointeur qui possède sa mémoire. Le compilateur vérifie, sur chaque chemin,
+qu'il est consommé **exactement une fois** ; à l'exécution c'est un `ptr<T>`, sans un octet de
+code en plus (`tests/test_own.py` compare l'assembleur des deux versions, sur les deux cibles).
+
+```
+import std.alloc
+
+fn make(h: ptr<Heap>, k: u64) -> own<Node> {
+    var n: own<Node> = alloc_own_or_exit(Node, h, 1)
+    n[0].key = k                       // utilisé comme pointeur : pas consommé
+    return n                           // rendu : consommé (le résultat est own<Node>)
+}
+
+fn f(h: ptr<Heap>) -> u64 {
+    var n: own<Node> = make(h, 7)
+    defer dealloc_own(Node, h, n, 1)   // consommé à chaque sortie
+    return total(n)                    // total(p: ptr<Node>) : un prêt, pas une consommation
+}
+```
+
+**Ce qui consomme** : le passer à un paramètre `own<T>` (`dealloc_own`), le rendre d'une
+fonction qui rend `own<T>`, le ranger dans un champ `own<T>`, le déplacer dans une autre
+variable `own<T>`, `raw(x)` (le pointeur, qui ne possède plus rien), `leak(x)` (gardé exprès
+jusqu'à la fin du processus), ou un `defer` qui fait l'une de ces choses. `own(p)` fait un
+`own<T>` d'un pointeur : le texte dit où commence la propriété. L'indexer, lire un champ, le
+comparer ou le passer à un paramètre `ptr<T>` ne le consomme pas.
+
+**Refusé**, à la compilation :
+
+| | |
+|---|---|
+| pas consommé avant un `return`, la fin, un `break` | `a (déclaré ligne 3) n'est pas consommé avant ce return : fuite` |
+| consommé deux fois | `a est utilisé après avoir été consommé (ligne 4) : utilisation après libération` |
+| `defer dealloc_own(…, a, …)` puis `dealloc_own(…, a, …)` | `double libération` |
+| utilisé après | `utilisation après libération` |
+| consommé dans une branche seulement | `a est consommé dans une branche seulement` |
+| déclaré hors d'une boucle, consommé dedans | `serait consommé à chaque tour` |
+| rangé dans une mémoire qui ne le possède pas (`q[0] = a`, une globale) | `il aurait deux propriétaires ; écris raw(a)` |
+| rendu comme `ptr<T>` | `déclare le résultat own<T>, ou écris raw(a)` |
+
+Un `assert` qui échoue dans un `test` termine son processus : il n'est pas une fuite. Le `?`
+n'est pas suivi : un `own<T>` vivant au moment d'un `?` qui rend n'est pas signalé.
+`std.alloc` donne la paire possédée : `alloc_own_or_exit(T, h, n)` et `dealloc_own(T, h, p, n)`
+(le même code que `alloc_or_exit` et `dealloc`). Vérifié sur les fonctions telles qu'écrites
+(`owns.py`), puis `own<` devient `ptr<`.
+
 ### Générateurs : `gen fn`, `yield`, `for (x in g(...))`
 
 Un générateur rend ses valeurs une à une par `yield`. Il n'y a ni async ni ordonnanceur : il
@@ -6797,6 +6845,8 @@ src/cpu_lang/
   (`@branch(taken = 0.01)`), niches montrées par `layout` (#62)
 - [x] Emprunts légers : `dst: mut ptr<f32>`, `noalias` déduit et annoncé, double emprunt et emprunt
   non prouvé refusés à l'appel, rien ne s'échappe (#63)
+- [x] Propriété linéaire `own<T>` : consommé une fois sur chaque chemin (fuite, double libération,
+  utilisation après refusées), `raw` / `leak` écrits, le même assembleur que `ptr<T>` (#77)
 - [x] Générateurs sans pile (#65) : `gen fn`, `yield`, `for (x in g(...))` fusionné (le coût de la
   boucle écrite à la main), `next(&g)` par une machine à états, frame chez l'appelant montrée par
   `layout` (`docs/conception-coroutines.md`)

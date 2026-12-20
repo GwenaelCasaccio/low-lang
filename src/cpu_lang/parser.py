@@ -1351,7 +1351,7 @@ class _ToSyntax(Transformer[Token, s.Module]):
 
     def ptr_kind(self, meta: Meta, ch: list[Any]) -> str:
         base, elem = ch
-        if str(base) not in ("ptr", "slice"):  # Option<u64>: a generic union, checked by generics.py
+        if str(base) not in ("ptr", "slice", "own"):  # Option<u64>: a generic union, checked by generics.py
             self._generic_uses().append((str(base), meta.line))
         return f"{base}<{elem}>"
 
@@ -1401,7 +1401,7 @@ class _ToSyntax(Transformer[Token, s.Module]):
     def _uses_in(self, kind: str, meta: Meta) -> None:
         """`ptr<Vec<u64>>`, one token: Vec is a generic use, checked by generics.py."""
         for base in re.findall(r"([A-Za-z_][A-Za-z0-9_]*)<", kind):
-            if base not in ("ptr", "slice"):
+            if base not in ("ptr", "slice", "own"):
                 self._generic_uses().append((base, meta.line))
 
     def call(self, meta: Meta, ch: list[Any]) -> s.Expr:
@@ -1932,6 +1932,7 @@ def expand_module(module: s.Module, machine: variants.Machine | None = None) -> 
         generics,
         memunions,
         narrow,
+        owns,
         pointers,
         regunions,
         sstacks,
@@ -1941,7 +1942,8 @@ def expand_module(module: s.Module, machine: variants.Machine | None = None) -> 
     module, _ = select_variants(module, machine)  # already done by the caller that shows the warnings
     try:
         module = sstacks.check(module)  # ptr<T in sstack>: checked as written, then erased (#372)
-    except sstacks.SStackError as e:
+        module = owns.check(module)  # own<T>: consumed once on every path, then a ptr<T> (#77)
+    except (sstacks.SStackError, owns.OwnError) as e:
         raise ParseError(str(e), e.line, 1) from None
     evaluate.register(module)
     try:
