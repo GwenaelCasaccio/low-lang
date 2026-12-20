@@ -237,7 +237,14 @@ fn dot(a: ptr, b: ptr, n: u64) {        // a → rdi, b → rsi, n → rdx (ABI 
   **les deux valeurs sont calculées**. `c` est une comparaison ou un `bool` ; entre flottants, elle
   passe par un `bool` (`setcc`). Une comparaison ne s'écrit en argument que là. À préférer à un `if`
   quand le hasard décide (recherche binaire) ; un saut bien prédit coûte moins qu'un `cmov` sur la
-  chaîne de dépendances. Pas encore sur des flottants (`vblendv`, `fcsel`).
+  chaîne de dépendances. Entre flottants ou vecteurs (#381), `x` et `y` des `f32`, des `f64` ou des
+  vecteurs de flottants ou d'entiers de 32 / 64 bits, `c` une comparaison de flottants aux voies de
+  même largeur : `vcmp` puis `vblendv` (`fcmp` + `fcsel`, `fcmgt` + `bit` sur aarch64), voie par voie
+  sur un vecteur. Avec un NaN, la comparaison est fausse (`y`), sauf `!=`.
+- **`bitcast(x)`** (#381) : les bits de `x` lus dans le type de l'expression, autant de bits, un
+  flottant et un entier : `var b: u64 = bitcast(x)` (`x: f64`), `var k: i64x4 = bitcast(v)`
+  (`v: f64x4`) et retour. `vmovq` / `vmovd` (`fmov` sur aarch64) entre un flottant et un registre
+  général ; aucune instruction entre vecteurs (le même registre, lu en d'autres voies).
 - **Rotation** : `rotl(T, x, k)`, `rotr(T, x, k)` (`std.int`), ou écrite
   `(x << (k & 63)) | (x >> ((64 - k) & 63))` (31 et 32 sur un `u32`), est une instruction. Compte
   constant : `rorx`, `ror`. Compte variable : `rol r, cl` sur x86, `ror` par un registre (`rorv`) sur

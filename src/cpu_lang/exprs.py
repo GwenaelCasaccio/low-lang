@@ -2334,7 +2334,29 @@ INT_LANE_ELEMS = {
     "i64": ("u64", "i64"),
     "u8": ("u8", "i8"),
 }  # integer lanes: the elements they load as is
-BUILTINS = (*HORIZONTAL, "splat", "popcount", "mask", *sorted(s.FLOAT_UNARY))
+
+
+def float_lanes(name: str) -> str:
+    """The float type whose lanes are as wide as name's: i64x4 -> f64x4, f32 -> f32 (#381)."""
+    return name.replace("i64", "f64").replace("i32", "f32")
+
+
+def same_bits(t: Type, at: Type) -> bool:
+    """bitcast between t and at (#381): a float and an integer, as many bits, lanes as wide."""
+
+    def kind(x: Type) -> tuple[bool, int, int] | None:  # (float, lane bits, lanes)
+        if x.cls is RegClass.GPR and x.pointee is None and x.name != "bool":
+            return False, x.width, 1
+        if x.elem in ("f32", "f64", "i32", "i64"):
+            lane = 64 if x.elem in ("f64", "i64") else 32
+            return x.elem.startswith("f"), lane, 1 if x.scalar else x.bits // lane
+        return None
+
+    a, b = kind(t), kind(at)
+    return a is not None and b is not None and a[0] != b[0] and a[1:] == b[1:]
+
+
+BUILTINS = (*HORIZONTAL, "splat", "popcount", "mask", "bitcast", *sorted(s.FLOAT_UNARY))
 VEC_BITWISE = {"&": "vandps", "|": "vorps", "^": "vxorps"}
 INT_BITWISE = {"&": "vpand", "|": "vpor", "^": "vpxor"}  # integer lanes (AVX2)
 
@@ -2542,6 +2564,9 @@ class Lowerer:
                     self.check_compare_int(lhs, loads=True)
                     self.check(rhs)
                     return
+                if op == "select" and t.cls is RegClass.VEC:  # #381: floats or vectors, lane by lane
+                    self.check_select_lanes(e)
+                    return
                 if op == "select":  # on variables and constants (conditions.py)
                     if t.cls is not RegClass.GPR:
                         raise self.fail(f"'{e}': select choisit entre entiers ou pointeurs, ici {t.name}")
@@ -2583,6 +2608,37 @@ class Lowerer:
                     raise self.fail("décalage de vecteur non pris en charge")
                 self.check(lhs)
                 self.check(rhs)
+
+    def check_select_lanes(self, e: s.BinOp) -> None:
+        """select(a < b, x, y) on floats or vectors: a and b floats with lanes as wide as x's."""
+        t = self.type
+        cond, pick = e.lhs, e.rhs
+        assert isinstance(cond, s.BinOp) and isinstance(pick, s.BinOp)
+        if t.elem not in ("f32", "f64", "i32", "i64") or cond.op not in s.COMPARISONS:
+            raise self.fail(
+                f"'{e}': select choisit entre flottants, vecteurs de flottants ou d'entiers de 32 / 64 bits"
+            )
+        self.type = TYPES[float_lanes(t.name)]
+        try:
+            self.check_compare(cond)
+        finally:
+            self.type = t
+        self.check(pick.lhs)
+        self.check(pick.rhs)
+
+    def check_bitcast(self, arg: s.Expr) -> None:
+        """bitcast(x): x's bits, as many, read as the other kind (float <-> integer, lane by lane)."""
+        t, at = self.type, self.source_type(arg)
+        if not same_bits(t, at):
+            raise self.fail(
+                f"bitcast({arg}) : {at.name} en {t.name}, il faut autant de bits, un flottant et un entier"
+                " (f64 et u64, f32x8 et i32x8...)"
+            )
+        self.type = at
+        try:
+            self.check(arg)
+        finally:
+            self.type = t
 
     def check_compare(self, e: s.BinOp) -> None:
         """Floats compared lane by lane; the mask has the floats' type, or integer lanes (i32x8:
@@ -3009,6 +3065,9 @@ class Lowerer:
         if name == "popcount":
             self.check_popcount(arg)
             return
+        if name == "bitcast":
+            self.check_bitcast(arg)
+            return
         if name in s.FLOAT_UNARY:  # #631: the argument has the expression's type
             if self.type.elem not in ("f32", "f64"):
                 raise self.fail(
@@ -3247,6 +3306,8 @@ class Lowerer:
                 self.emit("mov", t, self.operand(e))
             case s.Call("popcount"):
                 self.popcount(e, t)
+            case s.Call("bitcast", arg):  # #381
+                self.int_bitcast(arg, t)
             case s.Call("hsum"):
                 self.int_hsum(e, t)
             case _:
@@ -3868,6 +3929,8 @@ class Lowerer:
 
     def gen_vec(self, e: s.Expr, t: RegOp) -> None:
         match e:
+            case s.BinOp("select", s.BinOp() as cond, s.BinOp("pick", x, y)):  # #381
+                self.vec_select(cond, x, y, t)
             case s.BinOp():
                 self.vec_binop(e, t)
             case s.Imm():
@@ -3886,6 +3949,8 @@ class Lowerer:
                 self.lane_mask(n, t)
             case s.Call(fn, arg) if fn in s.FLOAT_UNARY:  # #631
                 self.float_unary(fn, arg, t)
+            case s.Call("bitcast", arg):  # #381
+                self.vec_bitcast(arg, t)
             case s.Masked(s.Mem() as mem, mask):  # a[i] already replaced by its address (indexed)
                 self.emit(f"vmaskmov{self.suffix}", t, self.reg(s.Name(mask)), self.operand(mem))
             case s.Call():
@@ -3894,6 +3959,66 @@ class Lowerer:
                 self.convert_float(TYPES[kind], arg, t, at if isinstance(at, Type) else None)
             case _:
                 raise self.fail(f"'{e}' : pas de forme vecteur")  # never a register left as it was
+
+    def vec_select(self, cond: s.BinOp, x: s.Expr, y: s.Expr, t: RegOp) -> None:
+        """select(a < b, x, y): the mask of vcmp, then vblendv (x where the mask has its sign bit)."""
+        outer = self.type
+        mask = self.temp()
+        temps = [mask]
+        self.type = TYPES[float_lanes(outer.name)]
+        try:
+            self.gen_vec(cond, mask)
+        finally:
+            self.type = outer
+        b = self.vec_source(y, memory=False, temps=temps)
+        a = self.vec_source(x, memory=True, temps=temps)
+        self.emit("vblendvpd" if outer.elem in ("f64", "i64") else "vblendvps", t, b, a, mask)
+        for tmp in temps:
+            self.release(tmp)
+
+    def vec_bitcast(self, arg: s.Expr, t: RegOp) -> None:
+        """A float (or vector) from the bits of arg: vmovq / vmovd from a general register, nothing
+        between vectors (the same register, read with other lanes)."""
+        outer, at = self.type, self.source_type(arg)
+        self.type = at
+        try:
+            if at.cls is RegClass.VEC:
+                self.gen_vec(arg, t)
+                return
+            g = self.fn.temp(RegClass.GPR, 64)
+            if g is None:
+                raise self.fail(f"'{self.origin}': plus de registre libre pour un résultat intermédiaire")
+            try:
+                self.gen_typed(arg, RegOp(g))
+                x = RegOp(sized(t.info.canonical, RegClass.VEC, 128))
+                if at.width == 64:
+                    self.emit("vmovq", x, RegOp(g))
+                else:
+                    self.emit("vmovd", x, RegOp(sized(g, RegClass.GPR, 32)))
+            finally:
+                self.fn.release(g)
+        finally:
+            self.type = outer
+
+    def int_bitcast(self, arg: s.Expr, t: RegOp) -> None:
+        """An integer from the bits of a float: vmovq / vmovd (i32: then sign-extended)."""
+        outer, at = self.type, self.source_type(arg)
+        self.type = at
+        temps: list[RegOp] = []
+        try:
+            x = self.vec_source(arg, memory=False, temps=temps)
+            assert isinstance(x, RegOp)
+            low = RegOp(sized(x.info.canonical, RegClass.VEC, 128))
+            if outer.width == 64:
+                self.emit("vmovq", RegOp(sized(t.info.canonical, RegClass.GPR, 64)), low)
+            else:
+                self.emit("vmovd", RegOp(sized(t.info.canonical, RegClass.GPR, 32)), low)
+        finally:
+            self.type = outer
+            for tmp in temps:
+                self.release(tmp)
+        if outer.signed and outer.width == 32:
+            self.normalize(outer, t, force=True)
 
     def float_unary(self, fn: str, arg: s.Expr, t: RegOp) -> None:
         """sqrt(x): vsqrtps / vsqrtsd ; floor, ceil, round, trunc: vroundps / vroundsd and the mode as

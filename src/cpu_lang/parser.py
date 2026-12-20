@@ -26,7 +26,7 @@ SEARCHES = ("find", "any", "all")
 ITERATOR_ONLY = (*SEARCHES, "fold", "compact")
 CONVERSIONS = frozenset({"u8", "u16", "u32", "u64", "i8", "i16", "i32", "i64", "bool", "f32", "f64"})
 # one argument, fixed instructions (exprs.py); sqrt ... trunc: #631
-BUILTINS = ("hsum", "hmax", "hmin", "splat", "popcount", "mask", *sorted(s.FLOAT_UNARY))
+BUILTINS = ("hsum", "hmax", "hmin", "splat", "popcount", "mask", "bitcast", *sorted(s.FLOAT_UNARY))
 
 
 @dataclass(frozen=True)
