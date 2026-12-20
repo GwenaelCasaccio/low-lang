@@ -5708,7 +5708,7 @@ coût par élément, pour le P-core et pour l'E-core**, vérifiés par
 | `std.mem` | `copy(T, dst, src, n)`, `move` (chevauchement permis), `fill(T, dst, x, n)`, `compare(T, a, b, n)` (-1, 0 ou 1), `find(T, a, n, x)` (→ `Option<u64>`) ; `copy_u8`, `copy_u64` : écrit dans le langage, sans la libc | `copy`, `fill` : 64 o/cycle simulés | 26 et 32 o/cycle simulés |
 | `std.libc` | `malloc`, `calloc`, `aligned_alloc`, `realloc`, `free`, `memcpy`, `memmove`, `memset`, `memcmp` ; `alloc_f32`, `alloc_f64`, `alloc_u64`, `alloc_u8` (alignés sur 64 o, jamais NULL) ; `printf`, `puts`, `putchar` : la libc | libc | libc |
 | `std.arena` | `Arena`, `arena_init(&ar, &h, octets)`, `arena_alloc(T, &ar, n)` (→ `Option<ptr<T>>`), `arena_bytes`, `arena_reset`, `arena_free` : allocation par incrément sur un tas de `std.alloc`, écrite dans le langage | ~12 instructions, sans appel | idem |
-| `std.sstack` | `sstack { … }` (bloc), `sstack_alloc(T, n)` (→ `Option<ptr<T>>`), `sstack_alloc_or_exit`, `sstack_bytes(n, align)`, `sstack_mark`, `sstack_release`, `sstack_used` : la seconde pile du thread (#370) | une douzaine d'instructions, sans appel | idem |
+| `std.sstack` | `sstack { … }` (bloc), `sstack_alloc(T, n)` (→ `Option<ptr<T>>`), `sstack_alloc_or_exit`, `sstack_bytes(n, align)`, `sstack_mark`, `sstack_release`, `sstack_used`, `sstack_trim(keep)` : la seconde pile du thread (#370) | une douzaine d'instructions, sans appel | idem |
 | `std.array` | `Vec<T>` (`data`, `len`, `cap`), `vec_init(T, &v)`, `vec_push(T, &v, &h, x)` (→ `bool`), `vec_push_or_exit`, `vec_reserve(T, &v, &h, n)`, `vec_push_reserved(T, &v, x)`, `vec_grow(T, &v, &h, n)` (→ `Option<ptr<T>>`, n places à écrire), `vec_extend(T, &v, &h, xs)`, `vec_pop`, `vec_at(T, &v, i)` (→ `Option<T>`), `vec_ptr` (→ `Option<ptr<T>>`), `vec_slice` (→ `slice<T>`), `vec_truncate`, `vec_free(T, &v, &h)` : tableau qui grandit, sur un tas de `std.alloc` passé à l'appel, sans la libc | `vec_push` sur un `Vec` local : 1 c simulé | 2 |
 | `std.num` | `num_write_u64(out, x)`, `num_write_i64` (→ nombre d'octets ; 24 inscriptibles à `out`), `num_parse_u64(s)` (→ `(valeur, octets lus)`, 0 lu : pas de chiffre ou trop grand), `num_parse_i64` : 8 chiffres à la fois dans un registre, sans libc | [contre C++](docs/std-contre-c.md) | idem |
 | `std.float` | `float_parse(s)` (→ `(f64, octets lus)`, 0 lu : pas de nombre) : le `f64` le plus proche, exact, sans libc ; `inf` et `nan` compris. `float_parse_f32(s)` : le `f32` le plus proche, arrondi une seule fois. `float_write(out, x)` (→ nombre d'octets ; 32 inscriptibles à `out`) : le texte le plus court qui se relit exactement ; `float_write_f32(out, x)` : celui d'un `f32`. Une table de 10 Ko, présente dès qu'on appelle l'une d'elles | [contre C++](docs/std-contre-c.md) | idem |
@@ -5798,8 +5798,15 @@ coût par élément, pour le P-core et pour l'E-core**, vérifiés par
   - **Ce qu'elle ne touche pas** : ni `rsp`, ni pointeur de cadre, ni zone rouge.
   - **Le sommet** : une seule `tls var` de trois mots (sommet, fin, début), donc une adresse
     de thread (`fs:[0]`, `tpidr_el0`) pour les trois.
-  - **La réservation** : à la première allocation du thread, un `mmap` de 64 Mio avec
-    `MAP_NORESERVE`. Ce sont des adresses : seules les pages touchées coûtent de la RAM.
+  - **La réservation** (#371) : à la première allocation du thread, un `mmap` de 32 Gio avec
+    `MAP_NORESERVE`. Ce sont des adresses : seules les pages touchées coûtent de la RAM. Si le
+    noyau la refuse (`vm.overcommit_memory = 2`, où `MAP_NORESERVE` ne compte pas ; une limite
+    `RLIMIT_AS`), `sstack_alloc` rend `None` et `sstack_alloc_or_exit` le dit sur stderr.
+  - **La garde** : 64 Kio en `PROT_NONE` après la fin. Une écriture qui dépasse tombe dedans
+    (SIGSEGV) au lieu d'écrire dans la mémoire d'un autre.
+  - **Après un pic** : `sstack_trim(keep)` rend au noyau (`madvise(MADV_DONTNEED)`) les pages
+    au-delà du sommet + `keep` octets, et le RSS redescend. Le seuil est écrit par le
+    programme : rien n'est rendu tout seul.
   - **Le chemin rapide** : une lecture du sommet et de la fin, une comparaison, une écriture,
     sans appel. Le chemin lent (réserver) est `@cold`.
 
@@ -5813,7 +5820,6 @@ coût par élément, pour le P-core et pour l'E-core**, vérifiés par
 
   Limites :
   - la seconde pile d'un thread fini n'est pas rendue au noyau ;
-  - pas de zone de garde (#371) ;
   - rien n'empêche encore un pointeur de survivre à son bloc (#372) ;
   - le simulateur n'interprète pas `mmap` et repasse par le chemin lent à chaque tour (#638).
 - **Chaînes** (`std.str`) : une chaîne est une tranche `slice<u8>` (`str_eq(a, b)`,

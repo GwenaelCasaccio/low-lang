@@ -3,7 +3,9 @@ allocation) and the block `sstack { ... }` (the top marked at the entry, taken b
 
 from __future__ import annotations
 
+import resource
 import shutil
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -38,7 +40,7 @@ def _run(source: str, target: str, tmp_path: Path) -> None:
 def test_the_tests_of_std_sstack(target: str) -> None:
     outcomes, diags, _ = testing.run(STD, target=target)
     assert not [d for d in diags if d.level is Level.ERROR], diags
-    assert len(outcomes) == 3 and all(o.ok for o in outcomes), outcomes
+    assert len(outcomes) == 5 and all(o.ok for o in outcomes), outcomes
 
 
 @pytest.mark.parametrize("target", TARGETS)
@@ -147,3 +149,42 @@ fn take(n: u64) -> u64 {
     assert "call" not in hot  # the fast path: no call
     arm = _asm(source, "aarch64")
     assert "tpidr_el0" in arm and "_sstack_slow" in arm
+
+
+@pytest.mark.parametrize("target", TARGETS)
+def test_writing_past_the_end_falls_into_the_guard(target: str, tmp_path: Path) -> None:
+    path = tmp_path / "guard.cl"
+    path.write_text(
+        """import std.sstack
+
+test "un octet de trop" {
+    var p: ptr<u8> = sstack_alloc_or_exit(u8, 1)
+    var rest: u64 = SSTACK_BYTES - sstack_used()
+    var q: ptr<u8> = sstack_alloc_or_exit(u8, rest)
+    q[rest - 1] = 1
+    q[rest] = 1                                               // la garde
+}
+"""
+    )
+    outcomes, diags, _ = testing.run(path, target=target)
+    assert not [d for d in diags if d.level is Level.ERROR], diags
+    assert len(outcomes) == 1 and not outcomes[0].ok and "signal 11" in outcomes[0].detail, outcomes
+
+
+@pytest.mark.skipif(shutil.which("cc") is None, reason="cc absent")
+def test_a_refused_reservation_says_why(tmp_path: Path) -> None:
+    from cpu_lang import cli
+
+    src, exe = tmp_path / "refused.cl", tmp_path / "refused"
+    src.write_text(
+        "import std.sstack\n\nfn main() -> i32 {\n"
+        "    var p: ptr<u64> = sstack_alloc_or_exit(u64, 10)\n    p[0] = 1\n    return 0\n}\n"
+    )
+    cli.build(src, exe, obj=False, debug=False, uarch=None, target="x86_64", overflow_check=False)
+    assert subprocess.run([str(exe)], capture_output=True, check=False).returncode == 0
+
+    def limit() -> None:  # 1 Gio d'adresses : les 32 Gio de la réservation sont refusés
+        resource.setrlimit(resource.RLIMIT_AS, (1 << 30, 1 << 30))
+
+    run = subprocess.run([str(exe)], capture_output=True, text=True, check=False, preexec_fn=limit)
+    assert run.returncode == 12 and "reservation de 32 Gio" in run.stderr, (run.returncode, run.stderr)

@@ -25,6 +25,7 @@ const MAP_PRIVATE = 2
 const MAP_FIXED = 16
 const MAP_ANONYMOUS = 32
 const MAP_NORESERVE = 16384        // x86-64 et aarch64 : des adresses, la RAM vient page par page
+const MADV_DONTNEED = 4            // les pages rendues au noyau ; relues, elles valent 0
 const MREMAP_MAYMOVE = 1
 const SEEK_SET = 0
 const SEEK_END = 2
@@ -100,6 +101,24 @@ fn sys_mremap(addr: ptr<u8>, old: u64, n: u64, flags: i32) -> i64 for x86_64 {
 
 fn sys_mremap(addr: ptr<u8>, old: u64, n: u64, flags: i32) -> i64 for aarch64 {
     return syscall(216, addr, old, n, flags)
+}
+
+// madvise : 0
+fn sys_madvise(addr: ptr<u8>, n: u64, advice: i32) -> i64 for x86_64 {
+    return syscall(28, addr, n, advice)
+}
+
+fn sys_madvise(addr: ptr<u8>, n: u64, advice: i32) -> i64 for aarch64 {
+    return syscall(233, addr, n, advice)
+}
+
+// mincore : 0 ; un octet par page dans vec, bit 0 : la page est en RAM
+fn sys_mincore(addr: ptr<u8>, n: u64, vec: ptr<u8>) -> i64 for x86_64 {
+    return syscall(27, addr, n, vec)
+}
+
+fn sys_mincore(addr: ptr<u8>, n: u64, vec: ptr<u8>) -> i64 for aarch64 {
+    return syscall(232, addr, n, vec)
 }
 
 // munmap : 0
