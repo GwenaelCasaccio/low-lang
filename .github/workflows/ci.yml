@@ -175,6 +175,7 @@ jobs:
           src/cpu_lang/lib/std/str.cl -d a.len=65536 -d b.len=65536 -d s.len=65536
           src/cpu_lang/lib/std/alloc.cl
           src/cpu_lang/lib/std/hash.cl
+          src/cpu_lang/lib/std/math.cl --reps 3
           bench/mem_glibc.cl
           bench/vec_closures.cl -d n=65536
           bench/sort.cl --reps 3

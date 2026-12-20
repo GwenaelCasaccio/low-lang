@@ -647,7 +647,7 @@ def build_whole(
         native = TARGETS[fn.target].native
         flags = ("-O2", *(C_FLAGS if native else C_FLAGS_CROSS)[fn.target], *(FAST_MATH if fast else ()))
         # C++: cc compiles it by its extension, its library to link
-        sources = (str(reference), *(("-lstdc++",) if reference.suffix == ".cc" else ()))
+        sources = (str(reference), *(("-lstdc++",) if reference.suffix == ".cc" else ()), "-lm")  # libm, libmvec
     try:
         benchrun.build(
             fn.target,
