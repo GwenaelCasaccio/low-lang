@@ -756,6 +756,14 @@ class _Fn:
                 return _Val(out, dest is None)
             case s.BinOp("fma", s.BinOp("*") as prod, add):  # #631: fmla, as c + a * b already is
                 return self.fma(prod, add, t, dest)
+
+            case s.BinOp("<<" | ">>" as op, lhs, s.Imm(k)) if t.elem in _INT_LANES:  # #628: shl, ushr #k
+                a = self.value(lhs, t)
+                self.release(a)
+                out = dest or self.temp(t)
+                names = _ARRANGEMENT[t.elem]
+                self.emit("shl" if op == "<<" else "ushr", RegOp(f"{out}.{names}"), RegOp(f"{a.reg}.{names}"), ImmOp(k))
+                return _Val(out, dest is None)
             case s.FloatLit():  # a constant in every lane
                 return self.vec_value(s.Call("splat", e), t, dest)
             case s.Imm() if t.elem in _INT_LANES:  # #381: k + 1000 on an i64x2, dup of the constant
