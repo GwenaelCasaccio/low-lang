@@ -35,6 +35,30 @@ global _GUARD_PAGE: [u64; GUARDS]
 global _GUARD_END: [u64; GUARDS]
 global _GUARD_ID: [u64; GUARDS]
 
+// Le tas de garde de std.alloc (heap_init_guard, #85) : un bloc par mmap, à la fin de ses pages,
+// une page protégée après lui. Rendu, il est protégé tout entier et gardé en quarantaine (les
+// QUARANTINE derniers) ; un plus ancien est rendu au noyau, sa place reprise.
+const GHEAP = 8192                   // blocs suivis à la fois (vivants et en quarantaine)
+const QUARANTINE = 1024
+const G_EMPTY = 0
+const G_LIVE = 1
+const G_FREED = 2
+global _SITE: [u64; 1]               // la ligne de l'appel en cours qui peut allouer (cl_site)
+global _G_TOP: [u64; 1]              // places servies une fois
+global _G_HOLES: [u64; GHEAP]        // places reprises
+global _G_NHOLES: [u64; 1]
+global _G_STATE: [u64; GHEAP]
+global _G_HEAP: [u64; GHEAP]
+global _G_BASE: [u64; GHEAP]         // la première page du mmap
+global _G_SPAN: [u64; GHEAP]         // ses octets, page protégée comprise
+global _G_ADDR: [u64; GHEAP]         // le bloc rendu à alloc
+global _G_BYTES: [u64; GHEAP]
+global _G_SITE: [u64; GHEAP]         // la ligne de l'allocation
+global _G_FREED: [u64; GHEAP]        // la ligne de la libération
+global _G_QUEUE: [u64; QUARANTINE]   // les places en quarantaine, la plus ancienne en tête
+global _G_QHEAD: [u64; 1]
+global _G_QLEN: [u64; 1]
+
 fn _kill(pid: i64, sig: u64) -> i64 for x86_64 {
     return syscall(62, pid, sig)
 }
@@ -112,6 +136,156 @@ fn cl_misaligned(line: u64, align: u64, address: u64) {
     _stop(2)
 }
 
+// --- le tas de garde (std.alloc, heap_init_guard) ---------------------------------------------
+
+// avant un appel qui peut allouer ou libérer : sa ligne (testing.py l'écrit dans le programme)
+fn cl_site(line: u64) {
+    _SITE[0] = line
+}
+
+fn _guard_slot() -> u64 {
+    var n: u64 = _G_NHOLES[0]
+    if (n != 0) {
+        _G_NHOLES[0] = n - 1
+        return _G_HOLES[n - 1]
+    }
+    var k: u64 = _G_TOP[0]
+    if (k == GHEAP) {
+        _report("gfull", 2, _SITE[0], GHEAP - QUARANTINE, 0, 0)
+        _stop(1)
+    }
+    _G_TOP[0] = k + 1
+    return k
+}
+
+// bytes octets alignés sur align, la fin du bloc contre une page protégée. 0 : refusé.
+fn cl_guard_alloc(heap: u64, bytes: u64, align: u64) -> u64 {
+    var none: ptr<u8> = 0
+    var span: u64 = (bytes + PAGE - 1) & 18446744073709547520
+    var got: i64 = sys_mmap(none, span + PAGE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0)
+    if (got < 0) {
+        return 0
+    }
+    var base: u64 = u64(got)
+    var at: u64 = base + span - bytes
+    if (align > 1) {
+        at -= at % align
+    }
+    if (sys_mprotect(ptr<u8>(base + span), PAGE, PROT_NONE) != 0) {
+        sys_munmap(ptr<u8>(base), span + PAGE)
+        return 0
+    }
+    var k: u64 = _guard_slot()
+    _G_STATE[k] = G_LIVE
+    _G_HEAP[k] = heap
+    _G_BASE[k] = base
+    _G_SPAN[k] = span + PAGE
+    _G_ADDR[k] = at
+    _G_BYTES[k] = bytes
+    _G_SITE[k] = _SITE[0]
+    _G_FREED[k] = 0
+    return at
+}
+
+// Rendre un bloc : protégé tout entier, en quarantaine. Une adresse inconnue, déjà rendue ou une
+// autre taille que celle allouée arrêtent le test.
+fn cl_guard_free(heap: u64, p: u64, bytes: u64) {
+    var found: u64 = GHEAP
+    var freed: u64 = GHEAP
+    var top: u64 = _G_TOP[0]
+    for (var k: u64 = 0; k < top; k += 1) {
+        if (_G_ADDR[k] == p && _G_HEAP[k] == heap) {
+            if (_G_STATE[k] == G_LIVE) {
+                found = k
+            }
+            if (_G_STATE[k] == G_FREED) {
+                freed = k
+            }
+        }
+    }
+    if (found == GHEAP) {
+        if (freed != GHEAP) {
+            _report("gdouble", 3, _SITE[0], _G_SITE[freed], _G_FREED[freed], 0)
+        } else {
+            _report("gbad", 2, _SITE[0], p, 0, 0)
+        }
+        _stop(1)
+    }
+    if (_G_BYTES[found] != bytes) {
+        _report("gsize", 3, _SITE[0], bytes, _G_BYTES[found], 0)
+        _stop(1)
+    }
+    sys_mprotect(ptr<u8>(_G_BASE[found]), _G_SPAN[found], PROT_NONE)
+    _G_STATE[found] = G_FREED
+    _G_FREED[found] = _SITE[0]
+    var len: u64 = _G_QLEN[0]
+    var head: u64 = _G_QHEAD[0]
+    if (len == QUARANTINE) {                       // la plus ancienne sort : rendue au noyau
+        var old: u64 = _G_QUEUE[head]
+        sys_munmap(ptr<u8>(_G_BASE[old]), _G_SPAN[old])
+        _G_STATE[old] = G_EMPTY
+        _G_ADDR[old] = 0
+        _G_HOLES[_G_NHOLES[0]] = old
+        _G_NHOLES[0] += 1
+        head = (head + 1) & (QUARANTINE - 1)       // QUARANTINE : une puissance de 2
+        len -= 1
+    }
+    _G_QUEUE[(head + len) & (QUARANTINE - 1)] = found
+    _G_QHEAD[0] = head
+    _G_QLEN[0] = len + 1
+}
+
+// La faute vient-elle d'un bloc du tas de garde ? Le dire, et ne pas revenir.
+fn _guard_fault(address: u64) {
+    var top: u64 = _G_TOP[0]
+    for (var k: u64 = 0; k < top; k += 1) {
+        var base: u64 = _G_BASE[k]
+        if (_G_STATE[k] != G_EMPTY && address >= base && address < base + _G_SPAN[k]) {
+            var end: u64 = _G_ADDR[k] + _G_BYTES[k]
+            if (_G_STATE[k] == G_FREED) {
+                _report("gfreed", 3, _G_SITE[k], _G_FREED[k], address - _G_ADDR[k], 0)
+            } else {
+                _report("gover", 3, _G_SITE[k], _G_BYTES[k], address - end, 0)
+            }
+            sys_exit_group(3)
+        }
+    }
+}
+
+// À la fin d'un test : les blocs encore alloués, par ligne d'allocation (8 lignes au plus).
+fn _guard_leaks() {
+    var top: u64 = _G_TOP[0]
+    var total: u64 = 0
+    var sites: [u64; 8]
+    var counts: [u64; 8]
+    var n: u64 = 0
+    for (var k: u64 = 0; k < top; k += 1) {
+        if (_G_STATE[k] == G_LIVE) {
+            total += 1
+            var j: u64 = 0
+            while (j < n && sites[j] != _G_SITE[k]) {
+                j += 1
+            }
+            if (j < 8) {
+                if (j == n) {
+                    sites[j] = _G_SITE[k]
+                    counts[j] = 0
+                    n += 1
+                }
+                counts[j] += 1
+            }
+        }
+    }
+    if (total == 0) {
+        return
+    }
+    for (var s: u64 = 0; s < n; s += 1) {
+        _report("gleak", 2, sites[s], counts[s], 0, 0)
+    }
+    _report("gleaks", 2, 0, total, 0, 0)
+    _stop(1)
+}
+
 // --- les tranches contre leur page ----------------------------------------------------------
 
 // bytes octets de src, copiés. id < 2^32 : une tranche, sa fin contre une page protégée. Sinon
@@ -150,6 +324,7 @@ fn cl_place(src: ptr<u8>, bytes: u64, id: u64, align: u64, offset: u64) -> ptr<u
 // revient jamais. info[2] : l'adresse touchée (si_addr).
 fn _on_fault(sig: u64, info: ptr<u64>, context: u64) {
     var address: u64 = info[2]
+    _guard_fault(address)
     for (var g: u64 = 0; g < _GUARDS[0]; g += 1) {
         var page: u64 = _GUARD_PAGE[g]
         if (address >= page && address < page + PAGE) {
@@ -179,6 +354,7 @@ fn _child(k: u64, data: ptr<u8>) {
         _report("line", 1, line, 0, 0, 0)          // un code de sortie s'arrête à 255
         _stop(1)
     }
+    _guard_leaks()
     _stop(0)
 }
 

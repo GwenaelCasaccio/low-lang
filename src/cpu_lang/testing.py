@@ -13,6 +13,7 @@ import dataclasses
 import shutil
 import subprocess
 import tempfile
+import typing
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -21,6 +22,8 @@ from cpu_lang import codegen, harness, parser, sema, slices, variants
 from cpu_lang import syntax as s
 from cpu_lang.ir import Diagnostic, Program
 from cpu_lang.target import TargetError, select
+
+STMTS = typing.get_args(s.Stmt.__value__)
 
 PREFIX = "cl_test_"
 NOT_A_SLICE = 1 << 32  # cl_place: a buffer with room after it, no protected page
@@ -102,8 +105,92 @@ def with_tests(module: s.Module) -> tuple[s.Module, dict[int, str]]:
     shapes = s.Function(
         "cl_shape", shape, (), 0, ret="noreturn", extern=True, module=HARNESS
     )  # chunks, compact: a length
-    externs = [*module.externs, bounds, lengths, shapes]
-    return dataclasses.replace(module, functions=functions, externs=externs), _asserts(module.tests)
+    externs = [*module.externs, bounds, lengths, shapes, *_guard_externs()]
+    functions = _sited(functions)
+    globals_ = [dataclasses.replace(g, values=(1,)) if g.name == TESTING and g.const else g for g in module.globals]
+    return (
+        dataclasses.replace(module, functions=functions, externs=externs, globals=globals_),
+        _asserts(module.tests),
+    )
+
+
+TESTING = "CL_TESTING"  # std.alloc: `comptime if (CL_TESTING == 1)`, the guard heap, in the test binary only
+GUARD_EVENTS = frozenset({"gleaks", "gfreed", "gover", "gdouble", "gsize", "gbad", "gfull"})  # tests.cl
+GUARDED = frozenset({"alloc", "dealloc"})  # std.alloc: what the guard heap (heap_init_guard) sees
+
+
+def _guard_externs() -> list[s.Function]:
+    """The guard heap of std.alloc (heap_init_guard, #85), given by the harness."""
+
+    def u64(*names: str) -> tuple[s.Param, ...]:
+        return tuple(s.Param(n, "u64", 0) for n in names)
+
+    return [
+        s.Function("cl_site", u64("line"), (), 0, extern=True, module=HARNESS),
+        s.Function("cl_guard_alloc", u64("heap", "bytes", "align"), (), 0, ret="u64", extern=True, module=HARNESS),
+        s.Function("cl_guard_free", u64("heap", "p", "bytes"), (), 0, extern=True, module=HARNESS),
+    ]
+
+
+def _sited(functions: list[s.Function]) -> list[s.Function]:
+    """When the program uses heap_init_guard: before each statement of this file that calls a
+    function reaching alloc or dealloc, `cl_site(line)`, the line the guard heap gives to the
+    blocks it hands out and takes back (a leak, a use after free say where)."""
+    calls = {f.name: {c.fn for c in _fn_calls(f.body)} for f in functions}
+    if not any("heap_init_guard" in names for names in calls.values()):
+        return functions
+    reach = set(GUARDED)
+    grown = True
+    while grown:
+        grown = False
+        for name, names in calls.items():
+            if name not in reach and names & reach:
+                reach.add(name)
+                grown = True
+    return [
+        dataclasses.replace(f, body=_site_block(f.body, reach)) if f.module is None and not f.extern else f
+        for f in functions
+    ]
+
+
+def _fn_calls(node: object, *, nested: bool = True) -> list[s.FnCall]:
+    """The calls in node; without `nested`, not those of the statements inside it (its blocks)."""
+    found: list[s.FnCall] = []
+
+    def walk(x: object, top: bool) -> None:
+        if isinstance(x, tuple | list):
+            for y in x:
+                walk(y, top)
+            return
+        if not dataclasses.is_dataclass(x) or isinstance(x, type):
+            return
+        if not top and not nested and isinstance(x, STMTS):
+            return
+        if isinstance(x, s.FnCall):
+            found.append(x)
+        for fl in dataclasses.fields(x):
+            walk(getattr(x, fl.name), False)
+
+    walk(node, True)
+    return found
+
+
+def _site_block(body: tuple[s.Stmt, ...], reach: set[str]) -> tuple[s.Stmt, ...]:
+    out: list[s.Stmt] = []
+    for st in body:
+        changes: dict[str, object] = {
+            fl.name: _site_block(v, reach)
+            for fl in dataclasses.fields(st)
+            if isinstance(v := getattr(st, fl.name), tuple) and v and all(isinstance(x, STMTS) for x in v)
+        }
+        if isinstance(st, s.Match):
+            changes["arms"] = tuple(dataclasses.replace(a, body=_site_block(a.body, reach)) for a in st.arms)
+        new = dataclasses.replace(st, **changes) if changes else st  # type: ignore[arg-type]
+        if any(c.fn in reach for c in _fn_calls(st, nested=False)):
+            line = getattr(st, "line", 0)
+            out.append(s.CallStmt(s.FnCall("cl_site", (s.Imm(line),)), line))
+        out.append(new)
+    return tuple(out)
 
 
 def _assumed[T](node: T) -> T:
@@ -280,8 +367,12 @@ def _outcomes(
     first_run = len(tests) - len(runs)
     results: list[Outcome] = []
     event = ["line", "0"]
+    leaks: list[str] = []
     for x in report.splitlines():
         how, *rest = x.split()
+        if how == "gleak":  # the guard heap: one line per allocation site, then gleaks
+            leaks.append(f"ligne {rest[0]} : {rest[1]}")
+            continue
         if how not in ("exit", "signal"):
             event = [how, *rest]
             continue
@@ -298,7 +389,9 @@ def _outcomes(
             results.append(Outcome(t.name, t.line, ok=True, detail=note))
         else:
             line = int(event[1])
-            if event[0] == "shape" and event[2] == "3":
+            if event[0] in GUARD_EVENTS:
+                detail = _guard_detail(event, leaks)
+            elif event[0] == "shape" and event[2] == "3":
                 detail = f"ligne {line} : match assume : la valeur {event[3]} ne prend aucun bras"
             elif event[0] == "shape" and event[2] == "1":
                 detail = f"ligne {line} : chunks : longueur {event[3]}, pas un multiple de {event[4]} (tail = none)"
@@ -318,4 +411,30 @@ def _outcomes(
                 detail = f"ligne {line} : assert({asserts.get(line, '?')})"
             results.append(Outcome(t.name, t.line, ok=False, detail=detail))
         event = ["line", "0"]
+        leaks = []
     return results
+
+
+def _guard_detail(event: list[str], leaks: list[str]) -> str:
+    """What the guard heap of std.alloc (heap_init_guard) stopped the test for."""
+    how, a, b, *rest = [*event, "0", "0"]
+    c = rest[0]
+
+    def at(line: str) -> str:
+        return f"ligne {line}" if line != "0" else "ligne inconnue"
+
+    match how:
+        case "gleaks":
+            return f"fuite : {b} bloc(s) jamais rendu(s) ({', '.join(leaks)}), tas de garde"
+        case "gfreed":
+            return f"utilisation après libération : bloc alloué {at(a)}, rendu {at(b)}, octet {c}, tas de garde"
+        case "gover":
+            return f"accès après la fin d'un bloc de {b} o alloué {at(a)}, {c} o plus loin, tas de garde"
+        case "gdouble":
+            return f"{at(a)} : double libération d'un bloc alloué {at(b)}, déjà rendu {at(c)}, tas de garde"
+        case "gsize":
+            return f"{at(a)} : dealloc de {b} o pour un bloc de {c} o, tas de garde"
+        case "gbad":
+            return f"{at(a)} : dealloc d'une adresse que le tas n'a pas donnée ({int(b):#x}), tas de garde"
+        case _:
+            return f"{at(a)} : plus de {b} blocs vivants à la fois, tas de garde"
