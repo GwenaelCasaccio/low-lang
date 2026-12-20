@@ -172,6 +172,11 @@ NEOVERSE_N2 = Uarch(
         "fmul": Cost(FP, 3),
         "fdiv:32": Cost((_on(V0),), 10, _DIV, busy=10),
         "fdiv:64": Cost((_on(V0),), 15, _DIV, busy=15),
+        # #631, guide d'optimisation du N2 : racine sur V0 non pipelinée, arrondis et fmadd sur V0 / V1
+        "fsqrt:32": Cost((_on(V0),), 9, _DIV, busy=9),
+        "fsqrt:64": Cost((_on(V0),), 16, _DIV, busy=16),
+        **{m: Cost(FP, 3, "arrondi à un entier (guide d'Arm)") for m in ("frintm", "frintp", "frintn", "frintz")},
+        "fmadd": Cost(FP, 4, "multiplication-addition fusionnée"),
         "fcmp": Cost((_on(V0),), 2),
         "scvtf": Cost((_on(M0),), 3, _TRANSFER, busy=3),
         "ucvtf": Cost((_on(M0),), 3, _TRANSFER, busy=3),
@@ -228,5 +233,11 @@ NEOVERSE_N2 = Uarch(
         "addv.v": Cost((_on(V0, V1), _on(V0, V1)), 4, "somme des lanes : 2 uops (modèle LLVM, non mesuré)"),
         "fdiv.4s": Cost((_on(V0),), 10, _DIV, busy=10),
         "fdiv.2d": Cost((_on(V0),), 15, _DIV, busy=15),
+        "fsqrt.4s": Cost((_on(V0),), 11, _DIV, busy=11),
+        "fsqrt.2d": Cost((_on(V0),), 16, _DIV, busy=16),
+        **{
+            f"{m}.v": Cost(FP, 3, "arrondi de chaque lane (guide d'Arm)")
+            for m in ("frintm", "frintp", "frintn", "frintz")
+        },
     },
 )

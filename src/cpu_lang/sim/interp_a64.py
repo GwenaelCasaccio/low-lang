@@ -59,6 +59,13 @@ _FLOAT: dict[str, Callable[[float, float], float]] = {
 }  # fmt: skip
 
 
+_UNARY: dict[str, Callable[[float], float]] = {  # #631; frintn: to nearest, ties to even (round)
+    "fsqrt": lambda f: math.sqrt(f) if f >= 0 else math.nan,
+    "frintm": lambda f: math.copysign(math.floor(f), f), "frintp": lambda f: math.copysign(math.ceil(f), f),
+    "frintn": lambda f: math.copysign(round(f), f), "frintz": lambda f: math.copysign(math.trunc(f), f),
+}  # fmt: skip
+
+
 def _sdiv(a: int, b: int) -> int:
     if b == 0:
         return 0  # aarch64: a division by zero gives 0 (no trap)
@@ -565,6 +572,12 @@ class A64Machine(_Machine):
             case _ if m in _FLOAT:
                 a, b = self.fvalue(ops[1]), self.fvalue(ops[2])
                 result = None if a is None or b is None else _FLOAT[m](a, b)
+            case "fsqrt" | "frintm" | "frintp" | "frintn" | "frintz":  # #631
+                f = self.fvalue(ops[1])
+                result = None if f is None else _UNARY[m](f) if math.isfinite(f) else f
+            case "fmadd":  # #631: a * b + c, one rounding
+                a, b, c = (self.fvalue(o) for o in ops[1:4])
+                result = None if a is None or b is None or c is None else math.fma(a, b, c)
             case _:
                 raise InterpError(f"ligne {instr.line}: « {instr.source} » non suivi par l'interpréteur aarch64")
         if result is not None and single:

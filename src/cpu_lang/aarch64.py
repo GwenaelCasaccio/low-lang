@@ -61,6 +61,7 @@ FP_SAVED = tuple(f"v{k}" for k in range(8, 16))  # d8-d15: their low 64 bits sur
 FP_TEMPS = tuple(f"v{k}" for k in range(16, 32))
 _INT_OPS = {"+": "add", "-": "sub", "*": "mul", "&": "and", "|": "orr", "^": "eor", "<<": "lsl", "mulhi": "umulh"}
 _FP_OPS = {"+": "fadd", "-": "fsub", "*": "fmul", "/": "fdiv", "max": "fmaxnm", "min": "fminnm"}
+_FP_UNARY = {"sqrt": "fsqrt", "floor": "frintm", "ceil": "frintp", "round": "frintn", "trunc": "frintz"}  # #631
 # overflow(check): the condition of the trap after adds / subs (C set: a carry; clear: a borrow)
 _TRAP_CC = {("+", True): "vs", ("-", True): "vs", ("+", False): "hs", ("-", False): "lo"}
 _CARRY = frozenset({"+", "-", "*", "<<"})  # may carry past the width of a narrow integer
@@ -653,6 +654,19 @@ class _Fn:
                 return _Val(reg, dest is None)
             case s.Call(fn, arg) if fn in exprs.HORIZONTAL:
                 return self.horizontal(fn, arg, t, dest)
+            case s.Call(fn, arg) if fn in _FP_UNARY:  # #631: fsqrt d16, d17 ; frintm (floor)...
+                a = self.value(arg, t)
+                self.release(a)
+                out = dest or self.temp(t)
+                self.emit(_FP_UNARY[fn], RegOp(_view(out, t)), RegOp(_view(a.reg, t)))
+                return _Val(out, dest is None)
+            case s.BinOp("fma", s.BinOp("*", x, y), c):  # #631: fmadd d, a, b, c (a * b + c, one rounding)
+                vals = [self.value(part, t) for part in (x, y, c)]
+                for got in vals:
+                    self.release(got)
+                out = dest or self.temp(t)
+                self.emit("fmadd", RegOp(_view(out, t)), *(RegOp(_view(got.reg, t)) for got in vals))
+                return _Val(out, dest is None)
         raise _not_yet(self.line, f"l'expression flottante '{e}'")
 
     # --- NEON -----------------------------------------------------------------------------
@@ -696,6 +710,14 @@ class _Fn:
                 names = "16b" if m in ("and", "orr", "eor") else _ARRANGEMENT[t.elem or "f32"]
                 self.emit(m, RegOp(f"{out}.{names}"), RegOp(f"{a.reg}.{names}"), RegOp(f"{b.reg}.{names}"))
                 return _Val(out, dest is None)
+            case s.Call(fn, arg) if fn in _FP_UNARY and t.elem in ("f32", "f64"):  # #631: fsqrt v.4s ...
+                a = self.value(arg, t)
+                self.release(a)
+                out = dest or self.temp(t)
+                self.emit(_FP_UNARY[fn], RegOp(_lanes(out, t)), RegOp(_lanes(a.reg, t)))
+                return _Val(out, dest is None)
+            case s.BinOp("fma", s.BinOp("*") as prod, add):  # #631: fmla, as c + a * b already is
+                return self.fma(prod, add, t, dest)
             case s.FloatLit():  # a constant in every lane
                 return self.vec_value(s.Call("splat", e), t, dest)
             case s.BinOp(op, lhs, rhs) if op in _FP_MASKS and t.elem in ("f32", "f64"):  # v > lim: a mask

@@ -218,6 +218,8 @@ TABLE: dict[str, Semantics] = {
     "vsqrtsd": _AVX3,
     "vroundps": _sem(arity=(3,)),  # rounding mode as immediate (floor 9, ceil 10, trunc 11)
     "vroundpd": _sem(arity=(3,)),
+    "vroundss": _sem(arity=(4,)),  # #631: a, its upper lanes from b, the mode as immediate
+    "vroundsd": _sem(arity=(4,)),
     "vcvtdq2ps": _MOVE,  # i32 lanes -> f32
     "vcvttps2dq": _MOVE,  # f32 lanes -> i32 (truncated)
     "vinsertf128": _sem(arity=(4,)),
