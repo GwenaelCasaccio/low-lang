@@ -96,6 +96,8 @@ FUNCTIONS = frozenset({"max", "min", "mulhi", *OVERFLOW})
 # #631: one float (or a vector of them), one instruction. round: to nearest, ties to even
 ROUNDINGS = {"floor": 9, "ceil": 10, "round": 8, "trunc": 11}  # vroundps immediates (exceptions off)
 FLOAT_UNARY = frozenset({"sqrt", *ROUNDINGS})
+# #381: bitcast(x), the bits of x read as the expression's type, of the same width (f64 <-> u64, f32x8 <-> i32x8)
+FLOAT_LANES = r"f(32|64)|[fi](32|64)x\d+"  # select between these: a float compare, vblendv
 # keep(c, x): x where the comparison c holds, else 0; made by a filtered reduction on integers
 # (iterators.py), never written (a function of the program may be called keep): cmp + cmov from a
 # zeroed register (x86), csel with xzr (aarch64).

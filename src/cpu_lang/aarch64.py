@@ -558,6 +558,14 @@ class _Fn:
                 return _Val(reg, dest is None)
             case s.Convert(kind, arg):
                 return self.convert(kind, arg, dest)
+            case s.Call("bitcast", arg) if (at := self.type_of(arg)) is not None and _is_float(at):  # #381
+                a = self.value(arg, at)
+                self.release(a)
+                reg = dest or self.temp()
+                self.emit("fmov", RegOp(reg if at.name == "f64" else _w(reg)), RegOp(_view(a.reg, at)))
+                if t.signed and t.width == 32:
+                    self.normalize(reg, t)
+                return _Val(reg, dest is None)
             case s.Call("popcount", arg):
                 return self.popcount(arg, dest)
             case s.Call("hsum", arg) if _is_vec(vt := self.type_of(arg)) and vt is not None and vt.elem in _INT_LANES:
@@ -654,6 +662,21 @@ class _Fn:
                 return _Val(reg, dest is None)
             case s.Call(fn, arg) if fn in exprs.HORIZONTAL:
                 return self.horizontal(fn, arg, t, dest)
+            case s.Call("bitcast", arg):  # #381: fmov d16, x9
+                at = self.type_of(arg) or U64
+                a = self.value(arg, at)
+                self.release(a)
+                out = dest or self.temp(t)
+                self.emit("fmov", RegOp(_view(out, t)), RegOp(a.reg if t.name == "f64" else _w(a.reg)))
+                return _Val(out, dest is None)
+            case s.BinOp("select", s.BinOp() as cond, s.BinOp("pick", x, y)):  # #381: fcmp, fcsel
+                a, b = self.value(x, t), self.value(y, t)
+                cc = self.compare(s.Cond(cond.lhs, cond.op, cond.rhs, self.line))
+                self.release(a)
+                self.release(b)
+                out = dest or self.temp(t)
+                self.emit("fcsel", *(RegOp(_view(r, t)) for r in (out, a.reg, b.reg)), LabelOp(cc))
+                return _Val(out, dest is None)
             case s.Call(fn, arg) if fn in _FP_UNARY:  # #631: fsqrt d16, d17 ; frintm (floor)...
                 a = self.value(arg, t)
                 self.release(a)
@@ -710,6 +733,21 @@ class _Fn:
                 names = "16b" if m in ("and", "orr", "eor") else _ARRANGEMENT[t.elem or "f32"]
                 self.emit(m, RegOp(f"{out}.{names}"), RegOp(f"{a.reg}.{names}"), RegOp(f"{b.reg}.{names}"))
                 return _Val(out, dest is None)
+            case s.Call("bitcast", arg):  # #381: the same register, other lanes
+                return self.value(arg, self.type_of(arg) or t, dest)
+            case s.BinOp("select", s.BinOp() as cond, s.BinOp("pick", x, y)):  # #381: the mask, then bit
+                mask = self.value(cond, TYPES[exprs.float_lanes(t.name)])
+                a = self.value(x, t)
+                out = self.temp(t)
+                self.value(y, t, dest=out)
+                self.emit("bit", RegOp(f"{out}.16b"), RegOp(f"{a.reg}.16b"), RegOp(f"{mask.reg}.16b"))
+                self.release(mask)
+                self.release(a)
+                if dest is not None:
+                    self.emit("mov", RegOp(f"{dest}.16b"), RegOp(f"{out}.16b"))
+                    self.release(_Val(out, True))
+                    return _Val(dest, False)
+                return _Val(out, True)
             case s.Call(fn, arg) if fn in _FP_UNARY and t.elem in ("f32", "f64"):  # #631: fsqrt v.4s ...
                 a = self.value(arg, t)
                 self.release(a)
@@ -727,6 +765,8 @@ class _Fn:
                 self.emit("shl" if op == "<<" else "ushr", RegOp(f"{out}.{names}"), RegOp(f"{a.reg}.{names}"), ImmOp(k))
                 return _Val(out, dest is None)
             case s.FloatLit():  # a constant in every lane
+                return self.vec_value(s.Call("splat", e), t, dest)
+            case s.Imm() if t.elem in _INT_LANES:  # #381: k + 1000 on an i64x2, dup of the constant
                 return self.vec_value(s.Call("splat", e), t, dest)
             case s.BinOp(op, lhs, rhs) if op in _FP_MASKS and t.elem in ("f32", "f64"):  # v > lim: a mask
                 m, swapped = _FP_MASKS[op]
