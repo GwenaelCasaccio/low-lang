@@ -16,14 +16,28 @@
 // n'est pas touchée : ni rsp, ni pointeur de cadre, ni zone rouge perdue.
 //
 // Le sommet et la fin sont des tls var : chaque thread a sa seconde pile. Elle est réservée à la
-// première allocation du thread (un mmap de SSTACK_BYTES, MAP_NORESERVE : des adresses, seules
-// les pages touchées coûtent de la RAM). Pleine, elle rend None, comme le tas (#273). Limites :
-// la seconde pile d'un thread fini n'est pas rendue au noyau ; pas de zone de garde (#371).
+// première allocation du thread (#371) : un mmap de SSTACK_BYTES (32 Gio), MAP_NORESERVE. Ce sont
+// des adresses : seules les pages touchées coûtent de la RAM. Pleine, elle rend None, comme le
+// tas (#273).
+//
+// Après la réservation, SSTACK_GUARD octets en PROT_NONE : une écriture qui dépasse la fin
+// (un indice faux) tombe dans la garde (SIGSEGV), pas dans la mémoire d'un autre.
+//
+// Après un pic, sstack_trim(keep) rend au noyau (madvise MADV_DONTNEED) les pages au-delà du
+// sommet + keep octets : le RSS redescend. C'est explicite : le seuil est écrit par le programme,
+// rien n'est rendu tout seul.
+//
+// Si le noyau refuse la réservation (surallocation stricte, vm.overcommit_memory = 2, où
+// MAP_NORESERVE ne compte pas ; une limite RLIMIT_AS trop basse), sstack_alloc rend None et
+// sstack_alloc_or_exit le dit sur stderr.
+//
+// Limite : la seconde pile d'un thread fini n'est pas rendue au noyau.
 
 import std.sys
 import std.option
 
-const SSTACK_BYTES = 67108864          // 64 Mio d'adresses par thread
+const SSTACK_BYTES = 34359738368       // 32 Gio d'adresses par thread
+const SSTACK_GUARD = 65536             // la garde, en PROT_NONE, après la fin
 
 // Une seule tls var : une adresse de thread (fs:[0], tpidr_el0) pour les trois mots.
 // [0] le prochain octet libre (0 : pas encore réservée), [1] la fin de la réservation, [2] son début.
@@ -36,8 +50,12 @@ fn _sstack_reserve() -> bool {
         return 0
     }
     var flags: i32 = MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE
-    var m: i64 = sys_mmap(ptr<u8>(0), SSTACK_BYTES, PROT_READ | PROT_WRITE, flags, -1, 0)
+    var m: i64 = sys_mmap(ptr<u8>(0), SSTACK_BYTES + SSTACK_GUARD, PROT_READ | PROT_WRITE, flags, -1, 0)
     if (m < 0) {
+        return 0
+    }
+    if (sys_mprotect(ptr<u8>(u64(m) + SSTACK_BYTES), SSTACK_GUARD, PROT_NONE) != 0) {
+        sys_munmap(ptr<u8>(u64(m)), SSTACK_BYTES + SSTACK_GUARD)
         return 0
     }
     _ss[2] = u64(m)
@@ -92,7 +110,11 @@ fn sstack_alloc(comptime T: type, n: u64) -> Option<ptr<T>> {
 }
 
 fn _sstack_full() {
-    sys_write(2, "std.sstack: seconde pile pleine\n", 32)
+    if (_ss[2] == 0) {
+        sys_write(2, "std.sstack: reservation de 32 Gio d'adresses refusee (vm.overcommit_memory = 2 ? RLIMIT_AS ?)\n", 93)
+    } else {
+        sys_write(2, "std.sstack: seconde pile pleine\n", 32)
+    }
     sys_exit_group(12)
 }
 
@@ -117,6 +139,39 @@ fn sstack_mark() -> u64 {
 fn sstack_release(m: u64) {
     var base: u64 = _ss[2]
     _ss[0] = select(m == 0, base, m)
+}
+
+// Rendre au noyau les pages au-delà du sommet + keep octets (après un pic). Relues, elles valent 0 ;
+// écrites, elles reviennent une à une (une faute de page chacune). false : le noyau a refusé.
+fn sstack_trim(keep: u64) -> bool {
+    var end: u64 = _ss[1]
+    var from: u64 = (_ss[0] + 4095) & (0 - 4096)
+    if (keep >= end - from) {                                   // rien au-delà (ou pas réservée)
+        return 1
+    }
+    from = (from + keep + 4095) & (0 - 4096)
+    if (from >= end) {
+        return 1
+    }
+    var r: i64 = sys_madvise(ptr<u8>(from), end - from, MADV_DONTNEED)
+    return select(r == 0, 1, 0)
+}
+
+// Les pages de [p, p + n) qui sont en RAM (mincore), au plus 4096 pages. Pour l'observer.
+fn _sstack_resident(p: u64, n: u64) -> u64 {
+    var v: [u8; 4096]
+    var pages: u64 = (n + 4095) >> 12
+    if (pages > 4096) {
+        pages = 4096
+    }
+    if (sys_mincore(ptr<u8>(p), pages * 4096, &v[0]) != 0) {
+        return 0
+    }
+    var k: u64 = 0
+    for (var i: u64 = 0; i < pages; i += 1) {
+        k += u64(v[i] & 1)
+    }
+    return k
 }
 
 // Octets pris sur la seconde pile de ce thread, en ce moment.
@@ -187,4 +242,36 @@ test "pleine : None" {
     var p: Option<ptr<u64>> = sstack_alloc(u64, 18446744073709551615)
     assert(p.tag == Option.None)
     sstack_release(m)
+}
+
+test "la dernière page avant la garde s'écrit" {
+    var m: u64 = sstack_mark()
+    var p: ptr<u8> = sstack_alloc_or_exit(u8, 1)               // réservée
+    var rest: u64 = SSTACK_BYTES - sstack_used()
+    var q: ptr<u8> = sstack_alloc_or_exit(u8, rest)            // jusqu'à la fin : des adresses
+    q[rest - 1] = 7
+    assert(q[rest - 1] == 7)
+    var o: Option<ptr<u8>> = sstack_alloc(u8, 1)
+    assert(o.tag == Option.None)
+    sstack_release(m)
+    assert(sstack_trim(0))
+}
+
+test "après un pic, trim rend les pages" {
+    sstack {
+        var p: ptr<u8> = sstack_alloc_or_exit(u8, 4194304)    // 4 Mio : 1024 pages touchées
+        for (var i: u64 = 0; i < 4194304; i += 4096) {
+            p[i] = 1
+        }
+        var base: u64 = u64(p) & (0 - 4096)
+        assert(_sstack_resident(base, 4194304) >= 1000)
+        sstack_release(u64(p))                                 // le pic passé, rien n'est rendu
+        assert(_sstack_resident(base, 4194304) >= 1000)
+        assert(sstack_trim(65536))                             // 16 pages gardées au-delà du sommet
+        var kept: u64 = _sstack_resident(base, 4194304)
+        assert(kept <= 18)
+        assert(kept >= 16)
+        assert(p[0] == 1)                                      // gardée
+        assert(p[4194304 - 4096] == 0)                         // rendue : relue, elle vaut 0
+    }
 }
