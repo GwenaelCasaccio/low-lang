@@ -184,7 +184,10 @@ def test_a_comparison_is_an_argument_of_select_only() -> None:
         parser.parse("fn f(x: u64) -> u64 {\n    return g(x < 3)\n}\n")
 
 
-def test_select_chooses_integers() -> None:
+def test_floats_are_chosen_by_a_float_comparison() -> None:  # #381: vblendv, fcsel
     _, diags = sema.analyze(parser.parse("fn f(x: f32, y: f32) -> f32 {\n    var r: f32 = select(x < y, x, y)\n"
                                          "    return r\n}\n"))  # fmt: skip
-    assert any("select choisit entre entiers ou pointeurs" in d.message for d in diags), diags
+    assert not diags, diags
+    _, diags = sema.analyze(parser.parse("fn f(i: u64, x: f32, y: f32) -> f32 {\n"
+                                         "    var r: f32 = select(i < 3, x, y)\n    return r\n}\n"))  # fmt: skip
+    assert any("select suit une comparaison de flottants" in d.message for d in diags), diags

@@ -359,8 +359,8 @@ class _Hoister:
         pick, test = e.rhs, self.calls(e.lhs, line, out)
         assert isinstance(pick, s.BinOp) and isinstance(test, s.BinOp)
         literal = (s.Imm, s.FloatLit)
-        values = [self.kinds.of_field(x) for x in (pick.lhs, pick.rhs) if not isinstance(x, literal)]
-        lanes = next((k for k in values if k), kind)  # a constant has no type of its own: 104.0 is an f32 here
+        chosen_kinds = [self.kinds.of_field(x) for x in (pick.lhs, pick.rhs) if not isinstance(x, literal)]
+        lanes = next((k for k in chosen_kinds if k), kind)  # a constant has no type of its own: 104.0 is an f32 here
         known = [self.kinds.of_field(x) for x in (test.lhs, test.rhs) if not isinstance(x, literal)]
         if test.op in s.COMPARISONS and any(k in ("f32", "f64") for k in known):  # x < 1.5, x: f32
             other = next(k for k in known if k in ("f32", "f64"))

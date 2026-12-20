@@ -244,7 +244,9 @@ fn dot(a: ptr, b: ptr, n: u64) {        // a → rdi, b → rsi, n → rdx (ABI 
 - **`bitcast(x)`** (#381) : les bits de `x` lus dans le type de l'expression, autant de bits, un
   flottant et un entier : `var b: u64 = bitcast(x)` (`x: f64`), `var k: i64x4 = bitcast(v)`
   (`v: f64x4`) et retour. `vmovq` / `vmovd` (`fmov` sur aarch64) entre un flottant et un registre
-  général ; aucune instruction entre vecteurs (le même registre, lu en d'autres voies).
+  général ; aucune instruction entre vecteurs (le même registre, lu en d'autres voies). Une
+  constante entière dans des voies d'entiers, `k + 1000` sur un `i64x4`, est lue en mémoire comme
+  une constante flottante (la même valeur dans chaque voie).
 - **Rotation** : `rotl(T, x, k)`, `rotr(T, x, k)` (`std.int`), ou écrite
   `(x << (k & 63)) | (x >> ((64 - k) & 63))` (31 et 32 sur un `u32`), est une instruction. Compte
   constant : `rorx`, `ror`. Compte variable : `rol r, cl` sur x86, `ror` par un registre (`rorv`) sur
