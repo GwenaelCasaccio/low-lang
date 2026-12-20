@@ -111,7 +111,7 @@ class _Fn:
     arrays: dict[str, int] = field(default_factory=dict)  # local array -> displacement from rsp
     readonly: set[str] = field(default_factory=set)  # const globals (in .rodata)
     signatures: dict[str, s.Function] = field(default_factory=dict)  # functions of the program
-    pool: dict[tuple[str, int, float], s.Global] = field(default_factory=dict)  # float literals (.rodata)
+    pool: dict[tuple[str, int, float, str], s.Global] = field(default_factory=dict)  # float literals (.rodata)
     tables: list[JumpTable] = field(default_factory=list)  # jump tables of the match statements
     threads: dict[int, tuple[s.Loop, _LoopLabels]] = field(default_factory=dict)  # id(final match) -> its loop
     pos: int | None = None  # position of the statement being lowered (live ranges); None: unknown
@@ -1826,7 +1826,7 @@ def _x86(module: s.Module, diags: list[Diagnostic], avx512: bool) -> tuple[Progr
     order: list[s.Function] = []
     by_name = {f.name: f for f in module.functions}
     signatures = {f.name: f for f in module.externs} | by_name
-    pool: dict[tuple[str, int, float], s.Global] = {}  # shared: one constant per value and shape
+    pool: dict[tuple[str, int, float, str], s.Global] = {}  # shared: one constant per value and shape
     for f in [*module.functions, *module.externs]:
         if f.name in GAS_OPERATORS:  # `call shl`: an operator of gas's Intel syntax, not a symbol
             what = "un registre de segment" if f.name in SEGMENTS else "un opérateur de l'assembleur (syntaxe Intel)"

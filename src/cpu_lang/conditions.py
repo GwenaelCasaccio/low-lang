@@ -198,6 +198,15 @@ class _Hoister:
         out.append((name, held, e))
         return s.Name(name)
 
+    def held(self, e: s.Expr, kind: str, line: int, out: list[tuple[str, str, s.Expr]]) -> s.Name:
+        """e in a variable of type `kind` whatever its own (a constant spread over a vector's lanes)."""
+        if not isinstance(e, (s.Imm, s.FloatLit)):
+            return self.named(e, kind, line, out)
+        name = self.name(line)
+        self.kinds.vars[name] = kind
+        out.append((name, kind, e))
+        return s.Name(name)
+
     def shifted(self, e: s.Expr) -> s.Expr:
         """After && or ||, where a division cannot be computed beforehand: an unsigned one by a
         power of two is a shift, `n / 8` -> `n >> 3`, `n % 8` -> `n & 7`, and stays in the test."""
@@ -300,6 +309,9 @@ class _Hoister:
                         self.errors.append((line, msg))
                     return s.Imm(0)  # reported: nothing more to say about it
                 return self.named(call, "u64", line, out)
+            case s.BinOp("select", _, s.BinOp(lhs=s.Imm() | s.FloatLit(), rhs=s.Imm() | s.FloatLit())) if want:
+                chosen = self.select(e, want, line, out)  # two constants: the type they are wanted in
+                return chosen if top else self.named(chosen, want, line, out)
             case s.BinOp("select", _, pick):
                 kind = wider(self.kinds.of(pick), want) or "u64"
                 chosen = self.select(e, kind, line, out)
@@ -346,6 +358,24 @@ class _Hoister:
         """select(c, x, y) on variables and constants: the rest is computed before, both values."""
         pick, test = e.rhs, self.calls(e.lhs, line, out)
         assert isinstance(pick, s.BinOp) and isinstance(test, s.BinOp)
+        literal = (s.Imm, s.FloatLit)
+        chosen_kinds = [self.kinds.of_field(x) for x in (pick.lhs, pick.rhs) if not isinstance(x, literal)]
+        lanes = next((k for k in chosen_kinds if k), kind)  # a constant has no type of its own: 104.0 is an f32 here
+        known = [self.kinds.of_field(x) for x in (test.lhs, test.rhs) if not isinstance(x, literal)]
+        if test.op in s.COMPARISONS and any(k in ("f32", "f64") for k in known):  # x < 1.5, x: f32
+            other = next(k for k in known if k in ("f32", "f64"))
+            test = s.BinOp(
+                test.op,
+                *(self.held(x, other, line, out) if isinstance(x, literal) else x for x in (test.lhs, test.rhs)),
+            )
+        if re.fullmatch(s.FLOAT_LANES, lanes) and test.op in s.COMPARISONS:  # #381: vblendv, fcsel, bit
+            compared = next((k for k in known if k), lanes.replace("i64", "f64").replace("i32", "f32"))
+            sides: list[s.Expr] = [  # a constant takes the type of the other side (x < 0.0, x: f64x4)
+                x if isinstance(x, s.Name) else self.held(x, compared, line, out) for x in (test.lhs, test.rhs)
+            ]
+            chosen = [self.calls(x, line, out, want=lanes) for x in (pick.lhs, pick.rhs)]
+            chosen = [x if isinstance(x, s.Name) else self.held(x, lanes, line, out) for x in chosen]
+            return s.BinOp("select", s.BinOp(test.op, *sides), s.BinOp("pick", *chosen))
         if isinstance(test.lhs, s.Imm) and isinstance(test.rhs, s.Imm):
             # cmp wants a register; unsigned like any comparison (1 - 3, folded to -2, is 2^64 - 2)
             test = s.BinOp(test.op, self.named(test.lhs, "u64", line, out), test.rhs)

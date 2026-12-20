@@ -168,6 +168,7 @@ NEOVERSE_N2 = Uarch(
         "fadd": Cost(FP, 2),
         "fsub": Cost(FP, 2),
         "fmaxnm": Cost(FP, 2),
+        "fcsel": Cost(FP, 2, "choix selon les drapeaux (guide d'Arm)"),
         "fminnm": Cost(FP, 2),
         "fmul": Cost(FP, 3),
         "fdiv:32": Cost((_on(V0),), 10, _DIV, busy=10),

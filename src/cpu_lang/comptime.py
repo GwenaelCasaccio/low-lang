@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import ast
 import dataclasses
+import math
 import re
 from collections.abc import Callable, Iterator
 from typing import Any, get_args
@@ -675,10 +676,13 @@ def _literals(module: s.Module) -> s.Module:
             strings[lit.text] = s.Global(name, "u8", len(data) + 1, (*data, 0), True, 0, text=lit.text)
         return s.AddrOf(strings[lit.text].name)
 
+    def plus_zero(e: s.Expr | None) -> bool:  # -0.0 == 0.0 in Python: its bits are not zero
+        return isinstance(e, s.FloatLit) and e.value == 0.0 and math.copysign(1.0, e.value) > 0
+
     def zero(st: s.Assign | s.VarDecl) -> s.Assign | s.VarDecl:
-        if isinstance(st, s.Assign) and not st.op and st.value == s.FloatLit(0.0):
+        if isinstance(st, s.Assign) and not st.op and plus_zero(st.value):
             return dataclasses.replace(st, value=s.Imm(0))
-        if isinstance(st, s.VarDecl) and st.init == s.FloatLit(0.0):
+        if isinstance(st, s.VarDecl) and plus_zero(st.init):
             return dataclasses.replace(st, init=s.Imm(0))
         return st
 
