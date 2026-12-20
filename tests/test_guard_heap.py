@@ -12,6 +12,7 @@ import pytest
 from cpu_lang import codegen, parser, sema, testing
 from cpu_lang.ir import Level
 from cpu_lang.target import AARCH64
+from cpu_lang.target import TARGETS as TARGETS_BY_NAME
 
 needs_cc = pytest.mark.skipif(shutil.which("cc") is None, reason="cc absent")
 needs_qemu = pytest.mark.skipif(
@@ -132,3 +133,25 @@ def test_outside_the_tests_it_is_an_ordinary_heap() -> None:
     assert "cl_guard" not in text and "cl_site" not in text
     body = text[text.index("\nalloc__Node:") : text.index(".size alloc__Node,")]
     assert "+ 48]" not in body  # h[0].guard, never read
+
+
+@pytest.mark.parametrize("target", ["x86_64", "aarch64"])
+def test_the_stack_bounds_of_the_guard_functions_hold(target: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    """stacks.OWN gives the stack of the harness's guard functions to the threads that reach them
+    (a spawn under cpu-lang test): each bound holds for the harness as compiled, without the libc
+    (a program with threads has none)."""
+    import dataclasses
+
+    from cpu_lang import harness, stacks, variants
+
+    source = (harness.FOLDER / "tests.cl").read_text() + harness.glue(target, libc=False)
+    module = parser.parse(source, expand=False, base=harness.FOLDER)
+    on = variants.default_machine(dataclasses.replace(module, target=target))
+    program, _ = sema.analyze(parser.expand_module(module, on), target=TARGETS_BY_NAME[target])
+    names = ("cl_site", "cl_guard_alloc", "cl_guard_free")
+    bounds = {name: stacks.OWN[name][target] for name in names}
+    monkeypatch.setattr(stacks, "OWN", {k: v for k, v in stacks.OWN.items() if k not in names})
+    found = stacks.needs(program.functions)  # computed, not read from the table
+    for name in names:
+        got = found[name]
+        assert isinstance(got, int) and got <= bounds[name], (name, got)
