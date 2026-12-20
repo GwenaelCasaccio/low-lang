@@ -2814,7 +2814,7 @@ class Lowerer:
         t = self.type
         assert t.elem is not None
         lanes = 1 if t.scalar else t.bits // (8 * ELEM_SIZE[t.elem])
-        key = (t.elem, lanes, value)
+        key = (t.elem, lanes, value, str(value))  # str: -0.0 and 0.0 are equal keys otherwise
         if key not in self.fn.pool:
             name = f".LC{len(self.fn.pool)}"
             self.fn.pool[key] = s.Global(name, t.elem, lanes, (value,) * lanes, True, self.line)
@@ -3981,7 +3981,7 @@ class Lowerer:
             self.emit("vmovd", low, RegOp(sized(src.info.canonical, RegClass.GPR, 32)))
             self.emit("vpbroadcastd", t, low)
         elem = "i64" if wide else "i32"
-        key = (f"iota.{elem}", lanes, 0.0)
+        key = (f"iota.{elem}", lanes, 0.0, "")
         if key not in self.fn.pool:
             name = f".LC{len(self.fn.pool)}"
             self.fn.pool[key] = s.Global(name, "u64" if wide else "u32", lanes, tuple(range(lanes)), True, self.line)

@@ -672,7 +672,7 @@ class _Fn:
                     self.emit("mov", RegOp(f"{dest}.16b"), RegOp(f"{reg}.16b"))
                     return _Val(dest, False)
                 return _Val(reg, False)
-            case s.Imm(0) | s.FloatLit(0.0):
+            case s.Imm(0) | s.FloatLit(0.0) if str(getattr(e, "value", 0))[0] != "-":  # -0.0: not all zero bits
                 reg = dest or self.temp(t)
                 self.emit("movi", RegOp(f"{reg}.2d"), ImmOp(0))
                 return _Val(reg, dest is None)
