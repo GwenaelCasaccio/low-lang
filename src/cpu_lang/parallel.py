@@ -527,7 +527,13 @@ class _Reducer:
             s.Assign(s.Index(args, s.Imm(0)), "", s.Convert("u64", red.lo), line),
             s.Assign(s.Index(args, s.Imm(1)), "", s.Convert("u64", red.hi), line),
             s.Assign(s.Index(args, s.Imm(2)), "", s.Imm(threads), line),
-            s.Assign(s.Index(args, s.Imm(3)), "", s.Convert("u64", s.Ref(s.Index(cells, s.Imm(0)))), line),
+            # the slots from the first line boundary in cells (one line to spare): slot 0 not in the
+            # line of args, which every thread reads (#610: false sharing once seen)
+            _decl(f"{tag}_base", s.Convert("u64", s.Ref(s.Index(cells, s.Imm(0)))), line),
+            bin_("base", "+", nm("base"), s.Imm(63)),
+            bin_("base", ">>", nm("base"), s.Imm(6)),
+            bin_("base", "<<", nm("base"), s.Imm(6)),
+            s.Assign(s.Index(args, s.Imm(3)), "", nm("base"), line),
         ]
         for j, n in enumerate(captured):
             out.append(s.Assign(s.Index(args, s.Imm(4 + j)), "", s.Convert("u64", s.Name(n)), line))
