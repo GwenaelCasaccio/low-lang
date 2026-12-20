@@ -38,6 +38,13 @@ const HEAP_SMALL = 65536            // au-delà : un mmap par bloc
 const HEAP_CHUNK = 1048576          // une tranche, découpée en blocs
 const HEAP_MAX_BYTES = 72057594037927936   // 2^56 : n * taille ne déborde pas
 const CL_TESTING = 0                // 1 dans le binaire de `cpu-lang test` (testing.py) : le tas de garde
+// Les requêtes client de valgrind (#84), dans le binaire de test seulement : `cpu-lang test
+// --memcheck` voit ainsi chaque bloc du tas comme un malloc. Hors de valgrind, elles ne font rien.
+const VG_MALLOCLIKE = 4865          // 0x1301
+const VG_FREELIKE = 4866            // 0x1302
+const VG_NOACCESS = 1296236544      // 0x4d430000
+const VG_UNDEFINED = 1296236545
+const VG_DEFINED = 1296236546
 
 struct Heap {
     heads: ptr<u64>   // la tête de la liste libre de chaque classe (0 : vide), dans sa propre page
@@ -94,6 +101,21 @@ fn heap_init_in(h: ptr<Heap>, mem: ptr<u8>, bytes: u64) -> bool {
     h[0].next = (at + 648 + 63) & (0 - 64)   // après les 81 têtes de 8 o, à la ligne suivante
     h[0].end = at + bytes
     return 1
+}
+
+// Une requête à valgrind (cl_vg, le harnais de test) ; chaque appel est sous comptime if
+// (CL_TESTING == 1) : le binaire hors des tests n'en a aucune trace.
+fn _vg(req: u64, a: u64, b: u64, c: u64, d: u64) {
+    comptime if (CL_TESTING == 1) {
+        var args: [u64; 6]
+        args[0] = req
+        args[1] = a
+        args[2] = b
+        args[3] = c
+        args[4] = d
+        args[5] = 0
+        cl_vg(u64(&args[0]), 0)
+    }
 }
 
 // Sous cpu-lang test, un tas de garde (voir en tête) ; ailleurs, heap_init(h, limit). Le plafond
@@ -216,6 +238,9 @@ fn _alloc_slow(comptime T: type, h: ptr<Heap>, n: u64) -> Option<ptr<T>> {
     if (p == 0) {
         return Option.None
     }
+    comptime if (CL_TESTING == 1) {
+        _vg(VG_MALLOCLIKE, p, bytes, 0, 0)
+    }
     return Option.Some(ptr<T>(p))
 }
 
@@ -259,7 +284,13 @@ fn alloc(comptime T: type, h: ptr<Heap>, n: u64) -> Option<ptr<T>> {
         return tail _alloc_slow(T, h, n)
     }
     var block: ptr<u64> = ptr<u64>(p)
+    comptime if (CL_TESTING == 1) {
+        _vg(VG_DEFINED, p, 8, 0, 0)       // valgrind : le lien d'un bloc libre se lit
+    }
     heads[c] = block[0]           // le suivant devient la tête
+    comptime if (CL_TESTING == 1) {
+        _vg(VG_MALLOCLIKE, p, n * size_of(T), 0, 0)
+    }
     return Option.Some(ptr<T>(p))
 }
 
@@ -274,6 +305,9 @@ fn dealloc(comptime T: type, h: ptr<Heap>, p: ptr<T>, n: u64) {
         }
     }
     if (n > HEAP_SMALL / size_of(T)) {
+        comptime if (CL_TESTING == 1) {
+            _vg(VG_FREELIKE, u64(p), 0, 0, 0)
+        }
         return tail _heap_unmap(h, u64(p), n * size_of(T))
     }
     var c: u64 = heap_class(n * size_of(T))
@@ -281,6 +315,9 @@ fn dealloc(comptime T: type, h: ptr<Heap>, p: ptr<T>, n: u64) {
     var block: ptr<u64> = ptr<u64>(p)
     block[0] = heads[c]
     heads[c] = u64(p)
+    comptime if (CL_TESTING == 1) {
+        _vg(VG_FREELIKE, u64(p), 0, 0, 0)  // après le lien écrit : le bloc n'est plus à personne
+    }
 }
 
 // Pour un script : s'arrêter si la mémoire manque, écrit exprès à l'appel.

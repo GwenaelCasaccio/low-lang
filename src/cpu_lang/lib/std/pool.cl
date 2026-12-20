@@ -33,8 +33,14 @@ fn pool_alloc(comptime T: type, p: ptr<Pool>) -> Option<ptr<T>> {
     var b: u64 = p[0].head
     if (b != 0) {                                  // un bloc libéré : le réutiliser
         var link: ptr<u64> = ptr<u64>(b)
+        comptime if (CL_TESTING == 1) {
+            _vg(VG_DEFINED, b, 8, 0, 0)    // valgrind : le lien d'un bloc libre se lit
+        }
         p[0].head = link[0]
         p[0].live += 1
+        comptime if (CL_TESTING == 1) {
+            _vg(VG_MALLOCLIKE, b, size_of(T), 0, 0)
+        }
         return Option.Some(ptr<T>(b))
     }
     var o: Option<ptr<T>> = alloc(T, p[0].heap, 1)
@@ -50,6 +56,9 @@ fn pool_free(comptime T: type, p: ptr<Pool>, x: ptr<T>) {
     var link: ptr<u64> = ptr<u64>(x)               // x n'est plus lu : le même registre
     link[0] = old
     p[0].live -= 1
+    comptime if (CL_TESTING == 1) {
+        _vg(VG_FREELIKE, u64(x), 0, 0, 0)
+    }
 }
 
 // objets vivants (alloués moins libérés)
@@ -62,7 +71,13 @@ fn pool_release(comptime T: type, p: ptr<Pool>) {
     var b: u64 = p[0].head
     while (b != 0) {
         var link: ptr<u64> = ptr<u64>(b)
+        comptime if (CL_TESTING == 1) {
+            _vg(VG_DEFINED, b, 8, 0, 0)
+        }
         var next: u64 = link[0]
+        comptime if (CL_TESTING == 1) {
+            _vg(VG_MALLOCLIKE, b, size_of(T), 0, 0)    // rendu au tas comme un bloc vivant
+        }
         dealloc(T, p[0].heap, ptr<T>(b), 1)
         b = next
     }

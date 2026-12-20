@@ -399,6 +399,7 @@ fn cl_main(argc: i32, argv: ptr<ptr<u8>>) -> i32 {
         if (pid == 0) {
             _child(k, data)
         }
+        _report("pid", 2, k, u64(pid), 0, 0)      // --memcheck : le journal de valgrind de ce test
         while (_wait(pid, _STATUS) == -4) {        // EINTR
         }
         var status: u64 = u64(u32(_STATUS[0]))

@@ -6107,6 +6107,36 @@ tas en profitent sans rien changer. Le test s'arrête et dit pourquoi :
   `align_of(T)` près de la page protégée), une lecture avant le début du bloc, une adresse
   calculée qui tombe dans un autre bloc.
 
+#### Sous valgrind : `cpu-lang test --memcheck` (#84)
+
+Étage 3 aussi : memcheck travaille sur le binaire, donc sur l'assembleur généré (ASan, lui,
+instrumente le C à la compilation). `cpu-lang test --memcheck f.cl` lance les tests sous
+`valgrind --tool=memcheck --leak-check=full`. Le tas de `std.alloc` n'est pas `malloc` : dans le
+binaire de test seulement, `alloc`, `dealloc`, `std.pool` et `std.arena` disent à valgrind leurs
+blocs par des requêtes client (`MALLOCLIKE_BLOCK`, `FREELIKE_BLOCK`, `MAKE_MEM_NOACCESS` /
+`UNDEFINED` / `DEFINED` : la séquence `rol rdi, 3 ; rol rdi, 13 ; rol rdi, 61 ; rol rdi, 51 ;
+xchg rbx, rbx` de `valgrind.h`, dans `lib/harness/valgrind_x86_64.s`). Hors de valgrind, ces
+requêtes ne font rien ; hors du binaire de test (`asm`, `sim`, `bench`), elles n'existent pas
+(`comptime if (CL_TESTING == 1)`). Un test dont le processus a une erreur échoue, avec la ligne
+du `.cl` (la plus proche dans le fichier testé) :
+
+```
+✘ fuite  (m.cl:42)  memcheck : ligne 10 : fuite de 16 o ; ligne 10 : fuite de 16 o
+✘ après libération  (m.cl:52)  memcheck : ligne 58 : lecture invalide de 8 o
+✘ non initialisée  (m.cl:63)  memcheck : ligne 70 : valeur non initialisée lue
+✘ arène remise à zéro  (m.cl:76)  memcheck : ligne 85 : écriture invalide de 8 o
+```
+
+- **Ce que valgrind voit** : un bloc rendu (lu ou écrit ensuite), un octet jamais écrit dont une
+  décision dépend, un bloc perdu (plus aucune adresse ne le désigne), l'arène après
+  `arena_reset`. Un bloc repris aussitôt par la liste libre redevient valide pour lui : le tas de
+  garde (`heap_init_guard`) attrape ce cas, pas memcheck.
+- **x86-64 seulement** : sous qemu, valgrind ne tourne pas ; `--memcheck` le dit et s'arrête.
+  Le harnais d'aarch64 a sa séquence aussi (`valgrind_aarch64.s`), pour une machine aarch64.
+- **Pour valgrind** : les lignes `.cfi_undefined` (utiles à gdb) sont retirées du binaire de
+  `--memcheck`, sans quoi il ne remonte pas la pile ; un mot en `.data` fait que le segment
+  inscriptible est lu depuis le fichier, ce qu'il attend pour lire symboles et lignes.
+
 ### Disposition de la mémoire : `cpu-lang layout`
 
 Où vit chaque donnée, à l'octet près :
