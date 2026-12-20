@@ -756,10 +756,42 @@ class MpmdResult:
     cpu: int
     team: tuple[int, ...]  # the CPUs the process may run on: one core per thread
     emulated: bool = False
+    # #596, a function with scope contracts: per call, the loads served by a line another core had
+    # modified (perf, HITM), all scopes together; None: not counted (no perf, another machine)
+    hitm: float | None = None
+    fn: IrFunction | None = None
 
     @property
     def error(self) -> float:
         return (self.report.cycles - self.cycles_per_call) / self.cycles_per_call
+
+
+# #596: loads whose line came modified from another core's cache (snoop HitM), per core type. Two
+# E-cores of one module share their L2: a line passing between them is not counted
+HITM_EVENTS = {
+    "golden_cove": "cpu_core/mem_load_l3_hit_retired.xsnp_fwd/",
+    "gracemont": "cpu_atom/mem_load_uops_retired.hitm/",
+}
+
+
+def _hitm(built: Whole, ua: Uarch, team: list[int], reps: int) -> float | None:
+    """perf stat around reps calls (the harness's values mode, each call on the starting data),
+    the threads included: the HITM loads per call. None if perf or the event is missing."""
+    event = HITM_EVENTS.get(ua.key)
+    perf = shutil.which("perf")
+    if event is None or perf is None or TARGETS[built.target].emulator:
+        return None
+    with tempfile.NamedTemporaryFile(prefix="cpu-lang-hitm-", suffix=".csv") as out:
+        prefix = [perf, "stat", "-x", ",", "-e", event, "-o", out.name, "--", *_pinned(team)]
+        try:
+            built.run(benchrun.VALUES, reps, 1, prefix=prefix)
+        except BenchError:
+            return None
+        for row in Path(out.name).read_text().splitlines():
+            field0 = row.split(",")[0]
+            if row and not row.startswith("#") and field0.isdigit():
+                return int(field0) / reps
+    return None
 
 
 def mpmd_cores(ua: Uarch) -> dict[int, Uarch]:
@@ -788,9 +820,11 @@ def measure_mpmd(
         built = build_whole(program, fn, Path(tmp))
         # the CPUs for its threads (taskset), not `cpus`: the harness would call fn on each of them
         out = built.run(benchrun.TIME, reps, trials, prefix=_pinned(team), cpus=[cpu])
+        hitm = _hitm(built, ua, team, reps) if fn.scopes else None
     run = benchrun.timed(out, [])
     _check_time(fn.name, run, trials)
-    return MpmdResult(fn.name, report, run.cycles, run.ghz, cpu, tuple(team), bool(TARGETS[fn.target].emulator))
+    emulated = bool(TARGETS[fn.target].emulator)
+    return MpmdResult(fn.name, report, run.cycles, run.ghz, cpu, tuple(team), emulated, hitm, fn)
 
 
 def _team(cpu: int, cpus: list[int], spawned: int) -> list[int]:

@@ -177,7 +177,7 @@ block: "{" _NL stmt* "}"
      | "lock" "(" lvalue ")" [lock_kind] section _NL -> lock_stmt  // lock(m[0]) { ... }: a critical section
      | "barrier" "(" lvalue "," expr ")" _NL -> barrier_stmt  // barrier(b[0], n): the n threads meet here (#198)
      | "barrier" "(" lvalue "," expr ")" "@tree" "(" expr "," expr ")" _NL -> barrier_tree  // groups of k, id the thread's number (#599)
-     | "scope" block _NL -> scope_stmt    // scope { spawn(...) f(x) }: its threads joined at each exit (threads.py)
+     | expect* "scope" block _NL -> scope_stmt    // scope { spawn(...) f(x) }: its threads joined at each exit (threads.py)
      | "spawn" "(" spawn_opt ("," spawn_opt)* ")" call_stmt -> spawn_stmt  // spawn(stack = 65536) f(a, &x)
      | "parallel" "(" spawn_opt ("," spawn_opt)* ")" cfor_stmt -> parallel_stmt  // parallel(threads = 8) for (...) { } (#201)
      | label
@@ -356,7 +356,8 @@ for_each: expect* "for" iter_binds "in" iter_src iter_filter? ("," red_opt)* blo
 // (checked at compile time, for the target: x86 keeps the stores in order, aarch64 does not)
 // in_register(pc, base): each variable stays in a register, in the whole function: not in
 // memory, not saved around a call (checked at compile time; before a loop or before `fn`)
-expect: "@expect" "(" [NAME ":"] NAME ["(" (NAME | INT) ")"] CMPOP (NUMBER | NAME) ")" _NL  // scaling(8) >= 6 (#203)
+// transfers_per_msg <= 0.2, per = n: before a scope, the lines its threads received / n (#596)
+expect: "@expect" "(" [NAME ":"] NAME ["(" (NAME | INT) ")"] CMPOP (NUMBER | NAME) ["," "per" "=" (NAME | INT)] ")" _NL  // scaling(8) >= 6 (#203)
       | "@expect" "(" NAME ")" _NL -> expect_flag
       | "@expect" "(" "publishes" "(" NAME "before" NAME ")" ")" _NL -> expect_publishes
       | "@expect" "(" "in_register" "(" NAME ("," NAME)* ")" ")" _NL -> expect_in_register
