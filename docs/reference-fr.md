@@ -2602,8 +2602,8 @@ $ cpu-lang explore examples/gemm.cl -f kernel --set MR=2,4,6,8 --set NR=2,3 --pe
 
 ### Une adresse locale ne sort pas de sa fonction
 
-Un tableau local, une struct locale ou `&x` vivent dans le cadre, rendu au retour. Les renvoyer est
-une erreur, sur les deux cibles :
+Un tableau local, une struct locale ou `&x` vivent dans le cadre, rendu au retour. Les renvoyer ou
+les ranger hors du cadre est une erreur, sur les deux cibles :
 
 ```
 fn f(i: u64) -> ptr<u64> {
@@ -2617,9 +2617,24 @@ Le compilateur suit l'adresse (`frames.py`) à travers une variable, une tranche
 champ d'une struct locale, et les appels : il sait de quels paramètres vient le résultat de chaque
 fonction, donc `return id(&t[0])` est refusé aussi. Un `return tail g(&t[0])` l'est pour la même
 raison. L'ordre des instructions n'est pas suivi : un pointeur qui reçoit une adresse locale quelque
-part la porte partout. Ce qui échappe encore : une adresse rangée en mémoire (dans une globale,
-à travers un pointeur), recalculée depuis une variable `u64`, ou rendue par une fonction externe ou
-un appel indirect.
+part la porte partout.
+
+La ranger là où elle survivrait au cadre est aussi une erreur (#80) : dans une globale, ou à travers
+un pointeur qui peut sortir du cadre (un paramètre, de la mémoire prise à un tas, un pointeur
+d'origine inconnue), directement, à travers une variable, un appel (`id(&t[0])`) ou le champ d'une
+struct locale qui la garde (`r[0] = w`) :
+
+```
+fn f(out: ptr<ptr<u64>>) {
+    var t: [u64; 4]
+    out[0] = &t[1]    // erreur : f range une adresse locale (&t[1]) dans la mémoire que pointe le paramètre out
+}
+```
+
+La garder dans une variable, un tableau ou une struct locale, ou à travers un pointeur qui ne
+désigne que le cadre (`p = &keep[0]`, puis `p[1] = &t[3]`) reste permis. Ce qui échappe encore :
+une adresse relue depuis la mémoire, recalculée depuis une variable `u64`, ou rendue par une
+fonction externe ou un appel indirect.
 
 ### `return tail f(x)` : l'appel terminal, écrit et vérifié
 

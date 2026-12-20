@@ -288,3 +288,64 @@ def test_a_local_address_is_not_returned(kind: str, body: str, target: str) -> N
 )
 def test_any_other_address_is(kind: str, body: str, target: str) -> None:
     assert _escape(kind, body, "q", target) == []
+
+
+STORES = """
+struct R {
+    a: u64
+    p: ptr<u64>
+}
+global K: [ptr<u64>; 2]
+fn id(p: ptr<u64>) -> ptr<u64> {
+    return p
+}
+fn f(i: u64, out: ptr<ptr<u64>>, r: ptr<R>) -> u64 {
+    var t: [u64; 4]
+    t[0] = i
+    var w: R
+    w.a = 1
+    w.p = &t[0]
+BODY
+    return t[0]
+}
+"""
+
+
+def _stores(body: str, target: str) -> list[str]:
+    lines = "\n".join(f"    {line}" for line in body.split(" ; "))
+    _, diags = sema.analyze(parser.parse(STORES.replace("BODY", lines)), target=TARGETS[target])
+    return [d.message for d in diags if d.level is Level.ERROR]
+
+
+@pytest.mark.parametrize("target", TARGETS)
+@pytest.mark.parametrize(
+    ("body", "where"),
+    [
+        ("K[0] = &t[1]", "dans la globale K"),
+        ("K[1] = &i", "dans la globale K"),
+        ("out[0] = &t[0]", "que pointe le paramètre out"),
+        ("out[0] = id(&t[0])", "que pointe le paramètre out"),
+        ("var p: ptr<ptr<u64>> = &out[1] ; p[0] = t", "que pointe le paramètre out"),
+        ("r[0].p = w.p", "que pointe le paramètre r"),
+        ("r[0] = w", "que pointe le paramètre r"),
+        ("var m: ptr<ptr<u64>> = ptr<ptr<u64>>(i) ; m[0] = &t[2]", "que pointe m (hors du cadre)"),
+    ],
+)
+def test_a_local_address_is_not_stored_where_it_outlives_the_frame(body: str, where: str, target: str) -> None:
+    errors = _stores(body, target)
+    assert any("f range une adresse locale" in m and where in m for m in errors), errors
+
+
+@pytest.mark.parametrize("target", TARGETS)
+@pytest.mark.parametrize(
+    "body",
+    [
+        "var keep: [ptr<u64>; 2] ; keep[0] = &t[1]",
+        "var keep: [ptr<u64>; 2] ; var p: ptr<ptr<u64>> = &keep[0] ; p[1] = &t[3]",
+        "w.p = &t[2]",
+        "out[0] = &out[1][0]",
+        "K[0] = out[0] ; out[1] = &K[0][1]",
+    ],
+)
+def test_stored_in_the_frame_or_not_local_it_is_accepted(body: str, target: str) -> None:
+    assert _stores(body, target) == []

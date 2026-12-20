@@ -869,8 +869,27 @@ fn f(i: u64) -> slice<u64> {
 }
 ```
 
-This is a cheap check, not a full proof. An address stored into memory (a global, through a
-pointer), rebuilt from a `u64`, or returned by an external function or an indirect call is
-not followed.
+Storing a local address where it would outlive the frame is an error too: in a global, or
+through a pointer that may point outside the frame (a parameter, heap memory, a pointer of
+unknown origin):
+
+```cl-error
+fn remember(out: ptr<ptr<u64>>) {
+    var t: [u64; 4]
+    out[0] = &t[1]
+}
+```
+
+```text
+erreur: remember range une adresse locale (&t[1]) dans la mémoire que pointe le paramètre
+out (celle de l'appelant) : t est dans son cadre, rendu au retour, et l'adresse y
+survivrait. Garde-la dans une variable ou un tableau local, ou prends la mémoire à un tas
+```
+
+("remember stores a local address into the memory its parameter out points to.") Keeping it
+in a local variable, a local array or struct, or through a pointer into the frame is fine.
+
+This is a cheap check, not a full proof. An address loaded back from memory, rebuilt from a
+`u64`, or returned by an external function or an indirect call is not followed.
 
 Next: [6. Types for safety](06-types-for-safety.md)
