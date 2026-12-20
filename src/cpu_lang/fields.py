@@ -169,30 +169,53 @@ def _promotable(kind: str) -> bool:
 
 
 def _forwarded(body: tuple[s.Stmt, ...], structs: dict[str, str]) -> tuple[s.Stmt, ...]:
-    """`var p: ptr<S> = &v`, p never written again, used as p[0].x or as an argument: v itself."""
+    """`var p: ptr<S> = &v`, p never written again, used as p[0].x or as an argument: v itself.
+    So is `var q: ptr<S> = p` (what an @inline called from an @inline leaves): v too."""
     names = [st.name for st in walk(body) if isinstance(st, s.VarDecl)]
     views: dict[str, str] = {}
-    for st in walk(body):
+    parents: dict[str, str] = {}  # q -> p, for var q: ptr<S> = p
+    decls = [st for st in walk(body) if isinstance(st, s.VarDecl) and names.count(st.name) == 1]
+    for st in decls:
         match st:
             case s.VarDecl(name=name, kind=kind, init=s.Ref(target=s.Name(v))) if (
-                names.count(name) == 1 and v in structs and kind == f"ptr<{structs[v]}>"
+                v in structs and kind == f"ptr<{structs[v]}>"
             ):
                 views[name] = v
-    views = {p: v for p, v in views.items() if not _more_than_a_name(body, p)}
+    grown = True
+    while grown:
+        grown = False
+        for st in decls:
+            match st:
+                case s.VarDecl(name=name, kind=kind, init=s.Name(q)) if (
+                    q in views and name not in views and kind == f"ptr<{structs[views[q]]}>"
+                ):
+                    views[name] = views[q]
+                    parents[name] = q
+                    grown = True
+    chained = set(parents)
+    while True:
+        kept = {p: v for p, v in views.items() if not _more_than_a_name(body, p, chained)}
+        kept = {p: v for p, v in kept.items() if parents.get(p, p) in kept or p not in parents}
+        chained &= set(kept)
+        if kept == views:
+            break
+        views = kept
     return _renamed(body, views) if views else body
 
 
-def _more_than_a_name(node: Any, p: str) -> bool:
+def _more_than_a_name(node: Any, p: str, chained: set[str] = frozenset()) -> bool:  # type: ignore[assignment]
     match node:
+        case s.VarDecl(name=name, init=s.Name(q)) if q == p and name in chained:
+            return False  # var q: ptr<S> = p: q is v as well
         case s.Index(base=base, index=index, field=fld) if base == p:
             return index != s.Imm(0) or fld is None
         case s.FnCall(args=args):
-            return any(_more_than_a_name(a, p) for a in args if a != s.Name(p))
+            return any(_more_than_a_name(a, p, chained) for a in args if a != s.Name(p))
         case s.Name(ident):
             return ident == p
         case s.Range(base=base) | s.MemTerm(name=base) if base == p:
             return True
-    return any(_more_than_a_name(c, p) for c in _children(node))
+    return any(_more_than_a_name(c, p, chained) for c in _children(node))
 
 
 def _renamed(node: Any, views: dict[str, str]) -> Any:

@@ -232,6 +232,7 @@ fn dot(a: ptr, b: ptr, n: u64) {        // a → rdi, b → rsi, n → rdx (ABI 
   `frintz`, `fmadd` / `fmla` sur aarch64. `round` va au plus proche, à égalité vers le pair (2,5 → 2,
   comme `roundeven` en C, pas `round`). `fma(a, b, c)` vaut `a * b + c` en un seul arrondi sur les
   deux cibles ; écrit `a * b + c`, x86-64 fusionne aussi mais pas aarch64 (#632).
+
 - **Décalages en voies** (#628) : `v << k` et `v >> k` sur `i64x4`, `i32x8` (`i64x2`, `i32x4` sur
   aarch64), `k` une constante : `vpsllq` / `vpsrlq` (`vpslld` / `vpsrld`), `shl` / `ushr` sur NEON.
   `>>` fait entrer des zéros dans chaque voie, comme sur un `u64`, même pour un type `i` : AVX2 n'a
@@ -5778,6 +5779,7 @@ coût par élément, pour le P-core et pour l'E-core**, vérifiés par
 | `std.str` | `str_len`, `str_eq`, `str_hash` (FNV-1a), `str_find`, `str_parse_u64`, `str_copy`, `str_concat`, `str_from_u64`, `str_print` : des `slice<u8>` | `str_hash` 4 c/octet (dépendances) ; `str_find` 2 c, `str_eq` 2,5 c / 32 octets | 6 ; `str_find` 3, `str_eq` 3,5 / 32 |
 | `std.text` | `text_find(s, quoi)` (une sous-chaîne), `text_starts_with`, `text_ends_with`, `text_trim` ; les générateurs `text_split(s, c)` et `text_lines(s)`. Rien n'est copié : les morceaux sont des tranches de `s` (#285) | 32 octets par bloc | 32 octets par bloc |
 | `std.int` | `checked_*`, `saturating_*`, `wrapping_*` (`add`, `sub`, `mul`), `clz`, `ctz`, `rotl`, `rotr`, `bswap`, `bit_reverse`, pour tout entier de 8 à 64 bits (#288) | scalaire | scalaire |
+| `std.rand` | `Xoshiro` (xoshiro256**) et `Pcg` (PCG64, XSL-RR 128/64) : `xoshiro_seed(graine)` (splitmix64), `xoshiro_next(&r)` (→ `u64`), `xoshiro_f64` (→ `[0, 1)`, 53 bits), `xoshiro_below(&r, n)` (sans biais, Lemire), `xoshiro_fill(&r, a, n)`, `xoshiro_jump` (2^128 pas) ; `pcg_seed`, `pcg_init(état, suite)`, `pcg_next`, `pcg_f64`, `pcg_below`. L'état est une struct de l'appelant (#290) | `xoshiro_next` : 3,0 c simulés ; `pcg_next` 7,2 | 4,0 ; 9,8 |
 | `std.utf8` | `utf8_valid(s)` (Keiser et Lemire), `utf8_count(s)` : les caractères | 6,7 c / 32 octets non ASCII | 13,5 c |
 | `std.json` | `json_index(s, out)` (→ `Result<u64, JsonError>`) : l'étage 1 d'un parseur, les positions des signes et du début de chaque chaîne, nombre ou mot ; l'UTF-8 est vérifié ; `s.len + 16` places dans `out` (#429, #430) | 16,2 c / 64 octets ASCII sans élément à écrire ; 1,07 × simdjson sur son corpus ([contre simdjson](docs/json-contre-simdjson.md)) | 24,2 c ; 1,14 × simdjson |
 | `std.json` | `json_parse(&d, &h, s)` (→ `Result<u64, JsonError>`) : le texte entier, une bande au format de simdjson dans `d.tape` (genre dans l'octet du haut ; `{` `[` : la place d'après la fin et le nombre d'éléments ; nombres `l` `u` `d` suivis de leur valeur) et les chaînes sans échappements dans `d.text` ; `JsonDoc` se réutilise (`json_init`, `json_reserve`, `json_free`), le texte n'a pas besoin d'octets en plus après lui ; mêmes erreurs que simdjson (#431) | 1,42 × simdjson DOM, de bout en bout (bande identique sur son corpus) | 1,48 × |
@@ -5941,6 +5943,15 @@ coût par élément, pour le P-core et pour l'E-core**, vérifiés par
   mélange est testé sur neuf familles de clés, il n'a pas l'avalanche de wyhash. La graine est
   connue : rien de tout cela ne protège d'un adversaire qui choisit les clés. `str_hash` (FNV-1a)
   reste dans `std.str`. `bench/hash.cl` mesure les clés courtes et `Map<Str, u64>`.
+- **Hasard** (`std.rand`, #290) : xoshiro256** et PCG64, aux sorties identiques à celles de
+  `xoshiro256starstar.c` et de `pcg64_random_r` pour le même état (vérifié par les tests du module,
+  saut de 2^128 pas compris). La graine passe par splitmix64. `below(n)` prend la moitié haute du
+  produit 64 × 64 → 128 et ne retire qu'une fois sur 2^64 / n au plus (le chemin rare est `@cold`).
+  PCG64 tient son état de 128 bits dans deux mots : `mulhi` et trois produits, la retenue par
+  `select` (un branchement serait mal prédit une fois sur deux). `bench/rand.cl` contre la
+  référence C sur `__uint128_t` : 1,0 à 1,2 × sur Golden Cove, 1,2 à 1,4 × sur Gracemont. Remplir
+  un tableau par quatre flux entrelacés ne gagne rien en scalaire, en C non plus (16 mots d'état,
+  et un tour borné par le front-end) ; en voies il faudrait des décalages de vecteurs d'entiers (#628).
 - **Écrire et lire** (`std.io`, `std.file`, #287), sans la libc. `print` fait un appel système tout
   de suite : rien n'est perdu si le programme plante, mais une boucle de `print` est lente. Pour un
   gros volume, un `Writer` remplit un tampon que l'appelant fournit (local, global ou pris sur un
@@ -6929,6 +6940,7 @@ src/cpu_lang/
 - [x] `std.float` : un `f64` lu dans un texte, exact, et écrit au plus court, mesuré contre `std::from_chars`, `std::to_chars`, `strtod` et `printf` (#286)
 - [x] `std.string` : `String` sur le tas et `SmallString` en place, mesurées contre `std::string` (#291)
 - [x] `std.hash` : wyhash pour les octets, mélange des entiers, qualité testée (#284)
+- [x] `std.rand` : xoshiro256** et PCG64, sorties de référence, intervalle sans biais, mesurés contre C (#290)
 - [x] `std.pool` : libération individuelle par liste libre, au-dessus de l'arène (sur le tas de `std.alloc` depuis #273)
 - [x] gdb : variables et paramètres (DWARF tiré de l'allocation, plages de validité), structures, fichiers importés
 - [x] Simulation des appels indirects (`call rax`) : adresses des fonctions, stores suivis
