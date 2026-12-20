@@ -296,8 +296,8 @@ UNKNOWN = Semantics(arity=(), dest_read=True, known=False)
 # aarch64, instructions written in a program (aarch64._RAW): they set their first operand without reading
 # it. Not `bit` nor `udot`, which read it; `and` has three operands here, two on x86.
 WRITES_FIRST = frozenset({"cmeq", "cmgt", "cmge", "cmhi", "cmhs", "fcmeq", "fcmgt", "fcmge", "mvn", "and", "orr",
-                          "shrn", "ushr", "fmov", "umov", "rbit", "clz", "rev", "cnt", "tbl", "ext", "pmull", "addp",
-                          "uaddw", "uaddw2", "saddw", "saddw2",
+                          "shrn", "ushr", "shl", "fmov", "umov", "rbit", "clz", "rev", "cnt", "tbl", "ext", "pmull",
+                          "addp", "uaddw", "uaddw2", "saddw", "saddw2",
                           *(f"{s}{m}{v}" for s in "su" for m in ("max", "min") for v in ("", "v"))})  # fmt: skip
 
 

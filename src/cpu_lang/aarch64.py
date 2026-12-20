@@ -696,6 +696,13 @@ class _Fn:
                 names = "16b" if m in ("and", "orr", "eor") else _ARRANGEMENT[t.elem or "f32"]
                 self.emit(m, RegOp(f"{out}.{names}"), RegOp(f"{a.reg}.{names}"), RegOp(f"{b.reg}.{names}"))
                 return _Val(out, dest is None)
+            case s.BinOp("<<" | ">>" as op, lhs, s.Imm(k)) if t.elem in _INT_LANES:  # #628: shl, ushr #k
+                a = self.value(lhs, t)
+                self.release(a)
+                out = dest or self.temp(t)
+                names = _ARRANGEMENT[t.elem]
+                self.emit("shl" if op == "<<" else "ushr", RegOp(f"{out}.{names}"), RegOp(f"{a.reg}.{names}"), ImmOp(k))
+                return _Val(out, dest is None)
             case s.FloatLit():  # a constant in every lane
                 return self.vec_value(s.Call("splat", e), t, dest)
             case s.BinOp(op, lhs, rhs) if op in _FP_MASKS and t.elem in ("f32", "f64"):  # v > lim: a mask

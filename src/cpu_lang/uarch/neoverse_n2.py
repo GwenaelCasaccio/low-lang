@@ -218,6 +218,7 @@ NEOVERSE_N2 = Uarch(
             for m in ("addv", "smaxv", "umaxv", "sminv", "uminv")
         },
         "ushr.v": Cost((_on(V1),), 2, "décalage à droite de chaque lane : V1 seulement (guide d'Arm)"),
+        "shl.v": Cost((_on(V1),), 2, "décalage à gauche de chaque lane : V1 seulement (guide d'Arm)"),
         "shrn.v": Cost((_on(V1),), 2, "décalage à droite et rétrécissement : V1 seulement"),
         # popcount(x): fmov d, x; cnt v.8b (bits set per byte); addv b, v.8b (the bytes added); fmov w, s
         "ext.v": Cost(FP, 2, "octets de deux registres à la suite"),
