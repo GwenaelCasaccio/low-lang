@@ -929,4 +929,43 @@ Consuming it in one branch only, or inside a loop when it was declared outside, 
 too, and so is storing it where nothing owns it (`q[0] = a`): write `raw(a)` to say it is no
 longer owned.
 
+## References: `ref<T>`
+
+A `ref<T>` is a loan. It can be indexed, compared, or passed to another `ref<T>` parameter, but
+it is never kept: it cannot be stored in memory, a global or a struct, returned, or passed to a
+parameter that is not a `ref<T>`. No lifetime annotations are needed, because a reference never
+leaves the place it was made. A `mut ref<T>` is exclusive, so the compiler deduces `noalias`
+for it, exactly like a `mut ptr<T>`:
+
+```cl
+fn scale(dst: mut ref<f32>, src: ref<f32>, n: u64) {
+    for (var i: u64 = 0; i < n; i += 1) {
+        dst[i] = src[i] * 2.0
+    }
+}
+```
+
+While a reference made from an `own<T>` still serves, the owner cannot be freed:
+
+```cl-error
+import std.alloc
+
+fn first(p: ref<u64>) -> u64 {
+    return p[0]
+}
+
+fn f(h: ptr<Heap>) -> u64 {
+    var x: own<u64> = alloc_own_or_exit(u64, h, 1)
+    var r: ref<u64> = x
+    dealloc_own(u64, h, x, 1)
+    return first(r)
+}
+```
+
+```text
+erreur: f : r prête x, consommé ligne 10 : un objet ne se libère pas tant qu'une référence vers lui sert encore
+```
+
+At run time a `ref<T>` is a plain pointer: the same assembly as `ptr<T>`.
+
 Next: [6. Types for safety](06-types-for-safety.md)

@@ -1351,7 +1351,7 @@ class _ToSyntax(Transformer[Token, s.Module]):
 
     def ptr_kind(self, meta: Meta, ch: list[Any]) -> str:
         base, elem = ch
-        if str(base) not in ("ptr", "slice", "own"):  # Option<u64>: a generic union, checked by generics.py
+        if str(base) not in ("ptr", "slice", "own", "ref"):  # Option<u64>: a generic union, checked by generics.py
             self._generic_uses().append((str(base), meta.line))
         return f"{base}<{elem}>"
 
@@ -1401,7 +1401,7 @@ class _ToSyntax(Transformer[Token, s.Module]):
     def _uses_in(self, kind: str, meta: Meta) -> None:
         """`ptr<Vec<u64>>`, one token: Vec is a generic use, checked by generics.py."""
         for base in re.findall(r"([A-Za-z_][A-Za-z0-9_]*)<", kind):
-            if base not in ("ptr", "slice", "own"):
+            if base not in ("ptr", "slice", "own", "ref"):
                 self._generic_uses().append((base, meta.line))
 
     def call(self, meta: Meta, ch: list[Any]) -> s.Expr:

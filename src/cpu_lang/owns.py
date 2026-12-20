@@ -22,6 +22,13 @@ the text says where ownership begins. Then, checked on the functions as written:
 Stored in memory that owns nothing (`q[0] = x`, a global): refused, `raw(x)` says it is no
 longer owned. Afterwards `own<` becomes `ptr<`, `own(p)` and `raw(x)` become p and x, and a
 `leak(x)` line disappears: the assembly is that of the ptr<T> version, byte for byte.
+
+`ref<T>` (#79), a second-class reference: a parameter or a local that is indexed, compared, or
+given to another ref<T> parameter, never stored (in memory, a global, a field, a variable of
+another kind), returned, nor given to a parameter that is not a ref<T>. A ref<T> made from an
+own<T> lends it: once that own is consumed, using the reference is an error, and one call may
+not both lend and consume the same own. `mut ref<T>` is an exclusive one: erased to `mut
+ptr<T>`, borrows.py proves it at each call and deduces noalias.
 """
 
 from __future__ import annotations
@@ -38,7 +45,7 @@ class OwnError(Exception):
         self.line = line
 
 
-OWN = re.compile(r"(?<![\w.])own<")
+OWN = re.compile(r"(?<![\w.])(?:own|ref)<")
 LIVE, MOVED, DEFERRED, UNSET = "vivant", "consommé", "différé", "vide"
 EXITS = ("sys_exit", "sys_exit_group", "exit")
 
@@ -47,9 +54,13 @@ def owned(kind: str | None) -> bool:
     return kind is not None and kind.startswith("own<")
 
 
+def lent(kind: str | None) -> bool:
+    return kind is not None and kind.startswith("ref<")
+
+
 def _mentions(node: object) -> bool:
     if isinstance(node, str):
-        return OWN.search(node) is not None
+        return ("own<" in node or "ref<" in node) and OWN.search(node) is not None
     if isinstance(node, tuple | list):
         return any(_mentions(x) for x in node)
     if dataclasses.is_dataclass(node) and not isinstance(node, type):
@@ -69,6 +80,7 @@ class _Body:
         self.name, self.ret, self.sigs, self.fields, self.builtins = name, ret, sigs, fields, builtins
         self.kinds: dict[str, str] = {}  # the declared kind of each local and parameter
         self.state: dict[str, str] = {}
+        self.refs: dict[str, str | None] = {}  # each ref<T>: the own<T> it lends, if one
         self.at: dict[str, int] = {}  # where it was declared, then where it was consumed
         self.loop_of: dict[str, int] = {}  # the loop depth of its declaration
         self.blocks: list[list[str]] = [[]]
@@ -84,6 +96,29 @@ class _Body:
 
     def own_name(self, e: object) -> str | None:
         return e.ident if isinstance(e, s.Name) and e.ident in self.state else None
+
+    def ref_name(self, e: object) -> str | None:
+        return e.ident if isinstance(e, s.Name) and e.ident in self.refs else None
+
+    def lender(self, e: object) -> str | None:
+        """The own<T> a pointer value lends: x, a ref<T> that lends it, &x[i]."""
+        if (x := self.own_name(e)) is not None:
+            return x
+        if (r := self.ref_name(e)) is not None:
+            return self.refs[r]
+        if isinstance(e, s.Ref) and isinstance(e.target, s.Index) and e.target.base in self.state:
+            return e.target.base
+        return None
+
+    def use_ref(self, r: str, line: int) -> None:
+        x = self.refs[r]
+        if x is not None and self.state.get(x) == MOVED:
+            raise self.error(line, f"{r} prête {x}, consommé ligne {self.at[x]} : un objet ne se libère pas "
+                             "tant qu'une référence vers lui sert encore")  # fmt: skip
+
+    def escape(self, r: str, line: int, where: str) -> OwnError:
+        return self.error(line, f"{r} est une référence (ref<T>) : {where}, elle survivrait au prêt ; une "
+                          "référence s'indexe, se compare ou se passe à un paramètre ref<T>")  # fmt: skip
 
     def use(self, x: str, line: int) -> None:
         if self.state[x] == MOVED:
@@ -125,9 +160,13 @@ class _Body:
                 base = ident.partition(".")[0]
                 if base in self.state:
                     self.use(base, line)
+                if base in self.refs:
+                    self.use_ref(base, line)
             case s.Index(base=base, index=index):
                 if base in self.state:
                     self.use(base, line)
+                if base in self.refs:
+                    self.use_ref(base, line)
                 self.expr(index, line)
             case s.FnCall(fn="raw" | "leak", args=(arg,)) if e.fn in self.builtins:
                 if (x := self.own_name(arg)) is None:
@@ -136,11 +175,22 @@ class _Body:
             case s.FnCall(fn, args):
                 f = self.sigs.get(fn)
                 kinds = [p.kind for p in f.params] if f is not None else []
+                lends, takes = set(), set()
                 for i, a in enumerate(args):
-                    if (x := self.own_name(a)) is not None and i < len(kinds) and owned(kinds[i]):
+                    kind = kinds[i] if i < len(kinds) else None
+                    if (x := self.own_name(a)) is not None and owned(kind):
+                        takes.add(x)
                         self.consume(x, line, f"donné à {fn}")
-                    else:
-                        self.expr(a, line)
+                        continue
+                    if (r := self.ref_name(a)) is not None and f is not None and not lent(kind):
+                        raise self.escape(r, line, f"passée à {fn} ({kind}), qui pourrait la garder")
+                    if lent(kind) and (x := self.lender(a)) is not None:
+                        lends.add(x)
+                    self.expr(a, line)
+                if both := lends & takes:
+                    x = sorted(both)[0]
+                    raise self.error(line, f"{x} est prêté (ref<T>) et consommé par le même appel à {fn} : "
+                                     "libéré pendant un prêt")  # fmt: skip
             case _ if dataclasses.is_dataclass(e) and not isinstance(e, type):
                 for fld in dataclasses.fields(e):
                     self.expr(getattr(e, fld.name), line)
@@ -156,6 +206,12 @@ class _Body:
                 raise self.error(line, f"{x} (déclaré ligne {self.at[x]}) n'est pas consommé {why} : fuite "
                                  "(libère-le, rends-le, ou écris leak(x))")  # fmt: skip
 
+    def declare_ref(self, r: str, value: object, line: int) -> None:
+        if value is not None:
+            self.expr(value, line)
+        self.refs[r] = self.lender(value)
+        self.blocks[-1].append(r)
+
     def declare(self, x: str, line: int, *, live: bool) -> None:
         self.state[x], self.at[x], self.loop_of[x] = (LIVE if live else UNSET), line, self.loops
         self.blocks[-1].append(x)
@@ -168,7 +224,7 @@ class _Body:
         if not self.dead:
             self.leaks(mine, end, why)
         for x in mine:
-            for d in (self.state, self.at, self.loop_of, self.kinds):
+            for d in (self.state, self.at, self.loop_of, self.kinds, self.refs):
                 d.pop(x, None)
         for x in ran:  # its defers ran at its exit: what they consumed is gone
             if x in self.state:
@@ -219,12 +275,19 @@ class _Body:
         match st:
             case s.VarDecl(name=name, kind=kind, line=line, init=init):
                 self.kinds[name] = kind
-                if owned(kind):
+                if lent(kind):
+                    self.declare_ref(name, init, line)
+                elif owned(kind):
                     if init is not None:
                         self.source(init, line, name)
                     self.declare(name, line, live=init is not None)
                 elif init is not None:
                     self.value(init, line, f"'{name}' ({kind})")
+            case s.Assign(s.Name(ident), "", value, line) if ident in self.refs:
+                self.expr(value, line)
+                self.refs[ident] = self.lender(value)
+            case s.Assign(target, _, value, line) if (r := self.ref_name(value)) is not None:
+                raise self.escape(r, line, f"rangée dans {target}")
             case s.Assign(s.Name(ident), "", value, line) if ident in self.state:
                 if self.state[ident] == LIVE:
                     raise self.error(line, f"{ident} reçoit une autre valeur sans avoir été consommé : fuite")
@@ -247,6 +310,8 @@ class _Body:
                 if call.fn in EXITS:
                     self.dead = True
             case s.Return(value, line):
+                if (r := self.ref_name(value)) is not None:
+                    raise self.escape(r, line, "rendue")
                 if (x := self.own_name(value)) is not None:
                     if not owned(self.ret):
                         raise self.error(line, f"{x} est un own<T> : rendu comme {self.ret}, il ne serait plus "
@@ -295,6 +360,8 @@ class _Body:
                         self.expr(v, line)
 
     def value(self, e: object, line: int, into: str) -> None:
+        if (r := self.ref_name(e)) is not None:
+            raise self.escape(r, line, f"copiée dans {into}")
         if (x := self.own_name(e)) is not None:
             raise self.error(line, f"{x} est un own<T> : copié dans {into}, il aurait deux propriétaires ; "
                              f"écris raw({x}) (il n'est plus possédé), ou passe-le à une fonction")  # fmt: skip
@@ -303,6 +370,8 @@ class _Body:
     def run(self, params: tuple[s.Param, ...], body: tuple[object, ...], line: int) -> None:
         for p in params:
             self.kinds[p.name] = p.kind
+            if lent(p.kind):
+                self.refs[p.name] = None
             if owned(p.kind):
                 self.declare(p.name, 0, live=True)
                 self.at[p.name] = 0
@@ -314,7 +383,7 @@ class _Body:
 def _erase[T](node: T, builtins: frozenset[str]) -> T:
     """own<T> as ptr<T>, own(p) and raw(x) as p and x, `leak(x)` gone: what follows sees a ptr."""
     if isinstance(node, str):
-        return OWN.sub("ptr<", node) if "own<" in node else node  # type: ignore[return-value]
+        return OWN.sub("ptr<", node) if "own<" in node or "ref<" in node else node  # type: ignore[return-value]
     if isinstance(node, s.FnCall) and node.fn in ("own", "raw") and node.fn in builtins and len(node.args) == 1:
         return _erase(node.args[0], builtins)  # type: ignore[return-value]
     if isinstance(node, tuple | list):
@@ -350,6 +419,16 @@ def check(module: s.Module) -> s.Module:
     for g in module.globals:
         if owned(g.kind):
             raise OwnError(f"{g.name} : une globale ne possède rien (own<T>) ; un ptr<T>, rempli par raw(x)", g.line)
+        if lent(g.kind):
+            raise OwnError(f"{g.name} : une référence (ref<T>) ne se range pas dans une globale", g.line)
+    for st in module.structs:
+        for name, kind in st.fields:
+            if lent(kind):
+                raise OwnError(f"{st.name}.{name} : une référence (ref<T>) ne se range pas dans une struct ; "
+                               "un ptr<T>, ou own<T> s'il possède", st.line)  # fmt: skip
+    for f in module.functions:
+        if lent(f.ret):
+            raise OwnError(f"{f.name} : une référence (ref<T>) ne se rend pas ; rends un ptr<T> ou un own<T>", f.line)
     for f in module.functions:
         _Body(f.name, f.ret, sigs, fields, builtins).run(f.params, f.body, f.line)
     for t in module.tests:
