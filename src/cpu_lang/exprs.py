@@ -3030,6 +3030,8 @@ class Lowerer:
                     return s.BinOp(op, self.indexed(lhs), self.indexed(rhs))
                 finally:
                     self.type = lanes
+            case s.BinOp("<<" | ">>" as op, lhs, s.Imm() as by) if self.type.elem in INT_LANES:
+                return s.BinOp(op, self.indexed(lhs), by)  # a shift's count stays an immediate (#628)
             case s.BinOp(op, lhs, rhs):
                 return s.BinOp(op, self.indexed(lhs), self.indexed(rhs))
             case s.Call(name, arg):
