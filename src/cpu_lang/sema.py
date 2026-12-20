@@ -1282,6 +1282,8 @@ def _check_expect(fn: _Fn, e: s.Expect, loop: s.Loop) -> None:
     elif not e.op:  # @expect(own_lines): checked from @data (check_own_lines)
         if e.metric not in PROPERTIES:
             fn.error(e.line, f"@expect({e}): attendu une comparaison, ou une propriété ({', '.join(PROPERTIES)})")
+    elif e.per:
+        fn.error(e.line, f"@expect({e}) : per = ... ne se met que devant un scope (#596)")
     elif e.at:
         pass  # @branch(mispredict_rate <= 0.02): checked by the parser
     elif e.arg:
@@ -1666,6 +1668,22 @@ def _scaling(f: s.Function, fn: _Fn, ir: IrFunction) -> tuple[tuple[s.Expect, ..
     return contracts, f.scaled
 
 
+def _scope_contracts(f: s.Function, fn: _Fn) -> tuple[tuple[int, s.Expect], ...]:
+    """@expect(transfers_per_msg <= 0.2, per = n) before a scope (#596): n a parameter given by
+    @data, or a number; the co-simulation runs with @data."""
+    from cpu_lang.uarch import UARCHS  # noqa: PLC0415  (the models import ir, not sema)
+
+    data = dict(f.data)
+    for _, e in f.scopes:
+        if e.uarch and e.uarch not in UARCHS:
+            fn.error(e.line, f"@expect({e}): microarchitecture inconnue '{e.uarch}' ({', '.join(UARCHS)})")
+        if e.per and not e.per.isdigit() and e.per not in data:
+            fn.error(e.line, f"@expect({e}) : per = {e.per}, un paramètre que @data donne, ou un nombre")
+        if e.per.isdigit() and int(e.per) == 0:
+            fn.error(e.line, f"@expect({e}) : per = 0")
+    return f.scopes
+
+
 def analyze(
     module: s.Module, *, avx512: bool = False, target: Target = X86_64, keep: frozenset[str] = frozenset()
 ) -> tuple[Program, list[Diagnostic]]:
@@ -1974,6 +1992,7 @@ def _x86(module: s.Module, diags: list[Diagnostic], avx512: bool) -> tuple[Progr
         ir.same_as = f.same_as
         ir.vs_c = tuple(e for e in f.expects if e.metric == "vs_c")
         ir.scaling, ir.scaled = _scaling(f, fn, ir)
+        ir.scopes = _scope_contracts(f, fn)
         ir.sites = f.sites
         ir.cold = [
             (b[0].name, b[-1].name) for b in fn.cold_blocks if isinstance(b[0], IrLabel) and isinstance(b[-1], IrLabel)

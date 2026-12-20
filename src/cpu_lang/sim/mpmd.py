@@ -23,6 +23,7 @@ cmpxchg, swpal...: the operation waits for the line)."""
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from typing import Protocol
 
 from cpu_lang import isa
 from cpu_lang.ir import IrFunction, IrInstr, LabelOp, Program, RegOp
@@ -30,6 +31,7 @@ from cpu_lang.sim.cache import LINE, Coherence
 from cpu_lang.sim.code import is_indirect_call
 from cpu_lang.sim.interp import MASK, STACK_TOP, TLS_BASE, TLS_STRIDE, InterpError, _label, _Machine, setup
 from cpu_lang.sim.memory import STACK_FLOOR, is_locked
+from cpu_lang.syntax import Expect
 from cpu_lang.uarch.model import Uarch
 
 STD = ("thread_make", "thread_start", "thread_pin", "thread_join_all", "wait", "wake")
@@ -46,6 +48,16 @@ SP = {"x86_64": "rsp", "aarch64": "xsp"}
 
 class MpmdError(Exception):
     pass
+
+
+class Scheduler(Protocol):
+    """Which ready thread runs next, instead of the earliest clock (pct.py, #208). Threads are
+    numbered in the order they were made (0: the calling one)."""
+
+    def pick(self, ready: list[int], step: int) -> int: ...
+
+    def spun(self, thread: int) -> None:
+        """The thread ran a pause (a spin-wait): let the others run."""
 
 
 @dataclass
@@ -82,6 +94,9 @@ class MpmdReport:
     threads: list[ThreadRun]  # the calling thread first, then in the order they were spawned
     steps: int
     memory: dict[int, int | None] = field(default_factory=dict, repr=False)  # qwords written, at the end
+    # each scope (#596), by the line of its join (its closing brace): the lines its threads received
+    scopes: dict[int, int] = field(default_factory=dict)
+    result: int | None = None  # what the function returned (rax / x0), None: unknown
 
     @property
     def cycles(self) -> float:
@@ -146,7 +161,7 @@ class _Thread:
         elif m in isa.CALLS:
             name = self.machine.callee(instr) if is_indirect_call(instr) else _label(instr)
             if name in STD:  # the kernel's work (mmap, clone3, futex): its own spans
-                self.sim.std(self, name)
+                self.sim.std(self, name, instr.line)
                 self.pc = nxt
                 return
             else:
@@ -178,6 +193,7 @@ class _Thread:
             self.asked = False
             atomic = instr.atomic or is_locked(instr)
             fetched = False
+            counted = False
             for address, size, store in self.machine.accesses_of(instr):
                 if self._own(address):
                     continue  # its own stack
@@ -195,8 +211,9 @@ class _Thread:
                 # the line comes from the core that wrote it ; a locked operation also waits for
                 # the other copies to be invalidated (its RFO: it cannot finish without the line,
                 # where a plain store leaves that to the store buffer). Once per instruction (#196)
-                if got:
-                    self.run.transfers += 1  # a line modified by another core (HITM)
+                if got and not counted and (not store or is_locked(instr)):
+                    counted = True
+                    self.run.transfers += 1  # a line modified by another core (HITM), as master counts it
                 if (got or again) and not fetched and (not store or is_locked(instr)):
                     fetched = True
                     rest = self.ua.coherence_latency / 2 if half else self.ua.coherence_latency
@@ -210,6 +227,8 @@ class _Thread:
                 cost += found.latency if found is not None else 20
             elif m in PAUSES and (found := self.ua.cost(m, "")) is not None:
                 cost = max(cost, float(found.serial))  # nothing starts after it (165 cycles on a P-core)
+            if m in PAUSES and self.sim.schedule is not None:
+                self.sim.schedule.spun(self.sim.threads.index(self))
             self.machine.execute(instr)
         self.clock = before + cost + waited
         for line in held:
@@ -264,8 +283,10 @@ class _Sim:
         # locked operation until it ends); line -> the cores holding a valid copy
         self.line_free: dict[int, float] = {}
         self.copies: dict[int, set[int]] = {}
+        self.scopes: dict[int, int] = {}  # join line -> lines received by the threads it joined (#596)
+        self.schedule: Scheduler | None = None
 
-    def std(self, t: _Thread, name: str) -> None:
+    def std(self, t: _Thread, name: str, line: int = 0) -> None:
         """A call into std.thread, done here: the kernel's time added to the thread's clock."""
         target = self.program.target
         regs = ARGS[target]
@@ -292,6 +313,7 @@ class _Sim:
             t.children.append(self.spawn(t, entry, words, t.clock, ua))
             m.write(RegOp(RESULT[target]), arg[0] or 0)
         else:  # thread_join_all: called once all of them ended (_Thread.blocked)
+            self.scopes[line] = self.scopes.get(line, 0) + sum(c.run.transfers for c in t.children)
             ended = max((c.run.end for c in t.children), default=t.clock)
             wait = max(0.0, ended - t.clock)
             t.run.joined += wait
@@ -369,11 +391,18 @@ def _target(instr: IrInstr) -> str | None:
     return op.label if isinstance(op, LabelOp) else None
 
 
-def simulate(
-    program: Program, fn: IrFunction, data: dict[str, int], default: Uarch, uas: dict[int, Uarch] | None = None
+def simulate(  # noqa: PLR0917 - the five of before, then the two of #208
+    program: Program,
+    fn: IrFunction,
+    data: dict[str, int],
+    default: Uarch,
+    uas: dict[int, Uarch] | None = None,
+    schedule: Scheduler | None = None,
+    max_steps: int | None = None,
 ) -> MpmdReport:
     """fn and the threads it spawns, together, from its entry to its return. uas: the core of a
-    thread pinned to a kind (1: P-core, 2: E-core), the default one otherwise."""
+    thread pinned to a kind (1: P-core, 2: E-core), the default one otherwise. schedule: who runs
+    next (pct.py), else the earliest clock."""
     regs, buffers = setup(fn, data)
     if fn.target == "aarch64":
         from cpu_lang.sim.interp_a64 import A64Machine  # noqa: PLC0415 - it builds on _Machine
@@ -388,6 +417,8 @@ def simulate(
         else:
             machine.regs[reg] = value
     sim = _Sim(program, uas or {}, default)
+    sim.schedule = schedule
+    limit = MAX_STEPS if max_steps is None else max_steps
     main = _Thread(sim, machine, fn.name, 0.0, default)
     sim.threads.append(main)
     steps = 0
@@ -396,11 +427,51 @@ def simulate(
             ready = [t for t in sim.threads if not t.done and not t.blocked and t.asleep is None]
             if not ready:
                 raise MpmdError("tous les threads attendent ou dorment (un wake perdu ?) : aucun ne peut avancer")
-            t = min(ready, key=lambda r: r.clock)
+            if schedule is None:
+                t = min(ready, key=lambda r: r.clock)
+            else:
+                t = sim.threads[schedule.pick([sim.threads.index(r) for r in ready], steps)]
             t.step()
             steps += 1
-            if steps > MAX_STEPS:
-                raise MpmdError(f"plus de {MAX_STEPS} instructions simulées : réduis @data")
+            if steps > limit:
+                raise MpmdError(f"plus de {limit} instructions simulées : réduis @data")
     except InterpError as e:
         raise MpmdError(str(e)) from e
-    return MpmdReport(fn.name, [t.run for t in sim.threads], steps, machine.stack)
+    reg = RESULT[program.target]
+    result = None if reg in machine.unknown else machine.regs.get(reg)
+    return MpmdReport(fn.name, [t.run for t in sim.threads], steps, machine.stack, sim.scopes, result)
+
+
+@dataclass(frozen=True)
+class ScopeCheck:
+    """A contract written before a scope (#596), against the co-simulation."""
+
+    contract: Expect
+    value: float | None  # None: the scope was not reached
+    received: int  # lines its threads received, in all
+
+    @property
+    def ok(self) -> bool:
+        if self.value is None:
+            return False
+        e = self.contract
+        return self.value <= e.value if e.op == "<=" else self.value < e.value
+
+
+def check_scopes(fn: IrFunction, report: MpmdReport, ua: Uarch, data: dict[str, int] | None = None) -> list[ScopeCheck]:
+    """fn's scope contracts that apply on ua: the lines received by the threads of each scope,
+    in all or divided by `per` (a number, or the parameter's value in the run: data, else @data)."""
+    values = {**fn.data, **(data or {})}
+    out = []
+    for end, e in fn.scopes:
+        if e.uarch and e.uarch != ua.key:
+            continue
+        if end not in report.scopes:
+            out.append(ScopeCheck(e, None, 0))
+            continue
+        received = report.scopes[end]
+        by = 1
+        if e.per:
+            by = int(e.per) if e.per.isdigit() else values.get(e.per, 0)
+        out.append(ScopeCheck(e, received / by if by else None, received))
+    return out
