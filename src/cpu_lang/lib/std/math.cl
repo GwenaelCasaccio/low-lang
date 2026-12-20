@@ -1106,6 +1106,7 @@ fn tanh_all(comptime T: type, dst: ptr<T>, a: ptr<T>, n: u64) for aarch64 {
 @data(n = 4096, a = uniform(-80, 80), dst.compare = 0)
 @expect(golden_cove: vs_c <= 2.0)
 @expect(gracemont: vs_c <= 3.7)
+@expect(neoverse_n2: vs_c <= 3.5)
 fn exp_all_f32(dst: ptr<f32>, a: ptr<f32>, n: u64) {
     exp_all(f32, dst, a, n)
 }
@@ -1120,6 +1121,7 @@ fn exp_fast_all_f32(dst: ptr<f32>, a: ptr<f32>, n: u64) {
 @data(n = 4096, a = uniform(-700, 700), dst.compare = 0)
 @expect(golden_cove: vs_c <= 1.65)
 @expect(gracemont: vs_c <= 4.0)
+@expect(neoverse_n2: vs_c <= 5.6)
 fn exp_all_f64(dst: ptr<f64>, a: ptr<f64>, n: u64) {
     exp_all(f64, dst, a, n)
 }
@@ -1134,6 +1136,7 @@ fn exp_fast_all_f64(dst: ptr<f64>, a: ptr<f64>, n: u64) {
 @data(n = 4096, a = uniform(-20, 20), dst.compare = 0)
 @expect(golden_cove: vs_c <= 2.9)
 @expect(gracemont: vs_c <= 5.6)
+@expect(neoverse_n2: vs_c <= 6.6)
 fn sin_all_f64(dst: ptr<f64>, a: ptr<f64>, n: u64) {
     sin_all(f64, dst, a, n)
 }
@@ -1141,6 +1144,7 @@ fn sin_all_f64(dst: ptr<f64>, a: ptr<f64>, n: u64) {
 @data(n = 4096, a = uniform(-20, 20), dst.compare = 0)
 @expect(golden_cove: vs_c <= 2.9)
 @expect(gracemont: vs_c <= 5.6)
+@expect(neoverse_n2: vs_c <= 6.0)
 fn cos_all_f64(dst: ptr<f64>, a: ptr<f64>, n: u64) {
     cos_all(f64, dst, a, n)
 }
@@ -1148,6 +1152,7 @@ fn cos_all_f64(dst: ptr<f64>, a: ptr<f64>, n: u64) {
 @data(n = 4096, a = uniform(-5, 5), dst.compare = 0)
 @expect(golden_cove: vs_c <= 1.75)
 @expect(gracemont: vs_c <= 4.6)
+@expect(neoverse_n2: vs_c <= 1.6)
 fn tanh_all_f64(dst: ptr<f64>, a: ptr<f64>, n: u64) {
     tanh_all(f64, dst, a, n)
 }
@@ -1155,6 +1160,7 @@ fn tanh_all_f64(dst: ptr<f64>, a: ptr<f64>, n: u64) {
 @data(n = 4096, a = uniform(1, 100000), dst.compare = 0)
 @expect(golden_cove: vs_c <= 1.4)
 @expect(gracemont: vs_c <= 3.0)
+@expect(neoverse_n2: vs_c <= 3.1)
 fn log_all_f32(dst: ptr<f32>, a: ptr<f32>, n: u64) {
     log_all(f32, dst, a, n)
 }
@@ -1162,6 +1168,7 @@ fn log_all_f32(dst: ptr<f32>, a: ptr<f32>, n: u64) {
 @data(n = 4096, a = uniform(1, 100000), dst.compare = 0)
 @expect(golden_cove: vs_c <= 1.3)
 @expect(gracemont: vs_c <= 3.5)
+@expect(neoverse_n2: vs_c <= 4.9)
 fn log_all_f64(dst: ptr<f64>, a: ptr<f64>, n: u64) {
     log_all(f64, dst, a, n)
 }
