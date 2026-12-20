@@ -27,7 +27,7 @@ runs at 0.06 cycles per element and the contract holds; the bottleneck moves to 
 report also shows port pressure, the front-end path (here the loop stream detector), caches and a
 cycle-by-cycle timeline.
 
-**New here? Start with the [tutorial](docs/tutorial/README.md)**: twelve chapters, from a first
+**New here? Start with the [tutorial](docs/tutorial/README.md)**: thirteen chapters, from a first
 function to threads, async code and the standard library. Every example is tested.
 
 ## What you get
