@@ -348,3 +348,32 @@ fn f(n: u64) -> u64 {
     return v[0].a
 }
 """)
+
+
+def test_a_pointer_handed_on_by_an_inline_still_names_the_struct() -> None:
+    """#290: an @inline called from an @inline gets `var q: ptr<S> = p`, p the view of v: v's
+    fields stay in registers through both (PCG's state, std.rand)."""
+    loop = _loop("""
+@inline
+fn inner(p: ptr<S>) {
+    p[0].a = p[0].a * 3 + p[0].b
+}
+
+@inline
+fn outer(p: ptr<S>) -> u64 {
+    inner(p)
+    return p[0].a
+}
+
+fn f(n: u64) -> u64 {
+    var v: S
+    v.a = 1
+    v.b = 7
+    var s: u64 = 0
+    for (var i: u64 = 0; i < n; i += 1) {
+        s += outer(&v)
+    }
+    return s
+}
+""")
+    assert "rsp" not in loop and "[r" not in loop, loop

@@ -93,6 +93,11 @@ COMMUTATIVE = frozenset({"+", "*", "&", "|", "^"})
 # the flags: seto / setc on x86, cset vs / hs / lo on aarch64). Signed or not by the type of r.
 OVERFLOW = {"add_overflow": "+", "sub_overflow": "-", "mul_overflow": "*"}
 FUNCTIONS = frozenset({"max", "min", "mulhi", *OVERFLOW})
+# #631: one float (or a vector of them), one instruction. round: to nearest, ties to even
+ROUNDINGS = {"floor": 9, "ceil": 10, "round": 8, "trunc": 11}  # vroundps immediates (exceptions off)
+FLOAT_UNARY = frozenset({"sqrt", *ROUNDINGS})
+# #381: bitcast(x), the bits of x read as the expression's type, of the same width (f64 <-> u64, f32x8 <-> i32x8)
+FLOAT_LANES = r"f(32|64)|[fi](32|64)x\d+"  # select between these: a float compare, vblendv
 # keep(c, x): x where the comparison c holds, else 0; made by a filtered reduction on integers
 # (iterators.py), never written (a function of the program may be called keep): cmp + cmov from a
 # zeroed register (x86), csel with xzr (aarch64).
@@ -145,11 +150,13 @@ class BinOp:
     def __str__(self) -> str:
         if self.op == "select" and isinstance(self.rhs, BinOp) and self.rhs.op == "pick":
             return f"select({self.lhs}, {self.rhs.lhs}, {self.rhs.rhs})"
+        if self.op == "fma" and isinstance(self.lhs, BinOp):  # #631: fma(a * b, c) as written
+            return f"fma({self.lhs.lhs}, {self.lhs.rhs}, {self.rhs})"
         if self.op in FUNCTIONS or self.op in INTERNAL:
             return f"{self.op}({self.lhs}, {self.rhs})"
 
         def side(e: Expr, right: bool) -> str:
-            if isinstance(e, BinOp) and e.op not in FUNCTIONS and e.op not in INTERNAL:
+            if isinstance(e, BinOp) and e.op not in FUNCTIONS and e.op not in INTERNAL and e.op != "fma":
                 inner, outer = PRECEDENCE[e.op], PRECEDENCE[self.op]
                 if inner < outer or (right and inner == outer and self.op not in COMMUTATIVE):
                     return f"({e})"

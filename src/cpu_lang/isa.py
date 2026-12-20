@@ -218,6 +218,8 @@ TABLE: dict[str, Semantics] = {
     "vsqrtsd": _AVX3,
     "vroundps": _sem(arity=(3,)),  # rounding mode as immediate (floor 9, ceil 10, trunc 11)
     "vroundpd": _sem(arity=(3,)),
+    "vroundss": _sem(arity=(4,)),  # #631: a, its upper lanes from b, the mode as immediate
+    "vroundsd": _sem(arity=(4,)),
     "vcvtdq2ps": _MOVE,  # i32 lanes -> f32
     "vcvttps2dq": _MOVE,  # f32 lanes -> i32 (truncated)
     "vinsertf128": _sem(arity=(4,)),
@@ -296,8 +298,8 @@ UNKNOWN = Semantics(arity=(), dest_read=True, known=False)
 # aarch64, instructions written in a program (aarch64._RAW): they set their first operand without reading
 # it. Not `bit` nor `udot`, which read it; `and` has three operands here, two on x86.
 WRITES_FIRST = frozenset({"cmeq", "cmgt", "cmge", "cmhi", "cmhs", "fcmeq", "fcmgt", "fcmge", "mvn", "and", "orr",
-                          "shrn", "ushr", "fmov", "umov", "rbit", "clz", "rev", "cnt", "tbl", "ext", "pmull", "addp",
-                          "uaddw", "uaddw2", "saddw", "saddw2",
+                          "shrn", "ushr", "shl", "fmov", "umov", "rbit", "clz", "rev", "cnt", "tbl", "ext", "pmull",
+                          "addp", "uaddw", "uaddw2", "saddw", "saddw2",
                           *(f"{s}{m}{v}" for s in "su" for m in ("max", "min") for v in ("", "v"))})  # fmt: skip
 
 

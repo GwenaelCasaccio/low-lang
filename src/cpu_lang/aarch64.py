@@ -61,6 +61,7 @@ FP_SAVED = tuple(f"v{k}" for k in range(8, 16))  # d8-d15: their low 64 bits sur
 FP_TEMPS = tuple(f"v{k}" for k in range(16, 32))
 _INT_OPS = {"+": "add", "-": "sub", "*": "mul", "&": "and", "|": "orr", "^": "eor", "<<": "lsl", "mulhi": "umulh"}
 _FP_OPS = {"+": "fadd", "-": "fsub", "*": "fmul", "/": "fdiv", "max": "fmaxnm", "min": "fminnm"}
+_FP_UNARY = {"sqrt": "fsqrt", "floor": "frintm", "ceil": "frintp", "round": "frintn", "trunc": "frintz"}  # #631
 # overflow(check): the condition of the trap after adds / subs (C set: a carry; clear: a borrow)
 _TRAP_CC = {("+", True): "vs", ("-", True): "vs", ("+", False): "hs", ("-", False): "lo"}
 _CARRY = frozenset({"+", "-", "*", "<<"})  # may carry past the width of a narrow integer
@@ -557,6 +558,14 @@ class _Fn:
                 return _Val(reg, dest is None)
             case s.Convert(kind, arg):
                 return self.convert(kind, arg, dest)
+            case s.Call("bitcast", arg) if (at := self.type_of(arg)) is not None and _is_float(at):  # #381
+                a = self.value(arg, at)
+                self.release(a)
+                reg = dest or self.temp()
+                self.emit("fmov", RegOp(reg if at.name == "f64" else _w(reg)), RegOp(_view(a.reg, at)))
+                if t.signed and t.width == 32:
+                    self.normalize(reg, t)
+                return _Val(reg, dest is None)
             case s.Call("popcount", arg):
                 return self.popcount(arg, dest)
             case s.Call("hsum", arg) if _is_vec(vt := self.type_of(arg)) and vt is not None and vt.elem in _INT_LANES:
@@ -653,6 +662,34 @@ class _Fn:
                 return _Val(reg, dest is None)
             case s.Call(fn, arg) if fn in exprs.HORIZONTAL:
                 return self.horizontal(fn, arg, t, dest)
+            case s.Call("bitcast", arg):  # #381: fmov d16, x9
+                at = self.type_of(arg) or U64
+                a = self.value(arg, at)
+                self.release(a)
+                out = dest or self.temp(t)
+                self.emit("fmov", RegOp(_view(out, t)), RegOp(a.reg if t.name == "f64" else _w(a.reg)))
+                return _Val(out, dest is None)
+            case s.BinOp("select", s.BinOp() as cond, s.BinOp("pick", x, y)):  # #381: fcmp, fcsel
+                a, b = self.value(x, t), self.value(y, t)
+                cc = self.compare(s.Cond(cond.lhs, cond.op, cond.rhs, self.line))
+                self.release(a)
+                self.release(b)
+                out = dest or self.temp(t)
+                self.emit("fcsel", *(RegOp(_view(r, t)) for r in (out, a.reg, b.reg)), LabelOp(cc))
+                return _Val(out, dest is None)
+            case s.Call(fn, arg) if fn in _FP_UNARY:  # #631: fsqrt d16, d17 ; frintm (floor)...
+                a = self.value(arg, t)
+                self.release(a)
+                out = dest or self.temp(t)
+                self.emit(_FP_UNARY[fn], RegOp(_view(out, t)), RegOp(_view(a.reg, t)))
+                return _Val(out, dest is None)
+            case s.BinOp("fma", s.BinOp("*", x, y), c):  # #631: fmadd d, a, b, c (a * b + c, one rounding)
+                vals = [self.value(part, t) for part in (x, y, c)]
+                for got in vals:
+                    self.release(got)
+                out = dest or self.temp(t)
+                self.emit("fmadd", RegOp(_view(out, t)), *(RegOp(_view(got.reg, t)) for got in vals))
+                return _Val(out, dest is None)
         raise _not_yet(self.line, f"l'expression flottante '{e}'")
 
     # --- NEON -----------------------------------------------------------------------------
@@ -696,7 +733,40 @@ class _Fn:
                 names = "16b" if m in ("and", "orr", "eor") else _ARRANGEMENT[t.elem or "f32"]
                 self.emit(m, RegOp(f"{out}.{names}"), RegOp(f"{a.reg}.{names}"), RegOp(f"{b.reg}.{names}"))
                 return _Val(out, dest is None)
+            case s.Call("bitcast", arg):  # #381: the same register, other lanes
+                return self.value(arg, self.type_of(arg) or t, dest)
+            case s.BinOp("select", s.BinOp() as cond, s.BinOp("pick", x, y)):  # #381: the mask, then bit
+                mask = self.value(cond, TYPES[exprs.float_lanes(t.name)])
+                a = self.value(x, t)
+                out = self.temp(t)
+                self.value(y, t, dest=out)
+                self.emit("bit", RegOp(f"{out}.16b"), RegOp(f"{a.reg}.16b"), RegOp(f"{mask.reg}.16b"))
+                self.release(mask)
+                self.release(a)
+                if dest is not None:
+                    self.emit("mov", RegOp(f"{dest}.16b"), RegOp(f"{out}.16b"))
+                    self.release(_Val(out, True))
+                    return _Val(dest, False)
+                return _Val(out, True)
+            case s.Call(fn, arg) if fn in _FP_UNARY and t.elem in ("f32", "f64"):  # #631: fsqrt v.4s ...
+                a = self.value(arg, t)
+                self.release(a)
+                out = dest or self.temp(t)
+                self.emit(_FP_UNARY[fn], RegOp(_lanes(out, t)), RegOp(_lanes(a.reg, t)))
+                return _Val(out, dest is None)
+            case s.BinOp("fma", s.BinOp("*") as prod, add):  # #631: fmla, as c + a * b already is
+                return self.fma(prod, add, t, dest)
+
+            case s.BinOp("<<" | ">>" as op, lhs, s.Imm(k)) if t.elem in _INT_LANES:  # #628: shl, ushr #k
+                a = self.value(lhs, t)
+                self.release(a)
+                out = dest or self.temp(t)
+                names = _ARRANGEMENT[t.elem]
+                self.emit("shl" if op == "<<" else "ushr", RegOp(f"{out}.{names}"), RegOp(f"{a.reg}.{names}"), ImmOp(k))
+                return _Val(out, dest is None)
             case s.FloatLit():  # a constant in every lane
+                return self.vec_value(s.Call("splat", e), t, dest)
+            case s.Imm() if t.elem in _INT_LANES:  # #381: k + 1000 on an i64x2, dup of the constant
                 return self.vec_value(s.Call("splat", e), t, dest)
             case s.BinOp(op, lhs, rhs) if op in _FP_MASKS and t.elem in ("f32", "f64"):  # v > lim: a mask
                 m, swapped = _FP_MASKS[op]
