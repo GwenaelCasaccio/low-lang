@@ -271,5 +271,7 @@ fn count(t: slice<u8>) -> u64 {
 
 
 def test_a_type_in_another_place_is_refused() -> None:
-    with pytest.raises(ParseError, match=r"seuls ptr<T in sstack> et slice<T in sstack>"):
+    with pytest.raises(ParseError, match=r"heap n'est pas une arène"):
         compile_source("import std.sstack\n\nfn f(p: ptr<u8 in heap>) {\n}\n")
+    with pytest.raises(ParseError, match=r"seuls ptr<T in R> et slice<T in R>"):
+        compile_source("import std.sstack\n\nfn f(p: Option<u8 in sstack>) {\n}\n")

@@ -5846,6 +5846,37 @@ coût par élément, pour le P-core et pour l'E-core**, vérifiés par
   Le chemin rapide fait une douzaine d'instructions, sans appel, que le simulateur suit. Les objets se suivent en mémoire dans l'ordre
   d'allocation : une liste construite d'un trait se parcourt comme un tableau, et le
   préchargeur le voit. `arena_reset` libère tout d'un coup ; pas de libération individuelle.
+
+  **Régions** (#78) : ce qu'une arène donne meurt avec `arena_reset`, vérifié à la compilation,
+  sans coût (`regions.py`).
+  - **La région** : une `Arena` locale ou globale (un tableau d'arènes compte pour une), ou un
+    paramètre `ptr<Arena>`, l'arène de l'appelant.
+  - **Ce qui lui appartient**, sans annotation : ce que rend `arena_alloc(T, &ar, n)`, ou toute
+    fonction à qui on donne `&ar` et qui rend un pointeur (`push(&ar, head, v)`), puis ce qui le
+    reçoit (variable, `Option`, tranche) et les pointeurs lus dans ses objets (`n[0].next`).
+  - **Mort après** `arena_reset(&ar)`, `arena_free(&ar)`, `arena_init(&ar, …)`, ou l'appel
+    d'une fonction qui en fait un sur son paramètre : le lire, écrire à travers, le comparer ou
+    le passer est une erreur, jusqu'à ce que la variable reçoive une nouvelle valeur. L'ordre est
+    celui des instructions ; les deux côtés d'un `if` et les tours d'une boucle se rejoignent (la
+    remise à zéro d'un côté compte), un côté qui sort (`return`, `break`) ne compte pas.
+
+    ```
+    var head: ptr<Node> = push(&ar, ptr<Node>(0), 1)
+    arena_reset(&ar)
+    return head[0].value   // erreur : 'head' pointe dans l'arène ar, remise à zéro par arena_reset ligne …
+    ```
+  - **Rangé** seulement dans un objet de la même arène (listes, arbres, graphes). Dans une
+    globale, un objet d'une autre arène ou une mémoire d'origine inconnue (ce que pointe un
+    paramètre, le tas), il survivrait à la remise à zéro : erreur. Un tableau local le garde
+    comme une variable.
+  - **Rendu** : une fonction rend un pointeur de l'arène de son paramètre (l'appelant le suit),
+    jamais d'une arène locale.
+  - **Écrit** : `ptr<Node in ar>`, `slice<u8 in ar>`, `Option<ptr<Node in ar>>`, pour une
+    variable, un paramètre (`ar` un autre paramètre, ou une arène globale) ou le résultat. Ce qui
+    est reçu doit venir de `ar` ; à l'appel, `ar` est l'arène passée pour ce paramètre. Puis
+    `in ar` est effacé des types : le même assembleur qu'avec `ptr<Node>`.
+  - **Non suivi** : un pointeur converti en `u64` puis reconverti, gardé dans une struct autre
+    qu'`Option` ou une tranche, ou rangé par une fonction qui l'a reçu en paramètre sans `in ar`.
 - **Seconde pile** (`std.sstack`, #370) : une pile par thread pour les données seulement, comme
   la *secondary stack* d'Ada / GNAT. `sstack { … }` marque son sommet à l'entrée et le remet à
   chaque sortie du bloc : sa fin, un `return`, un `break` (une marque prise, puis un `defer`
