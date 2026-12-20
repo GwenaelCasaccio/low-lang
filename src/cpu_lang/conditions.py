@@ -363,7 +363,7 @@ class _Hoister:
                 x if isinstance(x, s.Name) else self.held(x, compared, line, out) for x in (test.lhs, test.rhs)
             ]
             chosen = [self.calls(x, line, out, want=lanes) for x in (pick.lhs, pick.rhs)]
-            chosen = [x if isinstance(x, s.Name) else self.named(x, lanes, line, out) for x in chosen]
+            chosen = [x if isinstance(x, s.Name) else self.held(x, lanes, line, out) for x in chosen]
             return s.BinOp("select", s.BinOp(test.op, *sides), s.BinOp("pick", *chosen))
         if isinstance(test.lhs, s.Imm) and isinstance(test.rhs, s.Imm):
             # cmp wants a register; unsigned like any comparison (1 - 3, folded to -2, is 2^64 - 2)
