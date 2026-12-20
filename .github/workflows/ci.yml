@@ -189,6 +189,7 @@ jobs:
           bench/num.cl --reps 3
           bench/float.cl --reps 3
           bench/io.cl --reps 3
+          bench/sstack.cl --reps 3
           bench/rand.cl --reps 3
           FIN
           cat std-contre-c.md >> "$GITHUB_STEP_SUMMARY"

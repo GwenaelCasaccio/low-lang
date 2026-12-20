@@ -1927,6 +1927,8 @@ class _Fn:
                 self.cold_blocks.append(self.out)
                 self.out = hot
                 self.forget_addresses()  # what the block left in registers is not known after the if
+            case s.If(then=then, orelse=()) if st.block:  # a block of its own: no test
+                self.block(then)
             case s.If(cond, then, orelse):
                 other, end = self.label("else"), self.label("end")
                 self.jump(cond, other if orelse else end, when=False, profile=st.profile, branch=True)

@@ -5766,6 +5766,7 @@ coût par élément, pour le P-core et pour l'E-core**, vérifiés par
 | `std.mem` | `copy(T, dst, src, n)`, `move` (chevauchement permis), `fill(T, dst, x, n)`, `compare(T, a, b, n)` (-1, 0 ou 1), `find(T, a, n, x)` (→ `Option<u64>`) ; `copy_u8`, `copy_u64` : écrit dans le langage, sans la libc | `copy`, `fill` : 64 o/cycle simulés | 26 et 32 o/cycle simulés |
 | `std.libc` | `malloc`, `calloc`, `aligned_alloc`, `realloc`, `free`, `memcpy`, `memmove`, `memset`, `memcmp` ; `alloc_f32`, `alloc_f64`, `alloc_u64`, `alloc_u8` (alignés sur 64 o, jamais NULL) ; `printf`, `puts`, `putchar` : la libc | libc | libc |
 | `std.arena` | `Arena`, `arena_init(&ar, &h, octets)`, `arena_alloc(T, &ar, n)` (→ `Option<ptr<T>>`), `arena_bytes`, `arena_reset`, `arena_free` : allocation par incrément sur un tas de `std.alloc`, écrite dans le langage | ~12 instructions, sans appel | idem |
+| `std.sstack` | `sstack { … }` (bloc), `sstack_alloc(T, n)` (→ `Option<ptr<T>>`), `sstack_alloc_or_exit`, `sstack_bytes(n, align)`, `sstack_mark`, `sstack_release`, `sstack_used` : la seconde pile du thread (#370) | une douzaine d'instructions, sans appel | idem |
 | `std.array` | `Vec<T>` (`data`, `len`, `cap`), `vec_init(T, &v)`, `vec_push(T, &v, &h, x)` (→ `bool`), `vec_push_or_exit`, `vec_reserve(T, &v, &h, n)`, `vec_push_reserved(T, &v, x)`, `vec_grow(T, &v, &h, n)` (→ `Option<ptr<T>>`, n places à écrire), `vec_extend(T, &v, &h, xs)`, `vec_pop`, `vec_at(T, &v, i)` (→ `Option<T>`), `vec_ptr` (→ `Option<ptr<T>>`), `vec_slice` (→ `slice<T>`), `vec_truncate`, `vec_free(T, &v, &h)` : tableau qui grandit, sur un tas de `std.alloc` passé à l'appel, sans la libc | `vec_push` sur un `Vec` local : 1 c simulé | 2 |
 | `std.num` | `num_write_u64(out, x)`, `num_write_i64` (→ nombre d'octets ; 24 inscriptibles à `out`), `num_parse_u64(s)` (→ `(valeur, octets lus)`, 0 lu : pas de chiffre ou trop grand), `num_parse_i64` : 8 chiffres à la fois dans un registre, sans libc | [contre C++](std-contre-c.md) | idem |
 | `std.float` | `float_parse(s)` (→ `(f64, octets lus)`, 0 lu : pas de nombre) : le `f64` le plus proche, exact, sans libc ; `inf` et `nan` compris. `float_parse_f32(s)` : le `f32` le plus proche, arrondi une seule fois. `float_write(out, x)` (→ nombre d'octets ; 32 inscriptibles à `out`) : le texte le plus court qui se relit exactement ; `float_write_f32(out, x)` : celui d'un `f32`. Une table de 10 Ko, présente dès qu'on appelle l'une d'elles | [contre C++](std-contre-c.md) | idem |
@@ -5845,6 +5846,34 @@ coût par élément, pour le P-core et pour l'E-core**, vérifiés par
   Le chemin rapide fait une douzaine d'instructions, sans appel, que le simulateur suit. Les objets se suivent en mémoire dans l'ordre
   d'allocation : une liste construite d'un trait se parcourt comme un tableau, et le
   préchargeur le voit. `arena_reset` libère tout d'un coup ; pas de libération individuelle.
+- **Seconde pile** (`std.sstack`, #370) : une pile par thread pour les données seulement, comme
+  la *secondary stack* d'Ada / GNAT. `sstack { … }` marque son sommet à l'entrée et le remet à
+  chaque sortie du bloc : sa fin, un `return`, un `break` (une marque prise, puis un `defer`
+  ajouté par `sstacks.py`, visibles dans `cpu-lang expand`). Dans le bloc,
+  `sstack_alloc(T, n)` avance le sommet et rend un `Option<ptr<T>>`, `None` si la pile est
+  pleine. La taille peut venir de l'exécution. Une fonction peut aussi rendre à son appelant ce
+  qu'elle a pris (`fn upper(s) -> slice<u8>`) ; c'est le bloc de l'appelant qui le libère.
+  - **Ce qu'elle ne touche pas** : ni `rsp`, ni pointeur de cadre, ni zone rouge.
+  - **Le sommet** : une seule `tls var` de trois mots (sommet, fin, début), donc une adresse
+    de thread (`fs:[0]`, `tpidr_el0`) pour les trois.
+  - **La réservation** : à la première allocation du thread, un `mmap` de 64 Mio avec
+    `MAP_NORESERVE`. Ce sont des adresses : seules les pages touchées coûtent de la RAM.
+  - **Le chemin rapide** : une lecture du sommet et de la fin, une comparaison, une écriture,
+    sans appel. Le chemin lent (réserver) est `@cold`.
+
+  `bench/sstack.cl`, cycles par requête : prendre un tampon de 8 à 64 octets, y écrire et le
+  rendre, 4096 fois.
+
+  | | seconde pile | `std.arena` | tas `std.alloc` | `malloc` / `free` (C -O2) |
+  |---|---:|---:|---:|---:|
+  | Golden Cove | 10,0 | 15,4 | 17,5 | 20,3 |
+  | Gracemont | 13,8 | 23,1 | 25,5 | 30,8 |
+
+  Limites :
+  - la seconde pile d'un thread fini n'est pas rendue au noyau ;
+  - pas de zone de garde (#371) ;
+  - rien n'empêche encore un pointeur de survivre à son bloc (#372) ;
+  - le simulateur n'interprète pas `mmap` et repasse par le chemin lent à chaque tour (#638).
 - **Chaînes** (`std.str`) : une chaîne est une tranche `slice<u8>` (`str_eq(a, b)`,
   `str_find(s, ' ')`, `str_hash(s)`) ; les fonctions qui en fabriquent en rendent une
   et écrivent dans une arène, avec un 0 final pour la libc : `str_copy`, `str_concat` et

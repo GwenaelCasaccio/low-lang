@@ -753,6 +753,7 @@ class If:
     cold: bool = False  # @cold: `then` is rare, placed after the function's code
     comptime: bool = False  # `comptime if`: decided at compile time (comptime.decide), one branch kept
     refusal: str | None = None  # `comptime assert(cond, "message")`: a comptime if, empty; false, an error
+    block: bool = False  # a block of its own made by the compiler (scope, sstack, comptime if): no test
 
 
 @dataclass(frozen=True)
@@ -916,6 +917,20 @@ class Scope:
 
 
 @dataclass(frozen=True)
+class SStack:
+    """`sstack { ... }`: the top of the thread's second stack marked at the entry, taken back at
+    each exit of the block (#370). Rewritten by sstacks.py into a mark and a defer, before the
+    defers: no other pass sees it."""
+
+    body: tuple[Stmt, ...]
+    line: int
+    end: int
+
+    def __str__(self) -> str:
+        return "sstack"
+
+
+@dataclass(frozen=True)
 class Spawn:
     """`spawn(stack = 65536) f(a, &x)`: f runs in a thread of its own, joined at the end of the
     enclosing scope (threads.py)."""
@@ -1006,6 +1021,7 @@ type Stmt = (
     | BoundsMode
     | Defer
     | Scope
+    | SStack
     | Spawn
 )
 
