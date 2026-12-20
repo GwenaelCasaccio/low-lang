@@ -758,6 +758,8 @@ class _Fn:
                 return self.fma(prod, add, t, dest)
             case s.FloatLit():  # a constant in every lane
                 return self.vec_value(s.Call("splat", e), t, dest)
+            case s.Imm() if t.elem in _INT_LANES:  # #381: k + 1000 on an i64x2, dup of the constant
+                return self.vec_value(s.Call("splat", e), t, dest)
             case s.BinOp(op, lhs, rhs) if op in _FP_MASKS and t.elem in ("f32", "f64"):  # v > lim: a mask
                 m, swapped = _FP_MASKS[op]
                 a, b = self.value(lhs, t), self.value(rhs, t)
