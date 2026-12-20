@@ -508,9 +508,11 @@ class A64Machine(_Machine):
                 (p & q if m == "and" else p | q) if isinstance(p, int) and isinstance(q, int) else None
                 for p, q in pairs
             )
-        if m == "ushr" and isinstance(src, RegOp) and isinstance(ops[2], ImmOp):
+        if m in ("ushr", "shl") and isinstance(src, RegOp) and isinstance(ops[2], ImmOp):
             size = _LANE_SIZE[src.name.split(".")[-1]]
-            by = ops[2].value
+            by, ones = ops[2].value, (1 << (8 * size)) - 1
+            if m == "shl":  # #628: zeros in at the bottom, the top bits lost
+                return size, tuple(None if v is None else (int(v) << by) & ones for v in self.lanes(src, size, False))
             return size, tuple(None if v is None else int(v) >> by for v in self.lanes(src, size, False))
         if m == "shrn" and isinstance(src, RegOp) and isinstance(ops[2], ImmOp):
             wide = _LANE_SIZE[src.name.split(".")[-1]]

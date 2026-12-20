@@ -232,6 +232,10 @@ fn dot(a: ptr, b: ptr, n: u64) {        // a → rdi, b → rsi, n → rdx (ABI 
   `frintz`, `fmadd` / `fmla` sur aarch64. `round` va au plus proche, à égalité vers le pair (2,5 → 2,
   comme `roundeven` en C, pas `round`). `fma(a, b, c)` vaut `a * b + c` en un seul arrondi sur les
   deux cibles ; écrit `a * b + c`, x86-64 fusionne aussi mais pas aarch64 (#632).
+- **Décalages en voies** (#628) : `v << k` et `v >> k` sur `i64x4`, `i32x8` (`i64x2`, `i32x4` sur
+  aarch64), `k` une constante : `vpsllq` / `vpsrlq` (`vpslld` / `vpsrld`), `shl` / `ushr` sur NEON.
+  `>>` fait entrer des zéros dans chaque voie, comme sur un `u64`, même pour un type `i` : AVX2 n'a
+  pas de `vpsraq`. Une rotation s'écrit `(v << 7) | (v >> 57)`, un produit par 5 `v + (v << 2)`.
 - **`select(c, x, y)`** : `x` si la comparaison `c` tient, sinon `y`, entre entiers ou pointeurs :
   `at = select(y < x, mid, at)`. Toujours `cmp` et `cmov` (`csel` sur aarch64), jamais un saut :
   **les deux valeurs sont calculées**. `c` est une comparaison ou un `bool` ; entre flottants, elle
@@ -2954,8 +2958,8 @@ Deux façons de les compter, au choix (`via`) :
 `popcnt` met trois uops par vecteur sur les ports 0 et 1 : 0,19 cycle par élément quel que
 soit U. `lanes` atteint 0,09 sur Golden Cove (front-end), avec U vecteurs de compteurs (une
 chaîne de dépendance chacun) ; sur Gracemont les deux font 0,25. Le reste compare un élément à
-la fois (`vcmpss`, bit de la voie 0). Types : `i32x8` / `i64x4` (voies entières, `+` et `-`
-seulement), `hsum` d'un `i32x8` vers un `u64` (`vextracti128`, `vpaddd`, `vpshufd`, `vmovd`),
+la fois (`vcmpss`, bit de la voie 0). Types : `i32x8` / `i64x4` (voies entières, `+`, `-`,
+les opérations logiques et les décalages d'une constante), `hsum` d'un `i32x8` vers un `u64` (`vextracti128`, `vpaddd`, `vpshufd`, `vmovd`),
 `popcount(m)` d'un masque. Avec des `f32`, la somme finale tient sur 32 bits (n < 2³²).
 
 **Tableaux d'entiers** (`u64`, `i64` : 4 par vecteur ; `u32`, `i32` : 8). La comparaison se

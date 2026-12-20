@@ -2596,9 +2596,16 @@ class Lowerer:
                     raise self.fail(f"bool: seulement &, |, ^ (pas '{op}')")
                 if t.elem == "u8" and t.cls is RegClass.VEC and op not in ("", "+", "-", "&", "|", "^"):
                     raise self.fail(f"{t.name}: seuls +, -, &, |, ^ (vpaddb, vpsubb, vpand...), pas '{op}'")
+                if t.elem in INT_LANES and op in ("<<", ">>"):  # #628: each lane, by a constant
+                    bits = 64 if t.elem == "i64" else 32
+                    if not isinstance(rhs, s.Imm) or not 0 <= rhs.value < bits:
+                        raise self.fail(f"'{e}': un vecteur se décale d'une constante, de 0 à {bits - 1}")
+                    self.check(lhs)
+                    return
                 if t.elem in INT_LANES and op not in ("", "+", "-", "&", "|", "^") and (op, t.elem) != ("*", "i32"):
                     raise self.fail(
-                        f"{t.name}: seuls +, -, &, |, ^ (vpaddd, vpsubd, vpand...), et * en i32x8, pas '{op}'"
+                        f"{t.name}: seuls +, -, &, |, ^, << et >> d'une constante (vpaddd, vpsubd, vpand, "
+                        f"vpsllq...), et * en i32x8, pas '{op}'"
                     )
                 if op in s.OVERFLOW:
                     raise self.fail(f"'{e}' rend deux valeurs : il s'écrit seul, `r, o = {e}`")
@@ -4171,6 +4178,18 @@ class Lowerer:
             if e.op == "+" and isinstance(prod, s.BinOp) and prod.op == "*" and self.type.elem not in INT_LANES:
                 self.fma(prod, add, t)
                 return
+        if e.op in ("<<", ">>") and self.type.elem in INT_LANES and isinstance(e.rhs, s.Imm):  # #628
+            shift_temps: list[RegOp] = []
+            src = (
+                self.reg(e.lhs)
+                if isinstance(e.lhs, s.Name)
+                else self.vec_source(e.lhs, memory=False, temps=shift_temps)
+            )
+            kind = "vpsll" if e.op == "<<" else "vpsrl"  # >>: zeros in (no vpsraq before AVX-512)
+            self.emit(kind + ("q" if self.type.elem == "i64" else "d"), t, src, ImmOp(e.rhs.value))
+            for tmp in shift_temps:
+                self.release(tmp)
+            return
         lhs, rhs = e.lhs, e.rhs
         if e.op in s.COMMUTATIVE and not isinstance(lhs, s.Name) and isinstance(rhs, s.Name):
             lhs, rhs = rhs, lhs  # keep the memory operand last: it folds into the instruction
