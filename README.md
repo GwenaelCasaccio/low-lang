@@ -4339,6 +4339,48 @@ Le coût d'une reprise, en cycles :
 
 Sur un P-core, `drive` tourne depuis le LSD ; le modèle le croit borné par les décodeurs (#616).
 
+### Les entrées-sorties par io_uring : `std.uring`
+
+`std.uring` (#207), écrit en cpu-lang sur `async fn` :
+
+```
+var r: Ring
+uring_init(&r, 64)                          // faux : io_uring refusé (noyau, seccomp, qemu-user)
+async fn reader(r: ptr<Ring>, fd: i32, buf: ptr<u8>, n: u64) {
+    var got: i64 = await uring_read(r, fd, buf, n, 0)
+}
+task_add(&ts, &a)                           // des frames de reader, comme pour std.task
+uring_run(&r, &ts)                          // les tâches, et le noyau entre deux tours
+```
+
+- **Les anneaux** : deux anneaux SPSC partagés avec le noyau. On écrit les requêtes (SQE) dans
+  l'un, il écrit les fins (CQE) dans l'autre. C'est le protocole de `std.chan` : un indice de tête
+  et un de queue, chacun écrit par un seul côté. Ils sont sur 32 bits, donc publiés par
+  `fence(release)` puis une écriture, et lus par une lecture puis `fence(acquire)`.
+- **`uring_read`** prend une case (64 requêtes en vol au plus), pose sa SQE, puis attend sa fin
+  par `await until`.
+- **`uring_run`** reprend chaque tâche à son tour, puis fait **un** appel `io_uring_enter` pour
+  toutes les requêtes du tour. Il attend au moins une fin quand des requêtes sont en vol et
+  qu'aucune fin n'est à lire. `uring_enters` et `uring_requests` comptent les appels et les
+  requêtes.
+
+`examples/uring.cl` (`cpu-lang build`, puis `./uring FICHIER MORCEAU`) lit un fichier de 64 Mio
+par `read`, puis par k lecteurs io_uring. Le fichier est dans le cache des pages : c'est le coût
+des appels et des copies qui se mesure. P-core, meilleur de 5, ns par morceau :
+
+| fichier sur ext4 | read | k = 1 | k = 2 | k = 4 | k = 8 |
+|---|---:|---:|---:|---:|---:|
+| morceaux de 4 Kio | 375 | 491 | 424 | 395 | 376 |
+| appels système pour 16 384 morceaux | 16 384 | 16 385 | 8 193 | 4 097 | 2 049 |
+| morceaux de 64 Kio | 3 685 | 3 686 | 3 610 | 3 682 | 3 630 |
+
+À k = 8, io_uring lit au débit de `read` avec huit fois moins d'appels système. Une requête
+seule coûte ≈ 116 ns de plus (l'anneau et la reprise de la tâche). En morceaux de 64 Kio, la
+copie domine et tout se vaut.
+
+Sur tmpfs, chaque lecture part dans un thread du noyau (io-wq) : deux changements de contexte par
+requête, et 1 101 ns par morceau de 4 Kio à k = 8 contre 678 pour `read`.
+
 ### Couper une boucle : `parallel(threads = T, split = S, id = t) for`
 
 `examples/parallel.cl` (#201). Une boucle `for (var i: u64 = lo; i < hi; i += 1)` coupée entre T
