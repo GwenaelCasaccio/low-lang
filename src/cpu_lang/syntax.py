@@ -433,16 +433,6 @@ class Cond:
     def __str__(self) -> str:
         return f"{'signed ' if self.signed else ''}{self.lhs} {self.op} {self.rhs}"
 
-    @property
-    def always(self) -> bool:
-        """`1 == 1`: the block of its own of a scope, a sstack, a comptime if (threads._block)."""
-        return (
-            isinstance(self.lhs, Imm)
-            and isinstance(self.rhs, Imm)
-            and self.op == "=="
-            and self.lhs.value == self.rhs.value
-        )
-
 
 @dataclass(frozen=True)
 class BoolOp:
@@ -761,6 +751,7 @@ class If:
     cold: bool = False  # @cold: `then` is rare, placed after the function's code
     comptime: bool = False  # `comptime if`: decided at compile time (comptime.decide), one branch kept
     refusal: str | None = None  # `comptime assert(cond, "message")`: a comptime if, empty; false, an error
+    block: bool = False  # a block of its own made by the compiler (scope, sstack, comptime if): no test
 
 
 @dataclass(frozen=True)

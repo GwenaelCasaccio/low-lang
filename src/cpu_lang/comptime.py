@@ -304,7 +304,11 @@ def decided(
             continue
         branch = decided(st.then if known else st.orelse, consts, builtin, types, sure=sure)
         if any(isinstance(x, (s.ComptimeLet, s.Defer)) for x in branch):  # their scope: the branch
-            out.append(dataclasses.replace(st, cond=s.Cond(s.Imm(1), "==", s.Imm(1), st.line), then=branch, orelse=()))
+            out.append(
+                dataclasses.replace(
+                    st, cond=s.Cond(s.Imm(1), "==", s.Imm(1), st.line), then=branch, orelse=(), block=True
+                )
+            )
         else:
             out += branch
         if _leaves(branch):
