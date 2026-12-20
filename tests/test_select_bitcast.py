@@ -46,14 +46,12 @@ fn bits32(x: f32) -> i32 {
 // a * 2 where a >= 0, else 0: the exponent raised by one through the bits
 fn twice(a: ptr<f64>, n: u64) for x86_64 {
     var zero: f64 = 0.0
-    var lead: i64 = 4503599627370496
     for (var i: u64 = 0; i + 4 <= n; i += 4) {
         var v: f64x4 = a[i]
         var z: f64x4 = splat(zero)
-        var w: f64x4 = select(v < z, z, v)
+        var w: f64x4 = select(v < 0.0, z, v)
         var k: i64x4 = bitcast(w)
-        var one: i64x4 = splat(lead)
-        var q: i64x4 = k + one
+        var q: i64x4 = k + 4503599627370496       // une constante dans chaque voie
         var u: f64x4 = bitcast(q)
         a[i] = u
     }

@@ -2550,8 +2550,12 @@ class Lowerer:
                 raise self.fail(why)
             case s.FloatLit() if t.elem not in ("f32", "f64"):
                 raise self.fail(f"'{e}' : type d'élément inconnu pour {t.name}")
-            case s.Imm(v) if t.cls is RegClass.VEC and v != 0 and not t.scalar:
+            case s.Imm(v) if t.cls is RegClass.VEC and v != 0 and not t.scalar and t.elem not in INT_LANES:
                 raise self.fail("vecteur: seule la constante 0 est possible (pas de diffusion implicite)")
+            case s.Imm(v) if t.elem in INT_LANES and not -(1 << (ELEM_SIZE[t.elem] * 8 - 1)) <= v < 1 << (
+                ELEM_SIZE[t.elem] * 8
+            ):
+                raise self.fail(f"{v} ne tient pas dans une voie {t.elem}")
             case s.BinOp(op, lhs, rhs):
                 if t.cls is RegClass.VEC and t.elem is None:
                     raise self.fail(f"type d'élément inconnu pour {t.name}: déclare par ex. `var x: f32x8 in ymm0`")
@@ -2625,6 +2629,12 @@ class Lowerer:
             raise self.fail(
                 f"'{e}': select choisit entre flottants, vecteurs de flottants ou d'entiers de 32 / 64 bits"
             )
+        for side in (cond.lhs, cond.rhs):
+            if isinstance(side, s.Name) and self.source_type(side).cls is RegClass.GPR:
+                raise self.fail(
+                    f"'{e}': entre flottants ou vecteurs, select suit une comparaison de flottants ; "
+                    f"'{side}' est {self.source_type(side).name}"
+                )
         self.type = TYPES[float_lanes(t.name)]
         try:
             self.check_compare(cond)
@@ -2876,7 +2886,7 @@ class Lowerer:
             return mem
         return s.Mem(tuple(terms))
 
-    def constant(self, value: float) -> s.Mem:
+    def constant(self, value: float | int) -> s.Mem:
         """A float literal: a constant in .rodata, read from memory like a global (x86 has no
         float immediate). A scalar: 4 / 8 bytes; a vector: the value in every lane (32 bytes
         for f32x8), so that it folds into the instruction: vmulps ymm0, ymm0, [rip + .LC0]."""
@@ -3011,6 +3021,8 @@ class Lowerer:
                 return self.constant(v)
             case s.Imm(v) if v != 0 and self.type.cls is RegClass.VEC and self.type.scalar:
                 return self.constant(float(v))  # x * 2 on an f32: 2.0, a constant of .rodata
+            case s.Imm(v) if v != 0 and self.type.elem in INT_LANES and not self.type.scalar:
+                return self.constant(v)  # #381: k + 1000 on an i64x4, the constant in every lane
             case s.BinOp(op, lhs, rhs) if op in s.COMPARISONS and self.type.elem in INT_LANES:
                 lanes = self.type  # a mask of integer lanes compares floats: 3.0 is a float constant
                 self.type = TYPES["f32x8" if lanes.elem == "i32" else "f64x4"]
