@@ -386,7 +386,7 @@ class _Rewriter:
             line,
         )
         out.append(s.Scope((_for(k, s.Imm(0), options["threads"], (spawn,), line),), line, loop_end(loop)))
-        return s.If(s.Cond(s.Imm(1), "==", s.Imm(1), line), tuple(out), (), None, line)
+        return s.If(s.Cond(s.Imm(1), "==", s.Imm(1), line), tuple(out), (), None, line, block=True)
 
 
 REDUCED = ("u8", "u16", "u32", "u64", "i8", "i16", "i32", "i64", "f32", "f64")
@@ -606,7 +606,7 @@ class _Reducer:
                 line,
             ),
         ]
-        return s.If(s.Cond(s.Imm(1), "==", s.Imm(1), line), tuple(out), (), None, line)
+        return s.If(s.Cond(s.Imm(1), "==", s.Imm(1), line), tuple(out), (), None, line, block=True)
 
 
 def loop_end(loop: s.For) -> int:
