@@ -13,7 +13,7 @@ global _OUT: [u64; 65536]
 @data(n = 65536)
 @expect(golden_cove: vs_c <= 1.25)
 @expect(gracemont: vs_c <= 1.4)
-@expect(neoverse_n2: vs_c <= 1.6)
+@expect(neoverse_n2: vs_c <= 1.2)
 fn xoshiro_sum(n: u64) -> u64 {
     var r: Xoshiro = xoshiro_seed(42)
     var s: u64 = 0
@@ -29,7 +29,7 @@ fn xoshiro_sum(n: u64) -> u64 {
 @data(n = 65536)
 @expect(golden_cove: vs_c <= 1.3)
 @expect(gracemont: vs_c <= 1.3)
-@expect(neoverse_n2: vs_c <= 1.6)
+@expect(neoverse_n2: vs_c <= 2.1)                // 1,99 mesuré : constantes de 64 bits refaites à chaque tour (#317), rotation variable en 6 instructions (#474)
 fn pcg_sum(n: u64) -> u64 {
     var p: Pcg = pcg_seed(42)
     var s: u64 = 0
@@ -45,7 +45,7 @@ fn pcg_sum(n: u64) -> u64 {
 @data(n = 65536)
 @expect(golden_cove: vs_c <= 1.15)
 @expect(gracemont: vs_c <= 1.6)
-@expect(neoverse_n2: vs_c <= 1.6)
+@expect(neoverse_n2: vs_c <= 1.25)
 fn below_sum(n: u64) -> u64 {
     var r: Xoshiro = xoshiro_seed(42)
     var s: u64 = 0
@@ -61,7 +61,7 @@ fn below_sum(n: u64) -> u64 {
 @data(n = 65536)
 @expect(golden_cove: vs_c <= 1.1)
 @expect(gracemont: vs_c <= 1.35)
-@expect(neoverse_n2: vs_c <= 1.6)
+@expect(neoverse_n2: vs_c <= 1.35)
 fn unit_sum(n: u64) -> u64 {
     var r: Xoshiro = xoshiro_seed(42)
     var s: f64 = 0.0
@@ -77,7 +77,7 @@ fn unit_sum(n: u64) -> u64 {
 @data(n = 65536)
 @expect(golden_cove: vs_c <= 1.3)
 @expect(gracemont: vs_c <= 1.55)
-@expect(neoverse_n2: vs_c <= 1.6)
+@expect(neoverse_n2: vs_c <= 1.4)
 fn fill(n: u64) -> u64 {
     var r: Xoshiro = xoshiro_seed(42)
     xoshiro_fill(&r, &_OUT[0], n)
