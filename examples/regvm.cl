@@ -783,7 +783,7 @@ fn run(code: ptr<u64>, mem: ptr<u64>) -> u64 {
 // --- le programme ---------------------------------------------------------------------------
 
 fn main(argc: i32, argv: ptr<ptr<u8>>) -> i32 {
-    var src: ptr<u8> = 0
+    var src: ptr<u8>
     var size: i64 = 0
     if (argc >= 2) {
         var path: ptr<u8> = argv[1]

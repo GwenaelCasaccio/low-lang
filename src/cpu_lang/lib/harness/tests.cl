@@ -16,7 +16,7 @@ import std.num
 import std.sys
 
 extern fn cl_count() -> u64
-extern fn cl_call(k: u64, data: ptr<u8>) -> u64     // 0, ou la ligne de l'assert qui échoue
+extern fn cl_call(k: u64, data: ?ptr<u8>) -> u64     // 0, ou la ligne de l'assert qui échoue
 extern fn cl_fork() -> i64                          // celui de la libc si le programme l'appelle
 extern fn cl_flush()                                // vide les tampons de la libc, ou rien
 
@@ -117,7 +117,7 @@ fn cl_misaligned(line: u64, align: u64, address: u64) {
 // bytes octets de src, copiés. id < 2^32 : une tranche, sa fin contre une page protégée. Sinon
 // un autre tampon : placé à offset dans sa page, comme dans la simulation, de la place après.
 fn cl_place(src: ptr<u8>, bytes: u64, id: u64, align: u64, offset: u64) -> ptr<u8> {
-    var none: ptr<u8> = 0
+    var none: ?ptr<u8> = 0
     var span: u64 = (bytes + PAGE - 1) & 18446744073709547520
     var got: i64 = sys_mmap(none, span + 2 * PAGE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0)
     if (got < 0) {
@@ -173,7 +173,7 @@ fn _action(act: ptr<u64>, handler: u64) {
 
 // --- les tests ------------------------------------------------------------------------------
 
-fn _child(k: u64, data: ptr<u8>) {
+fn _child(k: u64, data: ?ptr<u8>) {
     var line: u64 = cl_call(k, data)
     if (line != 0) {
         _report("line", 1, line, 0, 0, 0)          // un code de sortie s'arrête à 255
@@ -186,13 +186,13 @@ fn cl_main(argc: i32, argv: ptr<ptr<u8>>) -> i32 {
     if (argc < 2) {
         return 2
     }
-    var none: ptr<u8> = 0
+    var none: ?ptr<u8> = 0
     var report: i64 = sys_openat(AT_FDCWD, argv[1], O_WRONLY | O_CREAT | O_APPEND, 420)
     if (report < 0) {
         return 2
     }
     _REPORT[0] = i32(report)
-    var data: ptr<u8> = none
+    var data: ?ptr<u8> = none           // sans fichier de données : 0
     if (argc > 2) {
         var fd: i64 = sys_openat(AT_FDCWD, argv[2], O_RDONLY, 0)
         if (fd < 0) {

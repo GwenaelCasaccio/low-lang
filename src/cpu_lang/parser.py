@@ -1355,6 +1355,12 @@ class _ToSyntax(Transformer[Token, s.Module]):
             self._generic_uses().append((str(base), meta.line))
         return f"{base}<{elem}>"
 
+    def nullable_kind(self, meta: Meta, ch: list[Any]) -> str:
+        base, elem = ch
+        if str(base) != "ptr":
+            raise ParseError(f"'?{base}<{elem}>' : seul ?ptr<T> peut être nul (#82)", meta.line, meta.column)
+        return f"?ptr<{elem}>"
+
     def sstack_kind(self, meta: Meta, ch: list[Any]) -> str:
         base, elem, where = ch
         if str(base) not in ("ptr", "slice") or str(where) != "sstack":
@@ -1932,6 +1938,7 @@ def expand_module(module: s.Module, machine: variants.Machine | None = None) -> 
         generics,
         memunions,
         narrow,
+        nulls,
         pointers,
         regunions,
         sstacks,
@@ -1941,7 +1948,8 @@ def expand_module(module: s.Module, machine: variants.Machine | None = None) -> 
     module, _ = select_variants(module, machine)  # already done by the caller that shows the warnings
     try:
         module = sstacks.check(module)  # ptr<T in sstack>: checked as written, then erased (#372)
-    except sstacks.SStackError as e:
+        module = nulls.check(module)  # ?ptr<T>: tested before use, then a ptr<T> (#82)
+    except (sstacks.SStackError, nulls.NullError) as e:
         raise ParseError(str(e), e.line, 1) from None
     evaluate.register(module)
     try:

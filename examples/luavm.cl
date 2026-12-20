@@ -132,8 +132,8 @@ fn run(code: ptr<u32>, k: ptr<u64>, entry: ptr<u32>, slots: ptr<u64>, room: u64)
     var c: u64 = 0
     var n: u64 = 0
     var fi: f64 = 0.0
-    var p: ptr<u64> = 0
-    var q: ptr<u8> = 0
+    var p: ptr<u64>
+    var q: ptr<u8>
     b[0] = 0                                     // le lien du programme : pc de retour 0
     var pc: u64 = u64(entry[0])
     var ins: u64 = u64(code[pc])

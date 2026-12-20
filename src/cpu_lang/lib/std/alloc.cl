@@ -48,7 +48,7 @@ fn heap_init(h: ptr<Heap>, limit: u64) -> bool {
     h[0].chunks = 0
     h[0].limit = limit
     if (page < 0) {
-        h[0].heads = ptr<u64>(0)
+        h[0].heads = ptr<u64>(8)  // vide : une adresse alignée jamais lue, pas 0 (ptr<T> n'est jamais nul, #82)
         h[0].mapped = 0
         return 0
     }
@@ -67,7 +67,7 @@ fn heap_init_in(h: ptr<Heap>, mem: ptr<u8>, bytes: u64) -> bool {
     h[0].mapped = 0
     h[0].limit = 0
     if (bytes < 1024 || (at & 7) != 0) {
-        h[0].heads = ptr<u64>(0)
+        h[0].heads = ptr<u64>(8)  // vide : une adresse alignée jamais lue, pas 0 (ptr<T> n'est jamais nul, #82)
         h[0].next = 0
         h[0].end = 0
         return 0
@@ -246,7 +246,7 @@ fn heap_release(h: ptr<Heap>) {
     if (h[0].mapped != 0) {             // la page des listes (heap_init_in : rien de demandé)
         sys_munmap(ptr<u8>(h[0].heads), 4096)
     }
-    h[0].heads = ptr<u64>(0)
+    h[0].heads = ptr<u64>(8)  // vide : une adresse alignée jamais lue, pas 0 (ptr<T> n'est jamais nul, #82)
     h[0].mapped = 0
     h[0].chunks = 0
     h[0].next = 0

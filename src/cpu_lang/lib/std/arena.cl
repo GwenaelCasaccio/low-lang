@@ -32,7 +32,7 @@ fn arena_init(a: ptr<Arena>, h: ptr<Heap>, bytes: u64) -> bool {
     a[0].used = 0
     var o: Option<ptr<u8>> = alloc(u8, h, bytes)
     if (o.tag == Option.None) {
-        a[0].base = ptr<u8>(0)
+        a[0].base = ptr<u8>(1)  // vide : une adresse alignée jamais lue, pas 0 (ptr<T> n'est jamais nul, #82)
         a[0].cap = 0
         return 0
     }
@@ -75,7 +75,7 @@ fn arena_free(a: ptr<Arena>) {
     if (a[0].cap != 0) {
         dealloc(u8, a[0].heap, a[0].base, a[0].cap)
     }
-    a[0].base = ptr<u8>(0)
+    a[0].base = ptr<u8>(1)  // vide : une adresse alignée jamais lue, pas 0 (ptr<T> n'est jamais nul, #82)
     a[0].used = 0
     a[0].cap = 0
 }

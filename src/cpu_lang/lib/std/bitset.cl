@@ -29,7 +29,7 @@ fn _bitset_words(bits: u64) -> u64 {
 }
 
 fn bitset_init(b: ptr<Bitset>, h: ptr<Heap>, bits: u64) -> bool {
-    b[0].words = ptr<u64>(0)
+    b[0].words = ptr<u64>(8)  // vide : une adresse alignée jamais lue, pas 0 (ptr<T> n'est jamais nul, #82)
     b[0].bits = 0
     var n: u64 = _bitset_words(bits)
     if (n == 0) {
@@ -50,7 +50,7 @@ fn bitset_free(b: ptr<Bitset>, h: ptr<Heap>) {
     if (n != 0) {
         dealloc(u64, h, b[0].words, n)
     }
-    b[0].words = ptr<u64>(0)
+    b[0].words = ptr<u64>(8)  // vide : une adresse alignée jamais lue, pas 0 (ptr<T> n'est jamais nul, #82)
     b[0].bits = 0
 }
 

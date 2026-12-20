@@ -181,22 +181,29 @@ def _deeper(a: int | None, b: int | None) -> int | None:
 
 def _erase[T](node: T) -> T:
     """The same tree, `in sstack` gone from every type: what follows sees ptr<T> (no cost)."""
+    return _erase_text(node, SSTACK, ">")
+
+
+def _erase_text[T](node: T, old: str, new: str) -> T:
+    """The same tree, `old` written `new` in every string but the program's own (a StrLit)."""
     if isinstance(node, str):
-        return node.replace(SSTACK, ">") if SSTACK in node else node  # type: ignore[return-value]
+        return node.replace(old, new) if old in node else node  # type: ignore[return-value]
+    if isinstance(node, s.StrLit):
+        return node
     if isinstance(node, tuple | list):
-        items = [_erase(x) for x in node]
+        items = [_erase_text(x, old, new) for x in node]
         if all(a is b for a, b in zip(items, node, strict=True)):
             return node
         return tuple(items) if isinstance(node, tuple) else items  # type: ignore[return-value]
     if isinstance(node, dict):
-        return {k: _erase(v) for k, v in node.items()}  # type: ignore[return-value]
+        return {k: _erase_text(v, old, new) for k, v in node.items()}  # type: ignore[return-value]
     if dataclasses.is_dataclass(node) and not isinstance(node, type):
         changed = {}
         for fld in dataclasses.fields(node):
-            old = getattr(node, fld.name)
-            new = _erase(old)
-            if new is not old:
-                changed[fld.name] = new
+            before = getattr(node, fld.name)
+            after = _erase_text(before, old, new)
+            if after is not before:
+                changed[fld.name] = after
         return dataclasses.replace(node, **changed) if changed else node
     return node
 

@@ -28,7 +28,7 @@ struct Deque(comptime T: type) {
 }
 
 fn deque_init(comptime T: type, d: ptr<Deque<T>>) {
-    d[0].data = ptr<T>(0)
+    d[0].data = ptr<T>(align_of(T))  // vide : une adresse alignée jamais lue, pas 0 (ptr<T> n'est jamais nul, #82)
     d[0].head = 0
     d[0].tail = 0
     d[0].cap = 0

@@ -2621,6 +2621,48 @@ part la porte partout. Ce qui échappe encore : une adresse rangée en mémoire 
 à travers un pointeur), recalculée depuis une variable `u64`, ou rendue par une fonction externe ou
 un appel indirect.
 
+### `?ptr<T>` : un pointeur qui peut être nul, testé avant usage
+
+Un `ptr<T>` n'est jamais nul, autant que le texte permet de le voir : écrire `0` ou `ptr<T>(0)`
+dans une variable, un champ, un paramètre ou un résultat `ptr<T>` est une erreur. Un pointeur
+qui peut manquer le dit dans son type, `?ptr<T>` : 8 octets, un registre, 0 pour « aucun »
+(`nulls.py`, #82).
+
+```
+struct Node {
+    value: u64
+    next: ?ptr<Node>
+}
+
+fn sum(p: ?ptr<Node>) -> u64 {
+    var s: u64 = 0
+    while (p != 0) {         // le test écrit : p est un ptr<Node> dans la boucle
+        s += p[0].value
+        p = p[0].next        // de nouveau un ?ptr, testé au tour suivant
+    }
+    return s
+}
+```
+
+- **Avant un test écrit**, un `?ptr<T>` ne s'indexe pas (`p[i]`, `p[0].next`) et ne va pas où
+  un `ptr<T>` ou une `slice<T>` est attendu (variable, champ, paramètre, résultat, `ptr<U>(p)`).
+  Le test : `if (p != 0) { ... }`, `while (p != 0)`, la droite de `p != 0 && ...`, ou une sortie
+  `if (p == 0) { return ... }` ; `u64(p) != 0` aussi. C'est le seul coût (`test` + `jcc`), et il
+  est écrit.
+- **Seule une variable** est tenue pour testée, jamais un champ (il peut changer entre deux
+  lectures : le ranger dans une variable) ; ni une variable dont l'adresse est prise.
+- **0 écrit** (`0`, `ptr<T>(0)`) ne va que là où un `?ptr<T>` est attendu. Un conteneur vide
+  garde une adresse alignée qu'il ne lit jamais (`ptr<T>(align_of(T))`, comme
+  `NonNull::dangling` de Rust) : `Vec`, `Map`, `Deque`, `Bitset`, `Heap`, `Arena`,
+  `SmallString` dans la std. `sys_mmap(addr: ?ptr<u8>, ...)` et le `timeout` de `sys_futex`
+  sont des `?ptr`.
+- **Ce qui n'est pas suivi** : un `ptr<T>` fait d'un nombre à l'exécution (`ptr<T>(m)` après
+  `sys_mmap`, la réponse du noyau se teste là où elle est lue), les résultats multiples
+  (`return (p, n)`), une fonction externe.
+
+Vérifié sur les fonctions et les tests écrits, puis `?ptr<T>` devient `ptr<T>` partout : même
+disposition, même assembleur.
+
 ### `return tail f(x)` : l'appel terminal, écrit et vérifié
 
 `return tail f(x)` dit que l'appel est le dernier acte de la fonction. Le compilateur le
