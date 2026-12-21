@@ -97,6 +97,41 @@ test "an explicit heap with a ceiling" {
 `std.arena` (bump allocation, freed all at once) and `std.pool` (objects of one type, freed one
 by one) are built on top of it.
 
+### std.handle: generational handles
+
+When an object lives a long and unpredictable time and no static rule can prove that nobody
+uses it after it is freed, `std.handle` gives you a check you can see and count. A
+`Handle<T>` is 8 bytes: the index of a slot and the slot's generation when the handle was made.
+Every `slot_get` compares the two (a `cmp` and a `jne` to a trap placed after the function);
+`slot_free` moves the generation on, so every older handle hits the trap.
+
+```cl
+import std.handle
+
+struct Node {
+    v: u64
+}
+
+test "a handle after free is caught" {
+    var h: Heap
+    assert(heap_init(&h, 1 << 24))
+    var s: Slots<Node>
+    assert(slots_init(Node, &s, &h, 16))
+    var k: Handle<Node>
+    assert(slot_new(Node, &s, &k))
+    var n: ptr<Node> = slot_get(Node, &s, k)
+    n[0].v = 42
+    slot_free(Node, &s, k)
+    assert(slot_alive(Node, &s, k) == 0)     // slot_get(Node, &s, k) would trap here
+    slots_free(Node, &s, &h)
+    heap_release(&h)
+}
+```
+
+The check is written `@branch(check)` in front of its `if`: it is never taken, and the
+simulator counts it in `checks_per_iter`, like a bounds check. Under `cpu-lang test`, a failed
+check reports its line.
+
 ## std.sort and std.search
 
 ```cl
@@ -660,6 +695,7 @@ between threads. The simulator counts 3.0 cycles per `xoshiro_next` on Golden Co
 | `std.int` | `checked_*`, `saturating_*`, `wrapping_*`, `clz`, `ctz`, `rotl`, `rotr`, `bswap` |
 | `std.vec` | `map`, `zip`, `scan` with closures; `add_f32`, `copy_f32`... |
 | `std.arena`, `std.pool` | bump and pool allocation on a `Heap` |
+| `std.handle` | generational handles: `Slots<T>`, `Handle<T>`, a counted check at each access |
 | `std.deque`, `std.queue`, `std.bitset` | containers on a `Heap` |
 | `std.iter`, `std.option` | the `Iterator` interface, `Option<T>` and `Result<T, E>` |
 | `std.thread`, `std.chan`, `std.mpmc`, `std.work` | threads and their tools (chapter 10) |

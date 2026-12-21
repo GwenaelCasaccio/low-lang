@@ -10,18 +10,27 @@ the parameters its result may come from, so `id(&t[0])` is &t[0] again, and smal
 of a local s is an address in s. The order of the statements is not followed: a pointer that
 receives a local address anywhere holds it everywhere.
 
-Not followed: an address kept in memory (through a pointer, in a global), one computed from a
-u64 variable, the results of extern functions and of indirect calls."""
+A local address stored where it outlives the frame is an error too (#80): in a global, or through
+a pointer that may point out of the frame (a parameter, memory of the heap, a pointer of unknown
+origin). Stored in a local variable, a local array or struct, or through a pointer into the frame,
+it stays in it; `u64(&x)` is the same address. The one exception is the block a spawn's arguments
+are written into (threads.py): its scope joins the thread before the frame goes.
+
+Not followed: an address loaded back from memory, one computed from a u64 variable, the results of
+extern functions and of indirect calls."""
 
 from __future__ import annotations
 
 import dataclasses
+import re
 from dataclasses import dataclass, field
 from typing import Any
 
 from cpu_lang import exprs
 from cpu_lang import syntax as s
 from cpu_lang.structcalls import RET
+
+_SPAWN_BLOCK = re.compile(r"spawn\d+\.t")  # the block threads.py fills with a spawn's arguments
 
 type Origins = frozenset[str]  # "t": the local t of this function ; "@p": what its parameter p points to
 type Summary = dict[int, frozenset[int]]  # result k -> the parameters it may come from (OUT: ret_out)
@@ -45,6 +54,7 @@ class _Body:
     f: s.Function
     summaries: dict[str, Summary]
     functions: dict[str, s.Function]
+    globals: frozenset[str] = frozenset()
     kinds: dict[str, str] = field(default_factory=dict)
     holds: dict[str, Origins] = field(default_factory=dict)  # pointer variable -> where it may point
     fields: dict[tuple[str, str | None], Origins] = field(default_factory=dict)  # (local array, field) -> same
@@ -144,6 +154,53 @@ class _Body:
                     out.append((OUT, line, self._result(call, OUT), call))
         return out
 
+    def stores(self) -> list[tuple[int, str]]:
+        """A local address stored where it outlives the frame: a global, memory reached through a
+        pointer that may point out of the frame (a parameter's, the heap's, unknown)."""
+        out: list[tuple[int, str]] = []
+        for st in exprs.walk(self.f.body):
+            if not isinstance(st, s.Assign) or st.op or isinstance(st.target, s.Values):
+                continue
+            value = st.value
+            if isinstance(st.target, s.Index) and _SPAWN_BLOCK.fullmatch(st.target.base):
+                continue  # a thread's arguments (threads.py): its scope joins it before the frame goes
+            name = _local(self._result(value, 0) if isinstance(value, s.FnCall) else self.origins(value))
+            if name is None:
+                continue
+            where = self._outside(st.target)
+            if where is not None:
+                out.append((st.line, f"{self.f.name} range une adresse locale ({value}) dans {where} : {name} est "
+                            "dans son cadre, rendu au retour, et l'adresse y survivrait. Garde-la dans une variable "
+                            "ou un tableau local, ou prends la mémoire à un tas"))  # fmt: skip
+        return out
+
+    def _local_name(self, name: str) -> bool:
+        """A variable of this function: `t`, or a field of one (`w.p`, `it.1.pos` of a generated one)."""
+        return name in self.kinds or any(name.startswith(f"{k}.") for k in self.kinds)
+
+    def _outside(self, target: Any) -> str | None:
+        """Where target lives, when it may outlive the frame; None: in the frame (or not known)."""
+        match target:
+            case s.Name(name) | s.Index(base=name) if not self._local_name(name):
+                return f"la globale {name}" if name in self.globals else None
+            case s.Index(base=base) if base in self.globals and base not in self.holds:
+                return f"la globale {base}"  # a global array, through the address loaded for it
+            case s.Name():
+                return None
+            case s.Index(base=base) if self._array(base):
+                return None
+            case s.Index(base=base):
+                held = self.holds.get(base, NOWHERE)
+                if held and not any(o.startswith("@") for o in held):
+                    return None  # it points into our own frame
+                params = sorted(o[1:] for o in held if o.startswith("@"))
+                if params:
+                    return f"la mémoire que pointe le paramètre {params[0]} (celle de l'appelant)"
+                return f"la mémoire que pointe {base} (hors du cadre)"
+            case s.Chained() | s.Mem():
+                return f"la mémoire de {target}"
+        return None
+
 
 def _tails(body: tuple[s.Stmt, ...]) -> list[tuple[s.FnCall, int]]:
     return [
@@ -156,13 +213,14 @@ def _tails(body: tuple[s.Stmt, ...]) -> list[tuple[s.FnCall, int]]:
 def check(module: s.Module) -> list[Error]:
     """The addresses in a frame that leave it, by a result or by a tail call."""
     functions = {f.name: f for f in module.functions}
+    globals_ = frozenset(g.name for g in module.globals)
     summaries: dict[str, Summary] = {}
     bodies: dict[str, _Body] = {}
     pending = True
     while pending:  # callees and callers, recursion included: the summaries only grow
         pending = False
         for f in module.functions:
-            body = bodies[f.name] = _Body(f, summaries, functions)
+            body = bodies[f.name] = _Body(f, summaries, functions, globals_)
             at = {f"@{p.name}": j for j, p in enumerate(f.params)}
             summary: Summary = {}
             for k, _, origins, _ in body.results():
@@ -181,6 +239,7 @@ def check(module: s.Module) -> list[Error]:
                     "Écris dans une mémoire donnée par l'appelant (un paramètre), ou prise à un tas"
                 )
                 errors.append((line, msg, f))
+        errors += [(line, msg, f) for line, msg in body.stores()]
         for call, line in _tails(f.body):
             arg = next((a for a in call.args if _local(body.origins(a))), None)
             if arg is None:

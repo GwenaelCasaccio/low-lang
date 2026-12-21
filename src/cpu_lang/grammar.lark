@@ -137,7 +137,7 @@ CHECK: "check"  // i: index<0..64> check: a call that does not prove i tests it 
 kind: NAME                            // a type or a register
     | "fn" "(" [kind ("," kind)*] ")" ["->" kind] -> fn_kind  // fn(u64, u64) -> u64: a function's address
     | NAME "<" targ ">"  -> ptr_kind  // ptr<f32>: pointer to f32 elements; ptr<ptr<u8>>: to pointers
-    | NAME "<" targ "in" NAME ">" -> sstack_kind  // ptr<u8 in sstack>: memory of the second stack (#372)
+    | NAME "<" targ "in" NAME ">" -> sstack_kind  // ptr<u8 in sstack>: the second stack (#372); ptr<Node in ar>: an arena (#78)
     | NAME "<" targ ("," targ)+ ">" -> generic_kind  // Result<u64, Err>: an instance of a generic union
                                       // slice<f32>: a (ptr, len) pair, two registers (slices.py)
     | "type_of" "(" NAME ")" -> field_kind  // var x: type_of(f), f a field of `comptime for f in fields(P)`
@@ -381,6 +381,7 @@ match_arm: expr ("," expr)* "=>" block _NL
 
 // if (cond) { ... } else { ... }  ->  cmp + jcc (inverse) + jmp
 // @branch(taken = 30%, mispredict_rate <= 0.02): a profile and/or contracts on this branch
+// @branch(check): a check written by hand (std.handle), like a bounds check: taken 0, checks_per_iter
 // @cold: the then block is rare: placed after the function's code, its calls alone save registers
 if_stmt: (branch_attr | cold_attr)* "if" "(" _test ")" block else_part? _NL
 cold_attr: "@cold" _NL
@@ -390,6 +391,7 @@ branch_attr: "@branch" "(" branch_item ("," branch_item)* ")" _NL
 branch_item: NAME "=" NUMBER PERCENT? -> branch_number
            | NAME CMPOP NUMBER        -> branch_contract
            | NAME "=" STRING          -> branch_string
+           | CHECK                    -> branch_check   // @branch(check): a safety check, never taken, counted by checks_per_iter
 cond: SIGNED? expr CMPOP expr   // unsigned by default (jb/ja...), `signed` -> jl/jg...
 ?cond_operand: operand | index
 SIGNED: "signed"

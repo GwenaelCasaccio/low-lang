@@ -273,7 +273,9 @@ test "après un pic, trim rend les pages" {
         assert(_sstack_resident(base, 4194304) >= 1000)
         assert(sstack_trim(65536))                             // 16 pages gardées au-delà du sommet
         var kept: u64 = _sstack_resident(base, 4194304)
-        assert(kept <= 18)
+        // 16 pages au moins ; au plus une page géante (512) de plus : avec les pages géantes
+        // transparentes (THP), le noyau peut garder entière celle qui contient le sommet (#371)
+        assert(kept <= 530)
         assert(kept >= 16)
         assert(p[0] == 1)                                      // gardée
         assert(p[4194304 - 4096] == 0)                         // rendue : relue, elle vaut 0
