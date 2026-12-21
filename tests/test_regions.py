@@ -50,7 +50,7 @@ def test_a_list_read_after_arena_reset_is_an_error() -> None:
         """fn f(h: ptr<Heap>) -> u64 {
     var ar: Arena
     arena_init(&ar, h, 4096)
-    var head: ptr<Node> = ptr<Node>(0)
+    var head: ptr<Node> = ptr<Node>(8)
     for (var i: u64 = 0; i < 10; i += 1) {
         head = push(&ar, head, i)
     }
@@ -69,7 +69,7 @@ def test_a_pointer_read_from_the_region_belongs_to_it() -> None:
         """fn f(h: ptr<Heap>) -> u64 {
     var ar: Arena
     arena_init(&ar, h, 4096)
-    var head: ptr<Node> = push(&ar, push(&ar, ptr<Node>(0), 1), 2)
+    var head: ptr<Node> = push(&ar, push(&ar, ptr<Node>(8), 1), 2)
     var second: ptr<Node> = head[0].next
     arena_free(&ar)
     return second[0].value
@@ -85,7 +85,7 @@ def test_a_reset_in_one_branch_or_in_a_called_function_counts() -> None:
         """fn f(h: ptr<Heap>, c: u64) -> u64 {
     var ar: Arena
     arena_init(&ar, h, 4096)
-    var head: ptr<Node> = push(&ar, ptr<Node>(0), 1)
+    var head: ptr<Node> = push(&ar, ptr<Node>(8), 1)
     if (c > 3) {
         arena_reset(&ar)
     }
@@ -102,7 +102,7 @@ def test_a_reset_in_one_branch_or_in_a_called_function_counts() -> None:
 fn f(h: ptr<Heap>) -> u64 {
     var ar: Arena
     arena_init(&ar, h, 4096)
-    var head: ptr<Node> = push(&ar, ptr<Node>(0), 1)
+    var head: ptr<Node> = push(&ar, ptr<Node>(8), 1)
     done(&ar)
     return head[0].value
 }
@@ -116,7 +116,7 @@ def test_a_reset_at_the_end_of_a_turn_kills_what_the_next_turn_reads() -> None:
         """fn f(h: ptr<Heap>, n: u64) -> u64 {
     var ar: Arena
     arena_init(&ar, h, 4096)
-    var head: ptr<Node> = push(&ar, ptr<Node>(0), 1)
+    var head: ptr<Node> = push(&ar, ptr<Node>(8), 1)
     var s: u64 = 0
     for (var i: u64 = 0; i < n; i += 1) {
         s += head[0].value
@@ -138,12 +138,12 @@ def test_a_new_value_after_the_reset_is_alive_and_a_leaving_branch_does_not_coun
     }
     var s: u64 = 0
     for (var i: u64 = 0; i < n; i += 1) {
-        var head: ptr<Node> = push(&ar, ptr<Node>(0), i)
+        var head: ptr<Node> = push(&ar, ptr<Node>(8), i)
         head = push(&ar, head, i)
         s += head[0].next[0].value
         arena_reset(&ar)
     }
-    var last: ptr<Node> = push(&ar, ptr<Node>(0), 7)
+    var last: ptr<Node> = push(&ar, ptr<Node>(8), 7)
     if (n == 0) {
         arena_free(&ar)
         return s
@@ -158,41 +158,41 @@ def test_a_new_value_after_the_reset_is_alive_and_a_leaving_branch_does_not_coun
 
 ESCAPES = {
     "global": (
-        "global G: [ptr<Node>; 1]\n\nfn f(ar: ptr<Arena>) {\n    G[0] = push(ar, ptr<Node>(0), 1)\n}\n",
+        "global G: [ptr<Node>; 1]\n\nfn f(ar: ptr<Arena>) {\n    G[0] = push(ar, ptr<Node>(8), 1)\n}\n",
         4,
         "une mémoire hors de l'arène",
     ),
     "a global pointer": (
-        "global G: ptr<Node> = 0\n\nfn f(ar: ptr<Arena>) {\n    G = push(ar, ptr<Node>(0), 1)\n}\n",
+        "global G: ?ptr<Node> = 0\n\nfn f(ar: ptr<Arena>) {\n    G = push(ar, ptr<Node>(8), 1)\n}\n",
         4,
         "rangé dans la globale 'G'",
     ),
     "the heap": (
-        "fn f(ar: ptr<Arena>, out: ptr<ptr<Node>>) {\n    out[0] = push(ar, ptr<Node>(0), 1)\n}\n",
+        "fn f(ar: ptr<Arena>, out: ptr<ptr<Node>>) {\n    out[0] = push(ar, ptr<Node>(8), 1)\n}\n",
         2,
         "une mémoire hors de l'arène",
     ),
     "another region": (
-        "fn f(a: ptr<Arena>, b: ptr<Arena>) {\n    var x: ptr<Node> = push(a, ptr<Node>(0), 1)\n"
-        "    var y: ptr<Node> = push(b, ptr<Node>(0), 2)\n    y[0].next = x\n}\n",
+        "fn f(a: ptr<Arena>, b: ptr<Arena>) {\n    var x: ptr<Node> = push(a, ptr<Node>(8), 1)\n"
+        "    var y: ptr<Node> = push(b, ptr<Node>(8), 2)\n    y[0].next = x\n}\n",
         4,
         "rangé dans un objet de l'arène b",
     ),
     "returned from a local arena": (
         "fn f(h: ptr<Heap>) -> ptr<Node> {\n    var ar: Arena\n    arena_init(&ar, h, 4096)\n"
-        "    return push(&ar, ptr<Node>(0), 1)\n}\n",
+        "    return push(&ar, ptr<Node>(8), 1)\n}\n",
         4,
         "l'arène locale ar",
     ),
     "declared in another region": (
-        "fn f(a: ptr<Arena>, b: ptr<Arena>) {\n    var x: ptr<Node in b> = push(a, ptr<Node>(0), 1)\n}\n",
+        "fn f(a: ptr<Arena>, b: ptr<Arena>) {\n    var x: ptr<Node in b> = push(a, ptr<Node>(8), 1)\n}\n",
         2,
         "déclaré dans l'arène b",
     ),
     "given to a parameter of another region": (
         "fn link(ar: ptr<Arena>, n: ptr<Node in ar>, m: ptr<Node in ar>) {\n    n[0].next = m\n}\n\n"
-        "fn f(a: ptr<Arena>, b: ptr<Arena>) {\n    var x: ptr<Node> = push(a, ptr<Node>(0), 1)\n"
-        "    link(b, push(b, ptr<Node>(0), 2), x)\n}\n",
+        "fn f(a: ptr<Arena>, b: ptr<Arena>) {\n    var x: ptr<Node> = push(a, ptr<Node>(8), 1)\n"
+        "    link(b, push(b, ptr<Node>(8), 2), x)\n}\n",
         7,
         "link attend un pointeur de l'arène b",
     ),
@@ -233,13 +233,13 @@ def test_a_list_in_a_region_runs(tmp_path: Path) -> None:
     path.write_text(
         HEAD
         + """fn total(ar: ptr<Arena>, n: u64) -> u64 {
-    var head: ptr<Node in ar> = ptr<Node>(0)
+    var head: ptr<Node in ar> = ptr<Node>(8)
     for (var i: u64 = 1; i <= n; i += 1) {
         head = push(ar, head, i)
     }
     var s: u64 = 0
     var p: ptr<Node in ar> = head
-    while (u64(p) != 0) {
+    while (u64(p) != 8) {  // ptr<Node>(8) : la fin de la liste (un ptr<T> n'est jamais nul, #82)
         s += p[0].value
         p = p[0].next
     }

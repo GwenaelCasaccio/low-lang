@@ -673,10 +673,10 @@ frees them all at once.
 ```cl
 import std.arena
 
-struct Node { value: u64, next: ptr<Node> }
+struct Node { value: u64, next: ?ptr<Node> }    // ?ptr: may be 0, the end of the list
 
-fn build_list(ar: ptr<Arena>, n: u64) -> ptr<Node> {
-    var head: ptr<Node> = ptr<Node>(0)
+fn build_list(ar: ptr<Arena>, n: u64) -> ?ptr<Node> {
+    var head: ?ptr<Node> = 0
     var i: u64 = 0
     while (i < n) {
         var o: Option<ptr<Node>> = arena_alloc(Node, ar, 1)
@@ -692,9 +692,9 @@ fn build_list(ar: ptr<Arena>, n: u64) -> ptr<Node> {
     return head
 }
 
-fn sum_list(p: ptr<Node>) -> u64 {
+fn sum_list(p: ?ptr<Node>) -> u64 {
     var s: u64 = 0
-    while (u64(p) != 0) {
+    while (p != 0) {                 // the written test: p is a ptr<Node> inside
         s += p[0].value
         p = p[0].next
     }
@@ -706,7 +706,7 @@ test "an arena: many small objects, one free" {
     assert(heap_init(&h, 1 << 20))
     var ar: Arena
     assert(arena_init(&ar, &h, 4096))
-    var list: ptr<Node> = build_list(&ar, 100)
+    var list: ?ptr<Node> = build_list(&ar, 100)
     assert(sum_list(list) == 4950)
     assert(ar.used == 1600)
     build_list(&ar, 1000)

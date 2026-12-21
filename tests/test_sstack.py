@@ -207,7 +207,7 @@ ESCAPES = {
         "rangé en mémoire",
     ),
     "outer variable": (
-        "fn f() -> u8 {\n    var keep: ptr<u8> = ptr<u8>(0)\n    sstack {\n"
+        "fn f() -> u8 {\n    var keep: ?ptr<u8> = 0\n    sstack {\n"
         "        var p: ptr<u8> = sstack_alloc_or_exit(u8, 8)\n        keep = p\n    }\n    return keep[0]\n}\n",
         5,
         "déclaré hors du bloc",

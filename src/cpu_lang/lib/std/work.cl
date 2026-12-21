@@ -41,7 +41,7 @@ tls var _work_me: u64                      // le numéro du thread dans son pool
 struct Work {
     n: u64                                 // threads, celui qui appelle compris
     user: u64                              // libre : ce que les tâches partagent
-    heads: ptr<u64>                        // les threads lancés (std.thread)
+    heads: ?ptr<u64>                       // les threads lancés (std.thread), 0 : aucun
     _p: [u64; 5]
     pending: u64                           // tâches lancées et pas finies (sa ligne)
     _q: [u64; 7]
@@ -111,7 +111,7 @@ fn work_start(w: ptr<Work>, h: ptr<Heap>, n_p: u64, pin_p: u64, n_e: u64, pin_e:
     w[0].stop = 0
     w[0].sleepers = 0
     w[0].epoch = 0
-    w[0].heads = ptr<u64>(0)
+    w[0].heads = 0
     _work_me = 0
     for (var j: u64 = 1; j < n; j += 1) {
         var t: ptr<u64> = thread_make(w[0].heads, WORK_STACK, &_work_thread)

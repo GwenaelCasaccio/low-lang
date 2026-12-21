@@ -186,7 +186,7 @@ struct SmallString {
 }
 
 fn small_init(s: ptr<SmallString>) {
-    s[0].data = ptr<u8>(0)
+    s[0].data = ptr<u8>(1)  // vide : une adresse alignée jamais lue, pas 0 (ptr<T> n'est jamais nul, #82)
     s[0].len = 0
     s[0].cap = 0
 }

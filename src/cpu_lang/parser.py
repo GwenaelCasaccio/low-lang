@@ -1363,6 +1363,12 @@ class _ToSyntax(Transformer[Token, s.Module]):
             self._generic_uses().append((str(base), meta.line))
         return f"{base}<{elem}>"
 
+    def nullable_kind(self, meta: Meta, ch: list[Any]) -> str:
+        base, elem = ch
+        if str(base) != "ptr":
+            raise ParseError(f"'?{base}<{elem}>' : seul ?ptr<T> peut être nul (#82)", meta.line, meta.column)
+        return f"?ptr<{elem}>"
+
     def sstack_kind(self, meta: Meta, ch: list[Any]) -> str:
         base, elem, where = ch
         if str(base) not in ("ptr", "slice"):
@@ -1941,6 +1947,7 @@ def expand_module(module: s.Module, machine: variants.Machine | None = None) -> 
         inits,
         memunions,
         narrow,
+        nulls,
         owns,
         pointers,
         regions,
@@ -1953,7 +1960,8 @@ def expand_module(module: s.Module, machine: variants.Machine | None = None) -> 
     try:
         module = sstacks.check(module)  # ptr<T in sstack>: checked as written, then erased (#372)
         module = owns.check(module)  # own<T>: consumed once on every path, then a ptr<T> (#77)
-    except (sstacks.SStackError, owns.OwnError) as e:
+        module = nulls.check(module)  # ?ptr<T>: tested before use, then a ptr<T> (#82)
+    except (sstacks.SStackError, owns.OwnError, nulls.NullError) as e:
         raise ParseError(str(e), e.line, 1) from None
     try:
         module = regions.check(module)  # ptr<T in ar>: an arena's values dead after its reset (#78), then erased

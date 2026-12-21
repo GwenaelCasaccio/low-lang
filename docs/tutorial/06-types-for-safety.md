@@ -527,6 +527,64 @@ niche value is `None`. A niche tag can be compared (`==`, `!=`, `match`), but re
 number is an error. `Option<slice<u8>>` uses the same trick: two registers, with `None` as
 the null address.
 
+## `?ptr<T>`: a pointer that may be zero
+
+A `ptr<T>` is never 0, as far as the text can tell: writing `0` or `ptr<T>(0)` into a
+`ptr<T>` variable, field, parameter or result is an error. A pointer that may be absent says
+so in its type, `?ptr<T>`. It is still 8 bytes and one register, with zero meaning "none".
+
+A `?ptr<T>` cannot be indexed, or given where a `ptr<T>` is wanted, before a written test:
+
+```cl-error
+struct Node {
+    value: u64
+    next: ?ptr<Node>
+}
+
+fn first(p: ?ptr<Node>) -> u64 {
+    return p[0].value
+}
+```
+
+```text
+erreur: p peut être nul : teste-le avant : if (p != 0) { ... }, ou if (p == 0) { return ... }
+```
+
+The test is the only cost, and it is in the text. Inside `if (p != 0)`, `while (p != 0)`,
+on the right of `p != 0 && ...`, or after `if (p == 0) { return ... }`, `p` is a `ptr<Node>`:
+
+```cl
+struct Node {
+    value: u64
+    next: ?ptr<Node>
+}
+
+fn sum(p: ?ptr<Node>) -> u64 {
+    var s: u64 = 0
+    while (p != 0) {
+        s += p[0].value
+        p = p[0].next          // a ?ptr again: tested at the next turn
+    }
+    return s
+}
+
+fn second(p: ptr<Node>) -> u64 {
+    var n: ?ptr<Node> = p[0].next
+    if (n == 0) {
+        return 0
+    }
+    return n[0].value
+}
+```
+
+Only a variable is narrowed, never a field: `p[0].next` may change between two reads, so copy
+it into a variable and test that. A variable whose address is taken is never narrowed. Once
+checked, `?ptr<T>` is compiled exactly as `ptr<T>`: the same assembly.
+
+An empty container that has no memory yet keeps an aligned address it never reads
+(`ptr<T>(align_of(T))`, like Rust's `NonNull::dangling`) rather than 0: `Vec`, `Map`,
+`Deque` and `Bitset` in the standard library do so.
+
 ## Ranged integers: `index<lo..hi>`
 
 `i: index<0..64>` is a `u64` whose value is 0 to 63. This fact is **proved at compile
