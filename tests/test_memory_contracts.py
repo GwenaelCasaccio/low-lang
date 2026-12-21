@@ -128,7 +128,7 @@ fn build(n: u64) -> u64 {
     var ar: Arena
     arena_init(&ar, &h, 4096)
     var o: Option<ptr<Node>> = arena_alloc(Node, &ar, 1)
-    var first: ptr<Node> = o.Some
+    var first: ptr<Node> = ptr<Node>(u64(o.Some))  // par un u64 : hors de regions.py (#78)
     first[0].v = n
     arena_reset(&ar)
     var s: u64 = first[0].v
