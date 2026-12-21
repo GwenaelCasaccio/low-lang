@@ -1121,6 +1121,7 @@ class Global:
     align: int | None = None  # `align 64`: address multiple of 64 (default: see exprs.global_alignment)
     module: str | None = field(default=None, compare=False)  # `import std.mem`: where it comes from (None: this file)
     tls: bool = False  # `tls var x: u64`: one per thread, in .tbss (#192)
+    guarded_by: str | None = None  # `guarded_by(m[0])`: named only under lock(m[0]) (guards.py, #87)
 
     @property
     def symbol(self) -> bool:

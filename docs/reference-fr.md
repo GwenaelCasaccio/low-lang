@@ -4386,6 +4386,43 @@ partagée), ≈ 500 avec le verrou lecteurs-écrivain (chaque lecteur prend la l
 Le test de l'exemple, lancé nativement sur le N2 par la CI, est le test d'ordre mémoire : une
 barrière manquante y laisserait voir une paire à moitié écrite.
 
+### Données gardées : `guarded_by(m[i])` (#87)
+
+Une globale déclarée `guarded_by(m[0])` ne se nomme que sous `lock(m[0])`, écrit de la même
+façon. C'est l'analyse « thread safety » de Clang, en plus simple : une section critique est
+lexicale (`lock` refuse appels, `return`, `goto`), donc le compilateur sait à chaque ligne quels
+verrous sont tenus.
+
+```
+global m: [u64; 1]
+global hits: [u64; 64] guarded_by(m[0])
+global total: u64 guarded_by(m[0])
+
+fn count(i: u64) {
+    lock(m[0]) {
+        hits[i] += 1                // m[0] est tenu : accepté
+        total += 1
+    }
+}
+```
+
+**Refusé**, à la compilation :
+
+| | |
+|---|---|
+| lue ou écrite hors de `lock(m[0])` (une fonction, un test, un impl) | `hits est gardée par m[0] (guarded_by) : lue hors de lock(m[0])` |
+| sous un autre verrou (`lock(m[1])`) | `écrite hors de lock(m[0])` |
+| écrite sous `lock(m[0]) @read` ou `@seq(read)` | `écrite sous un verrou de lecture : un lecteur n'écrit pas` |
+| le nom seul d'un tableau gardé (son adresse) | `son nom seul est son adresse, qui survivrait à la section ; écris hits[i]` |
+| sur une `const` | `une constante n'a pas de verrou` |
+
+Des verrous imbriqués comptent tous. Toutes les sortes de verrou sont reconnues (`@spin`,
+`@ticket`, `@mcs`, `@write`, `@seq(write)`). Un paramètre ou une variable locale du même nom
+cache la globale. La vérification se fait sur le fichier tel qu'il est lu (`guards.py`), avant
+que les verrous ne deviennent des atomiques. Rien ne reste à l'exécution : l'assembleur est
+celui du programme sans `guarded_by`. Seules les globales du fichier sont gardées : un champ de
+struct, ou une globale importée lue depuis un autre fichier, ne l'est pas.
+
 ### Se retrouver : `barrier(b[i], n)`
 
 `examples/barrier.cl` (#198). Les n threads attendent ici que tous soient arrivés. Deux mots :
