@@ -37,7 +37,7 @@ struct Vec(comptime T: type) {
 }
 
 fn vec_init(comptime T: type, v: ptr<Vec<T>>) {
-    v[0].data = ptr<T>(0)
+    v[0].data = ptr<T>(align_of(T))  // vide : une adresse alignée jamais lue, pas 0 (ptr<T> n'est jamais nul, #82)
     v[0].len = 0
     v[0].cap = 0
 }

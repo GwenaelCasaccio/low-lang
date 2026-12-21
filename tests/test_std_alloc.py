@@ -71,7 +71,7 @@ import std.alloc
 
 struct Node {
     val: u64
-    next: ptr<Node>
+    next: ?ptr<Node>
 }
 
 // a list of n nodes, summed, freed: no libc, the heap capped at 64 Mio
@@ -80,7 +80,7 @@ fn main(argc: i32, argv: ptr<ptr<u8>>) -> i32 {
     if (heap_init(&h, 1 << 26) == 0) {
         return 90
     }
-    var head: ptr<Node> = ptr<Node>(0)
+    var head: ?ptr<Node> = 0
     var i: u64 = 1
     while (i <= 100000) {
         var n: ptr<Node> = alloc_or_exit(Node, &h, 1)
@@ -91,7 +91,7 @@ fn main(argc: i32, argv: ptr<ptr<u8>>) -> i32 {
     }
     var sum: u64 = 0
     while (u64(head) != 0) {
-        var next: ptr<Node> = head[0].next
+        var next: ?ptr<Node> = head[0].next
         sum += head[0].val
         dealloc(Node, &h, head, 1)
         head = next

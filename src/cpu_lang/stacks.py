@@ -20,7 +20,14 @@ TOP = 64  # the words thread_make lays at the top: the function, six arguments, 
 OWN = {
     "cl_clone3": {"x86_64": 8, "aarch64": 0},
     "cl_tls_init": {"x86_64": 8, "aarch64": 0},
-}  # the compiler's own code: its return address
+    # the guard heap of the test harness (tests.cl, #85), reached from std.alloc under cpu-lang
+    # test: bounds, checked against the harness compiled (tests/test_guard_heap.py)
+    "cl_site": {"x86_64": 16, "aarch64": 16},
+    "cl_guard_alloc": {"x86_64": 512, "aarch64": 512},
+    "cl_guard_free": {"x86_64": 512, "aarch64": 512},
+    # the client request of valgrind (valgrind_*.s, #84), written without a frame
+    "cl_vg": {"x86_64": 8, "aarch64": 0},
+}  # the compiler's own code: its return address, or a bound of its stack
 
 
 # what a thread costs, created then joined (examples/threads.cl, spawn_cost): the threshold below

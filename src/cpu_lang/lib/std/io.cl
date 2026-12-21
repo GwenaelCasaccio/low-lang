@@ -282,7 +282,7 @@ fn reader_line(r: mut ptr<Reader>) -> slice<u8> {
 
 // pas de \n dans ce qui est lu : le début de ligne passe en tête du tampon, et on lit la suite
 fn _reader_more(r: mut ptr<Reader>) -> slice<u8> {
-    var none: ptr<u8> = 0
+    var none: ?ptr<u8> = 0
     var buf: ptr<u8> = r[0].buf
     var pos: u64 = r[0].pos
     var len: u64 = r[0].len - pos

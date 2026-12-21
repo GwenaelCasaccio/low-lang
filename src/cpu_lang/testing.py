@@ -10,9 +10,11 @@ The code tested is the code `build` emits: real instructions on the real core.
 from __future__ import annotations
 
 import dataclasses
+import re
 import shutil
 import subprocess
 import tempfile
+import typing
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -21,6 +23,8 @@ from cpu_lang import codegen, harness, parser, sema, slices, variants
 from cpu_lang import syntax as s
 from cpu_lang.ir import Diagnostic, Program
 from cpu_lang.target import TargetError, select
+
+STMTS = typing.get_args(s.Stmt.__value__)
 
 PREFIX = "cl_test_"
 NOT_A_SLICE = 1 << 32  # cl_place: a buffer with room after it, no protected page
@@ -102,13 +106,100 @@ def with_tests(module: s.Module) -> tuple[s.Module, dict[int, str]]:
     shapes = s.Function(
         "cl_shape", shape, (), 0, ret="noreturn", extern=True, module=HARNESS
     )  # chunks, compact: a length
-    externs = [*module.externs, bounds, lengths, shapes]
-    return dataclasses.replace(module, functions=functions, externs=externs), _asserts(module.tests)
+    externs = [*module.externs, bounds, lengths, shapes, *_guard_externs()]
+    functions = _sited(functions)
+    globals_ = [dataclasses.replace(g, values=(1,)) if g.name == TESTING and g.const else g for g in module.globals]
+    return (
+        dataclasses.replace(module, functions=functions, externs=externs, globals=globals_),
+        _asserts(module.tests),
+    )
+
+
+TESTING = "CL_TESTING"  # std.alloc: `comptime if (CL_TESTING == 1)`, the guard heap, in the test binary only
+GUARD_EVENTS = frozenset({"gleaks", "gfreed", "gover", "gdouble", "gsize", "gbad", "gfull"})  # tests.cl
+GUARDED = frozenset({"alloc", "dealloc"})  # std.alloc: what the guard heap (heap_init_guard) sees
+
+
+def _guard_externs() -> list[s.Function]:
+    """The guard heap of std.alloc (heap_init_guard, #85), given by the harness."""
+
+    def u64(*names: str) -> tuple[s.Param, ...]:
+        return tuple(s.Param(n, "u64", 0) for n in names)
+
+    return [
+        s.Function("cl_site", u64("line"), (), 0, extern=True, module=HARNESS),
+        s.Function("cl_guard_alloc", u64("heap", "bytes", "align"), (), 0, ret="u64", extern=True, module=HARNESS),
+        s.Function("cl_guard_free", u64("heap", "p", "bytes"), (), 0, extern=True, module=HARNESS),
+        # a client request to valgrind (lib/harness/valgrind_*.s): std.alloc, pool, arena (#84)
+        s.Function("cl_vg", u64("args", "default"), (), 0, ret="u64", extern=True, module=HARNESS),
+    ]
+
+
+def _sited(functions: list[s.Function]) -> list[s.Function]:
+    """When the program uses heap_init_guard: before each statement of this file that calls a
+    function reaching alloc or dealloc, `cl_site(line)`, the line the guard heap gives to the
+    blocks it hands out and takes back (a leak, a use after free say where)."""
+    calls = {f.name: {c.fn for c in _fn_calls(f.body)} for f in functions}
+    if not any("heap_init_guard" in names for names in calls.values()):
+        return functions
+    reach = set(GUARDED)
+    grown = True
+    while grown:
+        grown = False
+        for name, names in calls.items():
+            if name not in reach and names & reach:
+                reach.add(name)
+                grown = True
+    return [
+        dataclasses.replace(f, body=_site_block(f.body, reach)) if f.module is None and not f.extern else f
+        for f in functions
+    ]
+
+
+def _fn_calls(node: object, *, nested: bool = True) -> list[s.FnCall]:
+    """The calls in node; without `nested`, not those of the statements inside it (its blocks)."""
+    found: list[s.FnCall] = []
+
+    def walk(x: object, top: bool) -> None:
+        if isinstance(x, tuple | list):
+            for y in x:
+                walk(y, top)
+            return
+        if not dataclasses.is_dataclass(x) or isinstance(x, type):
+            return
+        if not top and not nested and isinstance(x, STMTS):
+            return
+        if isinstance(x, s.FnCall):
+            found.append(x)
+        for fl in dataclasses.fields(x):
+            walk(getattr(x, fl.name), False)
+
+    walk(node, True)
+    return found
+
+
+def _site_block(body: tuple[s.Stmt, ...], reach: set[str]) -> tuple[s.Stmt, ...]:
+    out: list[s.Stmt] = []
+    for st in body:
+        changes: dict[str, object] = {
+            fl.name: _site_block(v, reach)
+            for fl in dataclasses.fields(st)
+            if isinstance(v := getattr(st, fl.name), tuple) and v and all(isinstance(x, STMTS) for x in v)
+        }
+        if isinstance(st, s.Match):
+            changes["arms"] = tuple(dataclasses.replace(a, body=_site_block(a.body, reach)) for a in st.arms)
+        new = dataclasses.replace(st, **changes) if changes else st  # type: ignore[arg-type]
+        if any(c.fn in reach for c in _fn_calls(st, nested=False)):
+            line = getattr(st, "line", 0)
+            out.append(s.CallStmt(s.FnCall("cl_site", (s.Imm(line),)), line))
+        out.append(new)
+    return tuple(out)
 
 
 def _assumed[T](node: T) -> T:
     """`match assume (op)` checked: an `else` that stops at the harness, which says the line and the
-    value (cl_shape(line, 3, op, 0)). Outside cpu-lang test, the match has no bound at all."""
+    value (cl_shape(line, 3, op, 0)). Outside cpu-lang test, the match has no bound at all.
+    `@branch(check) if (...) { ud2 }` (std.handle) stops there too: cl_shape(line, 4, 0, 0)."""
     if isinstance(node, tuple):
         return tuple(_assumed(x) for x in node)  # type: ignore[return-value]
     if not dataclasses.is_dataclass(node) or isinstance(node, type):
@@ -121,6 +212,16 @@ def _assumed[T](node: T) -> T:
             changes[fl.name] = new
     if changes:
         node = dataclasses.replace(node, **changes)
+    if (
+        isinstance(node, s.If)
+        and node.profile is not None
+        and node.profile.bounds
+        and len(node.then) == 1
+        and isinstance(node.then[0], s.Instr)
+        and node.then[0].mnemonic == "ud2"
+    ):  # @branch(check) { ud2 }, a check written by hand (std.handle): the harness says the line
+        call = s.FnCall("cl_shape", (s.Imm(node.line), s.Imm(4), s.Imm(0), s.Imm(0)))
+        node = dataclasses.replace(node, then=(s.CallStmt(call, node.line),))
     if isinstance(node, s.Match) and node.assume:
         call = s.FnCall("cl_shape", (s.Imm(node.line), s.Imm(3), node.value, s.Imm(0)))
         trap = s.Arm((), (s.CallStmt(call, node.line),), node.line)
@@ -136,12 +237,15 @@ def run(
     overflow_check: bool = False,
     text: str | None = None,
     guard: bool = True,
+    memcheck: bool = False,
 ) -> tuple[list[Outcome], list[Diagnostic], str]:
     """Compile the tests of `path`, run them; returns the outcomes, diagnostics, and their output.
     `target`: --target (else the file's `target` line, else x86_64); another ISA runs in its emulator.
     `text`: another version of the file (advise: a rewrite), its imports still beside `path`.
     `guard`: each function with @data and slice parameters is also called once on its @data,
-    each slice ending on a protected page: reading or writing past its end fails (Guarded)."""
+    each slice ending on a protected page: reading or writing past its end fails (Guarded).
+    `memcheck`: under valgrind's memcheck (x86-64 on this machine only): a test whose process
+    has an error (invalid access, uninitialised value, leak) fails with the lines it gives."""
     source = path.read_text() if text is None else text
     module = parser.parse(source, expand=False, base=path.parent, overflow_check=overflow_check)
     try:
@@ -160,12 +264,20 @@ def run(
     if (tool := harness.missing(machine, libc=libc)) is not None:
         why = f"le programme appelle la libc ({module.externs[0].name})" if libc else "il assemble et lie les tests"
         raise TestError(f"{tool} introuvable : {why}")
+    if memcheck and machine.emulator:
+        raise TestError(
+            f"--memcheck : les tests {machine.name} tournent sous {machine.emulator[0]}, que valgrind ne suit pas"
+        )
+    if memcheck and shutil.which("valgrind") is None:
+        raise TestError("valgrind introuvable : --memcheck lance les tests sous memcheck")
     if machine.emulator and shutil.which(machine.emulator[0]) is None:
         raise TestError(f"{machine.emulator[0]} introuvable : il exécute les tests {machine.name} sur cette machine")
     n = len(module.tests)
     runs = _guarded(program) if guard else []
     data = b"".join(buf for r in runs for _, buf, _ in r.buffers)
     asm = codegen.generate(program, path.name, debug=str(path.resolve()), check_align=True)
+    if memcheck:  # valgrind drops the call frame information of a function that has them: no stack
+        asm = re.sub(r"^ *\.cfi_undefined .*\n", "", asm, flags=re.MULTILINE)
     # a name of the harness for each function it calls: theirs may be a name of its own module
     asm += "".join(f"    .globl cl_fn_{k}\n    .set cl_fn_{k}, {r.function}\n" for k, r in enumerate(runs))
     try:
@@ -174,18 +286,27 @@ def run(
         )
         with tempfile.TemporaryDirectory() as tmp:
             exe, report, contents = Path(tmp) / "tests", Path(tmp) / "report", Path(tmp) / "data.bin"
-            harness.link(machine, [asm, calls, harness.engine(machine.name, "tests.cl")], exe, libc=libc)
+            requests = (harness.FOLDER / f"valgrind_{machine.name}.s").read_text()  # cl_vg
+            harness.link(machine, [asm, calls, harness.engine(machine.name, "tests.cl"), requests], exe, libc=libc)
             contents.write_bytes(data)
             argv = [*machine.emulator, str(exe), str(report), *([str(contents)] if runs else [])]
-            proc = subprocess.run(argv, capture_output=True, text=True, errors="replace", check=False, timeout=600)
+            if memcheck:
+                argv = [*VALGRIND, f"--log-file={tmp}/vg.%p", *argv]
+            proc = subprocess.run(
+                argv, capture_output=True, text=True, errors="replace", check=False, timeout=3600 if memcheck else 600
+            )
             events = report.read_text() if report.exists() else ""
+            logs = {int(p.name[3:]): p.read_text(errors="replace") for p in Path(tmp).glob("vg.*")}
     except harness.HarnessError as e:
         raise TestError(str(e)) from e
     if sum(x.startswith(("exit ", "signal ")) for x in events.splitlines()) != n + len(runs):
         raise TestError(f"le harnais de test s'est arrêté avant la fin (code {proc.returncode})")
     params = {line: name for f in program.functions for name, (_, _, line) in f.aligns.items()}
     named = [*module.tests, *(s.Test(f"@data {r.function}", (), r.line) for r in runs)]
-    return _outcomes(named, asserts, events, params, runs=runs), diags, proc.stdout
+    outcomes = _outcomes(named, asserts, events, params, runs=runs)
+    if memcheck:
+        outcomes = _memchecked(outcomes, events, logs, path.name)
+    return outcomes, diags, proc.stdout
 
 
 @dataclass(frozen=True)
@@ -280,8 +401,14 @@ def _outcomes(
     first_run = len(tests) - len(runs)
     results: list[Outcome] = []
     event = ["line", "0"]
+    leaks: list[str] = []
     for x in report.splitlines():
         how, *rest = x.split()
+        if how == "pid":  # the process of test k (--memcheck: its log)
+            continue
+        if how == "gleak":  # the guard heap: one line per allocation site, then gleaks
+            leaks.append(f"ligne {rest[0]} : {rest[1]}")
+            continue
         if how not in ("exit", "signal"):
             event = [how, *rest]
             continue
@@ -298,7 +425,11 @@ def _outcomes(
             results.append(Outcome(t.name, t.line, ok=True, detail=note))
         else:
             line = int(event[1])
-            if event[0] == "shape" and event[2] == "3":
+            if event[0] in GUARD_EVENTS:
+                detail = _guard_detail(event, leaks)
+            elif event[0] == "shape" and event[2] == "4":
+                detail = f"ligne {line} : vérification écrite en échec (@branch(check))"
+            elif event[0] == "shape" and event[2] == "3":
                 detail = f"ligne {line} : match assume : la valeur {event[3]} ne prend aucun bras"
             elif event[0] == "shape" and event[2] == "1":
                 detail = f"ligne {line} : chunks : longueur {event[3]}, pas un multiple de {event[4]} (tail = none)"
@@ -318,4 +449,92 @@ def _outcomes(
                 detail = f"ligne {line} : assert({asserts.get(line, '?')})"
             results.append(Outcome(t.name, t.line, ok=False, detail=detail))
         event = ["line", "0"]
+        leaks = []
     return results
+
+
+VG_EXIT = 99  # the exit code valgrind gives a process with an error (--error-exitcode)
+VALGRIND = (
+    "valgrind", "--tool=memcheck", "-q", "--leak-check=full", "--show-leak-kinds=definite",
+    "--errors-for-leak-kinds=definite", f"--error-exitcode={VG_EXIT}", "--num-callers=12",
+)  # fmt: skip
+VG_KINDS = (  # valgrind's words, said here
+    ("Invalid read", "lecture invalide"),
+    ("Invalid write", "écriture invalide"),
+    ("Invalid free", "libération invalide"),
+    ("Mismatched free", "libération invalide"),
+    ("uninitialised", "valeur non initialisée lue"),
+    ("definitely lost", "fuite"),
+    ("Syscall param", "appel système sur une valeur non initialisée"),
+)
+VG_AT = re.compile(r"^==\d+==\s+(?:at|by) 0x")
+VG_FRAME = re.compile(r"^==\d+==\s+(?:at|by) 0x[0-9A-Fa-f]+: (\S+) \(([^():]+):(\d+)\)")
+
+
+def _memchecked(outcomes: list[Outcome], report: str, logs: dict[int, str], name: str) -> list[Outcome]:
+    """--memcheck: each test whose process valgrind ended with VG_EXIT says what and where, from
+    that process's log (the harness wrote `pid k p`)."""
+    pids = {int(w[1]): int(w[2]) for w in (x.split() for x in report.splitlines()) if w[0] == "pid"}
+    out = []
+    for k, o in enumerate(outcomes):
+        errors = _vg_errors(logs.get(pids.get(k, -1), ""), name)
+        if errors:  # the process ended with VG_EXIT: what valgrind saw comes first
+            out.append(dataclasses.replace(o, ok=False, detail="memcheck : " + " ; ".join(errors)))
+        else:
+            out.append(o)
+    return out
+
+
+def _vg_errors(log: str, name: str) -> list[str]:
+    """The errors of a valgrind log, at most three: what (in French), and the first line of the
+    tested file in its stack (else the first line of a .cl), `ligne 31 : fuite de 16 o`."""
+    found: list[str] = []
+    lines = log.splitlines()
+    for i, x in enumerate(lines):
+        text = x.split("==", 2)[-1].strip() if x.startswith("==") else ""
+        kind = next((fr for en, fr in VG_KINDS if en in text), None)
+        if kind is None or not text or text.startswith(("at ", "by ")):
+            continue
+        frames = []
+        for y in lines[i + 1 :]:
+            if VG_AT.match(y) is None:
+                break
+            if (m := VG_FRAME.match(y)) is not None:  # a frame without a line (cl_vg) is passed over
+                frames.append((m.group(2), m.group(3)))
+        where = next((ln for f, ln in frames if f == name), None) or next(
+            (ln for f, ln in frames if f.endswith(".cl")), None
+        )
+        size = re.search(r"of size (\d+)|^([\d,]+) bytes", text)
+        bytes_ = (size.group(1) or size.group(2)).replace(",", "") if size else None
+        what = (
+            f"{kind} de {bytes_} o" if bytes_ and kind in ("fuite", "lecture invalide", "écriture invalide") else kind
+        )
+        found.append(f"ligne {where} : {what}" if where else what)
+        if len(found) == 3:
+            break
+    return found
+
+
+def _guard_detail(event: list[str], leaks: list[str]) -> str:
+    """What the guard heap of std.alloc (heap_init_guard) stopped the test for."""
+    how, a, b, *rest = [*event, "0", "0"]
+    c = rest[0]
+
+    def at(line: str) -> str:
+        return f"ligne {line}" if line != "0" else "ligne inconnue"
+
+    match how:
+        case "gleaks":
+            return f"fuite : {b} bloc(s) jamais rendu(s) ({', '.join(leaks)}), tas de garde"
+        case "gfreed":
+            return f"utilisation après libération : bloc alloué {at(a)}, rendu {at(b)}, octet {c}, tas de garde"
+        case "gover":
+            return f"accès après la fin d'un bloc de {b} o alloué {at(a)}, {c} o plus loin, tas de garde"
+        case "gdouble":
+            return f"{at(a)} : double libération d'un bloc alloué {at(b)}, déjà rendu {at(c)}, tas de garde"
+        case "gsize":
+            return f"{at(a)} : dealloc de {b} o pour un bloc de {c} o, tas de garde"
+        case "gbad":
+            return f"{at(a)} : dealloc d'une adresse que le tas n'a pas donnée ({int(b):#x}), tas de garde"
+        case _:
+            return f"{at(a)} : plus de {b} blocs vivants à la fois, tas de garde"

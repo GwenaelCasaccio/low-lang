@@ -32,12 +32,15 @@ fn arena_init(a: ptr<Arena>, h: ptr<Heap>, bytes: u64) -> bool {
     a[0].used = 0
     var o: Option<ptr<u8>> = alloc(u8, h, bytes)
     if (o.tag == Option.None) {
-        a[0].base = ptr<u8>(0)
+        a[0].base = ptr<u8>(1)  // vide : une adresse alignée jamais lue, pas 0 (ptr<T> n'est jamais nul, #82)
         a[0].cap = 0
         return 0
     }
     a[0].base = o.Some
     a[0].cap = bytes
+    comptime if (CL_TESTING == 1) {
+        _vg(VG_NOACCESS, u64(o.Some), bytes, 0, 0)    // valgrind : rien n'est encore donné
+    }
     return 1
 }
 
@@ -51,6 +54,9 @@ fn arena_bytes(a: ptr<Arena>, n: u64, align: u64) -> u64 {
         return 0
     }
     a[0].used = at + n
+    comptime if (CL_TESTING == 1) {
+        _vg(VG_UNDEFINED, base + at, n, 0, 0)
+    }
     return base + at
 }
 
@@ -67,15 +73,21 @@ fn arena_alloc(comptime T: type, a: ptr<Arena>, n: u64) -> Option<ptr<T>> {
 }
 
 fn arena_reset(a: ptr<Arena>) {
+    comptime if (CL_TESTING == 1) {
+        _vg(VG_NOACCESS, u64(a[0].base), a[0].used, 0, 0)   // valgrind : ce qui suit est une erreur
+    }
     a[0].used = 0
 }
 
 // Le bloc rendu à son tas ; l'arène est vide (cap = 0) ensuite.
 fn arena_free(a: ptr<Arena>) {
     if (a[0].cap != 0) {
+        comptime if (CL_TESTING == 1) {
+            _vg(VG_UNDEFINED, u64(a[0].base), a[0].cap, 0, 0)
+        }
         dealloc(u8, a[0].heap, a[0].base, a[0].cap)
     }
-    a[0].base = ptr<u8>(0)
+    a[0].base = ptr<u8>(1)  // vide : une adresse alignée jamais lue, pas 0 (ptr<T> n'est jamais nul, #82)
     a[0].used = 0
     a[0].cap = 0
 }

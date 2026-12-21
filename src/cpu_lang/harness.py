@@ -77,14 +77,14 @@ def glue(target: str, *, libc: bool) -> str:
     entry: main for the C runtime, or the one the kernel starts."""
     if libc:
         return """extern fn fork() -> i32
-extern fn fflush(file: ptr<u8>) -> i32
+extern fn fflush(file: ?ptr<u8>) -> i32
 extern fn cl_main(argc: i32, argv: ptr<ptr<u8>>) -> i32
 fn cl_fork() -> i64 {
     var pid: i32 = fork()
     return i64(pid)
 }
 fn cl_flush() {
-    var all: ptr<u8> = 0
+    var all: ?ptr<u8> = 0
     fflush(all)
 }
 fn main(argc: i32, argv: ptr<ptr<u8>>) -> i32 {
@@ -112,11 +112,11 @@ fn {ENTRY}(argc: u64, argv: ptr<ptr<u8>>) {{
 def bench_glue(target: str, *, libc: bool) -> str:
     """The same for bench.cl: its entry, and how a thread is made (@data(threads = N))."""
     if libc:
-        return """extern fn pthread_create(id: ptr<u64>, attr: ptr<u8>, entry: u64, arg: u64) -> i32
+        return """extern fn pthread_create(id: ptr<u64>, attr: ?ptr<u8>, entry: u64, arg: u64) -> i32
 extern fn cl_bench(argc: i32, argv: ptr<ptr<u8>>) -> i32
 fn cl_spawn(entry: u64, arg: u64) -> i64 {
     var id: [u64; 1]
-    var none: ptr<u8> = 0
+    var none: ?ptr<u8> = 0
     var failed: i32 = pthread_create(id, none, entry, arg)
     return 0 - i64(failed)
 }
@@ -131,7 +131,7 @@ extern fn cl_thread(stack: u64, entry: u64, arg: u64, tls: u64) -> i64
 extern fn cl_tls_thread(bottom: u64) -> u64
 const STACK = 8388608
 fn cl_spawn(entry: u64, arg: u64) -> i64 {{
-    var none: ptr<u8> = 0
+    var none: ?ptr<u8> = 0
     var at: i64 = sys_mmap(none, STACK, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0)
     if (at < 0) {{
         return at

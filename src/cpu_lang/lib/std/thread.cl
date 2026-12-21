@@ -37,10 +37,10 @@ const CLONE_THREAD_FLAGS = 3477248
 /// ses six arguments (des mots : top[0] à top[5]), puis thread_start le lance. Si mmap échoue, le
 /// programme s'arrête (code 70) : spawn ne rend rien à tester, et un thread qui manque fausserait
 /// tout ce qui suit.
-fn thread_make(head: ptr<u64>, stack: u64, f: fn(u64, u64, u64, u64, u64, u64)) -> ptr<u64> {
+fn thread_make(head: ?ptr<u64>, stack: u64, f: fn(u64, u64, u64, u64, u64, u64)) -> ptr<u64> {
     var room: u64 = (stack + THREAD_PAGE - 1) & 18446744073709547520
     var size: u64 = THREAD_PAGE + room + THREAD_PAGE          // garde, pile, bloc de contrôle
-    var none: ptr<u8> = 0
+    var none: ?ptr<u8> = 0
     var got: i64 = sys_mmap(none, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0)
     if (got < 0) {
         var gone: i64 = sys_exit_group(70)
@@ -211,7 +211,7 @@ fn thread_join(block: ptr<u64>) {
     var tid: ptr<u32> = ptr<u32>(u64(block) + 8)
     var t: u64 = atomic_load(block[1], acquire)      // l'identifiant, sur 32 bits : le haut reste 0
     while (t != 0) {
-        var none: ptr<i64> = 0
+        var none: ?ptr<i64> = 0
         var waited: i64 = sys_futex(tid, FUTEX_WAIT, u32(t), none)
         t = atomic_load(block[1], acquire)
     }
@@ -221,10 +221,10 @@ fn thread_join(block: ptr<u64>) {
 }
 
 /// attend chaque thread de la liste head (la fin d'un scope)
-fn thread_join_all(head: ptr<u64>) {
-    var p: ptr<u64> = head
-    while (u64(p) != 0) {
-        var next: ptr<u64> = ptr<u64>(p[0])
+fn thread_join_all(head: ?ptr<u64>) {     // 0 : la liste vide
+    var p: ?ptr<u64> = head
+    while (p != 0) {
+        var next: ?ptr<u64> = ptr<u64>(p[0])
         thread_join(p)
         p = next
     }
@@ -240,14 +240,14 @@ fn thread_join_all(head: ptr<u64>) {
 
 fn wait(p: ptr<u64>, expected: u64) {
     var half: ptr<u32> = ptr<u32>(u64(p))
-    var none: ptr<i64> = 0
+    var none: ?ptr<i64> = 0
     var low: u32 = u32(expected & 4294967295)
     var got: i64 = sys_futex(half, FUTEX_WAIT | FUTEX_PRIVATE, low, none)
 }
 
 fn wake(p: ptr<u64>, n: u64) -> u64 {
     var half: ptr<u32> = ptr<u32>(u64(p))
-    var none: ptr<i64> = 0
+    var none: ?ptr<i64> = 0
     var count: u32 = u32(n & 4294967295)
     var got: i64 = sys_futex(half, FUTEX_WAKE | FUTEX_PRIVATE, count, none)
     if (got < 0) {
