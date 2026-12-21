@@ -1365,10 +1365,10 @@ class _ToSyntax(Transformer[Token, s.Module]):
 
     def sstack_kind(self, meta: Meta, ch: list[Any]) -> str:
         base, elem, where = ch
-        if str(base) not in ("ptr", "slice") or str(where) != "sstack":
-            msg = f"'{base}<{elem} in {where}>' : seuls ptr<T in sstack> et slice<T in sstack> (#372)"
+        if str(base) not in ("ptr", "slice"):
+            msg = f"'{base}<{elem} in {where}>' : seuls ptr<T in R> et slice<T in R> (#372, #78)"
             raise ParseError(msg, meta.line, meta.column)
-        return f"{base}<{elem} in sstack>"
+        return f"{base}<{elem} in {where}>"
 
     def _generic_uses(self) -> list[tuple[str, int]]:
         if not hasattr(self, "generic_uses"):
@@ -1942,6 +1942,7 @@ def expand_module(module: s.Module, machine: variants.Machine | None = None) -> 
         narrow,
         owns,
         pointers,
+        regions,
         regunions,
         sstacks,
     )
@@ -1952,6 +1953,10 @@ def expand_module(module: s.Module, machine: variants.Machine | None = None) -> 
         module = sstacks.check(module)  # ptr<T in sstack>: checked as written, then erased (#372)
         module = owns.check(module)  # own<T>: consumed once on every path, then a ptr<T> (#77)
     except (sstacks.SStackError, owns.OwnError) as e:
+        raise ParseError(str(e), e.line, 1) from None
+    try:
+        module = regions.check(module)  # ptr<T in ar>: an arena's values dead after its reset (#78), then erased
+    except regions.RegionError as e:
         raise ParseError(str(e), e.line, 1) from None
     evaluate.register(module)
     try:

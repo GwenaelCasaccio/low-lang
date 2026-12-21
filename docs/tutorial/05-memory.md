@@ -725,6 +725,60 @@ The second `build_list` stops when the arena is full, after exactly 4096 bytes: 
 `std.pool` (objects of one type, freed one by one) and `std.array`'s `Vec<T>` are built on
 the same heaps (chapter 12).
 
+### Regions: an arena's pointers die with `arena_reset`
+
+The compiler tracks which arena each pointer comes from (`regions.py`). A pointer belongs to
+an arena when `arena_alloc(T, &ar, n)` made it, or when a function that was given `&ar`
+returned it (`build_list(&ar, 100)` above). Copies of it, and pointers read from its objects
+(`p[0].next`), belong to the same arena. After `arena_reset(&ar)` or `arena_free(&ar)`, using
+one of them is a compile error:
+
+```cl-error
+import std.arena
+
+struct Node { value: u64, next: ptr<Node> }
+
+fn first(ar: ptr<Arena>) -> ptr<Node> {
+    var o: Option<ptr<Node>> = arena_alloc(Node, ar, 1)
+    var n: ptr<Node> = o.Some
+    n[0].value = 1
+    n[0].next = ptr<Node>(0)
+    return n
+}
+
+fn stale(h: ptr<Heap>) -> u64 {
+    var ar: Arena
+    arena_init(&ar, h, 4096)
+    var n: ptr<Node> = first(&ar)
+    arena_reset(&ar)
+    return n[0].value
+}
+```
+
+```text
+erreur: stale : 'n' pointe dans l'arène ar, remise à zéro par arena_reset ligne 17 : sa
+mémoire est rendue, ne t'en sers plus (donne-lui une nouvelle valeur)
+```
+
+("'n' points into arena ar, reset by arena_reset on line 17: its memory is given back, don't
+use it any more.") A pointer of an arena may only be stored in an object of the same arena,
+which is how lists and trees are built. Storing it in a global, in another arena's object or
+in memory of unknown origin is an error, and so is returning a pointer of a local arena. You
+can also write the arena in the type, `ptr<Node in ar>`, for a variable, a parameter or a
+result. The compiler checks it and then erases it: the assembly is the same as with
+`ptr<Node>`.
+
+```cl
+import std.arena
+
+struct Node { value: u64, next: ptr<Node> }
+
+fn link(ar: ptr<Arena>, n: ptr<Node in ar>, m: ptr<Node in ar>) -> ptr<Node in ar> {
+    n[0].next = m
+    return n
+}
+```
+
 ## `mut` borrows: deduced `noalias`
 
 When a function writes through one pointer and reads through another, the compiler must
