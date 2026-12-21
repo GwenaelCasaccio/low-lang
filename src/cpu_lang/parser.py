@@ -15,8 +15,8 @@ from lark import Lark, Token, Transformer, v_args
 from lark.exceptions import UnexpectedInput, VisitError
 from lark.tree import Meta
 
+from cpu_lang import guards, variants
 from cpu_lang import syntax as s
-from cpu_lang import variants
 from cpu_lang.ir import MEMORY_METRICS, Diagnostic
 
 REDUCTIONS = ("sum", "max", "min", "count")
@@ -486,6 +486,21 @@ def _resolve_const_names(module: s.Module, *, imported: bool = False) -> None:
 @v_args(meta=True)
 class _ToSyntax(Transformer[Token, s.Module]):
     def start(self, meta: Meta, items: list[Any]) -> s.Module:
+        module = self._module(items)
+        try:
+            guards.check(module, self.__dict__.get("held", {}))  # before anything copies the bodies (#87)
+        except guards.GuardError as e:
+            raise ParseError(str(e), e.line, 1) from None
+        module.generic_uses = list(getattr(self, "generic_uses", []))
+        _resolve_const_names(module)
+        _size_fields(module, _integers(module), strict=not module.imports)
+        module.functions = [_resolve_label_tables(f) for f in module.functions]
+        module.impls = [
+            dataclasses.replace(i, functions=tuple(_resolve_label_tables(f) for f in i.functions)) for i in module.impls
+        ]
+        return module
+
+    def _module(self, items: list[Any]) -> s.Module:
         module = s.Module()
         for item in items:
             if isinstance(item, s.Function):
@@ -519,15 +534,10 @@ class _ToSyntax(Transformer[Token, s.Module]):
             elif isinstance(item, s.Interface):
                 module.interfaces.append(item)
             elif isinstance(item, s.Impl):
-                functions = tuple(_resolve_label_tables(f) for f in item.functions)
-                module.impls.append(dataclasses.replace(item, functions=functions))
+                module.impls.append(item)
             else:
                 target, module.uarch = item
                 module.target = target or module.target  # `uarch golden_cove` alone: the ISA left open
-        module.generic_uses = list(getattr(self, "generic_uses", []))
-        _resolve_const_names(module)
-        _size_fields(module, _integers(module), strict=not module.imports)
-        module.functions = [_resolve_label_tables(f) for f in module.functions]
         return module
 
     def test_decl(self, meta: Meta, ch: list[Any]) -> s.Test:
@@ -797,6 +807,10 @@ class _ToSyntax(Transformer[Token, s.Module]):
         if (why := _not_in_section(body)) is not None:
             raise ParseError(f"lock({cell}) : {why} dans la section critique", meta.line, meta.column)
         line = meta.line
+        writes = spins not in (("seq", "read"),) and (spins is None or spins[0] != "read")
+        held = self.__dict__.setdefault("held", {})  # each statement of the body: the lock held (guards.py)
+        for st in body:  # a lock inside another: its body is flattened into the outer one, both held
+            held.setdefault(id(st), []).append((str(cell), writes))
         match spins:
             case ("ticket", _):
                 return _ticket_lock(cell, body, line, end)
@@ -1309,18 +1323,21 @@ class _ToSyntax(Transformer[Token, s.Module]):
         return s.StrLit(self.ginit_str(meta, ch))
 
     def global_decl(self, meta: Meta, ch: list[Any]) -> s.Global:
-        gkind, name, kind, align_tok, init = ch
+        gkind, name, kind, align_tok, guard, init = ch
         line = meta.line
         align = _int(align_tok) if align_tok is not None else None
         if align is not None and (align <= 0 or align & (align - 1) or align > 4096):
             raise ParseError(f"'{name}': align {align} : une puissance de 2, au plus 4096", line, meta.column)
-        return dataclasses.replace(self._global(meta, gkind, name, kind, init), align=align)
+        return dataclasses.replace(self._global(meta, gkind, name, kind, init), align=align, guarded_by=guard)
+
+    def guard(self, meta: Meta, ch: list[Any]) -> str:
+        return str(ch[0])
 
     def tls_decl(self, meta: Meta, ch: list[Any]) -> s.Global:
         """`tls var hits: u64`, `tls var buf: [u8; 64]`: one per thread, in .tbss, zeros at the start
         of each thread (#192)."""
         name, kind, align_tok = ch
-        g = self.global_decl(meta, [Token("GKIND", "global"), name, kind, align_tok, None])
+        g = self.global_decl(meta, [Token("GKIND", "global"), name, kind, align_tok, None, None])
         return dataclasses.replace(g, tls=True)
 
     def _global(self, meta: Meta, gkind: Token, name: Token, kind: str | None, init: Any) -> s.Global:

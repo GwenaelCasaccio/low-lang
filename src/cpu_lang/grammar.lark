@@ -46,7 +46,8 @@ union_params: "(" "comptime" NAME ":" NAME ("," "comptime" NAME ":" NAME)* ")"
 ufield: NAME [":" kind]
 
 // const N = 64 ; const T: [u8; 4] = [1, 2, 3, 4] ; const MSG = "salut" ; global hits: u64 = 0
-global_decl: GKIND NAME [":" kind] ["align" INT] ["=" ginit] _NL   // align 64: on a cache line
+global_decl: GKIND NAME [":" kind] ["align" INT] [guard] ["=" ginit] _NL   // align 64: on a cache line
+guard: "guarded_by" "(" lvalue ")"  // global c: [u64; 4] guarded_by(m[0]): named only under lock(m[0]) (guards.py, #87)
 GKIND: "const" | "global"
 tls_decl: "tls" "var" NAME ":" kind ["align" INT] _NL  // tls var hits: u64: one per thread, zeros (#192)
 ?ginit: gval

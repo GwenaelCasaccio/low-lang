@@ -279,6 +279,62 @@ test "a seqlock reader never sees a torn pair" {
 The sequence word `s[0]` is even when nobody writes. Each write adds 2 in total, so 500 writes
 leave it at 1000.
 
+### Saying which lock guards what: `guarded_by`
+
+A lock only protects data if every access takes it. `guarded_by` writes that rule down, and
+the compiler checks it:
+
+```cl
+import std.thread
+
+global m: [u64; 1]
+global total: u64 guarded_by(m[0])
+
+fn worker(n: u64) {
+    for (var i: u64 = 0; i < n; i += 1) {
+        lock(m[0]) {
+            total += 1
+        }
+    }
+}
+
+fn seen() -> u64 {
+    var v: u64 = 0
+    lock(m[0]) @read {
+        v = total
+    }
+    return v
+}
+
+test "a guarded counter" {
+    scope {
+        spawn(stack = 16384) worker(1000)
+        spawn(stack = 16384) worker(1000)
+    }
+    assert(seen() == 2000)
+}
+```
+
+Reading or writing `total` outside `lock(m[0])`, under another lock, or writing it under a
+`@read` lock is a compile error:
+
+```cl-error
+global m: [u64; 1]
+global total: u64 guarded_by(m[0])
+
+fn peek() -> u64 {
+    return total
+}
+```
+
+```text
+erreur: peek : total est gardée par m[0] (guarded_by) : lue hors de lock(m[0])
+```
+
+("total is guarded by m[0]: read outside lock(m[0]).") A critical section is lexical, so the
+compiler knows at each line which locks are held. Nothing remains at run time: the assembly is
+the same as without `guarded_by`.
+
 ## Threads: `scope { spawn(stack = N) f(...) }`
 
 ```cl
