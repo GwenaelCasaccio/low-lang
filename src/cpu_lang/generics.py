@@ -1007,7 +1007,8 @@ def _substituted(
     written = _decls(g.body, {p.name: p.kind for p in g.params})
 
     def one_value(target: object) -> bool:
-        """d[i] of a ptr<T>, d[i].key of a ptr<Slot<T, V>>, or a variable of type T, with T a scalar."""
+        """d[i] of a ptr<T>, d[i].key of a ptr<Slot<T, V>>, or a variable of type T, with T a scalar
+        or a pointer (Vec<ptr<Node>>, #660)."""
         if isinstance(target, s.Index) and target.field is not None:
             held = written.get(target.base, "").removeprefix("ptr<").removesuffix(">")
             st = structs.get(held.split("<", 1)[0])
@@ -1018,7 +1019,8 @@ def _substituted(
             held = written.get(target.base, "").removeprefix("ptr<").removesuffix(">")
         else:
             held = written.get(target.ident, "") if isinstance(target, s.Name) else ""
-        return mapping.get(held) in scalars
+        given = mapping.get(held)
+        return given in scalars or (given is not None and given.startswith("ptr<"))  # a pointer: one register
 
     def sub(node: object) -> object:
         if isinstance(node, s.Assign) and node.op == "copy" and one_value(node.target):

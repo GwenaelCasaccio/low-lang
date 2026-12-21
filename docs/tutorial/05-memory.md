@@ -1041,9 +1041,71 @@ fn f(h: ptr<Heap>) -> u64 {
 erreur: f : a est utilisé après avoir été consommé (ligne 5) : utilisation après libération
 ```
 
-Consuming it in one branch only, or inside a loop when it was declared outside, is refused
-too, and so is storing it where nothing owns it (`q[0] = a`): write `raw(a)` to say it is no
-longer owned.
+Consuming it in one branch only is refused too, and so is consuming it inside a loop when it
+was declared outside, unless the same turn gives it a value again (`head = push(h, head, i)`).
+Storing it where nothing owns it (`q[0] = a`) is refused: write `raw(a)` to say it is no longer
+owned.
+
+### Releasing everything it owns: `Drop`
+
+The checks above prove that each `own<T>` is released, but not that the release is complete.
+When an object owns other objects, `drop(T, x, h)` releases it and everything it owns. A
+field that may be empty is a `?own<T>`: it owns what it points to, or holds 0.
+
+```cl
+import std.alloc
+
+struct Node {
+    key: u64
+    next: ?own<Node>          // owned, or 0 at the end of the list
+}
+
+fn push(h: ptr<Heap>, head: own<Node>, k: u64) -> own<Node> {
+    var n: own<Node> = alloc_own_or_exit(Node, h, 1)
+    n[0].key = k
+    n[0].next = head          // stored in an owning field: consumed
+    return n
+}
+
+test "a list, released by drop" {
+    var h: Heap
+    assert(heap_init_guard(&h, 1 << 24))
+    var l: own<Node> = alloc_own_or_exit(Node, &h, 1)
+    l[0].key = 0
+    l[0].next = 0
+    for (var i: u64 = 1; i < 100; i += 1) {
+        l = push(&h, l, i)    // consumed, then given a value again in the same turn
+    }
+    drop(Node, l, &h)         // every node: the guard heap would report a leak otherwise
+    heap_release(&h)
+}
+```
+
+Nothing is ever inserted at the end of a block. The release is a call you write, or `defer
+drop(Node, l, &h)`. `Node` has no `impl Drop`, so the compiler deduces one from the struct. It
+releases each `own<U>` field, each `?own<U>` field that is not 0, and each `Vec<own<U>>` or
+`Deque<own<U>>`, then the block itself. A single field that leads back to `Node` (a list) becomes a loop, not one call
+per node. `cpu-lang expand` shows the deduced impl:
+
+```text
+fn drop(x: own<Node>, h: ptr<Heap>) {
+    var p: ?ptr<Node> = raw(x)
+    while (p != 0) {
+        var q: ptr<Node> = p
+        p = q[0].next
+        dealloc(Node, h, q, 1)
+    }
+}
+```
+
+That is the code you would write by hand, and the assembly is the same. A tree has two fields
+that lead back to itself, so its release is a recursion as deep as the tree. The compiler
+refuses to deduce it and asks for `impl Drop for Tree { fn drop(x: own<Tree>, h: ptr<Heap>) {
+... } }`, written by hand with a recursion or a stack. A written impl that never names one of
+the owning fields of its type is refused, because what that field owns would leak. A
+`Vec<own<T>>` is filled with `vec_push(own<T>, &v, h, x)`, which consumes `x`, and released with
+`vec_drop(T, &v, h)`. `deque_drop` and `map_drop` do the same for a `Deque<own<T>>` and for
+the values of a `Map<K, own<V>>`.
 
 ## References: `ref<T>`
 

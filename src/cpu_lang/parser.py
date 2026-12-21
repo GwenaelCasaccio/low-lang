@@ -1372,9 +1372,10 @@ class _ToSyntax(Transformer[Token, s.Module]):
 
     def nullable_kind(self, meta: Meta, ch: list[Any]) -> str:
         base, elem = ch
-        if str(base) != "ptr":
-            raise ParseError(f"'?{base}<{elem}>' : seul ?ptr<T> peut être nul (#82)", meta.line, meta.column)
-        return f"?ptr<{elem}>"
+        if str(base) not in ("ptr", "own"):
+            msg = f"'?{base}<{elem}>' : seuls ?ptr<T> (#82) et ?own<T> (#660) peuvent être nuls"
+            raise ParseError(msg, meta.line, meta.column)
+        return f"?{base}<{elem}>"
 
     def sstack_kind(self, meta: Meta, ch: list[Any]) -> str:
         base, elem, where = ch
@@ -1945,6 +1946,7 @@ def expand_module(module: s.Module, machine: variants.Machine | None = None) -> 
         bindings,
         borrows,
         distinct,
+        drops,
         enums,
         evaluate,
         exprs,
@@ -1966,9 +1968,10 @@ def expand_module(module: s.Module, machine: variants.Machine | None = None) -> 
     module, _ = select_variants(module, machine)  # already done by the caller that shows the warnings
     try:
         module = sstacks.check(module)  # ptr<T in sstack>: checked as written, then erased (#372)
+        module = drops.derive(module)  # impl Drop deduced for a type given to drop(T, ...) without one (#660)
         module = owns.check(module)  # own<T>: consumed once on every path, then a ptr<T> (#77)
         module = nulls.check(module)  # ?ptr<T>: tested before use, then a ptr<T> (#82)
-    except (sstacks.SStackError, owns.OwnError, nulls.NullError) as e:
+    except (sstacks.SStackError, drops.DropError, owns.OwnError, nulls.NullError) as e:
         raise ParseError(str(e), e.line, 1) from None
     try:
         module = regions.check(module)  # ptr<T in ar>: an arena's values dead after its reset (#78), then erased

@@ -10,6 +10,7 @@
 //   var gone: bool = map_del(u64, u64, &m, 7)         // 1 : elle y était
 //   for (s in map_each(u64, u64, &m)) { ... s[0].key, s[0].value ... }
 //   map_free(u64, u64, &m, &h)
+//   map_drop(u64, Node, &owned, &h)                   // une Map<u64, own<Node>> : chaque valeur par Drop
 //
 // Décisions (#282) : une clé dit son hachage et son égalité par l'interface Hash (std.hash : les
 // entiers, et Str pour les chaînes) ; le tas est passé à chaque appel qui peut allouer (toujours
@@ -135,6 +136,21 @@ fn map_free(comptime K: Hash, comptime V: type, m: ptr<Map<K, V>>, h: ptr<Heap>)
         dealloc(u8, h, ptr<u8>(m[0].slots), cap * (size_of(MapSlot<K, V>) + 1) + (cap >> 4))
     }
     map_init(K, V, m)
+}
+
+// Une Map<K, own<V>> (#660) : chaque valeur par V.drop (std.alloc, Drop), puis le bloc. Elle se
+// remplit par map_put(K, own<V>, &m, h, k, x), qui consomme x ; remplacer une valeur la perd
+// (map_get, puis drop, d'abord).
+fn map_drop(comptime K: Hash, comptime V: Drop, m: ptr<Map<K, own<V>>>, h: ptr<Heap>) {
+    var cap: u64 = m[0].cap
+    var ctrl: ptr<u8> = m[0].ctrl
+    var slots: ptr<MapSlot<K, ptr<V>>> = m[0].slots
+    for (var i: u64 = 0; i < cap; i += 1) {
+        if (ctrl[i] < MAP_EMPTY) {
+            V.drop(own(slots[i].value), h)
+        }
+    }
+    map_free(K, ptr<V>, m, h)
 }
 
 // Oublier toutes les clés ; le bloc reste.

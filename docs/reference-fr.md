@@ -1474,7 +1474,7 @@ comparer ou le passer à un paramètre `ptr<T>` ne le consomme pas.
 | `defer dealloc_own(…, a, …)` puis `dealloc_own(…, a, …)` | `double libération` |
 | utilisé après | `utilisation après libération` |
 | consommé dans une branche seulement | `a est consommé dans une branche seulement` |
-| déclaré hors d'une boucle, consommé dedans | `serait consommé à chaque tour` |
+| déclaré hors d'une boucle, consommé dedans sans y recevoir une autre valeur | `serait consommé à chaque tour` |
 | rangé dans une mémoire qui ne le possède pas (`q[0] = a`, une globale) | `il aurait deux propriétaires ; écris raw(a)` |
 | rendu comme `ptr<T>` | `déclare le résultat own<T>, ou écris raw(a)` |
 
@@ -1483,6 +1483,58 @@ n'est pas suivi : un `own<T>` vivant au moment d'un `?` qui rend n'est pas signa
 `std.alloc` donne la paire possédée : `alloc_own_or_exit(T, h, n)` et `dealloc_own(T, h, p, n)`
 (le même code que `alloc_or_exit` et `dealloc`). Vérifié sur les fonctions telles qu'écrites
 (`owns.py`), puis `own<` devient `ptr<`.
+
+### Libérer ce qu'un `own<T>` possède : `Drop` et `?own<T>` (#660)
+
+`own<T>` prouve que chaque valeur possédée est libérée, pas que la libération est complète.
+`std.alloc` donne l'interface et l'appel :
+
+```
+interface Drop {
+    fn drop(x: own<Self>, h: ptr<Heap>)
+}
+drop(Node, n, &h)                    // Node.drop(n, &h) : consomme n
+defer drop(Node, n, &h)              // à chaque sortie
+vec_drop(Leaf, &v, &h)               // std.array : un Vec<own<Leaf>>, chaque élément puis le tableau
+deque_drop(Leaf, &d, &h)             // std.deque : une Deque<own<Leaf>>
+map_drop(u64, Leaf, &m, &h)          // std.map : une Map<u64, own<Leaf>>, chaque valeur
+```
+
+Une file de priorité (`std.queue`) est un `Vec` : `vec_drop` la libère. Remplacer une valeur
+d'une `Map<K, own<V>>` par `map_put` perd l'ancienne : `map_get`, puis `drop`, d'abord.
+
+Un champ `?own<T>` possède ce qu'il pointe, ou vaut 0 (la fin d'une liste). Y ranger un
+`own<T>` le consomme, comme un champ `own<T>`. Il se lit comme un `?ptr<T>`, testé avant
+usage (#82). Une variable, un paramètre ou un résultat n'est jamais un `?own<T>`.
+
+`impl Drop for Node { fn drop(x: own<Node>, h: ptr<Heap>) { ... } }` écrit la libération. Sans
+impl, un type donné à un paramètre `comptime T: Drop` (`drop`, `vec_drop`) en reçoit une,
+déduite de sa struct (`drops.py`) et vérifiée par `owns.py` comme le reste :
+
+- chaque champ `own<U>` par `U.drop(own(x[0].f), h)`, chaque `?own<U>` non nul de même, chaque
+  `Vec<own<U>>` ou `Deque<own<U>>` par `vec_drop` ou `deque_drop`, puis `dealloc_own(T, h, x, 1)`. U reçoit la sienne s'il n'en a
+  pas ;
+- un seul champ `?own<T>` dans T (une liste) : une boucle qui le suit, jamais un appel par
+  nœud ;
+- un type qui n'est pas une struct (`u64`) : `dealloc_own(T, h, x, 1)`.
+
+Jamais insérée à la fin d'un bloc : l'appel est dans le texte. `cpu-lang expand` montre l'impl
+déduit, et l'assembleur est celui de l'impl écrit à la main.
+
+**Refusé**, à la compilation :
+
+| | |
+|---|---|
+| deux champs qui mènent à T (un arbre) | `l, r mènent tous à un T : la libération serait une récursion aussi profonde que la structure ; écris impl Drop for T` |
+| un champ `own<T>` dans T | `le champ n est un own<N>, jamais nul : la liste n'aurait pas de fin ; déclare-le ?own<N>` |
+| des types qui se possèdent en cycle | `les types se possèdent en cycle (A -> B -> A)` |
+| un `own` que la déduction ne suit pas (`[own<L>; 2]`, `Option<own<L>>`) | `le champ a ([own<L>; 2]) possède ce que la libération déduite ne sait pas suivre` |
+| un impl Drop qui ne nomme pas un champ possédant | `P.drop (impl Drop) : le champ b (own<L>) n'est jamais nommé : ce qu'il possède fuirait` |
+| un `?own<T>` hors d'un champ | `x : ?own<T> est un champ (un lien possédé qui peut manquer)` |
+
+Un `Vec<own<T>>` se remplit par `vec_push(own<T>, &v, h, x)` : un type donné pour T rend `x: T`
+possédant, et l'appel le consomme. Un `Vec` de pointeurs reçoit `vec_push` (le `@copy` de
+l'élément est une simple écriture quand T est un pointeur).
 
 ### Références de second ordre : `ref<T>` (#79)
 
