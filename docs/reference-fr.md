@@ -1484,6 +1484,44 @@ n'est pas suivi : un `own<T>` vivant au moment d'un `?` qui rend n'est pas signa
 (le même code que `alloc_or_exit` et `dealloc`). Vérifié sur les fonctions telles qu'écrites
 (`owns.py`), puis `own<` devient `ptr<`.
 
+### Références de second ordre : `ref<T>` (#79)
+
+`ref<T>` est un prêt : un paramètre ou une variable locale qui s'indexe, se compare ou se passe
+à un autre paramètre `ref<T>`, mais qui ne se garde jamais. Sans annotation de durée de vie :
+la référence ne sort pas de là où elle est née. À l'exécution, un `ptr<T>`, le même assembleur.
+
+```
+fn scale(dst: mut ref<f32>, src: ref<f32>, n: u64) { ... }   // # dst : noalias, déduit de mut
+
+fn first(p: ref<u64>) -> u64 {
+    return p[0]
+}
+
+fn lend(h: ptr<Heap>) -> u64 {
+    var x: own<u64> = alloc_own_or_exit(u64, h, 1)
+    var r: ref<u64> = x                  // r prête ce que possède x
+    var k: u64 = first(r) + first(x)     // x prêté à un paramètre ref<u64> : pas consommé
+    dealloc_own(u64, h, x, 1)            // r ne sert plus : x peut partir
+    return k
+}
+```
+
+**Refusé**, à la compilation :
+
+| | |
+|---|---|
+| rangée en mémoire ou dans une globale (`q[0] = r`) | `r est une référence (ref<T>) : rangée dans q[0], elle survivrait au prêt` |
+| rendue, ou un résultat `-> ref<T>` | `rendue` ; `une référence (ref<T>) ne se rend pas` |
+| copiée dans une variable d'un autre type | `copiée dans 'p'` |
+| passée à un paramètre qui n'est pas `ref<T>` | `passée à keep (ptr<u64>), qui pourrait la garder` |
+| un champ de struct ou une globale `ref<T>` | `ne se range pas dans une struct` |
+| utilisée après la consommation de l'`own<T>` qu'elle prête | `un objet ne se libère pas tant qu'une référence vers lui sert encore` |
+| un `own<T>` prêté et consommé par le même appel | `libéré pendant un prêt` |
+
+`mut ref<T>` est exclusive : effacée en `mut ptr<T>`, elle passe par les emprunts légers
+(ci-dessus) : chaque appel prouve qu'aucun autre argument ne partage sa mémoire, et la fonction
+reçoit `noalias`, déduit et annoncé dans l'assembleur. Vérifié par `owns.py`, avec `own<T>`.
+
 ### Générateurs : `gen fn`, `yield`, `for (x in g(...))`
 
 Un générateur rend ses valeurs une à une par `yield`. Il n'y a ni async ni ordonnanceur : il
@@ -6868,6 +6906,8 @@ src/cpu_lang/
   non prouvé refusés à l'appel, rien ne s'échappe (#63)
 - [x] Propriété linéaire `own<T>` : consommé une fois sur chaque chemin (fuite, double libération,
   utilisation après refusées), `raw` / `leak` écrits, le même assembleur que `ptr<T>` (#77)
+- [x] Références de second ordre `ref<T>` : ni rangées ni rendues, pas de libération pendant un
+  prêt, `mut ref<T>` exclusive d'où `noalias` déduit (#79)
 - [x] Générateurs sans pile (#65) : `gen fn`, `yield`, `for (x in g(...))` fusionné (le coût de la
   boucle écrite à la main), `next(&g)` par une machine à états, frame chez l'appelant montrée par
   `layout` (`docs/conception-coroutines.md`)
