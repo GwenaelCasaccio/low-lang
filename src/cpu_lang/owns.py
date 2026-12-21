@@ -23,6 +23,13 @@ Stored in memory that owns nothing (`q[0] = x`, a global): refused, `raw(x)` say
 longer owned. Afterwards `own<` becomes `ptr<`, `own(p)` and `raw(x)` become p and x, and a
 `leak(x)` line disappears: the assembly is that of the ptr<T> version, byte for byte.
 
+`?own<T>` (#660): a field that owns what it points to, or holds 0 (the end of a list). Storing an
+own<T> there consumes it, like an own<T> field; it is read as a ?ptr<T> (nulls.py: tested before
+use), and a variable, a parameter or a result is never one. A method of an interface, `T.drop(x,
+h)` in a generic bound by `comptime T: Drop` or `Node.drop(x, h)`, consumes what its own<Self>
+parameter receives; `vec_push(own<Node>, &v, h, n)`, a type given for T, makes its `x: T` an own.
+The bodies of the impls are checked like the functions.
+
 `ref<T>` (#79), a second-class reference: a parameter or a local that is indexed, compared, or
 given to another ref<T> parameter, never stored (in memory, a global, a field, a variable of
 another kind), returned, nor given to a parameter that is not a ref<T>. A ref<T> made from an
@@ -54,6 +61,39 @@ def owned(kind: str | None) -> bool:
     return kind is not None and kind.startswith("own<")
 
 
+def holds(kind: str | None) -> bool:
+    """An own<T> field, or a ?own<T> one (#660): storing an own<T> there consumes it."""
+    return kind is not None and kind.startswith(("own<", "?own<"))
+
+
+class _Sigs(dict[str, s.Function]):
+    """The functions a call may name, and the methods: `Node.drop` (an impl's), `T.drop` (an
+    interface's, T a type parameter), each with its parameters as the interface writes them."""
+
+    def __init__(self, functions: dict[str, s.Function], methods: dict[str, s.Function],
+                 interfaces: dict[str, s.Function]) -> None:  # fmt: skip
+        super().__init__(functions)
+        self.methods, self.interfaces = methods, interfaces
+
+    def get(self, key: str, default: s.Function | None = None) -> s.Function | None:  # type: ignore[override]
+        if (f := super().get(key)) is not None:
+            return f
+        if "." in key:
+            name = key.rpartition(".")[2]
+            return self.methods.get(key) or self.interfaces.get(name, default)
+        return default
+
+
+def _given(f: s.Function, args: tuple[object, ...]) -> list[str | None]:
+    """The kinds of f's parameters at this call, each type parameter replaced by the type given:
+    vec_push(own<Node>, &v, h, n) makes `x: T` an own<Node>."""
+    mapping = {p.name: a.ident for p, a in zip(f.params, args, strict=False) if p.generic and isinstance(a, s.Name)}
+    if not mapping:
+        return [p.kind for p in f.params]
+    word = re.compile(r"\b(" + "|".join(map(re.escape, mapping)) + r")\b")
+    return [p.kind if p.generic else word.sub(lambda m: mapping[m.group(1)], p.kind) for p in f.params]
+
+
 def lent(kind: str | None) -> bool:
     return kind is not None and kind.startswith("ref<")
 
@@ -75,7 +115,7 @@ def _statements(v: object) -> bool:
 class _Body:
     """The state of each own<T> variable of one body, along its paths."""
 
-    def __init__(self, name: str, ret: str | None, sigs: dict[str, s.Function],
+    def __init__(self, name: str, ret: str | None, sigs: _Sigs,
                  fields: dict[str, dict[str, str]], builtins: frozenset[str]) -> None:  # fmt: skip
         self.name, self.ret, self.sigs, self.fields, self.builtins = name, ret, sigs, fields, builtins
         self.kinds: dict[str, str] = {}  # the declared kind of each local and parameter
@@ -86,6 +126,8 @@ class _Body:
         self.blocks: list[list[str]] = [[]]
         self.deferred: list[list[str]] = [[]]  # what each block's defers consume at its exit
         self.loops = 0
+        self.refills: list[dict[str, int]] = []  # each loop: the outer owns consumed in it, by line
+        self.hows: dict[str, str] = {}
         self.deferring = False
         self.dead = False
 
@@ -131,9 +173,10 @@ class _Body:
         if self.state[x] == DEFERRED:
             raise self.error(line, f"{x} est déjà consommé par le defer de la ligne {self.at[x]} : "
                              f"{how} le consommerait deux fois (double libération)")  # fmt: skip
-        if self.loop_of[x] < self.loops and not self.deferring:
-            raise self.error(line, f"{x}, déclaré hors de la boucle, serait consommé ({how}) à chaque tour : "
-                             "consomme-le après la boucle, ou déclare-le dedans")  # fmt: skip
+        if self.loop_of[x] < self.loops and not self.deferring:  # head = push(h, head, k): refilled in the turn
+            for level in range(self.loop_of[x], self.loops):
+                self.refills[level].setdefault(x, line)
+            self.hows[x] = how
         self.use(x, line)
         self.state[x], self.at[x] = (DEFERRED if self.deferring else MOVED), line
         if self.deferring:
@@ -174,7 +217,7 @@ class _Body:
                 self.consume(x, line, f"{e.fn}({x})")
             case s.FnCall(fn, args):
                 f = self.sigs.get(fn)
-                kinds = [p.kind for p in f.params] if f is not None else []
+                kinds = _given(f, args) if f is not None else []
                 lends, takes = set(), set()
                 for i, a in enumerate(args):
                     kind = kinds[i] if i < len(kinds) else None
@@ -203,7 +246,8 @@ class _Body:
     def leaks(self, names: list[str], line: int, why: str) -> None:
         for x in names:
             if self.state.get(x) == LIVE:
-                raise self.error(line, f"{x} (déclaré ligne {self.at[x]}) n'est pas consommé {why} : fuite "
+                where = f"déclaré ligne {self.at[x]}" if self.at[x] else "paramètre"
+                raise self.error(line, f"{x} ({where}) n'est pas consommé {why} : fuite "
                                  "(libère-le, rends-le, ou écris leak(x))")  # fmt: skip
 
     def declare_ref(self, r: str, value: object, line: int) -> None:
@@ -264,16 +308,31 @@ class _Body:
                     raise self.error(line, f"{x} est consommé dans une branche seulement (ligne {where}) : "
                                      "chaque chemin le consomme une fois")  # fmt: skip
 
+    def refilled(self, level: int) -> None:
+        """An outer own consumed in the turn has a value again before the next one."""
+        for x, at in self.refills[level].items():
+            if self.state.get(x) != LIVE:
+                raise self.error(at, f"{x}, déclaré hors de la boucle, serait consommé ({self.hows[x]}) à chaque "
+                                 "tour : redonne-lui une valeur dans le tour, consomme-le après la boucle, ou "
+                                 "déclare-le dedans")  # fmt: skip
+
     def loop(self, body: tuple[object, ...], line: int) -> None:
         before = dict(self.state), dict(self.at)
         self.loops += 1
+        self.refills.append({})
         self.block(body, line, "à la fin du tour")
+        if not self.dead:
+            self.refilled(self.loops - 1)
+        self.refills.pop()
         self.loops -= 1
         self.state, self.at, self.dead = before[0], before[1], False
 
     def stmt(self, st: object) -> None:
         match st:
             case s.VarDecl(name=name, kind=kind, line=line, init=init):
+                if kind.startswith("?own<"):
+                    raise self.error(line, f"{name} : ?own<T> est un champ (un lien possédé qui peut manquer) ; "
+                                     "une variable est own<T>, ou ?ptr<T> si elle ne possède rien")  # fmt: skip
                 self.kinds[name] = kind
                 if lent(kind):
                     self.declare_ref(name, init, line)
@@ -289,14 +348,14 @@ class _Body:
             case s.Assign(target, _, value, line) if (r := self.ref_name(value)) is not None:
                 raise self.escape(r, line, f"rangée dans {target}")
             case s.Assign(s.Name(ident), "", value, line) if ident in self.state:
+                self.source(value, line, ident)  # head = push(h, head, k): the call consumes it first
                 if self.state[ident] == LIVE:
                     raise self.error(line, f"{ident} reçoit une autre valeur sans avoir été consommé : fuite")
-                self.source(value, line, ident)
                 self.state[ident], self.at[ident] = LIVE, line
             case s.Assign(target, "", value, line) if self.own_name(value) is not None:
                 x = self.own_name(value)
                 assert x is not None
-                if isinstance(target, s.Index) and owned(self.field_kind(target)):
+                if isinstance(target, s.Index) and holds(self.field_kind(target)):
                     self.expr(target, line)
                     self.consume(x, line, f"rangé dans {target}")
                 else:
@@ -324,6 +383,8 @@ class _Body:
                     self.leaks([x for b in self.blocks for x in b], line, "avant ce return")
                 self.dead = True
             case s.Break(line) | s.Continue(line):
+                if self.loops:
+                    self.refilled(self.loops - 1)
                 self.leaks([x for x in self.state if self.loop_of[x] >= self.loops > 0], line, f"avant ce {st}")
                 self.dead = True
             case s.Defer(body, line):
@@ -411,10 +472,15 @@ def _erase[T](node: T, builtins: frozenset[str]) -> T:
 def check(module: s.Module) -> s.Module:
     """Each own<T> consumed exactly once on every path of the functions and tests as written,
     then own<T> erased to ptr<T>: no byte of code more."""
-    if not _mentions((module.functions, module.tests, module.structs, module.globals)):
+    if not _mentions((module.functions, module.tests, module.structs, module.globals, module.impls)):
         return module
-    sigs = {f.name: f for f in (*module.functions, *module.externs)}
-    builtins = frozenset(b for b in ("own", "raw", "leak") if b not in sigs)
+    plain = {f.name: f for f in (*module.functions, *module.externs)}
+    methods = {f"{i.type}.{f.name}": f for i in module.impls for f in i.functions}
+    interfaces = {
+        m.name: s.Function(m.name, m.params, (), m.line, ret=m.ret) for i in module.interfaces for m in i.methods
+    }
+    sigs = _Sigs(plain, methods, interfaces)
+    builtins = frozenset(b for b in ("own", "raw", "leak") if b not in plain)
     fields = {st.name: dict(st.fields) for st in module.structs}
     for g in module.globals:
         if owned(g.kind):
@@ -426,11 +492,16 @@ def check(module: s.Module) -> s.Module:
             if lent(kind):
                 raise OwnError(f"{st.name}.{name} : une référence (ref<T>) ne se range pas dans une struct ; "
                                "un ptr<T>, ou own<T> s'il possède", st.line)  # fmt: skip
-    for f in module.functions:
+    impls = [(f"{i.type}.{f.name}", f) for i in module.impls for f in i.functions]
+    for name, f in (*((f.name, f) for f in module.functions), *impls):
         if lent(f.ret):
-            raise OwnError(f"{f.name} : une référence (ref<T>) ne se rend pas ; rends un ptr<T> ou un own<T>", f.line)
-    for f in module.functions:
-        _Body(f.name, f.ret, sigs, fields, builtins).run(f.params, f.body, f.line)
+            raise OwnError(f"{name} : une référence (ref<T>) ne se rend pas ; rends un ptr<T> ou un own<T>", f.line)
+        for written, what in ((f.ret, "son résultat"), *((p.kind, p.name) for p in f.params)):
+            if written is not None and written.startswith("?own<"):
+                raise OwnError(f"{name} : {what} est un ?own<T>, qui n'est qu'un champ ; own<T>, ou ?ptr<T> s'il "
+                               "ne possède rien", f.line)  # fmt: skip
+    for name, f in (*((f.name, f) for f in module.functions), *impls):
+        _Body(name, f.ret, sigs, fields, builtins).run(f.params, f.body, f.line)
     for t in module.tests:
         _Body(f"test « {t.name} »", None, sigs, fields, builtins).run((), t.body, t.line)
     return _erase(module, builtins)

@@ -341,6 +341,20 @@ fn dealloc_own(comptime T: type, h: ptr<Heap>, p: own<T>, n: u64) {
     dealloc(T, h, raw(p), n)
 }
 
+// Drop (#660) : libérer un own<T> et tout ce qu'il possède, d'un appel écrit (jamais inséré à la
+// fin d'un bloc ; `defer drop(Node, n, &h)` pour chaque sortie). `impl Drop for Node` l'écrit à
+// la main ; sans impl, le compilateur le déduit d'une struct (drops.py) : chaque champ own<U> par
+// U.drop, chaque ?own<U> non nul aussi, puis le bloc rendu. Un seul champ ?own<Node> dans Node
+// (une liste) devient une boucle ; deux (un arbre) demandent un impl écrit.
+interface Drop {
+    fn drop(x: own<Self>, h: ptr<Heap>)
+}
+
+@inline
+fn drop(comptime T: Drop, x: own<T>, h: ptr<Heap>) {
+    T.drop(x, h)
+}
+
 // Tout rendre au noyau : les tranches et la page des listes. Les gros blocs (> 64 Kio) encore
 // alloués restent à libérer par dealloc.
 fn heap_release(h: ptr<Heap>) {

@@ -10,6 +10,7 @@
 //   var last: Option<u64> = vec_pop(u64, &v)      // None : vide
 //   var xs: slice<u64> = vec_slice(u64, &v)       // pour parcourir, trier, sommer
 //   vec_free(u64, &v, &h)
+//   vec_drop(Node, &owned, &h)                    // un Vec<own<Node>> : chaque élément par Drop
 //
 // Décisions (#281) : le tas est passé à chaque appel qui peut allouer (toujours le même pour un
 // Vec, ce n'est pas vérifié) ; l'échec est rendu, jamais un arrêt caché.
@@ -48,6 +49,17 @@ fn vec_free(comptime T: type, v: ptr<Vec<T>>, h: ptr<Heap>) {
         dealloc(T, h, v[0].data, v[0].cap)
     }
     vec_init(T, v)
+}
+
+// Un Vec<own<T>> (#660) : chaque élément par T.drop (std.alloc, Drop), puis le tableau. Il se
+// remplit par vec_push(own<T>, &v, h, x), qui consomme x.
+fn vec_drop(comptime T: Drop, v: ptr<Vec<own<T>>>, h: ptr<Heap>) {
+    var d: ptr<ptr<T>> = v[0].data
+    var n: u64 = v[0].len
+    for (var i: u64 = 0; i < n; i += 1) {
+        T.drop(own(d[i]), h)
+    }
+    vec_free(ptr<T>, v, h)
 }
 
 // --- grandir --------------------------------------------------------------------------------

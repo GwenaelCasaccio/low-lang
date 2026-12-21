@@ -138,7 +138,7 @@ kind: NAME                            // a type or a register
     | "fn" "(" [kind ("," kind)*] ")" ["->" kind] -> fn_kind  // fn(u64, u64) -> u64: a function's address
     | NAME "<" targ ">"  -> ptr_kind  // ptr<f32>: pointer to f32 elements; ptr<ptr<u8>>: to pointers
     | NAME "<" targ "in" NAME ">" -> sstack_kind  // ptr<u8 in sstack>: the second stack (#372); ptr<Node in ar>: an arena (#78)
-    | "?" NAME "<" targ ">" -> nullable_kind  // ?ptr<Node>: may be 0, tested before use (nulls.py, #82)
+    | "?" NAME "<" targ ">" -> nullable_kind  // ?ptr<Node>: may be 0, tested before use (nulls.py, #82); ?own<Node>: a field (owns.py, #660)
     | NAME "<" targ ("," targ)+ ">" -> generic_kind  // Result<u64, Err>: an instance of a generic union
                                       // slice<f32>: a (ptr, len) pair, two registers (slices.py)
     | "type_of" "(" NAME ")" -> field_kind  // var x: type_of(f), f a field of `comptime for f in fields(P)`

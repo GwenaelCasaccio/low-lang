@@ -20,7 +20,7 @@ from __future__ import annotations
 import dataclasses
 from pathlib import Path
 
-from cpu_lang import codegen, comptime, parser, sema
+from cpu_lang import codegen, comptime, drops, parser, sema
 from cpu_lang import syntax as s
 from cpu_lang.ir import IrFunction, IrInstr, IrLabel, IrLoop, IrNode, Program
 
@@ -223,6 +223,8 @@ class Expansion:
         self.lines = path.read_text().splitlines()
         raw = parser.parse("\n".join(self.lines), expand=False, base=path.parent)
         self.written = {f.name: f for f in raw.functions if f.module is None}
+        deduced = drops.derive(raw).impls[len(raw.impls) :]  # impl Drop deduced by drops.py (#660)
+        self.deduced = {f"{i.type}__{f.name}": (i.type, f) for i in deduced for f in i.functions}
         expanded = parser.expand_module(raw)
         self.unrolled = {f.name: f for f in expanded.functions}
         rewritten, _ = sema.front(comptime.select_isa(expanded, neon=False))
@@ -237,7 +239,13 @@ class Expansion:
         written = self.written.get(name)
         if name not in self.unrolled:
             raise KeyError(name)
-        source = _source(self.lines, written) if written is not None else [f"// {name} : un schedule, sans texte"]
+        if written is not None:
+            source = _source(self.lines, written)
+        elif name in self.deduced:
+            kind, f = self.deduced[name]
+            source = [f"// impl Drop for {kind} : déduit de la struct (drops.py)", *function(f)]
+        else:
+            source = [f"// {name} : un schedule, sans texte"]
         steps = [Layer("source", source, False)]
         before = function(written) if written is not None else []  # the source, printed like the others
         for title, lines in (("déplié", function(self.unrolled[name])), ("réécrit", function(self.rewritten[name]))):

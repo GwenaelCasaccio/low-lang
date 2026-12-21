@@ -9,6 +9,7 @@
 //   var y: Option<u64> = deque_at(u64, &d, 3)     // le 4e depuis l'avant
 //   var n: u64 = deque_len(u64, &d)
 //   deque_free(u64, &d, &h)
+//   deque_drop(Node, &owned, &h)                 // une Deque<own<Node>> : chaque élément par Drop
 //
 // Un anneau : head et tail comptent sans jamais revenir à 0, l'élément i est à la place
 // (head + i) & (cap - 1), la longueur est tail - head. Ajouter derrière n'écrit que tail, retirer
@@ -45,6 +46,18 @@ fn deque_free(comptime T: type, d: ptr<Deque<T>>, h: ptr<Heap>) {
         dealloc(T, h, d[0].data, d[0].cap)
     }
     deque_init(T, d)
+}
+
+// Une Deque<own<T>> (#660) : chaque élément par T.drop (std.alloc, Drop), puis l'anneau. Elle se
+// remplit par deque_push_back(own<T>, &d, h, x), qui consomme x.
+fn deque_drop(comptime T: Drop, d: ptr<Deque<own<T>>>, h: ptr<Heap>) {
+    var p: ptr<ptr<T>> = d[0].data
+    var mask: u64 = d[0].mask
+    var end: u64 = d[0].tail
+    for (var i: u64 = d[0].head; i != end; i += 1) {
+        T.drop(own(p[i & mask]), h)
+    }
+    deque_free(ptr<T>, d, h)
 }
 
 // De la place pour more éléments de plus. 0 : refusé, d intact.
