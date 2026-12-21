@@ -21,6 +21,9 @@ Refused, with the reason: a spawn outside a scope; a program that calls the libc
 or malloc, would not exist in the thread); f returning a value (a thread hands its results through
 pointers); more than six arguments, or one that is not an integer or a pointer; a missing
 `stack = N` (no size is chosen for the programmer); another option; no `import std.thread`.
+What a spawn lends lives until the join (#90): `&x` or an array x declared in a block inside the
+scope (its slot is the next turn's) and a defer of the scope touching a lent variable (it runs
+before the join) are refused; regions.py refuses resetting or sharing an arena a thread uses.
 
 `pin = pcore(i)`, `pcore(*)`, `ecore(i)`, `ecore(*)` (#191): `thread_pin(spawn4.t, kind, i)` before
 thread_start, which clones with that affinity: the thread is born there. stacks.check refuses
@@ -148,6 +151,7 @@ class _Rewriter:
         return _block(tuple(out), line)
 
     def scope(self, sc: s.Scope) -> s.Stmt:
+        _lends(sc)
         head = f"scope{sc.line}.threads"
         self.contracts += [(sc.end, e) for e in sc.expects]  # the join is on sc.end: the co-simulation's key
         body = map_nodes(sc.body, s.Spawn, lambda sp: self.spawn(sp, head))
@@ -161,6 +165,92 @@ class _Rewriter:
             raise ThreadError("spawn hors d'un scope : aucun thread ne survit à son scope, écris scope { spawn(...) "
                               "f(...) }", stray.line)  # fmt: skip
         return out
+
+
+def _lent(e: object) -> str | None:
+    """The variable a spawn's argument lends to the thread: `&x`, `&x[i]`, `&x.f`, x (an array or a
+    pointer)."""
+    match e:
+        case s.Ref(target=s.Name(ident=ident)):
+            return ident.partition(".")[0]
+        case s.Ref(target=s.Index(base=base)):
+            return base.partition(".")[0]
+        case s.Name(ident=ident):
+            return ident.partition(".")[0]
+    return None
+
+
+def _inner_decls(body: tuple[s.Stmt, ...]) -> dict[str, s.VarDecl]:
+    """The variables declared in the blocks inside a scope (a loop, a branch, a block), not at its
+    level nor inside a scope of its own (whose threads are joined at its end)."""
+    top = {st.name for st in body if isinstance(st, s.VarDecl)}
+    found: dict[str, s.VarDecl] = {}
+    for st in body:
+        if not isinstance(st, s.VarDecl):
+            for d in _all(st, s.VarDecl, s.Scope):
+                if d.name not in top:
+                    found.setdefault(d.name, d)
+    return found
+
+
+def _names(node: object) -> set[str]:
+    found: set[str] = set()
+    stack = [node]
+    while stack:
+        x = stack.pop()
+        if isinstance(x, s.Name):
+            found.add(x.ident.partition(".")[0])
+        elif isinstance(x, s.Index):
+            found.add(x.base.partition(".")[0])
+        if isinstance(x, tuple | list):
+            stack.extend(x)
+        elif dataclasses.is_dataclass(x) and not isinstance(x, type):
+            stack.extend(getattr(x, f.name) for f in dataclasses.fields(x))
+    return found
+
+
+def _lends(sc: s.Scope) -> None:
+    """What a scope's spawns lend lives until its threads are joined (#90): not a variable of a block
+    inside the scope (its slot is the next turn's, or another block's), and no defer of the scope
+    touches it (a defer of the scope runs before the join, while the thread may still use it)."""
+    inner = _inner_decls(sc.body)
+    lent: dict[str, int] = {}
+    for sp in _all(sc.body, s.Spawn, s.Scope):
+        for a in sp.call.args:
+            x = _lent(a)
+            if x is None:
+                continue
+            short = inner.get(x)
+            if short is not None and (isinstance(a, s.Ref) or short.kind.startswith("[")):
+                raise ThreadError(f"spawn {sp.call.fn} : {a} prête {x}, déclarée ligne {short.line} dans un bloc du "
+                                  "scope, qui finit avant que ses threads ne soient attendus : sa case servirait à "
+                                  "autre chose (le tour suivant d'une boucle) pendant que le thread la lit ; "
+                                  "déclare-la au niveau du scope, ou avant lui", sp.line)  # fmt: skip
+            lent.setdefault(x, sp.line)
+    for d in _all(sc.body, s.Defer):
+        touched = sorted(_names(d.body) & lent.keys())
+        if touched:
+            x = touched[0]
+            raise ThreadError(f"defer : il touche {x}, prêté au thread lancé ligne {lent[x]} ; un defer du scope "
+                              "s'exécute avant que ses threads ne soient attendus, pendant que le thread peut encore "
+                              "s'en servir ; écris le defer avant le scope (il s'exécutera après)", d.line)  # fmt: skip
+
+
+def _all[T](node: object, cls: type[T], stop: type | None = None) -> list[T]:
+    """Every cls inside node, not looking inside a stop."""
+    found: list[T] = []
+    stack = [node]
+    while stack:
+        x = stack.pop()
+        if isinstance(x, cls):
+            found.append(x)
+        if stop is not None and isinstance(x, stop):
+            continue
+        if isinstance(x, tuple | list):
+            stack.extend(x)
+        elif dataclasses.is_dataclass(x) and not isinstance(x, type):
+            stack.extend(getattr(x, f.name) for f in dataclasses.fields(x))
+    return found
 
 
 def _block(stmts: tuple[s.Stmt, ...], line: int) -> s.Stmt:

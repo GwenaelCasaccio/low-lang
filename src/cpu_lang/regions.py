@@ -21,6 +21,9 @@ A pointer read from an object of the region (`n[0].next`) belongs to it too.
   the heap) it would outlive a reset of its region. A local array holds it as a variable does;
 - a function returns a value of its parameter's region (the caller tracks it), never one of a local
   arena;
+- in a `scope` (#90), once a `spawn` was given a value of R, R is not reset, freed nor
+  reinitialised before the scope ends (the thread still uses it); once one was given `&ar`, no
+  other code of the scope allocates in ar (an arena has no lock), nor another spawn;
 - `ptr<T in R>`, `slice<T in R>`, `Option<ptr<T in R>>` say it in the text: a variable, a
   parameter (R another parameter, or a global arena), the result. What it receives is checked to
   come from R; then the `in R` is erased: the same code as a ptr<T>.
@@ -103,6 +106,7 @@ class _Body:
         self.alias: dict[str, str] = {}
         self.st = _State()
         self.breaks: list[list[_State]] = []
+        self.threads: list[dict[str, tuple[int, bool]]] = []  # each scope: the regions its threads have (#90)
         for p in params:
             self.kinds[p.name] = p.kind
             if p.kind == "ptr<Arena>":
@@ -258,9 +262,22 @@ class _Body:
                                  f"'{args[j]}' vient de {', '.join(sorted(got))}")  # fmt: skip
         for i in self.m.resets.get(fn, ()):
             r = self.arena(args[i]) if i < len(args) else None
+            used = [lent[r][0] for lent in self.threads if r in lent]
+            if r is not None and used:
+                how = "libérée" if fn == "arena_free" else "remise à zéro"
+                raise self.error(line, f"{fn} : l'arène {r} sert au thread lancé ligne {used[0]} ; {how} avant la "
+                                 "fin du scope, pendant qu'il s'en sert ; fais-le après le scope, qui attend ses "
+                                 "threads")  # fmt: skip
             if r is not None:
                 self.st.epoch[r] = self.st.epoch.get(r, 0) + 1
                 self.st.reset_at[r] = (line, f"{'libérée' if fn == 'arena_free' else 'remise à zéro'} par {fn}")
+        for a in args:
+            r = self.arena(a)
+            given = [lent[r] for lent in self.threads if r in lent and lent[r][1]]
+            if r is not None and given:
+                raise self.error(line, f"{fn} : l'arène {r} est donnée au thread lancé ligne {given[0][0]}, qui y "
+                                 "alloue ; deux threads y alloueraient en même temps (une arène n'a pas de verrou) "
+                                 "; attends la fin du scope, ou donne à chacun la sienne")  # fmt: skip
 
     # --- statements --------------------------------------------------------------------------------
 
@@ -389,6 +406,20 @@ class _Body:
                 self.loop((cond,), body, (step,))
             case s.Defer():
                 return True  # it runs at the exits: after what the body does
+            case s.Scope(body=body):
+                self.threads.append({})
+                try:
+                    return self.walk(body)
+                finally:
+                    self.threads.pop()
+            case s.Spawn(call=call, line=line):
+                self.visit(call, line)
+                if self.threads:
+                    for a in call.args:
+                        if (r := self.arena(a)) is not None:
+                            self.threads[-1][r] = (line, True)  # given: the thread allocates in it
+                        for r, _ in self.prov(a):
+                            self.threads[-1].setdefault(r, (line, False))  # lent: it reads what is in it
             case _ if dataclasses.is_dataclass(st):
                 line = getattr(st, "line", 0)
                 for fld in dataclasses.fields(st):

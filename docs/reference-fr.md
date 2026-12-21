@@ -4239,6 +4239,22 @@ lui survit, et rien de ce qu'il écrit ne se lit avant. `cpu-lang expand` montre
 - **Refusé** : un `spawn` hors d'un `scope` ; un programme qui appelle la libc (son état, `errno`
   ou `malloc`, n'existerait pas dans le thread) ; une fonction qui rend une valeur ; plus de six
   arguments, ou un `f32` ; une option inconnue.
+- **Ce que les threads empruntent** (#90) : ce qu'un `spawn` prête vit jusqu'à ce que le scope
+  attende ses threads. Une locale du scope ou d'avant lui, une liste d'une arène, l'arène
+  elle-même se prêtent sans risque. Refusé, à la compilation :
+
+  | | |
+  |---|---|
+  | `&c[0]` (ou `c`, un tableau) d'une variable déclarée dans un bloc du scope (une boucle, un `if`) | sa case servirait à autre chose (le tour suivant) pendant que le thread la lit |
+  | un `defer` du scope qui touche une variable prêtée | il s'exécute avant que les threads ne soient attendus ; écrit avant le scope, il s'exécute après |
+  | `arena_reset` / `arena_free` / `arena_init` d'une arène dont un thread lit une valeur ou reçoit `&ar` | sa mémoire serait rendue pendant que le thread s'en sert |
+  | allouer dans une arène donnée à un thread (`&ar`), ou la donner à deux | une arène n'a pas de verrou |
+
+  Allouer dans une arène dont un thread ne fait que lire une liste reste permis : rien de ce
+  qu'il lit ne bouge. Les équivalents de `pthread_create` / `pthread_join` sont `thread_make`,
+  `thread_start` et `thread_join_all` : `cpu-lang expand` les montre, l'assembleur les appelle
+  (`call` / `bl`). Ce qui n'est pas suivi : un pointeur copié dans une autre variable avant le
+  `spawn` (seuls `x`, `&x`, `&x[i]` donnés au spawn sont vus), et la mémoire du tas.
 
 ### Une copie par thread : `tls var`
 
