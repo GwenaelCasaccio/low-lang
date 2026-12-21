@@ -931,7 +931,8 @@ class _ToSyntax(Transformer[Token, s.Module]):
         for e in expects:
             if e.metric not in SCOPE_METRICS:
                 raise ParseError(f"@expect({e}) devant un scope : {', '.join(SCOPE_METRICS)}", e.line, 1)
-            if e.op not in ("<=", "<") or e.word or e.arg:
+            races = e.metric in ("races", "lock_cycles")  # #93: counted, `races == 0` reads best
+            if e.op not in ("<=", "<", *(("==",) if races else ())) or e.word or e.arg or (races and e.per):
                 raise ParseError(f"@expect({e}) devant un scope : une borne haute, {e.metric} <= x", e.line, 1)
             if e.metric.endswith("_per_msg") and not e.per:
                 raise ParseError(f"@expect({e}) : divisé par quoi ? écris per = n (n messages, n passages)", e.line, 1)
@@ -2222,7 +2223,7 @@ def _mcs_lock(cell: s.Index, node: s.Expr, body: tuple[s.Stmt, ...], line: int, 
     hand = s.If(
         s.Cond(nxt, "!=", s.Imm(0), end),
         (s.Assign(np, "", s.Convert("ptr<u64>", nxt), end),
-         _store(s.Index(np.ident, s.Imm(1)), s.Imm(0), "release", end)),
+         _store(s.Index(np.ident, s.Imm(1)), s.Imm(0), "release", end, "release")),  # handed: given back
         (), None, end,
     )  # fmt: skip
     give = (s.Assign(nxt, "", s.Atomic("atomic_load", (link,), "acquire"), end), alone, hand)
@@ -2346,7 +2347,7 @@ def _rw_write(cell: s.Index, body: tuple[s.Stmt, ...], line: int, end: int) -> l
 
 
 # before a scope (#596): the lines its threads received, all of them (a total), or divided by `per`
-SCOPE_METRICS = ("transfers", "transfers_per_msg")
+SCOPE_METRICS = ("transfers", "transfers_per_msg", "races", "lock_cycles")  # the last two: #93
 
 
 def _barrier(cell: s.Index, n: s.Expr, line: int) -> list[s.Stmt]:

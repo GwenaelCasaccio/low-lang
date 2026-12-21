@@ -4638,6 +4638,52 @@ lignes : c'est l'effet du lot que la co-simulation ne voit pas (#518). Deux E-co
 module partagent leur L2 : une ligne qui passe de l'un à l'autre ne passe pas par le L3, et perf
 ne la compte pas (0,017).
 
+#### Courses et ordre des verrous : `@expect(races == 0)`, `@expect(lock_cycles == 0)`
+
+#93, `examples/program_races.cl`. Écrit devant un `scope` comme les contrats de #596, il porte
+sur toute la co-simulation de la fonction : elle et tous ses threads, le programme entier. La
+co-simulation suit alors ce qui ordonne les threads (`src/cpu_lang/sim/hb.py`, des horloges
+vectorielles comme Helgrind ou TSan, sur l'exécution simulée) :
+
+- un `spawn` : le thread commence après ce que son parent a fait avant ;
+- le join de la fin du `scope` : ce que ses threads ont fait vient avant la suite ;
+- une atomique (`atomic_add`, `cas`, `atomic_swap`, `atomic_load`, `atomic_store`, et celles des
+  verrous) sur une case : elle voit ce que les atomiques d'avant y ont publié, et publie ce qui la
+  précède. Chacune compte comme acquire et release à la fois : la co-simulation n'a pas de tampon
+  d'écriture, le réordonnancement du processeur reste l'affaire de `@expect(publishes(...))` ;
+- un `wake` : les threads qu'il réveille voient ce que le réveilleur a fait avant.
+
+**`races`** compte les courses : deux accès au même octet, par deux threads, que rien n'ordonne,
+dont au moins une écriture simple (deux atomiques ne font jamais une course). Chacune est comptée
+une fois, par sa paire de lignes. La pile d'un thread lancé est à lui ; celle du thread qui
+appelle est partagée (les tableaux qu'il passe à ses threads).
+
+**`lock_cycles`** compte les cycles dans l'ordre de prise des verrous : un thread qui prend un
+`lock` en tenant d'autres ajoute les arêtes « tenu → pris ». Un cycle est un interblocage qui
+attend son ordonnancement, même si l'exécution simulée a pris les verrous un thread à la fois.
+`lock_order` (#88) refuse déjà, à la compilation, deux verrous imbriqués dans le désordre d'un
+même fichier ; ici, l'ordre se voit à travers les appels et les fichiers.
+
+`cpu-lang sim` et `cpu-lang test` vérifient le contrat, et `test` échoue s'il ne tient pas. Le
+contrat s'écrit `== 0` ou comme une borne haute (`races <= 2`). Sans `lock` dans `counted_by_2` :
+
+```
+✘ counted_by_2, ligne 49 : @expect(races == 0) (golden_cove) : 1
+    course : ligne 16 et ligne 16 (écriture / lecture)
+```
+
+Deux verrous pris dans les deux ordres, `m[0]` puis `m[8]` aux lignes 18 et 19, `m[8]` puis `m[0]`
+aux lignes 26 et 27 :
+
+```
+✘ ligne 61 : @expect(lock_cycles == 0) (golden_cove) : 1
+    verrous pris dans les deux ordres : 18 puis 19, mais 26 puis 27
+```
+
+Le suivi ne se fait que si un contrat le demande : il coûte. Il ne voit que l'exécution simulée,
+un ordonnancement (le plus tôt d'abord), et `--schedules N` (#208) ne le refait pas sous d'autres.
+Pour le binaire réel, `cpu-lang test --helgrind` (#92).
+
 ### Plusieurs producteurs : `std.mpmc`
 
 `Mpmc<T, N>` (#200) : la file bornée de Vyukov, N cases (une puissance de 2), chacune avec son
