@@ -52,7 +52,7 @@ test "propre" {
     var ar: Arena
     assert(arena_init(&ar, &h, 4096))
     var oa: Option<ptr<Node>> = arena_alloc(Node, &ar, 2)
-    var na: ptr<Node> = oa.Some
+    var na: ptr<Node> = ptr<Node>(u64(oa.Some))  // par un u64 : hors de regions.py (#78)
     na[1].v = 4
     arena_reset(&ar)
     arena_free(&ar)
@@ -66,7 +66,7 @@ test "fuite" {
     a[0].v = 1
     a = make(&h)
     a[0].v = 2
-    a = ptr<Node>(0)
+    a = ptr<Node>(8)
 }
 
 test "après libération" {
@@ -99,7 +99,7 @@ test "arène remise à zéro" {
     var ar: Arena
     assert(arena_init(&ar, &h, 4096))
     var oa: Option<ptr<Node>> = arena_alloc(Node, &ar, 1)
-    var na: ptr<Node> = oa.Some
+    var na: ptr<Node> = ptr<Node>(u64(oa.Some))  // par un u64 : hors de regions.py (#78)
     na[0].v = 4
     arena_reset(&ar)
     na[0].v = 5
