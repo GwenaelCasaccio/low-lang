@@ -175,19 +175,22 @@ def test_refused(body: str, reason: str) -> None:
 
 @both
 def test_an_array_in_a_field(tmp_path: Path, target: str) -> None:
-    """`r.a = a`, a an array of the frame: its address (#486: refused on x86)."""
+    """`r.a = a`, a an array of the frame: its address (#486: refused on x86). Kept in the frame:
+    stored into the caller's memory it would be refused (#80)."""
     check(tmp_path, """
 struct R { a: ptr<u64>, n: u64 }
-fn fill(q: ptr<ptr<u64>>) -> u64 {
+fn fill(q: ptr<u64>) -> u64 {
     var a: [u64; 3]
     a[0] = 4
     var r: R
     r.a = a
-    q[1] = a
-    return r.a[0] + q[1][0]
+    var keep: [ptr<u64>; 2]
+    keep[1] = a
+    return r.a[0] + keep[1][0] + q[0]
 }
 test "adresse rangée" {
-    var q: [ptr<u64>; 2]
+    var q: [u64; 1]
+    q[0] = 0
     assert(fill(q) == 8)
 }
 """, target)  # fmt: skip
