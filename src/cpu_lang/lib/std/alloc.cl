@@ -231,6 +231,17 @@ fn alloc_or_exit(comptime T: type, h: ptr<Heap>, n: u64) -> ptr<T> {
     return o.Some
 }
 
+// own<T> (#77) : le même bloc, possédé. Le compilateur vérifie qu'il est consommé une fois sur
+// chaque chemin (dealloc_own, rendu, rangé dans un champ own<T>, raw ou leak) ; à l'exécution,
+// le même code que alloc_or_exit et dealloc.
+fn alloc_own_or_exit(comptime T: type, h: ptr<Heap>, n: u64) -> own<T> {
+    return own(alloc_or_exit(T, h, n))
+}
+
+fn dealloc_own(comptime T: type, h: ptr<Heap>, p: own<T>, n: u64) {
+    dealloc(T, h, raw(p), n)
+}
+
 // Tout rendre au noyau : les tranches et la page des listes. Les gros blocs (> 64 Kio) encore
 // alloués restent à libérer par dealloc.
 fn heap_release(h: ptr<Heap>) {

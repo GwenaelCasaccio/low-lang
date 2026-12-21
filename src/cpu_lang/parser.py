@@ -1140,9 +1140,14 @@ class _ToSyntax(Transformer[Token, s.Module]):
     def branch_attr(self, meta: Meta, ch: list[Any]) -> s.BranchProfile:
         expects = tuple(c for c in ch if isinstance(c, s.Expect))
         fields = dict(c for c in ch if not isinstance(c, s.Expect))
+        check = bool(fields.pop("check", False))
         unknown = set(fields) - {"taken", "pattern"}
         if unknown:
             raise ParseError(f"@branch: paramètre inconnu {sorted(unknown)} (taken, pattern)", meta.line, meta.column)
+        if check:  # @branch(check): a check written by hand, never taken, counted as one (checks_per_iter)
+            if fields or expects:
+                raise ParseError("@branch(check) : seul, jamais pris", meta.line, meta.column)
+            return s.BranchProfile(taken=0.0, bounds=True)
         pattern = fields.get("pattern")
         if pattern is not None and (not pattern or set(pattern) - {"T", "N"}):
             raise ParseError('@branch: pattern = "TTN" (T: pris, N: non pris)', meta.line, meta.column)
@@ -1152,6 +1157,9 @@ class _ToSyntax(Transformer[Token, s.Module]):
         if (taken is not None and pattern is not None) or (taken is None and pattern is None and not expects):
             raise ParseError("@branch: donner soit taken, soit pattern (et/ou des contrats)", meta.line, meta.column)
         return s.BranchProfile(taken, pattern, expects)
+
+    def branch_check(self, meta: Meta, ch: list[Token]) -> tuple[str, bool]:
+        return ("check", True)
 
     def branch_contract(self, meta: Meta, ch: list[Token]) -> s.Expect:
         name, op, value = ch
@@ -1351,16 +1359,16 @@ class _ToSyntax(Transformer[Token, s.Module]):
 
     def ptr_kind(self, meta: Meta, ch: list[Any]) -> str:
         base, elem = ch
-        if str(base) not in ("ptr", "slice"):  # Option<u64>: a generic union, checked by generics.py
+        if str(base) not in ("ptr", "slice", "own", "ref"):  # Option<u64>: a generic union, checked by generics.py
             self._generic_uses().append((str(base), meta.line))
         return f"{base}<{elem}>"
 
     def sstack_kind(self, meta: Meta, ch: list[Any]) -> str:
         base, elem, where = ch
-        if str(base) not in ("ptr", "slice") or str(where) != "sstack":
-            msg = f"'{base}<{elem} in {where}>' : seuls ptr<T in sstack> et slice<T in sstack> (#372)"
+        if str(base) not in ("ptr", "slice"):
+            msg = f"'{base}<{elem} in {where}>' : seuls ptr<T in R> et slice<T in R> (#372, #78)"
             raise ParseError(msg, meta.line, meta.column)
-        return f"{base}<{elem} in sstack>"
+        return f"{base}<{elem} in {where}>"
 
     def _generic_uses(self) -> list[tuple[str, int]]:
         if not hasattr(self, "generic_uses"):
@@ -1401,7 +1409,7 @@ class _ToSyntax(Transformer[Token, s.Module]):
     def _uses_in(self, kind: str, meta: Meta) -> None:
         """`ptr<Vec<u64>>`, one token: Vec is a generic use, checked by generics.py."""
         for base in re.findall(r"([A-Za-z_][A-Za-z0-9_]*)<", kind):
-            if base not in ("ptr", "slice"):
+            if base not in ("ptr", "slice", "own", "ref"):
                 self._generic_uses().append((base, meta.line))
 
     def call(self, meta: Meta, ch: list[Any]) -> s.Expr:
@@ -1932,7 +1940,9 @@ def expand_module(module: s.Module, machine: variants.Machine | None = None) -> 
         generics,
         memunions,
         narrow,
+        owns,
         pointers,
+        regions,
         regunions,
         sstacks,
     )
@@ -1941,7 +1951,12 @@ def expand_module(module: s.Module, machine: variants.Machine | None = None) -> 
     module, _ = select_variants(module, machine)  # already done by the caller that shows the warnings
     try:
         module = sstacks.check(module)  # ptr<T in sstack>: checked as written, then erased (#372)
-    except sstacks.SStackError as e:
+        module = owns.check(module)  # own<T>: consumed once on every path, then a ptr<T> (#77)
+    except (sstacks.SStackError, owns.OwnError) as e:
+        raise ParseError(str(e), e.line, 1) from None
+    try:
+        module = regions.check(module)  # ptr<T in ar>: an arena's values dead after its reset (#78), then erased
+    except regions.RegionError as e:
         raise ParseError(str(e), e.line, 1) from None
     evaluate.register(module)
     try:
