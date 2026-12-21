@@ -365,6 +365,73 @@ would wait for each other.") Once a file has a `lock_order`, every pair of neste
 ordered, so the check is complete: a critical section holds no call, so each nesting is in the
 text. Taking a lock you already hold is refused even without `lock_order`.
 
+### Who may touch a global: `shared`, `frozen`
+
+A global with no qualifier is *local*: no code that runs beside other threads may read or write
+it, except with an atomic. That code is a spawned function, a `scope` body, a `parallel for` body,
+and every function of the file they call. Four threads doing `hits[0] += 1` on a plain global:
+
+```cl-error
+import std.thread
+
+global hits: [u64; 1]
+
+fn count(n: u64) {
+    for (var i: u64 = 0; i < n; i += 1) {
+        hits[0] += 1
+    }
+}
+
+fn racy_by_4() {
+    scope {
+        spawn(stack = 16384) count(10000)
+        spawn(stack = 16384) count(10000)
+        spawn(stack = 16384) count(10000)
+        spawn(stack = 16384) count(10000)
+    }
+}
+```
+
+```text
+erreur: count : hits est locale (sans qualificatif) : écrite dans count, lancée en thread ligne 13 ; déclare-la shared (atomiques), frozen (lue seulement) ou guarded_by(m[i])
+```
+
+("hits is local: written in count, spawned on line 13; declare it shared, frozen or
+guarded_by.") A `shared` global takes atomics only, everywhere. A `frozen` one is written before
+the threads run and only read while they do:
+
+```cl
+import std.thread
+
+shared global hits: [u64; 1]
+frozen global step: [u64; 1]
+
+fn count(n: u64) {
+    var k: u64 = step[0]
+    for (var i: u64 = 0; i < n; i += 1) {
+        atomic_add(hits[0], k)
+    }
+}
+
+test "shared_by_4" {
+    step[0] = 1
+    scope {
+        spawn(stack = 16384) count(10000)
+        spawn(stack = 16384) count(10000)
+        spawn(stack = 16384) count(10000)
+        spawn(stack = 16384) count(10000)
+    }
+    var total: u64 = 0
+    total = atomic_load(hits[0], relaxed)
+    assert(total == 40000)
+}
+```
+
+A plain store to `hits` is refused even outside the threads: write `atomic_store(hits[0], v,
+relaxed)`, which costs what a store costs. The qualifiers leave nothing in the binary. An
+`own<T>` given to a spawned function's `own<T>` parameter belongs to the thread: the spawner may
+not use it afterwards, nor lend it to a thread as a pointer.
+
 ## Threads: `scope { spawn(stack = N) f(...) }`
 
 ```cl

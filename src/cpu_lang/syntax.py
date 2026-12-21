@@ -1122,6 +1122,7 @@ class Global:
     module: str | None = field(default=None, compare=False)  # `import std.mem`: where it comes from (None: this file)
     tls: bool = False  # `tls var x: u64`: one per thread, in .tbss (#192)
     guarded_by: str | None = None  # `guarded_by(m[0])`: named only under lock(m[0]) (guards.py, #87)
+    sharing: str = "local"  # `shared global`: atomics only; `frozen global`: read only in threads (sharing.py, #89)
 
     @property
     def symbol(self) -> bool:

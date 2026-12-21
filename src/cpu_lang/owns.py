@@ -128,6 +128,8 @@ class _Body:
         self.loops = 0
         self.refills: list[dict[str, int]] = []  # each loop: the outer owns consumed in it, by line
         self.hows: dict[str, str] = {}
+        self.thread: dict[str, int] = {}  # the owns given to a thread, and the line of its spawn (#89)
+        self.spawning: int | None = None
         self.deferring = False
         self.dead = False
 
@@ -163,6 +165,9 @@ class _Body:
                           "référence s'indexe, se compare ou se passe à un paramètre ref<T>")  # fmt: skip
 
     def use(self, x: str, line: int) -> None:
+        if self.state[x] == MOVED and x in self.thread:
+            raise self.error(line, f"{x} est donné à un thread (spawn, ligne {self.thread[x]}) : celui qui l'a "
+                             "lancé ne l'utilise plus, le thread le possède et peut le libérer")  # fmt: skip
         if self.state[x] == MOVED:
             raise self.error(line, f"{x} est utilisé après avoir été consommé (ligne {self.at[x]}) : "
                              "utilisation après libération")  # fmt: skip
@@ -224,7 +229,13 @@ class _Body:
                     if (x := self.own_name(a)) is not None and owned(kind):
                         takes.add(x)
                         self.consume(x, line, f"donné à {fn}")
+                        if self.spawning is not None:
+                            self.thread[x] = self.spawning
                         continue
+                    if self.spawning is not None and (x := self.lender(a)) is not None:
+                        raise self.error(line, f"{x} est un own<T> prêté à un thread (spawn {fn}, {kind}) : les deux "
+                                         "s'en serviraient en même temps, et il pourrait être libéré avant la fin du "
+                                         f"thread ; donne-le au thread (un paramètre own<T> de {fn})")  # fmt: skip
                     if (r := self.ref_name(a)) is not None and f is not None and not lent(kind):
                         raise self.escape(r, line, f"passée à {fn} ({kind}), qui pourrait la garder")
                     if lent(kind) and (x := self.lender(a)) is not None:
@@ -352,6 +363,7 @@ class _Body:
                 if self.state[ident] == LIVE:
                     raise self.error(line, f"{ident} reçoit une autre valeur sans avoir été consommé : fuite")
                 self.state[ident], self.at[ident] = LIVE, line
+                self.thread.pop(ident, None)
             case s.Assign(target, "", value, line) if self.own_name(value) is not None:
                 x = self.own_name(value)
                 assert x is not None
@@ -364,6 +376,12 @@ class _Body:
             case s.Assign(target, _, value, line):
                 self.expr(target, line)
                 self.expr(value, line)
+            case s.Spawn(call=call, line=line):
+                self.spawning = line
+                try:
+                    self.expr(call, line)
+                finally:
+                    self.spawning = None
             case s.CallStmt(call, line):
                 self.expr(call, line)
                 if call.fn in EXITS:
