@@ -6605,6 +6605,42 @@ du `.cl` (la plus proche dans le fichier testé) :
   `--memcheck`, sans quoi il ne remonte pas la pile ; un mot en `.data` fait que le segment
   inscriptible est lu depuis le fichier, ce qu'il attend pour lire symboles et lignes.
 
+#### Courses : `cpu-lang test --helgrind`, `--drd` (#92)
+
+Étage 3, pour les threads : `examples/races.cl`. `--helgrind` ou `--drd` lance les tests sous
+l'outil de valgrind (TSan, lui, instrumente le code à la compilation). Les deux suivent pthreads ;
+les threads, verrous et atomiques de cpu-lang n'en sont pas. Le binaire de test leur dit donc ce
+que chacun signifie, par des requêtes client (`cl_hg`, `src/cpu_lang/races.py`) :
+
+- **la fin d'un thread** : le noyau la signale par un futex, qu'ils ne suivent pas. Après sa
+  fonction, le thread dit happens-before sur son bloc de contrôle, et `thread_join` dit
+  happens-after dessus ;
+- **une section `lock`** : les mots du verrou sortent de la vérification, puis « pris » et
+  « rendu » encadrent la section. Ce qu'il garde est vérifié, et Helgrind voit l'ordre des prises ;
+- **une atomique** : sa case sort de la vérification. Une écriture `release` (ou `seq_cst`) dit
+  happens-before sur la case, une lecture `acquire` (ou `seq_cst`) happens-after : un drapeau
+  publié ordonne ce que le lecteur fait ensuite, comme le processeur.
+
+Hors de `--helgrind` / `--drd`, rien de tout cela n'existe (`comptime if (CL_RACES == 1)`, et
+l'abaissement de `lock` sans annotation) : l'assembleur est le même. Un test où l'outil voit une
+erreur échoue, avec la ligne :
+
+```
+✘ racy_by_4  (races.cl:63)  helgrind : ligne 22 : course : lecture de 8 o ; ligne 22 : course : écriture de 8 o
+✔ shared_by_4  (races.cl:75)
+✔ locked_by_4  (races.cl:87)
+✘ deux_ordres  (races.cl:101)  helgrind : ligne 56 : verrous pris dans les deux ordres, 56 puis 57, mais 48 puis 49 avant
+```
+
+- **Helgrind** voit les courses et les verrous pris dans les deux ordres, même par un seul
+  thread (l'interblocage qui attend deux threads).
+- **DRD** voit les courses, pas l'ordre des verrous. Il suit aussi les tableaux sur la pile
+  (`--check-stack-var=yes`), où les tests gardent les leurs. Il ne libère un thread qu'à son
+  `pthread_join` : au-delà de quelques centaines de threads dans un test, il s'arrête, et le
+  test le dit (« drd s'est arrêté (drd_thread.c:227) »). Il est aussi bien plus lent sur un
+  programme qui fait beaucoup d'atomiques (`examples/mpmc.cl`).
+- **x86-64 seulement**, comme `--memcheck`, et un outil à la fois.
+
 ### Disposition de la mémoire : `cpu-lang layout`
 
 Où vit chaque donnée, à l'octet près :

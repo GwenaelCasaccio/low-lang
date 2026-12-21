@@ -1294,6 +1294,64 @@ processor itself. The co-simulation has no store buffer, so a forgotten `release
 effect would come from that buffer is not caught this way. On aarch64, a contract such as
 `@expect(publishes(data before flag))` covers that case at compile time.
 
+## Catching races on the machine: `cpu-lang test --helgrind`
+
+`--helgrind` (or `--drd`) runs the tests under one of valgrind's race detectors. The test binary
+tells the tool what cpu-lang's threads, locks and atomics mean: when a thread ends before its
+join, when a lock is taken and given back, and what a release store publishes to an acquire
+load. Nothing of that exists outside this mode.
+
+```cl
+import std.thread
+
+fn racy(c: ptr<u64>, n: u64) {
+    for (var i: u64 = 0; i < n; i += 1) {
+        c[0] += 1                       // two threads read the same value: an increment is lost
+    }
+}
+
+fn locked(m: ptr<u64>, c: ptr<u64>, n: u64) {
+    for (var i: u64 = 0; i < n; i += 1) {
+        lock(m[0]) {
+            c[0] = c[0] + 1
+        }
+    }
+}
+
+test "racy" {
+    var c: [u64; 8]
+    c[0] = 0
+    scope {
+        spawn(stack = 65536) racy(&c[0], 1000)
+        spawn(stack = 65536) racy(&c[0], 1000)
+    }
+    assert(c[0] <= 2000)
+}
+
+test "locked" {
+    var m: [u64; 8]
+    var c: [u64; 8]
+    m[0] = 0
+    c[0] = 0
+    scope {
+        spawn(stack = 65536) locked(&m[0], &c[0], 1000)
+        spawn(stack = 65536) locked(&m[0], &c[0], 1000)
+    }
+    assert(c[0] == 2000)
+}
+```
+
+Both tests pass on the machine. Under `cpu-lang test --helgrind`:
+
+```text
+✘ racy  (races.cl:17)  helgrind : ligne 5 : course : lecture de 8 o ; ligne 5 : course : écriture de 8 o
+✔ locked  (races.cl:27)
+1/2 tests réussis
+```
+
+Helgrind also reports two locks taken in both orders, even by a single thread: the deadlock
+that two threads would hit. DRD sees races but not lock order. Both run on x86-64 only.
+
 ## Summary
 
 - `atomic_add`, `cas`, `atomic_swap`, `atomic_load`, `atomic_store`, `fence`: one instruction each,

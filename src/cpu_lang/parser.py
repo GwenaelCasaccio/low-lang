@@ -15,7 +15,7 @@ from lark import Lark, Token, Transformer, v_args
 from lark.exceptions import UnexpectedInput, VisitError
 from lark.tree import Meta
 
-from cpu_lang import guards, sharing, variants
+from cpu_lang import guards, races, sharing, variants
 from cpu_lang import syntax as s
 from cpu_lang.ir import MEMORY_METRICS, Diagnostic
 
@@ -493,6 +493,8 @@ def _resolve_const_names(module: s.Module, *, imported: bool = False) -> None:
 
 @v_args(meta=True)
 class _ToSyntax(Transformer[Token, s.Module]):
+    races = False  # cpu-lang test --helgrind / --drd: each lock section told to valgrind (#92)
+
     def start(self, meta: Meta, items: list[Any]) -> s.Module:
         module = self._module(items)
         try:
@@ -823,6 +825,8 @@ class _ToSyntax(Transformer[Token, s.Module]):
             if (taken := locks.get(id(inner))) is not None:
                 nests.append((cell, *taken))
         locks[id(out[0])] = (cell, meta.line)
+        if self.races:
+            out = _told(out, ch[0], body, ch[1], line=meta.line, end=ch[2][1])
         return out
 
     def _lock(self, meta: Meta, ch: list[Any]) -> list[s.Stmt]:
@@ -1910,12 +1914,38 @@ def _tail_to(node: object, name: str) -> bool:
     return False
 
 
+def _told(
+    out: list[s.Stmt], cell: s.Expr, body: tuple[s.Stmt, ...], spins: Any, *, line: int, end: int
+) -> list[s.Stmt]:
+    """A lock section told to Helgrind and DRD (#92): cl_hg(acquired) before its first statement,
+    cl_hg(released) after its last. The lock is a cas and a store to them; told, they check what
+    it guards, and Helgrind the order locks are taken in. Its own words (atomics, the waiting
+    loads) are not checked: said before it is taken. A section run again (@seq(read)) is not a
+    lock to them: left as it is."""
+    at = [k for k, st in enumerate(out) if any(st is b for b in body)]
+    if not at:
+        return out
+    first, last = at[0], at[-1]
+    reads = spins is not None and "read" in spins  # (read, None), (seq, read): a reader
+    addr = s.Convert("u64", s.Ref(cell))
+
+    own = [(addr, 16 if spins is not None and spins[0] == "ticket" else 8)]  # @ticket: two words
+    if spins is not None and spins[0] == "mcs":  # its node: the next one, the waiting flag
+        own.append((s.Convert("u64", spins[1]), 16))
+    untracked = [x for a, n in own for x in races.unchecked(a, n, line)]
+    name = races.lock_name(cell)
+    take = races.tell(races.HG_ACQUIRED, name, s.Imm(0 if reads else 1), line)
+    give = races.tell(races.HG_RELEASED, name, s.Imm(0), end)
+    return [*untracked, *out[:first], take, *out[first : last + 1], give, *out[last + 1 :]]
+
+
 def parse(
     source: str,
     *,
     expand: bool = True,
     base: Path | None = None,
     overflow_check: bool = False,
+    races: bool = False,
     _seen: tuple[Path, ...] = (),
     _loaded: dict[Path, s.Module] | None = None,
 ) -> s.Module:
@@ -1923,7 +1953,8 @@ def parse(
 
     `import` statements are resolved from `base` (the directory of the file), then the library.
     `overflow_check` (--overflow-check): every function of the file is @overflow(check), as if
-    written so; `@overflow(wrap)` and `overflow(wrap) { }` still wrap. Imported ones keep theirs."""
+    written so; `@overflow(wrap)` and `overflow(wrap) { }` still wrap. Imported ones keep theirs.
+    `races` (cpu-lang test --helgrind / --drd): each lock section of the file told to valgrind."""
     try:
         tree = _parser().parse(source + "\n")
     except UnexpectedInput as e:
@@ -1938,7 +1969,9 @@ def parse(
         hint = f" : '{token}' est un mot réservé, choisis un autre nom" if token in reserved_words() else ""
         raise ParseError(f"syntaxe invalide près de {e.get_context(source).strip()!r}{hint}", e.line, e.column) from e
     try:
-        module = _ToSyntax().transform(tree)
+        syntax = _ToSyntax()
+        syntax.races = races
+        module = syntax.transform(tree)
     except VisitError as e:
         if isinstance(e.orig_exc, ParseError):
             raise e.orig_exc from None
@@ -2371,6 +2404,8 @@ def _not_in_section(body: tuple[s.Stmt, ...], in_loop: bool = False) -> str | No
     a division (tens of cycles), a way out that skips the release (return, goto; break or
     continue outside a loop of the section)."""
     for st in body:
+        if isinstance(st, s.CallStmt) and st.call.fn == "cl_hg":  # an inner lock told to valgrind (#92)
+            continue
         match st:
             case s.Return():
                 return "un return (le verrou ne serait pas rendu)"

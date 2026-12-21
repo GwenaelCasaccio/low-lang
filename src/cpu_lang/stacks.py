@@ -27,6 +27,8 @@ OWN = {
     "cl_guard_free": {"x86_64": 512, "aarch64": 512},
     # the client request of valgrind (valgrind_*.s, #84), written without a frame
     "cl_vg": {"x86_64": 8, "aarch64": 0},
+    # a request of Helgrind / DRD (valgrind_*.s, #92): its six words, and the return address
+    "cl_hg": {"x86_64": 64, "aarch64": 48},
 }  # the compiler's own code: its return address, or a bound of its stack
 
 
