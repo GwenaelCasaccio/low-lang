@@ -5969,7 +5969,7 @@ coût par élément, pour le P-core et pour l'E-core**, vérifiés par
 | `std.json` | lecture selon un schéma (#433) : `json_open(&c, &d, &h, s)` puis `json_enter`, `json_find(&c, "clé")`, `json_array` / `json_next`, et `json_object(T, &c, &out)`, fait à la compilation pour la struct `T` : chaque champ (`u64`, `i64`, `f64`, `bool`, `JsonStr`, `Option<u64>` pour `null`, ou une struct) nomme une clé, dans l'ordre du document ; les autres clés sont passées en comptant les crochets (comme On-Demand), un document qui ne suit pas le schéma est refusé (`JsonError.Schema`). Exemples : `bench/json/schema.cl` | 1,15 à 1,36 × simdjson On-Demand (`twitter`, `citm_catalog`) | 1,25 à 1,37 × |
 | `std.io` | `print`, `eprint`, `print_u64`, `print_i64`, `print_f64`, `print_f32` (un appel système, tout de suite) ; `Writer` sur un tampon donné : `writer_init(&w, fd, tampon)`, `write_str`, `write_byte`, `write_u64`, `write_i64`, `write_f64`, `write_f32`, `writer_flush` (→ `bool`) ; `Reader` : `reader_init(&r, fd, tampon)`, `for (line in reader_lines(&r))`, `reader_line` : sans la libc | un appel système par tampon plein ou vide | idem |
 | `std.sys` | `sys_read`, `sys_write`, `sys_openat`, `sys_close`, `sys_lseek`, `sys_mmap`, `sys_mremap`, `sys_mprotect`, `sys_munmap`, `sys_clock_gettime`, `sys_getpid`, `sys_exit_group` ; `AT_FDCWD`, `O_*`, `PROT_*`, `MAP_*`, `CLOCK_MONOTONIC` : le noyau Linux sans la libc (#272), une variante par cible pour les numéros | un appel système (le simulateur ne voit pas le noyau) | idem |
-| `std.alloc` | `Heap`, `heap_init(&h, plafond)`, `heap_init_in(&h, mem, octets)`, `alloc(T, &h, n)` (→ `Option<ptr<T>>`), `dealloc(T, &h, p, n)`, `alloc_or_exit`, `heap_release` : un allocateur écrit dans le langage, sur `mmap`, sans la libc (#273). Un tas explicite (un par thread, sans verrou) ; libérer redonne la taille (pas d'en-tête devant le bloc) ; 81 classes de taille, une liste libre chacune ; au-delà de 64 Kio, un `mmap` par bloc. Le plafond du tas atteint, `alloc` rend None : un module qui s'emballe n'arrête pas les autres | réutiliser un bloc de 16 à 256 o : 19 instructions, sans pile ni appel ; un bloc pris puis rendu : 10 cycles (13 sur Gracemont, 11,6 sur N2), contre glibc 2,2× plus rapide ; le reste : un saut terminal vers le chemin lent | idem |
+| `std.alloc` | `Heap`, `heap_init(&h, plafond)`, `heap_init_in(&h, mem, octets)`, `heap_init_guard(&h, plafond)` (un tas de garde sous `cpu-lang test`, #85), `alloc(T, &h, n)` (→ `Option<ptr<T>>`), `dealloc(T, &h, p, n)`, `alloc_or_exit`, `heap_release` : un allocateur écrit dans le langage, sur `mmap`, sans la libc (#273). Un tas explicite (un par thread, sans verrou) ; libérer redonne la taille (pas d'en-tête devant le bloc) ; 81 classes de taille, une liste libre chacune ; au-delà de 64 Kio, un `mmap` par bloc. Le plafond du tas atteint, `alloc` rend None : un module qui s'emballe n'arrête pas les autres | réutiliser un bloc de 16 à 256 o : 19 instructions, sans pile ni appel ; un bloc pris puis rendu : 10 cycles (13 sur Gracemont, 11,6 sur N2), contre glibc 2,2× plus rapide ; le reste : un saut terminal vers le chemin lent | idem |
 
 - Le nombre d'accumulateurs de chaque réduction vient d'`explore` : 4 pour `sum_f32` (latence 2
   du `vaddps`, 2 ports), 6 pour `dot_f32` (latence 4 du FMA), 8 pour `max_f32`.
@@ -6306,6 +6306,37 @@ par `build` et appelée par un harnais lui aussi écrit en cpu-lang, un processu
   par `@data` se décide sur sa valeur, sinon sur son `@branch`.
 - `assert` prend une expression : `assert(sum_u64(T, 4) == 10)`, `assert(F[1] > 2.0)`,
   `assert(ok)` ; un côté calculé passe par une variable du type de l'autre côté.
+
+#### Le tas de garde : `heap_init_guard` (#85)
+
+Étage 3 de #76, comme Electric Fence : dans un test, `heap_init_guard(&h, plafond)` à la place
+de `heap_init` donne un tas de garde. Chaque bloc a ses propres pages, sa fin contre une page
+protégée (`mprotect`) ; un bloc rendu est protégé tout entier et gardé en quarantaine (les 1024
+derniers, les plus anciens rendus au noyau). `std.pool`, `std.arena`, `Vec`... qui prennent ce
+tas en profitent sans rien changer. Le test s'arrête et dit pourquoi :
+
+```
+✘ fuite  (g.cl:28)  fuite : 2 bloc(s) jamais rendu(s) (ligne 9 : 2), tas de garde
+✘ après libération  (g.cl:38)  utilisation après libération : bloc alloué ligne 9, rendu ligne 42, octet 0, tas de garde
+✘ après la fin  (g.cl:46)  accès après la fin d'un bloc de 24 o alloué ligne 49, 0 o plus loin, tas de garde
+✘ deux fois  (g.cl:53)  ligne 58 : double libération d'un bloc alloué ligne 9, déjà rendu ligne 57, tas de garde
+✘ taille  (g.cl:61)  ligne 65 : dealloc de 32 o pour un bloc de 16 o, tas de garde
+```
+
+- **Les fuites** : à la fin de chaque test, les blocs encore alloués, comptés par ligne
+  d'allocation. Pour un `Pool`, `assert(pl.live == 0)` dit la même chose plus tôt, avec son
+  compteur.
+- **La ligne** : `cpu-lang test` écrit `cl_site(ligne)` devant chaque instruction du fichier
+  testé qui appelle (même de loin) `alloc` ou `dealloc` ; le tas la garde avec le bloc. C'est la
+  ligne la plus proche de l'allocation dans le fichier : celle de `alloc` dans `make`, pas celle
+  de l'appel à `make`.
+- **Le binaire de test seulement** : `std.alloc` teste `h.guard` sous `comptime if (CL_TESTING
+  == 1)`, une constante que `cpu-lang test` passe à 1. Ailleurs (`asm`, `sim`, `bench`),
+  `heap_init_guard` est `heap_init` et `alloc` est inchangé : le tas de garde fausserait les
+  mesures (un `mmap` par bloc), il n'est donc jamais là quand on mesure.
+- **Ce qui échappe** : un débordement plus petit que le bourrage d'alignement (le bloc finit à
+  `align_of(T)` près de la page protégée), une lecture avant le début du bloc, une adresse
+  calculée qui tombe dans un autre bloc.
 
 ### Disposition de la mémoire : `cpu-lang layout`
 

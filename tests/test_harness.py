@@ -156,7 +156,17 @@ def test_only_the_harness_names_are_seen_by_the_linker() -> None:
         for line in harness.engine("x86_64", "tests.cl").splitlines()
         if line.strip().startswith(".globl ")
     }
-    assert seen == {"cl_bounds", "cl_lengths", "cl_shape", "cl_misaligned", "cl_place", "cl_main"}
+    assert seen == {
+        "cl_bounds",
+        "cl_lengths",
+        "cl_shape",
+        "cl_misaligned",
+        "cl_place",
+        "cl_main",
+        "cl_site",
+        "cl_guard_alloc",
+        "cl_guard_free",  # the guard heap of std.alloc (#85)
+    }
 
 
 CALLED = """global calls: [u64; 2]

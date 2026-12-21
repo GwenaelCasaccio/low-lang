@@ -132,6 +132,40 @@ The check is written `@branch(check)` in front of its `if`: it is never taken, a
 simulator counts it in `checks_per_iter`, like a bounds check. Under `cpu-lang test`, a failed
 check reports its line.
 
+### Testing with a guard heap
+
+In a test, `heap_init_guard(&h, ceiling)` replaces `heap_init` and gives you a guard heap, in
+the spirit of Electric Fence. Every block gets its own pages, with its end against a protected
+page; a freed block is protected entirely and kept in quarantine. Reading past the end, using a
+block after `dealloc`, freeing it twice or with the wrong size stops the test with the line, and
+a block still allocated when the test ends is reported as a leak, by allocation line.
+
+```cl
+import std.pool
+
+struct Node {
+    v: u64
+}
+
+test "every node is given back" {
+    var h: Heap
+    assert(heap_init_guard(&h, 1 << 24))
+    var pl: Pool
+    pool_init(&pl, &h)
+    var o: Option<ptr<Node>> = pool_alloc(Node, &pl)
+    var n: ptr<Node> = o.Some
+    n[0].v = 1
+    pool_free(Node, &pl, n)
+    pool_release(Node, &pl)
+    assert(pl.live == 0)
+    heap_release(&h)
+}
+```
+
+The guard heap only exists in the binary `cpu-lang test` builds. Everywhere else (`asm`, `sim`,
+`bench`), `heap_init_guard` is `heap_init` and `alloc` is unchanged, so it never skews a
+measurement.
+
 ## std.sort and std.search
 
 ```cl
