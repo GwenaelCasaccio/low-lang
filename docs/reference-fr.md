@@ -4458,6 +4458,52 @@ La vérification est complète : une section critique est lexicale et ne contien
 donc chaque imbrication est visible dans le texte. Sans `lock_order` dans le fichier, seul le
 verrou repris est refusé. Rien ne reste à l'exécution (`guards.py`).
 
+### Qui touche une globale : `local`, `shared`, `frozen` (#89)
+
+L'équivalent de `Send` / `Sync`, pour les globales du fichier. Le **code concurrent** est une
+fonction lancée par `spawn`, le corps d'un `scope` (ses threads tournent à côté), celui d'un
+`parallel for`, et toute fonction du fichier qu'ils appellent.
+
+| Qualificatif | Règle |
+|---|---|
+| aucun (`local`, le défaut) | le code concurrent ne la lit ni ne l'écrit, sauf par une atomique (la case d'un verrou en est une) ; dans un `parallel for`, `g[i]`, i la variable de la boucle, reste permis |
+| `shared global` | atomiques seulement, partout, threads ou pas : `atomic_load`, `atomic_store`, `atomic_add`, `cas`, `atomic_swap` ; son nom seul et `&g[i]` (une adresse) sont refusés |
+| `frozen global` | écrite avant que les threads ne tournent (ou après le scope), lue seulement dans le code concurrent ; aucune atomique ne l'écrit |
+| `guarded_by(m[i])` | sous `lock(m[i])` (voir plus haut), quel que soit le qualificatif |
+
+```
+import std.thread
+
+shared global hits: [u64; 1]
+frozen global step: [u64; 1]
+
+fn count(n: u64) {
+    var k: u64 = step[0]                     // frozen : lue dans un thread
+    for (var i: u64 = 0; i < n; i += 1) {
+        atomic_add(hits[0], k)               // shared : une atomique
+    }
+}
+```
+
+Avec `global hits` et `hits[0] += 1` dans `count`, lancée quatre fois (`racy_by_4`, dans
+tests/test_sharing.py) :
+`count : hits est locale (sans qualificatif) : écrite dans count, lancée en thread ligne 13 ;
+déclare-la shared (atomiques), frozen (lue seulement) ou guarded_by(m[i])`. Pour `shared`, un
+store simple serait vu à moitié ou perdu, un load simple gardé dans un registre ;
+`atomic_store(g[i], v, relaxed)` et `atomic_load(g[i], relaxed)` coûtent un `mov` (un `str`, un
+`ldr`). Un qualificatif sur une `const` ou une `tls var` est refusé. Rien ne reste à
+l'exécution : l'assembleur est celui du programme sans qualificatif (`sharing.py`).
+
+**Un own<T> donné à un thread.** `spawn f(n)`, n un `own<T>` et le paramètre de f un
+`own<T>` : n passe au thread, qui le possède et le libère. Celui qui l'a lancé ne s'en sert plus
+(`n est donné à un thread (spawn, ligne 15) : celui qui l'a lancé ne l'utilise plus`). Le
+prêter à un thread (un paramètre `ptr<T>` ou `ref<T>`, `&n[i]`) est refusé : les deux s'en
+serviraient en même temps, et il pourrait être libéré avant la fin du thread.
+
+**Limites.** Seules les globales du fichier, nommées telles quelles, sont vérifiées : une adresse
+donnée à un thread (`spawn f(&buf[0])`) est un pointeur, que rien ne suit ici. `examples/sharing.cl`
+est `shared_by_4`.
+
 ### Se retrouver : `barrier(b[i], n)`
 
 `examples/barrier.cl` (#198). Les n threads attendent ici que tous soient arrivés. Deux mots :

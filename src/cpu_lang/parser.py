@@ -15,7 +15,7 @@ from lark import Lark, Token, Transformer, v_args
 from lark.exceptions import UnexpectedInput, VisitError
 from lark.tree import Meta
 
-from cpu_lang import guards, variants
+from cpu_lang import guards, sharing, variants
 from cpu_lang import syntax as s
 from cpu_lang.ir import MEMORY_METRICS, Diagnostic
 
@@ -499,6 +499,7 @@ class _ToSyntax(Transformer[Token, s.Module]):
             guards.check(module, self.__dict__.get("held", {}))  # before anything copies the bodies (#87)
             orders = [(i.chain, i.line) for i in items if isinstance(i, _LockOrder)]
             guards.order(orders, self.__dict__.get("nests", []))  # lock_order (#88)
+            sharing.check(module)  # local / shared / frozen (#89)
         except guards.GuardError as e:
             raise ParseError(str(e), e.line, 1) from None
         module.generic_uses = list(getattr(self, "generic_uses", []))
@@ -1352,12 +1353,13 @@ class _ToSyntax(Transformer[Token, s.Module]):
         return s.StrLit(self.ginit_str(meta, ch))
 
     def global_decl(self, meta: Meta, ch: list[Any]) -> s.Global:
-        gkind, name, kind, align_tok, guard, init = ch
+        sharing, gkind, name, kind, align_tok, guard, init = ch
         line = meta.line
         align = _int(align_tok) if align_tok is not None else None
         if align is not None and (align <= 0 or align & (align - 1) or align > 4096):
             raise ParseError(f"'{name}': align {align} : une puissance de 2, au plus 4096", line, meta.column)
-        return dataclasses.replace(self._global(meta, gkind, name, kind, init), align=align, guarded_by=guard)
+        g = self._global(meta, gkind, name, kind, init)
+        return dataclasses.replace(g, align=align, guarded_by=guard, sharing=str(sharing or "local"))
 
     def guard(self, meta: Meta, ch: list[Any]) -> str:
         return str(ch[0])
@@ -1366,7 +1368,7 @@ class _ToSyntax(Transformer[Token, s.Module]):
         """`tls var hits: u64`, `tls var buf: [u8; 64]`: one per thread, in .tbss, zeros at the start
         of each thread (#192)."""
         name, kind, align_tok = ch
-        g = self.global_decl(meta, [Token("GKIND", "global"), name, kind, align_tok, None, None])
+        g = self.global_decl(meta, [None, Token("GKIND", "global"), name, kind, align_tok, None, None])
         return dataclasses.replace(g, tls=True)
 
     def _global(self, meta: Meta, gkind: Token, name: Token, kind: str | None, init: Any) -> s.Global:

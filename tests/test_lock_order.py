@@ -25,7 +25,7 @@ import std.thread
 
 global m: [u64; 1]
 global n: [u64; 1]
-global moved: [u64; 2]
+global moved: [u64; 2] guarded_by(n[0])
 
 lock_order m < n
 
@@ -45,8 +45,14 @@ test "deux threads, les deux verrous dans l'ordre écrit" {
         spawn(stack = 16384) transfer(5000)
         spawn(stack = 16384) transfer(5000)
     }
-    assert(moved[0] == 10000)
-    assert(moved[1] == 20000)
+    var a: u64 = 0
+    var b: u64 = 0
+    lock(n[0]) {
+        a = moved[0]
+        b = moved[1]
+    }
+    assert(a == 10000)
+    assert(b == 20000)
 }
 """
 
