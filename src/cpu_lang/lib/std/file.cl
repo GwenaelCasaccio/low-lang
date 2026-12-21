@@ -18,7 +18,7 @@ const _FILE_FIRST = 65536
 
 // jusqu'à la fin de fd : (octets, longueur) ; (0, erreur) si la lecture échoue
 fn file_read(fd: i32) -> (ptr<u8>, i64) {
-    var none: ptr<u8> = 0
+    var none: ?ptr<u8> = 0
     var cap: u64 = _FILE_FIRST
     var at: i64 = sys_mmap(none, cap, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0)
     if (at < 0) {
@@ -54,7 +54,7 @@ fn file_read(fd: i32) -> (ptr<u8>, i64) {
 }
 
 fn file_map(path: ptr<u8>) -> (ptr<u8>, i64) {
-    var none: ptr<u8> = 0
+    var none: ?ptr<u8> = 0
     var opened: i64 = sys_openat(AT_FDCWD, path, O_RDONLY, 0)
     if (opened < 0) {
         return (none, opened)

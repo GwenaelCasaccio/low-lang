@@ -76,12 +76,12 @@ fn sys_lseek(fd: i32, off: i64, whence: i32) -> i64 for aarch64 {
     return syscall(62, fd, off, whence)
 }
 
-// mmap : l'adresse (un négatif : l'erreur)
-fn sys_mmap(addr: ptr<u8>, n: u64, prot: i32, flags: i32, fd: i32, off: u64) -> i64 for x86_64 {
+// mmap : l'adresse (un négatif : l'erreur) ; addr 0 : au choix du noyau (?ptr, #82)
+fn sys_mmap(addr: ?ptr<u8>, n: u64, prot: i32, flags: i32, fd: i32, off: u64) -> i64 for x86_64 {
     return syscall(9, addr, n, prot, flags, fd, off)
 }
 
-fn sys_mmap(addr: ptr<u8>, n: u64, prot: i32, flags: i32, fd: i32, off: u64) -> i64 for aarch64 {
+fn sys_mmap(addr: ?ptr<u8>, n: u64, prot: i32, flags: i32, fd: i32, off: u64) -> i64 for aarch64 {
     return syscall(222, addr, n, prot, flags, fd, off)
 }
 
@@ -163,11 +163,11 @@ const FUTEX_WAIT = 0
 const FUTEX_WAKE = 1
 const FUTEX_PRIVATE = 128                  // entre les threads d'un processus : sans table partagée
 
-fn sys_futex(addr: ptr<u32>, op: i32, val: u32, timeout: ptr<i64>) -> i64 for x86_64 {
+fn sys_futex(addr: ptr<u32>, op: i32, val: u32, timeout: ?ptr<i64>) -> i64 for x86_64 {
     return syscall(202, addr, op, val, timeout)
 }
 
-fn sys_futex(addr: ptr<u32>, op: i32, val: u32, timeout: ptr<i64>) -> i64 for aarch64 {
+fn sys_futex(addr: ptr<u32>, op: i32, val: u32, timeout: ?ptr<i64>) -> i64 for aarch64 {
     return syscall(98, addr, op, val, timeout)
 }
 

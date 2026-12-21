@@ -121,7 +121,7 @@ fn _map_lane(m: u64) -> u64 for aarch64 {
 fn map_init(comptime K: Hash, comptime V: type, m: ptr<Map<K, V>>) {
     m[0].ctrl = &_MAP_NOTHING[0]
     m[0].over = &_MAP_NOTHING[16]
-    m[0].slots = ptr<MapSlot<K, V>>(0)
+    m[0].slots = ptr<MapSlot<K, V>>(64)  // vide : une adresse alignée jamais lue, pas 0 (ptr<T> n'est jamais nul, #82)
     m[0].mask = 0
     m[0].len = 0
     m[0].left = 0

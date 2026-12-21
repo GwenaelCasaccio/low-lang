@@ -167,7 +167,7 @@ Keeping it in a variable declared outside the block:
 import std.sstack
 
 fn later() -> u8 {
-    var keep: ptr<u8> = ptr<u8>(0)
+    var keep: ?ptr<u8> = 0
     sstack {
         var p: ptr<u8> = sstack_alloc_or_exit(u8, 8)
         keep = p                     // error: 'keep' outlives the block that frees p

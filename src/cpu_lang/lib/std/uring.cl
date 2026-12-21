@@ -87,7 +87,7 @@ fn uring_init(r: mut ptr<Ring>, entries: u32) -> bool {
     if (cq_size > size) {
         size = cq_size
     }
-    var none: ptr<u8> = 0
+    var none: ?ptr<u8> = 0
     var rw: i32 = PROT_READ | PROT_WRITE
     var shared: i32 = MAP_SHARED | MAP_POPULATE
     var ring: i64 = sys_mmap(none, size, rw, shared, i32(fd), 0)

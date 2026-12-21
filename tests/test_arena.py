@@ -24,7 +24,7 @@ import std.arena
 
 struct Node {
     value: u64
-    next: ptr<Node>
+    next: ?ptr<Node>
 }
 
 struct Odd {
@@ -37,7 +37,7 @@ fn build_and_sum(h: ptr<Heap>, n: u64) -> u64 {
     if (arena_init(&ar, h, 1 << 16) == 0) {
         return 0
     }
-    var head: ptr<Node> = ptr<Node>(0)
+    var head: ?ptr<Node> = 0
     var i: u64 = 0
     while (i < n) {
         var o: Option<ptr<Node>> = arena_alloc(Node, &ar, 1)
@@ -51,7 +51,7 @@ fn build_and_sum(h: ptr<Heap>, n: u64) -> u64 {
         i += 1
     }
     var total: u64 = 0
-    var p: ptr<Node> = head
+    var p: ?ptr<Node> = head
     while (p != 0) {
         total += p[0].value
         p = p[0].next

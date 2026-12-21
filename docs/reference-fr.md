@@ -175,7 +175,7 @@ garde environ 47 tours en vol (512 uops dans le ROB) et 15 défauts ensemble, le
 | saut libre | `fin:` puis `jne fin`, `jmp fin` ; `@branch(taken = 5%)` devant un saut conditionnel ; un saut vers un label hors de la boucle la termine |
 | fonction typée | `fn sq(x: f32) -> f32 { return x * x }`, `y = sq(a[i])`, `f(a, n)` : arguments et résultat System V ; `ret` (et `vzeroupper` si des ymm servent) implicites en fin de fonction |
 | appel à la main | `call f` (fonction du même fichier), `push`/`pop`, `ret` |
-| condition | `if (x >= 128) { ... } else { ... }` → `cmp` + saut inverse ; `else if`, `&&`, `\|\|`, `!` ; `@branch(taken = 30%)` ou `@branch(pattern = "TTN")` |
+| condition | `if (x >= 128) { ... } else { ... }` → `cmp` + saut inverse ; `else if`, `&&`, `\|\|`, `!` ; `@branch(taken = 30%)` ou `@branch(pattern = "TTN")` ; `@branch(check)` : une vérification écrite, jamais prise, comptée par `checks_per_iter` |
 | types | `u8 u16 u32 u64 i8 i16 i32 i64 bool f32 f64`, vecteurs `f32x8`..., `ptr<T>` ; conversions `u8(x)`, `f32(i)`, `i64(f)` ; `b = x < y` (setcc) ; `if (b)` |
 | données | `const N = 64`, `const T: [u8; 4] = [1, 2, 3, 4]`, `const MSG = "salut"` (.rodata), `global hits: u64 = 0` (.data/.bss), `var buf: [f32; 64]` (pile) |
 | littéraux | `x * 0.5` (constante en .rodata : `dword`/`qword`, ou le vecteur entier, plié dans l'instruction), `x = 0.0` (vxorps), `puts("texte")` (tableau anonyme, son adresse) |
@@ -1436,6 +1436,92 @@ partagerait.
 `mut` porte seulement sur un pointeur ; une fonction `extern` n'en a pas, puisque rien ne
 vérifierait son corps. Sans `mut`, rien ne change ; un `noalias` écrit à la main reste une
 hypothèse.
+### Propriété linéaire : `own<T>` (#77)
+
+`own<T>` est un pointeur qui possède sa mémoire. Le compilateur vérifie, sur chaque chemin,
+qu'il est consommé **exactement une fois** ; à l'exécution c'est un `ptr<T>`, sans un octet de
+code en plus (`tests/test_own.py` compare l'assembleur des deux versions, sur les deux cibles).
+
+```
+import std.alloc
+
+fn make(h: ptr<Heap>, k: u64) -> own<Node> {
+    var n: own<Node> = alloc_own_or_exit(Node, h, 1)
+    n[0].key = k                       // utilisé comme pointeur : pas consommé
+    return n                           // rendu : consommé (le résultat est own<Node>)
+}
+
+fn f(h: ptr<Heap>) -> u64 {
+    var n: own<Node> = make(h, 7)
+    defer dealloc_own(Node, h, n, 1)   // consommé à chaque sortie
+    return total(n)                    // total(p: ptr<Node>) : un prêt, pas une consommation
+}
+```
+
+**Ce qui consomme** : le passer à un paramètre `own<T>` (`dealloc_own`), le rendre d'une
+fonction qui rend `own<T>`, le ranger dans un champ `own<T>`, le déplacer dans une autre
+variable `own<T>`, `raw(x)` (le pointeur, qui ne possède plus rien), `leak(x)` (gardé exprès
+jusqu'à la fin du processus), ou un `defer` qui fait l'une de ces choses. `own(p)` fait un
+`own<T>` d'un pointeur : le texte dit où commence la propriété. L'indexer, lire un champ, le
+comparer ou le passer à un paramètre `ptr<T>` ne le consomme pas.
+
+**Refusé**, à la compilation :
+
+| | |
+|---|---|
+| pas consommé avant un `return`, la fin, un `break` | `a (déclaré ligne 3) n'est pas consommé avant ce return : fuite` |
+| consommé deux fois | `a est utilisé après avoir été consommé (ligne 4) : utilisation après libération` |
+| `defer dealloc_own(…, a, …)` puis `dealloc_own(…, a, …)` | `double libération` |
+| utilisé après | `utilisation après libération` |
+| consommé dans une branche seulement | `a est consommé dans une branche seulement` |
+| déclaré hors d'une boucle, consommé dedans | `serait consommé à chaque tour` |
+| rangé dans une mémoire qui ne le possède pas (`q[0] = a`, une globale) | `il aurait deux propriétaires ; écris raw(a)` |
+| rendu comme `ptr<T>` | `déclare le résultat own<T>, ou écris raw(a)` |
+
+Un `assert` qui échoue dans un `test` termine son processus : il n'est pas une fuite. Le `?`
+n'est pas suivi : un `own<T>` vivant au moment d'un `?` qui rend n'est pas signalé.
+`std.alloc` donne la paire possédée : `alloc_own_or_exit(T, h, n)` et `dealloc_own(T, h, p, n)`
+(le même code que `alloc_or_exit` et `dealloc`). Vérifié sur les fonctions telles qu'écrites
+(`owns.py`), puis `own<` devient `ptr<`.
+
+### Références de second ordre : `ref<T>` (#79)
+
+`ref<T>` est un prêt : un paramètre ou une variable locale qui s'indexe, se compare ou se passe
+à un autre paramètre `ref<T>`, mais qui ne se garde jamais. Sans annotation de durée de vie :
+la référence ne sort pas de là où elle est née. À l'exécution, un `ptr<T>`, le même assembleur.
+
+```
+fn scale(dst: mut ref<f32>, src: ref<f32>, n: u64) { ... }   // # dst : noalias, déduit de mut
+
+fn first(p: ref<u64>) -> u64 {
+    return p[0]
+}
+
+fn lend(h: ptr<Heap>) -> u64 {
+    var x: own<u64> = alloc_own_or_exit(u64, h, 1)
+    var r: ref<u64> = x                  // r prête ce que possède x
+    var k: u64 = first(r) + first(x)     // x prêté à un paramètre ref<u64> : pas consommé
+    dealloc_own(u64, h, x, 1)            // r ne sert plus : x peut partir
+    return k
+}
+```
+
+**Refusé**, à la compilation :
+
+| | |
+|---|---|
+| rangée en mémoire ou dans une globale (`q[0] = r`) | `r est une référence (ref<T>) : rangée dans q[0], elle survivrait au prêt` |
+| rendue, ou un résultat `-> ref<T>` | `rendue` ; `une référence (ref<T>) ne se rend pas` |
+| copiée dans une variable d'un autre type | `copiée dans 'p'` |
+| passée à un paramètre qui n'est pas `ref<T>` | `passée à keep (ptr<u64>), qui pourrait la garder` |
+| un champ de struct ou une globale `ref<T>` | `ne se range pas dans une struct` |
+| utilisée après la consommation de l'`own<T>` qu'elle prête | `un objet ne se libère pas tant qu'une référence vers lui sert encore` |
+| un `own<T>` prêté et consommé par le même appel | `libéré pendant un prêt` |
+
+`mut ref<T>` est exclusive : effacée en `mut ptr<T>`, elle passe par les emprunts légers
+(ci-dessus) : chaque appel prouve qu'aucun autre argument ne partage sa mémoire, et la fonction
+reçoit `noalias`, déduit et annoncé dans l'assembleur. Vérifié par `owns.py`, avec `own<T>`.
+
 ### Générateurs : `gen fn`, `yield`, `for (x in g(...))`
 
 Un générateur rend ses valeurs une à une par `yield`. Il n'y a ni async ni ordonnanceur : il
@@ -2602,8 +2688,8 @@ $ cpu-lang explore examples/gemm.cl -f kernel --set MR=2,4,6,8 --set NR=2,3 --pe
 
 ### Une adresse locale ne sort pas de sa fonction
 
-Un tableau local, une struct locale ou `&x` vivent dans le cadre, rendu au retour. Les renvoyer est
-une erreur, sur les deux cibles :
+Un tableau local, une struct locale ou `&x` vivent dans le cadre, rendu au retour. Les renvoyer ou
+les ranger hors du cadre est une erreur, sur les deux cibles :
 
 ```
 fn f(i: u64) -> ptr<u64> {
@@ -2617,9 +2703,102 @@ Le compilateur suit l'adresse (`frames.py`) à travers une variable, une tranche
 champ d'une struct locale, et les appels : il sait de quels paramètres vient le résultat de chaque
 fonction, donc `return id(&t[0])` est refusé aussi. Un `return tail g(&t[0])` l'est pour la même
 raison. L'ordre des instructions n'est pas suivi : un pointeur qui reçoit une adresse locale quelque
-part la porte partout. Ce qui échappe encore : une adresse rangée en mémoire (dans une globale,
-à travers un pointeur), recalculée depuis une variable `u64`, ou rendue par une fonction externe ou
-un appel indirect.
+part la porte partout.
+
+La ranger là où elle survivrait au cadre est aussi une erreur (#80) : dans une globale, ou à travers
+un pointeur qui peut sortir du cadre (un paramètre, de la mémoire prise à un tas, un pointeur
+d'origine inconnue), directement, à travers une variable, un appel (`id(&t[0])`) ou le champ d'une
+struct locale qui la garde (`r[0] = w`) :
+
+```
+fn f(out: ptr<ptr<u64>>) {
+    var t: [u64; 4]
+    out[0] = &t[1]    // erreur : f range une adresse locale (&t[1]) dans la mémoire que pointe le paramètre out
+}
+```
+
+La garder dans une variable, un tableau ou une struct locale, ou à travers un pointeur qui ne
+désigne que le cadre (`p = &keep[0]`, puis `p[1] = &t[3]`) reste permis. Ce qui échappe encore :
+une adresse relue depuis la mémoire, recalculée depuis une variable `u64`, ou rendue par une
+fonction externe ou un appel indirect.
+
+### Un tableau ou une struct locale est écrit avant d'être lu
+
+Une struct ou un tableau local vaut ce qu'il restait sur la pile tant que rien n'y est rangé. Le
+lire d'abord est une erreur, à la compilation, sans instruction en plus (`inits.py`, #81) :
+
+```
+struct P {
+    x: u64
+    y: u64
+}
+
+fn f(n: u64) -> u64 {
+    var p: P
+    if (n > 3) {
+        p.x = n
+    }
+    return p.x    // erreur : p.x est lu sans avoir été écrit sur tous les chemins avant
+}
+```
+
+- **Une struct** : chaque champ est écrit sur tous les chemins avant d'être lu. `p.x = 1` écrit
+  x, `p.q.a = 1` écrit q, `p = q` et `var p: P = f()` les écrivent tous. Un `if` sans `else`, une
+  boucle qui peut ne pas tourner, un bras de `match` : ce qu'un chemin n'écrit pas n'est pas écrit
+  après eux.
+- **Un tableau** : une lecture de `t[i]` demande qu'un élément ait été écrit sur un chemin avant
+  elle (les indices ne sont pas suivis : `t[0] = 1` puis `t[3]` passe), ou plus loin dans la même
+  boucle (pour le tour suivant). Un champ écrit à travers un élément (`p.data[i] = v`) suit la
+  même règle.
+- **L'adresse donnée** (`&p`, `&t[2]`, `p` ou `t` passés entiers, une tranche `t[0..n]`) vaut
+  écriture : l'appelé peut la remplir. Une étiquette aussi (un `goto` peut venir de partout), et
+  une instruction d'assembleur qui nomme la variable.
+
+Une union (`Option`, `Result`) n'est pas suivie : ses variantes partagent une place. Un scalaire
+lu avant d'être écrit reste l'avertissement des registres (`'x' est lu avant d'avoir reçu une
+valeur`).
+
+### `?ptr<T>` : un pointeur qui peut être nul, testé avant usage
+
+Un `ptr<T>` n'est jamais nul, autant que le texte permet de le voir : écrire `0` ou `ptr<T>(0)`
+dans une variable, un champ, un paramètre ou un résultat `ptr<T>` est une erreur. Un pointeur
+qui peut manquer le dit dans son type, `?ptr<T>` : 8 octets, un registre, 0 pour « aucun »
+(`nulls.py`, #82).
+
+```
+struct Node {
+    value: u64
+    next: ?ptr<Node>
+}
+
+fn sum(p: ?ptr<Node>) -> u64 {
+    var s: u64 = 0
+    while (p != 0) {         // le test écrit : p est un ptr<Node> dans la boucle
+        s += p[0].value
+        p = p[0].next        // de nouveau un ?ptr, testé au tour suivant
+    }
+    return s
+}
+```
+
+- **Avant un test écrit**, un `?ptr<T>` ne s'indexe pas (`p[i]`, `p[0].next`) et ne va pas où
+  un `ptr<T>` ou une `slice<T>` est attendu (variable, champ, paramètre, résultat, `ptr<U>(p)`).
+  Le test : `if (p != 0) { ... }`, `while (p != 0)`, la droite de `p != 0 && ...`, ou une sortie
+  `if (p == 0) { return ... }` ; `u64(p) != 0` aussi. C'est le seul coût (`test` + `jcc`), et il
+  est écrit.
+- **Seule une variable** est tenue pour testée, jamais un champ (il peut changer entre deux
+  lectures : le ranger dans une variable) ; ni une variable dont l'adresse est prise.
+- **0 écrit** (`0`, `ptr<T>(0)`) ne va que là où un `?ptr<T>` est attendu. Un conteneur vide
+  garde une adresse alignée qu'il ne lit jamais (`ptr<T>(align_of(T))`, comme
+  `NonNull::dangling` de Rust) : `Vec`, `Map`, `Deque`, `Bitset`, `Heap`, `Arena`,
+  `SmallString` dans la std. `sys_mmap(addr: ?ptr<u8>, ...)` et le `timeout` de `sys_futex`
+  sont des `?ptr`.
+- **Ce qui n'est pas suivi** : un `ptr<T>` fait d'un nombre à l'exécution (`ptr<T>(m)` après
+  `sys_mmap`, la réponse du noyau se teste là où elle est lue), les résultats multiples
+  (`return (p, n)`), une fonction externe.
+
+Vérifié sur les fonctions et les tests écrits, puis `?ptr<T>` devient `ptr<T>` partout : même
+disposition, même assembleur.
 
 ### `return tail f(x)` : l'appel terminal, écrit et vérifié
 
@@ -5779,6 +5958,7 @@ coût par élément, pour le P-core et pour l'E-core**, vérifiés par
 | `std.bitset` | `Bitset` : `bitset_init(&b, &h, bits)`, `bitset_set`, `_clear`, `_flip`, `_has`, `bitset_next(&b, i)`, `bitset_count`, `bitset_and`, `_or`, `_xor`, `_minus` (sur place), `for (i in bitset_each(&b))` |
 | `std.file` | `file_map(chemin)`, `file_read(fd)` (→ `(octets, longueur)`, un 0 après ; une longueur négative est l'erreur du noyau), `file_unmap` : un fichier entier, sans la libc | `mmap` : rien n'est copié | idem |
 | `std.pool` | `Pool`, `pool_init(&pl, &h)`, `pool_alloc(T, &pl)` (→ `Option<ptr<T>>`), `pool_free(T, &pl, p)`, `pool_live`, `pool_release` : objets d'un type, libérables un par un (liste libre), sur un tas de `std.alloc` | réutiliser : 1 lecture + 1 écriture ; libérer : 4 instructions | idem |
+| `std.handle` | `Slots<T>`, `Handle<T>`, `slots_init(T, &s, &h, cap)`, `slot_new(T, &s, &k)` (→ `bool`), `slot_get(T, &s, k)` (→ `ptr<T>`, piège si libérée), `slot_alive`, `slot_free(T, &s, k)`, `slots_live`, `slots_free` : poignées générationnelles, indice et génération sur 32 bits (#83) | un accès : 2 lectures + `cmp` + `jne` (`@branch(check)`, compté par `checks_per_iter`) | idem |
 | `std.str` | `str_len`, `str_eq`, `str_hash` (FNV-1a), `str_find`, `str_parse_u64`, `str_copy`, `str_concat`, `str_from_u64`, `str_print` : des `slice<u8>` | `str_hash` 4 c/octet (dépendances) ; `str_find` 2 c, `str_eq` 2,5 c / 32 octets | 6 ; `str_find` 3, `str_eq` 3,5 / 32 |
 | `std.text` | `text_find(s, quoi)` (une sous-chaîne), `text_starts_with`, `text_ends_with`, `text_trim` ; les générateurs `text_split(s, c)` et `text_lines(s)`. Rien n'est copié : les morceaux sont des tranches de `s` (#285) | 32 octets par bloc | 32 octets par bloc |
 | `std.int` | `checked_*`, `saturating_*`, `wrapping_*` (`add`, `sub`, `mul`), `clz`, `ctz`, `rotl`, `rotr`, `bswap`, `bit_reverse`, pour tout entier de 8 à 64 bits (#288) | scalaire | scalaire |
@@ -5846,6 +6026,37 @@ coût par élément, pour le P-core et pour l'E-core**, vérifiés par
   Le chemin rapide fait une douzaine d'instructions, sans appel, que le simulateur suit. Les objets se suivent en mémoire dans l'ordre
   d'allocation : une liste construite d'un trait se parcourt comme un tableau, et le
   préchargeur le voit. `arena_reset` libère tout d'un coup ; pas de libération individuelle.
+
+  **Régions** (#78) : ce qu'une arène donne meurt avec `arena_reset`, vérifié à la compilation,
+  sans coût (`regions.py`).
+  - **La région** : une `Arena` locale ou globale (un tableau d'arènes compte pour une), ou un
+    paramètre `ptr<Arena>`, l'arène de l'appelant.
+  - **Ce qui lui appartient**, sans annotation : ce que rend `arena_alloc(T, &ar, n)`, ou toute
+    fonction à qui on donne `&ar` et qui rend un pointeur (`push(&ar, head, v)`), puis ce qui le
+    reçoit (variable, `Option`, tranche) et les pointeurs lus dans ses objets (`n[0].next`).
+  - **Mort après** `arena_reset(&ar)`, `arena_free(&ar)`, `arena_init(&ar, …)`, ou l'appel
+    d'une fonction qui en fait un sur son paramètre : le lire, écrire à travers, le comparer ou
+    le passer est une erreur, jusqu'à ce que la variable reçoive une nouvelle valeur. L'ordre est
+    celui des instructions ; les deux côtés d'un `if` et les tours d'une boucle se rejoignent (la
+    remise à zéro d'un côté compte), un côté qui sort (`return`, `break`) ne compte pas.
+
+    ```
+    var head: ptr<Node> = push(&ar, ptr<Node>(0), 1)
+    arena_reset(&ar)
+    return head[0].value   // erreur : 'head' pointe dans l'arène ar, remise à zéro par arena_reset ligne …
+    ```
+  - **Rangé** seulement dans un objet de la même arène (listes, arbres, graphes). Dans une
+    globale, un objet d'une autre arène ou une mémoire d'origine inconnue (ce que pointe un
+    paramètre, le tas), il survivrait à la remise à zéro : erreur. Un tableau local le garde
+    comme une variable.
+  - **Rendu** : une fonction rend un pointeur de l'arène de son paramètre (l'appelant le suit),
+    jamais d'une arène locale.
+  - **Écrit** : `ptr<Node in ar>`, `slice<u8 in ar>`, `Option<ptr<Node in ar>>`, pour une
+    variable, un paramètre (`ar` un autre paramètre, ou une arène globale) ou le résultat. Ce qui
+    est reçu doit venir de `ar` ; à l'appel, `ar` est l'arène passée pour ce paramètre. Puis
+    `in ar` est effacé des types : le même assembleur qu'avec `ptr<Node>`.
+  - **Non suivi** : un pointeur converti en `u64` puis reconverti, gardé dans une struct autre
+    qu'`Option` ou une tranche, ou rangé par une fonction qui l'a reçu en paramètre sans `in ar`.
 - **Seconde pile** (`std.sstack`, #370) : une pile par thread pour les données seulement, comme
   la *secondary stack* d'Ada / GNAT. `sstack { … }` marque son sommet à l'entrée et le remet à
   chaque sortie du bloc : sa fin, un `return`, un `break` (une marque prise, puis un `defer`
@@ -6023,6 +6234,26 @@ coût par élément, pour le P-core et pour l'E-core**, vérifiés par
 - **Appel terminal** : après `return f(x)`, ou `f(x)` suivi de `return`, la fonction ne relit
   rien ; aucune variable n'a donc à survivre à cet appel, même si elle est relue plus bas
   sur l'autre branche d'un `if`. C'est ce qui garde un chemin rapide sans sauvegarde de registres.
+- **Poignées générationnelles** (`std.handle`, #83) : pour les objets à durée de vie longue et
+  imprévisible, là où l'analyse statique ne prouve rien. Une `Handle<T>` tient dans 8 octets :
+  l'indice de la place (`index: u32`) et sa génération (`gen: u32`). `slot_get(Node, &s, k)`
+  compare la génération de la poignée à celle de la place, `cmp` + `jne` vers un piège rangé
+  après la fonction ; `slot_free` avance la génération, et toute poignée plus ancienne tombe
+  dans le piège (une utilisation après libération, une double libération). Le test est écrit
+  `@branch(check)` devant le `if` : jamais pris, compté par `checks_per_iter` comme un test de
+  bornes, vu par le simulateur ; sous `cpu-lang test`, le piège dit la ligne
+  (« vérification écrite en échec (@branch(check)) »). Les places ne bougent pas (capacité fixée
+  à `slots_init`) ; une place arrivée à la génération 2^32 - 1 n'est plus reprise.
+
+  ```
+  import std.handle
+  var s: Slots<Node>
+  slots_init(Node, &s, &h, 1024)
+  var k: Handle<Node>
+  if (slot_new(Node, &s, &k) == 0) { ... }    // plein
+  var n: ptr<Node> = slot_get(Node, &s, k)    // mov, mov, cmp, jne : un test par accès
+  slot_free(Node, &s, k)
+  ```
 - **Pool** (`std.pool`) : la libération un par un, d'objets d'un type, sans calculer de
   classe. `pool_init(&pl, &h)` sur un tas de `std.alloc`, puis `pool_alloc(Node, &pl)` (un
   `Option<ptr<Node>>`) et `pool_free(Node, &pl, n)`. Un bloc libéré garde dans ses 8 premiers
@@ -6858,6 +7089,10 @@ src/cpu_lang/
   (`@branch(taken = 0.01)`), niches montrées par `layout` (#62)
 - [x] Emprunts légers : `dst: mut ptr<f32>`, `noalias` déduit et annoncé, double emprunt et emprunt
   non prouvé refusés à l'appel, rien ne s'échappe (#63)
+- [x] Propriété linéaire `own<T>` : consommé une fois sur chaque chemin (fuite, double libération,
+  utilisation après refusées), `raw` / `leak` écrits, le même assembleur que `ptr<T>` (#77)
+- [x] Références de second ordre `ref<T>` : ni rangées ni rendues, pas de libération pendant un
+  prêt, `mut ref<T>` exclusive d'où `noalias` déduit (#79)
 - [x] Générateurs sans pile (#65) : `gen fn`, `yield`, `for (x in g(...))` fusionné (le coût de la
   boucle écrite à la main), `next(&g)` par une machine à états, frame chez l'appelant montrée par
   `layout` (`docs/conception-coroutines.md`)

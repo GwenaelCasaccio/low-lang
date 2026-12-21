@@ -673,10 +673,10 @@ frees them all at once.
 ```cl
 import std.arena
 
-struct Node { value: u64, next: ptr<Node> }
+struct Node { value: u64, next: ?ptr<Node> }    // ?ptr: may be 0, the end of the list
 
-fn build_list(ar: ptr<Arena>, n: u64) -> ptr<Node> {
-    var head: ptr<Node> = ptr<Node>(0)
+fn build_list(ar: ptr<Arena>, n: u64) -> ?ptr<Node> {
+    var head: ?ptr<Node> = 0
     var i: u64 = 0
     while (i < n) {
         var o: Option<ptr<Node>> = arena_alloc(Node, ar, 1)
@@ -692,9 +692,9 @@ fn build_list(ar: ptr<Arena>, n: u64) -> ptr<Node> {
     return head
 }
 
-fn sum_list(p: ptr<Node>) -> u64 {
+fn sum_list(p: ?ptr<Node>) -> u64 {
     var s: u64 = 0
-    while (u64(p) != 0) {
+    while (p != 0) {                 // the written test: p is a ptr<Node> inside
         s += p[0].value
         p = p[0].next
     }
@@ -706,7 +706,7 @@ test "an arena: many small objects, one free" {
     assert(heap_init(&h, 1 << 20))
     var ar: Arena
     assert(arena_init(&ar, &h, 4096))
-    var list: ptr<Node> = build_list(&ar, 100)
+    var list: ?ptr<Node> = build_list(&ar, 100)
     assert(sum_list(list) == 4950)
     assert(ar.used == 1600)
     build_list(&ar, 1000)
@@ -724,6 +724,60 @@ The second `build_list` stops when the arena is full, after exactly 4096 bytes: 
 `sum_list` walks them almost like an array, and the hardware prefetcher can follow along.
 `std.pool` (objects of one type, freed one by one) and `std.array`'s `Vec<T>` are built on
 the same heaps (chapter 12).
+
+### Regions: an arena's pointers die with `arena_reset`
+
+The compiler tracks which arena each pointer comes from (`regions.py`). A pointer belongs to
+an arena when `arena_alloc(T, &ar, n)` made it, or when a function that was given `&ar`
+returned it (`build_list(&ar, 100)` above). Copies of it, and pointers read from its objects
+(`p[0].next`), belong to the same arena. After `arena_reset(&ar)` or `arena_free(&ar)`, using
+one of them is a compile error:
+
+```cl-error
+import std.arena
+
+struct Node { value: u64, next: ptr<Node> }
+
+fn first(ar: ptr<Arena>) -> ptr<Node> {
+    var o: Option<ptr<Node>> = arena_alloc(Node, ar, 1)
+    var n: ptr<Node> = o.Some
+    n[0].value = 1
+    n[0].next = ptr<Node>(0)
+    return n
+}
+
+fn stale(h: ptr<Heap>) -> u64 {
+    var ar: Arena
+    arena_init(&ar, h, 4096)
+    var n: ptr<Node> = first(&ar)
+    arena_reset(&ar)
+    return n[0].value
+}
+```
+
+```text
+erreur: stale : 'n' pointe dans l'arène ar, remise à zéro par arena_reset ligne 17 : sa
+mémoire est rendue, ne t'en sers plus (donne-lui une nouvelle valeur)
+```
+
+("'n' points into arena ar, reset by arena_reset on line 17: its memory is given back, don't
+use it any more.") A pointer of an arena may only be stored in an object of the same arena,
+which is how lists and trees are built. Storing it in a global, in another arena's object or
+in memory of unknown origin is an error, and so is returning a pointer of a local arena. You
+can also write the arena in the type, `ptr<Node in ar>`, for a variable, a parameter or a
+result. The compiler checks it and then erases it: the assembly is the same as with
+`ptr<Node>`.
+
+```cl
+import std.arena
+
+struct Node { value: u64, next: ptr<Node> }
+
+fn link(ar: ptr<Arena>, n: ptr<Node in ar>, m: ptr<Node in ar>) -> ptr<Node in ar> {
+    n[0].next = m
+    return n
+}
+```
 
 ## `mut` borrows: deduced `noalias`
 
@@ -869,8 +923,190 @@ fn f(i: u64) -> slice<u64> {
 }
 ```
 
-This is a cheap check, not a full proof. An address stored into memory (a global, through a
-pointer), rebuilt from a `u64`, or returned by an external function or an indirect call is
-not followed.
+Storing a local address where it would outlive the frame is an error too: in a global, or
+through a pointer that may point outside the frame (a parameter, heap memory, a pointer of
+unknown origin):
+
+```cl-error
+fn remember(out: ptr<ptr<u64>>) {
+    var t: [u64; 4]
+    out[0] = &t[1]
+}
+```
+
+```text
+erreur: remember range une adresse locale (&t[1]) dans la mémoire que pointe le paramètre
+out (celle de l'appelant) : t est dans son cadre, rendu au retour, et l'adresse y
+survivrait. Garde-la dans une variable ou un tableau local, ou prends la mémoire à un tas
+```
+
+("remember stores a local address into the memory its parameter out points to.") Keeping it
+in a local variable, a local array or struct, or through a pointer into the frame is fine.
+
+This is a cheap check, not a full proof. An address loaded back from memory, rebuilt from a
+`u64`, or returned by an external function or an indirect call is not followed.
+
+## Ownership: `own<T>`
+
+An `own<T>` is a pointer that owns its memory. The compiler checks that it is consumed
+**exactly once** on every path. At run time it is a plain `ptr<T>`: not one byte more.
+
+```cl
+import std.alloc
+
+struct Node {
+    key: u64
+    next: own<Node>
+}
+
+fn make(h: ptr<Heap>, k: u64) -> own<Node> {
+    var n: own<Node> = alloc_own_or_exit(Node, h, 1)
+    n[0].key = k              // used as a pointer: not consumed
+    return n                  // returned as own<Node>: consumed
+}
+
+fn key_of(n: ptr<Node>) -> u64 {
+    return n[0].key
+}
+
+test "owned" {
+    var h: Heap
+    heap_init(&h, 1 << 20)
+    var n: own<Node> = make(&h, 7)
+    defer dealloc_own(Node, &h, n, 1)    // consumed at each exit
+    assert(key_of(n) == 7)               // lent to a ptr<Node> parameter: not consumed
+}
+```
+
+A value is consumed by an `own<T>` parameter, a `return` from a function that returns
+`own<T>`, an `own<T>` field, a move into another `own<T>` variable, `raw(x)` (a plain pointer
+that owns nothing), `leak(x)` (kept on purpose), or a `defer` that does one of these. `own(p)`
+turns a pointer into an owner. Forgetting it is a leak, consuming it twice is a double free,
+and using it afterwards is a use after free. All three are compile errors:
+
+```cl-error
+import std.alloc
+
+fn f(h: ptr<Heap>) -> u64 {
+    var a: own<u64> = alloc_own_or_exit(u64, h, 1)
+    dealloc_own(u64, h, a, 1)
+    return a[0]
+}
+```
+
+```text
+erreur: f : a est utilisé après avoir été consommé (ligne 5) : utilisation après libération
+```
+
+Consuming it in one branch only, or inside a loop when it was declared outside, is refused
+too, and so is storing it where nothing owns it (`q[0] = a`): write `raw(a)` to say it is no
+longer owned.
+
+## References: `ref<T>`
+
+A `ref<T>` is a loan. It can be indexed, compared, or passed to another `ref<T>` parameter, but
+it is never kept: it cannot be stored in memory, a global or a struct, returned, or passed to a
+parameter that is not a `ref<T>`. No lifetime annotations are needed, because a reference never
+leaves the place it was made. A `mut ref<T>` is exclusive, so the compiler deduces `noalias`
+for it, exactly like a `mut ptr<T>`:
+
+```cl
+fn scale(dst: mut ref<f32>, src: ref<f32>, n: u64) {
+    for (var i: u64 = 0; i < n; i += 1) {
+        dst[i] = src[i] * 2.0
+    }
+}
+```
+
+While a reference made from an `own<T>` still serves, the owner cannot be freed:
+
+```cl-error
+import std.alloc
+
+fn first(p: ref<u64>) -> u64 {
+    return p[0]
+}
+
+fn f(h: ptr<Heap>) -> u64 {
+    var x: own<u64> = alloc_own_or_exit(u64, h, 1)
+    var r: ref<u64> = x
+    dealloc_own(u64, h, x, 1)
+    return first(r)
+}
+```
+
+```text
+erreur: f : r prête x, consommé ligne 10 : un objet ne se libère pas tant qu'une référence vers lui sert encore
+```
+
+At run time a `ref<T>` is a plain pointer: the same assembly as `ptr<T>`.
+
+## A local array or struct is written before it is read
+
+A local array or struct holds whatever was on the stack until something is stored in it.
+Reading it first is an error, checked at compile time, with no instruction added:
+
+```cl-error
+struct P {
+    x: u64
+    y: u64
+}
+
+fn f(n: u64) -> u64 {
+    var p: P
+    if (n > 3) {
+        p.x = n
+    }
+    return p.x
+}
+```
+
+```text
+erreur: p.x est lu sans avoir été écrit sur tous les chemins avant (var p: P, ligne 7)
+```
+
+("p.x is read without having been written on every path before.") A field must be written on
+**every** path: an `if` without `else`, a loop that may not run, one arm of a `match` are not
+enough. Write it on both sides, or before:
+
+```cl
+struct P {
+    x: u64
+    y: u64
+}
+
+fn f(n: u64) -> u64 {
+    var p: P
+    p.x = 1
+    if (n > 3) {
+        p.x = n
+    }
+    p.y = p.x * 2
+    return p.y
+}
+```
+
+An array is looser, since indices are not followed: some element must be written on some path
+before the read, or later in the same loop (for the next turn). A loop that fills it is enough:
+
+```cl
+fn squares(k: u64) -> u64 {
+    var t: [u64; 8]
+    for (var i: u64 = 0; i < 8; i += 1) {
+        t[i] = i * i
+    }
+    return t[k & 7]
+}
+```
+
+```cl-error
+fn f(k: u64) -> u64 {
+    var t: [u64; 8]
+    return t[k & 7]
+}
+```
+
+Giving the address away (`&p`, `fill(t, 8)`, a slice `t[0..n]`) counts as a write: the callee
+may fill it. A field written through an element (`p.data[i] = v`) follows the array rule.
 
 Next: [6. Types for safety](06-types-for-safety.md)

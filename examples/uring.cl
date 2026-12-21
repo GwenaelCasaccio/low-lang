@@ -126,7 +126,7 @@ fn main(argc: i32, argv: ptr<ptr<u8>>) -> i32 {
         var said3: bool = eprint("uring : un morceau de 1 à 1048576 octets\n")
         return 1
     }
-    var none: ptr<u8> = 0
+    var none: ?ptr<u8> = 0
     var mem: i64 = sys_mmap(none, READERS * chunk, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0)
     if (mem < 0) {
         return 2
