@@ -100,7 +100,7 @@ fn cl_lengths(line: u64, first: u64, other: u64) {
 }
 
 // une longueur qu'un itérateur demande (1 : chunks sans reste, 2 : la place de compact), ou 3 :
-// match assume, une valeur sans bras
+// match assume, une valeur sans bras ; 4 : une vérification écrite (@branch(check), std.handle)
 fn cl_shape(line: u64, what: u64, a: u64, b: u64) {
     _report("shape", 4, line, what, a, b)
     _stop(6)
