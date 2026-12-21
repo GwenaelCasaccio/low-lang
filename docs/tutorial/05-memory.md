@@ -873,4 +873,60 @@ This is a cheap check, not a full proof. An address stored into memory (a global
 pointer), rebuilt from a `u64`, or returned by an external function or an indirect call is
 not followed.
 
+## Ownership: `own<T>`
+
+An `own<T>` is a pointer that owns its memory. The compiler checks that it is consumed
+**exactly once** on every path. At run time it is a plain `ptr<T>`: not one byte more.
+
+```cl
+import std.alloc
+
+struct Node {
+    key: u64
+    next: own<Node>
+}
+
+fn make(h: ptr<Heap>, k: u64) -> own<Node> {
+    var n: own<Node> = alloc_own_or_exit(Node, h, 1)
+    n[0].key = k              // used as a pointer: not consumed
+    return n                  // returned as own<Node>: consumed
+}
+
+fn key_of(n: ptr<Node>) -> u64 {
+    return n[0].key
+}
+
+test "owned" {
+    var h: Heap
+    heap_init(&h, 1 << 20)
+    var n: own<Node> = make(&h, 7)
+    defer dealloc_own(Node, &h, n, 1)    // consumed at each exit
+    assert(key_of(n) == 7)               // lent to a ptr<Node> parameter: not consumed
+}
+```
+
+A value is consumed by an `own<T>` parameter, a `return` from a function that returns
+`own<T>`, an `own<T>` field, a move into another `own<T>` variable, `raw(x)` (a plain pointer
+that owns nothing), `leak(x)` (kept on purpose), or a `defer` that does one of these. `own(p)`
+turns a pointer into an owner. Forgetting it is a leak, consuming it twice is a double free,
+and using it afterwards is a use after free. All three are compile errors:
+
+```cl-error
+import std.alloc
+
+fn f(h: ptr<Heap>) -> u64 {
+    var a: own<u64> = alloc_own_or_exit(u64, h, 1)
+    dealloc_own(u64, h, a, 1)
+    return a[0]
+}
+```
+
+```text
+erreur: f : a est utilisé après avoir été consommé (ligne 5) : utilisation après libération
+```
+
+Consuming it in one branch only, or inside a loop when it was declared outside, is refused
+too, and so is storing it where nothing owns it (`q[0] = a`): write `raw(a)` to say it is no
+longer owned.
+
 Next: [6. Types for safety](06-types-for-safety.md)
