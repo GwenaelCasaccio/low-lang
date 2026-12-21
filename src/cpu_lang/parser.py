@@ -112,6 +112,14 @@ class _Variadic:
 
 
 @dataclass(frozen=True)
+class _LockOrder:
+    """`lock_order m < n[0]`: the locks, in the order they are taken (guards.py, #88)."""
+
+    chain: tuple[str, ...]
+    line: int
+
+
+@dataclass(frozen=True)
 class _Import:
     name: str
     line: int
@@ -489,6 +497,8 @@ class _ToSyntax(Transformer[Token, s.Module]):
         module = self._module(items)
         try:
             guards.check(module, self.__dict__.get("held", {}))  # before anything copies the bodies (#87)
+            orders = [(i.chain, i.line) for i in items if isinstance(i, _LockOrder)]
+            guards.order(orders, self.__dict__.get("nests", []))  # lock_order (#88)
         except guards.GuardError as e:
             raise ParseError(str(e), e.line, 1) from None
         module.generic_uses = list(getattr(self, "generic_uses", []))
@@ -535,6 +545,8 @@ class _ToSyntax(Transformer[Token, s.Module]):
                 module.interfaces.append(item)
             elif isinstance(item, s.Impl):
                 module.impls.append(item)
+            elif isinstance(item, _LockOrder):
+                continue  # checked by guards.order, in start
             else:
                 target, module.uarch = item
                 module.target = target or module.target  # `uarch golden_cove` alone: the ISA left open
@@ -795,7 +807,24 @@ class _ToSyntax(Transformer[Token, s.Module]):
         mode, body = ch
         return [s.BoundsMode(_bounds_mode(mode, meta), meta.line), *body, s.BoundsMode("end", meta.line)]
 
+    def lock_order_decl(self, meta: Meta, ch: list[Any]) -> _LockOrder:
+        if any(isinstance(c, Token) and c.type == "CMPOP" and str(c) != "<" for c in ch):
+            msg = "lock_order a < b < c : seulement <, dans l'ordre où ils se prennent"
+            raise ParseError(msg, meta.line, meta.column)
+        return _LockOrder(tuple(str(c) for c in ch if not (isinstance(c, Token) and c.type == "CMPOP")), meta.line)
+
     def lock_stmt(self, meta: Meta, ch: list[Any]) -> list[s.Stmt]:
+        out = self._lock(meta, ch)
+        cell, body = str(ch[0]), ch[2][0]
+        locks = self.__dict__.setdefault("locks", {})  # the first statement of each lock: its cell, its line
+        nests = self.__dict__.setdefault("nests", [])  # (held, taken inside it, line) for guards.order
+        for inner in guards.statements(body):
+            if (taken := locks.get(id(inner))) is not None:
+                nests.append((cell, *taken))
+        locks[id(out[0])] = (cell, meta.line)
+        return out
+
+    def _lock(self, meta: Meta, ch: list[Any]) -> list[s.Stmt]:
         """lock(m[i]) { body }: take the lock (a cas from 0 to 1, acquire; on failure, wait with
         pause() for a relaxed load to read 0, then try again: test and test-and-set), the body,
         give it back (a release store of 0). The waiting core reads its own copy of the line

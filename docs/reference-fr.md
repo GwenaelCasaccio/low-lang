@@ -4423,6 +4423,41 @@ que les verrous ne deviennent des atomiques. Rien ne reste à l'exécution : l'a
 celui du programme sans `guarded_by`. Seules les globales du fichier sont gardées : un champ de
 struct, ou une globale importée lue depuis un autre fichier, ne l'est pas.
 
+### Ordre des verrous : `lock_order m < n` (#88)
+
+Deux threads qui prennent deux verrous dans un ordre opposé peuvent s'attendre l'un l'autre
+pour toujours. `lock_order m < n`, au niveau du fichier, dit l'ordre : m d'abord, n ensuite.
+Prendre m pendant que n est tenu est une erreur de compilation. Un élément est un tableau (`m` :
+chacune de ses cases) ou une case (`m[0]`). `a < b < c` s'enchaîne, et l'ordre est transitif.
+
+```
+global m: [u64; 1]
+global n: [u64; 1]
+lock_order m < n
+
+fn transfer() {
+    lock(m[0]) {
+        lock(n[0]) {                // dans l'ordre écrit : accepté
+            ...
+        }
+    }
+}
+```
+
+**Refusé**, à la compilation :
+
+| | |
+|---|---|
+| `lock(m[0])` dans `lock(n[0])` | `lock_order met m[0] avant n[0] ; ... s'attendraient l'un l'autre (interblocage)` |
+| le même verrou repris (`lock(m[0])` dans `lock(m[0])`), même sans `lock_order` | `le verrou est déjà tenu, le thread s'attendrait lui-même` |
+| dès qu'un `lock_order` est écrit, deux verrous imbriqués sans ordre écrit | `leur ordre n'est pas écrit ; ajoute lock_order q < m` |
+| deux cases d'un même tableau (`m[i]` puis `m[j]`) sans ordre entre elles | `m[0] < m[1] : deux cases de m, ordonnées une à une` |
+| un cycle dans l'ordre écrit | `lock_order : m vient avant lui-même` |
+
+La vérification est complète : une section critique est lexicale et ne contient pas d'appel,
+donc chaque imbrication est visible dans le texte. Sans `lock_order` dans le fichier, seul le
+verrou repris est refusé. Rien ne reste à l'exécution (`guards.py`).
+
 ### Se retrouver : `barrier(b[i], n)`
 
 `examples/barrier.cl` (#198). Les n threads attendent ici que tous soient arrivés. Deux mots :

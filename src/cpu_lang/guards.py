@@ -18,11 +18,21 @@ into atomics as they are parsed): a guarded global is named only inside a `lock`
 declaration gives, written the same way (`m[0]`). Under `lock(m[0]) @read` or `@seq(read)` it is
 read only. Its bare name, when it is an array, is its address: refused everywhere, the address
 would outlive the section. A local of the same name hides it. Nothing remains at run time: the
-assembly is that of the program without `guarded_by`."""
+assembly is that of the program without `guarded_by`.
+
+`lock_order m < n` (#88): m is taken first, n after it; taking m while n is held is an error, a
+deadlock with a thread that takes them in the written order. An item is an array (`m`:
+each of its cells) or a cell (`m[0]`); `a < b < c` chains, and the order is transitive. Taking a
+lock already held (the same cell, written the same way) is always refused: the thread would wait
+for itself. Once a file writes a lock_order, two locks taken one inside the other must have
+their order written (two cells of the same array, `m[i]` then `m[j]`, have none unless both are
+named): the locks are lexical and a section holds no call, so every nesting is seen and the
+check is complete."""
 
 from __future__ import annotations
 
 import dataclasses
+import itertools
 
 from cpu_lang import syntax as s
 
@@ -152,3 +162,62 @@ def check(module: s.Module, held: dict[int, list[tuple[str, bool]]]) -> None:
             w = _Walk(name, mine, held)
             w.line = line
             w.stmt(body)
+
+
+def statements(body: object) -> list[object]:
+    """Every statement inside body, at any depth (the branches, the loops)."""
+    found: list[object] = []
+    stack = [body]
+    while stack:
+        x = stack.pop()
+        if isinstance(x, tuple | list):
+            stack.extend(x)
+        elif dataclasses.is_dataclass(x) and not isinstance(x, type) and hasattr(x, "line"):
+            found.append(x)
+            stack.extend(getattr(x, f.name) for f in dataclasses.fields(x))
+    return found
+
+
+def _matches(item: str, cell: str) -> bool:
+    """`m` names every cell of m; `m[0]` that cell, written the same way."""
+    return item == cell or ("[" not in item and cell.partition("[")[0] == item)
+
+
+def order(orders: list[tuple[tuple[str, ...], int]], nests: list[tuple[str, str, int]]) -> None:
+    """lock_order: no lock taken inside one that comes after it; the same lock never taken twice;
+    with an order written, every nesting ordered (`nests`: held, taken inside it, line)."""
+    after: dict[str, set[str]] = {}
+    for chain, _ in orders:
+        for a, b in itertools.pairwise(chain):
+            after.setdefault(a, set()).add(b)
+    changed = True
+    while changed:  # transitive: a < b < c gives a < c
+        changed = False
+        for later in after.values():
+            more = set().union(*(after.get(b, set()) for b in later)) - later
+            if more:
+                later.update(more)
+                changed = True
+    for chain, line in orders:
+        for x in chain:
+            if x in after.get(x, set()):
+                raise GuardError(f"lock_order : {x} vient avant lui-même (un cycle dans l'ordre écrit)", line)
+
+    def before(x: str, y: str) -> bool:
+        return any(_matches(a, x) and any(_matches(b, y) for b in later) for a, later in after.items())
+
+    for held, taken, line in sorted(set(nests), key=lambda n: n[2]):
+        if held == taken:
+            raise GuardError(f"lock({taken}) dans lock({held}) : le verrou est déjà tenu, le thread s'attendrait "
+                             "lui-même (interblocage)", line)  # fmt: skip
+        if before(taken, held):
+            raise GuardError(f"lock({taken}) dans lock({held}) : lock_order met {taken} avant {held} ; un thread qui "
+                             "les prend dans l'ordre écrit et celui-ci s'attendraient l'un l'autre (interblocage)",
+                             line)  # fmt: skip
+        if orders and not before(held, taken):
+            a, b = held.partition("[")[0], taken.partition("[")[0]
+            hint = f"{a} < {b} (ou leurs cases)"
+            if a == b:
+                hint = f"{a}[0] < {a}[1] : deux cases de {a}, ordonnées une à une"
+            raise GuardError(f"lock({taken}) dans lock({held}) : leur ordre n'est pas écrit ; ajoute lock_order "
+                             f"{hint}", line)  # fmt: skip

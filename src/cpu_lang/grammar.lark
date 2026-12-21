@@ -1,7 +1,9 @@
 // cpu-lang grammar (LALR). Newlines terminate statements.
 
 start: _NL? (target_decl | import_decl | function | schedule | global_decl | tls_decl | struct_decl | union_decl | enum_decl
-            | extern_decl | test_decl | distinct_decl | interface_decl | impl_decl | opt_budget)*
+            | extern_decl | test_decl | distinct_decl | interface_decl | impl_decl | opt_budget | lock_order_decl)*
+// lock_order m < n: n is never taken before m, nor while m is held after it (guards.py, #88)
+lock_order_decl: "lock_order" lvalue (CMPOP lvalue)+ _NL  // CMPOP: "<" only, checked
 
 // interface Shape { fn area(p: ptr<Self>, i: u64) -> f64 }: methods a type implements (generics.py)
 // interface Iterator(comptime T: type) { fn next(it: mut ptr<Self>) -> Option<T> }: impl Iterator<u64> for Merge
