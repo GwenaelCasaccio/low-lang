@@ -947,10 +947,12 @@ class Spawn:
 @dataclass(frozen=True)
 class Parallel:
     """`parallel(threads = 8, split = dynamic(4096), id = t) for (...) { }`: the loop cut between
-    threads (#201). Rewritten by parallel.py into a scope and spawns, before threads.py."""
+    threads (#201); `parallel(threads = 4) for (&o, x) in zip(c, a) { }`, `for i in lo..hi { }`:
+    each thread on its own sub-slices (#91). Rewritten by parallel.py into a scope and spawns,
+    before threads.py."""
 
     options: tuple[tuple[str, Expr], ...]
-    loop: For
+    loop: For | ForEach
     line: int
 
     def __str__(self) -> str:

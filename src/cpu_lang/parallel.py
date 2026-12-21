@@ -26,6 +26,15 @@ variable of the function is not assigned (each thread has its copy); a call cann
 its pointers. A store between a lock's acquire and release is free, an atomic too. Two pointers
 of the function to the same memory are not seen (the programmer's to keep apart).
 
+Over slices (#91), `parallel(threads = 4) for (&o, x) in zip(c, a) { o = x * 2 }`: the iterations
+are the elements, 0..c.len (zip_shortest: the smallest length); each block a..b of a thread runs
+the loop of one thread, unchanged (vectorized), on the sub-slices `c = c[a..b]`, `a = a[a..b]`:
+disjoint by construction, so no race, decided at compile time. The iterated slices are not named
+in the body (each thread holds a piece of them); a write goes through a place (&o), or p[i] with
+i the index of enumerate (the whole slice's: i + a in the thread). Other slices the body reads
+are sent whole, as two words. Under bounds(check), the caller tests zip's equal lengths once and
+the thread checks as the loop would. `for i in lo..hi { }`: a counted loop, as above.
+
 Done first in comptime.expand, before threads.rewrite.
 """
 
@@ -153,7 +162,8 @@ class _Check:
             if t.base not in self.captured or held:
                 return
             if not self.own(t.index):
-                why = f"une écriture que le compilateur ne prouve pas propre à l'itération ; écris {t.base}[{self.var}]"
+                how = f"écris {t.base}[{self.var}]" if self.var else "écris par un élément de l'itérateur, &o"
+                why = f"une écriture que le compilateur ne prouve pas propre à l'itération ; {how}"
                 self.fail(f"{t.base}[{t.index}] : {why}, ou passe par une atomique ou un lock", line)
             self.written.add(t.base)
             return
@@ -231,10 +241,71 @@ def _split(split: Any, line: int) -> tuple[str, s.Expr | None]:
     raise ParallelError(f"parallel : split = {split} ; écris static, dynamic(C) ou guided(C)", line)
 
 
+def _counted(loop: s.For, line: int) -> tuple[str, s.Expr, s.Expr]:
+    """for (var i: u64 = lo; i < hi; i += 1): i, lo, hi."""
+    init, cond, step = loop.init, loop.cond, loop.step
+    if not (isinstance(init, s.VarDecl) and init.kind == "u64" and init.init is not None):
+        raise ParallelError("parallel for : for (var i: u64 = lo; i < hi; i += 1)", line)
+    var = init.name
+    if not (isinstance(cond, s.Cond) and cond.op == "<" and cond.lhs == s.Name(var)):
+        raise ParallelError(f"parallel for : la condition est {var} < hi", line)
+    if not (isinstance(step, s.Assign) and step.target == s.Name(var) and step.op in ("+", "+=")
+            and step.value == s.Imm(1)):  # fmt: skip
+        raise ParallelError(f"parallel for : le pas est {var} += 1", line)
+    return var, init.init, cond.rhs
+
+
+def _iterated(it: s.Iter, declared: dict[str, str], line: int) -> None:
+    """The iterator's sequences are slices, cut into blocks of elements (not chunks<k>)."""
+    if it.kind == "chunks":
+        raise ParallelError(f"parallel for {it} : chunks<{it.k}> pas encore coupé entre threads (des blocs de "
+                            f"{it.k} éléments) ; écris for x in a", line)  # fmt: skip
+    for q in it.seqs:
+        if not declared.get(q, "").startswith("slice<"):
+            raise ParallelError(f"parallel for {it} : '{q}' n'est pas une tranche (slice<T>)", line)
+
+
+def _checked(body: tuple[s.Stmt, ...], p: s.Parallel) -> bool:
+    """Whether bounds(check) holds where the parallel for is (the markers in order, nested)."""
+    modes = ["off"]
+
+    def walk(node: object) -> bool | None:
+        if node is p:
+            return modes[-1] == "check"
+        if isinstance(node, s.BoundsMode):
+            if node.mode == "end":
+                modes.pop()
+            else:
+                modes.append(node.mode)
+            return None
+        if isinstance(node, (tuple, list)):
+            for x in node:
+                if (r := walk(x)) is not None:
+                    return r
+            return None
+        if dataclasses.is_dataclass(node) and not isinstance(node, type):
+            for fld in dataclasses.fields(node):
+                if (r := walk(getattr(node, fld.name))) is not None:
+                    return r
+        return None
+
+    return bool(walk(body))
+
+
 class _Rewriter:
     def __init__(self, module: s.Module) -> None:
         self.extra: list[s.Function] = []
         self.module = module
+
+    def _lengths(self, first: str, other: str, line: int) -> s.If:
+        """zip(a, b) under bounds(check): b.len == a.len, or the trap (the harness says both)."""
+        sigs = self.module.signatures()
+        a, b = s.Name(f"{first}.len"), s.Name(f"{other}.len")
+        if "cl_lengths" in sigs:
+            trap: s.Stmt = s.CallStmt(s.FnCall("cl_lengths", (s.Imm(line), a, b)), line)
+        else:
+            trap = s.Instr("ud2", (), line)
+        return s.If(s.Cond(b, "!=", a, line), (trap,), (), s.BranchProfile(taken=0.0, bounds=True), line, cold=True)
 
     def parallel(self, p: s.Parallel, f: Any) -> s.Stmt:
         line = p.line
@@ -249,26 +320,36 @@ class _Rewriter:
         if ident is not None and not isinstance(ident, s.Name):
             raise ParallelError(f"parallel : id = {ident} ; écris id = t, le nom du numéro du thread", line)
         loop = p.loop
-        init, cond, step = loop.init, loop.cond, loop.step
-        if not (isinstance(init, s.VarDecl) and init.kind == "u64" and init.init is not None):
-            raise ParallelError("parallel for : for (var i: u64 = lo; i < hi; i += 1)", line)
-        var = init.name
-        if not (isinstance(cond, s.Cond) and cond.op == "<" and cond.lhs == s.Name(var)):
-            raise ParallelError(f"parallel for : la condition est {var} < hi", line)
-        if not (isinstance(step, s.Assign) and step.target == s.Name(var) and step.op in ("+", "+=")
-                and step.value == s.Imm(1)):  # fmt: skip
-            raise ParallelError(f"parallel for : le pas est {var} += 1", line)
         params = {q.name: q.kind for q in f.params}
         declared = {**params, **_declared(f.body, {})}
-        inner = _declared(loop.body, {})
-        used = _names((loop.body,), set()) - set(inner) - {var} - ({ident.ident} if ident else set())
+        it = loop.source if isinstance(loop, s.ForEach) else None
+        if isinstance(loop, s.For):
+            var, first, last = _counted(loop, line)
+        elif it is None:  # for i in lo..hi: a counted loop in each thread, as above
+            if loop.options:
+                opt = loop.options[0][0]
+                raise ParallelError(f"parallel for {loop.var} in lo..hi : sans option ({opt}) ; sur des tranches, "
+                                    "for (&o, x) in zip(c, a), le thread garde la boucle vectorisée", line)  # fmt: skip
+            var, first, last = loop.var, loop.lo, loop.hi
+        else:  # for (&o, x) in zip(c, a): each thread on its own sub-slices
+            var = it.binds[0][0] if it.kind == "enumerate" else ""
+            first, last = s.Imm(0), s.Imm(0)  # the length, below (zip_shortest: the smallest)
+            _iterated(it, declared, line)
+        body = loop.body
+        inner = _declared(body, {})
+        binds = {n for n, _ in it.binds} if it else set()
+        used = _names((body, it.when if it else None), set()) - set(inner) - binds - {var}
+        used -= {ident.ident} if ident else set()
+        if it and (touched := sorted(used & set(it.seqs))):
+            raise ParallelError(f"parallel for {it} : {touched[0]} est coupée entre les threads, chaque thread "
+                                "n'en a qu'une sous-tranche ; dans le corps, passe par l'élément", line)  # fmt: skip
         captured = {n: declared[n] for n in sorted(used) if n in declared}
         for n, k in captured.items():
-            if k not in INTEGERS and not k.startswith("ptr<"):
-                raise ParallelError(f"parallel for : '{n}' est {k} ; un thread reçoit des entiers et des pointeurs "
-                                    "(passe-le par la mémoire)", line)  # fmt: skip
+            if k not in INTEGERS and not k.startswith(("ptr<", "slice<")):
+                raise ParallelError(f"parallel for : '{n}' est {k} ; un thread reçoit des entiers, des pointeurs et "
+                                    "des tranches (passe-le par la mémoire)", line)  # fmt: skip
         check = _Check(var, captured, line)
-        check.stmts(loop.body, False)
+        check.stmts(body, False)
         check.finish()
 
         tag = f"par{line}"
@@ -281,22 +362,59 @@ class _Rewriter:
             _decl(nthreads.ident, _w(2, args), line),
             s.VarDecl(cell.ident, "ptr<u64>", line, init=s.Convert("ptr<u64>", _w(3, args))),
         ]
-        for k, (n, kind_) in enumerate(captured.items()):
-            word = _w(4 + k, args)
+        checked = _checked(f.body, p)
+        if checked:  # bounds(check) around the loop: the thread checks too
+            head.insert(0, s.BoundsMode("check", line))
+        sent: list[s.Expr] = []  # the words after the first four, in order
+
+        def pair(n: str, kind_: str) -> tuple[str, str]:
+            """A slice as two words: its pointer and its length, named in the thread."""
+            ptr, length = f"{tag}_p{len(sent)}", f"{tag}_l{len(sent)}"
+            typed = f"ptr<{kind_[6:-1]}>"
+            head.append(s.VarDecl(ptr, typed, line, init=s.Convert(typed, _w(4 + len(sent), args))))
+            head.append(_decl(length, _w(5 + len(sent), args), line))
+            sent.extend((s.Convert("u64", s.Name(f"{n}.ptr")), s.Name(f"{n}.len")))
+            return ptr, length
+
+        for n, kind_ in captured.items():
+            if kind_.startswith("slice<"):
+                ptr, length = pair(n, kind_)
+                head.append(s.VarDecl(n, kind_, line, init=s.Range(ptr, s.Imm(0), s.Name(length))))
+                continue
+            word = _w(4 + len(sent), args)
             head.append(s.VarDecl(n, kind_, line, init=word if kind_ == "u64" else s.Convert(kind_, word)))
+            sent.append(s.Convert("u64", s.Name(n)))
         start, end, n_ = f"{tag}_s", f"{tag}_e", f"{tag}_len"
-        body = loop.body
         s_, e_, len_ = s.Name(start), s.Name(end), s.Name(n_)
 
         def bin_(name: str, op: str, a: s.Expr, b: s.Expr) -> s.Assign:
             return _assign(name, s.BinOp(op, a, b), line)
 
         a_, b_ = f"{tag}_a", f"{tag}_b"
-        run: list[s.Stmt] = [
-            bin_(a_, "+", lo, s_),
-            bin_(b_, "+", lo, e_),
-            _for(var, s.Name(a_), s.Name(b_), body, line),
-        ]
+        whole: list[s.Stmt] = []  # in the caller, before the words: zip_shortest's length
+        if it is None:
+            each: list[s.Stmt] = [_for(var, s.Name(a_), s.Name(b_), body, line)]
+        else:
+            lengths: list[s.Expr] = [s.Name(f"{q}.len") for q in it.seqs]
+            last = lengths[0]
+            if it.kind == "zip_shortest":
+                for other in lengths[1:]:
+                    last = s.BinOp("min", last, other)
+                whole.append(_decl(f"{tag}_whole", last, line))
+                last = s.Name(f"{tag}_whole")
+            each = []
+            for q in dict.fromkeys(it.seqs):
+                ptr, _ = pair(q, declared[q])
+                each.append(s.VarDecl(q, declared[q], line, init=s.Range(ptr, s.Name(a_), s.Name(b_))))
+            if it.kind == "zip" and checked:  # zip's equal lengths, tested once by the caller
+                whole += [self._lengths(it.seqs[0], q, line) for q in it.seqs[1:]]
+            shifted = body
+            if var:  # enumerate: the index in the whole slice, not in the sub-slice
+                shifted = map_nodes(body, s.Name, lambda x: s.BinOp("+", x, s.Name(a_)) if x.ident == var else x)
+            each.append(dataclasses.replace(loop, body=shifted))
+            # an empty block (more threads than elements) skipped: a loop over slices runs at least once
+            each = [s.If(s.Cond(s.Name(a_), "<", s.Name(b_), line), tuple(each), (), None, line)]
+        run: list[s.Stmt] = [bin_(a_, "+", lo, s_), bin_(b_, "+", lo, e_), *each]
         work: list[s.Stmt] = [
             *(_decl(x, s.Imm(0), line) for x in (start, end, a_, b_)),
             _decl(n_, s.BinOp("-", hi, lo), line),
@@ -366,20 +484,21 @@ class _Rewriter:
         )
         self.extra.append(fn)
 
-        words = 4 + len(captured)
+        words = 4 + len(sent)
         cells = f"{tag}_cells"
         k = f"{tag}_k"
         out: list[s.Stmt] = [
+            *whole,
             s.VarDecl(args, f"[u64; {words}]", line),
             s.VarDecl(cells, "[u64; 16]", line),  # the next cell alone on its line, wherever the array starts
-            s.Assign(s.Index(args, s.Imm(0)), "", s.Convert("u64", init.init), line),
-            s.Assign(s.Index(args, s.Imm(1)), "", s.Convert("u64", cond.rhs), line),
+            s.Assign(s.Index(args, s.Imm(0)), "", s.Convert("u64", first), line),
+            s.Assign(s.Index(args, s.Imm(1)), "", s.Convert("u64", last), line),
             s.Assign(s.Index(args, s.Imm(2)), "", s.Convert("u64", options["threads"]), line),
             s.Assign(s.Index(cells, s.Imm(8)), "", s.Imm(0), line),
             s.Assign(s.Index(args, s.Imm(3)), "", s.Convert("u64", s.Ref(s.Index(cells, s.Imm(8)))), line),
         ]
-        for j, n in enumerate(captured):
-            out.append(s.Assign(s.Index(args, s.Imm(4 + j)), "", s.Convert("u64", s.Name(n)), line))
+        for j, word in enumerate(sent):
+            out.append(s.Assign(s.Index(args, s.Imm(4 + j)), "", word, line))
         spawn = s.Spawn(
             s.FnCall(name, (s.Name(k), s.Ref(s.Index(args, s.Imm(0))))),
             (("stack", options.get("stack", s.Imm(STACK))),),
@@ -609,7 +728,7 @@ class _Reducer:
         return s.If(s.Cond(s.Imm(1), "==", s.Imm(1), line), tuple(out), (), None, line, block=True)
 
 
-def loop_end(loop: s.For) -> int:
+def loop_end(loop: s.For | s.ForEach) -> int:
     return max((getattr(x, "line", loop.line) for x in loop.body), default=loop.line)
 
 

@@ -4832,6 +4832,28 @@ Sur 4 E-cores, un triangle (l'itération i coûte i tours) : 768 000 cycles en `
 `dynamic(16)` 618 000 (les cœurs se disputent le compteur, ce que la co-simulation ne fait pas
 payer : #592).
 
+### Couper des tranches : `parallel(threads = T) for (&o, x) in zip(c, a)` (#91)
+
+`examples/parallel_slices.cl`. Les itérateurs sur tranches (`x in a`, `zip`, `zip_shortest`,
+`enumerate`, `rev`, un filtre `if`) se coupent aussi : les itérations sont les éléments, de 0 à
+`c.len` (le plus petit pour `zip_shortest`), réparties par `split` comme plus haut. Chaque bloc
+a..b d'un thread exécute la boucle d'un seul thread, inchangée (vectorisée), sur les sous-tranches
+`c[a..b]`, `a[a..b]` : disjointes par construction, donc aucune course, décidé à la compilation.
+
+- Les tranches parcourues ne se nomment pas dans le corps : chaque thread n'en a qu'un morceau.
+- On écrit par une place (`&o`), ou par `p[i]`, i l'indice de `enumerate` ; cet indice est celui
+  de la tranche entière (le thread lui ajoute le début de son bloc).
+- Les autres tranches que le corps lit lui arrivent entières (deux mots, pointeur et longueur).
+- Sous `bounds(check)`, l'appelant teste une fois les longueurs égales de `zip`, puis chaque thread
+  vérifie comme la boucle le ferait.
+- `chunks<k>` n'est pas encore coupé.
+- `parallel(...) for i in lo..hi { }` est une boucle comptée, comme `for (var i ...)`, sans option.
+
+La co-simulation de `axpy_4` (4 threads sur 4096 éléments) : aucune ligne ne passe d'un thread à
+l'autre. Mesuré, 1 048 576 f32 en trois tranches (12 Mo, depuis la DRAM) : 1 023 000 cycles sur un
+P-core, 547 000 sur quatre (1,9 fois mieux) ; sur des E-cores, 1 373 000 contre 1 149 000 (les quatre
+E-cores d'un groupe partagent leur L2).
+
 ### Réduire en parallèle : `s = sum(i in lo..hi, threads = T) a[i] * a[i]`
 
 `examples/reduce.cl` (#202). L'option `threads = T` (2 à 64) de `sum`, `max`, `min`, `count` : T blocs
