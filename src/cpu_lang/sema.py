@@ -37,6 +37,7 @@ from cpu_lang.comptime import local_names
 from cpu_lang.ir import (
     BOTTLENECKS,
     FRONTENDS,
+    MEMORY_METRICS,
     METRICS,
     BranchInfo,
     Diagnostic,
@@ -1995,6 +1996,7 @@ def _x86(module: s.Module, diags: list[Diagnostic], avx512: bool) -> tuple[Progr
         ir.vs_c = tuple(e for e in f.expects if e.metric == "vs_c")
         ir.scaling, ir.scaled = _scaling(f, fn, ir)
         ir.scopes = _scope_contracts(f, fn)
+        ir.memory = tuple(e for e in f.expects if e.metric in MEMORY_METRICS)
         ir.sites = f.sites
         ir.cold = [
             (b[0].name, b[-1].name) for b in fn.cold_blocks if isinstance(b[0], IrLabel) and isinstance(b[-1], IrLabel)

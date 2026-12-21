@@ -428,10 +428,39 @@ def test_cmd(  # noqa: PLR0917 - les options de la commande
     console.print(Text(f"{len(outcomes) - failed}/{len(outcomes)} tests réussis", style=style))
     if _check_scope_contracts(program, ua):
         failed += 1
+    if _check_memory_contracts(program):
+        failed += 1
     if schedules > 0 and _explore(file, schedules, seed, depth, target):
         failed += 1
     if failed:
         raise typer.Exit(1)
+
+
+def _check_memory_contracts(program: Program, function: str | None = None, data: dict[str, int] | None = None) -> bool:
+    """@expect(leaks == 0), @expect(use_after_free == 0) before fn (#86): each function of the
+    file that has some, run once with its @data, its blocks followed; True if one fails."""
+    from cpu_lang.sim import allocs  # noqa: PLC0415
+
+    failed = False
+    for fn in program.functions:
+        if not fn.memory or (fn.name != function and (function is not None or fn.module is not None)):
+            continue
+        with console.status(f"{fn.name} : allocations suivies (leaks, use_after_free)..."):
+            checks = allocs.check(program, fn, {k: v for k, v in (data or {}).items() if k in fn.params})
+        for c in checks:
+            e = c.contract
+            if c.value is None:
+                where = f"{fn.name}, ligne {e.line} : @expect({e}) : "
+                console.print(Text.assemble(Text("✘ ", style="bold red"), where, (c.detail, "red")))
+                failed = True
+                continue
+            mark = Text("✔ ", style="green") if c.ok else Text("✘ ", style="bold red")
+            line = Text.assemble(mark, f"{fn.name}, ligne {e.line} : @expect({e}) : {c.value}")
+            if c.detail:
+                line.append(f"  ({c.detail})", style="red" if not c.ok else "dim")
+            console.print(line)
+            failed |= not c.ok
+    return failed
 
 
 def _check_scope_contracts(program: Program, ua: Uarch) -> bool:
@@ -654,6 +683,9 @@ def sim(  # noqa: PLR0917 - typer maps parameters to CLI options
                 )
     print_same_as(console, same)
     failed |= not all(r.ok for r in same)
+    if any(f.memory for f in program.functions):
+        found = True
+        failed |= _check_memory_contracts(program, function, values)
     if not found:
         console.print("[yellow]aucune boucle à simuler[/]")
     if failed and strict:

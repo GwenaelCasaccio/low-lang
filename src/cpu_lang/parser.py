@@ -17,7 +17,7 @@ from lark.tree import Meta
 
 from cpu_lang import syntax as s
 from cpu_lang import variants
-from cpu_lang.ir import Diagnostic
+from cpu_lang.ir import MEMORY_METRICS, Diagnostic
 
 REDUCTIONS = ("sum", "max", "min", "count")
 # On an iterator only (iterators.py): the first element that matches, whether one does / all do,
@@ -615,8 +615,15 @@ class _ToSyntax(Transformer[Token, s.Module]):
                                  "@expect(scaling(8) >= 6)", e.line, 1)  # fmt: skip
             if e.metric == FRAME_BYTES and not (gen is not None and str(gen) == "async"):
                 raise ParseError(f"@expect({e}) : frame_bytes borne la frame d'un async fn", e.line, 1)
-            if e.metric not in ("in_register", VS_C, "scaling", FRAME_BYTES) and not looped:
-                why = "seulement in_register(...), vs_c, scaling(N), ou un contrat de la boucle d'un return tail"
+            if e.metric in MEMORY_METRICS and (e.word or e.arg):
+                raise ParseError(
+                    f"@expect({e}) : {e.metric} se compare à un nombre (@expect({e.metric} == 0))", e.line, 1
+                )
+            if e.metric not in ("in_register", VS_C, "scaling", FRAME_BYTES, *MEMORY_METRICS) and not looped:
+                why = (
+                    "seulement in_register(...), vs_c, scaling(N), leaks, use_after_free, "
+                    "ou un contrat de la boucle d'un return tail"
+                )
                 raise ParseError(f"@expect({e}) avant fn : {why} ; les autres se placent avant une boucle", e.line, 1)
         asynchronous = gen is not None and str(gen) == "async"
         if gen is not None and not asynchronous and ret is None:
