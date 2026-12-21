@@ -412,7 +412,7 @@ class _Rewriter:
             if var:  # enumerate: the index in the whole slice, not in the sub-slice
                 shifted = map_nodes(body, s.Name, lambda x: s.BinOp("+", x, s.Name(a_)) if x.ident == var else x)
             each.append(dataclasses.replace(loop, body=shifted))
-            # an empty block (more threads than elements) skipped: a loop over slices runs at least once
+            # an empty block (more threads than elements): nothing to set up
             each = [s.If(s.Cond(s.Name(a_), "<", s.Name(b_), line), tuple(each), (), None, line)]
         run: list[s.Stmt] = [bin_(a_, "+", lo, s_), bin_(b_, "+", lo, e_), *each]
         work: list[s.Stmt] = [

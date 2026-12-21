@@ -874,6 +874,7 @@ class ForEach:
     line: int
     expects: tuple[Expect, ...] = ()
     source: Iter | None = None  # for x in a { }: over an iterator (var, lo, hi unused until slices.py)
+    may_be_empty: bool = False  # from an iterator: hi - lo may be 0 (an empty slice), the loop guarded (#666)
 
     def __str__(self) -> str:
         opts = "".join(f", {k} = {v}" for k, v in self.options)

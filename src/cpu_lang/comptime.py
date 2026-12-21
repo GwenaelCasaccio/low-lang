@@ -2012,6 +2012,11 @@ def elementwise(f: s.ForEach, env: Env, decls: dict[str, str], *, wide: bool) ->
     body = [x for k in range(unroll) for st in in_lanes for x in through(st, vec, k * lanes)]
     body.append(s.Assign(s.Name(f.var), "+", s.Imm(step), line))
     main = _guarded(tuple(body), var=f.var, lo=lo, hi=hi, step=step, tail=tail, info=(what, line))
+    if f.may_be_empty and tail == "none":  # an empty slice: no turn at all (#666), a do-while runs one
+        if not (isinstance(hi, s.Imm) and isinstance(lo, s.Imm)):
+            main = [s.If(s.Cond(hi, "!=", lo, line), tuple(main), (), None, line)]
+        elif hi.value == lo.value:  # a slice of constant length 0
+            main = []
     out.extend(_with_expects(main, f.expects))
     if tail == "scalar" and step > 1:
         out.append(s.VarDecl(one, elem, line))
