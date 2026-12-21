@@ -613,17 +613,15 @@ test "read an array of objects through a schema" {
     var entered: bool = json_enter(&c)          // into the root object
     assert(json_find(&c, "repos"))
     assert(json_array(&c))
-    var stars: u64 = 0
-    var n: u64 = 0
+    assert(json_next(&c))
     var first: Repo
+    assert(json_object(Repo, &c, &first))      // generated at compile time for Repo
+    var stars: u64 = first.stars
+    var n: u64 = 1
     while (json_next(&c)) {
         var repo: Repo
-        assert(json_object(Repo, &c, &repo))   // generated at compile time for Repo
+        assert(json_object(Repo, &c, &repo))
         stars += repo.stars
-        if (n == 0) {
-            @copy
-            first = repo
-        }
         n += 1
     }
     r = json_error(&c)
@@ -646,8 +644,9 @@ test "read an array of objects through a schema" {
   `f64`, `bool`, `JsonStr`, `Option<u64>` (for `null`), or another struct. A document that does
   not follow the schema is refused with `JsonError.Schema`.
 - `JsonStr` points into the document's text buffer, with escapes already resolved.
-- `@copy` is required to copy a whole struct (`first = repo`): copies of structs are always
-  written out.
+- `first` is filled by `json_object` before the loop: a struct written only inside a loop that
+  may not run would be refused when read after it (see
+  [chapter 5](05-memory.md#a-local-array-or-struct-is-written-before-it-is-read)).
 
 The README compares it with simdjson's On-Demand API on simdjson's own corpus: 1.15 to 1.36
 times its time on Golden Cove.
