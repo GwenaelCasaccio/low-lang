@@ -22,6 +22,7 @@ from typing import Any
 from cpu_lang import codegen, harness, parser, sema, slices, variants
 from cpu_lang import syntax as s
 from cpu_lang.ir import Diagnostic, Program
+from cpu_lang.races import told_atomics
 from cpu_lang.target import TargetError, select
 
 STMTS = typing.get_args(s.Stmt.__value__)
@@ -89,8 +90,9 @@ def _asserts(node: object) -> dict[int, str]:
 HARNESS = "(harness)"  # the functions the test harness gives (tests.cl), not the libc's
 
 
-def with_tests(module: s.Module) -> tuple[s.Module, dict[int, str]]:
-    """The module with one function per test (and without its `main`), and the asserts by line."""
+def with_tests(module: s.Module, *, races: bool = False) -> tuple[s.Module, dict[int, str]]:
+    """The module with one function per test (and without its `main`), and the asserts by line.
+    `races` (--helgrind, --drd): std.thread's CL_RACES is 1, its join told to valgrind (#92)."""
     functions = [_assumed(f) for f in module.functions if f.name != "main"]
     for k, t in enumerate(module.tests):
         body = (*_lower(t.body), s.Return(s.Imm(0), t.line))
@@ -106,9 +108,12 @@ def with_tests(module: s.Module) -> tuple[s.Module, dict[int, str]]:
     shapes = s.Function(
         "cl_shape", shape, (), 0, ret="noreturn", extern=True, module=HARNESS
     )  # chunks, compact: a length
-    externs = [*module.externs, bounds, lengths, shapes, *_guard_externs()]
+    told = s.Function("cl_hg", tuple(s.Param(n, "u64", 0) for n in ("request", "a", "b")), (), 0, extern=True,
+                      module=HARNESS)  # fmt: skip
+    externs = [*module.externs, bounds, lengths, shapes, *_guard_externs(), told]
     functions = _sited(functions)
-    globals_ = [dataclasses.replace(g, values=(1,)) if g.name == TESTING and g.const else g for g in module.globals]
+    on = {TESTING, RACES} if races else {TESTING}
+    globals_ = [dataclasses.replace(g, values=(1,)) if g.name in on and g.const else g for g in module.globals]
     return (
         dataclasses.replace(module, functions=functions, externs=externs, globals=globals_),
         _asserts(module.tests),
@@ -116,6 +121,7 @@ def with_tests(module: s.Module) -> tuple[s.Module, dict[int, str]]:
 
 
 TESTING = "CL_TESTING"  # std.alloc: `comptime if (CL_TESTING == 1)`, the guard heap, in the test binary only
+RACES = "CL_RACES"  # std.thread: `comptime if (CL_RACES == 1)`, under --helgrind and --drd only (#92)
 GUARD_EVENTS = frozenset({"gleaks", "gfreed", "gover", "gdouble", "gsize", "gbad", "gfull"})  # tests.cl
 GUARDED = frozenset({"alloc", "dealloc"})  # std.alloc: what the guard heap (heap_init_guard) sees
 
@@ -238,6 +244,7 @@ def run(
     text: str | None = None,
     guard: bool = True,
     memcheck: bool = False,
+    races: str | None = None,
 ) -> tuple[list[Outcome], list[Diagnostic], str]:
     """Compile the tests of `path`, run them; returns the outcomes, diagnostics, and their output.
     `target`: --target (else the file's `target` line, else x86_64); another ISA runs in its emulator.
@@ -245,9 +252,19 @@ def run(
     `guard`: each function with @data and slice parameters is also called once on its @data,
     each slice ending on a protected page: reading or writing past its end fails (Guarded).
     `memcheck`: under valgrind's memcheck (x86-64 on this machine only): a test whose process
-    has an error (invalid access, uninitialised value, leak) fails with the lines it gives."""
+    has an error (invalid access, uninitialised value, leak) fails with the lines it gives.
+    `races`: "helgrind" or "drd" (#92), under that valgrind tool (x86-64 here only): each lock
+    section and each thread's end told to it; a test with a data race (Helgrind: or locks taken
+    in two orders) fails with the lines it gives."""
+    if races is not None and races not in RACE_TOOLS:
+        raise TestError(f"--{races} : helgrind ou drd")
+    if races is not None and memcheck:
+        raise TestError("--memcheck et --helgrind / --drd : un outil de valgrind à la fois")
+    vg = races or ("memcheck" if memcheck else None)
     source = path.read_text() if text is None else text
-    module = parser.parse(source, expand=False, base=path.parent, overflow_check=overflow_check)
+    module = parser.parse(source, expand=False, base=path.parent, overflow_check=overflow_check, races=bool(races))
+    if races:
+        module = told_atomics(module)  # each atomic told to the tool (races.py)
     try:
         machine = select(module.target, target)
     except TargetError as e:
@@ -255,7 +272,7 @@ def run(
     sliced = guard and any(f.data and any(slices.elem(p.kind) for p in f.params) for f in module.functions)
     if not module.tests and not sliced:
         return [], [], ""
-    tested, asserts = with_tests(module)
+    tested, asserts = with_tests(module, races=bool(races))
     on = variants.default_machine(dataclasses.replace(module, target=machine.name))  # `fn f() for x86_64`
     program, diags = sema.analyze(parser.expand_module(tested, on), avx512=uarch_avx512, target=machine)
     if any(d.level.name == "ERROR" for d in diags):
@@ -264,19 +281,19 @@ def run(
     if (tool := harness.missing(machine, libc=libc)) is not None:
         why = f"le programme appelle la libc ({module.externs[0].name})" if libc else "il assemble et lie les tests"
         raise TestError(f"{tool} introuvable : {why}")
-    if memcheck and machine.emulator:
+    if vg and machine.emulator:
         raise TestError(
-            f"--memcheck : les tests {machine.name} tournent sous {machine.emulator[0]}, que valgrind ne suit pas"
+            f"--{vg} : les tests {machine.name} tournent sous {machine.emulator[0]}, que valgrind ne suit pas"
         )
-    if memcheck and shutil.which("valgrind") is None:
-        raise TestError("valgrind introuvable : --memcheck lance les tests sous memcheck")
+    if vg and shutil.which("valgrind") is None:
+        raise TestError(f"valgrind introuvable : --{vg} lance les tests sous {vg}")
     if machine.emulator and shutil.which(machine.emulator[0]) is None:
         raise TestError(f"{machine.emulator[0]} introuvable : il exécute les tests {machine.name} sur cette machine")
     n = len(module.tests)
     runs = _guarded(program) if guard else []
     data = b"".join(buf for r in runs for _, buf, _ in r.buffers)
-    asm = codegen.generate(program, path.name, debug=str(path.resolve()), check_align=True)
-    if memcheck:  # valgrind drops the call frame information of a function that has them: no stack
+    asm = codegen.generate(program, path.name, debug=str(path.resolve()), check_align=True, races=bool(races))
+    if vg:  # valgrind drops the call frame information of a function that has them: no stack
         asm = re.sub(r"^ *\.cfi_undefined .*\n", "", asm, flags=re.MULTILINE)
     # a name of the harness for each function it calls: theirs may be a name of its own module
     asm += "".join(f"    .globl cl_fn_{k}\n    .set cl_fn_{k}, {r.function}\n" for k, r in enumerate(runs))
@@ -290,10 +307,10 @@ def run(
             harness.link(machine, [asm, calls, harness.engine(machine.name, "tests.cl"), requests], exe, libc=libc)
             contents.write_bytes(data)
             argv = [*machine.emulator, str(exe), str(report), *([str(contents)] if runs else [])]
-            if memcheck:
-                argv = [*VALGRIND, f"--log-file={tmp}/vg.%p", *argv]
+            if vg:
+                argv = [*VALGRIND, *TOOLS[vg], f"--log-file={tmp}/vg.%p", *argv]
             proc = subprocess.run(
-                argv, capture_output=True, text=True, errors="replace", check=False, timeout=3600 if memcheck else 600
+                argv, capture_output=True, text=True, errors="replace", check=False, timeout=3600 if vg else 600
             )
             events = report.read_text() if report.exists() else ""
             logs = {int(p.name[3:]): p.read_text(errors="replace") for p in Path(tmp).glob("vg.*")}
@@ -304,8 +321,8 @@ def run(
     params = {line: name for f in program.functions for name, (_, _, line) in f.aligns.items()}
     named = [*module.tests, *(s.Test(f"@data {r.function}", (), r.line) for r in runs)]
     outcomes = _outcomes(named, asserts, events, params, runs=runs)
-    if memcheck:
-        outcomes = _memchecked(outcomes, events, logs, path.name)
+    if vg:
+        outcomes = _memchecked(outcomes, events, logs, path.name, vg)
     return outcomes, diags, proc.stdout
 
 
@@ -454,10 +471,15 @@ def _outcomes(
 
 
 VG_EXIT = 99  # the exit code valgrind gives a process with an error (--error-exitcode)
-VALGRIND = (
-    "valgrind", "--tool=memcheck", "-q", "--leak-check=full", "--show-leak-kinds=definite",
-    "--errors-for-leak-kinds=definite", f"--error-exitcode={VG_EXIT}", "--num-callers=12",
-)  # fmt: skip
+VALGRIND = ("valgrind", "-q", f"--error-exitcode={VG_EXIT}", "--num-callers=12")
+TOOLS = {
+    "memcheck": (
+        "--tool=memcheck", "--leak-check=full", "--show-leak-kinds=definite", "--errors-for-leak-kinds=definite",
+    ),
+    "helgrind": ("--tool=helgrind",),
+    "drd": ("--tool=drd", "--check-stack-var=yes"),  # the tests' arrays are on the stack
+}  # fmt: skip
+RACE_TOOLS = ("helgrind", "drd")
 VG_KINDS = (  # valgrind's words, said here
     ("Invalid read", "lecture invalide"),
     ("Invalid write", "écriture invalide"),
@@ -466,37 +488,62 @@ VG_KINDS = (  # valgrind's words, said here
     ("uninitialised", "valeur non initialisée lue"),
     ("definitely lost", "fuite"),
     ("Syscall param", "appel système sur une valeur non initialisée"),
+    ("Possible data race during read", "course : lecture"),  # Helgrind
+    ("Possible data race during write", "course : écriture"),
+    ("Conflicting load", "course : lecture"),  # DRD
+    ("Conflicting store", "course : écriture"),
+    ("lock order", "verrous pris dans les deux ordres"),  # Helgrind: lock order "a before b" violated
 )
+SIZED = ("fuite", "lecture invalide", "écriture invalide", "course : lecture", "course : écriture")
+# valgrind's tool stops itself: DRD after a few hundred threads it never saw joined (they end
+# through a futex, not pthread_join), `drd_thread.c:227 (...): Assertion 'False' failed.`
+VG_STOPPED = re.compile(r"^\w+: (\S+:\d+) \(\w+\): Assertion", re.MULTILINE)
 VG_AT = re.compile(r"^==\d+==\s+(?:at|by) 0x")
 VG_FRAME = re.compile(r"^==\d+==\s+(?:at|by) 0x[0-9A-Fa-f]+: (\S+) \(([^():]+):(\d+)\)")
 
 
-def _memchecked(outcomes: list[Outcome], report: str, logs: dict[int, str], name: str) -> list[Outcome]:
-    """--memcheck: each test whose process valgrind ended with VG_EXIT says what and where, from
-    that process's log (the harness wrote `pid k p`)."""
+def _memchecked(
+    outcomes: list[Outcome], report: str, logs: dict[int, str], name: str, tool: str = "memcheck"
+) -> list[Outcome]:
+    """--memcheck, --helgrind, --drd: each test whose process valgrind ended with VG_EXIT says what
+    and where, from that process's log (the harness wrote `pid k p`)."""
     pids = {int(w[1]): int(w[2]) for w in (x.split() for x in report.splitlines()) if w[0] == "pid"}
     out = []
     for k, o in enumerate(outcomes):
-        errors = _vg_errors(logs.get(pids.get(k, -1), ""), name)
+        log = logs.get(pids.get(k, -1), "")
+        errors = _vg_errors(log, name)
+        if (stop := VG_STOPPED.search(log)) is not None:  # the tool itself gave up (an assertion)
+            errors = [*errors, f"{tool} s'est arrêté ({stop.group(1)}), sur ce test : rien de sûr ensuite"]
         if errors:  # the process ended with VG_EXIT: what valgrind saw comes first
-            out.append(dataclasses.replace(o, ok=False, detail="memcheck : " + " ; ".join(errors)))
+            out.append(dataclasses.replace(o, ok=False, detail=f"{tool} : " + " ; ".join(errors)))
         else:
             out.append(o)
     return out
 
 
 def _vg_errors(log: str, name: str) -> list[str]:
-    """The errors of a valgrind log, at most three: what (in French), and the first line of the
-    tested file in its stack (else the first line of a .cl), `ligne 31 : fuite de 16 o`."""
+    """The errors of a valgrind log, at most three (a race once): what (in French), and the first
+    line of the tested file in its stack (else the first line of a .cl), `ligne 31 : fuite de 16 o`.
+    Helgrind writes `Locks held: ...` between a race and its stack; a lock order, the stack of the
+    second order seen (`Observed (incorrect) order`)."""
     found: list[str] = []
     lines = log.splitlines()
+
+    def said(x: str) -> str:
+        return x.split("==", 2)[-1].strip() if x.startswith("==") else ""
+
     for i, x in enumerate(lines):
-        text = x.split("==", 2)[-1].strip() if x.startswith("==") else ""
+        text = said(x)
         kind = next((fr for en, fr in VG_KINDS if en in text), None)
         if kind is None or not text or text.startswith(("at ", "by ")):
             continue
+        start = i + 1
+        if "lock order" in text:
+            start = next((j + 1 for j in range(i + 1, len(lines)) if "Observed (incorrect) order" in lines[j]), start)
+        while start < len(lines) and VG_AT.match(lines[start]) is None and said(lines[start]).startswith("Locks held"):
+            start += 1
         frames = []
-        for y in lines[i + 1 :]:
+        for y in lines[start:]:
             if VG_AT.match(y) is None:
                 break
             if (m := VG_FRAME.match(y)) is not None:  # a frame without a line (cl_vg) is passed over
@@ -504,15 +551,39 @@ def _vg_errors(log: str, name: str) -> list[str]:
         where = next((ln for f, ln in frames if f == name), None) or next(
             (ln for f, ln in frames if f.endswith(".cl")), None
         )
-        size = re.search(r"of size (\d+)|^([\d,]+) bytes", text)
-        bytes_ = (size.group(1) or size.group(2)).replace(",", "") if size else None
-        what = (
-            f"{kind} de {bytes_} o" if bytes_ and kind in ("fuite", "lecture invalide", "écriture invalide") else kind
-        )
-        found.append(f"ligne {where} : {what}" if where else what)
+        size = re.search(r"of size (\d+)|^([\d,]+) bytes|size (\d+)", text)
+        bytes_ = next(g for g in size.groups() if g).replace(",", "") if size else None
+        what = f"{kind} de {bytes_} o" if bytes_ and kind in SIZED else kind
+        if "lock order" in text and len(taken := _acquisitions(lines, i, name)) == 4:
+            what = f"{kind}, {taken[0]} puis {taken[1]}, mais {taken[2]} puis {taken[3]} avant"
+        one = f"ligne {where} : {what}" if where else what
+        if one not in found or not kind.startswith(("course", "verrous")):  # a race: each access says it
+            found.append(one)
         if len(found) == 3:
             break
     return found
+
+
+def _acquisitions(lines: list[str], at: int, name: str) -> list[str]:
+    """Helgrind's lock order: the lines of the four acquisitions after line `at` (this order, the
+    one seen first), each the first line of a .cl in its stack (of the tested file first)."""
+    out: list[str] = []
+    for j in range(at + 1, len(lines)):
+        if "acquisition of lock at" not in lines[j]:
+            continue
+        frames = []
+        for y in lines[j + 1 :]:
+            if VG_AT.match(y) is None:
+                break
+            if (m := VG_FRAME.match(y)) is not None:
+                frames.append((m.group(2), m.group(3)))
+        line = next((ln for f, ln in frames if f == name), None) or next(
+            (ln for f, ln in frames if f.endswith(".cl")), "?"
+        )
+        out.append(line)
+        if len(out) == 4:
+            break
+    return out
 
 
 def _guard_detail(event: list[str], leaks: list[str]) -> str:

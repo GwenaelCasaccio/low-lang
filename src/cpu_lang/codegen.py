@@ -188,6 +188,7 @@ def generate(
     debug: str | None = None,
     check_align: bool = False,
     loop_ends: bool = False,
+    races: bool = False,
 ) -> str:
     """`debug`: path of the source, for `.file` / `.loc` (line info read by gdb, perf annotate).
 
@@ -233,7 +234,7 @@ def generate(
             out.append("    .cfi_endproc")
         out += jump_tables(f)
         out.append(f"    .size {f.name}, .-{f.name}")
-    out += spawn_code("x86_64", out, program.globals)
+    out += spawn_code("x86_64", out, program.globals, races=races)
     out += data_sections(program.globals)
     if debug is not None and program.functions:
         out += dwarf.sections(program, files, debug, plans)  # functions and variables: gdb `print acc`
@@ -467,9 +468,20 @@ def _weak(name: str, target: str, body: list[str]) -> list[str]:
     return ["", "    .text", f"    .weak {name}", f"    .type {name}, {kind}", f"{name}:", *body]
 
 
-def spawn_code(target: str, out: list[str], globals_: list[Global] | None = None) -> list[str]:
+# cpu-lang test --helgrind / --drd (#92, races.py): after its function, the thread tells valgrind it
+# ends (happens-before on its control block, rsp there; thread_join says happens-after on it)
+TOLD_END = [
+    "    mov edi, 0x48470121                          # ANNOTATE_HAPPENS_BEFORE(bloc) (#92)",
+    "    mov rsi, rsp",
+    "    xor edx, edx",
+    "    call cl_hg",
+]
+
+
+def spawn_code(target: str, out: list[str], globals_: list[Global] | None = None, *, races: bool = False) -> list[str]:
     """cl_clone3's code, when a function calls it; cl_tls_init and cl_tls_thread, when the program
-    has `tls var` (weak stubs where the harness calls them and the program has none)."""
+    has `tls var` (weak stubs where the harness calls them and the program has none). `races`
+    (x86-64, cpu-lang test --helgrind / --drd): the thread's end told to valgrind."""
     b = tls_block(globals_ or [], target)
     init = [*_tls_init(target, b), *_tls_thread(target, b)] if b is not None else []
     if b is not None and b.room + b.align > TLS_THREAD_ROOM:
@@ -484,7 +496,11 @@ def spawn_code(target: str, out: list[str], globals_: list[Global] | None = None
     kind = "@function" if target == "x86_64" else "%function"
     head = ["", "    .globl cl_clone3", f"    .type cl_clone3, {kind}", "    .p2align 4", "cl_clone3:"]
     tls = _tls_spawn(target, b) if b is not None else []
-    return [*head, *tls, *SPAWN_CODE[target], "    .size cl_clone3, .-cl_clone3", *init]
+    code = SPAWN_CODE[target]
+    if races and target == "x86_64":
+        k = next(i for i, x in enumerate(code) if x.startswith("    call r11"))
+        code = [*code[: k + 1], *TOLD_END, *code[k + 1 :]]
+    return [*head, *tls, *code, "    .size cl_clone3, .-cl_clone3", *init]
 
 
 def jump_tables(f: IrFunction) -> list[str]:

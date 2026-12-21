@@ -382,6 +382,10 @@ def test_cmd(  # noqa: PLR0917 - les options de la commande
         bool,
         typer.Option("--memcheck", help="sous valgrind (memcheck) : accès invalides, valeurs non initialisées, fuites"),
     ] = False,
+    helgrind: Annotated[
+        bool, typer.Option("--helgrind", help="sous valgrind (helgrind) : courses, verrous pris dans les deux ordres")
+    ] = False,
+    drd: Annotated[bool, typer.Option("--drd", help="sous valgrind (drd) : courses")] = False,
 ) -> None:
     """Exécute les blocs `test "nom" { ... assert(...) ... }` sur la machine (as et ld ; cc
     seulement si le programme appelle la libc ; une autre cible tourne dans qemu-aarch64).
@@ -389,7 +393,9 @@ def test_cmd(  # noqa: PLR0917 - les options de la commande
     contre une page protégée. Avec --schedules N, chaque test qui lance des threads tourne aussi
     dans la co-simulation sous N ordonnancements PCT (#208) ; --seed X --schedules 1 en rejoue un.
     Avec --memcheck, sous valgrind (x86-64) : std.alloc, std.pool et std.arena lui disent leurs
-    blocs ; une erreur échoue le test avec sa ligne (#84)."""
+    blocs ; une erreur échoue le test avec sa ligne (#84). Avec --helgrind ou --drd : chaque
+    section de lock et la fin de chaque thread leur sont dites ; une course (ou, pour helgrind,
+    deux verrous pris dans les deux ordres) échoue le test avec sa ligne (#92)."""
     from cpu_lang import testing  # noqa: PLC0415
 
     with _validation(validate, turns):
@@ -405,6 +411,7 @@ def test_cmd(  # noqa: PLR0917 - les options de la commande
                 overflow_check=overflow_check,
                 guard=not no_guard,
                 memcheck=memcheck,
+                races="helgrind" if helgrind else "drd" if drd else None,
             )
     except (testing.TestError, parser.ParseError) as e:
         err.print(f"[bold red]erreur:[/] {escape(str(e))}")

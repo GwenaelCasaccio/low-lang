@@ -32,6 +32,10 @@ const THREAD_TOP = 8                       // sous le bloc : la fonction, six ar
 // CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND | CLONE_THREAD | CLONE_SYSVSEM
 // | CLONE_PARENT_SETTID | CLONE_CHILD_CLEARTID
 const CLONE_THREAD_FLAGS = 3477248
+// 1 sous `cpu-lang test --helgrind / --drd` (testing.py, #92) : la fin de chaque thread est dite à
+// valgrind (le noyau la signale par un futex, qu'il ne suit pas) ; ailleurs, aucune trace
+const CL_RACES = 0
+const HG_HAPPENS_AFTER = 1212612898      // 0x48470122, ANNOTATE_HAPPENS_AFTER (helgrind.h, drd.h)
 
 /// la zone d'un thread de plus : une pile de stack octets, f à son sommet ; rend l'endroit où poser
 /// ses six arguments (des mots : top[0] à top[5]), puis thread_start le lance. Si mmap échoue, le
@@ -214,6 +218,9 @@ fn thread_join(block: ptr<u64>) {
         var none: ?ptr<i64> = 0
         var waited: i64 = sys_futex(tid, FUTEX_WAIT, u32(t), none)
         t = atomic_load(block[1], acquire)
+    }
+    comptime if (CL_RACES == 1) {          // ce que le thread a fait avant de sortir, vu d'ici (#92)
+        cl_hg(HG_HAPPENS_AFTER, u64(block), 0)
     }
     var size: u64 = block[2]
     var base: ptr<u8> = ptr<u8>(block[3])

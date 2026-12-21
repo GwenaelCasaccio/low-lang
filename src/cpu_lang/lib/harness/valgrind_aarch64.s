@@ -21,6 +21,30 @@ cl_vg:
     .type cl_vg, %function
     .size cl_vg, . - cl_vg
 
+// cl_hg(request, a, b): a request of Helgrind and DRD (#92), its six words on the stack
+    .globl cl_hg
+    .p2align 4
+cl_hg:
+    .cfi_startproc
+    sub sp, sp, #48
+    .cfi_adjust_cfa_offset 48
+    stp x0, x1, [sp]
+    stp x2, xzr, [sp, #16]
+    stp xzr, xzr, [sp, #32]
+    mov x4, sp
+    mov x3, #0
+    ror x12, x12, #3
+    ror x12, x12, #13
+    ror x12, x12, #51
+    ror x12, x12, #61
+    orr x10, x10, x10
+    add sp, sp, #48
+    .cfi_adjust_cfa_offset -48
+    ret
+    .cfi_endproc
+    .type cl_hg, %function
+    .size cl_hg, . - cl_hg
+
 // A word in .data: the writable segment is then mapped from the file, and valgrind reads the
 // symbols and the lines of the executable only once it has seen that mapping (a .bss alone is not).
     .data

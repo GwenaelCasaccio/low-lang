@@ -92,6 +92,22 @@ def _with_halves(instr: IrInstr) -> tuple[set[str], set[str]]:
     return reads | {r + UPPER for r in reads & wide}, writes | {r + UPPER for r in writes if r.startswith("zmm")}
 
 
+def _widened(i: IrInstr, nxt: object) -> bool:
+    """setcc on a byte register, then movzx of the whole register from that byte: the setcc reads
+    nothing of the rest of the register (a bool written, #92: after a call, cas then sete)."""
+    if not (i.mnemonic.startswith("set") and len(i.operands) == 1 and isinstance(i.operands[0], RegOp)):
+        return False
+    byte = i.operands[0].info
+    return (
+        isinstance(nxt, IrInstr)
+        and nxt.mnemonic == "movzx"
+        and len(nxt.operands) == 2
+        and all(isinstance(o, RegOp) for o in nxt.operands)
+        and nxt.operands[1] == i.operands[0]
+        and nxt.operands[0].info.canonical == byte.canonical  # type: ignore[union-attr]
+    )
+
+
 def written_by(fn: IrFunction, callees: Callable[[str], set[str]]) -> set[str]:
     """Registers a call to fn may change (its callees included), minus those it saves with push/pop."""
     items = flatten(fn.body)
@@ -150,11 +166,14 @@ def check_calls(fn: IrFunction, writes: Callable[[str], set[str]]) -> list[Diagn
         for s in ss:
             preds[s].append(k)
     rw: list[tuple[set[str], set[str]]] = []
-    for i in items:
+    for k, i in enumerate(items):
         if isinstance(i, IrInstr) and i.mnemonic == "call" and isinstance(i.operands[0], LabelOp):
             rw.append((set(), writes(i.operands[0].label)))
         elif isinstance(i, IrInstr) and i.tail:  # return tail g(x): g reads its arguments
             rw.append((set(i.args), set()))
+        elif isinstance(i, IrInstr) and _widened(i, items[k + 1] if k + 1 < len(items) else None):
+            reads, written = _with_halves(i)
+            rw.append((reads - written, written))  # sete sil ; movzx esi, sil: the rest never read
         elif isinstance(i, IrInstr):
             rw.append(_with_halves(i))
         else:
