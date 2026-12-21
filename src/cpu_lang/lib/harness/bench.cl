@@ -124,7 +124,7 @@ fn _fail(name: slice<u8>, got: i64) {
 // --- la mémoire -----------------------------------------------------------------------------
 
 fn _pages(bytes: u64) -> ptr<u8> {
-    var none: ptr<u8> = 0
+    var none: ?ptr<u8> = 0
     var got: i64 = sys_mmap(none, bytes + PAGE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0)
     if (got < 0) {
         _fail("memory", got)
@@ -363,7 +363,7 @@ fn _time(job: ptr<u64>) {
     for (var w: u64 = 0; w < 20; w += 1) {         // une horloge stable avant le premier essai
         _clock(&v[1])
     }
-    var each: ptr<u64> = 0
+    var each: ptr<u64> = ptr<u64>(8)       // un seul thread : jamais lu (ptr<T> n'est jamais nul, #82)
     if (threads > 1) {
         each = ptr<u64>(_pages(8 * reps))
         _start_threads(job)
@@ -567,7 +567,7 @@ fn cl_bench(argc: i32, argv: ptr<ptr<u8>>) -> i32 {
     if (argc < 3) {
         return 2
     }
-    var none: ptr<u8> = 0
+    var none: ?ptr<u8> = 0
     var report: i64 = sys_openat(AT_FDCWD, argv[2], O_WRONLY | O_CREAT | O_TRUNC, 420)
     if (report < 0) {
         return 2

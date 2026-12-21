@@ -97,6 +97,41 @@ test "an explicit heap with a ceiling" {
 `std.arena` (bump allocation, freed all at once) and `std.pool` (objects of one type, freed one
 by one) are built on top of it.
 
+### std.handle: generational handles
+
+When an object lives a long and unpredictable time and no static rule can prove that nobody
+uses it after it is freed, `std.handle` gives you a check you can see and count. A
+`Handle<T>` is 8 bytes: the index of a slot and the slot's generation when the handle was made.
+Every `slot_get` compares the two (a `cmp` and a `jne` to a trap placed after the function);
+`slot_free` moves the generation on, so every older handle hits the trap.
+
+```cl
+import std.handle
+
+struct Node {
+    v: u64
+}
+
+test "a handle after free is caught" {
+    var h: Heap
+    assert(heap_init(&h, 1 << 24))
+    var s: Slots<Node>
+    assert(slots_init(Node, &s, &h, 16))
+    var k: Handle<Node>
+    assert(slot_new(Node, &s, &k))
+    var n: ptr<Node> = slot_get(Node, &s, k)
+    n[0].v = 42
+    slot_free(Node, &s, k)
+    assert(slot_alive(Node, &s, k) == 0)     // slot_get(Node, &s, k) would trap here
+    slots_free(Node, &s, &h)
+    heap_release(&h)
+}
+```
+
+The check is written `@branch(check)` in front of its `if`: it is never taken, and the
+simulator counts it in `checks_per_iter`, like a bounds check. Under `cpu-lang test`, a failed
+check reports its line.
+
 ### Testing with a guard heap
 
 In a test, `heap_init_guard(&h, ceiling)` replaces `heap_init` and gives you a guard heap, in
@@ -612,17 +647,15 @@ test "read an array of objects through a schema" {
     var entered: bool = json_enter(&c)          // into the root object
     assert(json_find(&c, "repos"))
     assert(json_array(&c))
-    var stars: u64 = 0
-    var n: u64 = 0
+    assert(json_next(&c))
     var first: Repo
+    assert(json_object(Repo, &c, &first))      // generated at compile time for Repo
+    var stars: u64 = first.stars
+    var n: u64 = 1
     while (json_next(&c)) {
         var repo: Repo
-        assert(json_object(Repo, &c, &repo))   // generated at compile time for Repo
+        assert(json_object(Repo, &c, &repo))
         stars += repo.stars
-        if (n == 0) {
-            @copy
-            first = repo
-        }
         n += 1
     }
     r = json_error(&c)
@@ -645,8 +678,9 @@ test "read an array of objects through a schema" {
   `f64`, `bool`, `JsonStr`, `Option<u64>` (for `null`), or another struct. A document that does
   not follow the schema is refused with `JsonError.Schema`.
 - `JsonStr` points into the document's text buffer, with escapes already resolved.
-- `@copy` is required to copy a whole struct (`first = repo`): copies of structs are always
-  written out.
+- `first` is filled by `json_object` before the loop: a struct written only inside a loop that
+  may not run would be refused when read after it (see
+  [chapter 5](05-memory.md#a-local-array-or-struct-is-written-before-it-is-read)).
 
 The README compares it with simdjson's On-Demand API on simdjson's own corpus: 1.15 to 1.36
 times its time on Golden Cove.
@@ -695,6 +729,7 @@ between threads. The simulator counts 3.0 cycles per `xoshiro_next` on Golden Co
 | `std.int` | `checked_*`, `saturating_*`, `wrapping_*`, `clz`, `ctz`, `rotl`, `rotr`, `bswap` |
 | `std.vec` | `map`, `zip`, `scan` with closures; `add_f32`, `copy_f32`... |
 | `std.arena`, `std.pool` | bump and pool allocation on a `Heap` |
+| `std.handle` | generational handles: `Slots<T>`, `Handle<T>`, a counted check at each access |
 | `std.deque`, `std.queue`, `std.bitset` | containers on a `Heap` |
 | `std.iter`, `std.option` | the `Iterator` interface, `Option<T>` and `Result<T, E>` |
 | `std.thread`, `std.chan`, `std.mpmc`, `std.work` | threads and their tools (chapter 10) |

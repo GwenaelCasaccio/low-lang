@@ -56,6 +56,7 @@ fn counted(n: u64) -> u64 {
     r.data[0] = 0
     r.data[1] = 5
     r.ps[0] = r.data
+    r.tag = 0
     for (var i: u64 = 0; i < n; i += 1) {
         r.data[0] += r.data[1]
         r.tag = 3

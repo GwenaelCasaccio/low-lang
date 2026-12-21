@@ -195,7 +195,8 @@ def _site_block(body: tuple[s.Stmt, ...], reach: set[str]) -> tuple[s.Stmt, ...]
 
 def _assumed[T](node: T) -> T:
     """`match assume (op)` checked: an `else` that stops at the harness, which says the line and the
-    value (cl_shape(line, 3, op, 0)). Outside cpu-lang test, the match has no bound at all."""
+    value (cl_shape(line, 3, op, 0)). Outside cpu-lang test, the match has no bound at all.
+    `@branch(check) if (...) { ud2 }` (std.handle) stops there too: cl_shape(line, 4, 0, 0)."""
     if isinstance(node, tuple):
         return tuple(_assumed(x) for x in node)  # type: ignore[return-value]
     if not dataclasses.is_dataclass(node) or isinstance(node, type):
@@ -208,6 +209,16 @@ def _assumed[T](node: T) -> T:
             changes[fl.name] = new
     if changes:
         node = dataclasses.replace(node, **changes)
+    if (
+        isinstance(node, s.If)
+        and node.profile is not None
+        and node.profile.bounds
+        and len(node.then) == 1
+        and isinstance(node.then[0], s.Instr)
+        and node.then[0].mnemonic == "ud2"
+    ):  # @branch(check) { ud2 }, a check written by hand (std.handle): the harness says the line
+        call = s.FnCall("cl_shape", (s.Imm(node.line), s.Imm(4), s.Imm(0), s.Imm(0)))
+        node = dataclasses.replace(node, then=(s.CallStmt(call, node.line),))
     if isinstance(node, s.Match) and node.assume:
         call = s.FnCall("cl_shape", (s.Imm(node.line), s.Imm(3), node.value, s.Imm(0)))
         trap = s.Arm((), (s.CallStmt(call, node.line),), node.line)
@@ -391,6 +402,8 @@ def _outcomes(
             line = int(event[1])
             if event[0] in GUARD_EVENTS:
                 detail = _guard_detail(event, leaks)
+            elif event[0] == "shape" and event[2] == "4":
+                detail = f"ligne {line} : vérification écrite en échec (@branch(check))"
             elif event[0] == "shape" and event[2] == "3":
                 detail = f"ligne {line} : match assume : la valeur {event[3]} ne prend aucun bras"
             elif event[0] == "shape" and event[2] == "1":
