@@ -175,7 +175,7 @@ garde environ 47 tours en vol (512 uops dans le ROB) et 15 défauts ensemble, le
 | saut libre | `fin:` puis `jne fin`, `jmp fin` ; `@branch(taken = 5%)` devant un saut conditionnel ; un saut vers un label hors de la boucle la termine |
 | fonction typée | `fn sq(x: f32) -> f32 { return x * x }`, `y = sq(a[i])`, `f(a, n)` : arguments et résultat System V ; `ret` (et `vzeroupper` si des ymm servent) implicites en fin de fonction |
 | appel à la main | `call f` (fonction du même fichier), `push`/`pop`, `ret` |
-| condition | `if (x >= 128) { ... } else { ... }` → `cmp` + saut inverse ; `else if`, `&&`, `\|\|`, `!` ; `@branch(taken = 30%)` ou `@branch(pattern = "TTN")` |
+| condition | `if (x >= 128) { ... } else { ... }` → `cmp` + saut inverse ; `else if`, `&&`, `\|\|`, `!` ; `@branch(taken = 30%)` ou `@branch(pattern = "TTN")` ; `@branch(check)` : une vérification écrite, jamais prise, comptée par `checks_per_iter` |
 | types | `u8 u16 u32 u64 i8 i16 i32 i64 bool f32 f64`, vecteurs `f32x8`..., `ptr<T>` ; conversions `u8(x)`, `f32(i)`, `i64(f)` ; `b = x < y` (setcc) ; `if (b)` |
 | données | `const N = 64`, `const T: [u8; 4] = [1, 2, 3, 4]`, `const MSG = "salut"` (.rodata), `global hits: u64 = 0` (.data/.bss), `var buf: [f32; 64]` (pile) |
 | littéraux | `x * 0.5` (constante en .rodata : `dword`/`qword`, ou le vecteur entier, plié dans l'instruction), `x = 0.0` (vxorps), `puts("texte")` (tableau anonyme, son adresse) |
@@ -5827,6 +5827,7 @@ coût par élément, pour le P-core et pour l'E-core**, vérifiés par
 | `std.bitset` | `Bitset` : `bitset_init(&b, &h, bits)`, `bitset_set`, `_clear`, `_flip`, `_has`, `bitset_next(&b, i)`, `bitset_count`, `bitset_and`, `_or`, `_xor`, `_minus` (sur place), `for (i in bitset_each(&b))` |
 | `std.file` | `file_map(chemin)`, `file_read(fd)` (→ `(octets, longueur)`, un 0 après ; une longueur négative est l'erreur du noyau), `file_unmap` : un fichier entier, sans la libc | `mmap` : rien n'est copié | idem |
 | `std.pool` | `Pool`, `pool_init(&pl, &h)`, `pool_alloc(T, &pl)` (→ `Option<ptr<T>>`), `pool_free(T, &pl, p)`, `pool_live`, `pool_release` : objets d'un type, libérables un par un (liste libre), sur un tas de `std.alloc` | réutiliser : 1 lecture + 1 écriture ; libérer : 4 instructions | idem |
+| `std.handle` | `Slots<T>`, `Handle<T>`, `slots_init(T, &s, &h, cap)`, `slot_new(T, &s, &k)` (→ `bool`), `slot_get(T, &s, k)` (→ `ptr<T>`, piège si libérée), `slot_alive`, `slot_free(T, &s, k)`, `slots_live`, `slots_free` : poignées générationnelles, indice et génération sur 32 bits (#83) | un accès : 2 lectures + `cmp` + `jne` (`@branch(check)`, compté par `checks_per_iter`) | idem |
 | `std.str` | `str_len`, `str_eq`, `str_hash` (FNV-1a), `str_find`, `str_parse_u64`, `str_copy`, `str_concat`, `str_from_u64`, `str_print` : des `slice<u8>` | `str_hash` 4 c/octet (dépendances) ; `str_find` 2 c, `str_eq` 2,5 c / 32 octets | 6 ; `str_find` 3, `str_eq` 3,5 / 32 |
 | `std.text` | `text_find(s, quoi)` (une sous-chaîne), `text_starts_with`, `text_ends_with`, `text_trim` ; les générateurs `text_split(s, c)` et `text_lines(s)`. Rien n'est copié : les morceaux sont des tranches de `s` (#285) | 32 octets par bloc | 32 octets par bloc |
 | `std.int` | `checked_*`, `saturating_*`, `wrapping_*` (`add`, `sub`, `mul`), `clz`, `ctz`, `rotl`, `rotr`, `bswap`, `bit_reverse`, pour tout entier de 8 à 64 bits (#288) | scalaire | scalaire |
@@ -6071,6 +6072,26 @@ coût par élément, pour le P-core et pour l'E-core**, vérifiés par
 - **Appel terminal** : après `return f(x)`, ou `f(x)` suivi de `return`, la fonction ne relit
   rien ; aucune variable n'a donc à survivre à cet appel, même si elle est relue plus bas
   sur l'autre branche d'un `if`. C'est ce qui garde un chemin rapide sans sauvegarde de registres.
+- **Poignées générationnelles** (`std.handle`, #83) : pour les objets à durée de vie longue et
+  imprévisible, là où l'analyse statique ne prouve rien. Une `Handle<T>` tient dans 8 octets :
+  l'indice de la place (`index: u32`) et sa génération (`gen: u32`). `slot_get(Node, &s, k)`
+  compare la génération de la poignée à celle de la place, `cmp` + `jne` vers un piège rangé
+  après la fonction ; `slot_free` avance la génération, et toute poignée plus ancienne tombe
+  dans le piège (une utilisation après libération, une double libération). Le test est écrit
+  `@branch(check)` devant le `if` : jamais pris, compté par `checks_per_iter` comme un test de
+  bornes, vu par le simulateur ; sous `cpu-lang test`, le piège dit la ligne
+  (« vérification écrite en échec (@branch(check)) »). Les places ne bougent pas (capacité fixée
+  à `slots_init`) ; une place arrivée à la génération 2^32 - 1 n'est plus reprise.
+
+  ```
+  import std.handle
+  var s: Slots<Node>
+  slots_init(Node, &s, &h, 1024)
+  var k: Handle<Node>
+  if (slot_new(Node, &s, &k) == 0) { ... }    // plein
+  var n: ptr<Node> = slot_get(Node, &s, k)    // mov, mov, cmp, jne : un test par accès
+  slot_free(Node, &s, k)
+  ```
 - **Pool** (`std.pool`) : la libération un par un, d'objets d'un type, sans calculer de
   classe. `pool_init(&pl, &h)` sur un tas de `std.alloc`, puis `pool_alloc(Node, &pl)` (un
   `Option<ptr<Node>>`) et `pool_free(Node, &pl, n)`. Un bloc libéré garde dans ses 8 premiers

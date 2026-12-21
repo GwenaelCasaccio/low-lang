@@ -1140,9 +1140,14 @@ class _ToSyntax(Transformer[Token, s.Module]):
     def branch_attr(self, meta: Meta, ch: list[Any]) -> s.BranchProfile:
         expects = tuple(c for c in ch if isinstance(c, s.Expect))
         fields = dict(c for c in ch if not isinstance(c, s.Expect))
+        check = bool(fields.pop("check", False))
         unknown = set(fields) - {"taken", "pattern"}
         if unknown:
             raise ParseError(f"@branch: paramètre inconnu {sorted(unknown)} (taken, pattern)", meta.line, meta.column)
+        if check:  # @branch(check): a check written by hand, never taken, counted as one (checks_per_iter)
+            if fields or expects:
+                raise ParseError("@branch(check) : seul, jamais pris", meta.line, meta.column)
+            return s.BranchProfile(taken=0.0, bounds=True)
         pattern = fields.get("pattern")
         if pattern is not None and (not pattern or set(pattern) - {"T", "N"}):
             raise ParseError('@branch: pattern = "TTN" (T: pris, N: non pris)', meta.line, meta.column)
@@ -1152,6 +1157,9 @@ class _ToSyntax(Transformer[Token, s.Module]):
         if (taken is not None and pattern is not None) or (taken is None and pattern is None and not expects):
             raise ParseError("@branch: donner soit taken, soit pattern (et/ou des contrats)", meta.line, meta.column)
         return s.BranchProfile(taken, pattern, expects)
+
+    def branch_check(self, meta: Meta, ch: list[Token]) -> tuple[str, bool]:
+        return ("check", True)
 
     def branch_contract(self, meta: Meta, ch: list[Token]) -> s.Expect:
         name, op, value = ch
