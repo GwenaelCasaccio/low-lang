@@ -540,6 +540,38 @@ thread exits (`CLONE_CHILD_CLEARTID`), then `munmap`s the stack. The README meas
 11 µs to create and join one thread on a P-core: a `spawn` is only worth it for work much
 longer than that.
 
+### What a thread may borrow
+
+A scope joins its threads before it ends, so what a `spawn` lends only has to live that long. A
+local of the scope, or of the function before it, is fine. A variable declared inside a loop of
+the scope is not: the next turn reuses its slot while the thread still reads it.
+
+```cl-error
+import std.thread
+
+fn clear(p: ptr<u64>) {
+    p[0] = 0
+}
+
+fn each() {
+    scope {
+        for (var i: u64 = 0; i < 4; i += 1) {
+            var c: [u64; 1]
+            spawn(stack = 16384) clear(&c[0])
+        }
+    }
+}
+```
+
+```text
+erreur: spawn clear : &c[0] prête c, déclarée ligne 10 dans un bloc du scope, qui finit avant que ses threads ne soient attendus : sa case servirait à autre chose (le tour suivant d'une boucle) pendant que le thread la lit ; déclare-la au niveau du scope, ou avant lui
+```
+
+("&c[0] lends c, declared in a block of the scope that ends before its threads are joined.") The
+same check refuses a `defer` inside the scope that touches what a thread was lent (it runs
+before the join; write it before the scope instead), and an arena reset, freed, or allocated in
+while a thread of the scope uses it.
+
 ## One copy per thread: `tls var`
 
 ```cl
