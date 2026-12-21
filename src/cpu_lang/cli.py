@@ -378,12 +378,18 @@ def test_cmd(  # noqa: PLR0917 - les options de la commande
     ] = 0,
     seed: Annotated[int, typer.Option("--seed", help="la graine du premier ordonnancement (les suivants : +1)")] = 1,
     depth: Annotated[int, typer.Option("--depth", help="d de PCT : les bogues de d − 1 contraintes d'ordre")] = 3,
+    memcheck: Annotated[
+        bool,
+        typer.Option("--memcheck", help="sous valgrind (memcheck) : accès invalides, valeurs non initialisées, fuites"),
+    ] = False,
 ) -> None:
     """Exécute les blocs `test "nom" { ... assert(...) ... }` sur la machine (as et ld ; cc
     seulement si le programme appelle la libc ; une autre cible tourne dans qemu-aarch64).
     Chaque fonction à tranches avec @data est aussi appelée une fois, chaque tranche finissant
     contre une page protégée. Avec --schedules N, chaque test qui lance des threads tourne aussi
-    dans la co-simulation sous N ordonnancements PCT (#208) ; --seed X --schedules 1 en rejoue un."""
+    dans la co-simulation sous N ordonnancements PCT (#208) ; --seed X --schedules 1 en rejoue un.
+    Avec --memcheck, sous valgrind (x86-64) : std.alloc, std.pool et std.arena lui disent leurs
+    blocs ; une erreur échoue le test avec sa ligne (#84)."""
     from cpu_lang import testing  # noqa: PLC0415
 
     with _validation(validate, turns):
@@ -393,7 +399,12 @@ def test_cmd(  # noqa: PLR0917 - les options de la commande
     try:
         with console.status("compilation et exécution des tests..."):
             outcomes, diags, output = testing.run(
-                file, uarch_avx512=ua.avx512, target=target, overflow_check=overflow_check, guard=not no_guard
+                file,
+                uarch_avx512=ua.avx512,
+                target=target,
+                overflow_check=overflow_check,
+                guard=not no_guard,
+                memcheck=memcheck,
             )
     except (testing.TestError, parser.ParseError) as e:
         err.print(f"[bold red]erreur:[/] {escape(str(e))}")

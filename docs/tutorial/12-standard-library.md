@@ -166,6 +166,11 @@ The guard heap only exists in the binary `cpu-lang test` builds. Everywhere else
 `bench`), `heap_init_guard` is `heap_init` and `alloc` is unchanged, so it never skews a
 measurement.
 
+`cpu-lang test --memcheck` runs the tests under valgrind's memcheck instead (x86-64). The heap of
+`std.alloc` is not `malloc`, so in the test binary `alloc`, `dealloc`, `std.pool` and `std.arena`
+describe their blocks to valgrind with client requests: a leak, a read after `dealloc` or after
+`arena_reset`, or a decision on bytes never written fails the test, with its line.
+
 ## std.sort and std.search
 
 ```cl
