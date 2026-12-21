@@ -15,7 +15,8 @@ The forms, in this order (deterministic, one line of report per iterator):
 n is `a.len`. `zip` requires equal lengths: tested before the loop under bounds(check), assumed
 otherwise; `zip_shortest` takes the smallest, once before the loop, without a branch
 (`min`: cmp + cmov, csel on aarch64). Every element read or written is a[i] with
-i < n <= a.len: no bounds check inside (R1).
+i < n <= a.len: no bounds check inside (R1). An empty slice runs no turn: the element-wise loop
+without a rest is guarded by n != 0 (#666).
 
 A name is a value: `x = ...` is an error that proposes `&x`.
 """
@@ -133,7 +134,7 @@ def unfold(
         body_stmts = (s.If(s.Cond(when.lhs, when.op, when.rhs, line), body_stmts, (), None, line),)
         elementwise = False
     if elementwise:
-        loop = replace(st, var=var, lo=s.Imm(0), hi=n, body=body_stmts, source=None)
+        loop = replace(st, var=var, lo=s.Imm(0), hi=n, body=body_stmts, source=None, may_be_empty=True)
         return Unfolded(tuple(before), (loop,), var, n, equal, f"for {it} : for {var} in 0..{n}, élément par élément")
     if st.options:
         opts = ", ".join(k for k, _ in st.options)

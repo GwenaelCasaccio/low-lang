@@ -874,6 +874,7 @@ class ForEach:
     line: int
     expects: tuple[Expect, ...] = ()
     source: Iter | None = None  # for x in a { }: over an iterator (var, lo, hi unused until slices.py)
+    may_be_empty: bool = False  # from an iterator: hi - lo may be 0 (an empty slice), the loop guarded (#666)
 
     def __str__(self) -> str:
         opts = "".join(f", {k} = {v}" for k, v in self.options)
@@ -947,10 +948,12 @@ class Spawn:
 @dataclass(frozen=True)
 class Parallel:
     """`parallel(threads = 8, split = dynamic(4096), id = t) for (...) { }`: the loop cut between
-    threads (#201). Rewritten by parallel.py into a scope and spawns, before threads.py."""
+    threads (#201); `parallel(threads = 4) for (&o, x) in zip(c, a) { }`, `for i in lo..hi { }`:
+    each thread on its own sub-slices (#91). Rewritten by parallel.py into a scope and spawns,
+    before threads.py."""
 
     options: tuple[tuple[str, Expr], ...]
-    loop: For
+    loop: For | ForEach
     line: int
 
     def __str__(self) -> str:

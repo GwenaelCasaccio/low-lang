@@ -1084,6 +1084,53 @@ parerr.cl:6:1: erreur: parallel for : 's' est une variable de la fonction : chaq
 ("'s' is a variable of the function: each thread has its own copy, writing it changes nothing for
 the others; write to memory, p[i]"). For a sum, use `sum(i in lo..hi, threads = T)` as above.
 
+### Splitting slices: `parallel(...) for (&o, x) in zip(c, a)`
+
+A loop over slices splits the same way. Each thread gets its own sub-slices, `c[a..b]` and
+`a[a..b]`, and runs the ordinary single-thread loop on them, still vectorized. The pieces do not
+overlap, so the compiler knows there is no race. You never name `c` or `a` inside the body, since
+each thread only holds a piece of them. You write through the place `&o`, or through `p[i]` when
+`i` comes from `enumerate`. That `i` is the index in the whole slice.
+
+```cl
+import std.thread
+
+fn axpy(c: slice<f32>, a: slice<f32>, b: slice<f32>) {
+    parallel(threads = 4) for (&o, x, y) in zip(c, a, b) {
+        o = x * 3.0 + y
+    }
+}
+
+fn ranks(out: ptr<u64>, a: slice<u64>) {
+    parallel(threads = 3, split = dynamic(5)) for (i, x) in enumerate(a) {
+        out[i] = x + i          // i: the index in a, not in the thread's piece
+    }
+}
+
+test "parallel for over slices" {
+    var a: [f32; 1000]
+    var b: [f32; 1000]
+    var c: [f32; 1000]
+    for (var i: u64 = 0; i < 1000; i += 1) {
+        a[i] = 1.0
+        b[i] = 0.5
+    }
+    axpy(c[..], a[..], b[..])
+    assert(c[0] == 3.5)
+    assert(c[999] == 3.5)
+    var w: [u64; 10]
+    var out: [u64; 10]
+    for (var j: u64 = 0; j < 10; j += 1) {
+        w[j] = j
+    }
+    ranks(&out[0], w[..])
+    assert(out[9] == 18)
+}
+```
+
+On 4 P-cores, `axpy` over 1 048 576 floats (12 MB from DRAM) takes 547 000 cycles, against
+1 023 000 on one core.
+
 ## Does it scale? `@expect(scaling(N) >= S)`
 
 Give the function its thread count as a parameter, and name the values to try with

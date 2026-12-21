@@ -147,13 +147,22 @@ class _Walk:
                 case s.Scope(body=body, line=line):
                     self.why = self.why or f"dans le scope de la ligne {line}"
                     self.stmt(body)
-                case s.Parallel(loop=loop, line=line):
+                case s.Parallel(loop=s.For() as loop, line=line):
                     self.stmt(loop.init)
                     self.expr((loop.cond, loop.step))
                     self.why = self.why or f"dans le parallel for de la ligne {line}"
                     if isinstance(loop.init, s.VarDecl):
                         self.mine = loop.init.name
                     self.stmt(loop.body)
+                case s.Parallel(loop=s.ForEach() as each, line=line):  # for i in lo..hi, for x in a (#91)
+                    self.expr((each.lo, each.hi))
+                    self.why = self.why or f"dans le parallel for de la ligne {line}"
+                    it = each.source
+                    if it is None:
+                        self.mine = each.var
+                    elif it.kind == "enumerate":  # the index in the whole slice
+                        self.mine = it.binds[0][0]
+                    self.stmt(each.body)
                 case s.Assign(target=target, op=op, value=value):
                     if isinstance(value, s.Atomic) or not op:
                         self.target(target)

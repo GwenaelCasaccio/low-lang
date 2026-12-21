@@ -1105,3 +1105,140 @@ def test_leftover_errors() -> None:
     ]
     for body, message in cases:
         assert message in _error(fn(body)), body
+
+
+EMPTY = """fn mul(c: slice<u64>, a: slice<u64>) {
+    for (&o, x) in zip(c, a) {
+        o = x * 3
+    }
+}
+
+fn bytes(c: slice<u8>, a: slice<u8>) {
+    for (&o, x) in zip(c, a) {
+        o = x + 1
+    }
+}
+
+fn floats(c: slice<f32>, a: slice<f32>) {
+    for (&o, x) in zip(c, a) {
+        o = x + 1.0
+    }
+}
+
+fn scalar(c: slice<u64>, a: slice<u64>) {
+    for (&o, x) in zip(c, a) {
+        var t: u64 = x + 1
+        o = t
+    }
+}
+
+fn idx(c: slice<u64>) {
+    for (i, x) in enumerate(c) {
+        c[i] = x + 1
+    }
+}
+
+fn back(c: slice<u64>) {
+    for &o in rev(c) {
+        o = o * 3
+    }
+}
+
+fn shortest(c: slice<u64>, a: slice<u64>) {
+    for (&o, x) in zip_shortest(c, a) {
+        o = x * 3
+    }
+}
+
+fn total(a: slice<u64>) -> u64 {
+    var s: u64 = 0
+    s = sum(x in a) x * 3
+    return s
+}
+
+fn filt(c: slice<u64>) {
+    for &o in c if o > 0 {
+        o = 0
+    }
+}
+
+test "mul" {
+    var a: [u64; 2]
+    var c: [u64; 2]
+    c[0] = 77
+    mul(c[0..0], a[0..0])
+    assert(c[0] == 77)
+}
+
+test "bytes" {
+    var a: [u8; 2]
+    var c: [u8; 2]
+    c[0] = 77
+    bytes(c[0..0], a[0..0])
+    assert(c[0] == 77)
+}
+
+test "floats" {
+    var a: [f32; 2]
+    var c: [f32; 2]
+    c[0] = 7.0
+    floats(c[0..0], a[0..0])
+    assert(c[0] == 7.0)
+}
+
+test "scalar" {
+    var a: [u64; 2]
+    var c: [u64; 2]
+    c[0] = 77
+    scalar(c[0..0], a[0..0])
+    assert(c[0] == 77)
+}
+
+test "idx" {
+    var c: [u64; 2]
+    c[0] = 77
+    idx(c[0..0])
+    assert(c[0] == 77)
+}
+
+test "back" {
+    var c: [u64; 2]
+    c[0] = 7
+    c[1] = 7
+    back(c[1..1])
+    assert(c[0] == 7)
+    assert(c[1] == 7)
+}
+
+test "short" {
+    var a: [u64; 2]
+    var c: [u64; 2]
+    c[0] = 77
+    shortest(c[0..0], a[0..1])
+    assert(c[0] == 77)
+}
+
+test "total" {
+    var a: [u64; 2]
+    a[0] = 5
+    assert(total(a[0..0]) == 0)
+}
+
+test "filt" {
+    var c: [u64; 2]
+    c[0] = 77
+    filt(c[0..0])
+    assert(c[0] == 77)
+}
+"""
+
+
+@pytest.mark.parametrize("target", ["x86_64", pytest.param("aarch64", marks=needs_qemu)])
+def test_an_empty_slice_runs_no_turn(tmp_path: Path, target: str) -> None:
+    """#666: the element-wise loop without a vector nor a rest (a 64-bit product, bytes) was a
+    do-while: on empty slices it read and wrote one element. Each form, on empty slices."""
+    path = tmp_path / "empty.cl"
+    path.write_text(EMPTY)
+    outcomes, diags, _ = testing.run(path, target=target)
+    assert not [d for d in diags if d.level is Level.ERROR], diags
+    assert len(outcomes) == 9 and all(o.ok for o in outcomes), outcomes
