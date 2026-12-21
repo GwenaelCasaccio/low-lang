@@ -335,6 +335,36 @@ erreur: peek : total est gardée par m[0] (guarded_by) : lue hors de lock(m[0])
 compiler knows at each line which locks are held. Nothing remains at run time: the assembly is
 the same as without `guarded_by`.
 
+### Taking two locks: `lock_order`
+
+Two threads that take the same two locks in opposite orders can wait for each other forever.
+`lock_order` writes the order down, and the compiler refuses the inversion:
+
+```cl-error
+global m: [u64; 1]
+global n: [u64; 1]
+global moved: [u64; 1]
+
+lock_order m < n
+
+fn back() {
+    lock(n[0]) {
+        lock(m[0]) {
+            moved[0] -= 1
+        }
+    }
+}
+```
+
+```text
+erreur: lock(m[0]) dans lock(n[0]) : lock_order met m[0] avant n[0] ; un thread qui les prend dans l'ordre écrit et celui-ci s'attendraient l'un l'autre (interblocage)
+```
+
+("lock_order puts m[0] before n[0]: a thread that takes them in the written order and this one
+would wait for each other.") Once a file has a `lock_order`, every pair of nested locks must be
+ordered, so the check is complete: a critical section holds no call, so each nesting is in the
+text. Taking a lock you already hold is refused even without `lock_order`.
+
 ## Threads: `scope { spawn(stack = N) f(...) }`
 
 ```cl
