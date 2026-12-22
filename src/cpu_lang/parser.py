@@ -925,6 +925,28 @@ class _ToSyntax(Transformer[Token, s.Module]):
             raise ParseError("barrier(...) @tree(k, id) : des groupes de 2 au moins", meta.line, meta.column)
         return s.CallStmt(s.FnCall("barrier_tree", (s.Ref(cell), n, k, me)), meta.line)
 
+    def stack_block(self, meta: Meta, ch: list[Any]) -> s.Stmt:
+        """`stack { ... }` (#374): stacksave / stackrestore written out. The stack pointer kept at
+        the entry, put back at each exit (the end, a break, a continue, a return): what the
+        `on stack` arrays of the body took is given back there, so they may be in a loop.
+
+            stack { body }   ->   { var stack12.sp: u64 = stack_save()
+                                    defer stack_restore(stack12.sp)
+                                    body }
+
+        One mov each (mov r, rsp / mov rsp, r; sp on aarch64), see exprs.stack_alloc."""
+        if not _has_stack_array(tuple(ch[0])):  # nothing taken: a plain block, no mov
+            return s.If(s.Cond(s.Imm(1), "==", s.Imm(1), meta.line), tuple(ch[0]), (), None, meta.line, block=True)
+        mark = f"stack{meta.line}.sp"
+        restore = s.Assign(s.Values(()), "", s.Atomic("stack_restore", (s.Name(mark),)), meta.end_line)
+        stmts = (
+            s.VarDecl(mark, "u64", meta.line),
+            s.Assign(s.Name(mark), "", s.Atomic("stack_save", ()), meta.line),
+            s.Defer((restore,), meta.line),
+            *ch[0],
+        )
+        return s.If(s.Cond(s.Imm(1), "==", s.Imm(1), meta.line), stmts, (), None, meta.line, block=True)
+
     def sstack_stmt(self, meta: Meta, ch: list[Any]) -> s.SStack:
         return s.SStack(ch[0], meta.line, meta.end_line)
 
@@ -2432,7 +2454,8 @@ def _stack_arrays(
             if in_loop:
                 return (
                     st.line,
-                    f"var {target}: ... on stack : dans une boucle, chaque tour en prendrait plus ; avant elle",
+                    f"var {target}: ... on stack : dans une boucle, chaque tour en prendrait plus ; avant elle, "
+                    "ou dans un bloc stack { } qui rend la pile à chaque tour",
                 )
             if inline:
                 return st.line, f"var {target}: ... on stack : dans une fonction @inline (recopiée chez qui l'appelle)"
@@ -2441,6 +2464,8 @@ def _stack_arrays(
                     st.line,
                     f"var {target}: ... on stack : dans un {gen} fn (son corps part dans une autre fonction)",
                 )
+        if isinstance(st, s.Assign) and isinstance(st.value, s.Atomic) and st.value.fn == "stack_save":
+            in_loop = False  # stack { } (#374): what follows in this block is given back at its end
         if isinstance(st, s.Return) and isinstance(st.value, s.FnCall) and st.value.mode == "tail":
             return st.line, "return tail dans une fonction aux tableaux sur la pile : ils seraient rendus avant l'appel"
         inner = [getattr(st, a) for a in ("then", "orelse", "body") if isinstance(getattr(st, a, None), tuple)]

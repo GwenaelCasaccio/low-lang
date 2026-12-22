@@ -6,8 +6,9 @@
 //   pile des threads (spawn(stack = ...)) compte N éléments.
 // - la fonction garde un pointeur de cadre : rbp sur x86-64 (pris pour toute la fonction, plus de
 //   zone rouge), x29 sur aarch64 (déjà là). `cpu-lang check` le dit.
-// - pas dans une boucle (chaque tour en prendrait plus), ni dans une fonction @inline, un gen fn,
-//   un async fn, ni avec un return tail : refusé à la compilation.
+// - pas dans une boucle (chaque tour en prendrait plus), sauf dans un bloc `stack { }` (#374) qui
+//   rend la pile à chaque sortie (un mov à l'entrée, un à la sortie) ; ni dans une fonction
+//   @inline, un gen fn, un async fn, ni avec un return tail : refusé à la compilation.
 
 // les chiffres de x en base b, du dernier au premier, dans un tampon pris sur la pile
 fn digit_sum(x: u64, b: u64) -> u64 {
@@ -44,6 +45,24 @@ fn squares(n: u64) -> u64 {
     return sum(sq, n)
 }
 
+// un tableau de taille différente à chaque tour : stack { } rend la pile à la fin de chaque tour,
+// elle reste bornée (575 octets au plus) sur un million de tours
+@data(rounds = 1000)
+fn churn(rounds: u64) -> u64 {
+    var acc: u64 = 0
+    for (var r: u64 = 0; r < rounds; r += 1) {
+        stack {
+            var n: u64 = (r & 63) + 1
+            var buf: [u64; n] on stack @max(64)
+            for (var i: u64 = 0; i < n; i += 1) {
+                buf[i] = i
+            }
+            acc += sum(buf, n)
+        }
+    }
+    return acc
+}
+
 test "les chiffres" {
     assert(digit_sum(1234, 10) == 10)
     assert(digit_sum(255, 2) == 8)
@@ -54,4 +73,13 @@ test "des carrés sur la pile" {
     assert(squares(10) == 285)
     assert(squares(256) == 5559680)
     assert(squares(0) == 0)
+}
+
+test "un million de tours, la pile bornée" {
+    var expect: u64 = 0
+    for (var r: u64 = 0; r < 1000000; r += 1) {
+        var n: u64 = (r & 63) + 1
+        expect += n * (n - 1) / 2
+    }
+    assert(churn(1000000) == expect)
 }

@@ -1,4 +1,4 @@
-"""#373: `var buf: [T; n] on stack @max(N)`, local arrays of a size known at run time."""
+"""#373: `var buf: [T; n] on stack @max(N)`, local arrays of a size known at run time; #374: `stack { }`."""
 
 from __future__ import annotations
 
@@ -205,3 +205,113 @@ def test_the_example_runs(target: str | None) -> None:
     outcomes, diags, _ = testing.run(EXAMPLES / "stack_arrays.cl", target=target)
     assert not [d for d in diags if d.level is Level.ERROR], diags
     assert outcomes and all(o.ok for o in outcomes), outcomes
+
+
+LOOP = """fn total(p: ptr<u64>, n: u64) -> u64 {
+    var s: u64 = 0
+    for (var i: u64 = 0; i < n; i += 1) {
+        s += p[i]
+    }
+    return s
+}
+
+fn churn(rounds: u64) -> u64 {
+    var acc: u64 = 0
+    for (var r: u64 = 0; r < rounds; r += 1) {
+        stack {
+            var n: u64 = (r & 63) + 1
+            var buf: [u64; n] on stack @max(64)
+            for (var i: u64 = 0; i < n; i += 1) {
+                buf[i] = i
+            }
+            acc += total(buf, n)
+        }
+    }
+    return acc
+}
+
+fn first_big(rounds: u64, limit: u64) -> u64 {
+    var found: u64 = 0
+    for (var r: u64 = 0; r < rounds; r += 1) {
+        stack {
+            var buf: [u64; 64] on stack @max(64)
+            buf[0] = r
+            if (r % 3 == 0) {
+                continue
+            }
+            if (buf[0] > limit) {
+                found = buf[0]
+                break
+            }
+        }
+    }
+    return found
+}
+
+fn early(rounds: u64) -> u64 {
+    for (var r: u64 = 0; r < rounds; r += 1) {
+        stack {
+            var buf: [u64; 8] on stack @max(8)
+            buf[7] = r
+            if (r == 500000) {
+                return buf[7]
+            }
+        }
+    }
+    return 0
+}
+
+test "un million de tours" {
+    var expect: u64 = 0
+    for (var r: u64 = 0; r < 1000000; r += 1) {
+        var n: u64 = (r & 63) + 1
+        expect += n * (n - 1) / 2
+    }
+    assert(churn(1000000) == expect)
+}
+
+test "continue, break, return rendent la pile" {
+    assert(first_big(2000000, 1000000) == 1000001)
+    assert(early(1000000) == 500000)
+}
+"""
+
+
+def test_a_stack_block_is_one_mov_in_one_mov_out() -> None:
+    code = _function(_asm(LOOP.split("test ", maxsplit=1)[0]), "churn")
+    buf = code[code.index("and rsp, -64") + 1]  # buf = rsp, the array's start
+    saves = [c for c in code if c.endswith(", rsp") and c.startswith("mov r") and c not in ("mov rbp, rsp", buf)]
+    restores = [c for c in code if c.startswith("mov rsp, r") and c != "mov rsp, rbp"]
+    assert len(saves) == 1 and len(restores) == 1, code
+    assert code.index(saves[0]) < code.index("and rsp, -64") < code.index(restores[0])
+    a64 = _function(_asm(LOOP.split("test ", maxsplit=1)[0], "aarch64"), "churn")
+    assert (
+        sum(1 for c in a64 if c.startswith("mov x") and c.endswith(", sp") and c not in ("mov x29, sp", "mov x16, sp"))
+        == 1
+    )
+    assert sum(1 for c in a64 if c.startswith("mov sp, x") and c not in ("mov sp, x29", "mov sp, x16")) == 1
+
+
+def test_an_empty_stack_block_costs_nothing() -> None:
+    src = "fn f(n: u64) -> u64 {\n    var s: u64 = 0\n    stack {\n        s = n + 1\n    }\n    return s\n}\n"
+    plain = src.replace("    stack {\n", "    if (n == n) {\n")
+    code = _function(_asm(src), "f")
+    assert "rbp" not in " ".join(code) and not [c for c in code if "rsp" in c]
+    assert len(code) <= len(_function(_asm(plain), "f"))
+
+
+def test_a_loop_still_refuses_an_array_outside_a_block() -> None:
+    src = LOOP.split("test ", maxsplit=1)[0].replace("        stack {\n", "        if (r < rounds) {\n", 1)
+    with pytest.raises(ParseError, match=r"ou dans un bloc stack \{ \}"):
+        parser.parse(src)
+
+
+@needs_cc
+@pytest.mark.parametrize("target", TARGETS)
+def test_a_million_rounds_keep_the_stack_bounded(tmp_path: Path, target: str | None) -> None:
+    """Without the block, a million rounds of up to 575 bytes: far past the 8 MiB stack."""
+    path = tmp_path / "loop.cl"
+    path.write_text(LOOP)
+    outcomes, diags, _ = testing.run(path, target=target)
+    assert not [d for d in diags if d.level is Level.ERROR], diags
+    assert [o.ok for o in outcomes] == [True, True], outcomes

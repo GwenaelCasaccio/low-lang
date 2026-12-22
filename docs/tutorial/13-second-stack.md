@@ -309,14 +309,52 @@ x86-64 (and has no red zone any more); `cpu-lang check` says so:
 ```
 
 The bound makes the worst case known: the stack analysis of `spawn(stack = ...)` counts it. Such
-an array cannot be declared inside a loop, nor in an `@inline`, `gen` or `async` function. Use
-the second stack when the buffer must outlive the function or has no bound.
+an array cannot be declared in an `@inline`, `gen` or `async` function. Use the second stack when
+the buffer must outlive the function or has no bound.
+
+Nor can it be declared inside a loop on its own: nothing is given back before the return, so
+each pass would take more. A `stack { }` block fixes that. It keeps the stack pointer at its
+entry (one `mov`) and puts it back at each exit (one `mov`), including `break`, `continue` and
+`return`:
+
+```cl
+fn total(p: ptr<u64>, n: u64) -> u64 {
+    var s: u64 = 0
+    for (var i: u64 = 0; i < n; i += 1) {
+        s += p[i]
+    }
+    return s
+}
+
+fn churn(rounds: u64) -> u64 {
+    var acc: u64 = 0
+    for (var r: u64 = 0; r < rounds; r += 1) {
+        stack {
+            var n: u64 = (r & 63) + 1
+            var buf: [u64; n] on stack @max(64)   // given back at the end of each pass
+            for (var i: u64 = 0; i < n; i += 1) {
+                buf[i] = i
+            }
+            acc += total(buf, n)
+        }
+    }
+    return acc
+}
+
+test "a million passes, a bounded stack" {
+    assert(churn(1000000) > 0)
+}
+```
+
+A million passes of up to 575 bytes each would need hundreds of MiB without the block; with it,
+the stack never holds more than one pass.
 
 ## Summary
 
 | You want | Write |
 |---|---|
 | a bounded buffer for one function, on the call stack | `var buf: [T; n] on stack @max(N)` |
+| the same inside a loop, given back at each pass | `stack { var buf: [T; n] on stack @max(N) ... }` |
 | a run-time-sized buffer, freed at the end of a block | `sstack { var p = sstack_alloc_or_exit(T, n) ... }` |
 | to handle a full stack yourself | `sstack_alloc(T, n)` → `Option<ptr<T>>` |
 | to return memory to the caller | `-> slice<T in sstack>`, called inside the caller's block |

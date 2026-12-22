@@ -4780,6 +4780,17 @@ class Lowerer:
                 assert isinstance(result, s.Name)
                 self.stack_alloc(result, e.args[0], e.args[1])
                 return self.out
+            if e.fn in ("stack_save", "stack_restore"):  # stack { } (#374): one mov each
+                self.type = TYPES["u64"]
+                name = result if e.fn == "stack_save" else e.args[0]
+                assert isinstance(name, s.Name)
+                mark = self.fn.unspill(name)
+                op = self.reg(mark) if isinstance(mark, s.Name) else self.operand(mark)
+                if e.fn == "stack_save":
+                    self.raw("mov", op, RegOp("rsp"))
+                else:
+                    self.raw("mov", RegOp("rsp"), op)
+                return self.out
             if e.fn == "atomic_store" and result is not None:
                 raise self.fail(f"'{stmt}': atomic_store ne rend rien")
             if e.fn == "atomic_load" and result is None:

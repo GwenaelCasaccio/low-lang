@@ -184,6 +184,7 @@ block: "{" _NL stmt* "}"
      | "barrier" "(" lvalue "," expr ")" _NL -> barrier_stmt  // barrier(b[0], n): the n threads meet here (#198)
      | "barrier" "(" lvalue "," expr ")" "@tree" "(" expr "," expr ")" _NL -> barrier_tree  // groups of k, id the thread's number (#599)
      | expect* "scope" block _NL -> scope_stmt    // scope { spawn(...) f(x) }: its threads joined at each exit (threads.py)
+     | "stack" block _NL -> stack_block     // stack { ... }: rsp saved at the entry, put back at each exit (#374)
      | "sstack" block _NL -> sstack_stmt   // sstack { ... }: the second stack's top marked, taken back at each exit (sstacks.py)
      | "spawn" "(" spawn_opt ("," spawn_opt)* ")" call_stmt -> spawn_stmt  // spawn(stack = 65536) f(a, &x)
      | "parallel" "(" spawn_opt ("," spawn_opt)* ")" (cfor_stmt | for_each) -> parallel_stmt  // parallel(threads = 8) for (...) { } (#201), for (&o, x) in zip(c, a) { } (#91)

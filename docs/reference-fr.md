@@ -6403,13 +6403,29 @@ coût par élément, pour le P-core et pour l'E-core**, vérifiés par
   - **La pile des threads** : l'analyse de `spawn(stack = …)` (#190) compte N éléments, plus 63
     octets d'alignement.
   - **Refusé** (une erreur chacun) :
-    - dans une boucle : chaque tour en prendrait plus, rien n'est rendu avant le retour ;
+    - dans une boucle, hors d'un bloc `stack { }` : chaque tour en prendrait plus, rien n'est
+      rendu avant le retour ;
     - dans une fonction `@inline`, ou recopiée par `inline f(x)` ; dans un `gen fn` ou un
       `async fn` : le corps part dans une autre fonction ;
     - avec un `return tail` : l'appelé tournerait sur ce que le saut a rendu ;
     - un `@max` qui n'est pas une constante.
   - **Non suivi** : un pointeur vers le tableau qui sortirait de la fonction (comme pour les
     tableaux locaux fixes, #80).
+  - **Le bloc `stack { … }`** (#374) : `stacksave` / `stackrestore` écrits en clair. Le pointeur de
+    pile est gardé à l'entrée du bloc (`mov r, rsp` ; `mov xN, sp`) et remis à chaque sortie :
+    sa fin, un `break`, un `continue`, un `return` (un `defer`, comme `sstack { }`). Les tableaux
+    `on stack` du bloc sont rendus là ; ils peuvent donc être dans une boucle, la pile reste
+    bornée (un million de tours dans `examples/stack_arrays.cl`). Un bloc sans tableau ne coûte
+    rien : ni `mov`, ni `rbp`.
+
+    ```
+    for (var r: u64 = 0; r < rounds; r += 1) {
+        stack {
+            var buf: [u64; n] on stack @max(64)
+            ...
+        }                                  // mov rsp, r10 : ce tour rendu
+    }
+    ```
 
   `bench/sstack.cl`, cycles par requête : prendre un tampon de 8 à 64 octets, y écrire et le
   rendre, 4096 fois.
