@@ -1,0 +1,96 @@
+// Réécritures d'advise écrites en règles (#679) : la requête lie des métavariables (en
+// majuscules), chaque bloc rewrite fait une réécriture du source. Grammaire : rules.lark ;
+// sémantique : rules.py ; prédicats : advise._library.
+
+// k * m + 3 dans la boucle, k et m jamais écrits : calculé une fois, avant la boucle.
+rule invariant
+    kind "invariant"
+    each F from functions() where not overflow_check(F) and not takes_address(F)
+    each L from loops(F)
+    let W = writes(L) where W is not None
+    each S from simple(loop_body(L)) where alone(S)
+    each E from value(S) maximal isa(E, BinOp, Convert) and invariant(E, F, W) where any(isa(n, Name) for n in nodes(E))
+    group collect S
+    let KS = {kind(n, F) for n in nodes(E) if isa(n, Name)} where len(KS) == 1
+    let K = E.kind if isa(E, Convert) else next(iter(KS))
+    let INV = fresh(F, "inv")
+    title f"sortir {E} de la boucle ligne {L.line} (calculé une fois, avant)"
+    rewrite
+        insert before L `var INV: K = E`
+        replace `E` by `INV` in S
+end
+
+// i * k dans une boucle dont le compteur avance de 1 : une variable ik = i * k avancée de k,
+// une addition par tour au lieu d'une multiplication (arithmétique modulo 2^64 : exacte).
+rule strength
+    kind "réduction de force"
+    each F from functions() where not overflow_check(F) and not takes_address(F)
+    each L from loops(F)
+    let STEP, W = induction(L), writes(L) where STEP is not None and W is not None
+    where isa(L, For) or alone(STEP)
+    let END = span(L.body[-1]) if isa(L, For) and L.body else None
+    where not isa(L, For) or END is not None
+    let I = STEP.target
+    where kind(I, F) in CONSTANT_KINDS and invariant(STEP.value, F, W)
+    where sum(1 for n in nodes(L) if isa(n, Assign) and n.target == I) == 1
+    each S from simple(L.body) where S is not STEP and alone(S)
+    each P from operands(S) matching `I * C` | `C * I` where invariant(C, F, W) and not lea_scale(C)
+    group collect S, P, C
+    let CS, US = unique(C), unique(S)
+    let PS = [P[C.index(c)] for c in CS]
+    let IX = fresh_names(F, f"{I}x", len(CS))
+    let BY = [c if STEP.value == Imm(1) else BinOp("*", STEP.value, c) for c in CS]
+    let K = kind(I, F)
+    title f"{', '.join(map(str, PS))} : une addition par tour au lieu d'une multiplication (boucle ligne {L.line})"
+    rewrite for where isa(L, For)
+        let START = ["0" if L.init.init == Imm(0) else str(substitute(p, I, L.init.init)) for p in PS]
+        insert before L `var IX: K = START`
+        replace `I * CS`, `CS * I` by `IX` in US
+        insert at END.end + 1 indent L.body[-1] `IX {STEP.op}= BY`
+    rewrite while where not isa(L, For)
+        insert before L `var IX: K = PS`
+        replace `I * CS`, `CS * I` by `IX` in US
+        replace line STEP by `STEP` `IX {STEP.op}= BY`
+    // LFTR : i n'est plus lu que par son test et son pas ; le test porte sur ix, i disparaît.
+    rewrite lftr where isa(L, While) and len(CS) == 1 and STEP.op == "+" and STEP.value == Imm(1)
+        let C1, X, P1, T = CS[0], IX[0], PS[0], L.cond
+        where isa(C1, Imm) and C1.value > 0 and isa(T, Cond) and T.op == "<" and T.lhs == I
+        where invariant(T.rhs, F, W) and code(L) == f"while ({T}) {{"
+        let NEW = [substitute(substitute(u, BinOp("*", I, C1), Name(X)), BinOp("*", C1, I), Name(X)) for u in US]
+        let OTHERS = [x for x in simple(L.body) if x is not STEP and x.line not in {u.line for u in US}]
+        where not any(I in nodes(x) for x in OTHERS + NEW)
+        where not any(isa(x, If, Loop, While, For) and I in nodes(x) for x in L.body)
+        where not any(I in nodes(x) for x in F.body if x is not L)
+        let BOUND = fresh(F, "end", IX)
+        title f"{P1} : une addition par tour, et le test sur {X} (i disparaît, boucle ligne {L.line})"
+        assume f"{T.rhs} * {C1} ne déborde pas"
+        insert before L `var X: K = P1` `var BOUND: K = {T.rhs} * C1`
+        replace `I * C1`, `C1 * I` by `X` in US
+        replace line L by `while (X < BOUND) {{`
+        replace line STEP by `X += C1`
+end
+
+// Un match dont chaque bras donne une constante : une table const lue à min(v, N), la dernière
+// entrée pour le else. Une lecture au lieu d'un saut indirect : rien à mal prédire.
+rule table
+    kind "table"
+    each F from functions()
+    each M from nodes(F.body) where isa(M, Match) and M.enum is None
+    every X from [a.body[0] if len(a.body) == 1 else None for a in M.arms] matching `T = C` | `return C` where isa(C, Imm) collect C
+    where (T is None or isa(T, Name)) and len({type(a.body[0]) for a in M.arms}) == 1
+    let VS = [v for a in M.arms for v in a.values]
+    let ELSE = [c.value for a, c in zip(M.arms, C) if not a.values]
+    where all(isa(v, Imm) and v.value >= 0 for v in VS) and len({v.value for v in VS}) == len(VS)
+    where ELSE and VS and max(v.value for v in VS) < TABLE_SPAN
+    where isa(M.value, Name) and kind(M.value, F) == "u64"
+    let K = F.ret if T is None else kind(T, F) where K in INTEGER_KINDS | {"u8", "u16", "i8", "i16"}
+    let END = braced(M) where END is not None and code(M) == f"match ({M.value}) {{"
+    let BY = {v.value: c.value for a, c in zip(M.arms, C) for v in a.values}
+    let ENTRIES = [BY.get(k, ELSE[-1]) for k in range(max(BY) + 1)] + [ELSE[-1]]
+    let NAME, KEY = fresh_global(f"{F.name.upper()}_TABLE"), fresh(F, "key")
+    let READ = f"return {NAME}[{KEY}]" if T is None else f"{T} = {NAME}[{KEY}]"
+    title f"match ligne {M.line} : une table de {len(ENTRIES)} constantes, lue sans branchement"
+    rewrite
+        insert at top(F) indent "" `const NAME: [K; {len(ENTRIES)}] = [{", ".join(map(str, ENTRIES))}]` ``
+        replace span M to END by `var KEY: u64 = min({M.value}, {max(BY) + 1})` `READ`
+end

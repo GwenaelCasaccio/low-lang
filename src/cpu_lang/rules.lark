@@ -1,0 +1,44 @@
+// Rewrite rules (rules.py). A rule is a query that binds metavariables (upper-case names), then
+// one or more rewrite blocks that edit the source. Conditions and computed values are Python
+// expressions (PY), evaluated with the bound metavariables and the predicates of the library;
+// code patterns and templates are cpu-lang, between backticks.
+
+start: _NL? rule*
+
+rule: "rule" NAME _NL clause* block+ "end" _NL?
+
+?clause: kind | each | every | let | where | group | title | assume
+
+kind: "kind" STRING _NL
+each: "each" NAME "from" PY maximal? matching? cond? _NL
+every: "every" NAME "from" PY matching cond? "collect" names _NL
+let: "let" names "=" PY cond? _NL
+where: "where" PY _NL
+group: "group" "collect" names _NL
+title: "title" PY _NL
+assume: "assume" PY _NL
+
+maximal: "maximal" PY
+matching: "matching" CODE ("|" CODE)*
+cond: "where" PY
+names: NAME ("," NAME)*
+
+block: "rewrite" NAME? cond? _NL step*
+?step: let | where | title | assume | insert | replace | replace_line | replace_span
+
+insert: "insert" (before | at) CODE+ _NL
+before: "before" PY
+at: "at" PY indent?
+indent: "indent" PY
+replace: "replace" CODE ("," CODE)* "by" CODE "in" PY _NL
+replace_line: "replace" "line" PY "by" CODE+ _NL
+replace_span: "replace" "span" PY "to" PY "by" CODE+ _NL
+
+NAME: /[A-Za-z_][A-Za-z0-9_]*/
+STRING: /"[^"\n]*"/
+CODE: /`[^`\n]*`/
+// A Python expression: the rest of the line, up to the next keyword of the clause.
+PY: /(?:(?![\t ]+(?:where|maximal|matching|indent|to|by|collect)[\t ])[^\n`])+/
+_NL: /([\t ]*(\/\/[^\n]*)?\r?\n)+/
+
+%ignore /[\t ]+/

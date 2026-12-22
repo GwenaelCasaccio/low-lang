@@ -2328,6 +2328,60 @@ $ cpu-lang advise examples/advise.cl
   Ce cas a révélé deux défauts du modèle, corrigés (voir « Accès en rafales » plus bas). Avant
   eux, le modèle croyait la version de 16 octets 1,8 fois plus lente, sur les deux cœurs.
 
+#### Les réécritures écrites en règles (#679)
+
+Trois réécritures d'`advise` ne sont plus écrites en Python mais en règles : l'invariant, la
+réduction de force (avec la LFTR) et la table de constantes. Leurs règles sont dans
+`src/cpu_lang/advise.rules`, la grammaire dans `rules.lark`, le moteur dans `rules.py`. Une
+règle est une requête qui lie des **métavariables** (des noms en majuscules), puis un ou
+plusieurs blocs `rewrite`, chacun une réécriture du source :
+
+```
+rule invariant
+    kind "invariant"
+    each F from functions() where not overflow_check(F) and not takes_address(F)
+    each L from loops(F)
+    let W = writes(L) where W is not None
+    each S from simple(loop_body(L)) where alone(S)
+    each E from value(S) maximal isa(E, BinOp, Convert) and invariant(E, F, W) where ...
+    group collect S
+    let INV = fresh(F, "inv")
+    title f"sortir {E} de la boucle ligne {L.line} (calculé une fois, avant)"
+    rewrite
+        insert before L `var INV: K = E`
+        replace `E` by `INV` in S
+end
+```
+
+- **La requête** : `each X from …` donne une liaison par élément ; `maximal P` prend les plus
+  grands nœuds de l'arbre pour lesquels `P` tient ; `matching `I * C` | `C * I`` filtre par des
+  **motifs écrits en cpu-lang**, lus par le parseur du langage, essayés dans l'ordre (une
+  métavariable libre est liée par le motif, une métavariable liée doit être égale) ; `every X
+  from … matching … collect C` exige que tous les éléments correspondent, les autres
+  métavariables unifiées entre eux (le même `T` dans chaque bras d'un `match`) ; `group collect
+  S` réunit les liaisons qui ne diffèrent que par `S`.
+- **Les conditions et les valeurs** (`where`, `let`, `title`, `assume`) sont des expressions
+  Python, comme les règles de script de Coccinelle, avec les prédicats nommés d'advise
+  (`alone`, `invariant`, `writes`, `induction`, `fresh`…, dans `advise._library`).
+- **Les modifications** : `insert before X` / `insert at LIGNE [indent X]` ajoutent des lignes,
+  `replace `p` by `t` in S` remplace un nœud dans chaque instruction `S` et la réimprime,
+  `replace line` et `replace span A to B` remplacent des lignes. Une ligne modèle est du texte
+  où une métavariable liée vaut son impression et `{expr}` la valeur de l'expression ; une
+  métavariable liée à une liste répète la ligne une fois par élément.
+
+Les règles décident seulement de ce qui se réécrit : le coût est toujours celui du
+simulateur, et la vérification celle d'advise. Les trois règles donnent exactement ce que
+donnait le code Python (titres, texte réécrit, lignes ajoutées et retirées, hypothèses),
+comparé sur les exemples, les bancs, la std et les sources des tests.
+
+**Bilan** (critère de #679) : 263 lignes de Python spécifique deviennent 84 lignes de règles
+(−68 %), plus 65 lignes de prédicats, 11 de `_induction` (inchangée) et 18 de raccordement, soit
+178 lignes (−32 %). Le moteur et sa grammaire coûtent 639 lignes une fois pour toutes. Le temps
+d'advise ne change pas (0,49 s contre 0,45 s pour ces trois réécritures sur 78 fichiers). Les conditions difficiles (la LFTR) restent
+des expressions Python : ce qui devient déclaratif, c'est la structure (requête, motifs,
+modifications), pas la logique des conditions. Les motifs le long des chemins (le `...` de
+Coccinelle) ne sont pas faits.
+
 ### `cpu-lang profile` : les cycles du programme réel, boucle par boucle
 
 `bench` mesure une boucle avec ses `@data`. `profile` exécute le programme entier, avec ses
@@ -7628,6 +7682,8 @@ src/cpu_lang/
   médian sur 43 fonctions mesurées 18,9 % → 11,0 %
 - [ ] modèle Gracemont : `falls_through` (1,99 simulé, 2,93 mesuré), `sum_checked` (3,00,
   3,60), `count_random` (10,7, 2,9), `xor_load` (1,62, 1,37)
+- [x] `advise` : l'invariant, la réduction de force et la table de constantes écrits en règles
+  (`advise.rules`, moteur `rules.py`), mêmes sorties qu'avant (#679)
 - [x] `advise` : trois niveaux, sûre / hypothèse (confirmée par `--apply`) / explication (ce
   que le compilateur fait déjà : la division par une constante) (#10)
 - [x] `advise`, infrastructure : alias (`alias.py` : non / peut / certain, par `noalias`, types
