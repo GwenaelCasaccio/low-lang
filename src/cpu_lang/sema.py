@@ -25,6 +25,7 @@ from cpu_lang import (
     opt,
     pgo,
     placement,
+    probes,
     products,
     stacks,
     structvars,
@@ -1816,6 +1817,7 @@ def front(module: s.Module, target: Target = X86_64) -> tuple[s.Module, list[Dia
     diags += [Diagnostic(Level.ERROR, line, msg, file=f.source) for line, msg, f in check_same_as(module)]
     diags += [Diagnostic(Level.ERROR, line, msg, file=f.source) for line, msg, f in enums.check_matches(module)]
     module, folded = exprs.fold_sizes(module)  # size_of(Node), align_of(Node): constants
+    module = probes.insert(module, target, exprs.ELEM_SIZE)  # on stack @max(N) past the guard: probed (#375)
     for line, msg, f in folded:
         diags.append(Diagnostic(Level.ERROR, line, msg, file=f.source))
     module, arrays = arrayfields.rewrite(module)  # r[0].data[i]: one access

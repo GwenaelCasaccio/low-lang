@@ -54,6 +54,7 @@ _A64_RESULT = frozenset(
         "neg",
         "mov",
         "movz",
+        "movn",
         "lsl",
         "lsr",
         "asr",

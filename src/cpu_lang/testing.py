@@ -444,6 +444,9 @@ def _outcomes(
             line = int(event[1])
             if event[0] in GUARD_EVENTS:
                 detail = _guard_detail(event, leaks)
+            elif event[0] == "shape" and event[2] == "5":
+                values = f"({event[3]}, {event[4]})"
+                detail = f"ligne {line} : obligation d'un paramètre raffiné non tenue {values}, bounds(check)"
             elif event[0] == "shape" and event[2] == "4":
                 detail = f"ligne {line} : vérification écrite en échec (@branch(check))"
             elif event[0] == "shape" and event[2] == "3":

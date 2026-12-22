@@ -206,3 +206,18 @@ fn sys_getcpu(cpu: ptr<u32>, node: ptr<u32>) -> i64 for x86_64 {
 fn sys_getcpu(cpu: ptr<u32>, node: ptr<u32>) -> i64 for aarch64 {
     return syscall(168, cpu, node, 0)
 }
+
+// membarrier : une barrière mémoire sur chaque processeur qui fait tourner un thread du
+// processus (une interruption à chacun), pour qu'un côté rare paie la barrière d'un côté
+// fréquent (std.hazard, #98). Avant MEMBARRIER_CMD_PRIVATE_EXPEDITED, le processus s'inscrit par
+// MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED. 0 : faite ; -22 (EINVAL) : commande inconnue du noyau
+const MEMBARRIER_CMD_PRIVATE_EXPEDITED = 8
+const MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED = 16
+
+fn sys_membarrier(cmd: i32, flags: u32) -> i64 for x86_64 {
+    return syscall(324, cmd, flags, 0)
+}
+
+fn sys_membarrier(cmd: i32, flags: u32) -> i64 for aarch64 {
+    return syscall(283, cmd, flags, 0)
+}

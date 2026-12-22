@@ -1146,6 +1146,121 @@ erreur: f : r prête x, consommé ligne 10 : un objet ne se libère pas tant qu'
 
 At run time a `ref<T>` is a plain pointer: the same assembly as `ptr<T>`.
 
+## Shared owners: `rc<T>`
+
+When several parts of a program hold the same object and none of them is the last one for
+sure, `std.rc` counts the owners. Taking one more is written (`rc_clone`) and so is giving one
+back (`rc_drop`). Each `rc<T>` value follows the rules of `own<T>`: it is consumed once on every
+path, and a leak or a use after the last drop is refused.
+
+```text
+import std.rc
+
+fn norm1(m: rc<Mesh>) -> u64 {          // only reads m, then gives it back: borrowed
+    var s: u64 = m[0].x + m[0].y + m[0].z
+    rc_drop(m)                          // removed by the compiler, which says so
+    return s
+}
+
+@data(n = 1000)
+fn reads(m: rc<Mesh>, n: u64) -> u64 {
+    var total: u64 = 0
+    @expect(rc_ops_per_iter == 0)       // norm1(rc_clone(m)) becomes norm1(m)
+    for (var i: u64 = 0; i < n; i += 1) {
+        total += norm1(rc_clone(m))
+    }
+    rc_drop(m)
+    return total
+}
+```
+
+The compiler removes counter operations that change nothing, as Perceus does in Lean 4, and
+lists each removal in the report. Three cases are handled:
+- a parameter that its function only reads, then drops, is borrowed;
+- a clone dropped in the same block while the original lives is a loan;
+- a clone of a variable dropped just after is a move.
+
+`rc_ops_per_iter` counts the counter operations that remain in a loop.
+
+The counter is part of the type. `rc<T>` counts with plain instructions (`add`; `ldr`, `add`,
+`str`). `rc<T, shared>` counts with atomic ones (`lock add`; `ldadd`). An `rc<T>` given to a
+thread is refused. The whole example is in `examples/rc.cl`.
+
+### When the object is alone
+
+`rc_make_mut(a)` is copy on write: when `a` is the only owner, the same object comes back after
+one load and one test; otherwise a copy, counted 1, and one owner less on the old one. Often the
+compiler knows that `a` is alone: it comes from `rc_new` a few lines up and was never cloned
+since. Then there is no test and no copy, and the `rc_drop` that ends it frees the block
+without an `rc_dec`. Dropping an object and making a new one of the same type reuses the block
+when the old one was alone:
+
+```cl
+import std.rc
+
+struct Mesh {
+    x: u64
+    y: u64
+    z: u64
+}
+
+@data(n = 1000)
+fn replace(h: ptr<Heap>, n: u64) -> u64 {
+    var cur: rc<Mesh> = rc_new(Mesh, h)
+    cur[0].x = 0
+    @expect(rc_ops_per_iter == 0)       // cur is alone before the loop and at the end of each pass
+    for (var i: u64 = 0; i < n; i += 1) {
+        var x: u64 = cur[0].x
+        rc_drop(cur)                    // with the rc_new below: the block of cur, as it is
+        cur = rc_new(Mesh, h)
+        cur[0].x = x + 1
+    }
+    var r: u64 = cur[0].x
+    rc_drop(cur)                        // alone: freed without rc_dec
+    return r
+}
+
+test "a thousand values, one block" {
+    var h: Heap
+    assert(heap_init(&h, 1 << 20))
+    assert(replace(&h, 1000) == 1000)
+}
+```
+
+The report says each of these decisions, with the line that made the variable alone.
+
+### Immortal objects: `rc<T, frozen>`
+
+`rc_freeze(a)` makes an immortal: it is never freed and never counted again. `rc_clone(f)` is a
+plain copy of the pointer and `rc_drop(f)` is nothing, so a loop over it counts nothing even
+when four threads read it at once. An immortal is read only. Writing through it, copying it into
+a `ptr<T>`, or giving it to a parameter that is not `rc<T, frozen>` is refused at compile time.
+
+### Counted mostly by one thread: `rc<T, biased>`
+
+An object shared between threads is often taken and let go mostly by the thread that made it.
+`rc<T, shared>` pays an atomic each time, even when no other thread touches the object.
+`rc<T, biased>` (biased reference counting, Choi et al. 2018) keeps two counts in the block:
+the creator's, counted with plain instructions, and the other threads', counted with atomic
+ones. Each take and drop first checks whether the current thread is the creator, which is one
+load of the thread pointer and one compare. A reference given to a thread with `spawn` moves
+to the shared count, and the report says so. Storing an `rc<T, biased>` in memory is refused
+at compile time, because another thread could then drop it behind the creator's back.
+
+In `examples/rc_biased.cl` the creator's loop costs 13 cycles per take and drop, the same as a
+plain `rc<T>`, against 42 for `rc<T, shared>`. Measured on a P-core, it is 2 ns against 10 to
+13 ns when alone, and 9 to 16 ns against 127 to 140 ns while three other threads take and drop
+the same object. `cpu-lang explore --set rc.Cell=local,shared,biased` compares the three counts
+for a loop, and `--apply` writes the best one into the file's types.
+
+### Fields that are owners
+
+A struct field `rc<U>` (or `?rc<U>`, which may be 0) is an owner. When the last owner of the
+struct lets it go, its fields are dropped too. A list linked by one `?rc<Node>` field is
+followed by a loop, never one call per node, so a list of a million nodes needs no deep stack.
+Two fields leading back to the same type (a tree), or types holding each other in a cycle, are
+refused: a cycle would never reach a count of 0.
+
 ## A local array or struct is written before it is read
 
 A local array or struct holds whatever was on the stack until something is stored in it.

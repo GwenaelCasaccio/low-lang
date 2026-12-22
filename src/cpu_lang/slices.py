@@ -32,15 +32,17 @@ declared never taken (BranchProfile.bounds): the metric `checks_per_iter` counts
 
 from __future__ import annotations
 
+import contextlib
 import re
 import typing
 from dataclasses import dataclass, field, replace
 from typing import Any
 
-from cpu_lang import iterators
+from cpu_lang import iterators, refine
 from cpu_lang import syntax as s
 
 U64 = "u64"
+U64_MAX = (1 << 64) - 1
 _SLICE = re.compile(r"slice<(.+)>")
 _ARRAY = re.compile(r"\[(\w+);\s*(\w+)\]")
 
@@ -78,6 +80,10 @@ def rewrite(module: s.Module) -> s.Module:
     structs = {st.name: dict(st.fields) for st in module.structs}
     arrays = {g.name: (g.kind, g.count if g.count is not None else g.size) for g in module.globals if g.count or g.size}
     arrays[iterators.PERMUTATIONS] = ("i32", 2048)
+    for f in module.externs:
+        for p in f.params:
+            if p.length is not None or p.where:
+                raise SliceError(f"{f.name} : {p.name} raffiné : un appelant en C ne le prouverait pas", p.line)
     functions = [_Fn(f, sigs, arrays, structs).function() for f in module.functions]
     externs = [replace(f, params=_params(f), ret=_ret(f)) for f in module.externs]
     tests = [replace(t, body=_Fn(_as_function(t), sigs, arrays, structs).body()) for t in module.tests]
@@ -115,13 +121,13 @@ def _laid_out(structs: list[s.Struct]) -> list[s.Struct]:
 
 def _uses_slices(module: s.Module) -> bool:
     for f in [*module.functions, *module.externs]:
-        if elem(f.ret) or any(elem(p.kind) for p in f.params):
+        if elem(f.ret) or f.ret_where or any(elem(p.kind) or p.where for p in f.params):
             return True
     if any(elem(kind) for st in module.structs if not st.params for _, kind in st.fields):
         return True
     return any(
         isinstance(n, (s.Range, s.BoundsMode))
-        or (isinstance(n, s.VarDecl) and elem(n.kind))
+        or (isinstance(n, s.VarDecl) and (elem(n.kind) or n.where))
         or (isinstance(n, (s.ForEach, s.Reduction)) and n.source is not None)
         for n in _nodes(module)
     )
@@ -141,6 +147,9 @@ def _params(f: s.Function) -> tuple[s.Param, ...]:
         if p.pin is not None:
             msg = f"{p.name}: {p.kind} in {p.pin} : une tranche occupe deux registres, l'ABI les choisit"
             raise SliceError(msg, p.line)
+        if p.length is not None:  # slice<T, n>: its length is n, the pointer passes alone (refine.py)
+            out.append(replace(p, name=ptr_name(p.name), kind=f"ptr<{e}>", length=None))
+            continue
         out += [
             replace(p, name=ptr_name(p.name), kind=f"ptr<{e}>"),
             s.Param(len_name(p.name), U64, p.line),
@@ -154,17 +163,33 @@ def _ret(f: s.Function) -> str | None:
 
 
 def _data(f: s.Function, names: set[str]) -> tuple[Any, Any]:
+    lengths = {p.name: p.length for p in f.params if p.length is not None}
+
     def key(k: str) -> str:
         base, _, part = k.partition(".")
         if base not in names:
             return k
         if part == "len":
-            return len_name(base)
+            return lengths.get(base) or len_name(base)
         return ptr_name(base) + (f".{part}" if part else "")
 
     data = tuple((key(k), v) for k, v in f.data)
     contents = tuple((key(k), replace(d, symbol=key(d.symbol)) if d.symbol in names else d) for k, d in f.contents)
     return data, contents
+
+
+@dataclass
+class _Hoisting:
+    """A while / for whose body runs each of its statements on every turn (no jump): the tests
+    of the obligations of those statements whose sides it never writes go before it (#676)."""
+
+    loop: s.While | s.For
+    top: set[int]  # id of the statements of the body itself
+    tests: list[s.Stmt] = field(default_factory=list)
+
+    def invariant(self, name: str) -> bool:
+        step = (self.loop.step,) if isinstance(self.loop, s.For) else ()
+        return not _writes((*self.loop.body, *step), split(name)[0])
 
 
 @dataclass
@@ -182,6 +207,16 @@ class _Fn:
     sites: list[tuple[int, str, str]] = field(default_factory=list)  # (line, access, what was done)
     fields: int = 0  # slices written to memory so far: their temporaries
     by_iter: dict[tuple[str, str], str] = field(default_factory=dict)  # (slice, index) of an iterator -> rule
+    facts: list[refine.Fact] = field(default_factory=list)  # true where we are (refine.py), innermost last
+    counters: set[str] = field(default_factory=set)  # the variables of `for i in lo..hi`: u64
+    # a loop test's fact on a variable its body writes (#676): true until the first write, id(fact) ->
+    # the names written; then dead (still in facts, not used)
+    fragile: dict[int, set[str]] = field(default_factory=dict)
+    dead: set[int] = field(default_factory=set)
+    hoisting: list[_Hoisting] = field(default_factory=list)  # the loops around, innermost last
+    refined_vars: dict[str, tuple[s.Cond, ...]] = field(default_factory=dict)  # var k: { k < n } (#677)
+    result: str | None = None  # -> r: { r < a.len }: r (#677)
+    fresh: dict[str, str] = field(default_factory=dict)  # a call's result named in a proof -> its type
 
     def __post_init__(self) -> None:
         for p in self.f.params:
@@ -199,6 +234,13 @@ class _Fn:
         reassigned = {
             n.target.ident for n in _nodes(self.f.body) if isinstance(n, s.Assign) and isinstance(n.target, s.Name)
         }
+        self.refined()
+        for n in _nodes(self.f.body):  # a function's address: its calls through it would prove nothing
+            g = self.sigs.get(n.ident) if isinstance(n, s.Name) and n.ident not in self.kinds else None
+            if g is not None and _is_refined(g):
+                what = f"l'adresse de {g.name} : ses paramètres raffinés ne seraient pas prouvés"
+                raise self.error(self.f.line, what)
+        self.counters = {n.var for n in _nodes(self.f.body) if isinstance(n, (s.ForEach, s.Reduction))}
         for n in _nodes(self.f.body):
             local = isinstance(n, s.VarDecl) and n.name in self.slices and n.name not in reassigned
             if local and n.init is not None and not self.returns_slice(n.init):
@@ -221,17 +263,82 @@ class _Fn:
     def body(self) -> tuple[s.Stmt, ...]:
         kinds = (s.Range, s.FnCall, s.BoundsMode, s.Iter)
         held = any(elem(k) for fields_ in self.structs.values() for k in fields_.values())
-        if not self.slices and not held and not any(isinstance(n, kinds) for n in _nodes(self.f.body)):
+        refined = self.refined_vars or self.f.ret_where
+        if not self.slices and not held and not refined and not any(isinstance(n, kinds) for n in _nodes(self.f.body)):
             return self.f.body
         return self.block(self.f.body)
 
     # statements
 
     def block(self, stmts: tuple[s.Stmt, ...]) -> tuple[s.Stmt, ...]:
+        """The statements; what an `if` that always leaves, or `var m: u64 = n`, says holds for the rest."""
         out: list[s.Stmt] = []
-        for st in stmts:
+        depth = len(self.facts)
+        for k, st in enumerate(stmts):
+            if isinstance(st, (*_LOOPS, s.Goto, s.Label)):  # written on a later turn of it: before it
+                self.written(st)
             out += self.statement(st)
+            self.written(st)
+            rest = stmts[k + 1 :]
+            if isinstance(st, s.If) and not st.orelse and not st.comptime and self.leaves(st.then):
+                self.facts += self.tested(refine.contrary(st.cond), rest)
+            elif isinstance(st, s.VarDecl) and st.init is not None and st.kind in refine.UNSIGNED and rest:
+                copy = s.Cond(s.Name(st.name), "==", st.init, line=st.line)
+                self.facts += self.tested([copy], rest) if not _writes(rest, st.name) else []
+            if isinstance(st, s.VarDecl) and st.where:  # each write proves it: true to the end of the block
+                self.facts += [self.fact(c) for c in st.where]
+            if rest and (got := self.received(st)) is not None:  # var x = find(a): x < a.len
+                name, call, callee = got
+                for f in self.result_facts(call, callee, s.Name(name)):
+                    if not any(_writes(rest, split(n)[0]) for n in refine.names((f.lhs, f.rhs))):
+                        self.facts.append(f)
+        self.drop(depth)
         return tuple(out)
+
+    def drop(self, depth: int) -> None:
+        """The facts past depth forgotten (their ids may come again)."""
+        for f in self.facts[depth:]:
+            self.fragile.pop(id(f), None)
+            self.dead.discard(id(f))
+        del self.facts[depth:]
+
+    def written(self, st: Any) -> None:
+        """The fragile facts st writes a name of are dead. `i += 1` after `i < n` (n not written by
+        the loop): i <= n (i < n <= 2^64 - 1, no wrap), fragile in its turn (#676)."""
+        for f in [f for f in self.facts if id(f) in self.fragile and id(f) not in self.dead]:
+            names = self.fragile[id(f)]
+            if not any(_writes(st, n) for n in names):
+                continue
+            self.dead.add(id(f))
+            match st, f:
+                case s.Assign(s.Name(i), "+", s.Imm(1)), refine.Fact(s.Name(v), "<", hi) if v == i and names == {i}:
+                    after = refine.Fact(s.Name(i), "<=", hi)
+                    self.facts.append(after)
+                    self.fragile[id(after)] = {i}
+
+    def leaves(self, body: tuple[s.Stmt, ...]) -> bool:
+        """body never reaches its end: return, break, continue, a trap."""
+        last = body[-1] if body else None
+        match last:
+            case s.Return() | s.Break() | s.Continue():
+                return True
+            case s.Instr(mnemonic) if mnemonic in ("ud2", "brk"):
+                return True
+            case s.CallStmt(s.FnCall(fn)) if (g := self.sigs.get(fn)) is not None and g.ret == "noreturn":
+                return True
+        return False
+
+    def scoped(self, st: Any, name: str, block: tuple[s.Stmt, ...]) -> list[refine.Fact]:
+        """The facts the tests of st give its block `name`."""
+        match st:
+            case s.If(cond=c) if not st.comptime:
+                conds = refine.conjuncts(c) if name == "then" else refine.contrary(c)
+                return self.tested(conds, block, until_written=True)  # true until the arm writes it (#677)
+            case s.While(cond=c) | s.For(cond=c) if name == "body":
+                return self.tested(refine.conjuncts(c), block, until_written=True)
+            case s.ForEach(var=v, lo=lo, hi=hi, source=None) if name == "body":
+                return self.tested([s.Cond(s.Name(v), ">=", lo, st.line), s.Cond(s.Name(v), "<", hi, st.line)], block)
+        return []
 
     def statement(self, st: s.Stmt) -> list[s.Stmt]:
         line = getattr(st, "line", self.f.line)
@@ -244,11 +351,54 @@ class _Fn:
         if isinstance(st, (s.ForEach, s.Reduction)) and st.source is not None:
             return list(self.block(self.iterate(st, line)))
         checks = self.checks(st, line) if self.modes[-1] == "check" else []
-        return [*checks, *self.rewritten(st, line)]
+        depth = len(self.facts)
+        if isinstance(st, s.Reduction):  # sum(i in lo..hi) get(a, i): lo <= i < hi in its body
+            counted = [s.Cond(s.Name(st.var), ">=", st.lo, line), s.Cond(s.Name(st.var), "<", st.hi, line)]
+            self.facts += self.tested(counted, ())
+        obligations = self.obligations(st, line)
+        self.drop(depth)
+        hoisting = self.hoistable(st)
+        if hoisting is not None:
+            self.hoisting.append(hoisting)
+        try:
+            new = self.rewritten(st, line)
+        finally:
+            if hoisting is not None:
+                self.hoisting.pop()
+        if hoisting is not None and hoisting.tests:
+            new = self.hoisted(new, hoisting.tests)
+        return [*checks, *obligations, *new]
+
+    def hoistable(self, st: s.Stmt) -> _Hoisting | None:
+        """A while / for under bounds(check) whose body has no jump: each of its statements runs on
+        every turn."""
+        if self.modes[-1] != "check" or not isinstance(st, (s.While, s.For)):
+            return None
+        if isinstance(st, s.While) and st.vectorize:
+            return None
+        if any(isinstance(n, (s.Break, s.Continue, s.Return, s.Goto, s.Label)) for n in _nodes(st.body)):
+            return None
+        return _Hoisting(st, {id(x) for x in st.body})
+
+    def hoisted(self, new: list[s.Stmt], tests: list[s.Stmt]) -> list[s.Stmt]:
+        """`if (c) { tests ; do { body } while (c) }`, as ranged.py: the tests run only if the loop does."""
+        match new:
+            case [s.While(cond, body, expects, at, _, threaded)]:
+                return [s.If(cond, (*tests, s.Loop(body, cond, expects, at, threaded=threaded)), (), None, at)]
+            case [s.For(init, cond, step, body, expects, at)]:
+                return [init, s.If(cond, (*tests, s.Loop(body, cond, expects, at, latch=(step,))), (), None, at)]
+        return [*tests, *new]  # not reached: a while / for stays one
 
     def iterate(self, st: s.ForEach | s.Reduction, line: int) -> tuple[s.Stmt, ...]:
         """An iterator unfolded into its index loop (iterators.py); zip's equal lengths tested
-        before it under bounds(check). Its elements need no check (R1)."""
+        before it under bounds(check). Its elements need no check (R1). zip_shortest of lengths
+        proven equal is zip: no min."""
+        shortest = ""
+        src = st.source
+        assert src is not None
+        if src.kind == "zip_shortest" and all(self.same_length(o, src.seqs[0]) for o in src.seqs[1:]):
+            st = replace(st, source=replace(src, kind="zip"))
+            shortest = ", zip_shortest sans min"
         try:
             result = self.kinds.get(st.target) if isinstance(st, s.Reduction) else None
             u = iterators.unfold(st, self.slices, result, self.kinds)
@@ -258,13 +408,16 @@ class _Fn:
         check = self.modes[-1] == "check"
         tests: list[s.Stmt] = []
         first = st.source.seqs[0]
+        typed = [o for o in u.equal if self.same_length(o, first)]
         for other in u.equal:
-            if check:
+            if check and other not in typed:
                 differ = s.Cond(s.Name(f"{other}.len"), "!=", s.Name(f"{first}.len"), line)
                 length = self.expr(s.Name(f"{other}.len"), line)
                 tests.append(self.check(differ, length, first, line, other=length))
         lengths = "testées avant la boucle" if check else "supposées (bounds(check) les teste)"
-        note = f", longueurs égales {lengths}" if u.equal else ""
+        if typed and len(typed) == len(u.equal):
+            lengths = f"prouvées ({', '.join(f'{o}.len == {first}.len' for o in typed)})"
+        note = (f", longueurs égales {lengths}" if u.equal else "") + shortest
         for req in u.requires:
             if check:
                 tests.append(self.shape(req, line))
@@ -339,7 +492,10 @@ class _Fn:
         for fld in fields(st):
             old = getattr(st, fld.name)
             if _is_block(old):
+                depth = len(self.facts)
+                self.facts += self.scoped(st, fld.name, old)
                 changed[fld.name] = self.block(old)
+                self.drop(depth)
             elif isinstance(old, tuple) and old and all(isinstance(a, s.Arm) for a in old):
                 changed[fld.name] = tuple(replace(a, body=self.block(a.body)) for a in old)
             elif isinstance(old, s.Assign) and isinstance(st, s.For) and self.returns_slice(old.value):
@@ -347,6 +503,354 @@ class _Fn:
             elif fld.name not in ("line", "expects") and (is_dataclass(old) or isinstance(old, tuple)):
                 changed[fld.name] = self.expr(old, getattr(st, "line", line))
         return replace(st, **changed) if changed else st
+
+    # refinements (refine.py)
+
+    def refined(self) -> None:
+        """slice<T, n>: a.len is n; { i < n }: facts everywhere in the function. Their names stay fixed."""
+        params = {p.name: p for p in self.f.params}
+        for p in self.f.params:
+            if p.length is not None:
+                n = p.length
+                if n.isdigit():
+                    self.constant[p.name] = s.Imm(int(n))
+                elif n in params and params[n].kind in refine.UNSIGNED and params[n].length is None:
+                    self.constant[p.name] = s.Name(n)
+                else:
+                    what = f"{p.name}: slice<{elem(p.kind)}, {n}> : {n}, un paramètre u64 ou un entier"
+                    raise self.error(p.line, what)
+                self.fixed(n, f"{n} est la longueur de {p.name}")
+        for p in self.f.params:
+            if not p.where:
+                continue
+            if p.kind not in refine.UNSIGNED:
+                raise self.error(p.line, f"{p.name}: {p.kind} {{ ... }} : un raffinement porte sur un entier non signé")
+            for c in p.where:
+                for name in refine.names(c):
+                    base, part = split(name)
+                    if part == "len" and base in params and elem(params[base].kind) is not None:
+                        continue
+                    if name not in params or elem(params[name].kind) is not None:
+                        raise self.error(p.line, f"{p.name}: {{ {c} }} : {name} n'est ni un paramètre entier ni a.len")
+                    self.fixed(name, f"{p.name}: {{ {c} }} en dépend")
+                self.facts.append(self.fact(c))
+        self.refined_result(params)
+        for n in _nodes(self.f.body):
+            if isinstance(n, s.VarDecl) and n.where:
+                self.refined_local(n, params)
+        for n in _nodes(self.f.body):  # each write a proof: an assignment, never through an address
+            if (why := self.unproven_write(n)) is not None:
+                raise self.error(getattr(n, "line", self.f.line), why)
+
+    def unproven_write(self, n: Any) -> str | None:
+        """n writes a refined local otherwise than by an assignment: what, else None."""
+        hit = [k for k in self.refined_vars if _writes(n, k)]
+        if not hit:
+            return None
+        k = hit[0]
+        match n:
+            case s.Assign(target=s.Values()):
+                return f"{n} : {k} est raffinée, elle s'écrit seule, sa preuve à chaque écriture"
+            case s.Ref():
+                return f"&{k} : {k} est raffinée, une écriture par adresse ne serait pas prouvée"
+            case s.Instr():
+                return f"{n} : {k} est raffinée, une instruction ne prouve pas ce qu'elle écrit"
+            case s.For(init=init, step=step) if _writes((init, step), k):
+                return f"for : {k} est raffinée, écris-la dans le corps de la boucle"
+            case s.Reduction() | s.ForEach() if k in (n.var, getattr(n, "target", None)):
+                return f"{k} est raffinée : une variable de boucle ne la prouverait pas"
+        return None
+
+    def refined_local(self, d: s.VarDecl, params: dict[str, s.Param]) -> None:
+        """var k: { k < n } = e: an unsigned integer; n a parameter that stays fixed, a.len, k itself."""
+        what = f"var {d.name}: {{ {' && '.join(map(str, d.where))} }}"
+        if d.kind not in refine.UNSIGNED:
+            raise self.error(d.line, f"{what} : un raffinement porte sur un entier non signé, pas {d.kind}")
+        if d.name in self.refined_vars:
+            raise self.error(d.line, f"{what} : {d.name} est déjà déclarée raffinée")
+        for c in d.where:
+            for name in refine.names(c):
+                if name != d.name and not self.fixed_name(name, params, f"{what} en dépend"):
+                    raise self.error(d.line, f"{what} : {name} n'est ni {d.name}, ni un paramètre entier, ni a.len")
+        self.refined_vars[d.name] = d.where
+
+    def refined_result(self, params: dict[str, s.Param]) -> None:
+        """-> r: { r < a.len }: r, the result, not a parameter; the other names fixed."""
+        if not self.f.ret_where or self.f.ret_name is None:
+            return
+        r = self.f.ret_name
+        what = f"-> {r}: {{ {' && '.join(map(str, self.f.ret_where))} }}"
+        if self.f.ret not in refine.UNSIGNED:
+            raise self.error(self.f.line, f"{what} : un raffinement porte sur un entier non signé, pas {self.f.ret}")
+        if r in params:
+            raise self.error(self.f.line, f"{what} : {r} est un paramètre, le résultat prend un autre nom")
+        self.result = r
+        names = {n for c in self.f.ret_where for n in refine.names(c)}
+        for name in names - {r}:
+            if not self.fixed_name(name, params, f"{what} en dépend"):
+                raise self.error(self.f.line, f"{what} : {name} n'est ni un paramètre entier ni a.len")
+
+    def fixed_name(self, name: str, params: dict[str, s.Param], why: str) -> bool:
+        """name, in a refinement, is a.len of a slice parameter or an integer parameter (then fixed)."""
+        base, part = split(name)
+        if part == "len" and base in params and elem(params[base].kind) is not None:
+            return True
+        if name not in params or elem(params[name].kind) is not None:
+            return False
+        self.fixed(name, why)
+        return True
+
+    def same_length(self, a: str, b: str) -> bool:
+        return self.holds(refine.Fact(self.length(a), "==", self.length(b))) is not None
+
+    def show(self, x: object) -> str:
+        """x as written: a_len is a.len."""
+        text = str(x)
+        for a in self.slices:
+            text = re.sub(rf"\b{re.escape(len_name(a))}\b", f"{a}.len", text)
+        return text
+
+    def fixed(self, name: str, why: str) -> None:
+        if _writes(self.f.body, name):
+            raise self.error(self.f.line, f"{name} s'écrit dans {self.f.name} : {why}, il reste fixe")
+
+    def normal(self, e: Any) -> Any:
+        """a.len as the length it is (n, a constant, a_len): the same atom everywhere."""
+        match e:
+            case s.Name(ident) if (p := self.part(ident)) is not None and p[1] == "len":
+                return self.length(p[0])
+            case s.Name(ident) if ident.endswith("_len") and ident.removesuffix("_len") in self.slices:
+                return self.length(ident.removesuffix("_len"))  # in a body, a.len is written a_len
+            case s.BinOp(op, lhs, rhs):
+                return s.BinOp(op, self.normal(lhs), self.normal(rhs))
+        return e
+
+    def fact(self, c: s.Cond) -> refine.Fact:
+        return refine.Fact(self.normal(c.lhs), c.op, self.normal(c.rhs))
+
+    def unsigned(self, name: str) -> bool:
+        if self.kinds.get(name) in refine.UNSIGNED or name in self.counters or name in self.fresh:
+            return True
+        return any(self.length(a) == s.Name(name) for a in self.slices) or name.endswith("_len")
+
+    def tested(self, conds: list[s.Cond] | None, block: Any, until_written: bool = False) -> list[refine.Fact]:
+        """The facts of tests the program runs, true in `block`: atoms (no wrap), unsigned, not written
+        there. `until_written` (a loop's body, an arm of an if): one whose names the block writes is
+        true until the first write (fragile, block() then kills it), unless a label or a goto makes
+        the order of the text not the order of execution."""
+        out: list[refine.Fact] = []
+        jumps = until_written and any(isinstance(n, (s.Goto, s.Label)) for n in _nodes(block))
+        for c in conds or []:
+            f = self.fact(c)
+            if c.signed or c.op == "!=" or not (refine.atom(f.lhs) and refine.atom(f.rhs)):
+                continue
+            used = [n.ident for n in (f.lhs, f.rhs) if isinstance(n, s.Name)]
+            if not all(self.unsigned(n) for n in used):
+                continue
+            written = {split(n)[0] for n in refine.names(c) if _writes(block, split(n)[0])}
+            if not written:
+                out.append(f)
+            elif until_written and not jumps:
+                out.append(f)
+                self.fragile[id(f)] = written
+        return out
+
+    def known(self) -> list[refine.Fact]:
+        return [f for f in self.facts if id(f) not in self.dead]
+
+    def holds(self, goal: refine.Fact) -> str | None:
+        """goal on the integers, its sides >= 0 and <= 2^64 - 1 (computed without wrap: refine.py):
+        by what ("Fourier-Motzkin", "SMT"), else None. A call whose result is refined (-> r: { r < a.len })
+        is a name its refinement speaks of (#677)."""
+        extra: list[refine.Fact] = []
+        goal = refine.Fact(self.called(goal.lhs, extra), goal.op, self.called(goal.rhs, extra))
+        known = [*self.known(), *extra]
+        names = set().union(*(refine.names(x) for x in (goal.lhs, goal.rhs, *known)))
+        nonneg = [n for n in names if self.unsigned(n)]
+        by: set[str] = set()
+        for side in (goal.lhs, goal.rhs):
+            if not refine.atom(side):
+                if not (low := refine.proves(known, refine.Fact(side, ">=", s.Imm(0)), nonneg)):
+                    return None
+                by.add(low)
+        big = goal.lhs if goal.op in (">", ">=") else goal.rhs  # the other side is below it: below 2^64 too
+        if not refine.atom(big):
+            most = {n: self.top(n) for n in nonneg}
+            if not (high := refine.proves(known, refine.Fact(big, "<=", s.Imm(U64_MAX)), nonneg, most)):
+                return None
+            by.add(high)
+        if not (main := refine.proves(known, goal, nonneg)):
+            return None
+        return "SMT" if "SMT" in by | {main} else main
+
+    def top(self, name: str) -> int:
+        kind = self.fresh.get(name) or self.kinds.get(name)
+        return {"u8": 0xFF, "u16": 0xFFFF, "u32": 0xFFFF_FFFF}.get(kind or "", U64_MAX)
+
+    def called(self, e: Any, extra: list[refine.Fact]) -> Any:
+        """e, each call to a function whose result is refined a fresh name, its facts in extra."""
+        match e:
+            case s.FnCall(fn) if (g := self.sigs.get(fn)) is not None and g.ret_where:
+                name = f"{fn}#r{len(self.fresh)}"
+                self.fresh[name] = g.ret or U64
+                extra += self.result_facts(e, g, s.Name(name))
+                return s.Name(name)
+            case s.BinOp(op, lhs, rhs):
+                return s.BinOp(op, self.called(lhs, extra), self.called(rhs, extra))
+        return e
+
+    def received(self, st: Any) -> tuple[str, s.FnCall, s.Function] | None:
+        """var x = find(a) / x = find(a), find's result refined (-> r: { r < a.len }): (x, the call, find)."""
+        match st:
+            case s.VarDecl(name=name, init=s.FnCall(fn) as call) | s.Assign(s.Name(name), "", s.FnCall(fn) as call):
+                g = self.sigs.get(fn)
+                if g is not None and g.ret_where and len(call.args) == len(g.params):
+                    return name, call, g
+        return None
+
+    def result_facts(self, call: s.FnCall, callee: s.Function, r: s.Expr) -> list[refine.Fact]:
+        """The refinement of callee's result, r in place of it, the arguments in place of its
+        parameters: those whose arguments are atoms (a value the caller still holds as it was)."""
+        if len(call.args) != len(callee.params):
+            return []
+        args = dict(zip((p.name for p in callee.params), call.args, strict=True))
+        lengths: dict[str, s.Expr] = {}
+        for p in callee.params:
+            if elem(p.kind) is not None:
+                with contextlib.suppress(SliceError):
+                    lengths[p.name] = self.normal(self.value(args[p.name], self.f.line)[1])
+
+        def put(e: Any) -> Any | None:
+            match e:
+                case s.Name(ident) if ident in args:
+                    value = self.normal(args[ident])
+                    return value if refine.atom(value) else None
+                case s.Name(ident) if split(ident)[1] == "len" and split(ident)[0] in args:
+                    length = lengths.get(split(ident)[0])
+                    return length if length is not None and refine.atom(length) else None
+                case s.Name(ident) if ident == callee.ret_name:
+                    return r
+                case s.BinOp(op, lhs, rhs):
+                    x, y = put(lhs), put(rhs)
+                    return None if x is None or y is None else s.BinOp(op, x, y)
+            return e
+
+        out: list[refine.Fact] = []
+        for c in callee.ret_where:
+            lhs, rhs = put(c.lhs), put(c.rhs)
+            if lhs is not None and rhs is not None:
+                out.append(refine.Fact(lhs, c.op, rhs))
+        return out
+
+    def whence(self, goal: refine.Fact) -> str:
+        """The facts that speak of the goal's names, for the report."""
+        names = refine.names((goal.lhs, goal.rhs))
+        near = [str(f) for f in self.known() if refine.names((f.lhs, f.rhs)) & names]
+        for n in _nodes((goal.lhs, goal.rhs)):  # find(a) < a.len: find -> r: { r < n }
+            if isinstance(n, s.FnCall) and (g := self.sigs.get(n.fn)) is not None and g.ret_where:
+                near.insert(0, f"{g.name} -> {g.ret_name}: {{ {' && '.join(map(str, g.ret_where))} }}")
+        return f" ({', '.join(dict.fromkeys(map(self.show, near)))})" if near else ""
+
+    def obligations(self, st: s.Stmt, line: int) -> list[s.Stmt]:
+        """Each call of st to a function with refinements: what it must prove, proven, else tested
+        before the call under bounds(check), else an error."""
+        fields_ = [getattr(st, f) for f in getattr(st, "__dataclass_fields__", {}) if f not in ("line", "expects")]
+        own = [x for x in fields_ if not _is_block(x) and not _arms(x)]
+        calls = [n for n in _nodes(own) if isinstance(n, s.FnCall) and (g := self.sigs.get(n.fn)) and _is_refined(g)]
+        todo: list[tuple[str, list[refine.Fact], str, str]] = []  # (what, its goals, to make it testable, where)
+        for call in reversed(calls):  # _nodes: the last first
+            callee = self.sigs[call.fn]
+            if len(call.args) != len(callee.params):
+                raise self.error(line, f"{call} : {callee.name} a des paramètres raffinés, une tranche par argument")
+            todo.append((str(call), self.goals(call, callee, line), "range l'argument dans une variable", "l'appel"))
+        todo += self.written_goals(st)
+        if not todo:
+            return []
+        looped = isinstance(st, (s.While, s.Loop, s.For))
+        out: list[s.Stmt] = []
+        for at, goals, untestable, before in todo:
+            for goal in goals:
+                if by := self.holds(goal):
+                    smt = " par le SMT" if by == "SMT" else ""
+                    self.sites.append((line, at, f"obligation {self.show(goal)} : prouvée{smt}{self.whence(goal)}"))
+                    continue
+                testable = refine.atom(goal.lhs) and refine.atom(goal.rhs) and not looped
+                if self.modes[-1] != "check" or not testable:
+                    how = untestable if not testable else "@bounds(check) la teste"
+                    what = f"obligation {self.show(goal)} non prouvée{self.whence(goal)} ; {how}"
+                    raise self.error(line, f"{at} : {what}")
+                around = self.hoisting[-1] if self.hoisting else None
+                names = refine.names((goal.lhs, goal.rhs))
+                if around is not None and id(st) in around.top and all(around.invariant(n) for n in names):
+                    what = f"obligation {self.show(goal)} : testée avant la boucle (ne change pas dans la boucle)"
+                    self.sites.append((line, at, what))
+                    around.tests.append(self.trap_unless(goal, line))
+                    continue
+                self.sites.append((line, at, f"obligation {self.show(goal)} : testée avant {before}"))
+                out.append(self.trap_unless(goal, line))
+        return out
+
+    def written_goals(self, st: s.Stmt) -> list[tuple[str, list[refine.Fact], str, str]]:
+        """var k: { k < n } = e, k = e, k += e: { e < n } ; return e under -> r: { r < a.len }: { e < a.len }."""
+        value = "range la valeur dans une variable"
+        match st:
+            case s.VarDecl(name=k, init=e) if k in self.refined_vars and e is not None:
+                return [(f"var {k} = {e}", self.put_in(self.refined_vars[k], k, e), value, "l'écriture")]
+            case s.Assign(s.Name(k), op, e) if k in self.refined_vars:
+                new = e if op == "" else s.BinOp(op, s.Name(k), e)
+                return [(f"{k} = {new}", self.put_in(self.refined_vars[k], k, new), value, "l'écriture")]
+            case s.Return(value=e) if self.result is not None and e is not None:
+                goals = self.put_in(self.f.ret_where, self.result, e)
+                return [(f"return {e}", goals, "range le résultat dans une variable", "le return")]
+        return []
+
+    def put_in(self, where: tuple[s.Cond, ...], name: str, value: s.Expr) -> list[refine.Fact]:
+        """The refinement, value in place of name."""
+
+        def put(e: Any) -> Any:
+            match e:
+                case s.Name(ident) if ident == name:
+                    return self.normal(value)
+                case s.BinOp(op, lhs, rhs):
+                    return s.BinOp(op, put(lhs), put(rhs))
+            return self.normal(e)
+
+        return [refine.Fact(put(c.lhs), c.op, put(c.rhs)) for c in where]
+
+    def goals(self, call: s.FnCall, callee: s.Function, line: int) -> list[refine.Fact]:
+        """The refinements of callee, its arguments in place of its parameters."""
+        args = dict(zip((p.name for p in callee.params), call.args, strict=True))
+        lengths: dict[str, s.Expr] = {}
+        for p in callee.params:
+            if elem(p.kind) is not None:
+                lengths[p.name] = self.normal(self.value(args[p.name], line)[1])
+
+        def put(e: Any) -> Any:
+            match e:
+                case s.Name(ident) if ident in args:
+                    return self.normal(args[ident])
+                case s.Name(ident) if split(ident)[1] == "len" and split(ident)[0] in lengths:
+                    return lengths[split(ident)[0]]
+                case s.BinOp(op, lhs, rhs):
+                    return s.BinOp(op, put(lhs), put(rhs))
+            return e
+
+        out: list[refine.Fact] = []
+        for p in callee.params:
+            if p.length is not None:
+                n = s.Imm(int(p.length)) if p.length.isdigit() else put(s.Name(p.length))
+                out.append(refine.Fact(lengths[p.name], "==", n))
+            out += [refine.Fact(put(c.lhs), c.op, put(c.rhs)) for c in p.where]
+        return out
+
+    def trap_unless(self, goal: refine.Fact, line: int) -> s.If:
+        """@cold if (!(goal)) { trap }; under cpu-lang test the harness says both sides (cl_shape)."""
+        lhs, rhs = self.expr(goal.lhs, line), self.expr(goal.rhs, line)
+        trap: s.Stmt = s.Instr("ud2", (), line)
+        if "cl_shape" in self.sigs:
+            trap = s.CallStmt(s.FnCall("cl_shape", (s.Imm(line), s.Imm(refine.SHAPE_REFINE), lhs, rhs)), line)
+        fails = s.Cond(lhs, refine.FLIP[goal.op], rhs, line)
+        return s.If(fails, (trap,), (), s.BranchProfile(taken=0.0, bounds=True), line, cold=True)
 
     # bounds checks
 
@@ -387,6 +891,11 @@ class _Fn:
                 continue
             if (rule := self.ranged(e, length)) is not None:
                 self.site(line, e, rule)
+                continue
+            goal = refine.Fact(self.normal(e.index), "<", self.length(e.base))
+            if by := self.holds(goal):  # R5: the refinements and the tests around it (refine.py)
+                smt = " par le SMT" if by == "SMT" else ""
+                self.site(line, e, f"R5 : {self.show(goal)} prouvé{smt}{self.whence(goal)}, aucune vérification")
                 continue
             self.site(line, e, f"gardée : {self.kept.get(id(e), 'hors d’une boucle sur la tranche')}")
             index = self.expr(e.index, line)
@@ -652,8 +1161,8 @@ class _Fn:
             return tuple(self.expr(x, line) for x in e)
         match e:
             case s.FnCall(fn, args) if (callee := self.sigs.get(fn)) is not None and _takes_slices(callee):
-                pairs = sum(1 for p in callee.params if elem(p.kind) is not None)
-                if len(args) == len(callee.params) + pairs:  # each slice as (pointer, length): the old form
+                pairs = sum(1 for p in callee.params if elem(p.kind) is not None and p.length is None)
+                if pairs and len(args) == len(callee.params) + pairs:  # each slice as (pointer, length): the old form
                     return replace(e, args=tuple(self.expr(a, line) for a in args))
                 out: list[s.Expr] = []
                 for j, a in enumerate(args):
@@ -661,7 +1170,10 @@ class _Fn:
                         if self.returns_slice(a):
                             raise self.error(line, f"{a} : range d'abord la tranche dans une variable")
                         p, n = self.value(a, line)
-                        out += [self.expr(p, line), self.expr(n, line)]
+                        if callee.params[j].length is not None:  # slice<T, n>: its pointer, its length proven
+                            out.append(self.expr(p, line))
+                        else:
+                            out += [self.expr(p, line), self.expr(n, line)]
                     else:
                         out.append(self.expr(a, line))
                 return replace(e, args=tuple(out))
@@ -799,6 +1311,10 @@ def _before_write(body: tuple[s.Stmt, ...], var: str) -> set[int] | None:
 
 def _arms(x: Any) -> bool:
     return isinstance(x, tuple) and bool(x) and all(isinstance(a, s.Arm) for a in x)
+
+
+def _is_refined(f: s.Function) -> bool:
+    return any(p.length is not None or p.where for p in f.params)
 
 
 def _takes_slices(f: s.Function) -> bool:

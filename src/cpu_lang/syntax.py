@@ -120,16 +120,33 @@ DIVLIKE = frozenset({"/", "%", "mulhi"})
 #   pause()                                          : pause ; yield (in a spin-wait loop)
 # A last argument gives a weaker order: atomic_store(c[i], v, release), atomic_load(c[i], acquire),
 # atomic_add(c[i], 1, relaxed) (ldadd), cas(c[i], e, n, acquire) (casa)...
-ATOMICS = {"atomic_add": 2, "cas": 3, "fence": 0, "atomic_load": 1, "atomic_store": 2, "pause": 0, "atomic_swap": 2}
+ATOMICS = {
+    "atomic_add": 2,
+    "cas": 3,
+    "fence": 0,
+    "atomic_load": 1,
+    "atomic_store": 2,
+    "pause": 0,
+    "atomic_swap": 2,
+    "rc_inc": 1,
+    "rc_dec": 1,
+}
+# The counter of an rc<T> (std.rc, #99), counted by rc_ops_per_iter:
+#   rc_inc(c[i])            : add qword [c], 1 ; ldr + add + str        (local: one thread at a time)
+#   n = rc_dec(c[i])        : n, the count after : mov + sub + mov ; ldr + sub + str
+#   rc_inc(c[i], shared)    : lock add ; ldadd (relaxed: taking a count orders nothing)
+#   n = rc_dec(c[i], shared): lock xadd ; ldaddl (release: the writes before it, before the free)
+RC_OPS = frozenset({"rc_inc", "rc_dec"})
 ORDERS = ("relaxed", "acquire", "release", "seq_cst")
 # atomic_load(slot[0], consume) (#97, RCU's rcu_dereference): a plain load (mov, ldr), ordered for
 # the reads that go through the address it loaded (an address dependency: every processor here
 # keeps it). Not an atomic for the cost model (atomics_per_iter), an acquire for the races (hb.py)
-WORDS = (*ORDERS, "consume")
+WORDS = (*ORDERS, "consume", "local", "shared")
 ORDERS_OF = {  # the orders each operation takes (a load does not release, a store does not acquire)
     "atomic_add": ORDERS, "cas": ORDERS, "atomic_swap": ORDERS, "pause": ("seq_cst",),
     "fence": ("seq_cst", "acquire", "release"),
     "atomic_load": ("relaxed", "consume", "acquire", "seq_cst"), "atomic_store": ("relaxed", "release", "seq_cst"),
+    "rc_inc": ("local", "shared"), "rc_dec": ("local", "shared"),
 }  # fmt: skip
 
 
@@ -141,7 +158,7 @@ class Atomic:
     role: str = ""  # lock(m[i]) { }: "acquire" (its cas), "release" (its store); the simulator times the section
 
     def __str__(self) -> str:
-        args = [str(a) for a in self.args] + ([self.order] if self.order != "seq_cst" else [])
+        args = [str(a) for a in self.args] + ([self.order] if self.order not in ("seq_cst", "local") else [])
         return f"{self.fn}({', '.join(args)})"
 
 
@@ -395,6 +412,7 @@ class VarDecl:
     by_value: bool = (
         False  # `var it: Item`, a [Item; 1] by now (structvars.py): its fields may be variables (fields.py)
     )
+    where: tuple[Cond, ...] = ()  # `var k: { k < n } = 0`: each write proves it, a fact in between (refine.py)
 
     def __str__(self) -> str:
         pin = f" in {self.pin}" if self.pin else ""
@@ -1050,6 +1068,8 @@ class Param:
     layout: str | None = None
     generic: bool = False  # `comptime T: type`: a type given at the call, `sum(f32, a, n)` (generics.py)
     mut: bool = False  # `dst: mut ptr<f32>`: an exclusive borrow for the call (borrows.py): noalias, deduced
+    length: str | None = None  # `a: slice<f32, n>`: its length is the parameter n, or a constant (refine.py)
+    where: tuple[Cond, ...] = ()  # `i: { i < n }`: comparisons each call proves (refine.py)
 
 
 @dataclass(frozen=True)
@@ -1075,6 +1095,8 @@ class Function:
     align_loops: int | None = None  # @align_loops(32): its loops start on that boundary (16 by default)
     same_as: str | None = None  # @same_as(dot_ref): its cost must be that of dot_ref (equivalence.py)
     sites: tuple[tuple[int, str, str], ...] = ()  # bounds(check): (line, a[i], rule or why kept), slices.py
+    ret_where: tuple[Cond, ...] = ()  # `-> r: { r < a.len }`: each return proves it, each call knows it (refine.py)
+    ret_name: str | None = None  # r
     ranges: tuple[tuple[str, int, int], ...] = ()  # (k, lo, hi): k an index<lo..hi>, now a u64 (ranged.py)
     instance: str | None = None  # `sum(T = f32)`: the generic and the types it is an instance of (generics.py)
     closure: bool = False  # `|x| [k] x * k` (generics.py): only copied by inline.py, then dropped

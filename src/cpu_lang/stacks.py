@@ -9,7 +9,8 @@ What a function takes, read from its code: the return address (x86-64), its push
 (x86-64), the bound of its `on stack @max(N)` arrays (#373), then the most any function it calls
 takes. Unknown when it calls through a pointer,
 calls the libc, or calls itself (directly or not): the size given is then not checked, a warning
-says so; the guard page below the stack still stops an overflow (a SIGSEGV, not a corruption).
+says so; the guard below the stack (1 MiB, #375) still stops an overflow (a SIGSEGV, not a
+corruption): an `on stack` array that could jump over it is probed page by page (probes.py).
 """
 
 from __future__ import annotations

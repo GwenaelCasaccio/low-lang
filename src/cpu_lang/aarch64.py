@@ -224,7 +224,7 @@ class _Fn:
                 self.emit(mnemonic, dst, src, ImmOp(last.value // 4096 * 4096))
                 ops = (dst, dst, ImmOp(last.value % 4096))
         parts = [_operand(o) for o in ops]
-        if mnemonic in {"movz", "movk"} and len(parts) == 3:  # movk x9, #43992, lsl #16
+        if mnemonic in {"movz", "movk", "movn"} and len(parts) == 3:  # movk x9, #43992, lsl #16
             parts[2] = f"lsl {parts[2]}"
         text = f"{mnemonic} {', '.join(parts)}".rstrip()
         self.out.append(IrInstr(mnemonic, ops, self.line, text, origin=self.origin))
@@ -403,6 +403,13 @@ class _Fn:
         first = next(k for k in range(4) if chunks[k])
         if sum(c != 0 for c in chunks) > 1 and _logical(value):
             self.emit("orr", RegOp(dest), RegOp("xzr"), ImmOp(value))
+            return
+        ones = [k for k in range(4) if chunks[k] != 0xFFFF]
+        if len(ones) < sum(c != 0 for c in chunks):  # -1, -16, 0xFFFF_FFFF_0000_1234: movn writes ones
+            low = ones[0] if ones else 0
+            self.emit("movn", RegOp(dest), ImmOp(~chunks[low] & 0xFFFF), *_lsl(16 * low))
+            for k in ones[1:]:
+                self.emit("movk", RegOp(dest), ImmOp(chunks[k]), *_lsl(16 * k))
             return
         self.emit("movz", RegOp(dest), ImmOp(chunks[first]), *_lsl(16 * first))
         for k in range(first + 1, 4):
@@ -1261,10 +1268,18 @@ class _Fn:
                 self.emit("mov", RegOp(SCRATCH), RegOp("xsp"))
                 self.store(result.ident, _InReg(SCRATCH, U64))
             return
+        if e.fn == "stack_probe":  # #375: one page under the stack touched, in order (probes.py)
+            v = self.value(e.args[0], U64)
+            self.emit("str", RegOp("xzr"), MemOp(v.reg, None))
+            self.release(v)
+            return
         if e.fn == "stack_restore":  # ... mov sp, xN at each exit
             v = self.value(e.args[0], U64)
             self.emit("mov", RegOp("xsp"), RegOp(v.reg))
             self.release(v)
+            return
+        if e.fn in s.RC_OPS:
+            self.rc_op(e, result)
             return
         if e.fn == "atomic_store" and result is not None:
             raise UnsupportedError(self.line, f"'{e}' : atomic_store ne rend rien")
@@ -1346,6 +1361,35 @@ class _Fn:
         if result is not None and dest != home:
             self.store(result.ident, _InReg(dest, kind))
             self.release(_Val(dest, True))
+
+    def rc_op(self, e: s.Atomic, result: s.Expr | None) -> None:
+        """rc_inc(c[i]): ldr + add + str ; n = rc_dec(c[i]): ldr + sub + str, n the count after.
+        shared: ldadd (relaxed) ; ldaddl of -1 (release), then sub. The first instruction is
+        marked: one rc operation (rc_ops_per_iter)."""
+        cell = e.args[0]
+        if not isinstance(cell, s.Index):
+            raise UnsupportedError(self.line, f"'{e}' : porte sur un élément en mémoire, `{e.fn}(c[i])`")
+        if e.fn == "rc_dec" and not isinstance(result, s.Name):
+            raise UnsupportedError(self.line, f"'{e}' : le compte qui reste va dans une variable, `n = {e}`")
+        if e.fn == "rc_inc" and result is not None:
+            raise UnsupportedError(self.line, f"'{e}' : rc_inc ne rend rien")
+        start = len(self.out)
+        if e.order == "shared":
+            if e.fn == "rc_inc":
+                self.atomic(s.Values(()), "", s.Atomic("atomic_add", (cell, s.Imm(1)), "relaxed"))
+            else:
+                assert isinstance(result, s.Name)
+                self.atomic(result, "", s.Atomic("atomic_add", (cell, s.Imm(-1)), "release"))
+                self.store(result.ident, s.BinOp("-", result, s.Imm(1)))
+        elif e.fn == "rc_inc":
+            self.store_index(cell, s.BinOp("+", cell, s.Imm(1)))
+        else:
+            assert isinstance(result, s.Name)
+            self.store(result.ident, s.BinOp("-", cell, s.Imm(1)))
+            self.store_index(cell, result)
+        first = self.out[start]
+        assert isinstance(first, IrInstr)
+        self.out[start] = dataclasses.replace(first, rc=True)
 
     def stack_alloc(self, result: s.Name, count: s.Expr, most: s.Expr) -> None:
         """`var buf: [T; n] on stack @max(N)` (#373), as on x86: n > N to the trap, sub sp, sp,

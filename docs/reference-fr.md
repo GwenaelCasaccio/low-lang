@@ -171,7 +171,7 @@ garde environ 47 tours en vol (512 uops dans le ROB) et 15 défauts ensemble, le
 | expression | `acc += x * [b + i*4]`, `h = (h ^ k) * 31 + (k >> 7)`, `[p + 8] += 1` ; voir « Couche haut niveau » |
 | instruction | mnémonique x86 Intel, opérandes = variables, registres, immédiats, `[base + index*k + disp]` |
 | boucle | `do { ... } while (i < n)` → `cmp` + `jcc` (non signé : `jb`) ; `while (signed i < n)` → `jl` |
-| contrat | `@expect(cycles_per_iter <= 1.5)`, `cycles_per_element`, `uops_per_iter`, `l1_misses_per_iter`, `mispredicts_per_iter`, `spills_per_iter`, `footprint_kib`, `useful_bytes_ratio`, `dtlb_misses_per_iter`, `page_walks_per_iter`, `store_forwards_per_iter`, `false_sharing_per_iter`, `races_per_iter`, `atomics_per_iter`, `own_lines`, `publishes(data before flag)`, `in_register(pc, op)`, `dispatch_instrs`, `held`, `lock_shared_lines`, `scaling`, `bottleneck == ports` ; code : `code_lines`, `code_uops`, `branch_sites`, `l1i_misses_per_iter`, `frontend == lsd` ; ce qui est porté : `carried(acc) <= 2`, `@carries(i, acc)` |
+| contrat | `@expect(cycles_per_iter <= 1.5)`, `cycles_per_element`, `uops_per_iter`, `l1_misses_per_iter`, `mispredicts_per_iter`, `spills_per_iter`, `footprint_kib`, `useful_bytes_ratio`, `dtlb_misses_per_iter`, `page_walks_per_iter`, `store_forwards_per_iter`, `false_sharing_per_iter`, `races_per_iter`, `atomics_per_iter`, `rc_ops_per_iter`, `own_lines`, `publishes(data before flag)`, `in_register(pc, op)`, `dispatch_instrs`, `held`, `lock_shared_lines`, `scaling`, `bottleneck == ports` ; code : `code_lines`, `code_uops`, `branch_sites`, `l1i_misses_per_iter`, `frontend == lsd` ; ce qui est porté : `carried(acc) <= 2`, `@carries(i, acc)` |
 | saut libre | `fin:` puis `jne fin`, `jmp fin` ; `@branch(taken = 5%)` devant un saut conditionnel ; un saut vers un label hors de la boucle la termine |
 | fonction typée | `fn sq(x: f32) -> f32 { return x * x }`, `y = sq(a[i])`, `f(a, n)` : arguments et résultat System V ; `ret` (et `vzeroupper` si des ymm servent) implicites en fin de fonction |
 | appel à la main | `call f` (fonction du même fichier), `push`/`pop`, `ret` |
@@ -996,6 +996,23 @@ $ cpu-lang explore soa.cl -f weighted --set L=aos,soa      // p[i].scale = p[i].
 Sur 4 Mi éléments, la boucle est limitée par la mémoire : en `aos`, chaque élément fait venir
 ses 32 octets, `tag` compris ; en `soa`, seulement les 24 des trois champs lus ou écrits.
 
+**Le comptage d'un `rc<T>` (#100)** : la clé `rc.T` compare les comptages d'un type (`local`
+pour `rc<T>`, `shared`, `biased`). Chaque `rc<T, ...>` du module prend le mode du point (un
+immortel `rc<T, frozen>` reste tel quel) ; `--apply` écrit le meilleur dans les types du
+fichier. Un fichier qui donne un `rc<T>` à un thread refuse `local` : la ligne le dit. La
+boucle simulée est celle d'un seul thread, celle du propriétaire.
+
+```
+$ cpu-lang explore examples/rc_biased.cl -f owner_loop --set rc.Cell=local,shared,biased
+  rc.Cell   c/itér.   goulot                uops/itér.   registres
+    local     13.00   dépendances (13.00)           18   9 gpr · 0 vec    ◀ meilleur
+   shared     42.00   atomiques (48.00)             19   9 gpr · 0 vec
+   biased     13.00   dépendances (13.00)           30   12 gpr · 0 vec
+```
+
+`--target aarch64` (ou `-u neoverse_n2`) compile pour aarch64 ; `--opt` suit la ligne `target`
+du fichier.
+
 ### Génériques par `comptime`
 
 Un paramètre `comptime T: type` rend une fonction générique. Elle n'est jamais compilée telle
@@ -1535,6 +1552,106 @@ déduit, et l'assembleur est celui de l'impl écrit à la main.
 Un `Vec<own<T>>` se remplit par `vec_push(own<T>, &v, h, x)` : un type donné pour T rend `x: T`
 possédant, et l'appel le consomme. Un `Vec` de pointeurs reçoit `vec_push` (le `@copy` de
 l'élément est une simple écriture quand T est un pointeur).
+
+### Plusieurs propriétaires : `rc<T>` (#99)
+
+`std.rc` compte les propriétaires d'un objet, et le dernier qui le lâche le libère. Chaque
+opération sur le compteur est écrite :
+- `rc_new(T, &h)` : un T neuf, compte 1, pris sur le tas `h` (ses octets ne sont pas mis à 0) ;
+- `rc_clone(a)` : un propriétaire de plus (`rc_inc`), sans consommer `a` ;
+- `rc_drop(a)` : un de moins (`rc_dec`) ; à 0, le bloc est rendu au tas ;
+- `rc_count(a)` : le compte.
+
+Un `rc<T>` s'indexe comme un `ptr<T>`. Il suit les règles de `own<T>` : consommé une fois sur
+chaque chemin, par `rc_drop`, par un paramètre `rc<T>`, par un `return` ou par un déplacement.
+Une fuite ou une utilisation après le dernier `rc_drop` est refusée. Le bloc porte 16 octets
+devant la valeur : le compte, puis le tas.
+
+- **Le compteur, écrit dans le type** :
+  - `rc<T>` compte avec des instructions simples : `add qword [c], 1` ; `ldr` + `add` + `str` ;
+  - `rc<T, shared>` compte avec des atomiques : `lock add`, et `lock xadd` pour lâcher ; `ldadd`
+    et `ldaddl` (release, puis `fence(acquire)` avant la libération) ;
+  - un `rc<T>` donné à un thread est refusé, et les deux formes ne se mélangent pas.
+- **Ce que le compilateur retire** (Perceus, Lean 4 ; `rcs.py`). Chaque retrait figure dans le
+  rapport, sur la ligne « vérifications » :
+  - un paramètre `rc<T>` que la fonction ne fait que lire, puis lâche, est emprunté : son
+    `rc_drop` disparaît, et à l'appel `f(rc_clone(a))` devient `f(a)`. Si l'appel consommait
+    `a`, il est suivi de `rc_drop(a)`. Une fonction dont on prend l'adresse, ou qui est lancée
+    dans un thread, garde ses paramètres ;
+  - `var b = rc_clone(a)` … `rc_drop(b)` dans le même bloc, `b` seulement lu et `a` pas
+    consommé entre les deux : `b` emprunte `a`, et rien n'est compté ;
+  - `rc_clone(a)` … `rc_drop(a)` dans le même bloc, `a` pas nommé entre les deux : `a` est
+    déplacé, et rien n'est compté.
+
+  Le programme tel qu'il est écrit est vérifié avant ces retraits : une fuite qu'ils
+  cacheraient est quand même signalée. Un `rc_count` entre les deux arrête la fusion.
+- **La métrique** : `rc_ops_per_iter` compte les `rc_inc` et `rc_dec` exécutés par tour.
+  `@expect(rc_ops_per_iter == 0)` dit qu'une boucle qui ne fait que lire ne compte rien.
+- **Les builtins** `rc_inc(c[i])` et `n = rc_dec(c[i])` (n : le compte après), avec `shared`
+  en dernier argument pour la forme atomique, sont ceux qu'emploie `std.rc`.
+- **L'exemple** : `examples/rc.cl`.
+  - `reads` tient `@expect(rc_ops_per_iter == 0)` ; `reads_kept`, dont l'appelé garde ce
+    qu'il reçoit, compte 2 opérations par tour ;
+  - quatre threads prennent et lâchent une `rc<Table, shared>` 10 000 fois chacun, et le compte
+    revient à 1 ;
+  - `edit` (seul : ni test ni copie), `cow` (partagé : copie), `replace` (le bloc réutilisé,
+    `@expect(rc_ops_per_iter == 0)`), `scale` (un immortel lu par quatre threads) et `chain`
+    (une liste de 100 000 `?rc<Link>` libérée par une boucle).
+- **L'objet seul** :
+  - `rc_unique(a)` : `a` est-il seul à tenir l'objet (compte 1 ; `shared` : lu avec acquire) ;
+  - `b = rc_make_mut(a)` : copie à l'écriture. Seul, l'objet revient tel quel, après une lecture
+    et un test ; sinon une copie neuve, compte 1, sur le tas qui avait donné l'ancien, et un
+    `rc_dec` de l'ancien. Refusé sur un T qui tient des `rc<U>` ou des `own<U>` : la copie les
+    tiendrait une fois de plus ;
+  - le compilateur sait qu'une variable est seule quand elle vient de `rc_new`, de
+    `rc_make_mut` ou d'une réutilisation, sans avoir été clonée, donnée ni rangée depuis. Lire à
+    travers (`a[0].x`), la prêter à un paramètre emprunté ou demander `rc_unique` ne change
+    rien. À travers une boucle ou une branche : seule à l'entrée et à la fin de chacun de ses
+    blocs, elle reste seule (un point fixe) ; un `break` ou un `continue` arrête cela. Alors
+    `rc_make_mut(a)` est `a`, sans test ni copie, et `rc_drop(a)` rend le bloc sans `rc_dec`.
+- **La réutilisation sur place** : `rc_drop(a)` puis `var b: rc<T> = rc_new(T, h)` (ou
+  `b = rc_new(...)`) dans le même bloc, `a` pas nommé entre les deux : `b` prend le bloc de `a`
+  s'il était seul (compte 1), sinon `rc_dec` et un bloc neuf. Sans test quand `a` est connu
+  seul ; `cur = cur` ne laisse rien. Un paramètre lâché puis remplacé ainsi reste possédé (pas
+  emprunté), comme dans Lean. Le contenu n'est pas remis à zéro (`rc_new` ne le fait pas non
+  plus).
+- **Les immortels, `rc<T, frozen>`** : `f = rc_freeze(a)` consomme `a`. Le compte reçoit 2^62 :
+  les propriétaires qui restaient lâchent sans jamais atteindre 0. Ensuite rien n'est compté :
+  `rc_clone(f)` est une copie, `rc_drop(f)` rien, `rc_count(f)` refusé. En lecture seule :
+  écrire par `f`, l'atomique qui y écrirait, le copier dans un `ptr<T>`, le ranger dans un
+  champ `ptr<T>`, le donner à un paramètre qui n'est pas `rc<T, frozen>` ou le rendre comme
+  autre chose sont refusés. Il se donne à un thread. Effacé en `ptr<T>`, hors de `owns.py`.
+- **Les champs propriétaires** : un champ `rc<U>` ou `?rc<U>` (nul possible ; seulement un
+  champ, comme `?own<U>`) tient un propriétaire. Y ranger un `rc<U>` le consomme ;
+  `rc_clone(x[0].f)` et `rc_drop(x[0].f)` s'écrivent. Le dernier `rc_drop` d'un `rc<S>` lâche
+  ses champs (une fonction faite par le compilateur, `_rc_drop__S`). Un seul champ `?rc<S>`
+  dans S (une liste) est suivi par une boucle, jamais un appel par maillon. Refusés, seulement
+  si un `rc<S>` est lâché : deux champs qui mènent à S (un arbre), un champ `rc<S>` jamais nul
+  (une liste sans fin), des types qui se tiennent en cycle.
+- **aarch64** : la constante −1 de `rc_dec(c, shared)` est un seul `movn` (au lieu de `movz`
+  et trois `movk`), comme toute constante qui a plus de morceaux de 16 bits à 1 qu'à 0 non nuls.
+- **Le comptage biaisé, `rc<T, biased>` (#100)** : Choi, Shull et Torrellas (PACT 2018). Le
+  thread qui crée le bloc (`rc_new`) en est le propriétaire ; l'en-tête, 32 octets, tient son
+  adresse (celle de sa variable tls `_rc_me` : `mov fs:[0]` puis `lea` ; `mrs tpidr_el0`), le
+  compte biaisé (le sien : `add`, `sub` simples) et le compte partagé (les autres threads :
+  `lock add`, `lock xadd` ; `ldadd`, `ldaddl`). Chaque prise et chaque lâcher comparent le
+  thread courant au propriétaire. Une référence donnée à un thread passe au compte partagé :
+  `rc_clone(t)` en argument d'un `spawn` y prend une part (« au compte partagé »), une variable
+  donnée y passe depuis le compte biaisé (« du compte biaisé au partagé »). Quand le compte
+  biaisé tombe à 0, le propriétaire le fusionne (`atomic_add` de 2^61 au compte partagé) ; le
+  dernier lâcher, d'où qu'il vienne, rend le bloc (au tas de `rc_new` : le tas doit accepter
+  qu'un autre thread rende un bloc, comme pour `rc<T, shared>`). Ranger un `rc<T, biased>`
+  en mémoire est refusé, comme un champ de ce type : un autre thread le lâcherait sans que le
+  propriétaire le sache. `rc_unique`, `rc_make_mut`, la réutilisation et `rc_freeze` marchent
+  comme pour `shared`. Les threads de mesure (`@data(threads = N)`, `cpu-lang bench`)
+  partagent le bloc tls du thread principal : `biased` n'y est pas valide.
+
+  `examples/rc_biased.cl` : la boucle du propriétaire coûte ce que coûte un `rc<T>` (13 cycles
+  par tour sur Golden Cove, 12 sur Gracemont et N2), `shared` 42, 39 et 26 (ses atomiques).
+  Mesuré sur un i5-12600K (P-core), une prise et un lâcher du propriétaire : 2 ns en `biased`
+  contre 10 à 13 en `shared` seul, et 9 à 16 contre 127 à 140 avec trois autres threads qui
+  prennent et lâchent le même objet. `cpu-lang explore -f owner_loop --set
+  rc.Cell=local,shared,biased` compare les trois (plus bas).
 
 ### Références de second ordre : `ref<T>` (#79)
 
@@ -3701,6 +3818,148 @@ rapport le dit (ligne `vérifications` de la boucle).
 │                   t[k] (l. 12) : R4 : k: index<..64>, 64 <= t.len (64), aucune vérification
 ```
 
+### Types raffinés : `slice<T, n>` et `{ i < n }`
+
+Une plage borne un paramètre par des constantes. Un raffinement le relie aux autres
+paramètres. Chaque appel le prouve à la compilation, et la preuve s'efface : aucun coût à
+l'exécution (`examples/refine.cl`).
+
+```
+@bounds(check)
+fn dot(n: u64, a: slice<f32, n>, b: slice<f32, n>) -> f32 {   // ni test, ni min, ni cmov
+    var s: f32
+    s = sum((x, y) in zip(a, b)) x * y
+    return s
+}
+
+@bounds(check)
+fn get(a: slice<f32>, i: { i < a.len }) -> f32 {   // un seul chargement
+    return a[i]
+}
+```
+
+- **`a: slice<T, n>`** : une tranche de longueur `n`, un autre paramètre (un `u64`) ou un
+  entier. Elle passe par son pointeur seul : `a.len` vaut `n` partout, sans registre ni
+  chargement. Deux tranches de longueur `n` sont égales par leur type : `zip(a, b)` n'a aucun
+  test avant sa boucle, sous `bounds(check)` aussi, et `zip_shortest(a, b)` aucun `min`.
+- **`i: { i < n }`** (un `u64`), **`i: u32 { i + 4 <= a.len }`** : des comparaisons
+  `< <= > >= ==` jointes par `&&`, linéaires en les paramètres entiers, les longueurs des
+  tranches en paramètre (`a.len`) et des constantes. La condition parle de `i`.
+
+**Obligations.** Chaque appel prouve les raffinements de la fonction appelée, ses arguments
+mis à la place des paramètres, à partir des faits connus là où il est :
+
+- les raffinements des paramètres de l'appelant ;
+- le test d'un `if` autour de l'appel (son contraire dans le `else`) ;
+- le test d'un `if` plus haut dans le bloc dont le `then` sort toujours (`return`, `break`,
+  `continue`, un piège) : son contraire vaut pour la suite ;
+- le test d'une boucle `for (i = lo; i < hi; ...)`, `while`, `for i in lo..hi` dans son corps ;
+- `var m: u64 = x.len` jamais réécrit.
+
+Un fait dont une variable s'écrit dans le bloc n'y sert pas, sauf le test d'une boucle
+`while` ou `for` (#676) ou d'un `if` (#677) : il vaut dans le corps, ou dans la branche,
+jusqu'à la première écriture d'une de ses variables. `while (i < x.len) { s += get(x, i) ; i += 1 }` est prouvé. Une écriture dans un
+`if` ou dans une boucle intérieure arrête le fait dès cette instruction ; un `goto` ou une
+étiquette dans le corps l'arrête dès le début. Après `i += 1`, `i < n` devient `i <= n` (`n`
+que la boucle n'écrit pas ; `i < n <= 2^64 - 1`, aucun débordement).
+
+Non prouvée, une obligation est une erreur (`pick: get(x, k) : obligation k < x.len non
+prouvée ; @bounds(check) la teste`) ; sous `bounds(check)`, un test avant l'appel (`@cold if
+(k >= x.len) { piège }`, compté par `checks_per_iter` ; sous `cpu-lang test` :
+`ligne 14 : obligation d'un paramètre raffiné non tenue (4, 4), bounds(check)`). Dans un
+`while` ou un `for` sans saut (ni `break`, `continue`, `return`, `goto`), le test d'une
+obligation d'une instruction du corps dont les deux côtés ne changent pas dans la boucle
+sort de la boucle : `if (c) { test ; do { corps } while (c) }`, comme pour `index<..> check`.
+Il ne s'exécute que si la boucle tourne, et `checks_per_iter` vaut 0 (« testée avant la
+boucle (ne change pas dans la boucle) »). Dans la
+fonction, les raffinements sont des faits : un accès `a[i]` qu'ils prouvent n'a aucune
+vérification (règle R5, qui sert aussi les tests d'`if` autour d'un accès). Le rapport dit,
+pour chaque appel et chaque accès, ce qui a été prouvé et à partir de quoi :
+
+```
+│   vérifications   get(x, k) (l. 43) : obligation k < x.len : prouvée (k < x.len)
+│                   ends(x, k) (l. 52) : obligation k + 4 <= x.len : prouvée (m + 4 <= x.len, k < m)
+│                   a[i + 3] (l. 26) : R5 : i + 3 < a.len prouvé (i + 4 <= a.len), aucune vérification
+```
+
+**Sur une variable locale et sur un résultat** (#677) :
+
+```
+fn find(n: { n > 0 }, a: slice<u64, n>, x: u64) -> r: { r < n } {
+    ...                                // chaque return prouve r < n
+}
+
+@bounds(check)
+fn hit(a: slice<u64>, x: u64) -> u64 {
+    if (a.len < 1) {
+        return 0
+    }
+    var k: u64 = find(a.len, a, x)     // k < a.len pour la suite
+    return a[k] + a[find(a.len, a, x)] // aucune vérification
+}
+
+@bounds(check)
+fn cursor(a: slice<u64>, n: { n < a.len }, steps: u64) -> u64 {
+    var k: { k <= n } = 0              // chaque écriture le prouve
+    ...
+    t += a[k]                          // aucune vérification
+    if (k < n) {
+        k += 1                         // obligation k + 1 <= n : prouvée (k < n)
+    }
+```
+
+- **`var k: { k <= n } = e`** (un `u64`, ou `var k: u32 { ... }`) : la déclaration et chaque
+  écriture (`k = e`, `k += e`) sont des obligations, `k` remplacé par la nouvelle valeur ;
+  entre deux écritures, le raffinement est un fait. Les autres noms sont des paramètres
+  entiers (jamais réécrits) ou des `a.len`. Refusés : `&k`, `k` dans une affectation
+  multiple, l'`init` ou le pas d'un `for` (« écris-la dans le corps de la boucle »), `k`
+  variable de boucle.
+- **`-> r: { r < a.len }`** (un `u64`, ou `-> r: u32 { ... }`) : chaque `return e` prouve
+  le raffinement avec `e` à la place de `r`. Chez l'appelant, `var x: u64 = find(...)` (ou
+  `x = find(...)`) donne le fait, les arguments à la place des paramètres, tant que ni `x`
+  ni ces arguments ne s'écrivent ; un appel au milieu d'une expression (`a[find(...)]`,
+  un argument) aussi. Un argument qui n'est pas un atome ne donne pas de fait. Refusé sur
+  un `extern` ou une méthode d'interface : il n'y a pas de `return` à prouver.
+
+Non prouvée, l'obligation d'une écriture ou d'un `return` suit la même règle que celle d'un
+appel : une erreur, ou sous `bounds(check)` un test avant (« testée avant l'écriture »,
+« testée avant le return »).
+
+**La décision** est l'élimination de Fourier-Motzkin sur des contraintes linéaires entières :
+complète sur les rationnels, donc sûre sur les entiers, rapide sur les quelques variables
+d'une obligation. Quand elle ne décide pas (un fait ou le but n'est pas linéaire,
+`i * w + j < a.len`, ou plus de 400 contraintes), **un solveur SMT** prend le relais (#677) :
+z3, sur les entiers, borné en étapes (`rlimit`, pas en secondes : la même réponse quelle que
+soit la charge de la machine). « Inconnu » reste non prouvé, jamais prouvé à tort. Le rapport
+dit « prouvé par le SMT ». Chaque réponse est gardée dans un cache avec la version de z3 qui
+l'a donnée (`$CPU_LANG_CACHE/refine.json`, sinon `~/.cache/cpu-lang/refine.json`) : une
+compilation suivante la relit sans redemander. Sans z3 (dépendance optionnelle :
+`uv sync --extra preuve`), une réponse du cache compte encore ; une question qu'il n'a pas
+reste non prouvée.
+
+```
+@bounds(check)
+fn cell(a: slice<u64>, h: u64, w: u64 { h * w <= a.len }, i: { i < h }, j: { j < w }) -> u64 {
+    return a[i * w + j]   // R5 : i * w + j < a.len prouvé par le SMT, aucune vérification
+}
+```
+
+**Ce qu'un fait veut dire.** Un test du programme compare deux valeurs de la machine : seul un
+test entre deux atomes (une variable d'un type non signé, une longueur, une constante) est un
+fait sur les entiers. `if (k + 1 < x.len)` ne dit rien, `k + 1` peut déborder. Un but sur une
+expression (`a[i + 1]`, un argument `k - 1`) est prouvé sur les entiers avec sa valeur ≥ 0 :
+`+ - *` sont exacts modulo 2^64, donc `0 <= e < n` veut dire que la machine calcule `e`
+lui-même. Le côté du but qui borne l'autre par au-dessus (`n` dans `e < n`, `e` dans `e >= 1`),
+s'il est une expression, est aussi prouvé `<= 2^64 - 1` (#677) : `g(i + 1)` pour
+`j: { j >= 1 }` n'est pas prouvé, `i = 2^64 - 1` donne 0. Un raffinement est un tel but à chaque appel, donc un fait sur les entiers dans la
+fonction.
+
+Refusés, avec un message : écrire un paramètre dont dépend un raffinement ou une longueur ;
+une fonction raffinée prise par son adresse (ses appels indirects ne seraient pas prouvés) ou
+déclarée `extern` (un appelant en C ne prouve rien) ; une obligation non prouvée dans la
+condition d'une boucle (le test avant l'appel ne la couvrirait qu'une fois) ou dont un côté
+est une expression (le test pourrait déborder : range l'argument dans une variable).
+
 ### Types distincts : `type Meters = distinct f64`
 
 Un type distinct a les bits et les instructions de sa base, et un nom à lui : **il ne se mélange
@@ -4162,6 +4421,8 @@ varie du simple au double d'une série à l'autre), à 2 E-cores 152 (150 à 165
 - `atomics_per_iter` : les opérations atomiques exécutées par tour (`lock add`, `ldaddal`,
   `cas`...), sans `@data`. `@expect(atomics_per_iter <= 0.01)` dit que le compteur est tenu en
   registre et publié une fois (`count_batched`).
+- `rc_ops_per_iter` : les opérations sur le compteur d'un `rc<T>` exécutées par tour (`rc_inc`,
+  `rc_dec` : ce que Perceus n'a pas retiré, #99).
 - `@expect(own_lines)` : chaque cœur n'écrit que des lignes à lui. C'est décidé **à la
   compilation**, par `@data` seul : un tampon écrit a un `x.stride` multiple de 64, un
   `x.offset` multiple de 64, et chaque élément écrit (`c[3]`, `c[0].champ`) tient dans le pas
@@ -4290,7 +4551,8 @@ lui survit, et rien de ce qu'il écrit ne se lit avant. `cpu-lang expand` montre
 `scope` et `spawn` : des appels à `std.thread` (`import std.thread`) et un `defer`.
 
 - **La pile** : `stack = N` est obligatoire, aucune taille n'est choisie à ta place. `mmap` donne
-  N octets (arrondis à la page) sous une page de garde : un débordement s'arrête là (SIGSEGV),
+  N octets (arrondis à la page) au-dessus d'une garde de 1 Mio (de l'espace d'adressage, pas de
+  mémoire ; #375) : un débordement s'arrête là (SIGSEGV),
   sans écraser autre chose. Le compilateur calcule la pile de `f` et de ce qu'il appelle (adresse
   de retour, registres sauvegardés, cadre, zone rouge), l'écrit en tête de `__spawn_f` dans
   l'assembleur, et refuse un N trop petit. Une récursion ou un appel par pointeur : un
@@ -4865,6 +5127,50 @@ l'écrivain qui attend.
   - `@expect(races == 0)` sur le `scope` : 0. Sans période de grâce, le détecteur signale les
     courses entre les lectures et l'empoisonnement. C'est lui qui a trouvé une faute dans le
     premier jet de l'exemple : la première mise à jour réécrivait la table publiée.
+
+### Une mémoire en attente bornée : `std.hazard`
+
+`Hazard` (#98), les pointeurs protégés (hazard pointers, `std::hazard_pointer` de C++26), écrits
+en cpu-lang. Avec les époques, un thread arrêté au milieu d'une opération empêche de libérer
+tout ce qui fut retiré depuis. Avec les pointeurs protégés, il ne retient que les nœuds qu'il
+protège : la mémoire en attente reste bornée.
+
+- **Utilisation** :
+  - `hazard_init(&h, ctx, 0)` (1 : la variante membarrier, plus bas) ;
+  - chaque thread : `var me: u64 = hazard_register(&h)` (16 threads au plus ; au-delà, piège) ;
+  - lire un nœud : `var p: u64 = hazard_protect(&h, me, j, &s[0].head)`, la case j (0 ou 1) ;
+    puis `hazard_clear(&h, me, j)` ;
+  - un nœud défait : `hazard_retire(&h, me, u64(p), free)`, `free` comme pour `std.epoch` ;
+  - à la fin, plus personne ne lit : `hazard_flush(&h, free)` ; `hazard_pending(&h)` compte
+    les nœuds en attente, `hazard_scan(&h, me, free)` balaie tout de suite.
+- **Le principe** : protéger, c'est écrire l'adresse lue dans une case de son thread, puis
+  relire la source. Si elle n'a pas changé, le nœud était encore atteignable après l'écriture de
+  la case, et tout balayage qui suit la voit. Un thread qui retire garde le nœud dans sa liste.
+  Tous les 64 retraits, il balaie : il lit les cases de tous les threads (32 au plus) et libère
+  ce qu'aucune ne tient. Un balayage libère donc au moins la moitié de la liste. Chaque thread
+  a au plus 64 nœuds en attente, quoi que fassent les autres.
+- **Le coût** :
+  - protéger : une écriture et une barrière store-load par pointeur (`xchg` ; `swpal`). Sans
+    la barrière, la relecture de la source passerait avant l'écriture de la case, et un
+    balayage pourrait ne pas la voir. La barrière coûte ≈ 20 cycles sur Golden Cove (simulé
+    20, mesuré 21), ≈ 17 sur Gracemont (simulé 18), 6 sur Neoverse N2 (simulé) ;
+  - effacer : un `mov`, ou `stlr` sur aarch64 ;
+  - retirer : une écriture ; tous les 64 retraits, un balayage avec un `mfence` (`dmb ish`).
+- **La variante membarrier** : `hazard_init(&h, ctx, 1)` inscrit le processus
+  (`sys_membarrier`, qui piège si le noyau refuse), puis `hazard_protect_asym` remplace
+  `hazard_protect`. Protéger n'est plus qu'un `mov` (un `str`). Le balayage fait faire une
+  barrière à chaque processeur qui fait tourner un thread du processus, par une interruption.
+  Mesuré par `clock_gettime` (le simulateur ne voit pas le noyau) : ≈ 60 ns quand le thread est
+  seul, ≈ 860 ns quand trois autres tournent. La variante gagne quand chaque retrait vient après
+  plus de ≈ 200 protections. Les deux variantes ne se mélangent pas dans un domaine.
+- **L'exemple** : `examples/hazard.cl`, la pile de Treiber de `std.epoch`.
+  - `cpu-lang test` : 4 threads, 80 000 `pop`, dans les deux variantes ; aucun nœud libéré n'est
+    lu, et tous sont libérés. Un thread arrêté avec un nœud protégé ne retient que lui, pendant
+    qu'un autre en retire 10 000 : jamais plus de 63 nœuds en attente.
+  - `@expect(races == 0)` sur le `scope` : co-simulé, 0. Libérer dès le `pop` est attrapé par
+    le test et par le détecteur (`tests/test_hazard.py`).
+  - `cpu-lang bench -f protect_fence --method tsc` puis `protect_asym` : la barrière, mesurée
+    et simulée.
 
 ### Un pool et le vol de travail : `std.work`
 
@@ -5452,7 +5758,7 @@ prédiction, et `@expect(checks_per_iter == 0)` compte ceux qui restent dans une
 `cpu-lang test`, le piège devient un appel au harnais qui dit où, et avec quoi :
 `ligne 39 : indice 4 hors de la tranche (longueur 4), bounds(check)`.
 
-**Vérifications retirées quand elles sont prouvées**, par trois règles fixes, et le rapport
+**Vérifications retirées quand elles sont prouvées**, par des règles fixes, et le rapport
 de chaque boucle dit pour chaque accès ce qui a été fait :
 
 | règle | forme | ce qui reste |
@@ -5461,6 +5767,7 @@ de chaque boucle dit pour chaque accès ce qui a été fait :
 | R2 | `while (i < n)`, `a[i + k]` (k ≥ 0 constant, `n` inchangé dans la boucle) | un test avant la boucle : `n + k <= a.len` si elle tourne |
 | R3 | indice constant, longueur constante | rien, ou une erreur de compilation |
 | R4 | `a[k]`, `k: index<lo..hi>`, longueur constante au moins `hi` | rien |
+| R5 | `a[e]` où `e < a.len` découle des raffinements et des tests autour (voir « Types raffinés ») | rien |
 
 ```
 │   vérifications   a[i] (l. 21) : R2 : un test avant la boucle (n <= a.len)
@@ -5501,7 +5808,8 @@ un indice, selon une table fixe, et le rapport dit laquelle (une ligne par itér
 
 `n` est `a.len`. `zip` exige des longueurs égales : testées avant la boucle sous
 `bounds(check)` (`ligne 27 : zip de longueurs différentes (5 et 4)` sous `cpu-lang test`),
-supposées sinon ; `zip_shortest` prend la plus petite, une fois avant la boucle et sans
+supposées sinon, sans test quand elles sont prouvées (`a: slice<T, n>`, `b: slice<T, n>`,
+voir « Types raffinés ») ; `zip_shortest` prend la plus petite, une fois avant la boucle et sans
 branchement (`min(a.len, b.len)` : `cmp` + `cmova`). Chaque élément lu ou écrit est `a[i]` avec
 `i < n <= a.len` : aucune vérification dans le tour (R1), `checks_per_iter == 0`. Un nom lié
 est une valeur : `x = ...` est une erreur qui propose `&x`. Les formes f32 restent propres à
@@ -6383,8 +6691,10 @@ coût par élément, pour le P-core et pour l'E-core**, vérifiés par
 | `std.bitset` | `Bitset` : `bitset_init(&b, &h, bits)`, `bitset_set`, `_clear`, `_flip`, `_has`, `bitset_next(&b, i)`, `bitset_count`, `bitset_and`, `_or`, `_xor`, `_minus` (sur place), `for (i in bitset_each(&b))` |
 | `std.file` | `file_map(chemin)`, `file_read(fd)` (→ `(octets, longueur)`, un 0 après ; une longueur négative est l'erreur du noyau), `file_unmap` : un fichier entier, sans la libc | `mmap` : rien n'est copié | idem |
 | `std.pool` | `Pool`, `pool_init(&pl, &h)`, `pool_alloc(T, &pl)` (→ `Option<ptr<T>>`), `pool_free(T, &pl, p)`, `pool_live`, `pool_release` : objets d'un type, libérables un par un (liste libre), sur un tas de `std.alloc` | réutiliser : 1 lecture + 1 écriture ; libérer : 4 instructions | idem |
+| `std.rc` | `rc<T>`, `rc<T, shared>`, `rc<T, biased>`, `rc<T, frozen>`, `rc_new(T, &h)`, `rc_clone(a)`, `rc_drop(a)`, `rc_count(a)`, `rc_unique(a)`, `rc_make_mut(a)`, `rc_freeze(a)` : plusieurs propriétaires, comptés ; les paires inutiles retirées, l'objet seul ni testé ni copié, le bloc réutilisé, les immortels non comptés, les champs `rc<U>` lâchés (#99) ; le comptage biaisé, simple pour le thread propriétaire (#100) | `add qword [c], 1` ; `shared` : `lock add`, `lock xadd` ; `biased` : `cmp` au propriétaire (`fs:[0]`) + `add` ; `rc_ops_per_iter` | `ldr` + `add` + `str` ; `ldadd`, `ldaddl` ; `biased` : `mrs tpidr_el0` + `cmp` |
 | `std.epoch` | `Epoch`, `epoch_init(&e, ctx)`, `epoch_register`, `epoch_pin(&e, me)`, `epoch_unpin`, `epoch_retire(&e, me, p, free)`, `epoch_try_advance`, `epoch_flush`, `epoch_pending` : récupération par époques (EBR) pour les structures sans verrou (#96) | épingler : un `xchg` par opération ; ≈ 41 c par opération, un thread seul | `swpal` |
 | `std.rcu` | `Rcu`, `rcu_init`, `rcu_register` (→ numéro), `rcu_quiescent(&r, me)`, `rcu_offline`, `rcu_online`, `rcu_synchronize`, `rcu_period` : RCU à états calmes (QSBR) ; lire : `atomic_load(slot[0], consume)` (#97) | lire : un `mov`, `atomics_per_iter == 0` ; un état calme : `mfence` | `ldr` ; `stlr` + `dmb ish` |
+| `std.hazard` | `Hazard`, `hazard_init(&h, ctx, asym)`, `hazard_register`, `hazard_protect(&h, me, j, &src)` (→ l'adresse protégée), `hazard_protect_asym`, `hazard_clear`, `hazard_retire(&h, me, p, free)`, `hazard_scan`, `hazard_flush`, `hazard_pending` : pointeurs protégés, mémoire en attente bornée ; variante membarrier (#98) | protéger : un `xchg` par pointeur (≈ 20 c) ; variante : un `mov`, un `membarrier` par balayage | `swpal` ; `str` |
 | `std.handle` | `Slots<T>`, `Handle<T>`, `slots_init(T, &s, &h, cap)`, `slot_new(T, &s, &k)` (→ `bool`), `slot_get(T, &s, k)` (→ `ptr<T>`, piège si libérée), `slot_alive`, `slot_free(T, &s, k)`, `slots_live`, `slots_free` : poignées générationnelles, indice et génération sur 32 bits (#83) | un accès : 2 lectures + `cmp` + `jne` (`@branch(check)`, compté par `checks_per_iter`) | idem |
 | `std.str` | `str_len`, `str_eq`, `str_hash` (FNV-1a), `str_find`, `str_parse_u64`, `str_copy`, `str_concat`, `str_from_u64`, `str_print` : des `slice<u8>` | `str_hash` 4 c/octet (dépendances) ; `str_find` 2 c, `str_eq` 2,5 c / 32 octets | 6 ; `str_find` 3, `str_eq` 3,5 / 32 |
 | `std.text` | `text_find(s, quoi)` (une sous-chaîne), `text_starts_with`, `text_ends_with`, `text_trim` ; les générateurs `text_split(s, c)` et `text_lines(s)`. Rien n'est copié : les morceaux sont des tranches de `s` (#285) | 32 octets par bloc | 32 octets par bloc |
@@ -6395,7 +6705,7 @@ coût par élément, pour le P-core et pour l'E-core**, vérifiés par
 | `std.json` | `json_parse(&d, &h, s)` (→ `Result<u64, JsonError>`) : le texte entier, une bande au format de simdjson dans `d.tape` (genre dans l'octet du haut ; `{` `[` : la place d'après la fin et le nombre d'éléments ; nombres `l` `u` `d` suivis de leur valeur) et les chaînes sans échappements dans `d.text` ; `JsonDoc` se réutilise (`json_init`, `json_reserve`, `json_free`), le texte n'a pas besoin d'octets en plus après lui ; mêmes erreurs que simdjson (#431) | 1,42 × simdjson DOM, de bout en bout (bande identique sur son corpus) | 1,48 × |
 | `std.json` | lecture selon un schéma (#433) : `json_open(&c, &d, &h, s)` puis `json_enter`, `json_find(&c, "clé")`, `json_array` / `json_next`, et `json_object(T, &c, &out)`, fait à la compilation pour la struct `T` : chaque champ (`u64`, `i64`, `f64`, `bool`, `JsonStr`, `Option<u64>` pour `null`, ou une struct) nomme une clé, dans l'ordre du document ; les autres clés sont passées en comptant les crochets (comme On-Demand), un document qui ne suit pas le schéma est refusé (`JsonError.Schema`). Exemples : `bench/json/schema.cl` | 1,15 à 1,36 × simdjson On-Demand (`twitter`, `citm_catalog`) | 1,25 à 1,37 × |
 | `std.io` | `print`, `eprint`, `print_u64`, `print_i64`, `print_f64`, `print_f32` (un appel système, tout de suite) ; `Writer` sur un tampon donné : `writer_init(&w, fd, tampon)`, `write_str`, `write_byte`, `write_u64`, `write_i64`, `write_f64`, `write_f32`, `writer_flush` (→ `bool`) ; `Reader` : `reader_init(&r, fd, tampon)`, `for (line in reader_lines(&r))`, `reader_line` : sans la libc | un appel système par tampon plein ou vide | idem |
-| `std.sys` | `sys_read`, `sys_write`, `sys_openat`, `sys_close`, `sys_lseek`, `sys_mmap`, `sys_mremap`, `sys_mprotect`, `sys_munmap`, `sys_clock_gettime`, `sys_getpid`, `sys_exit_group` ; `AT_FDCWD`, `O_*`, `PROT_*`, `MAP_*`, `CLOCK_MONOTONIC` : le noyau Linux sans la libc (#272), une variante par cible pour les numéros | un appel système (le simulateur ne voit pas le noyau) | idem |
+| `std.sys` | `sys_read`, `sys_write`, `sys_openat`, `sys_close`, `sys_lseek`, `sys_mmap`, `sys_mremap`, `sys_mprotect`, `sys_munmap`, `sys_clock_gettime`, `sys_getpid`, `sys_exit_group`, `sys_membarrier` ; `AT_FDCWD`, `O_*`, `PROT_*`, `MAP_*`, `CLOCK_MONOTONIC`, `MEMBARRIER_CMD_*` : le noyau Linux sans la libc (#272), une variante par cible pour les numéros | un appel système (le simulateur ne voit pas le noyau) | idem |
 | `std.alloc` | `Heap`, `heap_init(&h, plafond)`, `heap_init_in(&h, mem, octets)`, `heap_init_guard(&h, plafond)` (un tas de garde sous `cpu-lang test`, #85), `alloc(T, &h, n)` (→ `Option<ptr<T>>`), `dealloc(T, &h, p, n)`, `alloc_or_exit`, `heap_release` : un allocateur écrit dans le langage, sur `mmap`, sans la libc (#273). Un tas explicite (un par thread, sans verrou) ; libérer redonne la taille (pas d'en-tête devant le bloc) ; 81 classes de taille, une liste libre chacune ; au-delà de 64 Kio, un `mmap` par bloc. Le plafond du tas atteint, `alloc` rend None : un module qui s'emballe n'arrête pas les autres | réutiliser un bloc de 16 à 256 o : 19 instructions, sans pile ni appel ; un bloc pris puis rendu : 10 cycles (13 sur Gracemont, 11,6 sur N2), contre glibc 2,2× plus rapide ; le reste : un saut terminal vers le chemin lent | idem |
 
 - Le nombre d'accumulateurs de chaque réduction vient d'`explore` : 4 pour `sum_f32` (latence 2
@@ -6575,6 +6885,26 @@ coût par élément, pour le P-core et pour l'E-core**, vérifiés par
     les directives `.cfi_def_cfa_register` pour gdb et perf.
   - **La pile des threads** : l'analyse de `spawn(stack = …)` (#190) compte N éléments, plus 63
     octets d'alignement.
+  - **Le sondage** (#375, `examples/stack_probe.cl`) : rien n'est placé sous une pile sur
+    `stack_guard` octets, une règle par cible (1 Mio sur Linux : `stack_guard_gap` sous la pile
+    du thread principal, `std.thread` en réserve autant sous les siennes ; 0 sur un système qui
+    engage sa pile page par page, comme Windows et `__chkstk` : tout serait sondé). Les tableaux
+    d'une fonction prennent moins que la garde, bornes additionnées (N éléments chacun, 63
+    octets d'alignement) : pas de sondage. Au-delà de la fin de la pile, le `sub rsp` tombe dans
+    la garde et l'accès suivant s'arrête (SIGSEGV), sans rien écraser. Sinon, chaque tableau est
+    sondé avant d'être pris : n ramené à N au plus (au-delà, c'est le piège), puis une écriture
+    par page de 4096 octets, du haut vers le bas, sous le pointeur de pile (`mov qword ptr [r],
+    0` ; `str xzr, [x]`). La première page hors de la pile est dans la garde. La règle est
+    écrite pour chaque tableau sur la ligne « vérifications » de `cpu-lang sim`.
+
+    Le coût, par page sondée (2 Mio pris, 511 pages, la pile déjà en mémoire) :
+
+    | | Golden Cove | Gracemont |
+    |---|---:|---:|
+    | simulé | 9,6 c | 6,0 c |
+    | mesuré | 11,7 c | 12,1 c |
+
+    Environ 6 000 cycles pour 2 Mio : une ligne neuve et une page TLB neuve à chaque écriture.
   - **Refusé** (une erreur chacun) :
     - dans une boucle, hors d'un bloc `stack { }` : chaque tour en prendrait plus, rien n'est
       rendu avant le retour ;
@@ -7606,6 +7936,14 @@ src/cpu_lang/
   compilation, sans test ajouté ; les vérifications de débordement et de bornes qu'ils rendent
   inutiles retirées, dans le rapport (#61)
 - [x] Types distincts `type Meters = distinct f64` : jamais mélangés implicitement, sans coût (#61)
+- [x] Types raffinés `slice<T, n>`, `i: { i < a.len }` : obligations prouvées à chaque appel
+  (Fourier-Motzkin, faits des `if` et des boucles), testées sous `bounds(check)` sinon, effacées ;
+  `zip` sans test, `zip_shortest` sans `min` (#104)
+- [x] Raffinements dans les boucles : le test d'un `while` vaut jusqu'à la première écriture,
+  `i += 1` laisse `i <= n`, le test d'une obligation invariante sorti de la boucle (#676)
+- [x] Raffinements sur les locales (`var k: { k <= n }`) et les résultats (`-> r: { r < a.len }`),
+  SMT de secours (z3) avec ses réponses en cache, dépassement vers le haut d'un argument
+  expression suivi (#677)
 - [x] Appel discriminant `index<..> check` : un argument non prouvé testé à l'appel, un argument
   prouvé sans test, dans le rapport et `checks_per_iter` (#219)
 - [x] Coût par construction : tests de bornes, de débordement, copies de structs, mesuré par la

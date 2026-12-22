@@ -349,6 +349,30 @@ test "a million passes, a bounded stack" {
 A million passes of up to 575 bytes each would need hundreds of MiB without the block; with it,
 the stack never holds more than one pass.
 
+### Past the end of the stack: the guard, or probes
+
+Nothing is mapped for 1 MiB under a stack: Linux keeps that gap under the main thread's stack,
+and `std.thread` reserves as much under the stacks it makes. A function whose arrays take less
+than that, bounds added, moves the stack pointer without any check. Past the end of the stack it
+lands in the guard, and the next access stops the program with SIGSEGV instead of overwriting
+whatever lies below.
+
+A bigger `@max` could jump over the guard, so those arrays are probed first: one write per 4096
+byte page, from the top down, before the stack pointer moves. The first page past the end is in
+the guard, and the program stops there the same way (`examples/stack_probe.cl`).
+
+```cl
+fn big(n: u64) -> u64 {
+    var buf: [u64; n] on stack @max(262144)   // 2 MiB at most: probed
+    buf[0] = n
+    return buf[0]
+}
+```
+
+The rule is fixed and written for each array in the report. A probe costs about 12 cycles per
+page measured on Golden Cove and Gracemont: 2 MiB take about 6000 cycles. That is cheap next to
+filling the buffer, and nothing at all under 1 MiB.
+
 ## Summary
 
 | You want | Write |

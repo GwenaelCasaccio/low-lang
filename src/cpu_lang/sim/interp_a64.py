@@ -255,6 +255,9 @@ class A64Machine(_Machine):
             case "movz":
                 shift = (vals[1] or 0) if len(vals) > 1 else 0
                 result = None if vals[0] is None else vals[0] << shift
+            case "movn":  # the inverse of the 16 bits, shifted: -1 is movn x, #0
+                shift = (vals[1] or 0) if len(vals) > 1 else 0
+                result = None if vals[0] is None else ~(vals[0] << shift) & ((1 << 64) - 1)
             case "movk":
                 cur, at = self.value(dest), (vals[1] or 0) if len(vals) > 1 else 0
                 result = None if cur is None or vals[0] is None else (cur & ~(0xFFFF << at)) | (vals[0] << at)

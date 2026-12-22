@@ -391,7 +391,14 @@ def settle(module: s.Module) -> s.Module:
     from cpu_lang import exprs  # noqa: PLC0415  (exprs imports this module)
 
     consts = constants(module)
-    exprs.register_structs(module.structs)  # size_of(P); their errors are given by the analysis
+    # size_of(P); their errors are given by the analysis. Before enums.resolve: a tag (`Option#tag`)
+    # has its enum's base type here, and a generic union (laid out per instance) is left out
+    bases = {e.name: e.base for e in module.enums}
+    exprs.register_structs([
+        dataclasses.replace(st, fields=tuple((n, bases.get(k, k)) for n, k in st.fields))
+        for st in module.structs
+        if not st.params
+    ])  # fmt: skip
 
     def let(st: s.ComptimeLet) -> s.ComptimeLet:
         unknown = isinstance(st.value, str) and st.value not in consts

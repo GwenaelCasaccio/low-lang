@@ -731,6 +731,145 @@ test before it. Ranges also remove other checks: under `@overflow(check)`, arith
 `index` that provably stays in its type is not tested, and under `@bounds(check)`, `t[k]`
 with `k: index<0..64>` on a slice of constant length 64 or more has no test.
 
+## Refinements: `slice<T, n>` and `{ i < n }`
+
+A range gives a parameter constant bounds. A refinement relates a parameter to the other
+parameters. Each call proves the relation at compile time, and the proof leaves no code
+behind:
+
+```cl
+@bounds(check)
+fn dot(n: u64, a: slice<u64, n>, b: slice<u64, n>) -> u64 {
+    var s: u64
+    s = sum((x, y) in zip(a, b)) x * y
+    return s
+}
+
+@bounds(check)
+fn get(a: slice<u64>, i: { i < a.len }) -> u64 {
+    return a[i]
+}
+
+fn first_of_pair(x: slice<u64>, y: slice<u64>, k: u64) -> u64 {
+    if (x.len != y.len) {
+        return 0
+    }
+    if (k >= x.len) {
+        return dot(x.len, x, y)
+    }
+    return get(x, k) + dot(x.len, x, y)
+}
+
+global A: [u64; 4] = [1, 2, 3, 4]
+global B: [u64; 4] = [1, 1, 1, 1]
+
+test "proved at each call" {
+    assert(first_of_pair(A[..], B[..], 2) == 3 + 10)
+    assert(first_of_pair(A[..], B[..], 9) == 10)
+    assert(first_of_pair(A[..], B[..2], 0) == 0)
+}
+```
+
+- `a: slice<u64, n>` is a slice of length `n`. `a.len` is `n` everywhere, and the pointer is
+  passed alone, without a length register. Since `a` and `b` have the same length by their
+  types, `zip(a, b)` needs no test before its loop, even under `@bounds(check)`. A
+  `zip_shortest` of such slices needs no `min` either. `dot` has no `cmp`, no `cmov` and no
+  trap.
+- `i: { i < a.len }` is a `u64` whose value is below `a.len`. Inside `get`, `a[i]` is proved,
+  so the function is a single load. A refinement is made of comparisons (`<`, `<=`, `>`,
+  `>=`, `==`), joined by `&&`. They are linear in the parameters, the lengths of the slice
+  parameters, and constants: `i: u32 { i + 4 <= a.len }`.
+
+The caller proves each obligation from what it knows at the call. In `first_of_pair`:
+
+- `x.len != y.len` returns early, so `y.len == x.len` holds below it;
+- `k >= x.len` returns early, so `k < x.len` holds below it.
+
+Other sources of facts are the condition of an enclosing `if` (its contrary in the `else`),
+the condition of a `for` loop in its body, a `var m: u64 = x.len` that is never written
+again, and the caller's own refinements. A fact is dropped where one of its variables is
+written. The condition of a `while` loop holds in its body until the first write of one of
+its variables, so `while (i < x.len) { s += get(x, i); i += 1 }` is proved. The condition of
+an `if` holds in its branch the same way. The decision is Fourier-Motzkin elimination on
+linear integer constraints. When it cannot decide, for instance on `i * w + j < a.len`, which
+is not linear, an SMT solver (z3) takes over, and its answers are kept in a cache. A call
+that is not proved is an error:
+
+```cl-error
+fn get(a: slice<u64>, i: { i < a.len }) -> u64 {
+    return a[i]
+}
+
+fn pick(x: slice<u64>, k: u64) -> u64 {
+    return get(x, k)
+}
+```
+
+```text
+erreur: pick: get(x, k) : obligation k < x.len non prouvée ; @bounds(check) la teste
+```
+
+("obligation k < x.len not proved; @bounds(check) tests it.") Under `@bounds(check)`, the
+call instead gets a test just before it, a `cmp` and a never-taken jump to a trap. In a loop
+that does not change either side of the obligation, the test moves before the loop and runs
+once, only if the loop runs. The
+simulator's report lists each obligation and each access, with what proved it:
+
+```text
+│   vérifications         get(x, k) (l. 43) : obligation k < x.len : prouvée (k < x.len)
+```
+
+Only a test between two plain values (a variable of an unsigned type, a length, a constant)
+counts as a fact. `if (k + 1 < x.len)` says nothing, because `k + 1` may wrap. An argument
+that is an expression, such as `get(x, k - 1)`, must also be proved non-negative. The
+refinements of a parameter are never written in its function. A function with refinements
+cannot be called through its address, or from C.
+
+A local variable and a result can be refined too. Each write of `k` proves its refinement,
+and each `return` proves the result's. The caller knows the result's refinement, so an index
+returned by `find` needs no check:
+
+```cl
+fn find(n: { n > 0 }, a: slice<u64, n>, x: u64) -> r: { r < n } {
+    var i: u64 = 0
+    while (i < a.len) {
+        if (a[i] == x) {
+            return i
+        }
+        i += 1
+    }
+    return n - 1
+}
+
+@bounds(check)
+fn hit(a: slice<u64>, x: u64) -> u64 {
+    if (a.len < 1) {
+        return 0
+    }
+    return a[find(a.len, a, x)]
+}
+
+@bounds(check)
+fn cursor(a: slice<u64>, n: { n < a.len }, steps: u64) -> u64 {
+    var k: { k <= n } = 0
+    var t: u64 = 0
+    var s: u64 = 0
+    while (s < steps) {
+        t += a[k]
+        if (k < n) {
+            k += 1
+        } else {
+            k = 0
+        }
+        s += 1
+    }
+    return t
+}
+```
+
+`return n - 1` is proved from `n > 0`, `return i` from the loop's condition. In `cursor`,
+`k += 1` is proved from `k < n`, the condition of the `if`, and `a[k]` from `k <= n < a.len`.
+
 ## Distinct types
 
 `type Meters = distinct f64` makes a new type with the bits and instructions of `f64`, and a

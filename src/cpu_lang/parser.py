@@ -68,9 +68,22 @@ class _HotAttr:
 OVERFLOW_MODES = ("check", "wrap")
 
 
+def _refinement(what: str, pred: Any, meta: Meta) -> list[s.Cond]:
+    """{ a < b && c <= d }: its comparisons (refine.py), refused when it is anything else."""
+    from cpu_lang import refine  # noqa: PLC0415
+
+    conds = refine.conjuncts(pred)
+    if conds is None or any(c.signed or c.op == "!=" for c in conds):
+        msg = f"{what} {{ {pred} }} : des comparaisons < <= > >= == jointes par &&"
+        raise ParseError(msg, meta.line, meta.column)
+    return conds
+
+
 @dataclass(frozen=True)
 class _RetType:
     kind: str
+    where: tuple[s.Cond, ...] = ()  # -> r: { r < a.len } (refine.py)
+    name: str | None = None  # r
 
 
 @dataclass(frozen=True)
@@ -140,6 +153,7 @@ def _parser() -> Lark:
     return Lark(grammar, parser="lalr", propagate_positions=True, maybe_placeholders=True)
 
 
+_REFINED_SLICE = re.compile(r"slice<(.+), (\w+)>")  # a: slice<f32, n>, a parameter (refine.py)
 FRAME_BYTES = "frame_bytes"  # @expect(frame_bytes <= 64) before an async fn: the size of its frame (asyncs.py)
 VS_C = "vs_c"  # @expect(vs_c <= 1.05) before fn: the call against its C reference (bench --against)
 BRANCH_METRICS = ("mispredict_rate", "true_rate")  # @branch(mispredict_rate <= 0.02): per execution
@@ -682,6 +696,8 @@ class _ToSyntax(Transformer[Token, s.Module]):
             asynchronous=asynchronous,
             entry=entry,
             scaled=scaled,
+            ret_where=ret.where if ret is not None else (),
+            ret_name=ret.name if ret is not None else None,
         )
 
     def variant_for(self, meta: Meta, ch: list[Token]) -> _VariantFor:
@@ -714,6 +730,10 @@ class _ToSyntax(Transformer[Token, s.Module]):
     def extern_decl(self, meta: Meta, ch: list[Any]) -> _Extern:
         name, *params = ch
         ret = params.pop() if params and isinstance(params[-1], _RetType) else None
+        if ret is not None and ret.where:
+            what = f"{name} -> {ret.name}: {{ ... }}"
+            raise ParseError(f"{what} : un résultat raffiné se prouve à chaque return, il faut un corps",
+                             meta.line, meta.column)  # fmt: skip
         variadic = bool(params) and isinstance(params[-1], _Variadic)
         if variadic:
             params.pop()
@@ -726,6 +746,15 @@ class _ToSyntax(Transformer[Token, s.Module]):
 
     def ret_type(self, meta: Meta, ch: list[str]) -> _RetType:
         return _RetType(ch[0])
+
+    def ret_refined(self, meta: Meta, ch: list[Any]) -> _RetType:
+        from cpu_lang import refine  # noqa: PLC0415
+
+        name, kind, pred = ch
+        conds = _refinement(f"-> {name}:", pred, meta)
+        if not any(str(name) in refine.names(c) for c in conds):
+            raise ParseError(f"-> {name}: {{ {pred} }} : la condition ne parle pas de {name}", meta.line, meta.column)
+        return _RetType(str(kind) if kind is not None else "u64", tuple(conds), str(name))
 
     def ret_tuple(self, meta: Meta, ch: list[str]) -> _RetType:
         return _RetType(f"({', '.join(str(k) for k in ch)})")
@@ -785,7 +814,7 @@ class _ToSyntax(Transformer[Token, s.Module]):
 
     def call_stmt(self, meta: Meta, ch: list[Any]) -> s.CallStmt | s.Assign:
         call = self.call(meta, ch)
-        if isinstance(call, s.Atomic) and call.fn == "atomic_load":
+        if isinstance(call, s.Atomic) and call.fn in ("atomic_load", "rc_dec"):
             raise ParseError(f"'{call}' seul sur sa ligne: son résultat serait perdu", meta.line, meta.column)
         if isinstance(call, s.Atomic):  # atomic_add(c[i], 1), fence(): no result
             return s.Assign(s.Values(()), "", call, meta.line)
@@ -1334,6 +1363,17 @@ class _ToSyntax(Transformer[Token, s.Module]):
 
     def generic_kind(self, meta: Meta, ch: list[Any]) -> str:
         base, *args = ch
+        if str(base) == "slice":  # slice<f32, n>: a length, for a parameter (refine.py)
+            if len(args) != 2:
+                what = f"slice<{', '.join(map(str, args))}> : slice<T> ou slice<T, n>"
+                raise ParseError(what, meta.line, meta.column)
+            return f"slice<{args[0]}, {args[1]}>"
+        # rc<Node, shared>: atomic; biased: plain for the owner thread (#100); frozen: immortal (rcs.py)
+        if str(base) == "rc":
+            if len(args) != 2 or str(args[1]) not in ("shared", "frozen", "biased"):
+                what = f"rc<{', '.join(map(str, args))}> : rc<T>, rc<T, shared>, rc<T, biased> ou rc<T, frozen>"
+                raise ParseError(what, meta.line, meta.column)
+            return f"rc<{args[0]}, {args[1]}>"
         self._generic_uses().append((str(base), meta.line))
         return f"{base}<{', '.join(map(str, args))}>"
 
@@ -1444,14 +1484,20 @@ class _ToSyntax(Transformer[Token, s.Module]):
 
     def ptr_kind(self, meta: Meta, ch: list[Any]) -> str:
         base, elem = ch
-        if str(base) not in ("ptr", "slice", "own", "ref"):  # Option<u64>: a generic union, checked by generics.py
+        if str(base) not in (
+            "ptr",
+            "slice",
+            "own",
+            "ref",
+            "rc",
+        ):  # Option<u64>: a generic union, checked by generics.py
             self._generic_uses().append((str(base), meta.line))
         return f"{base}<{elem}>"
 
     def nullable_kind(self, meta: Meta, ch: list[Any]) -> str:
         base, elem = ch
-        if str(base) not in ("ptr", "own"):
-            msg = f"'?{base}<{elem}>' : seuls ?ptr<T> (#82) et ?own<T> (#660) peuvent être nuls"
+        if str(base) not in ("ptr", "own", "rc"):  # ?rc<Node>: a field, the end of a list (rcs.py, #99)
+            msg = f"'?{base}<{elem}>' : seuls ?ptr<T> (#82), ?own<T> (#660) et ?rc<T> (#99) peuvent être nuls"
             raise ParseError(msg, meta.line, meta.column)
         return f"?{base}<{elem}>"
 
@@ -1535,7 +1581,7 @@ class _ToSyntax(Transformer[Token, s.Module]):
                 raise ParseError(f"'{name}(x)' prend un argument (conversion)", meta.line, meta.column)
             return s.Convert(str(name), args[0])
         if (arity := s.ATOMICS.get(str(name))) is not None:
-            order = "seq_cst"
+            order = "local" if str(name) in s.RC_OPS else "seq_cst"
             if len(args) == arity + 1 and isinstance(args[-1], s.Name) and args[-1].ident in s.WORDS:
                 order = args.pop().ident  # atomic_store(c[i], v, release)
                 if order not in s.ORDERS_OF[str(name)]:
@@ -1560,11 +1606,35 @@ class _ToSyntax(Transformer[Token, s.Module]):
 
     def param(self, meta: Meta, ch: list[Token | None]) -> s.Param:
         name, mut, kind, pin, align, noalias, copy, check, layout = ch
+        length, written = None, str(kind)
+        if (m := _REFINED_SLICE.fullmatch(written)) is not None:  # a: slice<f32, n> (refine.py)
+            written, length = f"slice<{m.group(1)}>", m.group(2)
         return s.Param(
-            str(name), str(kind), meta.line, str(pin) if pin is not None else None,
+            str(name), written, meta.line, str(pin) if pin is not None else None,
             _int(align) if align is not None else None, noalias is not None, copy is not None,
-            check is not None, layout, mut=mut is not None,
+            check is not None, layout, mut=mut is not None, length=length,
         )  # fmt: skip
+
+    def refined_param(self, meta: Meta, ch: list[Any]) -> s.Param:
+        from cpu_lang import refine  # noqa: PLC0415
+
+        name, kind, pred = ch
+        conds = _refinement(f"{name}:", pred, meta)
+        if not any(str(name) in refine.names(c) for c in conds):
+            raise ParseError(f"{name}: {{ {pred} }} : la condition ne parle pas de {name}", meta.line, meta.column)
+        return s.Param(str(name), str(kind) if kind is not None else "u64", meta.line, where=tuple(conds))
+
+    def refined_var(self, meta: Meta, ch: list[Any]) -> s.VarDecl:
+        from cpu_lang import refine  # noqa: PLC0415
+
+        name, kind, pred, init = ch
+        conds = _refinement(f"var {name}:", pred, meta)
+        if not any(str(name) in refine.names(c) for c in conds):
+            raise ParseError(f"var {name}: {{ {pred} }} : la condition ne parle pas de {name}", meta.line, meta.column)
+        if isinstance(init, s.Atomic):
+            raise ParseError(f"var {name}: {{ {pred} }} = {init} : range-le d'abord", meta.line, meta.column)
+        kind = str(kind) if kind is not None else "u64"
+        return s.VarDecl(str(name), kind, meta.line, None, init, where=tuple(conds))
 
     def closure(self, meta: Meta, ch: list[Any]) -> s.Closure:
         *names, captured, body = ch
@@ -1593,6 +1663,10 @@ class _ToSyntax(Transformer[Token, s.Module]):
     def iface_fn(self, meta: Meta, ch: list[Any]) -> s.Method:
         name, *rest = ch
         ret = rest.pop() if rest and isinstance(rest[-1], _RetType) else None
+        if ret is not None and ret.where:
+            what = f"{name} -> {ret.name}: {{ ... }}"
+            raise ParseError(f"{what} : un résultat raffiné se prouve à chaque return, il faut un corps",
+                             meta.line, meta.column)  # fmt: skip
         params = tuple(p for p in rest if p is not None)
         return s.Method(str(name), params, ret.kind if ret is not None else None, meta.line)
 
@@ -2082,6 +2156,7 @@ def expand_module(module: s.Module, machine: variants.Machine | None = None) -> 
         nulls,
         owns,
         pointers,
+        rcs,
         regions,
         regunions,
         sstacks,
@@ -2092,9 +2167,10 @@ def expand_module(module: s.Module, machine: variants.Machine | None = None) -> 
     try:
         module = sstacks.check(module)  # ptr<T in sstack>: checked as written, then erased (#372)
         module = drops.derive(module)  # impl Drop deduced for a type given to drop(T, ...) without one (#660)
+        module = rcs.lower(module)  # rc<T>: Perceus removes what it can, then an own<T> (#99)
         module = owns.check(module)  # own<T>: consumed once on every path, then a ptr<T> (#77)
         module = nulls.check(module)  # ?ptr<T>: tested before use, then a ptr<T> (#82)
-    except (sstacks.SStackError, drops.DropError, owns.OwnError, nulls.NullError) as e:
+    except (sstacks.SStackError, drops.DropError, rcs.RcError, owns.OwnError, nulls.NullError) as e:
         raise ParseError(str(e), e.line, 1) from None
     try:
         module = regions.check(module)  # ptr<T in ar>: an arena's values dead after its reset (#78), then erased

@@ -4780,6 +4780,14 @@ class Lowerer:
                 assert isinstance(result, s.Name)
                 self.stack_alloc(result, e.args[0], e.args[1])
                 return self.out
+            if e.fn == "stack_probe":  # #375: one page under the stack touched, in order (probes.py)
+                self.type = TYPES["u64"]
+                at = self.fn.unspill(e.args[0])
+                base = self.reg(at) if isinstance(at, s.Name) else None
+                if base is None:
+                    raise self.fail(f"'{e}' : l'adresse dans une variable")
+                self.raw("mov", MemOp(base.name, None, size="qword"), ImmOp(0))
+                return self.out
             if e.fn in ("stack_save", "stack_restore"):  # stack { } (#374): one mov each
                 self.type = TYPES["u64"]
                 name = result if e.fn == "stack_save" else e.args[0]
@@ -4814,7 +4822,9 @@ class Lowerer:
                 if rt.name != want and not (want != "bool" and rt.name in ("u64", "i64")):
                     what = "la réussite, un bool" if want == "bool" else f"l'ancienne valeur, un {want}"
                     raise self.fail(f"'{stmt}': '{result}' reçoit {what} ; il est {rt.name}")
-            if e.fn == "atomic_add":
+            if e.fn in s.RC_OPS:
+                self.rc_op(e, cell, result)
+            elif e.fn == "atomic_add":
                 self.atomic_add(cell, args[0], result)
             elif e.fn == "atomic_swap":
                 self.atomic_swap(cell, args[0], result)
@@ -4913,6 +4923,36 @@ class Lowerer:
         self.gen_int(value, tmp)
         self.raw("lock xchg", mem, tmp)
         self.release(tmp)
+
+    def rc_op(self, e: s.Atomic, cell: s.Index, result: s.Name | None) -> None:
+        """rc_inc(c[i]): add qword [c], 1 ; n = rc_dec(c[i]): mov n, [c] ; sub n, 1 ; mov [c], n.
+        shared: lock add [c], 1 ; mov n, -1 ; lock xadd [c], n ; sub n, 1. The first one is
+        marked: one rc operation (rc_ops_per_iter)."""
+        if e.fn == "rc_dec" and result is None:
+            raise self.fail(f"'{e}': le compte qui reste va dans une variable, `n = {e}`")
+        if e.fn == "rc_inc" and result is not None:
+            raise self.fail(f"'{e}': rc_inc ne rend rien")
+        start = len(self.out)
+        mem = self.cell(cell)
+        if e.fn == "rc_inc":
+            self.raw("lock add" if e.order == "shared" else "add", mem, ImmOp(1))
+        else:
+            assert result is not None
+            home = self.fn.unspill(result)
+            in_place = isinstance(home, s.Name) and self.reg(home).info.canonical not in self.reads(cell)
+            dest = self.reg(home) if in_place and isinstance(home, s.Name) else self.temp()
+            if e.order == "shared":
+                self.raw("mov", dest, ImmOp(-1))
+                self.raw("lock xadd", mem, dest)  # dest: the count before
+                self.raw("sub", dest, ImmOp(1))
+            else:
+                self.raw("mov", dest, mem)
+                self.raw("sub", dest, ImmOp(1))
+                self.raw("mov", mem, dest)
+            if not in_place:
+                self.finish_reg(result, dest, normalize=False)
+                self.release(dest)
+        self.out[start] = dataclasses.replace(self.out[start], rc=True)
 
     def atomic_add(self, cell: s.Index, v: s.Expr, result: s.Name | None) -> None:
         mem = self.cell(cell)

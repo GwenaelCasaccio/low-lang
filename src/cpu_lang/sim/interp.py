@@ -956,6 +956,13 @@ def _start(fn: IrFunction, loop: IrLoop, data: dict[str, int], program: Program 
             taken = True if m in isa.JUMPS else machine.taken(instr)
             if taken is None:
                 raise InterpError(f"avant la boucle: condition inconnue pour « {instr.source} »")
+            tail = None
+            if program is not None and taken and frames and label.label not in labels:
+                tail = program.function(label.label)
+            if tail is not None and program is not None and tail.name not in program.externs:
+                instrs, labels = tail.code()  # a tail call (jmp alloc_slow): its ret goes back to our caller
+                pc = labels[tail.name]
+                continue
             if taken and label.label not in labels:
                 raise NotEnteredError("la fonction sort avant d'entrer dans la boucle simulée")
             pc = labels[label.label] if taken else pc + 1
