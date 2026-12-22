@@ -2655,6 +2655,40 @@ end
   fonction sous `overflow(check)` ne s'en sert pas : une multiplication qui y piège ne piège
   plus une fois décalée.
 
+#### L'extraction : la forme la moins coûteuse, en nombres entiers (#681)
+
+`extract.py` choisit dans l'e-graph la forme la moins coûteuse d'une classe, par programmation
+linéaire en nombres entiers (la formulation d'egg) : une variable binaire par nœud, un nœud
+choisi dans la classe racine, chaque opérande d'un nœud choisi a un nœud choisi, et pas de cycle
+(un ordre sur les classes). Un opérande partagé compte une fois.
+
+**Le coût** est celui des ports, comme `port_bound` : chaque nœud compte les uops de
+l'instruction qu'il devient, telles que le simulateur les voit (`uarch.costs.lookup` : mesuré
+par uops.info d'abord, la table du cœur sinon), un chargement sur les ports de chargement ; le
+solveur minimise T, les cycles que les ports demandent par évaluation :
+
+```
+T >= (uops dont tous les ports sont dans S) / |S|     pour chaque union S des ports des nœuds
+```
+
+(les unions suffisent : un ensemble qui n'en est pas une ne donne pas plus que l'union des
+ensembles qu'il contient). À égalité, moins d'uops, puis moins de nœuds. Les k meilleures formes
+viennent de résolutions suivantes, la précédente exclue ; deux formes qui ne diffèrent que par
+l'ordre des opérandes comptent pour une.
+
+```
+x * 9      Golden Cove : (x << 3) + x    0,5 cycle, ports 0 et 6 (imul : port 1 seul, 1 cycle)
+           Gracemont   : x * 9           0,5 cycle (imul sur deux ports, une uop de moins)
+```
+
+Ce coût est approché : une forme n'est pas un ordonnancement, et ce qu'en fait le générateur de
+code (un `lea` pour `x + y * 4`, un registre de plus) n'y est pas ; le simulateur juge ensuite
+les meilleures, comme il juge toute réécriture d'advise.
+
+**Le solveur** est HiGHS, par l'extra optionnel `solve` (#38) : `uv sync --extra solve`. Sans
+lui, l'extraction le dit (« l'extraction demande un solveur ») et ne fait rien. Il est aussi dans
+le groupe `dev`, pour que la CI teste l'extraction.
+
 ### `cpu-lang profile` : les cycles du programme réel, boucle par boucle
 
 `bench` mesure une boucle avec ses `@data`. `profile` exécute le programme entier, avec ses
@@ -8191,6 +8225,8 @@ src/cpu_lang/
 - [ ] Datalog : une analyse de pointeurs (Andersen) pour les pointeurs locaux d'`alias.py`
 - [x] E-graph : saturation par les égalités d'un fichier de règles, congruence, constantes
   repliées ; chaque égalité d'`advise.rules` prouvée par Z3 (#681)
+- [x] Extraction en nombres entiers (HiGHS, extra `solve`) sur la pression des ports du cœur,
+  les k meilleures formes (#681)
 - [x] `advise` : trois niveaux, sûre / hypothèse (confirmée par `--apply`) / explication (ce
   que le compilateur fait déjà : la division par une constante) (#10)
 - [x] `advise`, infrastructure : alias (`alias.py` : non / peut / certain, par `noalias`, types

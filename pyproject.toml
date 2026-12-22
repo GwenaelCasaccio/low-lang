@@ -18,6 +18,7 @@ dependencies = [
 
 [project.optional-dependencies]
 preuve = ["z3-solver>=4.15"]  # asm --validate, test --validate: optproof.py
+solve = ["highspy>=1.10"]  # advise: the e-graph's extraction (extract.py, #681)
 
 [project.scripts]
 cpu-lang = "cpu_lang:main"
@@ -33,6 +34,7 @@ dev = [
     "pytest-xdist>=3.9.0",
     "ruff>=0.17.6",
     "z3-solver>=4.15",
+    "highspy>=1.10",
 ]
 
 [tool.ruff]
