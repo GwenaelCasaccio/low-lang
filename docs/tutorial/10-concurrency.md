@@ -1005,6 +1005,35 @@ The rest is in `examples/rcu.cl`. Three readers and a writer that poisons each t
 no reader ever reads poison, and `@expect(races == 0)` holds on the `scope`. Drop the
 `rcu_synchronize` and both catch it.
 
+### Bounded waiting memory: `std.hazard`
+
+With epochs, a thread stopped in the middle of an operation keeps everything retired since then
+from being freed. `std.hazard` (hazard pointers, as in C++26) bounds that. Each thread has two
+slots. To read a node, a thread writes its address into a slot and rereads the source; if the
+source has not changed, the node is protected until the slot is cleared. A thread that retires a
+node keeps it in its own list. Every 64 retires, it scans the slots of all threads and frees what
+no slot holds. A stopped thread holds its two nodes and nothing more.
+
+```text
+fn pop(s: ptr<Stack>, h: ptr<Hazard>, me: u64) -> u64 {
+    var head: u64 = hazard_protect(h, me, 0, &s[0].head)   // xchg, then reread s.head
+    ...                                                     // read head, cas it to head.next
+    hazard_clear(h, me, 0)
+    hazard_retire(h, me, head, free_node)                  // freed by a later scan
+    return got
+}
+```
+
+The price is paid per pointer: one write and one store-load barrier (`xchg`, `swpal`) for each
+protected pointer, about 20 cycles on Golden Cove, measured and simulated. The membarrier variant
+(`hazard_init(&h, ctx, 1)`, then `hazard_protect_asym`) turns each protection into a plain `mov`.
+Instead, each scan asks the kernel to run a barrier on every processor running a thread of the
+process. That costs about a microsecond with four threads, so it pays off when threads read far
+more than they retire.
+
+`examples/hazard.cl` is the Treiber stack of `std.epoch` again, run in both variants. It also
+has a stalled thread whose single node stays pending while another thread retires 10 000.
+
 ## A work-stealing pool: `std.work`
 
 For irregular, recursive work (a quicksort, a tree walk), starting one thread per task is far too

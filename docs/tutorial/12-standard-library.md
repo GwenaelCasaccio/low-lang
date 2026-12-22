@@ -740,6 +740,7 @@ between threads. The simulator counts 3.0 cycles per `xoshiro_next` on Golden Co
 | `std.thread`, `std.chan`, `std.mpmc`, `std.work` | threads and their tools (chapter 10) |
 | `std.epoch` | epoch-based reclamation: free what a lock-free structure unlinked (chapter 10) |
 | `std.rcu` | quiescent-state RCU: readers with no atomic, the writer waits (chapter 10) |
+| `std.hazard` | hazard pointers: free what a lock-free structure unlinked, pending memory bounded (chapter 10) |
 | `std.task`, `std.uring` | async scheduling and io_uring (chapter 11) |
 | `std.libc` | the C library, for when you want it |
 
