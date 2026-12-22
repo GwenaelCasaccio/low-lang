@@ -788,7 +788,8 @@ The caller proves each obligation from what it knows at the call. In `first_of_p
 Other sources of facts are the condition of an enclosing `if` (its contrary in the `else`),
 the condition of a `for` loop in its body, a `var m: u64 = x.len` that is never written
 again, and the caller's own refinements. A fact is dropped where one of its variables is
-written. The decision is Fourier-Motzkin elimination on linear integer constraints. A call
+written. The condition of a `while` loop holds in its body until the first write of one of
+its variables, so `while (i < x.len) { s += get(x, i); i += 1 }` is proved. The decision is Fourier-Motzkin elimination on linear integer constraints. A call
 that is not proved is an error:
 
 ```cl-error
@@ -806,7 +807,9 @@ erreur: pick: get(x, k) : obligation k < x.len non prouvée ; @bounds(check) la 
 ```
 
 ("obligation k < x.len not proved; @bounds(check) tests it.") Under `@bounds(check)`, the
-call instead gets a test just before it, a `cmp` and a never-taken jump to a trap. The
+call instead gets a test just before it, a `cmp` and a never-taken jump to a trap. In a loop
+that does not change either side of the obligation, the test moves before the loop and runs
+once, only if the loop runs. The
 simulator's report lists each obligation and each access, with what proved it:
 
 ```text

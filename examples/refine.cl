@@ -5,6 +5,10 @@
 // `i: { i < a.len }`: each call proves it, from what is known where it is (a test around it,
 // an `if` above that returns, a loop's test, the caller's own refinements). Unproven: an
 // error, or under bounds(check) a test before the call. Inside, `a[i]` needs no check.
+//
+// In a while loop (#676), its test holds until the body first writes one of its variables, and
+// `i += 1` after `i < n` leaves `i <= n`. Under bounds(check), the test of an obligation whose
+// sides the loop never writes goes before the loop, run only if the loop is: none per turn.
 
 @bounds(check)
 @data(n = 1024)
@@ -45,6 +49,31 @@ fn walk(x: slice<f32>) -> f32 {
     return t
 }
 
+// i < x.len: the while's test, true until i += 1 writes i
+fn total(x: slice<f32>) -> f32 {
+    var t: f32 = 0.0
+    var i: u64 = 0
+    while (i < x.len) {
+        t += get(x, i)
+        i += 1
+    }
+    return t
+}
+
+// k < x.len, nothing proves it: tested once before the loop, not on each turn
+@bounds(check)
+@data(x.len = 1024, k = 3, n = 1000)
+fn repeat(x: slice<f32>, k: u64, n: u64) -> f32 {
+    var t: f32 = 0.0
+    var i: u64 = 0
+    @expect(checks_per_iter == 0)
+    while (i < n) {
+        t += get(x, k)
+        i += 1
+    }
+    return t
+}
+
 // k + 4 <= x.len from k < m, m + 4 <= x.len: two facts, one obligation
 fn windows(x: slice<u64>, m: { m + 4 <= x.len }) -> u64 {
     var t: u64 = 0
@@ -74,4 +103,7 @@ test "les obligations prouvées, puis testées" {
     assert(u64(walk(a[..])) == 36)
     assert(windows(w[..], 4) == 24)  // (0+3) + (1+4) + (2+5) + (3+6)
     assert(u64(checked(a[..], b[..], 7)) == 37)
+    assert(u64(total(a[..])) == 36)
+    assert(u64(repeat(a[..], 2, 5)) == 15)
+    assert(u64(repeat(a[..], 8, 0)) == 0)  // the loop does not run: neither does its test
 }

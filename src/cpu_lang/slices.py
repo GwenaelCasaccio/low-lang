@@ -177,6 +177,20 @@ def _data(f: s.Function, names: set[str]) -> tuple[Any, Any]:
 
 
 @dataclass
+class _Hoisting:
+    """A while / for whose body runs each of its statements on every turn (no jump): the tests
+    of the obligations of those statements whose sides it never writes go before it (#676)."""
+
+    loop: s.While | s.For
+    top: set[int]  # id of the statements of the body itself
+    tests: list[s.Stmt] = field(default_factory=list)
+
+    def invariant(self, name: str) -> bool:
+        step = (self.loop.step,) if isinstance(self.loop, s.For) else ()
+        return not _writes((*self.loop.body, *step), split(name)[0])
+
+
+@dataclass
 class _Fn:
     f: s.Function
     sigs: dict[str, s.Function]
@@ -193,6 +207,11 @@ class _Fn:
     by_iter: dict[tuple[str, str], str] = field(default_factory=dict)  # (slice, index) of an iterator -> rule
     facts: list[refine.Fact] = field(default_factory=list)  # true where we are (refine.py), innermost last
     counters: set[str] = field(default_factory=set)  # the variables of `for i in lo..hi`: u64
+    # a loop test's fact on a variable its body writes (#676): true until the first write, id(fact) ->
+    # the names written; then dead (still in facts, not used)
+    fragile: dict[int, set[str]] = field(default_factory=dict)
+    dead: set[int] = field(default_factory=set)
+    hoisting: list[_Hoisting] = field(default_factory=list)  # the loops around, innermost last
 
     def __post_init__(self) -> None:
         for p in self.f.params:
@@ -250,15 +269,39 @@ class _Fn:
         out: list[s.Stmt] = []
         depth = len(self.facts)
         for k, st in enumerate(stmts):
+            if isinstance(st, (*_LOOPS, s.Goto, s.Label)):  # written on a later turn of it: before it
+                self.written(st)
             out += self.statement(st)
+            self.written(st)
             rest = stmts[k + 1 :]
             if isinstance(st, s.If) and not st.orelse and not st.comptime and self.leaves(st.then):
                 self.facts += self.tested(refine.contrary(st.cond), rest)
             elif isinstance(st, s.VarDecl) and st.init is not None and st.kind in refine.UNSIGNED and rest:
                 copy = s.Cond(s.Name(st.name), "==", st.init, line=st.line)
                 self.facts += self.tested([copy], rest) if not _writes(rest, st.name) else []
-        del self.facts[depth:]
+        self.drop(depth)
         return tuple(out)
+
+    def drop(self, depth: int) -> None:
+        """The facts past depth forgotten (their ids may come again)."""
+        for f in self.facts[depth:]:
+            self.fragile.pop(id(f), None)
+            self.dead.discard(id(f))
+        del self.facts[depth:]
+
+    def written(self, st: Any) -> None:
+        """The fragile facts st writes a name of are dead. `i += 1` after `i < n` (n not written by
+        the loop): i <= n (i < n <= 2^64 - 1, no wrap), fragile in its turn (#676)."""
+        for f in [f for f in self.facts if id(f) in self.fragile and id(f) not in self.dead]:
+            names = self.fragile[id(f)]
+            if not any(_writes(st, n) for n in names):
+                continue
+            self.dead.add(id(f))
+            match st, f:
+                case s.Assign(s.Name(i), "+", s.Imm(1)), refine.Fact(s.Name(v), "<", hi) if v == i and names == {i}:
+                    after = refine.Fact(s.Name(i), "<=", hi)
+                    self.facts.append(after)
+                    self.fragile[id(after)] = {i}
 
     def leaves(self, body: tuple[s.Stmt, ...]) -> bool:
         """body never reaches its end: return, break, continue, a trap."""
@@ -278,7 +321,7 @@ class _Fn:
             case s.If(cond=c) if not st.comptime:
                 return self.tested(refine.conjuncts(c) if name == "then" else refine.contrary(c), block)
             case s.While(cond=c) | s.For(cond=c) if name == "body":
-                return self.tested(refine.conjuncts(c), block)
+                return self.tested(refine.conjuncts(c), block, until_written=True)
             case s.ForEach(var=v, lo=lo, hi=hi, source=None) if name == "body":
                 return self.tested([s.Cond(s.Name(v), ">=", lo, st.line), s.Cond(s.Name(v), "<", hi, st.line)], block)
         return []
@@ -299,8 +342,38 @@ class _Fn:
             counted = [s.Cond(s.Name(st.var), ">=", st.lo, line), s.Cond(s.Name(st.var), "<", st.hi, line)]
             self.facts += self.tested(counted, ())
         obligations = self.obligations(st, line)
-        del self.facts[depth:]
-        return [*checks, *obligations, *self.rewritten(st, line)]
+        self.drop(depth)
+        hoisting = self.hoistable(st)
+        if hoisting is not None:
+            self.hoisting.append(hoisting)
+        try:
+            new = self.rewritten(st, line)
+        finally:
+            if hoisting is not None:
+                self.hoisting.pop()
+        if hoisting is not None and hoisting.tests:
+            new = self.hoisted(new, hoisting.tests)
+        return [*checks, *obligations, *new]
+
+    def hoistable(self, st: s.Stmt) -> _Hoisting | None:
+        """A while / for under bounds(check) whose body has no jump: each of its statements runs on
+        every turn."""
+        if self.modes[-1] != "check" or not isinstance(st, (s.While, s.For)):
+            return None
+        if isinstance(st, s.While) and st.vectorize:
+            return None
+        if any(isinstance(n, (s.Break, s.Continue, s.Return, s.Goto, s.Label)) for n in _nodes(st.body)):
+            return None
+        return _Hoisting(st, {id(x) for x in st.body})
+
+    def hoisted(self, new: list[s.Stmt], tests: list[s.Stmt]) -> list[s.Stmt]:
+        """`if (c) { tests ; do { body } while (c) }`, as ranged.py: the tests run only if the loop does."""
+        match new:
+            case [s.While(cond, body, expects, at, _, threaded)]:
+                return [s.If(cond, (*tests, s.Loop(body, cond, expects, at, threaded=threaded)), (), None, at)]
+            case [s.For(init, cond, step, body, expects, at)]:
+                return [init, s.If(cond, (*tests, s.Loop(body, cond, expects, at, latch=(step,))), (), None, at)]
+        return [*tests, *new]  # not reached: a while / for stays one
 
     def iterate(self, st: s.ForEach | s.Reduction, line: int) -> tuple[s.Stmt, ...]:
         """An iterator unfolded into its index loop (iterators.py); zip's equal lengths tested
@@ -408,7 +481,7 @@ class _Fn:
                 depth = len(self.facts)
                 self.facts += self.scoped(st, fld.name, old)
                 changed[fld.name] = self.block(old)
-                del self.facts[depth:]
+                self.drop(depth)
             elif isinstance(old, tuple) and old and all(isinstance(a, s.Arm) for a in old):
                 changed[fld.name] = tuple(replace(a, body=self.block(a.body)) for a in old)
             elif isinstance(old, s.Assign) and isinstance(st, s.For) and self.returns_slice(old.value):
@@ -479,21 +552,34 @@ class _Fn:
             return True
         return any(self.length(a) == s.Name(name) for a in self.slices) or name.endswith("_len")
 
-    def tested(self, conds: list[s.Cond] | None, block: Any) -> list[refine.Fact]:
-        """The facts of tests the program runs, true in `block`: atoms (no wrap), unsigned, not written there."""
+    def tested(self, conds: list[s.Cond] | None, block: Any, until_written: bool = False) -> list[refine.Fact]:
+        """The facts of tests the program runs, true in `block`: atoms (no wrap), unsigned, not written
+        there. `until_written` (a loop's body): one whose names the body writes is true until the
+        first write (fragile, block() then kills it), unless a label or a goto makes the order of
+        the text not the order of execution."""
         out: list[refine.Fact] = []
+        jumps = until_written and any(isinstance(n, (s.Goto, s.Label)) for n in _nodes(block))
         for c in conds or []:
             f = self.fact(c)
             if c.signed or c.op == "!=" or not (refine.atom(f.lhs) and refine.atom(f.rhs)):
                 continue
             used = [n.ident for n in (f.lhs, f.rhs) if isinstance(n, s.Name)]
-            if all(self.unsigned(n) for n in used) and not any(_writes(block, split(n)[0]) for n in refine.names(c)):
+            if not all(self.unsigned(n) for n in used):
+                continue
+            written = {split(n)[0] for n in refine.names(c) if _writes(block, split(n)[0])}
+            if not written:
                 out.append(f)
+            elif until_written and not jumps:
+                out.append(f)
+                self.fragile[id(f)] = written
         return out
+
+    def known(self) -> list[refine.Fact]:
+        return [f for f in self.facts if id(f) not in self.dead]
 
     def holds(self, goal: refine.Fact) -> bool:
         """goal on the integers, its sides >= 0 (computed without wrap: refine.py)."""
-        known = [*self.facts]
+        known = self.known()
         names = set().union(*(refine.names(x) for x in (goal.lhs, goal.rhs, *known)))
         nonneg = [n for n in names if self.unsigned(n)]
         for side in (goal.lhs, goal.rhs):
@@ -504,7 +590,7 @@ class _Fn:
     def whence(self, goal: refine.Fact) -> str:
         """The facts that speak of the goal's names, for the report."""
         names = refine.names((goal.lhs, goal.rhs))
-        near = [str(f) for f in self.facts if refine.names((f.lhs, f.rhs)) & names]
+        near = [str(f) for f in self.known() if refine.names((f.lhs, f.rhs)) & names]
         return f" ({', '.join(dict.fromkeys(map(self.show, near)))})" if near else ""
 
     def obligations(self, st: s.Stmt, line: int) -> list[s.Stmt]:
@@ -530,6 +616,13 @@ class _Fn:
                     how = "range l'argument dans une variable" if not testable else "@bounds(check) la teste"
                     what = f"obligation {self.show(goal)} non prouvée{self.whence(goal)} ; {how}"
                     raise self.error(line, f"{call} : {what}")
+                around = self.hoisting[-1] if self.hoisting else None
+                names = refine.names((goal.lhs, goal.rhs))
+                if around is not None and id(st) in around.top and all(around.invariant(n) for n in names):
+                    what = f"obligation {self.show(goal)} : testée avant la boucle (ne change pas dans la boucle)"
+                    self.sites.append((line, str(call), what))
+                    around.tests.append(self.trap_unless(goal, line))
+                    continue
                 self.sites.append((line, str(call), f"obligation {self.show(goal)} : testée avant l'appel"))
                 out.append(self.trap_unless(goal, line))
         return out
