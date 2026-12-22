@@ -38,6 +38,7 @@ from __future__ import annotations
 import dataclasses
 import re
 
+from cpu_lang import datalog
 from cpu_lang import syntax as s
 
 RESETS = {"arena_reset": {0}, "arena_free": {0}, "arena_init": {0}}  # the parameter whose region dies
@@ -463,29 +464,37 @@ class _Module:
         return self.structs.get(_IN.sub(">", kind + ">")[:-1], {}).get(field)
 
 
+RESETS_RULES = datalog.Program(
+    """
+    % the ptr<Arena> parameters (by position) whose region a function resets: arena_reset and
+    % its kin, or a function that gives such a parameter where its callee resets it
+    resets(F, K) :- builtin(F, K).
+    resets(F, K) :- passes(F, G, I, K), resets(G, I), arena(F, K), !named_builtin(F).
+    named_builtin(F) :- builtin(F, _).
+    """
+)
+
+
 def _resets(module: s.Module) -> dict[str, set[int]]:
     """For each function, the ptr<Arena> parameters whose region it resets (arena_reset, or a
-    function that does), to a fixed point."""
-    resets = {k: set(v) for k, v in RESETS.items()}
-    calls: dict[str, list[s.FnCall]] = {}
+    function that does): a fixed point, RESETS_RULES."""
+    passes: list[tuple[str, str, int, int]] = []
+    arena: list[tuple[str, int]] = []
     for f in module.functions:
+        names = [p.name for p in f.params]
+        arena += [(f.name, k) for k, p in enumerate(f.params) if p.kind == "ptr<Arena>"]
         found: list[s.FnCall] = []
         _calls(f.body, found)
-        calls[f.name] = found
-    changed = True
-    while changed:
-        changed = False
-        for f in module.functions:
-            if f.name in RESETS:
-                continue
-            names = [p.name for p in f.params]
-            for c in calls[f.name]:
-                for i in resets.get(c.fn, ()):
-                    if i < len(c.args) and isinstance(a := c.args[i], s.Name) and a.ident in names:
-                        k = names.index(a.ident)
-                        if f.params[k].kind == "ptr<Arena>" and k not in resets.setdefault(f.name, set()):
-                            resets[f.name].add(k)
-                            changed = True
+        for c in found:
+            for i, a in enumerate(c.args):
+                if isinstance(a, s.Name) and a.ident in names:
+                    passes.append((f.name, c.fn, i, names.index(a.ident)))
+    got = RESETS_RULES.run(
+        {"builtin": [(fn, k) for fn, ks in RESETS.items() for k in ks], "passes": passes, "arena": arena}
+    )
+    resets: dict[str, set[int]] = {}
+    for fn, k in got["resets"]:
+        resets.setdefault(str(fn), set()).add(int(k))
     return resets
 
 

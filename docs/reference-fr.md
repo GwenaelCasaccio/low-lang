@@ -2596,6 +2596,22 @@ rule invariant
 Les trois règles qui s'en servent (l'invariant, la réduction de force, la LFTR) donnent les
 mêmes réécritures qu'avant.
 
+**Les autres analyses** : la propagation des remises à zéro d'arène (`regions._resets` : les
+paramètres `ptr<Arena>` qu'une fonction remet à zéro, elle-même ou par ce qu'elle appelle) est
+aussi en Datalog, mêmes résultats sur tout le corpus. Le reste ne s'y prête pas, ou n'y gagne
+rien :
+
+- `alias.py` n'a pas de point fixe : c'est une liste de cas dans l'ordre, chacun avec sa raison.
+  En Datalog, il faudrait coder l'ordre par des négations, sans rien gagner. Ce que Datalog
+  apporterait, c'est une analyse de pointeurs (Andersen, comme Doop) pour les pointeurs locaux,
+  aujourd'hui « peut » : une analyse nouvelle, qui changerait les réponses ;
+- `intervals.py` calcule sur des intervalles, avec de l'arithmétique et un élargissement
+  (widening) : hors du Datalog simple, qui ne connaît que des ensembles finis de faits (il
+  faudrait des treillis, comme Flix ou Ascent) ;
+- `owns.py` et le corps de `regions.py` vérifient en un seul parcours structuré, sans point
+  fixe : les deux côtés d'un `if` doivent s'accorder, une boucle ne consomme pas ce qui est
+  déclaré avant elle. Les messages d'erreur (la ligne, la cause) viennent de ce parcours.
+
 **Vérification** (critère de #680) : les mêmes définitions, lectures et portées que l'ancien
 `dataflow.py`, et les mêmes résumés que l'ancien `function_effects`, pour les 27 932 fonctions
 des exemples, des bancs, de la std et des sources des tests (chacune lue avec et sans les passes
@@ -8133,7 +8149,9 @@ src/cpu_lang/
   (`datalog.py`), mêmes résultats (#680)
 - [x] Datalog : les prédicats des règles de réécriture en requêtes (`datalog ... end` dans un
   fichier de règles, `ask`) ; l'invariance d'`advise.rules` (#680)
-- [ ] Datalog : `alias.py`, `intervals.py`, les vérifications de `own` et des régions
+- [x] Datalog : la propagation des remises à zéro d'arène (`regions._resets`) ; `alias.py`,
+  `intervals.py`, `owns.py` examinés : pas de point fixe ou hors du Datalog simple (#680)
+- [ ] Datalog : une analyse de pointeurs (Andersen) pour les pointeurs locaux d'`alias.py`
 - [x] `advise` : trois niveaux, sûre / hypothèse (confirmée par `--apply`) / explication (ce
   que le compilateur fait déjà : la division par une constante) (#10)
 - [x] `advise`, infrastructure : alias (`alias.py` : non / peut / certain, par `noalias`, types
