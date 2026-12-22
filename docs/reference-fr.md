@@ -996,6 +996,23 @@ $ cpu-lang explore soa.cl -f weighted --set L=aos,soa      // p[i].scale = p[i].
 Sur 4 Mi éléments, la boucle est limitée par la mémoire : en `aos`, chaque élément fait venir
 ses 32 octets, `tag` compris ; en `soa`, seulement les 24 des trois champs lus ou écrits.
 
+**Le comptage d'un `rc<T>` (#100)** : la clé `rc.T` compare les comptages d'un type (`local`
+pour `rc<T>`, `shared`, `biased`). Chaque `rc<T, ...>` du module prend le mode du point (un
+immortel `rc<T, frozen>` reste tel quel) ; `--apply` écrit le meilleur dans les types du
+fichier. Un fichier qui donne un `rc<T>` à un thread refuse `local` : la ligne le dit. La
+boucle simulée est celle d'un seul thread, celle du propriétaire.
+
+```
+$ cpu-lang explore examples/rc_biased.cl -f owner_loop --set rc.Cell=local,shared,biased
+  rc.Cell   c/itér.   goulot                uops/itér.   registres
+    local     13.00   dépendances (13.00)           18   9 gpr · 0 vec    ◀ meilleur
+   shared     42.00   atomiques (48.00)             19   9 gpr · 0 vec
+   biased     13.00   dépendances (13.00)           30   12 gpr · 0 vec
+```
+
+`--target aarch64` (ou `-u neoverse_n2`) compile pour aarch64 ; `--opt` suit la ligne `target`
+du fichier.
+
 ### Génériques par `comptime`
 
 Un paramètre `comptime T: type` rend une fonction générique. Elle n'est jamais compilée telle
@@ -1613,6 +1630,28 @@ devant la valeur : le compte, puis le tas.
   (une liste sans fin), des types qui se tiennent en cycle.
 - **aarch64** : la constante −1 de `rc_dec(c, shared)` est un seul `movn` (au lieu de `movz`
   et trois `movk`), comme toute constante qui a plus de morceaux de 16 bits à 1 qu'à 0 non nuls.
+- **Le comptage biaisé, `rc<T, biased>` (#100)** : Choi, Shull et Torrellas (PACT 2018). Le
+  thread qui crée le bloc (`rc_new`) en est le propriétaire ; l'en-tête, 32 octets, tient son
+  adresse (celle de sa variable tls `_rc_me` : `mov fs:[0]` puis `lea` ; `mrs tpidr_el0`), le
+  compte biaisé (le sien : `add`, `sub` simples) et le compte partagé (les autres threads :
+  `lock add`, `lock xadd` ; `ldadd`, `ldaddl`). Chaque prise et chaque lâcher comparent le
+  thread courant au propriétaire. Une référence donnée à un thread passe au compte partagé :
+  `rc_clone(t)` en argument d'un `spawn` y prend une part (« au compte partagé »), une variable
+  donnée y passe depuis le compte biaisé (« du compte biaisé au partagé »). Quand le compte
+  biaisé tombe à 0, le propriétaire le fusionne (`atomic_add` de 2^61 au compte partagé) ; le
+  dernier lâcher, d'où qu'il vienne, rend le bloc (au tas de `rc_new` : le tas doit accepter
+  qu'un autre thread rende un bloc, comme pour `rc<T, shared>`). Ranger un `rc<T, biased>`
+  en mémoire est refusé, comme un champ de ce type : un autre thread le lâcherait sans que le
+  propriétaire le sache. `rc_unique`, `rc_make_mut`, la réutilisation et `rc_freeze` marchent
+  comme pour `shared`. Les threads de mesure (`@data(threads = N)`, `cpu-lang bench`)
+  partagent le bloc tls du thread principal : `biased` n'y est pas valide.
+
+  `examples/rc_biased.cl` : la boucle du propriétaire coûte ce que coûte un `rc<T>` (13 cycles
+  par tour sur Golden Cove, 12 sur Gracemont et N2), `shared` 42, 39 et 26 (ses atomiques).
+  Mesuré sur un i5-12600K (P-core), une prise et un lâcher du propriétaire : 2 ns en `biased`
+  contre 10 à 13 en `shared` seul, et 9 à 16 contre 127 à 140 avec trois autres threads qui
+  prennent et lâchent le même objet. `cpu-lang explore -f owner_loop --set
+  rc.Cell=local,shared,biased` compare les trois (plus bas).
 
 ### Références de second ordre : `ref<T>` (#79)
 
@@ -6496,7 +6535,7 @@ coût par élément, pour le P-core et pour l'E-core**, vérifiés par
 | `std.bitset` | `Bitset` : `bitset_init(&b, &h, bits)`, `bitset_set`, `_clear`, `_flip`, `_has`, `bitset_next(&b, i)`, `bitset_count`, `bitset_and`, `_or`, `_xor`, `_minus` (sur place), `for (i in bitset_each(&b))` |
 | `std.file` | `file_map(chemin)`, `file_read(fd)` (→ `(octets, longueur)`, un 0 après ; une longueur négative est l'erreur du noyau), `file_unmap` : un fichier entier, sans la libc | `mmap` : rien n'est copié | idem |
 | `std.pool` | `Pool`, `pool_init(&pl, &h)`, `pool_alloc(T, &pl)` (→ `Option<ptr<T>>`), `pool_free(T, &pl, p)`, `pool_live`, `pool_release` : objets d'un type, libérables un par un (liste libre), sur un tas de `std.alloc` | réutiliser : 1 lecture + 1 écriture ; libérer : 4 instructions | idem |
-| `std.rc` | `rc<T>`, `rc<T, shared>`, `rc<T, frozen>`, `rc_new(T, &h)`, `rc_clone(a)`, `rc_drop(a)`, `rc_count(a)`, `rc_unique(a)`, `rc_make_mut(a)`, `rc_freeze(a)` : plusieurs propriétaires, comptés ; les paires inutiles retirées, l'objet seul ni testé ni copié, le bloc réutilisé, les immortels non comptés, les champs `rc<U>` lâchés (#99) | `add qword [c], 1` ; `shared` : `lock add`, `lock xadd` ; `rc_ops_per_iter` | `ldr` + `add` + `str` ; `ldadd`, `ldaddl` |
+| `std.rc` | `rc<T>`, `rc<T, shared>`, `rc<T, biased>`, `rc<T, frozen>`, `rc_new(T, &h)`, `rc_clone(a)`, `rc_drop(a)`, `rc_count(a)`, `rc_unique(a)`, `rc_make_mut(a)`, `rc_freeze(a)` : plusieurs propriétaires, comptés ; les paires inutiles retirées, l'objet seul ni testé ni copié, le bloc réutilisé, les immortels non comptés, les champs `rc<U>` lâchés (#99) ; le comptage biaisé, simple pour le thread propriétaire (#100) | `add qword [c], 1` ; `shared` : `lock add`, `lock xadd` ; `biased` : `cmp` au propriétaire (`fs:[0]`) + `add` ; `rc_ops_per_iter` | `ldr` + `add` + `str` ; `ldadd`, `ldaddl` ; `biased` : `mrs tpidr_el0` + `cmp` |
 | `std.epoch` | `Epoch`, `epoch_init(&e, ctx)`, `epoch_register`, `epoch_pin(&e, me)`, `epoch_unpin`, `epoch_retire(&e, me, p, free)`, `epoch_try_advance`, `epoch_flush`, `epoch_pending` : récupération par époques (EBR) pour les structures sans verrou (#96) | épingler : un `xchg` par opération ; ≈ 41 c par opération, un thread seul | `swpal` |
 | `std.rcu` | `Rcu`, `rcu_init`, `rcu_register` (→ numéro), `rcu_quiescent(&r, me)`, `rcu_offline`, `rcu_online`, `rcu_synchronize`, `rcu_period` : RCU à états calmes (QSBR) ; lire : `atomic_load(slot[0], consume)` (#97) | lire : un `mov`, `atomics_per_iter == 0` ; un état calme : `mfence` | `ldr` ; `stlr` + `dmb ish` |
 | `std.hazard` | `Hazard`, `hazard_init(&h, ctx, asym)`, `hazard_register`, `hazard_protect(&h, me, j, &src)` (→ l'adresse protégée), `hazard_protect_asym`, `hazard_clear`, `hazard_retire(&h, me, p, free)`, `hazard_scan`, `hazard_flush`, `hazard_pending` : pointeurs protégés, mémoire en attente bornée ; variante membarrier (#98) | protéger : un `xchg` par pointeur (≈ 20 c) ; variante : un `mov`, un `membarrier` par balayage | `swpal` ; `str` |

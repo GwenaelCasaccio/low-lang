@@ -48,11 +48,11 @@ from typing import Any
 from cpu_lang import owns
 from cpu_lang import syntax as s
 
-RC = re.compile(r"(?<![\w.])rc<(\w+)(?:, shared)?>")
+RC = re.compile(r"(?<![\w.])rc<(\w+)(?:, (?:shared|biased))?>")
 FROZEN = re.compile(r"(?<![\w.])rc<(\w+), frozen>")
 MENTION = re.compile(r"(?<![\w.])rc<")
-KIND = re.compile(r"rc<(\w+)(?:, (shared|frozen))?>")
-FIELD = re.compile(r"(\??)rc<(\w+)(?:, (shared|frozen))?>")
+KIND = re.compile(r"rc<(\w+)(?:, (shared|frozen|biased))?>")
+FIELD = re.compile(r"(\??)rc<(\w+)(?:, (shared|frozen|biased))?>")
 OPS = ("rc_clone", "rc_drop", "rc_count", "rc_unique", "rc_make_mut", "rc_freeze")
 BUILTINS = (*OPS, "rc")
 MAKERS = ("rc_new", "rc_make_mut", "_rc_reuse")  # what gives an rc<T> known to be alone
@@ -87,13 +87,18 @@ def _mode(kind: str | None) -> str | None:
     return None if m is None else m.group(2) or ""
 
 
-def _shared(kind: str | None) -> bool:
-    return _mode(kind) == "shared"
-
-
 def _counted(kind: str | None) -> bool:
-    """An owner whose count moves: rc<T> or rc<T, shared>, not a frozen one."""
-    return _mode(kind) in ("", "shared")
+    """An owner whose count moves: rc<T>, rc<T, shared>, rc<T, biased>; not a frozen one."""
+    return _mode(kind) in ("", "shared", "biased")
+
+
+def _sfx(mode: str | None) -> str:
+    """The suffix of std.rc's functions for a mode: _rc_drop, _rc_drop_shared, _rc_drop_biased."""
+    return f"_{mode}" if mode in ("shared", "biased") else ""
+
+
+def _biased(kind: str | None) -> bool:
+    return _mode(kind) == "biased"
 
 
 def _frozen(kind: str | None) -> bool:
@@ -184,6 +189,7 @@ class _Program:
         self.module = module
         self.functions = {f.name: f for f in module.functions}
         self.sites: dict[str, list[tuple[int, str, str]]] = {}
+        self.quiet = False  # the program as written, lowered for the first check: nothing said
         self.spawned: set[str] = set()
         self.taken: set[str] = set()  # functions named other than by a call (&f, f as a value)
         for f in module.functions:
@@ -195,12 +201,18 @@ class _Program:
                         if _mode(p.kind) == "":
                             raise RcError(f"{f.name} : {x.call.fn} reçoit {p.name}: {p.kind} dans un thread : deux "
                                           f"threads compteraient en même temps ; {p.kind[:-1]}, shared> (compteur "
-                                          "atomique)", x.line)  # fmt: skip
+                                          f"atomique) ou {p.kind[:-1]}, biased> (simple pour le thread qui l'a "
+                                          "créé)", x.line)  # fmt: skip
         for node in (module.functions, module.tests):
             for x in _walk(node):
                 if isinstance(x, s.Name) and x.ident in self.functions:
                     self.taken.add(x.ident)
         self.structs = {st.name: st for st in module.structs}
+        for st in module.structs:
+            for fld, kind in st.fields:
+                if _biased(str(kind).lstrip("?")):
+                    raise RcError(f"{st.name}.{fld} : un rc<T, biased> ne se range pas dans une struct : un autre "
+                                  "thread pourrait le lâcher sans que le propriétaire le sache", st.line)  # fmt: skip
         self.externs = {f.name for f in module.externs}
         self.deep = self.owners()
         self.wanted: set[tuple[str, str]] = set()  # (S, mode): a release to make, asked by a rc_drop
@@ -252,7 +264,8 @@ class _Program:
         visit(name)
 
     def site(self, fn: str, line: int, what: str, why: str) -> None:
-        self.sites.setdefault(fn, []).append((line, what, why))
+        if not self.quiet:
+            self.sites.setdefault(fn, []).append((line, what, why))
 
     # --- borrowed parameters ---------------------------------------------------------------------
 
@@ -484,7 +497,7 @@ class _Program:
         return dict(st.fields).get(x.field.partition(".")[0])
 
     def drop_call(self, t: str, mode: str, arg: s.Expr) -> s.FnCall:
-        sh = "_shared" if mode == "shared" else ""
+        sh = _sfx(mode)
         if t in self.deep:
             self.wanted.add((t, mode))
             return s.FnCall(f"_rc_drop{sh}__{t}", (arg,))
@@ -508,6 +521,9 @@ class _Program:
         def drops(stmts: tuple[Any, ...]) -> tuple[Any, ...]:
             return tuple(x for x in stmts if not immortal(x))
 
+        ret = f.ret if f is not None and isinstance(f.ret, str) else None
+        body = self.biased(name, kinds, ret, body)
+
         def one(x: object) -> object | None:
             if not isinstance(x, s.FnCall):
                 return None
@@ -524,7 +540,7 @@ class _Program:
                 t, mode = m.group(2), m.group(3) or ""
                 if mode == "frozen":
                     return arg if x.fn == "rc_clone" else None
-                sh = "_shared" if mode == "shared" else ""
+                sh = _sfx(mode)
                 if x.fn == "rc_clone":
                     return s.FnCall(f"_rc_clone{sh}", (s.Name(t), s.Convert("u64", arg)))
                 return self.drop_call(t, mode, s.FnCall("own", (s.Convert(f"ptr<{t}>", s.Convert("u64", arg)),)))
@@ -535,14 +551,14 @@ class _Program:
             t, mode = _type(kind), _mode(kind)
             if t is None:
                 raise RcError(f"{name} : {x.fn}({arg}) : {arg} n'est pas un rc<T>", 0)
-            sh = "_shared" if mode == "shared" else ""
+            sh = _sfx(mode)
             if mode == "frozen":
                 if x.fn == "rc_clone":
                     return arg  # immortal: a copy of the pointer, nothing counted
                 raise RcError(f"{name} : {x.fn}({arg}) : {arg} est un immortel (rc<{t}, frozen>), il n'a plus de "
                               "compte", 0)  # fmt: skip
             if x.fn == "rc_count":
-                return s.FnCall("rc_count", (s.Convert("u64", arg),))
+                return s.FnCall("_rc_count_biased" if mode == "biased" else "rc_count", (s.Convert("u64", arg),))
             if x.fn == "rc_unique":
                 return s.FnCall(f"_rc_unique{sh}", (s.Convert("u64", arg),))
             if x.fn == "rc_clone":
@@ -566,6 +582,61 @@ class _Program:
             return tuple(out)
 
         return tuple(_blocks(_blocks(body, drops), lined))
+
+    def biased(self, fname: str, kinds: dict[str, str], ret: str | None, body: tuple[Any, ...]) -> tuple[Any, ...]:
+        """rc<T, biased> (#100): rc_new where one is expected makes a biased block; a reference
+        given to a thread moves to the shared count; one stored in memory is refused."""
+
+        def new(e: Any, want: str | None) -> Any:
+            if isinstance(e, s.FnCall) and e.fn == "rc_new" and _biased(want):
+                return dataclasses.replace(e, fn="_rc_new_biased")
+            return e
+
+        def one(x: object) -> object | None:
+            match x:
+                case s.VarDecl(kind=kind, init=init) if init is not None:
+                    made = new(init, kind)
+                    return dataclasses.replace(x, init=made) if made is not init else None
+                case s.Assign(target=s.Name(ident), value=value):
+                    made = new(value, kinds.get(ident))
+                    return dataclasses.replace(x, value=made) if made is not value else None
+                case s.Assign(target=target, value=s.Name(v)) if _biased(kinds.get(v)):
+                    raise RcError(f"{fname} : {v} ({kinds[v]}) rangé dans {target} : un autre thread pourrait le "
+                                  "lâcher sans que le propriétaire le sache", x.line)  # fmt: skip
+                case s.Return(value=value) if value is not None:
+                    made = new(value, ret)
+                    return dataclasses.replace(x, value=made) if made is not value else None
+                case s.FnCall(fn=fn, args=args) if fn in self.functions:
+                    callee = self.functions[fn]
+                    made_args = tuple(
+                        new(a, callee.params[k].kind) if k < len(callee.params) else a for k, a in enumerate(args)
+                    )
+                    if any(a is not b for a, b in zip(made_args, args, strict=True)):
+                        return dataclasses.replace(x, args=made_args)
+                case s.Spawn(call=call) if call.fn in self.functions:
+                    return dataclasses.replace(x, call=self.given(fname, call, x.line))
+            return None
+
+        return tuple(_map(body, one))
+
+    def given(self, fname: str, call: s.FnCall, line: int) -> s.FnCall:
+        """The arguments rc<T, biased> of a spawn: the other thread counts in the shared count."""
+        callee = self.functions[call.fn]
+        args = list(call.args)
+        for k, a in enumerate(args):
+            want = callee.params[k].kind if k < len(callee.params) else None
+            if not _biased(want):
+                continue
+            t = _type(want)
+            if isinstance(a, s.FnCall) and a.fn == "rc_clone" and len(a.args) == 1:
+                args[k] = s.FnCall("_rc_clone_biased_remote", (s.Name(str(t)), s.Convert("u64", a.args[0])))
+                self.site(fname, line, str(a), f"donné à {call.fn} dans un thread : au compte partagé (atomique)")
+            elif isinstance(a, s.Name):
+                args[k] = s.FnCall("_rc_give_biased", (s.Name(str(t)), a))
+                self.site(fname, line, str(a), f"{a} part dans un thread : du compte biaisé au partagé")
+            elif isinstance(a, s.FnCall) and a.fn in ("rc_new", "_rc_new_biased"):
+                args[k] = s.FnCall("_rc_give_biased", (s.Name(str(t)), dataclasses.replace(a, fn="_rc_new_biased")))
+        return dataclasses.replace(call, args=tuple(args))
 
     def copyable(self, fname: str, t: str) -> None:
         """rc_make_mut may copy a T: refused when the copy would own twice what T owns."""
@@ -652,7 +723,8 @@ class _Program:
                 a = st.call.args[0]
                 t = _type(kinds.get(a.ident)) if isinstance(a, s.Name) else None
                 if isinstance(a, s.Name) and a.ident in known and t is not None and t not in self.deep:
-                    items[k] = s.CallStmt(s.FnCall("_rc_free_unique", (s.Name(t), a)), line)
+                    free = f"_rc_free_unique{'_biased' if _biased(kinds.get(a.ident)) else ''}"
+                    items[k] = s.CallStmt(s.FnCall(free, (s.Name(t), a)), line)
                     made_at = known.pop(a.ident)
                     if record:
                         self.site(fname, line, str(st), f"{a} seul (ligne {made_at}) : rendu sans rc_dec")
@@ -763,8 +835,7 @@ class _Program:
                     why = f"rc_drop({a}) puis rc_new({t}) ligne {gone} : {a} seul (ligne {known[a.ident]}), son bloc " \
                           "réutilisé sans test"  # fmt: skip
                 else:
-                    sh = "_shared" if _shared(kind) else ""
-                    init = s.FnCall(f"_rc_reuse{sh}", (s.Name(str(t)), a, heap))
+                    init = s.FnCall(f"_rc_reuse{_sfx(_mode(kind))}", (s.Name(str(t)), a, heap))
                     why = f"rc_drop({a}) puis rc_new({t}) ligne {gone} : le bloc de {a} réutilisé s'il est seul " \
                           "(compte 1), sinon rc_dec et un bloc neuf"  # fmt: skip
                 if b == a.ident and init == a:  # cur = cur: nothing left of either
@@ -806,13 +877,13 @@ class _Program:
         return list(module.functions)
 
     def release(self, name: str, mode: str) -> str:
-        sh = "_shared" if mode == "shared" else ""
+        sh = _sfx(mode)
         order = ", shared" if mode == "shared" else ""
-        fence = "        fence(acquire)  // the writes of the owners gone, before the release\n" if sh else ""
+        fence = "        fence(acquire)  // the writes of the owners gone, before the release\n" if order else ""
         fields = []
         link = None
         for fld, u, m, null in self.rc_fields(name):
-            if u == name and null:
+            if u == name and null and m == mode:  # the same header all along: followed by the loop
                 link = fld
                 continue
             call = self.drop_call(u, m, s.FnCall("own", (s.Convert(f"ptr<{u}>", s.Name(f"v_{fld}")),)))
@@ -823,21 +894,25 @@ class _Program:
                 fields.append(f"        {call}")
         body = "\n".join(fields)
         nxt = f"        var next: u64 = u64(p[0].{link})\n" if link else ""
+        if mode == "biased":  # the owner's count or the others', merged at 0 (std.rc)
+            test = "        var last: bool = _rc_last_biased(at)\n        if (!last) {\n            break\n        }\n"
+        else:
+            test = (
+                "        var c: ptr<u64> = ptr<u64>(at - 16)\n"
+                f"        var n: u64 = rc_dec(c[0]{order})\n"
+                "        if (n != 0) {\n            break\n        }\n"
+            )
         step = "        at = next\n" if link else "        at = 0\n"
         return (
             f"fn _rc_drop{sh}__{name}(x: own<{name}>) {{\n"
             "    var at: u64 = u64(raw(x))\n"
             "    while (at != 0) {\n"
-            "        var c: ptr<u64> = ptr<u64>(at - 16)\n"
-            f"        var n: u64 = rc_dec(c[0]{order})\n"
-            "        if (n != 0) {\n"
-            "            break\n"
-            "        }\n"
+            f"{test}"
             f"{fence}"
             f"        var p: ptr<{name}> = ptr<{name}>(at)\n"
             f"{body}\n"
             f"{nxt}"
-            f"        _rc_free({name}, at)\n"
+            f"        _rc_free{'_biased' if mode == 'biased' else ''}({name}, at)\n"
             f"{step}"
             "    }\n"
             "}\n"
@@ -909,7 +984,7 @@ def owns_kind(kind: str) -> bool:
 def _erase(node: Any) -> Any:
     if isinstance(node, str):
         if "ref<" in node:
-            node = re.sub(r"ref<(\w+), shared>", r"ref<\1>", node)
+            node = re.sub(r"ref<(\w+), (?:shared|biased)>", r"ref<\1>", node)
         if "rc<" in node:
             node = FROZEN.sub(r"ptr<\1>", node)
         return RC.sub(r"own<\1>", node) if "rc<" in node else node
@@ -943,9 +1018,11 @@ def lower(module: s.Module) -> s.Module:
     prog = _Program(module)
     # first the program as written, each rc<T> an own<T>: a leak or a use after rc_drop is said
     # there, before Perceus removes what it would hide
+    prog.quiet = True
     written = [dataclasses.replace(f, body=prog.lower(f, f.body)) for f in module.functions]
     written_tests = [dataclasses.replace(t, body=prog.lower(None, t.body)) for t in module.tests]
     made = prog.releases()  # _rc_drop__S of the structs S whose rc fields a rc_drop releases
+    prog.quiet = False
     owns.check(_erase(dataclasses.replace(module, functions=[*written, *made], tests=written_tests)))
     functions = []
     for f in module.functions:

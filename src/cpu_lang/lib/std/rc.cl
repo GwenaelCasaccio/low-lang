@@ -31,10 +31,20 @@
 // - un champ rc<U> (ou ?rc<U>) d'un T est lâché quand le dernier propriétaire du T part.
 //
 // Le bloc : 16 octets devant la valeur, le compte puis le tas qui l'a donné.
+//
+// rc<T, biased> (#100, comptage biaisé, Choi et al. 2018) : 32 octets devant la valeur, le
+// propriétaire (le thread qui l'a créé : l'adresse de sa tls var _rc_me), le compte biaisé (ses
+// références à lui, des instructions simples), le compte partagé (celles des autres threads,
+// atomique), le tas. Une référence qui part dans un thread (un argument de spawn) passe du compte
+// biaisé au partagé ; un rc<T, biased> ne se range pas en mémoire. Quand le compte biaisé tombe à
+// 0, le propriétaire pose RC_MERGED sur le partagé : le dernier à 0 libère.
 
 import std.alloc
 
 const RC_FROZEN = 4611686018427387904     // 2^62 : un compte qu'aucun rc_drop ne ramène à 0
+const RC_MERGED = 2305843009213693952     // 2^61 : biased, le propriétaire n'a plus de référence
+
+tls var _rc_me: u64                       // son adresse : le thread (biased)
 
 /// un T neuf, compte 1, pris sur le tas h (arrêt si la mémoire manque) ; ses octets ne sont pas mis à 0
 fn rc_new(comptime T: type, h: ptr<Heap>) -> rc<T> {
@@ -213,5 +223,193 @@ fn _rc_freeze_shared(comptime T: type, x: rc<T>) -> u64 {
     var at: u64 = u64(raw(x))
     var c: ptr<u64> = ptr<u64>(at - 16)
     var old: u64 = atomic_add(c[0], RC_FROZEN)
+    return at
+}
+
+// --- rc<T, biased> (#100) ------------------------------------------------------------------------
+
+@inline
+fn _rc_self() -> u64 {
+    return u64(&_rc_me)
+}
+
+/// un T neuf, compte biaisé 1, ce thread propriétaire
+fn _rc_new_biased(comptime T: type, h: ptr<Heap>) -> rc<T> {
+    var words: u64 = 4 + (size_of(T) + 7) / 8
+    var p: ptr<u64> = alloc_or_exit(u64, h, words)
+    p[0] = _rc_self()
+    p[1] = 1
+    p[2] = 0
+    p[3] = u64(h)
+    return rc(ptr<T>(u64(p) + 32))
+}
+
+fn _rc_free_biased(comptime T: type, x: u64) {
+    var c: ptr<u64> = ptr<u64>(x - 32)
+    var h: ptr<Heap> = ptr<Heap>(c[3])
+    dealloc(u64, h, c, 4 + (size_of(T) + 7) / 8)
+}
+
+@inline
+fn _rc_clone_biased(comptime T: type, x: u64) -> rc<T> {
+    var c: ptr<u64> = ptr<u64>(x - 32)
+    if (c[0] == _rc_self()) {
+        rc_inc(c[1])                            // le propriétaire : une instruction simple
+    } else {
+        rc_inc(c[2], shared)                    // un autre thread : atomique
+    }
+    return rc(ptr<T>(x))
+}
+
+// une référence de plus, pour un autre thread (un argument de spawn) : toujours au compte partagé
+@inline
+fn _rc_clone_biased_remote(comptime T: type, x: u64) -> rc<T> {
+    var c: ptr<u64> = ptr<u64>(x - 32)
+    rc_inc(c[2], shared)
+    return rc(ptr<T>(x))
+}
+
+// le compte biaisé tombé à 0 : RC_MERGED posé ; vrai si plus personne ne le tient
+fn _rc_merge_biased(c: ptr<u64>) -> bool {
+    var old: u64 = atomic_add(c[2], RC_MERGED)
+    var last: bool = old == 0
+    return last
+}
+
+// rc_drop : vrai si c'était la dernière référence (le bloc à rendre)
+@inline
+fn _rc_last_biased(x: u64) -> bool {
+    var c: ptr<u64> = ptr<u64>(x - 32)
+    var last: bool = 0
+    if (c[0] == _rc_self()) {
+        var n: u64 = rc_dec(c[1])
+        @cold
+        if (n == 0) {
+            last = _rc_merge_biased(c)
+        }
+    } else {
+        var m: u64 = rc_dec(c[2], shared)
+        @cold
+        if (m == RC_MERGED) {
+            fence(acquire)
+            last = 1
+        }
+    }
+    return last
+}
+
+@inline
+fn _rc_drop_biased(comptime T: type, x: rc<T>) {
+    var at: u64 = u64(raw(x))
+    var last: bool = _rc_last_biased(at)
+    @cold
+    if (last) {
+        _rc_free_biased(T, at)
+    }
+}
+
+// une référence qui part dans un autre thread (déplacée dans un spawn) : du compte biaisé au partagé
+@inline
+fn _rc_give_biased(comptime T: type, x: rc<T>) -> rc<T> {
+    var at: u64 = u64(raw(x))
+    var c: ptr<u64> = ptr<u64>(at - 32)
+    if (c[0] == _rc_self()) {
+        rc_inc(c[2], shared)
+        var n: u64 = rc_dec(c[1])
+        @cold
+        if (n == 0) {
+            var last: bool = _rc_merge_biased(c)  // jamais vrai : la référence donnée compte
+        }
+    }
+    return rc(ptr<T>(at))
+}
+
+/// le compte (biaisé + partagé ; une photo, les autres threads comptent en même temps)
+fn _rc_count_biased(x: u64) -> u64 {
+    var c: ptr<u64> = ptr<u64>(x - 32)
+    var raw_n: u64 = atomic_load(c[2], acquire)
+    var shared_n: u64 = raw_n & (RC_MERGED - 1)
+    var mine: u64 = 0
+    if (c[0] == _rc_self()) {
+        mine = c[1]
+    }
+    return mine + shared_n
+}
+
+@inline
+fn _rc_unique_biased(x: u64) -> bool {
+    var c: ptr<u64> = ptr<u64>(x - 32)
+    var one: bool = 0
+    if (c[0] == _rc_self()) {
+        var n: u64 = atomic_load(c[2], acquire)
+        if (n == 0) {
+            one = c[1] == 1
+        }
+    } else {
+        var m: u64 = atomic_load(c[2], acquire)
+        one = m == RC_MERGED + 1
+    }
+    return one
+}
+
+@inline
+fn _rc_free_unique_biased(comptime T: type, x: rc<T>) {
+    _rc_free_biased(T, u64(raw(x)))
+}
+
+fn _rc_copied_biased(comptime T: type, at: u64) -> u64 {
+    var c: ptr<u64> = ptr<u64>(at - 32)
+    var h: ptr<Heap> = ptr<Heap>(c[3])
+    var words: u64 = (size_of(T) + 7) / 8
+    var p: ptr<u64> = alloc_or_exit(u64, h, 4 + words)
+    p[0] = _rc_self()
+    p[1] = 1
+    p[2] = 0
+    p[3] = u64(h)
+    var dst: ptr<u64> = ptr<u64>(u64(p) + 32)
+    var src: ptr<u64> = ptr<u64>(at)
+    for (var k: u64 = 0; k < words; k += 1) {
+        dst[k] = src[k]
+    }
+    var last: bool = _rc_last_biased(at)
+    if (last) {                                 // les autres sont partis pendant la copie
+        _rc_free_biased(T, at)
+    }
+    return u64(p) + 32
+}
+
+@inline
+fn _rc_make_mut_biased(comptime T: type, x: rc<T>) -> rc<T> {
+    var at: u64 = u64(raw(x))
+    var one: bool = _rc_unique_biased(at)
+    @cold
+    if (!one) {
+        return rc(ptr<T>(_rc_copied_biased(T, at)))
+    }
+    return rc(ptr<T>(at))
+}
+
+@inline
+fn _rc_reuse_biased(comptime T: type, x: rc<T>, h: ptr<Heap>) -> rc<T> {
+    var at: u64 = u64(raw(x))
+    var one: bool = _rc_unique_biased(at)
+    if (one) {
+        var c: ptr<u64> = ptr<u64>(at - 32)
+        c[0] = _rc_self()                       // seul : ce thread en devient le propriétaire
+        c[1] = 1
+        c[2] = 0
+        return rc(ptr<T>(at))
+    }
+    var last: bool = _rc_last_biased(at)
+    if (last) {
+        _rc_free_biased(T, at)
+    }
+    return _rc_new_biased(T, h)
+}
+
+fn _rc_freeze_biased(comptime T: type, x: rc<T>) -> u64 {
+    var at: u64 = u64(raw(x))
+    var c: ptr<u64> = ptr<u64>(at - 32)
+    var old: u64 = atomic_add(c[2], RC_FROZEN)  // le partagé jamais à RC_MERGED, le biaisé sans effet
     return at
 }
