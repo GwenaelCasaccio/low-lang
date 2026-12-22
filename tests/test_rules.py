@@ -28,7 +28,8 @@ def _run(rule_text: str, source: str = SOURCE, **library: Any) -> list[rules.Mad
     lines = source.splitlines()
     (rule,) = rules.load(rule_text).values()
     lib = {**advise._library(module, lines), **library}
-    return list(rules.Run(lines, lib).rewrites(rule))
+    programs = {**rules.program_file("advise.rules"), **rules.programs(rule_text)}
+    return list(rules.Run(lines, lib, programs).rewrites(rule))
 
 
 def test_a_pattern_binds_its_free_metavariables_and_checks_the_bound_ones() -> None:
@@ -61,8 +62,9 @@ def test_maximal_takes_the_largest_parts_and_group_collects_their_statements() -
 rule hoist
     each F from functions()
     each L from loops(F)
+    let Q = ask("invariance", invariance(F))
     each S from simple(L.body) where alone(S)
-    each E from value(S) maximal isa(E, BinOp) and invariant(E, F, writes(L))
+    each E from value(S) maximal isa(E, BinOp) and Q("invariant", L, E)
     group collect S
     let V = fresh(F, "v")
     title f"{E} : {len(S)} lignes"
@@ -206,3 +208,29 @@ end
     )
     assert [m.title for m in found] == ["6", "5", "4", "3"]
     assert "    a[s] += s * 2\n" in found[1].text  # a[s], what it writes, unchanged
+
+
+def test_a_datalog_block_of_the_rule_file_answers_the_queries_of_its_rules() -> None:
+    text = """
+// les variables qu'une boucle lit et n'écrit pas
+datalog reads
+    stays(L, X) :- loop(L), read(L, X), !written(L, X).
+end
+
+rule stays
+    each F from functions()
+    each L from loops(F)
+    let Q = ask("reads", {"loop": [(id(L),)], "read": [(id(L), x) for x in "kin"], "written": [(id(L), "i")]})
+    each X from ["k", "i", "n", "s"] where Q("stays", L, X)
+    title X
+    rewrite
+end
+"""
+    found = _run(text, id=id)
+    assert [m.title for m in found] == ["k", "n"]
+    with pytest.raises(rules.RuleError, match="programme datalog inconnu"):
+        _run(text.replace('ask("reads"', 'ask("lu"'), id=id)
+    with pytest.raises(rules.RuleError, match="relation inconnue"):
+        _run(text.replace('Q("stays"', 'Q("reste"'), id=id)
+    with pytest.raises(rules.RuleError, match=r"datalog reads : .*sa propre négation"):
+        rules.load(text.replace("!written(L, X)", "!stays(L, X)"))

@@ -67,7 +67,7 @@ from typing import Any
 from lark import Lark, Token, Transformer
 from lark.exceptions import VisitError
 
-from cpu_lang import cfg, parser
+from cpu_lang import cfg, datalog, parser
 from cpu_lang import syntax as s
 
 Env = dict[str, Any]
@@ -183,9 +183,25 @@ def pattern(text: str) -> Pattern:
     raise RuleError(f"motif illisible : `{text}`")
 
 
-class _Build(Transformer[Token, list[Rule]]):
-    def start(self, rules: list[Rule]) -> list[Rule]:
-        return rules
+@dataclass(frozen=True)
+class Datalog:
+    """A `datalog NAME ... end` block of a rule file."""
+
+    name: str
+    program: datalog.Program
+
+
+class _Build(Transformer[Token, list[Rule | Datalog]]):
+    def start(self, items: list[Rule | Datalog]) -> list[Rule | Datalog]:
+        return items
+
+    def datalog(self, items: list[Token]) -> Datalog:
+        name, text = items
+        try:
+            return Datalog(str(name), datalog.Program(str(text)))
+        except datalog.DatalogError as e:
+            line = getattr(text, "line", 1)
+            raise RuleError(f"datalog {name} : {e} (le bloc commence ligne {line})") from None
 
     def rule(self, items: list[Any]) -> Rule:
         name, *rest = items
@@ -304,22 +320,50 @@ def _grammar() -> Lark:
     return Lark(files("cpu_lang").joinpath("rules.lark").read_text(), parser="lalr", lexer="contextual")
 
 
-def load(text: str) -> dict[str, Rule]:
-    """The rules of a rule file, by name."""
+def _items(text: str) -> list[Rule | Datalog]:
     try:
         tree = _grammar().parse(text if text.endswith("\n") else text + "\n")
     except Exception as e:
         raise RuleError(f"fichier de règles illisible : {e}") from e
     try:
-        rules: list[Rule] = _Build().transform(tree)
+        items: list[Rule | Datalog] = _Build().transform(tree)
     except VisitError as e:
         raise e.orig_exc from None  # a pattern or an expression that does not read
-    return {r.name: r for r in rules}
+    return items
+
+
+def load(text: str) -> dict[str, Rule]:
+    """The rules of a rule file, by name."""
+    return {r.name: r for r in _items(text) if isinstance(r, Rule)}
+
+
+def programs(text: str) -> dict[str, datalog.Program]:
+    """The Datalog programs of a rule file, by name."""
+    return {d.name: d.program for d in _items(text) if isinstance(d, Datalog)}
 
 
 @cache
 def rule_file(name: str) -> dict[str, Rule]:
     return load(files("cpu_lang").joinpath(name).read_text())
+
+
+@cache
+def program_file(name: str) -> dict[str, datalog.Program]:
+    return programs(files("cpu_lang").joinpath(name).read_text())
+
+
+class Query:
+    """What a Datalog program of the rule file derives from some facts (ask): `Q("rel", A, B)`
+    holds when (A, B) is in the relation. A node of the tree is its id() in the facts; an
+    integer or a string is itself."""
+
+    def __init__(self, found: dict[str, set[datalog.Row]]) -> None:
+        self.found = found
+
+    def __call__(self, rel: str, *args: object) -> bool:
+        if rel not in self.found:
+            raise RuleError(f"relation inconnue : {rel}")
+        return tuple(a if isinstance(a, (int, str)) else id(a) for a in args) in self.found[rel]
 
 
 # --- matching ----------------------------------------------------------------
@@ -425,8 +469,12 @@ class Made:
 class Run:
     """A rule applied to one source: its library, its lines, the names it has given."""
 
-    def __init__(self, lines: list[str], library: dict[str, Any]) -> None:
+    def __init__(
+        self, lines: list[str], library: dict[str, Any], programs: dict[str, datalog.Program] | None = None
+    ) -> None:
         self.lines = lines
+        self.programs = programs or {}
+        self.asked: dict[tuple[str, int], Query] = {}
         names = {k: getattr(s, k) for k in dir(s) if isinstance(getattr(s, k), type)}
         safe = {k: getattr(builtins, k) for k in SAFE if hasattr(builtins, k)}
         self.globals: dict[str, Any] = {
@@ -434,8 +482,18 @@ class Run:
             **names,
             "substitute": substitute,
             "flow": cfg.build,
+            "ask": self.ask,
             **library,
         }
+
+    def ask(self, name: str, facts: dict[str, Any]) -> Query:
+        """The Datalog program `name` of the rule file run on these facts (once per facts)."""
+        if name not in self.programs:
+            raise RuleError(f"programme datalog inconnu : {name}")
+        key = (name, id(facts))
+        if key not in self.asked:
+            self.asked[key] = Query(self.programs[name].run(facts))
+        return self.asked[key]
 
     def eval(self, e: Expr, env: Env) -> Any:
         try:
@@ -750,4 +808,4 @@ def apply(file: str, name: str, lines: list[str], library: dict[str, Any]) -> It
     rules = rule_file(file)
     if name not in rules:
         raise RuleError(f"règle inconnue : {name}")
-    yield from Run(lines, library).rewrites(rules[name])
+    yield from Run(lines, library, program_file(file)).rewrites(rules[name])

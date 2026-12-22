@@ -2571,6 +2571,31 @@ fonction (`effects.of`, une lecture de l'arbre sans point fixe, ne change pas).
   L'ordre des atomes du corps est celui de la jointure : c'est à l'auteur de la règle de
   mettre d'abord ce qui lie le plus.
 
+**Les requêtes des règles de réécriture** : un fichier de règles peut contenir des programmes
+Datalog, `datalog NOM ... end`, que ses règles interrogent avec `ask(NOM, faits)` ; la réponse
+se lit `Q("relation", A, B)`. Un nœud de l'arbre y est son identité, un entier ou une chaîne
+lui-même ; chaque jeu de faits n'est évalué qu'une fois. Dans `advise.rules`, l'invariance
+d'une expression dans une boucle est une requête, sur les faits que tire `advise._library`
+(`invariance(F)` : les expressions de la fonction, ses boucles et ce que chacune écrit, ses
+variables scalaires) :
+
+```
+datalog invariance
+    invariant(L, E) :- loop(L), imm(E).
+    invariant(L, E) :- loop(L), name(E, X), scalar(X), !written(L, X).
+    invariant(L, E) :- binop(E, Op, A, B), pure(Op), invariant(L, A), invariant(L, B).
+    invariant(L, E) :- convert(E, A), invariant(L, A).
+end
+
+rule invariant
+    ...
+    let Q = ask("invariance", invariance(F))
+    each E from value(S) maximal isa(E, BinOp, Convert) and Q("invariant", L, E) where ...
+```
+
+Les trois règles qui s'en servent (l'invariant, la réduction de force, la LFTR) donnent les
+mêmes réécritures qu'avant.
+
 **Vérification** (critère de #680) : les mêmes définitions, lectures et portées que l'ancien
 `dataflow.py`, et les mêmes résumés que l'ancien `function_effects`, pour les 27 932 fonctions
 des exemples, des bancs, de la std et des sources des tests (chacune lue avec et sans les passes
@@ -8106,8 +8131,9 @@ src/cpu_lang/
   `cfg.py`) (#679)
 - [x] Analyses en Datalog : `dataflow.py` et le point fixe d'`effects.py` écrits en règles
   (`datalog.py`), mêmes résultats (#680)
-- [ ] Datalog : les prédicats des règles de réécriture en requêtes ; `alias.py`,
-  `intervals.py`, les vérifications de `own` et des régions
+- [x] Datalog : les prédicats des règles de réécriture en requêtes (`datalog ... end` dans un
+  fichier de règles, `ask`) ; l'invariance d'`advise.rules` (#680)
+- [ ] Datalog : `alias.py`, `intervals.py`, les vérifications de `own` et des régions
 - [x] `advise` : trois niveaux, sûre / hypothèse (confirmée par `--apply`) / explication (ce
   que le compilateur fait déjà : la division par une constante) (#10)
 - [x] `advise`, infrastructure : alias (`alias.py` : non / peut / certain, par `noalias`, types

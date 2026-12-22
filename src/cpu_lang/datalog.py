@@ -10,7 +10,7 @@ A program is rules; the facts (the relations no rule derives) come from Python, 
 - A term is a variable (`N`, `Def2`: a capital first), `_` (any value, a new variable each
   time), an integer or a string (`"opaque"`, or a lowercase word: `opaque`).
 - A body literal is an atom `rel(T, ...)`, a negated atom `!rel(T, ...)`, or a comparison
-  `X = Y`, `X != Y`, `X < Y`, `X <= Y`.
+  `X = Y`, `X != Y`, `X < Y`, `X <= Y`. `%` or `//` starts a comment.
 - A rule is safe: each variable of its head, of a negation or of a comparison appears in a
   positive atom of its body. The negation is stratified: no relation depends on its own
   negation, through other rules or not. Both are checked when the program is read.
@@ -75,7 +75,7 @@ COMPARE: dict[str, Callable[[Value, Value], bool]] = {
 }
 
 _TOKEN = re.compile(
-    r"""\s*(?:(?P<comment>%[^\n]*)|(?P<str>"[^"\n]*")|(?P<int>-?\d+)|(?P<name>[A-Za-z_][A-Za-z0-9_]*)
+    r"""\s*(?:(?P<comment>(?:%|//)[^\n]*)|(?P<str>"[^"\n]*")|(?P<int>-?\d+)|(?P<name>[A-Za-z_][A-Za-z0-9_]*)
     |(?P<op>:-|!=|<=|[(),.!=<]))""",
     re.VERBOSE,
 )

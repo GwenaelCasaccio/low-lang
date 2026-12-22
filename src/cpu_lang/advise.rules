@@ -2,14 +2,25 @@
 // majuscules), chaque bloc rewrite fait une réécriture du source. Grammaire : rules.lark ;
 // sémantique : rules.py ; prédicats : advise._library.
 
+// Une expression invariante dans une boucle : une constante, une variable scalaire que la
+// boucle n'écrit pas, ou une opération sans effet (ni division, ni appel) sur des invariants.
+// Les faits viennent de advise._library (invariance) ; un nœud de l'arbre y est son id.
+datalog invariance
+    invariant(L, E) :- loop(L), imm(E).
+    invariant(L, E) :- loop(L), name(E, X), scalar(X), !written(L, X).
+    invariant(L, E) :- binop(E, Op, A, B), pure(Op), invariant(L, A), invariant(L, B).
+    invariant(L, E) :- convert(E, A), invariant(L, A).
+end
+
 // k * m + 3 dans la boucle, k et m jamais écrits : calculé une fois, avant la boucle.
 rule invariant
     kind "invariant"
     each F from functions() where not overflow_check(F) and not takes_address(F)
     each L from loops(F)
     let W = writes(L) where W is not None
+    let Q = ask("invariance", invariance(F))
     each S from simple(loop_body(L)) where alone(S)
-    each E from value(S) maximal isa(E, BinOp, Convert) and invariant(E, F, W) where any(isa(n, Name) for n in nodes(E))
+    each E from value(S) maximal isa(E, BinOp, Convert) and Q("invariant", L, E) where any(isa(n, Name) for n in nodes(E))
     group collect S
     let KS = {kind(n, F) for n in nodes(E) if isa(n, Name)} where len(KS) == 1
     let K = E.kind if isa(E, Convert) else next(iter(KS))
@@ -27,14 +38,15 @@ rule strength
     each F from functions() where not overflow_check(F) and not takes_address(F)
     each L from loops(F)
     let STEP, W = induction(L), writes(L) where STEP is not None and W is not None
+    let Q = ask("invariance", invariance(F))
     where isa(L, For) or alone(STEP)
     let END = span(L.body[-1]) if isa(L, For) and L.body else None
     where not isa(L, For) or END is not None
     let I = STEP.target
-    where kind(I, F) in CONSTANT_KINDS and invariant(STEP.value, F, W)
+    where kind(I, F) in CONSTANT_KINDS and Q("invariant", L, STEP.value)
     where sum(1 for n in nodes(L) if isa(n, Assign) and n.target == I) == 1
     each S from simple(L.body) where S is not STEP and alone(S)
-    each P from operands(S) matching `I * C` | `C * I` where invariant(C, F, W) and not lea_scale(C)
+    each P from operands(S) matching `I * C` | `C * I` where Q("invariant", L, C) and not lea_scale(C)
     group collect S, P, C
     let CS, US = unique(C), unique(S)
     let PS = [P[C.index(c)] for c in CS]
@@ -55,7 +67,7 @@ rule strength
     rewrite lftr where isa(L, While) and len(CS) == 1 and STEP.op == "+" and STEP.value == Imm(1)
         let C1, X, P1, T = CS[0], IX[0], PS[0], L.cond
         where isa(C1, Imm) and C1.value > 0 and isa(T, Cond) and T.op == "<" and T.lhs == I
-        where invariant(T.rhs, F, W) and code(L) == f"while ({T}) {{"
+        where Q("invariant", L, T.rhs) and code(L) == f"while ({T}) {{"
         let NEW = [substitute(substitute(u, BinOp("*", I, C1), Name(X)), BinOp("*", C1, I), Name(X)) for u in US]
         let OTHERS = [x for x in simple(L.body) if x is not STEP and x.line not in {u.line for u in US}]
         where not any(I in nodes(x) for x in OTHERS + NEW)

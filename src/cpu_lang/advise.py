@@ -285,6 +285,38 @@ def _library(module: s.Module, lines: list[str]) -> dict[str, object]:
         target = st.target.index if isinstance(st, s.Assign) and isinstance(st.target, s.Index) else ()
         return [*_nodes(_value(st)), *_nodes(target)]
 
+    facts: dict[int, dict[str, list[tuple[object, ...]]]] = {}
+
+    def invariance(f: s.Function) -> dict[str, list[tuple[object, ...]]]:
+        """The facts of the `invariance` program of advise.rules: the expressions of f, its
+        loops and what each writes, its scalar variables. A node is its id()."""
+        if id(f) not in facts:
+            out: dict[str, list[tuple[object, ...]]] = {
+                "imm": [],
+                "name": [],
+                "binop": [],
+                "convert": [],
+                "loop": [],
+                "written": [],
+            }
+            for n in _nodes(f.body):
+                match n:
+                    case s.Imm():
+                        out["imm"].append((id(n),))
+                    case s.Name(ident):
+                        out["name"].append((id(n), ident))
+                    case s.BinOp(op, lhs, rhs):
+                        out["binop"].append((id(n), op, id(lhs), id(rhs)))
+                    case s.Convert(_, arg):
+                        out["convert"].append((id(n), id(arg)))
+            for loop in _loops(f.body):
+                out["loop"].append((id(loop),))
+                out["written"] += [(id(loop), x) for x in _assigned(loop) or ()]
+            out["scalar"] = [(x,) for x, k in kinds_of(f).items() if k in SCALARS]
+            out["pure"] = [(op,) for op in PURE_OPS]
+            facts[id(f)] = out
+        return facts[id(f)]
+
     def top(f: s.Function) -> int:
         """The first line of the function, its annotations included."""
         k = f.line
@@ -312,7 +344,7 @@ def _library(module: s.Module, lines: list[str]) -> dict[str, object]:
         "braced": lambda st: _braced(lines, st.line),
         "top": top,
         "kind": kind,
-        "invariant": lambda e, f, written: _invariant(e, kinds_of(f), written),
+        "invariance": invariance,
         "lea_scale": lambda c: isinstance(c, s.Imm) and c.value in LEA_SCALES,
         "fresh": lambda f, stem, mine=(): _fresh(f, stem, set(mine)),
         "fresh_names": fresh_names,
