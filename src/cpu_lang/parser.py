@@ -786,7 +786,7 @@ class _ToSyntax(Transformer[Token, s.Module]):
 
     def call_stmt(self, meta: Meta, ch: list[Any]) -> s.CallStmt | s.Assign:
         call = self.call(meta, ch)
-        if isinstance(call, s.Atomic) and call.fn == "atomic_load":
+        if isinstance(call, s.Atomic) and call.fn in ("atomic_load", "rc_dec"):
             raise ParseError(f"'{call}' seul sur sa ligne: son résultat serait perdu", meta.line, meta.column)
         if isinstance(call, s.Atomic):  # atomic_add(c[i], 1), fence(): no result
             return s.Assign(s.Values(()), "", call, meta.line)
@@ -1340,6 +1340,10 @@ class _ToSyntax(Transformer[Token, s.Module]):
                 what = f"slice<{', '.join(map(str, args))}> : slice<T> ou slice<T, n>"
                 raise ParseError(what, meta.line, meta.column)
             return f"slice<{args[0]}, {args[1]}>"
+        if str(base) == "rc":  # rc<Node, shared>: an atomic counter (rcs.py, #99)
+            if len(args) != 2 or str(args[1]) != "shared":
+                raise ParseError(f"rc<{', '.join(map(str, args))}> : rc<T> ou rc<T, shared>", meta.line, meta.column)
+            return f"rc<{args[0]}, shared>"
         self._generic_uses().append((str(base), meta.line))
         return f"{base}<{', '.join(map(str, args))}>"
 
@@ -1450,7 +1454,13 @@ class _ToSyntax(Transformer[Token, s.Module]):
 
     def ptr_kind(self, meta: Meta, ch: list[Any]) -> str:
         base, elem = ch
-        if str(base) not in ("ptr", "slice", "own", "ref"):  # Option<u64>: a generic union, checked by generics.py
+        if str(base) not in (
+            "ptr",
+            "slice",
+            "own",
+            "ref",
+            "rc",
+        ):  # Option<u64>: a generic union, checked by generics.py
             self._generic_uses().append((str(base), meta.line))
         return f"{base}<{elem}>"
 
@@ -1541,7 +1551,7 @@ class _ToSyntax(Transformer[Token, s.Module]):
                 raise ParseError(f"'{name}(x)' prend un argument (conversion)", meta.line, meta.column)
             return s.Convert(str(name), args[0])
         if (arity := s.ATOMICS.get(str(name))) is not None:
-            order = "seq_cst"
+            order = "local" if str(name) in s.RC_OPS else "seq_cst"
             if len(args) == arity + 1 and isinstance(args[-1], s.Name) and args[-1].ident in s.WORDS:
                 order = args.pop().ident  # atomic_store(c[i], v, release)
                 if order not in s.ORDERS_OF[str(name)]:
@@ -2103,6 +2113,7 @@ def expand_module(module: s.Module, machine: variants.Machine | None = None) -> 
         nulls,
         owns,
         pointers,
+        rcs,
         regions,
         regunions,
         sstacks,
@@ -2113,9 +2124,10 @@ def expand_module(module: s.Module, machine: variants.Machine | None = None) -> 
     try:
         module = sstacks.check(module)  # ptr<T in sstack>: checked as written, then erased (#372)
         module = drops.derive(module)  # impl Drop deduced for a type given to drop(T, ...) without one (#660)
+        module = rcs.lower(module)  # rc<T>: Perceus removes what it can, then an own<T> (#99)
         module = owns.check(module)  # own<T>: consumed once on every path, then a ptr<T> (#77)
         module = nulls.check(module)  # ?ptr<T>: tested before use, then a ptr<T> (#82)
-    except (sstacks.SStackError, drops.DropError, owns.OwnError, nulls.NullError) as e:
+    except (sstacks.SStackError, drops.DropError, rcs.RcError, owns.OwnError, nulls.NullError) as e:
         raise ParseError(str(e), e.line, 1) from None
     try:
         module = regions.check(module)  # ptr<T in ar>: an arena's values dead after its reset (#78), then erased

@@ -1178,6 +1178,7 @@ def analyze_loop(
     metrics["atomics_per_iter"] = sum(
         weights[k] for k, li in enumerate(body) if any(memory.is_atomic(i) for i in li.instrs)
     )
+    metrics["rc_ops_per_iter"] = sum(w for li, w in zip(body, weights, strict=True) for i in li.instrs if i.rc)
     metrics["branches_per_iter"] = sum(
         weights[k] for k, li in enumerate(body) if any(i.mnemonic in isa.BRANCHES for i in li.instrs)
     )

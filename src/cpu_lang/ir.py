@@ -36,6 +36,8 @@ METRICS = frozenset({
     # several cores: accesses racing with another core's (one of them a plain store), atomic
     # operations executed (lock add, ldaddal, cas...)
     "races_per_iter", "atomics_per_iter",
+    # rc<T> counter operations executed (rc_inc, rc_dec: std.rc, #99), what Perceus did not remove
+    "rc_ops_per_iter",
     # lock(m[i]) { }: cycles from taking the lock to giving it back (simulated), lines holding
     # both a lock and data of its section
     "held", "lock_shared_lines",
@@ -159,6 +161,7 @@ class IrInstr:
     tail: bool = False
     args: tuple[str, ...] = ()  # tail: the registers of g's arguments
     copy: int = 0  # the first load of a whole struct copy: its size in bytes (copies_per_iter)
+    rc: bool = False  # the first instruction of an rc_inc / rc_dec (std.rc, #99): rc_ops_per_iter
     reads: tuple[str, ...] = ()  # read without being named, by this one alone (syscall: its arguments)
 
 
