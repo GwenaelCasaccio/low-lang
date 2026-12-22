@@ -4899,6 +4899,50 @@ l'écrivain qui attend.
     courses entre les lectures et l'empoisonnement. C'est lui qui a trouvé une faute dans le
     premier jet de l'exemple : la première mise à jour réécrivait la table publiée.
 
+### Une mémoire en attente bornée : `std.hazard`
+
+`Hazard` (#98), les pointeurs protégés (hazard pointers, `std::hazard_pointer` de C++26), écrits
+en cpu-lang. Avec les époques, un thread arrêté au milieu d'une opération empêche de libérer
+tout ce qui fut retiré depuis. Avec les pointeurs protégés, il ne retient que les nœuds qu'il
+protège : la mémoire en attente reste bornée.
+
+- **Utilisation** :
+  - `hazard_init(&h, ctx, 0)` (1 : la variante membarrier, plus bas) ;
+  - chaque thread : `var me: u64 = hazard_register(&h)` (16 threads au plus ; au-delà, piège) ;
+  - lire un nœud : `var p: u64 = hazard_protect(&h, me, j, &s[0].head)`, la case j (0 ou 1) ;
+    puis `hazard_clear(&h, me, j)` ;
+  - un nœud défait : `hazard_retire(&h, me, u64(p), free)`, `free` comme pour `std.epoch` ;
+  - à la fin, plus personne ne lit : `hazard_flush(&h, free)` ; `hazard_pending(&h)` compte
+    les nœuds en attente, `hazard_scan(&h, me, free)` balaie tout de suite.
+- **Le principe** : protéger, c'est écrire l'adresse lue dans une case de son thread, puis
+  relire la source. Si elle n'a pas changé, le nœud était encore atteignable après l'écriture de
+  la case, et tout balayage qui suit la voit. Un thread qui retire garde le nœud dans sa liste.
+  Tous les 64 retraits, il balaie : il lit les cases de tous les threads (32 au plus) et libère
+  ce qu'aucune ne tient. Un balayage libère donc au moins la moitié de la liste. Chaque thread
+  a au plus 64 nœuds en attente, quoi que fassent les autres.
+- **Le coût** :
+  - protéger : une écriture et une barrière store-load par pointeur (`xchg` ; `swpal`). Sans
+    la barrière, la relecture de la source passerait avant l'écriture de la case, et un
+    balayage pourrait ne pas la voir. La barrière coûte ≈ 20 cycles sur Golden Cove (simulé
+    20, mesuré 21), ≈ 17 sur Gracemont (simulé 18), 6 sur Neoverse N2 (simulé) ;
+  - effacer : un `mov`, ou `stlr` sur aarch64 ;
+  - retirer : une écriture ; tous les 64 retraits, un balayage avec un `mfence` (`dmb ish`).
+- **La variante membarrier** : `hazard_init(&h, ctx, 1)` inscrit le processus
+  (`sys_membarrier`, qui piège si le noyau refuse), puis `hazard_protect_asym` remplace
+  `hazard_protect`. Protéger n'est plus qu'un `mov` (un `str`). Le balayage fait faire une
+  barrière à chaque processeur qui fait tourner un thread du processus, par une interruption.
+  Mesuré par `clock_gettime` (le simulateur ne voit pas le noyau) : ≈ 60 ns quand le thread est
+  seul, ≈ 860 ns quand trois autres tournent. La variante gagne quand chaque retrait vient après
+  plus de ≈ 200 protections. Les deux variantes ne se mélangent pas dans un domaine.
+- **L'exemple** : `examples/hazard.cl`, la pile de Treiber de `std.epoch`.
+  - `cpu-lang test` : 4 threads, 80 000 `pop`, dans les deux variantes ; aucun nœud libéré n'est
+    lu, et tous sont libérés. Un thread arrêté avec un nœud protégé ne retient que lui, pendant
+    qu'un autre en retire 10 000 : jamais plus de 63 nœuds en attente.
+  - `@expect(races == 0)` sur le `scope` : co-simulé, 0. Libérer dès le `pop` est attrapé par
+    le test et par le détecteur (`tests/test_hazard.py`).
+  - `cpu-lang bench -f protect_fence --method tsc` puis `protect_asym` : la barrière, mesurée
+    et simulée.
+
 ### Un pool et le vol de travail : `std.work`
 
 `Work` (#204), écrit en cpu-lang : `work_start(&w, &heap, n_p, PIN_P, n_e, PIN_E)` lance n_p
@@ -6421,6 +6465,7 @@ coût par élément, pour le P-core et pour l'E-core**, vérifiés par
 | `std.rc` | `rc<T>`, `rc<T, shared>`, `rc_new(T, &h)`, `rc_clone(a)`, `rc_drop(a)`, `rc_count(a)` : plusieurs propriétaires, comptés ; les paires inutiles retirées et dites (#99) | `add qword [c], 1` ; `shared` : `lock add`, `lock xadd` ; `rc_ops_per_iter` | `ldr` + `add` + `str` ; `ldadd`, `ldaddl` |
 | `std.epoch` | `Epoch`, `epoch_init(&e, ctx)`, `epoch_register`, `epoch_pin(&e, me)`, `epoch_unpin`, `epoch_retire(&e, me, p, free)`, `epoch_try_advance`, `epoch_flush`, `epoch_pending` : récupération par époques (EBR) pour les structures sans verrou (#96) | épingler : un `xchg` par opération ; ≈ 41 c par opération, un thread seul | `swpal` |
 | `std.rcu` | `Rcu`, `rcu_init`, `rcu_register` (→ numéro), `rcu_quiescent(&r, me)`, `rcu_offline`, `rcu_online`, `rcu_synchronize`, `rcu_period` : RCU à états calmes (QSBR) ; lire : `atomic_load(slot[0], consume)` (#97) | lire : un `mov`, `atomics_per_iter == 0` ; un état calme : `mfence` | `ldr` ; `stlr` + `dmb ish` |
+| `std.hazard` | `Hazard`, `hazard_init(&h, ctx, asym)`, `hazard_register`, `hazard_protect(&h, me, j, &src)` (→ l'adresse protégée), `hazard_protect_asym`, `hazard_clear`, `hazard_retire(&h, me, p, free)`, `hazard_scan`, `hazard_flush`, `hazard_pending` : pointeurs protégés, mémoire en attente bornée ; variante membarrier (#98) | protéger : un `xchg` par pointeur (≈ 20 c) ; variante : un `mov`, un `membarrier` par balayage | `swpal` ; `str` |
 | `std.handle` | `Slots<T>`, `Handle<T>`, `slots_init(T, &s, &h, cap)`, `slot_new(T, &s, &k)` (→ `bool`), `slot_get(T, &s, k)` (→ `ptr<T>`, piège si libérée), `slot_alive`, `slot_free(T, &s, k)`, `slots_live`, `slots_free` : poignées générationnelles, indice et génération sur 32 bits (#83) | un accès : 2 lectures + `cmp` + `jne` (`@branch(check)`, compté par `checks_per_iter`) | idem |
 | `std.str` | `str_len`, `str_eq`, `str_hash` (FNV-1a), `str_find`, `str_parse_u64`, `str_copy`, `str_concat`, `str_from_u64`, `str_print` : des `slice<u8>` | `str_hash` 4 c/octet (dépendances) ; `str_find` 2 c, `str_eq` 2,5 c / 32 octets | 6 ; `str_find` 3, `str_eq` 3,5 / 32 |
 | `std.text` | `text_find(s, quoi)` (une sous-chaîne), `text_starts_with`, `text_ends_with`, `text_trim` ; les générateurs `text_split(s, c)` et `text_lines(s)`. Rien n'est copié : les morceaux sont des tranches de `s` (#285) | 32 octets par bloc | 32 octets par bloc |
@@ -6431,7 +6476,7 @@ coût par élément, pour le P-core et pour l'E-core**, vérifiés par
 | `std.json` | `json_parse(&d, &h, s)` (→ `Result<u64, JsonError>`) : le texte entier, une bande au format de simdjson dans `d.tape` (genre dans l'octet du haut ; `{` `[` : la place d'après la fin et le nombre d'éléments ; nombres `l` `u` `d` suivis de leur valeur) et les chaînes sans échappements dans `d.text` ; `JsonDoc` se réutilise (`json_init`, `json_reserve`, `json_free`), le texte n'a pas besoin d'octets en plus après lui ; mêmes erreurs que simdjson (#431) | 1,42 × simdjson DOM, de bout en bout (bande identique sur son corpus) | 1,48 × |
 | `std.json` | lecture selon un schéma (#433) : `json_open(&c, &d, &h, s)` puis `json_enter`, `json_find(&c, "clé")`, `json_array` / `json_next`, et `json_object(T, &c, &out)`, fait à la compilation pour la struct `T` : chaque champ (`u64`, `i64`, `f64`, `bool`, `JsonStr`, `Option<u64>` pour `null`, ou une struct) nomme une clé, dans l'ordre du document ; les autres clés sont passées en comptant les crochets (comme On-Demand), un document qui ne suit pas le schéma est refusé (`JsonError.Schema`). Exemples : `bench/json/schema.cl` | 1,15 à 1,36 × simdjson On-Demand (`twitter`, `citm_catalog`) | 1,25 à 1,37 × |
 | `std.io` | `print`, `eprint`, `print_u64`, `print_i64`, `print_f64`, `print_f32` (un appel système, tout de suite) ; `Writer` sur un tampon donné : `writer_init(&w, fd, tampon)`, `write_str`, `write_byte`, `write_u64`, `write_i64`, `write_f64`, `write_f32`, `writer_flush` (→ `bool`) ; `Reader` : `reader_init(&r, fd, tampon)`, `for (line in reader_lines(&r))`, `reader_line` : sans la libc | un appel système par tampon plein ou vide | idem |
-| `std.sys` | `sys_read`, `sys_write`, `sys_openat`, `sys_close`, `sys_lseek`, `sys_mmap`, `sys_mremap`, `sys_mprotect`, `sys_munmap`, `sys_clock_gettime`, `sys_getpid`, `sys_exit_group` ; `AT_FDCWD`, `O_*`, `PROT_*`, `MAP_*`, `CLOCK_MONOTONIC` : le noyau Linux sans la libc (#272), une variante par cible pour les numéros | un appel système (le simulateur ne voit pas le noyau) | idem |
+| `std.sys` | `sys_read`, `sys_write`, `sys_openat`, `sys_close`, `sys_lseek`, `sys_mmap`, `sys_mremap`, `sys_mprotect`, `sys_munmap`, `sys_clock_gettime`, `sys_getpid`, `sys_exit_group`, `sys_membarrier` ; `AT_FDCWD`, `O_*`, `PROT_*`, `MAP_*`, `CLOCK_MONOTONIC`, `MEMBARRIER_CMD_*` : le noyau Linux sans la libc (#272), une variante par cible pour les numéros | un appel système (le simulateur ne voit pas le noyau) | idem |
 | `std.alloc` | `Heap`, `heap_init(&h, plafond)`, `heap_init_in(&h, mem, octets)`, `heap_init_guard(&h, plafond)` (un tas de garde sous `cpu-lang test`, #85), `alloc(T, &h, n)` (→ `Option<ptr<T>>`), `dealloc(T, &h, p, n)`, `alloc_or_exit`, `heap_release` : un allocateur écrit dans le langage, sur `mmap`, sans la libc (#273). Un tas explicite (un par thread, sans verrou) ; libérer redonne la taille (pas d'en-tête devant le bloc) ; 81 classes de taille, une liste libre chacune ; au-delà de 64 Kio, un `mmap` par bloc. Le plafond du tas atteint, `alloc` rend None : un module qui s'emballe n'arrête pas les autres | réutiliser un bloc de 16 à 256 o : 19 instructions, sans pile ni appel ; un bloc pris puis rendu : 10 cycles (13 sur Gracemont, 11,6 sur N2), contre glibc 2,2× plus rapide ; le reste : un saut terminal vers le chemin lent | idem |
 
 - Le nombre d'accumulateurs de chaque réduction vient d'`explore` : 4 pour `sum_f32` (latence 2
