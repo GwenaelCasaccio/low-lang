@@ -1340,9 +1340,10 @@ class _ToSyntax(Transformer[Token, s.Module]):
                 what = f"slice<{', '.join(map(str, args))}> : slice<T> ou slice<T, n>"
                 raise ParseError(what, meta.line, meta.column)
             return f"slice<{args[0]}, {args[1]}>"
-        if str(base) == "rc":  # rc<Node, shared>: an atomic counter; rc<Node, frozen>: immortal (rcs.py, #99)
-            if len(args) != 2 or str(args[1]) not in ("shared", "frozen"):
-                what = f"rc<{', '.join(map(str, args))}> : rc<T>, rc<T, shared> ou rc<T, frozen>"
+        # rc<Node, shared>: atomic; biased: plain for the owner thread (#100); frozen: immortal (rcs.py)
+        if str(base) == "rc":
+            if len(args) != 2 or str(args[1]) not in ("shared", "frozen", "biased"):
+                what = f"rc<{', '.join(map(str, args))}> : rc<T>, rc<T, shared>, rc<T, biased> ou rc<T, frozen>"
                 raise ParseError(what, meta.line, meta.column)
             return f"rc<{args[0]}, {args[1]}>"
         self._generic_uses().append((str(base), meta.line))

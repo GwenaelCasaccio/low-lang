@@ -1236,6 +1236,23 @@ plain copy of the pointer and `rc_drop(f)` is nothing, so a loop over it counts 
 when four threads read it at once. An immortal is read only. Writing through it, copying it into
 a `ptr<T>`, or giving it to a parameter that is not `rc<T, frozen>` is refused at compile time.
 
+### Counted mostly by one thread: `rc<T, biased>`
+
+An object shared between threads is often taken and let go mostly by the thread that made it.
+`rc<T, shared>` pays an atomic each time, even when no other thread touches the object.
+`rc<T, biased>` (biased reference counting, Choi et al. 2018) keeps two counts in the block:
+the creator's, counted with plain instructions, and the other threads', counted with atomic
+ones. Each take and drop first checks whether the current thread is the creator, which is one
+load of the thread pointer and one compare. A reference given to a thread with `spawn` moves
+to the shared count, and the report says so. Storing an `rc<T, biased>` in memory is refused
+at compile time, because another thread could then drop it behind the creator's back.
+
+In `examples/rc_biased.cl` the creator's loop costs 13 cycles per take and drop, the same as a
+plain `rc<T>`, against 42 for `rc<T, shared>`. Measured on a P-core, it is 2 ns against 10 to
+13 ns when alone, and 9 to 16 ns against 127 to 140 ns while three other threads take and drop
+the same object. `cpu-lang explore --set rc.Cell=local,shared,biased` compares the three counts
+for a loop, and `--apply` writes the best one into the file's types.
+
 ### Fields that are owners
 
 A struct field `rc<U>` (or `?rc<U>`, which may be 0) is an owner. When the last owner of the

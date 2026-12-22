@@ -1336,7 +1336,9 @@ def tui(file: FileArg, uarch: UarchOpt = None) -> None:
 def explore(  # noqa: PLR0917 - typer maps parameters to CLI options
     file: FileArg,
     function: Annotated[str, typer.Option("--function", "-f", help="fonction à planifier")],
-    sets: Annotated[list[str] | None, typer.Option("--set", help="constante comptime et valeurs: U=1,2,4,8")] = None,
+    sets: Annotated[
+        list[str] | None, typer.Option("--set", help="constante comptime et valeurs: U=1,2,4,8 ; rc.T=shared,biased")
+    ] = None,
     per: Annotated[
         str | None, typer.Option(help='éléments traités par itération, formule des constantes: "8*U"')
     ] = None,
@@ -1347,6 +1349,7 @@ def explore(  # noqa: PLR0917 - typer maps parameters to CLI options
         bool, typer.Option("--apply", "-a", help="écrit le meilleur dans le fichier : un schedule, ou les @opt(...)")
     ] = False,
     uarch: UarchOpt = None,
+    target: TargetOpt = None,
 ) -> None:
     """Compare des planifications (--set) ou des passes (--opt) d'une fonction, et écrit la meilleure (--apply)."""
     from cpu_lang import explore as ex  # noqa: PLC0415
@@ -1354,7 +1357,10 @@ def explore(  # noqa: PLR0917 - typer maps parameters to CLI options
     if passes == bool(sets):
         err.print("[bold red]erreur:[/] --set NOM=valeurs ou --opt, l'un des deux")
         raise typer.Exit(2)
-    _, ua = _load(file, uarch)  # checks the file as written
+    if passes and target is not None:
+        err.print("[bold red]erreur:[/] --opt suit la ligne `target` du fichier : --target va avec --set")
+        raise typer.Exit(2)
+    _, ua = _load(file, uarch, target)  # checks the file as written
     if passes:
         _explore_passes(file, function, ua, apply=apply)
         return
@@ -1371,7 +1377,18 @@ def explore(  # noqa: PLR0917 - typer maps parameters to CLI options
     if (chosen := ex.best(points)) is None:
         err.print("[bold red]erreur:[/] aucune planification ne compile : rien à écrire")
         raise typer.Exit(1)
+    if modes := ex.rc_modes(chosen):  # rc.T: the mode written in the types of the file (#100)
+        text = file.read_text()
+        new = ex.rc_rewrite(text, modes)
+        said = ", ".join(f"rc<{t}> : {m}" for t, m in modes.items())
+        if new == text:
+            console.print(Text(f"déjà dans {file} : {said}"))
+        else:
+            file.write_text(new)
+            console.print(Text(f"écrit dans {file} : {said}", style="bold"))
     line = ex.schedule_line(function, chosen)
+    if line is None:
+        return
     if line in file.read_text().splitlines():
         console.print(Text(f"déjà dans {file} : {line}"))
         return

@@ -7,12 +7,14 @@ from pathlib import Path
 
 import pytest
 
-from cpu_lang import codegen, parser, sema, testing
+from cpu_lang import codegen, parser, sema, testing, variants
+from cpu_lang import explore as ex
 from cpu_lang.ir import Level, Program
 from cpu_lang.parser import ParseError
 from cpu_lang.sim.analysis import analyze_loop
 from cpu_lang.target import AARCH64, X86_64
-from cpu_lang.uarch import GOLDEN_COVE, NEOVERSE_N2
+from cpu_lang.uarch import GOLDEN_COVE, GRACEMONT, NEOVERSE_N2
+from cpu_lang.uarch.model import Uarch
 
 from .conftest import EXAMPLES
 
@@ -24,6 +26,7 @@ needs_qemu = pytest.mark.skipif(
 TARGETS = [pytest.param("x86_64", marks=needs_cc), pytest.param("aarch64", marks=needs_qemu)]
 
 EXAMPLE = EXAMPLES / "rc.cl"
+BIASED = EXAMPLES / "rc_biased.cl"
 HEAD = "import std.rc\n\nstruct P {\n    x: u64\n}\n\n"
 
 
@@ -151,7 +154,10 @@ def test_an_rc_is_consumed_once() -> None:
 
 @pytest.mark.parametrize(
     ("kind", "error"),
-    [("rc<P, local>", "rc<T>, rc<T, shared> ou rc<T, frozen>"), ("rc<P, u64, shared>", "rc<T>, rc<T, shared> ou")],
+    [
+        ("rc<P, local>", "rc<T>, rc<T, shared>, rc<T, biased> ou rc<T, frozen>"),
+        ("rc<P, u64, shared>", "rc<T>, rc<T, shared>, rc<T, biased> ou"),
+    ],
 )
 def test_the_kind_is_rc_or_rc_shared(kind: str, error: str) -> None:
     with pytest.raises(ParseError, match=error):
@@ -302,3 +308,73 @@ def test_aarch64_minus_one_is_one_movn() -> None:
     lines = asm.splitlines()
     at = next(k for k, line in enumerate(lines) if "ldaddl" in line)
     assert "movn" in lines[at - 1], lines[at - 3 : at + 1]
+
+
+# --- rc<T, biased> (#100) ------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("target", TARGETS)
+def test_biased_counts_right_with_threads(target: str) -> None:
+    """The owner and three others take and give back the table: its count is 1 again; given to
+    a thread, the block is given back there."""
+    outcomes, diags, _ = testing.run(BIASED, target=target)
+    assert not [d for d in diags if d.level is Level.ERROR], diags
+    assert [o.ok for o in outcomes] == [True, True], outcomes
+
+
+def test_biased_given_to_a_thread_is_said() -> None:
+    sites = _sites(BIASED.read_text())
+    assert sites["contended"].count("donné à reader dans un thread : au compte partagé (atomique)") == 3
+    assert "t part dans un thread : du compte biaisé au partagé" in sites["handoff"]
+
+
+def test_the_owner_counts_without_atomics() -> None:
+    """The owner's loop: plain add and sub when it is the owner; the atomic is on the other path."""
+    asm = codegen.generate(_program(BIASED.read_text()), "t.cl")
+    body = asm.split("\nowner:\n", 1)[1].split("\n\n", 1)[0]
+    assert "add qword ptr [rcx + 8], 1" in body and "fs:[0]" in body
+
+
+@pytest.mark.parametrize(
+    ("source", "error"),
+    [
+        ("struct H {\n    p: rc<P, biased>\n}\n", "biased"),
+        (
+            "fn f(t: rc<P, biased>, q: ptr<rc<P, biased>>) {\n    q[0] = t\n}\n",
+            "un autre thread pourrait le lâcher",
+        ),
+    ],
+)
+def test_biased_is_not_stored_in_memory(source: str, error: str) -> None:
+    with pytest.raises(ParseError, match=error):
+        parser.parse(HEAD + source, base=EXAMPLES)
+
+
+def _explored(ua: Uarch) -> dict[str, float]:
+    module = parser.parse(BIASED.read_text(), expand=False, base=EXAMPLES)
+    module, _ = parser.select_variants(module, variants.Machine(ua.isa, ua.key))
+    points = ex.explore(module, "owner_loop", {"rc.Cell": ["local", "shared", "biased"]}, ua)
+    assert all(p.report is not None for p in points), [p.error for p in points]
+    return {str(p.values["rc.Cell"]): p.report.cycles_per_iter for p in points if p.report is not None}
+
+
+@pytest.mark.parametrize("ua", [GOLDEN_COVE, GRACEMONT, NEOVERSE_N2], ids=lambda u: u.key)
+def test_explore_compares_the_counts(ua: Uarch) -> None:
+    """The owner's loop: biased costs what a plain rc<T> costs, shared its atomics (aarch64
+    compiled for N2, an import of std.alloc settled, the tail call of alloc followed)."""
+    cycles = _explored(ua)
+    assert cycles["biased"] <= cycles["local"] + 1
+    assert cycles["shared"] >= 2 * cycles["biased"]
+
+
+def test_explore_rewrites_the_types() -> None:
+    text = "fn f(a: rc<Cell, shared>, b: rc<Cellar>, c: rc<Cell, frozen>) -> rc<Cell> {\n"
+    assert ex.rc_rewrite(text, {"Cell": "biased"}) == (
+        "fn f(a: rc<Cell, biased>, b: rc<Cellar>, c: rc<Cell, frozen>) -> rc<Cell, biased> {\n"
+    )
+    assert ex.rc_rewrite(text, {"Cell": "local"}).startswith("fn f(a: rc<Cell>, b")
+    module = parser.parse(BIASED.read_text(), expand=False, base=EXAMPLES)
+    with pytest.raises(ex.ExploreError, match="n'est pas un comptage"):
+        ex.explore(module, "owner_loop", {"rc.Cell": ["atomic"]}, GOLDEN_COVE)
+    with pytest.raises(ex.ExploreError, match="n'est pas une struct"):
+        ex.explore(module, "owner_loop", {"rc.Nope": ["shared"]}, GOLDEN_COVE)
