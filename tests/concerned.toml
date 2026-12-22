@@ -107,6 +107,7 @@ simulateur = [
 "profile" = ["profile", "bench_tsc"]
 "ranged" = ["ranged", "intervals*"]
 "refine" = ["refine", "slices", "ranged"]
+"smt" = ["refine"]
 "reals" = ["comptime_reals"]
 "registers" = ["@socle"]
 "regunions" = ["option*"]

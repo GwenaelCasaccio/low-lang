@@ -23,7 +23,9 @@ used there. A parameter that holds a refinement (or the length of a slice) is ne
 
 The decision is Fourier-Motzkin elimination over linear integer constraints: complete over the
 rationals, so sound for the integers, and fast on the few variables of an obligation (bounded:
-past LIMIT constraints the obligation is left unproven, never wrongly proven).
+past LIMIT constraints it gives up). When it cannot decide (a fact or the goal is not linear,
+`i * w + j < n`, or past LIMIT) an SMT solver takes over: z3, its answers kept in a cache with
+its version (smt.py, #677). Never wrongly proven: unknown is unproven.
 
 What a fact means. A test the program runs compares two machine values: only a test of two
 atoms (a variable of an unsigned type, a length, a constant) is a fact on the integers, a test
@@ -35,7 +37,7 @@ such a goal at each call, so a fact on the integers inside."""
 from __future__ import annotations
 
 import functools
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from fractions import Fraction
 
@@ -157,8 +159,8 @@ def constraints(f: Fact) -> list[Lin] | None:
     return None
 
 
-def _contradiction(rows: list[Lin]) -> bool:
-    """Fourier-Motzkin: the system of forms <= 0 has no rational solution."""
+def _contradiction(rows: list[Lin]) -> bool | None:
+    """Fourier-Motzkin: the system of forms <= 0 has no rational solution; None: past LIMIT, not known."""
     rows = [{k: v for k, v in r.items() if v != 0 or k == ""} for r in rows]
     while True:
         for r in rows:
@@ -182,7 +184,7 @@ def _contradiction(rows: list[Lin]) -> bool:
                         row[k] = c
                 rest.append(row)
                 if len(rest) > LIMIT:
-                    return False
+                    return None
         rows = rest
 
 
@@ -193,22 +195,45 @@ def _cost(rows: list[Lin], v: str) -> int:
     return pos * neg - pos - neg
 
 
-def proves(facts: Iterable[Fact], goal: Fact, nonneg: Iterable[str] = ()) -> bool:
-    """The facts imply the goal on the integers; `nonneg`: names known >= 0 (unsigned)."""
+def proves(
+    facts: Iterable[Fact], goal: Fact, nonneg: Iterable[str] = (), most: Mapping[str, int] | None = None
+) -> str | None:
+    """The facts imply the goal on the integers: by what ("Fourier-Motzkin", "SMT"), else None.
+    `nonneg`: names known >= 0 (unsigned); `most`: names known <= a bound (their type's largest).
+    The SMT (smt.py) is asked only when the elimination could not decide: a fact or the goal is
+    not linear (x * y), or past LIMIT constraints."""
+    facts = list(facts)
+    nonneg = sorted(set(nonneg))
+    most = dict(most or {})
     rows: list[Lin] = []
+    whole = True  # every fact a linear form: an elimination that ends is a decision
     for f in facts:
-        rows += constraints(f) or []
+        c = constraints(f)
+        whole &= c is not None
+        rows += c or []
     for name in nonneg:
         rows.append({name: Fraction(-1), "": Fraction(0)})
+    for name, top in most.items():
+        rows.append({name: Fraction(1), "": Fraction(-top)})
     a, b = linear(goal.lhs), linear(goal.rhs)
-    if a is None or b is None:
-        return False
-    if goal.op == "==":
-        return proves_rows(rows, Fact(goal.lhs, "<=", goal.rhs)) and proves_rows(rows, Fact(goal.lhs, ">=", goal.rhs))
-    return proves_rows(rows, goal)
+    decided: bool | None = None
+    if a is not None and b is not None:
+        if goal.op == "==":
+            lo = proves_rows(rows, Fact(goal.lhs, "<=", goal.rhs))
+            hi = proves_rows(rows, Fact(goal.lhs, ">=", goal.rhs))
+            decided = True if lo and hi else False if lo is False or hi is False else None
+        else:
+            decided = proves_rows(rows, goal)
+    if decided:
+        return "Fourier-Motzkin"
+    if decided is False and whole:
+        return None
+    from cpu_lang import smt  # noqa: PLC0415
+
+    return "SMT" if smt.proves(facts, goal, nonneg, most) else None
 
 
-def proves_rows(rows: list[Lin], goal: Fact) -> bool:
+def proves_rows(rows: list[Lin], goal: Fact) -> bool | None:
     negated = constraints(Fact(goal.lhs, FLIP[goal.op], goal.rhs))
     return negated is not None and _contradiction(rows + negated)
 

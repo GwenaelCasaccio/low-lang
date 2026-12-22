@@ -68,9 +68,22 @@ class _HotAttr:
 OVERFLOW_MODES = ("check", "wrap")
 
 
+def _refinement(what: str, pred: Any, meta: Meta) -> list[s.Cond]:
+    """{ a < b && c <= d }: its comparisons (refine.py), refused when it is anything else."""
+    from cpu_lang import refine  # noqa: PLC0415
+
+    conds = refine.conjuncts(pred)
+    if conds is None or any(c.signed or c.op == "!=" for c in conds):
+        msg = f"{what} {{ {pred} }} : des comparaisons < <= > >= == jointes par &&"
+        raise ParseError(msg, meta.line, meta.column)
+    return conds
+
+
 @dataclass(frozen=True)
 class _RetType:
     kind: str
+    where: tuple[s.Cond, ...] = ()  # -> r: { r < a.len } (refine.py)
+    name: str | None = None  # r
 
 
 @dataclass(frozen=True)
@@ -683,6 +696,8 @@ class _ToSyntax(Transformer[Token, s.Module]):
             asynchronous=asynchronous,
             entry=entry,
             scaled=scaled,
+            ret_where=ret.where if ret is not None else (),
+            ret_name=ret.name if ret is not None else None,
         )
 
     def variant_for(self, meta: Meta, ch: list[Token]) -> _VariantFor:
@@ -715,6 +730,10 @@ class _ToSyntax(Transformer[Token, s.Module]):
     def extern_decl(self, meta: Meta, ch: list[Any]) -> _Extern:
         name, *params = ch
         ret = params.pop() if params and isinstance(params[-1], _RetType) else None
+        if ret is not None and ret.where:
+            what = f"{name} -> {ret.name}: {{ ... }}"
+            raise ParseError(f"{what} : un résultat raffiné se prouve à chaque return, il faut un corps",
+                             meta.line, meta.column)  # fmt: skip
         variadic = bool(params) and isinstance(params[-1], _Variadic)
         if variadic:
             params.pop()
@@ -727,6 +746,15 @@ class _ToSyntax(Transformer[Token, s.Module]):
 
     def ret_type(self, meta: Meta, ch: list[str]) -> _RetType:
         return _RetType(ch[0])
+
+    def ret_refined(self, meta: Meta, ch: list[Any]) -> _RetType:
+        from cpu_lang import refine  # noqa: PLC0415
+
+        name, kind, pred = ch
+        conds = _refinement(f"-> {name}:", pred, meta)
+        if not any(str(name) in refine.names(c) for c in conds):
+            raise ParseError(f"-> {name}: {{ {pred} }} : la condition ne parle pas de {name}", meta.line, meta.column)
+        return _RetType(str(kind) if kind is not None else "u64", tuple(conds), str(name))
 
     def ret_tuple(self, meta: Meta, ch: list[str]) -> _RetType:
         return _RetType(f"({', '.join(str(k) for k in ch)})")
@@ -1591,13 +1619,22 @@ class _ToSyntax(Transformer[Token, s.Module]):
         from cpu_lang import refine  # noqa: PLC0415
 
         name, kind, pred = ch
-        conds = refine.conjuncts(pred)
-        if conds is None or any(c.signed or c.op == "!=" for c in conds):
-            msg = f"{name}: {{ {pred} }} : des comparaisons < <= > >= == jointes par &&"
-            raise ParseError(msg, meta.line, meta.column)
+        conds = _refinement(f"{name}:", pred, meta)
         if not any(str(name) in refine.names(c) for c in conds):
             raise ParseError(f"{name}: {{ {pred} }} : la condition ne parle pas de {name}", meta.line, meta.column)
         return s.Param(str(name), str(kind) if kind is not None else "u64", meta.line, where=tuple(conds))
+
+    def refined_var(self, meta: Meta, ch: list[Any]) -> s.VarDecl:
+        from cpu_lang import refine  # noqa: PLC0415
+
+        name, kind, pred, init = ch
+        conds = _refinement(f"var {name}:", pred, meta)
+        if not any(str(name) in refine.names(c) for c in conds):
+            raise ParseError(f"var {name}: {{ {pred} }} : la condition ne parle pas de {name}", meta.line, meta.column)
+        if isinstance(init, s.Atomic):
+            raise ParseError(f"var {name}: {{ {pred} }} = {init} : range-le d'abord", meta.line, meta.column)
+        kind = str(kind) if kind is not None else "u64"
+        return s.VarDecl(str(name), kind, meta.line, None, init, where=tuple(conds))
 
     def closure(self, meta: Meta, ch: list[Any]) -> s.Closure:
         *names, captured, body = ch
@@ -1626,6 +1663,10 @@ class _ToSyntax(Transformer[Token, s.Module]):
     def iface_fn(self, meta: Meta, ch: list[Any]) -> s.Method:
         name, *rest = ch
         ret = rest.pop() if rest and isinstance(rest[-1], _RetType) else None
+        if ret is not None and ret.where:
+            what = f"{name} -> {ret.name}: {{ ... }}"
+            raise ParseError(f"{what} : un résultat raffiné se prouve à chaque return, il faut un corps",
+                             meta.line, meta.column)  # fmt: skip
         params = tuple(p for p in rest if p is not None)
         return s.Method(str(name), params, ret.kind if ret is not None else None, meta.line)
 
