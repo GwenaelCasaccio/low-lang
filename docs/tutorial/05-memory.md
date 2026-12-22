@@ -1146,6 +1146,46 @@ erreur: f : r prête x, consommé ligne 10 : un objet ne se libère pas tant qu'
 
 At run time a `ref<T>` is a plain pointer: the same assembly as `ptr<T>`.
 
+## Shared owners: `rc<T>`
+
+When several parts of a program hold the same object and none of them is the last one for
+sure, `std.rc` counts the owners. Taking one more is written (`rc_clone`) and so is giving one
+back (`rc_drop`). Each `rc<T>` value follows the rules of `own<T>`: it is consumed once on every
+path, and a leak or a use after the last drop is refused.
+
+```text
+import std.rc
+
+fn norm1(m: rc<Mesh>) -> u64 {          // only reads m, then gives it back: borrowed
+    var s: u64 = m[0].x + m[0].y + m[0].z
+    rc_drop(m)                          // removed by the compiler, which says so
+    return s
+}
+
+@data(n = 1000)
+fn reads(m: rc<Mesh>, n: u64) -> u64 {
+    var total: u64 = 0
+    @expect(rc_ops_per_iter == 0)       // norm1(rc_clone(m)) becomes norm1(m)
+    for (var i: u64 = 0; i < n; i += 1) {
+        total += norm1(rc_clone(m))
+    }
+    rc_drop(m)
+    return total
+}
+```
+
+The compiler removes counter operations that change nothing, as Perceus does in Lean 4, and
+lists each removal in the report. Three cases are handled:
+- a parameter that its function only reads, then drops, is borrowed;
+- a clone dropped in the same block while the original lives is a loan;
+- a clone of a variable dropped just after is a move.
+
+`rc_ops_per_iter` counts the counter operations that remain in a loop.
+
+The counter is part of the type. `rc<T>` counts with plain instructions (`add`; `ldr`, `add`,
+`str`). `rc<T, shared>` counts with atomic ones (`lock add`; `ldadd`). An `rc<T>` given to a
+thread is refused. The whole example is in `examples/rc.cl`.
+
 ## A local array or struct is written before it is read
 
 A local array or struct holds whatever was on the stack until something is stored in it.

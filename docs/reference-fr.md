@@ -171,7 +171,7 @@ garde environ 47 tours en vol (512 uops dans le ROB) et 15 défauts ensemble, le
 | expression | `acc += x * [b + i*4]`, `h = (h ^ k) * 31 + (k >> 7)`, `[p + 8] += 1` ; voir « Couche haut niveau » |
 | instruction | mnémonique x86 Intel, opérandes = variables, registres, immédiats, `[base + index*k + disp]` |
 | boucle | `do { ... } while (i < n)` → `cmp` + `jcc` (non signé : `jb`) ; `while (signed i < n)` → `jl` |
-| contrat | `@expect(cycles_per_iter <= 1.5)`, `cycles_per_element`, `uops_per_iter`, `l1_misses_per_iter`, `mispredicts_per_iter`, `spills_per_iter`, `footprint_kib`, `useful_bytes_ratio`, `dtlb_misses_per_iter`, `page_walks_per_iter`, `store_forwards_per_iter`, `false_sharing_per_iter`, `races_per_iter`, `atomics_per_iter`, `own_lines`, `publishes(data before flag)`, `in_register(pc, op)`, `dispatch_instrs`, `held`, `lock_shared_lines`, `scaling`, `bottleneck == ports` ; code : `code_lines`, `code_uops`, `branch_sites`, `l1i_misses_per_iter`, `frontend == lsd` ; ce qui est porté : `carried(acc) <= 2`, `@carries(i, acc)` |
+| contrat | `@expect(cycles_per_iter <= 1.5)`, `cycles_per_element`, `uops_per_iter`, `l1_misses_per_iter`, `mispredicts_per_iter`, `spills_per_iter`, `footprint_kib`, `useful_bytes_ratio`, `dtlb_misses_per_iter`, `page_walks_per_iter`, `store_forwards_per_iter`, `false_sharing_per_iter`, `races_per_iter`, `atomics_per_iter`, `rc_ops_per_iter`, `own_lines`, `publishes(data before flag)`, `in_register(pc, op)`, `dispatch_instrs`, `held`, `lock_shared_lines`, `scaling`, `bottleneck == ports` ; code : `code_lines`, `code_uops`, `branch_sites`, `l1i_misses_per_iter`, `frontend == lsd` ; ce qui est porté : `carried(acc) <= 2`, `@carries(i, acc)` |
 | saut libre | `fin:` puis `jne fin`, `jmp fin` ; `@branch(taken = 5%)` devant un saut conditionnel ; un saut vers un label hors de la boucle la termine |
 | fonction typée | `fn sq(x: f32) -> f32 { return x * x }`, `y = sq(a[i])`, `f(a, n)` : arguments et résultat System V ; `ret` (et `vzeroupper` si des ymm servent) implicites en fin de fonction |
 | appel à la main | `call f` (fonction du même fichier), `push`/`pop`, `ret` |
@@ -1535,6 +1535,51 @@ déduit, et l'assembleur est celui de l'impl écrit à la main.
 Un `Vec<own<T>>` se remplit par `vec_push(own<T>, &v, h, x)` : un type donné pour T rend `x: T`
 possédant, et l'appel le consomme. Un `Vec` de pointeurs reçoit `vec_push` (le `@copy` de
 l'élément est une simple écriture quand T est un pointeur).
+
+### Plusieurs propriétaires : `rc<T>` (#99)
+
+`std.rc` compte les propriétaires d'un objet, et le dernier qui le lâche le libère. Chaque
+opération sur le compteur est écrite :
+- `rc_new(T, &h)` : un T neuf, compte 1, pris sur le tas `h` (ses octets ne sont pas mis à 0) ;
+- `rc_clone(a)` : un propriétaire de plus (`rc_inc`), sans consommer `a` ;
+- `rc_drop(a)` : un de moins (`rc_dec`) ; à 0, le bloc est rendu au tas ;
+- `rc_count(a)` : le compte.
+
+Un `rc<T>` s'indexe comme un `ptr<T>`. Il suit les règles de `own<T>` : consommé une fois sur
+chaque chemin, par `rc_drop`, par un paramètre `rc<T>`, par un `return` ou par un déplacement.
+Une fuite ou une utilisation après le dernier `rc_drop` est refusée. Le bloc porte 16 octets
+devant la valeur : le compte, puis le tas.
+
+- **Le compteur, écrit dans le type** :
+  - `rc<T>` compte avec des instructions simples : `add qword [c], 1` ; `ldr` + `add` + `str` ;
+  - `rc<T, shared>` compte avec des atomiques : `lock add`, et `lock xadd` pour lâcher ; `ldadd`
+    et `ldaddl` (release, puis `fence(acquire)` avant la libération) ;
+  - un `rc<T>` donné à un thread est refusé, et les deux formes ne se mélangent pas.
+- **Ce que le compilateur retire** (Perceus, Lean 4 ; `rcs.py`). Chaque retrait figure dans le
+  rapport, sur la ligne « vérifications » :
+  - un paramètre `rc<T>` que la fonction ne fait que lire, puis lâche, est emprunté : son
+    `rc_drop` disparaît, et à l'appel `f(rc_clone(a))` devient `f(a)`. Si l'appel consommait
+    `a`, il est suivi de `rc_drop(a)`. Une fonction dont on prend l'adresse, ou qui est lancée
+    dans un thread, garde ses paramètres ;
+  - `var b = rc_clone(a)` … `rc_drop(b)` dans le même bloc, `b` seulement lu et `a` pas
+    consommé entre les deux : `b` emprunte `a`, et rien n'est compté ;
+  - `rc_clone(a)` … `rc_drop(a)` dans le même bloc, `a` pas nommé entre les deux : `a` est
+    déplacé, et rien n'est compté.
+
+  Le programme tel qu'il est écrit est vérifié avant ces retraits : une fuite qu'ils
+  cacheraient est quand même signalée. Un `rc_count` entre les deux arrête la fusion.
+- **La métrique** : `rc_ops_per_iter` compte les `rc_inc` et `rc_dec` exécutés par tour.
+  `@expect(rc_ops_per_iter == 0)` dit qu'une boucle qui ne fait que lire ne compte rien.
+- **Les builtins** `rc_inc(c[i])` et `n = rc_dec(c[i])` (n : le compte après), avec `shared`
+  en dernier argument pour la forme atomique, sont ceux qu'emploie `std.rc`.
+- **L'exemple** : `examples/rc.cl`.
+  - `reads` tient `@expect(rc_ops_per_iter == 0)` ; `reads_kept`, dont l'appelé garde ce
+    qu'il reçoit, compte 2 opérations par tour ;
+  - quatre threads prennent et lâchent une `rc<Table, shared>` 10 000 fois chacun, et le compte
+    revient à 1.
+- **Pas encore** : la réutilisation sur place quand le compte vaut 1, le bit d'unicité pour la
+  copie à l'écriture, et les objets immortels (`frozen`) non comptés viennent dans une
+  deuxième étape. La libération rend le bloc sans lâcher les `rc<U>` qu'il contient.
 
 ### Références de second ordre : `ref<T>` (#79)
 
@@ -4148,6 +4193,8 @@ varie du simple au double d'une série à l'autre), à 2 E-cores 152 (150 à 165
 - `atomics_per_iter` : les opérations atomiques exécutées par tour (`lock add`, `ldaddal`,
   `cas`...), sans `@data`. `@expect(atomics_per_iter <= 0.01)` dit que le compteur est tenu en
   registre et publié une fois (`count_batched`).
+- `rc_ops_per_iter` : les opérations sur le compteur d'un `rc<T>` exécutées par tour (`rc_inc`,
+  `rc_dec` : ce que Perceus n'a pas retiré, #99).
 - `@expect(own_lines)` : chaque cœur n'écrit que des lignes à lui. C'est décidé **à la
   compilation**, par `@data` seul : un tampon écrit a un `x.stride` multiple de 64, un
   `x.offset` multiple de 64, et chaque élément écrit (`c[3]`, `c[0].champ`) tient dans le pas
@@ -6416,6 +6463,7 @@ coût par élément, pour le P-core et pour l'E-core**, vérifiés par
 | `std.bitset` | `Bitset` : `bitset_init(&b, &h, bits)`, `bitset_set`, `_clear`, `_flip`, `_has`, `bitset_next(&b, i)`, `bitset_count`, `bitset_and`, `_or`, `_xor`, `_minus` (sur place), `for (i in bitset_each(&b))` |
 | `std.file` | `file_map(chemin)`, `file_read(fd)` (→ `(octets, longueur)`, un 0 après ; une longueur négative est l'erreur du noyau), `file_unmap` : un fichier entier, sans la libc | `mmap` : rien n'est copié | idem |
 | `std.pool` | `Pool`, `pool_init(&pl, &h)`, `pool_alloc(T, &pl)` (→ `Option<ptr<T>>`), `pool_free(T, &pl, p)`, `pool_live`, `pool_release` : objets d'un type, libérables un par un (liste libre), sur un tas de `std.alloc` | réutiliser : 1 lecture + 1 écriture ; libérer : 4 instructions | idem |
+| `std.rc` | `rc<T>`, `rc<T, shared>`, `rc_new(T, &h)`, `rc_clone(a)`, `rc_drop(a)`, `rc_count(a)` : plusieurs propriétaires, comptés ; les paires inutiles retirées et dites (#99) | `add qword [c], 1` ; `shared` : `lock add`, `lock xadd` ; `rc_ops_per_iter` | `ldr` + `add` + `str` ; `ldadd`, `ldaddl` |
 | `std.epoch` | `Epoch`, `epoch_init(&e, ctx)`, `epoch_register`, `epoch_pin(&e, me)`, `epoch_unpin`, `epoch_retire(&e, me, p, free)`, `epoch_try_advance`, `epoch_flush`, `epoch_pending` : récupération par époques (EBR) pour les structures sans verrou (#96) | épingler : un `xchg` par opération ; ≈ 41 c par opération, un thread seul | `swpal` |
 | `std.rcu` | `Rcu`, `rcu_init`, `rcu_register` (→ numéro), `rcu_quiescent(&r, me)`, `rcu_offline`, `rcu_online`, `rcu_synchronize`, `rcu_period` : RCU à états calmes (QSBR) ; lire : `atomic_load(slot[0], consume)` (#97) | lire : un `mov`, `atomics_per_iter == 0` ; un état calme : `mfence` | `ldr` ; `stlr` + `dmb ish` |
 | `std.hazard` | `Hazard`, `hazard_init(&h, ctx, asym)`, `hazard_register`, `hazard_protect(&h, me, j, &src)` (→ l'adresse protégée), `hazard_protect_asym`, `hazard_clear`, `hazard_retire(&h, me, p, free)`, `hazard_scan`, `hazard_flush`, `hazard_pending` : pointeurs protégés, mémoire en attente bornée ; variante membarrier (#98) | protéger : un `xchg` par pointeur (≈ 20 c) ; variante : un `mov`, un `membarrier` par balayage | `swpal` ; `str` |
