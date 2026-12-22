@@ -12,6 +12,33 @@ datalog invariance
     invariant(L, E) :- convert(E, A), invariant(L, A).
 end
 
+// Les égalités de l'e-graph (#681) : vraies sur les entiers de 8, 16, 32 et 64 bits qui
+// reviennent à zéro (prouvées par Z3 dans tests/test_egraph.py). Pas sous overflow(check).
+equalities arith
+    // l'ordre des opérandes, le groupement
+    `A + B` <=> `B + A`
+    `A * B` <=> `B * A`
+    `A & B` <=> `B & A`
+    `A | B` <=> `B | A`
+    `A ^ B` <=> `B ^ A`
+    `(A + B) + C` <=> `A + (B + C)`
+    `(A * B) * C` <=> `A * (B * C)`
+    // la distributivité
+    `A * (B + C)` <=> `A * B + A * C`
+    // les puissances de deux, et une de plus
+    `A + A` <=> `A << 1`
+    `A * 2` <=> `A << 1`
+    `A * 4` <=> `A << 2`
+    `A * 8` <=> `A << 3`
+    `A * 3` <=> `(A << 1) + A`
+    `A * 5` <=> `(A << 2) + A`
+    `A * 9` <=> `(A << 3) + A`
+    // les neutres
+    `A + 0` => `A`
+    `A * 1` => `A`
+    `A << 0` => `A`
+end
+
 // k * m + 3 dans la boucle, k et m jamais écrits : calculé une fois, avant la boucle.
 rule invariant
     kind "invariant"

@@ -2618,6 +2618,43 @@ des exemples, des bancs, de la std et des sources des tests (chacune lue avec et
 d'expansion). Le temps des deux analyses sur la std passe de 0,78 s à 1,1 s (×1,4, pour un
 budget de ×2).
 
+#### L'e-graph : toutes les formes à la fois (#681)
+
+Appliquer les réécritures une à une pose la question de leur ordre. Un e-graph (`egraph.py`,
+à la manière d'egg) les applique toutes et garde chaque forme équivalente, dans des classes de
+valeurs égales ; reste à choisir la moins coûteuse (l'extraction).
+
+Les égalités s'écrivent dans un fichier de règles, entre accents graves comme les motifs :
+`p => q` (q peut remplacer p), `p <=> q` (dans les deux sens). Celles d'`advise.rules` :
+
+```
+equalities arith
+    `A + B` <=> `B + A`
+    `(A + B) + C` <=> `A + (B + C)`
+    `A * (B + C)` <=> `A * B + A * C`
+    `A * 8` <=> `A << 3`
+    `A * 9` <=> `(A << 3) + A`
+    `A * 1` => `A`
+    ...
+end
+```
+
+- **Un nœud** est une opération (`+ - * & | ^ << >>`, une constante, une variable, une lecture
+  `a[i]`, une conversion) et les classes de ses opérandes. Le reste (un appel, une atomique)
+  est une feuille, gardée entière.
+- **La congruence** : deux nœuds de même opération sur des classes égales sont dans la même
+  classe, rétablie après chaque tour d'unions.
+- **La saturation** : à chaque tour, toutes les égalités sont cherchées dans tout le graphe,
+  puis appliquées ; elle s'arrête quand un tour n'ajoute rien, ou après 8 tours ou 4 000 nœuds.
+  Les constantes se replient tant qu'elles restent dans 0..127 (la même valeur dans tous les
+  types entiers).
+- **Refusé à la lecture** : une métavariable d'un seul côté, un côté qui n'est qu'une
+  métavariable (il s'appliquerait partout), une opération que l'e-graph ne connaît pas.
+- **Prouvé** : les égalités valent sur les entiers qui reviennent à zéro (overflow(wrap), les
+  non signés) ; `tests/test_egraph.py` prouve chacune avec Z3 sur 8, 32 et 64 bits. Une
+  fonction sous `overflow(check)` ne s'en sert pas : une multiplication qui y piège ne piège
+  plus une fois décalée.
+
 ### `cpu-lang profile` : les cycles du programme réel, boucle par boucle
 
 `bench` mesure une boucle avec ses `@data`. `profile` exécute le programme entier, avec ses
@@ -8152,6 +8189,8 @@ src/cpu_lang/
 - [x] Datalog : la propagation des remises à zéro d'arène (`regions._resets`) ; `alias.py`,
   `intervals.py`, `owns.py` examinés : pas de point fixe ou hors du Datalog simple (#680)
 - [ ] Datalog : une analyse de pointeurs (Andersen) pour les pointeurs locaux d'`alias.py`
+- [x] E-graph : saturation par les égalités d'un fichier de règles, congruence, constantes
+  repliées ; chaque égalité d'`advise.rules` prouvée par Z3 (#681)
 - [x] `advise` : trois niveaux, sûre / hypothèse (confirmée par `--apply`) / explication (ce
   que le compilateur fait déjà : la division par une constante) (#10)
 - [x] `advise`, infrastructure : alias (`alias.py` : non / peut / certain, par `noalias`, types

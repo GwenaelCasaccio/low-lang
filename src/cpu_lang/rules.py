@@ -67,7 +67,7 @@ from typing import Any
 from lark import Lark, Token, Transformer
 from lark.exceptions import VisitError
 
-from cpu_lang import cfg, datalog, parser
+from cpu_lang import cfg, datalog, egraph, parser
 from cpu_lang import syntax as s
 
 Env = dict[str, Any]
@@ -191,9 +191,41 @@ class Datalog:
     program: datalog.Program
 
 
-class _Build(Transformer[Token, list[Rule | Datalog]]):
-    def start(self, items: list[Rule | Datalog]) -> list[Rule | Datalog]:
+@dataclass(frozen=True)
+class Equalities:
+    """An `equalities NAME ... end` block of a rule file: the e-graph's equalities."""
+
+    name: str
+    items: list[egraph.Equality]
+
+
+Entry = Rule | Datalog | Equalities
+
+
+class _Build(Transformer[Token, list[Entry]]):
+    def start(self, items: list[Entry]) -> list[Entry]:
         return items
+
+    def equalities(self, items: list[Any]) -> Equalities:
+        name, *eqs = items
+        return Equalities(str(name), eqs)
+
+    def equality(self, items: list[Token]) -> egraph.Equality:
+        left, arrow, right = items
+        text = f"{left[1:-1]} {arrow} {right[1:-1]}"
+        try:
+            lhs, rhs = (egraph.pattern(pattern(str(t)[1:-1]).node) for t in (left, right))
+        except egraph.EGraphError as e:
+            raise RuleError(f"ligne {left.line} : {text} : {e}") from None
+        both = str(arrow) == "<=>"
+        free = egraph.metavariables(rhs) - egraph.metavariables(lhs)
+        if both:
+            free |= egraph.metavariables(lhs) - egraph.metavariables(rhs)
+        if free:
+            raise RuleError(f"ligne {left.line} : {text} : {', '.join(sorted(free))} d'un seul côté")
+        if isinstance(lhs, egraph.PVar) or (both and isinstance(rhs, egraph.PVar)):
+            raise RuleError(f"ligne {left.line} : {text} : un côté seul métavariable s'appliquerait partout")
+        return egraph.Equality(text, lhs, rhs, both)
 
     def datalog(self, items: list[Token]) -> Datalog:
         name, text = items
@@ -320,13 +352,13 @@ def _grammar() -> Lark:
     return Lark(files("cpu_lang").joinpath("rules.lark").read_text(), parser="lalr", lexer="contextual")
 
 
-def _items(text: str) -> list[Rule | Datalog]:
+def _items(text: str) -> list[Entry]:
     try:
         tree = _grammar().parse(text if text.endswith("\n") else text + "\n")
     except Exception as e:
         raise RuleError(f"fichier de règles illisible : {e}") from e
     try:
-        items: list[Rule | Datalog] = _Build().transform(tree)
+        items: list[Entry] = _Build().transform(tree)
     except VisitError as e:
         raise e.orig_exc from None  # a pattern or an expression that does not read
     return items
@@ -340,6 +372,16 @@ def load(text: str) -> dict[str, Rule]:
 def programs(text: str) -> dict[str, datalog.Program]:
     """The Datalog programs of a rule file, by name."""
     return {d.name: d.program for d in _items(text) if isinstance(d, Datalog)}
+
+
+def equalities(text: str) -> dict[str, list[egraph.Equality]]:
+    """The equalities of a rule file, by block."""
+    return {e.name: e.items for e in _items(text) if isinstance(e, Equalities)}
+
+
+@cache
+def equality_file(name: str) -> dict[str, list[egraph.Equality]]:
+    return equalities(files("cpu_lang").joinpath(name).read_text())
 
 
 @cache

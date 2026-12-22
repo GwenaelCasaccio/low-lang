@@ -3,7 +3,11 @@
 // expressions (PY), evaluated with the bound metavariables and the predicates of the library;
 // code patterns and templates are cpu-lang, between backticks.
 
-start: _NL? (rule | datalog)*
+start: _NL? (rule | datalog | equalities)*
+
+// Equalities for the e-graph (egraph.py): `p => q` (q may replace p), `p <=> q` (both ways).
+equalities: "equalities" NAME _NL equality* "end" _NL?
+equality: CODE ARROW CODE _NL
 
 // A Datalog program (datalog.py) the rules query with ask(NAME, facts): its text, up to `end`.
 datalog: "datalog" NAME _NL DATALOG "end" _NL?
@@ -49,6 +53,7 @@ CODE: /`[^`\n]*`/
 DOTS: "..."
 OPTIONAL: "?"
 VALUE: "value"
+ARROW: "<=>" | "=>"
 DATALOG: /(?:(?![\t ]*end[\t ]*(?:\/\/[^\n]*)?\r?\n)[^\n]*\r?\n)+/
 // A Python expression: the rest of the line, up to the next keyword of the clause.
 PY: /(?:(?![\t ]+(?:where|maximal|matching|along|when|indent|to|by|collect)[\t ])(?![\t ]*(?:\|\||\.\.\.|\?))[^\n`])+/
