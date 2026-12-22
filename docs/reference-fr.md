@@ -6383,6 +6383,33 @@ coût par élément, pour le P-core et pour l'E-core**, vérifiés par
       #80) ;
     - `sstack_mark` / `sstack_release` écrits à la main : la fonction gère alors son sommet
       elle-même.
+- **Tableaux sur la pile d'appel** (#373, `examples/stack_arrays.cl`) :
+  `var buf: [T; n] on stack @max(N)` prend n éléments sur la pile d'appel à l'exécution, et les
+  rend au retour de la fonction. `buf` est un `ptr<T>`. C'est l'arène la plus rapide : quelques
+  instructions, sans appel, la mémoire chaude en L1 et dans le TLB.
+  - **Le code** : n > N va au piège (`ja` vers `ud2` ; `b.hi` vers `brk` sur aarch64). Puis
+    `sub rsp, n * size_of(T)`, `and rsp, -64` (le début aligné sur 64 octets, `rsp` toujours
+    aligné sur 16 aux appels), `buf = rsp`. Un n constant donne un seul `sub rsp, k`, et N plus
+    petit que n est une erreur de compilation.
+  - **Le cadre** : `rsp` bouge pendant la fonction. Sur x86-64, `rbp` est donc pris pour toute
+    la fonction : `push rbp`, `mov rbp, rsp` une fois le cadre réservé, puis les variables
+    évincées, les tableaux fixes et les arguments reçus par la pile sont adressés depuis `rbp`.
+    Les arguments sortants restent adressés depuis `rsp`, là où l'appel les attend.
+    `mov rsp, rbp` avant chaque retour rend tout. Plus de zone rouge. Sur aarch64, `x29` tient
+    déjà le cadre : une fonction feuille garde le sien, et `mov sp, x29` ouvre l'épilogue.
+  - **Ce qui le dit** : `cpu-lang check` (« f: rbp pris par le cadre dynamique (tableaux sur la
+    pile, 575 o au plus ; pas de zone rouge) »), `cpu-lang layout` (le cadre en `[rbp + k]`), et
+    les directives `.cfi_def_cfa_register` pour gdb et perf.
+  - **La pile des threads** : l'analyse de `spawn(stack = …)` (#190) compte N éléments, plus 63
+    octets d'alignement.
+  - **Refusé** (une erreur chacun) :
+    - dans une boucle : chaque tour en prendrait plus, rien n'est rendu avant le retour ;
+    - dans une fonction `@inline`, ou recopiée par `inline f(x)` ; dans un `gen fn` ou un
+      `async fn` : le corps part dans une autre fonction ;
+    - avec un `return tail` : l'appelé tournerait sur ce que le saut a rendu ;
+    - un `@max` qui n'est pas une constante.
+  - **Non suivi** : un pointeur vers le tableau qui sortirait de la fonction (comme pour les
+    tableaux locaux fixes, #80).
 
   `bench/sstack.cl`, cycles par requête : prendre un tampon de 8 à 64 octets, y écrire et le
   rendre, 4096 fois.

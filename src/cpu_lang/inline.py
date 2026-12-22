@@ -89,6 +89,10 @@ def _wanted(state: _State, fn: str, mode: str | None, line: int) -> s.Function |
             raise InlineError(f"inline {fn} : fonction externe, pas de corps à recopier", line)
         return None
     if mode == "inline" or (f.inline and mode != "noinline"):
+        if any(isinstance(n, s.Atomic) and n.fn == "stack_alloc" for n in _nodes(f.body)):
+            raise InlineError(
+                f"inline {fn} : ses tableaux sur la pile (on stack) seraient pris chez qui l'appelle", line
+            )
         return f
     return None
 

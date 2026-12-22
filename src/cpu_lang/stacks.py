@@ -6,7 +6,8 @@ call is said to cost less than the thread it runs in.
 
 What a function takes, read from its code: the return address (x86-64), its pushes, its
 `sub rsp, k` / `sub sp, sp, k` / `stp x29, x30, [sp, -k]!`, the red zone below rsp it writes
-(x86-64), then the most any function it calls takes. Unknown when it calls through a pointer,
+(x86-64), the bound of its `on stack @max(N)` arrays (#373), then the most any function it calls
+takes. Unknown when it calls through a pointer,
 calls the libc, or calls itself (directly or not): the size given is then not checked, a warning
 says so; the guard page below the stack still stops an overflow (a SIGSEGV, not a corruption).
 """
@@ -69,9 +70,9 @@ def own_bytes(fn: IrFunction) -> int:
             ops = i.operands
             if i.mnemonic == "stp" and len(ops) == 3 and isinstance(ops[2], MemOp) and ops[2].size == "!":
                 frame += -ops[2].disp
-            elif i.mnemonic == "sub" and ops and isinstance(ops[0], RegOp) and ops[0].name == "xsp":
+            elif i.mnemonic == "sub" and ops and isinstance(ops[0], RegOp) and ops[0].name == "xsp" and not _alloca(i):
                 frame += _imm(ops[-1])
-        return frame
+        return frame + fn.stack_arrays
     total = 8  # the return address the call pushed
     red = 0
     for i in code:
@@ -79,11 +80,16 @@ def own_bytes(fn: IrFunction) -> int:
         if i.mnemonic == "push":
             total += 8
         elif i.mnemonic == "sub" and len(ops) == 2 and isinstance(ops[0], RegOp) and ops[0].name == "rsp":
-            total += _imm(ops[1])
+            total += 0 if _alloca(i) else _imm(ops[1])
         for op in ops:
             if isinstance(op, MemOp) and op.base == "rsp" and op.index is None and op.disp < 0:
                 red = max(red, -op.disp)
-    return total + red
+    return total + red + fn.stack_arrays
+
+
+def _alloca(i: IrInstr) -> bool:
+    """The sub of an `on stack @max(N)` array (#373): counted by its bound, fn.stack_arrays."""
+    return "stack_alloc(" in (i.origin or "")
 
 
 def _callees(fn: IrFunction) -> list[str | None]:

@@ -1026,6 +1026,12 @@ def print_layout(console: Console, program: Program) -> None:
         if st is None or (not st.slots and not st.saved):
             continue
         where = f"cadre : sub rsp, {st.frame}" if st.frame else "zone rouge (128 o sous rsp, sans sub rsp)"
+        base = "rbp" if st.dynamic else "rsp"  # #373: rsp moves under the frame
+        if st.dynamic:
+            where = (f"cadre : sub rsp, {st.frame} · " if st.frame else "") + (
+                f"rbp pris par le cadre dynamique ({st.dynamic} o de tableaux sur la pile au plus, sous rsp ;"
+                " pas de zone rouge)"
+            )
         pushes = f"push {', '.join(st.saved)} · " if st.saved else ""
         t = Table(box=box.SIMPLE_HEAD, padding=(0, 1))
         for col in ("adresse", "nom", "rôle", "type", "octets", "aligné sur"):
@@ -1035,7 +1041,7 @@ def print_layout(console: Console, program: Program) -> None:
             sign = "+" if sl.disp >= 0 else "-"
             role = "variable évincée" if sl.kind == "spill" else "tableau local"
             vector = sl.kind == "array" and sl.type.startswith("[f") and sl.size >= 32 and align < 32
-            t.add_row(Text(f"[rsp {sign} {abs(sl.disp)}]"), sl.name, role, Text(sl.type), str(sl.size),
+            t.add_row(Text(f"[{base} {sign} {abs(sl.disp)}]"), sl.name, role, Text(sl.type), str(sl.size),
                       Text(str(align), style="yellow" if vector else ""))  # fmt: skip
         console.print(Panel(t, title=f"{f.name} · pile : {pushes}{where}", title_align="left"))
         weak = [

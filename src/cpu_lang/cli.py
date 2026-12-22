@@ -219,6 +219,11 @@ def check(file: FileArg, uarch: UarchOpt = None, target: TargetOpt = None, overf
         if f.allocated:
             text = f"  {f.name}: " + ", ".join(f"{v} → {r}" for v, r in f.allocated.items())
             console.print(Text(text, style="dim"))
+        if f.stack_arrays:  # #373: the frame pointer, taken for the whole function
+            fp = "x29 tient le cadre" if f.target == "aarch64" else "rbp pris par le cadre dynamique"
+            red = "" if f.target == "aarch64" else " ; pas de zone rouge"
+            text = f"  {f.name}: {fp} (tableaux sur la pile, {f.stack_arrays} o au plus{red})"
+            console.print(Text(text, style="dim"))
         if f.folded:
             text = f"  {f.name}, pliés dans les adresses : " + ", ".join(f"{v} = {at}" for v, at in f.folded.items())
             console.print(Text(text, style="dim"))

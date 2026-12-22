@@ -655,6 +655,9 @@ class _ToSyntax(Transformer[Token, s.Module]):
             raise ParseError(f"gen fn {name} : écris le type de ce que rend yield, `-> u64`", meta.line, 1)
         if entry:
             _check_entry(str(name), [p for p in params if p is not None], ret, body, meta.line)
+        refused = _stack_arrays(body, inline=inline, gen=gen) if _has_stack_array(body) else None  # #373
+        if refused is not None:
+            raise ParseError(refused[1], refused[0], 1)
         scaled = _scaled(items, meta.line)
         if scaled is not None:  # simulated by default with its largest number of threads
             items = tuple((k, scaled[1][-1] if k == scaled[0] else v) for k, v in items)
@@ -1592,6 +1595,22 @@ class _ToSyntax(Transformer[Token, s.Module]):
             return [decl, s.Assign(s.Name(str(name)), "", init, meta.line)]
         return s.VarDecl(str(name), str(kind), meta.line, str(pin) if pin is not None else None, init)
 
+    def stack_array(self, meta: Meta, ch: list[Any]) -> list[s.Stmt]:
+        """`var buf: [u8; n] on stack @max(N)` (#373): n elements taken on the stack at run time, given
+        back at the return. `buf` is a ptr<u8>; `stack_alloc(n, N)` checks n <= N (the trap
+        otherwise), moves the stack pointer down and aligns it on 64 bytes; the function keeps its
+        frame from rbp (x86-64) or x29 (aarch64), see exprs.stack_alloc and aarch64.stack_alloc."""
+        name, elem, count, most = str(ch[0]), str(ch[1]), ch[2], ch[3]
+        if not isinstance(most, (s.Imm, s.Name)):
+            raise ParseError(f"@max({most}) : une constante, le nombre d'éléments au plus", meta.line, meta.column)
+        out: list[s.Stmt] = [s.VarDecl(name, f"ptr<{elem}>", meta.line)]
+        if not isinstance(count, (s.Imm, s.Name)):  # a variable for it: stack_alloc takes names
+            n = f"_stack_{name}"
+            out.append(s.VarDecl(n, "u64", meta.line, None, count))
+            count = s.Name(n)
+        out.append(s.Assign(s.Name(name), "", s.Atomic("stack_alloc", (count, most)), meta.line))
+        return out
+
     def assign(self, meta: Meta, ch: list[Any]) -> s.Assign:
         return s.Assign(ch[0], "", ch[1], meta.line)
 
@@ -2398,6 +2417,50 @@ def _writes_memory(body: tuple[s.Stmt, ...]) -> str | None:
             if (why := _writes_memory(block)) is not None:
                 return why
     return None
+
+
+def _stack_arrays(
+    body: tuple[s.Stmt, ...], *, inline: bool, gen: object, in_loop: bool = False
+) -> tuple[int, str] | None:
+    """#373: where `on stack @max(N)` cannot go. In a loop, each pass would take more (the arrays are
+    given back at the return only); in an @inline function, a gen fn or an async fn, the body is
+    copied into another (a loop of its caller, a state machine); with a `return tail`, the callee
+    would run on what the jump gave back."""
+    for st in body:
+        if isinstance(st, s.Assign) and isinstance(st.value, s.Atomic) and st.value.fn == "stack_alloc":
+            target = st.target
+            if in_loop:
+                return (
+                    st.line,
+                    f"var {target}: ... on stack : dans une boucle, chaque tour en prendrait plus ; avant elle",
+                )
+            if inline:
+                return st.line, f"var {target}: ... on stack : dans une fonction @inline (recopiée chez qui l'appelle)"
+            if gen is not None:
+                return (
+                    st.line,
+                    f"var {target}: ... on stack : dans un {gen} fn (son corps part dans une autre fonction)",
+                )
+        if isinstance(st, s.Return) and isinstance(st.value, s.FnCall) and st.value.mode == "tail":
+            return st.line, "return tail dans une fonction aux tableaux sur la pile : ils seraient rendus avant l'appel"
+        inner = [getattr(st, a) for a in ("then", "orelse", "body") if isinstance(getattr(st, a, None), tuple)]
+        inner += [arm.body for arm in getattr(st, "arms", ())]
+        loop = isinstance(st, (s.Loop, s.While, s.For, s.ForEach, s.Reduction, s.GenFor))
+        for block in inner:
+            if (why := _stack_arrays(block, inline=inline, gen=gen, in_loop=in_loop or loop)) is not None:
+                return why
+    return None
+
+
+def _has_stack_array(body: tuple[s.Stmt, ...]) -> bool:
+    for st in body:
+        if isinstance(st, s.Assign) and isinstance(st.value, s.Atomic) and st.value.fn == "stack_alloc":
+            return True
+        inner = [getattr(st, a) for a in ("then", "orelse", "body") if isinstance(getattr(st, a, None), tuple)]
+        inner += [arm.body for arm in getattr(st, "arms", ())]
+        if any(_has_stack_array(b) for b in inner):
+            return True
+    return False
 
 
 def _not_in_section(body: tuple[s.Stmt, ...], in_loop: bool = False) -> str | None:

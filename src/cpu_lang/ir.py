@@ -260,6 +260,7 @@ class Frame:
     saved: list[str]  # callee-saved registers pushed at the entry
     frame: int  # sub rsp, frame (0: red zone below rsp)
     slots: list[StackSlot]
+    dynamic: int = 0  # #373: `on stack` arrays below, at most these bytes; the frame from rbp
 
     def alignment(self, disp: int) -> int:
         """Alignment guaranteed for [rsp + disp]: rsp is 8 mod 16 at the entry (the call pushed
@@ -291,6 +292,9 @@ class IrFunction:
     globals: dict[str, Global] = field(default_factory=dict)  # globals of the program (for the interpreter)
     stack: Frame | None = None  # spills and local arrays (cpu-lang layout)
     frame_arrays: tuple[range, ...] = ()  # aarch64: the offsets from x29 of the local arrays
+    # #373: the bytes its `on stack @max(N)` arrays take at most (0: none); the frame then holds
+    # rbp (x86-64) or x29 (aarch64) for the whole function
+    stack_arrays: int = 0
     module: str | None = None  # `import std.mem`: the module it comes from (None: the file itself)
     instance: str | None = None  # `sum(T = f32)`: an instance of a generic (generics.py)
     borrows: tuple[str, ...] = ()  # `dst: mut ptr<f32>`: noalias deduced from the borrow (borrows.py)

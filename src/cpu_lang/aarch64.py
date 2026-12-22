@@ -1248,6 +1248,10 @@ class _Fn:
                 raise UnsupportedError(self.line, "pause() ne rend rien")
             self.emit("yield")
             return
+        if e.fn == "stack_alloc":
+            assert isinstance(result, s.Name)
+            self.stack_alloc(result, e.args[0], e.args[1])
+            return
         if e.fn == "atomic_store" and result is not None:
             raise UnsupportedError(self.line, f"'{e}' : atomic_store ne rend rien")
         if e.fn == "atomic_load" and result is None:
@@ -1323,6 +1327,37 @@ class _Fn:
         if result is not None and dest != home:
             self.store(result.ident, _InReg(dest, kind))
             self.release(_Val(dest, True))
+
+    def stack_alloc(self, result: s.Name, count: s.Expr, most: s.Expr) -> None:
+        """`var buf: [T; n] on stack @max(N)` (#373), as on x86: n > N to the trap, sub sp, sp,
+        n * size_of(T), the start aligned on 64 bytes (and through x16: and cannot read sp),
+        buf = sp. The frame is addressed from x29 already; mov sp, x29 opens the epilogue."""
+        rt = self.types.get(result.ident)
+        if rt is None or not rt.name.startswith("ptr<"):
+            raise UnsupportedError(self.line, f"'{result}' : un ptr<T>")
+        size = ELEM_SIZE.get(rt.name[4:-1], 8)
+        if not isinstance(most, s.Imm):
+            raise UnsupportedError(self.line, f"@max({most}) : une constante, le nombre d'éléments au plus")
+        if isinstance(count, s.Imm):
+            if count.value > most.value:
+                raise UnsupportedError(self.line, f"{count.value} éléments, plus que @max({most.value})")
+            self.constant(count.value * size, SCRATCH)
+        else:
+            n = self.value(count, U64)
+            self.constant(most.value, SCRATCH)
+            self.emit("cmp", RegOp(n.reg), RegOp(SCRATCH))
+            self.trap("hi")  # more than @max: the stack would go past what was counted
+            if size & (size - 1) == 0:
+                self.emit("lsl", RegOp(SCRATCH), RegOp(n.reg), ImmOp(size.bit_length() - 1))
+            else:
+                self.constant(size, SCRATCH)
+                self.emit("mul", RegOp(SCRATCH), RegOp(n.reg), RegOp(SCRATCH))
+            self.release(n)
+        self.emit("sub", RegOp("xsp"), RegOp("xsp"), RegOp(SCRATCH))
+        self.emit("mov", RegOp(SCRATCH), RegOp("xsp"))
+        self.emit("and", RegOp(SCRATCH), RegOp(SCRATCH), ImmOp(-64))
+        self.emit("mov", RegOp("xsp"), RegOp(SCRATCH))
+        self.store(result.ident, _InReg(SCRATCH, rt))
 
     def overflow(self, items: tuple[s.Expr, ...], fn: str, lhs: s.Expr, rhs: s.Expr) -> None:
         """r, o = add_overflow(a, b). adds / subs write the flags (add / sub do not): then
@@ -2636,7 +2671,8 @@ def lower(
     for line, msg in _check_in_register(f, fn):
         raise UnsupportedError(line, msg)
     frame = (end + 15) // 16 * 16
-    if fn.leaf and not f.entry and end == 16:  # nothing in the frame, x30 never written: no frame
+    dynamic = exprs.stack_allocs(f)  # #373: sp moves under x29, the frame stays
+    if fn.leaf and not f.entry and end == 16 and not dynamic:  # nothing in the frame, x30 never written: no frame
         frame = 0
     body = fn.out
     # the prologue: the frame record (x29, x30), then the callee-saved registers it uses
@@ -2687,6 +2723,10 @@ def lower(
     fn.block(f.body)
     fn.place(f".L{f.name}_ret")
     fn.line, fn.origin = f.line, ""
+    if dynamic:  # the arrays on the stack given back: sp where the prologue left it
+        fn.origin = f"cadre dynamique (tableaux sur la pile, {dynamic} o au plus) : sp revient à x29"
+        fn.emit("mov", RegOp("xsp"), RegOp("x29"))
+        fn.origin = ""
     for regs, at in saves:
         fn.emit("ldp" if len(regs) == 2 else "ldr", *(RegOp(r) for r in regs), MemOp("xsp", None, disp=at))
     if frame == 0:
@@ -2728,6 +2768,7 @@ def lower(
     ir.allocated = {v: (_lanes(h, fn.types[v]) if _is_vec(fn.types[v]) else _view(h, fn.types[v]))
                     if isinstance(h, str) else f"[x29, #{fn.slot(h)}]" for v, h in fn.homes.items()}  # fmt: skip
     ir.allocated |= {a: f"[x29, #{at}]" for a, at in fn.array_at.items()}
+    ir.stack_arrays = dynamic
     ir.frame_arrays = tuple(
         range(at, at + ELEM_SIZE[e] * n) for a, at in fn.array_at.items() for e, n in [fn.arrays[a]]
     )

@@ -250,6 +250,7 @@ return_stmt: "return" [expr] _NL
 TAIL.2: /tail(?=[ \t]+[A-Za-z_])/
 
 var_decl: "var" NAME ":" kind ["in" NAME] ["=" value] _NL   // var i: rax | var s: f32x8 [in ymm0] [= 0]
+        | "var" NAME ":" "[" kind ";" expr "]" "on" "stack" "@max" "(" expr ")" _NL -> stack_array  // #373
 
 // Expressions: lowered to instructions by fixed rules, shown next to the source.
 assign: lvalue "=" value _NL          -> assign
