@@ -359,6 +359,12 @@ def _print_scope_checks(checks: list[mpmd.ScopeCheck], ua: Uarch, name: str = ""
                                  (f"  ({c.received} lignes reçues)" if e.per else "", "dim"))  # fmt: skip
             failed |= not c.ok
         console.print(line)
+        if c.value is not None and not c.ok:
+            for x in c.found[:8]:  # #93: the races, the locks taken in both orders
+                what = "course" if e.metric == "races" else "verrous pris dans les deux ordres"
+                console.print(f"    {what} : {x}", style="red")
+            if len(c.found) > 8:
+                console.print(f"    ... et {len(c.found) - 8} autres", style="red")
     return failed
 
 
@@ -479,7 +485,9 @@ def _check_scope_contracts(program: Program, ua: Uarch) -> bool:
     for fn in (f for f in program.functions if f.scopes and f.module is None):
         try:
             with console.status(f"co-simulation de {fn.name} (contrats des scopes)..."):
-                together = mpmd.simulate(program, fn, dict(fn.data), ua, bench_mod.mpmd_cores(ua))
+                together = mpmd.simulate(
+                    program, fn, dict(fn.data), ua, bench_mod.mpmd_cores(ua), races=mpmd.wants_races(fn)
+                )
         except mpmd.MpmdError as e:
             err.print(f"[bold red]erreur:[/] {fn.name} : {escape(str(e))}")
             failed = True
@@ -631,7 +639,9 @@ def sim(  # noqa: PLR0917 - typer maps parameters to CLI options
                 data_of = {**cfn.data, **{k: v for k, v in values.items() if k.removesuffix(".offset") in cfn.params}}
                 try:
                     with console.status(f"simulation de {fn.name} et de ses threads ({core.key})..."):
-                        together = mpmd.simulate(whole, cfn, data_of, core, bench_mod.mpmd_cores(core))
+                        together = mpmd.simulate(
+                            whole, cfn, data_of, core, bench_mod.mpmd_cores(core), races=mpmd.wants_races(cfn)
+                        )
                 except mpmd.MpmdError as e:
                     err.print(f"[bold red]erreur:[/] {fn.name} : {escape(str(e))}")
                     failed = True

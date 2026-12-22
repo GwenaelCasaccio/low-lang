@@ -1352,6 +1352,43 @@ Both tests pass on the machine. Under `cpu-lang test --helgrind`:
 Helgrind also reports two locks taken in both orders, even by a single thread: the deadlock
 that two threads would hit. DRD sees races but not lock order. Both run on x86-64 only.
 
+## Races in the whole program: `@expect(races == 0)`
+
+The co-simulation that runs a function and its threads together can also follow what orders
+them: spawns, joins, atomics, wakes. Written before a `scope`, `@expect(races == 0)` asks it to
+count the races of the whole run, and `@expect(lock_cycles == 0)` the locks taken in both orders:
+
+```cl
+import std.thread
+
+fn add(m: ptr<u64>, c: ptr<u64>, n: u64) {
+    for (var i: u64 = 0; i < n; i += 1) {
+        c[0] = c[0] + 1                 // no lock around it
+    }
+}
+
+@data(n = 30)
+fn by_2(m: ptr<u64>, c: ptr<u64>, n: u64) -> u64 {
+    c[0] = 0
+    @expect(races == 0)
+    scope {
+        spawn(stack = 16384) add(m, c, n)
+        spawn(stack = 16384) add(m, c, n)
+    }
+    return c[0]
+}
+```
+
+`cpu-lang sim` (and `cpu-lang test`, which then fails) reports:
+
+```text
+✘ ligne 12 : @expect(races == 0) (golden_cove) : 1
+    course : ligne 5 et ligne 5 (écriture / lecture)
+```
+
+Wrap the increment in `lock(m[0]) { }`, or make it an `atomic_add`, and the contract holds. The
+check sees one simulated schedule, at compile time; `--helgrind` checks the real binary.
+
 ## Summary
 
 - `atomic_add`, `cas`, `atomic_swap`, `atomic_load`, `atomic_store`, `fence`: one instruction each,

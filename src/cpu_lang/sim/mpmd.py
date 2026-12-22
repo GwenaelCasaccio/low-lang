@@ -29,12 +29,14 @@ from cpu_lang import isa
 from cpu_lang.ir import IrFunction, IrInstr, LabelOp, Program, RegOp
 from cpu_lang.sim.cache import LINE, Coherence
 from cpu_lang.sim.code import is_indirect_call
+from cpu_lang.sim.hb import Detector, LockCycle, Race
 from cpu_lang.sim.interp import MASK, STACK_TOP, TLS_BASE, TLS_STRIDE, InterpError, _label, _Machine, setup
 from cpu_lang.sim.lower import LoweredInstr, lower_body
-from cpu_lang.sim.memory import STACK_FLOOR, is_locked
+from cpu_lang.sim.memory import STACK_FLOOR, is_atomic, is_locked
 from cpu_lang.syntax import Expect
 from cpu_lang.uarch.model import Uarch
 
+RACE_METRICS = ("races", "lock_cycles")  # #93: counted when a scope's contract asks for them
 STD = ("thread_make", "thread_start", "thread_pin", "thread_join_all", "wait", "wake")
 SPAWN_BASE = 0x7E00_0000_0000  # the blocks thread_make gives (the real ones: mmap)
 BLOCK = 0x1000
@@ -99,6 +101,9 @@ class MpmdReport:
     # each scope (#596), by the line of its join (its closing brace): the lines its threads received
     scopes: dict[int, int] = field(default_factory=dict)
     result: int | None = None  # what the function returned (rax / x0), None: unknown
+    # #93 (hb.py), when asked: the accesses nothing orders, the locks taken in both orders
+    races: list[Race] = field(default_factory=list)
+    lock_cycles: list[LockCycle] = field(default_factory=list)
 
     @property
     def cycles(self) -> float:
@@ -199,6 +204,7 @@ class _Thread:
             half = self.asked
             self.asked = False
             atomic = instr.atomic or is_locked(instr)
+            cell = self._ordered(instr) if self.sim.hb is not None else None
             fetched = False
             counted = False
             for address, size, store in self.machine.accesses_of(instr):
@@ -238,6 +244,8 @@ class _Thread:
             if m in PAUSES and self.sim.schedule is not None:
                 self.sim.schedule.spun(self.sim.threads.index(self))
             self.machine.execute(instr)
+            if cell is not None and self.sim.hb is not None:
+                self.sim.hb.published(self.core, cell)
         self.clock = before + cost + waited
         for line in held:
             self.sim.line_free[line] = max(self.sim.line_free.get(line, 0.0), self.clock)
@@ -245,6 +253,25 @@ class _Thread:
         self.run.mark(before, before + cost, "run")
         self.run.mark(before + cost, self.clock, "line")
         self.pc = nxt
+
+    def _ordered(self, instr: IrInstr) -> int | None:
+        """#93: instr's accesses, against what the others did (hb.py); its lock taken or given.
+        Returns the cell of an atomic (it publishes there once it ran)."""
+        hb = self.sim.hb
+        assert hb is not None
+        accesses = self.machine.accesses_of(instr)
+        atomic = is_atomic(instr)
+        if atomic and accesses:
+            hb.atomic(self.core, accesses[0][0])
+        if instr.section == "acquire" and accesses:
+            hb.take(self.core, accesses[0][0], instr.line)
+        elif instr.section == "release":
+            hb.give(self.core)
+        for address, size, store in accesses:
+            if self.core and self._own(address):
+                continue  # a thread's stack is its own (the calling one's: its arrays are shared)
+            hb.access(self.core, address, size, store, atomic, instr.line)
+        return accesses[0][0] if atomic and accesses else None
 
     def _own(self, address: int) -> bool:
         """#610: an address of its own stack, out of the coherence. Thread k's stack is below the
@@ -314,6 +341,7 @@ class _Sim:
         self.copies: dict[int, set[int]] = {}
         self.scopes: dict[int, int] = {}  # join line -> lines received by the threads it joined (#596)
         self.schedule: Scheduler | None = None
+        self.hb: Detector | None = None  # #93: races and lock order, when a contract asks
 
     def std(self, t: _Thread, name: str, line: int = 0) -> None:
         """A call into std.thread, done here: the kernel's time added to the thread's clock."""
@@ -343,6 +371,8 @@ class _Sim:
             m.write(RegOp(RESULT[target]), arg[0] or 0)
         else:  # thread_join_all: called once all of them ended (_Thread.blocked)
             self.scopes[line] = self.scopes.get(line, 0) + sum(c.run.transfers for c in t.children)
+            if self.hb is not None:
+                self.hb.joined(t.core, [c.core for c in t.children])
             ended = max((c.run.end for c in t.children), default=t.clock)
             wait = max(0.0, ended - t.clock)
             t.run.joined += wait
@@ -367,6 +397,8 @@ class _Sim:
         t.clock += t.ua.futex_wake_cycles
         sleepers = [s for s in self.threads if s.asleep == cell]
         woken = sleepers[: value or 0]
+        if self.hb is not None:
+            self.hb.woke(t.core, [s.core for s in woken])
         for s in woken:
             back = max(s.clock, t.clock + s.ua.wake_latency)
             s.run.slept += back - s.clock
@@ -393,6 +425,8 @@ class _Sim:
             else:
                 machine.regs[reg] = value & MASK
         child = _Thread(self, machine, entry, clock, ua)
+        if self.hb is not None:
+            self.hb.start(parent.core)
         self.threads.append(child)
         return child
 
@@ -428,10 +462,12 @@ def simulate(  # noqa: PLR0917 - the five of before, then the two of #208
     uas: dict[int, Uarch] | None = None,
     schedule: Scheduler | None = None,
     max_steps: int | None = None,
+    *,
+    races: bool = False,
 ) -> MpmdReport:
     """fn and the threads it spawns, together, from its entry to its return. uas: the core of a
     thread pinned to a kind (1: P-core, 2: E-core), the default one otherwise. schedule: who runs
-    next (pct.py), else the earliest clock."""
+    next (pct.py), else the earliest clock. races: also the races and lock cycles (hb.py, #93)."""
     regs, buffers = setup(fn, data)
     if fn.target == "aarch64":
         from cpu_lang.sim.interp_a64 import A64Machine  # noqa: PLC0415 - it builds on _Machine
@@ -447,6 +483,9 @@ def simulate(  # noqa: PLR0917 - the five of before, then the two of #208
             machine.regs[reg] = value
     sim = _Sim(program, uas or {}, default)
     sim.schedule = schedule
+    if races:
+        sim.hb = Detector()
+        sim.hb.start(None)
     limit = MAX_STEPS if max_steps is None else max_steps
     main = _Thread(sim, machine, fn.name, 0.0, default)
     sim.threads.append(main)
@@ -468,7 +507,15 @@ def simulate(  # noqa: PLR0917 - the five of before, then the two of #208
         raise MpmdError(str(e)) from e
     reg = RESULT[program.target]
     result = None if reg in machine.unknown else machine.regs.get(reg)
-    return MpmdReport(fn.name, [t.run for t in sim.threads], steps, machine.stack, sim.scopes, result)
+    report = MpmdReport(fn.name, [t.run for t in sim.threads], steps, machine.stack, sim.scopes, result)
+    if sim.hb is not None:
+        report.races, report.lock_cycles = sim.hb.found, sim.hb.cycles()
+    return report
+
+
+def wants_races(fn: IrFunction) -> bool:
+    """A contract of fn's scopes counts races or lock cycles (#93)."""
+    return any(e.metric in RACE_METRICS for _, e in fn.scopes)
 
 
 @dataclass(frozen=True)
@@ -478,12 +525,15 @@ class ScopeCheck:
     contract: Expect
     value: float | None  # None: the scope was not reached
     received: int  # lines its threads received, in all
+    found: tuple[str, ...] = ()  # #93: the races or lock cycles counted
 
     @property
     def ok(self) -> bool:
         if self.value is None:
             return False
         e = self.contract
+        if e.op == "==":
+            return self.value == e.value
         return self.value <= e.value if e.op == "<=" else self.value < e.value
 
 
@@ -499,6 +549,10 @@ def check_scopes(fn: IrFunction, report: MpmdReport, ua: Uarch, data: dict[str, 
             out.append(ScopeCheck(e, None, 0))
             continue
         received = report.scopes[end]
+        if e.metric in RACE_METRICS:  # the whole co-simulation's: the program's (#93)
+            found = report.races if e.metric == "races" else report.lock_cycles
+            out.append(ScopeCheck(e, float(len(found)), received, tuple(str(x) for x in found)))
+            continue
         by = 1
         if e.per:
             by = int(e.per) if e.per.isdigit() else values.get(e.per, 0)
