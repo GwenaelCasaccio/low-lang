@@ -18,6 +18,11 @@ written; the simulator then judges them, as it judges every rewrite. A form is n
 schedule: what the code generator does with it (an `lea` for x + y * 4, a register more) is
 not in this cost.
 
+Two more constraints when the caller asks (#682). carried, the variable the value goes back to
+in a loop: d_c >= d_operand + latency of the node chosen, from that variable, and T >= d_root.
+registers: at most R values computed. Each form says what bounds it, the constraints it meets
+with no slack (Choice.bounds): recomputed on the form, since an integer program has no dual.
+
 The solver is HiGHS, from the optional `solve` extra (uv sync --extra solve); without it,
 extract raises SolverMissingError and its callers say so.
 """
@@ -36,7 +41,11 @@ from cpu_lang.uarch import costs
 from cpu_lang.uarch.model import Uarch
 
 MNEMONICS = {"+": "add", "-": "sub", "&": "and", "|": "or", "^": "xor", "*": "imul", "<<": "shl", ">>": "shr"}
+A64 = {"+": "add", "-": "sub", "&": "and", "|": "orr", "^": "eor", "*": "mul", "<<": "lsl", ">>": "lsr"}
+SECONDS = 10.0  # the solver's time for one extraction
+FEASIBLE = 2  # HiGHS's kSolutionStatusFeasible: a solution, maybe not the best
 IMMEDIATE = 1 << 31  # an immediate operand of x86 arithmetic: a signed 32-bit value
+A64_IMMEDIATE = 1 << 12  # add, sub: 12 bits; shifts: their amount; and, orr, eor: a run of ones
 
 
 class SolverMissingError(Exception):
@@ -51,14 +60,31 @@ class NodeCost:
     instr: str  # what it becomes: "imul r, r, imm", "load", "" (nothing: a register, an immediate)
 
 
+@dataclass(frozen=True)
+class Bound:
+    """A constraint the chosen form meets with no slack: what limits it."""
+
+    kind: str  # "ports", "dépendance", "registres"
+    text: str  # « le port p1 sature : 3 uops par évaluation »
+
+
 @dataclass
 class Choice:
     expr: object
     nodes: dict[int, ENode]  # class -> its chosen node (those the form reads)
-    cycles: float  # T: what the ports need per evaluation
+    cycles: float  # T: the cycles per evaluation, the most the ports or the carried chain need
     uops: int
-    saturated: frozenset[int]  # the port set that gives T (port_bound's)
+    saturated: frozenset[int]  # the port set that gives the ports' bound (port_bound's)
     load: float  # the uops on it
+    ports: float = 0.0  # the ports' bound alone
+    latency: int | None = None  # the carried chain's latency (None: no carried variable)
+    computed: int = 0  # the values the form computes: each in a register at some point
+    bounds: tuple[Bound, ...] = ()  # the tight constraints, the reason for T
+    proven: bool = True  # False: out of time, the best found, maybe not the cheapest
+
+    @property
+    def explanation(self) -> str:
+        return " ; ".join(b.text for b in self.bounds)
 
 
 @dataclass
@@ -70,14 +96,39 @@ class Extraction:
     constraints: int = 0
 
 
-def _cost(ua: Uarch, mnemonic: str, imm: int | None) -> NodeCost:
-    """The cost the simulator gives `mnemonic rax, rcx` (or `rax, imm`): measured first."""
-    second = ImmOp(imm) if imm is not None else RegOp("rcx")
-    shape = ("rri" if mnemonic == "imul" else "ri") if imm is not None else "rr"
-    instr = IrInstr(mnemonic, (RegOp("rax"), second), 0, "")
-    cost = costs.lookup(ua, instr, shape) or costs.lookup(ua, IrInstr("add", (RegOp("rax"), RegOp("rcx")), 0, ""), "rr")
+def _cost(ua: Uarch, head: str, imm: int | None) -> NodeCost:
+    """The cost the simulator gives the instruction of an operator: `imul rax, rcx` (or with an
+    immediate) on x86, `mul x0, x1, x2` on aarch64; measured first."""
+    if ua.isa == "aarch64":
+        mnemonic, shape = A64[head], "rri" if imm is not None else "rrr"
+        ops: tuple[RegOp | ImmOp, ...] = (RegOp("x0"), RegOp("x1"), ImmOp(imm) if imm is not None else RegOp("x2"))
+        plain = IrInstr("add", (RegOp("x0"), RegOp("x1"), RegOp("x2")), 0, ""), "rrr"
+    else:
+        mnemonic = MNEMONICS[head]
+        shape = ("rri" if mnemonic == "imul" else "ri") if imm is not None else "rr"
+        ops = (RegOp("rax"), ImmOp(imm) if imm is not None else RegOp("rcx"))
+        plain = IrInstr("add", (RegOp("rax"), RegOp("rcx")), 0, ""), "rr"
+    cost = costs.lookup(ua, IrInstr(mnemonic, ops, 0, ""), shape) or costs.lookup(ua, *plain)
     assert cost is not None, (ua.name, mnemonic)
     return NodeCost(cost.ports, cost.latency, f"{mnemonic} {shape}")
+
+
+def _mov(ua: Uarch) -> NodeCost:
+    """A constant put in a register: `mov rax, imm`, `mov x0, imm`."""
+    reg = RegOp("x0" if ua.isa == "aarch64" else "rax")
+    cost = costs.lookup(ua, IrInstr("mov", (reg, ImmOp(1)), 0, ""), "ri")
+    return NodeCost(cost.ports if cost else (), cost.latency if cost else 0, "mov ri")
+
+
+def _immediate(ua: Uarch, head: str, value: int) -> bool:
+    """Can the instruction of head take value as its immediate operand (its second one)?"""
+    if ua.isa != "aarch64":
+        return 0 <= value < IMMEDIATE
+    if head in ("+", "-", "<<", ">>"):
+        return 0 <= value < A64_IMMEDIATE
+    if head in ("&", "|", "^"):  # a bitmask immediate: one run of ones, shifted
+        return value > 0 and ((value >> ((value & -value).bit_length() - 1)) + 1).bit_count() == 1
+    return False  # mul: no immediate
 
 
 def node_cost(g: EGraph, n: ENode, ua: Uarch) -> NodeCost:
@@ -89,13 +140,21 @@ def node_cost(g: EGraph, n: ENode, ua: Uarch) -> NodeCost:
     if head == "index":
         return NodeCost((ua.load_ports,), ua.load_latency_gpr, "load")
     if head in MNEMONICS and len(kids) == 2:
-        const = g.constant(kids[1])
-        if const is None and head in ("+", "*", "&", "|", "^"):
-            const = g.constant(kids[0])  # commutative: the immediate may come first
-        return _cost(ua, MNEMONICS[str(head)], const if const is not None and 0 <= const < IMMEDIATE else None)
-    if head == "convert":
-        return _cost(ua, "movzx", None)
-    return _cost(ua, "add", None)  # a leaf: the same in every form
+        left, right = g.constant(kids[0]), g.constant(kids[1])
+        imm = right if right is not None and _immediate(ua, str(head), right) else None
+        cost = _cost(ua, str(head), imm)
+        # a constant that is not the immediate is put in a register first: `1 + x` is
+        # `mov r, 1; add r, x` (the code generator keeps the order written)
+        movs = (left is not None) + (right is not None and imm is None)
+        if movs:
+            mov = _mov(ua)
+            return NodeCost(cost.uops + mov.uops * movs, cost.latency, cost.instr + " + mov" * movs)  # off the chain
+        return cost
+    if head == "convert" and ua.isa != "aarch64":
+        instr = IrInstr("movzx", (RegOp("eax"), RegOp("cl")), 0, "")
+        if (found := costs.lookup(ua, instr, "rr")) is not None:
+            return NodeCost(found.ports, found.latency, "movzx rr")
+    return _cost(ua, "+", None)  # a conversion on aarch64, anything else: an ALU uop, the same in every form
 
 
 def _reachable(g: EGraph, root: int) -> list[int]:
@@ -130,8 +189,21 @@ def _unions(sets: list[frozenset[int]]) -> list[frozenset[int]]:
     return sorted(out, key=lambda x: (len(x), sorted(x)))
 
 
-def extract(g: EGraph, root: int, ua: Uarch, k: int = 1) -> Extraction:
-    """The k cheapest forms of the root class (fewer if there are fewer)."""
+def extract(
+    g: EGraph,
+    root: int,
+    ua: Uarch,
+    k: int = 1,
+    *,
+    carried: str | None = None,
+    registers: int | None = None,
+    seconds: float = SECONDS,
+) -> Extraction:
+    """The k cheapest forms of the root class (fewer if there are fewer). carried: the variable
+    the value goes back to (`x = x * 3 + 1` in a loop): T is at least the latency from it to the
+    root. registers: at most that many values computed (each needs a register at some point).
+    seconds: the solver's time for all k; past it, the best form found so far, not proven the
+    cheapest (Choice.proven), and no more forms."""
     try:
         import highspy  # noqa: PLC0415  (optional: the solve extra)
     except ImportError:
@@ -142,6 +214,7 @@ def extract(g: EGraph, root: int, ua: Uarch, k: int = 1) -> Extraction:
     order = {c: i for i, c in enumerate(classes)}
     h = highspy.Highs()  # type: ignore[no-untyped-call]
     h.setOptionValue("output_flag", False)
+    h.setOptionValue("time_limit", seconds)
     nodes: list[tuple[int, ENode, NodeCost]] = []
     for c in classes:
         for n in sorted(g.nodes[c], key=repr):
@@ -162,6 +235,24 @@ def extract(g: EGraph, root: int, ua: Uarch, k: int = 1) -> Extraction:
             h.addConstr(t[order[c]] - t[order[kid]] + big * (1 - x[i]) >= 1)
             rows += 2
     cycles = h.addVariable(lb=0, ub=highspy.kHighsInf)
+    source = _carried(g, carried)
+    path = _on_path(g, classes, source)
+    if source is not None and root in path:  # T >= d_root, d_c >= d_kid + latency of the node chosen
+        most = sum(max((cost.latency for c2, _, cost in nodes if c2 == c), default=0) for c in classes) + 1
+        d = {c: h.addVariable(lb=0, ub=0 if c == source else most) for c in path}
+        for i, (c, n, cost) in enumerate(nodes):
+            if c == source or c not in path:
+                continue
+            for kid in {g.find(kid) for kid in n[1]} & path:
+                h.addConstr(d[c] - d[kid] - most * x[i] >= cost.latency - most)
+                rows += 1
+        h.addConstr(cycles - d[root] >= 0)
+        rows += 1
+    if registers is not None:
+        computed = [x[i] for i, (_, _, cost) in enumerate(nodes) if cost.uops]
+        if computed:
+            h.addConstr(sum(computed, start=0 * x[0]) <= registers)
+            rows += 1
     port_sets = sorted({p for _, _, cost in nodes for p in cost.uops if p}, key=sorted)
     for subset in _unions(port_sets):
         terms = [(i, sum(1 for p in cost.uops if p and p <= subset)) for i, (_, _, cost) in enumerate(nodes)]
@@ -174,12 +265,15 @@ def extract(g: EGraph, root: int, ua: Uarch, k: int = 1) -> Extraction:
     out = Extraction(variables=len(x) + len(t) + 1, constraints=rows + 1)
     seen: set[str] = set()
     for _ in range(8 * k):  # forms that differ only by the order of operands count once
-        if h.getModelStatus() != highspy.HighsModelStatus.kOptimal:
-            out.status = out.status or h.modelStatusToString(h.getModelStatus())
+        status = h.getModelStatus()
+        found = status == highspy.HighsModelStatus.kTimeLimit and h.getInfo().primal_solution_status == FEASIBLE
+        if status != highspy.HighsModelStatus.kOptimal and not found:
+            out.status = out.status or h.modelStatusToString(status)
             break
-        out.status = "Optimal"
+        out.status = out.status if out.status not in ("", "Optimal") else h.modelStatusToString(status)
         chosen = {c: nodes[i][1] for c in classes for i in by_class[c] if h.val(x[i]) > 0.5}
-        choice = _choice(g, root, chosen, ua)
+        choice = _choice(g, root, chosen, ua, carried=carried, registers=registers)
+        choice.proven = not found
         if (key := canonical(choice.expr)) not in seen:
             seen.add(key)
             out.choices.append(choice)
@@ -187,6 +281,9 @@ def extract(g: EGraph, root: int, ua: Uarch, k: int = 1) -> Extraction:
             break
         used = [i for i, (c, n, _) in enumerate(nodes) if choice.nodes.get(c) == n]
         h.addConstr(sum((x[i] for i in used), start=0 * x[0]) <= len(used) - 1)  # another form
+        if found or (left := start + seconds - time.perf_counter()) <= 0:
+            break  # out of time: what was found
+        h.setOptionValue("time_limit", left)
         h.run()
     out.seconds = time.perf_counter() - start
     return out
@@ -224,7 +321,41 @@ def canonical(e: object) -> str:
     return str(e)
 
 
-def _choice(g: EGraph, root: int, chosen: dict[int, ENode], ua: Uarch) -> Choice:
+def _carried(g: EGraph, name: str | None) -> int | None:
+    """The class of the variable `name`, if the e-graph reads it."""
+    if name is None:
+        return None
+    c = g.memo.get((("name", name), ()))
+    return None if c is None else g.find(c)
+
+
+def _on_path(g: EGraph, classes: list[int], source: int | None) -> set[int]:
+    """The classes with a form that reads source: those a carried chain can go through."""
+    if source is None:
+        return set()
+    path = {source}
+    grown = True
+    while grown:
+        grown = False
+        for c in classes:
+            if c not in path and any(g.find(kid) in path for _, kids in g.nodes[c] for kid in kids):
+                path.add(c)
+                grown = True
+    return path
+
+
+def _choice(
+    g: EGraph,
+    root: int,
+    chosen: dict[int, ENode],
+    ua: Uarch,
+    *,
+    carried: str | None = None,
+    registers: int | None = None,
+) -> Choice:
+    """The form of the chosen nodes, its costs, and the constraints it meets with no slack:
+    recomputed on the form itself, the certificate of the solution (an integer program has no
+    dual to read: the bounds are the cost terms equal to T)."""
     nodes: dict[int, ENode] = {}
 
     def build(c: int) -> object:
@@ -234,6 +365,81 @@ def _choice(g: EGraph, root: int, chosen: dict[int, ENode], ua: Uarch) -> Choice
         return egraph.to_expr(n[0], [build(kid) for kid in n[1]])
 
     expr = build(root)
-    costs = [node_cost(g, n, ua) for n in nodes.values()]
-    cycles, saturated, load = port_pressure(costs)
-    return Choice(expr, nodes, cycles, sum(len(c.uops) for c in costs), saturated, load)
+    by_node = {c: node_cost(g, n, ua) for c, n in nodes.items()}
+    costs = list(by_node.values())
+    ports, saturated, load = port_pressure(costs)
+    source = _carried(g, carried)
+
+    def chain(c: int) -> int | None:
+        if c == source:
+            return 0
+        reached = [got for kid in nodes[c][1] if (got := chain(g.find(kid))) is not None]
+        return max(reached) + by_node[c].latency if reached else None
+
+    latency = chain(g.find(root)) if source is not None else None
+    computed = sum(1 for cost in costs if cost.uops)
+    uops = sum(len(c.uops) for c in costs)
+    cycles, bounds = _bounds(ua, ports, saturated, load, latency, computed, carried, registers)
+    return Choice(expr, nodes, cycles, uops, saturated, load, ports, latency, computed, bounds)
+
+
+def written(e: object, ua: Uarch, carried: str | None = None, registers: int | None = None) -> Choice:
+    """The costs of e as written: an operand written twice computed twice (tree_costs), the
+    chain from carried through the operands that read it; with the bounds it meets."""
+
+    def chain(x: object) -> int | None:
+        if isinstance(x, s.Name) and x.ident == carried:
+            return 0
+        op, kids = egraph.operation(x)
+        reached = [got for kid in kids if (got := chain(kid)) is not None]
+        if not reached:
+            return None
+        g = EGraph()
+        return max(reached) + node_cost(g, (op, tuple(g.add_expr(k) for k in kids)), ua).latency
+
+    costs = tree_costs(e, ua)
+    ports, saturated, load = port_pressure(costs)
+    latency = chain(e) if carried is not None else None
+    computed = sum(1 for cost in costs if cost.uops)
+    cycles, bounds = _bounds(ua, ports, saturated, load, latency, computed, carried, registers)
+    uops = sum(len(c.uops) for c in costs)
+    return Choice(e, {}, cycles, uops, saturated, load, ports, latency, computed, bounds)
+
+
+def cycles_text(value: float) -> str:
+    """0.667 cycle, 2 cycles."""
+    return f"{value:.3g} cycle{'s' if value >= 2 else ''}"
+
+
+def _bounds(  # noqa: PLR0917 (the terms of the cost, each named)
+    ua: Uarch,
+    ports: float,
+    saturated: frozenset[int],
+    load: float,
+    latency: int | None,
+    computed: int,
+    carried: str | None,
+    registers: int | None,
+) -> tuple[float, tuple[Bound, ...]]:
+    """T, the most of the terms, and the constraints that reach it, said in words."""
+    cycles = max(ports, float(latency or 0))
+    bounds: list[Bound] = []
+    if saturated and abs(ports - cycles) < 1e-9:
+        names = ", ".join(ua.port_name(p) for p in sorted(saturated))
+        uops_on = f"{load:g} uop{'s' if load > 1 else ''}"
+        if len(saturated) == 1:
+            text = f"le port {names} sature : {uops_on} par évaluation"
+        else:
+            spread = f"{len(saturated)} ports, {cycles_text(ports)} par évaluation"
+            text = f"les ports {names} saturent : {uops_on} pour {spread}"
+        bounds.append(Bound("ports", text))
+    if latency and abs(latency - cycles) < 1e-9:
+        unit = "cycles" if latency > 1 else "cycle"
+        bounds.append(
+            Bound("dépendance", f"la chaîne portée par {carried} sature : {latency} {unit} de latence par évaluation")
+        )
+    if registers is not None and computed >= registers:
+        bounds.append(
+            Bound("registres", f"les registres saturent : {computed} valeurs calculées pour {registers} registres")
+        )
+    return cycles, tuple(bounds)

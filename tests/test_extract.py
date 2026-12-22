@@ -3,22 +3,23 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Any
 
 import pytest
 
 from cpu_lang import egraph, extract, rules
-from cpu_lang.uarch import GOLDEN_COVE, GRACEMONT
+from cpu_lang.uarch import GOLDEN_COVE, GRACEMONT, NEOVERSE_N2, Uarch
 
 pytest.importorskip("highspy")
 
 ARITH = rules.equality_file("advise.rules")["arith"]
 
 
-def _extract(text: str, k: int = 1, ua: object = GOLDEN_COVE) -> extract.Extraction:
+def _extract(text: str, k: int = 1, ua: Uarch = GOLDEN_COVE, **limits: Any) -> extract.Extraction:
     g = egraph.EGraph()
     root = g.add_expr(rules.pattern(text).node)
     g.saturate(ARITH)
-    return extract.extract(g, root, ua, k)  # type: ignore[arg-type]
+    return extract.extract(g, root, ua, k, **limits)
 
 
 def test_the_ports_choose_a_shift_and_an_add_over_imul_on_port_1() -> None:
@@ -58,6 +59,61 @@ def test_the_cost_is_the_cores() -> None:
     assert extract.canonical(small.expr) == "(9 * x)" and small.cycles == 0.5 and small.uops == 1
 
 
+def test_the_explanation_names_the_ports_that_saturate() -> None:
+    best, imul = _extract("x * 9", k=2).choices
+    assert [b.kind for b in best.bounds] == ["ports"]
+    assert best.explanation == "les ports p0, p6 saturent : 1 uop pour 2 ports, 0.5 cycle par évaluation"
+    assert imul.explanation == "le port p1 sature : 1 uop par évaluation"
+
+
+def test_the_carried_chain_is_a_constraint_and_its_explanation() -> None:
+    """x = x * 3 + 1 in a loop: imul's 3 cycles of latency, not its port, bound each turn; the
+    solver takes the adds (2 cycles) though they use more uops."""
+    best, *_ = _extract("x * 3 + 1", k=1, carried="x").choices
+    assert best.latency == 2 and best.cycles == 2.0 and best.proven
+    assert [b.kind for b in best.bounds] == ["dépendance"]
+    assert best.explanation == "la chaîne portée par x sature : 2 cycles de latence par évaluation"
+    (free,) = _extract("x * 3 + 1", k=1).choices  # nothing carried: the port count alone
+    assert free.latency is None and free.cycles < 1
+
+
+def test_the_registers_are_a_constraint_and_its_explanation() -> None:
+    """At most three values computed: x * 3 + y * 5 stays two imul and an add (2 cycles on
+    port 1), where five registers let the shifts in (1 cycle)."""
+    (tight,) = _extract("x * 3 + y * 5", registers=3).choices
+    assert tight.computed == 3 and tight.cycles == 2.0
+    assert [b.kind for b in tight.bounds] == ["ports", "registres"]
+    assert tight.explanation.endswith("les registres saturent : 3 valeurs calculées pour 3 registres")
+    (loose,) = _extract("x * 3 + y * 5", registers=5).choices
+    assert loose.cycles == 1.0 and loose.computed <= 5
+
+
+def test_aarch64_costs_its_own_instructions() -> None:
+    """mul on N2 is on M0/M1 (2 cycles); 9 is no immediate of mul: a mov first."""
+    g = egraph.EGraph()
+    x, nine = g.add_expr(rules.pattern("x").node), g.add_expr(rules.pattern("9").node)
+    mul = extract.node_cost(g, (("*",), (x, nine)), NEOVERSE_N2)
+    assert mul.instr == "mul rrr + mov" and mul.uops[0] == frozenset({4, 5}) and mul.latency == 2
+    assert extract.node_cost(g, (("+",), (x, nine)), NEOVERSE_N2).instr == "add rri"  # 12 bits
+    assert extract.node_cost(g, (("&",), (x, g.add_expr(rules.pattern("12").node))), NEOVERSE_N2).instr == "and rri"
+    assert (
+        extract.node_cost(g, (("&",), (x, g.add_expr(rules.pattern("9").node))), NEOVERSE_N2).instr == "and rrr + mov"
+    )
+
+
+def test_a_constant_on_the_left_is_put_in_a_register() -> None:
+    """`1 + x` is `mov r, 1; add r, x`: the code generator keeps the order written."""
+    g = egraph.EGraph()
+    x, one = g.add_expr(rules.pattern("x").node), g.add_expr(rules.pattern("1").node)
+    assert extract.node_cost(g, (("+",), (one, x)), GOLDEN_COVE).instr == "add rr + mov"
+    assert extract.node_cost(g, (("+",), (x, one)), GOLDEN_COVE).instr == "add ri"
+
+
+def test_out_of_time_the_best_found_is_not_proven() -> None:
+    ex = _extract("x * 3 + y * 5", seconds=0.0)
+    assert not ex.choices or not all(c.proven for c in ex.choices)
+
+
 def test_port_pressure_is_port_bound() -> None:
     alu = frozenset({0, 1, 5, 6, 11})
     costs = [extract.NodeCost((frozenset({1}),), 3, "imul")] * 3 + [extract.NodeCost((alu,), 1, "add")] * 2
@@ -89,7 +145,10 @@ def test_advise_proposes_the_cheaper_forms_of_a_loops_computations() -> None:
     found = list(advise.extractions(parser.parse(SOURCE, expand=False), lines, GOLDEN_COVE))
     best = found[0]
     assert best.kind == "extraction" and best.function == "f"
-    assert best.title.startswith("x * 9 → x + (x << 3) : 1 → 0.5 cycle de ports par évaluation (p1 saturé avant")
+    assert best.title.startswith(
+        "x * 9 → x + (x << 3) : 3 → 2 cycles par évaluation, 1 → 2 uops (avant, la chaîne portée par x sature : "
+        "3 cycles de latence par évaluation ; après, la chaîne portée par x sature : 2 cycles de latence"
+    )
     assert best.title.endswith("(2 lignes)")
     assert best.text.count("        x = x + (x << 3)\n") == 2
 

@@ -268,33 +268,36 @@ class Extracted:
     title: str
 
 
-def _extracted(e: object, ua: Uarch, k: int = EXTRACTED) -> list[Extracted]:
-    """The cheaper forms of e for the ports (the e-graph, the equalities `arith`, extract.py),
-    at most k, best first, costed as written (tree_costs); none when the solver is missing."""
-    before, before_ports, _ = extract.port_pressure(extract.tree_costs(e, ua))
-    before_uops = sum(len(c.uops) for c in extract.tree_costs(e, ua))
+def _extracted(e: object, ua: Uarch, carried: str | None = None, k: int = EXTRACTED) -> list[Extracted]:
+    """The cheaper forms of e (the e-graph, the equalities `arith`, extract.py), at most k, best
+    first, costed as written: the ports, and the chain through carried, the variable the value
+    goes back to. Each says what limits it, before and after. None when the solver is missing."""
+    before = extract.written(e, ua, carried)
     g = egraph.EGraph()
     root = g.add_expr(e)
     g.saturate(rules.equality_file("advise.rules")["arith"], rounds=6, limit=600)
     try:
-        found = extract.extract(g, root, ua, 2 * k)
+        found = extract.extract(g, root, ua, 2 * k, carried=carried)
     except extract.SolverMissingError:
         return []
-    kept: list[tuple[float, int, object]] = []
+    kept: list[extract.Choice] = []
     for c in found.choices:
-        costs = extract.tree_costs(c.expr, ua)
-        cycles, uops = extract.port_pressure(costs)[0], sum(len(x.uops) for x in costs)
-        if cycles < before - 1e-9 or (abs(cycles - before) < 1e-9 and uops < before_uops):
-            kept.append((cycles, uops, c.expr))  # cheaper as written, not only as a DAG
-    kept.sort(key=lambda t: t[:2])
-    ports = ", ".join(ua.port_name(p) for p in sorted(before_ports))
+        after = extract.written(c.expr, ua, carried)
+        if after.cycles < before.cycles - 1e-9 or (
+            abs(after.cycles - before.cycles) < 1e-9 and after.uops < before.uops
+        ):
+            kept.append(after)  # cheaper as written, not only as a DAG
+    kept.sort(key=lambda c: (c.cycles, c.uops))
+    unproven = "" if all(c.proven for c in found.choices) else ", limite de temps : la meilleure trouvée"
+    solver = f"solveur {found.seconds * 1000:.0f} ms{unproven}"
     return [
         Extracted(
-            expr,
-            f"{e} → {expr} : {before:g} → {cycles:g} cycle de ports par évaluation "
-            f"({ports} saturé{'s' if len(before_ports) > 1 else ''} avant ; solveur {found.seconds * 1000:.0f} ms)",
+            after.expr,
+            f"{e} → {after.expr} : {before.cycles:.3g} → {extract.cycles_text(after.cycles)} par évaluation, "
+            f"{before.uops} → {after.uops} uop{'s' if after.uops > 1 else ''} "
+            f"(avant, {before.explanation} ; après, {after.explanation} ; {solver})",
         )
-        for cycles, _, expr in kept[:k]
+        for after in kept[:k]
     ]
 
 
@@ -361,13 +364,20 @@ def _library(module: s.Module, lines: list[str], ua: Uarch | None = None) -> dic
 
     forms: dict[str, list[Extracted]] = {}
 
-    def extracted(e: object) -> list[Extracted]:
-        """_extracted, once per computation: the same objects for the same text (group)."""
+    def extracted(e: object, st: s.Assign | s.VarDecl) -> list[Extracted]:
+        """_extracted, once per computation: the same objects for the same text (group). An
+        assignment whose value reads its target: the chain it carries, turn after turn."""
         if ua is None:
             return []
-        key = extract.canonical(e)
+        target = st.target.ident if isinstance(st, s.Assign) and isinstance(st.target, s.Name) else None
+        carried = (
+            target
+            if target is not None and any(isinstance(n, s.Name) and n.ident == target for n in _nodes(e))
+            else None
+        )
+        key = f"{extract.canonical(e)} {carried}"
         if key not in forms:
-            forms[key] = _extracted(e, ua)
+            forms[key] = _extracted(e, ua, carried)
         return forms[key]
 
     def top(f: s.Function) -> int:

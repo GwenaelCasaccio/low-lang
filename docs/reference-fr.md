@@ -2696,12 +2696,47 @@ meilleures formes, recomptées telles qu'elles s'écrivent (un opérande écrit 
 deux fois : `a[i] + a[i]`, deux chargements) ; les trois moins chères que l'original passent au
 simulateur et à la vérification, comme toute réécriture. Les instructions identiques d'une boucle
 sont réécrites ensemble. L'e-graph et le modèle sont construits dans le même ordre à chaque
-exécution (pas celui du hachage) : les mêmes formes sortent, dans le même ordre. Le titre dit le coût de ports avant et après, les ports saturés avant,
-et le temps du solveur :
+exécution (pas celui du hachage) : les mêmes formes sortent, dans le même ordre. Une affectation
+qui relit sa cible (`x = x * 3 + 1`) porte une chaîne d'un tour à l'autre : sa latence entre
+dans le coût (voir plus bas). Le titre dit le coût avant et après, ce qui le limite (la
+contrainte serrée), et le temps du solveur :
 
 ```
-x * 3 + 1 → x + 1 + x + x : 1 → 0.4 cycle de ports par évaluation (p1 saturé avant ; solveur 729 ms) (10 lignes)
+x * 3 + 1 → x + x + x + 1 : 3 → 2 cycles par évaluation, 1 → 2 uops (avant, la chaîne portée par x
+sature : 3 cycles de latence par évaluation ; après, la chaîne portée par x sature : 2 cycles de
+latence par évaluation ; solveur 2784 ms) (10 lignes)
 ```
+
+#### Le choix du solveur expliqué : la contrainte serrée (#682)
+
+Un choix fait par un solveur n'est acceptable que s'il dit pourquoi. Chaque forme extraite porte
+ses contraintes serrées (`Choice.bounds`), celles qu'elle atteint sans marge : ce qui fixe T.
+Trois sortes :
+
+| contrainte | dans le modèle | l'explication |
+|---|---|---|
+| ports | T ≥ uops sur S / \|S\| pour chaque union S | « le port p1 sature : 1 uop par évaluation » |
+| dépendance | T ≥ d_racine ; d_c ≥ d_opérande + latence du nœud choisi, depuis la variable portée | « la chaîne portée par x sature : 2 cycles de latence par évaluation » |
+| registres | valeurs calculées ≤ R | « les registres saturent : 3 valeurs calculées pour 3 registres » |
+
+La dépendance n'existe que si l'appelant nomme la variable portée (`carried`) : advise le fait
+pour une affectation qui relit sa cible. Les registres, si l'appelant donne R (`registers`) :
+chaque valeur calculée occupe un registre à un moment, c'est une borne, pas une allocation. Un
+programme en nombres entiers n'a pas de dual à lire : les contraintes serrées sont recalculées
+sur la forme choisie (le certificat de la solution), les termes du coût égaux à T. Les
+registres sont dits saturés quand la forme en prend autant que permis : ils ont pu écarter une
+forme moins chère (`x * 3 + y * 5` avec 3 registres garde ses deux `imul`, 2 cycles ; avec 5,
+les décalages passent, 1 cycle).
+
+Les coûts sont ceux de la cible : `mul`, `lsl`, `orr`, `eor` sur aarch64 ; une constante qui ne
+peut pas être l'immédiat de l'instruction (à gauche, ou 9 pour `mul` d'aarch64, ou un masque qui
+n'est pas une suite de uns pour `and`) coûte un `mov` de plus, hors de la chaîne. Golden Cove
+élimine `add r64, imm8` au renommage : aucun port, aucune latence, comme dans le simulateur.
+
+Le solveur a 10 secondes par extraction (`seconds`) : au-delà, la meilleure forme trouvée, non
+prouvée optimale (`Choice.proven`), et le titre le dit (« limite de temps : la meilleure
+trouvée »). Le résultat dépend alors du temps de la machine : c'est ce que le choix figé règle
+(plus bas).
 
 **Comparé à advise** sur `examples/advise.cl` (Golden Cove, critère de #681) : l'extraction
 propose sur deux boucles.
@@ -2710,12 +2745,14 @@ propose sur deux boucles.
 |---|---|---|
 | `scattered` (l. 436) | 11,6 → 7,5 cycles par tour (+35 %) | préchargement, +9 % |
 | `two_stats` (l. 359) | 8,7 → 9,3 (−8 %) : écartée | fission, +4 % |
+| `col_sum` (l. 64) | `64 * i` → `i * 64` : le même code | échange, +70 % |
 
 Les écarts s'expliquent par ce que le coût ne voit pas. Dans `scattered`, la chaîne de dix
-`x = x * 3 + 1` gagne surtout en latence (une addition : 1 cycle, `imul` : 3), pas en ports. La
-deuxième forme proposée, `1 + x + (x << 1)`, perd au contraire 28 % : une constante à gauche
-coûte un `mov r8, 1`, le décalage une copie (`mov r9, x`), soit 7 instructions par ligne au lieu
-de `lea` et deux `add`, sur la même chaîne. Le simulateur l'écarte.
+`x = x * 3 + 1` gagne en latence (une addition : 1 cycle, `imul` : 3), la contrainte de
+dépendance le voit (3 → 2 cycles par ligne). La deuxième forme, `x + (x << 1) + 1`, perd au
+contraire 29 % : le décalage demande une copie (`mov r9, x`) et le résultat une autre, que le
+coût ne voit pas (une forme n'est pas une allocation de registres). Le simulateur l'écarte.
+(Avant que le coût compte le `mov` d'une constante à gauche, `1 + x + (x << 1)` sortait aussi.)
 Dans `two_stats`, la boucle est tenue par ses registres (14 sommes, certaines dans la pile) et ses
 chargements, pas par le port 1 ; la forme `a[i] + (a[i] << 1)` relit `a[i]`. Le simulateur la
 classe derrière la fission : le choix d'advise reste le même.
@@ -8260,7 +8297,8 @@ src/cpu_lang/
   les k meilleures formes (#681)
 - [x] `advise` : la règle `extraction`, les meilleures formes jugées par le simulateur, le
   temps du solveur affiché ; comparée à advise sur `examples/advise.cl` (#681)
-- [ ] Extraction : la latence d'une chaîne portée par la boucle dans le coût
+- [x] Extraction : la latence d'une chaîne portée et un nombre de registres dans le modèle, la
+  contrainte serrée dite en mots, les coûts d'aarch64, une limite de temps (#682)
 - [x] `advise` : trois niveaux, sûre / hypothèse (confirmée par `--apply`) / explication (ce
   que le compilateur fait déjà : la division par une constante) (#10)
 - [x] `advise`, infrastructure : alias (`alias.py` : non / peut / certain, par `noalias`, types
