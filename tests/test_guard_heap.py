@@ -148,7 +148,7 @@ def test_the_stack_bounds_of_the_guard_functions_hold(target: str, monkeypatch: 
     module = parser.parse(source, expand=False, base=harness.FOLDER)
     on = variants.default_machine(dataclasses.replace(module, target=target))
     program, _ = sema.analyze(parser.expand_module(module, on), target=TARGETS_BY_NAME[target])
-    names = ("cl_site", "cl_guard_alloc", "cl_guard_free")
+    names = ("cl_site", "cl_guard_alloc", "cl_guard_free", "cl_shape")
     bounds = {name: stacks.OWN[name][target] for name in names}
     monkeypatch.setattr(stacks, "OWN", {k: v for k, v in stacks.OWN.items() if k not in names})
     found = stacks.needs(program.functions)  # computed, not read from the table

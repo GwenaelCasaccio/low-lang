@@ -26,6 +26,9 @@ OWN = {
     "cl_site": {"x86_64": 16, "aarch64": 16},
     "cl_guard_alloc": {"x86_64": 512, "aarch64": 512},
     "cl_guard_free": {"x86_64": 512, "aarch64": 512},
+    # the report of a check that fails (`@branch(check) if (...) { ud2 }`, std.handle, std.epoch):
+    # under cpu-lang test, the trap becomes a call to it (testing._assumed)
+    "cl_shape": {"x86_64": 128, "aarch64": 160},
     # the client request of valgrind (valgrind_*.s, #84), written without a frame
     "cl_vg": {"x86_64": 8, "aarch64": 0},
     # a request of Helgrind / DRD (valgrind_*.s, #92): its six words, and the return address

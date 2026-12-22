@@ -954,6 +954,28 @@ test "two producers, two consumers" {
 }
 ```
 
+### Freeing what a lock-free structure unlinked: `std.epoch`
+
+A lock-free `pop` unlinks a node with a `cas`, but another thread may still be reading it:
+freeing it right away is a use after free. `std.epoch` defers the free until no pinned thread
+can still hold the node. Each thread registers once. Each operation is pinned: one `xchg` per
+operation, not one per pointer. An unlinked node is retired, and the free function runs later.
+
+```text
+fn pop(s: ptr<Stack>, e: ptr<Epoch>, me: u64) -> u64 {
+    epoch_pin(e, me)
+    ...                                       // read the head, cas it to head.next
+    epoch_retire(e, me, head, free_node)      // free_node(ctx, head), once nobody can read it
+    epoch_unpin(e, me)
+    return got
+}
+```
+
+`examples/epoch.cl` is a Treiber stack with 4 threads. Freeing poisons each node, and the test
+checks that no thread ever reads a poisoned node. `@expect(races == 0)` on its `scope` has the
+simulator check that every free comes after the reads of its node. Replace `epoch_retire` with an
+immediate free, and both catch it.
+
 ## A work-stealing pool: `std.work`
 
 For irregular, recursive work (a quicksort, a tree walk), starting one thread per task is far too
