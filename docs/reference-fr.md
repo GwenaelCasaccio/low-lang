@@ -4098,7 +4098,7 @@ affaiblit l'ordre, qui est seq_cst par défaut : `atomic_store(c[i], v, release)
 
 | source | x86 (TSO) | aarch64 |
 |---|---|---|
-| `atomic_load`, relaxed / acquire / seq_cst | `mov` / `mov` / `mov` | `ldr` / `ldapr` / `ldar` |
+| `atomic_load`, relaxed / consume / acquire / seq_cst | `mov` (tous) | `ldr` / `ldr` / `ldapr` / `ldar` |
 | `atomic_store`, relaxed / release / seq_cst | `mov` / `mov` / `lock xchg` | `str` / `stlr` / `stlr` |
 | `atomic_add`, relaxed / acquire / release / seq_cst | `lock add` (tous) | `ldadd` / `ldadda` / `ldaddl` / `ldaddal` |
 | `cas`, idem | `lock cmpxchg` (tous) | `cas` / `casa` / `casl` / `casal` |
@@ -4115,6 +4115,18 @@ instruction (`ldadd` n'a pas de barrière, `ldaddal` les deux). Le modèle du N2
 cette différence : `stlr`, `ldapr` et `ldar` y coûtent un accès simple, et les variantes LSE le prix
 de `ldaddal`. Le job arm64 de la CI mesure `publish_release`, `publish_seq_cst`, `consume_acquire`
 et `count_relaxed` pour le calibrer.
+
+**`consume`** (#97) : `atomic_load(slot[0], consume)` est le `rcu_dereference` de Linux. C'est un
+chargement simple (`mov`, `ldr`), et ce qui est lu à travers l'adresse chargée vient après lui :
+la dépendance d'adresse suffit sur les deux processeurs. Cela ne vaut que pour ces lectures-là ;
+une lecture qui ne passe pas par cette adresse n'est pas ordonnée.
+- Le modèle de coût ne le compte pas comme une atomique : `atomics_per_iter` reste à 0, alors
+  qu'un `acquire` y compte 1.
+- La co-simulation des courses (#93) le prend comme une acquisition : ce que l'écrivain a écrit
+  avant de publier (un `atomic_store` release) est vu.
+- Helgrind et DRD (#92) le prennent aussi comme une acquisition.
+- Aucune passe ne le replie ni ne le sort d'une boucle.
+- Seul `atomic_load` le prend : un store ou un `atomic_add` avec `consume` est refusé.
 
 `@expect(publishes(data before flag))` sur une boucle : un cœur qui voit l'écriture de `flag`
 voit aussi celles de `data` qui la précèdent. C'est vérifié à la compilation, **pour la cible**.
@@ -4733,6 +4745,40 @@ le lire. Il n'y a pas de compteur de références.
   - Le simulateur (Golden Cove), un seul thread : 72 cycles par push + pop avec les époques,
     31 sans, soit environ 41 cycles, surtout le `xchg`. À 4 threads, la ligne de la tête domine :
     les threads attendent des lignes 93 % du temps, et sans époques c'est déjà 96 %.
+
+### Des lecteurs à coût nul : `std.rcu`
+
+`Rcu` (#97), la RCU à états calmes (QSBR, comme `liburcu-qsbr`), écrite en cpu-lang. Une table
+lue très souvent et changée rarement : les lecteurs n'ont ni atomique ni barrière, et c'est
+l'écrivain qui attend.
+
+- **Lecteur** :
+  - `var me: u64 = rcu_register(&r)` (16 lecteurs au plus) ;
+  - lire : `var t: ptr<Table> = ptr<Table>(atomic_load(slot[0], consume))`, puis `t` ;
+  - `rcu_quiescent(&r, me)` de temps en temps, hors de toute lecture : il ne tient plus rien ;
+  - `rcu_offline(&r, me)` avant de dormir ou de finir, `rcu_online` pour revenir.
+- **Écrivain** :
+  - publier la nouvelle : `atomic_store(slot[0], u64(neuve), release)` ;
+  - `rcu_synchronize(&r)` : chaque lecteur en ligne est passé par un état calme depuis ;
+  - libérer l'ancienne.
+
+  S'il est aussi lecteur, il se met hors ligne avant, sinon il s'attendrait lui-même.
+- **Le principe** : `rcu_synchronize` avance un compteur global, puis attend que le mot de
+  chaque lecteur (la valeur du compteur à son dernier état calme, sur sa ligne) l'ait rattrapé.
+- **Le coût** :
+  - lire : un `mov` (un `ldr` sur aarch64) ;
+  - un état calme : un store release puis une barrière (`mfence` ; `stlr` + `dmb ish`). La
+    barrière empêche les lectures suivantes de passer avant le store. Elle s'amortit sur
+    beaucoup de lectures.
+- **L'exemple** : `examples/rcu.cl`, trois lecteurs et un écrivain qui publie 2 000 tables dans
+  deux tampons, à tour de rôle. L'ancienne table est empoisonnée après la période de grâce.
+  - `cpu-lang test` : aucun poison n'est lu, sur x86-64 et aarch64. Sans `rcu_synchronize`,
+    le test échoue.
+  - `cpu-lang sim` : la boucle de recherche tient `@expect(atomics_per_iter == 0)`, à 1,67
+    cycle par recherche ; avec `acquire` au lieu de `consume`, elle compterait 1.
+  - `@expect(races == 0)` sur le `scope` : 0. Sans période de grâce, le détecteur signale les
+    courses entre les lectures et l'empoisonnement. C'est lui qui a trouvé une faute dans le
+    premier jet de l'exemple : la première mise à jour réécrivait la table publiée.
 
 ### Un pool et le vol de travail : `std.work`
 
@@ -6252,6 +6298,7 @@ coût par élément, pour le P-core et pour l'E-core**, vérifiés par
 | `std.file` | `file_map(chemin)`, `file_read(fd)` (→ `(octets, longueur)`, un 0 après ; une longueur négative est l'erreur du noyau), `file_unmap` : un fichier entier, sans la libc | `mmap` : rien n'est copié | idem |
 | `std.pool` | `Pool`, `pool_init(&pl, &h)`, `pool_alloc(T, &pl)` (→ `Option<ptr<T>>`), `pool_free(T, &pl, p)`, `pool_live`, `pool_release` : objets d'un type, libérables un par un (liste libre), sur un tas de `std.alloc` | réutiliser : 1 lecture + 1 écriture ; libérer : 4 instructions | idem |
 | `std.epoch` | `Epoch`, `epoch_init(&e, ctx)`, `epoch_register`, `epoch_pin(&e, me)`, `epoch_unpin`, `epoch_retire(&e, me, p, free)`, `epoch_try_advance`, `epoch_flush`, `epoch_pending` : récupération par époques (EBR) pour les structures sans verrou (#96) | épingler : un `xchg` par opération ; ≈ 41 c par opération, un thread seul | `swpal` |
+| `std.rcu` | `Rcu`, `rcu_init`, `rcu_register` (→ numéro), `rcu_quiescent(&r, me)`, `rcu_offline`, `rcu_online`, `rcu_synchronize`, `rcu_period` : RCU à états calmes (QSBR) ; lire : `atomic_load(slot[0], consume)` (#97) | lire : un `mov`, `atomics_per_iter == 0` ; un état calme : `mfence` | `ldr` ; `stlr` + `dmb ish` |
 | `std.handle` | `Slots<T>`, `Handle<T>`, `slots_init(T, &s, &h, cap)`, `slot_new(T, &s, &k)` (→ `bool`), `slot_get(T, &s, k)` (→ `ptr<T>`, piège si libérée), `slot_alive`, `slot_free(T, &s, k)`, `slots_live`, `slots_free` : poignées générationnelles, indice et génération sur 32 bits (#83) | un accès : 2 lectures + `cmp` + `jne` (`@branch(check)`, compté par `checks_per_iter`) | idem |
 | `std.str` | `str_len`, `str_eq`, `str_hash` (FNV-1a), `str_find`, `str_parse_u64`, `str_copy`, `str_concat`, `str_from_u64`, `str_print` : des `slice<u8>` | `str_hash` 4 c/octet (dépendances) ; `str_find` 2 c, `str_eq` 2,5 c / 32 octets | 6 ; `str_find` 3, `str_eq` 3,5 / 32 |
 | `std.text` | `text_find(s, quoi)` (une sous-chaîne), `text_starts_with`, `text_ends_with`, `text_trim` ; les générateurs `text_split(s, c)` et `text_lines(s)`. Rien n'est copié : les morceaux sont des tranches de `s` (#285) | 32 octets par bloc | 32 octets par bloc |

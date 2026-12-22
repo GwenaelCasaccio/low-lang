@@ -4820,7 +4820,7 @@ class Lowerer:
                 self.atomic_swap(cell, args[0], result)
             elif e.fn == "atomic_load":
                 assert result is not None
-                self.atomic_load(cell, result)
+                self.atomic_load(cell, result, e.order)
             elif e.fn == "atomic_store":
                 self.atomic_store(cell, args[0], e.order)
             else:
@@ -4877,13 +4877,17 @@ class Lowerer:
         """The instruction just emitted is an atomic access (a plain mov that other cores see whole)."""
         self.out[-1] = dataclasses.replace(self.out[-1], atomic=True)
 
-    def atomic_load(self, cell: s.Index, result: s.Name) -> None:
-        """x86 (TSO): every aligned load is atomic and acquires; seq_cst too (the stores pay)."""
+    def atomic_load(self, cell: s.Index, result: s.Name, order: str = "seq_cst") -> None:
+        """x86 (TSO): every aligned load is atomic and acquires; seq_cst too (the stores pay).
+        consume: the same mov, not counted as an atomic (#97)."""
         mem = self.cell(cell)
         home = self.fn.unspill(result)
         dest = self.reg(home) if isinstance(home, s.Name) else self.temp()
         self.raw("mov", dest, mem)
-        self.marked()
+        if order == "consume":
+            self.out[-1] = dataclasses.replace(self.out[-1], consume=True)
+        else:
+            self.marked()
         if not isinstance(home, s.Name):
             self.finish_reg(result, dest, normalize=False)
             self.release(dest)

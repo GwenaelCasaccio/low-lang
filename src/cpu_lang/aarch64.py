@@ -1318,7 +1318,12 @@ class _Fn:
         elif e.fn == "atomic_load":
             dest = out or self.temp()
             self.emit(mnemonic, RegOp(dest), MemOp(addr.reg, None))
-            self.marked(e.role)
+            if e.order == "consume":  # ldr: the address dependency orders what follows (#97)
+                last = self.out[-1]
+                assert isinstance(last, IrInstr)
+                self.out[-1] = dataclasses.replace(last, consume=True)
+            else:
+                self.marked(e.role)
             kind = t
         elif e.fn == "atomic_store":
             self.emit(mnemonic, RegOp(vals[0].reg), MemOp(addr.reg, None))
@@ -2485,7 +2490,7 @@ ORDERED = {
     "atomic_add": {"relaxed": "ldadd", "acquire": "ldadda", "release": "ldaddl", "seq_cst": "ldaddal"},
     "cas": {"relaxed": "cas", "acquire": "casa", "release": "casl", "seq_cst": "casal"},
     "atomic_swap": {"relaxed": "swp", "acquire": "swpa", "release": "swpl", "seq_cst": "swpal"},
-    "atomic_load": {"relaxed": "ldr", "acquire": "ldapr", "seq_cst": "ldar"},
+    "atomic_load": {"relaxed": "ldr", "consume": "ldr", "acquire": "ldapr", "seq_cst": "ldar"},
     "atomic_store": {"relaxed": "str", "release": "stlr", "seq_cst": "stlr"},
 }
 LSE = (

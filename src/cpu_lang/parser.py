@@ -1536,7 +1536,7 @@ class _ToSyntax(Transformer[Token, s.Module]):
             return s.Convert(str(name), args[0])
         if (arity := s.ATOMICS.get(str(name))) is not None:
             order = "seq_cst"
-            if len(args) == arity + 1 and isinstance(args[-1], s.Name) and args[-1].ident in s.ORDERS:
+            if len(args) == arity + 1 and isinstance(args[-1], s.Name) and args[-1].ident in s.WORDS:
                 order = args.pop().ident  # atomic_store(c[i], v, release)
                 if order not in s.ORDERS_OF[str(name)]:
                     allowed = ", ".join(s.ORDERS_OF[str(name)])

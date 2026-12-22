@@ -99,6 +99,11 @@ order and every load acquires, so `acquire` and `release` are plain `mov`s and `
 nothing. On aarch64 the order is paid instruction by instruction: `ldr` / `ldapr` / `ldar` for
 a load, `ldadd` / `ldadda` / `ldaddl` / `ldaddal` for an add.
 
+`atomic_load(slot[0], consume)` is a plain load on both (`mov`, `ldr`). It orders only the reads
+made through the address it loaded, which every processor here keeps in order. It is not counted
+as an atomic (`atomics_per_iter`), and the race checks treat it as an acquire. RCU readers use it
+(`std.rcu` below).
+
 **What it costs.** A locked operation waits until everything before it has retired and the
 store buffer has drained, and nothing else starts before it ends. The README measures 18
 cycles per `lock add` on one Golden Cove core, with nobody else touching the line, 19 for a
@@ -975,6 +980,30 @@ fn pop(s: ptr<Stack>, e: ptr<Epoch>, me: u64) -> u64 {
 checks that no thread ever reads a poisoned node. `@expect(races == 0)` on its `scope` has the
 simulator check that every free comes after the reads of its node. Replace `epoch_retire` with an
 immediate free, and both catch it.
+
+### Readers that cost nothing: `std.rcu`
+
+For a table read all the time and changed rarely, `std.rcu` (quiescent-state RCU) moves the whole
+cost to the writer. A reader loads the table with `consume`, reads it, and from time to time,
+between lookups, says it holds nothing (`rcu_quiescent`). The writer publishes the new table,
+waits for every reader to pass a quiescent state (`rcu_synchronize`), then frees the old one.
+
+```text
+fn lookups(sh: ptr<Shared>, key: u64, rounds: u64) -> u64 {
+    var bad: u64 = 0
+    @expect(atomics_per_iter == 0)
+    for (var i: u64 = 0; i < rounds; i += 1) {
+        var at: u64 = atomic_load(sh[0].slot, consume)    // mov
+        var t: ptr<u64> = ptr<u64>(at)
+        ...                                               // read t
+    }
+    return bad
+}
+```
+
+The rest is in `examples/rcu.cl`. Three readers and a writer that poisons each table it replaces:
+no reader ever reads poison, and `@expect(races == 0)` holds on the `scope`. Drop the
+`rcu_synchronize` and both catch it.
 
 ## A work-stealing pool: `std.work`
 

@@ -147,6 +147,9 @@ class IrInstr:
     # an atomic access (atomic_load / atomic_store): on x86 a plain mov, on aarch64 ldar / stlr...;
     # the simulator does not count it as a data race
     atomic: bool = False
+    # atomic_load(c[i], consume) (#97): a plain load for the cost (not counted by atomics_per_iter),
+    # an acquire for the co-simulation's races (hb.py); never folded nor moved
+    consume: bool = False
     section: str = ""  # lock(m[i]) { }: "acquire" (the cas that takes it), "release" (the store)
     # @expect(dispatch_instrs <= N): on the way from a handler to the next one (the opcode, the
     # table, the indirect jump; in a match loop, its test and the statements before the match)

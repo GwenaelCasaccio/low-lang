@@ -72,7 +72,7 @@ def _block(stmts: tuple[s.Stmt, ...]) -> tuple[s.Stmt, ...]:
         if a.fn in WRITES and a.order in ("release", "seq_cst"):
             out.append(tell(HG_BEFORE, addr, s.Imm(0), line))
         out.append(st)
-        if a.fn in READS and a.order in ("acquire", "seq_cst"):
+        if a.fn in READS and a.order in ("consume", "acquire", "seq_cst"):
             out.append(tell(HG_AFTER, addr, s.Imm(0), line))
     return tuple(out)
 
