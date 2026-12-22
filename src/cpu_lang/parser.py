@@ -140,6 +140,7 @@ def _parser() -> Lark:
     return Lark(grammar, parser="lalr", propagate_positions=True, maybe_placeholders=True)
 
 
+_REFINED_SLICE = re.compile(r"slice<(.+), (\w+)>")  # a: slice<f32, n>, a parameter (refine.py)
 FRAME_BYTES = "frame_bytes"  # @expect(frame_bytes <= 64) before an async fn: the size of its frame (asyncs.py)
 VS_C = "vs_c"  # @expect(vs_c <= 1.05) before fn: the call against its C reference (bench --against)
 BRANCH_METRICS = ("mispredict_rate", "true_rate")  # @branch(mispredict_rate <= 0.02): per execution
@@ -1334,6 +1335,11 @@ class _ToSyntax(Transformer[Token, s.Module]):
 
     def generic_kind(self, meta: Meta, ch: list[Any]) -> str:
         base, *args = ch
+        if str(base) == "slice":  # slice<f32, n>: a length, for a parameter (refine.py)
+            if len(args) != 2:
+                what = f"slice<{', '.join(map(str, args))}> : slice<T> ou slice<T, n>"
+                raise ParseError(what, meta.line, meta.column)
+            return f"slice<{args[0]}, {args[1]}>"
         self._generic_uses().append((str(base), meta.line))
         return f"{base}<{', '.join(map(str, args))}>"
 
@@ -1560,11 +1566,26 @@ class _ToSyntax(Transformer[Token, s.Module]):
 
     def param(self, meta: Meta, ch: list[Token | None]) -> s.Param:
         name, mut, kind, pin, align, noalias, copy, check, layout = ch
+        length, written = None, str(kind)
+        if (m := _REFINED_SLICE.fullmatch(written)) is not None:  # a: slice<f32, n> (refine.py)
+            written, length = f"slice<{m.group(1)}>", m.group(2)
         return s.Param(
-            str(name), str(kind), meta.line, str(pin) if pin is not None else None,
+            str(name), written, meta.line, str(pin) if pin is not None else None,
             _int(align) if align is not None else None, noalias is not None, copy is not None,
-            check is not None, layout, mut=mut is not None,
+            check is not None, layout, mut=mut is not None, length=length,
         )  # fmt: skip
+
+    def refined_param(self, meta: Meta, ch: list[Any]) -> s.Param:
+        from cpu_lang import refine  # noqa: PLC0415
+
+        name, kind, pred = ch
+        conds = refine.conjuncts(pred)
+        if conds is None or any(c.signed or c.op == "!=" for c in conds):
+            msg = f"{name}: {{ {pred} }} : des comparaisons < <= > >= == jointes par &&"
+            raise ParseError(msg, meta.line, meta.column)
+        if not any(str(name) in refine.names(c) for c in conds):
+            raise ParseError(f"{name}: {{ {pred} }} : la condition ne parle pas de {name}", meta.line, meta.column)
+        return s.Param(str(name), str(kind) if kind is not None else "u64", meta.line, where=tuple(conds))
 
     def closure(self, meta: Meta, ch: list[Any]) -> s.Closure:
         *names, captured, body = ch

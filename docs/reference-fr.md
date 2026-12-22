@@ -3615,6 +3615,78 @@ rapport le dit (ligne `vérifications` de la boucle).
 │                   t[k] (l. 12) : R4 : k: index<..64>, 64 <= t.len (64), aucune vérification
 ```
 
+### Types raffinés : `slice<T, n>` et `{ i < n }`
+
+Une plage borne un paramètre par des constantes. Un raffinement le relie aux autres
+paramètres. Chaque appel le prouve à la compilation, et la preuve s'efface : aucun coût à
+l'exécution (`examples/refine.cl`).
+
+```
+@bounds(check)
+fn dot(n: u64, a: slice<f32, n>, b: slice<f32, n>) -> f32 {   // ni test, ni min, ni cmov
+    var s: f32
+    s = sum((x, y) in zip(a, b)) x * y
+    return s
+}
+
+@bounds(check)
+fn get(a: slice<f32>, i: { i < a.len }) -> f32 {   // un seul chargement
+    return a[i]
+}
+```
+
+- **`a: slice<T, n>`** : une tranche de longueur `n`, un autre paramètre (un `u64`) ou un
+  entier. Elle passe par son pointeur seul : `a.len` vaut `n` partout, sans registre ni
+  chargement. Deux tranches de longueur `n` sont égales par leur type : `zip(a, b)` n'a aucun
+  test avant sa boucle, sous `bounds(check)` aussi, et `zip_shortest(a, b)` aucun `min`.
+- **`i: { i < n }`** (un `u64`), **`i: u32 { i + 4 <= a.len }`** : des comparaisons
+  `< <= > >= ==` jointes par `&&`, linéaires en les paramètres entiers, les longueurs des
+  tranches en paramètre (`a.len`) et des constantes. La condition parle de `i`.
+
+**Obligations.** Chaque appel prouve les raffinements de la fonction appelée, ses arguments
+mis à la place des paramètres, à partir des faits connus là où il est :
+
+- les raffinements des paramètres de l'appelant ;
+- le test d'un `if` autour de l'appel (son contraire dans le `else`) ;
+- le test d'un `if` plus haut dans le bloc dont le `then` sort toujours (`return`, `break`,
+  `continue`, un piège) : son contraire vaut pour la suite ;
+- le test d'une boucle `for (i = lo; i < hi; ...)`, `while`, `for i in lo..hi` dans son corps ;
+- `var m: u64 = x.len` jamais réécrit.
+
+Un fait dont une variable s'écrit dans le bloc n'y sert pas. Non prouvée, une obligation est
+une erreur (`pick: get(x, k) : obligation k < x.len non prouvée ; @bounds(check) la teste`) ;
+sous `bounds(check)`, un test avant l'appel (`@cold if (k >= x.len) { piège }`, compté par
+`checks_per_iter` ; sous `cpu-lang test` :
+`ligne 14 : obligation d'un paramètre raffiné non tenue (4, 4), bounds(check)`). Dans la
+fonction, les raffinements sont des faits : un accès `a[i]` qu'ils prouvent n'a aucune
+vérification (règle R5, qui sert aussi les tests d'`if` autour d'un accès). Le rapport dit,
+pour chaque appel et chaque accès, ce qui a été prouvé et à partir de quoi :
+
+```
+│   vérifications   get(x, k) (l. 43) : obligation k < x.len : prouvée (k < x.len)
+│                   ends(x, k) (l. 52) : obligation k + 4 <= x.len : prouvée (m + 4 <= x.len, k < m)
+│                   a[i + 3] (l. 26) : R5 : i + 3 < a.len prouvé (i + 4 <= a.len), aucune vérification
+```
+
+**La décision** est l'élimination de Fourier-Motzkin sur des contraintes linéaires entières :
+complète sur les rationnels, donc sûre sur les entiers, rapide sur les quelques variables
+d'une obligation. Au-delà de 400 contraintes l'obligation reste non prouvée, jamais prouvée à
+tort.
+
+**Ce qu'un fait veut dire.** Un test du programme compare deux valeurs de la machine : seul un
+test entre deux atomes (une variable d'un type non signé, une longueur, une constante) est un
+fait sur les entiers. `if (k + 1 < x.len)` ne dit rien, `k + 1` peut déborder. Un but sur une
+expression (`a[i + 1]`, un argument `k - 1`) est prouvé sur les entiers avec sa valeur ≥ 0 :
+`+ - *` sont exacts modulo 2^64, donc `0 <= e < n` veut dire que la machine calcule `e`
+lui-même. Un raffinement est un tel but à chaque appel, donc un fait sur les entiers dans la
+fonction.
+
+Refusés, avec un message : écrire un paramètre dont dépend un raffinement ou une longueur ;
+une fonction raffinée prise par son adresse (ses appels indirects ne seraient pas prouvés) ou
+déclarée `extern` (un appelant en C ne prouve rien) ; une obligation non prouvée dans la
+condition d'une boucle (le test avant l'appel ne la couvrirait qu'une fois) ou dont un côté
+est une expression (le test pourrait déborder : range l'argument dans une variable).
+
 ### Types distincts : `type Meters = distinct f64`
 
 Un type distinct a les bits et les instructions de sa base, et un nom à lui : **il ne se mélange
@@ -5366,7 +5438,7 @@ prédiction, et `@expect(checks_per_iter == 0)` compte ceux qui restent dans une
 `cpu-lang test`, le piège devient un appel au harnais qui dit où, et avec quoi :
 `ligne 39 : indice 4 hors de la tranche (longueur 4), bounds(check)`.
 
-**Vérifications retirées quand elles sont prouvées**, par trois règles fixes, et le rapport
+**Vérifications retirées quand elles sont prouvées**, par des règles fixes, et le rapport
 de chaque boucle dit pour chaque accès ce qui a été fait :
 
 | règle | forme | ce qui reste |
@@ -5375,6 +5447,7 @@ de chaque boucle dit pour chaque accès ce qui a été fait :
 | R2 | `while (i < n)`, `a[i + k]` (k ≥ 0 constant, `n` inchangé dans la boucle) | un test avant la boucle : `n + k <= a.len` si elle tourne |
 | R3 | indice constant, longueur constante | rien, ou une erreur de compilation |
 | R4 | `a[k]`, `k: index<lo..hi>`, longueur constante au moins `hi` | rien |
+| R5 | `a[e]` où `e < a.len` découle des raffinements et des tests autour (voir « Types raffinés ») | rien |
 
 ```
 │   vérifications   a[i] (l. 21) : R2 : un test avant la boucle (n <= a.len)
@@ -5415,7 +5488,8 @@ un indice, selon une table fixe, et le rapport dit laquelle (une ligne par itér
 
 `n` est `a.len`. `zip` exige des longueurs égales : testées avant la boucle sous
 `bounds(check)` (`ligne 27 : zip de longueurs différentes (5 et 4)` sous `cpu-lang test`),
-supposées sinon ; `zip_shortest` prend la plus petite, une fois avant la boucle et sans
+supposées sinon, sans test quand elles sont prouvées (`a: slice<T, n>`, `b: slice<T, n>`,
+voir « Types raffinés ») ; `zip_shortest` prend la plus petite, une fois avant la boucle et sans
 branchement (`min(a.len, b.len)` : `cmp` + `cmova`). Chaque élément lu ou écrit est `a[i]` avec
 `i < n <= a.len` : aucune vérification dans le tour (R1), `checks_per_iter == 0`. Un nom lié
 est une valeur : `x = ...` est une erreur qui propose `&x`. Les formes f32 restent propres à
@@ -7520,6 +7594,9 @@ src/cpu_lang/
   compilation, sans test ajouté ; les vérifications de débordement et de bornes qu'ils rendent
   inutiles retirées, dans le rapport (#61)
 - [x] Types distincts `type Meters = distinct f64` : jamais mélangés implicitement, sans coût (#61)
+- [x] Types raffinés `slice<T, n>`, `i: { i < a.len }` : obligations prouvées à chaque appel
+  (Fourier-Motzkin, faits des `if` et des boucles), testées sous `bounds(check)` sinon, effacées ;
+  `zip` sans test, `zip_shortest` sans `min` (#104)
 - [x] Appel discriminant `index<..> check` : un argument non prouvé testé à l'appel, un argument
   prouvé sans test, dans le rapport et `checks_per_iter` (#219)
 - [x] Coût par construction : tests de bornes, de débordement, copies de structs, mesuré par la

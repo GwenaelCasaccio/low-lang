@@ -1050,6 +1050,8 @@ class Param:
     layout: str | None = None
     generic: bool = False  # `comptime T: type`: a type given at the call, `sum(f32, a, n)` (generics.py)
     mut: bool = False  # `dst: mut ptr<f32>`: an exclusive borrow for the call (borrows.py): noalias, deduced
+    length: str | None = None  # `a: slice<f32, n>`: its length is the parameter n, or a constant (refine.py)
+    where: tuple[Cond, ...] = ()  # `i: { i < n }`: comparisons each call proves (refine.py)
 
 
 @dataclass(frozen=True)
