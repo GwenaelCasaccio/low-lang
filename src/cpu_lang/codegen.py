@@ -63,7 +63,8 @@ class _Cfi:
     def __init__(self) -> None:
         self.offset = 8  # the call pushed the return address
         self.saved: dict[str, int] = {}  # register -> its slot, from the CFA
-        self.body: tuple[int, dict[str, int]] | None = None  # state after the prologue
+        self.body: tuple[int, dict[str, int], str] | None = None  # state after the prologue
+        self.reg = "rsp"  # #373: rbp once a dynamic frame set it (CFA = rbp + offset)
 
     def after(self, i: IrInstr) -> list[str]:
         m, ops = i.mnemonic, i.operands
@@ -85,21 +86,32 @@ class _Cfi:
             and ops[0].info.canonical == "rsp"
             and isinstance(ops[1], ImmOp)
         ):
-            delta = ops[1].value if m == "sub" else -ops[1].value
-            self.offset += delta
-            out.append(f"    .cfi_adjust_cfa_offset {delta}")
+            if self.reg == "rsp":
+                delta = ops[1].value if m == "sub" else -ops[1].value
+                self.offset += delta
+                out.append(f"    .cfi_adjust_cfa_offset {delta}")
+        elif (
+            m == "mov"
+            and len(ops) == 2
+            and isinstance(ops[0], RegOp)
+            and isinstance(ops[1], RegOp)
+            and {ops[0].info.canonical, ops[1].info.canonical} == {"rsp", "rbp"}
+        ):
+            self.reg = ops[0].info.canonical  # mov rbp, rsp: the CFA from rbp (#373); mov rsp, rbp: back
+            out.append(f"    .cfi_def_cfa_register {self.reg}")
         return out
 
     def mark_body(self) -> None:
         if self.body is None:
-            self.body = (self.offset, dict(self.saved))
+            self.body = (self.offset, dict(self.saved), self.reg)
 
     def resume(self) -> list[str]:
         """After a ret: the next instruction is reached by a jump from the body."""
-        offset, saved = self.body if self.body is not None else (8, {})
-        out = [f"    .cfi_def_cfa_offset {offset}"] if offset != self.offset else []
+        offset, saved, reg = self.body if self.body is not None else (8, {}, "rsp")
+        out = [f"    .cfi_def_cfa_register {reg}"] if reg != self.reg else []
+        out += [f"    .cfi_def_cfa_offset {offset}"] if offset != self.offset else []
         out += [f"    .cfi_offset {r}, {o}" for r, o in saved.items() if self.saved.get(r) != o]
-        self.offset, self.saved = offset, dict(saved)
+        self.offset, self.saved, self.reg = offset, dict(saved), reg
         return out
 
 

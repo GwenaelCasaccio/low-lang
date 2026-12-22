@@ -1394,13 +1394,46 @@ def _with_frame(body: list[IrNode], size: int, line: int) -> list[IrNode]:
     return [frame("sub"), *walk(body)]
 
 
+def _with_frame_pointer(body: list[IrNode], alloc: exprs.Allocation, line: int) -> list[IrNode]:
+    """#373, `on stack @max(N)` arrays: rsp moves down during the function. rbp = rsp once the frame
+    is reserved; what the frame holds (spills, local arrays, cold saves, stack arguments) is
+    addressed from rbp, the outgoing arguments of the calls from rsp (they go where it is); and
+    mov rsp, rbp before every return gives the arrays back."""
+    origin = f"cadre dynamique (tableaux sur la pile, {alloc.dynamic} o au plus) : rbp tient le cadre"
+
+    def framed(i: IrInstr) -> IrInstr:
+        ops = tuple(
+            dataclasses.replace(o, base="rbp") if isinstance(o, MemOp) and o.base == "rsp" and o.disp >= alloc.outgoing
+            else o for o in i.operands
+        )  # fmt: skip
+        if ops == i.operands:
+            return i
+        left = any(isinstance(o, MemOp) and o.base == "rsp" for o in ops)  # an outgoing argument still from rsp
+        return dataclasses.replace(i, operands=ops, source=i.source if left else i.source.replace("[rsp", "[rbp"))
+
+    def walk(nodes: list[IrNode]) -> list[IrNode]:
+        out: list[IrNode] = []
+        for n in nodes:
+            if isinstance(n, IrLoop):
+                n.body = walk(n.body)
+            elif isinstance(n, IrInstr):
+                if n.mnemonic == "ret" or n.tail:
+                    out.append(IrInstr("mov", (RegOp("rsp"), RegOp("rbp")), n.line, "mov rsp, rbp", origin=origin))
+                n = framed(n)  # noqa: PLW2901
+            out.append(n)
+        return out
+
+    return [IrInstr("mov", (RegOp("rbp"), RegOp("rsp")), line, "mov rbp, rsp", origin=origin), *walk(body)]
+
+
 def _with_saved(body: list[IrNode], saved: list[str], registers: dict[str, str], line: int) -> list[IrNode]:
     """Callee-saved registers taken by variables: `push` at the entry, `pop` (reverse order)
     before every ret."""
     owner = {reg_info(r).canonical: v for v, r in registers.items() if reg_info(r) is not None}  # type: ignore[union-attr]
 
     def save(m: str, reg: str) -> IrInstr:
-        why = f"{reg} est callee-saved (ABI System V), pris par '{owner.get(reg, '?')}': sauvegardé à l'entrée"
+        who = f"pris par '{owner[reg]}'" if reg in owner else "pris par le cadre dynamique" if reg == "rbp" else "pris"
+        why = f"{reg} est callee-saved (ABI System V), {who}: sauvegardé à l'entrée"
         return IrInstr(m, (RegOp(reg),), line, f"{m} {reg}", origin=why)
 
     def walk(nodes: list[IrNode]) -> list[IrNode]:
@@ -1531,7 +1564,7 @@ def _frame(f: s.Function, fn: _Fn) -> Frame:
         elem, count = kinds[name][1:-1].split("; ")
         slots.append(StackSlot(name, disp, exprs.ELEM_SIZE[elem] * int(count), "array", kinds[name]))
     slots.sort(key=lambda sl: sl.disp)
-    return Frame(list(fn.alloc.saved), fn.alloc.frame, slots)
+    return Frame(list(fn.alloc.saved), fn.alloc.frame, slots, fn.alloc.dynamic)
 
 
 def _declare_globals(fn: _Fn, globals_: list[s.Global]) -> None:
@@ -1920,6 +1953,8 @@ def _x86(module: s.Module, diags: list[Diagnostic], avx512: bool) -> tuple[Progr
             fn.error(line, msg)
         fn.defined.add("rsp")
         fn.pushed |= set(fn.alloc.saved)  # saved by the prologue that _with_saved adds
+        if fn.alloc.dynamic:
+            fn.pushed.add("rsp")  # #373: moved by stack_alloc, given back by mov rsp, rbp (_with_frame_pointer)
         fn.aligned = alignment.facts(f)
         fn.addresses = constant_addresses(f)
         hidden = local_names(f)
@@ -1981,6 +2016,8 @@ def _x86(module: s.Module, diags: list[Diagnostic], avx512: bool) -> tuple[Progr
         body = products.one_multiplication(body)
         body = folds.fold_copies(body)
         unmade = boolflags.reuse(f, body, signatures, fn.alloc.saved)
+        if fn.alloc.dynamic:
+            body = _with_frame_pointer(body, fn.alloc, f.line)
         if fn.alloc.frame:
             body = _with_frame(body, fn.alloc.frame, f.line)
         if fn.alloc.saved:
@@ -2034,6 +2071,7 @@ def _x86(module: s.Module, diags: list[Diagnostic], avx512: bool) -> tuple[Progr
         declared = [d for d in exprs.walk(written_f.body) if isinstance(d, s.VarDecl)]
         ir.variables += [(d.name, d.kind, d.line, False) for d in declared]
         ir.stack = _frame(f, fn)
+        ir.stack_arrays = fn.alloc.dynamic
         ir.tables = list(fn.tables)
         ir.globals = {g.name: g for g in module.globals if g.symbol}
         ir.globals |= {g.name: g for g in pool.values()}  # float literals: the interpreter compares with them

@@ -272,10 +272,51 @@ test "after a peak, trim gives the pages back" {
 }
 ```
 
+## When the call stack is enough: `on stack @max(N)`
+
+A buffer used only inside one function, with a known upper bound, can live on the call stack
+itself:
+
+```cl
+fn sum(p: ptr<u64>, n: u64) -> u64 {
+    var s: u64 = 0
+    for (var i: u64 = 0; i < n; i += 1) {
+        s += p[i]
+    }
+    return s
+}
+
+fn squares(n: u64) -> u64 {
+    var sq: [u64; n] on stack @max(256)     // n elements, taken at run time
+    for (var i: u64 = 0; i < n; i += 1) {
+        sq[i] = i * i
+    }
+    return sum(sq, n)                       // given back at the return
+}
+
+test "squares on the stack" {
+    assert(squares(10) == 285)
+}
+```
+
+`sq` is a `ptr<u64>`. The function checks `n <= 256` (more goes to the trap), moves `rsp` down
+by `n * 8` bytes, aligns it on 64, and gives everything back at its return. That is a few
+instructions and no call. Since `rsp` moves, the function keeps `rbp` as its frame pointer on
+x86-64 (and has no red zone any more); `cpu-lang check` says so:
+
+```text
+  squares: rbp pris par le cadre dynamique (tableaux sur la pile, 2111 o au plus ; pas de zone rouge)
+```
+
+The bound makes the worst case known: the stack analysis of `spawn(stack = ...)` counts it. Such
+an array cannot be declared inside a loop, nor in an `@inline`, `gen` or `async` function. Use
+the second stack when the buffer must outlive the function or has no bound.
+
 ## Summary
 
 | You want | Write |
 |---|---|
+| a bounded buffer for one function, on the call stack | `var buf: [T; n] on stack @max(N)` |
 | a run-time-sized buffer, freed at the end of a block | `sstack { var p = sstack_alloc_or_exit(T, n) ... }` |
 | to handle a full stack yourself | `sstack_alloc(T, n)` → `Option<ptr<T>>` |
 | to return memory to the caller | `-> slice<T in sstack>`, called inside the caller's block |

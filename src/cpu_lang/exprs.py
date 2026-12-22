@@ -845,10 +845,28 @@ class Allocation:
     # a call in a @cold block -> (variable, register, slot) saved before it, restored after: the
     # variables live across it in a register it writes (the hot path keeps them there)
     cold_saves: dict[int, list[tuple[str, str, int]]] = dataclasses.field(default_factory=dict)
+    # #373: `var buf: [T; n] on stack @max(N)`: the stack pointer moves during the function, its
+    # frame is addressed from rbp (sema._with_frame_pointer); the bytes it may take, at most
+    dynamic: int = 0
+    outgoing: int = 0  # bytes at the bottom of the frame for the stack arguments of the calls
 
     def entry_offset(self, name: str) -> int:
         """Displacement of a stack argument from rsp once the prologue (push, sub rsp) has run."""
         return self.stack_args[name] + 8 * len(self.saved) + self.frame
+
+
+def stack_allocs(f: s.Function) -> int:
+    """#373: the bytes f's `on stack @max(N)` arrays may take at most (N elements each, and 63 for
+    the alignment on 64 bytes); 0: none, rsp fixed after the prologue."""
+    total = 0
+    for st in walk(f.body):
+        if isinstance(st, s.Assign) and isinstance(st.value, s.Atomic) and st.value.fn == "stack_alloc":
+            most = st.value.args[1]
+            decl = next((d for d in walk(f.body) if isinstance(d, s.VarDecl) and isinstance(st.target, s.Name)
+                         and d.name == st.target.ident), None)  # fmt: skip
+            size = ELEM_SIZE.get(decl.kind[4:-1], 8) if decl is not None else 8
+            total += (most.value if isinstance(most, s.Imm) else 0) * size + 63
+    return total
 
 
 RED_ZONE = X86_64.red_zone  # System V: bytes below rsp that a leaf function may use without moving rsp
@@ -1068,7 +1086,11 @@ def allocate(
     decls = [st for st in walk(f.body) if isinstance(st, s.VarDecl)]
     variables = {p.name for p in f.params} | {d.name for d in decls}
     reserved = named_registers(f, variables)
+    dynamic = stack_allocs(f)  # #373: rbp holds the frame, rsp moves under it
+    if dynamic:
+        reserved = reserved | {"rbp"}
     out = Allocation({}, reserved, [])
+    out.dynamic, out.outgoing = dynamic, outgoing
     addressed = address_taken(f)
     out.addressed = frozenset(addressed)
     live = live_ranges(f, noreturn)
@@ -1331,7 +1353,7 @@ def allocate(
         taken[cls] += [(n, r) for n, r in got.items()]
         callee.update(got_saved)
         in_memory |= {n for n in failed if n not in callee}
-    out.saved = [c for c in SAVED_GPR if c in callee.values()]
+    out.saved = [c for c in SAVED_GPR if c in callee.values() or (dynamic and c == "rbp")]
     kinds = {d.name: t.cls for d, t in auto} | {p.name: t.cls for p in f.params if (t := type_of(p.kind)) is not None}
     held_regs = {n: r for c in taken.values() for n, r in c} | callee
     for n in in_memory:
@@ -1377,9 +1399,11 @@ def allocate(
         saves_end = max(saves_end, offset)
     end = saves_end
     # a frame when spills cannot use the red zone, or for typed calls (rsp aligned, stack arguments)
-    frame = (bool(spilled or sizes) and (bool(callees(f)) or end > RED_ZONE)) or (
-        strict if aligned is None else aligned
-    )
+    frame = (
+        (bool(spilled or sizes) and (bool(callees(f)) or end > RED_ZONE))
+        or (strict if aligned is None else aligned)
+        or dynamic
+    )  # #373: no red zone under a stack that moves
     if frame:  # rsp 16-aligned at the calls: return address + pushes + frame = 0 mod 16
         total = outgoing + end
         out.frame = total + (8 - (total + 8 * len(out.saved)) % 16) % 16
@@ -4752,6 +4776,10 @@ class Lowerer:
                     raise self.fail(f"'{stmt}': pause() ne rend rien")
                 self.raw("pause")
                 return self.out
+            if e.fn == "stack_alloc":
+                assert isinstance(result, s.Name)
+                self.stack_alloc(result, e.args[0], e.args[1])
+                return self.out
             if e.fn == "atomic_store" and result is not None:
                 raise self.fail(f"'{stmt}': atomic_store ne rend rien")
             if e.fn == "atomic_load" and result is None:
@@ -4792,6 +4820,42 @@ class Lowerer:
         except _LoweringError:
             return []
         return self.out
+
+    def stack_alloc(self, result: s.Name, count: s.Expr, most: s.Expr) -> None:
+        """`var buf: [T; n] on stack @max(N)` (#373): n > N goes to the trap; then sub rsp, n *
+        size_of(T), and rsp, -64 (the start aligned on 64 bytes, rsp still on 16 at the calls),
+        buf = rsp. The function addresses its frame from rbp from its prologue on (sema._with_frame):
+        rsp moves under it; mov rsp, rbp gives it all back before the epilogue."""
+        rt = self.fn.var_type(result.ident, self.line)
+        if rt is None or not rt.name.startswith("ptr<"):
+            raise _LoweringError
+        size = ELEM_SIZE.get(rt.name[4:-1], 8)
+        if not isinstance(most, s.Imm):
+            raise self.fail(f"@max({most}) : une constante, le nombre d'éléments au plus")
+        self.type = TYPES["u64"]
+        home = self.fn.unspill(result)
+        dest = self.reg(home) if isinstance(home, s.Name) else self.temp()
+        rsp = RegOp("rsp")
+        if isinstance(count, s.Imm):
+            if count.value > most.value:
+                raise self.fail(f"{count.value} éléments, plus que @max({most.value})")
+            self.raw("sub", rsp, ImmOp(-(-count.value * size // 64) * 64))
+        else:
+            n = self.fn.unspill(count)
+            src = self.reg(n) if isinstance(n, s.Name) else None
+            if src is None:
+                raise self.fail(f"'{count}' : le nombre d'éléments dans une variable")
+            self.raw("cmp", src, ImmOp(most.value))
+            self.jump_to_trap("ja")  # more than @max: the stack would go past what was counted
+            self.raw("mov", dest, src)
+            if size > 1:
+                self.raw("imul", dest, dest, ImmOp(size))
+            self.raw("sub", rsp, dest)
+        self.raw("and", rsp, ImmOp(-64))
+        self.raw("mov", dest, rsp)
+        if not isinstance(home, s.Name):
+            self.finish_reg(result, dest, normalize=False)
+            self.release(dest)
 
     def cell(self, cell: s.Index) -> MemOp:
         mem = self.operand(self.fn.unspill(self.index_mem(cell.base, cell.index, cell.field)))
