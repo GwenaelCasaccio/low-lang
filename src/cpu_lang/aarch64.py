@@ -1252,6 +1252,20 @@ class _Fn:
             assert isinstance(result, s.Name)
             self.stack_alloc(result, e.args[0], e.args[1])
             return
+        if e.fn == "stack_save":  # stack { } (#374): mov xN, sp at the entry ...
+            assert isinstance(result, s.Name)
+            home = self.homes.get(result.ident)
+            if isinstance(home, str):
+                self.emit("mov", RegOp(home), RegOp("xsp"))
+            else:
+                self.emit("mov", RegOp(SCRATCH), RegOp("xsp"))
+                self.store(result.ident, _InReg(SCRATCH, U64))
+            return
+        if e.fn == "stack_restore":  # ... mov sp, xN at each exit
+            v = self.value(e.args[0], U64)
+            self.emit("mov", RegOp("xsp"), RegOp(v.reg))
+            self.release(v)
+            return
         if e.fn == "atomic_store" and result is not None:
             raise UnsupportedError(self.line, f"'{e}' : atomic_store ne rend rien")
         if e.fn == "atomic_load" and result is None:
