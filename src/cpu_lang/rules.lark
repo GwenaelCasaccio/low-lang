@@ -7,19 +7,25 @@ start: _NL? rule*
 
 rule: "rule" NAME _NL clause* block+ "end" _NL?
 
-?clause: kind | each | every | let | where | group | title | assume
+?clause: kind | each | every | let | where | group | order | title | assume
 
 kind: "kind" STRING _NL
-each: "each" NAME "from" PY maximal? matching? cond? _NL
+each: "each" NAME "from" PY maximal? (matching | along)? cond? _NL
 every: "every" NAME "from" PY matching cond? "collect" names _NL
 let: "let" names "=" PY cond? _NL
 where: "where" PY _NL
 group: "group" "collect" names _NL
+order: "order" PY _NL
 title: "title" PY _NL
 assume: "assume" PY _NL
 
 maximal: "maximal" PY
 matching: "matching" CODE ("|" CODE)*
+// A path pattern: statements in a row, `...` any number of them (as many as `when` allows).
+along: "along" path ("||" path)*
+path: item+
+item: CODE when? OPTIONAL? | DOTS when?
+when: "when" PY
 cond: "where" PY
 names: NAME ("," NAME)*
 
@@ -30,15 +36,18 @@ insert: "insert" (before | at) CODE+ _NL
 before: "before" PY
 at: "at" PY indent?
 indent: "indent" PY
-replace: "replace" CODE ("," CODE)* "by" CODE "in" PY _NL
+replace: "replace" VALUE? CODE ("," CODE)* "by" CODE "in" PY _NL
 replace_line: "replace" "line" PY "by" CODE+ _NL
 replace_span: "replace" "span" PY "to" PY "by" CODE+ _NL
 
 NAME: /[A-Za-z_][A-Za-z0-9_]*/
 STRING: /"[^"\n]*"/
 CODE: /`[^`\n]*`/
+DOTS: "..."
+OPTIONAL: "?"
+VALUE: "value"
 // A Python expression: the rest of the line, up to the next keyword of the clause.
-PY: /(?:(?![\t ]+(?:where|maximal|matching|indent|to|by|collect)[\t ])[^\n`])+/
+PY: /(?:(?![\t ]+(?:where|maximal|matching|along|when|indent|to|by|collect)[\t ])(?![\t ]*(?:\|\||\.\.\.|\?))[^\n`])+/
 _NL: /([\t ]*(\/\/[^\n]*)?\r?\n)+/
 
 %ignore /[\t ]+/

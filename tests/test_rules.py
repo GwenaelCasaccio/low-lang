@@ -149,4 +149,60 @@ end
 
 
 def test_the_rule_file_of_advise_reads() -> None:
-    assert set(rules.rule_file("advise.rules")) == {"invariant", "strength", "table"}
+    assert set(rules.rule_file("advise.rules")) == {"invariant", "strength", "table", "loads"}
+
+
+BLOCK = """\
+fn g(a: ptr<u64>, n: u64) -> u64 {
+    var s: u64 = 0
+    s += 1
+    s += 2
+    a[0] = 5
+    s += 3
+    return s
+}
+"""
+RUNS = """
+rule runs
+    each F from functions()
+    each R from F.body along %s
+    title str([x.line for x in R])
+    rewrite
+end
+"""
+
+
+@pytest.mark.parametrize(
+    ("path", "runs"),
+    [
+        # `...` as long as its condition holds, then the next run after its end
+        ("`s += A` ... when isa(X, Assign) and isa(X.target, Name)", [[3, 4], [6]]),
+        # an optional last step: taken when it matches
+        ('`s += A` ... when isa(getattr(X, "target", None), Name) `a[0] = B` ?', [[3, 4, 5], [6]]),
+        # alternatives tried in order at each place
+        ("`a[0] = B` || `_` when isa(X, Return)", [[5], [7]]),
+        # a step that does not match: no run there
+        ("`var s: u64 = 0` `s += 2`", []),
+        ("`var s: u64 = 0` `s += A` when A.value == 1", [[2, 3]]),
+    ],
+)
+def test_a_path_pattern_finds_the_runs_of_statements_it_matches(path: str, runs: list[list[int]]) -> None:
+    assert [m.title for m in _run(RUNS % path, BLOCK)] == [str(r) for r in runs]
+
+
+def test_order_sorts_the_bindings_and_replace_value_keeps_what_is_written() -> None:
+    found = _run(
+        """
+rule backwards
+    each F from functions()
+    each S from F.body matching `T += A`
+    order -S.line
+    title str(S.line)
+    rewrite
+        replace value `A` by `A * 2` in S
+end
+""",
+        BLOCK.replace("a[0] = 5", "a[s] += s"),
+    )
+    assert [m.title for m in found] == ["6", "5", "4", "3"]
+    assert "    a[s] += s * 2\n" in found[1].text  # a[s], what it writes, unchanged

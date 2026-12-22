@@ -317,6 +317,13 @@ def _library(module: s.Module, lines: list[str]) -> dict[str, object]:
         "fresh": lambda f, stem, mine=(): _fresh(f, stem, set(mine)),
         "fresh_names": fresh_names,
         "fresh_global": fresh_global,
+        "plain": lambda st: isinstance(st, (s.Assign, s.VarDecl)) and _alone(lines, st),
+        "reads": lambda e: [n for n in _nodes(e) if isinstance(n, s.Index)],
+        "breaks": effects.changes_memory,  # a store, a call, raw code: the memory may change
+        "writes_names": lambda st: (
+            {st.name} if isinstance(st, s.VarDecl) else {t.ident for t in _nodes(st.target) if isinstance(t, s.Name)}
+        ),
+        "element": lambda idx, f: _element(module, kinds_of(f), idx),
         "CONSTANT_KINDS": CONSTANT_KINDS,
         "INTEGER_KINDS": INTEGER_KINDS,
         "TABLE_SPAN": TABLE_SPAN,
@@ -2094,15 +2101,6 @@ def _count(st: s.Assign | s.VarDecl, e: s.Expr) -> int:
     return sum(1 for n in _nodes(_value(st)) if n == e)
 
 
-def _reads(node: object) -> list[s.Index]:
-    return [n for n in _nodes(node) if isinstance(n, s.Index)]
-
-
-def _breaks(st: s.Stmt) -> bool:
-    """A store, a call, raw code: the memory may change."""
-    return effects.changes_memory(st)
-
-
 def _element(module: s.Module, kinds: dict[str, str], idx: s.Index) -> str | None:
     kind = kinds.get(idx.base, "")
     if (m := re.fullmatch(r"ptr<(\w+)>", kind)) or (m := re.fullmatch(r"\[(\w+);.*\]", kind)):
@@ -2119,61 +2117,9 @@ def _element(module: s.Module, kinds: dict[str, str], idx: s.Index) -> str | Non
 
 
 def repeated_loads(module: s.Module, lines: list[str]) -> Iterator[Rewrite]:
-    for f in _own_functions(module):
-        kinds = _kinds(f)
-        for loop in _loops(f.body):
-            yield from _runs(module, f, kinds, loop.body, lines)
-
-
-def _runs(
-    module: s.Module, f: s.Function, kinds: dict[str, str], body: tuple[s.Stmt, ...], lines: list[str]
-) -> Iterator[Rewrite]:
-    """In one block: a load read twice or more with nothing in between that could change it."""
-    open_: dict[s.Index, list[s.Assign | s.VarDecl]] = {}
-    counts: dict[s.Index, int] = {}
-    done: list[tuple[s.Index, list[s.Assign | s.VarDecl], int]] = []
-
-    def close(keys: list[s.Index]) -> None:
-        done.extend((k, open_.pop(k), counts.pop(k)) for k in keys)
-
-    for st in body:
-        if isinstance(st, (s.Assign, s.VarDecl)) and _alone(lines, st):
-            for idx in _reads(_value(st)):
-                if idx.base in kinds and _element(module, kinds, idx) is not None:
-                    users = open_.setdefault(idx, [])
-                    if st not in users:
-                        users.append(st)
-                    counts[idx] = counts.get(idx, 0) + 1
-            if _breaks(st):
-                close(list(open_))
-                continue
-            written = (
-                {st.name}
-                if isinstance(st, s.VarDecl)
-                else {t.ident for t in _nodes(st.target) if isinstance(t, s.Name)}
-            )
-            close([k for k in open_ if written & {n.ident for n in _nodes(k.index) if isinstance(n, s.Name)}])
-        else:
-            close(list(open_))
-    close(list(open_))
-    for idx, users, count in done:
-        if count < 2:
-            continue
-        name = _fresh(f, "ld", set())
-        first = users[0]
-        indent = _indent(lines[first.line - 1])
-        kind = _element(module, kinds, idx)
-        changes = {st.line: [_indent(lines[st.line - 1]) + str(_replace_reads(st, idx, s.Name(name)))] for st in users}
-        text = _edit(lines, changes, {first.line: [f"{indent}var {name}: {kind} = {idx}"]})
-        yield Rewrite(
-            "chargement", f"lire {idx} une fois ({count} lectures, ligne {first.line})", f.name, text, [first.line]
-        )
-
-
-def _replace_reads(st: s.Assign | s.VarDecl, idx: s.Index, name: s.Name) -> s.Stmt:
-    if isinstance(st, s.Assign):
-        return dataclasses.replace(st, value=_replace(st.value, idx, name))  # type: ignore[arg-type]
-    return dataclasses.replace(st, init=_replace(st.init, idx, name))  # type: ignore[arg-type]
+    """A load read twice or more in a block, nothing in between that could change it: read
+    once, into a variable (rule loads, a path pattern)."""
+    return _ruled("loads", module, lines)
 
 
 def _layout(fields: tuple[tuple[str, str], ...]) -> int:

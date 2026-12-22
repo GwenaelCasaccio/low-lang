@@ -94,3 +94,26 @@ rule table
         insert at top(F) indent "" `const NAME: [K; {len(ENTRIES)}] = [{", ".join(map(str, ENTRIES))}]` ``
         replace span M to END by `var KEY: u64 = min({M.value}, {max(BY) + 1})` `READ`
 end
+
+// a[i] lu plusieurs fois dans un bloc, rien entre les lectures qui puisse le changer (ni
+// écriture en mémoire, ni appel, ni écriture de i) : lu une fois, dans une variable. Un motif de
+// chemin : la première lecture, puis `...` tant que rien ne change a[i], puis peut-être une
+// dernière lecture (qui écrit, elle, la mémoire ou i).
+rule loads
+    kind "chargement"
+    each F from functions()
+    each L from loops(F)
+    each IDX from unique(r for x in L.body if plain(x) for r in reads(value(x))) where element(IDX, F) is not None
+    let READS = lambda x: plain(x) and IDX in reads(value(x))
+    let KEEPS = lambda x: plain(x) and not breaks(x) and not writes_names(x) & {n.ident for n in nodes(IDX.index) if isa(n, Name)}
+    each RUN from L.body along `_` when READS(X) and not KEEPS(X) || `_` when READS(X) and KEEPS(X) ... when KEEPS(X) `_` when READS(X) ?
+    // dans l'ordre où chaque suite se ferme (une écriture, la fin du bloc), comme avant
+    order (F.line, L.line, L.body.index(RUN[-1]) + KEEPS(RUN[-1]), L.body.index(RUN[0]), reads(value(RUN[0])).index(IDX))
+    let USERS = [x for x in RUN if READS(x)]
+    let COUNT = sum(reads(value(x)).count(IDX) for x in USERS) where COUNT >= 2
+    let LD, FIRST = fresh(F, "ld"), USERS[0]
+    title f"lire {IDX} une fois ({COUNT} lectures, ligne {FIRST.line})"
+    rewrite
+        insert before FIRST `var LD: {element(IDX, F)} = IDX`
+        replace value `IDX` by `LD` in USERS
+end

@@ -2330,8 +2330,8 @@ $ cpu-lang advise examples/advise.cl
 
 #### Les réécritures écrites en règles (#679)
 
-Trois réécritures d'`advise` ne sont plus écrites en Python mais en règles : l'invariant, la
-réduction de force (avec la LFTR) et la table de constantes. Leurs règles sont dans
+Quatre réécritures d'`advise` ne sont plus écrites en Python mais en règles : l'invariant, la
+réduction de force (avec la LFTR), la table de constantes et la lecture répétée. Leurs règles sont dans
 `src/cpu_lang/advise.rules`, la grammaire dans `rules.lark`, le moteur dans `rules.py`. Une
 règle est une requête qui lie des **métavariables** (des noms en majuscules), puis un ou
 plusieurs blocs `rewrite`, chacun une réécriture du source :
@@ -2359,28 +2359,44 @@ end
   métavariable libre est liée par le motif, une métavariable liée doit être égale) ; `every X
   from … matching … collect C` exige que tous les éléments correspondent, les autres
   métavariables unifiées entre eux (le même `T` dans chaque bras d'un `match`) ; `group collect
-  S` réunit les liaisons qui ne diffèrent que par `S`.
+  S` réunit les liaisons qui ne diffèrent que par `S` ; `order` les trie.
+- **Les motifs de chemin** (`along`, le `...` de Coccinelle) : des instructions qui se suivent
+  dans un bloc. `_` est n'importe quelle instruction, `when` la condition de chaque instruction
+  prise (`X` dans l'expression), `...` autant d'instructions que sa condition le permet, `?` un
+  pas facultatif, `||` une autre forme. Comme une expression régulière : le premier départ à
+  gauche, `...` le plus long possible, la recherche suivante après la fin de la précédente. La
+  lecture répétée s'écrit ainsi : la première lecture de `a[i]`, puis tout ce qui ne change pas
+  `a[i]`, puis peut-être une dernière lecture (celle qui écrit la mémoire ou `i`) :
+
+  ```
+  each RUN from L.body along `_` when READS(X) and not KEEPS(X) || `_` when READS(X) and KEEPS(X) ... when KEEPS(X) `_` when READS(X) ?
+  ```
+
+  Le chemin reste dans un bloc : un `if` ou une boucle compte pour une instruction, ses
+  branches ne sont pas suivies.
 - **Les conditions et les valeurs** (`where`, `let`, `title`, `assume`) sont des expressions
   Python, comme les règles de script de Coccinelle, avec les prédicats nommés d'advise
   (`alone`, `invariant`, `writes`, `induction`, `fresh`…, dans `advise._library`).
 - **Les modifications** : `insert before X` / `insert at LIGNE [indent X]` ajoutent des lignes,
-  `replace `p` by `t` in S` remplace un nœud dans chaque instruction `S` et la réimprime,
+  `replace `p` by `t` in S` remplace un nœud dans chaque instruction `S` et la réimprime
+  (`replace value` dans la valeur seulement, pas dans ce que l'instruction écrit),
   `replace line` et `replace span A to B` remplacent des lignes. Une ligne modèle est du texte
   où une métavariable liée vaut son impression et `{expr}` la valeur de l'expression ; une
   métavariable liée à une liste répète la ligne une fois par élément.
 
 Les règles décident seulement de ce qui se réécrit : le coût est toujours celui du
-simulateur, et la vérification celle d'advise. Les trois règles donnent exactement ce que
-donnait le code Python (titres, texte réécrit, lignes ajoutées et retirées, hypothèses),
+simulateur, et la vérification celle d'advise. Les quatre règles donnent exactement ce que
+donnait le code Python, dans le même ordre (titres, texte réécrit, lignes ajoutées et retirées, hypothèses),
 comparé sur les exemples, les bancs, la std et les sources des tests.
 
-**Bilan** (critère de #679) : 263 lignes de Python spécifique deviennent 84 lignes de règles
-(−68 %), plus 65 lignes de prédicats, 11 de `_induction` (inchangée) et 18 de raccordement, soit
-178 lignes (−32 %). Le moteur et sa grammaire coûtent 639 lignes une fois pour toutes. Le temps
-d'advise ne change pas (0,49 s contre 0,45 s pour ces trois réécritures sur 78 fichiers). Les conditions difficiles (la LFTR) restent
+**Bilan** (critère de #679) : pour les trois premières, 263 lignes de Python spécifique
+deviennent 84 lignes de règles (−68 %), plus 65 lignes de prédicats, 11 de `_induction`
+(inchangée) et 18 de raccordement, soit 178 lignes (−32 %). La lecture répétée, avec les motifs
+de chemin : 57 lignes deviennent 17 lignes de règle, plus 7 de prédicats et 4 de raccordement,
+soit 28 (−51 %). Le moteur et sa grammaire coûtent 752 lignes une fois pour toutes. Le temps
+d'advise ne change pas (0,49 s contre 0,45 s pour les trois premières sur 78 fichiers). Les conditions difficiles (la LFTR) restent
 des expressions Python : ce qui devient déclaratif, c'est la structure (requête, motifs,
-modifications), pas la logique des conditions. Les motifs le long des chemins (le `...` de
-Coccinelle) ne sont pas faits.
+modifications), pas la logique des conditions.
 
 ### `cpu-lang profile` : les cycles du programme réel, boucle par boucle
 
@@ -7684,6 +7700,9 @@ src/cpu_lang/
   3,60), `count_random` (10,7, 2,9), `xor_load` (1,62, 1,37)
 - [x] `advise` : l'invariant, la réduction de force et la table de constantes écrits en règles
   (`advise.rules`, moteur `rules.py`), mêmes sorties qu'avant (#679)
+- [x] Règles : motifs de chemin (`along`, `...`, `when`, `?`), `order`, `replace value` ; la
+  lecture répétée écrite en règle (#679)
+- [ ] Règles : chemins à travers les branches d'un `if` et les boucles (graphe de flot)
 - [x] `advise` : trois niveaux, sûre / hypothèse (confirmée par `--apply`) / explication (ce
   que le compilateur fait déjà : la division par une constante) (#10)
 - [x] `advise`, infrastructure : alias (`alias.py` : non / peut / certain, par `noalias`, types

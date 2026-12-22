@@ -25,6 +25,11 @@ names, clause after clause, each clause keeping or multiplying the bindings of t
     metavariables unified across them; C becomes the list of each element's C.
   - `let X = PY [where PY]`, `where PY`: a value, a condition.
   - `group collect S, ...`: the bindings equal apart from S made one, S the list of their S.
+  - `order PY`: the bindings sorted by the value of PY (stable).
+  - `each R from BLOCK along `p` when PY ... when PY `q` ? || ...`: a path pattern, R each run
+    of statements of the block it matches: statements in a row (`_` for any, X the statement
+    in its `when`), `...` as many as its `when` allows, `?` an optional step. Like a regular
+    expression: leftmost first, `...` greedy, the next run searched after the end of one.
   - `title PY`, `assume PY`: the rewrite's title and hypothesis (`advise.Rewrite`), f-strings.
 
 Each rewrite block (`rewrite [NAME] [where PY]`) makes one rewrite of the source per binding, by
@@ -65,7 +70,23 @@ from cpu_lang import syntax as s
 Env = dict[str, Any]
 META = re.compile(r"\b[A-Z][A-Z0-9_]*\b")
 SKIPPED = {"line"}  # fields a pattern never compares: where the code is
-SAFE = ["all", "any", "bool", "dict", "enumerate", "int", "isinstance", "iter", "len", "list", "map", "max", "min"]
+SAFE = [
+    "all",
+    "any",
+    "bool",
+    "dict",
+    "enumerate",
+    "getattr",
+    "hasattr",
+    "int",
+    "isinstance",
+    "iter",
+    "len",
+    "list",
+    "map",
+    "max",
+    "min",
+]
 SAFE += ["next", "range", "reversed", "set", "sorted", "str", "sum", "tuple", "type", "zip"]
 
 
@@ -92,13 +113,23 @@ class Pattern:
 
 @dataclass
 class Clause:
-    op: str  # each, every, let, where, group, title, assume
+    op: str  # each, every, let, where, group, order, title, assume
     names: tuple[str, ...] = ()
     expr: Expr | None = None
     maximal: Expr | None = None
     patterns: tuple[Pattern, ...] = ()
     cond: Expr | None = None
     collect: tuple[str, ...] = ()
+    paths: tuple[tuple[Item, ...], ...] = ()  # `along`: path patterns, tried in order
+
+
+@dataclass
+class Item:
+    """One step of a path pattern: a statement (a pattern, `_` for any), or `...`."""
+
+    pattern: Pattern | None  # None: `...`, any number of statements
+    when: Expr | None = None  # each statement it takes (X) must satisfy this
+    optional: bool = False
 
 
 @dataclass
@@ -111,6 +142,7 @@ class Edit:
     patterns: tuple[Pattern, ...] = ()
     by: Pattern | None = None
     lines: tuple[str, ...] = ()
+    value: bool = False  # `replace value ... in S`: in the value S computes, not in what it writes
 
 
 @dataclass
@@ -174,6 +206,22 @@ class _Build(Transformer[Token, list[Rule]]):
     def cond(self, items: list[Token]) -> tuple[str, Expr]:
         return ("cond", _expr(items[0]))
 
+    def when(self, items: list[Token]) -> Expr:
+        return _expr(items[0])
+
+    def item(self, items: list[Any]) -> Item:
+        first, *rest = items
+        when = next((x for x in rest if isinstance(x, Expr)), None)
+        if first.type == "DOTS":
+            return Item(None, when)
+        return Item(pattern(first[1:-1]), when, any(isinstance(x, Token) and x.type == "OPTIONAL" for x in rest))
+
+    def path(self, items: list[Item]) -> tuple[Item, ...]:
+        return tuple(items)
+
+    def along(self, items: list[tuple[Item, ...]]) -> tuple[str, tuple[tuple[Item, ...], ...]]:
+        return ("along", tuple(items))
+
     def each(self, items: list[Any]) -> Clause:
         name, src, *opts = items
         c = Clause("each", (str(name),), _expr(src))
@@ -182,6 +230,8 @@ class _Build(Transformer[Token, list[Rule]]):
                 c.maximal = value
             elif key == "matching":
                 c.patterns = value
+            elif key == "along":
+                c.paths = value
             else:
                 c.cond = value
         return c
@@ -203,6 +253,9 @@ class _Build(Transformer[Token, list[Rule]]):
 
     def group(self, items: list[tuple[str, ...]]) -> Clause:
         return Clause("group", collect=items[0])
+
+    def order(self, items: list[Token]) -> Clause:
+        return Clause("order", expr=_expr(items[0]))
 
     def title(self, items: list[Token]) -> Clause:
         return Clause("title", expr=_expr(items[0]))
@@ -230,8 +283,9 @@ class _Build(Transformer[Token, list[Rule]]):
 
     def replace(self, items: list[Any]) -> Edit:
         *codes, target = items
-        *olds, new = (pattern(t[1:-1]) for t in codes)
-        return Edit("replace", at=_expr(target), patterns=tuple(olds), by=new)
+        value = codes[0].type == "VALUE"
+        *olds, new = (pattern(t[1:-1]) for t in codes if t.type == "CODE")
+        return Edit("replace", at=_expr(target), patterns=tuple(olds), by=new, value=value)
 
     def replace_line(self, items: list[Any]) -> Edit:
         target, *lines = items
@@ -276,6 +330,8 @@ def _meta(node: object) -> str | None:
 
 def match(pat: object, node: object, env: Env) -> Env | None:
     """The bindings with which `pat` is `node`, extending env; None if it is not."""
+    if pat == s.Name("_"):
+        return env  # `_`: anything
     name = _meta(pat)
     if name is not None:
         if name in env and env[name] is not None:
@@ -394,6 +450,11 @@ class Run:
         if c.op == "group":
             yield from self._group(c.collect, envs)
             return
+        if c.op == "order":
+            assert c.expr is not None
+            key = c.expr
+            yield from sorted(envs, key=lambda env: self.eval(key, env))
+            return
         for env in envs:
             yield from self._one(c, env)
 
@@ -418,6 +479,9 @@ class Run:
                 if c.maximal is not None:
                     test = c.maximal
                     src = maximal(src, lambda n: bool(self.eval(test, {**env, name: n})))
+                if c.paths:
+                    yield from self._along(c, env, tuple(src))
+                    return
                 for x in src:
                     got = self._matched(c, {**env, name: x}, x)
                     if got is not None:
@@ -434,6 +498,43 @@ class Run:
             if new is not None and self.holds(c.cond, new):
                 return new
         return None
+
+    def _along(self, c: Clause, env: Env, seq: tuple[object, ...]) -> Iterator[Env]:
+        """The runs of statements a path pattern matches, as regular expressions find them:
+        leftmost first, `...` as long as it can, the next search after the end of a run."""
+        k = 0
+        while k < len(seq):
+            for path in c.paths:
+                found = self._path(path, seq, k, env)
+                if found is not None and found[0] > k:
+                    end, got = found
+                    run = {**got, c.names[0]: seq[k:end]}
+                    if self.holds(c.cond, run):
+                        yield run
+                        k = end
+                        break
+            else:
+                k += 1
+
+    def _path(self, items: tuple[Item, ...], seq: tuple[object, ...], k: int, env: Env) -> tuple[int, Env] | None:
+        """Where the path ends when it starts at seq[k], and its bindings; None if it does not."""
+        if not items:
+            return k, env
+        first, rest = items[0], items[1:]
+        if first.pattern is None:
+            end = k
+            while end < len(seq) and self.holds(first.when, {**env, "X": seq[end]}):
+                end += 1
+            for stop in range(end, k - 1, -1):
+                if (found := self._path(rest, seq, stop, env)) is not None:
+                    return found
+            return None
+        got = match(first.pattern.node, seq[k], env) if k < len(seq) else None
+        if got is not None and self.holds(first.when, {**got, "X": seq[k]}):
+            found = self._path(rest, seq, k + 1, got)
+            if found is not None:
+                return found
+        return self._path(rest, seq, k, env) if first.optional else None
 
     def _every(self, c: Clause, env: Env) -> Iterator[Env]:
         """Every element matches; the collected metavariables listed, the others unified (None
@@ -513,6 +614,9 @@ class Run:
                     by = instantiate(e.by.node, one)
                     for p in e.patterns:
                         new = substitute(new, instantiate(p.node, one), by)
+                if e.value:  # the value only: `a[i] = a[i] + 1` keeps what it writes
+                    part = "value" if isinstance(st, s.Assign) else "init"
+                    new = dataclasses.replace(st, **{part: getattr(new, part)})
                 changes[st.line] = [self._indent(st) + str(new)]
             return
         where = self.eval(e.at, env)
