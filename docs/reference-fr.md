@@ -3771,8 +3771,8 @@ mis à la place des paramètres, à partir des faits connus là où il est :
 - `var m: u64 = x.len` jamais réécrit.
 
 Un fait dont une variable s'écrit dans le bloc n'y sert pas, sauf le test d'une boucle
-`while` ou `for` (#676) : il vaut dans le corps jusqu'à la première écriture d'une de ses
-variables. `while (i < x.len) { s += get(x, i) ; i += 1 }` est prouvé. Une écriture dans un
+`while` ou `for` (#676) ou d'un `if` (#677) : il vaut dans le corps, ou dans la branche,
+jusqu'à la première écriture d'une de ses variables. `while (i < x.len) { s += get(x, i) ; i += 1 }` est prouvé. Une écriture dans un
 `if` ou dans une boucle intérieure arrête le fait dès cette instruction ; un `goto` ou une
 étiquette dans le corps l'arrête dès le début. Après `i += 1`, `i < n` devient `i <= n` (`n`
 que la boucle n'écrit pas ; `i < n <= 2^64 - 1`, aucun débordement).
@@ -3796,17 +3796,76 @@ pour chaque appel et chaque accès, ce qui a été prouvé et à partir de quoi 
 │                   a[i + 3] (l. 26) : R5 : i + 3 < a.len prouvé (i + 4 <= a.len), aucune vérification
 ```
 
+**Sur une variable locale et sur un résultat** (#677) :
+
+```
+fn find(n: { n > 0 }, a: slice<u64, n>, x: u64) -> r: { r < n } {
+    ...                                // chaque return prouve r < n
+}
+
+@bounds(check)
+fn hit(a: slice<u64>, x: u64) -> u64 {
+    if (a.len < 1) {
+        return 0
+    }
+    var k: u64 = find(a.len, a, x)     // k < a.len pour la suite
+    return a[k] + a[find(a.len, a, x)] // aucune vérification
+}
+
+@bounds(check)
+fn cursor(a: slice<u64>, n: { n < a.len }, steps: u64) -> u64 {
+    var k: { k <= n } = 0              // chaque écriture le prouve
+    ...
+    t += a[k]                          // aucune vérification
+    if (k < n) {
+        k += 1                         // obligation k + 1 <= n : prouvée (k < n)
+    }
+```
+
+- **`var k: { k <= n } = e`** (un `u64`, ou `var k: u32 { ... }`) : la déclaration et chaque
+  écriture (`k = e`, `k += e`) sont des obligations, `k` remplacé par la nouvelle valeur ;
+  entre deux écritures, le raffinement est un fait. Les autres noms sont des paramètres
+  entiers (jamais réécrits) ou des `a.len`. Refusés : `&k`, `k` dans une affectation
+  multiple, l'`init` ou le pas d'un `for` (« écris-la dans le corps de la boucle »), `k`
+  variable de boucle.
+- **`-> r: { r < a.len }`** (un `u64`, ou `-> r: u32 { ... }`) : chaque `return e` prouve
+  le raffinement avec `e` à la place de `r`. Chez l'appelant, `var x: u64 = find(...)` (ou
+  `x = find(...)`) donne le fait, les arguments à la place des paramètres, tant que ni `x`
+  ni ces arguments ne s'écrivent ; un appel au milieu d'une expression (`a[find(...)]`,
+  un argument) aussi. Un argument qui n'est pas un atome ne donne pas de fait. Refusé sur
+  un `extern` ou une méthode d'interface : il n'y a pas de `return` à prouver.
+
+Non prouvée, l'obligation d'une écriture ou d'un `return` suit la même règle que celle d'un
+appel : une erreur, ou sous `bounds(check)` un test avant (« testée avant l'écriture »,
+« testée avant le return »).
+
 **La décision** est l'élimination de Fourier-Motzkin sur des contraintes linéaires entières :
 complète sur les rationnels, donc sûre sur les entiers, rapide sur les quelques variables
-d'une obligation. Au-delà de 400 contraintes l'obligation reste non prouvée, jamais prouvée à
-tort.
+d'une obligation. Quand elle ne décide pas (un fait ou le but n'est pas linéaire,
+`i * w + j < a.len`, ou plus de 400 contraintes), **un solveur SMT** prend le relais (#677) :
+z3, sur les entiers, borné en étapes (`rlimit`, pas en secondes : la même réponse quelle que
+soit la charge de la machine). « Inconnu » reste non prouvé, jamais prouvé à tort. Le rapport
+dit « prouvé par le SMT ». Chaque réponse est gardée dans un cache avec la version de z3 qui
+l'a donnée (`$CPU_LANG_CACHE/refine.json`, sinon `~/.cache/cpu-lang/refine.json`) : une
+compilation suivante la relit sans redemander. Sans z3 (dépendance optionnelle :
+`uv sync --extra preuve`), une réponse du cache compte encore ; une question qu'il n'a pas
+reste non prouvée.
+
+```
+@bounds(check)
+fn cell(a: slice<u64>, h: u64, w: u64 { h * w <= a.len }, i: { i < h }, j: { j < w }) -> u64 {
+    return a[i * w + j]   // R5 : i * w + j < a.len prouvé par le SMT, aucune vérification
+}
+```
 
 **Ce qu'un fait veut dire.** Un test du programme compare deux valeurs de la machine : seul un
 test entre deux atomes (une variable d'un type non signé, une longueur, une constante) est un
 fait sur les entiers. `if (k + 1 < x.len)` ne dit rien, `k + 1` peut déborder. Un but sur une
 expression (`a[i + 1]`, un argument `k - 1`) est prouvé sur les entiers avec sa valeur ≥ 0 :
 `+ - *` sont exacts modulo 2^64, donc `0 <= e < n` veut dire que la machine calcule `e`
-lui-même. Un raffinement est un tel but à chaque appel, donc un fait sur les entiers dans la
+lui-même. Le côté du but qui borne l'autre par au-dessus (`n` dans `e < n`, `e` dans `e >= 1`),
+s'il est une expression, est aussi prouvé `<= 2^64 - 1` (#677) : `g(i + 1)` pour
+`j: { j >= 1 }` n'est pas prouvé, `i = 2^64 - 1` donne 0. Un raffinement est un tel but à chaque appel, donc un fait sur les entiers dans la
 fonction.
 
 Refusés, avec un message : écrire un paramètre dont dépend un raffinement ou une longueur ;
@@ -7796,6 +7855,9 @@ src/cpu_lang/
   `zip` sans test, `zip_shortest` sans `min` (#104)
 - [x] Raffinements dans les boucles : le test d'un `while` vaut jusqu'à la première écriture,
   `i += 1` laisse `i <= n`, le test d'une obligation invariante sorti de la boucle (#676)
+- [x] Raffinements sur les locales (`var k: { k <= n }`) et les résultats (`-> r: { r < a.len }`),
+  SMT de secours (z3) avec ses réponses en cache, dépassement vers le haut d'un argument
+  expression suivi (#677)
 - [x] Appel discriminant `index<..> check` : un argument non prouvé testé à l'appel, un argument
   prouvé sans test, dans le rapport et `checks_per_iter` (#219)
 - [x] Coût par construction : tests de bornes, de débordement, copies de structs, mesuré par la

@@ -32,6 +32,7 @@ declared never taken (BranchProfile.bounds): the metric `checks_per_iter` counts
 
 from __future__ import annotations
 
+import contextlib
 import re
 import typing
 from dataclasses import dataclass, field, replace
@@ -41,6 +42,7 @@ from cpu_lang import iterators, refine
 from cpu_lang import syntax as s
 
 U64 = "u64"
+U64_MAX = (1 << 64) - 1
 _SLICE = re.compile(r"slice<(.+)>")
 _ARRAY = re.compile(r"\[(\w+);\s*(\w+)\]")
 
@@ -119,13 +121,13 @@ def _laid_out(structs: list[s.Struct]) -> list[s.Struct]:
 
 def _uses_slices(module: s.Module) -> bool:
     for f in [*module.functions, *module.externs]:
-        if elem(f.ret) or any(elem(p.kind) or p.where for p in f.params):
+        if elem(f.ret) or f.ret_where or any(elem(p.kind) or p.where for p in f.params):
             return True
     if any(elem(kind) for st in module.structs if not st.params for _, kind in st.fields):
         return True
     return any(
         isinstance(n, (s.Range, s.BoundsMode))
-        or (isinstance(n, s.VarDecl) and elem(n.kind))
+        or (isinstance(n, s.VarDecl) and (elem(n.kind) or n.where))
         or (isinstance(n, (s.ForEach, s.Reduction)) and n.source is not None)
         for n in _nodes(module)
     )
@@ -212,6 +214,9 @@ class _Fn:
     fragile: dict[int, set[str]] = field(default_factory=dict)
     dead: set[int] = field(default_factory=set)
     hoisting: list[_Hoisting] = field(default_factory=list)  # the loops around, innermost last
+    refined_vars: dict[str, tuple[s.Cond, ...]] = field(default_factory=dict)  # var k: { k < n } (#677)
+    result: str | None = None  # -> r: { r < a.len }: r (#677)
+    fresh: dict[str, str] = field(default_factory=dict)  # a call's result named in a proof -> its type
 
     def __post_init__(self) -> None:
         for p in self.f.params:
@@ -258,7 +263,8 @@ class _Fn:
     def body(self) -> tuple[s.Stmt, ...]:
         kinds = (s.Range, s.FnCall, s.BoundsMode, s.Iter)
         held = any(elem(k) for fields_ in self.structs.values() for k in fields_.values())
-        if not self.slices and not held and not any(isinstance(n, kinds) for n in _nodes(self.f.body)):
+        refined = self.refined_vars or self.f.ret_where
+        if not self.slices and not held and not refined and not any(isinstance(n, kinds) for n in _nodes(self.f.body)):
             return self.f.body
         return self.block(self.f.body)
 
@@ -279,6 +285,13 @@ class _Fn:
             elif isinstance(st, s.VarDecl) and st.init is not None and st.kind in refine.UNSIGNED and rest:
                 copy = s.Cond(s.Name(st.name), "==", st.init, line=st.line)
                 self.facts += self.tested([copy], rest) if not _writes(rest, st.name) else []
+            if isinstance(st, s.VarDecl) and st.where:  # each write proves it: true to the end of the block
+                self.facts += [self.fact(c) for c in st.where]
+            if rest and (got := self.received(st)) is not None:  # var x = find(a): x < a.len
+                name, call, callee = got
+                for f in self.result_facts(call, callee, s.Name(name)):
+                    if not any(_writes(rest, split(n)[0]) for n in refine.names((f.lhs, f.rhs))):
+                        self.facts.append(f)
         self.drop(depth)
         return tuple(out)
 
@@ -319,7 +332,8 @@ class _Fn:
         """The facts the tests of st give its block `name`."""
         match st:
             case s.If(cond=c) if not st.comptime:
-                return self.tested(refine.conjuncts(c) if name == "then" else refine.contrary(c), block)
+                conds = refine.conjuncts(c) if name == "then" else refine.contrary(c)
+                return self.tested(conds, block, until_written=True)  # true until the arm writes it (#677)
             case s.While(cond=c) | s.For(cond=c) if name == "body":
                 return self.tested(refine.conjuncts(c), block, until_written=True)
             case s.ForEach(var=v, lo=lo, hi=hi, source=None) if name == "body":
@@ -520,9 +534,74 @@ class _Fn:
                         raise self.error(p.line, f"{p.name}: {{ {c} }} : {name} n'est ni un paramètre entier ni a.len")
                     self.fixed(name, f"{p.name}: {{ {c} }} en dépend")
                 self.facts.append(self.fact(c))
+        self.refined_result(params)
+        for n in _nodes(self.f.body):
+            if isinstance(n, s.VarDecl) and n.where:
+                self.refined_local(n, params)
+        for n in _nodes(self.f.body):  # each write a proof: an assignment, never through an address
+            if (why := self.unproven_write(n)) is not None:
+                raise self.error(getattr(n, "line", self.f.line), why)
+
+    def unproven_write(self, n: Any) -> str | None:
+        """n writes a refined local otherwise than by an assignment: what, else None."""
+        hit = [k for k in self.refined_vars if _writes(n, k)]
+        if not hit:
+            return None
+        k = hit[0]
+        match n:
+            case s.Assign(target=s.Values()):
+                return f"{n} : {k} est raffinée, elle s'écrit seule, sa preuve à chaque écriture"
+            case s.Ref():
+                return f"&{k} : {k} est raffinée, une écriture par adresse ne serait pas prouvée"
+            case s.Instr():
+                return f"{n} : {k} est raffinée, une instruction ne prouve pas ce qu'elle écrit"
+            case s.For(init=init, step=step) if _writes((init, step), k):
+                return f"for : {k} est raffinée, écris-la dans le corps de la boucle"
+            case s.Reduction() | s.ForEach() if k in (n.var, getattr(n, "target", None)):
+                return f"{k} est raffinée : une variable de boucle ne la prouverait pas"
+        return None
+
+    def refined_local(self, d: s.VarDecl, params: dict[str, s.Param]) -> None:
+        """var k: { k < n } = e: an unsigned integer; n a parameter that stays fixed, a.len, k itself."""
+        what = f"var {d.name}: {{ {' && '.join(map(str, d.where))} }}"
+        if d.kind not in refine.UNSIGNED:
+            raise self.error(d.line, f"{what} : un raffinement porte sur un entier non signé, pas {d.kind}")
+        if d.name in self.refined_vars:
+            raise self.error(d.line, f"{what} : {d.name} est déjà déclarée raffinée")
+        for c in d.where:
+            for name in refine.names(c):
+                if name != d.name and not self.fixed_name(name, params, f"{what} en dépend"):
+                    raise self.error(d.line, f"{what} : {name} n'est ni {d.name}, ni un paramètre entier, ni a.len")
+        self.refined_vars[d.name] = d.where
+
+    def refined_result(self, params: dict[str, s.Param]) -> None:
+        """-> r: { r < a.len }: r, the result, not a parameter; the other names fixed."""
+        if not self.f.ret_where or self.f.ret_name is None:
+            return
+        r = self.f.ret_name
+        what = f"-> {r}: {{ {' && '.join(map(str, self.f.ret_where))} }}"
+        if self.f.ret not in refine.UNSIGNED:
+            raise self.error(self.f.line, f"{what} : un raffinement porte sur un entier non signé, pas {self.f.ret}")
+        if r in params:
+            raise self.error(self.f.line, f"{what} : {r} est un paramètre, le résultat prend un autre nom")
+        self.result = r
+        names = {n for c in self.f.ret_where for n in refine.names(c)}
+        for name in names - {r}:
+            if not self.fixed_name(name, params, f"{what} en dépend"):
+                raise self.error(self.f.line, f"{what} : {name} n'est ni un paramètre entier ni a.len")
+
+    def fixed_name(self, name: str, params: dict[str, s.Param], why: str) -> bool:
+        """name, in a refinement, is a.len of a slice parameter or an integer parameter (then fixed)."""
+        base, part = split(name)
+        if part == "len" and base in params and elem(params[base].kind) is not None:
+            return True
+        if name not in params or elem(params[name].kind) is not None:
+            return False
+        self.fixed(name, why)
+        return True
 
     def same_length(self, a: str, b: str) -> bool:
-        return self.holds(refine.Fact(self.length(a), "==", self.length(b)))
+        return self.holds(refine.Fact(self.length(a), "==", self.length(b))) is not None
 
     def show(self, x: object) -> str:
         """x as written: a_len is a.len."""
@@ -540,6 +619,8 @@ class _Fn:
         match e:
             case s.Name(ident) if (p := self.part(ident)) is not None and p[1] == "len":
                 return self.length(p[0])
+            case s.Name(ident) if ident.endswith("_len") and ident.removesuffix("_len") in self.slices:
+                return self.length(ident.removesuffix("_len"))  # in a body, a.len is written a_len
             case s.BinOp(op, lhs, rhs):
                 return s.BinOp(op, self.normal(lhs), self.normal(rhs))
         return e
@@ -548,15 +629,15 @@ class _Fn:
         return refine.Fact(self.normal(c.lhs), c.op, self.normal(c.rhs))
 
     def unsigned(self, name: str) -> bool:
-        if self.kinds.get(name) in refine.UNSIGNED or name in self.counters:
+        if self.kinds.get(name) in refine.UNSIGNED or name in self.counters or name in self.fresh:
             return True
         return any(self.length(a) == s.Name(name) for a in self.slices) or name.endswith("_len")
 
     def tested(self, conds: list[s.Cond] | None, block: Any, until_written: bool = False) -> list[refine.Fact]:
         """The facts of tests the program runs, true in `block`: atoms (no wrap), unsigned, not written
-        there. `until_written` (a loop's body): one whose names the body writes is true until the
-        first write (fragile, block() then kills it), unless a label or a goto makes the order of
-        the text not the order of execution."""
+        there. `until_written` (a loop's body, an arm of an if): one whose names the block writes is
+        true until the first write (fragile, block() then kills it), unless a label or a goto makes
+        the order of the text not the order of execution."""
         out: list[refine.Fact] = []
         jumps = until_written and any(isinstance(n, (s.Goto, s.Label)) for n in _nodes(block))
         for c in conds or []:
@@ -577,20 +658,97 @@ class _Fn:
     def known(self) -> list[refine.Fact]:
         return [f for f in self.facts if id(f) not in self.dead]
 
-    def holds(self, goal: refine.Fact) -> bool:
-        """goal on the integers, its sides >= 0 (computed without wrap: refine.py)."""
-        known = self.known()
+    def holds(self, goal: refine.Fact) -> str | None:
+        """goal on the integers, its sides >= 0 and <= 2^64 - 1 (computed without wrap: refine.py):
+        by what ("Fourier-Motzkin", "SMT"), else None. A call whose result is refined (-> r: { r < a.len })
+        is a name its refinement speaks of (#677)."""
+        extra: list[refine.Fact] = []
+        goal = refine.Fact(self.called(goal.lhs, extra), goal.op, self.called(goal.rhs, extra))
+        known = [*self.known(), *extra]
         names = set().union(*(refine.names(x) for x in (goal.lhs, goal.rhs, *known)))
         nonneg = [n for n in names if self.unsigned(n)]
+        by: set[str] = set()
         for side in (goal.lhs, goal.rhs):
-            if not refine.atom(side) and not refine.proves(known, refine.Fact(side, ">=", s.Imm(0)), nonneg):
-                return False
-        return refine.proves(known, goal, nonneg)
+            if not refine.atom(side):
+                if not (low := refine.proves(known, refine.Fact(side, ">=", s.Imm(0)), nonneg)):
+                    return None
+                by.add(low)
+        big = goal.lhs if goal.op in (">", ">=") else goal.rhs  # the other side is below it: below 2^64 too
+        if not refine.atom(big):
+            most = {n: self.top(n) for n in nonneg}
+            if not (high := refine.proves(known, refine.Fact(big, "<=", s.Imm(U64_MAX)), nonneg, most)):
+                return None
+            by.add(high)
+        if not (main := refine.proves(known, goal, nonneg)):
+            return None
+        return "SMT" if "SMT" in by | {main} else main
+
+    def top(self, name: str) -> int:
+        kind = self.fresh.get(name) or self.kinds.get(name)
+        return {"u8": 0xFF, "u16": 0xFFFF, "u32": 0xFFFF_FFFF}.get(kind or "", U64_MAX)
+
+    def called(self, e: Any, extra: list[refine.Fact]) -> Any:
+        """e, each call to a function whose result is refined a fresh name, its facts in extra."""
+        match e:
+            case s.FnCall(fn) if (g := self.sigs.get(fn)) is not None and g.ret_where:
+                name = f"{fn}#r{len(self.fresh)}"
+                self.fresh[name] = g.ret or U64
+                extra += self.result_facts(e, g, s.Name(name))
+                return s.Name(name)
+            case s.BinOp(op, lhs, rhs):
+                return s.BinOp(op, self.called(lhs, extra), self.called(rhs, extra))
+        return e
+
+    def received(self, st: Any) -> tuple[str, s.FnCall, s.Function] | None:
+        """var x = find(a) / x = find(a), find's result refined (-> r: { r < a.len }): (x, the call, find)."""
+        match st:
+            case s.VarDecl(name=name, init=s.FnCall(fn) as call) | s.Assign(s.Name(name), "", s.FnCall(fn) as call):
+                g = self.sigs.get(fn)
+                if g is not None and g.ret_where and len(call.args) == len(g.params):
+                    return name, call, g
+        return None
+
+    def result_facts(self, call: s.FnCall, callee: s.Function, r: s.Expr) -> list[refine.Fact]:
+        """The refinement of callee's result, r in place of it, the arguments in place of its
+        parameters: those whose arguments are atoms (a value the caller still holds as it was)."""
+        if len(call.args) != len(callee.params):
+            return []
+        args = dict(zip((p.name for p in callee.params), call.args, strict=True))
+        lengths: dict[str, s.Expr] = {}
+        for p in callee.params:
+            if elem(p.kind) is not None:
+                with contextlib.suppress(SliceError):
+                    lengths[p.name] = self.normal(self.value(args[p.name], self.f.line)[1])
+
+        def put(e: Any) -> Any | None:
+            match e:
+                case s.Name(ident) if ident in args:
+                    value = self.normal(args[ident])
+                    return value if refine.atom(value) else None
+                case s.Name(ident) if split(ident)[1] == "len" and split(ident)[0] in args:
+                    length = lengths.get(split(ident)[0])
+                    return length if length is not None and refine.atom(length) else None
+                case s.Name(ident) if ident == callee.ret_name:
+                    return r
+                case s.BinOp(op, lhs, rhs):
+                    x, y = put(lhs), put(rhs)
+                    return None if x is None or y is None else s.BinOp(op, x, y)
+            return e
+
+        out: list[refine.Fact] = []
+        for c in callee.ret_where:
+            lhs, rhs = put(c.lhs), put(c.rhs)
+            if lhs is not None and rhs is not None:
+                out.append(refine.Fact(lhs, c.op, rhs))
+        return out
 
     def whence(self, goal: refine.Fact) -> str:
         """The facts that speak of the goal's names, for the report."""
         names = refine.names((goal.lhs, goal.rhs))
         near = [str(f) for f in self.known() if refine.names((f.lhs, f.rhs)) & names]
+        for n in _nodes((goal.lhs, goal.rhs)):  # find(a) < a.len: find -> r: { r < n }
+            if isinstance(n, s.FnCall) and (g := self.sigs.get(n.fn)) is not None and g.ret_where:
+                near.insert(0, f"{g.name} -> {g.ret_name}: {{ {' && '.join(map(str, g.ret_where))} }}")
         return f" ({', '.join(dict.fromkeys(map(self.show, near)))})" if near else ""
 
     def obligations(self, st: s.Stmt, line: int) -> list[s.Stmt]:
@@ -599,33 +757,65 @@ class _Fn:
         fields_ = [getattr(st, f) for f in getattr(st, "__dataclass_fields__", {}) if f not in ("line", "expects")]
         own = [x for x in fields_ if not _is_block(x) and not _arms(x)]
         calls = [n for n in _nodes(own) if isinstance(n, s.FnCall) and (g := self.sigs.get(n.fn)) and _is_refined(g)]
-        if not calls:
-            return []
-        looped = isinstance(st, (s.While, s.Loop, s.For))
-        out: list[s.Stmt] = []
+        todo: list[tuple[str, list[refine.Fact], str, str]] = []  # (what, its goals, to make it testable, where)
         for call in reversed(calls):  # _nodes: the last first
             callee = self.sigs[call.fn]
             if len(call.args) != len(callee.params):
                 raise self.error(line, f"{call} : {callee.name} a des paramètres raffinés, une tranche par argument")
-            for goal in self.goals(call, callee, line):
-                if self.holds(goal):
-                    self.sites.append((line, str(call), f"obligation {self.show(goal)} : prouvée{self.whence(goal)}"))
+            todo.append((str(call), self.goals(call, callee, line), "range l'argument dans une variable", "l'appel"))
+        todo += self.written_goals(st)
+        if not todo:
+            return []
+        looped = isinstance(st, (s.While, s.Loop, s.For))
+        out: list[s.Stmt] = []
+        for at, goals, untestable, before in todo:
+            for goal in goals:
+                if by := self.holds(goal):
+                    smt = " par le SMT" if by == "SMT" else ""
+                    self.sites.append((line, at, f"obligation {self.show(goal)} : prouvée{smt}{self.whence(goal)}"))
                     continue
                 testable = refine.atom(goal.lhs) and refine.atom(goal.rhs) and not looped
                 if self.modes[-1] != "check" or not testable:
-                    how = "range l'argument dans une variable" if not testable else "@bounds(check) la teste"
+                    how = untestable if not testable else "@bounds(check) la teste"
                     what = f"obligation {self.show(goal)} non prouvée{self.whence(goal)} ; {how}"
-                    raise self.error(line, f"{call} : {what}")
+                    raise self.error(line, f"{at} : {what}")
                 around = self.hoisting[-1] if self.hoisting else None
                 names = refine.names((goal.lhs, goal.rhs))
                 if around is not None and id(st) in around.top and all(around.invariant(n) for n in names):
                     what = f"obligation {self.show(goal)} : testée avant la boucle (ne change pas dans la boucle)"
-                    self.sites.append((line, str(call), what))
+                    self.sites.append((line, at, what))
                     around.tests.append(self.trap_unless(goal, line))
                     continue
-                self.sites.append((line, str(call), f"obligation {self.show(goal)} : testée avant l'appel"))
+                self.sites.append((line, at, f"obligation {self.show(goal)} : testée avant {before}"))
                 out.append(self.trap_unless(goal, line))
         return out
+
+    def written_goals(self, st: s.Stmt) -> list[tuple[str, list[refine.Fact], str, str]]:
+        """var k: { k < n } = e, k = e, k += e: { e < n } ; return e under -> r: { r < a.len }: { e < a.len }."""
+        value = "range la valeur dans une variable"
+        match st:
+            case s.VarDecl(name=k, init=e) if k in self.refined_vars and e is not None:
+                return [(f"var {k} = {e}", self.put_in(self.refined_vars[k], k, e), value, "l'écriture")]
+            case s.Assign(s.Name(k), op, e) if k in self.refined_vars:
+                new = e if op == "" else s.BinOp(op, s.Name(k), e)
+                return [(f"{k} = {new}", self.put_in(self.refined_vars[k], k, new), value, "l'écriture")]
+            case s.Return(value=e) if self.result is not None and e is not None:
+                goals = self.put_in(self.f.ret_where, self.result, e)
+                return [(f"return {e}", goals, "range le résultat dans une variable", "le return")]
+        return []
+
+    def put_in(self, where: tuple[s.Cond, ...], name: str, value: s.Expr) -> list[refine.Fact]:
+        """The refinement, value in place of name."""
+
+        def put(e: Any) -> Any:
+            match e:
+                case s.Name(ident) if ident == name:
+                    return self.normal(value)
+                case s.BinOp(op, lhs, rhs):
+                    return s.BinOp(op, put(lhs), put(rhs))
+            return self.normal(e)
+
+        return [refine.Fact(put(c.lhs), c.op, put(c.rhs)) for c in where]
 
     def goals(self, call: s.FnCall, callee: s.Function, line: int) -> list[refine.Fact]:
         """The refinements of callee, its arguments in place of its parameters."""
@@ -703,8 +893,9 @@ class _Fn:
                 self.site(line, e, rule)
                 continue
             goal = refine.Fact(self.normal(e.index), "<", self.length(e.base))
-            if self.holds(goal):  # R5: the refinements and the tests around it (refine.py)
-                self.site(line, e, f"R5 : {self.show(goal)} prouvé{self.whence(goal)}, aucune vérification")
+            if by := self.holds(goal):  # R5: the refinements and the tests around it (refine.py)
+                smt = " par le SMT" if by == "SMT" else ""
+                self.site(line, e, f"R5 : {self.show(goal)} prouvé{smt}{self.whence(goal)}, aucune vérification")
                 continue
             self.site(line, e, f"gardée : {self.kept.get(id(e), 'hors d’une boucle sur la tranche')}")
             index = self.expr(e.index, line)

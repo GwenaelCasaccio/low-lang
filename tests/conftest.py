@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import os
+import tempfile
 from pathlib import Path
 
 import pytest
@@ -10,6 +12,9 @@ from cpu_lang.ir import Diagnostic, Level, Program
 from .concerned import changed_files, concerned
 
 EXAMPLES = Path(__file__).parent.parent / "examples"
+
+# the SMT's answers (smt.py): a cache of the run's own, not the user's
+os.environ.setdefault("CPU_LANG_CACHE", tempfile.mkdtemp(prefix="cpu-lang-cache-"))
 
 
 def compile_source(source: str, *, avx512: bool = False, base: Path | None = None) -> tuple[Program, list[Diagnostic]]:

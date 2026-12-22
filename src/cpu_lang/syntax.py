@@ -412,6 +412,7 @@ class VarDecl:
     by_value: bool = (
         False  # `var it: Item`, a [Item; 1] by now (structvars.py): its fields may be variables (fields.py)
     )
+    where: tuple[Cond, ...] = ()  # `var k: { k < n } = 0`: each write proves it, a fact in between (refine.py)
 
     def __str__(self) -> str:
         pin = f" in {self.pin}" if self.pin else ""
@@ -1094,6 +1095,8 @@ class Function:
     align_loops: int | None = None  # @align_loops(32): its loops start on that boundary (16 by default)
     same_as: str | None = None  # @same_as(dot_ref): its cost must be that of dot_ref (equivalence.py)
     sites: tuple[tuple[int, str, str], ...] = ()  # bounds(check): (line, a[i], rule or why kept), slices.py
+    ret_where: tuple[Cond, ...] = ()  # `-> r: { r < a.len }`: each return proves it, each call knows it (refine.py)
+    ret_name: str | None = None  # r
     ranges: tuple[tuple[str, int, int], ...] = ()  # (k, lo, hi): k an index<lo..hi>, now a u64 (ranged.py)
     instance: str | None = None  # `sum(T = f32)`: the generic and the types it is an instance of (generics.py)
     closure: bool = False  # `|x| [k] x * k` (generics.py): only copied by inline.py, then dropped

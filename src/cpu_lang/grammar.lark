@@ -121,6 +121,7 @@ overflow_attr: "@overflow" "(" NAME ")" _NL
 bounds_attr: "@bounds" "(" NAME ")" _NL
 ret_type: "->" kind                                   // fn f(x: f32) -> f32
         | "->" "(" kind ("," kind)+ ")" -> ret_tuple  // fn divmod(a: u64, b: u64) -> (u64, u64): rax, rdx
+        | "->" NAME ":" [kind] "{" bcond "}" -> ret_refined  // fn find(a: slice<u8>) -> r: { r < a.len } (refine.py)
 data_attr: "@data" "(" data_item ("," data_item)* ")" _NL
 data_item: NAME "=" INT                                -> data_value
          | NAME "=" NAME "(" [dist_arg ("," dist_arg)*] ")" -> data_dist
@@ -252,6 +253,7 @@ return_stmt: "return" [expr] _NL
 TAIL.2: /tail(?=[ \t]+[A-Za-z_])/
 
 var_decl: "var" NAME ":" kind ["in" NAME] ["=" value] _NL   // var i: rax | var s: f32x8 [in ymm0] [= 0]
+        | "var" NAME ":" [kind] "{" bcond "}" "=" value _NL -> refined_var  // var k: { k < n } = 0 (refine.py)
         | "var" NAME ":" "[" kind ";" expr "]" "on" "stack" "@max" "(" expr ")" _NL -> stack_array  // #373
 
 // Expressions: lowered to instructions by fixed rules, shown next to the source.

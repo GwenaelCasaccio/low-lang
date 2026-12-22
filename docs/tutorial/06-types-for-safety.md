@@ -789,7 +789,10 @@ Other sources of facts are the condition of an enclosing `if` (its contrary in t
 the condition of a `for` loop in its body, a `var m: u64 = x.len` that is never written
 again, and the caller's own refinements. A fact is dropped where one of its variables is
 written. The condition of a `while` loop holds in its body until the first write of one of
-its variables, so `while (i < x.len) { s += get(x, i); i += 1 }` is proved. The decision is Fourier-Motzkin elimination on linear integer constraints. A call
+its variables, so `while (i < x.len) { s += get(x, i); i += 1 }` is proved. The condition of
+an `if` holds in its branch the same way. The decision is Fourier-Motzkin elimination on
+linear integer constraints. When it cannot decide, for instance on `i * w + j < a.len`, which
+is not linear, an SMT solver (z3) takes over, and its answers are kept in a cache. A call
 that is not proved is an error:
 
 ```cl-error
@@ -821,6 +824,51 @@ counts as a fact. `if (k + 1 < x.len)` says nothing, because `k + 1` may wrap. A
 that is an expression, such as `get(x, k - 1)`, must also be proved non-negative. The
 refinements of a parameter are never written in its function. A function with refinements
 cannot be called through its address, or from C.
+
+A local variable and a result can be refined too. Each write of `k` proves its refinement,
+and each `return` proves the result's. The caller knows the result's refinement, so an index
+returned by `find` needs no check:
+
+```cl
+fn find(n: { n > 0 }, a: slice<u64, n>, x: u64) -> r: { r < n } {
+    var i: u64 = 0
+    while (i < a.len) {
+        if (a[i] == x) {
+            return i
+        }
+        i += 1
+    }
+    return n - 1
+}
+
+@bounds(check)
+fn hit(a: slice<u64>, x: u64) -> u64 {
+    if (a.len < 1) {
+        return 0
+    }
+    return a[find(a.len, a, x)]
+}
+
+@bounds(check)
+fn cursor(a: slice<u64>, n: { n < a.len }, steps: u64) -> u64 {
+    var k: { k <= n } = 0
+    var t: u64 = 0
+    var s: u64 = 0
+    while (s < steps) {
+        t += a[k]
+        if (k < n) {
+            k += 1
+        } else {
+            k = 0
+        }
+        s += 1
+    }
+    return t
+}
+```
+
+`return n - 1` is proved from `n > 0`, `return i` from the loop's condition. In `cursor`,
+`k += 1` is proved from `k < n`, the condition of the `if`, and `a[k]` from `k <= n < a.len`.
 
 ## Distinct types
 
