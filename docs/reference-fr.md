@@ -4695,6 +4695,45 @@ consommateurs se disputent chacun leur position, sur deux lignes à part.
 un consommateur, 449 à 4, 561 à 7. La co-simulation ne fait pas payer les cas qui échouent et va à
 l'inverse (#592) ; le contrat `contended_per_msg` attend des contrats sur un `scope` (#596).
 
+### Libérer ce qu'une structure sans verrou a défait : `std.epoch`
+
+`Epoch` (#96), la récupération par époques (EBR, comme crossbeam-epoch), écrite en cpu-lang
+comme `std.arena`. Un `pop` sans verrou défait un nœud par un `cas`, mais un autre thread peut
+encore le lire : le libérer tout de suite serait une utilisation après libération. Avec
+`std.epoch`, on le retire, et il n'est libéré qu'une fois qu'aucun thread épinglé ne peut plus
+le lire. Il n'y a pas de compteur de références.
+
+- **Utilisation** :
+  - `epoch_init(&e, ctx)` ;
+  - chaque thread : `var me: u64 = epoch_register(&e)` (16 threads au plus ; au-delà, piège) ;
+  - une opération : `epoch_pin(&e, me)` … `epoch_unpin(&e, me)` ;
+  - un nœud défait : `epoch_retire(&e, me, u64(p), free)`. `free` est une fonction
+    `fn f(ctx: u64, p: u64)`, donnée à la compilation : son appel est recopié ;
+  - à la fin, plus personne d'épinglé : `epoch_flush(&e, free)` ;
+  - `epoch_pending(&e)` compte les nœuds retirés pas encore libérés.
+- **Le principe** : l'époque globale avance de 1 quand tous les threads épinglés l'ont vue. Un
+  nœud retiré à l'époque x n'est libéré qu'à x + 2. Chaque thread a trois sacs, un par époque
+  modulo 3, de 64 nœuds chacun. Un sac plein fait avancer l'époque, et attend si un thread est
+  encore épinglé à l'époque d'avant.
+- **Le coût** :
+  - épingler : une écriture par opération, pas par pointeur (`xchg` sur x86-64, `swpal` sur
+    aarch64 : une barrière complète, les lectures des nœuds ne passent pas avant) ;
+  - désépingler : un `mov`, ou `stlr` sur aarch64 ;
+  - retirer : une écriture dans le sac ; tous les 32 retraits, un passage sur les mots des
+    threads.
+
+  Chaque thread a son mot sur sa ligne, et ses sacs sur une autre.
+- **L'exemple** : `examples/epoch.cl`, une pile de Treiber.
+  - `cpu-lang test` : 4 threads, 80 000 `pop` ; aucun nœud libéré n'est lu (la libération les
+    empoisonne), et tous sont libérés. Libérer dès le `pop` est attrapé
+    (`tests/test_epoch.py`).
+  - `@expect(races == 0)` sur le `scope` : co-simulé (#93), chaque libération vient après les
+    lectures de son nœud. Libéré dès le `pop`, le détecteur signale la course entre la lecture du
+    lien et l'empoisonnement.
+  - Le simulateur (Golden Cove), un seul thread : 72 cycles par push + pop avec les époques,
+    31 sans, soit environ 41 cycles, surtout le `xchg`. À 4 threads, la ligne de la tête domine :
+    les threads attendent des lignes 93 % du temps, et sans époques c'est déjà 96 %.
+
 ### Un pool et le vol de travail : `std.work`
 
 `Work` (#204), écrit en cpu-lang : `work_start(&w, &heap, n_p, PIN_P, n_e, PIN_E)` lance n_p
@@ -6212,6 +6251,7 @@ coût par élément, pour le P-core et pour l'E-core**, vérifiés par
 | `std.bitset` | `Bitset` : `bitset_init(&b, &h, bits)`, `bitset_set`, `_clear`, `_flip`, `_has`, `bitset_next(&b, i)`, `bitset_count`, `bitset_and`, `_or`, `_xor`, `_minus` (sur place), `for (i in bitset_each(&b))` |
 | `std.file` | `file_map(chemin)`, `file_read(fd)` (→ `(octets, longueur)`, un 0 après ; une longueur négative est l'erreur du noyau), `file_unmap` : un fichier entier, sans la libc | `mmap` : rien n'est copié | idem |
 | `std.pool` | `Pool`, `pool_init(&pl, &h)`, `pool_alloc(T, &pl)` (→ `Option<ptr<T>>`), `pool_free(T, &pl, p)`, `pool_live`, `pool_release` : objets d'un type, libérables un par un (liste libre), sur un tas de `std.alloc` | réutiliser : 1 lecture + 1 écriture ; libérer : 4 instructions | idem |
+| `std.epoch` | `Epoch`, `epoch_init(&e, ctx)`, `epoch_register`, `epoch_pin(&e, me)`, `epoch_unpin`, `epoch_retire(&e, me, p, free)`, `epoch_try_advance`, `epoch_flush`, `epoch_pending` : récupération par époques (EBR) pour les structures sans verrou (#96) | épingler : un `xchg` par opération ; ≈ 41 c par opération, un thread seul | `swpal` |
 | `std.handle` | `Slots<T>`, `Handle<T>`, `slots_init(T, &s, &h, cap)`, `slot_new(T, &s, &k)` (→ `bool`), `slot_get(T, &s, k)` (→ `ptr<T>`, piège si libérée), `slot_alive`, `slot_free(T, &s, k)`, `slots_live`, `slots_free` : poignées générationnelles, indice et génération sur 32 bits (#83) | un accès : 2 lectures + `cmp` + `jne` (`@branch(check)`, compté par `checks_per_iter`) | idem |
 | `std.str` | `str_len`, `str_eq`, `str_hash` (FNV-1a), `str_find`, `str_parse_u64`, `str_copy`, `str_concat`, `str_from_u64`, `str_print` : des `slice<u8>` | `str_hash` 4 c/octet (dépendances) ; `str_find` 2 c, `str_eq` 2,5 c / 32 octets | 6 ; `str_find` 3, `str_eq` 3,5 / 32 |
 | `std.text` | `text_find(s, quoi)` (une sous-chaîne), `text_starts_with`, `text_ends_with`, `text_trim` ; les générateurs `text_split(s, c)` et `text_lines(s)`. Rien n'est copié : les morceaux sont des tranches de `s` (#285) | 32 octets par bloc | 32 octets par bloc |

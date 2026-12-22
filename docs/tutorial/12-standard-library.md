@@ -738,6 +738,7 @@ between threads. The simulator counts 3.0 cycles per `xoshiro_next` on Golden Co
 | `std.deque`, `std.queue`, `std.bitset` | containers on a `Heap` |
 | `std.iter`, `std.option` | the `Iterator` interface, `Option<T>` and `Result<T, E>` |
 | `std.thread`, `std.chan`, `std.mpmc`, `std.work` | threads and their tools (chapter 10) |
+| `std.epoch` | epoch-based reclamation: free what a lock-free structure unlinked (chapter 10) |
 | `std.task`, `std.uring` | async scheduling and io_uring (chapter 11) |
 | `std.libc` | the C library, for when you want it |
 
