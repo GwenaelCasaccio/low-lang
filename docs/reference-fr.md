@@ -2372,8 +2372,24 @@ end
   each RUN from L.body along `_` when READS(X) and not KEEPS(X) || `_` when READS(X) and KEEPS(X) ... when KEEPS(X) `_` when READS(X) ?
   ```
 
-  Le chemin reste dans un bloc : un `if` ou une boucle compte pour une instruction, ses
-  branches ne sont pas suivies.
+  Sur un bloc, le chemin reste dans le bloc : un `if` ou une boucle compte pour une
+  instruction, ses branches ne sont pas suivies.
+- **Le graphe de flot** (`flow(F)`, `cfg.py`) : le même motif sur le graphe de la fonction suit
+  les deux côtés d'un `if`, les bras d'un `match`, revient au test d'une boucle, sort par
+  `break`, repart par `continue`. Un nœud est une instruction simple ou le test d'une
+  instruction composée (la condition d'un `if` ou d'une boucle, la valeur d'un `match`) ; `X`
+  est ce qui s'y exécute. Il y a une liaison par chemin qui correspond, depuis chaque nœud, et
+  `R` est la suite des instructions prises par les pas (pas celles d'un `...`). La portée des
+  écritures (quelle écriture d'une variable une lecture peut voir) s'écrit ainsi :
+
+  ```
+  each R from flow(F) along `_` when X is D ... when V not in writes(X) `_` when V in reads(X)
+  ```
+
+  Comparée à `dataflow.py`, elle donne les mêmes paires sur les 64 fichiers des exemples, des
+  bancs et de la std où les deux s'appliquent. Le code brut, `goto`, `defer` et les boucles
+  d'un générateur ne donnent pas de graphe (`None`) ; le corps d'un `scope` ou d'un `sstack`
+  est suivi comme un bloc.
 - **Les conditions et les valeurs** (`where`, `let`, `title`, `assume`) sont des expressions
   Python, comme les règles de script de Coccinelle, avec les prédicats nommés d'advise
   (`alone`, `invariant`, `writes`, `induction`, `fresh`…, dans `advise._library`).
@@ -7702,7 +7718,8 @@ src/cpu_lang/
   (`advise.rules`, moteur `rules.py`), mêmes sorties qu'avant (#679)
 - [x] Règles : motifs de chemin (`along`, `...`, `when`, `?`), `order`, `replace value` ; la
   lecture répétée écrite en règle (#679)
-- [ ] Règles : chemins à travers les branches d'un `if` et les boucles (graphe de flot)
+- [x] Règles : chemins à travers les branches d'un `if` et les boucles (graphe de flot,
+  `cfg.py`) (#679)
 - [x] `advise` : trois niveaux, sûre / hypothèse (confirmée par `--apply`) / explication (ce
   que le compilateur fait déjà : la division par une constante) (#10)
 - [x] `advise`, infrastructure : alias (`alias.py` : non / peut / certain, par `noalias`, types

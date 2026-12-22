@@ -30,6 +30,9 @@ names, clause after clause, each clause keeping or multiplying the bindings of t
     of statements of the block it matches: statements in a row (`_` for any, X the statement
     in its `when`), `...` as many as its `when` allows, `?` an optional step. Like a regular
     expression: leftmost first, `...` greedy, the next run searched after the end of one.
+    On a control-flow graph (`flow(F)`, cfg.py) the path follows the branches and goes round
+    the loops: one binding per path that matches, from each node, R the statements its steps
+    took (`...` reaches every node it can through nodes satisfying its `when`).
   - `title PY`, `assume PY`: the rewrite's title and hypothesis (`advise.Rewrite`), f-strings.
 
 Each rewrite block (`rewrite [NAME] [where PY]`) makes one rewrite of the source per binding, by
@@ -64,7 +67,7 @@ from typing import Any
 from lark import Lark, Token, Transformer
 from lark.exceptions import VisitError
 
-from cpu_lang import parser
+from cpu_lang import cfg, parser
 from cpu_lang import syntax as s
 
 Env = dict[str, Any]
@@ -426,7 +429,13 @@ class Run:
         self.lines = lines
         names = {k: getattr(s, k) for k in dir(s) if isinstance(getattr(s, k), type)}
         safe = {k: getattr(builtins, k) for k in SAFE if hasattr(builtins, k)}
-        self.globals: dict[str, Any] = {"__builtins__": safe, **names, "substitute": substitute, **library}
+        self.globals: dict[str, Any] = {
+            "__builtins__": safe,
+            **names,
+            "substitute": substitute,
+            "flow": cfg.build,
+            **library,
+        }
 
     def eval(self, e: Expr, env: Env) -> Any:
         try:
@@ -479,6 +488,9 @@ class Run:
                 if c.maximal is not None:
                     test = c.maximal
                     src = maximal(src, lambda n: bool(self.eval(test, {**env, name: n})))
+                if c.paths and isinstance(src, cfg.Graph):
+                    yield from self._along_graph(c, env, src)
+                    return
                 if c.paths:
                     yield from self._along(c, env, tuple(src))
                     return
@@ -535,6 +547,48 @@ class Run:
             if found is not None:
                 return found
         return self._path(rest, seq, k, env) if first.optional else None
+
+    def _along_graph(self, c: Clause, env: Env, graph: cfg.Graph) -> Iterator[Env]:
+        """On a control-flow graph: each path a pattern matches, from each node in the order of
+        the source (there is one), R the statements its steps took (not those of `...`)."""
+        seen: set[tuple[object, ...]] = set()
+        for start in graph.nodes:
+            for path in c.paths:
+                for taken, got in self._walk(path, start, env, ()):
+                    key = (tuple(map(id, taken)), *((k, _key(v)) for k, v in got.items()))
+                    run = {**got, c.names[0]: tuple(n.stmt for n in taken)}
+                    if taken and key not in seen and self.holds(c.cond, run):
+                        seen.add(key)
+                        yield run
+
+    def _walk(
+        self, items: tuple[Item, ...], node: cfg.Node, env: Env, taken: tuple[cfg.Node, ...]
+    ) -> Iterator[tuple[tuple[cfg.Node, ...], Env]]:
+        """The ways the steps match from this node on: what they took, their bindings."""
+        if not items:
+            yield taken, env
+            return
+        first, rest = items[0], items[1:]
+        if first.pattern is None:  # `...`: every node reached through nodes satisfying when
+            reached, todo = {id(node): node}, [node]
+            while todo:
+                n = todo.pop()
+                if n.stmt is not None and self.holds(first.when, {**env, "X": n.code}):
+                    for m in n.succ:
+                        if id(m) not in reached:
+                            reached[id(m)] = m
+                            todo.append(m)
+            for n in reached.values():
+                yield from self._walk(rest, n, env, taken)
+            return
+        got = match(first.pattern.node, node.code, env) if node.stmt is not None else None
+        if got is not None and self.holds(first.when, {**got, "X": node.code}):
+            if not rest:
+                yield (*taken, node), got
+            for m in node.succ if rest else ():
+                yield from self._walk(rest, m, got, (*taken, node))
+        if first.optional:
+            yield from self._walk(rest, node, env, taken)
 
     def _every(self, c: Clause, env: Env) -> Iterator[Env]:
         """Every element matches; the collected metavariables listed, the others unified (None
