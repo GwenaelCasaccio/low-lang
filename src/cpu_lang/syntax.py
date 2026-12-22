@@ -122,10 +122,14 @@ DIVLIKE = frozenset({"/", "%", "mulhi"})
 # atomic_add(c[i], 1, relaxed) (ldadd), cas(c[i], e, n, acquire) (casa)...
 ATOMICS = {"atomic_add": 2, "cas": 3, "fence": 0, "atomic_load": 1, "atomic_store": 2, "pause": 0, "atomic_swap": 2}
 ORDERS = ("relaxed", "acquire", "release", "seq_cst")
+# atomic_load(slot[0], consume) (#97, RCU's rcu_dereference): a plain load (mov, ldr), ordered for
+# the reads that go through the address it loaded (an address dependency: every processor here
+# keeps it). Not an atomic for the cost model (atomics_per_iter), an acquire for the races (hb.py)
+WORDS = (*ORDERS, "consume")
 ORDERS_OF = {  # the orders each operation takes (a load does not release, a store does not acquire)
     "atomic_add": ORDERS, "cas": ORDERS, "atomic_swap": ORDERS, "pause": ("seq_cst",),
     "fence": ("seq_cst", "acquire", "release"),
-    "atomic_load": ("relaxed", "acquire", "seq_cst"), "atomic_store": ("relaxed", "release", "seq_cst"),
+    "atomic_load": ("relaxed", "consume", "acquire", "seq_cst"), "atomic_store": ("relaxed", "release", "seq_cst"),
 }  # fmt: skip
 
 

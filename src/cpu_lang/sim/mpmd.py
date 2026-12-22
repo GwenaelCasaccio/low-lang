@@ -261,7 +261,7 @@ class _Thread:
         assert hb is not None
         accesses = self.machine.accesses_of(instr)
         atomic = is_atomic(instr)
-        if atomic and accesses:
+        if (atomic or instr.consume) and accesses:  # consume (#97): sees what was published there
             hb.atomic(self.core, accesses[0][0])
         if instr.section == "acquire" and accesses:
             hb.take(self.core, accesses[0][0], instr.line)
@@ -270,7 +270,7 @@ class _Thread:
         for address, size, store in accesses:
             if self.core and self._own(address):
                 continue  # a thread's stack is its own (the calling one's: its arrays are shared)
-            hb.access(self.core, address, size, store, atomic, instr.line)
+            hb.access(self.core, address, size, store, atomic or instr.consume, instr.line)
         return accesses[0][0] if atomic and accesses else None
 
     def _own(self, address: int) -> bool:

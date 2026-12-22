@@ -28,7 +28,7 @@ def _plain(n: IrNode) -> IrInstr | None:
     """A generated instruction with no control, stack or hidden effect, else None."""
     if not isinstance(n, IrInstr) or n.origin is None or n.reads or n.tail or n.loop_test or n.dispatch:
         return None
-    if n.mnemonic in isa.CONTROL or n.mnemonic in isa.STACK or n.atomic or n.section:
+    if n.mnemonic in isa.CONTROL or n.mnemonic in isa.STACK or n.atomic or n.consume or n.section:
         return None
     return n if isa.semantics(n.mnemonic).known else None
 
