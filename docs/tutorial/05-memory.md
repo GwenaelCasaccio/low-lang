@@ -1186,6 +1186,64 @@ The counter is part of the type. `rc<T>` counts with plain instructions (`add`; 
 `str`). `rc<T, shared>` counts with atomic ones (`lock add`; `ldadd`). An `rc<T>` given to a
 thread is refused. The whole example is in `examples/rc.cl`.
 
+### When the object is alone
+
+`rc_make_mut(a)` is copy on write: when `a` is the only owner, the same object comes back after
+one load and one test; otherwise a copy, counted 1, and one owner less on the old one. Often the
+compiler knows that `a` is alone: it comes from `rc_new` a few lines up and was never cloned
+since. Then there is no test and no copy, and the `rc_drop` that ends it frees the block
+without an `rc_dec`. Dropping an object and making a new one of the same type reuses the block
+when the old one was alone:
+
+```cl
+import std.rc
+
+struct Mesh {
+    x: u64
+    y: u64
+    z: u64
+}
+
+@data(n = 1000)
+fn replace(h: ptr<Heap>, n: u64) -> u64 {
+    var cur: rc<Mesh> = rc_new(Mesh, h)
+    cur[0].x = 0
+    @expect(rc_ops_per_iter == 0)       // cur is alone before the loop and at the end of each pass
+    for (var i: u64 = 0; i < n; i += 1) {
+        var x: u64 = cur[0].x
+        rc_drop(cur)                    // with the rc_new below: the block of cur, as it is
+        cur = rc_new(Mesh, h)
+        cur[0].x = x + 1
+    }
+    var r: u64 = cur[0].x
+    rc_drop(cur)                        // alone: freed without rc_dec
+    return r
+}
+
+test "a thousand values, one block" {
+    var h: Heap
+    assert(heap_init(&h, 1 << 20))
+    assert(replace(&h, 1000) == 1000)
+}
+```
+
+The report says each of these decisions, with the line that made the variable alone.
+
+### Immortal objects: `rc<T, frozen>`
+
+`rc_freeze(a)` makes an immortal: it is never freed and never counted again. `rc_clone(f)` is a
+plain copy of the pointer and `rc_drop(f)` is nothing, so a loop over it counts nothing even
+when four threads read it at once. An immortal is read only. Writing through it, copying it into
+a `ptr<T>`, or giving it to a parameter that is not `rc<T, frozen>` is refused at compile time.
+
+### Fields that are owners
+
+A struct field `rc<U>` (or `?rc<U>`, which may be 0) is an owner. When the last owner of the
+struct lets it go, its fields are dropped too. A list linked by one `?rc<Node>` field is
+followed by a loop, never one call per node, so a list of a million nodes needs no deep stack.
+Two fields leading back to the same type (a tree), or types holding each other in a cycle, are
+refused: a cycle would never reach a count of 0.
+
 ## A local array or struct is written before it is read
 
 A local array or struct holds whatever was on the stack until something is stored in it.

@@ -12,8 +12,17 @@
 // thread est refusé. Ici quatre threads prennent et lâchent la même table 10 000 fois chacun :
 // à la fin, le compte est revenu à 1.
 //
+// Étape 2 : ce qui ne compte rien quand l'objet est seul, et ce qui ne compte plus jamais.
+// - edit : rc_make_mut(a) juste après rc_new : a est seul, ni test ni copie ; le rc_drop qui
+//   suit rend le bloc sans rc_dec. cow : a a un autre propriétaire, rc_make_mut copie ;
+// - replace : rc_drop(cur) puis cur = rc_new(...) à chaque tour. cur est seul avant la boucle et
+//   à la fin de chaque tour : son bloc est réutilisé tel quel, @expect(rc_ops_per_iter == 0) ;
+// - scale : un immortel (rc_freeze) lu par quatre threads, rc_clone et rc_drop sans effet ;
+// - chain : une liste de ?rc<Link> dont chaque maillon tient la même feuille ; le dernier
+//   rc_drop de la tête suit la liste par une boucle et lâche chaque feuille.
+//
 //   cpu-lang test examples/rc.cl     sur x86-64 et aarch64
-//   cpu-lang sim examples/rc.cl      les deux boucles : 0 et 2 opérations par tour
+//   cpu-lang sim examples/rc.cl      les boucles : 0, 2 et 0 opérations par tour
 
 import std.rc
 import std.thread
@@ -94,6 +103,94 @@ fn shared_by_4(t: rc<Table, shared>, rounds: u64) -> u64 {
     return n
 }
 
+// seul : rc_make_mut ne teste ni ne copie, rc_drop rend le bloc sans rc_dec
+fn edit(h: ptr<Heap>) -> u64 {
+    var a: rc<Mesh> = rc_new(Mesh, h)
+    a[0].x = 1
+    a[0].y = 2
+    var b: rc<Mesh> = rc_make_mut(a)
+    b[0].z = 3
+    var s: u64 = b[0].x + b[0].y + b[0].z
+    rc_drop(b)
+    return s
+}
+
+// partagé : rc_make_mut copie, l'autre propriétaire garde l'ancienne valeur
+fn cow(a: rc<Mesh>) -> u64 {
+    var old: rc<Mesh> = rc_clone(a)
+    var b: rc<Mesh> = rc_make_mut(a)
+    b[0].x = 100
+    var s: u64 = old[0].x + b[0].x
+    rc_drop(b)
+    rc_drop(old)
+    return s
+}
+
+// une valeur remplacée à chaque tour : le bloc de cur réutilisé, sans test ni rc_dec
+@data(n = 1000)
+fn replace(h: ptr<Heap>, n: u64) -> u64 {
+    var cur: rc<Mesh> = rc_new(Mesh, h)
+    cur[0].x = 0
+    @expect(rc_ops_per_iter == 0)
+    for (var i: u64 = 0; i < n; i += 1) {
+        var x: u64 = cur[0].x
+        rc_drop(cur)
+        cur = rc_new(Mesh, h)
+        cur[0].x = x + 1
+    }
+    var r: u64 = cur[0].x
+    rc_drop(cur)
+    return r
+}
+
+// un immortel : se donne à un thread, ne compte rien, ne s'écrit pas
+fn scale_part(m: rc<Mesh, frozen>, rounds: u64, out: ptr<u64>) {
+    var s: u64 = 0
+    for (var i: u64 = 0; i < rounds; i += 1) {
+        var mine: rc<Mesh, frozen> = rc_clone(m)
+        s += mine[0].x
+        rc_drop(mine)
+    }
+    out[0] = s
+}
+
+fn scale(m: rc<Mesh, frozen>, rounds: u64) -> u64 {
+    var parts: [u64; 4]
+    scope {
+        spawn(stack = 16384) scale_part(m, rounds, &parts[0])
+        spawn(stack = 16384) scale_part(m, rounds, &parts[1])
+        spawn(stack = 16384) scale_part(m, rounds, &parts[2])
+        spawn(stack = 16384) scale_part(m, rounds, &parts[3])
+    }
+    return parts[0] + parts[1] + parts[2] + parts[3]
+}
+
+struct Link {
+    key: u64
+    leaf: rc<Mesh>
+    next: ?rc<Link>
+}
+
+// n maillons, chacun un propriétaire de la feuille ; rend son compte avant et après la tête
+fn chain(h: ptr<Heap>, leaf: rc<Mesh>, n: u64) -> u64 {
+    var head: rc<Link> = rc_new(Link, h)
+    head[0].key = 0
+    head[0].leaf = rc_clone(leaf)
+    head[0].next = 0
+    for (var i: u64 = 1; i < n; i += 1) {
+        var link: rc<Link> = rc_new(Link, h)
+        link[0].key = i
+        link[0].leaf = rc_clone(leaf)
+        link[0].next = head
+        head = link
+    }
+    var before: u64 = rc_count(leaf)
+    rc_drop(head)                           // la liste suivie par une boucle, chaque feuille lâchée
+    var after: u64 = rc_count(leaf)
+    rc_drop(leaf)
+    return before * 1000000 + after
+}
+
 test "deux propriétaires, puis un" {
     var h: Heap
     assert(heap_init(&h, 1 << 20))
@@ -116,4 +213,30 @@ test "quatre threads : le compte atomique revient à 1" {
     var t: rc<Table, shared> = rc_new(Table, &h)
     t[0].sum = 5
     assert(shared_by_4(t, 10000) == 1)
+}
+
+test "seul, partagé, remplacé" {
+    var h: Heap
+    assert(heap_init(&h, 1 << 20))
+    assert(edit(&h) == 6)
+    var a: rc<Mesh> = rc_new(Mesh, &h)
+    a[0].x = 5
+    assert(cow(a) == 105)
+    assert(replace(&h, 1000) == 1000)
+}
+
+test "un immortel, quatre threads" {
+    var h: Heap
+    assert(heap_init(&h, 1 << 20))
+    var m: rc<Mesh> = rc_new(Mesh, &h)
+    m[0].x = 2
+    var f: rc<Mesh, frozen> = rc_freeze(m)
+    assert(scale(f, 1000) == 8000)
+}
+
+test "une liste de 100 000 maillons, libérée par une boucle" {
+    var h: Heap
+    assert(heap_init(&h, 1 << 23))
+    var leaf: rc<Mesh> = rc_new(Mesh, &h)
+    assert(chain(&h, leaf, 100000) == 100001000001)
 }

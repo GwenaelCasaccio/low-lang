@@ -21,6 +21,20 @@ instructions (add, ldr + add + str), `rc<T, shared>` with atomic ones (lock add,
 rc<T> given to a thread (a parameter of a spawned function) is refused: two threads would count
 at once. Then rc_clone, rc_drop and rc_count become calls to std.rc, rc(p) own(p), rc<T> own<T>
 (ref<T> when borrowed): owns.py checks the rest and erases it to ptr<T>.
+
+Step 2:
+- a variable known to be the only owner (from rc_new, rc_make_mut or a reuse, in the same block,
+  never cloned nor given away since): rc_make_mut(a) is a itself, no test and no copy; rc_drop(a)
+  frees it without an rc_dec;
+- rc_drop(a) then `var b: rc<T> = rc_new(T, h)` in the same block, a not named between: b takes
+  the block of a when a was alone (count 1), without a test when that is known;
+- rc<T, frozen> (rc_freeze(a)): immortal, never counted. rc_clone(f) is a copy, rc_drop(f)
+  nothing; read only (a write through it, or giving it to what could write, is refused); given
+  to a thread freely. Erased to ptr<T>, outside owns.py;
+- a field rc<U> or ?rc<U> of a struct S (an own<U> to owns.py): the last rc_drop of an rc<S>
+  drops it (a function made here per S, `_rc_drop__S`); one ?rc<S> field in S (a list) is
+  followed by a loop, never a call per node. Two fields leading back to S, or types holding each
+  other in a cycle, are refused.
 """
 
 from __future__ import annotations
@@ -35,8 +49,13 @@ from cpu_lang import owns
 from cpu_lang import syntax as s
 
 RC = re.compile(r"(?<![\w.])rc<(\w+)(?:, shared)?>")
-KIND = re.compile(r"rc<(\w+)(, shared)?>")
-BUILTINS = ("rc_clone", "rc_drop", "rc_count", "rc")
+FROZEN = re.compile(r"(?<![\w.])rc<(\w+), frozen>")
+MENTION = re.compile(r"(?<![\w.])rc<")
+KIND = re.compile(r"rc<(\w+)(?:, (shared|frozen))?>")
+FIELD = re.compile(r"(\??)rc<(\w+)(?:, (shared|frozen))?>")
+OPS = ("rc_clone", "rc_drop", "rc_count", "rc_unique", "rc_make_mut", "rc_freeze")
+BUILTINS = (*OPS, "rc")
+MAKERS = ("rc_new", "rc_make_mut", "_rc_reuse")  # what gives an rc<T> known to be alone
 
 
 class RcError(Exception):
@@ -47,9 +66,9 @@ class RcError(Exception):
 
 def _mentions(node: object) -> bool:
     if isinstance(node, str):
-        return RC.search(node) is not None
+        return MENTION.search(node) is not None
     if isinstance(node, s.FnCall):
-        return node.fn in BUILTINS[:3] or any(_mentions(a) for a in node.args)
+        return node.fn in OPS or any(_mentions(a) for a in node.args)
     if isinstance(node, tuple | list):
         return any(_mentions(x) for x in node)
     if dataclasses.is_dataclass(node) and not isinstance(node, type):
@@ -62,9 +81,29 @@ def _type(kind: str | None) -> str | None:
     return m.group(1) if m else None
 
 
-def _shared(kind: str | None) -> bool:
+def _mode(kind: str | None) -> str | None:
+    """ "" (rc<T>), "shared", "frozen"; None: not an rc."""
     m = KIND.fullmatch(kind or "")
-    return m is not None and m.group(2) is not None
+    return None if m is None else m.group(2) or ""
+
+
+def _shared(kind: str | None) -> bool:
+    return _mode(kind) == "shared"
+
+
+def _counted(kind: str | None) -> bool:
+    """An owner whose count moves: rc<T> or rc<T, shared>, not a frozen one."""
+    return _mode(kind) in ("", "shared")
+
+
+def _frozen(kind: str | None) -> bool:
+    return _mode(kind) == "frozen"
+
+
+def _struct_of(kind: str | None) -> str | None:
+    """ptr<S>, own<S>, ref<S>, rc<S, shared>...: S."""
+    m = re.fullmatch(r"(?:mut )?\??(?:ptr|own|ref|rc)<(\w+)(?:, \w+)?>", kind or "")
+    return m.group(1) if m else None
 
 
 def _walk(node: object) -> list[object]:
@@ -153,7 +192,7 @@ class _Program:
                     self.spawned.add(x.call.fn)
                     callee = self.functions.get(x.call.fn)
                     for p in callee.params if callee is not None else ():
-                        if _type(p.kind) is not None and not _shared(p.kind):
+                        if _mode(p.kind) == "":
                             raise RcError(f"{f.name} : {x.call.fn} reçoit {p.name}: {p.kind} dans un thread : deux "
                                           f"threads compteraient en même temps ; {p.kind[:-1]}, shared> (compteur "
                                           "atomique)", x.line)  # fmt: skip
@@ -161,7 +200,56 @@ class _Program:
             for x in _walk(node):
                 if isinstance(x, s.Name) and x.ident in self.functions:
                     self.taken.add(x.ident)
+        self.structs = {st.name: st for st in module.structs}
+        self.externs = {f.name for f in module.externs}
+        self.deep = self.owners()
+        self.wanted: set[tuple[str, str]] = set()  # (S, mode): a release to make, asked by a rc_drop
         self.borrowed = self.infer()
+
+    def rc_fields(self, name: str) -> list[tuple[str, str, str, bool]]:
+        """The counted rc fields of struct name: (field, U, mode, nullable)."""
+        st = self.structs.get(name)
+        out = []
+        for fname, kind in getattr(st, "fields", ()) if st is not None else ():
+            m = FIELD.fullmatch(str(kind))
+            if m and m.group(3) != "frozen":
+                out.append((fname, m.group(2), m.group(3) or "", m.group(1) == "?"))
+        return out
+
+    def owners(self) -> set[str]:
+        """The structs that hold counted rc fields."""
+        return {name for name in self.structs if self.rc_fields(name)}
+
+    def releasable(self, name: str) -> None:
+        """The release of an S checked before it is made: one ?rc<S> back to S at most (a list,
+        followed by a loop), no cycle between types."""
+        st = self.structs[name]
+        back = [(f, null) for f, u, _, null in self.rc_fields(name) if u == name]
+        if len(back) > 1:
+            links = ", ".join(f for f, _ in back)
+            raise RcError(f"{name} : {links} mènent tous à un {name} : sa libération serait une récursion aussi "
+                          "profonde que la structure ; un des liens en ptr<T>, non compté", st.line)  # fmt: skip
+        if back and not back[0][1]:
+            raise RcError(f"{name} : le champ {back[0][0]} est un rc<{name}>, jamais nul : la liste n'aurait pas "
+                          f"de fin ; déclare-le ?rc<{name}>", st.line)  # fmt: skip
+        seen: set[str] = set()
+        path = [name]
+
+        def visit(n: str, path: list[str] = path, seen: set[str] = seen, top: str = name) -> None:
+            for _, u, _, _ in self.rc_fields(n):
+                if u == n:
+                    continue
+                if u == top:
+                    cycle = " -> ".join([*path, u])
+                    raise RcError(f"les types se tiennent en cycle ({cycle}) : un compte ne tomberait jamais à 0",
+                                  self.structs[top].line)  # fmt: skip
+                if u not in seen:
+                    seen.add(u)
+                    path.append(u)
+                    visit(u)
+                    path.pop()
+
+        visit(name)
 
     def site(self, fn: str, line: int, what: str, why: str) -> None:
         self.sites.setdefault(fn, []).append((line, what, why))
@@ -172,7 +260,7 @@ class _Program:
         """The rc<T> parameters each function only reads and gives back: a fixed point, each
         parameter borrowed until a use says otherwise."""
         borrowed = {
-            f.name: {k for k, p in enumerate(f.params) if _type(p.kind) is not None}
+            f.name: {k for k, p in enumerate(f.params) if _counted(p.kind)}
             for f in self.module.functions
             if f.name not in self.spawned and f.name not in self.taken and not f.extern
         }
@@ -224,10 +312,13 @@ class _Program:
                         if callee is None or k >= len(callee.params):
                             return False  # raw(p), leak(p), an extern: taken
                         kind = callee.params[k].kind
-                        if _type(kind) is not None and k not in borrowed.get(fn, set()):
+                        if _counted(kind) and k not in borrowed.get(fn, set()):
                             return False
                         if kind.startswith("own<"):
                             return False
+        kind = next((q.kind for q in f.params if q.name == p), "")
+        if _reusable(f.body, p, _type(kind)):
+            return False  # rc_drop(p) then rc_new: owned, its block may be reused (Lean: owned when reset)
         drops = [x for x in _walk(f.body) if isinstance(x, s.FnCall) and x.fn == "rc_drop" and x.args == (s.Name(p),)]
         stmts = [x for x in _walk(f.body) if isinstance(x, s.CallStmt) and _drop_of(x, p)]
         return len(drops) == len(stmts)  # each rc_drop(p) a statement of its own: removed whole
@@ -263,7 +354,7 @@ class _Program:
                             args[k] = a.args[0]
                             self.site(fname, line, str(x), f"{x.fn} emprunte {p} : rc_clone({a.args[0]}) et le "
                                       f"rc_drop de {x.fn} retirés")  # fmt: skip
-                        elif isinstance(a, s.Name) and _type(kinds.get(a.ident)) is not None:
+                        elif isinstance(a, s.Name) and _counted(kinds.get(a.ident)):
                             after.append(a.ident)
                             self.site(fname, line, str(x), f"{x.fn} emprunte {p} : rc_drop({a}) après l'appel, "
                                       f"au lieu de dans {x.fn}")  # fmt: skip
@@ -289,7 +380,7 @@ class _Program:
             k = 0
             while k < len(items):
                 st = items[k]
-                if isinstance(st, s.VarDecl) and _type(st.kind) and self.alias(fname, items, k, kinds):
+                if isinstance(st, s.VarDecl) and _counted(st.kind) and self.alias(fname, items, k, kinds):
                     continue
                 if self.move(fname, items, k):
                     continue
@@ -360,9 +451,7 @@ class _Program:
                     for k, a in enumerate(args):
                         if a == s.Name(name) and k < len(callee.params):
                             kind = callee.params[k].kind
-                            if kind.startswith("own<") or (
-                                _type(kind) is not None and k not in self.borrowed.get(fn, set())
-                            ):
+                            if kind.startswith("own<") or (_counted(kind) and k not in self.borrowed.get(fn, set())):
                                 return False
         return True
 
@@ -380,38 +469,379 @@ class _Program:
                     continue
                 have = kinds.get(a.ident, "")
                 have = "rc<" + have[4:] if have.startswith("ref<") else have
-                if _type(have) is not None and _shared(have) != _shared(want):
+                if _type(have) is not None and _mode(have) != _mode(want):
+                    if "frozen" in (_mode(have), _mode(want)):
+                        raise RcError(f"{fname} : {a} est {have}, attendu {want} : rc_freeze rend un immortel, un "
+                                      "immortel ne redevient pas compté", line)  # fmt: skip
                     raise RcError(f"{fname} : {a} est {have}, attendu {want} : les deux comptent autrement "
                                   "(simple, atomique)", line)  # fmt: skip
 
+    def field_kind(self, kinds: dict[str, str], x: s.Index) -> str | None:
+        """x[i].f: the kind of field f, the struct read from x's kind."""
+        st = self.structs.get(_struct_of(kinds.get(x.base)) or "")
+        if st is None or x.field is None:
+            return None
+        return dict(st.fields).get(x.field.partition(".")[0])
+
+    def drop_call(self, t: str, mode: str, arg: s.Expr) -> s.FnCall:
+        sh = "_shared" if mode == "shared" else ""
+        if t in self.deep:
+            self.wanted.add((t, mode))
+            return s.FnCall(f"_rc_drop{sh}__{t}", (arg,))
+        return s.FnCall(f"_rc_drop{sh}", (s.Name(t), arg))
+
     def lower(self, f: s.Function | None, body: tuple[Any, ...]) -> tuple[Any, ...]:
-        """rc_clone, rc_drop, rc_count and rc(p) as std.rc writes them, the type known."""
+        """rc_clone, rc_drop, rc_count, rc_unique, rc_make_mut, rc_freeze and rc(p) as std.rc
+        writes them, the type known; on a frozen one, rc_clone is a copy and rc_drop nothing."""
         kinds = self.kinds(f, body)
         name = f.name if f is not None else ""
+
+        def immortal(st: object) -> bool:
+            return (
+                isinstance(st, s.CallStmt)
+                and st.call.fn == "rc_drop"
+                and len(st.call.args) == 1
+                and isinstance(st.call.args[0], s.Name)
+                and _frozen(kinds.get(st.call.args[0].ident))
+            )
+
+        def drops(stmts: tuple[Any, ...]) -> tuple[Any, ...]:
+            return tuple(x for x in stmts if not immortal(x))
 
         def one(x: object) -> object | None:
             if not isinstance(x, s.FnCall):
                 return None
             if x.fn == "rc" and len(x.args) == 1:
                 return s.FnCall("own", x.args)
-            if x.fn not in BUILTINS[:3]:
+            if x.fn not in OPS:
                 return None
-            if len(x.args) != 1 or not isinstance(x.args[0], s.Name):
+            arg = x.args[0] if len(x.args) == 1 else None
+            if isinstance(arg, s.Index) and x.fn in ("rc_clone", "rc_drop"):  # a field rc<U> of a struct
+                fk = self.field_kind(kinds, arg)
+                m = FIELD.fullmatch(fk or "")
+                if m is None:
+                    raise RcError(f"{name} : {x.fn}({arg}) : le champ n'est pas un rc<T>", 0)
+                t, mode = m.group(2), m.group(3) or ""
+                if mode == "frozen":
+                    return arg if x.fn == "rc_clone" else None
+                sh = "_shared" if mode == "shared" else ""
+                if x.fn == "rc_clone":
+                    return s.FnCall(f"_rc_clone{sh}", (s.Name(t), s.Convert("u64", arg)))
+                return self.drop_call(t, mode, s.FnCall("own", (s.Convert(f"ptr<{t}>", s.Convert("u64", arg)),)))
+            if not isinstance(arg, s.Name):
                 raise RcError(f"{name} : {x.fn}(x) prend une variable rc<T>, pas '{', '.join(map(str, x.args))}'", 0)
-            arg = x.args[0]
             kind = kinds.get(arg.ident, "")
             kind = "rc<" + kind[4:] if kind.startswith("ref<") else kind
-            t = _type(kind)
+            t, mode = _type(kind), _mode(kind)
             if t is None:
                 raise RcError(f"{name} : {x.fn}({arg}) : {arg} n'est pas un rc<T>", 0)
-            shared = "_shared" if _shared(kind) else ""
+            sh = "_shared" if mode == "shared" else ""
+            if mode == "frozen":
+                if x.fn == "rc_clone":
+                    return arg  # immortal: a copy of the pointer, nothing counted
+                raise RcError(f"{name} : {x.fn}({arg}) : {arg} est un immortel (rc<{t}, frozen>), il n'a plus de "
+                              "compte", 0)  # fmt: skip
             if x.fn == "rc_count":
                 return s.FnCall("rc_count", (s.Convert("u64", arg),))
+            if x.fn == "rc_unique":
+                return s.FnCall(f"_rc_unique{sh}", (s.Convert("u64", arg),))
             if x.fn == "rc_clone":
-                return s.FnCall(f"_rc_clone{shared}", (s.Name(t), s.Convert("u64", arg)))
-            return s.FnCall(f"_rc_drop{shared}", (s.Name(t), arg))
+                return s.FnCall(f"_rc_clone{sh}", (s.Name(t), s.Convert("u64", arg)))
+            if x.fn == "rc_freeze":
+                return s.Convert(f"ptr<{t}>", s.FnCall(f"_rc_freeze{sh}", (s.Name(t), arg)))
+            if x.fn == "rc_make_mut":
+                self.copyable(name, t)
+                return s.FnCall(f"_rc_make_mut{sh}", (s.Name(t), arg))
+            return self.drop_call(t, mode or "", arg)
 
-        return tuple(_map(body, one))
+        def lined(stmts: tuple[Any, ...]) -> tuple[Any, ...]:
+            out = []
+            for st in stmts:
+                try:
+                    out.append(_map(st, one))
+                except RcError as e:
+                    if e.line == 0:
+                        e.line = getattr(st, "line", 0)
+                    raise
+            return tuple(out)
+
+        return tuple(_blocks(_blocks(body, drops), lined))
+
+    def copyable(self, fname: str, t: str) -> None:
+        """rc_make_mut may copy a T: refused when the copy would own twice what T owns."""
+        st = self.structs.get(t)
+        if st is None:
+            return
+        for fld, kind in st.fields:
+            if (FIELD.fullmatch(str(kind)) and not _frozen(str(kind).lstrip("?"))) or owns_kind(str(kind)):
+                raise RcError(f"{fname} : rc_make_mut sur un rc<{t}> : la copie tiendrait le champ {fld} ({kind}) "
+                              "une fois de plus ; écris la copie", st.line)  # fmt: skip
+
+    # --- frozen: read only, never counted ---------------------------------------------------------
+
+    def frozen(self, fname: str, kinds: dict[str, str], body: object, ret: str | None) -> None:
+        """A write through an immortal, or giving it to what could write, is refused."""
+        names = {n for n, k in kinds.items() if _frozen(k)}
+        if not names:
+            return
+
+        def ro(n: str, line: int, what: str) -> RcError:
+            return RcError(f"{fname} : {n} est un immortel ({kinds[n]}), en lecture seule : {what}", line)
+
+        for x, line in _lined(body):
+            match x:
+                case s.Assign(target=target) if not isinstance(target, s.Name):
+                    for n in names:
+                        if _named(target, n):
+                            raise ro(n, line, f"écrit par {target}")
+                    if isinstance(x.value, s.Name) and x.value.ident in names and isinstance(target, s.Index):
+                        want = self.field_kind(kinds, target)
+                        if not _frozen(want):
+                            raise ro(x.value.ident, line, f"rangé dans {target} ({want or 'inconnu'}), par où on "
+                                     "pourrait écrire")  # fmt: skip
+                case s.Assign(target=s.Name(ident), value=s.Name(v)) if v in names and not _frozen(kinds.get(ident)):
+                    raise ro(v, line, f"copié dans {ident} ({kinds.get(ident)}), par où on pourrait écrire")
+                case s.VarDecl(name=n2, kind=k2, init=s.Name(v)) if v in names and not _frozen(k2):
+                    raise ro(v, line, f"copié dans {n2} ({k2}), par où on pourrait écrire")
+                case s.Return(value=s.Name(v)) if v in names and not _frozen(ret):
+                    raise ro(v, line, f"rendu comme {ret}")
+                case s.Atomic(fn=op, args=(cell, *_)) if op != "atomic_load":
+                    for n in names:
+                        if _named(cell, n):
+                            raise ro(n, line, f"{op} y écrirait")
+                case s.FnCall(fn=fn, args=args) if fn not in OPS:
+                    callee = self.functions.get(fn)
+                    for k, a in enumerate(args):
+                        if not (isinstance(a, s.Name) and a.ident in names):
+                            continue
+                        if callee is None:
+                            if fn in ("raw", "leak", "own") or fn in self.externs:
+                                raise ro(a.ident, line, f"donné à {fn}")
+                            continue
+                        want = callee.params[k].kind if k < len(callee.params) else None
+                        if not _frozen(want):
+                            raise ro(a.ident, line, f"donné à {fn} ({want}), qui pourrait écrire")
+
+    # --- only owner: no test, no rc_dec; reuse of the block -----------------------------------
+
+    def unique(self, fname: str, kinds: dict[str, str], body: tuple[Any, ...]) -> tuple[Any, ...]:
+        """The variables known to be alone (rc_new, rc_make_mut, a reuse, never cloned nor given
+        since): rc_make_mut(a) is a, rc_drop(a) a free without rc_dec; rc_drop(a) then rc_new(T,
+        h): the block of a reused. Through a loop or a branch, a variable alone at its entry and
+        at the end of each of its blocks stays alone (a fixed point); a break or a continue in
+        it stops that."""
+        out, _ = self.alone(fname, kinds, body, {}, record=True)
+        return out
+
+    def alone(
+        self, fname: str, kinds: dict[str, str], stmts: tuple[Any, ...], known: dict[str, int], *, record: bool
+    ) -> tuple[tuple[Any, ...], dict[str, int]]:
+        items = list(stmts)
+        known = dict(known)
+        k = 0
+        while k < len(items):
+            st = items[k]
+            if _compound(st):
+                items[k], known = self.through(fname, kinds, st, known, record=record)
+                k += 1
+                continue
+            if self.reuse(fname, kinds, items, k, known, record=record):
+                continue
+            line = getattr(st, "line", 0)
+            if isinstance(st, s.CallStmt) and st.call.fn == "rc_drop" and len(st.call.args) == 1:
+                a = st.call.args[0]
+                t = _type(kinds.get(a.ident)) if isinstance(a, s.Name) else None
+                if isinstance(a, s.Name) and a.ident in known and t is not None and t not in self.deep:
+                    items[k] = s.CallStmt(s.FnCall("_rc_free_unique", (s.Name(t), a)), line)
+                    made_at = known.pop(a.ident)
+                    if record:
+                        self.site(fname, line, str(st), f"{a} seul (ligne {made_at}) : rendu sans rc_dec")
+                    k += 1
+                    continue
+            mut: list[tuple[s.FnCall, str]] = []
+            for x in _walk(st):
+                if isinstance(x, s.FnCall) and x.fn == "rc_make_mut" and len(x.args) == 1:
+                    a = x.args[0]
+                    t = _type(kinds.get(a.ident)) if isinstance(a, s.Name) else None
+                    if isinstance(a, s.Name) and a.ident in known and t is not None and t not in self.deep:
+                        mut.append((x, a.ident))
+            for call, who in mut:
+                st = _map(st, functools.partial(_swap, call, s.Name(who)))
+                if record:
+                    self.site(fname, line, str(call), f"{who} seul (ligne {known[who]}) : ni test ni copie")
+            items[k] = st
+            self.forget(st, known)
+            target, value = None, None
+            if isinstance(st, s.VarDecl):
+                target, value = st.name, st.init
+            elif isinstance(st, s.Assign) and isinstance(st.target, s.Name) and st.op == "":
+                target, value = st.target.ident, st.value
+            if target is not None and _counted(kinds.get(target)):
+                fresh = isinstance(value, s.FnCall) and value.fn in MAKERS
+                moved = isinstance(value, s.Name) and value.ident in {a for _, a in mut}
+                if fresh or moved:
+                    known[target] = line
+                else:
+                    known.pop(target, None)
+            k += 1
+        return tuple(items), known
+
+    def through(
+        self, fname: str, kinds: dict[str, str], st: Any, known: dict[str, int], *, record: bool
+    ) -> tuple[Any, dict[str, int]]:
+        """A loop, a branch, a block: what stays alone through it, by a fixed point."""
+        blocks = [f.name for f in dataclasses.fields(st) if _statements(getattr(st, f.name))]
+        outside = tuple(getattr(st, f.name) for f in dataclasses.fields(st) if f.name not in blocks)
+        jumps = any(isinstance(x, s.Break | s.Continue) for x in _walk(st))
+        kept = {} if jumps else {n: at for n, at in known.items() if not _uses(outside, n)}
+        while True:
+            before = dict(kept)
+            for b in blocks:
+                _, out = self.alone(fname, kinds, getattr(st, b), kept, record=False)
+                kept = {n: at for n, at in kept.items() if n in out}
+            if kept == before:
+                break
+        new = {b: self.alone(fname, kinds, getattr(st, b), kept, record=record)[0] for b in blocks}
+        after = {n: at for n, at in known.items() if not _uses(st, n)}
+        after.update(kept)
+        return dataclasses.replace(st, **new), after
+
+    def forget(self, st: object, known: dict[str, int]) -> None:
+        """The names st may give away: no longer known alone. Read through (a[0].x), lent to a
+        borrowed parameter or asked rc_unique: still alone."""
+        if not known:
+            return
+        nested = not isinstance(st, s.VarDecl | s.Assign | s.CallStmt | s.Return)  # a branch, a loop: given away
+        uses: dict[str, int] = {}
+        kept: dict[str, int] = {}
+        for x in _walk(st):
+            if isinstance(x, s.Name) and x.ident in known:
+                uses[x.ident] = uses.get(x.ident, 0) + 1
+            if isinstance(x, s.FnCall):
+                ks = self.borrowed.get(x.fn, set()) if not nested else set()
+                for j, a in enumerate(x.args):
+                    if isinstance(a, s.Name) and a.ident in known and (j in ks or x.fn == "rc_unique"):
+                        kept[a.ident] = kept.get(a.ident, 0) + 1
+        for n, c in uses.items():
+            if c > kept.get(n, 0):
+                known.pop(n, None)
+
+    def reuse(
+        self, fname: str, kinds: dict[str, str], items: list[object], k: int, known: dict[str, int], *, record: bool
+    ) -> bool:
+        """rc_drop(a) at k, then `var b: rc<T> = rc_new(T, h)`, a not named between: b takes a's block."""
+        st = items[k]
+        if not (isinstance(st, s.CallStmt) and st.call.fn == "rc_drop" and len(st.call.args) == 1):
+            return False
+        a = st.call.args[0]
+        if not isinstance(a, s.Name) or not _counted(kinds.get(a.ident)):
+            return False
+        kind = kinds[a.ident]
+        t = _type(kind)
+        if t in self.deep:
+            return False
+        for j in range(k + 1, len(items)):
+            nxt = items[j]
+            if isinstance(nxt, s.VarDecl):
+                b, made, bkind = nxt.name, nxt.init, nxt.kind
+            elif isinstance(nxt, s.Assign) and isinstance(nxt.target, s.Name) and nxt.op == "":
+                b, made, bkind = nxt.target.ident, nxt.value, kinds.get(nxt.target.ident, "")
+            else:
+                b, made, bkind = "", None, ""
+            if (
+                isinstance(made, s.FnCall)
+                and made.fn == "rc_new"
+                and made.args[:1] == (s.Name(str(t)),)
+                and _mode(bkind) == _mode(kind)
+                and _type(bkind) == t
+                and not _named(made.args[1:], a.ident)
+            ):
+                heap = made.args[1]
+                gone = getattr(nxt, "line", 0)
+                if a.ident in known:
+                    init: s.Expr = a
+                    why = f"rc_drop({a}) puis rc_new({t}) ligne {gone} : {a} seul (ligne {known[a.ident]}), son bloc " \
+                          "réutilisé sans test"  # fmt: skip
+                else:
+                    sh = "_shared" if _shared(kind) else ""
+                    init = s.FnCall(f"_rc_reuse{sh}", (s.Name(str(t)), a, heap))
+                    why = f"rc_drop({a}) puis rc_new({t}) ligne {gone} : le bloc de {a} réutilisé s'il est seul " \
+                          "(compte 1), sinon rc_dec et un bloc neuf"  # fmt: skip
+                if b == a.ident and init == a:  # cur = cur: nothing left of either
+                    del items[j]
+                elif isinstance(nxt, s.VarDecl):
+                    items[j] = dataclasses.replace(nxt, init=init)
+                else:
+                    assert isinstance(nxt, s.Assign)
+                    items[j] = dataclasses.replace(nxt, value=init)
+                del items[k]
+                if record:
+                    self.site(fname, getattr(st, "line", 0), str(st), why)
+                known.pop(a.ident, None)
+                known[b] = gone
+                return True
+            if _named(nxt, a.ident) or _counts(nxt) or not isinstance(nxt, s.VarDecl | s.Assign | s.CallStmt):
+                return False
+        return False
+
+    # --- the release of the rc fields -------------------------------------------------------------
+
+    def releases(self) -> list[s.Function]:
+        """_rc_drop__S (and _rc_drop_shared__S) for each struct S holding counted rc fields."""
+        from cpu_lang import parser  # noqa: PLC0415 - parser runs this pass
+
+        text: list[str] = []
+        done: set[tuple[str, str]] = set()
+        checked: set[str] = set()
+        while self.wanted - done:
+            name, mode = min(self.wanted - done)
+            done.add((name, mode))
+            if name not in checked:
+                self.releasable(name)
+                checked.add(name)
+            text.append(self.release(name, mode))  # asks for the releases of its fields in turn
+        if not text:
+            return []
+        module = parser.parse("\n".join(text), expand=False)
+        return list(module.functions)
+
+    def release(self, name: str, mode: str) -> str:
+        sh = "_shared" if mode == "shared" else ""
+        order = ", shared" if mode == "shared" else ""
+        fence = "        fence(acquire)  // the writes of the owners gone, before the release\n" if sh else ""
+        fields = []
+        link = None
+        for fld, u, m, null in self.rc_fields(name):
+            if u == name and null:
+                link = fld
+                continue
+            call = self.drop_call(u, m, s.FnCall("own", (s.Convert(f"ptr<{u}>", s.Name(f"v_{fld}")),)))
+            fields.append(f"        var v_{fld}: u64 = u64(p[0].{fld})")
+            if null:
+                fields.append(f"        if (v_{fld} != 0) {{\n            {call}\n        }}")
+            else:
+                fields.append(f"        {call}")
+        body = "\n".join(fields)
+        nxt = f"        var next: u64 = u64(p[0].{link})\n" if link else ""
+        step = "        at = next\n" if link else "        at = 0\n"
+        return (
+            f"fn _rc_drop{sh}__{name}(x: own<{name}>) {{\n"
+            "    var at: u64 = u64(raw(x))\n"
+            "    while (at != 0) {\n"
+            "        var c: ptr<u64> = ptr<u64>(at - 16)\n"
+            f"        var n: u64 = rc_dec(c[0]{order})\n"
+            "        if (n != 0) {\n"
+            "            break\n"
+            "        }\n"
+            f"{fence}"
+            f"        var p: ptr<{name}> = ptr<{name}>(at)\n"
+            f"{body}\n"
+            f"{nxt}"
+            f"        _rc_free({name}, at)\n"
+            f"{step}"
+            "    }\n"
+            "}\n"
+        )
 
     def function(self, f: s.Function) -> s.Function:
         ks = self.borrowed.get(f.name, set())
@@ -427,15 +857,61 @@ class _Program:
             where = ", ".join(map(str, sorted(gone))) or "aucun"
             self.site(f.name, f.line, p, f"{p} emprunté : lu seulement, son rc_drop (ligne {where}) retiré")
         kinds = self.kinds(dataclasses.replace(f, params=params), body)
+        self.frozen(f.name, kinds, body, f.ret if isinstance(f.ret, str) else None)
         body = self.calls(f.name, kinds, body)
         body = self.fuse(f.name, kinds, body)
+        body = self.unique(f.name, kinds, body)
         return dataclasses.replace(f, params=params, body=body)
+
+
+def _reusable(body: object, p: str, t: str | None) -> bool:
+    """rc_drop(p) followed, in the same block, by an rc_new of p's type."""
+    for x in _walk(body):
+        if not _statements(x):
+            continue
+        assert isinstance(x, tuple)
+        for k, st in enumerate(x):
+            if _drop_of(st, p):
+                for nxt in x[k + 1 :]:
+                    made = getattr(nxt, "init", None) if isinstance(nxt, s.VarDecl) else getattr(nxt, "value", None)
+                    if isinstance(made, s.FnCall) and made.fn == "rc_new" and made.args[:1] == (s.Name(str(t)),):
+                        return True
+    return False
+
+
+def _lined(node: object, line: int = 0) -> list[tuple[object, int]]:
+    """Every node under node, with the line of the statement it is in."""
+    line = getattr(node, "line", line) or line
+    found = [(node, line)]
+    if isinstance(node, tuple | list):
+        for x in node:
+            found += _lined(x, line)
+    elif dataclasses.is_dataclass(node) and not isinstance(node, type):
+        for f in dataclasses.fields(node):
+            found += _lined(getattr(node, f.name), line)
+    return found
+
+
+def _compound(st: object) -> bool:
+    """A statement holding blocks (a loop, a branch, a scope)."""
+    return dataclasses.is_dataclass(st) and any(_statements(getattr(st, f.name)) for f in dataclasses.fields(st))
+
+
+def _uses(node: object, name: str) -> bool:
+    """name as a value somewhere under node (a[0].x reads through it: not a use)."""
+    return any(isinstance(x, s.Name) and x.ident == name for x in _walk(node))
+
+
+def owns_kind(kind: str) -> bool:
+    return re.match(r"\??own<", kind) is not None
 
 
 def _erase(node: Any) -> Any:
     if isinstance(node, str):
         if "ref<" in node:
             node = re.sub(r"ref<(\w+), shared>", r"ref<\1>", node)
+        if "rc<" in node:
+            node = FROZEN.sub(r"ptr<\1>", node)
         return RC.sub(r"own<\1>", node) if "rc<" in node else node
     if isinstance(node, tuple | list):
         items = [_erase(x) for x in node]
@@ -460,18 +936,17 @@ def lower(module: s.Module) -> s.Module:
     if not _mentions((module.functions, module.tests, module.structs, module.globals)):
         return module
     for g in module.globals:
-        if _type(g.kind) is not None:
+        if _counted(g.kind):
             raise RcError(
                 f"{g.name} : une globale ne tient pas un rc<T> (un propriétaire de plus, jamais lâché)", g.line
             )
     prog = _Program(module)
     # first the program as written, each rc<T> an own<T>: a leak or a use after rc_drop is said
     # there, before Perceus removes what it would hide
-    owns.check(_erase(dataclasses.replace(
-        module,
-        functions=[dataclasses.replace(f, body=prog.lower(f, f.body)) for f in module.functions],
-        tests=[dataclasses.replace(t, body=prog.lower(None, t.body)) for t in module.tests],
-    )))  # fmt: skip
+    written = [dataclasses.replace(f, body=prog.lower(f, f.body)) for f in module.functions]
+    written_tests = [dataclasses.replace(t, body=prog.lower(None, t.body)) for t in module.tests]
+    made = prog.releases()  # _rc_drop__S of the structs S whose rc fields a rc_drop releases
+    owns.check(_erase(dataclasses.replace(module, functions=[*written, *made], tests=written_tests)))
     functions = []
     for f in module.functions:
         done = prog.function(f)
@@ -479,14 +954,17 @@ def lower(module: s.Module) -> s.Module:
     tests = []
     for t in module.tests:
         kinds = prog.kinds(None, t.body)
-        prog.mixed(f"test « {t.name} »", kinds, t.body)
-        body = prog.calls(f"test « {t.name} »", kinds, t.body)
-        body = prog.fuse(f"test « {t.name} »", kinds, body)
+        where = f"test « {t.name} »"
+        prog.mixed(where, kinds, t.body)
+        prog.frozen(where, kinds, t.body, None)
+        body = prog.calls(where, kinds, t.body)
+        body = prog.fuse(where, kinds, body)
+        body = prog.unique(where, kinds, body)
         tests.append(dataclasses.replace(t, body=prog.lower(None, body)))
     functions = [
         dataclasses.replace(f, sites=(*f.sites, *prog.sites.get(f.name, ()))) if prog.sites.get(f.name) else f
         for f in functions
-    ]
+    ] + made
     out = dataclasses.replace(module, functions=functions, tests=tests)
     erased: s.Module = _erase(out)
     return erased
