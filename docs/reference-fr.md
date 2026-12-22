@@ -3770,11 +3770,22 @@ mis à la place des paramètres, à partir des faits connus là où il est :
 - le test d'une boucle `for (i = lo; i < hi; ...)`, `while`, `for i in lo..hi` dans son corps ;
 - `var m: u64 = x.len` jamais réécrit.
 
-Un fait dont une variable s'écrit dans le bloc n'y sert pas. Non prouvée, une obligation est
-une erreur (`pick: get(x, k) : obligation k < x.len non prouvée ; @bounds(check) la teste`) ;
-sous `bounds(check)`, un test avant l'appel (`@cold if (k >= x.len) { piège }`, compté par
-`checks_per_iter` ; sous `cpu-lang test` :
-`ligne 14 : obligation d'un paramètre raffiné non tenue (4, 4), bounds(check)`). Dans la
+Un fait dont une variable s'écrit dans le bloc n'y sert pas, sauf le test d'une boucle
+`while` ou `for` (#676) : il vaut dans le corps jusqu'à la première écriture d'une de ses
+variables. `while (i < x.len) { s += get(x, i) ; i += 1 }` est prouvé. Une écriture dans un
+`if` ou dans une boucle intérieure arrête le fait dès cette instruction ; un `goto` ou une
+étiquette dans le corps l'arrête dès le début. Après `i += 1`, `i < n` devient `i <= n` (`n`
+que la boucle n'écrit pas ; `i < n <= 2^64 - 1`, aucun débordement).
+
+Non prouvée, une obligation est une erreur (`pick: get(x, k) : obligation k < x.len non
+prouvée ; @bounds(check) la teste`) ; sous `bounds(check)`, un test avant l'appel (`@cold if
+(k >= x.len) { piège }`, compté par `checks_per_iter` ; sous `cpu-lang test` :
+`ligne 14 : obligation d'un paramètre raffiné non tenue (4, 4), bounds(check)`). Dans un
+`while` ou un `for` sans saut (ni `break`, `continue`, `return`, `goto`), le test d'une
+obligation d'une instruction du corps dont les deux côtés ne changent pas dans la boucle
+sort de la boucle : `if (c) { test ; do { corps } while (c) }`, comme pour `index<..> check`.
+Il ne s'exécute que si la boucle tourne, et `checks_per_iter` vaut 0 (« testée avant la
+boucle (ne change pas dans la boucle) »). Dans la
 fonction, les raffinements sont des faits : un accès `a[i]` qu'ils prouvent n'a aucune
 vérification (règle R5, qui sert aussi les tests d'`if` autour d'un accès). Le rapport dit,
 pour chaque appel et chaque accès, ce qui a été prouvé et à partir de quoi :
@@ -7783,6 +7794,8 @@ src/cpu_lang/
 - [x] Types raffinés `slice<T, n>`, `i: { i < a.len }` : obligations prouvées à chaque appel
   (Fourier-Motzkin, faits des `if` et des boucles), testées sous `bounds(check)` sinon, effacées ;
   `zip` sans test, `zip_shortest` sans `min` (#104)
+- [x] Raffinements dans les boucles : le test d'un `while` vaut jusqu'à la première écriture,
+  `i += 1` laisse `i <= n`, le test d'une obligation invariante sorti de la boucle (#676)
 - [x] Appel discriminant `index<..> check` : un argument non prouvé testé à l'appel, un argument
   prouvé sans test, dans le rapport et `checks_per_iter` (#219)
 - [x] Coût par construction : tests de bornes, de débordement, copies de structs, mesuré par la

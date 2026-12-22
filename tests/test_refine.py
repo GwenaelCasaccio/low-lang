@@ -238,3 +238,68 @@ def test_the_prover(facts: list[tuple[str, str, str]], goal: tuple[str, str, str
 
     names = {"i", "n", "m", "a", "b"}
     assert refine.proves([fact(f) for f in facts], fact(goal), names) is expected
+
+
+# --- in loops (#676) -----------------------------------------------------------------------
+
+
+def _loop(body: str, *, check: bool = False) -> str:
+    head = "@bounds(check)\n" if check else ""
+    return head + "fn f(x: slice<f32>, k: u64, n: u64) -> f32 {\n    var t: f32 = 0.0\n    var i: u64 = 0\n" + body
+
+
+def test_a_while_test_holds_until_the_first_write() -> None:
+    body = "    while (i < x.len) {\n        t += get(x, i)\n        i += 1\n    }\n    return t\n}"
+    assert _sites(_loop(body), "f") == ["obligation i < x.len : prouvée (i < x.len)"]
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "        i += 1\n        t += get(x, i)\n",  # after the write
+        "        if (t > 1.0) {\n            i += 1\n        }\n        t += get(x, i)\n        i += 1\n",  # in an if
+        "        var j: u64 = 0\n        while (j < 2) {\n            t += get(x, i)\n            i += 1\n"
+        "            j += 1\n        }\n",  # on the second turn of an inner loop
+    ],
+    ids=["after", "if", "inner"],
+)
+def test_after_a_write_the_while_test_is_not_a_fact(body: str) -> None:
+    source = _loop(f"    while (i < x.len) {{\n{body}    }}\n    return t\n}}")
+    assert any("obligation i < x.len non prouvée" in e for e in _errors(source))
+
+
+def test_one_step_leaves_i_at_most_n() -> None:
+    upto = "fn upto(a: slice<f32>, i: { i <= a.len }) -> f32 {\n    return 1.0\n}\n\n"
+    body = "    while (i < x.len) {\n        i += 1\n        t += upto(x, i)\n    }\n    return t\n}"
+    assert _errors(upto + _loop(body)) == []
+    two = "    while (i < x.len) {\n        i += 2\n        t += upto(x, i)\n    }\n    return t\n}"
+    assert any("obligation i <= x.len non prouvée" in e for e in _errors(upto + _loop(two)))
+
+
+def test_an_invariant_obligation_is_tested_before_the_loop() -> None:
+    body = "    while (i < n) {\n        t += get(x, k)\n        i += 1\n    }\n    return t\n}"
+    source = _loop(body, check=True)
+    assert _sites(source, "f") == ["obligation k < x.len : testée avant la boucle (ne change pas dans la boucle)"]
+    code = _asm(HEAD + source, "x86_64", "f")
+    loop = code[code.index(".Lf_loop") : code.index(".Lf_cold")]
+    assert "_cold" in code[: code.index(".Lf_loop")] and "_cold" not in loop  # the test before, none inside
+    jumps = "    while (i < n) {\n        t += get(x, k)\n        if (t > 9.0) {\n            break\n        }\n"
+    jumps += "        i += 1\n    }\n    return t\n}"
+    assert _sites(_loop(jumps, check=True), "f") == ["obligation k < x.len : testée avant l'appel"]
+    moving = "    while (i < n) {\n        t += get(x, k)\n        k += 1\n        i += 1\n    }\n    return t\n}"
+    assert _sites(_loop(moving, check=True), "f") == ["obligation k < x.len : testée avant l'appel"]
+
+
+@needs_cc
+def test_the_test_before_the_loop_traps_only_if_the_loop_runs(tmp_path: Path) -> None:
+    body = "    while (i < n) {\n        t += get(x, k)\n        i += 1\n    }\n    return t\n}\n\n"
+    path = tmp_path / "r.cl"
+    path.write_text(
+        HEAD + _loop(body, check=True) + 'test "vide" {\n    var a: [f32; 4]\n    assert(f(a[..], 4, 0) == 0.0)\n}\n\n'
+        'test "hors" {\n    var a: [f32; 4]\n    var r: f32 = f(a[..], 4, 1)\n}\n'
+    )
+    outcomes, diags, _ = testing.run(path)
+    assert not [d for d in diags if d.level is Level.ERROR], diags
+    empty, out = outcomes
+    assert empty.ok, empty
+    assert not out.ok and "obligation d'un paramètre raffiné non tenue (4, 4)" in out.detail, out
