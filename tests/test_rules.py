@@ -151,7 +151,7 @@ end
 
 
 def test_the_rule_file_of_advise_reads() -> None:
-    assert set(rules.rule_file("advise.rules")) == {"invariant", "strength", "table", "loads"}
+    assert set(rules.rule_file("advise.rules")) == {"invariant", "strength", "table", "loads", "extraction"}
 
 
 BLOCK = """\

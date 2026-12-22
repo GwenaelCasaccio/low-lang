@@ -12,9 +12,11 @@ on the load ports), and the objective is T, the cycles per evaluation the ports 
 
 (the unions are enough: a set S that is not one gives no more than the union of the port sets
 inside it). Ties go to fewer uops, then fewer nodes. The k best forms come from solving again
-with the previous choices cut off; the simulator then judges them (advise), as it judges every
-rewrite. A form is not a schedule: what the code generator does with it (an `lea` for x + y * 4,
-a register more) is not in this cost.
+with the previous choices cut off. A shared operand is written as many times as it is read
+once the form is printed: tree_costs counts it so, and advise keeps only the forms cheaper as
+written; the simulator then judges them, as it judges every rewrite. A form is not a
+schedule: what the code generator does with it (an `lea` for x + y * 4, a register more) is
+not in this cost.
 
 The solver is HiGHS, from the optional `solve` extra (uv sync --extra solve); without it,
 extract raises SolverMissingError and its callers say so.
@@ -99,7 +101,7 @@ def node_cost(g: EGraph, n: ENode, ua: Uarch) -> NodeCost:
 def _reachable(g: EGraph, root: int) -> list[int]:
     seen, todo = [g.find(root)], [g.find(root)]
     while todo:
-        for _, kids in g.nodes[todo.pop()]:
+        for _, kids in sorted(g.nodes[todo.pop()], key=repr):  # not the hash order: the same model every run
             for kid in kids:
                 c = g.find(kid)
                 if c not in seen:
@@ -190,11 +192,33 @@ def extract(g: EGraph, root: int, ua: Uarch, k: int = 1) -> Extraction:
     return out
 
 
+def tree_costs(e: object, ua: Uarch) -> list[NodeCost]:
+    """The cost of each operation as the expression is written: an operand written twice is
+    computed twice (a[i] + a[i]: two loads), where the solver counts a shared one once."""
+    g = EGraph()
+    out: list[NodeCost] = []
+    todo = [e]
+    while todo:
+        x = todo.pop()
+        op, kids = egraph.operation(x)
+        out.append(node_cost(g, (op, tuple(g.add_expr(k) for k in kids)), ua))
+        todo += kids
+    return out
+
+
 def canonical(e: object) -> str:
-    """The text of an expression, the operands of + * & | ^ in a fixed order."""
+    """The text of an expression up to the order and grouping of + * & | ^ (a chain of one of
+    them is flattened, its operands sorted): forms that differ only there are the same form."""
     if isinstance(e, s.BinOp) and e.op in s.COMMUTATIVE:
-        a, b = sorted((canonical(e.lhs), canonical(e.rhs)))
-        return f"({a} {e.op} {b})"
+        parts: list[object] = []
+        todo = [e.lhs, e.rhs]
+        while todo:
+            x = todo.pop()
+            if isinstance(x, s.BinOp) and x.op == e.op:
+                todo += [x.lhs, x.rhs]
+            else:
+                parts.append(x)
+        return "(" + f" {e.op} ".join(sorted(canonical(x) for x in parts)) + ")"
     if isinstance(e, s.BinOp):
         return f"({canonical(e.lhs)} {e.op} {canonical(e.rhs)})"
     return str(e)

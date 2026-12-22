@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import pytest
 
 from cpu_lang import egraph, extract, rules
@@ -61,3 +63,70 @@ def test_port_pressure_is_port_bound() -> None:
     costs = [extract.NodeCost((frozenset({1}),), 3, "imul")] * 3 + [extract.NodeCost((alu,), 1, "add")] * 2
     cycles, saturated, load = extract.port_pressure(costs)
     assert (cycles, saturated, load) == (3.0, frozenset({1}), 3.0)
+
+
+SOURCE = """\
+@data(n = 1024, a = uniform(0, 1000))
+fn f(a: ptr<u64>, n: u64) -> u64 {
+    var s: u64 = 0
+    var i: u64 = 0
+    while (i < n) {
+        var x: u64 = a[i]
+        x = x * 9
+        x = x * 9
+        s += x
+        i += 1
+    }
+    return s
+}
+"""
+
+
+def test_advise_proposes_the_cheaper_forms_of_a_loops_computations() -> None:
+    from cpu_lang import advise, parser
+
+    lines = SOURCE.splitlines()
+    found = list(advise.extractions(parser.parse(SOURCE, expand=False), lines, GOLDEN_COVE))
+    best = found[0]
+    assert best.kind == "extraction" and best.function == "f"
+    assert best.title.startswith("x * 9 → x + (x << 3) : 1 → 0.5 cycle de ports par évaluation (p1 saturé avant")
+    assert best.title.endswith("(2 lignes)")
+    assert best.text.count("        x = x + (x << 3)\n") == 2
+
+
+def test_without_the_solver_advise_says_so(monkeypatch: pytest.MonkeyPatch) -> None:
+    import builtins
+
+    from cpu_lang import advise, parser
+
+    real = builtins.__import__
+
+    def refuse(name: str, *args: object, **kwargs: object) -> object:
+        if name == "highspy":
+            raise ImportError(name)
+        return real(name, *args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(builtins, "__import__", refuse)
+    (only,) = advise.extractions(parser.parse(SOURCE, expand=False), SOURCE.splitlines(), GOLDEN_COVE)
+    assert only.explanation and "uv sync --extra solve" in only.title
+
+
+def test_the_simulator_judges_the_extracted_forms(tmp_path: Path) -> None:
+    """A chain of ten `x = x * 3 + 1` (examples/advise.cl, scattered): the extraction's form
+    takes imul off port 1, and the simulator sees the chain shorten (1 cycle an add, 3 an
+    imul): the gain is mostly latency, which the port cost does not count."""
+    from cpu_lang import advise
+
+    body = "\n".join(["        x = x * 3 + 1"] * 10)
+    path = tmp_path / "chain.cl"
+    path.write_text(
+        "target x86_64\nuarch golden_cove\n\n"
+        "@data(n = 1024, a = uniform(0, 1000))\n"
+        "fn chain(a: ptr<u64>, n: u64) -> u64 {\n    var s: u64 = 0\n    var i: u64 = 0\n"
+        f"    while (i < n) {{\n        var x: u64 = a[i]\n{body}\n        s += x\n        i += 1\n    }}\n"
+        "    return s\n}\n"
+    )
+    best, *_ = advise.evaluate(path, GOLDEN_COVE, kinds={"extraction"})
+    assert best.ok and best.before is not None and best.after is not None
+    assert best.after < 0.75 * best.before.cycles, (best.before, best.after)
+    assert "(10 lignes)" in best.rewrite.title

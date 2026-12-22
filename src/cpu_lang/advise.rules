@@ -156,3 +156,19 @@ rule loads
         insert before FIRST `var LD: {element(IDX, F)} = IDX`
         replace value `IDX` by `LD` in USERS
 end
+
+// Toutes les formes d'un calcul de la boucle (l'e-graph, les égalités arith), la moins chère
+// pour les ports choisie en nombres entiers (#681) ; le simulateur juge chacune des meilleures.
+rule extraction
+    kind "extraction"
+    each F from functions() where not overflow_check(F)
+    each L from loops(F)
+    each S from simple(loop_body(L)) where alone(S) and whole(S, F)
+    let E = value(S) where isa(E, BinOp)
+    each C from extracted(E)
+    group collect S, E
+    let NEW = C.expr
+    title C.title + (f" ({len(S)} lignes)" if len(S) > 1 else "")
+    rewrite
+        replace value `E` by `NEW` in S
+end

@@ -42,7 +42,9 @@ from cpu_lang import (
     codegen,
     dataflow,
     effects,
+    egraph,
     exprs,
+    extract,
     parser,
     reprint,
     rules,
@@ -256,7 +258,47 @@ def _value(st: s.Assign | s.VarDecl) -> object:
     return st.value if isinstance(st, s.Assign) else st.init
 
 
-def _library(module: s.Module, lines: list[str]) -> dict[str, object]:
+WHOLE = frozenset({"u8", "u16", "u32", "u64", "i8", "i16", "i32", "i64"})  # the equalities hold on them
+EXTRACTED = 3  # forms per computation the simulator judges
+
+
+@dataclass(frozen=True)
+class Extracted:
+    expr: object
+    title: str
+
+
+def _extracted(e: object, ua: Uarch, k: int = EXTRACTED) -> list[Extracted]:
+    """The cheaper forms of e for the ports (the e-graph, the equalities `arith`, extract.py),
+    at most k, best first, costed as written (tree_costs); none when the solver is missing."""
+    before, before_ports, _ = extract.port_pressure(extract.tree_costs(e, ua))
+    before_uops = sum(len(c.uops) for c in extract.tree_costs(e, ua))
+    g = egraph.EGraph()
+    root = g.add_expr(e)
+    g.saturate(rules.equality_file("advise.rules")["arith"], rounds=6, limit=600)
+    try:
+        found = extract.extract(g, root, ua, 2 * k)
+    except extract.SolverMissingError:
+        return []
+    kept: list[tuple[float, int, object]] = []
+    for c in found.choices:
+        costs = extract.tree_costs(c.expr, ua)
+        cycles, uops = extract.port_pressure(costs)[0], sum(len(x.uops) for x in costs)
+        if cycles < before - 1e-9 or (abs(cycles - before) < 1e-9 and uops < before_uops):
+            kept.append((cycles, uops, c.expr))  # cheaper as written, not only as a DAG
+    kept.sort(key=lambda t: t[:2])
+    ports = ", ".join(ua.port_name(p) for p in sorted(before_ports))
+    return [
+        Extracted(
+            expr,
+            f"{e} → {expr} : {before:g} → {cycles:g} cycle de ports par évaluation "
+            f"({ports} saturé{'s' if len(before_ports) > 1 else ''} avant ; solveur {found.seconds * 1000:.0f} ms)",
+        )
+        for cycles, _, expr in kept[:k]
+    ]
+
+
+def _library(module: s.Module, lines: list[str], ua: Uarch | None = None) -> dict[str, object]:
     """The predicates and values the rules of advise.rules read, for this source."""
     kinds: dict[int, dict[str, str]] = {}
     taken = {g.name for g in module.globals} | {f.name for f in module.functions}
@@ -317,6 +359,17 @@ def _library(module: s.Module, lines: list[str]) -> dict[str, object]:
             facts[id(f)] = out
         return facts[id(f)]
 
+    forms: dict[str, list[Extracted]] = {}
+
+    def extracted(e: object) -> list[Extracted]:
+        """_extracted, once per computation: the same objects for the same text (group)."""
+        if ua is None:
+            return []
+        key = extract.canonical(e)
+        if key not in forms:
+            forms[key] = _extracted(e, ua)
+        return forms[key]
+
     def top(f: s.Function) -> int:
         """The first line of the function, its annotations included."""
         k = f.line
@@ -356,15 +409,27 @@ def _library(module: s.Module, lines: list[str]) -> dict[str, object]:
             {st.name} if isinstance(st, s.VarDecl) else {t.ident for t in _nodes(st.target) if isinstance(t, s.Name)}
         ),
         "element": lambda idx, f: _element(module, kinds_of(f), idx),
+        "whole": lambda st, f: (
+            kinds_of(f).get(st.name if isinstance(st, s.VarDecl) else str(st.target)) in WHOLE
+            and all(
+                (kinds_of(f).get(n.ident) in WHOLE)
+                if isinstance(n, s.Name)
+                else (_element(module, kinds_of(f), n) in WHOLE)
+                if isinstance(n, s.Index)
+                else not isinstance(n, (s.FnCall, s.Atomic, s.Mem))
+                for n in _nodes(_value(st))
+            )
+        ),
+        "extracted": extracted,
         "CONSTANT_KINDS": CONSTANT_KINDS,
         "INTEGER_KINDS": INTEGER_KINDS,
         "TABLE_SPAN": TABLE_SPAN,
     }
 
 
-def _ruled(name: str, module: s.Module, lines: list[str]) -> Iterator[Rewrite]:
+def _ruled(name: str, module: s.Module, lines: list[str], ua: Uarch | None = None) -> Iterator[Rewrite]:
     """The rewrites the rule `name` of advise.rules makes."""
-    for m in rules.apply("advise.rules", name, lines, _library(module, lines)):
+    for m in rules.apply("advise.rules", name, lines, _library(module, lines, ua)):
         yield Rewrite(m.kind, m.title, m.function, m.text, m.inserted, removed=m.removed, assumption=m.assumption)
 
 
@@ -732,6 +797,17 @@ def _braced(lines: list[str], start: int) -> int | None:
         if depth == 0:
             return k + 1
     return None
+
+
+def extractions(module: s.Module, lines: list[str], ua: Uarch) -> Iterator[Rewrite]:
+    """The forms of a loop's computations the e-graph finds cheaper for the ports, chosen by
+    integer linear programming (rule extraction, #681); without the solver, one line says so."""
+    try:
+        import highspy  # noqa: F401, PLC0415  (optional: the solve extra)
+    except ImportError:
+        yield Rewrite("extraction", str(extract.SolverMissingError()), None, "\n".join(lines), explanation=True)
+        return
+    yield from _ruled("extraction", module, lines, ua)
 
 
 def lookup_tables(module: s.Module, lines: list[str]) -> Iterator[Rewrite]:
@@ -3341,6 +3417,7 @@ def evaluate(path: Path, ua: Uarch, *, kinds: set[str] | None = None) -> list[Ad
         *invariant_loads(module, lines),
         *constants(module, lines),
         *strength_reductions(module, lines),
+        *extractions(module, lines, ua),
         *if_conversions(module, lines, original),
         *noaliases(module, lines, path),
         *lookup_tables(module, lines),

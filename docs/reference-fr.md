@@ -2689,6 +2689,37 @@ les meilleures, comme il juge toute réécriture d'advise.
 lui, l'extraction le dit (« l'extraction demande un solveur ») et ne fait rien. Il est aussi dans
 le groupe `dev`, pour que la CI teste l'extraction.
 
+**Dans advise** (la règle `extraction` d'`advise.rules`) : chaque calcul entier d'une boucle (une
+affectation seule sur sa ligne, des entiers seulement, hors `overflow(check)`) entre dans un
+e-graph, saturé par les égalités `arith` (6 tours, 600 nœuds au plus) ; l'extraction donne ses six
+meilleures formes, recomptées telles qu'elles s'écrivent (un opérande écrit deux fois est calculé
+deux fois : `a[i] + a[i]`, deux chargements) ; les trois moins chères que l'original passent au
+simulateur et à la vérification, comme toute réécriture. Les instructions identiques d'une boucle
+sont réécrites ensemble. L'e-graph et le modèle sont construits dans le même ordre à chaque
+exécution (pas celui du hachage) : les mêmes formes sortent, dans le même ordre. Le titre dit le coût de ports avant et après, les ports saturés avant,
+et le temps du solveur :
+
+```
+x * 3 + 1 → x + 1 + x + x : 1 → 0.4 cycle de ports par évaluation (p1 saturé avant ; solveur 729 ms) (10 lignes)
+```
+
+**Comparé à advise** sur `examples/advise.cl` (Golden Cove, critère de #681) : l'extraction
+propose sur deux boucles.
+
+| boucle | extraction | meilleure autre réécriture |
+|---|---|---|
+| `scattered` (l. 436) | 11,6 → 7,5 cycles par tour (+35 %) | préchargement, +9 % |
+| `two_stats` (l. 359) | 8,7 → 9,3 (−8 %) : écartée | fission, +4 % |
+
+Les écarts s'expliquent par ce que le coût ne voit pas. Dans `scattered`, la chaîne de dix
+`x = x * 3 + 1` gagne surtout en latence (une addition : 1 cycle, `imul` : 3), pas en ports. La
+deuxième forme proposée, `1 + x + (x << 1)`, perd au contraire 28 % : une constante à gauche
+coûte un `mov r8, 1`, le décalage une copie (`mov r9, x`), soit 7 instructions par ligne au lieu
+de `lea` et deux `add`, sur la même chaîne. Le simulateur l'écarte.
+Dans `two_stats`, la boucle est tenue par ses registres (14 sommes, certaines dans la pile) et ses
+chargements, pas par le port 1 ; la forme `a[i] + (a[i] << 1)` relit `a[i]`. Le simulateur la
+classe derrière la fission : le choix d'advise reste le même.
+
 ### `cpu-lang profile` : les cycles du programme réel, boucle par boucle
 
 `bench` mesure une boucle avec ses `@data`. `profile` exécute le programme entier, avec ses
@@ -8227,6 +8258,9 @@ src/cpu_lang/
   repliées ; chaque égalité d'`advise.rules` prouvée par Z3 (#681)
 - [x] Extraction en nombres entiers (HiGHS, extra `solve`) sur la pression des ports du cœur,
   les k meilleures formes (#681)
+- [x] `advise` : la règle `extraction`, les meilleures formes jugées par le simulateur, le
+  temps du solveur affiché ; comparée à advise sur `examples/advise.cl` (#681)
+- [ ] Extraction : la latence d'une chaîne portée par la boucle dans le coût
 - [x] `advise` : trois niveaux, sûre / hypothèse (confirmée par `--apply`) / explication (ce
   que le compilateur fait déjà : la division par une constante) (#10)
 - [x] `advise`, infrastructure : alias (`alias.py` : non / peut / certain, par `noalias`, types

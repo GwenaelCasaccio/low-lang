@@ -73,7 +73,7 @@ class Report:
     applied: dict[str, int] = field(default_factory=dict)  # equality -> unions it made
 
 
-def _op(e: object) -> tuple[Op, tuple[object, ...]]:
+def operation(e: object) -> tuple[Op, tuple[object, ...]]:
     """The operator of an expression and its operands."""
     match e:
         case s.BinOp(op, lhs, rhs) if op in OPERATORS:
@@ -93,7 +93,7 @@ def pattern(node: object, metas: frozenset[str] | None = None) -> Pat:
     """A pattern from a cpu-lang expression: an upper-case name is a metavariable."""
     if isinstance(node, s.Name) and node.ident[:1].isupper():
         return PVar(node.ident)
-    op, kids = _op(node)
+    op, kids = operation(node)
     if op[0] == "leaf":
         raise EGraphError(f"{node} : pas d'opération que l'e-graph connaisse")
     return PNode(op, tuple(pattern(k) for k in kids))
@@ -173,7 +173,7 @@ class EGraph:
             for c in list(self.nodes):
                 if c not in self.nodes:
                     continue
-                for n in list(self.nodes[c]):
+                for n in sorted(self.nodes[c], key=repr):  # not the hash order: the same classes every run
                     k = self.canon(n)
                     if k in memo and self.find(memo[k]) != self.find(c):
                         self.union(memo[k], c)
@@ -190,7 +190,7 @@ class EGraph:
 
     # --- expressions ---------------------------------------------------------------------
     def add_expr(self, e: object) -> int:
-        op, kids = _op(e)
+        op, kids = operation(e)
         return self.add((op, tuple(self.add_expr(k) for k in kids)))
 
     def add_pattern(self, p: Pat, env: dict[str, int]) -> int:
@@ -208,7 +208,7 @@ class EGraph:
             else:
                 yield {**env, p.name: c}
             return
-        for op, kids in list(self.nodes.get(c, ())):
+        for op, kids in sorted(self.nodes.get(c, ()), key=repr):
             if op == p.op and len(kids) == len(p.children):
                 yield from self._match_all(p.children, kids, env)
 
