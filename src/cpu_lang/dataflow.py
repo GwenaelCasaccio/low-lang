@@ -7,6 +7,9 @@ A definition is a parameter (at the entry), `var x`, `x = ...`, `x += ...` (it r
 a reduction. A use is a read of the variable's value: a name in an expression, the base of
 `a[i]` (the pointer is read), the left side of `x += ...`.
 
+The facts come from the tree (the points of the program, their edges, what each writes and
+reads); the fixed point is written in Datalog (RULES, datalog.py).
+
 Structured control flow is followed exactly: if / else, match, while, for, do-while, break,
 continue, return. Raw code (`mov rax, x`), labels and gotos are not: the analysis then gives up
 on the whole function (`exact` is False) and answers conservatively (every definition of a
@@ -20,9 +23,8 @@ import dataclasses
 from collections.abc import Iterator
 from dataclasses import dataclass, field
 
+from cpu_lang import datalog
 from cpu_lang import syntax as s
-
-State = dict[str, frozenset[int]]  # variable -> the definitions that may reach this point
 
 
 @dataclass(frozen=True)
@@ -73,185 +75,218 @@ def _nodes(node: object) -> Iterator[object]:
             yield from _nodes(getattr(node, f.name))
 
 
-def _join(*states: State | None) -> State | None:
-    live = [st for st in states if st is not None]
-    if not live:
-        return None
-    out: dict[str, frozenset[int]] = {}
-    for st in live:
-        for var, ds in st.items():
-            out[var] = out.get(var, frozenset()) | ds
-    return out
+RULES = datalog.Program(
+    """
+    % what comes in at a point: what its predecessor writes, and what comes in there that the
+    % predecessor does not overwrite
+    reach_in(M, D) :- edge(N, M), def(N, D, _).
+    reach_in(M, D) :- reach_in(N, D), var(D, V), !kills(N, V), edge(N, M).
+    kills(N, V) :- def(N, _, V).
+    % a read sees the definitions of its variable that come in at its point
+    reaching(U, D) :- use(N, U, V), var(D, V), reach_in(N, D).
+    """
+)
+
+
+Points = list[int] | None  # the points control comes from; None: unreachable
 
 
 @dataclass
 class _Loop:
-    breaks: list[State] = field(default_factory=list)
-    continues: list[State] = field(default_factory=list)
+    breaks: list[int] = field(default_factory=list)
+    continues: list[int] = field(default_factory=list)
 
 
-class _Analysis:
-    def __init__(self, f: s.Function) -> None:
-        self.f = f
+class _Facts:
+    """The facts of a function for RULES: the points of the program (a statement, a test, a
+    loop's head) and the edges between them, what each point writes (def) and reads (use).
+    The statements are walked in the order the analysis always visited them, so definitions
+    and uses keep their numbers; what follows a return, a break or a continue is not reached."""
+
+    def __init__(self) -> None:
         self.result = DefUse()
+        self.points = 0
+        self.edges: list[tuple[int, int]] = []
+        self.defs: list[tuple[int, int, str]] = []
+        self.uses: list[tuple[int, int, str]] = []
         self.loops: list[_Loop] = []
         self.by_node: dict[tuple[int, str], int] = {}  # (id(statement), variable) -> its definition
-        # the same read seen again (a loop's next pass): the same node in the same statement. A
-        # node alone is not enough: an expansion may share one name between two statements.
-        self.by_use: dict[tuple[int, int, str], Use] = {}
+        # the same read seen again: the same node in the same statement. A node alone is not
+        # enough: an expansion may share one name between two statements.
+        self.by_use: dict[tuple[int, int, str], int] = {}
 
-    def define(self, var: str, node: object, line: int) -> int:
+    def point(self, preds: list[int]) -> int:
+        self.points += 1
+        self.edges += [(p, self.points) for p in preds]
+        return self.points
+
+    def define(self, n: int, var: str, node: object, line: int) -> None:
         key = (id(node), var)
         if key not in self.by_node:
             d = Def(len(self.result.defs), var, node, line)
             self.result.defs.append(d)
             self.by_node[key] = d.id
-        return self.by_node[key]
+        self.defs.append((n, self.by_node[key], var))
 
-    def use(self, state: State, var: str, node: object, stmt: object, line: int) -> None:
+    def use(self, n: int, var: str, node: object, stmt: object, line: int) -> None:
         key = (id(node) if isinstance(node, s.Name) else id(stmt), id(stmt), var)
-        found = self.by_use.get(key)
-        if found is None:
-            found = self.by_use[key] = Use(var, node, stmt, line)
-            self.result.uses.append(found)
-        old = self.result.reaching.get(id(found), frozenset())
-        self.result.reaching[id(found)] = old | state.get(var, frozenset())
+        if key not in self.by_use:
+            self.by_use[key] = len(self.result.uses)
+            self.result.uses.append(Use(var, node, stmt, line))
+        self.uses.append((n, self.by_use[key], var))
 
-    def read(self, state: State, e: object, stmt: object, line: int) -> None:
+    def read(self, n: int, e: object, stmt: object, line: int) -> None:
         """Every variable e reads."""
-        for n in _nodes(e):
-            if isinstance(n, s.Name):
-                self.use(state, n.ident, n, stmt, line)
-            elif isinstance(n, s.Index):
-                self.use(state, n.base, n, stmt, line)
-
-    def write(self, state: State, var: str, node: object, line: int) -> State:
-        out = dict(state)
-        out[var] = frozenset({self.define(var, node, line)})
-        return out
+        for x in _nodes(e):
+            if isinstance(x, s.Name):
+                self.use(n, x.ident, x, stmt, line)
+            elif isinstance(x, s.Index):
+                self.use(n, x.base, x, stmt, line)
 
     # --- statements ---------------------------------------------------------------------
-    def block(self, state: State | None, body: tuple[s.Stmt, ...]) -> State | None:
+    def block(self, preds: Points, body: tuple[s.Stmt, ...]) -> Points:
         for st in body:
-            if state is None:
+            if preds is None:
                 return None  # after return / break / continue: unreachable
-            state = self.stmt(state, st)
-        return state
+            preds = self.stmt(preds, st)
+        return preds
 
-    def stmt(self, state: State, st: s.Stmt) -> State | None:
+    def stmt(self, preds: list[int], st: s.Stmt) -> Points:
         line = getattr(st, "line", 0)
         match st:
             case s.VarDecl(name=name, init=init):
+                n = self.point(preds)
                 if init is not None:
-                    self.read(state, init, st, line)
-                return self.write(state, name, st, line)
+                    self.read(n, init, st, line)
+                self.define(n, name, st, line)
+                return [n]
             case s.Assign(target=target, op=op, value=value):
-                self.read(state, value, st, line)
+                n = self.point(preds)
+                self.read(n, value, st, line)
                 targets = target.items if isinstance(target, s.Values) else (target,)
                 for t in targets:
                     if isinstance(t, s.Name):
                         if op:
-                            self.use(state, t.ident, st, st, line)  # x += e reads x
+                            self.use(n, t.ident, st, st, line)  # x += e reads x
                     else:
-                        self.read(state, t, st, line)  # a[i] = ...: reads a and i
+                        self.read(n, t, st, line)  # a[i] = ...: reads a and i
                 for t in targets:
                     if isinstance(t, s.Name):
-                        state = self.write(state, t.ident, st, line)
-                return state
+                        self.define(n, t.ident, st, line)
+                return [n]
             case s.If(cond=cond, then=then, orelse=orelse):
-                self.read(state, cond, st, line)
-                return _join(self.block(state, then), self.block(state, orelse))
+                n = self.point(preds)
+                self.read(n, cond, st, line)
+                return _join(self.block([n], then), self.block([n], orelse))
             case s.Match(value=value, arms=arms):
-                self.read(state, value, st, line)
-                outs = [self.block(state, a.body) for a in arms]
+                n = self.point(preds)
+                self.read(n, value, st, line)
+                outs = [self.block([n], a.body) for a in arms]
                 if not any(not a.values for a in arms):
-                    outs.append(state)  # no else: a value no arm names goes past the match
+                    outs.append([n])  # no else: a value no arm names goes past the match
                 return _join(*outs)
             case s.While(cond=cond, body=body):
-                return self.loop(state, (), cond, body, (), test_first=True, stmt=st)
+                return self.loop(preds, cond, body, (), test_first=True, stmt=st)
             case s.For(init=init, cond=cond, step=step, body=body):
-                after = self.stmt(state, init)
+                after = self.stmt(preds, init)
                 assert after is not None
-                return self.loop(after, (), cond, body, (step,), test_first=True, stmt=st)
+                return self.loop(after, cond, body, (step,), test_first=True, stmt=st)
             case s.Loop(body=body, cond=cond, latch=latch):
-                return self.loop(state, (), cond, body, latch, test_first=False, stmt=st)
+                return self.loop(preds, cond, body, latch, test_first=False, stmt=st)
             case s.ForEach(var=var, lo=lo, hi=hi, body=body):
-                self.read(state, (lo, hi), st, line)
-                inner = self.write(state, var, st, line)
-                return _join(state, self.loop(inner, (), None, body, (), test_first=False, stmt=st))
+                n = self.point(preds)
+                self.read(n, (lo, hi), st, line)
+                inner = self.point([n])
+                self.define(inner, var, st, line)
+                return _join([n], self.loop([inner], None, body, (), test_first=False, stmt=st))
             case s.Reduction(target=target, var=var, lo=lo, hi=hi, body=body):
-                self.read(state, (lo, hi), st, line)
-                inner = self.write(state, var, st, line)
-                self.read(inner, body, st, line)
-                return self.write(state, target, st, line)
+                n = self.point(preds)
+                self.read(n, (lo, hi), st, line)
+                inner = self.point([n])  # the index is seen by the body alone
+                self.define(inner, var, st, line)
+                self.read(self.point([inner]), body, st, line)
+                out = self.point([n])
+                self.define(out, target, st, line)
+                return [out]
             case s.Break():
                 if self.loops:
-                    self.loops[-1].breaks.append(state)
+                    self.loops[-1].breaks += preds
                 return None
             case s.Continue():
                 if self.loops:
-                    self.loops[-1].continues.append(state)
+                    self.loops[-1].continues += preds
                 return None
             case s.Return(value=value):
+                n = self.point(preds)
                 if value is not None:
-                    self.read(state, value, st, line)
+                    self.read(n, value, st, line)
                 return None
-            case s.CallStmt() | s.Assert():
-                self.read(state, st, st, line)
-                return state
             case _:
-                self.read(state, st, st, line)  # what else reads (an atomic, a mode marker)
-                return state
+                n = self.point(preds)  # a call, an assert, an atomic, a mode marker: what it reads
+                self.read(n, st, st, line)
+                return [n]
 
     def loop(
         self,
-        entry: State,
-        _pre: tuple[s.Stmt, ...],
+        entry: list[int],
         cond: s.CondExpr | None,
         body: tuple[s.Stmt, ...],
         latch: tuple[s.Stmt, ...],
         *,
         test_first: bool,
         stmt: object,
-    ) -> State | None:
-        """A loop to its fixed point: the head joins the entry and every way back (the end of
-        the body, continue, through the latch). It is left when the test fails, or by break."""
+    ) -> Points:
+        """The head joins the entry and every way back (the end of the body, continue, through
+        the latch); the loop is left when the test fails, or by break."""
         line = getattr(stmt, "line", 0)
-        head: State | None = entry
-        exits: list[State | None] = []
-        for _ in range(64):  # the states only grow: a few passes suffice
-            frame = _Loop()
-            self.loops.append(frame)
-            assert head is not None
-            if test_first and cond is not None:
-                self.read(head, cond, stmt, line)
-            end = self.block(head, body)
-            self.loops.pop()
-            back = self.block(_join(end, *frame.continues), latch)
-            if not test_first and cond is not None and back is not None:
-                self.read(back, cond, stmt, line)
-            new_head = _join(entry, back)
-            exits = [*frame.breaks, head if test_first else back]
-            if new_head == head:
-                break
-            head = new_head
-        return _join(*exits)
+        head = self.point(entry)
+        if test_first and cond is not None:
+            self.read(head, cond, stmt, line)
+        frame = _Loop()
+        self.loops.append(frame)
+        end = self.block([head], body)
+        self.loops.pop()
+        back = self.block(_join(end, frame.continues or None), latch)
+        if not test_first and cond is not None and back is not None:
+            test = self.point(back)
+            self.read(test, cond, stmt, line)
+            back = [test]
+        self.edges += [(p, head) for p in back or ()]
+        return _join(frame.breaks or None, [head] if test_first else back)
+
+
+def _join(*points: Points) -> Points:
+    live = [p for p in points if p is not None]
+    return [x for p in live for x in p] if live else None
 
 
 def analyze(f: s.Function) -> DefUse:
-    a = _Analysis(f)
-    raw = any(isinstance(n, (s.Instr, s.Label, s.Goto, s.LabelTable)) for n in _nodes(f.body))
-    escaped = frozenset(n.target.ident for n in _nodes(f.body) if isinstance(n, s.Ref) and isinstance(n.target, s.Name))
-    state: State = {}
+    facts = _Facts()
+    entry = facts.point([])
     for p in f.params:
-        state = a.write(state, p.name, p, p.line)
-    a.block(state, f.body)
-    out = a.result
-    out.escaped = escaped
-    if raw:  # not followed: every definition of a variable reaches each of its uses
-        out.exact = False
+        facts.define(entry, p.name, p, p.line)
+    facts.block([entry], f.body)
+    out = facts.result
+    out.escaped = frozenset(
+        n.target.ident for n in _nodes(f.body) if isinstance(n, s.Ref) and isinstance(n.target, s.Name)
+    )
+    if any(isinstance(n, (s.Instr, s.Label, s.Goto, s.LabelTable)) for n in _nodes(f.body)):
+        out.exact = False  # not followed: every definition of a variable reaches each of its uses
         every: dict[str, frozenset[int]] = {}
         for d in out.defs:
             every[d.var] = every.get(d.var, frozenset()) | {d.id}
         out.reaching = {id(u): every.get(u.var, frozenset()) for u in out.uses}
+        return out
+    found = RULES.run(
+        {
+            "edge": facts.edges,
+            "def": facts.defs,
+            "use": facts.uses,
+            "var": [(d.id, d.var) for d in out.defs],
+        }
+    )
+    reaching: dict[int, set[int]] = {}
+    for use, seen in found["reaching"]:
+        reaching.setdefault(int(use), set()).add(int(seen))
+    out.reaching = {id(u): frozenset(reaching.get(k, ())) for k, u in enumerate(out.uses)}
     return out

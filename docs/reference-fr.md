@@ -2531,6 +2531,52 @@ d'advise ne change pas (0,49 s contre 0,45 s pour les trois premières sur 78 fi
 des expressions Python : ce qui devient déclaratif, c'est la structure (requête, motifs,
 modifications), pas la logique des conditions.
 
+#### Les analyses écrites en Datalog (#680)
+
+Les conditions des réécritures viennent d'analyses qui calculaient chacune leur point fixe à la
+main. Deux d'entre elles sont maintenant des règles Datalog, que lit un petit moteur
+(`datalog.py`) : `dataflow.py` (quelle écriture d'une variable une lecture peut voir) et la
+partie point fixe d'`effects.py` (ce que fait une fonction avec ce qu'elle appelle).
+
+```
+% dataflow.py : ce qui arrive à un point du programme
+reach_in(M, D) :- edge(N, M), def(N, D, _).
+reach_in(M, D) :- reach_in(N, D), var(D, V), !kills(N, V), edge(N, M).
+kills(N, V) :- def(N, _, V).
+reaching(U, D) :- use(N, U, V), var(D, V), reach_in(N, D).
+
+% effects.py : ce qu'une fonction peut faire, avec ce qu'elle exécute
+runs(F, G) :- calls(F, G).
+runs(F, H) :- runs(F, G), defined(G), calls(G, H).
+may(F, K) :- local(F, K).
+may(F, K) :- runs(F, G), local(G, K).
+may(F, opaque) :- runs(F, G), !defined(G).
+```
+
+Le Python ne fait plus que tirer les faits de l'arbre : pour `dataflow`, les points du
+programme (une instruction, un test, la tête d'une boucle) et leurs arêtes, ce que chaque point
+écrit (`def`) et lit (`use`) ; pour `effects`, les appels et les effets propres de chaque
+fonction (`effects.of`, une lecture de l'arbre sans point fixe, ne change pas).
+
+- **Le langage** : une variable commence par une majuscule, `_` est n'importe quelle valeur,
+  une constante est un entier, une chaîne ou un mot en minuscules (`opaque`). Le corps d'une
+  règle a des atomes, des atomes niés (`!kills(N, V)`) et des comparaisons (`=`, `!=`, `<`,
+  `<=`). `%` commence un commentaire.
+- **Ce qui est vérifié à la lecture** : chaque variable de la tête, d'une négation ou d'une
+  comparaison est liée par un atome positif ; aucune relation ne dépend de sa propre négation
+  (la négation est stratifiée) ; une relation a toujours le même nombre d'arguments.
+- **L'évaluation** : strate par strate, semi-naïve (chaque tour joint un atome sur ce que le
+  tour précédent a trouvé, les autres sur tout ce qui est connu), avec un index sur les
+  colonnes déjà liées. Chaque règle est compilée une fois en plans, un par atome récursif.
+  L'ordre des atomes du corps est celui de la jointure : c'est à l'auteur de la règle de
+  mettre d'abord ce qui lie le plus.
+
+**Vérification** (critère de #680) : les mêmes définitions, lectures et portées que l'ancien
+`dataflow.py`, et les mêmes résumés que l'ancien `function_effects`, pour les 27 932 fonctions
+des exemples, des bancs, de la std et des sources des tests (chacune lue avec et sans les passes
+d'expansion). Le temps des deux analyses sur la std passe de 0,78 s à 1,1 s (×1,4, pour un
+budget de ×2).
+
 ### `cpu-lang profile` : les cycles du programme réel, boucle par boucle
 
 `bench` mesure une boucle avec ses `@data`. `profile` exécute le programme entier, avec ses
@@ -8058,6 +8104,10 @@ src/cpu_lang/
   lecture répétée écrite en règle (#679)
 - [x] Règles : chemins à travers les branches d'un `if` et les boucles (graphe de flot,
   `cfg.py`) (#679)
+- [x] Analyses en Datalog : `dataflow.py` et le point fixe d'`effects.py` écrits en règles
+  (`datalog.py`), mêmes résultats (#680)
+- [ ] Datalog : les prédicats des règles de réécriture en requêtes ; `alias.py`,
+  `intervals.py`, les vérifications de `own` et des régions
 - [x] `advise` : trois niveaux, sûre / hypothèse (confirmée par `--apply`) / explication (ce
   que le compilateur fait déjà : la division par une constante) (#10)
 - [x] `advise`, infrastructure : alias (`alias.py` : non / peut / certain, par `noalias`, types
