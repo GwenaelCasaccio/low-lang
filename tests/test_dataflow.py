@@ -6,8 +6,8 @@ from cpu_lang import dataflow, parser
 from cpu_lang import syntax as s
 
 
-def _analyze(src: str, name: str = "f") -> dataflow.DefUse:
-    module = parser.parse(src)
+def _analyze(src: str, name: str = "f", *, expand: bool = True) -> dataflow.DefUse:
+    module = parser.parse(src, expand=expand)
     return dataflow.analyze(next(f for f in module.functions if f.name == name))
 
 
@@ -121,3 +121,19 @@ def test_uses_of_a_definition() -> None:
     (dx,) = [d for d in du.defs if d.var == "x"]
     assert len(du.uses_of(dx)) == 2  # the two reads of x on line 3
     assert all(isinstance(u.node, s.Name) for u in du.uses_of(dx))
+
+
+def test_a_name_shared_by_two_statements_is_two_reads() -> None:
+    """The expansion of a ticket lock uses one Name node for `my` in its spin test and in
+    `next = my + 1` (as advise reads it, before the later passes): each statement reads it."""
+    du = _analyze(
+        "fn f(m: ptr<u64>, c: ptr<u64>) {\n"  # 1
+        "    lock(m[0]) @ticket {\n"  # 2
+        "        c[0] += 1\n"  # 3
+        "    }\n"  # 4
+        "}\n",
+        expand=False,
+    )
+    my = next(u.var for u in du.uses if u.var.endswith(".my"))
+    assert {u.line for u in du.uses if u.var == my} == {2, 4}
+    assert all(_lines(du, my, line) == {2} for line in (2, 4))

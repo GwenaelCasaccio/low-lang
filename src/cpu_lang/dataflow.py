@@ -96,7 +96,9 @@ class _Analysis:
         self.result = DefUse()
         self.loops: list[_Loop] = []
         self.by_node: dict[tuple[int, str], int] = {}  # (id(statement), variable) -> its definition
-        self.by_use: dict[tuple[int, str], Use] = {}  # the same read seen again (a loop's next pass)
+        # the same read seen again (a loop's next pass): the same node in the same statement. A
+        # node alone is not enough: an expansion may share one name between two statements.
+        self.by_use: dict[tuple[int, int, str], Use] = {}
 
     def define(self, var: str, node: object, line: int) -> int:
         key = (id(node), var)
@@ -107,7 +109,7 @@ class _Analysis:
         return self.by_node[key]
 
     def use(self, state: State, var: str, node: object, stmt: object, line: int) -> None:
-        key = (id(node) if isinstance(node, s.Name) else id(stmt), var)
+        key = (id(node) if isinstance(node, s.Name) else id(stmt), id(stmt), var)
         found = self.by_use.get(key)
         if found is None:
             found = self.by_use[key] = Use(var, node, stmt, line)
