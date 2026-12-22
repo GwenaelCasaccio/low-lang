@@ -583,6 +583,36 @@ passes de scaled_sum, boucle ligne 5
   @opt(licm)     1.00   ◀ meilleur
 ```
 
+One pass hands the choice to a solver: `extract` puts each integer computation of the scope in an e-graph, every equivalent form at once (`x * 9`, `(x << 3) + x`, ...), and an integer linear program picks the cheapest one for the core's ports, and for the latency of a chain the loop carries. The solver never decides in silence: it runs only where you write `@opt(extract)`, and its choice, with the constraint that bounds it, is a comment in the assembly. It needs the optional `solve` dependency (`uv sync --extra solve`).
+
+```cl
+@opt(extract)
+fn chain(a: ptr<u64>, n: u64) -> u64 {
+    var s: u64 = 0
+    var i: u64 = 0
+    while (i < n) {
+        var x: u64 = a[i]
+        x = x * 3 + 1
+        s += x * 9
+        i += 1
+    }
+    return s
+}
+
+test "the forms compute the same" {
+    var a: [u64; 2]
+    a[0] = 5
+    a[1] = 18446744073709551615
+    assert(chain(&a[0], 2) == (5 * 3 + 1) * 9 + (18446744073709551615 * 3 + 1) * 9)
+}
+```
+
+```text
+    # @opt(extract) ligne 7 : x * 3 + 1 → x + x + x + 1 (la chaîne portée par x sature : 2 cycles de latence par évaluation)
+```
+
+`imul` takes 3 cycles and each turn waits for the previous `x`: three additions take 2. On Gracemont or Neoverse N2 the costs differ, and so may the choice.
+
 With the optional `z3` dependency, `cpu-lang asm --validate` proves each pass: the function before and after are executed on symbolic inputs, and z3 looks for values that tell them apart.
 
 ## `cpu-lang expand`: every layer

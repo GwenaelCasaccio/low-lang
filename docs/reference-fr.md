@@ -2733,6 +2733,23 @@ peut pas être l'immédiat de l'instruction (à gauche, ou 9 pour `mul` d'aarch6
 n'est pas une suite de uns pour `and`) coûte un `mov` de plus, hors de la chaîne. Golden Cove
 élimine `add r64, imm8` au renommage : aucun port, aucune latence, comme dans le simulateur.
 
+**Jamais en silence.** Le solveur ne décide que dans `advise`, ou à la compilation là où le
+source le demande, par la passe `@opt(extract)` (`optextract.py`), avant une fonction ou une
+boucle. Chaque calcul entier de la portée (une affectation ou une déclaration, des opérations
+que l'e-graph connaît, des entiers, pas sous `overflow(check)`) prend sa forme la moins coûteuse
+telle qu'elle s'écrit, ou reste s'il l'est déjà. Une affectation qui relit sa cible dans une
+boucle porte sa chaîne. Ce qui est choisi, et la contrainte qui le borne, est un commentaire de
+la fonction dans l'assembleur (`#` sur x86, `//` sur aarch64) et dans `--passes` :
+
+```
+    # @opt(extract) ligne 7 : x * 3 + 1 → x + x + x + 1 (la chaîne portée par x sature : 2 cycles de latence par évaluation)
+    # @opt(extract) ligne 9 : x * 9 → (x << 3) + x (les ports p0, p6 saturent : 1 uop pour 2 ports, 0.5 cycle par évaluation)
+    # @opt(extract) ligne 3 : x + y gardée (les ports p0, p1, p5, p6, p10 saturent : ...)
+```
+
+Sans `@opt(extract)`, le solveur n'intervient pas : l'assembleur est celui de toujours. Sans
+solveur installé, `@opt(extract)` est une erreur qui le dit.
+
 Le solveur a 10 secondes par extraction (`seconds`) : au-delà, la meilleure forme trouvée, non
 prouvée optimale (`Choice.proven`), et le titre le dit (« limite de temps : la meilleure
 trouvée »). Le résultat dépend alors du temps de la machine : c'est ce que le choix figé règle
@@ -3003,6 +3020,7 @@ ce qu'elle a fait, et le code de la portée après elle. Les portées intérieur
 | `fuse` | des boucles à la suite sur les mêmes tours n'en font plus qu'une | l'une utilise une variable de l'autre, ou un élément écrit à un autre tour |
 | `fission` | une boucle en plusieurs, une par groupe d'instructions sans rien en commun | tout se tient |
 | `require(cycles_per_iter <= 2)` | ne change rien : simule la portée telle que les passes d'avant la laissent, et vérifie le contrat | le contrat n'est pas tenu |
+| `extract` | chaque calcul entier de la portée prend la forme la moins coûteuse que le solveur trouve dans l'e-graph ; ce qu'il a choisi et pourquoi est un commentaire de la fonction dans l'assembleur (#682) | sous `overflow(check)`, aucun calcul entier à choisir, pas de solveur |
 
 `bytes` compte la taille des fonctions recopiées, assemblées pour la cible, autant de fois qu'elles
 le sont. `sroa(v)` se combine avec `inline` : `@opt(inline(step), sroa(it))` recopie `step(&it)`, et
@@ -8299,6 +8317,8 @@ src/cpu_lang/
   temps du solveur affiché ; comparée à advise sur `examples/advise.cl` (#681)
 - [x] Extraction : la latence d'une chaîne portée et un nombre de registres dans le modèle, la
   contrainte serrée dite en mots, les coûts d'aarch64, une limite de temps (#682)
+- [x] `@opt(extract)` : le solveur à la compilation, seulement là où le source le demande, son
+  choix et sa raison dans l'assembleur (#682)
 - [x] `advise` : trois niveaux, sûre / hypothèse (confirmée par `--apply`) / explication (ce
   que le compilateur fait déjà : la division par une constante) (#10)
 - [x] `advise`, infrastructure : alias (`alias.py` : non / peut / certain, par `noalias`, types

@@ -31,6 +31,8 @@ The catalogue:
   then the loop tested on that product, and i gone, when n * k is proved to stay in its type.
 - `require(cycles_per_iter <= 2.5)` (optrequire.py): the plan so far, simulated; not a change.
 - `if_convert`, `fuse`, `fission` (optloops.py): an if as a selection, two loops as one, one as several.
+- `extract` (optextract.py): the cheapest form of each integer computation, chosen by the solver
+  in the e-graph; what it chose and why is a comment of the function in the assembly.
 """
 
 from __future__ import annotations
@@ -52,6 +54,7 @@ from cpu_lang import fields, inline, optflat, optproof
 from cpu_lang import syntax as s
 from cpu_lang.exprs import ELEM_SIZE, STRUCTS, callees, walk
 from cpu_lang.ir import Diagnostic, Level
+from cpu_lang.optextract import extract_pass
 from cpu_lang.optinduct import lftr, strength_reduce
 from cpu_lang.optloops import fission, fuse, if_convert
 from cpu_lang.optmotion import cse, fields_changed, licm
@@ -176,6 +179,9 @@ class _Runner:
         elif optproof.wanted() and inner.made:
             proof = "non vérifiée : fondue avant les passes, avec la boucle for"
         scope.names |= names_in(after)
+        if inner.name == "extract":  # what the solver chose, and why: in the assembly, never in silence
+            notes = tuple(f"@opt(extract) {line}" for line in effect.splitlines())
+            self.f = dataclasses.replace(self.f, fused=(*self.f.fused, *notes))
         cost = scope.costs[-1] if scope.costs and inner.name == "require" else None
         spent = time.perf_counter() - start
         self.report.append(s.Applied(self.f.name, scope.line, str(inner), True, effect, after, cost, proof, spent))
@@ -476,4 +482,5 @@ PASSES: dict[str, Pass] = {
     "fuse": fuse,
     "fission": fission,
     "require": require,
+    "extract": extract_pass,
 }
