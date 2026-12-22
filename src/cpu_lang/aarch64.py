@@ -1261,6 +1261,11 @@ class _Fn:
                 self.emit("mov", RegOp(SCRATCH), RegOp("xsp"))
                 self.store(result.ident, _InReg(SCRATCH, U64))
             return
+        if e.fn == "stack_probe":  # #375: one page under the stack touched, in order (probes.py)
+            v = self.value(e.args[0], U64)
+            self.emit("str", RegOp("xzr"), MemOp(v.reg, None))
+            self.release(v)
+            return
         if e.fn == "stack_restore":  # ... mov sp, xN at each exit
             v = self.value(e.args[0], U64)
             self.emit("mov", RegOp("xsp"), RegOp(v.reg))

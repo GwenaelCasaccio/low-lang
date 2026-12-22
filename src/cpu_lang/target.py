@@ -27,6 +27,11 @@ class Target:
     runner: tuple[str, ...] = ()  # runs an executable of this target on this machine (an emulator)
     syscall_regs: tuple[str, ...] = ()  # syscall(n, a1..a6): the number, then the arguments (Linux)
     syscall_writes: frozenset[str] = frozenset()  # what the kernel changes, the result's register included
+    # what nothing maps under a stack (#375): an `on stack @max(N)` array smaller jumps into it at
+    # worst, the next access faults; a bigger one is probed, one write per page. Linux keeps
+    # stack_guard_gap (256 pages) under the main stack, std.thread reserves as much under its
+    # stacks. A system that commits a stack page by page (Windows, __chkstk) would set 0: always probed.
+    stack_guard: int = 1 << 20
 
     def vec_reg(self, k: int) -> str:
         return f"{self.vec}{k}"

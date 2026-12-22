@@ -59,12 +59,14 @@ global _G_QUEUE: [u64; QUARANTINE]   // les places en quarantaine, la plus ancie
 global _G_QHEAD: [u64; 1]
 global _G_QLEN: [u64; 1]
 
+// tgkill(pid, gettid(), sig) : au thread qui a fauté, pas au processus (kill le remettrait à un
+// autre thread plus tard, et exit_group(4) passerait avant : un plantage dans un spawn, #375)
 fn _kill(pid: i64, sig: u64) -> i64 for x86_64 {
-    return syscall(62, pid, sig)
+    return syscall(234, pid, syscall(186), sig)
 }
 
 fn _kill(pid: i64, sig: u64) -> i64 for aarch64 {
-    return syscall(129, pid, sig)
+    return syscall(131, pid, syscall(178), sig)
 }
 
 fn _wait(pid: i64, status: ptr<i32>) -> i64 for x86_64 {
