@@ -477,7 +477,7 @@ The rules:
   thread started in it is joined. No thread outlives its scope, so nothing it writes is read too
   early, and the `parts` array on the caller's stack is safe to hand out.
 - **The stack size is required.** `stack = N` is never chosen for you. `mmap` gives N bytes
-  under a guard page, so an overflow stops there with SIGSEGV instead of overwriting something
+  over a 1 MiB guard (address space, not memory), so an overflow stops there with SIGSEGV instead of overwriting something
   else. The compiler computes how much stack `f` and everything it calls need, writes it at the
   top of `__spawn_f` in the assembly, and refuses an N that is too small (see below). With
   recursion or a call through a pointer, a warning says that N could not be checked.

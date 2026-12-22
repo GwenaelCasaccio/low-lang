@@ -5,7 +5,9 @@
 //       spawn(stack = 65536) work(b, &right)
 //   }                                     // ici, les deux threads sont finis : left et right sont lus
 //
-// spawn(stack = N) f(x, y) : une pile de N octets (arrondis à la page) sous une page de garde,
+// spawn(stack = N) f(x, y) : une pile de N octets (arrondis à la page) au-dessus d'une garde de
+// THREAD_GUARD octets (1 Mio, PROT_NONE : de l'espace d'adressage, pas de mémoire ; #375 : un
+// tableau `on stack @max(N)` plus petit que la garde n'est pas sondé, il ne peut pas la sauter),
 // par mmap (thread_make) ; au sommet, la fonction et ses arguments (six au plus, des entiers ou des
 // pointeurs) ; puis clone3 (thread_start), dont le compilateur écrit le code (cl_clone3) : le thread prend ses arguments sur sa
 // pile, appelle f, puis sort (exit, le thread seul). f ne rend rien : ses résultats passent par
@@ -27,6 +29,7 @@
 import std.sys
 
 const THREAD_PAGE = 4096
+const THREAD_GUARD = 1048576              // target.stack_guard : ce que les tableaux sur la pile ne sautent pas
 const THREAD_WORDS = 16                    // le bloc de contrôle : 128 octets
 const THREAD_TOP = 8                       // sous le bloc : la fonction, six arguments, un mot vide
 // CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND | CLONE_THREAD | CLONE_SYSVSEM
@@ -43,16 +46,16 @@ const HG_HAPPENS_AFTER = 1212612898      // 0x48470122, ANNOTATE_HAPPENS_AFTER (
 /// tout ce qui suit.
 fn thread_make(head: ?ptr<u64>, stack: u64, f: fn(u64, u64, u64, u64, u64, u64)) -> ptr<u64> {
     var room: u64 = (stack + THREAD_PAGE - 1) & 18446744073709547520
-    var size: u64 = THREAD_PAGE + room + THREAD_PAGE          // garde, pile, bloc de contrôle
+    var size: u64 = THREAD_GUARD + room + THREAD_PAGE         // garde, pile, bloc de contrôle
     var none: ?ptr<u8> = 0
     var got: i64 = sys_mmap(none, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0)
     if (got < 0) {
         var gone: i64 = sys_exit_group(70)
     }
     var base: ptr<u8> = ptr<u8>(got)
-    var guard: i64 = sys_mprotect(base, THREAD_PAGE, PROT_NONE)
-    var block: ptr<u64> = ptr<u64>(u64(got) + THREAD_PAGE + room)
-    var top: ptr<u64> = ptr<u64>(u64(got) + THREAD_PAGE + room - 8 * THREAD_TOP)
+    var guard: i64 = sys_mprotect(base, THREAD_GUARD, PROT_NONE)
+    var block: ptr<u64> = ptr<u64>(u64(got) + THREAD_GUARD + room)
+    var top: ptr<u64> = ptr<u64>(u64(got) + THREAD_GUARD + room - 8 * THREAD_TOP)
     top[6] = u64(f)
     top[7] = 0
     var tid: u64 = u64(block) + 8
@@ -65,7 +68,7 @@ fn thread_make(head: ?ptr<u64>, stack: u64, f: fn(u64, u64, u64, u64, u64, u64))
     block[6] = tid                         // child_tid : 0 quand le thread sort
     block[7] = tid                         // parent_tid : écrit avant que clone3 rende la main
     block[8] = 0                           // exit_signal
-    block[9] = u64(got) + THREAD_PAGE      // la pile : son bas
+    block[9] = u64(got) + THREAD_GUARD     // la pile : son bas
     block[10] = room - 8 * THREAD_TOP      // et sa taille : le thread part de top
     block[11] = 0                          // tls
     block[12] = 0

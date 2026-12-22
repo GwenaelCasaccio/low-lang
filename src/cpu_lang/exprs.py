@@ -4780,6 +4780,14 @@ class Lowerer:
                 assert isinstance(result, s.Name)
                 self.stack_alloc(result, e.args[0], e.args[1])
                 return self.out
+            if e.fn == "stack_probe":  # #375: one page under the stack touched, in order (probes.py)
+                self.type = TYPES["u64"]
+                at = self.fn.unspill(e.args[0])
+                base = self.reg(at) if isinstance(at, s.Name) else None
+                if base is None:
+                    raise self.fail(f"'{e}' : l'adresse dans une variable")
+                self.raw("mov", MemOp(base.name, None, size="qword"), ImmOp(0))
+                return self.out
             if e.fn in ("stack_save", "stack_restore"):  # stack { } (#374): one mov each
                 self.type = TYPES["u64"]
                 name = result if e.fn == "stack_save" else e.args[0]

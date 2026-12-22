@@ -4323,7 +4323,8 @@ lui survit, et rien de ce qu'il écrit ne se lit avant. `cpu-lang expand` montre
 `scope` et `spawn` : des appels à `std.thread` (`import std.thread`) et un `defer`.
 
 - **La pile** : `stack = N` est obligatoire, aucune taille n'est choisie à ta place. `mmap` donne
-  N octets (arrondis à la page) sous une page de garde : un débordement s'arrête là (SIGSEGV),
+  N octets (arrondis à la page) au-dessus d'une garde de 1 Mio (de l'espace d'adressage, pas de
+  mémoire ; #375) : un débordement s'arrête là (SIGSEGV),
   sans écraser autre chose. Le compilateur calcule la pile de `f` et de ce qu'il appelle (adresse
   de retour, registres sauvegardés, cadre, zone rouge), l'écrit en tête de `__spawn_f` dans
   l'assembleur, et refuse un N trop petit. Une récursion ou un appel par pointeur : un
@@ -6656,6 +6657,26 @@ coût par élément, pour le P-core et pour l'E-core**, vérifiés par
     les directives `.cfi_def_cfa_register` pour gdb et perf.
   - **La pile des threads** : l'analyse de `spawn(stack = …)` (#190) compte N éléments, plus 63
     octets d'alignement.
+  - **Le sondage** (#375, `examples/stack_probe.cl`) : rien n'est placé sous une pile sur
+    `stack_guard` octets, une règle par cible (1 Mio sur Linux : `stack_guard_gap` sous la pile
+    du thread principal, `std.thread` en réserve autant sous les siennes ; 0 sur un système qui
+    engage sa pile page par page, comme Windows et `__chkstk` : tout serait sondé). Les tableaux
+    d'une fonction prennent moins que la garde, bornes additionnées (N éléments chacun, 63
+    octets d'alignement) : pas de sondage. Au-delà de la fin de la pile, le `sub rsp` tombe dans
+    la garde et l'accès suivant s'arrête (SIGSEGV), sans rien écraser. Sinon, chaque tableau est
+    sondé avant d'être pris : n ramené à N au plus (au-delà, c'est le piège), puis une écriture
+    par page de 4096 octets, du haut vers le bas, sous le pointeur de pile (`mov qword ptr [r],
+    0` ; `str xzr, [x]`). La première page hors de la pile est dans la garde. La règle est
+    écrite pour chaque tableau sur la ligne « vérifications » de `cpu-lang sim`.
+
+    Le coût, par page sondée (2 Mio pris, 511 pages, la pile déjà en mémoire) :
+
+    | | Golden Cove | Gracemont |
+    |---|---:|---:|
+    | simulé | 9,6 c | 6,0 c |
+    | mesuré | 11,7 c | 12,1 c |
+
+    Environ 6 000 cycles pour 2 Mio : une ligne neuve et une page TLB neuve à chaque écriture.
   - **Refusé** (une erreur chacun) :
     - dans une boucle, hors d'un bloc `stack { }` : chaque tour en prendrait plus, rien n'est
       rendu avant le retour ;
