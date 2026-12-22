@@ -122,6 +122,6 @@ def test_the_same_assembly_as_a_ptr() -> None:
     assert _body(a, "f") == _body(b, "f")
 
 
-def test_only_ptr_and_own_may_be_nullable() -> None:
-    with pytest.raises(ParseError, match=r"seuls \?ptr<T> \(#82\) et \?own<T> \(#660\) peuvent être nuls"):
+def test_only_ptr_own_and_rc_may_be_nullable() -> None:
+    with pytest.raises(ParseError, match=r"seuls \?ptr<T> \(#82\), \?own<T> \(#660\) et \?rc<T> \(#99\) peuvent"):
         compile_source("fn f(s: ?slice<u8>) -> u64 {\n    return 0\n}\n")

@@ -224,7 +224,7 @@ class _Fn:
                 self.emit(mnemonic, dst, src, ImmOp(last.value // 4096 * 4096))
                 ops = (dst, dst, ImmOp(last.value % 4096))
         parts = [_operand(o) for o in ops]
-        if mnemonic in {"movz", "movk"} and len(parts) == 3:  # movk x9, #43992, lsl #16
+        if mnemonic in {"movz", "movk", "movn"} and len(parts) == 3:  # movk x9, #43992, lsl #16
             parts[2] = f"lsl {parts[2]}"
         text = f"{mnemonic} {', '.join(parts)}".rstrip()
         self.out.append(IrInstr(mnemonic, ops, self.line, text, origin=self.origin))
@@ -403,6 +403,13 @@ class _Fn:
         first = next(k for k in range(4) if chunks[k])
         if sum(c != 0 for c in chunks) > 1 and _logical(value):
             self.emit("orr", RegOp(dest), RegOp("xzr"), ImmOp(value))
+            return
+        ones = [k for k in range(4) if chunks[k] != 0xFFFF]
+        if len(ones) < sum(c != 0 for c in chunks):  # -1, -16, 0xFFFF_FFFF_0000_1234: movn writes ones
+            low = ones[0] if ones else 0
+            self.emit("movn", RegOp(dest), ImmOp(~chunks[low] & 0xFFFF), *_lsl(16 * low))
+            for k in ones[1:]:
+                self.emit("movk", RegOp(dest), ImmOp(chunks[k]), *_lsl(16 * k))
             return
         self.emit("movz", RegOp(dest), ImmOp(chunks[first]), *_lsl(16 * first))
         for k in range(first + 1, 4):

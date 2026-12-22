@@ -1340,10 +1340,11 @@ class _ToSyntax(Transformer[Token, s.Module]):
                 what = f"slice<{', '.join(map(str, args))}> : slice<T> ou slice<T, n>"
                 raise ParseError(what, meta.line, meta.column)
             return f"slice<{args[0]}, {args[1]}>"
-        if str(base) == "rc":  # rc<Node, shared>: an atomic counter (rcs.py, #99)
-            if len(args) != 2 or str(args[1]) != "shared":
-                raise ParseError(f"rc<{', '.join(map(str, args))}> : rc<T> ou rc<T, shared>", meta.line, meta.column)
-            return f"rc<{args[0]}, shared>"
+        if str(base) == "rc":  # rc<Node, shared>: an atomic counter; rc<Node, frozen>: immortal (rcs.py, #99)
+            if len(args) != 2 or str(args[1]) not in ("shared", "frozen"):
+                what = f"rc<{', '.join(map(str, args))}> : rc<T>, rc<T, shared> ou rc<T, frozen>"
+                raise ParseError(what, meta.line, meta.column)
+            return f"rc<{args[0]}, {args[1]}>"
         self._generic_uses().append((str(base), meta.line))
         return f"{base}<{', '.join(map(str, args))}>"
 
@@ -1466,8 +1467,8 @@ class _ToSyntax(Transformer[Token, s.Module]):
 
     def nullable_kind(self, meta: Meta, ch: list[Any]) -> str:
         base, elem = ch
-        if str(base) not in ("ptr", "own"):
-            msg = f"'?{base}<{elem}>' : seuls ?ptr<T> (#82) et ?own<T> (#660) peuvent être nuls"
+        if str(base) not in ("ptr", "own", "rc"):  # ?rc<Node>: a field, the end of a list (rcs.py, #99)
+            msg = f"'?{base}<{elem}>' : seuls ?ptr<T> (#82), ?own<T> (#660) et ?rc<T> (#99) peuvent être nuls"
             raise ParseError(msg, meta.line, meta.column)
         return f"?{base}<{elem}>"
 

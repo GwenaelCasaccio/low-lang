@@ -98,6 +98,7 @@ NEOVERSE_N2 = Uarch(
             for m in (
                 "mov",
                 "movz",
+                "movn",
                 "movk",
                 "add",
                 "sub",

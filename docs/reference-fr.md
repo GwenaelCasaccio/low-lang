@@ -1576,10 +1576,43 @@ devant la valeur : le compte, puis le tas.
   - `reads` tient `@expect(rc_ops_per_iter == 0)` ; `reads_kept`, dont l'appelé garde ce
     qu'il reçoit, compte 2 opérations par tour ;
   - quatre threads prennent et lâchent une `rc<Table, shared>` 10 000 fois chacun, et le compte
-    revient à 1.
-- **Pas encore** : la réutilisation sur place quand le compte vaut 1, le bit d'unicité pour la
-  copie à l'écriture, et les objets immortels (`frozen`) non comptés viennent dans une
-  deuxième étape. La libération rend le bloc sans lâcher les `rc<U>` qu'il contient.
+    revient à 1 ;
+  - `edit` (seul : ni test ni copie), `cow` (partagé : copie), `replace` (le bloc réutilisé,
+    `@expect(rc_ops_per_iter == 0)`), `scale` (un immortel lu par quatre threads) et `chain`
+    (une liste de 100 000 `?rc<Link>` libérée par une boucle).
+- **L'objet seul** :
+  - `rc_unique(a)` : `a` est-il seul à tenir l'objet (compte 1 ; `shared` : lu avec acquire) ;
+  - `b = rc_make_mut(a)` : copie à l'écriture. Seul, l'objet revient tel quel, après une lecture
+    et un test ; sinon une copie neuve, compte 1, sur le tas qui avait donné l'ancien, et un
+    `rc_dec` de l'ancien. Refusé sur un T qui tient des `rc<U>` ou des `own<U>` : la copie les
+    tiendrait une fois de plus ;
+  - le compilateur sait qu'une variable est seule quand elle vient de `rc_new`, de
+    `rc_make_mut` ou d'une réutilisation, sans avoir été clonée, donnée ni rangée depuis. Lire à
+    travers (`a[0].x`), la prêter à un paramètre emprunté ou demander `rc_unique` ne change
+    rien. À travers une boucle ou une branche : seule à l'entrée et à la fin de chacun de ses
+    blocs, elle reste seule (un point fixe) ; un `break` ou un `continue` arrête cela. Alors
+    `rc_make_mut(a)` est `a`, sans test ni copie, et `rc_drop(a)` rend le bloc sans `rc_dec`.
+- **La réutilisation sur place** : `rc_drop(a)` puis `var b: rc<T> = rc_new(T, h)` (ou
+  `b = rc_new(...)`) dans le même bloc, `a` pas nommé entre les deux : `b` prend le bloc de `a`
+  s'il était seul (compte 1), sinon `rc_dec` et un bloc neuf. Sans test quand `a` est connu
+  seul ; `cur = cur` ne laisse rien. Un paramètre lâché puis remplacé ainsi reste possédé (pas
+  emprunté), comme dans Lean. Le contenu n'est pas remis à zéro (`rc_new` ne le fait pas non
+  plus).
+- **Les immortels, `rc<T, frozen>`** : `f = rc_freeze(a)` consomme `a`. Le compte reçoit 2^62 :
+  les propriétaires qui restaient lâchent sans jamais atteindre 0. Ensuite rien n'est compté :
+  `rc_clone(f)` est une copie, `rc_drop(f)` rien, `rc_count(f)` refusé. En lecture seule :
+  écrire par `f`, l'atomique qui y écrirait, le copier dans un `ptr<T>`, le ranger dans un
+  champ `ptr<T>`, le donner à un paramètre qui n'est pas `rc<T, frozen>` ou le rendre comme
+  autre chose sont refusés. Il se donne à un thread. Effacé en `ptr<T>`, hors de `owns.py`.
+- **Les champs propriétaires** : un champ `rc<U>` ou `?rc<U>` (nul possible ; seulement un
+  champ, comme `?own<U>`) tient un propriétaire. Y ranger un `rc<U>` le consomme ;
+  `rc_clone(x[0].f)` et `rc_drop(x[0].f)` s'écrivent. Le dernier `rc_drop` d'un `rc<S>` lâche
+  ses champs (une fonction faite par le compilateur, `_rc_drop__S`). Un seul champ `?rc<S>`
+  dans S (une liste) est suivi par une boucle, jamais un appel par maillon. Refusés, seulement
+  si un `rc<S>` est lâché : deux champs qui mènent à S (un arbre), un champ `rc<S>` jamais nul
+  (une liste sans fin), des types qui se tiennent en cycle.
+- **aarch64** : la constante −1 de `rc_dec(c, shared)` est un seul `movn` (au lieu de `movz`
+  et trois `movk`), comme toute constante qui a plus de morceaux de 16 bits à 1 qu'à 0 non nuls.
 
 ### Références de second ordre : `ref<T>` (#79)
 
@@ -6462,7 +6495,7 @@ coût par élément, pour le P-core et pour l'E-core**, vérifiés par
 | `std.bitset` | `Bitset` : `bitset_init(&b, &h, bits)`, `bitset_set`, `_clear`, `_flip`, `_has`, `bitset_next(&b, i)`, `bitset_count`, `bitset_and`, `_or`, `_xor`, `_minus` (sur place), `for (i in bitset_each(&b))` |
 | `std.file` | `file_map(chemin)`, `file_read(fd)` (→ `(octets, longueur)`, un 0 après ; une longueur négative est l'erreur du noyau), `file_unmap` : un fichier entier, sans la libc | `mmap` : rien n'est copié | idem |
 | `std.pool` | `Pool`, `pool_init(&pl, &h)`, `pool_alloc(T, &pl)` (→ `Option<ptr<T>>`), `pool_free(T, &pl, p)`, `pool_live`, `pool_release` : objets d'un type, libérables un par un (liste libre), sur un tas de `std.alloc` | réutiliser : 1 lecture + 1 écriture ; libérer : 4 instructions | idem |
-| `std.rc` | `rc<T>`, `rc<T, shared>`, `rc_new(T, &h)`, `rc_clone(a)`, `rc_drop(a)`, `rc_count(a)` : plusieurs propriétaires, comptés ; les paires inutiles retirées et dites (#99) | `add qword [c], 1` ; `shared` : `lock add`, `lock xadd` ; `rc_ops_per_iter` | `ldr` + `add` + `str` ; `ldadd`, `ldaddl` |
+| `std.rc` | `rc<T>`, `rc<T, shared>`, `rc<T, frozen>`, `rc_new(T, &h)`, `rc_clone(a)`, `rc_drop(a)`, `rc_count(a)`, `rc_unique(a)`, `rc_make_mut(a)`, `rc_freeze(a)` : plusieurs propriétaires, comptés ; les paires inutiles retirées, l'objet seul ni testé ni copié, le bloc réutilisé, les immortels non comptés, les champs `rc<U>` lâchés (#99) | `add qword [c], 1` ; `shared` : `lock add`, `lock xadd` ; `rc_ops_per_iter` | `ldr` + `add` + `str` ; `ldadd`, `ldaddl` |
 | `std.epoch` | `Epoch`, `epoch_init(&e, ctx)`, `epoch_register`, `epoch_pin(&e, me)`, `epoch_unpin`, `epoch_retire(&e, me, p, free)`, `epoch_try_advance`, `epoch_flush`, `epoch_pending` : récupération par époques (EBR) pour les structures sans verrou (#96) | épingler : un `xchg` par opération ; ≈ 41 c par opération, un thread seul | `swpal` |
 | `std.rcu` | `Rcu`, `rcu_init`, `rcu_register` (→ numéro), `rcu_quiescent(&r, me)`, `rcu_offline`, `rcu_online`, `rcu_synchronize`, `rcu_period` : RCU à états calmes (QSBR) ; lire : `atomic_load(slot[0], consume)` (#97) | lire : un `mov`, `atomics_per_iter == 0` ; un état calme : `mfence` | `ldr` ; `stlr` + `dmb ish` |
 | `std.hazard` | `Hazard`, `hazard_init(&h, ctx, asym)`, `hazard_register`, `hazard_protect(&h, me, j, &src)` (→ l'adresse protégée), `hazard_protect_asym`, `hazard_clear`, `hazard_retire(&h, me, p, free)`, `hazard_scan`, `hazard_flush`, `hazard_pending` : pointeurs protégés, mémoire en attente bornée ; variante membarrier (#98) | protéger : un `xchg` par pointeur (≈ 20 c) ; variante : un `mov`, un `membarrier` par balayage | `swpal` ; `str` |
