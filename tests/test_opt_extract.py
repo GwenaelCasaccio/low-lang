@@ -3,11 +3,15 @@
 from __future__ import annotations
 
 import builtins
+import dataclasses
+import json
 from pathlib import Path
 
 import pytest
 
-from cpu_lang import codegen
+from cpu_lang import codegen, parser, sema, testing
+from cpu_lang.ir import Level
+from cpu_lang.target import TARGETS
 
 from .test_comptime_functions import both
 from .test_opt import build, check
@@ -67,7 +71,7 @@ def test_the_choice_and_its_reason_are_in_the_assembly(target: str, comment: str
 
 def test_golden_cove_takes_the_adds_and_the_shift() -> None:
     text = _text(SOURCE.format(mark="@opt(extract)"))
-    assert "x * 3 + 1 → x + x + x + 1 (la chaîne portée par x sature : 2 cycles de latence par évaluation)" in text
+    assert "x * 3 + 1 → x + (x + (x + 1)) (la chaîne portée par x sature : 2 cycles de latence par évaluation)" in text
     assert "x * 9 → (x << 3) + x (les ports p0, p6 saturent" in text
     assert not any(line.lstrip().startswith("imul") for line in text.splitlines())  # none left
 
@@ -109,7 +113,7 @@ def test_refused(source: str, said: str) -> None:
     assert errors and "@opt(extract" in errors[0] and said in errors[0], errors
 
 
-def test_without_the_solver_an_error_says_so(monkeypatch: pytest.MonkeyPatch) -> None:
+def _no_solver(monkeypatch: pytest.MonkeyPatch) -> None:
     real = builtins.__import__
 
     def refuse(name: str, *args: object, **kwargs: object) -> object:
@@ -118,5 +122,98 @@ def test_without_the_solver_an_error_says_so(monkeypatch: pytest.MonkeyPatch) ->
         return real(name, *args, **kwargs)  # type: ignore[arg-type]
 
     monkeypatch.setattr(builtins, "__import__", refuse)
+
+
+def test_without_the_solver_an_error_says_so(monkeypatch: pytest.MonkeyPatch) -> None:
+    _no_solver(monkeypatch)
     _, errors = build(SOURCE.format(mark="@opt(extract)"))
     assert errors and "uv sync --extra solve" in errors[0]
+
+
+# --- frozen: X.choices beside the source ------------------------------------------------------------
+
+
+def _compiled(path: Path, target: str = "x86_64") -> tuple[str, list[str]]:
+    """As `cpu-lang asm` compiles a file: its X.choices beside it."""
+    module = parser.parse(path.read_text(), base=path.parent)
+    module = dataclasses.replace(module, choices=str(path.with_suffix(".choices")))
+    program, diags = sema.analyze(module, target=TARGETS[target])
+    errors = [d.message for d in diags if d.level is Level.ERROR]
+    return ("" if errors else codegen.generate(program, path.name)), errors
+
+
+@pytest.mark.parametrize("target", ["x86_64", "aarch64"])
+def test_frozen_the_same_assembly_without_the_solver(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, target: str
+) -> None:
+    path = tmp_path / "t.cl"
+    path.write_text(SOURCE.format(mark="@opt(extract)"))
+    first, errors = _compiled(path, target)
+    assert not errors and "figé dans t.choices" in first
+    frozen = json.loads(path.with_suffix(".choices").read_text())
+    (section,) = frozen
+    assert section.startswith(target) and "x * 3 + 1 | x" in frozen[section] and "x * 9 | " in frozen[section]
+    assert set(frozen[section]["x * 9 | "]) == {"form", "why"}
+    again, _ = _compiled(path, target)
+    _no_solver(monkeypatch)
+    without, errors = _compiled(path, target)
+    assert not errors
+    assert first == again == without  # byte for byte
+
+
+def test_the_file_wins_over_the_solver(tmp_path: Path) -> None:
+    path = tmp_path / "t.cl"
+    path.write_text(SOURCE.format(mark="@opt(extract)"))
+    _compiled(path)
+    frozen = json.loads(path.with_suffix(".choices").read_text())
+    (section,) = frozen
+    frozen[section]["x * 9 | "]["form"] = "x * 9"  # a form the equalities prove: kept as written
+    path.with_suffix(".choices").write_text(json.dumps(frozen))
+    text, errors = _compiled(path)
+    assert not errors and "ligne 9 : x * 9 gardée (" in text
+    assert sum(line.lstrip().startswith("imul") for line in text.splitlines()) == 1
+
+
+@pytest.mark.parametrize(
+    ("written", "said"),
+    [
+        ("x * 4", "x * 4 n'est pas une forme de x * 9 que les égalités arith prouvent"),
+        ("x * * 9", "ne se lit pas"),
+    ],
+)
+def test_a_frozen_form_is_proven_or_refused(tmp_path: Path, written: str, said: str) -> None:
+    path = tmp_path / "t.cl"
+    path.write_text(SOURCE.format(mark="@opt(extract)"))
+    _compiled(path)
+    frozen = json.loads(path.with_suffix(".choices").read_text())
+    (section,) = frozen
+    frozen[section]["x * 9 | "]["form"] = written
+    path.with_suffix(".choices").write_text(json.dumps(frozen))
+    _, errors = _compiled(path)
+    assert errors and said in errors[0] and "t.choices" in errors[0], errors
+
+
+def test_an_unreadable_file_is_an_error(tmp_path: Path) -> None:
+    path = tmp_path / "t.cl"
+    path.write_text(SOURCE.format(mark="@opt(extract)"))
+    path.with_suffix(".choices").write_text("{")
+    _, errors = _compiled(path)
+    assert errors and "t.choices illisible" in errors[0]
+
+
+def test_neither_file_nor_solver(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    path = tmp_path / "t.cl"
+    path.write_text(SOURCE.format(mark="@opt(extract)"))
+    _no_solver(monkeypatch)
+    _, errors = _compiled(path)
+    assert errors and "uv sync --extra solve" in errors[0] and "ou un choix figé dans t.choices" in errors[0]
+
+
+def test_the_tests_read_the_file_too(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    path = tmp_path / "t.cl"
+    path.write_text(SOURCE.format(mark="@opt(extract)"))
+    _compiled(path)
+    _no_solver(monkeypatch)
+    outcomes, diags, _ = testing.run(path)
+    assert not [d for d in diags if d.level is Level.ERROR]
+    assert outcomes and all(o.ok for o in outcomes)

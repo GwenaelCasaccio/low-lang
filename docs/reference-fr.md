@@ -2742,18 +2742,53 @@ boucle porte sa chaîne. Ce qui est choisi, et la contrainte qui le borne, est u
 la fonction dans l'assembleur (`#` sur x86, `//` sur aarch64) et dans `--passes` :
 
 ```
-    # @opt(extract) ligne 7 : x * 3 + 1 → x + x + x + 1 (la chaîne portée par x sature : 2 cycles de latence par évaluation)
-    # @opt(extract) ligne 9 : x * 9 → (x << 3) + x (les ports p0, p6 saturent : 1 uop pour 2 ports, 0.5 cycle par évaluation)
-    # @opt(extract) ligne 3 : x + y gardée (les ports p0, p1, p5, p6, p10 saturent : ...)
+    # @opt(extract) ligne 7 : x * 3 + 1 → x + (x + (x + 1)) (la chaîne portée par x sature : 2 cycles de latence par évaluation ; figé dans t.choices)
+    # @opt(extract) ligne 9 : x * 9 → (x << 3) + x (les ports p0, p6 saturent : 1 uop pour 2 ports, 0.5 cycle par évaluation ; figé dans t.choices)
+    # @opt(extract) ligne 3 : x + y gardée (les ports p0, p1, p5, p6, p10 saturent : ... ; figé dans t.choices)
 ```
 
-Sans `@opt(extract)`, le solveur n'intervient pas : l'assembleur est celui de toujours. Sans
-solveur installé, `@opt(extract)` est une erreur qui le dit.
+Les formes sont écrites avec leur groupement (`x + (x + (x + 1))`, là où l'affichage habituel
+dirait `x + x + x + 1`) : la même valeur, mais pas la même chaîne. Sans `@opt(extract)`, le
+solveur n'intervient pas : l'assembleur est celui de toujours.
+
+**Figé.** Le choix est écrit dans `X.choices`, à côté du source (comme `X.profile`, #550), et
+relu ensuite : `cpu-lang asm`, `build`, `sim`, `test` le lisent avant de demander au solveur.
+Un fichier JSON trié, une section par cible et par cœur, une entrée par calcul (son texte et la
+variable qu'il porte) :
+
+```json
+{
+ "x86_64 golden_cove": {
+  "x * 3 + 1 | x": {
+   "form": "x + (x + (x + 1))",
+   "why": "la chaîne portée par x sature : 2 cycles de latence par évaluation"
+  },
+  "x * 9 | ": {
+   "form": "(x << 3) + x",
+   "why": "les ports p0, p6 saturent : 1 uop pour 2 ports, 0.5 cycle par évaluation"
+  }
+ }
+}
+```
+
+- Le fichier l'emporte sur le solveur : une fois écrit, le choix ne bouge plus, même si HiGHS
+  change de version, trouve un autre optimum à égalité, ou manque de temps. Avec ou sans
+  solveur installé, le même assembleur, octet pour octet (testé sur les deux cibles).
+- Le compilateur relit chaque forme depuis son texte, que le solveur vienne de la choisir ou
+  non : le même arbre, donc le même code, dès la première compilation.
+- Une forme relue est vérifiée sans solveur : l'e-graph du calcul, saturé par les mêmes
+  égalités, doit la contenir. Une forme écrite à la main que les égalités ne prouvent pas, ou
+  qui ne se lit pas, est une erreur qui nomme l'entrée à retirer.
+- Pour choisir à nouveau : retirer l'entrée, ou le fichier. Une entrée que plus rien ne lit
+  reste, sans effet.
+- Le fichier se versionne avec le source. Sans fichier ni solveur, `@opt(extract)` est une
+  erreur qui propose l'un ou l'autre. Un source compilé sans chemin (depuis une chaîne) n'a pas
+  de fichier : le solveur décide à chaque fois, et la note ne dit pas « figé ».
 
 Le solveur a 10 secondes par extraction (`seconds`) : au-delà, la meilleure forme trouvée, non
 prouvée optimale (`Choice.proven`), et le titre le dit (« limite de temps : la meilleure
 trouvée »). Le résultat dépend alors du temps de la machine : c'est ce que le choix figé règle
-(plus bas).
+(ci-dessus).
 
 **Comparé à advise** sur `examples/advise.cl` (Golden Cove, critère de #681) : l'extraction
 propose sur deux boucles.
@@ -8319,6 +8354,8 @@ src/cpu_lang/
   contrainte serrée dite en mots, les coûts d'aarch64, une limite de temps (#682)
 - [x] `@opt(extract)` : le solveur à la compilation, seulement là où le source le demande, son
   choix et sa raison dans l'assembleur (#682)
+- [x] Le choix figé dans `X.choices`, relu avant le solveur et vérifié par l'e-graph : le même
+  assembleur avec et sans solveur (#682)
 - [x] `advise` : trois niveaux, sûre / hypothèse (confirmée par `--apply`) / explication (ce
   que le compilateur fait déjà : la division par une constante) (#10)
 - [x] `advise`, infrastructure : alias (`alias.py` : non / peut / certain, par `noalias`, types

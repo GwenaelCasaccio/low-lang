@@ -1273,6 +1273,7 @@ class Module:
     applied: tuple[Applied, ...] = ()  # what the passes of @opt(...) did (opt.py)
     spawns: tuple[SpawnSite, ...] = ()  # spawn(stack = N) f(...): checked against f's stack (stacks.py)
     path: str | None = None  # the file it was read from, when known: its X.profile (pgo.py)
+    choices: str | None = None  # X.choices beside the file read: the solver's frozen choices (optextract.py)
 
     def signatures(self) -> dict[str, Function]:
         """What a call may name: the functions, the externs, and the schedules, each with the

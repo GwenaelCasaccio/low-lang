@@ -282,7 +282,7 @@ def _extracted(e: object, ua: Uarch, carried: str | None = None, k: int = EXTRAC
         return []
     kept: list[extract.Choice] = []
     for c in found.choices:
-        after = extract.written(c.expr, ua, carried)
+        after = extract.written(_reread(c.expr), ua, carried)  # what the rewrite writes: str() groups + to the left
         if after.cycles < before.cycles - 1e-9 or (
             abs(after.cycles - before.cycles) < 1e-9 and after.uops < before.uops
         ):
@@ -299,6 +299,13 @@ def _extracted(e: object, ua: Uarch, carried: str | None = None, k: int = EXTRAC
         )
         for after in kept[:k]
     ]
+
+
+def _reread(e: object) -> object:
+    """The expression as its text reads back: the tree the rewritten source gives."""
+    (ret,) = parser.parse(f"fn _form() -> u64 {{\n    return {e}\n}}\n", expand=False).functions[0].body
+    assert isinstance(ret, s.Return)
+    return ret.value
 
 
 def _library(module: s.Module, lines: list[str], ua: Uarch | None = None) -> dict[str, object]:

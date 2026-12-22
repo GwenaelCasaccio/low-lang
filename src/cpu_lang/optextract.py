@@ -14,18 +14,27 @@ Never in silence: the solver decides at compile time only here, where the source
 pass. Each statement says what was chosen and why, the constraint that bounds it, in the
 assembly (a comment above the function, both targets) and in `cpu-lang asm --passes`:
 
-    # @opt(extract) ligne 6 : x * 3 + 1 → x + x + x + 1 (la chaîne portée par x sature : ...)
+    # @opt(extract) ligne 6 : x * 3 + 1 → x + (x + (x + 1)) (la chaîne portée par x sature : ...)
+
+Frozen: the form chosen is written to X.choices beside the source (the module's `choices`, set by
+the command line and `cpu-lang test`), and read before the solver is asked: the same assembly
+with or without the solver. A form read back is proven by the e-graph (the same saturation, no
+solver), and every form, frozen or just chosen, is compiled from its text (`exact`): the same
+tree either way.
 
 Refused: under overflow(check) (a form that wraps where the original traps, or the reverse),
-no computation to choose in the scope, and no solver (uv sync --extra solve).
+no computation to choose in the scope, neither a frozen choice nor a solver (uv sync --extra
+solve), a frozen form that does not read or that the equalities do not prove.
 """
 
 from __future__ import annotations
 
+import json
 from functools import partial
+from pathlib import Path
 from typing import Any, cast
 
-from cpu_lang import egraph, extract, rules
+from cpu_lang import egraph, extract, parser, rules
 from cpu_lang import syntax as s
 from cpu_lang.optmotion import Motion, fields_changed
 from cpu_lang.optscope import Body, OptError, Scope
@@ -57,11 +66,52 @@ def uarch_of(scope: Scope) -> Any:
     return UARCHS[key]
 
 
+class _Frozen:
+    """X.choices beside the source: the forms chosen, by target and core, then by computation
+    (its text and the variable it carries). Read first; written when the solver chose. Sorted,
+    one entry a line: a diff shows what changed."""
+
+    def __init__(self, where: str | None, section: str) -> None:
+        self.where = Path(where) if where else None
+        self.section = section
+        self.data: dict[str, Any] = {}
+        if self.where is not None and self.where.exists():
+            try:
+                data = json.loads(self.where.read_text())
+            except (OSError, ValueError) as e:
+                raise OptError(f"{self.where.name} illisible : {e}") from None
+            if not isinstance(data, dict):
+                raise OptError(f"{self.where.name} : un objet JSON attendu")
+            self.data = data
+
+    def get(self, key: str) -> dict[str, str] | None:
+        section = self.data.get(self.section)
+        entry = section.get(key) if isinstance(section, dict) else None
+        if isinstance(entry, dict) and isinstance(entry.get("form"), str) and isinstance(entry.get("why"), str):
+            return entry
+        return None
+
+    def put(self, key: str, form: str, why: str) -> bool:
+        """Written, if the file can be."""
+        if self.where is None:
+            return False
+        section = self.data.setdefault(self.section, {})
+        section[key] = {"form": form, "why": why}
+        try:
+            self.where.write_text(json.dumps(self.data, indent=1, sort_keys=True, ensure_ascii=False) + "\n")
+        except OSError:
+            return False
+        return True
+
+
 class _Chooser:
     def __init__(self, scope: Scope, m: Motion) -> None:
         self.scope, self.m, self.ua = scope, m, uarch_of(scope)
         self.notes: list[str] = []
         self.chosen: dict[str, tuple[object, str]] = {}  # text and carried -> the form, why
+        f = scope.f
+        where = str(Path(f.source).with_suffix(".choices")) if f.module and f.source else scope.module.choices
+        self.frozen = _Frozen(where, f"{scope.target.name} {self.ua.key}")
 
     def block(self, stmts: Body, *, in_loop: bool) -> Body:
         out: list[s.Stmt] = []
@@ -89,11 +139,12 @@ class _Chooser:
         reads = any(isinstance(n, s.Name) and n.ident == target for n in _nodes(value))
         carried = target if in_loop and reads else None
         form, why = self.choose(value, carried)
-        self.notes.append(
-            f"ligne {st.line} : {value} → {form} ({why})"
+        said = (
+            f"ligne {st.line} : {exact(value)} → {exact(form)}"
             if form is not value
-            else f"ligne {st.line} : {value} gardée ({why})"
+            else f"ligne {st.line} : {exact(value)} gardée"
         )
+        self.notes.append(f"{said} ({why})")
         if form is value:
             return st
         new = cast("s.Expr", form)  # to_expr gives cpu-lang expressions
@@ -104,11 +155,31 @@ class _Chooser:
         )
 
     def choose(self, value: s.BinOp, carried: str | None) -> tuple[object, str]:
-        key = f"{extract.canonical(value)} {carried}"
+        """The form of value: frozen in X.choices if it is there, else the solver's (then
+        frozen). Either way read back from its text: the same tree, the same assembly."""
+        key = f"{exact(value)} | {carried or ''}"
         if key not in self.chosen:
-            self.chosen[key] = solve(value, self.ua, carried)
+            entry = self.frozen.get(key)
+            name = self.frozen.where.name if self.frozen.where else ""
+            if entry is not None:
+                form, why = _parsed(entry["form"], name), entry["why"]
+                if not equal(value, form):
+                    raise OptError(
+                        f"{name} : {entry['form']} n'est pas une forme de {exact(value)} que les égalités arith "
+                        f"prouvent ; retire l'entrée « {key} » pour que le solveur choisisse à nouveau"
+                    )
+                why += f" ; figé dans {name}"
+            else:
+                try:
+                    chosen, why = solve(value, self.ua, carried)
+                except OptError as e:
+                    raise OptError(f"{e}, ou un choix figé dans {name}" if name else str(e)) from None
+                form = _parsed(exact(chosen), name)
+                if self.frozen.put(key, exact(chosen), why):
+                    why += f" ; figé dans {name}"
+            self.chosen[key] = (form, why)
         form, why = self.chosen[key]
-        return (form if str(form) != str(value) else value), why
+        return (form if exact(form) != exact(value) else value), why
 
 
 def solve(value: object, ua: Any, carried: str | None) -> tuple[object, str]:
@@ -128,6 +199,40 @@ def solve(value: object, ua: Any, carried: str | None) -> tuple[object, str]:
             best = after
     proven = "" if all(c.proven for c in found.choices) else ", limite de temps : la meilleure trouvée"
     return best.expr, f"{best.explanation}{proven}"
+
+
+def exact(e: object) -> str:
+    """The text of an expression with its grouping: a right operand of the same precedence is in
+    parentheses too. `x + (x + 1)` stays itself, where str() says `x + x + 1` (the same value,
+    another chain); read back, the text gives the same tree."""
+    if not isinstance(e, s.BinOp):
+        return str(e)
+    here = s.PRECEDENCE[e.op]
+
+    def side(x: object, *, right: bool) -> str:
+        if not isinstance(x, s.BinOp):
+            return str(x)
+        inner = s.PRECEDENCE[x.op]
+        return f"({exact(x)})" if inner < here or (right and inner == here) else exact(x)
+
+    return f"{side(e.lhs, right=False)} {e.op} {side(e.rhs, right=True)}"
+
+
+def equal(value: object, form: object) -> bool:
+    """Is form one of value's forms, by the equalities `arith` (no solver: the same saturation)?"""
+    g = egraph.EGraph()
+    root = g.add_expr(value)
+    g.saturate(rules.equality_file("advise.rules")["arith"], rounds=ROUNDS, limit=LIMIT)
+    return g.find(g.add_expr(form)) == g.find(root)
+
+
+def _parsed(text: str, where: str) -> object:
+    try:
+        (ret,) = parser.parse(f"fn _choice() -> u64 {{\n    return {text}\n}}\n", expand=False).functions[0].body
+    except parser.ParseError as e:
+        raise OptError(f"{where} : {text} ne se lit pas ({e})") from None
+    assert isinstance(ret, s.Return)
+    return ret.value
 
 
 def _arithmetic(e: object) -> bool:

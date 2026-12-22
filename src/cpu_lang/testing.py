@@ -263,6 +263,7 @@ def run(
     vg = races or ("memcheck" if memcheck else None)
     source = path.read_text() if text is None else text
     module = parser.parse(source, expand=False, base=path.parent, overflow_check=overflow_check, races=bool(races))
+    module = dataclasses.replace(module, choices=str(path.with_suffix(".choices")))  # @opt(extract): optextract.py
     if races:
         module = told_atomics(module)  # each atomic told to the tool (races.py)
     try:

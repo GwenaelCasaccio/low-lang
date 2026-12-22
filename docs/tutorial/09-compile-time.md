@@ -608,10 +608,12 @@ test "the forms compute the same" {
 ```
 
 ```text
-    # @opt(extract) ligne 7 : x * 3 + 1 → x + x + x + 1 (la chaîne portée par x sature : 2 cycles de latence par évaluation)
+    # @opt(extract) ligne 7 : x * 3 + 1 → x + (x + (x + 1)) (la chaîne portée par x sature : 2 cycles de latence par évaluation ; figé dans chain.choices)
 ```
 
 `imul` takes 3 cycles and each turn waits for the previous `x`: three additions take 2. On Gracemont or Neoverse N2 the costs differ, and so may the choice.
+
+The choice is frozen: it is written to `chain.choices` beside the source, and every later compilation reads it before asking the solver. Commit it with the source, like a `.profile`: with or without the solver installed, the assembly is the same, byte for byte. Each form read back is checked against the e-graph, so a hand-edited form the equalities do not prove is an error; delete an entry to choose again.
 
 With the optional `z3` dependency, `cpu-lang asm --validate` proves each pass: the function before and after are executed on symbolic inputs, and z3 looks for values that tell them apart.
 
