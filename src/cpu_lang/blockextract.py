@@ -172,6 +172,45 @@ def rewrite(
     return out
 
 
+def cost(block: Block, module: s.Module, ua: Uarch, text: list[str]) -> extract.Choice:
+    """The cost as written of text in the place of the block, as rewrite costs its forms."""
+    g = EGraph()
+    built = _Builder(g, block, module)
+    built.statements(block.statements)
+    kinds = Kinds(module, block.function.body, block.function.params)
+    pads = max(0, len(_around(block, kinds, built)) - len(PADDED))
+    return _cost(text, ua, block, kinds, _live_out(block), pads)
+
+
+def proves(block: Block, module: s.Module, text: list[str]) -> bool:
+    """Does text compute what the block computes, by the equalities `arith` (the same e-graph,
+    the same saturation, no solver)? Each variable still read after it, each store in its place."""
+    g = EGraph()
+    built = _Builder(g, block, module)
+    try:
+        built.statements(block.statements)
+    except IneligibleError:
+        return False
+    roots = built.roots(_live_out(block))
+    g.saturate(rules.equality_file("advise.rules")["arith"], rounds=ROUNDS, limit=LIMIT)
+    return _same(g, built, roots, text)
+
+
+def live_after(block: Block) -> list[str]:
+    """The variables the block writes that are still read after it: what its forms must keep."""
+    return sorted(_live_out(block))
+
+
+def text_of(st: s.Stmt) -> str:
+    """A statement of a block as one line, with its grouping (extract.exact)."""
+    return _text(st)
+
+
+def parse(text: list[str]) -> tuple[s.Stmt, ...]:
+    """Lines of a block read back as statements."""
+    return _parse(text)
+
+
 def apply(source: str, rewritten: Rewritten) -> str | None:
     """The source with the block's lines replaced by the rewritten ones, at the indentation of
     its first line. None if the block's statements are not alone on their consecutive lines."""

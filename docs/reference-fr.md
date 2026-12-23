@@ -3010,6 +3010,36 @@ Dans `two_stats`, la boucle est tenue par ses registres (14 sommes, certaines da
 chargements, pas par le port 1 ; la forme `a[i] + (a[i] << 1)` relit `a[i]`. Le simulateur la
 classe derrière la fission : le choix d'advise reste le même.
 
+#### `@opt(extract(block))` : les blocs de base choisis ensemble (#695)
+
+`@opt(extract)` choisit la forme de chaque expression, une à une. `@opt(extract(block))` fait
+de même, puis prend chaque bloc de base de la portée (#693) entier : ses valeurs choisies
+ensemble, une valeur lue par deux lignes calculée une fois, les copies et les registres comptés
+(#694). Le bloc remplace les formes une à une seulement s'il coûte moins tel qu'écrit (moins de
+cycles, ou autant et moins d'uops) ; sinon chaque ligne garde sa forme, et sa note. Le bloc
+est explicite : `@opt(extract)` seul ne change pas, ni son assembleur.
+
+La note donne le bloc avant et après, une ligne par affectation, le coût tel qu'écrit et la
+contrainte serrée :
+
+```
+u += x * 9 + y ; v += x * 9 + z ; i += 1     (Golden Cove)
+
+# @opt(extract) lignes 7 à 9 : le bloc choisi ensemble, 2 cycles → 1.5 cycle par tour, 6 → 6 uops (le renommage sature : 9 instructions pour 6 par cycle)
+# @opt(extract)   - u += x * 9 + y
+# @opt(extract)   - v += x * 9 + z
+# @opt(extract)   - i += 1
+# @opt(extract)   + var t0: u64 = 9 * x
+# @opt(extract)   + u = u + (y + t0)
+# @opt(extract)   + v = v + (z + t0)
+# @opt(extract)   + i += 1
+```
+
+Une variable du bloc que rien ne lit après lui disparaît : les trois lignes
+`var x: u64 = a[i] ; x = x * 3 + 1 ; x = x * 3 + 1 ; var y: u64 = x * 9`, où seul `y` est lu
+ensuite, deviennent `var y: u64 = 81 * a[i] + 36` (3 → 1 cycle par tour). Les variables
+ajoutées (`t0`, `t1`…) ne prennent aucun nom de la fonction.
+
 ### `cpu-lang profile` : les cycles du programme réel, boucle par boucle
 
 `bench` mesure une boucle avec ses `@data`. `profile` exécute le programme entier, avec ses
@@ -8564,7 +8594,8 @@ src/cpu_lang/
   entre lignes, l'ordre réécrit et vérifié par l'e-graph (#693)
 - [ ] Extraction d'un bloc de base : copies exactes et pression sur les registres (#694 ; fait :
   copies, registres, temps du solveur mesuré, la limite de 10 s tient)
-- [ ] Extraction d'un bloc de base : advise, `@opt(extract)`, choix figé (#695)
+- [ ] Extraction d'un bloc de base : advise, `@opt(extract)`, choix figé (#695 ; fait :
+  `@opt(extract(block))`)
 - [x] `advise` : trois niveaux, sûre / hypothèse (confirmée par `--apply`) / explication (ce
   que le compilateur fait déjà : la division par une constante) (#10)
 - [x] `advise`, infrastructure : alias (`alias.py` : non / peut / certain, par `noalias`, types

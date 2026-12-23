@@ -88,6 +88,60 @@ def test_the_forms_compute_the_same(tmp_path: Path, target: str) -> None:
     check(tmp_path, SOURCE.format(mark="@opt(extract)"), target)
 
 
+SHARED = """\
+fn f(x: u64, y: u64, z: u64, n: u64) -> u64 {{
+    var u: u64 = 0
+    var v: u64 = 0
+    var i: u64 = 0
+    {mark}
+    while (i < n) {{
+        u += x * 9 + y
+        v += x * 9 + z
+        i += 1
+    }}
+    return u + v
+}}
+
+test "le bloc calcule la même chose" {{
+    assert(f(1, 2, 3, 2) == 2 * (11 + 12))
+    assert(f(18446744073709551615, 7, 1, 3) == 3 * (18446744073709551615 * 9 + 7) + 3 * (18446744073709551615 * 9 + 1))
+}}
+"""
+
+
+@pytest.mark.parametrize(("target", "comment"), [("x86_64", "#"), ("aarch64", "//")])
+def test_a_block_is_chosen_together_where_it_costs_less(target: str, comment: str) -> None:
+    """extract(block) (#695): x * 9, read by two lines, computed once; the block before and after,
+    a line an assignment, and the reason."""
+    text = _text(SHARED.format(mark="@opt(extract(block))"), target)
+    notes = [line.strip().removeprefix(f"{comment} @opt(extract) ") for line in text.splitlines() if "@opt(" in line]
+    assert notes[0].startswith("lignes 7 à 9 : le bloc choisi ensemble, ") and "par tour" in notes[0], notes
+    assert notes[1:4] == ["  - u += x * 9 + y", "  - v += x * 9 + z", "  - i += 1"], notes
+    shared = [n for n in notes[4:] if n.startswith("  + var t0: u64 = ")]
+    assert len(shared) == 1 and "x" in shared[0] and "9" in shared[0], notes
+    assert sum("t0" in n for n in notes[4:]) == 3, notes  # declared, read by u and by v
+
+
+def test_a_block_folds_what_the_lines_compute_one_at_a_time() -> None:
+    """The three lines of x and y: only y is read after them, the block is one value."""
+    text = _text(SOURCE.format(mark="@opt(extract(block))"))
+    notes = [line.strip().removeprefix("# @opt(extract) ") for line in text.splitlines() if "@opt(" in line]
+    assert notes[0].startswith("lignes 6 à 9 : le bloc choisi ensemble, 3 cycles → 1 cycle par tour"), notes
+    assert notes[-1] == "  + var y: u64 = 81 * a[i] + 36", notes
+
+
+@both
+def test_the_blocks_compute_the_same(tmp_path: Path, target: str) -> None:
+    check(tmp_path, SHARED.format(mark="@opt(extract(block))"), target)
+    check(tmp_path, SOURCE.format(mark="@opt(extract(block))"), target)
+
+
+def test_without_block_the_lines_are_chosen_one_at_a_time() -> None:
+    """@opt(extract) alone: each expression, as before #695; `u += ...` is not one of them."""
+    _, errors = build(SHARED.format(mark="@opt(extract)"))
+    assert errors and "aucun calcul entier" in errors[0], errors
+
+
 def test_kept_when_already_the_cheapest() -> None:
     source = "@opt(extract)\nfn f(x: u64, y: u64) -> u64 {\n    var z: u64 = x + y\n    return z\n}\n"
     text = _text(source)

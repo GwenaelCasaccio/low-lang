@@ -22,6 +22,10 @@ with or without the solver. A form read back is proven by the e-graph (the same 
 solver), and every form, frozen or just chosen, is compiled from its text (`exact`): the same
 tree either way.
 
+Basic blocks (#695), with `@opt(extract(block))`: each block of the scope (blockextract.py), its
+values chosen together, replaces the forms chosen one statement at a time only when it costs less
+as written. The note gives the block before and after, a line an assignment, and why.
+
 Refused: under overflow(check) (a form that wraps where the original traps, or the reverse),
 no computation to choose in the scope, neither a frozen choice nor a solver (uv sync --extra
 solve), a frozen form that does not read or that the equalities do not prove.
@@ -29,15 +33,16 @@ solve), a frozen form that does not read or that the equalities do not prove.
 
 from __future__ import annotations
 
+import dataclasses
 import json
 from functools import partial
 from pathlib import Path
 from typing import Any, cast
 
-from cpu_lang import egraph, extract, parser, rules
+from cpu_lang import blockextract, egraph, extract, parser, rules
 from cpu_lang import syntax as s
 from cpu_lang.optmotion import Motion, fields_changed
-from cpu_lang.optscope import Body, OptError, Scope
+from cpu_lang.optscope import Body, OptError, Scope, inner
 
 WHOLE = frozenset({"u8", "u16", "u32", "u64", "i8", "i16", "i32", "i64"})  # the equalities hold on them
 ROUNDS, LIMIT = 6, 600  # the saturation, as advise's
@@ -45,12 +50,13 @@ FORMS = 6  # the solver's best forms, recosted as written
 
 
 def extract_pass(scope: Scope, p: s.OptPass, body: Body) -> tuple[Body, str]:
-    if p.args or p.limits:
-        raise OptError("sans argument")
+    whole = [a.ident for a in p.args if isinstance(a, s.Name)] == ["block"]
+    if (p.args and not whole) or p.limits:
+        raise OptError("sans argument, ou extract(block) : les blocs de base choisis ensemble")
     m = Motion(scope, body)
     if m.checked:
         raise OptError("sous overflow(check), une autre forme peut déborder où l'originale ne déborde pas")
-    chooser = _Chooser(scope, m)
+    chooser = _Chooser(scope, m, body, blocks=whole)
     after = chooser.block(body, in_loop=False)
     if not chooser.notes:
         raise OptError("aucun calcul entier à choisir dans la portée")
@@ -105,23 +111,84 @@ class _Frozen:
 
 
 class _Chooser:
-    def __init__(self, scope: Scope, m: Motion) -> None:
+    def __init__(self, scope: Scope, m: Motion, body: Body, *, blocks: bool = False) -> None:
         self.scope, self.m, self.ua = scope, m, uarch_of(scope)
         self.notes: list[str] = []
         self.chosen: dict[str, tuple[object, str]] = {}  # text and carried -> the form, why
         f = scope.f
         where = str(Path(f.source).with_suffix(".choices")) if f.module and f.source else scope.module.choices
         self.frozen = _Frozen(where, f"{scope.target.name} {self.ua.key}")
+        whole = dataclasses.replace(f, body=scope.placed(body))  # the blocks see the whole function
+        mine = {id(n) for n in _statements(body)}
+        self.blocks = {
+            id(b.statements[0]): b
+            for b in (blockextract.blocks(whole, scope.module) if blocks else [])
+            if all(id(st) in mine for st in b.statements)
+        }
 
     def block(self, stmts: Body, *, in_loop: bool) -> Body:
         out: list[s.Stmt] = []
-        for st in stmts:
+        k = 0
+        while k < len(stmts):
+            st = stmts[k]
+            run = self.blocks.get(id(st))
+            if run is not None and tuple(stmts[k : k + len(run.statements)]) == run.statements:
+                out += self.basic_block(run, in_loop=in_loop)
+                k += len(run.statements)
+                continue
             if isinstance(st, (s.Assign, s.VarDecl)) and (new := self.statement(st, in_loop=in_loop)) is not None:
                 out.append(new)
             else:
                 inside = partial(self.block, in_loop=in_loop or isinstance(st, s.Loop))
                 out.append(fields_changed(st, inside))
+            k += 1
         return tuple(out)
+
+    def basic_block(self, run: blockextract.Block, *, in_loop: bool) -> list[s.Stmt]:
+        """A basic block (#695): each statement's form first, as without blocks; the block's
+        forms chosen together instead only when they cost less as written (a value two lines
+        read computed once, the registers counted). Said either way."""
+        notes, self.notes = self.notes, []
+        alone = [
+            (self.statement(st, in_loop=in_loop) if isinstance(st, (s.Assign, s.VarDecl)) else None) or st
+            for st in run.statements
+        ]
+        each, self.notes = self.notes, notes
+        module, ua = self.scope.module, self.ua
+        found = self.block_forms(run)
+        if found is not None:
+            text, why = found
+            mine = blockextract.cost(run, module, ua, [blockextract.text_of(st) for st in alone])
+            together = blockextract.cost(run, module, ua, text)
+            if (together.cycles, together.uops) < (mine.cycles - 1e-9, mine.uops) or (
+                abs(together.cycles - mine.cycles) < 1e-9 and together.uops < mine.uops
+            ):
+                first, last = run.lines
+                before = blockextract.cost(run, module, ua, [blockextract.text_of(st) for st in run.statements])
+                self.notes.append(
+                    f"lignes {first} à {last} : le bloc choisi ensemble, {extract.cycles_text(before.cycles)} → "
+                    f"{extract.cycles_text(together.cycles)} par tour, {before.uops} → {together.uops} uops ({why})"
+                )
+                self.notes += [f"  - {blockextract.text_of(st)}" for st in run.statements]
+                self.notes += [f"  + {line}" for line in text]
+                new = blockextract.parse(text)
+                self.scope.names |= {st.name for st in new if isinstance(st, s.VarDecl)}
+                return [dataclasses.replace(st, line=min(first + k, last)) for k, st in enumerate(new)]
+        self.notes += each
+        return alone
+
+    def block_forms(self, run: blockextract.Block) -> tuple[list[str], str] | None:
+        """The block's forms chosen together and why, cheaper as written than the block; None
+        when none is, or without a solver."""
+        try:
+            found = blockextract.rewrite(run, self.scope.module, self.ua)
+        except extract.SolverMissingError:
+            return None
+        if not found:
+            return None
+        best = found[0]
+        proven = "" if best.choice.proven else ", limite de temps : la meilleure trouvée"
+        return best.text, f"{best.choice.explanation or best.after.explanation}{proven}"
 
     def statement(self, st: s.Assign | s.VarDecl, *, in_loop: bool) -> s.Stmt | None:
         value = st.value if isinstance(st, s.Assign) else st.init
@@ -231,4 +298,14 @@ def _nodes(e: object) -> list[object]:
     _, kids = egraph.operation(e)
     for kid in kids:
         out += _nodes(kid)
+    return out
+
+
+def _statements(body: Body) -> list[s.Stmt]:
+    """The statements of body, those of the bodies inside it too."""
+    out: list[s.Stmt] = []
+    for st in body:
+        out.append(st)
+        for b in inner(st):
+            out += _statements(b)
     return out
