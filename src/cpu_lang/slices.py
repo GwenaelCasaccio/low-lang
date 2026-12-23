@@ -82,10 +82,13 @@ def rewrite(module: s.Module) -> s.Module:
     structs = {st.name: dict(st.fields) for st in module.structs}
     arrays = {g.name: (g.kind, g.count if g.count is not None else g.size) for g in module.globals if g.count or g.size}
     arrays[iterators.PERMUTATIONS] = ("i32", 2048)
-    for f in module.externs:
-        for p in f.params:
-            if p.length is not None or p.where:
-                raise SliceError(f"{f.name} : {p.name} raffiné : un appelant en C ne le prouverait pas", p.line)
+    for f in module.externs:  # its preconditions are proven by its callers here, as any (#696)
+        if f.ret_where and f.ret is not None and f.ret.startswith("ptr<") and sized(f) is None:
+            what = f"{f.name} -> {f.ret_name}: {{ {' && '.join(map(str, f.ret_where))} }}"
+            raise SliceError(f"{what} : sur un pointeur, seulement {f.ret_name}.len == n, ses éléments", f.line)
+        if f.ret_where and f.ret is not None and not f.ret.startswith("ptr<") and f.ret not in refine.UNSIGNED:
+            what = f"{f.name} -> {f.ret_name}: {{ {' && '.join(map(str, f.ret_where))} }}"
+            raise SliceError(f"{what} : un raffinement porte sur un entier non signé, pas {f.ret}", f.line)
     functions = [_Fn(f, sigs, arrays, structs).function() for f in module.functions]
     externs = [replace(f, params=_params(f), ret=_ret(f)) for f in module.externs]
     tests = [replace(t, body=_Fn(_as_function(t), sigs, arrays, structs).body()) for t in module.tests]

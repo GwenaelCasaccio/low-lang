@@ -776,17 +776,22 @@ class _ToSyntax(Transformer[Token, s.Module]):
         return _HotAttr(tuple(str(t) for t in ch))
 
     def extern_decl(self, meta: Meta, ch: list[Any]) -> _Extern:
-        name, *params = ch
+        trusted, name, *params = ch  # @trusted("why") extern fn: its result's contract admitted (#696)
         ret = params.pop() if params and isinstance(params[-1], _RetType) else None
-        if ret is not None and ret.where:
+        if ret is not None and ret.where and trusted is None:
             what = f"{name} -> {ret.name}: {{ ... }}"
-            raise ParseError(f"{what} : un résultat raffiné se prouve à chaque return, il faut un corps",
+            raise ParseError(f"{what} : un résultat raffiné se prouve à chaque return, il faut un corps "
+                             "(ou @trusted(\"raison\") devant un extern : le contrat est admis)",
                              meta.line, meta.column)  # fmt: skip
         variadic = bool(params) and isinstance(params[-1], _Variadic)
         if variadic:
             params.pop()
         fixed = tuple(p for p in params if p is not None)
-        fn = s.Function(str(name), fixed, (), meta.line, ret=ret.kind if ret else None, extern=True, variadic=variadic)
+        fn = s.Function(
+            str(name), fixed, (), meta.line, ret=ret.kind if ret else None, extern=True, variadic=variadic,
+            trusted=trusted.reason if trusted is not None else None,
+            ret_where=ret.where if ret is not None else (), ret_name=ret.name if ret is not None else None,
+        )  # fmt: skip
         return _Extern(fn)
 
     def variadic(self, meta: Meta, ch: list[Any]) -> _Variadic:
