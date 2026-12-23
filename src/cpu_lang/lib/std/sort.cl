@@ -289,25 +289,25 @@ fn _radix(comptime K: type, a: ptr<K>, n: u64, tmp: ptr<K>, order: u64) {
 // --- par une comparaison --------------------------------------------------------------------
 
 // Tri par tas : jamais plus de n log n, le recours quand les pivots tombent mal
-fn _heapsort(comptime T: type, a: ptr<T>, n: u64, comptime less: fn(T, T) -> bool) {
+fn _heapsort(comptime T: type, a: ptr<T> { a.len >= n }, n: u64, comptime less: fn(T, T) -> bool) {
     var start: u64 = n / 2
     var end: u64 = n
     while (end > 1) {
         var x: T
         if (start > 0) {
             start -= 1
-            unsafe { x = a[start] }
+            x = a[start]
         } else {
             end -= 1
-            unsafe { x = a[end] }
-            unsafe { a[end] = a[0] }
+            x = a[end]
+            a[end] = a[0]
         }
         var hole: u64 = start
         var child: u64 = hole * 2 + 1
         while (child < end) {
-            unsafe { var c: T = a[child] }
+            var c: T = a[child]
             if (child + 1 < end) {
-                unsafe { var d: T = a[child + 1] }
+                var d: T = a[child + 1]
                 if (less(c, d)) {
                     c = d
                     child += 1
@@ -316,11 +316,11 @@ fn _heapsort(comptime T: type, a: ptr<T>, n: u64, comptime less: fn(T, T) -> boo
             if (!less(x, c)) {
                 break
             }
-            unsafe { a[hole] = c }
+            a[hole] = c
             hole = child
             child = hole * 2 + 1
         }
-        unsafe { a[hole] = x }
+        a[hole] = x
     }
 }
 
@@ -352,36 +352,36 @@ fn _sort3(comptime T: type, a: ptr<T>, i: u64, j: u64, k: u64, comptime less: fn
 
 // Le pivot est a[0]. Rend sa place : avant elle, ce qui est plus petit. Aucun branchement ne
 // dépend des éléments : chacun est échangé, et la frontière avance de 0 ou 1 (Lomuto)
-fn _partition(comptime T: type, a: ptr<T>, n: u64, comptime less: fn(T, T) -> bool) -> u64 {
+fn _partition(comptime T: type, a: ptr<T> { a.len >= n }, n: u64, comptime less: fn(T, T) -> bool) -> u64 {
     var pivot: T = a[0]
     var edge: u64 = 1
     var i: u64 = 1
     while (i < n) {
-        unsafe { var x: T = a[i] }
-        unsafe { var y: T = a[edge] }
-        unsafe { a[edge] = x }
-        unsafe { a[i] = y }
+        var x: T = a[i]
+        var y: T = a[edge]
+        a[edge] = x
+        a[i] = y
         var c: bool = less(x, pivot)
         edge += u64(c)
         i += 1
     }
     edge -= 1
-    unsafe { a[0] = a[edge] }
-    unsafe { a[edge] = pivot }
+    a[0] = a[edge]
+    a[edge] = pivot
     return edge
 }
 
 // De même, ce qui n'est pas plus grand que a[0] : ses égaux, quand rien n'est plus petit.
 // Rend combien il y en a
-fn _partition_equal(comptime T: type, a: ptr<T>, n: u64, comptime less: fn(T, T) -> bool) -> u64 {
+fn _partition_equal(comptime T: type, a: ptr<T> { a.len >= n }, n: u64, comptime less: fn(T, T) -> bool) -> u64 {
     var pivot: T = a[0]
     var edge: u64 = 1
     var i: u64 = 1
     while (i < n) {
-        unsafe { var x: T = a[i] }
-        unsafe { var y: T = a[edge] }
-        unsafe { a[edge] = x }
-        unsafe { a[i] = y }
+        var x: T = a[i]
+        var y: T = a[edge]
+        a[edge] = x
+        a[i] = y
         var c: bool = less(pivot, x)
         edge += 1 - u64(c)
         i += 1
@@ -394,7 +394,7 @@ fn _partition_equal(comptime T: type, a: ptr<T>, n: u64, comptime less: fn(T, T)
 fn _quick(comptime T: type, a: ptr<T>, n: u64, bad: u64, before: u64, comptime less: fn(T, T) -> bool) {
     while (n > 24) {
         if (bad == 0) {
-            _heapsort(T, a, n, less)
+            unsafe { _heapsort(T, a, n, less) }
             return
         }
         var mid: u64 = n / 2
@@ -413,13 +413,13 @@ fn _quick(comptime T: type, a: ptr<T>, n: u64, bad: u64, before: u64, comptime l
             unsafe { var last: ptr<T> = ptr<T>(u64(a) - size_of(T)) }
             var p: T = last[0]
             if (!less(p, pivot)) {
-                var same: u64 = _partition_equal(T, a, n, less)
+                unsafe { var same: u64 = _partition_equal(T, a, n, less) }
                 unsafe { a = &a[same] }
                 n -= same
                 continue
             }
         }
-        var left: u64 = _partition(T, a, n, less)
+        unsafe { var left: u64 = _partition(T, a, n, less) }
         var right: u64 = n - left - 1
         var few: u64 = n >> 3
         if (left < few || right < few) {
