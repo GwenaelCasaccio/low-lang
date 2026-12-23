@@ -14,7 +14,7 @@
 // bits d'un f64 tomberaient sinon toutes dans le même groupe.
 // Octets : hash_bytes (wyhash), 48 octets par tour. str_hash (std.str) reste FNV-1a.
 import std.str
-
+@safety(ptr)
 interface Hash {
     fn hash(k: Self) -> u64
     fn eq(a: Self, b: Self) -> bool
@@ -214,17 +214,17 @@ fn _hash_long(p: ptr<u8>, n: u64) -> u64 {
     @expect(gracemont: cycles_per_iter <= 12.5)
     @expect(neoverse_n2: cycles_per_iter <= 6.5)
     while (i + 48 <= n) {
-        q = ptr<u64>(&p[i])
+        unsafe { q = ptr<u64>(&p[i]) }
         x = q[0] ^ w1
-        seed = seed ^ q[1]
+        unsafe { seed = seed ^ q[1] }
         h = mulhi(seed, x)
         seed = (seed * x) ^ h
-        x = q[2] ^ w2
-        c = c ^ q[3]
+        unsafe { x = q[2] ^ w2 }
+        unsafe { c = c ^ q[3] }
         h = mulhi(c, x)
         c = (c * x) ^ h
-        x = q[4] ^ w3
-        d = d ^ q[5]
+        unsafe { x = q[4] ^ w3 }
+        unsafe { d = d ^ q[5] }
         h = mulhi(d, x)
         d = (d * x) ^ h
         i += 48
@@ -239,15 +239,15 @@ fn _hash_rest(p: ptr<u8>, n: u64, seed: u64, i: u64) -> u64 {
     var h: u64
     var q: ptr<u64>
     while (i + 16 < n) {
-        q = ptr<u64>(&p[i])
+        unsafe { q = ptr<u64>(&p[i]) }
         x = q[0] ^ _WY1
-        seed = seed ^ q[1]
+        unsafe { seed = seed ^ q[1] }
         h = mulhi(seed, x)
         seed = (seed * x) ^ h
         i += 16
     }
-    q = ptr<u64>(&p[n])
-    var r: u64 = _hash_end(q[-2], q[-1], seed, n)
+    unsafe { q = ptr<u64>(&p[n]) }
+    unsafe { var r: u64 = _hash_end(q[-2], q[-1], seed, n) }
     return r
 }
 

@@ -4089,7 +4089,8 @@ $ cpu-lang check examples/unsafe.cl
 Une seule instruction tient aussi sur sa ligne : `unsafe { p[i] = 0 }`, `unsafe { s += p[i] }`,
 `unsafe { var q: ptr<u8> = ptr<u8>(a) }` (la variable reste visible après, un bloc ne crée pas
 de portée), `unsafe { munmap(ptr<u8>(a), n) }`, `unsafe { return q[i] }` ou
-`unsafe { return (ptr<u8>(a), n) }`. Aucune ligne ne bouge : la std passe ainsi sous `unsafe`
+`unsafe { return (ptr<u8>(a), n) }`, et dans une expression : `while (unsafe { s[n] } != 0)`,
+`if (unsafe { mprotect(ptr<u8>(a), n, 0) } != 0)`. Aucune ligne ne bouge : la std passe ainsi sous `unsafe`
 (étape 3) sans décaler les numéros de ligne cités dans l'assembleur et les messages.
 
 **Un pointeur d'origine connue n'est pas brut** (#696, étape 2). Avec `var p: ptr<T> = &a[k]`
@@ -8162,7 +8163,8 @@ src/cpu_lang/
 - [x] Bloc de taille connue : `-> r: ptr<T> { r.len == n }` admis sous `@trusted`, dit
   d'`alloc_or_exit` ; `p[i]`, `slice(&p[k], m)` vérifiés contre `n` sous `bounds(check)` ;
   `var s = slice(p, n)` donne `s.len == n` (#696)
-- [x] `unsafe { stmt }` sur une ligne ; std.rand, std.arena, std.task et std.file sous
+- [x] `unsafe { stmt }` sur une ligne, `unsafe { e }` dans une expression ; std.rand,
+  std.arena, std.task, std.file, std.num, std.sstack, std.str, std.hash et std.utf8 sous
   `@safety(ptr)`, chaque opération brute dans `unsafe` (#696, étape 3)
 - [x] `@unsafe` contagieux (un appel est une opération brute), `@trusted("raison")` : opérations
   brutes admises, raison listée par `check` (#696)

@@ -18,7 +18,7 @@
 // cycles par octet sur Golden Cove, 6 sur Gracemont ; rien ne commence avant l'octet
 // précédent) ; str_eq et str_find par leurs branchements et leurs chargements (environ 1
 // octet par cycle).
-
+@safety(ptr)
 import std.arena
 import std.num
 
@@ -26,7 +26,7 @@ import std.num
 @data(s = const(1))
 fn str_len(s: ptr<u8>) -> u64 {
     var n: u64 = 0
-    while (s[n] != 0) {
+    while (unsafe { s[n] } != 0) {
         n += 1
     }
     return n
@@ -93,11 +93,11 @@ fn str_copy(ar: ptr<Arena>, s: slice<u8>) -> Option<slice<u8>> {
     var out: ptr<u8> = o.Some
     var i: u64 = 0
     while (i < s.len) {
-        out[i] = s[i]
+        unsafe { out[i] = s[i] }
         i += 1
     }
-    out[s.len] = 0
-    return Option.Some(slice(out, s.len))
+    unsafe { out[s.len] = 0 }
+    unsafe { return Option.Some(slice(out, s.len)) }
 }
 
 // a puis b, dans l'arène, suivis d'un 0 ; longueur a.len + b.len ; None : arène pleine
@@ -109,18 +109,18 @@ fn str_concat(ar: ptr<Arena>, a: slice<u8>, b: slice<u8>) -> Option<slice<u8>> {
     var out: ptr<u8> = o.Some
     var i: u64 = 0
     while (i < a.len) {
-        out[i] = a[i]
+        unsafe { out[i] = a[i] }
         i += 1
     }
     var tail: ptr<u8> = out
     tail += a.len                             // une adresse x86 n'a qu'un index : out[a.len + j] non
     var j: u64 = 0
     while (j < b.len) {
-        tail[j] = b[j]
+        unsafe { tail[j] = b[j] }
         j += 1
     }
-    tail[b.len] = 0
-    return Option.Some(slice(out, a.len + b.len))
+    unsafe { tail[b.len] = 0 }
+    unsafe { return Option.Some(slice(out, a.len + b.len)) }
 }
 
 // x en décimal, dans l'arène, suivi d'un 0 ; None : arène pleine

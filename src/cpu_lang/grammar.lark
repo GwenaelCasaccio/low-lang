@@ -293,6 +293,7 @@ AUGOP.3: "+=" | "-=" | "*=" | "/=" | "%=" | "&=" | "|=" | "^=" | "<<=" | ">>="
 ?product: atom | product MULOP atom -> binop_add
 MULOP: "*" | "/" | "%"
 ?atom: NAME                         -> name
+     | "unsafe" "{" expr "}"        -> unsafe_expr  // while (unsafe { s[n] } != 0): its line, on purpose (#696)
      | INT                          -> imm
      | "-" INT                      -> neg_imm
      | FLOAT                        -> float_lit    // 0.5: a constant in .rodata

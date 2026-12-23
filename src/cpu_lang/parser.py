@@ -917,6 +917,11 @@ class _ToSyntax(Transformer[Token, s.Module]):
         made = self.return_tuple(meta, ch)
         return made if isinstance(made, list) else [made]
 
+    def unsafe_expr(self, meta: Meta, ch: list[Any]) -> Any:
+        """`unsafe { s[n] }` in an expression (a condition): its line is an unsafe block (#696)."""
+        self.__dict__.setdefault("unsafe", []).append((meta.line, meta.line))
+        return ch[0]
+
     def _unsafe_blocks(self, meta: Meta) -> tuple[tuple[int, int], ...]:
         """The unsafe { } blocks read since the start of this function, taken out of the pending list."""
         pending: list[tuple[int, int]] = self.__dict__.get("unsafe", [])

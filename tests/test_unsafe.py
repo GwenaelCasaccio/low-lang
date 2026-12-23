@@ -381,8 +381,17 @@ def test_the_std_modules_under_safety_have_no_raw_operation_left() -> None:
     migrated = [p for p in sorted(lib.glob("*.cl")) if "\n@safety(ptr)\n" in p.read_text()]
     assert {p.stem for p in migrated} >= {"rand", "arena", "task", "file"}
     for path in migrated:
-        module = parser.parse(path.read_text(), base=path.parent)
-        left = [
-            (f.name, line, text) for f in module.functions if f.module is None for line, text, safe in f.raw if not safe
-        ]
-        assert left == [], path.name
+        for head in ("", "target aarch64\n"):  # each variant (fn ... for aarch64) of the module
+            module = parser.parse(head + path.read_text(), base=path.parent)
+            own = [f for f in module.functions if f.module is None]
+            left = [(f.name, line, text) for f in own for line, text, safe in f.raw if not safe]
+            assert left == [], (path.name, head)
+
+
+def test_an_unsafe_expression_fits_in_a_condition() -> None:
+    """`while (unsafe { s[n] } != 0)`: a raw operation in a condition, on its line (#696, step 3)."""
+    source = "@safety(ptr)\nfn f(s: ptr<u8>) -> u64 {\n    var n: u64 = 0\n    while (unsafe { s[n] } != 0) {\n"
+    source += "        n += 1\n    }\n    return n\n}\n"
+    f = parser.parse(source).functions[0]
+    assert f.unsafe_blocks == ((4, 4),)
+    assert [(line, safe) for line, _, safe in f.raw] == [(4, True)]
