@@ -105,6 +105,11 @@ class _UnsafeAttr:
 
 
 @dataclass(frozen=True)
+class _TrustedAttr:
+    reason: str
+
+
+@dataclass(frozen=True)
 class _Safety:
     line: int
 
@@ -615,6 +620,7 @@ class _ToSyntax(Transformer[Token, s.Module]):
         align_loops: int | None = None
         same_as: str | None = None
         entry = unsafe = False
+        trusted: str | None = None
         attrs = (
             _DataAttr,
             _OverflowAttr,
@@ -627,6 +633,7 @@ class _ToSyntax(Transformer[Token, s.Module]):
             _EntryAttr,
             _OptAttr,
             _UnsafeAttr,
+            _TrustedAttr,
             s.Expect,
         )
         while ch and isinstance(ch[0], attrs):  # either order
@@ -638,6 +645,8 @@ class _ToSyntax(Transformer[Token, s.Module]):
                 entry = True
             elif isinstance(ch[0], _UnsafeAttr):
                 unsafe = True
+            elif isinstance(ch[0], _TrustedAttr):
+                trusted = ch[0].reason
             elif isinstance(ch[0], _SameAttr):
                 if same_as is not None:
                     raise ParseError(f"@same_as({ch[0].name}) : une seule référence par fonction", meta.line, 1)
@@ -719,6 +728,7 @@ class _ToSyntax(Transformer[Token, s.Module]):
             ret_where=ret.where if ret is not None else (),
             ret_name=ret.name if ret is not None else None,
             unsafe=unsafe,
+            trusted=trusted,
             unsafe_blocks=self._unsafe_blocks(meta),
         )
 
@@ -739,6 +749,12 @@ class _ToSyntax(Transformer[Token, s.Module]):
 
     def unsafe_attr(self, meta: Meta, ch: list[Token]) -> _UnsafeAttr:
         return _UnsafeAttr()
+
+    def trusted_attr(self, meta: Meta, ch: list[Token]) -> _TrustedAttr:
+        reason = self.ginit_str(meta, ch).strip()
+        if not reason:
+            raise ParseError('@trusted("") : écris pourquoi on peut lui faire confiance', meta.line, 1)
+        return _TrustedAttr(reason)
 
     def safety_decl(self, meta: Meta, ch: list[Token]) -> _Safety:
         if str(ch[0]) != "ptr":

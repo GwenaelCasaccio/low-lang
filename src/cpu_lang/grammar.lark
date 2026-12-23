@@ -87,7 +87,7 @@ target_decl: "target" NAME ("uarch" NAME)? _NL
          | "uarch" NAME _NL -> uarch_decl   // the core simulated, the instruction set left open
 
 // the expects first share the prefix of struct_decl and schedule (LALR): after a @data, any order
-function: expect* ((data_attr | overflow_attr | bounds_attr | hot_attr | inline_attr | align_attr | same_attr | entry_attr | comptime_attr | opt_attr | unsafe_attr) (data_attr | overflow_attr | bounds_attr | hot_attr | inline_attr | align_attr | same_attr | entry_attr | comptime_attr | opt_attr | unsafe_attr | expect)*)? [GEN | ASYNC] "fn" NAME "(" [param ("," param)*] ")" ret_type? variant_for? block _NL
+function: expect* ((data_attr | overflow_attr | bounds_attr | hot_attr | inline_attr | align_attr | same_attr | entry_attr | comptime_attr | opt_attr | unsafe_attr | trusted_attr) (data_attr | overflow_attr | bounds_attr | hot_attr | inline_attr | align_attr | same_attr | entry_attr | comptime_attr | opt_attr | unsafe_attr | trusted_attr | expect)*)? [GEN | ASYNC] "fn" NAME "(" [param ("," param)*] ")" ret_type? variant_for? block _NL
 // fn crc(...) -> u32 for x86_64 { }: a variant, kept only when compiling for that instruction set or
 // core (schedule dot_best = dot(U = 6) for golden_cove too); a definition without `for`: the others
 variant_for: "for" NAME ("," NAME)*
@@ -99,6 +99,8 @@ inline_attr: "@inline" _NL
 comptime_attr: "@comptime" _NL
 // @unsafe fn: its raw pointer operations (p[i] on a ptr<T>, &p[k], ptr<T>(u64)) are written on purpose (unsafes.py, #696)
 unsafe_attr: "@unsafe" _NL
+// @trusted("why"): its raw pointer operations are admitted, the reason listed; its callers need no unsafe (#696)
+trusted_attr: "@trusted" "(" STRING ")" _NL
 // @opt(sroa(it), try(licm)): passes run on the function, on the loop that follows or on the block
 // opt(...) { }, in the order written; nothing else runs them (opt.py)
 opt_attr: "@opt" "(" opt_pass ("," opt_pass)* ")" _NL
