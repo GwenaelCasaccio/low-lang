@@ -66,16 +66,17 @@ def test_the_lock_free_stack_frees_nothing_still_read(target: str) -> None:
 
 @needs_cc
 def test_freeing_at_once_is_caught(tmp_path: Path) -> None:
-    """The example's check has teeth: freed as soon as popped, a thread reads a poisoned link."""
+    """The example's check has teeth: freed as soon as popped, a thread reads a poisoned node.
+    Not left to the scheduler (four threads that may never overlap): in the stalled-thread test,
+    the stalled thread protects its node and says `ready`, the runner pops it then and frees it
+    at once, and the stalled thread reads it only after `stop`, so always after the free."""
     source = EXAMPLE.read_text()
     assert source.count(RETIRE) == 1
     path = tmp_path / "at_once.cl"
     path.write_text(source.replace(RETIRE, AT_ONCE))
-    for _ in range(3):  # threads that never overlap would hide it; three runs make that unlikely
-        outcomes, _, _ = testing.run(path, target="x86_64")
-        if not outcomes[0].ok:
-            return
-    pytest.fail("trois exécutions sans nœud empoisonné lu")
+    outcomes, _, _ = testing.run(path, target="x86_64")
+    (stalled,) = [o for o in outcomes if o.name.startswith("un thread arrêté")]
+    assert not stalled.ok and "assert(s.poisoned == 0)" in stalled.detail, stalled
 
 
 def _races(source: str) -> mpmd.ScopeCheck:
