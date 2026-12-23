@@ -43,6 +43,8 @@ from cpu_lang.uarch.model import Uarch
 
 WHOLE = frozenset({"u8", "u16", "u32", "u64", "i8", "i16", "i32", "i64"})  # the equalities hold on them
 WIDTH = {k: 64 if k.endswith("64") else 32 for k in WHOLE}  # the registers they are computed in
+REGISTERS = {"x86_64": 14, "aarch64": 24}  # general registers a value can take, one kept to evaluate a statement
+PADDED = ("total", "counter", "bound")  # the variables compiled_loop's function has of its own
 UPDATES = frozenset({"+", "-", "*", "&", "|", "^", "<<", ">>"})  # `v op= e`: v = v op e
 ROUNDS, LIMIT = 6, 1200  # the saturation of a block: more nodes than an expression's
 LOOPS = (s.Loop, s.For, s.While)
@@ -137,9 +139,18 @@ def rewrite(
     classes = [c for r in roots for c in r.classes()]
     chains = [(r.name, r.cls) for r in roots if r.kind == "var" and block.in_loop and r.name in built.read_first]
     into: list[str | None] = [x for r in roots for x in ([r.name] if r.kind == "var" else [extract.ADDRESS, None])]
-    found = extract.extract_block(g, classes, ua, 2 * k, chains=chains, into=into, seconds=seconds)
     kinds = Kinds(module, block.function.body, block.function.params)
-    before = _cost([_text(st) for st in block.statements], ua, block, kinds, live)
+    around = _around(block, kinds, built)
+    pressure = extract.Pressure(
+        positions=tuple(r.position for r in roots for _ in r.classes()),
+        lines=tuple(st.line for st in block.statements),
+        live=len(around) + len(_held_before(block, built)),
+        declared=tuple(r.position for r in roots if r.declared),
+        registers=REGISTERS[ua.isa],
+    )
+    found = extract.extract_block(g, classes, ua, 2 * k, chains=chains, into=into, pressure=pressure, seconds=seconds)
+    pads = max(0, len(around) - len(PADDED))
+    before = _cost([_text(st) for st in block.statements], ua, block, kinds, live, pads)
     out: list[Rewritten] = []
     for choice in found.choices:
         try:
@@ -150,7 +161,7 @@ def rewrite(
             if strict:  # the tests: a schedule that changes a value is a bug of ours
                 raise AssertionError(f"{block.lines} : {text}")
             continue  # never a schedule that changes a value
-        after = _cost(text, ua, block, kinds, live)
+        after = _cost(text, ua, block, kinds, live, pads)
         if not _cheaper(after, before):
             continue
         declared = {st.name for st in block.statements if isinstance(st, s.VarDecl)}
@@ -488,18 +499,22 @@ def _parse(text: list[str]) -> tuple[s.Stmt, ...]:
     return module.functions[0].body
 
 
-def _cost(text: list[str], ua: Uarch, block: Block, kinds: Kinds, live: set[str]) -> extract.Choice:
+def _cost(  # noqa: PLR0917 (the block's terms, each named)
+    text: list[str], ua: Uarch, block: Block, kinds: Kinds, live: set[str], pads: int = 0
+) -> extract.Choice:
     """The cost as written of statements: the ports of each value's operations
     (extract.tree_costs, the variables in registers, what a line repeats computed again); on
     x86 the instructions and the copies of the statements compiled in a loop
-    (extract.assembly_lines), else the copies extract.copies_of counts."""
+    (extract.compiled_loop), else the copies extract.copies_of counts. pads: as many variables
+    read in the loop after them, the function's live around the block: the stack accesses
+    (spills) the statements add to the loop are reloads, a load each."""
     body = _parse(text)
     costs: list[extract.NodeCost] = []
     for st in body:
         for e in _values(st, ua):
             costs += extract.tree_costs(e, ua, copies=False)
     slots = sum(c.slots for c in costs)
-    copies = 0
+    copies = reloads = 0
     if ua.isa != "aarch64":
         declared = {st.name for st in body if isinstance(st, s.VarDecl)}
         params = _params(body, block.kind, kinds, declared)
@@ -510,18 +525,83 @@ def _cost(text: list[str], ua: Uarch, block: Block, kinds: Kinds, live: set[str]
                 | declared
             )
         )
-        compiled = extract.assembly_lines(text, params, used, block.kind)
-        if compiled is not None:
+        hot = tuple(next(v for k in itertools.count() if (v := f"pad{k}_{j}") not in params) for j in range(pads))
+        loop = extract.compiled_loop(text, params | dict.fromkeys(hot, "u64"), used, block.kind, hot)
+        bare = extract.compiled_loop([], dict.fromkeys(hot, "u64"), [], block.kind, hot) if pads else []
+        if loop is not None and bare is not None:
+            last = extract.LOOP_FIRST + len(text)
+            compiled = [x for x in loop if x.line < last]
             slots = len(compiled)  # a load folded into its user (add r, [m]) is one instruction
             copies = sum(1 for x in compiled if extract.is_copy(x, WIDTH[block.kind]))
+            reloads = max(0, sum(map(extract.is_reload, loop)) - sum(map(extract.is_reload, bare)))
+            slots += reloads - sum(map(extract.is_reload, compiled))  # those on its lines are counted
         else:
             copies = sum(extract.copies_of(*_into(st)) for st in body)
             slots += copies
         costs += [extract._copy(ua)] * copies
+        costs += [extract.NodeCost((ua.load_ports,), ua.load_latency_gpr, "reload")] * reloads
     ports, saturated, load = extract.port_pressure(costs)
     cycles, bounds = extract._bounds(ua, ports, saturated, load, None, 0, None, None, slots)
+    if reloads:
+        bounds = (*bounds, extract.Bound("registres", f"les registres débordent : {reloads} accès à la pile par tour"))
     uops = sum(len(c.uops) for c in costs)
-    return extract.Choice(None, {}, cycles, uops, saturated, load, ports, None, 0, bounds, slots=slots, copies=copies)
+    return extract.Choice(
+        None, {}, cycles, uops, saturated, load, ports, None, 0, bounds, slots=slots, copies=copies, reloads=reloads
+    )
+
+
+def _around(block: Block, kinds: Kinds, built: _Builder) -> list[str]:
+    """The function's variables live through the block, in registers, besides its own: defined
+    before it (a parameter, a declaration above) and read after it, or anywhere in the loop
+    around it (the next turn)."""
+    f = block.function
+    first = block.statements[0]
+    inside = set(map(id, block.statements))
+    region: object = _enclosing(f.body, first)
+    if region is None:  # straight code: what comes after
+        region = [n for n in _walk(f.body) if isinstance(getattr(n, "line", None), int) and n.line > block.lines[1]]  # type: ignore[attr-defined]
+    read: set[str] = set()
+    stack: list[object] = [region]
+    while stack:
+        n = stack.pop()
+        if id(n) in inside:
+            continue
+        if isinstance(n, s.Name):
+            read.add(n.ident)
+        elif isinstance(n, s.Index):
+            read.add(n.base)
+        if isinstance(n, tuple | list):
+            stack.extend(n)
+        elif dataclasses.is_dataclass(n) and not isinstance(n, type):
+            stack.extend(getattr(n, fl.name) for fl in dataclasses.fields(n))
+    before = {p.name for p in f.params} | {
+        d.name for d in _walk(f.body) if isinstance(d, s.VarDecl) and d.line < first.line and id(d) not in inside
+    }
+    own = {n.ident for n in _walk(block.statements) if isinstance(n, s.Name)}
+    own |= {n.base for n in _walk(block.statements) if isinstance(n, s.Index)}
+    gpr = {v for v in before if (kinds.vars.get(v) or "") in WHOLE or (kinds.vars.get(v) or "").startswith("ptr<")}
+    return sorted((read & gpr) - own - set(built.constants))
+
+
+def _held_before(block: Block, built: _Builder) -> set[str]:
+    """The block's own variables that exist before it (read or written there), in registers:
+    not those it declares, not the constants."""
+    declared = {st.name for st in block.statements if isinstance(st, s.VarDecl)}
+    own = {n.ident for n in _walk(block.statements) if isinstance(n, s.Name)}
+    own |= {n.base for n in _walk(block.statements) if isinstance(n, s.Index)}
+    return own - declared - set(built.constants)
+
+
+def _enclosing(body: tuple[s.Stmt, ...], target: s.Stmt, loop: s.Stmt | None = None) -> s.Stmt | None:
+    """The innermost loop whose body holds target, None if none does."""
+    for st in body:
+        for inner, _ in _bodies(st):
+            here = st if isinstance(st, LOOPS) else loop
+            if any(x is target for x in inner):
+                return here
+            if (found := _enclosing(inner, target, here)) is not None:
+                return found
+    return None
 
 
 def _params(body: tuple[s.Stmt, ...], kind: str, kinds: Kinds, declared: set[str]) -> dict[str, str]:

@@ -101,6 +101,7 @@ class Choice:
     slots: int = 0  # its instructions, copies included: the front end renames issue_width a cycle
     copies: int = 0  # the `mov r, r` among them (x86: two-operand arithmetic)
     modeled: int = 0  # the copies the integer program counted (_copies): the same, but for a form computed twice
+    reloads: int = 0  # the stack accesses (spills) it adds, as written (blockextract)
 
     @property
     def explanation(self) -> str:
@@ -282,10 +283,28 @@ class BlockChoice:
     proven: bool = True
     copies: int = 0  # x86's mov r, r, as the code generator writes them (copies_of)
     modeled: int = 0  # the copies the integer program counted (_copies)
+    spilled: int = 0  # the values the registers could not hold, summed over the gaps (_pressure)
+    live: tuple[int, ...] = ()  # the values live after each statement but the last (_live)
 
     @property
     def explanation(self) -> str:
         return " ; ".join(b.text for b in self.bounds)
+
+
+@dataclass(frozen=True)
+class Pressure:
+    """The registers around a block, for its integer program (#694): its statements in order,
+    the variables of the function live around them, and the registers there are."""
+
+    positions: tuple[int, ...]  # the statement of each root (its index in the block)
+    lines: tuple[int, ...]  # the source line of each statement
+    live: int  # the variables live through the block, in registers (its own included)
+    declared: tuple[int, ...] = ()  # the statements that declare a variable live after the block
+    registers: int = 14  # those values can take: x86's 15 but one, to evaluate a statement
+
+    def gaps(self) -> list[int]:
+        """The statements after which a value may be live, until the next one."""
+        return sorted(set(self.positions))[:-1]
 
 
 @dataclass
@@ -306,26 +325,31 @@ def extract_block(
     chains: list[tuple[str, int]] | None = None,
     into: list[str | None] | None = None,
     registers: int | None = None,
+    pressure: Pressure | None = None,
     seconds: float = SECONDS,
 ) -> BlockExtraction:
     """The k cheapest sets of forms for these roots, chosen together: egg's model with one chosen
     node in each root class, the operands and costs shared. chains: (variable, root) pairs, a
     variable whose value goes from the start of the block to that root and back (a loop): T is
     at least the latency of each chain. into: the variable each root is written to (None: a
-    register of its own, a store's value or index), for the copies of x86."""
+    register of its own, a store's value or index), for the copies of x86. pressure: the values
+    live between two statements fit in the registers left (_pressure), else each one more is
+    spilled, a store and a reload."""
     units = [(g.find(r), v) for r, v in zip(roots, into or [None] * len(roots), strict=True)]
     roots = list(dict.fromkeys(g.find(r) for r in roots))
     pairs = [(c, g.find(r)) for name, r in chains or () if (c := _carried(g, name)) is not None]
     out = BlockExtraction()
 
     def make(chosen: dict[int, ENode]) -> BlockChoice:
-        return _block_choice(g, units, chosen, ua, chains=pairs, registers=registers)
+        return _block_choice(g, units, chosen, ua, chains=pairs, registers=registers, pressure=pressure)
 
     def key(c: BlockChoice) -> str:
         return " ; ".join(canonical(e) for e in c.exprs)
 
     found = Extraction()
-    out.choices = _solve(g, roots, ua, k, pairs, None, registers, seconds, make, key, found, units, share=True)
+    out.choices = _solve(
+        g, roots, ua, k, pairs, None, registers, seconds, make, key, found, units, share=True, pressure=pressure
+    )
     out.seconds, out.status, out.variables, out.constraints = (
         found.seconds,
         found.status,
@@ -350,6 +374,7 @@ def _solve[C: (Choice, BlockChoice)](  # noqa: PLR0917 (the model's terms, each 
     units: list[tuple[int, str | None]],
     *,
     share: bool = False,
+    pressure: Pressure | None = None,
 ) -> list[C]:
     """The integer program and its k best solutions, each made a choice by make. units: each
     root and the variable it is written to, for the copies (_copies); share: a class read twice
@@ -402,12 +427,20 @@ def _solve[C: (Choice, BlockChoice)](  # noqa: PLR0917 (the model's terms, each 
                 rows += 1
         h.addConstr(cycles - d[root] >= 0)
         rows += 1
-    copied, more = _copies(h, g, nodes, x, by_class, units, share) if ua.isa != "aarch64" else ([], 0)
+    held, more = _held(h, g, nodes, x, by_class, units) if share else ({}, 0)
     rows += more
+    copied, more = _copies(h, g, nodes, x, by_class, units, held) if ua.isa != "aarch64" else ([], 0)
+    rows += more
+    spilled: list[Any] = []
+    if pressure is not None:
+        spilled, more = _pressure(h, g, nodes, x, by_class, units, held, pressure)
+        rows += more
+    extra = sum(copied, start=0 * x[0]) + 2 * sum(spilled, start=0 * x[0])  # a spill: a store and a reload
+    spill_uops = 3 * sum(spilled, start=0 * x[0])  # mov [rsp + k], r: two uops (address, data); the reload one
     copy = _copy(ua)
     slots = [(i, cost.slots) for i, (_, _, cost) in enumerate(nodes) if cost.slots]
     if slots:  # the front end: W T >= the instructions renamed, the copies among them
-        renamed = sum((w * x[i] for i, w in slots), start=0 * x[0]) + sum(copied, start=0 * x[0])
+        renamed = sum((w * x[i] for i, w in slots), start=0 * x[0]) + extra
         h.addConstr(ua.issue_width * cycles - renamed >= 0)
         rows += 1
     if registers is not None:
@@ -425,7 +458,7 @@ def _solve[C: (Choice, BlockChoice)](  # noqa: PLR0917 (the model's terms, each 
             h.addConstr(len(subset) * cycles - used >= 0)
             rows += 1
     uops = sum((len(cost.uops) * x[i] for i, (_, _, cost) in enumerate(nodes)), start=0 * x[0])
-    uops += max(1, len(copy.uops)) * sum(copied, start=0 * x[0])  # a copy without a port is a slot all the same
+    uops += max(1, len(copy.uops)) * sum(copied, start=0 * x[0]) + spill_uops  # a copy without a port: a slot
     h.minimize(cycles + 1e-3 * uops + 1e-5 * sum(x, start=0 * x[0]))
     out.variables, out.constraints = h.getNumCol(), rows
     found: list[C] = []
@@ -441,6 +474,8 @@ def _solve[C: (Choice, BlockChoice)](  # noqa: PLR0917 (the model's terms, each 
         choice = make(chosen)
         choice.proven = not late
         choice.modeled = round(sum(h.val(v) for v in copied)) if copied else 0
+        if isinstance(choice, BlockChoice) and pressure is not None:
+            choice.spilled = round(sum(h.val(v) for v in spilled)) if spilled else 0
         if (got := key(choice)) not in seen:
             seen.add(got)
             found.append(choice)
@@ -463,7 +498,7 @@ def _copies(  # noqa: PLR0917 (the model's terms, each named)
     x: list[Any],
     by_class: dict[int, list[int]],
     units: list[tuple[int, str | None]],
-    share: bool,
+    held: dict[int, Any],
 ) -> tuple[list[Any], int]:
     """x86's `mov r, r` in the integer program, linear, without products (#694); copies_of says
     the same of a form. The left chain of a value: the operands computed in its register, from
@@ -479,15 +514,15 @@ def _copies(  # noqa: PLR0917 (the model's terms, each named)
       destination is written) is bounded from below: the right operands of the chain, and all
       the classes they read. A copy back into w is free when the top node adds a constant:
       `lea w, [t + k]`.
-      Not the right operand of `w op (...)` with op in SPECIAL: computed first, then `op w, t`.
-    - share: a class read twice (held[c] >= (reads - 1) / M, a leaf excepted) is in a variable
-      of its own, computed before, read by name: a copy where a chain reaches it, and neither
-      the chain nor r_w go through it.
+      Not the right operand of `w op (...)` with op in SPECIAL: computed first, then `op w, t`;
+      nor w itself on the right of a commutative operator, a constant or another variable on the
+      left: the operands are swapped.
+    - held (a block, _held): a class read twice is in a variable of its own, computed before,
+      read by name: a copy where a chain reaches it, and neither the chain nor r_w go through it.
     - `mov t, x ; add t, k` is lea (node_cost); `x & 0xff` movzx and `(x >> k) & m` rorx then
       and write their destination from any register: no copy.
     Returns the copy variables and the number of rows."""
     rows = 0
-    big = len(nodes) + 2
 
     def zero() -> Any:
         return 0 * x[0]
@@ -516,17 +551,6 @@ def _copies(  # noqa: PLR0917 (the model's terms, each named)
         left[i] = a
         if cost.instr != "lea" and not (op[0] in ("+", "-") and _adds(g, (op, kids))):
             copying.add(i)  # v ± k never copies: add v, k on its own chain, else lea t, [v + k]
-    held: dict[int, Any] = {}
-    if share:
-        roots = [c for c, _ in units]
-        for c in by_class:
-            reads = [i for i, (_, (_, kids), _) in enumerate(nodes) if c in {g.find(k) for k in kids}]
-            if len(reads) + roots.count(c) < 2:
-                continue
-            held[c] = h.addBinary()
-            total = sum((x[i] for i in reads), start=zero()) + roots.count(c)
-            h.addConstr(big * held[c] - total + big * leaf(c) >= -1)
-            rows += 1
     copied: list[Any] = []
     same: dict[tuple[int, str], Any] = {}
     seen: set[str] = set()
@@ -563,7 +587,17 @@ def _copies(  # noqa: PLR0917 (the model's terms, each named)
                 else zero()
             )
             for kid in {g.find(k) for k in nodes[i][1][1]} - {left[i]}:
-                h.addConstr(r[kid] - z[i] + free(kid) + first >= 0)  # read after the destination is written
+                # k op w, k a constant or another variable, op commutative: swapped, w op k
+                # (exprs.int_binop); a computed k has its own form w op (...) in the e-graph
+                swapped = zero()
+                others = [j for j in by_class[left[i]] if nodes[j][1][0][0] == "imm" or _named(nodes[j][1], w)]
+                mine_w = [n for n, v in names[kid] if v == w]
+                if nodes[i][1][0][0] in s.COMMUTATIVE and others and mine_w:
+                    swapped = h.addVariable(lb=0, ub=1)
+                    h.addConstr(swapped - sum((x[n] for n in mine_w), start=zero()) <= 0)
+                    h.addConstr(swapped - sum((x[j] for j in others), start=zero()) <= 0)
+                    rows += 2
+                h.addConstr(r[kid] - z[i] + free(kid) + first + swapped >= 0)  # read after w is written
                 rows += 1
         for c in reach - {root}:
             parents = [z[i] for i in mine if left[i] == c]
@@ -605,6 +639,99 @@ def _copies(  # noqa: PLR0917 (the model's terms, each named)
     return copied, rows
 
 
+def _held(  # noqa: PLR0917 (the model's terms, each named)
+    h: Any,
+    g: EGraph,
+    nodes: list[tuple[int, ENode, NodeCost]],
+    x: list[Any],
+    by_class: dict[int, list[int]],
+    units: list[tuple[int, str | None]],
+) -> tuple[dict[int, Any], int]:
+    """A block's classes read twice (by two nodes, or a node and a root, or two roots), a leaf
+    excepted: held[c] = 1, in a variable of its own; bounded from both sides (reads - 1) / M <=
+    held <= reads / 2: the solver never holds a value to stop what reads through it."""
+    big = len(nodes) + 2
+    roots = [c for c, _ in units]
+    held: dict[int, Any] = {}
+    for c, members in by_class.items():
+        reads = [i for i, (_, (_, kids), _) in enumerate(nodes) if c in {g.find(k) for k in kids}]
+        if len(reads) + roots.count(c) < 2:
+            continue
+        held[c] = h.addBinary()
+        total = sum((x[i] for i in reads), start=0 * x[0]) + roots.count(c)
+        leaf = sum((x[i] for i in members if nodes[i][1][0][0] in ("name", "imm")), start=0 * x[0])
+        h.addConstr(big * held[c] - total + big * leaf >= -1)
+        h.addConstr(2 * held[c] - total <= 0)  # exact: never held with one reader (or none)
+        h.addConstr(held[c] + leaf <= 1)  # nor a leaf
+    return held, 3 * len(held)
+
+
+def _pressure(  # noqa: PLR0917 (the model's terms, each named)
+    h: Any,
+    g: EGraph,
+    nodes: list[tuple[int, ENode, NodeCost]],
+    x: list[Any],
+    by_class: dict[int, list[int]],
+    units: list[tuple[int, str | None]],
+    held: dict[int, Any],
+    pressure: Pressure,
+) -> tuple[list[Any], int]:
+    """The values live between two statements, for the statements' order the block fixes.
+    q_u[c] (class c read by the statement of unit u) is bounded from below: q_u[root] = 1,
+    q_u[kid] >= q_u[c] + x[n] - 1, not through a class held in a variable (read by name, its
+    operands read where it is defined). A held value, not a variable's, is live after statement
+    k when a statement up to k and one after it read it. Each gap: the variables live around
+    the block, those it declares so far and the values live there fit in the registers, or
+    the excess is spilled. Returns the spill variables (one a value too many) and the rows."""
+    rows = 0
+    variables = {c for c, v in units if v is not None and v != ADDRESS}
+    gaps = pressure.gaps()
+    if not gaps:
+        return [], 0
+    reads: dict[int, dict[int, Any]] = {}  # unit -> class -> q
+    for u, (root, _) in enumerate(units):
+        reach = _reachable(g, root)
+        q = {c: h.addVariable(lb=1 if c == root else 0, ub=1) for c in reach}
+        for i, (c, (_, kids), _) in enumerate(nodes):
+            if c not in q:
+                continue
+            stop = held[c] if c in held and c != root else 0 * x[0]
+            for kid in {g.find(k) for k in kids}:
+                h.addConstr(q[kid] - q[c] - x[i] + stop >= -1)
+                rows += 1
+        reads[u] = q
+    spilled: list[Any] = []
+    for k in gaps:
+        live: list[Any] = []
+        for c, kept in held.items():
+            if c in variables:
+                continue  # a variable's: counted with the variables
+            before = [reads[u][c] for u in range(len(units)) if pressure.positions[u] <= k and c in reads[u]]
+            after = [reads[u][c] for u in range(len(units)) if pressure.positions[u] > k and c in reads[u]]
+            if not before or not after:
+                continue
+            b, a, v = h.addVariable(lb=0, ub=1), h.addVariable(lb=0, ub=1), h.addVariable(lb=0, ub=1)
+            for q in before:
+                h.addConstr(b - q >= 0)
+            for q in after:
+                h.addConstr(a - q >= 0)
+            h.addConstr(v - kept - b - a >= -2)
+            live.append(v)
+            rows += len(before) + len(after) + 1
+        declared = sum(1 for d in pressure.declared if d <= k)
+        room = pressure.registers - pressure.live - declared
+        over = h.addVariable(lb=0, ub=len(held) + len(units) + pressure.live)
+        h.addConstr(sum(live, start=0 * x[0]) - over <= room)
+        spilled.append(over)
+        rows += 1
+    return spilled, rows
+
+
+def _named(n: ENode, other_than: str) -> bool:
+    """A variable other than this one."""
+    return n[0][0] == "name" and n[0][1] != other_than
+
+
 def _mask(k: int | None) -> bool:
     """2^n - 1, up to 32 bits: the mask of a field (exprs.bitfield)."""
     return k is not None and 0 < k < 1 << 32 and k & (k + 1) == 0
@@ -630,6 +757,7 @@ def _block_choice(
     *,
     chains: list[tuple[int, int]],
     registers: int | None,
+    pressure: Pressure | None = None,
 ) -> BlockChoice:
     """The forms of the chosen nodes, the values they share, their cost and its tight bounds."""
     roots = list(dict.fromkeys(c for c, _ in units))
@@ -694,9 +822,59 @@ def _block_choice(
     computed = sum(1 for cost in costs if cost.uops)
     slots = sum(c.slots for c in costs)
     names = ", ".join(sorted({v for source, _ in chains if (v := _variable(g, source)) is not None}))
+    live = _live(g, units, chosen, held, pressure) if pressure is not None else ()
+    spilled = sum(max(0, n - pressure.registers) for n in live) if pressure is not None else 0
+    slots += 2 * spilled  # a store and a reload
     cycles, bounds = _bounds(ua, ports, saturated, load, latency, computed, names or None, registers, slots)
+    if pressure is not None and live and (most := max(live)) >= pressure.registers:
+        at = pressure.lines[pressure.gaps()[live.index(most)] + 1]
+        said = "saturent" if most == pressure.registers else "débordent"
+        text = f"les registres {said} : {most} valeurs vivantes pour {pressure.registers} registres libres, ligne {at}"
+        bounds = (*bounds, Bound("registres", text))
     uops = sum(len(c.uops) for c in costs)
-    return BlockChoice([build(r) for r in roots], nodes, shared, cycles, uops, slots, latency, bounds, copies=copies)
+    return BlockChoice(
+        [build(r) for r in roots],
+        nodes,
+        shared,
+        cycles,
+        uops,
+        slots,
+        latency,
+        bounds,
+        copies=copies,
+        spilled=spilled,
+        live=live,
+    )
+
+
+def _live(
+    g: EGraph, units: list[tuple[int, str | None]], chosen: dict[int, ENode], held: set[int], pressure: Pressure
+) -> tuple[int, ...]:
+    """The values live after each statement but the last, for a choice: the variables around
+    the block, those it declares so far, the held values a statement up to it and one after
+    read (_pressure says the same in the integer program)."""
+    variables = {c for c, v in units if v is not None and v != ADDRESS}
+
+    def read(c: int, top: int, out: set[int]) -> set[int]:
+        c = g.find(c)
+        out.add(c)
+        if c not in held or c == top:
+            for kid in chosen[c][1]:
+                read(kid, top, out)
+        return out
+
+    reads = [read(root, root, set()) for root, _ in units]
+    out: list[int] = []
+    for k in pressure.gaps():
+        values = [
+            c
+            for c in held - variables
+            if any(c in r for u, r in enumerate(reads) if pressure.positions[u] <= k)
+            and any(c in r for u, r in enumerate(reads) if pressure.positions[u] > k)
+        ]
+        declared = sum(1 for d in pressure.declared if d <= k)
+        out.append(pressure.live + declared + len(values))
+    return tuple(out)
 
 
 def tree_costs(e: object, ua: Uarch, carried: str | None = None, *, copies: bool = True) -> list[NodeCost]:
@@ -954,13 +1132,26 @@ def assembly_lines(lines: list[str], params: dict[str, str], used: list[str], ki
     """The x86 instructions of statements, compiled in a loop of a function of their own, as the
     blocks are (the instruction after them writes the flags: folds.py may fold): params its
     parameters (name -> type), used the variables summed after them (read: not dead code)."""
+    got = compiled_loop(lines, params, used, kind)
+    return None if got is None else [x for x in got if LOOP_FIRST <= x.line < LOOP_FIRST + len(lines)]
+
+
+LOOP_FIRST = 5  # the line of the first statement in compiled_loop's function
+
+
+def compiled_loop(
+    lines: list[str], params: dict[str, str], used: list[str], kind: str, hot: tuple[str, ...] = ()
+) -> list[IrInstr] | None:
+    """Every instruction of the loop around the statements (assembly_lines). hot: parameters
+    read in the loop after them, each a turn, as the variables a function keeps live around a
+    block: they take registers, and the statements' values compete with them (spills)."""
     from cpu_lang import parser, sema  # noqa: PLC0415  (the compiler: only for the cost as written)
 
     free = (v for k in itertools.count() for v in (f"s{k}", f"i{k}", f"n{k}") if v not in params)
     total, i, n = next(free), next(free), next(free)
     signature = ", ".join([*(f"{v}: {t}" for v, t in params.items()), f"{n}: u64"])
     body = "".join(f"        {line}\n" for line in lines)
-    sums = "".join(f"        {total} += {v}\n" for v in used)
+    sums = "".join(f"        {total} += {v}\n" for v in (*used, *hot))
     source = (
         f"fn cost_({signature}) -> {kind} {{\n    var {total}: {kind} = 0\n    var {i}: u64 = 0\n"
         f"    while ({i} < {n}) {{\n{body}{sums}        {i} += 1\n    }}\n    return {total}\n}}\n"
@@ -971,8 +1162,13 @@ def assembly_lines(lines: list[str], params: dict[str, str], used: list[str], ki
         return None
     if any(d.level.name == "ERROR" for d in diags) or not program.functions:
         return None
-    first = 5
-    return [x for x in _instructions(program.functions[0].body) if first <= x.line < first + len(lines)]
+    last = LOOP_FIRST + len(lines) + len(used) + len(hot)
+    return [x for x in _instructions(program.functions[0].body) if LOOP_FIRST <= x.line <= last]
+
+
+def is_reload(i: IrInstr) -> bool:
+    """An access to a variable kept on the stack (a spill): a load or a store at [rsp + k]."""
+    return any(isinstance(o, MemOp) and o.base == "rsp" for o in i.operands)
 
 
 def _instructions(body: object) -> list[IrInstr]:

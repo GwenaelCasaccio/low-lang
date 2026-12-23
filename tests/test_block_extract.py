@@ -8,6 +8,7 @@ import pytest
 
 from cpu_lang import blockextract, egraph, extract, parser, testing
 from cpu_lang import syntax as s
+from cpu_lang.conditions import Kinds
 from cpu_lang.ir import Level
 from cpu_lang.uarch import GOLDEN_COVE, NEOVERSE_N2
 
@@ -241,3 +242,45 @@ def test_the_copies_of_a_block_are_those_of_its_assembly(monkeypatch: pytest.Mon
     assert found
     for r in found:
         assert r.choice.modeled == r.choice.copies == r.after.copies, r.text
+
+
+def _crowded(extra: int) -> str:
+    """A loop whose block reads x * 9 twice, with `extra` more variables live around it."""
+    params = "".join(f", p{k}: u64" for k in range(extra))
+    uses = "".join(f"            t ^= p{k}\n" for k in range(extra))
+    return (
+        f"fn f(x: u64, n: u64, y: u64, z: u64{params}) -> u64 {{\n"
+        "    var i: u64 = 0\n    var t: u64 = 0\n    var u: u64 = 0\n    var v: u64 = 0\n"
+        "    while (i < n) {\n        u += x * 9 + y\n        v += x * 9 + z\n        i += 1\n"
+        f"        if (i > n) {{\n{uses}        }}\n    }}\n    return t + u + v\n}}\n"
+    )
+
+
+@pytest.mark.parametrize(("extra", "shares"), [(4, True), (6, False)])
+def test_a_block_shares_a_value_only_where_a_register_is_left(extra: int, shares: bool) -> None:
+    """The registers (#694): with 4 more variables live around the block, x * 9 is computed
+    once into a variable of its own; with 6, that variable would be the 15th value for 14
+    registers, spilled: each line computes its own, and the explanation says so."""
+    module = parser.parse(_crowded(extra), expand=False)
+    (block,) = blockextract.blocks(module.functions[0], module)
+    (r,) = blockextract.rewrite(block, module, GOLDEN_COVE, seconds=10.0, strict=True)
+    assert bool(r.temporaries) == shares, r.text
+    assert r.after.reloads == 0 and r.choice.spilled == 0
+    if not shares:
+        assert "les registres saturent : 14 valeurs vivantes pour 14 registres libres, ligne 8" in r.choice.explanation
+
+
+def test_the_reloads_as_written_are_read_in_the_assembly() -> None:
+    """The shared form where the registers are all taken: the block compiled in a loop with as
+    many variables live as the function has around it, its stack accesses counted."""
+    module = parser.parse(_crowded(6), expand=False)
+    f = module.functions[0]
+    (block,) = blockextract.blocks(f, module)
+    kinds = Kinds(module, f.body, f.params)
+    around = blockextract._around(block, kinds, blockextract._Builder(egraph.EGraph(), block, module))
+    assert around == ["n", "p0", "p1", "p2", "p3", "p4", "p5", "t"]
+    pads = len(around) - len(blockextract.PADDED)
+    shared = ["var t0: u64 = x * 9", "u = u + (y + t0)", "v = v + (t0 + z)", "i += 1"]
+    cost = blockextract._cost(shared, GOLDEN_COVE, block, kinds, blockextract._live_out(block), pads)
+    assert cost.reloads == 1
+    assert "les registres débordent : 1 accès à la pile par tour" in cost.explanation

@@ -282,7 +282,7 @@ def _extracted(e: object, ua: Uarch, carried: str | None = None, k: int = EXTRAC
         return []
     kept: list[extract.Choice] = []
     for c in found.choices:
-        after = extract.written(_reread(c.expr), ua, carried)  # what the rewrite writes: str() groups + to the left
+        after = extract.written(c.expr, ua, carried)  # as the rewrite writes it, with its grouping (rules._Grouped)
         if after.cycles < before.cycles - 1e-9 or (
             abs(after.cycles - before.cycles) < 1e-9 and after.uops < before.uops
         ):
@@ -293,19 +293,13 @@ def _extracted(e: object, ua: Uarch, carried: str | None = None, k: int = EXTRAC
     return [
         Extracted(
             after.expr,
-            f"{e} → {after.expr} : {before.cycles:.3g} → {extract.cycles_text(after.cycles)} par évaluation, "
+            f"{e} → {extract.exact(after.expr)} : "
+            f"{before.cycles:.3g} → {extract.cycles_text(after.cycles)} par évaluation, "
             f"{before.uops} → {after.uops} uop{'s' if after.uops > 1 else ''} "
             f"(avant, {before.explanation} ; après, {after.explanation} ; {solver})",
         )
         for after in kept[:k]
     ]
-
-
-def _reread(e: object) -> object:
-    """The expression as its text reads back: the tree the rewritten source gives."""
-    (ret,) = parser.parse(f"fn _form() -> u64 {{\n    return {e}\n}}\n", expand=False).functions[0].body
-    assert isinstance(ret, s.Return)
-    return ret.value
 
 
 def _library(module: s.Module, lines: list[str], ua: Uarch | None = None) -> dict[str, object]:

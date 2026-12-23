@@ -364,3 +364,19 @@ def test_copies_of_is_the_code_generator(form: str, into: str | None, copies: in
     assert extract.copies_of(e, into) == copies
     if (compiled := extract.assembly(e, into)) is not None:
         assert sum(extract.is_copy(i) for i in compiled) == copies
+
+
+@pytest.mark.parametrize(("live", "shared"), [(13, 1), (14, 0)])
+def test_the_registers_decide_whether_a_value_is_shared(live: int, shared: int) -> None:
+    """x * 9 + y and x * 9 + z, one statement after the other (#694): x * 9 shared is one imul,
+    but a value more live between them. With 13 values live around the block, it fits; with
+    14, every register is taken: the solver computes each apart rather than spill, and says
+    why."""
+    g = egraph.EGraph()
+    roots = [g.add_expr(rules.pattern(t).node) for t in ("x * 9 + y", "x * 9 + z")]
+    g.saturate(ARITH, rounds=6, limit=600)
+    pressure = extract.Pressure(positions=(0, 1), lines=(10, 11), live=live)
+    (best,) = extract.extract_block(g, roots, GOLDEN_COVE, into=["u", "v"], pressure=pressure).choices
+    assert len(best.shared) == shared and best.spilled == 0
+    assert best.live == (14,)
+    assert "les registres saturent : 14 valeurs vivantes pour 14 registres libres, ligne 11" in best.explanation

@@ -454,6 +454,18 @@ def _value(v: object) -> object:
     return v
 
 
+@dataclass(frozen=True)
+class _Grouped:
+    """An expression printed with its grouping (extract.exact), in a statement's text."""
+
+    expr: object
+
+    def __str__(self) -> str:
+        from cpu_lang import extract  # noqa: PLC0415  (extract reads rules: no cycle at import)
+
+        return extract.exact(self.expr)
+
+
 def instantiate(pat: object, env: Env) -> object:
     """The pattern with its metavariables replaced by their values."""
     name = _meta(pat)
@@ -770,7 +782,9 @@ class Run:
                         new = substitute(new, instantiate(p.node, one), by)
                 if e.value:  # the value only: `a[i] = a[i] + 1` keeps what it writes
                     part = "value" if isinstance(st, s.Assign) else "init"
-                    new = dataclasses.replace(st, **{part: getattr(new, part)})
+                    # written with its grouping: x + (x + 1 + x) is not ((x + x) + 1) + x, the
+                    # same value but not the same instructions (an extracted form, #694)
+                    new = dataclasses.replace(st, **{part: _Grouped(getattr(new, part))})
                 changes[st.line] = [self._indent(st) + str(new)]
             return
         where = self.eval(e.at, env)

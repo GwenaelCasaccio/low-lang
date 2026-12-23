@@ -2776,10 +2776,14 @@ dans le coût (voir plus bas). Le titre dit le coût avant et après, ce qui le 
 contrainte serrée), et le temps du solveur :
 
 ```
-x * 3 + 1 → x + x + x + 1 : 3 → 2 cycles par évaluation, 1 → 2 uops (avant, la chaîne portée par x
-sature : 3 cycles de latence par évaluation ; après, la chaîne portée par x sature : 2 cycles de
-latence par évaluation ; solveur 2784 ms) (10 lignes)
+x * 3 + 1 → x + (x + 1 + x) : 3 → 2 cycles par évaluation, 1 → 2 uops (avant, la chaîne portée
+par x sature : 3 cycles de latence par évaluation ; après, la chaîne portée par x sature : 2 cycles
+de latence par évaluation ; solveur 2784 ms) (10 lignes)
 ```
+
+La forme est écrite avec son groupement (`rules` écrit la valeur d'un `replace value` par
+`extract.exact`) : `x + (x + 1 + x)` relu sans ses parenthèses serait `((x + x) + 1) + x`, la
+même valeur, mais calculée à côté puis recopiée, deux copies de plus par ligne (#694).
 
 #### Le choix du solveur expliqué : la contrainte serrée (#682)
 
@@ -2928,6 +2932,41 @@ après le solveur et que le coût tel qu'écrit compte. Le modèle s'en écarte 
 constante de plus de 32 bits, un indice de deux noms (`a[i * 64 + j]`, calculé à part par
 `index_mem`). Il ne sert qu'à choisir : le coût rendu est celui tel qu'écrit.
 
+**Les registres d'un bloc** (#694). Une valeur partagée est une variable de plus, vivante d'une
+ligne à l'autre. Pour l'ordre des lignes que le bloc fixe, le solveur compte les valeurs
+vivantes après chaque ligne :
+
+- les variables de la fonction vivantes autour du bloc, en registres : définies avant (un
+  paramètre, une déclaration plus haut) et lues après, ou n'importe où dans la boucle qui
+  l'entoure (le tour suivant) ; celles que le bloc lit ou écrit ; celles qu'il déclare, déjà ;
+- les valeurs partagées qu'une ligne jusque-là et une ligne après lisent : des variables 0/1
+  « cette classe est lue par la ligne » (bornées par le bas, arrêtées à une valeur partagée, lue
+  par son nom), et « cette classe est gardée » exacte, bornée des deux côtés.
+
+Le tout tient dans 14 registres (les 15 de x86, moins un pour évaluer une ligne), sinon chaque
+valeur de trop est envoyée en mémoire : une écriture et un rechargement, deux instructions et
+trois uops au coût. Le solveur garde une forme sans débordement quand elle existe et coûte
+moins :
+
+```
+u += x * 9 + y ; v += x * 9 + z          (Golden Cove)
+
+4 variables de plus vivantes autour :    var t0: u64 = x * 9
+                                         u = u + (y + t0) ; v = v + (t0 + z)
+6 :                                      u = u + ((x << 3) + y + x) ; v = v + (9 * x + z)
+                                         « les registres saturent : 14 valeurs vivantes pour 14
+                                         registres libres, ligne 8 »
+```
+
+Tel qu'écrit, le bloc est compilé dans sa boucle avec autant de variables lues à chaque tour
+que la fonction en a de vivantes autour de lui (moins les 3 de la boucle du coût : son total,
+son compteur, sa borne) : ses accès à la pile, moins ceux de la boucle sans lui, sont ses
+rechargements (« les registres débordent : 1 accès à la pile par tour »). Le modèle et
+l'assembleur placent le débordement au même endroit : la forme partagée ci-dessus a un
+rechargement avec 6 variables de plus, aucun avec 5. Limite : l'e-graph ne sait pas
+calculer deux fois une même classe. Un chargement `a[i]` lu par deux lignes est toujours gardé
+dans une variable ; seules les formes qui ne partagent pas la classe y échappent.
+
 **Sur le corpus** (`examples/`, `bench/`, la std, Golden Cove, 2 s de solveur par bloc) : 253
 blocs, aucun choix refusé par la vérification (un l'était : `exact()` perdait le groupement d'un
 indice, `mem[M + (count - 1)]`, corrigé). Appliquées aux fichiers d'`examples/` qui ont des
@@ -2939,17 +2978,19 @@ propose sur deux boucles.
 
 | boucle | extraction | meilleure autre réécriture |
 |---|---|---|
-| `scattered` (l. 436) | 11,6 → 7,5 cycles par tour (+35 %) | préchargement, +9 % |
+| `scattered` (l. 436) | 11,6 → 5,8 cycles par tour (+50 %) | préchargement, +9 % |
 | `two_stats` (l. 359) | 8,7 → 9,3 (−8 %) : écartée | fission, +4 % |
 | `col_sum` (l. 64) | `64 * i` → `i * 64` : le même code | échange, +70 % |
 
 Les écarts s'expliquent par ce que le coût ne voit pas. Dans `scattered`, la chaîne de dix
 `x = x * 3 + 1` gagne en latence (une addition : 1 cycle, `imul` : 3), la contrainte de
-dépendance le voit (3 → 2 cycles par ligne). La deuxième forme, `x + (x << 1) + 1`, perd au
-contraire 29 %. Ce ne sont pas ses copies : le coût les compte (#691), et les deux formes en ont
-autant, une par ligne, pour 4 instructions. Avec une table qui tient dans le cache, le
-simulateur les met à égalité (7,49 et 7,47 cycles par tour), toutes deux tenues par le
-renommage (45 instructions pour 6 par cycle), comme le coût le dit. L'écart vient des défauts
+dépendance le voit (3 → 2 cycles par ligne). Depuis que les copies sont exactes dans le modèle
+(#694), la forme choisie est `x + (x + 1 + x)` : `lea t, [x + 1] ; add t, x ; add x, t`, aucune
+copie, 3 instructions par ligne au lieu de 4 (+50 % au simulateur, +35 % pour celle de #691,
+`x + (x + (x + 1))`). La forme `x + (x << 1) + 1`, une copie par ligne, perd au contraire 29 %.
+Avec une table qui tient dans le cache, le simulateur la mettait à égalité avec celle de #691
+(7,49 et 7,47 cycles par tour), toutes deux tenues par le renommage (45 instructions pour 6 par
+cycle), comme le coût le dit. L'écart vient des défauts
 de cache de la table de 32 Mio, de la façon dont les tours se recouvrent, ce qu'aucun coût par
 forme ne voit. Le simulateur l'écarte. (Avant que le coût compte le `mov` d'une constante à
 gauche, `1 + x + (x << 1)` sortait aussi.)
@@ -8509,7 +8550,8 @@ src/cpu_lang/
   deux opérandes de x86 dans le modèle, comptées dans l'assembleur pour une forme écrite (#691)
 - [x] Extraction d'un bloc de base : plusieurs racines choisies ensemble, les valeurs partagées
   entre lignes, l'ordre réécrit et vérifié par l'e-graph (#693)
-- [ ] Extraction d'un bloc de base : copies exactes et pression sur les registres (#694)
+- [ ] Extraction d'un bloc de base : copies exactes et pression sur les registres (#694 ; copies
+  et registres faits, le temps du solveur à mesurer)
 - [ ] Extraction d'un bloc de base : advise, `@opt(extract)`, choix figé (#695)
 - [x] `advise` : trois niveaux, sûre / hypothèse (confirmée par `--apply`) / explication (ce
   que le compilateur fait déjà : la division par une constante) (#10)
