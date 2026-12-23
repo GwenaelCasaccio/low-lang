@@ -912,6 +912,11 @@ A block from `std.alloc` knows its size too: `alloc_or_exit` declares
 `var p: ptr<u64> = alloc_or_exit(u64, h, n)`, `p[i]` is checked against `n` under
 `@bounds(check)`, or proved when `i < n` is known.
 
+An external function's code is outside the program, so its contract is written once. Its
+preconditions (refined parameters) are proved at each call. Its postconditions (a refined
+result) are admitted under `@trusted("why")` before `extern fn`. `std.alloc` wraps mmap(2) this
+way: `map_or_exit(n)` returns a pointer to `n` bytes, and `unmap(p, n)` gives it back.
+
 `@unsafe` is catching: a call to an `@unsafe` function is itself raw, so the caller writes it
 in `unsafe`. `@trusted("why")` admits a function's raw operations for the reason given, and its
 callers need nothing. It is the last resort, and `cpu-lang check` shows the reason.

@@ -4042,8 +4042,9 @@ s'il est une expression, est aussi prouvé `<= 2^64 - 1` (#677) : `g(i + 1)` pou
 fonction.
 
 Refusés, avec un message : écrire un paramètre dont dépend un raffinement ou une longueur ;
-une fonction raffinée prise par son adresse (ses appels indirects ne seraient pas prouvés) ou
-déclarée `extern` (un appelant en C ne prouve rien) ; une obligation non prouvée dans la
+une fonction raffinée prise par son adresse (ses appels indirects ne seraient pas prouvés) ;
+le résultat raffiné d'un `extern` sans `@trusted` (voir « Contrats des appels externes ») ;
+une obligation non prouvée dans la
 condition d'une boucle (le test avant l'appel ne la couvrirait qu'une fois) ou dont un côté
 est une expression (le test pourrait déborder : range l'argument dans une variable).
 
@@ -4131,6 +4132,35 @@ fn window(h: ptr<Heap>, n: u64, k: u64, m: u64) -> u64 {
 }
 ```
 
+**Contrats des appels externes** (#696). Le code d'un `extern` est hors du programme : on écrit
+son contrat une fois. Ses **préconditions** (paramètres raffinés, `slice<T, n>`) sont prouvées
+chez l'appelant, comme pour toute fonction. Ses **postconditions** (résultat raffiné) sont
+admises sous `@trusted("raison")` devant `extern fn`. Il peut s'agir d'un entier borné, que
+l'appelant reçoit comme un fait, ou d'un pointeur de taille connue.
+
+```
+@trusted("read(2) rend au plus n")
+extern fn c_read(fd: i32, buf: ptr<u8>, n: u64) -> r: u64 { r <= n }
+
+extern fn c_get(a: slice<f32>, i: { i < a.len }) -> f32   // chaque appel prouve i < a.len
+
+@bounds(check)
+fn last(a: slice<u8>, buf: ptr<u8>) -> u8 {
+    var got: u64 = c_read(0, buf, a.len)
+    if (got > 0) {
+        return a[got - 1]   // got - 1 < a.len prouvé (got <= a.len, got > 0)
+    }
+    return 0
+}
+```
+
+mmap(2) a son enveloppe dans `std.alloc` : `map_or_exit(n) -> r: ptr<u8> { r.len == n }`, sous
+`@trusted`. L'erreur (`-errno`) est testée à l'exécution (l'arrêt, code 12), et `unmap(p, n)` rend la
+projection.
+Le contrat ne couvre pas `MAP_FIXED` (qui peut écraser une autre projection), une projection
+de fichier (un `SIGBUS` si le fichier est tronqué) ni `MAP_SHARED` (les autres processus sont
+hors du modèle) : ces cas restent des appels à `sys_mmap`, à écrire dans `unsafe`.
+
 **`@unsafe` est contagieux** : un appel à une fonction `@unsafe` est lui aussi une opération
 brute, que son appelant écrit dans `unsafe` (ou il est `@unsafe` lui-même). **`@trusted("raison")`**
 devant `fn` admet les opérations brutes de la fonction pour la raison écrite, que `check` montre
@@ -4142,7 +4172,8 @@ Une raison vide est refusée.
 avertissement. C'est à la demande pour l'instant : 52 exemples sur 70 et 40 modules de la std
 en ont. Ils passent dans des blocs `unsafe` un fichier à la fois, puis l'avertissement
 deviendra la règle, puis une erreur. Un test n'est pas vérifié : il manipule la mémoire exprès.
-La suite écrira les contrats des appels externes (mmap, read, write) de la même façon.
+La suite (étape 3) passera la std et les exemples dans des blocs `unsafe`, puis fera de
+l'avertissement la règle.
 
 ### Types distincts : `type Meters = distinct f64`
 
@@ -8163,6 +8194,8 @@ src/cpu_lang/
 - [x] Bloc de taille connue : `-> r: ptr<T> { r.len == n }` admis sous `@trusted`, dit
   d'`alloc_or_exit` ; `p[i]`, `slice(&p[k], m)` vérifiés contre `n` sous `bounds(check)` ;
   `var s = slice(p, n)` donne `s.len == n` (#696)
+- [x] Contrats des appels externes : préconditions prouvées chez l'appelant, résultat raffiné
+  admis sous `@trusted` devant `extern fn` ; `map_or_exit(n)` / `unmap` sur mmap(2) (#696)
 - [x] `unsafe { stmt }` sur une ligne, `unsafe { e }` dans une expression ; std.rand,
   std.arena, std.task, std.file, std.num, std.sstack, std.str, std.hash et std.utf8 sous
   `@safety(ptr)`, chaque opération brute dans `unsafe` (#696, étape 3)
