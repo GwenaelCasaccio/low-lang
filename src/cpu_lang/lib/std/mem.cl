@@ -471,13 +471,13 @@ fn fill(comptime T: Pattern, dst: ptr<T>, x: T, n: u64) {
 fn compare(comptime T: type, a: ptr<T> { a.len >= n }, b: ptr<T> { b.len >= n }, n: u64) -> i64 {
     var i: u64 = 0
     @vectorize(unroll = 4)
-    while (i < n && unsafe { a[i] } == unsafe { b[i] }) {
+    while (i < n && a[i] == b[i]) {
         i += 1
     }
     if (i == n) {
         return 0
     }
-    if (unsafe { a[i] } < unsafe { b[i] }) {
+    if (a[i] < b[i]) {
         return -1
     }
     return 1
@@ -487,7 +487,7 @@ fn compare(comptime T: type, a: ptr<T> { a.len >= n }, b: ptr<T> { b.len >= n },
 fn find(comptime T: type, a: ptr<T> { a.len >= n }, n: u64, x: T) -> Option<u64> {
     var i: u64 = 0
     @vectorize(unroll = 4)
-    while (i < n && unsafe { a[i] } != x) {
+    while (i < n && a[i] != x) {
         i += 1
     }
     if (i == n) {
