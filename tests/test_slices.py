@@ -638,3 +638,45 @@ def test_no_exit_fact_without_a_step_of_one(step: str) -> None:
     source = COMPARE.replace("STEP", step)
     said = [w for _, _, w in parser.parse(source).functions[0].sites]
     assert any("gardée : hors d’une boucle" in w for w in said), said
+
+
+VECTOR = """@bounds(check)
+fn first8(s: slice<f32>) -> f32 {
+    var v: f32x8 = s[0]
+    return hsum(v)
+}
+
+@bounds(check)
+fn put8(s: slice<f32>, v: f32x8) {
+    s[1] = v
+}
+
+@bounds(check)
+fn all8(s: slice<f32>, n: u64 { n <= s.len }) -> f32 {
+    var i: u64 = 0
+    var t: f32x8 = 0.0
+    while (i + 8 <= n) {
+        var v: f32x8 = s[i]
+        t = t + v
+        i += 8
+    }
+    return hsum(t)
+}
+"""
+
+
+def test_a_vector_access_is_checked_on_its_last_lane() -> None:
+    """#710: `var v: f32x8 = s[0]` reads s[0..8]: tested (or proven) on s[7], not s[0]."""
+    m = parser.parse(VECTOR)
+    said = {f.name: [(e, w) for _, e, w in f.sites] for f in m.functions}
+    assert said["first8"] == [("s[7]", "gardée : hors d’une boucle sur la tranche")]
+    assert said["put8"] == [("s[8]", "gardée : hors d’une boucle sur la tranche")]
+    assert said["all8"][0][0] == "s[i + 7]" and said["all8"][0][1].startswith("R5 : i + 7 < s.len prouvé"), said
+
+
+def test_a_vector_read_past_the_end_traps() -> None:
+    """3 elements, 8 lanes read: the bounds test traps before the load."""
+    source = VECTOR + "\nfn main() -> i32 {\n    var a: [f32; 3]\n    var x: f32 = first8(a[..])\n    return 0\n}\n"
+    asm = codegen.generate(compile_ok(source), "t.cl")
+    body = asm[asm.index("first8:") :]
+    assert "cmp rsi, 7" in body[: body.index("vmovups")]

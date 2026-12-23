@@ -6059,6 +6059,10 @@ de chaque boucle dit pour chaque accès ce qui a été fait :
 | R5 | `a[e]` où `e < a.len` découle des raffinements et des tests autour (voir « Types raffinés ») | rien |
 | R6 | `a[e]` dans une condition (`while (i < n && a[i] != x)`, un `if` composé) : `e < a.len` découle de ce qui précède dans la chaîne de `&&` (#696) | rien |
 
+Un accès lu ou écrit comme vecteur (`var v: f32x8 = a[i]`, `a[i] = v`) couvre `a[i..i + 8]` :
+il est prouvé ou testé sur sa dernière voie, `a[i + 7]`, et non par R1/R2, qui ne connaissent
+qu'un élément (#710).
+
 Une condition de boucle `i < n && ...` sert aussi à R1 et R2 pour le corps : le corps ne tourne
 que si chaque côté est vrai. Un accès dans une condition que rien ne prouve reste refusé
 (aucun test n'y tient) : range-le d'abord dans une variable.
@@ -8283,6 +8287,7 @@ src/cpu_lang/
   la condition `i < n && ...` d'une boucle sert à R1/R2 (#696)
 - [x] Faits sur une somme sans débordement (`i + w <= n`), compteur de boucle borné,
   `n != 0` vaut `n >= 1` ; après une boucle, `i <= n`, et `i != n` devient `i < n` (#696)
+- [x] Un accès vectoriel testé sur sa dernière voie (#710)
 - [x] `@unsafe` contagieux (un appel est une opération brute), `@trusted("raison")` : opérations
   brutes admises, raison listée par `check` (#696)
 - [x] Sous-tranches `a[lo..hi]` vérifiées sous `bounds(check)` : `hi <= a.len` et `lo <= hi`, prouvés
