@@ -671,6 +671,8 @@ def exact(e: object) -> str:
     """The text of an expression with its grouping: a right operand of the same precedence is in
     parentheses too. `x + (x + 1)` stays itself, where str() says `x + x + 1` (the same value,
     another chain); read back, the text gives the same tree."""
+    if isinstance(e, s.Index):  # the index too: p[MEM + (count - 1)]
+        return f"{e.base}[{exact(e.index)}]" + (f".{e.field}" if e.field else "")
     if not isinstance(e, s.BinOp) or e.op not in s.PRECEDENCE:
         return str(e)  # max(a, b) and the like: a call's text, its own grouping
     here = s.PRECEDENCE[e.op]
