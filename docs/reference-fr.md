@@ -4177,7 +4177,7 @@ changer le code produit. Il compte, fonction par fonction :
 
 Une fonction que `bounds(check)` refuse (un `a[i]` dans la condition d'une boucle, où aucun test
 ne tient) est mise à part, avec sa raison. La dernière ligne totalise :
-`prouvés : 112 sur 169 (66 %) ; testés : 57 ; opérations brutes : 1200`. C'est la mesure de ce que
+`prouvés : 112 sur 190 (58 %) ; testés : 78 ; opérations brutes : 1179`. C'est la mesure de ce que
 la std prouve vraiment.
 
 **Contrats des appels externes** (#696). Le code d'un `extern` est hors du programme : on écrit
@@ -8292,6 +8292,8 @@ src/cpu_lang/
   std.search (`partition_point`, `lower_bound`, `upper_bound`, `partition`) ; une obligation
   `k + n <= a.len` non prouvée est testée sans débordement (`n <= a.len`, puis
   `k <= a.len - n`) (#696)
+- [x] Contrats sur `_heapsort`, `_partition`, `_partition_equal` de std.sort : accès testés
+  sous `bounds(check)` ; les prouver demande des invariants de boucle (`edge <= i`) (#696)
 - [x] `@unsafe` contagieux (un appel est une opération brute), `@trusted("raison")` : opérations
   brutes admises, raison listée par `check` (#696)
 - [x] Sous-tranches `a[lo..hi]` vérifiées sous `bounds(check)` : `hi <= a.len` et `lo <= hi`, prouvés
