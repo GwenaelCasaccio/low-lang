@@ -1108,6 +1108,10 @@ class Function:
     base_only: bool = False  # an instance no call names, the base of a schedule: dropped once it is made
     own: bool = False  # a schedule written in this file, even of an imported function: always compiled
     counts: tuple[float, ...] = ()  # runs of each block per call, from X.profile (pgo.py, #550)
+    unsafe: bool = False  # @unsafe fn: its raw pointer operations are written on purpose (unsafes.py, #696)
+    unsafe_blocks: tuple[tuple[int, int], ...] = ()  # unsafe { ... }: (first line, last line) of each block
+    raw: tuple[tuple[int, str, bool], ...] = ()  # (line, p[i], inside unsafe): its raw pointer operations
+    safety: bool = False  # @safety(ptr) in its file: its raw pointer operations outside unsafe are warnings
 
 
 @dataclass(frozen=True)
