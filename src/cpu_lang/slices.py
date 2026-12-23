@@ -938,7 +938,8 @@ class _Fn:
                     smt = " par le SMT" if by == "SMT" else ""
                     self.sites.append((line, at, f"obligation {self.show(goal)} : prouvée{smt}{self.whence(goal)}"))
                     continue
-                testable = refine.atom(goal.lhs) and refine.atom(goal.rhs) and not looped
+                split_ = _unwrapped(goal)  # k + n <= len: n <= len, then k <= len - n (no wrap, #696)
+                testable = ((refine.atom(goal.lhs) and refine.atom(goal.rhs)) or split_ is not None) and not looped
                 if self.modes[-1] != "check" or not testable:
                     how = untestable if not testable else "@bounds(check) la teste"
                     what = f"obligation {self.show(goal)} non prouvée{self.whence(goal)} ; {how}"
@@ -948,10 +949,10 @@ class _Fn:
                 if around is not None and id(st) in around.top and all(around.invariant(n) for n in names):
                     what = f"obligation {self.show(goal)} : testée avant la boucle (ne change pas dans la boucle)"
                     self.sites.append((line, at, what))
-                    around.tests.append(self.trap_unless(goal, line))
+                    around.tests += [self.trap_unless(g, line) for g in split_ or [goal]]
                     continue
                 self.sites.append((line, at, f"obligation {self.show(goal)} : testée avant {before}"))
-                out.append(self.trap_unless(goal, line))
+                out += [self.trap_unless(g, line) for g in split_ or [goal]]
         return out
 
     def written_goals(self, st: s.Stmt) -> list[tuple[str, list[refine.Fact], str, str]]:
@@ -1548,6 +1549,14 @@ class _Fn:
                         changed[fld.name] = new
             return replace(e, **changed) if changed else e
         return e
+
+
+def _unwrapped(goal: refine.Fact) -> list[refine.Fact] | None:
+    """`k + n <= len` (atoms) as two tests that cannot wrap: n <= len, then k <= len - n."""
+    match goal:
+        case refine.Fact(s.BinOp("+", k, n), "<=", top) if refine.atom(k) and refine.atom(n) and refine.atom(top):
+            return [refine.Fact(n, "<=", top), refine.Fact(k, "<=", s.BinOp("-", top, n))]
+    return None
 
 
 def _summands(e: Any) -> list[Any]:
