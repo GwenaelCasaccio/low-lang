@@ -229,6 +229,63 @@ def test_the_file_wins_over_the_solver(tmp_path: Path) -> None:
     assert sum(line.lstrip().startswith("imul") for line in text.splitlines()) == 1
 
 
+BLOCK_KEY = "u += x * 9 + y ; v += x * 9 + z ; i += 1 | i, u, v"
+
+
+@pytest.mark.parametrize("target", ["x86_64", "aarch64"])
+def test_a_frozen_block_the_same_assembly_without_the_solver(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, target: str
+) -> None:
+    """A block's entry (#695): its exact text and the variables read after it, its lines."""
+    path = tmp_path / "t.cl"
+    path.write_text(SHARED.format(mark="@opt(extract(block))"))
+    first, errors = _compiled(path, target)
+    assert not errors and "par tour" in first and "figé dans t.choices" in first
+    frozen = json.loads(path.with_suffix(".choices").read_text())
+    (section,) = frozen
+    entry = frozen[section][BLOCK_KEY]
+    assert set(entry) == {"lines", "why"} and len(entry["lines"]) == 4 and entry["lines"][0].startswith("var t0: u64")
+    _no_solver(monkeypatch)
+    without, errors = _compiled(path, target)
+    assert not errors
+    assert first == without  # byte for byte
+
+
+def test_a_block_kept_line_by_line_is_frozen_too(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """No line chosen together: frozen as such, the solver not asked again."""
+    path = tmp_path / "t.cl"
+    path.write_text(
+        "@opt(extract(block))\nfn f(x: u64, y: u64) -> u64 {\n    var z: u64 = x + y\n    var w: u64 = x ^ y\n"
+        "    return z * w\n}\n"
+    )
+    first, errors = _compiled(path)
+    assert not errors and "le bloc choisi ensemble" not in first
+    (section,) = frozen = json.loads(path.with_suffix(".choices").read_text())
+    (entry,) = [e for k, e in frozen[section].items() if "|" in k and "lines" in e]
+    assert entry["lines"] == []
+    _no_solver(monkeypatch)
+    assert _compiled(path) == (first, [])
+
+
+@pytest.mark.parametrize(
+    ("lines", "said"),
+    [
+        (["var t0: u64 = x * 8", "u = u + (y + t0)", "v = v + (z + t0)", "i += 1"], "ne calcule pas ce que calcule"),
+        (["var t0: u64 = x * * 9"], "ne calcule pas ce que calcule"),
+    ],
+)
+def test_a_frozen_block_is_proven_or_refused(tmp_path: Path, lines: list[str], said: str) -> None:
+    path = tmp_path / "t.cl"
+    path.write_text(SHARED.format(mark="@opt(extract(block))"))
+    _compiled(path)
+    frozen = json.loads(path.with_suffix(".choices").read_text())
+    (section,) = frozen
+    frozen[section][BLOCK_KEY]["lines"] = lines
+    path.with_suffix(".choices").write_text(json.dumps(frozen))
+    _, errors = _compiled(path)
+    assert errors and said in errors[0] and BLOCK_KEY in errors[0], errors
+
+
 @pytest.mark.parametrize(
     ("written", "said"),
     [

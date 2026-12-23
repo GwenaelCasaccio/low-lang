@@ -24,7 +24,9 @@ tree either way.
 
 Basic blocks (#695), with `@opt(extract(block))`: each block of the scope (blockextract.py), its
 values chosen together, replaces the forms chosen one statement at a time only when it costs less
-as written. The note gives the block before and after, a line an assignment, and why.
+as written. The note gives the block before and after, a line an assignment, and why. Frozen
+too: an entry a block, its key the block's exact text and the variables read after it, its lines
+(none when kept one statement at a time) proven by the block's e-graph when read back.
 
 Refused: under overflow(check) (a form that wraps where the original traps, or the reverse),
 no computation to choose in the scope, neither a frozen choice nor a solver (uv sync --extra
@@ -97,12 +99,29 @@ class _Frozen:
             return entry
         return None
 
+    def get_lines(self, key: str) -> tuple[list[str], str] | None:
+        """A block's entry (#695): its lines chosen together, none when kept one at a time."""
+        section = self.data.get(self.section)
+        entry = section.get(key) if isinstance(section, dict) else None
+        if not isinstance(entry, dict) or not isinstance(entry.get("why"), str):
+            return None
+        lines = entry.get("lines")
+        if not isinstance(lines, list) or not all(isinstance(line, str) for line in lines):
+            return None
+        return lines, entry["why"]
+
+    def put_lines(self, key: str, lines: list[str], why: str) -> bool:
+        return self._write(key, {"lines": lines, "why": why})
+
     def put(self, key: str, form: str, why: str) -> bool:
+        return self._write(key, {"form": form, "why": why})
+
+    def _write(self, key: str, entry: dict[str, Any]) -> bool:
         """Written, if the file can be."""
         if self.where is None:
             return False
         section = self.data.setdefault(self.section, {})
-        section[key] = {"form": form, "why": why}
+        section[key] = entry
         try:
             self.where.write_text(json.dumps(self.data, indent=1, sort_keys=True, ensure_ascii=False) + "\n")
         except OSError:
@@ -154,41 +173,61 @@ class _Chooser:
             for st in run.statements
         ]
         each, self.notes = self.notes, notes
+        text, why = self.block_choice(run, alone)
+        if not text:
+            self.notes += each
+            return alone
         module, ua = self.scope.module, self.ua
-        found = self.block_forms(run)
-        if found is not None:
-            text, why = found
+        first, last = run.lines
+        before = blockextract.cost(run, module, ua, [blockextract.text_of(st) for st in run.statements])
+        together = blockextract.cost(run, module, ua, text)
+        self.notes.append(
+            f"lignes {first} à {last} : le bloc choisi ensemble, {extract.cycles_text(before.cycles)} → "
+            f"{extract.cycles_text(together.cycles)} par tour, {before.uops} → {together.uops} uops ({why})"
+        )
+        self.notes += [f"  - {blockextract.text_of(st)}" for st in run.statements]
+        self.notes += [f"  + {line}" for line in text]
+        new = blockextract.parse(text)
+        self.scope.names |= {st.name for st in new if isinstance(st, s.VarDecl)}
+        return [dataclasses.replace(st, line=min(first + k, last)) for k, st in enumerate(new)]
+
+    def block_choice(self, run: blockextract.Block, alone: list[s.Stmt]) -> tuple[list[str], str]:
+        """The lines of the block chosen together and why, or no line when the forms one at a
+        time cost as much or less: frozen in X.choices if it is there (proven by the e-graph, no
+        solver), else the solver's (then frozen). The key: the block's exact text and the
+        variables still read after it."""
+        module, ua = self.scope.module, self.ua
+        written = [blockextract.text_of(st) for st in run.statements]
+        key = f"{' ; '.join(written)} | {', '.join(blockextract.live_after(run))}"
+        name = self.frozen.where.name if self.frozen.where else ""
+        entry = self.frozen.get_lines(key)
+        if entry is not None:
+            kept, said = entry
+            if kept and not blockextract.proves(run, module, kept):
+                raise OptError(
+                    f"{name} : {' ; '.join(kept)} ne calcule pas ce que calcule le bloc {' ; '.join(written)} "
+                    f"(les égalités arith ne le prouvent pas) ; retire l'entrée « {key} » pour que le solveur "
+                    "choisisse à nouveau"
+                )
+            return kept, f"{said} ; figé dans {name}"
+        try:
+            found = blockextract.rewrite(run, module, ua)
+        except extract.SolverMissingError as e:
+            raise OptError(f"{e}, ou un choix figé dans {name}" if name else str(e)) from None
+        lines: list[str] = []
+        why = "les formes une à une coûtent autant ou moins"
+        if found:
+            best = found[0]
             mine = blockextract.cost(run, module, ua, [blockextract.text_of(st) for st in alone])
-            together = blockextract.cost(run, module, ua, text)
-            if (together.cycles, together.uops) < (mine.cycles - 1e-9, mine.uops) or (
+            together = blockextract.cost(run, module, ua, best.text)
+            if (together.cycles < mine.cycles - 1e-9) or (
                 abs(together.cycles - mine.cycles) < 1e-9 and together.uops < mine.uops
             ):
-                first, last = run.lines
-                before = blockextract.cost(run, module, ua, [blockextract.text_of(st) for st in run.statements])
-                self.notes.append(
-                    f"lignes {first} à {last} : le bloc choisi ensemble, {extract.cycles_text(before.cycles)} → "
-                    f"{extract.cycles_text(together.cycles)} par tour, {before.uops} → {together.uops} uops ({why})"
-                )
-                self.notes += [f"  - {blockextract.text_of(st)}" for st in run.statements]
-                self.notes += [f"  + {line}" for line in text]
-                new = blockextract.parse(text)
-                self.scope.names |= {st.name for st in new if isinstance(st, s.VarDecl)}
-                return [dataclasses.replace(st, line=min(first + k, last)) for k, st in enumerate(new)]
-        self.notes += each
-        return alone
-
-    def block_forms(self, run: blockextract.Block) -> tuple[list[str], str] | None:
-        """The block's forms chosen together and why, cheaper as written than the block; None
-        when none is, or without a solver."""
-        try:
-            found = blockextract.rewrite(run, self.scope.module, self.ua)
-        except extract.SolverMissingError:
-            return None
-        if not found:
-            return None
-        best = found[0]
-        proven = "" if best.choice.proven else ", limite de temps : la meilleure trouvée"
-        return best.text, f"{best.choice.explanation or best.after.explanation}{proven}"
+                proven = "" if best.choice.proven else ", limite de temps : la meilleure trouvée"
+                lines, why = best.text, f"{best.choice.explanation or best.after.explanation}{proven}"
+        if self.frozen.put_lines(key, lines, why):
+            why += f" ; figé dans {name}"
+        return lines, why
 
     def statement(self, st: s.Assign | s.VarDecl, *, in_loop: bool) -> s.Stmt | None:
         value = st.value if isinstance(st, s.Assign) else st.init

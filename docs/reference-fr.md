@@ -3040,6 +3040,25 @@ Une variable du bloc que rien ne lit après lui disparaît : les trois lignes
 ensuite, deviennent `var y: u64 = 81 * a[i] + 36` (3 → 1 cycle par tour). Les variables
 ajoutées (`t0`, `t1`…) ne prennent aucun nom de la fonction.
 
+**Figé**, comme une expression : une entrée de `X.choices` par bloc, dans la section de la cible
+et du cœur. Sa clé est le texte exact du bloc, ses lignes séparées par ` ; `, puis les variables
+qu'il écrit et qu'on lit encore après lui ; sa valeur, les lignes choisies et la raison. Un bloc
+que les formes une à une gagnent est figé aussi, sans ligne : le solveur n'est plus demandé.
+
+```json
+"u += x * 9 + y ; v += x * 9 + z ; i += 1 | i, u, v": {
+ "lines": ["var t0: u64 = 9 * x", "u = u + (y + t0)", "v = v + (z + t0)", "i += 1"],
+ "why": "le renommage sature : 9 instructions pour 6 par cycle"
+}
+```
+
+Relues, les lignes sont vérifiées sans solveur : l'e-graph du bloc, saturé par les mêmes
+égalités, doit contenir la valeur de chaque variable lue après lui et chaque écriture en
+mémoire à sa place (`blockextract.proves`). Sinon, une erreur nomme l'entrée à retirer. Avec ou
+sans solveur, le même assembleur, octet pour octet (testé sur les deux cibles). Les lignes
+d'un bloc figé gardent leurs formes une à une figées aussi : la comparaison se refait à
+l'identique.
+
 ### `cpu-lang profile` : les cycles du programme réel, boucle par boucle
 
 `bench` mesure une boucle avec ses `@data`. `profile` exécute le programme entier, avec ses
@@ -8595,7 +8614,7 @@ src/cpu_lang/
 - [ ] Extraction d'un bloc de base : copies exactes et pression sur les registres (#694 ; fait :
   copies, registres, temps du solveur mesuré, la limite de 10 s tient)
 - [ ] Extraction d'un bloc de base : advise, `@opt(extract)`, choix figé (#695 ; fait :
-  `@opt(extract(block))`)
+  `@opt(extract(block))`, choix figé)
 - [x] `advise` : trois niveaux, sûre / hypothèse (confirmée par `--apply`) / explication (ce
   que le compilateur fait déjà : la division par une constante) (#10)
 - [x] `advise`, infrastructure : alias (`alias.py` : non / peut / certain, par `noalias`, types
