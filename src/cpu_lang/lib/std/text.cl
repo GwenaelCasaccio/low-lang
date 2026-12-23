@@ -11,7 +11,7 @@
 // Un bloc de 32 octets (16 sur aarch64) est comparé d'un coup ; son masque a un bit par octet égal.
 // text_split garde le masque du bloc d'un morceau à l'autre : des morceaux courts ne relisent pas le
 // texte. Rien n'est lu hors de la tranche.
-
+@safety(ptr)
 // --- un bloc --------------------------------------------------------------------------------
 // Un masque a un bit par octet, tous les 2^_TEXT_LANE bits : 1 sur x86-64 (pmovmskb), 4 sur aarch64
 // (shrn : NEON n'a pas de movemask).
@@ -120,7 +120,7 @@ fn _text_next(s: slice<u8>, from: u64, c: u8) -> (u64, u64) {
 fn _text_equal(a: ptr<u8>, b: ptr<u8>, n: u64) -> bool {
     var i: u64 = 0
     if (n < 8) {
-        while (i < n && a[i] == b[i]) {
+        while (i < n && a[i] == unsafe { b[i] }) {
             i += 1
         }
         var all: bool = i == n
@@ -128,15 +128,15 @@ fn _text_equal(a: ptr<u8>, b: ptr<u8>, n: u64) -> bool {
     }
     var last: u64 = n - 8
     while (i < last) {
-        var pa: ptr<u64> = ptr<u64>(&a[i])
-        var pb: ptr<u64> = ptr<u64>(&b[i])
+        unsafe { var pa: ptr<u64> = ptr<u64>(&a[i]) }
+        unsafe { var pb: ptr<u64> = ptr<u64>(&b[i]) }
         if (pa[0] != pb[0]) {
             return 0
         }
         i += 8
     }
-    var za: ptr<u64> = ptr<u64>(&a[last])     // les 8 derniers, qui recouvrent les précédents
-    var zb: ptr<u64> = ptr<u64>(&b[last])
+    unsafe { var za: ptr<u64> = ptr<u64>(&a[last]) }     // les 8 derniers, qui recouvrent les précédents
+    unsafe { var zb: ptr<u64> = ptr<u64>(&b[last]) }
     var tail_same: bool = za[0] == zb[0]
     return tail_same
 }
@@ -205,8 +205,8 @@ fn _text_candidates(p: ptr<u8>, ends: ptr<u8>, from: u64, places: u64, first: u8
     var f: u8x32 = splat(first)
     var l: u8x32 = splat(last)
     while (at + 32 <= places) {
-        var v: u8x32 = p[at]
-        var w: u8x32 = ends[at]
+        unsafe { var v: u8x32 = p[at] }
+        unsafe { var w: u8x32 = ends[at] }
         var m: u64
         vpcmpeqb v, v, f
         vpcmpeqb w, w, l
@@ -225,8 +225,8 @@ fn _text_candidates(p: ptr<u8>, ends: ptr<u8>, from: u64, places: u64, first: u8
     var f: u8x16 = splat(first)
     var l: u8x16 = splat(last)
     while (at + 16 <= places) {
-        var v: u8x16 = p[at]
-        var w: u8x16 = ends[at]
+        unsafe { var v: u8x16 = p[at] }
+        unsafe { var w: u8x16 = ends[at] }
         var m: u64
         cmeq v, v, f
         cmeq w, w, l
@@ -353,9 +353,9 @@ fn _letters(p: ptr<u8>, n: u64, seed: u64, rare: u64) -> u64 {
     while (i < n) {
         x = x * 6364136223846793005 + 1442695040888963407
         var v: u64 = (x >> 40) & rare
-        p[i] = 97
+        unsafe { p[i] = 97 }
         if (v == 0) {
-            p[i] = 98
+            unsafe { p[i] = 98 }
         }
         i += 1
     }
@@ -373,8 +373,8 @@ fn _check_find() -> u64 {
         while (m <= 20) {
             seed = _letters(&text[0], n, seed, 3)
             seed = _letters(&what[0], m, seed, 3)
-            var got: u64 = text_find(slice(&text[0], n), slice(&what[0], m))
-            var want: u64 = _slow_find(slice(&text[0], n), slice(&what[0], m))
+            unsafe { var got: u64 = text_find(slice(&text[0], n), slice(&what[0], m)) }
+            unsafe { var want: u64 = _slow_find(slice(&text[0], n), slice(&what[0], m)) }
             if (got != want) {
                 bad += 1
             }
@@ -394,7 +394,7 @@ fn _check_split(mask: u64) -> u64 {
     while (n <= 130) {
         seed = _letters(&text[0], n, seed, mask)
         var at: u64 = 0
-        for (w in text_split(slice(&text[0], n), 98)) {
+        for (w in text_split(unsafe { slice(&text[0], n) }, 98)) {
             var from: u64 = u64(w.ptr) - u64(&text[0])
             if (from != at) {
                 bad += 1

@@ -4089,8 +4089,9 @@ $ cpu-lang check examples/unsafe.cl
 
 Une seule instruction tient aussi sur sa ligne : `unsafe { p[i] = 0 }`, `unsafe { s += p[i] }`,
 `unsafe { var q: ptr<u8> = ptr<u8>(a) }` (la variable reste visible après, un bloc ne crée pas
-de portée), `unsafe { munmap(ptr<u8>(a), n) }`, `unsafe { return q[i] }` ou
-`unsafe { return (ptr<u8>(a), n) }`, et dans une expression : `while (unsafe { s[n] } != 0)`,
+de portée), `unsafe { munmap(ptr<u8>(a), n) }`, `unsafe { return q[i] }`,
+`unsafe { return (ptr<u8>(a), n) }`, `@copy` puis `unsafe { p[i] = x }`, et dans une
+expression : `while (unsafe { s[n] } != 0)`,
 `if (unsafe { mprotect(ptr<u8>(a), n, 0) } != 0)`. Aucune ligne ne bouge : la std passe
 ainsi sous `unsafe` (étape 3) sans décaler les numéros de ligne cités dans l'assembleur et les
 messages.
@@ -8200,6 +8201,7 @@ src/cpu_lang/
 - [x] `unsafe { stmt }` sur une ligne, `unsafe { e }` dans une expression ; std.rand,
   std.arena, std.task, std.file, std.num, std.sstack, std.str, std.hash et std.utf8 sous
   `@safety(ptr)`, chaque opération brute dans `unsafe` (#696, étape 3)
+- [x] std.deque, std.rc, std.text, std.io, std.bitset et std.string sous `@safety(ptr)` (#696, étape 3)
 - [x] `@unsafe` contagieux (un appel est une opération brute), `@trusted("raison")` : opérations
   brutes admises, raison listée par `check` (#696)
 - [x] Sous-tranches `a[lo..hi]` vérifiées sous `bounds(check)` : `hi <= a.len` et `lo <= hi`, prouvés

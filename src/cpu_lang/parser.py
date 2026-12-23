@@ -2067,6 +2067,12 @@ class _ToSyntax(Transformer[Token, s.Module]):
             raise ParseError(f"@copy : une affectation simple `p[i] = q[j]` (ici '{assign}')", meta.line, meta.column)
         return dataclasses.replace(assign, op="copy")
 
+    def unsafe_copy(self, meta: Meta, ch: list[Any]) -> s.Assign:
+        """`@copy` then `unsafe { p[i] = x }`: a struct copied on purpose, by a raw pointer (#696)."""
+        line = meta.line + 1  # the line after @copy
+        self.__dict__.setdefault("unsafe", []).append((line, line))
+        return s.Assign(ch[0], "copy", ch[1], line)
+
     def profiled_instr(self, meta: Meta, ch: list[Any]) -> s.Instr:
         profile, instr = ch
         if profile.expects or not profile.declared:

@@ -13,7 +13,7 @@
 // Un indice au-delà de bits n'est pas vérifié (comme p[i]). and, or, xor et minus prennent deux
 // ensembles de même taille : ce n'est pas vérifié non plus. Les bits du dernier mot au-delà de
 // bits restent à 0 : compter et parcourir n'ont pas de cas particulier.
-
+@safety(ptr)
 import std.alloc
 import std.mem
 import std.option
@@ -29,7 +29,7 @@ fn _bitset_words(bits: u64) -> u64 {
 }
 
 fn bitset_init(b: ptr<Bitset>, h: ptr<Heap>, bits: u64) -> bool {
-    b[0].words = ptr<u64>(8)  // vide : une adresse alignée jamais lue, pas 0 (ptr<T> n'est jamais nul, #82)
+    unsafe { b[0].words = ptr<u64>(8) }  // vide : une adresse alignée jamais lue, pas 0 (ptr<T> n'est jamais nul, #82)
     b[0].bits = 0
     var n: u64 = _bitset_words(bits)
     if (n == 0) {
@@ -50,7 +50,7 @@ fn bitset_free(b: ptr<Bitset>, h: ptr<Heap>) {
     if (n != 0) {
         dealloc(u64, h, b[0].words, n)
     }
-    b[0].words = ptr<u64>(8)  // vide : une adresse alignée jamais lue, pas 0 (ptr<T> n'est jamais nul, #82)
+    unsafe { b[0].words = ptr<u64>(8) }  // vide : une adresse alignée jamais lue, pas 0 (ptr<T> n'est jamais nul, #82)
     b[0].bits = 0
 }
 
@@ -61,7 +61,7 @@ fn bitset_set(b: ptr<Bitset>, i: u64) {
     var w: ptr<u64> = b[0].words
     var one: u64 = 1
     var k: u64 = i >> 6
-    w[k] |= one << (i & 63)
+    unsafe { w[k] |= one << (i & 63) }
 }
 
 @inline
@@ -70,7 +70,7 @@ fn bitset_clear(b: ptr<Bitset>, i: u64) {
     var one: u64 = 1
     var all: u64 = 0 - one
     var k: u64 = i >> 6
-    w[k] &= (one << (i & 63)) ^ all
+    unsafe { w[k] &= (one << (i & 63)) ^ all }
 }
 
 @inline
@@ -78,14 +78,14 @@ fn bitset_flip(b: ptr<Bitset>, i: u64) {
     var w: ptr<u64> = b[0].words
     var one: u64 = 1
     var k: u64 = i >> 6
-    w[k] ^= one << (i & 63)
+    unsafe { w[k] ^= one << (i & 63) }
 }
 
 @inline
 fn bitset_has(b: ptr<Bitset>, i: u64) -> bool {
     var w: ptr<u64> = b[0].words
     var k: u64 = i >> 6
-    var x: u64 = w[k] >> (i & 63)
+    unsafe { var x: u64 = w[k] >> (i & 63) }
     return bool(x & 1)
 }
 
@@ -98,13 +98,13 @@ fn bitset_next(b: ptr<Bitset>, i: u64) -> u64 {
     var w: ptr<u64> = b[0].words
     var n: u64 = _bitset_words(bits)
     var k: u64 = i >> 6
-    var x: u64 = w[k] >> (i & 63)
+    unsafe { var x: u64 = w[k] >> (i & 63) }
     if (x != 0) {
         return i + _bitset_first(x)
     }
     k += 1
     while (k < n) {
-        x = w[k]
+        unsafe { x = w[k] }
         if (x != 0) {
             return k * 64 + _bitset_first(x)
         }
@@ -120,10 +120,10 @@ fn _bitset_count(w: ptr<u64>, n: u64) -> u64 for x86_64 {
     var total: u64 = 0
     var i: u64 = 0
     while (i + 4 <= n) {
-        var a: u64 = w[i]
-        var b: u64 = w[i + 1]
-        var c: u64 = w[i + 2]
-        var d: u64 = w[i + 3]
+        unsafe { var a: u64 = w[i] }
+        unsafe { var b: u64 = w[i + 1] }
+        unsafe { var c: u64 = w[i + 2] }
+        unsafe { var d: u64 = w[i + 3] }
         total += popcount(a)
         total += popcount(b)
         total += popcount(c)
@@ -131,7 +131,7 @@ fn _bitset_count(w: ptr<u64>, n: u64) -> u64 for x86_64 {
         i += 4
     }
     while (i < n) {
-        var x: u64 = w[i]
+        unsafe { var x: u64 = w[i] }
         total += popcount(x)
         i += 1
     }
@@ -156,8 +156,8 @@ fn _bitset_count(w: ptr<u64>, n: u64) -> u64 for aarch64 {
         var k: u64 = 8 * i
         var last: u64 = 8 * end - 32
         while (k <= last) {
-            var a: u8x16 = p[k]
-            var b: u8x16 = p[k + 16]
+            unsafe { var a: u8x16 = p[k] }
+            unsafe { var b: u8x16 = p[k + 16] }
             cnt a, a
             cnt b, b
             udot s, a, ones
@@ -173,7 +173,7 @@ fn _bitset_count(w: ptr<u64>, n: u64) -> u64 for aarch64 {
         total += (lo & 4294967295) + (lo >> 32) + (hi & 4294967295) + (hi >> 32)
     }
     while (i < n) {
-        var x: u64 = w[i]
+        unsafe { var x: u64 = w[i] }
         total += popcount(x)
         i += 1
     }
@@ -203,7 +203,7 @@ fn bitset_minus(a: ptr<Bitset>, b: ptr<Bitset>) {
 
 fn _zip(a: ptr<u64>, b: ptr<u64>, n: u64, comptime f: fn(u64, u64) -> u64) {
     for i in 0..n {
-        a[i] = f(a[i], b[i])
+        unsafe { a[i] = f(a[i], b[i]) }
     }
 }
 

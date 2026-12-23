@@ -487,3 +487,24 @@ def test_an_unsafe_expression_fits_in_a_condition() -> None:
     f = parser.parse(source).functions[0]
     assert f.unsafe_blocks == ((4, 4),)
     assert [(line, safe) for line, _, safe in f.raw] == [(4, True)]
+
+
+def test_a_copy_and_a_condition_fit_in_unsafe() -> None:
+    """`@copy` then `unsafe { p[i] = x }`, and `unsafe { ok = p[i] == 1 }`: still one line each (#696, step 3)."""
+    source = """struct P {
+    a: u64
+    b: u64
+}
+
+@safety(ptr)
+fn f(p: ptr<P>, x: P, i: u64, c: ptr<u64>) -> bool {
+    @copy
+    unsafe { p[i] = x }
+    var ok: bool = 0
+    unsafe { ok = c[1] == 1 }
+    return ok
+}
+"""
+    f = next(f for f in parser.parse(source).functions if f.name == "f")
+    assert f.unsafe_blocks == ((9, 9), (11, 11))
+    assert [(line, safe) for line, _, safe in f.raw] == [(9, True), (11, True)]
