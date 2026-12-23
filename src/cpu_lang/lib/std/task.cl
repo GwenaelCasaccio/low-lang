@@ -16,7 +16,7 @@
 // TASK_CAP tâches sont déjà là. Une tâche qui attend une autre l'attend par until(...) sur une
 // cellule que l'autre écrit : elles ne tournent jamais en même temps (un seul thread), sans
 // verrou ni atomique.
-
+@safety(ptr)
 const TASK_CAP = 16
 
 struct Tasks {
@@ -36,8 +36,8 @@ fn task_add(ts: mut ptr<Tasks>, poll: fn(u64) -> bool, frame: u64) -> bool {
     if (n >= TASK_CAP) {
         return 0
     }
-    var fs: ptr<fn(u64) -> bool> = ptr<fn(u64) -> bool>(u64(&ts[0].polls[0]))
-    fs[n] = poll
+    unsafe { var fs: ptr<fn(u64) -> bool> = ptr<fn(u64) -> bool>(u64(&ts[0].polls[0])) }
+    unsafe { fs[n] = poll }
     ts[0].frames[n] = frame
     ts[0].n = n + 1
     return 1
@@ -48,14 +48,14 @@ fn task_add(ts: mut ptr<Tasks>, poll: fn(u64) -> bool, frame: u64) -> bool {
 @inline
 fn task_run(ts: mut ptr<Tasks>) -> u64 {
     var n: u64 = ts[0].n
-    var fs: ptr<fn(u64) -> bool> = ptr<fn(u64) -> bool>(u64(&ts[0].polls[0]))
+    unsafe { var fs: ptr<fn(u64) -> bool> = ptr<fn(u64) -> bool>(u64(&ts[0].polls[0])) }
     var left: u64 = (u64(1) << n) - 1
     var polls: u64 = 0
     while (left != 0) {
         for (var i: u64 = 0; i < n; i += 1) {
             if (((left >> i) & 1) != 0) {
                 polls += 1
-                var f: fn(u64) -> bool = fs[i]
+                unsafe { var f: fn(u64) -> bool = fs[i] }
                 var done: bool = f(ts[0].frames[i])
                 if (done) {
                     left = left ^ (u64(1) << i)
@@ -78,7 +78,7 @@ async fn _task_pong(c: ptr<u64>, rounds: u64) {
     for (var k: u64 = 0; k < rounds; k += 1) {
         await until(c[0] == 2 * k + 1)
         c[0] = 2 * k + 2
-        c[1] += 1
+        unsafe { c[1] += 1 }
     }
 }
 

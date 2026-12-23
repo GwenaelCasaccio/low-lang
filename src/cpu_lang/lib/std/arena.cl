@@ -15,7 +15,7 @@
 // comme un tableau, ce que le préchargeur matériel suit. Pas de libération une par une : une
 // arène convient aux objets qui meurent ensemble (une requête, un passage). Pleine, elle rend
 // None, comme le tas (#273) : rien ne s'arrête tout seul.
-
+@safety(ptr)
 import std.alloc
 
 struct Arena {
@@ -32,7 +32,7 @@ fn arena_init(a: ptr<Arena>, h: ptr<Heap>, bytes: u64) -> bool {
     a[0].used = 0
     var o: Option<ptr<u8>> = alloc(u8, h, bytes)
     if (o.tag == Option.None) {
-        a[0].base = ptr<u8>(1)  // vide : une adresse alignée jamais lue, pas 0 (ptr<T> n'est jamais nul, #82)
+        unsafe { a[0].base = ptr<u8>(1) }  // vide : une adresse alignée jamais lue, pas 0 (ptr<T> n'est jamais nul, #82)
         a[0].cap = 0
         return 0
     }
@@ -87,7 +87,7 @@ fn arena_free(a: ptr<Arena>) {
         }
         dealloc(u8, a[0].heap, a[0].base, a[0].cap)
     }
-    a[0].base = ptr<u8>(1)  // vide : une adresse alignée jamais lue, pas 0 (ptr<T> n'est jamais nul, #82)
+    unsafe { a[0].base = ptr<u8>(1) }  // vide : une adresse alignée jamais lue, pas 0 (ptr<T> n'est jamais nul, #82)
     a[0].used = 0
     a[0].cap = 0
 }

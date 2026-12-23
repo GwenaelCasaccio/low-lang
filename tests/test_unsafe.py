@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import shutil
+from pathlib import Path
 
 import pytest
 from typer.testing import CliRunner
@@ -348,3 +349,40 @@ fn f(h: ptr<Heap>, n: u64, i: u64) -> u64 {
     f = next(f for f in parser.parse(source).functions if f.name == "f")
     assert f.raw == ()
     assert [w for _, _, w in f.sites] == ["R5 : i < p.block.len prouvé (p.block.len == n, i < n), aucune vérification"]
+
+
+ONE_LINE = """@safety(ptr)
+fn f(p: ptr<u64>, a: u64, i: u64) -> (u64, u64) {
+    unsafe { p[i] = 3 }
+    unsafe { var q: ptr<u64> = ptr<u64>(a) }
+    unsafe { touch(ptr<u64>(a)) }
+    if (i > 9) {
+        unsafe { return q[i] }
+    }
+    unsafe { return (q[i], p[i]) }
+}
+
+fn touch(p: ptr<u64>) {
+}
+"""
+
+
+def test_an_unsafe_statement_fits_on_its_line() -> None:
+    """#696, step 3: `unsafe { stmt }` keeps the line count, so the std moves to unsafe without moving a line."""
+    f = next(f for f in parser.parse(ONE_LINE).functions if f.name == "f")
+    assert f.unsafe_blocks == ((3, 3), (4, 4), (5, 5), (7, 7), (9, 9))
+    assert [line for line, _, safe in f.raw if not safe] == []
+    assert len(f.raw) == 6
+
+
+def test_the_std_modules_under_safety_have_no_raw_operation_left() -> None:
+    """A std module that declares @safety(ptr) writes each raw operation in unsafe (#696, step 3)."""
+    lib = Path(parser.__file__).parent / "lib" / "std"
+    migrated = [p for p in sorted(lib.glob("*.cl")) if "\n@safety(ptr)\n" in p.read_text()]
+    assert {p.stem for p in migrated} >= {"rand", "arena", "task", "file"}
+    for path in migrated:
+        module = parser.parse(path.read_text(), base=path.parent)
+        left = [
+            (f.name, line, text) for f in module.functions if f.module is None for line, text, safe in f.raw if not safe
+        ]
+        assert left == [], path.name
