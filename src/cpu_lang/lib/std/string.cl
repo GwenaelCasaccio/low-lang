@@ -22,7 +22,7 @@
 // peut allouer (toujours le même pour une chaîne, ce n'est pas vérifié) ; l'échec est rendu. Les
 // octets sont de l'UTF-8 par convention, rien ne le vérifie, et aucun 0 ne les termine.
 // Une tranche de la chaîne n'est valable que jusqu'au prochain appel qui la change.
-
+@safety(ptr)
 import std.alloc
 import std.array
 import std.float
@@ -87,8 +87,8 @@ fn string_insert(s: ptr<String>, h: ptr<Heap>, at: u64, text: slice<u8>) -> bool
     }
     var inside: u64 = u64(text.ptr) - u64(data)      // text avant data : un très grand nombre
     if (n <= cap - len && inside >= len) {
-        var hole: ptr<u8> = &data[at]
-        move(u8, &hole[n], hole, len - at)
+        unsafe { var hole: ptr<u8> = &data[at] }
+        unsafe { move(u8, &hole[n], hole, len - at) }
         copy(u8, hole, text.ptr, n)
         s[0].bytes.len = len + n
         return 1
@@ -106,9 +106,9 @@ fn string_insert(s: ptr<String>, h: ptr<Heap>, at: u64, text: slice<u8>) -> bool
     }
     var p: ptr<u8> = o.Some
     copy(u8, p, data, at)
-    var mid: ptr<u8> = &p[at]
+    unsafe { var mid: ptr<u8> = &p[at] }
     copy(u8, mid, text.ptr, n)
-    copy(u8, &mid[n], &data[at], len - at)
+    unsafe { copy(u8, &mid[n], &data[at], len - at) }
     string_free(s, h)
     s[0].bytes.data = p
     s[0].bytes.len = len + n
@@ -123,7 +123,7 @@ fn string_write_u64(s: ptr<String>, h: ptr<Heap>, x: u64) -> bool {
     }
     var len: u64 = s[0].bytes.len
     var data: ptr<u8> = s[0].bytes.data
-    s[0].bytes.len = len + num_write_u64(&data[len], x)
+    unsafe { s[0].bytes.len = len + num_write_u64(&data[len], x) }
     return 1
 }
 
@@ -133,7 +133,7 @@ fn string_write_i64(s: ptr<String>, h: ptr<Heap>, x: i64) -> bool {
     }
     var len: u64 = s[0].bytes.len
     var data: ptr<u8> = s[0].bytes.data
-    s[0].bytes.len = len + num_write_i64(&data[len], x)
+    unsafe { s[0].bytes.len = len + num_write_i64(&data[len], x) }
     return 1
 }
 
@@ -144,7 +144,7 @@ fn string_write_f64(s: ptr<String>, h: ptr<Heap>, x: f64) -> bool {
     }
     var len: u64 = s[0].bytes.len
     var data: ptr<u8> = s[0].bytes.data
-    s[0].bytes.len = len + float_write(&data[len], x)
+    unsafe { s[0].bytes.len = len + float_write(&data[len], x) }
     return 1
 }
 
@@ -154,7 +154,7 @@ fn string_write_f32(s: ptr<String>, h: ptr<Heap>, x: f32) -> bool {
     }
     var len: u64 = s[0].bytes.len
     var data: ptr<u8> = s[0].bytes.data
-    s[0].bytes.len = len + float_write_f32(&data[len], x)
+    unsafe { s[0].bytes.len = len + float_write_f32(&data[len], x) }
     return 1
 }
 
@@ -186,7 +186,7 @@ struct SmallString {
 }
 
 fn small_init(s: ptr<SmallString>) {
-    s[0].data = ptr<u8>(1)  // vide : une adresse alignée jamais lue, pas 0 (ptr<T> n'est jamais nul, #82)
+    unsafe { s[0].data = ptr<u8>(1) }  // vide : une adresse alignée jamais lue, pas 0 (ptr<T> n'est jamais nul, #82)
     s[0].len = 0
     s[0].cap = 0
 }
@@ -203,7 +203,7 @@ fn small_free(s: ptr<SmallString>, h: ptr<Heap>) {
 @inline
 fn small_on_heap(s: ptr<SmallString>) -> bool {
     var raw: ptr<u8> = ptr<u8>(s)
-    var long: bool = raw[23] >= 128
+    unsafe { var long: bool = raw[23] >= 128 }
     return long
 }
 
@@ -211,38 +211,38 @@ fn small_on_heap(s: ptr<SmallString>) -> bool {
 @inline
 fn small_as_slice(s: ptr<SmallString>) -> slice<u8> {
     var raw: ptr<u8> = ptr<u8>(s)
-    var n: u64 = raw[23]
+    unsafe { var n: u64 = raw[23] }
     if (n >= 128) {
         raw = s[0].data
         n = s[0].len
     }
-    return slice(raw, n)
+    unsafe { return slice(raw, n) }
 }
 
 // Plus aucun octet ; un bloc pris au tas reste.
 fn small_clear(s: ptr<SmallString>) {
     var raw: ptr<u8> = ptr<u8>(s)
-    if (raw[23] >= 128) {
+    if (unsafe { raw[23] } >= 128) {
         s[0].len = 0
     } else {
-        raw[23] = 0
+        unsafe { raw[23] = 0 }
     }
 }
 
 // Un octet à la fin. 0 : le tas refuse, s intacte.
 fn small_push(s: ptr<SmallString>, h: ptr<Heap>, c: u8) -> bool {
     var raw: ptr<u8> = ptr<u8>(s)
-    var n: u64 = raw[23]
+    unsafe { var n: u64 = raw[23] }
     if (n < SMALL_MAX) {
-        raw[n] = c
-        raw[23] = u8(n + 1)
+        unsafe { raw[n] = c }
+        unsafe { raw[23] = u8(n + 1) }
         return 1
     }
     if (n >= 128) {
         n = s[0].len
         if (n < s[0].cap - _SMALL_LONG) {
             raw = s[0].data
-            raw[n] = c
+            unsafe { raw[n] = c }
             s[0].len = n + 1
             return 1
         }
@@ -266,11 +266,11 @@ fn _copied(dst: ptr<u8>, src: ptr<u8>, n: u64) -> bool {
 // text à la fin ; il peut être une tranche de s. 0 : le tas refuse, s intacte.
 fn small_append(s: ptr<SmallString>, h: ptr<Heap>, text: slice<u8>) -> bool {
     var raw: ptr<u8> = ptr<u8>(s)
-    var n: u64 = raw[23]
+    unsafe { var n: u64 = raw[23] }
     if (n < 128) {
         if (text.len <= SMALL_MAX - n) {
-            raw[23] = u8(n + text.len)
-            var end: ptr<u8> = &raw[n]
+            unsafe { raw[23] = u8(n + text.len) }
+            unsafe { var end: ptr<u8> = &raw[n] }
             return tail _copied(end, text.ptr, text.len)
         }
     } else {
@@ -278,7 +278,7 @@ fn small_append(s: ptr<SmallString>, h: ptr<Heap>, text: slice<u8>) -> bool {
         if (text.len <= s[0].cap - _SMALL_LONG - n) {
             raw = s[0].data
             s[0].len = n + text.len
-            var last: ptr<u8> = &raw[n]
+            unsafe { var last: ptr<u8> = &raw[n] }
             return tail _copied(last, text.ptr, text.len)
         }
     }
@@ -303,7 +303,7 @@ fn _small_move(s: ptr<SmallString>, h: ptr<Heap>, more: ptr<u8>, n: u64) -> bool
     var p: ptr<u8> = o.Some
     var len: u64 = old.len
     copy(u8, p, old.ptr, len)
-    copy(u8, &p[len], more, n)
+    unsafe { copy(u8, &p[len], more, n) }
     small_free(s, h)
     s[0].data = p
     s[0].len = len + n

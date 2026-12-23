@@ -27,7 +27,7 @@
 //
 // L'écrivain qui est aussi lecteur se met hors ligne (rcu_offline) avant rcu_synchronize, sinon
 // il s'attendrait lui-même.
-
+@safety(ptr)
 const RCU_THREADS = 16         // lecteurs inscrits au plus
 
 struct Rcu {

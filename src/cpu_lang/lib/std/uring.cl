@@ -22,7 +22,7 @@
 // io_uring_enter : il donne au noyau toutes les requêtes du tour, et attend au moins une fin
 // quand il y a des requêtes en vol et aucune fin à lire. Le coût affiché : un appel système par
 // tour, pour toutes les requêtes du tour (uring_enters le compte).
-
+@safety(ptr)
 import std.sys
 import std.task
 import std.option
@@ -108,8 +108,8 @@ fn uring_init(r: mut ptr<Ring>, entries: u32) -> bool {
     r[0].cq_head = base + u64(p[20])
     r[0].cq_tail = base + u64(p[21])
     r[0].cqes = base + u64(p[25])
-    var sq_mask: ptr<u32> = ptr<u32>(base + u64(p[12]))
-    var cq_mask: ptr<u32> = ptr<u32>(base + u64(p[22]))
+    unsafe { var sq_mask: ptr<u32> = ptr<u32>(base + u64(p[12])) }
+    unsafe { var cq_mask: ptr<u32> = ptr<u32>(base + u64(p[22])) }
     r[0].sq_mask = u64(sq_mask[0])
     r[0].cq_mask = u64(cq_mask[0])
     r[0].pending = 0
@@ -121,8 +121,8 @@ fn uring_init(r: mut ptr<Ring>, entries: u32) -> bool {
 }
 
 fn uring_close(r: mut ptr<Ring>) {
-    var a: i64 = sys_munmap(ptr<u8>(r[0].sqes), r[0].sqes_size)
-    var b: i64 = sys_munmap(ptr<u8>(r[0].ring), r[0].ring_size)
+    unsafe { var a: i64 = sys_munmap(ptr<u8>(r[0].sqes), r[0].sqes_size) }
+    unsafe { var b: i64 = sys_munmap(ptr<u8>(r[0].ring), r[0].ring_size) }
     var c: i64 = sys_close(i32(r[0].fd))
 }
 
@@ -138,20 +138,20 @@ fn _uring_take(r: ptr<Ring>) -> u64 {
 
 // une SQE écrite et publiée (la queue avance) ; le noyau la lira au prochain io_uring_enter
 fn _uring_push(r: ptr<Ring>, op: u64, fd: i32, addr: u64, len: u64, off: u64, slot: u64) {
-    var tail_at: ptr<u32> = ptr<u32>(r[0].sq_tail)
+    unsafe { var tail_at: ptr<u32> = ptr<u32>(r[0].sq_tail) }
     var tail: u32 = tail_at[0]             // nous seuls l'écrivons
     var idx: u64 = u64(tail) & r[0].sq_mask
-    var sqe: ptr<u64> = ptr<u64>(r[0].sqes + 64 * idx)
+    unsafe { var sqe: ptr<u64> = ptr<u64>(r[0].sqes + 64 * idx) }
     for (var w: u64 = 0; w < 8; w += 1) {
-        sqe[w] = 0
+        unsafe { sqe[w] = 0 }
     }
     sqe[0] = op | (u64(u32(fd)) << 32)     // opcode, flags, ioprio, puis fd
-    sqe[1] = off
-    sqe[2] = addr
-    sqe[3] = len                           // len (32 bits), rw_flags 0
-    sqe[4] = slot                          // user_data : la case
-    var array: ptr<u32> = ptr<u32>(r[0].sq_array)
-    array[idx] = u32(idx)
+    unsafe { sqe[1] = off }
+    unsafe { sqe[2] = addr }
+    unsafe { sqe[3] = len }                           // len (32 bits), rw_flags 0
+    unsafe { sqe[4] = slot }                          // user_data : la case
+    unsafe { var array: ptr<u32> = ptr<u32>(r[0].sq_array) }
+    unsafe { array[idx] = u32(idx) }
     fence(release)                         // la SQE écrite avant la queue publiée
     tail_at[0] = tail + 1
     r[0].pending += 1
@@ -161,15 +161,15 @@ fn _uring_push(r: ptr<Ring>, op: u64, fd: i32, addr: u64, len: u64, off: u64, sl
 
 // les fins écrites par le noyau, chacune dans sa case
 fn _uring_reap(r: ptr<Ring>) {
-    var head_at: ptr<u32> = ptr<u32>(r[0].cq_head)
-    var tail_at: ptr<u32> = ptr<u32>(r[0].cq_tail)
+    unsafe { var head_at: ptr<u32> = ptr<u32>(r[0].cq_head) }
+    unsafe { var tail_at: ptr<u32> = ptr<u32>(r[0].cq_tail) }
     var head: u32 = head_at[0]
     var tail: u32 = tail_at[0]
     fence(acquire)                         // les CQE lues après la queue
     while (head != tail) {
-        var cqe: ptr<u64> = ptr<u64>(r[0].cqes + 16 * (u64(head) & r[0].cq_mask))
+        unsafe { var cqe: ptr<u64> = ptr<u64>(r[0].cqes + 16 * (u64(head) & r[0].cq_mask)) }
         var slot: u64 = cqe[0] & (URING_SLOTS - 1)
-        var res: ptr<i32> = ptr<i32>(r[0].cqes + 16 * (u64(head) & r[0].cq_mask) + 8)
+        unsafe { var res: ptr<i32> = ptr<i32>(r[0].cqes + 16 * (u64(head) & r[0].cq_mask) + 8) }
         r[0].results[slot] = i64(res[0])
         r[0].ready[slot] = 1
         r[0].inflight -= 1
@@ -201,16 +201,16 @@ fn uring_poll_read(t: mut ptr<uring_read.frame>) -> Option<i64> {
 /// r sans mut : les frames des tâches le gardent aussi.
 fn uring_run(r: ptr<Ring>, ts: mut ptr<Tasks>) -> u64 {
     var n: u64 = ts[0].n
-    var fs: ptr<fn(u64) -> bool> = ptr<fn(u64) -> bool>(u64(&ts[0].polls[0]))
+    unsafe { var fs: ptr<fn(u64) -> bool> = ptr<fn(u64) -> bool>(u64(&ts[0].polls[0])) }
     var left: u64 = (u64(1) << n) - 1
     var polls: u64 = 0
-    var cq_tail: ptr<u32> = ptr<u32>(r[0].cq_tail)
-    var cq_head: ptr<u32> = ptr<u32>(r[0].cq_head)
+    unsafe { var cq_tail: ptr<u32> = ptr<u32>(r[0].cq_tail) }
+    unsafe { var cq_head: ptr<u32> = ptr<u32>(r[0].cq_head) }
     while (left != 0) {
         for (var i: u64 = 0; i < n; i += 1) {
             if (((left >> i) & 1) != 0) {
                 polls += 1
-                var f: fn(u64) -> bool = fs[i]
+                unsafe { var f: fn(u64) -> bool = fs[i] }
                 var done: bool = f(ts[0].frames[i])
                 if (done) {
                     left = left ^ (u64(1) << i)
@@ -250,15 +250,15 @@ fn uring_requests(r: ptr<Ring>) -> u64 {
 // un lecteur : les morceaux id, id + k, id + 2k... de fd, dans sa part de buf ; les octets et
 // leur somme dans out[2 id], out[2 id + 1]
 async fn _uring_reader(r: ptr<Ring>, fd: i32, buf: ptr<u8>, chunk: u64, k: u64, id: u64, out: ptr<u64>) {
-    var mine: ptr<u8> = &buf[id * chunk]
+    unsafe { var mine: ptr<u8> = &buf[id * chunk] }
     var off: u64 = id * chunk
     var got: i64 = 1
     while (got > 0) {
         got = await uring_read(r, fd, mine, chunk, off)
         if (got > 0) {
-            out[2 * id] += u64(got)
+            unsafe { out[2 * id] += u64(got) }
             for (var j: u64 = 0; j < u64(got); j += 1) {
-                out[2 * id + 1] += u64(mine[j])
+                unsafe { out[2 * id + 1] += u64(mine[j]) }
             }
         }
         off += k * chunk
@@ -271,7 +271,7 @@ fn _uring_plain(fd: i32, buf: ptr<u8>, chunk: u64, out: ptr<u64>) {
     while (got > 0) {
         out[0] += u64(got)
         for (var j: u64 = 0; j < u64(got); j += 1) {
-            out[1] += u64(buf[j])
+            unsafe { out[1] += u64(buf[j]) }
         }
         got = sys_read(fd, buf, chunk)
     }

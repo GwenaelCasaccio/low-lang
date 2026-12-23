@@ -13,7 +13,7 @@
 // même avec la position de lecture, et rend la case pour le tour suivant (seq = pos + N). Les deux
 // positions sont sur deux lignes à part ; les producteurs se disputent la première, les
 // consommateurs la seconde. L'anneau commence à une adresse multiple de 64.
-
+@safety(ptr)
 import std.option
 
 struct Mpmc(comptime T: type, comptime N: u64) {

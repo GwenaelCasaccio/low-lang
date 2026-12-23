@@ -11,7 +11,7 @@
 // le résultat est celui du noyau, -errno en cas d'erreur. Les numéros diffèrent d'une cible à
 // l'autre : une variante par cible (x86-64 : arch/x86/entry/syscalls/syscall_64.tbl ;
 // aarch64 : include/uapi/asm-generic/unistd.h). Le simulateur ne voit pas le noyau.
-
+@safety(ptr)
 const AT_FDCWD = -100        // openat : un chemin relatif part du répertoire courant
 const O_RDONLY = 0
 const O_WRONLY = 1

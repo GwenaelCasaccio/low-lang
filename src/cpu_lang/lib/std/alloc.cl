@@ -29,7 +29,7 @@
 // la plus grande puissance de 2 qui divise sa classe, au plus 64 : 16 pour les petits, 64 dès
 // 64 o. Le chemin rapide : la classe, une lecture de la tête, une lecture du suivant, une
 // écriture ; dealloc : la classe, une lecture, deux écritures.
-
+@safety(ptr)
 import std.sys
 import std.option
 
@@ -66,11 +66,11 @@ fn heap_init(h: ptr<Heap>, limit: u64) -> bool {
     h[0].limit = limit
     h[0].guard = 0
     if (page < 0) {
-        h[0].heads = ptr<u64>(8)  // vide : une adresse alignée jamais lue, pas 0 (ptr<T> n'est jamais nul, #82)
+        unsafe { h[0].heads = ptr<u64>(8) }  // vide : une adresse alignée jamais lue, pas 0 (ptr<T> n'est jamais nul, #82)
         h[0].mapped = 0
         return 0
     }
-    h[0].heads = ptr<u64>(page)       // mmap rend des pages à zéro : toutes les listes vides
+    unsafe { h[0].heads = ptr<u64>(page) }       // mmap rend des pages à zéro : toutes les listes vides
     h[0].mapped = 4096
     return 1
 }
@@ -86,7 +86,7 @@ fn heap_init_in(h: ptr<Heap>, mem: ptr<u8>, bytes: u64) -> bool {
     h[0].limit = 0
     h[0].guard = 0
     if (bytes < 1024 || (at & 7) != 0) {
-        h[0].heads = ptr<u64>(8)  // vide : une adresse alignée jamais lue, pas 0 (ptr<T> n'est jamais nul, #82)
+        unsafe { h[0].heads = ptr<u64>(8) }  // vide : une adresse alignée jamais lue, pas 0 (ptr<T> n'est jamais nul, #82)
         h[0].next = 0
         h[0].end = 0
         return 0
@@ -94,7 +94,7 @@ fn heap_init_in(h: ptr<Heap>, mem: ptr<u8>, bytes: u64) -> bool {
     var heads: ptr<u64> = ptr<u64>(mem)
     var c: u64 = 0
     while (c < HEAP_CLASSES) {
-        heads[c] = 0
+        unsafe { heads[c] = 0 }
         c += 1
     }
     h[0].heads = heads
@@ -122,7 +122,7 @@ fn _vg(req: u64, a: u64, b: u64, c: u64, d: u64) {
 // compte les pages de chaque bloc et sa page protégée.
 fn heap_init_guard(h: ptr<Heap>, limit: u64) -> bool {
     comptime if (CL_TESTING == 1) {
-        h[0].heads = ptr<u64>(8)  // vide : une adresse alignée jamais lue, pas 0 (ptr<T> n'est jamais nul, #82)
+        unsafe { h[0].heads = ptr<u64>(8) }  // vide : une adresse alignée jamais lue, pas 0 (ptr<T> n'est jamais nul, #82)
         h[0].next = 0
         h[0].end = 0
         h[0].chunks = 0
@@ -192,9 +192,9 @@ fn _heap_carve(h: ptr<Heap>, c: u64) -> u64 {
             return 0
         }
         h[0].mapped += bytes
-        var chunk: ptr<u64> = ptr<u64>(m)
+        unsafe { var chunk: ptr<u64> = ptr<u64>(m) }
         chunk[0] = h[0].chunks        // la tranche précédente, pour heap_release
-        chunk[1] = bytes              // et sa taille
+        unsafe { chunk[1] = bytes }              // et sa taille
         h[0].chunks = u64(m)
         h[0].end = u64(m) + bytes
         at = u64(m) + 64              // les 64 premiers octets : l'en-tête de la tranche
@@ -219,7 +219,7 @@ fn _heap_map(h: ptr<Heap>, bytes: u64) -> u64 {
 
 fn _heap_unmap(h: ptr<Heap>, p: u64, bytes: u64) {
     var size: u64 = (bytes + 4095) & (0 - 4096)
-    sys_munmap(ptr<u8>(p), size)
+    unsafe { sys_munmap(ptr<u8>(p), size) }
     h[0].mapped -= size
 }
 
@@ -241,7 +241,7 @@ fn _alloc_slow(comptime T: type, h: ptr<Heap>, n: u64) -> Option<ptr<T>> {
     comptime if (CL_TESTING == 1) {
         _vg(VG_MALLOCLIKE, p, bytes, 0, 0)
     }
-    return Option.Some(ptr<T>(p))
+    unsafe { return Option.Some(ptr<T>(p)) }
 }
 
 // Un bloc du tas de garde : le harnais de test le place et le suit (cl_guard_alloc).
@@ -260,7 +260,7 @@ fn _alloc_guard(comptime T: type, h: ptr<Heap>, n: u64) -> Option<ptr<T>> {
             return Option.None
         }
         h[0].mapped += span
-        return Option.Some(ptr<T>(p))
+        unsafe { return Option.Some(ptr<T>(p)) }
     }
     return Option.None
 }
@@ -279,19 +279,19 @@ fn alloc(comptime T: type, h: ptr<Heap>, n: u64) -> Option<ptr<T>> {
     }
     var c: u64 = heap_class(n * size_of(T))
     var heads: ptr<u64> = h[0].heads
-    var p: u64 = heads[c]
+    unsafe { var p: u64 = heads[c] }
     if (p == 0) {
         return tail _alloc_slow(T, h, n)
     }
-    var block: ptr<u64> = ptr<u64>(p)
+    unsafe { var block: ptr<u64> = ptr<u64>(p) }
     comptime if (CL_TESTING == 1) {
         _vg(VG_DEFINED, p, 8, 0, 0)       // valgrind : le lien d'un bloc libre se lit
     }
-    heads[c] = block[0]           // le suivant devient la tête
+    unsafe { heads[c] = block[0] }           // le suivant devient la tête
     comptime if (CL_TESTING == 1) {
         _vg(VG_MALLOCLIKE, p, n * size_of(T), 0, 0)
     }
-    return Option.Some(ptr<T>(p))
+    unsafe { return Option.Some(ptr<T>(p)) }
 }
 
 // Rendre un bloc à son tas, avec le nombre d'éléments donné à alloc.
@@ -313,8 +313,8 @@ fn dealloc(comptime T: type, h: ptr<Heap>, p: ptr<T>, n: u64) {
     var c: u64 = heap_class(n * size_of(T))
     var heads: ptr<u64> = h[0].heads
     var block: ptr<u64> = ptr<u64>(p)
-    block[0] = heads[c]
-    heads[c] = u64(p)
+    unsafe { block[0] = heads[c] }
+    unsafe { heads[c] = u64(p) }
     comptime if (CL_TESTING == 1) {
         _vg(VG_FREELIKE, u64(p), 0, 0, 0)  // après le lien écrit : le bloc n'est plus à personne
     }
@@ -369,17 +369,17 @@ fn heap_release(h: ptr<Heap>) {
     }
     var c: u64 = h[0].chunks
     while (c != 0) {
-        var chunk: ptr<u64> = ptr<u64>(c)
+        unsafe { var chunk: ptr<u64> = ptr<u64>(c) }
         var prev: u64 = chunk[0]
-        var bytes: u64 = chunk[1]
-        sys_munmap(ptr<u8>(c), bytes)
+        unsafe { var bytes: u64 = chunk[1] }
+        unsafe { sys_munmap(ptr<u8>(c), bytes) }
         h[0].mapped -= bytes
         c = prev
     }
     if (h[0].mapped != 0) {             // la page des listes (heap_init_in : rien de demandé)
         sys_munmap(ptr<u8>(h[0].heads), 4096)
     }
-    h[0].heads = ptr<u64>(8)  // vide : une adresse alignée jamais lue, pas 0 (ptr<T> n'est jamais nul, #82)
+    unsafe { h[0].heads = ptr<u64>(8) }  // vide : une adresse alignée jamais lue, pas 0 (ptr<T> n'est jamais nul, #82)
     h[0].mapped = 0
     h[0].chunks = 0
     h[0].next = 0

@@ -1,7 +1,7 @@
 // std.sort : trier des nombres (#279). sort : radix, un octet par passe, avec un tampon donné par
 // l'appelant ; insertion jusqu'à 48 éléments (96 sur 64 bits). Flottants : ordre total IEEE (-NaN, -inf, ..., -0.0,
 // +0.0, ..., +inf, +NaN).
-
+@safety(ptr)
 import std.mem
 
 // Les types que sort sait trier : chacun par ses bits, vus comme un entier non signé
@@ -158,17 +158,17 @@ fn sort(comptime T: Sortable, a: ptr<T>, n: u64, tmp: ptr<T>) {
 fn _insertion(comptime T: type, a: ptr<T>, n: u64, comptime less: fn(T, T) -> bool) {
     var i: u64 = 1
     while (i < n) {
-        var x: T = a[i]
+        unsafe { var x: T = a[i] }
         var j: u64 = i
         while (j > 0) {
-            var y: T = a[j - 1]
+            unsafe { var y: T = a[j - 1] }
             if (!less(x, y)) {
                 break
             }
-            a[j] = y
+            unsafe { a[j] = y }
             j -= 1
         }
-        a[j] = x
+        unsafe { a[j] = x }
         i += 1
     }
 }
@@ -177,16 +177,16 @@ fn _insertion(comptime T: type, a: ptr<T>, n: u64, comptime less: fn(T, T) -> bo
 fn _histograms(comptime K: type, a: ptr<K>, n: u64, h: ptr<u64>) {
     var k: u64 = 0
     while (k < size_of(K) * 256) {
-        h[k] = 0
+        unsafe { h[k] = 0 }
         k += 1
     }
     var i: u64 = 0
     while (i < n) {
-        var x: u64 = u64(a[i])
+        unsafe { var x: u64 = u64(a[i]) }
         var row: u64 = 0
         while (row < size_of(K) * 256) {
             var d: u64 = row + (x & 255)
-            h[d] += 1
+            unsafe { h[d] += 1 }
             x = x >> 8
             row += 256
         }
@@ -200,8 +200,8 @@ fn _starts(row: ptr<u64>, flip: u64) {
     var k: u64 = 0
     while (k < 256) {
         var d: u64 = k ^ flip
-        var c: u64 = row[d]
-        row[d] = at
+        unsafe { var c: u64 = row[d] }
+        unsafe { row[d] = at }
         at += c
         k += 1
     }
@@ -210,11 +210,11 @@ fn _starts(row: ptr<u64>, flip: u64) {
 fn _scatter(comptime K: type, src: ptr<K>, dst: ptr<K>, n: u64, row: ptr<u64>, shift: u64) {
     var i: u64 = 0
     while (i < n) {
-        var x: K = src[i]
+        unsafe { var x: K = src[i] }
         var d: u64 = (u64(x) >> shift) & 255
-        var at: u64 = row[d]
-        dst[at] = x
-        row[d] = at + 1
+        unsafe { var at: u64 = row[d] }
+        unsafe { dst[at] = x }
+        unsafe { row[d] = at + 1 }
         i += 1
     }
 }
@@ -225,14 +225,14 @@ fn _starts_float(row: ptr<u64>) {
     var at: u64 = 0
     var k: u64 = 255
     while (k >= 128) {
-        at += row[k]
-        row[k] = at - 1
+        unsafe { at += row[k] }
+        unsafe { row[k] = at - 1 }
         k -= 1
     }
     k = 0
     while (k < 128) {
-        var c: u64 = row[k]
-        row[k] = at
+        unsafe { var c: u64 = row[k] }
+        unsafe { row[k] = at }
         at += c
         k += 1
     }
@@ -241,11 +241,11 @@ fn _starts_float(row: ptr<u64>) {
 fn _scatter_float(comptime K: type, src: ptr<K>, dst: ptr<K>, n: u64, row: ptr<u64>, shift: u64) {
     var i: u64 = 0
     while (i < n) {
-        var x: K = src[i]
+        unsafe { var x: K = src[i] }
         var d: u64 = (u64(x) >> shift) & 255
-        var at: u64 = row[d]
-        dst[at] = x
-        row[d] = at + 1 - ((d >> 7) << 1)
+        unsafe { var at: u64 = row[d] }
+        unsafe { dst[at] = x }
+        unsafe { row[d] = at + 1 - ((d >> 7) << 1) }
         i += 1
     }
 }
@@ -259,7 +259,7 @@ fn _radix(comptime K: type, a: ptr<K>, n: u64, tmp: ptr<K>, order: u64) {
     var dst: ptr<K> = tmp
     var shift: u64 = 0
     while (shift < size_of(K) * 8) {
-        var row: ptr<u64> = &rows[shift * 32]
+        unsafe { var row: ptr<u64> = &rows[shift * 32] }
         var first: u64 = (u64(src[0]) >> shift) & 255
         var top: u64 = shift + 8
         var order_here: u64 = 0
@@ -267,7 +267,7 @@ fn _radix(comptime K: type, a: ptr<K>, n: u64, tmp: ptr<K>, order: u64) {
             order_here = order
         }
         // une seule valeur : rien à déplacer, sauf des flottants négatifs, à renverser
-        if (row[first] != n || (order_here == 1 && first >= 128)) {
+        if (unsafe { row[first] } != n || (order_here == 1 && first >= 128)) {
             if (order_here == 1) {
                 _starts_float(row)
                 _scatter_float(K, src, dst, n, row, shift)
@@ -296,18 +296,18 @@ fn _heapsort(comptime T: type, a: ptr<T>, n: u64, comptime less: fn(T, T) -> boo
         var x: T
         if (start > 0) {
             start -= 1
-            x = a[start]
+            unsafe { x = a[start] }
         } else {
             end -= 1
-            x = a[end]
-            a[end] = a[0]
+            unsafe { x = a[end] }
+            unsafe { a[end] = a[0] }
         }
         var hole: u64 = start
         var child: u64 = hole * 2 + 1
         while (child < end) {
-            var c: T = a[child]
+            unsafe { var c: T = a[child] }
             if (child + 1 < end) {
-                var d: T = a[child + 1]
+                unsafe { var d: T = a[child + 1] }
                 if (less(c, d)) {
                     c = d
                     child += 1
@@ -316,19 +316,19 @@ fn _heapsort(comptime T: type, a: ptr<T>, n: u64, comptime less: fn(T, T) -> boo
             if (!less(x, c)) {
                 break
             }
-            a[hole] = c
+            unsafe { a[hole] = c }
             hole = child
             child = hole * 2 + 1
         }
-        a[hole] = x
+        unsafe { a[hole] = x }
     }
 }
 
 // a[i], a[j], a[k] rangés entre eux : le médian en a[j]
 fn _sort3(comptime T: type, a: ptr<T>, i: u64, j: u64, k: u64, comptime less: fn(T, T) -> bool) {
-    var x: T = a[i]
-    var y: T = a[j]
-    var z: T = a[k]
+    unsafe { var x: T = a[i] }
+    unsafe { var y: T = a[j] }
+    unsafe { var z: T = a[k] }
     var t: T
     if (less(y, x)) {
         t = x
@@ -345,9 +345,9 @@ fn _sort3(comptime T: type, a: ptr<T>, i: u64, j: u64, k: u64, comptime less: fn
             y = t
         }
     }
-    a[i] = x
-    a[j] = y
-    a[k] = z
+    unsafe { a[i] = x }
+    unsafe { a[j] = y }
+    unsafe { a[k] = z }
 }
 
 // Le pivot est a[0]. Rend sa place : avant elle, ce qui est plus petit. Aucun branchement ne
@@ -357,17 +357,17 @@ fn _partition(comptime T: type, a: ptr<T>, n: u64, comptime less: fn(T, T) -> bo
     var edge: u64 = 1
     var i: u64 = 1
     while (i < n) {
-        var x: T = a[i]
-        var y: T = a[edge]
-        a[edge] = x
-        a[i] = y
+        unsafe { var x: T = a[i] }
+        unsafe { var y: T = a[edge] }
+        unsafe { a[edge] = x }
+        unsafe { a[i] = y }
         var c: bool = less(x, pivot)
         edge += u64(c)
         i += 1
     }
     edge -= 1
-    a[0] = a[edge]
-    a[edge] = pivot
+    unsafe { a[0] = a[edge] }
+    unsafe { a[edge] = pivot }
     return edge
 }
 
@@ -378,10 +378,10 @@ fn _partition_equal(comptime T: type, a: ptr<T>, n: u64, comptime less: fn(T, T)
     var edge: u64 = 1
     var i: u64 = 1
     while (i < n) {
-        var x: T = a[i]
-        var y: T = a[edge]
-        a[edge] = x
-        a[i] = y
+        unsafe { var x: T = a[i] }
+        unsafe { var y: T = a[edge] }
+        unsafe { a[edge] = x }
+        unsafe { a[i] = y }
         var c: bool = less(pivot, x)
         edge += 1 - u64(c)
         i += 1
@@ -406,15 +406,15 @@ fn _quick(comptime T: type, a: ptr<T>, n: u64, bad: u64, before: u64, comptime l
         } else {
             _sort3(T, a, 0, mid, n - 1, less)
         }
-        var pivot: T = a[mid]
-        a[mid] = a[0]
+        unsafe { var pivot: T = a[mid] }
+        unsafe { a[mid] = a[0] }
         a[0] = pivot
         if (before == 1) {
-            var last: ptr<T> = ptr<T>(u64(a) - size_of(T))
+            unsafe { var last: ptr<T> = ptr<T>(u64(a) - size_of(T)) }
             var p: T = last[0]
             if (!less(p, pivot)) {
                 var same: u64 = _partition_equal(T, a, n, less)
-                a = &a[same]
+                unsafe { a = &a[same] }
                 n -= same
                 continue
             }
@@ -427,11 +427,11 @@ fn _quick(comptime T: type, a: ptr<T>, n: u64, bad: u64, before: u64, comptime l
         }
         if (left < right) {
             _quick(T, a, left, bad, before, less)
-            a = &a[left + 1]
+            unsafe { a = &a[left + 1] }
             n = right
             before = 1
         } else {
-            _quick(T, &a[left + 1], right, bad, 1, less)
+            unsafe { _quick(T, &a[left + 1], right, bad, 1, less) }
             n = left
         }
     }
@@ -446,11 +446,11 @@ fn _run(comptime T: type, a: ptr<T>, n: u64, comptime less: fn(T, T) -> bool) ->
     }
     var i: u64 = 2
     var x: T = a[0]
-    var y: T = a[1]
+    unsafe { var y: T = a[1] }
     if (less(y, x)) {
         while (i < n) {
             x = y
-            y = a[i]
+            unsafe { y = a[i] }
             if (!less(y, x)) {
                 break
             }
@@ -459,9 +459,9 @@ fn _run(comptime T: type, a: ptr<T>, n: u64, comptime less: fn(T, T) -> bool) ->
         var lo: u64 = 0
         var hi: u64 = i - 1
         while (lo < hi) {
-            x = a[lo]
-            a[lo] = a[hi]
-            a[hi] = x
+            unsafe { x = a[lo] }
+            unsafe { a[lo] = a[hi] }
+            unsafe { a[hi] = x }
             lo += 1
             hi -= 1
         }
@@ -469,7 +469,7 @@ fn _run(comptime T: type, a: ptr<T>, n: u64, comptime less: fn(T, T) -> bool) ->
     }
     while (i < n) {
         x = y
-        y = a[i]
+        unsafe { y = a[i] }
         if (less(y, x)) {
             break
         }
@@ -502,13 +502,13 @@ fn _merge_both(comptime T: type, dst: ptr<T>, src: ptr<T>, mid: u64, n: u64, com
     var j: u64 = mid
     var k: u64 = 0
     while (i < mid && j < n) {
-        var x: T = src[i]
-        var y: T = src[j]
+        unsafe { var x: T = src[i] }
+        unsafe { var y: T = src[j] }
         var c: bool
-        c = less(y, x)
+        unsafe { c = less(y, x) }
         var right: u64 = u64(c)
         var from: u64 = i + ((j - i) & (0 - right))
-        dst[k] = src[from]
+        unsafe { dst[k] = src[from] }
         j += right
         i += 1
         i -= right
@@ -526,25 +526,25 @@ fn _merge_equal(comptime T: type, dst: ptr<T>, src: ptr<T>, half: u64, comptime 
     var p: u64 = half - 1
     var q: u64 = half * 2 - 1
     var low: ptr<T> = dst
-    var up: ptr<T> = &dst[q]
+    unsafe { var up: ptr<T> = &dst[q] }
     while (low < up) {
-        var x: T = src[i]
-        var y: T = src[j]
+        unsafe { var x: T = src[i] }
+        unsafe { var y: T = src[j] }
         var c: bool
-        c = less(y, x)
+        unsafe { c = less(y, x) }
         var right: u64 = u64(c)
         var from: u64 = i + ((j - i) & (0 - right))
-        low[0] = src[from]
+        unsafe { low[0] = src[from] }
         low += 1
         j += right
         i += 1
         i -= right
-        x = src[p]
-        y = src[q]
-        c = less(y, x)
+        unsafe { x = src[p] }
+        unsafe { y = src[q] }
+        unsafe { c = less(y, x) }
         right = u64(c)
         from = q + ((p - q) & (0 - right))
-        up[0] = src[from]
+        unsafe { up[0] = src[from] }
         up -= 1
         p -= right
         q -= 1
@@ -558,8 +558,8 @@ fn _merge(comptime T: type, dst: ptr<T>, src: ptr<T>, mid: u64, n: u64, comptime
         copy(T, dst, src, n)
         return
     }
-    var last: T = src[mid - 1]
-    var first: T = src[mid]
+    unsafe { var last: T = src[mid - 1] }
+    unsafe { var first: T = src[mid] }
     if (!less(first, last)) {
         copy(T, dst, src, n)
         return
@@ -572,9 +572,9 @@ fn _merge(comptime T: type, dst: ptr<T>, src: ptr<T>, mid: u64, n: u64, comptime
     var j: u64
     i, j = _merge_both(T, dst, src, mid, n, less)
     var k: u64 = i + j - mid
-    copy(T, &dst[k], &src[i], mid - i)
+    unsafe { copy(T, &dst[k], &src[i], mid - i) }
     k += mid - i
-    copy(T, &dst[k], &src[j], n - j)
+    unsafe { copy(T, &dst[k], &src[j], n - j) }
 }
 
 // Trier en gardant l'ordre des égaux. tmp : n éléments, leur contenu est perdu
@@ -586,7 +586,7 @@ fn stable_sort(comptime T: type, a: ptr<T>, n: u64, tmp: ptr<T>, comptime less: 
     var lo: u64 = 0
     while (lo < n) {
         var some: u64 = min(n - lo, 16)
-        _insertion(T, &a[lo], some, less)
+        unsafe { _insertion(T, &a[lo], some, less) }
         lo += 16
     }
     var src: ptr<T> = a
@@ -597,7 +597,7 @@ fn stable_sort(comptime T: type, a: ptr<T>, n: u64, tmp: ptr<T>, comptime less: 
         while (lo < n) {
             var both: u64 = min(n - lo, width * 2)
             var mid: u64 = min(width, both)
-            _merge(T, &dst[lo], &src[lo], mid, both, less)
+            unsafe { _merge(T, &dst[lo], &src[lo], mid, both, less) }
             lo += width * 2
         }
         var other: ptr<T> = src
@@ -641,7 +641,7 @@ fn _shape(a: ptr<u32>, n: u64, shape: u64) {
         if (shape == 7) {
             r = min(i, n - i)
         }
-        a[i] = u32(r)
+        unsafe { a[i] = u32(r) }
         i += 1
     }
 }
@@ -699,7 +699,7 @@ test "stable_sort : des indices triés par leur clé, les égaux dans l'ordre" {
                 B_I[i] = u32(i)
                 i += 1
             }
-            stable_sort(u32, B_I, n, B_T, |x, y| [key] key[x] < key[y])
+            stable_sort(u32, B_I, n, B_T, |x, y| B_A[x] < B_A[y])
             i = 1
             while (i < n) {
                 var p: u64 = u64(B_I[i - 1])

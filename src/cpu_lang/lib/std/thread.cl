@@ -25,7 +25,7 @@
 //   [15] l'épinglage demandé (#191) : 0 aucun ; sinon la sorte (1 : P-core, 2 : E-core) et, au-dessus
 //   de 8 bits, le rang du processeur plus 1 (0 : tous ceux de la sorte)
 // et juste sous le bloc, le sommet de la pile du thread : f, puis ses six arguments.
-
+@safety(ptr)
 import std.sys
 
 const THREAD_PAGE = 4096
@@ -52,29 +52,29 @@ fn thread_make(head: ?ptr<u64>, stack: u64, f: fn(u64, u64, u64, u64, u64, u64))
     if (got < 0) {
         var gone: i64 = sys_exit_group(70)
     }
-    var base: ptr<u8> = ptr<u8>(got)
+    unsafe { var base: ptr<u8> = ptr<u8>(got) }
     var guard: i64 = sys_mprotect(base, THREAD_GUARD, PROT_NONE)
-    var block: ptr<u64> = ptr<u64>(u64(got) + THREAD_GUARD + room)
-    var top: ptr<u64> = ptr<u64>(u64(got) + THREAD_GUARD + room - 8 * THREAD_TOP)
-    top[6] = u64(f)
-    top[7] = 0
+    unsafe { var block: ptr<u64> = ptr<u64>(u64(got) + THREAD_GUARD + room) }
+    unsafe { var top: ptr<u64> = ptr<u64>(u64(got) + THREAD_GUARD + room - 8 * THREAD_TOP) }
+    unsafe { top[6] = u64(f) }
+    unsafe { top[7] = 0 }
     var tid: u64 = u64(block) + 8
     block[0] = u64(head)
-    block[1] = 0
-    block[2] = size
-    block[3] = u64(got)
-    block[4] = CLONE_THREAD_FLAGS
-    block[5] = 0                           // pidfd
-    block[6] = tid                         // child_tid : 0 quand le thread sort
-    block[7] = tid                         // parent_tid : écrit avant que clone3 rende la main
-    block[8] = 0                           // exit_signal
-    block[9] = u64(got) + THREAD_GUARD     // la pile : son bas
-    block[10] = room - 8 * THREAD_TOP      // et sa taille : le thread part de top
-    block[11] = 0                          // tls
-    block[12] = 0
-    block[13] = 0
-    block[14] = 0
-    block[15] = 0
+    unsafe { block[1] = 0 }
+    unsafe { block[2] = size }
+    unsafe { block[3] = u64(got) }
+    unsafe { block[4] = CLONE_THREAD_FLAGS }
+    unsafe { block[5] = 0 }                           // pidfd
+    unsafe { block[6] = tid }                         // child_tid : 0 quand le thread sort
+    unsafe { block[7] = tid }                         // parent_tid : écrit avant que clone3 rende la main
+    unsafe { block[8] = 0 }                           // exit_signal
+    unsafe { block[9] = u64(got) + THREAD_GUARD }     // la pile : son bas
+    unsafe { block[10] = room - 8 * THREAD_TOP }      // et sa taille : le thread part de top
+    unsafe { block[11] = 0 }                          // tls
+    unsafe { block[12] = 0 }
+    unsafe { block[13] = 0 }
+    unsafe { block[14] = 0 }
+    unsafe { block[15] = 0 }
     return top
 }
 
@@ -126,7 +126,7 @@ fn _cpu_list(path: ptr<u8>, mask: ptr<u64>) -> bool {
                 first = value
             }
             for (var k: u64 = first; k <= value && k < 64 * CPU_WORDS; k += 1) {
-                mask[k >> 6] |= u64(1) << (k & 63)
+                unsafe { mask[k >> 6] |= u64(1) << (k & 63) }
             }
             value = 0
             range = 0
@@ -154,8 +154,8 @@ fn _thread_topology() {
 /// le thread préparé par thread_make naîtra sur un processeur de la sorte kind (PIN_P, PIN_E) : le
 /// rang-ième (en partant de 0), ou n'importe lequel si rang vaut 2^64 - 1
 fn thread_pin(top: ptr<u64>, kind: u64, rank: u64) {
-    var block: ptr<u64> = ptr<u64>(u64(top) + 8 * THREAD_TOP)
-    block[15] = kind | ((rank + 1) << 8)
+    unsafe { var block: ptr<u64> = ptr<u64>(u64(top) + 8 * THREAD_TOP) }
+    unsafe { block[15] = kind | ((rank + 1) << 8) }
 }
 
 // le masque de la demande pin dans mask ; faux si la machine n'a aucun processeur de cette sorte
@@ -170,9 +170,9 @@ fn _pin_mask(pin: u64, mask: ptr<u64>) -> bool {
     var found: bool = 0
     for (var w: u64 = 0; w < CPU_WORDS; w += 1) {
         var bits: u64 = _CPUS[from + w]
-        mask[w] = 0
+        unsafe { mask[w] = 0 }
         if (rank == 0) {
-            mask[w] = bits
+            unsafe { mask[w] = bits }
             if (bits != 0) {
                 found = 1
             }
@@ -181,7 +181,7 @@ fn _pin_mask(pin: u64, mask: ptr<u64>) -> bool {
                 var low: u64 = bits & (0 - bits)
                 seen += 1
                 if (seen == rank) {
-                    mask[w] = low
+                    unsafe { mask[w] = low }
                     found = 1
                 }
                 bits = bits ^ low
@@ -195,18 +195,18 @@ fn _pin_mask(pin: u64, mask: ptr<u64>) -> bool {
 /// liste : son bloc de contrôle. Si clone3 échoue, le programme s'arrête (code 71) ; s'il n'y a pas
 /// de processeur où l'épingler, ou si le noyau refuse l'affinité : code 72.
 fn thread_start(top: ptr<u64>) -> ptr<u64> {
-    var block: ptr<u64> = ptr<u64>(u64(top) + 8 * THREAD_TOP)
-    var pin: u64 = block[15]
+    unsafe { var block: ptr<u64> = ptr<u64>(u64(top) + 8 * THREAD_TOP) }
+    unsafe { var pin: u64 = block[15] }
     if (pin != 0) {                        // le masque dans le bloc : le thread le prend en naissant (#205)
-        var mask: ptr<u64> = ptr<u64>(u64(block) + 8 * PIN_MASK)
+        unsafe { var mask: ptr<u64> = ptr<u64>(u64(block) + 8 * PIN_MASK) }
         var any: bool = _pin_mask(pin, mask)
         if (!any) {
             var said: i64 = sys_write(2, "spawn : aucun processeur de cette sorte sur cette machine (pin)\n", 64)
             var gone3: i64 = sys_exit_group(72)
         }
-        top[7] = u64(mask)
+        unsafe { top[7] = u64(mask) }
     }
-    var r: i64 = cl_clone3(&block[4])
+    unsafe { var r: i64 = cl_clone3(&block[4]) }
     if (r < 0) {
         var gone: i64 = sys_exit_group(71)
     }
@@ -215,18 +215,18 @@ fn thread_start(top: ptr<u64>) -> ptr<u64> {
 
 /// attend que le thread du bloc sorte, puis rend sa zone
 fn thread_join(block: ptr<u64>) {
-    var tid: ptr<u32> = ptr<u32>(u64(block) + 8)
-    var t: u64 = atomic_load(block[1], acquire)      // l'identifiant, sur 32 bits : le haut reste 0
+    unsafe { var tid: ptr<u32> = ptr<u32>(u64(block) + 8) }
+    unsafe { var t: u64 = atomic_load(block[1], acquire) }      // l'identifiant, sur 32 bits : le haut reste 0
     while (t != 0) {
         var none: ?ptr<i64> = 0
         var waited: i64 = sys_futex(tid, FUTEX_WAIT, u32(t), none)
-        t = atomic_load(block[1], acquire)
+        unsafe { t = atomic_load(block[1], acquire) }
     }
     comptime if (CL_RACES == 1) {          // ce que le thread a fait avant de sortir, vu d'ici (#92)
         cl_hg(HG_HAPPENS_AFTER, u64(block), 0)
     }
-    var size: u64 = block[2]
-    var base: ptr<u8> = ptr<u8>(block[3])
+    unsafe { var size: u64 = block[2] }
+    unsafe { var base: ptr<u8> = ptr<u8>(block[3]) }
     var gone: i64 = sys_munmap(base, size)
 }
 
@@ -234,7 +234,7 @@ fn thread_join(block: ptr<u64>) {
 fn thread_join_all(head: ?ptr<u64>) {     // 0 : la liste vide
     var p: ?ptr<u64> = head
     while (p != 0) {
-        var next: ?ptr<u64> = ptr<u64>(p[0])
+        unsafe { var next: ?ptr<u64> = ptr<u64>(p[0]) }
         thread_join(p)
         p = next
     }
@@ -249,14 +249,14 @@ fn thread_join_all(head: ?ptr<u64>) {     // 0 : la liste vide
 // Le prix : un appel système à chaque fois, même sans personne à réveiller (voir le README).
 
 fn wait(p: ptr<u64>, expected: u64) {
-    var half: ptr<u32> = ptr<u32>(u64(p))
+    unsafe { var half: ptr<u32> = ptr<u32>(u64(p)) }
     var none: ?ptr<i64> = 0
     var low: u32 = u32(expected & 4294967295)
     var got: i64 = sys_futex(half, FUTEX_WAIT | FUTEX_PRIVATE, low, none)
 }
 
 fn wake(p: ptr<u64>, n: u64) -> u64 {
-    var half: ptr<u32> = ptr<u32>(u64(p))
+    unsafe { var half: ptr<u32> = ptr<u32>(u64(p)) }
     var none: ?ptr<i64> = 0
     var count: u32 = u32(n & 4294967295)
     var got: i64 = sys_futex(half, FUTEX_WAKE | FUTEX_PRIVATE, count, none)
@@ -276,7 +276,7 @@ fn wake(p: ptr<u64>, n: u64) -> u64 {
 // les nœuds) mots, les nœuds étant ⌈n/k⌉ + ⌈n/k²⌉ + ... + 1 (au plus n/(k − 1) + log_k(n)).
 
 fn barrier_tree(b: ptr<u64>, n: u64, k: u64, id: u64) {
-    var g: u64 = atomic_load(b[1], acquire)
+    unsafe { var g: u64 = atomic_load(b[1], acquire) }
     var below: u64 = n                     // les membres du niveau : des threads, puis des nœuds
     var j: u64 = id / k                    // le nœud du niveau
     var first: u64 = 0                     // le premier nœud du niveau
@@ -288,19 +288,19 @@ fn barrier_tree(b: ptr<u64>, n: u64, k: u64, id: u64) {
             size = k
         }
         var at: u64 = 8 * (first + j + 1)
-        var arrived: u64 = atomic_add(b[at], 1)
+        unsafe { var arrived: u64 = atomic_add(b[at], 1) }
         if (arrived + 1 != size) {         // pas le dernier du groupe : la génération suivante
-            var cur: u64 = atomic_load(b[1], acquire)
+            unsafe { var cur: u64 = atomic_load(b[1], acquire) }
             while (cur == g) {
                 pause()
-                cur = atomic_load(b[1], acquire)
+                unsafe { cur = atomic_load(b[1], acquire) }
             }
             return
         }
-        atomic_store(b[at], 0, relaxed)    // le dernier : le compteur prêt pour le passage suivant
+        unsafe { atomic_store(b[at], 0, relaxed) }    // le dernier : le compteur prêt pour le passage suivant
         if (nodes == 1) {                  // la racine : tous sont là
             var next: u64 = g + 1
-            atomic_store(b[1], next, release)
+            unsafe { atomic_store(b[1], next, release) }
             return
         }
         first += nodes

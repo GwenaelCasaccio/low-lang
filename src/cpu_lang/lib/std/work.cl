@@ -22,7 +22,7 @@
 // Les compteurs (work_tasks, work_steals, work_cas) : tâches exécutées, vols réussis, cas tentés
 // pour voler, sommés sur les threads. steals_per_task = work_steals / work_tasks, cas_per_steal =
 // work_cas / work_steals.
-
+@safety(ptr)
 import std.alloc
 import std.option
 import std.thread
@@ -56,7 +56,7 @@ struct Work {
 
 // le thread me du pool w : prend du travail jusqu'à ce que stop passe à 1
 fn _work_thread(at: u64, me: u64, a2: u64, a3: u64, a4: u64, a5: u64) {
-    var w: ptr<Work> = ptr<Work>(at)
+    unsafe { var w: ptr<Work> = ptr<Work>(at) }
     _work_me = me
     var stop: u64 = 0
     var idle: u64 = 0
@@ -93,7 +93,7 @@ fn work_start(w: ptr<Work>, h: ptr<Heap>, n_p: u64, pin_p: u64, n_e: u64, pin_e:
         var got: Option<ptr<u64>> = alloc(u64, h, WORK_WORDS)
         if (got.tag == Option.None) {
             for (var back: u64 = 0; back < k; back += 1) {
-                var old: ptr<u64> = ptr<u64>(w[0].blocks[back])
+                unsafe { var old: ptr<u64> = ptr<u64>(w[0].blocks[back]) }
                 dealloc(u64, h, old, WORK_WORDS)
             }
             return 0
@@ -116,11 +116,11 @@ fn work_start(w: ptr<Work>, h: ptr<Heap>, n_p: u64, pin_p: u64, n_e: u64, pin_e:
     for (var j: u64 = 1; j < n; j += 1) {
         var t: ptr<u64> = thread_make(w[0].heads, WORK_STACK, &_work_thread)
         t[0] = u64(w)
-        t[1] = j
-        t[2] = 0
-        t[3] = 0
-        t[4] = 0
-        t[5] = 0
+        unsafe { t[1] = j }
+        unsafe { t[2] = 0 }
+        unsafe { t[3] = 0 }
+        unsafe { t[4] = 0 }
+        unsafe { t[5] = 0 }
         var pin: u64 = pin_e
         if (j <= n_p) {
             pin = pin_p
@@ -136,23 +136,23 @@ fn work_start(w: ptr<Work>, h: ptr<Heap>, n_p: u64, pin_p: u64, n_e: u64, pin_e:
 /// une tâche de plus, f(arg, w), en bas de la deque du thread qui appelle
 fn work_spawn(w: ptr<Work>, f: fn(u64, ptr<Work>), arg: u64) {
     var me: u64 = _work_me
-    var d: ptr<u64> = ptr<u64>(w[0].blocks[me])
+    unsafe { var d: ptr<u64> = ptr<u64>(w[0].blocks[me]) }
     var x: ptr<u64> = &w[0].ends[me * WORK_END]
-    var bottom: u64 = x[8]
+    unsafe { var bottom: u64 = x[8] }
     var top: u64 = atomic_load(x[0], acquire)
     var used: u64 = bottom - top
     if (used >= WORK_CAP) {                // pleine : tout de suite, ici
-        x[16] = x[16] + 1
+        unsafe { x[16] = x[16] + 1 }
         f(arg, w)
         return
     }
     var slot: u64 = bottom & (WORK_CAP - 1)
-    d[slot] = arg
-    var fs: ptr<fn(u64, ptr<Work>)> = ptr<fn(u64, ptr<Work>)>(u64(d) + 8 * WORK_CAP)
-    fs[slot] = f
+    unsafe { d[slot] = arg }
+    unsafe { var fs: ptr<fn(u64, ptr<Work>)> = ptr<fn(u64, ptr<Work>)>(u64(d) + 8 * WORK_CAP) }
+    unsafe { fs[slot] = f }
     atomic_add(w[0].pending, 1)
     var next: u64 = bottom + 1
-    atomic_store(x[8], next, release)
+    unsafe { atomic_store(x[8], next, release) }
     var asleep: u64 = atomic_load(w[0].sleepers, relaxed)
     if (asleep != 0) {                     // un thread qui dort : un de réveillé
         atomic_add(w[0].epoch, 1)
@@ -162,26 +162,26 @@ fn work_spawn(w: ptr<Work>, f: fn(u64, ptr<Work>), arg: u64) {
 
 // une tâche prise en bas de sa propre deque, ou volée en haut d'une autre, exécutée ; faux sans rien
 fn _work_one(w: ptr<Work>, me: u64) -> bool {
-    var d: ptr<u64> = ptr<u64>(w[0].blocks[me])
+    unsafe { var d: ptr<u64> = ptr<u64>(w[0].blocks[me]) }
     var x: ptr<u64> = &w[0].ends[me * WORK_END]
-    var bottom: u64 = x[8] - 1
-    atomic_store(x[8], bottom, relaxed)
+    unsafe { var bottom: u64 = x[8] - 1 }
+    unsafe { atomic_store(x[8], bottom, relaxed) }
     fence()
     var top: u64 = atomic_load(x[0], relaxed)
     if (top <= bottom) {
         var slot: u64 = bottom & (WORK_CAP - 1)
-        var arg: u64 = d[slot]
-        var fs: ptr<fn(u64, ptr<Work>)> = ptr<fn(u64, ptr<Work>)>(u64(d) + 8 * WORK_CAP)
-        var f: fn(u64, ptr<Work>) = fs[slot]
+        unsafe { var arg: u64 = d[slot] }
+        unsafe { var fs: ptr<fn(u64, ptr<Work>)> = ptr<fn(u64, ptr<Work>)>(u64(d) + 8 * WORK_CAP) }
+        unsafe { var f: fn(u64, ptr<Work>) = fs[slot] }
         var mine: bool = 1
         if (top == bottom) {               // la dernière : un voleur peut la prendre aussi
             var next: u64 = top + 1
             mine = cas(x[0], top, next)
             var back: u64 = bottom + 1
-            atomic_store(x[8], back, relaxed)
+            unsafe { atomic_store(x[8], back, relaxed) }
         }
         if (mine) {
-            x[16] = x[16] + 1
+            unsafe { x[16] = x[16] + 1 }
             f(arg, w)
             atomic_add(w[0].pending, 18446744073709551615)
             return 1
@@ -189,7 +189,7 @@ fn _work_one(w: ptr<Work>, me: u64) -> bool {
         return 0
     }
     var undo: u64 = bottom + 1
-    atomic_store(x[8], undo, relaxed)
+    unsafe { atomic_store(x[8], undo, relaxed) }
     // rien chez soi : voler, en commençant par le suivant
     var n: u64 = w[0].n
     var v: u64 = me + 1
@@ -200,19 +200,19 @@ fn _work_one(w: ptr<Work>, me: u64) -> bool {
         var y: ptr<u64> = &w[0].ends[v * WORK_END]
         var vt: u64 = atomic_load(y[0], acquire)
         fence()
-        var vbot: u64 = atomic_load(y[8], acquire)
+        unsafe { var vbot: u64 = atomic_load(y[8], acquire) }
         if (vt < vbot) {
-            var e: ptr<u64> = ptr<u64>(w[0].blocks[v])
+            unsafe { var e: ptr<u64> = ptr<u64>(w[0].blocks[v]) }
             var vslot: u64 = vt & (WORK_CAP - 1)
-            var varg: u64 = e[vslot]
-            var vfs: ptr<fn(u64, ptr<Work>)> = ptr<fn(u64, ptr<Work>)>(u64(e) + 8 * WORK_CAP)
-            var vf: fn(u64, ptr<Work>) = vfs[vslot]
-            x[18] = x[18] + 1
+            unsafe { var varg: u64 = e[vslot] }
+            unsafe { var vfs: ptr<fn(u64, ptr<Work>)> = ptr<fn(u64, ptr<Work>)>(u64(e) + 8 * WORK_CAP) }
+            unsafe { var vf: fn(u64, ptr<Work>) = vfs[vslot] }
+            unsafe { x[18] = x[18] + 1 }
             var vnext: u64 = vt + 1
             var got: bool = cas(y[0], vt, vnext)
             if (got) {
-                x[17] = x[17] + 1
-                x[16] = x[16] + 1
+                unsafe { x[17] = x[17] + 1 }
+                unsafe { x[16] = x[16] + 1 }
                 vf(varg, w)
                 atomic_add(w[0].pending, 18446744073709551615)
                 return 1
@@ -242,7 +242,7 @@ fn work_stop(w: ptr<Work>, h: ptr<Heap>) {
     var woke: u64 = wake(&w[0].epoch, WORK_MAX)
     thread_join_all(w[0].heads)
     for (var k: u64 = 0; k < w[0].n; k += 1) {
-        var d: ptr<u64> = ptr<u64>(w[0].blocks[k])
+        unsafe { var d: ptr<u64> = ptr<u64>(w[0].blocks[k]) }
         dealloc(u64, h, d, WORK_WORDS)
     }
 }
@@ -281,7 +281,7 @@ fn _work_sum(arg: u64, w: ptr<Work>) {
         for (var i: u64 = lo; i < hi; i += 1) {
             s += i
         }
-        var out: ptr<u64> = ptr<u64>(w[0].user)
+        unsafe { var out: ptr<u64> = ptr<u64>(w[0].user) }
         atomic_add(out[0], s)
         return
     }

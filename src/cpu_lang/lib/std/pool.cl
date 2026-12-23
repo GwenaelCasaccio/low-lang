@@ -14,7 +14,7 @@
 // dernier libéré (LIFO : encore dans le cache), sans calculer de classe : une lecture et une
 // écriture ; sinon il demande un bloc au tas. Libérer : une lecture, deux écritures. Le même
 // pool sert toujours le même type : chaque appel le nomme (pool_alloc(Node, &pl)).
-
+@safety(ptr)
 import std.alloc
 
 struct Pool {

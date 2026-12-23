@@ -69,7 +69,7 @@ fn arena_alloc(comptime T: type, a: ptr<Arena>, n: u64) -> Option<ptr<T>> {
     if (p == 0) {
         return Option.None
     }
-    return Option.Some(ptr<T>(p))
+    unsafe { return Option.Some(ptr<T>(p)) }
 }
 
 fn arena_reset(a: ptr<Arena>) {

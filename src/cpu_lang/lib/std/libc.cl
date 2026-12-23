@@ -19,7 +19,7 @@
 //
 // Un programme qui n'importe pas ce module peut se passer de la libc : l'allocateur écrit dans
 // le langage est std.alloc, les copies sont dans std.mem.
-
+@safety(ptr)
 extern fn malloc(n: u64) -> ptr<u8>
 extern fn calloc(count: u64, size: u64) -> ptr<u8>
 extern fn aligned_alloc(alignment: u64, n: u64) -> ptr<u8>   // alignment : 64 pour une ligne

@@ -31,7 +31,7 @@
 // restent : une case retirée d'un groupe qui a débordé n'est pas rendue à left, et la table finit
 // par se refaire à la même taille, bits éteints. Une adresse de case n'est valable que jusqu'au
 // prochain appel qui prend le tas.
-
+@safety(ptr)
 import std.alloc
 import std.hash
 import std.mem
@@ -122,7 +122,7 @@ fn _map_lane(m: u64) -> u64 for aarch64 {
 fn map_init(comptime K: Hash, comptime V: type, m: ptr<Map<K, V>>) {
     m[0].ctrl = &_MAP_NOTHING[0]
     m[0].over = &_MAP_NOTHING[16]
-    m[0].slots = ptr<MapSlot<K, V>>(64)  // vide : une adresse alignée jamais lue, pas 0 (ptr<T> n'est jamais nul, #82)
+    unsafe { m[0].slots = ptr<MapSlot<K, V>>(64) }  // vide : une adresse alignée jamais lue, pas 0 (ptr<T> n'est jamais nul, #82)
     m[0].mask = 0
     m[0].len = 0
     m[0].left = 0
@@ -173,14 +173,14 @@ fn _map_find(comptime K: Hash, comptime V: type, m: ptr<Map<K, V>>, k: K, h: u64
     var ctrl: ptr<u8> = m[0].ctrl
     var slots: ptr<MapSlot<K, V>> = m[0].slots
     var base: u64 = ((h >> 7) & m[0].mask) << 4
-    var v: u8x16 = ctrl[base]
+    unsafe { var v: u8x16 = ctrl[base] }
     var low: u8 = u8(h & 127)
     var want: u8x16 = splat(low)
     var hits: u64 = _map_same(v, want)
     while (hits != 0) {
         var lane: u64 = _map_lane(hits)
         var i: u64 = lane + base
-        var same: bool = K.eq(slots[i].key, k)
+        unsafe { var same: bool = K.eq(slots[i].key, k) }
         @branch(taken = 0.99)
         if (same) {
             return i
@@ -188,7 +188,7 @@ fn _map_find(comptime K: Hash, comptime V: type, m: ptr<Map<K, V>>, k: K, h: u64
         hits &= hits - 1
     }
     var over: ptr<u8> = m[0].over
-    var bits: u64 = over[base >> 4]
+    unsafe { var bits: u64 = over[base >> 4] }
     var more: u64 = (bits >> (h & 7)) & 1
     @cold
     if (more != 0) {
@@ -211,18 +211,18 @@ fn _map_find_next(comptime K: Hash, comptime V: type, m: ptr<Map<K, V>>, k: K, h
     while (step < mask) {
         step += 1
         at = (at + step) & mask
-        var v: u8x16 = ctrl[at * 16]
+        unsafe { var v: u8x16 = ctrl[at * 16] }
         var hits: u64 = _map_same(v, want)
         while (hits != 0) {
             var lane: u64 = _map_lane(hits)
             var i: u64 = lane + at * 16
-            var same: bool = K.eq(slots[i].key, k)
+            unsafe { var same: bool = K.eq(slots[i].key, k) }
             if (same) {
                 return i
             }
             hits &= hits - 1
         }
-        var bits: u64 = over[at]
+        unsafe { var bits: u64 = over[at] }
         var more: u64 = (bits >> (h & 7)) & 1
         if (more == 0) {
             return MAP_NONE
@@ -239,22 +239,22 @@ fn map_ptr(comptime K: Hash, comptime V: type, m: ptr<Map<K, V>>, k: K) -> Optio
     var ctrl: ptr<u8> = m[0].ctrl
     var slots: ptr<MapSlot<K, V>> = m[0].slots
     var base: u64 = ((h >> 7) & m[0].mask) << 4
-    var v: u8x16 = ctrl[base]
+    unsafe { var v: u8x16 = ctrl[base] }
     var low: u8 = u8(h & 127)
     var want: u8x16 = splat(low)
     var hits: u64 = _map_same(v, want)
     while (hits != 0) {
         var lane: u64 = _map_lane(hits)
         var i: u64 = lane + base
-        var same: bool = K.eq(slots[i].key, k)
+        unsafe { var same: bool = K.eq(slots[i].key, k) }
         @branch(taken = 0.99)
         if (same) {
-            return Option.Some(&slots[i].value)
+            unsafe { return Option.Some(&slots[i].value) }
         }
         hits &= hits - 1
     }
     var over: ptr<u8> = m[0].over
-    var bits: u64 = over[base >> 4]
+    unsafe { var bits: u64 = over[base >> 4] }
     var more: u64 = (bits >> (h & 7)) & 1
     @branch(taken = 0.05)
     if (more != 0) {                    // le groupe a débordé : la clé est peut-être plus loin
@@ -269,7 +269,7 @@ fn _map_ptr_next(comptime K: Hash, comptime V: type, m: ptr<Map<K, V>>, k: K, h:
         return Option.None
     }
     var slots: ptr<MapSlot<K, V>> = m[0].slots
-    return Option.Some(&slots[i].value)
+    unsafe { return Option.Some(&slots[i].value) }
 }
 
 // La valeur, None si la clé est absente. V y est un scalaire ; une struct : map_ptr.
@@ -278,22 +278,22 @@ fn map_get(comptime K: Hash, comptime V: type, m: ptr<Map<K, V>>, k: K) -> Optio
     var ctrl: ptr<u8> = m[0].ctrl
     var slots: ptr<MapSlot<K, V>> = m[0].slots
     var base: u64 = ((h >> 7) & m[0].mask) << 4
-    var v: u8x16 = ctrl[base]
+    unsafe { var v: u8x16 = ctrl[base] }
     var low: u8 = u8(h & 127)
     var want: u8x16 = splat(low)
     var hits: u64 = _map_same(v, want)
     while (hits != 0) {
         var lane: u64 = _map_lane(hits)
         var i: u64 = lane + base
-        var same: bool = K.eq(slots[i].key, k)
+        unsafe { var same: bool = K.eq(slots[i].key, k) }
         @branch(taken = 0.99)
         if (same) {
-            return Option.Some(slots[i].value)
+            unsafe { return Option.Some(slots[i].value) }
         }
         hits &= hits - 1
     }
     var over: ptr<u8> = m[0].over
-    var bits: u64 = over[base >> 4]
+    unsafe { var bits: u64 = over[base >> 4] }
     var more: u64 = (bits >> (h & 7)) & 1
     @branch(taken = 0.05)
     if (more != 0) {                    // le groupe a débordé : la clé est peut-être plus loin
@@ -308,7 +308,7 @@ fn _map_get_next(comptime K: Hash, comptime V: type, m: ptr<Map<K, V>>, k: K, h:
         return Option.None
     }
     var slots: ptr<MapSlot<K, V>> = m[0].slots
-    return Option.Some(slots[i].value)
+    unsafe { return Option.Some(slots[i].value) }
 }
 
 fn map_has(comptime K: Hash, comptime V: type, m: ptr<Map<K, V>>, k: K) -> bool {
@@ -325,15 +325,15 @@ fn map_has(comptime K: Hash, comptime V: type, m: ptr<Map<K, V>>, k: K) -> bool 
 fn _map_hole(ctrl: ptr<u8>, over: ptr<u8>, mask: u64, h: u64) -> u64 {
     var at: u64 = (h >> 7) & mask
     var step: u64 = 0
-    var v: u8x16 = ctrl[at * 16]
+    unsafe { var v: u8x16 = ctrl[at * 16] }
     var holes: u64 = _map_unused(v)
     var bit: u64 = 1 << (h & 7)
     while (holes == 0) {
-        var had: u64 = over[at]
-        over[at] = u8(had | bit)
+        unsafe { var had: u64 = over[at] }
+        unsafe { over[at] = u8(had | bit) }
         step += 1
         at = (at + step) & mask
-        v = ctrl[at * 16]
+        unsafe { v = ctrl[at * 16] }
         holes = _map_unused(v)
     }
     var lane: u64 = _map_lane(holes)
@@ -352,21 +352,21 @@ fn _map_move(comptime K: Hash, comptime V: type, m: ptr<Map<K, V>>, h: ptr<Heap>
     }
     var block: ptr<u8> = o.Some
     var slots: ptr<MapSlot<K, V>> = ptr<MapSlot<K, V>>(block)
-    var ctrl: ptr<u8> = &block[cap * size_of(MapSlot<K, V>)]
+    unsafe { var ctrl: ptr<u8> = &block[cap * size_of(MapSlot<K, V>)] }
     fill(u8, ctrl, 128, cap)
-    var over: ptr<u8> = &ctrl[cap]
+    unsafe { var over: ptr<u8> = &ctrl[cap] }
     fill(u8, over, 0, cap >> 4)
     var mask: u64 = (cap >> 4) - 1
     var old: ptr<MapSlot<K, V>> = m[0].slots
     var octl: ptr<u8> = m[0].ctrl
     var n: u64 = m[0].cap
     for (var j: u64 = 0; j < n; j += 1) {
-        if (octl[j] < 128) {
-            var x: u64 = K.hash(old[j].key)
+        if (unsafe { octl[j] } < 128) {
+            unsafe { var x: u64 = K.hash(old[j].key) }
             var i: u64 = _map_hole(ctrl, over, mask, x)
-            ctrl[i] = u8(x & 127)
+            unsafe { ctrl[i] = u8(x & 127) }
             @copy
-            slots[i] = old[j]
+            unsafe { slots[i] = old[j] }
         }
     }
     if (n != 0) {
@@ -416,7 +416,7 @@ fn map_ptr_or_put(comptime K: Hash, comptime V: type, m: ptr<Map<K, V>>, h: ptr<
     var i: u64 = _map_find(K, V, m, k, x)
     var slots: ptr<MapSlot<K, V>> = m[0].slots
     if (i != MAP_NONE) {
-        return Option.Some(&slots[i].value)
+        unsafe { return Option.Some(&slots[i].value) }
     }
     i = _map_hole(m[0].ctrl, m[0].over, m[0].mask, x)
     var ctrl: ptr<u8> = m[0].ctrl
@@ -430,14 +430,14 @@ fn map_ptr_or_put(comptime K: Hash, comptime V: type, m: ptr<Map<K, V>>, h: ptr<
         slots = m[0].slots
         i = _map_hole(ctrl, m[0].over, m[0].mask, x)
     }
-    ctrl[i] = u8(x & 127)
+    unsafe { ctrl[i] = u8(x & 127) }
     m[0].left -= 1
     m[0].len += 1
     @copy
-    slots[i].key = k
+    unsafe { slots[i].key = k }
     @copy
-    slots[i].value = first
-    return Option.Some(&slots[i].value)
+    unsafe { slots[i].value = first }
+    unsafe { return Option.Some(&slots[i].value) }
 }
 
 // Ajoute la clé, ou remplace sa valeur. 0 : le tas refuse, m intacte.
@@ -471,8 +471,8 @@ fn map_del(comptime K: Hash, comptime V: type, m: ptr<Map<K, V>>, k: K) -> bool 
     }
     var ctrl: ptr<u8> = m[0].ctrl
     var over: ptr<u8> = m[0].over
-    var bits: u64 = over[i >> 4]
-    ctrl[i] = 128
+    unsafe { var bits: u64 = over[i >> 4] }
+    unsafe { ctrl[i] = 128 }
     if (bits == 0) {                    // sinon la place est perdue jusqu'à la prochaine table
         m[0].left += 1
     }

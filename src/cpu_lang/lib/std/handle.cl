@@ -21,7 +21,7 @@
 //
 // L'adresse rendue par slot_get reste valable tant que la place n'est pas libérée : les places
 // ne bougent pas (capacité fixée à slots_init).
-
+@safety(ptr)
 import std.alloc
 import std.option
 

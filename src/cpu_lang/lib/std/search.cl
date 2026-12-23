@@ -1,6 +1,6 @@
 // std.search : chercher dans un tableau trié, et réarranger un tableau sur place (#280).
 // Aucun branchement ne dépend des éléments : select (cmov, csel) déplace la borne.
-
+@safety(ptr)
 import std.mem
 
 // L'adresse p servira bientôt. Une adresse hors du tableau ne fait pas de faute
@@ -23,11 +23,11 @@ fn _point_near(comptime T: type, a: ptr<T>, n: u64, comptime before: fn(T) -> bo
     while (left > 1) {
         var half: u64 = left >> 1
         var mid: u64 = at + half
-        x = a[mid - 1]
+        unsafe { x = a[mid - 1] }
         at = select(before(x), mid, at)
         left -= half
     }
-    x = a[at]
+    unsafe { x = a[at] }
     var c: bool
     c = before(x)
     return at + u64(c)
@@ -43,14 +43,14 @@ fn _point_far(comptime T: type, a: ptr<T>, n: u64, comptime before: fn(T) -> boo
         var half: u64 = left >> 1
         var mid: u64 = at + half
         var next: u64 = at + ((left - half) >> 1) - 1  // ce que lira le tour suivant, ou half plus loin
-        _soon(ptr<u8>(&a[next]))
+        unsafe { _soon(ptr<u8>(&a[next])) }
         next += half
-        _soon(ptr<u8>(&a[next]))
-        var x: T = a[mid - 1]
+        unsafe { _soon(ptr<u8>(&a[next])) }
+        unsafe { var x: T = a[mid - 1] }
         at = select(before(x), mid, at)
         left -= half
     }
-    var more: u64 = _point_near(T, &a[at], left, before)
+    unsafe { var more: u64 = _point_near(T, &a[at], left, before) }
     return at + more
 }
 
@@ -82,10 +82,10 @@ fn partition(comptime T: type, a: ptr<T>, n: u64, comptime first: fn(T) -> bool)
     var edge: u64 = 0
     var i: u64 = 0
     while (i < n) {
-        var x: T = a[i]
-        var y: T = a[edge]
-        a[edge] = x
-        a[i] = y
+        unsafe { var x: T = a[i] }
+        unsafe { var y: T = a[edge] }
+        unsafe { a[edge] = x }
+        unsafe { a[i] = y }
         var c: bool
         c = first(x)
         edge += u64(c)
@@ -104,8 +104,8 @@ fn unique(comptime T: type, a: ptr<T>, n: u64) -> u64 {
     var kept: u64 = 1
     var i: u64 = 1
     while (i < n) {
-        var x: T = a[i]
-        a[kept] = x
+        unsafe { var x: T = a[i] }
+        unsafe { a[kept] = x }
         var c: bool = x != before
         kept += u64(c)
         before = x
@@ -133,15 +133,15 @@ fn _reverse_blocks(a: ptr<u8>, bytes: u64, mask: ptr<u8>) -> u64 for x86_64 {
     var lo: u64 = 0
     var left: u64 = bytes
     while (left >= 64) {
-        var hi: ptr<u8> = &a[left - 32]
+        unsafe { var hi: ptr<u8> = &a[left - 32] }
         hi += lo
-        var v: u8x32 = a[lo]
+        unsafe { var v: u8x32 = a[lo] }
         var w: u8x32 = hi[0]
         vpshufb v, v, m
         vpshufb w, w, m
         vperm2f128 v, v, v, 1
         vperm2f128 w, w, w, 1
-        a[lo] = w
+        unsafe { a[lo] = w }
         hi[0] = v
         lo += 32
         left -= 64
@@ -154,20 +154,20 @@ fn _reverse_blocks(a: ptr<u8>, bytes: u64, mask: ptr<u8>) -> u64 for aarch64 {
     var lo: u64 = 0
     var left: u64 = bytes
     while (left >= 64) {
-        var hi: ptr<u8> = &a[left - 32]
+        unsafe { var hi: ptr<u8> = &a[left - 32] }
         hi += lo
-        var v0: u8x16 = a[lo]
-        var v1: u8x16 = a[lo + 16]
+        unsafe { var v0: u8x16 = a[lo] }
+        unsafe { var v1: u8x16 = a[lo + 16] }
         var w0: u8x16 = hi[0]
-        var w1: u8x16 = hi[16]
+        unsafe { var w1: u8x16 = hi[16] }
         tbl v0, v0, m
         tbl v1, v1, m
         tbl w0, w0, m
         tbl w1, w1, m
-        a[lo] = w1
-        a[lo + 16] = w0
+        unsafe { a[lo] = w1 }
+        unsafe { a[lo + 16] = w0 }
         hi[0] = v1
-        hi[16] = v0
+        unsafe { hi[16] = v0 }
         lo += 32
         left -= 64
     }
@@ -180,14 +180,14 @@ fn reverse(comptime T: type, a: ptr<T>, n: u64) {
         return
     }
     var lo: ptr<T> = a
-    var hi: ptr<T> = &a[n - 1]
+    unsafe { var hi: ptr<T> = &a[n - 1] }
     if (n * size_of(T) >= 64) {
         comptime if (size_of(T) == 1 || size_of(T) == 2 || size_of(T) == 4 || size_of(T) == 8) {
             var below: u64 = size_of(T) - 1
             var row: u64 = popcount(below) * 32  // la ligne de cette taille
             var done: u64 = _reverse_blocks(ptr<u8>(a), n * size_of(T), &_REVERSED[row])
-            lo = ptr<T>(u64(lo) + done)
-            hi = ptr<T>(u64(hi) - done)
+            unsafe { lo = ptr<T>(u64(lo) + done) }
+            unsafe { hi = ptr<T>(u64(hi) - done) }
         }
     }
     while (lo < hi) {
@@ -204,21 +204,21 @@ fn reverse(comptime T: type, a: ptr<T>, n: u64) {
 fn _swap_blocks(a: ptr<u8>, b: ptr<u8>, bytes: u64) for x86_64 {
     var i: u64 = 0
     while (i + 64 <= bytes) {
-        var v: u8x32 = a[i]
-        var v2: u8x32 = a[i + 32]
-        var w: u8x32 = b[i]
-        var w2: u8x32 = b[i + 32]
-        a[i] = w
-        a[i + 32] = w2
-        b[i] = v
-        b[i + 32] = v2
+        unsafe { var v: u8x32 = a[i] }
+        unsafe { var v2: u8x32 = a[i + 32] }
+        unsafe { var w: u8x32 = b[i] }
+        unsafe { var w2: u8x32 = b[i + 32] }
+        unsafe { a[i] = w }
+        unsafe { a[i + 32] = w2 }
+        unsafe { b[i] = v }
+        unsafe { b[i + 32] = v2 }
         i += 64
     }
     while (i < bytes) {
-        var x: u8 = a[i]
-        var y: u8 = b[i]
-        a[i] = y
-        b[i] = x
+        unsafe { var x: u8 = a[i] }
+        unsafe { var y: u8 = b[i] }
+        unsafe { a[i] = y }
+        unsafe { b[i] = x }
         i += 1
     }
 }
@@ -226,21 +226,21 @@ fn _swap_blocks(a: ptr<u8>, b: ptr<u8>, bytes: u64) for x86_64 {
 fn _swap_blocks(a: ptr<u8>, b: ptr<u8>, bytes: u64) for aarch64 {
     var i: u64 = 0
     while (i + 32 <= bytes) {
-        var v: u8x16 = a[i]
-        var v2: u8x16 = a[i + 16]
-        var w: u8x16 = b[i]
-        var w2: u8x16 = b[i + 16]
-        a[i] = w
-        a[i + 16] = w2
-        b[i] = v
-        b[i + 16] = v2
+        unsafe { var v: u8x16 = a[i] }
+        unsafe { var v2: u8x16 = a[i + 16] }
+        unsafe { var w: u8x16 = b[i] }
+        unsafe { var w2: u8x16 = b[i + 16] }
+        unsafe { a[i] = w }
+        unsafe { a[i + 16] = w2 }
+        unsafe { b[i] = v }
+        unsafe { b[i + 16] = v2 }
         i += 32
     }
     while (i < bytes) {
-        var x: u8 = a[i]
-        var y: u8 = b[i]
-        a[i] = y
-        b[i] = x
+        unsafe { var x: u8 = a[i] }
+        unsafe { var y: u8 = b[i] }
+        unsafe { a[i] = y }
+        unsafe { b[i] = x }
         i += 1
     }
 }
@@ -252,21 +252,21 @@ fn _rotate_bytes(a: ptr<u8>, left: u64, right: u64) {
     var kept: ptr<u8> = &side[0]
     while (left > 1024 && right > 1024) {
         if (left <= right) {
-            _swap_blocks(a, &a[right], left)
+            unsafe { _swap_blocks(a, &a[right], left) }
             right -= left
         } else {
-            _swap_blocks(a, &a[left], right)
-            a = &a[right]
+            unsafe { _swap_blocks(a, &a[left], right) }
+            unsafe { a = &a[right] }
             left -= right
         }
     }
     if (left <= right) {
         copy_u8(kept, a, left)
-        move_u8(a, &a[left], right)
-        copy_u8(&a[right], kept, left)
+        unsafe { move_u8(a, &a[left], right) }
+        unsafe { copy_u8(&a[right], kept, left) }
     } else {
-        copy_u8(kept, &a[left], right)
-        move_u8(&a[right], a, left)
+        unsafe { copy_u8(kept, &a[left], right) }
+        unsafe { move_u8(&a[right], a, left) }
         copy_u8(a, kept, right)
     }
 }

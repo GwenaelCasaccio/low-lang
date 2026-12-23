@@ -473,8 +473,10 @@ def test_the_std_modules_under_safety_have_no_raw_operation_left() -> None:
     migrated = [p for p in sorted(lib.glob("*.cl")) if "\n@safety(ptr)\n" in p.read_text()]
     assert {p.stem for p in migrated} >= {"rand", "arena", "task", "file"}
     for path in migrated:
-        for head in ("", "target aarch64\n"):  # each variant (fn ... for aarch64) of the module
-            module = parser.parse(head + path.read_text(), base=path.parent)
+        text = path.read_text()
+        testing_ = text.replace("const CL_TESTING = 0 ", "const CL_TESTING = 1 ")  # the test binary's branches
+        for head, body in (("", text), ("target aarch64\n", text), ("", testing_), ("target aarch64\n", testing_)):
+            module = parser.parse(head + body, base=path.parent)  # each variant (fn ... for aarch64) too
             own = [f for f in module.functions if f.module is None]
             left = [(f.name, line, text) for f in own for line, text, safe in f.raw if not safe]
             assert left == [], (path.name, head)
@@ -487,3 +489,52 @@ def test_an_unsafe_expression_fits_in_a_condition() -> None:
     f = parser.parse(source).functions[0]
     assert f.unsafe_blocks == ((4, 4),)
     assert [(line, safe) for line, _, safe in f.raw] == [(4, True)]
+
+
+def test_a_copy_and_a_condition_fit_in_unsafe() -> None:
+    """`@copy` then `unsafe { p[i] = x }`, and `unsafe { ok = p[i] == 1 }`: still one line each (#696, step 3)."""
+    source = """struct P {
+    a: u64
+    b: u64
+}
+
+@safety(ptr)
+fn f(p: ptr<P>, x: P, i: u64, c: ptr<u64>) -> bool {
+    @copy
+    unsafe { p[i] = x }
+    var ok: bool = 0
+    unsafe { ok = c[1] == 1 }
+    return ok
+}
+"""
+    f = next(f for f in parser.parse(source).functions if f.name == "f")
+    assert f.unsafe_blocks == ((9, 9), (11, 11))
+    assert [(line, safe) for line, _, safe in f.raw] == [(9, True), (11, True)]
+
+
+@pytest.mark.parametrize("example", sorted(p.name for p in EXAMPLES.glob("*.cl")))
+def test_no_std_generic_left_outside_unsafe(example: str) -> None:
+    """The instances of the std's generics, made by the examples, write their raw operations in unsafe
+    too (#696, step 3): the std's own tests do not make every instance (rc<T> in rc_biased.cl)."""
+    path = EXAMPLES / example
+    for head in ("", "target aarch64\n"):
+        try:
+            module = parser.parse(head + path.read_text(), base=path.parent)
+        except ParseError:
+            continue  # an x86-only example, read for aarch64
+        left = sorted({(f.module, line, text) for line, text, f in unsafes.warnings(module) if f.module})
+        assert left == [], (example, head)
+
+
+def test_any_statement_fits_in_a_one_line_unsafe() -> None:
+    """`unsafe { stmt }` on its line is read before the grammar: a reduction, a tail call fit too (#696)."""
+    source = """@safety(ptr)
+fn f(p: ptr<u64>, n: u64) -> u64 {
+    var s: u64 = 0
+    unsafe { s = sum(i in 0..n) p[i] }  // une réduction
+    return s
+}
+"""
+    f = parser.parse(source).functions[0]
+    assert f.unsafe_blocks == ((4, 4),)
+    assert f.raw and all(safe for _, _, safe in f.raw)

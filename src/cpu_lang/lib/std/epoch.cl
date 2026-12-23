@@ -25,7 +25,7 @@
 // sur une autre, à lui seul : épingler ni retirer ne font voyager la ligne d'un autre.
 //
 // free est une fonction `fn f(ctx: u64, p: u64)`, donnée à la compilation : son appel est recopié.
-
+@safety(ptr)
 const EPOCH_THREADS = 16       // threads inscrits au plus
 const EPOCH_BAG = 64           // nœuds retirés par sac, par thread
 

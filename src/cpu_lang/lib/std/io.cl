@@ -23,7 +23,7 @@
 // Reader : une ligne qui ne tient pas dans le tampon avec son \n arrête la lecture, r.error vaut
 // READER_TOO_LONG.
 // Jamais de ligne coupée en silence. Un fichier entier, sans limite de longueur : std.file.
-
+@safety(ptr)
 import std.float
 import std.iter
 import std.mem
@@ -38,7 +38,7 @@ const _IO_AGAIN = -4                 // EINTR : un signal est arrivé, l'appel e
 fn _io_write(fd: i32, p: ptr<u8>, n: u64) -> (u64, i64) {
     var done: u64 = 0
     while (done < n) {
-        var got: i64 = sys_write(fd, &p[done], n - done)
+        unsafe { var got: i64 = sys_write(fd, &p[done], n - done) }
         if (got > 0) {
             done += u64(got)
         } else {
@@ -129,7 +129,7 @@ fn writer_flush(w: ptr<Writer>) -> bool {
     var len: u64 = w[0].len
     var (done: u64, error: i64) = _io_write(w[0].fd, buf, len)
     if (error != 0) {
-        move_u8(buf, &buf[done], len - done)
+        unsafe { move_u8(buf, &buf[done], len - done) }
         w[0].len = len - done
         w[0].error = i32(error)
         return 0
@@ -145,7 +145,7 @@ fn write_str(w: ptr<Writer>, s: slice<u8>) -> bool {
     }
     var buf: ptr<u8> = w[0].buf
     w[0].len = len + s.len
-    copy_u8(&buf[len], s.ptr, s.len)
+    unsafe { copy_u8(&buf[len], s.ptr, s.len) }
     return 1
 }
 
@@ -176,7 +176,7 @@ fn write_byte(w: ptr<Writer>, c: u8) -> bool {
         return ok
     }
     var buf: ptr<u8> = w[0].buf
-    buf[len] = c
+    unsafe { buf[len] = c }
     w[0].len = len + 1
     return 1
 }
@@ -190,7 +190,7 @@ fn write_u64(w: ptr<Writer>, x: u64) -> bool {
         return tail _write_u64_end(w, x)
     }
     var buf: ptr<u8> = w[0].buf
-    w[0].len = len + num_write_u64(&buf[len], x)
+    unsafe { w[0].len = len + num_write_u64(&buf[len], x) }
     return 1
 }
 
@@ -207,7 +207,7 @@ fn write_i64(w: ptr<Writer>, x: i64) -> bool {
         return tail _write_i64_end(w, x)
     }
     var buf: ptr<u8> = w[0].buf
-    w[0].len = len + num_write_i64(&buf[len], x)
+    unsafe { w[0].len = len + num_write_i64(&buf[len], x) }
     return 1
 }
 
@@ -227,7 +227,7 @@ fn write_f64(w: ptr<Writer>, x: f64) -> bool {
         return ok
     }
     var buf: ptr<u8> = w[0].buf
-    w[0].len = len + float_write(&buf[len], x)
+    unsafe { w[0].len = len + float_write(&buf[len], x) }
     return 1
 }
 
@@ -240,7 +240,7 @@ fn write_f32(w: ptr<Writer>, x: f32) -> bool {
         return ok
     }
     var buf: ptr<u8> = w[0].buf
-    w[0].len = len + float_write_f32(&buf[len], x)
+    unsafe { w[0].len = len + float_write_f32(&buf[len], x) }
     return 1
 }
 
@@ -271,10 +271,10 @@ fn reader_line(r: mut ptr<Reader>) -> slice<u8> {
     var pos: u64 = r[0].pos
     var buf: ptr<u8> = r[0].buf
     var left: u64 = r[0].len - pos
-    var k: u64 = str_find(slice(&buf[pos], left), '\n')
+    unsafe { var k: u64 = str_find(slice(&buf[pos], left), '\n') }
     if (k < left) {
         r[0].pos = pos + k + 1
-        return slice(&buf[pos], k)
+        unsafe { return slice(&buf[pos], k) }
     }
     var line: slice<u8> = _reader_more(r)
     return line
@@ -287,7 +287,7 @@ fn _reader_more(r: mut ptr<Reader>) -> slice<u8> {
     var pos: u64 = r[0].pos
     var len: u64 = r[0].len - pos
     if (pos != 0) {
-        move_u8(buf, &buf[pos], len)
+        unsafe { move_u8(buf, &buf[pos], len) }
         r[0].pos = 0
         r[0].len = len
     }
@@ -295,18 +295,18 @@ fn _reader_more(r: mut ptr<Reader>) -> slice<u8> {
         if (len == r[0].cap) {
             r[0].error = READER_TOO_LONG
             r[0].ended = 1
-            return slice(none, 0)
+            unsafe { return slice(none, 0) }
         }
-        var got: i64 = sys_read(r[0].fd, &buf[len], r[0].cap - len)
+        unsafe { var got: i64 = sys_read(r[0].fd, &buf[len], r[0].cap - len) }
         if (got > 0) {
             var more: u64 = u64(got)
-            var k: u64 = str_find(slice(&buf[len], more), '\n')      // seulement ce qui vient d'arriver
+            unsafe { var k: u64 = str_find(slice(&buf[len], more), '\n') }      // seulement ce qui vient d'arriver
             var start: u64 = len
             len += more
             r[0].len = len
             if (k < more) {
                 r[0].pos = start + k + 1
-                return slice(buf, start + k)
+                unsafe { return slice(buf, start + k) }
             }
         } else {
             if (got != _IO_AGAIN) {
@@ -316,10 +316,10 @@ fn _reader_more(r: mut ptr<Reader>) -> slice<u8> {
         }
     }
     if (len == 0 || r[0].error != 0) {
-        return slice(none, 0)
+        unsafe { return slice(none, 0) }
     }
     r[0].pos = len                                 // la dernière ligne, sans \n
-    return slice(buf, len)
+    unsafe { return slice(buf, len) }
 }
 
 gen fn reader_lines(r: ptr<Reader>) -> slice<u8> {

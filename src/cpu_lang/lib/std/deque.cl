@@ -15,7 +15,7 @@
 // (head + i) & (cap - 1), la longueur est tail - head. Ajouter derrière n'écrit que tail, retirer
 // devant que head : l'un n'attend pas l'autre. La capacité est une puissance de deux. Plein, il double ; les éléments sont remis dans l'ordre dans
 // le bloc neuf. Comme pour Vec (#281), le tas est passé à chaque appel qui peut allouer.
-
+@safety(ptr)
 import std.alloc
 import std.mem
 import std.option
@@ -29,7 +29,7 @@ struct Deque(comptime T: type) {
 }
 
 fn deque_init(comptime T: type, d: ptr<Deque<T>>) {
-    d[0].data = ptr<T>(align_of(T))  // vide : une adresse alignée jamais lue, pas 0 (ptr<T> n'est jamais nul, #82)
+    unsafe { d[0].data = ptr<T>(align_of(T)) }  // vide : une adresse alignée jamais lue, pas 0 (ptr<T> n'est jamais nul, #82)
     d[0].head = 0
     d[0].tail = 0
     d[0].cap = 0
@@ -89,8 +89,8 @@ fn deque_reserve(comptime T: type, d: ptr<Deque<T>>, h: ptr<Heap>, more: u64) ->
         if (first > len) {
             first = len
         }
-        copy(T, p, &from[head], first)
-        copy(T, &p[first], from, len - first)
+        unsafe { copy(T, p, &from[head], first) }
+        unsafe { copy(T, &p[first], from, len - first) }
         dealloc(T, h, from, old)
     }
     d[0].data = p
@@ -127,7 +127,7 @@ fn deque_push_back(comptime T: type, d: ptr<Deque<T>>, h: ptr<Heap>, x: T) -> bo
     var at: u64 = end & d[0].mask
     var p: ptr<T> = d[0].data
     @copy
-    p[at] = x
+    unsafe { p[at] = x }
     d[0].tail = end + 1
     return 1
 }
@@ -145,7 +145,7 @@ fn deque_push_front(comptime T: type, d: ptr<Deque<T>>, h: ptr<Heap>, x: T) -> b
     var at: u64 = head & d[0].mask
     var p: ptr<T> = d[0].data
     @copy
-    p[at] = x
+    unsafe { p[at] = x }
     d[0].head = head
     return 1
 }
@@ -159,7 +159,7 @@ fn deque_pop_front(comptime T: type, d: ptr<Deque<T>>) -> Option<T> {
     d[0].head = head + 1
     var at: u64 = head & d[0].mask
     var p: ptr<T> = d[0].data
-    return Option.Some(p[at])
+    unsafe { return Option.Some(p[at]) }
 }
 
 @inline
@@ -172,7 +172,7 @@ fn deque_pop_back(comptime T: type, d: ptr<Deque<T>>) -> Option<T> {
     d[0].tail = end
     var at: u64 = end & d[0].mask
     var p: ptr<T> = d[0].data
-    return Option.Some(p[at])
+    unsafe { return Option.Some(p[at]) }
 }
 
 // L'élément i depuis l'avant, None au-delà du dernier
@@ -184,7 +184,7 @@ fn deque_at(comptime T: type, d: ptr<Deque<T>>, i: u64) -> Option<T> {
     }
     var at: u64 = (head + i) & d[0].mask
     var p: ptr<T> = d[0].data
-    return Option.Some(p[at])
+    unsafe { return Option.Some(p[at]) }
 }
 
 // --- tests ----------------------------------------------------------------------------------
