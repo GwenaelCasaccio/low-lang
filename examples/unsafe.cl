@@ -10,8 +10,10 @@
 // a warning: opt-in for now, the time for the std to move its own into unsafe blocks, a file at
 // a time. `unsafe` changes nothing in the code: the block is a plain block.
 //
-// Next (#696, step 2): what leaves an unsafe block is proven, from where the pointer comes from
-// (its allocation, its size), else tested under bounds(check), else the function is @unsafe.
+// A pointer taken from a slice keeps its origin (#696, step 2): with `var p: ptr<T> = &a[k]` (or
+// `a.ptr`), p, a and k never written again, `p[i]` is `a[k + i]` and `slice(p, n)` is
+// `a[k..k + n]`. They are not raw: under bounds(check) they are proven or tested on a, as its own
+// accesses. `slice(p, n)` and `p[lo..hi]` on a pointer of unknown origin are raw.
 
 @safety(ptr)
 
@@ -46,6 +48,13 @@ fn first(p: ptr<u64>) -> u64 {
     return p[0]
 }
 
+// p comes from a: p[i] is a[k + i], tested against a.len under bounds(check), not raw
+@bounds(check)
+fn from(a: slice<u64>, k: u64, i: u64) -> u64 {
+    var p: ptr<u64> = &a[k]
+    return p[i]
+}
+
 test "unsafe : la même chose qu'un bloc" {
     var a: [u64; 8]
     for (var i: u64 = 0; i < 8; i += 1) {
@@ -54,4 +63,5 @@ test "unsafe : la même chose qu'un bloc" {
     assert(total(&a[0], 8) == 36)
     assert(total_slice(a[..]) == 36)
     assert(first(at(&a[0], 5)) == 6)
+    assert(from(a[..], 2, 3) == 6)
 }

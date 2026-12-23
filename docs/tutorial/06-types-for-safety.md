@@ -897,6 +897,11 @@ fn at(p: ptr<u64>, k: u64) -> ptr<u64> {
 }
 ```
 
+A pointer taken from a slice keeps its origin. With `var p: ptr<u64> = &a[k]`, `p[i]` is
+`a[k + i]`, and under `@bounds(check)` it is checked against `a.len` like any access of `a`:
+it is not raw. `slice(p, n)` on a pointer of unknown origin is raw, because its length is
+taken on trust.
+
 `cpu-lang check` lists each function's unsafe blocks and raw operations, with their lines.
 With `@safety(ptr)` at the top of the file, each raw operation outside `unsafe` is a warning.
 That is opt-in for now, while the standard library and the examples move theirs into unsafe
