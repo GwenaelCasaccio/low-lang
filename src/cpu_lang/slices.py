@@ -45,6 +45,7 @@ from cpu_lang import syntax as s
 
 U64 = "u64"
 U64_MAX = (1 << 64) - 1
+LEN_MAX = (1 << 62) - 1  # a slice describes memory: its length (elements of 1 byte at least) stays below 2^62
 _SLICE = re.compile(r"slice<(.+)>")
 _ARRAY = re.compile(r"\[(\w+);\s*(\w+)\]")
 
@@ -241,6 +242,7 @@ class _Fn:
     # a loop test's fact on a variable its body writes (#676): true until the first write, id(fact) ->
     # the names written; then dead (still in facts, not used)
     fragile: dict[int, set[str]] = field(default_factory=dict)
+    entry: dict[str, s.Expr] = field(default_factory=dict)  # var i: u64 = 0, i not written since (counted)
     dead: set[int] = field(default_factory=set)
     hoisting: list[_Hoisting] = field(default_factory=list)  # the loops around, innermost last
     refined_vars: dict[str, tuple[s.Cond, ...]] = field(default_factory=dict)  # var k: { k < n } (#677)
@@ -308,6 +310,10 @@ class _Fn:
                 self.written(st)
             out += self.statement(st)
             self.written(st)
+            for name in [n for n in self.entry if _writes(st, n)]:
+                del self.entry[name]
+            if isinstance(st, s.VarDecl) and st.init is not None and refine.atom(self.normal(st.init)):
+                self.entry[st.name] = self.normal(st.init)
             rest = stmts[k + 1 :]
             if isinstance(st, s.If) and not st.orelse and not st.comptime and self.leaves(st.then):
                 self.facts += self.tested(refine.contrary(st.cond), rest)
@@ -377,7 +383,14 @@ class _Fn:
             case s.If(cond=c) if not st.comptime:
                 conds = refine.conjuncts(c) if name == "then" else refine.contrary(c)
                 return self.tested(conds, block, until_written=True)  # true until the arm writes it (#677)
-            case s.While(cond=c) | s.For(cond=c) if name == "body":
+            case s.While(cond=c) if name == "body":
+                counted = self.counted(c, block)
+                self.facts += counted
+                try:
+                    return counted + self.tested(refine.conjuncts(c), block, until_written=True)
+                finally:
+                    del self.facts[len(self.facts) - len(counted) :]
+            case s.For(cond=c) if name == "body":
                 return self.tested(refine.conjuncts(c), block, until_written=True)
             case s.ForEach(var=v, lo=lo, hi=hi, source=None) if name == "body":
                 return self.tested([s.Cond(s.Name(v), ">=", lo, st.line), s.Cond(s.Name(v), "<", hi, st.line)], block)
@@ -703,11 +716,16 @@ class _Fn:
         the order of the text not the order of execution."""
         out: list[refine.Fact] = []
         jumps = until_written and any(isinstance(n, (s.Goto, s.Label)) for n in _nodes(block))
-        for c in conds or []:
+        for test in conds or []:
+            c = test
+            if c.op == "!=" and not c.signed and c.rhs == s.Imm(0):  # unsigned x != 0: x >= 1
+                c = s.Cond(c.lhs, ">=", s.Imm(1), line=c.line)
             f = self.fact(c)
-            if c.signed or c.op == "!=" or not (refine.atom(f.lhs) and refine.atom(f.rhs)):
+            if c.signed or c.op == "!=":
                 continue
-            used = [n.ident for n in (f.lhs, f.rhs) if isinstance(n, s.Name)]
+            if not all(refine.atom(x) or self.exact(x) for x in (f.lhs, f.rhs)):  # i + w <= n: if it cannot wrap
+                continue
+            used = [n for x in (f.lhs, f.rhs) for n in refine.names(x)]
             if not all(self.unsigned(n) for n in used):
                 continue
             written = {split(n)[0] for n in refine.names(c) if _writes(block, split(n)[0])}
@@ -747,8 +765,63 @@ class _Fn:
         return "SMT" if "SMT" in by | {main} else main
 
     def top(self, name: str) -> int:
+        """The largest value of name: its type's; a slice's length, LEN_MAX (#696)."""
+        if any(self.length(a) == s.Name(name) for a in self.slices) or split(name)[1] == "len":
+            return LEN_MAX
         kind = self.fresh.get(name) or self.kinds.get(name)
         return {"u8": 0xFF, "u16": 0xFFFF, "u32": 0xFFFF_FFFF}.get(kind or "", U64_MAX)
+
+    def exact(self, e: Any) -> bool:
+        """e (+ - * of unsigned names and constants) computed without wrap, by the facts known now:
+        0 <= e <= 2^64 - 1. A test on it is then a fact on the integers (#696)."""
+        names = refine.names(e)
+        if not all(self.unsigned(n) for n in names):
+            return False
+        known = self.known()
+        nonneg = sorted({*names, *(n for f in known for n in refine.names((f.lhs, f.rhs)) if self.unsigned(n))})
+        most = {n: self.top(n) for n in nonneg}
+        low = refine.proves(known, refine.Fact(e, ">=", s.Imm(0)), nonneg)
+        return bool(low) and bool(refine.proves(known, refine.Fact(e, "<=", s.Imm(U64_MAX)), nonneg, most))
+
+    def counted(self, c: Any, body: tuple[s.Stmt, ...]) -> list[refine.Fact]:
+        """`while (i + w <= L && ...)`, i written once a turn as `i += k` (k constant, not in an inner
+        loop), w and L not written, i <= L on entry: i <= L + k on each test (a turn passes it, then
+        adds k), so i + w stays far below 2^64 when L and w are lengths (#696)."""
+        out: list[refine.Fact] = []
+        if any(isinstance(n, (s.Goto, s.Label)) for n in _nodes(body)):
+            return out
+        for x in refine.conjuncts(c) or []:
+            if not isinstance(x, s.Cond) or x.signed or x.op not in ("<", "<=") or refine.atom(x.lhs):
+                continue  # i < n needs nothing: an atom does not wrap
+            terms = _summands(x.lhs)
+            counters = [t.ident for t in terms if isinstance(t, s.Name) and self.stepped(t.ident, body) is not None]
+            if not counters:
+                continue
+            i = counters[0]
+            k = self.stepped(i, body)
+            assert k is not None
+            others = {split(n)[0] for n in refine.names((x.lhs, x.rhs))} - {i}
+            if any(_writes(body, n) for n in others):
+                continue
+            bound = self.normal(x.rhs)
+            start = self.entry.get(i, s.Name(i))  # var i: u64 = 0 just before: i is written by the loop
+            if not self.holds(refine.Fact(start, "<=", bound)):
+                continue
+            out.append(refine.Fact(s.Name(i), "<=", self.normal(s.BinOp("+", bound, s.Imm(k)))))
+        return out
+
+    def stepped(self, name: str, body: tuple[s.Stmt, ...]) -> int | None:
+        """k when the only write of name in body is one `name += k` (k > 0), outside any inner loop."""
+        writes = [n for n in _nodes(body) if isinstance(n, s.Assign) and n.target == s.Name(name)]
+        if len(writes) != 1 or not self.unsigned(name):
+            return None
+        w = writes[0]
+        if w.op != "+" or not isinstance(w.value, s.Imm) or w.value.value <= 0:
+            return None
+        if any(isinstance(n, _LOOPS) and w in list(_nodes(n.body)) for n in _nodes(body)):
+            return None
+        others = [n for n in _nodes(body) if isinstance(n, (s.Ref, s.Instr, s.Values)) and _writes(n, name)]
+        return None if others else w.value.value
 
     def called(self, e: Any, extra: list[refine.Fact]) -> Any:
         """e, each call to a function whose result is refined a fresh name, its facts in extra."""
@@ -1400,6 +1473,13 @@ class _Fn:
                         changed[fld.name] = new
             return replace(e, **changed) if changed else e
         return e
+
+
+def _summands(e: Any) -> list[Any]:
+    """The terms of a sum (a + b + c)."""
+    if isinstance(e, s.BinOp) and e.op == "+":
+        return _summands(e.lhs) + _summands(e.rhs)
+    return [e]
 
 
 def _conjuncts(c: Any) -> list[Any]:

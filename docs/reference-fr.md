@@ -4177,7 +4177,7 @@ changer le code produit. Il compte, fonction par fonction :
 
 Une fonction que `bounds(check)` refuse (un `a[i]` dans la condition d'une boucle, où aucun test
 ne tient) est mise à part, avec sa raison. La dernière ligne totalise :
-`prouvés : 46 sur 82 (56 %) ; testés : 36 ; opérations brutes : 1273`. C'est la mesure de ce que
+`prouvés : 55 sur 89 (61 %) ; testés : 34 ; opérations brutes : 1273`. C'est la mesure de ce que
 la std prouve vraiment.
 
 **Contrats des appels externes** (#696). Le code d'un `extern` est hors du programme : on écrit
@@ -6062,6 +6062,13 @@ de chaque boucle dit pour chaque accès ce qui a été fait :
 Une condition de boucle `i < n && ...` sert aussi à R1 et R2 pour le corps : le corps ne tourne
 que si chaque côté est vrai. Un accès dans une condition que rien ne prouve reste refusé
 (aucun test n'y tient) : range-le d'abord dans une variable.
+
+Un test sur une somme (`i + w <= n`) devient un fait quand la somme ne peut pas déborder :
+ses termes sont bornés par les faits connus, et la longueur d'une tranche reste sous 2^62
+(elle décrit de la mémoire). Dans `while (i + w <= n)`, où `i` n'est écrit qu'une fois par
+tour par `i += k` (`k` constant) et où `w` et `n` ne changent pas, `i <= n + k` à chaque test.
+La somme est alors exacte, et `s[i + j]` avec `j < w` est prouvé. Après
+`if (n == 0) { return }`, un `n` non signé vaut au moins 1.
 
 ```
 │   vérifications   a[i] (l. 21) : R2 : un test avant la boucle (n <= a.len)
@@ -8260,6 +8267,8 @@ src/cpu_lang/
   opérations brutes (#696)
 - [x] R6 : un accès dans une condition, prouvé par ce qui le précède dans la chaîne de `&&` ;
   la condition `i < n && ...` d'une boucle sert à R1/R2 (#696)
+- [x] Faits sur une somme sans débordement (`i + w <= n`), compteur de boucle borné,
+  `n != 0` vaut `n >= 1` (#696)
 - [x] `@unsafe` contagieux (un appel est une opération brute), `@trusted("raison")` : opérations
   brutes admises, raison listée par `check` (#696)
 - [x] Sous-tranches `a[lo..hi]` vérifiées sous `bounds(check)` : `hi <= a.len` et `lo <= hi`, prouvés

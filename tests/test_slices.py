@@ -558,3 +558,52 @@ fn scan(a: slice<u64>, x: u64) -> u64 {
     said = [w for _, _, w in f.sites]
     assert said.count("R6 : i < a.len prouvé (i < a.len), aucune vérification") == 2
     assert not any("gardée" in w for w in said), said
+
+
+SLOW_FIND = """@bounds(check)
+fn slow_find(s: slice<u8>, what: slice<u8>) -> u64 {
+    var i: u64 = 0
+    while (i + what.len <= s.len) {
+        var j: u64 = 0
+        while (j < what.len && s[i + j] == what[j]) {
+            j += 1
+        }
+        if (j == what.len) {
+            return i
+        }
+        STEP
+    }
+    return s.len
+}
+"""
+
+
+def test_a_counted_loop_makes_a_sum_a_fact() -> None:
+    """#696: `while (i + w <= n)`, i += 1 once a turn, w and n lengths: i + w cannot wrap, the test
+    is a fact, and `s[i + j]` with `j < w` is proven (R6)."""
+    f = parser.parse(SLOW_FIND.replace("STEP", "i += 1")).functions[0]
+    said = [w for _, _, w in f.sites]
+    assert sum(w.startswith("R6 : ") for w in said) == 2, said
+
+
+def test_a_counter_written_twice_is_not_counted() -> None:
+    """i written twice a turn: no bound on i, i + w may wrap, s[i + j] stays refused."""
+    with pytest.raises(parser.ParseError, match="dans la condition d'une boucle"):
+        parser.parse(SLOW_FIND.replace("STEP", "i += 1\n        i += what.len"))
+
+
+def test_a_nonzero_test_is_at_least_one() -> None:
+    """`if (n == 0) { return }` leaves n >= 1 (unsigned): s[n - 1] once n <= s.len."""
+    source = """@bounds(check)
+fn last(s: slice<u8>, n: u64) -> u8 {
+    if (n == 0) {
+        return 0
+    }
+    if (n > s.len) {
+        return 0
+    }
+    return s[n - 1]
+}
+"""
+    said = [w for _, _, w in parser.parse(source).functions[0].sites]
+    assert any(w.startswith("R5 : n - 1 < s.len prouvé") for w in said), said
