@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import shutil
+from pathlib import Path
 
 import pytest
 from typer.testing import CliRunner
@@ -348,3 +349,95 @@ fn f(h: ptr<Heap>, n: u64, i: u64) -> u64 {
     f = next(f for f in parser.parse(source).functions if f.name == "f")
     assert f.raw == ()
     assert [w for _, _, w in f.sites] == ["R5 : i < p.block.len prouvé (p.block.len == n, i < n), aucune vérification"]
+
+
+EXTERNS = """@trusted("xmalloc ne rend jamais nul : il s'arrête avant")
+extern fn xmalloc(n: u64) -> r: ptr<u64> { r.len == n }
+
+@trusted("read(2) rend au plus n")
+extern fn c_read(fd: i32, buf: ptr<u8>, n: u64) -> r: u64 { r <= n }
+
+extern fn c_get(a: slice<f32>, i: { i < a.len }) -> f32
+
+@bounds(check)
+fn block(n: u64, i: u64) -> u64 {
+    var p: ptr<u64> = xmalloc(n)
+    if (i < n) {
+        return p[i]
+    }
+    return 0
+}
+
+@bounds(check)
+fn last(a: slice<u8>, buf: ptr<u8>) -> u8 {
+    var got: u64 = c_read(0, buf, a.len)
+    if (got > 0) {
+        return a[got - 1]
+    }
+    return 0
+}
+
+fn pick(a: slice<f32>, i: u64) -> f32 {
+    if (i < a.len) {
+        return c_get(a, i)
+    }
+    return 0.0
+}
+"""
+
+
+def test_an_extern_contract_is_admitted_under_trusted() -> None:
+    """#696: the postconditions of an extern are admitted under @trusted, its preconditions proven here."""
+    sites = {f.name: [w for _, _, w in f.sites] for f in parser.parse(EXTERNS).functions}
+    assert sites["block"] == ["R5 : i < p.block.len prouvé (p.block.len == n, i < n), aucune vérification"]
+    assert sites["last"] == ["R5 : got - 1 < a.len prouvé (got <= a.len, got > 0), aucune vérification"]
+    assert sites["pick"] == ["obligation i < a.len : prouvée (i < a.len)"]
+
+
+@pytest.mark.parametrize(
+    ("decl", "said"),
+    [
+        ("extern fn c_f(n: u64) -> r: { r < n }", "ou @trusted"),
+        ('@trusted("x")\nextern fn c_f(n: u64) -> r: ptr<u8> { r.len < n }', "seulement r.len == n"),
+        ('@trusted("x")\nextern fn c_f(n: u64) -> r: i64 { r < n }', "entier non signé"),
+    ],
+)
+def test_an_extern_contract_needs_trusted_and_a_known_form(decl: str, said: str) -> None:
+    with pytest.raises(ParseError, match=said):
+        parser.parse(decl + "\n")
+
+
+MAPPED = """import std.alloc
+
+@bounds(check)
+fn fill(n: u64) -> u64 {
+    var p: ptr<u8> = map_or_exit(n)
+    for (var i: u64 = 0; i < n; i += 1) {
+        p[i] = u8(i)
+    }
+    var s: u64 = u64(p[n - 1])
+    unmap(p, n)
+    return s
+}
+
+test "map_or_exit" {
+    assert(fill(100) == 99)
+}
+"""
+
+
+def test_map_or_exit_gives_a_block_of_n_bytes() -> None:
+    f = next(f for f in parser.parse(MAPPED).functions if f.name == "fill")
+    assert [w for _, _, w in f.sites] == [
+        "R5 : i < p.block.len prouvé (p.block.len == n, i < n), aucune vérification",
+        "gardée : hors d’une boucle sur la tranche",  # p[n - 1]: n may be 0
+    ]
+
+
+@pytest.mark.parametrize("target", TARGETS)
+def test_map_or_exit_runs(target: str, tmp_path: Path) -> None:
+    path = tmp_path / "m.cl"
+    path.write_text(MAPPED)
+    outcomes, diags, _ = testing.run(path, target=target)
+    assert not [d for d in diags if d.level is Level.ERROR], diags
+    assert outcomes and all(o.ok for o in outcomes), outcomes

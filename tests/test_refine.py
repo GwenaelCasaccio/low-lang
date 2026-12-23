@@ -167,7 +167,11 @@ def test_proven_obligations_need_nothing(body: str) -> None:
         ("fn f(x: slice<f32>, k: { x.len > 0 }) -> u64 {\n    return 0\n}", "ne parle pas de k"),
         ("fn f(x: slice<f32>, k: { k < y }) -> u64 {\n    return 0\n}", "y n'est ni un paramètre entier ni a.len"),
         ("fn f() -> u64 {\n    var g: fn(slice<f32>, u64) -> f32 = get\n    return 0\n}", "l'adresse de get"),
-        ("extern fn c_get(a: slice<f32>, i: { i < a.len }) -> f32\n", "un appelant en C ne le prouverait pas"),
+        (  # an extern's precondition is proven by its callers here (#696)
+            "extern fn c_get(a: slice<f32>, i: { i < a.len }) -> f32\nfn f(x: slice<f32>, j: u64) -> f32 {\n"
+            "    return c_get(x, j)\n}",
+            "c_get(x, j) : obligation j < x.len non prouvée",
+        ),
     ],
 )
 def test_what_is_not_proven_is_refused(body: str | tuple[str, str], message: str) -> None:

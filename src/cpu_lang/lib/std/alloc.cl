@@ -545,3 +545,22 @@ test "le plafond rend None, le tas reste utilisable" {
     assert(h.mapped <= h.limit)
     heap_release(&h)
 }
+
+// Une projection anonyme de n octets (#696) : le contrat de mmap(2), écrit une fois ici. Le
+// pointeur rendu tient n octets : chez l'appelant, p[i] et slice(&p[k], m) sont prouvés ou testés
+// contre n sous bounds(check). L'erreur (-errno) est testée à l'exécution : l'arrêt, avec le
+// code 12 (ENOMEM) et sans message (une chaîne de plus décalerait celles de chaque programme qui
+// importe std.alloc). MAP_FIXED, une projection de fichier ou MAP_SHARED restent hors de ce contrat.
+@trusted("mmap(2) anonyme rend n octets lisibles et inscriptibles, ou -errno, testé ici")
+fn map_or_exit(n: u64) -> r: ptr<u8> { r.len == n } {
+    var m: i64 = sys_mmap(ptr<u8>(0), n, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0)
+    if (m < 0) {
+        sys_exit_group(12)
+    }
+    return ptr<u8>(u64(m))
+}
+
+// Rendre une projection de map_or_exit : n, la longueur qui lui a été donnée.
+fn unmap(p: ptr<u8>, n: u64) {
+    var done: i64 = sys_munmap(p, n)
+}
