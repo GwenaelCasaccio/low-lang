@@ -306,6 +306,7 @@ class _Fn:
         out: list[s.Stmt] = []
         depth = len(self.facts)
         for k, st in enumerate(stmts):
+            exit_ = self.exited(st)  # before it: i's value on entry
             if isinstance(st, (*_LOOPS, s.Goto, s.Label)):  # written on a later turn of it: before it
                 self.written(st)
             out += self.statement(st)
@@ -315,6 +316,8 @@ class _Fn:
             if isinstance(st, s.VarDecl) and st.init is not None and refine.atom(self.normal(st.init)):
                 self.entry[st.name] = self.normal(st.init)
             rest = stmts[k + 1 :]
+            if exit_ is not None and rest:
+                self.facts += self.tested([exit_], rest)
             if isinstance(st, s.If) and not st.orelse and not st.comptime and self.leaves(st.then):
                 self.facts += self.tested(refine.contrary(st.cond), rest)
             elif isinstance(st, s.VarDecl) and st.init is not None and st.kind in refine.UNSIGNED and rest:
@@ -720,6 +723,12 @@ class _Fn:
             c = test
             if c.op == "!=" and not c.signed and c.rhs == s.Imm(0):  # unsigned x != 0: x >= 1
                 c = s.Cond(c.lhs, ">=", s.Imm(1), line=c.line)
+            elif c.op == "!=" and not c.signed:  # i != n, i <= n known: i < n
+                f = self.fact(c)
+                if self.holds(refine.Fact(f.lhs, "<=", f.rhs)):
+                    c = s.Cond(c.lhs, "<", c.rhs, line=c.line)
+                elif self.holds(refine.Fact(f.lhs, ">=", f.rhs)):
+                    c = s.Cond(c.lhs, ">", c.rhs, line=c.line)
             f = self.fact(c)
             if c.signed or c.op == "!=":
                 continue
@@ -809,6 +818,24 @@ class _Fn:
                 continue
             out.append(refine.Fact(s.Name(i), "<=", self.normal(s.BinOp("+", bound, s.Imm(k)))))
         return out
+
+    def exited(self, st: Any) -> s.Cond | None:
+        """After `while (i < hi && ...) { ... i += 1 ... }` (i written only there, hi not written,
+        i <= hi on entry, no goto): i <= hi. Each turn starts with i < hi and adds 1 at most; a
+        break leaves it smaller (#696)."""
+        if not isinstance(st, s.While) or any(isinstance(n, (s.Goto, s.Label)) for n in _nodes(st.body)):
+            return None
+        for x in refine.conjuncts(st.cond) or []:
+            if not (isinstance(x, s.Cond) and not x.signed and x.op == "<" and isinstance(x.lhs, s.Name)):
+                continue
+            i = x.lhs.ident
+            if not refine.atom(x.rhs) or self.stepped(i, st.body) != 1:
+                continue
+            if any(_writes(st.body, split(n)[0]) for n in refine.names(x.rhs)):
+                continue
+            if self.holds(refine.Fact(self.entry.get(i, s.Name(i)), "<=", self.normal(x.rhs))):
+                return s.Cond(s.Name(i), "<=", x.rhs, line=x.line)
+        return None
 
     def stepped(self, name: str, body: tuple[s.Stmt, ...]) -> int | None:
         """k when the only write of name in body is one `name += k` (k > 0), outside any inner loop."""

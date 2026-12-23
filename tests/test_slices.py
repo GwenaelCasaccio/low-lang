@@ -607,3 +607,34 @@ fn last(s: slice<u8>, n: u64) -> u8 {
 """
     said = [w for _, _, w in parser.parse(source).functions[0].sites]
     assert any(w.startswith("R5 : n - 1 < s.len prouvé") for w in said), said
+
+
+COMPARE = """@bounds(check)
+fn compare(a: slice<u64>, b: slice<u64>, n: u64 { n <= a.len && n <= b.len }) -> i64 {
+    var i: u64 = 0
+    while (i < n && a[i] == b[i]) {
+        STEP
+    }
+    if (i == n) {
+        return 0
+    }
+    if (a[i] < b[i]) {
+        return -1
+    }
+    return 1
+}
+"""
+
+
+def test_after_the_loop_i_is_at_most_n() -> None:
+    """#696: `while (i < n && ...) { i += 1 }` leaves i <= n; `if (i == n) { return }` then i < n,
+    and a[i] after it is proven."""
+    said = [w for _, _, w in parser.parse(COMPARE.replace("STEP", "i += 1")).functions[0].sites]
+    assert not any("gardée" in w for w in said), said
+
+
+@pytest.mark.parametrize("step", ["i += 2", "i += 1\n        i += 1"], ids=["two", "twice"])
+def test_no_exit_fact_without_a_step_of_one(step: str) -> None:
+    source = COMPARE.replace("STEP", step)
+    said = [w for _, _, w in parser.parse(source).functions[0].sites]
+    assert any("gardée : hors d’une boucle" in w for w in said), said

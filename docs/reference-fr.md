@@ -4177,7 +4177,7 @@ changer le code produit. Il compte, fonction par fonction :
 
 Une fonction que `bounds(check)` refuse (un `a[i]` dans la condition d'une boucle, où aucun test
 ne tient) est mise à part, avec sa raison. La dernière ligne totalise :
-`prouvés : 55 sur 89 (61 %) ; testés : 34 ; opérations brutes : 1273`. C'est la mesure de ce que
+`prouvés : 57 sur 89 (64 %) ; testés : 32 ; opérations brutes : 1273`. C'est la mesure de ce que
 la std prouve vraiment.
 
 **Contrats des appels externes** (#696). Le code d'un `extern` est hors du programme : on écrit
@@ -6069,6 +6069,20 @@ ses termes sont bornés par les faits connus, et la longueur d'une tranche reste
 tour par `i += k` (`k` constant) et où `w` et `n` ne changent pas, `i <= n + k` à chaque test.
 La somme est alors exacte, et `s[i + j]` avec `j < w` est prouvé. Après
 `if (n == 0) { return }`, un `n` non signé vaut au moins 1.
+
+Après `while (i < n && ...) { ... i += 1 }`, où `i` n'est écrit que là, `n` ne change pas et
+`i <= n` à l'entrée : `i <= n`. Un `if (i == n) { return }` laisse alors `i < n` (`i != n` et
+`i <= n`), et le `a[i]` qui suit est prouvé :
+
+```
+while (i < n && a[i] == b[i]) {   // R6
+    i += 1
+}
+if (i == n) {
+    return 0
+}
+return a[i] < b[i]                // R5 : i < a.len prouvé (i < n, n <= a.len)
+```
 
 ```
 │   vérifications   a[i] (l. 21) : R2 : un test avant la boucle (n <= a.len)
@@ -8268,7 +8282,7 @@ src/cpu_lang/
 - [x] R6 : un accès dans une condition, prouvé par ce qui le précède dans la chaîne de `&&` ;
   la condition `i < n && ...` d'une boucle sert à R1/R2 (#696)
 - [x] Faits sur une somme sans débordement (`i + w <= n`), compteur de boucle borné,
-  `n != 0` vaut `n >= 1` (#696)
+  `n != 0` vaut `n >= 1` ; après une boucle, `i <= n`, et `i != n` devient `i < n` (#696)
 - [x] `@unsafe` contagieux (un appel est une opération brute), `@trusted("raison")` : opérations
   brutes admises, raison listée par `check` (#696)
 - [x] Sous-tranches `a[lo..hi]` vérifiées sous `bounds(check)` : `hi <= a.len` et `lo <= hi`, prouvés
