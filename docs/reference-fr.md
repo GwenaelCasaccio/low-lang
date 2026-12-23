@@ -2445,6 +2445,179 @@ $ cpu-lang advise examples/advise.cl
   Ce cas a révélé deux défauts du modèle, corrigés (voir « Accès en rafales » plus bas). Avant
   eux, le modèle croyait la version de 16 octets 1,8 fois plus lente, sur les deux cœurs.
 
+#### Les réécritures écrites en règles (#679)
+
+Quatre réécritures d'`advise` ne sont plus écrites en Python mais en règles : l'invariant, la
+réduction de force (avec la LFTR), la table de constantes et la lecture répétée. Leurs règles sont dans
+`src/cpu_lang/advise.rules`, la grammaire dans `rules.lark`, le moteur dans `rules.py`. Une
+règle est une requête qui lie des **métavariables** (des noms en majuscules), puis un ou
+plusieurs blocs `rewrite`, chacun une réécriture du source :
+
+```
+rule invariant
+    kind "invariant"
+    each F from functions() where not overflow_check(F) and not takes_address(F)
+    each L from loops(F)
+    let W = writes(L) where W is not None
+    each S from simple(loop_body(L)) where alone(S)
+    each E from value(S) maximal isa(E, BinOp, Convert) and invariant(E, F, W) where ...
+    group collect S
+    let INV = fresh(F, "inv")
+    title f"sortir {E} de la boucle ligne {L.line} (calculé une fois, avant)"
+    rewrite
+        insert before L `var INV: K = E`
+        replace `E` by `INV` in S
+end
+```
+
+- **La requête** : `each X from …` donne une liaison par élément ; `maximal P` prend les plus
+  grands nœuds de l'arbre pour lesquels `P` tient ; `matching `I * C` | `C * I`` filtre par des
+  **motifs écrits en cpu-lang**, lus par le parseur du langage, essayés dans l'ordre (une
+  métavariable libre est liée par le motif, une métavariable liée doit être égale) ; `every X
+  from … matching … collect C` exige que tous les éléments correspondent, les autres
+  métavariables unifiées entre eux (le même `T` dans chaque bras d'un `match`) ; `group collect
+  S` réunit les liaisons qui ne diffèrent que par `S` ; `order` les trie.
+- **Les motifs de chemin** (`along`, le `...` de Coccinelle) : des instructions qui se suivent
+  dans un bloc. `_` est n'importe quelle instruction, `when` la condition de chaque instruction
+  prise (`X` dans l'expression), `...` autant d'instructions que sa condition le permet, `?` un
+  pas facultatif, `||` une autre forme. Comme une expression régulière : le premier départ à
+  gauche, `...` le plus long possible, la recherche suivante après la fin de la précédente. La
+  lecture répétée s'écrit ainsi : la première lecture de `a[i]`, puis tout ce qui ne change pas
+  `a[i]`, puis peut-être une dernière lecture (celle qui écrit la mémoire ou `i`) :
+
+  ```
+  each RUN from L.body along `_` when READS(X) and not KEEPS(X) || `_` when READS(X) and KEEPS(X) ... when KEEPS(X) `_` when READS(X) ?
+  ```
+
+  Sur un bloc, le chemin reste dans le bloc : un `if` ou une boucle compte pour une
+  instruction, ses branches ne sont pas suivies.
+- **Le graphe de flot** (`flow(F)`, `cfg.py`) : le même motif sur le graphe de la fonction suit
+  les deux côtés d'un `if`, les bras d'un `match`, revient au test d'une boucle, sort par
+  `break`, repart par `continue`. Un nœud est une instruction simple ou le test d'une
+  instruction composée (la condition d'un `if` ou d'une boucle, la valeur d'un `match`) ; `X`
+  est ce qui s'y exécute. Il y a une liaison par chemin qui correspond, depuis chaque nœud, et
+  `R` est la suite des instructions prises par les pas (pas celles d'un `...`). La portée des
+  écritures (quelle écriture d'une variable une lecture peut voir) s'écrit ainsi :
+
+  ```
+  each R from flow(F) along `_` when X is D ... when V not in writes(X) `_` when V in reads(X)
+  ```
+
+  Comparée à `dataflow.py`, elle donne les mêmes paires sur les 64 fichiers des exemples, des
+  bancs et de la std où les deux s'appliquent. Le code brut, `goto`, `defer` et les boucles
+  d'un générateur ne donnent pas de graphe (`None`) ; le corps d'un `scope` ou d'un `sstack`
+  est suivi comme un bloc.
+- **Les conditions et les valeurs** (`where`, `let`, `title`, `assume`) sont des expressions
+  Python, comme les règles de script de Coccinelle, avec les prédicats nommés d'advise
+  (`alone`, `invariant`, `writes`, `induction`, `fresh`…, dans `advise._library`).
+- **Les modifications** : `insert before X` / `insert at LIGNE [indent X]` ajoutent des lignes,
+  `replace `p` by `t` in S` remplace un nœud dans chaque instruction `S` et la réimprime
+  (`replace value` dans la valeur seulement, pas dans ce que l'instruction écrit),
+  `replace line` et `replace span A to B` remplacent des lignes. Une ligne modèle est du texte
+  où une métavariable liée vaut son impression et `{expr}` la valeur de l'expression ; une
+  métavariable liée à une liste répète la ligne une fois par élément.
+
+Les règles décident seulement de ce qui se réécrit : le coût est toujours celui du
+simulateur, et la vérification celle d'advise. Les quatre règles donnent exactement ce que
+donnait le code Python, dans le même ordre (titres, texte réécrit, lignes ajoutées et retirées, hypothèses),
+comparé sur les exemples, les bancs, la std et les sources des tests.
+
+**Bilan** (critère de #679) : pour les trois premières, 263 lignes de Python spécifique
+deviennent 84 lignes de règles (−68 %), plus 65 lignes de prédicats, 11 de `_induction`
+(inchangée) et 18 de raccordement, soit 178 lignes (−32 %). La lecture répétée, avec les motifs
+de chemin : 57 lignes deviennent 17 lignes de règle, plus 7 de prédicats et 4 de raccordement,
+soit 28 (−51 %). Le moteur et sa grammaire coûtent 752 lignes une fois pour toutes. Le temps
+d'advise ne change pas (0,49 s contre 0,45 s pour les trois premières sur 78 fichiers). Les conditions difficiles (la LFTR) restent
+des expressions Python : ce qui devient déclaratif, c'est la structure (requête, motifs,
+modifications), pas la logique des conditions.
+
+#### Les analyses écrites en Datalog (#680)
+
+Les conditions des réécritures viennent d'analyses qui calculaient chacune leur point fixe à la
+main. Deux d'entre elles sont maintenant des règles Datalog, que lit un petit moteur
+(`datalog.py`) : `dataflow.py` (quelle écriture d'une variable une lecture peut voir) et la
+partie point fixe d'`effects.py` (ce que fait une fonction avec ce qu'elle appelle).
+
+```
+% dataflow.py : ce qui arrive à un point du programme
+reach_in(M, D) :- edge(N, M), def(N, D, _).
+reach_in(M, D) :- reach_in(N, D), var(D, V), !kills(N, V), edge(N, M).
+kills(N, V) :- def(N, _, V).
+reaching(U, D) :- use(N, U, V), var(D, V), reach_in(N, D).
+
+% effects.py : ce qu'une fonction peut faire, avec ce qu'elle exécute
+runs(F, G) :- calls(F, G).
+runs(F, H) :- runs(F, G), defined(G), calls(G, H).
+may(F, K) :- local(F, K).
+may(F, K) :- runs(F, G), local(G, K).
+may(F, opaque) :- runs(F, G), !defined(G).
+```
+
+Le Python ne fait plus que tirer les faits de l'arbre : pour `dataflow`, les points du
+programme (une instruction, un test, la tête d'une boucle) et leurs arêtes, ce que chaque point
+écrit (`def`) et lit (`use`) ; pour `effects`, les appels et les effets propres de chaque
+fonction (`effects.of`, une lecture de l'arbre sans point fixe, ne change pas).
+
+- **Le langage** : une variable commence par une majuscule, `_` est n'importe quelle valeur,
+  une constante est un entier, une chaîne ou un mot en minuscules (`opaque`). Le corps d'une
+  règle a des atomes, des atomes niés (`!kills(N, V)`) et des comparaisons (`=`, `!=`, `<`,
+  `<=`). `%` commence un commentaire.
+- **Ce qui est vérifié à la lecture** : chaque variable de la tête, d'une négation ou d'une
+  comparaison est liée par un atome positif ; aucune relation ne dépend de sa propre négation
+  (la négation est stratifiée) ; une relation a toujours le même nombre d'arguments.
+- **L'évaluation** : strate par strate, semi-naïve (chaque tour joint un atome sur ce que le
+  tour précédent a trouvé, les autres sur tout ce qui est connu), avec un index sur les
+  colonnes déjà liées. Chaque règle est compilée une fois en plans, un par atome récursif.
+  L'ordre des atomes du corps est celui de la jointure : c'est à l'auteur de la règle de
+  mettre d'abord ce qui lie le plus.
+
+**Les requêtes des règles de réécriture** : un fichier de règles peut contenir des programmes
+Datalog, `datalog NOM ... end`, que ses règles interrogent avec `ask(NOM, faits)` ; la réponse
+se lit `Q("relation", A, B)`. Un nœud de l'arbre y est son identité, un entier ou une chaîne
+lui-même ; chaque jeu de faits n'est évalué qu'une fois. Dans `advise.rules`, l'invariance
+d'une expression dans une boucle est une requête, sur les faits que tire `advise._library`
+(`invariance(F)` : les expressions de la fonction, ses boucles et ce que chacune écrit, ses
+variables scalaires) :
+
+```
+datalog invariance
+    invariant(L, E) :- loop(L), imm(E).
+    invariant(L, E) :- loop(L), name(E, X), scalar(X), !written(L, X).
+    invariant(L, E) :- binop(E, Op, A, B), pure(Op), invariant(L, A), invariant(L, B).
+    invariant(L, E) :- convert(E, A), invariant(L, A).
+end
+
+rule invariant
+    ...
+    let Q = ask("invariance", invariance(F))
+    each E from value(S) maximal isa(E, BinOp, Convert) and Q("invariant", L, E) where ...
+```
+
+Les trois règles qui s'en servent (l'invariant, la réduction de force, la LFTR) donnent les
+mêmes réécritures qu'avant.
+
+**Les autres analyses** : la propagation des remises à zéro d'arène (`regions._resets` : les
+paramètres `ptr<Arena>` qu'une fonction remet à zéro, elle-même ou par ce qu'elle appelle) est
+aussi en Datalog, mêmes résultats sur tout le corpus. Le reste ne s'y prête pas, ou n'y gagne
+rien :
+
+- `alias.py` n'a pas de point fixe : c'est une liste de cas dans l'ordre, chacun avec sa raison.
+  En Datalog, il faudrait coder l'ordre par des négations, sans rien gagner. Ce que Datalog
+  apporterait, c'est une analyse de pointeurs (Andersen, comme Doop) pour les pointeurs locaux,
+  aujourd'hui « peut » : une analyse nouvelle, qui changerait les réponses ;
+- `intervals.py` calcule sur des intervalles, avec de l'arithmétique et un élargissement
+  (widening) : hors du Datalog simple, qui ne connaît que des ensembles finis de faits (il
+  faudrait des treillis, comme Flix ou Ascent) ;
+- `owns.py` et le corps de `regions.py` vérifient en un seul parcours structuré, sans point
+  fixe : les deux côtés d'un `if` doivent s'accorder, une boucle ne consomme pas ce qui est
+  déclaré avant elle. Les messages d'erreur (la ligne, la cause) viennent de ce parcours.
+
+**Vérification** (critère de #680) : les mêmes définitions, lectures et portées que l'ancien
+`dataflow.py`, et les mêmes résumés que l'ancien `function_effects`, pour les 27 932 fonctions
+des exemples, des bancs, de la std et des sources des tests (chacune lue avec et sans les passes
+d'expansion). Le temps des deux analyses sur la std passe de 0,78 s à 1,1 s (×1,4, pour un
+budget de ×2).
+
 ### `cpu-lang profile` : les cycles du programme réel, boucle par boucle
 
 `bench` mesure une boucle avec ses `@data`. `profile` exécute le programme entier, avec ses
@@ -7966,6 +8139,19 @@ src/cpu_lang/
   médian sur 43 fonctions mesurées 18,9 % → 11,0 %
 - [ ] modèle Gracemont : `falls_through` (1,99 simulé, 2,93 mesuré), `sum_checked` (3,00,
   3,60), `count_random` (10,7, 2,9), `xor_load` (1,62, 1,37)
+- [x] `advise` : l'invariant, la réduction de force et la table de constantes écrits en règles
+  (`advise.rules`, moteur `rules.py`), mêmes sorties qu'avant (#679)
+- [x] Règles : motifs de chemin (`along`, `...`, `when`, `?`), `order`, `replace value` ; la
+  lecture répétée écrite en règle (#679)
+- [x] Règles : chemins à travers les branches d'un `if` et les boucles (graphe de flot,
+  `cfg.py`) (#679)
+- [x] Analyses en Datalog : `dataflow.py` et le point fixe d'`effects.py` écrits en règles
+  (`datalog.py`), mêmes résultats (#680)
+- [x] Datalog : les prédicats des règles de réécriture en requêtes (`datalog ... end` dans un
+  fichier de règles, `ask`) ; l'invariance d'`advise.rules` (#680)
+- [x] Datalog : la propagation des remises à zéro d'arène (`regions._resets`) ; `alias.py`,
+  `intervals.py`, `owns.py` examinés : pas de point fixe ou hors du Datalog simple (#680)
+- [ ] Datalog : une analyse de pointeurs (Andersen) pour les pointeurs locaux d'`alias.py`
 - [x] `advise` : trois niveaux, sûre / hypothèse (confirmée par `--apply`) / explication (ce
   que le compilateur fait déjà : la division par une constante) (#10)
 - [x] `advise`, infrastructure : alias (`alias.py` : non / peut / certain, par `noalias`, types

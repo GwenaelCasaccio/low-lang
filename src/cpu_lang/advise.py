@@ -35,7 +35,21 @@ from collections.abc import Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from cpu_lang import alias, bench, benchrun, codegen, dataflow, effects, exprs, parser, reprint, sema, testing, variants
+from cpu_lang import (
+    alias,
+    bench,
+    benchrun,
+    codegen,
+    dataflow,
+    effects,
+    exprs,
+    parser,
+    reprint,
+    rules,
+    sema,
+    testing,
+    variants,
+)
 from cpu_lang import syntax as s
 from cpu_lang.ir import IrFunction, LabelOp, Level, Program
 from cpu_lang.sim import analyze_loop, layout
@@ -242,42 +256,134 @@ def _value(st: s.Assign | s.VarDecl) -> object:
     return st.value if isinstance(st, s.Assign) else st.init
 
 
+def _library(module: s.Module, lines: list[str]) -> dict[str, object]:
+    """The predicates and values the rules of advise.rules read, for this source."""
+    kinds: dict[int, dict[str, str]] = {}
+    taken = {g.name for g in module.globals} | {f.name for f in module.functions}
+
+    def kinds_of(f: s.Function) -> dict[str, str]:
+        if id(f) not in kinds:
+            kinds[id(f)] = _kinds(f)
+        return kinds[id(f)]
+
+    def kind(x: object, f: s.Function) -> str | None:
+        return kinds_of(f).get(x.ident if isinstance(x, s.Name) else str(x))
+
+    def fresh_global(stem: str) -> str:
+        k = 0
+        while f"{stem}{k}" in taken:
+            k += 1
+        taken.add(f"{stem}{k}")
+        return f"{stem}{k}"
+
+    def fresh_names(f: s.Function, stem: str, n: int) -> list[str]:
+        mine: set[str] = set()
+        return [_fresh(f, stem, mine) for _ in range(n)]
+
+    def operands(st: s.Assign | s.VarDecl) -> list[object]:
+        """The nodes of the value, then of the index written (`a[16 * i] = x`)."""
+        target = st.target.index if isinstance(st, s.Assign) and isinstance(st.target, s.Index) else ()
+        return [*_nodes(_value(st)), *_nodes(target)]
+
+    facts: dict[int, dict[str, list[tuple[object, ...]]]] = {}
+
+    def invariance(f: s.Function) -> dict[str, list[tuple[object, ...]]]:
+        """The facts of the `invariance` program of advise.rules: the expressions of f, its
+        loops and what each writes, its scalar variables. A node is its id()."""
+        if id(f) not in facts:
+            out: dict[str, list[tuple[object, ...]]] = {
+                "imm": [],
+                "name": [],
+                "binop": [],
+                "convert": [],
+                "loop": [],
+                "written": [],
+            }
+            for n in _nodes(f.body):
+                match n:
+                    case s.Imm():
+                        out["imm"].append((id(n),))
+                    case s.Name(ident):
+                        out["name"].append((id(n), ident))
+                    case s.BinOp(op, lhs, rhs):
+                        out["binop"].append((id(n), op, id(lhs), id(rhs)))
+                    case s.Convert(_, arg):
+                        out["convert"].append((id(n), id(arg)))
+            for loop in _loops(f.body):
+                out["loop"].append((id(loop),))
+                out["written"] += [(id(loop), x) for x in _assigned(loop) or ()]
+            out["scalar"] = [(x,) for x, k in kinds_of(f).items() if k in SCALARS]
+            out["pure"] = [(op,) for op in PURE_OPS]
+            facts[id(f)] = out
+        return facts[id(f)]
+
+    def top(f: s.Function) -> int:
+        """The first line of the function, its annotations included."""
+        k = f.line
+        while k > 1 and lines[k - 2].lstrip().startswith("@"):
+            k -= 1
+        return k
+
+    return {
+        "functions": lambda: _own_functions(module),
+        "loops": lambda f: list(_loops(f.body)),
+        "loop_body": lambda loop: (*loop.body, *(loop.latch if isinstance(loop, s.Loop) else ())),
+        "simple": _simple,
+        "value": _value,
+        "nodes": lambda x: list(_nodes(x)),
+        "operands": operands,
+        "isa": lambda x, *types: isinstance(x, types),
+        "unique": lambda xs: list(dict.fromkeys(xs)),
+        "overflow_check": lambda f: any(isinstance(n, s.OverflowMode) and n.mode == "check" for n in _nodes(f.body)),
+        "takes_address": lambda f: bool(effects.of(f.body).addresses),  # &x: a call could write x
+        "writes": _assigned,
+        "induction": _induction,
+        "alone": lambda st: _alone(lines, st),
+        "code": lambda st: _code(lines[st.line - 1]),
+        "span": lambda st: reprint.span(lines, st),
+        "braced": lambda st: _braced(lines, st.line),
+        "top": top,
+        "kind": kind,
+        "invariance": invariance,
+        "lea_scale": lambda c: isinstance(c, s.Imm) and c.value in LEA_SCALES,
+        "fresh": lambda f, stem, mine=(): _fresh(f, stem, set(mine)),
+        "fresh_names": fresh_names,
+        "fresh_global": fresh_global,
+        "plain": lambda st: isinstance(st, (s.Assign, s.VarDecl)) and _alone(lines, st),
+        "reads": lambda e: [n for n in _nodes(e) if isinstance(n, s.Index)],
+        "breaks": effects.changes_memory,  # a store, a call, raw code: the memory may change
+        "writes_names": lambda st: (
+            {st.name} if isinstance(st, s.VarDecl) else {t.ident for t in _nodes(st.target) if isinstance(t, s.Name)}
+        ),
+        "element": lambda idx, f: _element(module, kinds_of(f), idx),
+        "CONSTANT_KINDS": CONSTANT_KINDS,
+        "INTEGER_KINDS": INTEGER_KINDS,
+        "TABLE_SPAN": TABLE_SPAN,
+    }
+
+
+def _ruled(name: str, module: s.Module, lines: list[str]) -> Iterator[Rewrite]:
+    """The rewrites the rule `name` of advise.rules makes."""
+    for m in rules.apply("advise.rules", name, lines, _library(module, lines)):
+        yield Rewrite(m.kind, m.title, m.function, m.text, m.inserted, removed=m.removed, assumption=m.assumption)
+
+
+def _induction(loop: Looping) -> s.Assign | None:
+    """The loop's counter step `i += step`, run once per turn: the last statement of its body,
+    or a for's step. None when a continue could skip the body's end, or in a generated loop."""
+    if isinstance(loop, s.Loop) and loop.latch:
+        return None
+    if any(isinstance(n, s.Continue) for n in _nodes(loop.body)):
+        return None
+    last = loop.step if isinstance(loop, s.For) else loop.body[-1] if loop.body else None
+    if isinstance(last, s.Assign) and isinstance(last.target, s.Name) and last.op in ("+", "-"):
+        return last
+    return None
+
+
 def invariants(module: s.Module, lines: list[str]) -> Iterator[Rewrite]:
-    for f in _own_functions(module):
-        if any(isinstance(n, s.OverflowMode) and n.mode == "check" for n in _nodes(f.body)):
-            continue  # a hoisted + would trap where the loop never runs
-        if effects.of(f.body).addresses:
-            continue  # &x: a call could write x
-        kinds = _kinds(f)
-        for loop in _loops(f.body):
-            written = _assigned(loop)
-            if written is None:
-                continue
-            body = (*loop.body, *(loop.latch if isinstance(loop, s.Loop) else ()))
-            found: dict[s.Expr, list[s.Assign | s.VarDecl]] = {}
-            for st in _simple(body):
-                if _alone(lines, st):
-                    for e in _maximal(_value(st), kinds, written):
-                        found.setdefault(e, []).append(st)
-            for e, users in found.items():
-                leaves = {kinds[n.ident] for n in _nodes(e) if isinstance(n, s.Name)}
-                if len(leaves) != 1:
-                    continue
-                (kind,) = leaves
-                if isinstance(e, s.Convert):
-                    kind = e.kind
-                name = _fresh(f, "inv", set())
-                at = loop.line  # its first @expect, if any: the declaration goes above
-                indent = _indent(lines[at - 1])
-                changes = {st.line: [_indent(lines[st.line - 1]) + str(_replace(st, e, s.Name(name)))] for st in users}
-                text = _edit(lines, changes, {at: [f"{indent}var {name}: {kind} = {e}"]})
-                yield Rewrite(
-                    "invariant",
-                    f"sortir {e} de la boucle ligne {loop.line} (calculé une fois, avant)",
-                    f.name,
-                    text,
-                    [at],
-                )
+    """`k * m + 3` in a loop, k and m never written there: computed once, before (rule invariant)."""
+    return _ruled("invariant", module, lines)
 
 
 def _hoistable(name: str, module: s.Module, summary: dict[str, effects.Summary]) -> str | None:
@@ -628,82 +734,12 @@ def _braced(lines: list[str], start: int) -> int | None:
     return None
 
 
-def _constant_arms(m: s.Match) -> tuple[s.Name | None, dict[int, int], int] | None:
-    """Each arm only gives a constant to the same variable (`c = 3`), or returns one: the variable
-    (None for returns), value -> constant, and the else's constant."""
-    target: s.Name | None = None
-    table: dict[int, int] = {}
-    otherwise: int | None = None
-    returns: set[bool] = set()
-    for arm in m.arms:
-        if len(arm.body) != 1:
-            return None
-        (st,) = arm.body
-        if isinstance(st, s.Assign) and st.op == "" and isinstance(st.target, s.Name) and isinstance(st.value, s.Imm):
-            if target is not None and st.target != target:
-                return None
-            target, value = st.target, st.value.value
-            returns.add(False)
-        elif isinstance(st, s.Return) and isinstance(st.value, s.Imm):
-            value = st.value.value
-            returns.add(True)
-        else:
-            return None
-        if not arm.values:
-            otherwise = value
-        for v in arm.values:
-            if not isinstance(v, s.Imm) or v.value < 0 or v.value in table:
-                return None
-            table[v.value] = value
-    if otherwise is None or len(returns) != 1 or not table or max(table) >= TABLE_SPAN:
-        return None  # no else: a value no arm names leaves the variable as it was
-    return (None if True in returns else target), table, otherwise
-
-
 def lookup_tables(module: s.Module, lines: list[str]) -> Iterator[Rewrite]:
     """A match whose every arm gives a constant (`0 => { c = 3 }`, an else too): a `const` table
     read at `min(op, N)`, its last entry the else's value. A load instead of a jump table's
     indirect jump (or a chain of compares): no branch for the predictor to miss. LLVM's
-    switch-to-lookup."""
-    taken = {g.name for g in module.globals} | {f.name for f in module.functions}
-    for f in _own_functions(module):
-        kinds = _kinds(f)
-        for m in _nodes(f.body):
-            if not isinstance(m, s.Match) or m.enum is not None:
-                continue
-            found = _constant_arms(m)
-            if found is None or not isinstance(m.value, s.Name) or kinds.get(m.value.ident) != "u64":
-                continue
-            target, values, otherwise = found
-            kind = f.ret if target is None else kinds.get(target.ident)
-            if kind not in INTEGER_KINDS | {"u8", "u16", "i8", "i16"}:
-                continue
-            end = _braced(lines, m.line)
-            if end is None or _code(lines[m.line - 1]) != f"match ({m.value}) {{":
-                continue
-            size = max(values) + 1
-            entries = [values.get(k, otherwise) for k in range(size)] + [otherwise]
-            k = 0
-            while f"{f.name.upper()}_TABLE{k}" in taken:
-                k += 1
-            name = f"{f.name.upper()}_TABLE{k}"
-            taken.add(name)
-            key = _fresh(f, "key", set())
-            pad = _indent(lines[m.line - 1])
-            read = f"{name}[{key}]"
-            body = [
-                f"{pad}var {key}: u64 = min({m.value}, {size})",
-                pad + (f"return {read}" if target is None else f"{target} = {read}"),
-            ]
-            top = f.line
-            while top > 1 and lines[top - 2].lstrip().startswith("@"):
-                top -= 1  # above the function's annotations
-            table = [f"const {name}: [{kind}; {len(entries)}] = [{', '.join(map(str, entries))}]", ""]
-            out = [*lines[: top - 1], *table, *lines[top - 1 : m.line - 1], *body, *lines[end:]]
-            text = "\n".join(out) + "\n"
-            removed = [end + 1] * (end - m.line + 1 - len(body))
-            title = f"match ligne {m.line} : une table de {len(entries)} constantes, lue sans branchement"
-            yield Rewrite("table", title, f.name, text, [top] * len(table), removed=removed)
+    switch-to-lookup (rule table)."""
+    return _ruled("table", module, lines)
 
 
 def _header(f: s.Function, name: str, params: tuple[s.Param, ...]) -> str:
@@ -1963,165 +1999,11 @@ def if_conversions(module: s.Module, lines: list[str], original: Compiled) -> It
 LEA_SCALES = (1, 2, 3, 4, 5, 8, 9)  # i * c the address or a lea computes for free
 
 
-def _induction(loop: Looping) -> s.Assign | None:
-    """The loop's counter step `i += step`, run once per turn: the last statement of its body,
-    or a for's step. None when a continue could skip the body's end, or in a generated loop."""
-    if isinstance(loop, s.Loop) and loop.latch:
-        return None
-    if any(isinstance(n, s.Continue) for n in _nodes(loop.body)):
-        return None
-    last = loop.step if isinstance(loop, s.For) else loop.body[-1] if loop.body else None
-    if isinstance(last, s.Assign) and isinstance(last.target, s.Name) and last.op in ("+", "-"):
-        return last
-    return None
-
-
-def _scaled(e: object, i: str, kinds: dict[str, str], written: set[str]) -> s.Expr | None:
-    """The factor c of `i * c` (or `c * i`), c unchanged by the loop and not a lea scale."""
-    if not (isinstance(e, s.BinOp) and e.op == "*"):
-        return None
-    for a, b in ((e.lhs, e.rhs), (e.rhs, e.lhs)):
-        if a == s.Name(i) and _invariant(b, kinds, written) and not (isinstance(b, s.Imm) and b.value in LEA_SCALES):
-            return b
-    return None
-
-
-def _replaced_test(
-    f: s.Function,
-    loop: Looping,
-    lines: list[str],
-    *,
-    step: s.Assign,
-    reduced: dict[int, object],
-    changes: dict[int, list[str]],
-    names: dict[s.Expr, str],
-    products: dict[s.Expr, s.BinOp],
-    kinds: dict[str, str],
-    written: set[str],
-) -> Rewrite | None:
-    """LFTR: i read only by `while (i < n)` and its step once the products are reduced: the test
-    on the reduced variable instead, `ix0 < end0` with end0 = n * c, and i's step gone. Equal
-    when c > 0 and n * c does not wrap: the hypothesis (a constant c, the loop a plain while)."""
-    if not isinstance(loop, s.While) or len(names) != 1 or step.op != "+" or step.value != s.Imm(1):
-        return None
-    ((c, name),) = names.items()
-    cond, i = loop.cond, step.target.ident  # type: ignore[union-attr]
-    if not (isinstance(c, s.Imm) and c.value > 0 and isinstance(cond, s.Cond) and cond.op == "<"):
-        return None
-    if cond.lhs != s.Name(i) or not _invariant(cond.rhs, kinds, written):
-        return None
-    if _code(lines[loop.line - 1]) != f"while ({cond}) {{":
-        return None
-    others = [st for st in _simple(loop.body) if st is not step and st.line not in reduced]
-    if any(s.Name(i) in _nodes(st) for st in [*others, *reduced.values()]):
-        return None  # i still read in the loop
-    if any(isinstance(st, (s.If, s.Loop, s.While, s.For)) and s.Name(i) in _nodes(st) for st in loop.body):
-        return None  # read in a condition, or an inner loop
-    outside = [n for st in f.body if st is not loop for n in _nodes(st)]
-    if s.Name(i) in outside:
-        return None  # i read after the loop (or before it, in another way)
-    bound = _fresh(f, "end", set(names.values()))
-    pad = _indent(lines[loop.line - 1])
-    kind = kinds[i]
-    decls = [f"{pad}var {name}: {kind} = {products[c]}", f"{pad}var {bound}: {kind} = {cond.rhs} * {c}"]
-    tested = dict(changes)
-    tested[loop.line] = [f"{pad}while ({name} < {bound}) {{"]
-    tested[step.line] = [_indent(lines[step.line - 1]) + f"{name} += {c}"]
-    text = _edit(lines, tested, {loop.line: decls})
-    title = f"{products[c]} : une addition par tour, et le test sur {name} (i disparaît, boucle ligne {loop.line})"
-    return Rewrite(
-        "réduction de force", title, f.name, text, [loop.line] * 2, assumption=f"{cond.rhs} * {c} ne déborde pas"
-    )
-
-
 def strength_reductions(module: s.Module, lines: list[str]) -> Iterator[Rewrite]:
-    """`i * k` (or `a[16*i]`) in a loop whose counter steps `i += 1`: a multiplication each turn.
-    A variable `ik = i * k` set before the loop and stepped by `k` with i does it with an add.
-    Wrapping arithmetic: (i + 1) * k = i * k + k, modulo 2^64 too."""
-    for f in _own_functions(module):
-        if any(isinstance(n, s.OverflowMode) and n.mode == "check" for n in _nodes(f.body)):
-            continue  # i * k checked would trap where ik += k does not, or the reverse
-        if effects.of(f.body).addresses:
-            continue
-        kinds = _kinds(f)
-        for loop in _loops(f.body):
-            step = _induction(loop)
-            written = _assigned(loop)
-            if step is None or written is None:
-                continue
-            if not isinstance(loop, s.For) and not _alone(lines, step):
-                continue
-            end = reprint.span(lines, loop.body[-1]) if isinstance(loop, s.For) and loop.body else None
-            if isinstance(loop, s.For) and end is None:
-                continue  # where the body ends: the steps go there, before the for's own
-            assert isinstance(step.target, s.Name)
-            i = step.target.ident
-            if kinds.get(i) not in CONSTANT_KINDS or not _invariant(step.value, kinds, written):
-                continue
-            if sum(1 for n in _nodes(loop) if isinstance(n, s.Assign) and n.target == s.Name(i)) != 1:
-                continue  # i written elsewhere too
-            body = loop.body
-            products: dict[s.Expr, s.BinOp] = {}
-            users: list[s.Assign | s.VarDecl] = []
-            for st in _simple(body):
-                if st is step or not _alone(lines, st):
-                    continue
-                mine = [n for n in _nodes(_value(st)) if isinstance(n, s.BinOp) and _scaled(n, i, kinds, written)]
-                if isinstance(st, s.Assign) and isinstance(st.target, s.Index):
-                    mine += [
-                        n for n in _nodes(st.target.index) if isinstance(n, s.BinOp) and _scaled(n, i, kinds, written)
-                    ]
-                for n in mine:
-                    products.setdefault(_scaled(n, i, kinds, written), n)  # type: ignore[arg-type]
-                if mine:
-                    users.append(st)
-            if not products:
-                continue
-            taken: set[str] = set()
-            names = {c: _fresh(f, f"{i}x", taken) for c in products}
-            changes: dict[int, list[str]] = {}
-            reduced: dict[int, object] = {}
-            for st in users:
-                new: object = st
-                for c, name in names.items():
-                    new = _replace(new, s.BinOp("*", s.Name(i), c), s.Name(name))
-                    new = _replace(new, s.BinOp("*", c, s.Name(i)), s.Name(name))
-                reduced[st.line] = new
-                changes[st.line] = [_indent(lines[st.line - 1]) + str(new)]
-            steps = [
-                f"{name} {step.op}= {c if step.value == s.Imm(1) else s.BinOp('*', step.value, c)}"
-                for c, name in names.items()
-            ]
-            pad = _indent(lines[loop.line - 1])
-            start = {}
-            for c, name in names.items():
-                first: object = products[c]
-                if isinstance(loop, s.For):  # i is declared by the for: its first value
-                    assert isinstance(loop.init, s.VarDecl)
-                    first = _replace(first, s.Name(i), loop.init.init)
-                start[name] = "0" if isinstance(loop, s.For) and loop.init.init == s.Imm(0) else str(first)  # type: ignore[union-attr]
-            decls = [f"{pad}var {name}: {kinds[i]} = {start[name]}" for name in names.values()]
-            what = ", ".join(str(p) for p in products.values())
-            title = f"{what} : une addition par tour au lieu d'une multiplication (boucle ligne {loop.line})"
-            if isinstance(loop, s.For):
-                assert end is not None
-                inside = _indent(lines[loop.body[-1].line - 1])
-                inserted = {loop.line: decls, end.end + 1: [inside + x for x in steps]}
-                text = _edit(lines, changes, inserted)
-                yield Rewrite(
-                    "réduction de force", title, f.name, text, [loop.line] * len(decls) + [end.end + 1] * len(steps)
-                )
-                continue
-            pad_step = _indent(lines[step.line - 1])
-            changes[step.line] = [pad_step + x for x in (str(step), *steps)]
-            text = _edit(lines, changes, {loop.line: decls})
-            yield Rewrite("réduction de force", title, f.name, text, [loop.line] * len(decls))
-            tested = _replaced_test(
-                f, loop, lines, step=step, reduced=reduced, changes=changes, names=names, products=products,
-                kinds=kinds, written=written,
-            )  # fmt: skip
-            if tested is not None:
-                yield tested
+    """`i * k` (or `a[16*i]`) in a loop whose counter steps `i += 1`: a variable `ik = i * k` set
+    before the loop and stepped by `k` with i, an add instead of a multiplication; then, if i is
+    read only by its test, the test on ik (LFTR, under a hypothesis). Rule strength."""
+    return _ruled("strength", module, lines)
 
 
 NAMED = ("licm", "cse", "strength_reduce", "lftr")  # the passes of @opt that do what is proposed here
@@ -2251,15 +2133,6 @@ def _count(st: s.Assign | s.VarDecl, e: s.Expr) -> int:
     return sum(1 for n in _nodes(_value(st)) if n == e)
 
 
-def _reads(node: object) -> list[s.Index]:
-    return [n for n in _nodes(node) if isinstance(n, s.Index)]
-
-
-def _breaks(st: s.Stmt) -> bool:
-    """A store, a call, raw code: the memory may change."""
-    return effects.changes_memory(st)
-
-
 def _element(module: s.Module, kinds: dict[str, str], idx: s.Index) -> str | None:
     kind = kinds.get(idx.base, "")
     if (m := re.fullmatch(r"ptr<(\w+)>", kind)) or (m := re.fullmatch(r"\[(\w+);.*\]", kind)):
@@ -2276,61 +2149,9 @@ def _element(module: s.Module, kinds: dict[str, str], idx: s.Index) -> str | Non
 
 
 def repeated_loads(module: s.Module, lines: list[str]) -> Iterator[Rewrite]:
-    for f in _own_functions(module):
-        kinds = _kinds(f)
-        for loop in _loops(f.body):
-            yield from _runs(module, f, kinds, loop.body, lines)
-
-
-def _runs(
-    module: s.Module, f: s.Function, kinds: dict[str, str], body: tuple[s.Stmt, ...], lines: list[str]
-) -> Iterator[Rewrite]:
-    """In one block: a load read twice or more with nothing in between that could change it."""
-    open_: dict[s.Index, list[s.Assign | s.VarDecl]] = {}
-    counts: dict[s.Index, int] = {}
-    done: list[tuple[s.Index, list[s.Assign | s.VarDecl], int]] = []
-
-    def close(keys: list[s.Index]) -> None:
-        done.extend((k, open_.pop(k), counts.pop(k)) for k in keys)
-
-    for st in body:
-        if isinstance(st, (s.Assign, s.VarDecl)) and _alone(lines, st):
-            for idx in _reads(_value(st)):
-                if idx.base in kinds and _element(module, kinds, idx) is not None:
-                    users = open_.setdefault(idx, [])
-                    if st not in users:
-                        users.append(st)
-                    counts[idx] = counts.get(idx, 0) + 1
-            if _breaks(st):
-                close(list(open_))
-                continue
-            written = (
-                {st.name}
-                if isinstance(st, s.VarDecl)
-                else {t.ident for t in _nodes(st.target) if isinstance(t, s.Name)}
-            )
-            close([k for k in open_ if written & {n.ident for n in _nodes(k.index) if isinstance(n, s.Name)}])
-        else:
-            close(list(open_))
-    close(list(open_))
-    for idx, users, count in done:
-        if count < 2:
-            continue
-        name = _fresh(f, "ld", set())
-        first = users[0]
-        indent = _indent(lines[first.line - 1])
-        kind = _element(module, kinds, idx)
-        changes = {st.line: [_indent(lines[st.line - 1]) + str(_replace_reads(st, idx, s.Name(name)))] for st in users}
-        text = _edit(lines, changes, {first.line: [f"{indent}var {name}: {kind} = {idx}"]})
-        yield Rewrite(
-            "chargement", f"lire {idx} une fois ({count} lectures, ligne {first.line})", f.name, text, [first.line]
-        )
-
-
-def _replace_reads(st: s.Assign | s.VarDecl, idx: s.Index, name: s.Name) -> s.Stmt:
-    if isinstance(st, s.Assign):
-        return dataclasses.replace(st, value=_replace(st.value, idx, name))  # type: ignore[arg-type]
-    return dataclasses.replace(st, init=_replace(st.init, idx, name))  # type: ignore[arg-type]
+    """A load read twice or more in a block, nothing in between that could change it: read
+    once, into a variable (rule loads, a path pattern)."""
+    return _ruled("loads", module, lines)
 
 
 def _layout(fields: tuple[tuple[str, str], ...]) -> int:

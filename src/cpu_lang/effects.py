@@ -12,7 +12,7 @@ An `Effects` is a summary, conservative: what may happen, never what must.
 - `addresses`: takes the address of a variable (`&x`): a call or a store may then write it.
 
 `function_effects(module)` gives each function its own effects with those of the functions it
-calls (a fixed point: recursion converges). A function is `pure` when it neither stores, nor
+calls: a fixed point, written in Datalog (RULES; recursion converges). A function is `pure` when it neither stores, nor
 runs raw code, nor calls something opaque, nor writes a global: called twice with the same
 arguments and the same memory, it gives the same result, and calling it or not changes
 nothing else. `const`: pure, and it reads no memory either (only its arguments).
@@ -24,6 +24,7 @@ import dataclasses
 from collections.abc import Iterator
 from dataclasses import dataclass
 
+from cpu_lang import datalog
 from cpu_lang import syntax as s
 
 DIVIDES = frozenset({"/", "%"})
@@ -145,48 +146,62 @@ class Summary:
         return self.pure and not self.effects.loads
 
 
+FLAGS = ("stores", "loads", "raw", "opaque", "traps", "addresses")
+
+RULES = datalog.Program(
+    """
+    % every function a call may run, through the functions of the module
+    runs(F, G) :- calls(F, G).
+    runs(F, H) :- runs(F, G), defined(G), calls(G, H).
+    % what a function may do: its own effects, those of what it runs; something not defined
+    % here is opaque
+    may(F, K) :- local(F, K).
+    may(F, K) :- runs(F, G), local(G, K).
+    may(F, opaque) :- runs(F, G), !defined(G).
+    % the globals it writes, by itself or through what it runs
+    global_write(F, X) :- writes_global(F, X).
+    global_write(F, X) :- runs(F, G), writes_global(G, X).
+    """
+)
+
+
 def function_effects(module: s.Module) -> dict[str, Summary]:
-    """Each function of the module, with what its callees do. An extern function, or one not
-    in the module, is opaque."""
+    """Each function of the module, with what its callees do (RULES). An extern function, or
+    one not in the module, is opaque."""
     globals_ = {g.name for g in module.globals if not g.const}
     own = {f.name: f for f in module.functions}
     local = {name: of(f.body) for name, f in own.items()}
     declared = {name: {p.name for p in f.params} | _declared(f.body) for name, f in own.items()}
-    gwrites = {name: frozenset((e.writes - declared[name]) & globals_) for name, e in local.items()}
-    total = dict(local)
-    changed = True
-    while changed:  # the callees' effects, up to a fixed point
-        changed = False
-        for name, e in total.items():
-            merged = e
-            for callee in e.calls:
-                if callee in total:
-                    merged = merged | dataclasses.replace(total[callee], writes=frozenset())
-                else:
-                    merged = merged | Effects(opaque=True)
-            if merged != e:
-                total[name] = merged
-                changed = True
+    found = RULES.run(
+        {
+            "defined": [(name,) for name in own],
+            "calls": [(name, callee) for name, e in local.items() for callee in e.calls],
+            "local": [(name, k) for name, e in local.items() for k in FLAGS if getattr(e, k)],
+            "writes_global": [(name, x) for name, e in local.items() for x in (e.writes - declared[name]) & globals_],
+        }
+    )
+    by: dict[str, dict[str, set[datalog.Value]]] = {rel: {} for rel in ("may", "runs", "global_write")}
+    for rel, rows in by.items():
+        for f, x in found[rel]:
+            rows.setdefault(str(f), set()).add(x)
     out: dict[str, Summary] = {}
-    for name in own:
-        g = set(gwrites[name])
-        for callee in _reachable(name, total):
-            g |= gwrites.get(callee, frozenset())
-        out[name] = Summary(total[name], frozenset(g))
+    for name, e in local.items():
+        flags = by["may"].get(name, set())
+        runs = frozenset(map(str, by["runs"].get(name, ())))
+        has = {k: k in flags for k in FLAGS}
+        total = Effects(
+            e.writes,
+            has["stores"],
+            has["loads"],
+            e.calls | runs,
+            has["raw"],
+            has["opaque"],
+            has["traps"],
+            has["addresses"],
+        )
+        out[name] = Summary(total, frozenset(map(str, by["global_write"].get(name, ()))))
     return out
 
 
 def _declared(body: object) -> set[str]:
     return {n.name for n in _nodes(body) if isinstance(n, s.VarDecl)}
-
-
-def _reachable(name: str, total: dict[str, Effects]) -> set[str]:
-    seen: set[str] = set()
-    todo = list(total[name].calls)
-    while todo:
-        f = todo.pop()
-        if f in seen or f not in total:
-            continue
-        seen.add(f)
-        todo.extend(total[f].calls)
-    return seen
