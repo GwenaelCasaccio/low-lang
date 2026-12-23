@@ -4091,8 +4091,9 @@ Une seule instruction tient aussi sur sa ligne : `unsafe { p[i] = 0 }`, `unsafe 
 `unsafe { var q: ptr<u8> = ptr<u8>(a) }` (la variable reste visible après, un bloc ne crée pas
 de portée), `unsafe { munmap(ptr<u8>(a), n) }`, `unsafe { return q[i] }` ou
 `unsafe { return (ptr<u8>(a), n) }`, et dans une expression : `while (unsafe { s[n] } != 0)`,
-`if (unsafe { mprotect(ptr<u8>(a), n, 0) } != 0)`. Aucune ligne ne bouge : la std passe ainsi sous `unsafe`
-(étape 3) sans décaler les numéros de ligne cités dans l'assembleur et les messages.
+`if (unsafe { mprotect(ptr<u8>(a), n, 0) } != 0)`. Aucune ligne ne bouge : la std passe
+ainsi sous `unsafe` (étape 3) sans décaler les numéros de ligne cités dans l'assembleur et les
+messages.
 
 **Un pointeur d'origine connue n'est pas brut** (#696, étape 2). Avec `var p: ptr<T> = &a[k]`
 (ou `&a.ptr[k]`, ou `a.ptr`), `a` une tranche de `T`, et `p`, `a` et les noms de `k` jamais
