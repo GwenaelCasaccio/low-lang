@@ -567,8 +567,8 @@ def invariant_loads(module: s.Module, lines: list[str]) -> Iterator[Rewrite]:
     read past the end of a buffer)."""
     summary = effects.function_effects(module)
     for f in _own_functions(module):
-        if effects.of(f.body).addresses:
-            continue
+        if any(isinstance(n, s.Ref) and isinstance(n.target, s.Name) for n in _nodes(f.body)):
+            continue  # &x: a store may write x. &b[i] is checked like any store (alias.points_to)
         kinds = _kinds(f)
         for loop in _loops(f.body):
             written = _assigned(loop)

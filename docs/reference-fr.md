@@ -2327,7 +2327,8 @@ $ cpu-lang advise examples/advise.cl
     aucune écriture de la boucle qui puisse l'atteindre (`alias.py` : chaque pointeur écrit
     répond `non`) et aucun appel qui pourrait écrire : lu une fois, avant. Toutes les
     lectures invariantes d'une boucle partent ensemble (une seule, l'autre restant, ne
-    gagnerait rien). **Sûre** si c'est prouvé : deux objets distincts, un tableau local, une
+    gagnerait rien). Un store par une variable pointeur locale répond par ce qu'elle vise
+    (`alias.points_to`, #690). **Sûre** si c'est prouvé : deux objets distincts, un tableau local, une
     boucle sans écriture, et une boucle `do { } while` (elle tourne au moins une fois).
     **Hypothèse** sinon : `noalias`, ou des types d'éléments distincts (`ptr<Params>`
     et `ptr<u32>` : rien dans le langage n'empêche qu'ils se recouvrent), ou un `while` (la
@@ -2603,14 +2604,53 @@ rien :
 
 - `alias.py` n'a pas de point fixe : c'est une liste de cas dans l'ordre, chacun avec sa raison.
   En Datalog, il faudrait coder l'ordre par des négations, sans rien gagner. Ce que Datalog
-  apporterait, c'est une analyse de pointeurs (Andersen, comme Doop) pour les pointeurs locaux,
-  aujourd'hui « peut » : une analyse nouvelle, qui changerait les réponses ;
+  apporte, c'est l'analyse de pointeurs des variables locales (Andersen, plus bas, #690) ;
 - `intervals.py` calcule sur des intervalles, avec de l'arithmétique et un élargissement
   (widening) : hors du Datalog simple, qui ne connaît que des ensembles finis de faits (il
   faudrait des treillis, comme Flix ou Ascent) ;
 - `owns.py` et le corps de `regions.py` vérifient en un seul parcours structuré, sans point
   fixe : les deux côtés d'un `if` doivent s'accorder, une boucle ne consomme pas ce qui est
   déclaré avant elle. Les messages d'erreur (la ligne, la cause) viennent de ce parcours.
+
+#### Où visent les pointeurs locaux : Andersen en Datalog (#690)
+
+`alias.may_alias` répondait « peut » dès qu'un des deux pointeurs était une variable pointeur
+locale. `alias.points_to` calcule maintenant les objets que chaque variable d'une fonction peut
+viser : une analyse d'Andersen, dans la fonction, sans modèle du tas. Chaque définition que
+`dataflow.py` liste donne des faits, et quatre règles les ferment :
+
+```
+pts(V, O) :- addr(V, O).              p = &b[i], p = b (un tableau, un paramètre : lui-même)
+pts(V, O) :- copy(V, W), pts(W, O).   p = q, p += n, p = ptr<u8>(u64(q) + n), x = u64(q)
+unknown(V) :- opaque(V).              chargé, rendu par un appel, adresse donnée, code brut
+unknown(V) :- copy(V, W), unknown(W).
+```
+
+- **Un entier ajouté à une adresse est un décalage** : il garde l'objet du pointeur, comme la
+  provenance de C (`ptr<u8>(u64(a) + n)` vise `a`, quel que soit `n`). Sans pointeur, une
+  expression transmet les objets de ses noms (`x = u64(b)`, puis `ptr<u64>(x + 8)` vise `b`) ;
+  si elle charge ou appelle aussi, elle est opaque.
+- **Sûre ailleurs** : un pointeur chargé de la mémoire, rendu par un appel, un paramètre entier
+  converti en adresse, une variable dont l'adresse est donnée (`g(&p)`), une fonction avec du
+  code brut : « n'importe où », la réponse d'avant. Les définitions sont toutes prises, sans
+  ordre (`t = &G[0]` puis, dans un `if`, `t = &T[i]` : `t` vise `G` et `T`).
+- **Les règles d'avant passent d'abord** ; l'analyse ne fait que remplacer un « peut ». La
+  réponse nomme ce qui est visé : « p ne vise que buf : buf : un tableau local, né après
+  l'appel : aucun paramètre ne l'atteint ».
+
+Sur `examples/`, `bench/` et la std (7 069 fonctions, 296 855 paires de bases) : 587 réponses
+passent de « peut » à « non », aucune autre ne change ; 42 s pour toutes les paires.
+
+**Dans advise**, la lecture invariante ne s'arrête plus à une fonction qui prend l'adresse d'un
+élément (`&buf[0]`) : seule celle d'une variable (`&x`) l'arrête encore, un store pouvant la
+réécrire. Ainsi :
+
+```
+var p: ptr<u64> = &buf[0]
+while (i < n) {
+    var x: u64 = a[i] * c[0] + c[1]     →  c[0], c[1] lus une fois, avant la boucle
+    p[i & 63] = x                          (p ne vise que buf : un tableau local, ...)
+```
 
 **Vérification** (critère de #680) : les mêmes définitions, lectures et portées que l'ancien
 `dataflow.py`, et les mêmes résumés que l'ancien `function_effects`, pour les 27 932 fonctions
@@ -8343,7 +8383,8 @@ src/cpu_lang/
   fichier de règles, `ask`) ; l'invariance d'`advise.rules` (#680)
 - [x] Datalog : la propagation des remises à zéro d'arène (`regions._resets`) ; `alias.py`,
   `intervals.py`, `owns.py` examinés : pas de point fixe ou hors du Datalog simple (#680)
-- [ ] Datalog : une analyse de pointeurs (Andersen) pour les pointeurs locaux d'`alias.py`
+- [x] Datalog : une analyse de pointeurs (Andersen) pour les pointeurs locaux d'`alias.py`,
+  la lecture invariante d'advise à travers eux (#690)
 - [x] E-graph : saturation par les égalités d'un fichier de règles, congruence, constantes
   repliées ; chaque égalité d'`advise.rules` prouvée par Z3 (#681)
 - [x] Extraction en nombres entiers (HiGHS, extra `solve`) sur la pression des ports du cœur,
