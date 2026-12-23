@@ -870,6 +870,39 @@ fn cursor(a: slice<u64>, n: { n < a.len }, steps: u64) -> u64 {
 `return n - 1` is proved from `n > 0`, `return i` from the loop's condition. In `cursor`,
 `k += 1` is proved from `k < n`, the condition of the `if`, and `a[k]` from `k <= n < a.len`.
 
+## Raw pointers: `unsafe`
+
+A `ptr<T>` carries no length, so nothing above applies to it. Three operations reach memory the
+compiler knows nothing about: `p[i]` on a `ptr<T>` (`p[0]`, the value it points to, is not
+counted), `&p[k]`, and `ptr<T>(e)` made from a number. `unsafe { ... }` says they are written
+on purpose in a block, `@unsafe` before `fn` in the whole function. The generated code is the
+same: `unsafe` is for the reader and for the audit.
+
+```cl
+@safety(ptr)
+
+fn total(p: ptr<u64>, n: u64) -> u64 {
+    var s: u64 = 0
+    for (var i: u64 = 0; i < n; i += 1) {
+        unsafe {
+            s += p[i]
+        }
+    }
+    return s
+}
+
+@unsafe
+fn at(p: ptr<u64>, k: u64) -> ptr<u64> {
+    return &p[k]
+}
+```
+
+`cpu-lang check` lists each function's unsafe blocks and raw operations, with their lines.
+With `@safety(ptr)` at the top of the file, each raw operation outside `unsafe` is a warning.
+That is opt-in for now, while the standard library and the examples move theirs into unsafe
+blocks. Later steps of #696 will prove what leaves an unsafe block from where the pointer comes
+from, and make the warning the default.
+
 ## Distinct types
 
 `type Meters = distinct f64` makes a new type with the bits and instructions of `f64`, and a

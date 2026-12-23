@@ -1,0 +1,57 @@
+// Raw pointer operations, written in unsafe (#696, step 1).
+//
+// A ptr<T> carries no length: bounds(check), the refinements and index<lo..hi> see only slices.
+// Three operations reach memory the compiler knows nothing about: `p[i]` on a ptr<T> (p[0], the
+// value p points to, is not counted), `&p[k]`, and `ptr<T>(e)` from a number (ptr<T>(0) is not
+// counted). They are allowed everywhere, and listed by `cpu-lang check` with their lines: the
+// surface to audit.
+//
+// `@safety(ptr)` at the top of a file makes each one outside `unsafe { ... }` or an `@unsafe fn`
+// a warning: opt-in for now, the time for the std to move its own into unsafe blocks, a file at
+// a time. `unsafe` changes nothing in the code: the block is a plain block.
+//
+// Next (#696, step 2): what leaves an unsafe block is proven, from where the pointer comes from
+// (its allocation, its size), else tested under bounds(check), else the function is @unsafe.
+
+@safety(ptr)
+
+// a ptr<u64> and its length, as C passes them: p[i] is written in unsafe, said on purpose
+fn total(p: ptr<u64>, n: u64) -> u64 {
+    var s: u64 = 0
+    for (var i: u64 = 0; i < n; i += 1) {
+        unsafe {
+            s += p[i]
+        }
+    }
+    return s
+}
+
+// the same through a slice: the length travels with the address, nothing to mark
+fn total_slice(a: slice<u64>) -> u64 {
+    var s: u64 = 0
+    for (var i: u64 = 0; i < a.len; i += 1) {
+        s += a[i]
+    }
+    return s
+}
+
+// the address of the k-th element, k unchecked: the whole function is unsafe
+@unsafe
+fn at(p: ptr<u64>, k: u64) -> ptr<u64> {
+    return &p[k]
+}
+
+// p[0]: the value p points to, as safe as p itself
+fn first(p: ptr<u64>) -> u64 {
+    return p[0]
+}
+
+test "unsafe : la même chose qu'un bloc" {
+    var a: [u64; 8]
+    for (var i: u64 = 0; i < 8; i += 1) {
+        a[i] = i + 1
+    }
+    assert(total(&a[0], 8) == 36)
+    assert(total_slice(a[..]) == 36)
+    assert(first(at(&a[0], 5)) == 6)
+}

@@ -100,6 +100,15 @@ class _EntryAttr:
     pass
 
 
+class _UnsafeAttr:
+    pass
+
+
+@dataclass(frozen=True)
+class _Safety:
+    line: int
+
+
 @dataclass(frozen=True)
 class _AlignAttr:
     align: int
@@ -564,9 +573,17 @@ class _ToSyntax(Transformer[Token, s.Module]):
                 module.impls.append(item)
             elif isinstance(item, _LockOrder):
                 continue  # checked by guards.order, in start
+            elif isinstance(item, _Safety):
+                continue  # each function told, after the loop
             else:
                 target, module.uarch = item
                 module.target = target or module.target  # `uarch golden_cove` alone: the ISA left open
+        if any(isinstance(item, _Safety) for item in items):  # @safety(ptr): the functions of the file
+            module.functions = [dataclasses.replace(f, safety=True) for f in module.functions]
+            module.impls = [
+                dataclasses.replace(i, functions=tuple(dataclasses.replace(f, safety=True) for f in i.functions))
+                for i in module.impls
+            ]
         return module
 
     def test_decl(self, meta: Meta, ch: list[Any]) -> s.Test:
@@ -597,7 +614,7 @@ class _ToSyntax(Transformer[Token, s.Module]):
         inline = comptime = False
         align_loops: int | None = None
         same_as: str | None = None
-        entry = False
+        entry = unsafe = False
         attrs = (
             _DataAttr,
             _OverflowAttr,
@@ -609,6 +626,7 @@ class _ToSyntax(Transformer[Token, s.Module]):
             _SameAttr,
             _EntryAttr,
             _OptAttr,
+            _UnsafeAttr,
             s.Expect,
         )
         while ch and isinstance(ch[0], attrs):  # either order
@@ -618,6 +636,8 @@ class _ToSyntax(Transformer[Token, s.Module]):
                 comptime = True
             elif isinstance(ch[0], _EntryAttr):
                 entry = True
+            elif isinstance(ch[0], _UnsafeAttr):
+                unsafe = True
             elif isinstance(ch[0], _SameAttr):
                 if same_as is not None:
                     raise ParseError(f"@same_as({ch[0].name}) : une seule référence par fonction", meta.line, 1)
@@ -698,6 +718,8 @@ class _ToSyntax(Transformer[Token, s.Module]):
             scaled=scaled,
             ret_where=ret.where if ret is not None else (),
             ret_name=ret.name if ret is not None else None,
+            unsafe=unsafe,
+            unsafe_blocks=self._unsafe_blocks(meta),
         )
 
     def variant_for(self, meta: Meta, ch: list[Token]) -> _VariantFor:
@@ -714,6 +736,16 @@ class _ToSyntax(Transformer[Token, s.Module]):
 
     def entry_attr(self, meta: Meta, ch: list[Token]) -> _EntryAttr:
         return _EntryAttr()
+
+    def unsafe_attr(self, meta: Meta, ch: list[Token]) -> _UnsafeAttr:
+        return _UnsafeAttr()
+
+    def safety_decl(self, meta: Meta, ch: list[Token]) -> _Safety:
+        if str(ch[0]) != "ptr":
+            raise ParseError(
+                f"@safety({ch[0]}) : seulement @safety(ptr), les opérations brutes sur pointeur", meta.line, 1
+            )
+        return _Safety(meta.line)
 
     def same_attr(self, meta: Meta, ch: list[Token]) -> _SameAttr:
         return _SameAttr(str(ch[0]))
@@ -837,6 +869,20 @@ class _ToSyntax(Transformer[Token, s.Module]):
 
     def bounds_attr(self, meta: Meta, ch: list[Token]) -> _BoundsAttr:
         return _BoundsAttr(_bounds_mode(ch[0], meta))
+
+    def unsafe_block(self, meta: Meta, ch: list[Any]) -> list[s.Stmt]:
+        """`unsafe { ... }` (#696): its statements where it is, not even a label (the code is the
+        same as without unsafe); its lines kept for the function (unsafes.py)."""
+        body, end = ch[0]
+        self.__dict__.setdefault("unsafe", []).append((meta.line, end))
+        return list(body)
+
+    def _unsafe_blocks(self, meta: Meta) -> tuple[tuple[int, int], ...]:
+        """The unsafe { } blocks read since the start of this function, taken out of the pending list."""
+        pending: list[tuple[int, int]] = self.__dict__.get("unsafe", [])
+        mine = tuple(b for b in pending if meta.line <= b[0] <= meta.end_line)
+        self.__dict__["unsafe"] = [b for b in pending if b not in mine]
+        return mine
 
     def bounds_block(self, meta: Meta, ch: list[Any]) -> list[s.Stmt]:
         mode, body = ch
@@ -2160,6 +2206,7 @@ def expand_module(module: s.Module, machine: variants.Machine | None = None) -> 
         regions,
         regunions,
         sstacks,
+        unsafes,
     )
     from cpu_lang.comptime import ComptimeError, answered, decide, expand, settle  # noqa: PLC0415  (comptime imports this module)
 
@@ -2184,6 +2231,7 @@ def expand_module(module: s.Module, machine: variants.Machine | None = None) -> 
         module = generics.instantiate(module, frozenset(exprs.TYPES))  # first: then only functions
         module = distinct.resolve(module)  # what follows sees only the base types
         pointers.check(module)  # p + k: refused, in bytes or in elements
+        module = unsafes.mark(module)  # p[i] on a ptr<T>, ptr<T>(u64): listed, a warning outside unsafe (#696)
         inits.check(module)  # a local array or struct read before written: refused (#81)
         narrow.check(module)  # (x + x) >> 1 in u8: refused when the bits lost are read
         module = enums.resolve(module)  # before the folding: match arms still name their variants

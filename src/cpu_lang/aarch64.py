@@ -2821,6 +2821,7 @@ def lower(
     )  # fmt: skip
     ir.folded = folded
     ir.sites = f.sites
+    ir.raw, ir.unsafe_blocks, ir.unsafe = f.raw, f.unsafe_blocks, f.unsafe
     ir.same_as = f.same_as
     ir.vs_c = tuple(e for e in f.expects if e.metric == "vs_c")
     ir.scopes = f.scopes  # #596: checked like on x86 (sema.analyze runs first)

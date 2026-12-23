@@ -19,7 +19,7 @@ from cpu_lang import advise as advise_mod
 from cpu_lang import against as against_mod
 from cpu_lang import bench as bench_mod
 from cpu_lang import calibrate as calibrate_mod
-from cpu_lang import codegen, equivalence, expand, mca, nolibc, optproof, parser, pgo, report, sema, variants
+from cpu_lang import codegen, equivalence, expand, mca, nolibc, optproof, parser, pgo, report, sema, unsafes, variants
 from cpu_lang import profile as profile_mod
 from cpu_lang.ir import IrFunction, IrLoop, Level, Program
 from cpu_lang.modules import LIB
@@ -227,6 +227,15 @@ def check(file: FileArg, uarch: UarchOpt = None, target: TargetOpt = None, overf
         if f.folded:
             text = f"  {f.name}, pliés dans les adresses : " + ", ".join(f"{v} = {at}" for v, at in f.folded.items())
             console.print(Text(text, style="dim"))
+        if f.module is None and (said := unsafes.report(f.raw, f.unsafe_blocks, f.unsafe)) is not None:
+            console.print(Text(f"  {f.name}, pointeurs : {said}", style="dim"))  # #696: the surface to audit
+    imported = [f for f in program.functions if f.module is not None and any(not safe for *_, safe in f.raw)]
+    if imported:
+        count = sum(not safe for f in imported for *_, safe in f.raw)
+        text = (
+            f"  importées : {count} opération(s) brute(s) sur pointeur hors de unsafe, dans {len(imported)} fonction(s)"
+        )
+        console.print(Text(text, style="dim"))
 
 
 @app.command()

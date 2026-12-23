@@ -1,0 +1,177 @@
+"""Raw pointer operations and `unsafe` (#696, step 1): listed, a warning outside unsafe under @safety(ptr)."""
+
+from __future__ import annotations
+
+import shutil
+
+import pytest
+from typer.testing import CliRunner
+
+from cpu_lang import codegen, parser, sema, testing
+from cpu_lang.cli import app
+from cpu_lang.ir import Level
+from cpu_lang.parser import ParseError
+from cpu_lang.target import AARCH64, X86_64
+
+from .conftest import EXAMPLES, compile_source
+
+needs_cc = pytest.mark.skipif(shutil.which("cc") is None, reason="cc absent")
+needs_qemu = pytest.mark.skipif(
+    any(shutil.which(t) is None for t in (AARCH64.assemble[0], AARCH64.linker, *AARCH64.emulator[:1])),
+    reason="outils aarch64 absents",
+)
+TARGETS = [pytest.param("x86_64", marks=needs_cc), pytest.param("aarch64", marks=needs_qemu)]
+EXAMPLE = EXAMPLES / "unsafe.cl"
+
+ISSUE = """@bounds(check)
+fn f(p: ptr<u64>, i: u64) -> u64 {
+    var q: ptr<u64> = ptr<u64>(u64(p) + 8 * i)
+    return p[i] + q[1000000]
+}
+"""
+
+
+def _warnings(source: str) -> list[tuple[int, str]]:
+    _, diags = compile_source(source)
+    assert not [d for d in diags if d.level is Level.ERROR], diags
+    return [(d.line, d.message) for d in diags if d.level is Level.WARNING and "hors de unsafe" in d.message]
+
+
+def _raw(source: str, name: str) -> list[tuple[int, str, bool]]:
+    return list(next(f for f in parser.parse(source).functions if f.name == name).raw)
+
+
+def test_the_issue_example_is_listed_and_silent_by_default() -> None:
+    """Without @safety(ptr), no warning: the accesses are only listed (f.raw, cpu-lang check)."""
+    assert _warnings(ISSUE) == []
+    assert _raw(ISSUE, "f") == [(3, "ptr<u64>(u64(p) + 8 * i)", False), (4, "p[i]", False), (4, "q[1000000]", False)]
+
+
+def test_safety_ptr_warns_each_raw_operation() -> None:
+    found = _warnings("@safety(ptr)\n" + ISSUE)
+    assert [line for line, _ in found] == [4, 5, 5], found
+    assert found[0][1].startswith("ptr<u64>(u64(p) + 8 * i) hors de unsafe : une adresse faite d'un nombre")
+    assert found[1][1].startswith("p[i] hors de unsafe : un ptr<T> ne porte pas de longueur")
+
+
+def test_unsafe_block_and_unsafe_fn_silence_the_warning() -> None:
+    source = """@safety(ptr)
+fn g(p: ptr<u64>, i: u64) -> u64 {
+    var s: u64 = 0
+    unsafe {
+        s += p[i]
+    }
+    return s + p[i]
+}
+
+@unsafe
+fn h(p: ptr<u64>, k: u64) -> ptr<u64> {
+    return &p[k]
+}
+"""
+    assert [line for line, _ in _warnings(source)] == [7]  # the p[i] after the block
+    assert _raw(source, "g") == [(5, "p[i]", True), (7, "p[i]", False)]
+    assert _raw(source, "h") == [(12, "&p[k]", True)]  # &p[k] once, not also p[k]
+    f = next(f for f in parser.parse(source).functions if f.name == "g")
+    assert f.unsafe_blocks == ((4, 6),)
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "return p[0]",  # the value p points to
+        "return u64(ptr<u64>(0))",  # the null pointer
+        "return u64(ptr<u8>(p))",  # the same address read otherwise
+        "return a[i]",  # a slice: bounds(check) sees it
+        "return u64(&p[0])",
+    ],
+)
+def test_what_is_not_a_raw_operation(line: str) -> None:
+    source = f"@safety(ptr)\nfn f(p: ptr<u64>, a: slice<u64>, i: u64) -> u64 {{\n    {line}\n}}\n"
+    assert _warnings(source) == []
+
+
+def test_fields_through_a_pointer_and_nested_indices() -> None:
+    source = """struct P { x: u64, y: u64 }
+fn f(p: ptr<P>, q: ptr<u64>, i: u64) -> u64 {
+    return p[i].x + q[q[i]]
+}
+"""
+    texts = [t for _, t, _ in _raw(source, "f")]
+    assert texts == ["p[i].x", "q[q[i]]", "q[i]"], texts
+
+
+def test_a_generic_instance_warns_once() -> None:
+    source = """@safety(ptr)
+fn get(comptime T: type, p: ptr<T>, i: u64) -> T {
+    return p[i]
+}
+
+fn a(p: ptr<u64>) -> u64 {
+    return get(u64, p, 1)
+}
+
+fn b(p: ptr<u32>) -> u32 {
+    return get(u32, p, 2)
+}
+"""
+    assert [line for line, _ in _warnings(source)] == [3]
+
+
+def test_only_safety_ptr_is_known() -> None:
+    with pytest.raises(ParseError, match=r"seulement @safety\(ptr\)"):
+        parser.parse("@safety(all)\nfn f() -> u64 {\n    return 0\n}\n")
+
+
+@pytest.mark.parametrize("target", ["x86_64", "aarch64"])
+def test_unsafe_changes_nothing_in_the_code(target: str) -> None:
+    plain = """fn g(p: ptr<u64>, n: u64) -> u64 {
+    var s: u64 = 0
+    for (var i: u64 = 0; i < n; i += 1) {
+        s += p[i]
+    }
+    return s
+}
+"""
+    marked = plain.replace("        s += p[i]\n", "        unsafe {\n            s += p[i]\n        }\n")
+    machine = AARCH64 if target == "aarch64" else X86_64
+
+    def code(source: str) -> list[str]:
+        program, diags = sema.analyze(parser.parse(source), target=machine)
+        assert not [d for d in diags if d.level is Level.ERROR], diags
+        text = codegen.generate(program, "t.cl")
+        return [
+            x.split("#")[0].split("//")[0].strip() for x in text.splitlines() if not x.lstrip().startswith(("#", "//"))
+        ]
+
+    assert code(plain) == code(marked)
+
+
+def test_check_lists_the_blocks_and_the_accesses() -> None:
+    result = CliRunner().invoke(app, ["check", str(EXAMPLE)], terminal_width=200)
+    assert result.exit_code == 0, result.output
+    assert "total, pointeurs : 1 bloc unsafe (l. 22-24) ; 1 opération brute dans unsafe" in result.output
+    assert "at, pointeurs : @unsafe ; 1 opération brute dans unsafe" in result.output
+    assert "avertissement" not in result.output
+
+
+@pytest.mark.parametrize("target", TARGETS)
+def test_the_example_passes_without_warning(target: str) -> None:
+    outcomes, diags, _ = testing.run(EXAMPLE, target=target)
+    assert not diags, diags
+    assert outcomes and all(o.ok for o in outcomes), outcomes
+
+
+def test_a_variable_declared_in_unsafe_is_seen_after() -> None:
+    """unsafe adds no block: a variable declared inside is the function's, as anywhere else."""
+    source = """@safety(ptr)
+fn g(p: ptr<u64>, i: u64) -> u64 {
+    unsafe {
+        var t: u64 = p[i]
+        p[1] = t
+    }
+    return t + p[0]
+}
+"""
+    assert _warnings(source) == []
+    assert [line for line, _, safe in _raw(source, "g") if safe] == [4, 5]

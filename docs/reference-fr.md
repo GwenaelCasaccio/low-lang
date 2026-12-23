@@ -4047,6 +4047,52 @@ déclarée `extern` (un appelant en C ne prouve rien) ; une obligation non prouv
 condition d'une boucle (le test avant l'appel ne la couvrirait qu'une fois) ou dont un côté
 est une expression (le test pourrait déborder : range l'argument dans une variable).
 
+### Opérations brutes sur pointeur : `unsafe { }`, `@unsafe`, `@safety(ptr)`
+
+Un `ptr<T>` ne porte pas de longueur : `bounds(check)`, les raffinements et `index<lo..hi>` ne
+voient que les tranches. Trois opérations atteignent une mémoire dont le compilateur ne sait
+rien (#696, étape 1) :
+
+- `p[i]` sur un `ptr<T>`, champ compris (`p[i].x`) ; `p[0]`, la valeur pointée, n'est pas
+  compté : il est aussi sûr que `p` ;
+- `&p[k]`, une adresse à n'importe quelle distance de `p` ;
+- `ptr<T>(e)` à partir d'un nombre (`ptr<u64>(u64(p) + 8 * i)`) ; `ptr<T>(0)`, le pointeur nul,
+  et `ptr<u8>(p)`, la même adresse lue autrement, ne sont pas comptés.
+
+`unsafe { ... }` dit qu'elles sont écrites exprès dans le bloc, `@unsafe` devant `fn` dans
+toute la fonction. Le code ne change pas : les instructions du bloc restent où elles sont, sans
+même une étiquette ; une variable déclarée dedans vaut, comme ailleurs, pour toute la fonction.
+`cpu-lang check` liste, pour chaque fonction du
+fichier, ses blocs `unsafe` et ses opérations brutes avec leurs lignes, puis le compte de
+celles des fonctions importées : la surface à auditer.
+
+```
+@safety(ptr)
+
+fn total(p: ptr<u64>, n: u64) -> u64 {
+    var s: u64 = 0
+    for (var i: u64 = 0; i < n; i += 1) {
+        unsafe {
+            s += p[i]       // écrit exprès : pas d'avertissement
+        }
+    }
+    return s
+}
+```
+
+```
+$ cpu-lang check examples/unsafe.cl
+  total, pointeurs : 1 bloc unsafe (l. 22-24) ; 1 opération brute dans unsafe
+  at, pointeurs : @unsafe ; 1 opération brute dans unsafe
+```
+
+`@safety(ptr)` en tête d'un fichier fait de chaque opération brute hors de `unsafe` un
+avertissement. C'est à la demande pour l'instant : 52 exemples sur 70 et 40 modules de la std
+en ont. Ils passent dans des blocs `unsafe` un fichier à la fois, puis l'avertissement
+deviendra la règle, puis une erreur. Un test n'est pas vérifié : il manipule la mémoire exprès.
+La suite (étape 2) prouvera ce qui sort d'un bloc `unsafe` à partir de la provenance du
+pointeur (son allocation, sa taille), sinon le testera sous `bounds(check)`.
+
 ### Types distincts : `type Meters = distinct f64`
 
 Un type distinct a les bits et les instructions de sa base, et un nom à lui : **il ne se mélange
@@ -8031,6 +8077,9 @@ src/cpu_lang/
 - [x] Raffinements sur les locales (`var k: { k <= n }`) et les résultats (`-> r: { r < a.len }`),
   SMT de secours (z3) avec ses réponses en cache, dépassement vers le haut d'un argument
   expression suivi (#677)
+- [x] Opérations brutes sur pointeur (`p[i]` sur un `ptr<T>`, `&p[k]`, `ptr<T>(u64)`) : listées par
+  `check`, `unsafe { }` et `@unsafe` les disent voulues, avertissement hors de `unsafe` sous
+  `@safety(ptr)` (#696, étape 1)
 - [x] Appel discriminant `index<..> check` : un argument non prouvé testé à l'appel, un argument
   prouvé sans test, dans le rapport et `checks_per_iter` (#219)
 - [x] Coût par construction : tests de bornes, de débordement, copies de structs, mesuré par la
