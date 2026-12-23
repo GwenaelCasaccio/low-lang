@@ -2149,6 +2149,8 @@ def parse(
     base: Path | None = None,
     overflow_check: bool = False,
     races: bool = False,
+    bounds_check: bool = False,
+    unchecked: frozenset[str] = frozenset(),
     _seen: tuple[Path, ...] = (),
     _loaded: dict[Path, s.Module] | None = None,
 ) -> s.Module:
@@ -2183,6 +2185,8 @@ def parse(
         raise
     if overflow_check:
         module = checked(module)
+    if bounds_check:
+        module = bounded(module, unchecked)
     if module.imports:
         from cpu_lang import modules  # noqa: PLC0415  (modules imports this module)
 
@@ -2214,6 +2218,18 @@ def checked(module: s.Module) -> s.Module:
     """Every function of the module in overflow(check) mode (its own @overflow comes after)."""
     functions = [
         f if f.extern else dataclasses.replace(f, body=with_mode(f.body, "check", f.line)) for f in module.functions
+    ]
+    return dataclasses.replace(module, functions=functions)
+
+
+def bounded(module: s.Module, unchecked: frozenset[str] = frozenset()) -> s.Module:
+    """Every function of the module in bounds(check) mode (its own @bounds comes after), but those
+    unchecked names: `cpu-lang check --prove` counts what slices.py proves and would test (#696)."""
+    functions = [
+        f
+        if f.extern or f.name in unchecked
+        else dataclasses.replace(f, body=_from_start(f.body, s.BoundsMode("check", f.line)))
+        for f in module.functions
     ]
     return dataclasses.replace(module, functions=functions)
 

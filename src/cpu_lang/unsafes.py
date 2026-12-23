@@ -307,6 +307,16 @@ def _stmts(x: tuple[object, ...]) -> bool:
     return isinstance(x[0], _STMT_LIKE)
 
 
+def verdict(why: str) -> str | None:
+    """What a site of slices.py (f.sites) says: "prouvé" (a proof, a rule: no check), "testé" (a test
+    at run time, kept), None (said for the reader: how a find is vectorized)."""
+    if "non prouvé" not in why and (re.search(r"\bprouvée?\b", why) or "aucune vérification" in why):
+        return "prouvé"
+    if re.search(r"\b(testée?|gardée?)\b", why) or "non prouvé" in why:
+        return "testé"
+    return None
+
+
 def inside(f: s.Function, line: int) -> bool:
     """Whether the line is in one of f's unsafe { } blocks."""
     return any(lo <= line <= hi for lo, hi in f.unsafe_blocks)

@@ -4169,6 +4169,17 @@ fn from(a: slice<u64>, k: u64) -> u64 {
 Seule la forme `p.len >= n` (ou `n <= p.len`) est acceptée. `std.mem` l'écrit sur `compare` et
 `find`.
 
+**`cpu-lang check --prove FICHIER`** compile chaque fonction du fichier sous `bounds(check)`, sans
+changer le code produit. Il compte, fonction par fonction :
+- les accès prouvés (règle, faits) ;
+- ceux qui demanderaient un test à l'exécution, avec la raison ;
+- les opérations brutes restantes.
+
+Une fonction que `bounds(check)` refuse (un `a[i]` dans la condition d'une boucle, où aucun test
+ne tient) est mise à part, avec sa raison. La dernière ligne totalise :
+`prouvés : 11 sur 43 (25 %) ; testés : 32 ; opérations brutes : 1273`. C'est la mesure de ce que
+la std prouve vraiment.
+
 **Contrats des appels externes** (#696). Le code d'un `extern` est hors du programme : on écrit
 son contrat une fois. Ses **préconditions** (paramètres raffinés, `slice<T, n>`) sont prouvées
 chez l'appelant, comme pour toute fonction. Ses **postconditions** (résultat raffiné) sont
@@ -8240,6 +8251,8 @@ src/cpu_lang/
 - [x] Paramètre pointeur de longueur connue `p: ptr<T> { p.len >= n }` : accès prouvés dans la
   fonction, obligation prouvée ou testée chez l'appelant ; appel brut si l'argument n'a pas
   d'origine connue (#696, étape 3)
+- [x] `cpu-lang check --prove` : chaque fonction sous `bounds(check)`, accès prouvés, testés,
+  opérations brutes (#696)
 - [x] `@unsafe` contagieux (un appel est une opération brute), `@trusted("raison")` : opérations
   brutes admises, raison listée par `check` (#696)
 - [x] Sous-tranches `a[lo..hi]` vérifiées sous `bounds(check)` : `hi <= a.len` et `lo <= hi`, prouvés

@@ -617,3 +617,38 @@ def test_a_pointer_contract_has_one_form(param: str, said: str) -> None:
     source = f"fn f({param}, n: u64) -> u64 {{\n    return n\n}}\n"
     with pytest.raises(Exception, match=said):
         sema.front(parser.parse(source))
+
+
+PROVE = """fn sum(a: slice<u64>) -> u64 {
+    var s: u64 = 0
+    for (var i: u64 = 0; i < a.len; i += 1) {
+        s += a[i]
+    }
+    return s
+}
+
+fn first(a: slice<u64>) -> u64 {
+    return a[0]
+}
+
+fn scan(a: slice<u64>, x: u64) -> u64 {
+    var i: u64 = 0
+    while (i < a.len && a[i] != x) {
+        i += 1
+    }
+    return i
+}
+"""
+
+
+def test_check_prove_counts_what_bounds_check_proves(tmp_path: Path) -> None:
+    """`cpu-lang check --prove` (#696): every function under bounds(check), without changing the code: what
+    is proven, what would be tested, what bounds(check) refuses (set aside, its reason said)."""
+    path = tmp_path / "p.cl"
+    path.write_text(PROVE)
+    result = CliRunner().invoke(app, ["check", "--prove", str(path)], env={"COLUMNS": "200"})
+    assert result.exit_code == 0, result.output
+    assert "sum : 1 prouvé(s), 0 testé(s), 0 opération(s) brute(s)" in result.output
+    assert "first : 0 prouvé(s), 1 testé(s)" in result.output
+    assert "scan : pas sous bounds(check)" in result.output
+    assert "prouvés : 1 sur 2 (50 %) ; testés : 1 ; opérations brutes : 0 ; 1 fonction(s) à part" in result.output
