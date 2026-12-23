@@ -150,7 +150,7 @@ def test_unsafe_changes_nothing_in_the_code(target: str) -> None:
 def test_check_lists_the_blocks_and_the_accesses() -> None:
     result = CliRunner().invoke(app, ["check", str(EXAMPLE)], terminal_width=200)
     assert result.exit_code == 0, result.output
-    assert "total, pointeurs : 1 bloc unsafe (l. 22-24) ; 1 opération brute dans unsafe" in result.output
+    assert "total, pointeurs : 1 bloc unsafe (l. 24-26) ; 1 opération brute dans unsafe" in result.output
     assert "at, pointeurs : @unsafe ; 1 opération brute dans unsafe" in result.output
     assert "avertissement" not in result.output
 
@@ -175,3 +175,57 @@ fn g(p: ptr<u64>, i: u64) -> u64 {
 """
     assert _warnings(source) == []
     assert [line for line, _, safe in _raw(source, "g") if safe] == [4, 5]
+
+
+ORIGINS = """@bounds(check)
+fn at(a: slice<u64>, k: u64, i: u64) -> u64 {
+    var p: ptr<u64> = &a[k]
+    return p[i]
+}
+
+@bounds(check)
+fn first(a: slice<u64>, n: u64) -> slice<u64> {
+    var p: ptr<u64> = a.ptr
+    return slice(p, n)
+}
+
+@bounds(check)
+fn piece(a: slice<u64>, k: u64, n: u64) -> slice<u64> {
+    return slice(&a.ptr[k], n)
+}
+
+fn moved(a: slice<u64>, k: u64) -> u64 {
+    var p: ptr<u64> = &a[k]
+    k += 1
+    return p[1]
+}
+
+fn bare(p: ptr<u64>, n: u64) -> slice<u64> {
+    var s: slice<u64> = slice(p, n)
+    return p[1..n]
+}
+"""
+
+
+def test_a_pointer_of_known_origin_is_no_raw_operation() -> None:
+    """#696, step 2: p = &a[k], a a slice, p, a, k never written: p[i] is a[k + i]."""
+    module = parser.parse(ORIGINS)
+    raw = {f.name: [t for _, t, _ in f.raw] for f in module.functions}
+    assert raw == {"at": [], "first": [], "piece": [], "moved": ["p[1]"], "bare": ["slice(p, n)", "p[1..n]"]}, raw
+
+
+def test_under_bounds_check_it_is_checked_on_its_slice() -> None:
+    sites = {f.name: [(t, w) for _, t, w in f.sites] for f in parser.parse(ORIGINS).functions}
+    assert ("a[k + i]", "gardée : hors d’une boucle sur la tranche") in sites["at"], sites["at"]
+    assert sites["first"] == [("a[..n]", "sous-tranche : n <= a.len testé")], sites["first"]
+    assert sites["piece"] == [("a[k..k + n]", "sous-tranche : k + n <= a.len testé, k <= k + n testé")]
+    _, diags = compile_source(ORIGINS)
+    assert not [d for d in diags if d.level is Level.ERROR], diags
+
+
+def test_outside_bounds_check_the_code_stays_as_written() -> None:
+    plain = ORIGINS.replace("@bounds(check)\n", "")
+    module = parser.parse(plain)
+    assert all(not f.sites for f in module.functions)
+    at = next(f for f in module.functions if f.name == "at")
+    assert "p[i]" in str(at.body[-1])

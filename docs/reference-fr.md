@@ -4082,16 +4082,33 @@ fn total(p: ptr<u64>, n: u64) -> u64 {
 
 ```
 $ cpu-lang check examples/unsafe.cl
-  total, pointeurs : 1 bloc unsafe (l. 22-24) ; 1 opération brute dans unsafe
+  total, pointeurs : 1 bloc unsafe (l. 24-26) ; 1 opération brute dans unsafe
   at, pointeurs : @unsafe ; 1 opération brute dans unsafe
+```
+
+**Un pointeur d'origine connue n'est pas brut** (#696, étape 2). Avec `var p: ptr<T> = &a[k]`
+(ou `&a.ptr[k]`, ou `a.ptr`), `a` une tranche de `T`, et `p`, `a` et les noms de `k` jamais
+réécrits ensuite, `p[i]` est `a[k + i]`, `p[lo..hi]` est `a[k + lo..k + hi]` et `slice(p, n)`
+est `a[k..k + n]`. `a.ptr[i]` est `a[i]`, et `slice(&a.ptr[k], n)` s'écrit aussi en place. Sous
+`bounds(check)`, ils sont réécrits ainsi et vérifiés comme les accès de `a` : prouvés, sinon
+testés. Ailleurs, le code reste tel qu'il est écrit, comme les accès d'une tranche. En
+revanche, `slice(p, n)` et `p[lo..hi]` sur un pointeur d'origine inconnue sont des opérations
+brutes : la longueur qu'ils donnent est crue sur parole.
+
+```
+@bounds(check)
+fn from(a: slice<u64>, k: u64, i: u64) -> u64 {
+    var p: ptr<u64> = &a[k]
+    return p[i]             // a[k + i] : k + i < a.len testé
+}
 ```
 
 `@safety(ptr)` en tête d'un fichier fait de chaque opération brute hors de `unsafe` un
 avertissement. C'est à la demande pour l'instant : 52 exemples sur 70 et 40 modules de la std
 en ont. Ils passent dans des blocs `unsafe` un fichier à la fois, puis l'avertissement
 deviendra la règle, puis une erreur. Un test n'est pas vérifié : il manipule la mémoire exprès.
-La suite (étape 2) prouvera ce qui sort d'un bloc `unsafe` à partir de la provenance du
-pointeur (son allocation, sa taille), sinon le testera sous `bounds(check)`.
+La suite étendra la provenance aux allocations de `std.alloc` (la taille de chaque bloc) et aux
+contrats des appels externes, puis ajoutera `@trusted("raison")`.
 
 ### Types distincts : `type Meters = distinct f64`
 
@@ -8106,6 +8123,9 @@ src/cpu_lang/
 - [x] Opérations brutes sur pointeur (`p[i]` sur un `ptr<T>`, `&p[k]`, `ptr<T>(u64)`) : listées par
   `check`, `unsafe { }` et `@unsafe` les disent voulues, avertissement hors de `unsafe` sous
   `@safety(ptr)` (#696, étape 1)
+- [x] Pointeur d'origine connue (`p = &a[k]`, `a.ptr`) : `p[i]` vérifié comme `a[k + i]` sous
+  `bounds(check)`, plus une opération brute ; `slice(p, n)`, `p[lo..hi]` d'origine inconnue,
+  brutes (#696)
 - [x] Sous-tranches `a[lo..hi]` vérifiées sous `bounds(check)` : `hi <= a.len` et `lo <= hi`, prouvés
   ou testés (#696)
 - [x] Appel discriminant `index<..> check` : un argument non prouvé testé à l'appel, un argument

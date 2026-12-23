@@ -13,6 +13,14 @@ time for the std and the examples to move theirs into unsafe blocks, a file at a
 later, then an error. `cpu-lang check` always lists the blocks and the accesses, the surface to
 audit. A test is not checked: it pokes memory on purpose.
 
+A pointer of known origin is not raw (step 2): `var p: ptr<T> = &a[k]`, `&a.ptr[k]` or `a.ptr`,
+a a slice of T, where p, a and the names of k are never written again; `a.ptr` itself, and
+`slice(&a[k], n)` written in place. `p[i]` is then `a[k + i]`, `p[lo..hi]` is `a[k + lo..k + hi]`
+and `slice(p, n)` is `a[k..k + n]`: under bounds(check) they are rewritten so, and slices.py
+proves or tests them as its own (elsewhere the code stays as written, as a slice's accesses are
+not checked there either). `slice(p, n)` and `p[lo..hi]` on a pointer of unknown origin are raw:
+the length they give is believed.
+
 Checked on the functions as written, after generics.instantiate (a ptr<T> has its T) and before
 the passes that build addresses of their own (parser.expand_module)."""
 
@@ -20,7 +28,7 @@ from __future__ import annotations
 
 import dataclasses
 
-from cpu_lang import pointers
+from cpu_lang import pointers, refine
 from cpu_lang import syntax as s
 
 
@@ -35,11 +43,170 @@ def mark(module: s.Module) -> s.Module:
             functions.append(f)
             continue
         kinds = outside | {p.name: p.kind for p in f.params} | pointers._declared(f.body)
-        found = _Raw(pointers._Checker(structs, results, kinds))
+        origins = _origins(f, kinds)
+        found = _Raw(pointers._Checker(structs, results, kinds), origins)
         found.visit(f.body, f.line)
         raw = tuple((line, text, f.unsafe or inside(f, line)) for line, text in dict.fromkeys(found.seen))
-        functions.append(dataclasses.replace(f, raw=raw) if raw or f.raw else f)
+        body = _Derive(origins, kinds).block(f.body, ["off"]) if origins or _inline(f.body, kinds) else f.body
+        changed = raw or f.raw or body is not f.body
+        functions.append(dataclasses.replace(f, raw=raw, body=body) if changed else f)
     return dataclasses.replace(module, functions=functions)
+
+
+type Origin = tuple[str, s.Expr]  # p = &a[k]: (a, k), a a slice
+
+
+def _slice(kinds: dict[str, str], name: str) -> str | None:
+    """The element type of a slice variable."""
+    kind = kinds.get(name, "")
+    return kind[6:-1].split(",")[0].strip() if kind.startswith("slice<") and kind.endswith(">") else None
+
+
+def origin(e: object, kinds: dict[str, str]) -> tuple[str, s.Expr, str] | None:
+    """`&a[k]`, `&a.ptr[k]`, `a.ptr`, a a slice: (a, k, its element type)."""
+    match e:
+        case s.Ref(s.Index(base, k, None)) if _pure(k):
+            a = base.removesuffix(".ptr")
+            elem = _slice(kinds, a)
+            return (a, k, elem) if elem is not None else None
+        case s.Name(name) if name.endswith(".ptr") and (elem := _slice(kinds, name[:-4])) is not None:
+            return name[:-4], s.Imm(0), elem
+    return None
+
+
+def root(base: str, origins: dict[str, Origin], kinds: dict[str, str]) -> Origin | None:
+    """The slice a pointer variable comes from, and where in it: p = &a[k], or a.ptr itself."""
+    if base in origins:
+        return origins[base]
+    return (base[:-4], s.Imm(0)) if base.endswith(".ptr") and _slice(kinds, base[:-4]) is not None else None
+
+
+def _pure(k: object) -> bool:
+    """Names, constants, + - *: a value that stays what it was while its names are not written."""
+    match k:
+        case s.Name() | s.Imm():
+            return True
+        case s.BinOp(op, lhs, rhs):
+            return op in ("+", "-", "*") and _pure(lhs) and _pure(rhs)
+    return False
+
+
+def _origins(f: s.Function, kinds: dict[str, str]) -> dict[str, Origin]:
+    """`var p: ptr<T> = &a[k]` (a a slice of T), where p, a and the names of k are never written
+    again: p[i] is a[k + i] (#696, step 2)."""
+    written = _written(f.body)
+    out: dict[str, Origin] = {}
+    for st in _all(f.body):
+        if isinstance(st, s.VarDecl) and st.init is not None and st.name not in written:
+            found = origin(st.init, kinds)
+            if found is None or st.kind != f"ptr<{found[2]}>":
+                continue
+            a, k, _ = found
+            if a not in written and not ({n.split(".")[0] for n in refine.names(k)} & written):
+                out[st.name] = (a, k)
+    return out
+
+
+def _written(body: object) -> set[str]:
+    """The variables an assignment, an instruction, a loop or an address taken may change."""
+    out: set[str] = set()
+    for n in _all(body):
+        match n:
+            case s.Assign(target=s.Name(name)):
+                out.add(name.split(".")[0])
+            case s.Assign(target=s.Values(items)):
+                out |= {x.ident.split(".")[0] for x in items if isinstance(x, s.Name)}
+            case s.Instr(operands=ops):
+                out |= {x.ident.split(".")[0] for x in ops if isinstance(x, s.Name)}
+            case s.Ref(s.Name(name)):
+                out.add(name.split(".")[0])
+            case s.ForEach(var=var) | s.Reduction(var=var):
+                out.add(var)
+    return out
+
+
+def _inline(body: object, kinds: dict[str, str]) -> bool:
+    """Whether some slice(&a[k], n) takes its address straight from a slice."""
+    return any(
+        isinstance(n, s.FnCall) and n.fn == "slice" and len(n.args) == 2 and origin(n.args[0], kinds) is not None
+        for n in _all(body)
+    )
+
+
+def _plus(k: s.Expr, x: s.Expr | None) -> s.Expr:
+    if x is None or x == s.Imm(0):
+        return k
+    return x if k == s.Imm(0) else s.BinOp("+", k, x)
+
+
+@dataclasses.dataclass
+class _Derive:
+    """Under bounds(check), the accesses through a pointer of known origin written on the slice
+    it comes from: `p[i]` is `a[k + i]`, `slice(p, n)` is `a[k..k + n]`, so slices.py proves or
+    tests them as its own. Elsewhere the code stays as it is."""
+
+    origins: dict[str, Origin]
+    kinds: dict[str, str]
+
+    def block(self, body: tuple[s.Stmt, ...], modes: list[str]) -> tuple[s.Stmt, ...]:
+        out: list[s.Stmt] = []
+        for st in body:
+            if isinstance(st, s.BoundsMode):
+                if st.mode == "end":
+                    modes.pop()
+                else:
+                    modes.append(st.mode)
+                out.append(st)
+                continue
+            out.append(self.statement(st, modes))
+        return tuple(out)
+
+    def statement(self, st: s.Stmt, modes: list[str]) -> s.Stmt:
+        if not dataclasses.is_dataclass(st):
+            return st
+        changes: dict[str, object] = {}
+        for fld in dataclasses.fields(st):
+            x = getattr(st, fld.name)
+            y: object
+            if isinstance(x, tuple) and x and all(dataclasses.is_dataclass(y) for y in x) and _stmts(x):
+                y = self.block(x, modes)
+            elif modes[-1] == "check":
+                y = self.expr(x)
+            else:
+                continue
+            if y is not x:
+                changes[fld.name] = y
+        return dataclasses.replace(st, **changes) if changes else st  # type: ignore[arg-type]
+
+    def expr(self, e: object) -> object:
+        match e:
+            case s.Index(base, k, fld) if (o := root(base, self.origins, self.kinds)) is not None:
+                a, at = o
+                return s.Index(a, _plus(at, self.expr(k)), fld)  # type: ignore[arg-type]
+            case s.Range(base, lo, hi) if (o := root(base, self.origins, self.kinds)) is not None and hi is not None:
+                a, at = o
+                return s.Range(a, _plus(at, self.expr(lo)), _plus(at, self.expr(hi)))  # type: ignore[arg-type]
+            case s.FnCall("slice", (p, n)) if (o := self.of(p)) is not None:
+                a, at = o
+                return s.Range(a, None if at == s.Imm(0) else at, _plus(at, self.expr(n)))  # type: ignore[arg-type]
+        if isinstance(e, tuple):
+            items = tuple(self.expr(x) for x in e)
+            return items if any(x is not y for x, y in zip(items, e, strict=True)) else e
+        if dataclasses.is_dataclass(e) and not isinstance(e, type):
+            changes = {f.name: self.expr(getattr(e, f.name)) for f in dataclasses.fields(e)}
+            changes = {k: v for k, v in changes.items() if v is not getattr(e, k)}
+            return dataclasses.replace(e, **changes) if changes else e
+        return e
+
+    def of(self, p: object) -> Origin | None:
+        if isinstance(p, s.Name) and p.ident in self.origins:
+            return self.origins[p.ident]
+        found = origin(p, self.kinds)
+        return (found[0], found[1]) if found is not None else None
+
+
+def _stmts(x: tuple[object, ...]) -> bool:
+    return isinstance(x[0], _STMT_LIKE)
 
 
 def inside(f: s.Function, line: int) -> bool:
@@ -55,12 +222,19 @@ def outside(f: s.Function) -> list[tuple[int, str]]:
 @dataclasses.dataclass
 class _Raw:
     types: pointers._Checker
+    origins: dict[str, Origin] = dataclasses.field(default_factory=dict)
     seen: list[tuple[int, str]] = dataclasses.field(default_factory=list)
 
     def visit(self, node: object, line: int) -> None:
         at = getattr(node, "line", None)
         line = at if isinstance(at, int) and at > 0 else line
         match node:
+            case s.Index(base) | s.Ref(s.Index(base)) | s.Range(base) if root(base, self.origins, self.types.kinds):
+                pass  # p = &a[k]: p[i] is a[k + i], an element of a slice; a.ptr[i] is a[i]
+            case s.Range(base) if self.pointer(s.Name(base)):
+                self.seen.append((line, str(node)))
+            case s.FnCall("slice", (p, _)) if self.pointer(p) and not self.derived(p):
+                self.seen.append((line, str(node)))
             case s.Ref(s.Index(base, index) as e) if self.pointer(s.Name(base)) and not _zero(index):
                 self.seen.append((line, f"&{e}"))
                 self.visit(index, line)
@@ -73,6 +247,10 @@ class _Raw:
                 self.seen.append((line, str(node)))
         for x in pointers._parts(node):
             self.visit(x, line)
+
+    def derived(self, p: object) -> bool:
+        """p comes from a slice: a pointer of known origin, or &a[k] written there."""
+        return (isinstance(p, s.Name) and p.ident in self.origins) or origin(p, self.types.kinds) is not None
 
     def pointer(self, e: object) -> bool:
         kind = self.types.kind(e) or ""
@@ -114,3 +292,20 @@ def warnings(module: s.Module) -> list[tuple[int, str, s.Function]]:
             why = "une adresse faite d'un nombre" if text.startswith("ptr") else "un ptr<T> ne porte pas de longueur"
             out.setdefault((line, f"{text} hors de unsafe : {why}, rien ne le vérifie ; écris-le dans unsafe {{ }}"), f)
     return [(line, msg, f) for (line, msg), f in out.items()]
+
+
+_STMT_LIKE = (
+    s.VarDecl, s.Assign, s.If, s.While, s.For, s.Loop, s.ForEach, s.Reduction, s.Return, s.CallStmt, s.Instr,
+    s.BoundsMode, s.Break, s.Continue, s.Label, s.Goto, s.Match,
+)  # fmt: skip
+
+
+def _all(node: object) -> list[object]:
+    """node and everything inside it."""
+    out: list[object] = []
+    stack = [node]
+    while stack:
+        n = stack.pop()
+        out.append(n)
+        stack.extend(pointers._parts(n))
+    return out
