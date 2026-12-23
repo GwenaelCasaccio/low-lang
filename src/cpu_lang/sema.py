@@ -2039,7 +2039,7 @@ def _x86(module: s.Module, diags: list[Diagnostic], avx512: bool) -> tuple[Progr
         ir.scopes = _scope_contracts(f, fn)
         ir.memory = tuple(e for e in f.expects if e.metric in MEMORY_METRICS)
         ir.sites = f.sites
-        ir.raw, ir.unsafe_blocks, ir.unsafe = f.raw, f.unsafe_blocks, f.unsafe
+        ir.raw, ir.unsafe_blocks, ir.unsafe, ir.trusted = f.raw, f.unsafe_blocks, f.unsafe, f.trusted
         ir.cold = [
             (b[0].name, b[-1].name) for b in fn.cold_blocks if isinstance(b[0], IrLabel) and isinstance(b[-1], IrLabel)
         ]

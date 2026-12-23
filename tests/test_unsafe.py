@@ -7,7 +7,7 @@ import shutil
 import pytest
 from typer.testing import CliRunner
 
-from cpu_lang import codegen, parser, sema, testing
+from cpu_lang import codegen, parser, sema, testing, unsafes
 from cpu_lang.cli import app
 from cpu_lang.ir import Level
 from cpu_lang.parser import ParseError
@@ -150,7 +150,7 @@ def test_unsafe_changes_nothing_in_the_code(target: str) -> None:
 def test_check_lists_the_blocks_and_the_accesses() -> None:
     result = CliRunner().invoke(app, ["check", str(EXAMPLE)], terminal_width=200)
     assert result.exit_code == 0, result.output
-    assert "total, pointeurs : 1 bloc unsafe (l. 24-26) ; 1 opération brute dans unsafe" in result.output
+    assert "total, pointeurs : 1 bloc unsafe (l. 28-30) ; 1 opération brute dans unsafe" in result.output
     assert "at, pointeurs : @unsafe ; 1 opération brute dans unsafe" in result.output
     assert "avertissement" not in result.output
 
@@ -229,3 +229,57 @@ def test_outside_bounds_check_the_code_stays_as_written() -> None:
     assert all(not f.sites for f in module.functions)
     at = next(f for f in module.functions if f.name == "at")
     assert "p[i]" in str(at.body[-1])
+
+
+CONTAGION = """@safety(ptr)
+
+@unsafe
+fn at(p: ptr<u64>, k: u64) -> ptr<u64> {
+    return &p[k]
+}
+
+fn caller(p: ptr<u64>) -> u64 {
+    var q: ptr<u64> = at(p, 3)
+    unsafe {
+        q = at(p, 4)
+    }
+    return q[0]
+}
+
+@trusted("n est la taille du bloc, donnée par l'appelant")
+fn total(p: ptr<u64>, n: u64) -> u64 {
+    var s: u64 = 0
+    for (var i: u64 = 0; i < n; i += 1) {
+        s += p[i]
+    }
+    return s
+}
+
+fn user(p: ptr<u64>) -> u64 {
+    return total(p, 4)
+}
+"""
+
+
+def test_a_call_to_an_unsafe_function_is_raw() -> None:
+    """#696: @unsafe is catching, its caller writes the call in unsafe (or is @unsafe itself)."""
+    said = "at(p, 3) hors de unsafe : at est @unsafe, rien ne le vérifie ; écris-le dans unsafe { }"
+    assert _warnings(CONTAGION) == [(9, said)]
+    assert _raw(CONTAGION, "caller") == [(9, "at(p, 3)", False), (11, "at(p, 4)", True)]
+
+
+def test_trusted_admits_its_raw_operations_and_its_callers_need_nothing() -> None:
+    assert _raw(CONTAGION, "total") == [(20, "p[i]", True)]
+    assert _raw(CONTAGION, "user") == []
+    f = next(f for f in parser.parse(CONTAGION).functions if f.name == "total")
+    assert f.trusted == "n est la taille du bloc, donnée par l'appelant"
+
+
+def test_check_shows_the_reason() -> None:
+    said = unsafes.report(((20, "p[i]", True),), (), False, "la raison")
+    assert said == "@trusted (« la raison ») ; 1 opération brute admise"
+
+
+def test_trusted_needs_a_reason() -> None:
+    with pytest.raises(ParseError, match="écris pourquoi"):
+        parser.parse('@trusted("")\nfn f() -> u64 {\n    return 0\n}\n')

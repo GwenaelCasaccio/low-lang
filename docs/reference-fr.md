@@ -4082,7 +4082,7 @@ fn total(p: ptr<u64>, n: u64) -> u64 {
 
 ```
 $ cpu-lang check examples/unsafe.cl
-  total, pointeurs : 1 bloc unsafe (l. 24-26) ; 1 opération brute dans unsafe
+  total, pointeurs : 1 bloc unsafe (l. 28-30) ; 1 opération brute dans unsafe
   at, pointeurs : @unsafe ; 1 opération brute dans unsafe
 ```
 
@@ -4103,12 +4103,19 @@ fn from(a: slice<u64>, k: u64, i: u64) -> u64 {
 }
 ```
 
+**`@unsafe` est contagieux** : un appel à une fonction `@unsafe` est lui aussi une opération
+brute, que son appelant écrit dans `unsafe` (ou il est `@unsafe` lui-même). **`@trusted("raison")`**
+devant `fn` admet les opérations brutes de la fonction pour la raison écrite, que `check` montre
+(`@trusted (« n est le nombre d'éléments de p ») ; 1 opération brute admise`). Ses appelants
+n'ont rien à écrire. C'est le dernier recours, quand ni une tranche ni une preuve ne suffisent.
+Une raison vide est refusée.
+
 `@safety(ptr)` en tête d'un fichier fait de chaque opération brute hors de `unsafe` un
 avertissement. C'est à la demande pour l'instant : 52 exemples sur 70 et 40 modules de la std
 en ont. Ils passent dans des blocs `unsafe` un fichier à la fois, puis l'avertissement
 deviendra la règle, puis une erreur. Un test n'est pas vérifié : il manipule la mémoire exprès.
 La suite étendra la provenance aux allocations de `std.alloc` (la taille de chaque bloc) et aux
-contrats des appels externes, puis ajoutera `@trusted("raison")`.
+contrats des appels externes.
 
 ### Types distincts : `type Meters = distinct f64`
 
@@ -8126,6 +8133,8 @@ src/cpu_lang/
 - [x] Pointeur d'origine connue (`p = &a[k]`, `a.ptr`) : `p[i]` vérifié comme `a[k + i]` sous
   `bounds(check)`, plus une opération brute ; `slice(p, n)`, `p[lo..hi]` d'origine inconnue,
   brutes (#696)
+- [x] `@unsafe` contagieux (un appel est une opération brute), `@trusted("raison")` : opérations
+  brutes admises, raison listée par `check` (#696)
 - [x] Sous-tranches `a[lo..hi]` vérifiées sous `bounds(check)` : `hi <= a.len` et `lo <= hi`, prouvés
   ou testés (#696)
 - [x] Appel discriminant `index<..> check` : un argument non prouvé testé à l'appel, un argument
