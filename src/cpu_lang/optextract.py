@@ -201,21 +201,7 @@ def solve(value: object, ua: Any, carried: str | None) -> tuple[object, str]:
     return best.expr, f"{best.explanation}{proven}"
 
 
-def exact(e: object) -> str:
-    """The text of an expression with its grouping: a right operand of the same precedence is in
-    parentheses too. `x + (x + 1)` stays itself, where str() says `x + x + 1` (the same value,
-    another chain); read back, the text gives the same tree."""
-    if not isinstance(e, s.BinOp):
-        return str(e)
-    here = s.PRECEDENCE[e.op]
-
-    def side(x: object, *, right: bool) -> str:
-        if not isinstance(x, s.BinOp):
-            return str(x)
-        inner = s.PRECEDENCE[x.op]
-        return f"({exact(x)})" if inner < here or (right and inner == here) else exact(x)
-
-    return f"{side(e.lhs, right=False)} {e.op} {side(e.rhs, right=True)}"
+exact = extract.exact  # the text read back as the same tree
 
 
 def equal(value: object, form: object) -> bool:

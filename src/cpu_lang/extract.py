@@ -18,6 +18,15 @@ written; the simulator then judges them, as it judges every rewrite. A form is n
 schedule: what the code generator does with it (an `lea` for x + y * 4, a register more) is
 not in this cost.
 
+The front end too (#691): T >= (instructions) / issue width. An instruction the core eliminates
+at rename (`mov r, r`, Golden Cove's `add r, imm8`) has no port but takes a rename slot, and
+x86 arithmetic has two operands: `t = x + y` is `mov t, x; add t, y` when x is still read after.
+For the solver a node whose left operand is a variable other than the carried one costs such a
+copy (a linear approximation: the code generator also copies when the carried variable is read
+again after being overwritten); written() counts them in the assembly itself, compiling the form,
+and the callers keep a form only when it is cheaper as written. aarch64 has three operands: no
+copy.
+
 Two more constraints when the caller asks (#682). carried, the variable the value goes back to
 in a loop: d_c >= d_operand + latency of the node chosen, from that variable, and T >= d_root.
 registers: at most R values computed. Each form says what bounds it, the constraints it meets
@@ -36,7 +45,7 @@ from dataclasses import dataclass, field
 from cpu_lang import egraph
 from cpu_lang import syntax as s
 from cpu_lang.egraph import EGraph, ENode
-from cpu_lang.ir import ImmOp, IrInstr, RegOp
+from cpu_lang.ir import ImmOp, IrInstr, MemOp, RegOp
 from cpu_lang.uarch import costs
 from cpu_lang.uarch.model import Uarch
 
@@ -58,13 +67,14 @@ class NodeCost:
     uops: tuple[frozenset[int], ...]  # the ports of each execution uop
     latency: int
     instr: str  # what it becomes: "imul r, r, imm", "load", "" (nothing: a register, an immediate)
+    slots: int = 1  # the instructions it becomes: each one takes a rename slot, ports or not
 
 
 @dataclass(frozen=True)
 class Bound:
     """A constraint the chosen form meets with no slack: what limits it."""
 
-    kind: str  # "ports", "dépendance", "registres"
+    kind: str  # "ports", "dépendance", "registres", "renommage"
     text: str  # « le port p1 sature : 3 uops par évaluation »
 
 
@@ -81,6 +91,8 @@ class Choice:
     computed: int = 0  # the values the form computes: each in a register at some point
     bounds: tuple[Bound, ...] = ()  # the tight constraints, the reason for T
     proven: bool = True  # False: out of time, the best found, maybe not the cheapest
+    slots: int = 0  # its instructions, copies included: the front end renames issue_width a cycle
+    copies: int = 0  # the `mov r, r` among them (x86: two-operand arithmetic)
 
     @property
     def explanation(self) -> str:
@@ -120,6 +132,12 @@ def _mov(ua: Uarch) -> NodeCost:
     return NodeCost(cost.ports if cost else (), cost.latency if cost else 0, "mov ri")
 
 
+def _copy(ua: Uarch) -> NodeCost:
+    """`mov rax, rcx`: eliminated at rename on the cores modeled (no port), a slot all the same."""
+    cost = costs.lookup(ua, IrInstr("mov", (RegOp("rax"), RegOp("rcx")), 0, ""), "rr")
+    return NodeCost(cost.ports if cost else (), 0, "mov rr")
+
+
 def _immediate(ua: Uarch, head: str, value: int) -> bool:
     """Can the instruction of head take value as its immediate operand (its second one)?"""
     if ua.isa != "aarch64":
@@ -131,30 +149,49 @@ def _immediate(ua: Uarch, head: str, value: int) -> bool:
     return False  # mul: no immediate
 
 
-def node_cost(g: EGraph, n: ENode, ua: Uarch) -> NodeCost:
-    """The uops of the instruction a node becomes, on this core."""
+def node_cost(g: EGraph, n: ENode, ua: Uarch, carried: str | None = None, *, copies: bool = True) -> NodeCost:
+    """The uops of the instruction a node becomes, on this core. carried: the variable the value
+    is written back to, the one whose register x86 arithmetic may overwrite without a copy."""
     op, kids = n
     head = op[0]
     if head in ("imm", "name"):
-        return NodeCost((), 0, "")
+        return NodeCost((), 0, "", 0)
     if head == "index":
         return NodeCost((ua.load_ports,), ua.load_latency_gpr, "load")
     if head in MNEMONICS and len(kids) == 2:
         left, right = g.constant(kids[0]), g.constant(kids[1])
         imm = right if right is not None and _immediate(ua, str(head), right) else None
+        variable = _variable(g, kids[0]) if left is None else None
+        if ua.isa != "aarch64" and head in ("+", "-") and imm is not None and variable not in (None, carried):
+            return _lea(ua, imm if head == "+" else -imm)  # mov t, x; add t, k: folded (folds.py)
         cost = _cost(ua, str(head), imm)
         # a constant that is not the immediate is put in a register first: `1 + x` is
         # `mov r, 1; add r, x` (the code generator keeps the order written)
         movs = (left is not None) + (right is not None and imm is None)
-        if movs:
-            mov = _mov(ua)
-            return NodeCost(cost.uops + mov.uops * movs, cost.latency, cost.instr + " + mov" * movs)  # off the chain
+        extra = [_mov(ua)] * movs
+        if copies and ua.isa != "aarch64" and variable not in (None, carried):
+            extra.append(_copy(ua))  # x + y: mov t, x; add t, y (x is still read after)
+        if extra:  # off the chain
+            uops = cost.uops + tuple(p for e in extra for p in e.uops)
+            said = [cost.instr, *["mov"] * movs, *["mov rr"] * (len(extra) - movs)]
+            return NodeCost(uops, cost.latency, " + ".join(said), 1 + len(extra))
         return cost
     if head == "convert" and ua.isa != "aarch64":
         instr = IrInstr("movzx", (RegOp("eax"), RegOp("cl")), 0, "")
         if (found := costs.lookup(ua, instr, "rr")) is not None:
             return NodeCost(found.ports, found.latency, "movzx rr")
     return _cost(ua, "+", None)  # a conversion on aarch64, anything else: an ALU uop, the same in every form
+
+
+def _lea(ua: Uarch, k: int) -> NodeCost:
+    """`lea t, [x + k]`: three operands, no copy (eliminated at rename on Golden Cove)."""
+    cost = costs.lookup(ua, IrInstr("lea", (RegOp("rax"), MemOp("rcx", None, 1, k)), 0, ""), "rm")
+    return NodeCost(cost.ports if cost else (), cost.latency if cost else 1, "lea")
+
+
+def _variable(g: EGraph, c: int) -> str | None:
+    """The variable a class is, if it holds one."""
+    return next((str(op[1]) for op, _ in sorted(g.nodes[g.find(c)], key=repr) if op[0] == "name"), None)
 
 
 def _reachable(g: EGraph, root: int) -> list[int]:
@@ -220,7 +257,7 @@ def extract(
         for n in sorted(g.nodes[c], key=repr):
             if any(g.find(kid) == c for kid in n[1]):
                 continue  # reads its own class: never part of a finite form
-            nodes.append((c, n, node_cost(g, n, ua)))
+            nodes.append((c, n, node_cost(g, n, ua, carried)))
     x = [h.addBinary() for _ in nodes]
     by_class: dict[int, list[int]] = {c: [] for c in classes}
     for i, (c, _, _) in enumerate(nodes):
@@ -247,6 +284,10 @@ def extract(
                 h.addConstr(d[c] - d[kid] - most * x[i] >= cost.latency - most)
                 rows += 1
         h.addConstr(cycles - d[root] >= 0)
+        rows += 1
+    slots = [(i, cost.slots) for i, (_, _, cost) in enumerate(nodes) if cost.slots]
+    if slots:  # the front end: W T >= the instructions renamed
+        h.addConstr(ua.issue_width * cycles - sum((w * x[i] for i, w in slots), start=0 * x[0]) >= 0)
         rows += 1
     if registers is not None:
         computed = [x[i] for i, (_, _, cost) in enumerate(nodes) if cost.uops]
@@ -289,7 +330,7 @@ def extract(
     return out
 
 
-def tree_costs(e: object, ua: Uarch) -> list[NodeCost]:
+def tree_costs(e: object, ua: Uarch, carried: str | None = None, *, copies: bool = True) -> list[NodeCost]:
     """The cost of each operation as the expression is written: an operand written twice is
     computed twice (a[i] + a[i]: two loads), where the solver counts a shared one once."""
     g = EGraph()
@@ -298,7 +339,7 @@ def tree_costs(e: object, ua: Uarch) -> list[NodeCost]:
     while todo:
         x = todo.pop()
         op, kids = egraph.operation(x)
-        out.append(node_cost(g, (op, tuple(g.add_expr(k) for k in kids)), ua))
+        out.append(node_cost(g, (op, tuple(g.add_expr(k) for k in kids)), ua, carried, copies=copies))
         todo += kids
     return out
 
@@ -365,7 +406,7 @@ def _choice(
         return egraph.to_expr(n[0], [build(kid) for kid in n[1]])
 
     expr = build(root)
-    by_node = {c: node_cost(g, n, ua) for c, n in nodes.items()}
+    by_node = {c: node_cost(g, n, ua, carried) for c, n in nodes.items()}
     costs = list(by_node.values())
     ports, saturated, load = port_pressure(costs)
     source = _carried(g, carried)
@@ -379,8 +420,12 @@ def _choice(
     latency = chain(g.find(root)) if source is not None else None
     computed = sum(1 for cost in costs if cost.uops)
     uops = sum(len(c.uops) for c in costs)
-    cycles, bounds = _bounds(ua, ports, saturated, load, latency, computed, carried, registers)
-    return Choice(expr, nodes, cycles, uops, saturated, load, ports, latency, computed, bounds)
+    slots = sum(c.slots for c in costs)
+    copies = sum(c.instr.count("mov rr") for c in costs)
+    cycles, bounds = _bounds(ua, ports, saturated, load, latency, computed, carried, registers, slots)
+    return Choice(
+        expr, nodes, cycles, uops, saturated, load, ports, latency, computed, bounds, slots=slots, copies=copies
+    )
 
 
 def written(e: object, ua: Uarch, carried: str | None = None, registers: int | None = None) -> Choice:
@@ -397,13 +442,93 @@ def written(e: object, ua: Uarch, carried: str | None = None, registers: int | N
         g = EGraph()
         return max(reached) + node_cost(g, (op, tuple(g.add_expr(k) for k in kids)), ua).latency
 
-    costs = tree_costs(e, ua)
+    costs = tree_costs(e, ua, carried)
+    copies = sum(c.instr.count("mov rr") for c in costs)
+    slots = sum(c.slots for c in costs)
+    if ua.isa != "aarch64" and (compiled := assembly(e, carried)) is not None:
+        slots = len(compiled)  # a load folded into its user (add r, [m]) is one instruction
+        copied = [i for i in compiled if i.mnemonic == "mov" and all(isinstance(o, RegOp) for o in i.operands)]
+        copies = len(copied)
+        costs = [*tree_costs(e, ua, carried, copies=False), *[_copy(ua)] * copies]
     ports, saturated, load = port_pressure(costs)
     latency = chain(e) if carried is not None else None
     computed = sum(1 for cost in costs if cost.uops)
-    cycles, bounds = _bounds(ua, ports, saturated, load, latency, computed, carried, registers)
+    cycles, bounds = _bounds(ua, ports, saturated, load, latency, computed, carried, registers, slots)
     uops = sum(len(c.uops) for c in costs)
-    return Choice(e, {}, cycles, uops, saturated, load, ports, latency, computed, bounds)
+    return Choice(e, {}, cycles, uops, saturated, load, ports, latency, computed, bounds, slots=slots, copies=copies)
+
+
+def assembly(e: object, carried: str | None = None) -> list[IrInstr] | None:
+    """The x86 instructions of `carried = e` (or of e into a register of its own), compiled in a
+    function of its own: its variables u64 parameters, its arrays ptr<u64>. None if it does not
+    compile so (another type, a call): the solver's approximation then stands."""
+    from cpu_lang import parser, sema  # noqa: PLC0415  (the compiler: only for the cost as written)
+
+    names: dict[str, str] = {}
+    for n in _walk(e):
+        if isinstance(n, s.Index):
+            names.setdefault(n.base, "ptr<u64>")
+        elif isinstance(n, s.Name):
+            names.setdefault(n.ident, "u64")
+    if carried is not None:
+        names.setdefault(carried, "u64")
+    free = (v for k in itertools.count() for v in (f"r{k}", f"s{k}", f"i{k}", f"n{k}") if v not in names)
+    made = [next(free) for _ in range(4)]
+    into, total, i, n = carried or made[0], made[1], made[2], made[3]
+    params = ", ".join([*(f"{v}: {kind}" for v, kind in names.items()), f"{n}: u64"])
+    first = f"{into} = {exact(e)}" if carried else f"var {into}: u64 = {exact(e)}"
+    then = "" if carried else f"        {total} += {into}\n"
+    # in a loop, as the forms are: the instruction after it writes the flags, folds.py may fold
+    source = (
+        f"fn cost_({params}) -> u64 {{\n    var {total}: u64 = 0\n    var {i}: u64 = 0\n"
+        f"    while ({i} < {n}) {{\n        {first}\n{then}        {i} += 1\n    }}\n"
+        f"    return {carried or total}\n}}\n"
+    )
+    try:
+        program, diags = sema.analyze(parser.parse(source))
+    except Exception:  # any refusal: not this form's cost
+        return None
+    if any(d.level.name == "ERROR" for d in diags) or not program.functions:
+        return None
+    return [x for x in _instructions(program.functions[0].body) if x.line == 5]
+
+
+def _instructions(body: object) -> list[IrInstr]:
+    out: list[IrInstr] = []
+    for node in body if isinstance(body, list | tuple) else ():
+        if isinstance(node, IrInstr):
+            out.append(node)
+        elif hasattr(node, "body"):
+            out += _instructions(node.body)
+    return out
+
+
+def _walk(e: object) -> list[object]:
+    out, todo = [], [e]
+    while todo:
+        x = todo.pop()
+        out.append(x)
+        if isinstance(x, (s.Index, s.Name, s.Imm)):
+            continue
+        todo += egraph.operation(x)[1]
+    return out
+
+
+def exact(e: object) -> str:
+    """The text of an expression with its grouping: a right operand of the same precedence is in
+    parentheses too. `x + (x + 1)` stays itself, where str() says `x + x + 1` (the same value,
+    another chain); read back, the text gives the same tree."""
+    if not isinstance(e, s.BinOp) or e.op not in s.PRECEDENCE:
+        return str(e)  # max(a, b) and the like: a call's text, its own grouping
+    here = s.PRECEDENCE[e.op]
+
+    def side(x: object, *, right: bool) -> str:
+        if not isinstance(x, s.BinOp) or x.op not in s.PRECEDENCE:
+            return exact(x)
+        inner = s.PRECEDENCE[x.op]
+        return f"({exact(x)})" if inner < here or (right and inner == here) else exact(x)
+
+    return f"{side(e.lhs, right=False)} {e.op} {side(e.rhs, right=True)}"
 
 
 def cycles_text(value: float) -> str:
@@ -420,9 +545,11 @@ def _bounds(  # noqa: PLR0917 (the terms of the cost, each named)
     computed: int,
     carried: str | None,
     registers: int | None,
+    slots: int = 0,
 ) -> tuple[float, tuple[Bound, ...]]:
     """T, the most of the terms, and the constraints that reach it, said in words."""
-    cycles = max(ports, float(latency or 0))
+    front = slots / ua.issue_width
+    cycles = max(ports, float(latency or 0), front)
     bounds: list[Bound] = []
     if saturated and abs(ports - cycles) < 1e-9:
         names = ", ".join(ua.port_name(p) for p in sorted(saturated))
@@ -438,6 +565,9 @@ def _bounds(  # noqa: PLR0917 (the terms of the cost, each named)
         bounds.append(
             Bound("dépendance", f"la chaîne portée par {carried} sature : {latency} {unit} de latence par évaluation")
         )
+    if slots and abs(front - cycles) < 1e-9:
+        unit = "instruction" if slots == 1 else "instructions"
+        bounds.append(Bound("renommage", f"le renommage sature : {slots} {unit} pour {ua.issue_width} par cycle"))
     if registers is not None and computed >= registers:
         bounds.append(
             Bound("registres", f"les registres saturent : {computed} valeurs calculées pour {registers} registres")

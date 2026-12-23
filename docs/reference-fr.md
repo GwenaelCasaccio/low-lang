@@ -2721,9 +2721,34 @@ x * 9      Golden Cove : (x << 3) + x    0,5 cycle, ports 0 et 6 (imul : port 1 
            Gracemont   : x * 9           0,5 cycle (imul sur deux ports, une uop de moins)
 ```
 
-Ce coût est approché : une forme n'est pas un ordonnancement, et ce qu'en fait le générateur de
-code (un `lea` pour `x + y * 4`, un registre de plus) n'y est pas ; le simulateur juge ensuite
-les meilleures, comme il juge toute réécriture d'advise.
+Ce coût est approché : une forme n'est pas un ordonnancement, ni une allocation de registres ; le
+simulateur juge ensuite les meilleures, comme il juge toute réécriture d'advise.
+
+**Le front-end et les copies** (#691). Golden Cove élimine au renommage `mov r, r` et
+`add r, imm8` : aucun port, mais une place parmi les 6 instructions renommées par cycle. Et
+l'arithmétique x86 a deux opérandes : `t = x + y` est `mov t, x ; add t, y` quand x est encore lu
+ensuite. Le modèle a donc une contrainte de plus :
+
+```
+T >= (instructions, copies comprises) / largeur du renommage      (6 Golden Cove, 5 Gracemont et N2)
+```
+
+- **Pour le solveur**, un nœud dont l'opérande gauche est une variable (autre que la variable
+  portée, réécrite sur place) coûte une copie ; `x + k` est un `lea t, [x + k]`, sans copie
+  (`folds.py` replie `mov t, x ; add t, k`). C'est une approximation linéaire : le générateur
+  de code copie aussi la variable portée quand elle est relue après avoir été écrite.
+- **Telle qu'écrite** (`extract.written`, qui départage les formes du solveur dans advise et
+  dans `@opt(extract)`), la forme est compilée dans une boucle, ses variables en `u64` et ses
+  tableaux en `ptr<u64>` (5 ms) : ses instructions et ses `mov r, r` sont ceux de
+  l'assembleur, replis et chargements en opérande mémoire compris. Une forme qui ne se compile
+  pas ainsi (un autre type) garde l'approximation du solveur.
+- aarch64 a trois opérandes : aucune copie, une instruction par nœud.
+
+```
+x + x + x + 1, Golden Cove, rien de porté : 3 additions sur 5 ports (0,6 cycle), mais 4
+instructions avec la copie pour 6 renommées par cycle : « le renommage sature : 4 instructions
+pour 6 par cycle », 0,667 cycle
+```
 
 **Le solveur** est HiGHS, par l'extra optionnel `solve` (#38) : `uv sync --extra solve`. Sans
 lui, l'extraction le dit (« l'extraction demande un solveur ») et ne fait rien. Il est aussi dans
@@ -2751,13 +2776,14 @@ latence par évaluation ; solveur 2784 ms) (10 lignes)
 
 Un choix fait par un solveur n'est acceptable que s'il dit pourquoi. Chaque forme extraite porte
 ses contraintes serrées (`Choice.bounds`), celles qu'elle atteint sans marge : ce qui fixe T.
-Trois sortes :
+Quatre sortes :
 
 | contrainte | dans le modèle | l'explication |
 |---|---|---|
 | ports | T ≥ uops sur S / \|S\| pour chaque union S | « le port p1 sature : 1 uop par évaluation » |
 | dépendance | T ≥ d_racine ; d_c ≥ d_opérande + latence du nœud choisi, depuis la variable portée | « la chaîne portée par x sature : 2 cycles de latence par évaluation » |
 | registres | valeurs calculées ≤ R | « les registres saturent : 3 valeurs calculées pour 3 registres » |
+| renommage | T ≥ instructions / largeur (#691) | « le renommage sature : 3 instructions pour 6 par cycle » |
 
 La dépendance n'existe que si l'appelant nomme la variable portée (`carried`) : advise le fait
 pour une affectation qui relit sa cible. Les registres, si l'appelant donne R (`registers`) :
@@ -2782,13 +2808,13 @@ boucle porte sa chaîne. Ce qui est choisi, et la contrainte qui le borne, est u
 la fonction dans l'assembleur (`#` sur x86, `//` sur aarch64) et dans `--passes` :
 
 ```
-    # @opt(extract) ligne 7 : x * 3 + 1 → x + (x + (x + 1)) (la chaîne portée par x sature : 2 cycles de latence par évaluation ; figé dans t.choices)
-    # @opt(extract) ligne 9 : x * 9 → (x << 3) + x (les ports p0, p6 saturent : 1 uop pour 2 ports, 0.5 cycle par évaluation ; figé dans t.choices)
+    # @opt(extract) ligne 7 : x * 3 + 1 → x + (x << 1) + 1 (la chaîne portée par x sature : 2 cycles de latence par évaluation ; figé dans t.choices)
+    # @opt(extract) ligne 9 : x * 9 → (x << 3) + x (les ports p0, p6 saturent : 1 uop pour 2 ports, 0.5 cycle par évaluation ; le renommage sature : 3 instructions pour 6 par cycle ; figé dans t.choices)
     # @opt(extract) ligne 3 : x + y gardée (les ports p0, p1, p5, p6, p10 saturent : ... ; figé dans t.choices)
 ```
 
-Les formes sont écrites avec leur groupement (`x + (x + (x + 1))`, là où l'affichage habituel
-dirait `x + x + x + 1`) : la même valeur, mais pas la même chaîne. Sans `@opt(extract)`, le
+Les formes sont écrites avec leur groupement (`x + (x + (x + 1))` reste lui-même, là où
+l'affichage habituel dirait `x + x + x + 1`) : la même valeur, mais pas la même chaîne. Sans `@opt(extract)`, le
 solveur n'intervient pas : l'assembleur est celui de toujours.
 
 **Figé.** Le choix est écrit dans `X.choices`, à côté du source (comme `X.profile`, #550), et
@@ -2800,12 +2826,12 @@ variable qu'il porte) :
 {
  "x86_64 golden_cove": {
   "x * 3 + 1 | x": {
-   "form": "x + (x + (x + 1))",
+   "form": "x + (x << 1) + 1",
    "why": "la chaîne portée par x sature : 2 cycles de latence par évaluation"
   },
   "x * 9 | ": {
    "form": "(x << 3) + x",
-   "why": "les ports p0, p6 saturent : 1 uop pour 2 ports, 0.5 cycle par évaluation"
+   "why": "les ports p0, p6 saturent : 1 uop pour 2 ports, 0.5 cycle par évaluation ; le renommage sature : 3 instructions pour 6 par cycle"
   }
  }
 }
@@ -2842,9 +2868,13 @@ propose sur deux boucles.
 Les écarts s'expliquent par ce que le coût ne voit pas. Dans `scattered`, la chaîne de dix
 `x = x * 3 + 1` gagne en latence (une addition : 1 cycle, `imul` : 3), la contrainte de
 dépendance le voit (3 → 2 cycles par ligne). La deuxième forme, `x + (x << 1) + 1`, perd au
-contraire 29 % : le décalage demande une copie (`mov r9, x`) et le résultat une autre, que le
-coût ne voit pas (une forme n'est pas une allocation de registres). Le simulateur l'écarte.
-(Avant que le coût compte le `mov` d'une constante à gauche, `1 + x + (x << 1)` sortait aussi.)
+contraire 29 %. Ce ne sont pas ses copies : le coût les compte (#691), et les deux formes en ont
+autant, une par ligne, pour 4 instructions. Avec une table qui tient dans le cache, le
+simulateur les met à égalité (7,49 et 7,47 cycles par tour), toutes deux tenues par le
+renommage (45 instructions pour 6 par cycle), comme le coût le dit. L'écart vient des défauts
+de cache de la table de 32 Mio, de la façon dont les tours se recouvrent, ce qu'aucun coût par
+forme ne voit. Le simulateur l'écarte. (Avant que le coût compte le `mov` d'une constante à
+gauche, `1 + x + (x << 1)` sortait aussi.)
 Dans `two_stats`, la boucle est tenue par ses registres (14 sommes, certaines dans la pile) et ses
 chargements, pas par le port 1 ; la forme `a[i] + (a[i] << 1)` relit `a[i]`. Le simulateur la
 classe derrière la fission : le choix d'advise reste le même.
@@ -8397,6 +8427,8 @@ src/cpu_lang/
   choix et sa raison dans l'assembleur (#682)
 - [x] Le choix figé dans `X.choices`, relu avant le solveur et vérifié par l'e-graph : le même
   assembleur avec et sans solveur (#682)
+- [x] Extraction : le renommage (T ≥ instructions / largeur) et les copies de l'arithmétique à
+  deux opérandes de x86 dans le modèle, comptées dans l'assembleur pour une forme écrite (#691)
 - [x] `advise` : trois niveaux, sûre / hypothèse (confirmée par `--apply`) / explication (ce
   que le compilateur fait déjà : la division par une constante) (#10)
 - [x] `advise`, infrastructure : alias (`alias.py` : non / peut / certain, par `noalias`, types

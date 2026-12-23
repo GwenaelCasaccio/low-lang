@@ -61,8 +61,11 @@ def test_the_cost_is_the_cores() -> None:
 
 def test_the_explanation_names_the_ports_that_saturate() -> None:
     best, imul = _extract("x * 9", k=2).choices
-    assert [b.kind for b in best.bounds] == ["ports"]
-    assert best.explanation == "les ports p0, p6 saturent : 1 uop pour 2 ports, 0.5 cycle par évaluation"
+    assert [b.kind for b in best.bounds] == ["ports", "renommage"]  # mov t, x; shl t, 3; add t, x
+    assert best.explanation == (
+        "les ports p0, p6 saturent : 1 uop pour 2 ports, 0.5 cycle par évaluation ; "
+        "le renommage sature : 3 instructions pour 6 par cycle"
+    )
     assert imul.explanation == "le port p1 sature : 1 uop par évaluation"
 
 
@@ -106,7 +109,8 @@ def test_a_constant_on_the_left_is_put_in_a_register() -> None:
     g = egraph.EGraph()
     x, one = g.add_expr(rules.pattern("x").node), g.add_expr(rules.pattern("1").node)
     assert extract.node_cost(g, (("+",), (one, x)), GOLDEN_COVE).instr == "add rr + mov"
-    assert extract.node_cost(g, (("+",), (x, one)), GOLDEN_COVE).instr == "add ri"
+    assert extract.node_cost(g, (("+",), (x, one)), GOLDEN_COVE).instr == "lea"  # mov t, x; add t, 1 folded
+    assert extract.node_cost(g, (("+",), (x, one)), GOLDEN_COVE, "x").instr == "add ri"  # x itself, in place
 
 
 def test_out_of_time_the_best_found_is_not_proven() -> None:
@@ -189,3 +193,70 @@ def test_the_simulator_judges_the_extracted_forms(tmp_path: Path) -> None:
     assert best.ok and best.before is not None and best.after is not None
     assert best.after < 0.75 * best.before.cycles, (best.before, best.after)
     assert "(10 lignes)" in best.rewrite.title
+
+
+COPIES = """\
+fn f(x: u64, n: u64) -> u64 {
+    var i: u64 = 0
+    while (i < n) {
+        x = %s
+        i += 1
+    }
+    return x
+}
+"""
+
+
+@pytest.mark.parametrize(
+    ("form", "copies"),
+    [
+        ("x * 3 + 1", 0),  # imul x, 3 in place
+        ("x + (x << 1) + 1", 1),  # mov t, x; shl t, 1; add x, t
+        ("(x << 1) + x + 1", 1),  # x read after being shifted: aside, then lea x, [t + 1]
+        ("x + x + x + 1", 1),
+        ("(x << 1) + x", 2),  # aside, then mov x, t: nothing to fold the copy back into
+        ("n * 3 + x", 1),  # mov t, n first: n is still read after
+    ],
+)
+def test_the_copies_as_written_are_those_of_the_assembly(form: str, copies: int) -> None:
+    """x86 arithmetic has two operands: a mov when the left operand must survive (#691). The
+    count comes from the code generator itself, the same as the loop's assembly."""
+    from cpu_lang import codegen, parser, sema
+
+    program, _ = sema.analyze(parser.parse(COPIES % form))
+    text = codegen.generate(program, "t.cl")
+    moves = [
+        line
+        for line in text.splitlines()
+        if line.strip().startswith("mov ")
+        and "# 4:" in line
+        and "[" not in line
+        and not line.split(",")[1].split("#")[0].strip().isdigit()
+    ]
+    written = extract.written(rules.pattern(form).node, GOLDEN_COVE, carried="x")
+    assert written.copies == len(moves) == copies, moves
+    assert written.slots == sum("# 4:" in line and not line.lstrip().startswith("#") for line in text.splitlines())
+
+
+def test_the_front_end_bounds_what_the_ports_do_not() -> None:
+    """x + x + x + 1 on Golden Cove: three adds on five ports (add r, imm8 eliminated), but four
+    instructions with the copy for six renamed a cycle (#691)."""
+    written = extract.written(rules.pattern("x + x + x + 1").node, GOLDEN_COVE)
+    assert written.slots == 4 and written.copies == 1
+    assert written.cycles == pytest.approx(4 / 6)
+    assert written.explanation == "le renommage sature : 4 instructions pour 6 par cycle"
+
+
+def test_aarch64_has_no_copy() -> None:
+    written = extract.written(rules.pattern("x + x + x + 1").node, NEOVERSE_N2)
+    assert written.copies == 0 and written.slots == 3  # add x1, x0, x0; add; add with an immediate
+
+
+def test_the_solver_counts_the_copies_and_the_front_end() -> None:
+    """Without a carried variable, the solver's copies and instructions are those of the form
+    compiled (the approximation is exact here), and its T is at least the front end's."""
+    for text in ("x * 9", "x * 3 + 1", "x * 5 + y", "(x + y) * (x - y)"):
+        (best,) = _extract(text).choices
+        written = extract.written(best.expr, GOLDEN_COVE)
+        assert (best.slots, best.copies) == (written.slots, written.copies), (text, best.expr)
+        assert best.cycles >= best.slots / GOLDEN_COVE.issue_width - 1e-9

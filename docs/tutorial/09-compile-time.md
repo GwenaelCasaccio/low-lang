@@ -608,10 +608,10 @@ test "the forms compute the same" {
 ```
 
 ```text
-    # @opt(extract) ligne 7 : x * 3 + 1 → x + (x + (x + 1)) (la chaîne portée par x sature : 2 cycles de latence par évaluation ; figé dans chain.choices)
+    # @opt(extract) ligne 7 : x * 3 + 1 → x + (x << 1) + 1 (la chaîne portée par x sature : 2 cycles de latence par évaluation ; figé dans chain.choices)
 ```
 
-`imul` takes 3 cycles and each turn waits for the previous `x`: three additions take 2. On Gracemont or Neoverse N2 the costs differ, and so may the choice.
+`imul` takes 3 cycles and each turn waits for the previous `x`: a shift and two additions take 2. The model also counts what the front end renames, copies included (x86 arithmetic has two operands, so `x << 1` starts with `mov r8, x`). On Gracemont or Neoverse N2 the costs differ, and so may the choice.
 
 The choice is frozen: it is written to `chain.choices` beside the source, and every later compilation reads it before asking the solver. Commit it with the source, like a `.profile`: with or without the solver installed, the assembly is the same, byte for byte. Each form read back is checked against the e-graph, so a hand-edited form the equalities do not prove is an error; delete an entry to choose again.
 
