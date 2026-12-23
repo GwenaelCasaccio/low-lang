@@ -8,7 +8,7 @@
 // tables de 16 octets, lues par les moitiés de deux octets voisins, donnent chacune les erreurs
 // encore possibles ; leur « et » ne laisse que les vraies. Un bloc tout ASCII, précédé d'ASCII, ne
 // demande qu'un test. Aucun branchement ne dépend des caractères.
-
+@safety(ptr)
 import std.mem
 
 // Les erreurs, un bit chacune :
@@ -27,12 +27,12 @@ global _UTF8_TABLES: [u8; 96] align 32 = [
 // Les blocs de p[0..n] sont justes ; n est un multiple du bloc, et p[-3..0] se lit
 @data(n = 4096, p.offset = 32, p = uniform(97, 122))
 fn _utf8_blocks(p: ptr<u8>, n: u64, tables: ptr<u8>) -> bool for x86_64 {
-    var p1: ptr<u8> = ptr<u8>(u64(p) - 1)
-    var p2: ptr<u8> = ptr<u8>(u64(p) - 2)
-    var p3: ptr<u8> = ptr<u8>(u64(p) - 3)
+    unsafe { var p1: ptr<u8> = ptr<u8>(u64(p) - 1) }
+    unsafe { var p2: ptr<u8> = ptr<u8>(u64(p) - 2) }
+    unsafe { var p3: ptr<u8> = ptr<u8>(u64(p) - 3) }
     var high1: u8x32 = tables[0]
-    var low1: u8x32 = tables[32]
-    var high0: u8x32 = tables[64]
+    unsafe { var low1: u8x32 = tables[32] }
+    unsafe { var high0: u8x32 = tables[64] }
     var c15: u8 = 15
     var c128: u8 = 128
     var c224: u8 = 224
@@ -43,15 +43,15 @@ fn _utf8_blocks(p: ptr<u8>, n: u64, tables: ptr<u8>) -> bool for x86_64 {
     var four: u8x32 = splat(c240)
     var i: u64 = 0
     while (i < n) {
-        var v: u8x32 = p[i]
-        var d: u8x32 = p3[i]
+        unsafe { var v: u8x32 = p[i] }
+        unsafe { var d: u8x32 = p3[i] }
         var m: u64
         var t: u8x32
         vpor t, v, d
         vpmovmskb m, t
         if (m != 0) {
-            var a: u8x32 = p1[i]
-            var b: u8x32 = p2[i]
+            unsafe { var a: u8x32 = p1[i] }
+            unsafe { var b: u8x32 = p2[i] }
             var x: u8x32
             var y: u8x32
             var z: u8x32
@@ -84,12 +84,12 @@ fn _utf8_blocks(p: ptr<u8>, n: u64, tables: ptr<u8>) -> bool for x86_64 {
 
 @data(n = 4096, p.offset = 32, p = uniform(97, 122))
 fn _utf8_blocks(p: ptr<u8>, n: u64, tables: ptr<u8>) -> bool for aarch64 {
-    var p1: ptr<u8> = ptr<u8>(u64(p) - 1)
-    var p2: ptr<u8> = ptr<u8>(u64(p) - 2)
-    var p3: ptr<u8> = ptr<u8>(u64(p) - 3)
+    unsafe { var p1: ptr<u8> = ptr<u8>(u64(p) - 1) }
+    unsafe { var p2: ptr<u8> = ptr<u8>(u64(p) - 2) }
+    unsafe { var p3: ptr<u8> = ptr<u8>(u64(p) - 3) }
     var high1: u8x16 = tables[0]
-    var low1: u8x16 = tables[32]
-    var high0: u8x16 = tables[64]
+    unsafe { var low1: u8x16 = tables[32] }
+    unsafe { var high0: u8x16 = tables[64] }
     var c15: u8 = 15
     var c128: u8 = 128
     var c224: u8 = 224
@@ -100,8 +100,8 @@ fn _utf8_blocks(p: ptr<u8>, n: u64, tables: ptr<u8>) -> bool for aarch64 {
     var four: u8x16 = splat(c240)
     var i: u64 = 0
     while (i < n) {
-        var v: u8x16 = p[i]
-        var d: u8x16 = p3[i]
+        unsafe { var v: u8x16 = p[i] }
+        unsafe { var d: u8x16 = p3[i] }
         var m: u64
         var t: u8x16
         orr t, v, d
@@ -109,8 +109,8 @@ fn _utf8_blocks(p: ptr<u8>, n: u64, tables: ptr<u8>) -> bool for aarch64 {
         shrn t, t, 4
         fmov m, t
         if (m != 0) {
-            var a: u8x16 = p1[i]
-            var b: u8x16 = p2[i]
+            unsafe { var a: u8x16 = p1[i] }
+            unsafe { var b: u8x16 = p2[i] }
             var x: u8x16
             ushr x, a, 4
             tbl x, high1, x
@@ -223,7 +223,7 @@ fn utf8_count(s: slice<u8>) -> u64 {
 fn _slow_valid(p: ptr<u8>, n: u64) -> bool {
     var i: u64 = 0
     while (i < n) {
-        var c: u64 = u64(p[i])
+        unsafe { var c: u64 = u64(p[i]) }
         var more: u64 = 0
         var lo: u64 = 128
         var hi: u64 = 191
@@ -256,7 +256,7 @@ fn _slow_valid(p: ptr<u8>, n: u64) -> bool {
         }
         var k: u64 = 1
         while (k <= more) {
-            var d: u64 = u64(p[i + k])
+            unsafe { var d: u64 = u64(p[i + k]) }
             if (d < lo || d > hi) {
                 return 0
             }
@@ -287,7 +287,7 @@ fn _check_valid(at: u64, n: u64) -> u64 {
         text[at + 1] = _EDGES[b]
         text[at + 2] = _EDGES[c]
         text[at + 3] = _EDGES[d]
-        var got: bool = utf8_valid(slice(&text[0], n))
+        unsafe { var got: bool = utf8_valid(slice(&text[0], n)) }
         var want: bool = _slow_valid(&text[0], n)
         if (got != want) {
             bad += 1

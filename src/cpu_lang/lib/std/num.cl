@@ -16,7 +16,7 @@
 // Huit chiffres tiennent dans un registre, un par octet. Les séparer (par 10 000, 100 puis 10) ou
 // les réunir se fait sur tous à la fois, par des multiplications : ni boucle, ni table, et la
 // seule branche qui dépend du nombre dit s'il a plus de 8 chiffres, puis plus de 16.
-
+@safety(ptr)
 const NUM_BYTES = 24
 const _NUM_E8 = 100000000
 const _NUM_ZEROS = 3472328296227680304               // "00000000"
@@ -92,15 +92,15 @@ fn _num_write_long(out: ptr<u8>, x: u64) -> u64 {
     var low: u64 = x - high * _NUM_E8
     if (high < _NUM_E8) {
         var n: u64 = _num_write_head(out, high)
-        _num_write_8(&out[n], low)
+        unsafe { _num_write_8(&out[n], low) }
         return n + 8
     }
     var top: u64 = high / _NUM_E8
     var mid: u64 = high - top * _NUM_E8
     var m: u64 = _num_write_head(out, top)
-    var rest: ptr<u8> = &out[m]
+    unsafe { var rest: ptr<u8> = &out[m] }
     _num_write_8(rest, mid)
-    _num_write_8(&rest[8], low)
+    unsafe { _num_write_8(&rest[8], low) }
     return m + 16
 }
 
@@ -109,7 +109,7 @@ fn num_write_i64(out: ptr<u8>, x: i64) -> u64 {
     var neg: u64 = u64(x) >> 63
     out[0] = '-'                                  // écrasé si x n'est pas négatif
     var abs: u64 = (u64(x) ^ (0 - neg)) + neg
-    return num_write_u64(&out[neg], abs) + neg
+    unsafe { return num_write_u64(&out[neg], abs) + neg }
 }
 
 // --- lire -----------------------------------------------------------------------------------
@@ -124,12 +124,12 @@ fn _num_word(p: ptr<u8>, left: u64) -> u64 {
     } else {
         if (left >= 4) {
             var a: ptr<u32> = ptr<u32>(p)
-            var b: ptr<u32> = ptr<u32>(&p[left - 4])
+            unsafe { var b: ptr<u32> = ptr<u32>(&p[left - 4]) }
             v = u64(a[0]) | (u64(b[0]) << ((left - 4) * 8))
         } else {
             var half: u64 = left >> 1
-            v = u64(p[0]) | (u64(p[half]) << (half * 8))
-            v = v | (u64(p[left - 1]) << ((left - 1) * 8))
+            unsafe { v = u64(p[0]) | (u64(p[half]) << (half * 8)) }
+            unsafe { v = v | (u64(p[left - 1]) << ((left - 1) * 8)) }
         }
     }
     return v
@@ -176,7 +176,7 @@ fn _num_next_word(p: ptr<u8>, n: u64, i: u64) -> u64 {
     var left: u64 = n - i
     var skip: u64 = select(left < 8, 8 - left, 0)
     var at: u64 = i - skip
-    var w: ptr<u64> = ptr<u64>(&p[at])
+    unsafe { var w: ptr<u64> = ptr<u64>(&p[at]) }
     return w[0] >> (skip * 8)
 }
 

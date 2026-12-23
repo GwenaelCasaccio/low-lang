@@ -189,6 +189,10 @@ block: "{" _NL stmt* "}"
      | opt_attr stmt -> opt_stmt  // @opt(licm) before a loop
      | "bounds" "(" NAME ")" block _NL -> bounds_block  // bounds(check) { ... }, bounds(off) { ... }
      | "unsafe" section _NL -> unsafe_block  // unsafe { ... }: raw pointer operations written on purpose (unsafes.py, #696)
+     | "unsafe" "{" inline_stmt "}" _NL -> unsafe_line  // unsafe { p[i] = 0 }: one statement, on its line
+     | "unsafe" "{" "var" NAME ":" kind "=" value "}" _NL -> unsafe_var  // unsafe { var q: ptr<u8> = ptr<u8>(a) }
+     | "unsafe" "{" NAME "(" [arg ("," arg)*] ")" "}" _NL -> unsafe_call  // unsafe { munmap(ptr<u8>(a), n) }
+     | "unsafe" "{" "return" "(" expr ("," expr)+ ")" "}" _NL -> unsafe_tuple  // unsafe { return (ptr<u8>(a), n) }
      | "lock" "(" lvalue ")" [lock_kind] section _NL -> lock_stmt  // lock(m[0]) { ... }: a critical section
      | "barrier" "(" lvalue "," expr ")" _NL -> barrier_stmt  // barrier(b[0], n): the n threads meet here (#198)
      | "barrier" "(" lvalue "," expr ")" "@tree" "(" expr "," expr ")" _NL -> barrier_tree  // groups of k, id the thread's number (#599)
@@ -289,6 +293,7 @@ AUGOP.3: "+=" | "-=" | "*=" | "/=" | "%=" | "&=" | "|=" | "^=" | "<<=" | ">>="
 ?product: atom | product MULOP atom -> binop_add
 MULOP: "*" | "/" | "%"
 ?atom: NAME                         -> name
+     | "unsafe" "{" expr "}"        -> unsafe_expr  // while (unsafe { s[n] } != 0): its line, on purpose (#696)
      | INT                          -> imm
      | "-" INT                      -> neg_imm
      | FLOAT                        -> float_lit    // 0.5: a constant in .rodata

@@ -36,7 +36,7 @@
 // compilation. Une fonction qui prend sans ouvrir de bloc le déclare : -> slice<u8 in sstack>.
 //
 // Limite : la seconde pile d'un thread fini n'est pas rendue au noyau.
-
+@safety(ptr)
 import std.sys
 import std.option
 
@@ -58,8 +58,8 @@ fn _sstack_reserve() -> bool {
     if (m < 0) {
         return 0
     }
-    if (sys_mprotect(ptr<u8>(u64(m) + SSTACK_BYTES), SSTACK_GUARD, PROT_NONE) != 0) {
-        sys_munmap(ptr<u8>(u64(m)), SSTACK_BYTES + SSTACK_GUARD)
+    if (unsafe { sys_mprotect(ptr<u8>(u64(m) + SSTACK_BYTES), SSTACK_GUARD, PROT_NONE) } != 0) {
+        unsafe { sys_munmap(ptr<u8>(u64(m)), SSTACK_BYTES + SSTACK_GUARD) }
         return 0
     }
     _ss[2] = u64(m)
@@ -110,7 +110,7 @@ fn sstack_alloc(comptime T: type, n: u64) -> Option<ptr<T in sstack>> {
     if (p == 0) {
         return Option.None
     }
-    return Option.Some(ptr<T>(p))
+    unsafe { return Option.Some(ptr<T>(p)) }
 }
 
 fn _sstack_full() {
@@ -157,7 +157,7 @@ fn sstack_trim(keep: u64) -> bool {
     if (from >= end) {
         return 1
     }
-    var r: i64 = sys_madvise(ptr<u8>(from), end - from, MADV_DONTNEED)
+    unsafe { var r: i64 = sys_madvise(ptr<u8>(from), end - from, MADV_DONTNEED) }
     return select(r == 0, 1, 0)
 }
 
@@ -168,7 +168,7 @@ fn _sstack_resident(p: u64, n: u64) -> u64 {
     if (pages > 4096) {
         pages = 4096
     }
-    if (sys_mincore(ptr<u8>(p), pages * 4096, &v[0]) != 0) {
+    if (unsafe { sys_mincore(ptr<u8>(p), pages * 4096, &v[0]) } != 0) {
         return 0
     }
     var k: u64 = 0
@@ -189,9 +189,9 @@ fn _upper(t: slice<u8>) -> slice<u8 in sstack> {
     for (var i: u64 = 0; i < t.len; i += 1) {
         var c: u8 = t[i]
         var low: u8 = c - 97                                   // 'a' à 'z' : 0 à 25
-        p[i] = select(low < 26, c - 32, c)
+        unsafe { p[i] = select(low < 26, c - 32, c) }
     }
-    return slice(p, t.len)
+    unsafe { return slice(p, t.len) }
 }
 
 test "un bloc rend ce que ses appels ont pris" {

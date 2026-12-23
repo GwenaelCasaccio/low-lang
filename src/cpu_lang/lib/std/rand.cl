@@ -23,7 +23,7 @@
 // below(n) : le produit 64 x 64 -> 128 de x par n, dont la moitié haute est dans [0, n). Le bas du
 // produit sous (2^64 - n) mod n trahit une valeur biaisée : on retire, une fois sur 2^64 / n au
 // plus. n = 0 rend 0.
-//
+@safety(ptr)
 struct Xoshiro {
     s0: u64
     s1: u64
@@ -158,7 +158,7 @@ fn xoshiro_fill(r: ptr<Xoshiro>, out: ptr<u64>, n: u64) {
     @expect(gracemont: cycles_per_iter <= 3.8)
     @expect(neoverse_n2: cycles_per_iter <= 4)
     for (var i: u64 = 0; i < n; i += 1) {
-        out[i] = xoshiro_next(&a)
+        unsafe { out[i] = xoshiro_next(&a) }
     }
     r[0].s0 = a.s0
     r[0].s1 = a.s1

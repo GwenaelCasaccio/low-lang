@@ -441,3 +441,49 @@ def test_map_or_exit_runs(target: str, tmp_path: Path) -> None:
     outcomes, diags, _ = testing.run(path, target=target)
     assert not [d for d in diags if d.level is Level.ERROR], diags
     assert outcomes and all(o.ok for o in outcomes), outcomes
+
+
+ONE_LINE = """@safety(ptr)
+fn f(p: ptr<u64>, a: u64, i: u64) -> (u64, u64) {
+    unsafe { p[i] = 3 }
+    unsafe { var q: ptr<u64> = ptr<u64>(a) }
+    unsafe { touch(ptr<u64>(a)) }
+    if (i > 9) {
+        unsafe { return q[i] }
+    }
+    unsafe { return (q[i], p[i]) }
+}
+
+fn touch(p: ptr<u64>) {
+}
+"""
+
+
+def test_an_unsafe_statement_fits_on_its_line() -> None:
+    """#696, step 3: `unsafe { stmt }` keeps the line count, so the std moves to unsafe without moving a line."""
+    f = next(f for f in parser.parse(ONE_LINE).functions if f.name == "f")
+    assert f.unsafe_blocks == ((3, 3), (4, 4), (5, 5), (7, 7), (9, 9))
+    assert [line for line, _, safe in f.raw if not safe] == []
+    assert len(f.raw) == 6
+
+
+def test_the_std_modules_under_safety_have_no_raw_operation_left() -> None:
+    """A std module that declares @safety(ptr) writes each raw operation in unsafe (#696, step 3)."""
+    lib = Path(parser.__file__).parent / "lib" / "std"
+    migrated = [p for p in sorted(lib.glob("*.cl")) if "\n@safety(ptr)\n" in p.read_text()]
+    assert {p.stem for p in migrated} >= {"rand", "arena", "task", "file"}
+    for path in migrated:
+        for head in ("", "target aarch64\n"):  # each variant (fn ... for aarch64) of the module
+            module = parser.parse(head + path.read_text(), base=path.parent)
+            own = [f for f in module.functions if f.module is None]
+            left = [(f.name, line, text) for f in own for line, text, safe in f.raw if not safe]
+            assert left == [], (path.name, head)
+
+
+def test_an_unsafe_expression_fits_in_a_condition() -> None:
+    """`while (unsafe { s[n] } != 0)`: a raw operation in a condition, on its line (#696, step 3)."""
+    source = "@safety(ptr)\nfn f(s: ptr<u8>) -> u64 {\n    var n: u64 = 0\n    while (unsafe { s[n] } != 0) {\n"
+    source += "        n += 1\n    }\n    return n\n}\n"
+    f = parser.parse(source).functions[0]
+    assert f.unsafe_blocks == ((4, 4),)
+    assert [(line, safe) for line, _, safe in f.raw] == [(4, True)]

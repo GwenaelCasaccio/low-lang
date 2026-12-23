@@ -898,6 +898,35 @@ class _ToSyntax(Transformer[Token, s.Module]):
         self.__dict__.setdefault("unsafe", []).append((meta.line, end))
         return list(body)
 
+    def unsafe_line(self, meta: Meta, ch: list[Any]) -> list[s.Stmt]:
+        """`unsafe { p[i] = 0 }`: one statement on its line, which no line moves for (#696)."""
+        self.__dict__.setdefault("unsafe", []).append((meta.line, meta.line))
+        return list(ch[0]) if isinstance(ch[0], list) else [ch[0]]
+
+    def unsafe_var(self, meta: Meta, ch: list[Any]) -> list[s.Stmt]:
+        """`unsafe { var q: ptr<u8> = ptr<u8>(a) }`: a declaration on its line (#696)."""
+        name, kind, init = ch
+        self.__dict__.setdefault("unsafe", []).append((meta.line, meta.line))
+        made = self.var_decl(meta, [name, kind, None, init])
+        return made if isinstance(made, list) else [made]
+
+    def unsafe_call(self, meta: Meta, ch: list[Any]) -> list[s.Stmt]:
+        """`unsafe { munmap(ptr<u8>(a), n) }`: a call on its line, its result dropped (#696)."""
+        self.__dict__.setdefault("unsafe", []).append((meta.line, meta.line))
+        made = self.call_stmt(meta, ch)
+        return made if isinstance(made, list) else [made]
+
+    def unsafe_tuple(self, meta: Meta, ch: list[Any]) -> list[s.Stmt]:
+        """`unsafe { return (ptr<u8>(a), n) }`: a tuple returned on its line (#696)."""
+        self.__dict__.setdefault("unsafe", []).append((meta.line, meta.line))
+        made = self.return_tuple(meta, ch)
+        return made if isinstance(made, list) else [made]
+
+    def unsafe_expr(self, meta: Meta, ch: list[Any]) -> Any:
+        """`unsafe { s[n] }` in an expression (a condition): its line is an unsafe block (#696)."""
+        self.__dict__.setdefault("unsafe", []).append((meta.line, meta.line))
+        return ch[0]
+
     def _unsafe_blocks(self, meta: Meta) -> tuple[tuple[int, int], ...]:
         """The unsafe { } blocks read since the start of this function, taken out of the pending list."""
         pending: list[tuple[int, int]] = self.__dict__.get("unsafe", [])
