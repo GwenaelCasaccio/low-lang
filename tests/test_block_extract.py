@@ -195,3 +195,15 @@ def test_an_index_keeps_its_grouping() -> None:
     tree (found on examples/regvm.cl, refused by the check)."""
     e = s.Index("mem", s.BinOp("+", s.Name("m"), s.BinOp("-", s.Name("count"), s.Imm(1))))
     assert extract.exact(e) == "mem[m + (count - 1)]"
+
+
+@pytest.mark.parametrize("name", ["hot.cl", "work.cl", "regvm.cl"])
+def test_every_block_of_an_example_is_rewritten_or_kept_never_changed(name: str) -> None:
+    """Strict: a choice whose schedule the check refuses fails here. regvm.cl found the grouping
+    of an index; work.cl moves a store after the variable of its address is written again."""
+    path = Path(__file__).parent.parent / "examples" / name
+    module = parser.parse(path.read_text(), expand=False, base=path.parent)
+    for f in module.functions:
+        if f.module is None:
+            for block in blockextract.blocks(f, module):
+                blockextract.rewrite(block, module, GOLDEN_COVE, seconds=2.0, strict=True)

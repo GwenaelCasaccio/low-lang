@@ -2856,6 +2856,66 @@ prouvée optimale (`Choice.proven`), et le titre le dit (« limite de temps : la
 trouvée »). Le résultat dépend alors du temps de la machine : c'est ce que le choix figé règle
 (ci-dessus).
 
+#### L'extraction d'un bloc de base (#693)
+
+L'extraction prend chaque affectation seule. `blockextract.py` prend un bloc de base : une suite
+d'affectations entières d'un seul type, sans saut entre elles (`v = e`, `var v: T = e`,
+`v op= e`, `p[i] = e`), au moins deux. Ce que deux lignes partagent n'est alors calculé qu'une
+fois :
+
+```
+var u: u64 = a[i] * 3                    s = y + a[i] * 6 + s
+var v: u64 = a[i] * 3 + y        →       i += 1
+s += u + v                               (u et v ne sont lus nulle part ailleurs)
+i += 1
+```
+
+**L'e-graph du bloc.** Chaque expression du bloc entre dans un seul e-graph :
+
+- les définitions sont renommées comme en SSA : une lecture de v est la classe de sa dernière
+  définition dans le bloc, ou la variable elle-même (sa valeur à l'entrée) avant toute
+  définition ;
+- un chargement est versionné par les écritures qui le précèdent : après `b[i] = x`, une lecture
+  de `a[i]` est un autre nœud (`a@1[i]`) si `alias.may_alias` ne sépare pas `a` de `b` (#690),
+  jamais confondu avec les lectures d'avant ;
+- les racines sont les variables écrites dans le bloc et encore lues après lui (déclarées hors
+  du bloc, ou lues ailleurs dans la fonction), et les écritures en mémoire (leur indice, leur
+  valeur).
+
+L'e-graph est saturé par les égalités `arith` (6 tours, 1 200 nœuds au plus), puis
+`extract.extract_block` choisit un nœud dans chaque classe racine à la fois : le modèle d'egg avec
+plusieurs racines, coûts et opérandes partagés. Une valeur lue par deux racines est comptée une
+fois (`BlockChoice.shared`).
+
+**Réécrit.** Le choix redevient des instructions :
+
+- une variable (`var t0: u64 = ...`) par valeur partagée, avant sa première lecture ;
+- les racines dans un ordre qui garde le sens : une lecture de l'ancienne valeur de v avant que
+  v soit écrit, un chargement entre les écritures qui l'encadrent, les écritures dans leur
+  ordre ;
+- quand l'ancienne valeur d'une variable est encore lue après qu'elle est écrite, elle est
+  d'abord sauvée (`x = y * 3 ; y = t * 3` avec `t = x` : `var t0: u64 = x` en tête) ;
+- une variable du bloc que rien ne lit après lui disparaît ; une ligne que le choix garde reste
+  telle qu'écrite.
+
+**Vérifié.** Le texte écrit est relu et reconstruit dans le même e-graph : chaque racine doit
+retomber dans sa classe, chaque écriture à sa place. Un ordre qui changerait une valeur (lire la
+nouvelle valeur d'une variable, passer un chargement derrière une écriture qui peut l'atteindre)
+n'est jamais rendu. Les tests l'exigent en mode strict, où un tel refus est une erreur.
+
+**Le coût** comparé est celui tel qu'écrit, ligne par ligne (`extract.tree_costs`, les variables
+en registres) : ce qu'une ligne répète est calculé de nouveau. Un indice que le mode d'adressage
+prend ne coûte rien (`i`, `i ± k` sur x86 : `[a + i*8 - 8]` ; `i` seul sur aarch64). Une
+réécriture n'est rendue que moins chère : moins de cycles, ou autant et moins d'uops. Les copies
+exactes et la pression sur les registres dans le modèle sont #694 ; advise et `@opt(extract)`
+sur un bloc, #695.
+
+**Sur le corpus** (`examples/`, `bench/`, la std, Golden Cove, 2 s de solveur par bloc) : 253
+blocs, aucun choix refusé par la vérification (un l'était : `exact()` perdait le groupement d'un
+indice, `mem[M + (count - 1)]`, corrigé). Appliquées aux fichiers d'`examples/` qui ont des
+tests, les réécritures de `advise.cl`, `atomics.cl`, `hot.cl`, `json_lines.cl` et `pct.cl`
+(9 blocs) gardent leurs tests verts. Le gain au simulateur se mesure avec advise (#695).
+
 **Comparé à advise** sur `examples/advise.cl` (Golden Cove, critère de #681) : l'extraction
 propose sur deux boucles.
 
@@ -8429,6 +8489,10 @@ src/cpu_lang/
   assembleur avec et sans solveur (#682)
 - [x] Extraction : le renommage (T ≥ instructions / largeur) et les copies de l'arithmétique à
   deux opérandes de x86 dans le modèle, comptées dans l'assembleur pour une forme écrite (#691)
+- [x] Extraction d'un bloc de base : plusieurs racines choisies ensemble, les valeurs partagées
+  entre lignes, l'ordre réécrit et vérifié par l'e-graph (#693)
+- [ ] Extraction d'un bloc de base : copies exactes et pression sur les registres (#694)
+- [ ] Extraction d'un bloc de base : advise, `@opt(extract)`, choix figé (#695)
 - [x] `advise` : trois niveaux, sûre / hypothèse (confirmée par `--apply`) / explication (ce
   que le compilateur fait déjà : la division par une constante) (#10)
 - [x] `advise`, infrastructure : alias (`alias.py` : non / peut / certain, par `noalias`, types
