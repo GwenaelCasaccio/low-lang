@@ -40,6 +40,7 @@ def mark(module: s.Module) -> s.Module:
     outside = {g.name: f"[{g.kind}]" if g.count is not None or g.size is not None else g.kind for g in module.globals}
     sizes = {g.name: g for g in [*module.functions, *module.externs] if slices.sized(g) is not None}
     marked = frozenset(f.name for f in module.functions if f.unsafe)  # a call to one is raw too
+    contracts = _contracts(module)
     functions = []
     for f in module.functions:
         if f.extern:
@@ -47,18 +48,29 @@ def mark(module: s.Module) -> s.Module:
             continue
         kinds = outside | {p.name: p.kind for p in f.params} | pointers._declared(f.body)
         origins, blocks = _origins(f, kinds, sizes)
-        found = _Raw(pointers._Checker(structs, results, kinds), origins, marked)
+        found = _Raw(pointers._Checker(structs, results, kinds), origins, marked, contracts)
         found.visit(f.body, f.line)
         admitted = f.unsafe or f.trusted is not None
         raw = tuple((line, text, admitted or inside(f, line)) for line, text in dict.fromkeys(found.seen))
-        derive = _Derive(origins, kinds, blocks)
-        body = derive.block(f.body, ["off"]) if origins or _inline(f.body, kinds) else f.body
+        held = {p.name for p in f.params if p.name in blocks}  # p: ptr<T> { p.len >= n }: p.block at bounds(check)
+        derive = _Derive(origins, kinds, blocks, params=held, contracts=contracts)
+        body = derive.block(f.body, ["off"]) if origins or _inline(f.body, kinds) or contracts else f.body
         changed = raw or f.raw or body is not f.body
         functions.append(dataclasses.replace(f, raw=raw, body=body) if changed else f)
     return dataclasses.replace(module, functions=functions)
 
 
 type Origin = tuple[str, s.Expr]  # p = &a[k]: (a, k), a a slice
+
+
+def _contracts(module: s.Module) -> dict[str, dict[int, s.Expr]]:
+    """The functions with a parameter p: ptr<T> { p.len >= n } (#696): which ones, and n."""
+    out: dict[str, dict[int, s.Expr]] = {}
+    for g in [*module.functions, *module.externs]:
+        held = {i: n for i, p in enumerate(g.params) if (n := slices.contracted(p)) is not None}
+        if held:
+            out[g.name] = held
+    return out
 
 
 def _slice(kinds: dict[str, str], name: str) -> str | None:
@@ -106,6 +118,11 @@ def _origins(
     written = _written(f.body)
     out: dict[str, Origin] = {}
     blocks: dict[str, tuple[str, s.Expr]] = {}
+    for p in f.params:  # p: ptr<T> { p.len >= n }: p comes from p.block = slice(p, n), its callers prove it
+        n = slices.contracted(p)
+        if n is not None and p.name not in written and not ({x.split(".")[0] for x in refine.names(n)} & written):
+            out[p.name] = (f"{p.name}.block", s.Imm(0))
+            blocks[p.name] = (p.kind.removeprefix("mut ")[4:-1], n)
     for st in _all(f.body):
         if not (isinstance(st, s.VarDecl) and st.init is not None and st.name not in written):
             continue
@@ -188,6 +205,8 @@ class _Derive:
     kinds: dict[str, str]
     blocks: dict[str, tuple[str, s.Expr]] = dataclasses.field(default_factory=dict)
     declared: set[str] = dataclasses.field(default_factory=set)  # the p.block declared so far
+    params: set[str] = dataclasses.field(default_factory=set)  # parameters whose p.block comes at bounds(check)
+    contracts: dict[str, dict[int, s.Expr]] = dataclasses.field(default_factory=dict)
 
     def block(self, body: tuple[s.Stmt, ...], modes: list[str]) -> tuple[s.Stmt, ...]:
         out: list[s.Stmt] = []
@@ -198,14 +217,19 @@ class _Derive:
                 else:
                     modes.append(st.mode)
                 out.append(st)
+                if st.mode == "check":
+                    out += [self.whole(p, st.line) for p in sorted(self.params - self.declared)]
                 continue
             out.append(self.statement(st, modes))
             if isinstance(st, s.VarDecl) and st.name in self.blocks and modes[-1] == "check":
-                elem, size = self.blocks[st.name]
-                whole = s.FnCall("slice", (s.Name(st.name), size))
-                out.append(s.VarDecl(f"{st.name}.block", f"slice<{elem}>", st.line, init=whole))
-                self.declared.add(st.name)
+                out.append(self.whole(st.name, st.line))
         return tuple(out)
+
+    def whole(self, name: str, line: int) -> s.VarDecl:
+        """var p.block: slice<T> = slice(p, n): the block p points to, as a slice."""
+        elem, size = self.blocks[name]
+        self.declared.add(name)
+        return s.VarDecl(f"{name}.block", f"slice<{elem}>", line, init=s.FnCall("slice", (s.Name(name), size)))
 
     def statement(self, st: s.Stmt, modes: list[str]) -> s.Stmt:
         if not dataclasses.is_dataclass(st):
@@ -235,6 +259,10 @@ class _Derive:
             case s.FnCall("slice", (p, n)) if (o := self.of(p)) is not None:
                 a, at = o
                 return s.Range(a, None if at == s.Imm(0) else at, _plus(at, self.expr(n)))  # type: ignore[arg-type]
+            case s.FnCall(fn, args) if fn in self.contracts:  # g(q), g(p: ptr<T> { p.len >= n }): g(&a.ptr[k])
+                held = self.contracts[fn]
+                given = tuple(self.given(x) if i in held else self.expr(x) for i, x in enumerate(args))
+                return dataclasses.replace(e, args=given)  # type: ignore[arg-type]
         if isinstance(e, tuple):
             items = tuple(self.expr(x) for x in e)
             return items if any(x is not y for x, y in zip(items, e, strict=True)) else e
@@ -243,6 +271,17 @@ class _Derive:
             changes = {k: v for k, v in changes.items() if v is not getattr(e, k)}
             return dataclasses.replace(e, **changes) if changes else e
         return e
+
+    def given(self, x: s.Expr) -> s.Expr:
+        """A pointer of known origin given for p: ptr<T> { p.len >= n }, written `&a.ptr[k]` (or a.ptr): the
+        same address, no a[k] test of its own (k == a.len is fine for n == 0), slices.py proves k + n <= a.len."""
+        if not isinstance(x, (s.Name, s.Ref)) or origin(x, self.kinds) is not None:
+            return x  # &a[k], a.ptr: slices.py reads them as they are
+        o = self.of(x)
+        if o is None:
+            return x
+        a, at = o
+        return s.Name(f"{a}.ptr") if at == s.Imm(0) else s.Ref(s.Index(f"{a}.ptr", at, None))
 
     def of(self, p: object) -> Origin | None:
         if isinstance(p, s.Name) and p.ident in self.origins:
@@ -283,6 +322,7 @@ class _Raw:
     types: pointers._Checker
     origins: dict[str, Origin] = dataclasses.field(default_factory=dict)
     marked: frozenset[str] = frozenset()  # the @unsafe functions
+    contracts: dict[str, dict[int, s.Expr]] = dataclasses.field(default_factory=dict)
     seen: list[tuple[int, str]] = dataclasses.field(default_factory=list)
 
     def visit(self, node: object, line: int) -> None:
@@ -296,6 +336,10 @@ class _Raw:
             case s.FnCall("slice", (p, _)) if self.pointer(p) and not self.derived(p):
                 self.seen.append((line, str(node)))
             case s.FnCall(fn) if fn in self.marked:  # @unsafe is catching: its caller writes unsafe too
+                self.seen.append((line, str(node)))
+            case s.FnCall(fn, args) if fn in self.contracts and any(
+                i < len(args) and not self.derived(args[i]) for i in self.contracts[fn]
+            ):  # g(p: ptr<T> { p.len >= n }) given a pointer of unknown origin: nothing proves p.len >= n
                 self.seen.append((line, str(node)))
             case s.Ref(s.Index(base, index) as e) if self.pointer(s.Name(base)) and not _zero(index):
                 self.seen.append((line, f"&{e}"))
@@ -357,20 +401,23 @@ def report(
 def warnings(module: s.Module) -> list[tuple[int, str, s.Function]]:
     """The raw pointer operations outside unsafe in the functions of a file that declares @safety(ptr)."""
     out: dict[tuple[int, str], s.Function] = {}  # an instance of a generic: its lines once
+    contracts = _contracts(module)
     for f in module.functions:
         for line, text in outside(f) if f.safety else []:
-            why = _why(text, f)
+            why = _why(text, f, contracts)
             out.setdefault((line, f"{text} hors de unsafe : {why}, rien ne le vérifie ; écris-le dans unsafe {{ }}"), f)
     return [(line, msg, f) for (line, msg), f in out.items()]
 
 
-def _why(text: str, f: s.Function) -> str:
+def _why(text: str, f: s.Function, contracts: dict[str, dict[int, s.Expr]] | None = None) -> str:
     """Why a raw operation is one, for its warning."""
     if text.startswith("ptr<"):
         return "une adresse faite d'un nombre"
     if text.startswith("slice(") or ".." in text:
         return "une longueur crue sur parole"
     if (call := re.match(r"(\w+)\(", text)) is not None:
+        if contracts and call.group(1) in contracts:
+            return f"{call.group(1)} veut un pointeur de longueur connue (p.len >= n), venu d'une tranche"
         return f"{call.group(1)} est @unsafe"
     return "un ptr<T> ne porte pas de longueur"
 

@@ -4133,6 +4133,42 @@ fn window(h: ptr<Heap>, n: u64, k: u64, m: u64) -> u64 {
 }
 ```
 
+**Un paramètre pointeur de longueur connue** (#696, étape 3) : `p: ptr<T> { p.len >= n }`,
+`n` un paramètre entier non signé (ou une expression de paramètres) jamais réécrit.
+
+- **Dans la fonction**, `p` vient de la tranche `p.block = slice(p, n)`. `p[i]`, `&p[k]` et
+  `slice(&p[k], m)` sont des accès à cette tranche : prouvés ou testés sous `bounds(check)`.
+  Ailleurs, ils ne sont ni prouvés ni testés, comme `a[i]` sur une tranche sous `bounds(off)`,
+  mais ils ne sont plus des opérations brutes.
+- **Chez l'appelant**, l'argument doit venir d'une tranche : `&a[k]`, `a.ptr`, un pointeur
+  d'origine connue, un bloc de taille connue, ou un autre paramètre sous contrat. L'obligation
+  `k + n <= a.len` est alors prouvée par les faits, sinon testée avant l'appel sous
+  `bounds(check)`. Hors de `bounds(check)`, une obligation non prouvée n'est pas testée.
+- **Un pointeur d'origine inconnue** fait de l'appel une opération brute : rien ne prouve
+  `p.len >= n`, il s'écrit dans `unsafe`.
+
+```
+@bounds(check)
+fn total(p: ptr<u64> { p.len >= n }, n: u64) -> u64 {
+    var s: u64 = 0
+    for (var i: u64 = 0; i < n; i += 1) {
+        s += p[i]                       // i < p.block.len prouvé : aucune vérification
+    }
+    return s
+}
+
+@bounds(check)
+fn from(a: slice<u64>, k: u64) -> u64 {
+    if (k <= a.len) {
+        return total(&a[k], a.len - k)  // k + (a.len - k) <= a.len prouvé
+    }
+    return 0
+}
+```
+
+Seule la forme `p.len >= n` (ou `n <= p.len`) est acceptée. `std.mem` l'écrit sur `compare` et
+`find`.
+
 **Contrats des appels externes** (#696). Le code d'un `extern` est hors du programme : on écrit
 son contrat une fois. Ses **préconditions** (paramètres raffinés, `slice<T, n>`) sont prouvées
 chez l'appelant, comme pour toute fonction. Ses **postconditions** (résultat raffiné) sont
@@ -8201,6 +8237,9 @@ src/cpu_lang/
   std.arena, std.task, std.file, std.num, std.sstack, std.str, std.hash et std.utf8 sous
   `@safety(ptr)`, chaque opération brute dans `unsafe` (#696, étape 3)
 - [x] Toute la std sous `@safety(ptr)`, instances de ses génériques comprises (#696, étape 3)
+- [x] Paramètre pointeur de longueur connue `p: ptr<T> { p.len >= n }` : accès prouvés dans la
+  fonction, obligation prouvée ou testée chez l'appelant ; appel brut si l'argument n'a pas
+  d'origine connue (#696, étape 3)
 - [x] `@unsafe` contagieux (un appel est une opération brute), `@trusted("raison")` : opérations
   brutes admises, raison listée par `check` (#696)
 - [x] Sous-tranches `a[lo..hi]` vérifiées sous `bounds(check)` : `hi <= a.len` et `lo <= hi`, prouvés
