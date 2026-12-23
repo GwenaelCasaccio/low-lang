@@ -260,3 +260,47 @@ def test_the_solver_counts_the_copies_and_the_front_end() -> None:
         written = extract.written(best.expr, GOLDEN_COVE)
         assert (best.slots, best.copies) == (written.slots, written.copies), (text, best.expr)
         assert best.cycles >= best.slots / GOLDEN_COVE.issue_width - 1e-9
+
+
+def _block(texts: list[str], k: int = 1, **limits: Any) -> tuple[egraph.EGraph, list[int], extract.BlockExtraction]:
+    g = egraph.EGraph()
+    roots = [g.add_expr(rules.pattern(t).node) for t in texts]
+    g.saturate(ARITH, rounds=6, limit=600)
+    return g, roots, extract.extract_block(g, roots, GOLDEN_COVE, k, **limits)
+
+
+def test_a_block_computes_a_value_two_roots_read_once() -> None:
+    """u = a[i] * 3 and v = a[i] * 3 + y chosen together (#693): v reads u's class, computed
+    once; apart, each root pays for it."""
+    g, (u, v), ex = _block(["a[i] * 3", "a[i] * 3 + y"])
+    (best,) = ex.choices
+    assert g.find(u) in best.shared  # u's value, read by v as well
+    assert g.find(u) in [g.find(kid) for kid in best.nodes[g.find(v)][1]]
+    alone = sum(_extract(t).choices[0].uops for t in ("a[i] * 3", "a[i] * 3 + y"))
+    assert best.uops < alone
+
+
+def test_a_shared_load_is_one_load() -> None:
+    _, _, ex = _block(["a[i] * 3", "a[i] * 6 + y"])
+    best = ex.choices[0]
+    loads = [c for c, n in best.nodes.items() if n[0][0] == "index"]
+    assert len(loads) == 1 and loads[0] in best.shared
+    assert best.shared.index(loads[0]) == 0  # defined before what reads it
+
+
+def test_a_chain_of_the_block_bounds_it() -> None:
+    """x = x * 3 + 1 in a loop, with another root beside it: the chain from x to its root still
+    bounds T, and the explanation names x."""
+    g, roots, _ = _block(["x * 3 + 1", "y + 5"])
+    ex = extract.extract_block(g, roots, GOLDEN_COVE, chains=[("x", roots[0])])
+    (best,) = ex.choices
+    assert best.latency == 2 and best.cycles == 2.0
+    assert "la chaîne portée par x sature" in best.explanation
+
+
+def test_one_root_is_the_extraction_of_an_expression() -> None:
+    for text in ("x * 9", "x * 3 + 1", "(x + y) * (x - y)"):
+        _, _, ex = _block([text])
+        single = _extract(text).choices[0]
+        assert (ex.choices[0].cycles, ex.choices[0].uops) == (single.cycles, single.uops)
+        assert extract.canonical(ex.choices[0].exprs[0]) == extract.canonical(single.expr)

@@ -27,6 +27,10 @@ again after being overwritten); written() counts them in the assembly itself, co
 and the callers keep a form only when it is cheaper as written. aarch64 has three operands: no
 copy.
 
+Several roots at once (extract_block, #693): one chosen node in each root class, the rest of
+the model unchanged. A value two roots read is computed once and counted once, as a basic
+block computes it in a variable (BlockChoice.shared, each after what it reads).
+
 Two more constraints when the caller asks (#682). carried, the variable the value goes back to
 in a loop: d_c >= d_operand + latency of the node chosen, from that variable, and T >= d_root.
 registers: at most R values computed. Each form says what bounds it, the constraints it meets
@@ -40,6 +44,7 @@ from __future__ import annotations
 
 import itertools
 import time
+from collections.abc import Callable
 from dataclasses import dataclass, field
 
 from cpu_lang import egraph
@@ -241,13 +246,106 @@ def extract(
     root. registers: at most that many values computed (each needs a register at some point).
     seconds: the solver's time for all k; past it, the best form found so far, not proven the
     cheapest (Choice.proven), and no more forms."""
+    root = g.find(root)
+    source = _carried(g, carried)
+    chains = [(source, root)] if source is not None else []
+    out = Extraction()
+
+    def make(chosen: dict[int, ENode]) -> Choice:
+        return _choice(g, root, chosen, ua, carried=carried, registers=registers)
+
+    out.choices = _solve(g, [root], ua, k, chains, carried, registers, seconds, make, lambda c: canonical(c.expr), out)
+    return out
+
+
+@dataclass
+class BlockChoice:
+    """The forms of several roots chosen together (a basic block, #693): a value read by two of
+    them is computed once."""
+
+    exprs: list[object]  # the form of each root, as a tree (a shared value written in each)
+    nodes: dict[int, ENode]  # class -> its chosen node
+    shared: list[
+        int
+    ]  # the classes computed once and read twice or more, in an order that defines each before it is read
+    cycles: float
+    uops: int
+    slots: int
+    latency: int | None
+    bounds: tuple[Bound, ...] = ()
+    proven: bool = True
+
+    @property
+    def explanation(self) -> str:
+        return " ; ".join(b.text for b in self.bounds)
+
+
+@dataclass
+class BlockExtraction:
+    choices: list[BlockChoice] = field(default_factory=list)
+    seconds: float = 0.0
+    status: str = ""
+    variables: int = 0
+    constraints: int = 0
+
+
+def extract_block(
+    g: EGraph,
+    roots: list[int],
+    ua: Uarch,
+    k: int = 1,
+    *,
+    chains: list[tuple[str, int]] | None = None,
+    registers: int | None = None,
+    seconds: float = SECONDS,
+) -> BlockExtraction:
+    """The k cheapest sets of forms for these roots, chosen together: egg's model with one chosen
+    node in each root class, the operands and costs shared. chains: (variable, root) pairs, a
+    variable whose value goes from the start of the block to that root and back (a loop): T is
+    at least the latency of each chain."""
+    roots = list(dict.fromkeys(g.find(r) for r in roots))
+    pairs = [(c, g.find(r)) for name, r in chains or () if (c := _carried(g, name)) is not None]
+    out = BlockExtraction()
+
+    def make(chosen: dict[int, ENode]) -> BlockChoice:
+        return _block_choice(g, roots, chosen, ua, chains=pairs, registers=registers)
+
+    def key(c: BlockChoice) -> str:
+        return " ; ".join(canonical(e) for e in c.exprs)
+
+    found = Extraction()
+    out.choices = _solve(g, roots, ua, k, pairs, None, registers, seconds, make, key, found)
+    out.seconds, out.status, out.variables, out.constraints = (
+        found.seconds,
+        found.status,
+        found.variables,
+        found.constraints,
+    )
+    return out
+
+
+def _solve[C: (Choice, BlockChoice)](  # noqa: PLR0917 (the model's terms, each named)
+    g: EGraph,
+    roots: list[int],
+    ua: Uarch,
+    k: int,
+    chains: list[tuple[int, int]],
+    carried: str | None,
+    registers: int | None,
+    seconds: float,
+    make: Callable[[dict[int, ENode]], C],
+    key: Callable[[C], str],
+    out: Extraction,
+) -> list[C]:
+    """The integer program and its k best solutions, each made a choice by make."""
     try:
         import highspy  # noqa: PLC0415  (optional: the solve extra)
     except ImportError:
         raise SolverMissingError from None
     start = time.perf_counter()
-    root = g.find(root)
-    classes = _reachable(g, root)
+    classes: list[int] = []
+    for r in roots:
+        classes += [c for c in _reachable(g, r) if c not in classes]
     order = {c: i for i, c in enumerate(classes)}
     h = highspy.Highs()  # type: ignore[no-untyped-call]
     h.setOptionValue("output_flag", False)
@@ -263,7 +361,9 @@ def extract(
     for i, (c, _, _) in enumerate(nodes):
         by_class[c].append(i)
     rows = 0
-    h.addConstr(sum((x[i] for i in by_class[root]), start=0 * x[0]) == 1)
+    for r in roots:
+        h.addConstr(sum((x[i] for i in by_class[r]), start=0 * x[0]) == 1)
+        rows += 1
     big = len(classes) + 1
     t = [h.addVariable(lb=0, ub=big) for _ in classes]
     for i, (c, n, _) in enumerate(nodes):
@@ -272,10 +372,11 @@ def extract(
             h.addConstr(t[order[c]] - t[order[kid]] + big * (1 - x[i]) >= 1)
             rows += 2
     cycles = h.addVariable(lb=0, ub=highspy.kHighsInf)
-    source = _carried(g, carried)
-    path = _on_path(g, classes, source)
-    if source is not None and root in path:  # T >= d_root, d_c >= d_kid + latency of the node chosen
-        most = sum(max((cost.latency for c2, _, cost in nodes if c2 == c), default=0) for c in classes) + 1
+    most = sum(max((cost.latency for c2, _, cost in nodes if c2 == c), default=0) for c in classes) + 1
+    for source, root in chains:  # T >= d_root, d_c >= d_kid + latency of the node chosen
+        path = _on_path(g, classes, source)
+        if root not in path:
+            continue
         d = {c: h.addVariable(lb=0, ub=0 if c == source else most) for c in path}
         for i, (c, n, cost) in enumerate(nodes):
             if c == source or c not in path:
@@ -303,31 +404,83 @@ def extract(
             rows += 1
     uops = sum((len(cost.uops) * x[i] for i, (_, _, cost) in enumerate(nodes)), start=0 * x[0])
     h.minimize(cycles + 1e-3 * uops + 1e-5 * sum(x, start=0 * x[0]))
-    out = Extraction(variables=len(x) + len(t) + 1, constraints=rows + 1)
+    out.variables, out.constraints = len(x) + len(t) + 1, rows
+    found: list[C] = []
     seen: set[str] = set()
     for _ in range(8 * k):  # forms that differ only by the order of operands count once
         status = h.getModelStatus()
-        found = status == highspy.HighsModelStatus.kTimeLimit and h.getInfo().primal_solution_status == FEASIBLE
-        if status != highspy.HighsModelStatus.kOptimal and not found:
+        late = status == highspy.HighsModelStatus.kTimeLimit and h.getInfo().primal_solution_status == FEASIBLE
+        if status != highspy.HighsModelStatus.kOptimal and not late:
             out.status = out.status or h.modelStatusToString(status)
             break
         out.status = out.status if out.status not in ("", "Optimal") else h.modelStatusToString(status)
         chosen = {c: nodes[i][1] for c in classes for i in by_class[c] if h.val(x[i]) > 0.5}
-        choice = _choice(g, root, chosen, ua, carried=carried, registers=registers)
-        choice.proven = not found
-        if (key := canonical(choice.expr)) not in seen:
-            seen.add(key)
-            out.choices.append(choice)
-        if len(out.choices) >= k:
+        choice = make(chosen)
+        choice.proven = not late
+        if (got := key(choice)) not in seen:
+            seen.add(got)
+            found.append(choice)
+        if len(found) >= k:
             break
         used = [i for i, (c, n, _) in enumerate(nodes) if choice.nodes.get(c) == n]
         h.addConstr(sum((x[i] for i in used), start=0 * x[0]) <= len(used) - 1)  # another form
-        if found or (left := start + seconds - time.perf_counter()) <= 0:
+        if late or (left := start + seconds - time.perf_counter()) <= 0:
             break  # out of time: what was found
         h.setOptionValue("time_limit", left)
         h.run()
     out.seconds = time.perf_counter() - start
-    return out
+    return found
+
+
+def _block_choice(
+    g: EGraph,
+    roots: list[int],
+    chosen: dict[int, ENode],
+    ua: Uarch,
+    *,
+    chains: list[tuple[int, int]],
+    registers: int | None,
+) -> BlockChoice:
+    """The forms of the chosen nodes, the values they share, their cost and its tight bounds."""
+    nodes: dict[int, ENode] = {}
+    reads: dict[int, int] = {}
+    order: list[int] = []  # each class after its operands
+
+    def visit(c: int) -> None:
+        c = g.find(c)
+        reads[c] = reads.get(c, 0) + 1
+        if c in nodes:
+            return
+        nodes[c] = chosen[c]
+        for kid in chosen[c][1]:
+            visit(kid)
+        order.append(c)
+
+    def build(c: int) -> object:
+        n = chosen[g.find(c)]
+        return egraph.to_expr(n[0], [build(kid) for kid in n[1]])
+
+    for r in roots:
+        visit(r)
+    by_node = {c: node_cost(g, n, ua) for c, n in nodes.items()}
+    costs = list(by_node.values())
+    ports, saturated, load = port_pressure(costs)
+
+    def chain(c: int, source: int) -> int | None:
+        if c == source:
+            return 0
+        reached = [got for kid in nodes[c][1] if (got := chain(g.find(kid), source)) is not None]
+        return max(reached) + by_node[c].latency if reached else None
+
+    latencies = [got for source, root in chains if (got := chain(root, source)) is not None]
+    latency = max(latencies) if latencies else None
+    computed = sum(1 for cost in costs if cost.uops)
+    slots = sum(c.slots for c in costs)
+    names = ", ".join(sorted({v for source, _ in chains if (v := _variable(g, source)) is not None}))
+    cycles, bounds = _bounds(ua, ports, saturated, load, latency, computed, names or None, registers, slots)
+    shared = [c for c in order if reads[c] > 1 and nodes[c][1]]  # a leaf (a variable, a constant) is not computed
+    uops = sum(len(c.uops) for c in costs)
+    return BlockChoice([build(r) for r in roots], nodes, shared, cycles, uops, slots, latency, bounds)
 
 
 def tree_costs(e: object, ua: Uarch, carried: str | None = None, *, copies: bool = True) -> list[NodeCost]:
