@@ -121,9 +121,20 @@ def _laid_out(structs: list[s.Struct]) -> list[s.Struct]:
     return [*made.values(), *out]
 
 
+def sized(f: s.Function) -> s.Expr | None:
+    """`-> r: ptr<T> { r.len == n }` (#696): the number of elements its result points to, admitted
+    under @trusted (unsafes.py gives it to the caller's pointer as its origin)."""
+    if f.ret is None or not f.ret.startswith("ptr<") or f.ret_name is None:
+        return None
+    match f.ret_where:
+        case (s.Cond(s.Name(r), "==", size),) if r == f"{f.ret_name}.len":
+            return size
+    return None
+
+
 def _uses_slices(module: s.Module) -> bool:
     for f in [*module.functions, *module.externs]:
-        if elem(f.ret) or f.ret_where or any(elem(p.kind) or p.where for p in f.params):
+        if elem(f.ret) or (f.ret_where and sized(f) is None) or any(elem(p.kind) or p.where for p in f.params):
             return True
     if any(elem(kind) for st in module.structs if not st.params for _, kind in st.fields):
         return True
@@ -265,7 +276,7 @@ class _Fn:
     def body(self) -> tuple[s.Stmt, ...]:
         kinds = (s.Range, s.FnCall, s.BoundsMode, s.Iter)
         held = any(elem(k) for fields_ in self.structs.values() for k in fields_.values())
-        refined = self.refined_vars or self.f.ret_where
+        refined = self.refined_vars or (self.f.ret_where and sized(self.f) is None)
         if not self.slices and not held and not refined and not any(isinstance(n, kinds) for n in _nodes(self.f.body)):
             return self.f.body
         return self.block(self.f.body)
@@ -287,6 +298,8 @@ class _Fn:
             elif isinstance(st, s.VarDecl) and st.init is not None and st.kind in refine.UNSIGNED and rest:
                 copy = s.Cond(s.Name(st.name), "==", st.init, line=st.line)
                 self.facts += self.tested([copy], rest) if not _writes(rest, st.name) else []
+            if rest and (made := self.made(st)) is not None and not _writes(rest, st.name):  # (#696)
+                self.facts += self.tested([s.Cond(s.Name(f"{st.name}.len"), "==", made, line=st.line)], rest)
             if isinstance(st, s.VarDecl) and st.where:  # each write proves it: true to the end of the block
                 self.facts += [self.fact(c) for c in st.where]
             if rest and (got := self.received(st)) is not None:  # var x = find(a): x < a.len
@@ -296,6 +309,17 @@ class _Fn:
                         self.facts.append(f)
         self.drop(depth)
         return tuple(out)
+
+    def made(self, st: Any) -> s.Expr | None:
+        """`var s: slice<T> = slice(p, n)` or `= a[lo..hi]`: its length, n or hi - lo (#696)."""
+        if not (isinstance(st, s.VarDecl) and elem(st.kind) is not None):
+            return None
+        if not (isinstance(st.init, s.Range) or (isinstance(st.init, s.FnCall) and st.init.fn == "slice")):
+            return None
+        with contextlib.suppress(SliceError):
+            length = self.value(st.init, st.line)[1]
+            return length if _plain(length) else None
+        return None
 
     def drop(self, depth: int) -> None:
         """The facts past depth forgotten (their ids may come again)."""
@@ -582,6 +606,17 @@ class _Fn:
             return
         r = self.f.ret_name
         what = f"-> {r}: {{ {' && '.join(map(str, self.f.ret_where))} }}"
+        if self.f.ret is not None and self.f.ret.startswith("ptr<"):  # a block of n elements (#696)
+            if sized(self.f) is None:
+                raise self.error(self.f.line, f"{what} : sur un pointeur, seulement {r}.len == n, ses éléments")
+            if self.f.trusted is None:
+                why = f"{what} : ne se prouve pas, il faut @trusted(\"raison\") devant fn"
+                raise self.error(self.f.line, why)
+            names = {n for c in self.f.ret_where for n in refine.names(c)} - {f"{r}.len"}
+            for name in names:
+                if not self.fixed_name(name, params, f"{what} en dépend"):
+                    raise self.error(self.f.line, f"{what} : {name} n'est ni un paramètre entier ni a.len")
+            return
         if self.f.ret not in refine.UNSIGNED:
             raise self.error(self.f.line, f"{what} : un raffinement porte sur un entier non signé, pas {self.f.ret}")
         if r in params:
@@ -692,7 +727,7 @@ class _Fn:
     def called(self, e: Any, extra: list[refine.Fact]) -> Any:
         """e, each call to a function whose result is refined a fresh name, its facts in extra."""
         match e:
-            case s.FnCall(fn) if (g := self.sigs.get(fn)) is not None and g.ret_where:
+            case s.FnCall(fn) if (g := self.sigs.get(fn)) is not None and g.ret_where and sized(g) is None:
                 name = f"{fn}#r{len(self.fresh)}"
                 self.fresh[name] = g.ret or U64
                 extra += self.result_facts(e, g, s.Name(name))
@@ -706,7 +741,7 @@ class _Fn:
         match st:
             case s.VarDecl(name=name, init=s.FnCall(fn) as call) | s.Assign(s.Name(name), "", s.FnCall(fn) as call):
                 g = self.sigs.get(fn)
-                if g is not None and g.ret_where and len(call.args) == len(g.params):
+                if g is not None and g.ret_where and sized(g) is None and len(call.args) == len(g.params):
                     return name, call, g
         return None
 
@@ -1285,6 +1320,16 @@ def _accesses(node: Any, slices: dict[str, str]) -> list[s.Index]:
 
     visit(node)
     return out
+
+
+def _plain(e: Any) -> bool:
+    """Names, constants, + - *: a length that is a fact on the integers."""
+    match e:
+        case s.Name() | s.Imm():
+            return True
+        case s.BinOp(op, lhs, rhs):
+            return op in ("+", "-", "*") and _plain(lhs) and _plain(rhs)
+    return False
 
 
 def _ranges(node: Any) -> list[s.Range]:

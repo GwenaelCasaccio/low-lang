@@ -28,7 +28,7 @@ from __future__ import annotations
 
 import dataclasses
 
-from cpu_lang import pointers, refine
+from cpu_lang import pointers, refine, slices
 from cpu_lang import syntax as s
 
 
@@ -37,17 +37,19 @@ def mark(module: s.Module) -> s.Module:
     structs = {st.name: dict(st.fields) for st in module.structs}
     results = {f.name: f.ret for f in [*module.functions, *module.externs]}
     outside = {g.name: f"[{g.kind}]" if g.count is not None or g.size is not None else g.kind for g in module.globals}
+    sizes = {g.name: g for g in [*module.functions, *module.externs] if slices.sized(g) is not None}
     functions = []
     for f in module.functions:
         if f.extern:
             functions.append(f)
             continue
         kinds = outside | {p.name: p.kind for p in f.params} | pointers._declared(f.body)
-        origins = _origins(f, kinds)
+        origins, blocks = _origins(f, kinds, sizes)
         found = _Raw(pointers._Checker(structs, results, kinds), origins)
         found.visit(f.body, f.line)
         raw = tuple((line, text, f.unsafe or inside(f, line)) for line, text in dict.fromkeys(found.seen))
-        body = _Derive(origins, kinds).block(f.body, ["off"]) if origins or _inline(f.body, kinds) else f.body
+        derive = _Derive(origins, kinds, blocks)
+        body = derive.block(f.body, ["off"]) if origins or _inline(f.body, kinds) else f.body
         changed = raw or f.raw or body is not f.body
         functions.append(dataclasses.replace(f, raw=raw, body=body) if changed else f)
     return dataclasses.replace(module, functions=functions)
@@ -91,20 +93,54 @@ def _pure(k: object) -> bool:
     return False
 
 
-def _origins(f: s.Function, kinds: dict[str, str]) -> dict[str, Origin]:
+def _origins(
+    f: s.Function, kinds: dict[str, str], sizes: dict[str, s.Function]
+) -> tuple[dict[str, Origin], dict[str, tuple[str, s.Expr]]]:
     """`var p: ptr<T> = &a[k]` (a a slice of T), where p, a and the names of k are never written
-    again: p[i] is a[k + i] (#696, step 2)."""
+    again: p[i] is a[k + i] (#696, step 2). `var p: ptr<T> = alloc_or_exit(T, h, n)`, its result
+    `-> r: ptr<T> { r.len == n }` under @trusted: p comes from the slice p.block = slice(p, n),
+    declared after p under bounds(check) (blocks: p -> (T, n))."""
     written = _written(f.body)
     out: dict[str, Origin] = {}
+    blocks: dict[str, tuple[str, s.Expr]] = {}
     for st in _all(f.body):
-        if isinstance(st, s.VarDecl) and st.init is not None and st.name not in written:
-            found = origin(st.init, kinds)
-            if found is None or st.kind != f"ptr<{found[2]}>":
-                continue
-            a, k, _ = found
-            if a not in written and not ({n.split(".")[0] for n in refine.names(k)} & written):
-                out[st.name] = (a, k)
-    return out
+        if not (isinstance(st, s.VarDecl) and st.init is not None and st.name not in written):
+            continue
+        if isinstance(st.init, s.FnCall) and (g := sizes.get(st.init.fn)) is not None and st.kind == g.ret:
+            size = _given(g, st.init)
+            if size is not None and not ({n.split(".")[0] for n in refine.names(size)} & written):
+                out[st.name] = (f"{st.name}.block", s.Imm(0))
+                blocks[st.name] = (st.kind[4:-1], size)
+            continue
+        found = origin(st.init, kinds)
+        if found is None or st.kind != f"ptr<{found[2]}>":
+            continue
+        a, k, _ = found
+        if a not in written and not ({n.split(".")[0] for n in refine.names(k)} & written):
+            out[st.name] = (a, k)
+    return out, blocks
+
+
+def _given(g: s.Function, call: s.FnCall) -> s.Expr | None:
+    """g's size, `r.len == n`, with the call's arguments in place of g's parameters; None when an
+    argument it needs is not a plain value."""
+    size = slices.sized(g)
+    if size is None or len(call.args) != len(g.params):
+        return None
+    args = {p.name: a for p, a in zip(g.params, call.args, strict=True)}
+
+    def put(e: s.Expr) -> s.Expr | None:
+        match e:
+            case s.Name(name) if name in args:
+                return args[name] if _pure(args[name]) else None
+            case s.Name() | s.Imm():
+                return None if isinstance(e, s.Name) else e
+            case s.BinOp(op, lhs, rhs):
+                x, y = put(lhs), put(rhs)
+                return None if x is None or y is None else s.BinOp(op, x, y)
+        return None
+
+    return put(size)
 
 
 def _written(body: object) -> set[str]:
@@ -147,6 +183,8 @@ class _Derive:
 
     origins: dict[str, Origin]
     kinds: dict[str, str]
+    blocks: dict[str, tuple[str, s.Expr]] = dataclasses.field(default_factory=dict)
+    declared: set[str] = dataclasses.field(default_factory=set)  # the p.block declared so far
 
     def block(self, body: tuple[s.Stmt, ...], modes: list[str]) -> tuple[s.Stmt, ...]:
         out: list[s.Stmt] = []
@@ -159,6 +197,11 @@ class _Derive:
                 out.append(st)
                 continue
             out.append(self.statement(st, modes))
+            if isinstance(st, s.VarDecl) and st.name in self.blocks and modes[-1] == "check":
+                elem, size = self.blocks[st.name]
+                whole = s.FnCall("slice", (s.Name(st.name), size))
+                out.append(s.VarDecl(f"{st.name}.block", f"slice<{elem}>", st.line, init=whole))
+                self.declared.add(st.name)
         return tuple(out)
 
     def statement(self, st: s.Stmt, modes: list[str]) -> s.Stmt:
@@ -180,10 +223,10 @@ class _Derive:
 
     def expr(self, e: object) -> object:
         match e:
-            case s.Index(base, k, fld) if (o := root(base, self.origins, self.kinds)) is not None:
+            case s.Index(base, k, fld) if (o := self.root(base)) is not None:
                 a, at = o
                 return s.Index(a, _plus(at, self.expr(k)), fld)  # type: ignore[arg-type]
-            case s.Range(base, lo, hi) if (o := root(base, self.origins, self.kinds)) is not None and hi is not None:
+            case s.Range(base, lo, hi) if (o := self.root(base)) is not None and hi is not None:
                 a, at = o
                 return s.Range(a, _plus(at, self.expr(lo)), _plus(at, self.expr(hi)))  # type: ignore[arg-type]
             case s.FnCall("slice", (p, n)) if (o := self.of(p)) is not None:
@@ -200,9 +243,22 @@ class _Derive:
 
     def of(self, p: object) -> Origin | None:
         if isinstance(p, s.Name) and p.ident in self.origins:
-            return self.origins[p.ident]
+            return self.usable(p.ident)
+        if isinstance(p, s.Ref) and isinstance(p.target, s.Index) and p.target.field is None:  # &p[k], p known
+            o = self.usable(p.target.base)
+            if o is not None and _pure(p.target.index):
+                return o[0], _plus(o[1], p.target.index)
         found = origin(p, self.kinds)
         return (found[0], found[1]) if found is not None else None
+
+    def root(self, base: str) -> Origin | None:
+        return self.usable(base) if base in self.origins else root(base, {}, self.kinds)
+
+    def usable(self, name: str) -> Origin | None:
+        """p's origin, once the slice it comes from exists here (p.block: declared after p)."""
+        if name not in self.origins or (name in self.blocks and name not in self.declared):
+            return None
+        return self.origins[name]
 
 
 def _stmts(x: tuple[object, ...]) -> bool:
@@ -250,6 +306,8 @@ class _Raw:
 
     def derived(self, p: object) -> bool:
         """p comes from a slice: a pointer of known origin, or &a[k] written there."""
+        if isinstance(p, s.Ref) and isinstance(p.target, s.Index) and p.target.base in self.origins:
+            return True  # &p[k], p of known origin
         return (isinstance(p, s.Name) and p.ident in self.origins) or origin(p, self.types.kinds) is not None
 
     def pointer(self, e: object) -> bool:
