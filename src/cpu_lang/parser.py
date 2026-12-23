@@ -800,7 +800,7 @@ class _ToSyntax(Transformer[Token, s.Module]):
 
         name, kind, pred = ch
         conds = _refinement(f"-> {name}:", pred, meta)
-        if not any(str(name) in refine.names(c) for c in conds):
+        if not any(str(name) in {n.removesuffix(".len") for n in refine.names(c)} for c in conds):  # r.len: #696
             raise ParseError(f"-> {name}: {{ {pred} }} : la condition ne parle pas de {name}", meta.line, meta.column)
         return _RetType(str(kind) if kind is not None else "u64", tuple(conds), str(name))
 
