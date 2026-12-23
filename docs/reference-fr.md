@@ -2327,7 +2327,8 @@ $ cpu-lang advise examples/advise.cl
     aucune écriture de la boucle qui puisse l'atteindre (`alias.py` : chaque pointeur écrit
     répond `non`) et aucun appel qui pourrait écrire : lu une fois, avant. Toutes les
     lectures invariantes d'une boucle partent ensemble (une seule, l'autre restant, ne
-    gagnerait rien). **Sûre** si c'est prouvé : deux objets distincts, un tableau local, une
+    gagnerait rien). Un store par une variable pointeur locale répond par ce qu'elle vise
+    (`alias.points_to`, #690). **Sûre** si c'est prouvé : deux objets distincts, un tableau local, une
     boucle sans écriture, et une boucle `do { } while` (elle tourne au moins une fois).
     **Hypothèse** sinon : `noalias`, ou des types d'éléments distincts (`ptr<Params>`
     et `ptr<u32>` : rien dans le langage n'empêche qu'ils se recouvrent), ou un `while` (la
@@ -2444,6 +2445,667 @@ $ cpu-lang advise examples/advise.cl
   en est sur chaque cœur.
   Ce cas a révélé deux défauts du modèle, corrigés (voir « Accès en rafales » plus bas). Avant
   eux, le modèle croyait la version de 16 octets 1,8 fois plus lente, sur les deux cœurs.
+
+#### Les réécritures écrites en règles (#679)
+
+Quatre réécritures d'`advise` ne sont plus écrites en Python mais en règles : l'invariant, la
+réduction de force (avec la LFTR), la table de constantes et la lecture répétée. Leurs règles sont dans
+`src/cpu_lang/advise.rules`, la grammaire dans `rules.lark`, le moteur dans `rules.py`. Une
+règle est une requête qui lie des **métavariables** (des noms en majuscules), puis un ou
+plusieurs blocs `rewrite`, chacun une réécriture du source :
+
+```
+rule invariant
+    kind "invariant"
+    each F from functions() where not overflow_check(F) and not takes_address(F)
+    each L from loops(F)
+    let W = writes(L) where W is not None
+    each S from simple(loop_body(L)) where alone(S)
+    each E from value(S) maximal isa(E, BinOp, Convert) and invariant(E, F, W) where ...
+    group collect S
+    let INV = fresh(F, "inv")
+    title f"sortir {E} de la boucle ligne {L.line} (calculé une fois, avant)"
+    rewrite
+        insert before L `var INV: K = E`
+        replace `E` by `INV` in S
+end
+```
+
+- **La requête** : `each X from …` donne une liaison par élément ; `maximal P` prend les plus
+  grands nœuds de l'arbre pour lesquels `P` tient ; `matching `I * C` | `C * I`` filtre par des
+  **motifs écrits en cpu-lang**, lus par le parseur du langage, essayés dans l'ordre (une
+  métavariable libre est liée par le motif, une métavariable liée doit être égale) ; `every X
+  from … matching … collect C` exige que tous les éléments correspondent, les autres
+  métavariables unifiées entre eux (le même `T` dans chaque bras d'un `match`) ; `group collect
+  S` réunit les liaisons qui ne diffèrent que par `S` ; `order` les trie.
+- **Les motifs de chemin** (`along`, le `...` de Coccinelle) : des instructions qui se suivent
+  dans un bloc. `_` est n'importe quelle instruction, `when` la condition de chaque instruction
+  prise (`X` dans l'expression), `...` autant d'instructions que sa condition le permet, `?` un
+  pas facultatif, `||` une autre forme. Comme une expression régulière : le premier départ à
+  gauche, `...` le plus long possible, la recherche suivante après la fin de la précédente. La
+  lecture répétée s'écrit ainsi : la première lecture de `a[i]`, puis tout ce qui ne change pas
+  `a[i]`, puis peut-être une dernière lecture (celle qui écrit la mémoire ou `i`) :
+
+  ```
+  each RUN from L.body along `_` when READS(X) and not KEEPS(X) || `_` when READS(X) and KEEPS(X) ... when KEEPS(X) `_` when READS(X) ?
+  ```
+
+  Sur un bloc, le chemin reste dans le bloc : un `if` ou une boucle compte pour une
+  instruction, ses branches ne sont pas suivies.
+- **Le graphe de flot** (`flow(F)`, `cfg.py`) : le même motif sur le graphe de la fonction suit
+  les deux côtés d'un `if`, les bras d'un `match`, revient au test d'une boucle, sort par
+  `break`, repart par `continue`. Un nœud est une instruction simple ou le test d'une
+  instruction composée (la condition d'un `if` ou d'une boucle, la valeur d'un `match`) ; `X`
+  est ce qui s'y exécute. Il y a une liaison par chemin qui correspond, depuis chaque nœud, et
+  `R` est la suite des instructions prises par les pas (pas celles d'un `...`). La portée des
+  écritures (quelle écriture d'une variable une lecture peut voir) s'écrit ainsi :
+
+  ```
+  each R from flow(F) along `_` when X is D ... when V not in writes(X) `_` when V in reads(X)
+  ```
+
+  Comparée à `dataflow.py`, elle donne les mêmes paires sur les 64 fichiers des exemples, des
+  bancs et de la std où les deux s'appliquent. Le code brut, `goto`, `defer` et les boucles
+  d'un générateur ne donnent pas de graphe (`None`) ; le corps d'un `scope` ou d'un `sstack`
+  est suivi comme un bloc.
+- **Les conditions et les valeurs** (`where`, `let`, `title`, `assume`) sont des expressions
+  Python, comme les règles de script de Coccinelle, avec les prédicats nommés d'advise
+  (`alone`, `invariant`, `writes`, `induction`, `fresh`…, dans `advise._library`).
+- **Les modifications** : `insert before X` / `insert at LIGNE [indent X]` ajoutent des lignes,
+  `replace `p` by `t` in S` remplace un nœud dans chaque instruction `S` et la réimprime
+  (`replace value` dans la valeur seulement, pas dans ce que l'instruction écrit),
+  `replace line` et `replace span A to B` remplacent des lignes. Une ligne modèle est du texte
+  où une métavariable liée vaut son impression et `{expr}` la valeur de l'expression ; une
+  métavariable liée à une liste répète la ligne une fois par élément.
+
+Les règles décident seulement de ce qui se réécrit : le coût est toujours celui du
+simulateur, et la vérification celle d'advise. Les quatre règles donnent exactement ce que
+donnait le code Python, dans le même ordre (titres, texte réécrit, lignes ajoutées et retirées, hypothèses),
+comparé sur les exemples, les bancs, la std et les sources des tests.
+
+**Bilan** (critère de #679) : pour les trois premières, 263 lignes de Python spécifique
+deviennent 84 lignes de règles (−68 %), plus 65 lignes de prédicats, 11 de `_induction`
+(inchangée) et 18 de raccordement, soit 178 lignes (−32 %). La lecture répétée, avec les motifs
+de chemin : 57 lignes deviennent 17 lignes de règle, plus 7 de prédicats et 4 de raccordement,
+soit 28 (−51 %). Le moteur et sa grammaire coûtent 752 lignes une fois pour toutes. Le temps
+d'advise ne change pas (0,49 s contre 0,45 s pour les trois premières sur 78 fichiers). Les conditions difficiles (la LFTR) restent
+des expressions Python : ce qui devient déclaratif, c'est la structure (requête, motifs,
+modifications), pas la logique des conditions.
+
+#### Les analyses écrites en Datalog (#680)
+
+Les conditions des réécritures viennent d'analyses qui calculaient chacune leur point fixe à la
+main. Deux d'entre elles sont maintenant des règles Datalog, que lit un petit moteur
+(`datalog.py`) : `dataflow.py` (quelle écriture d'une variable une lecture peut voir) et la
+partie point fixe d'`effects.py` (ce que fait une fonction avec ce qu'elle appelle).
+
+```
+% dataflow.py : ce qui arrive à un point du programme
+reach_in(M, D) :- edge(N, M), def(N, D, _).
+reach_in(M, D) :- reach_in(N, D), var(D, V), !kills(N, V), edge(N, M).
+kills(N, V) :- def(N, _, V).
+reaching(U, D) :- use(N, U, V), var(D, V), reach_in(N, D).
+
+% effects.py : ce qu'une fonction peut faire, avec ce qu'elle exécute
+runs(F, G) :- calls(F, G).
+runs(F, H) :- runs(F, G), defined(G), calls(G, H).
+may(F, K) :- local(F, K).
+may(F, K) :- runs(F, G), local(G, K).
+may(F, opaque) :- runs(F, G), !defined(G).
+```
+
+Le Python ne fait plus que tirer les faits de l'arbre : pour `dataflow`, les points du
+programme (une instruction, un test, la tête d'une boucle) et leurs arêtes, ce que chaque point
+écrit (`def`) et lit (`use`) ; pour `effects`, les appels et les effets propres de chaque
+fonction (`effects.of`, une lecture de l'arbre sans point fixe, ne change pas).
+
+- **Le langage** : une variable commence par une majuscule, `_` est n'importe quelle valeur,
+  une constante est un entier, une chaîne ou un mot en minuscules (`opaque`). Le corps d'une
+  règle a des atomes, des atomes niés (`!kills(N, V)`) et des comparaisons (`=`, `!=`, `<`,
+  `<=`). `%` commence un commentaire.
+- **Ce qui est vérifié à la lecture** : chaque variable de la tête, d'une négation ou d'une
+  comparaison est liée par un atome positif ; aucune relation ne dépend de sa propre négation
+  (la négation est stratifiée) ; une relation a toujours le même nombre d'arguments.
+- **L'évaluation** : strate par strate, semi-naïve (chaque tour joint un atome sur ce que le
+  tour précédent a trouvé, les autres sur tout ce qui est connu), avec un index sur les
+  colonnes déjà liées. Chaque règle est compilée une fois en plans, un par atome récursif.
+  L'ordre des atomes du corps est celui de la jointure : c'est à l'auteur de la règle de
+  mettre d'abord ce qui lie le plus.
+
+**Les requêtes des règles de réécriture** : un fichier de règles peut contenir des programmes
+Datalog, `datalog NOM ... end`, que ses règles interrogent avec `ask(NOM, faits)` ; la réponse
+se lit `Q("relation", A, B)`. Un nœud de l'arbre y est son identité, un entier ou une chaîne
+lui-même ; chaque jeu de faits n'est évalué qu'une fois. Dans `advise.rules`, l'invariance
+d'une expression dans une boucle est une requête, sur les faits que tire `advise._library`
+(`invariance(F)` : les expressions de la fonction, ses boucles et ce que chacune écrit, ses
+variables scalaires) :
+
+```
+datalog invariance
+    invariant(L, E) :- loop(L), imm(E).
+    invariant(L, E) :- loop(L), name(E, X), scalar(X), !written(L, X).
+    invariant(L, E) :- binop(E, Op, A, B), pure(Op), invariant(L, A), invariant(L, B).
+    invariant(L, E) :- convert(E, A), invariant(L, A).
+end
+
+rule invariant
+    ...
+    let Q = ask("invariance", invariance(F))
+    each E from value(S) maximal isa(E, BinOp, Convert) and Q("invariant", L, E) where ...
+```
+
+Les trois règles qui s'en servent (l'invariant, la réduction de force, la LFTR) donnent les
+mêmes réécritures qu'avant.
+
+**Les autres analyses** : la propagation des remises à zéro d'arène (`regions._resets` : les
+paramètres `ptr<Arena>` qu'une fonction remet à zéro, elle-même ou par ce qu'elle appelle) est
+aussi en Datalog, mêmes résultats sur tout le corpus. Le reste ne s'y prête pas, ou n'y gagne
+rien :
+
+- `alias.py` n'a pas de point fixe : c'est une liste de cas dans l'ordre, chacun avec sa raison.
+  En Datalog, il faudrait coder l'ordre par des négations, sans rien gagner. Ce que Datalog
+  apporte, c'est l'analyse de pointeurs des variables locales (Andersen, plus bas, #690) ;
+- `intervals.py` calcule sur des intervalles, avec de l'arithmétique et un élargissement
+  (widening) : hors du Datalog simple, qui ne connaît que des ensembles finis de faits (il
+  faudrait des treillis, comme Flix ou Ascent) ;
+- `owns.py` et le corps de `regions.py` vérifient en un seul parcours structuré, sans point
+  fixe : les deux côtés d'un `if` doivent s'accorder, une boucle ne consomme pas ce qui est
+  déclaré avant elle. Les messages d'erreur (la ligne, la cause) viennent de ce parcours.
+
+#### Où visent les pointeurs locaux : Andersen en Datalog (#690)
+
+`alias.may_alias` répondait « peut » dès qu'un des deux pointeurs était une variable pointeur
+locale. `alias.points_to` calcule maintenant les objets que chaque variable d'une fonction peut
+viser : une analyse d'Andersen, dans la fonction, sans modèle du tas. Chaque définition que
+`dataflow.py` liste donne des faits, et quatre règles les ferment :
+
+```
+pts(V, O) :- addr(V, O).              p = &b[i], p = b (un tableau, un paramètre : lui-même)
+pts(V, O) :- copy(V, W), pts(W, O).   p = q, p += n, p = ptr<u8>(u64(q) + n), x = u64(q)
+unknown(V) :- opaque(V).              chargé, rendu par un appel, adresse donnée, code brut
+unknown(V) :- copy(V, W), unknown(W).
+```
+
+- **Un entier ajouté à une adresse est un décalage** : il garde l'objet du pointeur, comme la
+  provenance de C (`ptr<u8>(u64(a) + n)` vise `a`, quel que soit `n`). Sans pointeur, une
+  expression transmet les objets de ses noms (`x = u64(b)`, puis `ptr<u64>(x + 8)` vise `b`) ;
+  si elle charge ou appelle aussi, elle est opaque.
+- **Sûre ailleurs** : un pointeur chargé de la mémoire, rendu par un appel, un paramètre entier
+  converti en adresse, une variable dont l'adresse est donnée (`g(&p)`), une fonction avec du
+  code brut : « n'importe où », la réponse d'avant. Les définitions sont toutes prises, sans
+  ordre (`t = &G[0]` puis, dans un `if`, `t = &T[i]` : `t` vise `G` et `T`).
+- **Les règles d'avant passent d'abord** ; l'analyse ne fait que remplacer un « peut ». La
+  réponse nomme ce qui est visé : « p ne vise que buf : buf : un tableau local, né après
+  l'appel : aucun paramètre ne l'atteint ».
+
+Sur `examples/`, `bench/` et la std (7 069 fonctions, 296 855 paires de bases) : 587 réponses
+passent de « peut » à « non », aucune autre ne change ; 42 s pour toutes les paires.
+
+**Dans advise**, la lecture invariante ne s'arrête plus à une fonction qui prend l'adresse d'un
+élément (`&buf[0]`) : seule celle d'une variable (`&x`) l'arrête encore, un store pouvant la
+réécrire. Ainsi :
+
+```
+var p: ptr<u64> = &buf[0]
+while (i < n) {
+    var x: u64 = a[i] * c[0] + c[1]     →  c[0], c[1] lus une fois, avant la boucle
+    p[i & 63] = x                          (p ne vise que buf : un tableau local, ...)
+```
+
+**Vérification** (critère de #680) : les mêmes définitions, lectures et portées que l'ancien
+`dataflow.py`, et les mêmes résumés que l'ancien `function_effects`, pour les 27 932 fonctions
+des exemples, des bancs, de la std et des sources des tests (chacune lue avec et sans les passes
+d'expansion). Le temps des deux analyses sur la std passe de 0,78 s à 1,1 s (×1,4, pour un
+budget de ×2).
+
+#### L'e-graph : toutes les formes à la fois (#681)
+
+Appliquer les réécritures une à une pose la question de leur ordre. Un e-graph (`egraph.py`,
+à la manière d'egg) les applique toutes et garde chaque forme équivalente, dans des classes de
+valeurs égales ; reste à choisir la moins coûteuse (l'extraction).
+
+Les égalités s'écrivent dans un fichier de règles, entre accents graves comme les motifs :
+`p => q` (q peut remplacer p), `p <=> q` (dans les deux sens). Celles d'`advise.rules` :
+
+```
+equalities arith
+    `A + B` <=> `B + A`
+    `(A + B) + C` <=> `A + (B + C)`
+    `A * (B + C)` <=> `A * B + A * C`
+    `A * 8` <=> `A << 3`
+    `A * 9` <=> `(A << 3) + A`
+    `A * 1` => `A`
+    ...
+end
+```
+
+- **Un nœud** est une opération (`+ - * & | ^ << >>`, une constante, une variable, une lecture
+  `a[i]`, une conversion) et les classes de ses opérandes. Le reste (un appel, une atomique)
+  est une feuille, gardée entière.
+- **La congruence** : deux nœuds de même opération sur des classes égales sont dans la même
+  classe, rétablie après chaque tour d'unions.
+- **La saturation** : à chaque tour, toutes les égalités sont cherchées dans tout le graphe,
+  puis appliquées ; elle s'arrête quand un tour n'ajoute rien, ou après 8 tours ou 4 000 nœuds.
+  Les constantes se replient tant qu'elles restent dans 0..127 (la même valeur dans tous les
+  types entiers).
+- **Refusé à la lecture** : une métavariable d'un seul côté, un côté qui n'est qu'une
+  métavariable (il s'appliquerait partout), une opération que l'e-graph ne connaît pas.
+- **Prouvé** : les égalités valent sur les entiers qui reviennent à zéro (overflow(wrap), les
+  non signés) ; `tests/test_egraph.py` prouve chacune avec Z3 sur 8, 32 et 64 bits. Une
+  fonction sous `overflow(check)` ne s'en sert pas : une multiplication qui y piège ne piège
+  plus une fois décalée.
+
+#### L'extraction : la forme la moins coûteuse, en nombres entiers (#681)
+
+`extract.py` choisit dans l'e-graph la forme la moins coûteuse d'une classe, par programmation
+linéaire en nombres entiers (la formulation d'egg) : une variable binaire par nœud, un nœud
+choisi dans la classe racine, chaque opérande d'un nœud choisi a un nœud choisi, et pas de cycle
+(un ordre sur les classes). Un opérande partagé compte une fois.
+
+**Le coût** est celui des ports, comme `port_bound` : chaque nœud compte les uops de
+l'instruction qu'il devient, telles que le simulateur les voit (`uarch.costs.lookup` : mesuré
+par uops.info d'abord, la table du cœur sinon), un chargement sur les ports de chargement ; le
+solveur minimise T, les cycles que les ports demandent par évaluation :
+
+```
+T >= (uops dont tous les ports sont dans S) / |S|     pour chaque union S des ports des nœuds
+```
+
+(les unions suffisent : un ensemble qui n'en est pas une ne donne pas plus que l'union des
+ensembles qu'il contient). À égalité, moins d'uops, puis moins de nœuds. Les k meilleures formes
+viennent de résolutions suivantes, la précédente exclue ; deux formes qui ne diffèrent que par
+l'ordre des opérandes comptent pour une.
+
+```
+x * 9      Golden Cove : (x << 3) + x    0,5 cycle, ports 0 et 6 (imul : port 1 seul, 1 cycle)
+           Gracemont   : x * 9           0,5 cycle (imul sur deux ports, une uop de moins)
+```
+
+Ce coût est approché : une forme n'est pas un ordonnancement, ni une allocation de registres ; le
+simulateur juge ensuite les meilleures, comme il juge toute réécriture d'advise.
+
+**Le front-end et les copies** (#691). Golden Cove élimine au renommage `mov r, r` et
+`add r, imm8` : aucun port, mais une place parmi les 6 instructions renommées par cycle. Et
+l'arithmétique x86 a deux opérandes : `t = x + y` est `mov t, x ; add t, y` quand x est encore lu
+ensuite. Le modèle a donc une contrainte de plus :
+
+```
+T >= (instructions, copies comprises) / largeur du renommage      (6 Golden Cove, 5 Gracemont et N2)
+```
+
+- **Pour le solveur**, les copies sont exactes (#694), sans produit de variables. La chaîne
+  gauche d'une valeur, ce que l'instruction calcule dans son registre, descend par les opérandes
+  gauches (`8 * x` est `shl x, 3` : par la droite). Une variable au bas d'une chaîne est copiée,
+  sauf si c'est la destination même (`x = x * 3 + 1` : `imul x, x, 3` sur place). La destination
+  relue après que son registre est écrit (`x = (x << 1) + x`) fait calculer la valeur à côté,
+  puis la recopier (deux copies), sauf si le nœud du haut ajoute une constante :
+  `lea x, [t + 1]`. Dans `x = x + (...)`, le côté droit est calculé d'abord, puis `add x, t`.
+  `v ± k` ne copie jamais (`add v, k` sur place, sinon `lea t, [v + k]`, que `folds.py` replie),
+  `x & 0xff` est `movzx`, `(x >> k) & m` est `rorx` puis `and`. Des variables 0/1 par
+  destination le disent au solveur : « ce nœud est sur la chaîne de x » (bornée des deux
+  côtés), « cette classe est calculée après que x est écrit » (bornée par le bas).
+  `extract.copies_of` dit la même chose d'une forme écrite. Sur 870 formes tirées au hasard,
+  compilées seules, il compte les `mov r, r` de l'assembleur, à chaque fois.
+- **Telle qu'écrite** (`extract.written`, qui départage les formes du solveur dans advise et
+  dans `@opt(extract)`), la forme est compilée dans une boucle, ses variables en `u64` et ses
+  tableaux en `ptr<u64>` (5 ms) : ses instructions et ses `mov r, r` sont ceux de
+  l'assembleur, replis et chargements en opérande mémoire compris. Une forme qui ne se compile
+  pas ainsi (un autre type) garde le compte de `copies_of`.
+- aarch64 a trois opérandes : aucune copie, une instruction par nœud.
+
+```
+x + x + x + 1, Golden Cove, rien de porté : 3 additions sur 5 ports (0,6 cycle), mais 4
+instructions avec la copie pour 6 renommées par cycle : « le renommage sature : 4 instructions
+pour 6 par cycle », 0,667 cycle
+```
+
+**Le solveur** est HiGHS, par l'extra optionnel `solve` (#38) : `uv sync --extra solve`. Sans
+lui, l'extraction le dit (« l'extraction demande un solveur ») et ne fait rien. Il est aussi dans
+le groupe `dev`, pour que la CI teste l'extraction.
+
+**Dans advise** (la règle `extraction` d'`advise.rules`) : chaque calcul entier d'une boucle (une
+affectation seule sur sa ligne, des entiers seulement, hors `overflow(check)`) entre dans un
+e-graph, saturé par les égalités `arith` (6 tours, 600 nœuds au plus) ; l'extraction donne ses six
+meilleures formes, recomptées telles qu'elles s'écrivent (un opérande écrit deux fois est calculé
+deux fois : `a[i] + a[i]`, deux chargements) ; les trois moins chères que l'original passent au
+simulateur et à la vérification, comme toute réécriture. Les instructions identiques d'une boucle
+sont réécrites ensemble. L'e-graph et le modèle sont construits dans le même ordre à chaque
+exécution (pas celui du hachage) : les mêmes formes sortent, dans le même ordre. Une affectation
+qui relit sa cible (`x = x * 3 + 1`) porte une chaîne d'un tour à l'autre : sa latence entre
+dans le coût (voir plus bas). Le titre dit le coût avant et après, ce qui le limite (la
+contrainte serrée), et le temps du solveur :
+
+```
+x * 3 + 1 → x + (x + 1 + x) : 3 → 2 cycles par évaluation, 1 → 2 uops (avant, la chaîne portée
+par x sature : 3 cycles de latence par évaluation ; après, la chaîne portée par x sature : 2 cycles
+de latence par évaluation ; solveur 2784 ms) (10 lignes)
+```
+
+La forme est écrite avec son groupement (`rules` écrit la valeur d'un `replace value` par
+`extract.exact`) : `x + (x + 1 + x)` relu sans ses parenthèses serait `((x + x) + 1) + x`, la
+même valeur, mais calculée à côté puis recopiée, deux copies de plus par ligne (#694).
+
+#### Le choix du solveur expliqué : la contrainte serrée (#682)
+
+Un choix fait par un solveur n'est acceptable que s'il dit pourquoi. Chaque forme extraite porte
+ses contraintes serrées (`Choice.bounds`), celles qu'elle atteint sans marge : ce qui fixe T.
+Quatre sortes :
+
+| contrainte | dans le modèle | l'explication |
+|---|---|---|
+| ports | T ≥ uops sur S / \|S\| pour chaque union S | « le port p1 sature : 1 uop par évaluation » |
+| dépendance | T ≥ d_racine ; d_c ≥ d_opérande + latence du nœud choisi, depuis la variable portée | « la chaîne portée par x sature : 2 cycles de latence par évaluation » |
+| registres | valeurs calculées ≤ R | « les registres saturent : 3 valeurs calculées pour 3 registres » |
+| renommage | T ≥ instructions / largeur (#691) | « le renommage sature : 3 instructions pour 6 par cycle » |
+
+La dépendance n'existe que si l'appelant nomme la variable portée (`carried`) : advise le fait
+pour une affectation qui relit sa cible. Les registres, si l'appelant donne R (`registers`) :
+chaque valeur calculée occupe un registre à un moment, c'est une borne, pas une allocation. Un
+programme en nombres entiers n'a pas de dual à lire : les contraintes serrées sont recalculées
+sur la forme choisie (le certificat de la solution), les termes du coût égaux à T. Les
+registres sont dits saturés quand la forme en prend autant que permis : ils ont pu écarter une
+forme moins chère (`x * 3 + y * 5` avec 3 registres garde ses deux `imul`, 2 cycles ; avec 5,
+les décalages passent, 1 cycle).
+
+Les coûts sont ceux de la cible : `mul`, `lsl`, `orr`, `eor` sur aarch64 ; une constante qui ne
+peut pas être l'immédiat de l'instruction (à gauche, ou 9 pour `mul` d'aarch64, ou un masque qui
+n'est pas une suite de uns pour `and`) coûte un `mov` de plus, hors de la chaîne. Golden Cove
+élimine `add r64, imm8` au renommage : aucun port, aucune latence, comme dans le simulateur.
+
+**Jamais en silence.** Le solveur ne décide que dans `advise`, ou à la compilation là où le
+source le demande, par la passe `@opt(extract)` (`optextract.py`), avant une fonction ou une
+boucle. Chaque calcul entier de la portée (une affectation ou une déclaration, des opérations
+que l'e-graph connaît, des entiers, pas sous `overflow(check)`) prend sa forme la moins coûteuse
+telle qu'elle s'écrit, ou reste s'il l'est déjà. Une affectation qui relit sa cible dans une
+boucle porte sa chaîne. Ce qui est choisi, et la contrainte qui le borne, est un commentaire de
+la fonction dans l'assembleur (`#` sur x86, `//` sur aarch64) et dans `--passes` :
+
+```
+    # @opt(extract) ligne 7 : x * 3 + 1 → x + (x + 1 + x) (la chaîne portée par x sature : 2 cycles de latence par évaluation ; figé dans t.choices)
+    # @opt(extract) ligne 9 : x * 9 → (x << 3) + x (les ports p0, p6 saturent : 1 uop pour 2 ports, 0.5 cycle par évaluation ; le renommage sature : 3 instructions pour 6 par cycle ; figé dans t.choices)
+    # @opt(extract) ligne 3 : x + y gardée (les ports p0, p1, p5, p6, p10 saturent : ... ; figé dans t.choices)
+```
+
+Les formes sont écrites avec leur groupement (`x + (x + (x + 1))` reste lui-même, là où
+l'affichage habituel dirait `x + x + x + 1`) : la même valeur, mais pas la même chaîne. Sans `@opt(extract)`, le
+solveur n'intervient pas : l'assembleur est celui de toujours.
+
+**Figé.** Le choix est écrit dans `X.choices`, à côté du source (comme `X.profile`, #550), et
+relu ensuite : `cpu-lang asm`, `build`, `sim`, `test` le lisent avant de demander au solveur.
+Un fichier JSON trié, une section par cible et par cœur, une entrée par calcul (son texte et la
+variable qu'il porte) :
+
+```json
+{
+ "x86_64 golden_cove": {
+  "x * 3 + 1 | x": {
+   "form": "x + (x + 1 + x)",
+   "why": "la chaîne portée par x sature : 2 cycles de latence par évaluation"
+  },
+  "x * 9 | ": {
+   "form": "(x << 3) + x",
+   "why": "les ports p0, p6 saturent : 1 uop pour 2 ports, 0.5 cycle par évaluation ; le renommage sature : 3 instructions pour 6 par cycle"
+  }
+ }
+}
+```
+
+- Le fichier l'emporte sur le solveur : une fois écrit, le choix ne bouge plus, même si HiGHS
+  change de version, trouve un autre optimum à égalité, ou manque de temps. Avec ou sans
+  solveur installé, le même assembleur, octet pour octet (testé sur les deux cibles).
+- Le compilateur relit chaque forme depuis son texte, que le solveur vienne de la choisir ou
+  non : le même arbre, donc le même code, dès la première compilation.
+- Une forme relue est vérifiée sans solveur : l'e-graph du calcul, saturé par les mêmes
+  égalités, doit la contenir. Une forme écrite à la main que les égalités ne prouvent pas, ou
+  qui ne se lit pas, est une erreur qui nomme l'entrée à retirer.
+- Pour choisir à nouveau : retirer l'entrée, ou le fichier. Une entrée que plus rien ne lit
+  reste, sans effet.
+- Le fichier se versionne avec le source. Sans fichier ni solveur, `@opt(extract)` est une
+  erreur qui propose l'un ou l'autre. Un source compilé sans chemin (depuis une chaîne) n'a pas
+  de fichier : le solveur décide à chaque fois, et la note ne dit pas « figé ».
+
+Le solveur a 10 secondes par extraction (`seconds`) : au-delà, la meilleure forme trouvée, non
+prouvée optimale (`Choice.proven`), et le titre le dit (« limite de temps : la meilleure
+trouvée »). Le résultat dépend alors du temps de la machine : c'est ce que le choix figé règle
+(ci-dessus).
+
+#### L'extraction d'un bloc de base (#693)
+
+L'extraction prend chaque affectation seule. `blockextract.py` prend un bloc de base : une suite
+d'affectations entières d'un seul type, sans saut entre elles (`v = e`, `var v: T = e`,
+`v op= e`, `p[i] = e`), au moins deux. Ce que deux lignes partagent n'est alors calculé qu'une
+fois :
+
+```
+var u: u64 = a[i] * 3                    s = y + a[i] * 6 + s
+var v: u64 = a[i] * 3 + y        →       i += 1
+s += u + v                               (u et v ne sont lus nulle part ailleurs)
+i += 1
+```
+
+**L'e-graph du bloc.** Chaque expression du bloc entre dans un seul e-graph :
+
+- les définitions sont renommées comme en SSA : une lecture de v est la classe de sa dernière
+  définition dans le bloc, ou la variable elle-même (sa valeur à l'entrée) avant toute
+  définition ;
+- un chargement est versionné par les écritures qui le précèdent : après `b[i] = x`, une lecture
+  de `a[i]` est un autre nœud (`a@1[i]`) si `alias.may_alias` ne sépare pas `a` de `b` (#690),
+  jamais confondu avec les lectures d'avant ;
+- les racines sont les variables écrites dans le bloc et encore lues après lui (déclarées hors
+  du bloc, ou lues ailleurs dans la fonction), et les écritures en mémoire (leur indice, leur
+  valeur).
+
+L'e-graph est saturé par les égalités `arith` (6 tours, 1 200 nœuds au plus), puis
+`extract.extract_block` choisit un nœud dans chaque classe racine à la fois : le modèle d'egg avec
+plusieurs racines, coûts et opérandes partagés. Une valeur lue par deux racines est comptée une
+fois (`BlockChoice.shared`).
+
+**Réécrit.** Le choix redevient des instructions :
+
+- une variable (`var t0: u64 = ...`) par valeur partagée, avant sa première lecture ;
+- les racines dans un ordre qui garde le sens : une lecture de l'ancienne valeur de v avant que
+  v soit écrit, un chargement entre les écritures qui l'encadrent, les écritures dans leur
+  ordre ;
+- quand l'ancienne valeur d'une variable est encore lue après qu'elle est écrite, elle est
+  d'abord sauvée (`x = y * 3 ; y = t * 3` avec `t = x` : `var t0: u64 = x` en tête) ;
+- une variable du bloc que rien ne lit après lui disparaît ; une ligne que le choix garde reste
+  telle qu'écrite.
+
+**Vérifié.** Le texte écrit est relu et reconstruit dans le même e-graph : chaque racine doit
+retomber dans sa classe, chaque écriture à sa place. Un ordre qui changerait une valeur (lire la
+nouvelle valeur d'une variable, passer un chargement derrière une écriture qui peut l'atteindre)
+n'est jamais rendu. Les tests l'exigent en mode strict, où un tel refus est une erreur.
+
+**Le coût** comparé est celui tel qu'écrit, ligne par ligne (`extract.tree_costs`, les variables
+en registres) : ce qu'une ligne répète est calculé de nouveau. Un indice que le mode d'adressage
+prend ne coûte rien (`i`, `i ± k` sur x86 : `[a + i*8 - 8]` ; `i` seul sur aarch64). Une
+réécriture n'est rendue que moins chère : moins de cycles, ou autant et moins d'uops.
+
+**Les copies d'un bloc** (#694). Sur x86, le bloc tel qu'écrit est compilé dans une boucle, ses
+variables en paramètres : ses instructions et ses `mov r, r` sont ceux de l'assembleur. Dans le
+solveur, chaque racine a sa destination (sa variable, aucune pour une écriture en mémoire), et
+une valeur que deux racines lisent est dans une variable à elle, calculée avant, lue par son nom :
+une copie là où une chaîne l'atteint, sauf `v + k` (`lea`). Une `const` est sa valeur. Sur les
+81 blocs des exemples et des bancs d'essai, `copies_of` sur le choix donne les copies de
+l'assembleur, sauf la sauvegarde d'une ancienne valeur (`var t0: u64 = m`), que l'ordre ajoute
+après le solveur et que le coût tel qu'écrit compte. Le modèle s'en écarte sur 6 : une
+constante de plus de 32 bits, un indice de deux noms (`a[i * 64 + j]`, calculé à part par
+`index_mem`). Il ne sert qu'à choisir : le coût rendu est celui tel qu'écrit.
+
+**Les registres d'un bloc** (#694). Une valeur partagée est une variable de plus, vivante d'une
+ligne à l'autre. Pour l'ordre des lignes que le bloc fixe, le solveur compte les valeurs
+vivantes après chaque ligne :
+
+- les variables de la fonction vivantes autour du bloc, en registres : définies avant (un
+  paramètre, une déclaration plus haut) et lues après, ou n'importe où dans la boucle qui
+  l'entoure (le tour suivant) ; celles que le bloc lit ou écrit ; celles qu'il déclare, déjà ;
+- les valeurs partagées qu'une ligne jusque-là et une ligne après lisent : des variables 0/1
+  « cette classe est lue par la ligne » (bornées par le bas, arrêtées à une valeur partagée, lue
+  par son nom), et « cette classe est gardée » exacte, bornée des deux côtés.
+
+Le tout tient dans 14 registres (les 15 de x86, moins un pour évaluer une ligne), sinon chaque
+valeur de trop est envoyée en mémoire : une écriture et un rechargement, deux instructions et
+trois uops au coût. Le solveur garde une forme sans débordement quand elle existe et coûte
+moins :
+
+```
+u += x * 9 + y ; v += x * 9 + z          (Golden Cove)
+
+4 variables de plus vivantes autour :    var t0: u64 = x * 9
+                                         u = u + (y + t0) ; v = v + (t0 + z)
+6 :                                      u = u + ((x << 3) + y + x) ; v = v + (9 * x + z)
+                                         « les registres saturent : 14 valeurs vivantes pour 14
+                                         registres libres, ligne 8 »
+```
+
+Tel qu'écrit, le bloc est compilé dans sa boucle avec autant de variables lues à chaque tour
+que la fonction en a de vivantes autour de lui (moins les 3 de la boucle du coût : son total,
+son compteur, sa borne) : ses accès à la pile, moins ceux de la boucle sans lui, sont ses
+rechargements (« les registres débordent : 1 accès à la pile par tour »). Le modèle et
+l'assembleur placent le débordement au même endroit : la forme partagée ci-dessus a un
+rechargement avec 6 variables de plus, aucun avec 5. Limite : l'e-graph ne sait pas
+calculer deux fois une même classe. Un chargement `a[i]` lu par deux lignes est toujours gardé
+dans une variable ; seules les formes qui ne partagent pas la classe y échappent.
+
+**Le temps du solveur** (#694), mesuré sur les 129 blocs des corps de boucle d'`examples/` et de
+`bench/` (Golden Cove, limite de 10 s par bloc, 217 s en tout) : médiane 12 ms, 90 % sous
+0,37 s. Huit blocs atteignent la limite : les dix `x = x * 3 + 1` de `advise.cl`, les huit
+lignes de `hot.cl` et de `placement.cl` (`a = a * a + i` huit fois), 5 000 à 5 700 variables.
+La limite tient : le solveur s'arrête à 10 s (10,6 à 10,8 s avec la construction du modèle) et
+rend la meilleure forme trouvée, ce que l'explication dit (« limite de temps : la meilleure
+trouvée »). Couper ces blocs n'aide pas : en morceaux de 4 lignes, chacun a encore 4 500 à
+7 800 variables (la saturation, pas le nombre de lignes, fait la taille) et atteint la
+limite ; ils restent entiers, la forme vue d'un bloc. Une forme est finie : le modèle ordonne
+les classes (une contrainte par arête choisie) seulement le long d'un cycle de classes (Tarjan) ;
+un e-graph saturé n'en a souvent aucun, 10 % de lignes en moins.
+
+**Sur le corpus** (`examples/`, `bench/`, la std, Golden Cove, 2 s de solveur par bloc) : 253
+blocs, aucun choix refusé par la vérification (un l'était : `exact()` perdait le groupement d'un
+indice, `mem[M + (count - 1)]`, corrigé). Appliquées aux fichiers d'`examples/` qui ont des
+tests, les réécritures de `advise.cl`, `atomics.cl`, `hot.cl`, `json_lines.cl` et `pct.cl`
+(9 blocs) gardent leurs tests verts. Le gain au simulateur se mesure avec advise (#695).
+
+**Comparé à advise** sur `examples/advise.cl` (Golden Cove, critère de #681) : l'extraction
+propose sur deux boucles.
+
+| boucle | extraction | meilleure autre réécriture |
+|---|---|---|
+| `scattered` (l. 436) | 11,6 → 5,8 cycles par tour (+50 %) | préchargement, +9 % |
+| `two_stats` (l. 359) | 8,7 → 9,3 (−8 %) : écartée | fission, +4 % |
+| `col_sum` (l. 64) | `64 * i` → `i * 64` : le même code | échange, +70 % |
+
+Les écarts s'expliquent par ce que le coût ne voit pas. Dans `scattered`, la chaîne de dix
+`x = x * 3 + 1` gagne en latence (une addition : 1 cycle, `imul` : 3), la contrainte de
+dépendance le voit (3 → 2 cycles par ligne). Depuis que les copies sont exactes dans le modèle
+(#694), la forme choisie est `x + (x + 1 + x)` : `lea t, [x + 1] ; add t, x ; add x, t`, aucune
+copie, 3 instructions par ligne au lieu de 4 (+50 % au simulateur, +35 % pour celle de #691,
+`x + (x + (x + 1))`). La forme `x + (x << 1) + 1`, une copie par ligne, perd au contraire 29 %.
+Avec une table qui tient dans le cache, le simulateur la mettait à égalité avec celle de #691
+(7,49 et 7,47 cycles par tour), toutes deux tenues par le renommage (45 instructions pour 6 par
+cycle), comme le coût le dit. L'écart vient des défauts
+de cache de la table de 32 Mio, de la façon dont les tours se recouvrent, ce qu'aucun coût par
+forme ne voit. Le simulateur l'écarte. (Avant que le coût compte le `mov` d'une constante à
+gauche, `1 + x + (x << 1)` sortait aussi.)
+Dans `two_stats`, la boucle est tenue par ses registres (14 sommes, certaines dans la pile) et ses
+chargements, pas par le port 1 ; la forme `a[i] + (a[i] << 1)` relit `a[i]`. Le simulateur la
+classe derrière la fission : le choix d'advise reste le même.
+
+#### `@opt(extract(block))` : les blocs de base choisis ensemble (#695)
+
+`@opt(extract)` choisit la forme de chaque expression, une à une. `@opt(extract(block))` fait
+de même, puis prend chaque bloc de base de la portée (#693) entier : ses valeurs choisies
+ensemble, une valeur lue par deux lignes calculée une fois, les copies et les registres comptés
+(#694). Le bloc remplace les formes une à une seulement s'il coûte moins tel qu'écrit (moins de
+cycles, ou autant et moins d'uops) ; sinon chaque ligne garde sa forme, et sa note. Le bloc
+est explicite : `@opt(extract)` seul ne change pas, ni son assembleur.
+
+La note donne le bloc avant et après, une ligne par affectation, le coût tel qu'écrit et la
+contrainte serrée :
+
+```
+u += x * 9 + y ; v += x * 9 + z ; i += 1     (Golden Cove)
+
+# @opt(extract) lignes 7 à 9 : le bloc choisi ensemble, 2 cycles → 1.5 cycle par tour, 6 → 6 uops (le renommage sature : 9 instructions pour 6 par cycle)
+# @opt(extract)   - u += x * 9 + y
+# @opt(extract)   - v += x * 9 + z
+# @opt(extract)   - i += 1
+# @opt(extract)   + var t0: u64 = 9 * x
+# @opt(extract)   + u = u + (y + t0)
+# @opt(extract)   + v = v + (z + t0)
+# @opt(extract)   + i += 1
+```
+
+Une variable du bloc que rien ne lit après lui disparaît : les trois lignes
+`var x: u64 = a[i] ; x = x * 3 + 1 ; x = x * 3 + 1 ; var y: u64 = x * 9`, où seul `y` est lu
+ensuite, deviennent `var y: u64 = 81 * a[i] + 36` (3 → 1 cycle par tour). Les variables
+ajoutées (`t0`, `t1`…) ne prennent aucun nom de la fonction.
+
+**Figé**, comme une expression : une entrée de `X.choices` par bloc, dans la section de la cible
+et du cœur. Sa clé est le texte exact du bloc, ses lignes séparées par ` ; `, puis les variables
+qu'il écrit et qu'on lit encore après lui ; sa valeur, les lignes choisies et la raison. Un bloc
+que les formes une à une gagnent est figé aussi, sans ligne : le solveur n'est plus demandé.
+
+```json
+"u += x * 9 + y ; v += x * 9 + z ; i += 1 | i, u, v": {
+ "lines": ["var t0: u64 = 9 * x", "u = u + (y + t0)", "v = v + (z + t0)", "i += 1"],
+ "why": "le renommage sature : 9 instructions pour 6 par cycle"
+}
+```
+
+Relues, les lignes sont vérifiées sans solveur : l'e-graph du bloc, saturé par les mêmes
+égalités, doit contenir la valeur de chaque variable lue après lui et chaque écriture en
+mémoire à sa place (`blockextract.proves`). Sinon, une erreur nomme l'entrée à retirer. Avec ou
+sans solveur, le même assembleur, octet pour octet (testé sur les deux cibles). Les lignes
+d'un bloc figé gardent leurs formes une à une figées aussi : la comparaison se refait à
+l'identique.
+
+**advise** (#695) : la règle `extraction` prend aussi chaque bloc de base d'une boucle entier.
+Ses trois meilleures réécritures, moins chères telles qu'écrites que le bloc, passent au
+simulateur et à la vérification comme toute réécriture. Le titre dit les lignes réécrites, le
+bloc après, le coût avant et après, les variables ajoutées ou retirées, et la contrainte serrée
+avant et après :
+
+```
+lignes 360 à 374, le bloc choisi ensemble : var t7: u64 = a[i] ; s0 = s0 + t7 ; s1 = s1 + 3 * t7 ;
+… : … par tour, …, ajoute t7, … (avant, le port p1 sature : … ; après, …)
+```
+
+Dans `two_stats`, chaque forme seule (`a[i] + (a[i] << 1)`) perd 8 % : elle relit `a[i]` là
+où la boucle est tenue par ses chargements. Le bloc, lui, charge `a[i]` une fois pour ses trois
+sommes : 8,7 → 8,2 cycles par tour au simulateur (+6 %). Une forme que le générateur de code
+refuse (plus de registre libre pour un résultat intermédiaire, un arbre trop profond) n'est
+jamais proposée : le bloc d'origine se compile, elle non, elle est écartée.
+
+**Comparé** sur `examples/advise.cl` et les 15 `bench/*.cl` (advise, règle `extraction` seule,
+la meilleure réécriture de chaque bloc, 10 s de solveur par bloc ; 30 min pour Golden Cove,
+34 min pour Gracemont) :
+
+| bloc | réécriture | coût du bloc (GC) | simulé GC | simulé Gracemont |
+|---|---|---|---|---|
+| `advise.cl` `two_stats` (l. 360-374) | `a[i]` chargé une fois pour trois sommes | 8,7 → 8,2 | +5,7 % | +6,7 % |
+| `advise.cl` `col_sum` (l. 290-292) | `i * 64 + j`, un `lea` de moins | 1 → 1 cycle | 0 % | 0 % |
+| `io.cl` `_null` (l. 25-27) | un `mov` de moins | 2,17 → 2 cycles | +2,6 % | +2,6 % |
+| `num.cl` `_prepare` (l. 29-30) | `9223372036854775808 \| r` : un `mov` de moins | 1,17 → 1 cycle | +1,0 % | +16,8 % |
+| `num.cl` `_prepare` (l. 24-26) | `x >> 29 ^ x` : un `mov` de moins | 1,67 → 1,6 cycle | −1,8 % | — |
+| `float.cl` `_prepare` (l. 54-55) | la même, plus courte d'un `mov` | 1,33 → 1,2 cycle | 0 % | −0,2 % |
+
+Les autres blocs des bancs n'ont pas de réécriture moins chère telle qu'écrite. Les écarts
+entre le coût et le simulateur, et leur cause :
+
+- `num.cl` lignes 29-30 sur Gracemont, +16,8 % pour un `mov` : Gracemont n'a pas de cache
+  d'uops, la boucle est tenue par ses décodeurs (2 grappes de 3, un bloc par cycle :
+  `cpu-lang sim -u gracemont`, 12,01 cycles « ◀ goulot »). Une instruction de moins, 193 → 190
+  octets, change le découpage en blocs : 12 → 10 cycles. Le coût d'un bloc compte le renommage
+  (5 par cycle, 0,2 cycle de gagné), pas les grappes du décodeur, qui dépendent de toute la boucle.
+- `num.cl` lignes 24-26 sur Golden Cove, −1,8 % où le coût gagne : le `mov` retiré est éliminé
+  au renommage (aucun port, aucune latence), et la boucle de 6,3 cycles est tenue par les deux
+  `r % …`, des multiplications sur le port 1 hors du bloc. L'écart vient de l'ordre des
+  instructions dans la boucle, pas du coût du bloc ; le simulateur l'écarte.
+- `advise.cl` `scattered` : selon le temps qu'il a, le solveur trouve le bloc entier (dix
+  `x = x * 3 + 1` et `s += x`, +53 % au simulateur, l'expression seule +50 %) ou seulement des
+  formes trop profondes pour les registres, que le générateur de code refuse et qui sont
+  écartées. C'est un bloc qui atteint la limite de 10 s (#694) : son résultat dépend de la
+  machine, ce que le choix figé règle pour `@opt(extract(block))`.
 
 ### `cpu-lang profile` : les cycles du programme réel, boucle par boucle
 
@@ -2691,6 +3353,7 @@ ce qu'elle a fait, et le code de la portée après elle. Les portées intérieur
 | `fuse` | des boucles à la suite sur les mêmes tours n'en font plus qu'une | l'une utilise une variable de l'autre, ou un élément écrit à un autre tour |
 | `fission` | une boucle en plusieurs, une par groupe d'instructions sans rien en commun | tout se tient |
 | `require(cycles_per_iter <= 2)` | ne change rien : simule la portée telle que les passes d'avant la laissent, et vérifie le contrat | le contrat n'est pas tenu |
+| `extract` | chaque calcul entier de la portée prend la forme la moins coûteuse que le solveur trouve dans l'e-graph ; ce qu'il a choisi et pourquoi est un commentaire de la fonction dans l'assembleur (#682) | sous `overflow(check)`, aucun calcul entier à choisir, pas de solveur |
 
 `bytes` compte la taille des fonctions recopiées, assemblées pour la cible, autant de fois qu'elles
 le sont. `sroa(v)` se combine avec `inline` : `@opt(inline(step), sroa(it))` recopie `step(&it)`, et
@@ -7966,6 +8629,39 @@ src/cpu_lang/
   médian sur 43 fonctions mesurées 18,9 % → 11,0 %
 - [ ] modèle Gracemont : `falls_through` (1,99 simulé, 2,93 mesuré), `sum_checked` (3,00,
   3,60), `count_random` (10,7, 2,9), `xor_load` (1,62, 1,37)
+- [x] `advise` : l'invariant, la réduction de force et la table de constantes écrits en règles
+  (`advise.rules`, moteur `rules.py`), mêmes sorties qu'avant (#679)
+- [x] Règles : motifs de chemin (`along`, `...`, `when`, `?`), `order`, `replace value` ; la
+  lecture répétée écrite en règle (#679)
+- [x] Règles : chemins à travers les branches d'un `if` et les boucles (graphe de flot,
+  `cfg.py`) (#679)
+- [x] Analyses en Datalog : `dataflow.py` et le point fixe d'`effects.py` écrits en règles
+  (`datalog.py`), mêmes résultats (#680)
+- [x] Datalog : les prédicats des règles de réécriture en requêtes (`datalog ... end` dans un
+  fichier de règles, `ask`) ; l'invariance d'`advise.rules` (#680)
+- [x] Datalog : la propagation des remises à zéro d'arène (`regions._resets`) ; `alias.py`,
+  `intervals.py`, `owns.py` examinés : pas de point fixe ou hors du Datalog simple (#680)
+- [x] Datalog : une analyse de pointeurs (Andersen) pour les pointeurs locaux d'`alias.py`,
+  la lecture invariante d'advise à travers eux (#690)
+- [x] E-graph : saturation par les égalités d'un fichier de règles, congruence, constantes
+  repliées ; chaque égalité d'`advise.rules` prouvée par Z3 (#681)
+- [x] Extraction en nombres entiers (HiGHS, extra `solve`) sur la pression des ports du cœur,
+  les k meilleures formes (#681)
+- [x] `advise` : la règle `extraction`, les meilleures formes jugées par le simulateur, le
+  temps du solveur affiché ; comparée à advise sur `examples/advise.cl` (#681)
+- [x] Extraction : la latence d'une chaîne portée et un nombre de registres dans le modèle, la
+  contrainte serrée dite en mots, les coûts d'aarch64, une limite de temps (#682)
+- [x] `@opt(extract)` : le solveur à la compilation, seulement là où le source le demande, son
+  choix et sa raison dans l'assembleur (#682)
+- [x] Le choix figé dans `X.choices`, relu avant le solveur et vérifié par l'e-graph : le même
+  assembleur avec et sans solveur (#682)
+- [x] Extraction : le renommage (T ≥ instructions / largeur) et les copies de l'arithmétique à
+  deux opérandes de x86 dans le modèle, comptées dans l'assembleur pour une forme écrite (#691)
+- [x] Extraction d'un bloc de base : plusieurs racines choisies ensemble, les valeurs partagées
+  entre lignes, l'ordre réécrit et vérifié par l'e-graph (#693)
+- [ ] Extraction d'un bloc de base : copies exactes et pression sur les registres (#694 ; fait :
+  copies, registres, temps du solveur mesuré, la limite de 10 s tient)
+- [x] Extraction d'un bloc de base : advise, `@opt(extract(block))`, choix figé (#695)
 - [x] `advise` : trois niveaux, sûre / hypothèse (confirmée par `--apply`) / explication (ce
   que le compilateur fait déjà : la division par une constante) (#10)
 - [x] `advise`, infrastructure : alias (`alias.py` : non / peut / certain, par `noalias`, types

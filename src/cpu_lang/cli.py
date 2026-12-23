@@ -119,6 +119,7 @@ def _load(
         module = parser.parse(path.read_text(), expand=False, base=path.parent, overflow_check=overflow_check)
         if not overflow_check:  # its X.profile (pgo.py): measured on the functions as written
             module = dataclasses.replace(module, path=str(path))
+        module = dataclasses.replace(module, choices=str(path.with_suffix(".choices")))  # optextract.py
     except parser.ParseError as e:
         err.print(f"[bold]{path}:{e.line}:{e.column}:[/] [bold red]erreur:[/] {escape(e.args[0].split(': ', 1)[-1])}")
         raise typer.Exit(2) from e

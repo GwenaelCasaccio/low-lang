@@ -22,6 +22,7 @@ GC = UARCHS["golden_cove"]
 needs_cc = pytest.mark.skipif(
     shutil.which("cc") is None or shutil.which("objcopy") is None, reason="cc ou objcopy absent"
 )
+needs_aarch64 = pytest.mark.skipif(shutil.which("qemu-aarch64") is None, reason="qemu-aarch64 absent")
 
 
 def _found(source: str, finder: str) -> list[advise.Rewrite]:
@@ -120,9 +121,9 @@ def test_the_example_four_rewrites_checked() -> None:
     found = [a for a in everything if a.rewrite.kind != "annotation"]
     kinds = [a.rewrite.kind for a in found]
     assert sorted(set(kinds)) == [
-        "alignement", "chargement", "chaud/froid", "constante", "déroulage", "dévirtualisation", "fission",
-        "froid", "fusion", "idiome", "inline", "invariant", "lecture invariante", "niche", "noalias", "plage",
-        "prefetch", "réduction de force", "sans branchement", "spécialisation", "sroa", "struct", "table",
+        "alignement", "chargement", "chaud/froid", "constante", "déroulage", "dévirtualisation", "extraction",
+        "fission", "froid", "fusion", "idiome", "inline", "invariant", "lecture invariante", "niche", "noalias",
+        "plage", "prefetch", "réduction de force", "sans branchement", "spécialisation", "sroa", "struct", "table",
         "tableaux", "vectorisation", "version", "échange",
     ]  # fmt: skip
     assert kinds.count("déroulage") == 28  # scaled_sum, weighted, tens, stamps, spread, moments, axpy, two_passes,
@@ -152,6 +153,19 @@ def test_the_example_four_rewrites_checked() -> None:
     assert "    assert(weighted(p_value, p_weight, 2) == 600 + 37 + 44 + 24 + 1 + 8)\n" in arrays.rewrite.text
     (prefetch,) = [a for a in found if a.rewrite.kind == "prefetch"]  # scattered: 11.6 -> 10.6 (measured 11.2 -> 10.0)
     assert prefetch.rewrite.function == "scattered" and prefetch.ok and prefetch.gain > 0.05
+    # scattered: x * 3 + 1 ten times, imul off port 1 and the chain shorter, 11.6 -> 5.8 (#681, #694);
+    # two_stats: a[i] + (a[i] << 1) reads a[i] again where the loop is held by its loads, 8.7 -> 9.3,
+    # but the block chosen together (#695) loads a[i] once for its three sums: 8.7 -> 8.2
+    extracted: dict[str | None, advise.Advice] = {}
+    for a in found:
+        if a.rewrite.kind == "extraction" and a.gain > extracted.get(a.rewrite.function, a).gain - 1e-9:
+            extracted[a.rewrite.function] = a  # the best form of each function, as the list shows it
+    assert extracted["scattered"].ok and extracted["scattered"].gain > prefetch.gain + 0.2
+    lines = [a for a in found if a.rewrite.kind == "extraction" and a.rewrite.function == "two_stats"]
+    assert all(a.gain < 0 for a in lines if not a.rewrite.title.startswith("lignes "))
+    block = extracted["two_stats"]
+    assert block.rewrite.title.startswith("lignes 360 à 374, le bloc choisi ensemble : ") and block.ok
+    assert block.gain > 0.02 and "par tour" in block.rewrite.title
     struct = next(a for a in found if a.rewrite.kind == "struct")
     assert "test" in struct.checked and "@data" not in struct.checked  # the layout changes what @data means
 
@@ -750,6 +764,56 @@ def test_an_invariant_load_hoisted_is_checked(tmp_path: Path) -> None:
     assert len(found) == 2 and all(a.ok for a in found), [(a.rewrite.title, a.checked) for a in found]
     safe = next(a for a in found if a.rewrite.function == "affine_sum")
     assert safe.gain > 0.05  # simulated (measured: nothing, the L1 loads overlap the rest)
+
+
+SCRATCH = """\
+@data(n = 4096, a = uniform(0, 255), c = uniform(1, 9))
+fn scratch(a: ptr<u64>, c: ptr<u64>, n: u64) -> u64 {
+    var buf: [u64; 64]
+    var p: ptr<u64> = &buf[0]
+    var s: u64 = 0
+    var i: u64 = 0
+    while (i < n) {
+        var x: u64 = a[i] * c[0] + c[1]
+        p[i & 63] = x
+        s += x
+        i += 1
+    }
+    return s + p[5]
+}
+
+test "la même somme" {
+    var a: [u64; 4]
+    a[0] = 1
+    a[1] = 2
+    a[2] = 3
+    a[3] = 4
+    var c: [u64; 2]
+    c[0] = 3
+    c[1] = 5
+    assert(scratch(&a[0], &c[0], 4) == 3 * 10 + 4 * 5)
+}
+"""
+
+
+def test_a_store_through_a_local_pointer_lets_the_loads_out() -> None:
+    """p = &buf[0]: the stores through p reach buf alone, born after the call; c[0] and c[1]
+    leave the loop (alias.points_to, #690). Before, p could point anywhere."""
+    (found,) = _found(SCRATCH, "invariant_loads")
+    assert found.title.startswith("lire c[0], c[1] une fois, avant la boucle ligne 7")
+    assert "p ne vise que buf : buf : un tableau local, né après l'appel" in found.title
+    assert "    var load0: u64 = c[0]\n    var load1: u64 = c[1]\n" in found.text
+
+
+@needs_cc
+@pytest.mark.parametrize("target", ["x86_64", pytest.param("aarch64", marks=needs_aarch64)])
+def test_the_loads_out_compute_the_same(tmp_path: Path, target: str) -> None:
+    (found,) = _found(SCRATCH, "invariant_loads")
+    path = tmp_path / "s.cl"
+    path.write_text(found.text)
+    outcomes, diags, _ = testing.run(path, target=target)
+    assert not [d for d in diags if d.level is Level.ERROR]
+    assert outcomes and all(o.ok for o in outcomes)
 
 
 CONSTANTS = """

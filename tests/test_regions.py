@@ -262,3 +262,43 @@ test "a list in a region, read before the reset" {
     outcomes, diags, _ = testing.run(path)
     assert not [d for d in diags if d.level is Level.ERROR], diags
     assert outcomes and all(o.ok for o in outcomes), outcomes
+
+
+def test_the_resets_follow_the_calls_to_their_fixed_point() -> None:
+    """regions._resets (Datalog): a function that gives its ptr<Arena> parameter to one that
+    resets it resets it too, through any number of calls, recursion included; a u64 parameter
+    or an argument that is not a parameter does not count."""
+    from cpu_lang import regions
+
+    module = parser.parse(
+        """
+fn wipe(a: ptr<Arena>) {
+    arena_reset(a)
+}
+fn twice(b: ptr<Arena>, n: u64) {
+    wipe(b)
+    if (n > 0) {
+        twice(b, n - 1)
+    }
+}
+fn outer(x: u64, c: ptr<Arena>) {
+    again(c, x)
+}
+fn again(d: ptr<Arena>, n: u64) {
+    if (n > 0) {
+        outer(n, d)
+    }
+    twice(d, n)
+}
+fn keep(e: ptr<Arena>, n: u64) {
+    var f: ptr<Arena> = e
+    wipe(f)
+    twice(e, n)
+}
+""",
+        expand=False,
+    )
+    got = regions._resets(module)
+    assert got["wipe"] == {0} and got["twice"] == {0} and got["again"] == {0} and got["outer"] == {1}
+    assert got["keep"] == {0}  # by twice(e, n); wipe(f) gives a local copy, not followed
+    assert got["arena_reset"] == {0}
