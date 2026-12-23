@@ -17,7 +17,7 @@
 // Les derniers octets passent par un vecteur qui recouvre les précédents, et les blocs plus
 // courts qu'un vecteur par deux accès qui se recouvrent : aucune boucle octet par octet.
 // copy jusqu'à 256 octets (128 sur aarch64) et fill jusqu'à 256 sur x86-64 n'ont pas de boucle.
-
+@safety(ptr)
 import std.option
 
 // --- copier ---------------------------------------------------------------------------------
@@ -28,8 +28,8 @@ fn _move_small(dst: ptr<u8>, src: ptr<u8>, n: u64) {
     if (n >= 8) {
         var s8: ptr<u64> = ptr<u64>(src)
         var d8: ptr<u64> = ptr<u64>(dst)
-        var s8z: ptr<u64> = ptr<u64>(u64(src) + n - 8)
-        var d8z: ptr<u64> = ptr<u64>(u64(dst) + n - 8)
+        unsafe { var s8z: ptr<u64> = ptr<u64>(u64(src) + n - 8) }
+        unsafe { var d8z: ptr<u64> = ptr<u64>(u64(dst) + n - 8) }
         var a8: u64 = s8[0]
         var b8: u64 = s8z[0]
         d8[0] = a8
@@ -39,8 +39,8 @@ fn _move_small(dst: ptr<u8>, src: ptr<u8>, n: u64) {
     if (n >= 4) {
         var s4: ptr<u32> = ptr<u32>(src)
         var d4: ptr<u32> = ptr<u32>(dst)
-        var s4z: ptr<u32> = ptr<u32>(u64(src) + n - 4)
-        var d4z: ptr<u32> = ptr<u32>(u64(dst) + n - 4)
+        unsafe { var s4z: ptr<u32> = ptr<u32>(u64(src) + n - 4) }
+        unsafe { var d4z: ptr<u32> = ptr<u32>(u64(dst) + n - 4) }
         var a4: u32 = s4[0]
         var b4: u32 = s4z[0]
         d4[0] = a4
@@ -50,11 +50,11 @@ fn _move_small(dst: ptr<u8>, src: ptr<u8>, n: u64) {
     if (n > 0) {  // 1, 2 ou 3 octets : le premier, celui du milieu, le dernier
         var mid: u64 = n >> 1
         var a1: u8 = src[0]
-        var b1: u8 = src[mid]
-        var c1: u8 = src[n - 1]
+        unsafe { var b1: u8 = src[mid] }
+        unsafe { var c1: u8 = src[n - 1] }
         dst[0] = a1
-        dst[mid] = b1
-        dst[n - 1] = c1
+        unsafe { dst[mid] = b1 }
+        unsafe { dst[n - 1] = c1 }
     }
 }
 
@@ -74,8 +74,8 @@ fn copy_u8(dst: ptr<u8>, src: ptr<u8>, n: u64) for x86_64 {
     }
     var s: ptr<f32> = ptr<f32>(src)
     var d: ptr<f32> = ptr<f32>(dst)
-    var shalf: ptr<f32> = ptr<f32>(u64(src) + n - 16)
-    var dhalf: ptr<f32> = ptr<f32>(u64(dst) + n - 16)
+    unsafe { var shalf: ptr<f32> = ptr<f32>(u64(src) + n - 16) }
+    unsafe { var dhalf: ptr<f32> = ptr<f32>(u64(dst) + n - 16) }
     var a: f32x4 = s[0]
     var b: f32x4 = shalf[0]
     d[0] = a
@@ -87,51 +87,51 @@ fn copy_u8(dst: ptr<u8>, src: ptr<u8>, n: u64) for x86_64 {
 fn _copy_mid(dst: ptr<u8>, src: ptr<u8>, n: u64) for x86_64 {
     var s: ptr<f32> = ptr<f32>(src)
     var d: ptr<f32> = ptr<f32>(dst)
-    var sz: ptr<f32> = ptr<f32>(u64(src) + n - 128)  // sz[24] : les 32 derniers octets
-    var dz: ptr<f32> = ptr<f32>(u64(dst) + n - 128)
+    unsafe { var sz: ptr<f32> = ptr<f32>(u64(src) + n - 128) }  // sz[24] : les 32 derniers octets
+    unsafe { var dz: ptr<f32> = ptr<f32>(u64(dst) + n - 128) }
     var a: f32x8 = s[0]
-    var z: f32x8 = sz[24]
+    unsafe { var z: f32x8 = sz[24] }
     if (n > 64) {
-        var b: f32x8 = s[8]
-        var y: f32x8 = sz[16]
+        unsafe { var b: f32x8 = s[8] }
+        unsafe { var y: f32x8 = sz[16] }
         if (n > 128) {
-            var c: f32x8 = s[16]
-            var e: f32x8 = s[24]
-            var x: f32x8 = sz[8]
+            unsafe { var c: f32x8 = s[16] }
+            unsafe { var e: f32x8 = s[24] }
+            unsafe { var x: f32x8 = sz[8] }
             var w: f32x8 = sz[0]
-            d[16] = c
-            d[24] = e
-            dz[8] = x
+            unsafe { d[16] = c }
+            unsafe { d[24] = e }
+            unsafe { dz[8] = x }
             dz[0] = w
         }
-        d[8] = b
-        dz[16] = y
+        unsafe { d[8] = b }
+        unsafe { dz[16] = y }
     }
     d[0] = a
-    dz[24] = z
+    unsafe { dz[24] = z }
 }
 
 @data(n = 4096)
 fn _copy_long(dst: ptr<u8>, src: ptr<u8>, n: u64) for x86_64 {
     var s: ptr<f32> = ptr<f32>(src)
     var d: ptr<f32> = ptr<f32>(dst)
-    var sz: ptr<f32> = ptr<f32>(u64(src) + n - 32)
-    var dz: ptr<f32> = ptr<f32>(u64(dst) + n - 32)
+    unsafe { var sz: ptr<f32> = ptr<f32>(u64(src) + n - 32) }
+    unsafe { var dz: ptr<f32> = ptr<f32>(u64(dst) + n - 32) }
     var last: f32x8 = sz[0]
     var words: u64 = ((n - 1) >> 6) << 4  // il reste 1 à 64 octets après la boucle
     var i: u64 = 0
     @expect(golden_cove: cycles_per_iter <= 1.2)
     @expect(gracemont: cycles_per_iter <= 2.9)
     while (i < words) {
-        var v: f32x8 = s[i]
-        var w: f32x8 = s[i + 8]
-        d[i] = v
-        d[i + 8] = w
+        unsafe { var v: f32x8 = s[i] }
+        unsafe { var w: f32x8 = s[i + 8] }
+        unsafe { d[i] = v }
+        unsafe { d[i + 8] = w }
         i += 16
     }
     if (((n - 1) & 63) >= 32) {
-        var x: f32x8 = s[i]
-        d[i] = x
+        unsafe { var x: f32x8 = s[i] }
+        unsafe { d[i] = x }
     }
     dz[0] = last
 }
@@ -142,57 +142,57 @@ fn copy_u8(dst: ptr<u8>, src: ptr<u8>, n: u64) for aarch64 {
     if (n < 16) {
         return tail _move_small(dst, src, n)
     }
-    var last: u8x16 = src[n - 16]
+    unsafe { var last: u8x16 = src[n - 16] }
     if (n <= 32) {
         var first: u8x16 = src[0]
         dst[0] = first
-        dst[n - 16] = last
+        unsafe { dst[n - 16] = last }
         return
     }
     if (n <= 128) {
         return tail _copy_mid(dst, src, n)
     }
     var end: u64 = ((n - 1) >> 5) << 5
-    var src16: ptr<u8> = ptr<u8>(u64(src) + 16)  // prêts avant la boucle : elle ne calcule que i
-    var dst16: ptr<u8> = ptr<u8>(u64(dst) + 16)
+    unsafe { var src16: ptr<u8> = ptr<u8>(u64(src) + 16) }  // prêts avant la boucle : elle ne calcule que i
+    unsafe { var dst16: ptr<u8> = ptr<u8>(u64(dst) + 16) }
     var i: u64 = 0
     @expect(neoverse_n2: cycles_per_iter <= 2.3)
     while (i < end) {
-        var v: u8x16 = src[i]
-        var w: u8x16 = src16[i]
-        dst[i] = v
-        dst16[i] = w
+        unsafe { var v: u8x16 = src[i] }
+        unsafe { var w: u8x16 = src16[i] }
+        unsafe { dst[i] = v }
+        unsafe { dst16[i] = w }
         i += 32
     }
     if (((n - 1) & 31) >= 16) {
-        var x: u8x16 = src[i]
-        dst[i] = x
+        unsafe { var x: u8x16 = src[i] }
+        unsafe { dst[i] = x }
     }
-    dst[n - 16] = last
+    unsafe { dst[n - 16] = last }
 }
 
 // 33 à 128 octets, sans boucle, tout lu avant d'écrire
 fn _copy_mid(dst: ptr<u8>, src: ptr<u8>, n: u64) for aarch64 {
-    var sz: ptr<u8> = ptr<u8>(u64(src) + n - 64)  // sz[48] : les 16 derniers octets
-    var dz: ptr<u8> = ptr<u8>(u64(dst) + n - 64)
+    unsafe { var sz: ptr<u8> = ptr<u8>(u64(src) + n - 64) }  // sz[48] : les 16 derniers octets
+    unsafe { var dz: ptr<u8> = ptr<u8>(u64(dst) + n - 64) }
     var a: u8x16 = src[0]
-    var b: u8x16 = src[16]
-    var y: u8x16 = sz[32]
-    var z: u8x16 = sz[48]
+    unsafe { var b: u8x16 = src[16] }
+    unsafe { var y: u8x16 = sz[32] }
+    unsafe { var z: u8x16 = sz[48] }
     if (n > 64) {
-        var c: u8x16 = src[32]
-        var e: u8x16 = src[48]
-        var x: u8x16 = sz[16]
+        unsafe { var c: u8x16 = src[32] }
+        unsafe { var e: u8x16 = src[48] }
+        unsafe { var x: u8x16 = sz[16] }
         var w: u8x16 = sz[0]
-        dst[32] = c
-        dst[48] = e
-        dz[16] = x
+        unsafe { dst[32] = c }
+        unsafe { dst[48] = e }
+        unsafe { dz[16] = x }
         dz[0] = w
     }
     dst[0] = a
-    dst[16] = b
-    dz[32] = y
-    dz[48] = z
+    unsafe { dst[16] = b }
+    unsafe { dz[32] = y }
+    unsafe { dz[48] = z }
 }
 
 // Vers l'arrière, n >= 32 (x86-64) ou 16 (aarch64) : dst est après src et le chevauche
@@ -202,23 +202,23 @@ fn _move_back(dst: ptr<u8>, src: ptr<u8>, n: u64) for x86_64 {
     var d0: ptr<f32> = ptr<f32>(dst)
     var first: f32x8 = s0[0]
     var odd: u64 = n & 3
-    var s: ptr<f32> = ptr<f32>(u64(src) + odd)  // s[n >> 2] : la fin du bloc
-    var d: ptr<f32> = ptr<f32>(u64(dst) + odd)
+    unsafe { var s: ptr<f32> = ptr<f32>(u64(src) + odd) }  // s[n >> 2] : la fin du bloc
+    unsafe { var d: ptr<f32> = ptr<f32>(u64(dst) + odd) }
     var i: u64 = n >> 2
     var blocks: u64 = (n - 1) >> 6
     @expect(golden_cove: cycles_per_iter <= 1.4)
     @expect(gracemont: cycles_per_iter <= 2.9)
     while (blocks > 0) {
-        var v: f32x8 = s[i - 8]
-        var w: f32x8 = s[i - 16]
-        d[i - 8] = v
-        d[i - 16] = w
+        unsafe { var v: f32x8 = s[i - 8] }
+        unsafe { var w: f32x8 = s[i - 16] }
+        unsafe { d[i - 8] = v }
+        unsafe { d[i - 16] = w }
         i -= 16
         blocks -= 1
     }
     if (((n - 1) & 63) >= 32) {
-        var x: f32x8 = s[i - 8]
-        d[i - 8] = x
+        unsafe { var x: f32x8 = s[i - 8] }
+        unsafe { d[i - 8] = x }
     }
     d0[0] = first
 }
@@ -226,22 +226,22 @@ fn _move_back(dst: ptr<u8>, src: ptr<u8>, n: u64) for x86_64 {
 @data(n = 4096)
 fn _move_back(dst: ptr<u8>, src: ptr<u8>, n: u64) for aarch64 {
     var first: u8x16 = src[0]
-    var s16: ptr<u8> = ptr<u8>(u64(src) - 16)
-    var d16: ptr<u8> = ptr<u8>(u64(dst) - 16)
-    var s32: ptr<u8> = ptr<u8>(u64(src) - 32)
-    var d32: ptr<u8> = ptr<u8>(u64(dst) - 32)
+    unsafe { var s16: ptr<u8> = ptr<u8>(u64(src) - 16) }
+    unsafe { var d16: ptr<u8> = ptr<u8>(u64(dst) - 16) }
+    unsafe { var s32: ptr<u8> = ptr<u8>(u64(src) - 32) }
+    unsafe { var d32: ptr<u8> = ptr<u8>(u64(dst) - 32) }
     var i: u64 = n
     @expect(neoverse_n2: cycles_per_iter <= 2.3)
     while (i > 32) {
-        var v: u8x16 = s16[i]
-        var w: u8x16 = s32[i]
-        d16[i] = v
-        d32[i] = w
+        unsafe { var v: u8x16 = s16[i] }
+        unsafe { var w: u8x16 = s32[i] }
+        unsafe { d16[i] = v }
+        unsafe { d32[i] = w }
         i -= 32
     }
     if (i > 16) {
-        var x: u8x16 = s16[i]
-        d16[i] = x
+        unsafe { var x: u8x16 = s16[i] }
+        unsafe { d16[i] = x }
     }
     dst[0] = first
 }
@@ -352,21 +352,21 @@ impl Pattern for f64 {
 fn _fill_small(dst: ptr<u8>, p: u64, n: u64) {
     if (n >= 8) {
         var d8: ptr<u64> = ptr<u64>(dst)
-        var d8z: ptr<u64> = ptr<u64>(u64(dst) + n - 8)
+        unsafe { var d8z: ptr<u64> = ptr<u64>(u64(dst) + n - 8) }
         d8[0] = p
         d8z[0] = p
         return
     }
     if (n >= 4) {
         var d4: ptr<u32> = ptr<u32>(dst)
-        var d4z: ptr<u32> = ptr<u32>(u64(dst) + n - 4)
+        unsafe { var d4z: ptr<u32> = ptr<u32>(u64(dst) + n - 4) }
         d4[0] = u32(p)
         d4z[0] = u32(p)
         return
     }
     if (n >= 2) {
         var d2: ptr<u16> = ptr<u16>(dst)
-        var d2z: ptr<u16> = ptr<u16>(u64(dst) + n - 2)
+        unsafe { var d2z: ptr<u16> = ptr<u16>(u64(dst) + n - 2) }
         d2[0] = u16(p)
         d2z[0] = u16(p)
         return
@@ -390,27 +390,27 @@ fn fill_bytes(dst: ptr<u8>, p: u64, n: u64) for x86_64 {
         return tail _fill_small(dst, p, n)
     }
     var d: ptr<u64> = ptr<u64>(dst)
-    var e: ptr<u64> = ptr<u64>(u64(dst) + n - 16)
+    unsafe { var e: ptr<u64> = ptr<u64>(u64(dst) + n - 16) }
     d[0] = p
-    d[1] = p
+    unsafe { d[1] = p }
     e[0] = p
-    e[1] = p
+    unsafe { e[1] = p }
 }
 
 // 32 à 256 octets, sans boucle : depuis le début et depuis la fin, comme _copy_mid
 fn _fill_mid(dst: ptr<u8>, p: u64, n: u64) for x86_64 {
     var v: i64x4 = splat(p)
     var d: ptr<u64> = ptr<u64>(dst)
-    var dz: ptr<u64> = ptr<u64>(u64(dst) + n - 128)
+    unsafe { var dz: ptr<u64> = ptr<u64>(u64(dst) + n - 128) }
     d[0] = v
-    dz[12] = v
+    unsafe { dz[12] = v }
     if (n > 64) {
-        d[4] = v
-        dz[8] = v
+        unsafe { d[4] = v }
+        unsafe { dz[8] = v }
         if (n > 128) {
-            d[8] = v
-            d[12] = v
-            dz[4] = v
+            unsafe { d[8] = v }
+            unsafe { d[12] = v }
+            unsafe { dz[4] = v }
             dz[0] = v
         }
     }
@@ -420,18 +420,18 @@ fn _fill_mid(dst: ptr<u8>, p: u64, n: u64) for x86_64 {
 fn _fill_long(dst: ptr<u8>, p: u64, n: u64) for x86_64 {
     var d: ptr<u64> = ptr<u64>(dst)
     var v: i64x4 = splat(p)
-    var dz: ptr<u64> = ptr<u64>(u64(dst) + n - 32)
+    unsafe { var dz: ptr<u64> = ptr<u64>(u64(dst) + n - 32) }
     var words: u64 = ((n - 1) >> 6) << 3
     var i: u64 = 0
     @expect(golden_cove: cycles_per_iter <= 1.2)
     @expect(gracemont: cycles_per_iter <= 2.3)
     while (i < words) {
-        d[i] = v
-        d[i + 4] = v
+        unsafe { d[i] = v }
+        unsafe { d[i + 4] = v }
         i += 8
     }
     if (((n - 1) & 63) >= 32) {
-        d[i] = v
+        unsafe { d[i] = v }
     }
     dz[0] = v
 }
@@ -444,13 +444,13 @@ fn fill_bytes(dst: ptr<u8>, p: u64, n: u64) for aarch64 {
     }
     var v: i64x2 = splat(p)
     var d: ptr<u64> = ptr<u64>(dst)
-    var dz: ptr<u64> = ptr<u64>(u64(dst) + n - 16)
+    unsafe { var dz: ptr<u64> = ptr<u64>(u64(dst) + n - 16) }
     var at: ptr<u64> = d
     var blocks: u64 = (n - 1) >> 5
     @expect(neoverse_n2: cycles_per_iter <= 1.4)
     while (blocks > 0) {
         at[0] = v
-        at[2] = v
+        unsafe { at[2] = v }
         at += 4
         blocks -= 1
     }
@@ -471,13 +471,13 @@ fn fill(comptime T: Pattern, dst: ptr<T>, x: T, n: u64) {
 fn compare(comptime T: type, a: ptr<T>, b: ptr<T>, n: u64) -> i64 {
     var i: u64 = 0
     @vectorize(unroll = 4)
-    while (i < n && a[i] == b[i]) {
+    while (i < n && unsafe { a[i] } == unsafe { b[i] }) {
         i += 1
     }
     if (i == n) {
         return 0
     }
-    if (a[i] < b[i]) {
+    if (unsafe { a[i] } < unsafe { b[i] }) {
         return -1
     }
     return 1
@@ -487,7 +487,7 @@ fn compare(comptime T: type, a: ptr<T>, b: ptr<T>, n: u64) -> i64 {
 fn find(comptime T: type, a: ptr<T>, n: u64, x: T) -> Option<u64> {
     var i: u64 = 0
     @vectorize(unroll = 4)
-    while (i < n && a[i] != x) {
+    while (i < n && unsafe { a[i] } != x) {
         i += 1
     }
     if (i == n) {
@@ -563,7 +563,7 @@ global WANT: [u8; 520]
 fn _numbered(p: ptr<u8>, n: u64) {
     var k: u64 = 0
     while (k < n) {
-        p[k] = u8(k * 7 + 3)
+        unsafe { p[k] = u8(k * 7 + 3) }
         k += 1
     }
 }

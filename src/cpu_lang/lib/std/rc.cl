@@ -52,7 +52,7 @@ fn rc_new(comptime T: type, h: ptr<Heap>) -> rc<T> {
     var p: ptr<u64> = alloc_or_exit(u64, h, words)
     p[0] = 1
     p[1] = u64(h)
-    return rc(ptr<T>(u64(p) + 16))
+    unsafe { return rc(ptr<T>(u64(p) + 16)) }
 }
 
 /// le compte de l'objet de x (1 : x est seul à le tenir)
@@ -63,29 +63,29 @@ fn rc_count(x: u64) -> u64 {
 
 @inline
 fn _rc_clone(comptime T: type, x: u64) -> rc<T> {
-    var c: ptr<u64> = ptr<u64>(x - 16)
+    unsafe { var c: ptr<u64> = ptr<u64>(x - 16) }
     rc_inc(c[0])
-    return rc(ptr<T>(x))
+    unsafe { return rc(ptr<T>(x)) }
 }
 
 @inline
 fn _rc_clone_shared(comptime T: type, x: u64) -> rc<T> {
-    var c: ptr<u64> = ptr<u64>(x - 16)
+    unsafe { var c: ptr<u64> = ptr<u64>(x - 16) }
     rc_inc(c[0], shared)
-    return rc(ptr<T>(x))
+    unsafe { return rc(ptr<T>(x)) }
 }
 
 // le dernier lâcher : le bloc rendu au tas qui l'a donné
 fn _rc_free(comptime T: type, x: u64) {
-    var c: ptr<u64> = ptr<u64>(x - 16)
-    var h: ptr<Heap> = ptr<Heap>(c[1])
+    unsafe { var c: ptr<u64> = ptr<u64>(x - 16) }
+    unsafe { var h: ptr<Heap> = ptr<Heap>(c[1]) }
     dealloc(u64, h, c, 2 + (size_of(T) + 7) / 8)
 }
 
 @inline
 fn _rc_drop(comptime T: type, x: rc<T>) {
     var at: u64 = u64(raw(x))
-    var c: ptr<u64> = ptr<u64>(at - 16)
+    unsafe { var c: ptr<u64> = ptr<u64>(at - 16) }
     var n: u64 = rc_dec(c[0])
     @cold
     if (n == 0) {
@@ -96,7 +96,7 @@ fn _rc_drop(comptime T: type, x: rc<T>) {
 @inline
 fn _rc_drop_shared(comptime T: type, x: rc<T>) {
     var at: u64 = u64(raw(x))
-    var c: ptr<u64> = ptr<u64>(at - 16)
+    unsafe { var c: ptr<u64> = ptr<u64>(at - 16) }
     var n: u64 = rc_dec(c[0], shared)
     @cold
     if (n == 0) {
@@ -128,23 +128,23 @@ fn _rc_unique_shared(x: u64) -> bool {
 
 // une copie neuve de l'objet de x, compte 1, sur le tas qui l'a donné
 fn _rc_copy(comptime T: type, at: u64) -> ptr<u64> {
-    var c: ptr<u64> = ptr<u64>(at - 16)
-    var h: ptr<Heap> = ptr<Heap>(c[1])
+    unsafe { var c: ptr<u64> = ptr<u64>(at - 16) }
+    unsafe { var h: ptr<Heap> = ptr<Heap>(c[1]) }
     var words: u64 = (size_of(T) + 7) / 8
     var p: ptr<u64> = alloc_or_exit(u64, h, 2 + words)
     p[0] = 1
     p[1] = u64(h)
-    var dst: ptr<u64> = ptr<u64>(u64(p) + 16)
-    var src: ptr<u64> = ptr<u64>(at)
+    unsafe { var dst: ptr<u64> = ptr<u64>(u64(p) + 16) }
+    unsafe { var src: ptr<u64> = ptr<u64>(at) }
     for (var k: u64 = 0; k < words; k += 1) {
-        dst[k] = src[k]
+        unsafe { dst[k] = src[k] }
     }
     return p
 }
 
 fn _rc_copied(comptime T: type, at: u64) -> u64 {
     var p: ptr<u64> = _rc_copy(T, at)
-    var c: ptr<u64> = ptr<u64>(at - 16)
+    unsafe { var c: ptr<u64> = ptr<u64>(at - 16) }
     var n: u64 = rc_dec(c[0])                   // plus d'un propriétaire : n >= 1
     return u64(p) + 16
 }
@@ -163,12 +163,12 @@ fn _rc_copied_shared(comptime T: type, at: u64) -> u64 {
 @inline
 fn _rc_make_mut(comptime T: type, x: rc<T>) -> rc<T> {
     var at: u64 = u64(raw(x))
-    var c: ptr<u64> = ptr<u64>(at - 16)
+    unsafe { var c: ptr<u64> = ptr<u64>(at - 16) }
     @cold
     if (c[0] != 1) {                            // partagé : une copie
-        return rc(ptr<T>(_rc_copied(T, at)))
+        unsafe { return rc(ptr<T>(_rc_copied(T, at))) }
     }
-    return rc(ptr<T>(at))
+    unsafe { return rc(ptr<T>(at)) }
 }
 
 @inline
@@ -214,7 +214,7 @@ fn _rc_reuse_shared(comptime T: type, x: rc<T>, h: ptr<Heap>) -> rc<T> {
 /// un immortel : jamais libéré, plus compté
 fn _rc_freeze(comptime T: type, x: rc<T>) -> u64 {
     var at: u64 = u64(raw(x))
-    var c: ptr<u64> = ptr<u64>(at - 16)
+    unsafe { var c: ptr<u64> = ptr<u64>(at - 16) }
     c[0] += RC_FROZEN
     return at
 }
@@ -241,32 +241,32 @@ fn _rc_new_biased(comptime T: type, h: ptr<Heap>) -> rc<T> {
     p[1] = 1
     p[2] = 0
     p[3] = u64(h)
-    return rc(ptr<T>(u64(p) + 32))
+    unsafe { return rc(ptr<T>(u64(p) + 32)) }
 }
 
 fn _rc_free_biased(comptime T: type, x: u64) {
-    var c: ptr<u64> = ptr<u64>(x - 32)
-    var h: ptr<Heap> = ptr<Heap>(c[3])
+    unsafe { var c: ptr<u64> = ptr<u64>(x - 32) }
+    unsafe { var h: ptr<Heap> = ptr<Heap>(c[3]) }
     dealloc(u64, h, c, 4 + (size_of(T) + 7) / 8)
 }
 
 @inline
 fn _rc_clone_biased(comptime T: type, x: u64) -> rc<T> {
-    var c: ptr<u64> = ptr<u64>(x - 32)
+    unsafe { var c: ptr<u64> = ptr<u64>(x - 32) }
     if (c[0] == _rc_self()) {
-        rc_inc(c[1])                            // le propriétaire : une instruction simple
+        unsafe { rc_inc(c[1]) }                            // le propriétaire : une instruction simple
     } else {
-        rc_inc(c[2], shared)                    // un autre thread : atomique
+        unsafe { rc_inc(c[2], shared) }                    // un autre thread : atomique
     }
-    return rc(ptr<T>(x))
+    unsafe { return rc(ptr<T>(x)) }
 }
 
 // une référence de plus, pour un autre thread (un argument de spawn) : toujours au compte partagé
 @inline
 fn _rc_clone_biased_remote(comptime T: type, x: u64) -> rc<T> {
-    var c: ptr<u64> = ptr<u64>(x - 32)
-    rc_inc(c[2], shared)
-    return rc(ptr<T>(x))
+    unsafe { var c: ptr<u64> = ptr<u64>(x - 32) }
+    unsafe { rc_inc(c[2], shared) }
+    unsafe { return rc(ptr<T>(x)) }
 }
 
 // le compte biaisé tombé à 0 : RC_MERGED posé ; vrai si plus personne ne le tient
@@ -312,16 +312,16 @@ fn _rc_drop_biased(comptime T: type, x: rc<T>) {
 @inline
 fn _rc_give_biased(comptime T: type, x: rc<T>) -> rc<T> {
     var at: u64 = u64(raw(x))
-    var c: ptr<u64> = ptr<u64>(at - 32)
+    unsafe { var c: ptr<u64> = ptr<u64>(at - 32) }
     if (c[0] == _rc_self()) {
-        rc_inc(c[2], shared)
-        var n: u64 = rc_dec(c[1])
+        unsafe { rc_inc(c[2], shared) }
+        unsafe { var n: u64 = rc_dec(c[1]) }
         @cold
         if (n == 0) {
             var last: bool = _rc_merge_biased(c)  // jamais vrai : la référence donnée compte
         }
     }
-    return rc(ptr<T>(at))
+    unsafe { return rc(ptr<T>(at)) }
 }
 
 /// le compte (biaisé + partagé ; une photo, les autres threads comptent en même temps)

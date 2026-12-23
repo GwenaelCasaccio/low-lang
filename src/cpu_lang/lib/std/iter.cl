@@ -6,7 +6,7 @@
 //
 //     impl Iterator<u64> for Merge { fn next(it: mut ptr<Merge>) -> Option<u64> { ... } }
 //     while (var x = next(&it)) { ... }
-
+@safety(ptr)
 import std.option
 
 interface Iterator(comptime T: type) {

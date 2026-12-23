@@ -898,30 +898,6 @@ class _ToSyntax(Transformer[Token, s.Module]):
         self.__dict__.setdefault("unsafe", []).append((meta.line, end))
         return list(body)
 
-    def unsafe_line(self, meta: Meta, ch: list[Any]) -> list[s.Stmt]:
-        """`unsafe { p[i] = 0 }`: one statement on its line, which no line moves for (#696)."""
-        self.__dict__.setdefault("unsafe", []).append((meta.line, meta.line))
-        return list(ch[0]) if isinstance(ch[0], list) else [ch[0]]
-
-    def unsafe_var(self, meta: Meta, ch: list[Any]) -> list[s.Stmt]:
-        """`unsafe { var q: ptr<u8> = ptr<u8>(a) }`: a declaration on its line (#696)."""
-        name, kind, init = ch
-        self.__dict__.setdefault("unsafe", []).append((meta.line, meta.line))
-        made = self.var_decl(meta, [name, kind, None, init])
-        return made if isinstance(made, list) else [made]
-
-    def unsafe_call(self, meta: Meta, ch: list[Any]) -> list[s.Stmt]:
-        """`unsafe { munmap(ptr<u8>(a), n) }`: a call on its line, its result dropped (#696)."""
-        self.__dict__.setdefault("unsafe", []).append((meta.line, meta.line))
-        made = self.call_stmt(meta, ch)
-        return made if isinstance(made, list) else [made]
-
-    def unsafe_tuple(self, meta: Meta, ch: list[Any]) -> list[s.Stmt]:
-        """`unsafe { return (ptr<u8>(a), n) }`: a tuple returned on its line (#696)."""
-        self.__dict__.setdefault("unsafe", []).append((meta.line, meta.line))
-        made = self.return_tuple(meta, ch)
-        return made if isinstance(made, list) else [made]
-
     def unsafe_expr(self, meta: Meta, ch: list[Any]) -> Any:
         """`unsafe { s[n] }` in an expression (a condition): its line is an unsafe block (#696)."""
         self.__dict__.setdefault("unsafe", []).append((meta.line, meta.line))
@@ -2067,12 +2043,6 @@ class _ToSyntax(Transformer[Token, s.Module]):
             raise ParseError(f"@copy : une affectation simple `p[i] = q[j]` (ici '{assign}')", meta.line, meta.column)
         return dataclasses.replace(assign, op="copy")
 
-    def unsafe_copy(self, meta: Meta, ch: list[Any]) -> s.Assign:
-        """`@copy` then `unsafe { p[i] = x }`: a struct copied on purpose, by a raw pointer (#696)."""
-        line = meta.line + 1  # the line after @copy
-        self.__dict__.setdefault("unsafe", []).append((line, line))
-        return s.Assign(ch[0], "copy", ch[1], line)
-
     def profiled_instr(self, meta: Meta, ch: list[Any]) -> s.Instr:
         profile, instr = ch
         if profile.expects or not profile.declared:
@@ -2157,6 +2127,21 @@ def _told(
     return [*untracked, *out[:first], take, *out[first : last + 1], give, *out[last + 1 :]]
 
 
+_ONE_LINE = re.compile(r"^(\s*)unsafe \{ (.+?) \}(\s*(?://.*)?)$")
+
+
+def _unsafe_lines(source: str) -> tuple[str, list[tuple[int, int]]]:
+    """`unsafe { stmt }` alone on its line (#696, step 3): `stmt`, its line an unsafe block. Any statement
+    fits, and no line moves: the std moves to unsafe without shifting the lines cited in the assembly."""
+    lines = source.split("\n")
+    blocks: list[tuple[int, int]] = []
+    for i, line in enumerate(lines):
+        if "unsafe {" in line and (m := _ONE_LINE.match(line)) and not m.group(2).endswith("{"):
+            lines[i] = m.group(1) + m.group(2) + m.group(3)
+            blocks.append((i + 1, i + 1))
+    return "\n".join(lines), blocks
+
+
 def parse(
     source: str,
     *,
@@ -2173,6 +2158,7 @@ def parse(
     `overflow_check` (--overflow-check): every function of the file is @overflow(check), as if
     written so; `@overflow(wrap)` and `overflow(wrap) { }` still wrap. Imported ones keep theirs.
     `races` (cpu-lang test --helgrind / --drd): each lock section of the file told to valgrind."""
+    source, one_line = _unsafe_lines(source)
     try:
         tree = _parser().parse(source + "\n")
     except UnexpectedInput as e:
@@ -2189,6 +2175,7 @@ def parse(
     try:
         syntax = _ToSyntax()
         syntax.races = races
+        syntax.__dict__["unsafe"] = list(one_line)
         module = syntax.transform(tree)
     except VisitError as e:
         if isinstance(e.orig_exc, ParseError):

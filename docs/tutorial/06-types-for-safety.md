@@ -897,10 +897,10 @@ fn at(p: ptr<u64>, k: u64) -> ptr<u64> {
 }
 ```
 
-A single statement also fits on its line: `unsafe { s += p[i] }`,
+A single statement, of any kind, also fits on its line: `unsafe { s += p[i] }`,
 `unsafe { var q: ptr<u8> = ptr<u8>(a) }` (the variable is still visible after it: a block does
-not open a scope), `unsafe { munmap(ptr<u8>(a), n) }`, `unsafe { return q[i] }`, and inside an expression:
-`while (unsafe { s[n] } != 0)`.
+not open a scope), `unsafe { munmap(ptr<u8>(a), n) }`, `unsafe { return q[i] }`, and inside an
+expression: `while (unsafe { s[n] } != 0)`. The whole standard library is written this way.
 
 A pointer taken from a slice keeps its origin. With `var p: ptr<u64> = &a[k]`, `p[i]` is
 `a[k + i]`, and under `@bounds(check)` it is checked against `a.len` like any access of `a`:

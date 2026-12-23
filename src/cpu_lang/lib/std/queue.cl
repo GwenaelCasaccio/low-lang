@@ -13,7 +13,7 @@
 //
 // Retirer descend le trou jusqu'en bas en suivant le plus petit des deux enfants, sans branchement,
 // puis remonte le dernier élément à sa place : il vient du bas, il y reste presque toujours.
-
+@safety(ptr)
 import std.array
 
 // x monte depuis la place vide hole
@@ -22,15 +22,15 @@ fn _queue_up(comptime T: type, a: ptr<T>, start: u64, x: T, comptime before: fn(
     var hole: u64 = start
     while (hole > 0) {
         var parent: u64 = (hole - 1) >> 1
-        if (!before(x, a[parent])) {
+        if (!before(x, unsafe { a[parent] })) {
             break
         }
         @copy
-        a[hole] = a[parent]
+        unsafe { a[hole] = a[parent] }
         hole = parent
     }
     @copy
-    a[hole] = x
+    unsafe { a[hole] = x }
 }
 
 // La place vide top descend jusqu'à une feuille de a[0..n] ; rend cette feuille
@@ -39,16 +39,16 @@ fn _queue_down(comptime T: type, a: ptr<T>, n: u64, top: u64, comptime before: f
     var hole: u64 = top
     var child: u64 = 2 * top + 2
     while (child < n) {
-        var left: bool = before(a[child - 1], a[child])
+        unsafe { var left: bool = before(a[child - 1], a[child]) }
         child -= u64(left)
         @copy
-        a[hole] = a[child]
+        unsafe { a[hole] = a[child] }
         hole = child
         child = 2 * child + 2
     }
     if (child == n) {                              // un seul enfant, le dernier
         @copy
-        a[hole] = a[child - 1]
+        unsafe { a[hole] = a[child - 1] }
         hole = child - 1
     }
     return hole
@@ -80,7 +80,7 @@ fn queue_pop(comptime T: type, v: ptr<Vec<T>>, comptime before: fn(T, T) -> bool
     if (n > 0) {
         var last: T
         @copy
-        last = a[n]
+        unsafe { last = a[n] }
         var hole: u64 = _queue_down(T, a, n, 0, before)
         _queue_up(T, a, hole, last, before)
     }
@@ -94,24 +94,24 @@ fn queue_make(comptime T: type, a: ptr<T>, n: u64, comptime before: fn(T, T) -> 
         start -= 1
         var x: T
         @copy
-        x = a[start]
+        unsafe { x = a[start] }
         var hole: u64 = start
         var child: u64 = 2 * start + 1
         while (child < n) {
             if (child + 1 < n) {
-                var right: bool = before(a[child + 1], a[child])
+                unsafe { var right: bool = before(a[child + 1], a[child]) }
                 child += u64(right)
             }
-            if (!before(a[child], x)) {
+            if (!before(unsafe { a[child] }, x)) {
                 break
             }
             @copy
-            a[hole] = a[child]
+            unsafe { a[hole] = a[child] }
             hole = child
             child = 2 * child + 1
         }
         @copy
-        a[hole] = x
+        unsafe { a[hole] = x }
     }
 }
 

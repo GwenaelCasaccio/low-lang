@@ -19,7 +19,7 @@
 //     « Number Parsing at a Gigabyte per Second » ; sans chemin de repli : Mushtak et Lemire, 2023) ;
 //   - plus de 19 chiffres : les 19 premiers donnent deux voisins au plus ; quand ils diffèrent, le
 //     nombre entier est comparé à leur milieu, en grands entiers.
-
+@safety(ptr)
 import std.num
 
 const FLOAT_BYTES = 32
@@ -409,7 +409,7 @@ fn _float_load(p: ptr<u8>) -> u64 {
 // Tant qu'il y en a 8, i avance d'une constante : la lecture suivante n'attend pas le compte.
 fn _float_digits(p: ptr<u8>, n: u64, i: u64, w: u64) -> (u64, u64) {
     while (i + 8 <= n) {
-        var t: u64 = _float_load(&p[i]) ^ _NUM_ZEROS
+        unsafe { var t: u64 = _float_load(&p[i]) ^ _NUM_ZEROS }
         if ((((t + 8536140394893047414) | t) & 9259542123273814144) != 0) {
             break
         }
@@ -417,7 +417,7 @@ fn _float_digits(p: ptr<u8>, n: u64, i: u64, w: u64) -> (u64, u64) {
         i += 8
     }
     while (i < n) {
-        var d: u64 = u64(p[i]) - 48
+        unsafe { var d: u64 = u64(p[i]) - 48 }
         if (d > 9) {
             break
         }
@@ -449,7 +449,7 @@ fn _float_bits(w: u64, q: i64) -> u64 {
     var p5: ptr<u64> = &_FLOAT_POW5[at]
     var high: u64 = mulhi(w, p5[0])
     if ((high & 511) == 511) {
-        var more: u64 = mulhi(w, p5[1])
+        unsafe { var more: u64 = mulhi(w, p5[1]) }
         if (w * p5[0] + more < more) {
             high += 1
         }
@@ -467,7 +467,7 @@ fn _float_bits(w: u64, q: i64) -> u64 {
     }
     if (u64(q + 4) <= 27 && (m & 3) == 1) {                      // q de -4 à 23 : le milieu exact, vers le pair
         if ((m << shift) == high) {
-            var rest: u64 = mulhi(w, p5[1])
+            unsafe { var rest: u64 = mulhi(w, p5[1]) }
             if (w * p5[0] + rest <= 1) {
                 m -= 1
             }
@@ -530,10 +530,10 @@ fn _float_aside(p: ptr<u8>, used: u64, bits: u64) -> f64 {
     var q: i64 = 0
     var after: i64 = 0                                           // 1 après le point
     while (end < used) {
-        if (p[end] == '.') {
+        if (unsafe { p[end] } == '.') {
             after = 1
         } else {
-            if (u64(p[end]) - 48 > 9) {
+            if (u64(unsafe { p[end] }) - 48 > 9) {
                 break
             }
             q -= after
@@ -545,7 +545,7 @@ fn _float_aside(p: ptr<u8>, used: u64, bits: u64) -> f64 {
         q += x
     }
     var m: u64 = (bits & 4503599627370495) + 4503599627370496
-    var side: u64 = _float_against(&p[start], end - start, q, m, i64((bits >> 52) & 2047) - 1075)
+    unsafe { var side: u64 = _float_against(&p[start], end - start, q, m, i64((bits >> 52) & 2047) - 1075) }
     return _float_of_bits(bits + side - 1)
 }
 
@@ -560,7 +560,7 @@ fn _float_short(p: ptr<u8>, n: u64) -> (f64, u64) {
     if (start >= n) {
         return (0.0, 0)
     }
-    return tail _float_head(p, n, start, _num_word(&p[start], n - start) ^ _NUM_ZEROS)
+    unsafe { return tail _float_head(p, n, start, _num_word(&p[start], n - start) ^ _NUM_ZEROS) }
 }
 
 // t : les 8 octets à partir de start, moins '0'
@@ -607,7 +607,7 @@ fn _float_plain(p: ptr<u8>, n: u64, start: u64, k: u64, t: u64) -> (f64, u64) {
 
 // Au plus 19 chiffres, qui finissent en i : w * 10^q, et l'exposant s'il y en a un
 fn _float_end(p: ptr<u8>, n: u64, i: u64, w: u64, q: i64) -> (f64, u64) {
-    if (i < n && (p[i] | 32) == 'e') {
+    if (i < n && (unsafe { p[i] } | 32) == 'e') {
         return tail _float_power(p, n, i, w, q)
     }
     var c: u8 = p[0]
@@ -647,14 +647,14 @@ fn _float_fraction(p: ptr<u8>, n: u64, start: u64, w: u64, q: i64) -> (f64, u64)
     var i: u64 = start + 8
     q += i64(i)
     if (i + 8 <= n) {
-        var t: u64 = _float_load(&p[i]) ^ _NUM_ZEROS
+        unsafe { var t: u64 = _float_load(&p[i]) ^ _NUM_ZEROS }
         if ((((t + 8536140394893047414) | t) & 9259542123273814144) == 0) {
             w = w * 100000000 + _float_value8(t)
             i += 8
         }
     }
     while (i < n) {                                              // 0 à 3 chiffres, d'ordinaire
-        var d: u64 = u64(p[i]) - 48
+        unsafe { var d: u64 = u64(p[i]) - 48 }
         if (d > 9) {
             break
         }
@@ -672,7 +672,7 @@ fn _float_fraction(p: ptr<u8>, n: u64, start: u64, w: u64, q: i64) -> (f64, u64)
 fn _float_many(p: ptr<u8>, n: u64, start: u64, i: u64, w: u64, after: u64) -> (f64, u64) {
     var end: u64 = i
     while (end < n) {
-        if (u64(p[end]) - 48 > 9) {
+        if (u64(unsafe { p[end] }) - 48 > 9) {
             break
         }
         end += 1
@@ -680,7 +680,7 @@ fn _float_many(p: ptr<u8>, n: u64, start: u64, i: u64, w: u64, after: u64) -> (f
     var left: u64 = end - i
     var q: i64 = 0 - i64(after)
     var used: u64 = end
-    if (end < n && (p[end] | 32) == 'e') {
+    if (end < n && (unsafe { p[end] } | 32) == 'e') {
         var (x: i64, more: u64) = _float_exponent(p, n, end + 1)
         q += x
         used += more
@@ -691,7 +691,7 @@ fn _float_many(p: ptr<u8>, n: u64, start: u64, i: u64, w: u64, after: u64) -> (f
     var bits: u64 = _float_eisel(w, q)
     var next: u64 = _float_eisel(w + 1, q)
     if (next != bits) {
-        bits += _float_above(&p[start], end - start, q - i64(left), bits)
+        unsafe { bits += _float_above(&p[start], end - start, q - i64(left), bits) }
     }
     var c: u8 = p[0]
     return (_float_of_bits(bits | (select(c == '-', 1, 0) << 63)), used)
@@ -701,7 +701,7 @@ fn _float_many(p: ptr<u8>, n: u64, start: u64, i: u64, w: u64, after: u64) -> (f
 fn _float_whole(p: ptr<u8>, n: u64, start: u64) -> (f64, u64) {
     var (w: u64, i: u64) = _float_digits(p, n, start, 0)
     var after: u64 = 0
-    if (i < n && p[i] == '.') {
+    if (i < n && unsafe { p[i] } == '.') {
         var (w2: u64, j: u64) = _float_digits(p, n, i + 1, w)
         w = w2
         after = j - i - 1
@@ -711,7 +711,7 @@ fn _float_whole(p: ptr<u8>, n: u64, start: u64) -> (f64, u64) {
     if (i - start <= 19 + select(after != 0, 1, 0)) {
         return tail _float_end(p, n, i, w, q)
     }
-    if (i < n && (p[i] | 32) == 'e') {
+    if (i < n && (unsafe { p[i] } | 32) == 'e') {
         var (x: i64, used: u64) = _float_exponent(p, n, i + 1)
         q += x
         i += used
@@ -741,13 +741,13 @@ fn _float_exponent(p: ptr<u8>, n: u64, i: u64) -> (i64, u64) {
     var at: u64 = i
     var x: u64 = 0
     var neg: u64 = 0
-    if (at < n && (p[at] == '-' || p[at] == '+')) {
-        neg = u64(p[at] & 4) >> 2                                // '-' : 45, '+' : 43
+    if (at < n && (unsafe { p[at] } == '-' || unsafe { p[at] } == '+')) {
+        unsafe { neg = u64(p[at] & 4) >> 2 }                                // '-' : 45, '+' : 43
         at += 1
     }
     var first: u64 = at
     while (at < n) {
-        var d: u64 = u64(p[at]) - 48
+        unsafe { var d: u64 = u64(p[at]) - 48 }
         if (d > 9) {
             break
         }
@@ -767,13 +767,13 @@ fn _float_word(p: ptr<u8>, n: u64, start: u64) -> (f64, u64) {
     if (n < start + 3) {
         return (0.0, 0)
     }
-    var w: ptr<u8> = &p[start]
+    unsafe { var w: ptr<u8> = &p[start] }
     var c: u8 = p[0]
     var sign: u64 = select(c == '-', 1, 0) << 63
-    if (w[0] == 'i' && w[1] == 'n' && w[2] == 'f') {
+    if (w[0] == 'i' && unsafe { w[1] } == 'n' && unsafe { w[2] } == 'f') {
         return (_float_of_bits(_FLOAT_INF | sign), start + 3)
     }
-    if (w[0] == 'n' && w[1] == 'a' && w[2] == 'n') {
+    if (w[0] == 'n' && unsafe { w[1] } == 'a' && unsafe { w[2] } == 'n') {
         return (_float_of_bits(9221120237041090560 | sign), start + 3)
     }
     return (0.0, 0)
@@ -785,7 +785,7 @@ fn _float_long(p: ptr<u8>, n: u64, start: u64, end: u64, q: i64) -> (f64, u64) {
     var sign: u64 = select(c == '-', 1, 0) << 63
     var i: u64 = start
     while (i < n) {
-        if (p[i] != '0' && p[i] != '.') {
+        if (unsafe { p[i] } != '0' && unsafe { p[i] } != '.') {
             break
         }
         i += 1
@@ -795,7 +795,7 @@ fn _float_long(p: ptr<u8>, n: u64, start: u64, end: u64, q: i64) -> (f64, u64) {
     var kept: u64 = 0
     var left: u64 = 0                                            // chiffres laissés
     while (i < n) {
-        var d: u64 = u64(p[i]) - 48
+        unsafe { var d: u64 = u64(p[i]) - 48 }
         if (d < 10) {
             if (kept < 19) {
                 w = w * 10 + d
@@ -804,7 +804,7 @@ fn _float_long(p: ptr<u8>, n: u64, start: u64, end: u64, q: i64) -> (f64, u64) {
                 left += 1
             }
         } else {
-            if (p[i] != '.') {
+            if (unsafe { p[i] } != '.') {
                 break
             }
         }
@@ -814,7 +814,7 @@ fn _float_long(p: ptr<u8>, n: u64, start: u64, end: u64, q: i64) -> (f64, u64) {
     if (left != 0) {
         var next: u64 = _float_eisel(w + 1, q + i64(left))
         if (next != bits) {
-            bits += _float_above(&p[first], i - first, q, bits)
+            unsafe { bits += _float_above(&p[first], i - first, q, bits) }
         }
     }
     return (_float_of_bits(bits | sign), end)
@@ -826,17 +826,17 @@ fn _float_long(p: ptr<u8>, n: u64, start: u64, end: u64, q: i64) -> (f64, u64) {
 fn _float_big_mul(a: ptr<u64>, len: u64, m: u64, add: u64) -> u64 {
     var carry: u64 = add
     for (var i: u64 = 0; i < len; i += 1) {
-        var x: u64 = a[i]
+        unsafe { var x: u64 = a[i] }
         var high: u64 = mulhi(x, m)
         var low: u64 = x * m + carry
         if (low < carry) {
             high += 1
         }
-        a[i] = low
+        unsafe { a[i] = low }
         carry = high
     }
     if (carry != 0) {
-        a[len] = carry
+        unsafe { a[len] = carry }
         len += 1
     }
     return len
@@ -863,14 +863,14 @@ fn _float_big_shift(a: ptr<u64>, len: u64, k: u64) -> u64 {
     if (words == 0 || len == 0) {
         return len
     }
-    var up: ptr<u64> = &a[words]
+    unsafe { var up: ptr<u64> = &a[words] }
     var i: u64 = len
     while (i > 0) {
         i -= 1
-        up[i] = a[i]
+        unsafe { up[i] = a[i] }
     }
     for (var j: u64 = 0; j < words; j += 1) {
-        a[j] = 0
+        unsafe { a[j] = 0 }
     }
     return len + words
 }
@@ -903,7 +903,7 @@ fn _float_against(p: ptr<u8>, n: u64, q: i64, m: u64, e: i64) -> u64 {
     var taken: u64 = 0
     var rest: u64 = 0
     for (var i: u64 = 0; i < n; i += 1) {
-        var d: u64 = u64(p[i]) - 48
+        unsafe { var d: u64 = u64(p[i]) - 48 }
         if (d > 9) {
             continue
         }
@@ -989,7 +989,7 @@ fn float_write(out: ptr<u8>, x: f64) -> u64 {
     var cp: u64 = c << h
     var part: u64 = high * cp
     var s: u64 = mulhi(high, cp)                                 // x = s,part * 10^k
-    var carry: u64 = mulhi(pow[1], cp)
+    unsafe { var carry: u64 = mulhi(pow[1], cp) }
     part += carry
     s += select(part < carry, 1, 0)
     var tens: u64 = (s / 10) * 10
@@ -1006,9 +1006,9 @@ fn float_write(out: ptr<u8>, x: f64) -> u64 {
 }
 
 fn _float_write_whole(out: ptr<u8>, neg: u64, x: u64) -> u64 {
-    var n: u64 = num_write_u64(&out[neg], x) + neg
-    out[n] = '.'
-    out[n + 1] = '0'
+    unsafe { var n: u64 = num_write_u64(&out[neg], x) + neg }
+    unsafe { out[n] = '.' }
+    unsafe { out[n + 1] = '0' }
     return n + 2
 }
 
@@ -1095,7 +1095,7 @@ fn _float_digits9(out: ptr<u8>, neg: u64, d: u64, k: i64) -> u64 {
     var first: u64 = d / 100000000
     var mid: u64 = _num_digits8(d - first * 100000000)
     var n: u64 = 9 - (_float_lead(mid) >> 3)                     // sans les 0 de la fin
-    out = &out[neg]
+    unsafe { out = &out[neg] }
     k += 8 - i64(less + short)
     first += 48
     mid += _NUM_ZEROS
@@ -1106,19 +1106,19 @@ fn _float_write_rare(out: ptr<u8>, mant: u64, exp: u64, neg: u64) -> u64 {
     if (exp != 0) {
         if (mant != 0) {
             out[0] = 'n'                                         // sans signe
-            out[1] = 'a'
-            out[2] = 'n'
+            unsafe { out[1] = 'a' }
+            unsafe { out[2] = 'n' }
             return 3
         }
-        out[neg] = 'i'
-        out[neg + 1] = 'n'
-        out[neg + 2] = 'f'
+        unsafe { out[neg] = 'i' }
+        unsafe { out[neg + 1] = 'n' }
+        unsafe { out[neg + 2] = 'f' }
         return neg + 3
     }
     if (mant == 0) {
-        out[neg] = '0'
-        out[neg + 1] = '.'
-        out[neg + 2] = '0'
+        unsafe { out[neg] = '0' }
+        unsafe { out[neg + 1] = '.' }
+        unsafe { out[neg + 2] = '0' }
         return neg + 3
     }
     var (d: u64, k: i64) = _float_shortest(mant, -1074, 0)
@@ -1143,7 +1143,7 @@ fn _float_shortest(c: u64, q: i64, edge: u64) -> (u64, i64) {
     var h: u64 = u64(q + ((p * 1741647) >> 19) + 1)
     var pow: ptr<u64> = &_FLOAT_POW5[u64(p + 342) * 2]
     var high: u64 = pow[0]
-    var low: u64 = pow[1] + select(u64(p + 27) > 82, 1, 0)       // arrondi au-dessus, sans retenue
+    unsafe { var low: u64 = pow[1] + select(u64(p + 27) > 82, 1, 0) }       // arrondi au-dessus, sans retenue
     // le produit, sur 3 mots
     var cp: u64 = c << (h + 2)
     var p0: u64 = low * cp
@@ -1188,7 +1188,7 @@ fn _float_shortest(c: u64, q: i64, edge: u64) -> (u64, i64) {
 
 // Les 17 chiffres de d, le point après le premier, fois 10^e
 fn _float_layout(out: ptr<u8>, neg: u64, d: u64, e: i64) -> u64 {
-    out = &out[neg]
+    unsafe { out = &out[neg] }
     var top: u64 = d / 100000000
     var last: u64 = _num_digits8(d - top * 100000000)
     var first: u64 = top / 100000000
@@ -1212,8 +1212,8 @@ fn _float_place(out: ptr<u8>, neg: u64, n: u64, e: i64, first: u64, mid: u64, la
         var o: ptr<u64> = ptr<u64>(out)
         var before: u64 = w & keep
         o[0] = before | ((w ^ before) << 8) | ((keep + 1) * 46)
-        o[1] = (mid >> 48) | (last << 16)
-        o[2] = last >> 48
+        unsafe { o[1] = (mid >> 48) | (last << 16) }
+        unsafe { o[2] = last >> 48 }
         return neg + 1 + select(n > u64(e) + 2, n, u64(e) + 2)
     }
     out[0] = u8(first)
@@ -1222,20 +1222,20 @@ fn _float_place(out: ptr<u8>, neg: u64, n: u64, e: i64, first: u64, mid: u64, la
 
 // Les chiffres sont prêts, un par octet : le premier à out, 8 dans mid, 8 dans last
 fn _float_layout_far(out: ptr<u8>, neg: u64, n: u64, e: i64, mid: u64, last: u64) -> u64 {
-    var o: ptr<u64> = ptr<u64>(&out[1])
+    unsafe { var o: ptr<u64> = ptr<u64>(&out[1]) }
     if (u64(e) < 16) {                                           // 8 à 16 chiffres avant le point
         o[0] = mid
         if (e == 7) {
-            out[8] = '.'
-            out[9] = u8(mid >> 56)
-            o = ptr<u64>(&out[10])
+            unsafe { out[8] = '.' }
+            unsafe { out[9] = u8(mid >> 56) }
+            unsafe { o = ptr<u64>(&out[10]) }
             o[0] = last
         } else {
             var keep: u64 = (u64(1) << (u64(e - 8) * 8)) - 1
             var before: u64 = last & keep
-            o = ptr<u64>(&out[9])
+            unsafe { o = ptr<u64>(&out[9]) }
             o[0] = before | ((last ^ before) << 8) | ((keep + 1) * 46)
-            o[1] = last >> 56
+            unsafe { o[1] = last >> 56 }
         }
         return neg + 1 + select(n > u64(e) + 2, n, u64(e) + 2)
     }
@@ -1244,23 +1244,23 @@ fn _float_layout_far(out: ptr<u8>, neg: u64, n: u64, e: i64, mid: u64, last: u64
         var whole: u64 = u64(1 - e)
         o = ptr<u64>(out)
         o[0] = _NUM_ZEROS - 512                                  // "0.000000"
-        out = &out[whole]
+        unsafe { out = &out[whole] }
         out[0] = first
-        o = ptr<u64>(&out[1])
+        unsafe { o = ptr<u64>(&out[1]) }
         o[0] = mid
-        o[1] = last
+        unsafe { o[1] = last }
         return neg + whole + n
     }
-    out[1] = '.'
-    o = ptr<u64>(&out[2])
+    unsafe { out[1] = '.' }
+    unsafe { o = ptr<u64>(&out[2]) }
     o[0] = mid
-    o[1] = last
+    unsafe { o[1] = last }
     var at: u64 = select(n == 1, 1, n + 1)
-    out[at] = 'e'
-    out[at + 1] = '-'                                            // écrasé si e est positif
+    unsafe { out[at] = 'e' }
+    unsafe { out[at + 1] = '-' }                                            // écrasé si e est positif
     at += 1 + (u64(e) >> 63)
     var size: u64 = select(e < 0, u64(0 - e), u64(e))
-    var len: u64 = _num_write_head(&out[at], size)
+    unsafe { var len: u64 = _num_write_head(&out[at], size) }
     return neg + at + len
 }
 

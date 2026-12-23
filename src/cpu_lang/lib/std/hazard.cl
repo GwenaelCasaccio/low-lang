@@ -39,7 +39,7 @@
 // examples/hazard.cl). Les deux variantes ne se mélangent pas dans un domaine.
 //
 // free est une fonction `fn f(ctx: u64, p: u64)`, donnée à la compilation : son appel est recopié.
-
+@safety(ptr)
 import std.sys
 
 const HAZARD_THREADS = 16      // threads inscrits au plus

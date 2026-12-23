@@ -168,9 +168,6 @@ lock_kind: "@spin" "(" expr ")" -> lock_spin   // tourne N fois, puis dort sur u
          | "@write" -> lock_write              // ... un écrivain seul, prioritaire sur les nouveaux lecteurs
 block: "{" _NL stmt* "}"
      | "{" inline_stmt "}"       // one-line block: if (c) { add x, 1 }, if (x > K) { x = K }
-?unsafe_inner: lvalue "=" value         -> assign        // unsafe { ok = p[i] == 0 }
-             | lvalue AUGOP expr       -> aug_assign
-             | "return" [expr]         -> return_stmt
 ?inline_stmt: NAME [operand ("," operand)*] -> inline_instr
             | lvalue "=" expr               -> assign
             | lvalue AUGOP expr             -> aug_assign
@@ -185,7 +182,6 @@ block: "{" _NL stmt* "}"
      | branch_attr instr -> profiled_instr   // @branch(taken = 10%) before a free jcc
      | branch_attr (var_decl | assign | call_stmt) -> profiled_try  // @branch(taken = 0.2) then x = f(a)?
      | "@copy" _NL assign -> copy_stmt       // @copy then p[i] = q[j]: a whole struct, copied on purpose
-     | "@copy" _NL "unsafe" "{" lvalue "=" value "}" _NL -> unsafe_copy  // @copy then unsafe { p[i] = x } (#696)
      | "@vectorize" ["(" "unroll" "=" INT ")"] _NL while_stmt -> vectorized_while  // while (i < n && a[i] != x) { i += 1 }, by vectors
      | "@threaded" _NL while_stmt -> threaded_while     // a dispatch loop: each arm of its match jumps on its own
      | "overflow" "(" NAME ")" block _NL -> overflow_block  // overflow(check) { ... }: checked here
@@ -193,10 +189,6 @@ block: "{" _NL stmt* "}"
      | opt_attr stmt -> opt_stmt  // @opt(licm) before a loop
      | "bounds" "(" NAME ")" block _NL -> bounds_block  // bounds(check) { ... }, bounds(off) { ... }
      | "unsafe" section _NL -> unsafe_block  // unsafe { ... }: raw pointer operations written on purpose (unsafes.py, #696)
-     | "unsafe" "{" unsafe_inner "}" _NL -> unsafe_line  // unsafe { p[i] = 0 }: one statement, on its line
-     | "unsafe" "{" "var" NAME ":" kind "=" value "}" _NL -> unsafe_var  // unsafe { var q: ptr<u8> = ptr<u8>(a) }
-     | "unsafe" "{" NAME "(" [arg ("," arg)*] ")" "}" _NL -> unsafe_call  // unsafe { munmap(ptr<u8>(a), n) }
-     | "unsafe" "{" "return" "(" expr ("," expr)+ ")" "}" _NL -> unsafe_tuple  // unsafe { return (ptr<u8>(a), n) }
      | "lock" "(" lvalue ")" [lock_kind] section _NL -> lock_stmt  // lock(m[0]) { ... }: a critical section
      | "barrier" "(" lvalue "," expr ")" _NL -> barrier_stmt  // barrier(b[0], n): the n threads meet here (#198)
      | "barrier" "(" lvalue "," expr ")" "@tree" "(" expr "," expr ")" _NL -> barrier_tree  // groups of k, id the thread's number (#599)

@@ -4087,13 +4087,12 @@ $ cpu-lang check examples/unsafe.cl
   at, pointeurs : @unsafe ; 1 opération brute dans unsafe
 ```
 
-Une seule instruction tient aussi sur sa ligne : `unsafe { p[i] = 0 }`, `unsafe { s += p[i] }`,
-`unsafe { var q: ptr<u8> = ptr<u8>(a) }` (la variable reste visible après, un bloc ne crée pas
-de portée), `unsafe { munmap(ptr<u8>(a), n) }`, `unsafe { return q[i] }`,
-`unsafe { return (ptr<u8>(a), n) }`, `@copy` puis `unsafe { p[i] = x }`, et dans une
-expression : `while (unsafe { s[n] } != 0)`,
-`if (unsafe { mprotect(ptr<u8>(a), n, 0) } != 0)`. Aucune ligne ne bouge : la std passe
-ainsi sous `unsafe` (étape 3) sans décaler les numéros de ligne cités dans l'assembleur et les
+Une seule instruction tient aussi sur sa ligne, quelle qu'elle soit : `unsafe { p[i] = 0 }`,
+`unsafe { var q: ptr<u8> = ptr<u8>(a) }` (la variable reste visible après, un bloc n'ouvre pas
+de portée), `unsafe { munmap(ptr<u8>(a), n) }`, `unsafe { return tail f(&p[k]) }`,
+`unsafe { s = sum(i in 0..n) p[i] }`, `@copy` puis `unsafe { p[i] = x }`. Dans une expression,
+`unsafe { e }` : `while (unsafe { s[n] } != 0)`. Aucune ligne ne bouge : toute la std est ainsi
+sous `@safety(ptr)` (étape 3) sans décaler les numéros de ligne cités dans l'assembleur et les
 messages.
 
 **Un pointeur d'origine connue n'est pas brut** (#696, étape 2). Avec `var p: ptr<T> = &a[k]`
@@ -8201,8 +8200,7 @@ src/cpu_lang/
 - [x] `unsafe { stmt }` sur une ligne, `unsafe { e }` dans une expression ; std.rand,
   std.arena, std.task, std.file, std.num, std.sstack, std.str, std.hash et std.utf8 sous
   `@safety(ptr)`, chaque opération brute dans `unsafe` (#696, étape 3)
-- [x] std.deque, std.rc, std.text, std.io, std.bitset, std.string, std.array, std.uring,
-  std.alloc et std.work sous `@safety(ptr)` (#696, étape 3)
+- [x] Toute la std sous `@safety(ptr)`, instances de ses génériques comprises (#696, étape 3)
 - [x] `@unsafe` contagieux (un appel est une opération brute), `@trusted("raison")` : opérations
   brutes admises, raison listée par `check` (#696)
 - [x] Sous-tranches `a[lo..hi]` vérifiées sous `bounds(check)` : `hi <= a.len` et `lo <= hi`, prouvés

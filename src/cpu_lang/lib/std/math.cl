@@ -19,7 +19,7 @@
 // de 2^±1000 (2^±100 en f32), un produit de plus fait l'infini ou le sous-normal arrondi une fois.
 // log : x = 2^k m, m dans [√2/2, √2[, log m = 2 atanh(f / (2 + f)) avec f = m - 1 (fdlibm), la
 // série de atanh sur 10 termes en f64, 4 en f32. Un sous-normal est d'abord multiplié par 2^54.
-
+@safety(ptr)
 // --- exp ---
 
 @inline
@@ -140,7 +140,7 @@ fn exp_all(comptime T: type, dst: ptr<T>, a: ptr<T>, n: u64) for x86_64 {
     var i: u64 = 0
     comptime if (size_of(T) == 4) {
         while (i + 8 <= n) {
-            var v: f32x8 = a[i]
+            unsafe { var v: f32x8 = a[i] }
             var vb: i32x8 = bitcast(v)
             var ab: i32x8 = vb & 2147483647
             var av: f32x8 = bitcast(ab)
@@ -150,17 +150,17 @@ fn exp_all(comptime T: type, dst: ptr<T>, a: ptr<T>, n: u64) for x86_64 {
             @cold
             if (popcount(odd) != 0) {
                 for (var k: u64 = 0; k < 8; k += 1) {
-                    dst[i + k] = exp(T, a[i + k])
+                    unsafe { dst[i + k] = exp(T, a[i + k]) }
                 }
             } else {
                 var w: f32x8 = _exp32(f32x8, i32x8, 0, v)
-                dst[i] = w
+                unsafe { dst[i] = w }
             }
             i += 8
         }
     } else {
         while (i + 4 <= n) {
-            var v: f64x4 = a[i]
+            unsafe { var v: f64x4 = a[i] }
             var vb: i64x4 = bitcast(v)
             var ab: i64x4 = vb & 9223372036854775807
             var av: f64x4 = bitcast(ab)
@@ -170,17 +170,17 @@ fn exp_all(comptime T: type, dst: ptr<T>, a: ptr<T>, n: u64) for x86_64 {
             @cold
             if (popcount(odd) != 0) {
                 for (var k: u64 = 0; k < 4; k += 1) {
-                    dst[i + k] = exp(T, a[i + k])
+                    unsafe { dst[i + k] = exp(T, a[i + k]) }
                 }
             } else {
                 var w: f64x4 = _exp64(f64x4, i64x4, 0, v)
-                dst[i] = w
+                unsafe { dst[i] = w }
             }
             i += 4
         }
     }
     while (i < n) {
-        dst[i] = exp(T, a[i])
+        unsafe { dst[i] = exp(T, a[i]) }
         i += 1
     }
 }
@@ -189,7 +189,7 @@ fn exp_all(comptime T: type, dst: ptr<T>, a: ptr<T>, n: u64) for aarch64 {
     var i: u64 = 0
     comptime if (size_of(T) == 4) {
         while (i + 4 <= n) {
-            var v: f32x4 = a[i]
+            unsafe { var v: f32x4 = a[i] }
             var vb: i32x4 = bitcast(v)
             var ab: i32x4 = vb & 2147483647
             var av: f32x4 = bitcast(ab)
@@ -199,17 +199,17 @@ fn exp_all(comptime T: type, dst: ptr<T>, a: ptr<T>, n: u64) for aarch64 {
             @cold
             if (popcount(odd) != 0) {
                 for (var k: u64 = 0; k < 4; k += 1) {
-                    dst[i + k] = exp(T, a[i + k])
+                    unsafe { dst[i + k] = exp(T, a[i + k]) }
                 }
             } else {
                 var w: f32x4 = _exp32(f32x4, i32x4, 0, v)
-                dst[i] = w
+                unsafe { dst[i] = w }
             }
             i += 4
         }
     } else {
         while (i + 2 <= n) {
-            var v: f64x2 = a[i]
+            unsafe { var v: f64x2 = a[i] }
             var vb: i64x2 = bitcast(v)
             var ab: i64x2 = vb & 9223372036854775807
             var av: f64x2 = bitcast(ab)
@@ -219,17 +219,17 @@ fn exp_all(comptime T: type, dst: ptr<T>, a: ptr<T>, n: u64) for aarch64 {
             @cold
             if (popcount(odd) != 0) {
                 for (var k: u64 = 0; k < 2; k += 1) {
-                    dst[i + k] = exp(T, a[i + k])
+                    unsafe { dst[i + k] = exp(T, a[i + k]) }
                 }
             } else {
                 var w: f64x2 = _exp64(f64x2, i64x2, 0, v)
-                dst[i] = w
+                unsafe { dst[i] = w }
             }
             i += 2
         }
     }
     while (i < n) {
-        dst[i] = exp(T, a[i])
+        unsafe { dst[i] = exp(T, a[i]) }
         i += 1
     }
 }
@@ -311,7 +311,7 @@ fn exp_fast_all(comptime T: type, dst: ptr<T>, a: ptr<T>, n: u64) for x86_64 {
     var i: u64 = 0
     comptime if (size_of(T) == 4) {
         while (i + 8 <= n) {
-            var v: f32x8 = a[i]
+            unsafe { var v: f32x8 = a[i] }
             var vb: i32x8 = bitcast(v)
             var ab: i32x8 = vb & 2147483647
             var av: f32x8 = bitcast(ab)
@@ -319,17 +319,17 @@ fn exp_fast_all(comptime T: type, dst: ptr<T>, a: ptr<T>, n: u64) for x86_64 {
             @cold
             if (popcount(far) != 0) {
                 for (var k: u64 = 0; k < 8; k += 1) {
-                    dst[i + k] = exp_fast(T, a[i + k])
+                    unsafe { dst[i + k] = exp_fast(T, a[i + k]) }
                 }
             } else {
                 var w: f32x8 = _exp_fast32(f32x8, i32x8, 0, v)
-                dst[i] = w
+                unsafe { dst[i] = w }
             }
             i += 8
         }
     } else {
         while (i + 4 <= n) {
-            var v: f64x4 = a[i]
+            unsafe { var v: f64x4 = a[i] }
             var vb: i64x4 = bitcast(v)
             var ab: i64x4 = vb & 9223372036854775807
             var av: f64x4 = bitcast(ab)
@@ -337,17 +337,17 @@ fn exp_fast_all(comptime T: type, dst: ptr<T>, a: ptr<T>, n: u64) for x86_64 {
             @cold
             if (popcount(far) != 0) {
                 for (var k: u64 = 0; k < 4; k += 1) {
-                    dst[i + k] = exp_fast(T, a[i + k])
+                    unsafe { dst[i + k] = exp_fast(T, a[i + k]) }
                 }
             } else {
                 var w: f64x4 = _exp_fast64(f64x4, i64x4, 0, v)
-                dst[i] = w
+                unsafe { dst[i] = w }
             }
             i += 4
         }
     }
     while (i < n) {
-        dst[i] = exp_fast(T, a[i])
+        unsafe { dst[i] = exp_fast(T, a[i]) }
         i += 1
     }
 }
@@ -356,7 +356,7 @@ fn exp_fast_all(comptime T: type, dst: ptr<T>, a: ptr<T>, n: u64) for aarch64 {
     var i: u64 = 0
     comptime if (size_of(T) == 4) {
         while (i + 4 <= n) {
-            var v: f32x4 = a[i]
+            unsafe { var v: f32x4 = a[i] }
             var vb: i32x4 = bitcast(v)
             var ab: i32x4 = vb & 2147483647
             var av: f32x4 = bitcast(ab)
@@ -364,17 +364,17 @@ fn exp_fast_all(comptime T: type, dst: ptr<T>, a: ptr<T>, n: u64) for aarch64 {
             @cold
             if (popcount(far) != 0) {
                 for (var k: u64 = 0; k < 4; k += 1) {
-                    dst[i + k] = exp_fast(T, a[i + k])
+                    unsafe { dst[i + k] = exp_fast(T, a[i + k]) }
                 }
             } else {
                 var w: f32x4 = _exp_fast32(f32x4, i32x4, 0, v)
-                dst[i] = w
+                unsafe { dst[i] = w }
             }
             i += 4
         }
     } else {
         while (i + 2 <= n) {
-            var v: f64x2 = a[i]
+            unsafe { var v: f64x2 = a[i] }
             var vb: i64x2 = bitcast(v)
             var ab: i64x2 = vb & 9223372036854775807
             var av: f64x2 = bitcast(ab)
@@ -382,17 +382,17 @@ fn exp_fast_all(comptime T: type, dst: ptr<T>, a: ptr<T>, n: u64) for aarch64 {
             @cold
             if (popcount(far) != 0) {
                 for (var k: u64 = 0; k < 2; k += 1) {
-                    dst[i + k] = exp_fast(T, a[i + k])
+                    unsafe { dst[i + k] = exp_fast(T, a[i + k]) }
                 }
             } else {
                 var w: f64x2 = _exp_fast64(f64x2, i64x2, 0, v)
-                dst[i] = w
+                unsafe { dst[i] = w }
             }
             i += 2
         }
     }
     while (i < n) {
-        dst[i] = exp_fast(T, a[i])
+        unsafe { dst[i] = exp_fast(T, a[i]) }
         i += 1
     }
 }
@@ -525,7 +525,7 @@ fn log_all(comptime T: type, dst: ptr<T>, a: ptr<T>, n: u64) for x86_64 {
     var i: u64 = 0
     comptime if (size_of(T) == 4) {
         while (i + 8 <= n) {
-            var v: f32x8 = a[i]
+            unsafe { var v: f32x8 = a[i] }
             var low: f32x8 = v < 1.1754943508222875e-38                       // 0, négatif, sous-normal, -inf
             var high: f32x8 = v > 3.4028234663852886e38                      // +inf
             var nan: f32x8 = v != v
@@ -534,17 +534,17 @@ fn log_all(comptime T: type, dst: ptr<T>, a: ptr<T>, n: u64) for x86_64 {
             @cold
             if (popcount(odd) != 0) {
                 for (var k: u64 = 0; k < 8; k += 1) {
-                    dst[i + k] = log(T, a[i + k])
+                    unsafe { dst[i + k] = log(T, a[i + k]) }
                 }
             } else {
                 var w: f32x8 = _log32(f32x8, i32x8, 0, v)
-                dst[i] = w
+                unsafe { dst[i] = w }
             }
             i += 8
         }
     } else {
         while (i + 4 <= n) {
-            var v: f64x4 = a[i]
+            unsafe { var v: f64x4 = a[i] }
             var low: f64x4 = v < 2.2250738585072014e-308                       // 0, négatif, sous-normal, -inf
             var high: f64x4 = v > 1.7976931348623157e308                      // +inf
             var nan: f64x4 = v != v
@@ -553,17 +553,17 @@ fn log_all(comptime T: type, dst: ptr<T>, a: ptr<T>, n: u64) for x86_64 {
             @cold
             if (popcount(odd) != 0) {
                 for (var k: u64 = 0; k < 4; k += 1) {
-                    dst[i + k] = log(T, a[i + k])
+                    unsafe { dst[i + k] = log(T, a[i + k]) }
                 }
             } else {
                 var w: f64x4 = _log64(f64x4, i64x4, 0, v)
-                dst[i] = w
+                unsafe { dst[i] = w }
             }
             i += 4
         }
     }
     while (i < n) {
-        dst[i] = log(T, a[i])
+        unsafe { dst[i] = log(T, a[i]) }
         i += 1
     }
 }
@@ -572,7 +572,7 @@ fn log_all(comptime T: type, dst: ptr<T>, a: ptr<T>, n: u64) for aarch64 {
     var i: u64 = 0
     comptime if (size_of(T) == 4) {
         while (i + 4 <= n) {
-            var v: f32x4 = a[i]
+            unsafe { var v: f32x4 = a[i] }
             var low: f32x4 = v < 1.1754943508222875e-38                       // 0, négatif, sous-normal, -inf
             var high: f32x4 = v > 3.4028234663852886e38                      // +inf
             var nan: f32x4 = v != v
@@ -581,17 +581,17 @@ fn log_all(comptime T: type, dst: ptr<T>, a: ptr<T>, n: u64) for aarch64 {
             @cold
             if (popcount(odd) != 0) {
                 for (var k: u64 = 0; k < 4; k += 1) {
-                    dst[i + k] = log(T, a[i + k])
+                    unsafe { dst[i + k] = log(T, a[i + k]) }
                 }
             } else {
                 var w: f32x4 = _log32(f32x4, i32x4, 0, v)
-                dst[i] = w
+                unsafe { dst[i] = w }
             }
             i += 4
         }
     } else {
         while (i + 2 <= n) {
-            var v: f64x2 = a[i]
+            unsafe { var v: f64x2 = a[i] }
             var low: f64x2 = v < 2.2250738585072014e-308                       // 0, négatif, sous-normal, -inf
             var high: f64x2 = v > 1.7976931348623157e308                      // +inf
             var nan: f64x2 = v != v
@@ -600,17 +600,17 @@ fn log_all(comptime T: type, dst: ptr<T>, a: ptr<T>, n: u64) for aarch64 {
             @cold
             if (popcount(odd) != 0) {
                 for (var k: u64 = 0; k < 2; k += 1) {
-                    dst[i + k] = log(T, a[i + k])
+                    unsafe { dst[i + k] = log(T, a[i + k]) }
                 }
             } else {
                 var w: f64x2 = _log64(f64x2, i64x2, 0, v)
-                dst[i] = w
+                unsafe { dst[i] = w }
             }
             i += 2
         }
     }
     while (i < n) {
-        dst[i] = log(T, a[i])
+        unsafe { dst[i] = log(T, a[i]) }
         i += 1
     }
 }
@@ -726,8 +726,8 @@ fn _trig64(comptime V: type, comptime I: type, x: V, shift: I) -> V {
 fn _math_bits(l: ptr<u64>, o: u64) -> u64 {
     var k: u64 = o >> 6
     var sh: u64 = o & 63
-    var low: u64 = l[k] >> sh
-    var up: u64 = l[k + 1]
+    unsafe { var low: u64 = l[k] >> sh }
+    unsafe { var up: u64 = l[k + 1] }
     var back: u64 = 64 - sh
     var high: u64 = up << (back & 63)
     high = select(sh == 0, 0, high)
@@ -861,7 +861,7 @@ fn sin_all(comptime T: type, dst: ptr<T>, a: ptr<T>, n: u64) for x86_64 {
     var i: u64 = 0
     comptime if (size_of(T) == 8) {
         while (i + 4 <= n) {
-            var v: f64x4 = a[i]
+            unsafe { var v: f64x4 = a[i] }
             var vb: i64x4 = bitcast(v)
             var ab: i64x4 = vb & 9223372036854775807
             var av: f64x4 = bitcast(ab)
@@ -869,17 +869,17 @@ fn sin_all(comptime T: type, dst: ptr<T>, a: ptr<T>, n: u64) for x86_64 {
             @cold
             if (popcount(far) != 0) {
                 for (var k: u64 = 0; k < 4; k += 1) {
-                    dst[i + k] = sin(T, a[i + k])
+                    unsafe { dst[i + k] = sin(T, a[i + k]) }
                 }
             } else {
                 var w: f64x4 = _trig64(f64x4, i64x4, v, 0)
-                dst[i] = w
+                unsafe { dst[i] = w }
             }
             i += 4
         }
     }
     while (i < n) {
-        dst[i] = sin(T, a[i])
+        unsafe { dst[i] = sin(T, a[i]) }
         i += 1
     }
 }
@@ -890,7 +890,7 @@ fn sin_all(comptime T: type, dst: ptr<T>, a: ptr<T>, n: u64) for aarch64 {
     var i: u64 = 0
     comptime if (size_of(T) == 8) {
         while (i + 2 <= n) {
-            var v: f64x2 = a[i]
+            unsafe { var v: f64x2 = a[i] }
             var vb: i64x2 = bitcast(v)
             var ab: i64x2 = vb & 9223372036854775807
             var av: f64x2 = bitcast(ab)
@@ -898,17 +898,17 @@ fn sin_all(comptime T: type, dst: ptr<T>, a: ptr<T>, n: u64) for aarch64 {
             @cold
             if (popcount(far) != 0) {
                 for (var k: u64 = 0; k < 2; k += 1) {
-                    dst[i + k] = sin(T, a[i + k])
+                    unsafe { dst[i + k] = sin(T, a[i + k]) }
                 }
             } else {
                 var w: f64x2 = _trig64(f64x2, i64x2, v, 0)
-                dst[i] = w
+                unsafe { dst[i] = w }
             }
             i += 2
         }
     }
     while (i < n) {
-        dst[i] = sin(T, a[i])
+        unsafe { dst[i] = sin(T, a[i]) }
         i += 1
     }
 }
@@ -919,7 +919,7 @@ fn cos_all(comptime T: type, dst: ptr<T>, a: ptr<T>, n: u64) for x86_64 {
     var i: u64 = 0
     comptime if (size_of(T) == 8) {
         while (i + 4 <= n) {
-            var v: f64x4 = a[i]
+            unsafe { var v: f64x4 = a[i] }
             var vb: i64x4 = bitcast(v)
             var ab: i64x4 = vb & 9223372036854775807
             var av: f64x4 = bitcast(ab)
@@ -927,17 +927,17 @@ fn cos_all(comptime T: type, dst: ptr<T>, a: ptr<T>, n: u64) for x86_64 {
             @cold
             if (popcount(far) != 0) {
                 for (var k: u64 = 0; k < 4; k += 1) {
-                    dst[i + k] = cos(T, a[i + k])
+                    unsafe { dst[i + k] = cos(T, a[i + k]) }
                 }
             } else {
                 var w: f64x4 = _trig64(f64x4, i64x4, v, 1)
-                dst[i] = w
+                unsafe { dst[i] = w }
             }
             i += 4
         }
     }
     while (i < n) {
-        dst[i] = cos(T, a[i])
+        unsafe { dst[i] = cos(T, a[i]) }
         i += 1
     }
 }
@@ -948,7 +948,7 @@ fn cos_all(comptime T: type, dst: ptr<T>, a: ptr<T>, n: u64) for aarch64 {
     var i: u64 = 0
     comptime if (size_of(T) == 8) {
         while (i + 2 <= n) {
-            var v: f64x2 = a[i]
+            unsafe { var v: f64x2 = a[i] }
             var vb: i64x2 = bitcast(v)
             var ab: i64x2 = vb & 9223372036854775807
             var av: f64x2 = bitcast(ab)
@@ -956,17 +956,17 @@ fn cos_all(comptime T: type, dst: ptr<T>, a: ptr<T>, n: u64) for aarch64 {
             @cold
             if (popcount(far) != 0) {
                 for (var k: u64 = 0; k < 2; k += 1) {
-                    dst[i + k] = cos(T, a[i + k])
+                    unsafe { dst[i + k] = cos(T, a[i + k]) }
                 }
             } else {
                 var w: f64x2 = _trig64(f64x2, i64x2, v, 1)
-                dst[i] = w
+                unsafe { dst[i] = w }
             }
             i += 2
         }
     }
     while (i < n) {
-        dst[i] = cos(T, a[i])
+        unsafe { dst[i] = cos(T, a[i]) }
         i += 1
     }
 }
@@ -1070,14 +1070,14 @@ fn tanh_all(comptime T: type, dst: ptr<T>, a: ptr<T>, n: u64) for x86_64 {
     var i: u64 = 0
     comptime if (size_of(T) == 8) {
         while (i + 4 <= n) {
-            var v: f64x4 = a[i]
+            unsafe { var v: f64x4 = a[i] }
             var w: f64x4 = _tanh64(f64x4, i64x4, v)
-            dst[i] = w
+            unsafe { dst[i] = w }
             i += 4
         }
     }
     while (i < n) {
-        dst[i] = tanh(T, a[i])
+        unsafe { dst[i] = tanh(T, a[i]) }
         i += 1
     }
 }
@@ -1087,14 +1087,14 @@ fn tanh_all(comptime T: type, dst: ptr<T>, a: ptr<T>, n: u64) for aarch64 {
     var i: u64 = 0
     comptime if (size_of(T) == 8) {
         while (i + 2 <= n) {
-            var v: f64x2 = a[i]
+            unsafe { var v: f64x2 = a[i] }
             var w: f64x2 = _tanh64(f64x2, i64x2, v)
-            dst[i] = w
+            unsafe { dst[i] = w }
             i += 2
         }
     }
     while (i < n) {
-        dst[i] = tanh(T, a[i])
+        unsafe { dst[i] = tanh(T, a[i]) }
         i += 1
     }
 }

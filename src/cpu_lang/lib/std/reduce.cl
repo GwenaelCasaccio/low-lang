@@ -14,7 +14,7 @@
 // Les instances nommées en bas (sum_f32, dot_f32...) portent les contrats en cycles par élément,
 // pour chaque cœur. Le nombre d'accumulateurs U vient de `cpu-lang explore -f <fn> --set U=...` :
 // assez de chaînes indépendantes pour couvrir la latence, pas plus que les ports n'en absorbent.
-
+@safety(ptr)
 import std.option
 
 // La somme, 0 pour un tableau vide
@@ -22,7 +22,7 @@ import std.option
 fn sum(comptime T: type, a: ptr<T>, n: u64) -> T {
     comptime U = 4
     var s: T
-    s = sum(i in 0..n, unroll = U) a[i]
+    unsafe { s = sum(i in 0..n, unroll = U) a[i] }
     return s
 }
 
@@ -31,7 +31,7 @@ fn sum(comptime T: type, a: ptr<T>, n: u64) -> T {
 fn dot(comptime T: type, a: ptr<T>, b: ptr<T>, n: u64) -> T {
     comptime U = 6
     var s: T
-    s = sum(i in 0..n, unroll = U) a[i] * b[i]
+    unsafe { s = sum(i in 0..n, unroll = U) a[i] * b[i] }
     return s
 }
 
@@ -43,7 +43,7 @@ fn max(comptime T: type, a: ptr<T>, n: u64) -> Option<T> {
         return Option.None
     }
     var m: T
-    m = max(i in 0..n, unroll = U) a[i]
+    unsafe { m = max(i in 0..n, unroll = U) a[i] }
     return Option.Some(m)
 }
 
@@ -55,7 +55,7 @@ fn min(comptime T: type, a: ptr<T>, n: u64) -> Option<T> {
         return Option.None
     }
     var m: T
-    m = min(i in 0..n, unroll = U) a[i]
+    unsafe { m = min(i in 0..n, unroll = U) a[i] }
     return Option.Some(m)
 }
 
@@ -65,7 +65,7 @@ fn argmax(comptime T: type, a: ptr<T>, n: u64) -> Option<u64> {
     if (m.tag == Option.None) {
         return Option.None
     }
-    var xs: slice<T> = slice(a, n)
+    unsafe { var xs: slice<T> = slice(a, n) }
     var want: T = m.Some
     var i: u64 = 0
     i = find(x in xs) x == want
@@ -78,7 +78,7 @@ fn argmin(comptime T: type, a: ptr<T>, n: u64) -> Option<u64> {
     if (m.tag == Option.None) {
         return Option.None
     }
-    var xs: slice<T> = slice(a, n)
+    unsafe { var xs: slice<T> = slice(a, n) }
     var want: T = m.Some
     var i: u64 = 0
     i = find(x in xs) x == want
@@ -88,13 +88,13 @@ fn argmin(comptime T: type, a: ptr<T>, n: u64) -> Option<u64> {
 // Le nombre d'éléments où p est vrai ; p : une comparaison, |x| x > 3
 fn count(comptime T: type, a: ptr<T>, n: u64, comptime p: fn(T) -> bool) -> u64 {
     var k: u64 = 0
-    k = count(i in 0..n, unroll = 4) p(a[i])
+    unsafe { k = count(i in 0..n, unroll = 4) p(a[i]) }
     return k
 }
 
 // Vrai si p l'est pour un élément au moins ; s'arrête au premier
 fn any(comptime T: type, a: ptr<T>, n: u64, comptime p: fn(T) -> bool) -> bool {
-    var xs: slice<T> = slice(a, n)
+    unsafe { var xs: slice<T> = slice(a, n) }
     var r: bool = 0
     r = any(x in xs) p(x)
     return r
@@ -102,7 +102,7 @@ fn any(comptime T: type, a: ptr<T>, n: u64, comptime p: fn(T) -> bool) -> bool {
 
 // Vrai si p l'est pour tous (donc pour un tableau vide) ; s'arrête au premier faux
 fn all(comptime T: type, a: ptr<T>, n: u64, comptime p: fn(T) -> bool) -> bool {
-    var xs: slice<T> = slice(a, n)
+    unsafe { var xs: slice<T> = slice(a, n) }
     var r: bool = 0
     r = all(x in xs) p(x)
     return r
@@ -120,13 +120,13 @@ fn sum_overflow(comptime T: type, a: ptr<T>, n: u64) -> (T, bool) {
     comptime if (size_of(T) < 8) {
         if (neg == 1) {
             var w: i64 = 0
-            w = sum(i in 0..n, unroll = U) i64(a[i])
+            unsafe { w = sum(i in 0..n, unroll = U) i64(a[i]) }
             s = T(w)
             var bw: i64 = i64(s)
             o = bw != w
         } else {
             var v: u64 = 0
-            v = sum(j in 0..n, unroll = U) u64(a[j])
+            unsafe { v = sum(j in 0..n, unroll = U) u64(a[j]) }
             s = T(v)
             var bv: u64 = u64(s)
             o = bv != v
@@ -137,7 +137,7 @@ fn sum_overflow(comptime T: type, a: ptr<T>, n: u64) -> (T, bool) {
     var hi: i64 = 0
     var k: u64 = 0
     while (k < n) {
-        var x: u64 = u64(a[k])
+        unsafe { var x: u64 = u64(a[k]) }
         var c: bool = 0
         lo, c = add_overflow(lo, x)
         hi += i64(c)

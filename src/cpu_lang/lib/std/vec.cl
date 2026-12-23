@@ -13,13 +13,13 @@
 // add_f32, mul_f32... : les mêmes boucles écrites à la main, avec leurs contrats en cycles par
 // élément (`cpu-lang sim --uarch all`) : elles butent sur les ports de load/store (et, au-delà
 // du L1, sur la bande passante : essayer --data n=10000000).
-
+@safety(ptr)
 // dst[i] = f(a[i])
 @inline
 fn map(comptime T: type, dst: ptr<T>, a: ptr<T>, n: u64, comptime f: fn(T) -> T) {
     comptime U = 2
     for i in 0..n, unroll = U {
-        dst[i] = f(a[i])
+        unsafe { dst[i] = f(a[i]) }
     }
 }
 
@@ -28,7 +28,7 @@ fn map(comptime T: type, dst: ptr<T>, a: ptr<T>, n: u64, comptime f: fn(T) -> T)
 fn zip(comptime T: type, dst: ptr<T>, a: ptr<T>, b: ptr<T>, n: u64, comptime f: fn(T, T) -> T) {
     comptime U = 2
     for i in 0..n, unroll = U {
-        dst[i] = f(a[i], b[i])
+        unsafe { dst[i] = f(a[i], b[i]) }
     }
 }
 
@@ -40,8 +40,8 @@ fn scan(comptime T: type, dst: ptr<T>, a: ptr<T>, n: u64, init: T, comptime f: f
     var acc: T = init
     var i: u64 = 0
     while (i < n) {
-        acc = f(acc, a[i])
-        dst[i] = acc
+        unsafe { acc = f(acc, a[i]) }
+        unsafe { dst[i] = acc }
         i += 1
     }
 }
@@ -56,7 +56,7 @@ fn add_f32(a: ptr<f32>, b: ptr<f32>, c: ptr<f32>, n: u64) {
     @expect(golden_cove: vector_bits == 256)  // ymm : 8 f32 ou 4 f64 par instruction
     @expect(gracemont: vector_bits == 256)
     for i in 0..n, unroll = U {
-        c[i] = a[i] + b[i]
+        unsafe { c[i] = a[i] + b[i] }
     }
 }
 
@@ -70,7 +70,7 @@ fn mul_f32(a: ptr<f32>, b: ptr<f32>, c: ptr<f32>, n: u64) {
     @expect(golden_cove: vector_bits == 256)  // ymm : 8 f32 ou 4 f64 par instruction
     @expect(gracemont: vector_bits == 256)
     for i in 0..n, unroll = U {
-        c[i] = a[i] * b[i]
+        unsafe { c[i] = a[i] * b[i] }
     }
 }
 
@@ -85,7 +85,7 @@ fn fma_f32(a: ptr<f32>, b: ptr<f32>, c: ptr<f32>, n: u64) {
     @expect(golden_cove: vector_bits == 256)  // ymm : 8 f32 ou 4 f64 par instruction
     @expect(gracemont: vector_bits == 256)
     for i in 0..n, unroll = U {
-        c[i] += a[i] * b[i]
+        unsafe { c[i] += a[i] * b[i] }
     }
 }
 
@@ -99,7 +99,7 @@ fn copy_f32(d: ptr<f32>, s: ptr<f32>, n: u64) {
     @expect(golden_cove: vector_bits == 256)  // ymm : 8 f32 ou 4 f64 par instruction
     @expect(gracemont: vector_bits == 256)
     for i in 0..n, unroll = U {
-        d[i] = s[i]
+        unsafe { d[i] = s[i] }
     }
 }
 
@@ -115,7 +115,7 @@ fn add_f64(a: ptr<f64>, b: ptr<f64>, c: ptr<f64>, n: u64) {
     @expect(golden_cove: vector_bits == 256)  // ymm : 8 f32 ou 4 f64 par instruction
     @expect(gracemont: vector_bits == 256)
     for i in 0..n, unroll = U {
-        c[i] = a[i] + b[i]
+        unsafe { c[i] = a[i] + b[i] }
     }
 }
 

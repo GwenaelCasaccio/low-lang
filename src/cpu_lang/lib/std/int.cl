@@ -17,7 +17,7 @@
 // x86-64 n'a pas d'instruction pour bit_reverse : bswap, puis trois échanges par masques (bits,
 // paires, quartets). aarch64 : rbit. Une rotation de 32 ou 64 bits est une instruction, d'un compte
 // variable aussi (rol r, cl ; ror) ; de 8 ou 16 bits, deux décalages.
-
+@safety(ptr)
 import std.option
 
 // La borne du côté où a + b, a - b, a * b sont sortis, une fois le débordement connu. Non signé,

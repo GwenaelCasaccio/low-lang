@@ -16,7 +16,7 @@
 // Le producteur publie sa tête tous les B messages : celui qui s'arrête d'envoyer appelle
 // chan_flush, sinon les derniers messages restent invisibles. Le consommateur publie sa queue
 // tous les B messages ; un anneau plein en a N à lire (N >= B) : il en publiera.
-
+@safety(ptr)
 import std.option
 
 struct Chan(comptime T: type, comptime N: u64, comptime B: u64) {
