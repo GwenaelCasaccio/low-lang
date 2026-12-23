@@ -117,7 +117,7 @@ fn _text_next(s: slice<u8>, from: u64, c: u8) -> (u64, u64) {
 // --- comparer, rogner -----------------------------------------------------------------------
 
 // n octets égaux ; n >= 1
-fn _text_equal(a: ptr<u8>, b: ptr<u8>, n: u64) -> bool {
+fn _text_equal(a: ptr<u8> { a.len >= n }, b: ptr<u8> { b.len >= n }, n: u64) -> bool {
     var i: u64 = 0
     if (n < 8) {
         while (i < n && a[i] == unsafe { b[i] }) {
@@ -128,15 +128,15 @@ fn _text_equal(a: ptr<u8>, b: ptr<u8>, n: u64) -> bool {
     }
     var last: u64 = n - 8
     while (i < last) {
-        unsafe { var pa: ptr<u64> = ptr<u64>(&a[i]) }
-        unsafe { var pb: ptr<u64> = ptr<u64>(&b[i]) }
+        var pa: ptr<u64> = ptr<u64>(&a[i])
+        var pb: ptr<u64> = ptr<u64>(&b[i])
         if (pa[0] != pb[0]) {
             return 0
         }
         i += 8
     }
-    unsafe { var za: ptr<u64> = ptr<u64>(&a[last]) }     // les 8 derniers, qui recouvrent les précédents
-    unsafe { var zb: ptr<u64> = ptr<u64>(&b[last]) }
+    var za: ptr<u64> = ptr<u64>(&a[last])     // les 8 derniers, qui recouvrent les précédents
+    var zb: ptr<u64> = ptr<u64>(&b[last])
     var tail_same: bool = za[0] == zb[0]
     return tail_same
 }

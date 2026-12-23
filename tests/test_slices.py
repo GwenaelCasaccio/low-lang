@@ -680,3 +680,28 @@ def test_a_vector_read_past_the_end_traps() -> None:
     asm = codegen.generate(compile_ok(source), "t.cl")
     body = asm[asm.index("first8:") :]
     assert "cmp rsi, 7" in body[: body.index("vmovups")]
+
+
+def test_a_sum_obligation_is_tested_without_wrap() -> None:
+    """#696: `k + n <= a.len` not proven under bounds(check): tested as n <= a.len, then
+    k <= a.len - n (k + n could wrap and pass)."""
+    source = """fn same(p: ptr<u8> { p.len >= n }, n: u64) -> u8 {
+    return p[n - 1]
+}
+
+@bounds(check)
+fn at(a: slice<u8>, k: u64, n: u64) -> u8 {
+    return same(&a.ptr[k], n)
+}
+
+fn main() -> i32 {
+    var b: [u8; 4]
+    b[3] = 9
+    return i32(at(b[..], 3, 1))
+}
+"""
+    f = next(f for f in parser.parse(source).functions if f.name == "at")
+    assert ("same(&a.ptr[k], n)", "obligation k + n <= a.len : testée avant l'appel") in [(e, w) for _, e, w in f.sites]
+    asm = codegen.generate(compile_ok(source), "t.cl")
+    body = asm[asm.index("\nat:") : asm.index("\nmain:")]
+    assert "sub" in body and body.count("cmp") >= 2, body

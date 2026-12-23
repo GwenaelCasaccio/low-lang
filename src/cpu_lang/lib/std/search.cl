@@ -35,7 +35,7 @@ fn _point_near(comptime T: type, a: ptr<T>, n: u64, comptime before: fn(T) -> bo
 
 // Au-delà de 16 Kio : les deux milieux suivants possibles sont demandés d'avance, jusqu'à ce
 // qu'il reste quatre lignes de cache
-fn _point_far(comptime T: type, a: ptr<T>, n: u64, comptime before: fn(T) -> bool) -> u64 {
+fn _point_far(comptime T: type, a: ptr<T> { a.len >= n }, n: u64, comptime before: fn(T) -> bool) -> u64 {
     var at: u64 = 0
     var left: u64 = n
     @expect(branches_per_iter == 1)
@@ -43,21 +43,21 @@ fn _point_far(comptime T: type, a: ptr<T>, n: u64, comptime before: fn(T) -> boo
         var half: u64 = left >> 1
         var mid: u64 = at + half
         var next: u64 = at + ((left - half) >> 1) - 1  // ce que lira le tour suivant, ou half plus loin
-        unsafe { _soon(ptr<u8>(&a[next])) }
+        _soon(ptr<u8>(&a[next]))
         next += half
-        unsafe { _soon(ptr<u8>(&a[next])) }
-        unsafe { var x: T = a[mid - 1] }
+        _soon(ptr<u8>(&a[next]))
+        var x: T = a[mid - 1]
         at = select(before(x), mid, at)
         left -= half
     }
-    unsafe { var more: u64 = _point_near(T, &a[at], left, before) }
+    var more: u64 = _point_near(T, &a[at], left, before)
     return at + more
 }
 
 // Combien d'éléments, depuis le début, vérifient before. Le tableau est partagé : before est vrai
 // pour les premiers, faux pour tous les autres. Rend n s'il est vrai partout. Deux fonctions :
 // ensemble, la petite sauverait les registres de la grande (1,12 fois std::lower_bound sur le N2)
-fn partition_point(comptime T: type, a: ptr<T>, n: u64, comptime before: fn(T) -> bool) -> u64 {
+fn partition_point(comptime T: type, a: ptr<T> { a.len >= n }, n: u64, comptime before: fn(T) -> bool) -> u64 {
     if (n * size_of(T) > 16384) {
         return tail _point_far(T, a, n, before)
     }
@@ -68,24 +68,24 @@ fn partition_point(comptime T: type, a: ptr<T>, n: u64, comptime before: fn(T) -
 }
 
 // a trié : l'indice du premier élément qui n'est pas plus petit que x, n s'il n'y en a pas
-fn lower_bound(comptime T: type, a: ptr<T>, n: u64, x: T) -> u64 {
+fn lower_bound(comptime T: type, a: ptr<T> { a.len >= n }, n: u64, x: T) -> u64 {
     return tail partition_point(T, a, n, |y| [x] y < x)
 }
 
 // a trié : l'indice du premier élément plus grand que x, n s'il n'y en a pas
-fn upper_bound(comptime T: type, a: ptr<T>, n: u64, x: T) -> u64 {
+fn upper_bound(comptime T: type, a: ptr<T> { a.len >= n }, n: u64, x: T) -> u64 {
     return tail partition_point(T, a, n, |y| [x] y <= x)
 }
 
 // Les éléments qui vérifient first passent devant ; rend leur nombre. L'ordre n'est pas gardé
-fn partition(comptime T: type, a: ptr<T>, n: u64, comptime first: fn(T) -> bool) -> u64 {
+fn partition(comptime T: type, a: ptr<T> { a.len >= n }, n: u64, comptime first: fn(T) -> bool) -> u64 {
     var edge: u64 = 0
     var i: u64 = 0
     while (i < n) {
-        unsafe { var x: T = a[i] }
-        unsafe { var y: T = a[edge] }
-        unsafe { a[edge] = x }
-        unsafe { a[i] = y }
+        var x: T = a[i]
+        var y: T = a[edge]
+        a[edge] = x
+        a[i] = y
         var c: bool
         c = first(x)
         edge += u64(c)
