@@ -469,3 +469,70 @@ def test_the_hoisted_test_traps(tmp_path: Path) -> None:
 def test_r3_out_of_bounds_at_compile_time() -> None:
     src = '@bounds(check)\nfn f() -> u8 {\n    var t: slice<u8> = "abc"\n    return t[3]\n}\n'
     assert "t.len vaut 3" in _error(src)
+
+
+SUBSLICES = """@bounds(check)
+fn cut(a: slice<u64>, k: u64, n: u64) -> slice<u64> {
+    return a[k..k + n]
+}
+
+@bounds(check)
+fn rest(a: slice<u64>, k: u64) -> slice<u64> {
+    if (k <= a.len) {
+        return a[k..]
+    }
+    return a[..0]
+}
+
+@bounds(check)
+fn head(n: u64, a: slice<u64, n>, k: { k <= n }) -> slice<u64> {
+    return a[..k]
+}
+
+fn loose(a: slice<u64>, k: u64, n: u64) -> slice<u64> {
+    return a[k..k + n]
+}
+"""
+
+
+def test_a_subslice_is_tested_under_bounds_check() -> None:
+    """#696: a[lo..hi] under bounds(check), hi <= a.len then lo <= hi (an hi that wrapped is below lo)."""
+    module = parser.parse(SUBSLICES)
+    sites = {f.name: [w for _, _, w in f.sites] for f in module.functions}
+    assert sites["cut"] == ["sous-tranche : k + n <= a.len testé, k <= k + n testé"], sites
+    assert sites["rest"] == ["sous-tranche : k <= a.len prouvé (k <= a.len)"], sites
+    assert sites["head"] == ["sous-tranche : k <= n prouvé (k <= n)"], sites
+    text = codegen.generate(compile_ok(SUBSLICES), "t.cl")
+    traps = {
+        name: [x.split("#")[0].strip() for x in text.split(f"\n{name}:")[1].split(".size")[0].splitlines()].count("ud2")
+        for name in ("cut", "rest", "head", "loose")
+    }
+    assert traps == {"cut": 2, "rest": 0, "head": 0, "loose": 0}, traps
+
+
+def test_a_subslice_of_an_array_out_of_bounds_at_compile_time() -> None:
+    src = "@bounds(check)\nfn f() -> u64 {\n    var a: [u64; 4]\n    var t: slice<u64> = a[1..5]\n    return t.len\n}\n"
+    assert "5 <= 4 est faux" in _error(src)
+
+
+@needs_cc
+def test_a_subslice_past_the_end_traps(tmp_path: Path) -> None:
+    path = tmp_path / "s.cl"
+    path.write_text(
+        SUBSLICES
+        + """
+test "sous-tranches" {
+    var a: [u64; 8]
+    var x: slice<u64> = cut(a[..], 2, 6)
+    assert(x.len == 6)
+    var y: slice<u64> = rest(a[..], 9)
+    assert(y.len == 0)
+    var z: slice<u64> = cut(a[..], 4, 6)
+    assert(z.len == 6)
+}
+"""
+    )
+    outcomes, diags, _ = testing.run(path)
+    assert not [d for d in diags if d.level is Level.ERROR], diags
+    assert len(outcomes) == 1 and not outcomes[0].ok, outcomes
+    assert "indice 10 hors de la tranche (longueur 8)" in outcomes[0].detail, outcomes[0].detail

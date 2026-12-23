@@ -28,6 +28,8 @@ is first compared to `a.len`, `@cold if (i >= a.len) { ud2 }` (cmp + jae, macro-
 trap after the function's code; brk on aarch64). Under `cpu-lang test` the trap is a call to
 the harness's `cl_bounds(line, i, a.len)`, which says where and with what. The branch is
 declared never taken (BranchProfile.bounds): the metric `checks_per_iter` counts them.
+A sub-slice `a[lo..hi]` of a slice or an array is checked too: `hi <= a.len`, then `lo <= hi`
+(an hi that wrapped is below lo), each proven or tested (#696).
 """
 
 from __future__ import annotations
@@ -900,6 +902,47 @@ class _Fn:
             self.site(line, e, f"gardée : {self.kept.get(id(e), 'hors d’une boucle sur la tranche')}")
             index = self.expr(e.index, line)
             out.append(self.check(s.Cond(index, ">=", self.length(e.base), line), index, e.base, line))
+        for r in _ranges([x for x in own if not _is_block(x)]):
+            if str(r) not in seen and (end := self.end(r.base)) is not None:
+                seen.add(str(r))
+                out += self.subslice(r, end, line)
+        return out
+
+    def end(self, base: str) -> s.Expr | None:
+        """The length a[lo..hi] must stay within: a slice's, an array's; None for a pointer (#696)."""
+        if base in self.slices:
+            return self.length(base)
+        if (m := _ARRAY.fullmatch(self.kinds.get(base, "") or self.inside(base))) is not None:
+            return _number(m.group(2))
+        if base in self.arrays and self.arrays[base][1] is not None:
+            return _number(str(self.arrays[base][1]))
+        return None
+
+    def subslice(self, r: s.Range, end: s.Expr, line: int) -> list[s.Stmt]:
+        """a[lo..hi] under bounds(check) (#696): hi <= a.len, then lo <= hi (an hi that wrapped is
+        below lo), each proven (refine.py) or tested; the trap reports hi, or lo."""
+        hi = r.hi if r.hi is not None else end
+        goals = [] if r.hi in (None, s.Imm(0)) else [(refine.Fact(self.normal(r.hi), "<=", end), r.hi, ">")]
+        if r.lo is not None and r.lo != s.Imm(0):
+            goals.append((refine.Fact(self.normal(r.lo), "<=", self.normal(hi)), r.lo, "<"))
+        out: list[s.Stmt] = []
+        why: list[str] = []
+        for goal, shown, op in goals:
+            if isinstance(goal.lhs, s.Imm) and isinstance(goal.rhs, s.Imm):
+                if goal.lhs.value > goal.rhs.value:
+                    raise self.error(line, f"{r} hors de la tranche : {self.show(goal)} est faux")
+                why.append(f"{self.show(goal)} vérifié à la compilation")
+                continue
+            if by := self.holds(goal):
+                why.append(f"{self.show(goal)} prouvé{' par le SMT' if by == 'SMT' else ''}{self.whence(goal)}")
+                continue
+            why.append(f"{self.show(goal)} testé")
+            value = self.expr(shown, line)
+            other = self.expr(hi, line) if op == "<" else end
+            cond = s.Cond(value, ">", other, line) if op == ">" else s.Cond(self.expr(hi, line), "<", value, line)
+            out.append(self.check(cond, value, r.base, line))
+        if why:
+            self.sites.append((line, str(r), "sous-tranche : " + ", ".join(why)))
         return out
 
     def ranged(self, e: s.Index, length: s.Expr | None) -> str | None:
@@ -1242,6 +1285,11 @@ def _accesses(node: Any, slices: dict[str, str]) -> list[s.Index]:
 
     visit(node)
     return out
+
+
+def _ranges(node: Any) -> list[s.Range]:
+    """The sub-slices a[lo..hi] taken in node."""
+    return [n for n in _nodes(node) if isinstance(n, s.Range)]
 
 
 def _offset(index: Any, var: str) -> int | None:

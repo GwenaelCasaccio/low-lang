@@ -5891,6 +5891,32 @@ prédiction, et `@expect(checks_per_iter == 0)` compte ceux qui restent dans une
 `cpu-lang test`, le piège devient un appel au harnais qui dit où, et avec quoi :
 `ligne 39 : indice 4 hors de la tranche (longueur 4), bounds(check)`.
 
+**Sous-tranches** (#696). Sous `bounds(check)`, `a[lo..hi]` sur une tranche ou un tableau est
+vérifié aussi : d'abord `hi <= a.len`, puis `lo <= hi`. Le second test attrape aussi un `hi`
+qui a débordé, puisqu'il est alors plus petit que `lo`. Chacun est prouvé comme un raffinement
+(Fourier-Motzkin, puis le SMT), sinon testé, et décidé à la compilation quand les deux côtés
+sont des constantes (`a[1..5]` sur un `[u64; 4]` : une erreur). `a[lo..]` ne teste que
+`lo <= a.len`, `a[..hi]` que `hi <= a.len`. Le rapport le dit, et le harnais montre la borne
+fautive : `indice 10 hors de la tranche (longueur 8)` pour `a[4..10]`.
+
+```
+@bounds(check)
+fn cut(a: slice<u64>, k: u64, n: u64) -> slice<u64> {
+    return a[k..k + n]      // k + n <= a.len testé, k <= k + n testé
+}
+
+@bounds(check)
+fn rest(a: slice<u64>, k: u64) -> slice<u64> {
+    if (k <= a.len) {
+        return a[k..]       // k <= a.len prouvé par le if : aucun test
+    }
+    return a[..0]
+}
+```
+
+Sur un `ptr<T>`, la fin n'a pas de longueur à laquelle se comparer : c'est l'affaire de
+`unsafe` (voir « Opérations brutes sur pointeur »).
+
 **Vérifications retirées quand elles sont prouvées**, par des règles fixes, et le rapport
 de chaque boucle dit pour chaque accès ce qui a été fait :
 
@@ -8080,6 +8106,8 @@ src/cpu_lang/
 - [x] Opérations brutes sur pointeur (`p[i]` sur un `ptr<T>`, `&p[k]`, `ptr<T>(u64)`) : listées par
   `check`, `unsafe { }` et `@unsafe` les disent voulues, avertissement hors de `unsafe` sous
   `@safety(ptr)` (#696, étape 1)
+- [x] Sous-tranches `a[lo..hi]` vérifiées sous `bounds(check)` : `hi <= a.len` et `lo <= hi`, prouvés
+  ou testés (#696)
 - [x] Appel discriminant `index<..> check` : un argument non prouvé testé à l'appel, un argument
   prouvé sans test, dans le rapport et `checks_per_iter` (#219)
 - [x] Coût par construction : tests de bornes, de débordement, copies de structs, mesuré par la
