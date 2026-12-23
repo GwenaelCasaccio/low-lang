@@ -3059,6 +3059,23 @@ sans solveur, le même assembleur, octet pour octet (testé sur les deux cibles)
 d'un bloc figé gardent leurs formes une à une figées aussi : la comparaison se refait à
 l'identique.
 
+**advise** (#695) : la règle `extraction` prend aussi chaque bloc de base d'une boucle entier.
+Ses trois meilleures réécritures, moins chères telles qu'écrites que le bloc, passent au
+simulateur et à la vérification comme toute réécriture. Le titre dit les lignes réécrites, le
+bloc après, le coût avant et après, les variables ajoutées ou retirées, et la contrainte serrée
+avant et après :
+
+```
+lignes 360 à 374, le bloc choisi ensemble : var t7: u64 = a[i] ; s0 = s0 + t7 ; s1 = s1 + 3 * t7 ;
+… : … par tour, …, ajoute t7, … (avant, le port p1 sature : … ; après, …)
+```
+
+Dans `two_stats`, chaque forme seule (`a[i] + (a[i] << 1)`) perd 8 % : elle relit `a[i]` là
+où la boucle est tenue par ses chargements. Le bloc, lui, charge `a[i]` une fois pour ses trois
+sommes : 8,7 → 8,2 cycles par tour au simulateur (+6 %). Une forme que le générateur de code
+refuse (plus de registre libre pour un résultat intermédiaire, un arbre trop profond) n'est
+jamais proposée : le bloc d'origine se compile, elle non, elle est écartée.
+
 ### `cpu-lang profile` : les cycles du programme réel, boucle par boucle
 
 `bench` mesure une boucle avec ses `@data`. `profile` exécute le programme entier, avec ses
@@ -8614,7 +8631,7 @@ src/cpu_lang/
 - [ ] Extraction d'un bloc de base : copies exactes et pression sur les registres (#694 ; fait :
   copies, registres, temps du solveur mesuré, la limite de 10 s tient)
 - [ ] Extraction d'un bloc de base : advise, `@opt(extract)`, choix figé (#695 ; fait :
-  `@opt(extract(block))`, choix figé)
+  `@opt(extract(block))`, choix figé, advise)
 - [x] `advise` : trois niveaux, sûre / hypothèse (confirmée par `--apply`) / explication (ce
   que le compilateur fait déjà : la division par une constante) (#10)
 - [x] `advise`, infrastructure : alias (`alias.py` : non / peut / certain, par `noalias`, types

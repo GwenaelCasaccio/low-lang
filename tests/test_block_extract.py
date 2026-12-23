@@ -11,6 +11,7 @@ from cpu_lang import syntax as s
 from cpu_lang.conditions import Kinds
 from cpu_lang.ir import Level
 from cpu_lang.uarch import GOLDEN_COVE, NEOVERSE_N2
+from cpu_lang.uarch.model import Uarch
 
 from .test_comptime_functions import both
 
@@ -281,6 +282,25 @@ def test_the_reloads_as_written_are_read_in_the_assembly() -> None:
     assert around == ["n", "p0", "p1", "p2", "p3", "p4", "p5", "t"]
     pads = len(around) - len(blockextract.PADDED)
     shared = ["var t0: u64 = x * 9", "u = u + (y + t0)", "v = v + (t0 + z)", "i += 1"]
-    cost = blockextract._cost(shared, GOLDEN_COVE, block, kinds, blockextract._live_out(block), pads)
-    assert cost.reloads == 1
+    cost, compiles = blockextract._cost(shared, GOLDEN_COVE, block, kinds, blockextract._live_out(block), pads)
+    assert compiles and cost.reloads == 1
     assert "les registres débordent : 1 accès à la pile par tour" in cost.explanation
+
+
+def test_a_form_the_code_generator_refuses_is_never_returned(monkeypatch: pytest.MonkeyPatch) -> None:
+    """No register left for a temporary (a deep tree): the block compiles, the form does not."""
+    module = parser.parse(COPIED, expand=False)
+    (block,) = [b for f in module.functions for b in blockextract.blocks(f, module) if b.in_loop]
+    monkeypatch.setattr(blockextract, "_cheaper", lambda after, before: True)  # every choice
+    assert blockextract.rewrite(block, module, GOLDEN_COVE)
+    real = blockextract._cost
+    written = [blockextract.text_of(st) for st in block.statements]
+
+    def refused(  # noqa: PLR0917 (as _cost)
+        text: list[str], ua: Uarch, block: blockextract.Block, kinds: Kinds, live: set[str], pads: int = 0
+    ) -> tuple[extract.Choice, bool]:
+        choice, compiles = real(text, ua, block, kinds, live, pads)
+        return choice, compiles and text == written
+
+    monkeypatch.setattr(blockextract, "_cost", refused)
+    assert blockextract.rewrite(block, module, GOLDEN_COVE) == []

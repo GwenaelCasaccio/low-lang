@@ -150,7 +150,7 @@ def rewrite(
     )
     found = extract.extract_block(g, classes, ua, 2 * k, chains=chains, into=into, pressure=pressure, seconds=seconds)
     pads = max(0, len(around) - len(PADDED))
-    before = _cost([_text(st) for st in block.statements], ua, block, kinds, live, pads)
+    before, written = _cost([_text(st) for st in block.statements], ua, block, kinds, live, pads)
     out: list[Rewritten] = []
     for choice in found.choices:
         try:
@@ -161,9 +161,9 @@ def rewrite(
             if strict:  # the tests: a schedule that changes a value is a bug of ours
                 raise AssertionError(f"{block.lines} : {text}")
             continue  # never a schedule that changes a value
-        after = _cost(text, ua, block, kinds, live, pads)
-        if not _cheaper(after, before):
-            continue
+        after, compiles = _cost(text, ua, block, kinds, live, pads)
+        if not _cheaper(after, before) or (written and not compiles):
+            continue  # a form the code generator refuses (no register left for a temporary): never
         declared = {st.name for st in block.statements if isinstance(st, s.VarDecl)}
         kept = {line.split(":")[0].removeprefix("var ").strip() for line in text if line.startswith("var ")}
         out.append(Rewritten(block, text, before, after, choice, temps, sorted(declared - kept - set(temps))))
@@ -179,7 +179,7 @@ def cost(block: Block, module: s.Module, ua: Uarch, text: list[str]) -> extract.
     built.statements(block.statements)
     kinds = Kinds(module, block.function.body, block.function.params)
     pads = max(0, len(_around(block, kinds, built)) - len(PADDED))
-    return _cost(text, ua, block, kinds, _live_out(block), pads)
+    return _cost(text, ua, block, kinds, _live_out(block), pads)[0]
 
 
 def proves(block: Block, module: s.Module, text: list[str]) -> bool:
@@ -540,13 +540,14 @@ def _parse(text: list[str]) -> tuple[s.Stmt, ...]:
 
 def _cost(  # noqa: PLR0917 (the block's terms, each named)
     text: list[str], ua: Uarch, block: Block, kinds: Kinds, live: set[str], pads: int = 0
-) -> extract.Choice:
+) -> tuple[extract.Choice, bool]:
     """The cost as written of statements: the ports of each value's operations
     (extract.tree_costs, the variables in registers, what a line repeats computed again); on
     x86 the instructions and the copies of the statements compiled in a loop
     (extract.compiled_loop), else the copies extract.copies_of counts. pads: as many variables
     read in the loop after them, the function's live around the block: the stack accesses
-    (spills) the statements add to the loop are reloads, a load each."""
+    (spills) the statements add to the loop are reloads, a load each. With it, whether x86 compiled
+    the statements (always true on aarch64: not compiled)."""
     body = _parse(text)
     costs: list[extract.NodeCost] = []
     for st in body:
@@ -554,6 +555,7 @@ def _cost(  # noqa: PLR0917 (the block's terms, each named)
             costs += extract.tree_costs(e, ua, copies=False)
     slots = sum(c.slots for c in costs)
     copies = reloads = 0
+    compiles = True
     if ua.isa != "aarch64":
         declared = {st.name for st in body if isinstance(st, s.VarDecl)}
         params = _params(body, block.kind, kinds, declared)
@@ -575,6 +577,7 @@ def _cost(  # noqa: PLR0917 (the block's terms, each named)
             reloads = max(0, sum(map(extract.is_reload, loop)) - sum(map(extract.is_reload, bare)))
             slots += reloads - sum(map(extract.is_reload, compiled))  # those on its lines are counted
         else:
+            compiles = loop is not None
             copies = sum(extract.copies_of(*_into(st)) for st in body)
             slots += copies
         costs += [extract._copy(ua)] * copies
@@ -584,9 +587,10 @@ def _cost(  # noqa: PLR0917 (the block's terms, each named)
     if reloads:
         bounds = (*bounds, extract.Bound("registres", f"les registres débordent : {reloads} accès à la pile par tour"))
     uops = sum(len(c.uops) for c in costs)
-    return extract.Choice(
+    choice = extract.Choice(
         None, {}, cycles, uops, saturated, load, ports, None, 0, bounds, slots=slots, copies=copies, reloads=reloads
     )
+    return choice, compiles
 
 
 def _around(block: Block, kinds: Kinds, built: _Builder) -> list[str]:

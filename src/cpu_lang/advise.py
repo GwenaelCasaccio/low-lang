@@ -39,6 +39,7 @@ from cpu_lang import (
     alias,
     bench,
     benchrun,
+    blockextract,
     codegen,
     dataflow,
     effects,
@@ -819,6 +820,49 @@ def extractions(module: s.Module, lines: list[str], ua: Uarch) -> Iterator[Rewri
         yield Rewrite("extraction", str(extract.SolverMissingError()), None, "\n".join(lines), explanation=True)
         return
     yield from _ruled("extraction", module, lines, ua)
+    yield from block_extractions(module, lines, ua)
+
+
+def block_extractions(module: s.Module, lines: list[str], ua: Uarch) -> Iterator[Rewrite]:
+    """The rule extraction on a whole basic block of a loop (#695): its values chosen together
+    (blockextract.py), a value two lines read computed once, the copies and the registers counted.
+    The EXTRACTED best, cheaper as written than the block, go to the simulator and the check like
+    any rewrite. The title says the lines, the variables added or removed, and the tight
+    constraint before and after."""
+    source = "\n".join(lines) + "\n"
+    for f in _own_functions(module):
+        for b in blockextract.blocks(f, module):
+            if not b.in_loop:
+                continue
+            try:
+                found = blockextract.rewrite(b, module, ua, EXTRACTED)
+            except extract.SolverMissingError:
+                return
+            for r in found:
+                text = blockextract.apply(source, r)
+                if text is None:
+                    continue
+                first, last = b.lines
+                grown = len(r.text) - len(b.statements)
+                variables = [f"ajoute {', '.join(r.temporaries)}"] if r.temporaries else []
+                variables += [f"retire {', '.join(r.removed)}"] if r.removed else []
+                proven = "" if r.choice.proven else ", limite de temps : la meilleure trouvée"
+                title = (
+                    f"lignes {first} à {last}, le bloc choisi ensemble : {' ; '.join(r.text)} : "
+                    f"{extract.cycles_text(r.before.cycles)} → {extract.cycles_text(r.after.cycles)} par tour, "
+                    f"{r.before.uops} → {r.after.uops} uops"
+                    + (f", {' ; '.join(variables)}" if variables else "")
+                    + f" (avant, {r.before.explanation} ; après, {r.choice.explanation or r.after.explanation}"
+                    f"{proven})"
+                )
+                yield Rewrite(
+                    "extraction",
+                    title,
+                    f.name,
+                    text,
+                    [last + 1] * grown if grown > 0 else [],
+                    removed=[last + 1] * -grown if grown < 0 else [],
+                )
 
 
 def lookup_tables(module: s.Module, lines: list[str]) -> Iterator[Rewrite]:

@@ -153,14 +153,19 @@ def test_the_example_four_rewrites_checked() -> None:
     assert "    assert(weighted(p_value, p_weight, 2) == 600 + 37 + 44 + 24 + 1 + 8)\n" in arrays.rewrite.text
     (prefetch,) = [a for a in found if a.rewrite.kind == "prefetch"]  # scattered: 11.6 -> 10.6 (measured 11.2 -> 10.0)
     assert prefetch.rewrite.function == "scattered" and prefetch.ok and prefetch.gain > 0.05
-    # scattered: x * 3 + 1 ten times, imul off port 1 and the chain shorter, 11.6 -> 7.5 (#681);
-    # two_stats: a[i] + (a[i] << 1) reads a[i] again where the loop is held by its loads, 8.7 -> 9.3
+    # scattered: x * 3 + 1 ten times, imul off port 1 and the chain shorter, 11.6 -> 5.8 (#681, #694);
+    # two_stats: a[i] + (a[i] << 1) reads a[i] again where the loop is held by its loads, 8.7 -> 9.3,
+    # but the block chosen together (#695) loads a[i] once for its three sums: 8.7 -> 8.2
     extracted: dict[str | None, advise.Advice] = {}
     for a in found:
         if a.rewrite.kind == "extraction" and a.gain > extracted.get(a.rewrite.function, a).gain - 1e-9:
             extracted[a.rewrite.function] = a  # the best form of each function, as the list shows it
     assert extracted["scattered"].ok and extracted["scattered"].gain > prefetch.gain + 0.2
-    assert extracted["two_stats"].gain < 0
+    lines = [a for a in found if a.rewrite.kind == "extraction" and a.rewrite.function == "two_stats"]
+    assert all(a.gain < 0 for a in lines if not a.rewrite.title.startswith("lignes "))
+    block = extracted["two_stats"]
+    assert block.rewrite.title.startswith("lignes 360 à 374, le bloc choisi ensemble : ") and block.ok
+    assert block.gain > 0.02 and "par tour" in block.rewrite.title
     struct = next(a for a in found if a.rewrite.kind == "struct")
     assert "test" in struct.checked and "@data" not in struct.checked  # the layout changes what @data means
 
