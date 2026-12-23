@@ -43,9 +43,11 @@ extract raises SolverMissingError and its callers say so.
 from __future__ import annotations
 
 import itertools
+import math
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from typing import Any
 
 from cpu_lang import egraph
 from cpu_lang import syntax as s
@@ -98,6 +100,7 @@ class Choice:
     proven: bool = True  # False: out of time, the best found, maybe not the cheapest
     slots: int = 0  # its instructions, copies included: the front end renames issue_width a cycle
     copies: int = 0  # the `mov r, r` among them (x86: two-operand arithmetic)
+    modeled: int = 0  # the copies the integer program counted (_copies): the same, but for a form computed twice
 
     @property
     def explanation(self) -> str:
@@ -254,7 +257,10 @@ def extract(
     def make(chosen: dict[int, ENode]) -> Choice:
         return _choice(g, root, chosen, ua, carried=carried, registers=registers)
 
-    out.choices = _solve(g, [root], ua, k, chains, carried, registers, seconds, make, lambda c: canonical(c.expr), out)
+    units = [(g.find(root), carried)]
+    out.choices = _solve(
+        g, [root], ua, k, chains, carried, registers, seconds, make, lambda c: canonical(c.expr), out, units
+    )
     return out
 
 
@@ -274,6 +280,8 @@ class BlockChoice:
     latency: int | None
     bounds: tuple[Bound, ...] = ()
     proven: bool = True
+    copies: int = 0  # x86's mov r, r, as the code generator writes them (copies_of)
+    modeled: int = 0  # the copies the integer program counted (_copies)
 
     @property
     def explanation(self) -> str:
@@ -296,25 +304,28 @@ def extract_block(
     k: int = 1,
     *,
     chains: list[tuple[str, int]] | None = None,
+    into: list[str | None] | None = None,
     registers: int | None = None,
     seconds: float = SECONDS,
 ) -> BlockExtraction:
     """The k cheapest sets of forms for these roots, chosen together: egg's model with one chosen
     node in each root class, the operands and costs shared. chains: (variable, root) pairs, a
     variable whose value goes from the start of the block to that root and back (a loop): T is
-    at least the latency of each chain."""
+    at least the latency of each chain. into: the variable each root is written to (None: a
+    register of its own, a store's value or index), for the copies of x86."""
+    units = [(g.find(r), v) for r, v in zip(roots, into or [None] * len(roots), strict=True)]
     roots = list(dict.fromkeys(g.find(r) for r in roots))
     pairs = [(c, g.find(r)) for name, r in chains or () if (c := _carried(g, name)) is not None]
     out = BlockExtraction()
 
     def make(chosen: dict[int, ENode]) -> BlockChoice:
-        return _block_choice(g, roots, chosen, ua, chains=pairs, registers=registers)
+        return _block_choice(g, units, chosen, ua, chains=pairs, registers=registers)
 
     def key(c: BlockChoice) -> str:
         return " ; ".join(canonical(e) for e in c.exprs)
 
     found = Extraction()
-    out.choices = _solve(g, roots, ua, k, pairs, None, registers, seconds, make, key, found)
+    out.choices = _solve(g, roots, ua, k, pairs, None, registers, seconds, make, key, found, units, share=True)
     out.seconds, out.status, out.variables, out.constraints = (
         found.seconds,
         found.status,
@@ -336,8 +347,13 @@ def _solve[C: (Choice, BlockChoice)](  # noqa: PLR0917 (the model's terms, each 
     make: Callable[[dict[int, ENode]], C],
     key: Callable[[C], str],
     out: Extraction,
+    units: list[tuple[int, str | None]],
+    *,
+    share: bool = False,
 ) -> list[C]:
-    """The integer program and its k best solutions, each made a choice by make."""
+    """The integer program and its k best solutions, each made a choice by make. units: each
+    root and the variable it is written to, for the copies (_copies); share: a class read twice
+    is held in a variable of its own (a block), else computed again (an expression)."""
     try:
         import highspy  # noqa: PLC0415  (optional: the solve extra)
     except ImportError:
@@ -355,7 +371,7 @@ def _solve[C: (Choice, BlockChoice)](  # noqa: PLR0917 (the model's terms, each 
         for n in sorted(g.nodes[c], key=repr):
             if any(g.find(kid) == c for kid in n[1]):
                 continue  # reads its own class: never part of a finite form
-            nodes.append((c, n, node_cost(g, n, ua, carried)))
+            nodes.append((c, n, node_cost(g, n, ua, carried, copies=ua.isa == "aarch64")))
     x = [h.addBinary() for _ in nodes]
     by_class: dict[int, list[int]] = {c: [] for c in classes}
     for i, (c, _, _) in enumerate(nodes):
@@ -386,25 +402,32 @@ def _solve[C: (Choice, BlockChoice)](  # noqa: PLR0917 (the model's terms, each 
                 rows += 1
         h.addConstr(cycles - d[root] >= 0)
         rows += 1
+    copied, more = _copies(h, g, nodes, x, by_class, units, share) if ua.isa != "aarch64" else ([], 0)
+    rows += more
+    copy = _copy(ua)
     slots = [(i, cost.slots) for i, (_, _, cost) in enumerate(nodes) if cost.slots]
-    if slots:  # the front end: W T >= the instructions renamed
-        h.addConstr(ua.issue_width * cycles - sum((w * x[i] for i, w in slots), start=0 * x[0]) >= 0)
+    if slots:  # the front end: W T >= the instructions renamed, the copies among them
+        renamed = sum((w * x[i] for i, w in slots), start=0 * x[0]) + sum(copied, start=0 * x[0])
+        h.addConstr(ua.issue_width * cycles - renamed >= 0)
         rows += 1
     if registers is not None:
         computed = [x[i] for i, (_, _, cost) in enumerate(nodes) if cost.uops]
         if computed:
             h.addConstr(sum(computed, start=0 * x[0]) <= registers)
             rows += 1
-    port_sets = sorted({p for _, _, cost in nodes for p in cost.uops if p}, key=sorted)
+    port_sets = sorted({p for _, _, cost in [*nodes, (0, None, copy)] for p in cost.uops if p}, key=sorted)
     for subset in _unions(port_sets):
         terms = [(i, sum(1 for p in cost.uops if p and p <= subset)) for i, (_, _, cost) in enumerate(nodes)]
         terms = [(i, w) for i, w in terms if w]
-        if terms:
-            h.addConstr(len(subset) * cycles - sum((w * x[i] for i, w in terms), start=0 * x[0]) >= 0)
+        per_copy = sum(1 for p in copy.uops if p and p <= subset)
+        if terms or (per_copy and copied):
+            used = sum((w * x[i] for i, w in terms), start=0 * x[0]) + per_copy * sum(copied, start=0 * x[0])
+            h.addConstr(len(subset) * cycles - used >= 0)
             rows += 1
     uops = sum((len(cost.uops) * x[i] for i, (_, _, cost) in enumerate(nodes)), start=0 * x[0])
+    uops += max(1, len(copy.uops)) * sum(copied, start=0 * x[0])  # a copy without a port is a slot all the same
     h.minimize(cycles + 1e-3 * uops + 1e-5 * sum(x, start=0 * x[0]))
-    out.variables, out.constraints = len(x) + len(t) + 1, rows
+    out.variables, out.constraints = h.getNumCol(), rows
     found: list[C] = []
     seen: set[str] = set()
     for _ in range(8 * k):  # forms that differ only by the order of operands count once
@@ -417,6 +440,7 @@ def _solve[C: (Choice, BlockChoice)](  # noqa: PLR0917 (the model's terms, each 
         chosen = {c: nodes[i][1] for c in classes for i in by_class[c] if h.val(x[i]) > 0.5}
         choice = make(chosen)
         choice.proven = not late
+        choice.modeled = round(sum(h.val(v) for v in copied)) if copied else 0
         if (got := key(choice)) not in seen:
             seen.add(got)
             found.append(choice)
@@ -432,9 +456,175 @@ def _solve[C: (Choice, BlockChoice)](  # noqa: PLR0917 (the model's terms, each 
     return found
 
 
+def _copies(  # noqa: PLR0917 (the model's terms, each named)
+    h: Any,
+    g: EGraph,
+    nodes: list[tuple[int, ENode, NodeCost]],
+    x: list[Any],
+    by_class: dict[int, list[int]],
+    units: list[tuple[int, str | None]],
+    share: bool,
+) -> tuple[list[Any], int]:
+    """x86's `mov r, r` in the integer program, linear, without products (#694); copies_of says
+    the same of a form. The left chain of a value: the operands computed in its register, from
+    the node down its left operands (`k * x` with k a power of two is `shl x`: its right one).
+
+    - A variable at the bottom of a chain is copied there, unless it is the chain's own
+      destination. z_w[n] (node n on the chain of the value written to w) and y_w[c] (class c
+      on it) are exact, bounded from both sides: y_w[root] = 1, z_w[n] = x[n] and y_w[class
+      of n], y_w[kid] = the or of the z_w of the nodes it is the left operand of.
+    - The destination read after its register is written (`x = (x << 1) + x`: x read by the
+      right operand of a node on the chain) means the value computed aside, then copied back
+      (cb_w), and the variable at the bottom copied too. r_w[c] (class c computed after the
+      destination is written) is bounded from below: the right operands of the chain, and all
+      the classes they read. A copy back into w is free when the top node adds a constant:
+      `lea w, [t + k]`.
+      Not the right operand of `w op (...)` with op in SPECIAL: computed first, then `op w, t`.
+    - share: a class read twice (held[c] >= (reads - 1) / M, a leaf excepted) is in a variable
+      of its own, computed before, read by name: a copy where a chain reaches it, and neither
+      the chain nor r_w go through it.
+    - `mov t, x ; add t, k` is lea (node_cost); `x & 0xff` movzx and `(x >> k) & m` rorx then
+      and write their destination from any register: no copy.
+    Returns the copy variables and the number of rows."""
+    rows = 0
+    big = len(nodes) + 2
+
+    def zero() -> Any:
+        return 0 * x[0]
+
+    def leaf(c: int) -> Any:
+        return sum((x[i] for i in by_class[c] if nodes[i][1][0][0] in ("name", "imm")), start=zero())
+
+    names = {c: [(i, str(nodes[i][1][0][1])) for i in by_class[c] if nodes[i][1][0][0] == "name"] for c in by_class}
+    fields: dict[int, list[int]] = {}  # class of x >> k -> the nodes (x >> k) & m reading it
+    left: dict[int, int] = {}  # node -> its class computed in its register
+    copying: set[int] = set()  # nodes whose left variable is copied (not lea, not a field)
+    for i, (_, (op, kids), cost) in enumerate(nodes):
+        if op[0] not in MNEMONICS or len(kids) != 2:
+            continue
+        a, b = g.find(kids[0]), g.find(kids[1])
+        ka, kb = g.constant(a), g.constant(b)
+        if op[0] == "*" and ka is not None and ka > 1 and ka & (ka - 1) == 0:
+            a, b, ka, kb = b, a, kb, ka  # shl of the right operand
+        if op[0] == "&" and kb is not None and kb in (0xFF, 0xFFFF, 0xFFFF_FFFF):
+            if not names[a]:
+                left[i] = a  # a value computed in the register, then movzx in place
+            continue  # movzx from any register: no copy
+        if op[0] == "&" and _mask(kb) and any(_shifted(g, n) for n in g.nodes[a]):
+            fields.setdefault(a, []).append(i)
+            continue  # rorx t, x, k then and t, m: no chain, no copy, the shift's included
+        left[i] = a
+        if cost.instr != "lea" and not (op[0] in ("+", "-") and _adds(g, (op, kids))):
+            copying.add(i)  # v ± k never copies: add v, k on its own chain, else lea t, [v + k]
+    held: dict[int, Any] = {}
+    if share:
+        roots = [c for c, _ in units]
+        for c in by_class:
+            reads = [i for i, (_, (_, kids), _) in enumerate(nodes) if c in {g.find(k) for k in kids}]
+            if len(reads) + roots.count(c) < 2:
+                continue
+            held[c] = h.addBinary()
+            total = sum((x[i] for i in reads), start=zero()) + roots.count(c)
+            h.addConstr(big * held[c] - total + big * leaf(c) >= -1)
+            rows += 1
+    copied: list[Any] = []
+    same: dict[tuple[int, str], Any] = {}
+    seen: set[str] = set()
+    for root, w in units:
+        if w is None or w == ADDRESS or w in seen:
+            continue
+        seen.add(w)
+        reach = set(_reachable(g, root))
+        mine = [i for i in left if nodes[i][0] in reach]
+        y = {c: h.addVariable(lb=1 if c == root else 0, ub=1) for c in reach}
+        z = {i: h.addVariable(lb=0, ub=1) for i in mine}
+        r = {c: h.addVariable(lb=0, ub=1) for c in reach}
+        cb = h.addBinary()
+        back = h.addBinary()  # the copy back, unless the top node adds a constant: lea w, [t + k]
+        tops = [i for i in by_class[root] if nodes[i][1][0][0] in ("+", "-") and _adds(g, nodes[i][1])]
+        h.addConstr(back - cb + sum((x[i] for i in tops), start=zero()) >= 0)
+        copied.append(back)
+        rows += 1
+
+        def free(c: int) -> Any:
+            return held[c] if c in held else zero()
+
+        for i in mine:
+            c = nodes[i][0]
+            h.addConstr(z[i] - x[i] <= 0)
+            h.addConstr(z[i] - y[c] <= 0)
+            h.addConstr(z[i] - x[i] - y[c] >= -1)
+            h.addConstr(y[left[i]] - z[i] + free(left[i]) >= 0)
+            rows += 4
+            # x op (... x ...) with op in SPECIAL: the right side computed first, then op x, t
+            first = (
+                sum((x[n] for n, v in names[left[i]] if v == w), start=zero())
+                if nodes[i][1][0][0] in SPECIAL
+                else zero()
+            )
+            for kid in {g.find(k) for k in nodes[i][1][1]} - {left[i]}:
+                h.addConstr(r[kid] - z[i] + free(kid) + first >= 0)  # read after the destination is written
+                rows += 1
+        for c in reach - {root}:
+            parents = [z[i] for i in mine if left[i] == c]
+            h.addConstr(y[c] - sum(parents, start=zero()) <= 0)
+            rows += 1
+            if c in held:
+                h.addConstr(y[c] + held[c] <= 1)
+                rows += 1
+        for i, (c, (_, kids), _) in enumerate(nodes):
+            if c in reach:
+                for kid in {g.find(k) for k in kids}:
+                    h.addConstr(r[kid] - r[c] - x[i] + free(kid) >= -1)
+                    rows += 1
+        for c in reach:
+            for n, v in names[c]:
+                if v == w:
+                    h.addConstr(cb - r[c] - x[n] >= -1)
+                    rows += 1
+        for i in mine:
+            if any(v == w for _, v in names[left[i]]):
+                same[i, w] = h.addVariable(lb=0, ub=1)
+                h.addConstr(same[i, w] - z[i] <= 0)
+                h.addConstr(same[i, w] + cb <= 1)
+                rows += 2
+    for i in copying:
+        a = left[i]
+        c = nodes[i][0]
+        absorbed = sum((x[j] for j in fields.get(c, [])), start=zero()) if _shifted(g, nodes[i][1]) else zero()
+        for n, v in names[a]:
+            cp = h.addBinary()
+            h.addConstr(cp - x[i] - x[n] + same.get((i, v), zero()) + absorbed >= -1)
+            copied.append(cp)
+            rows += 1
+        if a in held and not (nodes[i][1][0][0] in ("+", "-") and _adds(g, nodes[i][1])):  # lea t, [v + k]
+            cp = h.addBinary()
+            h.addConstr(cp - x[i] - held[a] >= -1)
+            copied.append(cp)
+            rows += 1
+    return copied, rows
+
+
+def _mask(k: int | None) -> bool:
+    """2^n - 1, up to 32 bits: the mask of a field (exprs.bitfield)."""
+    return k is not None and 0 < k < 1 << 32 and k & (k + 1) == 0
+
+
+def _shifted(g: EGraph, n: ENode) -> bool:
+    """x >> k: a variable shifted by a constant."""
+    op, kids = n
+    return op[0] == ">>" and len(kids) == 2 and g.constant(kids[1]) is not None and _variable(g, kids[0]) is not None
+
+
+def _adds(g: EGraph, n: ENode) -> bool:
+    """x + k, x - k with k an immediate."""
+    k = g.constant(n[1][1]) if len(n[1]) == 2 else None
+    return k is not None and 0 <= k < IMMEDIATE
+
+
 def _block_choice(
     g: EGraph,
-    roots: list[int],
+    units: list[tuple[int, str | None]],
     chosen: dict[int, ENode],
     ua: Uarch,
     *,
@@ -442,6 +632,7 @@ def _block_choice(
     registers: int | None,
 ) -> BlockChoice:
     """The forms of the chosen nodes, the values they share, their cost and its tight bounds."""
+    roots = list(dict.fromkeys(c for c, _ in units))
     nodes: dict[int, ENode] = {}
     reads: dict[int, int] = {}
     order: list[int] = []  # each class after its operands
@@ -462,8 +653,34 @@ def _block_choice(
 
     for r in roots:
         visit(r)
-    by_node = {c: node_cost(g, n, ua) for c, n in nodes.items()}
-    costs = list(by_node.values())
+    shared = [c for c in order if reads[c] > 1 and nodes[c][1]]  # a leaf (a variable, a constant) is not computed
+    held = set(shared)
+
+    def held_tree(c: int, top: int) -> object:
+        """The form of c, the values held in a variable other than top's read by name."""
+        c = g.find(c)
+        if c in held and c != top:
+            return s.Name(f"held{c}")
+        n = chosen[c]
+        return egraph.to_expr(n[0], [held_tree(kid, top) for kid in n[1]])
+
+    copies = 0
+    if ua.isa != "aarch64":
+        written: set[int] = set()
+        rooted = {c for c, v in units if v is not None}
+        for c, v in [*units, *((c, None) for c in shared if c not in rooted)]:
+            if c in written:
+                copies += v not in (None, ADDRESS)  # v = the variable that holds it; a store reads it there
+                continue
+            written.add(c)
+            tree = held_tree(c, c)
+            # a store takes its value and its index as operands: copied only if computed
+            if v == ADDRESS:
+                copies += _address(_folded(tree))
+            else:
+                copies += copies_of(tree, v) if v is not None else _aside(_folded(tree))
+    by_node = {c: node_cost(g, n, ua, copies=False) for c, n in nodes.items()}
+    costs = [*by_node.values(), *[_copy(ua)] * copies]
     ports, saturated, load = port_pressure(costs)
 
     def chain(c: int, source: int) -> int | None:
@@ -478,9 +695,8 @@ def _block_choice(
     slots = sum(c.slots for c in costs)
     names = ", ".join(sorted({v for source, _ in chains if (v := _variable(g, source)) is not None}))
     cycles, bounds = _bounds(ua, ports, saturated, load, latency, computed, names or None, registers, slots)
-    shared = [c for c in order if reads[c] > 1 and nodes[c][1]]  # a leaf (a variable, a constant) is not computed
     uops = sum(len(c.uops) for c in costs)
-    return BlockChoice([build(r) for r in roots], nodes, shared, cycles, uops, slots, latency, bounds)
+    return BlockChoice([build(r) for r in roots], nodes, shared, cycles, uops, slots, latency, bounds, copies=copies)
 
 
 def tree_costs(e: object, ua: Uarch, carried: str | None = None, *, copies: bool = True) -> list[NodeCost]:
@@ -559,8 +775,9 @@ def _choice(
         return egraph.to_expr(n[0], [build(kid) for kid in n[1]])
 
     expr = build(root)
-    by_node = {c: node_cost(g, n, ua, carried) for c, n in nodes.items()}
-    costs = list(by_node.values())
+    by_node = {c: node_cost(g, n, ua, carried, copies=False) for c, n in nodes.items()}
+    copies = copies_of(expr, carried) if ua.isa != "aarch64" else 0
+    costs = [*by_node.values(), *[_copy(ua)] * copies]
     ports, saturated, load = port_pressure(costs)
     source = _carried(g, carried)
 
@@ -574,7 +791,6 @@ def _choice(
     computed = sum(1 for cost in costs if cost.uops)
     uops = sum(len(c.uops) for c in costs)
     slots = sum(c.slots for c in costs)
-    copies = sum(c.instr.count("mov rr") for c in costs)
     cycles, bounds = _bounds(ua, ports, saturated, load, latency, computed, carried, registers, slots)
     return Choice(
         expr, nodes, cycles, uops, saturated, load, ports, latency, computed, bounds, slots=slots, copies=copies
@@ -595,13 +811,12 @@ def written(e: object, ua: Uarch, carried: str | None = None, registers: int | N
         g = EGraph()
         return max(reached) + node_cost(g, (op, tuple(g.add_expr(k) for k in kids)), ua).latency
 
-    costs = tree_costs(e, ua, carried)
-    copies = sum(c.instr.count("mov rr") for c in costs)
+    copies = copies_of(e, carried) if ua.isa != "aarch64" else 0
+    costs = [*tree_costs(e, ua, carried, copies=False), *[_copy(ua)] * copies]
     slots = sum(c.slots for c in costs)
     if ua.isa != "aarch64" and (compiled := assembly(e, carried)) is not None:
         slots = len(compiled)  # a load folded into its user (add r, [m]) is one instruction
-        copied = [i for i in compiled if i.mnemonic == "mov" and all(isinstance(o, RegOp) for o in i.operands)]
-        copies = len(copied)
+        copies = sum(1 for i in compiled if is_copy(i))
         costs = [*tree_costs(e, ua, carried, copies=False), *[_copy(ua)] * copies]
     ports, saturated, load = port_pressure(costs)
     latency = chain(e) if carried is not None else None
@@ -611,12 +826,117 @@ def written(e: object, ua: Uarch, carried: str | None = None, registers: int | N
     return Choice(e, {}, cycles, uops, saturated, load, ports, latency, computed, bounds, slots=slots, copies=copies)
 
 
+def is_copy(i: IrInstr, bits: int = 64) -> bool:
+    """mov r, r: a copy between registers of the value's width (`mov r8d, edi` in 64 bits is
+    the zero extension of `x & 0xffffffff`, the operation itself)."""
+    ops = i.operands
+    return i.mnemonic == "mov" and len(ops) == 2 and all(isinstance(o, RegOp) and o.info.bits == bits for o in ops)
+
+
+ADDRESS = "[]"  # a unit computed as an address (the index of a store), not into a variable
+SPECIAL = frozenset({"+", "-", "&", "|", "^"})  # x = x op (... x ...): op on x itself, the right side aside
+
+
+def copies_of(e: object, into: str | None = None) -> int:
+    """The `mov r, r` the x86 code generator writes for `into = e` (into None: a register of its
+    own), as exprs.int_binop decides them: the left operand is computed in the destination (a
+    variable other than it is copied there first), the right one read in place or computed
+    aside; the destination read on the right is swapped to the left when the operator commutes,
+    else computed aside and copied back. `mov t, s ; add t, k` is one lea (folds.py). The
+    constants are folded first, as the front end folds them (`100 | 3` is 103)."""
+    return _gen(_folded(e), into)[0]
+
+
+def _folded(e: object) -> object:
+    if isinstance(e, s.BinOp):
+        lhs, rhs = _folded(e.lhs), _folded(e.rhs)
+        if isinstance(lhs, s.Imm) and isinstance(rhs, s.Imm) and e.op in egraph.OPERATORS:
+            got = lhs.value >> rhs.value if e.op == ">>" else egraph.FOLD[e.op](lhs.value, rhs.value)
+            if got is not None and 0 <= got < 1 << 63:
+                return s.Imm(got)
+        return s.BinOp(e.op, lhs, rhs)  # type: ignore[arg-type]
+    return e
+
+
+def _gen(e: object, into: str | None) -> tuple[int, bool]:
+    """The copies of e computed into `into`, and whether the last instruction is a copy (one a
+    following add or sub of a constant folds away)."""
+    match e:
+        case s.Name(v):
+            return (0, False) if v == into else (1, True)
+        case s.BinOp(op, lhs, rhs) if op in MNEMONICS:
+            if op == "*" and isinstance(rhs, s.Imm) and rhs.value > 1 and rhs.value & (rhs.value - 1) == 0:
+                return _gen(s.BinOp("<<", lhs, s.Imm(rhs.value.bit_length() - 1)), into)  # shl
+            if op == "*" and isinstance(lhs, s.Imm) and lhs.value > 1 and lhs.value & (lhs.value - 1) == 0:
+                return _gen(s.BinOp("<<", rhs, s.Imm(lhs.value.bit_length() - 1)), into)
+            if op == "&" and _field(lhs, rhs):
+                return 0, False  # a field: movzx, or rorx then and (exprs.bitfield), no copy
+            if into is not None and into in _names(rhs):
+                if op in s.COMMUTATIVE and into not in _names(lhs):
+                    lhs, rhs = rhs, lhs
+                elif isinstance(lhs, s.Name) and lhs.ident == into and op in SPECIAL:
+                    return _aside(rhs), False
+                else:  # computed aside, then copied back
+                    return _gen(e, None)[0] + 1, True
+            copies, last = _gen(lhs, into)
+            if last and op in ("+", "-") and isinstance(rhs, s.Imm) and 0 <= rhs.value < IMMEDIATE:
+                return copies - 1, False  # lea t, [s ± k]
+            return copies + _aside(rhs), False
+        case s.Index(_, index, _):
+            return _address(index), False  # mov t, [a + i*8]: the index's own copies
+    return 0, False  # a constant (its mov is the node's): no copy
+
+
+def _address(e: object, stride: int = 8) -> int:
+    """The copies of an index, as exprs.index_mem computes it: an affine form (anything else is
+    refused there). One name at a scale x86 takes, or k * (1, 2, 4, 8) with k in 2, 3, 4, 5,
+    8, 9 (lea): none; another scale, mov + imul (scaled_index). Several names: summed aside
+    (summed_index), lea for i + 2^n j, else a mov first, and a mov for each other coefficient."""
+    from cpu_lang.exprs import affine  # noqa: PLC0415  (exprs imports the code generator's world)
+
+    form = affine(e) if isinstance(e, s.Name | s.Imm | s.BinOp) else None
+    if form is None:
+        return _gen(e, None)[0]
+    names = {n: c for n, c in form[0].items() if c}
+    if len(names) == 1:
+        scale = next(iter(names.values())) * stride
+        lea = any(scale % k == 0 and scale // k in (1, 2, 4, 8) for k in (2, 3, 4, 5, 8, 9))
+        return 0 if scale in (1, 2, 4, 8) or lea else 1
+    if not names:
+        return 0
+    unit = math.gcd(*names.values())
+    parts = sorted((c // unit for c in names.values()), key=lambda c: c != 1)
+    c0, c1, *rest = parts
+    copies = 0
+    if not (c0 == 1 and c1 in (1, 2, 4, 8)):
+        copies, rest = 1, [c1, *rest]
+    return copies + sum(1 for c in rest if c not in (1, -1, 2, 4, 8))
+
+
+def _field(lhs: object, rhs: object) -> bool:
+    """x & m with m a byte, word or dword mask, (x >> k) & m with any 2^n - 1 up to 32 bits."""
+    if not isinstance(rhs, s.Imm) or not 0 < (n := rhs.value.bit_length()) <= 32 or rhs.value != (1 << n) - 1:
+        return False
+    if isinstance(lhs, s.Name):
+        return n in (8, 16, 32)
+    return isinstance(lhs, s.BinOp) and lhs.op == ">>" and isinstance(lhs.lhs, s.Name) and isinstance(lhs.rhs, s.Imm)
+
+
+def _aside(e: object) -> int:
+    """The copies of an operand read on the right: none if the instruction takes it as it is."""
+    if isinstance(e, s.Name | s.Imm):
+        return 0
+    return _gen(e, None)[0]  # a load: the copies of its index
+
+
+def _names(e: object) -> set[str]:
+    return {n.ident for n in _walk(e) if isinstance(n, s.Name)} | {n.base for n in _walk(e) if isinstance(n, s.Index)}
+
+
 def assembly(e: object, carried: str | None = None) -> list[IrInstr] | None:
     """The x86 instructions of `carried = e` (or of e into a register of its own), compiled in a
     function of its own: its variables u64 parameters, its arrays ptr<u64>. None if it does not
-    compile so (another type, a call): the solver's approximation then stands."""
-    from cpu_lang import parser, sema  # noqa: PLC0415  (the compiler: only for the cost as written)
-
+    compile so (another type, a call): copies_of then stands."""
     names: dict[str, str] = {}
     for n in _walk(e):
         if isinstance(n, s.Index):
@@ -625,17 +945,25 @@ def assembly(e: object, carried: str | None = None) -> list[IrInstr] | None:
             names.setdefault(n.ident, "u64")
     if carried is not None:
         names.setdefault(carried, "u64")
-    free = (v for k in itertools.count() for v in (f"r{k}", f"s{k}", f"i{k}", f"n{k}") if v not in names)
-    made = [next(free) for _ in range(4)]
-    into, total, i, n = carried or made[0], made[1], made[2], made[3]
-    params = ", ".join([*(f"{v}: {kind}" for v, kind in names.items()), f"{n}: u64"])
-    first = f"{into} = {exact(e)}" if carried else f"var {into}: u64 = {exact(e)}"
-    then = "" if carried else f"        {total} += {into}\n"
-    # in a loop, as the forms are: the instruction after it writes the flags, folds.py may fold
+        return assembly_lines([f"{carried} = {exact(e)}"], names, [carried], "u64")  # read: not dead
+    into = next(f"r{k}" for k in itertools.count() if f"r{k}" not in names)
+    return assembly_lines([f"var {into}: u64 = {exact(e)}"], names, [into], "u64")
+
+
+def assembly_lines(lines: list[str], params: dict[str, str], used: list[str], kind: str) -> list[IrInstr] | None:
+    """The x86 instructions of statements, compiled in a loop of a function of their own, as the
+    blocks are (the instruction after them writes the flags: folds.py may fold): params its
+    parameters (name -> type), used the variables summed after them (read: not dead code)."""
+    from cpu_lang import parser, sema  # noqa: PLC0415  (the compiler: only for the cost as written)
+
+    free = (v for k in itertools.count() for v in (f"s{k}", f"i{k}", f"n{k}") if v not in params)
+    total, i, n = next(free), next(free), next(free)
+    signature = ", ".join([*(f"{v}: {t}" for v, t in params.items()), f"{n}: u64"])
+    body = "".join(f"        {line}\n" for line in lines)
+    sums = "".join(f"        {total} += {v}\n" for v in used)
     source = (
-        f"fn cost_({params}) -> u64 {{\n    var {total}: u64 = 0\n    var {i}: u64 = 0\n"
-        f"    while ({i} < {n}) {{\n        {first}\n{then}        {i} += 1\n    }}\n"
-        f"    return {carried or total}\n}}\n"
+        f"fn cost_({signature}) -> {kind} {{\n    var {total}: {kind} = 0\n    var {i}: u64 = 0\n"
+        f"    while ({i} < {n}) {{\n{body}{sums}        {i} += 1\n    }}\n    return {total}\n}}\n"
     )
     try:
         program, diags = sema.analyze(parser.parse(source))
@@ -643,7 +971,8 @@ def assembly(e: object, carried: str | None = None) -> list[IrInstr] | None:
         return None
     if any(d.level.name == "ERROR" for d in diags) or not program.functions:
         return None
-    return [x for x in _instructions(program.functions[0].body) if x.line == 5]
+    first = 5
+    return [x for x in _instructions(program.functions[0].body) if first <= x.line < first + len(lines)]
 
 
 def _instructions(body: object) -> list[IrInstr]:
@@ -661,9 +990,10 @@ def _walk(e: object) -> list[object]:
     while todo:
         x = todo.pop()
         out.append(x)
-        if isinstance(x, (s.Index, s.Name, s.Imm)):
-            continue
-        todo += egraph.operation(x)[1]
+        if isinstance(x, s.Index):
+            todo.append(x.index)  # the index's names too: parameters of the function compiled
+        elif not isinstance(x, (s.Name, s.Imm)):
+            todo += egraph.operation(x)[1]
     return out
 
 

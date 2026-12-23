@@ -71,8 +71,8 @@ def test_the_choice_and_its_reason_are_in_the_assembly(target: str, comment: str
 
 def test_golden_cove_takes_the_adds_and_the_shift() -> None:
     text = _text(SOURCE.format(mark="@opt(extract)"))
-    # x + (x << 1) + 1: four instructions, one copy, as many as the adds (#691): a tie as written
-    assert "x * 3 + 1 → x + (x << 1) + 1 (la chaîne portée par x sature : 2 cycles de latence par évaluation)" in text
+    # lea t, [x + 1]; add t, x; add x, t: no copy, where x + (x << 1) + 1 has one (#694)
+    assert "x * 3 + 1 → x + (x + 1 + x) (la chaîne portée par x sature : 2 cycles de latence par évaluation)" in text
     assert "x * 9 → (x << 3) + x (les ports p0, p6 saturent" in text
     assert not any(line.lstrip().startswith("imul") for line in text.splitlines())  # none left
 

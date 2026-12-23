@@ -304,3 +304,63 @@ def test_one_root_is_the_extraction_of_an_expression() -> None:
         single = _extract(text).choices[0]
         assert (ex.choices[0].cycles, ex.choices[0].uops) == (single.cycles, single.uops)
         assert extract.canonical(ex.choices[0].exprs[0]) == extract.canonical(single.expr)
+
+
+SOLVED = [
+    "x * 3 + 1",
+    "x + (x << 1) + 1",
+    "(x << 1) + x + 1",
+    "x + x + x + 1",
+    "(x << 1) + x",
+    "n * 3 + x",
+    "x * 9",
+    "a[i] * 3 + y",
+    "x * x + x",
+    "x * 6 + 7",
+    "x - y * 3",
+    "(x >> 3) + x",
+    "y - x",
+]
+
+
+@pytest.mark.parametrize("form", SOLVED)
+@pytest.mark.parametrize("carried", [None, "x"])
+def test_the_solver_counts_the_copies_of_the_assembly(form: str, carried: str | None) -> None:
+    """The copies in the integer program (_copies), copies_of on the form chosen and the
+    assembly compiled agree (#694): for `x = (x << 1) + x` the value is computed aside, then
+    copied back, which #691's linear approximation did not see. A choice found out of time may
+    leave a copy the model does not force at 1: only the proven ones."""
+    for choice in [c for c in _extract(form, k=3, carried=carried).choices if c.proven]:
+        compiled = extract.assembly(choice.expr, carried)
+        assert compiled is not None
+        moves = sum(extract.is_copy(i) for i in compiled)
+        assert choice.modeled == choice.copies == moves, extract.exact(choice.expr)
+
+
+def test_a_value_computed_twice_as_written_is_copied_twice() -> None:
+    """The integer program counts a class once; written as a tree, a form computes a repeated
+    operand twice: copies_of (and the cost as written) count what the tree does."""
+    e = rules.pattern("(x - y) * y + (x - y) * x").node
+    assert extract.copies_of(e) == 2
+
+
+@pytest.mark.parametrize(
+    ("form", "into", "copies"),
+    [
+        ("(x << 1) + x", "x", 2),  # aside, then copied back
+        ("(x << 1) + x + 1", "x", 1),  # the copy back is lea x, [t + 1]
+        ("y + x", "x", 0),  # swapped: add x, y
+        ("y - x", "x", 2),  # not commutative: aside
+        ("(w >> 8) & 15", None, 0),  # rorx then and
+        ("w & 255", None, 0),  # movzx
+        ("x * 8 + y", None, 1),  # shl t, 3 in a copy of x
+        ("a[i * 64 + j]", None, 2),  # the index summed aside: mov t, j; mov u, i; imul u, 64
+        ("a[i * 3]", None, 0),  # lea t, [i + i*2], then [a + t*8]
+        ("100 | 3", None, 0),  # folded
+    ],
+)
+def test_copies_of_is_the_code_generator(form: str, into: str | None, copies: int) -> None:
+    e = rules.pattern(form).node
+    assert extract.copies_of(e, into) == copies
+    if (compiled := extract.assembly(e, into)) is not None:
+        assert sum(extract.is_copy(i) for i in compiled) == copies

@@ -207,3 +207,37 @@ def test_every_block_of_an_example_is_rewritten_or_kept_never_changed(name: str)
         if f.module is None:
             for block in blockextract.blocks(f, module):
                 blockextract.rewrite(block, module, GOLDEN_COVE, seconds=2.0, strict=True)
+
+
+COPIED = """\
+const SHIFT = 8
+
+fn decode(code: ptr<u64>, n: u64) -> u64 {
+    var pc: u64 = 0
+    var w: u64 = code[0]
+    var op: u64 = 0
+    var a: u64 = 0
+    var s: u64 = 0
+    while (pc < n) {
+        a = (w >> SHIFT) & 15
+        pc += 1
+        w = code[pc]
+        op = w & 255
+        s += a + op
+    }
+    return s
+}
+"""
+
+
+def test_the_copies_of_a_block_are_those_of_its_assembly(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A field (rorx then and), a load held in w then read by movzx, a const folded (#694):
+    the solver's copies, copies_of on its choice and the block compiled agree."""
+    module = parser.parse(COPIED, expand=False)
+    f = module.functions[0]
+    (block,) = blockextract.blocks(f, module)
+    monkeypatch.setattr(blockextract, "_cheaper", lambda after, before: True)  # every choice
+    found = blockextract.rewrite(block, module, GOLDEN_COVE, k=2, seconds=5.0, strict=True)
+    assert found
+    for r in found:
+        assert r.choice.modeled == r.choice.copies == r.after.copies, r.text

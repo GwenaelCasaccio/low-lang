@@ -2733,15 +2733,24 @@ ensuite. Le modèle a donc une contrainte de plus :
 T >= (instructions, copies comprises) / largeur du renommage      (6 Golden Cove, 5 Gracemont et N2)
 ```
 
-- **Pour le solveur**, un nœud dont l'opérande gauche est une variable (autre que la variable
-  portée, réécrite sur place) coûte une copie ; `x + k` est un `lea t, [x + k]`, sans copie
-  (`folds.py` replie `mov t, x ; add t, k`). C'est une approximation linéaire : le générateur
-  de code copie aussi la variable portée quand elle est relue après avoir été écrite.
+- **Pour le solveur**, les copies sont exactes (#694), sans produit de variables. La chaîne
+  gauche d'une valeur, ce que l'instruction calcule dans son registre, descend par les opérandes
+  gauches (`8 * x` est `shl x, 3` : par la droite). Une variable au bas d'une chaîne est copiée,
+  sauf si c'est la destination même (`x = x * 3 + 1` : `imul x, x, 3` sur place). La destination
+  relue après que son registre est écrit (`x = (x << 1) + x`) fait calculer la valeur à côté,
+  puis la recopier (deux copies), sauf si le nœud du haut ajoute une constante :
+  `lea x, [t + 1]`. Dans `x = x + (...)`, le côté droit est calculé d'abord, puis `add x, t`.
+  `v ± k` ne copie jamais (`add v, k` sur place, sinon `lea t, [v + k]`, que `folds.py` replie),
+  `x & 0xff` est `movzx`, `(x >> k) & m` est `rorx` puis `and`. Des variables 0/1 par
+  destination le disent au solveur : « ce nœud est sur la chaîne de x » (bornée des deux
+  côtés), « cette classe est calculée après que x est écrit » (bornée par le bas).
+  `extract.copies_of` dit la même chose d'une forme écrite. Sur 870 formes tirées au hasard,
+  compilées seules, il compte les `mov r, r` de l'assembleur, à chaque fois.
 - **Telle qu'écrite** (`extract.written`, qui départage les formes du solveur dans advise et
   dans `@opt(extract)`), la forme est compilée dans une boucle, ses variables en `u64` et ses
   tableaux en `ptr<u64>` (5 ms) : ses instructions et ses `mov r, r` sont ceux de
   l'assembleur, replis et chargements en opérande mémoire compris. Une forme qui ne se compile
-  pas ainsi (un autre type) garde l'approximation du solveur.
+  pas ainsi (un autre type) garde le compte de `copies_of`.
 - aarch64 a trois opérandes : aucune copie, une instruction par nœud.
 
 ```
@@ -2808,7 +2817,7 @@ boucle porte sa chaîne. Ce qui est choisi, et la contrainte qui le borne, est u
 la fonction dans l'assembleur (`#` sur x86, `//` sur aarch64) et dans `--passes` :
 
 ```
-    # @opt(extract) ligne 7 : x * 3 + 1 → x + (x << 1) + 1 (la chaîne portée par x sature : 2 cycles de latence par évaluation ; figé dans t.choices)
+    # @opt(extract) ligne 7 : x * 3 + 1 → x + (x + 1 + x) (la chaîne portée par x sature : 2 cycles de latence par évaluation ; figé dans t.choices)
     # @opt(extract) ligne 9 : x * 9 → (x << 3) + x (les ports p0, p6 saturent : 1 uop pour 2 ports, 0.5 cycle par évaluation ; le renommage sature : 3 instructions pour 6 par cycle ; figé dans t.choices)
     # @opt(extract) ligne 3 : x + y gardée (les ports p0, p1, p5, p6, p10 saturent : ... ; figé dans t.choices)
 ```
@@ -2826,7 +2835,7 @@ variable qu'il porte) :
 {
  "x86_64 golden_cove": {
   "x * 3 + 1 | x": {
-   "form": "x + (x << 1) + 1",
+   "form": "x + (x + 1 + x)",
    "why": "la chaîne portée par x sature : 2 cycles de latence par évaluation"
   },
   "x * 9 | ": {
@@ -2906,9 +2915,18 @@ n'est jamais rendu. Les tests l'exigent en mode strict, où un tel refus est une
 **Le coût** comparé est celui tel qu'écrit, ligne par ligne (`extract.tree_costs`, les variables
 en registres) : ce qu'une ligne répète est calculé de nouveau. Un indice que le mode d'adressage
 prend ne coûte rien (`i`, `i ± k` sur x86 : `[a + i*8 - 8]` ; `i` seul sur aarch64). Une
-réécriture n'est rendue que moins chère : moins de cycles, ou autant et moins d'uops. Les copies
-exactes et la pression sur les registres dans le modèle sont #694 ; advise et `@opt(extract)`
-sur un bloc, #695.
+réécriture n'est rendue que moins chère : moins de cycles, ou autant et moins d'uops.
+
+**Les copies d'un bloc** (#694). Sur x86, le bloc tel qu'écrit est compilé dans une boucle, ses
+variables en paramètres : ses instructions et ses `mov r, r` sont ceux de l'assembleur. Dans le
+solveur, chaque racine a sa destination (sa variable, aucune pour une écriture en mémoire), et
+une valeur que deux racines lisent est dans une variable à elle, calculée avant, lue par son nom :
+une copie là où une chaîne l'atteint, sauf `v + k` (`lea`). Une `const` est sa valeur. Sur les
+81 blocs des exemples et des bancs d'essai, `copies_of` sur le choix donne les copies de
+l'assembleur, sauf la sauvegarde d'une ancienne valeur (`var t0: u64 = m`), que l'ordre ajoute
+après le solveur et que le coût tel qu'écrit compte. Le modèle s'en écarte sur 6 : une
+constante de plus de 32 bits, un indice de deux noms (`a[i * 64 + j]`, calculé à part par
+`index_mem`). Il ne sert qu'à choisir : le coût rendu est celui tel qu'écrit.
 
 **Sur le corpus** (`examples/`, `bench/`, la std, Golden Cove, 2 s de solveur par bloc) : 253
 blocs, aucun choix refusé par la vérification (un l'était : `exact()` perdait le groupement d'un

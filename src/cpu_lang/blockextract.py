@@ -42,6 +42,7 @@ from cpu_lang.egraph import EGraph
 from cpu_lang.uarch.model import Uarch
 
 WHOLE = frozenset({"u8", "u16", "u32", "u64", "i8", "i16", "i32", "i64"})  # the equalities hold on them
+WIDTH = {k: 64 if k.endswith("64") else 32 for k in WHOLE}  # the registers they are computed in
 UPDATES = frozenset({"+", "-", "*", "&", "|", "^", "<<", ">>"})  # `v op= e`: v = v op e
 ROUNDS, LIMIT = 6, 1200  # the saturation of a block: more nodes than an expression's
 LOOPS = (s.Loop, s.For, s.While)
@@ -135,8 +136,10 @@ def rewrite(
     g.saturate(rules.equality_file("advise.rules")["arith"], rounds=ROUNDS, limit=LIMIT)
     classes = [c for r in roots for c in r.classes()]
     chains = [(r.name, r.cls) for r in roots if r.kind == "var" and block.in_loop and r.name in built.read_first]
-    found = extract.extract_block(g, classes, ua, 2 * k, chains=chains, seconds=seconds)
-    before = _cost([_text(st) for st in block.statements], ua)
+    into: list[str | None] = [x for r in roots for x in ([r.name] if r.kind == "var" else [extract.ADDRESS, None])]
+    found = extract.extract_block(g, classes, ua, 2 * k, chains=chains, into=into, seconds=seconds)
+    kinds = Kinds(module, block.function.body, block.function.params)
+    before = _cost([_text(st) for st in block.statements], ua, block, kinds, live)
     out: list[Rewritten] = []
     for choice in found.choices:
         try:
@@ -147,7 +150,7 @@ def rewrite(
             if strict:  # the tests: a schedule that changes a value is a bug of ours
                 raise AssertionError(f"{block.lines} : {text}")
             continue  # never a schedule that changes a value
-        after = _cost(text, ua)
+        after = _cost(text, ua, block, kinds, live)
         if not _cheaper(after, before):
             continue
         declared = {st.name for st in block.statements if isinstance(st, s.VarDecl)}
@@ -200,6 +203,11 @@ class _Builder:
         self.g = g
         self.block = block
         self.module = module
+        self.constants = {
+            c.name: c.values[0]
+            for c in module.globals
+            if c.const and c.count is None and len(c.values) == 1 and isinstance(c.values[0], int) and c.values[0] >= 0
+        }
         self.env: dict[str, int] = {}  # variable -> the class of its last definition
         self.version: dict[str, int] = {}  # base -> the stores that may have written it so far
         self.bumps: dict[str, list[int]] = {}  # base -> the positions of those stores
@@ -218,6 +226,8 @@ class _Builder:
             case s.Name(v):
                 if v in self.env:
                     return self.env[v]
+                if v in self.constants:  # `const N = 64`: the value, as the code generator folds it
+                    return g.add((("imm", self.constants[v]), ()))
                 self.read_first.add(v)
                 return g.add((("name", v), ()))
             case s.Imm(value):
@@ -478,18 +488,64 @@ def _parse(text: list[str]) -> tuple[s.Stmt, ...]:
     return module.functions[0].body
 
 
-def _cost(text: list[str], ua: Uarch) -> extract.Choice:
-    """The cost as written of statements: each value's operations (extract.tree_costs), the
-    variables in registers, what a line repeats computed again."""
+def _cost(text: list[str], ua: Uarch, block: Block, kinds: Kinds, live: set[str]) -> extract.Choice:
+    """The cost as written of statements: the ports of each value's operations
+    (extract.tree_costs, the variables in registers, what a line repeats computed again); on
+    x86 the instructions and the copies of the statements compiled in a loop
+    (extract.assembly_lines), else the copies extract.copies_of counts."""
+    body = _parse(text)
     costs: list[extract.NodeCost] = []
-    for st in _parse(text):
+    for st in body:
         for e in _values(st, ua):
-            costs += extract.tree_costs(e, ua)
-    ports, saturated, load = extract.port_pressure(costs)
+            costs += extract.tree_costs(e, ua, copies=False)
     slots = sum(c.slots for c in costs)
+    copies = 0
+    if ua.isa != "aarch64":
+        declared = {st.name for st in body if isinstance(st, s.VarDecl)}
+        params = _params(body, block.kind, kinds, declared)
+        used = sorted(
+            live
+            & (
+                {st.target.ident for st in body if isinstance(st, s.Assign) and isinstance(st.target, s.Name)}
+                | declared
+            )
+        )
+        compiled = extract.assembly_lines(text, params, used, block.kind)
+        if compiled is not None:
+            slots = len(compiled)  # a load folded into its user (add r, [m]) is one instruction
+            copies = sum(1 for x in compiled if extract.is_copy(x, WIDTH[block.kind]))
+        else:
+            copies = sum(extract.copies_of(*_into(st)) for st in body)
+            slots += copies
+        costs += [extract._copy(ua)] * copies
+    ports, saturated, load = extract.port_pressure(costs)
     cycles, bounds = extract._bounds(ua, ports, saturated, load, None, 0, None, None, slots)
     uops = sum(len(c.uops) for c in costs)
-    return extract.Choice(None, {}, cycles, uops, saturated, load, ports, None, 0, bounds, slots=slots)
+    return extract.Choice(None, {}, cycles, uops, saturated, load, ports, None, 0, bounds, slots=slots, copies=copies)
+
+
+def _params(body: tuple[s.Stmt, ...], kind: str, kinds: Kinds, declared: set[str]) -> dict[str, str]:
+    """The variables statements read or write without declaring them, with their types; an
+    indexed base a pointer (a local array is passed as one)."""
+    out: dict[str, str] = {}
+    for n in _walk(body):
+        if isinstance(n, s.Index) and n.base not in declared:
+            out.setdefault(n.base, f"ptr<{kinds.of_field(n) or kind}>")
+        elif isinstance(n, s.Name) and n.ident not in declared:
+            out.setdefault(n.ident, kinds.vars.get(n.ident) or kind)
+    return out
+
+
+def _into(st: s.Stmt) -> tuple[object, str | None]:
+    """A statement's value and the variable it is computed into (None: a register of its own)."""
+    match st:
+        case s.VarDecl(name, _, _, _, init):
+            return init, name
+        case s.Assign(s.Name(v), op, value):
+            return (s.BinOp(op, s.Name(v), value) if op else value), v
+        case s.Assign(_, op, value):
+            return value, None
+    return None, None
 
 
 def _addressed(e: object, ua: Uarch) -> object:
