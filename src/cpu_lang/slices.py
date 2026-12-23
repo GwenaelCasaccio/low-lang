@@ -48,6 +48,7 @@ U64_MAX = (1 << 64) - 1
 LEN_MAX = (1 << 62) - 1  # a slice describes memory: its length (elements of 1 byte at least) stays below 2^62
 _SLICE = re.compile(r"slice<(.+)>")
 _ARRAY = re.compile(r"\[(\w+);\s*(\w+)\]")
+_VECTOR = re.compile(r"[iuf](?:8|16|32|64)x(\d+)")
 
 
 class SliceError(Exception):
@@ -1060,13 +1061,19 @@ class _Fn:
                     self.kept.setdefault(id(e), "do-while : le premier tour n'est pas testé")
         own = [getattr(st, f) for f in getattr(st, "__dataclass_fields__", {}) if f not in ("line", "expects")]
         found = _accesses([x for x in own if not _is_block(x)], self.slices)
+        wide = self.wide(st)
         out: list[s.Stmt] = []
         seen: set[str] = set()
-        for e in found:
+        for access in found:
+            e = access
+            if (w := wide.get(id(e), 1)) > 1:  # w lanes from a[i]: a[i + w - 1] is the last one read (#710)
+                i = e.index
+                last = s.Imm(i.value + w - 1) if isinstance(i, s.Imm) else s.BinOp("+", i, s.Imm(w - 1))
+                e = s.Index(e.base, self.normal(last))
             if str(e) in seen:
                 continue
             seen.add(str(e))
-            if (rule := self.proven.get(id(e)) or self.iterated(e)) is not None:
+            if w == 1 and (rule := self.proven.get(id(e)) or self.iterated(e)) is not None:
                 self.site(line, e, rule)
                 continue
             length = self.constant.get(e.base)
@@ -1090,6 +1097,47 @@ class _Fn:
             if str(r) not in seen and (end := self.end(r.base)) is not None:
                 seen.add(str(r))
                 out += self.subslice(r, end, line)
+        return out
+
+    def wide(self, st: Any) -> dict[int, int]:
+        """The accesses of st read or written as vectors: a[i] where a vector is wanted
+        (`var v: f32x8 = a[i]`, `a[i] = v`, `return a[i]` from a function that returns one) reads
+        the lanes from a[i] on (#710). A call's arguments have their own types: not searched."""
+        out: dict[int, int] = {}
+
+        def lanes(kind: str | None) -> int:
+            m = _VECTOR.fullmatch(kind or "")
+            return int(m.group(1)) if m else 1
+
+        def typed(e: Any) -> int:
+            match e:
+                case s.Name(name):
+                    return lanes(self.kinds.get(name))
+                case s.BinOp(_, lhs, rhs):
+                    return max(typed(lhs), typed(rhs))
+                case s.FnCall(fn) if (g := self.sigs.get(fn)) is not None:
+                    return lanes(g.ret)
+            return 1
+
+        def mark(e: Any, w: int) -> None:
+            match e:
+                case s.Index(base) if base in self.slices and w > 1 and lanes(self.slices[base]) == 1:
+                    out[id(e)] = w
+                case s.BinOp(_, lhs, rhs):
+                    mark(lhs, w)
+                    mark(rhs, w)
+
+        match st:
+            case s.VarDecl(kind=kind, init=init) if init is not None:
+                mark(init, lanes(kind))
+            case s.Assign(target=s.Index() as target, value=value):
+                w = typed(value)
+                mark(target, w)
+                mark(value, w)
+            case s.Assign(target=s.Name(name), value=value):
+                mark(value, lanes(self.kinds.get(name)))
+            case s.Return(value=value) if value is not None:
+                mark(value, lanes(self.f.ret))
         return out
 
     def end(self, base: str) -> s.Expr | None:
