@@ -380,3 +380,22 @@ def test_the_registers_decide_whether_a_value_is_shared(live: int, shared: int) 
     assert len(best.shared) == shared and best.spilled == 0
     assert best.live == (14,)
     assert "les registres saturent : 14 valeurs vivantes pour 14 registres libres, ligne 11" in best.explanation
+
+
+def test_the_order_constraints_only_along_a_cycle() -> None:
+    """A form is finite: an order on the classes, needed only along a cycle of classes (#694).
+    x * 1 = x puts x's class in its own; (x + y) - y = x makes a cycle of two classes."""
+    g = egraph.EGraph()
+    root = g.add_expr(rules.pattern("x * 3 + 1").node)
+    g.saturate(ARITH)
+    assert extract._cycles(g, extract._reachable(g, root)) == {}  # acyclic: no order at all
+    g = egraph.EGraph()
+    x, y = g.add_expr(rules.pattern("x").node), g.add_expr(rules.pattern("y").node)
+    total = g.add((("+",), (x, y)))
+    back = g.add((("-",), (total, y)))
+    g.union(back, x)
+    g.rebuild()
+    cyclic = extract._cycles(g, extract._reachable(g, total))
+    assert set(cyclic) == {g.find(x), g.find(total)} and len(set(cyclic.values())) == 1
+    (best,) = extract.extract(g, total, GOLDEN_COVE).choices
+    assert extract.canonical(best.expr) == "(x + y)"  # finite, the cycle not taken

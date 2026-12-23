@@ -2967,6 +2967,18 @@ rechargement avec 6 variables de plus, aucun avec 5. Limite : l'e-graph ne sait 
 calculer deux fois une même classe. Un chargement `a[i]` lu par deux lignes est toujours gardé
 dans une variable ; seules les formes qui ne partagent pas la classe y échappent.
 
+**Le temps du solveur** (#694), mesuré sur les 129 blocs des corps de boucle d'`examples/` et de
+`bench/` (Golden Cove, limite de 10 s par bloc, 217 s en tout) : médiane 12 ms, 90 % sous
+0,37 s. Huit blocs atteignent la limite : les dix `x = x * 3 + 1` de `advise.cl`, les huit
+lignes de `hot.cl` et de `placement.cl` (`a = a * a + i` huit fois), 5 000 à 5 700 variables.
+La limite tient : le solveur s'arrête à 10 s (10,6 à 10,8 s avec la construction du modèle) et
+rend la meilleure forme trouvée, ce que l'explication dit (« limite de temps : la meilleure
+trouvée »). Couper ces blocs n'aide pas : en morceaux de 4 lignes, chacun a encore 4 500 à
+7 800 variables (la saturation, pas le nombre de lignes, fait la taille) et atteint la
+limite ; ils restent entiers, la forme vue d'un bloc. Une forme est finie : le modèle ordonne
+les classes (une contrainte par arête choisie) seulement le long d'un cycle de classes (Tarjan) ;
+un e-graph saturé n'en a souvent aucun, 10 % de lignes en moins.
+
 **Sur le corpus** (`examples/`, `bench/`, la std, Golden Cove, 2 s de solveur par bloc) : 253
 blocs, aucun choix refusé par la vérification (un l'était : `exact()` perdait le groupement d'un
 indice, `mem[M + (count - 1)]`, corrigé). Appliquées aux fichiers d'`examples/` qui ont des
@@ -8550,8 +8562,8 @@ src/cpu_lang/
   deux opérandes de x86 dans le modèle, comptées dans l'assembleur pour une forme écrite (#691)
 - [x] Extraction d'un bloc de base : plusieurs racines choisies ensemble, les valeurs partagées
   entre lignes, l'ordre réécrit et vérifié par l'e-graph (#693)
-- [ ] Extraction d'un bloc de base : copies exactes et pression sur les registres (#694 ; copies
-  et registres faits, le temps du solveur à mesurer)
+- [ ] Extraction d'un bloc de base : copies exactes et pression sur les registres (#694 ; fait :
+  copies, registres, temps du solveur mesuré, la limite de 10 s tient)
 - [ ] Extraction d'un bloc de base : advise, `@opt(extract)`, choix figé (#695)
 - [x] `advise` : trois niveaux, sûre / hypothèse (confirmée par `--apply`) / explication (ce
   que le compilateur fait déjà : la division par une constante) (#10)

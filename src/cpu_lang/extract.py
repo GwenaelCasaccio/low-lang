@@ -387,7 +387,6 @@ def _solve[C: (Choice, BlockChoice)](  # noqa: PLR0917 (the model's terms, each 
     classes: list[int] = []
     for r in roots:
         classes += [c for c in _reachable(g, r) if c not in classes]
-    order = {c: i for i, c in enumerate(classes)}
     h = highspy.Highs()  # type: ignore[no-untyped-call]
     h.setOptionValue("output_flag", False)
     h.setOptionValue("time_limit", seconds)
@@ -406,12 +405,15 @@ def _solve[C: (Choice, BlockChoice)](  # noqa: PLR0917 (the model's terms, each 
         h.addConstr(sum((x[i] for i in by_class[r]), start=0 * x[0]) == 1)
         rows += 1
     big = len(classes) + 1
-    t = [h.addVariable(lb=0, ub=big) for _ in classes]
+    cyclic = _cycles(g, classes)  # a form is finite: an order t, needed only along a cycle of classes
+    t = {c: h.addVariable(lb=0, ub=big) for c in classes if c in cyclic}
     for i, (c, n, _) in enumerate(nodes):
         for kid in {g.find(kid) for kid in n[1]}:
             h.addConstr(x[i] - sum((x[j] for j in by_class[kid]), start=0 * x[0]) <= 0)
-            h.addConstr(t[order[c]] - t[order[kid]] + big * (1 - x[i]) >= 1)
-            rows += 2
+            rows += 1
+            if cyclic.get(c, -1) == cyclic.get(kid, -2):
+                h.addConstr(t[c] - t[kid] + big * (1 - x[i]) >= 1)
+                rows += 1
     cycles = h.addVariable(lb=0, ub=highspy.kHighsInf)
     most = sum(max((cost.latency for c2, _, cost in nodes if c2 == c), default=0) for c in classes) + 1
     for source, root in chains:  # T >= d_root, d_c >= d_kid + latency of the node chosen
@@ -637,6 +639,51 @@ def _copies(  # noqa: PLR0917 (the model's terms, each named)
             copied.append(cp)
             rows += 1
     return copied, rows
+
+
+def _cycles(g: EGraph, classes: list[int]) -> dict[int, int]:
+    """The classes on a cycle (a node of one reads another that reaches it back), each with its
+    strongly connected component (Tarjan, iterative). A saturated e-graph is often acyclic: no
+    order constraint then, the model much easier to prove (#694)."""
+    edges = {c: sorted({g.find(k) for n in g.nodes[c] for k in n[1]} - {c}) for c in classes}
+    index: dict[int, int] = {}
+    low: dict[int, int] = {}
+    stack: list[int] = []
+    on: set[int] = set()
+    out: dict[int, int] = {}
+    for start in classes:
+        if start in index:
+            continue
+        work = [(start, 0)]
+        while work:
+            v, at = work.pop()
+            if at == 0:
+                index[v] = low[v] = len(index)
+                stack.append(v)
+                on.add(v)
+            kids = [w for w in edges[v] if w in edges]
+            if at < len(kids):
+                work.append((v, at + 1))
+                w = kids[at]
+                if w not in index:
+                    work.append((w, 0))
+                elif w in on:
+                    low[v] = min(low[v], index[w])
+                continue
+            for w in kids:
+                if w in on and index[w] > index[v]:
+                    low[v] = min(low[v], low[w])
+            if low[v] == index[v]:
+                component = []
+                while True:
+                    w = stack.pop()
+                    on.discard(w)
+                    component.append(w)
+                    if w == v:
+                        break
+                if len(component) > 1:
+                    out |= dict.fromkeys(component, v)
+    return out
 
 
 def _held(  # noqa: PLR0917 (the model's terms, each named)
