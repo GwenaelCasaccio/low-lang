@@ -536,3 +536,25 @@ test "sous-tranches" {
     assert not [d for d in diags if d.level is Level.ERROR], diags
     assert len(outcomes) == 1 and not outcomes[0].ok, outcomes
     assert "indice 10 hors de la tranche (longueur 8)" in outcomes[0].detail, outcomes[0].detail
+
+
+def test_an_access_in_a_condition_is_proven_by_what_comes_before() -> None:
+    """R6 (#696): `while (i < n && a[i] != x)` reads a[i] once i < n holds; the body knows i < n too."""
+    source = """@bounds(check)
+fn scan(a: slice<u64>, x: u64) -> u64 {
+    var i: u64 = 0
+    var s: u64 = 0
+    while (i < a.len && a[i] != x) {
+        s += a[i]
+        i += 1
+    }
+    if (i < a.len && a[i] == x) {
+        return s
+    }
+    return 0
+}
+"""
+    f = parser.parse(source).functions[0]
+    said = [w for _, _, w in f.sites]
+    assert said.count("R6 : i < a.len prouvé (i < a.len), aucune vérification") == 2
+    assert not any("gardée" in w for w in said), said

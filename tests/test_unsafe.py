@@ -638,6 +638,14 @@ fn scan(a: slice<u64>, x: u64) -> u64 {
     }
     return i
 }
+
+fn hope(a: slice<u64>, x: u64) -> u64 {
+    var i: u64 = 0
+    while (a[i] != x) {
+        i += 1
+    }
+    return i
+}
 """
 
 
@@ -650,5 +658,6 @@ def test_check_prove_counts_what_bounds_check_proves(tmp_path: Path) -> None:
     assert result.exit_code == 0, result.output
     assert "sum : 1 prouvé(s), 0 testé(s), 0 opération(s) brute(s)" in result.output
     assert "first : 0 prouvé(s), 1 testé(s)" in result.output
-    assert "scan : pas sous bounds(check)" in result.output
-    assert "prouvés : 1 sur 2 (50 %) ; testés : 1 ; opérations brutes : 0 ; 1 fonction(s) à part" in result.output
+    assert "scan : 1 prouvé(s), 0 testé(s)" in result.output  # R6: a[i] once i < a.len holds
+    assert "hope : pas sous bounds(check), bounds(check) : a[i] dans la condition d'une boucle" in result.output
+    assert "prouvés : 2 sur 3 (66 %) ; testés : 1 ; opérations brutes : 0 ; 1 fonction(s) à part" in result.output

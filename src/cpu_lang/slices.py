@@ -941,9 +941,13 @@ class _Fn:
         inner blocks: their own statements get theirs), inner indices first; none for an access
         proven in bounds (R1, R2, R3). A loop also gets the tests R2 hoists before it."""
         match st:
-            case s.Loop(cond=c) | s.While(cond=c) if _accesses(c, self.slices):
+            case s.Loop(cond=c) | s.While(cond=c) if _accesses(c, self.slices) and not self.conditioned(
+                c, line, report=True
+            ):
                 raise self.error(line, "bounds(check) : a[i] dans la condition d'une boucle, range-le d'abord")
-            case s.If(cond=c) if not isinstance(c, s.Cond) and _accesses(c, self.slices):
+            case s.If(cond=c) if (
+                not isinstance(c, s.Cond) and _accesses(c, self.slices) and not self.conditioned(c, line)
+            ):
                 raise self.error(line, "bounds(check) : a[i] dans une condition composée (&&, ||), range-le d'abord")
             case s.Reduction(var=var, lo=lo, hi=hi, body=body) | s.ForEach(var=var, lo=lo, hi=hi, body=body):
                 return self.generated(var, lo, hi, _accesses(body, self.slices), line)
@@ -1070,11 +1074,60 @@ class _Fn:
         runs = s.Cond(self.expr(start, line), "<", self.expr(hi, line), line)
         return [s.If(runs, tuple(checks), (), None, line)]
 
+    def conditioned(self, c: Any, line: int, report: bool = False) -> bool:
+        """R6 (#696): each a[i] of a condition no test fits in (a loop's, a && chain) proven, the
+        comparisons before it in its && chain as facts: `i < n && a[i] != x` reads a[i] once i < n
+        holds. False when one is not: the caller refuses it, as before. Each proof goes in self.proven,
+        which an if's own accesses read; `report` (a loop: its condition is not read again) says it here."""
+        proven: list[tuple[s.Index, str]] = []
+
+        def walk(c: Any, facts: list[refine.Fact]) -> bool:
+            match c:
+                case s.BoolOp("&&", lhs, rhs):
+                    return walk(lhs, facts) and walk(rhs, facts + self.holding(lhs))
+                case s.BoolOp(_, lhs, rhs):
+                    return walk(lhs, facts) and walk(rhs, facts)
+                case s.Not(inner):
+                    return walk(inner, facts)
+            for e in _accesses(c, self.slices):
+                goal = refine.Fact(self.normal(e.index), "<", self.length(e.base))
+                self.facts += facts
+                try:
+                    by = self.holds(goal)
+                finally:
+                    del self.facts[len(self.facts) - len(facts) :]
+                if not by:
+                    return False
+                said = ", ".join(self.show(f) for f in facts)
+                proven.append((e, f"R6 : {self.show(goal)} prouvé{f' ({said})' if said else ''}, aucune vérification"))
+            return True
+
+        if not walk(c, []):
+            return False
+        for e, rule in proven:
+            self.proven[id(e)] = rule
+            if report:
+                self.site(line, e, rule)
+        return True
+
+    def holding(self, c: Any) -> list[refine.Fact]:
+        """The comparisons true once c is (each side of a && chain): atoms, no wrap."""
+        match c:
+            case s.BoolOp("&&", lhs, rhs):
+                return self.holding(lhs) + self.holding(rhs)
+            case s.Cond(lhs, op, rhs) if not c.signed and op in ("<", "<=", ">", ">=", "=="):
+                fact = self.fact(c)
+                return [fact] if refine.atom(fact.lhs) and refine.atom(fact.rhs) else []
+        return []
+
     def loop(self, cond: Any, body: tuple[s.Stmt, ...], init: Any, line: int) -> list[s.Stmt]:
-        """R1, R2 for the accesses of a `while (i < hi)` / `for (i = lo; i < hi; ...)` body."""
+        """R1, R2 for the accesses of a `while (i < hi)` / `for (i = lo; i < hi; ...)` body; in a && chain
+        (`while (i < n && a[i] != x)`), its first `i < hi`: the body runs only when each side holds."""
         accesses = _accesses(body, self.slices)
         if not accesses:
             return []
+        if isinstance(cond, s.BoolOp) and cond.op == "&&":
+            cond = next((x for x in _conjuncts(cond) if isinstance(x, s.Cond) and x.op == "<"), cond)
         why = None
         start: Any = None
         if not (isinstance(cond, s.Cond) and cond.op == "<" and not cond.signed and isinstance(cond.lhs, s.Name)):
@@ -1347,6 +1400,13 @@ class _Fn:
                         changed[fld.name] = new
             return replace(e, **changed) if changed else e
         return e
+
+
+def _conjuncts(c: Any) -> list[Any]:
+    """The sides of a && chain, left to right."""
+    if isinstance(c, s.BoolOp) and c.op == "&&":
+        return _conjuncts(c.lhs) + _conjuncts(c.rhs)
+    return [c]
 
 
 def _accesses(node: Any, slices: dict[str, str]) -> list[s.Index]:

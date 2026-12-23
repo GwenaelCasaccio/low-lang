@@ -4177,7 +4177,7 @@ changer le code produit. Il compte, fonction par fonction :
 
 Une fonction que `bounds(check)` refuse (un `a[i]` dans la condition d'une boucle, où aucun test
 ne tient) est mise à part, avec sa raison. La dernière ligne totalise :
-`prouvés : 11 sur 43 (25 %) ; testés : 32 ; opérations brutes : 1273`. C'est la mesure de ce que
+`prouvés : 46 sur 82 (56 %) ; testés : 36 ; opérations brutes : 1273`. C'est la mesure de ce que
 la std prouve vraiment.
 
 **Contrats des appels externes** (#696). Le code d'un `extern` est hors du programme : on écrit
@@ -6057,6 +6057,11 @@ de chaque boucle dit pour chaque accès ce qui a été fait :
 | R3 | indice constant, longueur constante | rien, ou une erreur de compilation |
 | R4 | `a[k]`, `k: index<lo..hi>`, longueur constante au moins `hi` | rien |
 | R5 | `a[e]` où `e < a.len` découle des raffinements et des tests autour (voir « Types raffinés ») | rien |
+| R6 | `a[e]` dans une condition (`while (i < n && a[i] != x)`, un `if` composé) : `e < a.len` découle de ce qui précède dans la chaîne de `&&` (#696) | rien |
+
+Une condition de boucle `i < n && ...` sert aussi à R1 et R2 pour le corps : le corps ne tourne
+que si chaque côté est vrai. Un accès dans une condition que rien ne prouve reste refusé
+(aucun test n'y tient) : range-le d'abord dans une variable.
 
 ```
 │   vérifications   a[i] (l. 21) : R2 : un test avant la boucle (n <= a.len)
@@ -8253,6 +8258,8 @@ src/cpu_lang/
   d'origine connue (#696, étape 3)
 - [x] `cpu-lang check --prove` : chaque fonction sous `bounds(check)`, accès prouvés, testés,
   opérations brutes (#696)
+- [x] R6 : un accès dans une condition, prouvé par ce qui le précède dans la chaîne de `&&` ;
+  la condition `i < n && ...` d'une boucle sert à R1/R2 (#696)
 - [x] `@unsafe` contagieux (un appel est une opération brute), `@trusted("raison")` : opérations
   brutes admises, raison listée par `check` (#696)
 - [x] Sous-tranches `a[lo..hi]` vérifiées sous `bounds(check)` : `hi <= a.len` et `lo <= hi`, prouvés
