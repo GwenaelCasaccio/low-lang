@@ -558,3 +558,83 @@ fn scan(a: slice<u64>, x: u64) -> u64 {
     said = [w for _, _, w in f.sites]
     assert said.count("R6 : i < a.len prouvé (i < a.len), aucune vérification") == 2
     assert not any("gardée" in w for w in said), said
+
+
+SLOW_FIND = """@bounds(check)
+fn slow_find(s: slice<u8>, what: slice<u8>) -> u64 {
+    var i: u64 = 0
+    while (i + what.len <= s.len) {
+        var j: u64 = 0
+        while (j < what.len && s[i + j] == what[j]) {
+            j += 1
+        }
+        if (j == what.len) {
+            return i
+        }
+        STEP
+    }
+    return s.len
+}
+"""
+
+
+def test_a_counted_loop_makes_a_sum_a_fact() -> None:
+    """#696: `while (i + w <= n)`, i += 1 once a turn, w and n lengths: i + w cannot wrap, the test
+    is a fact, and `s[i + j]` with `j < w` is proven (R6)."""
+    f = parser.parse(SLOW_FIND.replace("STEP", "i += 1")).functions[0]
+    said = [w for _, _, w in f.sites]
+    assert sum(w.startswith("R6 : ") for w in said) == 2, said
+
+
+def test_a_counter_written_twice_is_not_counted() -> None:
+    """i written twice a turn: no bound on i, i + w may wrap, s[i + j] stays refused."""
+    with pytest.raises(parser.ParseError, match="dans la condition d'une boucle"):
+        parser.parse(SLOW_FIND.replace("STEP", "i += 1\n        i += what.len"))
+
+
+def test_a_nonzero_test_is_at_least_one() -> None:
+    """`if (n == 0) { return }` leaves n >= 1 (unsigned): s[n - 1] once n <= s.len."""
+    source = """@bounds(check)
+fn last(s: slice<u8>, n: u64) -> u8 {
+    if (n == 0) {
+        return 0
+    }
+    if (n > s.len) {
+        return 0
+    }
+    return s[n - 1]
+}
+"""
+    said = [w for _, _, w in parser.parse(source).functions[0].sites]
+    assert any(w.startswith("R5 : n - 1 < s.len prouvé") for w in said), said
+
+
+COMPARE = """@bounds(check)
+fn compare(a: slice<u64>, b: slice<u64>, n: u64 { n <= a.len && n <= b.len }) -> i64 {
+    var i: u64 = 0
+    while (i < n && a[i] == b[i]) {
+        STEP
+    }
+    if (i == n) {
+        return 0
+    }
+    if (a[i] < b[i]) {
+        return -1
+    }
+    return 1
+}
+"""
+
+
+def test_after_the_loop_i_is_at_most_n() -> None:
+    """#696: `while (i < n && ...) { i += 1 }` leaves i <= n; `if (i == n) { return }` then i < n,
+    and a[i] after it is proven."""
+    said = [w for _, _, w in parser.parse(COMPARE.replace("STEP", "i += 1")).functions[0].sites]
+    assert not any("gardée" in w for w in said), said
+
+
+@pytest.mark.parametrize("step", ["i += 2", "i += 1\n        i += 1"], ids=["two", "twice"])
+def test_no_exit_fact_without_a_step_of_one(step: str) -> None:
+    source = COMPARE.replace("STEP", step)
+    said = [w for _, _, w in parser.parse(source).functions[0].sites]
+    assert any("gardée : hors d’une boucle" in w for w in said), said
