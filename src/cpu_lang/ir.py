@@ -311,6 +311,7 @@ class IrFunction:
     raw: tuple[tuple[int, str, bool], ...] = ()  # (line, p[i], inside unsafe): raw pointer operations (unsafes.py)
     unsafe_blocks: tuple[tuple[int, int], ...] = ()  # unsafe { ... }: (first line, last line) of each
     unsafe: bool = False  # @unsafe fn
+    trusted: str | None = None  # @trusted("why")
     tables: list[JumpTable] = field(default_factory=list)  # jump tables of the match statements (.rodata)
     elems: dict[str, int] = field(default_factory=dict)  # pointer parameter -> element size (sim: byte loads)
     # profile: a pointer parameter's memory at the entry of the real run, in elements of elems[name]

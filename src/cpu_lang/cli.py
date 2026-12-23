@@ -227,7 +227,7 @@ def check(file: FileArg, uarch: UarchOpt = None, target: TargetOpt = None, overf
         if f.folded:
             text = f"  {f.name}, pliés dans les adresses : " + ", ".join(f"{v} = {at}" for v, at in f.folded.items())
             console.print(Text(text, style="dim"))
-        if f.module is None and (said := unsafes.report(f.raw, f.unsafe_blocks, f.unsafe)) is not None:
+        if f.module is None and (said := unsafes.report(f.raw, f.unsafe_blocks, f.unsafe, f.trusted)) is not None:
             console.print(Text(f"  {f.name}, pointeurs : {said}", style="dim"))  # #696: the surface to audit
     imported = [f for f in program.functions if f.module is not None and any(not safe for *_, safe in f.raw)]
     if imported:

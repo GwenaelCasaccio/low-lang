@@ -27,6 +27,7 @@ the passes that build addresses of their own (parser.expand_module)."""
 from __future__ import annotations
 
 import dataclasses
+import re
 
 from cpu_lang import pointers, refine
 from cpu_lang import syntax as s
@@ -37,6 +38,7 @@ def mark(module: s.Module) -> s.Module:
     structs = {st.name: dict(st.fields) for st in module.structs}
     results = {f.name: f.ret for f in [*module.functions, *module.externs]}
     outside = {g.name: f"[{g.kind}]" if g.count is not None or g.size is not None else g.kind for g in module.globals}
+    marked = frozenset(f.name for f in module.functions if f.unsafe)  # a call to one is raw too
     functions = []
     for f in module.functions:
         if f.extern:
@@ -44,9 +46,10 @@ def mark(module: s.Module) -> s.Module:
             continue
         kinds = outside | {p.name: p.kind for p in f.params} | pointers._declared(f.body)
         origins = _origins(f, kinds)
-        found = _Raw(pointers._Checker(structs, results, kinds), origins)
+        found = _Raw(pointers._Checker(structs, results, kinds), origins, marked)
         found.visit(f.body, f.line)
-        raw = tuple((line, text, f.unsafe or inside(f, line)) for line, text in dict.fromkeys(found.seen))
+        admitted = f.unsafe or f.trusted is not None
+        raw = tuple((line, text, admitted or inside(f, line)) for line, text in dict.fromkeys(found.seen))
         body = _Derive(origins, kinds).block(f.body, ["off"]) if origins or _inline(f.body, kinds) else f.body
         changed = raw or f.raw or body is not f.body
         functions.append(dataclasses.replace(f, raw=raw, body=body) if changed else f)
@@ -223,6 +226,7 @@ def outside(f: s.Function) -> list[tuple[int, str]]:
 class _Raw:
     types: pointers._Checker
     origins: dict[str, Origin] = dataclasses.field(default_factory=dict)
+    marked: frozenset[str] = frozenset()  # the @unsafe functions
     seen: list[tuple[int, str]] = dataclasses.field(default_factory=list)
 
     def visit(self, node: object, line: int) -> None:
@@ -234,6 +238,8 @@ class _Raw:
             case s.Range(base) if self.pointer(s.Name(base)):
                 self.seen.append((line, str(node)))
             case s.FnCall("slice", (p, _)) if self.pointer(p) and not self.derived(p):
+                self.seen.append((line, str(node)))
+            case s.FnCall(fn) if fn in self.marked:  # @unsafe is catching: its caller writes unsafe too
                 self.seen.append((line, str(node)))
             case s.Ref(s.Index(base, index) as e) if self.pointer(s.Name(base)) and not _zero(index):
                 self.seen.append((line, f"&{e}"))
@@ -266,17 +272,23 @@ def _zero(e: object) -> bool:
     return isinstance(e, s.Imm) and e.value == 0
 
 
-def report(raw: tuple[tuple[int, str, bool], ...], blocks: tuple[tuple[int, int], ...], whole: bool) -> str | None:
+def report(
+    raw: tuple[tuple[int, str, bool], ...], blocks: tuple[tuple[int, int], ...], unsafe: bool, trusted: str | None
+) -> str | None:
     """What `cpu-lang check` says of a function: its unsafe blocks and its raw pointer operations."""
-    if not raw and not blocks and not whole:
+    if not raw and not blocks and not unsafe and trusted is None:
         return None
-    parts = ["@unsafe"] if whole else []
+    parts = ["@unsafe"] if unsafe else []
+    if trusted is not None:
+        parts.append(f"@trusted (« {trusted} »)")
     if blocks:
         lines = ", ".join(f"l. {lo}" if lo == hi else f"l. {lo}-{hi}" for lo, hi in blocks)
         parts.append(f"{len(blocks)} bloc{'s' * (len(blocks) > 1)} unsafe ({lines})")
     inside = sum(safe for *_, safe in raw)
     if inside:
-        parts.append(f"{inside} opération{'s' * (inside > 1)} brute{'s' * (inside > 1)} dans unsafe")
+        where = "admise" if trusted is not None and not unsafe and not blocks else "dans unsafe"
+        plural = "s" * (inside > 1)
+        parts.append(f"{inside} opération{plural} brute{plural} {where}{plural if where == 'admise' else ''}")
     out = [(line, text) for line, text, safe in raw if not safe]
     if out:
         shown = ", ".join(f"l. {line} {text}" for line, text in out[:4]) + (", ..." if len(out) > 4 else "")
@@ -289,9 +301,20 @@ def warnings(module: s.Module) -> list[tuple[int, str, s.Function]]:
     out: dict[tuple[int, str], s.Function] = {}  # an instance of a generic: its lines once
     for f in module.functions:
         for line, text in outside(f) if f.safety else []:
-            why = "une adresse faite d'un nombre" if text.startswith("ptr") else "un ptr<T> ne porte pas de longueur"
+            why = _why(text, f)
             out.setdefault((line, f"{text} hors de unsafe : {why}, rien ne le vérifie ; écris-le dans unsafe {{ }}"), f)
     return [(line, msg, f) for (line, msg), f in out.items()]
+
+
+def _why(text: str, f: s.Function) -> str:
+    """Why a raw operation is one, for its warning."""
+    if text.startswith("ptr<"):
+        return "une adresse faite d'un nombre"
+    if text.startswith("slice(") or ".." in text:
+        return "une longueur crue sur parole"
+    if (call := re.match(r"(\w+)\(", text)) is not None:
+        return f"{call.group(1)} est @unsafe"
+    return "un ptr<T> ne porte pas de longueur"
 
 
 _STMT_LIKE = (

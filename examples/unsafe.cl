@@ -14,6 +14,10 @@
 // `a.ptr`), p, a and k never written again, `p[i]` is `a[k + i]` and `slice(p, n)` is
 // `a[k..k + n]`. They are not raw: under bounds(check) they are proven or tested on a, as its own
 // accesses. `slice(p, n)` and `p[lo..hi]` on a pointer of unknown origin are raw.
+//
+// `@unsafe` is catching: a call to an @unsafe fn is raw too, so its caller writes it in unsafe.
+// `@trusted("why")` admits a function's raw operations for a reason `cpu-lang check` shows: its
+// callers need nothing. The last resort, when neither a slice nor a proof will do.
 
 @safety(ptr)
 
@@ -55,6 +59,27 @@ fn from(a: slice<u64>, k: u64, i: u64) -> u64 {
     return p[i]
 }
 
+// a call to at, @unsafe, is raw: written in unsafe
+fn sixth(p: ptr<u64>) -> u64 {
+    var q: ptr<u64> = p
+    unsafe {
+        q = at(p, 5)
+    }
+    return first(q)
+}
+
+// the length comes from the caller and cannot be checked here: trusted, for a reason
+@trusted("n est le nombre d'éléments de p, donné par l'appelant")
+fn largest(p: ptr<u64>, n: u64) -> u64 {
+    var m: u64 = 0
+    for (var i: u64 = 0; i < n; i += 1) {
+        if (p[i] > m) {
+            m = p[i]
+        }
+    }
+    return m
+}
+
 test "unsafe : la même chose qu'un bloc" {
     var a: [u64; 8]
     for (var i: u64 = 0; i < 8; i += 1) {
@@ -64,4 +89,6 @@ test "unsafe : la même chose qu'un bloc" {
     assert(total_slice(a[..]) == 36)
     assert(first(at(&a[0], 5)) == 6)
     assert(from(a[..], 2, 3) == 6)
+    assert(sixth(&a[0]) == 6)
+    assert(largest(&a[0], 8) == 8)
 }

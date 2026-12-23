@@ -1109,6 +1109,7 @@ class Function:
     own: bool = False  # a schedule written in this file, even of an imported function: always compiled
     counts: tuple[float, ...] = ()  # runs of each block per call, from X.profile (pgo.py, #550)
     unsafe: bool = False  # @unsafe fn: its raw pointer operations are written on purpose (unsafes.py, #696)
+    trusted: str | None = None  # @trusted("why"): its raw pointer operations admitted for that reason
     unsafe_blocks: tuple[tuple[int, int], ...] = ()  # unsafe { ... }: (first line, last line) of each block
     raw: tuple[tuple[int, str, bool], ...] = ()  # (line, p[i], inside unsafe): its raw pointer operations
     safety: bool = False  # @safety(ptr) in its file: its raw pointer operations outside unsafe are warnings
