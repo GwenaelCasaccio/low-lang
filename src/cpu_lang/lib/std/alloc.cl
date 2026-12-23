@@ -321,7 +321,10 @@ fn dealloc(comptime T: type, h: ptr<Heap>, p: ptr<T>, n: u64) {
 }
 
 // Pour un script : s'arrêter si la mémoire manque, écrit exprès à l'appel.
-fn alloc_or_exit(comptime T: type, h: ptr<Heap>, n: u64) -> ptr<T> {
+// Le bloc rendu tient n éléments (#696) : `var p: ptr<T> = alloc_or_exit(T, h, n)` donne à p
+// cette origine, et sous bounds(check) p[i], slice(&p[k], m) sont prouvés ou testés contre n.
+@trusted("alloc rend un bloc d'au moins n éléments, ou ne revient pas")
+fn alloc_or_exit(comptime T: type, h: ptr<Heap>, n: u64) -> r: ptr<T> { r.len == n } {
     var o: Option<ptr<T>> = alloc(T, h, n)
     if (o.tag == Option.None) {
         sys_write(2, "std.alloc: mémoire refusée (plafond du tas ou noyau)\n", 55)

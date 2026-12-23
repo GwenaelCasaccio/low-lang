@@ -150,7 +150,7 @@ def test_unsafe_changes_nothing_in_the_code(target: str) -> None:
 def test_check_lists_the_blocks_and_the_accesses() -> None:
     result = CliRunner().invoke(app, ["check", str(EXAMPLE)], terminal_width=200)
     assert result.exit_code == 0, result.output
-    assert "total, pointeurs : 1 bloc unsafe (l. 28-30) ; 1 opération brute dans unsafe" in result.output
+    assert "total, pointeurs : 1 bloc unsafe (l. 34-36) ; 1 opération brute dans unsafe" in result.output
     assert "at, pointeurs : @unsafe ; 1 opération brute dans unsafe" in result.output
     assert "avertissement" not in result.output
 
@@ -283,3 +283,68 @@ def test_check_shows_the_reason() -> None:
 def test_trusted_needs_a_reason() -> None:
     with pytest.raises(ParseError, match="écris pourquoi"):
         parser.parse('@trusted("")\nfn f() -> u64 {\n    return 0\n}\n')
+
+
+SIZED = """extern fn malloc(n: u64) -> ptr<u64>
+
+@trusted("malloc(8n) : n éléments")
+fn get(n: u64) -> r: ptr<u64> { r.len == n } {
+    return malloc(n * 8)
+}
+
+@bounds(check)
+fn inside(n: u64, i: u64) -> u64 {
+    var p: ptr<u64> = get(n)
+    if (i < n) {
+        return p[i]
+    }
+    return 0
+}
+
+@bounds(check)
+fn piece(n: u64, k: u64, m: u64) -> slice<u64> {
+    var p: ptr<u64> = get(n)
+    return slice(&p[k], m)
+}
+"""
+
+
+def test_a_sized_result_gives_its_block_as_origin() -> None:
+    """#696: -> r: ptr<T> { r.len == n } under @trusted: the caller's p comes from slice(p, n)."""
+    module = parser.parse(SIZED)
+    raw = {f.name: list(f.raw) for f in module.functions}
+    assert raw == {"get": [], "inside": [], "piece": []}, raw
+    sites = {f.name: [w for _, _, w in f.sites] for f in module.functions}
+    assert sites["inside"] == ["R5 : i < p.block.len prouvé (p.block.len == n, i < n), aucune vérification"]
+    assert sites["piece"] == ["sous-tranche : k + m <= p.block.len testé, k <= k + m testé"]
+
+
+@pytest.mark.parametrize(
+    ("head", "said"),
+    [
+        ("fn get(n: u64) -> r: ptr<u64> { r.len == n } {", "il faut @trusted"),
+        ('@trusted("x")\nfn get(n: u64) -> r: ptr<u64> { r.len < n } {', "seulement r.len == n"),
+        ('@trusted("x")\nfn get(n: u64) -> r: ptr<u64> { r.len == m } {', "m n'est ni un paramètre"),
+    ],
+)
+def test_a_sized_result_is_admitted_only_under_trusted(head: str, said: str) -> None:
+    source = f"extern fn malloc(n: u64) -> ptr<u64>\n\n{head}\n    return malloc(n * 8)\n}}\n"
+    with pytest.raises(ParseError, match=said):
+        parser.parse(source)
+
+
+def test_alloc_or_exit_knows_its_size() -> None:
+    source = """import std.alloc
+
+@bounds(check)
+fn f(h: ptr<Heap>, n: u64, i: u64) -> u64 {
+    var p: ptr<u64> = alloc_or_exit(u64, h, n)
+    if (i < n) {
+        return p[i]
+    }
+    return 0
+}
+"""
+    f = next(f for f in parser.parse(source).functions if f.name == "f")
+    assert f.raw == ()
+    assert [w for _, _, w in f.sites] == ["R5 : i < p.block.len prouvé (p.block.len == n, i < n), aucune vérification"]

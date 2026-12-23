@@ -902,6 +902,11 @@ A pointer taken from a slice keeps its origin. With `var p: ptr<u64> = &a[k]`, `
 it is not raw. `slice(p, n)` on a pointer of unknown origin is raw, because its length is
 taken on trust.
 
+A block from `std.alloc` knows its size too: `alloc_or_exit` declares
+`-> r: ptr<T> { r.len == n }`, which is admitted under `@trusted`. After
+`var p: ptr<u64> = alloc_or_exit(u64, h, n)`, `p[i]` is checked against `n` under
+`@bounds(check)`, or proved when `i < n` is known.
+
 `@unsafe` is catching: a call to an `@unsafe` function is itself raw, so the caller writes it
 in `unsafe`. `@trusted("why")` admits a function's raw operations for the reason given, and its
 callers need nothing. It is the last resort, and `cpu-lang check` shows the reason.

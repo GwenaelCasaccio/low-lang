@@ -134,7 +134,7 @@ def sized(f: s.Function) -> s.Expr | None:
 
 def _uses_slices(module: s.Module) -> bool:
     for f in [*module.functions, *module.externs]:
-        if elem(f.ret) or (f.ret_where and sized(f) is None) or any(elem(p.kind) or p.where for p in f.params):
+        if elem(f.ret) or f.ret_where or any(elem(p.kind) or p.where for p in f.params):
             return True
     if any(elem(kind) for st in module.structs if not st.params for _, kind in st.fields):
         return True
@@ -298,7 +298,8 @@ class _Fn:
             elif isinstance(st, s.VarDecl) and st.init is not None and st.kind in refine.UNSIGNED and rest:
                 copy = s.Cond(s.Name(st.name), "==", st.init, line=st.line)
                 self.facts += self.tested([copy], rest) if not _writes(rest, st.name) else []
-            if rest and (made := self.made(st)) is not None and not _writes(rest, st.name):  # (#696)
+            made = self.made(st) if isinstance(st, s.VarDecl) and rest else None
+            if isinstance(st, s.VarDecl) and made is not None and not _writes(rest, st.name):  # (#696)
                 self.facts += self.tested([s.Cond(s.Name(f"{st.name}.len"), "==", made, line=st.line)], rest)
             if isinstance(st, s.VarDecl) and st.where:  # each write proves it: true to the end of the block
                 self.facts += [self.fact(c) for c in st.where]
@@ -610,7 +611,7 @@ class _Fn:
             if sized(self.f) is None:
                 raise self.error(self.f.line, f"{what} : sur un pointeur, seulement {r}.len == n, ses éléments")
             if self.f.trusted is None:
-                why = f"{what} : ne se prouve pas, il faut @trusted(\"raison\") devant fn"
+                why = f'{what} : ne se prouve pas, il faut @trusted("raison") devant fn'
                 raise self.error(self.f.line, why)
             names = {n for c in self.f.ret_where for n in refine.names(c)} - {f"{r}.len"}
             for name in names:

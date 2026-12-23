@@ -18,8 +18,14 @@
 // `@unsafe` is catching: a call to an @unsafe fn is raw too, so its caller writes it in unsafe.
 // `@trusted("why")` admits a function's raw operations for a reason `cpu-lang check` shows: its
 // callers need nothing. The last resort, when neither a slice nor a proof will do.
+//
+// A block from std.alloc knows its size: alloc_or_exit says `-> r: ptr<T> { r.len == n }`, admitted
+// under @trusted. `var p: ptr<T> = alloc_or_exit(T, h, n)` gives p that origin, and under
+// bounds(check) p[i] and slice(&p[k], m) are proven or tested against n.
 
 @safety(ptr)
+
+import std.alloc
 
 // a ptr<u64> and its length, as C passes them: p[i] is written in unsafe, said on purpose
 fn total(p: ptr<u64>, n: u64) -> u64 {
@@ -80,6 +86,22 @@ fn largest(p: ptr<u64>, n: u64) -> u64 {
     return m
 }
 
+// a block of n elements: p[i] proven by i < n, slice(&p[k], m) tested against n
+@bounds(check)
+fn window(h: ptr<Heap>, n: u64, k: u64, m: u64) -> u64 {
+    var p: ptr<u64> = alloc_or_exit(u64, h, n)
+    for (var i: u64 = 0; i < n; i += 1) {
+        p[i] = i
+    }
+    var w: slice<u64> = slice(&p[k], m)
+    var s: u64 = 0
+    for (var j: u64 = 0; j < w.len; j += 1) {
+        s += w[j]
+    }
+    dealloc(u64, h, p, n)
+    return s
+}
+
 test "unsafe : la même chose qu'un bloc" {
     var a: [u64; 8]
     for (var i: u64 = 0; i < 8; i += 1) {
@@ -91,4 +113,7 @@ test "unsafe : la même chose qu'un bloc" {
     assert(from(a[..], 2, 3) == 6)
     assert(sixth(&a[0]) == 6)
     assert(largest(&a[0], 8) == 8)
+    var h: Heap
+    assert(heap_init(&h, 1 << 20))
+    assert(window(&h, 10, 2, 3) == 9)  // 2 + 3 + 4
 }
