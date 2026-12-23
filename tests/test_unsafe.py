@@ -473,8 +473,10 @@ def test_the_std_modules_under_safety_have_no_raw_operation_left() -> None:
     migrated = [p for p in sorted(lib.glob("*.cl")) if "\n@safety(ptr)\n" in p.read_text()]
     assert {p.stem for p in migrated} >= {"rand", "arena", "task", "file"}
     for path in migrated:
-        for head in ("", "target aarch64\n"):  # each variant (fn ... for aarch64) of the module
-            module = parser.parse(head + path.read_text(), base=path.parent)
+        text = path.read_text()
+        testing_ = text.replace("const CL_TESTING = 0 ", "const CL_TESTING = 1 ")  # the test binary's branches
+        for head, body in (("", text), ("target aarch64\n", text), ("", testing_), ("target aarch64\n", testing_)):
+            module = parser.parse(head + body, base=path.parent)  # each variant (fn ... for aarch64) too
             own = [f for f in module.functions if f.module is None]
             left = [(f.name, line, text) for f in own for line, text, safe in f.raw if not safe]
             assert left == [], (path.name, head)

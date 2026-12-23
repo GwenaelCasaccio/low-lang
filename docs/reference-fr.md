@@ -8201,7 +8201,8 @@ src/cpu_lang/
 - [x] `unsafe { stmt }` sur une ligne, `unsafe { e }` dans une expression ; std.rand,
   std.arena, std.task, std.file, std.num, std.sstack, std.str, std.hash et std.utf8 sous
   `@safety(ptr)`, chaque opération brute dans `unsafe` (#696, étape 3)
-- [x] std.deque, std.rc, std.text, std.io, std.bitset et std.string sous `@safety(ptr)` (#696, étape 3)
+- [x] std.deque, std.rc, std.text, std.io, std.bitset, std.string, std.array, std.uring,
+  std.alloc et std.work sous `@safety(ptr)` (#696, étape 3)
 - [x] `@unsafe` contagieux (un appel est une opération brute), `@trusted("raison")` : opérations
   brutes admises, raison listée par `check` (#696)
 - [x] Sous-tranches `a[lo..hi]` vérifiées sous `bounds(check)` : `hi <= a.len` et `lo <= hi`, prouvés

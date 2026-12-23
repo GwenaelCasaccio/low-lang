@@ -25,7 +25,7 @@
 //
 // Une struct se donne par valeur et se copie (vec_push) ; pour la lire ou la changer sur place,
 // vec_ptr. vec_at et vec_pop rendent une valeur : une struct y est copiée.
-
+@safety(ptr)
 import std.alloc
 import std.mem
 import std.option
@@ -38,7 +38,7 @@ struct Vec(comptime T: type) {
 }
 
 fn vec_init(comptime T: type, v: ptr<Vec<T>>) {
-    v[0].data = ptr<T>(align_of(T))  // vide : une adresse alignée jamais lue, pas 0 (ptr<T> n'est jamais nul, #82)
+    unsafe { v[0].data = ptr<T>(align_of(T)) }  // vide : une adresse alignée jamais lue, pas 0 (ptr<T> n'est jamais nul, #82)
     v[0].len = 0
     v[0].cap = 0
 }
@@ -86,7 +86,7 @@ fn _vec_move(comptime T: type, v: ptr<Vec<T>>, h: ptr<Heap>, cap: u64, more: ptr
     var p: ptr<T> = o.Some
     var len: u64 = v[0].len
     copy(T, p, v[0].data, len)
-    copy(T, &p[len], more, n)
+    unsafe { copy(T, &p[len], more, n) }
     if (v[0].cap != 0) {
         dealloc(T, h, v[0].data, v[0].cap)
     }
@@ -129,7 +129,7 @@ fn vec_push(comptime T: type, v: ptr<Vec<T>>, h: ptr<Heap>, x: T) -> bool {
     }
     var d: ptr<T> = v[0].data
     @copy
-    d[n] = x
+    unsafe { d[n] = x }
     v[0].len = n + 1
     return 1
 }
@@ -149,7 +149,7 @@ fn vec_push_reserved(comptime T: type, v: ptr<Vec<T>>, x: T) {
     var n: u64 = v[0].len
     var d: ptr<T> = v[0].data
     @copy
-    d[n] = x
+    unsafe { d[n] = x }
     v[0].len = n + 1
 }
 
@@ -163,7 +163,7 @@ fn vec_grow(comptime T: type, v: ptr<Vec<T>>, h: ptr<Heap>, n: u64) -> Option<pt
     var len: u64 = v[0].len
     v[0].len = len + n
     var d: ptr<T> = v[0].data
-    return Option.Some(&d[len])
+    unsafe { return Option.Some(&d[len]) }
 }
 
 // Tous les éléments de xs à la fin ; xs peut être une tranche de v. 0 : refusé, v intact.
@@ -176,7 +176,7 @@ fn vec_extend(comptime T: type, v: ptr<Vec<T>>, h: ptr<Heap>, xs: slice<T>) -> b
     }
     var d: ptr<T> = v[0].data
     v[0].len = len + n
-    copy(T, &d[len], xs.ptr, n)
+    unsafe { copy(T, &d[len], xs.ptr, n) }
     return 1
 }
 
@@ -185,7 +185,7 @@ fn vec_extend(comptime T: type, v: ptr<Vec<T>>, h: ptr<Heap>, xs: slice<T>) -> b
 // Les éléments, sans copie
 @inline
 fn vec_slice(comptime T: type, v: ptr<Vec<T>>) -> slice<T> {
-    return slice(v[0].data, v[0].len)
+    unsafe { return slice(v[0].data, v[0].len) }
 }
 
 // L'élément i, None hors du tableau
@@ -195,7 +195,7 @@ fn vec_at(comptime T: type, v: ptr<Vec<T>>, i: u64) -> Option<T> {
         return Option.None
     }
     var d: ptr<T> = v[0].data
-    return Option.Some(d[i])
+    unsafe { return Option.Some(d[i]) }
 }
 
 // L'adresse de l'élément i, None hors du tableau
@@ -205,7 +205,7 @@ fn vec_ptr(comptime T: type, v: ptr<Vec<T>>, i: u64) -> Option<ptr<T>> {
         return Option.None
     }
     var d: ptr<T> = v[0].data
-    return Option.Some(&d[i])
+    unsafe { return Option.Some(&d[i]) }
 }
 
 // Le dernier élément, retiré. None : v est vide.
@@ -218,7 +218,7 @@ fn vec_pop(comptime T: type, v: ptr<Vec<T>>) -> Option<T> {
     n -= 1
     v[0].len = n
     var d: ptr<T> = v[0].data
-    return Option.Some(d[n])
+    unsafe { return Option.Some(d[n]) }
 }
 
 // Garder les n premiers éléments (tous s'il y en a moins) ; la capacité ne change pas.
