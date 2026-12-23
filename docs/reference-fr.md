@@ -3076,6 +3076,37 @@ sommes : 8,7 → 8,2 cycles par tour au simulateur (+6 %). Une forme que le gén
 refuse (plus de registre libre pour un résultat intermédiaire, un arbre trop profond) n'est
 jamais proposée : le bloc d'origine se compile, elle non, elle est écartée.
 
+**Comparé** sur `examples/advise.cl` et les 15 `bench/*.cl` (advise, règle `extraction` seule,
+la meilleure réécriture de chaque bloc, 10 s de solveur par bloc ; 30 min pour Golden Cove,
+34 min pour Gracemont) :
+
+| bloc | réécriture | coût du bloc (GC) | simulé GC | simulé Gracemont |
+|---|---|---|---|---|
+| `advise.cl` `two_stats` (l. 360-374) | `a[i]` chargé une fois pour trois sommes | 8,7 → 8,2 | +5,7 % | +6,7 % |
+| `advise.cl` `col_sum` (l. 290-292) | `i * 64 + j`, un `lea` de moins | 1 → 1 cycle | 0 % | 0 % |
+| `io.cl` `_null` (l. 25-27) | un `mov` de moins | 2,17 → 2 cycles | +2,6 % | +2,6 % |
+| `num.cl` `_prepare` (l. 29-30) | `9223372036854775808 \| r` : un `mov` de moins | 1,17 → 1 cycle | +1,0 % | +16,8 % |
+| `num.cl` `_prepare` (l. 24-26) | `x >> 29 ^ x` : un `mov` de moins | 1,67 → 1,6 cycle | −1,8 % | — |
+| `float.cl` `_prepare` (l. 54-55) | la même, plus courte d'un `mov` | 1,33 → 1,2 cycle | 0 % | −0,2 % |
+
+Les autres blocs des bancs n'ont pas de réécriture moins chère telle qu'écrite. Les écarts
+entre le coût et le simulateur, et leur cause :
+
+- `num.cl` lignes 29-30 sur Gracemont, +16,8 % pour un `mov` : Gracemont n'a pas de cache
+  d'uops, la boucle est tenue par ses décodeurs (2 grappes de 3, un bloc par cycle :
+  `cpu-lang sim -u gracemont`, 12,01 cycles « ◀ goulot »). Une instruction de moins, 193 → 190
+  octets, change le découpage en blocs : 12 → 10 cycles. Le coût d'un bloc compte le renommage
+  (5 par cycle, 0,2 cycle de gagné), pas les grappes du décodeur, qui dépendent de toute la boucle.
+- `num.cl` lignes 24-26 sur Golden Cove, −1,8 % où le coût gagne : le `mov` retiré est éliminé
+  au renommage (aucun port, aucune latence), et la boucle de 6,3 cycles est tenue par les deux
+  `r % …`, des multiplications sur le port 1 hors du bloc. L'écart vient de l'ordre des
+  instructions dans la boucle, pas du coût du bloc ; le simulateur l'écarte.
+- `advise.cl` `scattered` : selon le temps qu'il a, le solveur trouve le bloc entier (dix
+  `x = x * 3 + 1` et `s += x`, +53 % au simulateur, l'expression seule +50 %) ou seulement des
+  formes trop profondes pour les registres, que le générateur de code refuse et qui sont
+  écartées. C'est un bloc qui atteint la limite de 10 s (#694) : son résultat dépend de la
+  machine, ce que le choix figé règle pour `@opt(extract(block))`.
+
 ### `cpu-lang profile` : les cycles du programme réel, boucle par boucle
 
 `bench` mesure une boucle avec ses `@data`. `profile` exécute le programme entier, avec ses
@@ -8630,8 +8661,7 @@ src/cpu_lang/
   entre lignes, l'ordre réécrit et vérifié par l'e-graph (#693)
 - [ ] Extraction d'un bloc de base : copies exactes et pression sur les registres (#694 ; fait :
   copies, registres, temps du solveur mesuré, la limite de 10 s tient)
-- [ ] Extraction d'un bloc de base : advise, `@opt(extract)`, choix figé (#695 ; fait :
-  `@opt(extract(block))`, choix figé, advise)
+- [x] Extraction d'un bloc de base : advise, `@opt(extract(block))`, choix figé (#695)
 - [x] `advise` : trois niveaux, sûre / hypothèse (confirmée par `--apply`) / explication (ce
   que le compilateur fait déjà : la division par une constante) (#10)
 - [x] `advise`, infrastructure : alias (`alias.py` : non / peut / certain, par `noalias`, types

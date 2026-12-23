@@ -615,6 +615,41 @@ test "the forms compute the same" {
 
 The choice is frozen: it is written to `chain.choices` beside the source, and every later compilation reads it before asking the solver. Commit it with the source, like a `.profile`: with or without the solver installed, the assembly is the same, byte for byte. Each form read back is checked against the e-graph, so a hand-edited form the equalities do not prove is an error; delete an entry to choose again.
 
+`extract(block)` goes one step further and takes each basic block of the scope whole: a run of integer assignments with no jump between them. Their values are chosen together, so a value two lines read is computed once, in a new variable, and the model counts the copies and the registers the block needs. The block replaces the forms chosen line by line only where it costs less as written; the note shows the block before and after, one line per assignment:
+
+```cl
+fn both(x: u64, y: u64, z: u64, n: u64) -> u64 {
+    var u: u64 = 0
+    var v: u64 = 0
+    var i: u64 = 0
+    @opt(extract(block))
+    while (i < n) {
+        u += x * 9 + y
+        v += x * 9 + z
+        i += 1
+    }
+    return u + v
+}
+
+test "the block computes the same" {
+    assert(both(1, 2, 3, 2) == 2 * (11 + 12))
+    assert(both(18446744073709551615, 7, 1, 3) == 3 * (18446744073709551615 * 9 + 7) + 3 * (18446744073709551615 * 9 + 1))
+}
+```
+
+```text
+    # @opt(extract) lignes 7 à 9 : le bloc choisi ensemble, 2 cycles → 1.5 cycle par tour, 6 → 6 uops (le renommage sature : 9 instructions pour 6 par cycle)
+    # @opt(extract)   - u += x * 9 + y
+    # @opt(extract)   - v += x * 9 + z
+    # @opt(extract)   - i += 1
+    # @opt(extract)   + var t0: u64 = 9 * x
+    # @opt(extract)   + u = u + (y + t0)
+    # @opt(extract)   + v = v + (z + t0)
+    # @opt(extract)   + i += 1
+```
+
+`u += x * 9 + y` is not one computation `@opt(extract)` takes alone (it updates `u`), but as a block the two lines share `x * 9`. A block's choice is frozen like an expression's: its key in `both.choices` is the block's exact text and the variables still read after it, and its lines are checked against the block's e-graph when read back. `cpu-lang advise` proposes the same rewrite on any loop's blocks and lets the simulator judge it.
+
 With the optional `z3` dependency, `cpu-lang asm --validate` proves each pass: the function before and after are executed on symbolic inputs, and z3 looks for values that tell them apart.
 
 ## `cpu-lang expand`: every layer
