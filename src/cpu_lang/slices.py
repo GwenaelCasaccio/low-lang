@@ -135,6 +135,19 @@ def sized(f: s.Function) -> s.Expr | None:
     return None
 
 
+def contracted(p: s.Param) -> s.Expr | None:
+    """`p: ptr<T> { p.len >= n }` (#696): the number of elements p points to at least, proven by each
+    caller (a pointer of known origin), known in the function (unsafes.py gives p its origin)."""
+    if not p.kind.removeprefix("mut ").startswith("ptr<") or len(p.where) != 1:
+        return None
+    match p.where[0]:
+        case s.Cond(s.Name(x), ">=", n) if x == f"{p.name}.len":
+            return n
+        case s.Cond(n, "<=", s.Name(x)) if x == f"{p.name}.len":
+            return n
+    return None
+
+
 def _uses_slices(module: s.Module) -> bool:
     for f in [*module.functions, *module.externs]:
         if elem(f.ret) or f.ret_where or any(elem(p.kind) or p.where for p in f.params):
@@ -553,6 +566,15 @@ class _Fn:
         for p in self.f.params:
             if not p.where:
                 continue
+            if p.kind.removeprefix("mut ").startswith("ptr<"):  # p: ptr<T> { p.len >= n } (#696)
+                held = contracted(p)
+                if held is None:
+                    raise self.error(p.line, f"{p.name}: {p.kind} {{ ... }} : seulement {p.name}.len >= n")
+                for name in refine.names(held):
+                    if name not in params or params[name].kind not in refine.UNSIGNED:
+                        raise self.error(p.line, f"{p.name}.len >= {held} : {name} n'est pas un paramètre entier")
+                    self.fixed(name, f"{p.name}.len >= {held} en dépend")
+                continue
             if p.kind not in refine.UNSIGNED:
                 raise self.error(p.line, f"{p.name}: {p.kind} {{ ... }} : un raffinement porte sur un entier non signé")
             for c in p.where:
@@ -878,11 +900,30 @@ class _Fn:
 
         out: list[refine.Fact] = []
         for p in callee.params:
+            if (n := contracted(p)) is not None:  # p: ptr<T> { p.len >= n }: the argument's slice (#696)
+                goal = self.within(args[p.name], put(n), line)
+                if goal is not None and (self.modes[-1] == "check" or self.holds(goal)):
+                    out.append(goal)  # elsewhere, as a[i] under bounds(off): proven, or not checked
+                continue
             if p.length is not None:
                 n = s.Imm(int(p.length)) if p.length.isdigit() else put(s.Name(p.length))
                 out.append(refine.Fact(lengths[p.name], "==", n))
             out += [refine.Fact(put(c.lhs), c.op, put(c.rhs)) for c in p.where]
         return out
+
+    def within(self, arg: s.Expr, n: s.Expr, line: int) -> refine.Fact | None:
+        """`&a[k]` or `a.ptr` given for p: ptr<T> { p.len >= n }: k + n <= a.len. None for another
+        pointer: unsafes.py made the call a raw operation, or wrote its origin here (bounds(check))."""
+        match arg:
+            case s.Ref(s.Index(base, k, None)) if elem(self.kinds.get(base.removesuffix(".ptr"), "")) is not None:
+                a, at = base.removesuffix(".ptr"), k
+            case s.Name(name) if name.endswith(".ptr") and elem(self.kinds.get(name[:-4], "")) is not None:
+                a, at = name[:-4], s.Imm(0)
+            case _:
+                return None
+        length = self.normal(self.value(s.Name(a), line)[1])
+        need = n if at == s.Imm(0) else s.BinOp("+", at, n)
+        return refine.Fact(self.normal(need), "<=", length)
 
     def trap_unless(self, goal: refine.Fact, line: int) -> s.If:
         """@cold if (!(goal)) { trap }; under cpu-lang test the harness says both sides (cl_shape)."""

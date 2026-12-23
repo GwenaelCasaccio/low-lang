@@ -538,3 +538,117 @@ fn f(p: ptr<u64>, n: u64) -> u64 {
     f = parser.parse(source).functions[0]
     assert f.unsafe_blocks == ((4, 4),)
     assert f.raw and all(safe for _, _, safe in f.raw)
+
+
+CONTRACT = """@bounds(check)
+fn total(p: ptr<u64> { p.len >= n }, n: u64) -> u64 {
+    var s: u64 = 0
+    for (var i: u64 = 0; i < n; i += 1) {
+        s += p[i]
+    }
+    return s
+}
+
+@bounds(check)
+fn from(a: slice<u64>, k: u64) -> u64 {
+    if (k <= a.len) {
+        var q: ptr<u64> = &a[k]
+        return total(q, a.len - k)
+    }
+    return 0
+}
+
+@bounds(check)
+fn some(a: slice<u64>, m: u64) -> u64 {
+    return total(a.ptr, m)
+}
+
+@bounds(check)
+fn twice(p: ptr<u64> { p.len >= n }, n: u64) -> u64 {
+    return total(p, n) + total(p, n)
+}
+
+fn raw(p: ptr<u64>, n: u64) -> u64 {
+    return total(p, n)
+}
+
+test "contrat" {
+    var a: [u64; 4]
+    a[0] = 1
+    a[1] = 2
+    a[2] = 3
+    a[3] = 4
+    assert(from(a[..], 1) == 9)
+    assert(some(a[..], 4) == 10)
+    assert(twice(&a[0], 4) == 20)
+}
+"""
+
+
+def test_a_pointer_parameter_with_a_length_is_proven() -> None:
+    """#696: p: ptr<T> { p.len >= n } is a slice of n elements in the function, each caller proves it."""
+    functions = {f.name: f for f in parser.parse(CONTRACT).functions}
+    sites = {name: [w for _, _, w in f.sites] for name, f in functions.items()}
+    assert sites["total"] == ["R5 : i < p.block.len prouvé (p.block.len == n, i < n), aucune vérification"]
+    assert "obligation k + a.len - k <= a.len : prouvée (k <= a.len)" in sites["from"]
+    assert "obligation m <= a.len : testée avant l'appel" in sites["some"]
+    assert sites["twice"] == ["obligation n <= p.block.len : prouvée (p.block.len == n)"] * 2
+    assert all(not f.raw for name, f in functions.items() if name != "raw")
+    assert functions["raw"].raw == ((30, "total(p, n)", False),)  # p of unknown origin: nothing proves it
+
+
+@pytest.mark.parametrize("target", TARGETS)
+def test_a_pointer_parameter_with_a_length_runs(target: str, tmp_path: Path) -> None:
+    path = tmp_path / "c.cl"
+    path.write_text(CONTRACT)
+    outcomes, diags, _ = testing.run(path, target=target)
+    assert not [d for d in diags if d.level is Level.ERROR], diags
+    assert outcomes and all(o.ok for o in outcomes), outcomes
+
+
+@pytest.mark.parametrize(
+    ("param", "said"),
+    [
+        ("p: ptr<u64> { p.len > n }", "seulement p.len >= n"),
+        ("p: ptr<u64> { p.len >= m }", "m n'est pas un paramètre entier"),
+    ],
+)
+def test_a_pointer_contract_has_one_form(param: str, said: str) -> None:
+    source = f"fn f({param}, n: u64) -> u64 {{\n    return n\n}}\n"
+    with pytest.raises(Exception, match=said):
+        sema.front(parser.parse(source))
+
+
+PROVE = """fn sum(a: slice<u64>) -> u64 {
+    var s: u64 = 0
+    for (var i: u64 = 0; i < a.len; i += 1) {
+        s += a[i]
+    }
+    return s
+}
+
+fn first(a: slice<u64>) -> u64 {
+    return a[0]
+}
+
+fn scan(a: slice<u64>, x: u64) -> u64 {
+    var i: u64 = 0
+    while (i < a.len && a[i] != x) {
+        i += 1
+    }
+    return i
+}
+"""
+
+
+def test_check_prove_counts_what_bounds_check_proves(tmp_path: Path) -> None:
+    """`cpu-lang check --prove` (#696): every function under bounds(check), without changing the code: what
+    is proven, what would be tested, what bounds(check) refuses (set aside, its reason said)."""
+    path = tmp_path / "p.cl"
+    path.write_text(PROVE)
+    result = CliRunner().invoke(app, ["check", "--prove", str(path)], env={"COLUMNS": "200"})
+    assert result.exit_code == 0, result.output
+    assert "sum : 1 prouvé(s), 0 testé(s), 0 opération(s) brute(s)" in result.output
+    assert "first : 0 prouvé(s), 1 testé(s)" in result.output
+    assert "scan : pas sous bounds(check)" in result.output
+    assert "prouvés : 1 sur 2 (50 %) ; testés : 1 ; opérations brutes : 0 ; 1 fonction(s) à part" in result.output

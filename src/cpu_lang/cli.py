@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import dataclasses
+import re
 import shutil
 import subprocess
 import tempfile
@@ -113,11 +114,14 @@ def _load(
     *,
     entry: bool = False,
     function: str | None = None,
+    bounds_check: bool = False,
 ) -> tuple[Program, Uarch]:
     """`entry` (build): a program that calls no libc gets an @entry _start if it has none (nolibc.py)."""
     try:
-        module = parser.parse(path.read_text(), expand=False, base=path.parent, overflow_check=overflow_check)
-        if not overflow_check:  # its X.profile (pgo.py): measured on the functions as written
+        module = parser.parse(
+            path.read_text(), expand=False, base=path.parent, overflow_check=overflow_check, bounds_check=bounds_check
+        )
+        if not overflow_check and not bounds_check:  # its X.profile (pgo.py): measured on the functions as written
             module = dataclasses.replace(module, path=str(path))
     except parser.ParseError as e:
         err.print(f"[bold]{path}:{e.line}:{e.column}:[/] [bold red]erreur:[/] {escape(e.args[0].split(': ', 1)[-1])}")
@@ -210,8 +214,20 @@ def _same_loop(program: Program, fn: IrFunction, k: int) -> tuple[IrFunction, Ir
 
 
 @app.command()
-def check(file: FileArg, uarch: UarchOpt = None, target: TargetOpt = None, overflow_check: OverflowOpt = False) -> None:
+def check(
+    file: FileArg,
+    uarch: UarchOpt = None,
+    target: TargetOpt = None,
+    overflow_check: OverflowOpt = False,
+    prove: Annotated[
+        bool,
+        typer.Option("--prove", help="chaque fonction du fichier sous bounds(check) : les accès prouvés, les testés"),
+    ] = False,
+) -> None:
     """Vérifie le programme: noms, registres, ABI, lectures avant écriture."""
+    if prove:
+        _proofs(file, target)
+        return
     program, _ = _load(file, uarch, target, overflow_check)
     loops = sum(len(f.loops()) for f in program.functions)
     console.print(f"[green]✔[/] {file}: {len(program.functions)} fonction(s), {loops} boucle(s)")
@@ -236,6 +252,51 @@ def check(file: FileArg, uarch: UarchOpt = None, target: TargetOpt = None, overf
             f"  importées : {count} opération(s) brute(s) sur pointeur hors de unsafe, dans {len(imported)} fonction(s)"
         )
         console.print(Text(text, style="dim"))
+
+
+def _proofs(path: Path, target: str | None) -> None:
+    """`check --prove` (#696): each function of the file under bounds(check), what it proves, what it
+    would test at run time, the raw operations left; a function bounds(check) refuses (a[i] in a loop
+    condition: no test fits there) is set aside, its reason said; then the totals."""
+    machine = select(None, target)
+    aside: dict[str, str] = {}
+    while True:
+        try:
+            module = parser.parse(path.read_text(), expand=False, base=path.parent, bounds_check=True,
+                                  unchecked=frozenset(aside))  # fmt: skip
+            module, _ = parser.select_variants(module, variants.Machine(machine.name, DEFAULTS[machine.name]))
+            module = parser.expand_module(module)
+            break
+        except parser.ParseError as e:
+            said = e.args[0].split(": ", 1)[-1]
+            found = re.match(r"(\w+): ", said)
+            name = found.group(1) if found else None
+            if name is not None and name not in aside and name.split("__")[0] not in aside:
+                written = {f.name for f in parser.parse(path.read_text(), expand=False).functions}
+                aside[name if name in written else name.split("__")[0]] = said.split(": ", 1)[-1]  # f__T: f
+                continue
+            err.print(f"[bold]{path}:{e.line}:{e.column}:[/] [bold red]erreur:[/] {escape(said)}")
+            raise typer.Exit(2) from e
+    proven = tested = raw = 0
+    for f in module.functions:
+        if f.module is not None:
+            continue
+        yes = [w for _, _, w in f.sites if unsafes.verdict(w) == "prouvé"]
+        no = [(line, at, w) for line, at, w in f.sites if unsafes.verdict(w) == "testé"]
+        left = len(f.raw)
+        proven, tested, raw = proven + len(yes), tested + len(no), raw + left
+        if not f.sites and not left:
+            continue
+        text = f"  {f.name} : {len(yes)} prouvé(s), {len(no)} testé(s), {left} opération(s) brute(s)"
+        console.print(Text(text, style="dim"))
+        for line, at, w in no:
+            console.print(Text(f"    l. {line} {at} : {w}", style="dim"))
+    for name, why in aside.items():
+        console.print(Text(f"  {name} : pas sous bounds(check), {why}", style="dim"))
+    total = proven + tested
+    share = f" ({100 * proven // total} %)" if total else ""
+    said = f"prouvés : {proven} sur {total}{share} ; testés : {tested} ; opérations brutes : {raw}"
+    console.print(said + (f" ; {len(aside)} fonction(s) à part" if aside else ""))
 
 
 @app.command()
