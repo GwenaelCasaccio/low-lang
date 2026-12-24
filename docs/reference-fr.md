@@ -8363,6 +8363,8 @@ Python : les constantes repliées (`comptime`), le `while` récrit, les durées 
 System V, la valeur rendue dans rax, une copie dans le registre de sa source, un registre
 gardé libre quand les variables sont trop nombreuses), les instructions (`gen_int`,
 `int_binop`, `lea`, `rorx`, `movzx`, `shlx`, sauts de `&&` et `||`) et les copies repliées.
+Une boucle dont la condition finit par `||` la calcule dans un drapeau u8, au latch
+(`conditions.hoist`).
 Premier jalon : x86-64, des fonctions sur des `u64` sans appel ni division. Le reste est
 refusé (`ir : ...`, code 3), jamais abaissé autrement.
 

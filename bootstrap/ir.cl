@@ -126,6 +126,7 @@ struct C {
     vname: [u64; 64]        // leur nom (texte)
     vreg: [u64; 64]         // leur registre, ou NONE
     vparam: [u64; 64]       // 1 : un paramètre
+    vflag: [u64; 64]        // 1 : un u8, le drapeau d'une condition (conditions.flagged)
     pos: Vec<u64>           // par nœud : sa position (NONE : aucune)
     npos: u64               // positions données : 0 (les paramètres) .. npos - 1
     loop_end: Vec<u64>      // par nœud : la position du test d'une boucle
@@ -176,7 +177,10 @@ fn vindex(c: ptr<C>, name: u64) -> u64 {
 fn add_var(c: ptr<C>, name: u64, kind: u64, param: u64) {
     var p: ptr<P> = c[0].p
     var kt: slice<u8> = text_of(p, kind)
-    if (!word_is(kt, "u64")) {
+    var flag: u64 = 0
+    if (word_is(kt, "u8") && is_flag_name(p, name)) {
+        flag = 1
+    } else if (!word_is(kt, "u64")) {
         unsupported("une variable qui n'est pas un u64")
     }
     if (vindex(c, name) != NONE) {
@@ -188,9 +192,15 @@ fn add_var(c: ptr<C>, name: u64, kind: u64, param: u64) {
     c[0].vname[c[0].nv] = name
     c[0].vreg[c[0].nv] = NONE
     c[0].vparam[c[0].nv] = param
+    c[0].vflag[c[0].nv] = flag
     c[0].seg[c[0].nv] = NIL
     c[0].declared[c[0].nv] = NONE
     c[0].nv += 1
+}
+
+fn is_flag_name(p: ptr<P>, name: u64) -> bool {
+    var n: slice<u8> = text_of(p, name)
+    return n.len > 3 && n[0] == '_' && n[1] == '_' && n[2] == 'c'
 }
 
 fn vget(v: ptr<Vec<u64>>, k: u64) -> u64 {
@@ -373,6 +383,114 @@ fn front_block(p: ptr<P>, head: u64) -> u64 {
     return head
 }
 
+// --- une boucle finie par || : sa condition dans un drapeau, recalculée au latch (conditions.hoist) ---
+
+struct H {
+    lines: [u64; 64]        // les lignes déjà nommées, et combien de noms chacune
+    counts: [u64; 64]
+    n: u64
+}
+
+// __c<ligne>_<k>
+fn flag_name(p: ptr<P>, h: ptr<H>, line: u64) -> u64 {
+    var k: u64 = 0
+    var at: u64 = NONE
+    for (var j: u64 = 0; j < h[0].n; j += 1) {
+        if (h[0].lines[j] == line) {
+            at = j
+        }
+    }
+    if (at == NONE) {
+        if (h[0].n == 64) {
+            unsupported("plus de 64 lignes à drapeau")
+        }
+        at = h[0].n
+        h[0].lines[at] = line
+        h[0].counts[at] = 0
+        h[0].n += 1
+    }
+    k = h[0].counts[at]
+    h[0].counts[at] += 1
+    var m: u64 = mark(p)
+    put_str(p, "__c")
+    put_number(p, line)
+    put_byte(p, '_')
+    put_number(p, k)
+    return since(p, m)
+}
+
+fn final_or(p: ptr<P>, c: u64) -> bool {
+    var x: u64 = c
+    while (get(p, x, 0) == N_BOOLOP && op_is(p, x, "&&")) {
+        x = get(p, x, 5)
+    }
+    return get(p, x, 0) == N_BOOLOP
+}
+
+fn flag_set(p: ptr<P>, flag: u64, op: slice<u8>, v: u64, line: u64) -> u64 {
+    var target: u64 = node(p, N_NAME, 0, flag, 0, 0, 0, 0)
+    return node(p, N_ASSIGN, line, word_ref(p, op), 0, target, imm_node(p, v, 0), 0)
+}
+
+// les instructions qui laissent la valeur de c (0 ou 1) dans flag, chaque terme calculé
+// seulement si ceux d'avant ne décident pas (conditions._Hoister.lazy)
+fn lazy(p: ptr<P>, c: u64, flag: u64, line: u64) -> u64 {
+    var kd: u64 = get(p, c, 0)
+    if (kd == N_COND) {
+        var one: u64 = flag_set(p, flag, "", 1, line)
+        var set_one: u64 = node(p, N_IF, line, 0, 0, c, one, NIL)
+        return append(p, flag_set(p, flag, "", 0, line), set_one)
+    }
+    if (kd == N_BOOLOP) {
+        var rest: u64 = lazy(p, get(p, c, 5), flag, line)
+        var op: slice<u8> = "=="
+        if (op_is(p, c, "&&")) {
+            op = "!="
+        }
+        var fname: u64 = node(p, N_NAME, 0, flag, 0, 0, 0, 0)
+        var decided: u64 = node(p, N_COND, line, word_ref(p, op), 0, fname, imm_node(p, 0, 0), 0)
+        var first: u64 = lazy(p, get(p, c, 4), flag, line)
+        return append(p, first, node(p, N_IF, line, 0, 0, decided, rest, NIL))
+    }
+    var inner: u64 = lazy(p, get(p, c, 4), flag, line)
+    return append(p, inner, flag_set(p, flag, "^", 1, line))
+}
+
+fn hoist_block(p: ptr<P>, h: ptr<H>, head: u64) -> u64 {
+    var out: u64 = head
+    var prev: u64 = NIL
+    var k: u64 = head
+    while (k != NIL) {
+        var nxt: u64 = get(p, k, 7)
+        var kd: u64 = get(p, k, 0)
+        if (kd == N_LOOP && final_or(p, get(p, k, 4))) {
+            var line: u64 = get(p, k, 1)
+            var flag: u64 = flag_name(p, h, line)
+            var decl: u64 = node(p, N_VARDECL, line, flag, word_ref(p, "u8"), NIL, 0, 0)
+            var again: u64 = lazy(p, get(p, k, 4), flag, line)
+            var fname: u64 = node(p, N_NAME, 0, flag, 0, 0, 0, 0)
+            set(p, k, 4, node(p, N_COND, line, word_ref(p, "!="), 0, fname, imm_node(p, 0, 0), 0))
+            set(p, k, 5, hoist_block(p, h, get(p, k, 5)))
+            set(p, k, 6, append(p, hoist_block(p, h, get(p, k, 6)), hoist_block(p, h, again)))
+            set(p, decl, 7, k)                 // la déclaration, juste avant la boucle
+            if (prev == NIL) {
+                out = decl
+            } else {
+                set(p, prev, 7, decl)
+            }
+        } else if (kd == N_LOOP) {
+            set(p, k, 5, hoist_block(p, h, get(p, k, 5)))
+            set(p, k, 6, hoist_block(p, h, get(p, k, 6)))
+        } else if (kd == N_IF) {
+            set(p, k, 5, hoist_block(p, h, get(p, k, 5)))
+            set(p, k, 6, hoist_block(p, h, get(p, k, 6)))
+        }
+        prev = k
+        k = nxt
+    }
+    return out
+}
+
 // --- les durées de vie (exprs.live_ranges, _exact) ----------------------------------------------
 
 // les variables qu'une expression ou une condition lit (bits)
@@ -456,6 +574,7 @@ fn visit(c: ptr<C>, head: u64) {
         } else if (kd == N_LOOP) {
             c[0].npos += 1
             visit(c, get(p, k, 5))
+            visit(c, get(p, k, 6))
             var test: u64 = c[0].npos
             touch(c, test, reads(c, get(p, k, 4)), 0)
             vput(&c[0].loop_end, k, test)
@@ -519,7 +638,8 @@ fn flow_one(c: ptr<C>, st: u64, nxt: u64, brk: u64, cont: u64) -> u64 {
     }
     if (kd == N_LOOP) {
         var test: u64 = vget(&c[0].loop_end, st)
-        var body_at: u64 = flow(c, get(p, st, 5), test, nxt, test)
+        var latch_at: u64 = flow(c, get(p, st, 6), test, nxt, test)
+        var body_at: u64 = flow(c, get(p, st, 5), latch_at, nxt, latch_at)
         edge(c, at, body_at)
         edge(c, test, at)                      // le retour : à l'étiquette de la boucle, puis son corps
         edge(c, test, nxt)
@@ -723,6 +843,7 @@ fn copy_of(c: ptr<C>, head: u64, a: u64, last: ptr<u64>, all: ptr<u64>) {
         }
         if (kd == N_LOOP) {
             copy_of(c, get(p, k, 5), a, last, all)
+            copy_of(c, get(p, k, 6), a, last, all)
         }
         if (kd == N_IF) {
             copy_of(c, get(p, k, 5), a, last, all)
@@ -753,6 +874,7 @@ fn writes_of(c: ptr<C>, head: u64, v: u64, n: ptr<u64>, first: ptr<u64>) {
         }
         if (kd == N_LOOP) {
             writes_of(c, get(p, k, 5), v, n, first)
+            writes_of(c, get(p, k, 6), v, n, first)
         }
         if (kd == N_IF) {
             writes_of(c, get(p, k, 5), v, n, first)
@@ -823,7 +945,7 @@ fn written_between(c: ptr<C>, head: u64, v: u64, lo: u64, hi: u64) -> bool {
         if (w == v && lo <= at && at <= hi) {
             return 1
         }
-        if (kd == N_LOOP && written_between(c, get(p, k, 5), v, lo, hi)) {
+        if (kd == N_LOOP && (written_between(c, get(p, k, 5), v, lo, hi) || written_between(c, get(p, k, 6), v, lo, hi))) {
             return 1
         }
         if (kd == N_IF && (written_between(c, get(p, k, 5), v, lo, hi) || written_between(c, get(p, k, 6), v, lo, hi))) {
@@ -876,7 +998,7 @@ fn returned_names(c: ptr<C>, head: u64) -> u64 {
             out = out | (1 << vindex(c, get(p, get(p, k, 4), 2)))
         }
         if (kd == N_LOOP) {
-            out = out | returned_names(c, get(p, k, 5))
+            out = out | returned_names(c, get(p, k, 5)) | returned_names(c, get(p, k, 6))
         }
         if (kd == N_IF) {
             out = out | returned_names(c, get(p, k, 5)) | returned_names(c, get(p, k, 6))
@@ -1491,22 +1613,63 @@ fn shift_by_imm(p: ptr<P>, e: u64, w: slice<u8>) -> bool {
     return is_kind(p, e, N_BINOP) && op_is(p, e, w) && is_kind(p, get(p, e, 4), N_NAME) && is_kind(p, get(p, e, 5), N_IMM)
 }
 
+fn imm_is(p: ptr<P>, e: u64, v: u64) -> bool {
+    return is_kind(p, e, N_IMM) && get(p, e, 3) == 0 && get(p, e, 2) == v
+}
+
+// c & 63 : c, sinon NIL
+fn masked63(p: ptr<P>, e: u64) -> u64 {
+    if (is_kind(p, e, N_BINOP) && op_is(p, e, "&") && imm_is(p, get(p, e, 5), 63)) {
+        return get(p, e, 4)
+    }
+    return NIL
+}
+
+fn turning_way(p: ptr<P>, main: u64, other: u64) -> bool {
+    if (!is_kind(p, main, N_BINOP) || !is_kind(p, other, N_BINOP)) {
+        return 0
+    }
+    var mo: slice<u8> = text_of(p, get(p, main, 2))
+    var oo: slice<u8> = text_of(p, get(p, other, 2))
+    var shifts: u64 = 0
+    if ((word_is(mo, "<<") && word_is(oo, ">>")) || (word_is(mo, ">>") && word_is(oo, "<<"))) {
+        shifts = 1
+    }
+    var a: u64 = get(p, main, 4)
+    var b: u64 = get(p, other, 4)
+    if (shifts == 0 || !is_kind(p, a, N_NAME) || !is_kind(p, b, N_NAME)) {
+        return 0
+    }
+    if (!same_text(p, get(p, a, 2), get(p, b, 2))) {
+        return 0
+    }
+    var k: u64 = masked63(p, get(p, main, 5))
+    var left: u64 = masked63(p, get(p, other, 5))
+    if (k == NIL || left == NIL || !is_kind(p, left, N_BINOP) || !op_is(p, left, "-") || !imm_is(p, get(p, left, 4), 64)) {
+        return 0
+    }
+    var inner: u64 = masked63(p, get(p, left, 5))
+    if (inner == NIL) {
+        inner = get(p, left, 5)
+    }
+    return is_kind(p, k, N_NAME) && is_kind(p, inner, N_NAME) && same_text(p, get(p, k, 2), get(p, inner, 2))
+}
+
+// (x << (k & 63)) | (x >> ((64 - k) & 63)), dans un sens ou l'autre (exprs.turning)
+fn turning(p: ptr<P>, e: u64) -> bool {
+    if (!is_kind(p, e, N_BINOP) || !op_is(p, e, "|")) {
+        return 0
+    }
+    return turning_way(p, get(p, e, 4), get(p, e, 5)) || turning_way(p, get(p, e, 5), get(p, e, 4))
+}
+
 fn int_binop(c: ptr<C>, e: u64, t: u64) {
     var p: ptr<P> = c[0].p
     var op: slice<u8> = text_of(p, get(p, e, 2))
     var lhs: u64 = get(p, e, 4)
     var rhs: u64 = get(p, e, 5)
-    if (word_is(op, "|") && is_kind(p, lhs, N_BINOP) && is_kind(p, rhs, N_BINOP)) {
-        var shifts: u64 = 0
-        if (op_is(p, lhs, "<<") || op_is(p, lhs, ">>")) {
-            shifts += 1
-        }
-        if (op_is(p, rhs, "<<") || op_is(p, rhs, ">>")) {
-            shifts += 1
-        }
-        if (shifts == 2 && (!is_kind(p, get(p, lhs, 5), N_IMM) || !is_kind(p, get(p, rhs, 5), N_IMM))) {
-            unsupported("une rotation par une variable")
-        }
+    if (turning(p, e)) {
+        unsupported("une rotation par une variable (rol)")
     }
     var tbit: u64 = 1 << t
     if ((regs_read(c, rhs) & tbit) != 0) {
@@ -2030,6 +2193,7 @@ fn lower_loop(c: ptr<C>, st: u64) -> u64 {
     if (c[0].lnext[d] == 1) {
         body = append(p, body, ir_label(c, label_ref(c, "next", k)))
     }
+    body = append(p, body, lower_block(c, get(p, st, 6)))
     c[0].at = NONE                             // le test : à la fin du corps
     var cond: u64 = normalize(p, get(p, st, 4), 0)
     var last: u64 = cond
@@ -2081,8 +2245,35 @@ fn lower_assign(c: ptr<C>, st: u64, target: u64, op: u64, value: u64) -> u64 {
     if (o.len > 0) {
         e = node(p, N_BINOP, 0, op, 0, target, value, 0)
     }
+    var tv: u64 = var_of(c, target)
+    if (c[0].vflag[tv] == 1) {                 // un u8 (exprs.Lowerer.gen_typed)
+        var t: u64 = c[0].vreg[tv]
+        if (is_kind(p, e, N_IMM) && get(p, e, 2) != 0 && get(p, e, 3) == 0) {
+            emit2(c, "mov", reg_op(p, t, 32), operand(c, e))
+            return c[0].out
+        }
+        if (!canonical_u8(c, e)) {
+            unsupported("un calcul sur un u8")
+        }
+    }
     gen_int(c, e, reg_of(c, target))
     return c[0].out
+}
+
+// une valeur déjà sous la forme 64 bits d'un u8 : une constante, un drapeau, & | ^ de telles valeurs
+fn canonical_u8(c: ptr<C>, e: u64) -> bool {
+    var p: ptr<P> = c[0].p
+    var kd: u64 = get(p, e, 0)
+    if (kd == N_IMM) {
+        return 1
+    }
+    if (kd == N_NAME) {
+        return c[0].vflag[var_of(c, e)] == 1
+    }
+    if (kd == N_BINOP && (op_is(p, e, "&") || op_is(p, e, "|") || op_is(p, e, "^"))) {
+        return canonical_u8(c, get(p, e, 4)) && canonical_u8(c, get(p, e, 5))
+    }
+    return 0
 }
 
 fn lower_return(c: ptr<C>, st: u64) -> u64 {
@@ -2561,6 +2752,7 @@ fn collect(c: ptr<C>, head: u64) {
             collect(c, get(p, k, 6))
         } else if (kd == N_LOOP) {
             collect(c, get(p, k, 5))
+            collect(c, get(p, k, 6))
         }
         k = get(p, k, 7)
     }
@@ -2608,6 +2800,9 @@ fn lower_function(p: ptr<P>, w: ptr<Writer>, f: u64) {
         prm = get(p, prm, 7)
     }
     var body: u64 = front_block(p, get(p, f, 5))
+    var hs: H
+    hs.n = 0
+    body = hoist_block(p, &hs, body)
     collect(c, body)
     vec_init(u64, &c[0].pos)
     vec_init(u64, &c[0].loop_end)
