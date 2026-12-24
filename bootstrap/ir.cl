@@ -13,7 +13,8 @@
 // Premier jalon : des fonctions sur des u64 : paramètres, variables, + - * / % & | ^ << >>,
 // if / else, while, break, continue, return, les appels aux fonctions du module ; sur x86-64
 // (sema, exprs.Lowerer) et sur aarch64 (aarch64.lower, homes.assign) ; tous les entiers
-// (u8..u64, i8..i64) et leurs conversions, sur les deux cibles.
+// (u8..u64, i8..i64) et leurs conversions, sur les deux cibles ; les pointeurs p[i] sur x86-64
+// (exprs.Lowerer.index_mem : indices affines, éléments étroits, comparés en place).
 
 import std.alloc
 import std.array
@@ -32,7 +33,12 @@ const I_LOOP = 204      // a étiquette, c corps
 const O_REG = 210       // a registre (son numéro), b sa vue : 64, 32, 16, 8 ou 9 (ah)
 const O_IMM = 211       // a valeur (complément à deux), b négative
 const O_LABEL = 212     // a étiquette
-const O_MEM = 213       // [base + disp] : a base, b déplacement (complément à deux), c 1 : qword
+const O_MEM = 213       // [base + disp] : a base, b déplacement (complément à deux), c taille (0 aucune,
+                        // 1 qword, 3 dword, 4 word, 5 byte) ; d indice ou NONE, e échelle (0 : une case)
+const I_MEM = 206        // dans une expression : a[i] abaissé, a base, b indice ou NONE, c échelle,
+                         // d déplacement, e élément étroit ou NONE (exprs.index_mem) ; base et indice :
+                         // une variable, ou TEMPREG | un registre temporaire
+const TEMPREG = 0x10000
 const I_SLOT = 205       // dans une expression : une variable en mémoire, sa case (a variable)
 const P_NONE = 0xFFFFFFFFFFFFFFFF
 const P_LOOP = 0xFFFFFFFFFFFFFFFE  // -1 : le test d'une boucle
@@ -214,6 +220,12 @@ struct C {
     xty: u64                // x86 : le type dans lequel l'instruction calcule (exprs.Lowerer.type)
     w32: u64                // 1 : calculé sur les registres 32 bits (eax...), un entier étroit
     cvt_at: u64             // le type retenu de la conversion en cours (0 : à calculer)
+    itemps: u64             // les temporaires des adresses de l'instruction (index_temps), libérés à sa fin
+    nsc: u64                // ... calculés une fois par instruction (scaled) : clé, échelle, terme
+    sck: [u64; 16]
+    scs: [u64; 16]
+    scr: [u64; 16]
+    sct: [u64; 16]
     sl: [u64; 256]          // les lignes qui en ont manqué, à cette tentative
     nsl: u64
     slot: [u64; 64]         // par variable en mémoire (spill) : son déplacement depuis rsp, NONE sinon
@@ -447,6 +459,9 @@ fn fold_consts(p: ptr<P>, e: u64) -> u64 {
     if (kd == N_CONVERT) {                     // la conversion reste : sa valeur seulement
         return node(p, N_CONVERT, get(p, e, 1), get(p, e, 2), 0, fold_consts(p, get(p, e, 4)), 0, 0)
     }
+    if (kd == N_INDEX) {
+        return node(p, N_INDEX, get(p, e, 1), get(p, e, 2), get(p, e, 3), fold_consts(p, get(p, e, 4)), 0, 0)
+    }
     if (kd == N_FNCALL) {                      // comptime : les arguments
         var args: u64 = NIL
         var a: u64 = get(p, e, 4)
@@ -523,6 +538,7 @@ fn front_block(p: ptr<P>, head: u64) -> u64 {
                 set(p, k, 4, fold_consts(p, get(p, k, 4)))
             }
         } else if (kd == N_ASSIGN) {
+            set(p, k, 4, fold_consts(p, get(p, k, 4)))
             set(p, k, 5, fold_consts(p, get(p, k, 5)))
         } else if (kd == N_RETURN) {
             if (get(p, k, 4) != NIL) {
@@ -564,6 +580,9 @@ fn needs_stmt(p: ptr<P>, e: u64) -> bool {
     if (kd == N_CONVERT) {
         return needs_stmt(p, get(p, e, 4))
     }
+    if (kd == N_INDEX) {                       // un indice qu'une adresse ne tient pas : calculé avant
+        return !affine_ok(p, get(p, e, 4)) || needs_stmt(p, get(p, e, 4))
+    }
     return 0
 }
 
@@ -604,7 +623,7 @@ fn has_call(p: ptr<P>, e: u64) -> bool {
     if (kd == N_BINOP || kd == N_COND || kd == N_BOOLOP) {
         return has_call(p, get(p, e, 4)) || has_call(p, get(p, e, 5))
     }
-    if (kd == N_NOT || kd == N_CONVERT) {
+    if (kd == N_NOT || kd == N_CONVERT || kd == N_INDEX) {
         return has_call(p, get(p, e, 4))
     }
     return 0
@@ -670,9 +689,105 @@ struct H {
 
 // --- les types des expressions (conditions.Kinds) ----------------------------------------------
 
+// T de ptr<T>, NONE pour un autre type
+fn ptr_elem(p: ptr<P>, kind: u64) -> u64 {
+    if (kind == NONE) {
+        return NONE
+    }
+    var k: slice<u8> = text_of(p, kind)
+    if (k.len < 6 || k[0] != 'p' || k[1] != 't' || k[2] != 'r' || k[3] != '<' || k[k.len - 1] != '>') {
+        return NONE
+    }
+    var buf: [u8; 64]                          // copié d'abord : word_ref agrandit le texte d'où vient k
+    var n: u64 = k.len - 5
+    if (n > 64) {
+        unsupported("un type d'élément trop long")
+    }
+    for (var j: u64 = 0; j < n; j += 1) {
+        buf[j] = k[4 + j]
+    }
+    var inner: slice<u8> = buf[0..n]
+    return word_ref(p, inner)
+}
+
+// e de la forme somme(coef * nom) + constante (exprs.affine) ; nn noms au plus dans names/coefs
+fn affine_of(p: ptr<P>, e: u64, names: ptr<u64>, coefs: ptr<u64>, nn: ptr<u64>, k: ptr<u64>, sign: u64) -> bool {
+    var kd: u64 = get(p, e, 0)
+    if (kd == N_NAME) {
+        for (var j: u64 = 0; j < nn[0]; j += 1) {
+            if (same_text(p, names[j], get(p, e, 2))) {
+                coefs[j] += sign
+                return 1
+            }
+        }
+        if (nn[0] == 8) {
+            return 0
+        }
+        names[nn[0]] = get(p, e, 2)
+        coefs[nn[0]] = sign
+        nn[0] += 1
+        return 1
+    }
+    if (kd == N_IMM) {
+        k[0] += sign * get(p, e, 2)
+        return 1
+    }
+    if (kd != N_BINOP) {
+        return 0
+    }
+    if (op_is(p, e, "+") || op_is(p, e, "-")) {
+        var s2: u64 = sign
+        if (op_is(p, e, "-")) {
+            s2 = 0 - sign
+        }
+        return affine_of(p, get(p, e, 4), names, coefs, nn, k, sign) && affine_of(p, get(p, e, 5), names, coefs, nn, k, s2)
+    }
+    if (op_is(p, e, "*")) {                    // l'un des deux côtés sans nom : son coefficient
+        var nl: [u64; 8]
+        var cl: [u64; 8]
+        var ml: u64 = 0
+        var kl: u64 = 0
+        var nr: [u64; 8]
+        var cr: [u64; 8]
+        var mr: u64 = 0
+        var kr: u64 = 0
+        if (!affine_of(p, get(p, e, 4), &nl[0], &cl[0], &ml, &kl, 1) || !affine_of(p, get(p, e, 5), &nr[0], &cr[0], &mr, &kr, 1)) {
+            return 0
+        }
+        if (ml != 0 && mr != 0) {
+            return 0
+        }
+        if (ml == 0) {
+            return affine_of(p, get(p, e, 5), names, coefs, nn, k, sign * kl)
+        }
+        return affine_of(p, get(p, e, 4), names, coefs, nn, k, sign * kr)
+    }
+    return 0
+}
+
+fn affine_ok(p: ptr<P>, e: u64) -> bool {
+    var names: [u64; 8]
+    var coefs: [u64; 8]
+    var nn: u64 = 0
+    var k: u64 = 0
+    return affine_of(p, e, &names[0], &coefs[0], &nn, &k, 1)
+}
+
+// la largeur d'un entier pour conditions.Kinds (INT_BITS) : un pointeur n'y est pas
+fn kind_bits(p: ptr<P>, kind: u64) -> u64 {
+    if (ptr_elem(p, kind) != NONE) {
+        return 0
+    }
+    return int_bits(p, kind)
+}
+
+// la largeur d'un entier (8 à 64), d'un pointeur (64), 0 pour un autre type
 fn int_bits(p: ptr<P>, kind: u64) -> u64 {
     if (kind == NONE) {
         return 0
+    }
+    if (ptr_elem(p, kind) != NONE) {
+        return 64
     }
     var k: slice<u8> = text_of(p, kind)
     if (word_is(k, "u8") || word_is(k, "i8")) {
@@ -700,8 +815,8 @@ fn unsigned_kind(p: ptr<P>, kind: u64) -> bool {
 
 // kind, ou le type autour quand c'est un entier plus large (conditions.wider)
 fn wider(p: ptr<P>, kind: u64, want: u64) -> u64 {
-    var kb: u64 = int_bits(p, kind)
-    if (kb > 0 && kb < int_bits(p, want)) {
+    var kb: u64 = kind_bits(p, kind)
+    if (kb > 0 && kb < kind_bits(p, want)) {
         return want
     }
     if (kind != NONE) {
@@ -785,6 +900,12 @@ fn kind_of(p: ptr<P>, h: ptr<H>, e: u64) -> u64 {
     if (kd == N_CONVERT) {
         return get(p, e, 2)
     }
+    if (kd == N_INDEX) {                       // l'élément d'un ptr<T>
+        if (get(p, e, 3) != NONE) {
+            return NONE
+        }
+        return ptr_elem(p, kind_of_name(p, h, get(p, e, 2)))
+    }
     if (kd == N_BINOP) {
         var a: u64 = kind_of(p, h, get(p, e, 4))
         var b: u64 = kind_of(p, h, get(p, e, 5))
@@ -793,8 +914,8 @@ fn kind_of(p: ptr<P>, h: ptr<H>, e: u64) -> u64 {
         if (word_is(o, "<<") || word_is(o, ">>")) {
             shift = 1
         }
-        var ab: u64 = int_bits(p, a)
-        if (shift == 0 && ab > 0 && ab < int_bits(p, b)) {
+        var ab: u64 = kind_bits(p, a)
+        if (shift == 0 && ab > 0 && ab < kind_bits(p, b)) {
             return b
         }
         if (a != NONE) {
@@ -871,7 +992,51 @@ fn hoist_expr(p: ptr<P>, h: ptr<H>, e: u64, line: u64, top: u64, want: u64, pre:
     if (kd == N_CONVERT) {
         return node(p, N_CONVERT, get(p, e, 1), get(p, e, 2), 0, hoist_expr(p, h, get(p, e, 4), line, 0, NONE, pre), 0, 0)
     }
+    if (kd == N_INDEX) {
+        return hoist_index(p, h, e, line, pre)
+    }
     return e
+}
+
+// a[idx[i]], a[i * j] : un indice qu'une adresse ne tient pas, calculé avant, seul ; k de e + k
+// reste au déplacement (_Hoister.index)
+fn hoist_index(p: ptr<P>, h: ptr<H>, e: u64, line: u64, pre: ptr<u64>) -> u64 {
+    var nw: u64 = hoist_expr(p, h, get(p, e, 4), line, 0, NONE, pre)
+    if (!affine_ok(p, nw)) {
+        var kind: u64 = kind_of(p, h, nw)
+        if (kind == NONE) {
+            kind = word_ref(p, "u64")
+        }
+        var rest: u64 = nw
+        var k: u64 = 0
+        var going: u64 = 1
+        while (going == 1) {
+            going = 0
+            if (is_kind(p, rest, N_BINOP) && op_is(p, rest, "+") && is_kind(p, get(p, rest, 4), N_IMM) && !affine_ok(p, get(p, rest, 5))) {
+                k += get(p, get(p, rest, 4), 2)
+                rest = get(p, rest, 5)
+                going = 1
+            } else if (is_kind(p, rest, N_BINOP) && op_is(p, rest, "+") && is_kind(p, get(p, rest, 5), N_IMM) && !affine_ok(p, get(p, rest, 4))) {
+                k += get(p, get(p, rest, 5), 2)
+                rest = get(p, rest, 4)
+                going = 1
+            } else if (is_kind(p, rest, N_BINOP) && op_is(p, rest, "-") && is_kind(p, get(p, rest, 5), N_IMM) && !affine_ok(p, get(p, rest, 4))) {
+                k -= get(p, get(p, rest, 5), 2)
+                rest = get(p, rest, 4)
+                going = 1
+            }
+        }
+        var held: u64 = hoisted_name(p, h, rest, kind, NONE, line, pre)
+        nw = held
+        if (k != 0) {
+            if ((k >> 63) == 0) {
+                nw = node(p, N_BINOP, line, word_ref(p, "+"), 0, held, imm(p, k), 0)
+            } else {
+                nw = node(p, N_BINOP, line, word_ref(p, "-"), 0, held, imm(p, 0 - k), 0)
+            }
+        }
+    }
+    return node(p, N_INDEX, get(p, e, 1), get(p, e, 2), get(p, e, 3), nw, 0, 0)
 }
 
 // les arguments d'un appel, chacun calculé dans le type de son paramètre (passed)
@@ -947,6 +1112,9 @@ fn split(p: ptr<P>, h: ptr<H>, e: u64, kind: u64, line: u64, pre: ptr<u64>) -> u
             inner = kind
         }
         return node(p, N_CONVERT, get(p, e, 1), get(p, e, 2), 0, split(p, h, get(p, e, 4), inner, line, pre), 0, 0)
+    }
+    if (kd == N_INDEX) {
+        return hoist_index(p, h, e, line, pre)
     }
     return e
 }
@@ -1087,10 +1255,26 @@ fn hoist_block(p: ptr<P>, h: ptr<H>, head: u64) -> u64 {
                 top = 1
             }
             var held: u64 = NONE
-            if (is_kind(p, get(p, k, 4), N_NAME)) {
-                held = kind_of(p, h, get(p, k, 4))
+            var target: u64 = get(p, k, 4)
+            var elem: u64 = 0
+            if (is_kind(p, target, N_INDEX)) {
+                elem = 1
             }
-            set(p, k, 5, hoist_expr(p, h, get(p, k, 5), line, top, held, &pre))
+            if (is_kind(p, get(p, k, 5), N_FNCALL) && (op.len != 0 || elem == 1)) {
+                // p[i] = f(x), s += f(x) : l'appel d'abord, dans une variable, puis le store
+                set(p, k, 5, hoist_expr(p, h, get(p, k, 5), line, 0, NONE, &pre))
+                if (elem == 1) {
+                    set(p, k, 4, hoist_expr(p, h, target, line, 0, NONE, &pre))
+                }
+            } else {
+                if (elem == 1) {
+                    set(p, k, 4, hoist_expr(p, h, target, line, 0, NONE, &pre))
+                }
+                if (is_kind(p, target, N_NAME) || elem == 1) {
+                    held = kind_of(p, h, target)
+                }
+                set(p, k, 5, hoist_expr(p, h, get(p, k, 5), line, top, held, &pre))
+            }
         } else if (kd == N_VARDECL && get(p, k, 4) != NIL) {
             set(p, k, 4, hoist_expr(p, h, get(p, k, 4), line, 1, get(p, k, 3), &pre))
         } else if (kd == N_RETURN && get(p, k, 4) != NIL) {
@@ -1214,6 +1398,13 @@ fn reads(c: ptr<C>, e: u64) -> u64 {
     if (kd == N_NOT || kd == N_CONVERT) {
         return reads(c, get(p, e, 4))
     }
+    if (kd == N_INDEX) {                       // la base, puis l'indice (exprs._names)
+        var bv: u64 = vindex(c, get(p, e, 2))
+        if (bv == NONE || get(p, e, 3) != NONE) {
+            unsupported("un accès p[i] hors d'une variable ptr<entier>")
+        }
+        return (1 << bv) | reads(c, get(p, e, 4))
+    }
     if (kd == N_FNCALL) {
         var out: u64 = 0
         var a: u64 = get(p, e, 4)
@@ -1282,6 +1473,12 @@ fn visit(c: ptr<C>, head: u64) {
             }
         } else if (kd == N_ASSIGN) {
             var target: u64 = get(p, k, 4)
+            if (get(p, target, 0) == N_INDEX) {    // un store : il lit la base, l'indice et la valeur
+                touch(c, at, reads(c, target) | reads(c, get(p, k, 5)), 0)
+                c[0].npos += 1
+                k = get(p, k, 7)
+                continue
+            }
             if (get(p, target, 0) != N_NAME) {
                 unsupported("une affectation à autre chose qu'une variable")
             }
@@ -1588,7 +1785,7 @@ fn writes_of(c: ptr<C>, head: u64, v: u64, n: ptr<u64>, first: ptr<u64>) {
         if (kd == N_VARDECL) {
             w = vindex(c, get(p, k, 2))
         }
-        if (kd == N_ASSIGN) {
+        if (kd == N_ASSIGN && is_kind(p, get(p, k, 4), N_NAME)) {
             w = vindex(c, get(p, get(p, k, 4), 2))
         }
         if (w == v) {
@@ -1663,7 +1860,7 @@ fn written_between(c: ptr<C>, head: u64, v: u64, lo: u64, hi: u64) -> bool {
         if (kd == N_VARDECL) {
             w = vindex(c, get(p, k, 2))
         }
-        if (kd == N_ASSIGN) {
+        if (kd == N_ASSIGN && is_kind(p, get(p, k, 4), N_NAME)) {
             w = vindex(c, get(p, get(p, k, 4), 2))
         }
         var at: u64 = vget(&c[0].pos, k)
@@ -1859,6 +2056,15 @@ fn su(p: ptr<P>, e: u64) -> u64 {
         }
         return b
     }
+    if (is_kind(p, e, N_CONVERT)) {
+        return su(p, get(p, e, 4))
+    }
+    if (is_kind(p, e, N_INDEX)) {              // a[i] : au moins un registre, l'indice d'abord
+        var ix: u64 = su(p, get(p, e, 4))
+        if (ix > 1) {
+            return ix
+        }
+    }
     return 1
 }
 
@@ -2013,6 +2219,12 @@ fn count_names(c: ptr<C>, e: u64, w: u64) {
         count_names(c, get(p, e, 4), w)
         count_names(c, get(p, e, 5), w)
     } else if (kd == N_NOT || kd == N_CONVERT) {
+        count_names(c, get(p, e, 4), w)
+    } else if (kd == N_INDEX) {
+        var bv: u64 = vindex(c, get(p, e, 2))
+        if (bv != NONE) {
+            c[0].weight[bv] += w
+        }
         count_names(c, get(p, e, 4), w)
     } else if (kd == N_FNCALL) {
         var a: u64 = get(p, e, 4)
@@ -2657,6 +2869,13 @@ fn put_expr(p: ptr<P>, e: u64) {
         put_byte(p, ')')
         return
     }
+    if (kd == N_INDEX) {
+        put_ref(p, get(p, e, 2))
+        put_byte(p, '[')
+        put_expr(p, get(p, e, 4))
+        put_byte(p, ']')
+        return
+    }
     if (kd == N_NOT) {
         var inner: u64 = get(p, e, 4)
         if (get(p, inner, 0) == N_COND) {
@@ -2706,6 +2925,18 @@ fn stmt_text(p: ptr<P>, st: u64) -> u64 {
 
 // --- les instructions --------------------------------------------------------------------------
 
+fn put_size(p: ptr<P>, size: u64) {
+    if (size == 1) {
+        put_str(p, "qword ")
+    } else if (size == 3) {
+        put_str(p, "dword ")
+    } else if (size == 4) {
+        put_str(p, "word ")
+    } else if (size == 5) {
+        put_str(p, "byte ")
+    }
+}
+
 fn reg_op(p: ptr<P>, r: u64, bits: u64) -> u64 {
     return node(p, O_REG, 0, r, bits, 0, 0, 0)
 }
@@ -2720,6 +2951,40 @@ fn put_operand(c: ptr<C>, o: u64) {
     var kd: u64 = get(p, o, 0)
     if (kd == O_IMM) {
         put_signed(p, get(p, o, 2), get(p, o, 3))
+        return
+    }
+    if (kd == O_MEM && get(p, o, 6) != 0) {    // exprs.Lowerer.text : [base + index*scale ± disp]
+        put_size(p, get(p, o, 4))
+        put_byte(p, '[')
+        var parts: u64 = 0
+        if (get(p, o, 2) != NONE) {
+            put_operand(c, reg_op(p, get(p, o, 2), 64))
+            parts = 1
+        }
+        if (get(p, o, 5) != NONE) {
+            if (parts == 1) {
+                put_str(p, " + ")
+            }
+            put_operand(c, reg_op(p, get(p, o, 5), 64))
+            if (get(p, o, 6) != 1) {
+                put_byte(p, '*')
+                put_number(p, get(p, o, 6))
+            }
+            parts = 1
+        }
+        var dd: u64 = get(p, o, 3)
+        if (dd != 0 && parts == 1) {
+            if ((dd >> 63) == 1) {
+                put_str(p, " - ")
+                put_number(p, 0 - dd)
+            } else {
+                put_str(p, " + ")
+                put_number(p, dd)
+            }
+        } else if (parts == 0) {
+            put_signed(p, dd, dd >> 63)
+        }
+        put_byte(p, ']')
         return
     }
     var r: u64 = get(p, o, 2)
@@ -2947,6 +3212,13 @@ fn regs_read(c: ptr<C>, e: u64) -> u64 {
     if (kd == N_CONVERT) {
         return regs_read(c, get(p, e, 4))
     }
+    if (kd == I_MEM) {
+        var out: u64 = 1 << term_reg(c, get(p, e, 2))
+        if (get(p, e, 3) != NONE) {
+            out = out | (1 << term_reg(c, get(p, e, 3)))
+        }
+        return out
+    }
     return 0
 }
 
@@ -2971,6 +3243,9 @@ fn int_simple(c: ptr<C>, e: u64) -> bool {
     var p: ptr<P> = c[0].p
     if (is_kind(p, e, N_NAME) || is_kind(p, e, I_SLOT)) {
         return 1
+    }
+    if (is_kind(p, e, I_MEM)) {
+        return get(p, e, 6) == NONE
     }
     if (is_kind(p, e, N_IMM) && int_bits(p, c[0].xty) == 32 && get(p, e, 3) == 0 && get(p, e, 2) < 0x100000000) {
         return 1                               // une opération sur 32 bits : 0xffffffff est l'imm32 -1
@@ -3026,6 +3301,13 @@ fn operand(c: ptr<C>, e: u64) -> u64 {
     if (is_kind(p, e, I_SLOT)) {
         return slot_op(c, get(p, e, 2))
     }
+    if (is_kind(p, e, I_MEM)) {
+        var ir2: u64 = NONE
+        if (get(p, e, 3) != NONE) {
+            ir2 = term_reg(c, get(p, e, 3))
+        }
+        return mem_op(p, term_reg(c, get(p, e, 2)), ir2, get(p, e, 4), get(p, e, 5), size_code(p, get(p, e, 6)))
+    }
     unsupported("un opérande hors du premier jalon")
     return 0
 }
@@ -3079,6 +3361,15 @@ fn x_source(c: ptr<C>, e: u64) -> u64 {
     if (kd == I_SLOT) {
         return c[0].vkind[get(p, e, 2)]
     }
+    if (kd == N_INDEX) {
+        return index_elem(c, e)
+    }
+    if (kd == I_MEM) {
+        if (get(p, e, 6) != NONE) {
+            return get(p, e, 6)
+        }
+        return word_ref(p, "u64")
+    }
     if (kd == N_CONVERT) {
         return get(p, e, 2)
     }
@@ -3113,6 +3404,9 @@ fn x_canonical(c: ptr<C>, e: u64, ty: u64) -> bool {
     }
     if (kd == N_IMM) {
         return 1
+    }
+    if (kd == I_MEM) {
+        return get(p, e, 6) != NONE && widens(p, get(p, e, 6), ty)
     }
     if (kd == N_BINOP && (op_is(p, e, "&") || op_is(p, e, "|") || op_is(p, e, "^"))) {
         return (int_bits(p, ty) < 32 || x_signed(p, ty)) && x_canonical(c, get(p, e, 4), ty) && x_canonical(c, get(p, e, 5), ty)
@@ -3231,7 +3525,318 @@ fn x_indexed(c: ptr<C>, e: u64) -> u64 {
         var inner: u64 = unspill(c, x_indexed(c, arg))
         return node(p, N_CONVERT, get(p, e, 1), get(p, e, 2), at, inner, 0, 0)
     }
+    if (kd == N_INDEX) {
+        return index_mem(c, e)
+    }
     return e
+}
+
+// T de base[i], base : ptr<T> avec T un entier (exprs.element)
+fn index_elem(c: ptr<C>, e: u64) -> u64 {
+    var p: ptr<P> = c[0].p
+    var bv: u64 = vindex(c, get(p, e, 2))
+    if (bv == NONE || get(p, e, 3) != NONE) {
+        unsupported("un accès p[i] hors d'une variable ptr<entier>")
+    }
+    var elem: u64 = ptr_elem(p, c[0].vkind[bv])
+    if (elem == NONE || int_bits(p, elem) == 0 || ptr_elem(p, elem) != NONE) {
+        unsupported("un accès p[i] hors d'une variable ptr<entier>")
+    }
+    return elem
+}
+
+// `a[i + 8]` avec a: ptr<u32> -> `dword [a + i*4 + 32]` (exprs.Lowerer.index_mem)
+fn index_mem(c: ptr<C>, e: u64) -> u64 {
+    var p: ptr<P> = c[0].p
+    var elem: u64 = index_elem(c, e)
+    var stride: u64 = int_bits(p, elem) / 8
+    var names: [u64; 8]
+    var coefs: [u64; 8]
+    var nn: u64 = 0
+    var k: u64 = 0
+    if (!affine_of(p, get(p, e, 4), &names[0], &coefs[0], &nn, &k, 1)) {
+        unsupported("un indice qui n'est pas affine")
+    }
+    var vs: [u64; 8]
+    var cs: [u64; 8]
+    var m: u64 = 0
+    for (var j: u64 = 0; j < nn; j += 1) {
+        if (coefs[j] != 0) {
+            var v: u64 = vindex(c, names[j])
+            if (v == NONE) {
+                unsupported("un nom qui n'est pas une variable de la fonction")
+            }
+            vs[m] = v
+            cs[m] = coefs[j]
+            m += 1
+        }
+    }
+    var base: u64 = in_register(c, vindex(c, get(p, e, 2)))
+    var idx: u64 = NONE
+    var scale: u64 = 1
+    if (m > 1) {
+        summed_index(c, &vs[0], &cs[0], m, stride, &idx, &scale)
+    } else if (m == 1) {
+        var sc: u64 = cs[0] * stride
+        if (sc == 1 || sc == 2 || sc == 4 || sc == 8) {
+            idx = in_register(c, vs[0])
+            scale = sc
+        } else {
+            scaled_index(c, vs[0], sc, &idx, &scale)
+        }
+    }
+    var narrow: u64 = NONE
+    if (stride < 8) {
+        narrow = elem
+    }
+    return node(p, I_MEM, 0, base, idx, scale, k * stride, narrow)
+}
+
+// la clé d'un terme déjà calculé dans l'instruction (scaled), NONE sinon
+fn scaled_find(c: ptr<C>, key: u64, sc: u64, idx: ptr<u64>, scale: ptr<u64>) -> bool {
+    var p: ptr<P> = c[0].p
+    for (var j: u64 = 0; j < c[0].nsc; j += 1) {
+        if (c[0].scs[j] == sc && same_text(p, c[0].sck[j], key)) {
+            idx[0] = c[0].scr[j]
+            scale[0] = c[0].sct[j]
+            return 1
+        }
+    }
+    return 0
+}
+
+fn scaled_keep(c: ptr<C>, key: u64, sc: u64, idx: u64, scale: u64) {
+    if (c[0].nsc == 16) {
+        return
+    }
+    c[0].sck[c[0].nsc] = key
+    c[0].scs[c[0].nsc] = sc
+    c[0].scr[c[0].nsc] = idx
+    c[0].sct[c[0].nsc] = scale
+    c[0].nsc += 1
+}
+
+// un temporaire d'adresse, libéré à la fin de l'instruction (index_temp)
+fn index_temp(c: ptr<C>) -> u64 {
+    var r: u64 = temp(c)
+    if (c[0].short == 0) {                     // à court : rax prêté pour la forme, pas à rendre
+        c[0].itemps = c[0].itemps | (1 << r)
+    }
+    return r
+}
+
+fn release_index_temps(c: ptr<C>) {
+    var short: u64 = c[0].short             // rendus même après un échec (finally de Python)
+    c[0].short = 0
+    for (var r: u64 = 0; r < NREG; r += 1) {
+        if ((c[0].itemps & (1 << r)) != 0) {
+            release(c, r)
+        }
+    }
+    c[0].short = short
+    c[0].itemps = 0
+    c[0].nsc = 0
+}
+
+// le registre d'une variable d'adresse : en mémoire, chargée d'abord dans un temporaire (in_register)
+fn in_register(c: ptr<C>, v: u64) -> u64 {
+    var p: ptr<P> = c[0].p
+    if (c[0].slot[v] == NONE) {
+        return v
+    }
+    var idx: u64 = NONE
+    var sc: u64 = 0
+    if (scaled_find(c, c[0].vname[v], 0, &idx, &sc)) {
+        return idx
+    }
+    var r: u64 = index_temp(c)
+    raw2(c, "mov", reg_op(p, r, 64), slot_op(c, v))
+    scaled_keep(c, c[0].vname[v], 0, TEMPREG | r, 1)
+    return TEMPREG | r
+}
+
+// la taille d'accès d'un élément : 0 (rien, 64 bits), 3 dword, 4 word, 5 byte
+fn size_code(p: ptr<P>, elem: u64) -> u64 {
+    if (elem == NONE) {
+        return 0
+    }
+    var b: u64 = int_bits(p, elem)
+    if (b == 32) {
+        return 3
+    }
+    if (b == 16) {
+        return 4
+    }
+    if (b == 8) {
+        return 5
+    }
+    return 0
+}
+
+fn mem_op(p: ptr<P>, base: u64, idx: u64, scale: u64, disp: u64, size: u64) -> u64 {
+    return node(p, O_MEM, 0, base, disp, size, idx, scale)
+}
+
+fn term_reg(c: ptr<C>, x: u64) -> u64 {
+    if ((x & TEMPREG) != 0) {
+        return x & 0xFFFF
+    }
+    return c[0].vreg[x]
+}
+
+// i * scale quand scale n'est pas 1, 2, 4 ou 8 : un lea (k * 1, 2, 4, 8), sinon mov + imul (scaled_index)
+fn scaled_index(c: ptr<C>, v: u64, sc: u64, idx: ptr<u64>, scale: ptr<u64>) {
+    var p: ptr<P> = c[0].p
+    if (scaled_find(c, c[0].vname[v], sc, idx, scale)) {
+        return
+    }
+    var r: u64 = index_temp(c)
+    if (c[0].short == 1) {
+        return
+    }
+    var src: u64 = c[0].vreg[v]
+    if (c[0].slot[v] != NONE) {
+        raw2(c, "mov", reg_op(p, r, 64), slot_op(c, v))
+        src = r
+    }
+    var ks: [u64; 6]
+    ks[0] = 2
+    ks[1] = 4
+    ks[2] = 8
+    ks[3] = 3
+    ks[4] = 5
+    ks[5] = 9
+    var done: u64 = 0
+    for (var j: u64 = 0; j < 6 && done == 0; j += 1) {
+        var kk: u64 = ks[j]
+        var rest: u64 = sc / kk
+        if (sc % kk == 0 && (rest == 1 || rest == 2 || rest == 4 || rest == 8)) {
+            var mem: u64 = mem_op(p, src, src, kk - 1, 0, 0)
+            if (kk == 2) {
+                mem = mem_op(p, src, src, 1, 0, 0)
+            } else if (kk == 4 || kk == 8) {
+                mem = mem_op(p, NONE, src, kk, 0, 0)
+            }
+            raw2(c, "lea", reg_op(p, r, 64), mem)
+            idx[0] = TEMPREG | r
+            scale[0] = rest
+            done = 1
+        }
+    }
+    if (done == 0) {
+        raw2(c, "mov", reg_op(p, r, 64), reg_op(p, src, 64))
+        raw2(c, "imul", reg_op(p, r, 64), imm_op(p, sc, 0))
+        idx[0] = TEMPREG | r
+        scale[0] = 1
+    }
+    scaled_keep(c, c[0].vname[v], sc, idx[0], scale[0])
+}
+
+fn gcd(a: u64, b: u64) -> u64 {
+    var x: u64 = a
+    var y: u64 = b
+    if ((x >> 63) == 1) {
+        x = 0 - x
+    }
+    if ((y >> 63) == 1) {
+        y = 0 - y
+    }
+    while (y != 0) {
+        var t2: u64 = x % y
+        x = y
+        y = t2
+    }
+    return x
+}
+
+// le texte "c*n + c*n" d'une somme d'indices (la clé de summed_index)
+fn sum_key(c: ptr<C>, vs: ptr<u64>, cs: ptr<u64>, m: u64) -> u64 {
+    var p: ptr<P> = c[0].p
+    var mk: u64 = mark(p)
+    for (var j: u64 = 0; j < m; j += 1) {
+        if (j > 0) {
+            put_str(p, " + ")
+        }
+        put_signed(p, cs[j], cs[j] >> 63)
+        put_byte(p, '*')
+        put_ref(p, c[0].vname[vs[j]])
+    }
+    return since(p, mk)
+}
+
+// i + j, i - j, i + 2*j : la somme calculée à part, lea t, [i + j] puis [a + t*4] (summed_index)
+fn summed_index(c: ptr<C>, vs: ptr<u64>, cs: ptr<u64>, m: u64, stride: u64, idx: ptr<u64>, scale: ptr<u64>) {
+    var p: ptr<P> = c[0].p
+    var key: u64 = sum_key(c, vs, cs, m)
+    if (scaled_find(c, key, stride, idx, scale)) {
+        return
+    }
+    var unit: u64 = 0
+    for (var j: u64 = 0; j < m; j += 1) {
+        unit = gcd(unit, cs[j])
+    }
+    var pv: [u64; 8]                           // ceux de coefficient unit d'abord, dans l'ordre
+    var pc: [u64; 8]
+    var n2: u64 = 0
+    for (var j: u64 = 0; j < m; j += 1) {
+        if (cs[j] / unit == 1) {
+            pv[n2] = vs[j]
+            pc[n2] = 1
+            n2 += 1
+        }
+    }
+    for (var j: u64 = 0; j < m; j += 1) {
+        if (cs[j] / unit != 1) {
+            pv[n2] = vs[j]
+            if ((cs[j] >> 63) == 1) {
+                pc[n2] = 0 - ((0 - cs[j]) / unit)
+            } else {
+                pc[n2] = cs[j] / unit
+            }
+            n2 += 1
+        }
+    }
+    var tr: u64 = index_temp(c)
+    if (c[0].short == 1) {
+        return
+    }
+    var t64: u64 = reg_op(p, tr, 64)
+    var from: u64 = 2
+    var r0: bool = c[0].slot[pv[0]] == NONE
+    var r1: bool = c[0].slot[pv[1]] == NONE
+    if (pc[0] == 1 && (pc[1] == 1 || pc[1] == 2 || pc[1] == 4 || pc[1] == 8) && r0 && r1) {
+        raw2(c, "lea", t64, mem_op(p, c[0].vreg[pv[0]], c[0].vreg[pv[1]], pc[1], 0, 0))
+    } else {
+        raw2(c, "mov", t64, operand(c, unspill(c, node(p, N_NAME, 0, c[0].vname[pv[0]], 0, 0, 0, 0))))
+        if (pc[0] != 1) {
+            raw2(c, "imul", reg_op(p, tr, 64), imm_op(p, pc[0], pc[0] >> 63))
+        }
+        from = 1
+    }
+    for (var j: u64 = from; j < n2; j += 1) {
+        var cj: u64 = pc[j]
+        var src: u64 = operand(c, unspill(c, node(p, N_NAME, 0, c[0].vname[pv[j]], 0, 0, 0, 0)))
+        if (cj == 1) {
+            raw2(c, "add", reg_op(p, tr, 64), src)
+        } else if (cj == 0xFFFFFFFFFFFFFFFF) {
+            raw2(c, "sub", reg_op(p, tr, 64), src)
+        } else if ((cj == 2 || cj == 4 || cj == 8) && c[0].slot[pv[j]] == NONE) {
+            raw2(c, "lea", reg_op(p, tr, 64), mem_op(p, tr, c[0].vreg[pv[j]], cj, 0, 0))
+        } else {
+            var u: u64 = index_temp(c)
+            raw2(c, "mov", reg_op(p, u, 64), src)
+            raw2(c, "imul", reg_op(p, u, 64), imm_op(p, cj, cj >> 63))
+            raw2(c, "add", reg_op(p, tr, 64), reg_op(p, u, 64))
+        }
+    }
+    var sc: u64 = unit * stride
+    if (sc != 1 && sc != 2 && sc != 4 && sc != 8) {
+        raw2(c, "imul", reg_op(p, tr, 64), imm_op(p, sc, 0))
+        sc = 1
+    }
+    idx[0] = TEMPREG | tr
+    scale[0] = sc
+    scaled_keep(c, key, stride, idx[0], sc)
 }
 
 // rien de plus large que le type calculé n'est lu sans conversion (exprs.Lowerer.check, en partie)
@@ -3250,6 +3855,10 @@ fn x_check(c: ptr<C>, e: u64, ty: u64) {
     } else if (kd == N_BINOP) {
         x_check(c, get(p, e, 4), ty)
         x_check(c, get(p, e, 5), ty)
+    } else if (kd == N_INDEX) {                // check_index : l'élément, pas plus large
+        if (int_bits(p, index_elem(c, e)) > int_bits(p, ty)) {
+            unsupported("une valeur plus large que sa destination, sans conversion")
+        }
     }
 }
 
@@ -3270,7 +3879,20 @@ fn gen_int(c: ptr<C>, e: u64, t: u64) {
     if (kd == N_NAME && reg_of(c, e) == t) {
         return
     }
-    if (kd == N_NAME || kd == N_IMM || kd == I_SLOT) {
+    if (kd == I_MEM && get(p, e, 6) != NONE) {  // un élément étroit : étendu au chargement (ext_load)
+        var eb: u64 = int_bits(p, get(p, e, 6))
+        if (eb == 32 && x_signed(p, get(p, e, 6))) {
+            raw2(c, "movsxd", reg_op(p, t, 64), operand(c, e))
+        } else if (eb == 32) {
+            raw2(c, "mov", reg_op(p, t, 32), operand(c, e))
+        } else if (x_signed(p, get(p, e, 6))) {
+            raw2(c, "movsx", reg_op(p, t, 64), operand(c, e))
+        } else {
+            raw2(c, "movzx", reg_op(p, t, 32), operand(c, e))
+        }
+        return
+    }
+    if (kd == N_NAME || kd == N_IMM || kd == I_SLOT || kd == I_MEM) {
         emit2(c, "mov", reg_op(p, t, 64), operand(c, e))
         return
     }
@@ -3614,6 +4236,10 @@ fn focus(c: ptr<C>, e: u64) {
     if (kd == N_NOT || kd == N_CONVERT) {
         focus(c, get(p, e, 4))
     }
+    if (kd == N_INDEX) {
+        focus(c, node(p, N_NAME, 0, get(p, e, 2), 0, 0, 0, 0))
+        focus(c, get(p, e, 4))
+    }
     if (kd == N_FNCALL) {
         var a: u64 = get(p, e, 4)
         while (a != NIL) {
@@ -3652,6 +4278,9 @@ fn first_reads(c: ptr<C>, e: u64, order: ptr<u64>, n: ptr<u64>) {
         first_reads(c, get(p, e, 4), order, n)
         first_reads(c, get(p, e, 5), order, n)
     } else if (kd == N_CONVERT) {
+        first_reads(c, get(p, e, 4), order, n)
+    } else if (kd == N_INDEX) {
+        first_reads(c, node(p, N_NAME, 0, get(p, e, 2), 0, 0, 0, 0), order, n)
         first_reads(c, get(p, e, 4), order, n)
     } else if (kd == N_FNCALL) {
         var a: u64 = get(p, e, 4)
@@ -3831,6 +4460,25 @@ fn name_signed(c: ptr<C>, e: u64) -> bool {
     return is_kind(p, e, N_NAME) && x_signed(p, c[0].vkind[var_of(c, e)])
 }
 
+// un côté a[i] d'une comparaison d'entiers : l'opérande mémoire (qword sans taille) quand l'autre
+// côté est une constante ou un registre et l'élément pas étroit, sinon chargé dans t (lower_cond_sides)
+fn cond_element(c: ptr<C>, side: u64, other: u64, t: ptr<u64>) -> u64 {
+    var p: ptr<P> = c[0].p
+    var elem: u64 = index_elem(c, side)
+    c[0].xty = elem
+    var mem: u64 = index_mem(c, side)
+    if (is_kind(p, other, N_IMM) || (get(p, mem, 6) == NONE && is_kind(p, other, N_NAME))) {
+        var op: u64 = operand(c, mem)
+        if (get(p, op, 4) == 0) {
+            set(p, op, 4, 1)
+        }
+        return op
+    }
+    t[0] = temp(c)
+    gen_int(c, mem, t[0])
+    return reg_op(p, t[0], 64)
+}
+
 fn cond_jumps(c: ptr<C>, e: u64, target: u64, when: u64, text: u64, skip: u64) -> u64 {
     var p: ptr<P> = c[0].p
     var out: u64 = NIL
@@ -3898,25 +4546,32 @@ fn cond_jumps(c: ptr<C>, e: u64, target: u64, when: u64, text: u64, skip: u64) -
                 tr = temp(c)
                 emit2(c, "mov", reg_op(p, tr, 64), operand(c, rhs))
             }
+            // a[i] : comparé en place contre une constante ou un registre, sinon chargé (lower_cond_sides)
+            if (tl == NONE && is_kind(p, lhs, N_INDEX)) {
+                lop = cond_element(c, lhs, ur, &tl)
+            }
+            if (tr == NONE && is_kind(p, rhs, N_INDEX)) {
+                rop = cond_element(c, rhs, ul, &tr)
+            }
             // un côté qui est une expression : calculé dans un temporaire, au moment du test
-            if (tl == NONE && !side_ok(p, lhs)) {
+            if (tl == NONE && lop == NIL && !side_ok(p, lhs)) {
                 tl = temp(c)
                 c[0].xty = side_type(c, lhs)
                 gen_typed(c, unspill(c, x_indexed(c, lhs)), tl)
             }
-            if (tr == NONE && !side_ok(p, rhs)) {
+            if (tr == NONE && rop == NIL && !side_ok(p, rhs)) {
                 tr = temp(c)
                 c[0].xty = side_type(c, rhs)
                 gen_typed(c, unspill(c, x_indexed(c, rhs)), tr)
             }
             if (tl != NONE) {
                 lop = reg_op(p, tl, 64)
-            } else {
+            } else if (lop == NIL) {
                 lop = operand(c, ul)
             }
             if (tr != NONE) {
                 rop = reg_op(p, tr, 64)
-            } else {
+            } else if (rop == NIL) {
                 rop = operand(c, ur)
             }
         }
@@ -3947,6 +4602,8 @@ fn cond_jumps(c: ptr<C>, e: u64, target: u64, when: u64, text: u64, skip: u64) -
         if (tl != NONE) {
             var ln64: slice<u8> = reg64(tl)
             put_str(p, ln64)
+        } else if (is_kind(p, lhs, N_INDEX)) {
+            put_operand(c, lop)
         } else {
             put_expr(p, ul)
         }
@@ -3954,6 +4611,8 @@ fn cond_jumps(c: ptr<C>, e: u64, target: u64, when: u64, text: u64, skip: u64) -
         if (tr != NONE) {
             var rn64: slice<u8> = reg64(tr)
             put_str(p, rn64)
+        } else if (is_kind(p, rhs, N_INDEX)) {
+            put_operand(c, rop)
         } else {
             put_expr(p, ur)
         }
@@ -3967,6 +4626,7 @@ fn cond_jumps(c: ptr<C>, e: u64, target: u64, when: u64, text: u64, skip: u64) -
         if (tr != NONE) {
             release(c, tr)
         }
+        release_index_temps(c)
         if (c[0].short == 1) {                 // le côté n'a pas pu se calculer : ni cmp ni saut
             c[0].short = 0
             return NIL
@@ -4188,12 +4848,22 @@ fn lower_assign(c: ptr<C>, st: u64, target: u64, op: u64, value: u64) -> u64 {
 }
 
 fn lower_assign_in(c: ptr<C>, st: u64, target: u64, op: u64, value: u64) -> u64 {
+    var out: u64 = lower_assign_body(c, st, target, op, value)
+    release_index_temps(c)                     // ses adresses : jusqu'à la fin de l'instruction
+    return out
+}
+
+fn lower_assign_body(c: ptr<C>, st: u64, target: u64, op: u64, value: u64) -> u64 {
     var p: ptr<P> = c[0].p
     c[0].out = NIL
     c[0].line = get(p, st, 1)
     c[0].origin = stmt_text(p, st)
     var e: u64 = value
     var o: slice<u8> = text_of(p, op)
+    if (is_kind(p, target, N_INDEX)) {
+        lower_store(c, target, op, value)
+        return c[0].out
+    }
     if (o.len > 0) {
         e = node(p, N_BINOP, 0, op, 0, target, value, 0)
     }
@@ -4243,6 +4913,85 @@ fn lower_assign_in(c: ptr<C>, st: u64, target: u64, op: u64, value: u64) -> u64 
     e = unspill(c, e)
     gen_typed(c, e, reg_of(c, target))         // exprs.Lowerer.gen_typed
     return c[0].out
+}
+
+// p[i] op= value (exprs.Lowerer.assign puis store) : l'élément a son type
+fn lower_store(c: ptr<C>, target: u64, op: u64, value: u64) {
+    var p: ptr<P> = c[0].p
+    var o: slice<u8> = text_of(p, op)
+    var ty: u64 = index_elem(c, target)
+    c[0].xty = ty
+    x_check(c, node(p, N_BINOP, 0, op, 0, target, value, 0), ty)
+    var mem: u64 = x_indexed(c, target)
+    var val: u64 = unspill(c, x_indexed(c, value))
+    var ev: u64 = val
+    if (o.len > 0) {
+        ev = node(p, N_BINOP, 0, op, 0, mem, val, 0)
+    }
+    var width: u64 = int_bits(p, ty)
+    if (width < 64) {                          // étroit : calculé dans un registre, rangé par sa vue basse
+        if (o.len == 0 && is_kind(p, val, N_IMM)) {
+            raw2(c, "mov", operand(c, mem), imm_op(p, get(p, val, 2) & ((1 << width) - 1), 0))
+            return
+        }
+        var held: u64 = held_low(c, ev, width)
+        if (held != NONE) {
+            raw2(c, "mov", operand(c, mem), reg_op(p, held, width))
+            return
+        }
+        var tmp: u64 = temp(c)
+        gen_typed(c, ev, tmp)
+        raw2(c, "mov", operand(c, mem), reg_op(p, tmp, width))
+        release(c, tmp)
+        return
+    }
+    var direct: u64 = 0
+    if (is_kind(p, val, N_NAME) || (is_kind(p, val, N_IMM) && fits32(p, val))) {
+        direct = 1
+    }
+    var m: slice<u8> = "mov"
+    if (word_is(o, "+")) {
+        m = "add"
+    } else if (word_is(o, "-")) {
+        m = "sub"
+    } else if (word_is(o, "&")) {
+        m = "and"
+    } else if (word_is(o, "|")) {
+        m = "or"
+    } else if (word_is(o, "^")) {
+        m = "xor"
+    } else if (o.len > 0) {
+        direct = 0
+    }
+    if (direct == 1) {
+        var dst: u64 = operand(c, mem)
+        if (is_kind(p, val, N_IMM)) {
+            set(p, dst, 4, 1)                  // qword : une constante n'a pas de taille
+        }
+        emit2(c, m, dst, operand(c, val))
+        return
+    }
+    var tmp2: u64 = temp(c)
+    gen_int(c, ev, tmp2)
+    emit2(c, "mov", operand(c, mem), reg_op(p, tmp2, 64))
+    release(c, tmp2)
+}
+
+// le registre dont les bits bas sont la valeur étroite à ranger : une variable entière, ou sa
+// conversion vers un type au moins aussi large que l'élément (held_low)
+fn held_low(c: ptr<C>, value: u64, width: u64) -> u64 {
+    var p: ptr<P> = c[0].p
+    var v: u64 = value
+    if (is_kind(p, v, N_CONVERT)) {
+        if (int_bits(p, get(p, v, 2)) < width) {
+            return NONE
+        }
+        v = get(p, v, 4)
+    }
+    if (!is_kind(p, v, N_NAME)) {
+        return NONE
+    }
+    return reg_of(c, v)
 }
 
 // q = a / b, r = a % b (exprs.Lowerer.divide) : par 2^k un décalage ou un and ; par une autre
@@ -4841,14 +5590,16 @@ fn lower_return(c: ptr<C>, st: u64) -> u64 {
         if (c[0].has_ret == 0) {
             unsupported("return avec une valeur sans type rendu")
         }
+        c[0].xty = get(p, c[0].f, 3)
+        x_check(c, value, c[0].xty)
+        var ready: u64 = unspill(c, x_indexed(c, value))  // ses adresses d'abord : un temporaire peut y prendre rax
         var busy: u64 = 0
         if ((c[0].temps & 1) == 0) {
             busy = 1
             c[0].temps = c[0].temps | 1
         }
-        c[0].xty = get(p, c[0].f, 3)
-        x_check(c, value, c[0].xty)
-        gen_typed(c, unspill(c, x_indexed(c, value)), R_AX)
+        gen_typed(c, ready, R_AX)
+        release_index_temps(c)
         if (busy == 1) {
             c[0].temps = c[0].temps & 0xFFFFFFFFFFFFFFFE
         }
@@ -5079,6 +5830,9 @@ fn fold_copies(p: ptr<P>, head: u64) -> u64 {
                             if (get(p, o, 0) == O_MEM && get(p, o, 2) == md) {
                                 set(p, o, 2, ms)
                             }
+                            if (get(p, o, 0) == O_MEM && get(p, o, 6) != 0 && get(p, o, 5) == md) {
+                                set(p, o, 5, ms)   // l'indice aussi (folds._moved)
+                            }
                             o = get(p, o, 7)
                         }
                         j = get(p, j, 7)
@@ -5267,6 +6021,53 @@ fn dump_operand(p: ptr<P>, w: ptr<Writer>, o: u64) {
     } else if (kd == O_LABEL) {
         write_str(w, "(LabelOp ")
         quoted_ref(p, w, get(p, o, 2))
+    } else if (get(p, o, 6) != 0) {            // (MemOp base index scale disp size) : après un défaut, nommés
+        write_str(w, "(MemOp ")
+        if (get(p, o, 2) == NONE) {
+            write_str(w, "nil")
+        } else {
+            var b2: slice<u8> = reg64(get(p, o, 2))
+            quoted_str(w, b2)
+        }
+        if (get(p, o, 5) == NONE) {
+            write_str(w, " nil")
+        } else {
+            write_byte(w, ' ')
+            var i2: slice<u8> = reg64(get(p, o, 5))
+            quoted_str(w, i2)
+        }
+        var named: u64 = 0
+        if (get(p, o, 6) == 1) {
+            named = 1
+        } else {
+            write_byte(w, ' ')
+            write_u64(w, get(p, o, 6))
+        }
+        if (get(p, o, 3) == 0) {
+            named = 1
+        } else {
+            write_byte(w, ' ')
+            if (named == 1) {
+                write_str(w, "disp=")
+            }
+            signed_out(w, get(p, o, 3))
+        }
+        var sz: u64 = get(p, o, 4)
+        if (sz != 0) {
+            write_byte(w, ' ')
+            if (named == 1) {
+                write_str(w, "size=")
+            }
+            if (sz == 1) {
+                write_str(w, "\"qword\"")
+            } else if (sz == 3) {
+                write_str(w, "\"dword\"")
+            } else if (sz == 4) {
+                write_str(w, "\"word\"")
+            } else {
+                write_str(w, "\"byte\"")
+            }
+        }
     } else {
         write_str(w, "(MemOp ")
         var base: slice<u8> = reg64(get(p, o, 2))
@@ -5717,6 +6518,8 @@ fn attempt(c: ptr<C>, body: u64, held: u64, regional: u64) -> u64 {
     }
     c[0].temps = 0
     c[0].lent = 0
+    c[0].itemps = 0
+    c[0].nsc = 0
     c[0].if_count = 0
     c[0].loop_count = 0
     c[0].depth = 0

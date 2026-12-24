@@ -8403,8 +8403,15 @@ Sur x86-64 aussi, tous les entiers, comme `exprs.Lowerer` :
 - une comparaison signée donne `jl`... ;
 - une rotation par une variable donne `rol r, cl` : rcx est gardé pour son compte, et les variables vivantes là l'évitent.
 
-Premier jalon : tous les entiers, sur x86-64 et aarch64. Le reste est refusé (`ir : ...`, code 3),
-jamais abaissé autrement.
+Sur x86-64, les pointeurs `p[i]` (`index_mem`) :
+- l'indice est affine (`i`, `k*i + c`, `i + j`) : la constante va dans le déplacement, un facteur 3, 5 ou 9 passe par `lea`, un autre par `imul`, une somme de variables par un temporaire ;
+- un élément étroit se lit par `movzx`, `movsx` ou `movsxd`, et s'écrit par la vue basse du registre ;
+- `p[i] += x` devient `add [p + i*8], x` ;
+- une condition compare l'élément en place (`cmp qword [p + i*8], 0`) ;
+- une variable sur la pile est chargée dans un temporaire pour servir de base ou d'indice.
+
+Premier jalon : tous les entiers, sur x86-64 et aarch64, et les pointeurs sur x86-64. Le reste est
+refusé (`ir : ...`, code 3), jamais abaissé autrement.
 
 ## Développement
 
