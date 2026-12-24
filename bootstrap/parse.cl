@@ -83,6 +83,9 @@ const N_METHOD = 52     // a: nom, c: paramètres, d: résultat ou NONE
 const N_IMPL = 53       // a: interface, b: type, c: fonctions
 const N_FLOAT = 54      // a: repr du flottant
 const N_CLET = 55       // comptime N = v : a nom, c valeur, d type ou NONE
+const N_RED = 56        // s = sum(i in lo..hi) e : a cible, b indice (ou ""), c lo, d hi, e N_RED2
+const N_RED2 = 57       // a options (N_PAIR nom, N_IMM ou N_NAME), b corps, c genre, d Iter ou NIL
+const N_CFOR = 58       // comptime for r in lo..hi : a variable, c lo, d hi, e corps ; b pas
 
 const F_INLINE = 1
 const F_COMPTIME = 2
@@ -622,8 +625,8 @@ fn dotted(p: ptr<P>) -> u64 {
     }
     var from: u64 = p[0].at
     next(p)
-    while (is(p, ".") && glued(p, p[0].at - 1) && glued(p, p[0].at) && (kind_at(p, p[0].at + 1) == T_NAME || kind_at(p, p[0].at + 1) == T_INT)) {
-        next(p)
+    while ((is(p, ".") || is(p, "#")) && glued(p, p[0].at - 1) && glued(p, p[0].at) && (kind_at(p, p[0].at + 1) == T_NAME || kind_at(p, p[0].at + 1) == T_INT)) {
+        next(p)                                // a.b, acc#r#0 (les noms d'un comptime for)
         next(p)
     }
     return source_ref(p, from, p[0].at)
@@ -809,12 +812,27 @@ fn arguments(p: ptr<P>) -> u64 {
     if (accept(p, ")")) {
         return NIL
     }
-    head = append(p, head, expr(p))
+    head = append(p, head, argument(p))
     while (accept(p, ",")) {
-        head = append(p, head, expr(p))
+        head = append(p, head, argument(p))
     }
     expect(p, ")")
     return head
+}
+
+// un argument : une expression, ou une comparaison (select(x < lim, x, lim))
+fn argument(p: ptr<P>) -> u64 {
+    var e: u64 = expr(p)
+    if (cmp_op(p)) {
+        var op: u64 = source_ref(p, p[0].at, p[0].at + 1)
+        next(p)
+        return node(p, N_BINOP, 0, op, 0, e, expr(p), 0)
+    }
+    return e
+}
+
+fn is_comparison_text(t: slice<u8>) -> bool {
+    return word_is(t, "==") || word_is(t, "!=") || word_is(t, "<") || word_is(t, "<=") || word_is(t, ">") || word_is(t, ">=")
 }
 
 fn count(p: ptr<P>, head: u64) -> u64 {
@@ -838,6 +856,22 @@ fn call(p: ptr<P>, name: u64) -> u64 {
     }
     var t: slice<u8> = text_of(p, name)
     var n: u64 = count(p, args)
+    if (n == 3 && word_is(t, "select")) {      // select(c, x, y) : BinOp(select, c, BinOp(pick, x, y))
+        var test: u64 = args
+        var x: u64 = get(p, args, 7)
+        set(p, test, 7, NIL)
+        var y: u64 = get(p, x, 7)
+        set(p, x, 7, NIL)
+        var tt: slice<u8> = ""
+        if (get(p, test, 0) == N_BINOP) {
+            tt = text_of(p, get(p, test, 2))
+        }
+        if (!is_comparison_text(tt)) {
+            test = node(p, N_BINOP, 0, word_ref(p, "!="), 0, test, imm(p, 0), 0)
+        }
+        var pick: u64 = node(p, N_BINOP, 0, word_ref(p, "pick"), 0, x, y, 0)
+        return node(p, N_BINOP, 0, name, 0, test, pick, 0)
+    }
     if (is_builtin(t)) {                       // hsum(v), splat(x), popcount(x) : Call
         if (n != 1) {
             refuse(p, at, name, "' prend un argument")
@@ -1727,6 +1761,41 @@ fn other_stmt(p: ptr<P>, ln: u64, out: ptr<u64>) -> bool {
         out[0] = comptime_if(p, ln)
         return 1
     }
+    if (is(p, "comptime") && is_at(p, p[0].at + 1, "for")) {  // comptime for r in 0..MR { }
+        next(p)
+        next(p)
+        var cv: u64 = dotted(p)
+        expect(p, "in")
+        var clo: u64 = gexpr(p, 0)
+        expect(p, "..")
+        var chi: u64 = gexpr(p, 0)
+        var cstep: u64 = NIL
+        if (is(p, "step")) {
+            next(p)
+            cstep = gexpr(p, 0)
+        }
+        out[0] = node(p, N_CFOR, ln, cv, cstep, clo, chi, block(p))
+        return 1
+    }
+    if ((is(p, "overflow") || is(p, "bounds")) && is_at(p, p[0].at + 1, "(")) {  // overflow(wrap) { }
+        var what: u64 = word_ref(p, "OverflowMode")
+        if (is(p, "bounds")) {
+            what = word_ref(p, "BoundsMode")
+        }
+        next(p)
+        next(p)
+        var mode: u64 = dotted(p)
+        expect(p, ")")
+        var mbody: u64 = block(p)
+        var first: u64 = node(p, N_MODE, ln, what, mode, 0, 0, 0)
+        var last: u64 = node(p, N_MODE, ln, what, word_ref(p, "end"), 0, 0, 0)
+        out[0] = append(p, append(p, first, mbody), last)
+        return 1
+    }
+    if (is_reduction(p)) {
+        out[0] = reduction(p, ln)
+        return 1
+    }
     if (accept(p, "comptime")) {               // comptime MR = 6
         var cname: u64 = dotted(p)
         var ck: u64 = NONE
@@ -1890,6 +1959,17 @@ fn options(p: ptr<P>) -> u64 {
 
 // for x in s, for &x in s, for (i, x) in enumerate(s), for i in lo..hi
 fn for_each(p: ptr<P>, ln: u64) -> u64 {
+    var h: [u64; 4]
+    iteration(p, &h[0])
+    var body: u64 = block(p)
+    if (h[1] != NIL) {
+        return node(p, N_FOREACH, ln, NONE, h[1], h[2], h[3], body)
+    }
+    return node(p, N_FOREACH, ln, h[0], NIL, h[2], h[3], body)
+}
+
+// x in a, (i, x) in enumerate(a), i in lo..hi : h[0] l'indice, h[1] l'Iter ou NIL, h[2] lo, h[3] hi
+fn iteration(p: ptr<P>, h: ptr<u64>) {
     var binds: u64 = NIL
     var tuple: bool = accept(p, "(")
     while (1 == 1) {
@@ -1927,14 +2007,55 @@ fn for_each(p: ptr<P>, ln: u64) -> u64 {
             src = word_ref(p, "each")
             seqs = node(p, N_NAME, 0, first, 0, 0, 0, 0)
         }
-        var it: u64 = node(p, N_ITER, 0, src, 0, seqs, binds, 0)
-        var zero: u64 = node(p, N_IMM, 0, 0, 0, 0, 0, 0)
-        return node(p, N_FOREACH, ln, NONE, it, zero, node(p, N_IMM, 0, 0, 0, 0, 0, 0), block(p))
+        h[0] = word_ref(p, "")
+        h[1] = node(p, N_ITER, 0, src, 0, seqs, binds, 0)
+        h[2] = imm(p, 0)
+        h[3] = imm(p, 0)
+        return
     }
-    var lo: u64 = atom(p)                      // lo..hi
+    h[2] = atom(p)                             // lo..hi
     expect(p, "..")
-    var hi: u64 = atom(p)
-    return node(p, N_FOREACH, ln, get(p, binds, 2), NIL, lo, hi, block(p))
+    h[3] = atom(p)
+    h[0] = get(p, binds, 2)
+    h[1] = NIL
+}
+
+// s = sum(i in 0..n, unroll = 4) a[i] * b[i] : une réduction déclarative
+fn is_reduction(p: ptr<P>) -> bool {
+    var k: u64 = p[0].at
+    if (kind_at(p, k) != T_NAME || !is_at(p, k + 1, "=") || kind_at(p, k + 2) != T_NAME || !is_at(p, k + 3, "(")) {
+        return 0
+    }
+    if (kind_at(p, k + 4) == T_NAME && is_at(p, k + 5, "in")) {
+        return 1
+    }
+    return is_at(p, k + 4, "(") && kind_at(p, k + 5) == T_NAME && is_at(p, k + 6, ",")
+}
+
+fn reduction(p: ptr<P>, ln: u64) -> u64 {
+    var target: u64 = renamed(p, dotted(p))
+    expect(p, "=")
+    var rkind: u64 = dotted(p)
+    expect(p, "(")
+    var h: [u64; 4]
+    iteration(p, &h[0])
+    var opts: u64 = NIL
+    while (accept(p, ",")) {                   // unroll = 4, tail = none
+        var oname: u64 = dotted(p)
+        expect(p, "=")
+        var ov: u64 = NIL
+        if (kind(p) == T_INT) {
+            ov = imm(p, int_value(p))
+            next(p)
+        } else {
+            ov = node(p, N_NAME, 0, dotted(p), 0, 0, 0, 0)
+        }
+        opts = append(p, opts, node(p, N_PAIR, 0, oname, ov, 0, 0, 0))
+    }
+    expect(p, ")")
+    var body: u64 = argument(p)                // count(i in 0..n) a[i] > b[i] : une comparaison
+    var more: u64 = node(p, N_RED2, 0, opts, body, rkind, h[1], 0)
+    return node(p, N_RED, ln, target, h[0], h[2], h[3], more)
 }
 
 // q, r = f(x)
@@ -3460,6 +3581,70 @@ fn dump(p: ptr<P>, w: ptr<Writer>, id: u64) {
         if (d != NONE) {
             space(w)
             text(p, w, d)
+        }
+    }
+    if (kd == N_RED) {
+        open(w, "Reduction ")
+        text(p, w, a)
+        space(w)
+        text(p, w, b)
+        space(w)
+        dump(p, w, c)
+        space(w)
+        dump(p, w, d)
+        write_str(w, " [")
+        var o: u64 = get(p, e, 2)
+        while (o != NIL) {
+            if (o != get(p, e, 2)) {
+                space(w)
+            }
+            write_byte(w, '[')
+            text(p, w, get(p, o, 2))
+            space(w)
+            var ov: u64 = get(p, o, 3)
+            if (get(p, ov, 0) == N_IMM) {
+                write_u64(w, get(p, ov, 2))
+            } else {
+                text(p, w, get(p, ov, 2))
+            }
+            write_byte(w, ']')
+            o = get(p, o, 7)
+        }
+        write_str(w, "] ")
+        dump(p, w, get(p, e, 3))
+        space(w)
+        write_u64(w, ln)
+        var rnamed: u64 = 0
+        var rx: u64 = expects_of(p, id)
+        if (field(w, &rnamed, rx, NIL, "expects")) {
+            list(p, w, rx)
+        }
+        var rk: slice<u8> = text_of(p, get(p, e, 4))
+        var plain: u64 = 0
+        if (word_is(rk, "sum")) {
+            plain = 1
+        }
+        if (field(w, &rnamed, plain, 1, "kind")) {
+            text(p, w, get(p, e, 4))
+        }
+        if (field(w, &rnamed, get(p, e, 5), NIL, "source")) {
+            dump(p, w, get(p, e, 5))
+        }
+    }
+    if (kd == N_CFOR) {
+        open(w, "ComptimeFor ")
+        text(p, w, a)
+        space(w)
+        dump(p, w, c)
+        space(w)
+        dump(p, w, d)
+        space(w)
+        list(p, w, e)
+        space(w)
+        write_u64(w, ln)
+        if (b != NIL) {
+            space(w)
+            dump(p, w, b)
         }
     }
     if (kd == N_IFACE) {

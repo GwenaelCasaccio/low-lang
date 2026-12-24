@@ -8278,6 +8278,8 @@ De même pour les génériques (`struct Vec(comptime T: type)`), `extern fn`, `t
 Aussi : les listes et chaînes d'initialisation des globales, leurs valeurs constantes repliées
 à la fin du fichier, `comptime N = v`, `comptime if`, les flottants, les types `fn(T) -> T`,
 `interface` et `impl`, et `lock(m[i])` sous toutes ses formes (dépliée comme le fait `parser.py`).
+Les réductions (`s = sum(i in 0..n) e`), `overflow(wrap) { }`, `bounds(check) { }`, `comptime for`
+et `select(c, x, y)` sont lues aussi.
 
 Ses erreurs s'écrivent comme celles du parser Python : `FICHIER:L:C: erreur: syntaxe invalide
 près de '...'`, avec le contexte de lark (quarante caractères de chaque côté sur la ligne, un

@@ -26,7 +26,7 @@ FILES = sorted([
 # beyond cpu-lang 0: the rest of the grammar, as parse.cl learns it
 BEYOND = [
     ROOT / "tests" / "data" / "bootstrap" / name
-    for name in ("attributes.cl", "expects.cl", "threads.cl", "decls.cl", "consts.cl", "locks.cl")
+    for name in ("attributes.cl", "expects.cl", "threads.cl", "decls.cl", "consts.cl", "locks.cl", "reductions.cl")
 ]
 needs_cc = pytest.mark.skipif(shutil.which("cc") is None, reason="cc absent")
 needs_qemu = pytest.mark.skipif(
@@ -63,6 +63,8 @@ def test_the_parser_in_cpu_lang_gives_the_same_tree(tmp_path: Path, target: str)
     a small negative value kept), comptime N = v, comptime if, floats, fn(T) -> T kinds, mut params,
     interface, impl, T.drop(x);
     locks.cl: lock(m[i]) and its kinds (@ticket, @mcs, @spin, @seq, @read, @write), unfolded as parser.py does;
+    reductions.cl: s = sum(i in lo..hi, opts) e, over zip, overflow(wrap) { }, bounds(check) { }, comptime for
+    (acc#r names), select(c, x, y);
     std/file.cl: @safety(ptr), ?ptr<u8>, unsafe { s } on
     one line (read before the grammar: first in unsafe_blocks). edges.cl: (x + 1) < y, else if,
     x >> 3 << 1, >>=, signed, q[1].b[2], s[x..],
