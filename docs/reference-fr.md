@@ -8221,6 +8221,16 @@ cpu-lang lex examples/cat.cl | head -3       # ligne:colonne GENRE texte
 11:8 NAME std
 ```
 
+Deuxième pièce, le parser (#250). Les deux compilateurs doivent donner le même arbre, et
+`cpu-lang ast FICHIER` l'écrit : un élément par ligne (imports, globales, structures, enums,
+fonctions), en S-expressions. Chaque nœud s'écrit `(Classe champ champ ...)`, ses champs dans
+leur ordre ; un champ laissé à sa valeur par défaut est sauté, et ceux qui suivent sont nommés.
+
+```
+cpu-lang ast examples/cat.cl | sed -n 2p
+(Global "CHUNK" "u64" nil [65536] 1 13)
+```
+
 Les lexèmes sont atomiques et sans contexte :
 - `NAME` comprend les mots-clés ;
 - `INT` couvre l'hexadécimal, le décimal et les caractères `'a'` ;

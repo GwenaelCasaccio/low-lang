@@ -2156,6 +2156,7 @@ def parse(
     races: bool = False,
     bounds_check: bool = False,
     unchecked: frozenset[str] = frozenset(),
+    imports: bool = True,
     _seen: tuple[Path, ...] = (),
     _loaded: dict[Path, s.Module] | None = None,
 ) -> s.Module:
@@ -2164,7 +2165,8 @@ def parse(
     `import` statements are resolved from `base` (the directory of the file), then the library.
     `overflow_check` (--overflow-check): every function of the file is @overflow(check), as if
     written so; `@overflow(wrap)` and `overflow(wrap) { }` still wrap. Imported ones keep theirs.
-    `races` (cpu-lang test --helgrind / --drd): each lock section of the file told to valgrind."""
+    `races` (cpu-lang test --helgrind / --drd): each lock section of the file told to valgrind.
+    Without `imports`, the file's own code only (subset.py checks it)."""
     source, one_line = _unsafe_lines(source)
     try:
         tree = _parser().parse(source + "\n")
@@ -2192,7 +2194,7 @@ def parse(
         module = checked(module)
     if bounds_check:
         module = bounded(module, unchecked)
-    if module.imports:
+    if module.imports and imports:
         from cpu_lang import modules  # noqa: PLC0415  (modules imports this module)
 
         try:
