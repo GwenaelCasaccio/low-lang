@@ -8221,6 +8221,25 @@ cpu-lang lex examples/cat.cl | head -3       # ligne:colonne GENRE texte
 11:8 NAME std
 ```
 
+Le compilateur auto-hébergé est écrit dans un sous-ensemble gelé, **cpu-lang 0** (#249). Une
+nouveauté s'écrit donc une fois, dans le compilateur Python, et se porte après la parité.
+`cpu-lang subset FICHIER` refuse ce qui en sort, dans le code du fichier seulement (la std
+qu'il importe est libre), et `tests/test_subset.py` l'applique à `bootstrap/*.cl`.
+- **Dedans :**
+  - les entiers et `bool`, les pointeurs, les tranches et les tableaux fixes ;
+  - les structures, les enums et les unions ;
+  - les fonctions, qui peuvent appeler la std générique (`vec_push(u64, &v, &h, x)`) mais pas
+    définir de générique ;
+  - `var`, `if` / `else`, `while`, `for`, `do`-`while`, `break`, `continue`, `return` ;
+  - `match`, `defer`, `assert`, `for x in a`, `unsafe { }`, les résultats multiples.
+- **Dehors :**
+  - les flottants, les vecteurs et les registres, l'assembleur en ligne ;
+  - les étiquettes et les `goto`, `comptime`, les closures, les générateurs, `async` ;
+  - les threads et les atomiques ;
+  - les directives de performance : `@hot`, `@inline`, `@opt`, les planifications, les
+    contrats, les variantes par cible ;
+  - `extern`.
+
 Les lexèmes sont atomiques et sans contexte :
 - `NAME` comprend les mots-clés ;
 - `INT` couvre l'hexadécimal, le décimal et les caractères `'a'` ;
