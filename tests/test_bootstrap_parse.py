@@ -39,6 +39,7 @@ BEYOND = [
         "rest.cl",
         "last.cl",
         "more.cl",
+        "end.cl",
     )
 ]
 needs_cc = pytest.mark.skipif(shutil.which("cc") is None, reason="cc absent")
@@ -90,6 +91,8 @@ def test_the_parser_in_cpu_lang_gives_the_same_tree(tmp_path: Path, target: str)
     barrier(b[i], n), @vectorize then @expect, a unsafe { e } read twice (noted once);
     more.cl: @opt(flatten(it)), for &o in c if o < 0, comptime for f in fields(T), size_of(Slot<K, V>),
     sstack { }, @threaded then @expect, @expect before for x in, masked(a[i], on), fma(x, y, z);
+    end.cl: = |i| f(i) tables (the @comptime functions run on the tree), chunks<8>(a), ptr<T in sstack>,
+    f(x)? and check(x)?, field(p, f) = x, type_of(f) == Option<u64>, comptime if arms (no block), in as a name;
     std/file.cl: @safety(ptr), ?ptr<u8>, unsafe { s } on
     one line (read before the grammar: first in unsafe_blocks). edges.cl: (x + 1) < y, else if,
     x >> 3 << 1, >>=, signed, q[1].b[2], s[x..],
@@ -99,6 +102,25 @@ def test_the_parser_in_cpu_lang_gives_the_same_tree(tmp_path: Path, target: str)
         want = astdump.dump(parser.parse(path.read_text(), expand=False, imports=False))
         got = subprocess.run([*runner, str(path)], capture_output=True, check=False, timeout=60)
         assert got.returncode == 0, (path.name, got.stderr)
+        assert got.stdout.decode() == want, path.name
+
+
+# the whole corpus (#250's criterion): every example, std module and bench program
+CORPUS = sorted([
+    *ROOT.glob("examples/*.cl"), *ROOT.glob("src/cpu_lang/lib/std/*.cl"), *ROOT.glob("bench/**/*.cl"),
+])  # fmt: skip
+
+
+@needs_cc
+@pytest.mark.parametrize("target", ["x86_64", pytest.param("aarch64", marks=needs_qemu)])
+def test_the_whole_corpus_gives_the_same_tree(tmp_path: Path, target: str) -> None:
+    """Examples, std and bench: the tree of `cpu-lang ast`, byte for byte (the @comptime tables filled)."""
+    runner = _build(tmp_path, target)
+    assert len(CORPUS) > 100
+    for path in CORPUS:
+        want = astdump.dump(parser.parse(path.read_text(), expand=False, imports=False))
+        got = subprocess.run([*runner, str(path)], capture_output=True, check=False, timeout=60)
+        assert got.returncode == 0, (path.name, got.stdout[-300:], got.stderr)
         assert got.stdout.decode() == want, path.name
 
 

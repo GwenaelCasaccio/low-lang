@@ -100,6 +100,8 @@ const N_MASKED = 70     // masked(a[i], on) : c lieu, a masque
 const N_OPTPASS = 71    // a nom, c arguments (N_NAME ou N_OPTPASS)
 const N_OPTMODE = 72    // c passes
 const N_SSTACK = 73     // sstack { } : c corps, d ligne de sa fin
+const N_FILL = 74       // = |i| f(i) : a indice, c corps (une table remplie à la fin du fichier)
+const N_TRY = 75        // f(x)? : c appel (la valeur d'un Option, ou None rendu)
 const N_SCHED = 68      // schedule n = f(U = 8) : a nom, b fonction, c arguments (N_PAIR), d variantes ; attributs : ses @expect
 
 const F_INLINE = 1
@@ -147,6 +149,8 @@ struct P {
     taken: Vec<u64>
     visible: Vec<u64>       // des noms, et NONE pour chaque bloc ouvert
     renamed: Vec<u64>       // des paires (nom, nouveau), et NONE NONE pour chaque bloc ouvert
+    returned: u64           // la valeur d'un return, dans une fonction @comptime qui tourne (evaluate.py)
+    steps: u64              // ce qui lui reste d'instructions et d'opérations
 }
 
 // --- erreurs -----------------------------------------------------------------------------------
@@ -673,6 +677,11 @@ fn kind_arg(p: ptr<P>) {
         return
     }
     kind_text(p)
+    if (is(p, "in") && kind_at(p, p[0].at + 1) == T_NAME) {  // ptr<T in sstack> : la région
+        next(p)
+        put_str(p, " in ")
+        dotted(p)
+    }
 }
 
 fn kind_text(p: ptr<P>) {
@@ -1143,7 +1152,15 @@ fn named(p: ptr<P>) -> u64 {
         return e
     }
     if (accept(p, "(")) {
-        return call(p, name)
+        var tln: u64 = line(p)
+        var c: u64 = call(p, name)
+        if (accept(p, "?")) {                  // parse(s)? : la valeur, ou l'échec rendu (regunions.py)
+            if (get(p, c, 0) != N_FNCALL) {
+                fail(p)
+            }
+            return node(p, N_TRY, tln, 0, 0, c, 0, 0)
+        }
+        return c
     }
     if (p[0].at == first + 1) {
         return node(p, N_NAME, 0, renamed(p, name), 0, 0, 0, 0)
@@ -1152,6 +1169,10 @@ fn named(p: ptr<P>) -> u64 {
 }
 
 fn atom(p: ptr<P>) -> u64 {
+    var gt: u64 = generic_type(p)              // type_of(f) == Option<u64>) : un Name (GENERIC_TYPE)
+    if (gt != NIL) {
+        return gt
+    }
     if (is(p, "-") && kind_at(p, p[0].at + 1) == T_FLOAT) {  // -746.0 : FloatLit négatif
         next(p)
         return node(p, N_FLOAT, 0, negative_float(p), 0, 0, 0, 0)
@@ -1360,24 +1381,32 @@ fn value(p: ptr<P>) -> u64 {
 // --- instructions ------------------------------------------------------------------------------
 
 fn block(p: ptr<P>) -> u64 {
+    return scoped_block(p, 1)
+}
+
+// scoped à 0 : les bras d'un comptime if, qui n'ouvrent pas de bloc (scopes.py, un seul reste)
+fn scoped_block(p: ptr<P>, scoped: u64) -> u64 {
     expect(p, "{")
-    open_block(p)
+    if (scoped == 1) {
+        open_block(p)
+    }
     var head: u64 = NIL
     if (kind(p) != T_NL) {                     // { break }, { x = 1 } : sur une ligne
         head = simple_stmt(p)
         expect(p, "}")
-        close_block(p)
-        return head
-    }
-    next(p)
-    while (!is(p, "}")) {
-        if (kind(p) == T_END) {
-            fail(p)
+    } else {
+        next(p)
+        while (!is(p, "}")) {
+            if (kind(p) == T_END) {
+                fail(p)
+            }
+            head = append(p, head, statement(p))
         }
-        head = append(p, head, statement(p))
+        next(p)
     }
-    next(p)
-    close_block(p)
+    if (scoped == 1) {
+        close_block(p)
+    }
     return head
 }
 
@@ -1446,8 +1475,8 @@ fn is_instr(p: ptr<P>) -> bool {
     if (nk == T_NL || is_at(p, k, "}")) {
         return 1
     }
-    if (nk == T_NAME || nk == T_INT) {
-        return !is_at(p, k, "in")
+    if (nk == T_NAME || nk == T_INT) {         // vmovq in, x : in, une variable
+        return !is_at(p, k, "in") || is_at(p, k + 1, ",") || kind_at(p, k + 1) == T_NL
     }
     if (is_at(p, k, "-")) {
         return kind_at(p, k + 1) == T_INT && glued(p, k)
@@ -1536,6 +1565,10 @@ fn assignment(p: ptr<P>, ln: u64) -> u64 {
     } else {
         target = named(p)
     }
+    return assigned(p, ln, target)
+}
+
+fn assigned(p: ptr<P>, ln: u64, target: u64) -> u64 {
     if (accept(p, "=")) {
         return node(p, N_ASSIGN, ln, word_ref(p, ""), 0, target, value(p), 0)
     }
@@ -1708,7 +1741,7 @@ fn comptime_if(p: ptr<P>, ln: u64) -> u64 {
     expect(p, "(")
     var c: u64 = bcond(p)
     expect(p, ")")
-    var then: u64 = block(p)
+    var then: u64 = scoped_block(p, 0)
     var orelse: u64 = NIL
     if (is(p, "else")) {
         var eln: u64 = line(p)
@@ -1716,7 +1749,7 @@ fn comptime_if(p: ptr<P>, ln: u64) -> u64 {
         if (accept(p, "if")) {
             orelse = comptime_if(p, eln)
         } else {
-            orelse = block(p)
+            orelse = scoped_block(p, 0)
         }
     }
     return node(p, N_IF, ln, NIL, 2, c, then, orelse)
@@ -2214,7 +2247,21 @@ fn statement_core(p: ptr<P>) -> u64 {
                             var name: u64 = dotted(p)
                             next(p)
                             var e: u64 = call(p, name)
-                            st = call_statement(p, ln, e)
+                            if (accept(p, "?")) {      // check(x)? seul : la valeur jetée dans _
+                                if (get(p, e, 0) != N_FNCALL) {
+                                    fail(p)
+                                }
+                                var under: u64 = node(p, N_NAME, 0, word_ref(p, "_"), 0, 0, 0, 0)
+                                st = node(p, N_ASSIGN, ln, word_ref(p, ""), 0, under, node(p, N_TRY, ln, 0, 0, e, 0, 0), 0)
+                            } else if (kind(p) == T_OP && !is(p, "}")) {
+                                var ft: slice<u8> = text_of(p, get(p, e, 2))  // field(p, f) = x : un champ de struct (fieldloops.py)
+                                if (get(p, e, 0) != N_FNCALL || !word_is(ft, "field") || count(p, get(p, e, 4)) != 2) {
+                                    fail(p)
+                                }
+                                st = assigned(p, ln, e)
+                            } else {
+                                st = call_statement(p, ln, e)
+                            }
                         } else {
                             if (kind(p) == T_NAME && is_at(p, p[0].at + 1, ",")) {
                                 st = multi_assign(p, ln)
@@ -2715,6 +2762,13 @@ fn iteration(p: ptr<P>, h: ptr<u64>) {
         var src: u64 = NIL
         var seqs: u64 = NIL
         var first: u64 = dotted(p)
+        var by: u64 = 0
+        if (is(p, "<") && kind_at(p, p[0].at + 1) == T_INT && is_at(p, p[0].at + 2, ">")) {
+            next(p)                            // chunks<8>(a) : k
+            by = int_value(p)
+            next(p)
+            next(p)
+        }
         if (accept(p, "(")) {                  // enumerate(a), zip(a, b)
             src = first
             while (1 == 1) {
@@ -2733,7 +2787,7 @@ fn iteration(p: ptr<P>, h: ptr<u64>) {
         if (accept(p, "if")) {                 // for x in a if x > 0 : les éléments qui passent (un masque)
             when = argument(p)
         }
-        h[1] = node(p, N_ITER, 0, src, when, seqs, binds, 0)
+        h[1] = node(p, N_ITER, 0, src, when, seqs, binds, by)
         h[2] = imm(p, 0)
         h[3] = imm(p, 0)
         return
@@ -3698,6 +3752,11 @@ fn global(p: ptr<P>, ln: u64, is_const: u64) -> u64 {
             values = append(p, values, node(p, N_IMM, 0, 0, 0, text + 1, 0, 0))
             end_line(p)
             return node(p, N_GLOBAL, ln, name, word_ref(p, "u8"), bytes.len + 1, values, is_const)
+        } else if (is(p, "|") && kind_at(p, p[0].at + 1) == T_NAME && is_at(p, p[0].at + 2, "|")) {
+            next(p)                            // = |i| f(i) : la table, remplie quand le fichier est lu
+            var index: u64 = dotted(p)
+            expect(p, "|")
+            values = node(p, N_FILL, 0, index, 0, value(p), 0, 0)
         } else {
             values = gexpr(p, 0)
             if (k == NONE) {
@@ -3886,6 +3945,14 @@ fn fold_globals(p: ptr<P>) {
         var gs: slice<u64> = vec_slice(u64, &p[0].globals)
         for (var j: u64 = 0; j < gs.len; j += 1) {
             var v: u64 = get(p, gs[j], 5)
+            if (v != NIL && get(p, v, 0) == N_FILL) {
+                if (fill_table(p, gs[j]) == 1) {
+                    progress = 1
+                } else {
+                    pending = 1
+                }
+                continue
+            }
             while (v != NIL) {
                 if (get(p, v, 0) != N_IMM && get(p, v, 0) != N_FLOAT) {
                     if (fold(p, v) == 1) {
@@ -3901,6 +3968,431 @@ fn fold_globals(p: ptr<P>) {
             fail(p)
         }
     }
+}
+
+// --- les fonctions @comptime, sur l'arbre (evaluate.py) : des u64 seulement --------------------------
+
+const MAX_STEPS = 2000000
+const STEPS_PER_ELEMENT = 1000
+
+// = |i| e : les valeurs de la table, e pour i de 0 au nombre ; 0 tant qu'une constante manque
+fn fill_table(p: ptr<P>, g: u64) -> u64 {
+    var count: u64 = get(p, g, 4)
+    var f: u64 = get(p, g, 5)
+    if (count == NONE || count == 0) {
+        fail(p)
+    }
+    var elem: slice<u8> = text_of(p, get(p, g, 3))
+    var mask: u64 = mask_of(p, elem)
+    var into_signed: bool = elem[0] == 'i'
+    var from_signed: u64 = signed_of(p, get(p, f, 4))
+    p[0].steps = MAX_STEPS + STEPS_PER_ELEMENT * count
+    var out: u64 = NIL
+    for (var k: u64 = 0; k < count; k += 1) {
+        var env: u64 = node(p, N_PAIR, 0, get(p, f, 2), k, 0, 0, 0)
+        var v: u64 = ev(p, get(p, f, 4), &env)
+        var neg: u64 = 0
+        if (from_signed == 1) {
+            neg = v >> 63
+        }
+        if (neg == 1 && !into_signed) {        // -1 dans un u8 : ne tient pas, une erreur
+            fail(p)
+        }
+        if (into_signed) {                     // le signe étendu depuis les bits de l'élément : la même valeur
+            var top: u64 = (mask >> 1) + 1
+            if (neg == 0 && v >= top) {
+                fail(p)
+            }
+            if (neg == 1 && (v | (mask >> 1)) != 0xFFFFFFFFFFFFFFFF) {
+                fail(p)
+            }
+        } else if ((v & mask) != v) {          // ne tient pas dans l'élément : une erreur
+            fail(p)
+        }
+        out = append(p, out, node(p, N_IMM, 0, v, neg, 0, 0, 0))
+    }
+    set(p, g, 5, out)
+    return 1
+}
+
+// 1 si la valeur de e est d'un type signé : un appel qui rend un iN, une conversion iN(x)
+fn signed_of(p: ptr<P>, e: u64) -> u64 {
+    var tr: u64 = NONE
+    if (get(p, e, 0) == N_CONVERT) {
+        tr = get(p, e, 2)
+    }
+    if (get(p, e, 0) == N_FNCALL) {
+        var f: u64 = comptime_fn(p, get(p, e, 2))
+        if (f == NIL) {
+            fail(p)
+        }
+        tr = get(p, f, 3)
+    }
+    if (tr == NONE) {
+        return 0
+    }
+    var ts: slice<u8> = text_of(p, tr)
+    if (ts.len > 0 && ts[0] == 'i') {
+        return 1
+    }
+    return 0
+}
+
+// v ramené à son type : les bits de t, le signe étendu pour un iN
+fn wrap_to(p: ptr<P>, t: slice<u8>, v: u64) -> u64 {
+    var mask: u64 = mask_of(p, t)
+    var low: u64 = v & mask
+    if (t[0] == 'i' && mask != 0xFFFFFFFFFFFFFFFF && (low & ((mask >> 1) + 1)) != 0) {
+        return low | (mask ^ 0xFFFFFFFFFFFFFFFF)
+    }
+    return low
+}
+
+// les bits d'un type entier ; les autres, refusés
+fn mask_of(p: ptr<P>, t: slice<u8>) -> u64 {
+    if (word_is(t, "i64")) {
+        return 0xFFFFFFFFFFFFFFFF
+    }
+    if (word_is(t, "i32")) {
+        return 0xFFFFFFFF
+    }
+    if (word_is(t, "i16")) {
+        return 0xFFFF
+    }
+    if (word_is(t, "i8")) {
+        return 0xFF
+    }
+    if (word_is(t, "u64")) {
+        return 0xFFFFFFFFFFFFFFFF
+    }
+    if (word_is(t, "u32")) {
+        return 0xFFFFFFFF
+    }
+    if (word_is(t, "u16")) {
+        return 0xFFFF
+    }
+    if (word_is(t, "u8")) {
+        return 0xFF
+    }
+    if (word_is(t, "bool")) {
+        return 1
+    }
+    fail(p)
+    return 0
+}
+
+fn tick(p: ptr<P>) {
+    if (p[0].steps == 0) {
+        fail(p)
+    }
+    p[0].steps -= 1
+}
+
+// la case d'une variable dans l'environnement (une liste de N_PAIR nom, valeur), NIL sinon
+fn slot(p: ptr<P>, env: u64, name: u64) -> u64 {
+    var k: u64 = env
+    while (k != NIL) {
+        if (same_text(p, get(p, k, 2), name)) {
+            return k
+        }
+        k = get(p, k, 7)
+    }
+    return NIL
+}
+
+fn ev(p: ptr<P>, e: u64, env: ptr<u64>) -> u64 {
+    tick(p)
+    var kd: u64 = get(p, e, 0)
+    if (kd == N_IMM) {
+        return get(p, e, 2)
+    }
+    if (kd == N_NAME) {
+        var s: u64 = slot(p, env[0], get(p, e, 2))
+        if (s != NIL) {
+            return get(p, s, 3)
+        }
+        var g: u64 = known(p, get(p, e, 2))   // une constante du fichier
+        if (g == NIL) {
+            fail(p)
+        }
+        return get(p, g, 2)
+    }
+    if (kd == N_CONVERT) {
+        var cv: u64 = ev(p, get(p, e, 4), env)
+        var ct: slice<u8> = text_of(p, get(p, e, 2))
+        return wrap_to(p, ct, cv)
+    }
+    if (kd == N_NOT) {
+        if (ev(p, get(p, e, 4), env) == 0) {
+            return 1
+        }
+        return 0
+    }
+    if (kd == N_BOOLOP) {                      // && et || : paresseux
+        var bo: slice<u8> = text_of(p, get(p, e, 2))
+        var l: u64 = ev(p, get(p, e, 4), env)
+        if (bo[0] == '&' && l == 0) {
+            return 0
+        }
+        if (bo[0] == '|' && l != 0) {
+            return 1
+        }
+        if (ev(p, get(p, e, 5), env) != 0) {
+            return 1
+        }
+        return 0
+    }
+    if (kd == N_COND || kd == N_BINOP) {
+        var a: u64 = ev(p, get(p, e, 4), env)
+        var b: u64 = ev(p, get(p, e, 5), env)
+        if (kd == N_COND && get(p, e, 6) != 0) {  // signed : le bit de signe retourné
+            a = a ^ 0x8000000000000000
+            b = b ^ 0x8000000000000000
+        }
+        var ot: slice<u8> = text_of(p, get(p, e, 2))
+        return arith(p, ot, a, b)
+    }
+    if (kd == N_FNCALL) {
+        return run(p, e, env)
+    }
+    fail(p)
+    return 0
+}
+
+fn arith(p: ptr<P>, o: slice<u8>, a: u64, b: u64) -> u64 {
+    if (o.len == 2 && o[1] == '=') {           // ==, !=, <=, >=
+        if (o[0] == '=') {
+            if (a == b) {
+                return 1
+            }
+            return 0
+        }
+        if (o[0] == '!') {
+            if (a != b) {
+                return 1
+            }
+            return 0
+        }
+        if (o[0] == '<') {
+            if (a <= b) {
+                return 1
+            }
+            return 0
+        }
+        if (a >= b) {
+            return 1
+        }
+        return 0
+    }
+    if (word_is(o, "<")) {
+        if (a < b) {
+            return 1
+        }
+        return 0
+    }
+    if (word_is(o, ">")) {
+        if (a > b) {
+            return 1
+        }
+        return 0
+    }
+    if (word_is(o, "<<")) {
+        return a << (b & 63)
+    }
+    if (word_is(o, ">>")) {
+        return a >> (b & 63)
+    }
+    if (word_is(o, "min")) {
+        if (a < b) {
+            return a
+        }
+        return b
+    }
+    if (word_is(o, "max")) {
+        if (a > b) {
+            return a
+        }
+        return b
+    }
+    if (o.len != 1) {
+        fail(p)
+    }
+    if (o[0] == '+') {
+        return a + b
+    }
+    if (o[0] == '-') {
+        return a - b
+    }
+    if (o[0] == '*') {
+        return a * b
+    }
+    if (o[0] == '&') {
+        return a & b
+    }
+    if (o[0] == '|') {
+        return a | b
+    }
+    if (o[0] == '^') {
+        return a ^ b
+    }
+    if (b == 0) {                              // la machine s'arrêterait : une erreur
+        fail(p)
+    }
+    if (o[0] == '/') {
+        var q: u64 = a / b
+        return q
+    }
+    if (o[0] == '%') {
+        var r: u64 = a % b
+        return r
+    }
+    fail(p)
+    return 0
+}
+
+// f(args) : une fonction @comptime du fichier, ses paramètres u64
+fn run(p: ptr<P>, call: u64, env: ptr<u64>) -> u64 {
+    var f: u64 = comptime_fn(p, get(p, call, 2))
+    if (f == NIL) {
+        fail(p)
+    }
+    var inner: u64 = NIL
+    var prm: u64 = get(p, f, 4)
+    var arg: u64 = get(p, call, 4)
+    while (prm != NIL && arg != NIL) {
+        var pk: slice<u8> = text_of(p, get(p, prm, 3))
+        if (!word_is(pk, "u64")) {
+            fail(p)
+        }
+        var av: u64 = ev(p, arg, env)
+        var cell: u64 = node(p, N_PAIR, 0, get(p, prm, 2), av, 0, 0, 0)
+        set(p, cell, 7, inner)
+        inner = cell
+        prm = get(p, prm, 7)
+        arg = get(p, arg, 7)
+    }
+    if (prm != NIL || arg != NIL) {
+        fail(p)
+    }
+    if (exec(p, get(p, f, 5), &inner) != 1) {  // sans return : une erreur
+        fail(p)
+    }
+    var rk: u64 = get(p, f, 3)
+    if (rk == NONE) {
+        fail(p)
+    }
+    var rt: slice<u8> = text_of(p, rk)
+    return wrap_to(p, rt, p[0].returned)
+}
+
+fn comptime_fn(p: ptr<P>, name: u64) -> u64 {
+    var fs: slice<u64> = vec_slice(u64, &p[0].functions)
+    for (var j: u64 = 0; j < fs.len; j += 1) {
+        if (same_text(p, get(p, fs[j], 2), name) && (get(p, get(p, fs[j], 6), 5) & F_COMPTIME) != 0) {
+            return fs[j]
+        }
+    }
+    return NIL
+}
+
+// les instructions : 0 à la suite, 1 return (sa valeur dans returned), 2 break, 3 continue
+fn exec(p: ptr<P>, body: u64, env: ptr<u64>) -> u64 {
+    var s: u64 = body
+    while (s != NIL) {
+        var r: u64 = step(p, s, env)
+        if (r != 0) {
+            return r
+        }
+        s = get(p, s, 7)
+    }
+    return 0
+}
+
+fn step(p: ptr<P>, s: u64, env: ptr<u64>) -> u64 {
+    tick(p)
+    var kd: u64 = get(p, s, 0)
+    if (kd == N_MODE || kd == N_OPTMODE) {
+        return 0
+    }
+    if (kd == N_VARDECL) {
+        var vk: slice<u8> = text_of(p, get(p, s, 3))
+        if (!word_is(vk, "u64") || get(p, s, 4) == NIL) {  // u64 seulement, écrite tout de suite
+            fail(p)
+        }
+        var vv: u64 = ev(p, get(p, s, 4), env)
+        var cell: u64 = node(p, N_PAIR, 0, get(p, s, 2), vv, 0, 0, 0)
+        set(p, cell, 7, env[0])
+        env[0] = cell
+        return 0
+    }
+    if (kd == N_ASSIGN) {
+        var target: u64 = get(p, s, 4)
+        if (get(p, target, 0) != N_NAME) {
+            fail(p)
+        }
+        var cell2: u64 = slot(p, env[0], get(p, target, 2))
+        if (cell2 == NIL) {
+            fail(p)
+        }
+        var nv: u64 = ev(p, get(p, s, 5), env)
+        var op: slice<u8> = text_of(p, get(p, s, 2))
+        if (op.len > 0) {
+            nv = arith(p, op, get(p, cell2, 3), nv)
+        }
+        set(p, cell2, 3, nv)
+        return 0
+    }
+    if (kd == N_RETURN) {
+        if (get(p, s, 4) == NIL) {
+            fail(p)
+        }
+        p[0].returned = ev(p, get(p, s, 4), env)
+        return 1
+    }
+    if (kd == N_BREAK) {
+        return 2
+    }
+    if (kd == N_CONTINUE) {
+        return 3
+    }
+    if (kd == N_IF) {
+        if (ev(p, get(p, s, 4), env) != 0) {
+            return exec(p, get(p, s, 5), env)
+        }
+        return exec(p, get(p, s, 6), env)
+    }
+    if (kd == N_WHILE) {
+        while (ev(p, get(p, s, 4), env) != 0) {
+            var wr: u64 = exec(p, get(p, s, 5), env)
+            if (wr == 1) {
+                return 1
+            }
+            if (wr == 2) {
+                return 0
+            }
+        }
+        return 0
+    }
+    if (kd == N_FOR) {                         // for (init; c; pas) { }
+        if (get(p, s, 2) != NIL && step(p, get(p, s, 2), env) != 0) {
+            fail(p)
+        }
+        while (ev(p, get(p, s, 4), env) != 0) {
+            var fr: u64 = exec(p, get(p, s, 6), env)
+            if (fr == 1) {
+                return 1
+            }
+            if (fr == 2) {
+                return 0
+            }
+            if (get(p, s, 5) != NIL) {
+                step(p, get(p, s, 5), env)
+            }
+        }
+        return 0
+    }
+    fail(p)
+    return 0
 }
 
 // -2.5 : le repr de Python, avec son signe (le lexème du flottant, puis son repr précédé de -)
@@ -4626,6 +5118,12 @@ fn dump(p: ptr<P>, w: ptr<Writer>, id: u64) {
             text(p, w, cof)
         }
     }
+    if (kd == N_TRY) {
+        open(w, "Try ")
+        dump(p, w, c)
+        space(w)
+        write_u64(w, ln)
+    }
     if (kd == N_OPTPASS) {
         open(w, "OptPass ")
         text(p, w, a)
@@ -5177,6 +5675,14 @@ fn dump(p: ptr<P>, w: ptr<Writer>, id: u64) {
         if (b != NIL) {
             space(w)
             dump(p, w, b)
+        }
+        if (e != 0) {
+            if (b == NIL) {
+                write_str(w, " k=")
+            } else {
+                space(w)
+            }
+            write_u64(w, e)
         }
     }
     if (kd == N_MATCH) {
