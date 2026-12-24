@@ -8273,6 +8273,8 @@ Au-delà de cpu-lang 0, il lit `target` et `uarch`, et les attributs d'une fonct
 fonction ou une boucle (leur valeur écrite comme le `repr` d'un flottant Python), `@carries`.
 `scope`, `spawn`, `parallel`, les opérations atomiques (`atomic_add`, `cas`, un ordre en dernier
 argument) et les fonctions intégrées (`hsum`, `splat`, `mulhi`...) aussi.
+De même pour les génériques (`struct Vec(comptime T: type)`), `extern fn`, `tls`, `align`,
+`shared global`, les variantes (`fn f() for x86_64`), `@branch` et `@cold`.
 
 Ses erreurs s'écrivent comme celles du parser Python : `FICHIER:L:C: erreur: syntaxe invalide
 près de '...'`, avec le contexte de lark (quarante caractères de chaque côté sur la ligne, un
