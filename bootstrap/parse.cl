@@ -86,6 +86,10 @@ const N_CLET = 55       // comptime N = v : a nom, c valeur, d type ou NONE
 const N_RED = 56        // s = sum(i in lo..hi) e : a cible, b indice (ou ""), c lo, d hi, e N_RED2
 const N_RED2 = 57       // a options (N_PAIR nom, N_IMM ou N_NAME), b corps, c genre, d Iter ou NIL
 const N_CFOR = 58       // comptime for r in lo..hi : a variable, c lo, d hi, e corps ; b pas
+const N_INSTR = 59      // xor i, i : a mnémonique (en minuscules), c opérandes
+const N_LABEL = 60      // top: : a nom
+const N_MEM = 61        // [a + i*8 + 16] : a taille ou NONE, c termes
+const N_MTERM = 62      // a registre ou NONE, b échelle, c déplacement, d négatif
 
 const F_INLINE = 1
 const F_COMPTIME = 2
@@ -991,6 +995,9 @@ fn named(p: ptr<P>) -> u64 {
 }
 
 fn atom(p: ptr<P>) -> u64 {
+    if (is(p, "[") || is_size(p)) {            // r = [a + i*8]
+        return mem(p)
+    }
     if (kind(p) == T_FLOAT) {                  // 0.5 : FloatLit, le repr de Python
         var ft: slice<u8> = text_of(p, source_ref(p, p[0].at, p[0].at + 1))
         next(p)
@@ -1221,12 +1228,146 @@ fn simple_stmt(p: ptr<P>) -> u64 {
         }
         return node(p, N_RETURN, ln, 0, 0, expr(p), 0, 0)
     }
+    if (kind(p) == T_NAME && is_at(p, p[0].at + 1, ":") && kind_at(p, p[0].at + 2) == T_NL) {  // top:
+        var label: u64 = dotted(p)
+        next(p)
+        return node(p, N_LABEL, ln, label, 0, 0, 0, 0)
+    }
+    if (is_instr(p)) {                         // xor i, i : une instruction
+        var s: slice<u8> = text_of(p, source_ref(p, p[0].at, p[0].at + 1))
+        var m: u64 = mark(p)
+        for (var j: u64 = 0; j < s.len; j += 1) {
+            var c: u8 = s[j]
+            if (c >= 'A' && c <= 'Z') {
+                c = c + 32
+            }
+            put_byte(p, c)
+        }
+        var mnemonic: u64 = since(p, m)
+        next(p)
+        var ops: u64 = NIL
+        if (kind(p) != T_NL && !is(p, "}")) {
+            while (1 == 1) {
+                ops = append(p, ops, asm_operand(p))
+                if (!accept(p, ",")) {
+                    break
+                }
+            }
+        }
+        return node(p, N_INSTR, ln, mnemonic, 0, ops, 0, 0)
+    }
     return assignment(p, ln)
+}
+
+// qword ptr [...], dword [...] : une taille de mémoire (SIZE : avant ` ptr` ou ` [` seulement)
+fn is_size(p: ptr<P>) -> bool {
+    if (!(is(p, "byte") || is(p, "word") || is(p, "dword") || is(p, "qword") || is(p, "xmmword") || is(p, "ymmword") || is(p, "zmmword"))) {
+        return 0
+    }
+    var k: u64 = p[0].at
+    return !glued(p, k) && (is_at(p, k + 1, "ptr") || is_at(p, k + 1, "["))
+}
+
+// un nom suivi d'une fin de ligne, d'un opérande (nom, entier, -n, [ détaché) : une instruction
+fn is_instr(p: ptr<P>) -> bool {
+    if (kind(p) != T_NAME || is_size(p)) {
+        return 0
+    }
+    var k: u64 = p[0].at + 1
+    var nk: u64 = kind_at(p, k)
+    if (nk == T_NL || is_at(p, k, "}")) {
+        return 1
+    }
+    if (nk == T_NAME || nk == T_INT) {
+        return !is_at(p, k, "in")
+    }
+    if (is_at(p, k, "-")) {
+        return kind_at(p, k + 1) == T_INT && glued(p, k)
+    }
+    return is_at(p, k, "[") && !glued(p, k - 1)
+}
+
+fn asm_operand(p: ptr<P>) -> u64 {
+    if (is(p, "[") || is_size(p)) {
+        return mem(p)
+    }
+    if (kind(p) == T_NAME) {
+        return node(p, N_NAME, 0, dotted(p), 0, 0, 0, 0)
+    }
+    var neg: u64 = 0
+    if (accept(p, "-")) {
+        neg = 1
+    }
+    if (kind(p) != T_INT) {
+        fail(p)
+    }
+    var v: u64 = int_value(p)
+    next(p)
+    if (neg == 1) {
+        return node(p, N_IMM, 0, 0 - v, 1, 0, 0, 0)
+    }
+    return imm(p, v)
+}
+
+// [a + i*8 + 16], qword ptr [a - 8] : des termes (registre, registre*échelle, déplacement)
+fn mem(p: ptr<P>) -> u64 {
+    var size: u64 = NONE
+    if (is_size(p)) {
+        size = dotted(p)
+        accept(p, "ptr")
+    }
+    expect(p, "[")
+    var terms: u64 = NIL
+    var minus: u64 = 0
+    while (1 == 1) {
+        var t: u64 = NIL
+        if (kind(p) == T_NAME) {
+            if (minus == 1) {                  // un registre ne peut pas être soustrait
+                fail(p)
+            }
+            var r: u64 = dotted(p)
+            var scale: u64 = 1
+            if (accept(p, "*")) {
+                if (kind(p) != T_INT) {
+                    fail(p)
+                }
+                scale = int_value(p)
+                next(p)
+            }
+            t = node(p, N_MTERM, 0, r, scale, 0, 0, 0)
+        } else {
+            if (kind(p) != T_INT) {
+                fail(p)
+            }
+            var d: u64 = int_value(p)
+            next(p)
+            if (minus == 1) {
+                t = node(p, N_MTERM, 0, NONE, 1, 0 - d, 1, 0)
+            } else {
+                t = node(p, N_MTERM, 0, NONE, 1, d, 0, 0)
+            }
+        }
+        terms = append(p, terms, t)
+        if (accept(p, "+")) {
+            minus = 0
+        } else if (accept(p, "-")) {
+            minus = 1
+        } else {
+            break
+        }
+    }
+    expect(p, "]")
+    return node(p, N_MEM, 0, size, 0, terms, 0, 0)
 }
 
 // une cible, puis = valeur ou op= valeur
 fn assignment(p: ptr<P>, ln: u64) -> u64 {
-    var target: u64 = named(p)
+    var target: u64 = NIL
+    if (is(p, "[") || is_size(p)) {            // [a + 8] = r
+        target = mem(p)
+    } else {
+        target = named(p)
+    }
     if (accept(p, "=")) {
         return node(p, N_ASSIGN, ln, word_ref(p, ""), 0, target, value(p), 0)
     }
@@ -3645,6 +3786,43 @@ fn dump(p: ptr<P>, w: ptr<Writer>, id: u64) {
         if (b != NIL) {
             space(w)
             dump(p, w, b)
+        }
+    }
+    if (kd == N_INSTR) {
+        open(w, "Instr ")
+        text(p, w, a)
+        space(w)
+        list(p, w, c)
+        space(w)
+        write_u64(w, ln)
+    }
+    if (kd == N_LABEL) {
+        open(w, "Label ")
+        text(p, w, a)
+        space(w)
+        write_u64(w, ln)
+    }
+    if (kd == N_MEM) {
+        open(w, "Mem ")
+        list(p, w, c)
+        if (a != NONE) {
+            space(w)
+            text(p, w, a)
+        }
+    }
+    if (kd == N_MTERM) {
+        open(w, "MemTerm ")
+        if (a == NONE) {
+            write_str(w, "nil")
+        } else {
+            text(p, w, a)
+        }
+        var mnamed: u64 = 0
+        if (field(w, &mnamed, b, 1, "scale")) {
+            write_u64(w, b)
+        }
+        if (field(w, &mnamed, c, 0, "disp")) {
+            write_int(w, c, d)
         }
     }
     if (kd == N_IFACE) {
