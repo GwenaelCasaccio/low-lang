@@ -23,6 +23,10 @@ FILES = sorted([
     ROOT / "tests" / "data" / "bootstrap" / "edges.cl", ROOT / "tests" / "data" / "bootstrap" / "constructs.cl",
     ROOT / "src" / "cpu_lang" / "lib" / "std" / "file.cl",
 ])  # fmt: skip
+# beyond cpu-lang 0: the rest of the grammar, as parse.cl learns it
+BEYOND = [
+    ROOT / "tests" / "data" / "bootstrap" / name for name in ("attributes.cl", "expects.cl", "threads.cl", "decls.cl")
+]
 needs_cc = pytest.mark.skipif(shutil.which("cc") is None, reason="cc absent")
 needs_qemu = pytest.mark.skipif(
     shutil.which(AARCH64.cc) is None or shutil.which(AARCH64.runner[0]) is None,
@@ -47,12 +51,19 @@ def test_the_files_are_in_the_subset(path: Path) -> None:
 def test_the_parser_in_cpu_lang_gives_the_same_tree(tmp_path: Path, target: str) -> None:
     """Itself included; constructs.cl: for x in s, for &y, for (i, x) in enumerate(s), for i in 0..t,
     do-while, defer f(x), defer { }, unsafe { } (its lines), match on an enum and on integers, enum (u8 too),
-    union (a variant without type), test and assert; std/file.cl: @safety(ptr), ?ptr<u8>, unsafe { s } on
+    union (a variant without type), test and assert; attributes.cl: target, uarch, @data, @inline, @hot,
+    @align_loops, @overflow, @bounds, @unsafe, @trusted, @same_as, @comptime, @entry; expects.cl: @expect
+    before a function and before while, for, do (a value written as Python's repr of a float), @carries;
+    threads.cl: scope (its end: the line after its line end), spawn, parallel, atomics (an order last; alone
+    on its line: Assign((), op); var x = op: declared, then received), hsum, splat, mulhi;
+    decls.cl: generic structs and unions (comptime T: type), generic params, extern fn (... variadic),
+    tls, align, shared globals, variants (fn f() for x86_64), @branch and @cold (their contracts on the loop too);
+    std/file.cl: @safety(ptr), ?ptr<u8>, unsafe { s } on
     one line (read before the grammar: first in unsafe_blocks). edges.cl: (x + 1) < y, else if,
     x >> 3 << 1, >>=, signed, q[1].b[2], s[x..],
     ptr<ptr<u8>>(p), var (a, b) = f(), e, g = f(), return !(c), two blocks declaring v, two for."""
     runner = _build(tmp_path, target)
-    for path in FILES:
+    for path in FILES + BEYOND:
         want = astdump.dump(parser.parse(path.read_text(), expand=False, imports=False))
         got = subprocess.run([*runner, str(path)], capture_output=True, check=False, timeout=60)
         assert got.returncode == 0, (path.name, got.stderr)

@@ -8264,7 +8264,17 @@ Il lit tout cpu-lang 0 : en plus des fonctions, globales et structures, `for x i
 enums et les unions, les blocs `test` avec `assert`, `unsafe { }` (ses lignes dans
 `unsafe_blocks`, celles d'un bloc d'une ligne en tête, comme le parser Python qui les lit avant
 la grammaire), `@safety(ptr)` et `?ptr<T>`. `cpu-lang ast` écrit aussi les blocs `test`, après
-les fonctions.
+les fonctions, puis chaque autre champ du module qui n'est pas à sa valeur par défaut,
+`nom=valeur` sur sa ligne (`target="x86_64"`, `generic_uses=[["Vec" 12]]`).
+
+Au-delà de cpu-lang 0, il lit `target` et `uarch`, et les attributs d'une fonction : `@data`
+(valeurs, lois, `b = a`, `scaling(...)`), `@inline`, `@hot`, `@align_loops`, `@overflow`,
+`@bounds`, `@unsafe`, `@trusted`, `@same_as`, `@comptime`, `@entry`, et les `@expect` avant une
+fonction ou une boucle (leur valeur écrite comme le `repr` d'un flottant Python), `@carries`.
+`scope`, `spawn`, `parallel`, les opérations atomiques (`atomic_add`, `cas`, un ordre en dernier
+argument) et les fonctions intégrées (`hsum`, `splat`, `mulhi`...) aussi.
+De même pour les génériques (`struct Vec(comptime T: type)`), `extern fn`, `tls`, `align`,
+`shared global`, les variantes (`fn f() for x86_64`), `@branch` et `@cold`.
 
 Ses erreurs s'écrivent comme celles du parser Python : `FICHIER:L:C: erreur: syntaxe invalide
 près de '...'`, avec le contexte de lark (quarante caractères de chaque côté sur la ligne, un
