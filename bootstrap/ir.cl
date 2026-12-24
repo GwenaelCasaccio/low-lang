@@ -97,6 +97,7 @@ fn reg_name(r: u64, bits: u64) -> slice<u8> {
 }
 
 const R_AX = 0
+const R_SP = 4
 const R_CX = 1
 const R_DX = 2
 const R_SI = 6
@@ -126,8 +127,35 @@ const NPOOL = 9
 
 const MAXV = 64         // variables par fonction (un mot de bits par position)
 
+// le module : ses fonctions, dans l'ordre où sema les abaisse (les appelées d'abord) et ce
+// qu'un appel à chacune écrit, connu une fois qu'elle est abaissée (sema : writes, written)
+struct M {
+    n: u64
+    fnode: [u64; 256]       // la fonction (N_FUNCTION)
+    body: [u64; 256]        // son corps, récrit (while, conditions finies par ||)
+    nparams: [u64; 256]
+    has_ret: [u64; 256]
+    rank: [u64; 256]        // sa place dans l'ordre d'abaissement
+    writes: [u64; 256]      // les registres qu'un appel écrit (bits), une fois abaissée
+    state: [u64; 256]
+}
+
+// les arguments d'un appel, chargés comme une copie parallèle (exprs._load_register_args)
+struct A {
+    np: u64
+    pd: [u64; 6]            // le registre de chaque argument
+    pr: [u64; 6]            // les registres qu'il lit
+    done: [u64; 6]          // 1 : chargé ou différé
+    dt: [u64; 6]            // différés : le temporaire
+    dd: [u64; 6]            // ... et le registre où il va
+    nd: u64
+    loaded: u64             // les registres déjà chargés (bits)
+}
+
 struct C {
     p: ptr<P>
+    m: ptr<M>
+    me: u64                 // la fonction abaissée (son indice dans M)
     f: u64                  // la fonction (N_FUNCTION)
     nv: u64                 // ses variables : paramètres puis déclarations, dans l'ordre
     vname: [u64; 64]        // leur nom (texte)
@@ -183,6 +211,40 @@ struct C {
     kept: u64               // allocate : les registres gardés libres partout (bits)
     regional: [u64; 9]      // ... là où il le faut : le k-ième refusé là où plus de k temporaires
     nregional: u64
+    calls: Vec<u64>         // (position, fonction appelée) de chaque appel
+    calling: u64            // 1 : la fonction appelle (les variables vivantes à un appel le traversent)
+    clobbered: u64          // les registres que ses appels écrivent (bits)
+    caller: [u64; 9]        // les registres caller-saved, ceux qu'aucun appel n'écrit d'abord
+    spare: u64              // le registre de la variable qui reçoit le résultat, prêtable pendant les arguments
+}
+
+const POOL_BITS = 0xFC7          // rax rcx rdx rsi rdi r8 r9 r10 r11
+
+fn fn_index(m: ptr<M>, p: ptr<P>, name: u64) -> u64 {
+    for (var j: u64 = 0; j < m[0].n; j += 1) {
+        if (same_text(p, get(p, m[0].fnode[j], 2), name)) {
+            return j
+        }
+    }
+    return NONE
+}
+
+// ce qu'un appel à g écrit : connu si g est abaissée avant la fonction, sinon tous les caller-saved
+fn written(c: ptr<C>, g: u64) -> u64 {
+    var m: ptr<M> = c[0].m
+    if (m[0].rank[g] < m[0].rank[c[0].me]) {
+        return m[0].writes[g]
+    }
+    return POOL_BITS
+}
+
+// les registres qu'un appel à g écrit : les siens, rax, ses arguments (sema : call_writes)
+fn call_writes(c: ptr<C>, g: u64) -> u64 {
+    var out: u64 = written(c, g) | 1
+    for (var k: u64 = 0; k < c[0].m[0].nparams[g]; k += 1) {
+        out = out | (1 << abi_reg(k))
+    }
+    return out
 }
 
 fn unsupported(what: slice<u8>) {
@@ -345,6 +407,18 @@ fn fold_consts(p: ptr<P>, e: u64) -> u64 {
     if (kd == N_NOT) {
         return node(p, N_NOT, get(p, e, 1), 0, 0, fold_consts(p, get(p, e, 4)), 0, 0)
     }
+    if (kd == N_FNCALL) {                      // comptime : les arguments
+        var args: u64 = NIL
+        var a: u64 = get(p, e, 4)
+        while (a != NIL) {
+            var nxt: u64 = get(p, a, 7)
+            set(p, a, 7, NIL)
+            args = append(p, args, fold_consts(p, a))
+            a = nxt
+        }
+        set(p, e, 4, args)
+        return e
+    }
     if (kd != N_BINOP) {
         return e
     }
@@ -403,12 +477,67 @@ fn front_block(p: ptr<P>, head: u64) -> u64 {
             if (get(p, k, 4) != NIL) {
                 set(p, k, 4, fold_consts(p, get(p, k, 4)))
             }
+        } else if (kd == N_CALLSTMT) {
+            if (get(p, get(p, k, 4), 0) != N_FNCALL) {
+                unsupported("une instruction hors du premier jalon")
+            }
+            set(p, k, 4, fold_consts(p, get(p, k, 4)))
         } else if (kd != N_BREAK && kd != N_CONTINUE) {
             unsupported("une instruction hors du premier jalon")
         }
+        check_calls(p, k)
         k = get(p, k, 7)
     }
     return head
+}
+
+fn has_call(p: ptr<P>, e: u64) -> bool {
+    if (e == NIL) {
+        return 0
+    }
+    var kd: u64 = get(p, e, 0)
+    if (kd == N_FNCALL) {
+        return 1
+    }
+    if (kd == N_BINOP || kd == N_COND || kd == N_BOOLOP) {
+        return has_call(p, get(p, e, 4)) || has_call(p, get(p, e, 5))
+    }
+    if (kd == N_NOT) {
+        return has_call(p, get(p, e, 4))
+    }
+    return 0
+}
+
+// un appel : seul, ou toute la valeur d'une déclaration, d'une affectation ou d'un return
+fn check_calls(p: ptr<P>, st: u64) {
+    var kd: u64 = get(p, st, 0)
+    var call: u64 = call_of(p, st)
+    if (call != NIL) {
+        if (get(p, call, 3) != 0) {
+            unsupported("un appel tail")
+        }
+        var a: u64 = get(p, call, 4)
+        while (a != NIL) {
+            if (has_call(p, a)) {
+                unsupported("un appel dans une expression")
+            }
+            a = get(p, a, 7)
+        }
+        if (kd == N_ASSIGN) {
+            var op: slice<u8> = text_of(p, get(p, st, 2))
+            if (op.len != 0) {
+                unsupported("un appel affecté avec un opérateur")
+            }
+        }
+        return
+    }
+    if (kd == N_VARDECL || kd == N_RETURN || kd == N_IF || kd == N_LOOP) {
+        if (has_call(p, get(p, st, 4))) {
+            unsupported("un appel dans une expression")
+        }
+    } else if (kd == N_ASSIGN && has_call(p, get(p, st, 5))) {
+        unsupported("un appel dans une expression")
+    }
 }
 
 // --- une boucle finie par || : sa condition dans un drapeau, recalculée au latch (conditions.hoist) ---
@@ -544,6 +673,15 @@ fn reads(c: ptr<C>, e: u64) -> u64 {
     if (kd == N_NOT) {
         return reads(c, get(p, e, 4))
     }
+    if (kd == N_FNCALL) {
+        var out: u64 = 0
+        var a: u64 = get(p, e, 4)
+        while (a != NIL) {
+            out = out | reads(c, a)
+            a = get(p, a, 7)
+        }
+        return out
+    }
     unsupported("une expression hors du premier jalon")
     return 0
 }
@@ -575,6 +713,11 @@ fn visit(c: ptr<C>, head: u64) {
         vput(&c[0].pos, k, at)
         grow(c, at)
         var kd: u64 = get(p, k, 0)
+        var call: u64 = call_of(p, k)
+        if (call != NIL) {                     // sema : live.calls, live.callees
+            vec_push_or_exit(u64, &c[0].calls, &p[0].heap, at)
+            vec_push_or_exit(u64, &c[0].calls, &p[0].heap, fn_index(c[0].m, p, get(p, call, 2)))
+        }
         if (kd == N_VARDECL) {
             var dv: u64 = vindex(c, get(p, k, 2))
             if (get(p, k, 4) != NIL) {
@@ -597,7 +740,7 @@ fn visit(c: ptr<C>, head: u64) {
             } else {
                 touch(c, at, tv | rd, 0)
             }
-        } else if (kd == N_RETURN) {
+        } else if (kd == N_RETURN || kd == N_CALLSTMT) {
             touch(c, at, reads(c, get(p, k, 4)), 0)
         } else if (kd == N_LOOP) {
             c[0].npos += 1
@@ -1012,7 +1155,34 @@ fn overlap(c: ptr<C>, a: u64, b: u64) -> bool {
     if (!(ends_at(c, first, at) && starts_at(c, then, at))) {
         return 1
     }
+    // t = g(..., r), r morte après : r est lue avant l'appel, t écrite après
+    if (at_call(c, at) && (returned_names(c, get(c[0].p, c[0].f, 5)) & (1 << then)) != 0) {
+        return 0
+    }
     return (sources_of(c, then) & (1 << first)) == 0  // la copie lit la source, puis écrit le même registre
+}
+
+fn at_call(c: ptr<C>, at: u64) -> bool {
+    var s: slice<u64> = vec_slice(u64, &c[0].calls)
+    for (var j: u64 = 0; j < s.len; j += 2) {
+        if (s[j] == at) {
+            return 1
+        }
+    }
+    return 0
+}
+
+// vivante avant et après un appel : les registres que ces appels écrivent (allocate : crossed)
+fn crossed(c: ptr<C>, v: u64) -> u64 {
+    var out: u64 = 0
+    var s: slice<u64> = vec_slice(u64, &c[0].calls)
+    for (var j: u64 = 0; j < s.len; j += 2) {
+        var at: u64 = s[j]
+        if ((vget(&c[0].came, at) & vget(&c[0].goes, at) & (1 << v)) != 0) {
+            out = out | call_writes(c, s[j + 1]) | (1 << 63)   // le bit 63 : elle en traverse un
+        }
+    }
+    return out
 }
 
 // la valeur rendue (return x) : dans rax, sans copie (exprs._return_hints)
@@ -1023,6 +1193,12 @@ fn returned_names(c: ptr<C>, head: u64) -> u64 {
     while (k != NIL) {
         var kd: u64 = get(p, k, 0)
         if (kd == N_RETURN && get(p, k, 4) != NIL && get(p, get(p, k, 4), 0) == N_NAME) {
+            out = out | (1 << vindex(c, get(p, get(p, k, 4), 2)))
+        }
+        if (kd == N_VARDECL && call_of(p, k) != NIL) {   // le résultat d'un appel : dans rax
+            out = out | (1 << vindex(c, get(p, k, 2)))
+        }
+        if (kd == N_ASSIGN && call_of(p, k) != NIL) {
             out = out | (1 << vindex(c, get(p, get(p, k, 4), 2)))
         }
         if (kd == N_LOOP) {
@@ -1098,6 +1274,20 @@ fn cond_need(p: ptr<P>, e: u64) -> u64 {
 
 fn statement_need(p: ptr<P>, st: u64) -> u64 {
     var kd: u64 = get(p, st, 0)
+    var call: u64 = call_of(p, st)
+    if (call != NIL && get(p, call, 4) != NIL) {
+        // les arguments, chacun gardé une fois chargé : un qui veut un temporaire en veut un de plus
+        var most: u64 = 0
+        var a: u64 = get(p, call, 4)
+        while (a != NIL) {
+            var s: u64 = su(p, a)
+            if (s > most) {
+                most = s
+            }
+            a = get(p, a, 7)
+        }
+        return most + 1
+    }
     if (kd == N_ASSIGN) {
         var value: u64 = get(p, st, 5)
         var o: slice<u8> = text_of(p, get(p, st, 2))
@@ -1122,6 +1312,21 @@ fn statement_need(p: ptr<P>, st: u64) -> u64 {
         return su(p, get(p, st, 4))
     }
     return 0
+}
+
+// l'appel d'une instruction : f(a) seul, var x = f(a), x = f(a), return f(a) ; NIL sinon
+fn call_of(p: ptr<P>, st: u64) -> u64 {
+    var kd: u64 = get(p, st, 0)
+    var e: u64 = NIL
+    if (kd == N_CALLSTMT || kd == N_VARDECL || kd == N_RETURN) {
+        e = get(p, st, 4)
+    } else if (kd == N_ASSIGN) {
+        e = get(p, st, 5)
+    }
+    if (e != NIL && get(p, e, 0) == N_FNCALL) {
+        return e
+    }
+    return NIL
 }
 
 fn temp_need(p: ptr<P>, head: u64) -> u64 {
@@ -1165,6 +1370,12 @@ fn count_names(c: ptr<C>, e: u64, w: u64) {
         count_names(c, get(p, e, 5), w)
     } else if (kd == N_NOT) {
         count_names(c, get(p, e, 4), w)
+    } else if (kd == N_FNCALL) {
+        var a: u64 = get(p, e, 4)
+        while (a != NIL) {
+            count_names(c, a, w)
+            a = get(p, a, 7)
+        }
     }
 }
 
@@ -1176,7 +1387,7 @@ fn usage(c: ptr<C>, head: u64, w: u64) {
         if (kd == N_ASSIGN) {
             count_names(c, get(p, k, 4), w)
             count_names(c, get(p, k, 5), w)
-        } else if (kd == N_VARDECL || kd == N_RETURN) {
+        } else if (kd == N_VARDECL || kd == N_RETURN || kd == N_CALLSTMT) {
             count_names(c, get(p, k, 4), w)
         } else if (kd == N_LOOP) {
             usage(c, get(p, k, 5), w * 8)
@@ -1314,7 +1525,9 @@ fn allocate(c: ptr<C>, free_params: u64) {
             }
             c[0].abi[v] = abi_reg(nparams)
             nparams += 1
-            if (free_params == 1) {            // tous copiés à l'entrée, placés comme des variables
+            var cr: u64 = crossed(c, v)
+            if (free_params == 1 || ((cr >> 63) == 1 && (cr & (1 << c[0].abi[v])) != 0)) {
+                // un appel écrirait son registre (ou tous copiés à l'entrée) : placé comme une variable
                 c[0].vmoved[v] = 1
                 c[0].vreg[v] = NONE
                 c[0].moves[c[0].nmoves] = v
@@ -1371,7 +1584,8 @@ fn allocate(c: ptr<C>, free_params: u64) {
     }
     var free: u64 = 0
     for (var k: u64 = 0; k < NPOOL; k += 1) {
-        if ((params_regs & (1 << pool_reg(k))) == 0) {
+        var r: u64 = c[0].caller[k]
+        if ((params_regs & (1 << r)) == 0 && !(c[0].calling == 1 && (c[0].clobbered & (1 << r)) != 0)) {
             free += 1
         }
     }
@@ -1387,7 +1601,7 @@ fn allocate(c: ptr<C>, free_params: u64) {
         var first: u64 = NONE
         while (k > 0 && got < need) {
             k -= 1
-            var r: u64 = pool_reg(k)
+            var r: u64 = c[0].caller[k]
             if ((params_regs & (1 << r)) == 0) {
                 if (first == NONE) {
                     first = r
@@ -1416,16 +1630,20 @@ fn allocate(c: ptr<C>, free_params: u64) {
     }
     var pool: [u64; 9]
     for (var k: u64 = 0; k < NPOOL; k += 1) {
-        pool[k] = pool_reg(k)
+        pool[k] = c[0].caller[k]
     }
     for (var v: u64 = 0; v < c[0].nv; v += 1) {
         c[0].slot[v] = NONE
     }
     c[0].saved = 0
     c[0].frame = 0
-    if (color(c, &order[0], n, kept, holders, &pool[0], NPOOL) == 0) {
-        return
+    if (color(c, &order[0], n, kept, holders, &pool[0], NPOOL) != 0) {
+        place_failed(c, &order[0], n, kept, holders, &pool[0])
     }
+    place_memory(c)
+}
+
+fn place_failed(c: ptr<C>, order: ptr<u64>, n: u64, kept: u64, holders: u64, pool: ptr<u64>) {
     // les plus utilisées d'abord (une lecture dans une boucle pèse plus ; à usage égal, la première déclarée)
     for (var i: u64 = 1; i < n; i += 1) {
         var x: u64 = order[i]
@@ -1436,7 +1654,7 @@ fn allocate(c: ptr<C>, free_params: u64) {
         }
         order[j] = x
     }
-    if (color(c, &order[0], n, kept, holders, &pool[0], NPOOL) == 0) {
+    if (color(c, order, n, kept, holders, pool, NPOOL) == 0) {
         return
     }
     // les autres : un registre callee-saved si elles servent dans une boucle (un push et un pop par
@@ -1444,7 +1662,7 @@ fn allocate(c: ptr<C>, free_params: u64) {
     var eligible: [u64; 64]
     var ne: u64 = 0
     for (var i: u64 = 0; i < n; i += 1) {
-        if (c[0].vreg[order[i]] == NONE && c[0].weight[order[i]] >= 8) {
+        if (c[0].vreg[order[i]] == NONE && (c[0].calling == 1 || c[0].weight[order[i]] >= 8)) {
             eligible[ne] = order[i]
             ne += 1
         }
@@ -1491,6 +1709,10 @@ fn allocate(c: ptr<C>, free_params: u64) {
             c[0].vreg[x] = src
         }
     }
+}
+
+// les variables sans registre : en mémoire, dans l'ordre des déclarations ; un cadre si besoin
+fn place_memory(c: ptr<C>) {
     var end: u64 = 0
     for (var v: u64 = 0; v < c[0].nv; v += 1) {
         if (c[0].vparam[v] == 1 && c[0].vmoved[v] == 0) {
@@ -1503,7 +1725,7 @@ fn allocate(c: ptr<C>, free_params: u64) {
             c[0].saved = c[0].saved | (1 << c[0].vreg[v])
         }
     }
-    if (end > 128) {                           // au-delà de la red zone : un cadre, rsp aligné sur 16 aux appels
+    if (end > 128 || c[0].calling == 1) {      // au-delà de la red zone, ou des appels : un cadre, rsp aligné sur 16 aux appels
         var pushed: u64 = 0
         for (var k: u64 = 0; k < 6; k += 1) {
             if ((c[0].saved & (1 << callee_reg(k))) != 0) {
@@ -1533,6 +1755,14 @@ fn reg_in(regs: ptr<u64>, n: u64, r: u64) -> bool {
 fn color(c: ptr<C>, order: ptr<u64>, n: u64, kept: u64, start: u64, regs: ptr<u64>, nregs: u64) -> u64 {
     var nregional: u64 = c[0].nregional
     var holders: u64 = start
+    var hord: [u64; 64]                        // les détenteurs, dans l'ordre où ils ont pris leur registre
+    var nh: u64 = 0
+    for (var o: u64 = 0; o < c[0].nv; o += 1) {
+        if ((start & (1 << o)) != 0) {
+            hord[nh] = o
+            nh += 1
+        }
+    }
     var failed: u64 = 0
     var hints: u64 = returned_names(c, get(c[0].p, c[0].f, 5))
     for (var i: u64 = 0; i < n; i += 1) {
@@ -1547,6 +1777,7 @@ fn color(c: ptr<C>, order: ptr<u64>, n: u64, kept: u64, start: u64, regs: ptr<u6
                 forbid = forbid | (1 << c[0].regional[j])
             }
         }
+        forbid = forbid | (crossed(c, v) & 0x7FFFFFFFFFFFFFFF)
         var used: u64 = 0
         for (var o: u64 = 0; o < c[0].nv; o += 1) {
             if ((holders & (1 << o)) == 0) {
@@ -1563,15 +1794,17 @@ fn color(c: ptr<C>, order: ptr<u64>, n: u64, kept: u64, start: u64, regs: ptr<u6
         }
         var srcs: u64 = sources_of(c, v)
         if (srcs != 0) {                       // une copie : le registre d'une source qui ne la chevauche pas
-            for (var o: u64 = 0; o < c[0].nv; o += 1) {
-                if ((holders & (1 << o)) != 0 && (srcs & (1 << o)) != 0 && !overlap(c, o, v)) {
+            for (var h: u64 = 0; h < nh; h += 1) {
+                var o: u64 = hord[h]
+                if ((srcs & (1 << o)) != 0 && !overlap(c, o, v)) {
                     hint = c[0].vreg[o]
                     break
                 }
             }
         } else {                               // la source d'une copie déjà placée : le même registre
-            for (var o: u64 = 0; o < c[0].nv; o += 1) {
-                if ((holders & (1 << o)) != 0 && (sources_of(c, o) & (1 << v)) != 0 && reg_in(regs, nregs, c[0].vreg[o]) && (kept & (1 << c[0].vreg[o])) == 0) {
+            for (var h: u64 = 0; h < nh; h += 1) {
+                var o: u64 = hord[h]
+                if ((sources_of(c, o) & (1 << v)) != 0 && reg_in(regs, nregs, c[0].vreg[o]) && (kept & (1 << c[0].vreg[o])) == 0) {
                     hint = c[0].vreg[o]
                     break
                 }
@@ -1599,6 +1832,8 @@ fn color(c: ptr<C>, order: ptr<u64>, n: u64, kept: u64, start: u64, regs: ptr<u6
         }
         c[0].vreg[v] = reg
         holders = holders | (1 << v)
+        hord[nh] = v
+        nh += 1
     }
     return failed
 }
@@ -1704,6 +1939,20 @@ fn put_expr(p: ptr<P>, e: u64) {
         put_signed(p, get(p, e, 2), get(p, e, 3))
         return
     }
+    if (kd == N_FNCALL) {
+        put_ref(p, get(p, e, 2))
+        put_byte(p, '(')
+        var a: u64 = get(p, e, 4)
+        while (a != NIL) {
+            put_expr(p, a)
+            a = get(p, a, 7)
+            if (a != NIL) {
+                put_str(p, ", ")
+            }
+        }
+        put_byte(p, ')')
+        return
+    }
     if (kd == N_BINOP) {
         var op: slice<u8> = text_of(p, get(p, e, 2))
         if (!plain_op(op)) {
@@ -1756,7 +2005,16 @@ fn put_expr(p: ptr<P>, e: u64) {
 fn stmt_text(p: ptr<P>, st: u64) -> u64 {
     var m: u64 = mark(p)
     var kd: u64 = get(p, st, 0)
-    if (kd == N_VARDECL) {
+    if (kd == N_VARDECL && call_of(p, st) != NIL) {   // str(VarDecl) : lower_call le montre tel quel
+        put_str(p, "var ")
+        put_ref(p, get(p, st, 2))
+        put_str(p, ": ")
+        put_ref(p, get(p, st, 3))
+        put_str(p, " = ")
+        put_expr(p, get(p, st, 4))
+    } else if (kd == N_CALLSTMT) {
+        put_expr(p, get(p, st, 4))
+    } else if (kd == N_VARDECL) {
         put_ref(p, get(p, st, 2))
         put_str(p, " = ")
         put_expr(p, get(p, st, 4))
@@ -1921,7 +2179,7 @@ fn temp(c: ptr<C>) -> u64 {
             return r
         }
     }
-    var dead: u64 = dead_here(c)
+    var dead: u64 = dead_here(c) | (c[0].spare & (c[0].temps ^ 0xFFFFFFFFFFFFFFFF))
     for (var k: u64 = 0; k < NPOOL; k += 1) {
         var r: u64 = pool_reg(k)
         if ((dead & (1 << r)) != 0) {
@@ -2354,6 +2612,13 @@ fn focus(c: ptr<C>, e: u64) {
     if (kd == N_NOT) {
         focus(c, get(p, e, 4))
     }
+    if (kd == N_FNCALL) {
+        var a: u64 = get(p, e, 4)
+        while (a != NIL) {
+            focus(c, a)
+            a = get(p, a, 7)
+        }
+    }
 }
 
 // chaque nom une fois, dans l'ordre de sa première lecture (sema._focus d'un return)
@@ -2384,6 +2649,12 @@ fn first_reads(c: ptr<C>, e: u64, order: ptr<u64>, n: ptr<u64>) {
     } else if (kd == N_BINOP) {
         first_reads(c, get(p, e, 4), order, n)
         first_reads(c, get(p, e, 5), order, n)
+    } else if (kd == N_FNCALL) {
+        var a: u64 = get(p, e, 4)
+        while (a != NIL) {
+            first_reads(c, a, order, n)
+            a = get(p, a, 7)
+        }
     }
 }
 
@@ -2928,12 +3199,217 @@ fn canonical_u8(c: ptr<C>, e: u64) -> bool {
     return 0
 }
 
+// les registres des variables qu'une expression lit (bits)
+fn reg_reads(c: ptr<C>, e: u64) -> u64 {
+    var out: u64 = 0
+    var rd: u64 = reads(c, e)
+    for (var v: u64 = 0; v < c[0].nv; v += 1) {
+        if ((rd & (1 << v)) != 0 && c[0].vreg[v] != NONE) {
+            out = out | (1 << c[0].vreg[v])
+        }
+    }
+    return out
+}
+
+// `x = f(a, b)` ou `f(a, b)` : les arguments dans les registres System V (une copie parallèle),
+// call, le résultat depuis rax (exprs.lower_call, _load_register_args)
+fn lower_call(c: ptr<C>, st: u64, call: u64, tv: u64) -> u64 {
+    var got: u64 = lower_call_in(c, st, call, tv)
+    if (c[0].short == 1) {
+        c[0].short = 0
+        return NIL
+    }
+    return got
+}
+
+fn lower_call_in(c: ptr<C>, st: u64, call: u64, tv: u64) -> u64 {
+    var p: ptr<P> = c[0].p
+    c[0].out = NIL
+    c[0].line = get(p, st, 1)
+    c[0].origin = stmt_text(p, st)
+    var m: ptr<M> = c[0].m
+    var g: u64 = fn_index(m, p, get(p, call, 2))
+    if (g == NONE) {
+        unsupported("un appel d'une fonction hors du module")
+    }
+    var gs: A
+    var ga: ptr<A> = &gs
+    var pa: [u64; 6]                           // les arguments : l'expression
+    var np: u64 = 0
+    var a: u64 = get(p, call, 4)
+    var all_reads: u64 = 0
+    while (a != NIL) {
+        if (np == m[0].nparams[g] || np == 6) {
+            unsupported("un appel avec trop d'arguments")
+        }
+        pa[np] = a
+        ga[0].pd[np] = abi_reg(np)
+        ga[0].pr[np] = reg_reads(c, a)
+        all_reads = all_reads | reads(c, a)
+        np += 1
+        a = get(p, a, 7)
+    }
+    if (np != m[0].nparams[g]) {
+        unsupported("un appel avec trop peu d'arguments")
+    }
+    if (tv != NONE && m[0].has_ret[g] == 0) {
+        unsupported("le résultat d'une fonction qui ne rend rien")
+    }
+    // la variable qui reçoit le résultat est écrite par l'appel : pendant les arguments, son
+    // registre peut tenir un temporaire (sauf si un argument la lit, ou lit son registre)
+    c[0].spare = 0
+    if (tv != NONE && (all_reads & (1 << tv)) == 0 && c[0].vreg[tv] != NONE) {
+        var shared: u64 = 0
+        for (var j: u64 = 0; j < np; j += 1) {
+            if ((ga[0].pr[j] & (1 << c[0].vreg[tv])) != 0) {
+                shared = 1
+            }
+        }
+        if (shared == 0) {
+            c[0].spare = 1 << c[0].vreg[tv]
+        }
+    }
+    ga[0].np = np
+    ga[0].nd = 0
+    ga[0].loaded = 0
+    var left: u64 = np
+    for (var j: u64 = 0; j < np; j += 1) {
+        ga[0].done[j] = 0
+    }
+    while (left > 0 && c[0].short == 0) {
+        flush_args(c, ga)
+        var k: u64 = NONE
+        for (var j: u64 = 0; j < np && k == NONE; j += 1) {
+            if (ga[0].done[j] == 0 && !pending_reads(ga, j, ga[0].pd[j])) {
+                k = j
+            }
+        }
+        if (k != NONE) {
+            ga[0].done[k] = 1
+            left -= 1
+            var d: u64 = 1 << ga[0].pd[k]
+            var mine: u64 = 0
+            if ((c[0].temps & d) == 0) {
+                mine = 1
+            }
+            c[0].temps = c[0].temps | d        // sa destination : aucun temporaire de son calcul ne la prend
+            gen_int(c, unspill(c, pa[k]), ga[0].pd[k])
+            if (mine == 1) {
+                c[0].temps = c[0].temps & (d ^ 0xFFFFFFFFFFFFFFFF)
+            }
+            if (c[0].short == 1) {
+                break
+            }
+            c[0].temps = c[0].temps | d        // chargé : aucun temporaire ne le prend
+            ga[0].loaded = ga[0].loaded | d
+            continue
+        }
+        var first: u64 = NONE                  // un cycle : le premier, par un temporaire
+        for (var j: u64 = 0; j < np && first == NONE; j += 1) {
+            if (ga[0].done[j] == 0) {
+                first = j
+            }
+        }
+        ga[0].done[first] = 1
+        left -= 1
+        var targets: u64 = 0
+        for (var j: u64 = 0; j < np; j += 1) {
+            if (ga[0].done[j] == 0) {
+                targets = targets | (1 << ga[0].pd[j])
+            }
+        }
+        targets = targets & (c[0].temps ^ 0xFFFFFFFFFFFFFFFF)
+        c[0].temps = c[0].temps | targets      // le temporaire : pas un registre encore à charger
+        var tmp: u64 = temp(c)
+        c[0].temps = c[0].temps & (targets ^ 0xFFFFFFFFFFFFFFFF)
+        if (c[0].short == 1) {
+            break
+        }
+        gen_int(c, unspill(c, pa[first]), tmp)
+        if (c[0].short == 1) {
+            break
+        }
+        ga[0].dt[ga[0].nd] = tmp
+        ga[0].dd[ga[0].nd] = ga[0].pd[first]
+        ga[0].nd += 1
+    }
+    if (c[0].short == 0) {
+        flush_args(c, ga)
+        var cmn: u64 = word_ref(p, "call")
+        var mk: u64 = mark(p)
+        put_str(p, "call ")
+        put_ref(p, get(p, call, 2))
+        var lab: u64 = node(p, O_LABEL, 0, get(p, call, 2), 0, 0, 0, 0)
+        var ci: u64 = node(p, I_INSTR, c[0].line, cmn, since(p, mk), lab, c[0].origin, P_NONE)
+        c[0].out = append(p, c[0].out, ci)
+    }
+    c[0].temps = c[0].temps & (ga[0].loaded ^ 0xFFFFFFFFFFFFFFFF)
+    c[0].spare = 0
+    if (c[0].short == 1 || tv == NONE) {
+        return c[0].out
+    }
+    if (c[0].slot[tv] != NONE) {
+        emit2(c, "mov", slot_op(c, tv), reg_op(p, R_AX, 64))
+    } else if (c[0].vreg[tv] != R_AX) {
+        emit2(c, "mov", reg_op(p, c[0].vreg[tv], 64), reg_op(p, R_AX, 64))
+    }
+    return c[0].out
+}
+
+// une autre en attente lit-elle ce registre ?
+fn pending_reads(g: ptr<A>, k: u64, r: u64) -> bool {
+    for (var j: u64 = 0; j < g[0].np; j += 1) {
+        if (j != k && g[0].done[j] == 0 && (g[0].pr[j] & (1 << r)) != 0) {
+            return 1
+        }
+    }
+    return 0
+}
+
+// un argument différé va dans son registre dès qu'aucun en attente ne le lit
+fn flush_args(c: ptr<C>, g: ptr<A>) {
+    var p: ptr<P> = c[0].p
+    var kept: u64 = 0
+    for (var i: u64 = 0; i < g[0].nd; i += 1) {
+        var d: u64 = g[0].dd[i]
+        var tmp: u64 = g[0].dt[i]
+        if (pending_reads(g, NONE, d)) {
+            g[0].dt[kept] = tmp
+            g[0].dd[kept] = d
+            kept += 1
+            continue
+        }
+        emit2(c, "mov", reg_op(p, d, 64), reg_op(p, tmp, 64))
+        release(c, tmp)
+        c[0].temps = c[0].temps | (1 << d)
+        g[0].loaded = g[0].loaded | (1 << d)
+    }
+    g[0].nd = kept
+}
+
 fn lower_return(c: ptr<C>, st: u64) -> u64 {
     var p: ptr<P> = c[0].p
     c[0].out = NIL
     c[0].line = get(p, st, 1)
     c[0].origin = stmt_text(p, st)
     var value: u64 = get(p, st, 4)
+    if (value != NIL && get(p, value, 0) == N_FNCALL) {
+        if (c[0].has_ret == 0) {
+            unsupported("return avec une valeur sans type rendu")
+        }
+        if (c[0].m[0].has_ret[fn_index(c[0].m, p, get(p, value, 2))] == 0) {
+            unsupported("le résultat d'une fonction qui ne rend rien")
+        }
+        var out: u64 = lower_call(c, st, value, NONE)
+        if (out == NIL) {
+            return NIL
+        }
+        c[0].out = out
+        c[0].line = get(p, st, 1)
+        c[0].origin = stmt_text(p, st)
+        emit(c, "ret", NIL)
+        return c[0].out
+    }
     if (value != NIL) {
         if (c[0].has_ret == 0) {
             unsupported("return avec une valeur sans type rendu")
@@ -2978,14 +3454,23 @@ fn lower_block(c: ptr<C>, head: u64) -> u64 {
             if (c[0].vreg[v] != NONE) {
                 c[0].owner[c[0].vreg[v]] = v      // declare : la variable prend son registre
             }
-            if (get(p, k, 4) != NIL) {
+            if (call_of(p, k) != NIL) {
+                got = lower_call(c, k, get(p, k, 4), v)
+            } else if (get(p, k, 4) != NIL) {
                 var name: u64 = node(p, N_NAME, get(p, k, 1), get(p, k, 2), 0, 0, 0, 0)
                 got = lower_assign(c, k, name, word_ref(p, ""), get(p, k, 4))
             }
         } else if (kd == N_ASSIGN) {
             focus(c, get(p, k, 4))
             focus(c, get(p, k, 5))
-            got = lower_assign(c, k, get(p, k, 4), get(p, k, 2), get(p, k, 5))
+            if (call_of(p, k) != NIL) {
+                got = lower_call(c, k, get(p, k, 5), var_of(c, get(p, k, 4)))
+            } else {
+                got = lower_assign(c, k, get(p, k, 4), get(p, k, 2), get(p, k, 5))
+            }
+        } else if (kd == N_CALLSTMT) {
+            focus(c, get(p, k, 4))
+            got = lower_call(c, k, get(p, k, 4), NONE)
         } else if (kd == N_RETURN) {
             focus_once(c, get(p, k, 4))
             if (c[0].has_ret == 1) {             // le registre du résultat se montre lui-même
@@ -3033,7 +3518,7 @@ fn flags_dead(p: ptr<P>, n: u64) -> bool {
         if (get(p, k, 0) != I_INSTR) {
             return 0                           // une étiquette, une boucle, un saut conditionnel
         }
-        if (mnemonic_is(p, k, "jmp") || mnemonic_is(p, k, "ret")) {
+        if (mnemonic_is(p, k, "jmp") || mnemonic_is(p, k, "ret") || mnemonic_is(p, k, "call")) {
             return 0
         }
         if (mnemonic_is(p, k, "add") || mnemonic_is(p, k, "sub") || mnemonic_is(p, k, "imul") || mnemonic_is(p, k, "cmp")) {
@@ -3214,7 +3699,7 @@ fn writes_reg(p: ptr<P>, n: u64, r: u64) -> bool {
 fn through(p: ptr<P>, from: u64, d: u64, s: u64) -> u64 {
     var k: u64 = from
     while (k != NIL) {
-        if (get(p, k, 0) != I_INSTR || get(p, k, 5) == NONE || mnemonic_is(p, k, "jmp") || mnemonic_is(p, k, "ret")) {
+        if (get(p, k, 0) != I_INSTR || get(p, k, 5) == NONE || mnemonic_is(p, k, "jmp") || mnemonic_is(p, k, "ret") || mnemonic_is(p, k, "call")) {
             return NIL
         }
         if (reads_reg(p, k, d) || narrow_use(p, k, d)) {
@@ -3730,10 +4215,15 @@ fn attempt(c: ptr<C>, body: u64, held: u64, regional: u64) -> u64 {
     return ir
 }
 
-fn lower_function(p: ptr<P>, w: ptr<Writer>, f: u64, debug: u64) {
+// une fonction : son IR ; écrite si shown, sinon seulement ce qu'un appel à elle écrit
+fn lower_function(p: ptr<P>, m: ptr<M>, me: u64, w: ptr<Writer>, shown: u64, debug: u64) {
     var cs: C
     var c: ptr<C> = &cs
+    var f: u64 = m[0].fnode[me]
     c[0].p = p
+    c[0].m = m
+    c[0].me = me
+    c[0].spare = 0
     c[0].f = f
     c[0].nv = 0
     c[0].fname = get(p, f, 2)
@@ -3755,12 +4245,9 @@ fn lower_function(p: ptr<P>, w: ptr<Writer>, f: u64, debug: u64) {
         add_var(c, get(p, prm, 2), get(p, prm, 3), 1)
         prm = get(p, prm, 7)
     }
-    var body: u64 = front_block(p, get(p, f, 5))
-    var hs: H
-    hs.n = 0
-    body = hoist_block(p, &hs, body)
-    set(p, f, 5, body)                         // la fonction telle que l'IR la voit (returned_names, same_value)
+    var body: u64 = get(p, f, 5)              // déjà récrit (prepare)
     collect(c, body)
+    vec_init(u64, &c[0].calls)
     vec_init(u64, &c[0].pos)
     vec_init(u64, &c[0].loop_end)
     var count_nodes: u64 = p[0].nodes.len / NW
@@ -3779,6 +4266,27 @@ fn lower_function(p: ptr<P>, w: ptr<Writer>, f: u64, debug: u64) {
         }
     }
     visit(c, body)
+    var cl: slice<u64> = vec_slice(u64, &c[0].calls)
+    c[0].calling = 0
+    c[0].clobbered = 0
+    for (var j: u64 = 0; j < cl.len; j += 2) {
+        c[0].calling = 1
+        c[0].clobbered = c[0].clobbered | call_writes(c, cl[j + 1])
+    }
+    var nc: u64 = 0                            // ceux qu'aucun appel n'écrit d'abord (allocate : caller)
+    for (var pass: u64 = 0; pass < 2; pass += 1) {
+        for (var k: u64 = 0; k < NPOOL; k += 1) {
+            var r: u64 = pool_reg(k)
+            var hit: u64 = 0
+            if ((c[0].clobbered & (1 << r)) != 0) {
+                hit = 1
+            }
+            if (hit == pass) {
+                c[0].caller[nc] = r
+                nc += 1
+            }
+        }
+    }
     var start: u64 = flow(c, body, NONE, NONE, NONE)
     edge(c, 0, start)
     liveness(c)
@@ -3825,6 +4333,10 @@ fn lower_function(p: ptr<P>, w: ptr<Writer>, f: u64, debug: u64) {
     }
     if (c[0].nmoves > 0) {
         ir = with_entry_moves(c, ir)
+    }
+    if (shown == 0) {
+        m[0].writes[me] = written_by(c, ir)
+        return
     }
     write_str(w, "(IrFunction ")
     quoted_ref(p, w, c[0].fname)
@@ -3922,6 +4434,97 @@ fn lower_function(p: ptr<P>, w: ptr<Writer>, f: u64, debug: u64) {
     write_str(w, ")\n")
 }
 
+// une fonction du module : son corps récrit une fois pour toutes (while, conditions finies par ||)
+fn prepare(p: ptr<P>, m: ptr<M>, j: u64, f: u64) {
+    m[0].fnode[j] = f
+    m[0].state[j] = 0
+    m[0].writes[j] = POOL_BITS
+    var n: u64 = 0
+    var prm: u64 = get(p, f, 4)
+    while (prm != NIL) {
+        n += 1
+        prm = get(p, prm, 7)
+    }
+    m[0].nparams[j] = n
+    m[0].has_ret[j] = 0
+    if (get(p, f, 3) != NONE) {
+        m[0].has_ret[j] = 1
+    }
+    var body: u64 = front_block(p, get(p, f, 5))
+    var hs: H
+    hs.n = 0
+    body = hoist_block(p, &hs, body)
+    set(p, f, 5, body)                         // la fonction telle que l'IR la voit (returned_names, same_value)
+}
+
+// l'ordre d'abaissement : une fonction après celles qu'elle appelle (sauf récursion)
+fn order_from(p: ptr<P>, m: ptr<M>, j: u64, rank: ptr<u64>) {
+    if (m[0].state[j] != 0) {
+        return
+    }
+    m[0].state[j] = 1
+    order_calls(p, m, get(p, m[0].fnode[j], 5), rank)
+    m[0].state[j] = 2
+    m[0].rank[j] = rank[0]
+    rank[0] += 1
+}
+
+fn order_calls(p: ptr<P>, m: ptr<M>, head: u64, rank: ptr<u64>) {
+    var k: u64 = head
+    while (k != NIL) {
+        var call: u64 = call_of(p, k)
+        if (call != NIL) {
+            var g: u64 = fn_index(m, p, get(p, call, 2))
+            if (g != NONE) {
+                order_from(p, m, g, rank)
+            }
+        }
+        var kd: u64 = get(p, k, 0)
+        if (kd == N_IF || kd == N_LOOP) {
+            order_calls(p, m, get(p, k, 5), rank)
+            order_calls(p, m, get(p, k, 6), rank)
+        }
+        k = get(p, k, 7)
+    }
+}
+
+// les registres qu'un appel à la fonction écrit : ceux qu'elle écrit, ses appels compris, moins
+// ceux qu'elle sauve par push et pop (calls.written_by)
+fn written_by(c: ptr<C>, head: u64) -> u64 {
+    var pushed: u64 = 0
+    var popped: u64 = 0
+    var out: u64 = written_in(c, head, &pushed, &popped)
+    return out & ((pushed & popped) ^ 0xFFFFFFFFFFFFFFFF) & ((1 << R_SP) ^ 0xFFFFFFFFFFFFFFFF)
+}
+
+fn written_in(c: ptr<C>, head: u64, pushed: ptr<u64>, popped: ptr<u64>) -> u64 {
+    var p: ptr<P> = c[0].p
+    var out: u64 = 0
+    var k: u64 = head
+    while (k != NIL) {
+        var kd: u64 = get(p, k, 0)
+        if (kd == I_LOOP) {
+            out = out | written_in(c, get(p, k, 4), pushed, popped)
+        } else if (instr_kind(p, k)) {
+            var o: u64 = get(p, k, 4)
+            if (mnemonic_is(p, k, "call")) {
+                out = out | written(c, fn_index(c[0].m, p, get(p, o, 2)))
+            } else if (o != NIL && get(p, o, 0) == O_REG) {
+                var r: u64 = 1 << get(p, o, 2)
+                if (mnemonic_is(p, k, "push")) {
+                    pushed[0] = pushed[0] | r
+                } else if (mnemonic_is(p, k, "pop")) {
+                    popped[0] = popped[0] | r
+                } else if (!mnemonic_is(p, k, "cmp") && !mnemonic_is(p, k, "test")) {
+                    out = out | r
+                }
+            }
+        }
+        k = get(p, k, 7)
+    }
+    return out
+}
+
 fn main(argc: i32, argv: ptr<ptr<u8>>) -> i32 {
     if (argc < 2) {
         eprint("ir : un fichier\n")
@@ -3948,12 +4551,33 @@ fn main(argc: i32, argv: ptr<ptr<u8>>) -> i32 {
     var w: Writer
     writer_init(&w, 1, out[..])
     var fns: slice<u64> = vec_slice(u64, &p.functions)
+    if (fns.len > 256) {
+        unsupported("plus de 256 fonctions")
+    }
+    var ms: M
+    var m: ptr<M> = &ms
+    m[0].n = fns.len
+    for (var j: u64 = 0; j < fns.len; j += 1) {
+        prepare(&p, m, j, fns[j])
+    }
+    var rank: u64 = 0
+    for (var j: u64 = 0; j < fns.len; j += 1) {
+        order_from(&p, m, j, &rank)
+    }
+    // les appelées d'abord : l'allocation d'une appelante sait ce qu'elles écrivent (sema)
+    for (var r: u64 = 0; r < fns.len; r += 1) {
+        for (var j: u64 = 0; j < fns.len; j += 1) {
+            if (m[0].rank[j] == r) {
+                lower_function(&p, m, j, &w, 0, 0)
+            }
+        }
+    }
     for (var j: u64 = 0; j < fns.len; j += 1) {
         var debug: u64 = 0
         if (argc > 2) {
             debug = 1
         }
-        lower_function(&p, &w, fns[j], debug)
+        lower_function(&p, m, j, &w, 1, debug)
     }
     write_str(&w, "target=\"x86_64\"\n")
     writer_flush(&w)
