@@ -53,7 +53,7 @@ fn string_as_slice(s: ptr<String>) -> slice<u8> {
 
 // De la place pour more octets de plus. 0 : refusé, s intacte.
 fn string_reserve(s: ptr<String>, h: ptr<Heap>, more: u64) -> bool {
-    var v: ptr<Vec<u8>> = ptr<Vec<u8>>(s)            // son seul champ : la même adresse
+    unsafe { var v: ptr<Vec<u8>> = ptr<Vec<u8>>(s) }            // son seul champ : la même adresse
     return tail vec_reserve(u8, v, h, more)
 }
 
@@ -72,7 +72,7 @@ fn string_push(s: ptr<String>, h: ptr<Heap>, c: u8) -> bool {
 
 // text à la fin ; il peut être une tranche de s.
 fn string_append(s: ptr<String>, h: ptr<Heap>, text: slice<u8>) -> bool {
-    var v: ptr<Vec<u8>> = ptr<Vec<u8>>(s)
+    unsafe { var v: ptr<Vec<u8>> = ptr<Vec<u8>>(s) }
     return tail vec_extend(u8, v, h, text)
 }
 

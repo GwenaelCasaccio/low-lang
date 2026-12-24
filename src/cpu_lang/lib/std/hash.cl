@@ -163,15 +163,15 @@ fn hash_bytes(s: slice<u8>) -> u64 {
     var b: u64 = 0
     if (n >= 4) {
         var k: u64 = (n >> 3) << 2      // 0 ou 4 : jusqu'à 7 octets, les mêmes lus deux fois
-        var q: ptr<u32> = ptr<u32>(p)
+        unsafe { var q: ptr<u32> = ptr<u32>(p) }
         a = u64(q[0]) << 32
-        q = ptr<u32>(&p[k])
+        unsafe { q = ptr<u32>(&p[k]) }
         a |= u64(q[0])
         var last: u64 = n - 4
-        q = ptr<u32>(&p[last])
+        unsafe { q = ptr<u32>(&p[last]) }
         b = u64(q[0]) << 32
         last -= k
-        q = ptr<u32>(&p[last])
+        unsafe { q = ptr<u32>(&p[last]) }
         b |= u64(q[0])
     } else {
         if (n != 0) {

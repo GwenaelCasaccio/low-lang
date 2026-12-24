@@ -1008,7 +1008,7 @@ fn _json_unicode(src: ptr<u8>, dst: ptr<u8>) -> (u64, u64) {
             return (0, 0)
         }
         c = ((c - 55296) << 10) + (low - 56320) + 65536
-        var w4: ptr<u32> = ptr<u32>(dst)
+        unsafe { var w4: ptr<u32> = ptr<u32>(dst) }
         w4[0] = u32(2155905264 | (c >> 18) | (c >> 12 & 63) << 8 | (c >> 6 & 63) << 16 | (c & 63) << 24)
         return (12, 4)
     }
@@ -1017,7 +1017,7 @@ fn _json_unicode(src: ptr<u8>, dst: ptr<u8>) -> (u64, u64) {
         return (6, 1)
     }
     // un seul mot écrit : 32 octets au moins suivent dst (la copie par vecteurs les écrit déjà)
-    var w: ptr<u32> = ptr<u32>(dst)
+    unsafe { var w: ptr<u32> = ptr<u32>(dst) }
     if (c < 2048) {
         w[0] = u32(32960 | (c >> 6) | (c & 63) << 8)
         return (6, 2)
@@ -1233,7 +1233,7 @@ fn _json_exact(v: u64, q: i64) -> u64 {
 // true, false ou null en p : son genre, 0 si c'est autre chose
 @inline
 fn _json_word(p: ptr<u8>) -> u64 {
-    var o: ptr<u32> = ptr<u32>(p)
+    unsafe { var o: ptr<u32> = ptr<u32>(p) }
     var w: u32 = o[0]
     unsafe { var four: u8 = _JSON_ENDS[p[4]] }
     unsafe { var five: u8 = _JSON_ENDS[p[5]] }
@@ -1256,7 +1256,7 @@ fn _json_put(src: ptr<u8>, out: ptr<u8>, last: u64, hop: u64) -> u64 {
     if (end == 0) {
         return 0
     }
-    var size: ptr<u32> = ptr<u32>(out)
+    unsafe { var size: ptr<u32> = ptr<u32>(out) }
     size[0] = u32(end - u64(out) - 4)
     unsafe { var zero: ptr<u8> = ptr<u8>(end) }
     zero[0] = 0
@@ -1283,7 +1283,7 @@ fn _json_short(src: ptr<u8>, out: ptr<u8>) -> u64 {
     unsafe { var (q: u64, b: u64) = _json_special(src, &out[4]) }
     if (((q - 1) & b) == 0 && q != 0) {
         var len: u64 = _json_first(q)
-        var size: ptr<u32> = ptr<u32>(out)
+        unsafe { var size: ptr<u32> = ptr<u32>(out) }
         size[0] = u32(len)
         unsafe { out[4 + len] = 0 }
         unsafe { next = u64(&out[5 + len]) }
@@ -2088,7 +2088,7 @@ fn json_text(c: ptr<JsonCursor>) -> JsonStr {
             return r
         }
     }
-    var size: ptr<u32> = ptr<u32>(out)
+    unsafe { var size: ptr<u32> = ptr<u32>(out) }
     unsafe { r.at = &out[4] }
     r.len = u64(size[0])
     unsafe { c[0].out = ptr<u8>(then) }

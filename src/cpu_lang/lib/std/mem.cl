@@ -26,8 +26,8 @@ import std.option
 // lu avant d'écrire : les deux blocs peuvent se chevaucher.
 fn _move_small(dst: ptr<u8>, src: ptr<u8>, n: u64) {
     if (n >= 8) {
-        var s8: ptr<u64> = ptr<u64>(src)
-        var d8: ptr<u64> = ptr<u64>(dst)
+        unsafe { var s8: ptr<u64> = ptr<u64>(src) }
+        unsafe { var d8: ptr<u64> = ptr<u64>(dst) }
         unsafe { var s8z: ptr<u64> = ptr<u64>(u64(src) + n - 8) }
         unsafe { var d8z: ptr<u64> = ptr<u64>(u64(dst) + n - 8) }
         var a8: u64 = s8[0]
@@ -37,8 +37,8 @@ fn _move_small(dst: ptr<u8>, src: ptr<u8>, n: u64) {
         return
     }
     if (n >= 4) {
-        var s4: ptr<u32> = ptr<u32>(src)
-        var d4: ptr<u32> = ptr<u32>(dst)
+        unsafe { var s4: ptr<u32> = ptr<u32>(src) }
+        unsafe { var d4: ptr<u32> = ptr<u32>(dst) }
         unsafe { var s4z: ptr<u32> = ptr<u32>(u64(src) + n - 4) }
         unsafe { var d4z: ptr<u32> = ptr<u32>(u64(dst) + n - 4) }
         var a4: u32 = s4[0]
@@ -72,8 +72,8 @@ fn copy_u8(dst: ptr<u8>, src: ptr<u8>, n: u64) for x86_64 {
     if (n < 16) {
         return tail _move_small(dst, src, n)
     }
-    var s: ptr<f32> = ptr<f32>(src)
-    var d: ptr<f32> = ptr<f32>(dst)
+    unsafe { var s: ptr<f32> = ptr<f32>(src) }
+    unsafe { var d: ptr<f32> = ptr<f32>(dst) }
     unsafe { var shalf: ptr<f32> = ptr<f32>(u64(src) + n - 16) }
     unsafe { var dhalf: ptr<f32> = ptr<f32>(u64(dst) + n - 16) }
     var a: f32x4 = s[0]
@@ -85,8 +85,8 @@ fn copy_u8(dst: ptr<u8>, src: ptr<u8>, n: u64) for x86_64 {
 // 32 à 256 octets, sans boucle : la moitié des vecteurs depuis le début, l'autre depuis la fin ;
 // ils se recouvrent au milieu. Tout est lu avant d'écrire.
 fn _copy_mid(dst: ptr<u8>, src: ptr<u8>, n: u64) for x86_64 {
-    var s: ptr<f32> = ptr<f32>(src)
-    var d: ptr<f32> = ptr<f32>(dst)
+    unsafe { var s: ptr<f32> = ptr<f32>(src) }
+    unsafe { var d: ptr<f32> = ptr<f32>(dst) }
     unsafe { var sz: ptr<f32> = ptr<f32>(u64(src) + n - 128) }  // sz[24] : les 32 derniers octets
     unsafe { var dz: ptr<f32> = ptr<f32>(u64(dst) + n - 128) }
     var a: f32x8 = s[0]
@@ -113,8 +113,8 @@ fn _copy_mid(dst: ptr<u8>, src: ptr<u8>, n: u64) for x86_64 {
 
 @data(n = 4096)
 fn _copy_long(dst: ptr<u8>, src: ptr<u8>, n: u64) for x86_64 {
-    var s: ptr<f32> = ptr<f32>(src)
-    var d: ptr<f32> = ptr<f32>(dst)
+    unsafe { var s: ptr<f32> = ptr<f32>(src) }
+    unsafe { var d: ptr<f32> = ptr<f32>(dst) }
     unsafe { var sz: ptr<f32> = ptr<f32>(u64(src) + n - 32) }
     unsafe { var dz: ptr<f32> = ptr<f32>(u64(dst) + n - 32) }
     var last: f32x8 = sz[0]
@@ -198,8 +198,8 @@ fn _copy_mid(dst: ptr<u8>, src: ptr<u8>, n: u64) for aarch64 {
 // Vers l'arrière, n >= 32 (x86-64) ou 16 (aarch64) : dst est après src et le chevauche
 @data(n = 4096)
 fn _move_back(dst: ptr<u8>, src: ptr<u8>, n: u64) for x86_64 {
-    var s0: ptr<f32> = ptr<f32>(src)
-    var d0: ptr<f32> = ptr<f32>(dst)
+    unsafe { var s0: ptr<f32> = ptr<f32>(src) }
+    unsafe { var d0: ptr<f32> = ptr<f32>(dst) }
     var first: f32x8 = s0[0]
     var odd: u64 = n & 3
     unsafe { var s: ptr<f32> = ptr<f32>(u64(src) + odd) }  // s[n >> 2] : la fin du bloc
@@ -351,21 +351,21 @@ impl Pattern for f64 {
 // n octets, n < 16, un multiple de la taille de l'élément
 fn _fill_small(dst: ptr<u8>, p: u64, n: u64) {
     if (n >= 8) {
-        var d8: ptr<u64> = ptr<u64>(dst)
+        unsafe { var d8: ptr<u64> = ptr<u64>(dst) }
         unsafe { var d8z: ptr<u64> = ptr<u64>(u64(dst) + n - 8) }
         d8[0] = p
         d8z[0] = p
         return
     }
     if (n >= 4) {
-        var d4: ptr<u32> = ptr<u32>(dst)
+        unsafe { var d4: ptr<u32> = ptr<u32>(dst) }
         unsafe { var d4z: ptr<u32> = ptr<u32>(u64(dst) + n - 4) }
         d4[0] = u32(p)
         d4z[0] = u32(p)
         return
     }
     if (n >= 2) {
-        var d2: ptr<u16> = ptr<u16>(dst)
+        unsafe { var d2: ptr<u16> = ptr<u16>(dst) }
         unsafe { var d2z: ptr<u16> = ptr<u16>(u64(dst) + n - 2) }
         d2[0] = u16(p)
         d2z[0] = u16(p)
@@ -389,7 +389,7 @@ fn fill_bytes(dst: ptr<u8>, p: u64, n: u64) for x86_64 {
     if (n < 16) {
         return tail _fill_small(dst, p, n)
     }
-    var d: ptr<u64> = ptr<u64>(dst)
+    unsafe { var d: ptr<u64> = ptr<u64>(dst) }
     unsafe { var e: ptr<u64> = ptr<u64>(u64(dst) + n - 16) }
     d[0] = p
     unsafe { d[1] = p }
@@ -400,7 +400,7 @@ fn fill_bytes(dst: ptr<u8>, p: u64, n: u64) for x86_64 {
 // 32 à 256 octets, sans boucle : depuis le début et depuis la fin, comme _copy_mid
 fn _fill_mid(dst: ptr<u8>, p: u64, n: u64) for x86_64 {
     var v: i64x4 = splat(p)
-    var d: ptr<u64> = ptr<u64>(dst)
+    unsafe { var d: ptr<u64> = ptr<u64>(dst) }
     unsafe { var dz: ptr<u64> = ptr<u64>(u64(dst) + n - 128) }
     d[0] = v
     unsafe { dz[12] = v }
@@ -418,7 +418,7 @@ fn _fill_mid(dst: ptr<u8>, p: u64, n: u64) for x86_64 {
 
 @data(n = 4096)
 fn _fill_long(dst: ptr<u8>, p: u64, n: u64) for x86_64 {
-    var d: ptr<u64> = ptr<u64>(dst)
+    unsafe { var d: ptr<u64> = ptr<u64>(dst) }
     var v: i64x4 = splat(p)
     unsafe { var dz: ptr<u64> = ptr<u64>(u64(dst) + n - 32) }
     var words: u64 = ((n - 1) >> 6) << 3
@@ -443,7 +443,7 @@ fn fill_bytes(dst: ptr<u8>, p: u64, n: u64) for aarch64 {
         return tail _fill_small(dst, p, n)
     }
     var v: i64x2 = splat(p)
-    var d: ptr<u64> = ptr<u64>(dst)
+    unsafe { var d: ptr<u64> = ptr<u64>(dst) }
     unsafe { var dz: ptr<u64> = ptr<u64>(u64(dst) + n - 16) }
     var at: ptr<u64> = d
     var blocks: u64 = (n - 1) >> 5
