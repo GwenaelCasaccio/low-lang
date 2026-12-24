@@ -31,6 +31,7 @@ from cpu_lang import (
     pgo,
     report,
     sema,
+    subset,
     unsafes,
     variants,
 )
@@ -387,6 +388,18 @@ def ast_cmd(file: FileArg) -> None:
         typer.echo(f"{file}:{e.line}:{e.column}: erreur: {e.message}")
         raise typer.Exit(1) from e
     typer.echo(astdump.dump(module), nl=False)
+
+
+@app.command("subset")
+def subset_cmd(file: FileArg) -> None:
+    """Ce que le code du fichier (pas la std qu'il importe) utilise hors de cpu-lang 0, le
+    sous-ensemble gelé du compilateur auto-hébergé (#249) ; code 1 s'il y en a."""
+    found = subset.outside(file.read_text())
+    for o in found:
+        typer.echo(f"{file}:{o}")
+    if found:
+        raise typer.Exit(1)
+    typer.echo(f"✔ {file} : cpu-lang 0")
 
 
 @app.command()
