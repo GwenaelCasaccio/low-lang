@@ -69,6 +69,12 @@ fn calls(p: ptr<u64>, i: u64) -> u64 {
     return p[i] + twice(p[2])
 }
 
+fn passed(p: ptr<u32>, q: ptr<u64>, i: u64) -> u64 {
+    var v: u64 = twice(p[3 * i + 4])
+    var w: u64 = calls(q, v)
+    return i & (i << i) ^ w
+}
+
 fn crowded(p: ptr<u32>, q: ptr<i16>, k: u64) -> u64 {
     var v0: u64 = p[k + 0]
     var v1: u64 = p[k + 1]

@@ -5373,6 +5373,12 @@ fn reg_reads(c: ptr<C>, e: u64) -> u64 {
 // `x = f(a, b)` ou `f(a, b)` : les arguments dans les registres System V (une copie parallèle),
 // call, le résultat depuis rax (exprs.lower_call, _load_register_args)
 fn lower_call(c: ptr<C>, st: u64, call: u64, tv: u64) -> u64 {
+    var out: u64 = lower_call_body(c, st, call, tv)
+    release_index_temps(c)                     // les adresses des arguments : jusqu'après le call
+    return out
+}
+
+fn lower_call_body(c: ptr<C>, st: u64, call: u64, tv: u64) -> u64 {
     var got: u64 = lower_call_in(c, st, call, tv)
     if (c[0].short == 1) {
         c[0].short = 0
