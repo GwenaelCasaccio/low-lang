@@ -29,7 +29,8 @@ const I_LOOP = 204      // a étiquette, c corps
 const O_REG = 210       // a registre (son numéro), b sa vue : 64, 32, 16, 8 ou 9 (ah)
 const O_IMM = 211       // a valeur (complément à deux), b négative
 const O_LABEL = 212     // a étiquette
-const O_MEM = 213       // [base + disp] : a base, b déplacement (complément à deux)
+const O_MEM = 213       // [base + disp] : a base, b déplacement (complément à deux), c 1 : qword
+const I_SLOT = 205       // dans une expression : une variable en mémoire, sa case (a variable)
 const P_NONE = 0xFFFFFFFFFFFFFFFF
 const P_LOOP = 0xFFFFFFFFFFFFFFFE  // -1 : le test d'une boucle
 const SELF = 0xFFFFFFFFFFFFFFFE    // owner : le registre se montre lui-même (rax après un return)
@@ -108,6 +109,12 @@ fn abi_reg(k: u64) -> u64 {
     return hex_digit(order[k])
 }
 
+// les callee-saved, dans l'ordre de l'ABI : rbx rbp r12 r13 r14 r15
+fn callee_reg(k: u64) -> u64 {
+    var order: slice<u8> = "35cdef"
+    return hex_digit(order[k])
+}
+
 fn pool_reg(k: u64) -> u64 {
     var order: slice<u8> = "0126789ab"
     return hex_digit(order[k])
@@ -155,6 +162,27 @@ struct C {
     lk: [u64; 32]
     lend: [u64; 32]
     lnext: [u64; 32]
+    weight: [u64; 64]       // par variable : son usage, 8 ** (profondeur de boucle) par lecture ou écriture
+    held: u64               // les registres gardés libres pour les calculs (sema : la reprise)
+    hungry_on: u64          // 1 : ceux au-delà du premier, seulement là où il le faut (regional)
+    hl: [u64; 64]           // hungry : ligne -> registres qu'elle a manqués
+    hn: [u64; 64]
+    nh: u64
+    greedy: Vec<u64>        // (position, besoin) des instructions qui veulent plus d'un temporaire
+    short: u64              // 1 : l'instruction abaissée a manqué d'un registre (abandonnée)
+    sl: [u64; 256]          // les lignes qui en ont manqué, à cette tentative
+    nsl: u64
+    slot: [u64; 64]         // par variable en mémoire (spill) : son déplacement depuis rsp, NONE sinon
+    saved: u64              // les registres callee-saved pris par des variables (bits)
+    frame: u64              // sub rsp, frame (0 : les variables en mémoire sous rsp, la red zone)
+    abi: [u64; 64]          // par paramètre : son registre d'arrivée (System V)
+    vmoved: [u64; 64]       // 1 : un paramètre copié hors de ce registre à l'entrée, placé comme une variable
+    moves: [u64; 6]         // ces paramètres, dans l'ordre de leurs copies (entry_moves)
+    nmoves: u64
+    debug: u64              // ir FICHIER -v : chaque allocation, sur stderr
+    kept: u64               // allocate : les registres gardés libres partout (bits)
+    regional: [u64; 9]      // ... là où il le faut : le k-ième refusé là où plus de k temporaires
+    nregional: u64
 }
 
 fn unsupported(what: slice<u8>) {
@@ -1008,24 +1036,336 @@ fn returned_names(c: ptr<C>, head: u64) -> u64 {
     return out
 }
 
-fn allocate(c: ptr<C>) {
+// --- les temporaires qu'une instruction peut vouloir (exprs._su, statement_need, temp_need) ---
+
+fn su(p: ptr<P>, e: u64) -> u64 {
+    if (e == NIL) {
+        return 0
+    }
+    if (is_kind(p, e, N_BINOP)) {
+        var rhs: u64 = get(p, e, 5)
+        var a: u64 = su(p, get(p, e, 4))
+        var b: u64 = 0
+        if (!is_kind(p, rhs, N_NAME) && !(is_kind(p, rhs, N_IMM) && fits32(p, rhs))) {
+            b = su(p, rhs)
+        }
+        if (a == b) {
+            return a + 1
+        }
+        if (a > b) {
+            return a
+        }
+        return b
+    }
+    return 1
+}
+
+fn leaf(p: ptr<P>, e: u64) -> bool {
+    return is_kind(p, e, N_NAME) || is_kind(p, e, N_IMM)
+}
+
+fn cond_need(p: ptr<P>, e: u64) -> u64 {
+    var kd: u64 = get(p, e, 0)
+    if (kd == N_COND) {
+        var l: u64 = get(p, e, 4)
+        var r: u64 = get(p, e, 5)
+        if (!leaf(p, l) && !leaf(p, r)) {
+            var a: u64 = su(p, l)
+            var b: u64 = 1 + su(p, r)
+            if (a > b) {
+                return a
+            }
+            return b
+        }
+        if (!leaf(p, l)) {
+            return su(p, l)
+        }
+        if (!leaf(p, r)) {
+            return su(p, r)
+        }
+        return 0
+    }
+    if (kd == N_BOOLOP) {
+        var x: u64 = cond_need(p, get(p, e, 4))
+        var y: u64 = cond_need(p, get(p, e, 5))
+        if (x > y) {
+            return x
+        }
+        return y
+    }
+    return cond_need(p, get(p, e, 4))
+}
+
+fn statement_need(p: ptr<P>, st: u64) -> u64 {
+    var kd: u64 = get(p, st, 0)
+    if (kd == N_ASSIGN) {
+        var value: u64 = get(p, st, 5)
+        var o: slice<u8> = text_of(p, get(p, st, 2))
+        if (is_kind(p, value, N_BINOP)) {
+            if (o.len > 0) {
+                return su(p, value) + 2
+            }
+            return su(p, value) + 1
+        }
+        if (o.len > 0) {
+            return 1
+        }
+        return 0
+    }
+    if (kd == N_VARDECL && get(p, st, 4) != NIL && is_kind(p, get(p, st, 4), N_BINOP)) {
+        return su(p, get(p, st, 4)) + 1
+    }
+    if (kd == N_IF || kd == N_LOOP) {
+        return cond_need(p, get(p, st, 4))
+    }
+    if (kd == N_RETURN && get(p, st, 4) != NIL && is_kind(p, get(p, st, 4), N_BINOP)) {
+        return su(p, get(p, st, 4))
+    }
+    return 0
+}
+
+fn temp_need(p: ptr<P>, head: u64) -> u64 {
+    var most: u64 = 0
+    var k: u64 = head
+    while (k != NIL) {
+        var n: u64 = statement_need(p, k)
+        if (n > most) {
+            most = n
+        }
+        var kd: u64 = get(p, k, 0)
+        if (kd == N_IF || kd == N_LOOP) {
+            n = temp_need(p, get(p, k, 5))
+            if (n > most) {
+                most = n
+            }
+            n = temp_need(p, get(p, k, 6))
+            if (n > most) {
+                most = n
+            }
+        }
+        k = get(p, k, 7)
+    }
+    return most
+}
+
+// l'usage de chaque variable (exprs.usage) : 8 ** (profondeur de boucle) par occurrence
+fn count_names(c: ptr<C>, e: u64, w: u64) {
+    var p: ptr<P> = c[0].p
+    if (e == NIL) {
+        return
+    }
+    var kd: u64 = get(p, e, 0)
+    if (kd == N_NAME) {
+        var v: u64 = vindex(c, get(p, e, 2))
+        if (v != NONE) {
+            c[0].weight[v] += w
+        }
+    } else if (kd == N_BINOP || kd == N_COND || kd == N_BOOLOP) {
+        count_names(c, get(p, e, 4), w)
+        count_names(c, get(p, e, 5), w)
+    } else if (kd == N_NOT) {
+        count_names(c, get(p, e, 4), w)
+    }
+}
+
+fn usage(c: ptr<C>, head: u64, w: u64) {
+    var p: ptr<P> = c[0].p
+    var k: u64 = head
+    while (k != NIL) {
+        var kd: u64 = get(p, k, 0)
+        if (kd == N_ASSIGN) {
+            count_names(c, get(p, k, 4), w)
+            count_names(c, get(p, k, 5), w)
+        } else if (kd == N_VARDECL || kd == N_RETURN) {
+            count_names(c, get(p, k, 4), w)
+        } else if (kd == N_LOOP) {
+            usage(c, get(p, k, 5), w * 8)
+            usage(c, get(p, k, 6), w * 8)
+            count_names(c, get(p, k, 4), w * 8)
+        } else if (kd == N_IF) {
+            count_names(c, get(p, k, 4), w)
+            usage(c, get(p, k, 5), w)
+            usage(c, get(p, k, 6), w)
+        }
+        k = get(p, k, 7)
+    }
+}
+
+fn hungry_of(c: ptr<C>, line: u64) -> u64 {
+    for (var j: u64 = 0; j < c[0].nh; j += 1) {
+        if (c[0].hl[j] == line) {
+            return c[0].hn[j]
+        }
+    }
+    return 0
+}
+
+fn note_hungry(c: ptr<C>, line: u64, n: u64) {
+    for (var j: u64 = 0; j < c[0].nh; j += 1) {
+        if (c[0].hl[j] == line) {
+            if (n > c[0].hn[j]) {
+                c[0].hn[j] = n
+            }
+            return
+        }
+    }
+    if (c[0].nh == 64) {
+        unsupported("plus de 64 lignes à court de registres")
+    }
+    c[0].hl[c[0].nh] = line
+    c[0].hn[c[0].nh] = n
+    c[0].nh += 1
+}
+
+// (position, besoin) des instructions qui veulent plus d'un temporaire (allocate : greedy)
+fn find_greedy(c: ptr<C>, head: u64) {
+    var p: ptr<P> = c[0].p
+    var k: u64 = head
+    while (k != NIL) {
+        var at: u64 = vget(&c[0].pos, k)
+        if (at != NONE) {
+            var n: u64 = statement_need(p, k)
+            var h: u64 = hungry_of(c, get(p, k, 1))
+            if (h > n) {
+                n = h
+            }
+            if (n > 1) {
+                vec_push_or_exit(u64, &c[0].greedy, &p[0].heap, at)
+                vec_push_or_exit(u64, &c[0].greedy, &p[0].heap, n)
+            }
+        }
+        var kd: u64 = get(p, k, 0)
+        if (kd == N_IF || kd == N_LOOP) {
+            find_greedy(c, get(p, k, 5))
+            find_greedy(c, get(p, k, 6))
+        }
+        k = get(p, k, 7)
+    }
+}
+
+// les temporaires voulus à la fois là où v est vivante (allocate : needs_free)
+fn needs_free(c: ptr<C>, v: u64) -> u64 {
+    var most: u64 = 1
+    var s: slice<u64> = vec_slice(u64, &c[0].greedy)
+    for (var j: u64 = 0; j + 1 < s.len; j += 2) {
+        if ((vget(&c[0].taken, s[j]) & (1 << v)) != 0 && s[j + 1] > most) {
+            most = s[j + 1]
+        }
+    }
+    return most
+}
+
+// allocate, puis, si des variables restent en mémoire plus utilisées qu'un paramètre qui garde un
+// registre, encore avec les paramètres hors de leurs registres d'arrivée ; la moins coûteuse
+fn allocate_all(c: ptr<C>) {
+    allocate(c, 0)
+    var most: u64 = 0
+    var spilled: u64 = 0
+    for (var v: u64 = 0; v < c[0].nv; v += 1) {
+        if (c[0].slot[v] != NONE) {
+            spilled += c[0].weight[v]
+            if (c[0].weight[v] > most) {
+                most = c[0].weight[v]
+            }
+        }
+    }
+    if (spilled == 0 && most == 0) {
+        var any: u64 = 0
+        for (var v: u64 = 0; v < c[0].nv; v += 1) {
+            if (c[0].slot[v] != NONE) {
+                any = 1
+            }
+        }
+        if (any == 0) {
+            return
+        }
+    }
+    var least: u64 = NONE
+    for (var v: u64 = 0; v < c[0].nv; v += 1) {
+        if (c[0].vparam[v] == 1 && c[0].vreg[v] != NONE && c[0].weight[v] < least) {
+            least = c[0].weight[v]
+        }
+    }
+    if (least == NONE || most <= least) {
+        return
+    }
+    allocate(c, 1)
+    var again: u64 = 0
+    for (var v: u64 = 0; v < c[0].nv; v += 1) {
+        if (c[0].slot[v] != NONE) {
+            again += c[0].weight[v]
+        }
+    }
+    if (again >= spilled) {
+        allocate(c, 0)
+    }
+}
+
+fn allocate(c: ptr<C>, free_params: u64) {
     var holders: u64 = 0                       // les variables qui ont un registre (bits)
     var nparams: u64 = 0
     var params_regs: u64 = 0
+    c[0].nmoves = 0
     for (var v: u64 = 0; v < c[0].nv; v += 1) {
+        c[0].vmoved[v] = 0
         if (c[0].vparam[v] == 1) {
             if (nparams == 6) {
                 unsupported("plus de six paramètres")
             }
-            c[0].vreg[v] = abi_reg(nparams)
-            params_regs = params_regs | (1 << abi_reg(nparams))
-            holders = holders | (1 << v)
+            c[0].abi[v] = abi_reg(nparams)
             nparams += 1
+            if (free_params == 1) {            // tous copiés à l'entrée, placés comme des variables
+                c[0].vmoved[v] = 1
+                c[0].vreg[v] = NONE
+                c[0].moves[c[0].nmoves] = v
+                c[0].nmoves += 1
+                continue
+            }
+            c[0].vreg[v] = c[0].abi[v]
+            params_regs = params_regs | (1 << c[0].abi[v])
+            holders = holders | (1 << v)
+        }
+    }
+    var held: u64 = c[0].held
+    if (held > 9) {
+        held = 9
+    }
+    if (c[0].held > 1) {
+        // la reprise : les paramètres remplissent les registres qui resteraient libres ; les
+        // moins utilisés quittent leur registre d'arrivée (copiés à l'entrée)
+        var spare: u64 = 0
+        for (var k: u64 = 0; k < NPOOL; k += 1) {
+            if ((params_regs & (1 << pool_reg(k))) == 0) {
+                spare += 1
+            }
+        }
+        var byuse: [u64; 64]
+        var nb: u64 = 0
+        for (var v: u64 = 0; v < c[0].nv; v += 1) {
+            if ((holders & (1 << v)) != 0) {
+                var j: u64 = nb
+                while (j > 0 && c[0].weight[byuse[j - 1]] > c[0].weight[v]) {
+                    byuse[j] = byuse[j - 1]
+                    j -= 1
+                }
+                byuse[j] = v
+                nb += 1
+            }
+        }
+        for (var i: u64 = 0; i < nb && spare < held; i += 1) {
+            var v: u64 = byuse[i]
+            c[0].vmoved[v] = 1
+            c[0].vreg[v] = NONE
+            holders = holders & ((1 << v) ^ 0xFFFFFFFFFFFFFFFF)
+            params_regs = params_regs & ((1 << c[0].abi[v]) ^ 0xFFFFFFFFFFFFFFFF)
+            c[0].moves[c[0].nmoves] = v
+            c[0].nmoves += 1
+            spare += 1
         }
     }
     var wanted: u64 = 0
     for (var v: u64 = 0; v < c[0].nv; v += 1) {
-        if (c[0].vparam[v] == 0) {
+        if (c[0].vparam[v] == 0 || c[0].vmoved[v] == 1) {
             wanted += 1
         }
     }
@@ -1035,24 +1375,177 @@ fn allocate(c: ptr<C>) {
             free += 1
         }
     }
-    var kept: u64 = NONE                       // trop de variables : un registre reste libre pour les calculs
-    if (wanted > free) {
+    var need: u64 = 1
+    if (held > 1) {
+        need = held
+    }
+    var kept: u64 = 0                          // gardés libres partout (bits)
+    c[0].nregional = 0
+    if (wanted > free || (c[0].held > 1 && wanted + need > free)) {
+        var got: u64 = 0
         var k: u64 = NPOOL
-        while (k > 0 && kept == NONE) {
+        var first: u64 = NONE
+        while (k > 0 && got < need) {
             k -= 1
-            if ((params_regs & (1 << pool_reg(k))) == 0) {
-                kept = pool_reg(k)
+            var r: u64 = pool_reg(k)
+            if ((params_regs & (1 << r)) == 0) {
+                if (first == NONE) {
+                    first = r
+                }
+                kept = kept | (1 << r)
+                c[0].regional[got] = r
+                got += 1
             }
         }
+        var s: slice<u64> = vec_slice(u64, &c[0].greedy)
+        if (s.len > 0 && got > 1) {
+            kept = 1 << first
+            for (var j: u64 = 1; j < got; j += 1) {
+                c[0].regional[j - 1] = c[0].regional[j]
+            }
+            c[0].nregional = got - 1
+        }
     }
-    var hints: u64 = returned_names(c, get(c[0].p, c[0].f, 5))
-    for (var n: u64 = 0; n < c[0].nv; n += 1) {   // dans l'ordre des déclarations
-        if (c[0].vparam[n] == 1) {
+    var order: [u64; 64]
+    var n: u64 = 0
+    for (var v: u64 = 0; v < c[0].nv; v += 1) {
+        if (c[0].vparam[v] == 0 || c[0].vmoved[v] == 1) {
+            order[n] = v
+            n += 1
+        }
+    }
+    var pool: [u64; 9]
+    for (var k: u64 = 0; k < NPOOL; k += 1) {
+        pool[k] = pool_reg(k)
+    }
+    for (var v: u64 = 0; v < c[0].nv; v += 1) {
+        c[0].slot[v] = NONE
+    }
+    c[0].saved = 0
+    c[0].frame = 0
+    if (color(c, &order[0], n, kept, holders, &pool[0], NPOOL) == 0) {
+        return
+    }
+    // les plus utilisées d'abord (une lecture dans une boucle pèse plus ; à usage égal, la première déclarée)
+    for (var i: u64 = 1; i < n; i += 1) {
+        var x: u64 = order[i]
+        var j: u64 = i
+        while (j > 0 && c[0].weight[order[j - 1]] < c[0].weight[x]) {
+            order[j] = order[j - 1]
+            j -= 1
+        }
+        order[j] = x
+    }
+    if (color(c, &order[0], n, kept, holders, &pool[0], NPOOL) == 0) {
+        return
+    }
+    // les autres : un registre callee-saved si elles servent dans une boucle (un push et un pop par
+    // appel, au lieu d'accès mémoire à chaque tour), sinon la mémoire (allocate : to_callee)
+    var eligible: [u64; 64]
+    var ne: u64 = 0
+    for (var i: u64 = 0; i < n; i += 1) {
+        if (c[0].vreg[order[i]] == NONE && c[0].weight[order[i]] >= 8) {
+            eligible[ne] = order[i]
+            ne += 1
+        }
+    }
+    var callee: [u64; 6]
+    callee[0] = 3                              // rbx rbp r12 r13 r14 r15
+    callee[1] = 5
+    callee[2] = 12
+    callee[3] = 13
+    callee[4] = 14
+    callee[5] = 15
+    if (ne > 0) {
+        color(c, &eligible[0], ne, 0, 0, &callee[0], 6)
+    }
+    // une copie d'une variable mise dans un registre callee-saved : ce registre, s'il est libre pour elle
+    for (var i: u64 = 0; i < n; i += 1) {
+        var x: u64 = order[i]
+        if (c[0].vreg[x] == NONE || !in_pool(c[0].vreg[x])) {
             continue
         }
-        var forbid: u64 = 0
-        if (kept != NONE) {
-            forbid = 1 << kept
+        var last: u64 = NONE
+        var all: u64 = 0
+        copy_of(c, get(c[0].p, c[0].f, 5), x, &last, &all)
+        if (last == NONE || c[0].vreg[last] == NONE || in_pool(c[0].vreg[last])) {
+            continue
+        }
+        var src: u64 = c[0].vreg[last]
+        var put: u64 = 0                       // last a pris src à ce tour (got_saved), pas avant
+        for (var j: u64 = 0; j < ne; j += 1) {
+            if (eligible[j] == last) {
+                put = 1
+            }
+        }
+        if (put == 0 || !same_value(c, x, last)) {
+            continue
+        }
+        var clash: u64 = 0
+        for (var o: u64 = 0; o < c[0].nv; o += 1) {
+            if (o != x && o != last && c[0].vreg[o] == src && overlap(c, o, x)) {
+                clash = 1
+            }
+        }
+        if (clash == 0) {
+            c[0].vreg[x] = src
+        }
+    }
+    var end: u64 = 0
+    for (var v: u64 = 0; v < c[0].nv; v += 1) {
+        if (c[0].vparam[v] == 1 && c[0].vmoved[v] == 0) {
+            continue
+        }
+        if (c[0].vreg[v] == NONE) {
+            c[0].slot[v] = end                 // dans l'ordre des déclarations
+            end += 8
+        } else if (!in_pool(c[0].vreg[v])) {
+            c[0].saved = c[0].saved | (1 << c[0].vreg[v])
+        }
+    }
+    if (end > 128) {                           // au-delà de la red zone : un cadre, rsp aligné sur 16 aux appels
+        var pushed: u64 = 0
+        for (var k: u64 = 0; k < 6; k += 1) {
+            if ((c[0].saved & (1 << callee_reg(k))) != 0) {
+                pushed += 8
+            }
+        }
+        c[0].frame = end + (8 - (end + pushed) % 16) % 16
+    }
+    for (var v: u64 = 0; v < c[0].nv; v += 1) {
+        if (c[0].slot[v] != NONE && c[0].frame == 0) {
+            c[0].slot[v] = 0 - (c[0].slot[v] + 8)   // [rsp - 8], [rsp - 16]...
+        }
+    }
+}
+
+fn reg_in(regs: ptr<u64>, n: u64, r: u64) -> bool {
+    for (var k: u64 = 0; k < n; k += 1) {
+        if (regs[k] == r) {
+            return 1
+        }
+    }
+    return 0
+}
+
+// chaque variable de order reçoit un registre qu'aucune variable qui la chevauche ne tient ; un
+// registre encore jamais pris d'abord (allocate : color). Rend le nombre de celles qui n'en ont pas.
+fn color(c: ptr<C>, order: ptr<u64>, n: u64, kept: u64, start: u64, regs: ptr<u64>, nregs: u64) -> u64 {
+    var nregional: u64 = c[0].nregional
+    var holders: u64 = start
+    var failed: u64 = 0
+    var hints: u64 = returned_names(c, get(c[0].p, c[0].f, 5))
+    for (var i: u64 = 0; i < n; i += 1) {
+        c[0].vreg[order[i]] = NONE
+    }
+    for (var i: u64 = 0; i < n; i += 1) {
+        var v: u64 = order[i]
+        var forbid: u64 = kept
+        if (nregional > 0) {
+            var nf: u64 = needs_free(c, v)
+            for (var j: u64 = 0; j + 1 < nf && j < nregional; j += 1) {
+                forbid = forbid | (1 << c[0].regional[j])
+            }
         }
         var used: u64 = 0
         for (var o: u64 = 0; o < c[0].nv; o += 1) {
@@ -1060,52 +1553,54 @@ fn allocate(c: ptr<C>) {
                 continue
             }
             used = used | (1 << c[0].vreg[o])
-            if (overlap(c, o, n)) {
+            if (overlap(c, o, v)) {
                 forbid = forbid | (1 << c[0].vreg[o])
             }
         }
         var hint: u64 = NONE
-        if ((hints & (1 << n)) != 0) {
+        if ((hints & (1 << v)) != 0) {
             hint = R_AX
         }
-        var srcs: u64 = sources_of(c, n)
+        var srcs: u64 = sources_of(c, v)
         if (srcs != 0) {                       // une copie : le registre d'une source qui ne la chevauche pas
             for (var o: u64 = 0; o < c[0].nv; o += 1) {
-                if ((holders & (1 << o)) != 0 && (srcs & (1 << o)) != 0 && !overlap(c, o, n)) {
+                if ((holders & (1 << o)) != 0 && (srcs & (1 << o)) != 0 && !overlap(c, o, v)) {
                     hint = c[0].vreg[o]
                     break
                 }
             }
         } else {                               // la source d'une copie déjà placée : le même registre
             for (var o: u64 = 0; o < c[0].nv; o += 1) {
-                if ((holders & (1 << o)) != 0 && (sources_of(c, o) & (1 << n)) != 0 && in_pool(c[0].vreg[o])) {
+                if ((holders & (1 << o)) != 0 && (sources_of(c, o) & (1 << v)) != 0 && reg_in(regs, nregs, c[0].vreg[o]) && (kept & (1 << c[0].vreg[o])) == 0) {
                     hint = c[0].vreg[o]
                     break
                 }
             }
         }
         var reg: u64 = NONE
-        if (hint != NONE && in_pool(hint) && (forbid & (1 << hint)) == 0) {
+        if (hint != NONE && reg_in(regs, nregs, hint) && (forbid & (1 << hint)) == 0) {
             reg = hint
         }
-        for (var k: u64 = 0; k < NPOOL && reg == NONE; k += 1) {
-            var r: u64 = pool_reg(k)
+        for (var k: u64 = 0; k < nregs && reg == NONE; k += 1) {
+            var r: u64 = regs[k]
             if ((forbid & (1 << r)) == 0 && (used & (1 << r)) == 0) {
                 reg = r
             }
         }
-        for (var k: u64 = 0; k < NPOOL && reg == NONE; k += 1) {
-            var r: u64 = pool_reg(k)
+        for (var k: u64 = 0; k < nregs && reg == NONE; k += 1) {
+            var r: u64 = regs[k]
             if ((forbid & (1 << r)) == 0) {
                 reg = r
             }
         }
         if (reg == NONE) {
-            unsupported("une variable sans registre (spill)")
+            failed += 1
+            continue
         }
-        c[0].vreg[n] = reg
-        holders = holders | (1 << n)
+        c[0].vreg[v] = reg
+        holders = holders | (1 << v)
     }
+    return failed
 }
 
 fn in_pool(r: u64) -> bool {
@@ -1188,6 +1683,19 @@ fn put_side(p: ptr<P>, e: u64, outer: slice<u8>, right: u64) {
 
 fn put_expr(p: ptr<P>, e: u64) {
     var kd: u64 = get(p, e, 0)
+    if (kd == I_SLOT) {                        // qword [rsp - 8], comme str(s.Mem)
+        put_str(p, "qword [rsp")
+        var d: u64 = get(p, e, 3)
+        if ((d >> 63) == 1) {
+            put_str(p, " - ")
+            put_number(p, 0 - d)
+        } else if (d != 0) {
+            put_str(p, " + ")
+            put_number(p, d)
+        }
+        put_byte(p, ']')
+        return
+    }
     if (kd == N_NAME) {
         put_ref(p, get(p, e, 2))
         return
@@ -1288,9 +1796,16 @@ fn put_operand(c: ptr<C>, o: u64) {
     var r: u64 = get(p, o, 2)
     var who: u64 = c[0].owner[r]
     if (kd == O_MEM) {
+        if (get(p, o, 4) == 1) {
+            put_str(p, "qword ")
+        }
         put_byte(p, '[')
         put_operand(c, reg_op(p, r, 64))
         var d: u64 = get(p, o, 3)
+        if (d == 0 && get(p, o, 4) == 1) {
+            put_byte(p, ']')
+            return
+        }
         if ((d >> 63) == 1) {
             put_str(p, " - ")
             put_number(p, 0 - d)
@@ -1377,6 +1892,9 @@ fn dead_here(c: ptr<C>) -> u64 {
     var seen: u64 = 0
     var held: u64 = 0
     for (var v: u64 = 0; v < c[0].nv; v += 1) {
+        if (c[0].vreg[v] == NONE) {
+            continue
+        }
         var bit: u64 = 1 << c[0].vreg[v]
         seen = seen | bit
         if (live_here(c, v)) {
@@ -1387,6 +1905,9 @@ fn dead_here(c: ptr<C>) -> u64 {
 }
 
 fn temp(c: ptr<C>) -> u64 {
+    if (c[0].short == 1) {
+        return R_AX
+    }
     var busy: u64 = c[0].reserved | c[0].temps
     for (var r: u64 = 0; r < NREG; r += 1) {
         if (c[0].owner[r] != NONE) {
@@ -1409,11 +1930,24 @@ fn temp(c: ptr<C>) -> u64 {
             return r
         }
     }
-    unsupported("plus de registre libre pour un résultat intermédiaire")
-    return 0
+    shortage(c)
+    return R_AX
+}
+
+// plus de registre libre pour un résultat intermédiaire : l'instruction est abandonnée (ses
+// temporaires restent pris), sa ligne notée ; sema recommence avec plus de registres gardés libres
+fn shortage(c: ptr<C>) {
+    if (c[0].short == 0 && c[0].nsl < 256) {
+        c[0].sl[c[0].nsl] = c[0].line
+        c[0].nsl += 1
+    }
+    c[0].short = 1
 }
 
 fn release(c: ptr<C>, r: u64) {
+    if (c[0].short == 1) {
+        return
+    }
     var keep: u64 = (1 << r) ^ 0xFFFFFFFFFFFFFFFF
     c[0].temps = c[0].temps & keep
     c[0].lent = c[0].lent & keep
@@ -1465,10 +1999,43 @@ fn fits32(p: ptr<P>, e: u64) -> bool {
 
 fn int_simple(c: ptr<C>, e: u64) -> bool {
     var p: ptr<P> = c[0].p
-    if (is_kind(p, e, N_NAME)) {
+    if (is_kind(p, e, N_NAME) || is_kind(p, e, I_SLOT)) {
         return 1
     }
     return is_kind(p, e, N_IMM) && fits32(p, e)
+}
+
+// qword [rsp + disp] : la case d'une variable en mémoire
+fn slot_op(c: ptr<C>, v: u64) -> u64 {
+    return node(c[0].p, O_MEM, 0, 4, c[0].slot[v], 1, 0, 0)
+}
+
+// e, ses variables en mémoire remplacées par leur case (sema._Fn.unspill)
+fn unspill(c: ptr<C>, e: u64) -> u64 {
+    var p: ptr<P> = c[0].p
+    if (e == NIL) {
+        return NIL
+    }
+    var kd: u64 = get(p, e, 0)
+    if (kd == N_NAME) {
+        var v: u64 = var_of(c, e)
+        if (c[0].slot[v] != NONE) {
+            if (c[0].vflag[v] == 1) {
+                unsupported("un drapeau u8 en mémoire")
+            }
+            return node(p, I_SLOT, 0, v, c[0].slot[v], 0, 0, 0)
+        }
+        return e
+    }
+    if (kd == N_BINOP) {
+        var l: u64 = unspill(c, get(p, e, 4))
+        var r: u64 = unspill(c, get(p, e, 5))
+        if (l == get(p, e, 4) && r == get(p, e, 5)) {
+            return e
+        }
+        return node(p, N_BINOP, get(p, e, 1), get(p, e, 2), get(p, e, 3), l, r, get(p, e, 6))
+    }
+    return e
 }
 
 fn operand(c: ptr<C>, e: u64) -> u64 {
@@ -1478,6 +2045,9 @@ fn operand(c: ptr<C>, e: u64) -> u64 {
     }
     if (is_kind(p, e, N_IMM)) {
         return imm_op(p, get(p, e, 2), get(p, e, 3))
+    }
+    if (is_kind(p, e, I_SLOT)) {
+        return slot_op(c, get(p, e, 2))
     }
     unsupported("un opérande hors du premier jalon")
     return 0
@@ -1501,6 +2071,9 @@ fn log2_of(p: ptr<P>, e: u64) -> u64 {
 }
 
 fn gen_int(c: ptr<C>, e: u64, t: u64) {
+    if (c[0].short == 1) {                 // abandonnée : rien de plus
+        return
+    }
     var p: ptr<P> = c[0].p
     var kd: u64 = get(p, e, 0)
     if (kd == N_BINOP) {
@@ -1514,7 +2087,7 @@ fn gen_int(c: ptr<C>, e: u64, t: u64) {
     if (kd == N_NAME && reg_of(c, e) == t) {
         return
     }
-    if (kd == N_NAME || kd == N_IMM) {
+    if (kd == N_NAME || kd == N_IMM || kd == I_SLOT) {
         emit2(c, "mov", reg_op(p, t, 64), operand(c, e))
         return
     }
@@ -1522,6 +2095,9 @@ fn gen_int(c: ptr<C>, e: u64, t: u64) {
 }
 
 fn int_apply(c: ptr<C>, op: u64, t: u64, rhs: u64) {
+    if (c[0].short == 1) {                 // abandonnée : rien de plus
+        return
+    }
     var p: ptr<P> = c[0].p
     var o: slice<u8> = text_of(p, op)
     var mnemonic: slice<u8> = "add"
@@ -1664,6 +2240,9 @@ fn turning(p: ptr<P>, e: u64) -> bool {
 }
 
 fn int_binop(c: ptr<C>, e: u64, t: u64) {
+    if (c[0].short == 1) {                 // abandonnée : rien de plus
+        return
+    }
     var p: ptr<P> = c[0].p
     var op: slice<u8> = text_of(p, get(p, e, 2))
     var lhs: u64 = get(p, e, 4)
@@ -1762,7 +2341,9 @@ fn focus(c: ptr<C>, e: u64) {
     var kd: u64 = get(p, e, 0)
     if (kd == N_NAME) {
         var v: u64 = var_of(c, e)
-        c[0].owner[c[0].vreg[v]] = v
+        if (c[0].vreg[v] != NONE) {
+            c[0].owner[c[0].vreg[v]] = v
+        }
         return
     }
     if (kd == N_BINOP || kd == N_COND || kd == N_BOOLOP) {
@@ -1955,6 +2536,8 @@ fn cond_jumps(c: ptr<C>, e: u64, target: u64, when: u64, text: u64, skip: u64) -
         }
         c[0].out = NIL
         c[0].line = get(p, e, 1)
+        var ul: u64 = unspill(c, lhs)          // les variables en mémoire : lues dans leur case
+        var ur: u64 = unspill(c, rhs)
         var tl: u64 = NONE
         var tr: u64 = NONE
         var lop: u64 = NIL
@@ -1967,7 +2550,7 @@ fn cond_jumps(c: ptr<C>, e: u64, target: u64, when: u64, text: u64, skip: u64) -
             // (p7 >> p6) * x < (1 << 40) : l'expression d'abord (comparée à 0, pour son texte), puis la constante
             c[0].origin = cond_text(p, lhs, op, imm_node(p, 0, 0))
             tl = temp(c)
-            gen_int(c, lhs, tl)
+            gen_int(c, ul, tl)
             lop = reg_op(p, tl, 64)
             tr = temp(c)
             rop = imm_op(p, get(p, rhs, 2), get(p, rhs, 3))
@@ -1996,22 +2579,43 @@ fn cond_jumps(c: ptr<C>, e: u64, target: u64, when: u64, text: u64, skip: u64) -
             // un côté qui est une expression : calculé dans un temporaire, au moment du test
             if (tl == NONE && !side_ok(p, lhs)) {
                 tl = temp(c)
-                gen_int(c, lhs, tl)
+                gen_int(c, ul, tl)
             }
             if (tr == NONE && !side_ok(p, rhs)) {
                 tr = temp(c)
-                gen_int(c, rhs, tr)
+                gen_int(c, ur, tr)
             }
             if (tl != NONE) {
                 lop = reg_op(p, tl, 64)
             } else {
-                lop = operand(c, lhs)
+                lop = operand(c, ul)
             }
             if (tr != NONE) {
                 rop = reg_op(p, tr, 64)
             } else {
-                rop = operand(c, rhs)
+                rop = operand(c, ur)
             }
+        }
+        if (tl == NONE && tr == NONE && is_kind(p, ul, I_SLOT) && is_kind(p, ur, I_SLOT)) {
+            // x86 compare une seule case mémoire : la première dans un registre (sema._Fn.compare)
+            var ld: u64 = temp(c)
+            if (c[0].short == 1) {
+                unsupported("deux opérandes en mémoire et plus de registre pour en charger un")
+            }
+            release(c, ld)
+            var mld: u64 = mark(p)
+            var ldn: slice<u8> = reg64(ld)
+            put_str(p, "mov ")
+            put_str(p, ldn)
+            put_str(p, ", ")
+            put_expr(p, ul)
+            var ld_text: u64 = since(p, mld)
+            var ld_ops: u64 = reg_op(p, ld, 64)
+            set(p, ld_ops, 7, lop)
+            c[0].out = append(p, c[0].out, node(p, I_INSTR, get(p, e, 1), word_ref(p, "mov"), ld_text, ld_ops, NONE, P_NONE))
+            tl = ld
+            lop = reg_op(p, ld, 64)
+            c[0].temps = c[0].temps | (1 << ld)    // rendu juste après le cmp, comme les autres
         }
         out = c[0].out
         var m: u64 = mark(p)                   // cmp : les opérandes tels qu'écrits, un temporaire par son registre
@@ -2020,14 +2624,14 @@ fn cond_jumps(c: ptr<C>, e: u64, target: u64, when: u64, text: u64, skip: u64) -
             var ln64: slice<u8> = reg64(tl)
             put_str(p, ln64)
         } else {
-            put_expr(p, lhs)
+            put_expr(p, ul)
         }
         put_str(p, ", ")
         if (tr != NONE) {
             var rn64: slice<u8> = reg64(tr)
             put_str(p, rn64)
         } else {
-            put_expr(p, rhs)
+            put_expr(p, ur)
         }
         var ops: u64 = lop
         set(p, ops, 7, rop)
@@ -2038,6 +2642,10 @@ fn cond_jumps(c: ptr<C>, e: u64, target: u64, when: u64, text: u64, skip: u64) -
         }
         if (tr != NONE) {
             release(c, tr)
+        }
+        if (c[0].short == 1) {                 // le côté n'a pas pu se calculer : ni cmp ni saut
+            c[0].short = 0
+            return NIL
         }
         if (!flags_set(p, out, lop, rop)) {
             out = append(p, out, cmp)
@@ -2236,6 +2844,15 @@ fn lower_break(c: ptr<C>, st: u64) -> u64 {
 }
 
 fn lower_assign(c: ptr<C>, st: u64, target: u64, op: u64, value: u64) -> u64 {
+    var got: u64 = lower_assign_in(c, st, target, op, value)
+    if (c[0].short == 1) {
+        c[0].short = 0
+        return NIL
+    }
+    return got
+}
+
+fn lower_assign_in(c: ptr<C>, st: u64, target: u64, op: u64, value: u64) -> u64 {
     var p: ptr<P> = c[0].p
     c[0].out = NIL
     c[0].line = get(p, st, 1)
@@ -2246,6 +2863,41 @@ fn lower_assign(c: ptr<C>, st: u64, target: u64, op: u64, value: u64) -> u64 {
         e = node(p, N_BINOP, 0, op, 0, target, value, 0)
     }
     var tv: u64 = var_of(c, target)
+    if (c[0].slot[tv] != NONE) {               // en mémoire : un store (exprs.Lowerer.store)
+        if (c[0].vflag[tv] == 1) {
+            unsupported("un drapeau u8 en mémoire")
+        }
+        var mem: u64 = slot_op(c, tv)
+        var rhs: u64 = unspill(c, value)
+        var direct: u64 = 0
+        if (is_kind(p, rhs, N_NAME) || (is_kind(p, rhs, N_IMM) && fits32(p, rhs))) {
+            direct = 1
+        }
+        var m: slice<u8> = "mov"
+        if (word_is(o, "+")) {
+            m = "add"
+        } else if (word_is(o, "-")) {
+            m = "sub"
+        } else if (word_is(o, "&")) {
+            m = "and"
+        } else if (word_is(o, "|")) {
+            m = "or"
+        } else if (word_is(o, "^")) {
+            m = "xor"
+        } else if (o.len > 0) {
+            direct = 0
+        }
+        if (direct == 1) {
+            emit2(c, m, mem, operand(c, rhs))
+            return c[0].out
+        }
+        var tmp: u64 = temp(c)
+        gen_int(c, unspill(c, e), tmp)
+        emit2(c, "mov", slot_op(c, tv), reg_op(p, tmp, 64))
+        release(c, tmp)
+        return c[0].out
+    }
+    e = unspill(c, e)
     if (c[0].vflag[tv] == 1) {                 // un u8 (exprs.Lowerer.gen_typed)
         var t: u64 = c[0].vreg[tv]
         if (is_kind(p, e, N_IMM) && get(p, e, 2) != 0 && get(p, e, 3) == 0) {
@@ -2291,9 +2943,13 @@ fn lower_return(c: ptr<C>, st: u64) -> u64 {
             busy = 1
             c[0].temps = c[0].temps | 1
         }
-        gen_int(c, value, R_AX)
+        gen_int(c, unspill(c, value), R_AX)
         if (busy == 1) {
             c[0].temps = c[0].temps & 0xFFFFFFFFFFFFFFFE
+        }
+        if (c[0].short == 1) {
+            c[0].short = 0
+            return NIL
         }
     }
     emit(c, "ret", NIL)
@@ -2319,7 +2975,9 @@ fn lower_block(c: ptr<C>, head: u64) -> u64 {
         var got: u64 = NIL
         if (kd == N_VARDECL) {
             var v: u64 = vindex(c, get(p, k, 2))
-            c[0].owner[c[0].vreg[v]] = v          // declare : la variable prend son registre
+            if (c[0].vreg[v] != NONE) {
+                c[0].owner[c[0].vreg[v]] = v      // declare : la variable prend son registre
+            }
             if (get(p, k, 4) != NIL) {
                 var name: u64 = node(p, N_NAME, get(p, k, 1), get(p, k, 2), 0, 0, 0, 0)
                 got = lower_assign(c, k, name, word_ref(p, ""), get(p, k, 4))
@@ -2669,6 +3327,9 @@ fn dump_operand(p: ptr<P>, w: ptr<Writer>, o: u64) {
             write_str(w, " disp=")
             signed_out(w, get(p, o, 3))
         }
+        if (get(p, o, 4) == 1) {
+            write_str(w, " size=\"qword\"")
+        }
     }
     write_byte(w, ')')
 }
@@ -2775,13 +3436,308 @@ fn ends(p: ptr<P>, head: u64) -> bool {
     return last != NIL && get(p, last, 0) == N_RETURN
 }
 
-fn lower_function(p: ptr<P>, w: ptr<Writer>, f: u64) {
+// --- le cadre et les registres sauvegardés (sema._with_frame, _with_saved) ---
+
+fn frame_instr(c: ptr<C>, m: slice<u8>) -> u64 {
+    var p: ptr<P> = c[0].p
+    var mt: u64 = mark(p)
+    put_str(p, m)
+    put_str(p, " rsp, ")
+    put_number(p, c[0].frame)
+    var text: u64 = since(p, mt)
+    var mo: u64 = mark(p)
+    put_str(p, "cadre de pile: ")
+    put_number(p, c[0].frame)
+    put_str(p, " o pour les variables en mémoire")
+    var origin: u64 = since(p, mo)
+    var ops: u64 = reg_op(p, 4, 64)
+    set(p, ops, 7, imm_op(p, c[0].frame, 0))
+    return node(p, I_INSTR, get(p, c[0].f, 1), word_ref(p, m), text, ops, origin, P_NONE)
+}
+
+fn save_instr(c: ptr<C>, m: slice<u8>, r: u64) -> u64 {
+    var p: ptr<P> = c[0].p
+    var who: u64 = NONE
+    for (var v: u64 = 0; v < c[0].nv; v += 1) {
+        if (c[0].vreg[v] == r) {
+            who = v
+        }
+    }
+    var rn: slice<u8> = reg64(r)
+    var mt: u64 = mark(p)
+    put_str(p, m)
+    put_byte(p, ' ')
+    put_str(p, rn)
+    var text: u64 = since(p, mt)
+    var mo: u64 = mark(p)
+    put_str(p, rn)
+    put_str(p, " est callee-saved (ABI System V), pris par '")
+    put_ref(p, c[0].vname[who])
+    put_str(p, "': sauvegardé à l'entrée")
+    var origin: u64 = since(p, mo)
+    return node(p, I_INSTR, get(p, c[0].f, 1), word_ref(p, m), text, reg_op(p, r, 64), origin, P_NONE)
+}
+
+fn is_ret(p: ptr<P>, n: u64) -> bool {
+    if (get(p, n, 0) != I_INSTR) {
+        return 0
+    }
+    var m: slice<u8> = text_of(p, get(p, n, 2))
+    return word_is(m, "ret")
+}
+
+// what = 0 : add rsp avant chaque ret ; 1 : les pop, dans l'ordre inverse
+fn before_rets(c: ptr<C>, head: u64, what: u64) -> u64 {
+    var p: ptr<P> = c[0].p
+    var out: u64 = NIL
+    var k: u64 = head
+    while (k != NIL) {
+        var nxt: u64 = get(p, k, 7)
+        set(p, k, 7, NIL)
+        if (get(p, k, 0) == I_LOOP) {
+            set(p, k, 4, before_rets(c, get(p, k, 4), what))
+        } else if (is_ret(p, k)) {
+            if (what == 0) {
+                out = append(p, out, frame_instr(c, "add"))
+            } else {
+                var j: u64 = 6
+                while (j > 0) {
+                    j -= 1
+                    if ((c[0].saved & (1 << callee_reg(j))) != 0) {
+                        out = append(p, out, save_instr(c, "pop", callee_reg(j)))
+                    }
+                }
+            }
+        }
+        out = append(p, out, k)
+        k = nxt
+    }
+    return out
+}
+
+// les paramètres copiés hors de leur registre d'arrivée, après le prologue ; les copies ont lieu
+// à la fois : l'une attend qu'aucune autre à faire ne lise sa destination, un cycle se casse par
+// un xchg (sema._with_entry_moves, _parallel)
+fn with_entry_moves(c: ptr<C>, body: u64) -> u64 {
+    var p: ptr<P> = c[0].p
+    var dst: [u64; 6]                          // la destination : un registre, ou NONE (la mémoire)
+    var src: [u64; 6]
+    var who: [u64; 6]
+    var n: u64 = c[0].nmoves
+    for (var i: u64 = 0; i < n; i += 1) {
+        var v: u64 = c[0].moves[i]
+        who[i] = v
+        dst[i] = c[0].vreg[v]
+        src[i] = c[0].abi[v]
+    }
+    var moves: u64 = NIL
+    var done: u64 = 0                          // bits des copies faites
+    while (done != (1 << n) - 1) {
+        var ready: u64 = NONE
+        for (var i: u64 = 0; i < n && ready == NONE; i += 1) {
+            if ((done & (1 << i)) != 0) {
+                continue
+            }
+            var free: u64 = 1
+            if (dst[i] != NONE) {
+                for (var j: u64 = 0; j < n; j += 1) {
+                    if (j != i && (done & (1 << j)) == 0 && src[j] == dst[i]) {
+                        free = 0
+                    }
+                }
+            }
+            if (free == 1) {
+                ready = i
+            }
+        }
+        if (ready != NONE) {
+            moves = append(p, moves, entry_move(c, who[ready], dst[ready], src[ready], 0))
+            done = done | (1 << ready)
+            continue
+        }
+        var m: u64 = 0                         // un cycle : xchg, puis qui lisait sa destination lit sa source
+        while ((done & (1 << m)) != 0) {
+            m += 1
+        }
+        moves = append(p, moves, entry_move(c, who[m], dst[m], src[m], 1))
+        done = done | (1 << m)
+        for (var j: u64 = 0; j < n; j += 1) {
+            if ((done & (1 << j)) == 0 && src[j] == dst[m]) {
+                src[j] = src[m]
+            }
+        }
+        for (var j: u64 = 0; j < n; j += 1) {
+            if ((done & (1 << j)) == 0 && dst[j] == src[j]) {
+                done = done | (1 << j)     // déjà en place
+            }
+        }
+    }
+    var skip: u64 = 0
+    for (var k: u64 = 0; k < 6; k += 1) {
+        if ((c[0].saved & (1 << callee_reg(k))) != 0) {
+            skip += 1
+        }
+    }
+    if (c[0].frame != 0) {
+        skip += 1
+    }
+    if (skip == 0) {
+        return append(p, moves, body)
+    }
+    var last: u64 = body
+    for (var k: u64 = 1; k < skip; k += 1) {
+        last = get(p, last, 7)
+    }
+    var after: u64 = get(p, last, 7)
+    set(p, last, 7, NIL)
+    return append(p, append(p, body, moves), after)
+}
+
+fn entry_move(c: ptr<C>, v: u64, d: u64, s: u64, swap: u64) -> u64 {
+    var p: ptr<P> = c[0].p
+    var sn: slice<u8> = reg64(s)
+    var mt: u64 = mark(p)
+    var ops: u64 = NIL
+    if (swap == 1) {
+        var dn: slice<u8> = reg64(d)
+        put_str(p, "xchg ")
+        put_str(p, dn)
+        put_str(p, ", ")
+        put_str(p, sn)
+    } else {
+        put_str(p, "mov ")
+        put_ref(p, c[0].vname[v])
+        put_str(p, ", ")
+        put_str(p, sn)
+    }
+    var text: u64 = since(p, mt)
+    if (d == NONE) {
+        ops = slot_op(c, v)
+    } else {
+        ops = reg_op(p, d, 64)
+    }
+    set(p, ops, 7, reg_op(p, s, 64))
+    var mo: u64 = mark(p)
+    put_str(p, "'")
+    put_ref(p, c[0].vname[v])
+    put_str(p, "' : copié hors de ")
+    var an: slice<u8> = reg64(c[0].abi[v])
+    put_str(p, an)
+    put_str(p, ", écrit plus loin (appel ou div)")
+    var origin: u64 = since(p, mo)
+    var m: slice<u8> = "mov"
+    if (swap == 1) {
+        m = "xchg"
+    }
+    return node(p, I_INSTR, get(p, c[0].f, 1), word_ref(p, m), text, ops, origin, P_NONE)
+}
+
+fn with_frame(c: ptr<C>, body: u64) -> u64 {
+    var rest: u64 = before_rets(c, body, 0)
+    return append(c[0].p, frame_instr(c, "sub"), rest)
+}
+
+fn with_saved(c: ptr<C>, body: u64) -> u64 {
+    var p: ptr<P> = c[0].p
+    var rest: u64 = before_rets(c, body, 1)
+    var pushes: u64 = NIL
+    for (var k: u64 = 0; k < 6; k += 1) {
+        if ((c[0].saved & (1 << callee_reg(k))) != 0) {
+            pushes = append(p, pushes, save_instr(c, "push", callee_reg(k)))
+        }
+    }
+    return append(p, pushes, rest)
+}
+
+fn debug_alloc(c: ptr<C>) {
+    var p: ptr<P> = c[0].p
+    var m: u64 = mark(p)
+    put_str(p, "held=")
+    put_number(p, c[0].held)
+    put_str(p, " regional=")
+    put_number(p, c[0].hungry_on)
+    put_str(p, " :")
+    for (var v: u64 = 0; v < c[0].nv; v += 1) {
+        put_byte(p, ' ')
+        put_ref(p, c[0].vname[v])
+        put_byte(p, '=')
+        if (c[0].vreg[v] != NONE) {
+            var rn: slice<u8> = reg64(c[0].vreg[v])
+            put_str(p, rn)
+        } else {
+            put_str(p, "mem")
+        }
+        put_byte(p, '/')
+        put_number(p, c[0].weight[v])
+    }
+    put_byte(p, '\n')
+    var s: slice<u8> = text_of(p, since(p, m))
+    eprint(s)
+}
+
+// une tentative : les registres, avec held gardés libres, puis l'abaissement (sema.lower_function)
+fn attempt(c: ptr<C>, body: u64, held: u64, regional: u64) -> u64 {
+    var p: ptr<P> = c[0].p
+    var f: u64 = c[0].f
+    c[0].held = held
+    c[0].hungry_on = regional
+    c[0].greedy.len = 0
+    if (held > 1 && regional == 1) {
+        find_greedy(c, body)
+    }
+    allocate_all(c)
+    if (c[0].debug == 1) {
+        debug_alloc(c)
+    }
+    c[0].reserved = 0
+    for (var r: u64 = 0; r < NREG; r += 1) {
+        c[0].owner[r] = NONE
+    }
+    for (var v: u64 = 0; v < c[0].nv; v += 1) {
+        if (c[0].vreg[v] == NONE) {
+            continue
+        }
+        if (c[0].vparam[v] == 0 || c[0].vmoved[v] == 1) {
+            c[0].reserved = c[0].reserved | (1 << c[0].vreg[v])
+        }
+        if (c[0].vparam[v] == 1) {
+            c[0].owner[c[0].vreg[v]] = v
+        }
+    }
+    c[0].temps = 0
+    c[0].lent = 0
+    c[0].if_count = 0
+    c[0].loop_count = 0
+    c[0].depth = 0
+    c[0].short = 0
+    c[0].nsl = 0
+    var ir: u64 = lower_block(c, body)
+    if (!ends(p, body)) {
+        if (c[0].has_ret == 1) {
+            unsupported("une fonction qui rend un u64 sans return à la fin")
+        }
+        var end: u64 = get(p, f, 1)
+        var k: u64 = body
+        while (k != NIL) {
+            if (get(p, k, 1) > end) {
+                end = get(p, k, 1)
+            }
+            k = get(p, k, 7)
+        }
+        var implicit: u64 = node(p, I_INSTR, end, word_ref(p, "ret"), word_ref(p, "ret"), NIL, word_ref(p, "fin de la fonction: ret implicite"), P_NONE)
+        ir = append(p, ir, implicit)
+    }
+    return ir
+}
+
+fn lower_function(p: ptr<P>, w: ptr<Writer>, f: u64, debug: u64) {
     var cs: C
     var c: ptr<C> = &cs
     c[0].p = p
     c[0].f = f
     c[0].nv = 0
     c[0].fname = get(p, f, 2)
+    c[0].debug = debug
     if (!plain_attrs(p, get(p, f, 6))) {
         unsupported("une fonction avec des attributs")
     }
@@ -2803,6 +3759,7 @@ fn lower_function(p: ptr<P>, w: ptr<Writer>, f: u64) {
     var hs: H
     hs.n = 0
     body = hoist_block(p, &hs, body)
+    set(p, f, 5, body)                         // la fonction telle que l'IR la voit (returned_names, same_value)
     collect(c, body)
     vec_init(u64, &c[0].pos)
     vec_init(u64, &c[0].loop_end)
@@ -2825,47 +3782,67 @@ fn lower_function(p: ptr<P>, w: ptr<Writer>, f: u64) {
     var start: u64 = flow(c, body, NONE, NONE, NONE)
     edge(c, 0, start)
     liveness(c)
-    allocate(c)
-    c[0].reserved = 0
-    for (var r: u64 = 0; r < NREG; r += 1) {
-        c[0].owner[r] = NONE
-    }
     for (var v: u64 = 0; v < c[0].nv; v += 1) {
-        if (c[0].vparam[v] == 0) {
-            c[0].reserved = c[0].reserved | (1 << c[0].vreg[v])
-        } else {
-            c[0].owner[c[0].vreg[v]] = v
+        c[0].weight[v] = 0
+    }
+    usage(c, body, 1)
+    vec_init(u64, &c[0].greedy)
+    c[0].nh = 0
+    // sema : une première fois avec un registre gardé libre ; si des calculs en manquent, encore,
+    // avec autant que les expressions en veulent, seulement autour des instructions qui en ont besoin
+    var ir: u64 = attempt(c, body, 1, 0)
+    var first: u64 = temp_need(p, body)
+    if (first < 2) {
+        first = 2
+    }
+    if (first > 4) {
+        first = 4
+    }
+    var held: u64 = first
+    var regional: u64 = 1
+    while (c[0].nsl > 0 && held <= 9) {
+        if (held > first && regional == 1) {
+            for (var j: u64 = 0; j < c[0].nsl; j += 1) {
+                note_hungry(c, c[0].sl[j], held)
+            }
+        }
+        ir = attempt(c, body, held, regional)
+        held += 1
+        if (held > 9 && regional == 1 && c[0].nsl > 0) {
+            regional = 0
+            held = first
         }
     }
-    c[0].temps = 0
-    c[0].lent = 0
-    c[0].if_count = 0
-    c[0].loop_count = 0
-    c[0].depth = 0
-    var ir: u64 = lower_block(c, body)
-    if (!ends(p, body)) {
-        if (c[0].has_ret == 1) {
-            unsupported("une fonction qui rend un u64 sans return à la fin")
-        }
-        var end: u64 = get(p, f, 1)
-        var k: u64 = body
-        while (k != NIL) {
-            if (get(p, k, 1) > end) {
-                end = get(p, k, 1)
-            }
-            k = get(p, k, 7)
-        }
-        var implicit: u64 = node(p, I_INSTR, end, word_ref(p, "ret"), word_ref(p, "ret"), NIL, word_ref(p, "fin de la fonction: ret implicite"), P_NONE)
-        ir = append(p, ir, implicit)
+    if (c[0].nsl > 0) {
+        unsupported("plus de registre libre pour un résultat intermédiaire")
     }
     ir = fold_copies(p, ir)
+    if (c[0].frame != 0) {
+        ir = with_frame(c, ir)
+    }
+    if (c[0].saved != 0) {
+        ir = with_saved(c, ir)
+    }
+    if (c[0].nmoves > 0) {
+        ir = with_entry_moves(c, ir)
+    }
     write_str(w, "(IrFunction ")
     quoted_ref(p, w, c[0].fname)
     write_byte(w, ' ')
     write_u64(w, get(p, f, 1))
     var np: u64 = 0
-    for (var v: u64 = 0; v < c[0].nv; v += 1) {
-        if (c[0].vparam[v] == 1) {
+    for (var pass: u64 = 0; pass < 2; pass += 1) {      // ceux en registre, puis ceux en mémoire
+        for (var v: u64 = 0; v < c[0].nv; v += 1) {
+            if (c[0].vparam[v] == 0) {
+                continue
+            }
+            var in_reg: u64 = 0
+            if (c[0].vreg[v] != NONE) {
+                in_reg = 1
+            }
+            if (in_reg == pass) {
+                continue
+            }
             if (np == 0) {
                 write_str(w, " [")
             } else {
@@ -2875,8 +3852,21 @@ fn lower_function(p: ptr<P>, w: ptr<Writer>, f: u64) {
             write_byte(w, '[')
             quoted_ref(p, w, c[0].vname[v])
             write_byte(w, ' ')
-            var rn: slice<u8> = reg64(c[0].vreg[v])
-            quoted_str(w, rn)
+            if (pass == 0) {
+                var rn: slice<u8> = reg64(c[0].vreg[v])
+                quoted_str(w, rn)
+            } else {
+                write_str(w, "\"qword [rsp")
+                var d: u64 = c[0].slot[v]
+                if ((d >> 63) == 1) {
+                    write_str(w, " - ")
+                    write_u64(w, 0 - d)
+                } else if (d != 0) {
+                    write_str(w, " + ")
+                    write_u64(w, d)
+                }
+                write_str(w, "]\"")
+            }
             write_byte(w, ']')
         }
     }
@@ -2887,7 +3877,47 @@ fn lower_function(p: ptr<P>, w: ptr<Writer>, f: u64) {
         write_str(w, " ret=")
         quoted_ref(p, w, ret)
     }
-    write_str(w, " stack=(Frame [] 0 []) body=")
+    write_str(w, " stack=(Frame [")
+    var ns: u64 = 0
+    for (var k: u64 = 0; k < 6; k += 1) {
+        if ((c[0].saved & (1 << callee_reg(k))) != 0) {
+            if (ns > 0) {
+                write_byte(w, ' ')
+            }
+            ns += 1
+            var sn: slice<u8> = reg64(callee_reg(k))
+            quoted_str(w, sn)
+        }
+    }
+    write_str(w, "] ")
+    write_u64(w, c[0].frame)
+    write_str(w, " [")
+    var byd: [u64; 64]                         // par déplacement croissant (sema._frame)
+    var nslot: u64 = 0
+    for (var v: u64 = 0; v < c[0].nv; v += 1) {
+        if (c[0].slot[v] != NONE) {
+            var j: u64 = nslot
+            var key: u64 = c[0].slot[v] ^ 0x8000000000000000
+            while (j > 0 && (c[0].slot[byd[j - 1]] ^ 0x8000000000000000) > key) {
+                byd[j] = byd[j - 1]
+                j -= 1
+            }
+            byd[j] = v
+            nslot += 1
+        }
+    }
+    for (var i: u64 = 0; i < nslot; i += 1) {
+        var sv: u64 = byd[i]
+        if (i > 0) {
+            write_byte(w, ' ')
+        }
+        write_str(w, "(StackSlot ")
+        quoted_ref(p, w, c[0].vname[sv])
+        write_byte(w, ' ')
+        signed_out(w, c[0].slot[sv])
+        write_str(w, " 8 \"spill\" \"u64\")")
+    }
+    write_str(w, "]) body=")
     dump_nodes(p, w, ir)
     write_str(w, ")\n")
 }
@@ -2919,7 +3949,11 @@ fn main(argc: i32, argv: ptr<ptr<u8>>) -> i32 {
     writer_init(&w, 1, out[..])
     var fns: slice<u64> = vec_slice(u64, &p.functions)
     for (var j: u64 = 0; j < fns.len; j += 1) {
-        lower_function(&p, &w, fns[j])
+        var debug: u64 = 0
+        if (argc > 2) {
+            debug = 1
+        }
+        lower_function(&p, &w, fns[j], debug)
     }
     write_str(&w, "target=\"x86_64\"\n")
     writer_flush(&w)
