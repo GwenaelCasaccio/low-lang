@@ -35,6 +35,7 @@ BEYOND = [
         "locks.cl",
         "reductions.cl",
         "asm.cl",
+        "flow.cl",
     )
 ]
 needs_cc = pytest.mark.skipif(shutil.which("cc") is None, reason="cc absent")
@@ -76,6 +77,9 @@ def test_the_parser_in_cpu_lang_gives_the_same_tree(tmp_path: Path, target: str)
     (acc#r names), select(c, x, y);
     asm.cl: instructions (a name, then operands or the line end: the mnemonic in lower case), labels,
     memory operands [a + i*8 - 16] with a size, read and written;
+    flow.cl: closures |x, y| [k] e, refined params a: ptr<T> { a.len >= n }, @expect before a reduction,
+    async fn and await, @vectorize, on stack arrays, comptime assert, labels and goto, gen fn, yield,
+    for (x in g());
     std/file.cl: @safety(ptr), ?ptr<u8>, unsafe { s } on
     one line (read before the grammar: first in unsafe_blocks). edges.cl: (x + 1) < y, else if,
     x >> 3 << 1, >>=, signed, q[1].b[2], s[x..],
