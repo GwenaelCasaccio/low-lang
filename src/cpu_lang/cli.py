@@ -20,7 +20,21 @@ from cpu_lang import advise as advise_mod
 from cpu_lang import against as against_mod
 from cpu_lang import bench as bench_mod
 from cpu_lang import calibrate as calibrate_mod
-from cpu_lang import codegen, equivalence, expand, mca, nolibc, optproof, parser, pgo, report, sema, unsafes, variants
+from cpu_lang import (
+    codegen,
+    equivalence,
+    expand,
+    lexemes,
+    mca,
+    nolibc,
+    optproof,
+    parser,
+    pgo,
+    report,
+    sema,
+    unsafes,
+    variants,
+)
 from cpu_lang import profile as profile_mod
 from cpu_lang.ir import IrFunction, IrLoop, Level, Program
 from cpu_lang.modules import LIB
@@ -360,6 +374,18 @@ def expand_cmd(
                 console.print(Text("   identique à la couche précédente", style="dim"))
                 continue
             console.print(Text("\n".join(layer.lines)), highlight=False)
+
+
+@app.command()
+def lex(file: FileArg) -> None:
+    """Les lexèmes du fichier, un par ligne (ligne:colonne GENRE texte) : le flux que le lexeur
+    auto-hébergé bootstrap/lex.cl doit donner octet pour octet (#247)."""
+    try:
+        found = lexemes.lexemes(file.read_text())
+    except lexemes.LexError as e:
+        console.print(f"[red]{file}:{e}[/red]")
+        raise typer.Exit(1) from e
+    typer.echo("".join(f"{x}\n" for x in found), nl=False)
 
 
 @app.command()

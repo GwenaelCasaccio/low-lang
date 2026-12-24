@@ -8182,6 +8182,42 @@ echo 'kernel.perf_event_paranoid = 2' | sudo tee /etc/sysctl.d/60-perf.conf
 sudo sysctl --system
 ```
 
+### Bootstrap : le compilateur en cpu-lang
+
+L'épique #246 réécrit le compilateur en cpu-lang. Le compilateur Python sert d'oracle bit à
+bit pendant la transition. Première pièce, le lexeur (#247) : `bootstrap/lex.cl`, construit
+sans la libc, donne le flux de `cpu-lang lex FICHIER` (src/cpu_lang/lexemes.py) octet pour
+octet, sur les exemples, la std et lui-même, en x86-64 comme en aarch64.
+
+```
+cpu-lang lex examples/cat.cl | head -3       # ligne:colonne GENRE texte
+1:1 NL \n
+11:1 NAME import
+11:8 NAME std
+```
+
+Les lexèmes sont atomiques et sans contexte :
+- `NAME` comprend les mots-clés ;
+- `INT` couvre l'hexadécimal, le décimal et les caractères `'a'` ;
+- `FLOAT` est écrit sans son signe ;
+- `STRING` garde son texte tel qu'écrit ;
+- `OP` est l'opérateur le plus long, mais `>` est toujours seul : `ptr<ptr<u8>>` ferme deux types,
+  et le parser lit `>` `>` collés comme un décalage ;
+- `NL` est une suite de fins de ligne, commentaires compris.
+
+Le lexeur contextuel de lark fabrique, lui, des lexèmes composites pour son LALR (`nom[`,
+`ptr<u64>(`, `-1.5`, `@cold`), dont le genre dépend de l'état du parser. Le test vérifie que
+chacun d'eux est exactement une suite de lexèmes atomiques : les deux découpent le texte aux
+mêmes endroits.
+
+Sur le corpus (926 Ko, 211 000 lexèmes), `lex` met 0,02 s, `lexemes.py` 0,31 s, et le seul
+lexeur de lark 0,69 s. Ce qui a manqué au langage :
+- une expression booléenne dans un `return` ;
+- un appel ou un indice après `&&` ou `||` dans une condition : on calcule avant, par `peek`
+  qui rend 0 au-delà de la fin ;
+- une boucle qui finit par un `||` ;
+- une variable redéclarée dans un autre bloc, puisqu'une variable vaut pour toute la fonction.
+
 ## Développement
 
 ```sh
@@ -8225,6 +8261,7 @@ src/cpu_lang/
 
 ## Feuille de route
 
+- [x] Bootstrap : le lexeur en cpu-lang (`bootstrap/lex.cl`), même flux que `cpu-lang lex` (#247)
 - [x] Charger les coûts depuis uops.info au lieu de la table manuelle
 - [x] Validation PMU : harnais de bench épinglé sur un P-core, comparaison simulé / mesuré
 - [x] Second avis llvm-mca
