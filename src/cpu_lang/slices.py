@@ -247,6 +247,7 @@ class _Fn:
     invariant: dict[int, list[s.Cond]] = field(default_factory=dict)  # a while (id) -> true at each test of it
     dead: set[int] = field(default_factory=set)
     hoisting: list[_Hoisting] = field(default_factory=list)  # the loops around, innermost last
+    held: int = 0  # the slices held for a call (#722): __s<line>_<k>
     refined_vars: dict[str, tuple[s.Cond, ...]] = field(default_factory=dict)  # var k: { k < n } (#677)
     result: str | None = None  # -> r: { r < a.len }: r (#677)
     fresh: dict[str, str] = field(default_factory=dict)  # a call's result named in a proof -> its type
@@ -426,6 +427,8 @@ class _Fn:
 
     def statement(self, st: s.Stmt) -> list[s.Stmt]:
         line = getattr(st, "line", self.f.line)
+        if (held := self.held_slices(st, line)) is not None:  # write_str(&w, name(k)): name(k) first (#722)
+            return [x for one in held for x in self.statement(one)]
         if isinstance(st, s.BoundsMode):
             if st.mode == "end":
                 self.modes.pop()
@@ -1475,6 +1478,42 @@ class _Fn:
 
     def receive(self, name: str, call: s.Expr, line: int) -> s.Assign:
         return s.Assign(s.Values((s.Name(ptr_name(name)), s.Name(len_name(name)))), "", self.expr(call, line), line)
+
+    def held_slices(self, st: s.Stmt, line: int) -> list[s.Stmt] | None:
+        """A statement whose call takes, for a slice<T> parameter, the slice another call returns:
+        that call first, into its variable, `var __s<line>_<k>: slice<T> = name(k)`, then the
+        statement with the variable (#722). None when there is none."""
+        match st:
+            case s.CallStmt(call=s.FnCall() as call):
+                where = "call"
+            case s.VarDecl(init=s.FnCall() as call):
+                where = "init"
+            case s.Assign(value=s.FnCall() as call) | s.Return(value=s.FnCall() as call):
+                where = "value"
+            case _:
+                return None
+        callee = self.sigs.get(call.fn)
+        if callee is None or not _takes_slices(callee) or len(call.args) != len(callee.params):
+            return None
+        decls: list[s.Stmt] = []
+        args: list[s.Expr] = []
+        for param, a in zip(callee.params, call.args, strict=True):
+            if elem(param.kind) is not None and self.returns_slice(a):
+                assert isinstance(a, s.FnCall)
+                name = f"__s{line}_{self.held}"
+                self.held += 1
+                ret = self.sigs[a.fn].ret
+                assert ret is not None
+                self.kinds[name] = ret
+                self.slices[name] = elem(ret) or ""
+                decls.append(s.VarDecl(name, ret, line, init=a))
+                args.append(s.Name(name))
+            else:
+                args.append(a)
+        if not decls:
+            return None
+        made: dict[str, Any] = {where: replace(call, args=tuple(args))}
+        return [*decls, replace(st, **made)]
 
     def returns_slice(self, e: Any) -> bool:
         if not isinstance(e, s.FnCall) or e.fn == "slice":

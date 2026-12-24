@@ -104,7 +104,7 @@ trusted_attr: "@trusted" "(" STRING ")" _NL
 // @opt(sroa(it), try(licm)): passes run on the function, on the loop that follows or on the block
 // opt(...) { }, in the order written; nothing else runs them (opt.py)
 opt_attr: "@opt" "(" opt_pass ("," opt_pass)* ")" _NL
-_OPT.2: /opt(?=[ \t]*\()/  // a variable may be called opt
+_OPT.2: /opt(?=[ \t]*\((?:[^()\n]|\((?:[^()\n]|\((?:[^()\n]|\([^()\n]*\))*\))*\))*\)[ \t]*\{)/  // opt(...) { only, parentheses nested 4 deep: a function may be called opt (#722)
 opt_pass: NAME ("(" opt_arg ("," opt_arg)* ")")?
         | _REQUIRE "(" contract ("," contract)* ")" -> opt_require  // require(cycles_per_iter <= 2.5), optrequire.py
 _REQUIRE.2: /require(?=[ \t]*\()/
@@ -230,7 +230,7 @@ spawn_opt: NAME "=" expr  // stack = 65536 (#190), pin = pcore(2) (#191)
 
 // while (c) { ... }: tested first; for (init; c; step) { ... }
 while_stmt: expect* "while" "(" _test ")" block _NL
-cfor_stmt: expect* "for" "(" simple ";" bcond ";" simple ")" block _NL
+cfor_stmt: expect* "for" "(" [simple] ";" bcond ";" [simple] ")" block _NL   // for (; c; ) too (#722)
 ?simple: lvalue "=" expr                     -> assign
        | lvalue AUGOP expr                   -> aug_assign
        | "var" NAME ":" kind ["in" NAME] "=" expr -> var_decl
@@ -430,7 +430,7 @@ mem: [SIZE ["ptr"]] "[" mem_term (ADDOP mem_term)* "]"
          | NAME         -> mname
          | INT          -> mint
 
-SIZE.2: /(byte|word|dword|qword|xmmword|ymmword|zmmword)(?![A-Za-z0-9_])/  // whole words: `bytes` is a name
+SIZE.2: /(byte|word|dword|qword|xmmword|ymmword|zmmword)(?=[ \t]+(ptr(?![A-Za-z0-9_])|\[))/  // before ` ptr` or ` [` only: `word`, `word[j]` elsewhere are names (#722)
 CMPOP: "<=" | ">=" | "==" | "!=" | "<" | ">"
 ADDOP: "+" | "-"
 DOTDOT.3: ".."  // a[..hi], 0..n: never the start of a name (.L1)
