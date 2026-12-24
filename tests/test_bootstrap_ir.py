@@ -88,7 +88,10 @@ def test_the_ir_in_cpu_lang_is_python_s(tmp_path: Path, target: str) -> None:
     division results; imports.cl: modules read from the directory of the file that imports them
     (mods/), one reached by two paths read once, their functions and globals merged after the file's,
     then only what the file reaches kept (modules.reached), a global only their tests name left out,
-    module="..." on what comes from a module."""
+    module="..." on what comes from a module; structs.cl: struct fields reached through a ptr<S>, laid
+    out like C (each aligned on its size), p[i].f read and written at base + i * size + offset (lea then
+    *8 on x86-64; add with lsl or madd through x16 on aarch64, the address kept for the next statement
+    when the size is a power of 2), a displacement too large in a register."""
     runner = _build(tmp_path, target)
     for path in FILES:
         got = subprocess.run([*runner, str(path)], capture_output=True, check=False, timeout=60)

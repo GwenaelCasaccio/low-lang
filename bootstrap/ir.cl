@@ -13,7 +13,8 @@
 //
 // Premier jalon : des fonctions sur des u64 : paramètres, variables, + - * / % & | ^ << >>,
 // if / else, while, for, break, continue, return (@expect, @data), les const entières, les
-// globales u64 / i64 ([rip + nom], adrp + :lo12:), les imports (modules.resolve, reached), les appels aux fonctions du module ; sur x86-64
+// globales u64 / i64 ([rip + nom], adrp + :lo12:), les imports (modules.resolve, reached), les
+// champs p[i].f d'un ptr<S> (struct de champs entiers ou pointeurs), les appels aux fonctions du module ; sur x86-64
 // (sema, exprs.Lowerer) et sur aarch64 (aarch64.lower, homes.assign) ; tous les entiers
 // (u8..u64, i8..i64) et leurs conversions, et les pointeurs p[i], sur les deux cibles
 // (exprs.Lowerer.index_mem : indices affines, éléments étroits, comparés en place ; aarch64.address).
@@ -255,6 +256,11 @@ struct C {
     a64: u64                // 1 : la cible aarch64 (aarch64.lower)
     afree: [u64; 8]         // aarch64 : les temporaires libres (x9..x15), le premier pris d'abord
     nafree: u64
+    akb: [u64; 8]           // les adresses gardées (base + i << k) : base, indice, pas, registre
+    aki: [u64; 8]
+    aks: [u64; 8]
+    akr: [u64; 8]
+    nak: u64
     asaved: [u64; 10]       // les callee-saved pris (x19...), dans l'ordre
     nasaved: u64
     aslots: u64             // les cases du cadre
@@ -1126,6 +1132,68 @@ fn kind_bits(p: ptr<P>, kind: u64) -> u64 {
 }
 
 // la largeur d'un entier (8 à 64), d'un pointeur (64), 0 pour un autre type
+// --- les structs (exprs.layout_structs : chaque champ aligné sur sa taille, comme en C) ----------
+
+fn struct_named(p: ptr<P>, name: u64) -> u64 {
+    if (name == NONE) {
+        return NONE
+    }
+    var ss: slice<u64> = vec_slice(u64, &p[0].structs)
+    for (var j: u64 = 0; j < ss.len; j += 1) {
+        if (same_text(p, get(p, ss[j], 2), name)) {
+            return ss[j]
+        }
+    }
+    return NONE
+}
+
+// les octets d'un champ : un entier ou un pointeur (une struct, un tableau, un flottant : refusés)
+fn field_size(p: ptr<P>, kind: u64) -> u64 {
+    var b: u64 = int_bits(p, kind)
+    if (b == 0) {
+        unsupported("un champ de struct hors des entiers et des pointeurs")
+    }
+    return b >> 3
+}
+
+// le type du champ name de st, son déplacement dans off ; name NONE : NONE, et la taille de st
+fn field_of(p: ptr<P>, st: u64, name: u64, off: ptr<u64>) -> u64 {
+    var o: u64 = 0
+    var align: u64 = 1
+    var f: u64 = get(p, st, 4)
+    while (f != NIL) {
+        var sz: u64 = field_size(p, get(p, f, 3))
+        o = (o + sz - 1) & (0 - sz)            // les tailles sont des puissances de 2
+        if (name != NONE && same_text(p, get(p, f, 2), name)) {
+            off[0] = o
+            return get(p, f, 3)
+        }
+        o += sz
+        if (sz > align) {
+            align = sz
+        }
+        f = get(p, f, 7)
+    }
+    off[0] = (o + align - 1) & (0 - align)
+    return NONE
+}
+
+fn struct_size(p: ptr<P>, st: u64) -> u64 {
+    var size: u64 = 0
+    field_of(p, st, NONE, &size)
+    return size
+}
+
+// le type d'un champ de ptr<S>, NONE si S n'est pas une struct ou n'a pas ce champ
+fn field_kind(p: ptr<P>, pkind: u64, name: u64) -> u64 {
+    var st: u64 = struct_named(p, ptr_elem(p, pkind))
+    if (st == NONE) {
+        return NONE
+    }
+    var off: u64 = 0
+    return field_of(p, st, name, &off)
+}
+
 fn int_bits(p: ptr<P>, kind: u64) -> u64 {
     if (kind == NONE) {
         return 0
@@ -1229,6 +1297,14 @@ fn param_kind(p: ptr<P>, m: ptr<M>, name: u64, k: u64) -> u64 {
     return NONE
 }
 
+// Kinds.of_field : le type de p[i].f, celui de kind_of sinon
+fn kind_of_field(p: ptr<P>, h: ptr<H>, e: u64) -> u64 {
+    if (is_kind(p, e, N_INDEX) && get(p, e, 3) != NONE) {
+        return field_kind(p, kind_of_name(p, h, get(p, e, 2)), get(p, e, 3))
+    }
+    return kind_of(p, h, e)
+}
+
 fn kind_of(p: ptr<P>, h: ptr<H>, e: u64) -> u64 {
     var kd: u64 = get(p, e, 0)
     if (kd == N_NAME) {
@@ -1244,7 +1320,7 @@ fn kind_of(p: ptr<P>, h: ptr<H>, e: u64) -> u64 {
     if (kd == N_CONVERT) {
         return get(p, e, 2)
     }
-    if (kd == N_INDEX) {                       // l'élément d'un ptr<T>
+    if (kd == N_INDEX) {                       // l'élément d'un ptr<T> (un champ : of_field seulement)
         if (get(p, e, 3) != NONE) {
             return NONE
         }
@@ -1347,7 +1423,7 @@ fn hoist_expr(p: ptr<P>, h: ptr<H>, e: u64, line: u64, top: u64, want: u64, pre:
 fn hoist_index(p: ptr<P>, h: ptr<H>, e: u64, line: u64, pre: ptr<u64>) -> u64 {
     var nw: u64 = hoist_expr(p, h, get(p, e, 4), line, 0, NONE, pre)
     if (!affine_ok(p, nw)) {
-        var kind: u64 = kind_of(p, h, nw)
+        var kind: u64 = kind_of_field(p, h, nw)
         if (kind == NONE) {
             kind = word_ref(p, "u64")
         }
@@ -1615,7 +1691,7 @@ fn hoist_block(p: ptr<P>, h: ptr<H>, head: u64) -> u64 {
                     set(p, k, 4, hoist_expr(p, h, target, line, 0, NONE, &pre))
                 }
                 if (is_kind(p, target, N_NAME) || elem == 1) {
-                    held = kind_of(p, h, target)
+                    held = kind_of_field(p, h, target)
                 }
                 set(p, k, 5, hoist_expr(p, h, get(p, k, 5), line, top, held, &pre))
             }
@@ -1744,7 +1820,7 @@ fn reads(c: ptr<C>, e: u64) -> u64 {
     }
     if (kd == N_INDEX) {                       // la base, puis l'indice (exprs._names)
         var bv: u64 = vindex(c, get(p, e, 2))
-        if (bv == NONE || get(p, e, 3) != NONE) {
+        if (bv == NONE) {
             unsupported("un accès p[i] hors d'une variable ptr<entier>")
         }
         return (1 << bv) | reads(c, get(p, e, 4))
@@ -3227,6 +3303,10 @@ fn put_expr(p: ptr<P>, e: u64) {
         put_byte(p, '[')
         put_expr(p, get(p, e, 4))
         put_byte(p, ']')
+        if (get(p, e, 3) != NONE) {            // p[i].champ
+            put_byte(p, '.')
+            put_ref(p, get(p, e, 3))
+        }
         return
     }
     if (kd == N_NOT) {
@@ -3902,25 +3982,48 @@ fn x_indexed(c: ptr<C>, e: u64) -> u64 {
     return e
 }
 
-// T de base[i], base : ptr<T> avec T un entier (exprs.element)
-fn index_elem(c: ptr<C>, e: u64) -> u64 {
+// T de base[i] (base : ptr<T>, T un entier), ou du champ de base[i].f (base : ptr<S>), le pas
+// d'un élément et le déplacement du champ (exprs.element, aarch64.place_of)
+fn index_place(c: ptr<C>, e: u64, stride: ptr<u64>, off: ptr<u64>) -> u64 {
     var p: ptr<P> = c[0].p
     var bv: u64 = vindex(c, get(p, e, 2))
-    if (bv == NONE || get(p, e, 3) != NONE) {
+    if (bv == NONE) {
         unsupported("un accès p[i] hors d'une variable ptr<entier>")
     }
     var elem: u64 = ptr_elem(p, c[0].vkind[bv])
+    off[0] = 0
+    stride[0] = 0
+    if (get(p, e, 3) != NONE) {
+        var st: u64 = struct_named(p, elem)
+        if (st == NONE) {
+            unsupported("un champ d'autre chose qu'une struct")
+        }
+        elem = field_of(p, st, get(p, e, 3), off)
+        if (elem == NONE) {
+            unsupported("un champ inconnu ou dans une struct intérieure")
+        }
+        stride[0] = struct_size(p, st)
+    } else if (elem != NONE) {
+        stride[0] = int_bits(p, elem) >> 3
+    }
     if (elem == NONE || int_bits(p, elem) == 0 || ptr_elem(p, elem) != NONE) {
         unsupported("un accès p[i] hors d'une variable ptr<entier>")
     }
     return elem
 }
 
+fn index_elem(c: ptr<C>, e: u64) -> u64 {
+    var stride: u64 = 0
+    var off: u64 = 0
+    return index_place(c, e, &stride, &off)
+}
+
 // `a[i + 8]` avec a: ptr<u32> -> `dword [a + i*4 + 32]` (exprs.Lowerer.index_mem)
 fn index_mem(c: ptr<C>, e: u64) -> u64 {
     var p: ptr<P> = c[0].p
-    var elem: u64 = index_elem(c, e)
-    var stride: u64 = int_bits(p, elem) / 8
+    var stride: u64 = 0
+    var off: u64 = 0
+    var elem: u64 = index_place(c, e, &stride, &off)
     var names: [u64; 8]
     var coefs: [u64; 8]
     var nn: u64 = 0
@@ -3957,10 +4060,10 @@ fn index_mem(c: ptr<C>, e: u64) -> u64 {
         }
     }
     var narrow: u64 = NONE
-    if (stride < 8) {
+    if (int_bits(p, elem) < 64) {
         narrow = elem
     }
-    return node(p, I_MEM, 0, base, idx, scale, k * stride, narrow)
+    return node(p, I_MEM, 0, base, idx, scale, k * stride + off, narrow)
 }
 
 // la clé d'un terme déjà calculé dans l'instruction (scaled), NONE sinon
@@ -7600,6 +7703,7 @@ fn a_label(c: ptr<C>, what: slice<u8>) -> u64 {
 }
 
 fn a_place(c: ptr<C>, l: u64) {
+    a_forget(c, NONE)
     c[0].out = append(c[0].p, c[0].out, ir_label(c, l))
 }
 
@@ -7918,6 +8022,7 @@ fn a_still_read(c: ptr<C>, args: u64, from: u64, r: u64) -> bool {
 // variable lue plus loin attend dans un temporaire (_Fn.call) ; puis bl
 fn a_call(c: ptr<C>, call: u64) {
     var p: ptr<P> = c[0].p
+    a_forget(c, NONE)
     var args: u64 = get(p, call, 4)
     var pend_dest: [u64; 8]
     var pend_val: [u64; 8]
@@ -8875,35 +8980,91 @@ fn a_stmt_text(p: ptr<P>, st: u64) -> u64 {
 // held[0], held[1] : la base et l'indice, à rendre après l'accès
 fn a_address(c: ptr<C>, idx: u64, held: ptr<u64>) -> u64 {
     var p: ptr<P> = c[0].p
-    var size: u64 = int_bits(p, index_elem(c, idx)) / 8
+    var size: u64 = 0                          // le pas d'un élément
+    var offset: u64 = 0                        // le déplacement du champ
+    var kind: u64 = index_place(c, idx, &size, &offset)
+    var access: u64 = int_bits(p, kind) >> 3   // les octets lus ou écrits là
     var bn: u64 = node(p, N_NAME, get(p, idx, 1), get(p, idx, 2), 0, 0, 0, 0)
     var base: u64 = a_value(c, bn, a_u64(c), NONE)
     held[0] = base
     held[1] = A_ZR
+    held[2] = A_ZR
     var ix: u64 = get(p, idx, 4)
     if (is_kind(p, ix, N_IMM)) {
         var v: u64 = get(p, ix, 2)
         if (get(p, ix, 3) != 0) {
             v = 0 - v
         }
-        var disp: u64 = v * size
-        if ((disp >> 63) == 0 && disp < 4096 * size && disp % size == 0) {
+        var disp: u64 = v * size + offset
+        if ((disp >> 63) == 0 && disp < 4096 * access && (disp & (access - 1)) == 0) {
             return node(p, O_MEM, 0, base & 0xFFFF, disp, 0, NONE, 1)
         }
         var k: u64 = a_value(c, imm_node(p, disp, disp >> 63), a_u64(c), NONE)
         held[1] = k
         return node(p, O_MEM, 0, base & 0xFFFF, 0, 0, k & 0xFFFF, 1)
     }
-    var i: u64 = a_value(c, ix, a_u64(c), NONE)
-    held[1] = i
-    return node(p, O_MEM, 0, base & 0xFFFF, 0, 0, i & 0xFFFF, size)
+    if ((size == access || size == 1) && offset == 0) {  // l'indice mis à l'échelle de l'accès, ou pas du tout
+        var i: u64 = a_value(c, ix, a_u64(c), NONE)
+        held[1] = i
+        return node(p, O_MEM, 0, base & 0xFFFF, 0, 0, i & 0xFFFF, size)
+    }
+    if (is_kind(p, ix, N_BINOP) && op_is(p, ix, "+") && is_kind(p, get(p, ix, 5), N_IMM)) {
+        var n: u64 = get(p, get(p, ix, 5), 2)  // a[i + 4] : la constante va au déplacement
+        if (get(p, get(p, ix, 5), 3) != 0) {
+            n = 0 - n
+        }
+        var d: u64 = n * size + offset
+        if ((d >> 63) == 0 && d < 4096 * access && (d & (access - 1)) == 0) {
+            ix = get(p, ix, 4)
+            offset = d
+        }
+    }
+    var pow2: bool = (size & (size - 1)) == 0
+    var keyed: bool = 0
+    if (is_kind(p, ix, N_NAME)) {
+        keyed = a_local(c, bn)
+    }
+    if (keyed) {                               // a[i + 4] après a[i] : la même base + i * 4
+        for (var j: u64 = 0; j < c[0].nak; j += 1) {
+            if (same_text(p, c[0].akb[j], get(p, idx, 2)) && same_text(p, c[0].aki[j], get(p, ix, 2)) && c[0].aks[j] == size) {
+                return node(p, O_MEM, 0, c[0].akr[j], offset, 0, NONE, 1)
+            }
+        }
+    }
+    var i2: u64 = a_value(c, ix, a_u64(c), NONE)
+    held[1] = i2
+    var addr: u64 = a_temp(c)
+    var lg: u64 = 0
+    while ((1 << lg) < size) {
+        lg += 1
+    }
+    if (pow2) {
+        var m: u64 = mark(p)
+        put_str(p, "lsl #")
+        put_number(p, lg)
+        var shift: u64 = node(p, O_LABEL, 0, since(p, m), 0, 0, 0, 0)
+        a_emit4(c, "add", a_reg(c, addr), a_reg(c, base & 0xFFFF), a_reg(c, i2 & 0xFFFF), shift)
+        if (keyed && (i2 & A_T) == 0 && c[0].nafree > 3 && c[0].nak < 8) {  // gardée pour la suite
+            c[0].akb[c[0].nak] = get(p, idx, 2)
+            c[0].aki[c[0].nak] = get(p, ix, 2)
+            c[0].aks[c[0].nak] = size
+            c[0].akr[c[0].nak] = addr
+            c[0].nak += 1
+            return node(p, O_MEM, 0, addr, offset, 0, NONE, 1)
+        }
+    } else {
+        a_constant(c, size, A_X16)
+        a_emit4(c, "madd", a_reg(c, addr), a_reg(c, i2 & 0xFFFF), a_reg(c, A_X16), a_reg(c, base & 0xFFFF))
+    }
+    held[2] = addr | A_T
+    return node(p, O_MEM, 0, addr, offset, 0, NONE, 1)
 }
 
 // p[i] dans dest, étendu à 64 bits par la lecture elle-même (aarch64.load)
 fn a_load(c: ptr<C>, idx: u64, dest: u64) {
     var p: ptr<P> = c[0].p
     var t: u64 = index_elem(c, idx)
-    var held: [u64; 2]
+    var held: [u64; 3]
     var at: u64 = a_address(c, idx, &held[0])
     var size: u64 = int_bits(p, t) / 8
     var sgn: bool = a_signed(c, t)
@@ -8930,6 +9091,7 @@ fn a_load(c: ptr<C>, idx: u64, dest: u64) {
     }
     a_release(c, held[0])
     a_release(c, held[1])
+    a_release(c, held[2])
 }
 
 // p[i] = e : la valeur, puis l'adresse, str / strb / strh (aarch64.store_index)
@@ -8937,7 +9099,7 @@ fn a_store_index(c: ptr<C>, idx: u64, e: u64) {
     var p: ptr<P> = c[0].p
     var t: u64 = index_elem(c, idx)
     var v: u64 = a_value(c, e, t, NONE)
-    var held: [u64; 2]
+    var held: [u64; 3]
     var at: u64 = a_address(c, idx, &held[0])
     var size: u64 = int_bits(p, t) / 8
     if (size == 8) {
@@ -8954,6 +9116,7 @@ fn a_store_index(c: ptr<C>, idx: u64, e: u64) {
     a_release(c, v)
     a_release(c, held[0])
     a_release(c, held[1])
+    a_release(c, held[2])
 }
 
 fn a_store(c: ptr<C>, v: u64, e: u64) {
@@ -8993,6 +9156,12 @@ fn a_statement(c: ptr<C>, st: u64) {
     var p: ptr<P> = c[0].p
     var kd: u64 = get(p, st, 0)
     c[0].line = get(p, st, 1)
+    // les adresses gardées ne survivent qu'aux affectations d'autres variables
+    if (kd == N_ASSIGN && is_kind(p, get(p, st, 4), N_NAME)) {
+        a_forget(c, get(p, get(p, st, 4), 2))
+    } else if (kd != N_ASSIGN || !is_kind(p, get(p, st, 4), N_INDEX)) {
+        a_forget(c, NONE)
+    }
     if (kd == N_IF || kd == N_LOOP) {
         c[0].origin = word_ref(p, "")
     } else {
@@ -9348,6 +9517,26 @@ fn a_assign(c: ptr<C>, spare: u64) {
             c[0].nafree += 1
         }
     }
+    c[0].nak = 0
+}
+
+// forget_addresses : les adresses gardées dont name est la base ou l'indice (NONE : toutes), leur
+// registre rendu en tête des libres
+fn a_forget(c: ptr<C>, name: u64) {
+    var p: ptr<P> = c[0].p
+    var kept: u64 = 0
+    for (var j: u64 = 0; j < c[0].nak; j += 1) {
+        if (name == NONE || same_text(p, c[0].akb[j], name) || same_text(p, c[0].aki[j], name)) {
+            a_release(c, c[0].akr[j] | A_T)
+        } else {
+            c[0].akb[kept] = c[0].akb[j]
+            c[0].aki[kept] = c[0].aki[j]
+            c[0].aks[kept] = c[0].aks[j]
+            c[0].akr[kept] = c[0].akr[j]
+            kept += 1
+        }
+    }
+    c[0].nak = kept
 }
 
 // --- une fonction ------------------------------------------------------------------------------
@@ -9494,6 +9683,9 @@ struct L {
     gls: Vec<u64>
     gmod: Vec<u64>
     tst: Vec<u64>           // les tests de chaque fichier (ses globales de test restent chez lui)
+    sts: Vec<u64>           // les structs de chaque fichier, celles de ses imports fusionnées après
+    s0: [u64; 64]
+    s1: [u64; 64]
     path: [u64; 64]         // les fichiers lus : leur chemin, leurs plages dans fns, gls et tst
     f0: [u64; 64]
     f1: [u64; 64]
@@ -9645,6 +9837,23 @@ fn import_error(p: ptr<P>, ln: u64, name: u64, what: slice<u8>) {
 
 // modules._merge : le fichier c (lu par l'import name) dans le fichier k, dont la liste est au bout
 fn merge_into(p: ptr<P>, l: ptr<L>, k: u64, c: u64, name: u64, ln: u64) {
+    for (var j: u64 = l[0].s0[c]; j < l[0].s1[c]; j += 1) {
+        var st: u64 = vget(&l[0].sts, j)
+        var have: u64 = 0
+        var ns: u64 = l[0].sts.len
+        for (var i: u64 = l[0].s0[k]; i < ns; i += 1) {
+            var o: u64 = vget(&l[0].sts, i)
+            if (same_text(p, get(p, o, 2), get(p, st, 2))) {
+                if (o != st) {
+                    import_error(p, ln, name, "une struct déjà définie")
+                }
+                have = 1
+            }
+        }
+        if (have == 0) {
+            vec_push_or_exit(u64, &l[0].sts, &p[0].heap, st)
+        }
+    }
     for (var j: u64 = l[0].f0[c]; j < l[0].f1[c]; j += 1) {
         var f: u64 = vget(&l[0].fns, j)
         var origin: u64 = vget(&l[0].fmod, j)
@@ -9714,8 +9923,17 @@ fn merge_into(p: ptr<P>, l: ptr<L>, k: u64, c: u64, name: u64, ln: u64) {
 
 // le fichier que p vient de lire (son chemin path) : ses imports lus, puis sa liste fusionnée
 fn gather_module(p: ptr<P>, l: ptr<L>, path: u64) -> u64 {
-    if (p[0].structs.len + p[0].enums.len + p[0].externs.len + p[0].impls.len + p[0].interfaces.len + p[0].schedules.len != 0) {
-        unsupported("des structs, des enums ou des externs")
+    if (p[0].enums.len + p[0].externs.len + p[0].impls.len + p[0].interfaces.len + p[0].schedules.len != 0) {
+        unsupported("des enums, des externs, des interfaces ou des schedules")
+    }
+    var own_s: Vec<u64>
+    vec_init(u64, &own_s)
+    var ss: slice<u64> = vec_slice(u64, &p[0].structs)
+    for (var j: u64 = 0; j < ss.len; j += 1) {
+        if (get(p, ss[j], 3) != 0 || get(p, ss[j], 5) != NIL) {
+            unsupported("une union ou une struct générique")
+        }
+        vec_push_or_exit(u64, &own_s, &p[0].heap, ss[j])
     }
     var fs: slice<u64> = vec_slice(u64, &p[0].functions)
     var gs: slice<u64> = vec_slice(u64, &p[0].globals)
@@ -9765,6 +9983,10 @@ fn gather_module(p: ptr<P>, l: ptr<L>, path: u64) -> u64 {
     l[0].t1[k] = t1
     l[0].f0[k] = l[0].fns.len
     l[0].g0[k] = l[0].gls.len
+    l[0].s0[k] = l[0].sts.len
+    for (var j: u64 = 0; j < own_s.len; j += 1) {
+        vec_push_or_exit(u64, &l[0].sts, &p[0].heap, vget(&own_s, j))
+    }
     for (var j: u64 = 0; j < own.len; j += 1) {
         if (j < nf) {
             vec_push_or_exit(u64, &l[0].fns, &p[0].heap, vget(&own, j))
@@ -9787,6 +10009,7 @@ fn gather_module(p: ptr<P>, l: ptr<L>, path: u64) -> u64 {
     }
     l[0].f1[k] = l[0].fns.len
     l[0].g1[k] = l[0].gls.len
+    l[0].s1[k] = l[0].sts.len
     return k
 }
 
@@ -9888,6 +10111,10 @@ fn reached_only(p: ptr<P>, l: ptr<L>, k: u64, fm: ptr<Vec<u64>>, gm: ptr<Vec<u64
             vec_push_or_exit(u64, fm, &p[0].heap, vget(&l[0].fmod, f0 + j))
         }
     }
+    vec_init(u64, &p[0].structs)
+    for (var j: u64 = l[0].s0[k]; j < l[0].s1[k]; j += 1) {
+        vec_push_or_exit(u64, &p[0].structs, &p[0].heap, vget(&l[0].sts, j))
+    }
     vec_init(u64, &p[0].globals)
     vec_init(u64, gm)
     for (var j: u64 = l[0].g0[k]; j < l[0].g1[k]; j += 1) {
@@ -9941,6 +10168,7 @@ fn main(argc: i32, argv: ptr<ptr<u8>>) -> i32 {
     vec_init(u64, &ld.gls)
     vec_init(u64, &ld.gmod)
     vec_init(u64, &ld.tst)
+    vec_init(u64, &ld.sts)
     ld.nm = 0
     ld.ns = 0
     var main_tk: slice<u64> = p.tk
