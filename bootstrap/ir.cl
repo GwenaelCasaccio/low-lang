@@ -152,7 +152,8 @@ const MAXV = 64         // variables par fonction (un mot de bits par position)
 // le module : ses fonctions, dans l'ordre où sema les abaisse (les appelées d'abord) et ce
 // qu'un appel à chacune écrit, connu une fois qu'elle est abaissée (sema : writes, written)
 struct M {
-    n: u64
+    n: u64                  // les fonctions du module ; de n à ne, ses externs (pas de corps)
+    ne: u64
     fnode: [u64; 256]       // la fonction (N_FUNCTION)
     fmod: [u64; 256]        // le module d'où elle vient (import), NONE pour le fichier
     body: [u64; 256]        // son corps, récrit (while, conditions finies par ||)
@@ -277,7 +278,7 @@ struct C {
 const POOL_BITS = 0xFC7          // rax rcx rdx rsi rdi r8 r9 r10 r11
 
 fn fn_index(m: ptr<M>, p: ptr<P>, name: u64) -> u64 {
-    for (var j: u64 = 0; j < m[0].n; j += 1) {
+    for (var j: u64 = 0; j < m[0].ne; j += 1) {
         if (same_text(p, get(p, m[0].fnode[j], 2), name)) {
             return j
         }
@@ -288,7 +289,7 @@ fn fn_index(m: ptr<M>, p: ptr<P>, name: u64) -> u64 {
 // ce qu'un appel à g écrit : connu si g est abaissée avant la fonction, sinon tous les caller-saved
 fn written(c: ptr<C>, g: u64) -> u64 {
     var m: ptr<M> = c[0].m
-    if (m[0].rank[g] < m[0].rank[c[0].me]) {
+    if (g < m[0].n && m[0].rank[g] < m[0].rank[c[0].me]) {
         return m[0].writes[g]
     }
     return POOL_BITS
@@ -1271,7 +1272,7 @@ fn kinds_collect(p: ptr<P>, h: ptr<H>, head: u64) {
 }
 
 fn fn_node(p: ptr<P>, m: ptr<M>, name: u64) -> u64 {
-    for (var j: u64 = 0; j < m[0].n; j += 1) {
+    for (var j: u64 = 0; j < m[0].ne; j += 1) {
         if (same_text(p, get(p, m[0].fnode[j], 2), name)) {
             return m[0].fnode[j]
         }
@@ -5975,6 +5976,7 @@ fn lower_call_in(c: ptr<C>, st: u64, call: u64, tv: u64) -> u64 {
     if (g == NONE) {
         unsupported("un appel d'une fonction hors du module")
     }
+    extern_call_checked(p, m, g)
     var gs: A
     var ga: ptr<A> = &gs
     var pa: [u64; 6]                           // les arguments : l'expression
@@ -6087,6 +6089,9 @@ fn lower_call_in(c: ptr<C>, st: u64, call: u64, tv: u64) -> u64 {
         put_str(p, "call ")
         put_ref(p, get(p, call, 2))
         var lab: u64 = node(p, O_LABEL, 0, get(p, call, 2), 0, 0, 0, 0)
+        if (g >= m[0].n) {
+            set(p, lab, 3, 1)                  // un symbole C : (LabelOp "f" 1)
+        }
         var ci: u64 = node(p, I_INSTR, c[0].line, cmn, since(p, mk), lab, c[0].origin, P_NONE)
         c[0].out = append(p, c[0].out, ci)
     }
@@ -6658,6 +6663,9 @@ fn dump_operand(p: ptr<P>, w: ptr<Writer>, o: u64) {
     } else if (kd == O_LABEL) {
         write_str(w, "(LabelOp ")
         quoted_ref(p, w, get(p, o, 2))
+        if (get(p, o, 3) == 1) {
+            write_str(w, " 1")
+        }
     } else if (get(p, o, 6) != 0) {            // (MemOp base index scale disp size) : après un défaut, nommés
         write_str(w, "(MemOp ")
         if (get(p, o, 2) == NONE) {
@@ -7473,6 +7481,42 @@ fn prepare(p: ptr<P>, m: ptr<M>, j: u64, f: u64) {
     set(p, f, 5, body)                         // la fonction telle que l'IR la voit (returned_names, same_value)
 }
 
+// un extern : ses paramètres et son résultat ; un appel écrit tous les caller-saved
+fn prepare_extern(p: ptr<P>, m: ptr<M>, j: u64, f: u64) {
+    m[0].fnode[j] = f
+    m[0].fmod[j] = NONE
+    m[0].state[j] = 2
+    m[0].writes[j] = POOL_BITS
+    var n: u64 = 0
+    var prm: u64 = get(p, f, 4)
+    while (prm != NIL) {
+        n += 1
+        prm = get(p, prm, 7)
+    }
+    m[0].nparams[j] = n
+    m[0].has_ret[j] = 0
+    if (get(p, f, 3) != NONE) {
+        m[0].has_ret[j] = 1
+    }
+}
+
+// un appel à un extern variadique (printf : al, le nombre de registres vecteurs) ou noreturn (abort)
+fn extern_call_checked(p: ptr<P>, m: ptr<M>, g: u64) {
+    if (g == NONE || g < m[0].n) {
+        return
+    }
+    var f: u64 = m[0].fnode[g]
+    if ((get(p, get(p, f, 6), 5) & F_VARIADIC) != 0) {
+        unsupported("un appel d'un extern variadique")
+    }
+    if (get(p, f, 3) != NONE) {
+        var rt: slice<u8> = text_of(p, get(p, f, 3))
+        if (word_is(rt, "noreturn")) {
+            unsupported("un appel d'un extern noreturn")
+        }
+    }
+}
+
 // l'ordre d'abaissement : une fonction après celles qu'elle appelle (sauf récursion)
 fn order_from(p: ptr<P>, m: ptr<M>, j: u64, rank: ptr<u64>) {
     if (m[0].state[j] != 0) {
@@ -7491,7 +7535,7 @@ fn order_calls(p: ptr<P>, m: ptr<M>, head: u64, rank: ptr<u64>) {
         var call: u64 = call_of(p, k)
         if (call != NIL) {
             var g: u64 = fn_index(m, p, get(p, call, 2))
-            if (g != NONE) {
+            if (g != NONE && g < m[0].n) {         // un extern : rien à abaisser
                 order_from(p, m, g, rank)
             }
         }
@@ -8030,6 +8074,8 @@ fn a_still_read(c: ptr<C>, args: u64, from: u64, r: u64) -> bool {
 fn a_call(c: ptr<C>, call: u64) {
     var p: ptr<P> = c[0].p
     a_forget(c, NONE)
+    var g: u64 = fn_index(c[0].m, p, get(p, call, 2))
+    extern_call_checked(p, c[0].m, g)
     var args: u64 = get(p, call, 4)
     var pend_dest: [u64; 8]
     var pend_val: [u64; 8]
@@ -8085,7 +8131,11 @@ fn a_call(c: ptr<C>, call: u64) {
         a_emit2(c, "mov", a_reg(c, pend_dest[k]), a_reg(c, pend_val[k] & 0xFFFF))
         a_release(c, pend_val[k])
     }
-    a_emit(c, "bl", a_lab(c, get(p, call, 2)))
+    var lab: u64 = a_lab(c, get(p, call, 2))
+    if (g != NONE && g >= c[0].m[0].n) {
+        set(p, lab, 3, 1)                      // un symbole C : (LabelOp "f" 1)
+    }
+    a_emit(c, "bl", lab)
 }
 
 fn a_mnemonic(c: ptr<C>, op: u64) -> slice<u8> {
@@ -9691,6 +9741,7 @@ struct L {
     gmod: Vec<u64>
     tst: Vec<u64>           // les tests de chaque fichier (ses globales de test restent chez lui)
     sts: Vec<u64>           // les structs de chaque fichier, celles de ses imports fusionnées après
+    exs: Vec<u64>           // les externs, dans l'ordre de modules._merge (le fichier, puis ses imports)
     s0: [u64; 64]
     s1: [u64; 64]
     path: [u64; 64]         // les fichiers lus : leur chemin, leurs plages dans fns, gls et tst
@@ -9928,10 +9979,51 @@ fn merge_into(p: ptr<P>, l: ptr<L>, k: u64, c: u64, name: u64, ln: u64) {
     }
 }
 
+// deux externs : le même symbole C, les mêmes types de paramètres, variadique ou non, le même
+// résultat ; ni les noms ni les lignes des paramètres (modules._c_signature, #756)
+fn same_signature(p: ptr<P>, a: u64, b: u64) -> bool {
+    if (get(p, a, 3) == NONE || get(p, b, 3) == NONE) {
+        if (get(p, a, 3) != get(p, b, 3)) {
+            return 0
+        }
+    } else if (!same_text(p, get(p, a, 3), get(p, b, 3))) {
+        return 0
+    }
+    if ((get(p, get(p, a, 6), 5) & F_VARIADIC) != (get(p, get(p, b, 6), 5) & F_VARIADIC)) {
+        return 0
+    }
+    var x: u64 = get(p, a, 4)
+    var y: u64 = get(p, b, 4)
+    while (x != NIL && y != NIL) {
+        if (!same_text(p, get(p, x, 3), get(p, y, 3))) {
+            return 0
+        }
+        x = get(p, x, 7)
+        y = get(p, y, 7)
+    }
+    return x == NIL && y == NIL
+}
+
 // le fichier que p vient de lire (son chemin path) : ses imports lus, puis sa liste fusionnée
 fn gather_module(p: ptr<P>, l: ptr<L>, path: u64) -> u64 {
-    if (p[0].enums.len + p[0].externs.len + p[0].impls.len + p[0].interfaces.len + p[0].schedules.len != 0) {
-        unsupported("des enums, des externs, des interfaces ou des schedules")
+    if (p[0].enums.len + p[0].impls.len + p[0].interfaces.len + p[0].schedules.len != 0) {
+        unsupported("des enums, des interfaces ou des schedules")
+    }
+    var es: slice<u64> = vec_slice(u64, &p[0].externs)
+    for (var j: u64 = 0; j < es.len; j += 1) {     // avant ceux des imports ; le même nom : une fois
+        var twice: u64 = 0
+        for (var i: u64 = 0; i < l[0].exs.len; i += 1) {
+            var e: u64 = vget(&l[0].exs, i)
+            if (same_text(p, get(p, e, 2), get(p, es[j], 2))) {
+                if (!same_signature(p, e, es[j])) {
+                    unsupported("deux externs du même nom, des signatures différentes")   // l'erreur d'import de Python
+                }
+                twice = 1
+            }
+        }
+        if (twice == 0) {
+            vec_push_or_exit(u64, &l[0].exs, &p[0].heap, es[j])
+        }
     }
     var own_s: Vec<u64>
     vec_init(u64, &own_s)
@@ -10176,6 +10268,7 @@ fn main(argc: i32, argv: ptr<ptr<u8>>) -> i32 {
     vec_init(u64, &ld.gmod)
     vec_init(u64, &ld.tst)
     vec_init(u64, &ld.sts)
+    vec_init(u64, &ld.exs)
     ld.nm = 0
     ld.ns = 0
     var main_tk: slice<u64> = p.tk
@@ -10194,12 +10287,17 @@ fn main(argc: i32, argv: ptr<ptr<u8>>) -> i32 {
     var w: Writer
     writer_init(&w, 1, out[..])
     var fns: slice<u64> = vec_slice(u64, &p.functions)
-    if (fns.len > 256) {
+    var exs: slice<u64> = vec_slice(u64, &ld.exs)
+    if (fns.len + exs.len > 256) {
         unsupported("plus de 256 fonctions")
     }
     var ms: M
     var m: ptr<M> = &ms
     m[0].n = fns.len
+    m[0].ne = fns.len + exs.len
+    for (var j: u64 = 0; j < exs.len; j += 1) {
+        prepare_extern(&p, m, fns.len + j, exs[j])
+    }
     m[0].a64 = 0
     if (p.target != NONE) {
         var tt: slice<u8> = text_of(&p, p.target)
@@ -10246,6 +10344,16 @@ fn main(argc: i32, argv: ptr<ptr<u8>>) -> i32 {
     }
     for (var g: u64 = 0; g < gs.len; g += 1) {
         dump_global(&p, &w, gs[g], vget(&gmods, g))
+    }
+    if (exs.len > 0) {
+        write_str(&w, "externs=[")
+        for (var j: u64 = 0; j < exs.len; j += 1) {
+            if (j > 0) {
+                write_str(&w, " ")
+            }
+            quoted_ref(&p, &w, get(&p, exs[j], 2))
+        }
+        write_str(&w, "]\n")
     }
     if (m[0].a64 == 1) {
         write_str(&w, "target=\"aarch64\"\n")

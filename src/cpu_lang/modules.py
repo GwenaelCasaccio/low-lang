@@ -134,6 +134,12 @@ def _renamed[T](node: T, names: dict[str, str], local: frozenset[str] | set[str]
     return node
 
 
+def _c_signature(f: s.Function) -> tuple[object, ...]:
+    """What a C symbol is: its parameter types, variadic or not, its result. Not the names nor the
+    lines of its parameters: two modules may declare the same extern (#756)."""
+    return tuple(p.kind for p in f.params), f.variadic, f.ret
+
+
 def _merge(into: s.Module, sub: s.Module, name: str, line: int, path: Path) -> None:
     def clash(kind: str, what: str) -> ModuleError:
         return ModuleError(f"import {name} : {kind} '{what}' est déjà défini(e)", line)
@@ -160,7 +166,7 @@ def _merge(into: s.Module, sub: s.Module, name: str, line: int, path: Path) -> N
         if f.name in functions:
             raise clash("la fonction", f.name)
         if f.name in externs:
-            if (externs[f.name].params, externs[f.name].ret) != (f.params, f.ret):
+            if _c_signature(externs[f.name]) != _c_signature(f):
                 raise clash("l'extern", f.name)
             continue
         into.externs.append(f)

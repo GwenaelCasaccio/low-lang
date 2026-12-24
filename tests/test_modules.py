@@ -48,6 +48,13 @@ def test_the_same_module_twice_is_merged_once(tmp_path: Path) -> None:
     assert [f.name for f in module.functions].count("somme") == 1
 
 
+def test_the_same_extern_in_two_modules_is_one_symbol(tmp_path: Path) -> None:
+    """The same C signature, declared on other lines and under other parameter names (#756)."""
+    base = _tree(tmp_path, {"c.cl": "// libc\n\nextern fn labs(v: i64) -> i64\n"})
+    module = parser.parse("import c\nextern fn labs(x: i64) -> i64\nfn f() {\n}\n", base=base)
+    assert [f.name for f in module.externs] == ["labs"]
+
+
 VARIANTS = """fn width() -> u64 for x86_64 {
     return 32
 }
@@ -73,6 +80,11 @@ def test_both_variants_of_a_module_reached_twice_are_kept(tmp_path: Path) -> Non
         ({"bad.cl": "fn g() -> u64 {\n    return y\n}\n"}, "import bad\n", "bad.cl:2: nom inconnu 'y'"),
         ({"s.cl": SOMME}, "import s\nfn somme() {\n}\n", "la fonction 'somme' est déjà défini(e)"),
         ({"c1.cl": "import c2\n", "c2.cl": "import c1\n"}, "import c1\n", "import circulaire"),
+        (
+            {"c.cl": "extern fn labs(x: i64) -> i64\n"},
+            "import c\nextern fn labs(x: i32) -> i64\n",
+            "l'extern 'labs' est déjà défini(e)",
+        ),
     ],
 )
 def test_import_errors(tmp_path: Path, files: dict[str, str], src: str, message: str) -> None:
