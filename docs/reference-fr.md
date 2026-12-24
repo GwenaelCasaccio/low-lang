@@ -8365,6 +8365,10 @@ gardé libre quand les variables sont trop nombreuses), les instructions (`gen_i
 `int_binop`, `lea`, `rorx`, `movzx`, `shlx`, sauts de `&&` et `||`) et les copies repliées.
 Une boucle dont la condition finit par `||` la calcule dans un drapeau u8, au latch
 (`conditions.hoist`).
+Quand les registres manquent, `ir.cl` reprend l'allocation comme sema : des registres gardés libres
+pour les calculs (autour des seules instructions qui en manquent, puis partout), des variables dans
+rbx..r15 (push et pop) ou sur la pile (red zone, `sub rsp` au-delà), des paramètres copiés hors de
+leur registre à l'entrée. `ir FICHIER -v` montre chaque allocation sur stderr.
 Premier jalon : x86-64, des fonctions sur des `u64` sans appel ni division. Le reste est
 refusé (`ir : ...`, code 3), jamais abaissé autrement.
 

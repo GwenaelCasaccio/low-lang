@@ -49,7 +49,10 @@ def test_the_ir_in_cpu_lang_is_python_s(tmp_path: Path, target: str) -> None:
     (64-bit wrap), expressions compared (computed aside, and + cmp 0 merged), constants wider than 32 bits
     or on the left (loaded first); copies.cl: a copy that dies (its mov removed), a return reading two
     variables of one register; latch.cl: a loop condition ending with || (a u8 flag computed lazily in
-    the latch, continue to it)."""
+    the latch, continue to it); spills.cl: the retry with registers kept free (regionally, then
+    everywhere), variables in callee-saved registers (push / pop) or on the stack (red zone, a frame
+    beyond it), parameters copied out of their registers at the entry (xchg for a cycle), a copy
+    taking the callee-saved register of its source."""
     runner = _build(tmp_path, target)
     for path in FILES:
         got = subprocess.run([*runner, str(path)], capture_output=True, check=False, timeout=60)
