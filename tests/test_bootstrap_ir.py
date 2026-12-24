@@ -55,7 +55,9 @@ def test_the_ir_in_cpu_lang_is_python_s(tmp_path: Path, target: str) -> None:
     taking the callee-saved register of its source; calls.cl: calls (System V arguments loaded as a
     parallel copy, a cycle through a temporary, the result from rax), variables live across a call
     kept out of the registers it writes (what each callee writes, callees lowered first), a frame
-    aligning rsp, recursion."""
+    aligning rsp, recursion; hoist.cl: calls inside expressions and conditions computed first into
+    variables (__c<line>_<k>), a condition with a call after its first term computed into a flag,
+    a loop condition recomputed in the latch."""
     runner = _build(tmp_path, target)
     for path in FILES:
         got = subprocess.run([*runner, str(path)], capture_output=True, check=False, timeout=60)
@@ -163,8 +165,8 @@ def test_random_functions_give_the_same_ir(tmp_path: Path) -> None:
 @needs_cc
 def test_what_it_cannot_lower_is_refused(tmp_path: Path) -> None:
     runner = _build(tmp_path, "x86_64")
-    path = tmp_path / "call.cl"  # a call inside an expression (conditions.py: not yet)
-    path.write_text("fn g(a: u64) -> u64 {\n    return a\n}\n\nfn f(a: u64) -> u64 {\n    return g(a) + 1\n}\n")
+    path = tmp_path / "div.cl"  # an integer division (rax, rdx: not yet)
+    path.write_text("fn f(a: u64, b: u64) -> u64 {\n    return a / b\n}\n")
     got = subprocess.run([*runner, str(path)], capture_output=True, check=False, timeout=60)
     assert got.returncode == 3
     assert got.stderr.startswith(b"ir : "), got.stderr
