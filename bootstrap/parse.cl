@@ -72,6 +72,11 @@ const N_MODE = 42       // a: BoundsMode ou OverflowMode, b: mode
 const N_EXPECT = 43     // a: métrique, b: op ou NONE, c: valeur (repr d'un float), d: word ou NONE,
                         // e: N_EXPECT2
 const N_EXPECT2 = 44    // a: uarch ou NONE, b: arg ou NONE, c: per ou NONE
+const N_SCOPE = 45      // c: corps, d: la ligne de sa fin (celle du lexème après sa fin de ligne)
+const N_SPAWN = 46      // c: appel, d: options (N_PAIR nom, valeur)
+const N_PARALLEL = 47   // c: options, d: boucle
+const N_ATOMIC = 48     // a: opération, b: ordre, c: arguments
+const N_BUILTIN = 49    // a: nom, c: argument (hsum(v), splat(x) : Call)
 
 const F_INLINE = 1
 const F_COMPTIME = 2
@@ -325,6 +330,11 @@ fn kind(p: ptr<P>) -> u64 {
 fn line(p: ptr<P>) -> u64 {
     var tk: slice<u64> = p[0].tk
     return tk[p[0].at * 5 + 3]
+}
+
+fn get_line(p: ptr<P>, k: u64) -> u64 {
+    var tk: slice<u64> = p[0].tk
+    return tk[k * 5 + 3]
 }
 
 fn start_of(p: ptr<P>, k: u64) -> u64 {
@@ -795,12 +805,75 @@ fn call(p: ptr<P>, name: u64) -> u64 {
         return node(p, N_CONVERT, 0, name, 0, args, 0, 0)
     }
     var t: slice<u8> = text_of(p, name)
-    if (count(p, args) == 2 && (word_is(t, "max") || word_is(t, "min"))) {
+    var n: u64 = count(p, args)
+    if (is_builtin(t)) {                       // hsum(v), splat(x), popcount(x) : Call
+        if (n != 1) {
+            refuse(p, at, name, "' prend un argument")
+        }
+        return node(p, N_BUILTIN, 0, name, 0, args, 0, 0)
+    }
+    var arity: u64 = atomic_arity(t)
+    if (arity != NONE) {                       // atomic_add(c[i], 1), atomic_load(c[0], acquire)
+        var order: u64 = word_ref(p, "seq_cst")
+        if (word_is(t, "rc_inc") || word_is(t, "rc_dec")) {
+            order = word_ref(p, "local")
+        }
+        if (n == arity + 1) {
+            var last: u64 = last_of(p, args)
+            var lt: slice<u8> = ""
+            if (get(p, last, 0) == N_NAME) {
+                lt = text_of(p, get(p, last, 2))
+            }
+            if (is_order(lt)) {
+                order = get(p, last, 2)
+                if (n == 1) {
+                    args = NIL
+                } else {
+                    var k: u64 = args
+                    while (get(p, k, 7) != last) {
+                        k = get(p, k, 7)
+                    }
+                    set(p, k, 7, NIL)
+                }
+                n -= 1
+            }
+        }
+        if (n != arity) {
+            fail(p)
+        }
+        return node(p, N_ATOMIC, 0, name, order, args, 0, 0)
+    }
+    if (n == 2 && (word_is(t, "max") || word_is(t, "min") || word_is(t, "mulhi") || word_is(t, "add_overflow") || word_is(t, "sub_overflow") || word_is(t, "mul_overflow"))) {
         var rhs: u64 = get(p, args, 7)
         set(p, args, 7, NIL)
         return node(p, N_BINOP, 0, name, 0, args, rhs, 0)
     }
     return node(p, N_FNCALL, 0, name, 0, args, 0, 0)
+}
+
+fn is_builtin(t: slice<u8>) -> bool {
+    return word_is(t, "hsum") || word_is(t, "hmax") || word_is(t, "hmin") || word_is(t, "splat") || word_is(t, "popcount") || word_is(t, "mask") || word_is(t, "bitcast") || word_is(t, "ceil") || word_is(t, "floor") || word_is(t, "round") || word_is(t, "sqrt") || word_is(t, "trunc")
+}
+
+fn is_order(t: slice<u8>) -> bool {
+    return word_is(t, "relaxed") || word_is(t, "acquire") || word_is(t, "release") || word_is(t, "seq_cst") || word_is(t, "consume") || word_is(t, "local") || word_is(t, "shared")
+}
+
+// le nombre d'arguments d'une opération atomique (s.ATOMICS), NONE pour un autre nom
+fn atomic_arity(t: slice<u8>) -> u64 {
+    if (word_is(t, "fence") || word_is(t, "pause")) {
+        return 0
+    }
+    if (word_is(t, "atomic_load") || word_is(t, "rc_inc") || word_is(t, "rc_dec")) {
+        return 1
+    }
+    if (word_is(t, "atomic_add") || word_is(t, "atomic_store") || word_is(t, "atomic_swap")) {
+        return 2
+    }
+    if (word_is(t, "cas")) {
+        return 3
+    }
+    return NONE
 }
 
 // un nom, et ce qui le suit collé : name[i], name[i].f, name[a..b], name(...)
@@ -1132,7 +1205,13 @@ fn var_decl(p: ptr<P>, ln: u64) -> u64 {
     if (accept(p, "=")) {
         init = value(p)
     }
-    return node(p, N_VARDECL, ln, declare(p, name), k, init, 0, 0)
+    var declared: u64 = declare(p, name)
+    if (init != NIL && get(p, init, 0) == N_ATOMIC) {  // var old: u64 = atomic_add(c[i], 1) : déclarée, puis reçue
+        var decl: u64 = node(p, N_VARDECL, ln, declared, k, NIL, 0, 0)
+        var target: u64 = node(p, N_NAME, 0, declared, 0, 0, 0, 0)
+        return append(p, decl, node(p, N_ASSIGN, ln, word_ref(p, ""), 0, target, init, 0))
+    }
+    return node(p, N_VARDECL, ln, declared, k, init, 0, 0)
 }
 
 fn if_stmt(p: ptr<P>, ln: u64) -> u64 {
@@ -1171,11 +1250,16 @@ fn statement_core(p: ptr<P>) -> u64 {
             list = append(p, list, expectation(p, eln))
             end_line(p)
         }
-        if (!(is(p, "while") || is(p, "for") || is(p, "do"))) {
+        if (!(is(p, "while") || is(p, "for") || is(p, "do") || is(p, "scope"))) {
             fail(p)
         }
+        var scoped: bool = is(p, "scope")
         var loop: u64 = statement_core(p)
-        set(p, loop, 1, ln)
+        if (scoped) {                          // un scope : la ligne après le dernier @expect (parser.py)
+            set(p, loop, 1, get(p, last_of(p, list), 1) + 1)
+        } else {
+            set(p, loop, 1, ln)
+        }
         attach(p, loop, list)
         return loop
     }
@@ -1208,7 +1292,7 @@ fn statement_core(p: ptr<P>) -> u64 {
                             var name: u64 = dotted(p)
                             next(p)
                             var e: u64 = call(p, name)
-                            st = node(p, N_CALLSTMT, ln, 0, 0, e, 0, 0)
+                            st = call_statement(p, ln, e)
                         } else {
                             if (kind(p) == T_NAME && is_at(p, p[0].at + 1, ",")) {
                                 st = multi_assign(p, ln)
@@ -1222,6 +1306,15 @@ fn statement_core(p: ptr<P>) -> u64 {
         }
     }
     return st
+}
+
+// f(x) seul : CallStmt ; une opération atomique, Assign((), "", op)
+fn call_statement(p: ptr<P>, ln: u64, e: u64) -> u64 {
+    if (get(p, e, 0) == N_ATOMIC) {
+        var nothing: u64 = node(p, N_VALUES, 0, 0, 0, NIL, 0, 0)
+        return node(p, N_ASSIGN, ln, word_ref(p, ""), 0, nothing, e, 0)
+    }
+    return node(p, N_CALLSTMT, ln, 0, 0, e, 0, 0)
 }
 
 // do, defer, unsafe, match, assert : 1 et l'instruction dans out, 0 sinon
@@ -1275,6 +1368,38 @@ fn other_stmt(p: ptr<P>, ln: u64, out: ptr<u64>) -> bool {
         out[0] = head
         return 1
     }
+    if (accept(p, "scope")) {                  // scope { spawn(...) f(x) }
+        var body: u64 = block(p)
+        var end: u64 = line(p)
+        if (kind(p) == T_NL) {
+            end = get_line(p, p[0].at + 1)
+        }
+        out[0] = node(p, N_SCOPE, ln, 0, 0, body, end, 0)
+        return 1
+    }
+    if (accept(p, "spawn")) {                  // spawn(stack = 65536) f(a, &x)
+        var opts: u64 = options(p)
+        if (kind(p) != T_NAME || !is_at(p, p[0].at + 1, "(")) {
+            fail(p)
+        }
+        var name: u64 = dotted(p)
+        next(p)
+        out[0] = node(p, N_SPAWN, ln, 0, 0, call(p, name), opts, 0)
+        return 1
+    }
+    if (accept(p, "parallel")) {               // parallel(threads = 8) for ...
+        var popts: u64 = options(p)
+        var fln: u64 = line(p)
+        expect(p, "for")
+        var loop: u64 = NIL
+        if (kind(p) == T_NAME || is(p, "&") || (is(p, "(") && kind_at(p, p[0].at + 1) == T_NAME && is_at(p, p[0].at + 2, ","))) {
+            loop = for_each(p, fln)
+        } else {
+            loop = for_stmt(p, fln)
+        }
+        out[0] = node(p, N_PARALLEL, ln, 0, 0, popts, loop, 0)
+        return 1
+    }
     if (accept(p, "match")) {
         expect(p, "(")
         var v: u64 = expr(p)
@@ -1312,6 +1437,32 @@ fn other_stmt(p: ptr<P>, ln: u64, out: ptr<u64>) -> bool {
         return 1
     }
     return 0
+}
+
+// (nom = valeur, ...) : des N_PAIR ; pin = ecore(*) : l'appel sans argument
+fn options(p: ptr<P>) -> u64 {
+    expect(p, "(")
+    var opts: u64 = NIL
+    while (1 == 1) {
+        var name: u64 = dotted(p)
+        expect(p, "=")
+        var v: u64 = NIL
+        if (kind(p) == T_NAME && is_at(p, p[0].at + 1, "(") && is_at(p, p[0].at + 2, "*")) {
+            var f: u64 = dotted(p)
+            next(p)
+            next(p)
+            expect(p, ")")
+            v = node(p, N_FNCALL, 0, f, 0, NIL, 0, 0)
+        } else {
+            v = expr(p)
+        }
+        opts = append(p, opts, node(p, N_PAIR, 0, name, v, 0, 0, 0))
+        if (!accept(p, ",")) {
+            break
+        }
+    }
+    expect(p, ")")
+    return opts
 }
 
 // for x in s, for &x in s, for (i, x) in enumerate(s), for i in lo..hi
@@ -2448,6 +2599,52 @@ fn dump(p: ptr<P>, w: ptr<Writer>, id: u64) {
         if (field(w, &named, p[0].safety, 0, "safety")) {
             write_byte(w, '1')
         }
+    }
+    if (kd == N_ATOMIC) {
+        open(w, "Atomic ")
+        text(p, w, a)
+        space(w)
+        list(p, w, c)
+        var o: slice<u8> = text_of(p, b)
+        if (!word_is(o, "seq_cst")) {
+            space(w)
+            text(p, w, b)
+        }
+    }
+    if (kd == N_BUILTIN) {
+        open(w, "Call ")
+        text(p, w, a)
+        space(w)
+        dump(p, w, c)
+    }
+    if (kd == N_SCOPE) {
+        open(w, "Scope ")
+        list(p, w, c)
+        space(w)
+        write_u64(w, ln)
+        space(w)
+        write_u64(w, d)
+        var sx: u64 = expects_of(p, id)
+        if (sx != NIL) {
+            space(w)
+            list(p, w, sx)
+        }
+    }
+    if (kd == N_SPAWN) {
+        open(w, "Spawn ")
+        dump(p, w, c)
+        space(w)
+        laws(p, w, d)
+        space(w)
+        write_u64(w, ln)
+    }
+    if (kd == N_PARALLEL) {
+        open(w, "Parallel ")
+        laws(p, w, c)
+        space(w)
+        dump(p, w, d)
+        space(w)
+        write_u64(w, ln)
     }
     if (kd == N_EXPECT) {
         open(w, "Expect ")

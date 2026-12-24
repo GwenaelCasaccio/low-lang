@@ -24,7 +24,7 @@ FILES = sorted([
     ROOT / "src" / "cpu_lang" / "lib" / "std" / "file.cl",
 ])  # fmt: skip
 # beyond cpu-lang 0: the rest of the grammar, as parse.cl learns it
-BEYOND = [ROOT / "tests" / "data" / "bootstrap" / name for name in ("attributes.cl", "expects.cl")]
+BEYOND = [ROOT / "tests" / "data" / "bootstrap" / name for name in ("attributes.cl", "expects.cl", "threads.cl")]
 needs_cc = pytest.mark.skipif(shutil.which("cc") is None, reason="cc absent")
 needs_qemu = pytest.mark.skipif(
     shutil.which(AARCH64.cc) is None or shutil.which(AARCH64.runner[0]) is None,
@@ -52,6 +52,8 @@ def test_the_parser_in_cpu_lang_gives_the_same_tree(tmp_path: Path, target: str)
     union (a variant without type), test and assert; attributes.cl: target, uarch, @data, @inline, @hot,
     @align_loops, @overflow, @bounds, @unsafe, @trusted, @same_as, @comptime, @entry; expects.cl: @expect
     before a function and before while, for, do (a value written as Python's repr of a float), @carries;
+    threads.cl: scope (its end: the line after its line end), spawn, parallel, atomics (an order last; alone
+    on its line: Assign((), op); var x = op: declared, then received), hsum, splat, mulhi;
     std/file.cl: @safety(ptr), ?ptr<u8>, unsafe { s } on
     one line (read before the grammar: first in unsafe_blocks). edges.cl: (x + 1) < y, else if,
     x >> 3 << 1, >>=, signed, q[1].b[2], s[x..],
