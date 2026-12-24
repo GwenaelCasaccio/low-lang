@@ -77,6 +77,7 @@ uv run cpu-lang advise  examples/advise.cl           # proposed rewrites, simula
 uv run cpu-lang profile examples/luavm.cl fib.lbc    # the real program under perf, cycles per loop
 uv run cpu-lang expand  examples/expr.cl -f dot      # each lowering layer, down to assembly
 uv run cpu-lang layout  examples/structs.cl          # memory layout of structs, globals, stacks
+uv run cpu-lang lex     examples/cat.cl              # the lexemes bootstrap/lex.cl (the lexer in cpu-lang) gives too
 uv run cpu-lang build   examples/hello.cl -o hello   # an executable (no libc unless an extern fn needs it)
 uv run cpu-lang tui     examples/branch.cl           # interactive view
 uv run cpu-lang fuzz                                 # differential testing against a Python evaluator
