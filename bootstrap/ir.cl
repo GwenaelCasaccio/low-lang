@@ -5560,8 +5560,8 @@ fn lower_divide_in(c: ptr<C>, st: u64, target: u64, op: u64, a: u64, b: u64) -> 
     if (word_is(dop_text, "/")) {
         quotient = 1
     }
-    if (!(is_kind(p, a, N_NAME) || is_kind(p, a, N_IMM)) || !(is_kind(p, b, N_NAME) || is_kind(p, b, N_IMM))) {
-        unsupported("une division sur autre chose que des variables et des constantes")
+    if (!(is_kind(p, a, N_NAME) || is_kind(p, a, N_IMM) || is_kind(p, a, N_INDEX)) || !(is_kind(p, b, N_NAME) || is_kind(p, b, N_IMM) || is_kind(p, b, N_INDEX))) {
+        unsupported("une division sur autre chose que des variables, des constantes et des p[i]")
     }
     var ty: u64 = NONE
     if (is_kind(p, target, N_INDEX)) {         // a[i] = x / y : le type de l'élément
@@ -5595,10 +5595,10 @@ fn lower_divide_in(c: ptr<C>, st: u64, target: u64, op: u64, a: u64, b: u64) -> 
     c[0].out = NIL
     c[0].line = get(p, st, 1)
     c[0].origin = stmt_text(p, st)
-    var ua: u64 = unspill(c, a)
-    var ub: u64 = unspill(c, b)
     var busy: u64 = ((1 << R_AX) | (1 << R_DX)) & (c[0].temps ^ 0xFFFFFFFFFFFFFFFF)
-    c[0].temps = c[0].temps | busy
+    c[0].temps = c[0].temps | busy             // avant les adresses : un indice dans rax serait perdu (#755)
+    var ua: u64 = unspill(c, x_indexed(c, a))
+    var ub: u64 = unspill(c, x_indexed(c, b))
     var tmp: u64 = NONE
     var tmp2: u64 = NONE
     var result: u64 = NONE
@@ -5618,10 +5618,17 @@ fn lower_divide_in(c: ptr<C>, st: u64, target: u64, op: u64, a: u64, b: u64) -> 
         var dop: u64 = NIL
         if (is_kind(p, ub, N_NAME)) {
             dop = reg_op(p, reg_of(c, ub), 64)
-        } else if (is_kind(p, ub, N_IMM)) {    // une constante négative : dans un temporaire
-            tmp = temp(c)
+        } else if (is_kind(p, ub, N_IMM) || (is_kind(p, ub, I_MEM) && get(p, ub, 6) != NONE)) {
+            tmp = temp(c)                      // une constante négative, un élément étroit : dans un temporaire
             gen_int(c, ub, tmp)
             dop = reg_op(p, tmp, 64)
+        } else if (is_kind(p, ub, I_MEM)) {    // div qword [p + i*8], dword en 32 bits
+            dop = operand(c, ub)
+            if (c[0].w32 == 1) {
+                set(p, dop, 4, 3)
+            } else {
+                set(p, dop, 4, 1)
+            }
         } else {
             dop = operand(c, ub)               // en mémoire : div qword [rsp + ...]
         }

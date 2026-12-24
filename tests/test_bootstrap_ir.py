@@ -91,7 +91,9 @@ def test_the_ir_in_cpu_lang_is_python_s(tmp_path: Path, target: str) -> None:
     module="..." on what comes from a module; structs.cl: struct fields reached through a ptr<S>, laid
     out like C (each aligned on its size), p[i].f read and written at base + i * size + offset (lea then
     *8 on x86-64; add with lsl or madd through x16 on aarch64, the address kept for the next statement
-    when the size is a power of 2), a displacement too large in a register."""
+    when the size is a power of 2), a displacement too large in a register; memdiv.cl: a division by or
+    of a p[i] (the dividend loaded into rax, a 64-bit divisor read in place, a narrow one extended into a
+    temporary; rax and rdx taken before the addresses, #755)."""
     runner = _build(tmp_path, target)
     for path in FILES:
         got = subprocess.run([*runner, str(path)], capture_output=True, check=False, timeout=60)
