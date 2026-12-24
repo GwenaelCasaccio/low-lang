@@ -8375,9 +8375,12 @@ et une variable vivante à travers un appel évite les registres que cet appel �
 l'appelée écrit, ses arguments, rax) ; un cadre garde rsp aligné sur 16. Un appel dans une
 expression ou une condition est calculé avant, dans une variable `__c<ligne>_<k>`
 (`conditions.hoist`) ; une condition dont un terme après le premier appelle est calculée dans
-un drapeau, terme par terme, et une boucle la recalcule au latch.
-Premier jalon : x86-64, des fonctions sur des `u64` sans division. Le reste est refusé
-(`ir : ...`, code 3), jamais abaissé autrement.
+un drapeau, terme par terme, et une boucle la recalcule au latch. Une division entière est
+seule dans son instruction (calculée avant sinon) : par 2^k un décalage ou un `and`, par une
+autre constante une multiplication par un nombre magique (`mul`), sinon `div`, rdx:rax gardés
+libres pour elle.
+Premier jalon : x86-64, des fonctions sur des `u64`. Le reste est refusé (`ir : ...`, code 3),
+jamais abaissé autrement.
 
 ## Développement
 
