@@ -596,7 +596,7 @@ def _focus(fn: _Fn, stmt: s.Stmt) -> None:
         case s.CallStmt(call):
             fn.focus(exprs.names_of(call))
         case s.Return(value):
-            names = set(exprs.names_of(value))
+            names = list(dict.fromkeys(exprs.names_of(value)))  # in their order: the same shown on every run
             fn.focus(iter(names))
             results = [exprs.return_register(fn.ret)] if fn.ret is not None else []
             if fn.rets is not None and isinstance(r := exprs.result_registers(fn.rets), list):

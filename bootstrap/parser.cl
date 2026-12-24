@@ -36,7 +36,7 @@ const N_REF = 7         // c: lieu
 const N_INDEX = 8       // a: base, b: champ ou NONE, c: indice
 const N_RANGE = 9       // a: base, c: début ou NIL, d: fin ou NIL
 const N_VALUES = 10     // c: éléments
-const N_COND = 11       // a: opérateur, c: gauche, d: droite, e: signed
+const N_COND = 11       // a: opérateur, b: 1 si la valeur seule (x pour x != 0), c: gauche, d: droite, e: signed
 const N_BOOLOP = 12     // a: opérateur, c, d
 const N_NOT = 13        // c
 const N_VARDECL = 14    // a: nom, b: type, c: valeur ou NIL
@@ -1316,7 +1316,7 @@ fn compared(p: ptr<P>, lhs: u64, ln: u64, signed: u64) -> u64 {
         return node(p, N_COND, ln, op, 0, lhs, rhs, signed)
     }
     var zero: u64 = node(p, N_IMM, 0, 0, 0, 0, 0, 0)
-    return node(p, N_COND, ln, word_ref(p, "!="), 0, lhs, zero, 0)
+    return node(p, N_COND, ln, word_ref(p, "!="), 1, lhs, zero, 0)
 }
 
 fn c_not(p: ptr<P>) -> u64 {
@@ -1358,13 +1358,9 @@ fn bcond(p: ptr<P>) -> u64 {
     return lhs
 }
 
-// une condition qui n'est qu'une valeur : (x != 0) écrit x
+// une condition qui n'est qu'une valeur : x, lu comme x != 0 (pas x != 0 écrit)
 fn bare(p: ptr<P>, c: u64) -> bool {
-    if (get(p, c, 0) != N_COND || get(p, c, 6) != 0) {
-        return 0
-    }
-    var rhs: u64 = get(p, c, 5)
-    return get(p, rhs, 0) == N_IMM && get(p, rhs, 2) == 0 && same_text(p, get(p, c, 2), word_ref(p, "!=")) && get(p, c, 7) == NIL
+    return get(p, c, 0) == N_COND && get(p, c, 3) == 1
 }
 
 // à droite de = : une expression, ou une comparaison (BinOp)
