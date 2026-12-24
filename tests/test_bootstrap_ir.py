@@ -1,8 +1,8 @@
 """The semantic analysis of cpu-lang written in cpu-lang 0 (bootstrap/ir.cl, #251): the IR of
-`cpu-lang ir`, byte for byte. First milestone: x86-64, u64 functions (parameters, variables,
-+ - * / % & | ^ << >>, if / else, while, break, continue, return, calls to the module's functions);
-the same on aarch64 (`--target aarch64`), with every integer type there (u8..u64, i8..i64,
-conversions); anything else is refused (exit code 3), never lowered differently."""
+`cpu-lang ir`, byte for byte. First milestone: functions on integers (u8..u64, i8..i64, conversions;
+parameters, variables, + - * / % & | ^ << >>, if / else, while, break, continue, return, calls to the
+module's functions), on x86-64 and on aarch64 (`--target aarch64`); anything else is refused (exit
+code 3), never lowered differently."""
 
 from __future__ import annotations
 
@@ -69,7 +69,12 @@ def test_the_ir_in_cpu_lang_is_python_s(tmp_path: Path, target: str) -> None:
     a loop condition recomputed in the latch; divs.cl: integer divisions and remainders (div with
     rdx:rax kept free, by a power of two a shift or an and, by another constant a multiplication by
     a magic number, 65-bit ones included), inside expressions and conditions (n / 8 after && a
-    shift), a divisor in memory or negative."""
+    shift), a divisor in memory or negative; types.cl: narrow and signed integers (computed in 32-bit
+    registers then brought back to their type: movzx, movsx, mov r32, r32; narrow parameters extended
+    at the entry), shifts of a narrow integer, signed divisions by a constant, signed comparisons,
+    conversions, a 32-bit rotation by a variable; signed.cl: idiv after cdq / cqo, signed divisions by
+    a power of two or a magic number, rotations by a variable (rol r, cl, rcx kept for the count, the
+    count itself rotated), signed conditions (jl...), narrow variables on the stack."""
     runner = _build(tmp_path, target)
     for path in FILES:
         got = subprocess.run([*runner, str(path)], capture_output=True, check=False, timeout=60)
@@ -88,10 +93,10 @@ def test_the_aarch64_ir_in_cpu_lang_is_python_s(x86_ir: list[str]) -> None:
     its register (x0-x7), one whose register a variable still read holds waits in a temporary, bl,
     the result from x0; a variable live across a call in x19-x28, a function that calls always has a
     frame. aarch64/rot.cl: rotations, bit fields, constants, while (1 == 1) with no test first;
-    aarch64/types.cl: narrow and signed integers, kept extended to 64 bits (sxtb, uxth, mov w after
-    an operation that carries, a parameter, a call's result, a conversion), shifts of a narrow integer
-    in w registers, signed divisions by a constant (asr, smulh or a 32-bit magic number), sdiv,
-    signed comparisons (b.lt...), a 32-bit rotation by a constant and by a variable."""
+    types.cl and signed.cl: narrow and signed integers, kept extended to 64 bits (sxtb, uxth, mov w
+    after an operation that carries, a parameter, a call's result, a conversion), shifts of a narrow
+    integer in w registers, signed divisions by a constant (asr, smulh or a 32-bit magic number), sdiv,
+    signed comparisons (b.lt...), rotations by a constant and by a variable (ror)."""
     for path in A64_FILES:
         got = subprocess.run([*x86_ir, str(path), "--target", "aarch64"], capture_output=True, check=False, timeout=60)
         assert got.returncode == 0, (path.name, got.stderr)
@@ -199,8 +204,8 @@ def test_random_functions_give_the_same_ir(tmp_path: Path, x86_ir: list[str], ta
 @needs_cc
 def test_what_it_cannot_lower_is_refused(tmp_path: Path, x86_ir: list[str]) -> None:
     runner = x86_ir
-    path = tmp_path / "u32.cl"  # a type other than u64 on x86-64 (not yet)
-    path.write_text("fn f(a: u64) -> u32 {\n    return 1\n}\n")
+    path = tmp_path / "f64.cl"  # a float (not yet)
+    path.write_text("fn f(a: f64) -> u64 {\n    return 1\n}\n")
     got = subprocess.run([*runner, str(path)], capture_output=True, check=False, timeout=60)
     assert got.returncode == 3
     assert got.stderr.startswith(b"ir : "), got.stderr

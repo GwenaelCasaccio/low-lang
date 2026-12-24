@@ -1,5 +1,5 @@
-// Les entiers étroits et signés sur aarch64 : extensions (sxtb, uxth, mov w),
-// décalages en registres w, divisions signées, comparaisons signées, conversions.
+// Les entiers étroits et signés : extensions (movzx/movsx, sxtb, uxth, mov w), décalages
+// étroits, divisions signées, comparaisons signées, conversions.
 fn narrow(a: u8, b: i16, c: u32) -> i32 {
     var x: u8 = a + 200
     var y: i16 = b * 3 - 7
