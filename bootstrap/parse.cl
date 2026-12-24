@@ -115,8 +115,8 @@ fn end_of(p: ptr<P>, k: u64) -> u64 {
     return tk[k * 5 + 2]
 }
 
-// le lexème k s'écrit-il wd ?
-fn is_at(p: ptr<P>, k: u64, wd: slice<u8>) -> bool {
+// le lexème k s'écrit-il word ?
+fn is_at(p: ptr<P>, k: u64, word: slice<u8>) -> bool {
     var tk: slice<u64> = p[0].tk
     var kd: u64 = tk[k * 5]
     if (kd != T_NAME && kd != T_OP) {
@@ -124,20 +124,20 @@ fn is_at(p: ptr<P>, k: u64, wd: slice<u8>) -> bool {
     }
     var a: u64 = tk[k * 5 + 1]
     var b: u64 = tk[k * 5 + 2]
-    if (b - a != wd.len) {
+    if (b - a != word.len) {
         return 0
     }
     var s: slice<u8> = p[0].src
-    for (var j: u64 = 0; j < wd.len; j += 1) {
-        if (s[a + j] != wd[j]) {
+    for (var j: u64 = 0; j < word.len; j += 1) {
+        if (s[a + j] != word[j]) {
             return 0
         }
     }
     return 1
 }
 
-fn is(p: ptr<P>, wd: slice<u8>) -> bool {
-    return is_at(p, p[0].at, wd)
+fn is(p: ptr<P>, word: slice<u8>) -> bool {
+    return is_at(p, p[0].at, word)
 }
 
 // le lexème k touche-t-il le suivant (sans blanc) ?
@@ -151,15 +151,15 @@ fn next(p: ptr<P>) {
     }
 }
 
-fn expect(p: ptr<P>, wd: slice<u8>) {
-    if (!is(p, wd)) {
+fn expect(p: ptr<P>, word: slice<u8>) {
+    if (!is(p, word)) {
         fail(p, "syntaxe invalide")
     }
     next(p)
 }
 
-fn accept(p: ptr<P>, wd: slice<u8>) -> bool {
-    if (is(p, wd)) {
+fn accept(p: ptr<P>, word: slice<u8>) -> bool {
+    if (is(p, word)) {
         next(p)
         return 1
     }
@@ -334,8 +334,7 @@ fn declare(p: ptr<P>, name: u64) -> u64 {
         var found: bool = 1
         while (found) {
             var m: u64 = mark(p)
-            var base: slice<u8> = text_of(p, name)
-            put_str(p, base)
+            put_str(p, text_of(p, name))
             put_str(p, "__")
             put_number(p, k)
             made = since(p, m)
@@ -1203,8 +1202,7 @@ fn quoted(w: ptr<Writer>, s: slice<u8>) {
 }
 
 fn text(p: ptr<P>, w: ptr<Writer>, r: u64) {
-    var s: slice<u8> = text_of(p, r)
-    quoted(w, s)
+    quoted(w, text_of(p, r))
 }
 
 fn list(p: ptr<P>, w: ptr<Writer>, head: u64) {

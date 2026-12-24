@@ -62,8 +62,7 @@ fn main(argc: i32, argv: ptr<ptr<u8>>) -> i32 {
         write_byte(&w, ':')
         write_u64(&w, tk[i + 4])
         write_byte(&w, ' ')
-        var name: slice<u8> = kind_name(kind)
-        write_str(&w, name)
+        write_str(&w, kind_name(kind))
         write_byte(&w, ' ')
         if (kind == T_NL) {
             write_str(&w, "\\n")

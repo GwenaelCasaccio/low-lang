@@ -8259,9 +8259,16 @@ fichier de cas limites (`tests/data/bootstrap/edges.cl`), en x86-64 comme en aar
 sous-ensemble, il s'arrête sur une erreur avec sa ligne et sa colonne. Il lit ses propres
 42 Ko en 3 ms ; le parser Python met 0,86 s, dump compris.
 
-Les manques qu'il a relevés sont dans #722 : une tranche rendue par un appel ne passe pas en
-argument, les fonctions importées partagent un seul espace de noms, `word`, `opt` et `sp` sont
-réservés, et `for` ne s'écrit pas sans initialisation.
+Il a relevé des manques (#722), comblés depuis :
+- une tranche rendue par un appel passe en argument : `write_str(&w, kind_name(k))` range
+  d'abord `kind_name(k)` dans sa variable, dans un appel seul, `var`, `=` ou `return` ;
+- `for (; k < n; k += 1)` et `for (init; c; )` s'écrivent, sans initialisation ou sans pas ;
+- une taille d'accès (`word`, `byte`...) n'est un mot-clé que devant ` ptr` ou ` [`, avec une
+  espace : ailleurs, `word` et `word[j]` sont des noms ; `opt` n'en est un que dans
+  `opt(...) {`, et une fonction peut s'appeler `opt`.
+
+Les fonctions importées partagent encore un seul espace de noms, et `sp` reste un nom de
+registre.
 
 Les lexèmes sont atomiques et sans contexte :
 - `NAME` comprend les mots-clés ;

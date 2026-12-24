@@ -171,7 +171,6 @@ _REFINED_SLICE = re.compile(r"slice<(.+), (\w+)>")  # a: slice<f32, n>, a parame
 FRAME_BYTES = "frame_bytes"  # @expect(frame_bytes <= 64) before an async fn: the size of its frame (asyncs.py)
 VS_C = "vs_c"  # @expect(vs_c <= 1.05) before fn: the call against its C reference (bench --against)
 BRANCH_METRICS = ("mispredict_rate", "true_rate")  # @branch(mispredict_rate <= 0.02): per execution
-SIZE_WORDS = frozenset({"byte", "word", "dword", "qword", "xmmword", "ymmword", "zmmword"})  # [rsp]: an access size
 
 
 @cache
@@ -205,12 +204,13 @@ def _bounds_mode(token: Token, meta: Meta) -> str:
 
 
 def reserved_words() -> frozenset[str]:
-    """The keywords of the grammar ("var", "return"...) and the sizes of a memory access (word...)."""
+    """The keywords of the grammar ("var", "return"...). A size of a memory access (word...) is a
+    keyword only before `ptr` or `[` (#722): a name elsewhere."""
     import re  # noqa: PLC0415
 
     grammar = files("cpu_lang").joinpath("grammar.lark").read_text()
     code = "\n".join(line.split("//", 1)[0] for line in grammar.splitlines())
-    return frozenset(re.findall(r'"([a-z_]+)"', code)) | SIZE_WORDS
+    return frozenset(re.findall(r'"([a-z_]+)"', code))
 
 
 CHAR_ESCAPES = {"n": 10, "r": 13, "t": 9, "0": 0, "\\": 92, "'": 39, '"': 34}
@@ -1280,9 +1280,13 @@ class _ToSyntax(Transformer[Token, s.Module]):
         if isinstance(loop.cond, s.Bind):
             raise ParseError(f"{attr} : pas devant while {loop.cond}", loop.line, 1)
 
-    def cfor_stmt(self, meta: Meta, ch: list[Any]) -> s.For:
+    def cfor_stmt(self, meta: Meta, ch: list[Any]) -> s.For | list[s.Stmt]:
         *expects, init, cond, step, body = ch
-        return s.For(init, cond, step, body, (*expects, *_branch_expects(body)), meta.line)
+        every = (*expects, *_branch_expects(body))
+        if init is None or step is None:  # for (; c; step), for (init; c; ): `if (c) { do ... }`, step its latch (#722)
+            loop = s.Loop(body, cond, every, meta.line, latch=(step,) if step is not None else ())
+            return [*([init] if init is not None else []), s.If(cond, (loop,), (), None, meta.line)]
+        return s.For(init, cond, step, body, every, meta.line)
 
     def gen_for(self, meta: Meta, ch: list[Any]) -> s.GenFor:
         k = next(i for i, c in enumerate(ch) if not isinstance(c, s.Expect))
@@ -2175,10 +2179,7 @@ def parse(
 
         pos = e.pos_in_stream or 0
         at = re.match(r"[A-Za-z_][A-Za-z0-9_]*", source[pos:])
-        before = re.search(r"([A-Za-z_][A-Za-z0-9_]*)[\t ]*$", source[:pos])  # `return word`: read as a size
         token = str(getattr(e, "token", "")).strip() or (at.group(0) if at else "")
-        if token not in reserved_words() and before is not None and before.group(1) in SIZE_WORDS:
-            token = before.group(1)
         hint = f" : '{token}' est un mot réservé, choisis un autre nom" if token in reserved_words() else ""
         raise ParseError(f"syntaxe invalide près de {e.get_context(source).strip()!r}{hint}", e.line, e.column) from e
     try:
