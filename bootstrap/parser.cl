@@ -4750,3 +4750,33 @@ fn parse_source(p: ptr<P>, path: slice<u8>, src: slice<u8>) -> u64 {
     fold_globals(p)
     return 0
 }
+
+// un module importé (modules.resolve) : son arbre dans la même arène, ses déclarations dans des
+// listes neuves ; l'appelant garde celles d'avant, et remet path, src et tk
+fn parse_more(p: ptr<P>, path: slice<u8>, src: slice<u8>) {
+    p[0].path = path
+    p[0].src = src
+    var t: Vec<u64>
+    vec_init(u64, &t)
+    tokenize(&t, &p[0].heap, p[0].src)
+    p[0].tk = vec_slice(u64, &t)
+    p[0].at = 0
+    vec_init(u64, &p[0].imports)
+    vec_init(u64, &p[0].globals)
+    vec_init(u64, &p[0].structs)
+    vec_init(u64, &p[0].enums)
+    vec_init(u64, &p[0].tests)
+    vec_init(u64, &p[0].externs)
+    vec_init(u64, &p[0].interfaces)
+    vec_init(u64, &p[0].schedules)
+    vec_init(u64, &p[0].impls)
+    vec_init(u64, &p[0].functions)
+    vec_init(u64, &p[0].taken)
+    vec_init(u64, &p[0].visible)
+    vec_init(u64, &p[0].renamed)
+    p[0].in_test = 0
+    p[0].safety = 0
+    p[0].fkind = 0
+    module(p)
+    fold_globals(p)
+}

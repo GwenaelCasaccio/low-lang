@@ -3,6 +3,7 @@
 //   cpu-lang build bootstrap/ir.cl -o ir
 //   ./ir f.cl                      // l'IR, une ligne par fonction : le texte de `cpu-lang ir`
 //   ./ir f.cl --target aarch64     // celui d'aarch64 (ou la ligne `target aarch64` du fichier)
+//   ./ir f.cl --lib src/cpu_lang/lib   // où trouver std.* (un import se lit d'abord à côté du fichier)
 //
 // Le fichier est lu par parser.cl ; les passes communes (sema.prepared) le récrivent, puis chaque
 // fonction a ses durées de vie (exprs.live_ranges), ses registres (exprs.allocate) et ses
@@ -12,7 +13,7 @@
 //
 // Premier jalon : des fonctions sur des u64 : paramètres, variables, + - * / % & | ^ << >>,
 // if / else, while, for, break, continue, return (@expect, @data), les const entières, les
-// globales u64 / i64 ([rip + nom], adrp + :lo12:), les appels aux fonctions du module ; sur x86-64
+// globales u64 / i64 ([rip + nom], adrp + :lo12:), les imports (modules.resolve, reached), les appels aux fonctions du module ; sur x86-64
 // (sema, exprs.Lowerer) et sur aarch64 (aarch64.lower, homes.assign) ; tous les entiers
 // (u8..u64, i8..i64) et leurs conversions, et les pointeurs p[i], sur les deux cibles
 // (exprs.Lowerer.index_mem : indices affines, éléments étroits, comparés en place ; aarch64.address).
@@ -152,6 +153,7 @@ const MAXV = 64         // variables par fonction (un mot de bits par position)
 struct M {
     n: u64
     fnode: [u64; 256]       // la fonction (N_FUNCTION)
+    fmod: [u64; 256]        // le module d'où elle vient (import), NONE pour le fichier
     body: [u64; 256]        // son corps, récrit (while, conditions finies par ||)
     nparams: [u64; 256]
     has_ret: [u64; 256]
@@ -607,7 +609,15 @@ fn check_global(p: ptr<P>, g: u64) {
 }
 
 // (Global nom type nombre [valeurs] const ligne "texte") (astdump, la taille déjà comptée)
-fn dump_global(p: ptr<P>, w: ptr<Writer>, g: u64) {
+// module="std.mem" : une fonction importée (irdump.FUNCTION_FIELDS, après body)
+fn fn_module(p: ptr<P>, w: ptr<Writer>, module: u64) {
+    if (module != NONE) {
+        write_str(w, " module=")
+        quoted_ref(p, w, module)
+    }
+}
+
+fn dump_global(p: ptr<P>, w: ptr<Writer>, g: u64, module: u64) {
     write_str(w, "(Global ")
     quoted_ref(p, w, get(p, g, 2))
     write_byte(w, ' ')
@@ -648,6 +658,10 @@ fn dump_global(p: ptr<P>, w: ptr<Writer>, g: u64) {
     if (text != 0) {
         write_byte(w, ' ')
         quoted_ref(p, w, text - 1)
+    }
+    if (module != NONE) {                      // module="std.mem" : une globale importée
+        write_str(w, " module=")
+        quoted_ref(p, w, module)
     }
     write_str(w, ")\n")
 }
@@ -7306,6 +7320,7 @@ fn lower_function(p: ptr<P>, m: ptr<M>, me: u64, w: ptr<Writer>, shown: u64, deb
     }
     write_str(w, "]) body=")
     dump_nodes(p, w, ir)
+    fn_module(p, w, m[0].fmod[me])
     write_str(w, ")\n")
 }
 
@@ -9454,6 +9469,7 @@ fn a_function(c: ptr<C>, w: ptr<Writer>) {
     }
     write_str(w, " body=")
     dump_nodes(p, w, c[0].out)
+    fn_module(p, w, c[0].m[0].fmod[c[0].me])
     write_str(w, ")\n")
 }
 
@@ -9465,6 +9481,423 @@ fn arg_is(a: ptr<u8>, word: slice<u8>) -> bool {
         }
     }
     return a[word.len] == 0
+}
+
+// --- les imports (modules.resolve, modules._merge, modules.reached) ---------------------------------
+
+// chaque fichier lu, le programme compris : ses fonctions et ses globales à la suite dans fns et
+// gls (avec leur module, NONE pour celles du fichier), celles de ses imports fusionnées après
+struct L {
+    lib: u64                // --lib : le dossier de la bibliothèque (un texte, / au bout), ou NONE
+    fns: Vec<u64>
+    fmod: Vec<u64>
+    gls: Vec<u64>
+    gmod: Vec<u64>
+    tst: Vec<u64>           // les tests de chaque fichier (ses globales de test restent chez lui)
+    path: [u64; 64]         // les fichiers lus : leur chemin, leurs plages dans fns, gls et tst
+    f0: [u64; 64]
+    f1: [u64; 64]
+    g0: [u64; 64]
+    g1: [u64; 64]
+    t0: [u64; 64]
+    t1: [u64; 64]
+    nm: u64
+    stack: [u64; 64]        // ceux en cours de lecture : un import circulaire
+    ns: u64
+    names: Vec<u64>         // ce que nomme une fonction (mentions)
+    calls: Vec<u64>
+    locals: Vec<u64>
+}
+
+fn has_text(p: ptr<P>, v: ptr<Vec<u64>>, r: u64) -> bool {
+    var s: slice<u64> = vec_slice(u64, v)
+    for (var j: u64 = 0; j < s.len; j += 1) {
+        if (same_text(p, s[j], r)) {
+            return 1
+        }
+    }
+    return 0
+}
+
+// les noms, les bases de a[i] et les appels d'un morceau de syntaxe ; les variables déclarées à part
+fn mention_list(p: ptr<P>, l: ptr<L>, head: u64) {
+    var k: u64 = head
+    while (k != NIL && k != NONE) {
+        mention(p, l, k)
+        k = get(p, k, 7)
+    }
+}
+
+fn mention(p: ptr<P>, l: ptr<L>, e: u64) {
+    if (e == NIL || e == NONE) {
+        return
+    }
+    var kd: u64 = get(p, e, 0)
+    if (kd == N_NAME) {
+        vec_push_or_exit(u64, &l[0].names, &p[0].heap, get(p, e, 2))
+    } else if (kd == N_INDEX || kd == N_RANGE) {
+        vec_push_or_exit(u64, &l[0].names, &p[0].heap, get(p, e, 2))
+        mention(p, l, get(p, e, 4))
+        if (kd == N_RANGE) {
+            mention(p, l, get(p, e, 5))
+        }
+    } else if (kd == N_FNCALL) {
+        vec_push_or_exit(u64, &l[0].calls, &p[0].heap, get(p, e, 2))
+        mention_list(p, l, get(p, e, 4))
+    } else if (kd == N_BINOP || kd == N_COND || kd == N_BOOLOP || kd == N_ASSIGN) {
+        mention(p, l, get(p, e, 4))
+        mention(p, l, get(p, e, 5))
+    } else if (kd == N_CONVERT || kd == N_NOT || kd == N_REF || kd == N_RETURN || kd == N_CALLSTMT || kd == N_ASSERT) {
+        mention(p, l, get(p, e, 4))
+    } else if (kd == N_VALUES) {
+        mention_list(p, l, get(p, e, 4))
+    } else if (kd == N_VARDECL) {
+        vec_push_or_exit(u64, &l[0].locals, &p[0].heap, get(p, e, 2))
+        mention(p, l, get(p, e, 4))
+    } else if (kd == N_IF) {
+        mention(p, l, get(p, e, 4))
+        mention_list(p, l, get(p, e, 5))
+        mention_list(p, l, get(p, e, 6))
+    } else if (kd == N_WHILE || kd == N_LOOP) {
+        mention(p, l, get(p, e, 4))
+        mention_list(p, l, get(p, e, 5))
+    } else if (kd == N_FOR) {
+        mention_list(p, l, get(p, e, 2))
+        mention(p, l, get(p, e, 4))
+        mention_list(p, l, get(p, e, 5))
+        mention_list(p, l, get(p, e, 6))
+    } else if (kd == N_TEST) {
+        mention_list(p, l, get(p, e, 5))
+    }
+}
+
+fn mentions_init(p: ptr<P>, l: ptr<L>) {
+    vec_init(u64, &l[0].names)
+    vec_init(u64, &l[0].calls)
+    vec_init(u64, &l[0].locals)
+}
+
+// une globale qui a une adresse (pas une const entière, remplacée par son nombre : Global.symbol)
+fn global_symbol(p: ptr<P>, g: u64) -> bool {
+    if ((get(p, g, 6) & 1) == 0 || get(p, g, 4) != NONE) {
+        return 1
+    }
+    var k: slice<u8> = text_of(p, get(p, g, 3))
+    return word_is(k, "f32") || word_is(k, "f64")
+}
+
+// le dossier d'un chemin, / au bout ("" : le répertoire courant)
+fn dir_of(p: ptr<P>, path: u64) -> u64 {
+    var s: slice<u8> = text_of(p, path)
+    var end: u64 = 0
+    for (var j: u64 = 0; j < s.len; j += 1) {
+        if (s[j] == '/') {
+            end = j + 1
+        }
+    }
+    return text_ref(path >> 24, end)
+}
+
+// modules.find : dir + a/b.cl pour import a.b
+fn module_file(p: ptr<P>, dir: u64, name: u64) -> u64 {
+    var m: u64 = mark(p)
+    put_ref(p, dir)
+    var n: slice<u8> = text_of(p, name)
+    for (var j: u64 = 0; j < n.len; j += 1) {
+        var t: slice<u8> = text_of(p, name)
+        if (t[j] == '.') {
+            put_byte(p, '/')
+        } else {
+            put_byte(p, t[j])
+        }
+    }
+    put_str(p, ".cl")
+    return since(p, m)
+}
+
+// le chemin, fini par un 0, dans buf (4096 octets)
+fn c_path(p: ptr<P>, path: u64, buf: ptr<u8>) {
+    var s: slice<u8> = text_of(p, path)
+    if (s.len >= 4096) {
+        unsupported("un chemin de plus de 4095 octets")
+    }
+    for (var j: u64 = 0; j < s.len; j += 1) {
+        buf[j] = s[j]
+    }
+    buf[s.len] = 0
+}
+
+fn import_error(p: ptr<P>, ln: u64, name: u64, what: slice<u8>) {
+    eprint(p[0].path)
+    eprint(":")
+    var out: [u8; 32]
+    var w: Writer
+    writer_init(&w, 2, out[..])
+    write_u64(&w, ln)
+    writer_flush(&w)
+    eprint(": erreur: import ")
+    eprint(text_of(p, name))
+    eprint(" : ")
+    eprint(what)
+    eprint("\n")
+    sys_exit_group(2)
+}
+
+// modules._merge : le fichier c (lu par l'import name) dans le fichier k, dont la liste est au bout
+fn merge_into(p: ptr<P>, l: ptr<L>, k: u64, c: u64, name: u64, ln: u64) {
+    for (var j: u64 = l[0].f0[c]; j < l[0].f1[c]; j += 1) {
+        var f: u64 = vget(&l[0].fns, j)
+        var origin: u64 = vget(&l[0].fmod, j)
+        if (origin == NONE) {
+            origin = name
+        }
+        var skip: u64 = 0
+        var n: u64 = l[0].fns.len
+        for (var i: u64 = l[0].f0[k]; i < n; i += 1) {
+            if (same_text(p, get(p, vget(&l[0].fns, i), 2), get(p, f, 2))) {
+                var other: u64 = vget(&l[0].fmod, i)
+                if (other == NONE || !same_text(p, other, origin)) {
+                    import_error(p, ln, name, "une fonction déjà définie")
+                }
+                skip = 1
+            }
+        }
+        if (skip == 0) {
+            vec_push_or_exit(u64, &l[0].fns, &p[0].heap, f)
+            vec_push_or_exit(u64, &l[0].fmod, &p[0].heap, origin)
+        }
+    }
+    // les globales que seuls ses tests nomment restent chez lui
+    mentions_init(p, l)
+    for (var j: u64 = l[0].f0[c]; j < l[0].f1[c]; j += 1) {
+        mention_list(p, l, get(p, vget(&l[0].fns, j), 5))
+    }
+    for (var j: u64 = l[0].g0[c]; j < l[0].g1[c]; j += 1) {
+        var size: u64 = get(p, vget(&l[0].gls, j), 4)
+        if (size != NONE && is_kind(p, size, N_NAME)) {
+            vec_push_or_exit(u64, &l[0].names, &p[0].heap, get(p, size, 2))
+        }
+    }
+    var used: Vec<u64>
+    @copy
+    used = l[0].names
+    mentions_init(p, l)
+    for (var j: u64 = l[0].t0[c]; j < l[0].t1[c]; j += 1) {
+        mention(p, l, vget(&l[0].tst, j))
+    }
+    for (var j: u64 = l[0].g0[c]; j < l[0].g1[c]; j += 1) {
+        var g: u64 = vget(&l[0].gls, j)
+        if (has_text(p, &l[0].names, get(p, g, 2)) && !has_text(p, &used, get(p, g, 2))) {
+            continue
+        }
+        var skip2: u64 = 0
+        var n2: u64 = l[0].gls.len
+        for (var i: u64 = l[0].g0[k]; i < n2; i += 1) {
+            var h: u64 = vget(&l[0].gls, i)
+            if (same_text(p, get(p, h, 2), get(p, g, 2))) {
+                if (h != g) {
+                    import_error(p, ln, name, "une globale déjà définie")
+                }
+                skip2 = 1
+            }
+        }
+        if (skip2 == 0) {
+            var gm: u64 = vget(&l[0].gmod, j)
+            if (gm == NONE) {
+                gm = name
+            }
+            vec_push_or_exit(u64, &l[0].gls, &p[0].heap, g)
+            vec_push_or_exit(u64, &l[0].gmod, &p[0].heap, gm)
+        }
+    }
+}
+
+// le fichier que p vient de lire (son chemin path) : ses imports lus, puis sa liste fusionnée
+fn gather_module(p: ptr<P>, l: ptr<L>, path: u64) -> u64 {
+    if (p[0].structs.len + p[0].enums.len + p[0].externs.len + p[0].impls.len + p[0].interfaces.len + p[0].schedules.len != 0) {
+        unsupported("des structs, des enums ou des externs")
+    }
+    var fs: slice<u64> = vec_slice(u64, &p[0].functions)
+    var gs: slice<u64> = vec_slice(u64, &p[0].globals)
+    var ts: slice<u64> = vec_slice(u64, &p[0].tests)
+    var ims: slice<u64> = vec_slice(u64, &p[0].imports)
+    if (ims.len > 64) {
+        unsupported("plus de 64 imports")
+    }
+    var imps: [u64; 64]
+    for (var j: u64 = 0; j < ims.len; j += 1) {
+        imps[j] = ims[j]
+    }
+    var nimp: u64 = ims.len
+    var t0: u64 = l[0].tst.len
+    for (var j: u64 = 0; j < ts.len; j += 1) {
+        vec_push_or_exit(u64, &l[0].tst, &p[0].heap, ts[j])
+    }
+    var t1: u64 = l[0].tst.len
+    // ses fonctions et ses globales, mises de côté : un import relit p
+    var own: Vec<u64>
+    vec_init(u64, &own)
+    for (var j: u64 = 0; j < fs.len; j += 1) {
+        vec_push_or_exit(u64, &own, &p[0].heap, fs[j])
+    }
+    var nf: u64 = fs.len
+    for (var j: u64 = 0; j < gs.len; j += 1) {
+        vec_push_or_exit(u64, &own, &p[0].heap, gs[j])
+    }
+    if (l[0].ns == 64) {
+        unsupported("plus de 64 imports imbriqués")
+    }
+    l[0].stack[l[0].ns] = path
+    l[0].ns += 1
+    var kids: [u64; 64]
+    var base: u64 = dir_of(p, path)
+    for (var j: u64 = 0; j < nimp; j += 1) {
+        kids[j] = load_module(p, l, imps[j], base)
+    }
+    l[0].ns -= 1
+    if (l[0].nm == 64) {
+        unsupported("plus de 64 modules")
+    }
+    var k: u64 = l[0].nm
+    l[0].nm += 1
+    l[0].path[k] = path
+    l[0].t0[k] = t0
+    l[0].t1[k] = t1
+    l[0].f0[k] = l[0].fns.len
+    l[0].g0[k] = l[0].gls.len
+    for (var j: u64 = 0; j < own.len; j += 1) {
+        if (j < nf) {
+            vec_push_or_exit(u64, &l[0].fns, &p[0].heap, vget(&own, j))
+            vec_push_or_exit(u64, &l[0].fmod, &p[0].heap, NONE)
+        } else {
+            vec_push_or_exit(u64, &l[0].gls, &p[0].heap, vget(&own, j))
+            vec_push_or_exit(u64, &l[0].gmod, &p[0].heap, NONE)
+        }
+    }
+    for (var j: u64 = 0; j < nimp; j += 1) {
+        var twice: u64 = 0                     // le même module deux fois : une seule
+        for (var i: u64 = 0; i < j; i += 1) {
+            if (kids[i] == kids[j]) {
+                twice = 1
+            }
+        }
+        if (twice == 0) {
+            merge_into(p, l, k, kids[j], get(p, imps[j], 2), get(p, imps[j], 1))
+        }
+    }
+    l[0].f1[k] = l[0].fns.len
+    l[0].g1[k] = l[0].gls.len
+    return k
+}
+
+// modules.resolve, pour un import : le fichier trouvé (son dossier, puis la bibliothèque), lu une fois
+fn load_module(p: ptr<P>, l: ptr<L>, imp: u64, base: u64) -> u64 {
+    var name: u64 = get(p, imp, 2)
+    var ln: u64 = get(p, imp, 1)
+    if (get(p, imp, 3) != NONE) {
+        unsupported("un import avec as")
+    }
+    var path: u64 = module_file(p, base, name)
+    var buf: [u8; 4096]
+    c_path(p, path, &buf[0])
+    var (src: ptr<u8>, n: i64) = file_map(&buf[0])
+    if (n < 0 && l[0].lib != NONE) {
+        path = module_file(p, l[0].lib, name)
+        c_path(p, path, &buf[0])
+        var (src2: ptr<u8>, n2: i64) = file_map(&buf[0])
+        src = src2
+        n = n2
+    }
+    if (n < 0) {
+        import_error(p, ln, name, "module introuvable")
+    }
+    for (var j: u64 = 0; j < l[0].ns; j += 1) {
+        if (same_text(p, l[0].stack[j], path)) {
+            import_error(p, ln, name, "import circulaire")
+        }
+    }
+    for (var j: u64 = 0; j < l[0].nm; j += 1) {
+        if (same_text(p, l[0].path[j], path)) {
+            return j
+        }
+    }
+    var target: u64 = p[0].target
+    parse_more(p, text_of(p, path), slice(src, u64(n)))
+    p[0].target = target
+    return gather_module(p, l, path)
+}
+
+// modules.reached : les fonctions et les globales importées que rien du fichier n'atteint, ôtées ;
+// les restantes dans p.functions et p.globals, leur module dans gm
+fn reached_only(p: ptr<P>, l: ptr<L>, k: u64, fm: ptr<Vec<u64>>, gm: ptr<Vec<u64>>) {
+    var f0: u64 = l[0].f0[k]
+    var nf: u64 = l[0].f1[k] - f0
+    if (nf > 1024) {
+        unsupported("plus de 1024 fonctions")
+    }
+    var seen: [u64; 1024]
+    var todo: [u64; 1024]
+    var nt: u64 = 0
+    for (var j: u64 = 0; j < nf; j += 1) {
+        seen[j] = 0
+        if (vget(&l[0].fmod, f0 + j) == NONE) {
+            seen[j] = 1
+            todo[nt] = j
+            nt += 1
+        }
+    }
+    var all: Vec<u64>
+    vec_init(u64, &all)
+    while (nt > 0) {
+        nt -= 1
+        var f: u64 = vget(&l[0].fns, f0 + todo[nt])
+        mentions_init(p, l)
+        var prm: u64 = get(p, f, 4)
+        while (prm != NIL) {
+            vec_push_or_exit(u64, &l[0].locals, &p[0].heap, get(p, prm, 2))
+            prm = get(p, prm, 7)
+        }
+        mention_list(p, l, get(p, f, 5))
+        for (var pass: u64 = 0; pass < 2; pass += 1) {
+            var ws: slice<u64> = vec_slice(u64, &l[0].names)
+            if (pass == 1) {
+                ws = vec_slice(u64, &l[0].calls)
+            }
+            for (var i: u64 = 0; i < ws.len; i += 1) {
+                if (pass == 0 && has_text(p, &l[0].locals, ws[i])) {
+                    continue
+                }
+                if (!has_text(p, &all, ws[i])) {
+                    vec_push_or_exit(u64, &all, &p[0].heap, ws[i])
+                }
+                for (var j: u64 = 0; j < nf; j += 1) {
+                    if (seen[j] == 0 && same_text(p, get(p, vget(&l[0].fns, f0 + j), 2), ws[i])) {
+                        seen[j] = 1
+                        todo[nt] = j
+                        nt += 1
+                    }
+                }
+            }
+        }
+    }
+    vec_init(u64, &p[0].functions)
+    vec_init(u64, fm)
+    for (var j: u64 = 0; j < nf; j += 1) {
+        if (seen[j] == 1) {
+            vec_push_or_exit(u64, &p[0].functions, &p[0].heap, vget(&l[0].fns, f0 + j))
+            vec_push_or_exit(u64, fm, &p[0].heap, vget(&l[0].fmod, f0 + j))
+        }
+    }
+    vec_init(u64, &p[0].globals)
+    vec_init(u64, gm)
+    for (var j: u64 = l[0].g0[k]; j < l[0].g1[k]; j += 1) {
+        var g: u64 = vget(&l[0].gls, j)
+        var m: u64 = vget(&l[0].gmod, j)
+        if (m == NONE || !global_symbol(p, g) || has_text(p, &all, get(p, g, 2))) {
+            vec_push_or_exit(u64, &p[0].globals, &p[0].heap, g)
+            vec_push_or_exit(u64, gm, &p[0].heap, m)
+        }
+    }
 }
 
 fn main(argc: i32, argv: ptr<ptr<u8>>) -> i32 {
@@ -9486,9 +9919,38 @@ fn main(argc: i32, argv: ptr<ptr<u8>>) -> i32 {
     if (parse_source(&p, slice(name, len), slice(src, u64(n))) != 0) {
         return 2
     }
-    if (p.imports.len + p.structs.len + p.enums.len + p.externs.len != 0) {
-        unsupported("des imports, des structs ou des externs")
+    var ld: L
+    ld.lib = NONE
+    for (var k: u64 = 2; k + 1 < u64(argc); k += 1) {
+        if (arg_is(argv[k], "--lib")) {     // le dossier de la bibliothèque (std.*)
+            var lm: u64 = mark(&p)
+            var lp: ptr<u8> = argv[k + 1]
+            var ll: u64 = 0
+            while (lp[ll] != 0) {
+                put_byte(&p, lp[ll])
+                ll += 1
+            }
+            if (ll > 0 && lp[ll - 1] != '/') {
+                put_byte(&p, '/')
+            }
+            ld.lib = since(&p, lm)
+        }
     }
+    vec_init(u64, &ld.fns)
+    vec_init(u64, &ld.fmod)
+    vec_init(u64, &ld.gls)
+    vec_init(u64, &ld.gmod)
+    vec_init(u64, &ld.tst)
+    ld.nm = 0
+    ld.ns = 0
+    var main_tk: slice<u64> = p.tk
+    var km: u64 = gather_module(&p, &ld, word_ref(&p, slice(name, len)))
+    p.path = slice(name, len)
+    p.src = slice(src, u64(n))
+    p.tk = main_tk
+    var fmods: Vec<u64>
+    var gmods: Vec<u64>
+    reached_only(&p, &ld, km, &fmods, &gmods)
     var gs: slice<u64> = vec_slice(u64, &p.globals)
     for (var g: u64 = 0; g < gs.len; g += 1) {
         check_global(&p, gs[g])
@@ -9519,12 +9981,15 @@ fn main(argc: i32, argv: ptr<ptr<u8>>) -> i32 {
                 m[0].a64 = 1
             }
             k += 1
+        } else if (arg_is(argv[k], "--lib") && k + 1 < na) {
+            k += 1
         } else {
             debug = 1
         }
     }
     for (var j: u64 = 0; j < fns.len; j += 1) {  // les signatures, connues de chaque fonction (Kinds)
         m[0].fnode[j] = fns[j]
+        m[0].fmod[j] = vget(&fmods, j)
     }
     for (var j: u64 = 0; j < fns.len; j += 1) {
         prepare(&p, m, j, fns[j])
@@ -9545,7 +10010,7 @@ fn main(argc: i32, argv: ptr<ptr<u8>>) -> i32 {
         lower_function(&p, m, j, &w, 1, debug)
     }
     for (var g: u64 = 0; g < gs.len; g += 1) {
-        dump_global(&p, &w, gs[g])
+        dump_global(&p, &w, gs[g], vget(&gmods, g))
     }
     if (m[0].a64 == 1) {
         write_str(&w, "target=\"aarch64\"\n")

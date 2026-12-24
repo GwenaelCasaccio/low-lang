@@ -8421,7 +8421,10 @@ Une `const` entière est remplacée par son nombre ; les globales s'écrivent ap
 taille `[T; N]` comptée. Sur x86-64, une globale `u64` ou `i64` modifiable se lit et s'écrit en
 place (`qword [nom]`, `[rip + nom]`), comme une variable déversée, sans jamais prendre de registre ;
 sur aarch64, `adrp` donne sa page, puis `ldr` / `str` à `:lo12:nom` (une écriture passe par x17), et
-une rotation ne se reconnaît que sur une variable de la fonction.
+une rotation ne se reconnaît que sur une variable de la fonction. Les imports se lisent depuis le
+dossier du fichier qui importe, puis depuis `--lib DOSSIER` (la bibliothèque, pour `std.*`) ; leurs
+fonctions et leurs globales suivent celles du fichier, et seules restent celles qu'il atteint. Un
+import avec `as`, une struct, un enum ou un extern sont encore refusés.
 
 Premier jalon : tous les entiers et les pointeurs `p[i]`, sur x86-64 et aarch64. Le reste est
 refusé (`ir : ...`, code 3), jamais abaissé autrement.
