@@ -51,3 +51,10 @@ def test_cpu_lang_ast() -> None:
     res = CliRunner().invoke(app, ["ast", str(ROOT / "examples" / "cat.cl")])
     assert res.exit_code == 0, res.output
     assert res.output.splitlines()[0] == '["std.sys" 11 nil]'
+
+
+def test_the_other_fields_of_the_module_after() -> None:
+    """target, uarch, the generic uses: `name=value`, one a line, when not at their default."""
+    source = "target x86_64 uarch golden_cove\n\nfn f(v: ptr<Vec<u64>>) {\n}\n"
+    lines = astdump.dump(parser.parse(source, expand=False, imports=False)).splitlines()
+    assert lines[1:] == ['target="x86_64"', 'uarch="golden_cove"', 'generic_uses=[["Vec" 3]]']

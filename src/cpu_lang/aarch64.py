@@ -520,7 +520,9 @@ class _Fn:
                 return _Val(reg, False)
             case s.Ref(s.Index() as idx):
                 return self.lea(idx, dest)
-            case s.Ref(s.Name(n)) if n in self.arrays or n in self.globals or n in self.signatures:
+            case s.Ref(s.Name(n)) if n in self.arrays or (
+                n not in self.homes and (n in self.globals or n in self.signatures)
+            ):  # a local hides a function or a global of the same name: &named, its slot
                 return self.value(s.Name(n) if n in self.arrays else s.AddrOf(n), PTR, dest)
             case s.Ref(s.Name(n)) if isinstance(self.homes.get(n), int):  # its slot in the frame
                 reg = dest or self.temp()
