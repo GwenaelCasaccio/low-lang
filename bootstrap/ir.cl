@@ -511,6 +511,74 @@ fn loop_expects(p: ptr<P>, st: u64) -> u64 {
     return NIL
 }
 
+fn in_words(list: slice<u8>, w: slice<u8>) -> bool {
+    for (var k: u64 = 0; k + w.len + 2 <= list.len; k += 1) {
+        if (list[k] == ' ' && list[k + w.len + 1] == ' ') {
+            var same: bool = 1
+            for (var j: u64 = 0; j < w.len; j += 1) {
+                if (list[k + 1 + j] != w[j]) {
+                    same = 0
+                    break
+                }
+            }
+            if (same) {
+                return 1
+            }
+        }
+    }
+    return 0
+}
+
+// un @expect de boucle que sema._check_expect accepte sûrement ; les autres sont refusés (code 3)
+fn check_expect(p: ptr<P>, e: u64) {
+    var x: u64 = get(p, e, 6)
+    if (get(p, x, 2) != NONE) {
+        var ua: slice<u8> = text_of(p, get(p, x, 2))
+        if (!in_words(" golden_cove gracemont neoverse_n2 ", ua)) {
+            unsupported("un @expect hors des métriques connues")
+        }
+    }
+    if (get(p, x, 4) != NONE || get(p, x, 5) != 0 || get(p, e, 3) == NONE) {
+        unsupported("un @expect hors des métriques connues")
+    }
+    var metric: slice<u8> = text_of(p, get(p, e, 2))
+    var op: slice<u8> = text_of(p, get(p, e, 3))
+    var word: u64 = get(p, e, 5)
+    if (word_is(metric, "bottleneck")) {
+        if (word == NONE || !(word_is(op, "==") || word_is(op, "!="))) {
+            unsupported("un @expect hors des métriques connues")
+        }
+        var wd: slice<u8> = text_of(p, word)
+        if (!in_words(" ports frontend dependances memoire branchements atomiques bus smt ", wd)) {
+            unsupported("un @expect hors des métriques connues")
+        }
+        return
+    }
+    if (word != NONE) {
+        unsupported("un @expect hors des métriques connues")
+    }
+    if (word_is(metric, "carried")) {
+        if (get(p, x, 3) == NONE) {
+            unsupported("un @expect hors des métriques connues")
+        }
+        return
+    }
+    // les métriques comparées à un nombre (sema.METRICS, sans scaling ni cycles_per_element :
+    // elles demandent @data ou une boucle générée)
+    var known: slice<u8> = " aliasing_4k_per_iter atomics_per_iter barrier_cycles branch_sites branches_per_iter calls_per_iter checks_cycles_per_iter checks_per_iter code_lines code_uops contended_per_iter copies_cycles_per_iter copies_per_iter cycles_per_iter dispatch_instrs dtlb_misses_per_iter eliminated_per_iter false_deps_per_iter false_sharing_per_iter footprint_kib forward_fails_per_iter fused_per_iter held in_flight indirect_calls_per_iter l1_misses_per_iter l1i_misses_per_iter line_splits_per_iter lock_shared_lines merges_per_iter mispredicts_per_iter mlp overflow_cycles_per_iter packed_ops_per_iter page_walks_per_iter races_per_iter rc_ops_per_iter rob_full_per_iter scalar_fp_per_iter sharing_per_iter spills_per_iter store_forwards_per_iter uops_per_iter useful_bytes_ratio vector_bits "
+    if (get(p, x, 3) != NONE || !in_words(known, metric)) {
+        unsupported("un @expect hors des métriques connues")
+    }
+}
+
+fn check_expects(p: ptr<P>, st: u64) {
+    var e: u64 = loop_expects(p, st)
+    while (e != NIL) {
+        check_expect(p, e)
+        e = get(p, e, 7)
+    }
+}
+
 // la boucle récrite en un autre nœud garde ses @expect
 fn move_expects(p: ptr<P>, from: u64, to: u64) {
     var k: u64 = p[0].expects
@@ -4845,6 +4913,7 @@ fn lower_loop(c: ptr<C>, st: u64) -> u64 {
         }
         var back: u64 = node(p, O_LABEL, 0, label, 0, 0, 0, 0)
         body = append(p, body, node(p, I_INSTR, at, word_ref(p, "jmp"), word_ref(p, "jmp <début de boucle>"), back, NONE, P_NONE))
+        check_expects(p, st)
         var forever: u64 = node(p, I_LOOP, get(p, st, 1), label, 0, body, loop_expects(p, st), 0)
         if (c[0].lend[d] == 1) {
             set(p, forever, 7, ir_label(c, label_ref(c, "end", k)))
@@ -4862,6 +4931,7 @@ fn lower_loop(c: ptr<C>, st: u64) -> u64 {
     focus(c, get(p, st, 4))
     var end_label: u64 = label_ref(c, "end", k)
     body = append(p, body, cond_jumps(c, cond, label, 1, word_ref(p, "début de boucle"), end_label))
+    check_expects(p, st)
     var out: u64 = node(p, I_LOOP, get(p, st, 1), label, 0, body, loop_expects(p, st), 0)
     if (c[0].lend[d] == 1 || get(p, cond, 0) == N_BOOLOP) {
         set(p, out, 7, ir_label(c, end_label))
@@ -6673,8 +6743,8 @@ fn lower_function(p: ptr<P>, m: ptr<M>, me: u64, w: ptr<Writer>, shown: u64, deb
     c[0].nv = 0
     c[0].fname = get(p, f, 2)
     c[0].debug = debug
-    if (!plain_attrs(p, get(p, f, 6))) {
-        unsupported("une fonction avec des attributs")
+    if (!plain_attrs(p, get(p, f, 6)) || loop_expects(p, get(p, f, 6)) != NIL) {
+        unsupported("une fonction avec des attributs")   // un @expect de fonction change l'IR (vs_c, scaling)
     }
     var ret: u64 = get(p, f, 3)
     c[0].has_ret = 0
@@ -8651,6 +8721,7 @@ fn a_loop(c: ptr<C>, st: u64) {
     if (line == 0) {
         line = c[0].line
     }
+    check_expects(p, st)
     c[0].out = append(p, c[0].out, node(p, I_LOOP, line, top, 0, inner, loop_expects(p, st), 0))
     a_place(c, end)
 }
