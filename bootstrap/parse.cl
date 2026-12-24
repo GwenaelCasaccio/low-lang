@@ -53,7 +53,7 @@ const N_IMPORT = 25     // a: nom, b: alias ou NONE
 const N_GLOBAL = 26     // a: nom, b: type, c: nombre ou NONE, d: valeurs, e: const
 const N_STRUCT = 27     // a: nom, c: champs (des N_PARAM sans ligne)
 const N_CHAINED = 28    // a: champ ou NONE, c: intérieur, d: indice
-const N_LOOP = 29       // c: condition, d: corps (do { } while (c))
+const N_LOOP = 29       // a: rôle ou 0, c: condition, d: corps (do { } while (c))
 const N_DEFER = 30      // c: corps
 const N_FOREACH = 31    // a: variable ou NONE, b: Iter ou NIL, c: début, d: fin, e: corps
 const N_ITER = 32       // a: genre (each, enumerate...), c: suites (N_NAME), d: liaisons (N_PAIR)
@@ -75,9 +75,26 @@ const N_EXPECT2 = 44    // a: uarch ou NONE, b: arg ou NONE, c: per ou NONE
 const N_SCOPE = 45      // c: corps, d: la ligne de sa fin (celle du lexème après sa fin de ligne)
 const N_SPAWN = 46      // c: appel, d: options (N_PAIR nom, valeur)
 const N_PARALLEL = 47   // c: options, d: boucle
-const N_ATOMIC = 48     // a: opération, b: ordre, c: arguments
+const N_ATOMIC = 48     // a: opération, b: ordre, c: arguments, d: rôle ou 0
 const N_BUILTIN = 49    // a: nom, c: argument (hsum(v), splat(x) : Call)
 const N_PROFILE = 50    // @branch : a taken (repr) ou NONE, b pattern ou NONE, c bounds (check)
+const N_IFACE = 51      // a: nom, c: méthodes, d: paramètres (des N_NAME)
+const N_METHOD = 52     // a: nom, c: paramètres, d: résultat ou NONE
+const N_IMPL = 53       // a: interface, b: type, c: fonctions
+const N_FLOAT = 54      // a: repr du flottant
+const N_CLET = 55       // comptime N = v : a nom, c valeur, d type ou NONE
+const N_RED = 56        // s = sum(i in lo..hi) e : a cible, b indice (ou ""), c lo, d hi, e N_RED2
+const N_RED2 = 57       // a options (N_PAIR nom, N_IMM ou N_NAME), b corps, c genre, d Iter ou NIL
+const N_CFOR = 58       // comptime for r in lo..hi : a variable, c lo, d hi, e corps ; b pas
+const N_INSTR = 59      // xor i, i : a mnémonique (en minuscules), c opérandes
+const N_LABEL = 60      // top: : a nom
+const N_MEM = 61        // [a + i*8 + 16] : a taille ou NONE, c termes
+const N_MTERM = 62      // a registre ou NONE, b échelle, c déplacement, d négatif
+const N_CLOSURE = 63    // |x, y| [k] e : c paramètres (N_NAME), d corps, e captures (N_NAME)
+const N_AWAIT = 64      // c appel ou NIL, d condition ou NIL, a cible ou NONE
+const N_GOTO = 65       // c valeur, d étiquettes (N_NAME)
+const N_GENFOR = 66     // a variable, c appel, d corps
+const N_YIELD = 67      // c valeur
 
 const F_INLINE = 1
 const F_COMPTIME = 2
@@ -85,6 +102,8 @@ const F_ENTRY = 4
 const F_UNSAFE = 8
 const F_EXTERN = 16
 const F_VARIADIC = 32
+const F_GEN = 64
+const F_ASYNC = 128
 
 const G_TLS = 2          // N_GLOBAL e : const (1), tls, le partage (bits 2-3 : 1 shared, 2 frozen), align << 8
 
@@ -110,7 +129,11 @@ struct P {
     target: u64             // target x86_64 : le texte, ou NONE
     expects: u64            // les @expect d'une boucle ou d'une fonction : des N_PAIR (nœud, liste)
     only: u64               // les variantes (fn f() for x86_64) : des N_PAIR (attributs, noms)
+    tables: u64             // labels H = [a, b] de la fonction : des N_PAIR (nom, étiquettes)
+    fkind: u64              // async fn, gen fn : F_ASYNC, F_GEN
     externs: Vec<u64>
+    interfaces: Vec<u64>
+    impls: Vec<u64>
     uarch: u64              // uarch golden_cove, ou NONE
     // une variable par bloc (scopes.py) : les noms pris dans la fonction, ceux visibles, les renommés
     taken: Vec<u64>
@@ -615,8 +638,8 @@ fn dotted(p: ptr<P>) -> u64 {
     }
     var from: u64 = p[0].at
     next(p)
-    while (is(p, ".") && glued(p, p[0].at - 1) && glued(p, p[0].at) && (kind_at(p, p[0].at + 1) == T_NAME || kind_at(p, p[0].at + 1) == T_INT)) {
-        next(p)
+    while ((is(p, ".") || is(p, "#")) && glued(p, p[0].at - 1) && glued(p, p[0].at) && (kind_at(p, p[0].at + 1) == T_NAME || kind_at(p, p[0].at + 1) == T_INT)) {
+        next(p)                                // a.b, acc#r#0 (les noms d'un comptime for)
         next(p)
     }
     return source_ref(p, from, p[0].at)
@@ -625,6 +648,24 @@ fn dotted(p: ptr<P>) -> u64 {
 // un type : u64, ptr<ptr<u8>>, slice<u8>, Vec<u64>, [u8; 64], (u64, u64) après -> ; son texte
 // comme le parser Python l'écrit
 fn kind_text(p: ptr<P>) {
+    if (accept(p, "fn")) {                     // fn(u64) -> u64 : écrit fn(u64)->u64
+        expect(p, "(")
+        put_str(p, "fn(")
+        if (!is(p, ")")) {
+            kind_text(p)
+            while (accept(p, ",")) {
+                put_byte(p, ',')
+                kind_text(p)
+            }
+        }
+        expect(p, ")")
+        put_byte(p, ')')
+        if (accept(p, "->")) {
+            put_str(p, "->")
+            kind_text(p)
+        }
+        return
+    }
     if (accept(p, "[")) {
         kind_text(p)
         expect(p, ";")
@@ -784,12 +825,68 @@ fn arguments(p: ptr<P>) -> u64 {
     if (accept(p, ")")) {
         return NIL
     }
-    head = append(p, head, expr(p))
+    head = append(p, head, argument(p))
     while (accept(p, ",")) {
-        head = append(p, head, expr(p))
+        head = append(p, head, argument(p))
     }
     expect(p, ")")
     return head
+}
+
+// un argument : une expression, ou une comparaison (select(x < lim, x, lim))
+fn argument(p: ptr<P>) -> u64 {
+    if (is(p, "|")) {                          // |x, y| x < y : une closure, seulement en argument
+        var cln: u64 = line(p)
+        next(p)
+        var names: u64 = NIL
+        while (1 == 1) {
+            names = append(p, names, node(p, N_NAME, 0, dotted(p), 0, 0, 0, 0))
+            if (!accept(p, ",")) {
+                break
+            }
+        }
+        expect(p, "|")
+        var caps: u64 = NIL
+        if (is(p, "[") && kind_at(p, p[0].at + 1) == T_NAME && (is_at(p, p[0].at + 2, "]") || is_at(p, p[0].at + 2, ","))) {
+            next(p)                            // [k, m] : copiées
+            while (1 == 1) {
+                caps = append(p, caps, node(p, N_NAME, 0, dotted(p), 0, 0, 0, 0))
+                if (!accept(p, ",")) {
+                    break
+                }
+            }
+            expect(p, "]")
+        }
+        var cbody: u64 = argument(p)
+        return node(p, N_CLOSURE, cln, 0, 0, names, cbody, caps)
+    }
+    var e: u64 = expr(p)
+    if (cmp_op(p)) {
+        var op: u64 = source_ref(p, p[0].at, p[0].at + 1)
+        next(p)
+        return node(p, N_BINOP, 0, op, 0, e, expr(p), 0)
+    }
+    return e
+}
+
+// a < b && c <= d : ses comparaisons, une liste (refine.conjuncts)
+fn conjuncts(p: ptr<P>, c: u64) -> u64 {
+    if (get(p, c, 0) == N_BOOLOP) {
+        var op: slice<u8> = text_of(p, get(p, c, 2))
+        if (!word_is(op, "&&")) {
+            fail(p)
+        }
+        return append(p, conjuncts(p, get(p, c, 4)), conjuncts(p, get(p, c, 5)))
+    }
+    if (get(p, c, 0) != N_COND) {
+        fail(p)
+    }
+    set(p, c, 7, NIL)
+    return c
+}
+
+fn is_comparison_text(t: slice<u8>) -> bool {
+    return word_is(t, "==") || word_is(t, "!=") || word_is(t, "<") || word_is(t, "<=") || word_is(t, ">") || word_is(t, ">=")
 }
 
 fn count(p: ptr<P>, head: u64) -> u64 {
@@ -813,6 +910,22 @@ fn call(p: ptr<P>, name: u64) -> u64 {
     }
     var t: slice<u8> = text_of(p, name)
     var n: u64 = count(p, args)
+    if (n == 3 && word_is(t, "select")) {      // select(c, x, y) : BinOp(select, c, BinOp(pick, x, y))
+        var test: u64 = args
+        var x: u64 = get(p, args, 7)
+        set(p, test, 7, NIL)
+        var y: u64 = get(p, x, 7)
+        set(p, x, 7, NIL)
+        var tt: slice<u8> = ""
+        if (get(p, test, 0) == N_BINOP) {
+            tt = text_of(p, get(p, test, 2))
+        }
+        if (!is_comparison_text(tt)) {
+            test = node(p, N_BINOP, 0, word_ref(p, "!="), 0, test, imm(p, 0), 0)
+        }
+        var pick: u64 = node(p, N_BINOP, 0, word_ref(p, "pick"), 0, x, y, 0)
+        return node(p, N_BINOP, 0, name, 0, test, pick, 0)
+    }
     if (is_builtin(t)) {                       // hsum(v), splat(x), popcount(x) : Call
         if (n != 1) {
             refuse(p, at, name, "' prend un argument")
@@ -932,6 +1045,14 @@ fn named(p: ptr<P>) -> u64 {
 }
 
 fn atom(p: ptr<P>) -> u64 {
+    if (is(p, "[") || is_size(p)) {            // r = [a + i*8]
+        return mem(p)
+    }
+    if (kind(p) == T_FLOAT) {                  // 0.5 : FloatLit, le repr de Python
+        var ft: slice<u8> = text_of(p, source_ref(p, p[0].at, p[0].at + 1))
+        next(p)
+        return node(p, N_FLOAT, 0, float_repr(p, ft), 0, 0, 0, 0)
+    }
     if (kind(p) == T_INT) {
         var v: u64 = int_value(p)
         next(p)
@@ -1157,12 +1278,146 @@ fn simple_stmt(p: ptr<P>) -> u64 {
         }
         return node(p, N_RETURN, ln, 0, 0, expr(p), 0, 0)
     }
+    if (kind(p) == T_NAME && is_at(p, p[0].at + 1, ":") && kind_at(p, p[0].at + 2) == T_NL) {  // top:
+        var label: u64 = dotted(p)
+        next(p)
+        return node(p, N_LABEL, ln, label, 0, 0, 0, 0)
+    }
+    if (is_instr(p)) {                         // xor i, i : une instruction
+        var s: slice<u8> = text_of(p, source_ref(p, p[0].at, p[0].at + 1))
+        var m: u64 = mark(p)
+        for (var j: u64 = 0; j < s.len; j += 1) {
+            var c: u8 = s[j]
+            if (c >= 'A' && c <= 'Z') {
+                c = c + 32
+            }
+            put_byte(p, c)
+        }
+        var mnemonic: u64 = since(p, m)
+        next(p)
+        var ops: u64 = NIL
+        if (kind(p) != T_NL && !is(p, "}")) {
+            while (1 == 1) {
+                ops = append(p, ops, asm_operand(p))
+                if (!accept(p, ",")) {
+                    break
+                }
+            }
+        }
+        return node(p, N_INSTR, ln, mnemonic, 0, ops, 0, 0)
+    }
     return assignment(p, ln)
+}
+
+// qword ptr [...], dword [...] : une taille de mémoire (SIZE : avant ` ptr` ou ` [` seulement)
+fn is_size(p: ptr<P>) -> bool {
+    if (!(is(p, "byte") || is(p, "word") || is(p, "dword") || is(p, "qword") || is(p, "xmmword") || is(p, "ymmword") || is(p, "zmmword"))) {
+        return 0
+    }
+    var k: u64 = p[0].at
+    return !glued(p, k) && (is_at(p, k + 1, "ptr") || is_at(p, k + 1, "["))
+}
+
+// un nom suivi d'une fin de ligne, d'un opérande (nom, entier, -n, [ détaché) : une instruction
+fn is_instr(p: ptr<P>) -> bool {
+    if (kind(p) != T_NAME || is_size(p)) {
+        return 0
+    }
+    var k: u64 = p[0].at + 1
+    var nk: u64 = kind_at(p, k)
+    if (nk == T_NL || is_at(p, k, "}")) {
+        return 1
+    }
+    if (nk == T_NAME || nk == T_INT) {
+        return !is_at(p, k, "in")
+    }
+    if (is_at(p, k, "-")) {
+        return kind_at(p, k + 1) == T_INT && glued(p, k)
+    }
+    return is_at(p, k, "[") && !glued(p, k - 1)
+}
+
+fn asm_operand(p: ptr<P>) -> u64 {
+    if (is(p, "[") || is_size(p)) {
+        return mem(p)
+    }
+    if (kind(p) == T_NAME) {
+        return node(p, N_NAME, 0, dotted(p), 0, 0, 0, 0)
+    }
+    var neg: u64 = 0
+    if (accept(p, "-")) {
+        neg = 1
+    }
+    if (kind(p) != T_INT) {
+        fail(p)
+    }
+    var v: u64 = int_value(p)
+    next(p)
+    if (neg == 1) {
+        return node(p, N_IMM, 0, 0 - v, 1, 0, 0, 0)
+    }
+    return imm(p, v)
+}
+
+// [a + i*8 + 16], qword ptr [a - 8] : des termes (registre, registre*échelle, déplacement)
+fn mem(p: ptr<P>) -> u64 {
+    var size: u64 = NONE
+    if (is_size(p)) {
+        size = dotted(p)
+        accept(p, "ptr")
+    }
+    expect(p, "[")
+    var terms: u64 = NIL
+    var minus: u64 = 0
+    while (1 == 1) {
+        var t: u64 = NIL
+        if (kind(p) == T_NAME) {
+            if (minus == 1) {                  // un registre ne peut pas être soustrait
+                fail(p)
+            }
+            var r: u64 = dotted(p)
+            var scale: u64 = 1
+            if (accept(p, "*")) {
+                if (kind(p) != T_INT) {
+                    fail(p)
+                }
+                scale = int_value(p)
+                next(p)
+            }
+            t = node(p, N_MTERM, 0, r, scale, 0, 0, 0)
+        } else {
+            if (kind(p) != T_INT) {
+                fail(p)
+            }
+            var d: u64 = int_value(p)
+            next(p)
+            if (minus == 1) {
+                t = node(p, N_MTERM, 0, NONE, 1, 0 - d, 1, 0)
+            } else {
+                t = node(p, N_MTERM, 0, NONE, 1, d, 0, 0)
+            }
+        }
+        terms = append(p, terms, t)
+        if (accept(p, "+")) {
+            minus = 0
+        } else if (accept(p, "-")) {
+            minus = 1
+        } else {
+            break
+        }
+    }
+    expect(p, "]")
+    return node(p, N_MEM, 0, size, 0, terms, 0, 0)
 }
 
 // une cible, puis = valeur ou op= valeur
 fn assignment(p: ptr<P>, ln: u64) -> u64 {
-    var target: u64 = named(p)
+    var target: u64 = NIL
+    if (is(p, "[") || is_size(p)) {            // [a + 8] = r
+        target = mem(p)
+    } else {
+        target = named(p)
+    }
     if (accept(p, "=")) {
         return node(p, N_ASSIGN, ln, word_ref(p, ""), 0, target, value(p), 0)
     }
@@ -1207,9 +1462,45 @@ fn var_decl(p: ptr<P>, ln: u64) -> u64 {
     }
     var name: u64 = dotted(p)
     expect(p, ":")
+    if (is(p, "[") && on_stack(p)) {           // var buf: [u8; n] on stack @max(64)
+        next(p)
+        var em: u64 = mark(p)
+        put_str(p, "ptr<")
+        kind_text(p)
+        put_byte(p, '>')
+        var pk: u64 = since(p, em)
+        expect(p, ";")
+        var n: u64 = expr(p)
+        expect(p, "]")
+        expect(p, "on")
+        expect(p, "stack")
+        expect(p, "@")
+        expect(p, "max")
+        expect(p, "(")
+        var most: u64 = expr(p)
+        expect(p, ")")
+        var sname: u64 = declare(p, name)
+        var out: u64 = node(p, N_VARDECL, ln, sname, pk, NIL, 0, 0)
+        var nk: u64 = get(p, n, 0)
+        if (nk != N_IMM && nk != N_NAME) {     // une variable pour le nombre : stack_alloc prend des noms
+            var m: u64 = mark(p)
+            put_str(p, "_stack_")
+            put_str(p, text_of(p, sname))
+            var counted: u64 = since(p, m)
+            out = append(p, out, node(p, N_VARDECL, ln, counted, word_ref(p, "u64"), n, 0, 0))
+            n = node(p, N_NAME, 0, counted, 0, 0, 0, 0)
+        }
+        var alloc: u64 = atomic(p, "stack_alloc", append(p, n, most), "seq_cst", "")
+        return append(p, out, assign(p, node(p, N_NAME, 0, sname, 0, 0, 0, 0), "", alloc, ln))
+    }
     var k: u64 = parse_kind(p)
     var init: u64 = NIL
     if (accept(p, "=")) {
+        if (accept(p, "await")) {              // var v: u64 = await g(x) : déclarée, puis reçue
+            var aname: u64 = declare(p, name)
+            var adecl: u64 = node(p, N_VARDECL, ln, aname, k, NIL, 0, 0)
+            return append(p, adecl, node(p, N_AWAIT, ln, aname, 0, await_call(p), NIL, 0))
+        }
         init = value(p)
     }
     var declared: u64 = declare(p, name)
@@ -1219,6 +1510,32 @@ fn var_decl(p: ptr<P>, ln: u64) -> u64 {
         return append(p, decl, node(p, N_ASSIGN, ln, word_ref(p, ""), 0, target, init, 0))
     }
     return node(p, N_VARDECL, ln, declared, k, init, 0, 0)
+}
+
+// [T; n] suivi de on stack
+fn on_stack(p: ptr<P>) -> bool {
+    var k: u64 = p[0].at
+    var depth: u64 = 0
+    while (kind_at(p, k) != T_NL && kind_at(p, k) != T_END) {
+        if (is_at(p, k, "[")) {
+            depth += 1
+        }
+        if (is_at(p, k, "]")) {
+            depth -= 1
+            if (depth == 0) {
+                return is_at(p, k + 1, "on")
+            }
+        }
+        k += 1
+    }
+    return 0
+}
+
+// g(x) après await
+fn await_call(p: ptr<P>) -> u64 {
+    var name: u64 = dotted(p)
+    expect(p, "(")
+    return node(p, N_FNCALL, 0, name, 0, arguments(p), 0, 0)
 }
 
 fn if_stmt(p: ptr<P>, ln: u64) -> u64 {
@@ -1239,6 +1556,346 @@ fn if_stmt(p: ptr<P>, ln: u64) -> u64 {
     return node(p, N_IF, ln, 0, 0, c, then, orelse)
 }
 
+fn comptime_if(p: ptr<P>, ln: u64) -> u64 {
+    expect(p, "(")
+    var c: u64 = bcond(p)
+    expect(p, ")")
+    var then: u64 = block(p)
+    var orelse: u64 = NIL
+    if (is(p, "else")) {
+        var eln: u64 = line(p)
+        next(p)
+        if (accept(p, "if")) {
+            orelse = comptime_if(p, eln)
+        } else {
+            orelse = block(p)
+        }
+    }
+    return node(p, N_IF, ln, NIL, 2, c, then, orelse)
+}
+
+// --- lock(m[i]) { } : déplié comme parser.py (_lock, _ticket_lock, _mcs_lock, ...) -------------
+
+// une copie d'une expression : chaque nœud est chaîné dans une seule liste
+fn clone(p: ptr<P>, e: u64) -> u64 {
+    if (e == NIL) {
+        return NIL
+    }
+    var kd: u64 = get(p, e, 0)
+    var c: u64 = get(p, e, 4)
+    var d: u64 = get(p, e, 5)
+    if (kd == N_INDEX || kd == N_CONVERT || kd == N_REF || kd == N_NOT || kd == N_BUILTIN) {
+        c = clone(p, c)
+    }
+    if (kd == N_BINOP || kd == N_CHAINED || kd == N_COND || kd == N_BOOLOP) {
+        c = clone(p, c)
+        d = clone(p, d)
+    }
+    if (kd == N_FNCALL || kd == N_ATOMIC || kd == N_VALUES) {
+        var out: u64 = NIL
+        var k: u64 = c
+        while (k != NIL) {
+            out = append(p, out, clone(p, k))
+            k = get(p, k, 7)
+        }
+        c = out
+    }
+    return node(p, kd, get(p, e, 1), get(p, e, 2), get(p, e, 3), c, d, get(p, e, 6))
+}
+
+// lock12.ok : le nom d'une variable du verrou
+fn lname(p: ptr<P>, ln: u64, x: slice<u8>) -> u64 {
+    var m: u64 = mark(p)
+    put_str(p, "lock")
+    put_number(p, ln)
+    put_byte(p, '.')
+    put_str(p, x)
+    return node(p, N_NAME, 0, since(p, m), 0, 0, 0, 0)
+}
+
+fn imm(p: ptr<P>, v: u64) -> u64 {
+    return node(p, N_IMM, 0, v, 0, 0, 0, 0)
+}
+
+fn cond(p: ptr<P>, l: u64, op: slice<u8>, r: u64, ln: u64) -> u64 {
+    return node(p, N_COND, ln, word_ref(p, op), 0, l, r, 0)
+}
+
+fn assign(p: ptr<P>, target: u64, op: slice<u8>, v: u64, ln: u64) -> u64 {
+    return node(p, N_ASSIGN, ln, word_ref(p, op), 0, target, v, 0)
+}
+
+fn atomic(p: ptr<P>, op: slice<u8>, args: u64, order: slice<u8>, role: slice<u8>) -> u64 {
+    var r: u64 = 0
+    if (role.len > 0) {
+        r = word_ref(p, role)
+    }
+    return node(p, N_ATOMIC, 0, word_ref(p, op), word_ref(p, order), args, r, 0)
+}
+
+// une opération atomique sans résultat : Assign((), "", op)
+fn effect(p: ptr<P>, op: u64, ln: u64) -> u64 {
+    return assign(p, node(p, N_VALUES, 0, 0, 0, NIL, 0, 0), "", op, ln)
+}
+
+fn pause_at(p: ptr<P>, ln: u64) -> u64 {
+    return effect(p, atomic(p, "pause", NIL, "seq_cst", ""), ln)
+}
+
+fn store(p: ptr<P>, cell: u64, v: u64, order: slice<u8>, ln: u64, role: slice<u8>) -> u64 {
+    return effect(p, atomic(p, "atomic_store", append(p, clone(p, cell), v), order, role), ln)
+}
+
+fn load(p: ptr<P>, cell: u64, order: slice<u8>) -> u64 {
+    return atomic(p, "atomic_load", clone(p, cell), order, "")
+}
+
+fn loop_node(p: ptr<P>, body: u64, c: u64, ln: u64, role: slice<u8>) -> u64 {
+    return node(p, N_LOOP, ln, word_ref(p, role), 0, c, body, 0)
+}
+
+fn if_node(p: ptr<P>, c: u64, then: u64, ln: u64) -> u64 {
+    return node(p, N_IF, ln, NIL, 0, c, then, NIL)
+}
+
+fn decl(p: ptr<P>, ln: u64, x: slice<u8>, k: slice<u8>) -> u64 {
+    return node(p, N_VARDECL, ln, get(p, lname(p, ln, x), 2), word_ref(p, k), NIL, 0, 0)
+}
+
+fn list3(p: ptr<P>, a: u64, b: u64, c: u64) -> u64 {
+    return append(p, append(p, a, b), c)
+}
+
+// while (v op w) { pause() ; v = load(acquire) } : s.Loop est un do-while, derrière son propre test
+// (name, op, role : des textes de l'arène ; une tranche prendrait deux registres)
+fn spin_until(p: ptr<P>, ln: u64, name: u64, cell: u64, op: u64, w: u64, role: u64) -> u64 {
+    var v: u64 = node(p, N_NAME, 0, name, 0, 0, 0, 0)
+    var body: u64 = append(p, pause_at(p, ln), assign(p, v, "", load(p, cell, "acquire"), ln))
+    var c1: u64 = node(p, N_COND, ln, op, 0, node(p, N_NAME, 0, name, 0, 0, 0, 0), w, 0)
+    var inner: u64 = node(p, N_LOOP, ln, role, 0, c1, body, 0)
+    var c2: u64 = node(p, N_COND, ln, op, 0, node(p, N_NAME, 0, name, 0, 0, 0, 0), clone(p, w), 0)
+    return if_node(p, c2, inner, ln)
+}
+
+fn lock_stmt(p: ptr<P>, ln: u64) -> u64 {
+    expect(p, "(")
+    var cell: u64 = named(p)
+    expect(p, ")")
+    if (get(p, cell, 0) != N_INDEX) {
+        fail(p)
+    }
+    var how: u64 = 0                           // 0 simple, 1 spin, 2 ticket, 3 mcs, 4 seq(write), 5 seq(read), 6 read, 7 write
+    var arg: u64 = NIL
+    if (is(p, "@")) {
+        next(p)
+        if (accept(p, "spin")) {
+            expect(p, "(")
+            arg = expr(p)
+            expect(p, ")")
+            how = 1
+        } else if (accept(p, "ticket")) {
+            how = 2
+        } else if (accept(p, "mcs")) {
+            expect(p, "(")
+            arg = expr(p)
+            expect(p, ")")
+            how = 3
+        } else if (accept(p, "seq")) {
+            expect(p, "(")
+            if (accept(p, "write")) {
+                how = 4
+            } else {
+                expect(p, "read")
+                how = 5
+            }
+            expect(p, ")")
+        } else if (accept(p, "read")) {
+            how = 6
+        } else {
+            expect(p, "write")
+            how = 7
+        }
+    }
+    if (!is(p, "{") || kind_at(p, p[0].at + 1) != T_NL) {
+        fail(p)
+    }
+    var body: u64 = block(p)
+    var end: u64 = get_line(p, p[0].at - 1)    // la ligne de } : la libération
+    if (how == 1) {
+        return futex_lock(p, cell, arg, body, ln, end)
+    }
+    if (how == 2) {
+        return ticket_lock(p, cell, body, ln, end)
+    }
+    if (how == 3) {
+        return mcs_lock(p, cell, arg, body, ln, end)
+    }
+    if (how == 4) {
+        return seq_write(p, cell, body, ln, end)
+    }
+    if (how == 5) {
+        return seq_read(p, cell, body, ln)
+    }
+    if (how == 6 || how == 7) {
+        var writer: bool = how == 7
+        return rw_lock(p, cell, body, ln, end, writer)
+    }
+    var cas: u64 = atomic(p, "cas", list3(p, clone(p, cell), imm(p, 0), imm(p, 1)), "acquire", "acquire")
+    var take: u64 = assign(p, lname(p, ln, "ok"), "", cas, ln)
+    var spin_body: u64 = append(p, pause_at(p, ln), assign(p, lname(p, ln, "v"), "", load(p, cell, "relaxed"), ln))
+    var spin: u64 = loop_node(p, spin_body, cond(p, lname(p, ln, "v"), "!=", imm(p, 0), ln), ln, "attente du verrou")
+    var wait: u64 = if_node(p, cond(p, lname(p, ln, "ok"), "==", imm(p, 0), ln), spin, ln)
+    var acquire: u64 = loop_node(p, append(p, take, wait), cond(p, lname(p, ln, "ok"), "==", imm(p, 0), ln), ln, "prise du verrou")
+    var release: u64 = store(p, cell, imm(p, 0), "release", end, "release")
+    var out: u64 = list3(p, decl(p, ln, "ok", "bool"), decl(p, ln, "v", "u64"), acquire)
+    return append(p, append(p, out, body), release)
+}
+
+fn ticket_lock(p: ptr<P>, cell: u64, body: u64, ln: u64, end: u64) -> u64 {
+    var served: u64 = clone(p, cell)           // m[i + 1] : le ticket servi
+    set(p, served, 4, node(p, N_BINOP, 0, word_ref(p, "+"), 0, get(p, served, 4), imm(p, 1), 0))
+    var take: u64 = assign(p, lname(p, ln, "my"), "", atomic(p, "atomic_add", append(p, clone(p, cell), imm(p, 1)), "relaxed", "acquire"), ln)
+    var first: u64 = assign(p, lname(p, ln, "cur"), "", load(p, served, "acquire"), ln)
+    var wait: u64 = spin_until(p, ln, get(p, lname(p, ln, "cur"), 2), served, word_ref(p, "!="), lname(p, ln, "my"), word_ref(p, "attente de son ticket"))
+    var nxt: u64 = assign(p, lname(p, ln, "next"), "", node(p, N_BINOP, 0, word_ref(p, "+"), 0, lname(p, ln, "my"), imm(p, 1), 0), end)
+    var give: u64 = append(p, nxt, store(p, served, lname(p, ln, "next"), "release", end, "release"))
+    var out: u64 = list3(p, decl(p, ln, "my", "u64"), decl(p, ln, "cur", "u64"), decl(p, ln, "next", "u64"))
+    out = list3(p, out, take, first)
+    out = append(p, out, wait)
+    return append(p, append(p, out, body), give)
+}
+
+fn futex_lock(p: ptr<P>, cell: u64, spins: u64, body: u64, ln: u64, end: u64) -> u64 {
+    var retry: u64 = if_node(p, cond(p, lname(p, ln, "v"), "==", imm(p, 0), ln), assign(p, lname(p, ln, "ok"), "", atomic(p, "cas", list3(p, clone(p, cell), imm(p, 0), imm(p, 1)), "acquire", ""), ln), ln)
+    var sbody: u64 = list3(p, pause_at(p, ln), assign(p, lname(p, ln, "v"), "", load(p, cell, "relaxed"), ln), retry)
+    sbody = append(p, sbody, assign(p, lname(p, ln, "k"), "+", imm(p, 1), ln))
+    var sc: u64 = node(p, N_BOOLOP, 0, word_ref(p, "&&"), 0, cond(p, lname(p, ln, "ok"), "==", imm(p, 0), ln), cond(p, lname(p, ln, "k"), "<", clone(p, spins), ln), 0)
+    var spin: u64 = loop_node(p, sbody, sc, ln, "attente du verrou")
+    var slow_c: u64 = node(p, N_BOOLOP, 0, word_ref(p, "&&"), 0, cond(p, lname(p, ln, "ok"), "==", imm(p, 0), ln), cond(p, imm(p, 0), "<", clone(p, spins), ln), 0)
+    var slow: u64 = if_node(p, slow_c, append(p, assign(p, lname(p, ln, "k"), "", imm(p, 0), ln), spin), ln)
+    var sleeping: u64 = if_node(p, cond(p, lname(p, ln, "c"), "!=", imm(p, 0), ln), futex_sleep(p, cell, ln), ln)
+    var asleep: u64 = if_node(p, cond(p, lname(p, ln, "ok"), "==", imm(p, 0), ln), append(p, futex_exchange(p, cell, ln), sleeping), ln)
+    var take: u64 = append(p, assign(p, lname(p, ln, "ok"), "", imm(p, 0), ln), assign(p, lname(p, ln, "ok"), "", atomic(p, "cas", list3(p, clone(p, cell), imm(p, 0), imm(p, 1)), "acquire", "acquire"), ln))
+    var give: u64 = assign(p, lname(p, ln, "old"), "", atomic(p, "atomic_add", append(p, clone(p, cell), imm(p, 18446744073709551615)), "release", "release"), end)
+    var ref1: u64 = node(p, N_REF, 0, 0, 0, clone(p, cell), 0, 0)
+    var woken: u64 = assign(p, lname(p, ln, "w"), "", node(p, N_FNCALL, 0, word_ref(p, "wake"), 0, append(p, ref1, imm(p, 1)), 0, 0), end)
+    var wake: u64 = if_node(p, cond(p, lname(p, ln, "old"), "!=", imm(p, 1), end), append(p, store(p, cell, imm(p, 0), "release", end, ""), woken), end)
+    var out: u64 = list3(p, decl(p, ln, "ok", "bool"), decl(p, ln, "v", "u64"), decl(p, ln, "k", "u64"))
+    out = list3(p, out, decl(p, ln, "c", "u64"), decl(p, ln, "s", "bool"))
+    out = list3(p, out, decl(p, ln, "old", "u64"), decl(p, ln, "w", "u64"))
+    out = list3(p, out, take, slow)
+    out = append(p, out, asleep)
+    return append(p, append(p, append(p, out, body), give), wake)
+}
+
+// s = 0 ; do { c = load ; s = cas(c, 2) } while (s == 0) : la cellule marquée disputée
+fn futex_exchange(p: ptr<P>, cell: u64, ln: u64) -> u64 {
+    var cas: u64 = atomic(p, "cas", list3(p, clone(p, cell), lname(p, ln, "c"), imm(p, 2)), "acquire", "")
+    var body: u64 = append(p, assign(p, lname(p, ln, "c"), "", load(p, cell, "relaxed"), ln), assign(p, lname(p, ln, "s"), "", cas, ln))
+    var lp: u64 = loop_node(p, body, cond(p, lname(p, ln, "s"), "==", imm(p, 0), ln), ln, "le verrou marqué disputé")
+    return append(p, assign(p, lname(p, ln, "s"), "", imm(p, 0), ln), lp)
+}
+
+fn futex_sleep(p: ptr<P>, cell: u64, ln: u64) -> u64 {
+    var ref1: u64 = node(p, N_REF, 0, 0, 0, clone(p, cell), 0, 0)
+    var w: u64 = node(p, N_CALLSTMT, ln, 0, 0, node(p, N_FNCALL, 0, word_ref(p, "wait"), 0, append(p, ref1, imm(p, 2)), 0, 0), 0, 0)
+    return loop_node(p, append(p, w, futex_exchange(p, cell, ln)), cond(p, lname(p, ln, "c"), "!=", imm(p, 0), ln), ln, "dort sur le verrou")
+}
+
+fn mcs_lock(p: ptr<P>, cell: u64, nd: u64, body: u64, ln: u64, end: u64) -> u64 {
+    if (get(p, nd, 0) != N_NAME) {
+        fail(p)
+    }
+    var nn: u64 = get(p, nd, 2)
+    var link: u64 = node(p, N_INDEX, 0, nn, NONE, imm(p, 0), 0, 0)
+    var flag: u64 = node(p, N_INDEX, 0, nn, NONE, imm(p, 1), 0, 0)
+    var wait: u64 = spin_until(p, ln, get(p, lname(p, ln, "w"), 2), flag, word_ref(p, "!="), imm(p, 0), word_ref(p, "attente sur son maillon"))
+    var pp: u64 = assign(p, lname(p, ln, "pp"), "", node(p, N_CONVERT, 0, word_ref(p, "ptr<u64>"), 0, lname(p, ln, "prev"), 0, 0), ln)
+    var pidx: u64 = node(p, N_INDEX, 0, get(p, lname(p, ln, "pp"), 2), NONE, imm(p, 0), 0, 0)
+    var qbody: u64 = list3(p, pp, store(p, pidx, lname(p, ln, "me"), "release", ln, ""), assign(p, lname(p, ln, "w"), "", load(p, flag, "acquire"), ln))
+    var queued: u64 = if_node(p, cond(p, lname(p, ln, "prev"), "!=", imm(p, 0), ln), append(p, qbody, wait), ln)
+    var me: u64 = assign(p, lname(p, ln, "me"), "", node(p, N_CONVERT, 0, word_ref(p, "u64"), 0, clone(p, nd), 0, 0), ln)
+    var swap: u64 = assign(p, lname(p, ln, "prev"), "", atomic(p, "atomic_swap", append(p, clone(p, cell), lname(p, ln, "me")), "seq_cst", "acquire"), ln)
+    var take: u64 = list3(p, store(p, link, imm(p, 0), "relaxed", ln, ""), store(p, flag, imm(p, 1), "relaxed", ln, ""), me)
+    take = append(p, append(p, take, swap), queued)
+    var linking: u64 = spin_until(p, end, get(p, lname(p, ln, "next"), 2), link, word_ref(p, "=="), imm(p, 0), word_ref(p, "attente du suivant"))
+    var cas: u64 = atomic(p, "cas", list3(p, clone(p, cell), lname(p, ln, "me"), imm(p, 0)), "release", "release")
+    var abody: u64 = list3(p, assign(p, lname(p, ln, "ok"), "", imm(p, 0), end), assign(p, lname(p, ln, "ok"), "", cas, end), if_node(p, cond(p, lname(p, ln, "ok"), "==", imm(p, 0), end), linking, end))
+    var alone: u64 = if_node(p, cond(p, lname(p, ln, "next"), "==", imm(p, 0), end), abody, end)
+    var np: u64 = assign(p, lname(p, ln, "np"), "", node(p, N_CONVERT, 0, word_ref(p, "ptr<u64>"), 0, lname(p, ln, "next"), 0, 0), end)
+    var nidx: u64 = node(p, N_INDEX, 0, get(p, lname(p, ln, "np"), 2), NONE, imm(p, 1), 0, 0)
+    var hand: u64 = if_node(p, cond(p, lname(p, ln, "next"), "!=", imm(p, 0), end), append(p, np, store(p, nidx, imm(p, 0), "release", end, "release")), end)
+    var give: u64 = list3(p, assign(p, lname(p, ln, "next"), "", load(p, link, "acquire"), end), alone, hand)
+    var out: u64 = list3(p, decl(p, ln, "me", "u64"), decl(p, ln, "prev", "u64"), decl(p, ln, "w", "u64"))
+    out = list3(p, out, decl(p, ln, "next", "u64"), decl(p, ln, "ok", "bool"))
+    out = list3(p, out, decl(p, ln, "pp", "ptr<u64>"), decl(p, ln, "np", "ptr<u64>"))
+    return append(p, append(p, append(p, out, take), body), give)
+}
+
+fn seq_write(p: ptr<P>, cell: u64, body: u64, ln: u64, end: u64) -> u64 {
+    var wbody: u64 = list3(p, pause_at(p, ln), assign(p, lname(p, ln, "v"), "", load(p, cell, "relaxed"), ln), assign(p, lname(p, ln, "odd"), "", node(p, N_BINOP, 0, word_ref(p, "&"), 0, lname(p, ln, "v"), imm(p, 1), 0), ln))
+    var inner: u64 = loop_node(p, wbody, cond(p, lname(p, ln, "odd"), "!=", imm(p, 0), ln), ln, "attente d'un écrivain")
+    var wait: u64 = if_node(p, cond(p, lname(p, ln, "odd"), "!=", imm(p, 0), ln), inner, ln)
+    var tbody: u64 = list3(p, assign(p, lname(p, ln, "v"), "", load(p, cell, "relaxed"), ln), assign(p, lname(p, ln, "odd"), "", node(p, N_BINOP, 0, word_ref(p, "&"), 0, lname(p, ln, "v"), imm(p, 1), 0), ln), wait)
+    tbody = list3(p, tbody, assign(p, lname(p, ln, "nv"), "", node(p, N_BINOP, 0, word_ref(p, "+"), 0, lname(p, ln, "v"), imm(p, 1), 0), ln), assign(p, lname(p, ln, "ok"), "", imm(p, 0), ln))
+    tbody = append(p, tbody, assign(p, lname(p, ln, "ok"), "", atomic(p, "cas", list3(p, clone(p, cell), lname(p, ln, "v"), lname(p, ln, "nv")), "acquire", "acquire"), ln))
+    var take: u64 = loop_node(p, tbody, cond(p, lname(p, ln, "ok"), "==", imm(p, 0), ln), ln, "prise du seqlock")
+    var fence: u64 = effect(p, atomic(p, "fence", NIL, "release", ""), ln)
+    var nv: u64 = assign(p, lname(p, ln, "nv"), "", node(p, N_BINOP, 0, word_ref(p, "+"), 0, lname(p, ln, "v"), imm(p, 2), 0), end)
+    var give: u64 = append(p, nv, store(p, cell, lname(p, ln, "nv"), "release", end, "release"))
+    var out: u64 = list3(p, decl(p, ln, "v", "u64"), decl(p, ln, "odd", "u64"), decl(p, ln, "nv", "u64"))
+    out = list3(p, out, decl(p, ln, "ok", "bool"), take)
+    out = append(p, out, fence)
+    return append(p, append(p, out, body), give)
+}
+
+fn seq_read(p: ptr<P>, cell: u64, body: u64, ln: u64) -> u64 {
+    var odd: u64 = if_node(p, cond(p, lname(p, ln, "odd"), "!=", imm(p, 0), ln), pause_at(p, ln), ln)
+    var ebody: u64 = list3(p, assign(p, lname(p, ln, "v1"), "", load(p, cell, "acquire"), ln), assign(p, lname(p, ln, "odd"), "", node(p, N_BINOP, 0, word_ref(p, "&"), 0, lname(p, ln, "v1"), imm(p, 1), 0), ln), odd)
+    var even: u64 = loop_node(p, ebody, cond(p, lname(p, ln, "odd"), "!=", imm(p, 0), ln), ln, "attente d'un écrivain")
+    var check: u64 = append(p, effect(p, atomic(p, "fence", NIL, "acquire", ""), ln), assign(p, lname(p, ln, "v2"), "", load(p, cell, "relaxed"), ln))
+    var retry: u64 = loop_node(p, append(p, append(p, even, body), check), cond(p, lname(p, ln, "v2"), "!=", lname(p, ln, "v1"), ln), ln, "lecture du seqlock")
+    return append(p, list3(p, decl(p, ln, "v1", "u64"), decl(p, ln, "v2", "u64"), decl(p, ln, "odd", "u64")), retry)
+}
+
+// @read : 4 × lecteurs + 2 quand un écrivain attend ou tient ; @write : le bit 1, puis les lecteurs partis
+fn rw_lock(p: ptr<P>, cell: u64, body: u64, ln: u64, end: u64, writer: bool) -> u64 {
+    var role: slice<u8> = "attente de l'écrivain"
+    var step: u64 = 4
+    if (writer) {
+        role = "attente d'un autre écrivain"
+        step = 2
+    }
+    var wbody: u64 = list3(p, pause_at(p, ln), assign(p, lname(p, ln, "v"), "", load(p, cell, "relaxed"), ln), assign(p, lname(p, ln, "w"), "", node(p, N_BINOP, 0, word_ref(p, "&"), 0, lname(p, ln, "v"), imm(p, 2), 0), ln))
+    var inner: u64 = loop_node(p, wbody, cond(p, lname(p, ln, "w"), "!=", imm(p, 0), ln), ln, role)
+    var wait: u64 = if_node(p, cond(p, lname(p, ln, "w"), "!=", imm(p, 0), ln), inner, ln)
+    var tbody: u64 = list3(p, assign(p, lname(p, ln, "v"), "", load(p, cell, "relaxed"), ln), assign(p, lname(p, ln, "w"), "", node(p, N_BINOP, 0, word_ref(p, "&"), 0, lname(p, ln, "v"), imm(p, 2), 0), ln), wait)
+    tbody = list3(p, tbody, assign(p, lname(p, ln, "nv"), "", node(p, N_BINOP, 0, word_ref(p, "+"), 0, lname(p, ln, "v"), imm(p, step), 0), ln), assign(p, lname(p, ln, "ok"), "", imm(p, 0), ln))
+    var out: u64 = list3(p, decl(p, ln, "v", "u64"), decl(p, ln, "w", "u64"), decl(p, ln, "nv", "u64"))
+    out = append(p, out, decl(p, ln, "ok", "bool"))
+    if (!writer) {
+        tbody = append(p, tbody, assign(p, lname(p, ln, "ok"), "", atomic(p, "cas", list3(p, clone(p, cell), lname(p, ln, "v"), lname(p, ln, "nv")), "acquire", "acquire"), ln))
+        var take: u64 = loop_node(p, tbody, cond(p, lname(p, ln, "ok"), "==", imm(p, 0), ln), ln, "prise en lecture")
+        var give: u64 = effect(p, atomic(p, "atomic_add", append(p, clone(p, cell), imm(p, 18446744073709551612)), "release", "release"), end)
+        return append(p, append(p, append(p, out, take), body), give)
+    }
+    tbody = append(p, tbody, assign(p, lname(p, ln, "ok"), "", atomic(p, "cas", list3(p, clone(p, cell), lname(p, ln, "v"), lname(p, ln, "nv")), "relaxed", ""), ln))
+    var claim: u64 = loop_node(p, tbody, cond(p, lname(p, ln, "ok"), "==", imm(p, 0), ln), ln, "l'écrivain s'annonce")
+    var drained: u64 = assign(p, lname(p, ln, "v"), "", atomic(p, "atomic_load", clone(p, cell), "acquire", "acquire"), ln)
+    var rbody: u64 = append(p, pause_at(p, ln), assign(p, lname(p, ln, "v"), "", load(p, cell, "acquire"), ln))
+    var rl: u64 = loop_node(p, rbody, cond(p, lname(p, ln, "v"), "!=", imm(p, 2), ln), ln, "attente des lecteurs")
+    var readers: u64 = if_node(p, cond(p, lname(p, ln, "v"), "!=", imm(p, 2), ln), rl, ln)
+    var give2: u64 = store(p, cell, imm(p, 0), "release", end, "release")
+    out = list3(p, out, claim, drained)
+    out = append(p, out, readers)
+    return append(p, append(p, out, body), give2)
+}
+
+// comptime assert : le message de refus, dans la table des contrats (un N_STR seul)
+fn attach_refusal(p: ptr<P>, id: u64, msg: u64) {
+    attach(p, id, node(p, N_STR, 0, msg, 0, 0, 0, 0))
+}
+
 fn statement(p: ptr<P>) -> u64 {
     var st: u64 = statement_core(p)
     end_line(p)
@@ -1257,13 +1914,15 @@ fn statement_core(p: ptr<P>) -> u64 {
             list = append(p, list, expectation(p, eln))
             end_line(p)
         }
-        if (!(is(p, "while") || is(p, "for") || is(p, "do") || is(p, "scope"))) {
+        var reduced: bool = is_reduction(p)
+        if (!(is(p, "while") || is(p, "for") || is(p, "do") || is(p, "scope") || reduced)) {
             fail(p)
         }
         var scoped: bool = is(p, "scope")
         var loop: u64 = statement_core(p)
         if (scoped) {                          // un scope : la ligne après le dernier @expect (parser.py)
             set(p, loop, 1, get(p, last_of(p, list), 1) + 1)
+        } else if (reduced) {                  // une réduction garde sa ligne
         } else {
             set(p, loop, 1, ln)
         }
@@ -1316,7 +1975,14 @@ fn statement_core(p: ptr<P>) -> u64 {
                 st = node(p, N_WHILE, ln, 0, 0, c, block(p), 0)
             } else {
                 if (accept(p, "for")) {
-                    if (kind(p) == T_NAME || is(p, "&") || (is(p, "(") && kind_at(p, p[0].at + 1) == T_NAME && is_at(p, p[0].at + 2, ","))) {
+                    if (is(p, "(") && kind_at(p, p[0].at + 1) == T_NAME && is_at(p, p[0].at + 2, "in")) {
+                        next(p)                // for (x in g(a)) { } : le corps du générateur copié
+                        var gvar: u64 = dotted(p)
+                        expect(p, "in")
+                        var gcall: u64 = await_call(p)
+                        expect(p, ")")
+                        st = node(p, N_GENFOR, ln, gvar, 0, gcall, block(p), 0)
+                    } else if (kind(p) == T_NAME || is(p, "&") || (is(p, "(") && kind_at(p, p[0].at + 1) == T_NAME && is_at(p, p[0].at + 2, ","))) {
                         st = for_each(p, ln)
                     } else {
                         st = for_stmt(p, ln)
@@ -1325,7 +1991,7 @@ fn statement_core(p: ptr<P>) -> u64 {
                     if (accept(p, "return")) {
                         st = return_stmt(p, ln)
                     } else {
-                        if (kind(p) == T_NAME && is_at(p, p[0].at + 1, "(") && !is(p, "break") && !is(p, "continue")) {
+                        if (call_ahead(p) && !is(p, "break") && !is(p, "continue")) {
                             var name: u64 = dotted(p)
                             next(p)
                             var e: u64 = call(p, name)
@@ -1356,6 +2022,174 @@ fn call_statement(p: ptr<P>, ln: u64, e: u64) -> u64 {
 
 // do, defer, unsafe, match, assert : 1 et l'instruction dans out, 0 sinon
 fn other_stmt(p: ptr<P>, ln: u64, out: ptr<u64>) -> bool {
+    if (is(p, "comptime") && is_at(p, p[0].at + 1, "if")) {  // comptime if (c) { } : choisi à la compilation
+        next(p)
+        next(p)
+        out[0] = comptime_if(p, ln)
+        return 1
+    }
+    if (is(p, "comptime") && is_at(p, p[0].at + 1, "for")) {  // comptime for r in 0..MR { }
+        next(p)
+        next(p)
+        var cv: u64 = dotted(p)
+        expect(p, "in")
+        var clo: u64 = gexpr(p, 0)
+        expect(p, "..")
+        var chi: u64 = gexpr(p, 0)
+        var cstep: u64 = NIL
+        if (is(p, "step")) {
+            next(p)
+            cstep = gexpr(p, 0)
+        }
+        out[0] = node(p, N_CFOR, ln, cv, cstep, clo, chi, block(p))
+        return 1
+    }
+    if ((is(p, "overflow") || is(p, "bounds")) && is_at(p, p[0].at + 1, "(")) {  // overflow(wrap) { }
+        var what: u64 = word_ref(p, "OverflowMode")
+        if (is(p, "bounds")) {
+            what = word_ref(p, "BoundsMode")
+        }
+        next(p)
+        next(p)
+        var mode: u64 = dotted(p)
+        expect(p, ")")
+        var mbody: u64 = block(p)
+        var first: u64 = node(p, N_MODE, ln, what, mode, 0, 0, 0)
+        var last: u64 = node(p, N_MODE, ln, what, word_ref(p, "end"), 0, 0, 0)
+        out[0] = append(p, append(p, first, mbody), last)
+        return 1
+    }
+    if (is_reduction(p)) {
+        out[0] = reduction(p, ln)
+        return 1
+    }
+    if (accept(p, "await")) {                  // await until(c), await g(x)
+        if (is(p, "until") && is_at(p, p[0].at + 1, "(")) {
+            next(p)
+            next(p)
+            var ac: u64 = bcond(p)
+            expect(p, ")")
+            out[0] = node(p, N_AWAIT, ln, NONE, 0, NIL, ac, 0)
+        } else {
+            out[0] = node(p, N_AWAIT, ln, NONE, 0, await_call(p), NIL, 0)
+        }
+        return 1
+    }
+    if (kind(p) == T_NAME && is_at(p, p[0].at + 1, "=") && is_at(p, p[0].at + 2, "await")) {  // y = await g(x)
+        var into: u64 = renamed(p, dotted(p))
+        next(p)
+        next(p)
+        out[0] = node(p, N_AWAIT, ln, into, 0, await_call(p), NIL, 0)
+        return 1
+    }
+    if (accept(p, "yield")) {                  // yield v : dans un gen fn
+        out[0] = node(p, N_YIELD, ln, 0, 0, expr(p), 0, 0)
+        return 1
+    }
+    if (is(p, "comptime") && is_at(p, p[0].at + 1, "assert")) {  // comptime assert(c, "message")
+        next(p)
+        next(p)
+        expect(p, "(")
+        var tc: u64 = bcond(p)
+        expect(p, ",")
+        if (kind(p) != T_STRING) {
+            fail(p)
+        }
+        var msg: u64 = string_ref(p)
+        next(p)
+        expect(p, ")")
+        var refused: u64 = node(p, N_IF, ln, NIL, 2, tc, NIL, NIL)
+        attach_refusal(p, refused, msg)
+        out[0] = refused
+        return 1
+    }
+    if (accept(p, "labels")) {                 // labels H = [a, b] : la liste, écrite une fois (retirée)
+        var tname: u64 = dotted(p)
+        expect(p, "=")
+        expect(p, "[")
+        var lbls: u64 = NIL
+        while (1 == 1) {
+            lbls = append(p, lbls, node(p, N_NAME, 0, dotted(p), 0, 0, 0, 0))
+            if (!accept(p, ",")) {
+                break
+            }
+        }
+        expect(p, "]")
+        var tp: u64 = node(p, N_PAIR, 0, tname, lbls, 0, 0, 0)
+        set(p, tp, 7, p[0].tables)
+        p[0].tables = tp
+        out[0] = NIL
+        return 1
+    }
+    if (accept(p, "goto")) {                   // goto (op) [a, b], goto (op) H
+        expect(p, "(")
+        var gv: u64 = expr(p)
+        expect(p, ")")
+        var targets: u64 = NIL
+        if (accept(p, "[")) {
+            while (1 == 1) {
+                targets = append(p, targets, node(p, N_NAME, 0, dotted(p), 0, 0, 0, 0))
+                if (!accept(p, ",")) {
+                    break
+                }
+            }
+            expect(p, "]")
+        } else {
+            var table: u64 = dotted(p)
+            var tk: u64 = p[0].tables
+            while (tk != NIL && !same_text(p, get(p, tk, 2), table)) {
+                tk = get(p, tk, 7)
+            }
+            if (tk == NIL) {
+                fail(p)
+            }
+            var l: u64 = get(p, tk, 3)
+            while (l != NIL) {
+                targets = append(p, targets, node(p, N_NAME, 0, get(p, l, 2), 0, 0, 0, 0))
+                l = get(p, l, 7)
+            }
+        }
+        out[0] = node(p, N_GOTO, ln, 0, 0, gv, targets, 0)
+        return 1
+    }
+    if (is(p, "@") && is_at(p, p[0].at + 1, "vectorize")) {  // @vectorize [(unroll = k)] avant un while
+        next(p)
+        next(p)
+        var unroll: u64 = 1
+        if (accept(p, "(")) {
+            expect(p, "unroll")
+            expect(p, "=")
+            if (kind(p) != T_INT) {
+                fail(p)
+            }
+            unroll = int_value(p)
+            next(p)
+            expect(p, ")")
+        }
+        end_line(p)
+        var wln: u64 = line(p)
+        expect(p, "while")
+        expect(p, "(")
+        var wc: u64 = bcond(p)
+        expect(p, ")")
+        out[0] = node(p, N_WHILE, wln, 1, unroll, wc, block(p), 0)
+        return 1
+    }
+    if (accept(p, "comptime")) {               // comptime MR = 6
+        var cname: u64 = dotted(p)
+        var ck: u64 = NONE
+        if (accept(p, ":")) {
+            ck = parse_kind(p)
+        }
+        expect(p, "=")
+        out[0] = node(p, N_CLET, ln, cname, 0, value(p), ck, 0)
+        return 1
+    }
+    if (is(p, "lock") && is_at(p, p[0].at + 1, "(")) {  // lock(m[0]) { ... } : une section critique
+        next(p)
+        out[0] = lock_stmt(p, ln)
+        return 1
+    }
     if (accept(p, "do")) {                     // do { ... } while (c)
         var body: u64 = block(p)
         expect(p, "while")
@@ -1504,6 +2338,17 @@ fn options(p: ptr<P>) -> u64 {
 
 // for x in s, for &x in s, for (i, x) in enumerate(s), for i in lo..hi
 fn for_each(p: ptr<P>, ln: u64) -> u64 {
+    var h: [u64; 4]
+    iteration(p, &h[0])
+    var body: u64 = block(p)
+    if (h[1] != NIL) {
+        return node(p, N_FOREACH, ln, NONE, h[1], h[2], h[3], body)
+    }
+    return node(p, N_FOREACH, ln, h[0], NIL, h[2], h[3], body)
+}
+
+// x in a, (i, x) in enumerate(a), i in lo..hi : h[0] l'indice, h[1] l'Iter ou NIL, h[2] lo, h[3] hi
+fn iteration(p: ptr<P>, h: ptr<u64>) {
     var binds: u64 = NIL
     var tuple: bool = accept(p, "(")
     while (1 == 1) {
@@ -1541,14 +2386,55 @@ fn for_each(p: ptr<P>, ln: u64) -> u64 {
             src = word_ref(p, "each")
             seqs = node(p, N_NAME, 0, first, 0, 0, 0, 0)
         }
-        var it: u64 = node(p, N_ITER, 0, src, 0, seqs, binds, 0)
-        var zero: u64 = node(p, N_IMM, 0, 0, 0, 0, 0, 0)
-        return node(p, N_FOREACH, ln, NONE, it, zero, node(p, N_IMM, 0, 0, 0, 0, 0, 0), block(p))
+        h[0] = word_ref(p, "")
+        h[1] = node(p, N_ITER, 0, src, 0, seqs, binds, 0)
+        h[2] = imm(p, 0)
+        h[3] = imm(p, 0)
+        return
     }
-    var lo: u64 = atom(p)                      // lo..hi
+    h[2] = atom(p)                             // lo..hi
     expect(p, "..")
-    var hi: u64 = atom(p)
-    return node(p, N_FOREACH, ln, get(p, binds, 2), NIL, lo, hi, block(p))
+    h[3] = atom(p)
+    h[0] = get(p, binds, 2)
+    h[1] = NIL
+}
+
+// s = sum(i in 0..n, unroll = 4) a[i] * b[i] : une réduction déclarative
+fn is_reduction(p: ptr<P>) -> bool {
+    var k: u64 = p[0].at
+    if (kind_at(p, k) != T_NAME || !is_at(p, k + 1, "=") || kind_at(p, k + 2) != T_NAME || !is_at(p, k + 3, "(")) {
+        return 0
+    }
+    if (kind_at(p, k + 4) == T_NAME && is_at(p, k + 5, "in")) {
+        return 1
+    }
+    return is_at(p, k + 4, "(") && kind_at(p, k + 5) == T_NAME && is_at(p, k + 6, ",")
+}
+
+fn reduction(p: ptr<P>, ln: u64) -> u64 {
+    var target: u64 = renamed(p, dotted(p))
+    expect(p, "=")
+    var rkind: u64 = dotted(p)
+    expect(p, "(")
+    var h: [u64; 4]
+    iteration(p, &h[0])
+    var opts: u64 = NIL
+    while (accept(p, ",")) {                   // unroll = 4, tail = none
+        var oname: u64 = dotted(p)
+        expect(p, "=")
+        var ov: u64 = NIL
+        if (kind(p) == T_INT) {
+            ov = imm(p, int_value(p))
+            next(p)
+        } else {
+            ov = node(p, N_NAME, 0, dotted(p), 0, 0, 0, 0)
+        }
+        opts = append(p, opts, node(p, N_PAIR, 0, oname, ov, 0, 0, 0))
+    }
+    expect(p, ")")
+    var body: u64 = argument(p)                // count(i in 0..n) a[i] > b[i] : une comparaison
+    var more: u64 = node(p, N_RED2, 0, opts, body, rkind, h[1], 0)
+    return node(p, N_RED, ln, target, h[0], h[2], h[3], more)
 }
 
 // q, r = f(x)
@@ -1831,6 +2717,15 @@ fn expectation(p: ptr<P>, ln: u64) -> u64 {
     return node(p, N_EXPECT, ln, metric, op, value, w, node(p, N_EXPECT2, 0, uarch, arg, per, 0, 0))
 }
 
+// un nom pointé suivi de ( : un appel (T.drop(x), f(x))
+fn call_ahead(p: ptr<P>) -> bool {
+    var k: u64 = p[0].at
+    while (kind_at(p, k) == T_NAME && is_at(p, k + 1, ".") && kind_at(p, k + 2) == T_NAME) {
+        k += 2
+    }
+    return kind_at(p, k) == T_NAME && is_at(p, k + 1, "(")
+}
+
 fn is_branch_attr(p: ptr<P>) -> bool {
     return is(p, "@") && (is_at(p, p[0].at + 1, "branch") || is_at(p, p[0].at + 1, "cold"))
 }
@@ -1994,6 +2889,22 @@ fn branch_expects(p: ptr<P>, w: ptr<Writer>, body: u64, first: ptr<u64>) {
         }
         st = get(p, st, 7)
     }
+}
+
+// un champ du Module après les éléments principaux : nom=[...], s'il n'est pas vide
+fn tail_items(p: ptr<P>, w: ptr<Writer>, v: ptr<Vec<u64>>, head: slice<u8>) {
+    var xs: slice<u64> = vec_slice(u64, v)
+    if (xs.len == 0) {
+        return
+    }
+    write_str(w, head)
+    for (var j: u64 = 0; j < xs.len; j += 1) {
+        if (j > 0) {
+            space(w)
+        }
+        dump(p, w, xs[j])
+    }
+    write_str(w, "]\n")
 }
 
 fn only_of(p: ptr<P>, attrs: u64) -> u64 {
@@ -2167,6 +3078,9 @@ fn function(p: ptr<P>, ln: u64, attrs: u64, extern_fn: u64) -> u64 {
     vec_truncate(u64, &p[0].renamed, 0)
     p[0].unsafes = NIL
     p[0].one_line = NIL
+    p[0].tables = NIL
+    var fkind: u64 = p[0].fkind
+    p[0].fkind = 0
     open_block(p)
     expect(p, "(")
     var params: u64 = NIL
@@ -2184,10 +3098,19 @@ fn function(p: ptr<P>, ln: u64, attrs: u64, extern_fn: u64) -> u64 {
             }
             var pname: u64 = dotted(p)
             expect(p, ":")
+            var mutable: u64 = 0
+            if (generic == 0 && accept(p, "mut")) {  // it: mut ptr<Self>
+                mutable = 1
+            }
             var k: u64 = parse_kind(p)
             vec_push_or_exit(u64, &p[0].taken, &p[0].heap, pname)
             vec_push_or_exit(u64, &p[0].visible, &p[0].heap, pname)
-            params = append(p, params, node(p, N_PARAM, pln, pname, k, generic, 0, 0))
+            var refined: u64 = NIL
+            if (generic == 0 && accept(p, "{")) {  // a: ptr<u64> { a.len >= n } : ses comparaisons (refine.py)
+                refined = conjuncts(p, bcond(p))
+                expect(p, "}")
+            }
+            params = append(p, params, node(p, N_PARAM, pln, pname, k, generic, mutable, refined))
             if (!accept(p, ",")) {
                 break
             }
@@ -2231,6 +3154,7 @@ fn function(p: ptr<P>, ln: u64, attrs: u64, extern_fn: u64) -> u64 {
     if (extern_fn == 1) {
         set(p, attrs, 5, get(p, attrs, 5) | F_EXTERN | (variadic * F_VARIADIC))
     }
+    set(p, attrs, 5, get(p, attrs, 5) | fkind)
     if (only != NIL) {
         var pair: u64 = node(p, N_PAIR, 0, attrs, only, 0, 0, 0)
         set(p, pair, 7, p[0].only)
@@ -2263,13 +3187,35 @@ fn global(p: ptr<P>, ln: u64, is_const: u64) -> u64 {
     }
     var values: u64 = NIL
     if (accept(p, "=")) {
-        var neg: u64 = 0
-        if (is(p, "-")) {
-            neg = 1
-        }
-        values = node(p, N_IMM, 0, gval(p), neg, 0, 0, 0)
-        if (k == NONE) {
-            k = word_ref(p, "u64")
+        if (accept(p, "[")) {                  // [1, 2,\n 3] : une valeur par ligne permise
+            skip_nl(p)
+            while (1 == 1) {
+                values = append(p, values, gexpr(p, 0))
+                skip_nl(p)
+                if (!accept(p, ",")) {
+                    break
+                }
+                skip_nl(p)
+                if (is(p, "]")) {
+                    break
+                }
+            }
+            expect(p, "]")
+        } else if (kind(p) == T_STRING) {      // une chaîne : ses octets, puis un 0
+            var text: u64 = string_ref(p)
+            next(p)
+            var bytes: slice<u8> = text_of(p, text)
+            for (var j: u64 = 0; j < bytes.len; j += 1) {
+                values = append(p, values, node(p, N_IMM, 0, u64(bytes[j]), 0, 0, 0, 0))
+            }
+            values = append(p, values, node(p, N_IMM, 0, 0, 0, text + 1, 0, 0))
+            end_line(p)
+            return node(p, N_GLOBAL, ln, name, word_ref(p, "u8"), bytes.len + 1, values, is_const)
+        } else {
+            values = gexpr(p, 0)
+            if (k == NONE) {
+                k = word_ref(p, "u64")
+            }
         }
     }
     end_line(p)
@@ -2299,6 +3245,167 @@ fn write_int(w: ptr<Writer>, v: u64, negative: u64) {
     }
 }
 
+fn skip_nl(p: ptr<P>) {
+    if (kind(p) == T_NL) {
+        next(p)
+    }
+}
+
+// la précédence d'une opération de valeur constante (grammar.lark, gval), 0 sinon
+fn gprec(p: ptr<P>) -> u64 {
+    if (is(p, "|")) {
+        return 1
+    }
+    if (is(p, "^")) {
+        return 2
+    }
+    if (is(p, "&")) {
+        return 3
+    }
+    if (is(p, "<<") || is(p, ">>")) {
+        return 4
+    }
+    if (is(p, "+") || is(p, "-")) {
+        return 5
+    }
+    if (is(p, "*") || is(p, "/") || is(p, "%")) {
+        return 6
+    }
+    return 0
+}
+
+// une valeur constante : 1 | 2 << 8, Op.Push, N * 4 - 1 (repliée à la fin du fichier)
+fn gexpr(p: ptr<P>, min: u64) -> u64 {
+    var lhs: u64 = NIL
+    if (accept(p, "(")) {
+        lhs = gexpr(p, 0)
+        expect(p, ")")
+    } else if (kind(p) == T_NAME && !is_at(p, p[0].at + 1, "(")) {
+        lhs = node(p, N_NAME, 0, dotted(p), 0, 0, 0, 0)
+    } else {
+        var neg: u64 = 0
+        if (is(p, "-")) {
+            neg = 1
+        }
+        lhs = node(p, N_IMM, 0, gval(p), neg, 0, 0, 0)
+    }
+    while (gprec(p) > min) {
+        var prec: u64 = gprec(p)
+        var op: u64 = source_ref(p, p[0].at, p[0].at + 1)
+        next(p)
+        var rhs: u64 = gexpr(p, prec)
+        lhs = node(p, N_BINOP, 0, op, 0, lhs, rhs, 0)
+    }
+    return lhs
+}
+
+// la valeur d'une constante entière du fichier (une énumération : Op.A), NIL si elle n'est pas connue
+fn known(p: ptr<P>, name: u64) -> u64 {
+    var gs: slice<u64> = vec_slice(u64, &p[0].globals)
+    for (var j: u64 = 0; j < gs.len; j += 1) {
+        var v: u64 = get(p, gs[j], 5)
+        if (same_text(p, get(p, gs[j], 2), name) && v != NIL && get(p, v, 7) == NIL && get(p, v, 0) == N_IMM) {
+            return v
+        }
+    }
+    return NIL
+}
+
+// replie e en place en un N_IMM ; 0 tant qu'un nom n'est pas connu (comptime._expr, _wrap64)
+fn fold(p: ptr<P>, e: u64) -> u64 {
+    var kd: u64 = get(p, e, 0)
+    if (kd == N_IMM) {
+        return 1
+    }
+    if (kd == N_NAME) {
+        var v: u64 = known(p, get(p, e, 2))
+        if (v == NIL) {
+            return 0
+        }
+        set(p, e, 0, N_IMM)
+        set(p, e, 2, get(p, v, 2))
+        set(p, e, 3, get(p, v, 3))
+        return 1
+    }
+    if (kd != N_BINOP) {
+        return 0
+    }
+    var l: u64 = get(p, e, 4)
+    var r: u64 = get(p, e, 5)
+    if (fold(p, l) == 0 || fold(p, r) == 0) {
+        return 0
+    }
+    var a: u64 = get(p, l, 2)
+    var b: u64 = get(p, r, 2)
+    var negs: u64 = get(p, l, 3) | get(p, r, 3)
+    var o: slice<u8> = text_of(p, get(p, e, 2))
+    var v: u64 = 0
+    var neg: u64 = 0
+    if (o[0] == '+') {
+        v = a + b
+    } else if (o[0] == '-') {
+        v = a - b
+        if (negs == 0 && a < b && b - a <= 9223372036854775808) {
+            neg = 1
+        }
+    } else if (o[0] == '*') {
+        v = a * b
+    } else if (o[0] == '&') {
+        v = a & b
+    } else if (o[0] == '|') {
+        v = a | b
+    } else if (o[0] == '^') {
+        v = a ^ b
+    } else if (o[0] == '<') {
+        v = a << (b & 63)
+    } else {
+        if (negs != 0 || (o[0] != '>' && b == 0)) {  // laissés à la machine (le signe dépend du type)
+            fail(p)
+        }
+        if (o[0] == '>') {
+            v = a >> (b & 63)
+        } else if (o[0] == '/') {
+            v = a / b
+        } else {
+            v = a % b
+        }
+    }
+    if (negs != 0 && (v >> 63) == 1) {         // une petite valeur négative reste négative
+        neg = 1
+    }
+    set(p, e, 0, N_IMM)
+    set(p, e, 2, v)
+    set(p, e, 3, neg)
+    set(p, e, 4, 0)
+    return 1
+}
+
+// les valeurs des globales, repliées à la fin du fichier (les noms d'après connus)
+fn fold_globals(p: ptr<P>) {
+    var pending: u64 = 1
+    while (pending == 1) {
+        pending = 0
+        var progress: u64 = 0
+        var gs: slice<u64> = vec_slice(u64, &p[0].globals)
+        for (var j: u64 = 0; j < gs.len; j += 1) {
+            var v: u64 = get(p, gs[j], 5)
+            while (v != NIL) {
+                if (get(p, v, 0) != N_IMM) {
+                    if (fold(p, v) == 1) {
+                        progress = 1
+                    } else {
+                        pending = 1
+                    }
+                }
+                v = get(p, v, 7)
+            }
+        }
+        if (pending == 1 && progress == 0) {
+            fail(p)
+        }
+    }
+}
+
 fn gval(p: ptr<P>) -> u64 {
     var neg: bool = accept(p, "-")
     if (kind(p) != T_INT) {
@@ -2310,6 +3417,69 @@ fn gval(p: ptr<P>) -> u64 {
         return 0 - v
     }
     return v
+}
+
+// interface Hash { fn hash(k: Self) -> u64 } : des méthodes, sans corps
+fn interface_decl(p: ptr<P>, ln: u64) -> u64 {
+    var name: u64 = dotted(p)
+    var params: u64 = type_params(p)
+    expect(p, "{")
+    end_line(p)
+    var methods: u64 = NIL
+    while (!is(p, "}")) {
+        var mln: u64 = line(p)
+        expect(p, "fn")
+        var mname: u64 = dotted(p)
+        expect(p, "(")
+        var mps: u64 = NIL
+        if (!is(p, ")")) {
+            while (1 == 1) {
+                var pln: u64 = line(p)
+                var pname: u64 = dotted(p)
+                expect(p, ":")
+                var mutable: u64 = 0
+                if (accept(p, "mut")) {
+                    mutable = 1
+                }
+                mps = append(p, mps, node(p, N_PARAM, pln, pname, parse_kind(p), 0, mutable, 0))
+                if (!accept(p, ",")) {
+                    break
+                }
+            }
+        }
+        expect(p, ")")
+        var ret: u64 = NONE
+        if (accept(p, "->")) {
+            ret = parse_kind(p)
+        }
+        end_line(p)
+        methods = append(p, methods, node(p, N_METHOD, mln, mname, 0, mps, ret, 0))
+    }
+    expect(p, "}")
+    end_line(p)
+    return node(p, N_IFACE, ln, name, 0, methods, params, 0)
+}
+
+// impl Hash for u64 { fn hash(k: u64) -> u64 { ... } }
+fn impl_decl(p: ptr<P>, ln: u64) -> u64 {
+    var iface: u64 = parse_kind(p)
+    expect(p, "for")
+    var ty: u64 = parse_kind(p)
+    expect(p, "{")
+    end_line(p)
+    var fns: u64 = NIL
+    while (!is(p, "}")) {
+        var fln: u64 = line(p)
+        var attrs: u64 = NIL
+        if (is(p, "@")) {
+            attrs = attributes(p)
+        }
+        expect(p, "fn")
+        fns = append(p, fns, function(p, fln, attrs, 0))
+    }
+    expect(p, "}")
+    end_line(p)
+    return node(p, N_IMPL, ln, iface, ty, fns, 0, 0)
 }
 
 // (comptime T: type, comptime U: type) : les noms, des N_NAME ; NIL sans
@@ -2508,8 +3678,20 @@ fn module(p: ptr<P>) {
             if (is(p, "@")) {
                 attrs = attributes(p)
             }
-            if (accept(p, "fn")) {
+            if (is(p, "async") || is(p, "gen")) {  // async fn, gen fn
+                p[0].fkind = F_GEN
+                if (is(p, "async")) {
+                    p[0].fkind = F_ASYNC
+                }
+                next(p)
+                expect(p, "fn")
                 vec_push_or_exit(u64, &p[0].functions, &p[0].heap, function(p, ln, attrs, 0))
+            } else if (accept(p, "fn")) {
+                vec_push_or_exit(u64, &p[0].functions, &p[0].heap, function(p, ln, attrs, 0))
+            } else if (attrs == NIL && accept(p, "interface")) {
+                vec_push_or_exit(u64, &p[0].interfaces, &p[0].heap, interface_decl(p, ln))
+            } else if (attrs == NIL && accept(p, "impl")) {
+                vec_push_or_exit(u64, &p[0].impls, &p[0].heap, impl_decl(p, ln))
             } else if (accept(p, "extern")) {     // extern fn puts(s: ptr<u8>) -> i32
                 expect(p, "fn")
                 vec_push_or_exit(u64, &p[0].externs, &p[0].heap, function(p, ln, attrs, 1))
@@ -2764,12 +3946,243 @@ fn dump(p: ptr<P>, w: ptr<Writer>, id: u64) {
         write_u64(w, ln)
         var inamed: u64 = 0
         var ix: u64 = expects_of(p, id)
+        var refusal: u64 = NIL
+        if (ix != NIL && get(p, ix, 0) == N_STR) {  // comptime assert : son message, pas des contrats
+            refusal = ix
+            ix = NIL
+        }
         if (field(w, &inamed, ix, NIL, "expects")) {
             list(p, w, ix)
         }
-        if (field(w, &inamed, b, 0, "cold")) {
+        if (field(w, &inamed, b & 1, 0, "cold")) {
             write_byte(w, '1')
         }
+        if (field(w, &inamed, b & 2, 0, "comptime")) {
+            write_byte(w, '1')
+        }
+        if (field(w, &inamed, refusal, NIL, "refusal")) {
+            quoted(w, text_of(p, get(p, refusal, 2)))
+        }
+    }
+    if (kd == N_FLOAT) {
+        open(w, "FloatLit ")
+        text(p, w, a)
+    }
+    if (kd == N_CLET) {
+        open(w, "ComptimeLet ")
+        text(p, w, a)
+        space(w)
+        var ckd: u64 = get(p, c, 0)
+        if (ckd == N_IMM) {
+            write_int(w, get(p, c, 2), get(p, c, 3))
+        } else if (ckd == N_NAME && d == NONE) {
+            text(p, w, get(p, c, 2))
+        } else {
+            dump(p, w, c)
+        }
+        space(w)
+        write_u64(w, ln)
+        if (d != NONE) {
+            space(w)
+            text(p, w, d)
+        }
+    }
+    if (kd == N_RED) {
+        open(w, "Reduction ")
+        text(p, w, a)
+        space(w)
+        text(p, w, b)
+        space(w)
+        dump(p, w, c)
+        space(w)
+        dump(p, w, d)
+        write_str(w, " [")
+        var o: u64 = get(p, e, 2)
+        while (o != NIL) {
+            if (o != get(p, e, 2)) {
+                space(w)
+            }
+            write_byte(w, '[')
+            text(p, w, get(p, o, 2))
+            space(w)
+            var ov: u64 = get(p, o, 3)
+            if (get(p, ov, 0) == N_IMM) {
+                write_u64(w, get(p, ov, 2))
+            } else {
+                text(p, w, get(p, ov, 2))
+            }
+            write_byte(w, ']')
+            o = get(p, o, 7)
+        }
+        write_str(w, "] ")
+        dump(p, w, get(p, e, 3))
+        space(w)
+        write_u64(w, ln)
+        var rnamed: u64 = 0
+        var rx: u64 = expects_of(p, id)
+        if (field(w, &rnamed, rx, NIL, "expects")) {
+            list(p, w, rx)
+        }
+        var rk: slice<u8> = text_of(p, get(p, e, 4))
+        var plain: u64 = 0
+        if (word_is(rk, "sum")) {
+            plain = 1
+        }
+        if (field(w, &rnamed, plain, 1, "kind")) {
+            text(p, w, get(p, e, 4))
+        }
+        if (field(w, &rnamed, get(p, e, 5), NIL, "source")) {
+            dump(p, w, get(p, e, 5))
+        }
+    }
+    if (kd == N_CFOR) {
+        open(w, "ComptimeFor ")
+        text(p, w, a)
+        space(w)
+        dump(p, w, c)
+        space(w)
+        dump(p, w, d)
+        space(w)
+        list(p, w, e)
+        space(w)
+        write_u64(w, ln)
+        if (b != NIL) {
+            space(w)
+            dump(p, w, b)
+        }
+    }
+    if (kd == N_AWAIT) {
+        open(w, "Await ")
+        if (c == NIL) {
+            write_str(w, "nil")
+        } else {
+            dump(p, w, c)
+        }
+        space(w)
+        if (d == NIL) {
+            write_str(w, "nil")
+        } else {
+            dump(p, w, d)
+        }
+        space(w)
+        if (a == NONE) {
+            write_str(w, "nil")
+        } else {
+            text(p, w, a)
+        }
+        space(w)
+        write_u64(w, ln)
+    }
+    if (kd == N_GOTO) {
+        open(w, "Goto ")
+        dump(p, w, c)
+        space(w)
+        names(p, w, d)
+        space(w)
+        write_u64(w, ln)
+    }
+    if (kd == N_GENFOR) {
+        open(w, "GenFor ")
+        text(p, w, a)
+        space(w)
+        dump(p, w, c)
+        space(w)
+        list(p, w, d)
+        space(w)
+        loop_expects(p, w, id, d)
+        space(w)
+        write_u64(w, ln)
+    }
+    if (kd == N_YIELD) {
+        open(w, "Yield ")
+        dump(p, w, c)
+        space(w)
+        write_u64(w, ln)
+    }
+    if (kd == N_CLOSURE) {
+        open(w, "Closure ")
+        names(p, w, c)
+        space(w)
+        dump(p, w, d)
+        space(w)
+        write_u64(w, ln)
+        if (e != NIL) {
+            space(w)
+            names(p, w, e)
+        }
+    }
+    if (kd == N_INSTR) {
+        open(w, "Instr ")
+        text(p, w, a)
+        space(w)
+        list(p, w, c)
+        space(w)
+        write_u64(w, ln)
+    }
+    if (kd == N_LABEL) {
+        open(w, "Label ")
+        text(p, w, a)
+        space(w)
+        write_u64(w, ln)
+    }
+    if (kd == N_MEM) {
+        open(w, "Mem ")
+        list(p, w, c)
+        if (a != NONE) {
+            space(w)
+            text(p, w, a)
+        }
+    }
+    if (kd == N_MTERM) {
+        open(w, "MemTerm ")
+        if (a == NONE) {
+            write_str(w, "nil")
+        } else {
+            text(p, w, a)
+        }
+        var mnamed: u64 = 0
+        if (field(w, &mnamed, b, 1, "scale")) {
+            write_u64(w, b)
+        }
+        if (field(w, &mnamed, c, 0, "disp")) {
+            write_int(w, c, d)
+        }
+    }
+    if (kd == N_IFACE) {
+        open(w, "Interface ")
+        text(p, w, a)
+        space(w)
+        list(p, w, c)
+        space(w)
+        write_u64(w, ln)
+        if (d != NIL) {
+            space(w)
+            names(p, w, d)
+        }
+    }
+    if (kd == N_METHOD) {
+        open(w, "Method ")
+        text(p, w, a)
+        space(w)
+        list(p, w, c)
+        space(w)
+        if (d == NONE) {
+            write_str(w, "nil")
+        } else {
+            text(p, w, d)
+        }
+        space(w)
+        write_u64(w, ln)
+    }
+    if (kd == N_IMPL) {
+        open(w, "Impl ")
+        text(p, w, a)
+        space(w)
+        text(p, w, b)
+        space(w)
+        list(p, w, c)
+        space(w)
+        write_u64(w, ln)
     }
     if (kd == N_PROFILE) {
         open(w, "BranchProfile")
@@ -2797,6 +4210,13 @@ fn dump(p: ptr<P>, w: ptr<Writer>, id: u64) {
         loop_expects(p, w, id, d)
         space(w)
         write_u64(w, ln)
+        if (a == 1) {                          // @vectorize, puis unroll (threaded : faux)
+            write_str(w, " 1")
+            if (b != 1) {
+                write_str(w, " unroll=")
+                write_u64(w, b)
+            }
+        }
     }
     if (kd == N_FOR) {
         open(w, "For ")
@@ -2841,6 +4261,13 @@ fn dump(p: ptr<P>, w: ptr<Writer>, id: u64) {
         write_u64(w, ln)
         if (c == 1) {
             write_str(w, " generic=1")
+        }
+        if (d == 1) {
+            write_str(w, " mut=1")
+        }
+        if (e != NIL) {
+            write_str(w, " where=")
+            list(p, w, e)
         }
     }
     if (kd == N_FUNCTION) {
@@ -2898,6 +4325,12 @@ fn dump(p: ptr<P>, w: ptr<Writer>, id: u64) {
         if (field(w, &named, get(p, more, 3), NONE, "same_as")) {
             text(p, w, get(p, more, 3))
         }
+        if (field(w, &named, flags & F_GEN, 0, "generator")) {
+            write_byte(w, '1')
+        }
+        if (field(w, &named, flags & F_ASYNC, 0, "asynchronous")) {
+            write_byte(w, '1')
+        }
         if (field(w, &named, flags & F_COMPTIME, 0, "comptime")) {
             write_byte(w, '1')
         }
@@ -2923,9 +4356,16 @@ fn dump(p: ptr<P>, w: ptr<Writer>, id: u64) {
         space(w)
         list(p, w, c)
         var o: slice<u8> = text_of(p, b)
-        if (!word_is(o, "seq_cst")) {
-            space(w)
+        var anamed: u64 = 0
+        var strong: u64 = 0
+        if (word_is(o, "seq_cst")) {
+            strong = 1
+        }
+        if (field(w, &anamed, strong, 1, "order")) {
             text(p, w, b)
+        }
+        if (field(w, &anamed, d, 0, "role")) {
+            text(p, w, d)
         }
     }
     if (kd == N_BUILTIN) {
@@ -3020,6 +4460,10 @@ fn dump(p: ptr<P>, w: ptr<Writer>, id: u64) {
         loop_expects(p, w, id, d)
         space(w)
         write_u64(w, ln)
+        if (a != 0) {
+            space(w)
+            text(p, w, a)
+        }
     }
     if (kd == N_DEFER) {
         open(w, "Defer ")
@@ -3125,14 +4569,29 @@ fn dump(p: ptr<P>, w: ptr<Writer>, id: u64) {
             write_u64(w, c)
         }
         write_str(w, " [")
-        if (d != NIL) {
-            write_int(w, get(p, d, 2), get(p, d, 3))
+        var text: u64 = 0
+        var v: u64 = d
+        while (v != NIL) {
+            if (v != d) {
+                space(w)
+            }
+            write_int(w, get(p, v, 2), get(p, v, 3))
+            if (get(p, v, 4) != 0) {
+                text = get(p, v, 4)
+            }
+            v = get(p, v, 7)
         }
         write_str(w, "] ")
         write_u64(w, e & 1)
         space(w)
         write_u64(w, ln)
-        var gnamed: u64 = 1                    // text, size : à leur défaut
+        var gnamed: u64 = 0
+        if (text != 0) {                       // une chaîne : son texte
+            space(w)
+            quoted(w, text_of(p, text - 1))
+        } else {
+            gnamed = 1
+        }                                      // size : à son défaut
         if (field(w, &gnamed, e >> 8, 0, "align")) {
             write_u64(w, e >> 8)
         }
@@ -3317,7 +4776,11 @@ fn main(argc: i32, argv: ptr<ptr<u8>>) -> i32 {
     p.target = NONE
     p.expects = NIL
     p.only = NIL
+    p.tables = NIL
+    p.fkind = 0
     vec_init(u64, &p.externs)
+    vec_init(u64, &p.interfaces)
+    vec_init(u64, &p.impls)
     p.uarch = NONE
     vec_init(u64, &p.functions)
     vec_init(u64, &p.taken)
@@ -3325,6 +4788,7 @@ fn main(argc: i32, argv: ptr<ptr<u8>>) -> i32 {
     vec_init(u64, &p.renamed)
     node(&p, 0, 0, 0, 0, 0, 0, 0)              // le nœud 0 : NIL
     module(&p)
+    fold_globals(&p)
     var out: [u8; 65536]
     var w: Writer
     writer_init(&w, 1, out[..])
@@ -3355,6 +4819,8 @@ fn main(argc: i32, argv: ptr<ptr<u8>>) -> i32 {
         }
         write_str(&w, "]\n")
     }
+    tail_items(&p, &w, &p.interfaces, "interfaces=[")
+    tail_items(&p, &w, &p.impls, "impls=[")
     if (p.generics != NIL) {
         write_str(&w, "generic_uses=")
         pairs(&p, &w, p.generics, 1)

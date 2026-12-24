@@ -8275,6 +8275,13 @@ fonction ou une boucle (leur valeur écrite comme le `repr` d'un flottant Python
 argument) et les fonctions intégrées (`hsum`, `splat`, `mulhi`...) aussi.
 De même pour les génériques (`struct Vec(comptime T: type)`), `extern fn`, `tls`, `align`,
 `shared global`, les variantes (`fn f() for x86_64`), `@branch` et `@cold`.
+Aussi : les listes et chaînes d'initialisation des globales, leurs valeurs constantes repliées
+à la fin du fichier, `comptime N = v`, `comptime if`, les flottants, les types `fn(T) -> T`,
+`interface` et `impl`, et `lock(m[i])` sous toutes ses formes (dépliée comme le fait `parser.py`).
+Les réductions (`s = sum(i in 0..n) e`), `overflow(wrap) { }`, `bounds(check) { }`, `comptime for`
+`select(c, x, y)`, les instructions, les étiquettes et les opérandes mémoire `[a + i*8]` sont lus aussi.
+De même pour les closures, les paramètres raffinés, `async`/`await`, `gen`/`yield`,
+`@vectorize`, les tableaux `on stack`, `comptime assert`, `labels` et `goto`.
 
 Ses erreurs s'écrivent comme celles du parser Python : `FICHIER:L:C: erreur: syntaxe invalide
 près de '...'`, avec le contexte de lark (quarante caractères de chaque côté sur la ligne, un
