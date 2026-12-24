@@ -95,6 +95,7 @@ const N_AWAIT = 64      // c appel ou NIL, d condition ou NIL, a cible ou NONE
 const N_GOTO = 65       // c valeur, d étiquettes (N_NAME)
 const N_GENFOR = 66     // a variable, c appel, d corps
 const N_YIELD = 67      // c valeur
+const N_SCHED = 68      // schedule n = f(U = 8) : a nom, b fonction, c arguments (N_PAIR), d variantes ; attributs : ses @expect
 
 const F_INLINE = 1
 const F_COMPTIME = 2
@@ -133,6 +134,7 @@ struct P {
     fkind: u64              // async fn, gen fn : F_ASYNC, F_GEN
     externs: Vec<u64>
     interfaces: Vec<u64>
+    schedules: Vec<u64>
     impls: Vec<u64>
     uarch: u64              // uarch golden_cove, ou NONE
     // une variable par bloc (scopes.py) : les noms pris dans la fonction, ceux visibles, les renommés
@@ -647,6 +649,16 @@ fn dotted(p: ptr<P>) -> u64 {
 
 // un type : u64, ptr<ptr<u8>>, slice<u8>, Vec<u64>, [u8; 64], (u64, u64) après -> ; son texte
 // comme le parser Python l'écrit
+// Chan<u64, 1024, 1> : un type ou un entier
+fn kind_arg(p: ptr<P>) {
+    if (kind(p) == T_INT) {
+        put_number(p, int_value(p))
+        next(p)
+        return
+    }
+    kind_text(p)
+}
+
 fn kind_text(p: ptr<P>) {
     if (accept(p, "fn")) {                     // fn(u64) -> u64 : écrit fn(u64)->u64
         expect(p, "(")
@@ -689,10 +701,10 @@ fn kind_text(p: ptr<P>) {
     var base: u64 = since(p, m)
     if (accept(p, "<")) {
         put_byte(p, '<')
-        kind_text(p)
+        kind_arg(p)
         while (accept(p, ",")) {
             put_str(p, ", ")
-            kind_text(p)
+            kind_arg(p)
         }
         expect(p, ">")
         put_byte(p, '>')
@@ -1982,7 +1994,7 @@ fn statement_core(p: ptr<P>) -> u64 {
                         var gcall: u64 = await_call(p)
                         expect(p, ")")
                         st = node(p, N_GENFOR, ln, gvar, 0, gcall, block(p), 0)
-                    } else if (kind(p) == T_NAME || is(p, "&") || (is(p, "(") && kind_at(p, p[0].at + 1) == T_NAME && is_at(p, p[0].at + 2, ","))) {
+                    } else if (kind(p) == T_NAME || is(p, "&") || (is(p, "(") && ((kind_at(p, p[0].at + 1) == T_NAME && is_at(p, p[0].at + 2, ",")) || is_at(p, p[0].at + 1, "&")))) {
                         st = for_each(p, ln)
                     } else {
                         st = for_stmt(p, ln)
@@ -2480,6 +2492,12 @@ fn for_stmt(p: ptr<P>, ln: u64) -> u64 {
 fn return_stmt(p: ptr<P>, ln: u64) -> u64 {
     if (kind(p) == T_NL) {
         return node(p, N_RETURN, ln, 0, 0, NIL, 0, 0)
+    }
+    if (is(p, "tail") && kind_at(p, p[0].at + 1) == T_NAME) {  // return tail f(x) : un saut
+        next(p)
+        var tc: u64 = await_call(p)
+        set(p, tc, 3, word_ref(p, "tail"))
+        return node(p, N_RETURN, ln, 0, 0, tc, 0, 0)
     }
     if (is(p, "(")) {                          // return (a, b), ou une expression entre ()
         var back: u64 = p[0].at
@@ -3102,13 +3120,19 @@ fn function(p: ptr<P>, ln: u64, attrs: u64, extern_fn: u64) -> u64 {
             if (generic == 0 && accept(p, "mut")) {  // it: mut ptr<Self>
                 mutable = 1
             }
-            var k: u64 = parse_kind(p)
+            var k: u64 = word_ref(p, "u64")    // i: { i < n } : un u64
+            if (!is(p, "{")) {
+                k = parse_kind(p)
+            }
             vec_push_or_exit(u64, &p[0].taken, &p[0].heap, pname)
             vec_push_or_exit(u64, &p[0].visible, &p[0].heap, pname)
             var refined: u64 = NIL
             if (generic == 0 && accept(p, "{")) {  // a: ptr<u64> { a.len >= n } : ses comparaisons (refine.py)
                 refined = conjuncts(p, bcond(p))
                 expect(p, "}")
+            }
+            if (generic == 0 && accept(p, "noalias")) {  // b: ptr<u64> noalias
+                generic = 2
             }
             params = append(p, params, node(p, N_PARAM, pln, pname, k, generic, mutable, refined))
             if (!accept(p, ",")) {
@@ -3227,6 +3251,11 @@ fn global(p: ptr<P>, ln: u64, is_const: u64) -> u64 {
         }
         var elem: u64 = text_ref((k >> 24) + 1, j - 1)
         var n: u64 = 0
+        if (t[j + 2] < '0' || t[j + 2] > '9') {  // [Tab; TABLES] : comptime en donne le nombre (size)
+            var g: u64 = node(p, N_GLOBAL, ln, name, elem, count(p, values), values, is_const)
+            attach(p, g, node(p, N_NAME, 0, text_ref((k >> 24) + j + 2, t.len - j - 3), 0, 0, 0, 0))
+            return g
+        }
         for (var d: u64 = j + 2; d < t.len - 1; d += 1) {
             n = n * 10 + u64(t[d]) - 48
         }
@@ -3419,6 +3448,49 @@ fn gval(p: ptr<P>) -> u64 {
     return v
 }
 
+fn schedule(p: ptr<P>, ln: u64, attrs: u64) -> u64 {
+    var name: u64 = dotted(p)
+    expect(p, "=")
+    var f: u64 = dotted(p)
+    expect(p, "(")
+    var args: u64 = NIL
+    if (!is(p, ")")) {
+        while (1 == 1) {
+            var an: u64 = dotted(p)
+            expect(p, "=")
+            var av: u64 = NIL
+            if (kind(p) == T_INT) {
+                av = imm(p, int_value(p))
+                next(p)
+            } else {
+                av = node(p, N_NAME, 0, dotted(p), 0, 0, 0, 0)
+            }
+            args = append(p, args, node(p, N_PAIR, 0, an, av, 0, 0, 0))
+            if (!accept(p, ",")) {
+                break
+            }
+        }
+    }
+    expect(p, ")")
+    var only: u64 = NIL
+    if (accept(p, "for")) {
+        while (1 == 1) {
+            only = append(p, only, node(p, N_NAME, 0, dotted(p), 0, 0, 0, 0))
+            if (!accept(p, ",")) {
+                break
+            }
+        }
+    }
+    end_line(p)
+    var sx: u64 = NIL
+    if (attrs != NIL) {
+        sx = expects_of(p, attrs)
+    }
+    var sc: u64 = node(p, N_SCHED, ln, name, f, args, only, 0)
+    attach(p, sc, sx)
+    return sc
+}
+
 // interface Hash { fn hash(k: Self) -> u64 } : des méthodes, sans corps
 fn interface_decl(p: ptr<P>, ln: u64) -> u64 {
     var name: u64 = dotted(p)
@@ -3488,9 +3560,14 @@ fn type_params(p: ptr<P>) -> u64 {
     if (accept(p, "(")) {
         while (1 == 1) {
             expect(p, "comptime")
-            names = append(p, names, node(p, N_NAME, 0, dotted(p), 0, 0, 0, 0))
+            var tn: u64 = dotted(p)
             expect(p, ":")
-            dotted(p)
+            var tk: u64 = parse_kind(p)        // comptime N: u64 : un nombre (numbers)
+            var tt: slice<u8> = text_of(p, tk)
+            if (word_is(tt, "type")) {
+                tk = NONE
+            }
+            names = append(p, names, node(p, N_NAME, 0, tn, tk, 0, 0, 0))
             if (!accept(p, ",")) {
                 break
             }
@@ -3688,6 +3765,8 @@ fn module(p: ptr<P>) {
                 vec_push_or_exit(u64, &p[0].functions, &p[0].heap, function(p, ln, attrs, 0))
             } else if (accept(p, "fn")) {
                 vec_push_or_exit(u64, &p[0].functions, &p[0].heap, function(p, ln, attrs, 0))
+            } else if (accept(p, "schedule")) {  // schedule dot8 = dot(U = 8) [for x86_64]
+                vec_push_or_exit(u64, &p[0].schedules, &p[0].heap, schedule(p, ln, attrs))
             } else if (attrs == NIL && accept(p, "interface")) {
                 vec_push_or_exit(u64, &p[0].interfaces, &p[0].heap, interface_decl(p, ln))
             } else if (attrs == NIL && accept(p, "impl")) {
@@ -3839,6 +3918,10 @@ fn dump(p: ptr<P>, w: ptr<Writer>, id: u64) {
         text(p, w, a)
         space(w)
         list(p, w, c)
+        if (b != 0) {                          // via : à son défaut
+            write_str(w, " mode=")
+            text(p, w, b)
+        }
     }
     if (kd == N_CONVERT) {
         open(w, "Convert ")
@@ -4051,6 +4134,38 @@ fn dump(p: ptr<P>, w: ptr<Writer>, id: u64) {
             dump(p, w, b)
         }
     }
+    if (kd == N_SCHED) {
+        open(w, "Schedule ")
+        text(p, w, a)
+        space(w)
+        text(p, w, b)
+        write_str(w, " [")
+        var sa: u64 = c
+        while (sa != NIL) {
+            if (sa != c) {
+                space(w)
+            }
+            write_byte(w, '[')
+            text(p, w, get(p, sa, 2))
+            space(w)
+            var sv: u64 = get(p, sa, 3)
+            if (get(p, sv, 0) == N_IMM) {
+                write_u64(w, get(p, sv, 2))
+            } else {
+                text(p, w, get(p, sv, 2))
+            }
+            write_byte(w, ']')
+            sa = get(p, sa, 7)
+        }
+        write_str(w, "] ")
+        list(p, w, expects_of(p, id))
+        space(w)
+        write_u64(w, ln)
+        if (d != NIL) {
+            space(w)
+            names(p, w, d)
+        }
+    }
     if (kd == N_AWAIT) {
         open(w, "Await ")
         if (c == NIL) {
@@ -4259,6 +4374,9 @@ fn dump(p: ptr<P>, w: ptr<Writer>, id: u64) {
         text(p, w, b)
         space(w)
         write_u64(w, ln)
+        if (c == 2) {
+            write_str(w, " noalias=1")
+        }
         if (c == 1) {
             write_str(w, " generic=1")
         }
@@ -4346,7 +4464,11 @@ fn dump(p: ptr<P>, w: ptr<Writer>, id: u64) {
         if (field(w, &named, get(p, more, 6), NIL, "unsafe_blocks")) {
             pairs(p, w, get(p, more, 6), 0)
         }
-        if (field(w, &named, p[0].safety, 0, "safety")) {
+        var safe: u64 = p[0].safety
+        if ((flags & F_EXTERN) != 0) {         // extern : jamais sous @safety
+            safe = 0
+        }
+        if (field(w, &named, safe, 0, "safety")) {
             write_byte(w, '1')
         }
     }
@@ -4591,7 +4713,11 @@ fn dump(p: ptr<P>, w: ptr<Writer>, id: u64) {
             quoted(w, text_of(p, text - 1))
         } else {
             gnamed = 1
-        }                                      // size : à son défaut
+        }
+        var size: u64 = expects_of(p, id)      // [T; N] : le nom du nombre
+        if (field(w, &gnamed, size, NIL, "size")) {
+            text(p, w, get(p, size, 2))
+        }
         if (field(w, &gnamed, e >> 8, 0, "align")) {
             write_u64(w, e >> 8)
         }
@@ -4630,6 +4756,27 @@ fn dump(p: ptr<P>, w: ptr<Writer>, id: u64) {
         if (d != NIL) {
             write_str(w, " params=")
             names(p, w, d)
+            var numbered: u64 = 0
+            var q: u64 = d
+            while (q != NIL) {
+                if (get(p, q, 3) != NONE) {
+                    if (numbered == 0) {
+                        write_str(w, " numbers=[")
+                    } else {
+                        space(w)
+                    }
+                    numbered = 1
+                    write_byte(w, '[')
+                    text(p, w, get(p, q, 2))
+                    space(w)
+                    text(p, w, get(p, q, 3))
+                    write_byte(w, ']')
+                }
+                q = get(p, q, 7)
+            }
+            if (numbered == 1) {
+                write_byte(w, ']')
+            }
         }
     }
     if (kd == N_IMPORT) {             // un tuple (nom, ligne, alias)
@@ -4780,6 +4927,7 @@ fn main(argc: i32, argv: ptr<ptr<u8>>) -> i32 {
     p.fkind = 0
     vec_init(u64, &p.externs)
     vec_init(u64, &p.interfaces)
+    vec_init(u64, &p.schedules)
     vec_init(u64, &p.impls)
     p.uarch = NONE
     vec_init(u64, &p.functions)
@@ -4798,6 +4946,7 @@ fn main(argc: i32, argv: ptr<ptr<u8>>) -> i32 {
     items(&p, &w, &p.enums)
     items(&p, &w, &p.functions)
     items(&p, &w, &p.tests)
+    tail_items(&p, &w, &p.schedules, "schedules=[")
     if (p.target != NONE) {                    // les autres champs du module : nom=valeur
         write_str(&w, "target=")
         text(&p, &w, p.target)
