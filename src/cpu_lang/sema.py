@@ -1727,6 +1727,19 @@ def analyze(
 ) -> tuple[Program, list[Diagnostic]]:
     """Checks and lowers `module` for `target`: the functions of the file, and the imported ones they
     reach (or named in `keep`)."""
+    module, diags = prepared(module, target=target, keep=keep)
+    if target is not X86_64:
+        from cpu_lang import aarch64  # noqa: PLC0415 - it uses front()
+
+        return aarch64.lower_module(module, diags)
+    return _x86(module, diags, avx512)
+
+
+def prepared(
+    module: s.Module, *, target: Target = X86_64, keep: frozenset[str] = frozenset()
+) -> tuple[s.Module, list[Diagnostic]]:
+    """The module as the lowering gets it: the functions reached, the instruction set chosen, then
+    `front` (`cpu-lang ir --front` writes it: the self-hosted compiler checks its passes there)."""
     from cpu_lang.comptime import select_isa  # noqa: PLC0415  (comptime imports the parser)
     from cpu_lang.modules import reached  # noqa: PLC0415
 
@@ -1734,12 +1747,7 @@ def analyze(
     if plan is not None and any(f.name == "main" for f in module.functions):  # cpu-lang pgo
         module = pgo.wrap_main(module, target.name, plan.output)  # main writes the counters when it returns
     module = reached(select_isa(module, neon=target is not X86_64), keep)
-    if target is not X86_64:
-        from cpu_lang import aarch64  # noqa: PLC0415 - it uses front()
-
-        return aarch64.analyze(module)
-    module, diags = front(module)
-    return _x86(module, diags, avx512)
+    return front(module, target)
 
 
 def check_same_as(module: s.Module) -> list[tuple[int, str, s.Function]]:
