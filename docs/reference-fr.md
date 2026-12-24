@@ -8396,8 +8396,15 @@ paramètre, le résultat d'un appel ou une conversion), un décalage étroit se 
 une division signée par une constante passe par `asr` ou `smulh` (un nombre magique de 32 bits en
 32 bits), sinon `sdiv`, et une comparaison signée donne `b.lt`... Les temporaires de
 `conditions.hoist` prennent le type de ce qu'ils calculent (`Kinds`).
-Premier jalon : x86-64 sur des `u64`, aarch64 sur tous les entiers. Le reste est refusé
-(`ir : ...`, code 3), jamais abaissé autrement.
+Sur x86-64 aussi, tous les entiers, comme `exprs.Lowerer` :
+- un calcul étroit se fait sur les registres de 32 bits, puis il est ramené à son type (`movzx`, `movsx`, `movsxd`, `mov r32, r32`) ;
+- un paramètre étroit est étendu à l'entrée (System V laisse ses bits hauts indéfinis) ;
+- une division signée passe par `cdq`/`cqo` + `idiv`, ou par une constante (`sar`, nombre magique par `imul` ou `mul`) ;
+- une comparaison signée donne `jl`... ;
+- une rotation par une variable donne `rol r, cl` : rcx est gardé pour son compte, et les variables vivantes là l'évitent.
+
+Premier jalon : tous les entiers, sur x86-64 et aarch64. Le reste est refusé (`ir : ...`, code 3),
+jamais abaissé autrement.
 
 ## Développement
 

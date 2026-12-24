@@ -12,8 +12,8 @@
 //
 // Premier jalon : des fonctions sur des u64 : paramètres, variables, + - * / % & | ^ << >>,
 // if / else, while, break, continue, return, les appels aux fonctions du module ; sur x86-64
-// (sema, exprs.Lowerer) et sur aarch64 (aarch64.lower, homes.assign). Sur aarch64, tous les
-// entiers (u8..u64, i8..i64) et leurs conversions ; x86-64 les refuse encore.
+// (sema, exprs.Lowerer) et sur aarch64 (aarch64.lower, homes.assign) ; tous les entiers
+// (u8..u64, i8..i64) et leurs conversions, sur les deux cibles.
 
 import std.alloc
 import std.array
@@ -211,6 +211,9 @@ struct C {
     nh: u64
     greedy: Vec<u64>        // (position, besoin) des instructions qui veulent plus d'un temporaire
     short: u64              // 1 : l'instruction abaissée a manqué d'un registre (abandonnée)
+    xty: u64                // x86 : le type dans lequel l'instruction calcule (exprs.Lowerer.type)
+    w32: u64                // 1 : calculé sur les registres 32 bits (eax...), un entier étroit
+    cvt_at: u64             // le type retenu de la conversion en cours (0 : à calculer)
     sl: [u64; 256]          // les lignes qui en ont manqué, à cette tentative
     nsl: u64
     slot: [u64; 64]         // par variable en mémoire (spill) : son déplacement depuis rsp, NONE sinon
@@ -226,6 +229,7 @@ struct C {
     nregional: u64
     calls: Vec<u64>         // (position, fonction appelée) de chaque appel
     divs: Vec<u64>          // les positions des divisions (rax et rdx y sont pris)
+    turns: Vec<u64>         // (position, comptes) des rotations par une variable (rcx y compte)
     calling: u64            // 1 : la fonction appelle (les variables vivantes à un appel le traversent)
     clobbered: u64          // les registres que ses appels écrivent (bits)
     caller: [u64; 9]        // les registres caller-saved, ceux qu'aucun appel n'écrit d'abord
@@ -298,10 +302,8 @@ fn add_var(c: ptr<C>, name: u64, kind: u64, param: u64) {
     var flag: u64 = 0
     if (word_is(kt, "u8") && is_flag_name(p, name)) {
         flag = 1
-    } else if (c[0].m[0].a64 == 1 && int_bits(p, kind) != 0) {
-        flag = 0                               // aarch64 : tous les entiers
-    } else if (!word_is(kt, "u64")) {
-        unsupported("une variable qui n'est pas un u64")
+    } else if (int_bits(p, kind) == 0) {
+        unsupported("une variable qui n'est pas un entier")
     }
     if (vindex(c, name) != NONE) {
         unsupported("une variable déclarée deux fois")
@@ -589,51 +591,6 @@ fn shifted(p: ptr<P>, h: ptr<H>, e: u64) -> u64 {
         return node(p, N_BINOP, get(p, e, 1), word_ref(p, "&"), 0, a, imm_node(p, v - 1, 0), 0)
     }
     return node(p, N_BINOP, get(p, e, 1), get(p, e, 2), get(p, e, 3), a, b, get(p, e, 6))
-}
-
-// une conversion dans e (x86 : pas encore)
-fn has_convert(p: ptr<P>, e: u64) -> bool {
-    if (e == NIL) {
-        return 0
-    }
-    var kd: u64 = get(p, e, 0)
-    if (kd == N_CONVERT) {
-        return 1
-    }
-    if (kd == N_BINOP || kd == N_COND || kd == N_BOOLOP) {
-        return has_convert(p, get(p, e, 4)) || has_convert(p, get(p, e, 5))
-    }
-    if (kd == N_NOT) {
-        return has_convert(p, get(p, e, 4))
-    }
-    if (kd == N_FNCALL) {
-        var a: u64 = get(p, e, 4)
-        while (a != NIL) {
-            if (has_convert(p, a)) {
-                return 1
-            }
-            a = get(p, a, 7)
-        }
-    }
-    return 0
-}
-
-fn block_converts(p: ptr<P>, head: u64) -> bool {
-    var k: u64 = head
-    while (k != NIL) {
-        var kd: u64 = get(p, k, 0)
-        if (kd == N_ASSIGN && has_convert(p, get(p, k, 5))) {
-            return 1
-        }
-        if (kd != N_ASSIGN && kd != N_BREAK && kd != N_CONTINUE && has_convert(p, get(p, k, 4))) {
-            return 1
-        }
-        if ((kd == N_IF || kd == N_LOOP) && (block_converts(p, get(p, k, 5)) || block_converts(p, get(p, k, 6)))) {
-            return 1
-        }
-        k = get(p, k, 7)
-    }
-    return 0
 }
 
 fn has_call(p: ptr<P>, e: u64) -> bool {
@@ -1305,6 +1262,16 @@ fn visit(c: ptr<C>, head: u64) {
         if (div_of(p, k) != NIL) {
             vec_push_or_exit(u64, &c[0].divs, &p[0].heap, at)
         }
+        var by: u64 = 0
+        if (kd == N_VARDECL || kd == N_RETURN) {
+            by = turn_counts(c, get(p, k, 4))
+        } else if (kd == N_ASSIGN) {
+            by = turn_counts(c, get(p, k, 5))
+        }
+        if (by != 0) {                         // sema : live.turns
+            vec_push_or_exit(u64, &c[0].turns, &p[0].heap, at)
+            vec_push_or_exit(u64, &c[0].turns, &p[0].heap, by)
+        }
         if (kd == N_VARDECL) {
             var dv: u64 = vindex(c, get(p, k, 2))
             if (get(p, k, 4) != NIL) {
@@ -1666,8 +1633,8 @@ fn same_value(c: ptr<C>, a: u64, b: u64) -> bool {
         var last: u64 = NONE
         var all: u64 = 0
         copy_of(c, body, x, &last, &all)
-        if (last != y) {
-            continue
+        if (last != y || !same_text(c[0].p, c[0].vkind[x], c[0].vkind[y])) {
+            continue                           // une copie d'un autre type n'est pas la même valeur
         }
         var nw: u64 = 0
         var fw: u64 = 0
@@ -1753,6 +1720,67 @@ fn at_call(c: ptr<C>, at: u64) -> bool {
     var s: slice<u64> = vec_slice(u64, &c[0].calls)
     for (var j: u64 = 0; j < s.len; j += 2) {
         if (s[j] == at) {
+            return 1
+        }
+    }
+    return 0
+}
+
+// les comptes des rotations par une variable d'une expression (exprs._counts)
+fn turn_counts(c: ptr<C>, e: u64) -> u64 {
+    var p: ptr<P> = c[0].p
+    if (e == NIL) {
+        return 0
+    }
+    var kd: u64 = get(p, e, 0)
+    if (kd == N_BINOP) {
+        var k: u64 = NIL
+        var turns: u64 = 0
+        if (op_is(p, e, "|")) {
+            if (a_turning(p, get(p, e, 4), get(p, e, 5), 64, &k) != NIL || a_turning(p, get(p, e, 4), get(p, e, 5), 32, &k) != NIL) {
+                turns = 1
+            }
+        }
+        if (turns == 1) {
+            var v: u64 = vindex(c, get(p, k, 2))
+            if (v != NONE) {
+                return 1 << v
+            }
+            return 0
+        }
+        return turn_counts(c, get(p, e, 4)) | turn_counts(c, get(p, e, 5))
+    }
+    if (kd == N_CONVERT) {
+        return turn_counts(c, get(p, e, 4))
+    }
+    if (kd == N_FNCALL) {
+        var out: u64 = 0
+        var a: u64 = get(p, e, 4)
+        while (a != NIL) {
+            out = out | turn_counts(c, a)
+            a = get(p, a, 7)
+        }
+        return out
+    }
+    return 0
+}
+
+// vivante à une rotation par une autre variable : mieux hors de rcx, où rol veut le compte (off_count)
+fn off_count(c: ptr<C>, v: u64) -> bool {
+    var s: slice<u64> = vec_slice(u64, &c[0].turns)
+    for (var j: u64 = 0; j < s.len; j += 2) {
+        if ((vget(&c[0].taken, s[j]) & (1 << v)) != 0 && s[j + 1] != (1 << v)) {
+            return 1
+        }
+    }
+    return 0
+}
+
+// le compte d'une rotation par une variable (allocate : counting)
+fn counting(c: ptr<C>, v: u64) -> bool {
+    var s: slice<u64> = vec_slice(u64, &c[0].turns)
+    for (var j: u64 = 0; j < s.len; j += 2) {
+        if ((s[j + 1] & (1 << v)) != 0) {
             return 1
         }
     }
@@ -2146,6 +2174,9 @@ fn allocate(c: ptr<C>, free_params: u64) {
             if (((cr >> 63) == 1 && (cr & (1 << c[0].abi[v])) != 0) || (at_div(c, v) & (1 << c[0].abi[v])) != 0) {
                 moved_out = 1
             }
+            if (c[0].abi[v] == R_CX && off_count(c, v)) {
+                moved_out = 1
+            }
             if (free_params == 1 || moved_out == 1) {
                 // un appel écrirait son registre (ou tous copiés à l'entrée) : placé comme une variable
                 c[0].vmoved[v] = 1
@@ -2411,6 +2442,19 @@ fn color(c: ptr<C>, order: ptr<u64>, n: u64, kept: u64, start: u64, regs: ptr<u6
         var hint: u64 = NONE
         if ((hints & (1 << v)) != 0) {
             hint = R_AX
+        }
+        if (off_count(c, v)) {                 // hors de rcx, s'il reste un autre registre
+            var other: u64 = 0
+            for (var k: u64 = 0; k < nregs; k += 1) {
+                if (regs[k] != R_CX && (forbid & (1 << regs[k])) == 0) {
+                    other = 1
+                }
+            }
+            if (other == 1) {
+                forbid = forbid | (1 << R_CX)
+            }
+        } else if (counting(c, v)) {
+            hint = R_CX
         }
         var srcs: u64 = sources_of(c, v)
         if (srcs != 0) {                       // une copie : le registre d'une source qui ne la chevauche pas
@@ -2683,11 +2727,13 @@ fn put_operand(c: ptr<C>, o: u64) {
     if (kd == O_MEM) {
         if (get(p, o, 4) == 1) {
             put_str(p, "qword ")
+        } else if (get(p, o, 4) == 3) {
+            put_str(p, "dword ")
         }
         put_byte(p, '[')
         put_operand(c, reg_op(p, r, 64))
         var d: u64 = get(p, o, 3)
-        if (d == 0 && get(p, o, 4) == 1) {
+        if (d == 0 && (get(p, o, 4) == 1 || get(p, o, 4) == 3)) {
             put_byte(p, ']')
             return
         }
@@ -2735,7 +2781,27 @@ fn instr(c: ptr<C>, kind: u64, mnemonic: slice<u8>, ops: u64, line: u64, origin:
 }
 
 fn emit(c: ptr<C>, mnemonic: slice<u8>, ops: u64) {
+    if (c[0].w32 == 1) {                       // rax -> eax, qword [m] -> dword [m] (_view32)
+        var p: ptr<P> = c[0].p
+        var o: u64 = ops
+        while (o != NIL) {
+            if (get(p, o, 0) == O_REG && get(p, o, 3) == 64) {
+                set(p, o, 3, 32)
+            } else if (get(p, o, 0) == O_MEM && get(p, o, 4) == 1) {
+                set(p, o, 4, 3)
+            }
+            o = get(p, o, 7)
+        }
+    }
     c[0].out = append(c[0].p, c[0].out, instr(c, I_INSTR, mnemonic, ops, c[0].line, c[0].origin))
+}
+
+// emit avec les registres tels quels, pas leur vue 32 bits (exprs.Lowerer.raw)
+fn raw2(c: ptr<C>, mnemonic: slice<u8>, a: u64, b: u64) {
+    var w: u64 = c[0].w32
+    c[0].w32 = 0
+    emit2(c, mnemonic, a, b)
+    c[0].w32 = w
 }
 
 fn emit2(c: ptr<C>, mnemonic: slice<u8>, a: u64, b: u64) {
@@ -2829,6 +2895,22 @@ fn shortage(c: ptr<C>) {
     c[0].short = 1
 }
 
+// ce registre-là pour un résultat intermédiaire, si rien de vivant n'y est (sema.take)
+fn take(c: ptr<C>, r: u64) -> bool {
+    var bit: u64 = 1 << r
+    if (((c[0].reserved | c[0].temps) & bit) != 0) {
+        return 0
+    }
+    if (c[0].owner[r] != NONE) {
+        if (((dead_here(c) | c[0].spare) & bit) == 0) {
+            return 0
+        }
+        c[0].lent = c[0].lent | bit
+    }
+    c[0].temps = c[0].temps | bit
+    return 1
+}
+
 fn release(c: ptr<C>, r: u64) {
     if (c[0].short == 1) {
         return
@@ -2862,6 +2944,9 @@ fn regs_read(c: ptr<C>, e: u64) -> u64 {
     if (kd == N_BINOP) {
         return regs_read(c, get(p, e, 4)) | regs_read(c, get(p, e, 5))
     }
+    if (kd == N_CONVERT) {
+        return regs_read(c, get(p, e, 4))
+    }
     return 0
 }
 
@@ -2887,6 +2972,9 @@ fn int_simple(c: ptr<C>, e: u64) -> bool {
     if (is_kind(p, e, N_NAME) || is_kind(p, e, I_SLOT)) {
         return 1
     }
+    if (is_kind(p, e, N_IMM) && int_bits(p, c[0].xty) == 32 && get(p, e, 3) == 0 && get(p, e, 2) < 0x100000000) {
+        return 1                               // une opération sur 32 bits : 0xffffffff est l'imm32 -1
+    }
     return is_kind(p, e, N_IMM) && fits32(p, e)
 }
 
@@ -2905,9 +2993,6 @@ fn unspill(c: ptr<C>, e: u64) -> u64 {
     if (kd == N_NAME) {
         var v: u64 = var_of(c, e)
         if (c[0].slot[v] != NONE) {
-            if (c[0].vflag[v] == 1) {
-                unsupported("un drapeau u8 en mémoire")
-            }
             return node(p, I_SLOT, 0, v, c[0].slot[v], 0, 0, 0)
         }
         return e
@@ -2919,6 +3004,13 @@ fn unspill(c: ptr<C>, e: u64) -> u64 {
             return e
         }
         return node(p, N_BINOP, get(p, e, 1), get(p, e, 2), get(p, e, 3), l, r, get(p, e, 6))
+    }
+    if (kd == N_CONVERT) {
+        var a: u64 = unspill(c, get(p, e, 4))
+        if (a == get(p, e, 4)) {
+            return e
+        }
+        return node(p, N_CONVERT, get(p, e, 1), get(p, e, 2), get(p, e, 3), a, 0, 0)
     }
     return e
 }
@@ -2955,6 +3047,212 @@ fn log2_of(p: ptr<P>, e: u64) -> u64 {
     return k
 }
 
+// --- les types sur x86-64 (exprs.Lowerer : gen_typed, canonical, normalize) --------------------
+
+fn x_signed(p: ptr<P>, kind: u64) -> bool {
+    return int_bits(p, kind) != 0 && !unsigned_kind(p, kind)
+}
+
+// une valeur de src, gardée étendue à 64 bits, est déjà une valeur de dst (exprs.widens)
+fn widens(p: ptr<P>, src: u64, dst: u64) -> bool {
+    var sw: u64 = int_bits(p, src)
+    var dw: u64 = int_bits(p, dst)
+    if (dw == 64) {
+        return 1
+    }
+    if (sw == 64) {
+        return 0
+    }
+    if (sw == dw) {
+        return x_signed(p, src) == x_signed(p, dst)
+    }
+    return sw < dw && (x_signed(p, dst) || !x_signed(p, src))
+}
+
+// le type dans lequel e se calcule quand rien ne l'impose (exprs.Lowerer.source_type)
+fn x_source(c: ptr<C>, e: u64) -> u64 {
+    var p: ptr<P> = c[0].p
+    var kd: u64 = get(p, e, 0)
+    if (kd == N_NAME) {
+        return c[0].vkind[var_of(c, e)]
+    }
+    if (kd == I_SLOT) {
+        return c[0].vkind[get(p, e, 2)]
+    }
+    if (kd == N_CONVERT) {
+        return get(p, e, 2)
+    }
+    if (kd == N_BINOP) {
+        var li: bool = is_kind(p, get(p, e, 4), N_IMM)
+        var ri: bool = is_kind(p, get(p, e, 5), N_IMM)
+        if (li && !ri) {
+            return x_source(c, get(p, e, 5))
+        }
+        if (ri && !li) {
+            return x_source(c, get(p, e, 4))
+        }
+        var a: u64 = x_source(c, get(p, e, 4))
+        var b: u64 = x_source(c, get(p, e, 5))
+        if (int_bits(p, a) >= int_bits(p, b)) {
+            return a
+        }
+        return b
+    }
+    return word_ref(p, "u64")
+}
+
+// e est déjà sous la forme 64 bits de ty : une copie, une constante (exprs.Lowerer.canonical)
+fn x_canonical(c: ptr<C>, e: u64, ty: u64) -> bool {
+    var p: ptr<P> = c[0].p
+    var kd: u64 = get(p, e, 0)
+    if (kd == N_NAME) {
+        return widens(p, c[0].vkind[var_of(c, e)], ty)
+    }
+    if (kd == N_CONVERT) {
+        return widens(p, get(p, e, 2), ty)
+    }
+    if (kd == N_IMM) {
+        return 1
+    }
+    if (kd == N_BINOP && (op_is(p, e, "&") || op_is(p, e, "|") || op_is(p, e, "^"))) {
+        return (int_bits(p, ty) < 32 || x_signed(p, ty)) && x_canonical(c, get(p, e, 4), ty) && x_canonical(c, get(p, e, 5), ty)
+    }
+    return 0
+}
+
+// t ramené à la forme 64 bits de ty, après un calcul étroit (exprs.Lowerer.normalize)
+fn x_normalize(c: ptr<C>, ty: u64, t: u64, force: u64) {
+    var p: ptr<P> = c[0].p
+    var w: u64 = int_bits(p, ty)
+    if (w == 64 || w == 0) {
+        return
+    }
+    if (w == 32 && !x_signed(p, ty)) {
+        var wrote: u64 = 0                     // la dernière instruction a écrit t sur 32 bits
+        if (force == 0 && c[0].out != NIL) {
+            var last: u64 = c[0].out
+            while (get(p, last, 7) != NIL) {
+                last = get(p, last, 7)
+            }
+            var o: u64 = get(p, last, 4)
+            if (get(p, last, 0) == I_INSTR && o != NIL && get(p, o, 0) == O_REG && get(p, o, 2) == t && get(p, o, 3) == 32) {
+                var mn: slice<u8> = text_of(p, get(p, last, 2))
+                if (!word_is(mn, "cmp") && !word_is(mn, "test") && !word_is(mn, "div") && !word_is(mn, "idiv") && !word_is(mn, "mul")) {
+                    wrote = 1                  // isa.semantics(...).dest_written
+                }
+            }
+        }
+        if (wrote == 0) {
+            raw2(c, "mov", reg_op(p, t, 32), reg_op(p, t, 32))  // efface la moitié haute
+        }
+        return
+    }
+    if (x_signed(p, ty)) {
+        var mn2: slice<u8> = "movsx"
+        if (w == 32) {
+            mn2 = "movsxd"
+        }
+        raw2(c, mn2, reg_op(p, t, 64), reg_op(p, t, w))
+    } else {
+        raw2(c, "movzx", reg_op(p, t, 32), reg_op(p, t, w))
+    }
+}
+
+// e dans t, étendue à 64 bits comme son type le veut (exprs.Lowerer.gen_typed)
+fn gen_typed(c: ptr<C>, e: u64, t: u64) {
+    if (c[0].short == 1) {
+        return
+    }
+    var p: ptr<P> = c[0].p
+    var ty: u64 = c[0].xty
+    if (int_bits(p, ty) == 64) {
+        gen_int(c, e, t)
+        return
+    }
+    if (is_kind(p, e, N_IMM) && get(p, e, 2) != 0) {
+        var bits: u64 = 32
+        if (get(p, e, 3) != 0) {
+            bits = 64
+        }
+        raw2(c, "mov", reg_op(p, t, bits), imm_op(p, get(p, e, 2), get(p, e, 3)))
+        return
+    }
+    if (x_canonical(c, e, ty)) {
+        gen_int(c, e, t)
+        return
+    }
+    c[0].w32 = 1
+    gen_int(c, e, t)
+    c[0].w32 = 0
+    x_normalize(c, ty, t, 0)
+}
+
+// t = kt(arg) : un entier rétréci ou élargi (exprs.Lowerer.convert_int)
+fn convert_int(c: ptr<C>, kt: u64, arg: u64, t: u64) {
+    var p: ptr<P> = c[0].p
+    if (int_bits(p, kt) == 0) {
+        unsupported("une conversion hors des entiers")
+    }
+    var outer: u64 = c[0].xty
+    var w: u64 = c[0].w32
+    var at: u64 = c[0].cvt_at
+    if (at == 0) {
+        at = x_source(c, arg)
+    }
+    c[0].xty = at
+    c[0].w32 = 0
+    gen_typed(c, arg, t)
+    if (!widens(p, at, kt)) {
+        x_normalize(c, kt, t, 1)
+    }
+    c[0].xty = outer
+    c[0].w32 = w
+}
+
+// e, une conversion qui élargit une variable remplacée par la variable (exprs.Lowerer.indexed) ;
+// une conversion gardée retient le type de ce qu'elle convertit (son champ 3)
+fn x_indexed(c: ptr<C>, e: u64) -> u64 {
+    var p: ptr<P> = c[0].p
+    var kd: u64 = get(p, e, 0)
+    if (kd == N_BINOP) {
+        var l: u64 = x_indexed(c, get(p, e, 4))
+        var r: u64 = x_indexed(c, get(p, e, 5))
+        return node(p, N_BINOP, get(p, e, 1), get(p, e, 2), get(p, e, 3), l, r, get(p, e, 6))
+    }
+    if (kd == N_CONVERT) {
+        var arg: u64 = get(p, e, 4)
+        var at: u64 = get(p, e, 3)
+        if (at == 0) {
+            at = x_source(c, arg)
+        }
+        if (is_kind(p, arg, N_NAME) && int_bits(p, get(p, e, 2)) != 0 && widens(p, at, get(p, e, 2))) {
+            return arg                         // déjà une valeur du type plus large : aucune instruction
+        }
+        var inner: u64 = unspill(c, x_indexed(c, arg))
+        return node(p, N_CONVERT, get(p, e, 1), get(p, e, 2), at, inner, 0, 0)
+    }
+    return e
+}
+
+// rien de plus large que le type calculé n'est lu sans conversion (exprs.Lowerer.check, en partie)
+fn x_check(c: ptr<C>, e: u64, ty: u64) {
+    var p: ptr<P> = c[0].p
+    var kd: u64 = get(p, e, 0)
+    if (kd == N_NAME) {
+        var v: u64 = var_of(c, e)
+        if (int_bits(p, c[0].vkind[v]) > int_bits(p, ty)) {
+            unsupported("une valeur plus large que sa destination, sans conversion")
+        }
+    } else if (kd == N_CONVERT) {
+        if (int_bits(p, get(p, e, 2)) > int_bits(p, ty)) {
+            unsupported("une valeur plus large que sa destination, sans conversion")
+        }
+    } else if (kd == N_BINOP) {
+        x_check(c, get(p, e, 4), ty)
+        x_check(c, get(p, e, 5), ty)
+    }
+}
+
 fn gen_int(c: ptr<C>, e: u64, t: u64) {
     if (c[0].short == 1) {                 // abandonnée : rien de plus
         return
@@ -2974,6 +3272,11 @@ fn gen_int(c: ptr<C>, e: u64, t: u64) {
     }
     if (kd == N_NAME || kd == N_IMM || kd == I_SLOT) {
         emit2(c, "mov", reg_op(p, t, 64), operand(c, e))
+        return
+    }
+    if (kd == N_CONVERT) {
+        c[0].cvt_at = get(p, e, 3)
+        convert_int(c, get(p, e, 2), get(p, e, 4), t)
         return
     }
     unsupported("une expression hors du premier jalon")
@@ -3036,7 +3339,7 @@ fn bitfield(c: ptr<C>, e: u64, t: u64) -> bool {
         }
         src = get(p, src, 4)
     }
-    if (!is_kind(p, src, N_NAME)) {
+    if (!is_kind(p, src, N_NAME) || x_signed(p, c[0].xty) || x_signed(p, c[0].vkind[var_of(c, src)])) {
         return 0
     }
     var width: u64 = 0
@@ -3124,6 +3427,70 @@ fn turning(p: ptr<P>, e: u64) -> bool {
     return turning_way(p, get(p, e, 4), get(p, e, 5)) || turning_way(p, get(p, e, 5), get(p, e, 4))
 }
 
+// une rotation par une variable : rol t, cl (Lowerer.turn) ; 0 quand rcx tient autre chose
+fn x_turn(c: ptr<C>, e: u64, t: u64) -> bool {
+    var p: ptr<P> = c[0].p
+    var ty: u64 = c[0].xty
+    var width: u64 = int_bits(p, ty)
+    if (x_signed(p, ty) || (width != 32 && width != 64) || !op_is(p, e, "|")) {
+        return 0
+    }
+    var k: u64 = NIL
+    var main: u64 = a_turning(p, get(p, e, 4), get(p, e, 5), width, &k)
+    if (main == NIL) {
+        return 0
+    }
+    var x: u64 = get(p, main, 4)
+    var xv: u64 = var_of(c, x)
+    var kv: u64 = var_of(c, k)
+    if (!same_text(p, c[0].vkind[xv], ty) || int_bits(p, c[0].vkind[kv]) == 0) {
+        return 0
+    }
+    if (c[0].vreg[xv] == NONE || c[0].vreg[kv] == NONE || c[0].slot[xv] != NONE || c[0].slot[kv] != NONE) {
+        return 0
+    }
+    var way: slice<u8> = text_of(p, get(p, main, 2))
+    var right: bool = word_is(way, ">>")
+    var src: u64 = c[0].vreg[xv]
+    var kc: u64 = c[0].vreg[kv]
+    var taken: u64 = 0
+    if (t != R_CX && kc != R_CX) {
+        if (!take(c, R_CX)) {
+            return 0
+        }
+        taken = 1
+    }
+    var to: u64 = t
+    if (t == R_CX) {                           // le compte est là : tourné ailleurs
+        to = temp(c)
+        if (c[0].short == 1) {
+            return 1
+        }
+    }
+    if (to == kc) {                            // k = rotl(x, k) : le compte lu d'abord
+        raw2(c, "mov", reg_op(p, R_CX, 32), reg_op(p, kc, 32))
+    }
+    if (to != src) {
+        raw2(c, "mov", reg_op(p, to, width), reg_op(p, src, width))
+    }
+    if (kc != R_CX && kc != to) {
+        raw2(c, "mov", reg_op(p, R_CX, 32), reg_op(p, kc, 32))
+    }
+    if (right) {
+        raw2(c, "ror", reg_op(p, to, width), reg_op(p, R_CX, 8))
+    } else {
+        raw2(c, "rol", reg_op(p, to, width), reg_op(p, R_CX, 8))
+    }
+    if (taken == 1) {
+        release(c, R_CX)
+    }
+    if (to != t) {
+        raw2(c, "mov", reg_op(p, t, width), reg_op(p, to, width))
+        release(c, to)
+    }
+    return 1
+}
+
 fn int_binop(c: ptr<C>, e: u64, t: u64) {
     if (c[0].short == 1) {                 // abandonnée : rien de plus
         return
@@ -3132,8 +3499,11 @@ fn int_binop(c: ptr<C>, e: u64, t: u64) {
     var op: slice<u8> = text_of(p, get(p, e, 2))
     var lhs: u64 = get(p, e, 4)
     var rhs: u64 = get(p, e, 5)
-    if (turning(p, e)) {
-        unsupported("une rotation par une variable (rol)")
+    var ty: u64 = c[0].xty
+    var width: u64 = int_bits(p, ty)
+    var sgn: bool = x_signed(p, ty)
+    if (x_turn(c, e, t)) {
+        return
     }
     var tbit: u64 = 1 << t
     if ((regs_read(c, rhs) & tbit) != 0) {
@@ -3159,7 +3529,7 @@ fn int_binop(c: ptr<C>, e: u64, t: u64) {
             k = log2_of(p, lhs)
             other = rhs
         }
-        if (k != 0 && k < 64) {                // x * 2^k : shl
+        if (k != 0 && k < width) {             // x * 2^k : shl
             var by: u64 = node(p, N_IMM, 0, k, 0, 0, 0, 0)
             var sh: u64 = node(p, N_BINOP, 0, word_ref(p, "<<"), 0, other, by, 0)
             int_binop(c, sh, t)
@@ -3169,7 +3539,7 @@ fn int_binop(c: ptr<C>, e: u64, t: u64) {
     if (bitfield(c, e, t)) {
         return
     }
-    if (word_is(op, "|")) {                    // (x << a) | (x >> b), a + b = 64 : rorx
+    if (word_is(op, "|") && !sgn && (width == 32 || width == 64)) {  // (x << a) | (x >> b), a + b = 64 : rorx
         var left: u64 = lhs
         var right: u64 = rhs
         if (is_kind(p, left, N_BINOP) && op_is(p, left, ">>")) {
@@ -3180,8 +3550,9 @@ fn int_binop(c: ptr<C>, e: u64, t: u64) {
             var a: u64 = get(p, left, 5)
             var b: u64 = get(p, right, 5)
             var same: bool = same_text(p, get(p, get(p, left, 4), 2), get(p, get(p, right, 4), 2))
-            if (same && get(p, a, 3) == 0 && get(p, b, 3) == 0 && get(p, a, 2) > 0 && get(p, b, 2) > 0 && get(p, a, 2) + get(p, b, 2) == 64) {
-                emit3(c, "rorx", reg_op(p, t, 64), reg_op(p, reg_of(c, get(p, left, 4)), 64), imm_op(p, get(p, b, 2), 0))
+            var x: u64 = get(p, left, 4)
+            if (same && get(p, a, 3) == 0 && get(p, b, 3) == 0 && get(p, a, 2) > 0 && get(p, b, 2) > 0 && get(p, a, 2) + get(p, b, 2) == width && is_kind(p, x, N_NAME) && same_text(p, c[0].vkind[var_of(c, x)], ty)) {
+                emit3(c, "rorx", reg_op(p, t, width), reg_op(p, reg_of(c, x), width), imm_op(p, get(p, b, 2), 0))
                 return
             }
         }
@@ -3192,7 +3563,9 @@ fn int_binop(c: ptr<C>, e: u64, t: u64) {
     gen_int(c, lhs, t)
     if ((word_is(op, "<<") || word_is(op, ">>")) && is_kind(p, rhs, N_IMM)) {
         var mn: slice<u8> = "shl"
-        if (word_is(op, ">>")) {
+        if (word_is(op, ">>") && sgn) {
+            mn = "sar"
+        } else if (word_is(op, ">>")) {
             mn = "shr"
         }
         emit2(c, mn, reg_op(p, t, 64), imm_op(p, get(p, rhs, 2) & 63, 0))
@@ -3200,7 +3573,9 @@ fn int_binop(c: ptr<C>, e: u64, t: u64) {
     }
     if (word_is(op, "<<") || word_is(op, ">>")) {  // par une variable : shlx (BMI2)
         var mx: slice<u8> = "shlx"
-        if (word_is(op, ">>")) {
+        if (word_is(op, ">>") && sgn) {
+            mx = "sarx"
+        } else if (word_is(op, ">>")) {
             mx = "shrx"
         }
         if (is_kind(p, rhs, N_NAME)) {
@@ -3236,7 +3611,7 @@ fn focus(c: ptr<C>, e: u64) {
         focus(c, get(p, e, 5))
         return
     }
-    if (kd == N_NOT) {
+    if (kd == N_NOT || kd == N_CONVERT) {
         focus(c, get(p, e, 4))
     }
     if (kd == N_FNCALL) {
@@ -3276,6 +3651,8 @@ fn first_reads(c: ptr<C>, e: u64, order: ptr<u64>, n: ptr<u64>) {
     } else if (kd == N_BINOP) {
         first_reads(c, get(p, e, 4), order, n)
         first_reads(c, get(p, e, 5), order, n)
+    } else if (kd == N_CONVERT) {
+        first_reads(c, get(p, e, 4), order, n)
     } else if (kd == N_FNCALL) {
         var a: u64 = get(p, e, 4)
         while (a != NIL) {
@@ -3321,10 +3698,14 @@ fn new_label(c: ptr<C>, what: slice<u8>) -> u64 {
     return label_ref(c, what, k)
 }
 
-fn jump_name(op: slice<u8>, inverse: u64) -> slice<u8> {
+fn jump_name(op: slice<u8>, inverse: u64, sgn: u64) -> slice<u8> {
     var ops: slice<u8> = "<   <=  >   >=  ==  !=  "
     var direct: slice<u8> = "jb  jbe ja  jae je  jne "
     var inverted: slice<u8> = "jae ja  jbe jb  jne je  "
+    if (sgn == 1) {                            // sema.COND_JUMP_SIGNED
+        direct = "jl  jle jg  jge je  jne "
+        inverted = "jge jg  jle jl  jne je  "
+    }
     var names: slice<u8> = direct
     if (inverse == 1) {
         names = inverted
@@ -3420,6 +3801,36 @@ fn side_ok(p: ptr<P>, e: u64) -> bool {
 }
 
 // saute à target quand c vaut when ; && et || s'arrêtent dès que le résultat est connu
+// u64(b) d'une variable u64 : la variable elle-même, comparée telle quelle (exprs._same_bits)
+fn same_bits(c: ptr<C>, e: u64) -> u64 {
+    var p: ptr<P> = c[0].p
+    if (!is_kind(p, e, N_CONVERT)) {
+        return e
+    }
+    var kt: slice<u8> = text_of(p, get(p, e, 2))
+    if (word_is(kt, "u64") && is_kind(p, get(p, e, 4), N_NAME)) {
+        var k: u64 = c[0].vkind[var_of(c, get(p, e, 4))]
+        if (int_bits(p, k) == 64 && !x_signed(p, k)) {
+            return get(p, e, 4)
+        }
+    }
+    return e
+}
+
+// un côté calculé l'est sur 64 bits, signé ou non comme son type (lower_cond_sides)
+fn side_type(c: ptr<C>, e: u64) -> u64 {
+    var p: ptr<P> = c[0].p
+    if (x_signed(p, x_source(c, e))) {
+        return word_ref(p, "i64")
+    }
+    return word_ref(p, "u64")
+}
+
+fn name_signed(c: ptr<C>, e: u64) -> bool {
+    var p: ptr<P> = c[0].p
+    return is_kind(p, e, N_NAME) && x_signed(p, c[0].vkind[var_of(c, e)])
+}
+
 fn cond_jumps(c: ptr<C>, e: u64, target: u64, when: u64, text: u64, skip: u64) -> u64 {
     var p: ptr<P> = c[0].p
     var out: u64 = NIL
@@ -3434,6 +3845,18 @@ fn cond_jumps(c: ptr<C>, e: u64, target: u64, when: u64, text: u64, skip: u64) -
         }
         c[0].out = NIL
         c[0].line = get(p, e, 1)
+        var named: u64 = 0                     // sema.typed_cond : une variable signée la rend signée
+        if (get(p, e, 6) != 0 || name_signed(c, lhs) || name_signed(c, rhs)) {
+            named = 1
+        }
+        var sgn: u64 = named
+        if ((!is_kind(p, lhs, N_IMM) && x_signed(p, x_source(c, lhs))) || (!is_kind(p, rhs, N_IMM) && x_signed(p, x_source(c, rhs)))) {
+            sgn = 1
+        }
+        var written_l: u64 = lhs
+        var written_r: u64 = rhs
+        lhs = same_bits(c, lhs)
+        rhs = same_bits(c, rhs)
         var ul: u64 = unspill(c, lhs)          // les variables en mémoire : lues dans leur case
         var ur: u64 = unspill(c, rhs)
         var tl: u64 = NONE
@@ -3444,11 +3867,12 @@ fn cond_jumps(c: ptr<C>, e: u64, target: u64, when: u64, text: u64, skip: u64) -
         if (is_kind(p, lhs, N_IMM) || (is_kind(p, rhs, N_IMM) && !fits32(p, rhs))) {
             wide = 1
         }
-        if (wide == 1 && is_kind(p, rhs, N_IMM) && is_kind(p, lhs, N_BINOP)) {
+        if (wide == 1 && is_kind(p, rhs, N_IMM) && !is_kind(p, lhs, N_IMM) && !side_ok(p, lhs) && int_bits(p, x_source(c, lhs)) == 64) {
             // (p7 >> p6) * x < (1 << 40) : l'expression d'abord (comparée à 0, pour son texte), puis la constante
-            c[0].origin = cond_text(p, lhs, op, imm_node(p, 0, 0))
+            c[0].origin = cond_text_s(p, written_l, op, imm_node(p, 0, 0), named)
             tl = temp(c)
-            gen_int(c, ul, tl)
+            c[0].xty = side_type(c, lhs)
+            gen_typed(c, unspill(c, x_indexed(c, lhs)), tl)
             lop = reg_op(p, tl, 64)
             tr = temp(c)
             rop = imm_op(p, get(p, rhs, 2), get(p, rhs, 3))
@@ -3465,7 +3889,7 @@ fn cond_jumps(c: ptr<C>, e: u64, target: u64, when: u64, text: u64, skip: u64) -
             c[0].out = append(p, c[0].out, load)
             rop = reg_op(p, tr, 64)
         } else {
-            c[0].origin = cond_text(p, lhs, op, rhs)
+            c[0].origin = cond_text_s(p, written_l, op, written_r, named)
             if (wide == 1 && is_kind(p, lhs, N_IMM)) {
                 tl = temp(c)
                 emit2(c, "mov", reg_op(p, tl, 64), operand(c, lhs))
@@ -3477,11 +3901,13 @@ fn cond_jumps(c: ptr<C>, e: u64, target: u64, when: u64, text: u64, skip: u64) -
             // un côté qui est une expression : calculé dans un temporaire, au moment du test
             if (tl == NONE && !side_ok(p, lhs)) {
                 tl = temp(c)
-                gen_int(c, ul, tl)
+                c[0].xty = side_type(c, lhs)
+                gen_typed(c, unspill(c, x_indexed(c, lhs)), tl)
             }
             if (tr == NONE && !side_ok(p, rhs)) {
                 tr = temp(c)
-                gen_int(c, ur, tr)
+                c[0].xty = side_type(c, rhs)
+                gen_typed(c, unspill(c, x_indexed(c, rhs)), tr)
             }
             if (tl != NONE) {
                 lop = reg_op(p, tl, 64)
@@ -3549,7 +3975,7 @@ fn cond_jumps(c: ptr<C>, e: u64, target: u64, when: u64, text: u64, skip: u64) -
             out = append(p, out, cmp)
         }
         var o: slice<u8> = text_of(p, op)
-        var jn: slice<u8> = jump_name(o, 1 - when)
+        var jn: slice<u8> = jump_name(o, 1 - when, sgn)
         var jmn: u64 = word_ref(p, jn)
         var m2: u64 = mark(p)
         put_ref(p, jmn)
@@ -3609,7 +4035,15 @@ fn flags_set(p: ptr<P>, before: u64, lop: u64, rop: u64) -> bool {
 
 // str(Cond) : a op b
 fn cond_text(p: ptr<P>, lhs: u64, op: u64, rhs: u64) -> u64 {
+    return cond_text_s(p, lhs, op, rhs, 0)
+}
+
+// le texte d'une comparaison, `signed ` devant si elle l'est (str(s.Cond))
+fn cond_text_s(p: ptr<P>, lhs: u64, op: u64, rhs: u64, sgn: u64) -> u64 {
     var m: u64 = mark(p)
+    if (sgn == 1) {
+        put_str(p, "signed ")
+    }
     put_expr(p, lhs)
     put_byte(p, ' ')
     put_ref(p, op)
@@ -3764,10 +4198,18 @@ fn lower_assign_in(c: ptr<C>, st: u64, target: u64, op: u64, value: u64) -> u64 
         e = node(p, N_BINOP, 0, op, 0, target, value, 0)
     }
     var tv: u64 = var_of(c, target)
+    c[0].xty = c[0].vkind[tv]
+    x_check(c, e, c[0].xty)
+    e = x_indexed(c, e)
+    value = x_indexed(c, value)
+    if (c[0].slot[tv] != NONE && int_bits(p, c[0].xty) < 64) {  // étroite en mémoire : calculée, étendue, rangée
+        var ntmp: u64 = temp(c)
+        gen_typed(c, unspill(c, e), ntmp)
+        raw2(c, "mov", slot_op(c, tv), reg_op(p, ntmp, 64))
+        release(c, ntmp)
+        return c[0].out
+    }
     if (c[0].slot[tv] != NONE) {               // en mémoire : un store (exprs.Lowerer.store)
-        if (c[0].vflag[tv] == 1) {
-            unsupported("un drapeau u8 en mémoire")
-        }
         var mem: u64 = slot_op(c, tv)
         var rhs: u64 = unspill(c, value)
         var direct: u64 = 0
@@ -3799,34 +4241,8 @@ fn lower_assign_in(c: ptr<C>, st: u64, target: u64, op: u64, value: u64) -> u64 
         return c[0].out
     }
     e = unspill(c, e)
-    if (c[0].vflag[tv] == 1) {                 // un u8 (exprs.Lowerer.gen_typed)
-        var t: u64 = c[0].vreg[tv]
-        if (is_kind(p, e, N_IMM) && get(p, e, 2) != 0 && get(p, e, 3) == 0) {
-            emit2(c, "mov", reg_op(p, t, 32), operand(c, e))
-            return c[0].out
-        }
-        if (!canonical_u8(c, e)) {
-            unsupported("un calcul sur un u8")
-        }
-    }
-    gen_int(c, e, reg_of(c, target))
+    gen_typed(c, e, reg_of(c, target))         // exprs.Lowerer.gen_typed
     return c[0].out
-}
-
-// une valeur déjà sous la forme 64 bits d'un u8 : une constante, un drapeau, & | ^ de telles valeurs
-fn canonical_u8(c: ptr<C>, e: u64) -> bool {
-    var p: ptr<P> = c[0].p
-    var kd: u64 = get(p, e, 0)
-    if (kd == N_IMM) {
-        return 1
-    }
-    if (kd == N_NAME) {
-        return c[0].vflag[var_of(c, e)] == 1
-    }
-    if (kd == N_BINOP && (op_is(p, e, "&") || op_is(p, e, "|") || op_is(p, e, "^"))) {
-        return canonical_u8(c, get(p, e, 4)) && canonical_u8(c, get(p, e, 5))
-    }
-    return 0
 }
 
 // q = a / b, r = a % b (exprs.Lowerer.divide) : par 2^k un décalage ou un and ; par une autre
@@ -3850,12 +4266,17 @@ fn lower_divide_in(c: ptr<C>, st: u64, target: u64, op: u64, a: u64, b: u64) -> 
     if (!(is_kind(p, a, N_NAME) || is_kind(p, a, N_IMM)) || !(is_kind(p, b, N_NAME) || is_kind(p, b, N_IMM))) {
         unsupported("une division sur autre chose que des variables et des constantes")
     }
+    var ty: u64 = c[0].vkind[var_of(c, target)]
+    c[0].xty = ty
+    x_check(c, a, ty)
+    x_check(c, b, ty)
+    var sgn: bool = x_signed(p, ty)
     if (is_kind(p, b, N_IMM)) {
         var d: u64 = get(p, b, 2)
         if (d == 0) {
             unsupported("une division par zéro")
         }
-        if (get(p, b, 3) == 0 && (d & (d - 1)) == 0) {              // par 2^k : shr ou and, comme une affectation
+        if (get(p, b, 3) == 0 && (d & (d - 1)) == 0 && !sgn) {      // par 2^k : shr ou and, comme une affectation
             var value: u64 = NIL
             if (quotient == 1) {
                 var k: u64 = 0
@@ -3881,9 +4302,15 @@ fn lower_divide_in(c: ptr<C>, st: u64, target: u64, op: u64, a: u64, b: u64) -> 
     if (is_kind(p, ub, N_NAME) && (reg_of(c, ub) == R_AX || reg_of(c, ub) == R_DX)) {
         unsupported("un diviseur dans rax ou rdx")
     }
-    if (is_kind(p, ub, N_IMM) && get(p, ub, 3) == 0) {
+    var norm: u64 = 0
+    if (is_kind(p, ub, N_IMM) && get(p, ub, 3) == 0 && !sgn) {
         result = divide_by_constant(c, quotient, ua, get(p, ub, 2), &tmp)
+    } else if (is_kind(p, ub, N_IMM) && sgn && (get(p, ub, 3) != 0 || (get(p, ub, 2) >> 63) == 0)) {
+        result = divide_signed_by_constant(c, quotient, ua, get(p, ub, 2), get(p, ub, 3), &tmp, &norm)
     } else {
+        if (int_bits(p, ty) <= 32) {
+            c[0].w32 = 1                       // div ecx : plus court que div rcx
+        }
         gen_int(c, ua, R_AX)
         var dop: u64 = NIL
         if (is_kind(p, ub, N_NAME)) {
@@ -3895,15 +4322,30 @@ fn lower_divide_in(c: ptr<C>, st: u64, target: u64, op: u64, a: u64, b: u64) -> 
         } else {
             dop = operand(c, ub)               // en mémoire : div qword [rsp + ...]
         }
-        emit2(c, "xor", reg_op(p, R_DX, 32), reg_op(p, R_DX, 32))
-        emit(c, "div", dop)
+        if (sgn && c[0].w32 == 1) {
+            emit(c, "cdq", NIL)
+        } else if (sgn) {
+            emit(c, "cqo", NIL)
+        } else {
+            raw2(c, "xor", reg_op(p, R_DX, 32), reg_op(p, R_DX, 32))
+        }
+        if (sgn) {
+            emit(c, "idiv", dop)
+        } else {
+            emit(c, "div", dop)
+        }
+        c[0].w32 = 0
         result = R_DX
         if (quotient == 1) {
             result = R_AX
         }
+        if (sgn && int_bits(p, ty) < 64) {
+            norm = 1
+        }
     }
+    c[0].w32 = 0
     if (c[0].short == 0) {
-        finish_reg(c, target, result)
+        finish_reg(c, target, result, norm)
     }
     if (tmp != NONE) {
         release(c, tmp)
@@ -3913,25 +4355,158 @@ fn lower_divide_in(c: ptr<C>, st: u64, target: u64, op: u64, a: u64, b: u64) -> 
 }
 
 // target = le registre src
-fn finish_reg(c: ptr<C>, target: u64, src: u64) {
+// target = src, le registre du résultat ; norm : ramené à la forme de son type (finish_reg)
+fn finish_reg(c: ptr<C>, target: u64, src: u64, norm: u64) {
     var p: ptr<P> = c[0].p
     var tv: u64 = var_of(c, target)
     if (c[0].slot[tv] != NONE) {
+        if (norm == 1) {
+            x_normalize(c, c[0].xty, src, 1)
+        }
         emit2(c, "mov", slot_op(c, tv), reg_op(p, src, 64))
-    } else if (c[0].vreg[tv] != src) {
+        return
+    }
+    if (c[0].vreg[tv] != src) {
         emit2(c, "mov", reg_op(p, c[0].vreg[tv], 64), reg_op(p, src, 64))
+    }
+    if (norm == 1) {
+        x_normalize(c, c[0].xty, c[0].vreg[tv], 1)
     }
 }
 
 // a / d, a % d non signés par une constante : q = haut(a * m) >> p, ou, quand m veut 65 bits,
 // t = haut(a * m), q = (((a - t) >> 1) + t) >> (p - 1) ; a % d = a - q * d. Rend le registre du résultat.
+// a / d, a % d signés par une constante, tronqués comme idiv (divide_signed_by_constant) ;
+// rend le registre du résultat, norm à 1 s'il faut le ramener à son type
+fn divide_signed_by_constant(c: ptr<C>, quotient: u64, a: u64, dv: u64, dneg: u64, tmp: ptr<u64>, norm: ptr<u64>) -> u64 {
+    var p: ptr<P> = c[0].p
+    var n: u64 = temp(c)
+    tmp[0] = n
+    gen_int(c, a, n)                           // étendu à 64 bits avec son signe
+    if (c[0].short == 1) {
+        return R_AX
+    }
+    var size: u64 = dv
+    if (dneg != 0) {
+        size = 0 - dv
+    }
+    if ((size & (size - 1)) == 0) {
+        var k: u64 = 0
+        while ((size >> k) != 1) {
+            k += 1
+        }
+        if (quotient == 0 && k == 0) {
+            raw2(c, "xor", reg_op(p, R_AX, 32), reg_op(p, R_AX, 32))
+            return R_AX
+        }
+        if (k != 0) {
+            raw2(c, "mov", reg_op(p, R_AX, 64), reg_op(p, n, 64))
+            if (k > 1) {
+                raw2(c, "sar", reg_op(p, R_AX, 64), imm_op(p, 63, 0))
+            }
+            raw2(c, "shr", reg_op(p, R_AX, 64), imm_op(p, 64 - k, 0))
+            raw2(c, "add", reg_op(p, R_AX, 64), reg_op(p, n, 64))
+        }
+        if (quotient == 0) {                   // a - (a arrondi vers 0 à un multiple de d)
+            if (k < 32) {
+                raw2(c, "and", reg_op(p, R_AX, 64), imm_op(p, 0 - size, 1))
+            } else {
+                raw2(c, "shr", reg_op(p, R_AX, 64), imm_op(p, k, 0))
+                raw2(c, "shl", reg_op(p, R_AX, 64), imm_op(p, k, 0))
+            }
+            raw2(c, "sub", reg_op(p, n, 64), reg_op(p, R_AX, 64))
+            return n
+        }
+        var q: u64 = n
+        if (k != 0) {
+            q = R_AX
+            raw2(c, "sar", reg_op(p, q, 64), imm_op(p, k, 0))
+        }
+        if (dneg != 0) {
+            var wneg: u64 = c[0].w32
+            c[0].w32 = 0
+            emit(c, "neg", reg_op(p, q, 64))
+            c[0].w32 = wneg
+        }
+        if (dneg != 0 && size == 1 && int_bits(p, c[0].xty) < 64) {
+            norm[0] = 1
+        }
+        return q
+    }
+    var m: u64 = 0
+    var shift: u64 = 0
+    var q2: u64 = R_AX
+    var sign: u64 = R_DX
+    if (int_bits(p, c[0].xty) <= 32 && size < 0x80000000) {
+        a_magic_signed(size, 32, &m, &shift)
+        if (m < 0x80000000) {
+            var o3: u64 = reg_op(p, R_AX, 64)
+            set(p, o3, 7, reg_op(p, n, 64))
+            set(p, get(p, o3, 7), 7, imm_op(p, m, 0))
+            var w3: u64 = c[0].w32
+            c[0].w32 = 0
+            emit(c, "imul", o3)
+            c[0].w32 = w3
+        } else {
+            raw2(c, "mov", reg_op(p, R_AX, 64), imm_op(p, m, 0))
+            raw2(c, "imul", reg_op(p, R_AX, 64), reg_op(p, n, 64))
+        }
+        raw2(c, "sar", reg_op(p, R_AX, 64), imm_op(p, 32 + shift, 0))
+    } else {
+        a_magic_signed(size, 64, &m, &shift)
+        var less: u64 = temp(c)
+        if (c[0].short == 1) {
+            return R_AX
+        }
+        raw2(c, "mov", reg_op(p, R_AX, 64), imm_op(p, m, 0))
+        raw2(c, "mov", reg_op(p, less, 64), reg_op(p, n, 64))
+        raw2(c, "sar", reg_op(p, less, 64), imm_op(p, 63, 0))
+        raw2(c, "and", reg_op(p, less, 64), reg_op(p, R_AX, 64))
+        var w4: u64 = c[0].w32
+        c[0].w32 = 0
+        emit(c, "mul", reg_op(p, n, 64))
+        c[0].w32 = w4
+        raw2(c, "sub", reg_op(p, R_DX, 64), reg_op(p, less, 64))
+        if (shift != 0) {
+            raw2(c, "sar", reg_op(p, R_DX, 64), imm_op(p, shift, 0))
+        }
+        release(c, less)
+        q2 = R_DX
+        sign = R_AX
+    }
+    raw2(c, "mov", reg_op(p, sign, 64), reg_op(p, n, 64))
+    raw2(c, "sar", reg_op(p, sign, 64), imm_op(p, 63, 0))
+    if (quotient == 1 && dneg != 0) {          // -(q - sign)
+        raw2(c, "sub", reg_op(p, sign, 64), reg_op(p, q2, 64))
+        return sign
+    }
+    raw2(c, "sub", reg_op(p, q2, 64), reg_op(p, sign, 64))
+    if (quotient == 1) {
+        return q2
+    }
+    if (size < 0x80000000) {
+        var o5: u64 = reg_op(p, q2, 64)
+        set(p, o5, 7, reg_op(p, q2, 64))
+        set(p, get(p, o5, 7), 7, imm_op(p, size, 0))
+        var w5: u64 = c[0].w32
+        c[0].w32 = 0
+        emit(c, "imul", o5)
+        c[0].w32 = w5
+    } else {
+        raw2(c, "mov", reg_op(p, sign, 64), imm_op(p, size, 0))
+        raw2(c, "imul", reg_op(p, q2, 64), reg_op(p, sign, 64))
+    }
+    raw2(c, "sub", reg_op(p, n, 64), reg_op(p, q2, 64))
+    return n
+}
+
 fn divide_by_constant(c: ptr<C>, quotient: u64, a: u64, d: u64, tmp: ptr<u64>) -> u64 {
     var p: ptr<P> = c[0].p
     var m: u64 = 0
     var shift: u64 = 0
     var fixup: u64 = magic_divisor(d, &m, &shift)
     var n: u64 = NONE
-    if (quotient == 1 && is_kind(p, a, N_NAME) && reg_of(c, a) != R_AX && reg_of(c, a) != R_DX) {
+    if (quotient == 1 && is_kind(p, a, N_NAME) && int_bits(p, c[0].xty) == 64 && reg_of(c, a) != R_AX && reg_of(c, a) != R_DX) {
         n = reg_of(c, a)                       // mul le lit, rien ne l'écrit
     } else {
         n = temp(c)
@@ -4128,7 +4703,7 @@ fn lower_call_in(c: ptr<C>, st: u64, call: u64, tv: u64) -> u64 {
                 mine = 1
             }
             c[0].temps = c[0].temps | d        // sa destination : aucun temporaire de son calcul ne la prend
-            gen_int(c, unspill(c, pa[k]), ga[0].pd[k])
+            arg_typed(c, get(p, call, 2), k, pa[k], ga[0].pd[k])
             if (mine == 1) {
                 c[0].temps = c[0].temps & (d ^ 0xFFFFFFFFFFFFFFFF)
             }
@@ -4160,7 +4735,7 @@ fn lower_call_in(c: ptr<C>, st: u64, call: u64, tv: u64) -> u64 {
         if (c[0].short == 1) {
             break
         }
-        gen_int(c, unspill(c, pa[first]), tmp)
+        arg_typed(c, get(p, call, 2), first, pa[first], tmp)
         if (c[0].short == 1) {
             break
         }
@@ -4183,6 +4758,10 @@ fn lower_call_in(c: ptr<C>, st: u64, call: u64, tv: u64) -> u64 {
     if (c[0].short == 1 || tv == NONE) {
         return c[0].out
     }
+    var rt: u64 = get(p, m[0].fnode[g], 3)    // la variable qui reçoit : pas plus large que le résultat (check)
+    if (int_bits(p, c[0].vkind[tv]) > int_bits(p, rt)) {
+        unsupported("une valeur plus large que sa destination, sans conversion")
+    }
     if (c[0].slot[tv] != NONE) {
         emit2(c, "mov", slot_op(c, tv), reg_op(p, R_AX, 64))
     } else if (c[0].vreg[tv] != R_AX) {
@@ -4202,6 +4781,15 @@ fn pending_reads(g: ptr<A>, k: u64, r: u64) -> bool {
 }
 
 // un argument différé va dans son registre dès qu'aucun en attente ne le lit
+// l'argument k de fn dans d, calculé dans le type de son paramètre (exprs._load)
+fn arg_typed(c: ptr<C>, fname: u64, k: u64, a: u64, d: u64) {
+    var p: ptr<P> = c[0].p
+    var kind: u64 = param_kind(p, c[0].m, fname, k)
+    c[0].xty = kind
+    x_check(c, a, kind)
+    gen_typed(c, unspill(c, x_indexed(c, a)), d)
+}
+
 fn flush_args(c: ptr<C>, g: ptr<A>) {
     var p: ptr<P> = c[0].p
     var kept: u64 = 0
@@ -4235,6 +4823,10 @@ fn lower_return(c: ptr<C>, st: u64) -> u64 {
         if (c[0].m[0].has_ret[fn_index(c[0].m, p, get(p, value, 2))] == 0) {
             unsupported("le résultat d'une fonction qui ne rend rien")
         }
+        var gi: u64 = fn_index(c[0].m, p, get(p, value, 2))
+        if (gi != NONE && !same_text(p, get(p, c[0].m[0].fnode[gi], 3), get(p, c[0].f, 3))) {
+            unsupported("return f(...) : f ne rend pas le type de la fonction")
+        }
         var out: u64 = lower_call(c, st, value, NONE)
         if (out == NIL) {
             return NIL
@@ -4254,7 +4846,9 @@ fn lower_return(c: ptr<C>, st: u64) -> u64 {
             busy = 1
             c[0].temps = c[0].temps | 1
         }
-        gen_int(c, unspill(c, value), R_AX)
+        c[0].xty = get(p, c[0].f, 3)
+        x_check(c, value, c[0].xty)
+        gen_typed(c, unspill(c, x_indexed(c, value)), R_AX)
         if (busy == 1) {
             c[0].temps = c[0].temps & 0xFFFFFFFFFFFFFFFE
         }
@@ -4276,6 +4870,8 @@ fn lower_block(c: ptr<C>, head: u64) -> u64 {
         var kd: u64 = get(p, k, 0)
         var pos: u64 = vget(&c[0].pos, k)
         c[0].at = pos
+        c[0].xty = word_ref(p, "u64")          // chaque instruction : u64 sauf ce qu'elle déclare
+        c[0].w32 = 0
         if (kd == N_LOOP) {
             c[0].at = NONE
         }
@@ -4375,6 +4971,9 @@ fn flags_dead(p: ptr<P>, n: u64) -> bool {
             return 1
         }
         if (mnemonic_is(p, k, "shl") || mnemonic_is(p, k, "shr") || mnemonic_is(p, k, "div") || mnemonic_is(p, k, "mul")) {
+            return 1
+        }
+        if (mnemonic_is(p, k, "sar") || mnemonic_is(p, k, "neg") || mnemonic_is(p, k, "idiv")) {
             return 1
         }
         k = get(p, k, 7)
@@ -4503,8 +5102,11 @@ fn fold_copies(p: ptr<P>, head: u64) -> u64 {
 
 // la vue d'un registre plus étroite que 32 bits, ou le registre lu comme valeur (folds._register_reads)
 fn reads_reg(p: ptr<P>, n: u64, r: u64) -> bool {
-    if (mnemonic_is(p, n, "div") && (r == R_AX || r == R_DX)) {
+    if ((mnemonic_is(p, n, "div") || mnemonic_is(p, n, "idiv")) && (r == R_AX || r == R_DX)) {
         return 1                               // rdx:rax, implicites
+    }
+    if ((mnemonic_is(p, n, "cqo") || mnemonic_is(p, n, "cdq")) && r == R_AX) {
+        return 1
     }
     if (mnemonic_is(p, n, "mul") && r == R_AX) {
         return 1
@@ -4513,7 +5115,10 @@ fn reads_reg(p: ptr<P>, n: u64, r: u64) -> bool {
     if (mnemonic_is(p, n, "mov") || mnemonic_is(p, n, "lea") || mnemonic_is(p, n, "movzx") || mnemonic_is(p, n, "rorx")) {
         dest_read = 0
     }
-    if (mnemonic_is(p, n, "shlx") || mnemonic_is(p, n, "shrx")) {
+    if (mnemonic_is(p, n, "shlx") || mnemonic_is(p, n, "shrx") || mnemonic_is(p, n, "sarx")) {
+        dest_read = 0
+    }
+    if (mnemonic_is(p, n, "movsx") || mnemonic_is(p, n, "movsxd")) {
         dest_read = 0
     }
     var o: u64 = get(p, n, 4)
@@ -4540,8 +5145,11 @@ fn narrow_use(p: ptr<P>, n: u64, r: u64) -> bool {
 }
 
 fn writes_reg(p: ptr<P>, n: u64, r: u64) -> bool {
-    if (mnemonic_is(p, n, "div") || mnemonic_is(p, n, "mul")) {
+    if (mnemonic_is(p, n, "div") || mnemonic_is(p, n, "idiv") || mnemonic_is(p, n, "mul")) {
         return r == R_AX || r == R_DX          // l'opérande est lu, rdx:rax écrits
+    }
+    if (mnemonic_is(p, n, "cqo") || mnemonic_is(p, n, "cdq")) {
+        return r == R_DX
     }
     if (mnemonic_is(p, n, "cmp")) {
         return 0
@@ -4672,6 +5280,8 @@ fn dump_operand(p: ptr<P>, w: ptr<Writer>, o: u64) {
             write_str(w, " size=\"qword\"")
         } else if (get(p, o, 4) == 2) {
             write_str(w, " size=\"!\"")
+        } else if (get(p, o, 4) == 3) {
+            write_str(w, " size=\"dword\"")
         }
     }
     write_byte(w, ')')
@@ -4865,6 +5475,15 @@ fn before_rets(c: ptr<C>, head: u64, what: u64) -> u64 {
 // les paramètres copiés hors de leur registre d'arrivée, après le prologue ; les copies ont lieu
 // à la fois : l'une attend qu'aucune autre à faire ne lise sa destination, un cycle se casse par
 // un xchg (sema._with_entry_moves, _parallel)
+fn has_narrow_param(c: ptr<C>) -> bool {
+    for (var v: u64 = 0; v < c[0].nv; v += 1) {
+        if (c[0].vparam[v] == 1 && int_bits(c[0].p, c[0].vkind[v]) < 64 && c[0].vreg[v] != NONE) {
+            return 1
+        }
+    }
+    return 0
+}
+
 fn with_entry_moves(c: ptr<C>, body: u64) -> u64 {
     var p: ptr<P> = c[0].p
     var dst: [u64; 6]                          // la destination : un registre, ou NONE (la mémoire)
@@ -4919,6 +5538,17 @@ fn with_entry_moves(c: ptr<C>, body: u64) -> u64 {
             }
         }
     }
+    for (var v: u64 = 0; v < c[0].nv; v += 1) { // un paramètre étroit : étendu à 64 bits (System V)
+        var kind: u64 = c[0].vkind[v]
+        var w: u64 = int_bits(p, kind)
+        if (c[0].vparam[v] == 0 || w == 64 || c[0].vreg[v] == NONE) {
+            continue
+        }
+        moves = append(p, moves, entry_extend(c, v, kind, w))
+    }
+    if (moves == NIL) {
+        return body
+    }
     var skip: u64 = 0
     for (var k: u64 = 0; k < 6; k += 1) {
         if ((c[0].saved & (1 << callee_reg(k))) != 0) {
@@ -4938,6 +5568,40 @@ fn with_entry_moves(c: ptr<C>, body: u64) -> u64 {
     var after: u64 = get(p, last, 7)
     set(p, last, 7, NIL)
     return append(p, append(p, body, moves), after)
+}
+
+fn entry_extend(c: ptr<C>, v: u64, kind: u64, w: u64) -> u64 {
+    var p: ptr<P> = c[0].p
+    var r: u64 = c[0].vreg[v]
+    var m: slice<u8> = "movzx"
+    var ops: u64 = reg_op(p, r, 32)
+    var src: u64 = reg_op(p, r, w)
+    if (x_signed(p, kind)) {
+        m = "movsx"
+        if (w == 32) {
+            m = "movsxd"
+        }
+        ops = reg_op(p, r, 64)
+    } else if (w == 32) {
+        m = "mov"
+        src = reg_op(p, r, 32)
+    }
+    set(p, ops, 7, src)
+    var mt: u64 = mark(p)
+    put_str(p, m)
+    put_byte(p, ' ')
+    put_ref(p, c[0].vname[v])
+    put_str(p, ", ")
+    put_ref(p, c[0].vname[v])
+    var text: u64 = since(p, mt)
+    var mo: u64 = mark(p)
+    put_byte(p, '\'')
+    put_ref(p, c[0].vname[v])
+    put_str(p, ": ")
+    put_ref(p, kind)
+    put_str(p, "' : bits hauts indéfinis à l'appel (System V), étendu à 64 bits")
+    var origin: u64 = since(p, mo)
+    return node(p, I_INSTR, get(p, c[0].f, 1), word_ref(p, m), text, ops, origin, P_NONE)
 }
 
 fn entry_move(c: ptr<C>, v: u64, d: u64, s: u64, swap: u64) -> u64 {
@@ -5097,8 +5761,8 @@ fn lower_function(p: ptr<P>, m: ptr<M>, me: u64, w: ptr<Writer>, shown: u64, deb
     c[0].has_ret = 0
     if (ret != NONE) {
         var rt: slice<u8> = text_of(p, ret)
-        if (!word_is(rt, "u64") && (c[0].m[0].a64 == 0 || int_bits(p, ret) == 0)) {
-            unsupported("une fonction qui ne rend pas un u64")
+        if (int_bits(p, ret) == 0) {
+            unsupported("une fonction qui ne rend pas un entier")
         }
         c[0].has_ret = 1
     }
@@ -5111,6 +5775,7 @@ fn lower_function(p: ptr<P>, m: ptr<M>, me: u64, w: ptr<Writer>, shown: u64, deb
     collect(c, body)
     vec_init(u64, &c[0].calls)
     vec_init(u64, &c[0].divs)
+    vec_init(u64, &c[0].turns)
     vec_init(u64, &c[0].pos)
     vec_init(u64, &c[0].loop_end)
     var count_nodes: u64 = p[0].nodes.len / NW
@@ -5163,9 +5828,6 @@ fn lower_function(p: ptr<P>, m: ptr<M>, me: u64, w: ptr<Writer>, shown: u64, deb
         }
         return
     }
-    if (block_converts(p, body)) {
-        unsupported("une conversion (x86)")
-    }
     vec_init(u64, &c[0].greedy)
     c[0].nh = 0
     // sema : une première fois avec un registre gardé libre ; si des calculs en manquent, encore,
@@ -5203,7 +5865,7 @@ fn lower_function(p: ptr<P>, m: ptr<M>, me: u64, w: ptr<Writer>, shown: u64, deb
     if (c[0].saved != 0) {
         ir = with_saved(c, ir)
     }
-    if (c[0].nmoves > 0) {
+    if (c[0].nmoves > 0 || has_narrow_param(c)) {
         ir = with_entry_moves(c, ir)
     }
     if (shown == 0) {
@@ -5299,7 +5961,9 @@ fn lower_function(p: ptr<P>, m: ptr<M>, me: u64, w: ptr<Writer>, shown: u64, deb
         quoted_ref(p, w, c[0].vname[sv])
         write_byte(w, ' ')
         signed_out(w, c[0].slot[sv])
-        write_str(w, " 8 \"spill\" \"u64\")")
+        write_str(w, " 8 \"spill\" ")
+        quoted_ref(p, w, c[0].vkind[sv])
+        write_byte(w, ')')
     }
     write_str(w, "]) body=")
     dump_nodes(p, w, ir)
@@ -5391,8 +6055,10 @@ fn written_in(c: ptr<C>, head: u64, pushed: ptr<u64>, popped: ptr<u64>) -> u64 {
             var o: u64 = get(p, k, 4)
             if (mnemonic_is(p, k, "call")) {
                 out = out | written(c, fn_index(c[0].m, p, get(p, o, 2)))
-            } else if (mnemonic_is(p, k, "div") || mnemonic_is(p, k, "mul")) {
+            } else if (mnemonic_is(p, k, "div") || mnemonic_is(p, k, "idiv") || mnemonic_is(p, k, "mul")) {
                 out = out | (1 << R_AX) | (1 << R_DX)   // rdx:rax, implicites
+            } else if (mnemonic_is(p, k, "cqo") || mnemonic_is(p, k, "cdq")) {
+                out = out | (1 << R_DX)
             } else if (o != NIL && get(p, o, 0) == O_REG) {
                 var r: u64 = 1 << get(p, o, 2)
                 if (mnemonic_is(p, k, "push")) {
