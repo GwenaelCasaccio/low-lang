@@ -8417,6 +8417,8 @@ lisant, `strb` et `strh` écrivent la vue w, et `p[i] op= e` lit puis écrit.
 Les boucles `for (init; c; pas)` deviennent `init ; if (c) { do { corps ; pas } while (c) }`, le
 pas au latch (là où va `continue`), comme `comptime` ; `while (1)` boucle par un `jmp` (ou un `b`)
 sans condition ; les `@expect` d'une boucle restent sur son `IrLoop`, et `@data` ne change rien.
+Une `const` entière est remplacée par son nombre ; les globales s'écrivent après les fonctions, la
+taille `[T; N]` comptée. Une globale modifiable lue ou écrite dans une fonction est encore refusée.
 
 Premier jalon : tous les entiers et les pointeurs `p[i]`, sur x86-64 et aarch64. Le reste est
 refusé (`ir : ...`, code 3), jamais abaissé autrement.

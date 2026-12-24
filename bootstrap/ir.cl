@@ -11,7 +11,7 @@
 // `ir : <ce qui manque>` et le code 3, jamais un IR différent.
 //
 // Premier jalon : des fonctions sur des u64 : paramètres, variables, + - * / % & | ^ << >>,
-// if / else, while, for, break, continue, return (@expect, @data), les appels aux fonctions du module ; sur x86-64
+// if / else, while, for, break, continue, return (@expect, @data), les const entières, les appels aux fonctions du module ; sur x86-64
 // (sema, exprs.Lowerer) et sur aarch64 (aarch64.lower, homes.assign) ; tous les entiers
 // (u8..u64, i8..i64) et leurs conversions, et les pointeurs p[i], sur les deux cibles
 // (exprs.Lowerer.index_mem : indices affines, éléments étroits, comparés en place ; aarch64.address).
@@ -320,6 +320,9 @@ fn add_var(c: ptr<C>, name: u64, kind: u64, param: u64) {
     if (vindex(c, name) != NONE) {
         unsupported("une variable déclarée deux fois")
     }
+    if (global_named(p, name) != NONE) {
+        unsupported("une variable qui porte le nom d'une globale")
+    }
     if (c[0].nv == MAXV) {
         unsupported("plus de 64 variables")
     }
@@ -446,8 +449,138 @@ fn fold_op(p: ptr<P>, op: slice<u8>, a: u64, b: u64) -> u64 {
     return imm_node(p, va - q * vb, 0)
 }
 
+// --- les globales : les const entières remplacées par leur nombre, les autres écrites --------------
+
+// la globale de ce nom, NONE sans
+fn global_named(p: ptr<P>, name: u64) -> u64 {
+    var gs: slice<u64> = vec_slice(u64, &p[0].globals)
+    for (var k: u64 = 0; k < gs.len; k += 1) {
+        if (same_text(p, get(p, gs[k], 2), name)) {
+            return gs[k]
+        }
+    }
+    return NONE
+}
+
+// une const entière, sans taille (comptime.constants) : son nœud N_IMM, NIL sinon
+fn const_value(p: ptr<P>, g: u64) -> u64 {
+    var v: u64 = get(p, g, 5)
+    if ((get(p, g, 6) & 1) == 0 || get(p, g, 4) != NONE || v == NIL || expects_of(p, g) != NIL) {
+        return NIL
+    }
+    if (get(p, v, 0) != N_IMM || get(p, v, 7) != NIL) {
+        return NIL
+    }
+    return v
+}
+
+// [T; N] : N, le nombre d'une const (comptime._sized) ; le nombre écrit sinon
+fn global_count(p: ptr<P>, g: u64) -> u64 {
+    var size: u64 = expects_of(p, g)
+    if (size == NIL) {
+        return get(p, g, 4)
+    }
+    var c: u64 = global_named(p, get(p, size, 2))
+    if (c == NONE || const_value(p, c) == NIL || get(p, const_value(p, c), 3) != 0) {
+        unsupported("une taille de tableau global hors du premier jalon")
+    }
+    return get(p, const_value(p, c), 2)
+}
+
+fn values_count(p: ptr<P>, head: u64) -> u64 {
+    var n: u64 = 0
+    var v: u64 = head
+    while (v != NIL) {
+        n += 1
+        v = get(p, v, 7)
+    }
+    return n
+}
+
+// ce que sema refuse d'une globale (une scalaire modifiable : u64 ou i64 ; autant de valeurs que
+// d'éléments), et ce qui n'est pas encore porté (align, tls, shared, une table remplie |i|)
+fn check_global(p: ptr<P>, g: u64) {
+    if (get(p, g, 6) > 1) {
+        unsupported("une globale alignée, tls ou partagée")
+    }
+    var v: u64 = get(p, g, 5)
+    while (v != NIL) {
+        if (get(p, v, 0) != N_IMM && get(p, v, 0) != N_FLOAT) {
+            unsupported("une globale hors du premier jalon")
+        }
+        v = get(p, v, 7)
+    }
+    var n: u64 = global_count(p, g)
+    var vals: u64 = values_count(p, get(p, g, 5))
+    if (n == NONE) {
+        var kt: slice<u8> = text_of(p, get(p, g, 3))
+        if ((get(p, g, 6) & 1) == 0 && !(word_is(kt, "u64") || word_is(kt, "i64"))) {
+            unsupported("une globale modifiable qui n'est pas un u64 ou un i64")
+        }
+        if (vals > 1) {
+            unsupported("une globale hors du premier jalon")
+        }
+    } else if (vals != 0 && vals != n) {
+        unsupported("une globale hors du premier jalon")
+    }
+}
+
+// (Global nom type nombre [valeurs] const ligne "texte") (astdump, la taille déjà comptée)
+fn dump_global(p: ptr<P>, w: ptr<Writer>, g: u64) {
+    write_str(w, "(Global ")
+    quoted_ref(p, w, get(p, g, 2))
+    write_byte(w, ' ')
+    quoted_ref(p, w, get(p, g, 3))
+    write_byte(w, ' ')
+    var n: u64 = global_count(p, g)
+    if (n == NONE) {
+        write_str(w, "nil")
+    } else {
+        write_u64(w, n)
+    }
+    write_str(w, " [")
+    var text: u64 = 0
+    var v: u64 = get(p, g, 5)
+    while (v != NIL) {
+        if (v != get(p, g, 5)) {
+            write_byte(w, ' ')
+        }
+        if (get(p, v, 0) == N_FLOAT) {
+            quoted_ref(p, w, get(p, v, 2))
+        } else {
+            if (get(p, v, 3) != 0) {
+                write_byte(w, '-')
+                write_u64(w, 0 - get(p, v, 2))
+            } else {
+                write_u64(w, get(p, v, 2))
+            }
+            if (get(p, v, 4) != 0) {
+                text = get(p, v, 4)
+            }
+        }
+        v = get(p, v, 7)
+    }
+    write_str(w, "] ")
+    write_u64(w, get(p, g, 6) & 1)
+    write_byte(w, ' ')
+    write_u64(w, get(p, g, 1))
+    if (text != 0) {
+        write_byte(w, ' ')
+        quoted_ref(p, w, text - 1)
+    }
+    write_str(w, ")\n")
+}
+
 fn fold_consts(p: ptr<P>, e: u64) -> u64 {
     var kd: u64 = get(p, e, 0)
+    if (kd == N_NAME) {                        // une const entière : son nombre (comptime._operand)
+        var g: u64 = global_named(p, get(p, e, 2))
+        if (g != NONE && const_value(p, g) != NIL) {
+            var cv: u64 = const_value(p, g)
+            return imm_node(p, get(p, cv, 2), get(p, cv, 3))
+        }
+        return e
+    }
     if (kd == N_COND || kd == N_BOOLOP) {
         var fl: u64 = fold_consts(p, get(p, e, 4))
         var fr: u64 = fold_consts(p, get(p, e, 5))
@@ -598,8 +731,8 @@ fn front_block(p: ptr<P>, head: u64) -> u64 {
             if (get(p, k, 2) != 0 || get(p, k, 3) != 0) {
                 unsupported("while avec @vectorize, @threaded ou unroll")
             }
-            var always: bool = a_always(p, get(p, k, 4))   // while (1) : rien à tester d'abord
             var wc: u64 = fold_consts(p, get(p, k, 4))
+            var always: bool = a_always(p, wc)  // while (1) : rien à tester d'abord
             if (always) {
                 set(p, k, 0, N_LOOP)
                 set(p, k, 2, 0)
@@ -648,6 +781,9 @@ fn front_block(p: ptr<P>, head: u64) -> u64 {
                 set(p, k, 4, fold_consts(p, get(p, k, 4)))
             }
         } else if (kd == N_ASSIGN) {
+            if (get(p, get(p, k, 4), 0) == N_NAME && global_named(p, get(p, get(p, k, 4), 2)) != NONE) {
+                unsupported("une affectation à une globale")
+            }
             set(p, k, 4, fold_consts(p, get(p, k, 4)))
             set(p, k, 5, fold_consts(p, get(p, k, 5)))
         } else if (kd == N_RETURN) {
@@ -9102,8 +9238,12 @@ fn main(argc: i32, argv: ptr<ptr<u8>>) -> i32 {
     if (parse_source(&p, slice(name, len), slice(src, u64(n))) != 0) {
         return 2
     }
-    if (p.imports.len + p.globals.len + p.structs.len + p.enums.len + p.externs.len != 0) {
-        unsupported("des imports, des globales, des structs ou des externs")
+    if (p.imports.len + p.structs.len + p.enums.len + p.externs.len != 0) {
+        unsupported("des imports, des structs ou des externs")
+    }
+    var gs: slice<u64> = vec_slice(u64, &p.globals)
+    for (var g: u64 = 0; g < gs.len; g += 1) {
+        check_global(&p, gs[g])
     }
     var out: [u8; 65536]
     var w: Writer
@@ -9155,6 +9295,9 @@ fn main(argc: i32, argv: ptr<ptr<u8>>) -> i32 {
     }
     for (var j: u64 = 0; j < fns.len; j += 1) {
         lower_function(&p, m, j, &w, 1, debug)
+    }
+    for (var g: u64 = 0; g < gs.len; g += 1) {
+        dump_global(&p, &w, gs[g])
     }
     if (m[0].a64 == 1) {
         write_str(&w, "target=\"aarch64\"\n")
