@@ -243,6 +243,11 @@ bind: "var" NAME "=" expr
 ?bcond: c_or
 ?c_or: c_and | c_or "||" c_and -> c_or
 ?c_and: c_not | c_and "&&" c_not -> c_and
+// a condition that is not a bare value: `return x` stays a value, `return x < y` is 1 or 0
+?ret_cond: c_or "||" c_and -> c_or
+         | c_and "&&" c_not -> c_and
+         | "!" c_not -> c_not
+         | cond
 ?c_not: "!" c_not -> c_not
       | "(" bcond ")"
       | cond
@@ -254,6 +259,7 @@ call_stmt: NAME "(" [arg ("," arg)*] ")" _NL        // f(a, n): result ignored
 // inline f(a) / noinline f(a): this call copied, or not, whatever @inline says; inline call f
 CALL_MODE.2: "inline" | "noinline"
 return_stmt: "return" [expr] _NL
+           | "return" ret_cond _NL -> return_cond   // return c >= 'a' && c <= 'z': 1 or 0 (#248)
            | "return" TAIL NAME "(" [arg ("," arg)*] ")" _NL -> tail_return
            | "return" "(" expr ("," expr)+ ")" _NL -> return_tuple   // return (q, r)
 // return tail f(a): the call is the function's last act, a jump (tailcall.py)

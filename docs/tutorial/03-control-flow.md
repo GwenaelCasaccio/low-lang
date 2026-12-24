@@ -190,8 +190,16 @@ flags, so the compiler does not add a `cmp` before the `je`.
 `countdown` uses `i64`. With a `u64` counter, `i >= 0` would always be true. The `i64` makes
 the comparison signed: `cmp rdi, 0` and `jge`.
 
-One limit: a loop condition cannot end with `||`, because that would need two backward jumps.
-Write `if (...) { break }` inside the loop instead.
+A loop condition that ends with `||` would need two backward jumps. The compiler computes it
+into a flag instead, one term at a time, and tests the flag once. `if (...) { break }` inside
+the loop stays one jump cheaper.
+
+A call, an index or a division after `&&` or `||` is computed only when the terms before do not
+decide: `k < s.len && s[k] != 0` reads `s[k]` only when `k < s.len`. Such a condition goes
+through the same flag.
+
+A function can return a condition: `return c >= 'a' && c <= 'z'` gives 1 or 0. It is written
+`if (c >= 'a' && c <= 'z') { return 1 }` followed by `return 0`. A plain `return x` stays a value.
 
 ## `match`
 

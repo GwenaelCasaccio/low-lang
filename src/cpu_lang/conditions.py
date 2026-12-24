@@ -244,6 +244,60 @@ class _Hoister:
                 return s.Not(self.cond(inner, out, first))
         raise AssertionError(c)
 
+    def eager(self, c: s.CondExpr) -> bool:
+        """c can be tested as written: nothing after its first leaf needs a statement (a call, an
+        index, a division that cannot become a shift), which would be computed before the test."""
+        leaves: list[s.Cond] = []
+
+        def walk(x: s.CondExpr) -> None:
+            match x:
+                case s.Cond():
+                    leaves.append(x)
+                case s.BoolOp(_, lhs, rhs):
+                    walk(lhs)
+                    walk(rhs)
+                case s.Not(inner):
+                    walk(inner)
+
+        walk(c)
+        return not any(
+            _needs_statement(self.shifted(x.lhs), self.kinds) or _needs_statement(self.shifted(x.rhs), self.kinds)
+            for x in leaves[1:]
+        )
+
+    def lazy(self, c: s.CondExpr, flag: str, temps: list[tuple[str, str]], line: int) -> list[s.Stmt]:
+        """The statements that leave c's value in flag (0 or 1), each term computed only when the
+        ones before do not decide: `a && f(x)` gives `flag = a; if (flag != 0) { flag = f(x) }`.
+        The variables of the calls are declared once, before (temps): a loop recomputes c in its latch."""
+        name = s.Name(flag)
+        match c:
+            case s.Cond():
+                pre: list[tuple[str, str, s.Expr]] = []
+                leaf = self.cond(c, pre, [True])
+                temps += [(n, k) for n, k, _ in pre]
+                set_one = s.If(leaf, (s.Assign(name, "", s.Imm(1), line),), (), None, line)
+                return [
+                    *(s.Assign(s.Name(n), "", e, line) for n, _, e in pre),
+                    s.Assign(name, "", s.Imm(0), line),
+                    set_one,
+                ]
+            case s.BoolOp(op, lhs, rhs):
+                rest = tuple(self.lazy(rhs, flag, temps, line))
+                decided = s.Cond(name, "!=" if op == "&&" else "==", s.Imm(0), line)
+                return [*self.lazy(lhs, flag, temps, line), s.If(decided, rest, (), None, line)]
+            case s.Not(inner):
+                return [*self.lazy(inner, flag, temps, line), s.Assign(name, "^", s.Imm(1), line)]
+        raise AssertionError(c)
+
+    def flagged(self, c: s.CondExpr, line: int) -> tuple[list[s.Stmt], list[s.Stmt], s.CondExpr]:
+        """c computed lazily into a flag: (declarations, computation, the test `flag != 0`)."""
+        flag = self.name(line)
+        self.kinds.vars[flag] = "u8"
+        temps: list[tuple[str, str]] = []
+        body = self.lazy(c, flag, temps, line)
+        decls: list[s.Stmt] = [s.VarDecl(n, k, line) for n, k in [(flag, "u8"), *temps]]
+        return decls, body, s.Cond(s.Name(flag), "!=", s.Imm(0), line)
+
     # --- p[i].next[j].x -----------------------------------------------------------
     def chain(self, e: s.Chained, line: int, out: list[tuple[str, str, s.Expr]]) -> s.Index:
         """The pointer of each link loaded first, into its variable: `p[i].next[j].x` gives
@@ -461,6 +515,22 @@ class _Hoister:
                 case s.OverflowMode(mode):
                     self.modes.pop() if mode == "end" else self.modes.append(mode)
                     result.append(st)
+                case s.If() if not self.eager(st.cond):  # `if (k < n && f(s[k]))`: f only when k < n
+                    decls, body, test = self.flagged(st.cond, st.line)
+                    result += [*decls, *self.block(tuple(body))]
+                    result.append(
+                        dataclasses.replace(st, cond=test, then=self.block(st.then), orelse=self.block(st.orelse))
+                    )
+                case s.Loop() if not self.eager(st.cond) or _final_or(st.cond):
+                    # a loop is a do-while (a while is `if (c) { do ... }`): c is computed at the end
+                    decls, body, test = self.flagged(st.cond, st.line)
+                    again = self.block(tuple(body))
+                    result += decls
+                    result.append(
+                        dataclasses.replace(
+                            st, cond=test, body=self.block(st.body), latch=(*self.block(st.latch), *again)
+                        )
+                    )
                 case s.If():
                     pre: list[tuple[str, str, s.Expr]] = []
                     cond = self.cond(st.cond, pre, [True])
@@ -484,6 +554,13 @@ class _Hoister:
                 case _:
                     result.append(st)
         return tuple(result)
+
+
+def _final_or(c: s.CondExpr) -> bool:
+    """`while (a && (b || c))`: the last conjunct an ||, which would make two back edges."""
+    while isinstance(c, s.BoolOp) and c.op == "&&":
+        c = c.rhs
+    return isinstance(c, s.BoolOp)
 
 
 def hoist(module: s.Module) -> tuple[s.Module, list[tuple[int, str, s.Function]]]:

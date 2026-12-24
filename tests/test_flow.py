@@ -90,7 +90,7 @@ def test_and_in_a_loop_condition_exits_early() -> None:
 def test_errors() -> None:
     assert any("hors d'une boucle" in e for e in _errors("fn f(n: u64) {\n    break\n}"))
     loop_or = "fn f(n: u64) {\n    var i: u64 = 0\n    do {\n        i += 1\n    } while (i < n || i == 9)\n}"
-    assert any("||" in e for e in _errors(loop_or))
+    assert not _errors(loop_or)  # #248: the condition goes through a flag
     branch = "fn f(n: u64) {\n    @branch(taken = 0.5)\n    if (n < 2 && n > 0) { n = 1 }\n}"
     assert any("@branch" in e for e in _errors(branch))
 

@@ -186,14 +186,14 @@ def test_on_aarch64_too() -> None:
 
 
 def test_an_index_after_and_is_not_read_beforehand() -> None:
-    """`i < n && a[idx[i]] > 0`: idx[i] read before the test could be past the end."""
+    """`i < n && a[idx[i]] > 0`: idx[i] read before the test could be past the end; it is read
+    only when i < n (#248)."""
     src = (
         "fn f(a: ptr<u64>, idx: ptr<u64>, n: u64) -> u64 {\n    var i: u64 = 0\n"
         "    while (i < n && a[idx[i]] > 0) {\n        i += 1\n    }\n    return i\n}\n"
     )
     _, diags = compile_source(src)
-    errors = [d.message for d in diags if d.level is Level.ERROR]
-    assert len(errors) == 1 and "un appel, une division ou un indice calculé après && / ||" in errors[0], errors
+    assert not [d.message for d in diags if d.level is Level.ERROR]
 
 
 DISPLACED = """\
