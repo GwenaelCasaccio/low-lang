@@ -4182,7 +4182,7 @@ changer le code produit. Il compte, fonction par fonction :
 
 Une fonction que `bounds(check)` refuse (un `a[i]` dans la condition d'une boucle, où aucun test
 ne tient) est mise à part, avec sa raison. La dernière ligne totalise :
-`prouvés : 112 sur 190 (58 %) ; testés : 78 ; opérations brutes : 1179`. C'est la mesure de ce que
+`prouvés : 129 sur 190 (67 %) ; testés : 61 ; opérations brutes : 1241`. C'est la mesure de ce que
 la std prouve vraiment.
 
 **Contrats des appels externes** (#696). Le code d'un `extern` est hors du programme : on écrit
@@ -6078,6 +6078,14 @@ ses termes sont bornés par les faits connus, et la longueur d'une tranche reste
 tour par `i += k` (`k` constant) et où `w` et `n` ne changent pas, `i <= n + k` à chaque test.
 La somme est alors exacte, et `s[i + j]` avec `j < w` est prouvé. Après
 `if (n == 0) { return }`, un `n` non signé vaut au moins 1.
+
+Invariants de compteurs (#696) : dans `while (i < n)`, où `i += 1` et `x += d` (`d` vaut 0 ou 1,
+`u64(c)`) sont chacun une instruction du corps, sans `if` autour ni `break`, `continue` propres,
+`x <= i` à l'entrée reste vrai à chaque test et après la boucle, et chacun reste au moins sa
+valeur d'entrée. Un compteur seulement baissé par `x -= k`, premier dans son bras d'un `if`
+dont la condition prouve `x >= k` (`if (start > 0) { start -= 1 ... }`), reste au plus sa valeur
+d'entrée (`n / 2` compte pour `n`). Après `x -= k`, `x >= k` connu, chaque fait sur `x` vaut pour
+`x + k`. Après un accès `a[k]` testé, `k < a.len` est un fait jusqu'à l'écriture de `k`.
 
 Après `while (i < n && ...) { ... i += 1 }`, où `i` n'est écrit que là, `n` ne change pas et
 `i <= n` à l'entrée : `i <= n`. Un `if (i == n) { return }` laisse alors `i < n` (`i != n` et
@@ -8297,8 +8305,9 @@ src/cpu_lang/
   std.search (`partition_point`, `lower_bound`, `upper_bound`, `partition`) ; une obligation
   `k + n <= a.len` non prouvée est testée sans débordement (`n <= a.len`, puis
   `k <= a.len - n`) (#696)
-- [x] Contrats sur `_heapsort`, `_partition`, `_partition_equal` de std.sort : accès testés
-  sous `bounds(check)` ; les prouver demande des invariants de boucle (`edge <= i`) (#696)
+- [x] Contrats sur `_heapsort`, `_partition`, `_partition_equal` de std.sort (#696)
+- [x] Invariants de compteurs (`edge <= i`, compteur baissé sous garde), décalage après `x -= k`,
+  fait après un accès testé : std.sort 15 accès prouvés sur 21 (#696)
 - [x] `ptr<U>(p)` qui élargit l'élément (`ptr<u64>` d'un `ptr<u8>`) est une opération brute (#696)
 - [x] `@unsafe` contagieux (un appel est une opération brute), `@trusted("raison")` : opérations
   brutes admises, raison listée par `check` (#696)
