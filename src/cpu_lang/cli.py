@@ -23,6 +23,7 @@ from cpu_lang import (
     codegen,
     equivalence,
     expand,
+    irdump,
     lexemes,
     mca,
     nolibc,
@@ -38,7 +39,7 @@ from cpu_lang import (
 from cpu_lang import bench as bench_mod
 from cpu_lang import calibrate as calibrate_mod
 from cpu_lang import profile as profile_mod
-from cpu_lang.ir import IrFunction, IrLoop, Level, Program
+from cpu_lang.ir import Diagnostic, IrFunction, IrLoop, Level, Program
 from cpu_lang.modules import LIB
 from cpu_lang.report import (
     print_against,
@@ -53,7 +54,8 @@ from cpu_lang.report import (
 from cpu_lang.sim import analyze_loop, mpmd
 from cpu_lang.sim import predictor as predictors
 from cpu_lang.sim.frontend import Source
-from cpu_lang.target import TARGETS, TargetError, select
+from cpu_lang.syntax import Module
+from cpu_lang.target import TARGETS, Target, TargetError, select
 from cpu_lang.uarch import DEFAULT, DEFAULTS, UARCHS, Uarch, costs, for_target, uops_info
 
 app = typer.Typer(
@@ -133,6 +135,28 @@ def _load(
     bounds_check: bool = False,
 ) -> tuple[Program, Uarch]:
     """`entry` (build): a program that calls no libc gets an @entry _start if it has none (nolibc.py)."""
+    module, machine, ua, chosen = _expanded(
+        path, uarch_key, target, overflow_check, entry=entry, bounds_check=bounds_check
+    )
+    keep = frozenset({function} if function else ())  # -f may name an imported function
+    program, diags = sema.analyze(module, avx512=ua.avx512, target=machine, keep=keep)
+    diags = [*chosen, *diags]
+    print_diagnostics(err, diags, str(path))
+    if any(d.level is Level.ERROR for d in diags):
+        raise typer.Exit(1)
+    return program, ua
+
+
+def _expanded(
+    path: Path,
+    uarch_key: str | None,
+    target: str | None = None,
+    overflow_check: bool = False,
+    *,
+    entry: bool = False,
+    bounds_check: bool = False,
+) -> tuple[Module, Target, Uarch, list[Diagnostic]]:
+    """The file parsed, its variants chosen for the target and core, its comptime expanded."""
     try:
         module = parser.parse(
             path.read_text(), expand=False, base=path.parent, overflow_check=overflow_check, bounds_check=bounds_check
@@ -174,13 +198,7 @@ def _load(
     except parser.ParseError as e:
         err.print(f"[bold]{path}:{e.line}:{e.column}:[/] [bold red]erreur:[/] {escape(e.args[0].split(': ', 1)[-1])}")
         raise typer.Exit(2) from e
-    keep = frozenset({function} if function else ())  # -f may name an imported function
-    program, diags = sema.analyze(module, avx512=ua.avx512, target=machine, keep=keep)
-    diags = [*chosen, *diags]
-    print_diagnostics(err, diags, str(path))
-    if any(d.level is Level.ERROR for d in diags):
-        raise typer.Exit(1)
-    return program, ua
+    return module, machine, ua, chosen
 
 
 def _per_core(
@@ -388,6 +406,29 @@ def ast_cmd(file: FileArg) -> None:
         typer.echo(f"{file}:{e.line}:{e.column}: erreur: {e.message}")
         raise typer.Exit(1) from e
     typer.echo(astdump.dump(module), nl=False)
+
+
+@app.command("ir")
+def ir_cmd(
+    file: FileArg,
+    target: TargetOpt = None,
+    front: Annotated[
+        bool, typer.Option("--front", help="à la place : l'arbre que l'abaissement reçoit (le texte de cpu-lang ast)")
+    ] = False,
+) -> None:
+    """L'IR dont l'assembleur est écrit, une ligne par fonction puis par globale (S-expressions) :
+    le format que le compilateur auto-hébergé doit donner octet pour octet (#251)."""
+    if front:
+        module, machine, _, chosen = _expanded(file, None, target)
+        module, diags = sema.prepared(module, target=machine)
+        diags = [*chosen, *diags]
+        print_diagnostics(err, diags, str(file))
+        if any(d.level is Level.ERROR for d in diags):
+            raise typer.Exit(1)
+        typer.echo(astdump.dump(module), nl=False)
+        return
+    program, _ = _load(file, None, target)
+    typer.echo(irdump.dump(program), nl=False)
 
 
 @app.command("subset")

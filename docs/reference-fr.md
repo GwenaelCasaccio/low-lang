@@ -8342,6 +8342,20 @@ comblés (#248), et `lex.cl` est réécrit avec, plus court (262 lignes de code 
 - une boucle qui finit par un `||` (#717) ;
 - une variable par bloc : deux blocs voisins déclarent chacun leur `k` (#719).
 
+### L'IR (#251)
+
+Après l'arbre, l'analyse sémantique et l'IR : sans optimiseur, les deux compilateurs doivent
+écrire le même assembleur. `cpu-lang ir FICHIER [--target aarch64]` écrit l'IR dont
+l'assembleur est tiré (`irdump.py`) : une fonction par ligne, puis une globale par ligne, puis
+`externs=[...]` et `target="x86_64"`. Une fonction donne son nom, sa ligne, ses paramètres et
+leurs registres, son cadre, ses instructions (étiquettes et boucles à leur place, chaque
+instruction avec ses opérandes, sa ligne, son texte source et son origine) et ses tables de
+saut. Les valeurs s'écrivent comme dans `cpu-lang ast`. Les analyses (durées de vie, `@data`,
+état du simulateur) n'en font pas partie. Aucun chemin de la machine n'y figure : le texte est
+le même partout. `cpu-lang ir --front FICHIER` écrit à la place l'arbre que l'abaissement
+reçoit, après les passes communes (`sema.prepared`) : un `while` y est un `if` autour d'un
+`do-while`. Les passes auto-hébergées se vérifient là, l'abaissement sur l'IR.
+
 ## Développement
 
 ```sh
