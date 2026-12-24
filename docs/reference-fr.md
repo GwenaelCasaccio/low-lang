@@ -8410,7 +8410,11 @@ Sur x86-64, les pointeurs `p[i]` (`index_mem`) :
 - une condition compare l'élément en place (`cmp qword [p + i*8], 0`) ;
 - une variable sur la pile est chargée dans un temporaire pour servir de base ou d'indice.
 
-Premier jalon : tous les entiers, sur x86-64 et aarch64, et les pointeurs sur x86-64. Le reste est
+Sur aarch64, `p[i]` (`aarch64.address`) se lit `[x8, x6, lsl #3]`, ou `[x8, #16]` pour un indice
+constant (un déplacement trop grand passe par un registre) ; `ldrb`, `ldrsh`, `ldrsw`... étendent en
+lisant, `strb` et `strh` écrivent la vue w, et `p[i] op= e` lit puis écrit.
+
+Premier jalon : tous les entiers et les pointeurs `p[i]`, sur x86-64 et aarch64. Le reste est
 refusé (`ir : ...`, code 3), jamais abaissé autrement.
 
 ## Développement
