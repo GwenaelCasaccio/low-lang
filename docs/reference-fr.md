@@ -8250,7 +8250,8 @@ cpu-lang ast examples/cat.cl | sed -n 2p
 (Global "CHUNK" "u64" nil [65536] 1 13)
 ```
 
-`bootstrap/parse.cl` est ce parser écrit en cpu-lang 0 : une descente récursive, avec les
+`bootstrap/parser.cl` est ce parser écrit en cpu-lang 0, en bibliothèque (`bootstrap/parse.cl`
+en écrit l'arbre, `parse_source(&p, chemin, texte)` le donne) : une descente récursive, avec les
 priorités binaires par la méthode de Pratt. Il lit les lexèmes de `bootstrap/lexer.cl` (la
 bibliothèque que `lex.cl` utilise aussi) et range l'arbre dans un `Vec<u64>`, huit mots par
 nœud, les listes chaînées. Il écrit le texte de `cpu-lang ast` octet pour octet sur les

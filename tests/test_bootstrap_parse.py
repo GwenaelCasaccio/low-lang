@@ -213,7 +213,7 @@ def test_mutations_same_verdict_same_line(tmp_path: Path) -> None:
 
 
 def test_the_reserved_words_are_the_grammar_s() -> None:
-    text = (ROOT / "bootstrap" / "parse.cl").read_text()
+    text = (ROOT / "bootstrap" / "parser.cl").read_text()
     words = re.search(r'var words: slice<u8> = "([a-z_ ]+)"', text)
     assert words is not None
     assert words.group(1).split() == sorted(parser.reserved_words())
