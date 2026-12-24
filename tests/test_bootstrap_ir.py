@@ -80,7 +80,9 @@ def test_the_ir_in_cpu_lang_is_python_s(tmp_path: Path, target: str) -> None:
     displacement), an element compared in place (cmp qword [p + i*8], 0), compound stores (add [m], r),
     a copy that dies used as an index, calls in an index or a stored value, many variables on the stack;
     loops.cl: for (init; c; step) as while with the step in the latch (continue goes to it), while (1)
-    left by break or return (jmp back), @expect kept on the IrLoop, @data on the function."""
+    left by break or return (jmp back), @expect kept on the IrLoop, @data on the function;
+    globals.cl: integer const replaced by their value, globals (const, arrays sized by a const,
+    strings, u64 / i64 scalars) dumped after the functions."""
     runner = _build(tmp_path, target)
     for path in FILES:
         got = subprocess.run([*runner, str(path)], capture_output=True, check=False, timeout=60)
