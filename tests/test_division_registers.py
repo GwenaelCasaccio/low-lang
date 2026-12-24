@@ -1,5 +1,6 @@
 """A division (or a checked u64 product) takes rax and rdx whatever it writes: an element of a
-local array, a struct field, a global. Nothing live may be in them, the loop counter first."""
+local array, a struct field, a global. Nothing live may be in them, the loop counter first; nor the
+index of an operand an address cannot hold as it is (k * 24, a struct's stride: #755)."""
 
 from __future__ import annotations
 
@@ -88,6 +89,24 @@ test "produit vérifié, champ et globale" {
     assert(a[3].u == 21)
     assert(G == 63)
 }
+struct T {
+    a: u64
+    b: u64
+    d: u8
+}
+fn rem(p1: u32, t: ptr<T>, k: u64) -> u32 {
+    var r: u32 = p1 % t[k].d
+    return r
+}
+test "diviseur p[k].d, l'indice k * 3 dans un temporaire" {
+    var a: [T; 4]
+    for (var i: u64 = 0; i < 4; i += 1) {
+        a[i].a = 0
+        a[i].b = 0
+        a[i].d = u8(10 + i)
+    }
+    assert(rem(1000003, &a[0], 2) == 1000003 % 12)
+}
 test "flottants, local" {
     var a: [f64; 10]
     var x: f64 = 8.0
@@ -105,5 +124,5 @@ def test_the_counter_survives_whatever_the_division_writes(tmp_path: Path, targe
     path = tmp_path / "division.cl"
     path.write_text(SOURCE)
     outcomes, *_ = testing.run(path, target=target)
-    assert len(outcomes) == 8
+    assert len(outcomes) == 9
     assert [(o.name, o.detail) for o in outcomes if not o.ok] == []

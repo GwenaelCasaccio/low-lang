@@ -8426,7 +8426,8 @@ dossier du fichier qui importe, puis depuis `--lib DOSSIER` (la bibliothèque, p
 fonctions et leurs globales suivent celles du fichier, et seules restent celles qu'il atteint. Un
 import avec `as`, un enum ou un extern sont encore refusés. Une struct de champs entiers ou pointeurs
 se lit et s'écrit par un `ptr<S>` : `p[i].f` à `base + i * taille + déplacement` ; une struct d'autres
-champs, une variable struct, une union ou une struct générique sont refusées.
+champs, une variable struct, une union ou une struct générique sont refusées. Une division peut lire
+un `p[i]` (dividende ou diviseur).
 
 Premier jalon : tous les entiers et les pointeurs `p[i]`, sur x86-64 et aarch64. Le reste est
 refusé (`ir : ...`, code 3), jamais abaissé autrement.

@@ -4381,13 +4381,13 @@ class Lowerer:
                 value: s.Expr = s.BinOp(">>", a, s.Imm(k)) if op == "/" else s.BinOp("&", a, s.Imm(b.value - 1))
                 self.finish(stmt.target, value)
                 return
-        a = self.fn.unspill(self.indexed(a))
-        b = self.fn.unspill(self.indexed(b))
         live = self.fn.live_temps
         busy = [r for r in DIV_REGS if r not in live]
-        live.update(busy)
+        live.update(busy)  # before the addresses: an index temporary in rax would be lost to the dividend (#755)
         temps: list[RegOp] = []
         try:
+            a = self.fn.unspill(self.indexed(a))
+            b = self.fn.unspill(self.indexed(b))
             if isinstance(b, s.Name) and self.reg(b).info.canonical in DIV_REGS:
                 raise self.fail(f"'{stmt}': le diviseur est dans {self.reg(b).info.canonical}, que div écrit")
             if isinstance(b, s.Imm) and op != "mulhi" and not t.signed and 0 < b.value < 1 << 64:
