@@ -1,7 +1,8 @@
 """The semantic analysis of cpu-lang written in cpu-lang 0 (bootstrap/ir.cl, #251): the IR of
 `cpu-lang ir`, byte for byte. First milestone: x86-64, u64 functions (parameters, variables,
 + - * / % & | ^ << >>, if / else, while, break, continue, return, calls to the module's functions);
-anything else is refused (exit code 3), never lowered differently."""
+the same on aarch64 (`--target aarch64`), without calls yet; anything else is refused (exit code 3),
+never lowered differently."""
 
 from __future__ import annotations
 
@@ -18,6 +19,10 @@ from cpu_lang.target import AARCH64, X86_64
 
 ROOT = Path(__file__).parent.parent
 FILES = sorted((ROOT / "tests" / "data" / "bootstrap" / "ir").glob("*.cl"))
+# aarch64: the same files but those with calls (not yet), and its own
+A64_FILES = [p for p in FILES if p.name not in {"calls.cl", "hoist.cl"}] + sorted(
+    (ROOT / "tests" / "data" / "bootstrap" / "ir" / "aarch64").glob("*.cl")
+)
 needs_cc = pytest.mark.skipif(shutil.which("cc") is None, reason="cc absent")
 needs_qemu = pytest.mark.skipif(
     shutil.which(AARCH64.cc) is None or shutil.which(AARCH64.runner[0]) is None,
@@ -32,10 +37,16 @@ def _build(tmp_path: Path, target: str) -> list[str]:
     return [*(AARCH64 if target == "aarch64" else X86_64).runner, str(exe)]
 
 
-def _want(path: Path) -> str:
-    res = CliRunner().invoke(app, ["ir", str(path)])
+def _want(path: Path, *extra: str) -> str:
+    res = CliRunner().invoke(app, ["ir", str(path), *extra])
     assert res.exit_code == 0, res.output
     return res.output
+
+
+@pytest.fixture(scope="module")
+def x86_ir(tmp_path_factory: pytest.TempPathFactory) -> list[str]:
+    """ir.cl built once for the host (each build takes most of a minute)."""
+    return _build(tmp_path_factory.mktemp("ir"), "x86_64")
 
 
 @needs_cc
@@ -66,6 +77,21 @@ def test_the_ir_in_cpu_lang_is_python_s(tmp_path: Path, target: str) -> None:
         got = subprocess.run([*runner, str(path)], capture_output=True, check=False, timeout=60)
         assert got.returncode == 0, (path.name, got.stderr)
         assert got.stdout.decode() == _want(path), path.name
+
+
+@needs_cc
+def test_the_aarch64_ir_in_cpu_lang_is_python_s(x86_ir: list[str]) -> None:
+    """`--target aarch64`: a selection of its own, as in aarch64.py. The variables in the registers
+    their live ranges leave (homes.assign: a parameter where it arrives, x8 and the free argument
+    registers first, then x15 and x14 lent by the temporaries, then x19-x28), the others in the frame
+    ([x29, #k], stp x29, x30 and the callee-saved registers by pairs); three operands, cmp + b.cc, cbz,
+    xzr for zero, constants by movz / movk, movn or one orr, udiv + msub, a division by a constant
+    through umulh, ubfx, ror; ret in place when there is no frame. aarch64/rot.cl: rotations, bit fields,
+    constants, while (1 == 1) with no test first."""
+    for path in A64_FILES:
+        got = subprocess.run([*x86_ir, str(path), "--target", "aarch64"], capture_output=True, check=False, timeout=60)
+        assert got.returncode == 0, (path.name, got.stderr)
+        assert got.stdout.decode() == _want(path, "--target", "aarch64"), path.name
 
 
 OPS = ["+", "-", "*", "&", "|", "^", "<<", ">>"]
@@ -144,18 +170,19 @@ def _program(seed: int) -> str:
 
 
 @needs_cc
-def test_random_functions_give_the_same_ir(tmp_path: Path) -> None:
+@pytest.mark.parametrize("target", ["x86_64", "aarch64"])
+def test_random_functions_give_the_same_ir(tmp_path: Path, x86_ir: list[str], target: str) -> None:
     """Programs drawn at random: the IR is Python's, or refused (exit 3: a spill, a rotation by a
     variable...); most of them are lowered."""
-    runner = _build(tmp_path, "x86_64")
+    runner = [*x86_ir]
     lowered = 0
     for seed in range(40):
         path = tmp_path / f"s{seed}.cl"
         path.write_text(_program(seed))
-        res = CliRunner().invoke(app, ["ir", str(path)])
+        res = CliRunner().invoke(app, ["ir", str(path), "--target", target])
         if res.exit_code != 0:
             continue  # refused by the compiler itself
-        got = subprocess.run([*runner, str(path)], capture_output=True, check=False, timeout=60)
+        got = subprocess.run([*runner, str(path), "--target", target], capture_output=True, check=False, timeout=60)
         if got.returncode == 3:
             assert got.stderr.startswith(b"ir : "), got.stderr
             continue
@@ -166,8 +193,8 @@ def test_random_functions_give_the_same_ir(tmp_path: Path) -> None:
 
 
 @needs_cc
-def test_what_it_cannot_lower_is_refused(tmp_path: Path) -> None:
-    runner = _build(tmp_path, "x86_64")
+def test_what_it_cannot_lower_is_refused(tmp_path: Path, x86_ir: list[str]) -> None:
+    runner = x86_ir
     path = tmp_path / "u32.cl"  # a type other than u64 (not yet)
     path.write_text("fn f(a: u64) -> u32 {\n    return 1\n}\n")
     got = subprocess.run([*runner, str(path)], capture_output=True, check=False, timeout=60)

@@ -8379,8 +8379,16 @@ un drapeau, terme par terme, et une boucle la recalcule au latch. Une division e
 seule dans son instruction (calculée avant sinon) : par 2^k un décalage ou un `and`, par une
 autre constante une multiplication par un nombre magique (`mul`), sinon `div`, rdx:rax gardés
 libres pour elle.
-Premier jalon : x86-64, des fonctions sur des `u64`. Le reste est refusé (`ir : ...`, code 3),
-jamais abaissé autrement.
+`ir FICHIER --target aarch64` (ou la ligne `target aarch64`) écrit l'IR d'aarch64 : une sélection
+à part, comme `aarch64.py`. Les registres des variables viennent de leurs durées de vie
+(`homes.assign`) : un paramètre là où il arrive, puis x8 et les registres d'arguments libres,
+x15 et x14 prêtés par les temporaires, enfin x19 à x28 ; les autres vont dans le cadre
+(`[x29, #k]`, `stp x29, x30` et les callee-saved par paires). Trois opérandes, `cmp` + `b.cc`,
+`cbz`, xzr pour zéro, les constantes par `movz` / `movk`, `movn` ou un seul `orr`, `udiv` +
+`msub`, une division par une constante par `umulh`, `ubfx`, `ror` ; `ret` sur place sans cadre.
+Les appels ne sont pas encore abaissés sur aarch64.
+Premier jalon : x86-64 et aarch64, des fonctions sur des `u64`. Le reste est refusé
+(`ir : ...`, code 3), jamais abaissé autrement.
 
 ## Développement
 
