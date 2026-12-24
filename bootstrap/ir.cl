@@ -39,6 +39,7 @@ const I_MEM = 206        // dans une expression : a[i] abaissé, a base, b indic
                          // d déplacement, e élément étroit ou NONE (exprs.index_mem) ; base et indice :
                          // une variable, ou TEMPREG | un registre temporaire
 const TEMPREG = 0x10000
+const G_RIP = 0xFFFE       // la base d'un O_MEM sur une globale : [rip + nom], le déplacement est le nom
 const I_SLOT = 205       // dans une expression : une variable en mémoire, sa case (a variable)
 const P_NONE = 0xFFFFFFFFFFFFFFFF
 const P_LOOP = 0xFFFFFFFFFFFFFFFE  // -1 : le test d'une boucle
@@ -229,6 +230,7 @@ struct C {
     sl: [u64; 256]          // les lignes qui en ont manqué, à cette tentative
     nsl: u64
     slot: [u64; 64]         // par variable en mémoire (spill) : son déplacement depuis rsp, NONE sinon
+    vglob: [u64; 64]        // une globale scalaire modifiable (sema._declare_globals) : son N_GLOBAL, NONE sinon
     saved: u64              // les registres callee-saved pris par des variables (bits)
     frame: u64              // sub rsp, frame (0 : les variables en mémoire sous rsp, la red zone)
     abi: [u64; 64]          // par paramètre : son registre d'arrivée (System V)
@@ -333,7 +335,84 @@ fn add_var(c: ptr<C>, name: u64, kind: u64, param: u64) {
     c[0].vkind[c[0].nv] = kind
     c[0].seg[c[0].nv] = NIL
     c[0].declared[c[0].nv] = NONE
+    c[0].vglob[c[0].nv] = NONE
     c[0].nv += 1
+}
+
+// une globale scalaire modifiable (u64, i64) : lue et écrite en place, [rip + nom], comme une
+// variable en mémoire ; après les variables de la fonction, jamais dans un registre
+fn mutable_global(p: ptr<P>, g: u64) -> bool {
+    return g != NONE && (get(p, g, 6) & 1) == 0 && global_count(p, g) == NONE
+}
+
+fn add_global_var(c: ptr<C>, g: u64) {
+    var p: ptr<P> = c[0].p
+    if (vindex(c, get(p, g, 2)) != NONE) {
+        return
+    }
+    if (c[0].nv == MAXV) {
+        unsupported("plus de 64 variables")
+    }
+    var v: u64 = c[0].nv
+    c[0].vname[v] = get(p, g, 2)
+    c[0].vreg[v] = NONE
+    c[0].vparam[v] = 0
+    c[0].vflag[v] = 0
+    c[0].vkind[v] = get(p, g, 3)
+    c[0].seg[v] = NIL
+    c[0].declared[v] = NONE
+    c[0].vglob[v] = g
+    c[0].nv += 1
+}
+
+fn globals_in(c: ptr<C>, e: u64) {
+    var p: ptr<P> = c[0].p
+    if (e == NIL || e == NONE) {
+        return
+    }
+    var kd: u64 = get(p, e, 0)
+    if (kd == N_NAME) {
+        if (vindex(c, get(p, e, 2)) == NONE) {
+            var g: u64 = global_named(p, get(p, e, 2))
+            if (mutable_global(p, g)) {
+                add_global_var(c, g)
+            }
+        }
+    } else if (kd == N_BINOP || kd == N_COND || kd == N_BOOLOP) {
+        globals_in(c, get(p, e, 4))
+        globals_in(c, get(p, e, 5))
+    } else if (kd == N_CONVERT || kd == N_NOT || kd == N_INDEX) {
+        globals_in(c, get(p, e, 4))
+    } else if (kd == N_FNCALL) {
+        var a: u64 = get(p, e, 4)
+        while (a != NIL) {
+            globals_in(c, a)
+            a = get(p, a, 7)
+        }
+    }
+}
+
+fn globals_used(c: ptr<C>, head: u64) {
+    var p: ptr<P> = c[0].p
+    var k: u64 = head
+    while (k != NIL) {
+        var kd: u64 = get(p, k, 0)
+        if (kd == N_VARDECL || kd == N_RETURN || kd == N_CALLSTMT) {
+            globals_in(c, get(p, k, 4))
+        } else if (kd == N_ASSIGN) {
+            globals_in(c, get(p, k, 4))
+            globals_in(c, get(p, k, 5))
+        } else if (kd == N_IF) {
+            globals_in(c, get(p, k, 4))
+            globals_used(c, get(p, k, 5))
+            globals_used(c, get(p, k, 6))
+        } else if (kd == N_LOOP) {
+            globals_in(c, get(p, k, 4))
+            globals_used(c, get(p, k, 5))
+            globals_used(c, get(p, k, 6))
+        }
+        k = get(p, k, 7)
+    }
 }
 
 fn is_flag_name(p: ptr<P>, name: u64) -> bool {
@@ -781,8 +860,11 @@ fn front_block(p: ptr<P>, head: u64) -> u64 {
                 set(p, k, 4, fold_consts(p, get(p, k, 4)))
             }
         } else if (kd == N_ASSIGN) {
-            if (get(p, get(p, k, 4), 0) == N_NAME && global_named(p, get(p, get(p, k, 4), 2)) != NONE) {
-                unsupported("une affectation à une globale")
+            var tg: u64 = get(p, k, 4)
+            if (get(p, tg, 0) == N_NAME && global_named(p, get(p, tg, 2)) != NONE) {
+                if (!mutable_global(p, global_named(p, get(p, tg, 2)))) {
+                    unsupported("une affectation à une const ou à un tableau global")
+                }
             }
             set(p, k, 4, fold_consts(p, get(p, k, 4)))
             set(p, k, 5, fold_consts(p, get(p, k, 5)))
@@ -2575,7 +2657,7 @@ fn allocate_all(c: ptr<C>) {
     var most: u64 = 0
     var spilled: u64 = 0
     for (var v: u64 = 0; v < c[0].nv; v += 1) {
-        if (c[0].slot[v] != NONE) {
+        if (c[0].slot[v] != NONE && c[0].vglob[v] == NONE) {
             spilled += c[0].weight[v]
             if (c[0].weight[v] > most) {
                 most = c[0].weight[v]
@@ -2585,7 +2667,7 @@ fn allocate_all(c: ptr<C>) {
     if (spilled == 0 && most == 0) {
         var any: u64 = 0
         for (var v: u64 = 0; v < c[0].nv; v += 1) {
-            if (c[0].slot[v] != NONE) {
+            if (c[0].slot[v] != NONE && c[0].vglob[v] == NONE) {
                 any = 1
             }
         }
@@ -2605,7 +2687,7 @@ fn allocate_all(c: ptr<C>) {
     allocate(c, 1)
     var again: u64 = 0
     for (var v: u64 = 0; v < c[0].nv; v += 1) {
-        if (c[0].slot[v] != NONE) {
+        if (c[0].slot[v] != NONE && c[0].vglob[v] == NONE) {
             again += c[0].weight[v]
         }
     }
@@ -2687,7 +2769,7 @@ fn allocate(c: ptr<C>, free_params: u64) {
     }
     var wanted: u64 = 0
     for (var v: u64 = 0; v < c[0].nv; v += 1) {
-        if (c[0].vparam[v] == 0 || c[0].vmoved[v] == 1) {
+        if ((c[0].vparam[v] == 0 || c[0].vmoved[v] == 1) && c[0].vglob[v] == NONE) {
             wanted += 1
         }
     }
@@ -2732,7 +2814,7 @@ fn allocate(c: ptr<C>, free_params: u64) {
     var order: [u64; 64]
     var n: u64 = 0
     for (var v: u64 = 0; v < c[0].nv; v += 1) {
-        if (c[0].vparam[v] == 0 || c[0].vmoved[v] == 1) {
+        if ((c[0].vparam[v] == 0 || c[0].vmoved[v] == 1) && c[0].vglob[v] == NONE) {
             order[n] = v
             n += 1
         }
@@ -2824,7 +2906,7 @@ fn place_failed(c: ptr<C>, order: ptr<u64>, n: u64, kept: u64, holders: u64, poo
 fn place_memory(c: ptr<C>) {
     var end: u64 = 0
     for (var v: u64 = 0; v < c[0].nv; v += 1) {
-        if (c[0].vparam[v] == 1 && c[0].vmoved[v] == 0) {
+        if ((c[0].vparam[v] == 1 && c[0].vmoved[v] == 0) || c[0].vglob[v] != NONE) {
             continue
         }
         if (c[0].vreg[v] == NONE) {
@@ -2846,6 +2928,9 @@ fn place_memory(c: ptr<C>) {
     for (var v: u64 = 0; v < c[0].nv; v += 1) {
         if (c[0].slot[v] != NONE && c[0].frame == 0) {
             c[0].slot[v] = 0 - (c[0].slot[v] + 8)   // [rsp - 8], [rsp - 16]...
+        }
+        if (c[0].vglob[v] != NONE) {
+            c[0].slot[v] = 0                   // en mémoire, à [rip + nom] (slot_op)
         }
     }
 }
@@ -3040,6 +3125,12 @@ fn put_side(p: ptr<P>, e: u64, outer: slice<u8>, right: u64) {
 
 fn put_expr(p: ptr<P>, e: u64) {
     var kd: u64 = get(p, e, 0)
+    if (kd == I_SLOT && get(p, e, 4) != 0) {   // qword [nom] : une globale
+        put_str(p, "qword [")
+        put_ref(p, get(p, e, 4) - 1)
+        put_byte(p, ']')
+        return
+    }
     if (kd == I_SLOT) {                        // qword [rsp - 8], comme str(s.Mem)
         put_str(p, "qword [rsp")
         var d: u64 = get(p, e, 3)
@@ -3234,6 +3325,17 @@ fn put_operand(c: ptr<C>, o: u64) {
         return
     }
     var r: u64 = get(p, o, 2)
+    if (kd == O_MEM && r == G_RIP) {           // qword [nom]
+        if (get(p, o, 4) == 1) {
+            put_str(p, "qword ")
+        } else if (get(p, o, 4) == 3) {
+            put_str(p, "dword ")
+        }
+        put_byte(p, '[')
+        put_ref(p, get(p, o, 3))
+        put_byte(p, ']')
+        return
+    }
     var who: u64 = c[0].owner[r]
     if (kd == O_MEM) {
         if (get(p, o, 4) == 1) {
@@ -3501,6 +3603,9 @@ fn int_simple(c: ptr<C>, e: u64) -> bool {
 
 // qword [rsp + disp] : la case d'une variable en mémoire
 fn slot_op(c: ptr<C>, v: u64) -> u64 {
+    if (c[0].vglob[v] != NONE) {
+        return node(c[0].p, O_MEM, 0, G_RIP, c[0].vname[v], 1, 0, 0)
+    }
     return node(c[0].p, O_MEM, 0, 4, c[0].slot[v], 1, 0, 0)
 }
 
@@ -3514,7 +3619,11 @@ fn unspill(c: ptr<C>, e: u64) -> u64 {
     if (kd == N_NAME) {
         var v: u64 = var_of(c, e)
         if (c[0].slot[v] != NONE) {
-            return node(p, I_SLOT, 0, v, c[0].slot[v], 0, 0, 0)
+            var gname: u64 = 0                 // une globale : son nom + 1 (put_expr : qword [nom])
+            if (c[0].vglob[v] != NONE) {
+                gname = c[0].vname[v] + 1
+            }
+            return node(p, I_SLOT, 0, v, c[0].slot[v], gname, 0, 0)
         }
         return e
     }
@@ -3860,6 +3969,26 @@ fn scaled_keep(c: ptr<C>, key: u64, sc: u64, idx: u64, scale: u64) {
     c[0].scr[c[0].nsc] = idx
     c[0].sct[c[0].nsc] = scale
     c[0].nsc += 1
+}
+
+// un argument va dans ce registre : une base ou un indice qui y était se rechargera (overwritten)
+fn overwritten(c: ptr<C>, r: u64) {
+    if ((c[0].itemps & (1 << r)) == 0) {
+        return
+    }
+    c[0].itemps = c[0].itemps & ((1 << r) ^ 0xFFFFFFFFFFFFFFFF)
+    release(c, r)
+    var kept: u64 = 0
+    for (var j: u64 = 0; j < c[0].nsc; j += 1) {
+        if (c[0].scr[j] != (TEMPREG | r)) {
+            c[0].sck[kept] = c[0].sck[j]
+            c[0].scs[kept] = c[0].scs[j]
+            c[0].scr[kept] = c[0].scr[j]
+            c[0].sct[kept] = c[0].sct[j]
+            kept += 1
+        }
+    }
+    c[0].nsc = kept
 }
 
 // un temporaire d'adresse, libéré à la fin de l'instruction (index_temp)
@@ -4501,7 +4630,9 @@ fn focus_once(c: ptr<C>, e: u64) {
     var n: u64 = 0
     first_reads(c, e, &order[0], &n)
     for (var j: u64 = 0; j < n; j += 1) {
-        c[0].owner[c[0].vreg[order[j]]] = order[j]
+        if (c[0].vreg[order[j]] != NONE) {     // en mémoire : aucun registre à nommer
+            c[0].owner[c[0].vreg[order[j]]] = order[j]
+        }
     }
 }
 
@@ -4708,12 +4839,13 @@ fn name_signed(c: ptr<C>, e: u64) -> bool {
 
 // un côté a[i] d'une comparaison d'entiers : l'opérande mémoire (qword sans taille) quand l'autre
 // côté est une constante ou un registre et l'élément pas étroit, sinon chargé dans t (lower_cond_sides)
-fn cond_element(c: ptr<C>, side: u64, other: u64, t: ptr<u64>) -> u64 {
+fn cond_element(c: ptr<C>, side: u64, other: u64, t: ptr<u64>, ok: ptr<u64>) -> u64 {
     var p: ptr<P> = c[0].p
     var elem: u64 = index_elem(c, side)
     c[0].xty = elem
     var mem: u64 = index_mem(c, side)
-    if (is_kind(p, other, N_IMM) || (get(p, mem, 6) == NONE && is_kind(p, other, N_NAME))) {
+    // un nom, même en mémoire (I_SLOT : une variable déversée, une globale) : s.Name pour sema
+    if (is_kind(p, other, N_IMM) || (get(p, mem, 6) == NONE && (is_kind(p, other, N_NAME) || is_kind(p, other, I_SLOT)))) {
         var op: u64 = operand(c, mem)
         if (get(p, op, 4) == 0) {
             set(p, op, 4, 1)
@@ -4721,6 +4853,7 @@ fn cond_element(c: ptr<C>, side: u64, other: u64, t: ptr<u64>) -> u64 {
         return op
     }
     t[0] = temp(c)
+    ok[0] = 1 - c[0].short
     gen_int(c, mem, t[0])
     return reg_op(p, t[0], 64)
 }
@@ -4755,6 +4888,9 @@ fn cond_jumps(c: ptr<C>, e: u64, target: u64, when: u64, text: u64, skip: u64) -
         var ur: u64 = unspill(c, rhs)
         var tl: u64 = NONE
         var tr: u64 = NONE
+        var lok: u64 = 0                       // tl, tr pris pour de bon : rendus même après un échec (lower_cond_sides)
+        var rok: u64 = 0
+        var kept_idx: u64 = 0                  // les indices d'un a[i] comparé en place : pris jusqu'au cmp
         var lop: u64 = NIL
         var rop: u64 = NIL
         var wide: u64 = 0                      // cmp prend un imm32 : une constante plus large, ou à gauche, d'abord dans un registre
@@ -4765,10 +4901,12 @@ fn cond_jumps(c: ptr<C>, e: u64, target: u64, when: u64, text: u64, skip: u64) -
             // (p7 >> p6) * x < (1 << 40) : l'expression d'abord (comparée à 0, pour son texte), puis la constante
             c[0].origin = cond_text_s(p, written_l, op, imm_node(p, 0, 0), named)
             tl = temp(c)
+            lok = 1 - c[0].short
             c[0].xty = side_type(c, lhs)
             gen_typed(c, unspill(c, x_indexed(c, lhs)), tl)
             lop = reg_op(p, tl, 64)
             tr = temp(c)
+            rok = 1 - c[0].short
             rop = imm_op(p, get(p, rhs, 2), get(p, rhs, 3))
             var ml: u64 = mark(p)
             var tn: slice<u8> = reg64(tr)
@@ -4786,29 +4924,44 @@ fn cond_jumps(c: ptr<C>, e: u64, target: u64, when: u64, text: u64, skip: u64) -
             c[0].origin = cond_text_s(p, written_l, op, written_r, named)
             if (wide == 1 && is_kind(p, lhs, N_IMM)) {
                 tl = temp(c)
+                lok = 1 - c[0].short
                 emit2(c, "mov", reg_op(p, tl, 64), operand(c, lhs))
             }
             if (is_kind(p, rhs, N_IMM) && !fits32(p, rhs)) {
                 tr = temp(c)
+                rok = 1 - c[0].short
                 emit2(c, "mov", reg_op(p, tr, 64), operand(c, rhs))
             }
-            // a[i] : comparé en place contre une constante ou un registre, sinon chargé (lower_cond_sides)
+            // un côté après l'autre (lower_cond_sides) : a[i] comparé en place contre une constante ou
+            // un nom, ses indices gardés jusqu'au cmp ; sinon chargé ; une expression : calculée dans
+            // un temporaire, au moment du test, ses indices rendus aussitôt
             if (tl == NONE && is_kind(p, lhs, N_INDEX)) {
-                lop = cond_element(c, lhs, ur, &tl)
+                lop = cond_element(c, lhs, ur, &tl, &lok)
+                if (tl == NONE) {
+                    kept_idx = kept_idx | c[0].itemps
+                    c[0].itemps = 0
+                }
             }
-            if (tr == NONE && is_kind(p, rhs, N_INDEX)) {
-                rop = cond_element(c, rhs, ul, &tr)
-            }
-            // un côté qui est une expression : calculé dans un temporaire, au moment du test
             if (tl == NONE && lop == NIL && !side_ok(p, lhs)) {
                 tl = temp(c)
+                lok = 1 - c[0].short
                 c[0].xty = side_type(c, lhs)
                 gen_typed(c, unspill(c, x_indexed(c, lhs)), tl)
+                release_index_temps(c)
+            }
+            if (tr == NONE && is_kind(p, rhs, N_INDEX)) {
+                rop = cond_element(c, rhs, ul, &tr, &rok)
+                if (tr == NONE) {
+                    kept_idx = kept_idx | c[0].itemps
+                    c[0].itemps = 0
+                }
             }
             if (tr == NONE && rop == NIL && !side_ok(p, rhs)) {
                 tr = temp(c)
+                rok = 1 - c[0].short
                 c[0].xty = side_type(c, rhs)
                 gen_typed(c, unspill(c, x_indexed(c, rhs)), tr)
+                release_index_temps(c)
             }
             if (tl != NONE) {
                 lop = reg_op(p, tl, 64)
@@ -4821,7 +4974,15 @@ fn cond_jumps(c: ptr<C>, e: u64, target: u64, when: u64, text: u64, skip: u64) -
                 rop = operand(c, ur)
             }
         }
-        if (tl == NONE && tr == NONE && is_kind(p, ul, I_SLOT) && is_kind(p, ur, I_SLOT)) {
+        var lmem: u64 = 0                      // une case mémoire de chaque côté : une variable, ou a[i] en place
+        if (is_kind(p, ul, I_SLOT) || (is_kind(p, lhs, N_INDEX) && lop != NIL && is_kind(p, lop, O_MEM))) {
+            lmem = 1
+        }
+        var rmem: u64 = 0
+        if (is_kind(p, ur, I_SLOT) || (is_kind(p, rhs, N_INDEX) && rop != NIL && is_kind(p, rop, O_MEM))) {
+            rmem = 1
+        }
+        if (tl == NONE && tr == NONE && lmem == 1 && rmem == 1) {
             // x86 compare une seule case mémoire : la première dans un registre (sema._Fn.compare)
             var ld: u64 = temp(c)
             if (c[0].short == 1) {
@@ -4833,7 +4994,11 @@ fn cond_jumps(c: ptr<C>, e: u64, target: u64, when: u64, text: u64, skip: u64) -
             put_str(p, "mov ")
             put_str(p, ldn)
             put_str(p, ", ")
-            put_expr(p, ul)
+            if (is_kind(p, lhs, N_INDEX)) {
+                put_operand(c, lop)
+            } else {
+                put_expr(p, ul)
+            }
             var ld_text: u64 = since(p, mld)
             var ld_ops: u64 = reg_op(p, ld, 64)
             set(p, ld_ops, 7, lop)
@@ -4866,12 +5031,16 @@ fn cond_jumps(c: ptr<C>, e: u64, target: u64, when: u64, text: u64, skip: u64) -
         set(p, ops, 7, rop)
         var cmp_text: u64 = since(p, m)
         var cmp: u64 = node(p, I_INSTR, get(p, e, 1), word_ref(p, "cmp"), cmp_text, ops, NONE, P_NONE)
-        if (tl != NONE) {
+        var was_short: u64 = c[0].short
+        c[0].short = 0
+        if (tl != NONE && (was_short == 0 || lok == 1)) {
             release(c, tl)
         }
-        if (tr != NONE) {
+        if (tr != NONE && (was_short == 0 || rok == 1)) {
             release(c, tr)
         }
+        c[0].short = was_short
+        c[0].itemps = c[0].itemps | kept_idx
         release_index_temps(c)
         if (c[0].short == 1) {                 // le côté n'a pas pu se calculer : ni cmp ni saut
             c[0].short = 0
@@ -5274,7 +5443,12 @@ fn lower_divide_in(c: ptr<C>, st: u64, target: u64, op: u64, a: u64, b: u64) -> 
     if (!(is_kind(p, a, N_NAME) || is_kind(p, a, N_IMM)) || !(is_kind(p, b, N_NAME) || is_kind(p, b, N_IMM))) {
         unsupported("une division sur autre chose que des variables et des constantes")
     }
-    var ty: u64 = c[0].vkind[var_of(c, target)]
+    var ty: u64 = NONE
+    if (is_kind(p, target, N_INDEX)) {         // a[i] = x / y : le type de l'élément
+        ty = index_elem(c, target)
+    } else {
+        ty = c[0].vkind[var_of(c, target)]
+    }
     c[0].xty = ty
     x_check(c, a, ty)
     x_check(c, b, ty)
@@ -5366,6 +5540,20 @@ fn lower_divide_in(c: ptr<C>, st: u64, target: u64, op: u64, a: u64, b: u64) -> 
 // target = src, le registre du résultat ; norm : ramené à la forme de son type (finish_reg)
 fn finish_reg(c: ptr<C>, target: u64, src: u64, norm: u64) {
     var p: ptr<P> = c[0].p
+    if (is_kind(p, target, N_INDEX)) {         // a[i] : rangé à son adresse, calculée maintenant
+        if (norm == 1) {
+            x_normalize(c, c[0].xty, src, 1)
+        }
+        var mem: u64 = index_mem(c, target)
+        var mop: u64 = operand(c, mem)
+        if (get(p, mem, 6) != NONE) {
+            raw2(c, "mov", mop, reg_op(p, src, int_bits(p, get(p, mem, 6))))
+        } else {
+            set(p, mop, 4, 1)
+            raw2(c, "mov", mop, reg_op(p, src, 64))
+        }
+        return
+    }
     var tv: u64 = var_of(c, target)
     if (c[0].slot[tv] != NONE) {
         if (norm == 1) {
@@ -5711,6 +5899,9 @@ fn lower_call_in(c: ptr<C>, st: u64, call: u64, tv: u64) -> u64 {
         if (k != NONE) {
             ga[0].done[k] = 1
             left -= 1
+            if (get(p, pa[k], 0) != N_INDEX) {  // a[i] seul lit son adresse, puis écrit d
+                overwritten(c, ga[0].pd[k])
+            }
             var d: u64 = 1 << ga[0].pd[k]
             var mine: u64 = 0
             if ((c[0].temps & d) == 0) {
@@ -5724,6 +5915,7 @@ fn lower_call_in(c: ptr<C>, st: u64, call: u64, tv: u64) -> u64 {
             if (c[0].short == 1) {
                 break
             }
+            overwritten(c, ga[0].pd[k])
             c[0].temps = c[0].temps | d        // chargé : aucun temporaire ne le prend
             ga[0].loaded = ga[0].loaded | d
             continue
@@ -5768,6 +5960,7 @@ fn lower_call_in(c: ptr<C>, st: u64, call: u64, tv: u64) -> u64 {
         c[0].out = append(p, c[0].out, ci)
     }
     c[0].temps = c[0].temps & (ga[0].loaded ^ 0xFFFFFFFFFFFFFFFF)
+    release_index_temps(c)                     // avant le résultat (le finally de lower_call)
     c[0].spare = 0
     if (c[0].short == 1 || tv == NONE) {
         return c[0].out
@@ -5816,6 +6009,7 @@ fn flush_args(c: ptr<C>, g: ptr<A>) {
             kept += 1
             continue
         }
+        overwritten(c, d)
         emit2(c, "mov", reg_op(p, d, 64), reg_op(p, tmp, 64))
         release(c, tmp)
         c[0].temps = c[0].temps | (1 << d)
@@ -6380,6 +6574,15 @@ fn dump_operand(p: ptr<P>, w: ptr<Writer>, o: u64) {
                 write_str(w, "\"byte\"")
             }
         }
+    } else if (get(p, o, 2) == G_RIP) {       // (MemOp "rip" nil size="qword" symbol="nom")
+        write_str(w, "(MemOp \"rip\" nil")
+        if (get(p, o, 4) == 1) {
+            write_str(w, " size=\"qword\"")
+        } else if (get(p, o, 4) == 3) {
+            write_str(w, " size=\"dword\"")
+        }
+        write_str(w, " symbol=")
+        quoted_ref(p, w, get(p, o, 3))
     } else {
         write_str(w, "(MemOp ")
         var base: slice<u8> = reg64(get(p, o, 2))
@@ -6898,6 +7101,7 @@ fn lower_function(p: ptr<P>, m: ptr<M>, me: u64, w: ptr<Writer>, shown: u64, deb
     }
     var body: u64 = get(p, f, 5)              // déjà récrit (prepare)
     collect(c, body)
+    globals_used(c, body)
     vec_init(u64, &c[0].calls)
     vec_init(u64, &c[0].divs)
     vec_init(u64, &c[0].turns)
@@ -6948,6 +7152,11 @@ fn lower_function(p: ptr<P>, m: ptr<M>, me: u64, w: ptr<Writer>, shown: u64, deb
     }
     usage(c, body, 1)
     if (m[0].a64 == 1) {
+        for (var gv: u64 = 0; gv < c[0].nv; gv += 1) {
+            if (c[0].vglob[gv] != NONE) {
+                unsupported("une globale modifiable lue ou écrite (aarch64)")
+            }
+        }
         if (shown == 1) {
             a_function(c, w)
         }
@@ -7066,7 +7275,7 @@ fn lower_function(p: ptr<P>, m: ptr<M>, me: u64, w: ptr<Writer>, shown: u64, deb
     var byd: [u64; 64]                         // par déplacement croissant (sema._frame)
     var nslot: u64 = 0
     for (var v: u64 = 0; v < c[0].nv; v += 1) {
-        if (c[0].slot[v] != NONE) {
+        if (c[0].slot[v] != NONE && c[0].vglob[v] == NONE) {
             var j: u64 = nslot
             var key: u64 = c[0].slot[v] ^ 0x8000000000000000
             while (j > 0 && (c[0].slot[byd[j - 1]] ^ 0x8000000000000000) > key) {
@@ -7121,6 +7330,12 @@ fn prepare(p: ptr<P>, m: ptr<M>, j: u64, f: u64) {
     while (pk != NIL) {
         kind_add(&hs, get(p, pk, 2), get(p, pk, 3))
         pk = get(p, pk, 7)
+    }
+    var gs: slice<u64> = vec_slice(u64, &p[0].globals)
+    for (var g: u64 = 0; g < gs.len; g += 1) {
+        if (mutable_global(p, gs[g])) {
+            kind_add(&hs, get(p, gs[g], 2), get(p, gs[g], 3))
+        }
     }
     kinds_collect(p, &hs, body)
     body = hoist_block(p, &hs, body)
