@@ -8418,7 +8418,9 @@ Les boucles `for (init; c; pas)` deviennent `init ; if (c) { do { corps ; pas } 
 pas au latch (là où va `continue`), comme `comptime` ; `while (1)` boucle par un `jmp` (ou un `b`)
 sans condition ; les `@expect` d'une boucle restent sur son `IrLoop`, et `@data` ne change rien.
 Une `const` entière est remplacée par son nombre ; les globales s'écrivent après les fonctions, la
-taille `[T; N]` comptée. Une globale modifiable lue ou écrite dans une fonction est encore refusée.
+taille `[T; N]` comptée. Sur x86-64, une globale `u64` ou `i64` modifiable se lit et s'écrit en
+place (`qword [nom]`, `[rip + nom]`), comme une variable déversée, sans jamais prendre de registre ;
+sur aarch64, elle est encore refusée.
 
 Premier jalon : tous les entiers et les pointeurs `p[i]`, sur x86-64 et aarch64. Le reste est
 refusé (`ir : ...`, code 3), jamais abaissé autrement.
