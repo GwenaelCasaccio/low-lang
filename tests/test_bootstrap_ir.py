@@ -1,8 +1,8 @@
 """The semantic analysis of cpu-lang written in cpu-lang 0 (bootstrap/ir.cl, #251): the IR of
 `cpu-lang ir`, byte for byte. First milestone: functions on integers (u8..u64, i8..i64, conversions;
 parameters, variables, + - * / % & | ^ << >>, if / else, while, break, continue, return, calls to the
-module's functions), on x86-64 and on aarch64 (`--target aarch64`); anything else is refused (exit
-code 3), never lowered differently."""
+module's functions), on x86-64 and on aarch64 (`--target aarch64`); pointers p[i] on x86-64; anything
+else is refused (exit code 3), never lowered differently."""
 
 from __future__ import annotations
 
@@ -19,6 +19,8 @@ from cpu_lang.target import AARCH64, X86_64
 
 ROOT = Path(__file__).parent.parent
 FILES = sorted((ROOT / "tests" / "data" / "bootstrap" / "ir").glob("*.cl"))
+# x86-64: the same files, and its own (p[i], not yet on aarch64)
+X86_FILES = FILES + sorted((ROOT / "tests" / "data" / "bootstrap" / "ir" / "x86_64").glob("*.cl"))
 # aarch64: the same files, and its own
 A64_FILES = FILES + sorted((ROOT / "tests" / "data" / "bootstrap" / "ir" / "aarch64").glob("*.cl"))
 needs_cc = pytest.mark.skipif(shutil.which("cc") is None, reason="cc absent")
@@ -74,9 +76,13 @@ def test_the_ir_in_cpu_lang_is_python_s(tmp_path: Path, target: str) -> None:
     at the entry), shifts of a narrow integer, signed divisions by a constant, signed comparisons,
     conversions, a 32-bit rotation by a variable; signed.cl: idiv after cdq / cqo, signed divisions by
     a power of two or a magic number, rotations by a variable (rol r, cl, rcx kept for the count, the
-    count itself rotated), signed conditions (jl...), narrow variables on the stack."""
+    count itself rotated), signed conditions (jl...), narrow variables on the stack; x86_64/pointers.cl:
+    p[i] read and written ([p + i*8 + 16], movzx / movsx / movsxd of a narrow element, its low view
+    stored), affine indices (3*i by lea, 6*i by imul, i + j summed into a temporary, constants in the
+    displacement), an element compared in place (cmp qword [p + i*8], 0), compound stores (add [m], r),
+    a copy that dies used as an index, calls in an index or a stored value."""
     runner = _build(tmp_path, target)
-    for path in FILES:
+    for path in X86_FILES:
         got = subprocess.run([*runner, str(path)], capture_output=True, check=False, timeout=60)
         assert got.returncode == 0, (path.name, got.stderr)
         assert got.stdout.decode() == _want(path), path.name
