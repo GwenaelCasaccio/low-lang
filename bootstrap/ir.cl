@@ -13,8 +13,8 @@
 // Premier jalon : des fonctions sur des u64 : paramètres, variables, + - * / % & | ^ << >>,
 // if / else, while, break, continue, return, les appels aux fonctions du module ; sur x86-64
 // (sema, exprs.Lowerer) et sur aarch64 (aarch64.lower, homes.assign) ; tous les entiers
-// (u8..u64, i8..i64) et leurs conversions, sur les deux cibles ; les pointeurs p[i] sur x86-64
-// (exprs.Lowerer.index_mem : indices affines, éléments étroits, comparés en place).
+// (u8..u64, i8..i64) et leurs conversions, et les pointeurs p[i], sur les deux cibles
+// (exprs.Lowerer.index_mem : indices affines, éléments étroits, comparés en place ; aarch64.address).
 
 import std.alloc
 import std.array
@@ -6924,6 +6924,26 @@ fn a_put_operand(p: ptr<P>, o: u64) {
         put_signed(p, get(p, o, 2), get(p, o, 3))
     } else if (kd == O_LABEL) {
         put_ref(p, get(p, o, 2))
+    } else if (get(p, o, 6) != 0) {            // [x8, x6, lsl #3], [x8, x9], [x8, #2]
+        put_byte(p, '[')
+        a_put_operand(p, reg_op(p, get(p, o, 2), 64))
+        if (get(p, o, 5) != NONE) {
+            put_str(p, ", ")
+            a_put_operand(p, reg_op(p, get(p, o, 5), 64))
+            var sc: u64 = get(p, o, 6)
+            if (sc > 1) {
+                put_str(p, ", lsl #")
+                var lg: u64 = 0
+                while ((1 << lg) < sc) {
+                    lg += 1
+                }
+                put_number(p, lg)
+            }
+        } else if (get(p, o, 3) != 0) {
+            put_str(p, ", #")
+            put_signed(p, get(p, o, 3), get(p, o, 3) >> 63)
+        }
+        put_byte(p, ']')
     } else {
         put_byte(p, '[')
         a_put_operand(p, reg_op(p, get(p, o, 2), 64))
@@ -7215,6 +7235,9 @@ fn a_need(c: ptr<C>, e: u64) -> u64 {
         }
         return most
     }
+    if (kd == N_INDEX) {
+        return 1 + a_need(c, get(p, e, 4))
+    }
     return 1
 }
 
@@ -7281,6 +7304,11 @@ fn a_value(c: ptr<C>, e: u64, t0: u64, dest: u64) -> u64 {
     }
     if (kd == N_CONVERT) {
         return a_convert(c, get(p, e, 2), get(p, e, 4), dest)
+    }
+    if (kd == N_INDEX) {
+        var ri: u64 = a_dest(c, dest)
+        a_load(c, e, ri)
+        return a_val(ri, dest)
     }
     if (kd == N_FNCALL) {                      // le résultat arrive dans x0
         a_call(c, e)
@@ -7903,6 +7931,9 @@ fn a_type(c: ptr<C>, e: u64) -> u64 {
     if (kd == N_CONVERT) {
         return get(p, e, 2)
     }
+    if (kd == N_INDEX) {
+        return index_elem(c, e)
+    }
     if (kd == N_FNCALL) {
         var f: u64 = fn_node(p, c[0].m, get(p, e, 2))
         if (f == NIL) {
@@ -7932,7 +7963,7 @@ fn a_type(c: ptr<C>, e: u64) -> u64 {
 fn a_check(c: ptr<C>, e: u64, t: u64) {
     var p: ptr<P> = c[0].p
     var kd: u64 = get(p, e, 0)
-    if (kd != N_NAME && kd != N_CONVERT && kd != N_FNCALL) {
+    if (kd != N_NAME && kd != N_CONVERT && kd != N_FNCALL && kd != N_INDEX) {
         return
     }
     var src: u64 = a_type(c, e)
@@ -8265,6 +8296,91 @@ fn a_stmt_text(p: ptr<P>, st: u64) -> u64 {
     return since(p, m)
 }
 
+// l'adresse de p[i] (aarch64.address) : [base, #k] pour une constante, sinon [base, i, lsl #k] ;
+// held[0], held[1] : la base et l'indice, à rendre après l'accès
+fn a_address(c: ptr<C>, idx: u64, held: ptr<u64>) -> u64 {
+    var p: ptr<P> = c[0].p
+    var size: u64 = int_bits(p, index_elem(c, idx)) / 8
+    var bn: u64 = node(p, N_NAME, get(p, idx, 1), get(p, idx, 2), 0, 0, 0, 0)
+    var base: u64 = a_value(c, bn, a_u64(c), NONE)
+    held[0] = base
+    held[1] = A_ZR
+    var ix: u64 = get(p, idx, 4)
+    if (is_kind(p, ix, N_IMM)) {
+        var v: u64 = get(p, ix, 2)
+        if (get(p, ix, 3) != 0) {
+            v = 0 - v
+        }
+        var disp: u64 = v * size
+        if ((disp >> 63) == 0 && disp < 4096 * size && disp % size == 0) {
+            return node(p, O_MEM, 0, base & 0xFFFF, disp, 0, NONE, 1)
+        }
+        var k: u64 = a_value(c, imm_node(p, disp, disp >> 63), a_u64(c), NONE)
+        held[1] = k
+        return node(p, O_MEM, 0, base & 0xFFFF, 0, 0, k & 0xFFFF, 1)
+    }
+    var i: u64 = a_value(c, ix, a_u64(c), NONE)
+    held[1] = i
+    return node(p, O_MEM, 0, base & 0xFFFF, 0, 0, i & 0xFFFF, size)
+}
+
+// p[i] dans dest, étendu à 64 bits par la lecture elle-même (aarch64.load)
+fn a_load(c: ptr<C>, idx: u64, dest: u64) {
+    var p: ptr<P> = c[0].p
+    var t: u64 = index_elem(c, idx)
+    var held: [u64; 2]
+    var at: u64 = a_address(c, idx, &held[0])
+    var size: u64 = int_bits(p, t) / 8
+    var sgn: bool = a_signed(c, t)
+    if (size == 8) {
+        a_emit2(c, "ldr", a_reg(c, dest), at)
+    } else if (size == 4 && !sgn) {
+        a_emit2(c, "ldr", reg_op(p, dest, 32), at)   // u32 : une lecture de 32 bits vide le haut
+    } else {
+        var mn: slice<u8> = "ldrb"
+        if (size == 1 && sgn) {
+            mn = "ldrsb"
+        } else if (size == 2 && !sgn) {
+            mn = "ldrh"
+        } else if (size == 2) {
+            mn = "ldrsh"
+        } else if (size == 4) {
+            mn = "ldrsw"
+        }
+        if (sgn) {
+            a_emit2(c, mn, a_reg(c, dest), at)
+        } else {
+            a_emit2(c, mn, reg_op(p, dest, 32), at)
+        }
+    }
+    a_release(c, held[0])
+    a_release(c, held[1])
+}
+
+// p[i] = e : la valeur, puis l'adresse, str / strb / strh (aarch64.store_index)
+fn a_store_index(c: ptr<C>, idx: u64, e: u64) {
+    var p: ptr<P> = c[0].p
+    var t: u64 = index_elem(c, idx)
+    var v: u64 = a_value(c, e, t, NONE)
+    var held: [u64; 2]
+    var at: u64 = a_address(c, idx, &held[0])
+    var size: u64 = int_bits(p, t) / 8
+    if (size == 8) {
+        a_emit2(c, "str", a_reg(c, v & 0xFFFF), at)
+    } else {
+        var mn: slice<u8> = "str"
+        if (size == 1) {
+            mn = "strb"
+        } else if (size == 2) {
+            mn = "strh"
+        }
+        a_emit2(c, mn, reg_op(p, v & 0xFFFF, 32), at)
+    }
+    a_release(c, v)
+    a_release(c, held[0])
+    a_release(c, held[1])
+}
+
 fn a_store(c: ptr<C>, v: u64, e: u64) {
     var t: u64 = c[0].vkind[v]
     var home: u64 = c[0].vreg[v]
@@ -8306,11 +8422,19 @@ fn a_statement(c: ptr<C>, st: u64) {
         }
     } else if (kd == N_ASSIGN) {
         var target: u64 = get(p, st, 4)
+        var aop: slice<u8> = text_of(p, get(p, st, 2))
+        if (is_kind(p, target, N_INDEX)) {    // p[i] = e, p[i] op= e (store_index)
+            if (aop.len == 0) {
+                a_store_index(c, target, get(p, st, 5))
+            } else {
+                a_store_index(c, target, node(p, N_BINOP, get(p, st, 1), get(p, st, 2), 0, target, get(p, st, 5), 0))
+            }
+            return
+        }
         if (!is_kind(p, target, N_NAME)) {
             unsupported("une affectation hors du premier jalon")
         }
         var v: u64 = vindex(c, get(p, target, 2))
-        var aop: slice<u8> = text_of(p, get(p, st, 2))
         if (aop.len == 0) {
             a_store(c, v, get(p, st, 5))
         } else {
