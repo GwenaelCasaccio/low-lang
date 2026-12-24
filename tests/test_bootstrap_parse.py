@@ -37,6 +37,7 @@ BEYOND = [
         "asm.cl",
         "flow.cl",
         "rest.cl",
+        "last.cl",
     )
 ]
 needs_cc = pytest.mark.skipif(shutil.which("cc") is None, reason="cc absent")
@@ -83,6 +84,8 @@ def test_the_parser_in_cpu_lang_gives_the_same_tree(tmp_path: Path, target: str)
     for (x in g());
     rest.cl: comptime N: u64 struct params (numbers), Chan<u64, 1024, 1>, schedule, noalias, i: { i < n }
     (a u64), return tail f(x), for (&o, x, y) in zip;
+    last.cl: float globals, @copy, for i in 0..n, unroll = 4, stack { }, -746.0, barrier(..) @tree(k, id),
+    slice<u64, n> (length), -> r: { r < n }, while (var x = f());
     std/file.cl: @safety(ptr), ?ptr<u8>, unsafe { s } on
     one line (read before the grammar: first in unsafe_blocks). edges.cl: (x + 1) < y, else if,
     x >> 3 << 1, >>=, signed, q[1].b[2], s[x..],

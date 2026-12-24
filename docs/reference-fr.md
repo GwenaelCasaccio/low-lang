@@ -8282,7 +8282,9 @@ Les réductions (`s = sum(i in 0..n) e`), `overflow(wrap) { }`, `bounds(check) {
 `select(c, x, y)`, les instructions, les étiquettes et les opérandes mémoire `[a + i*8]` sont lus aussi.
 De même pour les closures, les paramètres raffinés, `async`/`await`, `gen`/`yield`,
 `@vectorize`, les tableaux `on stack`, `comptime assert`, `labels` et `goto`.
-Ainsi que `schedule`, `noalias`, `return tail` et les génériques à valeurs (`Chan<u64, 1024, 1>`).
+Ainsi que `schedule`, `noalias`, `return tail`, les génériques à valeurs (`Chan<u64, 1024, 1>`),
+`@copy`, `stack { }`, `@threaded`, `barrier(...) @tree`, `slice<T, n>`, `-> r: { ... }` et
+`while (var x = f())`.
 
 Ses erreurs s'écrivent comme celles du parser Python : `FICHIER:L:C: erreur: syntaxe invalide
 près de '...'`, avec le contexte de lark (quarante caractères de chaque côté sur la ligne, un
