@@ -705,3 +705,73 @@ fn main() -> i32 {
     asm = codegen.generate(compile_ok(source), "t.cl")
     body = asm[asm.index("\nat:") : asm.index("\nmain:")]
     assert "sub" in body and body.count("cmp") >= 2, body
+
+
+PARTITION = """fn part(a: ptr<u64> { a.len >= n }, n: u64) -> u64 {
+    var pivot: u64 = a[0]
+    var edge: u64 = 1
+    var i: u64 = 1
+    while (i < n) {
+        var x: u64 = a[i]
+        var y: u64 = a[edge]
+        a[edge] = x
+        a[i] = y
+        var c: bool = x < pivot
+        STEP
+        i += 1
+    }
+    edge -= 1
+    return a[edge]
+}
+"""
+
+
+def test_a_counter_that_steps_at_most_as_fast_stays_below() -> None:
+    """#696: edge += 0 or 1, i += 1 a turn, edge <= i on entry: edge <= i at each test and after
+    the loop; edge >= 1 too, so `edge -= 1` keeps edge - 1 < i <= n."""
+    f = parser.parse(PARTITION.replace("STEP", "edge += u64(c)"), bounds_check=True).functions[0]
+    assert f.sites[0][1:] == ("a.block[0]", "gardée : hors d’une boucle sur la tranche")  # n >= 1 past it
+    assert not any(w.startswith("gardée") for _, _, w in f.sites[1:]), f.sites
+
+
+@pytest.mark.parametrize(
+    "step", ["edge += 2", "if (c) {\n            edge += 1\n        }"], ids=["faster", "in an if"]
+)
+def test_no_counter_invariant_otherwise(step: str) -> None:
+    f = parser.parse(PARTITION.replace("STEP", step), bounds_check=True).functions[0]
+    assert any(e == "a.block[edge]" and w.startswith("gardée") for _, e, w in f.sites), f.sites
+
+
+def test_a_lowered_counter_stays_below_its_start() -> None:
+    """#696: `if (start > 0) { start -= 1 }`, start = n / 2: start <= n (no wrap: start > 0)."""
+    source = """fn hs(a: ptr<u64> { a.len >= n }, n: u64) {
+    var start: u64 = n / 2
+    var end: u64 = n
+    while (end > 1) {
+        var x: u64
+        if (start > 0) {
+            start -= 1
+            x = a[start]
+        } else {
+            end -= 1
+            x = a[end]
+        }
+        a[0] = x
+    }
+}
+"""
+    f = parser.parse(source, bounds_check=True).functions[0]
+    said = {e: w for _, e, w in f.sites}
+    assert said["a.block[start]"].startswith("R5") and said["a.block[end]"].startswith("R5"), f.sites
+
+
+def test_past_a_tested_access_its_index_is_below() -> None:
+    """#696: a[k] tested (bounds(check)): k < a.len for what follows, until k is written."""
+    source = """@bounds(check)
+fn two(a: slice<u64>, k: u64) -> u64 {
+    var x: u64 = a[k]
+    return x + a[k]
+}
+"""
+    sites = [w for _, _, w in parser.parse(source).functions[0].sites]
+    assert sites[0].startswith("gardée") and sites[1].startswith("R5"), sites

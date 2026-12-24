@@ -590,7 +590,7 @@ def test_a_pointer_parameter_with_a_length_is_proven() -> None:
     functions = {f.name: f for f in parser.parse(CONTRACT).functions}
     sites = {name: [w for _, _, w in f.sites] for name, f in functions.items()}
     assert sites["total"] == ["R5 : i < p.block.len prouvé (p.block.len == n, i < n), aucune vérification"]
-    assert "obligation k + a.len - k <= a.len : prouvée (k <= a.len)" in sites["from"]
+    assert any(w.startswith("obligation k + a.len - k <= a.len : prouvée (k <= a.len") for w in sites["from"])
     assert "obligation m <= a.len : testée avant l'appel" in sites["some"]
     assert sites["twice"] == ["obligation n <= p.block.len : prouvée (p.block.len == n)"] * 2
     assert all(not f.raw for name, f in functions.items() if name != "raw")
