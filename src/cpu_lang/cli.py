@@ -23,6 +23,7 @@ from cpu_lang import (
     codegen,
     equivalence,
     expand,
+    irdump,
     lexemes,
     mca,
     nolibc,
@@ -388,6 +389,14 @@ def ast_cmd(file: FileArg) -> None:
         typer.echo(f"{file}:{e.line}:{e.column}: erreur: {e.message}")
         raise typer.Exit(1) from e
     typer.echo(astdump.dump(module), nl=False)
+
+
+@app.command("ir")
+def ir_cmd(file: FileArg, target: TargetOpt = None) -> None:
+    """L'IR dont l'assembleur est écrit, une ligne par fonction puis par globale (S-expressions) :
+    le format que le compilateur auto-hébergé doit donner octet pour octet (#251)."""
+    program, _ = _load(file, None, target)
+    typer.echo(irdump.dump(program), nl=False)
 
 
 @app.command("subset")
