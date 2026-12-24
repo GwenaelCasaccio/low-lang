@@ -361,6 +361,8 @@ class _Raw:
                 self.seen.append((line, str(node)))
             case s.Convert(kind, arg) if kind.startswith("ptr") and not _zero(arg) and not self.address(arg):
                 self.seen.append((line, str(node)))
+            case s.Convert(kind, arg) if self.widened(kind, arg):  # ptr<u64>(p), p: ptr<u8>: p[0] reads 8 bytes
+                self.seen.append((line, str(node)))
         for x in pointers._parts(node):
             self.visit(x, line)
 
@@ -374,10 +376,35 @@ class _Raw:
         kind = self.types.kind(e) or ""
         return kind.startswith("ptr<") and kind.endswith(">")
 
+    def widened(self, kind: str, arg: object) -> bool:
+        """`ptr<U>(p)`, p a ptr<T>, U larger than T (or either of unknown size): q[0] reads past what p
+        points to. Same size (f32 as i32) or smaller (u64 as u8): the same bytes, or fewer (#696)."""
+        were = self.types.kind(arg) or ""
+        if not (kind.startswith("ptr<") and were.startswith("ptr<") and kind.endswith(">") and were.endswith(">")):
+            return False
+        new, old = _size(kind[4:-1]), _size(were[4:-1])
+        if new == 1:  # bytes: never past what p points to
+            return False
+        return kind != were and (new is None or old is None or new > old)
+
     def address(self, e: object) -> bool:
         """Whether e is already an address (a pointer read otherwise is not a new address)."""
         kind = self.types.kind(e) or ""
         return kind == "ptr" or kind.startswith(("ptr<", "slice<", "[", "?ptr")) or isinstance(e, (s.Ref, s.StrLit))
+
+
+_LANES = re.compile(r"([iuf](?:8|16|32|64))x(\d+)")
+
+
+def _size(kind: str) -> int | None:
+    """The size of an element type: a number, a vector, a struct laid out (exprs.ELEM_SIZE); None
+    when unknown."""
+    from cpu_lang.exprs import ELEM_SIZE  # noqa: PLC0415
+
+    if (m := _LANES.fullmatch(kind)) is not None:
+        lane = ELEM_SIZE.get(m.group(1))
+        return None if lane is None else lane * int(m.group(2))
+    return ELEM_SIZE.get(kind)
 
 
 def _zero(e: object) -> bool:

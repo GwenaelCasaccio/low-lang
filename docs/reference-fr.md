@@ -4046,7 +4046,8 @@ une fonction raffinée prise par son adresse (ses appels indirects ne seraient p
 le résultat raffiné d'un `extern` sans `@trusted` (voir « Contrats des appels externes ») ;
 une obligation non prouvée dans la
 condition d'une boucle (le test avant l'appel ne la couvrirait qu'une fois) ou dont un côté
-est une expression (le test pourrait déborder : range l'argument dans une variable).
+est une expression (le test pourrait déborder : range l'argument dans une variable), sauf
+`k + n <= m` (atomes), testé `n <= m` puis `k <= m - n`, sans débordement (#696).
 
 ### Opérations brutes sur pointeur : `unsafe { }`, `@unsafe`, `@safety(ptr)`
 
@@ -4058,7 +4059,11 @@ rien (#696, étape 1) :
   compté : il est aussi sûr que `p` ;
 - `&p[k]`, une adresse à n'importe quelle distance de `p` ;
 - `ptr<T>(e)` à partir d'un nombre (`ptr<u64>(u64(p) + 8 * i)`) ; `ptr<T>(0)`, le pointeur nul,
-  et `ptr<u8>(p)`, la même adresse lue autrement, ne sont pas comptés.
+  n'est pas compté ;
+- `ptr<U>(p)`, `p` un `ptr<T>`, `U` plus grand que `T` (ou de taille inconnue) : `q[0]` lit
+  au-delà de ce que `p` désigne (`ptr<u64>(p)`, `p: ptr<u8>`). Vers une taille égale
+  (`ptr<i32>(f)`, `f: ptr<f32>`) ou plus petite (`ptr<u8>(w)`), les mêmes octets ou moins :
+  pas compté (#696).
 
 `unsafe { ... }` dit qu'elles sont écrites exprès dans le bloc, `@unsafe` devant `fn` dans
 toute la fonction. Le code ne change pas : les instructions du bloc restent où elles sont, sans
@@ -8294,6 +8299,7 @@ src/cpu_lang/
   `k <= a.len - n`) (#696)
 - [x] Contrats sur `_heapsort`, `_partition`, `_partition_equal` de std.sort : accès testés
   sous `bounds(check)` ; les prouver demande des invariants de boucle (`edge <= i`) (#696)
+- [x] `ptr<U>(p)` qui élargit l'élément (`ptr<u64>` d'un `ptr<u8>`) est une opération brute (#696)
 - [x] `@unsafe` contagieux (un appel est une opération brute), `@trusted("raison")` : opérations
   brutes admises, raison listée par `check` (#696)
 - [x] Sous-tranches `a[lo..hi]` vérifiées sous `bounds(check)` : `hi <= a.len` et `lo <= hi`, prouvés

@@ -401,7 +401,7 @@ fn _float_lead(x: u64) -> u64 for aarch64 {
 
 @inline
 fn _float_load(p: ptr<u8>) -> u64 {
-    var o: ptr<u64> = ptr<u64>(p)
+    unsafe { var o: ptr<u64> = ptr<u64>(p) }
     return o[0]
 }
 
@@ -1209,7 +1209,7 @@ fn _float_place(out: ptr<u8>, neg: u64, n: u64, e: i64, first: u64, mid: u64, la
     if (u64(e) < 7) {                                            // le point dans les 8 premiers octets
         var w: u64 = first | (mid << 8)
         var keep: u64 = (u64(256) << (u64(e) * 8)) - 1
-        var o: ptr<u64> = ptr<u64>(out)
+        unsafe { var o: ptr<u64> = ptr<u64>(out) }
         var before: u64 = w & keep
         o[0] = before | ((w ^ before) << 8) | ((keep + 1) * 46)
         unsafe { o[1] = (mid >> 48) | (last << 16) }
@@ -1242,7 +1242,7 @@ fn _float_layout_far(out: ptr<u8>, neg: u64, n: u64, e: i64, mid: u64, last: u64
     if (u64(e + 4) < 4) {                                        // 0.0001 et plus
         var first: u8 = out[0]
         var whole: u64 = u64(1 - e)
-        o = ptr<u64>(out)
+        unsafe { o = ptr<u64>(out) }
         o[0] = _NUM_ZEROS - 512                                  // "0.000000"
         unsafe { out = &out[whole] }
         out[0] = first

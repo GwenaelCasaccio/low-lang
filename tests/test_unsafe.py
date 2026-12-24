@@ -661,3 +661,17 @@ def test_check_prove_counts_what_bounds_check_proves(tmp_path: Path) -> None:
     assert "scan : 1 prouvé(s), 0 testé(s)" in result.output  # R6: a[i] once i < a.len holds
     assert "hope : pas sous bounds(check), bounds(check) : a[i] dans la condition d'une boucle" in result.output
     assert "prouvés : 2 sur 3 (66 %) ; testés : 1 ; opérations brutes : 0 ; 1 fonction(s) à part" in result.output
+
+
+def test_a_widening_pointer_cast_is_raw() -> None:
+    """#696: `ptr<u64>(p)`, p a ptr<u8>: q[0] reads 8 bytes where p points to 1. A cast to the same
+    size (f32 as i32) or to bytes reads no more: not raw."""
+    source = """fn casts(p: ptr<u8>, f: ptr<f32>, w: ptr<u64>) -> u64 {
+    var q: ptr<u64> = ptr<u64>(p)
+    var i: ptr<i32> = ptr<i32>(f)
+    var b: ptr<u8> = ptr<u8>(w)
+    var h: ptr<u32> = ptr<u32>(w)
+    return q[0] + u64(i[0]) + u64(b[0]) + u64(h[0])
+}
+"""
+    assert [(line, t) for line, t, _ in _raw(source, "casts")] == [(2, "ptr<u64>(p)")]

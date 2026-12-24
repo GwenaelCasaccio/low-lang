@@ -66,17 +66,17 @@ fn alloc_u8(n: u64) -> ptr<u8> {
 
 fn alloc_u64(n: u64) -> ptr<u64> {
     var p: ptr<u8> = _alloc64(n, 8)
-    return ptr<u64>(p)
+    unsafe { return ptr<u64>(p) }
 }
 
 fn alloc_f32(n: u64) -> ptr<f32> {
     var p: ptr<u8> = _alloc64(n, 4)
-    return ptr<f32>(p)
+    unsafe { return ptr<f32>(p) }
 }
 
 fn alloc_f64(n: u64) -> ptr<f64> {
     var p: ptr<u8> = _alloc64(n, 8)
-    return ptr<f64>(p)
+    unsafe { return ptr<f64>(p) }
 }
 
 // --- tests : `cpu-lang test src/cpu_lang/lib/std/libc.cl` (exécutés sur la machine) ----------

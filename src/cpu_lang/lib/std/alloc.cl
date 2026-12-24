@@ -91,7 +91,7 @@ fn heap_init_in(h: ptr<Heap>, mem: ptr<u8>, bytes: u64) -> bool {
         h[0].end = 0
         return 0
     }
-    var heads: ptr<u64> = ptr<u64>(mem)
+    unsafe { var heads: ptr<u64> = ptr<u64>(mem) }
     var c: u64 = 0
     while (c < HEAP_CLASSES) {
         unsafe { heads[c] = 0 }
@@ -312,7 +312,7 @@ fn dealloc(comptime T: type, h: ptr<Heap>, p: ptr<T>, n: u64) {
     }
     var c: u64 = heap_class(n * size_of(T))
     var heads: ptr<u64> = h[0].heads
-    var block: ptr<u64> = ptr<u64>(p)
+    unsafe { var block: ptr<u64> = ptr<u64>(p) }
     unsafe { block[0] = heads[c] }
     unsafe { heads[c] = u64(p) }
     comptime if (CL_TESTING == 1) {

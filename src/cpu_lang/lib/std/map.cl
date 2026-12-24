@@ -351,7 +351,7 @@ fn _map_move(comptime K: Hash, comptime V: type, m: ptr<Map<K, V>>, h: ptr<Heap>
         return 0
     }
     var block: ptr<u8> = o.Some
-    var slots: ptr<MapSlot<K, V>> = ptr<MapSlot<K, V>>(block)
+    unsafe { var slots: ptr<MapSlot<K, V>> = ptr<MapSlot<K, V>>(block) }
     unsafe { var ctrl: ptr<u8> = &block[cap * size_of(MapSlot<K, V>)] }
     fill(u8, ctrl, 128, cap)
     unsafe { var over: ptr<u8> = &ctrl[cap] }
@@ -523,7 +523,7 @@ const _SLOTS: [u64; 128] = [
 fn _posed(m: ptr<Map<u64, u64>>) {
     m[0].ctrl = ptr<u8>(&_CTRL[0])
     m[0].over = ptr<u8>(&_OVER[0])
-    m[0].slots = ptr<MapSlot<u64, u64>>(&_SLOTS[0])
+    unsafe { m[0].slots = ptr<MapSlot<u64, u64>>(&_SLOTS[0]) }
     m[0].mask = 3
     m[0].len = 50
     m[0].left = 6

@@ -66,14 +66,14 @@ fn _num_low_zero_bytes(m: u64) -> u64 for aarch64 {
 fn _num_write_head(out: ptr<u8>, x: u64) -> u64 {
     var d: u64 = _num_digits8(x)
     var skip: u64 = _num_low_zero_bytes(d | 9223372036854775808)     // 0 : un chiffre, le dernier
-    var o: ptr<u64> = ptr<u64>(out)
+    unsafe { var o: ptr<u64> = ptr<u64>(out) }
     o[0] = (d + _NUM_ZEROS) >> (skip * 8)
     return 8 - skip
 }
 
 @inline
 fn _num_write_8(out: ptr<u8>, x: u64) {
-    var o: ptr<u64> = ptr<u64>(out)
+    unsafe { var o: ptr<u64> = ptr<u64>(out) }
     o[0] = _num_digits8(x) + _NUM_ZEROS
 }
 
@@ -119,11 +119,11 @@ fn num_write_i64(out: ptr<u8>, x: i64) -> u64 {
 fn _num_word(p: ptr<u8>, left: u64) -> u64 {
     var v: u64
     if (left >= 8) {
-        var w: ptr<u64> = ptr<u64>(p)
+        unsafe { var w: ptr<u64> = ptr<u64>(p) }
         v = w[0]
     } else {
         if (left >= 4) {
-            var a: ptr<u32> = ptr<u32>(p)
+            unsafe { var a: ptr<u32> = ptr<u32>(p) }
             unsafe { var b: ptr<u32> = ptr<u32>(&p[left - 4]) }
             v = u64(a[0]) | (u64(b[0]) << ((left - 4) * 8))
         } else {
