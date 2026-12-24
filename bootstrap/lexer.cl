@@ -16,6 +16,7 @@ const T_STRING = 4
 const T_OP = 5
 const T_NL = 6
 const T_END = 7
+const T_BAD = 8         // un caractère qu'aucun lexème ne commence : l'erreur est là
 
 fn is_digit(c: u8) -> bool {
     return c >= '0' && c <= '9'
@@ -205,7 +206,7 @@ fn put(t: ptr<Vec<u64>>, h: ptr<Heap>, kind: u64, start: u64, end: u64, line: u6
 }
 
 // les lexèmes de s, cinq mots chacun dans t (genre, début, fin, ligne, colonne), puis T_END ;
-// 0, ou la ligne d'une erreur
+// 0, ou la ligne d'une erreur, le dernier lexème T_BAD à sa place
 fn tokenize(t: ptr<Vec<u64>>, h: ptr<Heap>, s: slice<u8>) -> u64 {
     var k: u64 = 0
     var line: u64 = 1
@@ -253,6 +254,7 @@ fn tokenize(t: ptr<Vec<u64>>, h: ptr<Heap>, s: slice<u8>) -> u64 {
                 if (c == '\'') {
                     end = character(s, k)
                     if (end == k) {
+                        put(t, h, T_BAD, k, k, line, column)
                         return line
                     }
                     put(t, h, T_INT, k, end, line, column)
@@ -260,12 +262,14 @@ fn tokenize(t: ptr<Vec<u64>>, h: ptr<Heap>, s: slice<u8>) -> u64 {
                     if (c == '"') {
                         end = string(s, k)
                         if (end == k) {
+                            put(t, h, T_BAD, k, k, line, column)
                             return line
                         }
                         put(t, h, T_STRING, k, end, line, column)
                     } else {
                         end = k + operator(s, k)
                         if (end == k) {
+                            put(t, h, T_BAD, k, k, line, column)
                             return line
                         }
                         put(t, h, T_OP, k, end, line, column)

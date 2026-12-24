@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+import random
+import re
 import shutil
 import subprocess
 from pathlib import Path
@@ -10,7 +12,7 @@ from pathlib import Path
 import pytest
 from typer.testing import CliRunner
 
-from cpu_lang import astdump, parser, subset
+from cpu_lang import astdump, lexemes, parser, subset
 from cpu_lang.cli import app
 from cpu_lang.target import AARCH64, X86_64
 
@@ -52,10 +54,95 @@ def test_the_parser_in_cpu_lang_gives_the_same_tree(tmp_path: Path, target: str)
         assert got.stdout.decode() == want, path.name
 
 
+ERRORS = {
+    "an expression missing": "fn f(a: u64) -> u64 {\n    return a +\n}\n",
+    "a parenthesis open": "fn f(a: u64) -> u64 {\n    var x: u64 = (a + 1\n    return x\n}\n",
+    "if without parentheses": "fn f(a: u64) -> u64 {\n    if a < 1 {\n        return 1\n    }\n    return a\n}\n",
+    "a parameter list open": "fn f(a: u64 -> u64 {\n    return a\n}\n",
+    "the end of the file": "struct S {\n    a: u64\n",
+    "a string without its end": 'fn f(a: u64) -> u64 {\n    return "abc\n}\n',
+    "a tab before": "fn f(a: u64) -> u64 {\n\tx = = 2\n    return a\n}\n",
+    "a reserved word": "var calls: u64 = 0\n",
+    "ptr<u8> is one lexeme": "fn f(p: ptr ptr<u8>) {\n}\n",
+    "a quote in the context": "fn f(a: u8) -> bool {\n    return a == '\\'' +\n}\n",
+    "a conversion of two values": "fn f(a: u64) -> u64 {\n    return u64(a, a)\n}\n",
+    "a long line": "fn f(a: u64) -> u64 {\n    return " + "a + " * 16 + "* a" + " + a" * 7 + "\n}\n",
+}
+
+
+def _python(path: Path, source: str) -> str:
+    try:
+        return str(astdump.dump(parser.parse(source, expand=False, imports=False)))
+    except parser.ParseError as e:
+        return f"{path}:{e.line}:{e.column}: erreur: {e.message}\n"
+
+
 @needs_cc
-def test_outside_the_subset_an_error_with_its_place(tmp_path: Path) -> None:
+def test_an_error_as_the_python_parser_writes_it(tmp_path: Path) -> None:
+    """FILE:L:C: erreur: syntaxe invalide près de '...' : lark's place and context (get_context, 40
+    characters each side, stripped, repr), the hint on a reserved word, a transformer's error."""
     runner = _build(tmp_path, "x86_64")
-    bad = tmp_path / "bad.cl"
-    bad.write_text("fn f(n: u64) -> u64 {\n    goto (n) [a, b]\n}\n")
-    got = subprocess.run([*runner, str(bad)], capture_output=True, check=False, timeout=60)
-    assert got.returncode == 1 and got.stderr.decode().startswith("2:"), got.stderr
+    for what, source in ERRORS.items():
+        path = tmp_path / "bad.cl"
+        path.write_text(source)
+        want = _python(path, source)
+        assert "erreur:" in want, what
+        got = subprocess.run([*runner, str(path)], capture_output=True, check=False, timeout=60)
+        assert (got.returncode, got.stdout.decode()) == (1, want), what
+
+
+@needs_cc
+def test_mutations_same_verdict_same_line(tmp_path: Path) -> None:
+    """A lexeme of a file deleted, doubled, or one put before it. The full grammar of lark reads further
+    (`x y` is an instruction, `x:` a label, ptr<u8> one lexeme): the column may differ, the line not.
+    A program that only leaves cpu-lang 0 is the Python parser's alone."""
+    runner = _build(tmp_path, "x86_64")
+    rng = random.Random(250)
+    extra = [
+        "(",
+        ")",
+        "{",
+        "}",
+        "=",
+        "+",
+        "<",
+        ",",
+        ":",
+        "[",
+        "var",
+        "if",
+        "return",
+        "x",
+        "1",
+        "&&",
+    ]  # no line end: `f` alone is an instruction
+    same = 0
+    for name in ("bootstrap/lex.cl", "examples/cat.cl", "tests/data/bootstrap/edges.cl"):
+        source = (ROOT / name).read_text()
+        spots = lexemes.lexemes(source)
+        for _ in range(20):
+            at = rng.choice(spots)
+            mutated = [
+                source[: at.start] + source[at.end :],
+                source[: at.start] + rng.choice(extra) + " " + source[at.start :],
+                source[: at.start] + source[at.start : at.end] + " " + source[at.start :],
+            ][rng.randrange(3)]
+            path = tmp_path / "m.cl"
+            path.write_text(mutated)
+            want = _python(path, mutated)
+            got = subprocess.run([*runner, str(path)], capture_output=True, check=False, timeout=60)
+            out = got.stdout.decode()
+            assert got.returncode in (0, 1), (mutated, got.stderr)
+            if want.startswith(str(path)):  # an error: the same line
+                assert got.returncode == 1 and out.split(":")[:2] == want.split(":")[:2], (want, out)
+            elif got.returncode == 0:
+                assert out == want, mutated
+            same += out == want
+    assert same >= 50  # 60 mutations: the message itself, almost always
+
+
+def test_the_reserved_words_are_the_grammar_s() -> None:
+    text = (ROOT / "bootstrap" / "parse.cl").read_text()
+    words = re.search(r'var words: slice<u8> = "([a-z_ ]+)"', text)
+    assert words is not None
+    assert words.group(1).split() == sorted(parser.reserved_words())

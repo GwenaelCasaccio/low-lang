@@ -55,6 +55,7 @@ const N_STRUCT = 27     // a: nom, c: champs (des N_PARAM sans ligne)
 const N_CHAINED = 28    // a: champ ou NONE, c: intérieur, d: indice
 
 struct P {
+    path: slice<u8>         // le fichier, tel que donné
     src: slice<u8>
     tk: slice<u64>
     at: u64                 // le lexème courant (son rang)
@@ -73,17 +74,189 @@ struct P {
 
 // --- erreurs -----------------------------------------------------------------------------------
 
-fn fail(p: ptr<P>, what: slice<u8>) {
+// une erreur du transformeur de parser.py, au lexème at : FICHIER:L:C: erreur: 'nom<reste>
+fn refuse(p: ptr<P>, at: u64, name: u64, rest: slice<u8>) {
     var tk: slice<u64> = p[0].tk
-    var i: u64 = p[0].at * 5
-    var out: [u8; 256]
+    var out: [u8; 4096]
     var w: Writer
-    writer_init(&w, 2, out[..])
+    writer_init(&w, 1, out[..])
+    write_str(&w, p[0].path)
+    write_byte(&w, ':')
+    write_u64(&w, tk[at * 5 + 3])
+    write_byte(&w, ':')
+    write_u64(&w, tk[at * 5 + 4])
+    write_str(&w, ": erreur: '")
+    write_str(&w, text_of(p, name))
+    write_str(&w, rest)
+    write_byte(&w, '\n')
+    writer_flush(&w)
+    sys_exit_group(1)
+}
+
+// les mots-clés de la grammaire, ceux de parser.reserved_words() (test_bootstrap_parse.py)
+fn reserved(s: slice<u8>) -> bool {
+    var words: slice<u8> = "align as assert assume async await barrier before bounds break check comptime const continue copy defer distinct do else enum extern fn for frozen gen global goto guarded_by if impl import in in_register inline interface labels layout local lock lock_order lower match mut noalias noinline on overflow parallel per ptr publishes return schedule scope shared signed spawn sstack stack struct target test tls type type_of uarch union unroll unsafe until var while yield"
+    var k: u64 = 0
+    while (k < words.len) {
+        var end: u64 = k
+        while (end < words.len && words[end] != ' ') {
+            end += 1
+        }
+        if (end - k == s.len) {
+            var j: u64 = 0
+            while (j < s.len && words[k + j] == s[j]) {
+                j += 1
+            }
+            if (j == s.len) {
+                return 1
+            }
+        }
+        k = end + 1
+    }
+    return 0
+}
+
+fn is_space(c: u8) -> bool {
+    return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == 11 || c == 12
+}
+
+// repr() de Python : 'texte', ou "texte" s'il contient ' sans "
+fn quoted_repr(w: ptr<Writer>, s: slice<u8>) {
+    var single: u64 = 0
+    var double: u64 = 0
+    var k: u64 = 0
+    while (k < s.len) {
+        if (s[k] == '\'') {
+            single = 1
+        }
+        if (s[k] == '"') {
+            double = 1
+        }
+        k += 1
+    }
+    var q: u8 = '\''
+    if (single == 1 && double == 0) {
+        q = '"'
+    }
+    write_byte(w, q)
+    k = 0
+    while (k < s.len) {
+        var c: u8 = s[k]
+        k += 1
+        if (c == '\\' || c == q) {
+            write_byte(w, '\\')
+            write_byte(w, c)
+        } else if (c == '\n') {
+            write_str(w, "\\n")
+        } else if (c == '\r') {
+            write_str(w, "\\r")
+        } else if (c == '\t') {
+            write_str(w, "\\t")
+        } else if (c < 32 || c == 127) {
+            write_str(w, "\\x")
+            var digits: slice<u8> = "0123456789abcdef"
+            write_byte(w, digits[u64(c) >> 4])
+            write_byte(w, digits[u64(c) & 15])
+        } else {
+            write_byte(w, c)
+        }
+    }
+    write_byte(w, q)
+}
+
+// l'erreur de lark sur le lexème courant : FICHIER:L:C: erreur: syntaxe invalide près de
+// 'avant après\n   ^', quarante caractères de chaque côté sur sa ligne (get_context), sans les
+// blancs des bords ; T_END prend la place du lexème d'avant, comme le $END de lark
+fn fail(p: ptr<P>) {
+    var tk: slice<u64> = p[0].tk
+    var src: slice<u8> = p[0].src
+    var i: u64 = p[0].at * 5
+    if (tk[i] == T_END && i > 0) {
+        i -= 5
+    }
+    var pos: u64 = tk[i + 1]
+    var start: u64 = pos              // quarante caractères avant, sur la ligne
+    var n: u64 = 0
+    while (start > 0 && n < 40 && src[start - 1] != '\n') {
+        start -= 1
+        if ((src[start] & 0xC0) != 0x80) {
+            n += 1
+        }
+    }
+    var end: u64 = pos
+    n = 0
+    while (end < src.len && src[end] != '\n' && (n < 40 || (src[end] & 0xC0) == 0x80)) {
+        if ((src[end] & 0xC0) != 0x80) {
+            n += 1
+        }
+        end += 1
+    }
+    var col: u64 = 0                  // len(avant.expandtabs())
+    var k: u64 = start
+    while (k < pos) {
+        if (src[k] == '\t') {
+            col += 8 - col % 8
+        } else if ((src[k] & 0xC0) != 0x80) {
+            col += 1
+        }
+        k += 1
+    }
+    var msg: Vec<u8>
+    vec_init(u8, &msg)
+    var h: ptr<Heap> = &p[0].heap
+    k = start
+    while (k < end) {
+        vec_push_or_exit(u8, &msg, h, src[k])
+        k += 1
+    }
+    vec_push_or_exit(u8, &msg, h, '\n')
+    k = 0
+    while (k < col) {
+        vec_push_or_exit(u8, &msg, h, ' ')
+        k += 1
+    }
+    vec_push_or_exit(u8, &msg, h, '^')
+    var m: slice<u8> = vec_slice(u8, &msg)
+    var a: u64 = 0
+    var b: u64 = m.len
+    while (a < b && is_space(m[a])) {
+        a += 1
+    }
+    var tok: slice<u8> = src[tk[i + 1]..tk[i + 2]]  // le mot du lexème, ou le nom qui commence là
+    var t0: u64 = 0
+    var t1: u64 = tok.len
+    while (t0 < t1 && is_space(tok[t0])) {
+        t0 += 1
+    }
+    while (t1 > t0 && is_space(tok[t1 - 1])) {
+        t1 -= 1
+    }
+    var word: slice<u8> = tok[t0..t1]
+    if (word.len == 0) {
+        var e: u64 = pos
+        if (e < src.len && is_alpha(src[e])) {
+            while (e < src.len && (is_alpha(src[e]) || is_digit(src[e]))) {
+                e += 1
+            }
+        }
+        word = src[pos..e]
+    }
+    var out: [u8; 4096]
+    var w: Writer
+    writer_init(&w, 1, out[..])
+    write_str(&w, p[0].path)
+    write_byte(&w, ':')
     write_u64(&w, tk[i + 3])
     write_byte(&w, ':')
     write_u64(&w, tk[i + 4])
-    write_str(&w, ": erreur: ")
-    write_str(&w, what)
+    write_str(&w, ": erreur: syntaxe invalide près de ")
+    quoted_repr(&w, m[a..b])
+    var after: u64 = pos + word.len
+    if (reserved(word) && (after >= src.len || src[after] != '<')) {             // ptr<u8> est un seul lexème pour lark : pas un mot réservé
+        write_str(&w, " : '")
+        write_str(&w, word)
+        write_str(&w, "' est un mot réservé, choisis un autre nom")
+    }
     write_byte(&w, '\n')
     writer_flush(&w)
     sys_exit_group(1)
@@ -153,7 +326,7 @@ fn next(p: ptr<P>) {
 
 fn expect(p: ptr<P>, word: slice<u8>) {
     if (!is(p, word)) {
-        fail(p, "syntaxe invalide")
+        fail(p)
     }
     next(p)
 }
@@ -168,7 +341,7 @@ fn accept(p: ptr<P>, word: slice<u8>) -> bool {
 
 fn end_line(p: ptr<P>) {
     if (kind(p) != T_NL && kind(p) != T_END) {
-        fail(p, "syntaxe invalide : fin de ligne attendue")
+        fail(p)
     }
     next(p)
 }
@@ -372,7 +545,7 @@ fn put_number(p: ptr<P>, x: u64) {
 // un nom pointé, tel qu'écrit : std.io, s.len, Op.Add (les lexèmes collés)
 fn dotted(p: ptr<P>) -> u64 {
     if (kind(p) != T_NAME) {
-        fail(p, "syntaxe invalide : un nom attendu")
+        fail(p)
     }
     var from: u64 = p[0].at
     next(p)
@@ -554,8 +727,12 @@ fn count(p: ptr<P>, head: u64) -> u64 {
 }
 
 fn call(p: ptr<P>, name: u64) -> u64 {
+    var at: u64 = p[0].at - 2                  // le nom, un seul lexème pour une conversion
     var args: u64 = arguments(p)
-    if (count(p, args) == 1 && is_conversion(p, name)) {
+    if (is_conversion(p, name)) {
+        if (count(p, args) != 1) {             // l'erreur du transformeur (parser.py, call)
+            refuse(p, at, name, "(x)' prend un argument (conversion)")
+        }
         return node(p, N_CONVERT, 0, name, 0, args, 0, 0)
     }
     var t: slice<u8> = text_of(p, name)
@@ -632,6 +809,10 @@ fn atom(p: ptr<P>) -> u64 {
         next(p)
         return node(p, N_IMM, 0, 0 - v, 1, 0, 0, 0)
     }
+    if (is(p, "-")) {                          // -x est hors de cpu-lang 0 : l'erreur sur x, comme lark
+        next(p)
+        fail(p)
+    }
     if (accept(p, "(")) {
         var e: u64 = expr(p)
         expect(p, ")")
@@ -655,7 +836,7 @@ fn atom(p: ptr<P>) -> u64 {
     if (kind(p) == T_NAME) {
         return named(p)
     }
-    fail(p, "syntaxe invalide : une expression attendue")
+    fail(p)
     return NIL
 }
 
@@ -804,7 +985,7 @@ fn block(p: ptr<P>) -> u64 {
     next(p)
     while (!is(p, "}")) {
         if (kind(p) == T_END) {
-            fail(p, "syntaxe invalide : } attendue")
+            fail(p)
         }
         head = append(p, head, statement(p))
     }
@@ -850,7 +1031,7 @@ fn assignment(p: ptr<P>, ln: u64) -> u64 {
             op = word_ref(p, s[a..b - 1])
             next(p)
         } else {
-            fail(p, "syntaxe invalide")
+            fail(p)
         }
     }
     return node(p, N_ASSIGN, ln, op, 0, target, expr(p), 0)
@@ -1108,7 +1289,7 @@ fn write_int(w: ptr<Writer>, v: u64, negative: u64) {
 fn gval(p: ptr<P>) -> u64 {
     var neg: bool = accept(p, "-")
     if (kind(p) != T_INT) {
-        fail(p, "syntaxe invalide : une valeur entière attendue")
+        fail(p)
     }
     var v: u64 = int_value(p)
     next(p)
@@ -1172,7 +1353,7 @@ fn module(p: ptr<P>) {
                         if (accept(p, "struct")) {
                             vec_push_or_exit(u64, &p[0].structs, &p[0].heap, struct_decl(p, ln))
                         } else {
-                            fail(p, "syntaxe invalide : hors de cpu-lang 0")
+                            fail(p)
                         }
                     }
                 }
@@ -1506,14 +1687,16 @@ fn main(argc: i32, argv: ptr<ptr<u8>>) -> i32 {
     }
     var p: P
     heap_init(&p.heap, 1 << 34)
+    var name: ptr<u8> = argv[1]
+    var len: u64 = 0
+    while (name[len] != 0) {
+        len += 1
+    }
+    p.path = slice(name, len)
     p.src = slice(src, u64(n))
     var t: Vec<u64>
     vec_init(u64, &t)
-    var bad: u64 = tokenize(&t, &p.heap, p.src)
-    if (bad != 0) {
-        eprint("parse : lexème invalide\n")
-        return 1
-    }
+    tokenize(&t, &p.heap, p.src)          // une erreur : un lexème T_BAD, que la syntaxe refuse à sa place
     p.tk = vec_slice(u64, &t)
     p.at = 0
     vec_init(u64, &p.nodes)

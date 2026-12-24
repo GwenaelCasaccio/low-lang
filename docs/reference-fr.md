@@ -8259,6 +8259,18 @@ fichier de cas limites (`tests/data/bootstrap/edges.cl`), en x86-64 comme en aar
 sous-ensemble, il s'arrête sur une erreur avec sa ligne et sa colonne. Il lit ses propres
 42 Ko en 3 ms ; le parser Python met 0,86 s, dump compris.
 
+Ses erreurs s'écrivent comme celles du parser Python : `FICHIER:L:C: erreur: syntaxe invalide
+près de '...'`, avec le contexte de lark (quarante caractères de chaque côté sur la ligne, un
+`^` sous le lexème) et l'indice sur un mot réservé. Un caractère qu'aucun lexème ne commence
+est refusé à sa place, comme le fait le lexeur de lark. Une conversion à deux valeurs donne
+l'erreur du transformeur (`'u64(x)' prend un argument (conversion)`). Le texte est le même
+sur les erreurs du sous-ensemble. Ailleurs, lark connaît toute la grammaire et lit parfois
+plus loin sur la ligne : `x y` est une instruction, `x:` une étiquette, et `ptr<u8>` un seul
+lexème. La colonne peut alors différer, mais la ligne reste la même. Sur 600 mutations des
+fichiers du sous-ensemble (un lexème retiré, doublé, ou un autre ajouté devant), 556 messages
+sont identiques et 38 sont sur la même ligne ; les 6 restantes sont des programmes valides
+hors de cpu-lang 0.
+
 Il a relevé des manques (#722), comblés depuis :
 - une tranche rendue par un appel passe en argument : `write_str(&w, kind_name(k))` range
   d'abord `kind_name(k)` dans sa variable, dans un appel seul, `var`, `=` ou `return` ;
