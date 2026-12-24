@@ -40,3 +40,14 @@ def test_the_command_writes_the_program_s_ir(target: str) -> None:
     assert res.output == CliRunner().invoke(app, ["ir", str(path), "--target", target]).output  # the same twice
     assert any(line.startswith('(IrFunction "write_all" ') for line in lines)
     assert str(ROOT) not in res.output  # no path of the machine: the same text everywhere
+
+
+def test_front_writes_the_tree_the_lowering_gets(tmp_path: Path) -> None:
+    """`--front`: a while is an if around a do-while there (the self-hosted passes check against it)."""
+    path = tmp_path / "w.cl"
+    path.write_text(
+        "fn g(n: u64) -> u64 {\n    var i: u64 = 0\n    while (i < n) {\n        i += 1\n    }\n    return i\n}\n"
+    )
+    res = CliRunner().invoke(app, ["ir", "--front", str(path)])
+    assert res.exit_code == 0, res.output
+    assert '(If (Cond (Name "i") "<" (Name "n") 3) [(Loop ' in res.output

@@ -8346,7 +8346,9 @@ leurs registres, son cadre, ses instructions (étiquettes et boucles à leur pla
 instruction avec ses opérandes, sa ligne, son texte source et son origine) et ses tables de
 saut. Les valeurs s'écrivent comme dans `cpu-lang ast`. Les analyses (durées de vie, `@data`,
 état du simulateur) n'en font pas partie. Aucun chemin de la machine n'y figure : le texte est
-le même partout.
+le même partout. `cpu-lang ir --front FICHIER` écrit à la place l'arbre que l'abaissement
+reçoit, après les passes communes (`sema.prepared`) : un `while` y est un `if` autour d'un
+`do-while`. Les passes auto-hébergées se vérifient là, l'abaissement sur l'IR.
 
 ## Développement
 
