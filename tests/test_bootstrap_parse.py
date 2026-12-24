@@ -20,7 +20,8 @@ ROOT = Path(__file__).parent.parent
 # the files in cpu-lang 0: the compiler's sources, two examples, and the edge cases
 FILES = sorted([
     *ROOT.glob("bootstrap/*.cl"), ROOT / "examples" / "cat.cl", ROOT / "examples" / "alloc_vs_malloc.cl",
-    ROOT / "tests" / "data" / "bootstrap" / "edges.cl",
+    ROOT / "tests" / "data" / "bootstrap" / "edges.cl", ROOT / "tests" / "data" / "bootstrap" / "constructs.cl",
+    ROOT / "src" / "cpu_lang" / "lib" / "std" / "file.cl",
 ])  # fmt: skip
 needs_cc = pytest.mark.skipif(shutil.which("cc") is None, reason="cc absent")
 needs_qemu = pytest.mark.skipif(
@@ -44,7 +45,11 @@ def test_the_files_are_in_the_subset(path: Path) -> None:
 @needs_cc
 @pytest.mark.parametrize("target", ["x86_64", pytest.param("aarch64", marks=needs_qemu)])
 def test_the_parser_in_cpu_lang_gives_the_same_tree(tmp_path: Path, target: str) -> None:
-    """Itself included; edges.cl: (x + 1) < y, else if, x >> 3 << 1, >>=, signed, q[1].b[2], s[x..],
+    """Itself included; constructs.cl: for x in s, for &y, for (i, x) in enumerate(s), for i in 0..t,
+    do-while, defer f(x), defer { }, unsafe { } (its lines), match on an enum and on integers, enum (u8 too),
+    union (a variant without type), test and assert; std/file.cl: @safety(ptr), ?ptr<u8>, unsafe { s } on
+    one line (read before the grammar: first in unsafe_blocks). edges.cl: (x + 1) < y, else if,
+    x >> 3 << 1, >>=, signed, q[1].b[2], s[x..],
     ptr<ptr<u8>>(p), var (a, b) = f(), e, g = f(), return !(c), two blocks declaring v, two for."""
     runner = _build(tmp_path, target)
     for path in FILES:
@@ -65,6 +70,7 @@ ERRORS = {
     "a reserved word": "var calls: u64 = 0\n",
     "ptr<u8> is one lexeme": "fn f(p: ptr ptr<u8>) {\n}\n",
     "a quote in the context": "fn f(a: u8) -> bool {\n    return a == '\\'' +\n}\n",
+    "assert outside a test": "fn f(n: u64) -> u64 {\n    assert(n < 10)\n    return n\n}\n",
     "a conversion of two values": "fn f(a: u64) -> u64 {\n    return u64(a, a)\n}\n",
     "a long line": "fn f(a: u64) -> u64 {\n    return " + "a + " * 16 + "* a" + " + a" * 7 + "\n}\n",
 }

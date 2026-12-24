@@ -8259,6 +8259,13 @@ fichier de cas limites (`tests/data/bootstrap/edges.cl`), en x86-64 comme en aar
 sous-ensemble, il s'arrête sur une erreur avec sa ligne et sa colonne. Il lit ses propres
 42 Ko en 3 ms ; le parser Python met 0,86 s, dump compris.
 
+Il lit tout cpu-lang 0 : en plus des fonctions, globales et structures, `for x in s`
+(`&x`, `(i, x) in enumerate(s)`, `i in lo..hi`), `do { } while (c)`, `defer`, `match`, les
+enums et les unions, les blocs `test` avec `assert`, `unsafe { }` (ses lignes dans
+`unsafe_blocks`, celles d'un bloc d'une ligne en tête, comme le parser Python qui les lit avant
+la grammaire), `@safety(ptr)` et `?ptr<T>`. `cpu-lang ast` écrit aussi les blocs `test`, après
+les fonctions.
+
 Ses erreurs s'écrivent comme celles du parser Python : `FICHIER:L:C: erreur: syntaxe invalide
 près de '...'`, avec le contexte de lark (quarante caractères de chaque côté sur la ligne, un
 `^` sous le lexème) et l'indice sur un mot réservé. Un caractère qu'aucun lexème ne commence

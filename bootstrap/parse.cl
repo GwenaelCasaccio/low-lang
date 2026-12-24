@@ -53,6 +53,16 @@ const N_IMPORT = 25     // a: nom, b: alias ou NONE
 const N_GLOBAL = 26     // a: nom, b: type, c: nombre ou NONE, d: valeurs, e: const
 const N_STRUCT = 27     // a: nom, c: champs (des N_PARAM sans ligne)
 const N_CHAINED = 28    // a: champ ou NONE, c: intérieur, d: indice
+const N_LOOP = 29       // c: condition, d: corps (do { } while (c))
+const N_DEFER = 30      // c: corps
+const N_FOREACH = 31    // a: variable ou NONE, b: Iter ou NIL, c: début, d: fin, e: corps
+const N_ITER = 32       // a: genre (each, enumerate...), c: suites (N_NAME), d: liaisons (N_PAIR)
+const N_PAIR = 33       // a, b : (nom, &) d'une liaison, (nom, valeur) d'une variante, (début, fin)
+const N_MATCH = 34      // c: valeur, d: bras
+const N_ARM = 35        // c: valeurs (NIL : else), d: corps
+const N_ENUM = 36       // a: nom, b: type, c: variantes (N_PAIR), d: préfixe ou NONE, e: montré ou NONE
+const N_TEST = 37       // a: nom, d: corps
+const N_ASSERT = 38     // c: valeur
 
 struct P {
     path: slice<u8>         // le fichier, tel que donné
@@ -65,7 +75,13 @@ struct P {
     imports: Vec<u64>
     globals: Vec<u64>
     structs: Vec<u64>
+    enums: Vec<u64>
     functions: Vec<u64>
+    tests: Vec<u64>
+    unsafes: u64            // les blocs unsafe de la fonction : des N_PAIR (début, fin)
+    one_line: u64           // ceux sur une ligne, que parser.py lit avant la grammaire : en tête
+    in_test: u64            // assert : seulement dans un bloc test
+    safety: u64             // @safety(ptr) : chaque fonction du fichier
     // une variable par bloc (scopes.py) : les noms pris dans la fonction, ceux visibles, les renommés
     taken: Vec<u64>
     visible: Vec<u64>       // des noms, et NONE pour chaque bloc ouvert
@@ -88,6 +104,21 @@ fn refuse(p: ptr<P>, at: u64, name: u64, rest: slice<u8>) {
     write_str(&w, ": erreur: '")
     write_str(&w, text_of(p, name))
     write_str(&w, rest)
+    write_byte(&w, '\n')
+    writer_flush(&w)
+    sys_exit_group(1)
+}
+
+// une erreur du transformeur à la ligne ln, colonne 1 : FICHIER:L:1: erreur: msg
+fn refuse_line(p: ptr<P>, ln: u64, msg: slice<u8>) {
+    var out: [u8; 4096]
+    var w: Writer
+    writer_init(&w, 1, out[..])
+    write_str(&w, p[0].path)
+    write_byte(&w, ':')
+    write_u64(&w, ln)
+    write_str(&w, ":1: erreur: ")
+    write_str(&w, msg)
     write_byte(&w, '\n')
     writer_flush(&w)
     sys_exit_group(1)
@@ -573,6 +604,9 @@ fn kind_text(p: ptr<P>) {
         put_str(p, "]")
         return
     }
+    if (accept(p, "?")) {                      // ?ptr<Node> : peut valoir 0
+        put_byte(p, '?')
+    }
     dotted(p)                                  // écrit à la suite
     if (accept(p, "<")) {
         put_byte(p, '<')
@@ -817,6 +851,15 @@ fn atom(p: ptr<P>) -> u64 {
         var e: u64 = expr(p)
         expect(p, ")")
         return e
+    }
+    if (is(p, "unsafe") && is_at(p, p[0].at + 1, "{")) {  // while (unsafe { s[n] } != 0) : sa ligne
+        var uln: u64 = line(p)
+        next(p)
+        next(p)
+        var u: u64 = expr(p)
+        expect(p, "}")
+        p[0].unsafes = append(p, p[0].unsafes, node(p, N_PAIR, 0, uln, uln, 0, 0, 0))
+        return u
     }
     if (accept(p, "&")) {
         return node(p, N_REF, 0, 0, 0, atom(p), 0, 0)
@@ -1086,8 +1129,18 @@ fn if_stmt(p: ptr<P>, ln: u64) -> u64 {
 }
 
 fn statement(p: ptr<P>) -> u64 {
+    var st: u64 = statement_core(p)
+    end_line(p)
+    return st
+}
+
+// une instruction, sans sa fin de ligne
+fn statement_core(p: ptr<P>) -> u64 {
     var ln: u64 = line(p)
     var st: u64 = NIL
+    if (other_stmt(p, ln, &st)) {
+        return st
+    }
     if (accept(p, "var")) {
         st = var_decl(p, ln)
     } else {
@@ -1101,7 +1154,11 @@ fn statement(p: ptr<P>) -> u64 {
                 st = node(p, N_WHILE, ln, 0, 0, c, block(p), 0)
             } else {
                 if (accept(p, "for")) {
-                    st = for_stmt(p, ln)
+                    if (kind(p) == T_NAME || is(p, "&") || (is(p, "(") && kind_at(p, p[0].at + 1) == T_NAME && is_at(p, p[0].at + 2, ","))) {
+                        st = for_each(p, ln)
+                    } else {
+                        st = for_stmt(p, ln)
+                    }
                 } else {
                     if (accept(p, "return")) {
                         st = return_stmt(p, ln)
@@ -1123,8 +1180,146 @@ fn statement(p: ptr<P>) -> u64 {
             }
         }
     }
-    end_line(p)
     return st
+}
+
+// do, defer, unsafe, match, assert : 1 et l'instruction dans out, 0 sinon
+fn other_stmt(p: ptr<P>, ln: u64, out: ptr<u64>) -> bool {
+    if (accept(p, "do")) {                     // do { ... } while (c)
+        var body: u64 = block(p)
+        expect(p, "while")
+        expect(p, "(")
+        var c: u64 = bcond(p)
+        expect(p, ")")
+        out[0] = node(p, N_LOOP, ln, 0, 0, c, body, 0)
+        return 1
+    }
+    if (accept(p, "defer")) {                  // defer { ... }, defer f(x)
+        if (is(p, "{")) {
+            out[0] = node(p, N_DEFER, ln, 0, 0, block(p), 0, 0)
+            return 1
+        }
+        var cln: u64 = line(p)
+        if (kind(p) != T_NAME || !is_at(p, p[0].at + 1, "(")) {
+            fail(p)
+        }
+        var name: u64 = dotted(p)
+        next(p)
+        var e: u64 = call(p, name)
+        out[0] = node(p, N_DEFER, ln, 0, 0, node(p, N_CALLSTMT, cln, 0, 0, e, 0, 0), 0, 0)
+        return 1
+    }
+    if (is(p, "unsafe") && is_at(p, p[0].at + 1, "{") && kind_at(p, p[0].at + 2) != T_NL) {  // unsafe { stmt }
+        next(p)
+        next(p)
+        var one: u64 = statement_core(p)
+        expect(p, "}")
+        p[0].one_line = append(p, p[0].one_line, node(p, N_PAIR, 0, ln, ln, 0, 0, 0))
+        out[0] = one
+        return 1
+    }
+    if (is(p, "unsafe") && is_at(p, p[0].at + 1, "{")) {  // ses instructions sur place, ses lignes dans la fonction
+        next(p)
+        next(p)
+        end_line(p)
+        var head: u64 = NIL
+        while (!is(p, "}")) {
+            if (kind(p) == T_END) {
+                fail(p)
+            }
+            head = append(p, head, statement(p))
+        }
+        p[0].unsafes = append(p, p[0].unsafes, node(p, N_PAIR, 0, ln, line(p), 0, 0, 0))
+        next(p)
+        out[0] = head
+        return 1
+    }
+    if (accept(p, "match")) {
+        expect(p, "(")
+        var v: u64 = expr(p)
+        expect(p, ")")
+        expect(p, "{")
+        end_line(p)
+        var arms: u64 = NIL
+        while (!is(p, "}")) {
+            var aln: u64 = line(p)
+            var values: u64 = NIL
+            if (!accept(p, "else")) {
+                values = expr(p)
+                while (accept(p, ",")) {
+                    values = append(p, values, expr(p))
+                }
+            }
+            expect(p, "=>")
+            var body: u64 = block(p)
+            end_line(p)
+            arms = append(p, arms, node(p, N_ARM, aln, 0, 0, values, body, 0))
+        }
+        next(p)
+        out[0] = node(p, N_MATCH, ln, 0, 0, v, arms, 0)
+        return 1
+    }
+    if (is(p, "assert") && is_at(p, p[0].at + 1, "(")) {
+        next(p)
+        next(p)
+        var v: u64 = value(p)
+        expect(p, ")")
+        if (p[0].in_test == 0) {                // l'erreur du transformeur (parser.py, assert_stmt)
+            refuse_line(p, ln, "assert : seulement dans un bloc test (test \"nom\" { ... })")
+        }
+        out[0] = node(p, N_ASSERT, ln, 0, 0, v, 0, 0)
+        return 1
+    }
+    return 0
+}
+
+// for x in s, for &x in s, for (i, x) in enumerate(s), for i in lo..hi
+fn for_each(p: ptr<P>, ln: u64) -> u64 {
+    var binds: u64 = NIL
+    var tuple: bool = accept(p, "(")
+    while (1 == 1) {
+        var by_ref: u64 = 0
+        if (accept(p, "&")) {
+            by_ref = 1
+        }
+        if (kind(p) != T_NAME) {
+            fail(p)
+        }
+        var name: u64 = dotted(p)
+        binds = append(p, binds, node(p, N_PAIR, 0, name, by_ref, 0, 0, 0))
+        if (!tuple || !accept(p, ",")) {
+            break
+        }
+    }
+    if (tuple) {
+        expect(p, ")")
+    }
+    expect(p, "in")
+    if (kind(p) == T_NAME && !is_at(p, p[0].at + 1, "..") && !is_at(p, p[0].at + 1, ".")) {
+        var src: u64 = NIL
+        var seqs: u64 = NIL
+        var first: u64 = dotted(p)
+        if (accept(p, "(")) {                  // enumerate(a), zip(a, b)
+            src = first
+            while (1 == 1) {
+                seqs = append(p, seqs, node(p, N_NAME, 0, dotted(p), 0, 0, 0, 0))
+                if (!accept(p, ",")) {
+                    break
+                }
+            }
+            expect(p, ")")
+        } else {
+            src = word_ref(p, "each")
+            seqs = node(p, N_NAME, 0, first, 0, 0, 0, 0)
+        }
+        var it: u64 = node(p, N_ITER, 0, src, 0, seqs, binds, 0)
+        var zero: u64 = node(p, N_IMM, 0, 0, 0, 0, 0, 0)
+        return node(p, N_FOREACH, ln, NONE, it, zero, node(p, N_IMM, 0, 0, 0, 0, 0, 0), block(p))
+    }
+    var lo: u64 = atom(p)                      // lo..hi
+    expect(p, "..")
+    var hi: u64 = atom(p)
+    return node(p, N_FOREACH, ln, get(p, binds, 2), NIL, lo, hi, block(p))
 }
 
 // q, r = f(x)
@@ -1202,6 +1397,8 @@ fn function(p: ptr<P>, ln: u64) -> u64 {
     vec_truncate(u64, &p[0].taken, 0)
     vec_truncate(u64, &p[0].visible, 0)
     vec_truncate(u64, &p[0].renamed, 0)
+    p[0].unsafes = NIL
+    p[0].one_line = NIL
     open_block(p)
     expect(p, "(")
     var params: u64 = NIL
@@ -1239,7 +1436,7 @@ fn function(p: ptr<P>, ln: u64) -> u64 {
     }
     var body: u64 = block(p)
     end_line(p)
-    return node(p, N_FUNCTION, ln, name, ret, params, body, 0)
+    return node(p, N_FUNCTION, ln, name, ret, params, body, append(p, p[0].one_line, p[0].unsafes))
 }
 
 fn global(p: ptr<P>, ln: u64, is_const: u64) -> u64 {
@@ -1326,12 +1523,142 @@ fn struct_decl(p: ptr<P>, ln: u64) -> u64 {
     return node(p, N_STRUCT, ln, name, 0, fields, 0, 0)
 }
 
+// Nom.Variante, la constante d'une variante
+fn variant_global(p: ptr<P>, ln: u64, name: u64, v: u64, base: u64, value: u64) {
+    var m: u64 = mark(p)
+    put_str(p, text_of(p, name))
+    put_byte(p, '.')
+    put_str(p, text_of(p, v))
+    var full: u64 = since(p, m)
+    var imm: u64 = node(p, N_IMM, 0, value, 0, 0, 0, 0)
+    vec_push_or_exit(u64, &p[0].globals, &p[0].heap, node(p, N_GLOBAL, ln, full, base, NONE, imm, 1))
+}
+
+// enum Op { Add, Sub = 7 }, enum Op: u8 { ... } (une variante par ligne aussi)
+fn enum_decl(p: ptr<P>, ln: u64) {
+    var name: u64 = dotted(p)
+    var base: u64 = word_ref(p, "u64")
+    if (accept(p, ":")) {
+        base = dotted(p)
+    }
+    expect(p, "{")
+    var lines: bool = 0
+    if (kind(p) == T_NL) {
+        lines = 1
+        next(p)
+    }
+    var variants: u64 = NIL
+    var value: u64 = 0
+    while (1 == 1) {
+        var v: u64 = dotted(p)
+        if (accept(p, "=")) {
+            if (kind(p) != T_INT) {
+                fail(p)
+            }
+            value = int_value(p)
+            next(p)
+        }
+        variants = append(p, variants, node(p, N_PAIR, 0, v, value, 0, 0, 0))
+        variant_global(p, ln, name, v, base, value)
+        value += 1
+        if (lines) {
+            end_line(p)
+            if (is(p, "}")) {
+                break
+            }
+        } else {
+            if (!accept(p, ",")) {
+                break
+            }
+        }
+    }
+    expect(p, "}")
+    end_line(p)
+    vec_push_or_exit(u64, &p[0].enums, &p[0].heap, node(p, N_ENUM, ln, name, base, variants, NONE, NONE))
+}
+
+// union U { a: u64, none } : une structure (tag, champs typés), une enum U#tag des variantes
+fn union_decl(p: ptr<P>, ln: u64) {
+    var name: u64 = dotted(p)
+    var m: u64 = mark(p)
+    put_str(p, text_of(p, name))
+    put_str(p, "#tag")
+    var tag: u64 = since(p, m)
+    var base: u64 = word_ref(p, "u8")
+    expect(p, "{")
+    var lines: bool = 0
+    if (kind(p) == T_NL) {
+        lines = 1
+        next(p)
+    }
+    var fields: u64 = node(p, N_PARAM, 0, word_ref(p, "tag"), tag, 0, 0, 0)
+    var variants: u64 = NIL
+    var value: u64 = 0
+    while (1 == 1) {
+        var v: u64 = dotted(p)
+        if (accept(p, ":")) {
+            fields = append(p, fields, node(p, N_PARAM, 0, v, parse_kind(p), 0, 0, 0))
+        }
+        variants = append(p, variants, node(p, N_PAIR, 0, v, value, 0, 0, 0))
+        variant_global(p, ln, name, v, base, value)
+        value += 1
+        if (lines) {
+            end_line(p)
+            if (is(p, "}")) {
+                break
+            }
+        } else {
+            if (!accept(p, ",")) {
+                break
+            }
+        }
+    }
+    expect(p, "}")
+    end_line(p)
+    vec_push_or_exit(u64, &p[0].structs, &p[0].heap, node(p, N_STRUCT, ln, name, 1, fields, 0, 0))
+    var sm: u64 = mark(p)
+    put_str(p, "union ")
+    put_str(p, text_of(p, name))
+    var shown: u64 = since(p, sm)
+    vec_push_or_exit(u64, &p[0].enums, &p[0].heap, node(p, N_ENUM, ln, tag, base, variants, name, shown))
+}
+
+// test "nom" { ... }
+fn test_decl(p: ptr<P>, ln: u64) {
+    if (kind(p) != T_STRING) {
+        fail(p)
+    }
+    var name: u64 = string_ref(p)
+    next(p)
+    vec_truncate(u64, &p[0].taken, 0)
+    vec_truncate(u64, &p[0].visible, 0)
+    vec_truncate(u64, &p[0].renamed, 0)
+    p[0].in_test = 1
+    var body: u64 = block(p)
+    p[0].in_test = 0
+    end_line(p)
+    vec_push_or_exit(u64, &p[0].tests, &p[0].heap, node(p, N_TEST, ln, name, 0, 0, body, 0))
+}
+
 fn module(p: ptr<P>) {
     if (kind(p) == T_NL) {
         next(p)
     }
     while (kind(p) != T_END) {
         var ln: u64 = line(p)
+        if (is(p, "@") && is_at(p, p[0].at + 1, "safety")) {  // @safety(ptr)
+            next(p)
+            next(p)
+            expect(p, "(")
+            if (!is(p, "ptr")) {
+                fail(p)
+            }
+            next(p)
+            expect(p, ")")
+            end_line(p)
+            p[0].safety = 1
+            continue
+        }
         if (accept(p, "import")) {
             var name: u64 = dotted(p)
             var alias: u64 = NONE
@@ -1353,7 +1680,19 @@ fn module(p: ptr<P>) {
                         if (accept(p, "struct")) {
                             vec_push_or_exit(u64, &p[0].structs, &p[0].heap, struct_decl(p, ln))
                         } else {
-                            fail(p)
+                            if (accept(p, "enum")) {
+                                enum_decl(p, ln)
+                            } else {
+                                if (accept(p, "union")) {
+                                    union_decl(p, ln)
+                                } else {
+                                    if (accept(p, "test")) {
+                                        test_decl(p, ln)
+                                    } else {
+                                        fail(p)
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -1610,6 +1949,108 @@ fn dump(p: ptr<P>, w: ptr<Writer>, id: u64) {
             write_str(w, " ret=")
             text(p, w, b)
         }
+        if (e != NIL) {
+            write_str(w, " unsafe_blocks=")
+            pairs(p, w, e, 0)
+        }
+        if (p[0].safety == 1) {
+            write_str(w, " safety=1")
+        }
+    }
+    if (kd == N_LOOP) {
+        open(w, "Loop ")
+        list(p, w, d)
+        space(w)
+        dump(p, w, c)
+        write_str(w, " [] ")
+        write_u64(w, ln)
+    }
+    if (kd == N_DEFER) {
+        open(w, "Defer ")
+        list(p, w, c)
+        space(w)
+        write_u64(w, ln)
+    }
+    if (kd == N_FOREACH) {
+        open(w, "ForEach ")
+        if (a == NONE) {
+            write_str(w, "\"\"")
+        } else {
+            text(p, w, a)
+        }
+        space(w)
+        dump(p, w, c)
+        space(w)
+        dump(p, w, d)
+        write_str(w, " [] ")
+        list(p, w, e)
+        space(w)
+        write_u64(w, ln)
+        if (b != NIL) {
+            write_str(w, " source=")
+            dump(p, w, b)
+        }
+    }
+    if (kd == N_ITER) {
+        open(w, "Iter ")
+        text(p, w, a)
+        write_str(w, " [")
+        var k: u64 = c
+        while (k != NIL) {
+            text(p, w, get(p, k, 2))
+            k = get(p, k, 7)
+            if (k != NIL) {
+                space(w)
+            }
+        }
+        write_str(w, "] ")
+        pairs(p, w, d, 1)
+    }
+    if (kd == N_MATCH) {
+        open(w, "Match ")
+        dump(p, w, c)
+        space(w)
+        list(p, w, d)
+        space(w)
+        write_u64(w, ln)
+    }
+    if (kd == N_ARM) {
+        open(w, "Arm ")
+        list(p, w, c)
+        space(w)
+        list(p, w, d)
+        space(w)
+        write_u64(w, ln)
+    }
+    if (kd == N_ENUM) {
+        open(w, "Enum ")
+        text(p, w, a)
+        space(w)
+        text(p, w, b)
+        space(w)
+        pairs(p, w, c, 1)
+        space(w)
+        write_u64(w, ln)
+        if (d != NONE) {
+            space(w)
+            text(p, w, d)
+            space(w)
+            text(p, w, e)
+        }
+    }
+    if (kd == N_TEST) {
+        open(w, "Test ")
+        text(p, w, a)
+        space(w)
+        list(p, w, d)
+        space(w)
+        write_u64(w, ln)
+    }
+    if (kd == N_ASSERT) {
+        open(w, "Assert ")
+        dump(p, w, c)
+        space(w)
+        write_u64(w, ln)
     }
     if (kd == N_GLOBAL) {
         open(w, "Global ")
@@ -1649,6 +2090,9 @@ fn dump(p: ptr<P>, w: ptr<Writer>, id: u64) {
         }
         write_str(w, "] ")
         write_u64(w, ln)
+        if (b == 1) {
+            write_str(w, " union=1")
+        }
     }
     if (kd == N_IMPORT) {             // un tuple (nom, ligne, alias)
         write_byte(w, '[')
@@ -1665,6 +2109,28 @@ fn dump(p: ptr<P>, w: ptr<Writer>, id: u64) {
         return
     }
     write_byte(w, ')')
+}
+
+// [[a b] ...] : des N_PAIR, a un texte si named, sinon un entier ; b un entier
+fn pairs(p: ptr<P>, w: ptr<Writer>, head: u64, named: u64) {
+    write_byte(w, '[')
+    var k: u64 = head
+    while (k != NIL) {
+        write_byte(w, '[')
+        if (named == 1) {
+            text(p, w, get(p, k, 2))
+        } else {
+            write_u64(w, get(p, k, 2))
+        }
+        space(w)
+        write_u64(w, get(p, k, 3))
+        write_byte(w, ']')
+        k = get(p, k, 7)
+        if (k != NIL) {
+            space(w)
+        }
+    }
+    write_byte(w, ']')
 }
 
 fn items(p: ptr<P>, w: ptr<Writer>, v: ptr<Vec<u64>>) {
@@ -1704,6 +2170,10 @@ fn main(argc: i32, argv: ptr<ptr<u8>>) -> i32 {
     vec_init(u64, &p.imports)
     vec_init(u64, &p.globals)
     vec_init(u64, &p.structs)
+    vec_init(u64, &p.enums)
+    vec_init(u64, &p.tests)
+    p.in_test = 0
+    p.safety = 0
     vec_init(u64, &p.functions)
     vec_init(u64, &p.taken)
     vec_init(u64, &p.visible)
@@ -1716,7 +2186,9 @@ fn main(argc: i32, argv: ptr<ptr<u8>>) -> i32 {
     items(&p, &w, &p.imports)
     items(&p, &w, &p.globals)
     items(&p, &w, &p.structs)
+    items(&p, &w, &p.enums)
     items(&p, &w, &p.functions)
+    items(&p, &w, &p.tests)
     writer_flush(&w)
     return 0
 }

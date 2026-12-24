@@ -31,12 +31,14 @@ def test_strings_none_and_bools() -> None:
 
 def test_one_item_a_line_in_order() -> None:
     source = "import std.io\n\nglobal N: u64 = 4\n\nfn f(a: u64) -> u64 {\n    return a + N\n}\n"
+    source += '\ntest "t" {\n    assert(f(1) == 5)\n}\n'  # the tests last
     lines = astdump.dump(parser.parse(source, expand=False, imports=False)).splitlines()
     assert lines[0] == '["std.io" 1 nil]'
     assert lines[1] == '(Global "N" "u64" nil [4] 0 3)'
     assert lines[2] == (
         '(Function "f" [(Param "a" "u64" 5)] [(Return (BinOp "+" (Name "a") (Name "N")) 6)] 5 ret="u64")'
     )
+    assert lines[3] == '(Test "t" [(Assert (BinOp "==" (FnCall "f" [(Imm 1)]) (Imm 5)) 10)] 9)'
 
 
 @pytest.mark.parametrize("path", CORPUS, ids=lambda p: p.name)

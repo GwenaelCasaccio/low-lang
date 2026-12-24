@@ -15,7 +15,7 @@ from typing import Any
 
 from cpu_lang import syntax as s
 
-_ITEMS = ("imports", "globals", "structs", "enums", "functions")
+_ITEMS = ("imports", "globals", "structs", "enums", "functions", "tests")
 
 
 def _text(x: str) -> str:
@@ -53,7 +53,7 @@ def node(x: Any) -> str:
 
 
 def dump(module: s.Module) -> str:
-    """The module's own items, one a line: imports, globals, structs, enums, functions."""
+    """The module's own items, one a line: imports, globals, structs, enums, functions, tests."""
     lines: list[str] = []
     for field in _ITEMS:
         lines += [node(x) for x in getattr(module, field)]
