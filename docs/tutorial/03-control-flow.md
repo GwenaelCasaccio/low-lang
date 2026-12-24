@@ -193,6 +193,10 @@ the comparison signed: `cmp rdi, 0` and `jge`.
 One limit: a loop condition cannot end with `||`, because that would need two backward jumps.
 Write `if (...) { break }` inside the loop instead.
 
+A variable lives from its declaration to the end of its block. Two neighbour blocks can each
+declare their own `k`, and two `for (var i ...)` loops can follow each other. Hiding a name that
+is still visible, in the same block or an inner one, is an error.
+
 ## `match`
 
 `match` picks one arm by value. There is no fall-through into the next arm, and `else` (if
