@@ -55,7 +55,7 @@ fn main(argc: i32, argv: ptr<ptr<u8>>) -> i32 {
     var tk: slice<u64> = vec_slice(u64, &t)
     for (var i: u64 = 0; i + 5 <= tk.len; i += 5) {
         var kind: u64 = tk[i]
-        if (kind == T_END) {
+        if (kind == T_END || kind == T_BAD) {
             break
         }
         write_u64(&w, tk[i + 3])
