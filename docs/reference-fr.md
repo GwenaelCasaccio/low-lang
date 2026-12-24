@@ -8288,6 +8288,11 @@ Ainsi que `schedule`, `noalias`, `return tail`, les génériques à valeurs (`Ch
 `@opt(...)` avant une fonction, `for x in s if c`, `comptime for f in fields(T)`, `sstack { }`,
 `size_of(Slot<K, V>)`, `masked(a[i], on)` et `fma(a, b, c)`. Ses textes vivent dans une arène
 réservée d'un coup : une tranche lue ne bouge pas quand l'arène grandit.
+Enfin `chunks<8>(a)`, `ptr<T in sstack>`, `f(x)?`, `field(p, f) = x`, les bras d'un `comptime if`
+(qui n'ouvrent pas de bloc) et les tables `= |i| f(i)` : comme `parser.py`, il les remplit en
+faisant tourner les fonctions `@comptime` sur l'arbre (des entiers ; `if`, boucles, appels), et
+s'arrête sur ce qu'il ne sait pas évaluer. Il donne ainsi le même arbre sur tout le corpus : les
+exemples, la bibliothèque standard et les bancs (`test_the_whole_corpus_gives_the_same_tree`).
 
 Ses erreurs s'écrivent comme celles du parser Python : `FICHIER:L:C: erreur: syntaxe invalide
 près de '...'`, avec le contexte de lark (quarante caractères de chaque côté sur la ligne, un
