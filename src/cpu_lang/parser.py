@@ -878,6 +878,11 @@ class _ToSyntax(Transformer[Token, s.Module]):
     def return_stmt(self, meta: Meta, ch: list[Any]) -> s.Return:
         return s.Return(ch[0] if ch else None, meta.line)
 
+    def return_cond(self, meta: Meta, ch: list[Any]) -> list[s.Stmt]:
+        """return a < b && c: `if (a < b && c) { return 1 }` then `return 0` (#248)."""
+        one, zero = s.Return(s.Imm(1), meta.line), s.Return(s.Imm(0), meta.line)
+        return [s.If(ch[0], (one,), (), None, meta.line), zero]
+
     def tail_return(self, meta: Meta, ch: list[Any]) -> s.Return:
         _, name, *args = ch
         call = self.call(meta, [name, *args])

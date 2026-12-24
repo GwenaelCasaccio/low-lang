@@ -1,5 +1,5 @@
 """A call, an index or a division after && / || (#248): computed only when the terms before do
-not decide, through a flag; and a loop condition that ends with ||."""
+not decide, through a flag; a loop condition that ends with ||; `return` of a condition."""
 
 from __future__ import annotations
 
@@ -94,6 +94,60 @@ def test_each_term_is_computed_only_when_needed(tmp_path: Path, target: str) -> 
     when a > 3 (calls counts them); `!(a < 2 || big(a) < 5)`; `while (a < 10 || big(b) < 7)`."""
     path = tmp_path / "t.cl"
     path.write_text(LAZY)
+    outcomes, diags, _ = testing.run(path, target=target)
+    assert not [d for d in diags if d.level is Level.ERROR], diags
+    assert outcomes and all(o.ok for o in outcomes), outcomes
+
+
+RETURNS = """
+fn is_alpha(c: u8) -> bool {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'
+}
+
+fn below(a: u64, b: u64) -> u64 {
+    return a < b
+}
+
+fn neither(a: u64, s: slice<u8>) -> bool {
+    return !(a >= s.len || s[a] == 0)
+}
+
+fn plain(a: u64) -> u64 {
+    return a
+}
+
+fn inner(a: u64, b: u64) -> u64 {
+    if (a > 10) {
+        return a == b
+    }
+    return 7
+}
+
+test "return a condition" {
+    var buf: [u8; 2]
+    buf[0] = 7
+    buf[1] = 0
+    assert(is_alpha('q'))
+    assert(is_alpha('_'))
+    assert(is_alpha('3') == 0)
+    assert(below(2, 3) == 1)
+    assert(below(3, 3) == 0)
+    assert(neither(0, buf[..]))
+    assert(neither(1, buf[..]) == 0)
+    assert(neither(5, buf[..]) == 0)
+    assert(plain(9) == 9)
+    assert(inner(11, 11) == 1)
+    assert(inner(11, 12) == 0)
+    assert(inner(1, 1) == 7)
+}
+"""
+
+
+@both
+def test_return_of_a_condition_gives_1_or_0(tmp_path: Path, target: str) -> None:
+    """`return c >= 'a' && c <= 'z'`: `if (...) { return 1 }` then `return 0`; `return a` stays a value."""
+    path = tmp_path / "t.cl"
+    path.write_text(RETURNS)
     outcomes, diags, _ = testing.run(path, target=target)
     assert not [d for d in diags if d.level is Level.ERROR], diags
     assert outcomes and all(o.ok for o in outcomes), outcomes

@@ -3750,6 +3750,8 @@ label après la boucle) et un compte à rebours, qui exige `signed`. `sum_rows` 
   deux sauts mal prédits ≈ 11 % du temps chacun, 6 c/itér. au lieu de 1).
 - **`!`** ne coûte rien : la comparaison est inversée à la compilation (De Morgan pour `&&` et
   `||`).
+- **`return` d'une condition** (`return c >= 'a' && c <= 'z'`, #248) rend 1 ou 0 : il devient
+  `if (c >= 'a' && c <= 'z') { return 1 }` puis `return 0`. `return x` seul reste une valeur.
 - **Limites** : une condition de boucle qui finit par `||` (il faudrait deux sauts
   arrière) est calculée dans un drapeau, comme une condition avec un appel après `&&` (#248) ;
   `if (...) { break }` reste plus rapide. `@branch` ne s'applique qu'à une comparaison

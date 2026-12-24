@@ -198,6 +198,9 @@ A call, an index or a division after `&&` or `||` is computed only when the term
 decide: `k < s.len && s[k] != 0` reads `s[k]` only when `k < s.len`. Such a condition goes
 through the same flag.
 
+A function can return a condition: `return c >= 'a' && c <= 'z'` gives 1 or 0. It is written
+`if (c >= 'a' && c <= 'z') { return 1 }` followed by `return 0`. A plain `return x` stays a value.
+
 ## `match`
 
 `match` picks one arm by value. There is no fall-through into the next arm, and `else` (if
