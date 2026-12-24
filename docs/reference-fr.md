@@ -8240,6 +8240,29 @@ qu'il importe est libre), et `tests/test_subset.py` l'applique à `bootstrap/*.c
     contrats, les variantes par cible ;
   - `extern`.
 
+Deuxième pièce, le parser (#250). Les deux compilateurs doivent donner le même arbre, et
+`cpu-lang ast FICHIER` l'écrit : un élément par ligne (imports, globales, structures, enums,
+fonctions), en S-expressions. Chaque nœud s'écrit `(Classe champ champ ...)`, ses champs dans
+leur ordre ; un champ laissé à sa valeur par défaut est sauté, et ceux qui suivent sont nommés.
+
+```
+cpu-lang ast examples/cat.cl | sed -n 2p
+(Global "CHUNK" "u64" nil [65536] 1 13)
+```
+
+`bootstrap/parse.cl` est ce parser écrit en cpu-lang 0 : une descente récursive, avec les
+priorités binaires par la méthode de Pratt. Il lit les lexèmes de `bootstrap/lexer.cl` (la
+bibliothèque que `lex.cl` utilise aussi) et range l'arbre dans un `Vec<u64>`, huit mots par
+nœud, les listes chaînées. Il écrit le texte de `cpu-lang ast` octet pour octet sur les
+fichiers du sous-ensemble : les sources du bootstrap (lui-même compris), deux exemples et un
+fichier de cas limites (`tests/data/bootstrap/edges.cl`), en x86-64 comme en aarch64. Hors du
+sous-ensemble, il s'arrête sur une erreur avec sa ligne et sa colonne. Il lit ses propres
+42 Ko en 3 ms ; le parser Python met 0,86 s, dump compris.
+
+Les manques qu'il a relevés sont dans #722 : une tranche rendue par un appel ne passe pas en
+argument, les fonctions importées partagent un seul espace de noms, `word`, `opt` et `sp` sont
+réservés, et `for` ne s'écrit pas sans initialisation.
+
 Les lexèmes sont atomiques et sans contexte :
 - `NAME` comprend les mots-clés ;
 - `INT` couvre l'hexadécimal, le décimal et les caractères `'a'` ;

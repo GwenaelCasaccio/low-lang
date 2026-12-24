@@ -18,9 +18,8 @@ from rich.text import Text
 
 from cpu_lang import advise as advise_mod
 from cpu_lang import against as against_mod
-from cpu_lang import bench as bench_mod
-from cpu_lang import calibrate as calibrate_mod
 from cpu_lang import (
+    astdump,
     codegen,
     equivalence,
     expand,
@@ -36,6 +35,8 @@ from cpu_lang import (
     unsafes,
     variants,
 )
+from cpu_lang import bench as bench_mod
+from cpu_lang import calibrate as calibrate_mod
 from cpu_lang import profile as profile_mod
 from cpu_lang.ir import IrFunction, IrLoop, Level, Program
 from cpu_lang.modules import LIB
@@ -375,6 +376,18 @@ def expand_cmd(
                 console.print(Text("   identique à la couche précédente", style="dim"))
                 continue
             console.print(Text("\n".join(layer.lines)), highlight=False)
+
+
+@app.command("ast")
+def ast_cmd(file: FileArg) -> None:
+    """L'arbre syntaxique du code du fichier, une ligne par élément (S-expressions) : le format que
+    le parser auto-hébergé bootstrap/parse.cl doit donner octet pour octet (#250)."""
+    try:
+        module = parser.parse(file.read_text(), expand=False, imports=False)
+    except parser.ParseError as e:
+        typer.echo(f"{file}:{e.line}:{e.column}: erreur: {e.message}")
+        raise typer.Exit(1) from e
+    typer.echo(astdump.dump(module), nl=False)
 
 
 @app.command("subset")
