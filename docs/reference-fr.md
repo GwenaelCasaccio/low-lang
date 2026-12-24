@@ -8414,6 +8414,10 @@ Sur aarch64, `p[i]` (`aarch64.address`) se lit `[x8, x6, lsl #3]`, ou `[x8, #16]
 constant (un déplacement trop grand passe par un registre) ; `ldrb`, `ldrsh`, `ldrsw`... étendent en
 lisant, `strb` et `strh` écrivent la vue w, et `p[i] op= e` lit puis écrit.
 
+Les boucles `for (init; c; pas)` deviennent `init ; if (c) { do { corps ; pas } while (c) }`, le
+pas au latch (là où va `continue`), comme `comptime` ; `while (1)` boucle par un `jmp` (ou un `b`)
+sans condition ; les `@expect` d'une boucle restent sur son `IrLoop`, et `@data` ne change rien.
+
 Premier jalon : tous les entiers et les pointeurs `p[i]`, sur x86-64 et aarch64. Le reste est
 refusé (`ir : ...`, code 3), jamais abaissé autrement.
 

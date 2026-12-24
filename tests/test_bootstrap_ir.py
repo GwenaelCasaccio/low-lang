@@ -1,6 +1,6 @@
 """The semantic analysis of cpu-lang written in cpu-lang 0 (bootstrap/ir.cl, #251): the IR of
 `cpu-lang ir`, byte for byte. First milestone: functions on integers (u8..u64, i8..i64, conversions;
-parameters, variables, + - * / % & | ^ << >>, if / else, while, break, continue, return, calls to the
+parameters, variables, + - * / % & | ^ << >>, if / else, while, for, break, continue, return, calls to the
 module's functions, pointers p[i]), on x86-64 and on aarch64 (`--target aarch64`); anything else is
 refused (exit code 3), never lowered differently."""
 
@@ -78,7 +78,9 @@ def test_the_ir_in_cpu_lang_is_python_s(tmp_path: Path, target: str) -> None:
     p[i] read and written ([p + i*8 + 16], movzx / movsx / movsxd of a narrow element, its low view
     stored), affine indices (3*i by lea, 6*i by imul, i + j summed into a temporary, constants in the
     displacement), an element compared in place (cmp qword [p + i*8], 0), compound stores (add [m], r),
-    a copy that dies used as an index, calls in an index or a stored value, many variables on the stack."""
+    a copy that dies used as an index, calls in an index or a stored value, many variables on the stack;
+    loops.cl: for (init; c; step) as while with the step in the latch (continue goes to it), while (1)
+    left by break or return (jmp back), @expect kept on the IrLoop, @data on the function."""
     runner = _build(tmp_path, target)
     for path in FILES:
         got = subprocess.run([*runner, str(path)], capture_output=True, check=False, timeout=60)
