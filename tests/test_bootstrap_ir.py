@@ -1,8 +1,8 @@
 """The semantic analysis of cpu-lang written in cpu-lang 0 (bootstrap/ir.cl, #251): the IR of
 `cpu-lang ir`, byte for byte. First milestone: x86-64, u64 functions (parameters, variables,
 + - * / % & | ^ << >>, if / else, while, break, continue, return, calls to the module's functions);
-the same on aarch64 (`--target aarch64`), without calls yet; anything else is refused (exit code 3),
-never lowered differently."""
+the same on aarch64 (`--target aarch64`); anything else is refused (exit code 3), never lowered
+differently."""
 
 from __future__ import annotations
 
@@ -19,10 +19,8 @@ from cpu_lang.target import AARCH64, X86_64
 
 ROOT = Path(__file__).parent.parent
 FILES = sorted((ROOT / "tests" / "data" / "bootstrap" / "ir").glob("*.cl"))
-# aarch64: the same files but those with calls (not yet), and its own
-A64_FILES = [p for p in FILES if p.name not in {"calls.cl", "hoist.cl"}] + sorted(
-    (ROOT / "tests" / "data" / "bootstrap" / "ir" / "aarch64").glob("*.cl")
-)
+# aarch64: the same files, and its own
+A64_FILES = FILES + sorted((ROOT / "tests" / "data" / "bootstrap" / "ir" / "aarch64").glob("*.cl"))
 needs_cc = pytest.mark.skipif(shutil.which("cc") is None, reason="cc absent")
 needs_qemu = pytest.mark.skipif(
     shutil.which(AARCH64.cc) is None or shutil.which(AARCH64.runner[0]) is None,
@@ -86,8 +84,10 @@ def test_the_aarch64_ir_in_cpu_lang_is_python_s(x86_ir: list[str]) -> None:
     registers first, then x15 and x14 lent by the temporaries, then x19-x28), the others in the frame
     ([x29, #k], stp x29, x30 and the callee-saved registers by pairs); three operands, cmp + b.cc, cbz,
     xzr for zero, constants by movz / movk, movn or one orr, udiv + msub, a division by a constant
-    through umulh, ubfx, ror; ret in place when there is no frame. aarch64/rot.cl: rotations, bit fields,
-    constants, while (1 == 1) with no test first."""
+    through umulh, ubfx, ror; ret in place when there is no frame. Calls: each argument computed into
+    its register (x0-x7), one whose register a variable still read holds waits in a temporary, bl,
+    the result from x0; a variable live across a call in x19-x28, a function that calls always has a
+    frame. aarch64/rot.cl: rotations, bit fields, constants, while (1 == 1) with no test first."""
     for path in A64_FILES:
         got = subprocess.run([*x86_ir, str(path), "--target", "aarch64"], capture_output=True, check=False, timeout=60)
         assert got.returncode == 0, (path.name, got.stderr)

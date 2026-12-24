@@ -11,8 +11,8 @@
 // `ir : <ce qui manque>` et le code 3, jamais un IR différent.
 //
 // Premier jalon : des fonctions sur des u64 : paramètres, variables, + - * / % & | ^ << >>,
-// if / else, while, break, continue, return ; sur x86-64 les appels aux fonctions du module,
-// sur aarch64 (aarch64.lower, homes.assign) pas encore.
+// if / else, while, break, continue, return, les appels aux fonctions du module ; sur x86-64
+// (sema, exprs.Lowerer) et sur aarch64 (aarch64.lower, homes.assign).
 
 import std.alloc
 import std.array
@@ -5506,8 +5506,93 @@ fn a_value(c: ptr<C>, e: u64, dest: u64) -> u64 {
         }
         return a_binop(c, get(p, e, 2), get(p, e, 4), get(p, e, 5), dest)
     }
+    if (kd == N_FNCALL) {                      // le résultat arrive dans x0
+        a_call(c, e)
+        var r3: u64 = a_dest(c, dest)
+        a_emit2(c, "mov", a_reg(c, r3), a_reg(c, AR))
+        return a_val(r3, dest)
+    }
     unsupported("une expression hors du premier jalon (aarch64)")
     return A_ZR
+}
+
+// une variable que lit un des arguments à partir de from vit dans r (_Fn._still_read)
+fn a_still_read(c: ptr<C>, args: u64, from: u64, r: u64) -> bool {
+    var p: ptr<P> = c[0].p
+    var reads_bits: u64 = 0
+    var a: u64 = args
+    var k: u64 = 0
+    while (a != NIL) {
+        if (k >= from) {
+            reads_bits = reads_bits | reads(c, a)
+        }
+        k += 1
+        a = get(p, a, 7)
+    }
+    for (var v: u64 = 0; v < c[0].nv; v += 1) {
+        if ((reads_bits & (1 << v)) != 0 && c[0].vreg[v] == r) {
+            return 1
+        }
+    }
+    return 0
+}
+
+// les arguments dans x0-x7, chacun calculé dans son registre ; celui où vit encore une
+// variable lue plus loin attend dans un temporaire (_Fn.call) ; puis bl
+fn a_call(c: ptr<C>, call: u64) {
+    var p: ptr<P> = c[0].p
+    var args: u64 = get(p, call, 4)
+    var pend_dest: [u64; 8]
+    var pend_val: [u64; 8]
+    var np: u64 = 0
+    var ints: u64 = 0
+    var a: u64 = args
+    while (a != NIL) {
+        if (is_kind(p, a, N_FNCALL)) {
+            unsupported("un appel en argument")
+        }
+        if (ints == 8) {
+            unsupported("plus de 8 arguments entiers (la pile)")
+        }
+        var dest: u64 = AR + ints
+        var lives: u64 = 0
+        if (is_kind(p, a, N_NAME)) {
+            var v: u64 = vindex(c, get(p, a, 2))
+            if (v != NONE && c[0].vreg[v] == dest) {
+                lives = 1
+            }
+        }
+        if (lives == 1) {                      // déjà là où il arrive
+            ints += 1
+            a = get(p, a, 7)
+            continue
+        }
+        if (a_still_read(c, args, ints, dest)) {   // une variable vit là : la valeur attend
+            var got: u64 = a_value(c, a, NONE)
+            if ((got & A_T) == 0) {
+                var copy: u64 = a_temp(c)
+                a_emit2(c, "mov", a_reg(c, copy), a_reg(c, got & 0xFFFF))
+                got = copy | A_T
+            }
+            pend_dest[np] = dest
+            pend_val[np] = got
+            np += 1
+            ints += 1
+            a = get(p, a, 7)
+            continue
+        }
+        var put: u64 = a_value(c, a, dest)
+        if ((put & 0xFFFF) != dest) {
+            a_emit2(c, "mov", a_reg(c, dest), a_reg(c, put & 0xFFFF))
+        }
+        ints += 1
+        a = get(p, a, 7)
+    }
+    for (var k: u64 = 0; k < np; k += 1) {     // tous calculés : leurs registres peuvent être écrits
+        a_emit2(c, "mov", a_reg(c, pend_dest[k]), a_reg(c, pend_val[k] & 0xFFFF))
+        a_release(c, pend_val[k])
+    }
+    a_emit(c, "bl", a_lab(c, get(p, call, 2)))
 }
 
 fn a_mnemonic(c: ptr<C>, op: u64) -> slice<u8> {
@@ -5943,6 +6028,8 @@ fn a_stmt_text(p: ptr<P>, st: u64) -> u64 {
         put_str(p, "break")
     } else if (kd == N_CONTINUE) {
         put_str(p, "continue")
+    } else if (kd == N_CALLSTMT) {
+        put_expr(p, get(p, st, 4))
     }
     return since(p, m)
 }
@@ -6022,6 +6109,8 @@ fn a_statement(c: ptr<C>, st: u64) {
         a_place(c, end)
     } else if (kd == N_LOOP) {
         a_loop(c, st)
+    } else if (kd == N_CALLSTMT) {
+        a_call(c, get(p, st, 4))
     } else if (kd == N_BREAK || kd == N_CONTINUE) {
         if (c[0].depth == 0) {
             unsupported("break hors d'une boucle")
@@ -6126,7 +6215,8 @@ fn a_arrives(c: ptr<C>, r: u64) -> bool {
 // les registres que v peut prendre, le moins cher d'abord (homes.assign : choices)
 fn a_choices(c: ptr<C>, v: u64, out: slice<u64>) -> u64 {
     var n: u64 = 0
-    if (c[0].vparam[v] == 1) {                 // déplacé à l'entrée : les autres sont encore où ils arrivent
+    if (a_across(c, v)) {                      // vivante à travers un appel : x19 à x28 seulement
+    } else if (c[0].vparam[v] == 1) {                 // déplacé à l'entrée : les autres sont encore où ils arrivent
         var own: u64 = c[0].aarr[v]
         for (var k: u64 = 0; k < c[0].naints; k += 1) {
             if (c[0].aints[k] == own) {
@@ -6160,6 +6250,17 @@ fn a_choices(c: ptr<C>, v: u64, out: slice<u64>) -> u64 {
         }
     }
     return n
+}
+
+// vivante avant et après un appel (par le flot)
+fn a_across(c: ptr<C>, v: u64) -> bool {
+    var s: slice<u64> = vec_slice(u64, &c[0].calls)
+    for (var j: u64 = 0; j < s.len; j += 2) {
+        if ((vget(&c[0].came, s[j]) & vget(&c[0].goes, s[j]) & (1 << v)) != 0) {
+            return 1
+        }
+    }
+    return 0
 }
 
 // un registre à chacune, dans cet ordre ; les variables qui n'en ont pas eu (bits)
@@ -6231,18 +6332,27 @@ fn a_assign(c: ptr<C>, spare: u64) {
         results = 1
     }
     c[0].naints = 0
-    var k: u64 = 9
-    while (k > 0) {                            // leaf_pool (x0..x7, x8) à l'envers
-        k -= 1
-        if ((taken & (1 << k)) == 0 && (results & (1 << k)) == 0) {
-            c[0].aints[c[0].naints] = AR + k
+    if (c[0].calling == 1) {                   // x8, x7..x2 : x0 et x1, les résultats arrivent là
+        c[0].aints[0] = AR + 8
+        c[0].naints = 1
+        for (var j: u64 = 7; j >= 2; j -= 1) {
+            c[0].aints[c[0].naints] = AR + j
             c[0].naints += 1
         }
-    }
-    for (var v: u64 = 0; v < c[0].nv; v += 1) { // arg_homes
-        if (c[0].aarr[v] != NONE && (results & (1 << (c[0].aarr[v] - AR))) == 0) {
-            c[0].aints[c[0].naints] = c[0].aarr[v]
-            c[0].naints += 1
+    } else {
+        var k: u64 = 9
+        while (k > 0) {                        // leaf_pool (x0..x7, x8) à l'envers
+            k -= 1
+            if ((taken & (1 << k)) == 0 && (results & (1 << k)) == 0) {
+                c[0].aints[c[0].naints] = AR + k
+                c[0].naints += 1
+            }
+        }
+        for (var v: u64 = 0; v < c[0].nv; v += 1) { // arg_homes
+            if (c[0].aarr[v] != NONE && (results & (1 << (c[0].aarr[v] - AR))) == 0) {
+                c[0].aints[c[0].naints] = c[0].aarr[v]
+                c[0].naints += 1
+            }
         }
     }
     if (spare == 2) {                          // x15, x14 : des temporaires sinon
@@ -6299,7 +6409,7 @@ fn a_attempt(c: ptr<C>, spare: u64) {
     a_assign(c, spare)
     var end: u64 = a_slot(c, c[0].aslots)
     var frame: u64 = (end + 15) / 16 * 16
-    if (end == 16) {                           // une feuille sans rien dans le cadre : pas de cadre
+    if (end == 16 && c[0].calling == 0) {      // une feuille sans rien dans le cadre : pas de cadre
         frame = 0
     }
     c[0].aframe = frame
@@ -6361,9 +6471,6 @@ fn a_saves(c: ptr<C>, pair: slice<u8>, one: slice<u8>) {
 fn a_function(c: ptr<C>, w: ptr<Writer>) {
     var p: ptr<P> = c[0].p
     var f: u64 = c[0].f
-    if (c[0].calling == 1) {
-        unsupported("un appel (aarch64)")
-    }
     var body: u64 = get(p, f, 5)
     if (!ends(p, body) && c[0].has_ret == 1) {
         unsupported("une fonction qui rend un u64 sans return à la fin")

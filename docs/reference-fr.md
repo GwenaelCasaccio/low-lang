@@ -8386,7 +8386,10 @@ x15 et x14 prêtés par les temporaires, enfin x19 à x28 ; les autres vont dans
 (`[x29, #k]`, `stp x29, x30` et les callee-saved par paires). Trois opérandes, `cmp` + `b.cc`,
 `cbz`, xzr pour zéro, les constantes par `movz` / `movk`, `movn` ou un seul `orr`, `udiv` +
 `msub`, une division par une constante par `umulh`, `ubfx`, `ror` ; `ret` sur place sans cadre.
-Les appels ne sont pas encore abaissés sur aarch64.
+Un appel calcule chaque argument dans son registre (x0 à x7), sauf celui dont le registre tient
+encore une variable lue plus loin (il attend dans un temporaire), puis `bl` ; le résultat vient
+de x0. Une variable vivante à travers un appel prend x19 à x28, et une fonction qui appelle a
+toujours un cadre.
 Premier jalon : x86-64 et aarch64, des fonctions sur des `u64`. Le reste est refusé
 (`ir : ...`, code 3), jamais abaissé autrement.
 
